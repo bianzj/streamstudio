@@ -1,6 +1,6 @@
 {
   "name": "stream-studio",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Stream Studio desktop and web interface for the HiStream and STREAM engines",

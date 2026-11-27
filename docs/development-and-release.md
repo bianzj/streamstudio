@@ -8,7 +8,7 @@
 - 开发文档在 C 盘维护；供用户阅读的手册可以随发布包提供副本。测试脚本、验收摘要在 C 盘项目；原始测试日志和输出在项目忽略目录 .test/，不随用户包分发。项目内可复现案例工程在 `tests/`（随仓库提交，原 `examples/`），与忽略目录 `.test/` 不是同一位置。
 - 可行案例必须具备完整输入、相对路径、操作说明和明确的运行核验范围。文件齐全或哈希相同只能证明文件完整性，不能替代运行检查或科学精度验证。
 
-Stream Studio 开发入口：C:/work/streamstudio。用户交付入口：D:/releases/streamstudio/2.0.1。2026-11-12 起的开发版变更仍在测试阶段（本仓库只保留 HiStream 通用扩展接口）：版本号保持 2.0.1，不构建正式安装包、不创建新的交付目录；变更草稿见 [下一版本更新说明（草稿）](release-next-draft.md)。将来发布时可用 `tools/prepare_user_release.py` 生成交付目录（尚未实际使用）。
+Stream Studio 开发入口：C:/work/streamstudio。用户交付入口：D:/releases/streamstudio/2.1.0（2026-11-27 起；2.0.1 的交付目录保留）。2.1.0 的发布说明见 [release-2.1.0.md](release-2.1.0.md)，验收记录见 [user-release-cases-20261127.md](testing/user-release-cases-20261127.md)。2.1.0 之后的开发版变更记在 [下一版本更新说明（草稿）](release-next-draft.md)，版本号保持 2.1.0，不构建正式安装包、不创建新的交付目录，直到用户再次要求发布。交付目录用 `tools/prepare_user_release.py` 生成（2.1.0 首次实际使用）：在 Windows 下用 `cmd /c "powershell -File tools\build-engine.ps1 ... > log 2>&1"` 构建引擎（`build-engine.ps1` 设了 `$ErrorActionPreference='Stop'`，在 PowerShell 里用 `2>&1` 合并输出会把 CMake 警告当成错误；`npm run pack:win` 里的 `build:all` 步骤在部分 shell 下静默不执行，打包前应核对 `models/bin_x64/Release/build-manifest.json` 的版本与时间）。
 
 详见 [案例验收记录](testing/user-release-cases-20261101.md)。
 
