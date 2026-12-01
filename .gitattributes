@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# 生成文件由 tools/generate-engine-protocol.mjs 输出 LF，测试按字节比较；
+# 固定为 LF 检出，避免 Windows 的 core.autocrlf=true 把它们变成 CRLF 而导致 npm test 失败。
+src/renderer/src/engine-protocol.generated.js text eol=lf
+models/engine/shared/physics/engine_protocol_generated.h text eol=lf
