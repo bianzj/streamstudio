@@ -15,7 +15,6 @@ Thumbs.db
 .test/
 NUL
 models/bin_x64/Debug/
-models/histream/bin/
 models/nvpro_core/
 validation/**/output/
 validation/**/log_nvprosample.txt
@@ -25,8 +24,8 @@ validation/**/log_nvprosample.txt
 /output/
 /screenshot/
 **/__pycache__/
-assets/examples/**/output/
 tests/**/output/
+tests/**/__pycache__/
 **/log_nvprosample.txt
 # Engine build output (exe/dll/shaders) is produced by npm run build:engine, not versioned.
 models/bin_x64/

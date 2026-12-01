@@ -1,6 +1,6 @@
 # 地表温度与组分温度反演：方法与接口
 
-状态：算法与接口说明（2026-10-30）。本文说明 STREAM / HiStream 体系里的 **LST（地表温度）** 与 **LSCT（地表组分温度）** 反演：算法由 LS4T（`C:\work\ls4t`）承担，STREAM 提供影像级观测算子与像元产品，HiStream 提供三维样本与 OSSE 真值。STREAM 引擎与 Stream Studio 工作台已内建**以 STREAM 正向模型为观测算子**的同化（第 7 节，`assimilation` 配置块、工作台“运行方式 → 同化”，雅可比由模型内置的可微算子给出）与 LST / LSCT 影像反演（第 6 节，`inversion` 配置块）；卫星级分裂窗与多传感器产品链仍由 LS4T 承担，`tools/stream-inverse/` 是单像元可微原型。本文逐项标注实际状态，不把规划能力写成已有功能。
+状态：算法与接口说明（2026-10-30）。本文说明 STREAM / HiStream 体系里的 **LST（地表温度）** 与 **LSCT（地表组分温度）** 反演：算法由 LS4T（`C:\work\ls4t`）承担，STREAM 提供影像级观测算子与像元产品，HiStream 提供三维样本与 OSSE 真值。STREAM 引擎与 Stream Studio 工作台已内建**以 STREAM 正向模型为观测算子**的同化（第 7 节，`assimilation` 配置块、工作台“运行方式 → 同化”，雅可比由模型内置的可微算子给出）与 LST / LSCT 影像反演（第 6 节，`inversion` 配置块）；卫星级分裂窗与多传感器产品链仍由 LS4T 承担，`python/stream-inv/examples/autograd-demo/` 是单像元可微原型。本文逐项标注实际状态，不把规划能力写成已有功能。
 
 物理推导与公式见[模型理论手册第 15 章](theory-manual.md#15-地表温度与组分温度反演)；界面与输入输出说明见[模型使用手册 5.3 节](user-manual.md#53-地表温度与组分温度反演lst--lsct)。需求与精度目标见 [stream-lst-lsct-requirements.md](stream-lst-lsct-requirements.md)，可微同化路线见 [stream-differentiable-assimilation](superpowers/plans/2026-10-27-stream-differentiable-assimilation.md)。
 
@@ -119,7 +119,7 @@ J(x) = Σ_j (y_j − h_j(x))² / σ_j² + (x − x_b)ᵀ B⁻¹ (x − x_b)
 
 观测缺省 VZA/VAA 时沿用场景的观测几何；观测值超出 150–400 K（多为单位错误）会被剔除并计数。只启用反演、不启用光学/热红外成像也可运行；LSCT 在 RT 模式下必须提供四组分温度作为背景场。结果摘要写入 `scene_summary.json` 的 `inversion` 字段（方法、观测、成功/失败/云/越界/未收敛计数、平均残差与 DFS、各产品统计）。
 
-**工作台。** 单独的温度反演面板已并入“运行方式 → 同化”（第 7 节）：同化“地表温度”“组分温度”覆盖原 LST / LSCT 面板的用途，`inversion` 块保留为脚本接口，不能与 `assimilation` 同时使用；旧工程打开时转换为同化设置。
+**工作台。** 单独的温度反演面板已并入“运行方式 → 同化”（第 7 节）：同化“地表温度”“组分温度”覆盖原 LST / LSCT 面板的用途，`inversion` 块保留为脚本接口，不能与 `assimilation` 同时使用（2026-12-01 起服务端同时收到两者时以同化为准、忽略反演并在 `warnings` 里提示“LST/LSCT 反演与同化同时给出”；此前静默丢弃 `inversion`）。**与代码核对（2026-12-01）**：工作台里 LST/LSCT 反演面板仍然存在；`src/renderer/src/stream/workspace.js` 的 `normalizeAssimilation` 里“只有一个观测文件的旧反演转为同化”的分支实际是死代码——`:320` 在反演目标不为 `none` 时把同化模式强制回 `simulate`，所以旧工程里的反演设置打开后仍是反演，不会被转成同化，也不会静默改结果。
 
 **可识别性提示。** 单角度观测只约束组分的加权组合，LSCT 结果主要由背景决定（DFS 接近 1，质量位 8 常见）；多角度观测或窗口才能分离组分。不同波长的亮温几乎不提供组分温度的独立信息。
 
@@ -154,7 +154,7 @@ J(x) = Σ_j (y_j − h_j(x))² / σ_j² + (x − x_b)ᵀ B⁻¹ (x − x_b)
 6. **窗口求解的隐含假设**：组分辐射在窗口内常数、边缘用不完整窗口、条件数与残差按整窗统计，都没有最少有效像元比例或空间相似性检查；
 7. **优化器状态未检查**：部分历史窗口函数不检查 `success/status`，不收敛结果可能与收敛结果同样入库；
 8. **传感器系数**：分裂窗系数按传感器与大气条件标定，跨场景泛化没有独立地面验证证据；MODIS 入口不等同官方 MODIS LST 算法；
-9. **双实现漂移**：`tools/stream-inverse/` 与 `models/stream/physics/` 的常数、分支和默认值必须保持一致，改动需同步；
+9. **双实现漂移**：`python/stream-inv/examples/autograd-demo/` 与 `models/engine/shared/imaging/physics/` 的常数、分支和默认值必须保持一致，改动需同步；
 10. **内建反演的几何与窗口**：`inversion` 块在地形坡面模式下观测权重按水平地表计算（`assimilation` 已与成像共用地形处理）；窗口只按地类筛选邻域，不检查空间相似性或最少有效像元比例；分裂窗不在 STREAM 内实现（STREAM 用物理观测算子直接拟合，分裂窗系数路线由 LS4T 承担）。
 
 ## 9. 验证要求

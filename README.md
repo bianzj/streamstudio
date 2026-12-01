@@ -1,6 +1,19 @@
 # Stream Studio
 
-Stream Studio 是 STREAM 系列模型的统一桌面与 Web 平台，集成两个相互独立的引擎：STREAM 影像级引擎（`stream.exe`）和 STREAM 的高分辨率三维扩展 HiStream（`histream.exe`）。源码、编译结果和运行文件均集中在本项目目录。
+Stream Studio 是 STREAM 系列模型的桌面与 Web 平台。原生程序 `stream-engine.exe` 提供 STREAM 影像级和 HiStream 高分辨率三维模式。
+
+## 源码与模型入口
+
+| 部分 | 源码入口 | 用途 |
+| --- | --- | --- |
+| 原生物理引擎 | [models/engine/](models/engine/README.md) | C++、OpenMP 和 Vulkan。统一执行像元、面元、体元和射线追踪七个模式，供 GUI 和命令行使用。 |
+| StreamJAX 可微模型 | [python/stream-jax/](python/stream-jax/README.md) | 物理过程的 JAX 重构，支持梯度、灵敏度分析和反演研究。各模块的对照范围见 [模块注册表](python/stream-jax/registry/modules.md)。 |
+| FacetEB 神经代理 | [python/stream-proxy/](python/stream-proxy/README.md) | 用原生引擎生成训练样本，训练和验证节点类别均值代理。通过实验性导出接口供 StreamJAX 使用，当前验证范围见 [代理研究说明](docs/differentiable-inversion-and-surrogate.md)。 |
+| 反演示例 | [python/stream-inv/](python/stream-inv/README.md) | 保留早期单像元 autograd 对照示例。当前 JAX 反演模块位于 [streamjax/inv/](python/stream-jax/streamjax/inv/)。 |
+| GUI 与服务端 | [src/renderer/](src/renderer/) · [desktop/](desktop/) · [server.mjs](server.mjs) · [server/stream/](server/stream/) | 前端页面、Electron 外壳、本地服务和影像任务接口。三维仿真、遥感影像模拟均调用原生引擎。 |
+| 工程案例与回归 | [tests/](tests/README.md) · [tools/regression/](tools/regression/) | 编号工程、共享输入和回归脚本。三维工程目录默认打开 `project.json`，也可显式打开结构一致的 `project-maize1.json` 等 JSON 文件。 |
+
+开发时用原生引擎做正向结果对照，用有限差分核对 JAX 梯度。代理按训练覆盖范围报告误差和越域状态，针对现场观测的精度另行验证。GUI 中的 Stream3D 画面代理是独立集成。
 
 当前版本 **2.0.1**，发布内容与验证范围见 [2.0.1 发布说明](docs/release-2.0.1.md)。开发版尚未发布的变更（含 HiStream 通用扩展接口）见 [下一版本更新说明（草稿）](docs/release-next-draft.md)。
 
@@ -15,7 +28,7 @@ Stream Studio 是 STREAM 系列模型的统一桌面与 Web 平台，集成两�
 | 内容 | 入口 |
 | --- | --- |
 | 用户安装包、两本手册、九个随附案例（四个已核验影像案例 + 五个三维培训案例） | D:/releases/streamstudio/2.0.1；见 [案例目录](docs/example-library.md) |
-| 五个内置精选案例 | 安装后从案例库打开；源码索引 [assets/examples/catalog.json](assets/examples/catalog.json) |
+| 六个内置精选案例 | 安装后从案例库打开；源码索引 [tests/catalog.json](tests/catalog.json)，工程在 [tests/](tests/README.md) |
 | 研究案例与导航 | D:/cases/streamstudio；原 D:/examples 已于 2026-11-04 并入发布目录 |
 | 新增研究案例：玉米、雨林、城市街区、延庆山地、光伏草场 | [在线图文案例库](docs/cases/README.md)；含图文报告；001–004附工程输入，005为宣传材料 |
 | 测试脚本和验收摘要 | tools/check-user-release-cases.mjs、[本次验收范围](docs/testing/user-release-cases-20261101.md) |
@@ -30,8 +43,8 @@ Stream Studio 是 STREAM 系列模型的统一桌面与 Web 平台，集成两�
 | --- | --- | --- |
 | 产品 | Stream Studio | `StreamStudio.exe`、`cn.stream.studio`、`STREAM_STUDIO_*` 环境变量、三维工程 `stream-studio-project` |
 | 模型族 | STREAM | 论文、理论手册 |
-| 影像级引擎 | STREAM | `stream.exe`、`models/stream/`、`/api/stream/*`、`stream-*` 格式标识 |
-| 高分辨率三维扩展 | HiStream | `histream.exe`、`histream-usd.exe`、`models/histream/`、`HISTREAM_*` 引擎变量、`histream-*` 格式标识 |
+| 影像级模式 | STREAM | `pixelrt`、`pixeleb`、`/api/stream/*` |
+| 高分辨率三维扩展 | HiStream | `voxelrt`、`voxeleb`、`facetrt`、`faceteb`、`raytracing`、`HISTREAM_*` 引擎变量 |
 
 旧产品名 HiStream Studio 只用于读取旧数据：`%APPDATA%\HiStream Studio` 用户数据，以及 `HISTREAM_STUDIO_*` 应用环境变量别名。新写出的文件一律使用上表中的名称。更早的产品名、工程格式与 USD 属性前缀不再读取，旧工程需先在受支持的版本中另存为当前格式。
 
@@ -84,31 +97,33 @@ Stream Studio 1.1 着重完善了异质性体元工作。传统均质体元只�
 
 ## 遥感影像模拟（STREAM）
 
-Stream Studio 内置两个互相独立的引擎：HiStream（`histream.exe`）负责高分辨率三维场景，STREAM（`stream.exe`，源码在 `models/stream/`）负责遥感影像。两者的代码、服务端接口、任务队列、工程与输出各自独立，只共用桌面外壳和菜单栏。
+Stream Studio 通过同一个 CMake 工程构建 `stream-engine.exe`。七个模式及共用模块位于 [models/engine](models/engine/README.md)。
 
 菜单栏“遥感影像模拟”打开 STREAM 工作台。一次模拟对应一个 UTC 过境时刻，输入地表类型 IGBP、LAI、土壤水分、DEM、经纬度（可由 GeoTIFF 地理参考换算）和观测天顶/方位角，得到整景光学反射率（PROSPECT + BSM + STREAM 方向闭合）和热红外亮温。组分温度有两种来源：
 
 - **RT**：已知组分温度，给出 Tss/Tsh/Tcs/Tch（常数、栅格或 4 波段组分温度文件）；
 - **EB**：未知温度，用登记好的 ERA5 / ERA5-Land 数据包（一天到一年均可）驱动，从过境当天 00 UTC 逐时次求解四组分能量平衡（`hom3` 节点辐射度、Farquhar 气孔；土壤热默认采用 7 h 表面温度历史卷积）到过境时刻；土壤水分取 ERA5 或用户输入，城市按四组分简化。内置示例“北京市 Landsat 影像-ERA5 单日驱动”附带 2019-08-15 单日 ERA5 数据。
 
-结果为保留原网格和坐标系的 GeoTIFF。使用方法见[模型使用手册 5.2 节](docs/user-manual.md#52-遥感影像模拟stream)，引擎与物理模块说明见 [models/stream/README.md](models/stream/README.md) 和 [models/stream/PORTING.md](models/stream/PORTING.md)。
+结果为保留原网格和坐标系的 GeoTIFF。使用方法见[模型使用手册 5.2 节](docs/user-manual.md#52-遥感影像模拟stream)，引擎与物理模块说明见 [models/engine/docs/stream.md](models/engine/docs/stream.md) 和 [models/engine/docs/stream-porting.md](models/engine/docs/stream-porting.md)。
 
 ```text
 streamstudio/
-├─ src/renderer/                GUI 源码（src/renderer/src/stream/ 为 STREAM 工作台）
-├─ gui/                         GUI 编译结果
-├─ server.mjs                   Node 后端（HiStream 部分与桌面外壳）
-├─ server/stream/               STREAM 服务端模块（/api/stream/*、任务队列、事件）
-├─ assets/                      内置 OBJ、DEM、光谱和大气数据
-├─ tests/                       研究案例工程与输入（原 examples/，案例 001–004）
-├─ build/histream/              HiStream CMake 中间文件
-├─ build/stream/                STREAM CMake 中间文件
 ├─ models/
-│  ├─ histream/                 HiStream 源码、shader 和属性库
-│  ├─ stream/                   STREAM 遥感影像引擎源码、地类参数与系数（stream.exe）
-│  ├─ bin_x64/Release/          histream.exe 与 stream.exe Release 编译结果（STREAM 数据在 stream-defined/）
-│  └─ nvpro_core/               HiStream 公共 C++ 依赖源码
-├─ desktop/                     Electron 桌面端入口
+│  ├─ engine/                   原生物理源码、着色器和输入资源
+│  ├─ bin_x64/Release/          stream-engine.exe 和运行资源
+│  └─ nvpro_core/               三维模式的 C++ 构建依赖
+├─ python/
+│  ├─ stream-jax/               JAX 可微物理与反演
+│  ├─ stream-proxy/             FacetEB 神经代理训练、评估和导出
+│  └─ stream-inv/examples/       单像元反演对照示例
+├─ src/renderer/                GUI 源码（src/stream/ 为遥感影像工作台）
+├─ desktop/                     Electron 桌面端
+├─ server.mjs                   HTTP 服务与三维任务
+├─ server/stream/               遥感影像任务
+├─ gui/                         GUI 构建产物
+├─ build/engine/                原生引擎 CMake 构建产物
+├─ assets/                      随附的场景和物理输入
+├─ tests/                       编号工程与共享输入
 ├─ statistic/                   结果统计脚本
 └─ tools/                       构建、打包和数据生成脚本
 ```
@@ -140,15 +155,14 @@ npm run build:all
 
 模型重新编译入口：
 
-- `models/histream/CMakeLists.txt`
-- `models/histream/src/main.cpp`
-- `models/histream/src/base/engine.cpp`
-- `models/histream/src/facetrt/`（Facetrt、FacetrtIO、Vulkan 核心）
-- `models/histream/src/faceteb/`（Faceteb、FacetebIO）
-- `models/histream/shader/facetrt/`
-- `models/histream/shader/faceteb/`
+- `models/engine/cmake/histream/CMakeLists.txt`
+- `models/engine/cli/histream_main.cpp`
+- `models/engine/shared/histream/engine.cpp`
+- `models/engine/facetrt/`（FacetRT 入口、I/O 和着色器）
+- `models/engine/faceteb/`（FacetEB 入口、I/O 和着色器）
+- `models/engine/shared/physics/`（面元核心及 Vulkan 实现）
 
-CMake 编译仍需要本机 Vulkan SDK、Visual Studio 和 vcpkg 依赖。`eFacetRT` 和 `eFacetEB` 现在统一由 `histream.exe` 调用，分别加载 `shader/facetrt` 和 `shader/faceteb`；运行时不再调用独立 `radiosity_web_runner.exe`。
+CMake 编译依赖本机 Vulkan SDK、Visual Studio 和 vcpkg。`stream-engine.exe` 执行 FacetRT 或 FacetEB 时分别加载 `shader/facetrt` 和 `shader/faceteb`。
 
 ## SCOPE 对比资料
 

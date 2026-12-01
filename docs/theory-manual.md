@@ -1246,7 +1246,7 @@ $$
 | LST（地表温度） | 1 个像元等效方向辐射温度 | 单/双热红外波段、单角度 | 分裂窗为基线，成熟可业务化 |
 | LSCT（组分温度） | Tss/Tsh/Tls/Tlh 四个组分温度 | 多角度/多波段热红外 + 光学先验 | 单角度单波段欠定，必须加先验或空间/时间约束 |
 
-**实现归属。** 卫星级分裂窗 LST、多角度/窗口 LSCT 与产品链由 LS4T（`C:\work\ls4t`）承担。STREAM 引擎与工作台另外内建了以 STREAM 正向热红外模型为观测算子的 LST / LSCT 影像反演（15.6 节，`inversion` 配置块）；LAI、土壤水分等参数的联合同化仍属**扩展方向**。`tools/stream-inverse/` 是单像元可微原型，不是产品反演器。工程接口、产品字段与已知缺口见 [lst-lsct-inversion.md](lst-lsct-inversion.md)。
+**实现归属。** 卫星级分裂窗 LST、多角度/窗口 LSCT 与产品链由 LS4T（`C:\work\ls4t`）承担。STREAM 引擎与工作台另外内建了以 STREAM 正向热红外模型为观测算子的 LST / LSCT 影像反演（15.6 节，`inversion` 配置块）；LAI、土壤水分等参数的联合同化仍属**扩展方向**。`python/stream-inv/examples/autograd-demo/` 是单像元可微原型，不是产品反演器。工程接口、产品字段与已知缺口见 [lst-lsct-inversion.md](lst-lsct-inversion.md)。
 
 ### 15.1 反演问题与可识别性
 
@@ -1446,7 +1446,7 @@ C_a = (Hᵀ R⁻¹ H + B⁻¹)⁻¹,   DFS = n − tr(C_a B⁻¹)
 
 角色分工：HiStream 提供三维场景与 OSSE 真值样本；STREAM 提供可微的 H(x) 与分析；STREAM-NET 只修正正向亮温残差，不作为物理反演器；LS4T 负责把卫星观测落成 LST/LSCT 产品，可直接作为“地表温度”“组分温度”同化的观测。
 
-单像元原型（`tools/stream-inverse/`，亮温噪声 0.3 K）的数值证据：
+单像元原型（`python/stream-inv/examples/autograd-demo/`，亮温噪声 0.3 K）的数值证据：
 
 | 量 | 结果 |
 |---|---|

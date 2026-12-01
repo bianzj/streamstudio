@@ -1,6 +1,6 @@
 # HiStream 三维可微反演与神经代理（FacetEB 原型）
 
-状态：研究原型（2026-11-27，第二轮）。Python 部分在 `tools/histream-ml/`（命令行，**未接入服务端和工作台**）；引擎新增**收敛点切线敏感度**（`control.facetSensitivity`）并做了两处修正。只在 `feb_crop`（20 m 玉米，FacetEB）上验证：两节点（DOY214 11:50、12:20）与 48 节点日循环。
+状态：研究原型（2026-11-27，第二轮）。Python 部分在 `python/stream-proxy/`（命令行，**未接入服务端和工作台**）；引擎新增**收敛点切线敏感度**（`control.facetSensitivity`）并做了两处修正。只在 `feb_crop`（20 m 玉米，FacetEB）上验证：两节点（DOY214 11:50、12:20）与 48 节点日循环。
 
 ## 1. 要解决什么、现在到哪一步
 
@@ -187,4 +187,6 @@ SMC 以 1 为界的百分数/小数约定（`SMC ≤ 1` 按小数）按决定**�
 
 ## 9. 复现
 
-见 `tools/histream-ml/README.md`。本轮数据、模型与日志在 `C:\work\streamsim\scratch\ml\work`（项目外，不提交）：两节点 `data2/`、`surrogate2/`（含 `cv_residuals.npy`）、`osse_stats2.json`、`osse_engine.json`、`osse_engine_native4.json`（未跑完）；日循环 `day/`、`surrogate_day/`、`osse_day_5_temperature_tr.json`；敏感度验证 `sens/`、`sens2/`。核对脚本 `scratch/ml/verify_fixes.py`、`verify_sens.py`、`verify_lambda.py`、`bb_probe.py`。修改前的引擎备份在 `scratch/ml/engine_base/`。PyTorch 在独立 venv（`scratch/ml/venv`，torch 2.15.0+cpu）。
+新实验从仓库根目录运行 [stream-proxy 研究命令](../python/stream-proxy/README.md)，将训练集、模型和运行输出放入自己的 `D:\cases\StreamStudio\<案例>`。已有 PyTorch 集成可用同目录的 `export_streamjax.py` 转为 StreamJAX 推理所需的 NPZ。
+
+上文数字来自原工作区 `C:\work\streamsim\scratch\ml\work` 的历史记录。两节点产物名为 `data2/`、`surrogate2/`（含 `cv_residuals.npy`）、`osse_stats2.json`、`osse_engine.json`、`osse_engine_native4.json`（未跑完）。日循环使用 `day/`、`surrogate_day/`、`osse_day_5_temperature_tr.json`，敏感度验证使用 `sens/`、`sens2/`。当时的核对脚本为 `scratch/ml/verify_fixes.py`、`verify_sens.py`、`verify_lambda.py`、`bb_probe.py`，引擎备份位于 `scratch/ml/engine_base/`，独立环境为 `scratch/ml/venv`（torch 2.15.0+cpu）。原工作目录已退役。

@@ -2,7 +2,7 @@
 
 ## 在线研究案例
 
-[四例图文案例库](cases/README.md)提供玉米光热、雨林分层光热、城市街区降温和延庆山地风场案例，含报告、图件和相对路径工程输入。工程位于[tests/research-cases](../tests/research-cases/README.md)，需整体下载以保留输入依赖。
+[四例图文案例库](cases/README.md)提供玉米光热、雨林分层光热、城市街区降温和延庆山地风场案例，含报告、图件和相对路径工程输入。工程位于[tests](../tests/README.md)，需整体下载以保留输入依赖。
 
 城市案例以2026-11-05 v2修订版PDF与图表为准；延庆案例采用五图版、30m/s上限和中心2×2km流体展示窗口。本次仅整理和核对文件，未重新运行模型，未完成独立观测验证；完整研究历史与原生输出保留在本地案例库。
 
@@ -28,7 +28,7 @@ D:/releases/streamstudio/2.0.1 将安装器、用户手册和随附案例放在�
 
 ## 项目内部
 
-assets/examples 提供五个精选内置案例：玉米、森林、城市、MODIS 能量平衡、Landsat 能量平衡。唯一内置索引为 assets/examples/catalog.json，条目都以 `project` 指向工程文件；玉米曲面光伏技术演示已撤下。
+`tests/` 提供六个精选内置案例：玉米（001-maize/crop_gpp_npp）、森林（002-rainforest/forest）、城市（003-urban/urban_block）、MODIS 能量平衡（005）、Landsat 能量平衡（006）、北京多传感器（007）。唯一内置索引为 tests/catalog.json，条目都以 `project` 指向工程文件；玉米曲面光伏技术演示已撤下。2026-11-27 起内置示例与研究案例合并在 `tests/` 下，不再区分，正向与反演同在一个案例目录。
 
 ## 研究与维护
 

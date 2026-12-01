@@ -90,7 +90,7 @@ output/jjj_modis_1km_<时间戳>/
 
 ## 示例 C：多传感器对比 · 北京 300 m · 同一组分温度（已实现的内置案例）
 
-状态：已实现（2026-11-25），案例目录 `assets/examples/beijing_multisensor/`，不是设计草案。前面的示例 A、B 回答“表单两个分叉怎么用”，示例 C 回答另一个问题：**同一个地表状态换成不同卫星的波段设置，结果差多少**。
+状态：已实现（2026-11-25），案例目录 `tests/007-beijing-multisensor/`，不是设计草案。前面的示例 A、B 回答“表单两个分叉怎么用”，示例 C 回答另一个问题：**同一个地表状态换成不同卫星的波段设置，结果差多少**。
 
 | 项 | 内容 |
 | --- | --- |
@@ -99,7 +99,7 @@ output/jjj_modis_1km_<时间戳>/
 | 传感器变体 | `variants/`：Landsat 8/9、MODIS、Sentinel-2、ASTER、ECOSTRESS、VIIRS、FY-3D MERSI-II，RT 模式复用组分温度文件，各含该传感器的波段（`sensors.json`，高斯近似 SRF；每个波段记录数据依据 `basis`：官方规格 / 文献实测值 / 标称值，并附出处链接） |
 | 观测角实验 | Landsat TIRS B10 与 MODIS 31，VZA 0/20/32/40/55°，主平面前向/后向，热点 VZA = 太阳天顶角 31.85° |
 | 聚合实验 | 300 m → 1 km（GDAL 平均/取最大，网格自原栅格西北角起），比较均值、标准差、最大值与热点占比 |
-| 运行 | `node assets\examples\beijing_multisensor\run_all.mjs --out <目录>`：24 次引擎运行，约 13 s |
+| 运行 | `node tests\007-beijing-multisensor\run_all.mjs --out <目录>`：24 次引擎运行，约 13 s |
 | 报告 | `docs/cases/beijing-multisensor/report.pdf`（14 页）；`python tools\build-beijing-multisensor-report.py` 可由仓库内 `reference/` 重建 |
 
 它把 B2 的“复用组分温度换载荷”扩展成一个批量实验：一次 EB、二十多次几秒的成像。结果是**无大气的冠层顶量**，各载荷热红外亮温差在 0.01 K 量级，反映的是随波长变化的地表发射率光谱，不是载荷之间可观测到的差异；波段采用高斯近似，结果尚未与实测数据对比。
@@ -190,7 +190,7 @@ output/jjj_modis_1km_<时间戳>/
 | 地类 | `H:\cases\stream\china\china_type_China_1000.tif` | 0.01°、EPSG:4326、IGBP；窗口内农田 32%、草地 34%、城市 8%；0 = 无数据 |
 | DEM | `H:\cases\stream\china\china_dem_China_1000.tif` | 同网格，−9999 为无数据 |
 | LAI | `H:\data\rs\lai\lai-modis-doy\2019\LAI_2019225.h5` | 0.01° 全球，`data` × 0.001，> 10 为填充；日期 2019-08-13，与 300 m 示例的 LAI 合成期一致 |
-| ERA5 | `assets/examples/landsat_beijing_eb/era5/era5-pack.json` | 38–42.5°N、114–119°E，2019-08-15 00–23 UTC；窗口外扩正好 2 个格点 |
+| ERA5 | `tests/006-landsat-beijing-eb/era5/era5-pack.json` | 38–42.5°N、114–119°E，2019-08-15 00–23 UTC；窗口外扩正好 2 个格点 |
 | 观测角（A2） | `H:\data\rs\type\AHI_vza.tif`、`AHI_vaa.tif` | 0.02°、EPSG:4326，Himawari-8 AHI 固定几何，北京约 VZA 52.5°、VAA 145° |
 
 A2 改为 **Himawari-8 AHI 几何**：本机没有 2019-08-15 的 MODIS 扫描角（MOD03）；而静止卫星几何固定不变，可以直接配连续时间，正好是“复用 `components.json` + 连续时间 + 栅格角度”的组合。只需把 0.02° 重采样到 0.01°。

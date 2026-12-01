@@ -1,5 +1,7 @@
 # Stream Studio 代码模块说明
 
+原生引擎现位于 [models/engine](../models/engine/README.md)，由同一个 CMake 工程构建。下文部分文件名和行号沿用审阅快照，可在新目录按文件名定位。
+
 ## 1. 总体架构与代码组织
 
 ### 1.1 本文定位
@@ -22,8 +24,7 @@
 | desktop/ | Electron 主进程、预加载脚本、本地服务进程管理、用户设置 | 第 2 章 |
 | server.mjs、server/ | 本地 HTTP/SSE 服务：路由、工程读写、运行编排、结果读写、后台线程、STREAM 服务 | 第 2 章 |
 | src/renderer/ | 前端：三维工作台、STREAM 工作台、工程模型、接口层、本地化 | 第 3 章 |
-| models/histream/ | HiStream 三维引擎（C++ / Vulkan / GLSL） | 第 4、5、6 章 |
-| models/stream/ | STREAM 影像引擎（C++） | 第 7 章 |
+| models/engine/ | HiStream 三维模式、STREAM 像元模式与共用模块（C++ / Vulkan / GLSL） | 第 4、5、6、7 章 |
 | models/nvpro_core/ | 第三方 Vulkan 辅助库（构建依赖，非本项目代码） | 第 4 章 |
 | models/bin_x64/Release/ | 构建产物与运行时文件（`histream.exe`、`stream.exe`、SPV 着色器、`build-manifest.json`） | 第 8 章 |
 | tools/ | 构建、资产生成、运行时辅助、检查、测试、文档生成脚本 | 第 8 章 |
@@ -70,7 +71,7 @@
 
 1. **前端不直接接触引擎**：一切经 `/api/*`；前端到引擎的唯一数据通道是服务端写出的运行时工程与文件。
 2. **服务端引用前端目录下的纯逻辑模块**：`server.mjs` 直接 `import` 了 `src/renderer/src/project-schema.js` 与 `project-unified.js`（工程默认值、归一化、校验、统一工程转换）。这两个文件必须保持“无 DOM、无浏览器依赖”，否则服务端无法加载。修改它们等于同时修改前后端行为。
-3. **引擎之间互不依赖**：`models/histream` 与 `models/stream` 是两个独立的 CMake 工程，各有自己的配置格式和命令行；Node 侧通过两个独立的服务入口驱动（HiStream 在 server.mjs，STREAM 在 server/stream/）。
+3. **原生引擎共用一个可执行程序。** `models/engine` 构建 `stream-engine.exe`，运行七个模式及 USD 导入。Node 侧的三维和像元服务共用同一个程序路径。
 4. **HiStream 内部**：`src/base` 是公共基础层（工程解析、场景构建、数据容器、加速结构）；五种模式模块（raytracing、voxelrt、voxeleb、facetrt、faceteb）依赖 base；按 `#include` 检索，模块之间唯一的跨目录引用是 faceteb 包含 facetrt 的头文件（`faceteb/command.cpp:16` 引 `facetrtcore.h`，`faceteb/facetebio.h:20` 引 `facetrt_vulkan.h`），即 FacetEB 复用 FacetRT 的核心；着色器按模式分目录，公共头（`settings.h`、`bindingLayout.h`）由 CPU 与 GPU 两侧共同包含。
 5. **服务端与引擎只通过四种方式耦合**：命令行参数与环境变量；运行目录中的输入文件；stdout 的 `PROGRESS`/`OBSERVATION`/`RESULT`/`PROCESS` 等行协议；退出码。引擎侧改动这四项之一，必须同步修改服务端（第 2 章与《运行原理说明》第 2 章）。
 
@@ -418,10 +419,10 @@ STREAM 的栅格头读取 `readTiffHeader`（server/stream/rasters.mjs:33）与�
 | POST | /api/project/import-dem | 4746 | `contentBase64`，≤ 64 MB，写 `terrain/`，附 `metadata`、`warnings` |
 | POST | /api/project/dem-info | 4783 | `.tif/.tiff/.asc` 元数据 |
 | POST | /api/project/import-spectrum | 4802 | 经 `normalizeSpectrumContent` 校验后写 `spectral/` |
-| GET | /api/project/image | 4823 | 只读 PNG/JPG（≤ 32 MB），限当前工程或 assets |
+| GET | /api/project/image | 4823 | 只读 PNG/JPG（≤ 32 MB），限当前工程、assets 或共享输入库 tests/inputs |
 | POST | /api/project/import-texture | 4842 | PNG/JPG/TIF，校验魔数，写 `textures/`，同名覆盖 |
 | POST | /api/project/distribution | 4866 | 写 `positions/*.txt`，每行 `x y z scale rotation`，≤ 100000 个实例 |
-| POST | /api/project/read | 4889 | 读场景资源（≤ 80 MB），限当前工程或 assets |
+| POST | /api/project/read | 4889 | 读场景资源（≤ 80 MB），限当前工程、assets 或共享输入库 tests/inputs |
 | POST | /api/project/save | 4905 | 须在当前工程目录内；返回 `content`、`project`、`usd` |
 | POST | /api/run/preflight | 4933 | `{ mode, inputPath }` → `runPreflight` |
 | POST | /api/run | 4960 | `{ mode, inputPath, executable }` → `{ pid, inputPath, runId, outputDir }` |
@@ -2961,7 +2962,7 @@ QA 位常量集中在 `inversion.h:41-60`，同化直接引用，位定义与默
 写 analysis_* / background_* 产品                                               (:748-783)
 ```
 
-内置缺省全部是 `assimilation.cpp` 顶部的 `constexpr`：背景温度 σ 5 K 且相关 0.5、土壤水分 σ 0.10、Vcmax 相对 σ 0.3、LAI 相对 σ 0.3；迭代 RT 20 次、EB 10 次；收敛判据为各控制量步长小于其先验 σ 的 1e-3（assimilation.cpp:55-66）。`analysis_qa.tif` 9 个波段依次为 QA、O−B、O−A、O−A RMS、DFS、观测数、迭代次数、J_b、J_a（:258）。同化只分析 `SurfaceKind::Vegetation` 的像元（:285）。输出质量位只是标注，不会阻止分析场替换背景用于成像（README.md:200）。
+内置缺省全部是 `assimilation.cpp` 顶部的 `constexpr`：背景温度 σ 5 K 且相关 0.5、土壤水分 σ 0.10、Vcmax 相对 σ 0.3、LAI 相对 σ 0.3；迭代 RT 20 次、EB 10 次；收敛判据为各控制量步长小于其先验 σ 的 1e-3（assimilation.cpp:55-66）。`analysis_qa.tif` 12 个波段依次为 QA、O−B、O−A、O−A RMS、DFS、观测数、迭代次数、J_b、J_a，以及 2026-12-01 追加的 O−B RMS、σ 缩小到 0.9 以下的控制量个数、是否采用分析场（assimilation.cpp 约 :258，只能向后追加）。同化只分析 `SurfaceKind::Vegetation` 的像元（:285）。分析 QA 带 `adoptRejectBits`（缺省位 2、4）的像元不采用分析场、回退背景；位 8/9/10/11 仍只标注。EB 背景的过境节点未闭合（`EbOutcome::converged` 为假）时不线性化：背景处未闭合则该像元不分析。
 
 #### 7.6.8 parallel_error.h
 
@@ -3016,8 +3017,8 @@ OpenMP 并行区内抛出的异常会触发 `std::terminate`。本引擎的统�
 | tools 顶层（约 65 个文件） | 构建、运行时辅助、资产/示例生成、检查、测试、文档生成 | 仅 6 个运行时辅助脚本（见下） | 入库 |
 | tools/regression | HiStream 引擎冻结输入回归 | 否 | 入库 |
 | tools/case005 | 案例 005（光伏草场）的运行、发布、校验脚本 | 否 | 入库 |
-| tools/stream-inverse | STREAM 单像元可微反演原型，含 vendor 的 autograd 1.9.1 | 否 | 入库 |
-| tools/histream-ml | HiStream FacetEB 神经代理（PyTorch MLP 集成，导出 ONNX）与基于代理梯度的参数反演原型；设计与验证见 docs/differentiable-inversion-and-surrogate.md | 否 | 入库（数据与模型不入库） |
+| python/stream-inv/examples/autograd-demo | STREAM 单像元可微反演原型，含 vendor 的 autograd 1.9.1 | 否 | 入库 |
+| python/stream-proxy | HiStream FacetEB 神经代理（PyTorch MLP 集成，导出 ONNX）与基于代理梯度的参数反演原型；设计与验证见 docs/differentiable-inversion-and-surrogate.md | 否 | 入库（数据与模型不入库） |
 | statistic | 独立结果统计工具（Python） | 是，复制到 resources/statistic | 入库 |
 | assets | 内置示例与各类资源库 | 经 stage 精简后复制 | 入库（output 与 `__pycache__` 忽略） |
 | .packaging | assets 的打包暂存副本 | 是 | 忽略（.gitignore:14） |
@@ -3193,8 +3194,8 @@ prepareRuntimeSceneProject
 | import-rami-het07.mjs | 89 | 把 RAMI-V HET07_JPS_SUM 解压目录转为 Y 向上 OBJ、位置文件与 manifest，写入 assets/rami-library |
 | generate-dem-library.mjs | 71 | 生成 4 个 65×65 的 ESRI ASCII 合成 DEM（平地、山丘、盆地、丘陵） |
 | generate-forest-scene.mjs | 115 | 固定随机种子生成 100 m 森林整景 OBJ（forest_demo_100m.obj） |
-| generate-forest-example.mjs | 256 | 生成 assets/examples/forest（VoxelEB），加 `--vehicles` 生成含 11 辆车的 RayTracing 变体 |
-| generate-crop-example.mjs | 220 | 生成 assets/examples/crop_gpp_npp（12×12 株玉米，VoxelEB） |
+| generate-forest-example.mjs | 256 | 生成 tests/002-rainforest/forest（VoxelEB），加 `--vehicles` 生成含 11 辆车的 RayTracing 变体 |
+| generate-crop-example.mjs | 220 | 生成 tests/001-maize/crop_gpp_npp（12×12 株玉米，VoxelEB） |
 | generate-tarp-example.mjs | 346 | 生成自包含的篷布、遮阳棚、车辆 RayTracing 示例 |
 | generate-tarp-assets.py | 245 | 生成篷布、遮阳网、沙地的合成光谱与周期纹理，并更新两处 catalog.json |
 | generate-tarp-cover.mjs | 27 | tarp-cover.mjs 的命令行包装 |
@@ -3205,7 +3206,7 @@ prepareRuntimeSceneProject
 | export-faceteb-frames.mjs | 64 | 用 server.mjs 的 facet-step 工作线程把 FacetEB 节点渲染为 512×512 温度 TIFF |
 | render-logo-preview.mjs | 32 | 用 Electron 离屏窗口把 SVG 标志渲染为 PNG |
 
-调用关系：`generate-forest-example.mjs` 依赖 `createDefaultProject`、`stringifyProject`、`validateProject`，`generate-crop-example.mjs` 至少依赖前两者（generate-crop-example.mjs:22）；森林脚本再依赖 `vehicle-lineup.mjs` 与 `compact-obj.mjs`（generate-forest-example.mjs:30-31、49）。`generate-forest-example.mjs` 缺省输出到 `assets/examples/forest`，`--vehicles` 缺省写本机路径 `D:/cases/streamstudio/vehicle-tarp/forest`，可用命令行目录或环境变量 `STREAM_STUDIO_VEHICLE_FOREST_DIR` 覆盖（generate-forest-example.mjs:37-40）。`generate-crop-example.mjs` 需要已构建的 `models/bin_x64/Release/defined/meteo.txt`（文件头 14-15 行）。
+调用关系：`generate-forest-example.mjs` 依赖 `createDefaultProject`、`stringifyProject`、`validateProject`，`generate-crop-example.mjs` 至少依赖前两者（generate-crop-example.mjs:22）；森林脚本再依赖 `vehicle-lineup.mjs` 与 `compact-obj.mjs`（generate-forest-example.mjs:30-31、49）。`generate-forest-example.mjs` 缺省输出到 `tests/002-rainforest/forest`，`--vehicles` 缺省写本机路径 `D:/cases/streamstudio/vehicle-tarp/forest`，可用命令行目录或环境变量 `STREAM_STUDIO_VEHICLE_FOREST_DIR` 覆盖（generate-forest-example.mjs:37-40）。`generate-crop-example.mjs` 需要已构建的 `models/bin_x64/Release/defined/meteo.txt`（文件头 14-15 行）。
 
 `vehicle-lineup.mjs` 的契约：`spots` 必须正好 11 个，顺序为 1 个裸车、5 个棚下车位、5 个篷布车位（vehicle-lineup.mjs:174、178）；车辆网格组名 Windows、Black、Grey、Headlights、TailLights 与 `part_N__covered_car` 必须与 `project-schema.js` 的车辆绑定规则一致（文件头 18-20 行）；`energyBalance` 为真时棚布与篷布使用 `tarp_fabric` 材料，其余模式用 `vehicle_material`（行 172-173、197-198）。调用前 `exampleRoot/models` 与 `positions` 目录须已存在（行 170-171）。
 
@@ -3214,8 +3215,8 @@ prepareRuntimeSceneProject
 | 路径 | 内容 | 性质 |
 | --- | --- | --- |
 | tools/case005（11 个文件） | pv_case005.py 准备与运行两个 eFacetEB 场景；pv_media005.py、pv_layout005.py、refine_spatial005.py 出图与 0.25 m 补算；export_case005.mjs 补渲染热红外 TIFF；publish、compact、verify、finalize 四个发布与校验脚本；case005_resources.py 与 case005.* 为网页资源 | 一次性案例脚本，数据根为仓库外 `D:/cases/StreamStudio/case005`，不可在干净检出上直接运行 |
-| tools/stream-inverse | stream_inverse.py（465 行）：autograd 可微单像元热红外正向链与 Gauss–Newton 反演；命令行 `--demo`、`--export-sample`、`--sample`；样本 JSON 结构见其 README | 研究原型，尚未并入 stream.exe |
-| tools/histream-ml（`hsml/` 四个模块 + 六个入口脚本） | `params.py` 参数空间（v1/v2）与写入工程/气象文件；`engine.py` 运行 `histream.exe eFacetEB`、压成类别均值观测向量、读引擎内切线敏感度（`control.facetSensitivity`）为雅可比；`surrogate.py` MLP 集成训练/评估、交叉验证残差与收缩协方差、ONNX 导出；`inversion.py` 白化 MAP、Laplace 后验、信赖域引擎校正、只用引擎的 Levenberg–Marquardt；入口 `gen_dataset.py`、`train_surrogate.py`、`check_gradients.py`、`invert.py`、`osse_stats.py`、`osse_engine.py` | 研究原型，只覆盖 `feb_crop`；不接服务端；需要独立 venv 安装 PyTorch，见其 README |
+| python/stream-inv/examples/autograd-demo | stream_inverse.py（465 行）：autograd 可微单像元热红外正向链与 Gauss–Newton 反演；命令行 `--demo`、`--export-sample`、`--sample`；样本 JSON 结构见其 README | 研究原型，尚未并入 stream.exe |
+| python/stream-proxy（`hsml/` 四个模块、六个研究 CLI 与一个权重导出 CLI） | `params.py` 参数空间（v1/v2）与写入工程/气象文件；`engine.py` 运行 `stream-engine.exe eFacetEB`、压成类别均值观测向量、读引擎内切线敏感度（`control.facetSensitivity`）为雅可比；`surrogate.py` MLP 集成训练/评估、交叉验证残差与收缩协方差、ONNX 导出；`inversion.py` 白化 MAP、Laplace 后验、信赖域引擎校正、只用引擎的 Levenberg–Marquardt；入口 `gen_dataset.py`、`train_surrogate.py`、`check_gradients.py`、`invert.py`、`osse_stats.py`、`osse_engine.py`、`export_streamjax.py` | 研究原型，只覆盖 `feb_crop`；不接服务端；需要独立 venv 安装 PyTorch，见其 README |
 | tools/facet_result.py、facet_document.py | FacetRT 与 FacetEB 结果读取：`facet_result.load(path, mmap)` 读 JSON 或二进制，`facet_document.read_document(path, only, mmap)` 读结果文档，格式见 docs/facet-binary-output.md | 被 regression/compare.py 引用（compare.py:36-37） |
 
 `validate-obj-library.mjs`（53 行）与 `check-facet-par-output.py`（45 行）属检查类：前者逐个 catalog 模型核对文件存在、顶点与三角形非零、三角形数（每个 f 行按边数减 2 累计）与 catalog 一致（validate-obj-library.mjs:22-36），并检查 `defaultSets` 引用的模型存在且 `recommended` 为真（行 39-46），失败时退出码为 1（行 48-51）；后者检查 `process/facetpar_T=*.json` 的格式与物理边界。`compare-facet-outer-stomata.py`（121 行）对比同一 144 株作物场景的多次 FacetEB 运行，场景常量硬编码（958 面元每株、中心 9 株、面元 62764、正午 token）。
@@ -3249,7 +3250,7 @@ Node 类，运行方式均为 `node --test <文件>`，不含引擎：
 | test-vehicle-parts.mjs | 车辆网格绑定表、splitVehicleObj 拆组、车体材料、validateProject 与 projectToXml 部件标签；直接 `node tools/test-vehicle-parts.mjs` 运行 |
 | stream-server-test-helpers.mjs | 非测试文件，提供 `makeService`、`fakeEngine`、`waitFor`，被两个 stream-server 测试使用（stream-server-test-helpers.mjs:17、36、46） |
 
-Python 类（pytest，调用真实 `models/bin_x64/Release/stream.exe`，需要 GDAL、numpy；环境变量 `STREAM_RUNTIME` 指引擎目录，`STREAM_FIX_CASE` 指算例目录，缺省 `assets/examples/modis_beijing_eb`，test-stream-fixes-20261121.py:37-38）：
+Python 类（pytest，调用真实 `models/bin_x64/Release/stream.exe`，需要 GDAL、numpy；环境变量 `STREAM_RUNTIME` 指引擎目录，`STREAM_FIX_CASE` 指算例目录，缺省 `tests/005-modis-beijing-eb`，test-stream-fixes-20261121.py:37-38）：
 
 | 文件 | 覆盖内容 |
 | --- | --- |
@@ -3357,7 +3358,7 @@ assets 共约 290 个文件、311.6 MiB（本机统计），子目录与索引�
 
 obj-library 目录条目 `id、label、category、objectType、file、dimensions、triangles、sourcePack、license` 为基本字段，推荐模型另有 `qualityTier、recommended、usage`，部分有 `spectralPreset、thermalPreset、materialPreset`（assets/obj-library/catalog.json:21-37）。`defaultSets` 定义太阳能设施、植被、车辆、船舶的 typical 列表与 simple 单项（同文件 11-16 行）。stage 阶段会据排除结果改写 `defaultSets`（stage-package-assets.mjs:119-124），因此改动 `defaultSets` 时 id 必须真实存在，`validate-obj-library.mjs` 会校验。
 
-示例目录里的 `output/` 属生成物，被 `.gitignore:28` 与 stage 规则同时排除；工程内相对路径以示例目录为基准，引用共享库时写成以 `assets/` 开头的路径，由服务端解析到资源根（generate-forest-example.mjs:48；regression/prepare.mjs:85-92 的同类逻辑）。仓库根 `tests/research-cases` 存放研究案例工程，输入按内容去重、路径均为相对路径、必须整体复制到纯英文可写路径使用（tests/research-cases/README.md:5），与被忽略的 `.test/` 不是同一位置（docs/development-and-release.md:8）。
+示例目录里的 `output/` 属生成物，被 `.gitignore` 的 `tests/**/output/` 与 stage 规则同时排除（内置示例自 2026-11-27 起在 `tests/` 下，由 `stage-package-assets.mjs` 的 `stageExamples` 按 `tests/catalog.json` 整理到 `.packaging/tests/`，服务端 `EXAMPLES_ROOT` 为 `<资源根>/tests`）；工程内相对路径以示例目录为基准，引用共享库时写成以 `assets/` 开头的路径，由服务端解析到资源根（generate-forest-example.mjs:48；regression/prepare.mjs:85-92 的同类逻辑）。仓库根 `tests` 存放全部案例工程（内置示例与研究案例，编号 001–007，正向与反演同目录），研究案例 001–004 的输入按内容去重、路径均为相对路径、必须整体复制到纯英文可写路径使用（tests/README.md:5），与被忽略的 `.test/` 不是同一位置（docs/development-and-release.md:8）。
 
 ### 8.11 docs 目录文档索引
 
@@ -3384,7 +3385,7 @@ obj-library 目录条目 `id、label、category、objectType、file、dimensions
 7. 想新增 pytest 测试：复用 `test-stream-fixes-20261121.py` 的 `run`、`eb_config`、`rt_config`，用 `STREAM_RUNTIME` 指向引擎目录；文件名含连字符，导入需按路径（importlib）。
 8. 想新增引擎回归算例：在 `tools/regression/cases.mjs` 的 `CASES` 增加条目（名称前缀 rt、vrt、veb、frt、feb 决定模式归类），Facet 模式结果文件名由 `FACET_OUTPUT` 给出；改完需重跑 prepare，并重做基线。
 9. 想验证性能改动不改结果：用 `compare.py --tolerance 1e-4`，但 FacetEB 收敛与迭代数变化不会触发失败，需人工看 `[CHANGED, not gated]` 汇总。
-10. 想更新内置示例：改对应 `generate-*.mjs` 后重新生成，确认 `assets/examples/catalog.json` 与示例 README 同步；示例变化会使回归基线失效。
+10. 想更新内置示例：改对应 `generate-*.mjs` 后重新生成，确认 `tests/catalog.json` 与示例 README 同步；示例变化会使回归基线失效。
 11. 想新增 OBJ 模型：放入 `assets/obj-library/<类别>/`，在 `catalog.json` 补条目并写准确的 `triangles`，运行 `npm run validate:assets`；该校验只检查目录到文件方向，不会发现未登记的 OBJ。
 12. 想重新生成大气 LUT：确认 MODTRAN 目录无并行任务，运行 `npm run lut:modtran`（脚本会临时改写 `mod5root.in`，结束时自动恢复，modtran-lut.mjs:188-191）；采样轴改动会改变运行次数与 CSV 行数，需同步确认引擎读取该 CSV 的列约定。
 13. 想新增纹理或光谱类资产：写入对应库并更新 `catalog.json`，纹理 `sha256` 须与文件一致（generate-tarp-assets.py 会自动计算）。

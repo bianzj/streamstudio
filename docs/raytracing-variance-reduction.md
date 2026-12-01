@@ -43,7 +43,7 @@
 
 ## 4. 验证与数据
 
-引擎：本次修改后的 `histream.exe`；基线：修改前引擎。场景：`rt_crop`（`assets/examples/crop_gpp_npp`，20 m 玉米，256² 像元，波段 475/560/668/717/842/10500 nm，太阳天顶角 30°，`raytracingDepth` 16）与 `rt_urban`（城市街区，周期 20，256²，660/860/10500 nm）。
+引擎：本次修改后的 `histream.exe`；基线：修改前引擎。场景：`rt_crop`（`tests/001-maize/crop_gpp_npp`，20 m 玉米，256² 像元，波段 475/560/668/717/842/10500 nm，太阳天顶角 30°，`raytracingDepth` 16）与 `rt_urban`（城市街区，周期 20，256²，660/860/10500 nm）。
 
 **legacy 逐位一致**（MD5 与基线引擎相同）：`rt_crop` 256² 16 采样（含热红外与仅可见光两种波段）、`rt_crop` 1024² 64 采样、`rt_urban` 256² 16 采样、`rt_urban` 仅可见光 1024² 128 采样。
 
