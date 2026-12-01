@@ -1,0 +1,52 @@
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <exception>
+#include <mutex>
+#include <stdexcept>
+
+namespace histream::cpu {
+
+// A running chunk can finish after cancellation or failure. A callback exception
+// is rethrown on the caller's thread after all OpenMP workers finish.
+template <typename Body>
+bool parallelRanges(std::size_t count, std::size_t grain, int threads, Body&& body,
+                    const std::atomic<bool>* cancelled = nullptr)
+{
+    if (count == 0) return true;
+    if (threads < 1) throw std::invalid_argument("OpenMP thread count must be positive");
+    if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;
+    grain = (std::max)(std::size_t{1}, grain);
+    std::atomic<std::size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr failure;
+    std::mutex failureMutex;
+    const auto stopped = [&] {
+        return failed.load(std::memory_order_relaxed) || (cancelled && cancelled->load(std::memory_order_relaxed));
+    };
+#pragma omp parallel num_threads(threads)
+    {
+        while (!stopped()) {
+            auto begin = next.load(std::memory_order_relaxed);
+            if (begin == count) break;
+            const auto end = begin + (std::min)(grain, count - begin);
+            if (!next.compare_exchange_weak(begin, end, std::memory_order_relaxed)) continue;
+            try {
+                body(begin, end);
+            } catch (...) {
+                const std::lock_guard<std::mutex> lock(failureMutex);
+                if (!failure) failure = std::current_exception();
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+    return !cancelled || !cancelled->load(std::memory_order_relaxed);
+}
+
+void applyThreadCount(int threads);
+
+} // namespace histream::cpu

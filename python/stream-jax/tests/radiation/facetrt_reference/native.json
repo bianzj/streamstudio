@@ -1,0 +1,21 @@
+{
+  "backend": "Vulkan GPU",
+  "quantity": "reflectance and spectral radiance",
+  "units": "band-dependent",
+  "execution": {"bandNormalization":"gpu","graphBuild":"gpu","outputFormat":"json","radiation":"gpu","radiationProduct":"spectral","resultWriting":"cpu","spectralConvergence":"gpu","spectralOptics":"gpu","spectralStateDeviceResident":true,"spectralTables":"cpu once per material and band","surfaceStates":"gpu","visibility":"ray-query"},
+  "quality": {"visibilityBackend":"ray-query","receivingSides":10,"zeroVisibilitySampleSides":0,"zeroVisibilitySamples":0},
+  "spectralVerification": {"enabled":true,"bandsChecked":2,"status":"PASS","maxAbsOptics":0,"maxAbsRawRadiosity":0,"maxAbsSurfaceStates":0,"maxAbsOutput":0,"maxAbsIterationCountDifference":0,"sameGraphAndSunlit":true},
+  "facetCount": 9,
+  "leafFacetCount": 1,
+  "vertexPositions": [-0.649999976,0.5,-0.550000012,-0.449999988,0.560000002,0.649999976,0.649999976,0.779999971,0.25,-1,-0.00999999978,-1,0,-0.00999999978,0,0,-0.00999999978,-1,-1,-0.00999999978,-1,-1,-0.00999999978,0,0,-0.00999999978,0,0,-0.00999999978,-1,1,-0.00999999978,0,1,-0.00999999978,-1,0,-0.00999999978,-1,0,-0.00999999978,0,1,-0.00999999978,0,-1,-0.00999999978,0,0,-0.00999999978,1,0,-0.00999999978,0,-1,-0.00999999978,0,-1,-0.00999999978,1,0,-0.00999999978,1,0,-0.00999999978,0,1,-0.00999999978,1,1,-0.00999999978,0,0,-0.00999999978,0,0,-0.00999999978,1,1,-0.00999999978,1],
+  "graph": {"directedEdges":16,"closureError":0,"fragmentOverflow":0,"hashOverflow":0,"lowerBoundary":{"groundEscapeAreaFraction":0.1463412046432495,"groundEscapeFraction":0.1463412046432495,"groundEscapeGroundFraction":0.0,"groundEscapeMaxFraction":0.2795217037200928,"groundEscapeSides":2,"groundFacets":8,"inactiveGroundSides":8,"objectSkyFraction":0.5}},
+  "timing": {"totalMs":262.4581,"setupMs":29.3649,"setupStages":{"objReadMs":3.9783,"instanceExpandMs":0.0091,"placements":1,"groundMs":0.0095,"finalizeMs":0.0091},"gpuInitMs":227.579,"visibilityMs":19.6187,"visibilityStages":{"backend":"ray-query","accelerationBuildMs":3.11360002,"passesMs":10.2618999,"countReadbackMs":1.04170001,"graphBuild":"gpu","csrBuildMs":4.21519995,"finalizeMs":3.13059998},"sunlightMs":1.7437,"opticsPrepMs":1.91,"solveMs":13.4694,"diffuseBaselineMs":1.0134,"outputReadMs":0.217,"bandSolves":[{"band":0,"thermal":false,"warmStart":false,"iterations":64,"ms":2.1144},{"band":1,"thermal":true,"warmStart":false,"iterations":64,"ms":1.0908}],"outputWriteMs":             0.262,"wallMs":           292.085},
+  "iterations": 64,
+  "maxDelta": 0,
+  "wavelengths": [680,10500],
+  "sunlit": [1,0,0.643492281,0,0.890969574,0,0.99749732,0,0.41568619,0,0.804819882,0,1,0,0.815057397,0,0.923871994,0],
+  "radiosity": [0.358978719,0.240024731,0.212522253,0,0.255314142,0,0.278265476,0,0.171271235,0,0.236875713,0,0.277078211,0,0.243072152,0,0.261509985,0],
+  "lightEnhancement": [0.232961938,0.153659031,0.119760826,0,0.165813327,0,0.179912701,0,0.0797191039,0,0.154256359,0,0.182424888,0,0.150570124,0,0.171296135,0],
+  "bandRadiosity": [0.358978719,0.240024731,0.212522253,0,0.255314142,0,0.278265476,0,0.171271235,0,0.236875713,0,0.277078211,0,0.243072152,0,0.261509985,0,11.4906492,11.8344898,9.5523138,9.12228394,9.92176533,9.46154118,9.98582745,9.60757637,9.2512207,8.80999279,9.86739254,9.34344292,10.0235176,9.61100769,9.78990746,9.35747623,9.96026802,9.50664711],
+  "bandStates": [0.358978719,0.150143638,0.240024716,0.132238865,0.276242256,0.0975083187,0,0,0.274801582,0.0960676149,0,0,0.278712809,0.0999788418,0,0,0.27570796,0.0969739854,0,0,0.27176103,0.0930270776,0,0,0.277078211,0.0983442515,0,0,0.276127666,0.0973937064,0,0,0.275116652,0.0963826776,0,0,11.4906492,7.68596125,11.8344898,8.02980232,10.0410376,8.67017365,9.61100769,8.24014378,10.0712318,8.70036793,9.61100769,8.24014378,9.98925877,8.61839485,9.61100769,8.24014378,10.0522356,8.68137169,9.61100769,8.24014378,10.1349573,8.7640934,9.61100769,8.24014378,10.0235176,8.65265369,9.61100769,8.24014378,10.0434389,8.672575,9.61100769,8.24014378,10.0646286,8.69376469,9.61100769,8.24014378]
+}

@@ -1,0 +1,197 @@
+"""Prescribed angular cuts through a ground voxel and a homogeneous turbid foliage voxel."""
+from pathlib import Path
+import re
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from streamjax.radiation.voxel_eb import VoxelEBLight, VoxelEBOptics, voxel_eb_longwave, voxel_eb_shortwave
+from streamjax.radiation.voxel_rt import VoxelOptics, VoxelScene
+
+
+WAVE = np.array([400., 575., 700., 875.])
+BEAM = np.array([15., 220., 40., 160.])
+SKY = np.array([8., 32., 4., 21.])
+TRANSMISSION = np.array([[0., 0., 0., 0.], [.02, .07, .09, .39]])
+REFLECTION = np.array([[.14, .13, .17, .26], [.08, .13, .19, .44]])
+POINT = np.array([1.31, .42, .95, 304.2, 292.4, 327., .89, 1.06])
+
+
+def column_model(p, lighting, orders=0):
+    lad,g,emis,ts,th,sky_lw,beam_gain,albedo_gain = p
+    ids = jnp.arange(2).reshape((1,2,1))
+    scene = VoxelScene(ids, jnp.zeros(3), jnp.ones(3), lad, ids == 0, ts, th)
+    sw = VoxelOptics(REFLECTION * albedo_gain, jnp.asarray(TRANSMISSION), leaf_projection=g)
+    optics = VoxelEBOptics(sw, jnp.array([.035, 1.-emis]), jnp.array([.015, 0.]))
+    directions = jnp.array([[0.,1.,0.],[0.,-1.,0.]])
+    light = VoxelEBLight(directions[0], BEAM*beam_gain, jnp.asarray(SKY), sky_lw)
+    if lighting == "thermal":
+        return voxel_eb_longwave(scene,optics,light,WAVE,diffuse_directions=directions).ravel()
+    sw = voxel_eb_shortwave(scene,optics,light,WAVE,diffuse_directions=directions,scattering_orders=orders,
+                            spectral_packet_size=3)
+    r = sw.radiation
+    return jnp.stack([x.ravel() for x in (sw.solar_visibility,sw.sunlit_fraction,r.direct_shortwave,
+                                         r.diffuse_shortwave,r.direct_par,r.diffuse_par)])
+
+
+def reference(p, lighting):
+    # voxelrad_solar.comp: trace from the solid upper face or from the leaf
+    # centre, multiplying leaf Beer transmittance for each crossed segment.
+    lad,g,emis,ts,th,sky_lw,beam_gain,albedo_gain = p
+    solar = np.exp(-lad * g * np.array([1.,.5]))
+    if lighting == "thermal":
+        # voxelrad_diffuse_TIR_single.comp: temperature-weighted emission
+        # and attenuated sky or solid contribution at the two vertical ordinates.
+        black = 5.6704*(solar*(ts/100.)**4 + (1.-solar)*(th/100.)**4)
+        above_ground = black[1]*(1.-solar[0]) + sky_lw*solar[0]
+        above_leaf = black[1]*(1.-solar[1]) + sky_lw*solar[1]
+        below_leaf = black[1]*(1.-solar[1]) + .985*black[0]*solar[1]
+        return np.array([.95*above_ground, emis*(above_leaf+below_leaf)])
+    # voxelrad_direct_VNIR.comp: the sunlight conditional direct bands
+    # use projected leaf/solid area. The ground sky traverses the full
+    # crown, the leaf upper hemisphere traverses half its own cell.
+    a = 1.-albedo_gain*REFLECTION-TRANSMISSION
+    direct = a*(BEAM*beam_gain)*np.array([[1.],[g]])
+    diffuse = a*SKY*solar[:,None]
+    photons = np.where(WAVE<=700.,WAVE/119.626565638697,0.)
+    return np.stack([solar,solar,direct.sum(axis=1),diffuse.sum(axis=1),direct@photons,diffuse@photons])
+
+
+@pytest.mark.parametrize("lighting", ["shortwave","thermal"])
+def test_two_ordinate_column_fluxes_and_gradients(lighting):
+    with jax.experimental.enable_x64():
+        run = jax.jit(lambda p: column_model(p,lighting))
+        for scale in [0., 1., 5.]:
+            p = POINT.copy()
+            p[0] *= scale
+            np.testing.assert_allclose(run(p),reference(p,lighting),atol=1e-8,rtol=1e-9)
+        jac = jax.jacfwd(run)(POINT)
+        steps = np.diag(1e-5*np.maximum(np.abs(POINT),1.))
+        fd = np.stack([(reference(POINT+dx,lighting)-reference(POINT-dx,lighting))/(2.*dx[i])
+                       for i,dx in enumerate(steps)],axis=-1)
+        np.testing.assert_allclose(jac,fd,atol=1e-7,rtol=1e-7)
+
+
+def test_solar_ray_stops_at_first_dense_leaf_or_blocker():
+    # Starting at the ground face, optical depth 10 is reached on leaving
+    # the first leaf. Only a blocker at that same crossing can take priority.
+    with jax.experimental.enable_x64():
+        ids = jnp.zeros((1,4,1),dtype=jnp.int32)
+        def visibility(lad, top):
+            y = jnp.arange(4).reshape(ids.shape)
+            scene = VoxelScene(ids, jnp.zeros(3), jnp.ones(3), lad, (y==0)|(y==top), 301., 297.)
+            optics = VoxelEBOptics(VoxelOptics(jnp.array([[.1]]),jnp.array([[.1]]),leaf_projection=.5), .05)
+            directions = jnp.array([[0.,1.,0.],[0.,-1.,0.]])
+            light = VoxelEBLight(directions[0], 60., 12., 318.)
+            out = voxel_eb_shortwave(scene,optics,light,jnp.array([600.]),scattering_orders=0,
+                                     diffuse_directions=directions)
+            return out.solar_visibility[0,0,0]
+        run = jax.jit(visibility)
+        for blocker,expected in [(-1,np.exp(-10.)),(1,0.),(2,0.),(3,np.exp(-10.))]:
+            np.testing.assert_allclose(run(20.,blocker),expected,atol=1e-14)
+        np.testing.assert_allclose(jax.grad(run)(20.,3),-.5*np.exp(-10.),atol=1e-14)
+
+
+def scattered_reference(p, orders):
+    """Two-stream reduction of voxelrad_scattering_VNIR.comp, in native pi*L units.
+
+    An antipodal vertical pair makes the spherical leaf reflection matrix
+    diagonal in propagation directions. Transmission couples opposite sides.
+    """
+    lad,g,_,_,_,_,beam_gain,albedo_gain = p
+    gap = np.exp(-.5*lad*g)
+    rho_leaf,rho_ground = albedo_gain*REFLECTION[1],albedo_gain*REFLECTION[0]
+    tau = TRANSMISSION[1]
+    ground_up = gap**2 * SKY
+    leaf_up, leaf_down = gap*SKY, np.zeros_like(SKY)
+    ground_total,leaf_total = ground_up.copy(),leaf_up.copy()
+    for order in range(orders):
+        beam = beam_gain*BEAM if order == 0 else np.zeros_like(BEAM)
+        ground_source = rho_ground*(2.*ground_up + gap**2*beam)
+        # N/4=1/2 for the two discrete directions.
+        source_down = tau*(leaf_up+.5*gap*beam)+rho_leaf*leaf_down
+        source_up = rho_leaf*(leaf_up+.5*gap*beam)+tau*leaf_down
+        ground_up = (1.-gap**2)*source_down
+        leaf_up = (1.-gap)*source_down
+        leaf_down = (1.-gap)*source_up+gap*ground_source
+        ground_total += ground_up
+        leaf_total += leaf_up+leaf_down
+    absorption = (1.-albedo_gain*REFLECTION-TRANSMISSION)*np.stack([ground_total,leaf_total])
+    photons = np.where(WAVE<=700.,WAVE/119.626565638697,0.)
+    return np.stack([absorption.sum(axis=1),absorption@photons])
+
+
+@pytest.mark.parametrize("orders", [1,3])
+def test_directional_scattering_orders_against_two_stream_shader(orders):
+    with jax.experimental.enable_x64():
+        run = jax.jit(lambda p: column_model(p,"shortwave",orders)[jnp.array([3,5])])
+        np.testing.assert_allclose(run(POINT),scattered_reference(POINT,orders),atol=1e-8,rtol=1e-9)
+        jac = jax.jacfwd(run)(POINT)
+        steps = np.diag(1e-5*np.maximum(np.abs(POINT),1.))
+        fd = np.stack([(scattered_reference(POINT+dx,orders)-scattered_reference(POINT-dx,orders))/(2.*dx[i])
+                       for i,dx in enumerate(steps)],axis=-1)
+        np.testing.assert_allclose(jac,fd,atol=1e-7,rtol=1e-7)
+
+
+def native_ordinates():
+    path = Path(__file__).resolve().parents[4] / "models/engine/shared/shader/histream/global.glsl"
+    block = path.read_text(encoding="utf-8").split("const vec3 DIFFUSE_DIRECTIONS[64] = {")[1].split("};")[0]
+    return np.array([[float(v) for v in row.split(",")] for row in re.findall(r"vec3\(([^)]+)\)",block)])
+
+
+def cross_voxels(origin, direction, ids):
+    """Sort exact ray/box-face intersections, independent of the JAX DDA."""
+    crossings = [0.]
+    for axis in range(3):
+        if abs(direction[axis]) > 1e-12:
+            distances = (np.arange(ids.shape[axis]+1)-origin[axis])/direction[axis]
+            crossings.extend(distances[distances>1e-10])
+    times = np.unique(crossings)
+    for start,stop in zip(times,times[1:]):
+        centre = np.floor(origin+.5*(start+stop)*direction).astype(int)
+        if np.any(centre<0) or np.any(centre>=ids.shape):
+            break
+        yield tuple(centre),stop-start
+
+
+def test_oblique_solar_and_diffuse_exchange_on_3d_grid():
+    ids = np.full((3,3,3),-1)
+    ids[:,0,:] = 0
+    ids[1,1,1],ids[2,1,1],ids[1,2,1],ids[0,2,2] = 1,0,1,1
+    density = np.arange(ids.size).reshape(ids.shape)/16+.15
+    receiver = (1,0,1)
+    position = np.array(receiver)+[.5,1.,.5]
+    angles = native_ordinates()
+    sun = np.array([.32,.94,-.13])
+    sun /= np.linalg.norm(sun)
+
+    def native(leaf, projection):
+        def gap(d):
+            depth = 0.
+            for cell,length in cross_voxels(position,d,ids):
+                if ids[cell] == 0 and cell != receiver:
+                    return 0.
+                if ids[cell] == 1:
+                    depth += projection*leaf*density[cell]*length
+            return np.exp(-depth)
+        up = angles[angles[:,1]>0.]
+        weights = up[:,1]/sum(up[:,1])
+        return np.array([gap(sun),sum(w*gap(d/np.linalg.norm(d)) for w,d in zip(weights,up))])
+
+    def model(params):
+        leaf,g = params
+        scene = VoxelScene(jnp.asarray(ids),0.,1.,leaf*density,ids==0,301.,297.)
+        sw = VoxelOptics(jnp.full((2,1),.1),jnp.zeros((2,1)),leaf_projection=g)
+        optics = VoxelEBOptics(sw,.05)
+        light = VoxelEBLight(jnp.asarray(sun),30.,100.,330.)
+        r = voxel_eb_shortwave(scene,optics,light,jnp.array([580.]),scattering_orders=0)
+        return jnp.stack([r.sunlit_fraction[receiver],r.radiation.diffuse_shortwave[receiver]/90.])
+
+    with jax.experimental.enable_x64():
+        p = np.array([.87,.48])
+        run = jax.jit(model)
+        np.testing.assert_allclose(run(p),native(*p),atol=1e-7,rtol=1e-7)
+        fd = np.column_stack([(native(*(p+dx))-native(*(p-dx)))/(2.e-5) for dx in np.eye(2)*1e-5])
+        np.testing.assert_allclose(jax.jacrev(run)(p),fd,atol=1e-7,rtol=1e-7)

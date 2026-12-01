@@ -21,12 +21,18 @@ files:
   - src/renderer/src/project-schema.js
   - src/renderer/src/project-unified.js
   - src/renderer/src/material-specular.js
+  # 服务端运行期 import 的模块（能量平衡阈值与引擎退出码），必须随包进 asar。
+  - src/renderer/src/energy-convergence.js
+  - src/renderer/src/engine-protocol.generated.js
   - package.json
 extraResources:
   - from: gui
     to: gui
   - from: .packaging/assets
     to: assets
+  # Built-in examples (tests/catalog.json), staged by tools/stage-package-assets.mjs; the server reads <resources>/tests.
+  - from: .packaging/tests
+    to: tests
   - from: models/bin_x64/Release
     to: engine
     filter:
@@ -35,7 +41,7 @@ extraResources:
       - "!**/*.lib"
       - "!**/*.exp"
       - "!**/*.ilk"
-      - "!stream_old_audit.exe"
+      - "!{histream,histream-usd,stream,stream_old_audit}.exe"
       - "!.analysis{,/**/*}"
       - "!log_nvprosample.txt"
       - "!shader/cases/**/*.spv"
@@ -66,6 +72,10 @@ extraResources:
     to: src/renderer/src/project-schema.js
   - from: src/renderer/src/material-specular.js
     to: src/renderer/src/material-specular.js
+  - from: src/renderer/src/energy-convergence.js
+    to: src/renderer/src/energy-convergence.js
+  - from: src/renderer/src/engine-protocol.generated.js
+    to: src/renderer/src/engine-protocol.generated.js
   - from: design/branding/stream-studio-logo.ico
     to: branding/stream-studio.ico
 win:

@@ -9,7 +9,7 @@
 #   2. 拼出 C++ 测试程序（含冻结的 C4 参考值，来自 diagnose-maize-hot-leaf.py 的独立 CO2/能量闭合）
 #   3. 检查：C4 参考值、夜间截距的局地摩尔体积转换、零截距解析解、C3/C4 阻抗范围 [1, 625000] s m-1
 #   4. 调用 cl 编译并运行，失败即抛出非零退出码
-# 与其他文件：依赖 models/histream/src/facetrt/facetrtcore.cpp 与 leafbiochemistry.h。
+# 与其他文件：依赖 models/engine/shared/physics/facetrtcore.cpp 与 leafbiochemistry.h。
 # ==========================================================================
 
 """Compile the actual anonymous-namespace Collatz function for focused tests.
@@ -23,7 +23,7 @@ import pathlib
 import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-source = (ROOT/'models/histream/src/facetrt/facetrtcore.cpp').read_text(encoding='utf-8')
+source = (ROOT/'models/engine/shared/physics/facetrtcore.cpp').read_text(encoding='utf-8')
 
 
 # 作用：返回 facetrtcore.cpp 中以 signature 开头的函数全文（从签名到匹配的右花括号）。
@@ -41,15 +41,25 @@ def function(signature):
 
 # 测试程序头部：包含生物化学头文件并拼接被测函数（保持原实现不变）。
 harness = r'''
-#include "../models/histream/src/facetrt/leafbiochemistry.h"
+#include "../models/engine/shared/physics/leafbiochemistry.h"
+#include "../models/engine/shared/physics/energyphysics.h"
 #include <limits>
 #include <iostream>
 #include <string>
 using facetbio::LeafBiochemistry;
+constexpr float kSurfaceTemperatureMin = facetphysics::surfaceTemperatureMinK;
+constexpr float kSurfaceTemperatureMax = facetphysics::surfaceTemperatureMaxK;
 '''
 for signature in ['float saturationVaporPressure(', 'double quadraticRoot(', 'float leafStomatalResistance(']:
     harness += function(signature) + '\n'
 harness += r'''
+float resistance(const LeafBiochemistry& leaf, float temperature, float par, float vapor,
+                 float pressure, float depth, float co2) {
+    const auto density = pressure * 100.0 * (physconst::kMolarMassAir * 1e-3)
+                       / (8.314 * temperature);
+    return leafStomatalResistance(leaf, temperature, par, vapor, pressure, depth, co2, density);
+}
+
 void near(double actual, double expected, double tolerance, const char* message) {
     if (!std::isfinite(actual) || std::abs(actual-expected)>tolerance)
         throw std::runtime_error(std::string(message)+": "+std::to_string(actual)+" vs "+std::to_string(expected));
@@ -60,12 +70,12 @@ int main() try {
     leaf.ballBerry0=.01f; leaf.rdParam=.012f; leaf.kV=.7f;
     const float t=310.2758280046f;
     const float vapor=.6486143940961258f*saturationVaporPressure(t);
-    near(leafStomatalResistance(leaf,t,1706.2763443f,vapor,839,-.6481104262f,380),
+    near(resistance(leaf,t,1706.2763443f,vapor,839,-.6481104262f,380),
          134.5861879943,.04,"C4 diffusion and Ball-Berry closure");
     // In darkness only the intercept remains; its velocity conversion must use
     // the same local molar volume as the assimilation-dependent conductance.
     for (float pressure : {700.f, 1013.f})
-        near(leafStomatalResistance(leaf,300,0,15,pressure,-.5,380),
+        near(resistance(leaf,300,0,15,pressure,-.5,380),
              pressure*100/(.01*8.314*300),.01,"Night intercept conversion");
     // Zero intercept has an analytic Ci; independently evaluate its C4 A.
     leaf.ballBerry0=0;
@@ -76,11 +86,11 @@ int main() try {
     const double vs=vmax/56*1e6*ci*1e-6*pressure*.001;
     const double a=quadraticRoot(.98,-(v+vs),v*vs,false)-.012*vmax/(1+std::exp(1.3*(temp-328)));
     const double expected=pressure*100/(8.314*temp)/(4*a*rh/380);
-    near(leafStomatalResistance(leaf,temp,apar,rh*saturationVaporPressure(temp),pressure,depth,380),
+    near(resistance(leaf,temp,apar,rh*saturationVaporPressure(temp),pressure,depth,380),
          expected,.02,"Zero intercept uses local molar density");
     for (int type : {3,4}) for (float rhTest : {.05f,.4f,.9f}) {
         leaf.type=type; leaf.ballBerry0=.01f;
-        const float r=leafStomatalResistance(leaf,310,1500,rhTest*saturationVaporPressure(310),839,-.5,380);
+        const float r=resistance(leaf,310,1500,rhTest*saturationVaporPressure(310),839,-.5,380);
         if (!std::isfinite(r)||r<1||r>625000) throw std::runtime_error("Invalid C3/C4 resistance");
     }
     std::cout << "PASS: Collatz nonzero/zero intercept, local gas conversion, darkness and C3/C4 bounds\n";

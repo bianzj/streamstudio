@@ -1,0 +1,39 @@
+// ==========================================================================
+// 文件：fluid_lbm_commit.comp
+// 功能：LBM 时间步的“提交”：把 fluid_lbm.comp 写入的 B 缓冲区（新分布、速度、标量）
+//       复制回 A 缓冲区，作为下一步的输入（双缓冲，避免同一步内读写冲突）。
+// 主要步骤：每个流体格一个线程，复制 19 个方向的分布 fluidLbmB→fluidLbmA，
+//       再复制 fluidVelocityB→A、fluidScalarB→A；网格未启用（grid.w == 0）时直接返回。
+// 注意：fluidDensity 在 fluid_lbm.comp 中已直接写入，不需要在这里复制。
+// ==========================================================================
+
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#define VOXELLST
+#include "../bindingLayout.h"
+#include "../global.glsl"
+
+layout(local_size_x = GROUP_SIZEX) in;
+
+// 模块：双缓冲提交。必须在 fluid_lbm.comp 全部完成后（同步屏障之后）再调度，
+// 否则会读到尚未写完的 B 缓冲区。
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    uint count = uint(fluidParameters.grid.x * fluidParameters.grid.y
+                      * fluidParameters.grid.z);
+    if (index >= count || fluidParameters.grid.w == 0) return;
+
+    uint first = index * 19u;
+    for (uint direction = 0u; direction < 19u; ++direction) {
+        fluidLbmA[first + direction] = fluidLbmB[first + direction];
+    }
+    fluidVelocityA[index] = fluidVelocityB[index];
+    fluidScalarA[index] = fluidScalarB[index];
+}

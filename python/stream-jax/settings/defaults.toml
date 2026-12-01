@@ -1,0 +1,1058 @@
+# HiStream / STREAM 引擎默认设置
+#
+# 内容：物理常数（const）、模型参数（param）、限幅（limit）、收敛阈值（tol）、过程控制（control）、
+#       方法选择（method）、变量名映射（names）。
+#
+# 分层（后者覆盖前者的同名键）：
+#   FacetEB  fe：common → hs → fe
+#   VoxelEB  ve：common → hs → ve
+#   STREAM   st：common → st
+#   之后依次是用户文件、调用时的 overrides。用户文件与 overrides 只能改已经存在的键，类型须与默认相同
+#   （防止拼写错误悄悄变成新键）。加载与校验：settings/engine_settings.py。
+#
+# 规则：
+#   1. 键名用统一的变量名（docs/unified-modules.md 第 3 节），同一含义在三个引擎里用同一个键。
+#   2. 值后面的注释写引擎里的来源。前缀 H: = C:\work\streamstudio\models\histream，
+#      S: = C:\work\streamstudio\models\stream。没有读到的值不写，在注释里标“未读”。
+#   3. inf 表示不设限。温度 K，阻抗 s m-1，通量 W m-2，气压 hPa，长度 m，时间 s。
+#   4. 只记引擎的缺省值。工程文件里每个材料、地类各自给的参数（Vcmax、叶宽、土壤热参数等）不在这里，
+#      只有 STREAM 地类表的全局缺省例外（st.param.class_defaults）。
+
+[meta]
+schema = 1
+engines = ["fe", "ve", "st"]
+categories = ["const", "param", "limit", "tol", "control", "method", "names"]
+
+# ============================================================================
+# common：三个引擎相同的值
+# ============================================================================
+
+[common.const]
+# 2026-11-28 统一：HiStream 的共用常数头 H:src/base/physical_constants.h（namespace physconst）与 S:physics/constants.h 互相对应。
+stefan_boltzmann = 5.670374419e-8        # H:src/base/physical_constants.h:16；H:src/facetrt/facetrtcore.cpp:200；H:shader/faceteb/energy.comp:60；H:shader/global.glsl:163 SIGMASB；S:physics/constants.h:30（2026-11-28 统一：ve 原为 5.67e-8）
+von_karman = 0.4                         # H:physical_constants.h:18；H:src/facetrt/energyphysics.h:338；H:shader/global.glsl:135；S:physics/constants.h:31
+gravity = 9.80665                        # H:physical_constants.h:17；fe 的 inverseObukhov H:energyphysics.h:449-451；H:global.glsl:136 GEARTH；H:src/voxeleb/command.cpp:229；S:physics/constants.h:32（2026-11-28 统一：hs 原为 9.81）
+cp_air = 1004.0                          # H:physical_constants.h:19；H:facetrtcore.cpp:203 kAirCp；H:shader/faceteb/energy.comp:61 CP_AIR；H:global.glsl:134 CP；S:physics/constants.h:27（2026-11-28 统一：fe 原为 1005）
+gas_constant_dry_air = 287.05            # H:physical_constants.h:20；H:facetrtcore.cpp:7395-7397；H:global.glsl:133 RHOA；S:physics/constants.h:33
+molar_mass_air = 28.96                   # H:physical_constants.h:21；H:global.glsl:160 MAIR；S:physics/constants.h:28
+molar_mass_water = 18.0                  # H:physical_constants.h:22；S:physics/constants.h:29
+vapor_mass_ratio = 0.6215469613259669    # = 18/28.96，水汽压 → 比湿；H:physical_constants.h:23；H:facetrtcore.cpp:204 kVaporRatio（latentHeatFlux :1538、导数 :1560）；H:energy.comp:62 VAPOR_RATIO；S:physics/constants.h:37（2026-11-28 统一：fe 原为 0.622）
+photon_divisor = 119.626565638697        # N_A·h·c（CODATA 2018），W m-2·nm / 119.626565638697 → µmol m-2 s-1；H:physical_constants.h:25；H:facetrtcore.cpp:205 kPhotonDivisor（:7354-7358）；H:global.glsl:137 AHC；S:physics/constants.h:38；S:physics/shortwave.cpp:34（2026-11-28 统一：hs 原 119.7117122，st 原 119.62889484341918）
+kelvin = 273.15
+planck_c1 = 1.19104297239718841e8        # 2hc²（CODATA 2018），W µm⁴ m⁻² sr⁻¹；H:facetrtcore.cpp:933；H:src/base/atmosphere_lut.h:298,314；H:src/voxeleb/voxeleb.cpp:62；H:src/voxelrt/voxelrt.cpp:41；S:physics/brightness.h:24（2026-11-28 统一：原为 TiRT 的 1.1910439340652e8）
+planck_c2 = 14387.768775039338           # hc/k（CODATA 2018），µm K；H:facetrtcore.cpp:934；H:shader/functions.glsl:381,393,405（InvPlanck）；H:atmosphere_lut.h:299,315；H:voxeleb.cpp:63；H:voxelrt.cpp:42；S:brightness.h:29；S:stream_core.hpp:35（2026-11-28 统一：原 TiRT 14388.291040407，比 CODATA 大 3.63e-5，10 µm、300 K 时亮温偏高约 0.011 K）
+
+[common.param.vapor]                     # Tetens：es = a·10^(b·c/(c0+c))，c 为 °C
+tetens_a = 6.107                         # H:shader/faceteb/energy_math.glsl:67；S:physics/energy.cpp:34
+tetens_b = 7.5
+tetens_c0 = 237.3
+# FacetEB 将 c 限在 [limit.temperature_min − const.kelvin, limit.temperature_max − const.kelvin]；
+# H:facetrtcore.cpp:1507-1523，H:energy_math.glsl:67,69。STREAM 的 Tetens 公式对地表与气象输入均不钳位；S:energy.cpp:31-35,79-83。
+latent_heat_0c = 2.501e6                 # λ = (2.501 − 0.002361·c)·1e6；H:energy_math.glsl:74；H:shader/voxeleb/evapo.comp:171；S:energy.cpp:329
+latent_heat_slope = -2361.0
+
+[common.param.air]
+virtual_temperature_coefficient = 0.378 # H:src/facetrt/facetrtcore.cpp:7396-7398；S:physics/energy.cpp:94
+
+[common.param.spectral]
+first_nm = 400                           # 1 nm 网格 400–2400 nm，2001 点；S:physics/constants.h:44-45；H:optipar.txt
+last_nm = 2400
+par_first_nm = 400                       # PAR 窗口；H:src/facetrt/facetrtcore.cpp:7272-7273；S:physics/shortwave.h:29
+par_last_nm = 700
+
+[common.param.soil_tir]                  # 土壤热红外随含水量：w = 1 − exp(−max(SMC − dry, 0)/scale)
+dry_threshold = 0.05                     # H:src/base/soil_tir_emissivity.h:46；S:physics/soil_emissivity.h
+moisture_scale = 0.25                    # H:soil_tir_emissivity.h:47
+emissivity_gain = 0.03                   # H:soil_tir_emissivity.h:48
+emissivity_max = 0.995                   # H:soil_tir_emissivity.h:49
+
+[common.param.raupach]                   # 冠层位移、粗糙度、冠内廓线（SCOPE resistances）
+cd1 = 20.6                               # sq = sqrt(cd1·LAI/2)；H:energyphysics.h:358；H:global.glsl:171；S:classes.json
+psicor = 0.2                             # z0 = (h − d)·exp(−κ·G1 + psicor)；H:energyphysics.h:361；H:global.glsl:172；S:classes.json
+cssoil = 0.01                            # H:energyphysics.h:338；H:global.glsl:173；S:classes.json
+cr = 0.35                                # G1 的粗糙元拖曳系数；H:energyphysics.h:338；H:global.glsl:170 CR；S:physics/energy.h:37（2026-11-28 统一：hs 原式不用 cr，误用 cd；st 原在 st.param.aero.cr）
+g1_min = 3.3                             # H:energyphysics.h:359；H:shader/voxeleb/aeresist.comp:534,714；S:physics/energy.cpp:256
+roughness_sublayer_factor = 2.5          # zr = 2.5·h；H:energyphysics.h:362；H:aeresist.comp:474；S:energy.cpp:258
+leaf_boundary_coefficient = 70.0         # 70·sqrt(w/u)；H:aeresist.comp:620；S:energy.cpp:286
+soil_boundary_resistance = 10.0          # H:aeresist.comp:365；S:physics/energy.h:37；fe 见 aero.py soil_v
+bare_roughness = 0.01                    # 裸地 z0；H:aeresist.comp:486；S:energy.cpp:241
+
+[common.param.collatz]                   # Collatz / SCOPE biochemical.m（fe method 0、ve biochemical.comp、st 共用这些常数）
+kc25 = 350.0e-6                          # H:energy_math.glsl:118；H:shader/voxeleb/biochemical.comp:102；S:energy.cpp:354
+ko25 = 450.0e-3
+specificity25 = 2600.0                   # H:energy_math.glsl:121；H:biochemical.comp:104；S:energy.cpp:381
+kpep_divisor = 56.0                      # Kpep25 = Vcmax25/56·1e6
+kf = 0.05                                # H:biochemical.comp:107；S:energy.cpp:385（po0 = 4/(0.05+Kd+4)）
+kp = 4.0
+theta_cv = 0.8                           # Vc 与 Ve 合成的非直角双曲线
+theta_vs = 0.98                          # 再与 Vs 合成
+q10_kc = 2.1
+q10_ko = 1.2
+q10_vcmax = 2.1
+q10_kpep = 1.8
+q10_rd = 1.8
+q10_specificity = 0.75
+rd_temperature_slope = 1.3               # Rd /(1 + exp(1.3·(T − trdm)))
+kd_floor = 0.8738                        # Kd = max(0.8738, 0.0301·(T − 273.15) + 0.0773)
+kd_slope = 0.0301
+kd_offset = 0.0773
+min_ci_c3 = 0.3                          # Ci 下限 = minCi·Cs
+min_ci_c4 = 0.1
+c4_type_threshold = 3.5                  # 光合类型 > 3.5 视为 C4
+
+[common.param.shortwave_split]           # 直散拆分（Erbs）的共用部分；2026-11-28 统一：STREAM 改成与 HiStream 一致。mode / dni_limit / diffuse_fraction 等仍是各引擎自己的缺省，见 hs、st
+solar_constant_erbs = 1367.0             # Erbs 晴空指数的太阳常数；H:src/base/shortwave_split.h:39；S:physics/shortwave.cpp:36 kSolarConstant（原 1361）
+orbital_factor = "spencer"               # 日地距离订正 Spencer (1971) 级数；无日期时取 doy = 3；H:shortwave_split.h:57-62；S:shortwave.cpp:41-47 orbitalFactor（原 "cos_0033"：1 + 0.033cos(2π doy/365)）
+all_diffuse_below_cos_sza = 0.0175       # 太阳高度 < 1°（cos SZA < 0.0175）Erbs 全部漫射；H:shortwave_split.h:41；S:shortwave.cpp:38 kLowSunCosine、:127（原 0.0，仅 SZA ≥ 90° 全漫射）
+orbital_max_day = 366                    # H:shortwave_split.h:57–62; S:physics/shortwave.cpp:44
+orbital_period_days = 365.0
+spencer_coefficients = [1.000110, 0.034221, 0.001280, 0.000719, 0.000077]
+erbs_kt_low = 0.22                       # H:shortwave_split.h; S:physics/shortwave.cpp:132–136
+erbs_low_slope = 0.09
+erbs_kt_high = 0.8
+erbs_middle_coefficients = [12.336, -16.638, 4.388, -0.1604, 0.9511]
+erbs_high_diffuse = 0.165
+
+[common.param.solar_position]            # S:forcing/pixel_forcing.cpp:48–63, NOAA fractional-year approximation
+seconds_per_hour = 3600.0
+equation_minutes = 229.18
+equation_of_time = [0.000075, 0.001868, -0.032077, -0.014615, -0.040849]
+declination = [0.006918, -0.399912, 0.070257, -0.006758, 0.000907, -0.002697, 0.00148]
+
+[common.param.aero]
+cd = 0.2                                 # Raupach 冠内风速衰减的拖曳系数 n = cd·LAI/(2κ²)；H:src/facetrt/energyphysics.h:338 cd；H:shader/global.glsl:169 CD；S:physics/energy.h:37（2026-11-28 统一：hs 原为 0.3，与 SCOPE / TiRT 的 0.2 一致；待定 T1 已决）
+g1_form = "inverse_sqrt"                 # G1 = U_h/u* = max(g1_min, (cssoil + cr·LAI/2)^−0.5)（Raupach 1994）；"sqrt" 为旧式 max(g1_min, sqrt(cssoil + cd·LAI/2))；H:energyphysics.h:359；H:aeresist.comp:534,714；S:physics/energy.cpp:256（2026-11-28 统一：hs 原为 "sqrt"）
+
+[common.limit]
+temperature_min = 175.0                  # 单元温度限幅；H:energyphysics.h:34 surfaceTemperatureMinK（叶温求根括号 temperatureRoot :484）；H:facetrtcore.cpp:206 kSurfaceTemperatureMin（非叶牛顿 :8281）；H:energy.comp:63 T_SURFACE_MIN；H:global.glsl:178 TMIN_THRESHOLD；S:physics/energy.h:50（2026-11-28 统一：fe、ve 原为 220）
+temperature_max = 380.0                  # H:energyphysics.h:35 surfaceTemperatureMaxK；H:facetrtcore.cpp:207 kSurfaceTemperatureMax；H:energy.comp:64 T_SURFACE_MAX；H:global.glsl:179 TMAX_THRESHOLD；S:energy.h:51（2026-11-28 统一：fe 原 360，ve 原 373）
+newton_step_max = 5.0                    # 单步牛顿温度限幅 ±5 K；H:facetrtcore.cpp:8282；H:energy.comp:101,188；H:global.glsl:180 NEWTON_STEP_MAX（H:shader/voxeleb/budget.comp:392-393,415,436-438）；S:energy.cpp:65（2026-11-28 统一：ve 原不限幅）
+
+[common.param.soil]
+ratio = 0.35                             # 土壤直接法 G = f·Rn；H:shader/faceteb/energy.comp:223；H:global.glsl:28 GST；S:physics/energy.h:92 soilHeatFraction（2026-11-28 统一：st 原为 0.25，待定 T2 已决）
+
+[common.method]
+air_density = "virtual_temperature"      # 节点湿空气密度 ρ = p(1 − 0.378·e/p)/(R_d·T)；H:facetrtcore.cpp:7395-7397（GPU 经 pc.rho）；H:global.glsl:133 RHOA（由 ubom.meteo 计算）；H:src/voxeleb/command.cpp:211 nodeAirDensity；S:energy.cpp:86-94（2026-11-28 统一：fe 原 "dry_ideal_gas" P/(287.05·T)，ve 原 "constant" 1.2047）
+
+# ============================================================================
+# hs：HiStream 两个后端（fe、ve）共用
+# ============================================================================
+
+[hs.const]
+# gravity（原 9.81）与 photon_divisor（原 119.7117122）2026-11-28 统一后与 st 相同，已移到 common.const。
+pi_engine = 3.1415926                    # 光学用的 7 位 π（calctav、BSM 角度）；H:src/base/compo.cpp；diffinv 原代码 optics.py:49
+
+[hs.param.shortwave_split]               # H:src/base/shortwave_split.h；solar_constant_erbs / orbital_factor / all_diffuse_below_cos_sza 2026-11-28 统一后见 common
+dni_limit = false
+mode = "fixed"                           # :45-53；fixed 模式的直射比例由工程给出（缺省值未读）
+
+[hs.param.terrain]                       # H:src/base/terrain_environment.h:26–37,66–74
+air_enabled = false
+soil_enabled = false
+reference_height = 2.0
+lapse_rate_per_m = 0.0065
+vapor_scale_height = 2000.0
+drainage_height = 0.0
+soil_dry = 0.08
+soil_valley = 0.35
+soil_scale_height = 30.0
+co2_valley_excess = 0.0
+co2_scale_height = 500.0
+vapor_exponent_limit = 80.0               # H:shader/voxeleb/fluid_coupling.glsl:49–52
+saturation_celsius_limit = 80.0
+shader_vapor_scale_min = 0.001
+
+[hs.param.spectral]                      # H:src/base/compo.cpp:410–489; structs.h:266–268
+material_tir_start_nm = 2500.0
+material_reflectance_default = 0.2
+material_transmittance_default = 0.0
+material_tir_reflectance_default = 0.05
+material_specular_fraction_default = 0.5
+material_specular_roughness_default = 0.25
+shortwave_coefficient_scale = 1000.0     # H:src/base/radiation_spectrum.h:30–43
+
+[hs.param.atmosphere]                    # H:src/base/atmosphere_lut.h:232
+lut_wavelength_min_nm = 350.0
+lut_wavelength_max_nm = 14000.0
+model_default = "midlatitude-summer"     # H:src/base/structs.h:342–346
+aerosol_default = "rural"
+water_vapor_default = 2.0
+visibility_default = 23.0
+sky_temperature_default = 250.0          # H:src/base/atmosphere_lut.h:381–440
+sky_view_zenith_max = 89.5
+sky_shortwave_cosine_min = 0.12
+sky_longwave_cosine_min = 0.05
+sky_visibility_min = 1.0
+sky_aerosol_min = 0.4
+sky_aerosol_max = 2.3
+sky_spectral_reference_nm = 550.0
+sky_spectral_exponent = 1.8
+sky_spectral_weight_min = 0.06
+sky_spectral_weight_max = 2.0
+sky_shortwave_spectral_extinction = 0.10
+sky_shortwave_aerosol_extinction = 0.025
+sky_horizon_boost = 0.55
+sky_scattered_scale = 0.55
+sky_aerosol_floor = 0.008
+sky_reflectance_min = 0.002
+sky_reflectance_max = 0.85
+sky_transmittance_threshold = 0.999
+sky_zenith_emissivity_min = 0.08
+sky_zenith_emissivity_max = 0.995
+sky_zenith_emissivity_default = 0.72
+sky_temperature_min = 120.0
+
+[hs.param.aero]
+# cd（原 0.3）2026-11-28 统一为 0.2 后见 common.param.aero。
+zeta_min = -5.0                          # MOST 的 ζ 限幅；H:shader/voxeleb/fluid_coupling.glsl:359
+zeta_max = 1.0
+
+[hs.param.urban]
+roof_roughness = 0.15                   # H:src/base/urban_aerodynamics.h:32-47
+roof_min_height_roughness_factor = 2.0  # H:src/base/urban_aerodynamics.h:32-47
+displacement_height_divisor = 3.0       # H:src/base/urban_aerodynamics.h:32-47
+town_roughness_height_divisor = 10.0    # H:src/base/urban_aerodynamics.h:32-47
+town_roughness_max = 5.0                # H:src/base/urban_aerodynamics.h:32-47
+canyon_wind_width_factor = 4.0          # H:src/base/urban_aerodynamics.h:32-47
+rowley_intercept = 11.8                 # H:src/base/urban_aerodynamics.h:62-64
+rowley_wind_slope = 4.2                 # H:src/base/urban_aerodynamics.h:62-64
+
+[hs.param.free_convection]               # g = 0.0025·x·(x²+1)^(−1/3)；H:energy_math.glsl:249-264；H:fluid_coupling.glsl:303-318
+coefficient = 0.0025
+excess_max = 60.0
+combine_neutral = "parallel"             # 中性：与 1/r 并联
+combine_most = "max"                     # MOST：取两者较大导度
+
+[hs.param.leaf]
+rs_min = 1.0                             # H:energy_math.glsl:155,213；H:biochemical.comp:414
+rs_max = 625000.0
+g0_default = 0.01                        # Ball-Berry 截距缺省（diffinv README）；每个叶片材料可改
+
+[hs.param.soil]
+# ratio（0.35）2026-11-28 统一后见 common.param.soil（st 原为 0.25）。
+history_nodes = 8                        # 方法 1：H:facetrtcore.cpp:6827；H:global.glsl:89 TLASTNUM
+memory_modes = 12                        # H:global.glsl:92
+memory_slowest_seconds = 3.15e8          # 最慢模态 1/(10 年)；H:functions.glsl:1922
+memory_fastest_factor = 30.0             # 最快模态 30/(history_nodes·dt)；H:functions.glsl:1923
+dry_moisture = 0.03                      # SMC < 0.03 时 LE = 0；H:facetrtcore.cpp:7840；H:evapo.comp:202
+resistance_moisture_floor = 0.001        # H:shader/voxeleb/fluid_coupling.glsl:63–73
+tir_reflectance_default = 0.05           # 非 BSM 材料的平坦 TIR 反射率；H:src/base/compo.cpp:473
+
+[hs.param.bsm]                           # BSM 土壤光谱（H:src/base/compo.cpp bsm）
+dry_threshold = 0.05                     # SMC ≤ 0.05 保持干土谱；diffinv 原代码 optics.py:278
+smc_peak = 0.25                          # SMCp；diffinv 原代码 optics.py:50
+water_film = 0.015                       # 水膜厚度 film；diffinv 原代码 optics.py:51
+
+[hs.limit]
+emissivity_min = 0.0                    # H:facetrtcore.cpp:1850–1884; H:shader/voxeleb/budget.comp:141–146
+emissivity_max = 1.0
+planck_wavelength_min_nm = 0.001        # H:src/base/atmosphere_lut.h:298–324
+planck_temperature_min = 1.0
+air_temperature_min = 220.0              # 节点气温限幅；H:facetrtcore.cpp:7372（注释）
+air_temperature_max = 340.0
+pressure_min = 100.0                     # H:energy_math.glsl:75
+emission_temperature_min = 1.0           # T⁴ 前的限幅；H:energy.comp:84,116
+emission_temperature_max = 1000.0       # H:energy.comp:84,116
+newton_denominator_min = 1.0             # 残差/max(1, 响应)；H:energy.comp:101；H:budget.comp:391
+
+[hs.tol]
+energy_residual = 2.0                    # H:energyphysics.h:32；H:global.glsl:172 RAD_THRESHOLD
+
+# ============================================================================
+# fe：FacetEB（C++ 参考路径 + GPU 着色器 energy.comp / energy_math.glsl）
+# ============================================================================
+
+[fe.const]
+# cp_air（原 1005）、vapor_mass_ratio（原 0.622）2026-11-28 统一后与 common 相同，已删（由 common 生效）；
+# molar_gas_constant（原 8.314，导度换算 g·R·T/p）随 B2.2 不再使用，已删。
+pi_float32 = 3.1415927410125732          # kPi（float 的 π）= float(np.float32(np.pi))；H:facetrtcore.cpp:183；diffinv 原代码 surface.py:25
+
+[fe.param.vapor]
+# celsius_clamp（原 80）2026-11-28 统一后已删：钳位改为单元温度限幅 [limit.temperature_min, limit.temperature_max] − const.kelvin，见 common.param.vapor。
+slope_ln10 = 2.3026                      # 引擎手写 es 斜率里的 ln10 近似；diffinv 原代码 leaf.py:86
+
+[fe.param.spectral]
+default_direct_fraction = 0.8           # H:src/facetrt/facetrtcore.cpp:4838
+bin_nm = 100                             # spectralAccelerationWidth 缺省 100（1–1000）；H:facetrtcore.cpp:6023-6026
+window_weight_min = 1.0e-10              # H:facetrtcore.cpp:1755-1844
+beam_cosine_min = 1.0e-4                 # H:facetrtcore.cpp:7282-7315
+direct_integral_min = 1.0e-8             # H:facetrtcore.cpp:7282-7315
+direct_normal_max = 1400.0               # H:facetrtcore.cpp:7282-7315
+fallback_visible_fraction = 0.43         # H:facetrtcore.cpp:4724-4746
+fallback_nir_fraction = 0.57             # H:facetrtcore.cpp:4724-4746
+fallback_planck_temperature = 5778.0      # H:facetrtcore.cpp:1718-1794
+leaf_reflectance_fallback = 0.10         # H:facetrtcore.cpp:1755-1844
+ground_reflectance_fallback = 0.20       # H:facetrtcore.cpp:1755-1844
+leaf_transmittance_fallback = 0.05       # H:facetrtcore.cpp:1755-1844
+ground_transmittance_fallback = 0.0      # H:facetrtcore.cpp:1755-1844
+
+[fe.param.hapke]
+thermal_roughness = 1.5                  # H:facetrtcore.cpp:980-1226
+albedo_min = 1.0e-5                      # H:facetrtcore.cpp:980-1226
+albedo_max = 0.999
+cosine_min = 1.0e-4
+normalizer_min = 1.0e-6
+base_count = 101
+cosine_count = 65
+azimuth_count = 32
+quadrature_nodes = 16
+solar_base_max = 0.999                  # H:facetrtcore.cpp:1291-1298
+opposition_amplitude = 1.0
+opposition_width = 0.1
+cosine_sum_min = 1.0e-5
+gamma_squared_min = 1.0e-6
+
+[fe.param.aero]
+wind_min = 0.05                          # H:src/facetrt/energyphysics.h（JAX aero.py:60 复刻）
+bare_reference_height_min = 2.0          # 裸地参考高度下限；aero.py:63
+leaf_resistance_form = "facet"           # (LAI+1)·(rai+rar+rac) + 70·sqrt(w/uz0)；aero.py:99-101
+forced_convection_a = 5.8                # 非叶物体 (a + b·sqrt(U))·scale；H:energy.comp:136
+forced_convection_b = 4.1                # H:energy.comp:136
+forced_convection_form = "sqrt"          # H:energy.comp:136
+forced_convection_wind_min = 0.1         # H:energy.comp:136
+forced_convection_default_faces = 2.0    # 默认薄壳两侧换热；水面、墙板由调用方传 1；H:energy.comp:136
+vegetation_height_min = 0.01             # 冠高 ≤ 0.01 m 视为裸地；diffinv 原代码 aero.py:71
+sparse_lai = 0.01                        # 0 < LAI ≤ 0.01 为稀疏叶区（土壤按裸地）；diffinv 原代码 aero.py:104
+reference_height_margin_min = 2.0        # z = max(zref, h + max(2, 0.5·h))；diffinv 原代码 aero.py:74
+reference_height_margin_factor = 0.5     # 同上
+empty_column_leaf_width = 0.1            # H:src/facetrt/facetrtcore.cpp:6414
+
+[fe.param.leaf]
+o2_permil = 209.0                        # Collatz 的氧含量固定；H:energy_math.glsl:112
+# 摩尔导度 ↔ 速度导度换算（Collatz、Farquhar 都）用节点湿空气密度的空气摩尔浓度 n_air = ρ/M_air（ρ 由调用方给出，
+# M_air = const.molar_mass_air）；H:facetrtcore.cpp:1671；H:src/facetrt/leafbiochemistry.h:176-180；H:energy_math.glsl:155,210-211
+# （2026-11-28 统一 B2.2：原 Collatz 用 R·T/p、Farquhar 同化项用常数 1.2047/28.96；rs_scope_air_density / rs_scope_molar_mass_air 已删）。
+
+[fe.param.radiation]
+newton_single_face_factor = 4.0          # 地面每侧及墙板外侧，T⁴ 响应系数；H:energy.comp:78,99
+newton_two_face_factor = 8.0             # 薄壳等物体两侧，T⁴ 响应系数；H:energy.comp:78,99
+sky_temperature = 250.0                  # H:src/facetrt/facetrtcore.cpp:6046-6047
+
+[fe.param.water]
+volumetric_heat_capacity = 4186000.0    # H:src/facetrt/facetrtcore.cpp:3965-3966,5378-5379
+mixing_depth = 0.5                      # H:src/facetrt/facetrtcore.cpp:3965-3966,5378-5379
+
+[fe.param.facet_rt]                     # H:src/facetrt/facetrtcore.cpp, FacetRT spectral and geometry defaults
+hemisphere_directions = 40              # facetrtcore.cpp:184,851–864
+golden_angle = 2.39996322972865332
+native_raster_size = 1024                # facetrtcore.cpp:195
+projection_radius_scale = 1.001         # facetrtcore.cpp:2353–2365
+projection_radius_min = 1.0e-4
+solar_subpixel_count = 4                 # facetrtcore.cpp:2725
+thermal_wavelength_nm = 2500.0
+solar_zenith_deg = 30.0                   # facetrtcore.cpp:349,374–380
+solar_azimuth_deg = 135.0
+beam_normal = 700.0
+sky_diffuse = 50.0
+sky_temperature = 250.0
+object_tir_reflectance = 0.03             # facetrtcore.cpp:247–252,1342–1344
+ground_tir_reflectance = 0.05
+object_temperature_sunlit = 300.0
+object_temperature_shaded = 296.0
+ground_temperature_sunlit = 305.0
+ground_temperature_shaded = 295.0
+texture_deviation_cap = 0.999           # H:src/base/reflectance_texture.cpp:272–315
+mwir_sky_ratio = 0.0847                  # facetrtcore.cpp:214–236
+mwir_solar_spacing_nm = 100.0
+mwir_solar_max_nm = 6000.0
+mwir_solar_shape = [
+  0.017800, 0.0013376, 6.2215e-9, 0.00038114, 0.0027788, 0.0046614, 0.0064018, 0.0062056,
+  0.0070701, 0.011103, 0.013684, 0.013498, 0.012362, 0.011301, 0.010473, 0.0090935,
+  0.0064206, 0.0032183, 0.00012786, 0.00014780, 0.0010580, 0.0024357, 0.0030036, 0.0023447,
+  0.0017338, 0.0013681, 0.00073824, 0.00020866, 0.000065639, 0.000012040, 1.1073e-6,
+  3.5406e-8, 9.0807e-14, 0.0, 0.0, 0.0
+]
+
+[fe.param.raytracing]                   # H:src/base/fileio_json.cpp:261,412; H:shader/raytracing/offline.rgen
+samples = 32
+max_depth = 16
+max_depth_limit = 64
+roulette_from_depth = 3
+roulette_min_probability = 0.05
+reflection_sample_probability = 0.5
+ray_offset = 1.0e-4
+specular_roughness_min = 0.05            # H:shader/specular_brdf.glsl
+hapke_reflection_max = 4.0              # H:shader/background_hapke.glsl
+sampler = "legacy"                      # 保留已有 JAX API 缺省；工程入口使用原生 Sobol 缺省
+adaptive = false
+sobol_vertex_depth = 2                  # H:shader/raytracing/sampler_qmc.glsl
+adaptive_scout_fraction = 0.25          # H:shader/raytracing/offline.rgen:669–787
+adaptive_scout_fraction_min = 0.05
+adaptive_scout_min = 4
+adaptive_tile = 1                       # H:src/raytracing/raytracing.cpp:395–533
+adaptive_min_count = 2
+adaptive_min_divisor = 4
+adaptive_max_factor = 4
+adaptive_bisection_steps = 80
+adaptive_scale_max = 1.0e7
+adaptive_relative_mean_min = 1.0e-6
+adaptive_empty_score = 0.5
+edge_fallback_grid = 4
+
+[fe.param.photovoltaic]
+reference_temperature = 298.15           # η = η25·(1 + γ·(T − 298.15))；H:facetrtcore.cpp:7701-7712；diffinv 原代码 surface.py:114
+
+[fe.param.wall]
+indoor_temperature_default = 295.15      # 墙体室内气温缺省（make_slab）；diffinv 原代码 wall.py:94
+indoor_coefficient_default = 8.0         # 室内换热系数 h_in 缺省（W m-2 K-1）；diffinv 原代码 wall.py:94
+
+[fe.param.soil]
+column_edges = [0.0, 0.01, 0.025, 0.05, 0.1, 0.2, 0.35, 0.55, 0.8, 1.1, 1.5, 2.0, 3.0]   # 方法 2，12 层；H:energyphysics.h:57
+column_lower_boundary = "dirichlet"
+wall_edge_fractions = [0.0, 0.025, 0.07, 0.15, 0.3, 0.5, 0.7, 0.85, 0.93, 0.975, 1.0] # H:energyphysics.h:158
+wall_max_layers = 6                      # H:energyphysics.h:160
+
+[fe.limit]
+facet_rt_mwir_reference_min = 1.0e-6    # H:src/facetrt/facetrtcore.cpp, spectral solar normalization
+facet_rt_brf_reference_min = 1.0e-8
+facet_rt_texture_repeat_min = 0.01      # H:src/facetrt/facetrtcore.cpp:1387–1404
+facet_rt_texture_material_rho_min = 1.0e-6
+facet_rt_texture_normal_min = 1.0e-6
+facet_rt_texture_variance_min = 1.0e-12
+emissivity_min = 0.0                    # 长波 1 − ρ − τ 的钳位；H:energy.comp:83,97,115
+emissivity_max = 1.0                    # H:energy.comp:83,97,115
+temperature_relaxation_min = 0.05      # H:src/facetrt/facetrtcore.cpp:6002-6003
+temperature_relaxation_max = 1.0       # H:src/facetrt/facetrtcore.cpp:6002-6003
+sky_temperature_min = 150.0            # H:src/facetrt/facetrtcore.cpp:6046-6047
+sky_temperature_max = 350.0            # H:src/facetrt/facetrtcore.cpp:6046-6047
+water_mixing_depth_min = 0.01          # H:src/facetrt/facetrtcore.cpp:3965-3966,5378-5379
+sunlit_direct_fraction_min = 1.0e-6    # H:src/facetrt/facetrtcore.cpp:7564
+shortwave_absorptance_min = 0.0        # H:src/facetrt/facetrtcore.cpp:7340-7343
+shortwave_absorptance_max = 1.0        # H:src/facetrt/facetrtcore.cpp:7340-7343
+# temperature_min/max（原 220/360）与 newton_step_max（5）2026-11-28 统一后见 common.limit。
+latent_resistance_min = 1.0              # LE 分母 max(1, ra + rs)；H:energy_math.glsl:73-83；diffinv 原代码 leaf.py:94
+friction_velocity_min = 0.001            # u* 下限；H:energyphysics.h:316-410；diffinv 原代码 aero.py:67,81
+profile_log_min = 0.1                    # 动量廓线 ln 项下限；diffinv 原代码 aero.py:67,82
+aero_resistance_min = 1.0                # 空气动力阻抗下限 max(1, ·)；diffinv 原代码 aero.py:68,101,102
+canopy_wind_min = 0.01                   # 冠顶风速 uh 下限；diffinv 原代码 aero.py:93
+leaf_width_min = 0.0001                  # 叶宽下限（边界层阻抗）；diffinv 原代码 aero.py:99
+dt_min = 1.0                             # 土壤方法 1 的步长下限 max(1, dt)；H:facetrtcore.cpp:1670-1709；diffinv 原代码 surface.py:32,42
+conductance_min = 1.0e-6                 # 水面 ρ·cp/max(1e-6, h)；H:facetrtcore.cpp:7718-7724；diffinv 原代码 surface.py:101
+sensitivity_relative_step_min = 1.0e-4  # H:src/facetrt/facetrtcore.cpp, sensitivityRelativeStep
+sensitivity_relative_step_max = 0.5
+
+[fe.tol]
+urban_air_temperature = 0.02            # H:src/facetrt/facetrtcore.cpp:7584–7596
+urban_relative_conductance = 0.002
+shortwave_radiosity_floor = 1.0e-6       # H:facetrtcore.cpp:6270
+shortwave_radiosity_relative = 1.0e-5    # H:facetrtcore.cpp:6270
+radiosity_exact = 1.0e-10                # Exact fixed-graph radiosity residual
+coupling_exact = 1.0e-9                  # JAX fixed-point temperature residual, K
+coupling_tangent = 1.0e-10               # JAX fixed-point tangent residual
+failing_facet_fraction = 0.001           # 残差 ≥ 2 W m-2 的面元占比 < 0.001；H:facetrtcore.cpp:6012
+equivalent_temperature = 0.5             # max |残差|/响应 ≤ 0.5 K；H:energyphysics.h:36
+leaf_thermal = 0.01                      # H:energyphysics.h:463
+stomatal_log = 0.01                      # H:energyphysics.h:497
+collatz_ci_ppm = 0.01                    # H:energy_math.glsl:145
+temperature_recorded_only = 0.05         # temperatureTolerance 缺省 0.05，只记录、不参与收敛判断；H:facetrtcore.cpp:5991-6004
+leaf_thermal_exact = 1.0e-10             # JAX mode="exact"（引擎没有）；diffinv 原代码 leafbalance.py:182
+stomatal_log_exact = 1.0e-12             # 同上
+collatz_ci_ppm_exact = 1.0e-10           # JAX ci_mode="exact"；diffinv 原代码 leaf.py:207
+
+[fe.control]
+urban_feedback_iterations = 128         # JAX 精确模式街谷空气温度/换热系数联合根的迭代上限
+urban_surface_relaxation = 0.5           # H:src/facetrt/facetrtcore.cpp:7594
+shortwave_radiosity_max_iterations = 64   # H:facetrtcore.cpp:196,6272
+shortwave_radiosity_batch_iterations = 8  # H:facetrtcore.cpp:6272
+longwave_radiosity_cold_iterations = 64    # H:facetrt_vulkan.cpp:2983-2984
+longwave_radiosity_warm_iterations = 16    # H:facetrt_vulkan.cpp:2983-2984
+radiosity_relaxation = 1.0                 # H:facetrt_vulkan.cpp:2989,2993
+radiosity_exact_max_iterations = 4096    # Exact fixed-graph radiosity iteration budget
+coupling_exact_max_iterations = 256       # JAX
+coupling_tangent_max_iterations = 512     # JAX
+sensitivity_relative_step = 0.05          # H:src/facetrt/facetrtcore.cpp, sensitivityRelativeStep
+sensitivity_iterations = 24
+scheme = "nested"                        # 节点内：窗口化短波辐射度 → 耦合循环[长波光学 → 长波 Jacobi → 面元通量（叶片内联立 T 与 rs）→ 非叶牛顿] → 1/L 外层
+max_iterations = 60                      # couplingIterations 缺省 60，允许 1–100；H:facetrtcore.cpp:5988-5990
+min_iterations = 1                       # 未见最少次数要求
+damping_leaf = [[inf, 0.8]]              # [迭代数上界, 系数]；temperatureRelaxation 缺省 0.8；H:facetrtcore.cpp:5993；H:energy.comp:182
+damping_other = [[inf, 0.8]]             # H:facetrtcore.cpp:5993；H:energy.comp:102
+physiology_update_iterations = inf       # 每次外层迭代都重解 T 与 rs；H:facetrtcore.cpp:7768
+leaf_stomatal_max_iterations = 24        # H:energyphysics.h:496
+leaf_thermal_max_iterations = 32         # H:energy_math.glsl:230
+collatz_ci_max_iterations = 24           # H:energy_math.glsl:140
+stability_relaxation = 0.5               # 1/L += 0.5·(目标 − 1/L)；H:facetrtcore.cpp:7918
+roughness_sublayer_points = 8            # 粗糙子层 φh 积分的中点数；H:energyphysics.h:316-410；diffinv 原代码 aero.py:89
+leaf_thermal_max_iterations_exact = 100  # JAX mode="exact"（引擎没有）；diffinv 原代码 leafbalance.py:182
+leaf_stomatal_max_iterations_exact = 80  # 同上
+collatz_ci_max_iterations_exact = 80     # JAX ci_mode="exact"；diffinv 原代码 leaf.py:207
+# 1/L 的收敛容差：未读（maximumStabilityChange 以 z/L 计，H:facetrtcore.cpp:7916）
+
+[fe.method]
+vegetation_temperature_method = 0        # 0 Collatz，1 Farquhar；H:facetrtcore.cpp:6027-6029
+stability_correction = false             # H:facetrtcore.cpp:5984
+thermal_history = "remap"                # H:facetrtcore.cpp:6524-6528
+soil_full_history = false                # soilInertiaHistory 缺省 0（不用记忆模态）；H:facetrtcore.cpp:6032
+collatz_g0 = "bisect"                    # g0 > 0 时对 Ci 二分；H:energy_math.glsl:138-147
+# air_density：2026-11-28 统一为湿空气（原 "dry_ideal_gas"，ρ = P/(287.05·T)），见 common.method。
+area_basis = "facet"                     # 物体两侧净辐射相加、两面发射率相加；H:energy.comp:117,162
+
+[fe.names]                               # 统一变量名 → FacetEB GPU 缓冲（H:shader/faceteb/energy.comp:16-29）
+t = "T[state*surfaces + side]"
+t_prev = "I[0]"
+sw_abs = "I[1]"
+par_abs = "I[2]"
+sw_inc = "I[3]"
+rb = "I[4]"
+ra_soil = "I[5]"
+depth_rel = "I[6]"
+g_slope = "I[7]"
+g_offset = "I[8]"
+rho_tir = "I[9]"
+tau_tir = "I[10]"
+f_sun = "I[11]"
+lw_in = "H[side]"
+rn = "F[0]"
+h = "F[1]"
+dh_dt = "F[2]"
+le = "F[3]"
+dle_dt = "F[4]"
+g = "F[5]"
+dg_dt = "F[6]"
+pv = "F[7]"
+dpv_dt = "F[8]"
+dt_leaf = "F[9]"
+rs = "F[11]（叶片）"
+vcmax25 = "P[10]"
+bb_slope = "P[11]"
+g0_mol = "P[12]"
+ta = "pc.air"
+rho_air = "pc.rho"
+p = "pc.pressure"
+ea = "pc.vapor"
+co2_ppm = "pc.co2"
+dt = "pc.dt"
+u = "pc.reserved"
+
+# ============================================================================
+# ve：VoxelEB（着色器 shader/voxeleb/*.comp，编排 src/voxeleb/command.cpp）
+# ============================================================================
+
+# 2026-11-28 统一：ve.const.stefan_boltzmann（原 5.67e-8）与 ve.param.air_density_constant（原 1.2047，RHOA 常数）已删，
+# σ 见 common.const，空气密度见 common.method.air_density（RHOA 由 ubom.meteo 计算，H:shader/global.glsl:133）。
+
+[ve.param.vapor]
+slope_ln10 = 2.3026                      # H:shader/functions.glsl:199–201
+
+[ve.param.aero]
+wind_min = 0.05                          # H:aeresist.comp:410
+leaf_resistance_form = "voxel"           # 2·(LAI+1)·(rai+rar+rac+rbc)，rbc = 70/LAI·sqrt(w/uz0)；H:aeresist.comp:620,696
+raa_min = 1.0                            # H:evapo.comp:173；H:budget.comp:237
+raa_fallback = 50.0                      # 非有限或 < 1 时取 50；H:aeresist.comp:513,654
+legacy_neutral_abs_l = 500.0             # 中性变体：|L| ≥ 500 视为中性；H:aeresist.comp:108,116
+legacy_pid2 = 1.557963                   # 中性变体 ψm 里的遗留常数（≠ π/2）；H:global.glsl:88
+forced_convection_a = 8.3                # 建筑 h = a + b·U；H:aeresist.comp:672
+forced_convection_b = 4.1
+forced_convection_form = "linear"
+branch_convection_a = 18.0               # 枝干 scale·(18 + 8·U)；H:aeresist.comp:678-679
+branch_convection_b = 8.0
+local_leaf_boundary = 140.0              # 局部闭合：叶片 max(1, 140·sqrt(w/u))；H:aeresist.comp:353
+reference_height_margin_min = 2.0       # H:aeresist.comp:405,419
+reference_height_margin_factor = 0.5
+vegetation_height_min = 0.01            # H:aeresist.comp:480
+canopy_lai_min = 0.001                  # H:aeresist.comp:320–321
+urban_displacement_fraction = 0.6666666666666666 # H:aeresist.comp:421–423
+urban_roughness_ratio = 0.1
+urban_sublayer_factor = 2.0
+forced_convection_wind_min = 0.1         # H:aeresist.comp:670–684
+forced_canopy_wind_reference_factor = 0.5
+branch_convection_scale_min = 0.1
+forced_conductance_min = 1.0
+local_soil_height_min = 0.02             # H:aeresist.comp:357
+
+[ve.param.stability]
+sensible_flux_limit = 20000.0           # H:budget.comp:465
+sensible_flux_quantum = 0.1
+friction_velocity_cap = 20.0            # H:aeresist.comp:84–86; H:command.cpp:707–708
+friction_velocity_quantum = 0.0001
+effective_height_cap = 2000.0
+effective_height_quantum = 0.01
+
+[ve.param.fluid]                        # H:src/base/structs.h:425–447
+time_step = 5.0
+buoyancy = 0.033
+drag_coefficient = 0.3
+thermal_coupling = 1.0
+diffusivity = 0.1
+smoke_emission = 0.02
+max_velocity = 30.0
+lattice_velocity_limit = 0.18           # H:src/voxeleb/buffer.cpp:265–276
+inlet_lattice_velocity_limit = 0.08
+surface_exchange_seconds = 60.0         # H:shader/voxeleb/fluid_lbm.comp:130–177,252
+diffusion_limit = 0.25
+acceleration_fraction = 0.25
+fire_temperature = 900.0
+fog_smoke_floor = 0.35
+
+[ve.param.voxel_rt]                     # H:src/voxelrt/voxelrtio.h and shader/voxelrt
+solar_cosine_min = 0.01                  # voxelrad_solar.comp:220
+collision_orders = 2                    # voxelrtio.h:148
+diffuse_directions = 64                  # H:shader/global.glsl:222
+golden_angle = 2.399963229728653
+thermal_solar_max_nm = 6000.0
+sky_temperature = 250.0
+recollision_amplitude = 0.88             # H:shader/functions.glsl:1758
+recollision_rate = 0.7
+recollision_power = 0.75
+recollision_max = 0.9                    # voxelrad_diffuse_single.comp:1026
+hotspot_extinction_min = 1.0e-6           # voxelrad_image.comp:338–357
+hotspot_min_size_m = 1.0e-4
+hotspot_zenith_cosine_min = 0.001        # H:shader/functions.glsl:1713–1714
+phase_asymmetry_max = 0.99               # H:shader/parameters.h:116–120
+phase_denominator_min = 0.0001
+surface_cosine_min = 1.0e-4              # H:shader/background_hapke.glsl:65–139
+surface_intersection_epsilon = 1.0e-8    # JAX triangle intersection tolerance
+surface_normalizer_min = 1.0e-6
+hapke_albedo_min = 1.0e-5
+hapke_albedo_max = 0.999
+hapke_opposition_amplitude = 1.0
+hapke_opposition_width = 0.1
+hapke_reflection_max = 4.0
+hapke_thermal_roughness = 1.5
+water_refractive_index = 1.333          # H:shader/water_brdf.glsl; H:src/base/structs_cg.h:629–632
+water_refractive_index_min = 1.0001
+water_slope_variance = 0.01324
+water_slope_variance_min = 1.0e-4
+water_diffuse_fraction = 0.02
+water_reflection_max = 16.0
+image_coverage_min = 0.001             # H:shader/voxelrt/voxelrad_image.comp:732–783
+
+[ve.param.voxel_eb_radiation]
+solar_transmittance_cutoff = 0.0001      # solar_steps.glsl::SOLAR_TRANSMITTANCE_CUTOFF
+shortwave_scattering_orders = 1         # H:src/base/structs.h:378
+shortwave_packet_size = 100             # JAX 工作集宽度，H:src/base/structs.h:377
+shortwave_scattering_closure = "auto"
+directional_working_bytes = 134217728   # JAX 逐方向分包的工作集预算
+beam_projection_cosine_min = 0.05       # H:shader/voxeleb/voxelrad_direct_VNIR.comp:118–120
+shortwave_floor = 0.001                 # H:src/voxeleb/command.cpp:527–530
+
+[ve.param.geometry]
+leaf_projection = 0.5                   # H:src/base/fileio_json.cpp:707–708
+lidf_a = -0.35
+lidf_b = -0.15
+lidf_class_centers_deg = [5, 15, 25, 35, 45, 55, 65, 75, 81, 83, 85, 87, 89] # H:shader/lidf_common.h
+lidf_class_edges_deg = [10, 20, 30, 40, 50, 60, 70, 80, 82, 84, 86, 88, 90]
+diffuse_projection_count = 32           # H:src/base/compo.cpp:74–75
+
+[ve.param.leaf]
+rs_start = 300.0                         # 阳叶迭代起始阻抗；H:biochemical.comp:356-357
+co2_resistance_ratio = 0.625             # H:shader/functions.glsl:325-333
+class_deficit_min = 0.01                 # H:shader/voxeleb/biochemical.comp:410
+class_vapor_flux_min = 1.0e-9
+# rcw / biochemicalResistance 的导度换算用节点湿空气密度 n_air = RHOA/MAIR（H:global.glsl:133,160；H:shader/voxeleb/biochemical_m12.comp:75-76,495）；
+# 2026-11-28 统一 B2.1/B2.2：原常数 1.2047/28.96，rs_scope_air_density / rs_scope_molar_mass_air 已删。
+o2_permil = 209.0                        # JAX farquhar@ve 的固定氧含量（引擎取 ubom.meteo.Oa，见 ve.method.o2_source）；diffinv 原代码 leaf.py:244
+
+[ve.param.soil]
+column_depths = [0.0, 0.02, 0.04, 0.10, 0.20, 0.40, 0.60, 1.0]   # 方法 2，8 节点；H:shader/functions.glsl:1826
+column_lower_boundary = "dirichlet"      # 底部为 soilSets.Tsoil；H:functions.glsl:1847
+column_water_capacity = 4.195e6          # 热容 += 4.195e6·(θ − θ_ref)；H:functions.glsl:1835
+water_mixing_depth_min = 0.01            # H:evapo.comp:237
+history_fallback_sunlit_offset = 2.0     # H:updateTp.comp:196–211
+history_fallback_shaded_offset = 1.0
+
+[ve.param.water]                          # H:src/base/fileio_json.cpp:770
+volumetric_heat_capacity = 4186000.0
+mixing_depth = 0.5
+
+[ve.limit]
+# temperature_min/max（原 220/373，TMIN/TMAX_THRESHOLD）与 newton_step_max（原 inf，budget 不限幅）2026-11-28 统一后见 common.limit。
+pressure_min = 1.0e-6                  # hPa, H:shader/global.glsl:133 RHOA
+soil_column_capacity_min = 1.0          # H:functions.glsl:1831–1832
+water_newton_storage_min = 1.0          # H:budget.comp:406–408
+leaf_width_min = 0.0001                 # H:aeresist.comp:322–323
+friction_velocity_min = 0.001           # H:aeresist.comp:441,496,551
+profile_log_min = 0.1                   # H:aeresist.comp:496,551
+canopy_wind_min = 0.01                  # H:aeresist.comp:616
+stability_height_min = 0.1              # H:src/voxeleb/command.cpp:232
+leaf_direction_norm2_min = 1.0e-24       # H:shader/functions.glsl:44
+lidf_projection_sine_min = 1.0e-6       # H:shader/lidf_common.h
+lidf_domain_slack = 1.0e-6
+lidf_negative_frequency_slack = 1.0e-6
+lidf_frequency_sum_min = 0.5
+sunlit_class_step_max = 5.0              # 阳叶朝向类内部的叶温步长；H:biochemical.comp:391
+dt_min = 1.0                             # H:evapo.comp:239；H:budget.comp:344
+fluid_spacing_min = 1.0e-3
+fluid_time_step_min = 1.0e-3
+fluid_lattice_speed_min = 0.01
+fluid_speed_min = 0.1
+fluid_density_min = 0.2
+fluid_density_max = 5.0
+fluid_tau_min = 0.52
+fluid_tau_max = 1.95
+fluid_temperature_min = 150.0
+fluid_surface_temperature_max = 2000.0
+fluid_interval_min = 0.1
+fluid_crossing_wind_min = 1.0e-3         # H:src/voxeleb/voxeleb.cpp:293–311
+
+[ve.tol]
+unconverged_states = 0                   # 收敛 = 残差超阈值的状态数为 0；H:command.cpp:721
+stability_abs = 0.02                     # |Δ(z/L)| ≤ 0.02 + 0.02·|z/L|；H:command.cpp:718
+stability_rel = 0.02
+lidf_inclination = 1.0e-10               # H:shader/lidf_common.h
+exact_balance_update = 1.0e-6            # JAX 局地连续解迭代量
+fluid_boundary_wind = 1.0e-5
+fluid_interpolation_weight = 1.0e-6
+
+[ve.control]
+scheme = "pass_sequence"                 # aero（一次）→ 循环[diffuseTIR → bio → evapo → budget] → 收尾（finalize）→ updateTp；H:command.cpp:719-860
+fluid_crossing_substeps_cap = 4096        # H:src/voxeleb/voxeleb.cpp:293–311
+pass_order = ["aero", "diffuseTIR", "bio", "evapo", "budget", "finalize", "updateTp"]
+max_iterations = 50                      # 写死；H:command.cpp:724
+min_iterations = 3                       # kiter ≥ 2；H:command.cpp:721
+damping_leaf = [[8, 0.5], [20, 0.3], [inf, 0.2]]     # [迭代数上界, wc]；H:budget.comp:273-276
+damping_other = [[8, 0.9], [20, 0.5], [inf, 0.25]]
+physiology_update_iterations = 25        # 之后冻结生理；H:command.cpp:644
+sunlit_classes = 8                       # H:biochemical.comp:62
+leaf_temperature_steps = 6               # H:biochemical.comp:63
+rs_damping = "geometric_mean"            # 第 2 次起 rs = sqrt(rs_prev·rs_new)；H:biochemical.comp:190-197
+roughness_sublayer_points = 8           # H:aeresist.comp:548–549
+stability_relaxation = 0.5              # H:src/voxeleb/command.cpp:833
+exact_iterations = 80                   # JAX 局地隐式根
+exact_relaxation = 0.5
+lidf_max_iterations = 100000             # H:shader/lidf_common.h
+
+[ve.method]
+vegetation_temperature_method = 0        # 0 → biochemical.comp（Collatz/SCOPE），1 → biochemical_m12.comp；H:src/voxeleb/pipeline.cpp:99-102
+collatz_g0 = "parallel"                  # Ci 直取 Cs(1 − 1.6/(m·RH))，g0 并联；H:biochemical.comp:136,161-164
+o2_source = "meteo"                      # ubom.meteo.Oa；H:biochemical.comp:270
+stability_correction = false            # H:src/voxeleb/command.cpp:666
+# air_density：2026-11-28 统一为湿空气（原 "constant" 1.2047），见 common.method。
+area_basis = "one_side_per_face"         # 叶片单侧、每面；budget 里 ×2；H:evapo.comp:154-156；H:budget.comp:379-392
+
+[ve.names]                               # 统一变量名 → VoxelEB 缓冲
+t = "voxelTempes[i].sunlit | .shaded（K）"
+t_hist = "voxelTlasts[i*8 + k]（°C）"
+ra = "voxelRaas[i].raa"
+rs = "voxelRsss[i].sunlit | .shaded"
+h = "voxelHeatFlux[i].Hsunlit | .Hshaded"
+le = "voxelHeatFlux[i].LEsunlit | .LEshaded"
+g = "voxelHeatFlux[i].Gsunlit | .Gshaded"
+an = "voxelHeatFlux[i].NPPsunlit | .NPPshaded"
+sw_abs = "voxelNetRads[i].directVrad + .diffuseVrad"
+lw_in = "voxelNetRads[i].directTrad + .diffuseTrad"
+par_abs = "voxelPnets[i].directPnet + .diffusePnet"
+f_sun = "voxelDirs[i].solar"
+ta = "localAirTemperatureC(i)（°C）"
+ea = "localVaporPressureHpa(i)"
+co2_ppm = "localAmbientCo2Ppm(i)"
+u = "localWindSpeed(i)"
+ci_ppm = "voxelAirs[i].ci[state]"
+es_leaf = "voxelAirs[i].es[state]"
+cs_leaf = "voxelAirs[i].cs[state]"
+
+# ============================================================================
+# st：STREAM（S:physics/*、S:app/*、S:classes/classes.json）
+# ============================================================================
+
+[st.const]
+pi_engine = 3.1415926                   # S:physics/optics.cpp:85, float calctav
+# gravity（9.80665）与 photon_divisor（原 119.62889484341918）2026-11-28 统一后见 common.const；
+# planck_c1（原 1.1910439340652e8）、planck_c2（原 14388.291040407）第 3 批统一为 CODATA 2018，已移到 common.const（S:physics/brightness.h:24,29）。
+deg_to_rad = 0.01745329                  # 为逐位一致而保留的截断值；S:constants.h:22
+
+[st.param.vapor]
+slope_ln10 = 2.3026                      # S:physics/energy.cpp:79-83
+
+[st.param.spectral]
+bin_nm = 50                              # spectralBinNm 缺省 50；S:README.md
+soil_moisture_steps = 1000              # S:app/image.cpp:81,158,552
+optical_monochromatic_fwhm_nm = 1.0      # S:app/image.cpp:130
+optical_gaussian_cutoff_sigma = 3.5      # S:app/image.cpp:138
+
+[st.param.sky]
+brutsaert_coefficient = 1.24            # S:forcing/forcing_metadata.cpp:759-762
+brutsaert_exponent = 0.14285714285714285 # S:forcing/forcing_metadata.cpp:761，1/7
+swinbank_coefficient = 5.31e-13         # S:app/thermal_view.cpp:380-383
+
+[st.param.geometry]
+horizon_deg = 90.0                     # S:physics/shortwave.cpp:231
+beam_max_zenith_deg = 89.999           # S:physics/radiosity.cpp:34；S:physics/canopy.cpp:33
+sunlit_extinction_max_zenith_deg = 85.0 # S:physics/shortwave.cpp:235
+cosine_min = 1.0e-6                    # S:physics/radiosity.cpp:274；S:physics/shortwave.cpp:235
+view_gap_floor = 1.0e-12               # S:physics/canopy.cpp:65-71
+joint_gap_floor = 1.0e-300             # S:physics/canopy.cpp:65-71
+two_layer_index_offset = 0.82          # S:physics/canopy.cpp:65-71
+two_layer_index_slope = 0.08           # S:physics/canopy.cpp:65-71
+two_layer_index_min = 0.02             # S:physics/canopy.cpp:65-71
+single_scatter_quadrature = 64          # S:physics/canopy.cpp:199
+single_scatter_projection_floor = 1.0e-6 # S:physics/canopy.cpp:128-129
+optical_min_lai = 1.0e-10              # S:physics/canopy.cpp:224
+optical_scatter_zenith_max = 89.9       # S:physics/canopy.cpp:234
+optical_scatter_ko_min = 1.0e-9         # S:physics/canopy.cpp:236
+
+[st.param.radiation]
+illuminated_area_min = 1.0e-12         # S:physics/radiosity.cpp:512
+
+[st.param.terrain]
+lapse_rate_per_m = 0.0065               # S:forcing/forcing_source.h:77
+max_surface_shortwave = 1400.0          # S:forcing/pixel_forcing.cpp:265
+ridge_end_fraction_max = 0.5            # S:forcing/pixel_forcing.cpp:240
+thermal_flat_view_max_deg = 89.9        # S:app/thermal_view.cpp:107
+thermal_relative_sine_product_min = 1.0e-9 # S:app/thermal_view.cpp:169
+thermal_hill_facets = 12                # S:app/thermal_view.cpp:198
+
+[st.param.hapke]
+roughness = 1.0                         # S:app/config.h
+roughness_min = 1.0e-8                  # S:physics/hapke.h
+albedo_max = 0.999999                   # S:physics/hapke.h
+calculation_zenith_max = 89.999          # S:physics/hapke.h
+table_zenith_max = 90.0                 # S:physics/hapke.h
+hemispherical_bands = 180               # S:physics/hapke.h
+root_iterations = 60                   # S:physics/hapke.h
+angle_steps = 900                      # S:physics/hapke.h
+hemispherical_min = 1.0e-6              # S:physics/hapke.h
+
+[st.param.bsm]
+water_film = 0.015                        # S:physics/optics.cpp:180
+dry_threshold = 0.05                     # S:physics/optics.cpp:197-201
+wet_threshold = 0.55                     # S:physics/optics.cpp:197
+smc_peak = 0.25                          # S:physics/optics.cpp:179
+max_films = 6                            # S:physics/optics.cpp:206-213
+
+[st.param.shortwave_split]               # S:physics/shortwave.cpp；solar_constant_erbs / orbital_factor / all_diffuse_below_cos_sza 2026-11-28 统一后见 common（原 1361 / "cos_0033" / 0.0）
+solar_constant_dni = 1367.0              # Meinel 晴空 DNI；S:shortwave.cpp:37 kMeanSolarConstant
+orbital_default_day = 3                 # S:physics/shortwave.cpp:41-47
+air_mass_coefficient = 0.50572          # S:physics/shortwave.cpp:54
+air_mass_zenith_offset = 96.07995       # S:physics/shortwave.cpp:54
+air_mass_exponent = -1.6364            # S:physics/shortwave.cpp:54
+meinel_transmission = 0.7              # S:physics/shortwave.cpp:55
+meinel_exponent = 0.678                # S:physics/shortwave.cpp:55
+erbs_kt_max = 1.2                       # S:physics/shortwave.cpp:130
+dni_limit = true                         # enforceSolarLimit 缺省 true；S:energy.h:88
+diffuse_fraction = 0.2                   # 缺省 0.2；−1 为 Erbs；S:energy.h:87
+mode = "fixed"
+
+[st.param.aero]
+# cd（0.2）2026-11-28 统一后见 common.param.aero；cr 与 g1_form 同见 common
+stable_coeff = 5.0                      # S:physics/energy.cpp:119-142
+unstable_coeff = 16.0                   # S:physics/energy.cpp:119-142
+bulk_reference_height_min = 1.01       # S:physics/energy.cpp:169-171
+bulk_wind_min = 0.05                    # S:physics/energy.cpp:169-171
+canopy_height_min = 0.1                 # S:physics/energy.cpp:224
+reference_height_margin_min = 0.1       # S:physics/energy.cpp:235
+wind_min = 0.05                          # minWindSpeed；S:energy.h:38
+max_segment_resistance = 400.0           # 每段阻抗上限；S:energy.h:39
+heat_roughness_kb = 2.302585093          # 裸土 kB⁻¹ 缺省（地类可改）；S:energy.h:42
+sparse_lai = 0.5                         # LAI < 0.5 时 smoothstep 向裸土过渡；S:energy.cpp:72,147-157
+gust_boundary_layer_height = 1000.0      # w* = (g·H·1000/(ρ·cp·Ta))^(1/3)；S:energy.cpp:226-228
+leaf_resistance_form = "ground"          # above + 70/LAI·sqrt(w/uz0)；通量按地面面积；S:energy.cpp:286-293
+stable_zeta_form = "xeff"                # 稳定侧 −5·max(z,0)·min(1/L, 1/z_ref)；S:energy.cpp:105-131
+unstable_inner_floor = 1.0e-8            # (max(1 − 16z/L, 1e-8))^0.25；S:energy.cpp:117
+
+[st.param.leaf]
+g0_mol = 0.01                            # stomatalG0；S:energy.h:86
+o2_permil = 209.0                        # S:energy.h:85；S:classes.json
+co2_ppm = 380.0
+emissivity_broadband = 0.985             # EB 叶片宽带发射率；成像另用 1 − reflTir − transTir；S:energy.h:79
+rs_no_photosynthesis = 625000.0          # 光合途径为 0 时；S:energy.cpp:346
+
+[st.param.collatz]
+reference_temperature = 298.15          # S:physics/energy.cpp:355
+temperature_response_rate = 0.1         # S:physics/energy.cpp:363
+ball_berry_co2_diffusivity = 1.6         # S:physics/energy.cpp:394,402
+quantum_efficiency_c3 = 0.2              # S:physics/energy.cpp:351
+quantum_efficiency_c4 = 0.16666666666666666 # S:physics/energy.cpp:351
+
+[st.param.soil]
+# ratio（原 0.25）2026-11-28 统一为 0.35 后见 common.param.soil（S:physics/energy.h:92）。
+johansen_porosity_min = 0.2              # S:physics/energy.cpp:671-679
+johansen_porosity_max = 0.7
+johansen_mineral_density = 2700.0
+johansen_dry_numerator_density_coefficient = 0.135
+johansen_dry_numerator_offset = 64.7
+johansen_dry_denominator_density_coefficient = 0.947
+johansen_mineral_conductivity = 3.0
+johansen_water_conductivity = 0.57
+johansen_kersten_cutoff = 0.05
+johansen_kersten_log_coefficient = 0.7
+johansen_solid_volumetric_capacity = 2.0e6
+johansen_water_volumetric_capacity = 4.18e6
+history_seconds = 25200.0                # 7 h 表面热历史；S:physics/heat_conduction.cpp:29
+column_depth = 2.0                       # S:heat_conduction.cpp:30
+column_top_layer = 0.01                  # S:heat_conduction.cpp:31
+column_growth = 1.3                      # S:heat_conduction.cpp:32
+column_layer_remainder_tolerance = 1e-9  # S:physics/heat_conduction.cpp:41
+column_level1_depth = 0.035              # S:physics/heat_conduction.cpp:120
+column_level2_depth = 0.175              # S:physics/heat_conduction.cpp:121
+column_lower_boundary = "zero_flux"
+fixed_resistance = 200.0                 # 表面阻抗常数模式；S:energy.h:58
+sellers_a = 8.206                        # Sellers 型 rs = exp(a − b·wetness)；S:energy.cpp:414
+sellers_b = 4.255
+
+[st.param.class_defaults]                # 地类表与结构体的全局缺省（地类可逐类覆盖）
+default_soil_moisture = 0.25             # S:scene/classes.h:49；S:app/image.cpp:541
+flat_ground_reflectance = 0.15           # S:scene/classes.cpp:183-184
+reference_height = 15.0                  # S:classes.json；S:energy.h:84
+lai_max = 20.0                           # S:constants.h:40
+leaf_width = 0.05                        # S:energy.h:78
+canopy_height = 1.0
+hotspot = 0.2
+leaf_projection = 0.5                    # 球面 G
+soil_emissivity = 0.955                  # S:energy.h:60
+soil_conductivity = 1.55                 # S:energy.h:61
+soil_volumetric_capacity = 1.298e6       # S:energy.h:62
+saturated_moisture = 0.45                # S:energy.h:59
+vcmax25 = 50.0                           # S:energy.h:25
+ball_berry_slope = 9.0
+respiration_ratio = 0.015
+stress = 1.0
+temperature_params = [0.2, 0.3, 281.0, 308.0, 328.0]   # slti, shti, thl, thh, trdm；S:energy.h:30
+temperature_correction = true
+
+[st.limit]
+initial_air_temperature_min = 180.0     # S:app/image.cpp:804
+initial_air_temperature_max = 340.0     # S:app/image.cpp:804
+emissivity_min = 0.01                   # 成像叶片发射率下限；S:app/thermal_view.cpp:147
+emissivity_max = 1.0                    # S:app/thermal_view.cpp:147
+thermal_reflectivity_min = 0.0          # S:app/thermal_view.cpp:276
+thermal_reflectivity_max = 1.0          # S:app/thermal_view.cpp:276
+surface_temperature_emissivity_min = 1.0e-6 # S:app/thermal_view.cpp:290,321
+surface_temperature_emissivity_max = 1.0    # S:app/thermal_view.cpp:290,321
+obukhov_friction_velocity_min = 1.0e-8  # S:physics/energy.cpp:750,826
+pressure_min = 1.0e-6                   # S:physics/energy.cpp:92,460
+brutsaert_vapor_pressure_min = 0.01     # S:forcing/forcing_metadata.cpp:761
+swinbank_temperature_min = 150.0         # S:app/thermal_view.cpp:382
+profile_reference_height_min = 1.0e-6   # S:physics/energy.cpp:111
+forcing_wind_min = 0.01                 # S:physics/energy.cpp:226
+aero_roughness_min = 1.0e-4              # S:physics/energy.cpp:170,262
+aero_heat_roughness_min = 1.0e-12        # S:physics/energy.cpp:172
+aero_resistance_min = 1.0e-3             # S:physics/energy.cpp:175,294
+friction_velocity_min = 0.001           # S:physics/energy.cpp:244,267
+profile_log_min = 1.0e-6                # S:physics/energy.cpp:245,267
+profile_log_ratio_min = 1.01            # S:physics/energy.cpp:266,275,277,305
+aero_height_difference_min = 1.0e-6     # S:physics/energy.cpp:268,277,282
+roughness_sublayer_height_min = 1.0e-9  # S:physics/energy.cpp:140
+aero_diffusivity_min = 1.0e-6            # S:physics/energy.cpp:273
+aero_unstable_diffusivity_inner_min = 1.0e-6 # S:physics/energy.cpp:270
+canopy_wind_min = 0.01                  # S:physics/energy.cpp:275,287
+raupach_input_min = 1.0e-8              # S:physics/energy.cpp:257-258
+leaf_width_wind_ratio_min = 1.0e-8       # S:physics/energy.cpp:288
+canopy_decay_min = 1.0e-12              # S:physics/energy.cpp:284
+canopy_log_argument_min = 1.0e-8        # S:physics/energy.cpp:186
+canopy_log_argument_asymptote = 50.0    # S:physics/energy.cpp:187
+soil_saturated_moisture_min = 1.0e-6    # S:physics/energy.cpp:414
+soil_timestep_min = 1.0                 # S:physics/heat_conduction.cpp:145,178,206
+slope_tilt_min_rad = 1.0e-6             # S:forcing/pixel_forcing.h:62
+terrain_cone_amplitude_min = 1.0e-12    # S:forcing/pixel_forcing.cpp:223
+terrain_diffuse_limit_tolerance = 1.0e-12 # S:forcing/pixel_forcing.cpp:203
+collatz_vapor_pressure_min = 1.0e-6     # S:physics/energy.cpp:390
+collatz_co2_gradient_min = 1.0e-12      # S:physics/energy.cpp:402
+# temperature_min/max（175/380）与 newton_step_max（5）2026-11-28 起见 common.limit（S:physics/energy.h:50-51；S:energy.cpp:65）。
+newton_denominator_min = 1.0e-6          # 分母 ≤ 1e-6 时不更新；S:energy.cpp:608
+inverse_obukhov_max = 5.0                # |1/L| ≤ 5 m-1；S:energy.cpp:64
+ra_min = 1.0                             # S:energy.cpp:476
+ice_temperature_cap = 273.15             # 冰雪类；S:README.md
+
+[st.param.inversion]                     # S:app/config.h:45–95; S:app/inversion.cpp:43–47
+temperature_search_min = 150.0
+temperature_search_max = 400.0
+temperature_valid_min = 200.0
+temperature_valid_max = 380.0
+prior_sd = 5.0
+prior_correlation = 0.0
+emissivity_sd = 0.01
+sigma = 0.5
+
+[st.param.assimilation]                  # S:app/config.h:45–95; S:app/assimilation.cpp:55–68
+lst_wavelength_nm = 10500.0
+temperature_sd = 5.0
+temperature_correlation = 0.5
+moisture_sd = 0.10
+moisture_min = 0.02
+moisture_max = 0.60
+vcmax_relative_sd = 0.3
+vcmax_min_sd = 10.0
+vcmax_min = 5.0
+vcmax_max = 250.0
+lai_relative_sd = 0.3
+lai_min_sd = 0.5
+lai_max = 10.0
+sigma_brightness = 0.5
+sigma_lst = 1.0
+sigma_component = 2.0
+sigma_reflectance = 0.02
+reject_qa_bits = 895
+
+[st.tol]
+retrieval_temperature_step = 1.0e-3     # S:app/inversion.cpp:533
+assimilation_relative_step = 1.0e-3     # S:app/assimilation.cpp:633
+retrieval_absent_weight = 1.0e-4
+assimilation_low_support_dfs = 0.2
+map_cost_decrease = 1.0e-12
+observation_covariance_symmetry = 1.0e-10 # S:physics/observation_errors.h:30
+exact_node_scaled_residual = 1.0e-10     # STREAM JAX 精确节点无量纲残差容差
+implicit_frozen_pivot_min = 1.0e-9       # S:app/image.cpp:1010-1016 原生 4×4 消元
+implicit_joint_rcond_min = 1.0e-10       # 联合无量纲 Jacobian 的倒条件数下限
+energy_residual = 0.5                    # 迭代内：组分最大残差；S:energy.cpp:52
+energy_residual_final = 2.0              # 终验（只影响 converged 标记）；S:physics/energy.cpp:50 kResidualThreshold（2026-11-28 统一：原 5.0，与 hs.tol.energy_residual 相同）
+gust_residual = 1.0                      # S:energy.cpp:53
+gust_residual_final = 2.0                # S:energy.cpp:828
+stability_abs = 1.0e-4                   # |1/L − 目标| ≤ abs + rel·|目标|（m-1）；S:energy.cpp:54
+stability_rel = 0.02                     # S:energy.cpp:55
+stability_final_factor = 2.0             # 终验放宽 2 倍；S:energy.cpp:827
+
+[st.control]
+retrieval_max_iterations = 20            # S:app/config.h:45–95
+assimilation_rt_max_iterations = 20
+assimilation_eb_max_iterations = 10
+map_backtracking = [1.0, 0.5, 0.25]       # S:app/inversion.cpp; S:app/assimilation.cpp
+exact_node_max_iterations = 18         # STREAM JAX 精确节点的 Newton 预算
+exact_node_backtracking_steps = 6      # STREAM JAX 精确节点的步长试探预算
+bracket_step_min = 0.05                 # S:physics/energy.cpp:803-804
+bracket_max_expansion_doublings = 6     # S:physics/energy.cpp:803
+fallback_temperature_sun_offset = 2.0   # S:physics/energy.cpp:775-779
+fallback_temperature_shade_offset = 1.0 # S:physics/energy.cpp:775-779
+scheme = "joint"                         # 每像元：温度、阵风显热、1/L 联合迭代；过境节点未收敛时 1/L 括号法回退
+max_iterations = 50                      # S:energy.h:93
+min_iterations = 1
+damping_leaf = [[inf, 0.8]]              # robust 方法 0.8；S:energy.cpp:51
+damping_other = [[inf, 0.8]]
+physiology_update_iterations = inf
+stability_relaxation = 0.5               # 自适应松弛初值与上限；S:energy.cpp:56
+stability_relaxation_min = 0.02          # S:energy.cpp:61
+stability_relaxation_shrink = 0.5        # 误差变号时；S:energy.cpp:62
+stability_relaxation_grow = 1.1          # 误差同号时；S:energy.cpp:63
+bracket_fallback = true                  # 只用于过境节点；S:energy.cpp:731-816
+bracket_budget_factor = 4                # 额外 4 × max_iterations；S:energy.cpp:74
+bracket_damping = 0.25                   # S:energy.cpp:73
+spinup_nodes = 7                         # temperature.spinupHours 缺省 7；S:README.md
+spinup_nodes_max = 240                   # S:app/config.cpp:404-405
+spinup_rounding_tolerance = 1.0e-9       # S:app/config.cpp:406
+spinup_overpass_replace_seconds = 300.0  # S:app/image.cpp:378,420
+initial_temperature_window_hours = 24   # S:app/image.cpp:710-711
+first_node_dt = 3600.0
+initial_temperature = "t2m"              # 起点 2 m 气温
+
+[st.method]
+soil_thermal = "constant"               # constant | moisture；S:app/config.cpp:464-466
+soil_heat = "surface"                    # surface（7 h 历史）| depth（2 m 土柱）| direct；S:energy.h:90
+temperature_method = "robust"            # robust | direct；S:energy.h:91
+soil_resistance = "constant"             # constant | sellers；S:energy.h:57
+collatz_g0 = "floor"                     # gs = max(gs, g0)；S:energy.cpp:402
+# air_density = "virtual_temperature"（S:energy.cpp:86-94）2026-11-28 起三个引擎相同，见 common.method。
+area_basis = "ground"                    # 叶片入射乘 LAI，发射乘 2·LAI，表面阻抗除以 LAI；S:energy.cpp:480-503
+ice_melt = true                          # S:README.md
+
+[st.names]                               # 统一变量名 → STREAM 结构体字段
+t = "EnergyState.soilSunlit | soilShaded | leafSunlit | leafShaded"
+inv_l = "EnergyState.inverseObukhov"
+ta = "Forcing.ta"
+ea = "Forcing.ea"
+p = "Forcing.p"
+u = "Forcing.wind"
+sw_down = "Forcing.shortwave"
+lw_down = "Forcing.longwave"
+sw_abs = "ShortwaveAbsorption.soilDirect + soilDiffuseSun | leafDirect + leafDiffuseSun | …Shade"
+par_abs = "ShortwaveAbsorption.parLeafDirect + parLeafDiffuseSun | parLeafDiffuseShade"
+f_sun = "ShortwaveAbsorption.soilSunlitFraction；laiSunlit"
+ra = "Resistances.leaf | soil"
+rs = "Solution.leafResistanceSun | leafResistanceShade | soilResistance"
+rn = "ComponentFlux.net"
+h = "ComponentFlux.sensible"
+le = "ComponentFlux.latent"
+g = "ComponentFlux.ground"
+melt = "ComponentFlux.melt"
+lai = "EnergySurface.lai"
+vcmax25 = "EnergySurface.leaf.vcmax"
+smc = "EnergySurface.soilMoisture"

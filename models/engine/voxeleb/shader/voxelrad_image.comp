@@ -1,0 +1,922 @@
+// ==========================================================================
+// 文件：voxelrad_image.comp
+// 功能：VoxelEB 的传感器成像着色器。每个线程对应一个像素，沿传感器视线穿过体元场景，
+//       用前面各 pass 得到的体元温度、日照比例、漫射/散射场，计算每个传感器波段的像元值：
+//       光学波段（<= 2500 nm）输出半球-方向反射因子 HDRF（π·L / 水平面总辐照），
+//       热红外波段输出由 Planck 计算的辐亮度（单位待核对）。
+// 主要模块/步骤：
+//   1. 光谱辐照度工具函数：isOpticalBand / atmosphereBand / direct|diffuse|reference
+//      SpectralIrradiance / thermalSolar*（2.5–6 µm 太阳项）/ collidedEnvironment /
+//      incidentLongwaveEnvironmentTemperature
+//   2. Voxel_raytracing：单条视线的步进追踪，累计 Radiance[]：
+//      天空（逃逸）→ 植被体元（参与介质 / 叶片 + Kuusk 热点）→ 实体面元（BRDF + 热发射）
+//   3. SamplePixel：由相机矩阵与子像素抖动生成视线和射线锥，调用 Voxel_raytracing
+//   4. main：像素内多次采样平均；全部落空的边缘像素用 4x4 分层采样补救；
+//      按覆盖率加权平均，光学波段除以参考辐照得 HDRF，写入 outImage
+// 数据流：
+//   输入：voxelTempes（向阳/背阴温度，K）、voxelDirs.solar/.skyDiffuse、voxelNetRads.diffuseTrad、
+//         图像环境缓存（由 voxelrad_scattering_VNIR.comp 保存）、冠层/材料参数、
+//         specMaterials（已重采样到传感器波段）、sensorMatrix、ubom.meteo、lightSet
+//   输出：outImage[波段序号*像素数 + 像素索引]
+// 与其他文件的关系：include image_environment.glsl、mwir_solar.glsl（中红外太阳项）、
+//   surface_brdf.glsl（固体面反射权重/热发射率）；上游为 voxelrad_solar / direct / scattering /
+//   diffuse_TIR_single 等 pass 与能量平衡温度解；VoxelRT 对应版本见 ../voxelrt/voxelrad_image.comp
+// 重要约定：视线 ray.direction 由传感器指向场景，viewDirection 为反向；
+//   辐照以水平面为参考，需乘 beamNormalScale 才是垂直于光束的辐照；
+//   光学项使用 π·L 约定（相函数 ×π），中红外/热红外项除以 π 还原为 L；
+//   体元温度为 K；波长 <= 2.5 视为 µm，否则为 nm
+// ==========================================================================
+
+#version 460
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_ray_query : enable
+#extension GL_ARB_shader_clock : enable                 // Using clockARB
+#extension GL_EXT_shader_image_load_formatted : enable  // The folowing extension allow to pass images as function parameters
+
+#extension GL_NV_shader_sm_builtins : require     // Debug - gl_WarpIDNV, gl_SMIDNV
+#extension GL_ARB_gpu_shader_int64 : enable       // Debug - heatmap value
+#extension GL_EXT_shader_realtime_clock : enable  // Debug - heatmap timing
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_debug_printf : enable
+#extension GL_KHR_memory_scope_semantics:require
+#extension GL_EXT_shader_atomic_float: require 
+
+#define VOXEL_LST_BIND_ININDEX
+#define VOXELLST 1
+
+#include "../bindingLayout.h"
+#include "../parameters.h"
+#include "../global.glsl"
+#include "../nanovdb_info.glsl"
+// bsdf.glsl -> sampling.glsl: clamp the sqrt argument of the cosine sampler (sampleHemisphereCosine) so it can never return NaN.
+// The voxel passes do not call SampleBSDF (fixed/rotated direction sets), so this is a no-op for the compiled SPIR-V; it keeps a future call safe.
+#define RT_SAFE_COSINE_SAMPLING 1
+#include "../bsdf.glsl"
+#include "../functions.glsl"
+#include "../surface_brdf.glsl"
+#include "../mwir_solar.glsl"
+#include "../shade_state_voxel.glsl"
+#include "../random.glsl"
+#include "image_environment.glsl"
+
+PtPayload        prd;
+ShadowHitPayload shadow_payload;
+
+#include "../traceray_comp.glsl"
+
+// 工作组为二维（每线程一个像素/样本），与逐体元的其他 voxelrad_* 着色器不同。
+layout(local_size_x = GROUP_SIZEXY, local_size_y = GROUP_SIZEXY) in;
+
+// MAXBAND：每像素最多同时模拟的传感器波段数（Radiance 数组长度）；
+// NUM_VNIR=2001 为 400..2400 nm（1 nm）的短波波段数，其后的索引 2001 为 TIR 波段。
+#define MAXBAND    800
+#define NUM_VNIR 2001
+#define NUM_BAND 2002
+
+// Radiance：当前样本各传感器波段的累计辐亮度；RadianceSum：多个样本的累加（用于平均）。
+float Radiance[MAXBAND];
+float RadianceSum[MAXBAND];
+// Fraction of the current sample covered by the scene (1 - transmittance
+// that escaped to an unmodelled sky or past the step budget).
+float sampleCoverage = 1.0;
+
+// 作用：判断传感器波长是否属于光学（<= 2500 nm）波段。波长 <= 2.5 视为 µm，否则视为 nm。
+bool isOpticalBand(float wavelength)
+{
+    float wavelengthNm = wavelength <= 2.5 ? wavelength * 1000.0 : wavelength;
+    return wavelengthNm <= 2500.0;
+}
+
+// 作用：把传感器波长映射到大气/气象谱的波段索引：400 nm 对应索引 0，1 nm 一档，
+//       范围 [0, NUM_VNIR-1]；> 2500 nm 返回 NUM_VNIR（热红外）。
+int atmosphereBand(float wavelength)
+{
+    float wavelengthNm = wavelength <= 2.5 ? wavelength * 1000.0 : wavelength;
+    if(wavelengthNm > 2500.0) return NUM_VNIR;
+    return clamp(int(round(wavelengthNm - 400.0)), 0, NUM_VNIR - 1);
+}
+
+// 模块：光谱辐照度工具函数。solarBeamActive 判断太阳是否高于截止角；
+// directSpectralIrradiance / diffuseSpectralIrradiance 给出传感器波长处的水平面直射/
+// 漫射辐照（Rin × 波段占比 × 0.001，0.001 的单位含义待核对）。
+// The solar pass only computes visibility for y > 0.01 (and the direct/
+// scattering passes skip the beam below it). Below that cutoff the measured
+// horizontal beam share Rin*direct is moved into the isotropic diffuse share,
+// as in voxelrad_scattering_VNIR.comp, so the incident shortwave is conserved.
+bool solarBeamActive()
+{
+    return normalize(lightSet.direction).y > 0.01;
+}
+
+float directSpectralIrradiance(float wavelength)
+{
+    if(!solarBeamActive()) return 0.0;
+    int band = atmosphereBand(wavelength);
+    return max(ubom.meteo.Rin, 0.0) * max(atomConds[band].direct, 0.0) * 0.001;
+}
+
+float diffuseSpectralIrradiance(float wavelength)
+{
+    int band = atmosphereBand(wavelength);
+    float share = max(atomConds[band].diffuse, 0.0)
+        + (solarBeamActive() ? 0.0 : max(atomConds[band].direct, 0.0));
+    return max(ubom.meteo.Rin, 0.0) * share * 0.001;
+}
+
+// Rin*direct is horizontal irradiance (as in the energy balance); scattering
+// and facet illumination need the irradiance normal to the beam.
+// 作用：水平面辐照→垂直光束辐照的换算系数 1/max(sun.y, 0.05)（下限防止低太阳角发散）。
+float beamNormalScale()
+{
+    return 1.0 / max(normalize(lightSet.direction).y, 0.05);
+}
+
+// Optical output is the hemispherical-directional reflectance factor:
+// pi*L divided by the global horizontal irradiance (beam + diffuse; the
+// beam share is already folded into diffuse below the solar cutoff).
+// 作用：参考（总水平）辐照 = 直射 + 漫射，用作光学反射因子的分母。
+float referenceIrradiance(float wavelength)
+{
+    return directSpectralIrradiance(wavelength) + diffuseSpectralIrradiance(wavelength);
+}
+
+// Thermal bands below 6 um (mwir_solar.glsl): horizontal solar spectral
+// irradiance in W m-2 um-1 from the measured Rin and the configured direct
+// fraction, split and cut off exactly like directSpectralIrradiance /
+// diffuseSpectralIrradiance. The image accumulates L in thermal bands, so the
+// optical pi*L terms are reused with these values divided by pi. Exactly 0
+// at night (Rin = 0) and outside 2.5-6 um.
+// 模块：2.5–6 µm 中红外波段的太阳贡献（mwir_solar.glsl），形状函数 mwirSolarShape。
+//       thermalSolarDirect / thermalSolarDiffuse 与光学波段的直射/漫射划分规则一致，
+//       天空漫射份额取 MWIR_SKY_SOLAR_RATIO。
+float thermalSolarDirect(float wavelength)
+{
+    if(!solarBeamActive()) return 0.0;
+    return max(ubom.meteo.Rin, 0.0) * clamp(lightSet.direct, 0.0, 1.0)
+        * mwirSolarShape(wavelength);
+}
+
+float thermalSolarDiffuse(float wavelength)
+{
+    float directFraction = clamp(lightSet.direct, 0.0, 1.0);
+    float share = (1.0 - directFraction) * MWIR_SKY_SOLAR_RATIO
+        + (solarBeamActive() ? 0.0 : directFraction);
+    return max(ubom.meteo.Rin, 0.0) * share * mwirSolarShape(wavelength);
+}
+
+// Multiple scattering: the collided (scattered at least once) incident
+// shortwave stored by the scattering pass for this sensor band's spectral
+// group (image_environment.glsl), rescaled to the band by its illumination
+// and - foliage - by w/(1 - p w) of its own leaf albedo (spectral
+// invariants). Same convention as skyDiffuse: two-face total for foliage and
+// media (a face re-emits half), irradiance for solid facets. `illumination`
+// is referenceIrradiance (optical, per nm) or the 2.5-6 um solar spectral
+// irradiance (W m-2 um-1). The uncollided sky and the beam are the separate
+// single-scattering terms, so nothing is counted twice. 0 at night.
+// 作用：读取散射 pass 为本传感器波段所属光谱组存下的“已碰撞”环境辐照系数，
+//       乘以当前波长的照度，叶片再乘光谱不变量因子。输入 illumination 为参考辐照；
+//       未启用图像环境、体元无效或系数非法时返回 0。
+float collidedEnvironment(int bufferId, int kwave, float illumination,
+                          bool leaf, float albedo, float recollision)
+{
+    if(setting.imageEnvironment == 0 || bufferId < 0 || !(illumination > 0.0)) return 0.0;
+    float k = loadImageEnvironment(uint(bufferId), uint(kwave));
+    if(isnan(k) || isinf(k) || !(k > 0.0)) return 0.0;
+    return k * illumination * (leaf ? leafSpectralInvariant(albedo, recollision) : 1.0);
+}
+
+// diffuseTrad stores the *absorbed* incident longwave (incident * (1-r-t) of
+// the TIR band, voxelrad_diffuse_TIR_single.comp). The reflected-sky term
+// needs the incident field, so undo that factor before inverting to a
+// brightness temperature; low-emissivity metal roofs were otherwise far too
+// cold in reflection. Vegetation stores the two-face total; one face sees half.
+// 作用：由体元的入射长波 diffuseTrad（已乘吸收率）还原入射长波，换算为环境亮温（K），
+//       用于面元反射天空/环境长波的计算；吸收率过小（<1e-3）时回退到 Rli；
+//       植被存的是两面总量，单面取一半。
+float incidentLongwaveEnvironmentTemperature(int bufferId, uint spectralId, bool vegetation)
+{
+    SpectralMaterial tir = spectralMaterials[spectralId * NBAND + NUM_VNIR];
+    float absorptance = clamp(1.0 - tir.reflectance - tir.transmittance, 0.0, 1.0);
+    float incident = absorptance > 1.0e-3
+        ? voxelNetRads[bufferId].diffuseTrad / absorptance
+        : max(ubom.meteo.Rli, 0.0);
+    return Inv_Stefen_Boltzmann(incident * (vegetation ? 0.5 : 1.0), 1);
+}
+
+// 模块：沿传感器视线步进（相机→场景）累计各传感器波段的辐亮度 Radiance[]。
+// 输入：ray 传感器射线；输出：Radiance[]、sampleCoverage（场景覆盖率）；
+//       返回 true 表示射线终止（逃逸/不透明）。
+// 步骤：1 初始化；2 每步 ClosestHitPeriodic 找交点；3 未命中：天空反射或天空 Planck 辐射；
+//       4 命中：转体元编号，植被体元按叶片+热点+多次散射，实体面元按 BRDF+发射，
+//       累乘透过率 alpha_toSensor，< 阈值结束。（具体见各步骤注释）
+bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
+{
+    ResetHexRay();
+    // initialized the transmittance and accumulated radiance 
+    float alpha_toSensor = 1.0;
+    float alpha_toSolar, alpha_voxel;
+    float density,G;
+    for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+        Radiance[kwave] = 0.0;
+    }
+    // 步骤 1：初始化。Radiance 清零；sampleCoverage 初值为 1，后续在射线逃逸到未建模天空时减小。
+    sampleCoverage = 1.0;
+    vec3 ffnormal;
+    ivec3 voxelId;
+    int bufferId,alignBufferId;
+    float scale = setting.scale;			// scale
+    uint instanceId, typeId,meshId;                // passed voxel Id through voxelLink and instanceLink.
+    uint canopyId, thermalId, spectralId;   // passed voxel spectral, thermal, canopy ID.
+	float pl_toSolar, pl_toSensor;			// hotspot parameters.
+    Canopy canopy;							// store canopy information
+    vec3 semiRange = vec3(floor(setting.voxelSize.x/2.0+0.5),0,floor(setting.voxelSize.z/2.0+0.5));
+
+    // ray.direction points from the sensor into the scene.  Hotspot_Kuusk
+    // uses the scene-to-sensor direction, while the leaf phase function
+    // uses the corresponding radiance propagation direction.
+    // 视线方向约定：ray.direction 从传感器指向场景；热点函数需要“场景→传感器”方向 viewDirection。
+    vec3 solarDirection = normalize(lightSet.direction);
+    vec3 viewDirection = normalize(-ray.direction);
+    // Leaf phase function of the canopy last hit (it depends on its LIDF).
+    vec2 gamma = vec2(0.0);
+    uint gammaCanopyId = 0xffffffffu;
+    ivec3 voxelRes = ivec3(setting.voxelSize);
+    // Canopy parameters of the last turbid voxel on this ray, reused for the
+    // Kuusk joint gap probability of surfaces seen through the canopy.
+    float hotspotDensity = DENSITY;
+    float hotspotGs = LEAFG;
+    float hotspotGv = LEAFG;
+    float hotspotLeafSize = HSPOT;
+
+    float canopyTSum = 0.0;
+    float canopyTNum = 0;
+    
+
+    // （2026-11-25 删除了 vegTemperatureSum/vegNum：它们只被下方实体分支里注释掉的调试代码引用，
+    //   并无输出；该调试代码若要恢复需自行重新声明并累加 shadedTemperature。）
+    // 步骤 2：沿视线逐步前进（最多 setting.maxStep 步）。
+    for(int kstep = 0;kstep<=setting.maxStep;kstep++)
+    {
+        alpha_voxel = 1.0;
+        ClosestHitPeriodic(ray, 0.001);
+
+        ///////////////////////////////////////////////////
+		/// sky case (sky -> sensor).
+		/// hit sky or out of scene, then return true. 
+		/// the sky contribution is added in solar file.
+		///////////////////////////////////////////////////
+        // 步骤 3：射线逃逸到天空/场景之外。skyboxEnabled==0：不建模天空，保留已累积贡献，
+        //       并把逃逸的透过率记为未覆盖（sampleCoverage）；否则光学波段加天空反射率×参考辐照，
+        //       热红外波段加天空 Planck 辐射。
+        if(prd.hitT == INFINITY)
+        {
+            if(setting.skyboxEnabled == 0) {
+                // No modelled sky radiance: keep the canopy contribution
+                // gathered so far and report the escaped part as uncovered
+                // (see voxelrt/voxelrad_image.comp).
+                sampleCoverage = 1.0 - alpha_toSensor;
+                return true;
+            }
+            for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+                float wavelength = wave[kwave];
+                if(isOpticalBand(wavelength)) {
+                    Radiance[kwave] += alpha_toSensor
+                        * proceduralSkyReflectance(wavelength, ray.direction)
+                        * referenceIrradiance(wavelength);
+                } else {
+                    float wavelengthUm = wavelength > 50.0
+                        ? wavelength / 1000.0 : wavelength;
+                    Radiance[kwave] += alpha_toSensor * Planck(wavelengthUm,
+                        proceduralSkyTemperature(ray.direction,
+                            lightSet.skyTemperature));
+                }
+            }
+            return true;
+        }
+
+        ///////////////////////////////////////////////////
+		/// Turbid or facet ground case (j -> sensor).
+		///////////////////////////////////////////////////
+		/// get hit information.
+		// 步骤 4：命中点→体元（湍流体元 voxelId，实体对齐体元 alignVoxelId）。
+		ShadeState sstate = GetShadeState(prd);
+		//voxelId = getPassedVoxelId(sstate.position, scale, normalize(ray.direction));
+        ivec3 alignVoxelId;
+        voxelId = getVoxelIdSemi(sstate.position,semiRange,setting.scale,normalize(ray.direction),alignVoxelId);
+		bufferId = nanovdbGet(nanoVDBLink, voxelId);
+        alignBufferId = nanovdbGet(nanoVDBLink, alignVoxelId);
+
+
+        // LST = sstate.position.y;
+        // LST = bufferId;
+        // LST = alignBufferId;
+        // LST = alignVoxelId.y;
+        // LST = 20;
+        // return false;
+        
+   
+        // 步骤 5：命中点处存在湍流（植被）体元：取该体元的网格/光谱/冠层属性，
+        // 再按“参与介质”或“叶片”两种模型累计辐亮度。spectralBase 按传感器波段数索引（specMaterials
+        // 已重采样到传感器波段）；envTemp 为该体元的环境入射长波亮温。
+        if(bufferId >= 0)
+		{
+            
+			instanceId = voxelLinks[bufferId].instanceId;
+            meshId = instanceLinks[instanceId].meshId;
+
+			typeId = meshLinks[meshId].type;
+			canopyId = meshLinks[meshId].canopyId;
+			spectralId = meshLinks[meshId].spectralId;
+			thermalId = meshLinks[meshId].thermalId;
+
+			canopy = canopies[canopyId];
+            uint spectralBase = spectralId * setting.n_wave;
+            float envTemp = incidentLongwaveEnvironmentTemperature(
+                bufferId, spectralId, typeId == TYPE_VEGETATION);
+
+            // LST = voxelNetRads[bufferId].diffuseVrad;
+            // LST = voxelHeatFlux[bufferId].Gshaded;
+            // LST = voxelDirs[bufferId].solar;
+            // LST = voxelTempes[bufferId].sunlit;
+            // LST = voxelDirs[bufferId].solar;
+            // return true;
+            // LST = voxelDirs[bufferId].solar;
+            // LST = voxelHeatFlux[bufferId].Gsunlit;
+            // LST =  voxelRsss[bufferId].sunlit;
+            // LST = alpha_toSensor;
+            // return true;
+
+
+			if(typeId == TYPE_VEGETATION)
+			{
+                // LST = voxelDirs[bufferId].solar;
+                // return true;
+
+                // Leaf projection along the view ray (extinction) and to the sun.
+                // 步骤 5a：沿视线的叶投影 G、太阳方向的叶投影 solarG；密度取介质密度或叶面密度；
+                // 按路径长度求本体元的视线透过率 alpha_voxel；alpha_toSolar 为该体元到太阳的透过率。
+                G = CanopyG(canopyId, ray.direction);
+                float solarG = CanopyProjection(canopy, solarDirection);
+                density = isParticipatingMedium(canopy) ? canopy.density
+                    : ResolveTurbidDensity(bufferId, canopyId, voxelId, voxelRes);
+				// 路径长度：与 voxelrad_solar/diffuse 等着色器一致，不缩放（单位：体元格）。行尾原有旧标记
+				//   “* 0.2 //!!!!需要改回去！！！”：当前 `* 0.2` 已被注释掉，行为与其他着色器一致；该标记是否为
+				//   过期的调试遗留待作者确认（2026-11-25 核实：未改动行为）。
+				float pathLength = Vector2Distance(sstate.position - sstate.lastPosition);// * 0.2; //!!!!需要改回去！！！
+                alpha_voxel = isParticipatingMedium(canopy)
+                    ? canopyVoxelTransmittance(canopy, density, G, pathLength, scale)
+                    : ResolveSpatialInteraction(bufferId, density, G,
+                        sstate.lastPosition, sstate.position, scale).x;
+				alpha_toSolar = voxelDirs[bufferId].solar;
+
+                // LST = pathLength;
+                // return true;
+                // float sunlitTemperature1 = voxelTempes[bufferId].sunlit;
+                // LST =  Planck(wavelength, sunlitTemperature1);
+                // // // LST = voxelNetRads[bufferId].diffuseVrad;// + voxelNetRads[bufferId].diffuseTrad;
+                // LST =  voxelNetRads[bufferId].directVrad;
+                // // // // // LST = voxelRsss[bufferId].sunlit;
+                // // // // // LST = voxelRaas[bufferId].raa;
+                // // // // // // // // // LST = sunlitTemperature1;
+                // // // // LST = voxelNetRads[bufferId].diffuseTrad;
+                // return true;
+                
+				// 视线累计透过率已很小：后面的贡献可忽略，直接结束该射线。
+				if(alpha_toSensor < 0.001) {
+                    return true;
+                }
+
+				if(isParticipatingMedium(canopy))
+				{
+					// 步骤 5b：参与介质（雾/粒子）模型。被移除的光分成散射与吸收两部分：
+					// 吸收部分按介质温度发射；光学波段的散射部分为太阳束一次散射（HG 相函数）+ 天空漫射 + 已碰撞环境，
+					// 热红外波段的散射部分按环境亮温发射（灰体近似），中红外另加太阳散射项。
+					float removedFraction = 1.0 - alpha_voxel;
+					float scatteringFraction = removedFraction
+						* clamp(canopy.scatteringAlbedo, 0.0, 1.0);
+					float absorptionFraction = removedFraction - scatteringFraction;
+					float mediumTemperature = canopy.fixedTemperature > 0.0
+						? canopy.fixedTemperature : max(ubom.meteo.Ta + 273.15, 150.0);
+					// HG phase of the scattering angle between the beam's
+					// propagation (-sun) and the sensor direction.
+					float scatteringPhase = mediumPhaseHG(
+						canopy, dot(-solarDirection, viewDirection));
+					for(int kwave = 0; kwave < setting.n_wave; ++kwave)
+					{
+						float wavelength = wave[kwave];
+						if(isOpticalBand(wavelength))
+						{
+							// Image accumulates pi*L (as the leaf term). HG is per
+							// steradian, so the single-scattered beam is pi*p*E.
+							float directSource = directSpectralIrradiance(wavelength)
+								* beamNormalScale() * alpha_toSolar * PI * scatteringPhase;
+							// skyDiffuse scales the sky to this voxel's two-face total;
+							// isotropic scattering re-emits its mean (0.5x), as for
+							// leaves (was 1/(4*pi), i.e. 2*pi too small).
+							float diffuseSource = diffuseSpectralIrradiance(wavelength)
+								* voxelDirs[bufferId].skyDiffuse * 0.5;
+							Radiance[kwave] += alpha_toSensor * scatteringFraction
+								* (directSource + diffuseSource);
+							Radiance[kwave] += alpha_toSensor * scatteringFraction * 0.5
+								* collidedEnvironment(bufferId, kwave,
+									referenceIrradiance(wavelength), false, 0.0, 0.0);
+						}
+						else
+						{
+							Radiance[kwave] += alpha_toSensor * absorptionFraction
+								* canopy.emissionScale * Planck(wavelength, mediumTemperature);
+							Radiance[kwave] += alpha_toSensor * scatteringFraction
+								* Planck(wavelength, envTemp);
+							float solarDirect = thermalSolarDirect(wavelength);
+							float solarDiffuse = thermalSolarDiffuse(wavelength);
+							if(solarDirect > 0.0 || solarDiffuse > 0.0) {
+								Radiance[kwave] += alpha_toSensor * scatteringFraction
+									* (solarDirect * beamNormalScale() * alpha_toSolar * scatteringPhase
+									+ solarDiffuse * voxelDirs[bufferId].skyDiffuse * 0.5 / PI);
+								Radiance[kwave] += alpha_toSensor * scatteringFraction * 0.5
+									* collidedEnvironment(bufferId, kwave,
+										solarDirect + solarDiffuse, false, 0.0, 0.0) / PI;
+							}
+						}
+					}
+				}
+				else
+				{
+				// 步骤 5c：叶片模型。先计算热点（Kuusk）所需的太阳/视线光学路径 pl_toSolar、pl_toSensor：
+				// 路径 = -ln(透过率)/(G·密度)，透过率过小时取 10000（视为完全遮挡）；
+				// 再得到太阳-传感器联合间隙概率 hotspot，用于单次散射的向阳叶比例与直射散射项。
+				// this is used for the hotspot effect
+                float solarDensity = max(HexHotspotDensity(bufferId, solarDirection, density, solarG), 0.000001);
+                float viewDensity = max(HexHotspotDensity(bufferId, viewDirection, density, G), 0.000001);
+                float safeG = max(G, 0.000001);
+                float safeSolarG = max(solarG, 0.000001);
+				if(alpha_toSolar < 0.0001) pl_toSolar = 10000.0;
+				else pl_toSolar = -log(clamp(alpha_toSolar, 0.000001, 1.0)) / safeSolarG / solarDensity;
+				if(alpha_toSensor < 0.0001) pl_toSensor = 10000.0;
+				else pl_toSensor = -log(clamp(alpha_toSensor, 0.000001, 1.0)) / safeG / viewDensity;
+                // SAIL hspot is leaf size / canopy height; Kuusk needs metres.
+                float hspot = max(canopy.hspot * canopy.height, 0.0001);
+                hotspotDensity = sqrt(solarDensity * viewDensity);
+                hotspotGs = safeSolarG;
+                hotspotGv = safeG;
+                hotspotLeafSize = hspot;
+				// Hotspot_Kuusk 需要的特征叶长度 hspot 单位为米（见上）；联合概率非有限值时后续置 0。
+				float hotspot = Hotspot_Kuusk(solarDirection, viewDirection, pl_toSolar, pl_toSensor, sqrt(solarDensity * viewDensity), hspot, safeSolarG, safeG);
+                if (!isnan(hotspot) && !isinf(hotspot)) {
+                    hotspot = clamp(hotspot, 0.0, 1.0);
+                }
+                // 太阳与视线方向重合（热点中心）：太阳与视线透过率应相同，联合概率取 alpha_toSensor。
+                if (checkSameDirection(solarDirection, viewDirection) && abs(alpha_toSolar - alpha_toSensor) < EPSION_2)
+                {
+                    alpha_toSolar = alpha_toSensor;
+                    hotspot = alpha_toSensor;
+                }
+                // 路径哨兵值（>999，即上面的 10000）表示几乎完全遮挡，此时热点概率置 0。
+                if ((pl_toSensor > 999) || (pl_toSolar>999))
+                {
+                    hotspot = 0.0;
+                }
+
+                // Sunlit fraction of the visible leaf area. A thin leaf has one
+                // temperature on both faces, so the optical phase factor does not apply.
+                float sunlitFraction = 0.0;
+                if (!isnan(hotspot) && !isinf(hotspot)) {
+                    sunlitFraction = clamp(
+                        hotspot / max(alpha_toSensor, 0.000001), 0.0, 1.0);
+                } else {
+                    hotspot = 0.0;
+                }
+
+                // get sunlit and shaded fraction and mixed them for an average result.
+                // 步骤 5d：取向阳/背阴叶温度（K）；非法或超出 [TMIN, TMAX] 阈值时回退
+                // （背阴→气温 Ta+273.15，向阳→背阴温度）；固定温度的介质直接用固定温度。
+                float sunlitTemperature = voxelTempes[bufferId].sunlit;
+                float shadedTemperature = voxelTempes[bufferId].shaded;
+                float fallbackTemperature = max(
+                    ubom.meteo.Ta + 273.15, 150.0);
+                if (isParticipatingMedium(canopy) && canopy.fixedTemperature > 0.0) {
+                    sunlitTemperature = canopy.fixedTemperature;
+                    shadedTemperature = canopy.fixedTemperature;
+                } else {
+                    if (isnan(shadedTemperature) || isinf(shadedTemperature)
+                        || shadedTemperature < TMIN_THRESHOLD
+                        || shadedTemperature > TMAX_THRESHOLD) {
+                        shadedTemperature = fallbackTemperature;
+                    }
+                    if (isnan(sunlitTemperature) || isinf(sunlitTemperature)
+                        || sunlitTemperature < TMIN_THRESHOLD
+                        || sunlitTemperature > TMAX_THRESHOLD) {
+                        sunlitTemperature = shadedTemperature;
+                    }
+                }
+
+                // 叶片相函数 gamma 只在冠层改变时重算（与 LIDF 有关，沿射线通常不变）。
+                if (canopyId != gammaCanopyId) {
+                    gamma = CanopyPhase(canopy, solarDirection, -viewDirection);
+                    gammaCanopyId = canopyId;
+                }
+                // Recollision probability of the spectral-invariant scaling,
+                // as in the scattering pass's tail.
+                float recollision = calReCor(canopy.lai);
+                for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+                    float wavelength = wave[kwave];
+                    // 步骤 5e：逐传感器波段累计叶片辐亮度。光学波段：天空漫射一次散射 + 已碰撞环境 + 太阳束单次散射
+                    // （相函数×热点）；热红外波段：叶片发射（向阳/背阴温度按向阳比例混合）+ 反射的环境长波，
+                    //       中红外再加太阳散射项（除以 π 把 π·L 项还原为 L）。a、s 为叶片吸收率与散射率。
+                    float refl = clamp(specMaterials[spectralBase + kwave].reflectance, 0.0, 1.0);
+                    float trans = clamp(specMaterials[spectralBase + kwave].transmittance, 0.0, 1.0);
+                    // Leaf single-scattering albedo. Attenuation through the voxel already
+                    // removes photons that would recollide inside it, and collisions
+                    // between voxels are traced by the diffuse passes, so no in-voxel
+                    // recollision factor is applied here.
+                    float w = clamp(refl + trans, 0.0, 1.0);
+                    float s = w;
+                    float a = 1.0 - w;
+                    if(isOpticalBand(wavelength)) {
+                        float directIrradiance = directSpectralIrradiance(wavelength) * beamNormalScale();
+                        float diffuseIrradiance = diffuseSpectralIrradiance(wavelength)
+                            * voxelDirs[bufferId].skyDiffuse;
+                        // A leaf face sees on average half of the two-face total.
+                        Radiance[kwave] += alpha_toSensor * (1.0 - alpha_voxel) * s
+                            * diffuseIrradiance * 0.5;
+                        // Multiple scattering: collided environment of this band.
+                        Radiance[kwave] += alpha_toSensor * (1.0 - alpha_voxel) * s * 0.5
+                            * collidedEnvironment(bufferId, kwave,
+                                referenceIrradiance(wavelength), true, w, recollision);
+                        // Single scattering of the direct beam (Ross/Kuusk): leaf phase
+                        // function with this leaf's rho/tau, view interception
+                        // (1 - alpha_voxel)/G(view), and the joint sun/view gap probability
+                        // (Kuusk hot spot) instead of independent transmittances.
+                        float leafGamma = max(gamma.x * (refl + trans) + gamma.y * trans, 0.0);
+                        Radiance[kwave] += directIrradiance * leafGamma / safeG
+                            * (1.0 - alpha_voxel) * hotspot;
+                    } else {
+                        float thermalRadiance = alpha_toSensor * mix(
+                            Planck(wavelength, shadedTemperature),
+                            Planck(wavelength, sunlitTemperature), sunlitFraction);
+                        Radiance[kwave] += thermalRadiance * a * (1.0 - alpha_voxel);
+                        Radiance[kwave] += Planck(wavelength, envTemp)
+                            * (1.0 - alpha_voxel) * s * alpha_toSensor;
+                        // Below 6 um: the optical branch's sky and beam single
+                        // scattering with the absolute solar irradiance, as L.
+                        float solarDirect = thermalSolarDirect(wavelength);
+                        float solarDiffuse = thermalSolarDiffuse(wavelength);
+                        if(solarDirect > 0.0 || solarDiffuse > 0.0) {
+                            float leafGamma = max(gamma.x * (refl + trans) + gamma.y * trans, 0.0);
+                            Radiance[kwave] += (alpha_toSensor * (1.0 - alpha_voxel) * s
+                                * solarDiffuse * voxelDirs[bufferId].skyDiffuse * 0.5
+                                + solarDirect * beamNormalScale() * leafGamma / safeG
+                                * (1.0 - alpha_voxel) * hotspot) / PI;
+                            Radiance[kwave] += alpha_toSensor * (1.0 - alpha_voxel) * s * 0.5
+                                * collidedEnvironment(bufferId, kwave,
+                                    solarDirect + solarDiffuse, true, w, recollision) / PI;
+                        }
+                    }
+                }
+                // （原在此处统计穿过的植被体元数与背阴叶温累计，只被注释掉的调试代码引用，已删除。）
+				}
+
+
+				// 步骤 5f：视线透过率累乘本体元透过率。
+				alpha_toSensor = alpha_toSensor * alpha_voxel;
+			}
+
+		}
+
+        // 步骤 6：命中点所在的实体面元（建筑/土壤/水体等）：按 BRDF 与光谱计算反射太阳束、
+        //       天空漫射与自身热发射，累加到 Radiance。
+        if(alignBufferId >= 0)
+		{
+            alignBufferId = ResolveVoxelSurfaceState(alignBufferId, sstate.normal);
+            instanceId = voxelLinks[alignBufferId].instanceId;
+            meshId = instanceLinks[instanceId].meshId;
+            typeId = meshLinks[meshId].type;
+            canopyId = meshLinks[meshId].canopyId;
+            spectralId = meshLinks[meshId].spectralId;
+            thermalId = meshLinks[meshId].thermalId;
+            uint bioId = meshLinks[meshId].bioId;
+            uint spectralBase = spectralId * setting.n_wave;
+            float envTemp = incidentLongwaveEnvironmentTemperature(
+                alignBufferId, spectralId, false);
+
+            // LST = voxelNetRads[alignBufferId].diffuseTrad + voxelNetRads[alignBufferId].directTrad + voxelNetRads[alignBufferId].directVrad + voxelNetRads[alignBufferId].diffuseVrad;
+            // float sunlitTemperature1 = voxelTempes[alignBufferId].sunlit;
+            // LST =  Planck(wavelength, sunlitTemperature1);
+            // // LST = voxelHeatFlux[alignBufferId].Hshaded;
+            // // LST = voxelHeatFlux[alignBufferId].LEshaded;
+            // // LST = voxelDirs[alignBufferId].solar;
+            // // LST = voxelRaas[alignBufferId].raa;
+            // // LST = voxelRsss[alignBufferId].shaded;
+            // return true;
+
+            // 步骤 6a：命中实体面元（建筑/土壤/水体）。实体不透明：累加该点的辐亮度后直接返回，
+            // 不再继续前进。贡献由 BRDF 加权的天空漫射、已碰撞环境、受热点概率调制的太阳直射，
+            // 以及热红外下的自身发射 + 反射环境长波组成。
+            if((typeId == TYPE_BUILDING) || (typeId == TYPE_SOIL) || (typeId == TYPE_WATER)){
+
+// if (vegNum==0) vegNum=1;
+// LST = vegTemperatureSum/vegNum;//voxelNetRads[bufferId].diffuseTrad;;
+// return true;
+            
+                // LST = voxelHeatFlux[bufferId].Gshaded;
+                // return true;
+                // LST = 0;
+                // return true;
+
+                // LST = voxelNetRads[alignBufferId].directVrad;
+                // LST = voxelNetRads[bufferId].diffuseVrad;
+                // // LST = voxelNetRads[bufferId].directTrad;
+                // // LST = voxelNetRads[bufferId].diffuseTrad;
+                // // LST = voxelHeatFlux[bufferId].Gshaded;
+                // // LST = voxelDirs[bufferId].solar;
+                // // LST = voxelTempes[bufferId].shaded;
+                // // LST = voxelRaas[bufferId].raa;
+                // // LST = voxelHeatFlux[bufferId].Gsunlit;
+                // // break;
+                // float sunlitTemperature1 = voxelTempes[alignBufferId].shaded;
+                // LST =  Planck(wavelength, sunlitTemperature1);
+                // // LST = sunlitTemperature1;
+                // return true;
+                
+
+
+				// 太阳透过率：用该面元的日照比例，背向太阳的面元强制为 0（阴影）。
+				alpha_toSolar = voxelDirs[alignBufferId].solar;
+				// Solar visibility is stored per voxel; a facet turned away from the sun is shaded.
+				if (dot(sstate.normal, solarDirection) <= 0.0) alpha_toSolar = 0.0;
+
+				// 热点（Kuusk）：沿用视线上最后一个湍流体元的冠层参数（hotspotDensity/G/叶尺寸），
+				// 无植被时为缺省常量；hotspot 取不超过太阳、视线两条路径透过率的较小值，保证物理上界。
+				// this is used for the hotspot effect
+				if(alpha_toSolar < 0.0001) pl_toSolar = 10000.0;
+				else pl_toSolar = -log(alpha_toSolar) / hotspotGs / hotspotDensity;
+				if(alpha_toSensor < 0.0001) pl_toSensor = 10000.0;
+				else pl_toSensor = -log(alpha_toSensor) / hotspotGv / hotspotDensity;
+
+				float hotspot =  Hotspot_Kuusk(solarDirection, viewDirection, pl_toSolar, pl_toSensor, hotspotDensity, hotspotLeafSize, hotspotGs, hotspotGv);
+                hotspot = min(hotspot, min(alpha_toSolar, alpha_toSensor));
+                if (checkSameDirection(solarDirection, viewDirection) && abs(alpha_toSolar - alpha_toSensor) < EPSION_2)
+                {
+                    alpha_toSolar = alpha_toSensor;
+                    hotspot = alpha_toSensor;
+                }
+                if ((pl_toSensor > 999) || (pl_toSolar>999) || isnan(hotspot) || isinf(hotspot))
+                {
+                    hotspot = 0.0;
+                }
+                // float alpha_ = min(alpha_toSolar, alpha_toSensor);
+                // float fhotspot = hotspot / alpha_ ;
+
+                // LST = voxelNetRads[alignBufferId].diffuseTrad + voxelNetRads[alignBufferId].directTrad 
+                //                         + voxelNetRads[alignBufferId].directVrad + voxelNetRads[alignBufferId].diffuseVrad - Stefen_Boltzmann(voxelTempes[alignBufferId].sunlit,(1 - refl - trans));
+                // // LST = voxelNetRads[alignBufferId].directVrad;
+                // return true;
+
+                // get sunlit and shaded fraction and mixed them for an average result.
+                // 向阳/背阴表面温度（K）；非有限或 <=0 时回退到气温 Ta+273.15（背阴）/背阴温度（向阳）。
+                float sunlitTemperature = voxelTempes[alignBufferId].sunlit;
+                float shadedTemperature = voxelTempes[alignBufferId].shaded;
+                float fallbackTemperature = max(
+                    ubom.meteo.Ta + 273.15, 150.0);
+                if (isnan(shadedTemperature) || isinf(shadedTemperature)
+                    || shadedTemperature <= 0.0) {
+                    shadedTemperature = fallbackTemperature;
+                }
+                if (isnan(sunlitTemperature) || isinf(sunlitTemperature)
+                    || sunlitTemperature <= 0.0) {
+                    sunlitTemperature = shadedTemperature;
+                }
+
+                // Sunlit fraction of the visible surface: the Kuusk joint sun/view
+                // gap probability of the canopy above, conditioned on the view gap.
+                // It is bounded by the solar-path transmittance, so shadows of
+                // resolved objects still follow the sun.
+                float sunlitFraction = clamp(
+                    hotspot / max(alpha_toSensor, 0.000001), 0.0, 1.0);
+                // 步骤 6b：逐传感器波段。光学波段：漫射项 ρ-BRDF 权重×(天空漫射+已碰撞环境)，
+                // 直射项 权重×直射辐照×cos(入射角)×hotspot；热红外：混合温度的 Planck 辐射×发射率
+                //  + 环境亮温的 Planck 辐射×热反射率，中红外再加太阳散射项（÷π）。
+                float cosIncidence = max(dot(normalize(sstate.normal), solarDirection), 0.0);
+                for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+                    float wavelength = wave[kwave];
+                    float refl = clamp(specMaterials[spectralBase + kwave].reflectance, 0.0, 1.0);
+                    float trans = clamp(specMaterials[spectralBase + kwave].transmittance, 0.0, 1.0);
+                    float angularStrength = meshLinks[meshId].angularEffectStrength;
+                    if(isOpticalBand(wavelength)) {
+                        float directIrradiance = directSpectralIrradiance(wavelength) * beamNormalScale();
+                        float diffuseIrradiance = diffuseSpectralIrradiance(wavelength)
+                            * voxelDirs[alignBufferId].skyDiffuse;
+                        float directWeight = surfaceReflectanceWeight(
+                            typeId, meshLinks[meshId].bioId, refl,
+                            solarDirection, viewDirection, sstate.normal,
+                            angularStrength);
+                        float diffuseWeight = surfaceReflectanceWeight(
+                            typeId, meshLinks[meshId].bioId, refl,
+                            sstate.normal, viewDirection, sstate.normal,
+                            angularStrength);
+                        Radiance[kwave] += alpha_toSensor
+                            * diffuseWeight * diffuseIrradiance;
+                        // Multiple scattering: collided irradiance of this band
+                        // (spectrally neutral within the group: its source
+                        // material is unknown at a solid receiver).
+                        Radiance[kwave] += alpha_toSensor * diffuseWeight
+                            * collidedEnvironment(alignBufferId, kwave,
+                                referenceIrradiance(wavelength), false, 0.0, 0.0);
+                        // Sunlit and visible: Kuusk joint gap probability (hot spot).
+                        Radiance[kwave] += directWeight * directIrradiance
+                            * cosIncidence * hotspot;
+                    } else {
+                        float thermalRadiance = alpha_toSensor * mix(
+                            Planck(wavelength, shadedTemperature),
+                            Planck(wavelength, sunlitTemperature), sunlitFraction);
+                        float emissivity = surfaceThermalEmissivity(
+                            refl, trans, viewDirection, sstate.normal,
+                            angularStrength);
+                        float thermalReflectance = surfaceThermalReflectance(
+                            refl, trans, viewDirection, sstate.normal,
+                            angularStrength);
+                        Radiance[kwave] += thermalRadiance * emissivity;
+                        Radiance[kwave] += Planck(wavelength, envTemp)
+                            * thermalReflectance * alpha_toSensor;
+                        // Below 6 um: the optical branch's sky and beam terms
+                        // (same BRDF weights) with the absolute solar irradiance, as L.
+                        float solarDirect = thermalSolarDirect(wavelength);
+                        float solarDiffuse = thermalSolarDiffuse(wavelength);
+                        if(solarDirect > 0.0 || solarDiffuse > 0.0) {
+                            float directWeight = surfaceReflectanceWeight(
+                                typeId, meshLinks[meshId].bioId, refl,
+                                solarDirection, viewDirection, sstate.normal,
+                                angularStrength);
+                            float diffuseWeight = surfaceReflectanceWeight(
+                                typeId, meshLinks[meshId].bioId, refl,
+                                sstate.normal, viewDirection, sstate.normal,
+                                angularStrength);
+                            Radiance[kwave] += (alpha_toSensor * diffuseWeight
+                                * solarDiffuse * voxelDirs[alignBufferId].skyDiffuse
+                                + directWeight * solarDirect * beamNormalScale()
+                                * cosIncidence * hotspot) / PI;
+                            Radiance[kwave] += alpha_toSensor * diffuseWeight
+                                * collidedEnvironment(alignBufferId, kwave,
+                                    solarDirect + solarDiffuse, false, 0.0, 0.0) / PI;
+                        }
+                    }
+                }
+                return true;
+            }
+			
+		}
+
+        // LST = 55;
+        // break;
+		//// change ray origin position to hit position; and avoid self collide.
+		// 步骤 7：未终止时前进到命中点，起点沿法向微小偏移（朝射线侧）避免自相交。
+		ray = Ray(sstate.position, ray.direction);
+		ffnormal = sstate.normal;
+		ray.origin = OffsetRay(ray.origin, dot(ray.direction, ffnormal) > 0 ? ffnormal : -ffnormal);
+    }
+    // Step budget exhausted: the remaining transmittance is unresolved.
+    // 循环结束仍有剩余透过率（步数耗尽）：这部分按未覆盖处理。
+    sampleCoverage = 1.0 - alpha_toSensor;
+    return true;
+}
+
+// 模块：对一个像素内的一个子像素位置生成视线并追踪。
+// 输入：imageCoords 像素坐标；sizeImage 图像尺寸；subpixel_jitter 子像素偏移（0..1）。
+// 输出：Radiance[]/sampleCoverage 全局数组；返回 Voxel_raytracing 的结果。
+// 步骤：1 像素坐标→NDC；2 用 viewInverse/projInverse 得到射线原点与方向；
+//       3 以像素立体角为射线锥宽 ConfigureCone（pixelDiameter、halfAngle）；4 追踪。
+bool SamplePixel(vec2 imageCoords,vec2 sizeImage,vec2 subpixel_jitter)
+{
+	// 计算样本的波动，范围 [-1 .. 1]
+	const vec2 pixelCenter = vec2(imageCoords) + subpixel_jitter;
+	const vec2 inUV        = pixelCenter / vec2(sizeImage.xy);
+	vec2       d           = inUV * 2.0 - 1.0;
+
+	// 计算光线的初始化和方向
+	vec4 origin    = sensorMatrix.viewInverse * vec4(0, 0, 0, 1);
+	vec4 target    = sensorMatrix.projInverse * vec4(d.x, d.y, 1, 1);
+	vec4 direction = sensorMatrix.viewInverse * vec4(normalize(target.xyz), 0);
+
+	// // 景深-平行投影还是中心投影
+	// vec3  focalPoint        = sensorMatrix.focalDist * direction.xyz;
+	// float cam_r1            = rand(prd.seed) * M_TWO_PI;
+	// float cam_r2            = rand(prd.seed) * sensorMatrix.aperture;
+	// vec4  cam_right         = sensorMatrix.viewInverse * vec4(1, 0, 0, 0);
+	// vec4  cam_up            = sensorMatrix.viewInverse * vec4(0, 1, 0, 0);
+	// vec3  randomAperturePos = (cos(cam_r1) * cam_right.xyz + sin(cam_r1) * cam_up.xyz) * sqrt(cam_r2);
+	// vec3  finalRayDir       = normalize(focalPoint - randomAperturePos);
+    NanoVDBLink nanoVDBLink = nanovdbInit();
+    ConfigureTurbidGrid(nanoVDBLink);
+
+    // 光线位置和方向
+	//Ray ray = Ray(origin.xyz + randomAperturePos, finalRayDir);
+    vec3 directionv = normalize(direction.xyz);
+	Ray ray = Ray(origin.xyz, directionv);
+    // 射线锥：像素直径取 x、y 方向较大者（投影逆矩阵缩放/像素数），半角由焦距换算。
+    float pixelDiameter = max(
+        abs(sensorMatrix.projInverse[0][0]) * 2.0 / sizeImage.x,
+        abs(sensorMatrix.projInverse[1][1]) * 2.0 / sizeImage.y);
+    float halfAngle = atan(0.5 * pixelDiameter /
+                           max(sensorMatrix.focalDist, 1.0e-6));
+    ConfigureCone(ray.origin, ray.direction, pixelDiameter, halfAngle);
+    return Voxel_raytracing(ray, nanoVDBLink);
+   // LST = 1.0;
+}
+
+
+// Stratified fallback samples (per axis) for pixels whose regular samples
+// were all uncovered.
+const int UNCOVERED_STRATA = 4;
+
+// 模块：主入口，每线程一个像素。
+// 步骤：1 初始化随机种子与累加数组；2 n_sample 次子像素采样（首个固定在像素中心）；
+//       3 若全部落空则做 UNCOVERED_STRATA² 分层补救采样；
+//       4 按覆盖率加权平均，光学波段换算为 HDRF，写入 outImage。
+void main()
+{
+    // image imageSize
+	ivec2 imageRes    = ivec2(setting.imageSize);
+    // image coordinate from 1-imageSize
+    ivec2 imageCoords = ivec2(gl_GlobalInvocationID.xy);  //SampleSizzled();
+    if(any(greaterThanEqual(imageCoords, setting.imageSize))) return;
+    
+    uint n_pixel = uint(imageRes.x * imageRes.y);
+    uint temp = uint(setting.imageSize.x * gl_GlobalInvocationID.y + gl_GlobalInvocationID.x);
+    // 步骤 1：随机种子由像素序号与帧号决定，保证各像素、各帧的采样序列不同。
+    prd.seed = tea(temp, setting.frame * setting.n_sample);
+    for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+        RadianceSum[kwave] = 0.0;
+    }
+    int validSampleCount = 0;
+    float coveredWeight = 0.0;
+
+    // int bufferId = int((imageCoords.y * imageRes.x + imageCoords.x ));
+    // LST = imageCoords.x;
+    // atomicStore(outImage[bufferId], LST, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+
+
+    // 步骤 2：多次采样；返回 true 的样本才计入平均，coveredWeight 累计其场景覆盖率。
+    for(int smpl = 0; smpl< setting.n_sample; smpl++)
+    {
+        // 每次光线的随机/波动进行光滑
+        vec2 subpixel_jitter = smpl == 0 ? vec2(0.5f, 0.5f) : vec2(rand(prd.seed), rand(prd.seed));
+        if(SamplePixel(imageCoords, imageRes, subpixel_jitter))
+        {
+            validSampleCount++;
+            coveredWeight += sampleCoverage;
+            for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+                RadianceSum[kwave] += Radiance[kwave];
+            }
+        }
+    }
+
+    // A pixel on the edge of the scene footprint can lose every random
+    // sample (8-16 samples) although part of it is covered; it then came out
+    // 0 instead of the scene radiance of its covered part (and the host sky
+    // fill only applies to sky directions). Only such pixels get a 4x4
+    // stratified pass over the pixel; pixels that still see nothing (sky)
+    // stay 0 for the host sky fill. Covered pixels are unchanged.
+    bool covered = coveredWeight > 1.0e-3 * float(max(validSampleCount, 1));
+    if(!covered) {
+        for(int k = 0; k < UNCOVERED_STRATA * UNCOVERED_STRATA; ++k) {
+            vec2 subpixel_jitter = (vec2(k % UNCOVERED_STRATA, k / UNCOVERED_STRATA) + 0.5)
+                / float(UNCOVERED_STRATA);
+            if(SamplePixel(imageCoords, imageRes, subpixel_jitter)) {
+                validSampleCount++;
+                coveredWeight += sampleCoverage;
+                for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+                    RadianceSum[kwave] += Radiance[kwave];
+                }
+            }
+        }
+        covered = coveredWeight > 1.0e-3 * float(max(validSampleCount, 1));
+    }
+
+    // Coverage-weighted mean of the covered pixel part; uncovered pixels stay
+    // 0 for the host sky fill.
+    for(int kwave = 0; kwave < setting.n_wave; ++kwave) {
+        // 步骤 4：覆盖像元取覆盖权重平均；HDRF = 平均辐亮度（π·L）/ 参考水平辐照。
+        float value = covered
+            ? RadianceSum[kwave] / coveredWeight
+            : 0.0;
+        float wavelength = wave[kwave];
+        if(isOpticalBand(wavelength)) {
+            float reference = referenceIrradiance(wavelength);
+            // HDRF > 1 is physical: remove only NaN/Inf and negative noise.
+            float hdrf = reference > EPSION ? value / reference : 0.0;
+            value = (isnan(hdrf) || isinf(hdrf)) ? 0.0 : max(hdrf, 0.0);
+        }
+        // 输出布局：outImage 按波段优先，索引 = 波段序号×像素数 + 行×宽 + 列。
+        int bufferId = int(n_pixel * uint(kwave)
+            + uint(imageCoords.y * imageRes.x + imageCoords.x));
+        atomicStore(outImage[bufferId], value,
+            gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+    }
+
+}

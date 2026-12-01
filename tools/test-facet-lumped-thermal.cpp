@@ -2,7 +2,7 @@
 // 文件：test-facet-lumped-thermal.cpp
 // 功能：FacetEB 集总热体（facetrt/lumpedthermal.h 的 solveLumpedCore / averageLumpedPower）的解析解、
 //       能量守恒与输入校验测试；CMake 目标 histream_lumped_thermal_tests（EXCLUDE_FROM_ALL，
-//       包含目录为 models/histream/src）
+//       包含目录为 models/engine）
 // 检查项：
 //   1. 隐式加热/冷却与环境平衡的解析解，传导功率与能量闭合残差
 //   2. 时间步与加热窗口部分重叠时的平均功率
@@ -13,7 +13,7 @@
 //       加热起止时刻 s、初始温度 K；温度 K，时间 s。
 // ==========================================================================
 
-#include "facetrt/lumpedthermal.h"
+#include "shared/physics/lumpedthermal.h"
 #include <cmath>
 #include <iostream>
 #include <limits>

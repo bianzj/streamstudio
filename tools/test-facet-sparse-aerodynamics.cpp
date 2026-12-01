@@ -12,7 +12,7 @@
 // 约定：aerodynamics(参考高度 m, 风速 m s-1, 冠层高 m, LAI, 叶宽 m, 稳定度 1/L m-1)；阻抗 s m-1。
 // ==========================================================================
 
-#include "../models/histream/src/facetrt/energyphysics.h"
+#include "../models/engine/shared/physics/energyphysics.h"
 #include <iostream>
 
 int main() try {

@@ -1,0 +1,319 @@
+# HiStream / STREAM 统一模块体系（v2）
+
+本文记录 StreamJAX 的模块规则和验证流程。物理过程和验证级别见
+[`registry/modules.md`](../registry/modules.md)，当前统计由
+[`tools/check_registry.py`](../tools/check_registry.py) 生成。实现位于 `streamjax/`，
+历史调用可经 `diffinv/` 兼容层访问。注册表保留原有模块编号和引擎源码索引。
+差异记号以 `?` 结尾时，相应数值对照仍待验证。
+
+## 1. 体系
+
+### 1.1 流水线
+
+```
+forcing ─> optics ─┐
+                   ├─> radiation ─> [ aero · leaf · flux · storage ] ─solve─> 状态 T、通量
+         geometry ─┤                                                          │
+                   └──────────────────────────────> obs <─────────────────────┘ ─> inv
+```
+
+| 域 | 职责 | 依赖 |
+|---|---|---|
+| `forcing` | 气象与太阳强迫的物理变换（直散拆分、谱分组、空气状态、坡面短波） | 输入数据 |
+| `optics` | 材料的谱光学性质（叶、土、长波） | 材料参数 |
+| `geometry` | 只由结构和方向决定的系数（日照比例、交换结构、观测方向比例、一次散射几何） | 结构、太阳与观测方向 |
+| `radiation` | 能量侧的半球量：吸收短波、PAR、入射长波、净辐射 | geometry + optics + 源 |
+| `aero` `leaf` `flux` `storage` | 局部能量平衡的四类过程（阻抗、光合气孔、通量、储热与历史） | radiation + forcing |
+| `solve` | 组装与求解：牛顿步、耦合、稳定度、时间推进、隐式导数 | 上述全部 |
+| `obs` | 观测侧的方向量：辐亮度、亮温、BRF | geometry + optics + 状态 |
+| `inv` | 反演、同化、代理；只通过 `inv.operator` 看正向层 | 正向层 |
+| `core` `scene` `io` `run` | 支撑：常数、变量、场景、读写、编排 | — |
+
+### 1.2 归属规则（遇到新模块按此判断）
+
+1. **几何、辐射、观测三分**：只依赖结构与方向 → `geometry`；用到光学性质、输出半球能量量 → `radiation`；沿某个观测方向合成 → `obs`。按这条规则，STREAM 的 `hom3` 节点几何（只依赖 LAI）与 HiStream 的可见性图同属 `geometry.exchange`，二者都是辐射度求解所在的"交换结构"。
+2. **公式与迭代分开**：物理公式放过程域；任何迭代、阻尼、不动点、时间推进放 `solve`。例如 VoxelEB 的阻抗几何平均（旧 P6）放 `solve.relaxation`，1/L 外层迭代（旧 A8）放 `solve.stability`。
+3. **数据读取放 `io`**：强迫元数据、重采样、站点读取是 `io.forcing`；对强迫做物理变换的才属于 `forcing`。
+4. **一个旧模块可以拆到多个 ID**（STREAM 的 `balances` 拆成 `radiation.net`、`flux.latent`、`flux.sensible`、`storage.soil.ratio`、`solve.node_balance`、`solve.temperature_cap`），**一个 ID 可以合并多个引擎的同类过程**（变体）。
+
+### 1.3 切口
+
+切口是可以把两侧分别换成引擎、JAX 或代理的接口，也是误差归因的分段点（第 9 节）：
+
+| 切口 | 位置 | 内容（第 3 节变量） |
+|---|---|---|
+| C1 | optics → radiation/obs | 谱反射、透射，长波 ρ、τ、ε |
+| C2 | geometry → radiation/obs | 日照比例、交换结构、观测方向比例 |
+| C3 | radiation → 局部平衡 | 每单元每状态的吸收短波、PAR、入射长波 |
+| C4 | solve → obs | 每单元每状态的温度 |
+
+## 2. 数据模型
+
+| 引擎 | 容器 | 单元类别 | 状态 | 温度 |
+|---|---|---|---|---|
+| `fe` FacetEB | 面元（两侧） | 叶、地面、墙板、薄壳、水面、光伏、船体 | 日照 / 阴影 | 物体两侧共用 1 个；地面每侧 1 个 |
+| `ve` VoxelEB | 体元 | 植被、土壤、建筑、水体 | 日照 / 阴影 | 每状态 1 个 |
+| `st` STREAM | 像元 | 土壤、冠层叶片 | 光照 / 阴影 | 4 个：Tss = 土壤·光照，Tsh = 土壤·阴影，Tcs = 叶·光照，Tch = 叶·阴影 |
+
+统一表示：**容器 × 单元类别 × 状态**。STREAM 的像元就是两个单元（土壤、叶）× 两个状态，与 HiStream 一个面元/体元的两个状态同构；所以 `solve.node_balance` 的输入输出可以对三个引擎写成同一形状。
+
+**面积口径是两个引擎最容易混淆的地方**，现状：
+
+| 引擎 | 叶片通量的面积口径 | 位置 |
+|---|---|---|
+| `fe` | 面元面积，物体两侧净辐射相加、两面发射率相加 | `H:shader/faceteb/energy.comp:117,162` |
+| `ve` | 单侧叶面积、每个面；`budget` 中乘 2 | `H:shader/voxeleb/evapo.comp:154-156`、`budget.comp:379-392` |
+| `st` | 地面面积；叶片入射乘 LAI，发射乘 2·LAI，表面阻抗除以 LAI | `S:physics/energy.cpp:480-503` |
+
+规则：**切口上的量一律按单元的单侧面积**；需要地面面积时名字带 `_ground`。口径换算只写在各引擎的适配函数里，并单独测试。
+
+## 3. 变量与单位字典（`core.variables`）
+
+| 变量 | 单位 | 含义 |
+|---|---|---|
+| `t` | K | 单元温度（VoxelEB 的历史用 °C 存，适配时换算） |
+| `ta` `ea` `p` | K、hPa、hPa | 气温、水汽压、气压（STREAM 强迫的 `sp` 为 Pa，在 `forcing` 换算） |
+| `u` | m s⁻¹ | 参考高度风速 |
+| `co2_ppm` `o2_permil` | ppm、‰ | |
+| `rho_air` | kg m⁻³ | 空气密度（三个引擎算法不同，见 `forcing.air_state`） |
+| `sw_down` `lw_down` | W m⁻² | 水平面向下短波、长波 |
+| `sw_abs` `sw_inc` `sw_direct_abs` | W m⁻² | 吸收短波、入射短波、其中直射吸收（C3） |
+| `par_abs` | µmol m⁻² s⁻¹ | 吸收 PAR 光子通量（C3） |
+| `lw_in` | W m⁻² | 入射长波；吸收 = ε·`lw_in`（C3） |
+| `rho_lambda` `tau_lambda` | – | 谱反射、透射（C1） |
+| `rho_tir` `tau_tir` `eps` | – | 长波反射、透射、发射率（C1） |
+| `f_sun` | – | 日照比例（C2） |
+| `rn` `h` `le` `g` `pv` `melt` | W m⁻² | 净辐射、显热、潜热、储热、光伏、融化热汇；向上与进入地面为正 |
+| `ra` `rb` `rs` | s m⁻¹ | 空气动力、边界层、表面（气孔）阻抗 |
+| `g_mol` | mol m⁻² s⁻¹ | 摩尔导度（必须带后缀） |
+| `an` | µmol m⁻² s⁻¹ | 净同化 |
+| `inv_l` | m⁻¹ | 逆 Obukhov 长度 |
+| `radiance` `bt` `lst` `brf` | W m⁻² sr⁻¹ µm⁻¹、K、K、– | 观测量（C4 之后） |
+| `wavelength_nm` | nm | 接口一律用 nm；µm 只在 `obs.planck` 内部 |
+| 角度 | 度 | 接口用度，内部可用弧度 |
+
+单位有歧义的量名字必须带单位后缀（`wavelength_nm`、`g_mol`）。
+
+## 4. 命名、变体与路径
+
+**ID**：`<域>.<过程>[.<子过程>]`，小写加下划线，最多三级。
+
+**变体标签**：
+
+| 标签 | 含义 |
+|---|---|
+| `hs` | HiStream 两个后端共用的代码（`src/base/`，如 `compo.cpp`、`shortwave_split.h`） |
+| `fe` | FacetEB（C++ 与 GPU 着色器算同一变体，二者差异写在模块说明里） |
+| `ve` | VoxelEB |
+| `st` | STREAM |
+| `*` | 与引擎无关（接口、常数集） |
+
+文中写作 `aero.resistance.canopy@st`。方法级区分（如土壤柱的 12 层 / 8 节点 / 16 节点）写在注册表 `note` 列，不进标签。
+
+**差异记号**（模块级，`?` 表示待数值验证）：
+
+| 记号 | 含义 | 实现方式 |
+|---|---|---|
+| `同` | 公式相同 | 共用一个实现；但每个引擎各自做 V2 后才能定为 `同` |
+| `参` | 只有常数或限幅不同 | 共用实现，数值从引擎设置取（第 4.1 节） |
+| `构` | 结构不同 | 各变体分别实现，共用接口 |
+| `独H` / `独S` | 只在 HiStream / STREAM | |
+| `新` | 两个引擎都没有，新建 | |
+
+多引擎内核通过 `variant` 选择公式。引擎参数、限幅、容差和迭代上限由具体设置提供，公式自身的固定系数可以随公式保留。对外接口也包括工程适配器、场景构建器和组合求解器，具体入口以注册表及函数文档为准。`engine` 模式复现原生迭代策略；`exact` 模式的收敛条件和求导范围由各求解器单独定义。
+
+**函数与参数名**：Python 一律 `snake_case`；函数名取 ID 的最后一级（`aero.resistance.canopy` → `canopy`），私有变体加 `_<变体>` 后缀；参数与返回值用第 3 节的变量名。引擎源码里的名字（C++ 的 camelCase、GLSL 的大写宏、FacetEB 的 `P[]`/`I[]`/`F[]` 缓冲下标、STREAM 的 `k` 前缀常数）不改，对应关系写在引擎设置的 `names` 里。
+
+**路径**：同一个 ID 在各处用同一个相对路径。
+
+| 用途 | 路径 | 例 |
+|---|---|---|
+| JAX 实现 | `<pkg>/<域>/<过程>.py` | `<pkg>/aero/resistance.py::canopy` |
+| 参考 | `ref/<变体>/<域>_<过程>.*` | `ref/fe/aero_resistance.cpp` |
+| 测试 | `tests/<域>/test_<过程>.py` | `tests/aero/test_resistance.py` |
+| 模块说明 | `docs/modules/<域>.md`，每个 ID 一节 | |
+| 引擎设置 | `settings/defaults.toml`，加载器 `settings/engine_settings.py` | |
+
+参考的做法：HiStream 沿用原文切片 + SHA-256（`ref/energy_ref.cpp`、`ref/voxeleb_ref.cpp` 的办法）；STREAM 的物理核本身是模板头文件，直接 `#include` 并用 `double` 实例化，不需要切片。
+
+### 4.1 引擎设置（`core.settings`）
+
+**哪些统一、哪些按引擎给默认值**：
+
+| 内容 | 处理 |
+|---|---|
+| 模块命名、函数命名、变量命名 | **一套**，不随引擎变；引擎内部的名字通过 `names` 映射 |
+| 物理常数、模型参数、限幅、收敛阈值、过程控制、方法选择 | **按引擎给默认值**，写在 `settings/defaults.toml` |
+| 结构不同的算法（叶阻抗组合、三种土壤柱、三种传输求解） | 用 `variant=` 选实现；设置里的 `method.*` 记录各引擎缺省用哪一个 |
+
+**七类键**：`const` 物理常数、`param` 模型参数、`limit` 限幅、`tol` 收敛阈值、`control` 过程控制（方案、迭代上限、阻尼表、各步更新频率）、`method` 方法选择、`names` 变量名映射。同一含义在三个引擎用同一个键，例如 `limit.temperature_max` 在 fe、ve、st 分别是 360、373、380 K。
+
+**分层**（后者覆盖前者）：
+
+```
+fe: common → hs → fe ┐
+ve: common → hs → ve ├→ 用户文件 → 调用时 overrides
+st: common → st     ┘
+```
+
+`common` 放三个引擎相同的值（如 von Kármán 常数、Raupach 的 cd1、Collatz/SCOPE 常数、土壤热红外的含水量权重）；`hs` 放 HiStream 两个后端共用的值（如重力 9.81、PAR 光子常数 119.7117122、地面自由对流）。用户文件与默认文件同样的布局，只写要改的键；用户文件与 overrides **只能改已存在的键且类型相同**，拼错键名会报错。
+
+**用法**：
+
+```python
+from engine_settings import load
+st = load("st")                                    # STREAM 默认
+fe = load("fe", "my_run.toml", overrides={"control.max_iterations": 100})
+fe["limit.temperature_max"], fe.origin("limit.temperature_max")   # 360.0, 'defaults:fe'
+st.schedule("control.damping_leaf", iteration)    # 阻尼表按迭代数取值
+```
+
+```
+python settings/engine_settings.py check             # 校验默认文件
+python settings/engine_settings.py show st --set control.max_iterations=100
+python settings/engine_settings.py diff ve st --category control
+python settings/engine_settings.py where const.cp_air
+```
+
+**JAX 里的用法**：设置在追踪前解析成 Python 数，作为静态参数传给函数；数组不从设置里来。这样同一函数换一份设置就是另一个引擎的默认，也可以拿 STREAM 的公式配 FacetEB 的阈值做对照（V5 的一种做法）。
+
+**规则**：每个值的注释写引擎源码位置；没读到的值不写，在注释里标"未读"（校验脚本拒绝 `"未读"` 这类占位值）。
+
+## 5. 注册表
+
+字段定义在注册表文件头。几条约束由校验脚本强制：`(id, 变体)` 唯一；同一 ID 的 `kind`、`diff` 一致；`jax=done` 必须至少有一个验证级别；`K`/`D`/`X` 路线不能排在 P0–P3；两份旧文档的 132 个旧编号除 SB5、EX4 外都必须有去处。
+
+## 6. 实现路线
+
+原生引擎、JAX 物理实现和代理可独立存在。注册表的 `route` 记录当前工作路线，`jax` 记录 JAX 代码覆盖，`verify` 单列验证。已有代理或原生导出可继续作为独立入口、固定几何输入或对照。
+
+| 路线 | 含义 | 适用 | 要求 |
+|---|---|---|---|
+| `J` | JAX 物理重构 | 公式、隐式求解、几何追踪和成像 | 数值与梯度对照分别记录 V2 和 V3 |
+| `D` | 从引擎导出为数据 | 只依赖结构的几何量（可见性图、日照比例） | 每个场景导出一次；对结构参数没有梯度 |
+| `N` | 神经代理 | 需要低成本预测的模块 | 学习引擎输出、提供误差协方差，适用范围由训练和评估确定 |
+| `K` | 原生引擎 | 当前由引擎提供的功能 | |
+| `X` | 不做 | 专用场景或未被调用 | |
+
+固定几何可在 JAX 中构建或从原生读取。连续物理参数可沿既定拓扑求导，遮挡和命中切换的梯度边界由各模块说明。
+
+## 7. 验证阶梯
+
+| 级别 | 对照对象 | 建议阈值 |
+|---|---|---|
+| V1 | 自洽或独立参考：守恒、解析解、极限情形、上游实现（TiRT、SCOPE、Octave） | 视情形 |
+| V2 | 引擎自己的代码，固定输入；参考带哈希，引擎源码一变测试就失败 | 双精度对双精度 ≤1e-12 相对；对 float32 引擎 ≤1e-5 相对，否则说明来源 |
+| V3 | 梯度：自动微分对中心差分 | ≤1e-5 相对；kink、死区、钳位在模块说明里列出，不计入 |
+| V4 | 引擎闭环：从真实 `histream.exe` / `stream.exe` 运行导出切口量，单元级对比 | 不超过引擎自身停止误差（如 FacetEB 叶片 rs 的 1.3% 台阶、0.01 K 温度容差） |
+| V5 | 跨引擎：同一输入下 `fe`/`ve`/`st` 变体的差异 | 不要求相等；每项差异归因到差异表 |
+| V6 | 观测：站点、UAV、卫星 | RMSE 与偏差 |
+
+级别不必按顺序取得，注册表记录已通过的集合。引擎源码变化导致参考哈希测试失败时，对应行撤销 V2、V4，重核后恢复。
+
+## 8. 单个模块的工作流程
+
+1. **登记**：在注册表加行（ID、变体、legacy、source、route、phase），跑校验脚本。
+2. **读源码，写说明**：`docs/modules/<域>.md` 一节，写公式、输入输出与面积口径、分支与 kink、与其他变体的差异。
+3. **写参考**：`ref/<变体>/…`。
+4. **实现**：公开函数 + 变体私有函数，数值从引擎设置取；新出现的常数、阈值先写进 `settings/defaults.toml`（带源码位置），再在代码里用。
+5. **测试**：V1（有条件时）、V2、V3。
+6. **更新注册表**：`jax`、`verify`，跑校验脚本。
+7. **后续**：V4 在所在阶段的闭环里做，V5 在跨引擎报告里做。
+
+**完成** = `jax=done` 且有 V2、V3。现有标 `done` 但只有 V2 的条目（如 MOST、冠层阻抗、土壤柱）按此定义还差 V3；暂不降级，在 P0 补梯度测试。
+
+## 9. 研究流程：误差归因
+
+正向结果和参照不一致时，按这个顺序查：
+
+1. **先分清对谁的误差**。对引擎的误差（代理或 JAX 的问题）和对观测的误差（模型结构的问题）处理方式完全不同；后者必须先排除前者。
+2. **对引擎**：沿切口 C1 → C2 → C3 → C4 逐段用引擎导出量替换，找到第一个超出 V4 阈值的切口；切口内再按注册表模块细分。若是代理误差：补采样、用引擎残差平移代理，或把 JAX 闭式段嵌进代理，让它只学非闭式部分。
+3. **对观测**：用 JAX 梯度做敏感度与可辨识性；用 V5 的跨引擎差异判断问题是否结构性（`fe`/`ve`/`st` 哪个更接近观测）；最后才改参数化或结构。
+4. **梯度另查**：反演用的是梯度，值准不代表梯度准。代理雅可比定期对照 JAX 精确梯度和引擎切线（`solve.implicit_jacobian`）。
+
+V5 的跨引擎差异同时是反演的模型误差先验（`docs/stream-scope.md` B3 的"记录偏差边界"）。
+
+## 10. 阶段计划
+
+当前排期和状态以注册表为准。
+
+| 阶段 | 内容 | 交付与验收 |
+|---|---|---|
+| **P0 基础** | `core.settings`（已有初版）、`core.variables`、`inv.operator`；包目录骨架；参考切片工具按变体泛化；现有 JAX 文件按第 12 节迁移，并把其中写死的常数改成从设置取 | 迁移后数值逐位不变，现有 134 项测试全过 |
+| **P1 STREAM 全链** | 全部 `@st` 闭式模块，以及与之同族的 `leaf.photosynthesis.collatz@ve`、`leaf.depth_decline@ve` | JAX 版"光谱参数、LAI、SMC、Vcmax → 四组分温度 → 亮温/BRF"；V2 对 STREAM C++，V4 对 `stream.exe` 一个示例 |
+| **P2 FacetEB 单元闭环** | `solve.node_balance@fe` 覆盖全部单元类别；吸收积分、窗口光学；`energy.comp` + `energy_math.glsl` 原文切片 | V4：`feb_crop` 导出每面元的输入缓冲与报告的温度、通量对比；`implicit_jacobian@fe` 对照 `facetSensitivity` |
+| **P3 VoxelEB 闭式** | `@ve` 的阻抗、土壤柱、阳叶分类、牛顿与松弛、通量 | V2 对着色器原文 |
+| **P4 辐射与耦合** | FacetEB 可见性图和隐式伴随，VoxelEB 规则网格辐射，场景耦合、稳定度及节点推进 | 准备好的场景可运行 JAX 参数到温度的前向链路 |
+| **P5 观测与反演** | 大气、波段响应、地形观测；STREAM 反演与同化移到 `inv.operator` 上；代理接入 | |
+
+**建议 P1 在 P2 之前**，理由：
+
+- STREAM 的辐射链是闭式的（`hom3`），P1 结束就有一条完整可微的"参数 → 亮温"链；HiStream 要到 P4 才有。
+- STREAM 物理核已是模板，V2 参考几乎不用写。
+- P1 直接修正一个已记录的问题：STREAM 同化的隐式导数冻结了 1/L 与对流阵风，README 记录叶片 dT/dLAI 偏 +40%、Vcmax 梯度偏约 +55%、土壤梯度可能反号。JAX 里把 1/L 与阵风并入未知量做联合隐式微分即可。
+- `leaf.photosynthesis.collatz@ve` 与 `@st` 同族，P1 顺带补上 VoxelEB 默认光合。
+
+若 HiStream 优先，P2 可以和 P1 对调；二者只共同依赖 P0。P3 依赖 P1 的 `collatz@ve`。跨引擎 V5 报告从第一个有两个变体完成的模块开始做（候选：`aero.resistance.canopy` 的 `fe` 与 `st`）。
+
+## 11. 体系直接引出的研究问题
+
+| # | 问题 | 依赖的模块与阶段 |
+|---|---|---|
+| Q1 | 两个引擎同一过程差多少，差异来自哪里 | V5；`aero.resistance.canopy`、`leaf.photosynthesis.collatz`、`storage.soil.*`、`optics.soil.bsm`、`aero.resistance.free_convection` |
+| Q2 | 一维均匀冠层（STREAM）相对三维（HiStream）的结构误差与适用边界 | C2/C3 切口对比：`geometry.exchange@st` 对 HiStream 导出的辐射场；P1 + P4 |
+| Q3 | 冻结 1/L 的同化雅可比偏差有多大 | `solve.implicit_jacobian@st` 的 JAX 联合版对 STREAM 现有版；P1 |
+| Q4 | 哪些参数能从亮温、BRF、多角度、时间序列中反演 | P1 全链雅可比；已有的光谱可辨识性结果；`python/stream-inv/examples/autograd-demo` 的结论（单组分温度仅靠多波段亮温不可分） |
+| Q5 | 引擎求解误差对外部差分与反演的污染 | `mode="engine"` 对 `mode="exact"`；FacetEB 叶片 rs 台阶已量化，推广到 STREAM 联合迭代、VoxelEB 50 次上限 |
+| Q6 | 代理放在哪一段最划算 | `N` 路线模块；代理误差协方差对 V5 差异 |
+
+## 12. 实现与求导边界
+
+工程 JSON、栅格、光学表和已确定的可见性或采样结构在主机端准备。配套的 JAX 数组内核接收前向和反演共享的物理输入。保留按引擎区分的时间积分、空气阻抗和历史更新路径，有助于逐项用原生模型定位误差。
+
+| 路径 | 调用约定 |
+|---|---|
+| FacetEB 辐射 | 固定可见性图。精确模式对收敛解作隐式求导，未收敛通量保留最后一个值并停止对应梯度。引擎模式沿配置的迭代路径传播。 |
+| 三角网格与体素追踪 | 固定命中面、遍历顺序和采样分支时，交点或传播长度可按具体内核分段求导。移动网格后需要重建加速结构。遮挡、采样、周期遍历和 LOD 切换有离散边界。 |
+| 能量平衡 | 原生 Newton 斜率服务数值迭代。对反演使用的完整算子求导时，以函数说明中的分支、收敛和状态规则为准。历史状态在接受一个节点后推进。 |
+| STREAM 观测和反演 | 在确定的分类、有效像元掩码和光谱窗口内传播连续参数的梯度。先按观测算子合成辐亮度，再计算 BT 或 LST。 |
+
+手工构造 FacetEB 批次时，输入索引必须是所覆盖面元状态的排列。常用入口
+[`pack_facets`](../streamjax/solve/facet_coupling.py) 生成满足该约定的批次。
+建筑原生案例的两个节点均使用全日照面；分数日照的温度与长波混合另有解析回归，见
+[`test_voxel_faces.py`](../tests/radiation/test_voxel_faces.py)。
+
+现有 JAX 文件的归位：
+
+| 现文件 | 归入 |
+|---|---|
+| `optics.py` | `optics/tables`、`optics/leaf`（prospect、pigments_extra）、`optics/soil`（bsm、tir） |
+| `fluorescence.py` | `optics/leaf`（fluorescence） |
+| `leaf.py` | `leaf/photosynthesis`（farquhar、collatz@fe）、`leaf/depth_decline`、`flux/vapor`、`flux/latent` |
+| `aero.py` | `aero/stability`（most、inverse_obukhov）、`aero/resistance`（canopy@fe、bulk@fe、free_convection@fe） |
+| `soil.py` | `storage/soil`（column@fe）、`storage/lumped_body` |
+| `wall.py` | `storage/wall`、`storage/sunlit_transfer` |
+| `surface.py` | `storage/soil`（inertia@fe）、`storage/history`、`flux/water_evap`、`flux/photovoltaic` |
+| `leafbalance.py` | `solve/leaf_root`、`solve/stomatal_bisect`、`solve/node_balance`（叶片入口） |
+
+## 13. 维护规则
+
+1. 注册表是状态的唯一来源；其他文档只引用 ID，不复制状态。
+2. ID 不复用；改名时在 `note` 写原 ID；`legacy` 列永久保留。
+3. 新模块先登记、再写代码；每次改注册表都跑 `tools/check_registry.py`。
+4. 差异记号去掉 `?` 必须有 V5 的数值依据。
+5. 引擎源码哈希变化时，撤销对应行的 V2、V4。
+
+## 14. 已定与待定
+
+本版按建议定下、可推翻的：
+
+1. 取消 v1 的 `canopy` 域，按 1.2 的三分规则分到 `geometry` 与 `obs`。
+2. 公式与迭代分开、数据读取放 `io`。
+3. 增加 `hs` 变体标签。
+4. 代码形态：公开函数 + 变体私有函数 + 引擎设置（`settings/defaults.toml`，分层 common → hs → 引擎 → 用户 → overrides）+ `mode`。
+5. 不改引擎 C++ 源码，映射全部在注册表。
+6. 切口上按单元单侧面积。
+
+需要你定的：
+
+1. **P1（STREAM）与 P2（FacetEB）谁先**。我建议 P1 先，理由见第 10 节。

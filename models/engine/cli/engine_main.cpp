@@ -1,0 +1,144 @@
+#include "engine_commands.h"
+#include "../shared/io/seproject.h"
+
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+void printCapabilities()
+{
+    std::cout << R"json({"runOptions":["--backend","--threads"],"threadsOverride":true,"modes":[)json";
+#if STREAM_ENGINE_PIXEL
+    std::cout << R"json("pixelrt","pixeleb")json";
+#endif
+#if STREAM_ENGINE_SCENE
+#if STREAM_ENGINE_PIXEL
+    std::cout << ',';
+#endif
+    std::cout << stream_engine::sceneModes();
+#endif
+    std::cout << ']';
+#if STREAM_ENGINE_PIXEL
+    stream_engine::writePixelCapabilities(std::cout);
+#endif
+#if STREAM_ENGINE_SCENE
+    stream_engine::writeSceneCapabilities(std::cout);
+#endif
+    std::cout << R"json(,"usdImport":)json" << (STREAM_ENGINE_USD ? "true" : "false") << "}\n";
+}
+
+void printUsage(std::ostream& output)
+{
+    output << "Usage: stream-engine seproject.json [--backend cpu|gpu|auto|vk-cpu] [--threads N]\n"
+              "       stream-engine --capabilities | --list-devices\n"
+              "       stream-engine usd read <scene.usd|usda|usdc|usdz> <output-directory>\n";
+}
+
+#if defined(_WIN32) && STREAM_ENGINE_SCENE
+// 三维引擎内部全是本地代码页（ANSI）窄字符路径。strict=true 时，如果某个字符在当前代码页里没有对应字符，
+// 不再静默变成 '?'（或“最接近的字符”）——那会让后面所有文件打开失败，而且报错里看不出原因——而是立刻给出明确说明。
+// 服务端（Stream Studio）遇到这类路径会自动建立纯 ASCII 的目录别名，不会走到这里；直接用命令行时请移到英文路径。
+std::string localCodePage(const std::string& utf8, bool strict)
+{
+    const auto wide = std::filesystem::u8path(utf8).wstring();
+    BOOL usedDefault = FALSE;
+    const int length = WideCharToMultiByte(CP_ACP, strict ? WC_NO_BEST_FIT_CHARS : 0, wide.c_str(), -1, nullptr, 0, nullptr,
+                                           strict ? &usedDefault : nullptr);
+    if (length == 0) throw std::runtime_error("Cannot encode a 3D command argument");
+    std::string encoded(length, '\0');
+    usedDefault = FALSE;
+    if (!WideCharToMultiByte(CP_ACP, strict ? WC_NO_BEST_FIT_CHARS : 0, wide.c_str(), -1, encoded.data(), length, nullptr,
+                             strict ? &usedDefault : nullptr))
+        throw std::runtime_error("Cannot encode a 3D command argument");
+    if (strict && usedDefault)
+        throw std::runtime_error("the path contains characters the system code page cannot represent, so the 3D engine "
+                                 "cannot open it: " + utf8 + " (move the project to a path the code page can represent, "
+                                 "or run it from Stream Studio, which maps such paths to an ASCII alias)");
+    encoded.pop_back();
+    return encoded;
+}
+#endif
+
+int dispatch(std::vector<std::string>& args)
+{
+    if (args.size() < 2 || args[1] == "--help") {
+        printUsage(args.size() < 2 ? std::cerr : std::cout);
+        return args.size() < 2 ? 64 : 0;
+    }
+    const auto input = std::filesystem::u8path(args[1]);
+    if (stream_engine::isSeProject(input)) {
+        args.insert(args.begin() + 1, stream_engine::readSeProjectExecutionMode(input));
+    }
+    const std::string_view command = args[1];
+    if (args.size() == 2 && command == "--capabilities") {
+        printCapabilities();
+        return 0;
+    }
+    if (command == "usd") {
+#if STREAM_ENGINE_USD
+        return stream_engine::runUsd({args.begin() + 2, args.end()}, stream_engine::runtimeDirectory(args.front()));
+#else
+        std::cerr << "This stream-engine build does not include OpenUSD support\n";
+        return 2;
+#endif
+    }
+    if (command == "pixelrt" || command == "pixeleb" || command == "run" ||
+        command == "forcing-check" || command == "forcing-preset" ||
+        command == "forcing-register" || command == "era5-register") {
+#if STREAM_ENGINE_PIXEL
+        return stream_engine::runPixel({args.begin() + 1, args.end()});
+#else
+        std::cerr << "This stream-engine build does not include Pixel modes\n";
+        return 2;
+#endif
+    }
+#if STREAM_ENGINE_SCENE
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+#ifdef _WIN32
+    // HiStream's existing GDAL and filesystem interfaces use the local code page. argv[0] (the executable) stays lossy
+    // as before; every other argument must survive the conversion or the run stops with an explicit message.
+    for (std::size_t index = 0; index < args.size(); ++index) args[index] = localCodePage(args[index], index != 0);
+#endif
+    for (auto& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    return stream_engine::runScene(static_cast<int>(args.size()), argv.data());
+#else
+    std::cerr << "Unknown command or unavailable 3D mode: " << command << '\n';
+    return 64;
+#endif
+}
+
+} // namespace
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv)
+#else
+int main(int argc, char** argv)
+#endif
+{
+    try {
+        std::vector<std::string> args;
+        args.reserve(argc);
+        for (int index = 0; index < argc; ++index) {
+#ifdef _WIN32
+            args.push_back(std::filesystem::path(argv[index]).u8string());
+#else
+            args.emplace_back(argv[index]);
+#endif
+        }
+        return dispatch(args);
+    } catch (const std::exception& error) {
+        std::cerr << "stream-engine: " << error.what() << '\n';
+        return 1;
+    }
+}

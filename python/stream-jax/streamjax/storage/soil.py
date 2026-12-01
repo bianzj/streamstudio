@@ -1,0 +1,509 @@
+"""Soil heat storage (``storage.soil.ratio``, ``storage.soil.column``, ``storage.soil.inertia``), JAX.
+
+Entry functions:
+
+* :func:`ratio`    ground heat flux as a fixed fraction of net radiation, with the engine's Newton slope.
+* :func:`column`   ``storage.soil.column@fe``: backward-Euler response of the 12-layer soil column (finite volumes,
+  fixed bottom temperature) eliminated into a linear response to the surface temperature
+  (facetphysics::soilResponse in models/engine/shared/physics/energyphysics.h).
+  Layer edges: ``param.soil.column_edges``.
+* :func:`inertia`  ``storage.soil.inertia@fe``: soil method 1, the heat flux of a semi-infinite soil driven by the
+  surface-temperature history, ``G = 2 Gamma / sqrt(pi dt) * sum_k dT_k (sqrt(k+1) - sqrt(k))`` with the last
+  ``param.soil.history_nodes`` (8) temperatures explicit and older increments folded into ``param.soil.memory_modes`` (12)
+  exponential modes as in models/engine/shared/physics/facetrtcore.cpp.
+  Helpers: :func:`inertia_series` (``lax.scan`` over a node series), :func:`memory_modes` (``soilMemoryModes``),
+  :func:`storage_coefficient`. ``pi`` is the engine's single-precision ``kPi`` (``const.pi_float32``).
+
+* VoxelEB ``column`` uses the eight native depth nodes and includes surface
+  half-cell storage. VoxelEB ``inertia`` uses explicit records and optional
+  exponential modes in the shader's units.
+
+The separate soil columns use a differentiable Thomas elimination on their
+static grids.
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import NamedTuple
+
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+
+from streamjax.core.settings import resolve
+
+
+class SoilThermalProps(NamedTuple):
+    conductivity: jnp.ndarray
+    volumetric_capacity: jnp.ndarray
+
+    def thermal_inertia(self):
+        return jnp.sqrt(self.conductivity * self.volumetric_capacity)
+
+
+def thermal_props(saturated_moisture, moisture, *, variant="st", settings=None) -> SoilThermalProps:
+    """Johansen coarse-soil conductivity (W m^-1 K^-1) and heat capacity (J m^-3 K^-1)."""
+    s = resolve(variant, settings, ("st",), "thermal_props")
+    return _thermal_props_st(saturated_moisture, moisture, s)
+
+
+def _thermal_props_st(saturated_moisture, moisture, s):
+    p = s.section("param.soil")
+    porosity = jnp.clip(saturated_moisture, p["johansen_porosity_min"], p["johansen_porosity_max"])
+    water = jnp.clip(moisture, 0.0, porosity)
+    mineral_density = p["johansen_mineral_density"]
+    bulk_density = (1.0 - porosity) * mineral_density
+    dry = (p["johansen_dry_numerator_density_coefficient"] * bulk_density + p["johansen_dry_numerator_offset"])
+    dry /= mineral_density - p["johansen_dry_denominator_density_coefficient"] * bulk_density
+    saturated = p["johansen_mineral_conductivity"] ** (1.0 - porosity)
+    saturated *= p["johansen_water_conductivity"] ** porosity
+    saturation = water / porosity
+    active = saturation > p["johansen_kersten_cutoff"]
+    safe = jnp.where(active, saturation, 1.0)
+    kersten = jnp.clip(p["johansen_kersten_log_coefficient"] * jnp.log10(safe) + 1.0, 0.0, 1.0)
+    conductivity = dry + jnp.where(active, kersten, 0.0) * (saturated - dry)
+    capacity = (1.0 - porosity) * p["johansen_solid_volumetric_capacity"] + water * p["johansen_water_volumetric_capacity"]
+    return SoilThermalProps(conductivity, capacity)
+
+
+class StreamHistory(NamedTuple):
+    """Per-pixel soil carry. Temperatures (K) and intervals (s) use trailing,
+    newest-first axes with independent live counts. The profile runs downward
+    from the surface. overflow stays set once active history exceeds capacity.
+    """
+
+    temperatures: jnp.ndarray
+    intervals: jnp.ndarray
+    temperature_count: jnp.ndarray
+    interval_count: jnp.ndarray
+    profile: jnp.ndarray
+    overflow: jnp.ndarray
+
+
+def ratio(rn, *, temperature=None, emissivity=None, variant="fe", settings=None):
+    """Return ground heat flux (W m-2, positive down) and its Newton temperature slope.
+
+    STREAM requires the soil temperature (K) and the emissivity used by the energy balance. VoxelEB
+    moves the ratio contribution into the Newton radiative term via
+    :func:`ratio_radiative_scale` and reports zero explicit storage slope.
+    """
+    s = resolve(variant, settings, ("fe", "ve", "st"), "ratio")
+    if variant in ("fe", "ve"):
+        return _ratio_fe(rn, s)
+    if temperature is None or emissivity is None:
+        raise TypeError("STREAM soil ratio requires temperature and emissivity")
+    return _ratio_st(rn, temperature, emissivity, s)
+
+
+def ratio_radiative_scale(*, variant="ve", settings=None):
+    """Multiplier on the VoxelEB Newton radiative slope for soil method 0."""
+    s = resolve(variant, settings, ("ve",), "ratio_radiative_scale")
+    return 1.0 - s["param.soil.ratio"]
+
+
+def _ratio_fe(rn, s):
+    flux = s["param.soil.ratio"] * jnp.asarray(rn)
+    return flux, jnp.zeros_like(flux)
+
+
+def _ratio_st(rn, temperature, emissivity, s):
+    fraction = s["param.soil.ratio"]
+    flux = fraction * jnp.asarray(rn)
+    slope = -fraction * 4.0 * emissivity * s["const.stefan_boltzmann"] * jnp.asarray(temperature) ** 3
+    flux, slope = jnp.broadcast_arrays(flux, slope)
+    return flux, slope
+
+
+# ------------------------------------------------------------------------------------------------ column (method 2)
+class SoilResponse(NamedTuple):
+    """T_i(new) = offset_i + slope_i * T_surface(new), and the surface-to-first-cell conductance (W m-2 K-1)."""
+    offset: jnp.ndarray
+    slope: jnp.ndarray
+    conductance: jnp.ndarray
+
+    def flux_slope(self):
+        return self.conductance * (1.0 - self.slope[0])
+
+    def flux(self, surface):
+        """Heat flux G into the soil (W m-2), positive downward."""
+        return self.conductance * ((1.0 - self.slope[0]) * surface - self.offset[0])
+
+    def profile(self, surface):
+        return self.offset + self.slope * surface
+
+
+def column(previous, bottom_temperature, conductivity, volumetric_capacity, dt, *, variant="fe", settings=None,
+           moisture=None, moisture_profile=None, saturated_moisture=1.0,
+           reference_moisture=0.0) -> SoilResponse | StreamSoilResponse | VoxelSoilResponse:
+    """Backward-Euler response of the soil column (``param.soil.column_edges``: 12 cells, 3 m deep, fixed bottom temperature).
+
+    ``previous``: (cells,) temperature profile at the previous step (K). Positive conductivity / capacity / dt are the
+    caller's responsibility (the engine throws otherwise). STREAM uses a zero-flux bottom and takes a prior profile
+    including the surface boundary. VoxelEB profiles are ``[..., depth]``
+    including both boundaries. It takes bulk volumetric capacity at reference
+    moisture, with optional local ``moisture`` per profile or a full ``moisture_profile``.
+    """
+    s = resolve(variant, settings, ("fe", "ve", "st"), "column")
+    if variant == "st":
+        return _column_st(previous, conductivity, volumetric_capacity, dt, s)
+    if variant == "ve":
+        return _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, dt,
+                          moisture, moisture_profile, saturated_moisture, reference_moisture, s)
+    return _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s)
+
+
+def _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s) -> SoilResponse:
+    e = tuple(s["param.soil.column_edges"])
+    n = len(e) - 1
+    upper, diagonal, rhs, boundary = [None] * n, [None] * n, [None] * n, [None] * n
+    for i in range(n):
+        width = e[i + 1] - e[i]
+        up = conductivity / (0.5 * (e[i + 1] - e[i - 1]) if i else 0.5 * width)
+        down = conductivity / (0.5 * (e[i + 2] - e[i]) if i + 1 < n else 0.5 * width)
+        storage = volumetric_capacity * width / dt
+        diagonal[i] = storage + up + down
+        upper[i] = -down if i + 1 < n else 0.0
+        rhs[i] = storage * previous[i] + (down * bottom_temperature if i + 1 == n else 0.0)
+        boundary[i] = up if i == 0 else 0.0
+        if i:
+            factor = -up / diagonal[i - 1]
+            diagonal[i] = diagonal[i] - factor * upper[i - 1]
+            rhs[i] = rhs[i] - factor * rhs[i - 1]
+            boundary[i] = boundary[i] - factor * boundary[i - 1]
+    conductance = conductivity / (0.5 * (e[1] - e[0]))
+    offset, slope = [None] * n, [None] * n
+    for i in range(n - 1, -1, -1):
+        offset[i] = (rhs[i] - (upper[i] * offset[i + 1] if i + 1 < n else 0.0)) / diagonal[i]
+        slope[i] = (boundary[i] - (upper[i] * slope[i + 1] if i + 1 < n else 0.0)) / diagonal[i]
+    return SoilResponse(jnp.stack(offset), jnp.stack(slope), jnp.asarray(conductance))
+
+
+class VoxelSoilResponse(NamedTuple):
+    """Finite-volume response using the previous surface as temperature reference."""
+
+    offset: jnp.ndarray
+    slope: jnp.ndarray
+    previous_surface: jnp.ndarray
+    surface_storage: jnp.ndarray
+    conductance: jnp.ndarray
+
+    def flux_slope(self):
+        return self.surface_storage + self.conductance * (1.0 - self.slope[..., 1])
+
+    def flux(self, surface):
+        change = surface - self.previous_surface
+        return self.flux_slope() * change - self.conductance * self.offset[..., 1]
+
+    def profile(self, surface):
+        change = jnp.asarray(surface) - self.previous_surface
+        return self.previous_surface[..., None] + self.offset + self.slope * change[..., None]
+
+
+def _moisture_fraction_ve(moisture, saturated_moisture):
+    moisture = jnp.asarray(moisture)
+    fraction = jnp.where(moisture > 1.0, moisture * 0.01, moisture)
+    return jnp.clip(fraction, 0.0, jnp.clip(saturated_moisture, 0.0, 1.0))
+
+
+def _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, dt,
+               moisture, moisture_profile, saturated_moisture, reference_moisture, s):
+    depths = tuple(s["param.soil.column_depths"])
+    n = len(depths)
+    previous = jnp.asarray(previous)
+    if previous.shape[-1] != n:
+        raise ValueError(f"VoxelEB soil column needs {n} depth nodes")
+    surface = previous[..., 0]
+    bottom = jnp.asarray(bottom_temperature) - surface
+    conductivity = jnp.maximum(conductivity, 0.0)
+    timestep = jnp.maximum(s["limit.dt_min"], dt)
+    capacity = jnp.maximum(volumetric_capacity, 0.0)[..., None]
+    reference = _moisture_fraction_ve(reference_moisture, saturated_moisture)[..., None]
+    if moisture_profile is None:
+        local = reference if moisture is None else _moisture_fraction_ve(moisture, saturated_moisture)[..., None]
+    else:
+        local = _moisture_fraction_ve(moisture_profile, jnp.asarray(saturated_moisture)[..., None])
+    capacity = jnp.maximum(s["limit.soil_column_capacity_min"],
+                           capacity + s["param.soil.column_water_capacity"] * (local - reference))
+    capacity = jnp.broadcast_to(capacity, jnp.broadcast_shapes(capacity.shape, previous.shape))
+    zero, _ = jnp.broadcast_arrays(jnp.zeros_like(surface), bottom + conductivity + timestep + capacity[..., 0])
+    p, q, unit = [zero], [zero], [jnp.ones_like(zero)]
+    for k in range(1, n - 1):
+        width = 0.5 * (depths[k + 1] - depths[k - 1])
+        storage = capacity[..., k] * width / timestep
+        down = conductivity / (depths[k + 1] - depths[k])
+        up = conductivity / (depths[k] - depths[k - 1])
+        denominator = storage + down + up - up * p[-1]
+        p.append(down / denominator)
+        q.append((storage * (previous[..., k] - surface) + up * q[-1]) / denominator)
+        unit.append(up * unit[-1] / denominator)
+    offset, slope = [None] * n, [None] * n
+    offset[-1], slope[-1] = bottom + zero, zero
+    for k in range(n - 2, -1, -1):
+        offset[k] = q[k] + p[k] * offset[k + 1]
+        slope[k] = unit[k] + p[k] * slope[k + 1]
+    width = depths[1] - depths[0]
+    surface_storage = capacity[..., 0] * 0.5 * width / timestep
+    return VoxelSoilResponse(jnp.stack(offset, axis=-1), jnp.stack(slope, axis=-1), surface,
+                             surface_storage, conductivity / width)
+
+
+# ------------------------------------------------------------------------------------------------ thermal inertia (method 1)
+class StreamSoilResponse(NamedTuple):
+    """Affine STREAM soil flux and full profile, including the surface boundary."""
+
+    offset: jnp.ndarray
+    slope: jnp.ndarray
+    flux_intercept: jnp.ndarray
+    temperature_slope: jnp.ndarray
+
+    def flux_slope(self):
+        return self.temperature_slope
+
+    def flux(self, surface):
+        return self.flux_intercept + self.temperature_slope * surface
+
+    def profile(self, surface):
+        return self.offset + self.slope * jnp.asarray(surface)[..., None]
+
+
+def _column_layers_st(s):
+    p = s.section("param.soil")
+    depth, top, growth = p["column_depth"], p["column_top_layer"], p["column_growth"]
+    return _layer_thickness_st(depth, top, growth, p["column_layer_remainder_tolerance"])
+
+
+@lru_cache
+def _layer_thickness_st(depth, width, growth, tolerance):
+    if depth <= 0.0 or width <= 0.0 or growth < 1.0:
+        raise ValueError("STREAM soil column requires positive depth and top thickness and growth >= 1")
+    layers, total = [], 0.0
+    while total + width < depth - tolerance:
+        layers.append(width)
+        total += width
+        width *= growth
+    remainder = depth - total
+    if layers and remainder < layers[-1]:
+        layers[-1] += remainder
+    else:
+        layers.append(remainder)
+    return tuple(layers)
+
+
+def initialize_column(surface, upper, lower, *, variant="st", settings=None):
+    """STREAM soil profile (K), interpolating from the surface and the two ERA5 depth anchors."""
+    s = resolve(variant, settings, ("st",), "initialize_column")
+    depths = np.cumsum((0.0, *_column_layers_st(s)))
+    upper_depth, lower_depth = s["param.soil.column_level1_depth"], s["param.soil.column_level2_depth"]
+    surface, upper, lower = (jnp.asarray(t)[..., None] for t in (surface, upper, lower))
+    top = surface + (upper - surface) * (depths / upper_depth)
+    middle = upper + (lower - upper) * ((depths - upper_depth) / (lower_depth - upper_depth))
+    return jnp.where(depths <= upper_depth, top, jnp.where(depths <= lower_depth, middle, lower))
+
+
+def _column_st(previous, conductivity, volumetric_capacity, dt, s):
+    layers = _column_layers_st(s)
+    n = len(layers)
+    previous = jnp.asarray(previous)
+    if previous.shape[-1] == 0:
+        # Cold start: no flux and the first committed profile is isothermal.
+        shape = previous.shape[:-1] + (n + 1,)
+        zero = jnp.zeros(previous.shape[:-1])
+        return StreamSoilResponse(jnp.zeros(shape), jnp.ones(shape), zero, zero)
+    if previous.shape[-1] < n + 1:
+        pad = [(0, 0)] * (previous.ndim - 1) + [(0, n + 1 - previous.shape[-1])]
+        previous = jnp.pad(previous, pad, mode="edge")
+
+    dt = jnp.maximum(dt, s["limit.soil_timestep_min"])
+    conductance = [conductivity / width for width in layers]
+    storage = [volumetric_capacity * 0.5 * (width + below) / dt
+               for width, below in zip(layers, (*layers[1:], 0.0))]
+    diagonal, rhs_zero, rhs_unit, upper = [], [], [], []
+    for i in range(n):
+        above = conductance[i]
+        below = conductance[i + 1] if i + 1 < n else 0.0
+        diag = storage[i] + above + below
+        zero = storage[i] * previous[..., i + 1]
+        unit = zero + above if i == 0 else zero
+        if i:
+            factor = -above / diagonal[-1]
+            diag -= factor * upper[-1]
+            zero -= factor * rhs_zero[-1]
+            unit -= factor * rhs_unit[-1]
+        diagonal.append(diag)
+        rhs_zero.append(zero)
+        rhs_unit.append(unit)
+        upper.append(-below)
+
+    zero, unit = [None] * n, [None] * n
+    zero[-1] = rhs_zero[-1] / diagonal[-1]
+    unit[-1] = rhs_unit[-1] / diagonal[-1]
+    for i in range(n - 2, -1, -1):
+        zero[i] = (rhs_zero[i] - upper[i] * zero[i + 1]) / diagonal[i]
+        unit[i] = (rhs_unit[i] - upper[i] * unit[i + 1]) / diagonal[i]
+    offset = jnp.stack([jnp.zeros_like(zero[0]), *zero], axis=-1)
+    response = [u - z for u, z in zip(unit, zero)]
+    slope = jnp.stack([jnp.ones_like(zero[0]), *response], axis=-1)
+    skin_storage = volumetric_capacity * 0.5 * layers[0] / dt
+    flux_intercept = -conductance[0] * zero[0] - skin_storage * previous[..., 0]
+    flux_slope = conductance[0] * (1.0 - response[0]) + skin_storage
+    return StreamSoilResponse(offset, slope, flux_intercept, flux_slope)
+
+
+class MemoryModes(NamedTuple):
+    weight: jnp.ndarray
+    decay: jnp.ndarray
+
+
+# PI in shared/shader/histream/global.glsl is a GLSL float literal.
+_VOXEL_PI = float(np.float32(np.pi))
+
+
+def storage_coefficient(specific_heat, density, conductivity, dt, *, variant="fe", settings=None):
+    """Budget slope ``2 Gamma / sqrt(pi dt)`` in W m-2 K-1."""
+    s = resolve(variant, settings, ("fe", "ve"), "storage_coefficient")
+    if variant == "ve":
+        return 2.0 * jnp.sqrt(specific_heat * density * conductivity) / jnp.sqrt(
+            _VOXEL_PI * jnp.maximum(s["limit.dt_min"], dt))
+    return _storage_coefficient_fe(specific_heat, density, conductivity, dt, s)
+
+
+def _storage_coefficient_fe(specific_heat, density, conductivity, dt, s):
+    pi32, dt_min = s["const.pi_float32"], s["limit.dt_min"]
+    return 2.0 * jnp.sqrt(jnp.maximum(0.0, specific_heat * density * conductivity)) / jnp.sqrt(pi32 * jnp.maximum(dt_min, dt))
+
+
+def memory_modes(dt, explicit_nodes=None, *, variant="fe", settings=None) -> MemoryModes:
+    """``soilMemoryModes``: weights and per-node decay of the exponential modes (geometric rates from
+    1/``param.soil.memory_slowest_seconds`` to ``memory_fastest_factor``/(nodes dt)). ``explicit_nodes=None`` is
+    ``param.soil.history_nodes``."""
+    s = resolve(variant, settings, ("fe", "ve"), "memory_modes")
+    if variant == "ve":
+        return _memory_modes_ve(dt, explicit_nodes, s)
+    return _memory_modes_fe(dt, explicit_nodes, s)
+
+
+def _memory_modes_fe(dt, explicit_nodes, s) -> MemoryModes:
+    if explicit_nodes is None:
+        explicit_nodes = s["param.soil.history_nodes"]
+    n_modes, pi32 = s["param.soil.memory_modes"], s["const.pi_float32"]
+    dt = jnp.maximum(s["limit.dt_min"], jnp.asarray(dt, dtype=float))
+    log_min = -np.log(s["param.soil.memory_slowest_seconds"])
+    log_max = jnp.log(s["param.soil.memory_fastest_factor"] / (explicit_nodes * dt))
+    h = (log_max - log_min) / (n_modes - 1)
+    j = jnp.arange(n_modes)
+    rate = jnp.exp(log_min + h * j)
+    coefficient = jnp.where(j == 0, 0.5 * h + 2.0, jnp.where(j == n_modes - 1, 0.5 * h, h))
+    x = rate * dt
+    decay = jnp.exp(-x)
+    weight = coefficient * 0.5 / jnp.sqrt(pi32 * rate) * -jnp.expm1(-x) * jnp.exp(-explicit_nodes * x) / jnp.sqrt(dt)
+    return MemoryModes(weight, decay)
+
+
+def _memory_modes_ve(dt, explicit_nodes, s) -> MemoryModes:
+    """Native interval weights in sqrt(seconds), with mode axis last."""
+    n = s["param.soil.history_nodes"] if explicit_nodes is None else explicit_nodes
+    count = s["param.soil.memory_modes"]
+    timestep = jnp.maximum(s["limit.dt_min"], jnp.asarray(dt))[..., None]
+    log_min = -np.log(s["param.soil.memory_slowest_seconds"])
+    log_max = jnp.log(s["param.soil.memory_fastest_factor"] / (n * timestep))
+    step = (log_max - log_min) / (count - 1)
+    index = jnp.arange(count)
+    rate = jnp.exp(log_min + step * index)
+    coefficient = jnp.where(index == 0, 0.5 * step + 2.0, jnp.where(index == count - 1, 0.5 * step, step))
+    x = rate * timestep
+    decay = jnp.exp(-x)
+    weight = coefficient * 0.5 / jnp.sqrt(_VOXEL_PI * rate) * -jnp.expm1(-x) * jnp.exp(-n * x)
+    return MemoryModes(weight, decay)
+
+
+def _step_weights(n_history):
+    return np.array([np.sqrt(k + 1.0) - np.sqrt(float(k)) for k in range(1, n_history)])
+
+
+def inertia(temperature, history, memory=None, specific_heat=None, density=None, conductivity=None, dt=None,
+            modes: MemoryModes | None = None, *, thermal_inertia=None,
+            variant="fe", settings=None):
+    """Compute soil heat flux G (W m-2, positive into the soil).
+
+    ``history`` contains preceding surface temperatures, newest first.
+    ``memory`` contains mode states (zero for an isothermal start or ``None``).
+    STREAM returns G alone using the recorded intervals. FacetEB and VoxelEB
+    return (G, budget slope, weighted temperature increment in K).
+    For VoxelEB the history and mode axes are trailing. Its positive ``dt`` is
+    used directly in the flux and the returned slope is the budget's floored-dt coefficient.
+    """
+    s = resolve(variant, settings, ("fe", "ve", "st"), "inertia")
+    if variant == "st":
+        if dt is None or thermal_inertia is None:
+            raise TypeError("STREAM inertia requires dt and thermal_inertia")
+        return _inertia_st(temperature, history, dt, thermal_inertia, s)
+    if variant == "ve":
+        return _inertia_ve(temperature, history, memory, specific_heat, density, conductivity, dt, modes,
+                           thermal_inertia, s)
+    return _inertia_fe(temperature, history, memory, specific_heat, density, conductivity, dt, modes, s)
+
+
+def _inertia_fe(temperature, history, memory, specific_heat, density, conductivity, dt, modes, s):
+    slope = _storage_coefficient_fe(specific_heat, density, conductivity, dt, s)
+    change = temperature - history[0] + jnp.sum((history[:-1] - history[1:]) * _step_weights(s["param.soil.history_nodes"]))
+    if memory is not None:
+        modes = modes if modes is not None else _memory_modes_fe(dt, None, s)
+        change = change + jnp.sum(modes.weight * memory)
+    return slope * change, slope, change
+
+
+def _inertia_ve(temperature, history, memory, specific_heat, density, conductivity, dt, modes, thermal_inertia, s):
+    history = jnp.asarray(history)
+    if thermal_inertia is None:
+        thermal_inertia = jnp.sqrt(specific_heat * density * conductivity)
+    change = temperature - history[..., 0] + jnp.sum(
+        (history[..., :-1] - history[..., 1:]) * _step_weights(history.shape[-1]), axis=-1)
+    if memory is not None:
+        modes = _memory_modes_ve(dt, history.shape[-1], s) if modes is None else modes
+        change = change + jnp.sum(modes.weight * memory, axis=-1) / jnp.sqrt(dt)
+    coefficient = 2.0 * thermal_inertia / jnp.sqrt(_VOXEL_PI)
+    slope = coefficient / jnp.sqrt(jnp.maximum(s["limit.dt_min"], dt))
+    return coefficient * change / jnp.sqrt(dt), slope, change
+
+
+def _inertia_st(temperature, history, dt, thermal_inertia, s):
+    dt = jnp.maximum(dt, s["limit.soil_timestep_min"])
+    t = history.temperatures
+    temperature, dt, _ = jnp.broadcast_arrays(temperature, dt, history.temperature_count)
+    t = jnp.broadcast_to(t, temperature.shape + (t.shape[-1],))
+    intervals = jnp.broadcast_to(history.intervals, dt.shape + (t.shape[-1],))
+    index = jnp.arange(t.shape[-1])
+    available = jnp.concatenate((dt[..., None], intervals[..., :-1]), axis=-1)
+    measured = (index > 0) & (index <= history.interval_count[..., None])
+    duration = jnp.maximum(jnp.where(measured, available, dt[..., None]), s["limit.soil_timestep_min"])
+    end = jnp.cumsum(duration, axis=-1)
+    start = jnp.concatenate((jnp.zeros_like(end[..., :1]), end[..., :-1]), axis=-1)
+    window = s["param.soil.history_seconds"]
+    lag_start = jnp.sqrt(jnp.minimum(start[..., 1:], window))
+    root_start = jnp.concatenate((jnp.zeros_like(start[..., :1]), lag_start), axis=-1)
+    root_end = jnp.sqrt(jnp.minimum(end, window))
+    newer = jnp.concatenate((jnp.asarray(temperature)[..., None], t[..., :-1]), axis=-1)
+    active = index < history.temperature_count[..., None]
+    weighted = jnp.where(active, (newer - t) / duration * (root_end - root_start), 0.0)
+    return 2.0 * thermal_inertia / jnp.sqrt(jnp.pi) * jnp.sum(weighted, axis=-1)
+
+
+def inertia_series(temperatures, specific_heat, density, conductivity, dt, full_history=True, *, variant="fe", settings=None):
+    """Soil flux for a whole series of node temperatures (the first node fills the history with its own value), by ``lax.scan``.
+
+    ``full_history=False`` drops the memory modes (explicit history only)."""
+    from streamjax.storage.history import _roll_soil_history_fe
+
+    s = resolve(variant, settings, ("fe",), "inertia_series")
+    n_history, n_modes = s["param.soil.history_nodes"], s["param.soil.memory_modes"]
+    temperatures = jnp.asarray(temperatures)
+    modes = _memory_modes_fe(dt, None, s)
+
+    def step(carry, T):
+        history, memory = carry
+        g, _, _ = _inertia_fe(T, history, memory if full_history else None, specific_heat, density, conductivity, dt, modes, s)
+        history, memory = _roll_soil_history_fe(history, memory if full_history else None, T, dt, modes, s)
+        return (history, memory if full_history else jnp.zeros(n_modes)), g
+
+    init = (jnp.full(n_history, temperatures[0]), jnp.zeros(n_modes))
+    return lax.scan(step, init, temperatures)[1]

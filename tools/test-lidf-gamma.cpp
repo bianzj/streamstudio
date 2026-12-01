@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：test-lidf-gamma.cpp
 // 功能：叶倾角分布（LIDF）、投影函数 G 与双向散射函数 Gamma 的数值自检（独立可执行程序，无单元测试框架）。
-//   被测代码是 VoxelRT/VoxelEB 着色器共用的 models/histream/shader/lidf_common.h，这里按 C++ 编译。
+//   被测代码是 VoxelRT/VoxelEB 着色器共用的 models/engine/shared/shader/histream/lidf_common.h，这里按 C++ 编译。
 //   下方原有注释给出编译命令与 7 项检查清单（SAIL 类频率、G 与暴力积分/PROSAIL 对照、球面均值、
 //   Gamma 归一化、球面分布极限）。
 // 主要模块：
@@ -18,7 +18,7 @@
 // ==========================================================================
 
 // Numerical check of the shared LIDF / G / Gamma code used by VoxelRT and
-// VoxelEB (models/histream/shader/lidf_common.h, compiled here as C++).
+// VoxelEB (models/engine/shared/shader/histream/lidf_common.h, compiled here as C++).
 //
 // Build and run, either through CMake (target excluded from the default build):
 //   cmake --build build\histream --config Release --target histream_lidf_gamma_tests
@@ -44,7 +44,7 @@
 //   7. Spherical limit: a continuous spherical LIDF reproduces the Ross
 //      closed form used before this change; the 13-class spherical and the
 //      default SAIL "spherical" (-0.35,-0.15) LIDF stay close to it.
-#include "../models/histream/shader/lidf_common.h"
+#include "../models/engine/shared/shader/histream/lidf_common.h"
 
 #include <cstdio>
 #include <random>

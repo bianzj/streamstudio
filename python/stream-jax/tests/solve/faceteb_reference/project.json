@@ -1,0 +1,105 @@
+{
+  "mode": "eFacetEB",
+  "configuration": {
+    "outDir": "output",
+    "scene": {
+      "x": 2,
+      "y": 2,
+      "height": 2,
+      "voxel": 1,
+      "background": {
+        "spectralName": "soil",
+        "thermalName": "soil_temperature",
+        "materialType": "Soil",
+        "materialName": "soilset",
+        "specularEnabled": false,
+        "heterogeneityEnabled": false,
+        "angularEffectStrength": 0
+      }
+    },
+    "light": {
+      "zenith": 30,
+      "azimuth": 135,
+      "direct": 0.8,
+      "diffuse": 0.19999999999999996,
+      "skyTemperature": 250
+    },
+    "sensor": {
+      "x": 4,
+      "y": 4,
+      "bands": "680 10500",
+      "projection": "parallel",
+      "vza": 0,
+      "vaa": 0,
+      "positionX": 1,
+      "positionY": 1,
+      "height": 500,
+      "fov": 60
+    },
+    "control": {
+      "soilTemperatureMethod": 2,
+      "stabilityCorrection": false,
+      "spectralAccelerationWidth": 100,
+      "couplingIterations": 60,
+      "temperatureRelaxation": 0.8,
+      "periodicTraversalCount": 0
+    },
+    "objects": {
+      "count": 1,
+      "names": [
+        "Maize field - mature C4 crop"
+      ],
+      "items": []
+    },
+    "spectra": [
+      {
+        "model": "custom",
+        "transmittance": "0",
+        "name": "soil",
+        "refTir": 0.09,
+        "reflectance": "0.28",
+        "tauTir": 0
+      }
+    ],
+    "materials": [
+      {
+        "name": "soilset",
+        "label": "\u5178\u578b\u58e4\u571f",
+        "type": "Soil",
+        "params": {
+          "method": 2,
+          "rss": 2000,
+          "cs": 1180,
+          "rhos": 1800,
+          "lambdas": 1.55,
+          "Tsoil": 25,
+          "SMC": 25,
+          "Satwater": 0.45
+        }
+      }
+    ],
+    "meteo": {
+      "path": "meteo.txt",
+      "start": 0,
+      "end": 2,
+      "z": 4,
+      "Tsold": 294.15,
+      "SatWater": 0.45,
+      "dTime": 1800,
+      "Ca": 380,
+      "latitude": 40,
+      "longitude": 116,
+      "year": 2019,
+      "timezone": 8
+    },
+    "atmosphere": {
+      "enabled": false,
+      "model": "midlatitude-summer",
+      "waterVapor": 2,
+      "aerosol": "rural",
+      "visibility": 23,
+      "lutFile": "assets/atmosphere/simple_modtran_lut.csv"
+    }
+  },
+  "format": "histream-project"
+}

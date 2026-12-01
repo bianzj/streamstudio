@@ -1,0 +1,50 @@
+#pragma once
+
+#include "forcing/forcing_source.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+class CPLJSONArray;
+class CPLJSONObject;
+
+namespace stream {
+
+struct Grid;
+struct ImageConfig;
+struct PixelEbProducts;
+struct PixelEbNodeConvergence;
+struct PixelEbScene;
+
+struct PixelEbForcing {
+    std::unique_ptr<ForcingSource> source;
+    std::vector<double> nodes;
+    double marchStart = 0.0;
+    int64_t marchStartHour = 0;
+    double spinupUsedHours = 0.0;
+    int spinupNodesUsed = 0;
+    bool elevationCorrection = false;
+    bool waterSkinMissing = false;
+    long long moistureFallback = 0;
+    std::vector<std::string> spinupNotes;
+};
+
+PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene);
+std::vector<float> readPixelEbSoilMoisture(const PixelEbScene& scene, PixelEbForcing& forcing);
+
+void logPixelEbConvergence(size_t nodeIndex, const PixelEbNodeConvergence& node, double maxUnconvergedFraction);
+void writePixelEbAbortedReport(const ImageConfig& config, const PixelEbProducts& products);
+
+// Write the EB background and its diagnostics. posterior is present when LSCT or
+// assimilation replaced the background temperatures used for imaging.
+void writePixelEbProducts(const ImageConfig& config, const Grid& grid,
+                          const PixelEbForcing& forcing, const PixelEbProducts& ebProducts,
+                          const std::array<std::vector<float>, 4>& background,
+                          const std::array<std::vector<float>, 4>* posterior,
+                          CPLJSONObject& summary, CPLJSONObject& temperatureInfo, CPLJSONArray& products);
+
+}  // namespace stream

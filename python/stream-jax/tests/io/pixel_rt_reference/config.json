@@ -1,0 +1,13 @@
+{
+  "kind": "stream-image-config",
+  "schemaVersion": 2,
+  "overpass": "2019-08-15T02:30:00Z",
+  "threads": 1,
+  "region": {"startRow": 0, "endRow": 2, "startColumn": 1, "endColumn": 3},
+  "surface": {"type": {"file": "type.tif"}, "lai": {"file": "lai.tif"}, "soilMoisture": {"value": 0.25}},
+  "view": {"vza": {"value": 38.5}, "vaa": {"value": 162.0}},
+  "optical": {"enabled": true, "bands": [{"name": "red", "center": 665, "fwhm": 30}, {"name": "NIR", "center": 865, "fwhm": 20}]},
+  "thermal": {"enabled": true, "bands": [{"name": "TIR", "center": 10.5, "fwhm": 0.5}]},
+  "temperature": {"mode": "rt", "components": {"soilSunlit": {"value": 316.0}, "soilShaded": {"value": 300.0}, "leafSunlit": {"value": 305.0}, "leafShaded": {"value": 298.0}}},
+  "skyLongwave": {"value": 330.0}
+}

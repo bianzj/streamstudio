@@ -4,12 +4,12 @@
 //   覆盖：VoxelRT 辐射 SSBO（4 GiB）、VoxelEB TLAST SSBO、32 位下标、1D 派发组数；每项在“刚好够”时不抛错，
 //   超限时抛出带体元数与上限的明确错误。打印本机的限制与各缓冲的最大体元数。
 // 构建与运行（不属默认构建目标）：
-//   cmake --build build\histream --config Release --target histream_voxel_limits_tests
-//   或  cl /nologo /utf-8 /std:c++17 /EHsc /I<VulkanSDK>\Include /I models\histream\src tools\test-voxel-limits.cpp /link vulkan-1.lib
+//   cmake --build build\engine --config Release --target histream_voxel_limits_tests
+//   或  cl /nologo /utf-8 /std:c++17 /EHsc /I<VulkanSDK>\Include /I models\engine tools\test-voxel-limits.cpp /link vulkan-1.lib
 // 退出码 0：全部通过。
 // ==========================================================================
 
-#include "base/voxellimits.h"
+#include "shared/geometry/voxellimits.h"
 
 #include <cstdio>
 #include <functional>

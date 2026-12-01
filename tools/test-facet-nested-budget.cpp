@@ -10,7 +10,7 @@
 // 构建：独立可执行文件（只依赖头文件）；通过输出 PASS/FAIL 与退出码报告结果。
 // ==========================================================================
 
-#include "../models/histream/src/facetrt/energyphysics.h"
+#include "../models/engine/shared/physics/energyphysics.h"
 #include <iostream>
 
 int main() try {

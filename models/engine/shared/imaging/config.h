@@ -1,0 +1,229 @@
+// ==========================================================================
+// 文件：config.h
+// 功能：STREAM 遥感像元尺度引擎的运行配置结构体与配置读取入口 readImageConfig。
+// 主要模块：
+//   1. 光谱波段 SpectralBand、温度来源模式 TemperatureMode（Rt = 组分温度输入，Eb = 能量平衡）
+//   2. 反演配置：InversionObservation / InversionConfig（LST 与 LSCT 反演）
+//   3. 同化配置：AssimilationObservation / AssimilationView / AssimilationConfig
+//   4. 地形辐射模式 TerrainRadiation
+//   5. ImageConfig：一次成像运行的全部输入栅格、光学/热红外波段、EB 物理选项、
+//      反射天空长波、反演/同化子配置、线程数、EB 预热时长
+// 数据流：运行配置 JSON → config.cpp 的 readImageConfig → ImageConfig →
+//   主流程（成像、反演 inversion、同化 assimilation.cpp）读取。
+// 约定：Field 为栅格场（scene/raster.h）；角度单位为度；温度 K；波长 μm（光谱波段中心/半宽
+//   的单位见 config.cpp 的解析，待核对）；通量 W m-2；overpass 为自 1970-01-01 UTC 起的秒数。
+// 说明：部分字段带 FIX(日期) 标记，说明其来源于某次问题修复，保持默认值以兼容旧工程。
+// ==========================================================================
+
+#pragma once
+#include "../../pixeleb/energy.h"
+#include "../physics/energy_convergence.h"
+#include "../io/raster.h"
+
+#include <array>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace stream {
+
+// 模块：一个光谱波段（名称、中心波长 center、半高全宽 fwhm）。
+struct SpectralBand {
+    std::string name;
+    double center = 0, fwhm = 0;
+};
+
+// 温度来源：Rt = 由配置提供四个组分温度（辐射传输成像）；Eb = 由能量平衡求解。
+enum class TemperatureMode { Rt, Eb };
+
+// One thermal observation used by the inversion: a brightness-temperature (or LST-product) band, its wavelength,
+// 1-sigma error and view geometry (absent VZA/VAA reuse the scene view geometry).
+// 反演观测种类：Brightness 亮温，Lst 地表温度产品；见上方 InversionObservation 说明。
+enum class ObservationKind { Brightness, Lst };
+struct InversionObservation {
+    std::string name;
+    ObservationKind kind = ObservationKind::Brightness;
+    Field value;              // K
+    double wavelength = 10.5; // um
+    double sigma = 0.5;       // K
+    Field vza, vaa;           // degrees
+};
+
+// 反演设置（InversionConfig）：目标 None / Lst（一个辐射温度）/ Lsct（四个组分温度 Tss/Tsh/Tcs/Tch）；
+// 先验标准差 priorSd（K）与组分相关系数、LST 发射率误差、LSCT 共享窗口 window（奇数）、
+// 最大迭代次数与收敛阈值 tolerance（K）。观测见 InversionObservation（亮温或 LST 产品）。
+// Retrieval of LST (one radiometric temperature) or LSCT (four component temperatures, MAP Gauss-Newton with the
+// temperature source of the run as background). The posterior replaces the component temperatures used for imaging.
+enum class InversionTarget { None, Lst, Lsct };
+struct InversionConfig {
+    InversionTarget target = InversionTarget::None;
+    std::vector<InversionObservation> observations;
+    Field mask;                    // optional; non-zero = cloud / unusable
+    double priorSd = 5.0;          // K, background error of each component
+    double priorCorrelation = 0.0; // between components of one pixel
+    double emissivitySd = 0.01;    // LST: emissivity error propagated into the uncertainty
+    int window = 1;                // LSCT: odd s x s window of same-class pixels sharing the components
+    int maxIterations = 20;
+    double tolerance = 1e-3;       // K
+    bool enabled() const { return target != InversionTarget::None; }
+};
+struct SplitWindowTiRT {
+    Field lai, soilShort, soilLong, leafShort, leafLong, sza, saa, vaa;
+    double hotspot = 0.1;
+};
+
+struct SplitWindowConfig {
+    std::filesystem::path coefficients;
+    Field btShort, btLong, emissivityShort, emissivityLong, waterVapour, vza, mask;
+    std::optional<SplitWindowTiRT> tirt;
+};
+
+// 同化配置：AssimilationObservation 选择观测种类（None 不同化）；AssimilationView 为一个观测
+// 视角（数据、视角几何、可选不确定度与 QA 栅格）；AssimilationConfig 汇总观测数据、光学观测、
+// 默认观测误差（K 或反射率）、QA 剔除位、观测层级与来源标识。下面为英文原注释。
+// Run mode "同化": optional observation errors/QA override compatible defaults.
+//   brightness: brightness temperatures, one band per thermal band (scene view; optional extra views)
+//   lst       : one radiometric LST band (10.5 um, fixed class emissivity convention)
+//   components: four component temperatures Tss/Tsh/Tcs/Tch
+// RT runs control the four component temperatures; EB runs control soil moisture and Vcmax (temperatures follow
+// from the energy balance by implicit differentiation). An optional reflectance file adds LAI as a control.
+enum class AssimilationObservation { None, Brightness, Lst, Components };
+struct AssimilationView {
+    std::string data;  // one band per thermal band
+    Field vza, vaa;
+    std::string uncertainty, qa;  // optional 1-sigma / QA rasters
+};
+struct AssimilationConfig {
+    bool joint = false;
+    AssimilationObservation observation = AssimilationObservation::None;
+    std::string data;
+    std::vector<AssimilationView> views;  // brightness only
+    std::string optical;                  // optional: one band per optical band
+    std::string uncertainty, covariance, qa, opticalUncertainty, opticalQa;
+    double sigmaBrightnessK = 0.5, sigmaLstK = 1.0, sigmaComponentK = 2.0, sigmaReflectance = 0.02;
+    double lstWavelengthUm = 10.5;
+    // rejectQaBits = 895 = 二进制 1101111111：剔除 QA 第 0–6、8–9 位被置位的观测，第 7 位不剔除；
+    // 各位定义见 README
+    unsigned rejectQaBits = 895;  // invalid/ill-conditioned/low-support/not-converged; bits 0-6,8-9 except bit 7
+    // adoptRejectBits（2026-12-01）：输出侧掩膜。分析结果的 QA 带这些位之一时，该像元不采用分析场，
+    // 组分温度/LAI/土壤水分回退为背景，analysis_qa.tif 的“analysis adopted”波段为 0。缺省 20 = 位 2（越界/控制量触界）
+    // + 位 4（病态）；位 8/9/10/11 仅标注、仍采用。0 恢复旧行为（总是采用）。
+    // Output-side mask: a pixel whose analysis carries any of these QA bits keeps the background (default bits 2 and 4);
+    // 0 restores the earlier "always adopt" behaviour.
+    unsigned adoptRejectBits = 20;
+    std::string observationLevel;  // canopy (brightness), surface (LST/components); no TOA operator
+    std::vector<std::string> sourceIds, priorSourceIds;
+    bool enabled() const { return observation != AssimilationObservation::None; }
+};
+
+// 地形辐射模式：None 水平面；Single 全场景单一坡面；Facet 由 DEM 逐像元坡度/坡向；
+// Hill 统计山丘（亚像元锥形面元 + 密度）；Ridge 山脊（可带端面，见 terrainEndFraction）。
+// Surface orientation used by the shortwave forcing: none (horizontal), one plane for the whole scene,
+// a per-pixel slope/aspect facet field from the DEM (facet method), or a statistical hill composite
+// (sub-pixel cone facets + density).
+enum class TerrainRadiation { None, Single, Facet, Hill, Ridge };
+
+// 模块：一次成像运行的完整配置（输入栅格、波段、EB 物理选项、反演与同化子配置）。
+// 各字段分组：场景栅格 → 土壤亮度 → 分区范围 → 波段 → 温度来源 → EB 强迫与地形
+// → TIRTEB 对齐的能量平衡选项 → 发射率/土壤热参数 → 迭代与预热。
+struct ImageConfig {
+    std::filesystem::path outputDir, dataDir;
+    double overpass = 0;  // seconds since 1970-01-01 UTC
+    Field type, lai, soilMoisture, dem, latitude, longitude, vza, vaa;
+    bool libertyForNeedleleaf = false;
+    // BSM soil brightness of this scene; <= 0 keeps classes.json. The table holds one global value (0.25, the
+    // TiRT template setting), which is far too dark for bright arid targets such as the Heihe Gobi.
+    double soilBrightness = -1.0;
+    bool region = false;
+    int startRow = 0, endRow = 0, startColumn = 0, endColumn = 0;
+    bool opticalEnabled = false, thermalEnabled = false;
+    std::vector<SpectralBand> opticalBands, thermalBands;
+    TemperatureMode mode = TemperatureMode::Rt;
+    // RT: a 4-band components.tif (Tss, Tsh, Tcs, Tch) or one field per component.
+    std::string componentsFile;
+    std::array<Field, 4> components;
+    // EB
+    std::filesystem::path era5Pack;             // gridded forcing pack index (temperature.forcing.pack or temperature.era5.pack)
+    std::string forcingMetadata;                // preset name, metadata file path or inline JSON; empty = preset of the pack product
+    std::filesystem::path forcingBaseDir;       // relative metadata / station file paths resolve against it
+    std::vector<std::filesystem::path> forcingFiles;  // station CSV files (temperature.forcing.files)
+    bool soilMoistureFromEra5 = true;
+    bool elevationCorrection = true;
+    TerrainRadiation terrainRadiation = TerrainRadiation::None;
+    double terrainSlope = 0.0;   // degrees from the horizontal, single-slope mode
+    double terrainAspect = 0.0;  // degrees clockwise from north (downslope), single-slope mode
+    Field terrainSlopeField, terrainAspectField, terrainDensityField;  // hill/ridge: slope (deg), strike/aspect (deg), density (0-1)
+    double terrainEndFraction = 0.0;  // ridge: end-face share; 0 = infinite ridge (no ends)
+    // TIRTEB-aligned energy-balance options (defaults follow input_tirteb.csv).
+    double diffuseFraction = 0.2;
+    bool enforceSolarLimit = true;
+    SoilHeatMethod soilHeatMethod = SoilHeatMethod::Surface;
+    bool robustTemperature = true;
+    bool soilResistanceFromMoisture = false;
+    double soilResistance = 200.0;
+    double stomatalG0 = 0.01;
+    double minWindSpeed = 0.05;
+    double maxAerodynamicResistance = 400.0;
+    double referenceHeight = 15.0;
+    double heatRoughnessKb = -1.0;  // >0 overrides the per-class value in classes.json
+                                    // FIX(2026-11-21 B4): bare-soil path only (LAI < 0.5), see energy.h Ground
+    // Soil emissivity (dry end). When `soilEmissivitySet` (energy.soilEmissivity given) it replaces
+    // ground.emissivity of every soil class, so the EB balance and the imaging / retrieval use one value;
+    // otherwise both use the class value of classes.json (0.955 for all soil classes).
+    double soilEmissivity = 0.955;
+    bool soilEmissivitySet = false;
+    // Emissivity of saturated soil. Negative keeps the built-in dry-to-wet gain
+    // (soilEmissivity + 0.03, capped at 0.995), see physics/soil_emissivity.h.
+    double soilEmissivityWet = -1.0;
+    double leafEmissivity = 0.985;
+    // Thermal imaging: soil directional emissivity from the Hapke rough-surface model, anchored to the class
+    // hemispherical value so the broadband balance is unchanged. "constant" keeps the flat class value.
+    bool hapkeSoilEmissivity = true;
+    double hapkeSoilK = 1.0;
+    // "retrieval" (default): directional surface temperature = physical radiance / fixed class emissivity, the
+    // convention of MODIS/AHI/SLSTR LST products, so the view-angle response survives. "directional": normalise by
+    // the directional emissivity, which removes the angular signal for an isothermal bare soil.
+    bool referenceSurfaceTemperature = true;
+    double soilConductivity = 1.55;
+    double soilVolumetricCapacity = 1.298e6;
+    // "moisture": soil conductivity / heat capacity from the pixel soil moisture (Johansen, coarse soil);
+    // "constant": soilConductivity / soilVolumetricCapacity for every soil pixel.
+    bool soilThermalFromMoisture = false;
+    double soilHeatFraction = 0.35;  // 2026-11-28 统一：0.25 → 0.35（与 HiStream 的 GST、FacetEB 直接法相同）
+    int solarBinWidth = 50;  // nm, energy-balance shortwave grouping (1 = full 1 nm integration)
+    int maxIterations = 50;
+    double maxUnconvergedFraction = stream_engine::kDefaultMaxUnconvergedFraction;
+    bool iceMelt = true;  // FIX(2026-11-24): snow / ice classes are capped at 273.15 K (melt flux); false restores the old behaviour
+    int maxStabilityIterations = 60;  // accepted for compatibility; the solver shares maxIterations (unused)
+    // Reflected sky of the thermal brightness (2026-11-20). "skyLongwave": {"mode": "auto" | "none"} or a
+    // constant / raster field {"value": W m-2} / {"file": ..., "band": n}. auto: EB uses ERA5 strd at the
+    // overpass; RT uses the Swinbank clear-sky L↓ of the shaded component temperature. none: legacy (no term).
+    enum class SkySource { Auto, None, Field } skySource = SkySource::Auto;
+    Field skyLongwave;
+    InversionConfig inversion;
+    std::optional<SplitWindowConfig> splitWindow;
+    std::string opticalInversionReflectance;
+    Field opticalInversionMask;
+    bool retrieveCab = false;
+    AssimilationConfig assimilation;
+    int threads = 0;
+    // 忽略的冠层/行结构键：配置中给出但模型不模拟；运行时仅警告，并在 scene_summary.json 中
+    // 按均匀冠层记录。
+    // FIX(2026-11-21 C9): crown / row structure keys given in the run config (surface.*); not simulated, the run
+    // warns and records a homogeneous canopy in scene_summary.json.
+    std::vector<std::string> ignoredStructureKeys;
+    // FIX(2026-11-21 B10, 2026-11-24): EB spin-up = number of whole-hour ERA5 nodes before the overpass
+    // (temperature.spinupHours, default 7, 0–240). The march starts at the whole hour that is the spinupHours-th node
+    // counted backwards from the last whole hour before the overpass (nodes within 5 min before the overpass do not
+    // count); if the ERA5 pack does not cover it, at the earliest covered hour (warning). The first version started at
+    // 00 UTC of the overpass day, 2026-11-21 used 24 h (default).
+    int spinupHours = 7;
+};
+
+// 作用：读取运行配置 JSON（路径 path）并返回 ImageConfig；实现见 config.cpp。
+ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMode> expectedMode = std::nullopt);
+
+}  // namespace stream
+
+

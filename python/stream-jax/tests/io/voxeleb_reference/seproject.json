@@ -1,0 +1,196 @@
+{
+  "modes": {
+    "voxeleb": {
+      "outputDir": "output",
+      "name": "Two-node soil",
+      "configuration": {
+        "outDir": "output",
+        "scene": {
+          "x": 2,
+          "y": 2,
+          "height": 2,
+          "offsetX": 0,
+          "offsetY": 0,
+          "offsetZ": 0,
+          "voxel": 1,
+          "voxelFillThreshold": 0.05,
+          "terrain": false,
+          "demFile": "",
+          "demInfo": null,
+          "terrainEnvironment": {
+            "airEnabled": false,
+            "soilEnabled": false,
+            "referenceHeight": 2,
+            "temperatureLapseRate": 0.0065,
+            "vaporScaleHeight": 2000,
+            "drainageHeight": 0,
+            "soilDry": 0.08,
+            "soilValley": 0.35,
+            "soilScaleHeight": 30
+          },
+          "background": {
+            "spectralName": "soil",
+            "thermalName": "soil_temperature",
+            "materialType": "Soil",
+            "materialName": "soilset",
+            "specularEnabled": false,
+            "heterogeneityEnabled": false,
+            "angularEffectStrength": 0
+          }
+        },
+        "light": {
+          "zenith": 30,
+          "azimuth": 135,
+          "direct": 0.8,
+          "diffuse": 0.19999999999999996,
+          "skyTemperature": 250
+        },
+        "sensor": {
+          "x": 4,
+          "y": 4,
+          "bands": "680 10500",
+          "projection": "parallel",
+          "vza": 0,
+          "vaa": 0,
+          "continuousBands": false,
+          "bandStart": 400,
+          "bandEnd": 2500,
+          "bandStep": 10,
+          "principalPlane": false,
+          "hemisphere": false,
+          "positionX": 1,
+          "positionY": 1,
+          "height": 500,
+          "fov": 60,
+          "cruiseEnabled": false,
+          "cruiseHeading": 90,
+          "cruiseRoute": "line",
+          "cruiseTargetX": 15,
+          "cruiseTargetY": 10,
+          "cruiseTargetZ": 3000,
+          "cruiseRectangleWidth": 25,
+          "cruiseRectangleHeight": 25,
+          "cruiseRandomSeed": 1,
+          "cruiseStep": 25,
+          "cruiseCount": 20,
+          "image": true,
+          "process": true,
+          "radiationProcess": true,
+          "energyProcess": true,
+          "temperature": true,
+          "albedo": false,
+          "isRadiationProcess": 1,
+          "isEnergyProcess": 1
+        },
+        "control": {
+          "depth": 4,
+          "samples": 16,
+          "gpu": 0,
+          "specularEnabled": true,
+          "facetBackend": "gpu",
+          "computeBackend": "gpu",
+          "cpuThreads": 32,
+          "heterogeneousVoxel": false,
+          "periodicTraversalCount": 0,
+          "skyboxEnabled": false,
+          "radiationSolver": "traditional",
+          "spectralAccelerationWidth": 100,
+          "shortwaveScatteringOrders": 1,
+          "voxelCollisionOrders": 2,
+          "radiationMaxSteps": 64,
+          "couplingIterations": 60,
+          "temperatureTolerance": 0.05,
+          "temperatureRelaxation": 0.8,
+          "stabilityCorrection": false,
+          "soilTemperatureMethod": 2,
+          "vegetationTemperatureMethod": 0
+        },
+        "fluid": {
+          "enabled": false,
+          "voxelSize": 0.5,
+          "timeStep": 5,
+          "pressureIterations": 20,
+          "windDirection": 0,
+          "buoyancy": 0.033,
+          "dragCoefficient": 0.3,
+          "thermalCoupling": 1,
+          "diffusivity": 0.1,
+          "smokeEmission": 0.02,
+          "maxVelocity": 30,
+          "outputWind": false,
+          "outputAirTemperature": false,
+          "outputHeight": 2
+        },
+        "objects": {
+          "count": 1,
+          "names": [
+            "Maize field - mature C4 crop"
+          ],
+          "items": []
+        },
+        "spectra": [
+          {
+            "model": "custom",
+            "transmittance": "0",
+            "name": "soil",
+            "refTir": 0.09,
+            "reflectance": "0.28",
+            "tauTir": 0
+          }
+        ],
+        "canopies": [],
+        "thermals": [
+          {
+            "name": "soil_temperature",
+            "label": "土壤温度",
+            "sunlitTemperature": 305,
+            "shadedTemperature": 295
+          }
+        ],
+        "materials": [
+          {
+            "name": "soilset",
+            "label": "典型壤土",
+            "type": "Soil",
+            "params": {
+              "method": 2,
+              "rss": 2000,
+              "cs": 1180,
+              "rhos": 1800,
+              "lambdas": 1.55,
+              "Tsoil": 25,
+              "SMC": 25,
+              "Satwater": 0.45
+            }
+          }
+        ],
+        "meteo": {
+          "path": "meteo.txt",
+          "start": 0,
+          "end": 2,
+          "z": 4,
+          "Tsold": 294.15,
+          "SatWater": 0.45,
+          "dTime": 1800,
+          "Ca": 380,
+          "latitude": 40,
+          "longitude": 116,
+          "year": 2019,
+          "timezone": 8
+        },
+        "atmosphere": {
+          "enabled": false,
+          "model": "midlatitude-summer",
+          "waterVapor": 2,
+          "aerosol": "rural",
+          "visibility": 23,
+          "lutFile": "assets/atmosphere/simple_modtran_lut.csv"
+        }
+      },
+      "schemaVersion": 6
+    }
+  },
+  "mode": "voxeleb",
+  "schemaVersion": 1,
+  "format": "stream-engine-project"
+}

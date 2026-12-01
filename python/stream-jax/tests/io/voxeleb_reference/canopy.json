@@ -1,0 +1,64 @@
+{
+  "canopy": {
+    "name": "canopy_default",
+    "label": "混沌介质（多孔透射）",
+    "structureType": "canopy",
+    "lai": 3,
+    "density": 1,
+    "hc": 2,
+    "G": 0.5,
+    "LIDFa": 0,
+    "LIDFb": 0,
+    "hspot": 0,
+    "leafwidth": 0.1,
+    "extinction": 0,
+    "scatteringAlbedo": 0,
+    "asymmetry": 0,
+    "emissionScale": 0,
+    "fixedTemperature": 0
+  },
+  "object": {
+    "thermalName": "vegetation_temperature",
+    "spectralName": "foliage",
+    "leafDensitySource": "geometry",
+    "materialName": "leaf_c3",
+    "fileName": "canopy.obj",
+    "name": "canopy",
+    "canopyName": "canopy_default",
+    "type": "Vegetation"
+  },
+  "spectrum": {
+    "name": "foliage",
+    "transmittance": "0.06",
+    "tauTir": 0.01,
+    "refTir": 0.03,
+    "model": "custom",
+    "reflectance": "0.11"
+  },
+  "thermal": {
+    "name": "vegetation_temperature",
+    "label": "植被温度",
+    "sunlitTemperature": 300,
+    "shadedTemperature": 296
+  },
+  "material": {
+    "name": "leaf_c3",
+    "label": "C3 植被",
+    "type": "Vegetation",
+    "params": {
+      "Vcmax": 80,
+      "m": 9,
+      "BallBerry": 0.01,
+      "Type": 3,
+      "kV": 0.6396,
+      "Rdparam": 0.015,
+      "Tparam": "0.2,0.3,288,313,328",
+      "Tyear": 25,
+      "beta": 0.507,
+      "kNPQs": 0,
+      "qLs": 1,
+      "stressfactor": 1,
+      "Tcor": 0
+    }
+  }
+}

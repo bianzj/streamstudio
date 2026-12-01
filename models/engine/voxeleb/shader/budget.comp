@@ -1,0 +1,560 @@
+// ==========================================================================
+// 文件：budget.comp
+// 功能：VoxelEB 体元表面能量平衡的温度更新核。对每个体元的受阳/阴两个节点，
+//       由净辐射与上一轮的 H、LE、G 通量构造残差，再用阻尼牛顿步更新叶/地表温度。
+// 主要步骤：
+//   1. 读取体元、网格类别；空体元与参与介质冠层（固定温度）提前返回
+//   2. 组装入射辐射、发射率与出射长波，得受阳/阴净辐射 Rn
+//   3. 估算土壤储热 G（简单比例法时直接 G = GST·Rn）
+//   4. 计算显热、潜热、辐射、储热对温度的斜率，按类别（植被/水体/土壤建筑）做牛顿更新
+//   5. 统计未收敛个数 ebState.count，累计稳定度所需的显热、水温偏差
+//   6. 限幅并写回 voxelTempes
+// 数据流：输入 voxelNetRads/voxelHeatFlux/voxelRaas/voxelRsss/voxelTempes/土壤水体参数；
+//         输出 voxelTempes、voxelHeatFlux.G*（method 0）、ebState 计数器。
+// 与其他文件：通量本身由 evapo.comp 计算（H、LE、G），本文件只用其斜率更新温度；
+//         fluid_coupling.glsl 提供局部气温/湿度/土壤水分等；阻抗来自 biochemical_m12.comp。
+// 约定：温度 K（Ta 为 °C）；辐射/通量 W m-2；斜率 W m-2 K-1；
+//         体元温度采用 ±TMIN/TMAX_THRESHOLD 限幅；植被按叶片两面计算。
+// ==========================================================================
+
+#version 460
+#extension GL_ARB_separate_shader_objects : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_ray_query : enable
+#extension GL_ARB_shader_clock : enable                 // Using clockARB
+#extension GL_EXT_shader_image_load_formatted : enable  // The folowing extension allow to pass images as function parameters
+
+#extension GL_NV_shader_sm_builtins : require     // Debug - gl_WarpIDNV, gl_SMIDNV
+#extension GL_ARB_gpu_shader_int64 : enable       // Debug - heatmap value
+#extension GL_EXT_shader_realtime_clock : enable  // Debug - heatmap timing
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_debug_printf : enable
+#extension GL_KHR_memory_scope_semantics:require
+#extension GL_EXT_shader_atomic_float: require 
+
+
+#define VOXEL_LST_BIND_ININDEX
+#define VOXELLST 
+
+#include "../bindingLayout.h"
+#include "../parameters.h"
+#include "../global.glsl"
+#include "../functions.glsl"
+#include "../nanovdb_info.glsl"
+#include "fluid_coupling.glsl"
+
+// 光谱材质表中的下标约定：每种材质占 NUM_BAND(2002) 个条目，NUM_VNIR(2001) 为热红外之前
+// 最后一个条目的偏移，这里借它读取热红外波段的 reflectance/transmittance 以求发射率（待核对）。
+#define NUM_VNIR 2001 
+#define NUM_BAND 2002
+
+layout(local_size_x = GROUP_SIZEX) in;
+
+bool finiteValue(float value)
+{
+    return !isnan(value) && !isinf(value);
+}
+
+bool validSurfaceTemperature(float value)
+{
+    return value >= TMIN_THRESHOLD && value <= TMAX_THRESHOLD;
+}
+
+// 模块：VoxelEB 体元能量平衡的一次牛顿式温度更新（每个体元一个线程）。
+// 输入：voxelNetRads（入射短波/长波）、voxelHeatFlux（上一轮 H/LE/G）、voxelRaas（空气动力阻抗）、
+//       voxelRsss（表面阻抗）、voxelTempes（上一轮温度，K）；
+// 输出：更新 voxelTempes 的 sunlit/shaded 温度及相关通量（见后半段）。
+// 说明：受阳(sunlit)与阴(shaded)两个节点分别平衡；由 setting.energyIteration 控制迭代阻尼。
+void main()
+{
+    //------------------------------------------------------------
+    // Initialization for the position and SSBO index
+    //------------------------------------------------------------
+    uint bufferId = uint(gl_GlobalInvocationID.x);
+    if(bufferId >= uint(setting.voxelCount)) return;
+    if(voxelLinks[bufferId].isValid == 0) return;
+    //voxelRes: voxel number in 3 dimentions
+    ivec3 voxelRes = ivec3(setting.voxelSize);
+    uint instanceId = voxelLinks[bufferId].instanceId;
+
+    int faceId = voxelLinks[bufferId].faceId;
+    //if(primId0 - faceid0*10 == 0) return; 
+
+    //-------------------------
+    // various parameters index
+    //-------------------------
+    // VoxelInstanceLink instanceLink = instanceLinks[instanceId];
+    InstanceLink instanceLink = instanceLinks[instanceId];
+    MeshLink meshLink = meshLinks[instanceLink.meshId];
+    uint spectralId,canopyId,bioId,typeId;
+    spectralId = meshLink.spectralId;
+    canopyId = meshLink.canopyId;
+    bioId = meshLink.bioId;
+    typeId = meshLink.type;
+    // 步骤 2：取体元类别；空体元直接退出。
+    if(typeId != TYPE_VEGETATION && typeId != TYPE_SOIL &&
+       typeId != TYPE_BUILDING && typeId != TYPE_WATER) return;
+    Canopy mediumCanopy = canopies[canopyId];
+    // 参与介质冠层不做体元能量平衡：温度固定为 fixedTemperature（>0 时，K）否则取气温，
+    // 显热/潜热/储热通量置 0，直接返回。
+    if(typeId == TYPE_VEGETATION && isParticipatingMedium(mediumCanopy)) {
+        float fixedTemperature = mediumCanopy.fixedTemperature > 0.0
+            ? mediumCanopy.fixedTemperature : ubom.meteo.Ta + 273.15;
+        voxelTempes[bufferId].sunlit = fixedTemperature;
+        voxelTempes[bufferId].shaded = fixedTemperature;
+        voxelHeatFlux[bufferId].Hsunlit = 0.0;
+        voxelHeatFlux[bufferId].Hshaded = 0.0;
+        voxelHeatFlux[bufferId].LEsunlit = 0.0;
+        voxelHeatFlux[bufferId].LEshaded = 0.0;
+        voxelHeatFlux[bufferId].Gsunlit = 0.0;
+        voxelHeatFlux[bufferId].Gshaded = 0.0;
+        return;
+    }
+    //-------------------------
+    // various parameters associated with radiation 
+    //-------------------------
+    // in: incident direct+diffuse VNIR+TIR radiance
+    // 步骤 3：入射辐射。阴节点只接收散射短波(V)与散射长波(T)；阳节点再加直射部分。
+    float inShadedRad = voxelNetRads[bufferId].diffuseVrad + voxelNetRads[bufferId].diffuseTrad;
+    float inSunlitRad = inShadedRad + voxelNetRads[bufferId].directTrad + voxelNetRads[bufferId].directVrad;
+    float TsunlitOld,TshadedOld;
+    TsunlitOld = voxelTempes[bufferId].sunlit;
+    TshadedOld = voxelTempes[bufferId].shaded;
+    bool validSunlit = validSurfaceTemperature(TsunlitOld);
+    bool validShaded = validSurfaceTemperature(TshadedOld);
+    // Ta 为体元局部气温（°C）。船体吃水线以下的建筑体元改用水温作为交换温度，
+    // 且不叠加自由对流（exchangeType 置 TYPE_NULL），与 evapo.comp 保持一致。
+    float Ta = localAirTemperatureC(bufferId);
+    // City surfaces (aeresist.comp urbanSurface): 1 road, 2 wall, 3 roof, 4 street-tree leaves and
+    // ground under street trees, whose sensible-heat reference is the canyon air (as in evapo.comp).
+    const int urbanSurface = voxelRaas[bufferId].urbanSurface;
+    // Ship hull below its waterline: water-side exchange against the scene
+    // water temperature, no free-convection add-on (see evapo.comp).
+    const bool shipWet = typeId == TYPE_BUILDING && shipSubmerged(bufferId, bioId);
+    const float TaH = shipWet ? shipWaterTemperatureC(Ta)
+        : (urbanSurface == 4 ? fluidParameters.urbanExchange.w - 273.15 : Ta);
+    const uint exchangeType = shipWet ? uint(TYPE_NULL) : typeId;
+    // 步骤 4：上一轮温度若为 NaN/Inf 或超出 [TMIN, TMAX] 阈值（如首轮未初始化），
+    // 回退到气温 +2 K（阳）/ +1 K（阴）作为起点，防止异常值传入迭代。
+    float referenceK = finiteValue(Ta) ? Ta + 273.15 : 273.15;
+    if (!validSunlit)
+        TsunlitOld = clamp(referenceK + 2.0, float(TMIN_THRESHOLD), float(TMAX_THRESHOLD));
+    if (!validShaded)
+        TshadedOld = clamp(referenceK + 1.0, float(TMIN_THRESHOLD), float(TMAX_THRESHOLD));
+    if (setting.energyIteration == 0 && setting.energyFinalize == 0) {
+        voxelTempes[bufferId].priorSunlit = TsunlitOld;
+        voxelTempes[bufferId].priorShaded = TshadedOld;
+    }
+    // in: thermal emittance radiance 
+    // 步骤 5：发射率 emis = 1 - 反射率 - 透射率（Kirchhoff 近似），限制在 [0,1]。
+    uint spectralBase = spectralId * NUM_BAND;
+    float refl = spectralMaterials[spectralBase + NUM_VNIR].reflectance;
+    float trans = spectralMaterials[spectralBase + NUM_VNIR].transmittance;
+    float emis = clamp(1.0 - refl - trans, 0.0, 1.0);
+    float outShadedRad;
+    float outSunlitRad;
+    // float outShadedRad = Stefen_Boltzmann(TshadedOld,emis);
+    // float outSunlitRad = Stefen_Boltzmann(TsunlitOld,emis);
+    //---------------------------------------------
+    // Calculate net radiation for sunlit/shaded veg/soil
+    //---------------------------------------------
+    // 步骤 6：净辐射 = 入射 - 出射长波。植被叶片两面都发射长波，故出射乘 2；
+    // 散射分量按整球吸收，直射只落在向阳面。土壤/建筑/水体为单面。
+    float netSunlitRad,netShadedRad;
+    if(typeId == TYPE_VEGETATION)
+    { 
+        // float lai = canopies[canopyId].lai;
+        // float p = calReCor(lai);
+        // float w = refl + trans;
+        // float s = (w - p* w) / (1 - p* w);
+        // float a = (1-w) / (1 - p *w); 
+        // emis = a;
+        // A foliage element exchanges longwave radiation through both leaf
+        // faces.  Voxel temperatures represent the whole leaf element, so
+        // retain both emitting surfaces in its energy balance.
+        outShadedRad = 2.0 * Stefen_Boltzmann(TshadedOld,emis);
+        outSunlitRad = 2.0 * Stefen_Boltzmann(TsunlitOld,emis);
+        // Diffuse shortwave and longwave are full-sphere totals absorbed by
+        // both leaf faces; direct solar reaches only the illuminated face.
+        netSunlitRad = inShadedRad +
+            voxelNetRads[bufferId].directTrad +
+            voxelNetRads[bufferId].directVrad - outSunlitRad;
+        netShadedRad = inShadedRad - outShadedRad;
+    }else if(typeId == TYPE_SOIL || typeId == TYPE_BUILDING || typeId == TYPE_WATER)
+    {
+        outShadedRad = Stefen_Boltzmann(TshadedOld,emis);
+        outSunlitRad = Stefen_Boltzmann(TsunlitOld,emis);
+        netSunlitRad = inSunlitRad - outSunlitRad;
+        netShadedRad = inShadedRad - outShadedRad;
+    }// IF TYPE
+
+    // soil heat storage 
+    // 步骤 7：土壤热储。船体钢板（shipPlate）的 G 由 evapo.comp 的隐式板模型给出；
+    // 其余土壤/建筑在 method==0（简单比例法）时取 G = GST·Rn 并写回，其他方法保留已有 G。
+    float Gsunlit = voxelHeatFlux[bufferId].Gsunlit;
+    float Gshaded = voxelHeatFlux[bufferId].Gshaded;
+    // Ship hull steel plate: G comes from evapo.comp (implicit plate); the
+    // internal heat source heats the plate there, or the surface balance
+    // below when the hull stays a semi-infinite solid.
+    const bool shipPlate = typeId == TYPE_BUILDING && shipPlateOn(bioId);
+    const float shipInternalSource = (typeId == TYPE_BUILDING && !shipPlate)
+        ? soilSets[bioId].internalHeatFlux : 0.0;
+    if((typeId == TYPE_SOIL || typeId == TYPE_BUILDING) &&
+       !shipPlate && soilSets[bioId].method == 0)
+    {
+        Gsunlit = netSunlitRad * GST;
+        Gshaded = netShadedRad * GST;
+        voxelHeatFlux[bufferId].Gsunlit = Gsunlit;
+        voxelHeatFlux[bufferId].Gshaded = Gshaded;
+    }
+
+    //-------------------------------------------------------
+    //  Update surface temperature : old
+    //-------------------------------------------------------
+    // float Tsunlit,Tshaded;
+    // float Ta = ubom.meteo.Ta;
+    // float innovation1 = 0,innovation2 = 0;
+    // float wc = 0.1;  // update coefficient 
+    // // wc = 0.2;
+    // float raa = voxelRaas[bufferId].raa ;
+    // float diffHeatfluxSunlit =  voxelHeatFlux[bufferId].LEsunlit + Gsunlit;
+    // float diffHeatfluxShaded =  voxelHeatFlux[bufferId].LEshaded + Gshaded;
+    // innovation1 = raa/ (RHOA * CP) * (netSunlitRad - diffHeatfluxSunlit);
+    // Tsunlit = ubom.meteo.Ta +273.15+  wc* innovation1 +(1-wc) * (TsunlitOld-273.15 - ubom.meteo.Ta);
+    // innovation2 = raa / (RHOA * CP) * (netShadedRad - diffHeatfluxShaded);
+    // Tshaded = ubom.meteo.Ta +273.15+ wc * innovation2 +(1-wc) * (TshadedOld-273.15 - ubom.meteo.Ta);
+    // int count = 0;
+    // if (abs(innovation1) > RAD_THRESHOLD) count = count + 1;
+    // if( abs(innovation2) > RAD_THRESHOLD) count = count + 1;
+
+    //-------------------------------------------------------
+    //  Update surface temperature : new
+    //-------------------------------------------------------
+    // 步骤 8：新方案的表面温度更新（上方被注释的是旧的简单松弛法）。
+    float Tsunlit,Tshaded;
+    float e_to_q = MH20 / MAIR / ubom.meteo.p;
+    float TsunlitC = TsunlitOld - 273.15;
+    float TshadedC = TshadedOld - 273.15;
+    float ei_sunlit = es_fun(TsunlitC);
+    float s_sunlit = s_fun(ei_sunlit, TsunlitC);
+    float ei_shaded = es_fun(TshadedC);
+    float s_shaded = s_fun(ei_shaded, TshadedC);
+    float innovation1 = 0,innovation2 = 0;
+    // 空气动力阻抗下限 1 s m-1，防止除零；地面温度高于气温时再并联自由对流（groundExchangeRaa）。
+    float raa = max(voxelRaas[bufferId].raa, 1.0);
+    // Same per-state effective resistance as evapo.comp (free convection on
+    // ground surfaces warmer than the air; vegetation unchanged).
+    float raaSunlit = groundExchangeRaa(raa, TsunlitOld, TaH, exchangeType);
+    float raaShaded = groundExchangeRaa(raa, TshadedOld, TaH, exchangeType);
+    // A road exchanges with the canyon through the wall/road coefficient (evapo.comp): the same
+    // resistance rho cp / h serves sensible and latent heat.
+    if (urbanSurface == 1) {
+        raaSunlit = (RHOA * CP) / fluidParameters.urbanExchange.y;
+        raaShaded = raaSunlit;
+    }
+    float rss_sunlit = voxelRsss[bufferId].sunlit;
+    float rss_shaded = voxelRsss[bufferId].shaded;
+    if(typeId == TYPE_VEGETATION)
+    {
+        // Per-face resistance, consistent with evapo.comp.
+        rss_sunlit *= 2.0;
+        rss_shaded *= 2.0;
+    }
+    float diffSunlitRad, diffShadedRad;
+    // float diffSunlitRad = netSunlitRad - (voxelHeatFlux[bufferId].LEsunlit + Gsunlit + voxelHeatFlux[bufferId].Hsunlit);
+    // float diffShadedRad = netShadedRad - (voxelHeatFlux[bufferId].LEshaded + Gshaded + voxelHeatFlux[bufferId].Hshaded);
+    // 水的汽化潜热 λ(T) = (2.501 - 0.002361·T)·1e6 J kg-1（T 为 °C）。
+    float lambdas_sunlit = (2.501 - 0.002361 * TsunlitC) * 1E6;
+    float lambdas_shaded = (2.501 - 0.002361 * TshadedC) * 1E6;
+    // Damping of the Newton step. The ground/building/water denominators
+    // carry the full local linearisation (radiation, sensible, latent and
+    // storage slopes), so a nearly undamped step converges; the fixed 0.2
+    // used before needed 30-50 sweeps per node, each with a full 64-ray
+    // longwave trace. Foliage keeps stronger damping because its stomatal
+    // resistance (biochemical pass) responds to the leaf temperature. The
+    // damping tightens with the iteration count so the few states that
+    // limit-cycle under a large step (neighbour longwave / flow coupling)
+    // still settle within the 50-iteration budget.
+    // 牛顿步阻尼 wc：非植被的分母已含完整局部线性化，起始可接近无阻尼；植被的气孔阻抗
+    // 随叶温变化，阻尼更强；迭代次数越多阻尼越小，以抑制极限环（见上方原注释）。
+    int iteration = setting.energyIteration;
+    float wc = typeId == TYPE_VEGETATION
+        ? (iteration < 8 ? 0.5 : (iteration < 20 ? 0.3 : 0.2))
+        : (iteration < 8 ? 0.9 : (iteration < 20 ? 0.5 : 0.25));
+    float sensibleDerivative = (RHOA * CP) / raa;
+    float sensibleDerivativeSunlit = (RHOA * CP) / raaSunlit;
+    float sensibleDerivativeShaded = (RHOA * CP) / raaShaded;
+    if (groundFreeConvectionApplies(exchangeType)) {
+#ifdef VOXELEB_MOST
+        sensibleDerivativeSunlit += RHOA * CP *
+            groundFreeExchangeExtraSlope(raa, TsunlitOld, TaH);
+        sensibleDerivativeShaded += RHOA * CP *
+            groundFreeExchangeExtraSlope(raa, TshadedOld, TaH);
+#else
+        sensibleDerivativeSunlit += RHOA * CP *
+            groundFreeConductanceExtraSlope(TsunlitOld - 273.15 - TaH);
+        sensibleDerivativeShaded += RHOA * CP *
+            groundFreeConductanceExtraSlope(TshadedOld - 273.15 - TaH);
+#endif
+    }
+    // 步骤 9：各通量对表面温度的斜率（W m-2 K-1），用于牛顿分母：
+    // 显热 ρ·cp/ra（地面在 groundFreeConvectionApplies 时再加自由对流增量）；
+    // 潜热 ρ·λ·e_to_q·s/(ra+rss)，s 为饱和水汽压对温度的斜率，e_to_q 把 hPa 换成比湿。
+    if (urbanSurface > 0 && urbanSurface < 4) {
+        sensibleDerivativeSunlit = urbanSurface == 3 ? fluidParameters.urbanExchange.z
+            : fluidParameters.urbanExchange.y;
+        sensibleDerivativeShaded = sensibleDerivativeSunlit;
+    }
+    float latentDerivativeSunlit = RHOA * lambdas_sunlit * e_to_q *
+        max(s_sunlit, 0.0) / max(raaSunlit + max(rss_sunlit, 0.0), 1.0);
+    float latentDerivativeShaded = RHOA * lambdas_shaded * e_to_q *
+        max(s_shaded, 0.0) / max(raaShaded + max(rss_shaded, 0.0), 1.0);
+    // 建筑和干土（体积含水量 < 0.03）不蒸发，潜热斜率置 0；水体潜热按 evaporationCoefficient ∈ [0,1] 折减。
+    if(typeId == TYPE_BUILDING ||
+       (typeId == TYPE_SOIL &&
+        localSoilMoisture(bufferId, bioId) < 0.03))
+    {
+        latentDerivativeSunlit = 0.0;
+        latentDerivativeShaded = 0.0;
+    }
+    if(typeId == TYPE_WATER)
+    {
+        float evaporationCoefficient = clamp(
+            waterSets[bioId].evaporationCoefficient, 0.0, 1.0);
+        latentDerivativeSunlit *= evaporationCoefficient;
+        latentDerivativeShaded *= evaporationCoefficient;
+    }
+    // 步骤 10：土壤/建筑的储热斜率与辐射项缩放，按 soilSets.method 区分：
+    //   船体钢板：由隐式板模型给出表面斜率；method 0：G = GST·Rn，辐射项乘 (1-GST)；
+    //   method 1：半无限固体热惯量 2·I/√(π·dt)；其余：多层土壤热通量对表面温度的导数。
+    float storageDerivative = 0.0;
+    float radiativeScale = 1.0;
+    if(typeId == TYPE_SOIL || typeId == TYPE_BUILDING)
+    {
+        if(shipPlate)
+        {
+            float plateOld[TLASTNUM], plateE[TLASTNUM], plateH[TLASTNUM];
+            for(int kdepth = 0; kdepth < TLASTNUM; kdepth++) plateOld[kdepth] = 0.0;
+            shipPlateElimination(bioId, plateOld, ubom.meteo.dtime, plateE, plateH);
+            storageDerivative = shipPlateSurfaceSlope(bioId, plateH[0]);
+        }
+        else if(soilSets[bioId].method == 0)
+        {
+            radiativeScale = 1.0 - GST;
+        }
+        else if(soilSets[bioId].method == 1)
+        {
+            float inertia = thermal_inertial(
+                soilSets[bioId].cs, soilSets[bioId].rhos,
+                soilSets[bioId].lambdas);
+            storageDerivative = 2.0 * inertia /
+                sqrt(PI * max(ubom.meteo.dtime, 1.0));
+        }
+        else
+        {
+            float Mprofile[TLASTNUM];
+            for(int kdepth = 0; kdepth < TLASTNUM; ++kdepth)
+                Mprofile[kdepth] = soilMoistureFraction(
+                    localSoilMoisture(bufferId, bioId), soilSets[bioId].SatWater);
+            storageDerivative = soilHeatFluxSurfaceDerivative(
+                Mprofile, ubom.meteo.dtime, soilSets[bioId].cs,
+                soilSets[bioId].rhos, soilSets[bioId].lambdas,
+                soilSets[bioId].SatWater, soilSets[bioId].SMC);
+        }
+    }
+    // if(setting.theIteration>5) wc = 0.3;
+    // if(setting.theIteration>10) wc = 0.2;
+    // if(setting.theIteration>30) wc = 0.1;
+    // Tsunlit = TsunlitOld + diffSunlitRad * wc / ((RHOA*CP)/raa+
+    //     RHOA*lambdas_sunlit*e_to_q*s_sunlit/(raa+rss_sunlit)+4*SIGMASB*pow(TsunlitOld,3));
+    // Tshaded = TshadedOld + diffShadedRad * wc / ((RHOA*CP)/raa+
+    //     RHOA*lambdas_shaded*e_to_q*s_shaded/(raa+rss_shaded)+4*SIGMASB*pow(TshadedOld,3));
+    //    分母第二项太大了，导致温度修正量很小很小
+    // 暂时先用下列近似情况
+    // Tsunlit = TsunlitOld + diffSunlitRad * wc / ((RHOA*CP)/raa + (RHOA*CP)/raa + 4*SIGMASB*pow(TsunlitOld,3));
+    // Tshaded = TshadedOld + diffShadedRad * wc / ((RHOA*CP)/raa + (RHOA*CP)/raa + 4*SIGMASB*pow(TshadedOld,3));
+    // Tsunlit = TsunlitOld + diffSunlitRad * wc / ((RHOA*CP)/raa + 4*SIGMASB*pow(TsunlitOld,3));
+    // Tshaded = TshadedOld + diffShadedRad * wc / ((RHOA*CP)/raa + 4*SIGMASB*pow(TshadedOld,3));
+    // 步骤 11：按类别做阻尼牛顿更新 T_new = T_old + wc·残差/斜率和（斜率和下限 1 W m-2 K-1 防止除零）。
+    // 植被：残差 = Rn - 2(H+LE)（两面交换，无土壤储热）；水体：把受阳/阴按 voxelDirs.solar 混合成
+    // 单一水温，残差 Rn = H + LE + Qw 并加入混合层储热 ρcp·h/dt；土壤/建筑：残差 Rn - (H+LE+G)，
+    // 可加船舱内热源 shipInternalSource。
+    if(typeId == TYPE_VEGETATION)
+    { 
+        // Sensible and latent exchange also occur on both leaf faces.  Soil
+        // storage is not part of the leaf energy balance.
+        diffSunlitRad = netSunlitRad - 2.0 *
+            (voxelHeatFlux[bufferId].LEsunlit +
+             voxelHeatFlux[bufferId].Hsunlit);
+        diffShadedRad = netShadedRad - 2.0 *
+            (voxelHeatFlux[bufferId].LEshaded +
+             voxelHeatFlux[bufferId].Hshaded);
+        float denominatorSunlit = 8.0 * emis * SIGMASB *
+            pow(TsunlitOld, 3.0) + 2.0 * sensibleDerivative +
+            2.0 * latentDerivativeSunlit;
+        float denominatorShaded = 8.0 * emis * SIGMASB *
+            pow(TshadedOld, 3.0) + 2.0 * sensibleDerivative +
+            2.0 * latentDerivativeShaded;
+        // 2026-11-28：单步温度改变限幅 ±NEWTON_STEP_MAX（5 K），与 FacetEB、STREAM 统一。
+        Tsunlit = TsunlitOld + clamp(wc * diffSunlitRad / max(denominatorSunlit, 1.0), -NEWTON_STEP_MAX, NEWTON_STEP_MAX);
+        Tshaded = TshadedOld + clamp(wc * diffShadedRad / max(denominatorShaded, 1.0), -NEWTON_STEP_MAX, NEWTON_STEP_MAX);
+    }else if(typeId == TYPE_WATER)
+    {
+        float sunlitFraction = clamp(voxelDirs[bufferId].solar, 0.0, 1.0);
+        float TwaterOld = mix(TshadedOld, TsunlitOld, sunlitFraction);
+        float netWaterRad = mix(netShadedRad, netSunlitRad, sunlitFraction);
+        float Hwater = mix(voxelHeatFlux[bufferId].Hshaded,
+                           voxelHeatFlux[bufferId].Hsunlit, sunlitFraction);
+        float LEwater = mix(voxelHeatFlux[bufferId].LEshaded,
+                            voxelHeatFlux[bufferId].LEsunlit, sunlitFraction);
+        float Qwater = mix(Gshaded, Gsunlit, sunlitFraction);
+        // Open-water balance: Rn = H + LE + Qw.
+        float waterResidual = netWaterRad - Hwater - LEwater - Qwater;
+        float storageRate = max(
+            waterSets[bioId].heatCapacity * max(waterSets[bioId].mixingDepth, 0.01)
+            / max(ubom.meteo.dtime, 1.0), 1.0);
+        float latentDerivativeWater = mix(
+            latentDerivativeShaded, latentDerivativeSunlit, sunlitFraction);
+        float denominator = storageRate +
+                            mix(sensibleDerivativeShaded, sensibleDerivativeSunlit, sunlitFraction) +
+                            latentDerivativeWater +
+                            4.0 * emis * SIGMASB * pow(TwaterOld, 3.0);
+        float Twater = TwaterOld + clamp(wc * waterResidual / denominator, -NEWTON_STEP_MAX, NEWTON_STEP_MAX);
+        Tsunlit = Twater;
+        Tshaded = Twater;
+        diffSunlitRad = waterResidual;
+        diffShadedRad = waterResidual;
+    }else if(typeId == TYPE_SOIL || typeId == TYPE_BUILDING)
+    {
+        diffSunlitRad = netSunlitRad - (voxelHeatFlux[bufferId].LEsunlit + Gsunlit + voxelHeatFlux[bufferId].Hsunlit);
+        diffShadedRad = netShadedRad - (voxelHeatFlux[bufferId].LEshaded + Gshaded + voxelHeatFlux[bufferId].Hshaded);
+        if(shipInternalSource != 0.0)
+        {
+            diffSunlitRad += shipInternalSource;
+            diffShadedRad += shipInternalSource;
+        }
+        float denominatorSunlit = radiativeScale * 4.0 * emis * SIGMASB *
+            pow(TsunlitOld, 3.0) + sensibleDerivativeSunlit +
+            latentDerivativeSunlit + storageDerivative;
+        float denominatorShaded = radiativeScale * 4.0 * emis * SIGMASB *
+            pow(TshadedOld, 3.0) + sensibleDerivativeShaded +
+            latentDerivativeShaded + storageDerivative;
+        Tsunlit = TsunlitOld + clamp(wc * diffSunlitRad /
+            max(denominatorSunlit, 1.0), -NEWTON_STEP_MAX, NEWTON_STEP_MAX);
+        Tshaded = TshadedOld + clamp(wc * diffShadedRad /
+            max(denominatorShaded, 1.0), -NEWTON_STEP_MAX, NEWTON_STEP_MAX);
+    }// IF TYPE
+    // Non-finite residuals are never converged.
+    // 步骤 12：收敛统计。残差非有限或绝对值大于 RAD_THRESHOLD 的节点计入未收敛数 count（0~2），
+    // 之后累加到 ebState.count，由宿主端据此决定是否继续迭代。
+    int count = int(!finiteValue(diffSunlitRad) || abs(diffSunlitRad) > RAD_THRESHOLD) +
+                int(!finiteValue(diffShadedRad) || abs(diffShadedRad) > RAD_THRESHOLD);
+
+    // Scene sensible-heat flux for the Monin-Obukhov update (command.cpp):
+    // the exchange fluxes of this pass, expressed per cell footprint
+    // (scale^2) and summed in fixed point. Leaves: 2 faces x LAD x scale^3
+    // of leaf area; solid/water states: one scale^2 surface element.
+#ifdef VOXELEB_MOST
+    // 步骤 13：把本轮显热通量折算到格元足迹（scale²）后以定点数（0.1 W 精度，限幅 ±20000）累加到
+    // ebState.sensible，供 Monin–Obukhov 稳定度更新使用；植被显热乘 2×LAD×scale³ 的叶面积。
+    if (stabilityCorrectionEnabled() && setting.energyFinalize == 0)
+    {
+        float sunlitFraction = clamp(voxelDirs[bufferId].solar, 0.0, 1.0);
+        float sensible = mix(voxelHeatFlux[bufferId].Hshaded,
+                             voxelHeatFlux[bufferId].Hsunlit, sunlitFraction);
+        if (typeId == TYPE_VEGETATION)
+            sensible *= 2.0 * ResolveTurbidDensity(int(bufferId), canopyId,
+                voxelLinks[bufferId].voxelId, voxelRes) * setting.scale;
+        if (!(isnan(sensible) || isinf(sensible)))
+        {
+            int fixedSensible = int(round(10.0 * clamp(sensible, -20000.0, 20000.0)));
+            atomicAdd(ebState.sensible[bufferId & uint(EB_STATE_BINS - 1)], fixedSensible,
+                      gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        }
+    }
+#endif
+
+    // Classify each solved voxel once after the final residual evaluation.
+    if(setting.energyFinalize != 0)
+    {
+        const float solar = voxelDirs[bufferId].solar;
+        const bool validSolar = solar >= 0.0 && solar <= 1.0;
+        const bool retain = !validSunlit || !validShaded || !validSolar ||
+            !finiteValue(diffSunlitRad) || !finiteValue(diffShadedRad);
+        voxelTempes[bufferId].retainedPreviousState = uint(retain);
+        if (retain) {
+            voxelTempes[bufferId].sunlit = voxelTempes[bufferId].priorSunlit;
+            voxelTempes[bufferId].shaded = voxelTempes[bufferId].priorShaded;
+            if (!validSolar) voxelDirs[bufferId].solar = 0.0;
+            atomicAdd(ebState.retainedPreviousState, 1u, gl_ScopeDevice,
+                      gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        }
+        uint bin = bufferId & uint(EB_STATE_BINS - 1);
+        atomicAdd(ebState.activeVoxels[bin], 1u, gl_ScopeDevice,
+                  gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        if (count != 0 || retain)
+            atomicAdd(ebState.failedVoxels[bin], 1u, gl_ScopeDevice,
+                      gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        if (count != 0)
+            atomicAdd(ebState.count, count, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        return;
+    }
+
+
+
+    //-----------------------------------------
+    // adjust bad temperature 
+    //-----------------------------------------
+    // 步骤 14：坏值保护：新温度非有限则保留旧值，再限幅到 [TMIN_THRESHOLD, TMAX_THRESHOLD]。
+    if (isnan(Tsunlit) || isinf(Tsunlit)) Tsunlit = TsunlitOld;
+    if (isnan(Tshaded) || isinf(Tshaded)) Tshaded = TshadedOld;
+    Tsunlit = clamp(Tsunlit, float(TMIN_THRESHOLD), float(TMAX_THRESHOLD));
+    Tshaded = clamp(Tshaded, float(TMIN_THRESHOLD), float(TMAX_THRESHOLD));
+
+
+    //-------------------------------------------
+    // SAVE BACK
+    //------------------------------------------- 
+
+    
+    // 步骤 15：写回温度。水体体元还统计相对场景水温的偏差（0.01 K 定点、限幅 ±20 K）与个数，
+    // 用于船体吃水线以下水侧交换的场景水温更新。
+    voxelTempes[bufferId].sunlit = Tsunlit;
+    if (urbanSurface == 1 || urbanSurface == 2) {
+        uint bin = bufferId & uint(EB_STATE_BINS - 1);
+        float sunlit = clamp(voxelDirs[bufferId].solar, 0.0, 1.0);
+        float surfaceTemperature = mix(Tshaded, Tsunlit, sunlit);
+        float offset = surfaceTemperature - (ubom.meteo.Ta + 273.15);
+        if (urbanSurface == 1)
+            atomicAdd(ebState.urbanRoad[bin], 1, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        else
+            atomicAdd(ebState.urbanWall[bin], 1, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ebState.urbanTemperature[bin], int(round(100.0 * offset)), gl_ScopeDevice,
+                  gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        // Sensible heat of the road and wall surfaces into the canyon (0.1 W m-2 per voxel face): the
+        // host forms the canyon heat flux Q0 for the convective velocity w* (SURFEX eq. 3.23).
+        float canyonHeat = fluidParameters.urbanExchange.y * (surfaceTemperature - fluidParameters.urbanExchange.w);
+        if (!(isnan(canyonHeat) || isinf(canyonHeat)))
+            atomicAdd(ebState.urbanHeat[bin], int(round(10.0 * clamp(canyonHeat, -2000.0, 2000.0))),
+                      gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    }
+    voxelTempes[bufferId].shaded = Tshaded;
+    if(typeId == TYPE_WATER && fluidParameters.localExchange.w > 1.0)
+    {
+        // Scene water temperature for the ship waterline contact: fixed-point
+        // deviation (0.01 K) from the value the pass used.
+        float deviation = 0.5 * (Tsunlit + Tshaded) - fluidParameters.localExchange.w;
+        atomicAdd(ebState.waterCount, 1, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+        atomicAdd(ebState.waterTemperature, int(round(100.0 * clamp(deviation, -20.0, 20.0))),
+                  gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+    }
+    if (count != 0)
+        atomicAdd(ebState.count, count, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
+
+
+}

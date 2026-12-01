@@ -1,0 +1,49 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+struct ThermalInput {
+    vec4 weights;
+    vec4 temperaturesK;
+    vec4 observation;  // emissivity normaliser, reflectivity, sky K, valid flag
+};
+
+layout(std430, binding = 0) readonly buffer Samples { ThermalInput samples[]; };
+layout(std430, binding = 1) writeonly buffer Results { vec2 results[]; };
+// Per-band Planck coefficients computed from the native CPU constants.
+layout(push_constant) uniform Dispatch { uint count; float planckScale; float planckExponent; } params;
+
+float planck(float temperature, float scale, float exponent)
+{
+    return temperature > 0.0 ? scale / (exp(exponent / temperature) - 1.0) : 0.0;
+}
+
+float inversePlanck(float radiance, float scale, float exponent)
+{
+    return exponent / log(1.0 + scale / radiance);
+}
+
+void main()
+{
+    uint pixel = gl_GlobalInvocationID.x;
+    if (pixel >= params.count) return;
+    const float missing = uintBitsToFloat(0x7fc00000u);
+    const ThermalInput sampleValue = samples[pixel];
+    if (sampleValue.observation.w == 0.0) {
+        results[pixel] = vec2(missing);
+        return;
+    }
+    const float scale = params.planckScale;
+    const float exponent = params.planckExponent;
+    float emitted = 0.0;
+    for (uint i = 0u; i < 4u; ++i)
+        if (sampleValue.weights[i] > 0.0)
+            emitted += sampleValue.weights[i] * planck(sampleValue.temperaturesK[i], scale, exponent);
+    if (!(emitted > 0.0)) {
+        results[pixel] = vec2(missing);
+        return;
+    }
+    const float reflected = sampleValue.observation.y * planck(sampleValue.observation.z, scale, exponent);
+    results[pixel] = vec2(inversePlanck(emitted + reflected, scale, exponent),
+                          inversePlanck(emitted / sampleValue.observation.x, scale, exponent));
+}

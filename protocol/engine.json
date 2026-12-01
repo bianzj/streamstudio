@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "comment": "Single source for engine exit codes and energy-convergence thresholds. After editing, run: node tools/generate-engine-protocol.mjs",
+  "exitCodes": {
+    "ok": 0,
+    "failed": 1,
+    "nonConverged": 2,
+    "resources": 3,
+    "initialization": 4,
+    "deviceQuery": 5,
+    "convergenceAborted": 6,
+    "usage": 64
+  },
+  "energyConvergence": {
+    "normalUnconvergedFraction": 0.01,
+    "defaultMaxUnconvergedFraction": 0.5,
+    "warningExitCode": 2,
+    "abortExitCode": 6
+  }
+}

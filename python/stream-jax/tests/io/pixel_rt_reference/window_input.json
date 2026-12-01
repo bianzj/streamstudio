@@ -1,0 +1,14 @@
+{
+  "class": [[12,12,12,4],[12,12.1,12,4],[12,12,12,12]],
+  "area": [[1.5,2,3,4],[2,2.5,3.5,3],[2.5,3,-999,1]],
+  "cloud": [[0,0,-999,0],[0,0,0,0],[0,0,0,1]],
+  "primary": [[335,302,305,320],[330,312,306,-999],[330,304,300,342]],
+  "secondary": [[340,300,304,316],[335,309,450,-999],[333,300,301,339]],
+  "inversion": {
+    "target":"lsct","window":3,"mask":{"file":"cloud.tif"},"prior":{"sd":5,"correlation":0.25},
+    "observations":[
+      {"name":"nadir","kind":"brightness","value":{"file":"primary.tif"},"wavelength":10.5,"sigma":0.6,"vza":{"value":8},"vaa":{"value":120}},
+      {"name":"side","kind":"lst","value":{"file":"secondary.tif"},"wavelength":11.1,"sigma":0.8,"vza":{"value":60},"vaa":{"value":435}}
+    ]
+  }
+}
