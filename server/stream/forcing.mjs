@@ -181,7 +181,7 @@ export function createForcingRules({ normalizeHostPath, windowsPath }) {
       if (!files.length && !registeredStations) throw new Error('站点形态的气象强迫需要站点 CSV 文件（或在元数据 station.stations 中登记 file）')
     } else if (!packPath) throw new Error('请选择气象数据包')
     const out = {}
-    // 引擎（models/stream/app/config.cpp）取 pack 的规则是：forcing.pack 非空就用它，否则才回退到 era5.pack。
+    // 引擎（models/engine/shared/imaging/config.cpp）取 pack 的规则是：forcing.pack 非空就用它，否则才回退到 era5.pack。
     // 所以两者同时存在时 forcing 优先，era5 块对引擎毫无作用，这里不再输出（避免重复且互相矛盾的两份路径，
     // 也不再校验被忽略的旧字段）；只有旧字段单独存在（或 forcing 里没写 pack）时才输出 era5 块让引擎回退使用。
     if (legacyPack && !forcingPack) out.era5 = { pack: windowsPath(packPath) }

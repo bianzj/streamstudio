@@ -33,8 +33,13 @@ import { appStorage } from './storage.js'
 import { getLocale, startLocalization, t } from './i18n.js'
 import { invalidateImageTextures, loadXmlScene, updateSceneDynamics } from './scene-loader.js'
 import { createVehicleBodyMaterial, VEHICLE_PAINT_COLORS, VEHICLE_SEAT_TYPES, VEHICLE_SPECTRA, splitVehicleObj, vehicleEngineDefaults, vehicleInteriorDefaults, vehicleMeshBinding, vehiclePaintSpectrumName } from './project-schema.js'
-import { autoRadiationMaxSteps, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, MAX_SENSOR_BANDS, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
+import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from './energy-convergence.js'
+import { autoRadiationMaxSteps, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
 import { createStreamWorkspace } from './stream/workspace.js'
+import { validateProject } from './project-schema.js'
+import { createModelSelection, familyOf, MODEL_FAMILIES, solverName, temperatureSource } from './model-families.js'
+import { applyHistreamShared, describeShared, readHistreamShared, reconcile } from './shared-sync.js'
+import { createRunHistory } from './run-history.js'
 import { createMenubar } from './menubar.js'
 import * as THREE from 'three'
 import { specularParametersFromValues, specularParameterFields, normalizeSpecular, meshSpecular, meshSpecularFields, meshSpecularFromRow, meshSpecularRunError } from './material-specular.js'
@@ -122,6 +127,7 @@ const state = {
   projectGeneration: 0,
   xmlManualEdit: false,
   runPending: false,
+  resetPending: false,
   lastSaveError: null,
   project: null,
   projectPath: '',
@@ -148,8 +154,12 @@ const state = {
   changeAnalysisRequest: 0,
   resultDisplay: {},
   resultPreviewRequest: 0,
-  resultOpenRequest: 0
+  resultOpenRequest: 0,
+  resultDirectoryOverride: '',
+  resultListRequest: 0
 }
+const modelSelection = createModelSelection(state.mode)
+let streamWorkspace = null
 
 // 作用：把工程中已有的命名预设 values 合并到内置预设 presets 上，同名项逐字段覆盖。
 // 输入：内置预设数组、工程预设数组（均含 name）；输出：合并后的新数组（内置顺序在前）。
@@ -443,7 +453,9 @@ function parseXml(content, mode = state.mode) {
       strength: Number(xmlValue(node, 'physicalTextureStrength', 0.2)),
       repeatSize: Number(xmlValue(node, 'physicalTextureRepeatSize', 2))
     },
-    params: { Cab: Number(xmlValue(node, 'Cab', 40)), Cw: Number(xmlValue(node, 'Cw', 0.01)), Cdm: Number(xmlValue(node, 'Cdm', 0.01)), Cs: Number(xmlValue(node, 'Cs', 0)), N: Number(xmlValue(node, 'N', 1.5)), SMC: Number(xmlValue(node, 'SMC', 25)), BSMBrightness: Number(xmlValue(node, 'BSMBrightness', 0.5)), BSMlat: Number(xmlValue(node, 'BSMlat', 25)), BSMlon: Number(xmlValue(node, 'BSMlon', 45)) }
+    params: node.getAttribute('type') === 'Liberty'
+      ? Object.fromEntries(LIBERTY_FIELDS.map(({ key, value }) => [key, Number(xmlValue(node, key, value))]))
+      : { Cab: Number(xmlValue(node, 'Cab', 40)), Cw: Number(xmlValue(node, 'Cw', 0.01)), Cdm: Number(xmlValue(node, 'Cdm', 0.01)), Cs: Number(xmlValue(node, 'Cs', 0)), N: Number(xmlValue(node, 'N', 1.5)), SMC: Number(xmlValue(node, 'SMC', 25)), BSMBrightness: Number(xmlValue(node, 'BSMBrightness', 0.5)), BSMlat: Number(xmlValue(node, 'BSMlat', 25)), BSMlon: Number(xmlValue(node, 'BSMlon', 45)) }
   }))
   // 热预设：给定向阳/背阴温度（缺省 305 / 295，单位推测为 K，待核对）。
   const thermals = [...doc.querySelectorAll('Attribute Thermal thermal')].map((node) => ({ name: node.getAttribute('name') || 'temperature', sunlitTemperature: Number(xmlValue(node, 'sunlitTemperature', 305)), shadedTemperature: Number(xmlValue(node, 'shadedTemperature', 295)) }))
@@ -538,7 +550,6 @@ function parseXml(content, mode = state.mode) {
     },
     control: {
       // 控制参数段：periodicTraversalCount 限幅 0..20；voxelCollisionOrders 限幅 2..5；
-      //   facetBackend / computeBackend 只认 cpu、auto，其余一律回到 gpu；
       //   soilTemperatureMethod 限幅 0..2，缺失时取首个 Soil 材质的 method。
       specularEnabled: xmlValue(doc, 'Control specularReflectionEnabled', '1') === '1',
       depth: Number(xmlValue(doc, 'Control rayTracingDepth', base.control.depth)),
@@ -549,8 +560,7 @@ function parseXml(content, mode = state.mode) {
       skyboxEnabled: xmlValue(doc, 'Control skyboxEnabled', '0') === '1',
       facetBackend: ['cpu', 'auto'].includes(xmlValue(doc, 'Control facetBackend', 'gpu').toLowerCase())
         ? xmlValue(doc, 'Control facetBackend', 'gpu').toLowerCase() : 'gpu',
-      computeBackend: ['cpu', 'auto'].includes(xmlValue(doc, 'Control computeBackend', 'gpu').toLowerCase())
-        ? xmlValue(doc, 'Control computeBackend', 'gpu').toLowerCase() : 'gpu',
+      computeBackend: normalizeComputeBackend(xmlValue(doc, 'Control computeBackend', 'gpu').toLowerCase()),
       cpuThreads: normalizeCpuThreads(xmlValue(doc, 'Control cpuThreads', String(DEFAULT_CPU_THREADS))),
       voxelCollisionOrders: Math.max(2, Math.min(5, Math.round(Number(
         xmlValue(doc, 'Control voxelCollisionOrders', base.control.voxelCollisionOrders)
@@ -560,6 +570,7 @@ function parseXml(content, mode = state.mode) {
       gpu: Number(xmlValue(doc, 'Control GPU', base.control.gpu)),
       couplingIterations: Number(xmlValue(doc, 'Control couplingIterations', base.control.couplingIterations)),
       temperatureTolerance: Number(xmlValue(doc, 'Control temperatureTolerance', base.control.temperatureTolerance)),
+      maxUnconvergedFraction: Number(xmlValue(doc, 'Control maxUnconvergedFraction', DEFAULT_MAX_UNCONVERGED_FRACTION)),
       temperatureRelaxation: Number(xmlValue(doc, 'Control temperatureRelaxation', base.control.temperatureRelaxation)),
       stabilityCorrection: xmlValue(doc, 'Control stabilityCorrection', '0') === '1',
       ...(doc.querySelector('Control urbanBuildingHeight, Control urbanStreetWidth') ? {
@@ -758,7 +769,7 @@ function setRunning(running) {
   state.running = running
   $('#runBtn').disabled = running
   $('#stopBtn').disabled = !running
-  $$('#modeGrid button').forEach((button) => { button.disabled = running })
+  renderModelSelection()
   $('#drawRegionBtn').disabled = running
   $('#drawBoxBtn').disabled = running
   $('#editObjectBtn').disabled = running
@@ -779,7 +790,7 @@ function setRunning(running) {
     const facet = state.mode === 'eFacetRT' || state.mode === 'eFacetEB'
     const exists = state.executableExists
     const path = state.executable
-    setEngineState(exists ? (facet ? 'HiStream Facet 待命' : 'HiStream 待命') : '未找到引擎', path, exists ? 'ready' : '')
+    setEngineState(exists ? (facet ? 'SE Facet 待命' : 'SE 待命') : '未找到引擎', path, exists ? 'ready' : '')
   }
 }
 
@@ -2537,7 +2548,7 @@ const panelTitles = { scene: '场景', light: '太阳与天空', sensor: '传感
 function inputUnit(id, value, unit, attrs = '') { return `<div class="input-with-unit"><input class="input" id="${id}" value="${escapeHtml(value)}" ${attrs}><span>${unit}</span></div>` }
 function field(label, content) { return `<div class="field"><label>${t(label)}</label>${content}</div>` }
 function switchRow(label, id, on, disabled = false) { return `<div class="switch-row"><span>${t(label)}</span><button type="button" class="switch ${on ? 'on' : ''}" id="${id}" role="switch" aria-checked="${on}" ${disabled ? 'disabled' : ''}></button></div>` }
-function builtinNotice() { return state.inputPath ? '' : '<div class="property-group"><div class="notice">尚未打开工程。请点击“打开工程”，选择已有工程的 project.json。</div></div>' }
+function builtinNotice() { return state.inputPath ? '' : '<div class="property-group"><div class="notice">请点击“打开工程”，选择工程 JSON。</div></div>' }
 
 // 作用：生成材质库中一张卡片的 HTML；values 为 [名称, 值] 列表，kind/index 写入 data 属性供点击编辑，
 // 并把标题与参数拼成小写搜索串写入 data-library-search（筛选框使用）。
@@ -2626,7 +2637,12 @@ function libraryHeading(title, count, kind) {
 // 输入：工程配置 c（spectra/thermals/canopies/materials）；点击卡片编辑，保存后写回 project.json。
 function materialLibraryHtml(c) {
   const previewLabels = Object.fromEntries(PREVIEW_TEXTURE_PRESETS)
-  const spectra = c.spectra.map((item, index) => libraryCard(item.label || item.name, `${item.name} · ${item.model}`, [['反射率', item.reflectance], ['透射率', item.transmittance], ['TIR反射', item.refTir], ...(item.physicalTexture?.enabled ? [['物理纹理', Number(item.physicalTexture.relativeStd) > 0 ? `CV ${item.physicalTexture.relativeStd}` : `强度 ${item.physicalTexture.strength}`]] : []), ...(Number(item.openness) > 0 ? [['开孔率', item.openness]] : []), ...(item.classTexture?.enabled ? [['分类纹理', `${item.classTexture.classes.filter((entry) => entry.spectralName).length} 类`]] : []), ...(item.opennessTexture?.enabled ? [['开孔纹理', `${item.opennessTexture.minOpenness}–${item.opennessTexture.maxOpenness}`]] : []), ['预览', item.previewTexture?.enabled ? (previewLabels[item.previewTexture.preset] || item.previewTexture.preset) : '关闭']], 'spectrum', index)).join('')
+  const spectra = c.spectra.map((item, index) => {
+    const solar = item.model === 'Liberty'
+      ? [['叶绿素', item.params?.chlorophyll ?? 200], ['含水量', item.params?.water ?? 100]]
+      : [['反射率', item.reflectance], ['透射率', item.transmittance]]
+    return libraryCard(item.label || item.name, `${item.name} · ${item.model}`, [...solar, ['TIR反射', item.refTir], ...(item.physicalTexture?.enabled ? [['物理纹理', Number(item.physicalTexture.relativeStd) > 0 ? `CV ${item.physicalTexture.relativeStd}` : `强度 ${item.physicalTexture.strength}`]] : []), ...(Number(item.openness) > 0 ? [['开孔率', item.openness]] : []), ...(item.classTexture?.enabled ? [['分类纹理', `${item.classTexture.classes.filter((entry) => entry.spectralName).length} 类`]] : []), ...(item.opennessTexture?.enabled ? [['开孔纹理', `${item.opennessTexture.minOpenness}–${item.opennessTexture.maxOpenness}`]] : []), ['预览', item.previewTexture?.enabled ? (previewLabels[item.previewTexture.preset] || item.previewTexture.preset) : '关闭']], 'spectrum', index)
+  }).join('')
   const thermals = c.thermals.map((item, index) => libraryCard(item.label || item.name, item.name, [['阳面', `${item.sunlitTemperature} K`], ['阴面', `${item.shadedTemperature} K`]], 'thermal', index)).join('')
   const canopies = c.canopies.map((item, index) => libraryCard(item.label || item.name, item.name, canopyValues(item), 'canopy', index)).join('')
   const types = { Vegetation: '植被生理生化', Soil: '土壤表面物化', Water: '水体物性', Ship: '船舶表面物化', Vehicle: '载具物化（座舱）' }
@@ -2637,10 +2653,16 @@ function materialLibraryHtml(c) {
 // 是否面元模式（FacetRT 或 FacetEB）；面元与体元使用不同的计算后端字段与 GPU 编号。
 function isFacetMode(mode = state.mode) { return mode === 'eFacetRT' || mode === 'eFacetEB' }
 
-// 作用：取当前模式对应的后端（面元用 facetBackend，体元用 computeBackend）；仅识别 cpu/auto，其余一律视为 gpu。
+// Facet 模式使用 facetBackend。Voxel 与 RayTracing 使用 computeBackend。
 function selectedBackend(control) {
-  const value = isFacetMode() ? control.facetBackend : control.computeBackend
-  return ['cpu', 'auto'].includes(value) ? value : 'gpu'
+  if (!isFacetMode()) return normalizeComputeBackend(control.computeBackend)
+  return ['cpu', 'auto'].includes(control.facetBackend) ? control.facetBackend : 'gpu'
+}
+
+const NATIVE_CPU_HINTS = {
+  eVoxelRT: '适用于平坦朗伯裸土、单幅平行观测和 1 次采样，使用传统辐射求解。',
+  eVoxelEB: '适用于平坦朗伯裸土和中性大气，使用单幅平行观测、1 次采样和传统辐射求解。',
+  eRaytracing: '适用于平坦朗伯背景与不透明朗伯网格，使用固定采样和传统辐射求解。'
 }
 
 // 作用：刷新左侧“计算设备”下拉框与 CPU 线程数/提示文字。
@@ -2666,19 +2688,19 @@ function renderComputeDevices() {
   for (const gpu of (report?.gpus || []).filter((item) => item[indexKey] < 0)) {
     options.push({ value: '', label: `${gpu.name}（${facet ? t('不满足面元 GPU 要求') : t('不支持硬件光线追踪')}）`, disabled: true })
   }
-  // CPU 与“自动”（GPU 不可用时回退 CPU）两个固定选项；体元 CPU 版经 Mesa lavapipe 软件 Vulkan，面元 CPU 版为原生多线程栅格。
+  if (NATIVE_CPU_HINTS[state.mode]) options.push({ value: 'native-cpu', label: `CPU · ${t('原生求解器')}` })
   options.push({ value: 'cpu', label: facet ? `CPU · ${t('原生多线程栅格')}` : `CPU · Mesa lavapipe${report && !report.cpu?.lavapipe ? `（${t('驱动未就绪')}）` : ''}` })
-  options.push({ value: 'auto', label: `${t('自动')} · GPU ${gpuIndex}，${t('不可用时回退 CPU')}` })
+  options.push({ value: 'auto', label: `${t('自动')} · GPU ${gpuIndex}，${t(facet ? '不可用时回退 CPU' : '不可用时回退至 Mesa lavapipe')}` })
   select.innerHTML = options.map((item) => `<option value="${item.value}"${item.disabled ? ' disabled' : ''}>${escapeHtml(item.label)}</option>`).join('')
   select.value = backend === 'gpu' ? `gpu:${gpuIndex}` : backend
   $('#cpuThreadsRow').hidden = backend === 'gpu'
-  // CPU 线程数不超过本机逻辑处理器数；体元 CPU（lavapipe）实际最多用 lavapipeThreadLimit（缺省 32）个线程，超出时在提示里说明。
+  // lavapipe 有独立于本机逻辑处理器数量的线程上限。
   const processors = report?.logicalProcessors
   const threads = processors ? Math.min(normalizeCpuThreads(control.cpuThreads), processors) : normalizeCpuThreads(control.cpuThreads)
   $('#cpuThreads').max = String(processors || 1024)
   $('#cpuThreads').value = String(threads)
   const lavapipeLimit = report?.lavapipeThreadLimit || 32
-  const used = facet ? threads : Math.min(threads, lavapipeLimit)
+  const used = facet || backend === 'native-cpu' ? threads : Math.min(threads, lavapipeLimit)
   let hint = ''
   if (state.devicesLoading) hint = t('正在检测计算设备…')
   else if (state.devicesError) hint = `${t('设备检测失败')}：${state.devicesError}`
@@ -2686,7 +2708,9 @@ function renderComputeDevices() {
     hint = `${t('多核并行')}：${used} ${t('线程')}（${t('范围')} 1–${processors || 1024}${processors ? `，${t('本机')} ${processors} ${t('逻辑处理器')}` : ''}）`
     if (used < threads) hint += `。${t('当前 lavapipe 驱动最多使用')} ${lavapipeLimit} ${t('线程')}`
   }
-  $('#computeDeviceHint').textContent = hint
+  $('#computeDeviceHint').textContent = backend === 'native-cpu'
+    ? [hint, t(NATIVE_CPU_HINTS[state.mode])].filter(Boolean).join(' ')
+    : hint
 }
 
 // 设备检测请求序号：只接受最近一次请求的结果，丢弃过期的异步返回。
@@ -2747,8 +2771,10 @@ function renderInspector() {
   let html = ''
   // 三维工程输入：影像模拟（STREAM）使用独立工作台与独立工程，不共享这些值。
   const sharedNotice = `<div class="notice">这些输入只属于当前三维工程；影像模拟（STREAM）使用自己的工程，不读取这里的值。</div>`
+  // 地理与时间：纬度、经度、时区（以及传感器的观测角）在三维场景与二维影像之间同步，年份与其余输入只属于三维工程。
+  const geoNotice = `<div class="notice">纬度、经度、时区与传感器的观测角会在切换到二维影像时同步过去（只同步改动过的项）；年份与其余输入只属于当前三维工程。</div>`
   if (state.panel === 'shared-geo') {
-    html = `<div class="property-group"><h3>站点位置</h3>${field('纬度', inputUnit('meteoLatitude', c.meteo.latitude, '°', 'type="number" min="-90" max="90" step="0.0001"'))}${field('经度', inputUnit('meteoLongitude', c.meteo.longitude, '°', 'type="number" min="-180" max="180" step="0.0001"'))}${field('时区', inputUnit('meteoTimezone', c.meteo.timezone, 'UTC±h', 'type="number" min="-12" max="14" step="0.25"'))}${field('年份', inputUnit('meteoYear', c.meteo.year, '年', 'type="number" min="-2000" max="6000" step="1"'))}<div class="notice">气象文件中的年积日按此年份和当地时区解释，用于计算太阳位置。</div></div>${sharedNotice}${builtinNotice()}`
+    html = `<div class="property-group"><h3>站点位置</h3>${field('纬度', inputUnit('meteoLatitude', c.meteo.latitude, '°', 'type="number" min="-90" max="90" step="0.0001"'))}${field('经度', inputUnit('meteoLongitude', c.meteo.longitude, '°', 'type="number" min="-180" max="180" step="0.0001"'))}${field('时区', inputUnit('meteoTimezone', c.meteo.timezone, 'UTC±h', 'type="number" min="-12" max="14" step="0.25"'))}${field('年份', inputUnit('meteoYear', c.meteo.year, '年', 'type="number" min="-2000" max="6000" step="1"'))}<div class="notice">气象文件中的年积日按此年份和当地时区解释，用于计算太阳位置。</div></div>${geoNotice}${builtinNotice()}`
   } else if (state.panel === 'shared-dem') {
     // 分支 shared-dem：DEM 地形开关/导入与“地形水热经验场（VoxelEB）”参数，
     // 参数存于 c.scene.terrainEnvironment；经验公式见面板内说明文字。
@@ -2782,7 +2808,7 @@ function renderInspector() {
     // 分支 light：太阳位置与辐照条件。EB 模式显示气象短波直散拆分；
     // RT 模式显示地表水平短波总辐照（仅影响热红外波段的太阳反射绝对量）。
     html = `<div class="property-group"><h3>太阳位置</h3>${field('太阳天顶角', inputUnit('sunZenith', c.light.zenith, '°', 'type="number" min="0" max="90"'))}${field('太阳方位角', inputUnit('sunAzimuth', c.light.azimuth, '°', 'type="number" min="0" max="360"'))}</div>
-      <div class="property-group"><h3>辐照条件</h3>${field('直射比例', `<div class="range-wrap"><input class="range" id="directLight" type="range" min="0" max="1" step="0.01" value="${c.light.direct}"><span class="range-value" id="directValue">${c.light.direct.toFixed(2)}</span></div>`)}${field('漫射比例', `<div class="range-wrap"><input class="range" id="diffuseLight" type="range" min="0" max="1" step="0.01" value="${c.light.diffuse}"><span class="range-value" id="diffuseValue">${c.light.diffuse.toFixed(2)}</span></div>`)}${field('天空温度', inputUnit('skyTemperature', c.light.skyTemperature, 'K', 'type="number"'))}<div class="notice">HiStream 自动令漫射比例 = 1 − 直射比例。</div>${['eVoxelEB', 'eFacetEB'].includes(state.mode) ? `${field('气象短波直散拆分', `<select class="select" id="diffuseFractionMode"><option value="erbs" ${c.light.diffuseFractionMode === 'erbs' ? 'selected' : ''}>逐节点（实测列或 Erbs 模型）</option><option value="fixed" ${c.light.diffuseFractionMode !== 'erbs' ? 'selected' : ''}>固定为上面的直射比例（旧工程兼容）</option></select>`)}<div class="notice">逐节点：气象文件第 8、9 列给出水平直射与散射短波（W/m²）时按其比例拆分 Rin；否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 求散射份额（晴天正午 kt≈0.75 时散射约 0.18）；夜间与太阳高度 < 1° 全部按漫射。固定：全时段用直射比例。运行日志每个节点打印所用直射份额（SHORTWAVE_SPLIT）。</div>` : ''}${['eRaytracing', 'eVoxelRT', 'eFacetRT'].includes(state.mode) ? `${field('地表水平短波总辐照', inputUnit('shortwaveIrradiance', c.light.shortwaveIrradiance ?? 0, 'W/m²', 'type="number" min="0" max="2000" step="10"'))}<div class="notice">只用于 2.5–6 µm 热红外波段的太阳反射绝对量（按上面的直射/漫射比例拆分）；0 = 默认（${state.mode === 'eFacetRT' ? '700·cosθs + 50 W/m²' : '晴空 Haurwitz 公式'}）。可见光–短波红外输出是归一化反射率，不受影响。</div>` : ''}</div>${builtinNotice()}`
+      <div class="property-group"><h3>辐照条件</h3>${field('直射比例', `<div class="range-wrap"><input class="range" id="directLight" type="range" min="0" max="1" step="0.01" value="${c.light.direct}"><span class="range-value" id="directValue">${c.light.direct.toFixed(2)}</span></div>`)}${field('漫射比例', `<div class="range-wrap"><input class="range" id="diffuseLight" type="range" min="0" max="1" step="0.01" value="${c.light.diffuse}"><span class="range-value" id="diffuseValue">${c.light.diffuse.toFixed(2)}</span></div>`)}${field('天空温度', inputUnit('skyTemperature', c.light.skyTemperature, 'K', 'type="number"'))}<div class="notice">漫射比例自动 = 1 − 直射比例。</div>${['eVoxelEB', 'eFacetEB'].includes(state.mode) ? `${field('气象短波直散拆分', `<select class="select" id="diffuseFractionMode"><option value="erbs" ${c.light.diffuseFractionMode === 'erbs' ? 'selected' : ''}>逐节点（实测列或 Erbs 模型）</option><option value="fixed" ${c.light.diffuseFractionMode !== 'erbs' ? 'selected' : ''}>固定为上面的直射比例（旧工程兼容）</option></select>`)}<div class="notice">逐节点：气象文件第 8、9 列给出水平直射与散射短波（W/m²）时按其比例拆分 Rin；否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 求散射份额（晴天正午 kt≈0.75 时散射约 0.18）；夜间与太阳高度 < 1° 全部按漫射。固定：全时段用直射比例。运行日志每个节点打印所用直射份额（SHORTWAVE_SPLIT）。</div>` : ''}${['eRaytracing', 'eVoxelRT', 'eFacetRT'].includes(state.mode) ? `${field('地表水平短波总辐照', inputUnit('shortwaveIrradiance', c.light.shortwaveIrradiance ?? 0, 'W/m²', 'type="number" min="0" max="2000" step="10"'))}<div class="notice">只用于 2.5–6 µm 热红外波段的太阳反射绝对量（按上面的直射/漫射比例拆分）；0 = 默认（${state.mode === 'eFacetRT' ? '700·cosθs + 50 W/m²' : '晴空 Haurwitz 公式'}）。可见光–短波红外输出是归一化反射率，不受影响。</div>` : ''}</div>${builtinNotice()}`
   } else if (state.panel === 'sensor') {
     // 分支 sensor：观测方向、采样方式、成像参数；中心投影时额外显示位置/视场角/航点巡航。
     // 步骤 1：预览巡航位置（最多 8 个；更多时只列前 5 个和最后 2 个，中间用省略号）。
@@ -2946,7 +2972,7 @@ function renderInspector() {
       : ''
     const backendNotice = `<div class="notice">${isFacetMode()
       ? 'GPU / CPU / 自动及 CPU 线程数在左侧“计算设备”中选择。面元 CPU 版为原生多线程软件栅格可见性、CSR 邻接图和 Jacobi 辐射度迭代；FacetEB 在该辐射解上继续多线程计算温度与能量通量，通常比 GPU 慢。'
-      : 'GPU / CPU / 自动及 CPU 线程数在左侧“计算设备”中选择。CPU 版通过 Mesa lavapipe 软件 Vulkan 驱动多线程执行与 GPU 相同的着色器和光线追踪算法，速度明显慢于 GPU，建议先用较少采样数试算。'}</div>`
+      : '左侧“计算设备”可选择 GPU、原生 CPU、Mesa lavapipe 或自动。Mesa lavapipe 通过软件 Vulkan 在 CPU 上运行与 GPU 相同的着色器。'}</div>`
     const couplingGeometry = state.mode === 'eFacetEB' ? '面元' : state.mode === 'eVoxelEB' ? '体元' : ''
     const spectralAcceleration = field('光谱加速宽度', inputUnit('spectralAccelerationWidth', c.control.spectralAccelerationWidth ?? 100, 'nm', 'type="number" min="1" max="1000" step="1"'))
     // RT–EB 耦合说明：VoxelEB 与 FacetEB 的迭代上限和收敛判据不同，具体数值以下面文字为准（待核对与引擎一致）。
@@ -2964,8 +2990,9 @@ function renderInspector() {
     const canyonControls = canyon ? `${field('平均建筑高度', inputUnit('urbanBuildingHeight', canyon.buildingHeight, 'm', 'type="number" min="0.01" step="any"'))}${field('代表街宽', inputUnit('urbanStreetWidth', canyon.streetWidth, 'm', 'type="number" min="0.01" step="any"'))}<div class="notice">气象风速参考高度须高于平均建筑高度。</div>` : ''
     const coupling = couplingGeometry ? `<div class="property-group"><h3>${couplingGeometry} RT–EB 耦合</h3>${spectralAcceleration}${facetCouplingControls}${switchRow('TEB 街谷显热', 'urbanCanyonSwitch', Boolean(canyon))}${canyonControls}<div class="notice">${couplingNotice}场景几何和${couplingGeometry}辐射结构只初始化一次。${state.mode === 'eFacetEB' ? '松弛系数默认 0.8；出现振荡（运行质量中迭代用满）时再调小。' : ''}</div></div>` : ''
     const temperatureMethods = energyBalanceOutput ? `<div class="property-group"><h3>温度模拟方法</h3>${field('土壤温度', `<select class="select" id="soilTemperatureMethod"><option value="0" ${c.control.soilTemperatureMethod === 0 ? 'selected' : ''}>0 · 瞬时能量平衡</option><option value="1" ${c.control.soilTemperatureMethod === 1 ? 'selected' : ''}>1 · 热惯性动态模型</option><option value="2" ${c.control.soilTemperatureMethod === 2 ? 'selected' : ''}>2 · 温度廓线传导模型（默认）</option></select>`)}${field('方法 1 热历史', `<select class="select" id="soilInertiaHistory"><option value="full" ${c.control.soilInertiaHistory === 'full' ? 'selected' : ''}>完整历史（8 节点 + 指数模态，新建默认）</option><option value="truncated" ${c.control.soilInertiaHistory !== 'full' ? 'selected' : ''}>仅最近 8 个节点（旧工程）</option></select>`)}${field('植被温度', `<select class="select" id="vegetationTemperatureMethod"><option value="0" ${c.control.vegetationTemperatureMethod === 0 ? 'selected' : ''}>经验法 · Ball–Berry</option><option value="1" ${c.control.vegetationTemperatureMethod === 1 ? 'selected' : ''}>机制法 · Farquhar</option></select>`)}<div class="notice">初始温度只作为求解初值；能量平衡各时刻均由所选方法动态更新。土壤方法会同步应用到全部土壤物化属性。</div></div>` : ''
+    const convergenceControl = energyBalanceOutput ? `${field('未收敛可疑阈值', inputUnit('maxUnconvergedPercent', c.control.maxUnconvergedFraction * 100, '%', 'type="number" min="1" max="100" step="any"'))}<div class="notice">每个时次按有效单元统计。低于 1% 按通过记录；超过 1% 带提示继续；超过该阈值的时次标注为结果可疑，仍然保留结果并继续运行。</div>` : ''
     // 拼装 simulation 面板：运行质量/时限 → 模拟产出 → 计算控制 → 温度方法 → RT–EB 耦合。
-    html = `<div class="property-group"><h3>运行质量与时限</h3>${qualityPresetControl(c)}${runTimeoutControl(c)}</div><div class="property-group"><h3>模拟产出</h3>${switchRow(imageOutputLabel, 'imageSwitch', c.sensor.image)}${processOutputSwitches}${processOutputNotice}${switchRow('输出温度', 'temperatureSwitch', c.sensor.temperature)}${switchRow('输出反照率', 'albedoSwitch', c.sensor.albedo)}</div><div class="property-group"><h3>计算控制</h3>${depthControl}${samplingControl}${periodicBoundaryControl}${heterogeneousVoxelControl}${radiationSolverControl}${collisionOrdersControl}${backendNotice}</div>${temperatureMethods}${coupling}${builtinNotice()}`
+    html = `<div class="property-group"><h3>运行质量与时限</h3>${qualityPresetControl(c)}${runTimeoutControl(c)}${convergenceControl}</div><div class="property-group"><h3>模拟产出</h3>${switchRow(imageOutputLabel, 'imageSwitch', c.sensor.image)}${processOutputSwitches}${processOutputNotice}${switchRow('输出温度', 'temperatureSwitch', c.sensor.temperature)}${switchRow('输出反照率', 'albedoSwitch', c.sensor.albedo)}</div><div class="property-group"><h3>计算控制</h3>${depthControl}${samplingControl}${periodicBoundaryControl}${heterogeneousVoxelControl}${radiationSolverControl}${collisionOrdersControl}${backendNotice}</div>${temperatureMethods}${coupling}${builtinNotice()}`
   }
   $('#inspectorContent').innerHTML = html
   bindInspector()
@@ -3188,6 +3215,8 @@ function bindInspector() {
   // RT–EB 耦合与温度方法：光谱加速宽度限幅 1–1000 nm；土壤方法同时写入所有 Soil 物化属性的 params.method。
   bindValue('spectralAccelerationWidth', (v) => c.control.spectralAccelerationWidth = Math.max(1, Math.min(1000, v)), (value) => Math.max(1, Math.min(1000, Number(value) || 100)))
   bindValue('temperatureTolerance', (v) => c.control.temperatureTolerance = v, (value) => Math.max(0.001, Math.min(100, Number(value) || 0.05)))
+  bindValue('maxUnconvergedPercent', (v) => c.control.maxUnconvergedFraction = v / 100,
+    (value) => Math.max(1, Math.min(100, Number(value) || DEFAULT_MAX_UNCONVERGED_FRACTION * 100)))
   bindValue('temperatureRelaxation', (v) => c.control.temperatureRelaxation = v, (value) => Math.max(0.05, Math.min(1, Number(value) || 0.8)))
   bindValue('stabilityCorrection', (v) => c.control.stabilityCorrection = v === 1)
   $('#urbanCanyonSwitch')?.addEventListener('click', () => {
@@ -3509,17 +3538,21 @@ function confirmDiscardChanges(action = '继续') {
 }
 
 function loadXml(result, confirm = true) {
+  if (state.running || state.runPending || state.resetPending || streamWorkspace?.status().running) {
+    toast('无法打开工程', '模拟运行中，不能更换工程', 'error')
+    return
+  }
   // Opening/reloading a project replaces the whole editor state.  Ask before
   // silently discarding unsaved changes (the dirty flag was previously only
   // used by the window title).
-  if (confirm && !confirmDiscardChanges('打开其他工程')) return
   if (result?.streamProject) {
     Promise.resolve(streamWorkspace.openProject(result.streamProject))
+      .then(() => { viewKind = '2d'; sceneOperation = streamWorkspace.operation(); applyLayout() })
       .catch((error) => toast('无法打开影像模拟工程', error?.message || String(error), 'error'))
     return
   }
-  if (state.running) { toast('无法打开工程', '模拟运行中，不能更换工程', 'error'); return }
-  streamWorkspace.close()
+  if (confirm && !confirmDiscardChanges('打开其他工程')) return
+  if (viewKind === '2d') { viewKind = '3d'; applyLayout() }  // 打开三维工程：回到三维场景（不做共用信息同步，整个工程都被替换）
   if (projectTextSyncTimer) { clearTimeout(projectTextSyncTimer); projectTextSyncTimer = null }
   try {
     // 步骤 1：解析并规范化工程，补齐材质预设；沿用工程里保存的 DEM 元数据。
@@ -4541,7 +4574,7 @@ function previewTextureFields(texture = {}) {
   const options = PREVIEW_TEXTURE_PRESETS.map(([value, label]) =>
     `<option value="${escapeHtml(value)}" ${value === preset ? 'selected' : ''}>${escapeHtml(label)}</option>`
   ).join('')
-  return `<label class="dialog-field"><span>Three.js 预览纹理</span><select class="select" name="previewTextureEnabled"><option value="false" ${enabled ? '' : 'selected'}>关闭</option><option value="true" ${enabled ? 'selected' : ''}>启用</option></select></label><label class="dialog-field"><span>常见外观</span><select class="select" name="previewTexturePreset">${options}</select></label>${physicalInput('纹理重复尺寸（m）', 'previewTextureRepeatSize', texture.repeatSize ?? 2, 0.05)}<div class="notice" style="grid-column:1 / -1">只用于 Three.js 场景预览，不参与 HiStream 求解，也不改变反射率、发射率或模拟结果。</div>`
+  return `<label class="dialog-field"><span>Three.js 预览纹理</span><select class="select" name="previewTextureEnabled"><option value="false" ${enabled ? '' : 'selected'}>关闭</option><option value="true" ${enabled ? 'selected' : ''}>启用</option></select></label><label class="dialog-field"><span>常见外观</span><select class="select" name="previewTexturePreset">${options}</select></label>${physicalInput('纹理重复尺寸（m）', 'previewTextureRepeatSize', texture.repeatSize ?? 2, 0.05)}<div class="notice" style="grid-column:1 / -1">只用于 Three.js 场景预览，不参与求解，也不改变反射率、发射率或模拟结果。</div>`
 }
 
 // 作用：由表单值组装 previewTexture 配置（重复尺寸下限 0.05 m）。
@@ -4587,6 +4620,12 @@ function bindSpectrumFileInput(prefix, rootSelector) {
   })
 }
 
+function libertyParameterFields(params = {}) {
+  const fields = LIBERTY_FIELDS.map(({ key, label, value, min, max, exclusiveMin }) => field(label,
+    `<input class="input" name="param${key}" type="number" step="any" min="${exclusiveMin ? Number.MIN_VALUE : min}"${max === undefined ? '' : ` max="${max}"`} value="${escapeHtml(params[key] ?? value)}" required>`)).join('')
+  return `<div class="notice" style="grid-column:1 / -1">LIBERTY 计算 400–2500 nm 的单针叶反射率和透射率。热红外反射率和透射率单独设置。</div>${fields}`
+}
+
 // 作用：按光谱模型 #spectralModel 生成相应的参数输入区（#modelParameterFields）。
 // 模型：Prospect（叶片光学模型：Cab、Cw、Cdm、Cs、N）、BSM（土壤光谱模型：SMC、亮度、纬度/经度参数、
 // 湿端 TIR 反射率，留空自动）、file（导入 TXT 波谱）、其余为按传感器波段手填的自定义模型。
@@ -4595,6 +4634,8 @@ function renderModelParameters(fileName = '') {
   const model = $('#spectralModel').value
   if (model === 'Prospect') {
     $('#modelParameterFields').innerHTML = `${field('Cab', '<input class="input" name="paramCab" type="number" step="0.1" value="40">')}${field('Cw', '<input class="input" name="paramCw" type="number" step="0.001" value="0.01">')}${field('Cdm', '<input class="input" name="paramCdm" type="number" step="0.001" value="0.01">')}${field('Cs', '<input class="input" name="paramCs" type="number" step="0.001" value="0">')}${field('N', '<input class="input" name="paramN" type="number" step="0.1" value="1.5">')}`
+  } else if (model === 'Liberty') {
+    $('#modelParameterFields').innerHTML = libertyParameterFields()
   } else if (model === 'BSM') {
     $('#modelParameterFields').innerHTML = `${field('SMC', '<input class="input" name="paramSMC" type="number" step="0.1" value="25">')}${field('亮度', '<input class="input" name="paramBSMBrightness" type="number" step="0.1" value="0.5">')}${field('纬度参数', '<input class="input" name="paramBSMlat" type="number" step="0.1" value="25">')}${field('经度参数', '<input class="input" name="paramBSMlon" type="number" step="0.1" value="45">')}${field('湿端 TIR 反射率', '<input class="input" name="refTirWet" type="number" step="0.005" min="0" max="1" placeholder="留空自动">')}`
   } else if (model === 'file') {
@@ -4616,9 +4657,13 @@ function materialSpectrumValues(name) {
 // 说明：光谱模型为 custom 时按传感器波段数展开成多个输入框（每个波段一个值），
 // 其余模型只有单个值；入参为逗号分隔的字符串，缺省值 0.20 / 0.0。
 function renderMaterialSpectrumValueFields(reflectance = '0.20', transmittance = '0.0') {
-  const multiband = $('#spectralModel').value === 'custom'
-  $('#materialReflectanceFields').innerHTML = presetSpectrumFields('反射率', 'reflectance', reflectance, '0.20', multiband)
-  $('#materialTransmittanceFields').innerHTML = presetSpectrumFields('透射率', 'transmittance', transmittance, '0.0', multiband)
+  const model = $('#spectralModel').value
+  const multiband = model === 'custom'
+  const modeledNeedle = model === 'Liberty'
+  $('#materialReflectanceFields').innerHTML = modeledNeedle ? '' : presetSpectrumFields('反射率', 'reflectance', reflectance, '0.20', multiband)
+  $('#materialTransmittanceFields').innerHTML = modeledNeedle ? '' : presetSpectrumFields('透射率', 'transmittance', transmittance, '0.0', multiband)
+  $('#materialReflectanceFields').hidden = modeledNeedle
+  $('#materialTransmittanceFields').hidden = modeledNeedle
 }
 
 // 作用：按“光谱预设”下拉框的选择刷新材质对话框的光谱部分。
@@ -4640,8 +4685,7 @@ function applySpectrumPreset() {
     renderMaterialSpectrumValueFields(selected.reflectance || '0.20', selected.transmittance || '0.0')
     $('#materialPhysicalTextureFields').innerHTML = opennessField(selected.openness) + previewTextureFields(selected.previewTexture) + physicalTextureFields(selected.physicalTexture) + specularParameterFields(selected.specular, false)
     bindPhysicalTextureImport('#materialForm')
-    const params = selected.params || {}
-    for (const [key, value] of Object.entries({ Cab: params.Cab, Cw: params.Cw, Cdm: params.Cdm, Cs: params.Cs, N: params.N, SMC: params.SMC, BSMBrightness: params.BSMBrightness, BSMlat: params.BSMlat, BSMlon: params.BSMlon })) setFormField('param' + key, value)
+    for (const key of SPECTRUM_MODEL_PARAMS) setFormField('param' + key, selected.params?.[key])
   } else {
     nameInput.readOnly = false
     renderModelParameters()
@@ -5542,19 +5586,22 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
   // Prospect 缺省反射/透射 0.08/0.04，其余 0.20/0.0；只有 custom 才按传感器波段展开多个输入框。
   if (kind === 'spectrum') {
     const current = item || {}
-    const models = [['custom', '自定义（面板数据）'], ['Prospect', 'PROSPECT 模型'], ['BSM', 'BSM 模型'], ['file', '导入波谱 TXT']]
+    const models = [['custom', '自定义（面板数据）'], ['Prospect', 'PROSPECT 模型'], ['Liberty', 'LIBERTY 模型（松针）'], ['BSM', 'BSM 模型'], ['file', '导入波谱 TXT']]
     const modelOptions = models.map(([value, label]) => `<option value="${value}" ${value === spectralModel ? 'selected' : ''}>${label}</option>`).join('')
     const modelDefault = createMaterialPresets().spectra.find((entry) => entry.model === spectralModel) || createMaterialPresets().spectra[0]
     const defaults = { ...(modelDefault.params || {}), ...finiteParams(current.params) }
     let parameters = ''
     if (spectralModel === 'Prospect') {
       parameters = `${physicalInput('Cab', 'paramCab', defaults.Cab, 0.1)}${physicalInput('Cw', 'paramCw', defaults.Cw, 0.001)}${physicalInput('Cdm', 'paramCdm', defaults.Cdm, 0.001)}${physicalInput('Cs', 'paramCs', defaults.Cs, 0.001)}${physicalInput('N', 'paramN', defaults.N, 0.1)}`
+    } else if (spectralModel === 'Liberty') {
+      parameters = libertyParameterFields(defaults)
     } else if (spectralModel === 'BSM') {
       parameters = `${physicalInput('土壤含水量 SMC', 'paramSMC', defaults.SMC, 0.1)}${physicalInput('亮度', 'paramBSMBrightness', defaults.BSMBrightness, 0.1)}${physicalInput('纬度参数', 'paramBSMlat', defaults.BSMlat, 0.1)}${physicalInput('经度参数', 'paramBSMlon', defaults.BSMlon, 0.1)}${physicalInput('湿端 TIR 反射率（饱和土壤，留空自动取下限）', 'refTirWet', current.refTirWet ?? '', 0.005)}<div class="notice" style="grid-column:1 / -1">土壤发射率随含水量升高：SMC ≤ 0.05 为上面的 TIR 反射率，SMC 越高越接近这里的湿端值（留空即干端发射率 +0.03，上限 0.995）。发射率 = 1 − TIR 反射率 − TIR 透射率。</div>`
     } else if (spectralModel === 'file') {
       parameters = spectrumFileImportFields('preset', current.fileName || '')
     }
-    target.innerHTML = `${presetSelect('光谱模型', 'presetSpectralModel', 'spectralModel', modelOptions)}${presetSpectrumFields('反射率', 'reflectance', current.reflectance, spectralModel === 'Prospect' ? '0.08' : '0.20', spectralModel === 'custom')}${presetSpectrumFields('透射率', 'transmittance', current.transmittance, spectralModel === 'Prospect' ? '0.04' : '0.0', spectralModel === 'custom')}${physicalInput('TIR 反射率', 'refTir', current.refTir ?? 0.05, 0.01)}${physicalInput('TIR 透射率', 'tauTir', current.tauTir ?? 0, 0.01)}${opennessField(current.openness)}${parameters}${previewTextureFields(current.previewTexture)}${physicalTextureFields(current.physicalTexture)}${specularParameterFields(current.specular)}${classTextureFields(current.classTexture)}${opennessTextureFields(current.opennessTexture)}`
+    const spectrumValues = spectralModel === 'Liberty' ? '' : `${presetSpectrumFields('反射率', 'reflectance', current.reflectance, spectralModel === 'Prospect' ? '0.08' : '0.20', spectralModel === 'custom')}${presetSpectrumFields('透射率', 'transmittance', current.transmittance, spectralModel === 'Prospect' ? '0.04' : '0.0', spectralModel === 'custom')}`
+    target.innerHTML = `${presetSelect('光谱模型', 'presetSpectralModel', 'spectralModel', modelOptions)}${spectrumValues}${physicalInput('TIR 反射率', 'refTir', current.refTir ?? 0.05, 0.01)}${physicalInput('TIR 透射率', 'tauTir', current.tauTir ?? 0, 0.01)}${opennessField(current.openness)}${parameters}${previewTextureFields(current.previewTexture)}${physicalTextureFields(current.physicalTexture)}${specularParameterFields(current.specular)}${classTextureFields(current.classTexture)}${opennessTextureFields(current.opennessTexture)}`
     bindPhysicalTextureImport('#presetForm')
     bindSurfaceTextureFields('#presetForm', current.name || $('#presetName').value)
     // 切换光谱模型：收集当前 param* 参数、反射/透射、TIR、纹理、镜面等表单值作为新的 item 再重绘；
@@ -5694,7 +5741,7 @@ function hidePresetDialog() {
 }
 
 // 光谱模型参数的键名：Prospect 的 Cab/Cw/Cdm/Cs/N，BSM 的 SMC/BSMBrightness/BSMlat/BSMlon。
-const SPECTRUM_MODEL_PARAMS = ['Cab', 'Cw', 'Cdm', 'Cs', 'N', 'SMC', 'BSMBrightness', 'BSMlat', 'BSMlon']
+const SPECTRUM_MODEL_PARAMS = ['Cab', 'Cw', 'Cdm', 'Cs', 'N', 'SMC', 'BSMBrightness', 'BSMlat', 'BSMlon', ...LIBERTY_FIELDS.map(({ key }) => key)]
 
 // Parameters missing from the form (other spectral models) or stored as null
 // must not override model defaults with NaN/0.
@@ -5853,7 +5900,7 @@ async function saveImportedObject(event) {
     // 步骤 5：由表单构造新的光谱/热学/物理预设，并记录预设列表快照供失败回滚；
     // 只有某一行选了“新建”时才把对应预设写入工程配置（upsertByName）。
     stage = '校验 Mesh 属性映射'
-    const spectrum = { name: values.spectralName, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance, refTir: Number(values.refTir), refTirWet: optionalTirReflectance(values.refTirWet), tauTir: Number(values.tauTir), openness: Number(values.openness) || 0, previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, state.config.spectra.find(entry => entry.name === values.spectralName)?.specular), params: { Cab: values.paramCab, Cw: values.paramCw, Cdm: values.paramCdm, Cs: values.paramCs, N: values.paramN, SMC: values.paramSMC, BSMBrightness: values.paramBSMBrightness, BSMlat: values.paramBSMlat, BSMlon: values.paramBSMlon } }
+    const spectrum = { name: values.spectralName, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance, refTir: Number(values.refTir), refTirWet: optionalTirReflectance(values.refTirWet), tauTir: Number(values.tauTir), openness: Number(values.openness) || 0, previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, state.config.spectra.find(entry => entry.name === values.spectralName)?.specular), params: values.spectralModel === 'Liberty' ? spectrumParamsFromValues(values) : { Cab: values.paramCab, Cw: values.paramCw, Cdm: values.paramCdm, Cs: values.paramCs, N: values.paramN, SMC: values.paramSMC, BSMBrightness: values.paramBSMBrightness, BSMlat: values.paramBSMlat, BSMlon: values.paramBSMlon } }
     const thermal = { name: values.thermalName, sunlitTemperature: Number(values.sunlitTemperature), shadedTemperature: Number(values.shadedTemperature) }
     const spectralSelections = $$('.mesh-spectrum'), thermalSelections = $$('.mesh-thermal')
     const physicalSelections = $$('.mesh-physical'), canopySelections = $$('.mesh-canopy')
@@ -6327,16 +6374,53 @@ async function deleteSceneObject(index) {
 // 作用：点击“运行”的入口。依次：需有工程；防止重入（正在运行或正在准备）；
 // 检查镜面设置能否运行；有未保存的修改先保存；运行预检（可能需用户确认）；最后启动引擎。
 async function runSimulation() {
-  if (!state.inputPath) { toast("无法运行", "请先打开场景工程的 project.json", "error"); return }
-  if (state.running || state.runPending) return
-  const specularError = meshSpecularRunError(state.mode, state.config)
-  if (specularError) { toast('无法运行', specularError, 'error'); return }
+  // F5 与运行按钮共用本入口；三维场景里选了反演/同化时不能悄悄去跑正向模拟（按钮禁用拦不住快捷键）。
+  if (operationBlocked()) { toast(t('三维场景的这项操作尚未接入引擎'), t('现在需要的话，可以在二维影像中进行，或点左栏“返回模拟”'), 'error'); return }
+  if (!state.inputPath) { toast("无法运行", "请先打开场景工程 JSON", "error"); return }
+  if (state.running || state.runPending || state.resetPending || streamWorkspace.status().running) return
   state.runPending = true
+  renderModelSelection()
   try {
+    if (document.activeElement?.closest('#inspectorContent')) document.activeElement.blur()
+    flushProjectTextSync()
+    // The JSON drawer has its own parsing and save diagnostics. Validate its
+    // applied configuration after saving, rather than stale inspector values.
+    if (!state.xmlManualEdit && !(await checkRunInputs())) return
+    const manual = state.xmlManualEdit
     if (state.xmlDirty && !(await saveXml())) return
+    if (manual && !(await checkRunInputs())) return
     if (!(await runPreflightCheck())) return
     await startSimulation()
-  } finally { state.runPending = false }
+  } finally { state.runPending = false; renderModelSelection() }
+}
+
+function runSetupSummary() {
+  const device = $('#computeDevice').selectedOptions[0]?.textContent || '—'
+  return [t('求解器') + ' ' + solverName(state.mode), t('设备') + ' ' + device, t(temperatureSource(state.mode))].join(' · ')
+}
+
+async function checkRunInputs() {
+  const specular = meshSpecularRunError(state.mode, state.config)
+  const { errors } = validateProject({ ...state.project, mode: state.mode, configuration: state.config })
+  if (specular) errors.unshift(specular)
+  if (!errors.length) return true
+  const issue = errors[0]
+  let panel = ''
+  if (/分辨率|波段|观测角/.test(issue)) panel = 'sensor'
+  else if (/地形水热/.test(issue)) panel = 'shared-dem'
+  else if (/场景尺寸|场景 XYZ|体素尺寸/.test(issue)) panel = 'scene'
+  else if (/未收敛/.test(issue)) panel = 'simulation'
+  else if (specular || /材质|光伏|薄膜|墙体|车辆|载具|船舶|光谱|纹理|初始水温/.test(issue)) panel = 'materials'
+  else if (/objects\.items/.test(issue)) panel = 'objects'
+  const target = panel ? $(`.tree-item[data-panel="${panel}"]`) : $('#xmlBtn')
+  errors.forEach((error) => addLog(error, 'error'))
+  const choice = await chooseDialog({
+    title: '更正工程配置',
+    message: runSetupSummary() + '\n\n' + errors.map((error) => '• ' + t(error)).join('\n'),
+    actions: [{ id: 'edit', label: panel ? '打开属性' : 'project.json', primary: true }, { id: 'cancel', label: '取消' }]
+  })
+  if (choice === 'edit') { target.click(); target.focus() }
+  return false
 }
 
 // 作用：把秒数格式化为中文时长：<90 秒显示秒，<90 分钟（5400 s）显示分钟，否则显示小时（一位小数）。
@@ -6351,6 +6435,8 @@ function formatDuration(seconds) {
 // (timeout, facet limit, memory) ask for confirmation; otherwise the summary
 // only goes to the log. A failing preflight never blocks the run.
 async function runPreflightCheck() {
+  const setup = runSetupSummary()
+  addLog(t('运行预检') + ' · ' + setup)
   // 步骤 1：向服务端请求预检报告；预检接口不可用时只记警告并放行，不阻止运行。
   let report
   try {
@@ -6374,7 +6460,7 @@ async function runPreflightCheck() {
   // 步骤 3：无风险提示则直接放行；有提示时弹确认。若预计耗时超限且有建议上限，
   // 给出三选一：调高上限后运行 / 按当前上限运行 / 取消。
   if (!report.warnings?.length) return true
-  const riskText = `运行预检发现以下风险：\n\n${report.warnings.map((item) => '• ' + item).join('\n')}`
+  const riskText = setup + '\n\n' + t('运行预检发现以下风险：') + '\n\n' + report.warnings.map((item) => '• ' + t(item)).join('\n')
   const suggested = Number(report.suggestedTimeoutMinutes) || 0
   if (!suggested) return window.confirm(t(`${riskText}\n\n仍要开始运行吗？`))
   // 预计耗时超过上限：提供把工程上限调到建议值（预计 × 1.5，向上取整到分钟）后再运行。
@@ -6437,9 +6523,10 @@ async function startSimulation() {
 
 // 作用：重置模拟环境：请求服务端终止残留的模拟进程，并把运行状态与进度归零。
 async function resetSimulation() {
-  const button = $('#resetBtn')
+  if (state.resetPending || state.runPending || streamWorkspace.status().running) return
+  state.resetPending = true
+  renderModelSelection()
   try {
-    button.disabled = true
     const result = await api.reset()
     state.pid = null
     state.startedAt = 0
@@ -6455,7 +6542,7 @@ async function resetSimulation() {
   } catch (error) {
     addLog(`重置失败：${error.message}`, 'error')
     toast('重置失败', error.message, 'error')
-  } finally { button.disabled = false }
+  } finally { state.resetPending = false; renderModelSelection() }
 }
 
 // 运行模式（state.mode 取值）到界面中文名的映射。
@@ -6627,8 +6714,7 @@ function runQualitySummary(quality) {
 // started：重置进度与运行质量，记录模式、温度方法与输出选项；
 // stdout：引擎原始输出可能被任意切块，只解析完整行，残余缓存在 state.stdoutCarry；
 // stderr/error：写错误日志；
-// closed：冲刷残余缓存，按退出码判定成功/未收敛/异常，输出质量汇总，
-// 成功或未收敛（结果保留）时延时 300 ms 自动打开结果。
+// closed：冲刷残余缓存，按服务端状态报告收敛、审计与运行结果，自动打开可用产物。
 function handleSimulationEvent(event) {
   if (event.type === 'status') {
     if (event.running && !state.running) {
@@ -6682,40 +6768,71 @@ function handleSimulationEvent(event) {
       state.stdoutCarry = ''
       if (tail) addLog(tail)
     }
-    const success = event.code === 0
-    const retained = event.status === 'non_converged'
+    const success = event.status ? event.status === 'completed' : event.code === 0
+    const nonConverged = event.status === 'non_converged'
+    const convergenceAborted = event.status === 'convergence_aborted'
+    const auditMismatch = event.status === 'audit_mismatch'
     const stopped = event.status === 'stopped'
     const timedOut = event.status === 'timeout'
-    state.progress = success || retained ? 100 : state.progress
+    const voxelPartial = nonConverged && event.computeBackend === 'native-cpu' && event.failedNodes?.length > 0
+    const hasResults = event.hasResults ?? nonConverged
+    // 引擎中途失败或超时，但此前已经写出了结果：状态仍是失败，结果照常保留并自动打开（健壮优先）。
+    const partial = (event.status === 'failed' || timedOut) && event.hasResults === true
+    const partialNote = partial ? '，已保留已完成的结果' : ''
+    const failedNodes = (event.failedNodes || []).map(item => item.node + 1)
+    const voxelPartialDetail = `${event.completedNodeCount || 0} 个节点已完成${failedNodes.length ? `，节点 ${failedNodes.join('、')} 未收敛` : ''}`
+    const exceededNodes = (event.exceededNodes || []).map(node => node + 1)
+    const exceededNote = exceededNodes.length
+      ? `；节点 ${exceededNodes.slice(0, 8).join('、')}${exceededNodes.length > 8 ? ` 等 ${exceededNodes.length} 个` : ''} 未收敛比例超过阈值，结果可疑（已保留并继续）` : ''
+    const resultNote = hasResults ? '，结果已保留' : ''
+    const limitNode = event.convergenceStoppedNode
+    const limitDetail = Number.isFinite(limitNode?.unconvergedFraction) && Number.isFinite(limitNode?.maxUnconvergedFraction)
+      ? `节点 ${limitNode.node + 1} 未收敛比例 ${convergencePercent(limitNode.unconvergedFraction)}，阈值 ${convergencePercent(limitNode.maxUnconvergedFraction)}`
+      : '场景未收敛比例超过中止阈值'
+    const audit = event.energyVerification
+    const auditDetail = auditMismatch && Number.isFinite(audit?.evaluations) && Array.isArray(audit.mismatches)
+      ? `（评估 ${audit.evaluations} 次，差异项 ${audit.mismatches.length} 个）` : ''
+    if (success || auditMismatch || (nonConverged && !voxelPartial)) state.progress = 100
     state.progressStage = success ? '模拟完成'
-      : retained ? '模拟未收敛，结果已保留'
+      : auditMismatch ? `面元能量审计不一致${resultNote}`
+      : convergenceAborted ? `超过未收敛阈值，模拟中止${resultNote}`
+      : nonConverged ? (voxelPartial ? `模拟未收敛${resultNote}` : '模拟完成（有未收敛单元）')
       : stopped ? '模拟已停止'
-      : timedOut ? '模拟超时终止'
-      : '模拟异常结束'
+      : timedOut ? `模拟超时终止${partialNote}`
+      : `模拟异常结束${partialNote}`
     addLog(success ? `模拟完成，耗时 ${(event.elapsed / 1000).toFixed(2)} 秒`
-      : retained ? `模拟未收敛，结果已保留（耗时 ${(event.elapsed / 1000).toFixed(2)} 秒）`
+      : auditMismatch ? `CPU/GPU 面元能量审计不一致${auditDetail}${resultNote}`
+      : convergenceAborted ? `${limitDetail}${resultNote}`
+      : voxelPartial ? `原生 CPU 能量平衡提前终止，${voxelPartialDetail}${resultNote}`
+      : nonConverged ? `${state.progressStage}（耗时 ${(event.elapsed / 1000).toFixed(2)} 秒）${exceededNote}`
       : stopped ? '模拟已停止'
-      : timedOut ? '模拟超时终止'
-      : `模拟已结束，退出码 ${event.code}${event.signal ? `，信号 ${event.signal}` : ''}`,
-      success || retained ? 'success' : stopped ? '' : 'error')
+      : event.error || (timedOut ? '模拟超时终止' : `模拟已结束，退出码 ${event.code}${event.signal ? `，信号 ${event.signal}` : ''}`),
+      success ? 'success' : (auditMismatch || nonConverged) ? 'warning' : stopped ? '' : 'error')
     // Non-fatal output problems (e.g. ENVI results that could not be converted to TIFF).
     for (const warning of event.warnings || []) addLog(`结果转换提示：${warning}`, 'warning')
     // 引擎结果诊断（如面元 zeroVisibilitySamples 占比过高）；不影响运行状态。
     for (const warning of event.runWarnings || []) addLog(`结果质量提示：${warning}`, 'warning')
     if (success && event.runWarnings?.length) toast('模拟完成（有质量提示）', event.runWarnings[0], 'warning')
     if (success && event.warnings?.length) toast('模拟完成', `${event.warnings.length} 个结果文件未能转换为 TIFF，详见日志`, 'warning')
-    if (!success && !retained) {
-      toast('模拟结束', stopped ? '模拟已停止' : timedOut ? '模拟超时终止' : '退出码：' + event.code, stopped ? '' : 'error')
+    if (auditMismatch || nonConverged) {
+      toast(state.progressStage, auditMismatch ? auditDetail : voxelPartial ? voxelPartialDetail : exceededNote.replace(/^；/, ''), 'warning')
+    } else if (!success) {
+      toast('模拟结束', convergenceAborted ? limitDetail : stopped ? '模拟已停止' : event.error || (timedOut ? '模拟超时终止' : '退出码：' + event.code), stopped ? '' : 'error')
     }
     setRunning(false)
     renderRunProgress(event.elapsed)
+    if (partial) addLog(`${event.completedNodeCount ? `${event.completedNodeCount} 个节点的` : '已写出的'}结果已保留，可在结果中查看`, 'warning')
     const qualityLines = runQualitySummary(state.runQuality)
     for (const line of qualityLines) addLog(line.text, line.kind)
     if (success && qualityLines.some((line) => line.kind === 'warning')) toast('模拟完成（有质量提示）', qualityLines.find((line) => line.kind === 'warning').text, 'warning')
-    // Results of a completed (or non-converged but retained) run open
-    // directly instead of waiting for "查看模拟结果".
-    if (success || event.status === 'non_converged') {
-      setTimeout(() => { showResults().catch((error) => addLog(`无法自动打开结果：${error.message}`, 'warning')) }, 300)
+    if (success || partial || ((auditMismatch || nonConverged || convergenceAborted) && hasResults)) {
+      const view = event.hasGeometry && !event.hasImages ? '3d' : 'image'
+      const generation = state.projectGeneration
+      setTimeout(() => {
+        if (state.projectGeneration !== generation || state.resultDirectoryOverride || streamWorkspace.isOpen()
+            || document.querySelector('.run-history-dialog[open]')) return
+        showResults(view).catch((error) => addLog(`无法自动打开结果：${error.message}`, 'warning'))
+      }, 300)
     }
   }
 }
@@ -8253,7 +8370,7 @@ async function renderChangeAnalysis() {
   $('#resultStatus').textContent = `正在比较 ${first.name} 与 ${second.name}...`
   try {
     const result = await api.compareResults(first.path, second.path, band, 4000)
-    if (requestId !== state.changeAnalysisRequest || state.analysisType !== 'change') return
+    if (requestId !== state.changeAnalysisRequest || state.resultView !== 'analysis' || state.analysisType !== 'change') return
     const bandSelect = $('#changeBand')
     bandSelect.innerHTML = Array.from({ length: result.bands }, (_, index) => analysisOption(index, `${result.bandNames[index] || `波段 ${index + 1}`}（图层 ${index + 1}）`, result.band)).join('')
     const correlation = Number.isFinite(result.correlation) ? formatColorbarValue(result.correlation) : '—'
@@ -8268,7 +8385,7 @@ async function renderChangeAnalysis() {
     context.putImageData(image, 0, 0)
     $('#resultStatus').textContent = `变化分析 · ${result.bandNames[result.band] || `波段 ${result.band + 1}`} · B − A`
   } catch (error) {
-    if (requestId !== state.changeAnalysisRequest) return
+    if (requestId !== state.changeAnalysisRequest || state.resultView !== 'analysis' || state.analysisType !== 'change') return
     $('#changeAnalysisOutput').innerHTML = `<div class="analysis-empty">${escapeHtml(error.message)}</div>`
     $('#resultStatus').textContent = error.message
   }
@@ -8454,6 +8571,7 @@ async function openResultFile(file, band = 0) {
 // 作用：判断当前配置是否输出了三维过程结果。能量平衡模式（FacetEB/VoxelEB）
 //   辐射过程或能量过程任一开启即可；其他模式只看辐射过程开关。
 function threeDimensionalOutputEnabled() {
+  if (state.resultDirectoryOverride) return state.resultFiles.some((file) => ['facet', 'process'].includes(file.kind))
   const energyMode = state.mode === 'eFacetEB' || state.mode === 'eVoxelEB'
   return energyMode
     ? Boolean(state.config?.sensor?.radiationProcess || state.config?.sensor?.energyProcess)
@@ -8462,11 +8580,15 @@ function threeDimensionalOutputEnabled() {
 
 // 作用：按当前视图筛选结果文件：图像视图 = tiff/envi/image；变化分析 = tiff；
 //   三维分析 = facet/process（未启用过程输出时为空）；其余统计分析 = result_statistics*.csv。
+function isStatisticsResult(file) {
+  return file.kind === 'text' && /(?:^|[\\/])result_statistics(?:_[a-z0-9-]+)?\.csv$/i.test(file.path)
+}
+
 function resultFilesForView() {
   if (state.resultView === 'image') return state.resultFiles.filter((file) => ['tiff', 'envi', 'image'].includes(file.kind))
   if (state.analysisType === 'change') return changeResultFiles()
   if (state.analysisType === '3d') return threeDimensionalOutputEnabled() ? state.resultFiles.filter((file) => ['facet', 'process'].includes(file.kind)) : []
-  return state.resultFiles.filter((file) => file.kind === 'text' && /(?:^|[\\/])result_statistics(?:_[a-z0-9-]+)?\.csv$/i.test(file.path))
+  return state.resultFiles.filter(isStatisticsResult)
 }
 
 // 作用：结果文件显示名；体元流体力学过程文件显示为“体元流体力学 · 时刻”，其余用文件名。
@@ -8491,6 +8613,8 @@ function updateResultViewHeader() {
 // 作用：切换结果对话框的“图像结果 / 分析”视图；先释放旧三维视图并清空选中结果，
 //   openFirst 为真时自动打开该视图的第一个文件（变化分析则直接渲染）。
 async function setResultView(view, openFirst = true) {
+  state.resultOpenRequest += 1
+  state.changeAnalysisRequest += 1
   disposeResultViewer()
   state.resultRaster = null
   state.resultView = view === 'analysis' ? 'analysis' : 'image'
@@ -8507,6 +8631,8 @@ async function setResultView(view, openFirst = true) {
 
 // 作用：切换分析类型（angle/band/time/change/3d，非法值回退为 angle），其余同 setResultView。
 async function setAnalysisType(type, openFirst = true) {
+  state.resultOpenRequest += 1
+  state.changeAnalysisRequest += 1
   disposeResultViewer()
   state.resultRaster = null
   state.resultView = 'analysis'
@@ -8548,7 +8674,10 @@ function renderResultFiles() {
       ? (file.path === changeSelection.firstPath ? 'A' : file.path === changeSelection.secondPath ? 'B' : '') : ''
     const extension = changeRole || (file.resultType === 'wind' ? 'WIND' : file.kind === 'envi' ? 'ENVI' : file.kind === 'tiff' ? 'TIFF' : file.kind === 'facet' ? 'FACET' : file.kind === 'text' ? 'CSV' : file.name.split('.').pop())
     const time = new Date(file.modifiedAt).toLocaleString('zh-CN', { hour12: false })
-    return `<button class="result-file ${changeRole ? 'active' : ''}" data-index="${index}"><span class="result-file-icon">${escapeHtml(extension)}</span><span><strong title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</strong><small>${file.observationLabel ? escapeHtml(file.observationLabel.replaceAll('_to_', ' → ').replaceAll('_', ' ')) + ' · ' : ''}${formatBytes(file.size)} · ${time}</small></span></button>`
+    const status = { audit_mismatch: '能量审计不一致', non_converged: '存在未收敛单元', convergence_aborted: '超过未收敛阈值' }[file.runStatus] || ''
+    const observation = file.observationLabel?.replaceAll('_to_', ' → ').replaceAll('_', ' ')
+    const detail = [status && t(status), observation, formatBytes(file.size), time].filter(Boolean).join(' · ')
+    return `<button class="result-file ${changeRole ? 'active' : ''}" data-index="${index}"><span class="result-file-icon">${escapeHtml(extension)}</span><span><strong title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</strong><small>${escapeHtml(detail)}</small></span></button>`
   }).join('')
   $$('.result-file').forEach((button) => button.addEventListener('click', () => {
     const file = state.resultFiles[Number(button.dataset.index)]
@@ -8563,12 +8692,24 @@ function renderResultFiles() {
 
 // 作用：重新列出输出目录中的结果文件并刷新界面；已选结果仍存在则重新打开，
 //   否则（openFirst 为真时）打开第一个。
-async function refreshResults(openFirst = false) {
-  if (!state.outputDir) throw new Error('当前工程未配置输出目录')
-  const result = await api.listResults(state.outputDir)
-  state.outputDir = result.directory
+async function refreshResults(openFirst = false, chooseHistoryView = false) {
+  const request = ++state.resultListRequest
+  const directory = state.resultDirectoryOverride || state.outputDir
+  if (!directory) throw new Error('当前工程未配置输出目录')
+  const result = await api.listResults(directory)
+  if (request !== state.resultListRequest || $('#resultDialog').hidden) return
+  if (!state.resultDirectoryOverride) state.outputDir = result.directory
   state.resultFiles = result.files
   $('#resultDirectory').textContent = result.directory
+  if (chooseHistoryView && !resultFilesForView().length) {
+    const process = result.files.some((file) => ['facet', 'process'].includes(file.kind))
+    const statistics = result.files.some(isStatisticsResult)
+    if (process || statistics) {
+      state.resultView = 'analysis'
+      state.analysisType = process ? '3d' : 'time'
+      updateResultViewHeader()
+    }
+  }
   renderResultFiles()
   if (state.resultView === 'analysis' && state.analysisType === 'change') {
     await renderChangeAnalysis()
@@ -8583,6 +8724,7 @@ async function refreshResults(openFirst = false) {
 // 作用：删除全部结果：三维分析视图删除三维输出，其他视图删除 TIFF 图像结果；
 //   删除后刷新列表并提示删除个数。
 async function deleteAllResults() {
+  if (state.resultDirectoryOverride) return
   try {
     const kind = state.resultView === 'analysis' && state.analysisType === '3d' ? '3d' : 'image'
     const result = await api.deleteResults(state.outputDir, kind)
@@ -8601,8 +8743,18 @@ async function deleteAllResults() {
 // 作用：打开“结果”对话框。view 取 'image'（图像结果）、'analysis'（分析，可带 analysisType）
 //   或 '3d'（三维分析）；随后读取输出目录并自动打开第一个结果，失败时在对话框内提示原因。
 //   未打开工程时直接提示并返回。
-async function showResults(view = 'image', analysisType = null) {
+async function showResults(view = 'image', analysisType = null, historyDirectory = '') {
   if (!state.inputPath) { toast('无法查看结果', '请先新建或打开工程', 'error'); return }
+  state.resultDirectoryOverride = historyDirectory
+  state.resultOpenRequest += 1
+  state.changeAnalysisRequest += 1
+  state.resultFiles = []
+  state.resultRaster = null
+  disposeResultViewer()
+  emptyResultPreview('正在读取结果', '')
+  $('#resultStatus').textContent = ''
+  $('#resultDirectory').textContent = historyDirectory || state.outputDir
+  $('#resultDeleteAllBtn').hidden = Boolean(historyDirectory)
   $('#resultDialog').hidden = false
   if (view === '3d') { state.resultView = 'analysis'; state.analysisType = '3d' }
   else if (view === 'analysis') { state.resultView = 'analysis'; if (analysisType) state.analysisType = analysisType }
@@ -8610,8 +8762,9 @@ async function showResults(view = 'image', analysisType = null) {
   state.selectedResult = null
   updateResultViewHeader()
   try {
-    await refreshResults(true)
+    await refreshResults(true, Boolean(historyDirectory))
   } catch (error) {
+    if (state.resultDirectoryOverride !== historyDirectory || $('#resultDialog').hidden) return
     state.resultFiles = []
     $('#resultFiles').innerHTML = '<div class="result-empty-list">无法读取输出目录。</div>'
     emptyResultPreview('无法打开模拟结果', error.message)
@@ -8621,6 +8774,9 @@ async function showResults(view = 'image', analysisType = null) {
 
 // 作用：关闭结果对话框；resultOpenRequest 加 1 使仍在读取的异步结果作废，并释放三维视图。
 function hideResults() {
+  state.resultListRequest += 1
+  state.changeAnalysisRequest += 1
+  state.resultDirectoryOverride = ''
   state.resultOpenRequest += 1
   disposeResultViewer()
   state.resultRaster = null
@@ -8633,14 +8789,16 @@ function hideResults() {
 //   在 project.voxelization 记录源/目标模式与体元大小（scene.voxel，缺省 1 m），
 //   并打开体元预览；OBJ、材质和位置保持不变，体元在运行时稀疏生成。
 function selectMode(mode, announce = false) {
-  const button = $(`.mode-card[data-mode="${mode}"]`)
-  if (!button) return
+  const family = familyOf(mode)
+  if (!family || family === 'pixel') return
   const previousMode = state.mode
+  if (announce && previousMode === mode) return
   const facetMode = previousMode === 'eFacetRT' || previousMode === 'eFacetEB' || previousMode === 'eRaytracing'
   const voxelMode = mode === 'eVoxelRT' || mode === 'eVoxelEB'
-  const converted = facetMode && voxelMode
+  const converted = announce && facetMode && voxelMode
   state.mode = mode
-  $$('.mode-card').forEach((item) => item.classList.toggle('active', item === button))
+  modelSelection.remember(mode)
+  renderModelSelection()
   renderNavBadges()
   if (state.project) {
     state.project.mode = mode
@@ -8654,11 +8812,189 @@ function selectMode(mode, announce = false) {
     remapGpuIndex(previousMode, mode)
     if (!state.running) setRunning(false)
     if (state.project) { markXmlDirty(); $('#unsavedMark').hidden = false }
-    addLog(converted ? `面元场景已接入${button.querySelector('span').textContent}，体元大小 ${Number(state.config?.scene?.voxel) || 1} m` : `计算模式切换为 ${button.querySelector('span').textContent}`)
+    addLog(converted ? `面元场景已接入${solverName(mode)}，体元大小 ${Number(state.config?.scene?.voxel) || 1} m` : `计算模式切换为 ${solverName(mode)}`)
     if (converted) toast('面元 → 体元通道已启用', 'OBJ、材质和位置保持不变，运行时生成稀疏体元')
     if (state.project) followQualityPresetMode()
     renderInspector()
   }
+}
+
+function renderModelSelection() {
+  const pixel = streamWorkspace?.status()
+  if (pixel) modelSelection.remember('pixel-' + pixel.mode)
+  const mode = viewKind === '2d' ? modelSelection.modeFor('pixel') : state.mode
+  const family = familyOf(mode)
+  const busy = state.running || state.runPending || state.resetPending || Boolean(pixel?.running)
+  $('#runBtn').disabled = busy
+  $('#resetBtn').disabled = Boolean(pixel?.running || state.runPending || state.resetPending)
+  for (const button of $$('[data-model-family]')) {
+    const key = button.dataset.modelFamily
+    const selected = key === family
+    const menu = button.classList.contains('menu-item')
+    button.classList.toggle('active', selected)
+    button.setAttribute(menu ? 'aria-checked' : 'aria-pressed', String(selected))
+    button.querySelector(menu ? 'kbd' : 'small').textContent = solverName(modelSelection.modeFor(key))
+    button.disabled = !canChooseFamily(key)
+  }
+  const energy = MODEL_FAMILIES[family].energy
+  const enabled = Boolean(energy && mode === energy)
+  const check = $('#modelTemperatureControl')
+  check.checked = enabled
+  check.disabled = busy || !energy
+  const menu = $('#menuModelEnergy')
+  menu.disabled = check.disabled
+  menu.setAttribute('aria-checked', String(enabled))
+  menu.querySelector('kbd').textContent = enabled ? '✓' : ''
+  $('#modelTemperatureSource').textContent = t(temperatureSource(mode))
+  $('#openAssimilationBtn').disabled = busy
+  $('#openJointAssimilationBtn').disabled = busy
+  syncOperationUi()
+}
+
+function canChooseFamily(family) {
+  const sceneBusy = Boolean(state.running || state.runPending || state.resetPending)
+  const pixelBusy = Boolean(streamWorkspace?.status().running)
+  if (!sceneBusy && !pixelBusy) return true
+  // A job can be reconnected in a hidden workbench. Keep its stop control
+  // reachable without changing either project's running solver.
+  if (family === 'pixel') return pixelBusy && viewKind !== '2d'
+  return sceneBusy && viewKind === '2d' && family === familyOf(state.mode)
+}
+
+function chooseModelFamily(family) {
+  if (!canChooseFamily(family)) return
+  // 选模型 / 场景只决定场景（三维：面元、体元、光线追踪；二维：像元），不改变当前操作。
+  if (family === 'pixel') { setSceneKind('2d'); return }
+  setSceneKind('3d')
+  selectMode(modelSelection.modeFor(family), true)
+  applyLayout()
+}
+
+// ---------------------------------------------------------------------------
+// 场景类型 × 操作（2026-12-01）
+// 操作（模拟 / 反演 / 同化）与场景类型（三维场景 / 二维影像）是两个互相独立的维度：三维还是二维只是场景的描述，
+// 不是“模拟只有三维、反演只有二维”。中间窗格顶部的切换决定当前是三维场景还是二维影像；菜单里的操作对当前场景生效，
+// 切换场景类型时操作保持不变，共用信息（纬度、经度、时区、观测天顶角/方位角）随之带过去。
+// 目前引擎只提供了二维影像的反演与同化；三维场景里选反演/同化时保留位置并给出提示，等引擎接入后在此处出现设置项。
+// ---------------------------------------------------------------------------
+const OPERATION_NAMES = {
+  simulate: '模拟',
+  'lst-inversion': '地表温度反演', 'lai-inversion': '叶面积指数反演', 'cab-inversion': '叶绿素反演', 'lsct-inversion': '地表组分温度反演',
+  assimilate: '同化', 'assimilate-joint': '协同同化'
+}
+let sceneOperation = 'simulate'   // 'simulate' 或工作台命令名（见 OPERATION_NAMES）
+let viewKind = '3d'               // 中间窗格显示的场景类型：'3d' | '2d'
+const sharedSnapshots = {}        // 两侧各自“上次同步后”的共用信息快照，见 shared-sync.js
+
+const sceneKind = () => viewKind
+const sceneKindName = (kind) => (kind === '2d' ? '二维影像' : '三维场景')
+const readSharedOf = (kind) => (kind === '3d' ? readHistreamShared(state.config) : streamWorkspace.readShared())
+
+function applySharedTo(kind, patch) {
+  if (kind === '2d') return streamWorkspace.applyShared(patch)
+  if (!state.config) return []
+  const applied = applyHistreamShared(state.config, patch)
+  if (applied.length) { syncProjectText(); refreshFromState(false); renderInspector() }
+  return applied
+}
+
+// 作用：离开 from 一侧时，把它自上次同步以来改过的共用字段带到 to 一侧；to 一侧自己的值不会被默认值覆盖。
+function carryShared(from, to) {
+  try {
+    const patch = reconcile(readSharedOf(from), sharedSnapshots[from], readSharedOf(to))
+    const applied = Object.keys(patch).length ? applySharedTo(to, patch) : []
+    if (applied.length) toast('已同步共用信息', `${describeShared(applied)}已从${sceneKindName(from)}同步到${sceneKindName(to)}`)
+  } catch (error) {
+    addLog(`共用信息同步失败（不影响切换）：${error.message}`, 'warning')  // 健壮优先：同步失败不能挡住切换
+  }
+  try {
+    sharedSnapshots[from] = readSharedOf(from)
+    sharedSnapshots[to] = readSharedOf(to)
+  } catch { /* 快照只影响下一次判断“改过没有”，读不到就留空 */ }
+}
+
+// ---------------------------------------------------------------------------
+// 布局：场景类型 viewKind（'3d' | '2d'）与操作 sceneOperation 是两个互相独立的值，由 applyLayout 统一落到界面上。
+//   · 直接模拟 + 三维场景：原来的三维布局（左栏 = 计算模型与场景输入，中间三维视口，右栏 = 检查器）。
+//   · 其余所有组合（二维影像的任何操作；三维场景的反演/同化）：同一个“操作外壳”（遥感影像工作台）：
+//     左栏 = 该操作的设置，右栏 = 运行与检查，**切换三维/二维只换中间窗格**——二维影像地图 ↔ 三维视口。
+//   三维视口是把原来的三维窗格（.viewport-panel）整个搬进外壳中间，不是重画，渲染与交互保持原样。
+//   三维场景的反演/同化目前没有引擎能力：外壳右栏给出说明卡片，运行被禁用。
+// ---------------------------------------------------------------------------
+const viewportPanel = document.querySelector('.viewport-panel')
+let viewportHome = viewportPanel.nextElementSibling   // 三维窗格原来的位置（它后面的兄弟节点）
+
+function mountViewport(host) {
+  const grid = document.querySelector('.app-grid')
+  if (host) {
+    if (viewportPanel.parentElement !== host) host.appendChild(viewportPanel)
+  } else if (viewportPanel.parentElement !== grid) {
+    grid.insertBefore(viewportPanel, viewportHome && viewportHome.parentElement === grid ? viewportHome : document.querySelector('.inspector'))
+  }
+  resize()
+}
+
+let layoutBusy = false
+function applyLayout() {
+  if (layoutBusy || !streamWorkspace) return
+  layoutBusy = true
+  try {
+    if (viewKind === '2d' || sceneOperation !== 'simulate') {
+      if (!streamWorkspace.isOpen()) streamWorkspace.open()
+      if (streamWorkspace.operation() !== sceneOperation) streamWorkspace.command(sceneOperation)
+      if (viewKind === '3d') {
+        const host = streamWorkspace.setCenter('3d', {
+          title: `${t(OPERATION_NAMES[sceneOperation])} · ${t('三维场景')} · ${solverName(state.mode)}`,
+          text: t('三维场景的这项操作还没有接入引擎，设置项接入后会出现在这里。左栏是这项操作的设置，与二维影像共用。现在需要的话，可以在二维影像中进行。'),
+          subtitle: state.inputPath ? `${state.project?.name || ''}　${state.inputPath}` : t('三维场景（尚未打开工程）')
+        })
+        mountViewport(host)
+      } else {
+        streamWorkspace.setCenter('2d')
+        mountViewport(null)
+      }
+    } else {
+      mountViewport(null)
+      if (streamWorkspace.isOpen()) streamWorkspace.close()
+    }
+  } catch (error) {
+    addLog(`切换视图时出错（已保持当前界面）：${error.message}`, 'warning')  // 健壮优先
+  } finally { layoutBusy = false }
+  renderModelSelection()
+}
+
+function setSceneKind(kind) {
+  if ((kind !== '2d' && kind !== '3d') || kind === viewKind) return
+  carryShared(viewKind, kind)
+  viewKind = kind
+  applyLayout()
+}
+
+function setSceneOperation(command) {
+  sceneOperation = command in OPERATION_NAMES ? command : 'simulate'
+  applyLayout()
+}
+
+// 三维场景里当前操作是反演/同化而引擎尚未接入：三维窗格自己的运行按钮与 F5 都不能再去跑正向模拟。
+const operationBlocked = () => viewKind === '3d' && sceneOperation !== 'simulate'
+
+function syncOperationUi() {
+  const run = $('#runBtn')
+  const label = run?.querySelector('span')
+  if (!label) return
+  const blocked = operationBlocked()
+  label.textContent = t(blocked ? (sceneOperation.includes('inversion') ? '运行反演' : '运行同化') : '运行模拟')
+  if (blocked) { run.disabled = true; run.title = t('三维场景的这项操作尚未接入引擎') } else run.removeAttribute('title')
+}
+
+function setEnergyMode(enabled) {
+  if (state.running || state.runPending || state.resetPending || streamWorkspace.status().running) return
+  if (viewKind === '2d') {
+    streamWorkspace.command(enabled ? 'mode-eb' : 'mode-rt')
+    return
+  }
+  const model = MODEL_FAMILIES[familyOf(state.mode)]
+  if (model.energy) selectMode(enabled ? model.energy : model.radiation, true)
 }
 
 function showProjectDialog() {
@@ -8708,7 +9044,7 @@ function hideHistreamProxyDialog() {
 }
 
 // 以下为 histream-proxy（代理/替代模型）对话框：用训练时捕获的登记帧生成数值影像，
-//   不调用 histream.exe（原生引擎）。
+//   不调用 stream-engine.exe（原生引擎）。
 // 作用：读取下拉框选中的捕获帧；选项 value 是 JSON [episode_id, frame_index]。
 function selectedHistreamProxyFrame() {
   const value = $('#histreamProxyFrameSelect').value
@@ -8803,7 +9139,7 @@ async function runHistreamProxyFrame() {
     download.href = result.downloadUrl
     download.download = `${result.download_id}.npz`
     download.hidden = false
-    $('#histreamProxyStatus').textContent = `完成：${result.episode_id} 帧 ${result.frame_index} · ${result.shape.join(' × ')} · 命中 ${result.hit_pixels.toLocaleString()} 像素 · 未调用 histream.exe。`
+    $('#histreamProxyStatus').textContent = `完成：${result.episode_id} 帧 ${result.frame_index} · ${result.shape.join(' × ')} · 命中 ${result.hit_pixels.toLocaleString()} 像素 · 未调用 stream-engine.exe。`
     $('#histreamProxyRuntime').textContent = `split=${result.split} · route=${result.route_id} · thermal=${result.thermal_state} · solar=${result.solar_source || 'engine SPA'} · nativeEngineInvoked=${result.native_engine_invoked}`
   } catch (error) {
     $('#histreamProxyStatus').textContent = `预测失败：${error.message}`
@@ -8887,16 +9223,23 @@ async function createProject(event) {
 // 模块：界面事件绑定（模块加载时一次性执行，按界面区域分组）。
 // 分组 1：计算模式卡片、计算设备/CPU 线程、导航树、视图样式、网格与体元预览按钮。
 //   设备下拉框的取值：'gpu:<序号>' 表示 GPU，其余值直接作为后端名；
-//   同时写入 control.computeBackend 与 control.facetBackend，然后更新 XML 文本。
-$$('.mode-card').forEach((button) => button.addEventListener('click', () => selectMode(button.dataset.mode, true)))
+//   两类模式共享通用选项，在 Facet 模式选设备时保留 Voxel/RayTracing 的原生 CPU 选择。
+$$('[data-model-family]').forEach((button) => button.addEventListener('click', () => {
+  // 选模型 / 场景（面元、体元、像元、光线追踪；左栏卡片与“模拟”菜单）只决定场景，不改变当前操作：
+  // 在三维里选了反演，再换面元或体元模型，仍然是反演。回到模拟用提示块里的“返回模拟”或二维里的“直接模拟”。
+  chooseModelFamily(button.dataset.modelFamily)
+}))
+$$('.viewport-toolbar [data-scene-kind]').forEach((button) => button.addEventListener('click', () => setSceneKind(button.dataset.sceneKind)))
+$('#modelTemperatureControl').addEventListener('change', (event) => setEnergyMode(event.target.checked))
+$('#menuModelEnergy').addEventListener('click', (event) => setEnergyMode(event.currentTarget.getAttribute('aria-checked') !== 'true'))
 $('#computeDevice').addEventListener('change', (event) => {
   const control = state.config?.control
   if (!control || !event.target.value) return
   const value = event.target.value
   const backend = value.startsWith('gpu:') ? 'gpu' : value
   if (backend === 'gpu') control.gpu = Number(value.slice(4))
-  control.computeBackend = backend
-  control.facetBackend = backend
+  if (!isFacetMode() || control.computeBackend !== 'native-cpu') control.computeBackend = backend
+  if (backend !== 'native-cpu') control.facetBackend = backend
   syncProjectText()
   renderComputeDevices()
   addLog(`计算设备：${event.target.selectedOptions[0]?.textContent || value}`)
@@ -9001,10 +9344,10 @@ renderer.domElement.addEventListener('contextmenu', (event) => {
   cancelGeometryDraw('绘制已取消')
 }, true)
 window.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && geometryDraw.mode) cancelGeometryDraw('绘制已取消')
+  if (event.key === 'Escape' && geometryDraw.mode && !document.querySelector('dialog[open]')) cancelGeometryDraw('绘制已取消')
 })
 window.addEventListener('keydown', (event) => {
-  if (!objectEdit.enabled) return
+  if (!objectEdit.enabled || document.querySelector('dialog[open]')) return
   const target = event.target
   if (target instanceof HTMLElement && (target.matches('input, textarea, select') || target.isContentEditable)) return
   const key = event.key.toLowerCase()
@@ -9045,43 +9388,106 @@ $('#openHistreamProxyBtn').addEventListener('click', openHistreamProxyDialog)
 //   （route 返回 true 即已接管）。streamWorkspace 先声明为 null、稍后创建；菜单栏必须先于工作区
 //   注册键盘捕获处理器（见 menubar.js 步骤 5，保证 Esc 先关菜单），所以不能调换创建顺序，
 //   route 里显式判空，创建完成前的点击视为“未接管”。
-let streamWorkspace = null
 createMenubar({
   root: $('#menubar'),
   route: (item) => {
-    if (!item.dataset.sceneCommand || !streamWorkspace?.isOpen()) return false
+    if (!item.dataset.sceneCommand || viewKind !== '2d') return false
     streamWorkspace.command(item.dataset.sceneCommand)
     return true
   }
 })
-// STREAM（遥感像元尺度）工作区：data-stream-command 的菜单项 'show' 打开工作区，
-//   其余命令转发给工作区；data-solution-mode 的菜单项先关闭工作区再切换计算模式。
-streamWorkspace = createStreamWorkspace({ toast })
+
+const modelLayoutDialog = $('#modelLayoutDialog')
+const modelLayoutFrame = $('#modelLayoutFrame')
+const modelLayoutStatus = $('#modelLayoutStatus')
+const openModelLayoutBtn = $('#openModelLayoutBtn')
+let modelLayoutLoad = null
+
+async function loadModelLayout() {
+  modelLayoutStatus.textContent = t('正在加载模型并列预览…')
+  modelLayoutStatus.hidden = false
+  try {
+    const response = await fetch(`${import.meta.env.BASE_URL}model-layout/parallel.html`)
+    if (!response.ok) throw new Error(String(response.status))
+    // Keep the standalone prototype isolated from the live project and its API.
+    const preview = await response.text()
+    const keyboard = `<script>
+      window.addEventListener('keydown', (event) => {
+        const save = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's'
+        if (save || ['Escape', 'F5', 'F7'].includes(event.key)) event.preventDefault()
+        if (event.key === 'Escape') window.parent.postMessage('close-model-layout', ${JSON.stringify(location.origin)})
+      }, true)
+    </script>`
+    modelLayoutFrame.srcdoc = preview.replace(/<\/body>(?=\s*<\/html>)/i, () => `${keyboard}</body>`)
+    modelLayoutFrame.hidden = false
+    modelLayoutStatus.hidden = true
+  } catch {
+    modelLayoutStatus.textContent = t('无法加载预览，请关闭后重试。')
+    modelLayoutLoad = null
+  }
+}
+
+openModelLayoutBtn.addEventListener('click', () => {
+  modelLayoutDialog.showModal()
+  modelLayoutLoad ??= loadModelLayout()
+})
+modelLayoutDialog.addEventListener('close', () => openModelLayoutBtn.closest('.menu').querySelector('.menu-trigger').focus())
+window.addEventListener('message', (event) => {
+  if (event.origin === 'null' && event.source === modelLayoutFrame.contentWindow && event.data === 'close-model-layout') {
+    modelLayoutDialog.close()
+  }
+})
+window.addEventListener('keydown', (event) => {
+  if (!modelLayoutDialog.open) return
+  const save = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's'
+  if (save || event.key === 'F5' || event.key === 'F7') {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+  }
+}, true)
+
+// Each workbench keeps its own project. Opening the other workbench only
+// changes the view; an explicit temperature selection changes its solver.
+streamWorkspace = createStreamWorkspace({
+  toast, onModeChange: renderModelSelection, onSceneKind: setSceneKind,
+  // 外壳里的按钮（返回直接模拟、运行方式切换等）改变操作时，主界面同步并重排布局。
+  onOperationChange: (command) => { sceneOperation = command; applyLayout() }
+})
+sharedSnapshots['2d'] = streamWorkspace.readShared()
+// 工作台的草稿里可能保存着上次的操作：主界面采用它，两边一致（场景类型默认三维）。
+try { sceneOperation = streamWorkspace.operation(); if (sceneOperation !== 'simulate') applyLayout() } catch { sceneOperation = 'simulate' }
+// 菜单里的反演 / 同化对“当前场景”生效：二维影像里直接配置；三维场景里记下操作并给出提示（引擎尚未接入）。
 for (const item of document.querySelectorAll('[data-stream-command]')) {
   item.addEventListener('click', () => {
-    if (item.dataset.streamCommand === 'show') streamWorkspace.open()
-    else streamWorkspace.command(item.dataset.streamCommand)
+    const command = item.dataset.streamCommand
+    if (command === 'show') chooseModelFamily('pixel')
+    else setSceneOperation(command)
   })
 }
-for (const item of document.querySelectorAll('[data-solution-mode]')) {
-  item.addEventListener('click', () => {
-    streamWorkspace.close()
-    selectMode(item.dataset.solutionMode, true)
-  })
-}
+
+const runHistory = createRunHistory({
+  context: () => viewKind === '2d'
+    ? { ...streamWorkspace.historyContext(), workspace: 'pixel' }
+    : { workspace: 'scene', projectPath: state.inputPath, outputRoot: '' },
+  openRun: async (run) => {
+    if (run.workspace === 'pixel') return streamWorkspace.openHistoryRun(run.outputDir)
+    return showResults('image', null, run.outputDir)
+  }
+})
+$('#openRunHistoryBtn').addEventListener('click', () => runHistory.open())
 
 // 快捷键帮助表：[分组名, [[按键, 说明], ...]]；Ctrl+N/O 由 menubar.js 处理，
 //   Ctrl+S/F5/F7 由本文件下方的全局 keydown 处理。
 const SHORTCUTS = [
   ['项目', [['Ctrl+N', '新建工程'], ['Ctrl+O', '打开工程'], ['Ctrl+S', '保存'], ['Ctrl+Shift+S', '另存为']]],
-  ['工作台', [['F7', '打开解析模型（STREAM 像元辐射传输 / 能量平衡）']]],
+  ['工作台', [['F7', '切换三维场景与二维影像']]],
   ['模拟', [['F5', '运行模拟（三维场景或遥感影像，取决于当前工作台）']]],
   ['遥感影像', [['滚轮', '缩放'], ['拖动', '平移'], ['双击', '适应窗口']]],
   ['菜单与对话框', [['方向键', '在菜单之间和菜单项之间移动'], ['Esc', '关闭菜单或对话框']]]
 ]
 
 // 作用：帮助菜单。topic='reference' 打开参考图例；'user'/'theory' 通过 api.openHelpDocument
-//   打开用户手册/理论手册；'shortcuts' 显示快捷键表；其余显示“关于”（版本与引擎路径
+//   打开用户手册/理论手册；'models' 显示计算路径说明，'inversion' 显示独立反演入口，'shortcuts' 显示快捷键；其余显示“关于”（版本与引擎路径
 //   来自 api.defaults()，读取失败时显示 —）。
 async function showHelp(topic) {
   if (topic === 'reference') { showReferenceDialog(); return }
@@ -9093,19 +9499,35 @@ async function showHelp(topic) {
     return
   }
   const body = $('#helpBody')
-  if (topic === 'shortcuts') {
+  if (topic === 'models') {
+    $('#helpDialogTitle').textContent = t('模型与运行方式')
+    const routes = [
+      ['原生物理模拟', '三维场景工作台与遥感影像工作台在点击「运行模拟」或按 F5 时，默认调用同一个 stream-engine.exe。'],
+      ['StreamJAX 可微物理', '在 python/stream-jax/ 中通过 Python 计算物理量和梯度，用于敏感性分析和参数反演。'],
+      ['FacetEB 神经代理', '在 python/stream-proxy/ 中用原生模拟样本训练和验证代理，预测训练范围内的面元类别均值。'],
+      ['Aoyun 帧代理', '配置 Aoyun 代理后，三维工作台可为其登记帧生成数值影像。']
+    ]
+    body.innerHTML = `<dl class="about-list">${routes.map(([label, detail]) => `<div><dt>${escapeHtml(t(label))}</dt><dd>${escapeHtml(t(detail))}</dd></div>`).join('')}</dl>`
+  } else if (topic === 'inversion') {
+    $('#helpDialogTitle').textContent = t('温度反演说明')
+    body.innerHTML = `
+      <dl class="about-list">
+        <div><dt>LST</dt><dd>${escapeHtml(t('用热红外观测估计像元等效地表温度。'))}</dd></div>
+        <div><dt>LSCT</dt><dd>${escapeHtml(t('用热红外观测和背景场估计土壤与叶片的光照、阴影组分温度。'))}</dd></div>
+      </dl>
+      <p>${escapeHtml(t('独立温度反演由原生 STREAM 引擎读取像元运行工程中的 inversion 配置执行。'))}</p>`
+  } else if (topic === 'shortcuts') {
     $('#helpDialogTitle').textContent = t('快捷键')
     body.innerHTML = SHORTCUTS.map(([group, rows]) => `<section><h3>${escapeHtml(t(group))}</h3><dl>${rows.map(([key, action]) => `<div><dt><kbd>${escapeHtml(key)}</kbd></dt><dd>${escapeHtml(t(action))}</dd></div>`).join('')}</dl></section>`).join('')
   } else {
     let defaults = {}
     try { defaults = await api.defaults() } catch {}
     $('#helpDialogTitle').textContent = t('关于 Stream Studio')
-    body.innerHTML = `<div class="about-head"><div class="brandLogo" aria-hidden="true"><span class="logoLab">RTLab</span><span class="logoSlash"></span><span class="logoStream">STREAM</span></div>
+    body.innerHTML = `<div class="about-head"><div class="brandLogo" aria-hidden="true"><span class="logoLab">STREAM</span><span class="logoSlash"></span><span class="logoStream">STUDIO</span></div>
       <div><strong>Stream Studio</strong><span>${escapeHtml(t('版本'))} ${escapeHtml(defaults.appVersion || '—')}</span></div></div>
       <p>${escapeHtml(t('三维场景与遥感影像的光学—热红外辐射传输和能量平衡模拟平台。'))}</p>
       <dl class="about-list">
-        <div><dt>${escapeHtml(t('三维引擎'))}</dt><dd>HiStream　${escapeHtml(defaults.executable || '—')}</dd></div>
-        <div><dt>${escapeHtml(t('遥感影像引擎'))}</dt><dd>STREAM　${escapeHtml(defaults.streamExecutable || '—')}</dd></div>
+        <div><dt>${escapeHtml(t('默认原生引擎'))}</dt><dd>${escapeHtml(defaults.executable || defaults.streamExecutable || '—')}</dd></div>
         <div><dt>${escapeHtml(t('运行环境'))}</dt><dd>Node ${escapeHtml(defaults.versions?.node || '—')}，Three.js ${escapeHtml(defaults.versions?.three || '—')}</dd></div>
         <div><dt>${escapeHtml(t('作者'))}</dt><dd>卞尊健、曹彪、历华、杜永明、肖青、柳钦火</dd></div>
         <div><dt>${escapeHtml(t('许可'))}</dt><dd>PolyForm Noncommercial License 1.0.0${escapeHtml(t('；商业使用须另行取得书面授权'))}</dd></div>
@@ -9239,7 +9661,7 @@ $('#closeResultBtn').addEventListener('click', hideResults)
 $('#resultDialog').addEventListener('click', (event) => { if (event.target === $('#resultDialog')) hideResults() })
 $('#resultDeleteAllBtn').addEventListener('click', deleteAllResults)
 $('#resultRefreshBtn').addEventListener('click', async () => { try { await refreshResults(true) } catch (error) { toast('刷新结果失败', error.message, 'error') } })
-$('#resultFolderBtn').addEventListener('click', async () => { try { await api.openPath(state.outputDir) } catch (error) { toast('无法打开输出目录', error.message, 'error') } })
+$('#resultFolderBtn').addEventListener('click', async () => { try { await api.openPath(state.resultDirectoryOverride || state.outputDir) } catch (error) { toast('无法打开输出目录', error.message, 'error') } })
 $('#clearLogBtn').addEventListener('click', () => { $('#consoleOutput').innerHTML = ''; state.logCount = 0; $('#logCount').textContent = '0' })
 // project.json 编辑抽屉：手动编辑后标记未保存并置 xmlManualEdit 标志；点击遮罩关闭。
 $('#xmlBtn').addEventListener('click', () => { $('#xmlDrawer').hidden = false }); $('#closeXmlBtn').addEventListener('click', () => { $('#xmlDrawer').hidden = true })
@@ -9251,32 +9673,53 @@ $('#applyXmlBtn').addEventListener('click', async () => { try { const project = 
 // 全局快捷键：Ctrl/Cmd+S 保存，Ctrl/Cmd+Shift+S 另存为，F5 运行，F7 打开 STREAM 工作区；
 //   Esc 按固定优先级只关闭最上层的一个对话框/抽屉
 //   （histream-proxy → 参考图 → 参考 → 结果 → 对象属性 → 场景对象 → 材质 → 几何 → 预设 → 新建工程 → XML 抽屉）。
-window.addEventListener('keydown', (event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (event.shiftKey) showSaveAsDialog(); else saveXml() } if (event.key === 'F5') { event.preventDefault(); runSimulation() } if (event.key === 'F7') { event.preventDefault(); streamWorkspace.open() } if (event.key === 'Escape') { if (!$('#histreamProxyDialog').hidden) hideHistreamProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#xmlDrawer').hidden) $('#xmlDrawer').hidden = true } })
+window.addEventListener('keydown', (event) => {
+  const save = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's'
+  const modal = document.querySelector('dialog[open]')
+  const editingDialog = document.querySelector('.drawer-backdrop:not([hidden])')
+    || (streamWorkspace.isOpen() && document.querySelector('#swEra5:not([hidden])'))
+  if (modal || (editingDialog && event.key === 'F7')) {
+    if (save || event.key === 'F5' || event.key === 'F7') event.preventDefault()
+    return
+  }
+  if (save) {
+    event.preventDefault()
+    if (event.shiftKey) showSaveAsDialog()
+    else saveXml()
+  } else if (event.key === 'F5') {
+    event.preventDefault()
+    runSimulation()
+  } else if (event.key === 'F7') {
+    event.preventDefault()
+    chooseModelFamily(viewKind === '2d' ? familyOf(state.mode) : 'pixel')
+  }
+  if (event.key === 'Escape') { if (!$('#histreamProxyDialog').hidden) hideHistreamProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#xmlDrawer').hidden) $('#xmlDrawer').hidden = true }
+})
 // 运行中每 250 ms 刷新一次进度/耗时显示。
 setInterval(() => { if (state.running) renderRunProgress() }, 250)
 
 // 引擎路径设置的提示与被拒绝时的提示文案：自定义引擎必须先加入服务端环境变量
 //   STREAM_STUDIO_ENGINE_ALLOWLIST 并重启，否则运行被拒绝。
-const ENGINE_PROMPT = 'HiStream 可执行文件路径（留空恢复内置引擎）。自定义路径须先由管理员加入服务端环境变量 STREAM_STUDIO_ENGINE_ALLOWLIST（多个路径用系统路径分隔符分隔，Windows 为分号 ;），并重启 Stream Studio，否则运行会被拒绝。'
+const ENGINE_PROMPT = '引擎可执行文件路径（留空恢复内置引擎）。自定义路径须先由管理员加入服务端环境变量 STREAM_STUDIO_ENGINE_ALLOWLIST（多个路径用系统路径分隔符分隔，Windows 为分号 ;），并重启 Stream Studio，否则运行会被拒绝。'
 const ENGINE_REJECTED_HINT = '自定义引擎不在允许列表中：请将该路径加入环境变量 STREAM_STUDIO_ENGINE_ALLOWLIST后重启 Stream Studio，或在“引擎”中留空以恢复内置引擎。'
 
-// 作用：选择自定义 HiStream 可执行文件。Facet 模式只显示当前引擎；选择对话框取消（null）则不变；
+// 作用：选择自定义引擎可执行文件。Facet 模式只显示当前引擎；选择对话框取消（null）则不变；
 //   空路径或等于默认路径表示恢复内置引擎。设置后重新加载计算设备列表。
 async function chooseEngine() {
-  if (state.mode === 'eFacetRT' || state.mode === 'eFacetEB') { toast('HiStream Facet 引擎', state.executable); return }
+  if (state.mode === 'eFacetRT' || state.mode === 'eFacetEB') { toast('SE Facet 引擎', state.executable); return }
   let path
   try { path = await api.chooseExecutable(t(ENGINE_PROMPT)) }
   catch (error) { toast('无法设置引擎', error.message, 'error'); return }
   if (path === null) return
   if (!path || path === state.defaultExecutable) {
     state.executable = state.defaultExecutable; state.executableExists = state.defaultExecutableExists
-    setRunning(false); addLog(`已恢复内置 HiStream 引擎：${state.executable}`, 'success')
+    setRunning(false); addLog(`已恢复内置 SE 引擎：${state.executable}`, 'success')
     loadComputeDevices()
     return
   }
   state.executable = path; state.executableExists = true; setRunning(false)
   loadComputeDevices()
-  addLog(`HiStream 引擎：${path}`, 'success')
+  addLog(`SE 引擎：${path}`, 'success')
   addLog('自定义引擎须已加入服务端 STREAM_STUDIO_ENGINE_ALLOWLIST，否则运行时会被拒绝', 'warning')
 }
 
@@ -9291,6 +9734,7 @@ function isEngineAllowlistError(error) {
 //   4 若有上次工程（defaults.projectFile）则自动重新打开，失败只写日志。
 async function init() {
   state.config = defaultConfig(); generateWorld(state.config); refreshFromState(false); fitCamera(); renderInspector(); resize()
+  sharedSnapshots['3d'] = readHistreamShared(state.config)
   api.onSimulationEvent(handleSimulationEvent)
   let defaults
   try {
@@ -9301,7 +9745,7 @@ async function init() {
     $('#openHistreamProxyBtn').hidden = !defaults.histreamProxyConfigured
     setRunning(false)
     addLog(`GPU Radiosity：${defaults.radiosityExecutable}`, defaults.radiosityExecutableExists ? 'success' : 'error')
-    addLog(`默认 HiStream：${defaults.executable}`, 'success'); addLog(`Three.js ${defaults.versions.three} · Node ${defaults.versions.node}`)
+    addLog(`默认 SE：${defaults.executable}`, 'success'); addLog(`Three.js ${defaults.versions.three} · Node ${defaults.versions.node}`)
     loadComputeDevices()
   } catch (error) { state.executableExists = false; setEngineState('桌面桥接不可用', error.message, ''); addLog(error.message, 'error'); return }
   if (!defaults.projectFile) return
@@ -9311,6 +9755,7 @@ async function init() {
 
 // 启动界面本地化；语言切换后回调重绘依赖 t() 的动态内容（检查器、导航徽标、场景范围/航线/太阳提示）。
 startLocalization({ onChange: () => {
+  renderModelSelection()
   renderInspector()
   if (!state.config) return
   renderNavBadges(); updateSceneBoundsGuide(state.config); updateCruiseVisualization(state.config); updateSun(state.config)

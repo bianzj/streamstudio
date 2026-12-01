@@ -20,8 +20,8 @@
 // 一个 project.json 同时承载两个引擎的输入：
 //
 //   shared            地理 / DEM / 时间 / 天空与大气 / 观测几何 / 输出 / 计算设备 —— 两个引擎共读
-//   engines.histream  三维场景（histream.exe）独有输入
-//   engines.stream    遥感影像（stream.exe）独有输入
+//   engines.histream  三维场景（stream-engine.exe）独有输入
+//   engines.stream    遥感影像（stream-engine.exe）独有输入
 //
 // 引擎二进制和既有运行链路不认识这个格式：读写两侧各自在边界上编译/合并，
 // 参见 unifiedToHistreamProject / histreamProjectToUnified 与
@@ -34,7 +34,7 @@
 //
 // 本模块是纯函数，既被浏览器（gui）引用，也被 server.mjs / server/stream 引用，不要引入 fs 或 DOM。
 
-import { createDefaultProject, isProjectFormat, normalizeProject, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
+import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
 
 // 统一工程格式常量：UNIFIED_FORMAT 为 format 字段取值，IMAGE_FOLDER 为 STREAM 影像子目录名。
 export const UNIFIED_FORMAT = 'stream-studio-project'
@@ -207,7 +207,7 @@ export function normalizeUnified(value = {}) {
       compute: {
         cpuThreads: Math.max(1, Math.min(1024, Math.round(numeric(compute.cpuThreads, configuration.control.cpuThreads)))),
         device: Math.max(0, Math.trunc(numeric(compute.device, configuration.control.gpu))),
-        backend: ['cpu', 'auto', 'gpu'].includes(compute.backend) ? compute.backend : configuration.control.computeBackend
+        backend: normalizeComputeBackend(compute.backend ?? configuration.control.computeBackend)
       },
       bands: { optical: clone(array(object(shared.bands).optical)), thermal: clone(array(object(shared.bands).thermal)) }
     },
@@ -341,7 +341,7 @@ function sharedFromHistream(project, previous = {}) {
       ...object(previousShared.compute),
       cpuThreads: Math.max(1, Math.min(1024, Math.round(numeric(control.cpuThreads, 32)))),
       device: Math.max(0, Math.trunc(numeric(control.gpu, 0))),
-      backend: ['cpu', 'auto', 'gpu'].includes(control.computeBackend) ? control.computeBackend : 'gpu'
+      backend: normalizeComputeBackend(control.computeBackend)
     },
     bands: object(previousShared.bands)
   }
@@ -475,7 +475,11 @@ export function streamSceneToEngine(scene) {
     region: source.region,
     optical: source.optical,
     thermal: source.thermal,
-    temperature: source.temperature
+    temperature: source.temperature,
+    // 2026-12-01：反演与同化设置属于 STREAM 段，此前这里漏带，统一工程一经接通就会把它们丢掉。
+    // The retrieval / assimilation settings belong to the STREAM section; they used to be dropped here.
+    ...(source.inversion !== undefined ? { inversion: clone(source.inversion) } : {}),
+    ...(source.assimilation !== undefined ? { assimilation: clone(source.assimilation) } : {})
   }
 }
 

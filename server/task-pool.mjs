@@ -219,15 +219,19 @@ export function createTaskPool({ createWorker, runInline, size = 2, idleMs = 5 *
 }
 
 // 模块：一次性线程。返回值在线程 exit 之后才 resolve，确保堆和 ArrayBuffer 已释放。
-// 三种结果：收到 ok 结果 → resolve；收到失败消息 → reject；未 ready 就退出 → 回退内联执行；
+// 三种结果：收到 ok 结果 → resolve；收到失败消息 → reject；未 ready 就退出时尝试约定的内联回退；
 // ready 之后无结果就退出 → 视为崩溃。
 // 一次性线程：等线程退出后才返回结果。onWorker 收到线程对象（便于“停止”时终止它）。
 export function runTaskOnce({ createWorker, runInline, task, args = {}, onWorker = () => {}, log = (message) => console.error(message) }) {
   return new Promise((resolveTask, rejectTask) => {
-    let worker
-    try { worker = createWorker({ task, args }) } catch (error) {
+    const startupFailed = (error) => {
+      if (!runInline) return rejectTask(crashError(error))
       log(`STREAM STUDIO: 后台计算线程无法启动（${error?.message || error}），改为在服务线程内同步执行`)
       Promise.resolve().then(() => runInline(task, args)).then(resolveTask, rejectTask)
+    }
+    let worker
+    try { worker = createWorker({ task, args }) } catch (error) {
+      startupFailed(error)
       return
     }
     onWorker(worker)
@@ -243,11 +247,7 @@ export function runTaskOnce({ createWorker, runInline, task, args = {}, onWorker
       settled = true
       if (outcome?.ok) return resolveTask(outcome.result)
       if (outcome && !outcome.ok) return rejectTask(taskError(outcome.error))
-      if (!ready) {
-        log(`STREAM STUDIO: 后台计算线程无法启动（${failure?.message || `退出码 ${code}`}），改为在服务线程内同步执行`)
-        Promise.resolve().then(() => runInline(task, args)).then(resolveTask, rejectTask)
-        return
-      }
+      if (!ready) return startupFailed(failure || new Error(`退出码 ${code}`))
       rejectTask(crashError(failure || new Error(`退出码 ${code}`)))
     })
   })

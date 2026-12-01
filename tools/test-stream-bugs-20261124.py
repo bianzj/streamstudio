@@ -1,7 +1,7 @@
 # ==========================================================================
 # 文件：test-stream-bugs-20261124.py
 # 功能：STREAM 引擎 2026-11-24 第二批修复（C4、C5、A2、I1/I2、L5、冰雪融化等）的 pytest 回归测试；
-#   用极小的合成场景调用真实的 stream.exe，读取输出栅格与 scene_summary.json 断言。
+#   用极小的合成场景调用真实的 stream-engine.exe，读取输出栅格与 scene_summary.json 断言。
 # 主要模块：
 #   1. 辅助导入：通过 importlib 按路径加载 test-stream-fixes-20261121.py 作为 base，复用
 #      CASE/run/eb_config/rt_config/read；summary() 读取 scene_summary.json

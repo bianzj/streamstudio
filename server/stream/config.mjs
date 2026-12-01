@@ -13,9 +13,9 @@
 //      （inputField、bands、existingFile）、buildInversion、buildAssimilation、
 //      buildEngineConfig、sceneWarnings
 // 数据流：界面 scene → migrateScene → buildEngineConfig（校验 + 规整）→ 引擎 JSON 配置，
-//   由 server/stream/index.mjs 写盘并启动 stream.exe；气象强迫块来自 forcing.mjs
-// 与其他文件的关系：校验范围与 models/stream/app/config.cpp 保持一致；
-//   字段含义见 models/stream/README.md 的 stream-image-config v2 一节
+//   由 server/stream/index.mjs 写盘并启动 stream-engine.exe；气象强迫块来自 forcing.mjs
+// 与其他文件的关系：校验范围与 models/engine/shared/imaging/config.cpp 保持一致；
+//   字段含义见 models/engine/docs/stream.md 的 stream-image-config v2 一节
 // 约定：过境时刻为 UTC（ISO，以 Z 结尾）；温度 K；角度度；波长光学 nm、热红外 μm；
 //   路径在引擎配置中为 Windows 绝对路径，在工程文件中尽量用相对工程目录的写法
 // ==========================================================================
@@ -25,11 +25,23 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isUnifiedProject } from '../../src/renderer/src/project-unified.js'
+import { DEFAULT_MAX_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from '../../src/renderer/src/energy-convergence.js'
 import { createForcingRules, looksLikeMetadataPath } from './forcing.mjs'
 
 // STREAM 工程文件名；COMPONENT_KEYS/LABELS 为四组分温度（光照/阴影土壤、光照/阴影叶片）
 // 的键名与界面显示名；OVERPASS 为过境时刻的严格 ISO UTC 格式（秒可省略，必须以 Z 结尾）。
 export const PROJECT_FILE = 'stream-project.json'
+const SPLIT_WINDOW_FIELDS = [
+  ['btShort', '短波段亮温', false], ['btLong', '长波段亮温', false],
+  ['waterVapour', '柱水汽', true], ['vza', '观测天顶角', true], ['mask', '云/无效掩膜', false]
+]
+const SPLIT_WINDOW_EMISSIVITY = [['emissivityShort', '短波段有效发射率'], ['emissivityLong', '长波段有效发射率']]
+const SPLIT_WINDOW_TIRT = [
+  ['lai', 'LAI'], ['soilShort', '短波段土壤发射率'], ['soilLong', '长波段土壤发射率'],
+  ['leafShort', '短波段叶片发射率'], ['leafLong', '长波段叶片发射率'],
+  ['sza', '太阳天顶角'], ['saa', '太阳方位角'], ['vaa', '观测方位角']
+]
+
 const COMPONENT_KEYS = ['soilSunlit', 'soilShaded', 'leafSunlit', 'leafShaded']
 const COMPONENT_LABELS = { soilSunlit: '光照土壤温度', soilShaded: '阴影土壤温度', leafSunlit: '光照叶片温度', leafShaded: '阴影叶片温度' }
 const OVERPASS = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z$/
@@ -72,7 +84,7 @@ export const ENERGY_KEYS = ['scheme', 'soilHeatMethod', 'temperatureMethod', 'di
   'soilResistance', 'stomatalG0', 'minWindSpeed', 'maxAerodynamicResistance', 'referenceHeight', 'heatRoughnessKb',
   'soilEmissivity', 'soilEmissivityWet', 'soilEmissivityModel', 'soilEmissivityK', 'surfaceTemperatureNormalisation',
   'leafEmissivity', 'soilConductivity', 'soilVolumetricCapacity', 'soilThermal', 'soilHeatFraction', 'spectralBinNm',
-  'maxIterations', 'maxStabilityIterations']
+  'maxIterations', 'maxStabilityIterations', 'maxUnconvergedFraction']
 const isNumeric = (value) => typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
 export function validateEnergy(energy) {
   if (!energy || typeof energy !== 'object') return
@@ -89,6 +101,7 @@ export function validateEnergy(energy) {
   choice('soilHeatMethod', ['surface', 'depth', 'direct'])
   choice('temperatureMethod', ['robust', 'direct'])
   check('diffuseFraction', (v) => v === -1 || (v >= 0 && v <= 1), '须为 -1（Erbs）或 0 到 1 之间的数')
+  check('maxUnconvergedFraction', isMaxUnconvergedFraction, '须在 1%–100% 之间')
   check('spectralBinNm', (v) => Number.isInteger(v) && v >= 1 && v <= 100, '须为 1–100 的整数（nm）')
   check('heatRoughnessKb', (v) => v <= 20, '须不大于 20（≤0 表示按地类）')
   check('soilEmissivityK', (v) => v > 0, '须大于 0')
@@ -150,7 +163,8 @@ function filePaths(scene) {
   const viewFields = (Array.isArray(scene.assimilation?.views) ? scene.assimilation.views : []).flatMap((item) => [item?.vza, item?.vaa])
   const fields = [...Object.values(scene.surface || {}), ...Object.values(scene.view || {}),
     ...COMPONENT_KEYS.map((key) => scene.temperature?.components?.[key]), ...observationFields, inversion.mask, ...viewFields,
-    scene.skyLongwave]
+    ...[...SPLIT_WINDOW_FIELDS, ...SPLIT_WINDOW_EMISSIVITY].filter(([key]) => key !== 'mask').map(([key]) => inversion[key]),
+    ...SPLIT_WINDOW_TIRT.map(([key]) => inversion.tirt?.[key]), inversion.laiMask, scene.skyLongwave]
   return fields.filter((field) => field && typeof field === 'object' && String(field.file || '').trim())
 }
 
@@ -160,6 +174,8 @@ function filePaths(scene) {
 // 用途：读工程时相对路径 → 绝对路径；保存时绝对路径 → 工程目录内的相对路径。
 export function mapStreamScenePaths(scene, convert) {
   for (const field of filePaths(scene)) field.file = convert(field.file)
+  for (const key of ['coefficients', 'reflectance'])
+    if (String(scene.inversion?.[key] || '').trim()) scene.inversion[key] = convert(scene.inversion[key])
   const components = scene.temperature?.components
   if (components && String(components.file || '').trim()) components.file = convert(components.file)
   const era5 = scene.temperature?.era5
@@ -245,7 +261,11 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       const existing = readDocument(target)
       if (!['stream-image-project', 'stream-scene-project'].includes(existing?.kind))
         throw new Error(`${windowsPath(target)} 不是 STREAM 影像模拟工程，不能覆盖；请选择其他目录`)
-      if (data.overwrite === false) throw new Error(`${windowsPath(target)} 已存在`)
+      if (data.overwrite === false) {
+        const error = new Error(`${windowsPath(target)} 已存在`)
+        error.code = 'EEXIST'
+        throw error
+      }
     }
     mkdirSync(baseDir, { recursive: true })
     const project = { kind: 'stream-image-project', schemaVersion: 2, name: String(data.name || basename(baseDir)), description: String(data.description || ''), scene: stored }
@@ -313,7 +333,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
 
   // 作用：组装反演配置块（inversion）：观测列表（1–32 个）、各观测的波长（3–20 μm）、
   // σ（缺省 0.5 K，范围 0.01–10 K）以及可选的观测几何；其余参数的范围校验见下文。
-  // LST / LSCT retrieval block, validated with the same ranges as the engine (models/stream/app/config.cpp).
+  // LST / LSCT retrieval block, validated with the same ranges as the engine (models/engine/shared/imaging/config.cpp).
   function buildInversion(input, target) {
     const source = input && typeof input === 'object' ? input : {}
     const list = Array.isArray(source.observations) ? source.observations : []
@@ -385,6 +405,11 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         throw new Error('rejectQaBits 须为 uint16 位掩码')
       block.rejectQaBits = source.rejectQaBits
     }
+    if (source.adoptRejectBits !== undefined) {
+      if (!Number.isInteger(source.adoptRejectBits) || source.adoptRejectBits < 0 || source.adoptRejectBits > 65535)
+        throw new Error('adoptRejectBits 须为 uint16 位掩码')
+      block.adoptRejectBits = source.adoptRejectBits
+    }
     const expectedLevel = observation === 'brightness' ? 'canopy' : 'surface'
     if (source.observationLevel !== undefined && source.observationLevel !== expectedLevel)
       throw new Error(`observationLevel 须为 ${expectedLevel}；尚无 TOA 大气算子`)
@@ -401,6 +426,10 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     if (String(source.optical || '').trim()) {
       if (!opticalEnabled) throw new Error('光学反射率观测需要启用光学波段（文件每个波段对应一个光学波段）')
       block.optical = existingFile(source.optical, '光学反射率观测文件')
+    }
+    if (source.joint === true) {
+      if (!block.optical) throw new Error('协同同化需要光学反射率观测')
+      block.joint = true
     }
     const views = observation === 'brightness' && Array.isArray(source.views) ? source.views : []
     if (views.length > 16) throw new Error('附加观测视角不能超过 16 个')
@@ -422,23 +451,195 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
   // 输入：scene（可为 v1 旧工程）与输出目录、引擎数据目录；输出：可直接序列化的配置对象。
   // 步骤 1：迁移与过境时刻校验 → 2：模拟类型与波段 → 3：地表栅格、地形、土壤亮度 →
   // 4：观测几何与位置范围 → 5：温度来源（EB 或 RT）→ 6：线程、反演、同化、天空长波、区域。
+  function buildSplitWindow(input) {
+    const config = { target: 'split-window', coefficients: existingFile(input.coefficients, '分裂窗系数') }
+    for (const [key, label, constant] of SPLIT_WINDOW_FIELDS) {
+      const field = inputField(input[key], label, { constant, required: key !== 'mask' })
+      if (field) config[key] = field
+    }
+    if (config.waterVapour.value < 0) throw new Error('柱水汽须为非负值，单位 cm')
+    if (config.vza.value !== undefined && !(config.vza.value >= 0 && config.vza.value < 90))
+      throw new Error('观测天顶角须在 [0, 90)°')
+    const emissivity = (source, label) => {
+      const field = inputField(source, label, { required: true })
+      if (field.value !== undefined && !(field.value > 0 && field.value <= 1))
+        throw new Error(`${label}须在 (0, 1] 内`)
+      return field
+    }
+    if (input.tirt) {
+      if (SPLIT_WINDOW_EMISSIVITY.some(([key]) => input[key]?.file || input[key]?.value !== undefined))
+        throw new Error('请选择 TiRT 计算或导入发射率')
+      config.tirt = {}
+      for (const [key, label] of SPLIT_WINDOW_TIRT)
+        config.tirt[key] = /^(soil|leaf)/.test(key)
+          ? emissivity(input.tirt[key], label) : inputField(input.tirt[key], label, { required: true })
+      if (input.tirt.hotspot !== undefined) {
+        const hotspot = Number(input.tirt.hotspot)
+        if (!(hotspot > 0 && hotspot <= 1)) throw new Error('TiRT 热点参数须在 (0, 1] 内')
+        config.tirt.hotspot = hotspot
+      }
+    } else {
+      for (const [key, label] of SPLIT_WINDOW_EMISSIVITY) config[key] = emissivity(input[key], label)
+    }
+    return config
+  }
+
+  // 2026-12-01 健壮优先：可恢复的输入问题（取值越界、可选文件缺失、互斥选项同时给出）不再拒绝整次提交，
+  // 而是在一份拷贝上钳位/回缺省/忽略并登记 warning，由 sceneWarnings 带回给用户（回复与任务日志）；
+  // 不可恢复的问题（过境时刻、必需的地表栅格、没有任何任务等）仍由 buildEngineConfig 报错。
+  // Robust-first: recoverable input problems are repaired on a copy and reported as warnings instead of rejecting the run.
+  function sanitizeScene(input) {
+    const warnings = []
+    if (!input || typeof input !== 'object') return { scene: input, warnings }
+    const scene = structuredClone(input)
+    const warn = (text) => warnings.push(text)
+    const blank = (value) => value === undefined || value === null || String(value).trim() === ''
+    const usable = (value) => {
+      const text = String(value ?? '').trim()
+      try { return Boolean(text) && isAbsolute(text) && existsSync(resolve(text)) && statSync(resolve(text)).isFile() } catch { return false }
+    }
+    const present = (field) => Boolean(field) && (!blank(field.file) || !blank(field.value))
+
+    // 1) temperature.energy：引擎会拒绝的取值 → 忽略该项，使用缺省值
+    const energy = scene.temperature?.energy
+    if (energy && typeof energy === 'object' && !Array.isArray(energy)) {
+      for (const key of ENERGY_KEYS) {
+        if (!(key in energy)) continue
+        try { validateEnergy({ [key]: energy[key] }) } catch (error) {
+          warn(`temperature.energy.${error.message}，已忽略并使用缺省值`)
+          delete energy[key]
+        }
+      }
+      if (scene.temperature?.mode === 'rt' && hasNumber(energy.diffuseFraction) && !(Number(energy.diffuseFraction) >= 0 && Number(energy.diffuseFraction) <= 1)) {
+        warn('RT 模式的 diffuseFraction 须为 0–1（-1/Erbs 仅 EB 可用），已忽略并使用缺省 0.2')
+        delete energy.diffuseFraction
+      }
+    }
+    // 2) 起转节点数
+    if (scene.temperature && !blank(scene.temperature.spinupHours)) {
+      const number = Number(scene.temperature.spinupHours)
+      if (!Number.isFinite(number) || number < 0 || number > 240) {
+        warn('temperature.spinupHours 须在 0–240 之间，已忽略并使用缺省 7')
+        delete scene.temperature.spinupHours
+      }
+    }
+    // 3) 同化块
+    const source = scene.assimilation
+    if (source && typeof source === 'object' && source.mode === 'assimilate') {
+      if (!usable(source.data)) {
+        warn(`同化观测文件不可用（${String(source.data || '').trim() || '未填写'}），已退回直接模拟`)
+        source.mode = 'simulate'
+      } else if (source.observation === 'brightness' && !scene.thermal?.enabled) {
+        warn('同化亮温需要启用热红外波段，已退回直接模拟')
+        source.mode = 'simulate'
+      }
+    }
+    if (source && typeof source === 'object' && source.mode === 'assimilate') {
+      for (const key of ['sigmaBrightnessK', 'sigmaLstK', 'sigmaComponentK', 'sigmaReflectance', 'lstWavelengthUm']) {
+        if (source[key] === undefined) continue
+        const value = source[key]
+        const bad = typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || (key === 'lstWavelengthUm' && (value < 3 || value > 25))
+        if (bad) { warn(`assimilation.${key} 无效，已忽略并使用缺省值`); delete source[key] }
+      }
+      for (const key of ['rejectQaBits', 'adoptRejectBits']) {
+        if (source[key] !== undefined && (!Number.isInteger(source[key]) || source[key] < 0 || source[key] > 65535)) {
+          warn(`assimilation.${key} 须为 uint16 位掩码，已忽略并使用缺省值`)
+          delete source[key]
+        }
+      }
+      const expectedLevel = source.observation === 'brightness' ? 'canopy' : 'surface'
+      if (source.observationLevel !== undefined && source.observationLevel !== expectedLevel) {
+        warn(`assimilation.observationLevel 须为 ${expectedLevel}（尚无 TOA 算子），已按 ${expectedLevel} 处理`)
+        delete source.observationLevel
+      }
+      for (const key of ['sourceIds', 'priorSourceIds']) {
+        if (source[key] !== undefined && (!Array.isArray(source[key]) || source[key].some(id => typeof id !== 'string' || !id.trim()))) {
+          warn(`assimilation.${key} 须为非空来源 ID 数组，已忽略`)
+          delete source[key]
+        }
+      }
+      if ((source.sourceIds || []).some(id => (source.priorSourceIds || []).includes(id))) {
+        warn('观测与先验 source IDs 重叠，误差可能不独立（结果可疑）；已忽略先验来源标识并继续')
+        delete source.priorSourceIds
+      }
+      for (const key of ['uncertainty', 'covariance', 'qa', 'opticalUncertainty', 'opticalQa', 'optical']) {
+        if (!blank(source[key]) && !usable(source[key])) { warn(`assimilation.${key} 文件不可用，已忽略`); delete source[key] }
+      }
+      if (!blank(source.uncertainty) && !blank(source.covariance)) {
+        warn('uncertainty 与 covariance 同时给出，已只用 uncertainty')
+        delete source.covariance
+      }
+      if (!blank(source.optical) && !scene.optical?.enabled) {
+        warn('光学反射率观测需要启用光学波段，已忽略该观测')
+        delete source.optical
+      }
+      if (source.joint === true && (blank(source.optical) || scene.temperature?.mode !== 'eb')) {
+        warn('协同同化需要 PixelEB 背景与光学反射率观测，已改为普通同化')
+        source.joint = false
+      }
+      if (Array.isArray(source.views)) {
+        const seen = new Set([String(source.data).trim().toLowerCase()])
+        const kept = []
+        for (const [index, view] of source.views.entries()) {
+          const label = `附加视角 ${index + 1}`
+          if (blank(view?.data)) continue
+          if (!usable(view.data)) { warn(`${label} 亮温文件不可用，已忽略该视角`); continue }
+          if (!present(view.vza) || !present(view.vaa)) { warn(`${label} 缺少 VZA/VAA，已忽略该视角`); continue }
+          const key = String(view.data).trim().toLowerCase()
+          if (seen.has(key)) { warn(`${label} 重复使用了同一个亮温文件，已忽略该视角`); continue }
+          if (kept.length >= 16) { warn('附加视角最多 16 个，多余的已忽略'); break }
+          seen.add(key)
+          for (const optionalKey of ['uncertainty', 'qa'])
+            if (!blank(view[optionalKey]) && !usable(view[optionalKey])) { warn(`${label} 的 ${optionalKey} 文件不可用，已忽略`); delete view[optionalKey] }
+          kept.push(view)
+        }
+        source.views = kept
+      }
+      // 4) 独立 LST/LSCT 反演与同化同时给出：以同化为准，反演忽略（此前静默丢弃，现在登记 warning）
+      if (['lst', 'lsct'].includes(scene.inversion?.target)) {
+        warn('LST/LSCT 反演与同化同时给出，本次只做同化，反演已忽略')
+        scene.inversion.target = 'none'
+      }
+    }
+    return { scene, warnings }
+  }
+
   function buildEngineConfig(input, { outputDir, dataDir }) {
-    const scene = migrateScene(input)
+    const scene = sanitizeScene(migrateScene(input)).scene
     if (!scene) throw new Error('缺少影像模拟配置')
     // 步骤 1：过境时刻须为真实存在的 UTC 时刻；无秒时补 :00（见后面 config 的 overpass）。
     const overpass = String(scene.overpass || '').trim()
     const match = OVERPASS.exec(overpass)
     if (!match || !validUtcParts(match)) throw new Error('过境时刻须为存在的 UTC 日期时间，格式 YYYY-MM-DDTHH:MM:SSZ，年份 1900–2200（不接受 2019-02-30、T24:00 等）')
+    if (scene.inversion?.target === 'split-window') {
+      if (assimilationKind(scene) !== 'none') throw new Error('分裂窗反演和同化请分开运行')
+      return {
+        kind: 'stream-image-config', schemaVersion: 2,
+        outputDir: windowsPath(outputDir), dataDir: windowsPath(dataDir),
+        overpass: match[6] ? overpass : overpass.replace(/Z$/, ':00Z'),
+        temperature: { mode: 'rt' },
+        threads: Math.max(0, Math.min(256, Math.trunc(Number(scene.threads) || 0))),
+        inversion: buildSplitWindow(scene.inversion)
+      }
+    }
     // 步骤 2：确定启用哪些模拟。光学、热红外、反演、同化至少启用一个；反演与同化互斥
     // （同化时 inversionTarget 一律为 none）。波段范围：光学 400–2400 nm，热红外 3–20 μm。
-    const opticalEnabled = Boolean(scene.optical?.enabled)
-    const thermalEnabled = Boolean(scene.thermal?.enabled)
+    const target = scene.inversion?.target
+    const laiRetrieval = target === 'lai'
+    const opticalRetrieval = laiRetrieval || target === 'cab'
+    const opticalEnabled = opticalRetrieval || Boolean(scene.optical?.enabled)
+    const thermalEnabled = !opticalRetrieval && Boolean(scene.thermal?.enabled)
     const assimilation = assimilationKind(scene)
+    if (opticalRetrieval && assimilation !== 'none') throw new Error('光学反演和同化请分开运行')
     // The standalone LST / LSCT retrieval stays engine-accessible but is not combined with assimilation.
+    // 2026-12-01: sanitizeScene already dropped the retrieval (with a warning) when both were requested.
     const inversionTarget = assimilation === 'none' && ['lst', 'lsct'].includes(scene.inversion?.target) ? scene.inversion.target : 'none'
     if (!opticalEnabled && !thermalEnabled && inversionTarget === 'none' && assimilation === 'none') throw new Error('请至少启用光学、热红外模拟或同化')
     const opticalBands = opticalEnabled ? bands(scene.optical?.bands, '光学', 400, 2400) : []
     const thermalBands = thermalEnabled ? bands(scene.thermal?.bands, '热红外', 3, 20) : []
+    if (opticalRetrieval && opticalBands.length < 2) throw new Error('反演至少需要两个光学波段')
+    if (target === 'cab' && !opticalBands.some(band => band.center >= 500 && band.center <= 750))
+      throw new Error('叶绿素反演至少需要一个 500–750 nm 光学波段')
     if (opticalEnabled && !opticalBands.length) throw new Error('请至少添加一个光学波段')
     if (thermalEnabled && !thermalBands.length) throw new Error('请至少添加一个热红外波段')
 
@@ -447,9 +648,15 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     // 否则引擎由地表类型栅格的地理参考换算（见 README）。
     const surfaceInput = scene.surface || {}
     const temperatureInput = scene.temperature || {}
-    const mode = temperatureInput.mode === 'eb' ? 'eb' : 'rt'
+    const mode = !opticalRetrieval && temperatureInput.mode === 'eb' ? 'eb' : 'rt'
     const surface = { type: inputField(surfaceInput.type, '地表类型（IGBP）栅格', { constant: false, required: true }) }
+    if (Object.hasOwn(surfaceInput, 'needleLeafModel')) {
+      if (!['Prospect', 'Liberty'].includes(surfaceInput.needleLeafModel)) throw new Error('surface.needleLeafModel 必须为 Prospect 或 Liberty')
+      surface.needleLeafModel = surfaceInput.needleLeafModel
+    }
+    if (target === 'cab') surface.needleLeafModel = 'Prospect'
     for (const [key, label, required] of [['lai', '叶面积指数 LAI', true], ['soilMoisture', '土壤水分 SM', false], ['dem', '高程 DEM', false]]) {
+      if (laiRetrieval && key === 'lai') continue
       if (key === 'soilMoisture' && mode === 'eb' && temperatureInput.soilMoisture?.source !== 'user') continue
       // EB + source=user means the raster is the actual driver; do not let the
       // engine silently fall back to 0.25 when it is missing.
@@ -550,6 +757,8 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           temperatureMethod: temperatureInput.energy?.temperatureMethod || 'robust',
           diffuseFraction: hasNumber(temperatureInput.energy?.diffuseFraction) ? Number(temperatureInput.energy.diffuseFraction) : 0.2,
           enforceSolarLimit: temperatureInput.energy?.enforceSolarLimit !== false,
+          maxUnconvergedFraction: hasNumber(temperatureInput.energy?.maxUnconvergedFraction)
+            ? Number(temperatureInput.energy.maxUnconvergedFraction) : DEFAULT_MAX_UNCONVERGED_FRACTION,
           // FIX(2026-11-24): snow / ice classes are capped at 273.15 K by default; only an explicit false is sent.
           ...(temperatureInput.energy?.iceMelt === false ? { iceMelt: false } : {}),
           spectralBinNm: hasNumber(temperatureInput.energy?.spectralBinNm) ? Number(temperatureInput.energy.spectralBinNm) : 50,
@@ -611,8 +820,15 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       temperature,
       threads: Math.max(0, Math.min(256, Math.trunc(Number(scene.threads) || 0)))
     }
-    if (inversionTarget !== 'none') config.inversion = buildInversion(scene.inversion, inversionTarget)
-    if (assimilation !== 'none') config.assimilation = buildAssimilation(scene.assimilation, assimilation, { thermalEnabled, opticalEnabled })
+    if (opticalRetrieval) {
+      config.inversion = { target, reflectance: existingFile(scene.inversion.reflectance, '地表反射率栅格') }
+      const mask = inputField(scene.inversion.laiMask, '云与无效像元掩膜', { constant: false })
+      if (mask) config.inversion.laiMask = mask
+    } else if (inversionTarget !== 'none') config.inversion = buildInversion(scene.inversion, inversionTarget)
+    if (assimilation !== 'none') {
+      if (scene.assimilation.joint === true && mode !== 'eb') throw new Error('协同同化需要 PixelEB 能量平衡背景场')
+      config.assimilation = buildAssimilation(scene.assimilation, assimilation, { thermalEnabled, opticalEnabled })
+    }
     // Reflected sky of the thermal brightness: omitted = engine "auto" (EB: ERA5 strd; RT: Swinbank clear sky of the
     // shaded component temperature); { mode: 'none' } = legacy; { value } W m-2 or { file, band } overrides.
     const skyInput = scene.skyLongwave
@@ -636,11 +852,14 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     return config
   }
 
-  // Non-blocking findings about a scene: fields the engine mapping does not know and therefore drops silently.
+  // Non-blocking findings about a scene: fields the engine mapping does not know and therefore drops silently, plus every
+  // recoverable input problem that sanitizeScene repaired (2026-12-01, robust-first).
   function sceneWarnings(input) {
     const scene = input?.scene && typeof input.scene === 'object' ? input.scene : input
     const unknown = unknownEnergyFields(scene)
-    return unknown.length ? [`temperature.energy 中的 ${unknown.join('、')} 不是引擎支持的字段，已忽略（请检查拼写）`] : []
+    const warnings = unknown.length ? [`temperature.energy 中的 ${unknown.join('、')} 不是引擎支持的字段，已忽略（请检查拼写）`] : []
+    try { warnings.push(...sanitizeScene(migrateScene(input)).warnings) } catch { /* unmigratable scenes fail in buildEngineConfig */ }
+    return warnings
   }
   // 对外接口：读/写工程、生成引擎配置、生成非阻断性警告。
   return { readProjectFile, saveProjectFile, buildEngineConfig, sceneWarnings }

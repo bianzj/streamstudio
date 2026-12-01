@@ -32,6 +32,8 @@
 import { streamApi } from './api.js'
 import { appStorage } from '../storage.js'
 import { createForcingPanel } from './forcing-panel.js'
+import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from '../energy-convergence.js'
+import { applyStreamShared, readStreamShared } from '../shared-sync.js'
 
 const STORAGE_KEY = 'streamStudioImage'
 const LEGACY_STORAGE_KEYS = ['streamStudioScene', 'histreamStreamScene']
@@ -52,7 +54,6 @@ const THERMAL_PRESETS = {
   broadband: { label: '单波段 10.5 μm', bands: [['TIR', 10.5, 0]] }
 }
 // 模块：运行模式与同化观测类型的显示名（键即写入配置的取值）。
-const RUN_MODES = { simulate: '直接模拟', assimilate: '同化' }
 const ASSIMILATION_OBSERVATIONS = { brightness: '亮温', lst: '地表温度', components: '组分温度' }
 // "file path or constant" text inputs of the run-mode panel.
 const parseSource = (text) => {
@@ -71,6 +72,7 @@ const IGBP = {
 // label 为界面显示名，kind 为产品类别（光学/热红外/通量/不确定度等），
 // unit 为单位，digits 为读数小数位，colormap 为该产品的缺省色带。
 const PRODUCTS = {
+  'analysis_joint.tif': { label: '协同同化 · 分析结果', kind: 'joint', unit: '', digits: 3, colormap: 'viridis' },
   'optical_reflectance.tif': { label: '光学反射率', kind: 'optical', unit: '', digits: 4, colormap: 'gray' },
   'tir_brightness_temperature.tif': { label: '热红外亮温', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
   'tir_surface_temperature.tif': { label: '热红外方向温度', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
@@ -78,6 +80,10 @@ const PRODUCTS = {
   'eb_fluxes.tif': { label: '能量平衡通量', kind: 'flux', unit: 'W m⁻²', digits: 1, colormap: 'rdylbu' },
   'eb_forcing.tif': { label: '气象强迫（过境时刻）', kind: 'forcing', unit: '', digits: 2, colormap: 'viridis' },
   'solar_geometry.tif': { label: '太阳天顶角与方位角', kind: 'angle', unit: '°', digits: 2, colormap: 'viridis' },
+  'cab.tif': { label: '反演 · 叶片叶绿素 Cab', kind: 'cab', unit: 'μg/cm²', digits: 2, colormap: 'viridis' },
+  'cab_qa.tif': { label: 'Cab 质量与残差', kind: 'diagnostics', unit: '', digits: 4, colormap: 'gray' },
+  'lai.tif': { label: '反演 · 叶面积指数 LAI', kind: 'lai', unit: 'm²/m²', digits: 3, colormap: 'viridis' },
+  'lai_qa.tif': { label: 'LAI 质量与残差', kind: 'diagnostics', unit: '', digits: 4, colormap: 'gray' },
   'lst.tif': { label: '反演 · 地表温度 LST', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
   'lst_uncertainty.tif': { label: '反演 · LST 不确定度 1σ', kind: 'sigma', unit: 'K', digits: 3, colormap: 'viridis' },
   'lst_qa.tif': { label: '反演 · LST 质量与残差', kind: 'qa', unit: '', digits: 3, colormap: 'viridis' },
@@ -164,7 +170,32 @@ const COMPONENT_FIELDS = [
   { path: 'temperature.components.leafShaded', label: '阴影叶片 Tch', unit: 'K', required: true, band: true, mode: 'file' }
 ]
 const PACKAGE_FIELD = { path: 'temperature.componentsPackage', label: '组分温度文件', unit: '4 波段 K', required: true, constant: false, mode: 'file' }
-const ALL_FIELDS = [...SURFACE_FIELDS, ...LOCATION_FIELDS, ...GEOMETRY_FIELDS, ...COMPONENT_FIELDS, PACKAGE_FIELD]
+const SPLIT_OBSERVATIONS = [
+  { path: 'inversion.btShort', label: '短波段大气顶亮温', unit: 'K', required: true, constant: false },
+  { path: 'inversion.btLong', label: '长波段大气顶亮温', unit: 'K', required: true, constant: false },
+  { path: 'inversion.waterVapour', label: '柱水汽', unit: 'cm', required: true },
+  { path: 'inversion.vza', label: '观测天顶角', unit: '°', required: true },
+  { path: 'inversion.mask', label: '云与无效像元掩膜', unit: '非零剔除', constant: false }
+].map(spec => ({ ...spec, band: true, mode: 'file' }))
+const SPLIT_EMISSIVITY = [
+  { path: 'inversion.emissivityShort', label: '短波段有效发射率' },
+  { path: 'inversion.emissivityLong', label: '长波段有效发射率' }
+].map(spec => ({ ...spec, required: true, band: true, mode: 'file' }))
+const SPLIT_TIRT = [
+  ['lai', 'LAI', 'm²/m²'], ['soilShort', '短波段土壤发射率', ''], ['soilLong', '长波段土壤发射率', ''],
+  ['leafShort', '短波段叶片发射率', ''], ['leafLong', '长波段叶片发射率', ''],
+  ['sza', '太阳天顶角', '°'], ['saa', '太阳方位角', '°'], ['vaa', '观测方位角', '°']
+].map(([key, label, unit]) => ({ path: 'inversion.tirt.' + key, label, unit, required: true, band: true, mode: 'value' }))
+const RETRIEVALS = {
+  'split-window': { name: '地表温度反演', command: 'lst-inversion' },
+  lai: { name: '叶面积指数反演', command: 'lai-inversion' },
+  cab: { name: '叶绿素反演', command: 'cab-inversion' },
+  lsct: { name: '地表组分温度反演', command: 'lsct-inversion' }
+}
+const LSCT_MASK = SPLIT_OBSERVATIONS.find(item => item.path === 'inversion.mask')
+const LAI_MASK = { path: 'inversion.laiMask', label: '云与无效像元掩膜', unit: '非零剔除', constant: false, mode: 'file' }
+const ALL_FIELDS = [...SURFACE_FIELDS, ...LOCATION_FIELDS, ...GEOMETRY_FIELDS, ...COMPONENT_FIELDS, PACKAGE_FIELD,
+  ...SPLIT_OBSERVATIONS, ...SPLIT_EMISSIVITY, ...SPLIT_TIRT, LAI_MASK]
 
 // 模块：通用小工具（HTML 转义、点分路径读写、文件名/波段名解析）。
 // wavelengthOf 从波段描述中提取形如“@ 665 nm”的中心波长，失败返回 NaN。
@@ -179,11 +210,16 @@ function setPath(object, path, value) {
 const fileName = (path) => String(path || '').split(/[\\/]/).pop()
 const shortBand = (name) => String(name || '').split(/\s+/)[0]
 const wavelengthOf = (name) => Number(String(name).match(/@\s*([0-9.]+)\s*nm/i)?.[1])
+const JOINT_UNITS = ['m²/m²', 'K', 'K', 'K', 'K', 'm³/m³', 'μmol m⁻² s⁻¹']
 const bandLabel = (name) => {
   const text = String(name || '')
   const known = BAND_LABELS.find(([pattern]) => pattern.test(text))
   if (known) return known[1]
   return text.replace(/\s*\(K\)/, '').replace(/ reflectance/, ' 反射率').replace(/ brightness temperature/, ' 亮温').replace(/ surface temperature/, ' 方向温度')
+}
+const jointBandLabel = (name, index) => {
+  const label = index === 0 ? '叶面积指数 LAI' : index === 5 ? '土壤水分' : index === 6 ? 'Vcmax₂₅' : bandLabel(name)
+  return `${label}（${JOINT_UNITS[index]}）`
 }
 const pad = (value) => String(value).padStart(2, '0')
 
@@ -211,7 +247,7 @@ function localToUtc(date, time, timezone) {
 // 说明：旧版热红外组分温度来自 thermal.components，迁移后按 RT 模式（temperature.mode='rt'）处理；
 // 已含 surface 或 overpass 的新格式原样返回。
 function migrateLegacy(scene) {
-  if (!scene || typeof scene !== 'object' || scene.surface || scene.overpass) return scene
+  if (!scene || typeof scene !== 'object' || scene.surface || scene.overpass || (!scene.inputs && !scene.time)) return scene
   const inputs = scene.inputs || {}
   return {
     name: scene.name, outputRoot: scene.outputRoot,
@@ -231,7 +267,7 @@ function defaults() {
   return {
     name: 'image01', outputRoot: '', overpass: `${today}T03:00:00Z`, displayTimezone: 8, threads: 0,
     assimilation: defaultAssimilation(),
-    surface: { type: {}, lai: {}, soilMoisture: {}, dem: {}, latitude: {}, longitude: {} },
+    surface: { type: {}, lai: {}, soilMoisture: {}, dem: {}, latitude: {}, longitude: {}, needleLeafModel: 'Prospect' },
     locationSource: 'georef',
     view: { vza: { value: 0 }, vaa: { value: 0 } },
     region: { enabled: false, startRow: 0, endRow: 1, startColumn: 0, endColumn: 1 },
@@ -255,6 +291,7 @@ function normalizeScene(saved) {
   const scene = migrateLegacy(saved && typeof saved === 'object' ? saved : {}) || {}
   const temperature = scene.temperature || {}
   const form = { ...base, ...scene,
+    inversion: { ...scene.inversion, tirt: { ...scene.inversion?.tirt } },
     surface: { ...base.surface, ...scene.surface }, view: { ...base.view, ...scene.view },
     region: { ...base.region, ...scene.region }, optical: { ...base.optical, ...scene.optical }, thermal: { ...base.thermal, ...scene.thermal },
     temperature: { ...base.temperature, ...temperature, components: { ...base.temperature.components, ...temperature.components },
@@ -265,15 +302,47 @@ function normalizeScene(saved) {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$/.test(String(form.overpass || ''))) form.overpass = base.overpass
   else if (/T\d{2}:\d{2}Z$/.test(form.overpass)) form.overpass = form.overpass.replace(/Z$/, ':00Z')
   for (const field of ALL_FIELDS) setPath(form, field.path, normalizeField(getPath(form, field.path), field.mode))
+  form.surface.needleLeafModel = form.surface.needleLeafModel === 'Liberty' ? 'Liberty' : 'Prospect'
   form.optical.bands = (form.optical.bands || []).map((band) => ({ ...band }))
   form.thermal.bands = (form.thermal.bands || []).map((band) => ({ ...band }))
   form.assimilation = normalizeAssimilation(scene.assimilation, scene.inversion)
-  delete form.inversion
+  form.inversion.target = Object.hasOwn(RETRIEVALS, scene.inversion?.target) ? scene.inversion.target : 'none'
+  const thermalObservations = scene.inversion?.observations
+  form.inversion.observations = Array.isArray(thermalObservations) && thermalObservations.length
+    ? thermalObservations.slice(0, 32).map(normalizeLsctObservation) : [normalizeLsctObservation(), normalizeLsctObservation()]
+  form.inversion.prior = { sd: 5, correlation: 0.25, ...scene.inversion?.prior }
+  form.inversion.window = scene.inversion?.window ?? 3
+  form.inversion.reflectance = String(scene.inversion?.reflectance ?? '')
+  form.inversion.coefficients = String(scene.inversion?.coefficients ?? '')
+  form.inversion.emissivitySource = scene.inversion?.emissivitySource ??
+    (scene.inversion?.emissivityShort || scene.inversion?.emissivityLong ? 'file' : 'tirt')
+  if (form.inversion.emissivitySource !== 'file') form.inversion.emissivitySource = 'tirt'
+  if (form.inversion.target !== 'none') form.assimilation.mode = 'simulate'
   return form
 }
 
+function normalizeLsctObservation(value = {}) {
+  value ??= {}
+  return {
+    kind: value.kind === 'brightness' ? 'brightness' : 'lst',
+    value: normalizeField(value.value, 'file'),
+    vza: normalizeField(value.vza, 'value'),
+    vaa: normalizeField(value.vaa, 'value'),
+    wavelength: value.wavelength ?? 10.5,
+    sigma: value.sigma ?? 1
+  }
+}
+
+function lsctFields(index) {
+  return [
+    { path: 'inversion.observations.' + index + '.value', label: '温度观测', unit: 'K', constant: false },
+    { path: 'inversion.observations.' + index + '.vza', label: '观测天顶角', unit: '°' },
+    { path: 'inversion.observations.' + index + '.vaa', label: '观测方位角', unit: '°' }
+  ].map(spec => ({ ...spec, required: true, band: true }))
+}
+
 function defaultAssimilation() {
-  return { mode: 'simulate', observation: 'brightness', data: '', optical: '', views: [] }
+  return { mode: 'simulate', joint: false, observation: 'brightness', data: '', optical: '', views: [] }
 }
 
 // 作用：把字段对象转成引擎配置的“来源对象”：有文件则 {file[, band]}，有有限数值则 {value}，否则 {}。
@@ -290,6 +359,7 @@ function normalizeAssimilation(saved, legacyInversion) {
   if (saved && typeof saved === 'object' && (saved.mode === 'simulate' || saved.mode === 'assimilate')) {
     return {
       mode: saved.mode,
+      joint: saved.mode === 'assimilate' && saved.joint === true,
       observation: Object.hasOwn(ASSIMILATION_OBSERVATIONS, saved.observation) ? saved.observation : base.observation,
       data: String(saved.data || '').trim(), optical: String(saved.optical || '').trim(),
       views: (Array.isArray(saved.views) ? saved.views : []).slice(0, 16).map((item) => ({
@@ -315,6 +385,14 @@ function exportField(field) {
 function exportScene(form) {
   const scene = structuredClone(form)
   for (const field of ALL_FIELDS) setPath(scene, field.path, exportField(getPath(form, field.path)))
+  if (scene.inversion.emissivitySource === 'tirt') {
+    delete scene.inversion.emissivityShort
+    delete scene.inversion.emissivityLong
+    if (scene.inversion.tirt.hotspot === '') delete scene.inversion.tirt.hotspot
+  } else delete scene.inversion.tirt
+  scene.inversion.observations = form.inversion.observations.map(item => ({
+    ...item, value: exportField(item.value), vza: exportField(item.vza), vaa: exportField(item.vaa)
+  }))
   const packageFile = form.temperature.componentsPackage.file.trim()
   if (packageFile) scene.temperature.components.file = packageFile
   delete scene.temperature.componentsPackage
@@ -502,7 +580,7 @@ function loadDraft() {
 // 输入：toast（消息提示回调）、onClose（返回三维场景工作台的回调）；输出：{ open, openProject, close, command, isOpen }。
 // 说明：工作台的状态（表单、工程、运行任务、栅格缓存、显示参数）都封装在本闭包内，
 // 界面以 innerHTML 重绘 + 事件委托的方式更新，不依赖框架。
-export function createStreamWorkspace({ toast, onClose = () => {} }) {
+export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange = () => {}, onSceneKind = () => {}, onOperationChange = () => {} }) {
   const api = streamApi
   const root = document.getElementById('streamWorkspace')
   const $ = (selector) => root.querySelector(selector)
@@ -521,6 +599,10 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   let jobGeneration = 0
   let rendered = false
   let globalBound = false
+  // 中间窗格的形态：'2d' = 影像地图；'3d' = 外壳里放三维视口（由主界面把三维窗格搬进 #swStage3d）。
+  // 反演/同化时二维与三维共用同一个外壳（左栏 = 该操作的设置，右栏 = 运行与检查），切换只换中间窗格。
+  let centerKind = '2d'
+  let centerSubtitle = ''   // 中间是三维视口时，标题下面显示的三维工程名
   let status = null
   let running = false
   let starting = false
@@ -534,10 +616,18 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   let inspections = new Map()
   let inspectTimer = null
   let inspectToken = 0
+  let inspectionError = ''
+  let historyToken = 0
+  let previousShellState = ''
+  let preflightHtml = null
   let classStats = null
   let logCount = 0
   const diagnostics = new Map()
+  // 栅格缓存：键 = 路径 + 波段 +（可选）文件身份，值为 { promise, bytes }。
+  // 按总字节数（128 MB）淘汰，而不是按条数；键带 mtime/size 时，输入文件被改写后不会命中旧数据。
+  const RASTER_CACHE_BYTES = 128 * 1024 * 1024
   const rasterCache = new Map()
+  let rasterCacheBytes = 0
   const view = { product: '', display: '', colormap: 'gray', stretch: 'p2', manual: null, celsius: false,
     interpolation: 'smooth', layers: [], image: null, scale: 1, x: 0, y: 0, fitted: '', typeLayer: null, token: 0 }
 
@@ -549,22 +639,26 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     root.innerHTML = `
       <header class="sw-header">
         <div class="sw-heading">
-          <div class="sw-brand"><div class="brandLogo" aria-label="RTLab STREAM"><span class="logoLab">RTLab</span><span class="logoSlash" aria-hidden="true"></span><span class="logoStream">STREAM</span></div></div>
-          <button class="button ghost sw-back" type="button" data-action="back" title="返回三维场景工作台"><svg><use href="#i-chevron"/></svg>三维场景</button>
-          <div class="sw-title"><h1>遥感影像模拟 · STREAM</h1><p id="swProject"></p></div>
+          <div class="sw-brand"><div class="brandLogo" aria-label="STREAM STUDIO"><span class="logoLab">STREAM</span><span class="logoSlash" aria-hidden="true"></span><span class="logoStream">STUDIO</span></div></div>
+          <div class="sw-title"><h1>遥感影像模拟</h1><p id="swProject"></p></div>
           <span class="unsaved" id="swDirty" hidden>未保存</span>
         </div>
         <div class="sw-actions">
           <span class="sw-engine" id="swEngine"><i></i><span>正在检测引擎</span></span>
-          <button class="button ghost" type="button" data-action="era5" title="登记与管理逐时气象强迫数据"><svg><use href="#i-layers"/></svg>气象强迫数据</button>
+          <button class="button ghost sw-only-2d" type="button" data-action="era5" title="登记与管理逐时气象强迫数据"><svg><use href="#i-layers"/></svg>气象强迫数据</button>
           <button class="button primary" type="button" data-action="run" id="swRun" title="F5"><svg><use href="#i-play"/></svg><span id="swRunLabel">运行模拟</span></button>
           <button class="button danger" type="button" data-action="stop" id="swStop" disabled><svg><use href="#i-stop"/></svg>停止</button>
         </div>
       </header>
       <div class="sw-body">
         <aside class="sw-params" id="swParams" aria-label="模拟参数"></aside>
-        <section class="sw-stage">
+        <section class="sw-stage" id="swStage">
+          <div class="sw-stage3d" id="swStage3d" hidden></div>
           <div class="sw-toolbar">
+            <div class="segmented scene-kind-switch" role="group" aria-label="场景类型">
+              <button type="button" data-scene-kind="3d" aria-pressed="false" title="三维场景（F7）">三维场景</button>
+              <button type="button" class="active" data-scene-kind="2d" aria-pressed="true">二维影像</button>
+            </div>
             <label class="sw-tool"><span>结果</span><select class="select" id="swProduct" disabled><option>暂无结果</option></select></label>
             <label class="sw-tool"><span>显示</span><select class="select" id="swDisplay" disabled></select></label>
             <label class="sw-tool"><span>色带</span><select class="select" id="swColormap">${Object.entries(COLORMAPS).map(([key, map]) => `<option value="${key}">${map.label}</option>`).join('')}</select></label>
@@ -590,17 +684,33 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
           </div>
         </section>
         <aside class="sw-results" aria-label="运行与统计">
-          <section class="sw-card">
+          <section class="sw-card sw-card-3d" id="swScene3dNote" hidden>
+            <h3 id="swScene3dTitle"></h3>
+            <p class="sw-note" id="swScene3dText"></p>
+            <div class="sw-card-actions">
+              <button class="button ghost" type="button" data-action="operation-simulate">返回模拟</button>
+              <button class="button ghost" type="button" data-action="scene-kind-2d">在二维影像中进行</button>
+            </div>
+          </section>
+          <section class="sw-card sw-only-2d" aria-labelledby="swCheckTitle">
+            <h3 id="swCheckTitle">运行前检查</h3>
+            <p class="sw-note" id="swCheckMode"></p>
+            <details id="swChecks" open>
+              <summary id="swCheckSummary"></summary>
+              <div id="swCheckIssues"></div>
+            </details>
+          </section>
+          <section class="sw-card sw-only-2d">
             <h3>运行</h3>
             <div class="sw-run-state" id="swRunState" data-state="idle"><i></i><strong>尚未运行</strong><span></span></div>
             <div class="sw-progress"><i id="swProgress"></i></div>
             <div class="sw-run-dir"><span id="swRunDir" title="">—</span><button class="icon-button" type="button" data-action="open-output" title="打开输出目录" disabled><svg><use href="#i-folder"/></svg></button></div>
           </section>
-          <section class="sw-card"><h3>像元</h3><dl class="sw-counts" id="swCounts"><div><dt>暂无</dt><dd></dd></div></dl></section>
-          <section class="sw-card"><h3>拉伸与直方图</h3><canvas class="sw-histogram" id="swHistogram" width="300" height="76"></canvas>
+          <section class="sw-card sw-only-2d"><h3>像元</h3><dl class="sw-counts" id="swCounts"><div><dt>暂无</dt><dd></dd></div></dl></section>
+          <section class="sw-card sw-only-2d"><h3>拉伸与直方图</h3><canvas class="sw-histogram" id="swHistogram" width="300" height="76"></canvas>
             <div class="sw-manual" id="swManual"><label>下限<input class="input" type="number" step="any" id="swMin"></label><label>上限<input class="input" type="number" step="any" id="swMax"></label></div></section>
-          <section class="sw-card"><h3>波段统计</h3><div class="sw-table-wrap"><table class="sw-table" id="swBandStats"></table></div></section>
-          <section class="sw-card sw-grow"><h3>分地类统计</h3><p class="sw-note" id="swClassNote">运行后按 IGBP 地类统计当前显示波段。</p><div class="sw-table-wrap"><table class="sw-table" id="swClassStats"></table></div></section>
+          <section class="sw-card sw-only-2d"><h3>波段统计</h3><div class="sw-table-wrap"><table class="sw-table" id="swBandStats"></table></div></section>
+          <section class="sw-card sw-only-2d sw-grow"><h3>分地类统计</h3><p class="sw-note" id="swClassNote">运行后按 IGBP 地类统计当前显示波段。</p><div class="sw-table-wrap"><table class="sw-table" id="swClassStats"></table></div></section>
         </aside>
       </div>
       <div class="sw-modal" id="swEra5" hidden role="dialog" aria-label="气象强迫数据">
@@ -634,7 +744,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       </div>
       <div class="sw-field-file${spec.band ? ' with-band' : ''}">
         <input class="input" id="f-${spec.path}" data-role="file" value="${escapeHtml(value.file)}" placeholder="GeoTIFF 绝对路径" spellcheck="false">
-        ${spec.band ? `<input class="input" data-role="band" type="number" min="0" step="1" value="${escapeHtml(value.band)}" placeholder="波段" title="温度波段序号；留空时单波段取第 1 波段，24 波段按 UTC 小时自动选择">` : ''}
+        ${spec.band ? `<input class="input" data-role="band" type="number" min="0" step="1" value="${escapeHtml(value.band)}" placeholder="波段" title="${spec.path.startsWith('inversion.') ? '波段序号（从 1 开始）' : '温度波段序号；留空时单波段取第 1 波段，24 波段按 UTC 小时自动选择'}">` : ''}
         <button class="icon-button" type="button" data-role="browse" title="选择文件"><svg><use href="#i-folder"/></svg></button>
       </div>
       ${constant ? `<div class="sw-field-value"><input class="input" data-role="value" type="number" step="any" value="${escapeHtml(value.value)}" placeholder="${escapeHtml(spec.placeholder || '')}"><span>${escapeHtml(spec.unit || '')}</span></div>` : ''}
@@ -689,25 +799,27 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     </div>`
   }
 
-  // 作用：生成“运行方式”分组：模式切换、观测类型、观测数据与可选光学反射率路径、附加视角列表。
-  function assimilationGroup() {
+  // 同化设置（左栏）：背景模型 → 更新的量 → 观测。同化与反演一样只从“同化”菜单进入，窗格顶部有“返回直接模拟”，
+  // 窗格里没有运行方式切换，也不放说明文字（2026-12-01）。协同同化由菜单项选择（只用 PixelEB）。
+  function assimilationSettings() {
     const as = form.assimilation
-    const modeButton = (value, label) => `<button type="button" data-run-mode="${value}"${as.mode === value ? ' class="active"' : ''}>${label}</button>`
     const kindButton = (value, label) => `<button type="button" data-assim-observation="${value}"${as.observation === value ? ' class="active"' : ''}>${label}</button>`
+    const modelButton = (value, label) => `<button type="button" data-temperature-mode="${value}"${form.temperature.mode === value ? ' class="active"' : ''}>${label}</button>`
     const path = (key, placeholder) => `<div class="sw-path"><input class="input" data-assim="${key}" value="${escapeHtml(as[key] || '')}" placeholder="${escapeHtml(placeholder)}" spellcheck="false"><button class="icon-button" type="button" data-assim-browse="${key}" title="选择文件"><svg><use href="#i-folder"/></svg></button></div>`
-    return group('assimilation', '运行方式', `
-      <div class="segmented sw-block-seg">${Object.entries(RUN_MODES).map(([key, label]) => modeButton(key, label)).join('')}</div>
-      <div id="swAssimBody"${as.mode === 'assimilate' ? '' : ' hidden'}>
+    return group('assimilation-settings', '同化设置', `
+      <div class="sw-subhead">背景模型</div>
+      <div class="segmented sw-block-seg">${modelButton('rt', 'PixelRT')}${modelButton('eb', 'PixelEB')}</div>
+      <div id="swAssimControls"></div>
+      <div class="sw-subhead">观测</div>
+      <div id="swAssimBody">
         <div class="segmented sw-block-seg sw-seg-3">${Object.entries(ASSIMILATION_OBSERVATIONS).map(([key, label]) => kindButton(key, label)).join('')}</div>
         <label class="sw-row"><span>观测数据</span>${path('data', '')}</label>
-        <label class="sw-row"><span>光学反射率</span>${path('optical', '可选；给出时同时更新 LAI')}</label>
+        <label class="sw-row"><span>光学反射率</span>${path('optical', as.joint ? '必填' : '可选')}</label>
         <div id="swAssimViews"${as.observation === 'brightness' ? '' : ' hidden'}>
           <div class="sw-obs-list" id="swViewList">${as.views.map(viewCard).join('')}</div>
           <div class="sw-obs-actions"><button class="button ghost sw-add" type="button" data-add-view><svg><use href="#i-plus"/></svg>添加其他视角</button></div>
         </div>
-        <p class="sw-hint" id="swAssimHint"></p>
-      </div>
-      <p class="sw-hint" id="swAssimSummary"></p>`)
+      </div>`)
   }
 
   function rerenderViews() {
@@ -715,41 +827,83 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     if (list) list.innerHTML = form.assimilation.views.map(viewCard).join('')
   }
 
-  const assimilating = () => form.assimilation.mode === 'assimilate'
+  const splitWindowActive = () => form.inversion.target === 'split-window'
+  const cabActive = () => form.inversion.target === 'cab'
+  const lsctActive = () => form.inversion.target === 'lsct'
+  const opticalRetrievalActive = () => form.inversion.target === 'lai' || cabActive()
+  const retrievalActive = () => Object.hasOwn(RETRIEVALS, form.inversion.target)
+  const retrievalTitle = () => RETRIEVALS[form.inversion.target].name
+  const opticalRetrievalFields = () => [...GEOMETRY_FIELDS, ...SURFACE_FIELDS.filter(item =>
+    cabActive() || item.path !== 'surface.lai'), LAI_MASK]
+  const assimilating = () => !retrievalActive() && form.assimilation.mode === 'assimilate'
+  const assimilationMode = () => form.assimilation.joint ? 'assimilate-joint' : form.assimilation.mode
+  const splitEmissivityFields = () => form.inversion.emissivitySource === 'tirt' ? SPLIT_TIRT : SPLIT_EMISSIVITY
+  const referenceRasterPath = () => (splitWindowActive() ? form.inversion.btShort : form.surface.type).file.trim()
+
+  // 反演 / 同化的设置（2026-12-01）：直接放在左栏，不另开窗口。左栏 = [该分析特有的设置] + 正向模拟的输入；
+  // 与正向模拟共用的输入（时间、观测几何、地表输入、光学波段）只在左栏出现一份。
+  // Retrieval / assimilation settings live in the left column itself (no extra window), above the shared forward inputs.
+  const analysisActive = () => retrievalActive() || assimilating()
+
+  function selectAnalysis(mode) {
+    if (starting || running) return
+    form.inversion.target = Object.hasOwn(RETRIEVALS, mode) ? mode : 'none'
+    form.assimilation.joint = mode === 'assimilate-joint'
+    form.assimilation.mode = mode === 'assimilate' || form.assimilation.joint ? 'assimilate' : 'simulate'
+    if (form.assimilation.joint) {
+      form.temperature.mode = 'eb'
+      form.optical.enabled = true
+    }
+    if (assimilating() && form.assimilation.observation === 'brightness' && !form.thermal.enabled) enableThermal()
+    renderParams()
+    $('#swParams').scrollTop = 0
+    markDirty()
+    scheduleInspect()
+    onOperationChange(operation())
+  }
 
   // 作用：按当前表单刷新运行方式相关的界面状态（不重绘整个参数栏）。
   // 步骤 1：显隐同化面板与附加视角；步骤 2：按观测类型改写观测文件框的占位提示；
   // 步骤 3：生成同化摘要说明（背景场为 EB 或 RT；更新哪些控制变量）；
   // 步骤 4：改写温度分组标题与运行按钮文案，并按引擎/数据是否就绪启停按钮。
   function syncAssimilationUI() {
-    const summary = $('#swAssimSummary')
     const button = $('#swRun')
     const label = $('#swRunLabel')
-    if (!summary || !button || !label) return
+    const retrieval = retrievalActive()
+    $('[data-action="era5"]').hidden = retrieval
+    if (retrieval) {
+      label.textContent = '运行反演'
+      button.disabled = centerKind === '3d' || running || starting || !(status?.executableExists && status?.dataReady)
+      button.title = centerKind === '3d' ? '三维场景的这项操作尚未接入引擎' : 'F5'
+      return
+    }
+    if (!button || !label) return
     const as = form.assimilation
     const eb = form.temperature.mode === 'eb'
     const on = assimilating()
-    $('#swAssimBody').hidden = !on
-    $('#swAssimViews').hidden = as.observation !== 'brightness'
-    for (const item of root.querySelectorAll('[data-run-mode]')) item.classList.toggle('active', item.dataset.runMode === as.mode)
+    // 同化的观测设置（观测类型、数据、附加视角）只在同化时渲染在左栏里。
+    const views = $('#swAssimViews')
+    if (views) views.hidden = as.observation !== 'brightness'
     for (const item of root.querySelectorAll('[data-assim-observation]')) item.classList.toggle('active', item.dataset.assimObservation === as.observation)
     const dataInput = $('[data-assim="data"]')
-    if (dataInput) dataInput.placeholder = as.observation === 'brightness'
-      ? `亮温 GeoTIFF，${form.thermal.bands.length || 'N'} 个波段，依次对应热红外波段`
-      : as.observation === 'lst' ? '地表温度 GeoTIFF，1 个波段（K）' : '组分温度 GeoTIFF，4 个波段 Tss/Tsh/Tcs/Tch（K）'
-    const hint = $('#swAssimHint')
-    if (on) {
-      const controls = eb ? '土壤水分与 Vcmax（组分温度由能量平衡给出）' : '四组分温度 Tss/Tsh/Tcs/Tch'
-      summary.textContent = `同化${ASSIMILATION_OBSERVATIONS[as.observation]}：以${eb ? 'EB 能量平衡' : 'RT 给定组分温度'}为背景，更新${controls}${as.optical ? ' 与 LAI' : ''}；输出 analysis_* 与 background_*，模拟影像按分析场生成。`
-      hint.textContent = '观测为 NaN 的像元视为缺测。观测误差、背景误差与迭代参数使用内置默认值；雅可比由模型内置的可微算子精确给出。'
-    } else summary.textContent = '直接模拟：按温度来源正向生成光学与热红外影像。'
+    if (dataInput) dataInput.placeholder = as.observation === 'brightness' ? '亮温 GeoTIFF'
+      : as.observation === 'lst' ? '地表温度 GeoTIFF（K）' : '组分温度 GeoTIFF（4 波段，K）'
+    const model = eb ? 'PixelEB' : 'PixelRT'
+    // “更新的量”：随背景模型变化（RT：四组分温度；EB：土壤水分、Vcmax25；有光学反射率观测时都加 LAI；协同同化：LAI、土壤水分、Vcmax25）。
+    const controlsBox = $('#swAssimControls')
+    if (controlsBox && on) {
+      const chips = as.joint ? ['LAI', '土壤水分', 'Vcmax25']
+        : eb ? ['土壤水分', 'Vcmax25', ...(as.optical ? ['LAI'] : [])]
+          : ['Tss', 'Tsh', 'Tcs', 'Tch', ...(as.optical ? ['LAI'] : [])]
+      controlsBox.innerHTML = `<div class="sw-control-chips"><span class="sw-control-title">更新的量</span>${chips.map(item => `<i>${item}</i>`).join('')}</div>`
+    }
+    const settingsSummary = $('[data-summary="assimilation-settings"]')
+    if (settingsSummary) settingsSummary.textContent = on ? (as.joint ? `${model} · 协同` : model) : ''
     const temperatureTitle = root.querySelector('[data-group="temperature"] .sw-group-toggle')
     if (temperatureTitle) temperatureTitle.lastChild.textContent = on ? '背景场' : '温度来源'
-    label.textContent = on ? '运行同化' : '运行模拟'
-    button.title = 'F5'
-    button.disabled = running || !(status?.executableExists && status?.dataReady)
-    const element = $('[data-summary="assimilation"]')
-    if (element) element.textContent = on ? `同化 · ${ASSIMILATION_OBSERVATIONS[as.observation]}` : '直接模拟'
+    label.textContent = on ? (as.joint ? '运行协同同化' : '运行同化') : '运行模拟'
+    button.disabled = centerKind === '3d' || running || starting || !(status?.executableExists && status?.dataReady)
+    button.title = centerKind === '3d' ? '三维场景的这项操作尚未接入引擎' : 'F5'
   }
 
   // 作用：处理运行方式面板内的 input 事件（观测路径、视角字段）；返回值表示事件是否已被本面板消费。
@@ -758,6 +912,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     const target = event.target
     if (target.dataset.assim) {
       form.assimilation[target.dataset.assim] = target.value.trim()
+      scheduleInspect()
       markDirty()
       syncAssimilationUI()
       return true
@@ -767,6 +922,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     const item = form.assimilation.views[Number(card.dataset.view)]
     const field = target.dataset.viewField
     item[field] = field === 'data' ? target.value.trim() : parseSource(target.value)
+    scheduleInspect()
     markDirty()
     return true
   }
@@ -774,18 +930,11 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // 作用：处理运行方式面板内的点击（切换模式/观测类型、添加或删除视角、浏览文件）；返回值表示是否已消费。
   // 说明：附加视角上限 16 个，与 normalizeAssimilation 的截断一致。
   async function onAssimilationClick(button) {
-    if (button.dataset.runMode) {
-      form.assimilation.mode = button.dataset.runMode
-      // Brightness assimilation reads one band per thermal band, so the thermal bands must be active.
-      if (assimilating() && form.assimilation.observation === 'brightness' && !form.thermal.enabled) enableThermal()
-      markDirty()
-      syncAssimilationUI()
-      return true
-    }
     if (button.dataset.assimObservation) {
       form.assimilation.observation = button.dataset.assimObservation
       if (form.assimilation.observation === 'brightness' && !form.thermal.enabled) enableThermal()
       markDirty()
+      scheduleInspect()
       syncAssimilationUI()
       return true
     }
@@ -876,15 +1025,118 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
         <p class="sw-hint">EB 从过境前第 N 个整点时次（逐时气象强迫）起推进到过境时刻，缺省 ${DEFAULT_SPINUP_NODES}，范围 0–240；与表面热历史保留的 7 h 对应，空气温度已对结果约束很强，不必起转太久。起点永远相对过境时刻往前数，不是固定的 00 UTC 或固定的 24 h；数据包不覆盖时从其最早时次起算并提示。</p>
         <p class="sw-hint" id="swEbWindow"></p>
         <p class="sw-field-info" id="swEbWarn"></p>
+        <label class="sw-row"><span>未收敛可疑阈值（%）</span><input class="input" data-path="temperature.energy.maxUnconvergedFraction" data-number data-percent type="number" min="1" max="100" step="any" value="${escapeHtml((t.energy?.maxUnconvergedFraction ?? DEFAULT_MAX_UNCONVERGED_FRACTION) * 100)}"></label>
+        <p class="sw-hint">每个时次按有效像元统计。低于 1% 按通过记录；超过该阈值的时次标注为结果可疑，仍然保留结果并继续运行。</p>
       </div>`)
   }
 
   // 作用：重绘左侧参数栏，各分组顺序：模拟模式 → 运行方式 → 位置与过境时刻 → 观测几何 → 地表输入
   // → 温度来源 → 光学波段 → 热红外波段 → 计算范围；随后同步各分组状态与提示。
+  function lsctObservationCard(item, index) {
+    const prefix = 'inversion.observations.' + index
+    return `<div class="sw-obs">
+      <div class="sw-obs-head"><span class="sw-obs-title">热红外观测 ${index + 1}</span>
+        <button class="icon-button" type="button" data-lsct-remove="${index}" title="删除观测"${form.inversion.observations.length <= 2 ? ' disabled' : ''}>×</button>
+      </div>
+      <label class="sw-row"><span>观测类型</span><select class="select" data-path="${prefix}.kind">
+        <option value="lst"${item.kind === 'lst' ? ' selected' : ''}>分裂窗地表温度</option>
+        <option value="brightness"${item.kind === 'brightness' ? ' selected' : ''}>已做大气校正的亮温</option>
+      </select></label>
+      <div class="sw-row-3">
+        <label><span>等效波长（μm）</span><input class="input" data-path="${prefix}.wavelength" data-number type="number" step="any" value="${escapeHtml(item.wavelength)}"></label>
+        <label><span>观测误差 σ（K）</span><input class="input" data-path="${prefix}.sigma" data-number type="number" step="any" value="${escapeHtml(item.sigma)}"></label>
+      </div>
+      ${lsctFields(index).map(fieldRow).join('')}
+    </div>`
+  }
+
   function renderParams() {
     const { date, time } = overpassParts()
-    // STREAM 工程独立：所有输入只属于本影像模拟工程，不读取三维工程的 shared 段。
-    const inputLabel = '<div class="sw-group-label"><span>影像模拟输入</span><small>独立工程</small></div>'
+    // 与正向模拟共用的输入分组。直接模拟 / 同化时完整出现；反演时按需要出现，每项只出现一份。
+    // reduced：反演只需要过境时刻——运行时位置固定按地表类型的地理参考换算、经纬度输入被丢弃（见 runPayload），
+    // 所以反演时不提供“输入经纬度”，免得给出一个无效选项。
+    const locationGroup = (reduced = false) => group('location', '位置与过境时刻', `
+        ${reduced ? '' : `<div class="segmented sw-block-seg" data-location>
+          <button type="button" data-location-source="georef"${form.locationSource !== 'input' ? ' class="active"' : ''}>由地表类型的地理参考换算</button>
+          <button type="button" data-location-source="input"${form.locationSource === 'input' ? ' class="active"' : ''}>输入经纬度</button>
+        </div>
+        <div id="swLocationFields"${form.locationSource === 'input' ? '' : ' hidden'}>${LOCATION_FIELDS.map(fieldRow).join('')}</div>`}
+        <div class="sw-row-3">
+          <label><span>过境日期（UTC）</span><input class="input" data-overpass="date" type="date" value="${escapeHtml(date)}"></label>
+          <label><span>过境时刻（UTC）</span><input class="input" data-overpass="time" type="time" step="1" value="${escapeHtml(time)}"></label>
+          <label><span>显示时区</span><input class="input" data-path="displayTimezone" data-number type="number" min="-12" max="14" step="0.5" value="${escapeHtml(form.displayTimezone)}"></label>
+        </div>
+        <p class="sw-hint" id="swLocalTime"></p>
+        <p class="sw-hint">一次模拟对应一个过境时刻。太阳位置按 NREL SPA 逐像元计算。</p>
+        ${reduced ? '<p class="sw-hint">位置按地表类型栅格的地理参考换算。</p>' : ''}
+        <p class="sw-hint sw-shared-note">经纬度与时区在切换到三维场景时同步过去（只同步改动过的项）；过境时刻只属于二维影像。</p>`)
+    const geometryGroup = () => group('geometry', '观测几何', GEOMETRY_FIELDS.map(fieldRow).join('') + '<p class="sw-hint">方位角从正北顺时针；相对方位角 = 观测方位角 − 太阳方位角。</p><p class="sw-hint sw-shared-note">常数形式的观测天顶角/方位角在切换到三维场景时同步过去；栅格形式不同步。</p>')
+    // skipLai：叶面积指数反演里 LAI 是待反演量，不在输入里出现。
+    const surfaceGroup = (skipLai = false) => group('surface', '地表输入', SURFACE_FIELDS.filter(item => !(skipLai && item.path === 'surface.lai')).map(fieldRow).join('') +
+        `<label class="sw-row"><span>针叶林光谱（IGBP 1、3）</span><select class="select" data-path="surface.needleLeafModel">
+          <option value="Prospect"${form.surface.needleLeafModel === 'Prospect' ? ' selected' : ''}>PROSPECT</option>
+          <option value="Liberty"${form.surface.needleLeafModel === 'Liberty' ? ' selected' : ''}>LIBERTY</option>
+        </select></label>` + '<p class="sw-hint">地表类型栅格决定模拟网格与坐标系，其余栅格须与之同网格。17 水体与 18/255 填充值不参与光学计算；城市（13）按不透水地面 + 绿地冠层的四组分处理。</p><p class="sw-hint sw-shared-note">高程 DEM 只用于本影像模拟工程。</p>')
+    const opticalBody = `
+        <label class="sw-row"><span>传感器</span>${presetSelect('optical')}</label>
+        ${bandTable('optical')}
+        <button class="button ghost sw-add" type="button" data-add-band="optical"><svg><use href="#i-plus"/></svg>添加波段</button>`
+    const inputLabel = '<div class="sw-group-label"><span>影像模拟输入</span><small>二维影像</small></div>'
+
+    if (retrievalActive()) {
+      // 反演：左栏 = 该反演特有的设置 + 与正向模拟共用的输入（每项只出现一份）。不再另开窗口。
+      const shared = [locationGroup(true)]
+      if (lsctActive()) shared.push(surfaceGroup())
+      else if (opticalRetrievalActive()) shared.push(geometryGroup(), surfaceGroup(!cabActive()),
+        group('optical', '光学波段', opticalBody + '<p class="sw-hint">400–2400 nm，按高斯光谱响应与参考太阳光谱加权平均。</p>'))
+      let specific = ''
+      if (lsctActive()) {
+        specific = [
+          group('lsct-observations', '热红外观测', `
+            <p class="sw-hint">所有视角须配准到同一网格。两视角估计四组分依赖背景和窗口约束，请检查输出 QA。</p>
+            ${form.inversion.observations.map(lsctObservationCard).join('')}
+            <button class="button ghost sw-add" type="button" data-lsct-add${form.inversion.observations.length >= 32 ? ' disabled' : ''}><svg><use href="#i-plus"/></svg>添加热红外观测</button>
+            ${fieldRow(LSCT_MASK)}`),
+          group('lsct-prior', '四组分温度背景', COMPONENT_FIELDS.map(fieldRow).join('') + `
+            <label class="sw-row"><span>背景误差 σ（K）</span><input class="input" data-path="inversion.prior.sd" data-number type="number" step="any" value="${escapeHtml(form.inversion.prior.sd)}"></label>
+            <label class="sw-row"><span>背景相关系数</span><input class="input" data-path="inversion.prior.correlation" data-number type="number" step="any" value="${escapeHtml(form.inversion.prior.correlation)}"></label>
+            <label class="sw-row"><span>同地类窗口</span><select class="select" data-path="inversion.window" data-number>${[1, 3, 5, 7, 9].map(width => `<option value="${width}"${Number(form.inversion.window) === width ? ' selected' : ''}>${width} × ${width}</option>`).join('')}</select></label>`)
+        ].join('')
+      } else if (opticalRetrievalActive()) {
+        specific = group('lai-observations', '地表反射率', `
+          <p class="sw-hint">输入经大气校正的地表方向反射率（0–1）。GeoTIFF 波段顺序须与下方光学波段表一致。${cabActive() ? ' Cab 为单位叶面积的叶绿素含量。请提供 LAI 和至少一个 500–750 nm 波段。' : ''}</p>
+          <label class="sw-row"><span>地表反射率 GeoTIFF</span><div class="sw-path"><input class="input" data-path="inversion.reflectance" value="${escapeHtml(form.inversion.reflectance)}" spellcheck="false"><button class="icon-button" type="button" data-lai-reflectance title="选择反射率文件"><svg><use href="#i-folder"/></svg></button></div></label>
+          ${fieldRow(LAI_MASK)}`)
+      } else if (splitWindowActive()) {
+        const tirt = form.inversion.emissivitySource === 'tirt'
+        specific = [
+          group('split-window', '地表温度反演', `
+            <p class="sw-hint">广义分裂窗 · 每次处理一个视角。输入已配准至短波段亮温网格。</p>
+            <label class="sw-row"><span>分裂窗系数</span>
+              <div class="sw-path"><input class="input" data-path="inversion.coefficients" value="${escapeHtml(form.inversion.coefficients)}" placeholder="JSON 或 SLSTR 旧版 TXT" spellcheck="false">
+                <button class="icon-button" type="button" data-split-coefficients title="选择系数文件"><svg><use href="#i-folder"/></svg></button></div>
+            </label>
+            ${SPLIT_OBSERVATIONS.map(fieldRow).join('')}`),
+          group('split-emissivity', '热红外发射率', `
+            <div class="segmented sw-block-seg">
+              <button type="button" data-split-source="file"${tirt ? '' : ' class="active"'}>导入 TiRT 发射率</button>
+              <button type="button" data-split-source="tirt"${tirt ? ' class="active"' : ''}>TiRT 均匀冠层</button>
+            </div>
+            ${splitEmissivityFields().map(fieldRow).join('')}
+            ${tirt ? `<label class="sw-row"><span>热点参数</span><input class="input" data-path="inversion.tirt.hotspot" data-number type="number" step="any" min="0" max="1" value="${escapeHtml(form.inversion.tirt.hotspot ?? '')}" placeholder="默认 0.1"></label>` : ''}`)
+        ].join('')
+      }
+      $('#swParams').innerHTML = `<div class="sw-analysis-bar"><button class="button ghost sw-back-simulation" type="button" data-action="simulate">返回直接模拟</button></div>
+        <div class="sw-group-label"><span>${escapeHtml(retrievalTitle())}</span><small>反演设置</small></div>` +
+        specific + inputLabel + shared.join('')
+      syncAssimilationUI()
+      renderInspections()
+      renderPreflight()
+      return
+    }
+
+    // 直接模拟 / 同化：左栏是完整的正向模拟输入；同化时，观测设置紧接在“运行方式”下面。
+    // 二维影像自己的工程文件：除纬度、经度、时区、常数观测角（切换场景类型时按 shared-sync.js 的规则同步）外，输入只属于本工程。
     const modeCards = `<div class="sw-mode-label">模拟模式<small>决定组分温度来源</small></div>
       <div class="sw-mode-cards">
         <button type="button" class="mode-card${form.temperature.mode === 'rt' ? ' active' : ''}" data-temperature-mode="rt">
@@ -894,32 +1146,18 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
           <svg><use href="#i-sun"/></svg><span>EB · 气象强迫能量平衡</span><small>逐时次求解四组分温度</small>
         </button>
       </div>`
+    // 同化时：背景模型选择并入“同化设置”，顶部的“模拟模式”卡片不再单独出现；“背景场”紧跟其后，其余是共用的正向输入。
+    const analysing = assimilating()
     $('#swParams').innerHTML = [
-      modeCards,
-      assimilationGroup(),
+      analysing ? '<div class="sw-analysis-bar"><button class="button ghost sw-back-simulation" type="button" data-action="simulate">返回直接模拟</button></div>' : modeCards,
+      analysing ? assimilationSettings() : '',
+      analysing ? temperatureGroup() : '',
       inputLabel,
-      group('location', '位置与过境时刻', `
-        <div class="segmented sw-block-seg" data-location>
-          <button type="button" data-location-source="georef"${form.locationSource !== 'input' ? ' class="active"' : ''}>由地表类型的地理参考换算</button>
-          <button type="button" data-location-source="input"${form.locationSource === 'input' ? ' class="active"' : ''}>输入经纬度</button>
-        </div>
-        <div id="swLocationFields"${form.locationSource === 'input' ? '' : ' hidden'}>${LOCATION_FIELDS.map(fieldRow).join('')}</div>
-        <div class="sw-row-3">
-          <label><span>过境日期（UTC）</span><input class="input" data-overpass="date" type="date" value="${escapeHtml(date)}"></label>
-          <label><span>过境时刻（UTC）</span><input class="input" data-overpass="time" type="time" step="1" value="${escapeHtml(time)}"></label>
-          <label><span>显示时区</span><input class="input" data-path="displayTimezone" data-number type="number" min="-12" max="14" step="0.5" value="${escapeHtml(form.displayTimezone)}"></label>
-        </div>
-        <p class="sw-hint" id="swLocalTime"></p>
-        <p class="sw-hint">一次模拟对应一个过境时刻。太阳位置按 NREL SPA 逐像元计算。</p>
-        <p class="sw-hint sw-shared-note">经纬度、时区与过境时刻只属于本影像模拟工程。</p>`),
-      group('geometry', '观测几何', GEOMETRY_FIELDS.map(fieldRow).join('') + '<p class="sw-hint">方位角从正北顺时针；相对方位角 = 观测方位角 − 太阳方位角。</p><p class="sw-hint sw-shared-note">观测天顶角/方位角只属于本影像模拟工程。</p>'),
-      group('surface', '地表输入', SURFACE_FIELDS.map(fieldRow).join('') + '<p class="sw-hint">地表类型栅格决定模拟网格与坐标系，其余栅格须与之同网格。17 水体与 18/255 填充值不参与光学计算；城市（13）按不透水地面 + 绿地冠层的四组分处理。</p><p class="sw-hint sw-shared-note">高程 DEM 只用于本影像模拟工程。</p>'),
-      temperatureGroup(),
-      group('optical', '光学波段', `
-        <label class="sw-row"><span>传感器</span>${presetSelect('optical')}</label>
-        ${bandTable('optical')}
-        <button class="button ghost sw-add" type="button" data-add-band="optical"><svg><use href="#i-plus"/></svg>添加波段</button>
-        <p class="sw-hint">400–2400 nm，按高斯光谱响应与参考太阳光谱加权平均。</p>`, { toggle: 'optical.enabled' }),
+      locationGroup(),
+      geometryGroup(),
+      surfaceGroup(),
+      analysing ? '' : temperatureGroup(),
+      group('optical', '光学波段', opticalBody + '<p class="sw-hint">400–2400 nm，按高斯光谱响应与参考太阳光谱加权平均。</p>', { toggle: 'optical.enabled' }),
       group('thermal', '热红外波段', `
         <label class="sw-row"><span>传感器</span>${presetSelect('thermal')}</label>
         ${bandTable('thermal')}
@@ -944,7 +1182,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // 输入：当前 form、数据包列表 packs、栅格探测结果 inspections；无返回值。
   function syncGroups() {
     for (const kind of ['optical', 'thermal']) {
-      $(`[data-group="${kind}"]`)?.classList.toggle('disabled', !form[kind].enabled)
+      $(`[data-group="${kind}"]`)?.classList.toggle('disabled', !form[kind].enabled && !(kind === 'optical' && opticalRetrievalActive()))
     }
     const t = form.temperature
     const moistureRow = $('[data-field="surface.soilMoisture"]')
@@ -988,11 +1226,18 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       if (element) element.textContent = text
     }
     syncAssimilationUI()
+    renderPreflight()
   }
 
   // 作用：刷新顶部工程名、工程路径与“未保存”标记。
   function renderHeader() {
     if (!rendered) return
+    if (centerKind === '3d') {   // 中间是三维视口：标题下面是三维工程，“未保存”属于二维表单，不显示
+      $('#swProject').textContent = centerSubtitle
+      $('#swProject').title = centerSubtitle
+      $('#swDirty').hidden = true
+      return
+    }
     const name = form.name || project?.name || '影像模拟工程'
     $('#swProject').textContent = project?.path ? `${name}　${project.path}` : `${name}（尚未保存为工程）`
     $('#swProject').title = project?.path || ''
@@ -1008,6 +1253,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     appStorage.setItem(STORAGE_KEY, JSON.stringify(exportScene(form)))
     renderHeader()
     syncGroups()
+    notifyShell()
   }
 
   // 作用：输入路径变化后延迟 350 ms 再探测栅格，合并连续输入。
@@ -1019,16 +1265,22 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // 作用：向服务端探测所有已填写的栅格文件（尺寸、坐标系、波段数、数据类型），结果存入 inspections。
   // 说明：用 inspectToken 丢弃过期响应，避免慢请求覆盖新的结果；失败时清空探测结果而不报错。
   async function inspectInputs() {
+    clearTimeout(inspectTimer)
     const token = ++inspectToken
-    const paths = [...new Set(ALL_FIELDS.map((spec) => getPath(form, spec.path)).filter((field) => field.mode === 'file' && field.file.trim()).map((field) => field.file.trim()))]
-    if (!paths.length) { inspections = new Map(); renderInspections(); return }
+    const paths = [...new Set(activeRasters().map((item) => item.path))]
+    inspectionError = ''
+    if (!paths.length) { inspections = new Map(); renderInspections(); renderPreflight(); return }
     try {
-      const { rasters } = await api.inspect(paths)
+      // /inspect accepts 32 paths per request. Multi-view assimilation can exceed this limit.
+      const batches = []
+      for (let i = 0; i < paths.length; i += 32) batches.push(api.inspect(paths.slice(i, i + 32).map(projectInputPath)))
+      const rasters = (await Promise.all(batches)).flatMap((batch) => batch.rasters)
       if (token !== inspectToken) return
       inspections = new Map(rasters.map((info, index) => [paths[index], info]))
-    } catch {
+    } catch (error) {
       if (token !== inspectToken) return
       inspections = new Map()
+      inspectionError = error.message || '探测服务不可用'
     }
     renderInspections()
     syncGroups()
@@ -1052,13 +1304,13 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // 作用：把探测提示写入各输入字段行，并清除上一次校验留下的 invalid 标记。
   function renderInspections() {
     if (!rendered) return
-    const reference = inspections.get(form.surface.type.file.trim())
-    for (const spec of ALL_FIELDS) {
+    const reference = inspections.get(referenceRasterPath())
+    for (const spec of lsctActive() ? [...ALL_FIELDS, ...form.inversion.observations.flatMap((_, i) => lsctFields(i))] : ALL_FIELDS) {
       const row = $(`[data-field="${spec.path}"]`)
       if (!row) continue
       const field = getPath(form, spec.path)
       const info = row.querySelector('[data-role="info"]')
-      const result = field.mode === 'file' && field.file.trim() ? describeRaster(inspections.get(field.file.trim()), spec.path === 'surface.type' ? null : reference) : { text: '', level: '' }
+      const result = field.mode === 'file' && field.file.trim() ? describeRaster(inspections.get(field.file.trim()), (spec.path === 'surface.type' || spec.path === 'inversion.btShort') ? null : reference) : { text: '', level: '' }
       info.textContent = result.text
       info.dataset.level = result.level
       row.classList.remove('invalid')
@@ -1073,20 +1325,19 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     if (forcing.onInput(event)) return
     if (onAssimilationInput(event)) return
     if (target.dataset.overpass) {
-      const { date, time } = overpassParts()
-      const next = target.dataset.overpass === 'date' ? { date: target.value, time } : { date, time: target.value }
-      const clock = String(next.time || '').length === 5 ? `${next.time}:00` : String(next.time || '')
-      if (/^\d{4}-\d{2}-\d{2}$/.test(next.date) && /^\d{2}:\d{2}:\d{2}$/.test(clock)) {
-        form.overpass = `${next.date}T${clock}Z`
-        markDirty()
-      }
+      const date = $('[data-overpass="date"]').value
+      const time = $('[data-overpass="time"]').value
+      const clock = time.length === 5 ? time + ':00' : time
+      form.overpass = date && time ? date + 'T' + clock + 'Z' : ''
+      markDirty()
       return
     }
     if (target.dataset.path) {
-      const value = target.type === 'checkbox' ? target.checked : target.dataset.number !== undefined ? (target.value === '' ? '' : Number(target.value)) : target.value
+      const value = target.type === 'checkbox' ? target.checked : target.dataset.number !== undefined
+        ? (target.value === '' ? '' : Number(target.value) / (target.dataset.percent === undefined ? 1 : 100)) : target.value
       setPath(form, target.dataset.path, value)
       if (target.dataset.path === 'region.enabled') $('#swRegion').hidden = !value
-      if (target.dataset.path === 'optical.enabled' || target.dataset.path === 'thermal.enabled' || target.dataset.path === 'temperature.spinupHours') syncGroups()
+      if (target.dataset.path === 'thermal.enabled') scheduleInspect()
       markDirty()
       return
     }
@@ -1119,6 +1370,34 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     const button = event.target.closest('button')
     if (!button) return
     if (await onAssimilationClick(button)) return
+    if (button.hasAttribute('data-lsct-add') || button.hasAttribute('data-lsct-remove')) {
+      const observations = form.inversion.observations
+      if (button.hasAttribute('data-lsct-add') && observations.length < 32) observations.push(normalizeLsctObservation())
+      else if (button.hasAttribute('data-lsct-remove') && observations.length > 2) observations.splice(Number(button.dataset.lsctRemove), 1)
+      renderParams()
+      markDirty()
+      scheduleInspect()
+      return
+    }
+    if (button.dataset.splitSource) {
+      form.inversion.emissivitySource = button.dataset.splitSource
+      renderParams()
+      markDirty()
+      scheduleInspect()
+      return
+    }
+    if (button.hasAttribute('data-split-coefficients') || button.hasAttribute('data-lai-reflectance')) {
+      const coefficients = button.hasAttribute('data-split-coefficients')
+      try {
+        const picked = await api.pick(coefficients ? 'coefficients' : 'file')
+        const input = $(coefficients ? '[data-path="inversion.coefficients"]' : '[data-path="inversion.reflectance"]')
+        if (picked?.path && input) {
+          input.value = picked.path
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+      } catch (error) { toast('无法打开选择窗口', error.message, 'error') }
+      return
+    }
     const groupElement = button.closest('.sw-group')
     if (button.classList.contains('sw-group-toggle')) {
       const open = !groupElement.classList.contains('open')
@@ -1139,6 +1418,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       for (const item of root.querySelectorAll('[data-location-source]')) item.classList.toggle('active', item === button)
       $('#swLocationFields').hidden = form.locationSource !== 'input'
       markDirty()
+      scheduleInspect()
       return
     }
     const choice = [['temperatureMode', 'temperature-mode'], ['componentsSource', 'components-source'], ['moistureSource', 'moisture-source']]
@@ -1146,6 +1426,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     if (choice) {
       const [key, attribute] = choice
       const value = button.dataset[key]
+      if (key === 'temperatureMode' && (starting || running)) return
       if (key === 'temperatureMode') form.temperature.mode = value
       else if (key === 'componentsSource') form.temperature.components.source = value
       else form.temperature.soilMoisture.source = value
@@ -1154,6 +1435,12 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       $('#swEb').hidden = form.temperature.mode !== 'eb'
       $('#swComponentFields').hidden = form.temperature.components.source === 'package'
       $('#swComponentPackage').hidden = form.temperature.components.source !== 'package'
+      // 协同同化只用 PixelEB：同化时改选 PixelRT，就退回普通同化并提示。
+      if (key === 'temperatureMode' && value === 'rt' && assimilating() && form.assimilation.joint) {
+        form.assimilation.joint = false
+        toast('已改为普通同化', '协同同化需要 PixelEB 背景模型')
+      }
+      if (key === 'temperatureMode') syncAssimilationUI()
       markDirty()
       scheduleInspect()
       return
@@ -1216,6 +1503,10 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // 说明：EB 且土壤水分取自气象强迫时不再要求地表土壤水分；仅 RT 且启用热红外或同化时才需要组分温度输入；
   // 经纬度仅在“输入经纬度”时必填。
   function fieldsInUse() {
+    if (splitWindowActive()) return [...SPLIT_OBSERVATIONS, ...splitEmissivityFields()]
+    if (opticalRetrievalActive()) return opticalRetrievalFields()
+    if (lsctActive()) return [...SURFACE_FIELDS, ...COMPONENT_FIELDS, LSCT_MASK,
+      ...form.inversion.observations.flatMap((_, i) => lsctFields(i))]
     const t = form.temperature
     const fields = [...SURFACE_FIELDS.filter((spec) => spec.path !== 'surface.soilMoisture' || !(t.mode === 'eb' && t.soilMoisture.source === 'era5')),
       ...GEOMETRY_FIELDS.map((spec) => spec), ...(form.locationSource === 'input' ? LOCATION_FIELDS.map((spec) => ({ ...spec, required: true })) : [])]
@@ -1223,48 +1514,185 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     return fields
   }
 
-  // 作用：运行前校验表单，返回问题文本数组（空数组表示通过），并给缺失字段行加 invalid 标记。
-  // 步骤 1：必填输入与文件是否存在；步骤 2：波段与同化观测配置；步骤 3：EB 的起转节点数与气象数据包。
-  function validate() {
-    const problems = []
-    const flag = (path, message) => { problems.push(message); $(`[data-field="${path}"]`)?.classList.add('invalid') }
-    for (const row of root.querySelectorAll('.sw-field.invalid')) row.classList.remove('invalid')
-    if (!form.surface.type.file.trim()) flag('surface.type', '缺少地表类型栅格')
+  function projectInputPath(path) {
+    const value = path.trim().replace(/^"|"$/g, '')
+    if (!project?.path || /^(?:[A-Za-z]:[\\/]|[\\/])/.test(value)) return value
+    return project.path.replace(/[^\\/]+$/, '') + value
+  }
+
+  function activeRasters() {
+    const rasters = []
+    function add(path, label, selector, bands) {
+      if (path?.trim()) rasters.push({ path: path.trim(), label, selector, bands })
+    }
     for (const spec of fieldsInUse()) {
       const field = getPath(form, spec.path)
-      if (spec.required && spec.path !== 'surface.type' && (field.mode === 'file' || spec.constant === false ? !field.file.trim() : field.value === '')) flag(spec.path, `缺少${spec.label}`)
-      const info = field.mode === 'file' && field.file.trim() ? inspections.get(field.file.trim()) : null
-      if (info && !info.exists) flag(spec.path, `${spec.label}：${info.error || '文件不存在'}`)
+      if (field.mode === 'file') add(field.file, spec.label, '[data-field="' + spec.path + '"]', spec === PACKAGE_FIELD ? 4 : undefined)
+    }
+    if (opticalRetrievalActive()) add(form.inversion.reflectance, '地表反射率', '[data-path="inversion.reflectance"]')
+    if (assimilating()) {
+      const as = form.assimilation
+      const thermalBands = form.thermal.bands.length
+      add(as.data, ASSIMILATION_OBSERVATIONS[as.observation] + '观测', '[data-assim="data"]',
+        as.observation === 'brightness' ? thermalBands : as.observation === 'components' ? 4 : 1)
+      add(as.optical, '光学反射率观测', '[data-assim="optical"]', form.optical.bands.length)
+      if (as.observation === 'brightness') as.views.forEach((view, index) => {
+        if (!view.data) return
+        const prefix = '[data-view="' + index + '"] '
+        add(view.data, '附加视角 ' + (index + 1) + ' 亮温', prefix + '[data-view-field="data"]', thermalBands)
+        for (const key of ['vza', 'vaa']) add(view[key]?.file, '附加视角 ' + (index + 1) + ' ' + key.toUpperCase(), prefix + '[data-view-field="' + key + '"]')
+      })
+    }
+    return rasters
+  }
+
+  // Location selectors refer to the actual inputs used for submission. The same issues drive
+  // the live check, its jump links and the final validation immediately before a run.
+  function validate() {
+    const problems = []
+    const flag = (selector, message) => problems.push({ selector, message })
+    for (const spec of fieldsInUse()) {
+      const field = getPath(form, spec.path)
+      if (spec.required && (spec.constant === false || field.mode === 'file' ? !field.file.trim() : field.value === ''))
+        flag('[data-field="' + spec.path + '"]', '缺少' + spec.label)
+      if (field.mode === 'value' && field.value !== '') {
+        const limits = { 'view.vza': [0, 90], 'view.vaa': [-360, 360], 'surface.latitude': [-90, 90], 'surface.longitude': [-180, 360] }[spec.path]
+        if (limits && (field.value < limits[0] || (spec.path === 'view.vza' ? field.value >= limits[1] : field.value > limits[1])))
+          flag('[data-field="' + spec.path + '"]', spec.label + '须在 ' + limits.join('–') + '°' + (spec.path === 'view.vza' ? '（不含 90°）' : ' 之间'))
+      }
+      if (spec.band && field.mode === 'file' && field.file) {
+        const count = inspections.get(field.file.trim())?.bands
+        const band = Number(field.band || 0)
+        if (!Number.isInteger(band) || band < 0 || (count && band > count))
+          flag('[data-field="' + spec.path + '"] [data-role="band"]', spec.label + '的波段序号无效')
+        else if (count && !band && count !== 1 && (splitWindowActive() || count !== 24))
+          flag('[data-field="' + spec.path + '"] [data-role="band"]', spec.label + '文件有 ' + count + ' 个波段，请指定序号')
+      }
+    }
+    const reference = inspections.get(referenceRasterPath())
+    for (const item of activeRasters()) {
+      const info = inspections.get(item.path)
+      const result = describeRaster(info, reference)
+      if (result.level === 'error') flag(item.selector, item.label + '：' + result.text)
+      else if (info?.bands && item.bands && info.bands < item.bands)
+        flag(item.selector, item.label + '至少需要 ' + item.bands + ' 个波段，文件有 ' + info.bands + ' 个')
+    }
+    if (splitWindowActive()) {
+      if (!String(form.inversion.coefficients || '').trim())
+        flag('[data-path="inversion.coefficients"]', '请选择匹配的分裂窗系数文件')
+      if (!Number.isFinite(Date.parse(form.overpass))) flag('[data-overpass="date"]', '请填写过境日期和时刻（UTC）')
+      return problems
+    }
+    if (lsctActive()) {
+      if (!Number.isFinite(Date.parse(form.overpass))) flag('[data-overpass="date"]', '请填写过境日期和时刻（UTC）')
+      const range = (value, low, high) => value !== '' && Number(value) >= low && Number(value) <= high
+      for (const [i, item] of form.inversion.observations.entries()) {
+        const prefix = '[data-path="inversion.observations.' + i
+        if (item.vza.mode === 'value' && (!range(item.vza.value, 0, 90) || Number(item.vza.value) === 90))
+          flag('[data-field="inversion.observations.' + i + '.vza"]', '观测天顶角须在 [0, 90)°')
+        if (item.vaa.mode === 'value' && !range(item.vaa.value, -360, 360))
+          flag('[data-field="inversion.observations.' + i + '.vaa"]', '观测方位角须在 −360–360°')
+        if (!range(item.wavelength, 3, 20)) flag(prefix + '.wavelength"]', '等效波长须在 3–20 μm')
+        if (!range(item.sigma, 0.01, 10)) flag(prefix + '.sigma"]', '观测误差须在 0.01–10 K')
+      }
+      if (!range(form.inversion.prior.sd, 0.1, 100)) flag('[data-path="inversion.prior.sd"]', '背景误差须在 0.1–100 K')
+      if (!range(form.inversion.prior.correlation, 0, 0.95)) flag('[data-path="inversion.prior.correlation"]', '背景相关系数须在 0–0.95')
+      return problems
+    }
+    if (opticalRetrievalActive()) {
+      if (!form.inversion.reflectance.trim()) flag('[data-path="inversion.reflectance"]', '请选择地表反射率 GeoTIFF')
+      const bands = inspections.get(form.inversion.reflectance.trim())?.bands
+      if (bands && bands !== form.optical.bands.length)
+        flag('[data-path="inversion.reflectance"]', '地表反射率的栅格波段数须与光学波段表相同')
+      if (form.optical.bands.length < 2) flag('[data-add-band="optical"]', '反演至少需要两个光学波段')
+      if (cabActive() && !form.optical.bands.some(band => band.center >= 500 && band.center <= 750))
+        flag('[data-add-band="optical"]', '叶绿素反演至少需要一个 500–750 nm 光学波段')
     }
     const as = form.assimilation
-    if (!form.optical.enabled && !form.thermal.enabled && !assimilating()) problems.push('请至少启用光学或热红外波段')
+    if (!opticalRetrievalActive() && !form.optical.enabled && !form.thermal.enabled && !assimilating())
+      flag('[data-path="optical.enabled"]', '请至少启用光学或热红外波段')
     if (assimilating()) {
-      const label = ASSIMILATION_OBSERVATIONS[as.observation]
-      if (!as.data) problems.push(`同化${label}需要观测数据文件`)
-      if (as.observation === 'brightness' && !form.thermal.enabled) problems.push('同化亮温需要启用热红外波段（观测文件每个波段对应一个热红外波段）')
-      if (as.optical && !form.optical.enabled) problems.push('光学反射率观测需要启用光学波段')
-      if (as.observation === 'brightness')
-        as.views.forEach((item, index) => {
-          if (!item.data) return
-          if (!item.vza.file && item.vza.value === undefined) problems.push(`附加视角 ${index + 1} 缺少天顶角`)
-          if (!item.vaa.file && item.vaa.value === undefined) problems.push(`附加视角 ${index + 1} 缺少方位角`)
-        })
+      if (!as.data) flag('[data-assim="data"]', '同化' + ASSIMILATION_OBSERVATIONS[as.observation] + '需要观测数据文件')
+      if (as.joint && form.temperature.mode !== 'eb') flag('[data-temperature-mode="eb"]', '协同同化需要 PixelEB 能量平衡背景场')
+      if (as.joint && !as.optical) flag('[data-assim="optical"]', '协同同化需要光学反射率观测')
+      if (as.observation === 'brightness' && !form.thermal.enabled) flag('[data-path="thermal.enabled"]', '同化亮温需要启用热红外波段')
+      if (as.optical && !form.optical.enabled) flag('[data-path="optical.enabled"]', '光学反射率观测需要启用光学波段')
+      if (as.observation === 'brightness') as.views.forEach((item, index) => {
+        if (!item.data) return
+        for (const [key, label] of [['vza', '天顶角'], ['vaa', '方位角']]) {
+          if (!item[key].file && item[key].value === undefined)
+            flag('[data-view="' + index + '"] [data-view-field="' + key + '"]', '附加视角 ' + (index + 1) + ' 缺少' + label)
+        }
+      })
     }
-    if (form.optical.enabled && !form.optical.bands.length) problems.push('请至少添加一个光学波段')
-    if (form.thermal.enabled && !form.thermal.bands.length) problems.push('请至少添加一个热红外波段')
-    if (!Number.isFinite(Date.parse(form.overpass))) problems.push('请填写过境日期和时刻（UTC）')
+    for (const [kind, label, low, high] of [['optical', '光学', 400, 2400], ['thermal', '热红外', 3, 20]]) {
+      if (opticalRetrievalActive() ? kind !== 'optical' : !form[kind].enabled) continue
+      const table = '[data-bands="' + kind + '"]'
+      const bands = form[kind].bands
+      if (!bands.length) flag('[data-add-band="' + kind + '"]', '请至少添加一个' + label + '波段')
+      if (bands.length > 64) flag('[data-group="' + kind + '"] .sw-group-toggle', label + '波段不能超过 64 个')
+      bands.forEach((band, index) => {
+        const row = table + ' [data-index="' + index + '"] '
+        if (band.center === '' || !(band.center >= low && band.center <= high))
+          flag(row + '[data-band="center"]', label + '第 ' + (index + 1) + ' 带中心波长须为 ' + low + '–' + high + (kind === 'optical' ? ' nm' : ' μm'))
+        if (band.fwhm === '' || !(band.fwhm >= 0 && band.fwhm <= high - low) || (kind === 'thermal' && band.fwhm > 2 * (band.center - 0.1)))
+          flag(row + '[data-band="fwhm"]', label + '第 ' + (index + 1) + ' 带半高宽无效')
+      })
+    }
+    if (!Number.isFinite(Date.parse(form.overpass))) flag('[data-overpass="date"]', '请填写过境日期和时刻（UTC）')
+    if (opticalRetrievalActive()) return problems
+    if (form.region.enabled) {
+      for (const [start, end, label] of [['startRow', 'endRow', '行'], ['startColumn', 'endColumn', '列']]) {
+        const a = form.region[start], b = form.region[end]
+        if (a === '' || !Number.isInteger(Number(a)) || Number(a) < 0) flag('[data-path="region.' + start + '"]', '起始' + label + '须为非负整数')
+        if (b === '' || !Number.isInteger(Number(b)) || Number(b) <= Number(a)) flag('[data-path="region.' + end + '"]', '结束' + label + '须为大于起点的整数')
+      }
+    }
     const t = form.temperature
     if (t.mode === 'eb') {
       const pack = packs.find((item) => item.path === t.era5.pack)
-      if (Number.isNaN(spinupNodes(t.spinupHours))) problems.push('起转节点数须在 0–240 之间（留空使用缺省 7）')
-      problems.push(...forcing.problems().map((text) => `气象强迫：${text}`))
-      // 站点 CSV 来源不需要数据包；其余来源必须选择数据包，选中且索引可读时再校验其时段与变量。
+      if (Number.isNaN(spinupNodes(t.spinupHours))) flag('[data-path="temperature.spinupHours"]', '起转节点数须在 0–240 之间')
+      for (const text of forcing.problems()) flag('[data-fm-source]', '气象强迫：' + text)
       if (!forcing.isStation()) {
-        if (!t.era5.pack) problems.push('EB 模式请选择气象数据包')
-        else if (pack) problems.push(...packProblems(pack, form.overpass, t.soilMoisture.source, t.spinupHours).map((text) => `气象强迫：${text}`))
+        if (!t.era5.pack) flag('[data-era5-pack]', 'EB 模式请选择气象数据包')
+        else if (pack) for (const text of packProblems(pack, form.overpass, t.soilMoisture.source, t.spinupHours))
+          flag('[data-era5-pack]', '气象强迫：' + text)
       }
     }
     return problems
+  }
+
+  function renderPreflight() {
+    if (!rendered) return
+    const issues = validate()
+    const name = retrievalActive() ? 'PixelRT' : form.temperature.mode === 'eb' ? 'PixelEB' : 'PixelRT'
+    const method = retrievalActive() ? retrievalTitle() : assimilating()
+      ? (form.assimilation.joint ? '协同同化' : ASSIMILATION_OBSERVATIONS[form.assimilation.observation] + '同化')
+      : '直接模拟'
+    const threads = Number(form.threads) > 0 ? form.threads + ' 线程' : '全部线程'
+    $('#swCheckMode').textContent = [name, method, 'CPU · ' + threads].join('　')
+    const files = [...new Set(activeRasters().map((item) => item.path))]
+    const pending = files.filter((path) => !inspections.has(path)).length
+    const parts = [issues.length ? issues.length + ' 项输入待处理' : '已检查表单必填项']
+    if (files.length) parts.push(inspectionError ? '栅格探测失败' : pending ? pending + ' 个栅格待探测' : files.length + ' 个栅格已探测')
+    if (!retrievalActive() && form.temperature.mode === 'eb' && !forcing.isStation() && form.temperature.era5.pack && !packs.some((p) => p.path === form.temperature.era5.pack))
+      parts.push('气象包索引未核实')
+    $('#swCheckSummary').textContent = parts.join(' · ')
+    const list = $('#swCheckIssues')
+    const html = issues.map(({ selector, message }) =>
+      '<p><button class="text-button" type="button" data-check-target="' + escapeHtml(selector) + '">' + escapeHtml(message) + '</button></p>').join('')
+    if (preflightHtml !== html) { list.innerHTML = html; preflightHtml = html }
+  }
+
+  function focusCheck(selector) {
+    const target = $(selector)
+    if (!target) return
+    const group = target.closest('.sw-group')
+    group?.classList.add('open')
+    group?.querySelector('.sw-group-toggle')?.setAttribute('aria-expanded', 'true')
+    const field = target.matches('[data-field]') ? target.querySelector(target.dataset.mode === 'file' ? '[data-role="file"]' : '[data-role="value"]') : target
+    field?.scrollIntoView({ block: 'nearest' })
+    field?.focus({ preventScroll: true })
   }
 
   // 作用：由表单生成提交给服务端的运行负载（场景配置 + projectPath）。
@@ -1274,17 +1702,44 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     const scene = exportScene(form)
     if (scene.locationSource !== 'input') { delete scene.surface.latitude; delete scene.surface.longitude }
     delete scene.outputRoot
-    // DEFERRED[低] 可维护性: projectPath 被放进 scene（streamApi.run 再包成 { scene }），服务端 submitRun 读的是 data.projectPath，所以服务端按工程推导输出目录的分支永远不会执行，实际依赖这里用字符串拼出的 outputRoot；两端各有一套推导逻辑；建议：只在服务端按工程路径推导，前端以顶层字段传 projectPath —— 需要同时改 streamApi.run 的请求体形状和服务端读取方式，属改变现有 POST 语义，本轮不动
-    const projectPath = project?.path || ''
-    if (projectPath) {
-      const separator = projectPath.includes('\\') ? '\\' : '/'
-      scene.outputRoot = `${projectPath.replace(/[\\/][^\\/]*$/, '')}${separator}output`
-    }
+    const { projectPath, outputRoot } = historyContext()
+    if (outputRoot) scene.outputRoot = outputRoot
     delete scene.optical.preset
     delete scene.thermal.preset
-    delete scene.inversion
+    if (retrievalActive()) {
+      delete scene.inversion.emissivitySource
+      delete scene.assimilation
+      if (lsctActive()) {
+        scene.temperature.mode = 'rt'
+        scene.temperature.components.source = 'fields'
+        delete scene.temperature.components.file
+        scene.optical.enabled = false
+        scene.thermal.enabled = false
+      }
+      if (opticalRetrievalActive() || lsctActive()) {
+        delete scene.surface.latitude
+        delete scene.surface.longitude
+        scene.locationSource = 'georef'
+        delete scene.region
+      }
+    } else delete scene.inversion
     if (scene.assimilation?.mode !== 'assimilate') delete scene.assimilation
     return { ...scene, projectPath }
+  }
+
+  function historyContext() {
+    const projectPath = project?.path || ''
+    return { projectPath, outputRoot: projectPath ? projectInputPath('output') : '' }
+  }
+
+  async function openHistoryRun(outputDir) {
+    if (!project?.path || starting || running) throw new Error('请在已保存且空闲的像元工程中打开历史运行')
+    // An idle job may still be reading its final result. Its reply must not replace this selection.
+    const generation = projectGeneration, job = ++jobGeneration, token = ++historyToken
+    const info = await api.runInfo(outputDir)
+    if (generation !== projectGeneration || job !== jobGeneration || token !== historyToken || root.hidden)
+      throw new Error('当前工程或运行已切换')
+    showRun(info)
   }
 
   // 模块：工程的新建、保存、打开。工程存放场景配置（stream-project.json），运行输出放在工程目录下的 output。
@@ -1307,10 +1762,14 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     jobGeneration += 1
     inspectToken += 1
     clearTimeout(inspectTimer)
+    inspectionError = ''
     currentJob = null
     currentJobOutput = null
     pendingEvents = []
     starting = false
+    // 工程切换后旧栅格不再可信（路径可能复用），连同字节计数一起清空。
+    rasterCache.clear()
+    rasterCacheBytes = 0
     setRunning(false)
   }
 
@@ -1348,11 +1807,12 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       else {
         const picked = await api.pick('folder')
         if (!picked?.path || !isCurrent()) return
-        // DEFERRED[低] 可维护性: 靠匹配中文错误文本 /已存在$/ 判断“文件已存在”，服务端改动文案就会让覆盖确认失效；建议：服务端返回结构化错误码（如 { code: 'EEXIST' }），前端按错误码判断 —— 需服务端新增错误码字段，属改变现有接口语义，本轮不动
         try { result = await api.saveProject({ ...data, directory: picked.path, overwrite: false }) }
         catch (error) {
           if (!isCurrent()) return
-          if (!/已存在$/.test(error.message) || !window.confirm(`${picked.path} 中已有影像模拟工程，是否覆盖？`)) throw error
+          // 结构化错误码优先；旧服务端仍可能只给中文文案，保留文本匹配作为过渡。
+          const exists = error.code === 'EEXIST' || /已存在$/.test(String(error.message || ''))
+          if (!exists || !window.confirm(`${picked.path} 中已有影像模拟工程，是否覆盖？`)) throw error
           result = await api.saveProject({ ...data, directory: picked.path, overwrite: true })
         }
       }
@@ -1410,26 +1870,36 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // 步骤 3：重新探测输入并校验，不通过则提示并终止；步骤 4：提交任务，记下任务 id 与输出目录；
   // 步骤 5：回放任务 id 确定前缓存的事件。每个异步步骤后都检查 isCurrent，避免切换工程后串扰。
   async function startRun() {
+    // 中间是三维视口时，外壳里的表单描述的是二维影像，不能悄悄去跑二维（运行按钮已禁用，这里拦住 F5）。
+    if (centerKind === '3d') { toast('三维场景的这项操作尚未接入引擎', '现在需要的话，可以在二维影像中进行', 'error'); return }
     // Reserve this project's submission before any asynchronous preparation.
     if (running || starting) return
-    starting = true
+    if (!rendered) show()
+    setStarting(true)
     const generation = projectGeneration
     const jobToken = ++jobGeneration
     view.token += 1
     const isCurrent = () => generation === projectGeneration && jobToken === jobGeneration
-    if (!project?.path) {
+    if (!retrievalActive() && !project?.path) {
       await saveProject(false)
       if (!isCurrent()) return
-      if (!project?.path) { starting = false; return }
+      if (!project?.path) { setStarting(false); return }
     }
     await inspectInputs()
     if (!isCurrent()) return
     const problems = validate()
     if (problems.length) {
-      toast('参数不完整', problems.slice(0, 3).join('；'), 'error')
-      for (const problem of problems) addLog(problem, 'error')
-      starting = false
+      toast('参数不完整', problems.slice(0, 3).map((item) => item.message).join('；'), 'error')
+      for (const problem of problems) addLog(problem.message, 'error')
+      $('#swChecks').open = true
+      focusCheck(problems[0].selector)
+      setStarting(false)
       return
+    }
+    if (!project?.path) {
+      await saveProject(false)
+      if (!isCurrent()) return
+      if (!project?.path) { setStarting(false); return }
     }
     try {
       clearLog()
@@ -1442,9 +1912,17 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       if (!isCurrent()) return
       currentJob = job.id
       currentJobOutput = job.outputDir || null
+      if (job.duplicate) {
+        // 服务端按配置摘要去重：同一输出根 + 同一场景已有任务时返回既有任务，不再排新任务。
+        addLog('同一配置已在运行或排队，已复用现有任务')
+        toast('已有相同任务', '同一配置正在运行或排队，已切换到该任务')
+        await refreshStatus()
+        return
+      }
       setRunning(true)
       setRunState('running', status?.running ? '等待中' : '启动引擎', 0)
-      addLog(`开始运行（${form.temperature.mode === 'eb' ? 'EB · 气象强迫能量平衡' : 'RT · 已知组分温度'}${assimilating() ? ` + 同化${ASSIMILATION_OBSERVATIONS[form.assimilation.observation]}` : ''}）`)
+      if (retrievalActive()) addLog('开始' + retrievalTitle())
+      else addLog(`开始运行（${form.temperature.mode === 'eb' ? 'EB · 气象强迫能量平衡' : 'RT · 已知组分温度'}${assimilating() ? ` + 同化${ASSIMILATION_OBSERVATIONS[form.assimilation.observation]}` : ''}）`)
       const buffered = pendingEvents.filter((event) => event.job?.id === job.id)
       pendingEvents = []
       for (const event of buffered) handleEvent(event)
@@ -1458,15 +1936,35 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       setRunState('failed', '未能启动')
       addLog(error.message, 'error')
       toast('无法开始模拟', error.message, 'error')
-    } finally { if (isCurrent()) starting = false }
+    } finally { if (isCurrent()) setStarting(false) }
   }
 
   // 作用：设置运行中标记，并联动“运行/停止”按钮（引擎或参数目录未就绪时运行按钮保持禁用）。
   function setRunning(value) {
     running = value
+    notifyShell()
     if (!rendered) return
-    $('#swRun').disabled = value || !(status?.executableExists && status?.dataReady)
+    $('#swRun').disabled = centerKind === '3d' || starting || value || !(status?.executableExists && status?.dataReady)
     $('#swStop').disabled = !value
+  }
+
+  function setStarting(value) {
+    starting = value
+    setRunning(running)
+  }
+
+  function workspaceStatus() {
+    return { mode: retrievalActive() ? 'rt' : form.temperature.mode, running: running || starting }
+  }
+
+  function notifyShell() {
+    if (!rendered) return
+    const state = workspaceStatus()
+    const key = [state.mode, state.running, root.hidden].join('/')
+    if (key !== previousShellState) {
+      previousShellState = key
+      onModeChange(state.mode)
+    }
   }
 
   // 作用：更新右侧“运行”卡片的状态点、主文案、细节和进度条（progress 为 0–100 的百分数，非数值时保持不变）。
@@ -1491,7 +1989,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       const ready = status.executableExists && status.dataReady
       const engine = $('#swEngine')
       engine.dataset.state = ready ? 'ready' : 'missing'
-      engine.querySelector('span').textContent = ready ? 'STREAM 就绪' : '未找到引擎'
+      engine.querySelector('span').textContent = ready ? 'SE 就绪' : '未找到引擎'
       engine.title = ready ? status.executable : `未找到 ${status.executable} 或 stream-defined 参数目录，请先运行 npm run build:engine`
       const output = $('[data-path="outputRoot"]')
       if (output) output.placeholder = status.defaultOutputRoot
@@ -1550,13 +2048,19 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       renderProducts([])
       return
     }
-    const label = { completed: '完成', failed: '失败', stopped: '已停止', running: '运行中' }[run.status] || run.status
+    const completed = ['completed', 'non_converged'].includes(run.status)
+    const label = { completed: '完成', non_converged: '完成（有未收敛像元）', convergence_aborted: '超过未收敛阈值，已中止',
+      failed: '失败', stopped: '已停止', running: '运行中' }[run.status] || run.status
+    const flagged = run.convergenceNodes?.find(node => node.convergenceStatus === 'aborted')
+      ?? run.convergenceNodes?.filter(node => node.convergenceStatus === 'warning')
+        .reduce((worst, node) => !worst || node.unconvergedFraction > worst.unconvergedFraction ? node : worst, null)
+    const convergenceDetail = flagged ? `未收敛 ${flagged.failedUnits}/${flagged.totalUnits}（${convergencePercent(flagged.unconvergedFraction)}），阈值 ${convergencePercent(flagged.maxUnconvergedFraction)}` : ''
     const when = run.startedAt ? new Date(run.startedAt).toLocaleString('zh-CN', { hour12: false }) : ''
-    setRunState(run.status === 'completed' ? 'done' : run.status === 'running' ? 'running' : 'failed', label, run.status === 'completed' ? 100 : undefined,
-      [when, run.elapsed ? `耗时 ${(run.elapsed / 1000).toFixed(1)} s` : ''].filter(Boolean).join('，'))
+    setRunState(completed ? 'done' : run.status === 'running' ? 'running' : 'failed', label, completed ? 100 : undefined,
+      [when, run.elapsed ? `耗时 ${(run.elapsed / 1000).toFixed(1)} s` : '', convergenceDetail].filter(Boolean).join('，'))
     renderCounts(run.summary)
     renderProducts(run.products || [])
-    if (run.status === 'completed') void loadClassStats(run.outputDir)
+    if (completed) void loadClassStats(run.outputDir)
   }
 
   // 作用：把运行摘要 summary 渲染成“像元”卡片的键值表（过境时刻、温度来源、EB/反演/同化统计、网格、各类像元数）。
@@ -1572,7 +2076,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
         ...(Number.isFinite(temperature.spinupNodesUsed) ? [['起转时次', temperature.spinupNodesUsed < temperature.spinupNodesRequested ? `${temperature.spinupNodesUsed}（请求 ${temperature.spinupNodesRequested}，数据包不足）` : temperature.spinupNodesUsed]] : []),
         ['EB 求解像元', temperature.solvedPixels],
         ['过境时刻收敛', temperature.convergedPixels], ['水体（气象强迫 skt）', temperature.waterPixels]] : []),
-      ...(summary.inversion ? [['反演', `${String(summary.inversion.target || '').toUpperCase()} · ${(summary.inversion.observations || []).length} 个观测`],
+      ...(summary.inversion ? [['反演', `${summary.inversion.method === 'split-window' ? 'LST · 广义分裂窗' : String(summary.inversion.target || '').toUpperCase() + ' · ' + (summary.inversion.observations || []).length + ' 个观测'}`],
         ['反演成功', summary.inversion.counts?.retrievedPixels], ['反演失败', summary.inversion.counts?.failedPixels],
         ['云/掩膜', summary.inversion.counts?.cloudPixels],
         ['平均残差', Number.isFinite(summary.inversion.meanResidualK) ? `${summary.inversion.meanResidualK.toFixed(3)} K` : '—'],
@@ -1582,9 +2086,11 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
         const as = summary.assimilation
         const kinds = { brightness: '亮温', lst: '地表温度', components: '组分温度' }
         const k = (value) => Number.isFinite(value) ? `${value.toFixed(3)} K` : '—'
-        return [['运行方式', `同化${kinds[as.observation] || ''} · ${as.background === 'eb' ? 'EB 背景' : 'RT 背景'}`],
+        return [['运行方式', as.joint ? `协同同化 · 光学反射率与${kinds[as.observation] || '热红外观测'}` :
+          `同化${kinds[as.observation] || ''} · ${as.background === 'eb' ? 'EB 背景' : 'RT 背景'}`],
           ['控制变量', (as.controls || []).join('、')],
-          ['同化像元', as.analysedPixels], ['无观测', as.noObservationPixels], ['失败', as.failedPixels], ['未收敛', as.notConvergedPixels],
+          as.joint ? ['协同同化有效像元', as.joint.validPixels] : ['同化像元', as.analysedPixels],
+          ['无观测', as.noObservationPixels], ['失败', as.failedPixels], ['未收敛', as.notConvergedPixels],
           ['平均 O−B', k(as.meanOmbK)], ['平均 O−A', k(as.meanOmaK)],
           ['平均 DFS', Number.isFinite(as.meanDegreesOfFreedom) ? as.meanDegreesOfFreedom.toFixed(2) : '—'], ['信息量不足', as.lowSupportPixels]]
       })() : []),
@@ -1629,7 +2135,8 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       return
     }
     const sameFile = tiffs.find((path) => fileName(path) === fileName(view.product))
-    const keep = tiffs.includes(view.product) ? view.product : sameFile || tiffs[0]
+    const joint = tiffs.find((path) => fileName(path) === 'analysis_joint.tif')
+    const keep = tiffs.includes(view.product) ? view.product : joint || sameFile || tiffs[0]
     select.value = keep
     void selectProduct(keep, Boolean(sameFile))
   }
@@ -1673,7 +2180,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
         if (bands) options.push({ value: `rgb:${composite.key}`, label: `${composite.label}（${bands.map((index) => shortBand(names[index])).join('/')}）` })
       }
     }
-    names.forEach((name, index) => options.push({ value: `band:${index}`, label: bandLabel(name) }))
+    names.forEach((name, index) => options.push({ value: `band:${index}`, label: info.kind === 'joint' ? jointBandLabel(name, index) : bandLabel(name) }))
     const display = $('#swDisplay')
     display.innerHTML = options.map((option) => `<option value="${option.value}">${escapeHtml(option.label)}</option>`).join('')
     if (!(keepDisplay && options.some((option) => option.value === view.display))) view.display = options[0]?.value || 'band:0'
@@ -1687,20 +2194,38 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     await showView()
   }
 
-  // 作用：栅格缓存（键为“路径#波段”，值为 Promise）。超过 24 条时按插入顺序淘汰最早的条目。
-  // DEFERRED[中] 性能: 缓存按条目数（24）而不是字节数限制，每条最多是 2048×2048 的 Float32（约 16 MB）加上直方图/统计，最坏情况常驻约 400 MB 渲染进程内存；缓存键只有路径和波段，同一路径的输入文件（如 typeFile）被改写后仍显示旧数据；建议：按总字节数做 LRU（例如 128 MB），切换运行时清空，键里加入文件 mtime/size —— 需要引入新的容量上限常量并改缓存键（要额外请求文件 mtime/size 字段），属数值常量与接口契约变更，本轮不动
+  // 作用：栅格缓存（键为“路径#波段#文件身份”，值为 Promise）。按总字节数做 LRU，超过 128 MB 淘汰最旧条目。
+  const rasterEntryBytes = (raster) => (raster?.data?.byteLength || 0) + (Array.isArray(raster?.histogram) ? raster.histogram.length * 8 : 0)
+
+  function evictRasters() {
+    if (rasterCacheBytes <= RASTER_CACHE_BYTES) return
+    for (const [key, entry] of [...rasterCache]) {
+      if (rasterCacheBytes <= RASTER_CACHE_BYTES) break
+      if (!entry.bytes) continue // 还在读取的条目先不计费，等它完成后再淘汰
+      rasterCacheBytes -= entry.bytes
+      rasterCache.delete(key)
+    }
+  }
+
   function rememberRaster(key, promise) {
-    rasterCache.set(key, promise)
-    while (rasterCache.size > 24) rasterCache.delete(rasterCache.keys().next().value)
+    const entry = { promise, bytes: 0 }
+    rasterCache.set(key, entry)
+    promise.then((raster) => {
+      entry.bytes = rasterEntryBytes(raster)
+      rasterCacheBytes += entry.bytes
+      evictRasters()
+    }).catch(() => { rasterCache.delete(key) })
     return promise
   }
 
   // 作用：读取某产品某波段的栅格（带缓存）：服务端返回 base64 的 float32，解码为 data（Float32Array，无数据像元按非有限值处理），
   // 同时携带宽高、统计量（minimum/maximum 与 p1/p2/p98/p99 分位数）、直方图、波段名、坐标系和像元大小。
-  // 说明：读取失败时撤销缓存项，便于重试。
-  function raster(path, band) {
-    const key = `${path}#${band}`
-    if (rasterCache.has(key)) return rasterCache.get(key)
+  // 说明：读取失败时撤销缓存项，便于重试；stamp（可选）来自 inspect，用于让缓存感知输入文件被改写。
+  function raster(path, band, stamp) {
+    const identity = stamp ? `#${stamp.mtimeMs}:${stamp.size}` : ''
+    const key = `${path}#${band}${identity}`
+    const cached = rasterCache.get(key)
+    if (cached) return cached.promise
     return rememberRaster(key, api.raster(path, band).then((result) => ({ ...result, data: decodeFloat32(result.values), values: undefined }))
       .catch((error) => { rasterCache.delete(key); throw error }))
   }
@@ -1749,7 +2274,11 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // unitLabel 给出当前单位文字。
   const toDisplay = (value) => view.celsius && productInfo().kind === 'thermal' ? value - 273.15 : value
   const fromDisplay = (value) => view.celsius && productInfo().kind === 'thermal' ? value + 273.15 : value
-  const unitLabel = () => productInfo().kind === 'thermal' ? (view.celsius ? '°C' : 'K') : productInfo().unit
+  const unitLabel = () => {
+    const info = productInfo()
+    if (info.kind === 'joint') return JOINT_UNITS[Number(view.display.split(':')[1])] || ''
+    return info.kind === 'thermal' ? (view.celsius ? '°C' : 'K') : info.unit
+  }
 
   // 作用：求某图层的拉伸区间 [低, 高]：手动（仅单波段）、最小–最大、p1–p99 或缺省的 p2–p98 分位数。
   function stretchRange(layer) {
@@ -1969,11 +2498,13 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     if (file === 'eb_fluxes.tif') return summary.fluxes || []
     if (/^(lst|lsct)(_uncertainty|_qa|_fractions)?\.tif$/.test(file)) {
       const stats = summary.inversion?.statistics || []
+      if (file === 'cab.tif' || file === 'lai.tif' || (file === 'lst.tif' && summary.inversion.method === 'split-window')) return stats
       if (file === 'lst.tif') return stats.filter((item) => /^LST \(K\)$/.test(item.name))
       if (file === 'lst_uncertainty.tif') return stats.filter((item) => /^LST uncertainty/.test(item.name))
       if (file === 'lsct.tif') return stats.filter((item) => /temperature \(K\)$/.test(item.name))
     }
     if (file === 'analysis_components.tif') return (summary.assimilation?.statistics || []).filter((item) => /^analysis T/.test(item.name))
+    if (file === 'analysis_joint.tif') return summary.assimilation?.joint?.statistics || []
     if (file === 'analysis_qa.tif') return (summary.assimilation?.statistics || []).filter((item) => !/^analysis T/.test(item.name))
     return []
   }
@@ -1983,11 +2514,11 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     const rows = summaryRows()
     const info = productInfo()
     const active = new Set(view.layers.map((layer) => layer.band))
-    const unit = unitLabel()
+    const unit = info.kind === 'joint' ? '' : unitLabel()
     const named = ['components.tif', 'eb_fluxes.tif', 'lst.tif', 'lst_uncertainty.tif', 'lsct.tif', 'analysis_components.tif', 'analysis_qa.tif'].includes(fileName(view.product))
     $('#swBandStats').innerHTML = rows.length ? `<thead><tr><th>波段</th><th>最小</th><th>平均</th><th>最大</th></tr></thead><tbody>${rows.map((item, index) => `
       <tr class="${active.has(index) ? 'active' : ''}" data-band-row="${index}" title="${escapeHtml(item.name)}，有效像元 ${Number(item.validPixels || 0).toLocaleString('en-US')}">
-        <td>${escapeHtml(named ? bandLabel(item.name) : shortBand(item.name))}</td><td>${formatValue(item.minimum, info.digits)}</td><td>${formatValue(item.mean, info.digits)}</td><td>${formatValue(item.maximum, info.digits)}</td></tr>`).join('')}</tbody>
+        <td>${escapeHtml(info.kind === 'joint' ? jointBandLabel(item.name, index) : named ? bandLabel(item.name) : shortBand(item.name))}</td><td>${formatValue(item.minimum, info.digits)}</td><td>${formatValue(item.mean, info.digits)}</td><td>${formatValue(item.maximum, info.digits)}</td></tr>`).join('')}</tbody>
       ${unit ? `<tfoot><tr><td colspan="4">单位：${unit}</td></tr></tfoot>` : ''}` : ''
   }
 
@@ -2040,7 +2571,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     const typeFile = run?.typeFile
     if (!typeFile || view.typeLayer) return
     try {
-      const layer = await raster(typeFile, (owner.typeBand || 1) - 1)
+      const layer = await raster(typeFile, (owner.typeBand || 1) - 1, inspections.get(typeFile)?.stamp)
       if (run === owner && run?.typeFile === typeFile) view.typeLayer = layer
     } catch {}
   }
@@ -2122,9 +2653,16 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   // 步骤 4：影像区交互（滚轮缩放、拖动平移、双击适应、光标读数、尺寸变化重绘）；步骤 5：全局快捷键与关闭前保存草稿。
   function bind() {
     root.addEventListener('click', (event) => {
+      const kind = event.target.closest('[data-scene-kind]')
+      if (kind) { onSceneKind(kind.dataset.sceneKind); return }
+      const jump = event.target.closest('[data-check-target]')
+      if (jump) { focusCheck(jump.dataset.checkTarget); return }
       const action = event.target.closest('[data-action]')?.dataset.action
       if (!action) return
-      if (action === 'back') close()
+      if (action === 'operation-simulate') selectAnalysis('simulate')
+      else if (action === 'scene-kind-2d') onSceneKind('2d')
+      else if (action === 'simulate') selectAnalysis('simulate')
+      else if (action === 'back') close()
       else if (action === 'run') void startRun()
       else if (action === 'stop') api.stop(currentJob).catch((error) => addLog(error.message, 'error'))
       else if (action === 'era5') openEra5()
@@ -2219,8 +2757,14 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     new ResizeObserver(() => { if (!root.hidden) draw() }).observe(map)
     // 步骤 5：快捷键（捕获阶段，工作台显示时才响应）：Ctrl/⌘+S 保存，Ctrl/⌘+Shift+S 另存为，F5 运行。
     if (!globalBound) window.addEventListener('keydown', (event) => {
-      if (root.hidden) return
+      if (root.hidden || centerKind === '3d') return   // 中间是三维视口：保存/运行快捷键交给三维工程（主界面处理）
       const key = event.key.toLowerCase()
+      if (event.key !== 'F5' && !((event.ctrlKey || event.metaKey) && key === 's')) return
+      if (document.querySelector('dialog[open], .drawer-backdrop:not([hidden]), #swEra5:not([hidden])')) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        return
+      }
       if ((event.ctrlKey || event.metaKey) && key === 's') { event.preventDefault(); event.stopImmediatePropagation(); void saveProject(event.shiftKey) }
       else if (event.key === 'F5') { event.preventDefault(); event.stopImmediatePropagation(); void startRun() }
     }, true)
@@ -2237,6 +2781,7 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
   function show() {
     if (!rendered) render()
     root.hidden = false
+    notifyShell()
     document.body.classList.add('scene-workspace-open')
     if (!unsubscribe) unsubscribe = api.onEvent(handleEvent)
     void refreshStatus()
@@ -2251,7 +2796,9 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
 
   // 作用：隐藏工作台并通知外部（返回三维场景工作台）；不会停止正在运行的任务。
   function close() {
+    historyToken += 1
     root.hidden = true
+    notifyShell()
     document.body.classList.remove('scene-workspace-open')
     onClose()
   }
@@ -2361,28 +2908,35 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       setRunning(false)
       currentJob = null
       currentJobOutput = null
-      const ok = event.status === 'completed'
-      addLog(ok ? `模拟完成，耗时 ${(event.elapsed / 1000).toFixed(1)} 秒` : event.status === 'stopped' ? '模拟已停止' : `模拟失败，退出码 ${event.code ?? '—'}`, ok ? 'success' : 'error')
+      const warning = event.status === 'non_converged'
+      const aborted = event.status === 'convergence_aborted'
+      const ok = event.status === 'completed' || warning
+      addLog(ok ? `模拟完成${warning ? '（有未收敛像元）' : ''}，耗时 ${(event.elapsed / 1000).toFixed(1)} 秒`
+        : aborted ? '超过未收敛阈值，模拟中止' : event.status === 'stopped' ? '模拟已停止' : `模拟失败，退出码 ${event.code ?? '—'}`,
+      warning ? 'warning' : ok ? 'success' : 'error')
       if (job.outputDir) {
         void (async () => {
           try {
             const info = await api.runInfo(job.outputDir)
             if (isCurrent()) showRun({ ...info, elapsed: event.elapsed })
-          } catch { if (isCurrent()) showRun({ outputDir: job.outputDir, status: event.status, products: event.result?.products, summary: event.result?.summary, elapsed: event.elapsed }) }
+          } catch { if (isCurrent()) showRun({ outputDir: job.outputDir, status: event.status, products: event.result?.products, summary: event.result?.summary,
+            convergenceNodes: event.result?.convergenceNodes, elapsed: event.elapsed }) }
         })()
       } else setRunState(event.status === 'stopped' ? 'idle' : 'failed', event.status === 'stopped' ? '已取消' : '失败', 0)
-      if (!ok && event.status !== 'stopped') toast('遥感影像模拟失败', '详见运行日志', 'error')
+      if (aborted) toast('遥感影像模拟中止', '超过未收敛阈值', 'error')
+      else if (!ok && event.status !== 'stopped') toast('遥感影像模拟失败', '详见运行日志', 'error')
       else if (ok && root.hidden) toast('遥感影像模拟完成', job.outputDir)
     }
   }
 
   // 作用：供外部（菜单/主界面）调用的命令入口：new/new-rt/new-eb 新建工程，mode-rt/mode-eb 切换温度模式，
-  // open/save/save-as 工程操作，era5 打开数据包对话框，run 运行。
+  // open/save/save-as 工程操作，assimilate 配置同化，era5 打开数据包对话框，run 运行。
   function command(name) {
     if (name === 'new' || name === 'new-rt') newProject('rt')
     else if (name === 'new-eb') newProject('eb')
     else if (name === 'mode-rt' || name === 'mode-eb') {
       const mode = name === 'mode-eb' ? 'eb' : 'rt'
+      if ((starting || running) && form.temperature.mode !== mode) return
       if (form.temperature.mode !== mode) {
         form.temperature.mode = mode
         markDirty() // markDirty 内已把表单写入 appStorage，无需再单独写一次
@@ -2392,6 +2946,13 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
       renderHeader()
       show()
     }
+    else if (name.endsWith('-inversion') || name === 'assimilate' || name === 'assimilate-joint') {
+      const target = Object.keys(RETRIEVALS).find(key => RETRIEVALS[key].command === name)
+      show()
+      selectAnalysis(target || name)
+      if (assimilating()) focusCheck('[data-assim="data"]')
+    }
+    else if (name === 'simulate') selectAnalysis('simulate')
     else if (name === 'open') void pickProject()
     else if (name === 'save') void saveProject(false)
     else if (name === 'save-as') void saveProject(true)
@@ -2399,5 +2960,44 @@ export function createStreamWorkspace({ toast, onClose = () => {} }) {
     else if (name === 'run') void startRun()
   }
 
-  return { open, openProject, close, command, isOpen: () => rendered && !root.hidden }
+  // 作用：当前操作的命令名（与菜单一致）：'simulate'、'lst-inversion'、'lai-inversion'、'cab-inversion'、'lsct-inversion'、
+  // 'assimilate'、'assimilate-joint'。切换到三维场景时据此带走“正在做哪个操作”。
+  function operation() {
+    if (retrievalActive()) return RETRIEVALS[form.inversion.target].command
+    if (assimilating()) return form.assimilation.joint ? 'assimilate-joint' : 'assimilate'
+    return 'simulate'
+  }
+
+  // 作用：与三维场景共用的信息（纬度、经度、时区、观测天顶角/方位角）的读取与写入，规则见 shared-sync.js。
+  // 作用：切换中间窗格形态（见 centerKind）。3D 时隐藏二维地图与二维专用卡片，显示三维视口容器和“三维场景”说明卡片，
+  // 运行按钮禁用；返回三维视口应放入的容器元素。
+  function setCenter(kind, { title = '', text = '', subtitle = '' } = {}) {
+    centerKind = kind === '3d' ? '3d' : '2d'
+    centerSubtitle = subtitle
+    if (!rendered) render()
+    const three = centerKind === '3d'
+    $('#swStage').classList.toggle('is-3d', three)
+    root.classList.toggle('is-center-3d', three)
+    $('#swStage3d').hidden = !three
+    $('#swScene3dNote').hidden = !three
+    $('#swScene3dTitle').textContent = title
+    $('#swScene3dText').textContent = text
+    root.querySelector('.sw-title h1').textContent = three ? '三维场景' : '遥感影像模拟'
+    setRunning(running)
+    renderHeader()
+    notifyShell()
+    return $('#swStage3d')
+  }
+
+  function readShared() { return readStreamShared(form) }
+  function applyShared(patch) {
+    const applied = applyStreamShared(form, patch)
+    if (!applied.length) return applied
+    if (rendered) { renderParams(); renderHeader() }
+    markDirty()
+    scheduleInspect()
+    return applied
+  }
+
+  return { open, openProject, close, command, operation, setCenter, centerKind: () => centerKind, readShared, applyShared, status: workspaceStatus, historyContext, openHistoryRun, isOpen: () => rendered && !root.hidden }
 }

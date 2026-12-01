@@ -5,12 +5,12 @@
 // 主要模块：
 //   1. 测试夹具：临时目录 root、makeService（不经 socket 直接驱动路由表）、气象包/CSV 样例、
 //      ebScene/compile（把 EB 场景编译成引擎配置的 temperature 段）
-//   2. API 测试：预设列表与预设 JSON、forcing-check 成功/失败/解析摘要（依赖真实 stream.exe）
+//   2. API 测试：预设列表与预设 JSON、forcing-check 成功/失败/解析摘要（依赖真实引擎）
 //   3. 安全校验：路径穿越（..）、相对路径、未知预设、超大内联对象均被拒绝
 //   4. 工程字段透传：era5 / forcing / forcingMetadata 到引擎配置，站点形式与数据包形式的必填项
 //   5. 元数据保存/读取往返，以及工程保存/打开时的路径映射（预设名不被改写）
 //   6. register：通用格点经 forcing-register 注册并出现在数据包列表
-//   7. S6：用"假引擎"（node.exe 副本冒充 stream.exe）模拟崩溃与成功的运行，检查产物清单
+//   7. S6：用"假引擎"（node.exe 副本冒充 stream-engine.exe）模拟崩溃与成功的运行，检查产物清单
 // 关系：被测对象为 server/stream/index.mjs（createStreamService）与 server/stream/config.mjs
 //   （createProjectStore、mapStreamScenePaths）。真实引擎缺失时依赖它的用例会被跳过（skip）。
 // 运行：node --test tools/test-stream-forcing-server.mjs
@@ -18,21 +18,24 @@
 
 // Server-side tests for the weather-forcing metadata API and project fields (2026-11-24), plus review fix S6
 // (a run that did not complete must not list half-written products).
-// Run: node --test tools/test-stream-forcing-server.mjs   (engine-dependent cases are skipped when stream.exe is missing)
+// Run: node --test tools/test-stream-forcing-server.mjs
 import assert from 'node:assert/strict'
 import { test, after } from 'node:test'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { nativeEngineCandidates, resolveNativeEngine } from '../server/native-engine.mjs'
 import { createStreamService } from '../server/stream/index.mjs'
 import { createProjectStore, mapStreamScenePaths } from '../server/stream/config.mjs'
+import { fakeEngine } from './stream-server-test-helpers.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const root = mkdtempSync(join(tmpdir(), 'stream-forcing-server-'))
 after(() => rmSync(root, { recursive: true, force: true }))
 const identity = (path) => path
-const realEngine = existsSync(join(repo, 'models', 'bin_x64', 'Release', 'stream.exe')) && existsSync(join(repo, 'models', 'bin_x64', 'Release', 'stream-defined', 'classes.json'))
+const engine = resolveNativeEngine(nativeEngineCandidates(repo, join(repo, 'models')))
+const realEngine = existsSync(engine) && existsSync(join(dirname(engine), 'stream-defined', 'classes.json'))
 
 // 模块：测试夹具。makeService 返回 { service, call }；call(method, path, data) 把 data 作为请求体，
 //   直接调用 service.handle 并返回 json() 回调捕获的 { status, payload }。
@@ -192,12 +195,15 @@ test('metadata save / read round trip and project path mapping', async () => {
 })
 
 // 测试：通用格点 NetCDF 经 forcing-register 注册为数据包并出现在 era5/list 中（最多轮询 10 s）。
-//   样例 NetCDF 放在本机 scratch 目录（不在仓库内），文件不存在时直接返回（相当于跳过）。
-test('register: generic grids go through forcing-register and show in the pack list', { skip: !realEngine }, async () => {
-  const { call } = makeService()
+//   样例 NetCDF 放在本机 scratch 目录（不在仓库内），文件不存在时跳过。
+test('register: generic grids go through forcing-register and show in the pack list', { skip: !realEngine }, async (t) => {
   const syntheticDirectory = 'C:\\work\\streamsim\\scratch\\items_20261122\\forcingmeta\\synth'
   const nc = join(syntheticDirectory, 'gldas3h.nc')
-  if (!existsSync(nc)) return // synthetic NetCDF lives in the scratch area, not in the repository
+  if (!existsSync(nc)) {
+    t.skip('Synthetic NetCDF fixture is unavailable')
+    return
+  }
+  const { call } = makeService()
   const job = await call('POST', '/api/stream/forcing/register', { files: [nc], metadata: 'gldas-noah-0.25', label: '测试 GLDAS' })
   assert.equal(job.status, 200)
   for (let i = 0; i < 100; i += 1) {
@@ -208,35 +214,31 @@ test('register: generic grids go through forcing-register and show in the pack l
   assert.fail('registered pack did not appear')
 })
 
-// 模块：S6 假引擎。fakeEngine 在临时资源目录下建 engine/（含 stream-defined/classes.json），
-//   engineScript(exitCode) 生成的脚本会写出 partial_result.tif（内容仅 4 字节）与
+// 模块：S6 假引擎。engineScript(exitCode) 生成的脚本会写出 partial_result.tif（内容仅 4 字节）与
 //   scene_summary.json 后以 exitCode 退出，用来模拟引擎崩溃（1）或正常完成（0）。
-// ---- S6: fake engine = a copy of node.exe named stream.exe running the extensionless script "run" ----
-function fakeEngine(name, script) {
-  const resource = join(root, name)
-  mkdirSync(join(resource, 'engine', 'stream-defined'), { recursive: true })
-  copyFileSync(process.execPath, join(resource, 'engine', 'stream.exe'))
-  writeFileSync(join(resource, 'engine', 'stream-defined', 'classes.json'), '{}')
-  writeFileSync(join(resource, 'engine', 'run'), script)
-  return resource
-}
-const engineScript = (exitCode) => `
-const { readFileSync, writeFileSync } = require('node:fs'); const { join } = require('node:path')
-const config = JSON.parse(readFileSync(process.argv[2], 'utf8'))
-writeFileSync(join(config.outputDir || require('node:path').dirname(process.argv[2]), 'partial_result.tif'), 'half')
-writeFileSync(join(require('node:path').dirname(process.argv[2]), 'scene_summary.json'), '{}')
+const engineScript = (exitCode, mode, report) => `
+const { readFileSync, writeFileSync } = require('node:fs'); const { basename, join } = require('node:path')
+const input = process.argv[1]
+if (process.argv.length !== 2 || basename(input) !== 'seproject.json') process.exit(90)
+const project = JSON.parse(readFileSync(input, 'utf8'))
+if (project.format !== 'stream-engine-project' || project.schemaVersion !== 1 || project.mode !== ${JSON.stringify(mode)}) process.exit(91)
+const config = project.modes[project.mode]
+${report ? `console.log(${JSON.stringify('STREAM_ENERGY_CONVERGENCE\t' + JSON.stringify(report))})` : ''}
+writeFileSync(join(config.outputDir, 'partial_result.tif'), 'half')
+writeFileSync(join(config.outputDir, 'scene_summary.json'), '{}')
 process.exit(${exitCode})`
 
 // 作用：通过 /api/stream/run 提交一次假引擎运行，轮询 /runs 至多约 15 s 直到不再是 running，
 //   再读 run-info 与 run-manifest.json；返回 { info, manifest } 并关闭服务。
-async function runFake(name, exitCode) {
-  const resource = fakeEngine(name, engineScript(exitCode))
+async function runFake(name, exitCode, { energyBalance = false, report } = {}) {
+  const resource = fakeEngine(root, name, engineScript(exitCode, energyBalance ? 'pixeleb' : 'pixelrt', report))
   const { service, call } = makeService({ resourceRoot: resource, modelRoot: join(resource, 'models') })
   const outputRoot = join(root, `${name}-out`)
   const scene = { overpass: '2019-07-15T04:00:00Z', locationSource: 'input', name, outputRoot,
     surface: { type: { file: inputFile }, lai: { value: 2 }, latitude: { value: 40 }, longitude: { value: 116 } },
     view: { vza: { value: 0 }, vaa: { value: 0 } }, optical: { enabled: false }, thermal: { enabled: true, bands: [{ name: 'T', center: 10.5, fwhm: 0.5 }] },
     temperature: { mode: 'rt', components: Object.fromEntries(['soilSunlit', 'soilShaded', 'leafSunlit', 'leafShaded'].map((key) => [key, { value: 300 }])) } }
+  if (energyBalance) scene.temperature = { mode: 'eb', era5: { pack }, energy: { maxUnconvergedFraction: 0.5 } }
   const submitted = await call('POST', '/api/stream/run', { scene })
   assert.equal(submitted.status, 200, JSON.stringify(submitted.payload))
   let runs = []
@@ -264,4 +266,26 @@ test('S6: a completed run still lists its products', async () => {
   assert.equal(manifest.status, 'completed')
   assert.ok(manifest.products.includes('partial_result.tif'))
   assert.ok(info.products.some((path) => path.endsWith('partial_result.tif')))
+  assert.deepEqual(info.config, JSON.parse(readFileSync(join(info.outputDir, 'seproject.json'), 'utf8')).modes.pixelrt)
+  assert.equal(info.typeFile, inputFile)
+  assert.ok(!manifest.products.includes('seproject.json'))
+  assert.ok(!existsSync(join(info.outputDir, 'run-config.json')))
+  assert.ok(!existsSync(join(info.outputDir, 'scene.json')))
+})
+
+test('PixelEB preserves threshold diagnostics and publishes products only for completed runs', async () => {
+  const report = { nodeIndex: 0, time: '2019-07-15T04:00:00Z', totalUnits: 100, maxUnconvergedFraction: 0.5 }
+  const warning = await runFake('eb-warning', 2, { energyBalance: true,
+    report: { ...report, failedUnits: 50, unconvergedFraction: 0.5, convergenceStatus: 'warning' } })
+  assert.equal(warning.info.status, 'non_converged')
+  assert.ok(warning.info.products.length)
+  assert.equal(warning.info.convergenceNodes[0].unconvergedFraction, 0.5)
+  const stopped = await runFake('eb-abort', 6, { energyBalance: true,
+    report: { ...report, failedUnits: 51, unconvergedFraction: 0.51, convergenceStatus: 'aborted' } })
+  assert.equal(stopped.info.status, 'convergence_aborted')
+  assert.deepEqual(stopped.info.products, [])
+  assert.deepEqual(stopped.info.convergenceNodes, stopped.manifest.convergenceNodes)
+  const usage = await runFake('eb-usage', 2, { energyBalance: true })
+  assert.equal(usage.info.status, 'failed')
+  assert.deepEqual(usage.info.products, [])
 })

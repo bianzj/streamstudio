@@ -46,20 +46,28 @@ const scene = (energy = {}) => ({ overpass: '2019-07-15T04:00:00Z', locationSour
   temperature: { mode: 'eb', soilMoisture: { source: 'user' }, era5: { pack }, energy } })
 const build = (input) => store.buildEngineConfig(input, { outputDir: root, dataDir: root })
 
-// 测试：bad 表中每个字段取越界/非法值时都应抛出含字段名的错误；
-//   合法值与"未提供"（空字符串、diffuseFraction = -1 表示 Erbs）应通过。
-test('S1: EB energy values are validated at submission with the engine rules', () => {
+// 测试（2026-12-01 起：健壮优先）：bad 表中每个字段取越界/非法值时不再使提交失败，而是在 sceneWarnings 里给出含字段名的
+//   警告，该项被忽略（引擎用缺省值）；合法值与"未提供"（空字符串、diffuseFraction = -1 表示 Erbs）无警告。
+test('S1: invalid EB energy values are ignored with a warning, never rejected (robust-first)', () => {
   const bad = { soilHeatMethod: 'banana', temperatureMethod: 'x', diffuseFraction: 1.5, spectralBinNm: 150,
     heatRoughnessKb: 21, soilEmissivityK: 0, soilHeatFraction: 2, leafEmissivity: 0, stomatalG0: -1, minWindSpeed: -1,
     referenceHeight: 0, soilConductivity: 0, soilVolumetricCapacity: -5 }
   for (const [key, value] of Object.entries(bad)) {
-    assert.throws(() => build(scene({ [key]: value })), new RegExp(key), `${key}=${value}`)
+    const input = scene({ [key]: value })
+    const config = build(input)  // must not throw
+    const warnings = store.sceneWarnings(input)
+    assert.ok(warnings.some(text => text.includes(key)), `${key}=${value}: ${warnings.join(' | ')}`)
+    // the bad value never reaches the engine config
+    assert.notEqual(config.temperature.energy[key], value, `${key}=${value} forwarded`)
   }
-  assert.throws(() => build(scene({ spectralBinNm: 12.5 })), /spectralBinNm/)
-  assert.throws(() => build(scene({ diffuseFraction: true })), /diffuseFraction/)
-  // valid and "not provided" values pass
-  assert.doesNotThrow(() => build(scene({ soilHeatMethod: 'depth', temperatureMethod: 'direct', diffuseFraction: -1, spectralBinNm: 25,
-    heatRoughnessKb: 5, soilEmissivityK: 0.1, leafEmissivity: 0.98, soilHeatFraction: '', stomatalG0: 0.02 })))
+  assert.ok(store.sceneWarnings(scene({ spectralBinNm: 12.5 })).some(text => text.includes('spectralBinNm')))
+  assert.ok(store.sceneWarnings(scene({ diffuseFraction: true })).some(text => text.includes('diffuseFraction')))
+  assert.equal(build(scene({ spectralBinNm: 12.5 })).temperature.energy.spectralBinNm, 50)  // engine default width
+  // valid and "not provided" values pass without a warning
+  const good = scene({ soilHeatMethod: 'depth', temperatureMethod: 'direct', diffuseFraction: -1, spectralBinNm: 25,
+    heatRoughnessKb: 5, soilEmissivityK: 0.1, leafEmissivity: 0.98, soilHeatFraction: '', stomatalG0: 0.02 })
+  assert.doesNotThrow(() => build(good))
+  assert.deepEqual(store.sceneWarnings(good), [])
   assert.doesNotThrow(() => build(scene({})))
 })
 

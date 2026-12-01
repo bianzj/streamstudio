@@ -9,8 +9,8 @@
 //   3. OBJ 几何裁剪：parseObjGeometry → 逐三角形做 Sutherland–Hodgman 平面裁剪
 //      （clipPolygonToPlane）→ 局部坐标写回（transformObjPosition / inverseObjPosition）
 //   4. prepareRuntimeSceneProject：路径绝对化 → 逐对象筛选实例 / 贴地 / 裁剪 → 表面纹理展开
-//      （surface-textures.mjs）→ 多孔光谱展开 → 偏移归零 → 写运行时 project.json
-// 数据流：原工程 JSON + 位置文件 + OBJ → 运行时目录中的 project.json / position-N.txt /
+//      （surface-textures.mjs）→ 多孔光谱展开 → 偏移归零 → 写运行时工程
+// 数据流：原工程 JSON + 位置文件 + OBJ → 运行时目录中的工程 JSON / position-N.txt /
 //         object-N.obj / spectrum-N.txt；返回统计量与 cleanup() 供调用方清理。
 // 约定：OBJ 为 Y 向上；计算域 X∈[offsetX, offsetX+scene.x]，Y(高)∈[offsetY, offsetY+scene.height]，
 //       Z∈[offsetZ, offsetZ+scene.y]（注意工程的 scene.y 对应运行时 Z）；单位 m；
@@ -21,10 +21,12 @@
 //       旋转取 -rotation 绕 Y 轴；裁剪后实例的位置相对计算域原点（offset 已减去）。
 // ==========================================================================
 
-import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { basename, dirname, isAbsolute, resolve } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { effectivePorousSpectrum, groundedPlacementHeight, isGroundedObject, normalizeProject, stringifyProject } from '../src/renderer/src/project-schema.js'
 import { applySurfaceTextures } from './surface-textures.mjs'
+import { SEPROJECT_FILE, stringifyEngineProject } from '../server/engine-project.mjs'
 
 // 作用：解析位置文件文本，返回 { records, invalid }。支持 # 和 // 注释、逗号/空白分隔、UTF-8 BOM。
 // 每行至少 3 个数：x、z、y，可选缩放（缺省 1）和旋转角（缺省 0，度）；格式非法的行只计入 invalid。
@@ -55,9 +57,19 @@ function runtimeNumber(value) {
   return Object.is(value, -0) ? '0' : String(value)
 }
 
-// 缺省资源路径解析：绝对路径原样规范化，相对路径相对工程目录；server 可通过 options.resolveAssetPath 覆盖。
+// 缺省资源路径解析：绝对路径原样；相对路径优先工程目录；`assets/…` 视为安装包/仓库资源库，
+// 库文件存在时优先用库（与典型地物光谱库同一规则）。server 会通过 options.resolveAssetPath 覆盖。
+const ASSET_LIBRARY_ROOT = resolve(dirname(dirname(fileURLToPath(import.meta.url))), 'assets')
 function defaultAssetPath(value, baseDir) {
-  return isAbsolute(value) ? resolve(value) : resolve(baseDir, value)
+  const source = String(value || '').trim()
+  if (!source) return resolve(baseDir, source)
+  if (isAbsolute(source)) return resolve(source)
+  const local = resolve(baseDir, source)
+  if (/^assets[\\/]/i.test(source)) {
+    const shared = resolve(ASSET_LIBRARY_ROOT, source)
+    if (existsSync(shared)) return shared
+  }
+  return local
 }
 
 // 作用：无 OBJ 的基元对象（长方体等）的局部包围盒：X/Z 以中心对称，Y 从 0 到高度；尺寸取 item.dimensions。
@@ -280,7 +292,7 @@ function clippedObjContent(content, placement, domain, fallbackGroup, clipHeight
 }
 
 // 作用：生成运行时场景。输入：工程文件路径、工程 JSON、options（resolveAssetPath、terrainHeight）。
-// 输出：{ inputPath（运行时 project.json）, project, textureSummary, total/kept/excluded/invalid,
+// 输出：{ inputPath（运行时工程）, project, textureSummary, total/kept/excluded/invalid,
 //       clippedObjects, sourceTriangles, retainedTriangles, grounded, cleanup }。
 // 副作用：在工程目录下创建 .histream-runtime-<token> 临时目录；调用方运行后需执行 cleanup()，
 //       本函数出错时会自行清理。
@@ -313,7 +325,7 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
   // 贴地所需的地形高度函数；无地形或未提供时按平地 0 m 处理。
   const heightAt = scene.terrain && options.terrainHeight ? options.terrainHeight : () => 0
 
-  // 清理：删除本次生成的所有临时文件，再尝试删除（必须已为空的）运行时目录；失败静默忽略。
+  // 清理：删除本次生成的所有临时文件与资源目录；仅当目录名带 .histream-runtime- 前缀时才删除整个目录。
   const cleanup = () => {
     for (const path of temporaryPaths.splice(0)) {
       try {
@@ -321,13 +333,15 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
       } catch {}
     }
     try {
-      if (existsSync(runtimeDirectory)) rmdirSync(runtimeDirectory)
+      if (existsSync(runtimeDirectory) && basename(runtimeDirectory).startsWith('.histream-runtime-')) {
+        rmSync(runtimeDirectory, { recursive: true, force: true })
+      }
     } catch {}
   }
 
   try {
     // 步骤 1：路径绝对化。输出目录、DEM、气象（除内置 defined/meteo.txt）、大气 LUT、光谱及其纹理、
-    // 对象 OBJ 与位置文件都改成绝对路径，因为运行时 project.json 位于临时目录，相对路径会失效。
+    // 对象 OBJ 与位置文件都改成绝对路径，因为运行时工程位于临时目录。
     mkdirSync(runtimeDirectory)
     const absoluteAsset = (value) => String(value || '').trim()
       ? resolveAssetPath(value, baseDir) : ''
@@ -474,7 +488,7 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
       }
     }))
 
-    // 步骤 5：用筛选后的对象替换原列表，并把场景偏移归零（上面的坐标已减去 offset），写出运行时 project.json。
+    // 步骤 5：用筛选后的对象替换原列表，场景偏移归零。
     project.configuration.objects.items = retainedItems
     project.configuration.objects.count = retainedItems.length
     project.configuration.objects.names = retainedItems.map((item) => item.name)
@@ -482,12 +496,75 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
     scene.offsetY = 0
     scene.offsetZ = 0
 
-    const runtimeProjectPath = resolve(runtimeDirectory, 'project.json')
-    writeFileSync(runtimeProjectPath, stringifyProject(project), 'utf8')
+    // 步骤 6：冻结外部资源。
+    // 规则（按代价与可变性区分，避免每次运行复制安装包里的只读库）：
+    //   - 共享库（安装包 resources/assets、resources/engine、resources/tests，及开发树的 assets/、tests/inputs）
+    //     只记录来源与文件身份，不复制，引擎按原路径读取；
+    //   - 工程目录内或用户自己的外部文件：复制到 assets/ 并改相对路径，保证运行期间被改也不影响本轮；
+    //   - 大气 LUT 只在 atmosphere.enabled 为真时冻结；DEM 只在 scene.terrain 为真时冻结（未启用时引擎不读）。
+    // 由本流程生成在 runtimeDirectory 内的文件（object-N.obj、position-N.txt 等）已是相对路径，不会被再次复制。
+    const frozenAssets = []
+    if (options.freezeAssets !== false) {
+      const assetsDirectory = resolve(runtimeDirectory, 'assets')
+      const sharedRoots = (options.sharedAssetRoots || []).map((root) => resolve(root))
+      const inside = (root, path) => {
+        const rel = relative(root, path)
+        return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+      }
+      const copied = new Map()
+      let nextAsset = 0
+      const freeze = (value, assign) => {
+        const path = String(value || '').trim()
+        if (!path || !isAbsolute(path)) return
+        if (!existsSync(path) || !statSync(path).isFile()) return
+        // 安装包/仓库里的共享库资源：原地引用，只在 manifest 记录身份，不复制。
+        if (sharedRoots.some((root) => inside(root, path))) {
+          frozenAssets.push({ original: path, path: '', shared: true })
+          return
+        }
+        let relativePath = copied.get(path)
+        if (!relativePath) {
+          mkdirSync(assetsDirectory, { recursive: true })
+          // 冻结副本的文件名只保留 ASCII 字母/数字/._-：三维引擎在 Windows 上按本地代码页读路径，
+          // 副本名里的中文等字符在英文代码页系统上无法表示（原文件路径仍记录在 manifest 的 frozenAssets.original）。
+          const safeName = basename(path).replace(/[^A-Za-z0-9._-]+/g, '_') || 'file'
+          const name = `asset-${nextAsset++}-${safeName}`
+          copyFileSync(path, resolve(assetsDirectory, name))
+          relativePath = `assets/${name}`
+          copied.set(path, relativePath)
+          frozenAssets.push({ original: path, path: relativePath, shared: false })
+          temporaryPaths.push(resolve(runtimeDirectory, relativePath))
+        }
+        assign(relativePath)
+      }
+      if (configuration.scene?.terrain) freeze(configuration.scene.demFile, (value) => { configuration.scene.demFile = value })
+      if (configuration.atmosphere?.enabled) freeze(configuration.atmosphere.lutFile, (value) => { configuration.atmosphere.lutFile = value })
+      for (const spectrum of configuration.spectra || []) {
+        freeze(spectrum.fileName, (value) => { spectrum.fileName = value })
+        for (const texture of [spectrum.physicalTexture, spectrum.classTexture, spectrum.opennessTexture]) {
+          if (texture) freeze(texture.fileName, (value) => { texture.fileName = value })
+        }
+      }
+      for (const item of configuration.objects?.items || []) {
+        freeze(item.fileName, (value) => { item.fileName = value })
+        freeze(item.positionFile, (value) => { item.positionFile = value })
+      }
+    }
+
+    // 步骤 7：写出运行时工程。
+
+    const runtimeProjectPath = resolve(runtimeDirectory, options.engineMode ? SEPROJECT_FILE : 'project.json')
+    const runtimeProject = options.engineMode
+      ? stringifyEngineProject(options.engineMode, {
+        [options.engineMode]: { ...normalizeProject(project), ...(options.resultFile ? { resultFile: options.resultFile } : {}) }
+      })
+      : stringifyProject(project)
+    writeFileSync(runtimeProjectPath, runtimeProject, 'utf8')
     temporaryPaths.push(runtimeProjectPath)
     return {
       inputPath: runtimeProjectPath,
       project,
+      frozenAssets,
       textureSummary,
       total,
       kept,

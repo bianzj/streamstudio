@@ -3,11 +3,11 @@
 # 文件：test-forcing-metadata.py
 # 功能：STREAM 引擎“元数据驱动气象强迫”机制的端到端测试（规格见 docs/forcing-metadata.md），
 #       全部使用合成数据；缺少 numpy/netCDF4/GDAL 或未构建引擎时输出 SKIP 并以 0 退出
-# 运行：python -I tools/test-forcing-metadata.py [--exe models/bin_x64/Release/stream.exe] [--keep]
+# 运行：python -I tools/test-forcing-metadata.py [--exe models/bin_x64/Release/stream-engine.exe] [--keep]
 # 主要模块/步骤：
 #   1. 合成数据：空间均匀、带解析日变化的 ERA5 类强迫，写成多种形态
 #      （原始 ERA5、ERA5-Land 累积量、改名/改单位变量、GLDAS 式 3 h 栅格、站点 CSV）
-#   2. make_scene / run_case：12×12 像元的小场景，以 EB 模式运行 stream.exe，读 tir_surface_temperature.tif
+#   2. make_scene / run_case：12×12 像元的小场景，以 EB 模式运行 stream-engine.exe，读 tir_surface_temperature.tif
 #   3. main 中的检查：预设列表与校验、错误信息、ERA5 预设与缺省逐字节一致（sha256）、
 #      改名/改单位还原、ERA5-Land 去累积、GLDAS 式 3 h、站点 CSV、场景摘要记录的元数据
 #   4. 汇总失败项；退出码 0=全部通过，1=有失败
@@ -18,7 +18,7 @@
 
 """Tests of the weather-forcing metadata mechanism of the STREAM engine (docs/forcing-metadata.md).
 
-    python -I tools/test-forcing-metadata.py [--exe models/bin_x64/Release/stream.exe] [--keep]
+    python -I tools/test-forcing-metadata.py [--exe models/bin_x64/Release/stream-engine.exe] [--keep]
 
 Needs numpy, netCDF4 and GDAL's python bindings (the same ones the other tools use). Everything is synthetic: a spatially
 uniform ERA5-like data set with an analytic diurnal cycle is written to a temporary folder in several guises (original ERA5
@@ -39,7 +39,7 @@ except ImportError as error:  # pragma: no cover
 gdal.UseExceptions()
 root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser()
-parser.add_argument('--exe', default=str(root / 'models' / 'bin_x64' / 'Release' / 'stream.exe'))
+parser.add_argument('--exe', default=str(root / 'models' / 'bin_x64' / 'Release' / 'stream-engine.exe'))
 parser.add_argument('--keep', action='store_true')
 options = parser.parse_args()
 exe = Path(options.exe)

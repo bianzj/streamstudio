@@ -62,6 +62,8 @@ try {
   const module = await import('../server.mjs')
   server = module.server
   stopEngines = module.stopEngines
+  // 进程级兜底：后台异常只记日志，不让本地服务（及其运行中的引擎监视）整个退出。
+  module.installProcessGuards?.()
   // 文件对话框必须由主进程弹出（需要窗口作为父窗口）。
   module.setProjectFileChooser((currentProjectFile) => new Promise((resolve, reject) => {
     const id = ++nextChoice

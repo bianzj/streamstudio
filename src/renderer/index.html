@@ -36,31 +36,66 @@
     </svg>
 
     <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brandLogo" aria-label="STREAM STUDIO">
+            <span class="logoLab">STREAM</span>
+            <span class="logoSlash" aria-hidden="true"></span>
+            <span class="logoStream">STUDIO</span>
+          </div>
+          
+        </div>
+        <div class="project-title">
+          <span class="status-dot"></span>
+          <span id="projectName">未打开工程</span>
+          <span class="unsaved" id="unsavedMark" hidden>已修改</span>
+        </div>
+        <div class="top-actions">
+          <button class="button ghost language-toggle" id="languageToggle" type="button" title="Switch to English" aria-label="Switch to English"><span data-language-label>EN</span></button>
+          <button class="button primary" id="runBtn"><svg><use href="#i-play"/></svg><span>运行模拟</span></button>
+          <button class="button danger" id="stopBtn" disabled><svg><use href="#i-stop"/></svg>停止</button>
+          <button class="button ghost" id="resetBtn" title="重置运行环境" aria-label="重置运行环境"><svg><use href="#i-reset"/></svg>重置</button>
+        </div>
+      </header>
       <nav class="menubar" id="menubar" aria-label="主菜单">
         <div class="menu">
           <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false">项目</button>
           <div class="menu-panel" role="menu" hidden>
             <button class="menu-item" role="menuitem" type="button" id="newProjectBtn" data-scene-command="new"><span>新建工程…</span><kbd>Ctrl+N</kbd></button>
-            <button class="menu-item" role="menuitem" type="button" id="openXmlBtn" data-scene-command="open" title="打开 project.json，或直接打开 OpenUSD 场景（.usd/.usda/.usdc/.usdz）"><span>打开工程…</span><kbd>Ctrl+O</kbd></button>
+            <button class="menu-item" role="menuitem" type="button" id="openXmlBtn" data-scene-command="open" title="打开工程 JSON 或 OpenUSD 场景（.usd/.usda/.usdc/.usdz）"><span>打开工程…</span><kbd>Ctrl+O</kbd></button>
             <button class="menu-item" role="menuitem" type="button" id="openExampleBtn"><span>打开示例…</span></button>
             <div class="menu-separator" role="separator"></div>
-            <button class="menu-item" role="menuitem" type="button" id="saveXmlBtn" data-scene-command="save" title="保存 project.json，并同步写出 project.usd（可在 Blender 等软件中打开）"><span>保存</span><kbd>Ctrl+S</kbd></button>
+            <button class="menu-item" role="menuitem" type="button" id="saveXmlBtn" data-scene-command="save" title="保存当前工程 JSON 并写出同名 USD"><span>保存</span><kbd>Ctrl+S</kbd></button>
             <button class="menu-item" role="menuitem" type="button" id="saveAsBtn" data-scene-command="save-as"><span>另存为…</span><kbd>Ctrl+Shift+S</kbd></button>
           </div>
         </div>
         <div class="menu">
-          <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false">解决方案</button>
+          <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false">模拟</button>
           <div class="menu-panel" role="menu" hidden>
-            <div class="menu-label">三维解决方案</div>
-            <button class="menu-item" role="menuitem" type="button" data-solution-mode="eFacetRT"><span>面元辐射传输</span><kbd>Facet RT</kbd></button>
-            <button class="menu-item" role="menuitem" type="button" data-solution-mode="eFacetEB"><span>面元能量平衡</span><kbd>Facet EB</kbd></button>
-            <button class="menu-item" role="menuitem" type="button" data-solution-mode="eVoxelRT"><span>体元辐射传输</span><kbd>Voxel RT</kbd></button>
-            <button class="menu-item" role="menuitem" type="button" data-solution-mode="eVoxelEB"><span>体元能量平衡</span><kbd>Voxel EB</kbd></button>
-            <button class="menu-item" role="menuitem" type="button" data-solution-mode="eRaytracing"><span>简单光线追踪</span><kbd>Raytracing</kbd></button>
+            <button class="menu-item" role="menuitemradio" aria-checked="false" type="button" data-model-family="facet"><span>面元模型</span><kbd>FacetRT</kbd></button>
+            <button class="menu-item" role="menuitemradio" aria-checked="true" type="button" data-model-family="voxel"><span>体元模型</span><kbd>VoxelEB</kbd></button>
+            <button class="menu-item" role="menuitemradio" aria-checked="false" type="button" data-model-family="pixel"><span>像元模型</span><kbd>PixelRT</kbd></button>
+            <button class="menu-item" role="menuitemradio" aria-checked="false" type="button" data-model-family="ray"><span>光线追踪</span><kbd>Raytracing</kbd></button>
+            <button class="menu-item" role="menuitemcheckbox" aria-checked="true" type="button" id="menuModelEnergy"><span>求解能量平衡</span><kbd aria-hidden="true">✓</kbd></button>
             <div class="menu-separator" role="separator"></div>
-            <div class="menu-label">解析解决方案</div>
-            <button class="menu-item" role="menuitem" type="button" data-stream-command="mode-rt" title="STREAM 像元辐射传输：给定组分温度"><span>像元辐射传输</span><kbd>Pixel RT</kbd></button>
-            <button class="menu-item" role="menuitem" type="button" data-stream-command="mode-eb" title="STREAM 像元能量平衡：气象强迫驱动"><span>像元能量平衡</span><kbd>Pixel EB</kbd></button>
+            <button class="menu-item" role="menuitem" type="button" id="openModelLayoutBtn"><span>模型并列预览</span></button>
+          </div>
+        </div>
+        <div class="menu">
+          <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false">反演</button>
+          <div class="menu-panel" role="menu" hidden>
+            <button class="menu-item" role="menuitem" type="button" data-stream-command="lst-inversion"><span>地表温度反演</span><kbd>LST</kbd></button>
+            <button class="menu-item" role="menuitem" type="button" data-stream-command="lai-inversion"><span>叶面积指数反演</span><kbd>LAI</kbd></button>
+            <button class="menu-item" role="menuitem" type="button" data-stream-command="cab-inversion"><span>叶绿素反演</span><kbd>Cab</kbd></button>
+            <button class="menu-item" role="menuitem" type="button" data-stream-command="lsct-inversion"><span>地表组分温度反演</span><kbd>LSCT</kbd></button>
+            <button class="menu-item" role="menuitem" type="button" data-help="inversion"><span>温度反演说明</span><kbd>LST / LSCT</kbd></button>
+          </div>
+        </div>
+        <div class="menu">
+          <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false">同化</button>
+          <div class="menu-panel" role="menu" hidden>
+            <button class="menu-item" role="menuitem" type="button" id="openAssimilationBtn" data-stream-command="assimilate"><span>配置像元同化…</span></button>
+            <button class="menu-item" role="menuitem" type="button" id="openJointAssimilationBtn" data-stream-command="assimilate-joint"><span>LAI、组分温度、土壤水分与 Vcmax 协同同化…</span></button>
           </div>
         </div>
         <div class="menu">
@@ -68,6 +103,8 @@
           <div class="menu-panel" role="menu" hidden>
             <button class="menu-item" role="menuitem" type="button" id="openImageResultsTopBtn" title="需要图像输出（仿真模拟中启用“图像”）"><span>二维水平</span><kbd>2D</kbd></button>
             <button class="menu-item" role="menuitem" type="button" id="open3dResultsTopBtn" title="需要过程输出（面元/体元辐射过程或能量过程）"><span>三维立体</span><kbd>3D</kbd></button>
+            <div class="menu-separator" role="separator"></div>
+            <button class="menu-item" role="menuitem" type="button" id="openRunHistoryBtn"><span>运行历史</span></button>
           </div>
         </div>
         <div class="menu">
@@ -82,6 +119,7 @@
         <div class="menu">
           <button class="menu-trigger" type="button" aria-haspopup="menu" aria-expanded="false">帮助</button>
           <div class="menu-panel" role="menu" hidden>
+            <button class="menu-item" role="menuitem" type="button" data-help="models"><span>模型与运行方式</span></button>
             <button class="menu-item" role="menuitem" type="button" data-help="reference"><span>理论与参考</span></button>
             <button class="menu-item" role="menuitem" type="button" data-help="user"><span>使用手册（PDF）</span></button>
             <button class="menu-item" role="menuitem" type="button" data-help="theory"><span>理论手册（PDF）</span></button>
@@ -91,38 +129,20 @@
           </div>
         </div>
       </nav>
-      <header class="topbar">
-        <div class="brand">
-          <div class="brandLogo" aria-label="RTLab HiStream">
-            <span class="logoLab">RTLab</span>
-            <span class="logoSlash" aria-hidden="true"></span>
-            <span class="logoStream">HiStream</span>
-          </div>
-          <button class="brand-jump" type="button" data-stream-command="show" title="打开解析模型（STREAM，快捷键 F7）"><span>解析模型</span><svg><use href="#i-chevron"/></svg></button>
-        </div>
-        <div class="project-title">
-          <span class="status-dot"></span>
-          <span id="projectName">未打开工程</span>
-          <span class="unsaved" id="unsavedMark" hidden>已修改</span>
-        </div>
-        <div class="top-actions">
-          <button class="button ghost language-toggle" id="languageToggle" type="button" title="Switch to English" aria-label="Switch to English"><span data-language-label>EN</span></button>
-          <button class="button primary" id="runBtn"><svg><use href="#i-play"/></svg><span>运行模拟</span></button>
-          <button class="button danger" id="stopBtn" disabled><svg><use href="#i-stop"/></svg>停止</button>
-          <button class="button ghost" id="resetBtn"><svg><use href="#i-reset"/></svg>重置</button>
-        </div>
-      </header>
 
       <main class="app-grid">
         <aside class="sidebar">
           <div class="sidebar-section project-block">
             <div class="eyebrow">计算模型</div>
             <div class="mode-grid" id="modeGrid">
-              <button class="mode-card" data-mode="eFacetRT"><svg><use href="#i-layers"/></svg><span>面元辐射传输</span><small>Facet RT</small></button>
-              <button class="mode-card" data-mode="eFacetEB"><svg><use href="#i-layers"/></svg><span>面元能量平衡</span><small>Facet EB</small></button>
-              <button class="mode-card" data-mode="eVoxelRT"><svg><use href="#i-cube"/></svg><span>体元辐射传输</span><small>Voxel RT</small></button>
-              <button class="mode-card active" data-mode="eVoxelEB"><svg><use href="#i-cube"/></svg><span>体元能量平衡</span><small>VoxelEB</small></button>
-              <button class="mode-card wide" data-mode="eRaytracing"><svg><use href="#i-sun"/></svg><span>简单光线追踪</span><small>Simple Ray Tracing</small></button>
+              <button type="button" class="mode-card" aria-pressed="false" data-model-family="facet"><svg><use href="#i-layers"/></svg><span>面元模型</span><small>FacetRT</small></button>
+              <button type="button" class="mode-card active" aria-pressed="true" data-model-family="voxel"><svg><use href="#i-cube"/></svg><span>体元模型</span><small>VoxelEB</small></button>
+              <button type="button" class="mode-card" aria-pressed="false" data-model-family="pixel"><svg><use href="#i-layers"/></svg><span>像元模型</span><small>PixelRT</small></button>
+              <button type="button" class="mode-card" aria-pressed="false" data-model-family="ray"><svg><use href="#i-sun"/></svg><span>光线追踪</span><small>Raytracing</small></button>
+            </div>
+            <div class="model-temperature-control">
+              <label><input id="modelTemperatureControl" aria-describedby="modelTemperatureSource" type="checkbox" checked> <span>求解能量平衡</span></label>
+              <small class="model-temperature-source" id="modelTemperatureSource"></small>
             </div>
             <div class="device-picker">
               <div class="device-picker-row">
@@ -141,12 +161,12 @@
           <div class="sidebar-section scene-tree-section">
             <div class="section-heading"><span>输入</span></div>
             <nav class="scene-tree" id="sceneTree">
-              <div class="tree-group-label"><span>场景输入</span><small>仅三维工程</small></div>
+              <div class="tree-group-label"><span>场景输入</span><small>部分与二维共用</small></div>
               <button class="tree-item" data-panel="shared-geo"><svg><use href="#i-cloud"/></svg><span>地理与时间</span><em id="geoBadge">40° / UTC+8</em></button>
               <button class="tree-item" data-panel="light"><svg><use href="#i-sun"/></svg><span>太阳与天空</span><em id="lightBadge">30° / 135°</em></button>
               <button class="tree-item" data-panel="shared-dem"><svg><use href="#i-layers"/></svg><span>DEM 地形</span><em id="demBadge">关闭</em></button>
               <button class="tree-item" data-panel="atmosphere"><svg><use href="#i-cloud"/></svg><span>大气影响</span><em id="atmosphereBadge">关闭</em></button>
-              <div class="tree-group-label"><span>三维场景</span><small>HiStream 专用</small></div>
+              <div class="tree-group-label"><span>三维场景</span><small>三维专用</small></div>
               <button class="tree-item active" data-panel="scene"><svg><use href="#i-cube"/></svg><span>场景</span><em id="sceneSizeBadge">120 × 90 m</em></button>
               <button class="tree-item" data-panel="sensor"><svg><use href="#i-camera"/></svg><span>传感器</span><em id="sensorBadge">16 × 16</em></button>
               <button class="tree-item" data-panel="objects"><svg><use href="#i-layers"/></svg><span>场景对象</span><em id="objectBadge">24</em></button>
@@ -159,7 +179,7 @@
           </div>
 
           <div class="sidebar-footer">
-            <div class="engine-state"><span id="engineDot"></span><div><strong id="engineState">引擎待命</strong><small id="enginePath">正在检测 HiStream...</small></div></div>
+            <div class="engine-state"><span id="engineDot"></span><div><strong id="engineState">引擎待命</strong><small id="enginePath">正在检测引擎...</small></div></div>
             <div class="sidebar-footer-actions">
               <button class="text-button" id="engineBtn"><svg><use href="#i-settings"/></svg>配置引擎路径</button>
               <button class="text-button" id="openHistreamProxyBtn" type="button" hidden><svg><use href="#i-cube"/></svg>histream-proxy 固定场景</button>
@@ -171,10 +191,15 @@
         <section class="viewport-panel">
           <div id="viewport"></div>
           <div class="viewport-toolbar">
+            <div class="segmented scene-kind-switch" role="group" aria-label="场景类型">
+              <button type="button" class="active" data-scene-kind="3d" aria-pressed="true">三维场景</button>
+              <button type="button" data-scene-kind="2d" aria-pressed="false" title="二维影像（F7）">二维影像</button>
+            </div>
+            <span class="toolbar-divider"></span>
             <div class="segmented" id="viewStyle">
               <button class="active" data-style="solid">实体</button>
               <button data-style="wireframe">线框</button>
-              <button data-style="thermal">温度</button>
+              <button data-style="thermal">类别着色</button>
             </div>
             <span class="toolbar-divider"></span>
             <button class="icon-button viewport-button active" id="gridBtn" title="网格"><svg><use href="#i-layers"/></svg></button>
@@ -217,7 +242,7 @@
         <aside class="inspector">
           <div class="inspector-header">
             <div><span class="eyebrow">属性检查器</span><h2 id="inspectorTitle">场景</h2></div>
-            <button class="icon-button" id="xmlBtn" title="project.json 源码"><svg><use href="#i-code"/></svg></button>
+            <button class="icon-button" id="xmlBtn" title="工程 JSON 源码"><svg><use href="#i-code"/></svg></button>
           </div>
           <div class="inspector-scroll" id="inspectorContent"></div>
         </aside>
@@ -234,7 +259,7 @@
             </div>
             <div class="console-meta"><span id="elapsed">耗时 00:00.0</span><button class="text-button small" id="clearLogBtn">清空</button><button class="text-button small" id="openOutputBtn">查看模拟结果</button></div>
           </div>
-          <div class="console-output" id="consoleOutput"><div class="log-line muted"><time>--:--:--</time><span>STREAM STUDIO 已就绪，请打开场景工程的 project.json。</span></div></div>
+          <div class="console-output" id="consoleOutput"><div class="log-line muted"><time>--:--:--</time><span>STREAM STUDIO 已就绪，请打开场景工程 JSON。</span></div></div>
         </section>
       </main>
       <footer class="app-footer" aria-label="软件信息">
@@ -247,7 +272,7 @@
     <div class="drawer-backdrop" id="referenceDialog" hidden>
       <section class="reference-dialog" role="dialog" aria-modal="true" aria-labelledby="referenceTitle">
         <header>
-          <div><span class="eyebrow">STREAM / HiStream</span><h2 id="referenceTitle">理论、图例与主要参考文献</h2></div>
+          <div><span class="eyebrow">Stream Studio</span><h2 id="referenceTitle">理论、图例与主要参考文献</h2></div>
           <button class="button ghost" id="closeReferenceBtn" type="button">关闭</button>
         </header>
         <div class="reference-scroll">
@@ -299,7 +324,7 @@
     <div class="drawer-backdrop" id="xmlDrawer" hidden>
       <section class="xml-drawer">
         <header><div><span class="eyebrow">project.json</span><h2>配置源码</h2></div><button class="button ghost" id="closeXmlBtn">关闭</button></header>
-        <div class="empty-editor" id="emptyEditor"><svg><use href="#i-code"/></svg><h3>尚未打开工程</h3><p>在 Windows 文件选择框中选择已有工程的 project.json。</p><button class="button ghost" id="drawerOpenBtn">打开已有工程</button></div>
+        <div class="empty-editor" id="emptyEditor"><svg><use href="#i-code"/></svg><h3>尚未打开工程</h3><p>在文件选择框中选择要打开的工程 JSON。</p><button class="button ghost" id="drawerOpenBtn">打开已有工程</button></div>
         <textarea id="xmlEditor" spellcheck="false" hidden></textarea>
         <footer><span id="xmlStatus">未加载文件</span><button class="button primary" id="applyXmlBtn" disabled>应用并保存</button></footer>
       </section>
@@ -330,7 +355,7 @@
           <label class="dialog-field"><span>体元大小（m）</span><input class="input" name="voxelSize" type="number" min="0.1" step="0.1" value="1" required></label>
           <div class="project-layout dialog-field-wide"><strong>工程结构</strong><code>project.json · models/ · positions/ · spectral/ · meteorology/ · terrain/ · output/</code></div>
         </div>
-        <footer><span>project.json 是唯一工程配置和运行入口。</span><button class="button primary" type="submit"><svg><use href="#i-plus"/></svg>创建工程</button></footer>
+        <footer><span>新工程保存为 project.json。</span><button class="button primary" type="submit"><svg><use href="#i-plus"/></svg>创建工程</button></footer>
       </form>
     </div>
     <div class="drawer-backdrop" id="saveAsDialog" hidden>
@@ -410,7 +435,7 @@
     </div>
     <div class="drawer-backdrop" id="materialDialog" hidden>
       <form class="material-dialog" id="materialForm">
-        <header><div><span class="eyebrow">OBJ Attribution</span><h2>定义 HiStream 对象属性</h2></div><button class="button ghost" id="closeMaterialBtn" type="button">取消</button></header>
+        <header><div><span class="eyebrow">OBJ Attribution</span><h2>定义对象属性</h2></div><button class="button ghost" id="closeMaterialBtn" type="button">取消</button></header>
         <div class="material-form">
           <section class="material-section">
             <h3>对象</h3>
@@ -424,7 +449,7 @@
             <div class="material-grid four">
               <label class="dialog-field"><span>光谱名称</span><input class="input" id="spectralMaterialName" name="spectralName" value="object_spectral" required></label>
               <label class="dialog-field"><span>导入属性</span><select class="select" id="spectralPreset" name="spectralPreset"></select></label>
-              <label class="dialog-field"><span>光谱来源</span><select class="select" id="spectralModel" name="spectralModel"><option value="custom">自定义（面板数据）</option><option value="Prospect">PROSPECT 模型</option><option value="BSM">BSM 模型</option><option value="file">导入波谱 TXT</option></select></label>
+              <label class="dialog-field"><span>光谱来源</span><select class="select" id="spectralModel" name="spectralModel"><option value="custom">自定义（面板数据）</option><option value="Prospect">PROSPECT 模型</option><option value="Liberty">LIBERTY 模型（松针）</option><option value="BSM">BSM 模型</option><option value="file">导入波谱 TXT</option></select></label>
               <div class="spectrum-value-fields" id="materialReflectanceFields"></div>
               <div class="spectrum-value-fields" id="materialTransmittanceFields"></div>
               <label class="dialog-field"><span>TIR 反射率</span><input class="input" name="refTir" type="number" min="0" max="1" step="0.01" value="0.05"></label>
@@ -603,7 +628,7 @@
           <div class="histream-proxy-runtime" id="histreamProxyRuntime"></div>
         </div>
         <footer>
-          <span>该入口仅处理训练清单中的 Aoyun capture 帧，不读取当前 project.json，也不调用 histream.exe。</span>
+          <span>此代理只对 Aoyun 训练清单中的登记帧进行推理。当前工程由原生工作台运行。</span>
           <a class="button ghost" id="downloadHistreamProxyBtn" hidden>下载4波段数值 NPZ</a>
         </footer>
       </section>
@@ -617,6 +642,17 @@
         <footer><span>中国科学院空天信息创新研究院红外遥感组</span><a href="mailto:bianzj@aircas.ac.cn">bianzj@aircas.ac.cn</a></footer>
       </section>
     </div>
+    <dialog class="model-layout-dialog" id="modelLayoutDialog" aria-labelledby="modelLayoutTitle">
+      <header>
+        <div>
+          <h2 id="modelLayoutTitle">模型并列预览</h2>
+          <p>预览使用示例数据</p>
+        </div>
+        <form method="dialog"><button class="button ghost" type="submit" autofocus>关闭</button></form>
+      </header>
+      <p class="model-layout-status" id="modelLayoutStatus" role="status" hidden></p>
+      <iframe id="modelLayoutFrame" title="模型并列预览" sandbox="allow-scripts" hidden></iframe>
+    </dialog>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

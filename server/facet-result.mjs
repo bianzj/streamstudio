@@ -5,11 +5,14 @@
 //       规范见 docs/facet-binary-output.md）。两种格式返回完全相同的结果形状。
 // 导出：readFacetResult（完整类型化数组）、sampleFacetResult（三维显示抽样）、isFacetResultFile、
 //       facetResultFormat、facetResultCount、facetSidecarFiles / facetResultBytes / copyFacetSidecars /
-//       removeFacetResult（旁路文件管理）、readLargeFileSync、MAX_RESULT_BYTES。
-// 说明：JSON 格式的读取代码从 server.mjs 原样迁入（逐位行为不变）。
+//       removeFacetResult（旁路文件管理）、readLargeFileSync（仅为兼容保留）、MAX_RESULT_BYTES、
+//       facetReadChunkBytes / parseFacetNumberBytes（流式读取的块大小与数值解析）、
+//       assertResultFileSize、RecordFileReader / loadVisibleSurfaceRecords / readFloat32LEFile（定长记录文件的分片读取，供 server.mjs 使用）。
+// 说明：JSON 格式的读取为流式（按块读盘、增量解析，不再把整个文件读进内存），解析结果与改前逐位一致；
+//       二进制格式一直按偏移分片读取。过程数据 .bin、FacetEB 节点 .bin 等定长记录文件也只读取用得到的记录。
 // ==========================================================================
 
-import { closeSync, copyFileSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 
 // 单个结果文件（JSON，或二进制格式中的单个数组）超过该字节数时拒绝读取。
@@ -17,17 +20,44 @@ export const MAX_RESULT_BYTES = Number(process.env.STREAM_STUDIO_MAX_RESULT_BYTE
 // 三维显示的面元/体元采样上限（仅用于前端显示；磁盘上的结果保留全部面元）。
 export const THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT = 1000000
 
-// 模块：大文件读取与辐射结果（面元/体元 JSON）解析。
-// readFileSync 对超过 2 GiB 的文件会抛 ERR_FS_FILE_TOO_LARGE（与 Buffer 上限无关）。
-// 面元结果和三维过程数据可能达到数 GB，因此分块读入自行分配的 Buffer。
-export function readLargeFileSync(path) {
+// ==========================================================================
+// 大文件读取（流式 / 按偏移分片）
+// 面元结果（facetrt.json / faceteb.json）和三维过程数据可达数 GB。读取器不再把整个文件放进一个 Buffer
+// （改前峰值内存≈文件大小 + 全部数组），而是按块顺序读盘、增量解析，额外内存只剩一个块缓冲区
+// 与调用方确实要用到的数组。
+// ==========================================================================
+
+// 流式读取的块大小：缺省 8 MiB；可由环境变量 STREAM_STUDIO_FACET_READ_CHUNK_BYTES 或调用方的 options.chunkBytes 覆盖
+// （单元测试用很小的值覆盖块边界）。
+const DEFAULT_READ_CHUNK_BYTES = 8 * 1024 * 1024
+const MAX_READ_CHUNK_BYTES = 256 * 1024 * 1024
+// 单个数值 / 键名 / 标量文本允许跨块保留的最大字节数；超过说明文件已损坏（正常数值不会超过 30 字节）。
+const TOKEN_CARRY_BYTES = 4096
+
+export function facetReadChunkBytes(override) {
+  const value = Math.floor(Number(override ?? process.env.STREAM_STUDIO_FACET_READ_CHUNK_BYTES))
+  return value >= 1 ? Math.min(value, MAX_READ_CHUNK_BYTES) : DEFAULT_READ_CHUNK_BYTES
+}
+
+const bytesLabel = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
+  : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`)
+
+// 文件超过 MAX_RESULT_BYTES 时拒绝（与改前 readLargeFileSync 的提示相同）；返回文件字节数。
+// 读取已改为流式 / 分片，内存不再随文件大小增长；这里保留上限是为了保持“单个结果文件上限”这一对外行为不变。
+export function assertResultFileSize(path) {
   const { size } = statSync(path)
-  if (!(size > 0)) return Buffer.alloc(0)
   if (size > MAX_RESULT_BYTES) {
-    const label = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
-      : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`)
-    throw new Error(`结果文件 ${label(size)} 超过上限 ${label(MAX_RESULT_BYTES)}，请减少面元数量或简化 OBJ`)
+    throw new Error(`结果文件 ${bytesLabel(size)} 超过上限 ${bytesLabel(MAX_RESULT_BYTES)}，请减少面元数量或简化 OBJ`)
   }
+  return size
+}
+
+// 整文件读入一个 Buffer（仅为兼容保留；面元结果与过程数据的读取已改为流式 / 分片，不再调用它）。
+// readFileSync 对超过 2 GiB 的文件会抛 ERR_FS_FILE_TOO_LARGE（与 Buffer 上限无关），因此分块读入自行分配的 Buffer。
+export function readLargeFileSync(path) {
+  const size = statSync(path).size
+  if (!(size > 0)) return Buffer.alloc(0)
+  assertResultFileSize(path)
   const buffer = Buffer.allocUnsafe(size)
   const descriptor = openSync(path, 'r')
   let offset = 0
@@ -43,23 +73,346 @@ export function readLargeFileSync(path) {
   return offset === size ? buffer : buffer.subarray(0, offset)
 }
 
+// --------------------------------------------------------------------------
+// 数值解析：与 Number(文本) 逐位一致，同时容忍引擎 JSON 写出端可能出现的非有限值。
+// --------------------------------------------------------------------------
+
+// 10 的 0..22 次幂都能被 double 精确表示；尾数 < 2^53 时“尾数 × 10^k”或“尾数 / 10^k”只有一次舍入，
+// 结果等于 Number() 的正确舍入值（Clinger 快速路径）。不满足条件（有效数字过多、指数过大、含其他字符）
+// 返回 NaN 哨兵，由调用方回退到 Number(文本)。
+const POWERS_OF_TEN = Array.from({ length: 23 }, (_, power) => Number('1e' + power))
+function fastDecimal(buffer, start, end) {
+  let index = start
+  let negative = false
+  if (buffer[index] === 45) { negative = true; index += 1 }
+  let mantissa = 0
+  let scale = 0
+  let digits = 0
+  let seenDot = false
+  for (; index < end; index += 1) {
+    const code = buffer[index]
+    if (code >= 48 && code <= 57) {
+      if (mantissa > 9e14) return Number.NaN
+      mantissa = mantissa * 10 + (code - 48)
+      digits += 1
+      if (seenDot) scale += 1
+    } else if (code === 46 && !seenDot) {
+      seenDot = true
+    } else break
+  }
+  if (digits === 0) return Number.NaN
+  let exponent = 0
+  if (index < end) {
+    if ((buffer[index] | 32) !== 101) return Number.NaN // 只接受 e / E
+    index += 1
+    let exponentNegative = false
+    if (buffer[index] === 45) { exponentNegative = true; index += 1 } else if (buffer[index] === 43) index += 1
+    let exponentDigits = 0
+    for (; index < end; index += 1) {
+      const code = buffer[index]
+      if (code < 48 || code > 57 || exponentDigits >= 4) return Number.NaN
+      exponent = exponent * 10 + (code - 48)
+      exponentDigits += 1
+    }
+    if (exponentDigits === 0) return Number.NaN
+    if (exponentNegative) exponent = -exponent
+  }
+  if (mantissa === 0) return negative ? -0 : 0
+  const power = exponent - scale
+  let value
+  if (power === 0) value = mantissa
+  else if (power > 0 && power <= 22) value = mantissa * POWERS_OF_TEN[power]
+  else if (power < 0 && power >= -22) value = mantissa / POWERS_OF_TEN[-power]
+  else return Number.NaN
+  return negative ? -value : value
+}
+
+// 引擎的 JSON 写出端（C++ 流式输出 / to_chars）遇到非有限值可能写出 nan、-nan、nan(ind)、inf、-inf，
+// 其他语言的写出端可能写 NaN、Infinity、null、MSVC 旧运行库的 1.#QNAN 等；读取器统一读成 NaN 或 ±Infinity。
+const NAN_TOKEN = /^(?:null|[+-]?(?:nan(?:\(.*\))?|1\.#(?:qnan|snan|ind)))$/i
+const INFINITY_TOKEN = /^([+-]?)(?:inf|infinity|1\.#inf)$/i
+
+// 作用：把 buffer[start,end) 的 ASCII 文本解析成数值。
+// 输出：有限数、NaN 或 ±Infinity；无法识别的文本（真正的损坏）返回 undefined，由调用方带着数组名报错。
+// 说明：普通十进制走快速路径（不创建字符串）；其余回退 Number(文本)，结果与改前逐位相同。
+export function parseFacetNumberBytes(buffer, start, end) {
+  if (!(end > start)) return undefined
+  const fast = fastDecimal(buffer, start, end)
+  if (fast === fast) return fast
+  const text = buffer.toString('latin1', start, end)
+  const value = Number(text)
+  if (value === value) return value
+  if (NAN_TOKEN.test(text)) return Number.NaN
+  const infinity = INFINITY_TOKEN.exec(text)
+  if (infinity) return infinity[1] === '-' ? -Infinity : Infinity
+  return undefined
+}
+
+const invalidNumberError = (key, index, buffer, start, end) =>
+  new Error(`${key} 包含无效数值（第 ${index + 1} 个：“${buffer.toString('latin1', start, Math.min(end, start + 32))}”），结果文件可能已损坏`)
+
+// --------------------------------------------------------------------------
+// 流式 JSON 扫描器：按块读盘，在原始字节上匹配 "键名" 并逐个元素解析数组。
+// 与改前的整 Buffer 扫描语义一致：键按原始字节 `"键名"` 匹配（不做完整的 JSON 词法分析），
+// 数组从键后的第一个 '[' 开始，元素以 ',' 或 ']' 分隔，分隔符前后的空白被忽略。
+// --------------------------------------------------------------------------
+
+// 把一组键名整理成按首字节索引的匹配表；span 为判定一个键所需的最少字节数（引号 + 键名 + 引号）。
+function keyLookup(keys) {
+  const byFirstByte = new Array(256)
+  let longest = 0
+  for (const key of keys) {
+    const bytes = Buffer.from(key, 'latin1')
+    longest = Math.max(longest, bytes.length)
+    ;(byFirstByte[bytes[0]] ||= []).push({ key, bytes })
+  }
+  return { byFirstByte, span: longest + 2 }
+}
+
+class JsonChunkScanner {
+  constructor(path, chunkBytes) {
+    this.path = path
+    this.fd = openSync(path, 'r')
+    try { this.size = fstatSync(this.fd).size } catch (error) { closeSync(this.fd); throw error }
+    // 小文件只分配与文件相当的缓冲区（块大小不超过文件大小）。
+    this.chunk = Math.max(1, Math.min(facetReadChunkBytes(chunkBytes), this.size))
+    this.buffer = Buffer.allocUnsafe(this.chunk + TOKEN_CARRY_BYTES)
+    this.view = this.buffer.subarray(0, 0) // 只覆盖有效字节，保证 indexOf 不会越过 end 命中残留数据
+    this.end = 0 // 缓冲区内有效字节数
+    this.pos = 0 // 当前解析位置
+    this.filePosition = 0 // 下一次读文件的偏移
+    this.eof = false
+  }
+
+  close() {
+    if (this.fd === undefined) return
+    try { closeSync(this.fd) } catch { /* 已读完，关闭失败不影响结果 */ }
+    this.fd = undefined
+  }
+
+  // 丢弃缓冲区里 keep 之前的字节，把 [keep, end) 移到开头，再追加读入至多一块；返回读到的字节数（0 = 文件结束）。
+  fill(keep) {
+    const carried = this.end - keep
+    if (carried > TOKEN_CARRY_BYTES) {
+      throw new Error(`面元结果中出现超过 ${TOKEN_CARRY_BYTES} 字节的单个数值或键名，文件可能已损坏：${basename(this.path)}`)
+    }
+    if (keep > 0) this.buffer.copyWithin(0, keep, this.end)
+    this.end = carried
+    let total = 0
+    while (total < this.chunk) {
+      const read = readSync(this.fd, this.buffer, this.end + total, this.chunk - total, this.filePosition + total)
+      if (read <= 0) { this.eof = true; break }
+      total += read
+    }
+    this.end += total
+    this.filePosition += total
+    this.view = this.buffer.subarray(0, this.end)
+    return total
+  }
+
+  // 保证 pos 之后至少有 count 个字节可用（文件结束时可能更少）。
+  ensure(count) {
+    while (this.end - this.pos < count && !this.eof) {
+      this.fill(this.pos)
+      this.pos = 0
+    }
+  }
+
+  // 作用：从当前位置向后找下一个属于 lookup 的键 `"键名"`；返回键名并把 pos 置于结尾引号之后，文件结束返回 null。
+  nextKey(lookup) {
+    const buffer = this.buffer
+    for (;;) {
+      const quote = this.view.indexOf(34, this.pos)
+      if (quote < 0) {
+        if (this.fill(this.end) === 0) { this.pos = 0; return null }
+        this.pos = 0
+        continue
+      }
+      // 引号后面的字节不足以判定键名时先补读（引号及其后内容保留在缓冲区开头）。
+      if (this.end - quote < lookup.span && !this.eof) {
+        this.fill(quote)
+        this.pos = 0
+        continue
+      }
+      this.pos = quote + 1
+      const candidates = lookup.byFirstByte[buffer[quote + 1]]
+      if (!candidates) continue
+      for (const { key, bytes } of candidates) {
+        const last = quote + 1 + bytes.length
+        if (last >= this.end || buffer[last] !== 34) continue
+        let matched = true
+        for (let offset = 0; offset < bytes.length; offset += 1) {
+          if (buffer[quote + 1 + offset] !== bytes[offset]) { matched = false; break }
+        }
+        if (matched) { this.pos = last + 1; return key }
+      }
+    }
+  }
+
+  // 定位当前位置之后的第一个 '['（与改前一致：键与 '[' 之间的内容不检查）；pos 置于 '[' 之后。文件结束返回 false。
+  openArray() {
+    for (;;) {
+      const bracket = this.view.indexOf(91, this.pos)
+      if (bracket >= 0) { this.pos = bracket + 1; return true }
+      if (this.fill(this.end) === 0) { this.pos = 0; return false }
+      this.pos = 0
+    }
+  }
+
+  // 作用：逐个读取当前数组（pos 在 '[' 之后）的元素。
+  // 输入：onValue(buffer, start, end, index)——元素文本位于 buffer[start,end)（已去掉首尾空白）；返回 false 表示已拿够，
+  //       提前结束（pos 停在该元素之后，数组其余部分留给后续扫描跳过）。
+  // 输出：{ count, closed }：count 为已交给 onValue 的元素个数，closed 表示读到了结尾的 ']'。
+  // 说明：文件在数组中途结束（被截断）抛“数据不完整”；元素跨块边界时把残余字节移到缓冲区开头继续读。
+  eachElement(key, onValue) {
+    const buffer = this.buffer
+    let index = 0
+    let pos = this.pos
+    for (;;) {
+      let end = this.end
+      while (pos < end) {
+        const code = buffer[pos]
+        if (code === 32 || code === 44 || code === 10 || code === 13 || code === 9) pos += 1
+        else break
+      }
+      if (pos >= end) {
+        if (this.fill(end) === 0) throw this.incomplete(key, index)
+        pos = 0
+        continue
+      }
+      if (buffer[pos] === 93) { this.pos = pos + 1; return { count: index, closed: true } }
+      let tokenStart = pos
+      let cursor = pos
+      for (;;) {
+        end = this.end
+        while (cursor < end) {
+          const code = buffer[cursor]
+          if (code === 44 || code === 93) break
+          cursor += 1
+        }
+        if (cursor < end) break
+        // 块尾仍没遇到分隔符：数值可能跨块，保留 [tokenStart, end) 继续读。
+        const got = this.fill(tokenStart)
+        cursor -= tokenStart
+        tokenStart = 0
+        if (got === 0) throw this.incomplete(key, index)
+      }
+      let tokenEnd = cursor
+      while (tokenEnd > tokenStart && buffer[tokenEnd - 1] <= 32) tokenEnd -= 1
+      const more = onValue(buffer, tokenStart, tokenEnd, index)
+      index += 1
+      pos = cursor
+      if (more === false) { this.pos = pos; return { count: index, closed: false } }
+    }
+  }
+
+  incomplete(key, index) {
+    return new Error(`${key} 数据不完整：文件在第 ${index + 1} 个数值附近结束，结果文件可能在写出过程中被截断：${basename(this.path)}`)
+  }
+
+  // 读取刚匹配到的键之后的标量（冒号之后到 , 换行 } 为止，与改前一致）；不移动 pos。非有限或缺失返回 undefined。
+  peekScalar() {
+    this.ensure(TOKEN_CARRY_BYTES)
+    const window = this.view.subarray(this.pos, Math.min(this.end, this.pos + TOKEN_CARRY_BYTES))
+    const colon = window.indexOf(58)
+    if (colon < 0) return undefined
+    let stop = colon + 1
+    while (stop < window.length && window[stop] !== 44 && window[stop] !== 10 && window[stop] !== 13 && window[stop] !== 125) stop += 1
+    if (stop >= window.length && window.length >= TOKEN_CARRY_BYTES) return undefined // 过长，不可能是数值
+    const value = Number(window.toString('ascii', colon + 1, stop).trim())
+    return Number.isFinite(value) ? value : undefined
+  }
+}
+
+// 单遍扫描：依次找 keys 中尚未处理的键，找到后交给 handlers[key](key) 读取其数组或标量，
+// 每个键只处理第一次出现；全部处理完（或文件结束）即停止。键的出现顺序不限。
+function scanKeys(scanner, keys, handlers) {
+  const pending = new Set(keys)
+  while (pending.size) {
+    const key = scanner.nextKey(keyLookup(pending))
+    if (key === null) break
+    pending.delete(key)
+    handlers[key](key)
+  }
+}
+
+// 读取固定个数的数组为 Float32Array。个数必须恰好等于 count（与改前一致），否则报“数据不完整”。
+function readFixedArray(scanner, key, count) {
+  if (!scanner.openArray()) throw new Error('面元结果缺少 ' + key + ' 数组')
+  // 每个数值至少占 1 字节，两个数值之间还有 1 个分隔符；放不下说明文件被截断或表头已损坏，不去分配巨大的数组。
+  if (count * 2 - 1 > scanner.size) {
+    throw new Error(`${key} 数据不完整：文件仅 ${scanner.size} 字节，装不下 ${count} 个数值，结果文件可能被截断：${basename(scanner.path)}`)
+  }
+  const values = new Float32Array(count)
+  let overflow = false
+  const { count: seen } = scanner.eachElement(key, (buffer, start, end, index) => {
+    if (index >= count) { overflow = true; return false }
+    const value = parseFacetNumberBytes(buffer, start, end)
+    if (value === undefined) throw invalidNumberError(key, index, buffer, start, end)
+    values[index] = value
+    return true
+  })
+  if (overflow) throw new Error(`${key} 数据不完整：数值个数与面元数不符（多于预期的 ${count} 个）`)
+  if (seen < count) throw new Error(`${key} 数据不完整：只有 ${seen} 个数值，应为 ${count} 个，结果文件可能被截断：${basename(scanner.path)}`)
+  return values
+}
+
+// 读取个数不定的数组（wavelengths）为普通数组。
+function readDynamicArray(scanner, key) {
+  if (!scanner.openArray()) throw new Error('面元结果缺少 ' + key + ' 数组')
+  const values = []
+  scanner.eachElement(key, (buffer, start, end, index) => {
+    const value = parseFacetNumberBytes(buffer, start, end)
+    if (value === undefined) throw invalidNumberError(key, index, buffer, start, end)
+    values.push(value)
+    return true
+  })
+  return values
+}
+
+// 抽样读取数组：按升序的面元序号 sourceFacets，每面元取 valuesPerFacet 个值（其余元素只跳过不解析）。
+// 取够最后一个被选面元即提前结束，数组后面的部分不再解析（与改前一致）；返回普通数组（double）。
+function sampleArray(scanner, key, valuesPerFacet, sourceFacets, facetCount) {
+  if (!scanner.openArray()) throw new Error('面元结果缺少 ' + key + ' 数组')
+  const values = new Array(facetCount * valuesPerFacet)
+  if (facetCount === 0) return values
+  let sampledFacet = 0
+  let targetStart = sourceFacets[0] * valuesPerFacet
+  let targetEnd = targetStart + valuesPerFacet
+  scanner.eachElement(key, (buffer, start, end, sourceValue) => {
+    if (sourceValue >= targetStart && sourceValue < targetEnd) {
+      const value = parseFacetNumberBytes(buffer, start, end)
+      if (value === undefined) throw invalidNumberError(key, sourceValue, buffer, start, end)
+      values[sampledFacet * valuesPerFacet + sourceValue - targetStart] = value
+    }
+    if (sourceValue + 1 === targetEnd) {
+      sampledFacet += 1
+      if (sampledFacet >= facetCount) return false
+      targetStart = sourceFacets[sampledFacet] * valuesPerFacet
+      targetEnd = targetStart + valuesPerFacet
+    }
+    return true
+  })
+  if (sampledFacet !== facetCount) throw new Error(`${key} 数据不完整：数组在第 ${sampledFacet + 1} 个抽样面元之前结束，结果文件可能被截断：${basename(scanner.path)}`)
+  return values
+}
+
+// 文件内的写入顺序：sunlit, radiosity, lightEnhancement, temperature, ...（读取与顺序无关，仅列出需要的键）。
+const FACET_METRIC_KEYS = ['sunlit', 'radiosity', 'lightEnhancement', 'temperature', 'netRadiation', 'sensibleHeat', 'latentHeat', 'storageHeat', 'photovoltaicPower']
+
 // 作用：读取 FacetRT/FacetEB 引擎写出的面元结果 JSON（可达数 GB），返回类型化数组形式的完整结果。
-// 输入：jsonPath；geometryOnly=true 时只读几何（vertexPositions）和 wavelengths，用于逐步导出的几何文件。
+// 输入：jsonPath；geometryOnly=true 时只读几何（vertexPositions）和 wavelengths，用于逐步导出的几何文件；
+//       options.chunkBytes 覆盖流式读取的块大小（测试用）。
 // 输出：{ facetCount, metrics:[[id,name,Float32Array]], vertexPositions(facetCount×9), backend, iterations,
 //       maxDelta, wavelengths, bandRadiosity, bandStates, quantity, units }。
-// 说明：不把整个文件转成 JS 字符串（受 V8 字符串长度上限限制），而是在 Buffer 上手工扫描键并逐个数字解析。
+// 说明：不把整个文件转成 JS 字符串（受 V8 字符串长度上限限制），也不把整个文件读进内存：按块（缺省 8 MiB）顺序读盘，
+//       在块上匹配键并逐个数字解析进 Float32Array，峰值内存≈一个块 + 各数组（改前≈文件大小 + 各数组）。
 //       每面元有正反两个面（surfaceCount = 2·facetCount），指标数组按 (面元, 面) 交错。
-function readJsonFacetResult(jsonPath, geometryOnly = false) {
+//       数值位置的 null / nan / inf 等非有限值读成 NaN / ±Infinity，不再整体报错；缺少数组、被截断、元素个数不符仍报错。
+function readJsonFacetResult(jsonPath, geometryOnly = false, options = {}) {
   if (!existsSync(jsonPath)) throw new Error(`找不到面元结果：${jsonPath}`)
-  // 大场景/多波段面元结果 JSON 会超过 512 MB。若用 readFileSync(..., 'utf8') + JSON.parse，
-  // 会触发 V8 单字符串长度上限（0x1fffffe8 字符）：
-  //   Cannot create a string longer than 0x1fffffe8 characters
-  // 这里改为直接基于 Buffer 逐数字解析（与 sampleRadiosityResult 同一思路），
-  // 不把整个文件转换成 JS 字符串，因此不再受该上限限制。
-  // readFileSync 对超过 2 GiB 的文件会抛 ERR_FS_FILE_TOO_LARGE，而面元结果可达数 GB
-  // （约 750 万面元 ≈ 3.3 GB），因此统一用 readLargeFileSync 分块读入自行分配的 Buffer。
-  const source = readLargeFileSync(jsonPath)
-  const header = source.subarray(0, Math.min(source.length, 1 << 16)).toString('utf8')
+  assertResultFileSize(jsonPath)
+  const header = readHead(jsonPath)
   const facetCount = Number(header.match(/"facetCount"\s*:\s*(\d+)/)?.[1])
   if (!Number.isInteger(facetCount) || facetCount < 1) throw new Error('面元结果缺少有效的 facetCount')
   const quantity = String(header.match(/"quantity"\s*:\s*"([^"]*)"/)?.[1] || '')
@@ -67,137 +420,71 @@ function readJsonFacetResult(jsonPath, geometryOnly = false) {
   const backend = String(header.match(/"backend"\s*:\s*"([^"]*)"/)?.[1] || '')
   const surfaceCount = facetCount * 2
 
-  // 读取顶层标量（如 iterations、maxDelta）：找到键后读到下一个分隔符（, 换行 }）为止；缺失返回 undefined。
-  const readScalar = (key) => {
-    const keyOffset = source.indexOf('"' + key + '"')
-    if (keyOffset < 0) return undefined
-    const colon = source.indexOf(58, keyOffset)
-    if (colon < 0) return undefined
-    let end = colon + 1
-    while (end < source.length && ![44, 10, 13, 125].includes(source[end])) end += 1
-    const value = Number(source.toString('ascii', colon + 1, end).trim())
-    return Number.isFinite(value) ? value : undefined
-  }
-  const iterations = readScalar('iterations')
-  const maxDelta = readScalar('maxDelta')
-
-  // 顶层数值数组按固定顺序写入；用递增的 searchFrom 避免对超大文件反复全量扫描。
-  // findArray/readFixed/readDynamic：按引擎写出顺序依次定位数组；readFixed 要求元素个数恰为 count（Float32 存储），
-  // readDynamic 读到 ] 为止（用于元素个数不定的 wavelengths）。
-  let searchFrom = 0
-  const findArray = (key) => {
-    const keyOffset = source.indexOf('"' + key + '"', searchFrom)
-    if (keyOffset < 0) return -1
-    const arrayOffset = source.indexOf(91, keyOffset)
-    if (arrayOffset < 0) throw new Error('面元结果缺少 ' + key + ' 数组')
-    searchFrom = keyOffset + key.length + 2
-    return arrayOffset
-  }
-  const readFixed = (key, count) => {
-    const arrayOffset = findArray(key)
-    if (arrayOffset < 0) return null
-    const values = new Float32Array(count)
-    let position = arrayOffset + 1
-    for (let index = 0; index < count; index += 1) {
-      while (position < source.length && (source[position] === 32 || source[position] === 9 || source[position] === 10 || source[position] === 13 || source[position] === 44)) position += 1
-      if (position >= source.length) throw new Error(key + ' 数据不完整')
-      const numberStart = position
-      while (position < source.length && source[position] !== 44 && source[position] !== 93) position += 1
-      if (position === numberStart) throw new Error(key + ' 数据不完整')
-      const value = Number(source.toString('ascii', numberStart, position))
-      if (!Number.isFinite(value)) throw new Error(key + ' 包含无效数值')
-      values[index] = value
-    }
-    while (position < source.length && (source[position] === 32 || source[position] === 9 || source[position] === 10 || source[position] === 13)) position += 1
-    if (position >= source.length || source[position] !== 93) throw new Error(key + ' 数据不完整')
-    return values
-  }
-  const readDynamic = (key) => {
-    const arrayOffset = findArray(key)
-    if (arrayOffset < 0) return null
-    const values = []
-    let position = arrayOffset + 1
-    while (true) {
-      while (position < source.length && (source[position] === 32 || source[position] === 9 || source[position] === 10 || source[position] === 13 || source[position] === 44)) position += 1
-      if (position >= source.length || source[position] === 93) break
-      const numberStart = position
-      while (position < source.length && source[position] !== 44 && source[position] !== 93) position += 1
-      const value = Number(source.toString('ascii', numberStart, position))
-      if (!Number.isFinite(value)) throw new Error(key + ' 包含无效数值')
-      values.push(value)
-    }
-    return values
-  }
-
-  // 步骤 1：先读三角形顶点坐标（必须有）；geometryOnly 时顺带读写在其后的 wavelengths 就返回。
-  // 步骤 2：按文件内写入顺序依次读各指标数组（顺序错误会因 searchFrom 单向前进而找不到）。
   const arrays = {}
-  arrays.vertexPositions = readFixed('vertexPositions', facetCount * 9)
-  if (!arrays.vertexPositions) throw new Error('面元结果缺少完整的三角形坐标')
+  const scalars = {}
+  let rawWavelengths = null
+  // bandRadiosity / bandStates 的个数取决于 wavelengths；引擎总是先写 wavelengths。若它们先出现（或没有 wavelengths），
+  // 按 1 个波段读；个数对不上时明确指出是 wavelengths 的问题，而不是只报一个莫名其妙的“数据不完整”。
+  let bandsAssumed = false
+  const bandCount = () => {
+    if (rawWavelengths === null) bandsAssumed = true
+    return Math.max(1, (rawWavelengths || []).length)
+  }
+  const readBandArray = (key, valuesPerBand) => {
+    const assumed = rawWavelengths === null
+    try {
+      arrays[key] = readFixedArray(scanner, key, valuesPerBand * bandCount())
+    } catch (error) {
+      if (!assumed) throw error
+      throw new Error(`${key} 之前没有读到 wavelengths（缺少该数组，或写在 ${key} 之后），无法确定波段数：${error.message}`)
+    }
+  }
+  const handlers = {
+    vertexPositions: (key) => { arrays.vertexPositions = readFixedArray(scanner, key, facetCount * 9) },
+    wavelengths: (key) => { rawWavelengths = readDynamicArray(scanner, key) },
+    iterations: (key) => { scalars[key] = scanner.peekScalar() },
+    maxDelta: (key) => { scalars[key] = scanner.peekScalar() },
+    bandRadiosity: (key) => readBandArray(key, surfaceCount),
+    bandStates: (key) => readBandArray(key, facetCount * 4)
+  }
+  for (const key of FACET_METRIC_KEYS) handlers[key] = (name) => { arrays[name] = readFixedArray(scanner, name, surfaceCount) }
+  const keys = geometryOnly
+    ? ['vertexPositions', 'wavelengths']
+    : ['vertexPositions', 'wavelengths', ...FACET_METRIC_KEYS, 'bandRadiosity', 'bandStates', 'iterations', 'maxDelta']
+
+  const scanner = new JsonChunkScanner(jsonPath, options.chunkBytes)
+  try {
+    scanKeys(scanner, keys, handlers)
+  } finally {
+    scanner.close()
+  }
+  if (!arrays.vertexPositions) throw new Error('面元结果缺少完整的三角形坐标（未找到 vertexPositions 数组，结果文件可能被截断）')
+  if (bandsAssumed && rawWavelengths && rawWavelengths.length > 1) {
+    throw new Error('面元结果中 wavelengths 写在 bandRadiosity / bandStates 之后，无法确定波段数；请用当前引擎重新运行模拟')
+  }
   if (geometryOnly) {
     // The FacetEB step-sync geometry file may also carry the engine's actual
     // band list ("wavelengths", written after vertexPositions); use it when present.
-    const geometryWavelengths = (readDynamic('wavelengths') || []).filter((value) => Number.isFinite(value) && value > 0)
+    const geometryWavelengths = (rawWavelengths || []).filter((value) => Number.isFinite(value) && value > 0)
     return { facetCount, vertexPositions: arrays.vertexPositions, backend, metrics: [], bandRadiosity: new Float32Array(0), wavelengths: geometryWavelengths }
   }
-  arrays.wavelengths = readDynamic('wavelengths')
-  // 文件内的写入顺序：sunlit, radiosity, lightEnhancement, temperature, ...
-  const metricKeys = ['sunlit', 'radiosity', 'lightEnhancement', 'temperature', 'netRadiation', 'sensibleHeat', 'latentHeat', 'storageHeat', 'photovoltaicPower']
-  for (const key of metricKeys) arrays[key] = readFixed(key, surfaceCount)
-  arrays.bandRadiosity = readFixed('bandRadiosity', surfaceCount * Math.max(1, (arrays.wavelengths || []).length))
-  // Per band and facet: front lit, front shaded, back lit, back shaded.
-  arrays.bandStates = readFixed('bandStates', facetCount * 4 * Math.max(1, (arrays.wavelengths || []).length))
-
-  const wavelengths = (arrays.wavelengths || []).filter((value) => Number.isFinite(value) && value > 0)
-  const bandRadiosity = arrays.bandRadiosity || new Float32Array(0)
-  if (bandRadiosity.length && bandRadiosity.length < surfaceCount * Math.max(1, wavelengths.length)) {
-    throw new Error('面元多波段辐亮度数据不完整')
-  }
-
-  // 步骤 3：整理指标清单 [id, 显示名, 是否必需]。quantity 为 spectral radiance 时 radiosity 的含义是光谱辐亮度。
-  // 必需项缺失即报错；能量平衡类指标（温度、热通量、光伏）仅在文件含有时输出。
-  const radianceResult = quantity.toLowerCase() === 'spectral radiance'
-  const metricDefinitions = [
-    ['radiosity', radianceResult ? '光谱辐亮度 [W m⁻² sr⁻¹ μm⁻¹]' : '辐射度', true],
-    ['lightEnhancement', '光照增强', true],
-    ['sunlit', '光照比例', true],
-    ['temperature', '温度 [K]', false],
-    ['netRadiation', '净辐射 [W m⁻²]', false],
-    ['sensibleHeat', '显热 [W m⁻²]', false],
-    ['latentHeat', '潜热 [W m⁻²]', false],
-    ['storageHeat', '储热 [W m⁻²]', false],
-    ['photovoltaicPower', '光伏功率 [W m⁻²]', false]
-  ]
-  const metrics = []
-  for (const [id, name, required] of metricDefinitions) {
-    const values = arrays[id]
-    if (required && !values) throw new Error('面元结果缺少 ' + id + ' 数组')
-    if (values) metrics.push([id, name, values])
-  }
-  return {
-    facetCount,
-    metrics,
-    vertexPositions: arrays.vertexPositions,
-    backend,
-    iterations,
-    maxDelta,
-    wavelengths,
-    bandRadiosity,
-    bandStates: arrays.bandStates || new Float32Array(0),
-    quantity,
-    units
-  }
+  const wavelengths = (rawWavelengths || []).filter((value) => Number.isFinite(value) && value > 0)
+  return assembleFacetResult({
+    facetCount, surfaceCount, quantity, units, backend, arrays, vertexPositions: arrays.vertexPositions, wavelengths,
+    iterations: scalars.iterations, maxDelta: scalars.maxDelta
+  })
 }
 
 // 作用：为三维显示读取面元结果的等间隔抽样（面元数超过 maximumFacets 时抽样），返回普通数组。
 // 输出：{ kind:'facet', facetCount(抽样后), sourceFacetCount, sampled, metrics:[{id,label,values}],
 //       vertexPositions, backend, iterations, maxDelta }。
-// 说明：单遍扫描数组，只解析落在被选面元范围内的数值，其余仅跳过，避免一次性解析数 GB 数据。
+// 说明：单遍流式扫描，只解析落在被选面元范围内的数值，其余仅跳过，避免一次性解析数 GB 数据；
+//       不把文件读进内存，额外内存只有一个块缓冲区与抽样结果。
 //       抽样序号 = floor(i·N/n)（保持在 [0,N-1]）；每面元的指标有正反 2 个值。
-function sampleJsonFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT, geometryOnly = false) {
+function sampleJsonFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT, geometryOnly = false, options = {}) {
   if (!existsSync(jsonPath)) throw new Error('找不到面元结果：' + jsonPath)
-  const source = readLargeFileSync(jsonPath)
-  const header = source.subarray(0, Math.min(source.length, 65536)).toString('utf8')
+  assertResultFileSize(jsonPath)
+  const header = readHead(jsonPath)
   const sourceFacetCount = Number(header.match(/"facetCount"\s*:\s*(\d+)/)?.[1])
   if (!Number.isInteger(sourceFacetCount) || sourceFacetCount < 1) throw new Error('面元结果缺少有效的 facetCount')
   const facetCount = Math.min(sourceFacetCount, maximumFacets)
@@ -207,57 +494,12 @@ function sampleJsonFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET
       ? sampledFacet
       : Math.min(sourceFacetCount - 1, Math.floor(sampledFacet * sourceFacetCount / facetCount))
   }
-
-  // sampleArray：顺序扫描数组，sourceValue 为当前元素序号，仅取 [targetStart,targetEnd) 内的值写入抽样结果。
-  const sampleArray = (key, valuesPerFacet) => {
-    const keyOffset = source.indexOf('"' + key + '"')
-    const arrayOffset = keyOffset < 0 ? -1 : source.indexOf(91, keyOffset)
-    if (arrayOffset < 0) throw new Error('面元结果缺少 ' + key + ' 数组')
-    const values = new Array(facetCount * valuesPerFacet)
-    let position = arrayOffset + 1
-    let sourceValue = 0
-    let sampledFacet = 0
-    let targetStart = sourceFacets[0] * valuesPerFacet
-    let targetEnd = targetStart + valuesPerFacet
-    while (position < source.length && sampledFacet < facetCount) {
-      while (position < source.length && (source[position] === 32 || source[position] === 9 || source[position] === 10 || source[position] === 13 || source[position] === 44)) position += 1
-      if (position >= source.length || source[position] === 93) break
-      const numberStart = position
-      while (position < source.length && source[position] !== 44 && source[position] !== 93) position += 1
-      if (sourceValue >= targetStart && sourceValue < targetEnd) {
-        const value = Number(source.toString('ascii', numberStart, position).trim())
-        if (!Number.isFinite(value)) throw new Error(key + ' 包含无效数值')
-        values[sampledFacet * valuesPerFacet + sourceValue - targetStart] = value
-      }
-      sourceValue += 1
-      if (sourceValue === targetEnd) {
-        sampledFacet += 1
-        if (sampledFacet < facetCount) {
-          targetStart = sourceFacets[sampledFacet] * valuesPerFacet
-          targetEnd = targetStart + valuesPerFacet
-        }
-      }
-    }
-    if (sampledFacet !== facetCount) throw new Error(key + ' 数据不完整')
-    return values
-  }
-  const scalar = (key) => {
-    const keyOffset = source.indexOf('"' + key + '"')
-    if (keyOffset < 0) return undefined
-    const colon = source.indexOf(58, keyOffset)
-    if (colon < 0) return undefined
-    let end = colon + 1
-    while (end < source.length && ![44, 10, 13, 125].includes(source[end])) end += 1
-    const value = Number(source.toString('ascii', colon + 1, end).trim())
-    return Number.isFinite(value) ? value : undefined
-  }
   const backend = header.match(/"backend"\s*:\s*"([^"]*)"/)?.[1]
   const quantity = header.match(/"quantity"\s*:\s*"([^"]*)"/)?.[1] || ''
   const units = header.match(/"units"\s*:\s*"([^"]*)"/)?.[1] || ''
   const radiosityLabel = quantity.toLowerCase() === 'spectral radiance'
     ? '光谱辐亮度 [W m⁻² sr⁻¹ μm⁻¹]'
     : `辐射度${units ? ` [${units.replaceAll('-2', '⁻²')}]` : ' [W m⁻²]'}`
-  const vertexPositions = sampleArray('vertexPositions', 9)
   // 指标清单（第三项为必需）；geometryOnly 时不读任何指标。此处没有光伏功率项（与 readRadiosityResult 不同）。
   const metricDefinitions = [
     ['radiosity', radiosityLabel, true],
@@ -269,11 +511,29 @@ function sampleJsonFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET
     ['latentHeat', '潜热 [W m⁻²]'],
     ['storageHeat', '储热 [W m⁻²]']
   ]
+
+  const sampled = {}
+  const scalars = {}
+  const handlers = {
+    vertexPositions: (key) => { sampled[key] = sampleArray(scanner, key, 9, sourceFacets, facetCount) },
+    iterations: (key) => { scalars[key] = scanner.peekScalar() },
+    maxDelta: (key) => { scalars[key] = scanner.peekScalar() }
+  }
+  for (const [key] of metricDefinitions) handlers[key] = (name) => { sampled[name] = sampleArray(scanner, name, 2, sourceFacets, facetCount) }
+  const keys = ['vertexPositions', ...(geometryOnly ? [] : metricDefinitions.map(([key]) => key)), 'iterations', 'maxDelta']
+
+  const scanner = new JsonChunkScanner(jsonPath, options.chunkBytes)
+  try {
+    scanKeys(scanner, keys, handlers)
+  } finally {
+    scanner.close()
+  }
+  if (!sampled.vertexPositions) throw new Error('面元结果缺少 vertexPositions 数组（结果文件可能被截断）')
   const metrics = metricDefinitions.filter(([key, , required]) => {
-    const exists = source.indexOf('"' + key + '"') >= 0
-    if (required && !exists && !geometryOnly) throw new Error('面元结果缺少 ' + key + ' 数组')
+    const exists = sampled[key] !== undefined
+    if (required && !exists && !geometryOnly) throw new Error('面元结果缺少 ' + key + ' 数组（结果文件可能被截断）')
     return exists && !geometryOnly
-  }).map(([id, label]) => ({ id, label, values: sampleArray(id, 2) }))
+  }).map(([id, label]) => ({ id, label, values: sampled[id] }))
 
   return {
     kind: 'facet',
@@ -282,10 +542,10 @@ function sampleJsonFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET
     sourceFacetCount,
     sampled: facetCount < sourceFacetCount,
     metrics,
-    vertexPositions,
+    vertexPositions: sampled.vertexPositions,
     backend,
-    iterations: scalar('iterations'),
-    maxDelta: scalar('maxDelta')
+    iterations: scalars.iterations,
+    maxDelta: scalars.maxDelta
   }
 }
 
@@ -648,17 +908,18 @@ function sampleBinaryFacetResult(jsonPath, maximumFacets, geometryOnly) {
 // ==========================================================================
 
 // 作用：读取完整面元结果（类型化数组）。geometryOnly=true 时只读几何与 wavelengths。
-export function readFacetResult(jsonPath, geometryOnly = false) {
+// options.chunkBytes 只影响 JSON 格式的流式读取块大小（测试用；缺省见 facetReadChunkBytes）。
+export function readFacetResult(jsonPath, geometryOnly = false, options = {}) {
   if (!existsSync(jsonPath)) throw new Error(`找不到面元结果：${jsonPath}`)
   return facetResultFormat(jsonPath) === 'binary'
-    ? readBinaryFacetResult(jsonPath, geometryOnly) : readJsonFacetResult(jsonPath, geometryOnly)
+    ? readBinaryFacetResult(jsonPath, geometryOnly) : readJsonFacetResult(jsonPath, geometryOnly, options)
 }
 
-// 作用：三维显示用的等间隔抽样（普通数组）。
-export function sampleFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT, geometryOnly = false) {
+// 作用：三维显示用的等间隔抽样（普通数组）。options 同 readFacetResult。
+export function sampleFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT, geometryOnly = false, options = {}) {
   if (!existsSync(jsonPath)) throw new Error('找不到面元结果：' + jsonPath)
   return facetResultFormat(jsonPath) === 'binary'
-    ? sampleBinaryFacetResult(jsonPath, maximumFacets, geometryOnly) : sampleJsonFacetResult(jsonPath, maximumFacets, geometryOnly)
+    ? sampleBinaryFacetResult(jsonPath, maximumFacets, geometryOnly) : sampleJsonFacetResult(jsonPath, maximumFacets, geometryOnly, options)
 }
 
 // 作用：判断一个 .json 是否为面元结果（JSON 或二进制格式）。读取失败返回 false。
@@ -674,4 +935,168 @@ export function isFacetResultFile(path) {
       Number.isInteger(Number(meta.facetCount)) && Number(meta.facetCount) >= 1 &&
       (isDescriptor(meta.vertexPositions) || Array.isArray(meta.vertexPositions))
   } catch { return false }
+}
+
+// ==========================================================================
+// 定长记录文件的分片读取（供 server.mjs 使用）：三维过程数据 .bin、FacetEB 节点 energy_T=*.bin、ENVI .img。
+// 这些文件可达数百 MB 到数 GB，原先都是整文件读进内存再按偏移取值；现在只读调用方用得到的部分，
+// 峰值额外内存与文件大小无关（一个窗口缓冲区 + 调用方真正需要的数值）。
+// ==========================================================================
+
+const RECORD_WINDOW_BYTES = 8 * 1024 * 1024
+// 相邻两次读取的记录间隔不超过该字节数时，一次读入一个大窗口；更稀疏时每条记录单独读取。
+const RECORD_DENSE_GAP_BYTES = 64 * 1024
+
+// 从 position 起精确读 bytes 字节到 buffer 开头；文件提前结束（被截断或在读取期间被改写）则抛错。
+function readExactly(fd, buffer, bytes, position, name) {
+  let done = 0
+  while (done < bytes) {
+    const read = readSync(fd, buffer, done, Math.min(bytes - done, 1 << 30), position + done)
+    if (read <= 0) throw new Error(`结果文件读取到文件末尾，数据不完整：${name}`)
+    done += read
+  }
+}
+
+// 作用：对一个定长记录（float32 小端）文件按偏移读取窗口。
+// 用法：reader.ensure(记录起点, 记录字节数) 把整条记录读入窗口，再用 reader.floatAt(文件内字节位置) 取值
+//   （位置不在窗口内会自动补读，越过文件末尾抛 RangeError）。
+// strideBytes：调用方预计相邻两次访问的间隔；不超过 64 KB（密集）时一次读入最多 8 MiB 的连续窗口，
+//   更稀疏（如只抽样 1000 个面元）时每次只读所需的那几条记录。缺省按密集处理。
+// length：文件字节数（与 Buffer.length 同义，便于沿用原来的长度校验）。用完必须 close()。
+export class RecordFileReader {
+  constructor(path, { windowBytes = RECORD_WINDOW_BYTES, strideBytes = 0 } = {}) {
+    this.path = path
+    this.name = basename(path)
+    this.fd = openSync(path, 'r')
+    try { this.size = fstatSync(this.fd).size } catch (error) { closeSync(this.fd); throw error }
+    this.windowBytes = Math.max(4, Math.floor(windowBytes))
+    this.dense = !(strideBytes > RECORD_DENSE_GAP_BYTES)
+    this.buffer = Buffer.alloc(0)
+    this.start = 0
+    this.end = 0
+  }
+
+  get length() { return this.size }
+
+  // 保证文件区间 [offset, offset+length) 在当前窗口内；不在则从 offset 起读入新窗口。
+  ensure(offset, length) {
+    if (offset >= this.start && offset + length <= this.end) return
+    if (!(offset >= 0) || !(length >= 0) || offset + length > this.size) {
+      throw new RangeError(`读取位置 ${offset}（长度 ${length}）超出结果文件长度 ${this.size}：${this.name}`)
+    }
+    const span = Math.min(this.size - offset, this.dense ? Math.max(length, this.windowBytes) : length)
+    if (this.buffer.length < span) this.buffer = Buffer.allocUnsafe(span)
+    this.start = offset
+    this.end = offset // 读取失败时不留下半个窗口
+    readExactly(this.fd, this.buffer, span, offset, this.name)
+    this.end = offset + span
+  }
+
+  // 取 position 处的 float32。位置不在当前窗口时自动补读（正常用法是先对整条记录 ensure，字段取值都命中窗口）。
+  floatAt(position) {
+    if (!(position >= this.start && position + 4 <= this.end)) this.ensure(position, 4)
+    return this.buffer.readFloatLE(position - this.start)
+  }
+
+  // 调用方得知相邻访问的间隔后更新读取策略（见构造参数 strideBytes）。
+  setStride(strideBytes) { this.dense = !(strideBytes > RECORD_DENSE_GAP_BYTES) }
+
+  close() {
+    if (this.fd === undefined) return
+    try { closeSync(this.fd) } catch { /* 只读文件，关闭失败不影响结果 */ }
+    this.fd = undefined
+    this.buffer = Buffer.alloc(0)
+    this.start = this.end = 0
+  }
+}
+
+// 作用：读取 FacetEB 耦合节点文件（每个“面元×正反面”一条 recordFloats 个 float32 的定长记录）里
+//       当前影像中可见的那些面的记录，不读入整个文件。
+// 输入：surfaceIndexImage：每像元的面序号（面元×2+面），<0 为无数据；surfaceCount：面总数（2×面元数）。
+// 输出：{ slotImage(Int32Array，每像元对应的记录槽，无数据为 -1), records(Float32Array，distinct×recordFloats), recordFloats }；
+//       像元 p 的第 k 个字段 = records[slotImage[p] × recordFloats + k]，与整文件读入后 readFloatLE(面序号×记录字节 + k×4) 逐位相同。
+// 说明：按面序号升序读取（像元按“面序号、像元号”排序），峰值额外内存 ≈ 可见面的记录 + 8 字节 × 可见像元（排序键），
+//       与文件大小无关；读完立即关闭文件（Windows 上随后可以删除它）。
+export function loadVisibleSurfaceRecords(path, surfaceIndexImage, recordFloats, surfaceCount) {
+  const pixelCount = surfaceIndexImage.length
+  const recordBytes = recordFloats * 4
+  let visible = 0
+  for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+    const side = surfaceIndexImage[pixel]
+    if (side < 0) continue
+    if (side >= surfaceCount) throw new RangeError(`像元引用的面序号 ${side} 超出结果的面数 ${surfaceCount}：${basename(path)}`)
+    visible += 1
+  }
+  const slotImage = new Int32Array(pixelCount).fill(-1)
+  if (visible === 0) return { slotImage, records: new Float32Array(0), recordFloats }
+  // 排序键 = 面序号 × 像元数 + 像元号（< 2^53），Float64Array 的无比较器排序是数值升序且很快。
+  const keys = new Float64Array(visible)
+  let filled = 0
+  for (let pixel = 0; pixel < pixelCount; pixel += 1) {
+    const side = surfaceIndexImage[pixel]
+    if (side >= 0) { keys[filled] = side * pixelCount + pixel; filled += 1 }
+  }
+  keys.sort()
+  // 由排序键还原 (面序号, 像元号)，结果放在 decodedSide / decodedPixel（避免为每个键分配数组）。
+  let decodedSide = 0
+  let decodedPixel = 0
+  const decode = (key) => {
+    let side = Math.floor(key / pixelCount)
+    let pixel = key - side * pixelCount
+    if (pixel >= pixelCount) { side += 1; pixel -= pixelCount } else if (pixel < 0) { side -= 1; pixel += pixelCount }
+    decodedSide = side
+    decodedPixel = pixel
+  }
+  let distinct = 0
+  let previousSide = -1
+  for (let index = 0; index < keys.length; index += 1) {
+    decode(keys[index])
+    if (decodedSide !== previousSide) { distinct += 1; previousSide = decodedSide }
+  }
+  decode(keys[0])
+  const firstSide = decodedSide
+  decode(keys[keys.length - 1])
+  const lastSide = decodedSide
+  const records = new Float32Array(distinct * recordFloats)
+  const recordBytesView = Buffer.from(records.buffer, records.byteOffset, records.byteLength)
+  const reader = new RecordFileReader(path, { strideBytes: (lastSide - firstSide + 1) * recordBytes / distinct })
+  try {
+    let slot = -1
+    previousSide = -1
+    for (let index = 0; index < keys.length; index += 1) {
+      decode(keys[index])
+      if (decodedSide !== previousSide) {
+        previousSide = decodedSide
+        slot += 1
+        const offset = decodedSide * recordBytes
+        reader.ensure(offset, recordBytes)
+        reader.buffer.copy(recordBytesView, slot * recordBytes, offset - reader.start, offset - reader.start + recordBytes)
+      }
+      slotImage[decodedPixel] = slot
+    }
+  } finally {
+    reader.close()
+  }
+  return { slotImage, records, recordFloats }
+}
+
+// 作用：把一个 float32 小端文件的前 count 个值分块读入 Float32Array（ENVI .img 等）。
+// 说明：逐值用 readFloatLE 解码，与整文件读入后的解码方式逐位相同；不再同时持有“整文件 Buffer + 结果数组”。
+export function readFloat32LEFile(path, count, { chunkBytes } = {}) {
+  const values = new Float32Array(count)
+  const chunkValues = Math.max(1, Math.floor(facetReadChunkBytes(chunkBytes) / 4))
+  const buffer = Buffer.allocUnsafe(Math.min(count, chunkValues) * 4)
+  const descriptor = openSync(path, 'r')
+  try {
+    let done = 0
+    while (done < count) {
+      const wanted = Math.min(chunkValues, count - done)
+      readExactly(descriptor, buffer, wanted * 4, done * 4, basename(path))
+      for (let index = 0; index < wanted; index += 1) values[done + index] = buffer.readFloatLE(index * 4)
+      done += wanted
+    }
+  } finally {
+    closeSync(descriptor)
+  }
+  return values
 }

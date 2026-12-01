@@ -16,6 +16,7 @@ import { test, after } from 'node:test'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createProjectStore, mapStreamScenePaths } from '../server/stream/config.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'stream-assimilation-contract-'))
@@ -40,11 +41,79 @@ test('forward explicit errors, QA, wavelength and provenance', () => {
   assert.equal(as.lstWavelengthUm, 12)
   assert.deepEqual(as.sourceIds, ['scene'])
 })
-// 各无效输入：分量误差为 0、QA 位掩码非整数、波长为 0、观测层级未知、来源与先验来源重复。
-test('reject invalid or dependent errors', () => {
-  for (const extra of [{ sigmaComponentK: 0 }, { rejectQaBits: 1.2 }, { lstWavelengthUm: 0 },
-    { observationLevel: 'toa' }, { sourceIds: ['scene'], priorSourceIds: ['scene'] }])
-    assert.throws(() => compile(extra))
+// 2026-12-01 健壮优先：无效或相互矛盾的同化参数不再使提交失败，而是被忽略/修复，并在 sceneWarnings 里给出警告：
+// 分量误差为 0、QA 位掩码非整数、波长为 0、观测层级未知、来源与先验来源重复。
+test('invalid or dependent assimilation options are repaired with a warning, never rejected', () => {
+  const cases = [
+    [{ sigmaComponentK: 0 }, /sigmaComponentK/, as => as.sigmaComponentK === undefined],
+    [{ rejectQaBits: 1.2 }, /rejectQaBits/, as => as.rejectQaBits === undefined],
+    [{ lstWavelengthUm: 0 }, /lstWavelengthUm/, as => as.lstWavelengthUm === undefined],
+    [{ observationLevel: 'toa' }, /observationLevel/, as => as.observationLevel === 'surface'],
+    [{ sourceIds: ['scene'], priorSourceIds: ['scene'] }, /source IDs/, as => as.priorSourceIds === undefined && as.sourceIds[0] === 'scene'],
+    [{ uncertainty: file, covariance: file }, /covariance/, as => as.covariance === undefined && as.uncertainty === file]
+  ]
+  for (const [extra, pattern, repaired] of cases) {
+    const input = scene(extra)
+    const as = store.buildEngineConfig(input, { outputDir: dir, dataDir: dir }).assimilation
+    assert.ok(repaired(as), JSON.stringify(extra))
+    assert.ok(store.sceneWarnings(input).some(text => pattern.test(text)), JSON.stringify(extra))
+  }
+})
+// 2026-12-01：adoptRejectBits（输出侧掩膜）原样转发；非 uint16 整数被忽略并告警。
+test('adoptRejectBits is forwarded; invalid values are dropped with a warning', () => {
+  assert.equal(compile({ adoptRejectBits: 0 }).assimilation.adoptRejectBits, 0)
+  assert.equal(compile({ adoptRejectBits: 20 }).assimilation.adoptRejectBits, 20)
+  assert.equal(compile({}).assimilation.adoptRejectBits, undefined) // engine default (bits 2 and 4)
+  for (const bad of [-1, 1.5, 70000, '4']) {
+    const input = scene({ adoptRejectBits: bad })
+    assert.equal(store.buildEngineConfig(input, { outputDir: dir, dataDir: dir }).assimilation.adoptRejectBits, undefined)
+    assert.ok(store.sceneWarnings(input).some(text => /adoptRejectBits/.test(text)))
+  }
+})
+// 同化与 LST/LSCT 反演同时给出：以同化为准，反演被忽略并告警（既不报错，也不再静默丢弃）。
+test('assimilation together with an LST/LSCT retrieval keeps the assimilation and warns', () => {
+  const input = scene({})
+  input.inversion = { target: 'lsct' }
+  const config = store.buildEngineConfig(input, { outputDir: dir, dataDir: dir })
+  assert.equal(config.assimilation.observation, 'components')
+  assert.equal(config.inversion, undefined)
+  assert.ok(store.sceneWarnings(input).some(text => /反演.*忽略/.test(text)))
+  input.inversion = { target: 'none' }
+  assert.deepEqual(store.sceneWarnings(input), [])
+})
+// 观测文件不可用：退回直接模拟（不再拒绝）；其余任务（这里是热红外）照常运行。
+test('an unusable observation file falls back to plain simulation with a warning', () => {
+  const input = scene({ data: join(dir, 'missing.tif') })
+  input.thermal = { enabled: true, bands: [{ name: 'T', center: 10.5, fwhm: 0.5 }] }
+  const config = store.buildEngineConfig(input, { outputDir: dir, dataDir: dir })
+  assert.equal(config.assimilation, undefined)
+  assert.ok(store.sceneWarnings(input).some(text => /同化观测文件不可用/.test(text)))
+})
+// 重复视角、不可用的可选文件被忽略，主观测照常同化。
+test('duplicate views and missing optional files are dropped, the analysis still runs', () => {
+  const input = scene({ uncertainty: join(dir, 'gone.tif'),
+    views: [{ data: file, vza: { value: 10 }, vaa: { value: 0 } }] })
+  input.assimilation.observation = 'brightness'
+  input.thermal = { enabled: true, bands: [{ name: 'T', center: 10.5, fwhm: 0.5 }] }
+  const as = store.buildEngineConfig(input, { outputDir: dir, dataDir: dir }).assimilation
+  assert.equal(as.uncertainty, undefined)
+  assert.equal(as.views, undefined)
+  const warnings = store.sceneWarnings(input)
+  assert.ok(warnings.some(text => /uncertainty 文件不可用/.test(text)))
+  assert.ok(warnings.some(text => /重复使用了同一个亮温文件/.test(text)))
+})
+test('joint assimilation falls back to a plain analysis without PixelEB or optical observations', () => {
+  const rt = scene({ joint: true })
+  assert.equal(compile({ joint: true }).assimilation.joint, undefined)
+  assert.ok(store.sceneWarnings(rt).some(text => /协同同化/.test(text)))
+  const input = scene({ joint: true })
+  const pack = fileURLToPath(new URL('../tests/005-modis-beijing-eb/era5/era5-pack.json', import.meta.url))
+  input.temperature = { mode: 'eb', era5: { pack } }
+  input.optical = { enabled: true, bands: [{ name: 'red', center: 665, fwhm: 20 }] }
+  const build = () => store.buildEngineConfig(input, { outputDir: dir, dataDir: dir })
+  assert.equal(build().assimilation.joint, undefined)  // no optical observation file -> plain analysis
+  input.assimilation.optical = file
+  assert.equal(build().assimilation.joint, true)
 })
 test('rewrite every assimilation file path', () => {
   const input = { assimilation: { data: 'a', uncertainty: 'b', qa: 'c', optical: 'd',

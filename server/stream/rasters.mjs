@@ -30,7 +30,7 @@ const tiffTypeSize = (type) => ({ 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2
 // 原点 = 控制点坐标 − 控制点像元号 × 像元大小；CRS 取 ProjectedCSType(3072) 或
 // GeographicType(2048)，32767（用户自定义）视为未知。
 // Header-only GeoTIFF probe: grid size, bands and CRS without decoding pixels.
-function readTiffHeader(path) {
+export function readTiffHeader(path, includeRegistration = false) {
   const fd = openSync(path, 'r')
   try {
     const size = statSync(path).size
@@ -55,8 +55,9 @@ function readTiffHeader(path) {
       const at = index * 12
       const tag = u16(entries, at), type = u16(entries, at + 2), number = u32(entries, at + 4)
       const width = tiffTypeSize(type)
-      if (!width || ![256, 257, 258, 277, 339, 33550, 33922, 34735, 34737, 42113, 270].includes(tag)) continue
+      if (!width || ![256, 257, 258, 274, 277, 339, 33550, 33922, 34264, 34735, 34736, 34737, 42113, 270].includes(tag)) continue
       const total = width * number
+      if (total > 1024 * 1024) throw new Error('TIFF 元数据字段过大')
       const data = total <= 4 ? entries.subarray(at + 8, at + 8 + total) : read(u32(entries, at + 8), total)
       if (type === 2) { tags.set(tag, data.toString('utf8').replace(/\0+$/, '')); continue }
       // DEFERRED[低] Bug: 除 3/4/11/12 以外的类型都按单字节 data[offset] 读取，SSHORT/SLONG(8/9)、RATIONAL(5/10) 字段会解析错误；与 server.mjs 中 readTiff 的解析逻辑重复且结果不一致；建议：复用 readTiff 的 readNumber 实现（抽成只读头部的共享函数）
@@ -77,8 +78,16 @@ function readTiffHeader(path) {
     const bits = (tags.get(258) || [8])[0], format = (tags.get(339) || [1])[0]
     const scale = tags.get(33550) || [], tie = tags.get(33922) || []
     const description = typeof tags.get(270) === 'string' ? tags.get(270) : ''
-    const names = description.match(/band names\s*=\s*\{([^}]*)\}/i)?.[1]
+    const names = description.match(/(?:band names|image bands|metrics)\s*[:=]\s*\{([^}]*)\}/i)?.[1]
+    const modelType = geoKey(1024)
+    const crsCode = modelType === 1 ? projected : modelType === 2 ? geographic : null
+    const orientation = (tags.get(274) || [1])[0]
+    const grid = orientation === 1 && !tags.has(34264) && scale.length === 3 && tie.length === 6 &&
+      scale.every(Number.isFinite) && tie.every(Number.isFinite) && scale[0] > 0 && scale[1] > 0 &&
+      crsCode && crsCode !== 32767 ? { crs: `EPSG:${crsCode}`, scale, tie, geoKeys,
+        geoParameters: tags.get(34736) || [], geoAscii: tags.get(34737) || '' } : null
     return {
+      ...(includeRegistration ? { grid, orientation, hasSpatialTags: [33550, 33922, 34264, 34735].some(tag => tags.has(tag)) } : {}),
       width: (tags.get(256) || [0])[0], height: (tags.get(257) || [0])[0], bands: (tags.get(277) || [1])[0],
       dataType: `${format === 3 ? 'Float' : format === 2 ? 'Int' : 'UInt'}${bits}`,
       crs: projected && projected !== 32767 ? `EPSG:${projected}` : geographic && geographic !== 32767 ? `EPSG:${geographic}` : '',
@@ -103,8 +112,11 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
       if (!source) return { path: '', exists: false }
       if (!isAbsolute(source)) return { path: source, exists: false, error: '须为绝对路径' }
       const path = resolve(source)
-      if (!existsSync(path) || !statSync(path).isFile()) return { path: windowsPath(path), exists: false, error: '文件不存在' }
-      const info = { path: windowsPath(path), exists: true, bytes: statSync(path).size }
+      let fileStat
+      try { fileStat = statSync(path) } catch { return { path: windowsPath(path), exists: false, error: '文件不存在' } }
+      if (!fileStat.isFile()) return { path: windowsPath(path), exists: false, error: '文件不存在' }
+      const info = { path: windowsPath(path), exists: true, bytes: fileStat.size,
+        stamp: { mtimeMs: fileStat.mtimeMs, size: fileStat.size } }
       if (!/\.tiff?$/i.test(path)) return { ...info, format: extname(path).slice(1).toUpperCase() }
       try { return { ...info, format: 'GeoTIFF', ...readTiffHeader(path) } }
       catch (error) { return { ...info, format: 'TIFF', error: error.message } }
@@ -119,7 +131,9 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
   // Float32 band values for the viewer; large grids are block-sampled to keep the payload bounded.
   function rasterBand(value, band) {
     const path = resolve(normalizeHostPath(String(value || '').trim()))
-    if (!/\.tiff?$/i.test(path) || !existsSync(path) || !statSync(path).isFile()) throw new Error(`找不到栅格：${windowsPath(path)}`)
+    let fileStat
+    try { fileStat = statSync(path) } catch { throw new Error(`找不到栅格：${windowsPath(path)}`) }
+    if (!/\.tiff?$/i.test(path) || !fileStat.isFile()) throw new Error(`找不到栅格：${windowsPath(path)}`)
     const tiff = readTiff(path, band, true)
     if (Number(band) >= tiff.bands) throw new Error(`波段序号 ${band} 超出范围：该栅格只有 ${tiff.bands} 个波段`)
     const step = Math.max(1, Math.ceil(Math.max(tiff.width, tiff.height) / 2048))
@@ -163,6 +177,8 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
       path: windowsPath(path), band: tiff.band, bands: tiff.bands, bandNames: tiff.bandNames,
       width, height, sourceWidth: tiff.width, sourceHeight: tiff.height, step,
       crs: tiff.crs, unit: tiff.unit, pixelSizeX: tiff.pixelSizeX, pixelSizeY: tiff.pixelSizeY, originX: tiff.originX, originY: tiff.originY,
+      // 文件身份：前端用它做缓存键，输入栅格被改写后不会继续显示旧数据。
+      stamp: { mtimeMs: fileStat.mtimeMs, size: fileStat.size },
       values: Buffer.from(output.buffer).toString('base64'),
       stats: { count, minimum, maximum, mean, std, sampled: step > 1,
         p1: quantile(.01), p2: quantile(.02), p98: quantile(.98), p99: quantile(.99) },
@@ -197,7 +213,7 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
       : null
     // 遍历运行输出里可能存在的产品文件；不存在的跳过。
     const products = {}
-    for (const file of ['optical_reflectance.tif', 'tir_brightness_temperature.tif', 'tir_surface_temperature.tif', 'components.tif', 'eb_forcing.tif', 'eb_fluxes.tif', 'lst.tif', 'lsct.tif']) {
+    for (const file of ['optical_reflectance.tif', 'tir_brightness_temperature.tif', 'tir_surface_temperature.tif', 'components.tif', 'eb_forcing.tif', 'eb_fluxes.tif', 'lst.tif', 'lsct.tif', 'lai.tif', 'cab.tif']) {
       const path = join(outputDir, file)
       if (!existsSync(path)) continue
       // DEFERRED[中] 性能: readTiff 每次都 readFileSync 整个文件并解码全幅像元（includeValues=false 时也照样逐像元循环），这里对每个波段各调用一次，eb_fluxes 这类 20 多个波段的产品会重复解码整个文件 20 多次（原始文件读盘由结果缓存共用；2026-11-23 起整体在后台计算线程执行，不再阻塞服务事件循环，但仍慢）；建议：一次解码后按波段分别取值（或交给引擎写出统计）

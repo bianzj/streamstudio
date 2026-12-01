@@ -1,32 +1,49 @@
 // ==========================================================================
 // 文件：test-server-fixes-20261125.mjs
-// 功能：2026-11-25 代码审阅修复中 server.mjs 部分的回归测试（node:test，不需要引擎、不需要浏览器）。
+// 功能：server.mjs 的回归测试（node:test，不需要原生引擎或浏览器）。
 // 主要模块：
 //   1. enviMetadata：`key={...}`（`=` 后无空白且值以 { 开头）也能解析，其余写法的结果与旧正则一致
 //   2. convertEnviToTiff：头文件写成 `band names={a,b}` 时波段名进入 TIFF，转换成功后 Voxel 模式删除 ENVI 原文件
 //   3. 输出文件名的时间/角度标记：outputTimeToken 与旧实现逐值一致（随机抽样），典型值固定
 //   4. /api/project/import-dem：超过 64MB（含 base64 预检）统一报“超过 64MB”，正常 ASC 可导入
+//   5. /api/defaults、/api/stream/status 和 USD 导入使用同一个引擎
 // 运行：node --test tools/test-server-fixes-20261125.mjs
-// 说明：server.mjs 以 STREAM_STUDIO_SERVER_AUTOSTART=0 导入（不自动监听），第 4 项在进程内临时监听 127.0.0.1:0。
+// 说明：server.mjs 以 STREAM_STUDIO_SERVER_AUTOSTART=0 导入，HTTP 用例临时监听 127.0.0.1:0。
 // ==========================================================================
 
 import assert from 'node:assert/strict'
-import { after, test } from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { after, before, test } from 'node:test'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createDefaultProject, stringifyProject } from '../src/renderer/src/project-schema.js'
 
 const root = mkdtempSync(join(tmpdir(), 'server-fixes-'))
+const engineDir = join(root, 'engine')
+const engine = join(engineDir, 'stream-engine.exe')
+mkdirSync(engineDir)
+copyFileSync(process.execPath, engine)
 process.env.STREAM_STUDIO_SERVER_AUTOSTART = '0'
 process.env.STREAM_STUDIO_DATA_ROOT = join(root, 'data')
+process.env.STREAM_STUDIO_RESOURCE_ROOT = root
 const serverModule = await import(new URL('../server.mjs', import.meta.url))
 const { server, stopEngines, convertEnviToTiff, enviMetadata, outputAngleToken, outputTimeToken, outputTiffName } = serverModule
+let base
+before(async () => {
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  base = `http://127.0.0.1:${server.address().port}`
+})
 after(() => {
   stopEngines()
   server.close()
   server.closeAllConnections?.()
   rmSync(root, { recursive: true, force: true })
 })
+
+async function post(path, payload) {
+  const response = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', origin: base }, body: JSON.stringify(payload) })
+  return { status: response.status, data: await response.json() }
+}
 
 // 模块 1：ENVI 头解析。
 test('enviMetadata parses key={...} as well as key = {...}', () => {
@@ -109,12 +126,6 @@ test('output time/angle tokens keep the previous naming', () => {
 
 // 模块 4：DEM 导入大小限制。
 test('import-dem rejects oversize payloads with one consistent 64MB message', async () => {
-  await new Promise((done) => server.listen(0, '127.0.0.1', done))
-  const base = `http://127.0.0.1:${server.address().port}`
-  const post = async (path, payload) => {
-    const response = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', origin: base }, body: JSON.stringify(payload) })
-    return { status: response.status, data: await response.json() }
-  }
   const created = await post('/api/project/create', { directory: join(root, 'projects'), name: 'dem', mode: 'eVoxelRT' })
   assert.equal(created.status, 201, JSON.stringify(created.data))
   const projectPath = created.data.projectPath
@@ -131,4 +142,94 @@ test('import-dem rejects oversize payloads with one consistent 64MB message', as
   const ok = await post('/api/project/import-dem', { projectPath, name: 'small.asc', contentBase64: Buffer.from(asc).toString('base64') })
   assert.equal(ok.status, 201, JSON.stringify(ok.data))
   assert.equal(ok.data.relativePath, 'terrain/small.asc')
+})
+
+test('3D and pixel APIs report the same packaged engine', async () => {
+  const defaults = await (await fetch(base + '/api/defaults')).json()
+  const streamStatus = await (await fetch(base + '/api/stream/status')).json()
+  assert.equal(defaults.executable, engine)
+  assert.equal(defaults.executableExists, true)
+  assert.equal(defaults.radiosityExecutable, engine)
+  assert.equal(defaults.radiosityExecutableExists, true)
+  assert.equal(defaults.streamExecutable, engine)
+  assert.equal(streamStatus.executable, engine)
+  assert.equal(streamStatus.executableExists, true)
+})
+
+test('the 3D workspace uses the selected project JSON and keeps project.json as the directory default', async () => {
+  const directory = join(root, 'canonical-entry')
+  mkdirSync(directory)
+  const canonical = join(directory, 'project.json')
+  const variant = join(directory, 'project-maize1.json')
+  const mode = 'eVoxelEB'
+  const mainSource = stringifyProject(createDefaultProject({ name: 'Main project', mode }))
+  const maize = createDefaultProject({ name: 'Maize 1', mode })
+  Object.assign(maize.configuration.meteo, { start: 2, end: 5 })
+  maize.configuration.outDir = join(directory, 'maize-output')
+  const variantSource = stringifyProject(maize)
+  writeFileSync(canonical, mainSource)
+  writeFileSync(variant, variantSource)
+  writeFileSync(join(directory, 'project.usd'), '#usda 1.0\n# Main project\n')
+
+  for (const path of [directory, canonical]) {
+    const opened = await post('/api/project/open', { path })
+    assert.equal(opened.status, 200, JSON.stringify(opened.data))
+    assert.equal(opened.data.projectPath, canonical)
+    assert.equal(opened.data.project.name, 'Main project')
+  }
+  const opened = await post('/api/project/open', { path: variant })
+  assert.equal(opened.status, 200, JSON.stringify(opened.data))
+  assert.equal(opened.data.projectPath, variant)
+  assert.equal(opened.data.project.name, 'Maize 1')
+  assert.equal(readFileSync(join(directory, `project-maize1.v${maize.schemaVersion}.json`), 'utf8'), variantSource)
+
+  const preflight = await post('/api/run/preflight', { inputPath: variant, mode })
+  assert.equal(preflight.status, 200, JSON.stringify(preflight.data))
+  assert.equal(preflight.data.nodes, 3)
+
+  const saved = await post('/api/project/save', {
+    path: variant, project: { ...opened.data.project, name: 'Updated maize' }
+  })
+  assert.equal(saved.status, 200, JSON.stringify(saved.data))
+  assert.equal(saved.data.projectPath, variant)
+  assert.equal(JSON.parse(readFileSync(variant, 'utf8')).name, 'Updated maize')
+  assert.equal(readFileSync(canonical, 'utf8'), mainSource)
+  assert.equal(readFileSync(join(directory, 'project.usd'), 'utf8'), '#usda 1.0\n# Main project\n')
+  assert.equal(saved.data.usd?.path, join(directory, 'project-maize1.usd'), JSON.stringify(saved.data.usd))
+  const reopened = await post('/api/project/open', { path: saved.data.usd.path })
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.data))
+  assert.equal(reopened.data.projectPath, variant)
+  assert.equal(reopened.data.project.name, 'Updated maize')
+
+  const report = join(directory, 'summary.json')
+  writeFileSync(report, '{"status":"completed"}')
+  assert.equal((await post('/api/project/open', { path: report })).status, 400)
+})
+
+test('external USD is imported through the packaged engine usd read command', async () => {
+  const sceneDir = join(root, 'external-scene')
+  mkdirSync(sceneDir)
+  const source = join(sceneDir, 'scene.usda')
+  writeFileSync(source, '#usda 1.0\n')
+  // The copied Node executable dispatches the extensionless script from its working directory.
+  writeFileSync(join(engineDir, 'usd'), String.raw`
+const { mkdirSync, readFileSync, writeFileSync } = require('node:fs')
+const { join } = require('node:path')
+const [command, input, output] = process.argv.slice(2)
+if (command !== 'read' || readFileSync(input, 'utf8') !== '#usda 1.0\n') process.exit(64)
+mkdirSync(output, { recursive: true })
+const objFile = join(output, 'mesh.obj')
+writeFileSync(objFile, 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n')
+const manifest = join(output, 'usd-import.json')
+writeFileSync(manifest, JSON.stringify({
+  geometries: [{ id: 'mesh', name: 'mesh', objFile, meshes: [] }],
+  placements: [{ geometry: 'mesh', north: 1, east: 2, y: 3, scale: 1, rotation: 0 }]
+}))
+console.log('HISTREAM_USD\t' + manifest)
+`)
+  const opened = await post('/api/project/open', { path: source, mode: 'eVoxelRT' })
+  assert.equal(opened.status, 200, JSON.stringify(opened.data))
+  assert.equal(opened.data.usdSource, source)
+  assert.equal(opened.data.usdImport.objects, 1)
+  assert.equal(opened.data.usdImport.instances, 1)
 })

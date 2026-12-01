@@ -90,7 +90,7 @@ svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width:
 .viewport-panel { position: relative; overflow: hidden; border-bottom: 1px solid var(--border); background: radial-gradient(circle at 50% 45%, #182721 0, #091310 70%); }
 #viewport, #viewport canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .viewport-toolbar { position: absolute; top: 14px; left: 14px; display: flex; align-items: center; gap: 5px; padding: 4px; background: rgba(8,16,14,.78); border: 1px solid var(--border); border-radius: 8px; backdrop-filter: blur(12px); }
-.scene-dimension-summary { position:absolute; z-index:2; top:16px; left:50%; transform:translateX(-50%); max-width:calc(100% - 360px); padding:6px 11px; overflow:hidden; color:#274867; background:rgba(248,251,255,.9); border:1px solid rgba(36,111,211,.28); border-radius:7px; box-shadow:0 5px 16px rgba(35,55,84,.1); font-size:10px; font-weight:750; letter-spacing:.02em; line-height:1; white-space:nowrap; text-overflow:ellipsis; pointer-events:none; backdrop-filter:blur(8px); }
+.scene-dimension-summary { position:absolute; z-index:2; top:60px; left:14px; transform:none; max-width:calc(100% - 28px); padding:6px 11px; overflow:hidden; color:#274867; background:rgba(248,251,255,.9); border:1px solid rgba(36,111,211,.28); border-radius:7px; box-shadow:0 5px 16px rgba(35,55,84,.1); font-size:10px; font-weight:750; letter-spacing:.02em; line-height:1; white-space:nowrap; text-overflow:ellipsis; pointer-events:none; backdrop-filter:blur(8px); }
 .segmented { display: flex; }
 .segmented button { height: 27px; padding: 0 9px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 9px; cursor: pointer; }
 .segmented button.active { background: var(--panel-3); color: var(--green); }
@@ -737,7 +737,9 @@ body { font-size: 14px; font-weight: 500; }
 .sw-era5-new .input { min-width:220px; }
 .sw-actions-cell { display:flex; justify-content:flex-end; gap:10px; }
 .sw-bad { color:var(--red); }
-.scene-workspace { position:fixed; inset:30px 0 0 0; z-index:15; display:grid; grid-template-rows:58px minmax(0,1fr); background:var(--bg); color:var(--text); }
+/* 遥感影像工作台盖住整个窗口：第 1 行是它自己的标题栏（标识与名称），第 2 行留给 #app 里的菜单栏（z-index 18，浮在工作台之上），第 3 行是工作区。 */
+.scene-workspace { position:fixed; inset:0; z-index:15; display:grid; grid-template-rows:58px 30px minmax(0,1fr); background:var(--bg); color:var(--text); }
+.scene-workspace > .sw-body { grid-row:3; }
 .sw-header { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:0 16px 0 0; background:#fff; border-bottom:1px solid var(--border); box-shadow:0 1px 8px rgba(35,58,92,.06); }
 .sw-brand { display:flex; align-items:center; padding:0 14px 0 16px; border-right:1px solid var(--border); }
 .sw-brand .logoLab, .sw-brand .logoStream { height:26px; padding:0 8px; font-size:13px; }
@@ -748,6 +750,9 @@ body { font-size: 14px; font-weight: 500; }
 .sw-title h1 { margin:0; color:var(--text); font-size:16px; font-weight:750; }
 .sw-title p { max-width:44vw; margin:2px 0 0; overflow:hidden; color:var(--subtle); font-size:11px; font-weight:550; white-space:nowrap; text-overflow:ellipsis; }
 .sw-actions { display:flex; align-items:center; gap:7px; flex-shrink:0; }
+.sw-back-simulation { margin:0; }
+/* 反演时左栏顶部：返回直接模拟；其下依次是该反演特有的设置、与正向模拟共用的输入。 */
+.sw-analysis-bar { display:flex; flex-wrap:wrap; gap:8px; padding:12px 14px 0; }
 .sw-engine { height:34px; display:inline-flex; align-items:center; gap:7px; margin:0 4px 0 6px; padding:0 4px 0 14px; border-left:1px solid var(--border); color:var(--muted); font-size:11px; font-weight:650; white-space:nowrap; }
 .sw-engine i { width:7px; height:7px; border-radius:50%; background:var(--subtle); }
 .sw-engine[data-state="ready"] i { background:#1f9d68; box-shadow:0 0 0 3px rgba(31,157,104,.15); }
@@ -948,7 +953,9 @@ body { font-size: 14px; font-weight: 500; }
   .sw-engine span { display:none; }
 }
 @media (max-width:980px) {
-  .scene-workspace { overflow:auto; grid-template-rows:auto auto; }
+  /* 窄屏（仅浏览器小窗；桌面版最小宽度 1100）：标题栏会换行变高，菜单栏无法再对齐在它下面，所以工作台退回到两栏之下。 */
+  .scene-workspace { inset:88px 0 0 0; overflow:auto; grid-template-rows:auto auto; }
+  .scene-workspace > .sw-body { grid-row:auto; }
   .sw-header { flex-wrap:wrap; padding:10px 14px; }
   .sw-body { grid-template-columns:1fr; }
   .sw-params, .sw-results { overflow:visible; border:0; }
@@ -959,7 +966,7 @@ body { font-size: 14px; font-weight: 500; }
   .sw-run-state[data-state="running"] i { animation:none; }
 }
 /* Application menu bar */
-#app { grid-template-rows: 30px 58px minmax(0, 1fr) 28px; }
+#app { grid-template-rows: 58px 30px minmax(0, 1fr) 28px; }  /* 第 1 行：标识与工程名；第 2 行：菜单栏（2026-12-01 起对调） */
 .menubar { position:relative; z-index:18; height:30px; display:flex; align-items:stretch; gap:1px; padding:0 8px; background:#f6f8fb; border-bottom:1px solid var(--border); user-select:none; }
 .menu { position:relative; display:flex; }
 .menu-trigger { height:30px; padding:0 12px; border:0; border-radius:0; background:transparent; color:#2b4059; font-size:12.5px; font-weight:600; cursor:default; }
@@ -979,6 +986,71 @@ body { font-size: 14px; font-weight: 500; }
 .help-dialog > footer { border-top:1px solid var(--border); border-bottom:0; color:var(--muted); font-size:11px; }
 .help-dialog > footer a { color:var(--green); }
 .help-dialog h2 { margin:0; }
+.model-layout-dialog {
+  width:100%;
+  height:100%;
+  max-width:none;
+  max-height:none;
+  margin:0;
+  padding:0;
+  border:0;
+  color:var(--text);
+  background:var(--panel);
+}
+.model-layout-dialog[open] { display:grid; grid-template-rows:auto minmax(0,1fr); }
+.model-layout-dialog > header {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  padding:8px 16px;
+  border-bottom:1px solid var(--border);
+}
+.model-layout-dialog h2 { margin:0; font-size:15px; }
+.model-layout-dialog header p { margin:2px 0 0; color:var(--muted); font-size:12px; }
+.model-layout-status { display:grid; place-items:center; margin:0; }
+.model-layout-dialog iframe { display:block; width:100%; height:100%; border:0; }
+.model-temperature-control { display:grid; gap:4px; margin-top:8px; font-size:12px; }
+.model-temperature-control label { display:flex; align-items:center; gap:7px; }
+.model-temperature-control input { margin:0; accent-color:var(--green); }
+.model-temperature-source { color:var(--muted); font-size:11px; line-height:1.4; }
+#swCheckIssues { margin-block:6px 0; padding-inline-start:16px; }
+#swCheckIssues li + li { margin-top:5px; }
+#swCheckIssues button { text-align:start; }
+.run-history-dialog {
+  width:min(880px, calc(100vw - 32px));
+  max-height:calc(100vh - 36px);
+  padding:0;
+  grid-template-rows:auto minmax(0,1fr) auto;
+  color:var(--text);
+  background:var(--panel);
+}
+.run-history-dialog:not([open]) { display:none; }
+.run-history-dialog::backdrop { background:rgba(31,45,66,.30); }
+.run-history-dialog > header, .run-history-dialog > footer { gap:12px; min-height:50px; padding-block:9px; }
+.run-history-dialog > header > div { min-width:0; }
+.run-history-dialog p { margin:0; font-size:12px; line-height:1.5; }
+.run-history-dialog p:empty { display:none; }
+.run-history-dialog header p { margin-top:4px; color:var(--muted); overflow-wrap:anywhere; }
+.run-history-body { min-height:0; overflow:auto; padding:16px 18px; }
+.run-history-pair, .run-history-compare-options { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+.run-history-pair section, .run-history-compare { min-width:0; padding:12px; border:1px solid var(--border); border-radius:7px; }
+.run-history-pair label, .run-history-compare-options label { display:grid; gap:4px; font-size:12px; font-weight:650; }
+.run-history-dialog select { width:100%; min-width:0; }
+.run-history-dialog dl { display:grid; grid-template-columns:minmax(0,117px) minmax(0,1fr); gap:5px 10px; margin:12px 0; font-size:12px; }
+.run-history-dialog dt { color:var(--muted); }
+.run-history-dialog dd { margin:0; overflow-wrap:anywhere; }
+.run-history-mono { font-family:ui-monospace, Consolas, monospace; font-size:11px; }
+.run-history-compare { margin-top:12px; }
+.run-history-compare h3 { margin:0 0 6px; font-size:14px; }
+.run-history-config-changes { margin:8px 0; padding-inline-start:19px; font-size:12px; overflow-wrap:anywhere; }
+.run-history-compare-options { grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; align-items:end; margin-block:9px; }
+.run-history-dialog figure { margin:0; }
+.run-history-dialog figcaption { color:var(--muted); font-size:11px; margin-top:5px; }
+.run-history-dialog canvas { display:block; max-width:100%; height:auto; max-height:320px; object-fit:contain; }
+@media (max-width:650px) {
+  .run-history-pair, .run-history-compare-options { grid-template-columns:1fr; }
+}
 .help-body { min-height:0; overflow-y:auto; padding:16px 20px 20px; color:var(--text); font-size:13px; line-height:1.6; }
 .help-body section + section { margin-top:14px; }
 .help-body h3 { margin:0 0 6px; color:var(--muted); font-size:12px; font-weight:750; }
@@ -1011,3 +1083,23 @@ body { font-size: 14px; font-weight: 500; }
 .sw-fm-line[data-level="warning"] { color:var(--amber); }
 .sw-fm-line[data-level="ok"] { color:var(--green); font-weight:650; }
 .sw-fm-line[data-level="note"], .sw-fm-line[data-level="summary"] { color:var(--subtle); }
+
+/* 操作外壳的中间窗格有两种形态：二维影像地图 / 三维视口（主界面把三维窗格整个搬进 #swStage3d）；反演、同化时二维与三维共用同一个外壳。 */
+.sw-stage3d { position:relative; min-height:0; background:#e7eef6; }
+.sw-stage3d > .viewport-panel { position:absolute; inset:0; border-bottom:0; }
+.sw-stage.is-3d { grid-template-rows:minmax(0,1fr) 150px; }
+.sw-stage.is-3d > .sw-toolbar, .sw-stage.is-3d > .sw-map, .sw-stage.is-3d > .sw-readout { display:none; }
+.scene-workspace.is-center-3d .sw-only-2d { display:none; }
+.sw-card-3d { border-color:rgba(213,138,28,.45); background:#fff8ec; }
+.sw-card-3d h3 { color:#8a5a12; }
+.sw-card-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+/* 场景类型切换（三维场景 | 二维影像）：两个视图的中间窗格顶部共用；操作（模拟/反演/同化）与场景类型是两个独立维度。 */
+.scene-kind-switch { padding:2px; border:1px solid var(--border); border-radius:7px; background:rgba(255,255,255,.7); }
+.scene-kind-switch button { height:24px; padding:0 12px; font-size:11.5px; font-weight:750; border-radius:5px; }
+.scene-kind-switch button.active { background:#1d5fc4; color:#fff; }
+.sw-toolbar .scene-kind-switch { flex-shrink:0; }
+/* 同化设置：场景行、小标题、“更新的量”标签。 */
+.sw-subhead { margin:10px 0 6px; font-size:11px; font-weight:800; letter-spacing:.02em; color:var(--muted); }
+.sw-control-chips { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:10px 0 4px; }
+.sw-control-title { margin-right:2px; font-size:11px; font-weight:750; color:var(--muted); }
+.sw-control-chips i { padding:2px 9px; border:1px solid rgba(36,111,211,.3); border-radius:10px; background:var(--green-bg); color:#1d5fc4; font-size:11px; font-style:normal; font-weight:650; }

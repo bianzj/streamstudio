@@ -1,15 +1,15 @@
 # ==========================================================================
 # 文件：test-stream-fixes-20261121.py
-# 功能：STREAM 引擎（models/stream，stream.exe）2026-11-21 一批修复的 pytest 回归测试，同时是
+# 功能：STREAM 引擎（models/engine，stream-engine.exe）2026-11-21 一批修复的 pytest 回归测试，同时是
 #   tools/ 下其他 test-stream-*.py 共用的辅助库（run/read/rt_config/eb_config 等被它们按路径导入）。
-#   测试通过真实调用 stream.exe 并读取输出 GeoTIFF / scene_summary.json 来验证行为，不是单元测试。
+#   测试通过真实调用 stream-engine.exe 并读取输出 GeoTIFF / scene_summary.json 来验证行为，不是单元测试。
 # 主要模块：
 #   1. 路径与常量：RUNTIME（引擎目录）、CASE（EB 示例算例）、Planck 常数 C1/C2
 #   2. 通用辅助：planck/inverse_planck、raster（单像元多波段 TIFF）、run（写配置→调用引擎）、read
 #   3. 配置构造：rt_config（单像元 RT 配置）、eb_config（MODIS 北京示例 3x3 区域的 EB 配置）
 #   4. 测试组：S-1 地形下 LST/LSCT 反演闭合；S-3 LST 不确定度；C9 冠层参数报告；
 #      B-S1/B10 土壤阻力校验与起转（spin-up）；S-4/S-5 同化代价与停止原因；2026-11-24 ERA5 缺变量
-# 数据流：测试 → run() 写 JSON 配置并运行 stream.exe → 读 outputDir 下的 .tif / scene_summary.json 断言。
+# 数据流：测试 → run() 写 JSON 配置并运行 stream-engine.exe → 读 outputDir 下的 .tif / scene_summary.json 断言。
 # 约定：温度 K；波长 µm；Planck 辐亮度 W m-2 sr-1 µm-1；overpass 为 UTC；环境变量
 #   STREAM_RUNTIME 指定引擎目录（缺省 models/bin_x64/Release），STREAM_FIX_CASE 指定算例目录。
 # 关系：被 test-stream-bugs-20261124.py 导入（base.CASE/run/eb_config/rt_config/read）；
@@ -20,7 +20,7 @@
 
 Run:  python -m pytest tools/test-stream-fixes-20261121.py
       (STREAM_RUNTIME overrides the engine dir, default models/bin_x64/Release; STREAM_FIX_CASE overrides the case,
-       default assets/examples/modis_beijing_eb)
+       default tests/005-modis-beijing-eb)
 Against the pre-fix baseline the S-1 / S-3 / B10 / C9 / B-S1 checks are expected to fail (they document the bugs).
 """
 import json
@@ -35,9 +35,9 @@ from osgeo import gdal
 gdal.UseExceptions()
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = Path(os.environ.get('STREAM_RUNTIME', ROOT / 'models/bin_x64/Release'))
-CASE = Path(os.environ.get('STREAM_FIX_CASE', ROOT / 'assets/examples/modis_beijing_eb'))
+CASE = Path(os.environ.get('STREAM_FIX_CASE', ROOT / 'tests/005-modis-beijing-eb'))
 # Planck 常数：C1 = 2hc²（W µm^4 m-2 sr-1），C2 = hc/k（µm K）；波长以 µm 代入。
-C1, C2 = 1.1910439340652e8, 14388.291040407
+C1, C2 = 1.19104297239718841e8, 14387.768775039338
 
 
 # 作用：黑体光谱辐亮度 B(wl, t)；t 为温度（K），wl 为波长（µm）；输出 W m-2 sr-1 µm-1。
@@ -62,7 +62,7 @@ def raster(path, values):
 
 
 # 作用：把 config 补全为 stream-image-config（schemaVersion 2），写成 <tag>.json，
-#   以 `stream.exe run` 运行（超时 300 s，PATH 前置引擎目录以便找到 DLL）。
+#   以 `stream-engine.exe run` 运行（超时 300 s，PATH 前置引擎目录以便找到 DLL）。
 #   输出目录为 tmp_path/<tag>；dataDir 缺省用引擎自带的 stream-defined（类别表等）。
 #   返回 (CompletedProcess, 输出目录)；调用方自行断言 returncode 与 stdout/stderr。
 def run(tmp_path, tag, config, data_dir=None):
@@ -73,7 +73,7 @@ def run(tmp_path, tag, config, data_dir=None):
     path = tmp_path / f'{tag}.json'
     path.write_text(json.dumps(config), encoding='utf-8')
     env = dict(os.environ, PATH=str(RUNTIME) + os.pathsep + os.environ['PATH'])
-    result = subprocess.run([str(RUNTIME / 'stream.exe'), 'run', str(path)], capture_output=True,
+    result = subprocess.run([str(RUNTIME / 'stream-engine.exe'), 'run', str(path)], capture_output=True,
                             encoding='utf-8', errors='replace', env=env, timeout=300)
     return result, out
 
@@ -303,7 +303,7 @@ def test_eb_assimilation_cost_and_stop_classes(tmp_path):
     ret, out = run(tmp_path, 'as', config)
     assert ret.returncode == 0, ret.stderr + ret.stdout
     with gdal.Open(str(out / 'analysis_qa.tif')) as ds:
-        assert ds.RasterCount == 9
+        assert ds.RasterCount == 12  # 9 original bands + O-B RMS, identified controls, adopted (2026-12-01)
         q = ds.ReadAsArray()
     ok = np.isfinite(q[0]) & np.isfinite(q[1])
     flags, jb, ja = q[0][ok].astype(int), q[7][ok], q[8][ok]

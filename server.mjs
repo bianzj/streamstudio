@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：server.mjs
 // 功能：StreamStudio 的 Node 服务端入口（HTTP + SSE + 后台计算线程），既被 Electron 主进程
-//       加载，也可独立运行（--api-only 只提供 /api）。负责工程文件读写、调起 histream 引擎、
+//       加载，也可独立运行（--api-only 只提供 /api）。负责工程文件读写、调起原生引擎、
 //       读取/解码结果（TIFF、ENVI、面元/体元 JSON）并回传给 Vite 前端（src/renderer）。
 // 主要模块（按文件内出现顺序）：
 //   1. 常量、环境变量与全局运行状态（超时、结果缓存、后台线程池 heavyTasks、STREAM 服务）
@@ -17,7 +17,7 @@
 //   10. 结果列表/删除、ENVI→TIFF 转换、TIFF/ENVI/DEM 读取与拉伸、结果对比
 //   11. api()：全部 /api/* 路由的分发（运行、停止、气象、结果、STREAM 等）
 //   12. 后台线程入口（task-service/task-once worker）、HTTP 服务器启动与退出清理
-// 数据流：前端 → /api → 读写工程 JSON → 创建隔离运行目录并 spawn histream.exe → 进度经 SSE
+// 数据流：前端 → /api → 读写工程 JSON → 创建隔离运行目录并启动 stream-engine.exe → 进度经 SSE
 //       推送 → 运行结束后在后台线程把引擎输出转成 TIFF/影像 → 前端按需通过 /api 读取结果。
 // 与其他文件：src/renderer/src/project-schema.js、project-unified.js（工程模型与校验）；
 //       server/stream/*（STREAM 遥感模拟服务）；server/result-cache.mjs（结果 LRU 缓存与
@@ -41,7 +41,8 @@ import { fileURLToPath } from 'node:url'
 import {
   MAX_RESULT_BYTES, THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT, copyFacetSidecars, facetResultBytes, facetResultCount,
   facetSidecarFiles, isFacetResultFile as isRadiosityResultFile, readFacetResult as readRadiosityResult,
-  readLargeFileSync, removeFacetResult, sampleFacetResult as sampleRadiosityResult
+  RecordFileReader, assertResultFileSize, loadVisibleSurfaceRecords, readFloat32LEFile, removeFacetResult,
+  sampleFacetResult as sampleRadiosityResult
 } from './server/facet-result.mjs'
 import { createDefaultProject, DEFAULT_SCENE_MODEL, normalizeProject, normalizeRunTimeoutMinutes, PROJECT_MODES, PROJECT_SCHEMA_VERSION, sensorBandValues, sensorViewAngles, stringifyProject, validateProject } from './src/renderer/src/project-schema.js'
 import { applyHistreamToUnified, histreamProjectToUnified, isUnifiedProject, normalizeUnified, stringifyUnifiedProject, unifiedToHistreamProject } from './src/renderer/src/project-unified.js'
@@ -49,11 +50,17 @@ import { prepareRuntimeSceneProject } from './tools/runtime-scene.mjs'
 import { generateTarpCover } from './tools/tarp-cover.mjs'
 import { exportProjectUsd } from './tools/usd-export.mjs'
 import { buildProjectFromUsd } from './tools/usd-import.mjs'
+import { nativeEngineCandidates, resolveNativeEngine } from './server/native-engine.mjs'
+import { SEPROJECT_FILE, SEPROJECT_FORMAT, stringifyEngineProject } from './server/engine-project.mjs'
+import { prepareAsciiRun, sweepAsciiAliases } from './server/ascii-path.mjs'
 import { createStreamService } from './server/stream/index.mjs'
+import { listProjectRuns, projectHistoryScope, projectRunProducts, sceneHistoryConfig } from './server/run-history.mjs'
+import { pruneRunsInBackground, setRunPinned } from './server/run-retention.mjs'
 import { mapStreamScenePaths } from './server/stream/config.mjs'
-import { BINARY_RESULT_TYPE, ByteLru, encodeBinaryResult, fileStamp, resultCacheLimitBytes } from './server/result-cache.mjs'
+import { BINARY_RESULT_TYPE, ByteLru, encodeBinaryResult, fileStamp, resultCacheBudgets } from './server/result-cache.mjs'
 import { createRasterTools } from './server/stream/rasters.mjs'
 import { createTaskPool, ownedBytes, receivedBytes, runTaskOnce, serveTaskOnce, serveTasks } from './server/task-pool.mjs'
+import { ENGINE_EXIT } from './src/renderer/src/engine-protocol.generated.js'
 
 // 模块 1：路径根、版本号与运行模式开关。
 // PROJECT_ROOT 为源码根；RESOURCE_ROOT 为打包后的资源根（可由环境变量覆盖），GUI 输出目录在其下。
@@ -74,6 +81,20 @@ const GUI_OUTPUT_DIR = join(RESOURCE_ROOT, 'gui')
 const apiOnly = process.argv.includes('--api-only')
 const modes = new Set(PROJECT_MODES)
 const MODEL_ROOT = join(PROJECT_ROOT, 'models')
+// 共享只读资源根（安装包 resources/ 或开发树 assets/、tests/）：大气 LUT、纹理库、内置示例输入等。
+// 这些文件每次运行不复制，只在 run-manifest 记录文件身份；工程内或用户自己的外部文件才复制到 input/assets/。
+const SHARED_ASSET_ROOTS = [...new Set([
+  join(RESOURCE_ROOT, 'assets'), join(RESOURCE_ROOT, 'engine'), join(RESOURCE_ROOT, 'tests'),
+  join(PROJECT_ROOT, 'assets'), join(PROJECT_ROOT, 'tests', 'inputs'),
+  join(MODEL_ROOT, 'bin_x64', 'Release')
+].map((path) => resolve(path)))]
+// 三维预览（/api/project/read、/api/project/image）可读的共享只读库：assets 与 tests/inputs。
+// 仓库内测试工程用 ../inputs/… 引用共享的 OBJ、位置文件和纹理，运行时已按 SHARED_ASSET_ROOTS 放行，预览必须一致，
+// 否则打开工程后场景资源全被拒绝。只开放这两处：不含 engine、models 下的可执行文件，也不含 tests 下其他工程目录。
+const PREVIEW_SHARED_ROOTS = [...new Set([
+  join(RESOURCE_ROOT, 'assets'), join(RESOURCE_ROOT, 'tests', 'inputs'),
+  join(PROJECT_ROOT, 'assets'), join(PROJECT_ROOT, 'tests', 'inputs')
+].map((path) => resolve(path)))]
 // Optional Stream3D integration. Paths are supplied by the deployment
 // environment; developer-machine locations must never be compiled into the
 // product or exposed in the shipped server.
@@ -112,22 +133,38 @@ const projectRunTimeoutMs = (project) => {
 const runTimeoutLabel = (ms = RUN_TIMEOUT_MS) => (ms >= 60000
   ? `${Math.round(ms / 60000)} 分钟`
   : `${Math.max(1, Math.round(ms / 1000))} 秒`)
-// histream.exe exit codes (see models/histream/src/main.cpp).  Only FacetEB uses
-// 2 = "finished, some nodes non-converged, results kept"; usage errors moved to 64
-// so they are no longer mistaken for a non-converged run.
-// 退出码表需与 models/histream/src/main.cpp 保持一致；histreamResultCodes 给出“可视为成功并保留结果”的码。
-const HISTREAM_EXIT = Object.freeze({ ok: 0, failed: 1, facetNonConverged: 2, resources: 3, initialization: 4, deviceQuery: 5, usage: 64 })
-const histreamResultCodes = (mode) => mode === 'eFacetEB'
-  ? [HISTREAM_EXIT.ok, HISTREAM_EXIT.facetNonConverged] : [HISTREAM_EXIT.ok]
+// 退出码只在 protocol/engine.json 定义（由 tools/generate-engine-protocol.mjs 生成 C++ 头与 JS 模块）。
+// FacetEB 的审计不一致与资源创建失败共用退出码 3，用 energyVerification 区分。
+const HISTREAM_EXIT = ENGINE_EXIT
+
+function voxelEbNodeDiagnostics(outputDir, requestedNodes) {
+  const completed = [], failed = []
+  for (const node of requestedNodes) {
+    const diagnosticFile = `diagnostics/energy_balance_node=${node}.json`
+    let report
+    // A stopped process may leave its last diagnostic incomplete.
+    try { report = JSON.parse(readFileSync(join(outputDir, diagnosticFile), 'utf8')) } catch { break }
+    if (report?.kind !== 'voxel-energy-balance-diagnostics' || report.node !== node || typeof report.stateCommitted !== 'boolean') break
+    const convergence = report.convergenceStatus
+      ? { convergenceStatus: report.convergenceStatus, failedUnits: report.failedUnits, totalUnits: report.totalUnits,
+          unconvergedFraction: report.unconvergedFraction, maxUnconvergedFraction: report.maxUnconvergedFraction,
+          // 超过 maxUnconvergedFraction 的节点只标注“结果可疑”，不再中止（引擎 2026-12-01 起）；旧引擎没有该字段。
+          ...(report.exceedsMaxUnconvergedFraction === true ? { exceedsMaxUnconvergedFraction: true } : {}) }
+      : {}
+    const entry = { node, julianTime: report.julianTime, iterations: report.temperatureIterations,
+      converged: report.convergenceStatus ? report.convergenceStatus === 'passed' : report.stateCommitted,
+      stateCommitted: report.stateCommitted, diagnosticFile, ...convergence }
+    if (!entry.stateCommitted) {
+      failed.push(entry)
+      break
+    }
+    completed.push(entry)
+  }
+  return { completed, failed }
+}
 const defaultSceneAsset = join(RESOURCE_ROOT, 'assets', 'obj-library', 'building', 'house_a.obj')
 // 引擎候选路径（按优先级）：打包的 engine/、再依次为开发机的 Release/Debug 构建目录。
-const histreamCandidates = [
-  join(RESOURCE_ROOT, 'engine', 'histream.exe'),
-  join(MODEL_ROOT, 'bin_x64', 'Release', 'histream.exe'),
-  join(MODEL_ROOT, 'bin_x64', 'Debug', 'histream.exe'),
-  join(MODEL_ROOT, 'histream', 'bin', 'Debug', 'histream.exe'),
-  join(MODEL_ROOT, 'histream', 'bin', 'Release', 'histream.exe')
-]
+const engineCandidates = nativeEngineCandidates(RESOURCE_ROOT, MODEL_ROOT)
 // 静态文件 MIME 表（前端托管用）；resultImageMime 仅用于结果影像的回传。
 const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.wasm': 'application/wasm', '.json': 'application/json; charset=utf-8', '.ico': 'image/x-icon', '.woff2': 'font/woff2' }
 const resultImageMime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp' }
@@ -145,39 +182,62 @@ let histreamProxyRequestInFlight = false
 let projectFile = ''
 let projectDir = ''
 let projectFileChooser = null
+// 同一时间只允许一个“打开工程”对话框；重复请求复用进行中的 Promise，避免叠出多个 PowerShell 进程。
+let pendingProjectChoice = null
 const clients = new Set()
-// 结果读取缓存。服务线程中缓存已编码的接口响应；后台计算线程各自缓存原始 TIFF/ENVI 数据与已解码分块
-// （上限为总设置按线程数均分）。总字节上限默认 512 MB，STREAM_STUDIO_RESULT_CACHE_MB 调整，设为 0 关闭。
-// 键含 (路径, mtime, size)，文件被覆盖即失效。
-const resultCache = new ByteLru(resultCacheLimitBytes())
-// 后台计算线程数：STREAM_STUDIO_TASK_WORKERS，默认 2；0 表示与旧版相同，在服务线程内同步执行。
+// 常驻工作线程数可设为 0，让读取任务在服务线程内执行。
 const TASK_WORKERS = (() => {
   const raw = process.env.STREAM_STUDIO_TASK_WORKERS
   const count = raw === undefined || raw === '' ? 2 : Math.floor(Number(raw))
   return Number.isFinite(count) ? Math.max(0, Math.min(8, count)) : 2
 })()
+// 服务线程的接口响应与常驻线程的栅格缓存共享一个预算。
+const resultCacheBudget = resultCacheBudgets(TASK_WORKERS)
+const resultCache = new ByteLru(resultCacheBudget.main)
 // 后台计算线程池：结果读取、TIFF 导出等重 CPU/IO 任务在 worker 中运行，避免阻塞 HTTP 事件循环；
-// TASK_WORKERS=0 时退化为在服务线程内同步执行（runInline）。每线程缓存预算 = 总缓存 / 线程数。
+// TASK_WORKERS=0 时退化为在服务线程内同步执行（runInline）。
 const heavyTasks = createTaskPool({
   size: TASK_WORKERS,
   createWorker: () => new Worker(new URL(import.meta.url), facetStepWorkerOptions('task-service', {
-    cacheBytes: TASK_WORKERS ? Math.floor(resultCacheLimitBytes() / TASK_WORKERS) : 0
+    cacheBytes: resultCacheBudget.worker
   })),
   runInline: (task, args) => runHeavyTaskInline(task, args)
 })
+const POSTPROCESS_TIMEOUT_MS = (() => {
+  const raw = process.env.STREAM_STUDIO_POSTPROCESS_TIMEOUT_MS
+  const value = raw === undefined || raw.trim() === '' ? NaN : Number(raw)
+  return Number.isFinite(value) && value >= 0 ? Math.min(Math.ceil(value), 2 ** 31 - 1) : 10 * 60 * 1000
+})()
+
+function watchPostprocess(running, work, phase, label, node) {
+  if (!POSTPROCESS_TIMEOUT_MS) return work
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      running.histreamPostprocessTimeout = { phase, limitMs: POSTPROCESS_TIMEOUT_MS, ...(node === undefined ? {} : { node }) }
+      const error = new Error(`${label}超时（${runTimeoutLabel(POSTPROCESS_TIMEOUT_MS)}）`)
+      error.code = 'POSTPROCESS_TIMEOUT'
+      reject(error)
+      if (running.facetWorker) void running.facetWorker.terminate().catch(() => {})
+    }, POSTPROCESS_TIMEOUT_MS)
+    timer.unref()
+  })
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer))
+}
+
 // 运行结束后的出图/ENVI 转换：一次性线程，结束后释放全部内存；“停止”可终止它。
 function runPostprocessTask(running, task, args) {
-  const inline = () => runHeavyTaskInline(task, args)
-  if (!TASK_WORKERS) return Promise.resolve().then(inline)
+  if (!TASK_WORKERS && !POSTPROCESS_TIMEOUT_MS) return Promise.resolve().then(() => runHeavyTaskInline(task, args))
   let current = null
-  return runTaskOnce({
-    task, args, runInline: (name, values) => runHeavyTaskInline(name, values),
+  const work = runTaskOnce({
+    task, args, runInline: POSTPROCESS_TIMEOUT_MS ? undefined : runHeavyTaskInline,
     createWorker: () => new Worker(new URL(import.meta.url), facetStepWorkerOptions('task-once', { task, args, cacheBytes: 0 })),
     onWorker: (worker) => {
       if (worker) { current = worker; running.facetWorker = worker }
       else if (running.facetWorker === current) running.facetWorker = null
     }
   })
+  return watchPostprocess(running, work, task, task === 'facet-tiff' ? '面元结果出图' : 'ENVI 结果转换')
 }
 // STREAM remote-sensing image simulation: an independent module with its own API, queue and events.
 // STREAM 遥感影像模拟服务：独立模块，把本文件的 json/body/readTiff 等工具函数注入，避免循环依赖。
@@ -186,7 +246,7 @@ const streamService = createStreamService({ resourceRoot: RESOURCE_ROOT, modelRo
 
 // 返回第一个存在的引擎候选；都不存在时返回首选路径（供后续报“找不到引擎”）。
 function executable() {
-  return histreamCandidates.find(existsSync) || histreamCandidates[0]
+  return resolveNativeEngine(engineCandidates)
 }
 
 // 作用：校验请求给出的引擎路径只能是内置候选或环境变量白名单中的路径，返回匹配到的规范路径。
@@ -197,7 +257,7 @@ function allowedEngine(value) {
   if (!String(value || '').trim()) return executable()
   const requested = normalizeHostPath(value)
   const allowed = [
-    ...histreamCandidates,
+    ...engineCandidates,
     ...String(envSetting('STREAM_STUDIO_ENGINE_ALLOWLIST', 'HISTREAM_STUDIO_ENGINE_ALLOWLIST') || '').split(delimiter)
       .map((item) => item.trim()).filter(Boolean).map((item) => resolve(normalizeHostPath(item)))
   ]
@@ -206,7 +266,7 @@ function allowedEngine(value) {
     return process.platform === 'win32' ? normalized.toLowerCase() : normalized
   }
   const match = allowed.find((candidate) => sameResolvedPath(candidate, requested) || identity(candidate) === identity(requested))
-  if (!match) throw new Error(`不允许的 HiStream 引擎路径：${windowsPath(requested)}（仅允许内置引擎或 STREAM_STUDIO_ENGINE_ALLOWLIST 中列出的路径）`)
+  if (!match) throw new Error(`不允许的引擎路径：${windowsPath(requested)}（仅允许内置引擎或 STREAM_STUDIO_ENGINE_ALLOWLIST 中列出的路径）`)
   return match
 }
 
@@ -303,6 +363,12 @@ function verifyFrozenRunInputs(manifest, runInput) {
     const actual = path ? fileIdentity(path) : null
     if (!actual || actual.sha256 !== expected) throw new Error(`${label}已被修改或丢失，拒绝生成结果影像：${windowsPath(path || '')}`)
   }
+  // 冻结资源复核：复制的资源查 input/assets/，共享库资源查原始路径；大文件用文件身份而不是重算哈希。
+  for (const asset of manifest.frozenAssets || []) {
+    const absolute = asset.shared ? normalizeHostPath(asset.original) : join(manifest.inputDirectory || '', asset.path)
+    const stamp = fileStamp(absolute)
+    if (!stamp || stamp.key !== asset.stamp) throw new Error(`本轮冻结资源已被修改或丢失，拒绝生成结果影像：${windowsPath(absolute)}`)
+  }
 }
 
 // 作用：列出运行目录（含 process、.facet_steps 子目录）中的产物文件，返回相对路径（正斜杠、已排序）。
@@ -313,7 +379,7 @@ function runProductPaths(directory) {
     if (!existsSync(subdirectory)) continue
     for (const entry of readdirSync(subdirectory, { withFileTypes: true })) {
       if (entry.isFile() && !['run-manifest.json', 'run-manifest.json.tmp', 'source-project.json'].includes(entry.name)
-        && !entry.name.startsWith('.histream-transient-')) files.push(join(subdirectory, entry.name))
+        && !entry.name.startsWith('.histream-transient-') && !entry.name.endsWith('.partial')) files.push(join(subdirectory, entry.name))
     }
   }
   return files.map(path => relative(directory, path).replaceAll('\\', '/')).sort()
@@ -357,6 +423,7 @@ async function createIsolatedRun(input, project, mode, engine) {
     kind: 'histream-run', schemaVersion: 1, runId, mode, status: 'preparing', startedAt: new Date().toISOString(),
     outputDir: windowsPath(outputDir),
     sourceInput, engine: engineIdentity, meteorology: meteo,
+    ...sceneHistoryConfig(mode, project.configuration),
     requested: { nodes, nodeCount: isEnergyBalanceMode(mode) ? nodes.length : 1,
       viewAngles: perspective ? [[sensor.vza, sensor.vaa]] : sensorViewAngles(sensor, project.configuration.light.azimuth),
       observation: {
@@ -412,7 +479,7 @@ async function resetSimulationProcesses() {
     if (running?.facetWorker) { try { await running.facetWorker.terminate() } catch {} }
     if (process.platform === 'win32') {
       // Only this server's own engine tree; other Stream Studio instances or
-      // validation scripts may be running histream.exe concurrently.
+      // validation scripts may be running stream-engine.exe concurrently.
       if (runningPid) results.push(await taskkill(['/PID', String(runningPid), '/T', '/F'], `PID ${runningPid}`))
     } else if (running) {
       running.kill('SIGKILL')
@@ -560,6 +627,12 @@ function sameResolvedPath(left, right) {
     const b = resolve(realpathSync(right)).replaceAll('\\', '/')
     return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
   } catch { return false }
+}
+
+// 预览读取白名单：当前工程目录，或 PREVIEW_SHARED_ROOTS 中的共享只读库。
+// 用 realPathWithin 解析真实路径，工程或共享库内指向库外的链接/junction 仍被拒绝。
+function previewReadAllowed(path) {
+  return Boolean((projectDir && realPathWithin(projectDir, path)) || PREVIEW_SHARED_ROOTS.some((root) => realPathWithin(root, path)))
 }
 
 // 代理产物的哈希缓存：体量很大，仅在 size 或 mtime 变化时重算。
@@ -925,11 +998,11 @@ function mapHistreamInputPaths(configuration, convert) {
   }
 }
 
-// 作用：把用户输入（工程目录或 project.json 路径，可带引号）解析为 project.json 的绝对路径，并做基本校验。
+// 工程目录默认打开 project.json。显式选择 JSON 文件时按内容校验工程格式。
 // 说明：已是统一格式（unified）的工程直接放行；旧格式需通过 validateProject。
 function resolveProjectFile(value) {
   let path = normalizeHostPath(value).replace(/^"|"$/g, '')
-  if (!path) throw new Error('请输入已有工程目录或 project.json 完整路径')
+  if (!path) throw new Error('请输入已有工程目录或工程 JSON 完整路径')
   path = resolve(path)
   if (!existsSync(path)) throw new Error(`找不到已有工程：${path}`)
 
@@ -939,10 +1012,10 @@ function resolveProjectFile(value) {
   }
 
   if (!statSync(path).isFile()) throw new Error(`工程入口不是文件：${path}`)
-  if (basename(path).toLowerCase() !== 'project.json') throw new Error('工程入口必须是 project.json')
+  if (extname(path).toLowerCase() !== '.json') throw new Error('工程入口必须是 JSON 文件')
   let source
   try { source = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) }
-  catch (error) { throw new Error(`project.json 格式错误：${error.message}`) }
+  catch (error) { throw new Error(`${basename(path)} 格式错误：${error.message}`) }
   if (isUnifiedProject(source)) return path
   const validation = validateProject(source)
   if (!validation.valid) throw new Error(validation.errors.join('；'))
@@ -950,11 +1023,15 @@ function resolveProjectFile(value) {
 }
 
 // 把对象或 JSON 文本规范化为工程对象（normalizeProject 补齐缺省值）；JSON 解析失败给出中文错误。
-function projectFromSource(source) {
-  if (source && typeof source === 'object') return normalizeProject(source)
+function projectFromSource(source, mode) {
   let parsed
-  try { parsed = JSON.parse(String(source || '')) }
+  try { parsed = source && typeof source === 'object' ? source : JSON.parse(String(source || '').replace(/^\uFEFF/, '')) }
   catch (error) { throw new Error(`project.json 格式错误：${error.message}`) }
+  if (parsed?.format === SEPROJECT_FORMAT) {
+    const section = parsed.modes?.[mode.slice(1).toLowerCase()]
+    if (!section?.configuration) throw new Error(`运行工程缺少 ${mode} 配置`)
+    parsed = section
+  }
   return normalizeProject(parsed)
 }
 
@@ -964,13 +1041,16 @@ const objMedianAreaCache = new Map()
 
 // 作用：把工程里的资源引用解析为绝对路径。绝对路径原样；相对路径相对工程目录 baseDir。
 // 说明：以 assets/ 开头的相对路径在工程目录下不存在时，回落到安装包共享资源库 RESOURCE_ROOT/assets。
+// 作用：解析工程里的资源路径。绝对路径原样；`assets/…` 视为安装包/仓库资源库（与典型地物光谱库同一规则），
+//       库文件存在时优先用库；其他相对路径相对工程目录。
 function projectAssetPath(value, baseDir) {
   const hostPath = normalizeHostPath(value)
   if (!hostPath) return ''
   if (isAbsolute(hostPath)) return resolve(hostPath)
   const localPath = resolve(baseDir, hostPath)
   const sharedPath = /^assets[\\/]/i.test(hostPath) ? resolve(RESOURCE_ROOT, hostPath) : ''
-  return sharedPath && !existsSync(localPath) && existsSync(sharedPath) ? sharedPath : localPath
+  if (sharedPath && existsSync(sharedPath)) return sharedPath
+  return localPath
 }
 
 // 作用：统计 OBJ 的三角形数。n 边形面按扇形剖分计 n-2 个三角形；按 (size, mtime) 缓存。
@@ -1392,16 +1472,16 @@ function sampleAtmosphereLut(table, model, aerosol, waterVapor, visibility, alti
 }
 
 // 普朗克黑体光谱辐亮度 B(λ,T) = 2hc²/λ⁵ / (exp(c2/(λT)) − 1)，λ 以 µm 计，输出 W m-2 sr-1 µm-1。
-// 常数：2hc² = 1.19104e8，c2 = 14387.7 µm·K。输入波长 > 50 视为 nm，否则视为 µm（兼容两种单位）。
+// 常数：2hc² = 1.19104297e8，c2 = 14387.7688 µm·K（CODATA 2018，与引擎一致）。输入波长 > 50 视为 nm，否则视为 µm（兼容两种单位）。
 function planckRadiance(wavelengthNm, temperatureK) {
   const wavelengthUm = wavelengthNm > 50 ? wavelengthNm / 1000 : wavelengthNm
-  return 1.19104e8 / (Math.pow(wavelengthUm, 5) * Math.expm1(14387.7 / (temperatureK * wavelengthUm)))
+  return 1.19104297239718841e8 / (Math.pow(wavelengthUm, 5) * Math.expm1(14387.768775039338 / (temperatureK * wavelengthUm)))
 }
 
 // planckRadiance 的反函数：由光谱辐亮度求亮温（K），单位约定同上。
 function inversePlanckTemperature(wavelengthNm, radiance) {
   const wavelengthUm = wavelengthNm > 50 ? wavelengthNm / 1000 : wavelengthNm
-  return 14387.7 / (wavelengthUm * Math.log(1.19104e8 / (radiance * Math.pow(wavelengthUm, 5)) + 1))
+  return 14387.768775039338 / (wavelengthUm * Math.log(1.19104297239718841e8 / (radiance * Math.pow(wavelengthUm, 5)) + 1))
 }
 
 
@@ -1420,7 +1500,7 @@ function isEnergyBalanceMode(mode) {
 // 作用：确定是否输出“辐射过程量/能量过程量”。新字段 radiationProcess/energyProcess 为空时，
 //       回退到旧工程的单一开关 sensor.process：非 EB 模式作辐射过程，EB 模式作能量过程（兼容旧工程）。
 function processOutputSelection(projectSource, mode) {
-  const sensor = projectFromSource(projectSource).configuration.sensor
+  const sensor = projectFromSource(projectSource, mode).configuration.sensor
   const legacy = Boolean(sensor.process)
   const radiation = sensor.radiationProcess == null
     ? (!isEnergyBalanceMode(mode) && legacy) : Boolean(sensor.radiationProcess)
@@ -1500,11 +1580,17 @@ function processResultMetadata(path) {
 // FacetRT and FacetEB use the same display-only sampling limit. Files on disk
 // retain every facet and all process values.
 function readProcessResult(metadataPath, maximumElements = THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT) {
+  // 过程数据 .bin 可达数 GB：不再整文件读入，而是按偏移分片读取抽样用到的记录；无论返回还是抛错都关闭句柄。
+  const opened = { data: null }
+  try { return readProcessResultFrom(opened, metadataPath, maximumElements) } finally { opened.data?.close() }
+}
+function readProcessResultFrom(opened, metadataPath, maximumElements) {
   const metadata = processResultMetadata(metadataPath)
   if (!metadata) throw new Error('无效的三维过程结果')
   const dataPath = resolve(dirname(metadataPath), String(metadata.dataFile || ''))
   if (!existsSync(dataPath)) throw new Error('找不到过程二进制数据：' + dataPath)
-  const data = readLargeFileSync(dataPath)
+  assertResultFileSize(dataPath)
+  const data = opened.data = new RecordFileReader(dataPath)
   const recordFloats = Number(metadata.recordFloats)
   const fields = Array.isArray(metadata.fields)
     ? metadata.fields.filter((field) => field && typeof field === 'object' && Number.isInteger(Number(field.offset)))
@@ -1519,6 +1605,7 @@ function readProcessResult(metadataPath, maximumElements = THREE_DIMENSIONAL_FAC
     const geometryPath = resolve(dirname(metadataPath), String(metadata.geometryFile || '../faceteb.json'))
     const geometry = sampleRadiosityResult(geometryPath, maximumElements, true)
     if (data.length < sourceCount * 2 * recordBytes) throw new Error('面元过程二进制数据不完整')
+    data.setStride(2 * recordBytes * sourceCount / Math.max(1, geometry.facetCount))
     const sampledMetrics = fields.map((field) => ({
       id: String(field.id || 'field_' + field.offset),
       label: String(field.label || field.id || '字段 ' + field.offset),
@@ -1528,11 +1615,13 @@ function readProcessResult(metadataPath, maximumElements = THREE_DIMENSIONAL_FAC
       const sourceFacet = geometry.facetCount === sourceCount
         ? facet
         : Math.min(sourceCount - 1, Math.floor(facet * sourceCount / geometry.facetCount))
+      // 正反两面的记录相邻：一次读入这两条记录（抽样稀疏时只读这两条，密集时读一个连续窗口）。
+      data.ensure(sourceFacet * 2 * recordBytes, 2 * recordBytes)
       for (let side = 0; side < 2; side += 1) {
         const recordOffset = (sourceFacet * 2 + side) * recordBytes
         for (let metric = 0; metric < sampledMetrics.length; metric += 1) {
           sampledMetrics[metric].values[facet * 2 + side] =
-            data.readFloatLE(recordOffset + Number(fields[metric].offset) * 4)
+            data.floatAt(recordOffset + Number(fields[metric].offset) * 4)
         }
       }
     }
@@ -1550,6 +1639,7 @@ function readProcessResult(metadataPath, maximumElements = THREE_DIMENSIONAL_FAC
   if (metadata.geometry !== 'voxel') throw new Error('不支持的过程几何类型：' + metadata.geometry)
   if (data.length < sourceCount * recordBytes) throw new Error('体元过程二进制数据不完整')
   const voxelCount = Math.min(sourceCount, maximumElements)
+  data.setStride(recordBytes * sourceCount / Math.max(1, voxelCount))
   // 体元抽样：与面元相同的等间隔下标映射。
   const sourceVoxels = new Uint32Array(voxelCount)
   for (let voxel = 0; voxel < voxelCount; voxel += 1) {
@@ -1584,15 +1674,16 @@ function readProcessResult(metadataPath, maximumElements = THREE_DIMENSIONAL_FAC
   } : null
   for (let voxel = 0; voxel < voxelCount; voxel += 1) {
     const recordOffset = sourceVoxels[voxel] * recordBytes
+    data.ensure(recordOffset, recordBytes)
     for (let axis = 0; axis < 3; axis += 1) {
-      voxelPositions[voxel * 3 + axis] = data.readFloatLE(recordOffset + positionOffsets[axis] * 4)
+      voxelPositions[voxel * 3 + axis] = data.floatAt(recordOffset + positionOffsets[axis] * 4)
     }
     for (let metric = 0; metric < metrics.length; metric += 1) {
-      metrics[metric].values[voxel] = data.readFloatLE(recordOffset + Number(fields[metric].offset) * 4)
+      metrics[metric].values[voxel] = data.floatAt(recordOffset + Number(fields[metric].offset) * 4)
     }
     if (soilProfile) {
       for (let layer = 0; layer < soilProfile.layerCount; layer += 1) {
-        soilProfile.values[layer][voxel] = data.readFloatLE(recordOffset + profileOffsets[layer] * 4)
+        soilProfile.values[layer][voxel] = data.floatAt(recordOffset + profileOffsets[layer] * 4)
       }
     }
   }
@@ -1628,8 +1719,8 @@ function readProcessResult(metadataPath, maximumElements = THREE_DIMENSIONAL_FAC
 function writeRadiosityTiffForAngle(jsonPath, inputPath, mode, viewAngleOverride = null, includeProcess = true, removeStepFiles = false, step = null, sharedResult = null) {
   const { facetCount, metrics, vertexPositions, backend, bandRadiosity, bandStates = new Float32Array(0), wavelengths: engineWavelengths = [] } = sharedResult || readRadiosityResult(jsonPath, Boolean(step))
   if (!vertexPositions || vertexPositions.length < facetCount * 9) throw new Error('面元结果缺少完整的三角形坐标')
-  if (!inputPath || !existsSync(inputPath)) throw new Error('找不到生成影像所需的 project.json')
-  const project = projectFromSource(readFileSync(inputPath, 'utf8'))
+  if (!inputPath || !existsSync(inputPath)) throw new Error('找不到生成影像所需的运行工程')
+  const project = projectFromSource(readFileSync(inputPath, 'utf8'), mode)
   const { scene, sensor, light, atmosphere = {}, meteo } = project.configuration
   // 影像尺寸：sensor.x/y 取正整数，缺省 512×512。
   const positiveInteger = (value, fallback) => {
@@ -2160,9 +2251,9 @@ function writeRadiosityTiffForAngle(jsonPath, inputPath, mode, viewAngleOverride
     activeStep = null
     const stepPath = join(dirname(jsonPath), '.facet_steps', 'energy_T=' + time.token + '.bin')
     if (!existsSync(stepPath)) throw new Error('缺少 FacetEB 耦合节点结果：' + basename(stepPath))
-    const buffer = readFileSync(stepPath)
+    const stepSize = statSync(stepPath).size
     const surfaceCount = facetCount * 2
-    const recordFloats = buffer.length / (surfaceCount * 4)
+    const recordFloats = stepSize / (surfaceCount * 4)
     if (!Number.isInteger(recordFloats) || recordFloats < 9) {
       throw new Error('FacetEB 节点结果不完整：' + basename(stepPath))
     }
@@ -2179,7 +2270,9 @@ function writeRadiosityTiffForAngle(jsonPath, inputPath, mode, viewAngleOverride
         + (engineBands !== null ? `（引擎按 ${engineBands} 个波段写出）` : '')
         + `，出图需要 ${wavelengths.length} 个波段；请用当前引擎重新运行模拟：` + basename(stepPath))
     }
-    const data = { buffer, recordFloats, recordBytes: recordFloats * 4, path: stepPath, stateLayout }
+    // 不再整文件读入：只读取当前影像中可见的面所对应的记录（峰值内存与可见面数有关，与节点文件大小无关）。
+    const visible = loadVisibleSurfaceRecords(stepPath, outputSurfaceIndexImage, recordFloats, surfaceCount)
+    const data = { visible, recordFloats, path: stepPath, stateLayout }
     activeStep = { token: time.token, data }
     return data
   }
@@ -2191,20 +2284,20 @@ function writeRadiosityTiffForAngle(jsonPath, inputPath, mode, viewAngleOverride
   }
   // 把节点 step 文件中某波段（或温度）的值栅格化：逐像元取对应面的直射/阴影值，无数据像元为 NaN。
   const rasterizeStepField = (time, band, lit) => {
-    const { buffer, recordFloats, recordBytes, path, stateLayout } = stepData(time)
+    const { visible, recordFloats, path, stateLayout } = stepData(time)
     const fieldIndex = (sunlitPoint) => stateLayout
       ? (temperatureOutput ? (sunlitPoint ? 9 : 10) : 11 + 2 * band + (sunlitPoint ? 0 : 1))
       : (temperatureOutput ? 0 : 9 + band)
     if (fieldIndex(true) >= recordFloats || fieldIndex(false) >= recordFloats) {
       throw new Error('FacetEB 节点结果缺少逐波段反射率/辐亮度，请重新运行模拟：' + basename(path))
     }
-    const litOffset = fieldIndex(true) * 4
-    const shadedOffset = fieldIndex(false) * 4
+    const litField = fieldIndex(true)
+    const shadedField = fieldIndex(false)
     const image = new Float32Array(pixelCount)
     image.fill(Number.NaN)
     for (let pixel = 0; pixel < pixelCount; pixel += 1) {
-      const side = outputSurfaceIndexImage[pixel]
-      if (side >= 0) image[pixel] = buffer.readFloatLE(side * recordBytes + (lit[pixel] ? litOffset : shadedOffset))
+      const slot = visible.slotImage[pixel]
+      if (slot >= 0) image[pixel] = visible.records[slot * recordFloats + (lit[pixel] ? litField : shadedField)]
     }
     return image
   }
@@ -2360,8 +2453,8 @@ function writeRadiosityTiffForAngle(jsonPath, inputPath, mode, viewAngleOverride
 // 说明：只有第一个视角写过程量；最后一个视角后清理逐步文件；逐步导出时同一节点的各视角共享几何与太阳阴影光栅（sharedResult）；
 //       节点全部视角成功后才删除该节点的 energy_T=*.bin。
 function writeRadiosityTiff(jsonPath, inputPath, mode, step = null, cachedGeometry = null) {
-  if (!inputPath || !existsSync(inputPath)) throw new Error('找不到生成影像所需的 project.json')
-  const project = projectFromSource(readFileSync(inputPath, 'utf8'))
+  if (!inputPath || !existsSync(inputPath)) throw new Error('找不到生成影像所需的运行工程')
+  const project = projectFromSource(readFileSync(inputPath, 'utf8'), mode)
   const { sensor, light } = project.configuration
   const perspective = ['perspective', 'central', 'center'].includes(String(sensor.projection || 'parallel').trim().toLowerCase())
   const configuredAngles = sensorViewAngles(sensor, light.azimuth)
@@ -2395,11 +2488,11 @@ function writeRadiosityTiff(jsonPath, inputPath, mode, step = null, cachedGeomet
 // worker per node so its heap is released before the engine continues.
 const FACET_STEP_RESIDENT_FACETS = Number(process.env.STREAM_STUDIO_FACET_STEP_RESIDENT_FACETS ?? 3_000_000)
 
-// worker 启动参数：workerData 带任务类型与参数；去掉 --input-type 等不适用于 worker 的 execArgv。
+// Worker 用自己的脚本入口。主线程的命令行选项可能不受 Worker 支持。
 function facetStepWorkerOptions(kind, extra = {}) {
   return {
     workerData: { kind, ...extra },
-    execArgv: process.execArgv.filter(arg => !arg.startsWith('--input-type'))
+    execArgv: []
   }
 }
 
@@ -2458,12 +2551,13 @@ function exportFacetStep(running, jsonPath, inputPath, step) {
   })
 }
 
-// 模块 9：工程文件读写。输入若不是 project.json 则取同目录的 project.json。
-function projectJsonPath(inputPath) {
-  return basename(inputPath).toLowerCase() === 'project.json' ? inputPath : join(dirname(inputPath), 'project.json')
+// 模块 9：工程文件读写。备份和 USD 使用工程文件主名。
+function projectStem(path) {
+  const stem = basename(path, extname(path))
+  return stem.toLowerCase() === 'project' ? 'project' : stem
 }
 
-// 作用：首次以统一格式覆盖旧版工程前，把旧文件备份为 project.v<schemaVersion>.json（已存在不覆盖）；失败不抛出。
+// 作用：首次转换旧版工程时，按工程名备份原始 JSON。已有备份保持原样。
 // Unified projects keep the legacy file as project.v<schema>.json before the first rewrite.
 function backupLegacyProject(path) {
   try {
@@ -2472,7 +2566,7 @@ function backupLegacyProject(path) {
     const document = JSON.parse(source.replace(/^\uFEFF/, ''))
     if (isUnifiedProject(document)) return ''
     const version = Number(document?.schemaVersion) || 1
-    const backup = join(dirname(path), `project.v${version}.json`)
+    const backup = join(dirname(path), `${projectStem(path)}.v${version}.json`)
     if (!existsSync(backup)) writeFileSync(backup, source, 'utf8')
     return backup
   } catch { return '' }
@@ -2514,14 +2608,13 @@ function writeProject(path, value, previousDocument = null) {
 
 // 作用：读取并规范化工程。统一格式经 unifiedToHistreamProject 取出 HiStream 部分（同时返回 unified 原文）；
 //       STREAM 工程（kind 为 stream-*-project）不能在此打开，抛出提示；不存在返回 { project:null }。
-function readProject(inputPath) {
-  const path = projectJsonPath(inputPath)
+function readProject(path) {
   if (!existsSync(path)) return { project: null, projectPath: '' }
   let document
   try {
     document = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
   } catch (error) {
-    throw new Error(`project.json 格式错误：${error.message}`)
+    throw new Error(`${basename(path)} 格式错误：${error.message}`)
   }
   if (!isUnifiedProject(document) && Number(document?.schemaVersion ?? 1) > PROJECT_SCHEMA_VERSION) {
     throw new Error(`工程版本 ${document.schemaVersion} 高于当前支持的 ${PROJECT_SCHEMA_VERSION}，请使用更新版本的 Stream Studio 打开`)
@@ -2552,7 +2645,7 @@ function ensureDefaultSceneAsset(project, baseDir) {
   return true
 }
 // 作用：打开工程时的一次性迁移。补默认场景、修复被误写成“…/C:…”的气象路径（回落内置气象）、
-//       把资源路径规范化为存储形式；仅当有实际变化时才回写 project.json，避免无谓改动文件。
+//       把资源路径规范化为存储形式；仅当有实际变化时回写所选工程。
 function migrateProject(inputPath, project) {
   if (!project) return project
   const originalPaths = JSON.stringify({
@@ -2575,7 +2668,7 @@ function migrateProject(inputPath, project) {
     spectra: (project.configuration?.spectra || []).map((item) => [item.fileName, item.physicalTexture?.fileName, item.classTexture?.fileName, item.opennessTexture?.fileName])
   })
   if (!sceneMigrated && !meteoPathRepaired && originalPaths === normalizedPaths) return project
-  return writeProject(projectJsonPath(inputPath), project)
+  return writeProject(inputPath, project)
 }
 
 // 作用：打开工程：解析路径 → 读取 → 迁移 → 记为当前工程（projectFile/projectDir）。
@@ -2593,7 +2686,7 @@ function openProject(value) {
     project: migrated || stored.project,
     projectPath: windowsPath(stored.projectPath),
     unified: Boolean(stored.unified),
-    usdChangedExternally: usdChangedExternally(dirname(resolvedFile))
+    usdChangedExternally: usdChangedExternally(dirname(resolvedFile), `${projectStem(resolvedFile)}.usd`)
   }
 }
 
@@ -2603,9 +2696,15 @@ export function setProjectFileChooser(chooser) {
   projectFileChooser = chooser
 }
 
-// 作用：弹出文件选择框选择 project.json 或 OpenUSD 文件，返回所选路径（取消返回空串）。
+// 作用：弹出文件选择框选择工程 JSON 或 OpenUSD 文件，返回所选路径（取消返回空串）。
 // 说明：非 Windows 平台通过 WSL 调用 Windows PowerShell；对话框在 -STA 线程运行（WinForms 要求）。
 function chooseProjectFile() {
+  if (pendingProjectChoice) return pendingProjectChoice
+  pendingProjectChoice = runProjectFileChoice().finally(() => { pendingProjectChoice = null })
+  return pendingProjectChoice
+}
+
+function runProjectFileChoice() {
   if (projectFileChooser) return projectFileChooser(projectFile)
   if (process.platform !== 'win32' && !existsSync('/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe')) throw new Error('找不到 Windows 文件选择器')
   return new Promise((resolveChoice, reject) => {
@@ -2614,15 +2713,16 @@ function chooseProjectFile() {
       "Add-Type -AssemblyName System.Windows.Forms",
       "$dialog = New-Object System.Windows.Forms.OpenFileDialog",
       "$dialog.Title = '打开 Stream Studio 工程'",
-      "$dialog.Filter = 'Stream Studio 工程或 OpenUSD (project.json;*.usd;*.usda;*.usdc;*.usdz)|project.json;*.usd;*.usda;*.usdc;*.usdz|Stream Studio 工程 (project.json)|project.json|OpenUSD (*.usd;*.usda;*.usdc;*.usdz)|*.usd;*.usda;*.usdc;*.usdz'",
+      "$dialog.Filter = 'Stream Studio 工程或 OpenUSD (*.json;*.usd;*.usda;*.usdc;*.usdz)|*.json;*.usd;*.usda;*.usdc;*.usdz|Stream Studio 工程 (*.json)|*.json|OpenUSD (*.usd;*.usda;*.usdc;*.usdz)|*.usd;*.usda;*.usdc;*.usdz'",
       "$dialog.FileName = 'project.json'",
       "$dialog.Multiselect = $false",
       "$dialog.CheckFileExists = $true",
       "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dialog.FileName }"
     ].join('; ')
     execFile('powershell.exe', ['-NoProfile', '-STA', '-Command', script], {
-      windowsHide: false, encoding: 'utf8', maxBuffer: 1024 * 1024
+      windowsHide: false, encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 120_000
     }, (error, stdout, stderr) => {
+      if (error?.killed) return reject(new Error('文件选择对话框超过 120 s 未操作，已取消'))
       if (error) return reject(new Error(stderr.trim() || error.message))
       resolveChoice(String(stdout || '').trim())
     })
@@ -2680,25 +2780,26 @@ function usdNeedsBackup(directory, name = 'project.usd') {
   return !recorded || fileSha256(path) !== recorded || sync.imported?.[name.toLowerCase()] === recorded
 }
 
-// 模块：工程 → USD 导出。每次保存都把工程镜像为同目录的 project.usd。
-// 输入：projectPath（project.json 路径）、project（已规范化的工程）。
+// 模块：工程 → USD 导出。每次保存都把工程镜像为同目录的同名 USD。
+// 输入：projectPath（工程 JSON 路径）、project（已规范化的工程）。
 // 输出：{ path, externalBackup?, prototypes, instances, skippedObjects, elapsedMs }。
 // 副作用：写 project.usd 和 usd/ 资源目录；覆盖前如检测到外部内容则复制为
 // project.external-<时间戳>.usd；最后把新文件哈希登记到 usd/sync.json。
-// Every save mirrors the project into project.usd so other tools always see the current scene.
 function exportProjectUsdFiles(projectPath, project) {
   const directory = dirname(projectPath)
-  const outputPath = join(directory, 'project.usd')
+  const stem = projectStem(projectPath)
+  const name = `${stem}.usd`
+  const outputPath = join(directory, name)
   const result = { path: windowsPath(outputPath) }
-  if (usdNeedsBackup(directory)) {
-    const backup = join(directory, `project.external-${new Date().toISOString().replace(/[:.]/g, '-')}.usd`)
+  if (usdNeedsBackup(directory, name)) {
+    const backup = join(directory, `${stem}.external-${new Date().toISOString().replace(/[:.]/g, '-')}.usd`)
     copyFileSync(outputPath, backup)
     result.externalBackup = windowsPath(backup)
   }
   const startedAt = Date.now()
   const stats = exportProjectUsd(project, {
     outputPath,
-    assetsDirectory: join(directory, 'usd'),
+    assetsDirectory: stem === 'project' ? join(directory, 'usd') : join(directory, 'usd', stem),
     resolveAssetPath: (value) => projectAssetPath(value, directory),
     heightAt: demHeightSampler(project.configuration, directory),
     sourceProjectFile: projectPath
@@ -2708,23 +2809,25 @@ function exportProjectUsdFiles(projectPath, project) {
 }
 
 // 模块：打开 USD 文件。输入 USD 路径与（新建工程时使用的）计算模式 mode。
-// 步骤 1：若同目录已有 project.json 且该 USD 的哈希与同步记录一致，说明 USD 就是本程序
-//         写出/导入的版本，直接打开工程，不重复导入。
-// 步骤 2：否则调用 histream-usd.exe 把网格导出为 OBJ 并生成 usd-import.json（runUsdReader）。
+// 步骤 1：查找已同步的工程。USD 哈希一致时直接打开该工程。
+// 步骤 2：否则调用引擎的 usd read 命令，把网格导出为 OBJ 并生成 usd-import.json（runUsdReader）。
 // 步骤 3：以已有工程（或清单中内嵌的工程、或默认工程）为底，按清单生成对象与位置文件，
 //         得到新工程；已有工程先备份为 project.before-usd-import-<时间戳>.json。
-// 步骤 4：写入 project.json 并把 USD 哈希登记为“已导入”，再按普通工程打开。
+// 步骤 4：写入对应工程，登记 USD 哈希，再打开工程。
 // 失败处理：写入工程之前出错会删除本次创建的 models/positions 导入目录；之后不删（已被引用）。
-// Opening a USD file opens (or creates) project.json beside it; a scene Stream Studio did not write is imported.
 async function openUsdProject(value, mode) {
   const source = resolve(normalizeHostPath(value).replace(/^"|"$/g, ''))
   if (!existsSync(source) || !statSync(source).isFile()) throw new Error(`找不到 USD 文件：${windowsPath(source)}`)
   const directory = dirname(source)
-  const projectPath = join(directory, 'project.json')
-  // 步骤 1：用文件哈希判断这个 USD 是否已与 project.json 同步。
+  const sync = readUsdSync(directory)
+  const usdKey = basename(source).toLowerCase()
+  const sibling = join(directory, `${projectStem(source)}.json`)
+  const ownExport = extname(source).toLowerCase() === '.usd' &&
+    Boolean(sync.files[usdKey]) && !sync.imported?.[usdKey] && existsSync(sibling)
+  const projectPath = ownExport ? sibling : join(directory, 'project.json')
   const digest = fileSha256(source)
   const hasProject = existsSync(projectPath)
-  if (hasProject && readUsdSync(directory).files[basename(source).toLowerCase()] === digest) {
+  if (hasProject && sync.files[usdKey] === digest) {
     return { ...openProject(projectPath), usdSource: windowsPath(source) }
   }
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
@@ -2756,12 +2859,12 @@ async function openUsdProject(value, mode) {
         return file
       }
     })
-    // 步骤 4：没有任何网格对象时视为失败，不改动工程；成功才备份并写入 project.json。
+    // 步骤 4：导入成功后才备份和写入工程。
     if (!stats.objects) throw new Error('USD 场景中没有可导入的网格对象')
-    if (hasProject) copyFileSync(projectPath, join(directory, `project.before-usd-import-${stamp}.json`))
+    if (hasProject) copyFileSync(projectPath, join(directory, `${projectStem(projectPath)}.before-usd-import-${stamp}.json`))
     writeProject(projectPath, imported)
     projectCommitted = true
-    recordUsdSync(directory, source, digest, true)
+    recordUsdSync(directory, source, digest, !ownExport)
     return { ...openProject(projectPath), usdSource: windowsPath(source), usdImport: { createdProject: !hasProject, ...stats } }
   } catch (error) {
     // Once project.json refers to these assets, later receipt/open failures must preserve them.
@@ -2774,22 +2877,21 @@ async function openUsdProject(value, mode) {
   }
 }
 
-// 作用：“打开工程”入口的分流：.usd 系列文件走 USD 导入流程，其余按 project.json 打开。
+// 作用：“打开工程”按文件类型分流，OpenUSD 文件通过导入流程。
 function openProjectOrUsd(value, mode) {
   if (isUsdPath(value)) return openUsdProject(value, mode)
-  // STREAM 影像模拟工程独立：三维“打开工程”只打开三维 project.json。
+  // STREAM 影像模拟工程通过遥感影像工作台打开。
   return openProject(value)
 }
 
-// 模块：调用 histream-usd.exe read 读取 USD。输出：usd-import.json 的路径（Promise）。
+// 模块：调用 stream-engine.exe usd read 读取 USD。输出：usd-import.json 的路径（Promise）。
 // 约定：工具在 stdout 里以 `HISTREAM_USD<TAB>` 开头的一行给出清单路径；超时 30 分钟。
-// histream-usd.exe ships next to histream.exe and writes OBJ files plus usd-import.json.
 function runUsdReader(usdPath, outputDirectory) {
-  const tool = join(dirname(executable()), 'histream-usd.exe')
-  if (!existsSync(tool)) return Promise.reject(new Error(`找不到 OpenUSD 读取工具：${windowsPath(tool)}`))
+  const engine = executable()
+  if (!existsSync(engine)) return Promise.reject(new Error(`找不到 OpenUSD 读取工具：${windowsPath(engine)}`))
   return new Promise((resolveManifest, reject) => {
-    execFile(tool, ['read', usdPath, outputDirectory], {
-      cwd: dirname(tool), windowsHide: true, encoding: 'utf8', timeout: 30 * 60 * 1000, maxBuffer: 16 * 1024 * 1024
+    execFile(engine, ['usd', 'read', usdPath, outputDirectory], {
+      cwd: dirname(engine), windowsHide: true, encoding: 'utf8', timeout: 30 * 60 * 1000, maxBuffer: 16 * 1024 * 1024
     }, (error, stdout, stderr) => {
       const prefix = 'HISTREAM_USD\t'
       const line = String(stdout || '').split(/\r?\n/).find((item) => item.startsWith(prefix))
@@ -2905,8 +3007,9 @@ function saveProjectAs(data) {
   return { path: jsonPath, projectDir: target, projectPath: jsonPath, project: saved, content }
 }
 
-// 示例工程目录：<资源根>/assets/examples，由 catalog.json 描述各示例及其 project 路径。
-const EXAMPLES_ROOT = join(RESOURCE_ROOT, 'assets', 'examples')
+// 示例工程目录：<资源根>/tests（2026-11-27 起内置示例并入 tests/），由 tests/catalog.json 描述各示例及其 project 路径
+// （如 tests/001-maize/crop_gpp_npp/project.json）；安装包按同样的相对布局只带这些示例目录，不带 tests/inputs。
+const EXAMPLES_ROOT = join(RESOURCE_ROOT, 'tests')
 
 // 返回示例条目对应的工程文件绝对路径；条目无 project 或文件缺失时返回空串（即不列出）。
 function exampleSourceFile(entry) {
@@ -2943,7 +3046,12 @@ function openExample(data) {
   if (relative(EXAMPLES_ROOT, sourceDirectory).startsWith('..')) throw new Error('示例路径无效')
   const directory = normalizeHostPath(data.directory || defaultExampleDirectory()).replace(/^"|"$/g, '')
   if (!isAbsolute(directory)) throw new Error('示例保存目录必须是绝对路径')
-  const folder = basename(sourceDirectory)
+  // 副本文件夹名：目录清单条目的可选 folder 字段（须是单个安全文件夹名），缺省取示例目录名。
+  // 2026-11-27 起 005–007 的目录带编号（005-modis-beijing-eb），folder 让用户看到的副本名仍是 modis_beijing_eb 等。
+  const requestedFolder = typeof entry.folder === 'string' ? entry.folder : ''
+  if (requestedFolder && (requestedFolder !== basename(requestedFolder) || /^\.+$/.test(requestedFolder) || /[<>:"/\\|?*\x00-\x1f]/.test(requestedFolder)))
+    throw new Error('示例副本文件夹名无效')
+  const folder = requestedFolder || basename(sourceDirectory)
   const target = join(resolve(directory), folder)
   // Opening the same example again overwrites that copy in place instead of piling up
   // <name>_2, <name>_3 folders. Only the files the example ships are replaced; anything else
@@ -3282,12 +3390,11 @@ function convertEnviToTiff(headerPath, mode) {
   if (Number(metadata['byte order'] ?? 0) !== 0) throw new Error('只支持小端字节序（byte order = 0）')
   if (String(metadata.interleave || 'bsq').trim().toLowerCase() !== 'bsq') throw new Error(`只支持 BSQ 交错方式，实际为 ${metadata.interleave}`)
   if (Number(metadata['header offset'] || 0) !== 0) throw new Error('只支持 header offset = 0')
-  // 步骤 2：一次性读入 .img 并逐个 float32 解码；注意这里整幅数据都在内存中。
-  const source = readFileSync(imagePath)
+  // 步骤 2：分块读入 .img 并逐个 float32 解码进结果数组（不再先把整个 .img 读成 Buffer，峰值内存≈数据本身而不是 2 倍）。
+  const imageBytes = statSync(imagePath).size
   const expected = width * height * bands * 4
-  if (source.length < expected) throw new Error(`.img 数据不完整：${source.length} 字节，应为 ${expected} 字节`)
-  const values = new Float32Array(width * height * bands)
-  for (let index = 0; index < values.length; index += 1) values[index] = source.readFloatLE(index * 4)
+  if (imageBytes < expected) throw new Error(`.img 数据不完整：${imageBytes} 字节，应为 ${expected} 字节`)
+  const values = readFloat32LEFile(imagePath, width * height * bands)
   const names = String(metadata['band names'] || '').replace(/[{}]/g, '').split(',').map((value) => value.trim()).filter(Boolean)
   const stem = basename(headerPath, extname(headerPath))
   const julianTime = Number(filenameToken(stem, 'T'))
@@ -3399,7 +3506,7 @@ function resultDirectories(directory, scope = resultDeletionScope()) {
 // 安全策略（保守）：
 //   1. 只接受清单中的相对路径，且必须在本运行目录内（realPathWithin）；
 //   2. 从清单中的源输入、运行时输入、气象文件，及运行目录里的工程快照
-//      （source-project.json、input/project.json、run-config.json、scene-config.json）
+//      （seproject.json、source-project.json 与旧版运行配置）
 //      收集全部输入文件，产物若与输入重合则不删；
 //   3. 找不到任何输入快照时，宁可整个运行都不删（inputs 置为 null）；
 //   4. 快照读取/解析失败直接抛错，不能因为来源不明而授权删除。
@@ -3418,6 +3525,8 @@ function resultProductsForDeletion(directory, scope) {
       }
       const sourceBase = manifest.sourceInput?.path ? dirname(resolve(normalizeHostPath(manifest.sourceInput.path))) : owner
       const snapshots = [
+        [join(owner, SEPROJECT_FILE), owner],
+        [join(owner, 'input', SEPROJECT_FILE), join(owner, 'input')],
         [join(owner, 'source-project.json'), sourceBase],
         [join(owner, 'input', 'project.json'), join(owner, 'input')],
         [join(owner, 'run-config.json'), owner],
@@ -3432,7 +3541,15 @@ function resultProductsForDeletion(directory, scope) {
           if (kind !== 'output' && String(value || '').trim()) inputs.push(resolve(base, normalizeHostPath(value)))
           return value
         }
-        if (isUnifiedProject(document)) {
+        if (document.format === SEPROJECT_FORMAT) {
+          inputs.push(path)
+          for (const section of Object.values(document.modes)) {
+            if (section.configuration) mapHistreamInputPaths(section.configuration, collect)
+            else if (section.surface || section.inputs) mapStreamScenePaths({ ...section, surface: section.surface || section.inputs }, collect)
+            else continue
+            inputSnapshotFound = true
+          }
+        } else if (isUnifiedProject(document)) {
           const unified = normalizeUnified(document)
           mapHistreamInputPaths(unifiedToHistreamProject(unified).configuration, collect)
           if (unified.engines?.stream) mapStreamScenePaths(unified.engines.stream, collect)
@@ -3576,7 +3693,10 @@ function listResults(value) {
       let process = {}
       if (extension === '.json') {
         process = processResultMetadata(path) || {}
-        if (process.kind) kind = 'process'
+        // 审计结果仅列出仍可读取的过程记录，避免引用已清理的几何或数据文件。
+        if (process.kind && (runMetadata.status !== 'audit_mismatch' ||
+          processResultDependencies(path, process).every(dependency =>
+            pathWithin(directory, dependency) && statSync(dependency, { throwIfNoEntry: false })?.isFile()))) kind = 'process'
       }
       const observation = kind === 'tiff' ? tiffObservation(entry.name) : {}
       const resultType = kind === 'tiff' && /^fluid_wind_/i.test(entry.name) ? 'wind' : ''
@@ -4649,6 +4769,27 @@ async function api(request, response, url) {
     }
   }
   // 打开工程：按路径打开 project.json 或 USD；pick 先让用户在系统对话框中选文件（取消返回 cancelled）。
+  // 固定/取消固定一次运行：pinned 的运行永远不会被自动清理（见 server/run-retention.mjs）。
+  // 请求体：{ workspace, projectPath, outputRoot?, outputDir, pinned }；运行目录必须是所选工程输出目录的直接子运行。
+  if (request.method === 'POST' && url.pathname === '/api/project/runs/pin') {
+    try {
+      const data = await body(request)
+      const scope = projectHistoryScope(data, { normalizeHostPath,
+        readScene: path => readProject(resolveProjectFile(path)).project, readPixel: streamService.openProjectFile })
+      const parent = scope.workspace === 'scene' ? join(scope.root, 'runs') : scope.root
+      const directory = resolve(normalizeHostPath(String(data.outputDir || '')))
+      if (!isAbsolute(directory) || relative(parent, dirname(directory)) !== '') throw new Error('运行目录不属于所选工程')
+      const pinned = await setRunPinned(directory, data.pinned === true)
+      return json(response, 200, { outputDir: windowsPath(directory), pinned })
+    } catch (error) { return json(response, 400, { error: error.message }) }
+  }
+  if (request.method === 'POST' && ['/api/project/runs', '/api/project/run-products'].includes(url.pathname)) {
+    try {
+      const data = await body(request)
+      const products = url.pathname === '/api/project/run-products'
+      return json(response, 200, toJsonBytes(await heavyTasks.run('project-run-history', { data, products })))
+    } catch (error) { return json(response, 400, { error: error.message }) }
+  }
   if (request.method === 'POST' && url.pathname === '/api/project/open') {
     try {
       const data = await body(request)
@@ -4819,7 +4960,7 @@ async function api(request, response, url) {
       return json(response, 201, { path: windowsPath(path), name, relativePath: join('spectral', name).replaceAll('\\', '/') })
     } catch (error) { return json(response, 400, { error: error.message }) }
   }
-  // 只读取图像（PNG/JPG，<= 32MB）供编辑器纹理面板预览；路径必须在当前工程或内置 assets 目录内，且拒绝跨站请求。
+  // 只读取图像（PNG/JPG，<= 32MB）供编辑器纹理面板预览；路径必须在当前工程、内置 assets 或共享输入库 tests/inputs 内，且拒绝跨站请求。
   if (request.method === 'GET' && url.pathname === '/api/project/image') {
     try {
       // Read-only image access for the editor (texture palettes and previews).
@@ -4829,8 +4970,7 @@ async function api(request, response, url) {
       const types = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg' }
       if (!types[extension]) throw new Error('只能读取 PNG 或 JPG 图像')
       const path = projectAssetPath(stored, projectDir || PROJECT_ROOT)
-      const allowed = (projectDir && realPathWithin(projectDir, path)) || realPathWithin(join(RESOURCE_ROOT, 'assets'), path)
-      if (!allowed) throw new Error('图像必须位于当前工程或 Stream Studio assets 目录')
+      if (!previewReadAllowed(path)) throw new Error('图像必须位于当前工程、Stream Studio assets 目录或共享输入库（tests/inputs）')
       if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`找不到图像：${stored}`)
       if (statSync(path).size > 32 * 1024 * 1024) throw new Error('图像超过 32MB')
       response.writeHead(200, { 'Content-Type': types[extension], 'Cache-Control': 'no-cache' })
@@ -4885,14 +5025,13 @@ async function api(request, response, url) {
       return json(response, 400, { error: error.message })
     }
   }
-  // 读取场景资源（OBJ 等，<= 80MB）：路径限制在当前工程或内置 assets 内；读文件与 JSON 序列化在后台线程完成。
+  // 读取场景资源（OBJ 等，<= 80MB）：路径限制在当前工程、内置 assets 或共享输入库 tests/inputs 内；读文件与 JSON 序列化在后台线程完成。
   if (request.method === 'POST' && url.pathname === '/api/project/read') {
     try {
       const data = await body(request)
       const path = projectAssetPath(data.path, projectDir)
       if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`找不到场景资源：${path}`)
-      if (!((projectDir && realPathWithin(projectDir, path)) || realPathWithin(join(RESOURCE_ROOT, 'assets'), path)))
-        throw new Error('只能读取当前工程或 Stream Studio assets 目录中的资源')
+      if (!previewReadAllowed(path)) throw new Error('只能读取当前工程、Stream Studio assets 目录或共享输入库（tests/inputs）中的资源')
       if (statSync(path).size > 80 * 1024 * 1024) throw new Error('预览资源超过 80MB，请使用简化模型')
       // 读文件与 JSON 序列化（OBJ 可达 80 MB）在后台线程执行。
       return json(response, 200, toJsonBytes(await heavyTasks.run('project-read', { path })))
@@ -4960,6 +5099,8 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/run') {
     let runtimeScene = null
     let run = null
+    // 三维引擎的纯 ASCII 路径别名（server/ascii-path.mjs）：spawn 前创建，引擎结束后释放。
+    let asciiRun = null
     let ownsPreparation = false
     try {
       const data = await body(request)
@@ -4990,16 +5131,33 @@ async function api(request, response, url) {
       // 步骤 2：引擎路径只允许白名单内的 histream 可执行文件。
       const engine = allowedEngine(data.executable)
       if (!existsSync(engine)) throw new Error(`找不到 HiStream：${windowsPath(engine)}`)
+      const mode = data.mode.slice(1).toLowerCase()
+      const facetMode = data.mode === 'eFacetRT' || data.mode === 'eFacetEB'
+      const referencedMaterials = new Set([
+        project.configuration.scene?.background?.materialName,
+        ...(project.configuration.objects?.items || []).flatMap(object =>
+          [object.materialName, ...(object.meshes || []).map(mesh => mesh.materialName)])
+      ])
+      // 光伏过程文件依赖面元几何，即使可选过程输出关闭也需要保留。
+      const keepThreeDimensionalResults = processOutputEnabled(stringifyProject(project), data.mode)
+        || (data.mode === 'eFacetEB' && project.configuration.materials.some(material =>
+          material.energyModel === 'photovoltaic' && referencedMaterials.has(material.name)))
+      const transientResult = facetMode && !keepThreeDimensionalResults ? `.histream-transient-${data.mode}.json` : ''
       // 步骤 3：为本次运行创建独立运行目录并写 run-manifest（输入文件身份/哈希等细节见 createIsolatedRun）；
       // 随后把运行用工程副本的 outDir 与气象路径改写为该运行目录内的路径，使每次运行的输出互不覆盖。
       run = await createIsolatedRun(input, project, data.mode, engine)
       assertPreparationActive()
+      // 清理超出保留策略的旧运行（默认保留最新 30 次、总量 ≤ 50 GB，见 server/run-retention.mjs）。
+      // 在后台进行、失败只记日志；本次运行受保护，不会被清理。
+      void pruneRunsInBackground({ runsDirectory: dirname(run.outputDir), protect: [run.runId, basename(run.outputDir)],
+        notify: (text) => emit({ type: 'stdout', text }) })
       const runProject = structuredClone(project)
+      runProject.mode = data.mode
       runProject.configuration.outDir = run.outputDir
       if (run.manifest.meteorology) runProject.configuration.meteo.path = run.meteoPath
       // 读 OBJ、实例筛选与预裁切、DEM 高程在后台线程执行（暂存目录由线程写出，cleanup 在本线程删除）。
       // 步骤 4：生成运行时场景；暂存目录名必须以 .histream-runtime- 开头且不在目标目录内，防止误复制。
-      runtimeScene = await prepareRuntimeSceneInWorker(input, runProject, projectDir)
+      runtimeScene = await prepareRuntimeSceneInWorker(input, runProject, projectDir, mode, transientResult)
       assertPreparationActive()
       // Preserve generated placements and clipped OBJ files with the input;
       // cleanup removes only the temporary staging directory.
@@ -5011,13 +5169,33 @@ async function api(request, response, url) {
       // 裁切后的 OBJ 与纹理可能很大：异步复制，避免长时间阻塞事件循环（SSE 进度、其他请求）。
       await cpAsync(stagingDirectory, inputDirectory, { recursive: true })
       assertPreparationActive()
-      const runInput = join(inputDirectory, 'project.json')
+      // 冻结的外部资源（OBJ/位置/光谱/纹理/DEM/大气 LUT）已在运行时场景里复制到 input/assets/。
+      // 这里记录它们的哈希与文件身份：出图前用身份复核，事后可用哈希追溯本轮到底读了哪一版输入。
+      const frozenAssets = []
+      for (const asset of runtimeScene.frozenAssets || []) {
+        // 共享库资源不复制，按原路径记录身份；工程内/用户外部文件才读 input/assets/ 下的副本。
+        const sourcePath = asset.shared ? normalizeHostPath(asset.original) : join(inputDirectory, String(asset.path))
+        const identity = await fileIdentityAsync(sourcePath)
+        if (!identity) throw new Error(`运行时资源不可读：${windowsPath(sourcePath)}`)
+        frozenAssets.push({
+          ...(asset.shared ? { shared: true } : { path: String(asset.path) }),
+          original: windowsPath(asset.original), bytes: identity.bytes, sha256: identity.sha256,
+          stamp: fileStamp(sourcePath)?.key || ''
+        })
+      }
+      if (frozenAssets.length) {
+        const shared = frozenAssets.filter((asset) => asset.shared).length
+        writeRunManifest(run, { frozenAssets })
+        emit({ type: 'stdout', text: `已登记 ${frozenAssets.length} 个运行输入（${shared} 个共享库原地引用，${frozenAssets.length - shared} 个复制到运行目录）` })
+      }
+      assertPreparationActive()
+      const runInput = join(inputDirectory, SEPROJECT_FILE)
       if (run.manifest.meteorology) {
         const frozenMeteo = join(inputDirectory, 'meteo.txt')
         await copyFileAsync(run.meteoPath, frozenMeteo)
         const frozenProject = JSON.parse(readFileSync(runInput, 'utf8'))
-        frozenProject.configuration.meteo.path = frozenMeteo
-        writeFileSync(runInput, stringifyProject(frozenProject), 'utf8')
+        frozenProject.modes[mode].configuration.meteo.path = 'meteo.txt'
+        writeFileSync(runInput, stringifyEngineProject(frozenProject.mode, frozenProject.modes), 'utf8')
         run.manifest.meteorology.snapshot = await fileIdentityAsync(frozenMeteo)
         if (run.manifest.meteorology.snapshot?.sha256 !== run.manifest.meteorology.sha256) {
           throw new Error(`气象文件在准备运行期间被修改，本轮已取消：${windowsPath(run.meteoPath)}`)
@@ -5030,7 +5208,6 @@ async function api(request, response, url) {
         text: `实例边界筛选：原始 ${runtimeScene.total.toLocaleString('zh-CN')} 个，保留 ${runtimeScene.kept.toLocaleString('zh-CN')} 个，完整包围盒在域外跳过 ${runtimeScene.excluded.toLocaleString('zh-CN')} 个；跨界对象仅计算域内部分${runtimeScene.clippedObjects ? `；预裁切 ${runtimeScene.clippedObjects} 个单实例 OBJ，三角面 ${runtimeScene.sourceTriangles.toLocaleString('zh-CN')} → ${runtimeScene.retainedTriangles.toLocaleString('zh-CN')}` : ''}${runtimeScene.invalid ? `，忽略无效记录 ${runtimeScene.invalid.toLocaleString('zh-CN')} 条` : ''}${runtimeScene.grounded ? `；${runtimeScene.grounded} 个车辆实例已落地` : ''}`
       })
       // 步骤 5：向前端输出准备阶段摘要；面元模式（FacetRT/FacetEB）另做三角面规模预检。
-      const facetMode = data.mode === 'eFacetRT' || data.mode === 'eFacetEB'
       for (const line of runtimeScene.textureSummary || []) emit({ type: 'stdout', text: `表面分类/开孔率纹理：${line}` })
       if (facetMode) {
         // 统计三角面数与面元/像元比需要整读 OBJ，在后台线程执行。
@@ -5038,32 +5215,15 @@ async function api(request, response, url) {
         emit({ type: 'stdout', text: `面元规模预检：约 ${estimate.total.toLocaleString('zh-CN')} 个三角面` })
         if (pixelNote) emit({ type: 'stdout', text: pixelNote })
       }
-      const projectSource = stringifyProject(project)
-      const referencedMaterials = new Set([
-        project.configuration.scene?.background?.materialName,
-        ...(project.configuration.objects?.items || []).flatMap(object =>
-          [object.materialName, ...(object.meshes || []).map(mesh => mesh.materialName)])
-      ])
-      // 是否保留三维结果 JSON（facetrt.json/faceteb.json）：用户启用了过程输出，或 FacetEB 中含被引用的
-      // 光伏材质时保留；否则面元结果写到 .histream-transient-<mode>.json，出图后删除。
-      // PV process files are unconditional and also need persistent geometry,
-      // even when the optional radiation/energy process switches are off.
-      const keepThreeDimensionalResults = processOutputEnabled(projectSource, data.mode)
-        || (data.mode === 'eFacetEB' && project.configuration.materials.some(material =>
-          material.energyModel === 'photovoltaic' && referencedMaterials.has(material.name)))
-      // 引擎命令行：面元模式 = [mode, 工程, 结果 JSON]，其余模式 = [mode, 工程]；
-      // 路径经 histreamRuntimePath 转成引擎能识别的形式。
-      let args, radiosityJsonPath = ''
-      if (facetMode) {
-        const outputDirectory = run.outputDir
-        mkdirSync(outputDirectory, { recursive: true })
-        const resultName = data.mode === "eFacetRT" ? "facetrt.json" : "faceteb.json"
-        radiosityJsonPath = join(outputDirectory, keepThreeDimensionalResults ? resultName : ".histream-transient-" + data.mode + ".json")
-        args = [data.mode, histreamRuntimePath(runInput, engine),
-          histreamRuntimePath(radiosityJsonPath, engine)]
-      } else {
-        args = [data.mode, histreamRuntimePath(runInput, engine)]
-      }
+      const args = [histreamRuntimePath(runInput, engine)]
+      const radiosityJsonPath = facetMode ? join(run.outputDir, transientResult || `${mode}.json`) : ''
+      const control = runProject.configuration.control
+      // Match the engine's environment override and exact native CPU opt-in.
+      const backendChoice = facetMode
+        ? (process.env.HISTREAM_FACET_BACKEND || control.facetBackend).trim()
+        : process.env.HISTREAM_COMPUTE_BACKEND || control.computeBackend
+      const computeBackend = !facetMode && backendChoice === 'native-cpu' ? 'native-cpu'
+        : ['cpu', 'auto'].includes(backendChoice.toLowerCase()) ? backendChoice.toLowerCase() : 'gpu'
       const startedAt = Date.now()
       // Last cancellation point before the engine process exists.  /api/stop
       // during preparation only flips runPreparationCanceled; no child PID is
@@ -5073,13 +5233,26 @@ async function api(request, response, url) {
       // 其他模式不需要 stdin。running.histreamRun 保存运行标识，供 /api/events 状态与停止/重置使用。
       const workingDirectory = facetMode ? dirname(engine) : projectDir
       const streamFacetSteps = data.mode === 'eFacetEB'
-      child = spawn(engine, args, { cwd: workingDirectory, windowsHide: true,
+      // 三维引擎在 Windows 上按本地代码页读路径：工程/输出/引擎目录含非 ASCII 字符时，给引擎一个纯 ASCII 的 junction 别名
+      // （server/ascii-path.mjs；STREAM_STUDIO_ASCII_ALIAS=0 关闭）。路径全是 ASCII 时 asciiRun.engine/args/cwd 就是原值，
+      // 什么都不会创建或改写；创建失败则沿用原路径并在运行日志给一条警告。服务端自己始终使用真实路径。
+      asciiRun = prepareAsciiRun({ mode: data.mode, engine, args, cwd: workingDirectory, runDir: run.outputDir, runInput,
+        sharedRoots: SHARED_ASSET_ROOTS, identify: fileIdentity, warn: (text) => emit({ type: 'stdout', text }) })
+      child = spawn(asciiRun.engine, asciiRun.args, { cwd: asciiRun.cwd, windowsHide: true,
         env: { ...process.env, HISTREAM_FACET_STEP_SYNC: streamFacetSteps ? '1' : '0' },
         stdio: [streamFacetSteps ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
       childExecutable = engine
       const running = child
       running.histreamRun = { runId: run.runId, outputDir: windowsPath(run.outputDir), startedAt, mode: data.mode }
-      writeRunManifest(run, { status: 'running', pid: running.pid, command: [engine, ...args] })
+      // 引擎结束（close）后恢复冻结工程里的真实路径并释放别名；该监听器先于下面的收尾逻辑注册，
+      // 所以结果后处理看到的始终是真实路径与恢复后的工程哈希。
+      asciiRun.attach(running, { onRestore: ({ runtimeInput, record }) => {
+        writeRunManifest(run, { ...(runtimeInput ? { runtimeInput } : {}), ...(record ? { asciiAlias: record } : {}) })
+      } })
+      // manifest 里的 command 与路径始终是真实路径；asciiAlias 记录别名与真实路径的对应，供排查。
+      // 运行期间冻结工程里是别名路径，runtimeInput 暂记其哈希（verifyFrozenRunInputs 按磁盘文件复核），结束后恢复。
+      writeRunManifest(run, { status: 'running', pid: running.pid, command: [engine, ...args], computeBackend,
+        ...(asciiRun.runtimeInput ? { runtimeInput: asciiRun.runtimeInput } : {}), ...(asciiRun.record ? { asciiAlias: asciiRun.record } : {}) })
       // 超时计时器：runTimeRemaining 记录剩余毫秒；pauseRunTimer/resumeRunTimer 在“节点出图”期间暂停计时，
       // 使超时只统计引擎自身执行时间。到点用 taskkill /T /F 终止整棵进程树。
       // 单次运行硬超时：到点终止整棵进程树，并按超时结束（结果不完整）。
@@ -5087,11 +5260,8 @@ async function api(request, response, url) {
       // 这段结果后处理时间暂停计时（与用户手册“结果后处理不计入”一致）。
       const runTimeoutMs = projectRunTimeoutMs(project)
       let runTimer = null, runTimerStartedAt = 0, runTimeRemaining = runTimeoutMs
-      const onRunTimeout = () => {
-        runTimer = null
-        if (running.histreamTimedOut) return
-        running.histreamTimedOut = true
-        emit({ type: 'error', text: `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` })
+      const killRunningEngine = () => {
+        if (running.histreamFinished || running.exitCode !== null || running.signalCode !== null) return
         const forceKill = () => { try { if (!running.histreamFinished) running.kill('SIGKILL') } catch {} }
         try {
           if (process.platform === 'win32') {
@@ -5102,6 +5272,13 @@ async function api(request, response, url) {
               .on('close', (code) => { if (code !== 0) forceKill() })
           } else forceKill()
         } catch { forceKill() }
+      }
+      const onRunTimeout = () => {
+        runTimer = null
+        if (running.histreamTimedOut) return
+        running.histreamTimedOut = true
+        emit({ type: 'error', text: `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` })
+        killRunningEngine()
       }
       const resumeRunTimer = () => {
         if (runTimer || running.histreamTimedOut || running.histreamFinished) return
@@ -5121,8 +5298,13 @@ async function api(request, response, url) {
       running.stderr.setEncoding('utf8')
       // engine:true marks raw engine stdout; the client re-assembles lines
       // split across chunks before parsing PROGRESS / diagnostics records.
-      running.stdout.on('data', (chunk) => emit({ type: 'stdout', text: chunk.toString(), engine: true }))
-      running.stderr.on('data', (chunk) => emit({ type: 'stderr', text: chunk.toString() }))
+      // 引擎打印的路径（RESULT、diagnostics=、报错信息）可能是别名路径：入日志前先映射回真实路径
+      // （没有别名时映射器是恒等的，输出与原来逐块一致；有别名时按行缓冲，避免路径被拆在两个数据块里）。
+      const mapEngineStdout = asciiRun.mapper(), mapEngineStderr = asciiRun.mapper()
+      running.stdout.on('data', (chunk) => { const text = mapEngineStdout.push(chunk.toString()); if (text) emit({ type: 'stdout', text, engine: true }) })
+      running.stderr.on('data', (chunk) => { const text = mapEngineStderr.push(chunk.toString()); if (text) emit({ type: 'stderr', text }) })
+      running.stdout.once('end', () => { const text = mapEngineStdout.flush(); if (text) emit({ type: 'stdout', text, engine: true }) })
+      running.stderr.once('end', () => { const text = mapEngineStderr.flush(); if (text) emit({ type: 'stderr', text }) })
       // FacetEB 逐节点出图状态：已出图节点数、第一个出图错误、是否有节点正在处理（不允许并发）。
       let streamedSteps = 0, stepOutputError = null, stepPending = false
       const nodeDiagnostics = new Map()
@@ -5136,7 +5318,8 @@ async function api(request, response, url) {
         // readline handles split/coalesced stdout chunks and CRLF safely.
         const lines = createInterface({ input: running.stdout, crlfDelay: Infinity })
         running.stdin.on('error', () => { /* Engine may be stopped during output. */ })
-        lines.on('line', async (line) => {
+        lines.on('line', async (engineLine) => {
+          const line = asciiRun.mapText(engineLine) // 解析协议行之前先把别名路径映射回真实路径
           if (line.startsWith('FACET_CONVERGENCE\t')) {
             const [, node, converged, iterations, temperatureDelta, energyResidual, energyResidualTemperatureEquivalent] = line.split('\t')
             nodeDiagnostics.set(Number(node), { node: Number(node), converged: converged === '1', iterations: Number(iterations),
@@ -5157,7 +5340,8 @@ async function api(request, response, url) {
             emit({ type: 'stdout', text: `节点 ${step.node + 1} 已计算，正在逐方向保存图像：${step.token}` })
             verifyFrozenRunInputs(run.manifest, runInput)
             const exportStartedAt = Date.now()
-            const result = await exportFacetStep(running, radiosityJsonPath, runInput, step)
+            const result = await watchPostprocess(running, exportFacetStep(running, radiosityJsonPath, runInput, step),
+              'facet-step', `节点 ${step.node + 1} 出图`, step.node)
             if (running.histreamReset || running.histreamStopped || running.exitCode !== null) return
             streamedSteps += 1
             stepPending = false
@@ -5168,11 +5352,14 @@ async function api(request, response, url) {
             resumeRunTimer()
             running.stdin.write(`FACET_ACK\t${step.node}\n`)
           } catch (error) {
-            if (running.histreamReset || running.histreamStopped) return
+            if (running.histreamReset || running.histreamStopped || running.histreamFinished) return
             stepOutputError = error
             emit({ type: 'error', text: `节点影像生成失败（已保留节点文件）：${error.message}` })
-            // The engine aborts on FACET_ERROR; keep the timeout armed for its shutdown.
-            resumeRunTimer()
+            if (error.code === 'POSTPROCESS_TIMEOUT') {
+              // Give the engine a short window to shut down through the handshake.
+              runTimer = setTimeout(killRunningEngine, 5000)
+              runTimer.unref()
+            } else resumeRunTimer()
             running.stdin.end('FACET_ERROR\n')
           }
         })
@@ -5187,7 +5374,7 @@ async function api(request, response, url) {
       // 步骤 1：被“重置”终止则只写 stopped 并清理。
       // 步骤 2：面元模式且无逐节点出图时，在一次性后台线程把面元 JSON 转成 TIFF；
       // 步骤 3：其他模式把 ENVI 结果转成 TIFF（逐文件报告失败，全部失败才算失败）；
-      // 步骤 4：汇总节点完成情况，决定最终状态 completed / non_converged / stopped / timeout / failed，
+      // 步骤 4：汇总节点完成情况和审计记录，确定最终状态，
       //         写入清单并发 closed 事件，最后清理运行时场景。
       const completeHistreamRun = async (code, signal) => {
         running.histreamFinished = true
@@ -5200,22 +5387,39 @@ async function api(request, response, url) {
           if (!child) childExecutable = ''
         }
         if (running.histreamReset) return finishReset()
-        let finalCode = stepOutputError ? 1 : code
-        if (running.histreamTimedOut && (finalCode === null || finalCode === undefined)) finalCode = 1
-        // 退出码语义见 HISTREAM_EXIT 与 histreamResultCodes；有结果的退出码才做后处理。
-        // Codes that still carry results: 0, plus 2 for FacetEB only (non-converged).
-        const resultCodes = histreamResultCodes(data.mode)
+        const nativeCpu = computeBackend === 'native-cpu'
+        const nativeVoxelEb = nativeCpu && data.mode === 'eVoxelEB'
+        const voxelNodes = data.mode === 'eVoxelEB' ? voxelEbNodeDiagnostics(run.outputDir, run.manifest.requested.nodes) : null
+        let nativeRun = null
+        if (data.mode === 'eFacetEB') {
+          try { nativeRun = JSON.parse(readFileSync(join(run.outputDir, 'faceteb_run.json'), 'utf8')) } catch {}
+        }
+        const energyVerification = nativeRun?.energyVerification
+        const auditMismatch = code === HISTREAM_EXIT.resources && energyVerification?.status === 'MISMATCH'
+        const nonConverged = code === HISTREAM_EXIT.nonConverged && (data.mode === 'eFacetEB' || nativeVoxelEb ||
+          voxelNodes?.completed.some(node => node.convergenceStatus === 'warning'))
+        const convergenceAborted = code === HISTREAM_EXIT.convergenceAborted && isEnergyBalanceMode(data.mode)
         if (code === HISTREAM_EXIT.usage && !stepOutputError) {
           stepOutputError = new Error(`引擎参数用法错误（退出码 ${HISTREAM_EXIT.usage}）：请检查引擎版本是否支持模式 ${data.mode}`)
           emit({ type: 'error', text: stepOutputError.message })
         }
+        let finalCode = stepOutputError ? HISTREAM_EXIT.failed : code
+        if (running.histreamTimedOut && finalCode == null) finalCode = HISTREAM_EXIT.failed
+        const postprocess = !stepOutputError && !running.histreamStopped && !running.histreamTimedOut &&
+          (code === HISTREAM_EXIT.ok || nonConverged || auditMismatch || convergenceAborted)
+        // 引擎中途失败（崩溃、设备丢失等；不含用户停止、超时与参数用法错误）：状态仍是 failed，
+        // 但此前已经写出的节点结果要保留并转成 TIFF，而不是整次运行什么都看不到（健壮优先）。
+        const engineFailed = !postprocess && !stepOutputError && !running.histreamStopped && !running.histreamTimedOut &&
+          code != null && code !== HISTREAM_EXIT.usage
         // 面元结果诊断必须在 JSON 被清理（非保留三维结果时）之前读取。
         let runWarnings = []
-        if (resultCodes.includes(code) && radiosityJsonPath) {
+        if (postprocess && radiosityJsonPath) {
           try { runWarnings = facetResultWarnings(run.outputDir, radiosityJsonPath) } catch {}
           for (const warning of runWarnings) emit({ type: 'stdout', text: `提示：${warning}` })
         }
-        if (resultCodes.includes(code) && radiosityJsonPath && !streamedSteps && !stepOutputError) {
+        const facetMayHaveResults = convergenceAborted ? Boolean(nativeRun?.completed?.length) && existsSync(radiosityJsonPath)
+          : !auditMismatch || existsSync(radiosityJsonPath)
+        if (postprocess && radiosityJsonPath && !streamedSteps && facetMayHaveResults) {
           try {
             verifyFrozenRunInputs(run.manifest, runInput)
             // 读面元 JSON 与出图在一次性后台线程中执行，期间其他请求照常响应；“停止”会终止该线程。
@@ -5231,45 +5435,77 @@ async function api(request, response, url) {
             stepOutputError = running.histreamStopped ? new Error('结果影像生成已被停止') : error
             if (!running.histreamReset) emit({ type: 'error', text: running.histreamStopped ? stepOutputError.message : `结果影像生成失败：${stepOutputError.message}` })
           } finally {
-            if (!keepThreeDimensionalResults && existsSync(radiosityJsonPath)) removeFacetResult(radiosityJsonPath)
+            if (!running.histreamPostprocessTimeout && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
+              removeFacetResult(radiosityJsonPath)
+            }
           }
           if (running.histreamReset) return finishReset()
         }
-        if (streamedSteps && resultCodes.includes(code) && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) removeFacetResult(radiosityJsonPath)
-        // 步骤 3：非面元模式（体元/射线追踪）的结果为 ENVI，需要转换为 TIFF。
+        if (streamedSteps && postprocess && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) removeFacetResult(radiosityJsonPath)
+        // 步骤 3：转换 ENVI 结果。原生 CPU 后端直接写出 TIFF。
         let conversionWarnings = []
-        if (resultCodes.includes(finalCode) && !radiosityJsonPath) {
+        if ((postprocess || engineFailed) && !radiosityJsonPath && !nativeCpu) {
           try {
             // ENVI→TIFF failures are reported per file instead of being dropped
             // silently; the run keeps its status unless no image converted at all.
             // 转换在一次性后台线程中执行。
+            if (engineFailed) emit({ type: 'stdout', text: '引擎中途失败，正在整理已写出的结果…' })
             const conversion = await runPostprocessTask(running, 'envi-convert', { directory: run.outputDir, mode: data.mode })
             conversionWarnings = conversion.failures.map(({ file, reason }) => `${file}：${reason}`)
             for (const warning of conversionWarnings) emit({ type: 'error', text: `ENVI 结果转换 TIFF 失败（原始文件已保留）：${warning}` })
-            if (conversion.failures.length && !conversion.converted.length) {
+            // 引擎已经失败时，转换全部失败只作警告，不能用它盖掉引擎自己的失败原因。
+            if (conversion.failures.length && !conversion.converted.length && !engineFailed) {
               throw new Error(`全部 ${conversion.failures.length} 个 ENVI 结果均未能转换为 TIFF`)
             }
           }
-          catch (error) { finalCode = 1; stepOutputError = running.histreamStopped ? new Error('ENVI 结果转换已被停止') : error }
+          catch (error) {
+            if (engineFailed) emit({ type: 'error', text: `整理已写出的结果时出错：${error.message}` })
+            else { finalCode = 1; stepOutputError = running.histreamStopped ? new Error('ENVI 结果转换已被停止') : error }
+          }
           if (running.histreamReset) return finishReset()
         }
-        // 步骤 4：引擎自己写的 faceteb_run.json（已完成节点）优先；
-        // 没有时，非逐节点握手且退出码为 0 的运行，把请求的节点全部视为由退出码确认完成。
-        let nativeRun = {}
-        try { nativeRun = JSON.parse(readFileSync(join(run.outputDir, 'faceteb_run.json'), 'utf8')) } catch {}
-        if (nativeRun.completed && resultCodes.includes(finalCode)) run.manifest.completed.nodes = nativeRun.completed
-        if (nativeRun.completed) run.manifest.computedNodes = nativeRun.completed
-        if (!nativeRun.completed && finalCode === 0 && !streamFacetSteps) run.manifest.completed.nodes = run.manifest.requested.nodes.map(node => ({ node, completionSource: 'engine-exit' }))
-        run.manifest.completed.nodeCount = run.manifest.completed.nodes.length || (finalCode === 0 && !isEnergyBalanceMode(data.mode) ? 1 : 0)
-        // 状态优先级：超时 > 用户停止 > FacetEB 未收敛（退出码 2，结果仍有效）> 成功 > 失败。
-        const nonConverged = data.mode === 'eFacetEB' && finalCode === HISTREAM_EXIT.facetNonConverged
-        const status = running.histreamTimedOut ? 'timeout' : running.histreamStopped ? 'stopped' : nonConverged ? 'non_converged' : finalCode === 0 ? 'completed' : 'failed'
+        const facetNodes = Array.isArray(nativeRun?.completed) ? nativeRun.completed : null
+        if (facetNodes) run.manifest.computedNodes = facetNodes
+        if (nativeVoxelEb || voxelNodes?.completed.length || voxelNodes?.failed.length) run.manifest.completed.nodes = voxelNodes.completed
+        else if (facetNodes && (postprocess || engineFailed) && !stepOutputError) run.manifest.completed.nodes = facetNodes
+        else if (!facetNodes && finalCode === HISTREAM_EXIT.ok && postprocess && !streamFacetSteps) {
+          run.manifest.completed.nodes = run.manifest.requested.nodes.map(node => ({ node, completionSource: 'engine-exit' }))
+        }
+        const completedNodeCount = run.manifest.completed.nodes.length || (finalCode === HISTREAM_EXIT.ok && !isEnergyBalanceMode(data.mode) ? 1 : 0)
+        run.manifest.completed.nodeCount = completedNodeCount
+        const status = running.histreamTimedOut ? 'timeout' : running.histreamStopped ? 'stopped'
+          : stepOutputError ? 'failed' : convergenceAborted ? 'convergence_aborted' : auditMismatch ? 'audit_mismatch' : nonConverged ? 'non_converged'
+          : finalCode === HISTREAM_EXIT.ok ? 'completed' : 'failed'
+        const products = runProductPaths(run.outputDir)
+        const hasImages = products.some(path => /\.tiff?$/i.test(path))
+        const hasGeometry = Boolean(radiosityJsonPath && keepThreeDimensionalResults && isRadiosityResultFile(radiosityJsonPath))
+        const hasResults = hasImages || hasGeometry
+        const convergenceStatus = isEnergyBalanceMode(data.mode)
+          ? convergenceAborted ? 'aborted' : nonConverged ? 'warning' : finalCode === HISTREAM_EXIT.ok ? 'passed' : undefined
+          : undefined
+        const convergenceStoppedNode = convergenceAborted ? nativeRun?.stopped || voxelNodes?.failed[0] : undefined
+        // 超过 maxUnconvergedFraction 的节点：引擎（2026-12-01 起）只标注、不中止；这里汇总成节点序号列表，界面据此提示“结果可疑”。
+        const exceededNodes = (run.manifest.completed.nodes || [])
+          .filter(node => node?.exceedsMaxUnconvergedFraction === true && Number.isInteger(node.node)).map(node => node.node)
+        const diagnostics = {
+          computeBackend,
+          ...(convergenceStatus ? { convergenceStatus } : {}),
+          ...(engineFailed && hasResults ? { partialResults: true } : {}),
+          ...(convergenceStoppedNode ? { convergenceStoppedNode } : {}),
+          ...(exceededNodes.length ? { exceededNodes } : {}),
+          ...(energyVerification?.status ? { energyVerification } : {}),
+          ...(nativeVoxelEb || voxelNodes?.failed.length ? { failedNodes: voxelNodes.failed } : {}),
+          ...(running.histreamPostprocessTimeout ? { postprocessTimeout: running.histreamPostprocessTimeout } : {})
+        }
+        const terminalError = running.histreamTimedOut ? `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` : stepOutputError?.message
         writeRunManifest(run, { status, finishedAt: new Date().toISOString(), exitCode: finalCode, signal,
-          ...(running.histreamTimedOut ? { error: `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` } : {}),
+          ...diagnostics,
           ...(conversionWarnings.length ? { warnings: conversionWarnings } : {}),
           ...(runWarnings.length ? { runWarnings } : {}),
-          ...(stepOutputError ? { error: stepOutputError.message } : {}), completed: { ...run.manifest.completed, products: runProductPaths(run.outputDir) } })
+          ...(terminalError ? { error: terminalError } : {}), completed: { ...run.manifest.completed, products } })
         emit({ type: 'closed', code: finalCode, signal, status, runId: run.runId, outputDir: windowsPath(run.outputDir), elapsed: Date.now() - startedAt,
+          ...diagnostics, completedNodeCount, hasResults, hasImages, hasGeometry,
+          ...(terminalError ? { error: terminalError } : {}),
           ...(conversionWarnings.length ? { warnings: conversionWarnings } : {}),
           ...(runWarnings.length ? { runWarnings } : {}) })
         runtimeScene?.cleanup()
@@ -5290,7 +5526,7 @@ async function api(request, response, url) {
             } catch {}
             try { emit({ type: 'error', text: `结果处理失败：${error.message}` }) } catch {}
             try {
-              if (run.manifest.status !== 'completed' && run.manifest.status !== 'non_converged' && run.manifest.status !== 'stopped' && run.manifest.status !== 'timeout') {
+              if (!['completed', 'non_converged', 'convergence_aborted', 'audit_mismatch', 'stopped', 'timeout'].includes(run.manifest.status)) {
                 emit({ type: 'closed', code: 1, signal: null, status: 'failed', runId: run.runId, outputDir: windowsPath(run.outputDir), elapsed: Date.now() - startedAt })
               }
             } catch {}
@@ -5301,6 +5537,8 @@ async function api(request, response, url) {
       return json(response, 200, { pid: running.pid, inputPath: windowsPath(input), runId: run.runId, outputDir: windowsPath(run.outputDir) })
     } catch (error) {
       runtimeScene?.cleanup()
+      // 引擎还没启动就出错：恢复冻结工程并释放别名（已启动的由子进程 close 事件收尾）。
+      asciiRun?.abandon()
       if (run) {
         try {
           writeRunManifest(run, {
@@ -5482,6 +5720,12 @@ const rasterTools = () => (workerRasterTools ||= createRasterTools({ readTiff, n
 // 分类：结果读取/解码（result-read、result-image、results-change、results-list）、DEM 检查、
 //       面元出图与 ENVI 转换、运行时场景准备、USD 导出、OBJ 导入、STREAM 栅格统计等。
 const HEAVY_TASKS = {
+  'project-run-history': ({ data, products }) => {
+    const scope = projectHistoryScope(data, { normalizeHostPath,
+      readScene: path => readProject(resolveProjectFile(path)).project, readPixel: streamService.openProjectFile })
+    const deps = { normalizeHostPath, windowsPath, readManifest: resultRunManifest, resultFilePathAllowed, tiffObservation }
+    return jsonPayload(products ? { products: projectRunProducts(scope, data.outputDir, deps) } : { runs: listProjectRuns(scope, deps) })
+  },
   'parse-json': ({ bytes }) => JSON.parse(receivedBytes(bytes).toString('utf8') || '{}'),
   'result-read': ({ kind, path, band, binary }) => encodeResultPayload(produceResult(kind, path, band), binary),
   'result-image': ({ path, mimeType }) => jsonPayload({ kind: 'image', path: windowsPath(path), mimeType, data: readFileSync(path).toString('base64') }),
@@ -5502,10 +5746,13 @@ const HEAVY_TASKS = {
   'stream-class-stats': ({ outputDir, typeFile, typeBand }) => jsonPayload(rasterTools().classStatistics(outputDir, typeFile, typeBand)),
   'run-preflight': ({ input, project, mode }) => jsonPayload(runPreflight(input, project, mode)),
   'results-list': ({ path }) => jsonPayload(listResults(path)),
-  'runtime-scene': ({ input, project, baseDir }) => {
+  'runtime-scene': ({ input, project, baseDir, engineMode, resultFile }) => {
     const { cleanup, ...prepared } = prepareRuntimeSceneProject(input, project, {
+      engineMode,
+      resultFile,
       resolveAssetPath: (value) => projectAssetPath(value, baseDir),
-      terrainHeight: demHeightSampler(project.configuration, baseDir)
+      terrainHeight: demHeightSampler(project.configuration, baseDir),
+      sharedAssetRoots: SHARED_ASSET_ROOTS
     })
     return prepared
   },
@@ -5538,17 +5785,13 @@ const HEAVY_TASKS = {
 // 安全：cleanup 只在目录名以 .histream-runtime- 开头时才删除，且只删其中的普通文件，
 // 再 rmdir 空目录，避免误删其他内容。
 // 运行暂存目录由后台线程写出；cleanup 删除其中文件与目录本身（与 prepareRuntimeSceneProject 的 cleanup 相同）。
-async function prepareRuntimeSceneInWorker(input, project, baseDir) {
-  const prepared = await heavyTasks.run('runtime-scene', { input, project, baseDir }, { key: input })
+async function prepareRuntimeSceneInWorker(input, project, baseDir, engineMode, resultFile) {
+  const prepared = await heavyTasks.run('runtime-scene', { input, project, baseDir, engineMode, resultFile }, { key: input })
   const runtimeDirectory = dirname(prepared.inputPath)
   const cleanup = () => {
     if (!basename(runtimeDirectory).startsWith('.histream-runtime-')) return
-    try {
-      for (const entry of readdirSync(runtimeDirectory, { withFileTypes: true })) {
-        if (entry.isFile()) { try { unlinkSync(join(runtimeDirectory, entry.name)) } catch {} }
-      }
-    } catch {}
-    try { if (existsSync(runtimeDirectory)) rmdirSync(runtimeDirectory) } catch {}
+    // 运行时目录下现在还有 assets/（冻结的外部资源），必须整树删除而不是只删顶层文件。
+    try { if (existsSync(runtimeDirectory)) rmSync(runtimeDirectory, { recursive: true, force: true }) } catch {}
   }
   return { ...prepared, cleanup }
 }
@@ -5593,12 +5836,39 @@ const server = createServer(async (request, response) => {
   }
 })
 
+// 作用：安装进程级兜底（健壮优先）：后台 Promise 拒绝或事件回调里漏掉的异常只记录日志，不让整个本地服务
+//   退出——否则一次无关的异常会连带终止正在运行的引擎监视与全部后处理。只在主线程、只装一次；
+//   返回卸载函数（供测试使用，避免吞掉测试进程里后续的真实失败）。
+//   uncaughtException 之后进程状态理论上不保证一致，这里仍选择继续服务：本服务是单用户本地工具，
+//   运行状态以清单文件为准，重启代价（丢失进行中的运行）比继续带伤运行更大。
+//   注意：状态变量必须声明在下面的启动分支之前（模块求值顺序，避免暂时性死区）。
+let processGuardsUninstall = null
+function installProcessGuards(log = (message) => console.error(message)) {
+  if (!isMainThread) return () => {}
+  if (processGuardsUninstall) return processGuardsUninstall
+  const describe = (reason) => String(reason?.stack || reason?.message || reason)
+  const onRejection = (reason) => log(`STREAM STUDIO: 未处理的 Promise 拒绝（服务继续运行）：${describe(reason)}`)
+  const onException = (error, origin) => log(`STREAM STUDIO: 未捕获的异常（服务继续运行，来源 ${origin || 'unknown'}）：${describe(error)}`)
+  process.on('unhandledRejection', onRejection)
+  process.on('uncaughtException', onException)
+  processGuardsUninstall = () => {
+    process.off('unhandledRejection', onRejection)
+    process.off('uncaughtException', onException)
+    processGuardsUninstall = null
+  }
+  return processGuardsUninstall
+}
+
 // 启动与线程角色（本文件也会作为 worker 脚本被加载，由 workerData.kind 决定角色）：
 //   主线程且未禁用自启：监听 127.0.0.1:<端口>（默认 4173）；桌面版把自启关掉，
 //     由 desktop/server-process.mjs 用随机端口监听。
 //   facet-step：一次性线程，导出单个面元节点 TIFF；
 //   facet-step-service：常驻线程，几何只解析一次，结果文件未变化时复用缓存；
 //   task-service / task-once：后台任务线程池 / 一次性任务线程，执行 HEAVY_TASKS。
+// 启动时清理上次遗留的纯 ASCII 路径别名 junction（目标已不存在或超过 7 天；只删链接本身，见 server/ascii-path.mjs）。
+// 只在主线程、只在 Windows 做，延后到事件循环空闲时执行；失败不影响服务。
+if (isMainThread && process.platform === 'win32') setTimeout(() => { try { sweepAsciiAliases() } catch {} }, 0).unref()
+
 const port = Number(envSetting('STREAM_STUDIO_PORT', 'HISTREAM_STUDIO_PORT') || 4173)
 if (isMainThread && envSetting('STREAM_STUDIO_SERVER_AUTOSTART', 'HISTREAM_STUDIO_SERVER_AUTOSTART') !== '0') {
   server.once('error', (error) => {
@@ -5608,6 +5878,7 @@ if (isMainThread && envSetting('STREAM_STUDIO_SERVER_AUTOSTART', 'HISTREAM_STUDI
     console.error(`STREAM STUDIO: 本地服务启动失败：${detail}`)
     process.exitCode = 1
   })
+  installProcessGuards()
   server.listen(port, '127.0.0.1', () => console.log(`STREAM STUDIO: http://127.0.0.1:${apiOnly ? 5173 : server.address().port}`))
 }
 else if (workerData?.kind === 'facet-step') {
@@ -5643,7 +5914,7 @@ else if (workerData?.kind === 'task-once') {
 }
 
 // 导出给桌面进程使用（desktop/server-process.mjs）：HTTP 服务对象与引擎停止函数。
-export { server, stopEngines }
+export { server, stopEngines, installProcessGuards }
 // 供测试（tools/test-server-fixes-20261125.mjs）直接调用的纯函数：ENVI 头解析/转换与输出文件名标记。
 export { convertEnviToTiff, enviMetadata, outputAngleToken, outputTimeToken, outputTiffName }
 

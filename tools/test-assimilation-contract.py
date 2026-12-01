@@ -1,18 +1,18 @@
 # ==========================================================================
 # 文件：test-assimilation-contract.py
-# 功能：STREAM 原生引擎（models/bin_x64/Release/stream.exe）的同化 / 热红外正演 / 反演契约测试（pytest），
+# 功能：STREAM 原生引擎（models/bin_x64/Release/stream-engine.exe）的同化 / 热红外正演 / 反演契约测试（pytest），
 #       使用 1×1 像元的合成栅格，只验证契约与数值一致性，不声称野外精度
 # 运行：C:/work/miniconda/python.exe -m pytest tools/test-assimilation-contract.py（需先构建 stream 的 Release 版）；
 #       Node 侧配置编译测试见 test-assimilation-config.mjs
 # 主要模块：
-#   1. raster / run：写合成 GeoTIFF、拼 stream-image-config JSON、调用 stream.exe run
+#   1. raster / run：写合成 GeoTIFF、拼 stream-image-config JSON、调用 stream-engine.exe run
 #   2. 同化契约：无效参数被拒；栅格误差/协方差控制分析值；QA 剔除、非法误差、非正定协方差保持背景值
 #   3. 反演产物：lsct 权重分数与辐亮度分数是两个不同产品
 #   4. 热红外正演：run_thermal + Planck 函数，检查反射天空、夜间无阳照分量、LST 反演与正演互逆
 #   5. 跨仓库集成：LS4T 导出 → 工作台配置编译 → 原生再次分析（需 LS4T_ROOT，缺失则跳过）
 # 约定：温度 K；波长 µm；分量顺序 soilSunlit / soilShaded / leafSunlit / leafShaded；
 #       背景协方差缺省为方差 25 K²、分量间协方差 12.5 K²（相关 0.5，来自测试中的解析推导）；
-#       Planck 常数 C1 = 1.1910439340652e8 W µm4 m-2 sr-1，C2 = 14388.291040407 µm K。
+#       Planck 常数 C1 = 1.19104297239718841e8 W µm4 m-2 sr-1，C2 = 14387.768775039338 µm K。
 # ==========================================================================
 
 """Small synthetic RT assimilation checks; no field accuracy claim.
@@ -20,14 +20,16 @@
 Run with C:/work/miniconda/python.exe -m pytest tools/test-assimilation-contract.py
 after building build/stream (Release).
 """
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import numpy as np
 import pytest
-from osgeo import gdal
+from osgeo import gdal, osr
 
 gdal.UseExceptions()
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +46,7 @@ def raster(path, values):
     return str(path)
 
 
-# 作用：生成同化场景配置并运行 stream.exe，返回 (进程结果, 输出目录)。
+# 作用：生成同化场景配置并运行 stream-engine.exe，返回 (进程结果, 输出目录)。
 # extra 覆盖/追加 assimilation 字段；inversion=True 改为 lsct 反演（去掉同化块）；
 # brightness=True 改用亮温观测并打开 10.5 µm 热红外通道。超时 60 s。
 def run(tmp_path, extra, *, inversion=False, brightness=False):
@@ -69,13 +71,13 @@ def run(tmp_path, extra, *, inversion=False, brightness=False):
     path = tmp_path/'config.json'
     path.write_text(json.dumps(config), encoding='utf-8')
     env = dict(os.environ, PATH=str(RUNTIME) + os.pathsep + os.environ['PATH'])
-    result = subprocess.run([str(RUNTIME/'stream.exe'), 'run', str(path)], capture_output=True,
+    result = subprocess.run([str(RUNTIME/'stream-engine.exe'), 'run', str(path)], capture_output=True,
                             encoding='utf-8', errors='replace', env=env, timeout=60)
     return result, out
 
 
 # 无效契约：分量误差为 0、波长为 0、观测层级未知、来源与先验来源重复，引擎都应返回非零退出码。
-@pytest.mark.parametrize('extra', [dict(sigmaComponentK=0), dict(lstWavelengthUm=0),
+@pytest.mark.parametrize('extra', [dict(sigmaComponentK=0), dict(lstWavelengthUm=0), dict(joint=True),
     dict(observationLevel='toa'), dict(sourceIds=['scene'], priorSourceIds=['scene'])])
 def test_reject_invalid_contract(tmp_path, extra):
     result, _ = run(tmp_path, extra)
@@ -95,6 +97,134 @@ def test_raster_errors_control_the_analysis(tmp_path):
     np.testing.assert_allclose(t, 300. + 10.*62.5/(400.+62.5), atol=3e-4)
     summary = json.loads((out/'scene_summary.json').read_text(encoding='utf-8'))['assimilation']
     assert summary['defaults']['lstWavelengthUm'] == 12.
+
+
+# 2026-12-01：分析结果带 adoptRejectBits 中的 QA 位（缺省位 2 越界 / 位 4 病态）时不采用分析场，回退背景；
+# adoptRejectBits=0 恢复旧行为（总是采用）。观测 399 K（σ 缺省 2 K）使分析温度超过 380 K 的合理上限而置位 2。
+@pytest.mark.parametrize('adopt_bits, adopted', [(None, 0), (0, 1)])
+def test_out_of_range_analysis_is_not_adopted(tmp_path, adopt_bits, adopted):
+    extra = dict(data=raster(tmp_path/'hot.tif', [399.] * 4))
+    if adopt_bits is not None: extra['adoptRejectBits'] = adopt_bits
+    result, out = run(tmp_path, extra)
+    assert result.returncode == 0, result.stderr + result.stdout
+    qa = gdal.Open(str(out/'analysis_qa.tif')).ReadAsArray().reshape(12, 1)
+    assert int(qa[0, 0]) & 4                     # out of range flagged either way
+    assert qa[11, 0] == adopted                  # "analysis adopted" band
+    t = gdal.Open(str(out/'analysis_components.tif')).ReadAsArray().reshape(-1)
+    if adopted: assert np.all(t > 380.)
+    else: np.testing.assert_allclose(t, 300.)    # background kept
+    summary = json.loads((out/'scene_summary.json').read_text(encoding='utf-8'))['assimilation']
+    assert summary['rejectedAnalysisPixels'] == 1 - adopted
+    assert summary['adoptedPixels'] == adopted
+
+
+# 2026-12-01：一致性诊断。线性高斯问题（组分温度直接观测）下 J_a = dᵀ(HBHᵀ+R)⁻¹d，可手算核对；
+# O−B RMS 与逐控制量的“σ 缩小”计数也检查。
+def test_consistency_diagnostics_match_the_linear_gaussian_solution(tmp_path):
+    result, out = run(tmp_path, dict(uncertainty=raster(tmp_path/'sigma.tif', [2.] * 4)))
+    assert result.returncode == 0, result.stderr + result.stdout
+    summary = json.loads((out/'scene_summary.json').read_text(encoding='utf-8'))['assimilation']
+    # d = 10 K on every component; B = 25*(0.5 I + 0.5 11^T), R = 4 I; d lies on the all-ones eigenvector of B (62.5 K²).
+    expected = 4 * 10.**2 / (62.5 + 4.)
+    assert summary['consistency']['meanCostPerObservation'] == pytest.approx(expected / 4, rel=1e-4)
+    qa = gdal.Open(str(out/'analysis_qa.tif'))
+    assert qa.RasterCount == 12
+    names = [qa.GetRasterBand(i).GetDescription() for i in range(1, 13)]
+    assert names[9].startswith('RMS O-B') and names[11].startswith('analysis adopted')
+    q = qa.ReadAsArray().reshape(12, 1)
+    assert q[9, 0] == pytest.approx(10., rel=1e-5)    # RMS of O-B over the thermal observations
+    assert q[10, 0] == 4                              # all four temperatures are constrained below 0.9 sigma_b
+    assert q[11, 0] == 1
+
+
+def joint_fixture(directory):
+    """Make a four-pixel synthetic grassland overpass with two missing observation groups."""
+    directory.mkdir(parents=True, exist_ok=True)
+    reference = ROOT / 'tests/005-modis-beijing-eb/era5/era5-pack.json'
+    data_dir = RUNTIME / 'stream-defined'
+    truth_data = directory / 'truth-parameters'
+    shutil.copytree(data_dir, truth_data, dirs_exist_ok=True)
+    classes_path = truth_data / 'classes.json'
+    classes = json.loads(classes_path.read_text(encoding='utf-8-sig'))
+    next(entry for entry in classes['classes'] if entry['code'] == 10)['photosynthesis']['vcmax'] = 125
+    classes_path.write_text(json.dumps(classes, ensure_ascii=False), encoding='utf-8')
+    wgs84 = osr.SpatialReference()
+    wgs84.ImportFromEPSG(4326)
+
+    def write_grid(name, values):
+        values = np.asarray(values, np.float32).reshape(-1, 1, 4)
+        path = directory / name
+        with gdal.GetDriverByName('GTiff').Create(str(path), 4, 1, len(values), gdal.GDT_Float32) as ds:
+            ds.SetGeoTransform([116.35, .01, 0, 40.02, 0, -.01])
+            ds.SetProjection(wgs84.ExportToWkt())
+            for i, values_band in enumerate(values, 1):
+                band = ds.GetRasterBand(i)
+                band.SetNoDataValue(float('nan'))
+                band.WriteArray(values_band)
+        return str(path)
+
+    def band(name, center, fwhm):
+        return dict(name=name, center=center, fwhm=fwhm)
+
+    scene = dict(
+        name='草地光学与热红外协同同化（合成观测）',
+        overpass='2019-08-15T02:30:00Z', locationSource='georef', threads=1,
+        surface=dict(type=dict(file=write_grid('land.tif', [10]*4)), dem=dict(value=45.),
+                     lai=dict(value=2.), soilMoisture=dict(value=.24)),
+        view=dict(vza=dict(value=12.), vaa=dict(value=110.)),
+        optical=dict(enabled=True, bands=[band('red', 665, 20), band('red_edge', 705, 20), band('NIR', 865, 30)]),
+        thermal=dict(enabled=True, bands=[band('T11', 11.03, .5), band('T12', 12.02, .5)]),
+        temperature=dict(mode='eb', era5=dict(pack=str(reference)), soilMoisture=dict(source='user'), spinupHours=2,
+                         energy=dict(soilResistance=dict(method='sellers'), soilThermal='moisture')))
+    truth = deepcopy(scene)
+    truth['surface']['lai'] = dict(file=write_grid('truth-lai.tif', [2.6, 2.3, 2.4, 2.5]))
+    truth['surface']['soilMoisture'] = dict(file=write_grid('truth-soil-water.tif', [.31, .28, .29, .30]))
+    truth_dir = execute_joint_scene(truth, directory / 'truth', truth_data)
+    reflectance = gdal.Open(str(truth_dir / 'optical_reflectance.tif')).ReadAsArray()
+    brightness = gdal.Open(str(truth_dir / 'tir_brightness_temperature.tif')).ReadAsArray()
+    assert np.isfinite(reflectance).all() and np.isfinite(brightness).all()
+    reflectance[:, :, 2] = np.nan
+    brightness[:, :, 3] = np.nan
+    scene['assimilation'] = dict(mode='assimilate', joint=True, observation='brightness',
+                                 data=write_grid('observed-brightness.tif', brightness),
+                                 optical=write_grid('observed-reflectance.tif', reflectance))
+    return scene
+
+
+def execute_joint_scene(scene, output, data_dir=RUNTIME / 'stream-defined'):
+    output.mkdir()
+    config = dict(scene, kind='stream-image-config', schemaVersion=2, dataDir=str(data_dir), outputDir=str(output))
+    path = output / 'run-config.json'
+    path.write_text(json.dumps(config, ensure_ascii=False), encoding='utf-8')
+    env = dict(os.environ, PATH=str(RUNTIME) + os.pathsep + os.environ['PATH'])
+    result = subprocess.run([str(RUNTIME/'stream-engine.exe'), 'run', str(path)], capture_output=True,
+                            encoding='utf-8', errors='replace', env=env, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return output
+
+
+def test_joint_analysis_uses_both_observation_groups(tmp_path):
+    scene = joint_fixture(tmp_path)
+    output = execute_joint_scene(scene, tmp_path / 'analysis')
+    with gdal.Open(str(output / 'analysis_joint.tif')) as ds:
+        assert ds.RasterCount == 7
+        assert [ds.GetRasterBand(i).GetDescription().split()[0] for i in range(1, 8)] == [
+            'LAI', 'Tss', 'Tsh', 'Tcs', 'Tch', 'soil', 'Vcmax25']
+        values = ds.ReadAsArray().reshape(7, 4)
+    assert np.isfinite(values[:, :2]).all()
+    assert np.isnan(values[:, 2:]).all()
+    components = gdal.Open(str(output / 'analysis_components.tif')).ReadAsArray().reshape(4, 4)
+    controls = gdal.Open(str(output / 'analysis_controls.tif')).ReadAsArray().reshape(3, 4)
+    np.testing.assert_allclose(values[1:5, :2], components[:, :2])
+    np.testing.assert_allclose(values[[5, 6, 0], :2], controls[:, :2])
+    assert np.all(values[0, :2] > scene['surface']['lai']['value'])
+    qa = gdal.Open(str(output / 'analysis_qa.tif')).ReadAsArray().reshape(12, 4)  # 9 original bands + O-B RMS, identified controls, adopted
+    assert np.all(qa[8, :2] < qa[7, :2])
+    assert np.all(qa[5, 2:] == 0)
+    summary = json.loads((output/'scene_summary.json').read_text(encoding='utf-8'))['assimilation']
+    assert 'analysis_joint.tif' in summary['products']
+    assert summary['joint']['validPixels'] == 2
+    assert [row['validPixels'] for row in summary['joint']['statistics']] == [2]*7
 
 
 @pytest.mark.parametrize('value', [256., float('nan')])
@@ -149,14 +279,14 @@ def test_weight_fractions_and_radiance_fractions_are_distinct_products(tmp_path)
         temperatures = ds.ReadAsArray().reshape(-1)
     with gdal.Open(str(out/'lsct_radiance_fractions.tif')) as ds:
         actual = ds.ReadAsArray().reshape(-1)
-    radiation = 1.1910439340652e8/(10.5**5*np.expm1(14388.291040407/(10.5*temperatures)))
+    radiation = 1.19104297239718841e8/(10.5**5*np.expm1(14387.768775039338/(10.5*temperatures)))
     expected = weights*radiation
     np.testing.assert_allclose(actual, expected/expected.sum(), atol=1e-6)
 
 
 # ---- thermal forward operator (2026-11-20): reflected sky, night weights, retrieval consistency ----
 # Planck 辐射常数（C1：W µm4 m-2 sr-1；C2：µm K）与 Stefan–Boltzmann 常数（W m-2 K-4）。
-C1, C2, SIGMA = 1.1910439340652e8, 14388.291040407, 5.670374419e-8
+C1, C2, SIGMA = 1.19104297239718841e8, 14387.768775039338, 5.670374419e-8
 
 
 # Planck 光谱辐亮度（W m-2 sr-1 µm-1），t 为 K，wl 为 µm；inverse_planck 为其逆（辐亮度 → 亮温）。
@@ -191,7 +321,7 @@ def run_thermal(tmp_path, tag, *, components, lai=0., overpass='2019-07-15T04:00
     path = tmp_path/f'{tag}.json'
     path.write_text(json.dumps(config), encoding='utf-8')
     env = dict(os.environ, PATH=str(RUNTIME) + os.pathsep + os.environ['PATH'])
-    result = subprocess.run([str(RUNTIME/'stream.exe'), 'run', str(path)], capture_output=True,
+    result = subprocess.run([str(RUNTIME/'stream-engine.exe'), 'run', str(path)], capture_output=True,
                             encoding='utf-8', errors='replace', env=env, timeout=60)
     assert result.returncode == 0, result.stderr + result.stdout
     return out
@@ -287,7 +417,7 @@ process.stdout.write(JSON.stringify(store.buildEngineConfig(scene,{outputDir:sce
     assert native['assimilation']['covariance'] == block['covariance']
     (tmp_path/'config.json').write_text(json.dumps(native), encoding='utf-8')
     env = dict(os.environ, PATH=str(RUNTIME) + os.pathsep + os.environ['PATH'])
-    rerun = subprocess.run([str(RUNTIME/'stream.exe'), 'run', str(tmp_path/'config.json')],
+    rerun = subprocess.run([str(RUNTIME/'stream-engine.exe'), 'run', str(tmp_path/'config.json')],
                           env=env, capture_output=True, timeout=60)
     assert rerun.returncode == 0, rerun.stderr
     with gdal.Open(str(out/'analysis_components.tif')) as ds:

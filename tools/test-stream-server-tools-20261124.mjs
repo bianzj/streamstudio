@@ -7,7 +7,7 @@
 //   2. rasters.mjs：tiffBytes 手工拼装最小 GeoTIFF，测试 inspectRasters（头信息探测）、
 //      rasterBand（采样/统计/直方图/波段越界）、classStatistics（按类别的均值/标准差与像元数）
 //   3. index.mjs 路由：不依赖引擎的行为（status、inspect、缺引擎时 run 被拒绝、run-info 报错）
-// 关系：被测模块 server/stream/{index,config,rasters}.mjs；用正则读取 models/stream/app/config.cpp
+// 关系：被测模块 server/stream/{index,config,rasters}.mjs；用正则读取 models/engine/shared/imaging/config.cpp
 //   的源码文本做对照（config.cpp 里这些调用的写法改变时需同步修改本文件的正则）。
 // 约定：tiffBytes 生成小端 TIFF，坐标系 EPSG:32650，像元 30 m，原点 (500000, 4400000)。
 // 运行：node --test tools/test-stream-server-tools-20261124.mjs
@@ -48,7 +48,7 @@ const scene = (energy = {}, temperatureExtra = {}) => ({ overpass: '2019-07-15T0
   view: { vza: { value: 0 }, vaa: { value: 0 } }, optical: { enabled: false }, thermal: { enabled: true, bands: [{ name: 'T', center: 10.5, fwhm: 0.5 }] },
   temperature: { mode: 'eb', soilMoisture: { source: 'user' }, era5: { pack }, energy, ...temperatureExtra } })
 const build = (input) => store.buildEngineConfig(input, { outputDir: root, dataDir: root })
-const engineSource = readFileSync(join(repo, 'models', 'stream', 'app', 'config.cpp'), 'utf8')
+const engineSource = readFileSync(join(repo, 'models', 'engine', 'shared', 'imaging', 'config.cpp'), 'utf8')
 
 // 作用：从 config.cpp 源码按几种固定写法（numberOr/integerOr、GetString、GetBool，
 //   以及 resistance 子对象）提取某键的引擎缺省值，数字转 Number、true/false 转布尔；找不到返回 undefined。
@@ -106,8 +106,12 @@ test('EB mapping: spin-up hours are whole nodes rounded up, like the engine', ()
   assert.equal(build(scene({}, { spinupHours: 0 })).temperature.spinupHours + 0, 0)
   assert.equal(build(scene()).temperature.spinupHours, undefined)  // engine default 7
   assert.match(engineSource, /GetDouble\("spinupHours", 7\.0\)/)
-  assert.throws(() => build(scene({}, { spinupHours: 241 })), /0–240/)
-  assert.throws(() => build(scene({}, { spinupHours: -1 })), /0–240/)
+  // 2026-12-01 健壮优先：范围 0–240 以外不再拒绝，忽略并用引擎缺省 7（不下发），同时给出警告
+  for (const bad of [241, -1]) {
+    const input = scene({}, { spinupHours: bad })
+    assert.equal(build(input).temperature.spinupHours, undefined)
+    assert.ok(store.sceneWarnings(input).some(text => /spinupHours/.test(text)))
+  }
 })
 
 // ---------- rasters.mjs ----------

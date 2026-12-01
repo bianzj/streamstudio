@@ -26,7 +26,13 @@ export async function request(path, options, binary) {
   try { result = JSON.parse(text) } catch {
     throw new Error(`请求失败：${response.status}${response.ok ? '（响应不是 JSON）' : ''}`)
   }
-  if (!response.ok) throw new Error(result.error || `请求失败：${response.status}`)
+  if (!response.ok) {
+    const error = new Error(result.error || `请求失败：${response.status}`)
+    // 结构化错误码（如 EEXIST）优先；message 只用于展示，调用方不应再匹配中文文本。
+    if (result.code) error.code = result.code
+    error.status = response.status
+    throw error
+  }
   return result
 }
 

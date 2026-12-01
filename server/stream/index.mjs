@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：index.mjs
 // 功能：STREAM 遥感影像模拟的服务端入口。提供 /api/stream/* 接口、串行任务队列、SSE 事件通道，
-//   负责启动 stream.exe、管理运行输出目录和气象强迫数据包，与 HiStream 的运行机制互不共享
+//   负责启动 stream-engine.exe、管理运行输出目录和气象强迫数据包，独立管理影像任务队列
 // 主要模块：
 //   1. 引擎定位与状态：engine / dataDir / status / assertEngine；非 ASCII 数据包路径预检查
 //   2. 串行任务队列：enqueue / pump / launch / finish / stop（子进程输出转 SSE 事件）
@@ -10,31 +10,47 @@
 //   5. 强迫元数据：runEngine（短调用）、listPresets / getPreset / checkForcing、
 //      工程元数据的保存与读取
 //   6. 浏览对话框 pick（Windows PowerShell）与路由表 routes / handle / shutdown
-// 数据流：界面 → /api/stream/run → config.mjs 生成并校验引擎配置 → 写入 run-config.json →
-//   spawn stream.exe run → stdout 进度行/日志经 SSE 推给界面 → 退出后写 run-manifest.json
+// 数据流：界面 → /api/stream/run → config.mjs 生成并校验引擎配置 → 写入 seproject.json →
+//   stream-engine.exe run → stdout 进度行/日志经 SSE 推给界面 → 退出后写 run-manifest.json
 //   并读取 scene_summary.json 作为结果
 // 与其他文件的关系：config.mjs（工程与引擎配置）、forcing.mjs（强迫元数据规则）、
 //   rasters.mjs（栅格检查与统计）；readTiff 与 runTask 由 server.mjs 注入；引擎命令行见
-//   models/stream/README.md
+//   models/engine/docs/stream.md
 // 约定：同一时刻最多运行一个引擎进程；输出目录 = <输出根>/<名称>_<时间戳>，内含
-//   run-config.json、scene.json、run-manifest.json 与产品文件；只有 completed 的运行才列产品
+//   seproject.json、run-manifest.json 与产品文件；只有 completed 的运行才列产品
 // ==========================================================================
 
 // STREAM remote-sensing image simulation service: its own API (/api/stream/*), serial job queue
-// and event channel. It shares nothing with the HiStream run machinery.
+// and event channel.
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { createProjectStore } from './config.mjs'
+import { convergencePercent } from '../../src/renderer/src/energy-convergence.js'
+import { ENGINE_EXIT } from '../../src/renderer/src/engine-protocol.generated.js'
+import { nativeEngineCandidates, resolveNativeEngine } from '../native-engine.mjs'
+import { SEPROJECT_FILE, SEPROJECT_FORMAT, stringifyEngineProject } from '../engine-project.mjs'
+import { createProjectStore, mapStreamScenePaths } from './config.mjs'
+import { pixelHistoryConfig, projectHistoryScope, runDirectories, stableValue } from '../run-history.mjs'
+import { pruneRunsInBackground } from '../run-retention.mjs'
 import { FORCING_METADATA_FILE, FORCING_PRESETS, createForcingRules, isPlainObject, isPresetName } from './forcing.mjs'
 import { createRasterTools } from './rasters.mjs'
 
 // 常量：PROGRESS 匹配引擎 stdout 的进度行 "STREAM<TAB>progress<TAB>百分比<TAB>阶段"；
 // PRODUCT_FILE 为运行产品的扩展名（.tif/.json）；PACK_KINDS 为合法的气象数据包索引 kind；
+// 结构稳定的 JSON 序列化：键排序后序列化，使同一配置无论客户端字段顺序如何都得到相同去重键。
+export { stableValue }
+
+// 提交去重键：同一输出根 + 同一配置（字段顺序无关）得到同一摘要。
+export function submissionKey(root, scene) {
+  return createHash('sha256').update(String(root)).update('\n').update(JSON.stringify(stableValue(scene))).digest('hex')
+}
+
 // 两个 FORCING_*_TIMEOUT_MS 为调用引擎校验强迫元数据的超时（完整检查 60 s，快速检查 15 s）。
 const PROGRESS = /^STREAM\tprogress\t([\d.]+)\t(.*)$/
+const ENERGY_CONVERGENCE_PREFIX = 'STREAM_ENERGY_CONVERGENCE\t'
 const PRODUCT_FILE = /\.(tif|json)$/i
 const PACK_KINDS = ['stream-era5-pack', 'stream-forcing-pack']
 const FORCING_CHECK_TIMEOUT_MS = 60_000
@@ -71,16 +87,12 @@ function windowsShortName(file) {
 
 // 模块：STREAM 服务工厂。独立于 HiStream 的运行机制，自带 HTTP 接口（/api/stream/*）、
 // 串行任务队列与 SSE 事件通道。
-// 输入：resourceRoot/modelRoot（定位 stream.exe）、json/body（请求读写辅助）、readTiff、
+// 输入：resourceRoot/modelRoot（定位原生引擎）、json/body（请求读写辅助）、readTiff、
 // 路径换算、runTask（后台线程执行器，待核对）、documentsRoot（缺省 ~/Documents/Stream Studio）。
 // 内部状态：clients（SSE 连接）、queue（排队任务）、active（当前任务，同一时刻最多一个）。
 export function createStreamService({ resourceRoot, modelRoot, json, body, readTiff, normalizeHostPath, windowsPath, runTask = null, documentsRoot = null }) {
   // 引擎可执行文件候选位置，按顺序取第一个存在者：安装包 engine/、开发构建 Release、Debug。
-  const candidates = [
-    join(resourceRoot, 'engine', 'stream.exe'),
-    join(modelRoot, 'bin_x64', 'Release', 'stream.exe'),
-    join(modelRoot, 'bin_x64', 'Debug', 'stream.exe')
-  ]
+  const candidates = nativeEngineCandidates(resourceRoot, modelRoot)
   const documents = documentsRoot || join(homedir(), 'Documents', 'Stream Studio')
   const era5Directory = () => join(documents, 'era5-packs')
   const forcingMetadataDirectory = () => join(documents, 'forcing-metadata')
@@ -92,7 +104,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   let active = null
   let nextId = 1
 
-  const engine = () => candidates.find(existsSync) || candidates[0]
+  const engine = () => resolveNativeEngine(candidates)
   const dataDir = () => join(dirname(engine()), 'stream-defined')
   const defaultOutputRoot = () => windowsPath(join(documents, 'stream'))
 
@@ -102,7 +114,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     for (const response of clients) response.write(line)
   }
 
-  // 结束一个 stream.exe 进程树；taskkill 失败时退回 child.kill。
+  // 结束影像任务的引擎进程树；taskkill 失败时退回 child.kill。
   function killChildTree(child) {
     if (!child || child.exitCode !== null) return
     if (process.platform === 'win32') {
@@ -146,17 +158,17 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
 
   // 2026-11-24 (审核 S6): a run that did not complete (engine killed / crashed / failed) can leave a half-written
   // .tif behind, so only completed runs list products.
-  const runProducts = (directory, status) => status === 'completed' ? products(directory) : []
+  const runProducts = (directory, status) => ['completed', 'non_converged'].includes(status) ? products(directory) : []
 
   const products = (directory) => existsSync(directory)
-    ? readdirSync(directory).filter((name) => PRODUCT_FILE.test(name) && !['run-manifest.json', 'run-config.json', 'scene.json', 'scene_summary.json'].includes(name)).map((name) => windowsPath(join(directory, name)))
+    ? readdirSync(directory).filter((name) => PRODUCT_FILE.test(name) && ![SEPROJECT_FILE, 'run-manifest.json', 'run-config.json', 'scene.json', 'scene_summary.json'].includes(name)).map((name) => windowsPath(join(directory, name)))
     : []
 
   // 模块：串行任务队列。job 对象约定：kind/label/successCodes、start()（准备并调用 launch）、
   // collect(status)（结束后收集结果）；运行期字段 id/status/progress/stage/child/outputDir/
   // manifest/stopped/finished/startedAt。同一时刻只运行一个引擎进程。
   // ---------- queue ----------
-  // DEFERRED[低] 并发: 队列不做去重，同一工程连点/多窗口会排入多个相同任务（前端 startRun 在 await 期间也没有加锁）；建议：按 projectPath+scene 摘要拒绝已在队列/运行中的重复提交，或返回已有任务 id
+  // 队列：同一输出根 + 同一配置（submissionKey）已在运行或排队时复用现有任务，不再重复入队。
   function enqueue(job) {
     job.id = nextId++
     job.status = 'queued'
@@ -187,7 +199,8 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     job.finished = true
     job.status = status
     if (job.manifest) {
-      try { writeManifest(job, { status, exitCode: code, finishedAt: new Date().toISOString(), products: runProducts(job.outputDir, status).map((path) => basename(path)), ...(error ? { error } : {}) }) } catch {}
+      try { writeManifest(job, { status, exitCode: code, finishedAt: new Date().toISOString(), products: runProducts(job.outputDir, status).map((path) => basename(path)),
+        ...(job.convergenceNodes?.length ? { convergenceNodes: job.convergenceNodes } : {}), ...(error ? { error } : {}) }) } catch {}
     }
     let result = null
     try { result = job.collect?.(status) ?? null } catch (collectError) { error = error || collectError.message }
@@ -227,11 +240,27 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const stopWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null } }
     emit({ type: 'job-started', job: summary(job) })
     createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+      if (job.manifest?.mode === 'eb' && line.startsWith(ENERGY_CONVERGENCE_PREFIX)) {
+        try {
+          const report = JSON.parse(line.slice(ENERGY_CONVERGENCE_PREFIX.length))
+          if (['passed', 'warning', 'aborted'].includes(report?.convergenceStatus) && Number.isFinite(report.unconvergedFraction)) {
+            job.convergenceNodes.push(report)
+            if (report.convergenceStatus !== 'passed') emit({ type: 'job-log', job: summary(job),
+              level: report.convergenceStatus === 'aborted' ? 'error' : 'warning',
+              text: `时次 ${report.time || report.nodeIndex + 1} 未收敛像元 ${report.failedUnits}/${report.totalUnits}（${convergencePercent(report.unconvergedFraction)}）` })
+            return
+          }
+        } catch {}
+      }
       const match = PROGRESS.exec(line)
       if (match) {
         job.progress = Number(match[1]); job.stage = match[2]
         emit({ type: 'job-progress', job: summary(job) })
-      } else if (line.trim()) emit({ type: 'job-log', job: summary(job), text: line.replace(/^\[STREAM\]\s*/, '') })
+      } else if (line.trim()) {
+        const text = line.replace(/^\[STREAM\]\s*/, '')
+        // 2026-12-01: the engine marks suspicious-but-survived events with "警告：" — show them as warnings, not plain info.
+        emit({ type: 'job-log', job: summary(job), ...(/^警告[:：]/.test(text) ? { level: 'warning' } : {}), text })
+      }
     })
     createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', (line) => {
       if (!line.trim()) return
@@ -247,7 +276,11 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     child.on('close', (code) => {
       stopWatchdog()
       if (job.timedOut) return finish(job, 'failed', code, `运行超过 ${Math.round(JOB_TIMEOUT_MS / 60000)} 分钟，已终止`)
-      const status = job.stopped ? 'stopped' : job.successCodes.includes(code) ? 'completed' : 'failed'
+      const convergence = job.convergenceNodes
+      const thresholdStopped = code === ENGINE_EXIT.convergenceAborted && convergence?.some(node => node.convergenceStatus === 'aborted')
+      const convergenceWarning = code === ENGINE_EXIT.nonConverged && convergence?.some(node => node.convergenceStatus === 'warning')
+      const status = job.stopped ? 'stopped' : thresholdStopped ? 'convergence_aborted' : convergenceWarning ? 'non_converged'
+        : job.successCodes.includes(code) ? 'completed' : 'failed'
       finish(job, status, code)
     })
   }
@@ -282,18 +315,28 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // 模块：影像模拟运行（提交、读取、列表）。
   // submitRun 步骤：1) 校验引擎与输出根；2) 提交时先 buildEngineConfig 校验（坏参数不入队）；
   // 3) 检查气象数据包路径的非 ASCII 可达性；4) 入队，真正启动时才建输出目录并写
-  // run-config.json / scene.json / run-manifest.json，再调用 launch。
+  // seproject.json 和 run-manifest.json，再调用 launch。
   // ---------- image runs ----------
   function submitRun(data) {
     assertEngine()
-    const scene = data.scene && typeof data.scene === 'object' ? data.scene : data
-    // The workbench derives scene.outputRoot (<project folder>/output) before submitting; the former
-    // data.projectPath branch could never run (the client sends projectPath inside scene) and was removed.
-    // DEFERRED[低] 安全: 输出根目录完全由请求决定，任意绝对路径都会被 mkdir 并写入 run-config/scene/manifest；建议：把输出根限制在工程目录/默认输出目录下
-    const root = normalizeHostPath(String(scene.outputRoot || data.outputRoot || defaultOutputRoot()).trim().replace(/^"|"$/g, ''))
+    const scene = structuredClone(data.scene && typeof data.scene === 'object' ? data.scene : data)
+    const projectPath = scene.projectPath || data.projectPath
+    const requestedRoot = scene.outputRoot || data.outputRoot
+    const scope = projectPath ? projectHistoryScope({ workspace: 'pixel', projectPath, outputRoot: requestedRoot },
+      { normalizeHostPath, readPixel: projects.readProjectFile }) : null
+    if (scope) {
+      mapStreamScenePaths(scene, file => windowsPath(resolve(scope.base, normalizeHostPath(String(file).trim()))))
+      scene.projectPath = windowsPath(scope.project)
+    }
+    const root = scope?.root || normalizeHostPath(String(requestedRoot || defaultOutputRoot()).trim().replace(/^"|"$/g, ''))
     if (!isAbsolute(root)) throw new Error('输出目录须为绝对路径')
     // 运行名：只保留字母、数字、下划线、连字符（其他替换为 _），最长 64 字符，空则用 image。
     const name = String(scene.name || data.name || 'image').replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '').slice(0, 64) || 'image'
+    // 同一输出根 + 同一配置（字段顺序无关）视为重复提交：复用现有任务，而不是再排一个。
+    const dedupeKey = submissionKey(root, scene)
+    const duplicate = (active && active.kind === 'image' && !active.finished && active.dedupeKey === dedupeKey ? active : null)
+      || queue.find(job => job.kind === 'image' && !job.finished && job.dedupeKey === dedupeKey)
+    if (duplicate) return { ...summary(duplicate), duplicate: true }
     // Validate now so a bad form fails at submission rather than in the queue.
     // probe 仅用于提交期校验与取数据包路径；真正使用的配置在 start() 里重新生成（输出目录不同）。
     const probe = projects.buildEngineConfig(scene, { outputDir: root, dataDir: dataDir() })
@@ -305,8 +348,9 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       const bad = unreachableNonAsciiPackFile(resolve(normalizeHostPath(pack)))
       if (bad) throw new Error(`气象强迫数据文件路径含非 ASCII 字符且系统没有短文件名，引擎无法打开：${windowsPath(bad)}。请把数据包移到纯英文路径下后重新登记`)
     }
+    const sourceInput = scope ? { path: scope.project, sha256: createHash('sha256').update(readFileSync(scope.project)).digest('hex') } : null
     const job = {
-      kind: 'image', label: name, successCodes: [0],
+      kind: 'image', label: name, successCodes: [ENGINE_EXIT.ok], dedupeKey, convergenceNodes: [],
       start() {
         // 输出目录名 = <运行名>_<时间戳>；时间戳为 UTC ISO 串，冒号和点换成连字符。
         const runId = new Date().toISOString().replace(/[:.]/g, '-')
@@ -314,19 +358,24 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         // FIX(2026-11-24 S5): build (= validate) the configuration first, so a failure leaves no empty output folder behind.
         const config = projects.buildEngineConfig(scene, { outputDir: job.outputDir, dataDir: dataDir() })
         mkdirSync(job.outputDir, { recursive: true })
-        const configPath = join(job.outputDir, 'run-config.json')
-        writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', 'utf8')
-        writeFileSync(join(job.outputDir, 'scene.json'), JSON.stringify(scene, null, 2) + '\n', 'utf8')
+        const mode = `pixel${config.temperature.mode}`
+        const configPath = join(job.outputDir, SEPROJECT_FILE)
+        writeFileSync(configPath, stringifyEngineProject(mode, { [mode]: config }), 'utf8')
         job.manifest = { kind: 'stream-image-run', schemaVersion: 2, runId, name, outputDir: windowsPath(job.outputDir), status: 'running',
-          mode: config.temperature.mode, overpass: config.overpass, startedAt: new Date().toISOString(), engine: windowsPath(engine()) }
+          mode: config.temperature.mode, overpass: config.overpass, startedAt: new Date().toISOString(), engine: windowsPath(engine()),
+          ...(sourceInput ? { sourceInput, projectPath: windowsPath(scope.project) } : {}),
+          computeBackend: 'native-cpu', ...pixelHistoryConfig(config) }
         writeManifest(job, {})
         for (const text of warnings) emit({ type: 'job-log', job: summary(job), level: 'warning', text: '警告：' + text })
-        launch(job, ['run', configPath])
+        // 清理超出保留策略的旧运行（默认保留最新 30 次、总量 ≤ 50 GB，见 server/run-retention.mjs）；后台进行，本次运行受保护。
+        void pruneRunsInBackground({ runsDirectory: root, protect: [runId, basename(job.outputDir)],
+          notify: (text) => emit({ type: 'job-log', job: summary(job), text }) })
+        launch(job, [configPath])
       },
       collect(status) {
         let result = null
         try { result = JSON.parse(readFileSync(join(job.outputDir, 'scene_summary.json'), 'utf8')) } catch {}
-        return { products: runProducts(job.outputDir, status), summary: result }
+        return { products: runProducts(job.outputDir, status), summary: result, convergenceNodes: job.convergenceNodes }
       }
     }
     return { ...enqueue(job), ...(warnings.length ? { warnings } : {}) }
@@ -348,6 +397,10 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     if (manifest?.kind !== 'stream-image-run' && manifest?.kind !== 'stream-scene-run') throw new Error('不是遥感影像模拟的输出目录')
     let result = null, config = null
     try { result = JSON.parse(readFileSync(join(outputDir, 'scene_summary.json'), 'utf8')) } catch {}
+    try {
+      const project = JSON.parse(readFileSync(join(outputDir, SEPROJECT_FILE), 'utf8').replace(/^\uFEFF/, ''))
+      if (project.format === SEPROJECT_FORMAT) config = project.modes?.[`pixel${manifest.mode || 'rt'}`] ?? null
+    } catch {}
     for (const file of ['run-config.json', 'scene-config.json']) {
       if (config) break
       try { config = JSON.parse(readFileSync(join(outputDir, file), 'utf8')) } catch {}
@@ -359,24 +412,27 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       finishedAt: manifest.finishedAt || null, mode: manifest.mode || 'rt', overpass: manifest.overpass || result?.overpass || null,
       // Shipped reference runs store the land-type path relative to the run folder so they survive being copied.
       typeFile: typeFile && !isAbsolute(typeFile) ? windowsPath(resolve(outputDir, typeFile)) : typeFile,
-      typeBand,
+      typeBand, convergenceNodes: manifest.convergenceNodes || [],
       products: runProducts(outputDir, manifest.status), summary: result, config }
   }
 
   // 作用：列出输出根目录下的运行记录（含 run-manifest.json 的子目录），按开始时间倒序，最多 50 条。
+  // 只读 run-manifest.json：scene_summary 与 run-config 可能很大，列表阶段不需要它们（runInfo 需要时再读）。
   function listRuns(root) {
     const directory = resolve(normalizeHostPath(String(root || defaultOutputRoot()).trim()))
     if (!existsSync(directory)) return []
-    const runs = []
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !existsSync(join(directory, entry.name, 'run-manifest.json'))) continue
-      // DEFERRED[低] 性能: 列表只需要 manifest 字段，却对每个目录完整同步解析 scene_summary 与 run-config（目录多时阻塞事件循环），而且全部读完才截取 50 条；建议：列表只读 run-manifest.json，先按目录名/mtime 排序截断再读
+    const entries = []
+    for (const outputDir of runDirectories(directory)) {
+      const manifestPath = join(outputDir, 'run-manifest.json')
       try {
-        const run = readRun(join(directory, entry.name))
-        runs.push({ outputDir: run.outputDir, name: entry.name, status: run.status, startedAt: run.startedAt, mode: run.mode })
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+        if (!manifest?.runId) continue
+        entries.push({ outputDir: windowsPath(outputDir), name: basename(outputDir), status: manifest.status,
+          startedAt: manifest.startedAt, mode: manifest.mode || 'rt' })
       } catch {}
     }
-    return runs.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt))).slice(0, 50)
+    // 先排序截断，避免为几百个历史目录都做完整解析。
+    return entries.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt))).slice(0, 50)
   }
 
   // 模块：气象数据包（ERA5 / 通用强迫包）的登记、列表与检查。
@@ -458,7 +514,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     } else args = ['era5-register', index, '--product', product]
     // Windows CreateProcess limits the command line to ~32767 chars.  A
     // year of daily/hourly NetCDF files easily exceeds it, so switch to a
-    // file list understood by stream.exe (--files-from).
+    // file list understood by the engine (--files-from).
     const fileArgs = files.map(windowsPath)
     const inlineLength = [...args, ...fileArgs].reduce((sum, value) => sum + String(value).length + 3, 0)
     if (inlineLength > 30_000) {
@@ -619,13 +675,23 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // 模块：文件/目录浏览对话框。Windows 下用 PowerShell（-STA）弹出系统对话框，
   // 其他平台提示直接粘贴路径。kind 决定过滤器与是否多选。
   // ---------- dialogs ----------
+  // 作用：文件/目录选择对话框。同一时间只允许一个对话框：重复点击复用进行中的 Promise，
+  // 而不是再起一个 PowerShell；90 s 未操作则超时取消（execFile 的 timeout 会结束进程）。
+  let pendingPick = null
   function pick(kind) {
+    if (pendingPick) return pendingPick
+    pendingPick = runPick(kind).finally(() => { pendingPick = null })
+    return pendingPick
+  }
+
+  function runPick(kind) {
     if (process.platform !== 'win32') throw new Error('浏览选择仅在 Windows 上可用，请直接粘贴绝对路径')
     const filters = {
       file: ['选择栅格文件', '栅格 (*.tif;*.tiff;*.img;*.dat;*.nc;*.h5;*.hdf)|*.tif;*.tiff;*.img;*.dat;*.nc;*.h5;*.hdf|所有文件 (*.*)|*.*', false],
       project: ['打开遥感影像模拟工程', 'STREAM 工程 (*.json)|*.json|所有文件 (*.*)|*.*', false],
       era5: ['选择逐小时气象强迫 NetCDF 文件（可多选，覆盖一天到一年均可；ERA5 / ERA5-Land 为用例）', 'NetCDF (*.nc;*.nc4)|*.nc;*.nc4|所有文件 (*.*)|*.*', true],
       station: ['选择气象站点 CSV 文件（可多选）', 'CSV (*.csv;*.txt;*.dat)|*.csv;*.txt;*.dat|所有文件 (*.*)|*.*', true],
+      coefficients: ['选择分裂窗系数文件', '系数 (*.json;*.txt)|*.json;*.txt|所有文件 (*.*)|*.*', false],
       metadata: ['选择气象强迫元数据文件', '元数据 (*.json)|*.json|所有文件 (*.*)|*.*', false]
     }
     const script = kind === 'folder' ? [
@@ -642,10 +708,11 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       `$dialog.Multiselect = $${filters[kind][2] ? 'true' : 'false'}`,
       'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $dialog.FileNames | ForEach-Object { Write-Output $_ } }'
     ]
-    // DEFERRED[低] 资源泄漏: 选择对话框进程既没有超时也不限并发；对话框被主窗口挡住或用户不操作时 HTTP 请求一直挂起，重复点击会同时弹出多个 PowerShell 进程；建议：同一时间只允许一个对话框（复用进行中的 Promise），并给 execFile 设置 timeout
+    // 选择对话框：同一时间只允许一个，90 s 超时（见 pick / runPick）。
     return new Promise((resolveChoice, reject) => {
       execFile('powershell.exe', ['-NoProfile', '-STA', '-Command', '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ' + script.join('; ')],
-        { windowsHide: false, encoding: 'utf8', maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        { windowsHide: false, encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 90_000 }, (error, stdout, stderr) => {
+          if (error?.killed) return reject(new Error('选择对话框超过 90 s 未操作，已取消'))
           if (error) return reject(new Error(String(stderr || '').trim() || error.message))
           resolveChoice(String(stdout || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
         })
@@ -689,7 +756,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     'POST /api/stream/forcing/metadata/save': (data) => saveProjectMetadata(data),
     'POST /api/stream/forcing/metadata/read': (data) => readProjectMetadata(data),
     'POST /api/stream/pick': async (data) => {
-      const kind = ['folder', 'project', 'era5', 'station', 'metadata'].includes(data.kind) ? data.kind : 'file'
+      const kind = ['folder', 'project', 'era5', 'station', 'metadata', 'coefficients'].includes(data.kind) ? data.kind : 'file'
       const paths = await pick(kind)
       return paths.length ? { path: paths[0], paths } : { cancelled: true }
     }
@@ -710,7 +777,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const route = routes[`${request.method} ${url.pathname}`]
     if (!route) return false
     try { return json(response, 200, await route(request.method === 'GET' ? {} : await body(request))) }
-    catch (error) { return json(response, 400, { error: error.message }) }
+    catch (error) { return json(response, 400, { error: error.message, ...(error.code ? { code: error.code } : {}) }) }
   }
 
   // 作用：服务退出前的收尾：清空队列，停止当前引擎进程（Windows 结束整个进程树）。

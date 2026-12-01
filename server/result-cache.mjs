@@ -40,6 +40,12 @@ export function resultCacheLimitBytes(env = process.env) {
   return Number.isFinite(megabytes) && megabytes > 0 ? Math.floor(megabytes * 1024 * 1024) : 0
 }
 
+export function resultCacheBudgets(workerCount, env = process.env) {
+  const total = resultCacheLimitBytes(env)
+  const share = Math.floor(total / (workerCount + 1))
+  return { main: total - share * workerCount, worker: workerCount ? share : 0 }
+}
+
 // 模块：文件身份（缓存键的组成部分）。
 // 文件身份：解析后的绝对路径 + mtime + size。文件不存在时返回 null。
 export function fileStamp(path) {

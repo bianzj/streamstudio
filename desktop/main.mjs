@@ -179,7 +179,7 @@ function stopServerProcess(record, timeoutMs = 5000) {
 
 // 作用：组装服务进程的环境变量。
 // 输入：root = 资源根目录（打包后为 resourcesPath，开发时为源码根）；dataRoot = 用户数据根。
-// 要点：把 <root>/engine 放到 PATH 最前，使 histream 等引擎及其 DLL 能被找到；
+// 要点：把 <root>/engine 放到 PATH 最前，使 stream-engine.exe 及其 DLL 能被找到；
 // STREAM_STUDIO_SERVER_AUTOSTART=0 让 server.mjs 不自行监听，由 server-process.mjs 控制。
 function serverEnvironment(root, dataRoot) {
   const env = { ...process.env }

@@ -21,6 +21,27 @@
 // ==========================================================================
 
 import { normalizeSpecular, meshSpecular } from './material-specular.js'
+import { DEFAULT_MAX_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from './energy-convergence.js'
+
+export const LIBERTY_FIELDS = [
+  { key: 'cellDiameter', label: '平均细胞直径（µm）', value: 40, min: 0, exclusiveMin: true },
+  { key: 'airSpace', label: '细胞间隙散射参数', value: 0.045, min: 0, max: 0.5, exclusiveMin: true },
+  { key: 'needleThickness', label: '针叶光学厚度（等效层数）', value: 1.6, min: 1, max: 10 },
+  { key: 'baselineAbsorption', label: '基线吸收', value: 0.0006, min: 0 },
+  { key: 'albinoAbsorption', label: '脱色针叶吸收系数', value: 2, min: 0 },
+  { key: 'chlorophyll', label: '叶绿素含量（mg/m²）', value: 200, min: 0 },
+  { key: 'water', label: '含水量（g/m²）', value: 100, min: 0 },
+  { key: 'ligninCellulose', label: '木质素与纤维素（g/m²）', value: 40, min: 0 },
+  { key: 'nitrogen', label: '氮含量（g/m²）', value: 1, min: 0 }
+]
+
+function invalidLibertyParameter(params = {}) {
+  return LIBERTY_FIELDS.find(({ key, value, min, max, exclusiveMin }) => {
+    const input = Math.fround(Number(params?.[key] ?? value))
+    return !Number.isFinite(input) || input < min || (exclusiveMin && input === min) ||
+      (max !== undefined && input > max)
+  })?.key
+}
 
 // 模块：工程格式常量与模式列表。
 // PROJECT_SCHEMA_VERSION 为当前工程 schema 版本；PROJECT_MODES 为工程支持的计算模式（带 e 前缀的内部名）。
@@ -62,6 +83,7 @@ export function normalizeTerrainEnvironment(source = {}) {
   return result
 }
 export const MAX_SENSOR_BANDS = 800
+export const normalizeComputeBackend = (value) => ['gpu', 'auto', 'cpu', 'native-cpu'].includes(value) ? value : 'gpu'
 // control.cpuThreads: default 32; engines clamp it to the machine's logical processors.
 export const DEFAULT_CPU_THREADS = 32
 export const normalizeCpuThreads = (value) => {
@@ -741,6 +763,7 @@ export function createMaterialPresets() {
       { name: 'senescent_crop_leaf', label: '衰老作物叶片', model: 'Prospect', reflectance: '0.18', transmittance: '0.09', refTir: 0.045, tauTir: 0, params: { Cab: 8, Cw: 0.004, Cdm: 0.02, Cs: 0.2, N: 1.8 } },
       { name: 'broadleaf_tree_leaf', label: '阔叶树叶片', model: 'Prospect', reflectance: '0.07', transmittance: '0.04', refTir: 0.025, tauTir: 0, params: { Cab: 52, Cw: 0.016, Cdm: 0.012, Cs: 0, N: 1.55 } },
       { name: 'conifer_needle', label: '针叶树针叶', model: 'Prospect', reflectance: '0.09', transmittance: '0.025', refTir: 0.035, tauTir: 0, params: { Cab: 38, Cw: 0.011, Cdm: 0.016, Cs: 0, N: 1.75 } },
+      { name: 'pine_needle_liberty', label: '松针（LIBERTY）', model: 'Liberty', refTir: 0.035, tauTir: 0, params: Object.fromEntries(LIBERTY_FIELDS.map(({ key, value }) => [key, value])) },
       { name: 'tree_wood', label: '树干与树枝木质部', model: 'custom', reflectance: '0.18', transmittance: '0.0', refTir: 0.06, tauTir: 0, params: {} },
       { name: 'soil_dry_spectral', label: '干燥壤土光谱', model: 'BSM', reflectance: '0.28', transmittance: '0.0', refTir: 0.07, tauTir: 0, params: { SMC: 8, BSMBrightness: 0.68, BSMlat: 25, BSMlon: 45 } },
       { name: 'soil_wet_spectral', label: '湿润壤土光谱', model: 'BSM', reflectance: '0.12', transmittance: '0.0', refTir: 0.035, tauTir: 0, params: { SMC: 38, BSMBrightness: 0.35, BSMlat: 25, BSMlon: 45 } },
@@ -957,7 +980,7 @@ export function createDefaultProject(options = {}) {
         cruiseCount: 20,
         image: true, process: false, radiationProcess: false, energyProcess: false, temperature: true, albedo: false
       },
-      // 运行控制节：采样数、深度、计算后端（gpu/cpu）、线程数、质量档位及各模式的迭代/步数上限。
+      // 运行控制节：采样数、深度、计算后端、线程数、质量档位及各模式的迭代/步数上限。
       control: {
         depth: 4, raytracingDepth: 16, samples: 32, gpu: 0, specularEnabled: true,
         // RayTracing 采样器与随机种子（2026-11-26）：'sobol' = Owen 置乱 Sobol（缺省），'legacy' = 旧 PCG 序列
@@ -999,6 +1022,7 @@ export function createDefaultProject(options = {}) {
         // in 9-12 coupling iterations at 0.8 versus 16-19 at the former 0.5;
         // 1.0 is faster still but takes multi-kelvin steps on dense canopies.
         couplingIterations: options.mode === 'eFacetEB' ? 60 : 20, temperatureTolerance: 0.05, temperatureRelaxation: 0.8,
+        maxUnconvergedFraction: DEFAULT_MAX_UNCONVERGED_FRACTION,
         // 新建 VoxelEB 工程默认开启 Monin–Obukhov 稳定度迭代（回归：收敛稳定、耗时 +0–10%）；
         // FacetEB 仍默认中性。旧工程缺字段按 false（中性）处理，见 normalizeProject。
         stabilityCorrection: options.mode === 'eVoxelEB',
@@ -1330,9 +1354,9 @@ export function normalizeProject(value = {}) {
         skyboxEnabled: Boolean(configuration.control?.skyboxEnabled),
         facetBackend: ['cpu', 'auto'].includes(configuration.control?.facetBackend)
           ? configuration.control.facetBackend : 'gpu',
-        computeBackend: ['cpu', 'auto'].includes(configuration.control?.computeBackend)
-          ? configuration.control.computeBackend : 'gpu',
+        computeBackend: normalizeComputeBackend(configuration.control?.computeBackend),
         cpuThreads: normalizeCpuThreads(configuration.control?.cpuThreads),
+        maxUnconvergedFraction: configuration.control?.maxUnconvergedFraction ?? DEFAULT_MAX_UNCONVERGED_FRACTION,
         radiationSolver: configuration.control?.radiationSolver === 'traditional'
           ? 'traditional' : 'accelerated',
         spectralAccelerationWidth: Math.max(1, Math.min(1000, number(
@@ -1497,6 +1521,8 @@ export function validateProject(value) {
   // 步骤 2：以下检查都针对规范化后的工程 c = project.configuration。
   const project = normalizeProject(value)
   const c = project.configuration
+  if (['eFacetEB', 'eVoxelEB'].includes(project.mode) && !isMaxUnconvergedFraction(c.control.maxUnconvergedFraction))
+    errors.push('未收敛可疑阈值须在 1%–100% 之间')
   if (!(c.scene.x > 0) || !(c.scene.y > 0) || !(c.scene.height >= 0)) errors.push('场景尺寸无效')
   if (![c.scene.offsetX, c.scene.offsetY, c.scene.offsetZ].every(Number.isFinite)) errors.push('场景 XYZ 偏移必须为有效数值')
   if (!(c.scene.voxel > 0)) errors.push('体素尺寸必须大于 0')
@@ -1615,7 +1641,12 @@ export function validateProject(value) {
   }
   // 步骤 5：光谱检查：开孔率与纹理仅支持 custom/TXT 光谱；分类纹理需 PNG、类别光谱存在且不能嵌套分类纹理。
   for (const s of c.spectra) {
-    if (surfaceOpenness(s) > 0 && (s.model === 'Prospect' || s.model === 'BSM')) errors.push('开孔率仅支持自定义或导入 TXT 光谱：' + s.name)
+    const modeled = ['Prospect', 'Liberty', 'BSM'].includes(s.model)
+    if (s.model === 'Liberty') {
+      const invalid = invalidLibertyParameter(s.params)
+      if (invalid) errors.push(`LIBERTY 参数无效（${invalid}）：${s.name}`)
+    }
+    if (surfaceOpenness(s) > 0 && modeled) errors.push('开孔率仅支持自定义或导入 TXT 光谱：' + s.name)
     const classTexture = s.classTexture
     if (classTexture?.enabled) {
       if (!/\.png$/i.test(classTexture.fileName)) errors.push('分类纹理需为 PNG 图像：' + s.name)
@@ -1630,7 +1661,7 @@ export function validateProject(value) {
     const opennessTexture = s.opennessTexture
     if (opennessTexture?.enabled) {
       if (!/\.png$/i.test(opennessTexture.fileName)) errors.push('开孔率纹理需为 PNG 图像：' + s.name)
-      if (s.model === 'Prospect' || s.model === 'BSM') errors.push('开孔率纹理仅支持自定义或导入 TXT 光谱：' + s.name)
+      if (modeled) errors.push('开孔率纹理仅支持自定义或导入 TXT 光谱：' + s.name)
     }
   }
   return { valid: errors.length === 0, errors, project }
@@ -1689,7 +1720,7 @@ function objectXml(item, index, resolvePath = (value) => value) {
 // 说明：common 为所有类型共用的镜面、反/透射率、热红外（tau_TIR/ref_TIR）和物理纹理字段；
 //   反/透射率可为空格或逗号分隔的逐波段字符串，缺省 0.20 / 0.0；Prospect/BSM 各自追加模型参数。
 function spectrumXml(item, index, resolvePath = (value) => value) {
-  const model = ['custom', 'Prospect', 'BSM', 'file'].includes(item.model) ? item.model : 'custom'
+  const model = ['custom', 'Prospect', 'Liberty', 'BSM', 'file'].includes(item.model) ? item.model : 'custom'
   const texture = item.physicalTexture || {}
   const specular = normalizeSpecular(item.specular)
   const textureFile = texture.fileName ? resolvePath(texture.fileName) : ''
@@ -1697,6 +1728,10 @@ function spectrumXml(item, index, resolvePath = (value) => value) {
   const common = `<specularEnabled>${specular.enabled ? 1 : 0}</specularEnabled><specularFraction>${specular.fraction}</specularFraction><specularRoughness>${specular.roughness}</specularRoughness><reflectance>${xmlEscape(optical(item.reflectance, '0.20'))}</reflectance><transmittance>${xmlEscape(optical(item.transmittance, '0.0'))}</transmittance>\n        <tau_TIR>${number(item.tauTir, 0)}</tau_TIR><ref_TIR>${number(item.refTir, 0.05)}</ref_TIR>${item.refTirWet === null || item.refTirWet === undefined || item.refTirWet === '' ? '' : `<ref_TIR_wet>${number(item.refTirWet, -1)}</ref_TIR_wet>`}\n        <physicalTextureEnabled>${texture.enabled ? 1 : 0}</physicalTextureEnabled><physicalTextureFile>${xmlEscape(textureFile)}</physicalTextureFile><physicalTextureStrength>${Math.max(0, Math.min(1, number(texture.strength, 0.2)))}</physicalTextureStrength><physicalTextureRepeatSize>${Math.max(0.01, number(texture.repeatSize, 2))}</physicalTextureRepeatSize>`
   const params = item.params || {}
   if (model === 'Prospect') return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="Prospect">\n        ${common}\n        <Cab>${number(params.Cab, 40)}</Cab><Cw>${number(params.Cw, 0.01)}</Cw><Cdm>${number(params.Cdm, 0.01)}</Cdm><Cs>${number(params.Cs, 0)}</Cs><N>${number(params.N, 1.5)}</N>\n      </spectral>`
+  if (model === 'Liberty') {
+    const fields = LIBERTY_FIELDS.map(({ key, value }) => `<${key}>${number(params[key] ?? value, value)}</${key}>`).join('')
+    return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="Liberty">\n        ${common}\n        ${fields}\n      </spectral>`
+  }
   if (model === 'BSM') return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="BSM">\n        ${common}\n        <SMC>${number(params.SMC, 25)}</SMC><BSMBrightness>${number(params.BSMBrightness, 0.5)}</BSMBrightness><BSMlat>${number(params.BSMlat, 25)}</BSMlat><BSMlon>${number(params.BSMlon, 45)}</BSMlon>\n      </spectral>`
   if (model === 'file') return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="file">\n        ${common}<spectral_file>${xmlEscape(resolvePath(item.fileName || ''))}</spectral_file>\n      </spectral>`
   return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="custom">\n        ${common}<spectral_file>${xmlEscape(resolvePath(item.fileName || ''))}</spectral_file>\n      </spectral>`
@@ -1859,13 +1894,14 @@ export function projectToXml(value, paths = {}) {
     <periodicNeighborCount>${Math.max(0, Math.min(20, Math.round(number(c.control.periodicTraversalCount, 0))))}</periodicNeighborCount>
     <skyboxEnabled>${c.control.skyboxEnabled ? 1 : 0}</skyboxEnabled>
     <facetBackend>${['cpu', 'auto'].includes(c.control.facetBackend) ? c.control.facetBackend : 'gpu'}</facetBackend>
-    <computeBackend>${['cpu', 'auto'].includes(c.control.computeBackend) ? c.control.computeBackend : 'gpu'}</computeBackend>
+    <computeBackend>${c.control.computeBackend}</computeBackend>
     <cpuThreads>${normalizeCpuThreads(c.control.cpuThreads)}</cpuThreads>
     <radiationSolver>${c.control.radiationSolver === 'accelerated' ? 'accelerated' : 'traditional'}</radiationSolver>
     <spectralAccelerationWidth>${Math.max(1, Math.min(1000, number(c.control.spectralAccelerationWidth, 100)))}</spectralAccelerationWidth>
     <GPU>${number(c.control.gpu, 0)}</GPU>
     <couplingIterations>${number(c.control.couplingIterations, project.mode === 'eFacetEB' ? 60 : 20)}</couplingIterations>
     <temperatureTolerance>${number(c.control.temperatureTolerance, 0.05)}</temperatureTolerance>
+    <maxUnconvergedFraction>${number(c.control.maxUnconvergedFraction, DEFAULT_MAX_UNCONVERGED_FRACTION)}</maxUnconvergedFraction>
     <stabilityCorrection>${c.control.stabilityCorrection === true ? 1 : 0}</stabilityCorrection>
     ${c.control.urbanAerodynamics ? `<urbanBuildingHeight>${number(c.control.urbanAerodynamics.buildingHeight, 0)}</urbanBuildingHeight><urbanStreetWidth>${number(c.control.urbanAerodynamics.streetWidth, 0)}</urbanStreetWidth>` : ''}
     <temperatureRelaxation>${number(c.control.temperatureRelaxation, 0.8)}</temperatureRelaxation>

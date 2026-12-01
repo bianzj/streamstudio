@@ -1,15 +1,23 @@
 // ==========================================================================
 // 文件：stream-server-test-helpers.mjs
 // 功能：STREAM 服务端测试共用的夹具：不经 socket 直接驱动路由表（makeService），以及“假引擎”
-//   （node.exe 副本冒充 stream.exe，运行引擎目录下的无扩展名脚本 run）。
+//   （用 node.exe 模拟 stream-engine.exe 的启动和退出）。
 // 使用者：test-stream-server-bugs-20261124.mjs、test-stream-server-review-20261124.mjs。
 // ==========================================================================
 
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { after } from 'node:test'
 import { createStreamService } from '../server/stream/index.mjs'
 
 const identity = (path) => path
+const initialNodeOptions = process.env.NODE_OPTIONS
+let usingFakeEngine = false
+after(() => {
+  if (!usingFakeEngine) return
+  if (initialNodeOptions === undefined) delete process.env.NODE_OPTIONS
+  else process.env.NODE_OPTIONS = initialNodeOptions
+})
 
 // 作用：创建服务实例，返回 { service, call, events }。
 //   call(method, path, data) 把 data 作为请求体直接调用 service.handle，返回 json() 回调捕获的 { status, payload }；
@@ -31,14 +39,16 @@ export async function makeService({ resourceRoot, modelRoot, documentsRoot }) {
   return { service, call, events }
 }
 
-// 作用：在 root/<name> 下建一个最小的假引擎资源目录（engine/stream.exe = node 副本、stream-defined/classes.json、
-//   engine/run = script），返回资源根目录；引擎被调用时执行 `node run <配置文件>`。
+// 用预加载脚本替换 Node 主入口，使项目路径仍按引擎的命令行参数传给测试脚本。
 export function fakeEngine(root, name, script) {
   const resource = join(root, name)
   mkdirSync(join(resource, 'engine', 'stream-defined'), { recursive: true })
-  copyFileSync(process.execPath, join(resource, 'engine', 'stream.exe'))
+  copyFileSync(process.execPath, join(resource, 'engine', 'stream-engine.exe'))
   writeFileSync(join(resource, 'engine', 'stream-defined', 'classes.json'), '{}')
-  writeFileSync(join(resource, 'engine', 'run'), script)
+  writeFileSync(join(resource, 'engine', 'fake-engine-run.cjs'), script)
+  writeFileSync(join(resource, 'engine', 'fake-engine.cjs'), 'require("node:module").runMain = () => require("./fake-engine-run.cjs")\n')
+  process.env.NODE_OPTIONS = [initialNodeOptions, '--require ./fake-engine.cjs'].filter(Boolean).join(' ')
+  usingFakeEngine = true
   return resource
 }
 
