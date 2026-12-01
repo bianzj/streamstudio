@@ -5,7 +5,7 @@
 # 主要步骤（main）：
 #   1. 生成 0.25 m 水平草叶网格 grass-025m.obj（72 x 72 方格，每格 2 个三角形，高 0.25 m）；
 #   2. 对每个场景，复制其工程到 refinement-025m/<场景>，把草叶 OBJ 换成细网格、气象截止到 37 个节点；
-#   3. 记录引擎与输入 SHA-256 后调用 histream.exe（eFacetEB），把状态写入 run-manifest.json。
+#   3. 记录引擎与输入 SHA-256 后调用 stream-engine.exe（eFacetEB），把状态写入 run-manifest.json。
 # 数据流：ROOT/scenarios/<场景>/project.json + 原模型/位置/气象 → ROOT/refinement-025m/<场景>/output，
 #         随后由 pv_layout005.py 的 spatial() 读取。
 # 与其他文件的关系：ROOT、ENGINE、obj、dump、sha 来自 pv_case005.py。

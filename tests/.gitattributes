@@ -1,0 +1,12 @@
+# 研究案例（001-maize 的多工程文件、002–004、inputs）：保留输入与发布字节，用于 SHA-256 清单。
+* -text
+inputs/** binary
+# 原内置示例（2026-11-27 并入 tests/）：沿用仓库默认的行尾规范化。
+001-maize/crop_gpp_npp/** text=auto
+002-rainforest/forest/** text=auto
+003-urban/urban_block/** text=auto
+005-modis-beijing-eb/** text=auto
+006-landsat-beijing-eb/** text=auto
+007-beijing-multisensor/** text=auto
+catalog.json text=auto
+README.md text=auto

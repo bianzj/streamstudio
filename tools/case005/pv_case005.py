@@ -1,7 +1,7 @@
 # ==========================================================================
 # 文件：pv_case005.py
 # 功能：案例005（理想化光伏草场）的准备与运行：生成光伏板/草叶网格、位置文件、理想化日变化气象，
-#       基于模板工程派生“无光伏草场”和“光伏草场”两个 eFacetEB 工程，并用原生 histream.exe 运行。
+#       基于模板工程派生“无光伏草场”和“光伏草场”两个 eFacetEB 工程，并用原生 stream-engine.exe 运行。
 # 主要模块/步骤：
 #   1. 常量：ROOT（案例目录）、SOURCE（模板工程）、ENGINE（引擎可执行文件）；
 #   2. dump/sha/obj：写 JSON、算 SHA-256、把三角形列表写成 OBJ（含坐标系换算）；
@@ -9,7 +9,7 @@
 #      写两个场景工程、provenance/design.json 与实施记录；
 #   4. run()：依次运行 grass、pv_grass，记录引擎与输入哈希及起止时间到 run-manifest.json。
 # 用法：python pv_case005.py prepare 或 python pv_case005.py run（入口按命令行第一个参数调用同名函数）。
-# 数据流：模板工程 + 设计参数 → ROOT/{models,positions,meteorology,scenarios} → histream.exe
+# 数据流：模板工程 + 设计参数 → ROOT/{models,positions,meteorology,scenarios} → stream-engine.exe
 #         → ROOT/runs/<场景>/output/faceteb.json 等。
 # 与其他文件的关系：ROOT、dump、sha 被本目录其他脚本引入；export_case005.mjs 渲染本脚本产出的状态。
 # 约定：设计坐标为（东, 北, 上），单位 m；写入 OBJ 时换算为 HiStream 坐标（+X 北、+Y 上、+Z 东）；
@@ -23,7 +23,7 @@ import numpy as np
 ROOT = pathlib.Path('D:/cases/StreamStudio/case005')  # ASCII alias to canonical D: case; native Windows path encoding.
 SOURCE = pathlib.Path('D:/cases/StreamStudio/发布整理归档/20261101-开发与研究资料/案例/培训案例/倾斜光伏板/project.json')
 if (ROOT/'provenance/source-template.json').exists(): SOURCE=ROOT/'provenance/source-template.json'
-ENGINE = pathlib.Path('C:/work/streamstudio/models/bin_x64/Release/histream.exe')
+ENGINE = pathlib.Path('C:/work/streamstudio/models/bin_x64/Release/stream-engine.exe')
 # 作用：写 JSON（UTF-8，缩进 2，保留中文），必要时先建父目录。
 def dump(p, v):
     p.parent.mkdir(parents=True, exist_ok=True)

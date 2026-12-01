@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：generate-forest-example.mjs
 // 功能：基于“真实 100 m 森林”布局（20 棵蓝花楹 + 200 株漆树灌木）生成内置示例工程，两种变体：
-//   - 默认：VoxelEB，输出温度、GPP、NPP（assets/examples/forest）
+//   - 默认：VoxelEB，输出温度、GPP、NPP（tests/002-rainforest/forest）
 //   - --vehicles：RayTracing，在林间空地摆放 11 辆车（1 辆裸车 + 5 辆遮阳棚下 + 5 辆苫布覆盖），
 //     100 个连续波段高光谱影像
 // 主要步骤：

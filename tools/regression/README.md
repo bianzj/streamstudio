@@ -1,6 +1,6 @@
 # HiStream 引擎回归测试
 
-用内置示例（`assets/examples`）冻结一组覆盖五种模式的算例，用两版引擎在**完全相同的输入**上运行并对比结果与耗时。改引擎（尤其是着色器或求解器）前后都应跑一遍。
+用内置示例（`tests/` 下，见 `cases.mjs` 的 `EXAMPLE_DIRS`）冻结一组覆盖五种模式的算例，用两版引擎在**完全相同的输入**上运行并对比结果与耗时。改引擎（尤其是着色器或求解器）前后都应跑一遍。
 
 | 脚本 | 作用 |
 |---|---|
@@ -27,6 +27,8 @@ python -I tools/regression/compare.py D:\histream-regression base new --toleranc
 ```
 
 只跑部分算例：在命令末尾列出算例名，例如 `... run.mjs D:\r new veb_urban feb_urban`。
+
+批次退出码为 0 表示已请求的算例均成功退出。缺少冻结输入、没有可运行算例、启动失败、超时或引擎返回非零时，批次返回 1。对实际启动的算例，查看运行目录里的 `result.json`、`stdout.txt` 和 `stderr.txt` 以获取引擎原始状态。
 
 临时参数覆盖：`$env:REGRESSION_SET='configuration.control.samples=256;configuration.control.periodicTraversalCount=8'`。
 

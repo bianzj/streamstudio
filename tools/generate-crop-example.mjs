@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：generate-crop-example.mjs
-// 功能：生成内置示例 assets/examples/crop_gpp_npp（20 m × 20 m 玉米田，VoxelEB，GPP/NPP 演示）。
+// 功能：生成内置示例 tests/001-maize/crop_gpp_npp（20 m × 20 m 玉米田，VoxelEB，GPP/NPP 演示）。
 // 主要步骤：
 //   1. 生成 12×12 = 144 株的位置文件 positions/maize_field_position.txt（株距 1.2 m，
 //      带确定性的缩放与旋转扰动）
@@ -8,7 +8,7 @@
 //   3. 用 createDefaultProject 创建 eVoxelEB 工程，覆盖场景/光照/传感器/控制/气象参数
 //   4. 添加玉米冠层（canopy）与玉米 OBJ 对象（网格分布 12×12）
 //   5. 写出 project.json 与 README.md
-// 输出：assets/examples/crop_gpp_npp/{project.json,README.md,positions/,meteorology/}。
+// 输出：tests/001-maize/crop_gpp_npp/{project.json,README.md,positions/,meteorology/}。
 // 约定：长度 m；时间步长 dTime = 1800 s；位置文件每行为 北向 x、东向 z、高度 y、缩放、旋转角（度），
 //   详见下方位置文件处的原有注释；project.json 中的相对路径以示例目录为基准。
 // 与其他文件：依赖 src/renderer/src/project-schema.js；需要已构建的 models/bin_x64/Release/defined/

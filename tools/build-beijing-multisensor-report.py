@@ -13,7 +13,7 @@
 #   3. 排版：封面标题块 + “本案例做到了什么” → 1 目的与场景 → 2 传感器与波段表（含数据依据）→ 3 方法
 #      → 4 结果与分析（EB、实验 A/B/C，每节先给结论）→ 5 适用范围与后续工作 → 6 可复现步骤 → 附录出处，
 #      经 reportlab 输出 PDF。
-# 数据流：assets/examples/beijing_multisensor/{results,reference,sensors.json} + tables/*
+# 数据流：tests/007-beijing-multisensor/{results,reference,sensors.json} + tables/*
 #         → figures/*.png → report.pdf。
 # 运行：C:\work\miniconda\python.exe -I -X utf8 tools\build-beijing-multisensor-report.py [--source reference|run] [--skip-figures]
 # 依赖：reportlab、Pillow、numpy、matplotlib、osgeo（出图时用）；字体 C:\Windows\Fonts\Deng.ttf / Dengb.ttf。
@@ -649,7 +649,7 @@ def section_repro(data: dict) -> list:
     story = [P("6　可复现步骤", "h1"),
              P("在仓库根目录（Windows PowerShell）依次运行："),
              CODE([f"# 1. 运行 {runs} 次引擎并汇总（输出到指定目录；加 --write-reference 刷新 reference/ 精简结果与 results/*.csv）",
-                   "node assets\\examples\\beijing_multisensor\\run_all.mjs --out &lt;输出目录&gt; [--write-reference]",
+                   "node tests\\007-beijing-multisensor\\run_all.mjs --out &lt;输出目录&gt; [--write-reference]",
                    "# 2. 只用仓库内 reference/ 重建全部配图与本报告 PDF",
                    "python tools\\build-beijing-multisensor-report.py",
                    "# 可选：用完整运行输出重画（额外生成 EB 通量图，并刷新亮温-LST 差表与分地类统计表）",

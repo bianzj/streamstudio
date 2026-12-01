@@ -2,7 +2,7 @@
 # 文件：plot-beijing-multisensor.py
 # 功能：为「北京市 · 光学与热红外多传感器观测模拟」案例生成报告配图（PNG，每张宽高均 < 3000 px）。
 # 数据源（--source）：
-#   reference（缺省）：只用 assets/examples/beijing_multisensor/reference/ 里的精简结果
+#   reference（缺省）：只用 tests/007-beijing-multisensor/reference/ 里的精简结果
 #       （组分温度 components.tif、各传感器 *_optical.tif(float16)、*_tir_bt.tif、results/*.csv），可在仓库内复现；
 #   run：用 run_all.mjs 的完整输出目录（--run-dir，缺省 C:\work\streamsim\scratch\bj_multisensor\run），
 #       额外生成 EB 通量图，并用 tir_surface_temperature.tif 写出 tables/tir_bt_minus_lst.csv

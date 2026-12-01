@@ -2,10 +2,10 @@
 // 文件：run_scene_examples.mjs
 // 功能：端到端生成并运行“建筑 / 森林”两个 FacetEB 组分统计示例，再汇总出对照图与 CSV。
 // 主要步骤：
-//   1. 解析输出父目录，在其下建临时目录 component-scenes-*，并定位 histream.exe
+//   1. 解析输出父目录，在其下建临时目录 component-scenes-*，并定位 stream-engine.exe
 //   2. 对 building / forest 两个场景：用 createDefaultProject 构造 eFacetEB 工程（24×24 m，
 //      64 样本，深度 3，关闭周期邻域与流体），拷贝 OBJ 与位置文件，写 project.json 并校验
-//   3. 调用 histream.exe 运行 eFacetEB，日志写入 run.log
+//   3. 调用 stream-engine.exe 运行 eFacetEB，日志写入 run.log
 //   4. 调用 histream_statistics.py 对 output/process 做统计，输出到 statistics/
 //   5. 调用 scene_example_report.py 生成两场景对照图、汇总 CSV 与说明 TXT
 // 数据流：assets/obj-library 与 statistic/inputs 的气象 → <dest>/<场景>/{inputs,output,statistics}。
@@ -27,7 +27,7 @@ const parent = path.resolve(process.argv[2] || path.join(root, 'output'))
 fs.mkdirSync(parent, { recursive: true })
 const destination = fs.mkdtempSync(path.join(parent, 'component-scenes-'))
 // 步骤 1：优先使用安装目录 engine/ 下的引擎，其次用开发构建输出（Release）。
-const exe = [path.join(root, 'engine/histream.exe'), path.join(root, 'models/bin_x64/Release/histream.exe')]
+const exe = [path.join(root, 'engine/stream-engine.exe'), path.join(root, 'models/bin_x64/Release/stream-engine.exe')]
   .find(candidate => fs.existsSync(candidate))
 if (!exe) throw new Error('HiStream executable not found; build the engine or run from the installed resources/statistic folder')
 const python = process.env.STREAM_STUDIO_PYTHON || 'python'

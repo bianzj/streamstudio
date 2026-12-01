@@ -6,16 +6,16 @@
 
 ## 打开工程
 
-下载整个仓库后，复制 `tests/research-cases` 到全英文可写目录，保持 `inputs` 与各案例文件夹的相对关系，再在StreamStudio打开以下工程。输出写入工程目录下的 `output`。
+下载整个仓库后，复制 `tests` 到全英文可写目录，保持 `inputs` 与各案例文件夹的相对关系，再在StreamStudio打开以下工程。输出写入工程目录下的 `output`。
 
-- [project-stage-01.json](../../../tests/research-cases/001-maize/project-stage-01.json)
-- [project-stage-02.json](../../../tests/research-cases/001-maize/project-stage-02.json)
-- [project-stage-03.json](../../../tests/research-cases/001-maize/project-stage-03.json)
-- [project-stage-04.json](../../../tests/research-cases/001-maize/project-stage-04.json)
-- [project-vcmax-020.json](../../../tests/research-cases/001-maize/project-vcmax-020.json)
-- [project-vcmax-040.json](../../../tests/research-cases/001-maize/project-vcmax-040.json)
-- [project-vcmax-060.json](../../../tests/research-cases/001-maize/project-vcmax-060.json)
-- [project.json](../../../tests/research-cases/001-maize/project.json)
+- [stage-01/project.json](../../../tests/001-maize/stage-01/project.json)
+- [stage-02/project.json](../../../tests/001-maize/stage-02/project.json)
+- [stage-03/project.json](../../../tests/001-maize/stage-03/project.json)
+- [stage-04/project.json](../../../tests/001-maize/stage-04/project.json)
+- [vcmax-020/project.json](../../../tests/001-maize/vcmax-020/project.json)
+- [vcmax-040/project.json](../../../tests/001-maize/vcmax-040/project.json)
+- [vcmax-060/project.json](../../../tests/001-maize/vcmax-060/project.json)
+- [project.json](../../../tests/001-maize/project.json)
 
 本次上传仅核对输入文件与相对路径，未重新运行模型。完整历史原生结果和视频未纳入此仓库；图件为已归档结果，不能视为当前版本引擎的复算验收。
 

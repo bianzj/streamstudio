@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：prepare.mjs
-// 功能：回归测试第 1 步——用 assets/examples 的内置示例按 cases.mjs 的算例定义生成“冻结输入”，
+// 功能：回归测试第 1 步——用 tests/ 下的内置示例（EXAMPLE_DIRS）按 cases.mjs 的算例定义生成“冻结输入”，
 //       流程与 server.mjs 的 /api/run 预处理一致，使两版引擎在完全相同的输入上对比。
 // 主要步骤（逐算例）：
 //   1. 复制示例工程到 <workDir>/cases/<算例>/project，应用 positions / files 替换（位置文件、附加 OBJ）；
@@ -8,7 +8,7 @@
 //   3. 设置模式、气象时段 meteo、set 路径覆盖，追加 addSpectra/addMaterials/addObjects；
 //   4. 调 prepareRuntimeSceneProject 做实例筛选与裁切，把运行时输入复制到 input/；
 //   5. 把气象文件复制为 input/meteo.txt 并改写路径，写出冻结的 project.json 与 case.json。
-// 数据流：assets/examples + tools/regression/cases.mjs → <workDir>/cases/<算例>/{project,input,case.json}。
+// 数据流：tests/<示例目录> + tools/regression/cases.mjs → <workDir>/cases/<算例>/{project,input,case.json}。
 // 与其他文件的关系：cases.mjs 提供算例定义；run.mjs 用 input/ 运行；compare.py 对比结果。
 //       依赖 src/renderer/src/project-schema.js、project-unified.js 与 tools/runtime-scene.mjs。
 // 用法：node tools/regression/prepare.mjs <workDir> [算例名 ...]；示例或本脚本规范化逻辑变化后需重做并重跑基线。
@@ -21,7 +21,7 @@
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { CASES } from './cases.mjs'
+import { CASES, EXAMPLE_DIRS } from './cases.mjs'
 
 const STUDIO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const ROOT = pathToFileURL(STUDIO + '/').href
@@ -50,7 +50,9 @@ for (const name of names) {
   if (existsSync(caseDir)) rmSync(caseDir, { recursive: true, force: true })
   const projectCopy = join(caseDir, 'project')
   // 步骤 1：复制示例工程，使用副本以免改动仓库里的示例。
-  cpSync(join(STUDIO, 'assets', 'examples', spec.example), projectCopy, { recursive: true })
+  const exampleDir = EXAMPLE_DIRS[spec.example]
+  if (!exampleDir) { console.error('unknown example', spec.example, 'in case', name); process.exitCode = 1; continue }
+  cpSync(join(STUDIO, exampleDir), projectCopy, { recursive: true, filter: (path) => !/[\\/](output|__pycache__)$/i.test(path) })
   // Optional replacement position files (rows: x y z scale rotation).
   for (const [file, rows] of Object.entries(spec.positions || {}))
     writeFileSync(join(projectCopy, file), rows.map((row) => row.join(' ')).join('\n') + '\n', 'utf8')
@@ -81,14 +83,15 @@ for (const name of names) {
     if (Array.isArray(c.objects.names)) c.objects.names.push(item.name)
     if ('count' in c.objects) c.objects.count = c.objects.items.length
   }
-  // 资源路径解析：绝对路径原样；相对路径优先在工程目录找，找不到且以 assets/ 开头时回退到仓库共享资源。
+  // 资源路径解析：绝对路径原样；`assets/…` 视为仓库资源库，库文件存在时优先用库；其他相对路径在工程目录找。
   const assetPath = (value) => {
     const text = String(value || '').trim()
     if (!text) return ''
     if (isAbsolute(text)) return resolve(text)
     const local = resolve(projectCopy, text)
     const shared = /^assets[\\/]/i.test(text) ? resolve(STUDIO, text) : ''
-    return shared && !existsSync(local) && existsSync(shared) ? shared : local
+    if (shared && existsSync(shared)) return shared
+    return local
   }
   // 步骤 4：与 /api/run 相同的运行时场景准备（实例筛选/裁切）；地形高度固定为 0，使结果不依赖 DEM。
   // 随后把临时目录内容复制到 input/ 并清理临时目录。

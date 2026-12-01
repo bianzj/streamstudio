@@ -1,20 +1,20 @@
 // ==========================================================================
 // 文件：check-user-release-cases.mjs
 // 功能：对随发行版交付的 4 个 STREAM 示例工程（MODIS-ERA5、Landsat-ERA5、MODIS-LSCT、
-//       Landsat-LSCT；各选 4×4 像元区域）做有限范围的验收：真实运行 stream.exe 并核对输出摘要。
+//       Landsat-LSCT；各选 4×4 像元区域）做有限范围的验收：真实运行 stream-engine.exe 并核对输出摘要。
 // 用法：node tools/check-user-release-cases.mjs <case-root> <新的记录目录>（记录目录必须不存在）。
 // 主要步骤（对每个示例）：
 //   1. 读取 project.json，确认明确选择了 4×4 区域（scene.region）
 //   2. 递归检查所有输入文件引用（含 ERA5 pack 清单内部的引用）：必须是案例目录内的相对路径
 //      且文件存在，并记录 SHA-256
 //   3. 用 createProjectStore().buildEngineConfig 生成引擎配置并写入记录目录
-//   4. 运行 release/win-unpacked/resources/engine/stream.exe run config.json（超时 60 s）
+//   4. 运行 release/win-unpacked/resources/engine/stream-engine.exe run config.json（超时 60 s）
 //   5. 校验 scene_summary.json：光学/热红外像元数 = 16、各类失败计数 = 0、区域与温度模式一致、
 //      EB 模式下全部像元求解且收敛；并要求至少产出 2 个非空 TIFF
 // 输出：<记录目录>/<案例>/{config.json,run.log,output/}，以及汇总 results.json；有失败则退出码 1。
 // 注意：这只是“能跑通”的验收，不含整幅影像、GUI、全新安装或科学精度验证；
 //   不会被构建/打包脚本自动调用。
-// 与其他文件：依赖 server/stream/config.mjs 与已打包的 stream.exe。
+// 与其他文件：依赖 server/stream/config.mjs 与已打包的 stream-engine.exe。
 // ==========================================================================
 
 // Explicit, bounded release-case acceptance. Never invoked by build/package scripts.
@@ -33,7 +33,7 @@ if(fs.existsSync(record))throw Error('Record directory already exists; choose a 
 fs.mkdirSync(record,{recursive:true});
 // 引擎取自已打包的 release/win-unpacked，与用户实际拿到的版本一致；sha 用于在报告里留证。
 const engineDir=path.join(root,'release/win-unpacked/resources/engine');
-const engine=path.join(engineDir,'stream.exe');
+const engine=path.join(engineDir,'stream-engine.exe');
 const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));
 const store=createProjectStore({normalizeHostPath:p=>p,windowsPath:p=>p.replaceAll('\\','/')});

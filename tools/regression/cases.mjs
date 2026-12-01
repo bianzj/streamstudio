@@ -11,15 +11,15 @@
 //      船舶、土壤热惯性、Hapke 背景等）；
 //   5. FACET_OUTPUT：Facet 模式需要显式给定的结果索引文件名。
 // 数据流：本文件 → prepare.mjs（生成冻结输入）→ run.mjs（运行）→ compare.py（对比）。
-// 约定：算例字段——example（assets/examples 下的示例名）、mode（eRaytracing / eVoxelRT / eVoxelEB /
+// 约定：算例字段——example（示例名，经 EXAMPLE_DIRS 映射到 tests/ 下的示例目录）、mode（eRaytracing / eVoxelRT / eVoxelEB /
 //       eFacetRT / eFacetEB）、meteo [起, 止] 气象节点区间、positions 替换位置文件（行：x y z scale rotation）、
 //       files 追加文本文件、set 点分路径覆盖、addSpectra/addMaterials/addObjects 追加光谱/材料/对象。
 //       算例名前缀 rt/vrt/veb/frt/feb 对应上述五种计算模式（STREAM 模式不在此回归范围内）。
 // 说明：feb_urban_wall_layered 中 building_roof 的 label 曾是乱码（UTF-8 “建筑屋顶”被按 GBK 误读），已于 2026-11-25 改回；
-//   引擎（models/histream/src）不读取 label，改它只影响重新生成的 project.json 文本，不影响计算；已冻结算例里本就是“建筑屋顶”。
+//   引擎（models/engine）不读取 label，改它只影响重新生成的 project.json 文本，不影响计算；已冻结算例里本就是“建筑屋顶”。
 // ==========================================================================
 
-// Engine regression cases built from the bundled examples (assets/examples).
+// Engine regression cases built from the bundled examples (tests/, see EXAMPLE_DIRS).
 // Each case freezes one example + mode + meteo window + control overrides so
 // two engine builds can be run on identical inputs and compared.
 import { readFileSync } from 'node:fs'
@@ -181,6 +181,16 @@ const PARTS_DRIVE = (acOn) => urbanVehicleParts([
 
 // 算例表：键为算例名，值为算例定义（字段含义见文件头）。
 // 分组与说明见各段上方注释；增删算例后需重新 prepare，并重跑基线变体。
+// 示例名 → 示例目录（相对仓库根）。内置示例自 2026-11-27 起位于 tests/ 下，与 tests/catalog.json 一致。
+export const EXAMPLE_DIRS = {
+  crop_gpp_npp: 'tests/001-maize/crop_gpp_npp',
+  forest: 'tests/002-rainforest/forest',
+  urban_block: 'tests/003-urban/urban_block',
+  modis_beijing_eb: 'tests/005-modis-beijing-eb',
+  landsat_beijing_eb: 'tests/006-landsat-beijing-eb',
+  beijing_multisensor: 'tests/007-beijing-multisensor'
+}
+
 export const CASES = {
   // FacetEB vehicle cabin (06:00-20:00): 5 parked cars (light paint in sun / tree / two building-side spots, dark paint
   // in sun), one driving car at 15 m/s without and with air conditioning.

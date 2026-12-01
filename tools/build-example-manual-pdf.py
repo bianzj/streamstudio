@@ -244,11 +244,11 @@ def render_obj_preview(
 
 
 # 作用：用 PIL 画作物示例的 GPP/NPP 日变化折线图（1400×680）。
-# 输入：assets/examples/crop_gpp_npp/validated-carbon-summary.json 的 rows（时刻 hh:mm、GPP、NPP）；
+# 输入：tests/001-maize/crop_gpp_npp/validated-carbon-summary.json 的 rows（时刻 hh:mm、GPP、NPP）；
 # 输出：图片文件。纵轴固定 -2 ~ 24（单位见图内文字：微摩尔 CO2 /（平方米叶面积·秒）），
 # 横轴 0-24 时；图中标注日期 DOY 214 为硬编码。
 def render_carbon_chart(destination: Path):
-    summary_path = ROOT / "assets" / "examples" / "crop_gpp_npp" / "validated-carbon-summary.json"
+    summary_path = ROOT / "tests" / "001-maize" / "crop_gpp_npp" / "validated-carbon-summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     rows = summary["rows"]
     hours = []

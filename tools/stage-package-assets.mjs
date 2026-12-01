@@ -1,15 +1,18 @@
 // ==========================================================================
 // 文件：stage-package-assets.mjs
 // 功能：打包前把 assets/ 整理到 .packaging/assets/（安装包使用的精简资源副本），
-//       排除体积过大、生成产物与源数据，并同步重写 OBJ 库与 RAMI 库的 catalog.json
+//       排除体积过大、生成产物与源数据，并同步重写 OBJ 库与 RAMI 库的 catalog.json；
+//       另把 tests/catalog.json 列出的内置示例（2026-11-27 起位于 tests/ 下）整理到 .packaging/tests/，
+//       保持 tests/<编号-名称>/<示例>/ 的相对布局（服务端按 <资源根>/tests 读取示例），不带 tests/inputs。
 // 主要步骤：
-//   1. scan：递归扫描 assets/，记录 >15 MiB 的 OBJ、examples 下的 output 目录、_*_source 目录
+//   1. scan：递归扫描 assets/，记录 >15 MiB 的 OBJ、_*_source 目录
 //   2. findIncompleteRamiScenes：含超大 OBJ 的 RAMI 场景整体剔除（避免场景残缺）
 //   3. copyTree：删除旧的 .packaging/assets 后复制，按 excluded() 规则跳过
 //   4. rewriteObjCatalog / rewriteRamiCatalog：把被剔除的模型、场景从目录 JSON 中移除
-//   5. 打印统计（文件数、体积、各类排除项数量）
+//   5. stageExamples：按 tests/catalog.json 逐个复制示例目录（跳过 output、__pycache__、*.log）及 catalog.json
+//   6. 打印统计（文件数、体积、各类排除项数量）
 // 排除规则：超大 OBJ；crop 目录下不在白名单的 OBJ（只带 4 个作物模型）；log_nvprosample.txt；
-//       examples 下的 output；_*_source 目录；含超大模型的 RAMI 场景目录。
+//       _*_source 目录；含超大模型的 RAMI 场景目录。
 // 约定：路径比较使用绝对路径；体积上限 MAX_OBJ_BYTES = 15 MiB。
 // ==========================================================================
 
@@ -20,8 +23,9 @@ import { fileURLToPath } from 'node:url'
 const MAX_OBJ_BYTES = 15 * 1024 * 1024
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const sourceRoot = join(projectRoot, 'assets')
-const examplesRoot = join(sourceRoot, 'examples')
 const targetRoot = join(projectRoot, '.packaging', 'assets')
+const testsRoot = join(projectRoot, 'tests')
+const examplesTarget = join(projectRoot, '.packaging', 'tests')
 const cropModelRoot = join(sourceRoot, 'obj-library', 'crop')
 // 作物模型白名单：crop 目录下只打包这 4 个 OBJ，其余作物模型不进安装包。
 const packagedCropModels = new Set([
@@ -32,7 +36,8 @@ const packagedCropModels = new Set([
 ])
 
 const sourceDirectories = new Set()
-const generatedOutputDirectories = new Set()
+const generatedOutputDirectories = new Set() // 保留：assets/ 内不再有示例，通常为空
+let exampleCount = 0
 const oversizedObjects = new Map()
 const excludedSceneDirectories = new Set()
 let copiedFiles = 0
@@ -49,10 +54,6 @@ async function scan(path) {
   for (const entry of await readdir(path, { withFileTypes: true })) {
     const fullPath = join(path, entry.name)
     if (entry.isDirectory()) {
-      if (entry.name.toLowerCase() === 'output' && isInside(fullPath, examplesRoot)) {
-        generatedOutputDirectories.add(fullPath)
-        continue
-      }
       if (/^_.*_source$/i.test(entry.name)) {
         sourceDirectories.add(fullPath)
         continue
@@ -135,19 +136,55 @@ async function rewriteRamiCatalog() {
   await writeFile(targetCatalog, `${JSON.stringify(catalog, null, 2)}\n`, 'utf8')
 }
 
-// 主流程：扫描 → 判定不完整场景 → 清空并复制 → 重写两个目录 JSON。
+// 作用：按 tests/catalog.json 把内置示例复制到 .packaging/tests（相对布局不变）。示例目录里的 output/、
+// __pycache__、*.log 不带；目录里没有的条目直接报错，避免安装包缺示例。
+async function stageExamples() {
+  const catalogPath = join(testsRoot, 'catalog.json')
+  const catalog = JSON.parse((await readFile(catalogPath, 'utf8')).replace(/^\uFEFF/, ''))
+  await rm(examplesTarget, { recursive: true, force: true })
+  await mkdir(examplesTarget, { recursive: true })
+  await copyFile(catalogPath, join(examplesTarget, 'catalog.json'))
+  const skip = (name) => name.toLowerCase() === 'output' || name === '__pycache__' || name.toLowerCase().endsWith('.log')
+  const copyExample = async (source, target) => {
+    await mkdir(target, { recursive: true })
+    for (const entry of await readdir(source, { withFileTypes: true })) {
+      if (skip(entry.name)) continue
+      const sourcePath = join(source, entry.name)
+      const targetPath = join(target, entry.name)
+      if (entry.isDirectory()) await copyExample(sourcePath, targetPath)
+      else if (entry.isFile()) {
+        await copyFile(sourcePath, targetPath)
+        const info = await stat(sourcePath)
+        copiedFiles += 1
+        copiedBytes += info.size
+      }
+    }
+  }
+  for (const example of catalog.examples || []) {
+    if (!example.project) continue
+    const projectFile = resolve(projectRoot, example.project)
+    if (!isInside(projectFile, testsRoot)) throw new Error(`示例 ${example.id} 的 project 不在 tests/ 内：${example.project}`)
+    await stat(projectFile).catch(() => { throw new Error(`示例 ${example.id} 的工程文件不存在：${example.project}`) })
+    const sourceDirectory = dirname(projectFile)
+    await copyExample(sourceDirectory, join(examplesTarget, relative(testsRoot, sourceDirectory)))
+    exampleCount += 1
+  }
+}
+
+// 主流程：扫描 → 判定不完整场景 → 清空并复制 → 重写两个目录 JSON → 整理内置示例。
 await scan(sourceRoot)
 await findIncompleteRamiScenes()
 await rm(targetRoot, { recursive: true, force: true })
 await copyTree(sourceRoot, targetRoot)
 await rewriteObjCatalog()
 await rewriteRamiCatalog()
+await stageExamples()
 
 const excludedModels = [...oversizedObjects.entries()]
   .map(([path, size]) => `${relative(sourceRoot, path)} (${(size / 1024 / 1024).toFixed(2)} MiB)`)
 console.log(`Packaged assets: ${copiedFiles} files, ${(copiedBytes / 1024 / 1024).toFixed(2)} MiB`)
 console.log(`Packaged crop OBJ models: ${packagedCropModels.size}`)
-console.log(`Excluded generated example output directories: ${generatedOutputDirectories.size}`)
+console.log(`Packaged examples (tests/): ${exampleCount}`)
 console.log(`Excluded source directories: ${sourceDirectories.size}`)
 console.log(`Excluded OBJ files over 15 MiB: ${excludedModels.length}`)
 for (const model of excludedModels) console.log(`  - ${model}`)
