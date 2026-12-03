@@ -20,6 +20,7 @@
 // Created by admin on 2024/1/26.
 //
 
+#include "../shared/io/engine_environment.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -187,7 +188,7 @@ bool Voxeleb::upload(std::shared_ptr<FileIO> &fileio, std::shared_ptr<VoxelebIO>
     // flag must be loaded before createPrimObjScene.
     uploadSetting(fileio, modelio);
     m_pScene->createPrimObjScene(fileio, modelio);
-    // HISTREAM_VOXEL_MERGE_STATS=1|only: read-only two-level (fixscale) potential table; no behaviour change.
+    // STREAM_ENGINE_VOXEL_MERGE_STATS=1|only: read-only two-level (fixscale) potential table; no behaviour change.
     voxelmerge::report(modelio, "VoxelEB");
     m_pGeometry->createGeometry(fileio,modelio);
 //    defineOPO(modelio);
@@ -262,7 +263,7 @@ bool Voxeleb::updateSetting(std::shared_ptr<VoxelebIO> &modelio){
     modelio->setting.scale = modelio->stepsize_surface;
    // modelio->setting.isTemperature = modelio->isTemperature;
     modelio->setting.isDisplay = modelio->isDisplay;
-    // Voxel transport options from HISTREAM_VOXEL_DIRROT / HISTREAM_VOXEL_SKIP (src/base/voxelflags.h).
+    // Voxel transport options from STREAM_ENGINE_VOXEL_DIRROT / STREAM_ENGINE_VOXEL_SKIP (src/base/voxelflags.h).
     modelio->setting.voxelFlags = modelio->voxelFlags;
     modelio->setting.maxDepth = modelio->maxDepth;
     modelio->setting.n_sample = modelio->n_sample;
@@ -449,7 +450,7 @@ bool Voxeleb::create(std::shared_ptr<VoxelebIO> &modelio) {
 }
 
 // 模块：VoxelEB 主流程，逐时间节点做能量平衡并输出观测。
-// 步骤 1：若设置了环境变量 HISTREAM_OBSERVER_MANIFEST，转入 runObserver。
+// 步骤 1：若设置了环境变量 STREAM_ENGINE_OBSERVER_MANIFEST，转入 runObserver。
 // 步骤 2：启用地形环境时，写 diagnostics/terrain-environment.json 记录输入与模型假设。
 // 步骤 3：清空并重写 result_statistics.txt 表头。
 // 步骤 4：对 [startTimeNode, endTimeNode) 内每个节点：更新气象/太阳位置/短波直散分离 →
@@ -457,7 +458,7 @@ bool Voxeleb::create(std::shared_ptr<VoxelebIO> &modelio) {
 // 返回进程退出码，警告节点仍完成后续输出。
 int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &fileio) {
     using namespace stream_engine;
-    if (const char* observer = std::getenv("HISTREAM_OBSERVER_MANIFEST")) {
+    if (const char* observer = stream_engine::environment("STREAM_ENGINE_OBSERVER_MANIFEST")) {
         return runObserver(modelio, fileio, observer) ? 0 : 1;
     }
     const double maximum = fileio->m_pVoxelebXml->settingxml.maxUnconvergedFraction;
@@ -547,7 +548,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
 
         // 诊断（仅在设置环境变量时）：回读 VoxelTempe，按网格类型（0..5）统计向阳/背阴温度极值，
         //   输出 TEMPERATURE_RANGE 日志。
-        if (std::getenv("HISTREAM_TEMPERATURE_DIAGNOSTICS") != nullptr &&
+        if (stream_engine::environment("STREAM_ENGINE_TEMPERATURE_DIAGNOSTICS") != nullptr &&
             modelio->m_voxelio->m_pTempeBuffer) {
             const size_t count = static_cast<size_t>(modelio->n_voxel);
             std::vector<VoxelTempe> temperatures(count);
@@ -717,7 +718,7 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
     const float sensorHeight = kpos >= 0 && kpos < static_cast<int>(modelio->uavposes.size())
         ? modelio->uavposes[kpos].z : fileio->m_pVoxelebXml->sensorxml.position.z;
     std::vector<float> outputData(totalElements, 0.0f);
-    const bool observerCapture = std::getenv("HISTREAM_OBSERVER_MANIFEST") != nullptr;
+    const bool observerCapture = stream_engine::environment("STREAM_ENGINE_OBSERVER_MANIFEST") != nullptr;
     std::vector<unsigned char> surfaceMask(observerCapture ? imageElements : 0, 0);
     Eigen::VectorXd cx;
     Eigen::VectorXd cy;
@@ -1632,6 +1633,6 @@ bool Voxeleb::uploadAero(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Voxele
 
 
 }
-// runObserver（HISTREAM_OBSERVER_MANIFEST 观测器模式）的实现在 observer_capture.inl 中，
+// runObserver（STREAM_ENGINE_OBSERVER_MANIFEST 观测器模式）的实现在 observer_capture.inl 中，
 //   通过 #include 并入本编译单元（该文件不在本次整理范围）。
 #include "observer_capture.inl"

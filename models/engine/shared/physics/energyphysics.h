@@ -29,7 +29,7 @@
 
 namespace facetphysics {
 
-// 模块：能量单元温度的统一限幅（2026-11-28 HiStream / STREAM 统一：FacetEB 原为 [220, 360] K，
+// 模块：能量单元温度的统一限幅（2026-11-28 stream-engine / STREAM 统一：FacetEB 原为 [220, 360] K，
 // VoxelEB [220, 373] K，STREAM [175, 380] K，统一取 STREAM 的范围）。叶温求根括号、非叶面元牛顿更新共用。
 inline constexpr double surfaceTemperatureMinK = 175.0;
 inline constexpr double surfaceTemperatureMaxK = 380.0;

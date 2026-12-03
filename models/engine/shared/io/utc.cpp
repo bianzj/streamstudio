@@ -78,6 +78,86 @@ double secondsFromUtc(const UtcTime& time)
            time.hour * 3600.0 + time.minute * 60.0 + time.second;
 }
 
+bool validCivilTime(const UtcTime& time)
+{
+    if (time.year < 1 || time.year > 9999 || time.month < 1 || time.month > 12 || time.day < 1 || time.hour < 0 || time.hour > 24 ||
+        time.minute < 0 || time.minute > 59 || !(time.second >= 0 && time.second < 60) ||
+        (time.hour == 24 && (time.minute != 0 || time.second != 0))) return false;
+    static constexpr int monthDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return time.day <= monthDays[time.month - 1] + (time.month == 2 && isLeapYear(time.year) ? 1 : 0);
+}
+
+bool parseForcingTimestamp(std::string_view text, double defaultOffsetHours, bool allowDateOnly, double& seconds)
+{
+    const auto isDigit = [](char value) { return value >= '0' && value <= '9'; };
+    const auto skipSpaces = [&] {
+        const size_t start = text.find_first_not_of(" \t\r\n");
+        text.remove_prefix(start == std::string_view::npos ? text.size() : start);
+    };
+    const auto consume = [&](char suffix) {
+        if (text.empty() || text.front() != suffix) return false;
+        text.remove_prefix(1);
+        return true;
+    };
+    const auto digits = [&](int& target, int limit) {
+        target = 0;
+        int count = 0;
+        while (count < limit && !text.empty() && isDigit(text.front())) {
+            target = target * 10 + text.front() - '0';
+            text.remove_prefix(1);
+            ++count;
+        }
+        return count;
+    };
+    skipSpaces();
+    UtcTime time;
+    if (!digits(time.year, 4) || !consume('-') || !digits(time.month, 2) || !consume('-') || !digits(time.day, 2)) return false;
+    const bool timeSeparator = consume('T');
+    const size_t afterDate = text.size();
+    skipSpaces();
+    if (timeSeparator || (!text.empty() && isDigit(text.front()) && text.size() < afterDate)) {
+        if (!digits(time.hour, 2) || !consume(':') || !digits(time.minute, 2)) return false;
+        if (consume(':')) {
+            int whole = 0;
+            if (!digits(whole, 2)) return false;
+            time.second = whole;
+            if (consume('.')) {
+                if (text.empty() || !isDigit(text.front())) return false;
+                double place = 0.1;
+                while (!text.empty() && isDigit(text.front())) {
+                    time.second += (text.front() - '0') * place;
+                    text.remove_prefix(1);
+                    place *= 0.1;
+                }
+            }
+        }
+    } else if (!allowDateOnly) return false;
+    skipSpaces();
+    double offset = defaultOffsetHours;
+    if (!text.empty() && (text.front() == '+' || text.front() == '-')) {
+        const double sign = text.front() == '-' ? -1.0 : 1.0;
+        text.remove_prefix(1);
+        int hour = 0, minute = 0;
+        const int count = digits(hour, 4);
+        if (count == 0) return false;
+        if (count <= 2 && consume(':')) {
+            if (digits(minute, 2) != 2) return false;
+        } else if (count > 2) {
+            minute = hour % 100;
+            hour /= 100;
+        }
+        if (hour > 14 || minute > 59 || (hour == 14 && minute != 0)) return false;
+        offset = sign * (hour + minute / 60.0);
+    } else if (text.substr(0, 3) == "UTC" || text.substr(0, 3) == "GMT") {
+        text.remove_prefix(3);
+        offset = 0;
+    } else if (consume('Z') || consume('z')) offset = 0;
+    skipSpaces();
+    if (!text.empty() || !std::isfinite(offset) || !validCivilTime(time)) return false;
+    seconds = secondsFromUtc(time) - offset * 3600.0;
+    return true;
+}
+
 // 模块：解析 ISO-8601 UTC 文本 YYYY-MM-DDTHH:MM[:SS[.fff]]Z，成功时写出 seconds 并返回 true。
 // 说明：必须以大写 Z 结尾且其后无其他字符；不接受时区偏移。
 //       年份限制在 1900-2200，并按月份天数与闰年校验日期，非法则返回 false（不抛异常）。
@@ -99,13 +179,7 @@ bool parseUtc(const std::string& text, double& seconds)
     }
     zone = *rest;
     if (zone != 'Z' || rest[1] != '\0') return false;
-    if (time.year < 1900 || time.year > 2200 || time.month < 1 || time.month > 12 || time.day < 1 || time.hour < 0 || time.hour > 23 ||
-        time.minute < 0 || time.minute > 59 || time.second < 0 || time.second >= 60)
-        return false;
-    // 步骤：校验日是否超过当月天数（2 月逢闰年为 29 天）。
-    static const int monthDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    const int last = monthDays[time.month - 1] + (time.month == 2 && isLeapYear(time.year) ? 1 : 0);
-    if (time.day > last) return false;
+    if (time.year < 1900 || time.year > 2200 || time.hour > 23 || !validCivilTime(time)) return false;
     seconds = secondsFromUtc(time);
     return true;
 }

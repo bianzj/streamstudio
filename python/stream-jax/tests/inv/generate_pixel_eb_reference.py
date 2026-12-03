@@ -1,4 +1,5 @@
 """Regenerate the one-pixel PixelEB assimilation reference with the Windows Release engine."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -8,7 +9,6 @@ import numpy as np
 from osgeo import gdal
 
 ROOT = Path(__file__).resolve().parents[4]
-RUNTIME = ROOT / "models/bin_x64/Release"
 CASE = ROOT / "tests/005-modis-beijing-eb"
 
 def bands(path):
@@ -21,13 +21,13 @@ def write(path, values):
         ds.GetRasterBand(i).WriteArray(np.array([[value]], np.float32))
     ds = None
 
-def generate(work):
+def generate(work, engine):
     write(work/"type.tif", [12])
     write(work/"observations.tif", [312., 300., 301., 297.])
     out = work/"out"
     out.mkdir()
     config = dict(kind="stream-image-config", schemaVersion=2, outputDir=str(out),
-                  dataDir=str(RUNTIME/"stream-defined"), overpass="2019-08-15T02:30:00Z", threads=1,
+                  dataDir=str(engine.parent/"stream-defined"), overpass="2019-08-15T02:30:00Z", threads=1,
                   surface=dict(type=dict(file=str(work/"type.tif")), lai=dict(value=2.25),
                                soilMoisture=dict(value=.25), latitude=dict(value=40.), longitude=dict(value=116.),
                                dem=dict(value=0.)), view=dict(vza=dict(value=0.), vaa=dict(value=0.)),
@@ -38,7 +38,7 @@ def generate(work):
                   assimilation=dict(observation="components", data=str(work/"observations.tif")))
     path = work/"config.json"
     path.write_text(json.dumps(config))
-    subprocess.run([RUNTIME/"stream-engine.exe", "run", path], check=True, cwd=RUNTIME)
+    subprocess.run([engine, "run", path], check=True, cwd=engine.parent)
     reference = {name: bands(out/(name+".tif")) for name in (
         "analysis_components", "background_components", "eb_forcing", "analysis_controls", "background_controls",
         "analysis_uncertainty", "analysis_qa", "components", "eb_fluxes", "analysis_fluxes")}
@@ -50,13 +50,18 @@ def generate(work):
     classes.GetRasterBand(1).WriteArray(np.asarray([[15,17,18]], np.float32))
     classes = None
     path.write_text(json.dumps(config))
-    subprocess.run([RUNTIME/"stream-engine.exe", "run", path], check=True, cwd=RUNTIME)
+    subprocess.run([engine, "run", path], check=True, cwd=engine.parent)
     reference["snow_water"] = {name: bands(out/(name+".tif")) for name in (
         "components","eb_fluxes","eb_forcing","tir_brightness_temperature","tir_surface_temperature")}
     return reference
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
     gdal.UseExceptions()
     with TemporaryDirectory() as tmp:
-        result = generate(Path(tmp))
-    Path(__file__).with_name("pixel_eb_reference.json").write_text(json.dumps(result, indent=2)+"\n")
+        result = generate(Path(tmp), args.engine.resolve(strict=True))
+    with args.output.open("x", encoding="utf-8") as destination:
+        destination.write(json.dumps(result, indent=2)+"\n")

@@ -61,7 +61,7 @@ struct FarquharResult {
 // Farquhar C3 and von Caemmerer C4, with Ball-Berry stomatal coupling.
 // Temperature K, absorbed PAR umol photons m-2 s-1, pressure hPa, RH [0,1], air density kg m-3.
 // MD12 has an intrinsic temperature response; Tcor/Tparam control Collatz only.
-// 2026-11-28 HiStream / STREAM 统一：摩尔导度 ↔ 速度导度的换算统一用空气摩尔浓度 n_air = ρ_air/M_air
+// 2026-11-28 stream-engine / STREAM 统一：摩尔导度 ↔ 速度导度的换算统一用空气摩尔浓度 n_air = ρ_air/M_air
 // （ρ_air 为调用方的湿空气密度）；原为 g0 用 R·T/P、同化项用常数 1.2047/28.96。
 inline FarquharResult farquhar(const LeafBiochemistry& leaf, double temperature,
     double absorbedPar, double relativeHumidity, double pressure,

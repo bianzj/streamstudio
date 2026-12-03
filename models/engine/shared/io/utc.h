@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace stream {
 
@@ -28,6 +29,9 @@ UtcTime utcFromSeconds(double seconds);
 double secondsFromUtc(const UtcTime& time);
 // Accepts YYYY-MM-DDTHH:MM[:SS[.fff]]Z.
 bool parseUtc(const std::string& text, double& seconds);
+bool validCivilTime(const UtcTime& time);
+// Gregorian forcing time with an optional Z or signed offset. NetCDF origins may omit the clock.
+bool parseForcingTimestamp(std::string_view text, double defaultOffsetHours, bool allowDateOnly, double& seconds);
 std::string formatUtc(double seconds);
 // Compact form for file names: YYYYMMDDTHHMMZ.
 std::string compactUtc(double seconds);

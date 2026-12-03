@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from jax.experimental import enable_x64
 
-from streamjax.forcing.spectral_bins import facet_window_irradiance, spectral_bins
+from streamjax.forcing.spectral_bins import bin_spectrum, facet_window_irradiance, spectral_bins
 from streamjax.optics.window_average import facet_window_optics, window_average
 from streamjax.radiation.facet_graph import facet_areas_from_vertices, load_facet_graph, longwave_transfer
 from streamjax.radiation.facet_shortwave import facet_shortwave, thermal_sunlit_fraction
@@ -25,15 +25,25 @@ PHYSICS = ROOT / "models/engine/shared/physics"
 RESOURCES = ROOT / "models/engine/resources/shared"
 GRAPH_FIXTURE = Path(__file__).resolve().parents[1] / "radiation/facetrt_reference"
 PHYSICS_HASHES = {
-    "facetrtcore.cpp": "70ed9bab53350e2dad740fa711de52b03efbcc34f0859f78e1f9856098028463",
-    "facetrt_vulkan.cpp": "1f11bf9cda169bdabf3d622b95b99ab316228063c0ca4bcb4a0930de65c4eb75",
-    "physical_constants.h": "53d89b8cac85d6a4b16370d128e083dca1ba42a8b400442a82e20b560c5792b4",
+    "physical_constants.h": "5116345b6daf78bd78420603489197f0d061b48e2225f457a4a96fb1665240cb",
 }
 RESOURCE_HASHES = {
     "Esun_.dat": "8f01cf82211610e880c2631fd923301f8a474c866ea5cce7ff5d86bd483b6464",
     "Esky_.dat": "596e6002677e7c16fa6a2dfb8fa42718889b2e0a1ab44fb97b7496c8e6c3b8e1",
 }
 NATIVE_RTOL = 1e-5  # The extracted C++ code computes float32 outputs.
+
+
+def test_stream_par_grouping_keeps_the_crossing_samples():
+    with enable_x64():
+        direct = jnp.arange(1., 2002.)
+        diffuse = direct * .5
+        reference = spectral_bins(direct, diffuse, width=1)
+        grouped = spectral_bins(direct, diffuse, width=76)
+        assert 301 in np.asarray(grouped.last)
+        photons = lambda bins: jnp.sum((bins.direct + bins.diffuse) * bins.photon)
+        np.testing.assert_allclose(photons(grouped), photons(reference), rtol=1e-14)
+        np.testing.assert_allclose(bin_spectrum(direct, width=76) * (grouped.last - grouped.first), grouped.direct)
 
 
 def _pinned_text(path, expected):
@@ -44,8 +54,8 @@ def _pinned_text(path, expected):
 
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
-    source = _pinned_text(PHYSICS / "facetrtcore.cpp", PHYSICS_HASHES["facetrtcore.cpp"]).splitlines()
-    vulkan = _pinned_text(PHYSICS / "facetrt_vulkan.cpp", PHYSICS_HASHES["facetrt_vulkan.cpp"]).splitlines()
+    source = (PHYSICS / "facetrtcore.cpp").read_text(encoding="utf-8").splitlines()
+    vulkan = (PHYSICS / "facetrt_vulkan.cpp").read_text(encoding="utf-8").splitlines()
     _pinned_text(PHYSICS / "physical_constants.h", PHYSICS_HASHES["physical_constants.h"])
 
     def lines(first, last):
@@ -53,10 +63,15 @@ def native(tmp_path_factory):
 
     build = tmp_path_factory.mktemp("facet-window-native")
     sections = [
-        (172, 172), (185, 185), (194, 194), (485, 493), (550, 553), (571, 574), (857, 864),
-        (920, 962), (969, 1016), (1045, 1216), (1322, 1336), (1490, 1494),
-        (1711, 1745), (1753, 1842), (1848, 1882), (2842, 2959), (4708, 4771),
+        (173, 173), (186, 186), (195, 195), (483, 491), (548, 551), (569, 572), (855, 862),
+        (918, 960), (967, 1014), (1043, 1214), (1320, 1334), (1488, 1492),
+        (1709, 1743), (1751, 1840), (1846, 1880), (2852, 2968), (4719, 4782),
     ]
+    host_sections = [(6026, 6029), (7275, 7285), (7288, 7310), (7317, 7328)]
+    kernels = "\n\n".join(lines(*section) for section in sections)
+    host = tuple(lines(*section) for section in host_sections)
+    digest = hashlib.sha256("\n\n".join((kernels, *host)).encode("utf-8")).hexdigest()
+    assert digest == "5c93a38120c5270412d793b17088bcccd6796b16b6b9291bd0fc81e3ed0a2c6f", "Review the extracted FacetEB kernels"
     # Compile the native helpers and the unmodified arithmetic/conditions of
     # the host loop. Output instrumentation replaces the downstream GPU solve.
     replay = f"""
@@ -64,19 +79,19 @@ void replayWindows(const char* xml, const ShortwaveSpectrum& shortwaveSpectrum,
                    const Scene& scene, const std::vector<float>& sunlit,
                    float totalShortwave, float cosineSolarZenith, const CpuGraph& graph)
 {{
-    {lines(6012, 6015)}
-    {lines(7261, 7271)}
+    {host[0]}
+    {host[1]}
     const float diffuseSpectrumIntegral = shortwaveSpectrum.integrate(
         shortwaveSpectrum.diffuse, 0, shortwaveSampleCount - 1);
     std::cout << directSpectrumIntegral << ' ' << diffuseSpectrumIntegral << '\\n';
-    {lines(7274, 7296)}
+    {host[2]}
     std::cout << firstSample << ' ' << lastSample << ' ' << directFraction
               << ' ' << diffuseFraction;
     if (directFraction + diffuseFraction <= 1.0e-10f) {{
         std::cout << " 0 0 0 0\\n";
         continue;
     }}
-    {lines(7303, 7314)}
+    {host[3]}
     std::cout << " 1 " << windowDirectNormal << ' ' << windowDiffuse
               << ' ' << (parWindow ? windowWavelength / kPhotonDivisor : 0.0f);
     for (const auto& o : windowOptics)
@@ -92,11 +107,13 @@ void replayWindows(const char* xml, const ShortwaveSpectrum& shortwaveSpectrum,
     }}
 }}
 """
-    ground = "\n".join(vulkan[263:271])
+    ground_start = next(i for i, line in enumerate(vulkan) if line.startswith("float groundBoundaryRadiosity("))
+    ground = "\n".join(vulkan[ground_start:ground_start + 8])
+    assert hashlib.sha256(ground.encode("utf-8")).hexdigest() == "d2847b403303f204ab269c337dbd6efa74cc447077b1ac969c185f1d4fe63bb0"
     header = ('#include "physical_constants.h"\n'
               'constexpr float kStefanBoltzmann = static_cast<float>(physconst::kStefanBoltzmann);\n'
               f"namespace facetvk {{\n{ground}\n}}\n"
-              + "\n\n".join(lines(*section) for section in sections) + replay)
+              + kernels + replay)
     (build / "facet_window_kernels.inc").write_text(header, encoding="utf-8")
     binary = build / "facet_window_reference"
     subprocess.run([

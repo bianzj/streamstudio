@@ -1,15 +1,15 @@
 // ==========================================================================
 // 文件：project-unified.js
 // 功能：统一工程（stream-studio-project）的数据模型与格式转换：一个 project.json 同时承载
-//   HiStream（三维）与 STREAM（遥感影像）两个引擎的输入，两侧在读写边界上互相转换。
+//   三维场景（三维）与 STREAM（遥感影像）两个引擎的输入，两侧在读写边界上互相转换。
 // 主要模块：
 //   1. 常量、通用小工具与格式识别（projectFormatOf）
-//   2. 缺省结构与规范化（defaultStreamScene、defaultHistreamEngine、normalizeUnified、merge*）
-//   3. HiStream 旧工程 <-> 统一工程（histreamProjectToUnified / unifiedToHistreamProject）
+//   2. 缺省结构与规范化（defaultStreamScene、defaultSceneEngine、normalizeUnified、merge*）
+//   3. 三维场景 旧工程 <-> 统一工程（sceneProjectToUnified / unifiedToSceneProject）
 //   4. STREAM 影像工程 <-> 统一工程（streamProjectToUnified / unifiedToStreamScene）
 //   5. 便捷入口：createUnifiedProject、parseUnifiedProject、stringifyUnifiedProject
 // 数据流：旧工程 → *ToUnified（shared 层 + engines.*）→ 保存；读取时 unifiedTo* → 旧结构 → 引擎/GUI。
-// 与其他文件：依赖 project-schema.js（HiStream 工程缺省与规范化）；被 GUI、server.mjs、
+// 与其他文件：依赖 project-schema.js（三维场景 工程缺省与规范化）；被 GUI、server.mjs、
 //   server/stream 引用。
 // 重要约定：纯函数，不引入 fs 或 DOM（浏览器与 Node 共用）；共享层只放两个引擎语义一致的字段，
 //   光谱波段刻意留在各自引擎段中（详见下方原有说明）。
@@ -20,25 +20,25 @@
 // 一个 project.json 同时承载两个引擎的输入：
 //
 //   shared            地理 / DEM / 时间 / 天空与大气 / 观测几何 / 输出 / 计算设备 —— 两个引擎共读
-//   engines.histream  三维场景（stream-engine.exe）独有输入
+//   engines.scene  三维场景（stream-engine.exe）独有输入
 //   engines.stream    遥感影像（stream-engine.exe）独有输入
 //
 // 引擎二进制和既有运行链路不认识这个格式：读写两侧各自在边界上编译/合并，
-// 参见 unifiedToHistreamProject / histreamProjectToUnified 与
+// 参见 unifiedToSceneProject / sceneProjectToUnified 与
 // unifiedToStreamScene / streamProjectToUnified。因此 GUI 仍然只看到旧的
 // project.json / stream-project.json 结构，不需要跟着改。
 //
-// 光谱波段刻意没有放进共享层：HiStream 的 sensor.bands 是渲染波长列表（nm，含热红外的
+// 光谱波段刻意没有放进共享层：三维场景 的 sensor.bands 是渲染波长列表（nm，含热红外的
 // 10500），STREAM 的 optical/thermal.bands 是带半高宽的传感器响应函数（nm / µm）。
 // 两者语义不同，强行合并会在任一侧保存时互相覆盖，所以各自留在 engines.* 里。
 //
 // 本模块是纯函数，既被浏览器（gui）引用，也被 server.mjs / server/stream 引用，不要引入 fs 或 DOM。
 
-import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
+import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, normalizeMeteoPath, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
 
 // 统一工程格式常量：UNIFIED_FORMAT 为 format 字段取值，IMAGE_FOLDER 为 STREAM 影像子目录名。
 export const UNIFIED_FORMAT = 'stream-studio-project'
-export const UNIFIED_SCHEMA_VERSION = 1
+export const UNIFIED_SCHEMA_VERSION = 2
 export const IMAGE_FOLDER = 'images'
 
 // STREAM 温度分量的四个键：受光土壤、阴影土壤、受光叶片、阴影叶片。
@@ -62,15 +62,22 @@ const trimPath = (value) => String(value ?? '').trim().replace(/^"|"$/g, '')
 export const isUnifiedProject = (value) =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value) && value.format === UNIFIED_FORMAT
 
+export function validateUnifiedVersion(value) {
+  if (isUnifiedProject(value) && Number(value.schemaVersion) > UNIFIED_SCHEMA_VERSION)
+    throw new Error(`工程版本 ${value.schemaVersion} 高于当前支持的 ${UNIFIED_SCHEMA_VERSION}，请使用更新版本的 Stream Studio 打开`)
+}
+
 // 作用：识别工程文件格式，返回值见下一行；无法识别返回空串。
-// 说明：旧 HiStream 工程以 format 或存在 configuration 字段判断。
-// 'unified' | 'histream' | 'stream-image' | 'stream-scene' | ''
+// 说明：旧 三维场景 工程以 format 或存在 configuration 字段判断。
+// 'unified' | 'scene' | 'stream-image' | 'stream-scene' | ''
 export function projectFormatOf(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return ''
   if (isUnifiedProject(value)) return 'unified'
   if (value.kind === 'stream-image-project') return 'stream-image'
   if (value.kind === 'stream-scene-project') return 'stream-scene'
-  if (isProjectFormat(value.format) || value.configuration) return 'histream'
+  // 引擎输入 seproject.json 与场景工程同名，但没有 configuration、只有 modes，不是可编辑的场景工程。
+  if (value.modes && typeof value.modes === 'object' && !value.configuration) return ''
+  if (isProjectFormat(value.format) || value.configuration) return 'scene'
   return ''
 }
 
@@ -107,9 +114,9 @@ export function defaultStreamScene(options = {}) {
 // ---------------------------------------------------------------------------
 // 默认结构
 // ---------------------------------------------------------------------------
-// 作用：由 HiStream 新工程缺省生成 engines.histream 的缺省段。
+// 作用：由 三维场景 新工程缺省生成 engines.scene 的缺省段。
 // 说明：地理/观测/计算设备/气象站位置等字段属共享层，这里从引擎段中删除（见 normalizeUnified 的 shared）。
-function defaultHistreamEngine() {
+function defaultSceneEngine() {
   const configuration = createDefaultProject().configuration
   const scene = { ...configuration.scene }
   delete scene.demFile
@@ -142,11 +149,12 @@ function defaultHistreamEngine() {
   }
 }
 
-// 作用：把任意输入规范化为完整的统一工程：shared（两个引擎共读）+ engines.histream + engines.stream。
+// 作用：把任意输入规范化为完整的统一工程：shared（两个引擎共读）+ engines.scene + engines.stream。
 // 输入：value 解析后的统一工程（可缺字段）；输出：补全缺省值后的新对象。
 // 步骤：1) 取各子对象并生成两个引擎的缺省；2) 逐项规范化 shared；3) 合并两个引擎段（mergeXxxEngine）。
-// 说明：缺省值取自 HiStream 新工程缺省（经纬度、时区、年份、天空、传感器角度等）。
+// 说明：缺省值取自 三维场景 新工程缺省（经纬度、时区、年份、天空、传感器角度等）。
 export function normalizeUnified(value = {}) {
+  validateUnifiedVersion(value)
   const source = object(value)
   const defaults = createDefaultProject()
   const configuration = defaults.configuration
@@ -161,8 +169,8 @@ export function normalizeUnified(value = {}) {
   const dem = object(location.dem)
 
   // 步骤 1：生成两个引擎的缺省，作为合并的底。
-  const histreamDefaults = defaultHistreamEngine()
-  const sourceHistream = object(engines.histream)
+  const sceneDefaults = defaultSceneEngine()
+  const sourceScene = object(engines.scene ?? engines.histream)
   const streamDefaults = defaultStreamScene({ name: text(source.name, defaults.name) })
   const sourceStream = object(engines.stream)
 
@@ -213,15 +221,15 @@ export function normalizeUnified(value = {}) {
     },
     // 步骤 3：引擎段：用缺省值打底，再叠加输入。
     engines: {
-      histream: mergeHistreamEngine(histreamDefaults, sourceHistream),
+      scene: mergeSceneEngine(sceneDefaults, sourceScene),
       stream: mergeStreamEngine(streamDefaults, sourceStream)
     }
   }
 }
 
-// 作用：把输入的 HiStream 引擎段合并到缺省上；非法 mode 回退缺省，spectra/canopies/thermals/materials
+// 作用：把输入的 三维场景 引擎段合并到缺省上；非法 mode 回退缺省，spectra/canopies/thermals/materials
 //   整个数组替换（输入不是数组时取缺省），其余各节浅合并。
-function mergeHistreamEngine(base, source) {
+function mergeSceneEngine(base, source) {
   const input = clone(object(source))
   const next = { ...base, ...input }
   next.enabled = input.enabled === undefined ? base.enabled : Boolean(input.enabled)
@@ -230,6 +238,7 @@ function mergeHistreamEngine(base, source) {
   next.sensor = { ...base.sensor, ...object(input.sensor) }
   next.control = { ...base.control, ...object(input.control) }
   next.meteo = { ...base.meteo, ...object(input.meteo) }
+  next.meteo.path = normalizeMeteoPath(next.meteo.path)
   next.fluid = { ...base.fluid, ...object(input.fluid) }
   next.objects = { ...base.objects, ...object(input.objects) }
   for (const key of ['spectra', 'canopies', 'thermals', 'materials']) {
@@ -259,11 +268,11 @@ function mergeStreamEngine(base, source) {
 }
 
 // ---------------------------------------------------------------------------
-// HiStream 旧工程  <->  统一工程
+// 三维场景 旧工程  <->  统一工程
 // ---------------------------------------------------------------------------
-// 作用：由 HiStream 旧工程取出 engines.histream 段（与 defaultHistreamEngine 相同地删去共享层字段）。
+// 作用：由 三维场景 旧工程取出 engines.scene 段（与 defaultSceneEngine 相同地删去共享层字段）。
 // 输入：project 旧工程；输出：{ enabled, mode, scene, sensor, control, fluid, objects, spectra, ... }。
-function histreamEngineSection(project) {
+function sceneEngineSection(project) {
   const configuration = clone(object(project.configuration))
   const scene = { ...object(configuration.scene) }
   delete scene.demFile
@@ -294,9 +303,9 @@ function histreamEngineSection(project) {
   }
 }
 
-// 作用：由 HiStream 旧工程生成统一工程的 shared 层；previous 为之前的统一工程，
-//   用于保留 HiStream 没有对应字段的内容（STREAM 侧写入的过境时刻等）。
-function sharedFromHistream(project, previous = {}) {
+// 作用：由 三维场景 旧工程生成统一工程的 shared 层；previous 为之前的统一工程，
+//   用于保留 三维场景 没有对应字段的内容（STREAM 侧写入的过境时刻等）。
+function sharedFromScene(project, previous, suppliedScene) {
   const configuration = object(project.configuration)
   const meteo = object(configuration.meteo)
   const scene = object(configuration.scene)
@@ -304,19 +313,22 @@ function sharedFromHistream(project, previous = {}) {
   const sensor = object(configuration.sensor)
   const control = object(configuration.control)
   const previousShared = object(previous.shared)
-  const demFile = trimPath(scene.demFile)
-  const previousDem = object(object(previousShared.location).dem)
+  const previousLocation = object(previousShared.location)
+  const previousDem = object(previousLocation.dem)
+  const demFile = trimPath(suppliedScene.demFile === undefined ? previousDem.file : scene.demFile)
   const sameDem = demFile.replaceAll('\\', '/') === trimPath(previousDem.file).replaceAll('\\', '/')
+  const band = sameDem ? Math.max(0, Math.trunc(numeric(previousDem.band, 0))) : 0
+  const demInfo = !demFile || (!sameDem && previousDem.file) ? null
+    : suppliedScene.demInfo === undefined ? previousLocation.demInfo ?? null : scene.demInfo ?? null
   return {
-    // 保留上一份工程里由 STREAM 侧写入、HiStream 没有对应字段的内容（过境时刻等）。
+    // 保留上一份工程里由 STREAM 侧写入、三维场景 没有对应字段的内容（过境时刻等）。
     ...previousShared,
     location: {
       latitude: cleanNumber(meteo.latitude, 40),
       longitude: cleanNumber(meteo.longitude, 116),
       timezone: cleanNumber(meteo.timezone, 8),
-      // DEFERRED[中] 数据一致性: HiStream 侧清除 DEM（demFile 为空）时这里回退为 previousDem，统一工程里的 DEM 永远删不掉，下次打开又被恢复；下一行 scene.demInfo 为 null 时 ?? 同样回退到旧 DEM 的 demInfo，可能与当前 DEM 不匹配；未修复：需区分“HiStream 未提供”与“显式清空”，属 demFile 回退语义的产品决策
-      dem: demFile ? { file: demFile, band: sameDem ? Math.max(0, Math.trunc(numeric(previousDem.band, 0))) : 0 } : previousDem,
-      demInfo: scene.demInfo ?? object(previousShared.location).demInfo ?? null
+      dem: { file: demFile, band },
+      demInfo
     },
     time: { ...object(previousShared.time), year: Math.trunc(numeric(meteo.year, 2024)) },
     sky: {
@@ -347,10 +359,12 @@ function sharedFromHistream(project, previous = {}) {
   }
 }
 
-// 步骤：1) normalizeProject 规范化旧工程；2) sharedFromHistream 生成共享层；
-//   3) histreamEngineSection 生成 histream 段；4) STREAM 段沿用 previous；最后统一 normalizeUnified。
-// 旧 HiStream 工程 -> 统一工程。previous 用于保留另一个引擎的内容（保存时合并）。
-export function histreamProjectToUnified(legacy, previous = {}) {
+// 步骤：1) normalizeProject 规范化旧工程；2) sharedFromScene 生成共享层；
+//   3) sceneEngineSection 生成 histream 段；4) STREAM 段沿用 previous；最后统一 normalizeUnified。
+// 旧 三维场景 工程 -> 统一工程。previous 用于保留另一个引擎的内容（保存时合并）。
+export function sceneProjectToUnified(legacy, previous = {}) {
+  validateUnifiedVersion(previous)
+  const suppliedScene = object(legacy?.configuration?.scene)
   const project = normalizeProject(legacy || {})
   const previousSource = object(previous)
   return normalizeUnified({
@@ -361,25 +375,25 @@ export function histreamProjectToUnified(legacy, previous = {}) {
     createdAt: project.createdAt,
     updatedAt: new Date().toISOString(),
     folders: { ...project.folders, images: text(object(previousSource.folders).images, IMAGE_FOLDER) },
-    shared: sharedFromHistream(project, previousSource),
+    shared: sharedFromScene(project, previousSource, suppliedScene),
     engines: {
-      histream: histreamEngineSection(project),
+      scene: sceneEngineSection(project),
       stream: object(previousSource.engines).stream
     }
   })
 }
 
-// 已有统一工程被 HiStream 侧保存时调用：只更新共享层里 HiStream 拥有的字段和 engines.histream。
-export const applyHistreamToUnified = (unified, legacy) => histreamProjectToUnified(legacy, unified)
+// 已有统一工程被 三维场景 侧保存时调用：只更新共享层里 三维场景 拥有的字段和 engines.scene。
+export const applySceneToUnified = (unified, legacy) => sceneProjectToUnified(legacy, unified)
 
-// 步骤：1) normalizeUnified 补全；2) 以 engines.histream 为底，把共享层字段写回旧工程对应节：
+// 步骤：1) normalizeUnified 补全；2) 以 engines.scene 为底，把共享层字段写回旧工程对应节：
 //   输出根目录 → outDir，DEM → scene，天空 → light，观测角 → sensor.vza/vaa，计算设备 → control，
 //   经纬度/年份/时区 → meteo，大气 → atmosphere；3) 交给 normalizeProject 补全旧工程缺省。
-// 统一工程 -> 旧 HiStream 工程（交给引擎与现有 GUI 代码的形态）。
-export function unifiedToHistreamProject(unified) {
+// 统一工程 -> 旧 三维场景 工程（交给引擎与现有 GUI 代码的形态）。
+export function unifiedToSceneProject(unified) {
   const project = normalizeUnified(unified)
   const shared = project.shared
-  const engine = project.engines.histream
+  const engine = project.engines.scene
   return normalizeProject({
     format: PROJECT_FORMAT,
     schemaVersion: PROJECT_SCHEMA_VERSION,
@@ -402,7 +416,7 @@ export function unifiedToHistreamProject(unified) {
         demFile: shared.location.dem.file,
         demInfo: shared.location.demInfo ?? null
       },
-      // DEFERRED[低] 数据一致性: shared.sky.mode 为 'from-time' 时仍把存储的手动 zenith/azimuth 交给 HiStream，三维场景的太阳位置与 STREAM 按过境时刻计算的不一致且无提示；未修复：按 overpass+经纬度计算太阳角属物理/产品语义，需先确认 from-time 下的预期行为
+      // DEFERRED[低] 数据一致性: shared.sky.mode 为 'from-time' 时仍把存储的手动 zenith/azimuth 交给 三维场景，三维场景的太阳位置与 STREAM 按过境时刻计算的不一致且无提示；未修复：按 overpass+经纬度计算太阳角属物理/产品语义，需先确认 from-time 下的预期行为
       light: {
         zenith: shared.sky.zenith,
         azimuth: shared.sky.azimuth,
@@ -515,15 +529,15 @@ export function normalizeStreamScene(value = {}) {
 // 作用：由 STREAM scene 生成统一工程的 shared 层；previous 提供 STREAM 没有对应字段的共享内容。
 // 说明：只有 DEM 文件、常数经纬度、常数观测角、过境时刻和显示时区进入共享层；
 //   DEM 文件变化时清空 demInfo（三维侧重新读取）。
-function sharedFromStream(scene, previous = {}) {
+function sharedFromStream(scene, previous, suppliedDem) {
   const previousShared = object(previous.shared)
   const previousLocation = object(previousShared.location)
   const previousDem = object(previousLocation.dem)
-  const demFile = trimPath(object(scene.surface.dem).file)
+  const demField = object(suppliedDem)
   const latitude = object(scene.surface.latitude)
   const longitude = object(scene.surface.longitude)
-  // DEFERRED[低] 数据一致性: 与 sharedFromHistream 相同，STREAM 侧清空 DEM 文件后仍回退为 previousDem，共享 DEM 无法删除，下次 unifiedToStreamScene 又会把它写回 surface.dem；未修复：需区分“未提供”和“显式清空”，属 demFile 回退语义的产品决策
-  const dem = demFile ? { file: demFile, band: Math.max(0, Math.trunc(numeric(object(scene.surface.dem).band, 0))) } : previousDem
+  const dem = suppliedDem === undefined || hasValue(demField) ? previousDem
+    : { file: trimPath(demField.file), band: Math.max(0, Math.trunc(numeric(demField.band, 0))) }
   const demUnchanged = trimPath(dem.file) === trimPath(previousDem.file) && numeric(dem.band, 0) === numeric(previousDem.band, 0)
   return {
     ...previousShared,
@@ -531,7 +545,7 @@ function sharedFromStream(scene, previous = {}) {
       // 只有常数经纬度能进共享层；栅格逐像元经纬度留在 engines.stream.surface。
       latitude: hasValue(latitude) ? cleanNumber(latitude.value, 40) : cleanNumber(previousLocation.latitude, 40),
       longitude: hasValue(longitude) ? cleanNumber(longitude.value, 116) : cleanNumber(previousLocation.longitude, 116),
-      // DEFERRED[中] 数据一致性: scene 已经过 normalizeStreamScene，默认值 displayTimezone=8、overpass=今天 03:00Z、view.vza/vaa={value:0} 总是存在，因此这里与下方 overpass、observation 的 previous 回退分支永远不会生效；旧 STREAM 工程缺这些字段时，会用 8 / 今天 / 0° 覆盖统一工程中 HiStream 侧设置的时区和观测角；未修复：是否用默认值覆盖既有共享值属产品决策，需原始 legacyScene 字段存在性判断
+      // DEFERRED[中] 数据一致性: scene 已经过 normalizeStreamScene，默认值 displayTimezone=8、overpass=今天 03:00Z、view.vza/vaa={value:0} 总是存在，因此这里与下方 overpass、observation 的 previous 回退分支永远不会生效；旧 STREAM 工程缺这些字段时，会用 8 / 今天 / 0° 覆盖统一工程中 三维场景 侧设置的时区和观测角；未修复：是否用默认值覆盖既有共享值属产品决策，需原始 legacyScene 字段存在性判断
       timezone: cleanNumber(scene.displayTimezone, numeric(previousLocation.timezone, 8)),
       dem,
       // demInfo 是三维侧对旧 DEM 的解析结果；换了文件就清空，三维侧打开时会重新读取。
@@ -554,8 +568,9 @@ function sharedFromStream(scene, previous = {}) {
   }
 }
 
-// 旧 STREAM 影像工程（scene）-> 统一工程。previous 用于保留 HiStream 侧内容。
+// 旧 STREAM 影像工程（scene）-> 统一工程。previous 用于保留 三维场景 侧内容。
 export function streamProjectToUnified(legacyScene, previous = {}) {
+  validateUnifiedVersion(previous)
   const scene = normalizeStreamScene(legacyScene)
   const previousSource = object(previous)
   const project = normalizeUnified({
@@ -566,9 +581,9 @@ export function streamProjectToUnified(legacyScene, previous = {}) {
     createdAt: text(previousSource.createdAt, new Date().toISOString()),
     updatedAt: new Date().toISOString(),
     folders: object(previousSource.folders),
-    shared: sharedFromStream(scene, previousSource),
+    shared: sharedFromStream(scene, previousSource, legacyScene?.surface?.dem),
     engines: {
-      histream: object(previousSource.engines).histream,
+      scene: object(previousSource.engines).scene ?? object(previousSource.engines).histream,
       stream: streamSceneToEngine(scene)
     }
   })
@@ -624,16 +639,16 @@ export function unifiedToStreamScene(unified) {
 // ---------------------------------------------------------------------------
 // 便捷入口
 // ---------------------------------------------------------------------------
-// 作用：新建统一工程；options.histream === false 关闭三维引擎段，options.stream 为真时启用 STREAM 段。
+// 作用：新建统一工程；options.scene === false 关闭三维引擎段，options.stream 为真时启用 STREAM 段。
 export function createUnifiedProject(options = {}) {
-  const histream = options.histream === false ? { enabled: false } : {}
+  const scene = (options.scene ?? options.histream) === false ? { enabled: false } : {}
   const stream = options.stream ? { enabled: true, name: text(options.name, 'image01') } : { enabled: false }
   return normalizeUnified({
     format: UNIFIED_FORMAT,
     schemaVersion: UNIFIED_SCHEMA_VERSION,
     name: text(options.name, '未命名工程'),
     createdAt: options.createdAt,
-    engines: { histream, stream }
+    engines: { scene, stream }
   })
 }
 
@@ -651,6 +666,8 @@ export function parseUnifiedProject(content) {
     throw new Error(`project.json 格式错误：${error.message}`)
   }
   if (!isUnifiedProject(value)) throw new Error('不是 Stream Studio 统一工程（缺少 format: stream-studio-project）')
-  // DEFERRED[低] 兼容性: 未校验 schemaVersion，更高版本的统一工程会被当作 v1 归一化并在保存时降级、丢弃新字段；未修复：版本更高时拒绝/只读打开属 schema 兼容策略，按要求保留待决策
   return normalizeUnified(value)
 }
+
+// Compatibility exports for tools using the previous helper names.
+export { sceneProjectToUnified as histreamProjectToUnified, applySceneToUnified as applyHistreamToUnified, unifiedToSceneProject as unifiedToHistreamProject }

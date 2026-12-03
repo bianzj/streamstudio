@@ -19,7 +19,8 @@ test('regression runner reports failure when an engine cannot start', (t) => {
   const work = workspace(t)
   const input = join(work, 'cases', caseName, 'input')
   mkdirSync(input, { recursive: true })
-  writeFileSync(join(input, 'project.json'), JSON.stringify({ configuration: {} }))
+  const original = { format: 'stream-engine-project', configuration: {} }
+  writeFileSync(join(input, 'project.json'), JSON.stringify(original))
 
   const run = spawnSync(process.execPath, [runner, work, 'current', '--engine', join(work, 'missing'), caseName],
     { encoding: 'utf8' })
@@ -30,6 +31,9 @@ test('regression runner reports failure when an engine cannot start', (t) => {
   const result = JSON.parse(readFileSync(join(runRoot, caseName, 'result.json'), 'utf8'))
   assert.deepEqual(summary, [result])
   assert.match(result.exitCode, /^spawn-error:/)
+  const transient = JSON.parse(readFileSync(join(runRoot, caseName, 'project.json'), 'utf8'))
+  assert.equal(transient.format, undefined, 'both engine generations accept the untagged scene shape')
+  assert.deepEqual(JSON.parse(readFileSync(join(input, 'project.json'), 'utf8')), original)
 })
 
 test('regression runner fails when no requested input has been prepared', (t) => {

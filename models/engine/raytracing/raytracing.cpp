@@ -24,6 +24,7 @@
 // Created by admin on 2024/1/24.
 //
 
+#include "../shared/io/engine_environment.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -389,20 +390,20 @@ bool Raytracing::uploadSetting(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
     raytracingio->rtSeed = fileio->m_pRaytracingXml->settingxml.rtSeed;
     raytracingio->rtSampler = fileio->m_pRaytracingXml->settingxml.rtSampler;
     raytracingio->rtAdaptive = fileio->m_pRaytracingXml->settingxml.rtAdaptive;
-    if (const char* adaptive = std::getenv("HISTREAM_RT_ADAPTIVE"); adaptive && *adaptive)
+    if (const char* adaptive = stream_engine::environment("STREAM_ENGINE_RT_ADAPTIVE"); adaptive && *adaptive)
         raytracingio->rtAdaptive = std::string(adaptive) != "0";
-    if (const char* scout = std::getenv("HISTREAM_RT_ADAPTIVE_SCOUT"); scout && *scout)
+    if (const char* scout = stream_engine::environment("STREAM_ENGINE_RT_ADAPTIVE_SCOUT"); scout && *scout)
         raytracingio->adaptiveScoutFraction = std::clamp(static_cast<float>(std::atof(scout)), 0.05f, 1.0f);
-    if (const char* tile = std::getenv("HISTREAM_RT_ADAPTIVE_TILE"); tile && *tile)
+    if (const char* tile = stream_engine::environment("STREAM_ENGINE_RT_ADAPTIVE_TILE"); tile && *tile)
         raytracingio->adaptiveTile = std::max(1, static_cast<int>(std::strtol(tile, nullptr, 10)));
     // Environment overrides (experiments / variance measurements).
-    if (const char* seed = std::getenv("HISTREAM_RT_SEED"); seed && *seed)
+    if (const char* seed = stream_engine::environment("STREAM_ENGINE_RT_SEED"); seed && *seed)
         raytracingio->rtSeed = static_cast<int>(std::strtol(seed, nullptr, 10));
-    if (const char* sampler = std::getenv("HISTREAM_RT_SAMPLER"); sampler && *sampler) {
+    if (const char* sampler = stream_engine::environment("STREAM_ENGINE_RT_SAMPLER"); sampler && *sampler) {
         const std::string name(sampler);
         if (name == "sobol") raytracingio->rtSampler = 1;
         else if (name == "legacy") raytracingio->rtSampler = 0;
-        else throw std::runtime_error("HISTREAM_RT_SAMPLER must be 'legacy' or 'sobol', got: " + name);
+        else throw std::runtime_error("STREAM_ENGINE_RT_SAMPLER must be 'legacy' or 'sobol', got: " + name);
     }
     // The legacy sampler pins sample 0 to the pixel centre, which biases per-pixel sample counts that
     // differ from pixel to pixel (measured +0.2% at 16 spp): adaptive sampling needs the Sobol sampler.
@@ -453,7 +454,7 @@ bool Raytracing::updateSetting(std::shared_ptr<RaytracingIO> &raytracingio){
 
 
 // 作用：一次完整追踪。常规：Command::run。自适应采样（rtAdaptive，可选，默认关闭）：
-//   1) 侦察遍：每像元 n0 ≈ 25% 预算（HISTREAM_RT_ADAPTIVE_SCOUT 可改）个样本，用与正式样本不同的种子，只产生单样本相对标准差 σ；
+//   1) 侦察遍：每像元 n0 ≈ 25% 预算（STREAM_ENGINE_RT_ADAPTIVE_SCOUT 可改）个样本，用与正式样本不同的种子，只产生单样本相对标准差 σ；
 //   2) 读回 σ，求缩放系数 s，使每像元样本数 clamp(round(s·σ), 预算/4, 预算·4) 的平均等于预算；
 //   3) 正式遍：每像元 n_i 个样本（常规种子，Sobol 序号 0 … n_i-1 连续），侦察样本不进入结果，因此分配对估计无偏。
 //   总开销 = 预算 + 侦察样本（约 +25% 样本）。

@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：appsetting.cpp
-// 功能：HiStream 的 Vulkan 环境初始化：隐藏 GLFW 辅助窗口、创建 Vulkan 实例/设备/队列/表面，
+// 功能：stream-engine 的 Vulkan 环境初始化：隐藏 GLFW 辅助窗口、创建 Vulkan 实例/设备/队列/表面，
 //       选择计算后端（GPU / CPU lavapipe / Auto），并能以 JSON 报告可用设备。
 // 主要模块/步骤：
 //   1. parseComputeBackend / registerLavapipe：解析后端名；在 Vulkan 加载前通过环境变量注册 Mesa lavapipe
@@ -76,7 +76,7 @@ void registerLavapipe(ComputeBackend backend)
 	if (!std::filesystem::exists(manifest)) {
 		if (backend == ComputeBackend::Cpu)
 			throw std::runtime_error("CPU backend requires the Mesa lavapipe driver: " + manifest.string());
-		std::cerr << "HiStream: Mesa lavapipe not found; auto backend can only use GPUs\n";
+		std::cerr << "stream-engine: Mesa lavapipe not found; auto backend can only use GPUs\n";
 		return;
 	}
 	const std::wstring path = manifest.wstring();
@@ -371,7 +371,7 @@ int AppSetting::initVulkan()
 		if (cpuDevices.empty())
 			throw std::runtime_error("Mesa lavapipe CPU Vulkan device is unavailable or lacks the required features");
 		if (computeBackend == ComputeBackend::Auto)
-			std::cerr << "HiStream: no compatible Vulkan GPU; falling back to the CPU backend\n";
+			std::cerr << "stream-engine: no compatible Vulkan GPU; falling back to the CPU backend\n";
 		selectedDevice = cpuDevices.front();
 	} else {
 		if (gpuCandidates.empty())
@@ -403,7 +403,7 @@ int AppSetting::initVulkan()
 		VkPhysicalDeviceProperties properties{};
 		vkGetPhysicalDeviceProperties(m_context.m_physicalDevice, &properties);
 		const bool cpu = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
-		std::cout << "HiStream compute backend (" << backendName(computeBackend) << "): "
+		std::cout << "stream-engine compute backend (" << backendName(computeBackend) << "): "
 			<< properties.deviceName << (cpu ? " [CPU]" : " [GPU]");
 		if (const char* threads = std::getenv("LP_NUM_THREADS"); cpu && threads) {
 			const int requested = std::atoi(threads);
@@ -458,7 +458,7 @@ int AppSetting::initSurface()
 		m_context.m_physicalDevice, m_context.m_queueGCT.familyIndex, m_surface, &supportsPresent);
 	if (supportResult != VK_SUCCESS || supportsPresent != VK_TRUE)
 	{
-		std::cerr << "HiStream: queue family does not support presenting to the window surface; "
+		std::cerr << "stream-engine: queue family does not support presenting to the window surface; "
 			"continuing without present support (batch mode)\n";
 		return 0;
 	}

@@ -1,6 +1,6 @@
 # stream-proxy · FacetEB 神经代理与反演研究
 
-HiStream 三维面元能量平衡（FacetEB）的**神经代理**、**引擎内切线敏感度**的读取，以及基于这两种梯度的参数反演。设计、验证数字与边界见
+stream-engine 三维面元能量平衡（FacetEB）的**神经代理**、**引擎内切线敏感度**的读取，以及基于这两种梯度的参数反演。设计、验证数字与边界见
 [docs/differentiable-inversion-and-surrogate.md](../../docs/differentiable-inversion-and-surrogate.md)。
 
 状态：研究原型，命令行使用，**未接入服务端和工作台**。覆盖 `feb_crop`（C4 玉米，FacetEB）：两节点（参数空间 v1）与 48 节点日循环（v2，加 BSM 土壤含水量）。
@@ -19,7 +19,9 @@ $py = "$work/.venv/Scripts/python.exe"
 & $py -m pip install -r python/stream-proxy/requirements.txt
 ```
 
-默认引擎为 `models/bin_x64/Release/stream-engine.exe`。环境变量 `HISTREAM_ENGINE_DIR` 可指向其他已构建的引擎目录。`control.facetSensitivity` 提供引擎内切线敏感度。
+默认引擎为 `models/bin_x64/Release/stream-engine.exe`。环境变量 `STREAM_ENGINE_ENGINE_DIR` 可指向其他已构建的引擎目录。`control.facetSensitivity` 提供引擎内切线敏感度。
+
+生成样本时同目录的 `.jsonl.plan.json` 记录采样向量、冻结输入、引擎和运行设置。续跑须使用同一采样计划。历史 JSONL 可用于训练和统计。代理反演只读取校验值与当前权重和输出顺序一致的交叉验证残差。
 
 ## 流程
 

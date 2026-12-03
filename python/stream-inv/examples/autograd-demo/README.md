@@ -2,9 +2,9 @@
 
 ## 角色分工
 
-- **HiStream / STREAM-NET**：生成样本、做正向模拟的残差修正（5 m 城市/航空场景，亮温残差）；
+- **stream-engine / STREAM-NET**：生成样本、做正向模拟的残差修正（5 m 城市/航空场景，亮温残差）；
 - **STREAM**：反演算子。本示例把 STREAM 的单像元正向链做成可微的 `H(x)`，供变分同化/Gauss–Newton 反演使用；
-- 合成样本（`--export-sample`）模拟 HiStream 导出的“参数—观测”对；真实 HiStream 样本可按同一 JSON 结构接入。
+- 合成样本（`--export-sample`）模拟 stream-engine 导出的“参数—观测”对；真实 stream-engine 样本可按同一 JSON 结构接入。
 
 ## 已实现
 
@@ -64,12 +64,12 @@ python "$demo/stream_inverse.py" --sample "$demo/demo-sample.json"
 }
 ```
 
-`truth` 仅用于评估；HiStream 导出时可省略。
+`truth` 仅用于评估；stream-engine 导出时可省略。
 
 ## 下一步
 
 1. 加完整 `canopyReflectance`（球面叶片一次散射 + 节点多次散射），用光学 BRF 约束 LAI/光谱；
 2. 接大气 LUT（`assets/atmosphere/simple_modtran_lut.csv`）或外部大气校正；
 3. EB 温度用隐式微分或弱约束，支持时间序列 4D-Var/EnKF；
-4. 多像元矢量化（JAX）与 HiStream 样本批量接入；
-5. 评估后决定是否进 `stream.exe` 或作为工作台“反演”模式的后端。
+4. 多像元矢量化（JAX）与 stream-engine 样本批量接入；
+5. 评估后决定是否进 `stream-engine.exe` 或作为工作台“反演”模式的后端。

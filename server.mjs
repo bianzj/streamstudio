@@ -9,7 +9,7 @@
 //   3. 隔离运行目录与 run-manifest（createIsolatedRun/writeRunManifest/verifyFrozenRunInputs）
 //   4. 进程重置（resetSimulationProcesses）、JSON 响应与带缓存的结果读取（sendCachedResult）
 //   5. 路径安全与路径映射（pathWithin/realPathWithin、normalizeHostPath、windowsPath 等）
-//   6. Stream3D 代理部署检查（histreamProxyDeployment/Health）与 SSE 事件广播（emit）
+//   6. Stream3D 代理部署检查（sceneProxyDeployment/Health）与 SSE 事件广播（emit）
 //   7. 面元规模预检（runPreflight、assertFacetScale）与大气查找表采样（LUT、Planck）
 //   8. 输出命名、面元/体元辐射结果读取与 TIFF 导出（readRadiosityResult、
 //      writeRadiosityTiffForAngle 等）、面元逐步导出的 worker 调度
@@ -23,7 +23,7 @@
 //       server/stream/*（STREAM 遥感模拟服务）；server/result-cache.mjs（结果 LRU 缓存与
 //       二进制编码）；server/task-pool.mjs（线程池）；tools/*.mjs（运行时场景、USD、篷布）。
 // 约定：温度 K；波长 nm；角度除特别说明外为度；路径在内部统一为宿主机路径（normalizeHostPath），
-//       返回给前端时用 windowsPath 转成 Windows 形式。histream 退出码见 HISTREAM_EXIT。
+//       返回给前端时用 windowsPath 转成 Windows 形式。histream 退出码见 ENGINE_EXIT。
 // 同一文件在多个文件范围内被分段加注释，函数/段落边界由相应负责人处理。
 // ==========================================================================
 
@@ -44,18 +44,18 @@ import {
   RecordFileReader, assertResultFileSize, loadVisibleSurfaceRecords, readFloat32LEFile, removeFacetResult,
   sampleFacetResult as sampleRadiosityResult
 } from './server/facet-result.mjs'
-import { createDefaultProject, DEFAULT_SCENE_MODEL, normalizeProject, normalizeRunTimeoutMinutes, PROJECT_MODES, PROJECT_SCHEMA_VERSION, sensorBandValues, sensorViewAngles, stringifyProject, validateProject } from './src/renderer/src/project-schema.js'
-import { applyHistreamToUnified, histreamProjectToUnified, isUnifiedProject, normalizeUnified, stringifyUnifiedProject, unifiedToHistreamProject } from './src/renderer/src/project-unified.js'
-import { prepareRuntimeSceneProject } from './tools/runtime-scene.mjs'
+import { BUILTIN_METEO_PATH, createDefaultProject, DEFAULT_SCENE_MODEL, normalizeMeteoPath, normalizeProject, normalizeRunTimeoutMinutes, PROJECT_MODES, PROJECT_SCHEMA_VERSION, sensorBandValues, sensorViewAngles, stringifyProject, validateProject } from './src/renderer/src/project-schema.js'
+import { applySceneToUnified, sceneProjectToUnified, isUnifiedProject, normalizeUnified, stringifyUnifiedProject, unifiedToSceneProject, validateUnifiedVersion } from './src/renderer/src/project-unified.js'
+import { prepareRuntimeSceneProject, RUNTIME_SCENE_PREFIX } from './tools/runtime-scene.mjs'
 import { generateTarpCover } from './tools/tarp-cover.mjs'
 import { exportProjectUsd } from './tools/usd-export.mjs'
 import { buildProjectFromUsd } from './tools/usd-import.mjs'
 import { nativeEngineCandidates, resolveNativeEngine } from './server/native-engine.mjs'
-import { SEPROJECT_FILE, SEPROJECT_FORMAT, stringifyEngineProject } from './server/engine-project.mjs'
+import { SEPROJECT_FILE, isEngineProject, stringifyEngineProject } from './server/engine-project.mjs'
 import { prepareAsciiRun, sweepAsciiAliases } from './server/ascii-path.mjs'
 import { createStreamService } from './server/stream/index.mjs'
-import { listProjectRuns, projectHistoryScope, projectRunProducts, sceneHistoryConfig } from './server/run-history.mjs'
-import { pruneRunsInBackground, setRunPinned } from './server/run-retention.mjs'
+import { listProjectRuns, ownedRun, projectHistoryScope, projectRunProducts, sceneHistoryConfig } from './server/run-history.mjs'
+import { pruneRunsInBackground, publishRunManifest, RUN_KINDS, SCENE_RUN_KIND, setRunPinned } from './server/run-retention.mjs'
 import { mapStreamScenePaths } from './server/stream/config.mjs'
 import { BINARY_RESULT_TYPE, ByteLru, encodeBinaryResult, fileStamp, resultCacheBudgets } from './server/result-cache.mjs'
 import { createRasterTools } from './server/stream/rasters.mjs'
@@ -98,9 +98,11 @@ const PREVIEW_SHARED_ROOTS = [...new Set([
 // Optional Stream3D integration. Paths are supplied by the deployment
 // environment; developer-machine locations must never be compiled into the
 // product or exposed in the shipped server.
-const DEFAULT_HISTREAM_PROXY_MANIFEST = ''
-const DEFAULT_HISTREAM_PROXY_RUNNER = ''
-const DEFAULT_HISTREAM_PROXY_PYTHON = ''
+const SCENE_PROXY_BACKEND = 'scene-proxy'
+const LEGACY_PROXY_BACKEND = 'histream-proxy'
+const DEFAULT_SCENE_PROXY_MANIFEST = ''
+const DEFAULT_SCENE_PROXY_RUNNER = ''
+const DEFAULT_SCENE_PROXY_PYTHON = ''
 // 面元数量上限（2026-11-26 起可调）。引擎本身没有面元数量限制，这里只是运行前的资源保护：
 //   - 回归算例 forest 约 15.8 M 面元可在光线查询后端正常运行（加速结构约 808 MiB ≈ 53 B/三角形）；
 //   - 缺省 20 M：加速结构约 1 GiB、每侧缓冲约 2–3 GiB，常见 12–24 GiB 显存可容纳，且高于已验证的 15.8 M；
@@ -135,8 +137,6 @@ const runTimeoutLabel = (ms = RUN_TIMEOUT_MS) => (ms >= 60000
   : `${Math.max(1, Math.round(ms / 1000))} 秒`)
 // 退出码只在 protocol/engine.json 定义（由 tools/generate-engine-protocol.mjs 生成 C++ 头与 JS 模块）。
 // FacetEB 的审计不一致与资源创建失败共用退出码 3，用 energyVerification 区分。
-const HISTREAM_EXIT = ENGINE_EXIT
-
 function voxelEbNodeDiagnostics(outputDir, requestedNodes) {
   const completed = [], failed = []
   for (const node of requestedNodes) {
@@ -178,7 +178,7 @@ let runPreparing = false
 let runPreparationCanceled = false
 let childExecutable = ''
 let resettingProcesses = false
-let histreamProxyRequestInFlight = false
+let sceneProxyRequestInFlight = false
 let projectFile = ''
 let projectDir = ''
 let projectFileChooser = null
@@ -214,7 +214,7 @@ function watchPostprocess(running, work, phase, label, node) {
   let timer
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      running.histreamPostprocessTimeout = { phase, limitMs: POSTPROCESS_TIMEOUT_MS, ...(node === undefined ? {} : { node }) }
+      running.scenePostprocessTimeout = { phase, limitMs: POSTPROCESS_TIMEOUT_MS, ...(node === undefined ? {} : { node }) }
       const error = new Error(`${label}超时（${runTimeoutLabel(POSTPROCESS_TIMEOUT_MS)}）`)
       error.code = 'POSTPROCESS_TIMEOUT'
       reject(error)
@@ -275,14 +275,13 @@ const deviceListCache = new Map()
 // Asks the engine for its GPUs and CPU driver; cached per engine because a
 // Vulkan instance takes a few seconds to create.
 function listComputeDevices(engine, refresh = false) {
-  if (!existsSync(engine)) return Promise.reject(new Error(`找不到 HiStream：${windowsPath(engine)}`))
+  if (!existsSync(engine)) return Promise.reject(new Error(`找不到 stream-engine：${windowsPath(engine)}`))
   if (!refresh && deviceListCache.has(engine)) return deviceListCache.get(engine)
   const pending = new Promise((resolveDevices, reject) => {
     execFile(engine, ['--list-devices'], { cwd: dirname(engine), windowsHide: true, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-      const prefix = 'HISTREAM_DEVICES\t'
-      const line = String(stdout || '').split(/\r?\n/).find((item) => item.startsWith(prefix))
+      const line = String(stdout || '').split(/\r?\n/).find((item) => /^(STREAM_ENGINE_DEVICES|HISTREAM_DEVICES)\t/.test(item))
       if (!line) return reject(new Error(`查询计算设备失败：${String(stderr || error?.message || '').trim() || '引擎无输出'}`))
-      try { resolveDevices(JSON.parse(line.slice(prefix.length))) } catch (parseError) { reject(parseError) }
+      try { resolveDevices(JSON.parse(line.slice(line.indexOf('\t') + 1))) } catch (parseError) { reject(parseError) }
     })
   })
   deviceListCache.set(engine, pending)
@@ -343,11 +342,7 @@ async function fileIdentityAsync(path) {
 // manifest 记录本轮运行的输入哈希、请求的节点/视角、已完成产物，供运行后复核。
 function writeRunManifest(run, patch = {}) {
   Object.assign(run.manifest, patch, { updatedAt: new Date().toISOString() })
-  const path = join(run.outputDir, 'run-manifest.json')
-  writeFileSync(path + '.tmp', JSON.stringify(run.manifest, null, 2) + '\n', 'utf8')
-  // Native runs can enter Chinese project folders through an ASCII junction.
-  // Resolve both sides before atomic publication; Windows may reject alias rename.
-  renameSync(realpathSync(path + '.tmp'), join(realpathSync(dirname(path)), basename(path)))
+  publishRunManifest(run.outputDir, run.manifest)
 }
 
 // 作用：出图前复核“冻结工程”和“气象快照”的 SHA-256 与 manifest 一致，不一致就拒绝生成影像。
@@ -379,7 +374,7 @@ function runProductPaths(directory) {
     if (!existsSync(subdirectory)) continue
     for (const entry of readdirSync(subdirectory, { withFileTypes: true })) {
       if (entry.isFile() && !['run-manifest.json', 'run-manifest.json.tmp', 'source-project.json'].includes(entry.name)
-        && !entry.name.startsWith('.histream-transient-') && !entry.name.endsWith('.partial')) files.push(join(subdirectory, entry.name))
+        && !/^\.(stream|histream)-transient-/.test(entry.name) && !entry.name.endsWith('.partial')) files.push(join(subdirectory, entry.name))
     }
   }
   return files.map(path => relative(directory, path).replaceAll('\\', '/')).sort()
@@ -398,7 +393,7 @@ async function createIsolatedRun(input, project, mode, engine) {
   const runId = new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID().slice(0, 8)
   const outputDir = join(root, 'runs', runId)
   const configuredMeteo = String(project.configuration.meteo?.path || '')
-  const meteoPath = !configuredMeteo || ['defined/meteo.txt', 'HiStream 内置气象数据'].includes(configuredMeteo)
+  const meteoPath = !configuredMeteo || normalizeMeteoPath(configuredMeteo) === BUILTIN_METEO_PATH
     ? join(dirname(engine), 'defined', 'meteo.txt') : projectAssetPath(configuredMeteo, baseDir)
   const meteo = await fileIdentityAsync(meteoPath)
   if (isEnergyBalanceMode(mode) && !meteo) throw new Error('找不到本轮气象驱动：' + meteoPath)
@@ -420,7 +415,7 @@ async function createIsolatedRun(input, project, mode, engine) {
   const nodes = isEnergyBalanceMode(mode)
     ? Array.from({ length: meteoEnd - meteoStart }, (_, index) => meteoStart + index) : []
   const run = { runId, outputDir, manifest: {
-    kind: 'histream-run', schemaVersion: 1, runId, mode, status: 'preparing', startedAt: new Date().toISOString(),
+    kind: SCENE_RUN_KIND, schemaVersion: 1, runId, mode, status: 'preparing', startedAt: new Date().toISOString(),
     outputDir: windowsPath(outputDir),
     sourceInput, engine: engineIdentity, meteorology: meteo,
     ...sceneHistoryConfig(mode, project.configuration),
@@ -471,11 +466,11 @@ async function resetSimulationProcesses() {
   resettingProcesses = true
   const running = child
   // 引擎已退出、只在做结果后处理时不按 PID 结束进程（PID 可能已被系统复用）。
-  const runningPid = running && !running.histreamFinished ? running.pid || 0 : 0
-  if (running) running.histreamReset = true
+  const runningPid = running && !running.sceneFinished ? running.pid || 0 : 0
+  if (running) running.sceneReset = true
   const results = []
   try {
-    // 步骤 1：先终止后处理 worker；histreamReset 标记让引擎退出回调不再按失败处理。
+    // 步骤 1：先终止后处理 worker；sceneReset 标记让引擎退出回调不再按失败处理。
     if (running?.facetWorker) { try { await running.facetWorker.terminate() } catch {} }
     if (process.platform === 'win32') {
       // Only this server's own engine tree; other Stream Studio instances or
@@ -487,7 +482,7 @@ async function resetSimulationProcesses() {
     }
     // 步骤 2：杀进程后复核；仍存在则回滚状态并报错，不清空 child。
     if (runningPid && processExists(runningPid)) {
-      if (running) running.histreamReset = false
+      if (running) running.sceneReset = false
       child = running
       throw new Error(`无法终止模拟进程 PID ${runningPid}`)
     }
@@ -649,29 +644,29 @@ function sha256File(path) {
   return hash
 }
 
-// 模块 6：Stream3D（histream-proxy）代理部署检查。
+// 模块 6：Stream3D代理部署检查。
 // 作用：读取并严格校验代理部署清单（manifest），确认模型、体数据、抓取帧等产物齐全、路径受控、
 //       SHA-256 与清单固定值一致；只有全部通过 ready 才为 true。
 // 输入：环境变量 STREAM_STUDIO_PROXY_MANIFEST/RUNNER/PYTHON（可信的 runner 与 python 白名单）。
 // 输出：{ manifestPath, deployment, paths, ready, reason, missing, issues }；清单不可用时 deployment=null。
 // 说明：代理后端不调用原生引擎（native_engine_invoked 必须为 false），因此清单格式/路径检查偏严格。
-function histreamProxyDeployment() {
-  const configuredManifest = String(envSetting('STREAM_STUDIO_PROXY_MANIFEST', 'HISTREAM_STUDIO_PROXY_MANIFEST') || DEFAULT_HISTREAM_PROXY_MANIFEST).trim()
+function sceneProxyDeployment() {
+  const configuredManifest = String(envSetting('STREAM_STUDIO_PROXY_MANIFEST', 'HISTREAM_STUDIO_PROXY_MANIFEST') || DEFAULT_SCENE_PROXY_MANIFEST).trim()
   if (!configuredManifest) {
     return { manifestPath: '', deployment: null,
-      reason: 'histream-proxy is not configured; set STREAM_STUDIO_PROXY_MANIFEST, STREAM_STUDIO_PROXY_RUNNER and STREAM_STUDIO_PROXY_PYTHON before launching Stream Studio.' }
+      reason: 'The fixed-scene proxy is not configured; set STREAM_STUDIO_PROXY_MANIFEST, STREAM_STUDIO_PROXY_RUNNER and STREAM_STUDIO_PROXY_PYTHON before launching Stream Studio.' }
   }
   const manifestPath = resolve(normalizeHostPath(configuredManifest))
   if (!existsSync(manifestPath)) {
-    return { manifestPath, deployment: null, reason: 'histream-proxy bundle is not installed; run the full-volume training --phase bundle command.' }
+    return { manifestPath, deployment: null, reason: 'The fixed-scene proxy bundle is not installed; run the full-volume training --phase bundle command.' }
   }
   let deployment
   try { deployment = JSON.parse(readFileSync(manifestPath, 'utf8')) }
-  catch (error) { return { manifestPath, deployment: null, reason: `Cannot read histream-proxy deployment manifest: ${error.message}` } }
-  if (!deployment || typeof deployment !== 'object') return { manifestPath, deployment: null, reason: 'Invalid histream-proxy deployment manifest.' }
-  if (deployment.format !== 'stream3d-histream-proxy-deployment-v1' || deployment.backend !== 'histream-proxy'
+  catch (error) { return { manifestPath, deployment: null, reason: `Cannot read the fixed-scene proxy deployment manifest: ${error.message}` } }
+  if (!deployment || typeof deployment !== 'object') return { manifestPath, deployment: null, reason: 'Invalid fixed-scene proxy deployment manifest.' }
+  if (deployment.format !== 'stream3d-histream-proxy-deployment-v1' || deployment.backend !== LEGACY_PROXY_BACKEND
       || deployment.native_engine_invoked !== false) {
-    return { manifestPath, deployment: null, reason: 'Unsupported or unsafe histream-proxy deployment manifest.' }
+    return { manifestPath, deployment: null, reason: 'Unsupported or unsafe fixed-scene proxy deployment manifest.' }
   }
   // 步骤 1：清单中所有模型/体数据/结果路径必须落在声明的 artifact_root 内，防止清单指向任意位置。
   const artifactRoot = resolve(normalizeHostPath(deployment.artifact_root || ''))
@@ -691,17 +686,17 @@ function histreamProxyDeployment() {
     resultRoot: resolve(normalizeHostPath(deployment.result_root || '')),
   }
   // 步骤 2：清单里的 runner/python 必须与环境变量配置的受信任路径一致（防止清单替换可执行文件）。
-  const trustedRunner = String(envSetting('STREAM_STUDIO_PROXY_RUNNER', 'HISTREAM_STUDIO_PROXY_RUNNER') || DEFAULT_HISTREAM_PROXY_RUNNER).trim()
-  const trustedPython = String(envSetting('STREAM_STUDIO_PROXY_PYTHON', 'HISTREAM_STUDIO_PROXY_PYTHON') || DEFAULT_HISTREAM_PROXY_PYTHON).trim()
+  const trustedRunner = String(envSetting('STREAM_STUDIO_PROXY_RUNNER', 'HISTREAM_STUDIO_PROXY_RUNNER') || DEFAULT_SCENE_PROXY_RUNNER).trim()
+  const trustedPython = String(envSetting('STREAM_STUDIO_PROXY_PYTHON', 'HISTREAM_STUDIO_PROXY_PYTHON') || DEFAULT_SCENE_PROXY_PYTHON).trim()
   const pathIssues = []
   const pathIdentity = (value) => {
     const normalized = resolve(normalizeHostPath(value)).replaceAll('\\', '/')
     return process.platform === 'win32' ? normalized.toLowerCase() : normalized
   }
   if (!trustedRunner) pathIssues.push('STREAM_STUDIO_PROXY_RUNNER is not configured.')
-  else if (!sameResolvedPath(paths.runner, trustedRunner)) pathIssues.push('Manifest runner path is outside the configured histream-proxy runner allowlist.')
+  else if (!sameResolvedPath(paths.runner, trustedRunner)) pathIssues.push('Manifest runner path is outside the configured proxy runner allowlist.')
   if (!trustedPython) pathIssues.push('STREAM_STUDIO_PROXY_PYTHON is not configured.')
-  else if (!sameResolvedPath(paths.python, trustedPython)) pathIssues.push('Manifest Python path is outside the configured histream-proxy Python allowlist.')
+  else if (!sameResolvedPath(paths.python, trustedPython)) pathIssues.push('Manifest Python path is outside the configured proxy Python allowlist.')
   // 步骤 3：固定要求 4 个热状态体数据（DOY173 的 12–15 时），并要求源工程输入文件的 SHA 清单与规范文件集合完全一致。
   const expectedStateKeys = ['DOY173_12-00', 'DOY173_13-00', 'DOY173_14-00', 'DOY173_15-00']
   if (JSON.stringify(Object.keys(deployment.volume_paths || {}).sort()) !== JSON.stringify(expectedStateKeys.slice().sort())
@@ -797,15 +792,15 @@ function histreamProxyDeployment() {
 
 // 作用：把部署检查结果整理成对前端展示的健康信息（路径转 Windows 形式）；includeFrames 且 ready 时附带支持的帧列表。
 // nativeEngineInvoked 恒为 false：代理后端不运行原生 histream。
-function histreamProxyHealth(includeFrames = false) {
-  const active = histreamProxyDeployment()
+function sceneProxyHealth(includeFrames = false) {
+  const active = sceneProxyDeployment()
   if (!active.deployment) return {
-    backend: 'histream-proxy', ready: false, manifestPath: windowsPath(active.manifestPath),
+    backend: SCENE_PROXY_BACKEND, ready: false, manifestPath: windowsPath(active.manifestPath),
     reason: active.reason, nativeEngineInvoked: false,
   }
   const d = active.deployment
   const info = {
-    backend: 'histream-proxy', ready: active.ready, manifestPath: windowsPath(active.manifestPath),
+    backend: SCENE_PROXY_BACKEND, ready: active.ready, manifestPath: windowsPath(active.manifestPath),
     runnerPath: windowsPath(active.paths.runner), pythonExecutable: windowsPath(active.paths.python),
     captureRoot: windowsPath(active.paths.capture), artifactRoot: windowsPath(active.paths.artifactRoot),
     captureId: d.capture_id, captureScope: d.capture_scope, captureDate: d.capture_date,
@@ -927,7 +922,7 @@ function normalizeHostPath(value) {
 }
 
 // 把传给引擎的路径转为引擎可识别的形式：Linux 下通过 WSL 运行 .exe 引擎时，/mnt/x/… 要还原成 X:\…。
-function histreamRuntimePath(value, enginePath = executable()) {
+function engineRuntimePath(value, enginePath = executable()) {
   const source = String(value || '').trim()
   if (process.platform !== 'linux' || extname(enginePath).toLowerCase() !== '.exe') return source
   const wslPath = source.match(/^\/mnt\/([A-Za-z])\/(.*)$/)
@@ -982,10 +977,10 @@ function normalizeStoredProjectPaths(project, baseDir) {
 // 作用：对工程中所有“输入文件引用”字段原地应用 convert（如转成引擎可读路径）。
 // 说明：不转换输出目录；内置气象标记（defined/meteo.txt 等）保持不变。
 // Enumerate HiStream input references without changing output locations or built-in meteorology.
-function mapHistreamInputPaths(configuration, convert) {
+function mapSceneInputPaths(configuration, convert) {
   if (!configuration) return
   const map = (object, key) => { if (object?.[key]) object[key] = convert(object[key]) }
-  if (!['defined/meteo.txt', 'HiStream 内置气象数据'].includes(configuration.meteo?.path)) map(configuration.meteo, 'path')
+  if (normalizeMeteoPath(configuration.meteo?.path) !== BUILTIN_METEO_PATH) map(configuration.meteo, 'path')
   map(configuration.scene, 'demFile')
   map(configuration.atmosphere, 'lutFile')
   for (const item of configuration.objects?.items || []) {
@@ -1016,7 +1011,10 @@ function resolveProjectFile(value) {
   let source
   try { source = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) }
   catch (error) { throw new Error(`${basename(path)} 格式错误：${error.message}`) }
-  if (isUnifiedProject(source)) return path
+  if (isUnifiedProject(source)) {
+    validateUnifiedVersion(source)
+    return path
+  }
   const validation = validateProject(source)
   if (!validation.valid) throw new Error(validation.errors.join('；'))
   return path
@@ -1027,7 +1025,7 @@ function projectFromSource(source, mode) {
   let parsed
   try { parsed = source && typeof source === 'object' ? source : JSON.parse(String(source || '').replace(/^\uFEFF/, '')) }
   catch (error) { throw new Error(`project.json 格式错误：${error.message}`) }
-  if (parsed?.format === SEPROJECT_FORMAT) {
+  if (isEngineProject(parsed)) {
     const section = parsed.modes?.[mode.slice(1).toLowerCase()]
     if (!section?.configuration) throw new Error(`运行工程缺少 ${mode} 配置`)
     parsed = section
@@ -1632,7 +1630,7 @@ function readProcessResultFrom(opened, metadataPath, maximumElements) {
       processType: metadata.processType,
       time: metadata.time,
       node: metadata.node,
-      backend: 'HiStream Facet ' + String(metadata.processType || 'process')
+      backend: 'stream-engine / Facet ' + String(metadata.processType || 'process')
     }
   }
 
@@ -1700,7 +1698,7 @@ function readProcessResultFrom(opened, metadataPath, maximumElements) {
     processType: metadata.processType,
     time: metadata.time,
     node: metadata.node,
-    backend: 'HiStream Voxel ' + String(metadata.processType || 'process')
+    backend: 'stream-engine / Voxel ' + String(metadata.processType || 'process')
   }
 }
 
@@ -2192,7 +2190,7 @@ function writeRadiosityTiffForAngle(jsonPath, inputPath, mode, viewAngleOverride
   const dTime = Math.max(1, Number(meteo.dTime) || 1800)
   const clockToken = (seconds, dayOfYear = null) => formatClockToken(Math.round(seconds / 60), dayOfYear)
   const configuredMeteo = String(meteo.path || '')
-  const meteoFile = configuredMeteo && configuredMeteo !== 'defined/meteo.txt' && configuredMeteo !== 'HiStream 内置气象数据'
+  const meteoFile = configuredMeteo && normalizeMeteoPath(configuredMeteo) !== BUILTIN_METEO_PATH
     ? (isAbsolute(configuredMeteo) ? configuredMeteo : resolve(dirname(inputPath), configuredMeteo))
     : join(dirname(executable()), 'defined', 'meteo.txt')
   // 读取气象文件（跳过首行表头）以取各节点的儒略时间（第 1 列）；读不到时按 节点×dTime 估算。
@@ -2598,15 +2596,15 @@ function writeProject(path, value, previousDocument = null) {
   project.updatedAt = new Date().toISOString()
   const existing = previousDocument ?? existingProjectDocument(path)
   // 已有的统一工程只替换 HiStream 段，保留 STREAM 段与由 STREAM 写入的共享字段。
-  if (isUnifiedProject(existing)) writeUnifiedProject(path, applyHistreamToUnified(normalizeUnified(existing), project))
+  if (isUnifiedProject(existing)) writeUnifiedProject(path, applySceneToUnified(normalizeUnified(existing), project))
   else {
     backupLegacyProject(path)
-    writeUnifiedProject(path, histreamProjectToUnified(project))
+    writeUnifiedProject(path, sceneProjectToUnified(project))
   }
   return project
 }
 
-// 作用：读取并规范化工程。统一格式经 unifiedToHistreamProject 取出 HiStream 部分（同时返回 unified 原文）；
+// 作用：读取并规范化工程。统一格式经 unifiedToSceneProject 取出 HiStream 部分（同时返回 unified 原文）；
 //       STREAM 工程（kind 为 stream-*-project）不能在此打开，抛出提示；不存在返回 { project:null }。
 function readProject(path) {
   if (!existsSync(path)) return { project: null, projectPath: '' }
@@ -2621,7 +2619,7 @@ function readProject(path) {
   }
   if (isUnifiedProject(document)) {
     const unified = normalizeUnified(document)
-    return { project: normalizeProject(unifiedToHistreamProject(unified)), projectPath: path, unified }
+    return { project: normalizeProject(unifiedToSceneProject(unified)), projectPath: path, unified }
   }
   if (document?.kind === 'stream-image-project' || document?.kind === 'stream-scene-project') {
     throw new Error('这是 STREAM 遥感影像模拟工程，请在“遥感影像模拟”工作台中打开')
@@ -2840,7 +2838,8 @@ async function openUsdProject(value, mode) {
     const manifest = JSON.parse(readFileSync(await runUsdReader(source, objectDirectory), 'utf8'))
     let base = hasProject ? readProject(projectPath).project : null
     if (!base) {
-      try { base = manifest.histream?.project ? normalizeProject(JSON.parse(manifest.histream.project)) : null } catch { base = null }
+      const embedded = manifest.stream?.project ?? manifest.histream?.project
+      try { base = embedded ? normalizeProject(JSON.parse(embedded)) : null } catch { base = null }
       base = base || createDefaultProject({ mode, name: basename(directory) })
       base.configuration.outDir = 'output'
     }
@@ -2893,10 +2892,9 @@ function runUsdReader(usdPath, outputDirectory) {
     execFile(engine, ['usd', 'read', usdPath, outputDirectory], {
       cwd: dirname(engine), windowsHide: true, encoding: 'utf8', timeout: 30 * 60 * 1000, maxBuffer: 16 * 1024 * 1024
     }, (error, stdout, stderr) => {
-      const prefix = 'HISTREAM_USD\t'
-      const line = String(stdout || '').split(/\r?\n/).find((item) => item.startsWith(prefix))
+      const line = String(stdout || '').split(/\r?\n/).find((item) => /^(STREAM_ENGINE_USD|HISTREAM_USD)\t/.test(item))
       if (error || !line) return reject(new Error(`读取 USD 失败：${String(stderr || error?.message || '').trim() || '工具无输出'}`))
-      resolveManifest(line.slice(prefix.length).trim())
+      resolveManifest(line.slice(line.indexOf('\t') + 1).trim())
     })
   })
 }
@@ -2995,7 +2993,7 @@ function saveProjectAs(data) {
     if (copiedFolders.includes(folder) || (kind === 'output' && folder === 'output')) return local.replaceAll('\\', '/')
     return windowsPath(absolute)
   }
-  mapHistreamInputPaths(project.configuration, rebasePath)
+  mapSceneInputPaths(project.configuration, rebasePath)
   if (previous) {
     mapStreamScenePaths(previous.engines.stream, rebasePath)
     // DEM belongs to the shared section; rebase both representations so an
@@ -3035,7 +3033,7 @@ function defaultExampleDirectory() {
 
 // 作用：把内置示例复制到用户目录后打开（示例本身只读，运行结果写到副本的 output/）。
 // 输入 data：id、directory（缺省为 文档/Stream Studio/examples）。输出：openProject 的结果 + overwritten。
-// 同名副本再次打开时就地覆盖示例自带文件，但保留 output/ 与其他用户文件；
+// 同名副本再次打开时只替换工程文件，补齐缺少的资源，保留已有输入和 output/；
 // 示例若是 STREAM 工程则由 streamService 打开，否则按三维工程打开。
 function openExample(data) {
   const entry = JSON.parse(readFileSync(join(EXAMPLES_ROOT, 'catalog.json'), 'utf8').replace(/^\uFEFF/, ''))
@@ -3053,23 +3051,22 @@ function openExample(data) {
     throw new Error('示例副本文件夹名无效')
   const folder = requestedFolder || basename(sourceDirectory)
   const target = join(resolve(directory), folder)
-  // Opening the same example again overwrites that copy in place instead of piling up
-  // <name>_2, <name>_3 folders. Only the files the example ships are replaced; anything else
-  // in the folder — notably output/ with earlier runs — is left as it is. Runs write into
-  // output/, so an example is never opened in place.
-  const overwritten = existsSync(target) && (statSync(target).isFile() || readdirSync(target).length > 0)
-  if (overwritten) {
-    if (statSync(target).isFile()) rmSync(target, { force: true })
-    else {
-      for (const entry of readdirSync(sourceDirectory, { withFileTypes: true })) {
-        if (entry.name === 'output') continue
-        rmSync(join(target, entry.name), { recursive: true, force: true })
-      }
-    }
-  }
-  cpSync(sourceDirectory, target, { recursive: true, filter: (path) => relative(sourceDirectory, path).split(/[\\/]/)[0] !== 'output' })
-  mkdirSync(join(target, 'output'), { recursive: true })
+  if (realPathWithin(EXAMPLES_ROOT, target, true)) throw new Error('示例副本不能写入内置案例库')
+  const targetStat = lstatSync(target, { throwIfNoEntry: false })
+  if (targetStat && !targetStat.isDirectory()) throw new Error(`示例副本路径不是普通目录：${windowsPath(target)}`)
   const copiedProject = join(target, basename(sourceFile))
+  const projectStat = lstatSync(copiedProject, { throwIfNoEntry: false })
+  if (projectStat && !projectStat.isFile()) throw new Error(`示例工程路径不是普通文件：${windowsPath(copiedProject)}`)
+  validateUnifiedVersion(existingProjectDocument(copiedProject))
+  const overwritten = Boolean(projectStat)
+  cpSync(sourceDirectory, target, { recursive: true, force: false,
+    filter: (path) => path !== sourceFile && relative(sourceDirectory, path).split(/[\\/]/)[0].toLowerCase() !== 'output' })
+  mkdirSync(join(target, 'output'), { recursive: true })
+  const temporaryProject = join(target, `.example-${randomUUID()}.tmp`)
+  try {
+    copyFileSync(sourceFile, temporaryProject)
+    renameSync(realpathSync(temporaryProject), join(realpathSync(target), basename(copiedProject)))
+  } finally { rmSync(temporaryProject, { force: true }) }
   const streamProject = streamService.openProjectFile(copiedProject)
   const opened = streamProject ? { path: streamProject.path, streamProject } : openProject(copiedProject)
   return { ...opened, overwritten }
@@ -3087,7 +3084,7 @@ function resolveAsset(value) {
 function resultRunManifest(directory) {
   try {
     const manifest = JSON.parse(readFileSync(join(directory, 'run-manifest.json'), 'utf8'))
-    if (!['histream-run', 'stream-image-run', 'stream-scene-run'].includes(manifest?.kind)) return null
+    if (!RUN_KINDS.includes(manifest?.kind)) return null
     if (manifest.outputDir && sameResolvedPath(directory, normalizeHostPath(manifest.outputDir))) return manifest
     if (!manifest.outputDir && manifest.runId && basename(directory) === manifest.runId) return manifest
   } catch {}
@@ -3105,7 +3102,7 @@ function resultDeletionScope() {
     if (kind !== 'output' && String(value || '').trim()) inputs.push(resolve(base, normalizeHostPath(value)))
     return value
   }
-  mapHistreamInputPaths(project?.configuration, collect)
+  mapSceneInputPaths(project?.configuration, collect)
   if (unified?.engines?.stream) mapStreamScenePaths(unified.engines.stream, collect)
   return {
     outputRoot: project ? resolve(base, normalizeHostPath(project.configuration.outDir || 'output')) : '',
@@ -3121,7 +3118,7 @@ function resultDeletionScope() {
 function resultDirectoryAllowed(directory, scope = resultDeletionScope()) {
   if (scope.inputs.some(path => realPathWithin(directory, path))
       || scope.inputDirectories.some(path => realPathWithin(path, directory))) return false
-  if (child?.histreamRun?.outputDir && sameResolvedPath(directory, normalizeHostPath(child.histreamRun.outputDir))) return false
+  if (child?.sceneRun?.outputDir && sameResolvedPath(directory, normalizeHostPath(child.sceneRun.outputDir))) return false
   if (scope.outputRoot && sameResolvedPath(scope.outputRoot, directory)) return true
   if (resultRunManifest(directory)) return true
   if (['faceteb.json', 'facetrt.json', 'scene_summary.json'].some((name) => existsSync(join(directory, name)))) return true
@@ -3270,12 +3267,12 @@ function writeFloatTiff(path, width, height, bands, values, bandNames = [], sola
   // ImageDescription 里保存波段名列表，读取端（readTiff）据此恢复波段名。
   // TIFF ASCII 标签只是字节串；用 UTF-8 写入中文波段名（温度 [K] 等），否则
   // Buffer.from(..., 'ascii') 会把每个非 ASCII 字符截成低字节，热红外波段识别失效。
-  const description = Buffer.from('HiStream image bands: {' + names.join(', ') + '}\0', 'utf8')
+  const description = Buffer.from('stream-engine image bands: {' + names.join(', ') + '}\0', 'utf8')
   const descriptionOffset = allocate(description, 1)
   // GDAL_METADATA (tag 42112) is read by GDAL/rasterio as dataset metadata.
   const gdalMetadata = hasSolar ? Buffer.from('<GDALMetadata>' +
-    `<Item name="HISTREAM_SOLAR_ZENITH_DEG">${solar.solarZenith}</Item>` +
-    `<Item name="HISTREAM_SOLAR_AZIMUTH_DEG">${solar.solarAzimuth}</Item>` +
+    `<Item name="STREAM_SOLAR_ZENITH_DEG">${solar.solarZenith}</Item>` +
+    `<Item name="STREAM_SOLAR_AZIMUTH_DEG">${solar.solarAzimuth}</Item>` +
     '</GDALMetadata>\0', 'ascii') : null
   const gdalMetadataOffset = gdalMetadata ? allocate(gdalMetadata, 2) : 0
   // 影像数据起点按 4 字节对齐，便于按 float32 读取。
@@ -3491,7 +3488,7 @@ function resultDirectories(directory, scope = resultDeletionScope()) {
       && !scope.inputs.some(path => realPathWithin(processDirectory, path))) directories.push(processDirectory)
   const runsDirectory = join(directory, 'runs')
   if (existsSync(runsDirectory) && !lstatSync(runsDirectory).isSymbolicLink() && statSync(runsDirectory).isDirectory()) {
-    const activeRun = child?.histreamRun?.outputDir ? resolve(normalizeHostPath(child.histreamRun.outputDir)) : ''
+    const activeRun = child?.sceneRun?.outputDir ? resolve(normalizeHostPath(child.sceneRun.outputDir)) : ''
     for (const entry of readdirSync(runsDirectory, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue
       const runDirectory = join(runsDirectory, entry.name)
@@ -3541,21 +3538,21 @@ function resultProductsForDeletion(directory, scope) {
           if (kind !== 'output' && String(value || '').trim()) inputs.push(resolve(base, normalizeHostPath(value)))
           return value
         }
-        if (document.format === SEPROJECT_FORMAT) {
+        if (isEngineProject(document)) {
           inputs.push(path)
           for (const section of Object.values(document.modes)) {
-            if (section.configuration) mapHistreamInputPaths(section.configuration, collect)
+            if (section.configuration) mapSceneInputPaths(section.configuration, collect)
             else if (section.surface || section.inputs) mapStreamScenePaths({ ...section, surface: section.surface || section.inputs }, collect)
             else continue
             inputSnapshotFound = true
           }
         } else if (isUnifiedProject(document)) {
           const unified = normalizeUnified(document)
-          mapHistreamInputPaths(unifiedToHistreamProject(unified).configuration, collect)
+          mapSceneInputPaths(unifiedToSceneProject(unified).configuration, collect)
           if (unified.engines?.stream) mapStreamScenePaths(unified.engines.stream, collect)
           inputSnapshotFound = true
         } else if (document.configuration) {
-          mapHistreamInputPaths(document.configuration, collect)
+          mapSceneInputPaths(document.configuration, collect)
           inputSnapshotFound = true
         } else if (document.surface || document.inputs) {
           mapStreamScenePaths({ ...document, surface: document.surface || document.inputs }, collect)
@@ -4602,7 +4599,7 @@ function readEnvi(path, requestedBand = 0) {
 //       会读写大文件的工作都交给 heavyTasks（后台线程池），避免阻塞 SSE 与其他请求。
 // 路由分组（按出现顺序）：
 //   1. STREAM 服务路由（streamService.handle，优先处理，未处理返回 false 才继续）
-//   2. histream-proxy 代理：info / result 下载 / run（固定抓取帧，不调用原生引擎）
+//   2. 固定场景代理：info / result 下载 / run（固定抓取帧，不调用原生引擎）
 //   3. 默认值、帮助文档、计算设备、SSE 事件流
 //   4. 示例与工程：打开/新建/另存/保存，导入 OBJ、气象、DEM、波谱、纹理，实例分布，资源读取
 //   5. 运行：预检 run/preflight、启动 run、停止 stop、重置 reset
@@ -4610,16 +4607,17 @@ function readEnvi(path, requestedBand = 0) {
 async function api(request, response, url) {
   const streamHandled = await streamService.handle(request, response, url)
   if (streamHandled !== false) return streamHandled
-  // 路由分组 2：histream-proxy 代理。info 返回部署与健康状态（含可选帧列表）。
-  if (request.method === 'GET' && url.pathname === '/api/histream-proxy/info') {
-    return json(response, 200, histreamProxyHealth(true))
+  const proxyRoute = url.pathname.replace(/^\/api\/histream-proxy\//, '/api/scene-proxy/')
+  // 路由分组 2：固定场景代理。info 返回部署与健康状态（含可选帧列表）。
+  if (request.method === 'GET' && proxyRoute === '/api/scene-proxy/info') {
+    return json(response, 200, sceneProxyHealth(true))
   }
   // 下载代理数值结果（.npz）。安全：文件名必须匹配 `<名>_frame-NNNN.npz`，且结果目录与文件
   // 都必须位于部署清单声明的 artifactRoot 内（含符号链接检查）；响应为附件下载，不缓存。
-  if (request.method === 'GET' && url.pathname === '/api/histream-proxy/result') {
+  if (request.method === 'GET' && proxyRoute === '/api/scene-proxy/result') {
     try {
-      const active = histreamProxyDeployment()
-      if (!active.deployment || !active.ready) throw new Error(active.reason || 'histream-proxy is not ready')
+      const active = sceneProxyDeployment()
+      if (!active.deployment || !active.ready) throw new Error(active.reason || 'The fixed-scene proxy is not ready')
       const filename = String(url.searchParams.get('file') || '')
       if (!/^[A-Za-z0-9_.-]+_frame-\d{4}\.npz$/.test(filename) || filename !== basename(filename))
         throw new Error('Invalid proxy result identifier')
@@ -4637,41 +4635,41 @@ async function api(request, response, url) {
       createReadStream(safeResultPath).on('error', () => response.destroy()).pipe(response)
       return true
     } catch (error) {
-      return json(response, 400, { error: error.message, backend: 'histream-proxy', nativeEngineInvoked: false })
+      return json(response, 400, { error: error.message, backend: SCENE_PROXY_BACKEND, nativeEngineInvoked: false })
     }
   }
   // 运行代理：只接受固定抓取（captureId + episodeId + frameIndex），拒绝普通工程/引擎命令行参数；
-  // 同一时刻只允许一个渲染（histreamProxyRequestInFlight，冲突返回 409）；
+  // 同一时刻只允许一个渲染（sceneProxyRequestInFlight，冲突返回 409）；
   // 以 Python runner 子进程执行（超时 120 s），其输出必须是 backend=histream-proxy 且
   // native_engine_invoked=false 的 JSON，否则视为不安全响应；失败不回退到原生引擎（noFallback）。
-  if (request.method === 'POST' && url.pathname === '/api/histream-proxy/run') {
+  if (request.method === 'POST' && proxyRoute === '/api/scene-proxy/run') {
     try {
       const data = await body(request)
       if (['inputPath', 'projectPath', 'mode', 'executable'].some((key) => data[key] !== undefined)) {
-        return json(response, 400, { error: 'histream-proxy does not accept ordinary Stream Studio project.json or engine CLI inputs; select a frame from the fixed Aoyun capture.',
-          backend: 'histream-proxy', supportedCaptureOnly: true, nativeEngineInvoked: false })
+        return json(response, 400, { error: 'The fixed-scene proxy does not accept ordinary Stream Studio project.json or engine CLI inputs; select a frame from the fixed Aoyun capture.',
+          backend: SCENE_PROXY_BACKEND, supportedCaptureOnly: true, nativeEngineInvoked: false })
       }
-      const active = histreamProxyDeployment()
+      const active = sceneProxyDeployment()
       if (!active.deployment || !active.ready) {
-        return json(response, 503, { error: active.reason || 'histream-proxy bundle is not ready',
-          backend: 'histream-proxy', manifestPath: windowsPath(active.manifestPath), nativeEngineInvoked: false })
+        return json(response, 503, { error: active.reason || 'The fixed-scene proxy bundle is not ready',
+          backend: SCENE_PROXY_BACKEND, manifestPath: windowsPath(active.manifestPath), nativeEngineInvoked: false })
       }
       const deployment = active.deployment
       const episodeId = String(data.episodeId || '')
       const frameIndex = Number(data.frameIndex)
       if (data.captureId !== deployment.capture_id || !episodeId || !Number.isInteger(frameIndex)) {
         return json(response, 400, { error: 'Select an allowlisted captureId, episodeId and integer frameIndex.',
-          backend: 'histream-proxy', captureId: deployment.capture_id,
+          backend: SCENE_PROXY_BACKEND, captureId: deployment.capture_id,
           captureScope: deployment.capture_scope, nativeEngineInvoked: false })
       }
       const supported = deployment.supported_frames.some((item) =>
         item.episode_id === episodeId && item.frame_index === frameIndex)
       if (!supported) return json(response, 400, { error: 'Requested frame is outside the trained capture allowlist.',
-        backend: 'histream-proxy', captureId: deployment.capture_id,
+        backend: SCENE_PROXY_BACKEND, captureId: deployment.capture_id,
         captureScope: deployment.capture_scope, nativeEngineInvoked: false })
-      if (histreamProxyRequestInFlight) return json(response, 409, { error: 'Another histream-proxy frame is being rendered.',
-        backend: 'histream-proxy', nativeEngineInvoked: false })
-      histreamProxyRequestInFlight = true
+      if (sceneProxyRequestInFlight) return json(response, 409, { error: 'Another fixed-scene proxy frame is being rendered.',
+        backend: SCENE_PROXY_BACKEND, nativeEngineInvoked: false })
+      sceneProxyRequestInFlight = true
       const python = active.paths.python
       const runner = active.paths.runner
       const manifest = active.manifestPath
@@ -4682,42 +4680,43 @@ async function api(request, response, url) {
           timeout: 120000, maxBuffer: 8 * 1024 * 1024,
           env: { ...process.env, PYTHONUTF8: '1' },
         }, (error, stdout, stderr) => {
-          histreamProxyRequestInFlight = false
+          sceneProxyRequestInFlight = false
           if (error) {
             const detail = String(stderr || error.message || '').trim()
-            json(response, 502, { error: `histream-proxy runner failed: ${detail}`,
-              backend: 'histream-proxy', noFallback: true, nativeEngineInvoked: false })
+            json(response, 502, { error: `Fixed-scene proxy runner failed: ${detail}`,
+              backend: SCENE_PROXY_BACKEND, noFallback: true, nativeEngineInvoked: false })
             resolveProxy(true)
             return
           }
           try {
             const result = JSON.parse(String(stdout || '').trim())
-            if (result.status !== 'ok' || result.backend !== 'histream-proxy' || result.native_engine_invoked !== false) {
+            if (result.status !== 'ok' || result.backend !== LEGACY_PROXY_BACKEND || result.native_engine_invoked !== false) {
               throw new Error('Proxy runner returned an invalid or unsafe response')
             }
-            result.downloadUrl = `/api/histream-proxy/result?file=${encodeURIComponent(result.download_id)}.npz`
+            result.backend = SCENE_PROXY_BACKEND
+            result.downloadUrl = `/api/scene-proxy/result?file=${encodeURIComponent(result.download_id)}.npz`
             result.activeManifestPath = windowsPath(manifest)
             result.runnerPath = windowsPath(runner)
             result.pythonExecutable = windowsPath(python)
             result.fixedCaptureOnly = true
             json(response, 200, result)
           } catch (parseError) {
-            json(response, 502, { error: `Cannot parse histream-proxy output: ${parseError.message}`,
-              backend: 'histream-proxy', noFallback: true, nativeEngineInvoked: false })
+            json(response, 502, { error: `Cannot parse the fixed-scene proxy output: ${parseError.message}`,
+              backend: SCENE_PROXY_BACKEND, noFallback: true, nativeEngineInvoked: false })
           }
           resolveProxy(true)
         })
       })
     } catch (error) {
-      histreamProxyRequestInFlight = false
-      return json(response, 400, { error: error.message, backend: 'histream-proxy', nativeEngineInvoked: false })
+      sceneProxyRequestInFlight = false
+      return json(response, 400, { error: error.message, backend: SCENE_PROXY_BACKEND, nativeEngineInvoked: false })
     }
   }
   // 路由分组 3：默认值。返回引擎路径及存在性、当前工程文件、运行超时（秒）、应用版本、
   // STREAM 可执行文件、是否配置了代理清单等；桌面主进程也用它探测服务是否就绪（waitForServer）。
   if (request.method === 'GET' && url.pathname === '/api/defaults') {
     const path = executable()
-    return json(response, 200, { executable: windowsPath(path), executableExists: existsSync(path), radiosityExecutable: windowsPath(path), radiosityExecutableExists: existsSync(path), projectFile: windowsPath(projectFile), platform: process.platform, histreamProxyConfigured: Boolean(String(envSetting('STREAM_STUDIO_PROXY_MANIFEST', 'HISTREAM_STUDIO_PROXY_MANIFEST') || '').trim()), runTimeoutSeconds: Math.round(RUN_TIMEOUT_MS / 1000), appVersion: APP_VERSION, streamExecutable: streamService.executable(), versions: { node: process.versions.node, three: '0.185.1' } })
+    return json(response, 200, { executable: windowsPath(path), executableExists: existsSync(path), radiosityExecutable: windowsPath(path), radiosityExecutableExists: existsSync(path), projectFile: windowsPath(projectFile), platform: process.platform, sceneProxyConfigured: Boolean(String(envSetting('STREAM_STUDIO_PROXY_MANIFEST', 'HISTREAM_STUDIO_PROXY_MANIFEST') || '').trim()), runTimeoutSeconds: Math.round(RUN_TIMEOUT_MS / 1000), appVersion: APP_VERSION, streamExecutable: streamService.executable(), versions: { node: process.versions.node, three: '0.185.1' } })
   }
   // 打开帮助手册：只允许 HELP_DOCUMENTS 白名单中的文档，用资源目录或源码 docs/ 下的文件，Windows 上交给 explorer 打开。
   if (request.method === 'POST' && url.pathname === '/api/help/open') {
@@ -4747,7 +4746,7 @@ async function api(request, response, url) {
     response.write(': connected\n\n')
     // EventSource reconnects silently; this lets the GUI resync a run whose
     // started/closed events it missed while disconnected or reloading.
-    response.write(`data: ${JSON.stringify({ type: 'status', running: Boolean(child), pid: child?.pid ?? null, ...(child?.histreamRun || {}) })}\n\n`)
+    response.write(`data: ${JSON.stringify({ type: 'status', running: Boolean(child), pid: child?.pid ?? null, ...(child?.sceneRun || {}) })}\n\n`)
     clients.add(response)
     request.on('close', () => clients.delete(response))
     return
@@ -4762,8 +4761,9 @@ async function api(request, response, url) {
   }
   if (request.method === 'POST' && url.pathname === '/api/examples/open') {
     try {
-      if (child) throw new Error('模拟运行中，不能更换工程')
-      return json(response, 200, openExample(await body(request)))
+      const data = await body(request)
+      if (child || runPreparing) throw new Error('模拟运行中，不能更换工程')
+      return json(response, 200, openExample(data))
     } catch (error) {
       return json(response, 400, { error: error.message })
     }
@@ -4776,9 +4776,10 @@ async function api(request, response, url) {
       const data = await body(request)
       const scope = projectHistoryScope(data, { normalizeHostPath,
         readScene: path => readProject(resolveProjectFile(path)).project, readPixel: streamService.openProjectFile })
-      const parent = scope.workspace === 'scene' ? join(scope.root, 'runs') : scope.root
-      const directory = resolve(normalizeHostPath(String(data.outputDir || '')))
-      if (!isAbsolute(directory) || relative(parent, dirname(directory)) !== '') throw new Error('运行目录不属于所选工程')
+      const output = normalizeHostPath(String(data.outputDir || ''))
+      if (!isAbsolute(output)) throw new Error('运行目录必须是绝对路径')
+      const directory = resolve(output)
+      if (!ownedRun(scope, directory, { normalizeHostPath, readManifest: resultRunManifest })) throw new Error('运行目录不属于所选工程')
       const pinned = await setRunPinned(directory, data.pinned === true)
       return json(response, 200, { outputDir: windowsPath(directory), pinned })
     } catch (error) { return json(response, 400, { error: error.message }) }
@@ -4909,7 +4910,7 @@ async function api(request, response, url) {
       const metadata = await heavyTasks.run('dem-inspect', { path: importedPath, extension })
       const warnings = []
       if (metadata.coordinateType === '经纬度坐标') warnings.push('源文件为经纬度坐标；建议重投影到米制坐标后再模拟')
-      if (!metadata.georeferenced) warnings.push('文件未包含完整地理参考；HiStream 仍会把整幅栅格映射到场景范围')
+      if (!metadata.georeferenced) warnings.push('文件未包含完整地理参考；整幅栅格将映射到三维场景范围')
       if (!['Float32', 'Int16'].includes(metadata.dataType)) warnings.push(`当前像元类型为 ${metadata.dataType}；建议使用 Float32 或 Int16`)
       return json(response, 201, {
         path: windowsPath(importedPath), name,
@@ -5093,7 +5094,7 @@ async function api(request, response, url) {
   // 步骤 3：createIsolatedRun 建立隔离运行目录与 run-manifest，冻结输入与气象文件。
   // 步骤 4：后台线程生成运行时场景（实例边界筛选、预裁切、DEM 落地），复制到运行目录 input/。
   // 步骤 5：面元模式做规模预检；组装引擎命令行；spawn 引擎并建立超时、stdout/stderr 转发。
-  // 步骤 6：FacetEB 逐节点出图握手（FACET_STEP/FACET_ACK）；引擎退出后 completeHistreamRun 做
+  // 步骤 6：FacetEB 逐节点出图握手（FACET_STEP/FACET_ACK）；引擎退出后 completeSceneRun 做
   //         结果后处理（面元 JSON → TIFF 或 ENVI → TIFF）、写最终状态并发 closed 事件。
   // 失败：任何一步抛错都会清理运行时场景、终止已启动的进程，并把清单标为 failed。
   if (request.method === 'POST' && url.pathname === '/api/run') {
@@ -5119,18 +5120,19 @@ async function api(request, response, url) {
       }
       if (!modes.has(data.mode)) throw new Error('不支持的计算模式')
       const input = resolveProjectFile(data.inputPath || projectFile)
+      const runProjectDir = dirname(input)
       projectFile = input
-      projectDir = dirname(input)
+      projectDir = runProjectDir
       const stored = readProject(input)
       // Running must not migrate or rewrite the canonical source project.
       // Normalize path storage only in this invocation's in-memory copy.
-      const project = stored.project ? normalizeStoredProjectPaths(stored.project, projectDir) : null
+      const project = stored.project ? normalizeStoredProjectPaths(stored.project, runProjectDir) : null
       if (!project) throw new Error('无法读取工程配置')
       const validation = validateProject(project)
       if (!validation.valid) throw new Error(`工程配置不合法：${validation.errors.join('；')}`)
       // 步骤 2：引擎路径只允许白名单内的 histream 可执行文件。
       const engine = allowedEngine(data.executable)
-      if (!existsSync(engine)) throw new Error(`找不到 HiStream：${windowsPath(engine)}`)
+      if (!existsSync(engine)) throw new Error(`找不到 stream-engine：${windowsPath(engine)}`)
       const mode = data.mode.slice(1).toLowerCase()
       const facetMode = data.mode === 'eFacetRT' || data.mode === 'eFacetEB'
       const referencedMaterials = new Set([
@@ -5142,7 +5144,7 @@ async function api(request, response, url) {
       const keepThreeDimensionalResults = processOutputEnabled(stringifyProject(project), data.mode)
         || (data.mode === 'eFacetEB' && project.configuration.materials.some(material =>
           material.energyModel === 'photovoltaic' && referencedMaterials.has(material.name)))
-      const transientResult = facetMode && !keepThreeDimensionalResults ? `.histream-transient-${data.mode}.json` : ''
+      const transientResult = facetMode && !keepThreeDimensionalResults ? `.stream-transient-${data.mode}.json` : ''
       // 步骤 3：为本次运行创建独立运行目录并写 run-manifest（输入文件身份/哈希等细节见 createIsolatedRun）；
       // 随后把运行用工程副本的 outDir 与气象路径改写为该运行目录内的路径，使每次运行的输出互不覆盖。
       run = await createIsolatedRun(input, project, data.mode, engine)
@@ -5157,13 +5159,13 @@ async function api(request, response, url) {
       if (run.manifest.meteorology) runProject.configuration.meteo.path = run.meteoPath
       // 读 OBJ、实例筛选与预裁切、DEM 高程在后台线程执行（暂存目录由线程写出，cleanup 在本线程删除）。
       // 步骤 4：生成运行时场景；暂存目录名必须以 .histream-runtime- 开头且不在目标目录内，防止误复制。
-      runtimeScene = await prepareRuntimeSceneInWorker(input, runProject, projectDir, mode, transientResult)
+      runtimeScene = await prepareRuntimeSceneInWorker(input, runProject, runProjectDir, mode, transientResult)
       assertPreparationActive()
       // Preserve generated placements and clipped OBJ files with the input;
       // cleanup removes only the temporary staging directory.
       const inputDirectory = join(run.outputDir, 'input')
       const stagingDirectory = dirname(runtimeScene.inputPath)
-      if (!basename(stagingDirectory).startsWith('.histream-runtime-') || pathWithin(stagingDirectory, inputDirectory)) {
+      if (!basename(stagingDirectory).startsWith(RUNTIME_SCENE_PREFIX) || pathWithin(stagingDirectory, inputDirectory)) {
         throw new Error('运行输入暂存目录无效或复制目标位于暂存目录内')
       }
       // 裁切后的 OBJ 与纹理可能很大：异步复制，避免长时间阻塞事件循环（SSE 进度、其他请求）。
@@ -5215,13 +5217,13 @@ async function api(request, response, url) {
         emit({ type: 'stdout', text: `面元规模预检：约 ${estimate.total.toLocaleString('zh-CN')} 个三角面` })
         if (pixelNote) emit({ type: 'stdout', text: pixelNote })
       }
-      const args = [histreamRuntimePath(runInput, engine)]
+      const args = [engineRuntimePath(runInput, engine)]
       const radiosityJsonPath = facetMode ? join(run.outputDir, transientResult || `${mode}.json`) : ''
       const control = runProject.configuration.control
       // Match the engine's environment override and exact native CPU opt-in.
       const backendChoice = facetMode
-        ? (process.env.HISTREAM_FACET_BACKEND || control.facetBackend).trim()
-        : process.env.HISTREAM_COMPUTE_BACKEND || control.computeBackend
+        ? (envSetting('STREAM_ENGINE_FACET_BACKEND', 'HISTREAM_FACET_BACKEND') || control.facetBackend).trim()
+        : envSetting('STREAM_ENGINE_COMPUTE_BACKEND', 'HISTREAM_COMPUTE_BACKEND') || control.computeBackend
       const computeBackend = !facetMode && backendChoice === 'native-cpu' ? 'native-cpu'
         : ['cpu', 'auto'].includes(backendChoice.toLowerCase()) ? backendChoice.toLowerCase() : 'gpu'
       const startedAt = Date.now()
@@ -5230,8 +5232,8 @@ async function api(request, response, url) {
       // available to kill yet.
       assertPreparationActive()
       // 启动引擎。FacetEB 使用管道 stdin 与引擎握手（HISTREAM_FACET_STEP_SYNC=1，引擎每个节点后等待 ACK），
-      // 其他模式不需要 stdin。running.histreamRun 保存运行标识，供 /api/events 状态与停止/重置使用。
-      const workingDirectory = facetMode ? dirname(engine) : projectDir
+      // 其他模式不需要 stdin。running.sceneRun 保存运行标识，供 /api/events 状态与停止/重置使用。
+      const workingDirectory = facetMode ? dirname(engine) : runProjectDir
       const streamFacetSteps = data.mode === 'eFacetEB'
       // 三维引擎在 Windows 上按本地代码页读路径：工程/输出/引擎目录含非 ASCII 字符时，给引擎一个纯 ASCII 的 junction 别名
       // （server/ascii-path.mjs；STREAM_STUDIO_ASCII_ALIAS=0 关闭）。路径全是 ASCII 时 asciiRun.engine/args/cwd 就是原值，
@@ -5239,11 +5241,11 @@ async function api(request, response, url) {
       asciiRun = prepareAsciiRun({ mode: data.mode, engine, args, cwd: workingDirectory, runDir: run.outputDir, runInput,
         sharedRoots: SHARED_ASSET_ROOTS, identify: fileIdentity, warn: (text) => emit({ type: 'stdout', text }) })
       child = spawn(asciiRun.engine, asciiRun.args, { cwd: asciiRun.cwd, windowsHide: true,
-        env: { ...process.env, HISTREAM_FACET_STEP_SYNC: streamFacetSteps ? '1' : '0' },
+        env: { ...process.env, STREAM_ENGINE_FACET_STEP_SYNC: streamFacetSteps ? '1' : '0' },
         stdio: [streamFacetSteps ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
       childExecutable = engine
       const running = child
-      running.histreamRun = { runId: run.runId, outputDir: windowsPath(run.outputDir), startedAt, mode: data.mode }
+      running.sceneRun = { runId: run.runId, outputDir: windowsPath(run.outputDir), startedAt, mode: data.mode }
       // 引擎结束（close）后恢复冻结工程里的真实路径并释放别名；该监听器先于下面的收尾逻辑注册，
       // 所以结果后处理看到的始终是真实路径与恢复后的工程哈希。
       asciiRun.attach(running, { onRestore: ({ runtimeInput, record }) => {
@@ -5261,8 +5263,8 @@ async function api(request, response, url) {
       const runTimeoutMs = projectRunTimeoutMs(project)
       let runTimer = null, runTimerStartedAt = 0, runTimeRemaining = runTimeoutMs
       const killRunningEngine = () => {
-        if (running.histreamFinished || running.exitCode !== null || running.signalCode !== null) return
-        const forceKill = () => { try { if (!running.histreamFinished) running.kill('SIGKILL') } catch {} }
+        if (running.sceneFinished || running.exitCode !== null || running.signalCode !== null) return
+        const forceKill = () => { try { if (!running.sceneFinished) running.kill('SIGKILL') } catch {} }
         try {
           if (process.platform === 'win32') {
             // taskkill can exit non-zero (already gone, denied); fall back to
@@ -5275,13 +5277,13 @@ async function api(request, response, url) {
       }
       const onRunTimeout = () => {
         runTimer = null
-        if (running.histreamTimedOut) return
-        running.histreamTimedOut = true
+        if (running.sceneTimedOut) return
+        running.sceneTimedOut = true
         emit({ type: 'error', text: `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` })
         killRunningEngine()
       }
       const resumeRunTimer = () => {
-        if (runTimer || running.histreamTimedOut || running.histreamFinished) return
+        if (runTimer || running.sceneTimedOut || running.sceneFinished) return
         runTimerStartedAt = Date.now()
         runTimer = setTimeout(onRunTimeout, Math.max(0, runTimeRemaining))
         if (typeof runTimer.unref === 'function') runTimer.unref()
@@ -5326,7 +5328,7 @@ async function api(request, response, url) {
               temperatureDelta: Number(temperatureDelta), energyResidual: Number(energyResidual), energyResidualTemperatureEquivalent: Number(energyResidualTemperatureEquivalent) })
             return
           }
-          if (!line.startsWith('FACET_STEP\t') || running.histreamReset || running.histreamStopped) return
+          if (!line.startsWith('FACET_STEP\t') || running.sceneReset || running.sceneStopped) return
           // The engine now blocks until FACET_ACK: pause the run timeout while
           // this node is post-processed and resume it once the engine continues.
           pauseRunTimer()
@@ -5342,7 +5344,7 @@ async function api(request, response, url) {
             const exportStartedAt = Date.now()
             const result = await watchPostprocess(running, exportFacetStep(running, radiosityJsonPath, runInput, step),
               'facet-step', `节点 ${step.node + 1} 出图`, step.node)
-            if (running.histreamReset || running.histreamStopped || running.exitCode !== null) return
+            if (running.sceneReset || running.sceneStopped || running.exitCode !== null) return
             streamedSteps += 1
             stepPending = false
             run.manifest.completed.nodes.push({ ...step, ...nodeDiagnostics.get(step.node) })
@@ -5352,7 +5354,7 @@ async function api(request, response, url) {
             resumeRunTimer()
             running.stdin.write(`FACET_ACK\t${step.node}\n`)
           } catch (error) {
-            if (running.histreamReset || running.histreamStopped || running.histreamFinished) return
+            if (running.sceneReset || running.sceneStopped || running.sceneFinished) return
             stepOutputError = error
             emit({ type: 'error', text: `节点影像生成失败（已保留节点文件）：${error.message}` })
             if (error.code === 'POSTPROCESS_TIMEOUT') {
@@ -5367,7 +5369,7 @@ async function api(request, response, url) {
       running.on('error', (error) => {
         runtimeScene?.cleanup()
         try { writeRunManifest(run, { status: 'failed', finishedAt: new Date().toISOString(), error: error.message }) } catch {}
-        if (!running.histreamReset) emit({ type: 'error', text: error.message })
+        if (!running.sceneReset) emit({ type: 'error', text: error.message })
         if (!running.pid && child === running) { child = null; childExecutable = '' }
       })
       // 引擎退出后的收尾流程（close 事件触发，异步执行；期间 child 仍指向本次运行，界面保持“运行中”）：
@@ -5376,8 +5378,8 @@ async function api(request, response, url) {
       // 步骤 3：其他模式把 ENVI 结果转成 TIFF（逐文件报告失败，全部失败才算失败）；
       // 步骤 4：汇总节点完成情况和审计记录，确定最终状态，
       //         写入清单并发 closed 事件，最后清理运行时场景。
-      const completeHistreamRun = async (code, signal) => {
-        running.histreamFinished = true
+      const completeSceneRun = async (code, signal) => {
+        running.sceneFinished = true
         pauseRunTimer()
         if (running.facetWorker) void running.facetWorker.terminate()
         const finishReset = () => {
@@ -5386,7 +5388,7 @@ async function api(request, response, url) {
           if (child === running) child = null
           if (!child) childExecutable = ''
         }
-        if (running.histreamReset) return finishReset()
+        if (running.sceneReset) return finishReset()
         const nativeCpu = computeBackend === 'native-cpu'
         const nativeVoxelEb = nativeCpu && data.mode === 'eVoxelEB'
         const voxelNodes = data.mode === 'eVoxelEB' ? voxelEbNodeDiagnostics(run.outputDir, run.manifest.requested.nodes) : null
@@ -5395,22 +5397,22 @@ async function api(request, response, url) {
           try { nativeRun = JSON.parse(readFileSync(join(run.outputDir, 'faceteb_run.json'), 'utf8')) } catch {}
         }
         const energyVerification = nativeRun?.energyVerification
-        const auditMismatch = code === HISTREAM_EXIT.resources && energyVerification?.status === 'MISMATCH'
-        const nonConverged = code === HISTREAM_EXIT.nonConverged && (data.mode === 'eFacetEB' || nativeVoxelEb ||
+        const auditMismatch = code === ENGINE_EXIT.resources && energyVerification?.status === 'MISMATCH'
+        const nonConverged = code === ENGINE_EXIT.nonConverged && (data.mode === 'eFacetEB' || nativeVoxelEb ||
           voxelNodes?.completed.some(node => node.convergenceStatus === 'warning'))
-        const convergenceAborted = code === HISTREAM_EXIT.convergenceAborted && isEnergyBalanceMode(data.mode)
-        if (code === HISTREAM_EXIT.usage && !stepOutputError) {
-          stepOutputError = new Error(`引擎参数用法错误（退出码 ${HISTREAM_EXIT.usage}）：请检查引擎版本是否支持模式 ${data.mode}`)
+        const convergenceAborted = code === ENGINE_EXIT.convergenceAborted && isEnergyBalanceMode(data.mode)
+        if (code === ENGINE_EXIT.usage && !stepOutputError) {
+          stepOutputError = new Error(`引擎参数用法错误（退出码 ${ENGINE_EXIT.usage}）：请检查引擎版本是否支持模式 ${data.mode}`)
           emit({ type: 'error', text: stepOutputError.message })
         }
-        let finalCode = stepOutputError ? HISTREAM_EXIT.failed : code
-        if (running.histreamTimedOut && finalCode == null) finalCode = HISTREAM_EXIT.failed
-        const postprocess = !stepOutputError && !running.histreamStopped && !running.histreamTimedOut &&
-          (code === HISTREAM_EXIT.ok || nonConverged || auditMismatch || convergenceAborted)
+        let finalCode = stepOutputError ? ENGINE_EXIT.failed : code
+        if (running.sceneTimedOut && finalCode == null) finalCode = ENGINE_EXIT.failed
+        const postprocess = !stepOutputError && !running.sceneStopped && !running.sceneTimedOut &&
+          (code === ENGINE_EXIT.ok || nonConverged || auditMismatch || convergenceAborted)
         // 引擎中途失败（崩溃、设备丢失等；不含用户停止、超时与参数用法错误）：状态仍是 failed，
         // 但此前已经写出的节点结果要保留并转成 TIFF，而不是整次运行什么都看不到（健壮优先）。
-        const engineFailed = !postprocess && !stepOutputError && !running.histreamStopped && !running.histreamTimedOut &&
-          code != null && code !== HISTREAM_EXIT.usage
+        const engineFailed = !postprocess && !stepOutputError && !running.sceneStopped && !running.sceneTimedOut &&
+          code != null && code !== ENGINE_EXIT.usage
         // 面元结果诊断必须在 JSON 被清理（非保留三维结果时）之前读取。
         let runWarnings = []
         if (postprocess && radiosityJsonPath) {
@@ -5432,14 +5434,14 @@ async function api(request, response, url) {
           } catch (error) {
             finalCode = 1
             // 结果处理失败也要写进清单，否则运行只显示 failed 而没有原因。
-            stepOutputError = running.histreamStopped ? new Error('结果影像生成已被停止') : error
-            if (!running.histreamReset) emit({ type: 'error', text: running.histreamStopped ? stepOutputError.message : `结果影像生成失败：${stepOutputError.message}` })
+            stepOutputError = running.sceneStopped ? new Error('结果影像生成已被停止') : error
+            if (!running.sceneReset) emit({ type: 'error', text: running.sceneStopped ? stepOutputError.message : `结果影像生成失败：${stepOutputError.message}` })
           } finally {
-            if (!running.histreamPostprocessTimeout && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
+            if (!running.scenePostprocessTimeout && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
               removeFacetResult(radiosityJsonPath)
             }
           }
-          if (running.histreamReset) return finishReset()
+          if (running.sceneReset) return finishReset()
         }
         if (streamedSteps && postprocess && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) removeFacetResult(radiosityJsonPath)
         // 步骤 3：转换 ENVI 结果。原生 CPU 后端直接写出 TIFF。
@@ -5460,28 +5462,28 @@ async function api(request, response, url) {
           }
           catch (error) {
             if (engineFailed) emit({ type: 'error', text: `整理已写出的结果时出错：${error.message}` })
-            else { finalCode = 1; stepOutputError = running.histreamStopped ? new Error('ENVI 结果转换已被停止') : error }
+            else { finalCode = 1; stepOutputError = running.sceneStopped ? new Error('ENVI 结果转换已被停止') : error }
           }
-          if (running.histreamReset) return finishReset()
+          if (running.sceneReset) return finishReset()
         }
         const facetNodes = Array.isArray(nativeRun?.completed) ? nativeRun.completed : null
         if (facetNodes) run.manifest.computedNodes = facetNodes
         if (nativeVoxelEb || voxelNodes?.completed.length || voxelNodes?.failed.length) run.manifest.completed.nodes = voxelNodes.completed
         else if (facetNodes && (postprocess || engineFailed) && !stepOutputError) run.manifest.completed.nodes = facetNodes
-        else if (!facetNodes && finalCode === HISTREAM_EXIT.ok && postprocess && !streamFacetSteps) {
+        else if (!facetNodes && finalCode === ENGINE_EXIT.ok && postprocess && !streamFacetSteps) {
           run.manifest.completed.nodes = run.manifest.requested.nodes.map(node => ({ node, completionSource: 'engine-exit' }))
         }
-        const completedNodeCount = run.manifest.completed.nodes.length || (finalCode === HISTREAM_EXIT.ok && !isEnergyBalanceMode(data.mode) ? 1 : 0)
+        const completedNodeCount = run.manifest.completed.nodes.length || (finalCode === ENGINE_EXIT.ok && !isEnergyBalanceMode(data.mode) ? 1 : 0)
         run.manifest.completed.nodeCount = completedNodeCount
-        const status = running.histreamTimedOut ? 'timeout' : running.histreamStopped ? 'stopped'
+        const status = running.sceneTimedOut ? 'timeout' : running.sceneStopped ? 'stopped'
           : stepOutputError ? 'failed' : convergenceAborted ? 'convergence_aborted' : auditMismatch ? 'audit_mismatch' : nonConverged ? 'non_converged'
-          : finalCode === HISTREAM_EXIT.ok ? 'completed' : 'failed'
+          : finalCode === ENGINE_EXIT.ok ? 'completed' : 'failed'
         const products = runProductPaths(run.outputDir)
         const hasImages = products.some(path => /\.tiff?$/i.test(path))
         const hasGeometry = Boolean(radiosityJsonPath && keepThreeDimensionalResults && isRadiosityResultFile(radiosityJsonPath))
         const hasResults = hasImages || hasGeometry
         const convergenceStatus = isEnergyBalanceMode(data.mode)
-          ? convergenceAborted ? 'aborted' : nonConverged ? 'warning' : finalCode === HISTREAM_EXIT.ok ? 'passed' : undefined
+          ? convergenceAborted ? 'aborted' : nonConverged ? 'warning' : finalCode === ENGINE_EXIT.ok ? 'passed' : undefined
           : undefined
         const convergenceStoppedNode = convergenceAborted ? nativeRun?.stopped || voxelNodes?.failed[0] : undefined
         // 超过 maxUnconvergedFraction 的节点：引擎（2026-12-01 起）只标注、不中止；这里汇总成节点序号列表，界面据此提示“结果可疑”。
@@ -5495,9 +5497,9 @@ async function api(request, response, url) {
           ...(exceededNodes.length ? { exceededNodes } : {}),
           ...(energyVerification?.status ? { energyVerification } : {}),
           ...(nativeVoxelEb || voxelNodes?.failed.length ? { failedNodes: voxelNodes.failed } : {}),
-          ...(running.histreamPostprocessTimeout ? { postprocessTimeout: running.histreamPostprocessTimeout } : {})
+          ...(running.scenePostprocessTimeout ? { postprocessTimeout: running.scenePostprocessTimeout } : {})
         }
-        const terminalError = running.histreamTimedOut ? `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` : stepOutputError?.message
+        const terminalError = running.sceneTimedOut ? `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` : stepOutputError?.message
         writeRunManifest(run, { status, finishedAt: new Date().toISOString(), exitCode: finalCode, signal,
           ...diagnostics,
           ...(conversionWarnings.length ? { warnings: conversionWarnings } : {}),
@@ -5514,9 +5516,9 @@ async function api(request, response, url) {
       // close 在所有 stdio 关闭后触发；后处理异常统一转成 error 事件，并保证 child 引用被释放。
       running.on('close', (code, signal) => {
         // 结果后处理在后台线程中进行；完成前 child 仍指向本次运行（界面显示运行中，拒绝新的运行与删除结果）。
-        completeHistreamRun(code, signal)
+        completeSceneRun(code, signal)
           .catch((error) => {
-            // A throw inside completeHistreamRun (e.g. a worker/read exception)
+            // A throw inside completeSceneRun (e.g. a worker/read exception)
             // must not leave the UI in "running" forever: publish the terminal
             // event and mark the manifest failed if it was not finalized.
             try {
@@ -5549,11 +5551,11 @@ async function api(request, response, url) {
         } catch {}
       }
       // 启动流程中途失败：若本次运行的引擎已经起来，先终止其进程树并标记 stopped，避免遗留后台进程。
-      if (child && run && child.histreamRun?.runId === run.runId) {
+      if (child && run && child.sceneRun?.runId === run.runId) {
         const stale = child
         child = null
         childExecutable = ''
-        stale.histreamStopped = true
+        stale.sceneStopped = true
         try { spawn('taskkill', ['/pid', String(stale.pid), '/T', '/F'], { windowsHide: true }).on('error', () => stale.kill()) } catch {}
       }
       if (run) try { writeRunManifest(run, { status: 'failed', finishedAt: new Date().toISOString(), error: error.message }) } catch {}
@@ -5562,7 +5564,7 @@ async function api(request, response, url) {
       if (ownsPreparation) runPreparing = false
     }
   }
-  // 停止当前运行：标记 histreamStopped（后处理据此跳过/报告“已停止”）并终止面元出图线程；
+  // 停止当前运行：标记 sceneStopped（后处理据此跳过/报告“已停止”）并终止面元出图线程；
   // 引擎已退出、只剩后处理时不再按 PID 杀进程（PID 可能已被复用）；否则 Windows 用 taskkill /T /F。
   if (request.method === 'POST' && url.pathname === '/api/stop') {
     // A run can spend seconds/minutes in the preparation phase (hashing, OBJ
@@ -5574,11 +5576,11 @@ async function api(request, response, url) {
       return json(response, 200, { stopped: true, preparing: true })
     }
     if (!child) return json(response, 200, { stopped: false })
-    child.histreamStopped = true
+    child.sceneStopped = true
     if (child.facetWorker) void child.facetWorker.terminate()
     const stopping = child
     // 引擎已退出、只剩后台结果处理：终止处理线程即可，不再按（可能已被复用的）PID 结束进程。
-    if (stopping.histreamFinished) return json(response, 200, { stopped: true })
+    if (stopping.sceneFinished) return json(response, 200, { stopped: true })
     if (process.platform === 'win32') {
       spawn('taskkill', ['/pid', String(stopping.pid), '/T', '/F'], { windowsHide: true })
         .on('error', () => stopping.kill())
@@ -5789,7 +5791,7 @@ async function prepareRuntimeSceneInWorker(input, project, baseDir, engineMode, 
   const prepared = await heavyTasks.run('runtime-scene', { input, project, baseDir, engineMode, resultFile }, { key: input })
   const runtimeDirectory = dirname(prepared.inputPath)
   const cleanup = () => {
-    if (!basename(runtimeDirectory).startsWith('.histream-runtime-')) return
+    if (!basename(runtimeDirectory).startsWith(RUNTIME_SCENE_PREFIX)) return
     // 运行时目录下现在还有 assets/（冻结的外部资源），必须整树删除而不是只删顶层文件。
     try { if (existsSync(runtimeDirectory)) rmSync(runtimeDirectory, { recursive: true, force: true }) } catch {}
   }
@@ -5811,7 +5813,7 @@ function runHeavyTaskInline(task, args) {
 //   /api/*：先拒绝 Host/Origin 非本机、或非 GET/HEAD 且不是 application/json 的请求
 //     （foreignRequestReason），再交给 api()；
 //   其他路径：--api-only（开发模式）返回提示；否则从 GUI 构建目录提供静态文件，
-//   路径必须在该目录内，找不到文件时回退到 index.html（单页应用路由）。
+//   路径必须在该目录内，无扩展名的应用路由可回退到 index.html。
 // 安全响应头：X-Content-Type-Options: nosniff 与禁止被嵌入框架（FRAME_HEADERS）。
 const server = createServer(async (request, response) => {
   try {
@@ -5826,7 +5828,10 @@ const server = createServer(async (request, response) => {
     if (apiOnly) return json(response, 404, { error: '开发模式请访问 http://127.0.0.1:5173' })
     let path = resolve(GUI_OUTPUT_DIR, `.${decodeURIComponent(url.pathname)}`)
     if (!pathWithin(GUI_OUTPUT_DIR, path)) return json(response, 404, { error: '文件不存在' })
-    if (!existsSync(path) || !statSync(path).isFile()) path = join(GUI_OUTPUT_DIR, 'index.html')
+    if (!existsSync(path) || !statSync(path).isFile()) {
+      if (extname(path) || url.pathname.startsWith('/assets/')) return json(response, 404, { error: '静态资源不存在' })
+      path = join(GUI_OUTPUT_DIR, 'index.html')
+    }
     if (!existsSync(path)) return json(response, 404, { error: '文件不存在' })
     response.writeHead(200, { 'Content-Type': mime[extname(path).toLowerCase()] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', ...FRAME_HEADERS })
     createReadStream(path).on('error', () => response.destroy()).pipe(response)
@@ -5923,8 +5928,8 @@ export { convertEnviToTiff, enviMetadata, outputAngleToken, outputTimeToken, out
 function stopEngines() {
   if (child?.facetWorker) void child.facetWorker.terminate()
   heavyTasks.terminate()
-  if (child && !child.histreamFinished) {
-    child.histreamStopped = true
+  if (child && !child.sceneFinished) {
+    child.sceneStopped = true
     if (process.platform === 'win32') {
       try { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }) } catch { child.kill('SIGTERM') }
     } else child.kill('SIGTERM')

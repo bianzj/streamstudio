@@ -7,7 +7,7 @@ Entry functions:
   Former ``diffinv.aero.aerodynamics``. Three regimes (bare ground / sparse foliage 0 < LAI <= sparse_lai / canopy),
   selected with ``jnp.where`` on *safe* inputs so unused branches never put a NaN into a gradient.
   G1 = U_h/u* follows ``param.aero.g1_form``: ``"inverse_sqrt"`` (default since the 2026-11-28 engine unification, Raupach
-  1994 as SCOPE / TiRT / STREAM) is max(g1_min, (cssoil + cr·LAI/2)^(-1/2)); ``"sqrt"`` is the former HiStream
+  1994 as SCOPE / TiRT / STREAM) is max(g1_min, (cssoil + cr·LAI/2)^(-1/2)); ``"sqrt"`` is the former stream-engine
   max(g1_min, sqrt(cssoil + cd·LAI/2)). ``cd`` is still the drag coefficient of the in-canopy wind decay n = cd·LAI/(2κ²).
 * :func:`free_convection`  ``aero.resistance.free_convection@fe``: effective ground resistance and extra sensible-heat
   slope with Kondo & Ishida free convection (``facetphysics::groundExchange``). Former
@@ -128,7 +128,7 @@ def _canopy_fe(reference_height, wind, height, lai, leaf_width, inverse_l, s) ->
     sq = jnp.sqrt(cd1 * area / 2.0)
     if g1_form == "inverse_sqrt":                           # Raupach 1994, energyphysics.h:359 (2026-11-28 unification B1.8)
         g1 = jnp.maximum(g1_min, jnp.power(cssoil + cr * area / 2.0, -0.5))
-    elif g1_form == "sqrt":                                 # the pre-2026-11-28 HiStream form
+    elif g1_form == "sqrt":                                 # the pre-2026-11-28 stream-engine form
         g1 = jnp.maximum(g1_min, jnp.sqrt(cssoil + cd * area / 2.0))
     else:
         raise ValueError(f"param.aero.g1_form must be 'inverse_sqrt' or 'sqrt', got {g1_form!r}")

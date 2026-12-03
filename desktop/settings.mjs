@@ -19,6 +19,7 @@ import { join } from 'node:path'
 // 模块：设置键白名单。只有列出的键可读写，其他键一律拒绝（见下方 get/set/remove 的检查）。
 const KEYS = new Set([
   'streamStudioLanguage', 'histreamStudioLanguage',
+  'streamStudioExampleDirectory', 'streamStudioProjectDirectory', 'streamStudioExecutable',
   'histreamExampleDirectory', 'histreamProjectDirectory', 'histreamExecutable',
   'streamStudioImage', 'streamStudioScene', 'histreamStreamScene', 'streamStudioImageProject'
 ])

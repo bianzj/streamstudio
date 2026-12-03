@@ -46,6 +46,7 @@
 //       project.json 的 control/light 设置，缺省值用于兼容旧工程。
 // ==========================================================================
 
+#include "../io/engine_environment.h"
 #include "facetrtcore.h"
 #include "facet_backend.h"
 #include "../shader/histream/facet_thermal_shared.h"
@@ -105,11 +106,11 @@ using Clock = std::chrono::steady_clock;
 using Vec3 = std::array<float, 3>;
 using histream::facet::Backend;
 
-// Engine::input sets HISTREAM_CPU_THREADS from control.cpuThreads (default 32,
+// Engine::input sets STREAM_ENGINE_CPU_THREADS from control.cpuThreads (default 32,
 // at most the machine's logical processors).
 int cpuThreadCount()
 {
-    if (const char* value = std::getenv("HISTREAM_CPU_THREADS")) {
+    if (const char* value = stream_engine::environment("STREAM_ENGINE_CPU_THREADS")) {
         const int requested = std::atoi(value);
         if (requested > 0) return requested;
     }
@@ -187,7 +188,7 @@ constexpr uint32_t kStandaloneSoilGridResolution = 48;
 constexpr float kBeamNormalIrradiance = 700.0f;
 constexpr float kSkyDiffuseIrradiance = 100.0f;
 using facetphysics::kStefanBoltzmann;
-// 2026-11-28 HiStream / STREAM 统一（src/base/physical_constants.h）：cp 由 1005 改为 1004，
+// 2026-11-28 stream-engine / STREAM 统一（src/base/physical_constants.h）：cp 由 1005 改为 1004，
 // 水汽/干空气分子量比由 0.622 改为 18/28.96，PAR 光子换算由 119.7117122 改为 CODATA 2018 的 N_A·h·c。
 constexpr float kAirCp = static_cast<float>(physconst::kAirHeatCapacity);
 constexpr float kVaporRatio = 0.6215469613259669f;  // = physconst::kVaporMassRatio; same literal as shader/faceteb/energy.comp
@@ -375,7 +376,7 @@ struct Scene {
     uint32_t periodicNeighborCount{};
     float periodicSizeX{1.0f};
     float periodicSizeZ{1.0f};
-    // control.facetVisibility (auto | raster | rayquery); HISTREAM_FACET_VISIBILITY overrides it.
+    // control.facetVisibility (auto | raster | rayquery); STREAM_ENGINE_FACET_VISIBILITY overrides it.
     facetvk::VisibilityBackend visibilityBackend{facetvk::VisibilityBackend::Auto};
 
     uint32_t facetCount() const { return static_cast<uint32_t>(vertices.size() / 3U); }
@@ -421,10 +422,7 @@ uint32_t adaptiveVisibilityRasterLayers(const Scene& scene)
 
 // 可见性图的一条边：neighbor 为被看到的面侧（side）索引，count 为该方向上看到它的光栅样本数
 // （权重）。同一面侧的所有 count 与天空/地面计数之和等于该侧的 denominator。
-struct Edge {
-    uint32_t neighbor{};
-    uint32_t count{};
-};
+using Edge = facetvk::CsrEdge;
 
 // The retained CPU rasterizer fails on a full per-pixel fragment list and the
 // run cannot resume afterwards, so grow the reserved depth and repeat the pass.
@@ -1656,7 +1654,7 @@ float leafStomatalResistance(const LeafBiochemistry& leaf, float temperature,
     }
     // 步骤 4：摩尔导度 → 速度导度：g[m s-1] = g[mol m-2 s-1] / n_air，n_air = ρ_air / M_air 为空气摩尔浓度；
     // 阻抗取倒数并限幅；导度非正时按关闭处理。
-    // 2026-11-28 HiStream / STREAM 统一：原为 R·T/P（干空气理想气体，R = 8.314），改为与 STREAM、
+    // 2026-11-28 stream-engine / STREAM 统一：原为 R·T/P（干空气理想气体，R = 8.314），改为与 STREAM、
     // FacetEB Farquhar、VoxelEB 相同的 ρ_air/M_air（ρ_air 为节点湿空气密度）。
     const double conductance = molarConductance * (physconst::kMolarMassAir * 1.0e-3) / airDensity;
     return conductance > 0.0
@@ -2662,6 +2660,23 @@ CpuGraph buildCpuGraph(const Scene& scene, const Progress& progress)
         graph.edges[cursor[b]++] = {a, entry.second};
     }
 
+    for (uint32_t side = 0; side < surfaceCount; ++side) {
+        if (graph.groundCounts[side] == facetvk::kInactiveSide) continue;
+        ++graph.diagnostics.receivingSides;
+        if (graph.denominators[side] == 0U) ++graph.diagnostics.zeroSampleSides;
+    }
+    if (graph.diagnostics.zeroSampleSides != 0U) {
+        facetvk::Config config;
+        config.periodicNeighborCount = scene.periodicNeighborCount;
+        config.periodicSizeX = scene.periodicSizeX;
+        config.periodicSizeZ = scene.periodicSizeZ;
+        graph.diagnostics.resampledSides = facetvk::completeMissingVisibility(
+            scene.vertices, config, graph.denominators, graph.skyCounts, graph.groundCounts,
+            graph.rowOffsets, graph.edges);
+    }
+    if (std::none_of(graph.denominators.begin(), graph.denominators.end(), [](uint32_t n) { return n > 0U; }))
+        throw std::runtime_error("Facet visibility graph has no receiving samples");
+
     // 步骤 6：闭合性检验：对每个有效 side，(sky + ground + 全部邻边 count) / denominator 理论上应为 1，
     //         取最大偏差记入 diagnostics.maxClosureError（仅诊断，不修正图）。
     float closureError = 0.0f;
@@ -2683,11 +2698,6 @@ CpuGraph buildCpuGraph(const Scene& scene, const Progress& progress)
     graph.diagnostics.directedEdgeCount = static_cast<uint32_t>(graph.edges.size());
     graph.diagnostics.fragmentOverflow = overflow;
     graph.diagnostics.maxClosureError = closureError;
-    for (uint32_t side = 0; side < surfaceCount; ++side) {
-        if (graph.groundCounts[side] == facetvk::kInactiveSide) continue;
-        ++graph.diagnostics.receivingSides;
-        if (graph.denominators[side] == 0U) ++graph.diagnostics.zeroSampleSides;
-    }
     graph.diagnostics.visibilityBackend = "cpu-raster";
     // A-buffer 层数不够会丢片元、破坏闭合性，这里直接报错而不是静默返回错误的图。
     if (overflow != 0U) {
@@ -2856,14 +2866,13 @@ facetvk::SolveResult solveCpu(const CpuGraph& graph,
 
     float groundValue = skyRadiosity;
     // 入射漫射 H(side)：(sky 计数·天空 + ground 计数·等效地面 + Σ 邻边 count·邻居 B) / 分母。
-    // 无效 side（地面下表面）返回 0；分母为 0 的 side 视为只看见天空。
+    // 无效侧和没有可用几何样本的退化侧不接收漫射。
     auto incoming = [&](uint32_t side) {
         const uint32_t ground = graph.groundCounts[side];
         if (ground == facetvk::kInactiveSide) return 0.0f;
         const uint32_t denominator = graph.denominators[side];
-        // DEFERRED[中] 物理: 没有任何栅格样本的面（亚像素小面元，冠层中很常见）被当作完全开阔、只接收天空辐射，冠层内部会系统性高估入射与吸收（长波同理）；建议：统计并报告此类面数量，用邻近面/空间单元的平均可见性估计，类似 fillUnsampledSunlit。
         if (denominator == 0U) {
-            return skyRadiosity;
+            return 0.0f;
         }
         double value = static_cast<double>(graph.skyCounts[side]) *
                        skyRadiosity;
@@ -2919,7 +2928,7 @@ facetvk::SolveResult solveCpu(const CpuGraph& graph,
 // 作用：由已解出的辐射度计算每个 side 的总入射辐照度（漫射 + 直射），供后续能量平衡使用。
 // 输入：可见性图 graph、辐射度解 solution、光学量 optics、天空辐射 skyRadiosity。
 // 输出：每个 side 的入射辐照度（≥ 0）。无效 side（地面下表面）只保留直射项；
-//       分母为 0 的 side 漫射项取 skyRadiosity。尺寸不一致时抛 invalid_argument。
+//       分母为 0 的退化侧没有漫射项。尺寸不一致时抛 invalid_argument。
 std::vector<float> incidentIrradianceCpu(
     const CpuGraph& graph,
     const facetvk::SolveResult& solution,
@@ -2938,7 +2947,7 @@ std::vector<float> incidentIrradianceCpu(
             irradiance[side] = std::max(0.0f, optics[side].directIrradiance);
             continue;
         }
-        double diffuse = skyRadiosity;
+        double diffuse = 0.0;
         const uint32_t denominator = graph.denominators[side];
         if (denominator != 0U) {
             diffuse = static_cast<double>(graph.skyCounts[side]) * skyRadiosity +
@@ -3010,9 +3019,9 @@ RunResult runCpu(const Scene& scene, const Progress& progress)
     const auto visibilityBegin = Clock::now();
     // 步骤 1：构建可见性图（进度 2–70%）。
     const CpuGraph graph = buildCpuGraph(scene, progress);
-    // Developer diagnostic: HISTREAM_FACET_DUMP_GRAPH=<file> writes the graph (see
+    // Developer diagnostic: STREAM_ENGINE_FACET_DUMP_GRAPH=<file> writes the graph (see
     // FacetrtVulkan::dumpGraph for the layout) for offline comparison of visibility backends.
-    if (const char* dump = std::getenv("HISTREAM_FACET_DUMP_GRAPH"); dump && *dump) {
+    if (const char* dump = stream_engine::environment("STREAM_ENGINE_FACET_DUMP_GRAPH"); dump && *dump) {
         std::ofstream file(dump, std::ios::binary);
         const uint32_t header[2] = {static_cast<uint32_t>(graph.denominators.size()),
                                     static_cast<uint32_t>(graph.edges.size())};
@@ -3056,7 +3065,7 @@ RunResult runCpu(const Scene& scene, const Progress& progress)
     return result;
 }
 
-// Diagnostic (HISTREAM_FACET_HAPKE_AUDIT=1, Hapke background only): ground
+// Diagnostic (STREAM_ENGINE_FACET_HAPKE_AUDIT=1, Hapke background only): ground
 // energy closure of the optical spectral radiosity solve. On every upward
 // background side the solved incident field is split into the beam E and the
 // diffuse part H (sky + scene; the soil-facing back side receives nothing).
@@ -3070,7 +3079,7 @@ RunResult runCpu(const Scene& scene, const Progress& progress)
 void reportHapkeEnergyClosure(const Scene& scene, const FacetRTParameters& parameters,
                               const std::vector<float>& sunlit, const std::vector<float>& output)
 {
-    const char* flag = std::getenv("HISTREAM_FACET_HAPKE_AUDIT");
+    const char* flag = stream_engine::environment("STREAM_ENGINE_FACET_HAPKE_AUDIT");
     if (!flag || std::string(flag) != "1" || !(scene.backgroundAngularStrength > 0.0f)) return;
     const facetvk::Direction direction = sunDirection(scene);
     const Vec3 sun{direction.x, direction.y, direction.z};
@@ -3136,7 +3145,7 @@ void reportHapkeEnergyClosure(const Scene& scene, const FacetRTParameters& param
 //       bandStates、lightEnhancement，以及 quantity/units 说明。
 // 约定：光学波段输出为表观反射率（除以 参考辐照 = beam·cosθs + sky）；
 //       热红外波段输出为光谱辐亮度 W m-2 sr-1 um-1，scale 取 1。
-// 环境变量：HISTREAM_FACET_VALIDATE_SPECTRAL=1 时对每个波段做 GPU 与 CPU 参考的逐项校验。
+// 环境变量：STREAM_ENGINE_FACET_VALIDATE_SPECTRAL=1 时对每个波段做 GPU 与 CPU 参考的逐项校验。
 void runGpuSpectral(facetvk::FacetrtVulkan& model, const Scene& scene, const FacetRTParameters& parameters,
                     const Progress& progress, RunResult& result)
 {
@@ -3145,7 +3154,7 @@ void runGpuSpectral(facetvk::FacetrtVulkan& model, const Scene& scene, const Fac
     result.opticsPrepMs = milliseconds(opticsPrepBegin, Clock::now());
     result.gpuSpectral = true;
     result.wavelengths = parameters.wavelengths;
-    const char* auditFlag = std::getenv("HISTREAM_FACET_VALIDATE_SPECTRAL");
+    const char* auditFlag = stream_engine::environment("STREAM_ENGINE_FACET_VALIDATE_SPECTRAL");
     const bool auditEnabled = auditFlag && std::string(auditFlag) == "1";
     std::vector<float> previousAuditRaw;
     bool previousThermal = false, allThermal = true, anyThermal = false;
@@ -3179,7 +3188,7 @@ void runGpuSpectral(facetvk::FacetrtVulkan& model, const Scene& scene, const Fac
         if (band == 0) {
             result.solution.iterations = stats.iterations; result.solution.maxDelta = stats.maxDelta;
         }
-        // 校验分支（仅 HISTREAM_FACET_VALIDATE_SPECTRAL=1）：用 CPU 重新生成光学量并用同一图、
+        // 校验分支（仅 STREAM_ENGINE_FACET_VALIDATE_SPECTRAL=1）：用 CPU 重新生成光学量并用同一图、
         // 同一 sunlit 求参考解，与 GPU 的光学量、原始辐射度、输出和表面状态逐项比较；
         // 超出容差（5e-5 + 5e-6·|cpu|）抛 runtime_error。参考解只用于比较，不写入 GPU 输出。
         if (auditEnabled) {
@@ -3287,7 +3296,7 @@ RunResult runGpu(const Scene& scene,
                      std::to_string(scene.visibilityRasterSize));
     const auto visibilityBegin = Clock::now();
     result.graph = model.buildVisibilityGraph(makeHemisphereDirections());
-    if (const char* dump = std::getenv("HISTREAM_FACET_DUMP_GRAPH"); dump && *dump) model.dumpGraph(dump);
+    if (const char* dump = stream_engine::environment("STREAM_ENGINE_FACET_DUMP_GRAPH"); dump && *dump) model.dumpGraph(dump);
     const auto visibilityEnd = Clock::now();
     progress(70, groundEscapeLog(result.graph));
     result.visibilityMs = milliseconds(visibilityBegin, visibilityEnd);
@@ -3304,7 +3313,7 @@ RunResult runGpu(const Scene& scene,
     const auto solveBegin = Clock::now();
     // 步骤 4：求解有三个分支：
     //   a) 单波段：GPU Jacobi 求含直射解，再求去直射的漫射基线，两者之差为直射增强；
-    //   b) 光谱且未指定 HISTREAM_FACET_SPECTRAL_BACKEND=cpu：runGpuSpectral（光学量在 GPU 上生成）；
+    //   b) 光谱且未指定 STREAM_ENGINE_FACET_SPECTRAL_BACKEND=cpu：runGpuSpectral（光学量在 GPU 上生成）；
     //   c) 光谱且指定为 cpu：光学量/状态在 CPU 上逐波段生成，仍调用 GPU 的 solve 求辐射度。
     if (spectralParameters == nullptr) {
         progress(82, "GPU Jacobi radiosity: 64 iterations");
@@ -3319,7 +3328,7 @@ RunResult runGpu(const Scene& scene,
         result.lightEnhancement =
             lightEnhancement(result.solution.radiosity,
                              diffuseSolution.radiosity);
-    } else if (const char* selected = std::getenv("HISTREAM_FACET_SPECTRAL_BACKEND");
+    } else if (const char* selected = stream_engine::environment("STREAM_ENGINE_FACET_SPECTRAL_BACKEND");
                selected == nullptr || std::string(selected) != "cpu") {
         runGpuSpectral(model, scene, *spectralParameters, progress, result);
     } else {
@@ -3573,6 +3582,7 @@ ProjectJson::Json facetRtExecution(const RunResult& result, bool binary)
 ProjectJson::Json facetVisibilityQuality(const facetvk::GraphDiagnostics& graph)
 {
     return {{"visibilityBackend", graph.visibilityBackend}, {"receivingSides", graph.receivingSides},
+        {"resampledVisibilitySides", graph.resampledSides},
         {"zeroVisibilitySampleSides", graph.zeroSampleSides}, {"zeroVisibilitySamples", graph.receivingSides != 0U
             ? static_cast<double>(graph.zeroSampleSides) / graph.receivingSides : 0.0}};
 }
@@ -3619,6 +3629,7 @@ void writeWebResult(const std::string& fileName,
            << "  \"quality\": {\"visibilityBackend\":\""
            << (result.backend == "Vulkan GPU" ? result.graph.visibilityBackend : std::string("cpu-raster"))
            << "\",\"receivingSides\":" << result.graph.receivingSides
+           << ",\"resampledVisibilitySides\":" << result.graph.resampledSides
            << ",\"zeroVisibilitySampleSides\":" << result.graph.zeroSampleSides
            << ",\"zeroVisibilitySamples\":"
            << (result.graph.receivingSides != 0U
@@ -4221,7 +4232,7 @@ std::string readFacetInput(const std::filesystem::path& path, std::string_view m
     if (extension == ".json") return facetInputView(ProjectJson::load(path.string(), mode));
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        throw std::runtime_error("Cannot open HiStream input: " + path.string());
+        throw std::runtime_error("Cannot open stream-engine input: " + path.string());
     }
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
@@ -5306,7 +5317,7 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
     }
     // Developer/validation override of the visibility raster (e.g. a 4096
     // reference run to measure sampling bias): 512..8192, power of two.
-    if (const char* requestedRaster = std::getenv("HISTREAM_FACET_RASTER_SIZE")) {
+    if (const char* requestedRaster = stream_engine::environment("STREAM_ENGINE_FACET_RASTER_SIZE")) {
         const int size = std::atoi(requestedRaster);
         if (size >= 512 && size <= 8192 && (size & (size - 1)) == 0)
             scene.visibilityRasterSize = static_cast<uint32_t>(size);
@@ -5699,19 +5710,19 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
     g_setupStages.groundMs = milliseconds(groundBegin, Clock::now());
     const auto finalizeBegin = Clock::now();
     // 步骤 7：确定可见性栅格（A-buffer）层数：先按场景自适应，再允许环境变量
-    // HISTREAM_FACET_RASTER_LAYERS 显式加深（仅 64/128/256，只升不降）。
+    // STREAM_ENGINE_FACET_RASTER_LAYERS 显式加深（仅 64/128/256，只升不降）。
     const uint32_t initialRasterLayers = scene.visibilityRasterLayers;
     // DEFERRED[中] 内存: 大场景先把层数降到 16 以控制 2048x2048 A-buffer 内存，但这里自适应又可把层数升回 64：CPU 端 Fragment(12B) 需 2048²×64×12≈3.2 GB，GPU 端 2 GB 片元缓冲；且估计基于全场平均深度，局部密集冠层仍可能溢出，溢出时 CPU/GPU 都直接抛错而无自动扩层重试；建议：按可用显存/内存给出层数上限，并在溢出时自动翻倍层数重建（类似边哈希表的重试）。
     scene.visibilityRasterLayers = adaptiveVisibilityRasterLayers(scene);
     // Dense vegetation can exceed the default per-pixel depth. Explicitly
     // reserve more storage without changing geometry or radiation parameters.
-    if (const char* requested = std::getenv("HISTREAM_FACET_RASTER_LAYERS")) {
+    if (const char* requested = stream_engine::environment("STREAM_ENGINE_FACET_RASTER_LAYERS")) {
         uint32_t layers = 0;
         const char* end = requested + std::strlen(requested);
         const auto parsed = std::from_chars(requested, end, layers);
         if (parsed.ec != std::errc{} || parsed.ptr != end ||
             (layers != 64U && layers != 128U && layers != 256U)) {
-            throw std::invalid_argument("HISTREAM_FACET_RASTER_LAYERS must be 64, 128 or 256");
+            throw std::invalid_argument("STREAM_ENGINE_FACET_RASTER_LAYERS must be 64, 128 or 256");
         }
         scene.visibilityRasterLayers = std::max(scene.visibilityRasterLayers, layers);
     }
@@ -5762,11 +5773,11 @@ std::string outputFileFromInput(const std::filesystem::path& inputPath,
     return (std::filesystem::path(output) / filename).lexically_normal().string();
 }
 
-// 作用：选择 FacetRT 后端：环境变量 HISTREAM_FACET_BACKEND 优先，其次 facetBackend 标签；
+// 作用：选择 FacetRT 后端：环境变量 STREAM_ENGINE_FACET_BACKEND 优先，其次 facetBackend 标签；
 // 取值 cpu / auto，其他（含缺省）均为 gpu。auto = 先试 GPU，失败回退 CPU 光栅。
 Backend facetBackendFromInput(const std::string& xml)
 {
-    const char* environment = std::getenv("HISTREAM_FACET_BACKEND");
+    const char* environment = stream_engine::environment("STREAM_ENGINE_FACET_BACKEND");
     std::string backend = environment && *environment
         ? trim(environment) : trim(firstXmlTag(xml, "facetBackend"));
     std::transform(backend.begin(), backend.end(), backend.begin(),
@@ -5775,7 +5786,7 @@ Backend facetBackendFromInput(const std::string& xml)
 }
 
 // 作用：可见性后端：control.facetVisibility（auto | raster | rayquery，缺省 auto）；
-// 环境变量 HISTREAM_FACET_VISIBILITY 在 FacetrtVulkan::initialize 中覆盖它。非法值报错。
+// 环境变量 STREAM_ENGINE_FACET_VISIBILITY 在 FacetrtVulkan::initialize 中覆盖它。非法值报错。
 facetvk::VisibilityBackend visibilityBackendFromInput(const std::string& xml)
 {
     std::string value = trim(firstXmlTag(xml, "facetVisibility"));
@@ -5788,10 +5799,10 @@ facetvk::VisibilityBackend visibilityBackendFromInput(const std::string& xml)
 }
 
 // 作用：结果输出格式：control.facetOutputFormat（json | binary，缺省 json）；环境变量
-// HISTREAM_FACET_OUTPUT_FORMAT 覆盖。返回是否二进制。非法值报错。格式见 docs/facet-binary-output.md。
+// STREAM_ENGINE_FACET_OUTPUT_FORMAT 覆盖。返回是否二进制。非法值报错。格式见 docs/facet-binary-output.md。
 bool binaryOutputFromInput(const std::string& xml)
 {
-    const char* environment = std::getenv("HISTREAM_FACET_OUTPUT_FORMAT");
+    const char* environment = stream_engine::environment("STREAM_ENGINE_FACET_OUTPUT_FORMAT");
     std::string value = environment && *environment ? trim(environment) : trim(firstXmlTag(xml, "facetOutputFormat"));
     std::transform(value.begin(), value.end(), value.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -6279,17 +6290,17 @@ try {
         }
     };
 
-    // 步骤 5：选择能量平衡后端。HISTREAM_FACET_ENERGY_BACKEND=cpu、含集总热质量，或 auto 且设备
+    // 步骤 5：选择能量平衡后端。STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu、含集总热质量，或 auto 且设备
     // 不支持 GPU 能量内核时走 CPU 能量平衡（辐射仍可用 GPU）；否则用 GPU 能量内核。
-    // HISTREAM_FACET_VALIDATE_ENERGY=1/2 在 GPU 能量下并行跑 CPU 影子计算做逐项对比（审计/普查）。
-    const char* energyBackend = std::getenv("HISTREAM_FACET_ENERGY_BACKEND");
+    // STREAM_ENGINE_FACET_VALIDATE_ENERGY=1/2 在 GPU 能量下并行跑 CPU 影子计算做逐项对比（审计/普查）。
+    const char* energyBackend = stream_engine::environment("STREAM_ENGINE_FACET_ENERGY_BACKEND");
     const bool hasLumpedThermal=std::any_of(scene.materials.begin(),scene.materials.end(),
         [](const SurfaceParameters& s){return !s.lumpedGroup.empty();});
     if(hasLumpedThermal && startNode!=0)throw std::runtime_error("Lumped thermal runs must restore history from node zero");
     const bool cpuEnergyRequested = (energyBackend && std::string(energyBackend) == "cpu") || hasLumpedThermal;
     // "auto" must not fail on a device without shaderFloat64 (or without
     // energy.comp.spv): keep GPU radiation and run the CPU energy path, which
-    // HISTREAM_FACET_ENERGY_BACKEND=cpu already uses with GPU radiation.
+    // STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu already uses with GPU radiation.
     const bool autoCpuEnergy = requestedBackend == Backend::Auto && !useCpuBackend &&
         !cpuEnergyRequested && !model.supportsGpuEnergy();
     if (autoCpuEnergy)
@@ -6297,14 +6308,14 @@ try {
                      "auto backend keeps GPU radiation and uses the CPU energy balance\n";
     const bool cpuEnergy = cpuEnergyRequested || autoCpuEnergy;
     const bool gpuEnergy = !useCpuBackend && !cpuEnergy && model.supportsGpuEnergy();
-    const char* verifyEnergy = std::getenv("HISTREAM_FACET_VALIDATE_ENERGY");
+    const char* verifyEnergy = stream_engine::environment("STREAM_ENGINE_FACET_VALIDATE_ENERGY");
     // "1": strict audit, stops at the first CPU/GPU mismatch; "2": survey, runs to the
     // end and reports every mismatching (surface class, field) pair in the run index.
     const std::string verifyMode = verifyEnergy ? std::string(verifyEnergy) : std::string();
     const bool shadowEnergy = gpuEnergy && (verifyMode == "1" || verifyMode == "2");
     const bool shadowSurvey = shadowEnergy && verifyMode == "2";
     // 收敛点切线敏感度（2026-11-27）：control.facetSensitivity（逗号分隔的参数名，环境变量
-    // HISTREAM_FACET_SENSITIVITY 优先）。每个节点收敛后，从收敛态热启动，把参数乘以 (1 ± h) 各做
+    // STREAM_ENGINE_FACET_SENSITIVITY 优先）。每个节点收敛后，从收敛态热启动，把参数乘以 (1 ± h) 各做
     // facetSensitivityIterations 次耦合迭代（两侧次数相同，基态残余漂移在中心差分中一阶抵消），
     // 得到逐面侧 dY/d ln θ。只用 GPU 能量路径；不重建可见性图、不重算短波；节点间热历史冻结
     // （上一节点状态取未扰动值）；稳定度修正开启时 1/L 冻结。参数槽见 energy.comp 的 P[]。
@@ -6313,7 +6324,7 @@ try {
     struct SensitivityParameter { std::string name; uint32_t slot; bool leaf; bool soilConductivity = false; };
     std::vector<SensitivityParameter> sensitivityParameters;
     {
-        const char* environment = std::getenv("HISTREAM_FACET_SENSITIVITY");
+        const char* environment = stream_engine::environment("STREAM_ENGINE_FACET_SENSITIVITY");
         const std::string list = environment && *environment ? std::string(environment)
                                                              : trim(firstXmlTag(xml, "facetSensitivity"));
         std::stringstream stream(list);
@@ -6503,11 +6514,11 @@ try {
     // sunlit part changes); "mixed" collapses both states to one area-weighted
     // history at every node (diagnostic reference, loses the sunlit/shaded
     // contrast of the stored heat).
-    const char* thermalHistoryEnvironment = std::getenv("HISTREAM_THERMAL_HISTORY");
+    const char* thermalHistoryEnvironment = stream_engine::environment("STREAM_ENGINE_THERMAL_HISTORY");
     const std::string thermalHistoryMode = thermalHistoryEnvironment && *thermalHistoryEnvironment
         ? std::string(thermalHistoryEnvironment) : std::string("remap");
     if (thermalHistoryMode != "remap" && thermalHistoryMode != "legacy" && thermalHistoryMode != "mixed")
-        throw std::runtime_error("HISTREAM_THERMAL_HISTORY must be remap, legacy or mixed");
+        throw std::runtime_error("STREAM_ENGINE_THERMAL_HISTORY must be remap, legacy or mixed");
     runIndex.value["thermalHistory"] = thermalHistoryMode;
     // Building wall/roof slabs (material wallMode "wall"). The indoor side of a
     // facet is the one that sees no sky: per-side sky view factors from one
@@ -6897,7 +6908,7 @@ try {
     double pvEnergyKwh=0;
     runIndex.value["products"].push_back("photovoltaic_summary.csv");
     runIndex.value["products"].push_back(".facet_steps/components.bin");
-    const char* stepSyncEnvironment = std::getenv("HISTREAM_FACET_STEP_SYNC");
+    const char* stepSyncEnvironment = stream_engine::environment("STREAM_ENGINE_FACET_STEP_SYNC");
     const bool synchronizeStepOutput = stepSyncEnvironment &&
         std::string(stepSyncEnvironment) == "1";
     if (synchronizeStepOutput) {
@@ -7388,7 +7399,7 @@ try {
         const float aerodynamicConductance =
             5.8f + 4.1f * std::sqrt(std::max(0.1f, meteo.windSpeed));
         const float airPressure = std::max(100.0f, meteo.pressure);
-        // 2026-11-28 HiStream / STREAM 统一：湿空气密度 ρ = p(1 − 0.378 e/p)/(R_d T)（虚温形式，
+        // 2026-11-28 stream-engine / STREAM 统一：湿空气密度 ρ = p(1 − 0.378 e/p)/(R_d T)（虚温形式，
         // 与 STREAM energy.cpp airDensity、VoxelEB global.glsl RHOA 相同；原为干空气 p/(R_d T)）。
         const float airDensity = airPressure * 100.0f *
             (1.0f - 0.378f * std::max(0.0f, meteo.vaporPressure) / airPressure) /

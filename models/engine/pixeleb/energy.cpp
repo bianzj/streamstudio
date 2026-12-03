@@ -45,7 +45,7 @@ constexpr double kRd = 287.05;
 constexpr double kMAir = 28.96;
 constexpr double kMH2O = 18.0;
 constexpr double kSigma = kStefanBoltzmann;  // FIX(2026-11-24 T1): was a separate 5.67e-8
-// 2026-11-28 HiStream / STREAM 统一：最终验收的组分能量残差 5 → 2 W m-2，与 FacetEB、VoxelEB 的
+// 2026-11-28 stream-engine / STREAM 统一：最终验收的组分能量残差 5 → 2 W m-2，与 FacetEB、VoxelEB 的
 // 收敛阈值（energyphysics.h facetEnergyResidualThreshold、global.glsl RAD_THRESHOLD）相同。只影响 converged 标记。
 constexpr double kResidualThreshold = 2.0;
 constexpr double kInnerThreshold = 1e-4;

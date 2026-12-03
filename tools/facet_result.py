@@ -43,25 +43,36 @@ def load(path, mmap=False):
         doc = json.load(f)
     result = {"format": doc.get("format", "json")}
     meta = {}
+    n = doc.get("facetCount")
+    wavelengths = doc.get("wavelengths", [])
+    bands = max(wavelengths["length"] if _is_descriptor(wavelengths) else len(wavelengths), 1)
+    shapes = {}
+    if n is not None:
+        sides = 2 * int(n)
+        shapes = {
+            "vertexPositions": (int(n), 3, 3),
+            "bandRadiosity": (bands, sides),
+            "bandStates": (bands, sides, 2),
+        }
     for key, value in doc.items():
         if _is_descriptor(value):
-            result[key] = _read_descriptor(directory, value, mmap)
+            array = _read_descriptor(directory, value, mmap)
+        elif key in _PER_SIDE or key in ("vertexPositions", "bandRadiosity", "bandStates"):
+            array = np.asarray(value, dtype=np.float32)
+            if key in _PER_SIDE and n is not None and array.shape not in ((0,), (sides,)):
+                raise ValueError(f"{key}: expected {sides} values, got shape {array.shape}")
         elif isinstance(value, list) and value and isinstance(value[0], (int, float)) and len(value) > 1024:
-            result[key] = np.asarray(value, dtype=np.float32)
+            array = np.asarray(value, dtype=np.float32)
         else:
             result[key] = value
             meta[key] = value
-    # Give JSON-mode arrays the same shapes as binary descriptors.
-    n = int(doc.get("facetCount", 0))
-    if n:
-        s = 2 * n
-        if "vertexPositions" in result and result["vertexPositions"].ndim == 1:
-            result["vertexPositions"] = result["vertexPositions"].reshape(n, 3, 3)
-        bands = max(len(doc.get("wavelengths", [])), 1)
-        if "bandRadiosity" in result and result["bandRadiosity"].ndim == 1:
-            result["bandRadiosity"] = result["bandRadiosity"].reshape(bands, s)
-        if "bandStates" in result and result["bandStates"].ndim == 1:
-            result["bandStates"] = result["bandStates"].reshape(bands, s, 2)
+            continue
+        shape = shapes.get(key)
+        if shape is not None and array.shape != shape:
+            if array.ndim != 1 or array.size != int(np.prod(shape)):
+                raise ValueError(f"{key}: expected shape {shape}, got {array.shape}")
+            array = array.reshape(shape)
+        result[key] = array
     result["meta"] = meta
     return result
 

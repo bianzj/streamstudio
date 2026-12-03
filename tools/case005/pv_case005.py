@@ -12,7 +12,7 @@
 # 数据流：模板工程 + 设计参数 → ROOT/{models,positions,meteorology,scenarios} → stream-engine.exe
 #         → ROOT/runs/<场景>/output/faceteb.json 等。
 # 与其他文件的关系：ROOT、dump、sha 被本目录其他脚本引入；export_case005.mjs 渲染本脚本产出的状态。
-# 约定：设计坐标为（东, 北, 上），单位 m；写入 OBJ 时换算为 HiStream 坐标（+X 北、+Y 上、+Z 东）；
+# 约定：设计坐标为（东, 北, 上），单位 m；写入 OBJ 时换算为 stream-engine 坐标（+X 北、+Y 上、+Z 东）；
 #       理想化案例：固定气温（无气温响应）、草叶为水平叶片面元（LAI=1，高 0.25 m）、无独立实测验证。
 # ==========================================================================
 
@@ -34,7 +34,7 @@ def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 def obj(path, name, triangles):
     lines = ['o '+name]
     for tri in triangles:
-        # HiStream: +X north, +Y up, +Z east; design coordinates: east,north,up.
+        # stream-engine: +X north, +Y up, +Z east; design coordinates: east,north,up.
         lines.extend('v '+' '.join(f'{v:.6f}' for v in (pt[1],pt[2],pt[0])) for pt in tri)
     for i in range(len(triangles)): lines.append(f'f {3*i+1} {3*i+2} {3*i+3}')
     path.write_text('\n'.join(lines)+'\n', encoding='utf8')

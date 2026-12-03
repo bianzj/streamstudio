@@ -165,7 +165,7 @@ bool Voxelrt::updateSetting(std::shared_ptr<VoxelrtIO> &modelio){
     modelio->setting.scale = modelio->stepsize_surface;
     modelio->setting.isTemperature = modelio->isTemperature ? 1 : 0;
     modelio->setting.isDisplay = modelio->isDisplay;
-    // Voxel transport options from HISTREAM_VOXEL_DIRROT / HISTREAM_VOXEL_SKIP (src/base/voxelflags.h).
+    // Voxel transport options from STREAM_ENGINE_VOXEL_DIRROT / STREAM_ENGINE_VOXEL_SKIP (src/base/voxelflags.h).
     modelio->setting.voxelFlags = modelio->voxelFlags;
     modelio->setting.maxDepth = modelio->maxDepth;
     // Dense vegetation can require hundreds of ordered triangle crossings.

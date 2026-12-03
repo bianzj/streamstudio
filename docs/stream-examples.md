@@ -103,7 +103,7 @@ output/jjj_modis_1km_<时间戳>/
 | 报告 | `docs/cases/beijing-multisensor/report.pdf`（14 页）；`python tools\build-beijing-multisensor-report.py` 可由仓库内 `reference/` 重建 |
 
 它把 B2 的“复用组分温度换载荷”扩展成一个批量实验：一次 EB、二十多次几秒的成像。结果是**无大气的冠层顶量**，各载荷热红外亮温差在 0.01 K 量级，反映的是随波长变化的地表发射率光谱，不是载荷之间可观测到的差异；波段采用高斯近似，结果尚未与实测数据对比。
-后续工作：城市三维结构效应用 HiStream 的面元/体元模式补充；与 Landsat 8 B10 实测、MOD11 产品对比；接入大气校正（MODTRAN 查找表）给出入瞳辐亮度；以官方光谱响应函数替代高斯近似。
+后续工作：城市三维结构效应用 stream-engine 的面元/体元模式补充；与 Landsat 8 B10 实测、MOD11 产品对比；接入大气校正（MODTRAN 查找表）给出入瞳辐亮度；以官方光谱响应函数替代高斯近似。
 
 ## 1. 示例 A、B 之间
 

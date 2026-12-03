@@ -6,10 +6,10 @@
 //   2. 对 building / forest 两个场景：用 createDefaultProject 构造 eFacetEB 工程（24×24 m，
 //      64 样本，深度 3，关闭周期邻域与流体），拷贝 OBJ 与位置文件，写 project.json 并校验
 //   3. 调用 stream-engine.exe 运行 eFacetEB，日志写入 run.log
-//   4. 调用 histream_statistics.py 对 output/process 做统计，输出到 statistics/
+//   4. 调用 scene_statistics.py 对 output/process 做统计，输出到 statistics/
 //   5. 调用 scene_example_report.py 生成两场景对照图、汇总 CSV 与说明 TXT
 // 数据流：assets/obj-library 与 statistic/inputs 的气象 → <dest>/<场景>/{inputs,output,statistics}。
-// 与其他文件：依赖 src/renderer/src/project-schema.js、statistic/histream_statistics.py、
+// 与其他文件：依赖 src/renderer/src/project-schema.js、statistic/scene_statistics.py、
 //   statistic/scene_example_report.py。
 // 注意：project.json 使用绝对路径，换位置后需重新指定；只跑单个时刻，仅验证统计展示。
 // ==========================================================================
@@ -29,7 +29,7 @@ const destination = fs.mkdtempSync(path.join(parent, 'component-scenes-'))
 // 步骤 1：优先使用安装目录 engine/ 下的引擎，其次用开发构建输出（Release）。
 const exe = [path.join(root, 'engine/stream-engine.exe'), path.join(root, 'models/bin_x64/Release/stream-engine.exe')]
   .find(candidate => fs.existsSync(candidate))
-if (!exe) throw new Error('HiStream executable not found; build the engine or run from the installed resources/statistic folder')
+if (!exe) throw new Error('stream-engine executable not found; build the engine or run from the installed resources/statistic folder')
 const python = process.env.STREAM_STUDIO_PYTHON || 'python'
 // 步骤 2-4：逐场景构造工程 → 运行引擎 → 做统计；任一步骤失败即抛错中止。
 for (const name of ['building', 'forest']) {
@@ -80,14 +80,14 @@ for (const name of ['building', 'forest']) {
   fs.writeFileSync(input, JSON.stringify(project, null, 2))
   console.log(`Running ${name}: ${input}`)
   const start = Date.now()
-  // 步骤 3：HISTREAM_FACET_STEP_SYNC=0 即不在运行中逐节点同步写出中间输出（仅 =1 时开启）；超时 10 分钟。
+  // 步骤 3：STREAM_ENGINE_FACET_STEP_SYNC=0 即不在运行中逐节点同步写出中间输出（仅 =1 时开启）；超时 10 分钟。
   const result = spawnSync(exe, ['eFacetEB', input], { cwd: path.dirname(exe), windowsHide: true,
-    env: { ...process.env, HISTREAM_FACET_STEP_SYNC: '0' }, encoding: 'utf8', timeout: 600000, maxBuffer: 16 * 1024 * 1024 })
+    env: { ...process.env, STREAM_ENGINE_FACET_STEP_SYNC: '0' }, encoding: 'utf8', timeout: 600000, maxBuffer: 16 * 1024 * 1024 })
   fs.writeFileSync(path.join(folder, 'run.log'), String(result.stdout || '') + '\n' + String(result.stderr || ''))
   if (result.status !== 0) throw new Error(`${name} failed: ${result.error || result.stderr}; see run.log`)
   console.log(`${name}: simulation completed in ${((Date.now() - start) / 1000).toFixed(1)} seconds`)
   // 步骤 4：对能量过程输出做分组分统计，结果目录 statistics/ 必须存在才算成功。
-  const stats = spawnSync(python, [path.join(root, 'statistic/histream_statistics.py'), path.join(c.outDir, 'process'), '-o', path.join(folder, 'statistics')],
+  const stats = spawnSync(python, [path.join(root, 'statistic/scene_statistics.py'), path.join(c.outDir, 'process'), '-o', path.join(folder, 'statistics')],
     { windowsHide: true, encoding: 'utf8', timeout: 180000, maxBuffer: 4 * 1024 * 1024 })
   fs.writeFileSync(path.join(folder, 'statistics.log'), String(stats.stdout || '') + '\n' + String(stats.stderr || ''))
   if (stats.status !== 0 || !fs.existsSync(path.join(folder, 'statistics'))) throw new Error(`Statistics failed: ${stats.error || stats.stderr}`)

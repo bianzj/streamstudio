@@ -58,7 +58,8 @@ class FacetEngine:
     def __init__(self, base_input: Path, engine_dir: Path | None = None, work_dir: Path | None = None,
                  coupling_iterations: int = 60, timeout_s: int = 900, lean_outputs: bool = False):
         self.base_input = Path(base_input)
-        self.engine_dir = Path(engine_dir or os.environ.get("HISTREAM_ENGINE_DIR") or DEFAULT_ENGINE_DIR)
+        self.engine_dir = Path(engine_dir or os.environ.get("STREAM_ENGINE_DIR")
+                               or os.environ.get("HISTREAM_ENGINE_DIR") or DEFAULT_ENGINE_DIR)
         self.work_dir = Path(work_dir or (self.base_input.parent / "runs"))
         self.coupling_iterations = coupling_iterations
         self.timeout_s = timeout_s
@@ -68,7 +69,7 @@ class FacetEngine:
         self._areas: tuple[np.ndarray, int] | None = None
         exe = self.engine_dir / "stream-engine.exe"
         if not exe.is_file():
-            raise EngineError(f"找不到引擎 {exe}（可设置环境变量 HISTREAM_ENGINE_DIR）")
+            raise EngineError(f"找不到引擎 {exe}（可设置环境变量 STREAM_ENGINE_DIR）")
 
     # -- 运行 ---------------------------------------------------------------------------------
     def run(self, theta: dict[str, float], tag: str, keep: bool = False, sensitivity: list[str] | None = None,

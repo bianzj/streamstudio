@@ -41,7 +41,7 @@ from reportlab.platypus import (BaseDocTemplate, Frame, Image, KeepTogether, Pag
                                 Paragraph, Spacer, Table, TableStyle)
 
 ROOT = Path(__file__).resolve().parents[1]
-CASE = ROOT / "assets" / "examples" / "beijing_multisensor"
+CASE = ROOT / "tests" / "007-beijing-multisensor"
 REPORT_DIR = ROOT / "docs" / "cases" / "beijing-multisensor"
 FIG_DIR = REPORT_DIR / "figures"
 TABLE_DIR = REPORT_DIR / "tables"
@@ -83,13 +83,16 @@ def read_csv(path: Path) -> list[dict]:
 
 
 # 作用：集中加载报告用到的全部数据文件，返回一个字典。
-def load_data() -> dict:
+def load_data(run_dir: Path | None = None) -> dict:
+    results = (run_dir or CASE) / "results"
+    parent_summary = (run_dir / "parent" / "scene_summary.json" if run_dir
+                      else CASE / "reference" / "parent_scene_summary.json")
     data = {
-        "summary": read_csv(CASE / "results" / "summary.csv"),
-        "angles": read_csv(CASE / "results" / "angles.csv"),
-        "aggregation": read_csv(CASE / "results" / "aggregation.csv"),
+        "summary": read_csv(results / "summary.csv"),
+        "angles": read_csv(results / "angles.csv"),
+        "aggregation": read_csv(results / "aggregation.csv"),
         "sensors": json.loads((CASE / "sensors.json").read_text(encoding="utf-8")),
-        "parent": json.loads((CASE / "reference" / "parent_scene_summary.json").read_text(encoding="utf-8")),
+        "parent": json.loads(parent_summary.read_text(encoding="utf-8")),
         "lst": read_csv(TABLE_DIR / "tir_bt_minus_lst.csv"),
         "analysis": json.loads((TABLE_DIR / "class_analysis.json").read_text(encoding="utf-8")),
     }
@@ -586,7 +589,7 @@ def section_angles(data: dict, d: dict) -> list:
              P(f"<b>热点增量与组分温差。</b>逐像元统计显示，热点增量（VZA 32° 后向亮温减天底亮温）与光照/阴影土壤温差 Tss - Tsh、光照/阴影叶片温差 Tcs - Tch 的相关系数分别为 "
                f"{cr['hot32:tss_tsh']:.2f} 与 {cr['hot32:tcs_tch']:.2f}（不含水体）：光照/阴影温差越大的像元，热点方向的亮温增量越大。"
                f"分地类看（表 {Counter.table + 2}），热点增量在 {classes[0]['name']}最小（{f(classes[0]['d_hot32'], 2, True)} K）、{classes[-1]['name']}最大（{f(classes[-1]['d_hot32'], 2, True)} K）。"),
-             P("<b>适用范围。</b>角度结果来自 STREAM 单层冠层模型中的光照/阴影组分，没有建筑物阴影、墙面与街谷多次散射；城市三维结构引起的方向亮温各向异性建议用 HiStream 的面元/体元模式补充（见第 5 章）。"
+             P("<b>适用范围。</b>角度结果来自 STREAM 单层冠层模型中的光照/阴影组分，没有建筑物阴影、墙面与街谷多次散射；城市三维结构引起的方向亮温各向异性建议用 stream-engine 的面元/体元模式补充（见第 5 章）。"
                "本实验只做热红外，光学 BRDF 作为后续工作。")]
     story += FIG(FIG_DIR / "fig07_angle_principal_plane.png", "主平面（后向为正、前向为负）观测天顶角实验：(a) 亮温相对天底的变化，星号为热点方向 VZA = 32°；(b) 场景亮温标准差；(c) 场景亮温 P95。虚线为太阳天顶角。", 70 * mm)
     story += TBL("Landsat TIRS B10 与 MODIS 31 主平面亮温随 VZA 变化（results/angles.csv）", rows, [14 * mm, 28 * mm, 14 * mm, 24 * mm, 26 * mm, 32 * mm, 22 * mm, 20 * mm], align_right={0, 2, 3, 4, 5, 6, 7})
@@ -636,7 +639,7 @@ def section_scope(data: dict, d: dict) -> list:
             B("<b>实验设置。</b>角度实验只做热红外（Landsat TIRS B10 与 MODIS 31），VZA = 32° 是为捕捉热点额外加的点；聚合是 GDAL 面积平均，热点定义（300 m P95 / 均值 + 2σ）是人为设定。"),
             B("<b>数值来源。</b>reference/ 的 float16 光学栅格与 results/*.csv 的统计略有舍入差；图由 float16 参考栅格或完整运行输出绘制，表数值一律取自 CSV。"),
             P("5.2　后续工作", "h2"),
-            B("<b>城市三维结构。</b>城市三维结构（建筑阴影、墙面、街谷多次散射）效应建议用 HiStream 的面元/体元模式补充，与本案例的单层冠层结果对照。"),
+            B("<b>城市三维结构。</b>城市三维结构（建筑阴影、墙面、街谷多次散射）效应建议用 stream-engine 的面元/体元模式补充，与本案例的单层冠层结果对照。"),
             B("<b>实测对比。</b>与 Landsat 8 B10（及 B11）同日同区的实测亮温或 Level-2 地表温度对比，检验 303.8 K 级的均值与 2.4 K 级的空间标准差；与 MOD11 / MYD11（1 km）地表温度产品对比，检验聚合实验的标准差下降与热点占比变化。"),
             B("<b>大气校正。</b>接入 MODTRAN 查找表后，可由冠层顶量给出各传感器的入瞳辐亮度，使结果直接可与卫星 L1 数据比较。"),
             B("<b>光谱响应函数。</b>以各传感器官方 SRF 文件替代高斯近似，并补充光学 BRDF 角度实验。"),
@@ -701,18 +704,25 @@ def load_plot_module():
 
 # 作用：主流程：出图 → 排版 → 输出 PDF，并检查体积。
 def main() -> None:
+    global FIG_DIR, TABLE_DIR, OUTPUT
     parser = argparse.ArgumentParser(description="生成北京多传感器案例报告 PDF")
     parser.add_argument("--source", choices=("reference", "run"), default="reference")
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--skip-figures", action="store_true", help="不重画，直接使用 figures/ 里已有 PNG")
     args = parser.parse_args()
+    run_dir = None
+    if args.source == "run":
+        run_dir = args.run_dir or CASE / "output"
+        FIG_DIR = run_dir / "figures"
+        TABLE_DIR = run_dir / "tables"
+        OUTPUT = run_dir / "report.pdf"
     if not args.skip_figures:
         plot = load_plot_module()
-        plot.generate_figures(args.source, args.run_dir or plot.DEFAULT_RUN, FIG_DIR)
+        plot.generate_figures(args.source, run_dir or plot.DEFAULT_RUN, FIG_DIR)
     names = ["fig01", "fig02_", "fig02b", "fig03", "fig04", "fig05", "fig06", "fig07", "fig08"]
     present = [n for n in names if any(q.name.startswith(n) for q in FIG_DIR.glob("*.png"))]
     FN.update({n: i + 1 for i, n in enumerate(present)})
-    data = load_data()
+    data = load_data(run_dir)
     d = derive(data)
     refs = number_sources(data)
     story = []

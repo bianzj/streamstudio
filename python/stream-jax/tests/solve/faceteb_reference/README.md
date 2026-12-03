@@ -33,6 +33,6 @@ sides and the same field order. `canyon_visibility.csr` contains the native
 `8cc3ea39b3276be4d07efb57c9f71ceb4b4fb6a95aa333449d668517c8e8edde`.
 
 ```powershell
-$env:HISTREAM_FACET_RASTER_SIZE = '512'
+$env:STREAM_ENGINE_FACET_RASTER_SIZE = '512'
 & ./models/bin_x64/Release/stream-engine.exe '<fresh directory>/seproject.json' --backend gpu --threads 2
 ```

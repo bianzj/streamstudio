@@ -31,14 +31,14 @@
 import { webApi } from './web-api.js'
 import { appStorage } from './storage.js'
 import { getLocale, startLocalization, t } from './i18n.js'
-import { invalidateImageTextures, loadXmlScene, updateSceneDynamics } from './scene-loader.js'
+import { createDemHeightSampler, invalidateImageTextures, loadXmlScene, sceneTerrainHeight, updateSceneDynamics } from './scene-loader.js'
 import { createVehicleBodyMaterial, VEHICLE_PAINT_COLORS, VEHICLE_SEAT_TYPES, VEHICLE_SPECTRA, splitVehicleObj, vehicleEngineDefaults, vehicleInteriorDefaults, vehicleMeshBinding, vehiclePaintSpectrumName } from './project-schema.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from './energy-convergence.js'
-import { autoRadiationMaxSteps, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
+import { autoRadiationMaxSteps, BUILTIN_METEO_PATH, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
 import { createStreamWorkspace } from './stream/workspace.js'
 import { validateProject } from './project-schema.js'
 import { createModelSelection, familyOf, MODEL_FAMILIES, solverName, temperatureSource } from './model-families.js'
-import { applyHistreamShared, describeShared, readHistreamShared, reconcile } from './shared-sync.js'
+import { applySceneShared, describeShared, readSceneShared, reconcile } from './shared-sync.js'
 import { createRunHistory } from './run-history.js'
 import { createMenubar } from './menubar.js'
 import * as THREE from 'three'
@@ -49,11 +49,11 @@ import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
 import './styles.css'
 
 // 模块：DOM 简写与全局句柄。$ 取单个元素，$$ 取元素数组；api 为与服务端通信的 webApi；
-// histreamProxyState 缓存 HiStream 代理对话框的信息与最近一次结果（见 openHistreamProxyDialog）。
+// sceneProxyState 缓存 HiStream 代理对话框的信息与最近一次结果（见 openSceneProxyDialog）。
 const $ = (selector) => document.querySelector(selector)
 const $$ = (selector) => [...document.querySelectorAll(selector)]
 const api = webApi
-const histreamProxyState = { info: null, result: null }
+const sceneProxyState = { info: null, result: null }
 
 // 模块：纹理预设清单。每项为 [资源相对路径或内置键, 界面显示名]，供各纹理下拉框使用。
 //   PHYSICAL_TEXTURE_PRESETS：物理纹理（*_variance.jpg，用于调制材质参数的空间变化，待核对）
@@ -216,12 +216,7 @@ function ensureMaterialPresets(config) {
   return config
 }
 
-// 作用：返回一份新的缺省工程配置；气象路径指向“HiStream 内置气象数据”。
-const defaultConfig = () => {
-  const config = createDefaultProject().configuration
-  config.meteo.path = 'HiStream 内置气象数据'
-  return config
-}
+const defaultConfig = () => createDefaultProject().configuration
 
 // 作用：转义 & < > ' " ，用于把文本安全拼入 innerHTML 模板。
 function escapeHtml(value) {
@@ -1250,32 +1245,6 @@ function selectObjectForEditing(object) {
   geometryDrawHint(`${item.name} · 第 ${placementIndex} 个实例；拖动手柄编辑，双击修改物化属性`)
 }
 
-// 作用：在 DEM 地形上双线性插值，返回 (north, east) 处相对 DEM 最低值的高度（米，≥ 0）。
-// 输入：north/east 为场景局部坐标（不含 offset）；config.scene.demInfo 提供 terrainWidth/
-//   terrainHeight/terrainValues（按行存储）和 minimum。
-// 说明：地形未启用或采样数与尺寸不符时返回 0；图像行方向与北向相反（v = 1 - north/x），
-//   缺失/非有限采样值用 minimum 代替（待核对：DEM 采样行列方向约定）。
-function sceneTerrainHeight(config, north, east) {
-  if (!config?.scene?.terrain) return 0
-  const dem = config.scene.demInfo
-  const width = Math.max(2, Math.round(Number(dem?.terrainWidth) || 0))
-  const height = Math.max(2, Math.round(Number(dem?.terrainHeight) || 0))
-  const values = Array.isArray(dem?.terrainValues) ? dem.terrainValues : []
-  if (values.length !== width * height) return 0
-  const u = THREE.MathUtils.clamp(Number(east) / Math.max(1, Number(config.scene.y)), 0, 1) * (width - 1)
-  const v = (1 - THREE.MathUtils.clamp(Number(north) / Math.max(1, Number(config.scene.x)), 0, 1)) * (height - 1)
-  const x0 = Math.floor(u), y0 = Math.floor(v)
-  const x1 = Math.min(width - 1, x0 + 1), y1 = Math.min(height - 1, y0 + 1)
-  const fallback = Number.isFinite(Number(dem.minimum)) ? Number(dem.minimum) : 0
-  const sample = (column, row) => {
-    const value = Number(values[row * width + column])
-    return Number.isFinite(value) ? value : fallback
-  }
-  const top = THREE.MathUtils.lerp(sample(x0, y0), sample(x1, y0), u - x0)
-  const bottom = THREE.MathUtils.lerp(sample(x0, y1), sample(x1, y1), u - x0)
-  return Math.max(0, THREE.MathUtils.lerp(top, bottom, v - y0) - fallback)
-}
-
 // 作用：把拖动后的三维对象位姿换算回工程中的实例位置记录。
 // 输出：x/y（北/东，含 offsetX/offsetZ）、z（离地高度，含 offsetY）、scale、rotation（度，
 //   取 [0, 360)，Three 的 rotation.y 取负号后得到），均保留 6 位小数。
@@ -2195,36 +2164,17 @@ function generateWorld(config = defaultConfig()) {
   const depth = sz * displayScale
   world.userData.extent = Math.max(width, depth)
   world.userData.displayScale = displayScale
-  const dem = config.scene.terrain ? config.scene.demInfo : null
-  const demWidth = Math.max(2, Math.round(Number(dem?.terrainWidth) || 0))
-  const demHeight = Math.max(2, Math.round(Number(dem?.terrainHeight) || 0))
-  const demValues = Array.isArray(dem?.terrainValues) ? dem.terrainValues : []
-  const hasDemSurface = demValues.length === demWidth * demHeight
+  const sampleDem = config.scene.terrain ? createDemHeightSampler(config.scene.demInfo) : null
   const sceneVoxel = Math.max(.1, Number(config.scene.voxel) || 1)
   const requestedColumns = Math.max(2, Math.ceil(sx / sceneVoxel) + 1)
   const requestedRows = Math.max(2, Math.ceil(sz / sceneVoxel) + 1)
   const previewScale = Math.min(1, 128 / Math.max(requestedColumns, requestedRows))
   const terrainColumns = Math.max(2, Math.round(requestedColumns * previewScale))
   const terrainRows = Math.max(2, Math.round(requestedRows * previewScale))
-  const groundGeo = hasDemSurface
+  const groundGeo = sampleDem
     ? new THREE.PlaneGeometry(width, depth, terrainColumns - 1, terrainRows - 1)
     : new THREE.PlaneGeometry(width, depth, 36, 36)
   const positions = groundGeo.attributes.position
-  const baseElevation = Number.isFinite(Number(dem?.minimum)) ? Number(dem.minimum) : 0
-  const demSample = (u, v) => {
-    const imageX = THREE.MathUtils.clamp(u, 0, 1) * (demWidth - 1)
-    const imageY = THREE.MathUtils.clamp(v, 0, 1) * (demHeight - 1)
-    const x0 = Math.floor(imageX), y0 = Math.floor(imageY)
-    const x1 = Math.min(demWidth - 1, x0 + 1), y1 = Math.min(demHeight - 1, y0 + 1)
-    const at = (x, y) => {
-      const source = demValues[y * demWidth + x]
-      const value = source == null ? Number.NaN : Number(source)
-      return Number.isFinite(value) ? value : baseElevation
-    }
-    const top = THREE.MathUtils.lerp(at(x0, y0), at(x1, y0), imageX - x0)
-    const bottom = THREE.MathUtils.lerp(at(x0, y1), at(x1, y1), imageX - x0)
-    return THREE.MathUtils.lerp(top, bottom, imageY - y0)
-  }
   // 地面平面旋转 -90° 绕 X 之前，平面局部 Y 对应预览 -Z（东向反向）。因此 u = 0.5 - y/depth
   //   给出东向列比例，v = 0.5 - x/width 给出自北向南的行比例；局部 z 即抬升高度。
   for (let i = 0; i < positions.count; i++) {
@@ -2232,9 +2182,7 @@ function generateWorld(config = defaultConfig()) {
     // GeoTIFF columns grow eastward and row zero is the northern edge.
     const u = depth > 0 ? .5 - positions.getY(i) / depth : .5
     const v = width > 0 ? .5 - positions.getX(i) / width : .5
-    const sourceElevation = hasDemSurface ? demSample(u, v) : baseElevation
-    const elevation = Number.isFinite(sourceElevation) ? sourceElevation : baseElevation
-    positions.setZ(i, hasDemSurface ? Math.max(0, elevation - baseElevation) * displayScale : 0)
+    positions.setZ(i, sampleDem ? sampleDem(u, v) * displayScale : 0)
   }
   groundGeo.computeVertexNormals()
   const ground = new THREE.Mesh(groundGeo, material(0xcbd8e6, .96))
@@ -2893,7 +2841,7 @@ function renderInspector() {
     html = `<div class="property-group"><h3>时间设置</h3>${field('开始节点', `<input class="input" id="meteoStart" type="number" min="0" step="1" value="${escapeHtml(c.meteo.start)}">`)}${field('结束节点', `<input class="input" id="meteoEnd" type="number" min="${Number(c.meteo.start) + 1}" step="1" value="${escapeHtml(c.meteo.end)}">`)}${field('时间步长 dTime', inputUnit('meteoDTime', c.meteo.dTime, 's', 'type="number" min="1" step="1"'))}<div class="notice">气象文件中的年积日按“场景输入 → 地理与时间”的年份与时区解释；节点索引以文件首行为 0。</div></div>
       <div class="property-group"><h3>站点参数</h3>${field('观测高度 z', inputUnit('meteoHeight', c.meteo.z, 'm', 'type="number" min="0" step="0.1"'))}<div class="notice">纬度和经度在“场景输入 → 地理与时间”中设置。</div></div>
       <div class="property-group"><h3>初始状态</h3>${field('初始土壤温度 Tsold', inputUnit('meteoSoilTemperature', c.meteo.Tsold, 'K', 'type="number" min="150" max="400" step="0.1"'))}${field('饱和含水量 SatWater', inputUnit('meteoSatWater', c.meteo.SatWater, '0–1', 'type="number" min="0" max="1" step="0.01"'))}<div class="notice">FacetEB 与 VoxelEB 都以此值（K）作为土壤初温；工程 JSON 中未写 Tsold 时，FacetEB 取首个气象节点气温、VoxelEB 取 300 K。饱和含水量以“材质属性 → 物化属性”的土壤参数为准。</div></div>
-      <div class="property-group"><h3>驱动文件</h3><div class="path-input"><span title="${escapeHtml(c.meteo.path)}">${escapeHtml(c.meteo.path)}</span></div><label class="button ghost" for="meteoFile" style="width:100%;justify-content:center;margin-top:9px"><svg><use href="#i-import"/></svg>导入本地 meteo 文件<input id="meteoFile" type="file" accept=".txt,.meteo,.dat,.csv,text/plain" hidden></label><div class="notice">文件将复制到当前工程的 meteorology 目录，并写入 project.json。</div></div>${builtinNotice()}`
+      <div class="property-group"><h3>驱动文件</h3><div class="path-input"><span title="${escapeHtml(c.meteo.path)}">${escapeHtml(c.meteo.path === BUILTIN_METEO_PATH ? t('内置气象数据') : c.meteo.path)}</span></div><label class="button ghost" for="meteoFile" style="width:100%;justify-content:center;margin-top:9px"><svg><use href="#i-import"/></svg>导入本地 meteo 文件<input id="meteoFile" type="file" accept=".txt,.meteo,.dat,.csv,text/plain" hidden></label><div class="notice">文件将复制到当前工程的 meteorology 目录，并写入 project.json。</div></div>${builtinNotice()}`
   } else if (state.panel === 'fluid') {
     // 分支 fluid：D3Q19 LBM 流体力学参数，当前仅 VoxelEB 模式可用，缺省值写入 c.fluid。
     const fluid = c.fluid || (c.fluid = { enabled: false, voxelSize: Number(c.scene.voxel) || 1, timeStep: 5, pressureIterations: 20, windDirection: 0, buoyancy: 0.033, dragCoefficient: 0.3, thermalCoupling: 1, diffusivity: 0.1, smokeEmission: 0.02, maxVelocity: 30, outputWind: false, outputAirTemperature: false, outputHeight: 2 })
@@ -3537,17 +3485,22 @@ function confirmDiscardChanges(action = '继续') {
   return window.confirm(`当前工程有未保存的修改，${action}将放弃这些修改。是否继续？`)
 }
 
-function loadXml(result, confirm = true) {
+function canOpenProject() {
   if (state.running || state.runPending || state.resetPending || streamWorkspace?.status().running) {
     toast('无法打开工程', '模拟运行中，不能更换工程', 'error')
-    return
+    return false
   }
+  return true
+}
+
+function loadXml(result, confirm = true) {
+  if (!canOpenProject()) return
   // Opening/reloading a project replaces the whole editor state.  Ask before
   // silently discarding unsaved changes (the dirty flag was previously only
   // used by the window title).
   if (result?.streamProject) {
-    Promise.resolve(streamWorkspace.openProject(result.streamProject))
-      .then(() => { viewKind = '2d'; sceneOperation = streamWorkspace.operation(); applyLayout() })
+    Promise.resolve(streamWorkspace.openProject(result.streamProject, { confirm }))
+      .then(opened => { if (opened) { viewKind = '2d'; sceneOperation = streamWorkspace.operation(); applyLayout() } })
       .catch((error) => toast('无法打开影像模拟工程', error?.message || String(error), 'error'))
     return
   }
@@ -3560,12 +3513,7 @@ function loadXml(result, confirm = true) {
     const project = normalizeProject(result.project || parseProjectJson(result.content))
     const config = ensureMaterialPresets(project.configuration)
     if (project?.configuration?.scene?.demInfo) config.scene.demInfo = project.configuration.scene.demInfo
-    const storedItems = project?.configuration?.objects?.items || []
-    // 步骤 2：按文件名或名称（否则按序号）匹配文件中保存的对象，恢复其 distribution / instanceCount。
-    config.objects.items = config.objects.items.map((item, index) => {
-      const stored = storedItems.find((entry) => (entry.fileName && entry.fileName === item.fileName) || entry.name === item.name) || storedItems[index]
-      return stored ? { ...stored, ...item, distribution: stored.distribution, instanceCount: stored.instanceCount } : item
-    })
+    // 工程规范化已经保留每个对象的实例分布；多个对象可独立使用同一个 OBJ。
     if (project) project.configuration = config
     // 步骤 3：清纹理缓存，一次性替换 state 中与工程相关的字段（工程代数 +1），并切换到工程记录的模式。
     invalidateTextureCaches()
@@ -3582,9 +3530,10 @@ function loadXml(result, confirm = true) {
 
 // 作用：弹出“打开工程”选择框（按当前模式过滤），选中后调用 loadXml。
 async function chooseXml() {
+  if (!canOpenProject() || !confirmDiscardChanges('打开其他工程')) return
   try {
     const result = await api.chooseXml(state.mode)
-    if (result) loadXml(result)
+    if (result) loadXml(result, false)
   } catch (error) {
     toast('无法打开工程', error.message, 'error')
     addLog(`无法打开工程：${error.message}`, 'error')
@@ -3631,7 +3580,7 @@ function renderExampleSummary() {
 
 // 作用：向后端获取示例列表，按“技术演示/内置精选 · 类别”分组填入下拉框并打开对话框；运行中禁止。
 async function showExampleDialog() {
-  if (state.running) { toast('无法打开示例', '模拟运行中，不能更换工程', 'error'); return }
+  if (!canOpenProject()) return
   try {
     const { examples, directory } = await api.listExamples()
     if (!examples.length) throw new Error('没有可用的示例工程')
@@ -3644,23 +3593,24 @@ async function showExampleDialog() {
     }
     $('#exampleSelect').innerHTML = [...groups].map(([label, items]) =>
       `<optgroup label="${escapeHtml(label)}">${items.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(t(item.label))}</option>`).join('')}</optgroup>`).join('')
-    $('#exampleDirectory').value = appStorage.getItem('histreamExampleDirectory') || directory
+    $('#exampleDirectory').value = appStorage.getItem('streamStudioExampleDirectory') || directory
     renderExampleSummary()
     $('#exampleDialog').hidden = false
   } catch (error) { toast('无法读取示例', error.message, 'error') }
 }
 
 // 作用：把所选示例复制到用户指定目录（同名副本会被覆盖）并作为工程打开；
-// 目录记入 appStorage（histreamExampleDirectory），去除用户粘贴时可能带的外层引号。
+// 目录记入 appStorage（streamStudioExampleDirectory），去除用户粘贴时可能带的外层引号。
 async function openExampleFromDialog(event) {
   event.preventDefault()
+  if (!canOpenProject() || !confirmDiscardChanges('打开示例') || !streamWorkspace.confirmDiscard()) return
   const submit = $('#submitExampleBtn')
   try {
     submit.disabled = true
     const directory = $('#exampleDirectory').value.trim().replace(/^"(.*)"$/, '$1')
     const result = await api.openExample($('#exampleSelect').value, directory)
-    appStorage.setItem('histreamExampleDirectory', directory)
-    loadXml(result)
+    appStorage.setItem('streamStudioExampleDirectory', directory)
+    loadXml(result, false)
     hideExampleDialog()
     addLog(result.overwritten ? `示例已覆盖同名副本并打开：${result.path}` : `示例已复制并打开：${result.path}`, 'success')
   } catch (error) {
@@ -8888,12 +8838,12 @@ const sharedSnapshots = {}        // 两侧各自“上次同步后”的共用�
 
 const sceneKind = () => viewKind
 const sceneKindName = (kind) => (kind === '2d' ? '二维影像' : '三维场景')
-const readSharedOf = (kind) => (kind === '3d' ? readHistreamShared(state.config) : streamWorkspace.readShared())
+const readSharedOf = (kind) => (kind === '3d' ? readSceneShared(state.config) : streamWorkspace.readShared())
 
 function applySharedTo(kind, patch) {
   if (kind === '2d') return streamWorkspace.applyShared(patch)
   if (!state.config) return []
-  const applied = applyHistreamShared(state.config, patch)
+  const applied = applySceneShared(state.config, patch)
   if (applied.length) { syncProjectText(); refreshFromState(false); renderInspector() }
   return applied
 }
@@ -8999,7 +8949,7 @@ function setEnergyMode(enabled) {
 
 function showProjectDialog() {
   $('#newProjectMode').value = state.mode
-  $('#projectDirectory').value = appStorage.getItem('histreamProjectDirectory') || ''
+  $('#projectDirectory').value = appStorage.getItem('streamStudioProjectDirectory') || ''
   $('#projectDialog').hidden = false
   setTimeout(() => ($('#projectDirectory').value ? $('#newProjectName') : $('#projectDirectory')).focus(), 0)
 }
@@ -9039,15 +8989,15 @@ function hideReferenceDialog() {
   $('#referenceDialog').hidden = true
 }
 
-function hideHistreamProxyDialog() {
-  $('#histreamProxyDialog').hidden = true
+function hideSceneProxyDialog() {
+  $('#sceneProxyDialog').hidden = true
 }
 
-// 以下为 histream-proxy（代理/替代模型）对话框：用训练时捕获的登记帧生成数值影像，
+// 以下为 scene-proxy（代理/替代模型）对话框：用训练时捕获的登记帧生成数值影像，
 //   不调用 stream-engine.exe（原生引擎）。
 // 作用：读取下拉框选中的捕获帧；选项 value 是 JSON [episode_id, frame_index]。
-function selectedHistreamProxyFrame() {
-  const value = $('#histreamProxyFrameSelect').value
+function selectedSceneProxyFrame() {
+  const value = $('#sceneProxyFrameSelect').value
   if (!value) throw new Error('请选择训练捕获帧')
   const [episodeId, frameIndex] = JSON.parse(value)
   if (!episodeId || !Number.isInteger(frameIndex)) throw new Error('捕获帧选项无效')
@@ -9055,47 +9005,47 @@ function selectedHistreamProxyFrame() {
 }
 
 // 作用：显示当前所选波段的预览图与标题（波段名 · 单位 · 宽 × 高；shape 为 [高, 宽]）。
-function showHistreamProxyBand() {
-  const result = histreamProxyState.result
+function showSceneProxyBand() {
+  const result = sceneProxyState.result
   if (!result) return
-  const band = $('#histreamProxyBandSelect').value
+  const band = $('#sceneProxyBandSelect').value
   const preview = result.previews?.[band]
   if (!preview) return
   const index = result.band_names.indexOf(band)
   const units = result.band_units[index] || ''
-  const image = $('#histreamProxyPreview')
+  const image = $('#sceneProxyPreview')
   image.src = preview
   image.alt = `${band} ${units} preview for ${result.episode_id} frame ${result.frame_index}`
   image.hidden = false
-  $('#histreamProxyPreviewTitle').textContent = `${band} · ${units} · ${result.shape[1]} × ${result.shape[0]}`
+  $('#sceneProxyPreviewTitle').textContent = `${band} · ${units} · ${result.shape[1]} × ${result.shape[0]}`
 }
 
-// 作用：打开代理对话框并向服务端查询部署清单（api.histreamProxyInfo）。
+// 作用：打开代理对话框并向服务端查询部署清单（api.sceneProxyInfo）。
 //   未就绪（info.ready 为假）时只显示原因，不启用运行按钮；就绪时用登记帧填充下拉框。
-async function openHistreamProxyDialog() {
-  const dialog = $('#histreamProxyDialog')
+async function openSceneProxyDialog() {
+  const dialog = $('#sceneProxyDialog')
   dialog.hidden = false
-  $('#closeHistreamProxyBtn').focus()
-  $('#histreamProxyScope').textContent = '正在检查 histream-proxy 部署清单…'
-  $('#histreamProxyStatus').textContent = '正在读取固定场景和模型状态。'
-  $('#histreamProxyFrameSelect').disabled = true
-  $('#runHistreamProxyBtn').disabled = true
-  $('#downloadHistreamProxyBtn').hidden = true
-  $('#histreamProxyPreview').hidden = true
-  $('#histreamProxyPreview').removeAttribute('src')
-  $('#histreamProxyRuntime').textContent = ''
-  histreamProxyState.info = null
-  histreamProxyState.result = null
+  $('#closeSceneProxyBtn').focus()
+  $('#sceneProxyScope').textContent = '正在检查固定场景代理部署清单…'
+  $('#sceneProxyStatus').textContent = '正在读取固定场景和模型状态。'
+  $('#sceneProxyFrameSelect').disabled = true
+  $('#runSceneProxyBtn').disabled = true
+  $('#downloadSceneProxyBtn').hidden = true
+  $('#sceneProxyPreview').hidden = true
+  $('#sceneProxyPreview').removeAttribute('src')
+  $('#sceneProxyRuntime').textContent = ''
+  sceneProxyState.info = null
+  sceneProxyState.result = null
   try {
-    const info = await api.histreamProxyInfo()
-    histreamProxyState.info = info
+    const info = await api.sceneProxyInfo()
+    sceneProxyState.info = info
     if (!info.ready) {
-      $('#histreamProxyScope').textContent = `代理尚未就绪：${info.reason || '部署清单或运行文件缺失。'}`
-      $('#histreamProxyStatus').textContent = '未启动任何模拟引擎。请先完成训练导出和代理部署。'
+      $('#sceneProxyScope').textContent = `代理尚未就绪：${info.reason || '部署清单或运行文件缺失。'}`
+      $('#sceneProxyStatus').textContent = '未启动任何模拟引擎。请先完成训练导出和代理部署。'
       return
     }
     const frames = Array.isArray(info.supportedFrames) ? info.supportedFrames : []
-    const select = $('#histreamProxyFrameSelect')
+    const select = $('#sceneProxyFrameSelect')
     select.replaceChildren()
     for (const frame of frames) {
       const option = document.createElement('option')
@@ -9104,49 +9054,49 @@ async function openHistreamProxyDialog() {
       select.append(option)
     }
     select.disabled = frames.length === 0
-    $('#runHistreamProxyBtn').disabled = frames.length === 0
-    $('#histreamProxyScope').textContent = `${info.captureScope}。模型输入为训练时生成的完整三维体及观测几何；当前普通 project.json 不参与推理。共 ${frames.length} 个已登记帧，输出 ${info.shape?.join(' × ')}，波段：${info.bandNames?.join(' / ')}。`
-    $('#histreamProxyStatus').textContent = frames.length ? '就绪。选择登记帧后生成数值影像。' : '部署清单没有可用帧。'
-    $('#histreamProxyRuntime').textContent = `backend=${info.backend} · Python=${info.pythonExecutable} · runner=${info.runnerPath} · nativeEngineInvoked=${info.nativeEngineInvoked}`
+    $('#runSceneProxyBtn').disabled = frames.length === 0
+    $('#sceneProxyScope').textContent = `${info.captureScope}。模型输入为训练时生成的完整三维体及观测几何；当前普通 project.json 不参与推理。共 ${frames.length} 个已登记帧，输出 ${info.shape?.join(' × ')}，波段：${info.bandNames?.join(' / ')}。`
+    $('#sceneProxyStatus').textContent = frames.length ? '就绪。选择登记帧后生成数值影像。' : '部署清单没有可用帧。'
+    $('#sceneProxyRuntime').textContent = `backend=${info.backend} · Python=${info.pythonExecutable} · runner=${info.runnerPath} · nativeEngineInvoked=${info.nativeEngineInvoked}`
   } catch (error) {
-    $('#histreamProxyScope').textContent = `无法读取代理部署：${error.message}`
-    $('#histreamProxyStatus').textContent = '代理检查失败；标准引擎状态未改变。'
+    $('#sceneProxyScope').textContent = `无法读取代理部署：${error.message}`
+    $('#sceneProxyStatus').textContent = '代理检查失败；标准引擎状态未改变。'
   }
 }
 
 // 作用：对选中的登记帧运行代理预测，并校验返回的状态：status 必须为 'ok'、
-//   backend 为 'histream-proxy'、native_engine_invoked 为 false，否则按失败处理。
+//   backend 为 'scene-proxy'、native_engine_invoked 为 false，否则按失败处理。
 //   成功后显示波段预览与下载链接（npz）；无论成败都在 finally 中恢复按钮状态。
-async function runHistreamProxyFrame() {
-  const button = $('#runHistreamProxyBtn')
-  const select = $('#histreamProxyFrameSelect')
+async function runSceneProxyFrame() {
+  const button = $('#runSceneProxyBtn')
+  const select = $('#sceneProxyFrameSelect')
   button.disabled = true
-  $('#histreamProxyStatus').textContent = '正在遍历完整三维体并合成波段…'
-  $('#downloadHistreamProxyBtn').hidden = true
+  $('#sceneProxyStatus').textContent = '正在遍历完整三维体并合成波段…'
+  $('#downloadSceneProxyBtn').hidden = true
   try {
-    const frame = selectedHistreamProxyFrame()
-    const result = await api.runHistreamProxy({
-      captureId: histreamProxyState.info?.captureId,
+    const frame = selectedSceneProxyFrame()
+    const result = await api.runSceneProxy({
+      captureId: sceneProxyState.info?.captureId,
       episodeId: frame.episodeId,
       frameIndex: frame.frameIndex
     })
-    if (result.status !== 'ok' || result.backend !== 'histream-proxy' || result.native_engine_invoked !== false) {
+    if (result.status !== 'ok' || result.backend !== 'scene-proxy' || result.native_engine_invoked !== false) {
       throw new Error('代理返回的状态或后端标识无效')
     }
-    histreamProxyState.result = result
-    showHistreamProxyBand()
-    const download = $('#downloadHistreamProxyBtn')
+    sceneProxyState.result = result
+    showSceneProxyBand()
+    const download = $('#downloadSceneProxyBtn')
     download.href = result.downloadUrl
     download.download = `${result.download_id}.npz`
     download.hidden = false
-    $('#histreamProxyStatus').textContent = `完成：${result.episode_id} 帧 ${result.frame_index} · ${result.shape.join(' × ')} · 命中 ${result.hit_pixels.toLocaleString()} 像素 · 未调用 stream-engine.exe。`
-    $('#histreamProxyRuntime').textContent = `split=${result.split} · route=${result.route_id} · thermal=${result.thermal_state} · solar=${result.solar_source || 'engine SPA'} · nativeEngineInvoked=${result.native_engine_invoked}`
+    $('#sceneProxyStatus').textContent = `完成：${result.episode_id} 帧 ${result.frame_index} · ${result.shape.join(' × ')} · 命中 ${result.hit_pixels.toLocaleString()} 像素 · 未调用 stream-engine.exe。`
+    $('#sceneProxyRuntime').textContent = `split=${result.split} · route=${result.route_id} · thermal=${result.thermal_state} · solar=${result.solar_source || 'engine SPA'} · nativeEngineInvoked=${result.native_engine_invoked}`
   } catch (error) {
-    $('#histreamProxyStatus').textContent = `预测失败：${error.message}`
-    $('#histreamProxyPreview').hidden = true
-    toast('histream-proxy 失败', error.message, 'error')
+    $('#sceneProxyStatus').textContent = `预测失败：${error.message}`
+    $('#sceneProxyPreview').hidden = true
+    toast('固定场景代理失败', error.message, 'error')
   } finally {
-    button.disabled = !histreamProxyState.info?.ready || !select.value
+    button.disabled = !sceneProxyState.info?.ready || !select.value
   }
 }
 
@@ -9190,7 +9140,7 @@ async function saveProjectAs(event) {
     if (!isCurrent()) return
     const result = await api.saveProjectAs({ ...values, sourcePath, project })
     if (!isCurrent() || state.editRevision !== revision) { addLog(`提交时的工程已另存为：${result.projectDir}；当前工程或后续修改保持不变`, 'warning'); reportUsdSave(result.usd); return }
-    appStorage.setItem('histreamProjectDirectory', values.directory)
+    appStorage.setItem('streamStudioProjectDirectory', values.directory)
     hideSaveAsDialog()
     loadXml(result)
     addLog(`工程已另存为：${result.projectDir}`, 'success')
@@ -9211,7 +9161,7 @@ async function createProject(event) {
   try {
     submit.disabled = true
     const result = await api.createProject(values)
-    appStorage.setItem('histreamProjectDirectory', values.directory)
+    appStorage.setItem('streamStudioProjectDirectory', values.directory)
     loadXml(result, false)
     hideProjectDialog()
     addLog(`已创建工程：${result.projectDir}`, 'success')
@@ -9383,7 +9333,7 @@ $('#saveAsForm').addEventListener('submit', saveProjectAs)
 $('#referenceBtn').addEventListener('click', showReferenceDialog)
 $('#closeReferenceBtn').addEventListener('click', hideReferenceDialog)
 $('#referenceDialog').addEventListener('click', (event) => { if (event.target === $('#referenceDialog')) hideReferenceDialog() })
-$('#openHistreamProxyBtn').addEventListener('click', openHistreamProxyDialog)
+$('#openSceneProxyBtn').addEventListener('click', openSceneProxyDialog)
 // 菜单栏：带 data-scene-command 的菜单项在 STREAM 工作区打开时转交给工作区处理
 //   （route 返回 true 即已接管）。streamWorkspace 先声明为 null、稍后创建；菜单栏必须先于工作区
 //   注册键盘捕获处理器（见 menubar.js 步骤 5，保证 Esc 先关菜单），所以不能调换创建顺序，
@@ -9515,7 +9465,7 @@ async function showHelp(topic) {
         <div><dt>LST</dt><dd>${escapeHtml(t('用热红外观测估计像元等效地表温度。'))}</dd></div>
         <div><dt>LSCT</dt><dd>${escapeHtml(t('用热红外观测和背景场估计土壤与叶片的光照、阴影组分温度。'))}</dd></div>
       </dl>
-      <p>${escapeHtml(t('独立温度反演由原生 STREAM 引擎读取像元运行工程中的 inversion 配置执行。'))}</p>`
+      <p>${escapeHtml(t('独立温度反演由 stream-engine 读取像元运行工程中的 inversion 配置执行。'))}</p>`
   } else if (topic === 'shortcuts') {
     $('#helpDialogTitle').textContent = t('快捷键')
     body.innerHTML = SHORTCUTS.map(([group, rows]) => `<section><h3>${escapeHtml(t(group))}</h3><dl>${rows.map(([key, action]) => `<div><dt><kbd>${escapeHtml(key)}</kbd></dt><dd>${escapeHtml(t(action))}</dd></div>`).join('')}</dl></section>`).join('')
@@ -9541,12 +9491,12 @@ for (const item of document.querySelectorAll('[data-help]')) item.addEventListen
 $('#closeHelpBtn').addEventListener('click', hideHelp)
 $('#helpDialog').addEventListener('click', (event) => { if (event.target === $('#helpDialog')) hideHelp() })
 window.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('#helpDialog').hidden) hideHelp() })
-// 分组 4：各类对话框的关闭（按钮/点击遮罩）与表单提交：histream-proxy、参考图例、
+// 分组 4：各类对话框的关闭（按钮/点击遮罩）与表单提交：scene-proxy、参考图例、
 //   几何生成、材质导入、对象属性、场景对象、预设（光谱/热/物理）。
-$('#closeHistreamProxyBtn').addEventListener('click', hideHistreamProxyDialog)
-$('#histreamProxyDialog').addEventListener('click', (event) => { if (event.target === $('#histreamProxyDialog')) hideHistreamProxyDialog() })
-$('#runHistreamProxyBtn').addEventListener('click', runHistreamProxyFrame)
-$('#histreamProxyBandSelect').addEventListener('change', showHistreamProxyBand)
+$('#closeSceneProxyBtn').addEventListener('click', hideSceneProxyDialog)
+$('#sceneProxyDialog').addEventListener('click', (event) => { if (event.target === $('#sceneProxyDialog')) hideSceneProxyDialog() })
+$('#runSceneProxyBtn').addEventListener('click', runSceneProxyFrame)
+$('#sceneProxyBandSelect').addEventListener('change', showSceneProxyBand)
 $$('.reference-shot').forEach((button) => button.addEventListener('click', () => showReferenceImage(button)))
 $('#closeReferenceImageBtn').addEventListener('click', hideReferenceImage)
 $('#referenceImageDialog').addEventListener('click', (event) => { if (event.target === $('#referenceImageDialog')) hideReferenceImage() })
@@ -9672,7 +9622,7 @@ $('#xmlEditor').addEventListener('input', () => { state.xmlText = $('#xmlEditor'
 $('#applyXmlBtn').addEventListener('click', async () => { try { const project = parseProjectJson(state.xmlText); const mode = project.mode; state.project = project; state.config = ensureMaterialPresets(project.configuration); state.xmlManualEdit = false; selectMode(mode); if (await saveXml()) { refreshFromState(); restoreActualScene(); renderInspector(); $('#xmlDrawer').hidden = true } } catch (error) { toast('JSON 格式错误', error.message, 'error') } })
 // 全局快捷键：Ctrl/Cmd+S 保存，Ctrl/Cmd+Shift+S 另存为，F5 运行，F7 打开 STREAM 工作区；
 //   Esc 按固定优先级只关闭最上层的一个对话框/抽屉
-//   （histream-proxy → 参考图 → 参考 → 结果 → 对象属性 → 场景对象 → 材质 → 几何 → 预设 → 新建工程 → XML 抽屉）。
+//   （scene-proxy → 参考图 → 参考 → 结果 → 对象属性 → 场景对象 → 材质 → 几何 → 预设 → 新建工程 → XML 抽屉）。
 window.addEventListener('keydown', (event) => {
   const save = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's'
   const modal = document.querySelector('dialog[open]')
@@ -9693,7 +9643,7 @@ window.addEventListener('keydown', (event) => {
     event.preventDefault()
     chooseModelFamily(viewKind === '2d' ? familyOf(state.mode) : 'pixel')
   }
-  if (event.key === 'Escape') { if (!$('#histreamProxyDialog').hidden) hideHistreamProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#xmlDrawer').hidden) $('#xmlDrawer').hidden = true }
+  if (event.key === 'Escape') { if (!$('#sceneProxyDialog').hidden) hideSceneProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#xmlDrawer').hidden) $('#xmlDrawer').hidden = true }
 })
 // 运行中每 250 ms 刷新一次进度/耗时显示。
 setInterval(() => { if (state.running) renderRunProgress() }, 250)
@@ -9730,11 +9680,11 @@ function isEngineAllowlistError(error) {
 
 // 作用：应用启动初始化（模块末尾调用一次）。
 // 步骤：1 用默认配置生成预览场景；2 订阅模拟事件；3 读取服务端默认值（引擎路径、
-//   运行超时秒数、histream-proxy 是否配置）并写日志，桥接不可用时报错返回；
+//   运行超时秒数、scene-proxy 是否配置）并写日志，桥接不可用时报错返回；
 //   4 若有上次工程（defaults.projectFile）则自动重新打开，失败只写日志。
 async function init() {
   state.config = defaultConfig(); generateWorld(state.config); refreshFromState(false); fitCamera(); renderInspector(); resize()
-  sharedSnapshots['3d'] = readHistreamShared(state.config)
+  sharedSnapshots['3d'] = readSceneShared(state.config)
   api.onSimulationEvent(handleSimulationEvent)
   let defaults
   try {
@@ -9742,12 +9692,13 @@ async function init() {
     state.executable = defaults.executable; state.executableExists = defaults.executableExists
     state.defaultExecutable = defaults.executable; state.defaultExecutableExists = defaults.executableExists
     state.serverRunTimeoutSeconds = Number(defaults.runTimeoutSeconds) || 0
-    $('#openHistreamProxyBtn').hidden = !defaults.histreamProxyConfigured
+    $('#openSceneProxyBtn').hidden = !defaults.sceneProxyConfigured
     setRunning(false)
-    addLog(`GPU Radiosity：${defaults.radiosityExecutable}`, defaults.radiosityExecutableExists ? 'success' : 'error')
-    addLog(`默认 SE：${defaults.executable}`, 'success'); addLog(`Three.js ${defaults.versions.three} · Node ${defaults.versions.node}`)
+    addLog(`stream-engine：${defaults.executable}`, defaults.executableExists ? 'success' : 'error')
+    addLog(`Three.js ${defaults.versions.three} · Node ${defaults.versions.node}`)
     loadComputeDevices()
   } catch (error) { state.executableExists = false; setEngineState('桌面桥接不可用', error.message, ''); addLog(error.message, 'error'); return }
+  document.documentElement.dataset.streamStudioReady = 'true'
   if (!defaults.projectFile) return
   try { loadXml(await api.openProject(defaults.projectFile)) }
   catch (error) { addLog(`无法重新打开上次的工程：${error.message}`, 'error') }

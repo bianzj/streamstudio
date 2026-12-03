@@ -1,4 +1,4 @@
-"""Place HiStream's local OBJ voxelization in a finite world grid."""
+"""Place stream-engine local OBJ voxelization in a finite world grid."""
 from __future__ import annotations
 
 from itertools import product

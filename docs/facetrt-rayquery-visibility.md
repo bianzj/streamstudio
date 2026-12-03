@@ -6,11 +6,11 @@
 
 | 环境变量 | 取值 | 说明 |
 |---|---|---|
-| `HISTREAM_FACET_VISIBILITY` | `auto`（缺省）、`raster`、`rayquery` | 覆盖工程字段 `control.facetVisibility`（同样的取值，缺省 `auto`）。`auto`：设备支持光线查询则用，否则静默用光栅；`rayquery`：同上但不支持时打印警告；`raster`：原光栅路径；其他值报错。测试用 `HISTREAM_FACET_FORCE_NO_RAYQUERY=1` 模拟不支持光线查询的设备 |
-| `HISTREAM_FACET_VALIDATE_VISIBILITY` | `1` | 同一次运行里两个后端各建一次图并打印差异（见下），主后端的结果继续使用；也比较太阳可见比例 |
-| `HISTREAM_FACET_DUMP_GRAPH` | 文件路径 | 开发诊断：把可见性图（分母、天空、地面计数与 CSR 边）写成二进制，GPU 与 CPU 后端均支持，格式见 `facetrt_vulkan.h` 的 `dumpGraph` |
-| `HISTREAM_FACET_GRAPH_BUILD` | `gpu`（缺省）、`cpu` | 哈希表 → CSR 在 GPU 上构造（`graph_build.comp`）或在 CPU 上构造（原路径）；其他值报错。GPU 路径失败（缺少着色器、超出 `maxStorageBufferRange`/显存、行度数过大等）时打印原因并回退 CPU |
-| `HISTREAM_FACET_VALIDATE_GRAPH` | `1` | 同一次运行里 GPU 与 CPU 各构造一份 CSR，逐位比较（行偏移、全部边、每行边计数和），打印 `IDENTICAL` / `MISMATCH`；不一致时使用 CPU 的结果 |
+| `STREAM_ENGINE_FACET_VISIBILITY` | `auto`（缺省）、`raster`、`rayquery` | 覆盖工程字段 `control.facetVisibility`（同样的取值，缺省 `auto`）。`auto`：设备支持光线查询则用，否则静默用光栅；`rayquery`：同上但不支持时打印警告；`raster`：原光栅路径；其他值报错。测试用 `STREAM_ENGINE_FACET_FORCE_NO_RAYQUERY=1` 模拟不支持光线查询的设备 |
+| `STREAM_ENGINE_FACET_VALIDATE_VISIBILITY` | `1` | 同一次运行里两个后端各建一次图并打印差异（见下），主后端的结果继续使用；也比较太阳可见比例 |
+| `STREAM_ENGINE_FACET_DUMP_GRAPH` | 文件路径 | 开发诊断：把可见性图（分母、天空、地面计数与 CSR 边）写成二进制，GPU 与 CPU 后端均支持，格式见 `facetrt_vulkan.h` 的 `dumpGraph` |
+| `STREAM_ENGINE_FACET_GRAPH_BUILD` | `gpu`（缺省）、`cpu` | 哈希表 → CSR 在 GPU 上构造（`graph_build.comp`）或在 CPU 上构造（原路径）；其他值报错。GPU 路径失败（缺少着色器、超出 `maxStorageBufferRange`/显存、行度数过大等）时打印原因并回退 CPU |
+| `STREAM_ENGINE_FACET_VALIDATE_GRAPH` | `1` | 同一次运行里 GPU 与 CPU 各构造一份 CSR，逐位比较（行偏移、全部边、每行边计数和），打印 `IDENTICAL` / `MISMATCH`；不一致时使用 CPU 的结果 |
 
 实际使用的后端写入日志（`facetrt: visibility backend ray-query (...)`）、`facetrt.json` 与 `faceteb_run.json` 的 `execution.visibility`（`raster` / `ray-query` / `cpu-raster`）。
 
@@ -34,9 +34,9 @@
 
 ## 验证
 
-引擎：本次构建；场景：回归示例工程（`tools\regression`）的 `frt_crop`（玉米，141 152 面元，无周期）、`frt_crop_periodic`（周期 8）、`frt_urban_mwir`（城市，周期 20，122 716 面元）；`forest`（15.8 M 面元）。显卡 RTX PRO 6000 Blackwell。参考：CPU 光栅 4096²（`HISTREAM_FACET_BACKEND=cpu HISTREAM_FACET_RASTER_SIZE=4096`，作物 128 层、周期 256 层）。
+引擎：本次构建；场景：回归示例工程（`tools\regression`）的 `frt_crop`（玉米，141 152 面元，无周期）、`frt_crop_periodic`（周期 8）、`frt_urban_mwir`（城市，周期 20，122 716 面元）；`forest`（15.8 M 面元）。显卡 RTX PRO 6000 Blackwell。参考：CPU 光栅 4096²（`STREAM_ENGINE_FACET_BACKEND=cpu STREAM_ENGINE_FACET_RASTER_SIZE=4096`，作物 128 层、周期 256 层）。
 
-**图内自检**（`HISTREAM_FACET_VALIDATE_VISIBILITY=1`，光线查询 vs GPU 光栅，同一次运行，1024²）：
+**图内自检**（`STREAM_ENGINE_FACET_VALIDATE_VISIBILITY=1`，光线查询 vs GPU 光栅，同一次运行，1024²）：
 
 | 场景 | Σ\|Δ分母\|/Σ分母 | Σ\|Δ天空\|/Σ分母 | 边 Σ\|Δ\|/Σ | 边数（RQ / 光栅） | 太阳可见比例均值\|Δ\| |
 |---|---|---|---|---|---|
@@ -84,12 +84,12 @@
 
 阶段（每阶段一次调度，网格步进循环，调度间有屏障）：统计非空槽 → 每个槽写出两个有向条目并累计行度数 → 对行偏移做三段式前缀和 → 按行偏移散布 → **行内排序**（每个条目数出同一行里邻居编号更小的条目数作为名次，行内邻居编号唯一故名次唯一）→ 每行边计数和。结果与 CPU 路径（按键排序的对称 CSR，每行邻居升序）**逐位相同**，不依赖线程调度。
 
-- 主机只回读：每侧分母/天空/地面计数（`applyGroundBoundary` 仍在 CPU 上做）、4 个控制字、每行边计数和（CPU 用同样的浮点运算算闭合误差，因此 `closureError` 与原来逐位相同）。CSR 留在设备上；需要主机副本时（无 `shaderFloat64` 的设备做 CPU 入射辐照度、`HISTREAM_FACET_DUMP_GRAPH`）才回读。
+- 主机只回读：每侧分母/天空/地面计数（`applyGroundBoundary` 仍在 CPU 上做）、4 个控制字、每行边计数和（CPU 用同样的浮点运算算闭合误差，因此 `closureError` 与原来逐位相同）。CSR 留在设备上；需要主机副本时（无 `shaderFloat64` 的设备做 CPU 入射辐照度、`STREAM_ENGINE_FACET_DUMP_GRAPH`）才回读。
 - 行内 O(d²) 排序的代价由度数平方和控制：超过 2×10¹¹ 则回退 CPU（作物、城市、森林均远低于此）。
 - 额外显存只在构图期间占用（每个有向边约 28 B），其中 CSR 边表本身（8 B）保留给求解。
 - 回退：缺少 `graph_build.comp.spv`、扫描块数 > 65535（> 6.7 千万侧）、单缓冲超出 `maxStorageBufferRange`、分配失败等，都会打印 `GPU graph build unavailable (...)` 并走 CPU 路径（哈希表保持原样）。
 
-**验证**（`HISTREAM_FACET_VALIDATE_GRAPH=1`，同一次运行 GPU CSR 与 CPU CSR 逐位比较）：`frt_crop`、`frt_crop_periodic`、`frt_urban_mwir` 在光栅与光线查询两个后端下全部 `IDENTICAL`；森林（31.7 M 侧、10.3 M 有向边）光栅后端 `IDENTICAL`。最终结果：以上各场景的光栅、光线查询两个后端，`facetrt.json` 的 `sunlit`、`radiosity`、`bandRadiosity`、`bandStates`、`lightEnhancement` 与 `graph` 与改动前的引擎逐位相同（森林同样；FacetEB `feb_crop` 的 `sunlit`、辐射度、温度、净辐射、潜热逐位相同）。`HISTREAM_FACET_GRAPH_BUILD=cpu` 与缺少着色器时的回退结果同样逐位相同。
+**验证**（`STREAM_ENGINE_FACET_VALIDATE_GRAPH=1`，同一次运行 GPU CSR 与 CPU CSR 逐位比较）：`frt_crop`、`frt_crop_periodic`、`frt_urban_mwir` 在光栅与光线查询两个后端下全部 `IDENTICAL`；森林（31.7 M 侧、10.3 M 有向边）光栅后端 `IDENTICAL`。最终结果：以上各场景的光栅、光线查询两个后端，`facetrt.json` 的 `sunlit`、`radiosity`、`bandRadiosity`、`bandStates`、`lightEnhancement` 与 `graph` 与改动前的引擎逐位相同（森林同样；FacetEB `feb_crop` 的 `sunlit`、辐射度、温度、净辐射、潜热逐位相同）。`STREAM_ENGINE_FACET_GRAPH_BUILD=cpu` 与缺少着色器时的回退结果同样逐位相同。
 
 **耗时**（图总耗时 = `facetrt.json` 的 `timing.visibilityMs`，1024²，40 方向）：
 
@@ -143,12 +143,12 @@
 
 1. **后端缺省**：已于 2026-11-26 改为 `auto`（见上节）。等价性已验证（见上文），省去 A-buffer（作物 1–2 GiB）与溢出重建，图构建在 GPU 图构建加持下比光栅快 2–10×；不支持光线查询的设备自动回退光栅。
 2. **分辨率**：建议按面元数自适应，使每个面元平均有足够多的像素：`size = clamp(nextPow2(sqrt(64 × 面元数)), 1024, 4096)`（作物 141 k 面元 → 4096；城市 → 4096；面元少的场景保持 1024）。作物 4096² 比 1024² 整次运行只多约 0.8 s（FacetRT 1.4 → 2.2 s，FacetEB 6.1 → 7.1 s），逐面元误差降到 1/4 左右、FacetEB 面元温度平均误差 0.23 K → 约 0.05 K（外推）。城市无收益但也不贵。对 1580 万面元的森林，4096² 的整次运行增加约 25%（104 s → 130 s）、边表 117 M，且仍有 28.6% 无样本侧，收益有限且偏差方向（偏高）不变。
-3. **森林/稠密亚像素场景**：优先考虑按面元采样的半球射线（余弦加权，光线查询可直接做），它对每个面元都有样本，不依赖栅格分辨率；在此之前日志里的 `no visibility sample` 行（无样本接收侧数及比例）可作为风险提示：超过约 5% 时建议提高 `HISTREAM_FACET_RASTER_SIZE`（对作物 1024² 为 2.6%，城市 0.05%，森林 82%）。
-4. 暂不建议把 4096² 设为全局缺省：森林上边数与求解时间显著增加，且 `HISTREAM_FACET_RASTER_SIZE` 对现有 `kRasterSize` 的自适应（大场景 2048²/16 层）仍按光栅路径的显存预算设计，改缺省需要同时调整。
+3. **森林/稠密亚像素场景**：优先考虑按面元采样的半球射线（余弦加权，光线查询可直接做），它对每个面元都有样本，不依赖栅格分辨率；在此之前日志里的 `no visibility sample` 行（无样本接收侧数及比例）可作为风险提示：超过约 5% 时建议提高 `STREAM_ENGINE_FACET_RASTER_SIZE`（对作物 1024² 为 2.6%，城市 0.05%，森林 82%）。
+4. 暂不建议把 4096² 设为全局缺省：森林上边数与求解时间显著增加，且 `STREAM_ENGINE_FACET_RASTER_SIZE` 对现有 `kRasterSize` 的自适应（大场景 2048²/16 层）仍按光栅路径的显存预算设计，改缺省需要同时调整。
 
 ## 缺省后端 auto（2026-11-26）
 
-`control.facetVisibility`（`auto` | `raster` | `rayquery`，缺省 `auto`）在 `facetInputView` 里转成 `<facetVisibility>`，由 `FacetrtVulkan::initialize` 读取；环境变量 `HISTREAM_FACET_VISIBILITY` 覆盖。非法值报 `control.facetVisibility must be auto, raster or rayquery`。（Facet 模式不经过 `fileio_json.cpp`，该文件只服务其他模式。）不支持光线查询的设备（或缺少 `visibility_rayquery.comp.spv`）静默回退光栅，结果与显式 `raster` 逐位相同（用 `HISTREAM_FACET_FORCE_NO_RAYQUERY=1` 验证）。
+`control.facetVisibility`（`auto` | `raster` | `rayquery`，缺省 `auto`）在 `facetInputView` 里转成 `<facetVisibility>`，由 `FacetrtVulkan::initialize` 读取；环境变量 `STREAM_ENGINE_FACET_VISIBILITY` 覆盖。非法值报 `control.facetVisibility must be auto, raster or rayquery`。（Facet 模式不经过 `fileio_json.cpp`，该文件只服务其他模式。）不支持光线查询的设备（或缺少 `visibility_rayquery.comp.spv`）静默回退光栅，结果与显式 `raster` 逐位相同（用 `STREAM_ENGINE_FACET_FORCE_NO_RAYQUERY=1` 验证）。
 
 **auto 对 raster（类别面积加权均值差）：**
 
@@ -192,7 +192,7 @@
 
 ## 建议与限制
 
-- 缺省已改为 `auto`（见下文“缺省后端”）；需要旧行为时设 `control.facetVisibility = "raster"` 或 `HISTREAM_FACET_VISIBILITY=raster`。精度只能靠提高栅格边长提升时，配合 `HISTREAM_FACET_RASTER_SIZE=2048/4096`。
+- 缺省已改为 `auto`（见下文“缺省后端”）；需要旧行为时设 `control.facetVisibility = "raster"` 或 `STREAM_ENGINE_FACET_VISIBILITY=raster`。精度只能靠提高栅格边长提升时，配合 `STREAM_ENGINE_FACET_RASTER_SIZE=2048/4096`。
 - 光线查询路径中曾占时间大头的哈希表整表回读与取边已由 GPU 图构建取代（见上）；剩余的主机侧开销是每侧三个计数数组的回读和 `applyGroundBoundary`。
 - 深度并列容差 1e-6 是相对整个深度范围的；场景外接球半径极大（数十公里）时对应的几何距离可达厘米级，可能与厚度为 1 cm 的地面（y = −0.01）混淆。
 - 每像素 256 个交点的上限同光栅路径；超限时回退光栅，光栅再按其规则扩层。

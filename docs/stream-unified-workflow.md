@@ -87,7 +87,7 @@
 - 旧工程 `rt`/`eb` 原样可读；
 - `scene.assimilation` 读入时忽略，保存时不再写；
 - `temperature.soilMoisture.source`：读入时若为 `era5`，就把地表土壤水分视为留空（行为不变）；保存时不再写；
-- 运行端：`rt`/`eb` 仍是 `stream.exe run`；`invert` 由服务端编排：（先验=能量平衡时先跑 EB）→ 正向算子 → 反演，结果写进同一个运行目录。
+- 运行端：`rt`/`eb` 仍是 `stream-engine.exe run`；`invert` 由服务端编排：（先验=能量平衡时先跑 EB）→ 正向算子 → 反演，结果写进同一个运行目录。
 
 ## 6. 改动范围（采纳后）
 
@@ -102,7 +102,7 @@
 ## 7. 分两步
 
 1. **第一步（纯界面合并，不碰引擎）**：RT/EB 合并为温度三选一中的两项，删“目标与观测”，土壤水分单字段。“由观测反演”先不显示。
-2. **第二步（接反演）**：反演后端可用后再显示第三项，可以是 `stream.exe invert`，也可以是 `python/stream-inv/examples/autograd-demo` 的影像化版本。
+2. **第二步（接反演）**：反演后端可用后再显示第三项，可以是 `stream-engine.exe invert`，也可以是 `python/stream-inv/examples/autograd-demo` 的影像化版本。
 
 ## 8. 待确认
 

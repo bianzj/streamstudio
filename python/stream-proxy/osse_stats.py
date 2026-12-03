@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 import time
 from pathlib import Path
@@ -33,16 +34,25 @@ from hsml.inversion import Problem, laplace, map_estimate, refine_with_engine
 VARIANTS = ("none", "diag_test", "diag_cv", "full_cv")
 
 
-def cv_covariance(model_dir: Path, train_file: str, include_unconverged: bool) -> tuple[np.ndarray, np.ndarray]:
-    cache = model_dir / "cv_residuals.npy"
-    if cache.exists():
-        res = np.load(cache)
-    else:
-        tr = S.load_jsonl(train_file, include_unconverged=include_unconverged)
+def cv_covariance(model_dir: Path, meta: dict, train_files: list[str],
+                  include_unconverged: bool) -> tuple[np.ndarray, np.ndarray]:
+    names = meta["names"]
+    res = S.load_cv_residuals(model_dir, names)
+    if res is None:
+        if "train_sha256" in meta and (
+            [sha256(Path(path).read_bytes()).hexdigest() for path in train_files] != meta["train_sha256"]
+            or include_unconverged != meta["train_include_unconverged"]
+        ):
+            raise ValueError("重算交叉验证残差时，训练文件与收敛筛选必须与原训练一致")
+        training = [S.load_jsonl(path, include_unconverged=include_unconverged) for path in train_files]
+        if any(data["names"] != names or data["param_names"] != meta["param_names"] for data in training):
+            raise ValueError("训练集的参数或输出顺序与代理模型不一致")
+        u = np.concatenate([data["u"] for data in training])
+        y = np.concatenate([data["y"] for data in training])
         t0 = time.perf_counter()
-        res = S.cross_validated_residuals(tr["u"], tr["y"], tr["names"], members=5)
-        np.save(cache, res)
-        print(f"交叉验证残差：{res.shape}，耗时 {time.perf_counter() - t0:.0f} s（已缓存 {cache.name}）", flush=True)
+        res = S.cross_validated_residuals(u, y, names, members=meta["members"])
+        S.save_cv_residuals(model_dir, names, res)
+        print(f"交叉验证残差：{res.shape}，耗时 {time.perf_counter() - t0:.0f} s", flush=True)
     return res, S.model_error_covariance(res)
 
 
@@ -86,7 +96,7 @@ def record(prob: Problem, u_hat, lap, u_true, free_idx, free) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
-    ap.add_argument("--train", required=True)
+    ap.add_argument("--train", required=True, nargs="+")
     ap.add_argument("--test", required=True)
     ap.add_argument("--case", default=None, help="引擎校正需要（--refine > 0）")
     ap.add_argument("--seeds", type=int, default=3)
@@ -106,7 +116,9 @@ def main() -> int:
     meta = json.loads((model_dir / "surrogate.json").read_text(encoding="utf-8"))
     names = model.names
     te = S.load_jsonl(args.test, include_unconverged=args.include_unconverged)
-    cv_res, cv_cov = cv_covariance(model_dir, args.train, args.include_unconverged)
+    if te["names"] != names or te["param_names"] != model.param_names:
+        ap.error("测试集的参数或输出顺序与代理模型不一致")
+    cv_res, cv_cov = cv_covariance(model_dir, meta, args.train, args.include_unconverged)
     cv_rmse = np.sqrt(np.diag(cv_cov))
     test_rmse = np.array([meta["metrics"]["rmse"][n] for n in names])
     print("代理误差：交叉验证 RMSE / 测试集 RMSE（中位）：", f"{np.median(cv_rmse / test_rmse):.2f}")

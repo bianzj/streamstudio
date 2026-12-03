@@ -9,7 +9,7 @@
 - **观测角实验**：Landsat TIRS B10 与 MODIS 31，VZA 0/20/32/40/55°，主平面前向/后向，观察热点；
 - **聚合实验**：300 m → 1 km，比较均值、标准差、最大值与热点面积占比。
 
-本案例在同一个北京场景上完成 7 个传感器的光学 + 热红外一体化模拟，流程可一键复现，覆盖光谱、角度、尺度三类实验。输出是无大气的冠层顶反射率与亮温，传感器之间的数值差异反映波段设置的影响，不是各传感器实际可观测到的差异；结果尚未与实测数据对比（列入后续工作）。完整分析见报告 [docs/cases/beijing-multisensor/report.pdf](../../../docs/cases/beijing-multisensor/report.pdf)（14 页）。
+本案例在同一个北京场景上完成 7 个传感器的光学 + 热红外一体化模拟，流程可一键复现，覆盖光谱、角度、尺度三类实验。输出是无大气的冠层顶反射率与亮温，传感器之间的数值差异反映波段设置的影响，不是各传感器实际可观测到的差异；结果尚未与实测数据对比（列入后续工作）。完整分析见报告 [docs/cases/beijing-multisensor/report.pdf](../../docs/cases/beijing-multisensor/report.pdf)（14 页）。
 
 ## 目录结构
 
@@ -53,7 +53,7 @@
 node tests\007-beijing-multisensor\run_all.mjs --out <输出目录> [--write-reference] [--reuse-parent] [--only id,...]
 ```
 
-共 24 次引擎运行（母工程 1 + 传感器 7 + 角度 16），引擎总耗时约 13 s，整条流程约 14 s。`--write-reference` 刷新 `reference/` 与 `results/`；`--reuse-parent` 复用已有母工程输出；`--only` 只跑指定工程。输出目录里每个工程一个子目录（`optical_reflectance.tif`、`tir_brightness_temperature.tif`、`run-config.json`、`stream.log`），`multisensor-manifest.json` 为运行清单。
+共 24 次引擎运行（母工程 1 + 传感器 7 + 角度 16）。统计写入 `<输出目录>/results/`。完整批次成功后，`--write-reference` 可刷新案例的 `reference/` 与 `results/`；`--reuse-parent` 复用已有母工程输出；`--only` 只跑指定工程。输出目录里每个工程一个子目录（`optical_reflectance.tif`、`tir_brightness_temperature.tif`、`run-config.json`、`stream.log`），`multisensor-manifest.json` 为运行清单。
 
 **报告与图**（只用仓库内 `reference/` 即可重建）：
 
@@ -87,17 +87,17 @@ python tools\build-beijing-multisensor-report.py [--source reference|run] [--run
 
 **后续工作**
 
-- 城市三维结构效应：用 HiStream 的面元/体元模式补充；
+- 城市三维结构效应：用 stream-engine 的面元/体元模式补充；
 - 与 Landsat 8 B10 实测、MOD11 产品对比；
 - 接入大气校正（MODTRAN 查找表），给出各传感器入瞳辐亮度；
 - 用各传感器官方光谱响应函数替代高斯近似，并补充光学 BRDF 角度实验。
 
 ## 参考结果说明
 
-`reference/` 是 run_all.mjs 的一次完整运行的精简拷贝（光学为 float16，亮温为 float32），数值与 `results/` 一致，仅耗时列略有不同；它是历史执行结果，不是打开案例后新生成的结果。更换引擎版本后应重新运行 `run_all.mjs --write-reference` 刷新。
+`reference/` 是 run_all.mjs 的一次完整运行的精简拷贝（光学为 float16，亮温为 float32），数值与 `results/` 一致，仅耗时列略有不同。需更新参考结果时，运行 `run_all.mjs --write-reference`，如指定 `--out` 须使用空目录。该模式重新运行母工程和全部变体，统计及参考文件全部生成后才替换案例目录中的参考结果。
 
 ## 报告
 
-- 报告 PDF：[docs/cases/beijing-multisensor/report.pdf](../../../docs/cases/beijing-multisensor/report.pdf)；
-- 配图：[docs/cases/beijing-multisensor/figures/](../../../docs/cases/beijing-multisensor/figures/)；亮温与 LST 差表：[tables/tir_bt_minus_lst.csv](../../../docs/cases/beijing-multisensor/tables/tir_bt_minus_lst.csv)；分地类统计：[tables/class_analysis.json](../../../docs/cases/beijing-multisensor/tables/class_analysis.json)；
+- 报告 PDF：[docs/cases/beijing-multisensor/report.pdf](../../docs/cases/beijing-multisensor/report.pdf)；
+- 配图：[docs/cases/beijing-multisensor/figures/](../../docs/cases/beijing-multisensor/figures/)；亮温与 LST 差表：[tables/tir_bt_minus_lst.csv](../../docs/cases/beijing-multisensor/tables/tir_bt_minus_lst.csv)；分地类统计：[tables/class_analysis.json](../../docs/cases/beijing-multisensor/tables/class_analysis.json)；
 - 生成脚本：`tools/build-beijing-multisensor-report.py`（报告）、`tools/plot-beijing-multisensor.py`（配图）。

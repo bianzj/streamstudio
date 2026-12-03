@@ -51,7 +51,7 @@ def _lzw_decode(data):
     return bytes(out)
 
 
-# 作用：读取 TIFF 为 float64 数组。返回 (bands[nband, H, W], 波段名列表, {gdal_metadata, gdal_nodata, description})。
+# 作用：读取 TIFF 为 float64 数组，同时返回波段名、原始样本类型和 GDAL 标签。
 def read_tiff(path):
     with open(path, 'rb') as f: buf = f.read()
     # 步骤 1：字节序与格式（magic 42 为经典 TIFF，43 为 BigTIFF），定位第一个 IFD。
@@ -102,7 +102,8 @@ def read_tiff(path):
             return np.cumsum(a, axis=1, dtype=dtype).reshape(-1)
         if pred == 3:
             bs = dtype.itemsize
-            a = np.frombuffer(arr, dtype='u1').copy().reshape(-1, w * nsamp * bs)
+            # Byte differences run separately for each interleaved sample.
+            a = np.frombuffer(arr, dtype='u1').reshape(-1, w * bs, nsamp)
             a = np.cumsum(a, axis=1, dtype='u1')
             a = a.reshape(-1, bs, w * nsamp).transpose(0, 2, 1)  # bytes stored MSB-first planes
             if bo == '<': a = a[:, :, ::-1]
@@ -135,12 +136,39 @@ def read_tiff(path):
     if planar == 1: bands = np.moveaxis(out[0], 2, 0)
     else: bands = out[:, :, :, 0]
     meta = {k: v for k, v in tags.items() if k in ('gdal_metadata', 'gdal_nodata', 'description')}
-    names = []
+    meta['sample_dtype'] = dtype.str
+    names = [f'b{i}' for i in range(spp)]
     md = tags.get('gdal_metadata')
     if md:
         for m in re.finditer(r'<Item name="DESCRIPTION" sample="(\d+)"[^>]*>([^<]*)</Item>', md):
-            names.append((int(m.group(1)), m.group(2)))
-    names = [n for _, n in sorted(names)]
+            sample = int(m.group(1))
+            if sample < spp and m.group(2):
+                names[sample] = m.group(2)
+    # Check GDAL's mask IFDs and TIFF alpha samples before the gate uses these values.
+    next_format = bo + ('Q' if big else 'I')
+    next_ifd = struct.unpack_from(next_format, buf, p + n * esz)[0]
+    queue = [next_ifd, *tags.get(330, ())]
+    visited = {off}
+    has_mask = os.path.isfile(os.fspath(path) + '.msk') or any(a in (1, 2) for a in tags.get(338, ()))
+    while queue and not has_mask:
+        directory = queue.pop()
+        if not directory or directory in visited:
+            continue
+        visited.add(directory)
+        count_format = bo + ('Q' if big else 'H')
+        count = struct.unpack_from(count_format, buf, directory)[0]
+        entry = directory + struct.calcsize(count_format)
+        end = entry + count * esz
+        queue.append(struct.unpack_from(next_format, buf, end)[0])
+        for index in range(count):
+            at = entry + index * esz
+            tag, kind = struct.unpack_from(bo + 'HH', buf, at)
+            if tag == 254 and kind in (3, 4):
+                value = struct.unpack_from(bo + ('H' if kind == 3 else 'I'), buf, at + (12 if big else 8))[0]
+                if value & 4:
+                    has_mask = True
+                    break
+    meta['explicit_mask'] = has_mask
     return bands.astype(np.float64), names, meta
 
 

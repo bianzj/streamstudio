@@ -6,7 +6,7 @@
 // 主要步骤：
 //   1. 收集源码清单（histream、stream、前端、服务端、部分 tools、package.json）并逐个算 SHA-256，
 //      再对清单整体算 sourceTreeSha256
-//   2. 列出 CMake 实际生成的 SPIR-V 模块（builtShaderModules，需与引擎的 HiStream CMake 规则同步），
+//   2. 列出 CMake 实际生成的 SPIR-V 模块（builtShaderModules，需与引擎的 stream-engine CMake 规则同步），
 //      与运行时 shader/ 目录里实际存在的 .spv 比较：已构建、过期（stale，不是本次构建产物）、缺失（missing）
 //   3. 读取 git 提交与工作区是否有改动（dirty）；Git 不可用时只告警
 //   4. 记录 stream-engine 和运行时附带的文件（lavapipe 等）的哈希
@@ -42,7 +42,10 @@ function inventory(directory, predicate) {
 const sourceFiles = [
   ...inventory(engineSource, file => path.basename(file) === 'CMakeLists.txt' ||
     /\.(cpp|c|h|hpp|inl|glsl|comp|rgen|rchit|rint|rmiss|vert|frag|cmake|cpp\.in)$/.test(file)),
-  ...inventory(path.join(engineSource, 'resources'), file => /\.(dat|csv|json|txt)$/.test(file)),
+  ...['resources/shared/Esky_.dat', 'resources/shared/Esun_.dat',
+    'resources/stream/classes.json', 'shared/optics/optipar_new.csv']
+    .map(file => path.join(engineSource, file)),
+  path.join(root, 'tests/003-urban/urban_block/meteorology/meteo_default.txt'),
   ...inventory(path.join(root, 'src/renderer'), p => /\.(js|html|css)$/.test(p)),
   path.join(root, 'server.mjs'),
   ...inventory(path.join(root, 'server'), p => /\.mjs$/.test(p)),
@@ -92,7 +95,8 @@ try {
 } catch { console.warn('write-build-manifest: Git unavailable; set GIT_EXECUTABLE to record commit and dirty state.') }
 // 步骤 4：引擎主程序与运行时附带二进制（只记录存在的文件）。
 const engine = path.join(runtime, process.platform === 'win32' ? 'stream-engine.exe' : 'stream-engine')
-const runtimeBinaries = ['stream-defined/classes.json', 'lavapipe/vulkan_lvp.dll', 'lavapipe/lvp_icd.x86_64.json']
+const runtimeBinaries = ['defined/meteo.txt', 'defined/optipar.txt', 'defined/Esun_.dat', 'defined/Esky_.dat',
+  'stream-defined/classes.json', 'lavapipe/vulkan_lvp.dll', 'lavapipe/lvp_icd.x86_64.json']
   .map(file => path.join(runtime, file))
   .filter(file => fs.existsSync(file))
   .map(file => ({ path: path.relative(runtime, file).replaceAll('\\', '/'), sha256: sha256(file) }))

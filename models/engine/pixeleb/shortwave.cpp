@@ -25,13 +25,13 @@
 namespace stream {
 namespace {
 
-// 常数：叶片投影系数 G（球面叶片分布）；太阳常数、日地距离与低太阳角规则见下方（2026-11-28 与 HiStream 统一）。
+// 常数：叶片投影系数 G（球面叶片分布）；太阳常数、日地距离与低太阳角规则见下方（2026-11-28 与 stream-engine 统一）。
 // kPhotons：把波长 λ(nm) 乘它即得 μmol J-1（即 1e-3/(N_A·h·c)），用于 PAR 光量子换算。
-// 2026-11-28：N_A·h·c 改用 CODATA 2018 精确值（constants.h kPhotonDivisor，与 HiStream 相同；原为 N_A 6.02214e23、h 6.6262e-34）。
+// 2026-11-28：N_A·h·c 改用 CODATA 2018 精确值（constants.h kPhotonDivisor，与 stream-engine 相同；原为 N_A 6.02214e23、h 6.6262e-34）。
 constexpr double kG = 0.5;
-// 2026-11-28 HiStream / STREAM 统一：Erbs 晴空指数与 Meinel DNI 都用 1367 W m-2（Erbs et al. 1982、Duffie & Beckman 的
-// 取法，与 HiStream shortwave_split.h 相同；原 Erbs 用 1361），日地距离订正用 Spencer (1971) 级数（与 HiStream 相同；
-// 原为 1 + 0.033·cos(2π·doy/365)，两者相差最多约 0.1 %），太阳高度角低于 1° 时 Erbs 全部按漫射（与 HiStream 相同，
+// 2026-11-28 stream-engine / STREAM 统一：Erbs 晴空指数与 Meinel DNI 都用 1367 W m-2（Erbs et al. 1982、Duffie & Beckman 的
+// 取法，与 stream-engine shortwave_split.h 相同；原 Erbs 用 1361），日地距离订正用 Spencer (1971) 级数（与 stream-engine 相同；
+// 原为 1 + 0.033·cos(2π·doy/365)，两者相差最多约 0.1 %），太阳高度角低于 1° 时 Erbs 全部按漫射（与 stream-engine 相同，
 // 避免 cos θs → 0 时晴空指数发散）。
 constexpr double kSolarConstant = 1367.0;      // W m-2, Erbs clearness index and Meinel clear-sky DNI
 constexpr double kMeanSolarConstant = 1367.0;  // W m-2, Meinel clear-sky DNI
@@ -60,35 +60,37 @@ double solarDirectNormalLimit(double szaDeg, int dayOfYear)
 
 // 作用：把 1 nm 参考太阳直射谱 fesun 与天空谱 fesky 按 binWidthNm 连续分组，累计每组形状权重。
 // 输出：每组的 [first,last) 下标、直射/漫射权重，以及 PAR 组（400–700 nm）的光量子系数 photon。
-// 说明：不足一个组宽的尾部并入最后一组；组平均波长用 (fesun+fesky) 加权，权重为 0 时取几何中点；
+// 说明：不足一个组宽的尾部并入最后一组，跨过 700 nm 的分组在 PAR 边界拆开；
+//       组平均波长用 (fesun+fesky) 加权，权重为 0 时取几何中点；
 //       光谱网格为 400–2400 nm、2001 点（constants.h）。
 SolarBins makeSolarBins(const std::vector<float>& fesun, const std::vector<float>& fesky, int binWidthNm)
 {
     SolarBins bins;
     const int width = std::max(1, binWidthNm);
-    for (int first = 0; first < kSpectralCount;) {
-        int last = first + width;
+    constexpr int parEnd = 700 - kFirstWavelength + 1;
+    for (int groupFirst = 0; groupFirst < kSpectralCount;) {
+        int last = groupFirst + width;
         if (kSpectralCount - last < width) last = kSpectralCount;
-        double direct = 0.0, diffuse = 0.0;
-        for (int index = first; index < last; ++index) {
-            direct += fesun[index];
-            diffuse += fesky[index];
+        for (int first = groupFirst; first < last;) {
+            const int end = first < parEnd ? std::min(last, parEnd) : last;
+            double direct = 0.0, diffuse = 0.0, weightedWavelength = 0.0;
+            for (int index = first; index < end; ++index) {
+                direct += fesun[index];
+                diffuse += fesky[index];
+                weightedWavelength += (static_cast<double>(fesun[index]) + fesky[index]) * (kFirstWavelength + index);
+            }
+            const double meanWavelength = direct + diffuse > 0.0
+                ? weightedWavelength / (direct + diffuse)
+                : kFirstWavelength + 0.5 * (first + end - 1);
+            bins.range.push_back({first, end});
+            bins.direct.push_back(direct);
+            bins.diffuse.push_back(diffuse);
+            bins.photon.push_back(end <= parEnd ? meanWavelength * kPhotons : 0.0);
+            bins.directTotal += direct;
+            bins.diffuseTotal += diffuse;
+            first = end;
         }
-        double weightedWavelength = 0.0;
-        for (int index = first; index < last; ++index) {
-            weightedWavelength += (fesun[index] + fesky[index]) * (kFirstWavelength + index);
-        }
-        const bool par = kFirstWavelength + first >= 400 && kFirstWavelength + last - 1 <= 700;
-        const double meanWavelength = direct + diffuse > 0.0
-            ? weightedWavelength / (direct + diffuse)
-            : kFirstWavelength + 0.5 * (first + last - 1);
-        bins.range.push_back({first, last});
-        bins.direct.push_back(direct);
-        bins.diffuse.push_back(diffuse);
-        bins.photon.push_back(par ? meanWavelength * kPhotons : 0.0);
-        bins.directTotal += direct;
-        bins.diffuseTotal += diffuse;
-        first = last;
+        groupFirst = last;
     }
     return bins;
 }
@@ -124,7 +126,7 @@ double requestedDiffuseFraction(double globalShortwave, double szaDeg, double co
     // Erbs fraction became 0.165, i.e. 83 % "direct" with the sun down.)
     if (!(szaDeg < 90.0)) return 1.0;
     const double cosine = std::max(std::cos(szaDeg * kPi / 180.0), 1e-6);
-    if (cosine < kLowSunCosine) return 1.0;  // 2026-11-28 统一：太阳高度角 < 1° 全部漫射（HiStream shortwave_split.h 同）
+    if (cosine < kLowSunCosine) return 1.0;  // 2026-11-28 统一：太阳高度角 < 1° 全部漫射（stream-engine shortwave_split.h 同）
     // FIX(2026-11-21 C7): extraterrestrial horizontal irradiance includes E0 (TiRT radiation.py:218-221; it was
     // already used by the clearnessIndex diagnostic below, so kt and its diagnostic disagreed by up to ±3.3 %).
     const double clearness = std::clamp(globalShortwave / (kSolarConstant * orbitalFactor(dayOfYear) * cosine), 0.0, 1.2);

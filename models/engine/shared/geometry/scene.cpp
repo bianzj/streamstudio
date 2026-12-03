@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：scene.cpp
-// 功能：HiStream 的场景构建——把工程中的背景、基元（树冠/建筑/水体等）和 OBJ 对象
+// 功能：stream-engine 的场景构建——把工程中的背景、基元（树冠/建筑/水体等）和 OBJ 对象
 //       转换为 RayTracing 的网格/实例，或 VoxelRT/VoxelEB 的体元（NanoVDB 索引 + VoxelLink）。
 // 主要模块：
 //   1. 匿名命名空间：DEM 高程场读取与插值（demHeightField/demHeightAboveMinimum）、
@@ -29,10 +29,12 @@
 // Created by admin on 2024/1/24.
 //
 
+#include "../io/engine_environment.h"
 #include "scene.h"
 #include "hexvoxel.h"
 #include "hexneighbors.h"
 #include "hexprojection.h"
+#include "voxel_placement.h"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +47,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <sstream>
@@ -553,7 +556,8 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
                                            size_t& rejectedVoxelCount,
                                            std::vector<float>* leafDensities = nullptr,
                                            std::vector<glm::vec3>* surfaceNormals = nullptr,
-                                           const SolidClosureIndex* closure = nullptr)
+                                           const SolidClosureIndex* closure = nullptr,
+                                           const voxel_placement::Transform* transform = nullptr)
 {
     if (!(voxelSize > 0.0f)) {
         throw std::runtime_error("OBJ voxelization requires voxelSize > 0");
@@ -574,9 +578,9 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
             continue;
         }
 
-        const glm::vec3 a = mesh.vertices[ia].pos * inverseVoxelSize;
-        const glm::vec3 b = mesh.vertices[ib].pos * inverseVoxelSize;
-        const glm::vec3 c = mesh.vertices[ic].pos * inverseVoxelSize;
+        glm::vec3 a = mesh.vertices[ia].pos * inverseVoxelSize;
+        glm::vec3 b = mesh.vertices[ib].pos * inverseVoxelSize;
+        glm::vec3 c = mesh.vertices[ic].pos * inverseVoxelSize;
         const glm::vec3 faceCross = glm::cross(b - a, c - a);
         if (glm::length(faceCross) <= 1.0e-10f) continue;
         glm::vec3 faceNormal = glm::normalize(faceCross);
@@ -584,6 +588,14 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
         // winding cannot cancel or invert a cell normal.
         if (surfaceNormals && closure && !closure->empty())
             faceNormal = closure->outward((a + b + c) / 3.0f, faceNormal);
+        if (transform) {
+            const auto placed = [&](const glm::vec3& point) {
+                const auto result = transform->apply({point.x, point.y, point.z});
+                return glm::vec3(result[0], result[1], result[2]);
+            };
+            a = placed(a); b = placed(b); c = placed(c);
+            if (surfaceNormals) faceNormal = glm::normalize(placed(faceNormal));
+        }
 
         // 步骤 2：遍历三角形包围盒内的体元，逐个体元裁剪求面积并累加。
         const glm::vec3 minimum = glm::min(a, glm::min(b, c));
@@ -767,6 +779,148 @@ void preparePrimitiveBuilding(PrimEntity& entity)
     }
     entity.scales.resize(entity.primDistributions.size(), 1.0f);
     entity.rotations.resize(entity.primDistributions.size(), 0.0f);
+    if (entity.isheightFromFile) {
+        for (size_t i = 0; i < entity.primDistributions.size(); ++i)
+            if (!voxel_placement::Transform(entity.scales[i], entity.rotations[i]).identity())
+                throw std::runtime_error("A building height raster cannot be rotated or scaled: " + entity.primitiveName);
+    }
+}
+
+void preparePrimitiveCrown(PrimEntity& entity)
+{
+    if (entity.isdisFromFile) {
+        const auto records = Utils::readPositionFile(entity.distributefile);
+        entity.primDistributions.resize(records.size());
+        entity.scales.resize(records.size());
+        entity.rotations.resize(records.size());
+        for (size_t i = 0; i < records.size(); ++i) {
+            entity.primDistributions[i] = glm::vec3(records[i].x, records[i].y, records[i].z);
+            entity.scales[i] = records[i].scale;
+            entity.rotations[i] = records[i].rotation;
+        }
+    }
+    entity.scales.resize(entity.primDistributions.size(), 1.0f);
+    entity.rotations.resize(entity.primDistributions.size(), 0.0f);
+}
+
+template<typename IO>
+void removeUnusedPrimitiveMeshes(const PrimEntity& entity, const std::shared_ptr<IO>& modelio)
+{
+    for (size_t i = 0; i < entity.primDistributions.size(); ++i)
+        if (voxel_placement::Transform(entity.scales[i], entity.rotations[i]).identity()) return;
+    modelio->m_meshio->primMeshes.resize(modelio->n_modelmesh);
+    modelio->m_meshio->meshLinks.resize(modelio->n_modelmesh);
+}
+
+template<typename IO, typename Accessor>
+std::vector<voxel_placement::Cell> placePrimitive(const IO& modelio, Accessor& accessor,
+    const PrimMesh& prototype, const PrimMesh* roof, const voxel_placement::Transform& transform, glm::ivec3 origin)
+{
+    std::vector<voxel_placement::Cell> local;
+    local.reserve(prototype.voxelIds.size() + (roof ? roof->voxelIds.size() : 0));
+    const auto append = [&](const PrimMesh& mesh) {
+        for (const glm::ivec3 cell : mesh.voxelIds) local.push_back({cell.x, cell.y, cell.z});
+    };
+    append(prototype);
+    if (roof) append(*roof);
+    const int height = std::max(1, static_cast<int>(std::ceil(modelio.sceneSize_XYZ.z / std::max(0.01f, modelio.stepsize_surface))));
+    auto cells = voxel_placement::rasterize(local, transform, {origin.x, origin.y, origin.z},
+                                           {modelio.voxelSize_XZY.x, height, modelio.voxelSize_XZY.z});
+    cells.erase(std::remove_if(cells.begin(), cells.end(), [&](const voxel_placement::Cell& cell) {
+        return accessor.getValue(nanovdb::Coord(cell[0], cell[1], cell[2])) >= 0;
+    }), cells.end());
+    return cells;
+}
+
+template<typename IO>
+int appendWorldPrimitive(IO& modelio, PrimMesh mesh, const MeshLink& material)
+{
+    auto& meshes = *modelio.m_meshio;
+    const int meshId = static_cast<int>(meshes.primMeshes.size());
+    mesh.meshId = meshId;
+    meshes.primMeshes.push_back(std::move(mesh));
+    meshes.meshLinks.push_back(material);
+    const glm::vec3 half(std::floor(modelio.voxelSize_XZY.x / 2.0f + 0.5f), 0,
+                         std::floor(modelio.voxelSize_XZY.z / 2.0f + 0.5f));
+    Instance instance{};
+    instance.meshId = meshId;
+    instance.object2worldMatrix = glm::translate(glm::mat4(1), -half);
+    instance.world2objectMatrix = glm::translate(glm::mat4(1), half);
+    modelio.m_instanceio->instances.push_back(instance);
+    InstanceLink link{};
+    link.meshId = static_cast<uint32_t>(meshId);
+    modelio.m_instanceio->instanceLinks.push_back(link);
+    return modelio.n_instance++;
+}
+
+template<typename IO, typename Accessor>
+void addTransformedCrown(IO& modelio, Accessor& accessor, const PrimMesh& prototype, const MeshLink& material,
+                         const voxel_placement::Transform& transform, const glm::ivec3& origin)
+{
+    const auto cells = placePrimitive(modelio, accessor, prototype, nullptr, transform, origin);
+    if (cells.empty()) return;
+    std::vector<glm::ivec3> ids;
+    ids.reserve(cells.size());
+    for (const auto& cell : cells) ids.emplace_back(cell[0], cell[1], cell[2]);
+    const bool solid = material.type != static_cast<int>(Type::VEGETATION);
+    const int instance = appendWorldPrimitive(modelio, VoxelDesigner{}.createTriVoxels(ids, solid), material);
+    for (const auto& id : ids) {
+        VoxelLink link{};
+        link.voxelId = id;
+        link.instanceId = instance;
+        link.isValid = 1;
+        accessor.setValue(nanovdb::Coord(id.x, id.y, id.z), modelio.n_voxel++);
+        modelio.m_voxelio->voxellinks.push_back(link);
+    }
+}
+
+template<typename IO, typename Accessor>
+void addTransformedBuilding(IO& modelio, Accessor& accessor, const PrimMesh& prototype, const PrimMesh& top,
+                            const MeshLink& wallMaterial, const MeshLink& roofMaterial,
+                            const voxel_placement::Transform& transform, const glm::ivec3& origin)
+{
+    using voxel_placement::Cell;
+    const auto cells = placePrimitive(modelio, accessor, prototype, &top, transform, origin);
+    if (cells.empty()) return;
+    PrimMesh wall{}, roof{};
+    std::unordered_map<Cell, int5, voxel_boundary::Hash> validity;
+    voxel_boundary::emit(cells, [&](const voxel_boundary::Quad& quad, const Cell& normal) {
+        if (normal[1] < 0) return;
+        const int face = normal[2] > 0 ? 0 : normal[2] < 0 ? 1 : normal[0] < 0 ? 2 : normal[0] > 0 ? 3 : 4;
+        Cell owner;
+        for (int axis = 0; axis < 3; ++axis) {
+            float minimum = quad[0][axis];
+            for (int corner = 1; corner < 4; ++corner) minimum = std::min(minimum, quad[corner][axis]);
+            owner[axis] = static_cast<int>(minimum) - (normal[axis] > 0 ? 1 : 0);
+        }
+        validity[owner].values[face] = 1;
+        PrimMesh& part = normal[1] > 0 ? roof : wall;
+        for (const int index : {0, 1, 2, 0, 2, 3}) {
+            const auto& point = quad[index];
+            part.indices.push_back(static_cast<uint32_t>(part.vertices.size()));
+            part.vertices.push_back(VertexAttribute{glm::vec3(point[0], point[1], point[2])});
+        }
+    });
+    for (PrimMesh* part : {&wall, &roof}) {
+        part->nVertices = static_cast<uint32_t>(part->vertices.size());
+        part->nIndices = static_cast<uint32_t>(part->indices.size());
+    }
+    const int wallInstance = appendWorldPrimitive(modelio, std::move(wall), wallMaterial);
+    const int roofInstance = appendWorldPrimitive(modelio, std::move(roof), roofMaterial);
+    for (const Cell& cell : cells) {
+        const auto found = validity.find(cell);
+        const int5 faces = found == validity.end() ? int5{} : found->second;
+        accessor.setValue(nanovdb::Coord(cell[0], cell[1], cell[2]), modelio.n_voxel);
+        for (int face = 0; face < 5; ++face) {
+            VoxelLink link{};
+            link.voxelId = glm::ivec3(cell[0], cell[1], cell[2]);
+            link.instanceId = face == 4 ? roofInstance : wallInstance;
+            link.faceId = face + 1;
+            link.isValid = faces.values[face];
+            modelio.m_voxelio->voxellinks.push_back(link);
+            ++modelio.n_voxel;
+        }
+    }
 }
 
 // 以下四个结构用于“异质性体元（HEX）”的世界体元混合累加：
@@ -842,9 +996,13 @@ RotatedHexContribution rotateHexContribution(const hexvoxel::VoxelResult& source
     RotatedHexContribution result;
     result.rho = source.hex.rho;
     result.sampleN = sampleN;
-    // DEFERRED[中] 物理: 旋转角被四舍五入到 90° 的整数倍，非 90° 倍数的实例旋转（如 30°、45°）在异质体元投影掩膜/消光系数中被静默当作 0° 或 90°，而几何本身按真实角度旋转，二者不一致；建议：非 90° 倍数时报警告/错误，或对任意角度重新投影。
-    // 转动次数取负号（与几何旋转方向一致）并折回 0..3。
-    const int turns = static_cast<int>(std::llround(-rotationDegrees / 90.0f)) & 3;
+    if (rotationDegrees == 0.0f) {
+        result.projectedArea = source.projectedArea;
+        result.coverMask = source.coverMask;
+        return result;
+    }
+    // This integer permutation applies only to exact quarter-turns.
+    const int turns = (static_cast<int>(-rotationDegrees / 90.0f) + 4) % 4;
     const std::size_t pixelCount = static_cast<std::size_t>(sampleN) * sampleN;
 
     auto rotateXZ = [sampleN, turns](int x, int z) {
@@ -931,7 +1089,7 @@ void addHexContribution(HexMixAccumulator& accumulator, const ObjVoxelCoord& coo
 // 输入：accumulator（各世界体元的类别累加）、modelio（含 meshio/instanceio/voxelio）。
 // 输出（副作用）：voxelio->voxelHexs 追加描述符；对应 voxellinks 写入 hexId；
 //       多类别体元追加合成光谱/热属性/MeshLink/InstanceLink 并改写 voxellinks.instanceId。
-// 步骤：1 按坐标排序（确定性）；2 可选读取 HEX LOD 表（环境变量 HISTREAM_HEX_LOD_TABLE）；
+// 步骤：1 按坐标排序（确定性）；2 可选读取 HEX LOD 表（环境变量 STREAM_ENGINE_HEX_LOD_TABLE）；
 //       3 逐体元计算三轴覆盖、rho、消光系数 CI 与邻居间隙相关量；
 //       4 多类别体元取贡献最大的两类，按 1/1024 量化权重合成光谱与热属性。
 // 说明：体元边长须各向同性（stepsize_surface == stepsize_height）。
@@ -975,7 +1133,7 @@ void finalizeHexMixtures(HexMixAccumulator& accumulator,
     //   根体元数必须与场景中的异质体元数一致；总条目数需小于 1600 万（GPU 索引容量）。
     std::map<std::tuple<int, int, int>, std::vector<hexprojection::Cell>> hierarchy;
     std::vector<int> lodDivisions;
-    if (const char* path = std::getenv("HISTREAM_HEX_LOD_TABLE")) {
+    if (const char* path = stream_engine::environment("STREAM_ENGINE_HEX_LOD_TABLE")) {
         std::ifstream input(path);
         std::string magic;
         float parentSize = 0.0f;
@@ -1028,14 +1186,14 @@ void finalizeHexMixtures(HexMixAccumulator& accumulator,
             throw std::runtime_error("HEX LOD root count does not match scene");
         }
     }
-    // 环境变量 HISTREAM_HEX_CONE 目前只支持 "lod"，且必须同时提供 LOD 表。
-    if (const char* cone = std::getenv("HISTREAM_HEX_CONE")) {
+    // 环境变量 STREAM_ENGINE_HEX_CONE 目前只支持 "lod"，且必须同时提供 LOD 表。
+    if (const char* cone = stream_engine::environment("STREAM_ENGINE_HEX_CONE")) {
         if (std::string(cone) != "lod") {
-            throw std::runtime_error("HISTREAM_HEX_CONE currently supports lod");
+            throw std::runtime_error("STREAM_ENGINE_HEX_CONE currently supports lod");
         }
         if (hierarchy.empty()) {
             throw std::runtime_error(
-                "HISTREAM_HEX_CONE=lod requires HISTREAM_HEX_LOD_TABLE");
+                "STREAM_ENGINE_HEX_CONE=lod requires STREAM_ENGINE_HEX_LOD_TABLE");
         }
     }
     // 步骤 3：逐世界体元生成描述符。
@@ -1590,6 +1748,54 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
         return true;
     };
 
+    struct ReprojectedMesh {
+        double scale, angle;
+        int sampleN{0};
+        std::vector<glm::ivec3> cells;
+        std::vector<glm::vec3> normals;
+        std::vector<hexvoxel::VoxelResult> surface;
+    };
+    // Keep the last projection per material mesh. Repeated placements with the same
+    // shape transform share it, while distinct rotations do not retain an unbounded cache.
+    std::vector<std::optional<ReprojectedMesh>> projectedMeshes(propertyMeshCount);
+    const auto projectMesh = [&](size_t meshIndex, const voxel_placement::Transform& transform) -> const ReprojectedMesh& {
+        auto& cached = projectedMeshes[meshIndex];
+        if (cached && cached->scale == transform.scale && cached->angle == transform.angle) return *cached;
+        cached.reset();
+        const auto& source = hexSources[meshIndex];
+        if (!source.ready)
+            throw std::runtime_error("Could not reproject the transformed heterogeneous OBJ: " + entity.objFile);
+        const auto projected = voxel_placement::transformTriangles(source.scene, transform);
+        hexvoxel::HexConfig config;
+        config.includeInteriors = false;
+        auto raster = hexvoxel::compute(projected, config, nullptr, 0, nullptr);
+        ReprojectedMesh result{transform.scale, transform.angle, raster.sampleN};
+        std::unordered_map<ObjVoxelCoord, glm::vec3, ObjVoxelCoordHash> normals;
+        if (propertyOpaque[meshIndex]) {
+            size_t rejected = 0;
+            std::vector<glm::vec3> normalValues;
+            const Type type = meshIndex < entity.types.size() ? entity.types[meshIndex] : entity.type;
+            const auto cells = voxelizeObjSurface(sourceMeshes[meshIndex], modelio->stepsize_surface,
+                0.0f, rejected, nullptr, &normalValues, type == Type::BUILDING ? &buildingClosure : nullptr, &transform);
+            normals.reserve(cells.size());
+            for (size_t i = 0; i < cells.size(); ++i)
+                normals.emplace(ObjVoxelCoord{cells[i].x, cells[i].y, cells[i].z}, normalValues[i]);
+        }
+        const glm::ivec3 origin(projected.gridOrigin[0], projected.gridOrigin[1], projected.gridOrigin[2]);
+        const float threshold = std::clamp(entity.voxelFillThreshold, 0.0f, 1.0f);
+        for (auto& voxel : raster.voxels) {
+            const float area = voxel.hex.rho * modelio->stepsize_surface;
+            if (voxel.kind != hexvoxel::VoxelKind::MIXED || area <= 1e-8f || std::min(1.0f, area) + 1e-6f < threshold) continue;
+            const glm::ivec3 cell = origin + glm::ivec3(voxel.ix, voxel.iy, voxel.iz);
+            result.cells.push_back(cell);
+            const auto normal = normals.find(ObjVoxelCoord{cell.x, cell.y, cell.z});
+            result.normals.push_back(normal == normals.end() ? glm::vec3(0) : normal->second);
+            result.surface.push_back(std::move(voxel));
+        }
+        cached = std::move(result);
+        return *cached;
+    };
+
     auto accessor = nanoBuilder.getAccessor();
     auto& meshio = modelio->m_meshio;
     auto& instanceio = modelio->m_instanceio;
@@ -1703,8 +1909,9 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
         const glm::vec3 placement = entity.primDistributions[placementIndex];
         const float scaleValue = placementIndex < entity.scales.size()
             ? entity.scales[placementIndex] : 1.0f;
-        const float rotationValue = placementIndex < entity.rotations.size()
-            ? entity.rotations[placementIndex] : 0.0f;
+        const voxel_placement::Transform placementTransform(scaleValue, placementIndex < entity.rotations.size()
+            ? entity.rotations[placementIndex] : 0.0f);
+        const float rotationValue = static_cast<float>(placementTransform.angle);
         const int terrainHeight = static_cast<int>(std::round(
             demHeightAboveMinimum(background, placement.x, placement.y) /
             modelio->stepsize_surface));
@@ -1716,13 +1923,15 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
         // 实例变换 = 平移 × 绕 y 轴旋转（-rotation 度，与 createObjScene 一致）× 均匀缩放。
         // 旋转或缩放过的放置点（worldAlignedProxy）不使用共享的局部代理网格（meshId=-1）。
         const glm::mat4 unit(1.0f);
-        const glm::mat4 rotation = glm::rotate(
-            unit, glm::radians(-rotationValue), glm::vec3(0.0f, 1.0f, 0.0f));
+        glm::mat4 rotation = unit;
+        rotation[0][0] = rotation[2][2] = static_cast<float>(placementTransform.cosine);
+        rotation[0][2] = static_cast<float>(placementTransform.sine);
+        rotation[2][0] = -rotation[0][2];
         const glm::mat4 scale = glm::scale(unit, glm::vec3(scaleValue));
         const glm::mat4 objectTransform =
             glm::translate(unit, glm::vec3(gridShift - sceneHalf)) *
             rotation * scale;
-        const bool worldAlignedProxy = rotationValue != 0.0f || scaleValue != 1.0f;
+        const bool worldAlignedProxy = !placementTransform.identity();
         if (worldAlignedProxy) ++worldProxyPlacements;
 
         std::vector<int> instanceIdByProperty(propertyMeshCount, -1);
@@ -1756,6 +1965,14 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             const std::vector<float>& leafDensities = propertyLeafDensities[meshIndex];
             const auto& lookup = localVoxelLookup[meshIndex];
             if (lookup.empty()) continue;
+            const ReprojectedMesh* reprojection = mixAccumulator && placementTransform.needsReprojection()
+                ? &projectMesh(meshIndex, placementTransform) : nullptr;
+            std::vector<std::pair<glm::ivec3, size_t>> picks;
+            if (reprojection) {
+                picks.reserve(reprojection->cells.size());
+                for (size_t index = 0; index < reprojection->cells.size(); ++index)
+                    picks.emplace_back(reprojection->cells[index], index);
+            } else {
             // 4b：逆映射。把局部包围盒的 8 个角变换到世界格范围，再遍历范围内每个世界格，
             //     由格中心反变换回局部体元坐标，查表得到对应局部体元。
             const glm::mat4 localToGrid = rotation * scale;
@@ -1785,7 +2002,6 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             // Centre test: the world cell takes the local voxel its centre
             // maps into.
             // picks：被选中的（世界格, 局部体元下标）列表。
-            std::vector<std::pair<glm::ivec3, size_t>> picks;
             for (int cellY = cellLower.y; cellY < cellUpper.y; ++cellY)
             for (int cellZ = cellLower.z; cellZ < cellUpper.z; ++cellZ)
             for (int cellX = cellLower.x; cellX < cellUpper.x; ++cellX) {
@@ -1852,6 +2068,7 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
                     }
                 }
             }
+            }
             // 4d：把选中的世界格写入体元场景。越出场景范围的格计入 clipped 并跳过。
             //     leafDensity 随实例缩放 k 除以 k（面元面积 ×k²，分布到 k³ 个世界格）；
             //     格子尚无体元则新建 VoxelLink（法向仅不透明网格有，地面法向不允许朝下），
@@ -1859,12 +2076,11 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             for (const auto& pick : picks) {
                 const glm::ivec3 cell = pick.first;
                 const size_t localIndex = pick.second;
-                const glm::vec3 localVoxel = propertyMeshes[meshIndex].voxelIds[localIndex];
                 // Instance scale k: a local voxel's facet area grows by k^2 and
                 // spreads over k^3 world cells.
-                const float leafDensity = entity.leafDensityFromGeometry
-                    && localIndex < leafDensities.size()
-                    ? leafDensities[localIndex] / std::max(scaleValue, 1.0e-6f) : 0.0f;
+                const float leafDensity = !entity.leafDensityFromGeometry ? 0.0f : reprojection
+                    ? reprojection->surface[localIndex].hex.rho : localIndex < leafDensities.size()
+                        ? leafDensities[localIndex] / std::max(scaleValue, 1.0e-6f) : 0.0f;
                 const glm::ivec3 voxelId = gridShift + cell;
 
                 if (voxelId.x < 0 || voxelId.z < 0 || voxelId.y < 0 ||
@@ -1884,10 +2100,10 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
                 const nanovdb::Coord coord(voxelId.x, voxelId.y, voxelId.z);
                 const ObjVoxelCoord worldCoord{voxelId.x, voxelId.y, voxelId.z};
                 RotatedHexContribution contribution;
-                const bool hasContribution = mixAccumulator
-                    && heterogeneousContribution(meshIndex,
-                                                 glm::ivec3(localVoxel),
-                                                 rotationValue, contribution);
+                const bool hasContribution = reprojection || (mixAccumulator && heterogeneousContribution(meshIndex,
+                    glm::ivec3(propertyMeshes[meshIndex].voxelIds[localIndex]), rotationValue, contribution));
+                if (reprojection)
+                    contribution = rotateHexContribution(reprojection->surface[localIndex], reprojection->sampleN, 0.0f);
                 const int existingIndex = accessor.getValue(coord);
                 std::vector<int> linkIndices;
 
@@ -1903,8 +2119,9 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
                     link.leafDensity = leafDensity;
                     link.hexId = -1;
                     const std::vector<glm::vec3>& normals = propertyNormals[meshIndex];
-                    if (propertyOpaque[meshIndex] && localIndex < normals.size()) {
-                        link.normal = glm::vec3(rotation * glm::vec4(normals[localIndex], 0.0f));
+                    if (propertyOpaque[meshIndex]) {
+                        if (reprojection) link.normal = reprojection->normals[localIndex];
+                        else if (localIndex < normals.size()) link.normal = glm::vec3(rotation * glm::vec4(normals[localIndex], 0.0f));
                         // Ground cannot face downward; such cells come from flipped winding.
                         if (propertyGround[meshIndex] && link.normal.y < 0.0f) link.normal = -link.normal;
                     }
@@ -2413,23 +2630,8 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
 
 
 
-    // 步骤 3：放置点来自文件时读入位置记录；基元树冠不支持逐点缩放/旋转，统一为 1 / 0。
-    if(voxelEntity.isdisFromFile == true){
-        // Primitive crowns are placed unscaled and unrotated.
-        const auto records = Utils::readPositionFile(voxelEntity.distributefile);
-        voxelEntity.primDistributions.resize(records.size());
-        voxelEntity.scales.assign(records.size(), 1.0f);
-        voxelEntity.rotations.assign(records.size(), 0.0f);
-        for (size_t kin = 0; kin < records.size(); ++kin)
-        {
-            voxelEntity.primDistributions[kin] = glm::vec3(records[kin].x, records[kin].y, records[kin].z);
-        }
-    }
-
-    // instance
-
-    voxelEntity.scales.resize(voxelEntity.primDistributions.size(), 1.0f);
-    voxelEntity.rotations.resize(voxelEntity.primDistributions.size(), 0.0f);
+    preparePrimitiveCrown(voxelEntity);
+    removeUnusedPrimitiveMeshes(voxelEntity, modelio);
     // 步骤 4：逐放置点建实例并插入体元；没有新增任何体元的实例会在循环内被撤销。
     for (int kinstance = 0; kinstance < voxelEntity.primDistributions.size(); kinstance++) {
         // voxel instance1��change postion,
@@ -2458,16 +2660,14 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
         glm::ivec3 semiRange = glm::vec3{floor(modelio->voxelSize_XZY.x / 2.0+0.5), 0,
                                          floor(modelio->voxelSize_XZY.z / 2.0+0.5)};;
 
-        float scale0 = voxelEntity.scales[kinstance];
-        float angle0 = voxelEntity.rotations[kinstance];
-        glm::vec3 shift = glm::vec3(shift0) - glm::vec3(semiRange);  // (5,0,5)
-
-        //
-        glm::mat4 unit = glm::mat4(1.0f);
-        glm::vec3 scale = glm::vec3(scale0);
-        glm::mat4 angle = glm::rotate(unit, glm::radians(-angle0), glm::vec3(0.0, 1.0, 0.0));
-        // DEFERRED[中] Bug: 旋转矩阵 angle 计算后未使用；scale*translate 的顺序使平移量也被缩放；而体元插入只用 shift0+localVoxel，完全不考虑 scale/rotation，scale≠1 或 rotation≠0 时实例矩阵与 NanoVDB 体元位置不一致；建议：基元明确不支持缩放/旋转（校验并报错），或按 OBJ 路径用 translate*rotate*scale 并逆映射体元。
-        glm::mat4 mat = glm::scale(unit, scale) * glm::translate(unit, shift);
+        const voxel_placement::Transform transform(voxelEntity.scales[kinstance], voxelEntity.rotations[kinstance]);
+        if (!transform.identity()) {
+            if (isParticipatingMedium)
+                throw std::runtime_error("A fire/fog primitive cannot be rotated or scaled: " + voxelEntity.primitiveName);
+            addTransformedCrown(*modelio, acc, currentVoxelModel1, meshlink1, transform, shift0);
+            continue;
+        }
+        const glm::mat4 mat = glm::translate(glm::mat4(1), glm::vec3(shift0 - semiRange));
 
         Instance instance1{};
         instance1.meshId = static_cast<uint32_t>(n_modelmesh);
@@ -2546,7 +2746,7 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
         //LOGI(info.c_str());
         // float tt = acc.getValue(nanovdb::Coord(24, 0, 24));
     }
-    n_modelmesh++;
+    n_modelmesh = static_cast<int>(meshio->primMeshes.size());
     return true;
 }
 
@@ -2808,8 +3008,7 @@ bool Scene::createPrimObj_Building(PrimEntity & voxelEntity,nanovdb::GridBuilder
 
     // instance
 
-    voxelEntity.scales.resize(voxelEntity.primDistributions.size(), 1.0f);
-    voxelEntity.rotations.resize(voxelEntity.primDistributions.size(), 0.0f);
+    removeUnusedPrimitiveMeshes(voxelEntity, modelio);
     // 步骤 4：逐放置点建墙/屋顶实例（共用同一变换矩阵）并写体元。位置单位为米，
     //       水平坐标除以 stepsize_surface 得格点，高度 = 放置高度 + DEM 地面高度。
     for (int kinstance = 0; kinstance < voxelEntity.primDistributions.size(); kinstance++) {
@@ -2829,16 +3028,13 @@ bool Scene::createPrimObj_Building(PrimEntity & voxelEntity,nanovdb::GridBuilder
         glm::ivec3 semiRange = glm::vec3{floor(modelio->voxelSize_XZY.x / 2.0+0.5), 0,
                                          floor(modelio->voxelSize_XZY.z / 2.0+0.5)};;
 
-        float scale0 = voxelEntity.scales[kinstance];
-        float angle0 = voxelEntity.rotations[kinstance];
-        glm::vec3 shift = glm::vec3(shift0) - glm::vec3(semiRange);  // (5,0,5)
-
-        //
-        glm::mat4 unit = glm::mat4(1.0f);
-        glm::vec3 scale = glm::vec3(scale0);
-        glm::mat4 angle = glm::rotate(unit, glm::radians(-angle0), glm::vec3(0.0, 1.0, 0.0));
-        // DEFERRED[中] Bug: 旋转矩阵 angle 计算后未使用；scale*translate 的顺序使平移量也被缩放；而体元插入只用 shift0+localVoxel，完全不考虑 scale/rotation，scale≠1 或 rotation≠0 时实例矩阵与 NanoVDB 体元位置不一致；建议：基元明确不支持缩放/旋转（校验并报错），或按 OBJ 路径用 translate*rotate*scale 并逆映射体元。
-        glm::mat4 mat = glm::scale(unit, scale) * glm::translate(unit, shift);
+        const voxel_placement::Transform transform(voxelEntity.scales[kinstance], voxelEntity.rotations[kinstance]);
+        if (!transform.identity()) {
+            addTransformedBuilding(*modelio, acc, currentVoxelModel1, currentVoxelModel2,
+                                   meshlink1, meshlink2, transform, shift0);
+            continue;
+        }
+        const glm::mat4 mat = glm::translate(glm::mat4(1), glm::vec3(shift0 - semiRange));
 
         Instance instance1{};
         instance1.meshId = static_cast<uint32_t>(n_modelmesh);
@@ -2934,7 +3130,7 @@ bool Scene::createPrimObj_Building(PrimEntity & voxelEntity,nanovdb::GridBuilder
         // float tt = acc.getValue(nanovdb::Coord(24, 0, 24));
     }
     // All placements share the wall and roof meshes created once above.
-    n_modelmesh += 2;
+    n_modelmesh = static_cast<int>(meshio->primMeshes.size());
     return true;
 }
 
@@ -3242,23 +3438,8 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
 
 
 
-    // 步骤 2：放置点来自文件时读入位置记录；基元树冠统一不缩放（1）不旋转（0）。
-    if(voxelEntity.isdisFromFile == true){
-        // Primitive crowns are placed unscaled and unrotated.
-        const auto records = Utils::readPositionFile(voxelEntity.distributefile);
-        voxelEntity.primDistributions.resize(records.size());
-        voxelEntity.scales.assign(records.size(), 1.0f);
-        voxelEntity.rotations.assign(records.size(), 0.0f);
-        for (size_t kin = 0; kin < records.size(); ++kin)
-        {
-            voxelEntity.primDistributions[kin] = glm::vec3(records[kin].x, records[kin].y, records[kin].z);
-        }
-    }
-
-    // instance
-
-    voxelEntity.scales.resize(voxelEntity.primDistributions.size(), 1.0f);
-    voxelEntity.rotations.resize(voxelEntity.primDistributions.size(), 0.0f);
+    preparePrimitiveCrown(voxelEntity);
+    removeUnusedPrimitiveMeshes(voxelEntity, modelio);
     // 步骤 3：逐放置点建实例并插入体元；没有新增任何体元的实例随后被撤销。
     for (int kinstance = 0; kinstance < voxelEntity.primDistributions.size(); kinstance++) {
         // voxel instance1��change postion,
@@ -3287,16 +3468,14 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
         glm::ivec3 semiRange = glm::vec3{floor(modelio->voxelSize_XZY.x / 2.0+0.5), 0,
                                          floor(modelio->voxelSize_XZY.z / 2.0+0.5)};;
 
-        float scale0 = voxelEntity.scales[kinstance];
-        float angle0 = voxelEntity.rotations[kinstance];
-        glm::vec3 shift = glm::vec3(shift0) - glm::vec3(semiRange);  // (5,0,5)
-
-        //
-        glm::mat4 unit = glm::mat4(1.0f);
-        glm::vec3 scale = glm::vec3(scale0);
-        glm::mat4 angle = glm::rotate(unit, glm::radians(-angle0), glm::vec3(0.0, 1.0, 0.0));
-        // DEFERRED[中] Bug: 旋转矩阵 angle 计算后未使用；scale*translate 的顺序使平移量也被缩放；而体元插入只用 shift0+localVoxel，完全不考虑 scale/rotation，scale≠1 或 rotation≠0 时实例矩阵与 NanoVDB 体元位置不一致；建议：基元明确不支持缩放/旋转（校验并报错），或按 OBJ 路径用 translate*rotate*scale 并逆映射体元。
-        glm::mat4 mat = glm::scale(unit, scale) * glm::translate(unit, shift);
+        const voxel_placement::Transform transform(voxelEntity.scales[kinstance], voxelEntity.rotations[kinstance]);
+        if (!transform.identity()) {
+            if (isParticipatingMedium)
+                throw std::runtime_error("A fire/fog primitive cannot be rotated or scaled: " + voxelEntity.primitiveName);
+            addTransformedCrown(*modelio, acc, currentVoxelModel1, meshlink1, transform, shift0);
+            continue;
+        }
+        const glm::mat4 mat = glm::translate(glm::mat4(1), glm::vec3(shift0 - semiRange));
 
         Instance instance1{};
         instance1.meshId = static_cast<uint32_t>(n_modelmesh);
@@ -3375,7 +3554,7 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
         //LOGI(info.c_str());
         // float tt = acc.getValue(nanovdb::Coord(24, 0, 24));
     }
-    n_modelmesh++;
+    n_modelmesh = static_cast<int>(meshio->primMeshes.size());
     return true;
 }
 
@@ -3617,8 +3796,7 @@ bool Scene::createPrimObj_Building(PrimEntity & voxelEntity,nanovdb::GridBuilder
 
     // instance
 
-    voxelEntity.scales.resize(voxelEntity.primDistributions.size(), 1.0f);
-    voxelEntity.rotations.resize(voxelEntity.primDistributions.size(), 0.0f);
+    removeUnusedPrimitiveMeshes(voxelEntity, modelio);
     // 步骤 4：逐放置点建墙/屋顶实例（共用同一变换矩阵）并写体元。位置单位为米，
     //       水平坐标除以 stepsize_surface 得格点，高度 = 放置高度 + DEM 地面高度。
     for (int kinstance = 0; kinstance < voxelEntity.primDistributions.size(); kinstance++) {
@@ -3638,16 +3816,13 @@ bool Scene::createPrimObj_Building(PrimEntity & voxelEntity,nanovdb::GridBuilder
         glm::ivec3 semiRange = glm::vec3{floor(modelio->voxelSize_XZY.x / 2.0+0.5), 0,
                                          floor(modelio->voxelSize_XZY.z / 2.0+0.5)};;
 
-        float scale0 = voxelEntity.scales[kinstance];
-        float angle0 = voxelEntity.rotations[kinstance];
-        glm::vec3 shift = glm::vec3(shift0) - glm::vec3(semiRange);  // (5,0,5)
-
-        //
-        glm::mat4 unit = glm::mat4(1.0f);
-        glm::vec3 scale = glm::vec3(scale0);
-        glm::mat4 angle = glm::rotate(unit, glm::radians(-angle0), glm::vec3(0.0, 1.0, 0.0));
-        // DEFERRED[中] Bug: 旋转矩阵 angle 计算后未使用；scale*translate 的顺序使平移量也被缩放；而体元插入只用 shift0+localVoxel，完全不考虑 scale/rotation，scale≠1 或 rotation≠0 时实例矩阵与 NanoVDB 体元位置不一致；建议：基元明确不支持缩放/旋转（校验并报错），或按 OBJ 路径用 translate*rotate*scale 并逆映射体元。
-        glm::mat4 mat = glm::scale(unit, scale) * glm::translate(unit, shift);
+        const voxel_placement::Transform transform(voxelEntity.scales[kinstance], voxelEntity.rotations[kinstance]);
+        if (!transform.identity()) {
+            addTransformedBuilding(*modelio, acc, currentVoxelModel1, currentVoxelModel2,
+                                   meshlink1, meshlink2, transform, shift0);
+            continue;
+        }
+        const glm::mat4 mat = glm::translate(glm::mat4(1), glm::vec3(shift0 - semiRange));
 
         Instance instance1{};
         instance1.meshId = static_cast<uint32_t>(n_modelmesh);
@@ -3743,7 +3918,7 @@ bool Scene::createPrimObj_Building(PrimEntity & voxelEntity,nanovdb::GridBuilder
         // float tt = acc.getValue(nanovdb::Coord(24, 0, 24));
     }
     // All placements share the wall and roof meshes created once above.
-    n_modelmesh += 2;
+    n_modelmesh = static_cast<int>(meshio->primMeshes.size());
     return true;
 }
 

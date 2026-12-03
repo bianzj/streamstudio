@@ -300,10 +300,11 @@ def gauss_newton_engine(evaluate: Callable[[np.ndarray, bool], tuple[np.ndarray,
         u, y, cost, chi2 = u_try, y_try, c_try, chi_try
         lam = max(lam / 10, 1e-6)
         history.append({"u": u.tolist(), "cost": cost, "chi2": chi2, "lambda": lam})
+        if moved > 0.0:
+            _, J, n = evaluate(u, True)
+            runs += n
         if moved < tol:
             break
-        _, J, n = evaluate(u, True)
-        runs += n
     Jw = W @ J[obs_index]
     info = Jw.T @ Jw
     cov = np.linalg.inv(info + np.diag(1.0 / prior_sd_u ** 2))

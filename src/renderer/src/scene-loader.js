@@ -710,34 +710,38 @@ function groundedPreviewPlacement(item, placement, footprint, config) {
   if (!isGroundedObject(item)) return placement
   const z = groundedPlacementHeight(footprint,
     { north: placement.x, east: placement.y, scale: placement.scale, rotation: placement.rotation },
-    (north, east) => terrainHeight(config, north, east))
+    (north, east) => sceneTerrainHeight(config, north, east))
   return { ...placement, z }
 }
 
-// 作用：在场景坐标 (x = 北向, z = 东向，单位 m) 处对 DEM 做双线性插值，返回相对 DEM 最小值的高度（m）。
-// 输入：config.scene.demInfo 的 terrainWidth/terrainHeight/terrainValues（行优先栅格）。
-// 降级：未启用地形、栅格尺寸与数据长度不符时返回 0；缺失/非有限值用 DEM 最小值（高度 0）代替。
-// 结果限制为不小于 0。
-function terrainHeight(config, x, z) {
-  if (!config.scene.terrain) return 0
-  const dem = config.scene.demInfo
+// 地面、对象和编辑共用预览 DEM，缺测样本回到最低高程。
+export function createDemHeightSampler(dem) {
   const width = Math.max(2, Math.round(Number(dem?.terrainWidth) || 0))
   const height = Math.max(2, Math.round(Number(dem?.terrainHeight) || 0))
   const values = Array.isArray(dem?.terrainValues) ? dem.terrainValues : []
-  if (values.length !== width * height) return 0
-  // GeoTIFF columns grow eastward (+Z); row zero is the northern edge (+X).
-  const u = THREE.MathUtils.clamp(Number(z) / Math.max(1, Number(config.scene.y)), 0, 1) * (width - 1)
-  const v = (1 - THREE.MathUtils.clamp(Number(x) / Math.max(1, Number(config.scene.x)), 0, 1)) * (height - 1)
-  const x0 = Math.floor(u), y0 = Math.floor(v)
-  const x1 = Math.min(width - 1, x0 + 1), y1 = Math.min(height - 1, y0 + 1)
+  if (values.length !== width * height) return null
   const fallback = Number.isFinite(Number(dem.minimum)) ? Number(dem.minimum) : 0
   const sample = (column, row) => {
-    const value = Number(values[row * width + column])
+    const raw = values[row * width + column]
+    const value = raw == null ? Number.NaN : Number(raw)
     return Number.isFinite(value) ? value : fallback
   }
-  const top = THREE.MathUtils.lerp(sample(x0, y0), sample(x1, y0), u - x0)
-  const bottom = THREE.MathUtils.lerp(sample(x0, y1), sample(x1, y1), u - x0)
-  return Math.max(0, THREE.MathUtils.lerp(top, bottom, v - y0) - fallback)
+  return (eastFraction, southFraction) => {
+    const u = THREE.MathUtils.clamp(eastFraction, 0, 1) * (width - 1)
+    const v = THREE.MathUtils.clamp(southFraction, 0, 1) * (height - 1)
+    const x0 = Math.floor(u), y0 = Math.floor(v)
+    const x1 = Math.min(width - 1, x0 + 1), y1 = Math.min(height - 1, y0 + 1)
+    const top = THREE.MathUtils.lerp(sample(x0, y0), sample(x1, y0), u - x0)
+    const bottom = THREE.MathUtils.lerp(sample(x0, y1), sample(x1, y1), u - x0)
+    return Math.max(0, THREE.MathUtils.lerp(top, bottom, v - y0) - fallback)
+  }
+}
+
+// north/east 是相对场景西南角的米制坐标，DEM 第 0 行在北边。
+export function sceneTerrainHeight(config, north, east) {
+  if (!config?.scene?.terrain) return 0
+  const surface = createDemHeightSampler(config.scene.demInfo)
+  return surface ? surface(Number(east) / Math.max(0.1, Number(config.scene.y)), 1 - Number(north) / Math.max(0.1, Number(config.scene.x))) : 0
 }
 
 // 作用：每个运动体独立的线性同余随机数（a = 1664525, c = 1013904223, 模 2^32），返回 [0,1)。
@@ -778,7 +782,7 @@ function attachRandomMovement(object, item, placementIndex, config, sceneScale, 
     maxX: worldWidth / 2,
     minZ: -worldDepth / 2,
     maxZ: worldDepth / 2,
-    heightOffset: object.position.y - terrainHeight(config, (object.position.x + worldWidth / 2) / sceneScale, (object.position.z + worldDepth / 2) / sceneScale) * sceneScale,
+    heightOffset: object.position.y - sceneTerrainHeight(config, (object.position.x + worldWidth / 2) / sceneScale, (object.position.z + worldDepth / 2) / sceneScale) * sceneScale,
     sceneScale
   }
   chooseMovementDirection(movement)
@@ -834,9 +838,9 @@ export function updateSceneDynamics(world, deltaSeconds, config) {
     const footprint = object.userData.projectGroundFootprint
     const lift = footprint
       ? groundedPlacementHeight(footprint, { north: sceneX, east: sceneY, scale: object.scale.x / sceneScale, rotation: -THREE.MathUtils.radToDeg(object.rotation.y) },
-        (north, east) => terrainHeight(config, north, east)) * sceneScale
+        (north, east) => sceneTerrainHeight(config, north, east)) * sceneScale
       : movement.heightOffset
-    object.position.y = terrainHeight(config, sceneX, sceneY) * sceneScale + lift
+    object.position.y = sceneTerrainHeight(config, sceneX, sceneY) * sceneScale + lift
   })
 }
 
@@ -962,7 +966,7 @@ export async function loadXmlScene({ api, world, config, log, isCurrent = () => 
           object.userData.projectObject = true
           object.userData.projectGroundFootprint = isGroundedObject(item) ? groundFootprint : null
           object.scale.setScalar(sceneScale * placement.scale)
-          const groundHeight = terrainHeight(config, placement.x, placement.y)
+          const groundHeight = sceneTerrainHeight(config, placement.x, placement.y)
           object.position.set(placement.x * sceneScale - worldWidth / 2, (placement.z + groundHeight) * sceneScale, placement.y * sceneScale - worldDepth / 2)
           object.rotation.y = -THREE.MathUtils.degToRad(placement.rotation)
           object.userData.projectObjectIndex = itemIndex
@@ -985,7 +989,7 @@ export async function loadXmlScene({ api, world, config, log, isCurrent = () => 
           object.userData.projectGroundFootprint = isGroundedObject(item) ? groundFootprint : null
           object.userData.kind = String(item.type).toLowerCase().includes('build') ? 'building' : 'vegetation'
           object.scale.multiplyScalar(sceneScale * placement.scale)
-          const groundHeight = terrainHeight(config, placement.x, placement.y)
+          const groundHeight = sceneTerrainHeight(config, placement.x, placement.y)
           object.position.set(placement.x * sceneScale - worldWidth / 2, (placement.z + groundHeight) * sceneScale + object.scale.y / 2, placement.y * sceneScale - worldDepth / 2)
           object.rotation.y = -THREE.MathUtils.degToRad(placement.rotation)
           object.userData.projectObjectIndex = itemIndex

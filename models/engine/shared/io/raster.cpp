@@ -131,6 +131,15 @@ std::vector<float> readBand(GDALDataset& dataset, int band, const Grid& grid, co
     int hasNoData = 0;
     const double noData = raster->GetNoDataValue(&hasNoData);
     if (hasNoData) for (auto& value : values) if (value == static_cast<float>(noData)) value = kNaN;
+    const int maskFlags = raster->GetMaskFlags();
+    if (!(maskFlags & GMF_ALL_VALID) && !(maskFlags == GMF_NODATA && hasNoData)) {
+        std::vector<unsigned char> validity(values.size());
+        auto* mask = raster->GetMaskBand();
+        if (!mask || mask->RasterIO(GF_Read, 0, 0, grid.width, grid.height, validity.data(), grid.width, grid.height,
+                                    GDT_Byte, 0, 0) != CE_None)
+            throw std::runtime_error(label + "有效性掩膜读取失败");
+        for (size_t i = 0; i < values.size(); ++i) if (validity[i] == 0) values[i] = kNaN;
+    }
     // Packed integer products (e.g. MODIS LAI stored ×10) declare scale/offset; apply them after the nodata test.
     int hasScale = 0, hasOffset = 0;
     const double scale = raster->GetScale(&hasScale);

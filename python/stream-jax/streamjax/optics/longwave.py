@@ -8,7 +8,7 @@ Entry functions (``optics.longwave@fe``; sources ``H:shader/faceteb/energy.comp:
 
 Settings: ``const.stefan_boltzmann``, ``limit.emission_temperature_min`` / ``_max``,
 ``limit.emissivity_min`` / ``_max``. Kinks: the clip of ``emissivity`` and the
-clamps of ``emission`` have zero one-sided slopes outside their ranges. HiStream shares the hemispherical formula.
+clamps of ``emission`` have zero one-sided slopes outside their ranges. stream-engine shares the hemispherical formula.
 Its host emission path first bounds the individual reflectance and transmittance, as in ``makeEnergyLongwaveOptics``.
 ``emissivity(variant="st")`` uses the STREAM thermal imaging limits. Its energy balance takes the broadband leaf
 emissivity as an independent input.

@@ -164,8 +164,8 @@ public:
     int rtSampler{kRaytracingDefaultSampler};
     // Variance-adaptive sampling (pilot pass + refinement pass, offline.rgen AdaptivePass).
     bool rtAdaptive{false};
-    int adaptiveTile{1};   // HISTREAM_RT_ADAPTIVE_TILE (1 = per-pixel allocation; larger = coherent tiles)
-    float adaptiveScoutFraction{0.25f}; // HISTREAM_RT_ADAPTIVE_SCOUT: scout samples as a fraction of the budget
+    int adaptiveTile{1};   // STREAM_ENGINE_RT_ADAPTIVE_TILE (1 = per-pixel allocation; larger = coherent tiles)
+    float adaptiveScoutFraction{0.25f}; // STREAM_ENGINE_RT_ADAPTIVE_SCOUT: scout samples as a fraction of the budget
     bool isTemperature;
     bool isDisplay;
     bool isImage;

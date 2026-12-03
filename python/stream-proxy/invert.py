@@ -43,6 +43,8 @@ def main() -> int:
     meta = json.loads((Path(args.model) / "surrogate.json").read_text(encoding="utf-8"))
     te = S.load_jsonl(args.test, include_unconverged=args.include_unconverged)
     names = model.names
+    if te["names"] != names or te["param_names"] != model.param_names:
+        ap.error("测试集的参数或输出顺序与代理模型不一致")
     u_true = te["u"][args.index]
     y_true = te["y"][args.index]
 
@@ -53,13 +55,13 @@ def main() -> int:
     y_obs = y_true[sel] + rng.normal(0.0, sigma)
     # 代理误差：缺省用训练集交叉验证残差的完整协方差（train_surrogate.py 生成 cv_residuals.npy；
     # 统计 OSSE 表明它略保守），没有时退回测试集 RMSE（对角，会偏窄）。
-    cv_file = Path(args.model) / "cv_residuals.npy"
-    if cv_file.exists():
-        cov = S.model_error_covariance(np.load(cv_file))
+    residuals = S.load_cv_residuals(Path(args.model), names)
+    if residuals is not None:
+        cov = S.model_error_covariance(residuals)
         model_error = {"cov_model": cov[np.ix_(sel, sel)]}
         print(f"代理误差：交叉验证残差协方差（相关矩阵收缩强度 {S.model_error_covariance.last_shrinkage:.2f}）")
     else:
-        print("提示：模型目录没有 cv_residuals.npy，代理误差退回测试集 RMSE（对角，后验可能偏窄）")
+        print("提示：没有与当前权重匹配的交叉验证残差，代理误差退回测试集 RMSE（对角，后验可能偏窄）")
         model_error = {"sigma_model": np.array([meta["metrics"]["rmse"][names[i]] for i in sel])}
 
     free = args.free.split(",") if args.free else [p.name for p in P.PARAMS if p.role == "state"]

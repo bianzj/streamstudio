@@ -22,7 +22,10 @@
 //   所有 Vulkan 调用均同步提交并等待（endCommands），错误一律抛异常。
 // ==========================================================================
 
+#include "../io/engine_environment.h"
 #include "facetrt_vulkan.h"
+#include "../../raytracing/cpu_ray_bvh.h"
+#include "../compute/cpu_executor.h"
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +41,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <omp.h>
 
 namespace facetvk {
 namespace {
@@ -48,8 +52,11 @@ constexpr uint64_t kEmptyEdgeKey = std::numeric_limits<uint64_t>::max();
 // Highest per-pixel fragment count the visibility shaders can resolve
 // (MAX_FRAGMENTS in visibility_resolve.comp / direct_resolve.comp).
 constexpr uint32_t kMaximumRasterLayers = 256;
-// Default of HISTREAM_FACET_GRAPH_BUILD: build the CSR on the GPU (graph_build.comp).
+// Default of STREAM_ENGINE_FACET_GRAPH_BUILD: build the CSR on the GPU (graph_build.comp).
 constexpr bool kGraphBuildDefaultGpu = true;
+constexpr size_t kVisibilityRayOrigins = 3U;
+constexpr size_t kVisibilityRayDirections = 24U;
+constexpr uint32_t kVisibilityRaySamples = kVisibilityRayOrigins * kVisibilityRayDirections;
 
 // Destroys a shader module on scope exit, including pipeline-creation failures.
 struct ShaderModuleGuard {
@@ -128,6 +135,176 @@ std::array<int, 2> periodicTileOffset(uint32_t index)
 }
 
 } // namespace
+
+uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Config& config,
+                                   std::vector<uint32_t>& denominators, std::vector<uint32_t>& skyCounts,
+                                   std::vector<uint32_t>& groundCounts, std::vector<uint32_t>& rowOffsets,
+                                   std::vector<CsrEdge>& edges)
+{
+    const size_t sides = denominators.size();
+    if (vertices.size() % 3U != 0U || sides != vertices.size() / 3U * 2U || skyCounts.size() != sides ||
+        groundCounts.size() != sides || rowOffsets.size() != sides + 1U || rowOffsets.back() != edges.size())
+        throw std::invalid_argument("Facet visibility samples and CSR sizes do not match");
+    std::vector<uint32_t> missing;
+    for (uint32_t side = 0; side < sides; ++side) {
+        if (denominators[side] != 0U || groundCounts[side] == kInactiveSide) continue;
+        // 分母为 0 的侧可能已有边：边表是无向的，权重来自相邻两个片元，而分母只计中心瓦片片元。
+        // 周期边界下小面元只在复制瓦片里被栅格化时就会出现这种行。分母为 0 时求解不读这一行
+        // （radiosity/incident 的 incoming 直接返回 0），补采样成功后整行替换，失败则原样保留。
+        missing.push_back(side);
+    }
+    if (missing.empty()) return 0U;
+
+    using namespace histream::raytracing;
+    std::vector<std::vector<Triangle>> meshes(1);
+    auto& triangles = meshes.front();
+    triangles.resize(vertices.size() / 3U);
+    for (size_t facet = 0; facet < triangles.size(); ++facet)
+        for (size_t corner = 0; corner < 3U; ++corner)
+            for (size_t axis = 0; axis < 3U; ++axis)
+                triangles[facet].vertices[corner][axis] = vertices[facet * 3U + corner].position[axis];
+    std::vector<Instance> instances(std::min(config.periodicNeighborCount, 20U) + 1U);
+    for (uint32_t tile = 1; tile < instances.size(); ++tile) {
+        const auto offset = periodicTileOffset(tile);
+        const double dx = static_cast<double>(offset[0]) * config.periodicSizeX;
+        const double dz = static_cast<double>(offset[1]) * config.periodicSizeZ;
+        instances[tile].localToWorld.rows[0][3] = dx;
+        instances[tile].localToWorld.rows[2][3] = dz;
+        instances[tile].worldToLocal.rows[0][3] = -dx;
+        instances[tile].worldToLocal.rows[2][3] = -dz;
+    }
+    const TriangleBvh tree(std::move(meshes), std::move(instances));
+
+    std::array<std::array<Vector3, kVisibilityRayDirections>, kVisibilityRayOrigins> localDirections{};
+    for (size_t p = 0; p < kVisibilityRayOrigins; ++p) {
+        for (size_t n = 0; n < kVisibilityRayDirections; ++n) {
+            // Uniform points in the projected disk give equal cosine weights.
+            const double radial = (static_cast<double>(n) + 0.5) / kVisibilityRayDirections;
+            const double azimuth = 6.283185307179586 * (n * 0.618033988749895 + p / 3.0);
+            const double radius = std::sqrt(radial);
+            localDirections[p][n] = {radius * std::cos(azimuth), radius * std::sin(azimuth), std::sqrt(1.0 - radial)};
+        }
+    }
+    struct SupplementalRow {
+        uint32_t sky{}, ground{};
+        std::vector<CsrEdge> neighbors;
+    };
+    std::vector<SupplementalRow> supplemental(missing.size());
+    constexpr size_t grain = 64U;
+    const int threads = std::min(omp_get_max_threads(), static_cast<int>((missing.size() + grain - 1U) / grain));
+    histream::cpu::parallelRanges(missing.size(), grain, threads, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const uint32_t side = missing[i];
+            const uint32_t facet = side / 2U;
+            const Vertex* v = &vertices[size_t(facet) * 3U];
+            std::array<float, 3> ab{}, ac{}, normal{};
+            for (size_t axis = 0; axis < 3U; ++axis) {
+                ab[axis] = v[1].position[axis] - v[0].position[axis];
+                ac[axis] = v[2].position[axis] - v[0].position[axis];
+                normal[axis] = (side & 1U) ? -v[0].normal[axis] : v[0].normal[axis];
+            }
+            const auto cross = cross3(ab, ac);
+            if (!(dot3(cross, cross) > 0.0f) || !(dot3(normal, normal) > 1.0e-16f)) continue;
+            normal = normalize3(normal);
+            const auto tangent = normalize3(cross3(normal, std::abs(normal[1]) < 0.9f
+                ? std::array<float, 3>{0.0f, 1.0f, 0.0f} : std::array<float, 3>{1.0f, 0.0f, 0.0f}));
+            const auto bitangent = cross3(normal, tangent);
+
+            auto& row = supplemental[i];
+            std::array<uint32_t, kVisibilityRaySamples> seen{};
+            size_t hits = 0;
+            for (size_t p = 0; p < kVisibilityRayOrigins; ++p) {
+                Ray ray;
+                for (size_t axis = 0; axis < 3U; ++axis)
+                    ray.origin[axis] = (4.0 * v[p].position[axis] + v[(p + 1) % 3U].position[axis] +
+                                        v[(p + 2) % 3U].position[axis]) / 6.0;
+                ray.minimum = 64.0 * std::numeric_limits<double>::epsilon() *
+                    std::max({1.0, std::abs(ray.origin[0]), std::abs(ray.origin[1]), std::abs(ray.origin[2])});
+                for (const auto& local : localDirections[p]) {
+                    for (size_t axis = 0; axis < 3U; ++axis)
+                        ray.direction[axis] = tangent[axis] * local[0] + bitangent[axis] * local[1] + normal[axis] * local[2];
+                    const auto hit = tree.closestHit(ray);
+                    if (!hit) {
+                        ++(ray.direction[1] < 0.0 ? row.ground : row.sky);
+                        continue;
+                    }
+                    const auto& hitNormal = vertices[hit->triangle * 3U].normal;
+                    const double facing = hitNormal[0] * ray.direction[0] + hitNormal[1] * ray.direction[1] +
+                                          hitNormal[2] * ray.direction[2];
+                    const uint32_t neighbor = static_cast<uint32_t>(hit->triangle * 2U) + (facing > 0.0 ? 1U : 0U);
+                    if (groundCounts[neighbor] == kInactiveSide) ++row.ground;
+                    else seen[hits++] = neighbor;
+                }
+            }
+            std::sort(seen.begin(), seen.begin() + hits);
+            for (size_t h = 0; h < hits; ++h) {
+                if (!row.neighbors.empty() && row.neighbors.back().neighbor == seen[h]) ++row.neighbors.back().count;
+                else row.neighbors.push_back({seen[h], 1U});
+            }
+        }
+    });
+
+    // Keep measured rows and counts unchanged. Supplemental rows estimate only the
+    // receiving side, avoiding a new sample weight on already-measured neighbors.
+    const auto filled = [](const SupplementalRow& row) {
+        return row.sky != 0U || row.ground != 0U || !row.neighbors.empty();
+    };
+    uint32_t resampled = 0;
+    bool staleEdges = false;
+    for (size_t i = 0; i < missing.size(); ++i) {
+        if (!filled(supplemental[i])) continue;
+        ++resampled;
+        staleEdges = staleEdges || rowOffsets[missing[i]] != rowOffsets[missing[i] + 1U];
+    }
+    if (resampled == 0U) return 0U;
+
+    // 被整行替换的侧若已有（求解从不读取的）边，先原地向前压缩删掉，后面的扩展只需处理空行。
+    if (staleEdges) {
+        size_t write = rowOffsets[0], next = 0;
+        for (size_t side = 0; side < sides; ++side) {
+            const size_t begin = rowOffsets[side], end = rowOffsets[side + 1U];
+            const bool replace = next < missing.size() && missing[next] == side && filled(supplemental[next]);
+            if (next < missing.size() && missing[next] == side) ++next;
+            rowOffsets[side] = static_cast<uint32_t>(write);
+            if (replace) continue;
+            if (write != begin) std::move(edges.begin() + begin, edges.begin() + end, edges.begin() + write);
+            write += end - begin;
+        }
+        rowOffsets[sides] = static_cast<uint32_t>(write);
+        edges.resize(write);
+    }
+
+    size_t totalEdges = edges.size();
+    for (size_t i = 0; i < missing.size(); ++i) totalEdges += supplemental[i].neighbors.size();
+    if (totalEdges > std::numeric_limits<uint32_t>::max())
+        throw std::length_error("Supplemented facet visibility graph exceeds the CSR index range");
+
+    // Expand CSR in-place from the end, without a second copy of the measured graph.
+    size_t next = missing.size(), writeEnd = totalEdges;
+    size_t oldEnd = edges.size();
+    edges.resize(totalEdges);
+    rowOffsets.back() = static_cast<uint32_t>(totalEdges);
+    for (size_t side = sides; side-- > 0U;) {
+        const size_t oldBegin = rowOffsets[side];
+        const SupplementalRow* row = next != 0U && side == missing[next - 1U] ? &supplemental[--next] : nullptr;
+        if (row && filled(*row)) {
+            // 该行已在上面清空，这里只写入补采样结果。
+            denominators[side] = kVisibilityRaySamples;
+            skyCounts[side] = row->sky;
+            groundCounts[side] = row->ground;
+            std::copy_backward(row->neighbors.begin(), row->neighbors.end(), edges.begin() + writeEnd);
+            writeEnd -= row->neighbors.size();
+        } else {
+            // 已测量的行，以及补采样没有结果、原样保留的缺采样行。
+            if (writeEnd != oldEnd)
+                std::move_backward(edges.begin() + oldBegin, edges.begin() + oldEnd, edges.begin() + writeEnd);
+            writeEnd -= oldEnd - oldBegin;
+        }
+        rowOffsets[side] = static_cast<uint32_t>(writeEnd);
+        oldEnd = oldBegin;
+    }
+    return resampled;
+}
 
 // 模块：GPU 枚举与排序。
 // 筛选条件：非 CPU 类型设备；支持 shaderInt64、shaderBufferInt64Atomics、
@@ -299,29 +476,29 @@ void FacetrtVulkan::initialize(const Config& config, const std::string& shaderDi
     }
     m_config = config;
     m_shaderDirectory = shaderDirectory;
-    // Visibility backend: Config default, overridden by HISTREAM_FACET_VISIBILITY.
+    // Visibility backend: Config default, overridden by STREAM_ENGINE_FACET_VISIBILITY.
     m_requestedBackend = config.visibilityBackend;
-    if (const char* requested = std::getenv("HISTREAM_FACET_VISIBILITY")) {
+    if (const char* requested = stream_engine::environment("STREAM_ENGINE_FACET_VISIBILITY")) {
         const std::string value = requested;
         if (value == "raster") m_requestedBackend = VisibilityBackend::Raster;
         else if (value == "rayquery" || value == "ray-query") m_requestedBackend = VisibilityBackend::RayQuery;
         else if (value == "auto") m_requestedBackend = VisibilityBackend::Auto;
         else if (!value.empty())
-            throw std::invalid_argument("HISTREAM_FACET_VISIBILITY must be raster, rayquery or auto");
+            throw std::invalid_argument("STREAM_ENGINE_FACET_VISIBILITY must be raster, rayquery or auto");
     }
-    const char* validate = std::getenv("HISTREAM_FACET_VALIDATE_VISIBILITY");
+    const char* validate = stream_engine::environment("STREAM_ENGINE_FACET_VALIDATE_VISIBILITY");
     m_validateVisibility = validate != nullptr && *validate != '\0' && std::strcmp(validate, "0") != 0;
     m_backendLogged = false;
-    // Graph construction: HISTREAM_FACET_GRAPH_BUILD=gpu|cpu (default gpu); HISTREAM_FACET_VALIDATE_GRAPH=1
+    // Graph construction: STREAM_ENGINE_FACET_GRAPH_BUILD=gpu|cpu (default gpu); STREAM_ENGINE_FACET_VALIDATE_GRAPH=1
     // builds both and compares them bit for bit.
     m_graphBuildGpu = kGraphBuildDefaultGpu;
-    if (const char* requested = std::getenv("HISTREAM_FACET_GRAPH_BUILD")) {
+    if (const char* requested = stream_engine::environment("STREAM_ENGINE_FACET_GRAPH_BUILD")) {
         const std::string value = requested;
         if (value == "gpu") m_graphBuildGpu = true;
         else if (value == "cpu") m_graphBuildGpu = false;
-        else if (!value.empty()) throw std::invalid_argument("HISTREAM_FACET_GRAPH_BUILD must be gpu or cpu");
+        else if (!value.empty()) throw std::invalid_argument("STREAM_ENGINE_FACET_GRAPH_BUILD must be gpu or cpu");
     }
-    const char* validateGraph = std::getenv("HISTREAM_FACET_VALIDATE_GRAPH");
+    const char* validateGraph = stream_engine::environment("STREAM_ENGINE_FACET_VALIDATE_GRAPH");
     m_validateGraph = validateGraph != nullptr && *validateGraph != '\0' && std::strcmp(validateGraph, "0") != 0;
     createContext();
     resolveVisibilityBackend();
@@ -334,7 +511,7 @@ void FacetrtVulkan::initialize(const Config& config, const std::string& shaderDi
 bool FacetrtVulkan::probeRayQuerySupport(VkPhysicalDevice device) const
 {
     // Test hook: pretend the device lacks ray query (exercises the raster fallback).
-    if (const char* forced = std::getenv("HISTREAM_FACET_FORCE_NO_RAYQUERY");
+    if (const char* forced = stream_engine::environment("STREAM_ENGINE_FACET_FORCE_NO_RAYQUERY");
         forced != nullptr && *forced != '\0' && std::strcmp(forced, "0") != 0)
         return false;
     VkPhysicalDeviceProperties properties{};
@@ -810,11 +987,11 @@ uint32_t FacetrtVulkan::chooseHashCapacity() const
 }
 
 // 作用：A-buffer（片元缓冲）允许占用的显存预算（字节）。
-// 环境变量 HISTREAM_FACET_RASTER_BUDGET_MB（单位 MB，须为正数）优先；
+// 环境变量 STREAM_ENGINE_FACET_RASTER_BUDGET_MB（单位 MB，须为正数）优先；
 // 否则取最大 device-local 堆的 1/4。
 uint64_t FacetrtVulkan::rasterLayerBudgetBytes() const
 {
-    if (const char* requested = std::getenv("HISTREAM_FACET_RASTER_BUDGET_MB")) {
+    if (const char* requested = stream_engine::environment("STREAM_ENGINE_FACET_RASTER_BUDGET_MB")) {
         char* end = nullptr;
         const double megabytes = std::strtod(requested, &end);
         if (end != requested && megabytes > 0.0) {
@@ -1212,7 +1389,7 @@ void FacetrtVulkan::createVisibilityResources()
     constexpr uint64_t kHemisphereDirections = 40ULL;
     const uint64_t visibilityPixels = uint64_t(m_config.rasterWidth) * m_config.rasterHeight;
     if (visibilityPixels > 0 && visibilityPixels > (std::numeric_limits<uint32_t>::max() / (2ULL * kHemisphereDirections))) {
-        throw std::runtime_error("Facet visibility raster is too large for 32-bit counters; reduce HISTREAM_FACET_RASTER_SIZE or the periodic neighbor count");
+        throw std::runtime_error("Facet visibility raster is too large for 32-bit counters; reduce STREAM_ENGINE_FACET_RASTER_SIZE or the periodic neighbor count");
     }
     const uint64_t fragmentCount = m_wantRaster ? pixelCount * m_config.maxFragmentsPerPixel : 1ULL;
     if (fragmentCount > std::numeric_limits<VkDeviceSize>::max() / 8ULL) {
@@ -2196,7 +2373,7 @@ void FacetrtVulkan::destroyGraphBuild()
 // 作用：构建一次可见性图（不含溢出重试，重试见 buildVisibilityGraph）。
 // 输入：一组等立体角权重的方向（指向虚拟相机）；输出：GraphDiagnostics，
 // 并把 CSR 边表、逐 side 分母/天空/地面计数和等效地面保存在成员中，同时建好求解资源。
-// 步骤：1–5) buildRawGraph（光栅或光线查询）；HISTREAM_FACET_VALIDATE_VISIBILITY=1 时再用另一
+// 步骤：1–5) buildRawGraph（光栅或光线查询）；STREAM_ENGINE_FACET_VALIDATE_VISIBILITY=1 时再用另一
 // 后端算一遍并比较；6) 展开为有向边并建 CSR；7) 应用下边界并回传计数；
 // 8) 计算闭合误差诊断；9) 创建求解资源/描述符/管线。
 GraphDiagnostics FacetrtVulkan::buildVisibilityGraphOnce(
@@ -2379,19 +2556,9 @@ GraphDiagnostics FacetrtVulkan::buildVisibilityGraphOnce(
                   << ", scatter/sort/sums " << m_graphStageMs[2] << " ms)";
     std::cout << ", " << diagnostics.directedEdgeCount << " directed edges" << std::endl;
     const auto finalizeBegin = std::chrono::steady_clock::now();
-    // 步骤 7：没有任何 side 有采样则无法求解（报错）；之后应用下边界，
-    // 并把调整后的分母/天空/地面计数写回 GPU。
-    if (std::none_of(m_denominatorCpu.begin(), m_denominatorCpu.end(), [](uint32_t n){return n>0;}))
-        throw std::runtime_error("Visibility raster has no surface samples; radiation results are invalid");
-    // Lower boundary: downward escapes see the equivalent ground and the
-    // soil-facing ground sides leave the solve. The adjusted counts replace
-    // the device copies the solve descriptors read.
+    // 应用下边界，再用面侧射线补采样。调整后的计数供设备和主机求解共用。
     m_ground = applyGroundBoundary(m_geometry, m_firstGroundFacet, m_denominatorCpu,
                                    m_skyCountsCpu, m_groundCountsCpu, diagnostics);
-    // Without any downward escape the per-sweep reduction is skipped: the
-    // sweeps are then exactly those of a scene without a lower boundary.
-    m_groundUsed = std::any_of(m_groundCountsCpu.begin(), m_groundCountsCpu.end(),
-                               [](uint32_t n) { return n != 0U && n != kInactiveSide; });
     uint32_t receivingSides = 0;
     for (uint32_t side = 0; side < surfaceCount(); ++side) {
         if (m_groundCountsCpu[side] == kInactiveSide) continue;
@@ -2400,11 +2567,26 @@ GraphDiagnostics FacetrtVulkan::buildVisibilityGraphOnce(
     }
     diagnostics.receivingSides = receivingSides;
     if (diagnostics.zeroSampleSides != 0U) {
-        std::cout << "facetrt: " << diagnostics.zeroSampleSides << " of " << receivingSides << " receiving sides ("
-                  << 100.0 * diagnostics.zeroSampleSides / std::max(1U, receivingSides)
-                  << "%) have no visibility sample (sub-pixel facets, treated as open sky); a finer "
-                     "HISTREAM_FACET_RASTER_SIZE reduces this" << std::endl;
+        ensureHostCsr();
+        diagnostics.resampledSides = completeMissingVisibility(m_geometry, m_config, m_denominatorCpu,
+            m_skyCountsCpu, m_groundCountsCpu, m_rowOffsetsCpu, m_edgesCpu);
+        if (diagnostics.resampledSides != 0U) {
+            if (m_csrOnDevice) {
+                destroyBuffer(m_rowOffsets);
+                destroyBuffer(m_edges);
+                m_csrOnDevice = false;
+            }
+            m_directedEdgeCount = static_cast<uint32_t>(m_edgesCpu.size());
+            diagnostics.directedEdgeCount = m_directedEdgeCount;
+        }
+        std::cout << "facetrt: " << diagnostics.resampledSides << " of " << diagnostics.zeroSampleSides
+                  << " undersampled receiving sides recovered by surface rays" << std::endl;
     }
+    if (std::none_of(m_denominatorCpu.begin(), m_denominatorCpu.end(), [](uint32_t n) { return n > 0U; }))
+        throw std::runtime_error("Facet visibility graph has no receiving samples");
+    // Skip the per-sweep ground reduction when no receiving row contains downward escapes.
+    m_groundUsed = std::any_of(m_groundCountsCpu.begin(), m_groundCountsCpu.end(),
+                               [](uint32_t n) { return n != 0U && n != kInactiveSide; });
     uploadBuffer(m_denominator, m_denominatorCpu.data(), m_denominatorCpu.size() * sizeof(uint32_t));
     uploadBuffer(m_skyCounts, m_skyCountsCpu.data(), m_skyCountsCpu.size() * sizeof(uint32_t));
     uploadBuffer(m_groundCounts, m_groundCountsCpu.data(), m_groundCountsCpu.size() * sizeof(uint32_t));
@@ -2423,7 +2605,6 @@ GraphDiagnostics FacetrtVulkan::buildVisibilityGraphOnce(
                 visibleCount += m_edgesCpu[index].count;
             }
         }
-        // DEFERRED[中] 物理: 没有任何栅格样本的面（亚像素小面元）被直接跳过，不计入闭合误差；而 incidentIrradiance/incident.comp 中此类面直接取 skyRadiosity（视为全开阔天空），对冠层内部被遮挡的小面元会系统性高估入射辐射；建议：统计并报告 denominator==0 的面元数，对其用邻近面/抖动多采样估计，而不是默认全天空。
         if (m_denominatorCpu[side] == 0U) {
             continue;
         }
@@ -2473,7 +2654,7 @@ std::vector<float> FacetrtVulkan::computeSunlitFraction(const Direction& sunDire
     }
 }
 
-// 作用：用主后端算太阳可见比例；HISTREAM_FACET_VALIDATE_VISIBILITY=1 时再用另一后端算一遍，
+// 作用：用主后端算太阳可见比例；STREAM_ENGINE_FACET_VALIDATE_VISIBILITY=1 时再用另一后端算一遍，
 // 打印逐 side 比例差（仅两者都有样本的 side）。
 std::vector<float> FacetrtVulkan::computeSunlitFractionOnce(const Direction& sunDirection)
 {
@@ -3171,7 +3352,7 @@ SolveResult FacetrtVulkan::solveAccelerated(
 // 作用：CPU 版入射辐照度（GPU 已有结果 solution.incident 时直接返回）。
 // 公式：E = max(0, [N_sky·L_sky + N_ground·L_ground + Σ_j count_j·B_j] / N + E_direct)，
 // 其中 N 为该 side 的采样总数（denominator），B_j 为邻接 side 的辐射度。
-// 分母为 0（无栅格样本）的 side 按全天空处理（diffuse = skyRadiosity，见 buildVisibilityGraphOnce 中的 DEFERRED 说明）；
+// 分母仍为 0 的退化侧没有漫射项；
 // 失效的地面背侧只取直射项。
 std::vector<float> FacetrtVulkan::incidentIrradiance(
     const SolveResult& solution,
@@ -3202,7 +3383,7 @@ std::vector<float> FacetrtVulkan::incidentIrradiance(
             irradiance[side] = std::max(0.0f, optics[side].directIrradiance);
             continue;
         }
-        double diffuse = skyRadiosity;
+        double diffuse = 0.0;
         const uint32_t denominator = m_denominatorCpu[side];
         if (denominator != 0U) {
             diffuse = static_cast<double>(m_skyCountsCpu[side]) *

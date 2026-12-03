@@ -57,7 +57,7 @@ layout(push_constant) uniform EnergyPush {
 // Stefan–Boltzmann 常数（W m-2 K-4）；energy_math.glsl 依赖 SIGMA、P、pc。
 #include "../facet_thermal_shared.h"
 const float SIGMA=kStefanBoltzmann;
-// 2026-11-28 HiStream / STREAM 统一（与 src/base/physical_constants.h 一致）：cp = 1004（原 1005），
+// 2026-11-28 stream-engine / STREAM 统一（与 src/base/physical_constants.h 一致）：cp = 1004（原 1005），
 // ε = M_H2O/M_air = 18/28.96（原 0.622），单元温度限幅 [175, 380] K（原 [220, 360]）。
 const float CP_AIR=1004.0;
 const float VAPOR_RATIO=0.6215469613259669;

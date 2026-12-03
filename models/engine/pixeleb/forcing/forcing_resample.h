@@ -79,11 +79,12 @@ struct RecordsCoverResult {
 
 // The single decision rule behind recordsCover and Pack::channelCovers (era5.cpp): flux intervals must cover every hour (h - 1, h];
 // instants need a record at or before `first`, one at or after `last` and no gap above maxGapHours between them. The first problem is returned.
+inline constexpr double kInstantRadiationShiftHours = 0.5;
 RecordsCoverResult checkRecordsCover(const ForcingChannel& channel, double stepHours, const std::vector<double>& times, bool flux,
-                                     double maxGapHours, int64_t first, int64_t last);
+                                     double maxGapHours, int64_t first, int64_t last, double instantTimeShift = 0.0);
 
 // Do the records of one channel cover [first, last]? Flux intervals must cover every hour (h - 1, h]; instants need a record at or before
 // `first`, one at or after `last` and no gap above maxGapHours between them. `why` names the first problem.
 bool recordsCover(const ForcingChannel& channel, double stepHours, const std::vector<double>& times, bool flux, double maxGapHours,
-                  int64_t first, int64_t last, std::string& why);
+                  int64_t first, int64_t last, std::string& why, double instantTimeShift = 0.0);
 }  // namespace stream

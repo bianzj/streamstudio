@@ -7,7 +7,7 @@
 //   3. chooseFile：浏览器文件选择对话框，读取文本内容
 //   4. webApi：工程/示例/导入/保存/结果读取与对比/运行控制/仿真事件订阅
 // 数据流：界面模块 → webApi → server.mjs 中的 HTTP 接口；仿真进度经 SSE（/api/events）推回
-// 关系：自定义引擎路径通过 storage.js 的 appStorage 保存（键 histreamExecutable）
+// 关系：自定义引擎路径通过 storage.js 的 appStorage 保存（键 streamStudioExecutable）
 // ==========================================================================
 
 import { appStorage } from './storage.js'
@@ -79,12 +79,12 @@ export const webApi = {
   // 说明：用 window.prompt 输入自定义引擎路径并存入 appStorage；留空则清除；取消返回 null。
   chooseExecutable: async (message) => {
     let value
-    try { value = window.prompt(message, appStorage.getItem('histreamExecutable') || '') }
+    try { value = window.prompt(message, appStorage.getItem('streamStudioExecutable') || '') }
     catch { throw new Error('当前窗口不支持输入对话框，请在浏览器模式（npm start 后访问 http://127.0.0.1:4173）中设置自定义引擎路径') }
     if (value === null || value === undefined) return null
     const path = String(value).trim()
-    if (path) appStorage.setItem('histreamExecutable', path)
-    else appStorage.removeItem('histreamExecutable')
+    if (path) appStorage.setItem('streamStudioExecutable', path)
+    else appStorage.removeItem('streamStudioExecutable')
     return path
   },
   chooseXml: async (mode) => {
@@ -115,8 +115,8 @@ export const webApi = {
     body: JSON.stringify({ path, band })
   }),
   compareResults: (firstPath, secondPath, band = 0, maxScatterPoints = 4000) => post('/api/results/change', { firstPath, secondPath, band, maxScatterPoints }),
-  histreamProxyInfo: () => request('/api/histream-proxy/info'),
-  runHistreamProxy: (data) => post('/api/histream-proxy/run', data),
+  sceneProxyInfo: () => request('/api/scene-proxy/info'),
+  runSceneProxy: (data) => post('/api/scene-proxy/run', data),
   run: (data) => post('/api/run', data),
   preflight: (data) => post('/api/run/preflight', data),
   stop: () => post('/api/stop'),

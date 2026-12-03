@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import torch
@@ -25,17 +28,75 @@ def load_jsonl(path: str | Path, include_unconverged: bool = False) -> dict:
     """include_unconverged：保留整次运行未全部收敛的样本。日循环里下午少数节点在 60 次（引擎上限 100 次）
     耦合迭代内不收敛，原因是个别面元在 2 W m-2 阈值附近振荡；实测 60 与 100 次的类别均值差 < 5e-5 K、
     < 5e-4 W m-2，所以这类样本对类别均值观测是可用的。"""
-    rows = [json.loads(l) for l in Path(path).read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
+    if not rows:
+        raise ValueError(f"{path}: 没有样本")
+    parameter_names = list(rows[0]["theta"])
+    names = rows[0]["names"]
+    seen = set()
+    for row in rows:
+        index = row["id"]
+        if type(index) is not int or index < 0 or index in seen:
+            raise ValueError(f"{path}: 无效或重复的样本 id {index}")
+        if row["names"] != names or len(row["y"]) != len(names):
+            raise ValueError(f"{path}: 样本 {index} 输出 names 或数量不一致")
+        if list(row["theta"]) != parameter_names or len(row["u"]) != len(parameter_names):
+            raise ValueError(f"{path}: 样本 {index} 参数顺序或数量不一致")
+        seen.add(index)
     if not include_unconverged:
         rows = [r for r in rows if r.get("converged", True)]   # 未收敛点不进训练/测试
+    if not rows:
+        raise ValueError(f"{path}: 没有可用的收敛样本")
     rows.sort(key=lambda r: r["id"])
-    P.set_space_for(list(rows[0]["theta"].keys()))             # 数据记录了它所用的参数空间
+    P.set_space_for(parameter_names)
     return {
         "u": np.array([r["u"] for r in rows], dtype=np.float64),
         "y": np.array([r["y"] for r in rows], dtype=np.float64),
-        "names": rows[0]["names"],
+        "names": names,
+        "param_names": parameter_names,
         "ids": [r["id"] for r in rows],
     }
+
+
+def _publish_cache_file(path: Path, data: bytes) -> None:
+    stream = NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def save_cv_residuals(directory: Path, names: list[str], residuals: np.ndarray) -> None:
+    stream = BytesIO()
+    np.save(stream, residuals, allow_pickle=False)
+    data = stream.getvalue()
+    metadata = {
+        "names": names,
+        "weights_sha256": sha256((directory / "surrogate.pt").read_bytes()).hexdigest(),
+        "residuals_sha256": sha256(data).hexdigest(),
+    }
+    _publish_cache_file(directory / "cv_residuals.npy", data)
+    _publish_cache_file(directory / "cv_residuals.json", json.dumps(metadata).encode("utf-8"))
+
+
+def load_cv_residuals(directory: Path, names: list[str]) -> np.ndarray | None:
+    try:
+        metadata = json.loads((directory / "cv_residuals.json").read_text(encoding="utf-8"))
+        data = (directory / "cv_residuals.npy").read_bytes()
+        weights_sha256 = sha256((directory / "surrogate.pt").read_bytes()).hexdigest()
+        if metadata != {"names": names, "weights_sha256": weights_sha256,
+                        "residuals_sha256": sha256(data).hexdigest()}:
+            return None
+        result = np.load(BytesIO(data), allow_pickle=False)
+    except (FileNotFoundError, ValueError, EOFError):
+        return None
+    if result.ndim != 2 or result.shape[1] != len(names) or not np.isfinite(result).all():
+        return None
+    return result
 
 
 class Net(nn.Module):

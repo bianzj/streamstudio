@@ -190,7 +190,7 @@ struct ImageConfig {
     // "moisture": soil conductivity / heat capacity from the pixel soil moisture (Johansen, coarse soil);
     // "constant": soilConductivity / soilVolumetricCapacity for every soil pixel.
     bool soilThermalFromMoisture = false;
-    double soilHeatFraction = 0.35;  // 2026-11-28 统一：0.25 → 0.35（与 HiStream 的 GST、FacetEB 直接法相同）
+    double soilHeatFraction = 0.35;  // 2026-11-28 统一：0.25 → 0.35（与 stream-engine 的 GST、FacetEB 直接法相同）
     int solarBinWidth = 50;  // nm, energy-balance shortwave grouping (1 = full 1 nm integration)
     int maxIterations = 50;
     double maxUnconvergedFraction = stream_engine::kDefaultMaxUnconvergedFraction;

@@ -37,7 +37,7 @@ const outputArg = args.find((arg) => !arg.startsWith('--'))
 // --vehicles 的缺省输出目录是本机路径 D:/cases/streamstudio/vehicle-tarp/forest；可用命令行 [output directory]
 // 或环境变量 STREAM_STUDIO_VEHICLE_FOREST_DIR 覆盖（命令行优先，缺省行为不变）。
 const vehicleDefaultRoot = process.env.STREAM_STUDIO_VEHICLE_FOREST_DIR || 'D:/cases/streamstudio/vehicle-tarp/forest'
-const exampleRoot = resolve(outputArg ?? (withVehicles ? vehicleDefaultRoot : join(projectRoot, 'assets', 'examples', 'forest')))
+const exampleRoot = resolve(outputArg ?? (withVehicles ? vehicleDefaultRoot : join(projectRoot, 'tests', '002-rainforest', 'forest')))
 for (const folder of ['positions', 'meteorology']) mkdirSync(join(exampleRoot, folder), { recursive: true })
 
 // 常量：场景边长、布局目录，以及 mesh() 辅助函数（为 OBJ 的各分组绑定

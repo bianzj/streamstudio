@@ -3,18 +3,19 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from streamjax.inv.stream import assimilation_prior
 from streamjax.io.stream_raster import input_path, read_bands, read_field
 
 COMPONENT_NAMES = ("sunlit soil", "shaded soil", "sunlit leaf", "shaded leaf")
 CONTROL_NAMES = ("soil moisture", "Vcmax25", "LAI")
 CONTROL_UNITS = ("m3 m-3", "umol m-2 s-1", "m2 m-2")
+DEFAULT_ADOPT_REJECT_BITS = 20
 
 
 def read_assimilation(project, config, thermal_count, optical_count, geometry):
     """Read host arrays in (row, column, observation) order, starting with primary thermal, additional
     views, then reflectance.
-    An optional covariance raster supplies the primary thermal block. The full per-pixel matrix is
-    returned flattened.
+    An optional covariance raster supplies only the primary thermal block, stored in band order.
     """
     kind = config.get("observation", "none")
     if kind not in ("components", "lst", "brightness") or not config.get("data"):
@@ -34,6 +35,9 @@ def read_assimilation(project, config, thermal_count, optical_count, geometry):
     bits = config.get("rejectQaBits", 895)
     if not isinstance(bits, int) or not 0 <= bits <= 65535:
         raise ValueError("rejectQaBits must be a uint16 mask")
+    adopt_bits = config.get("adoptRejectBits", DEFAULT_ADOPT_REJECT_BITS)
+    if type(adopt_bits) not in (int, float) or not 0 <= adopt_bits <= 65535 or int(adopt_bits) != adopt_bits:
+        raise ValueError("adoptRejectBits must be a uint16 mask")
     if not 3 <= config.get("lstWavelengthUm", 10.5) <= 25:
         raise ValueError("assimilation LST wavelength must be 3–25 µm")
     count = 4 if kind == "components" else 1 if kind == "lst" else thermal_count
@@ -77,71 +81,89 @@ def read_assimilation(project, config, thermal_count, optical_count, geometry):
         blocks.append(rows(config["optical"], config.get("opticalUncertainty"), config.get("opticalQa"), optical_count, sigma_r))
     y, sigmas, quality = (np.concatenate(group, axis=-1) for group in zip(*blocks))
     if config.get("covariance"):
-        cov = np.zeros(y.shape + (y.shape[-1],))
-        diag = np.arange(y.shape[-1])
-        cov[..., diag, diag] = sigmas**2
-        cov[..., :count, :count] = bands(config["covariance"], "covariance", count=count**2).reshape(project.grid.shape + (count, count))
-        cov = cov.reshape(project.grid.shape + (-1,))
+        cov = bands(config["covariance"], "covariance", count=count**2)
     else:
         cov = np.empty(project.grid.shape + (0,))
     return y, sigmas, quality, cov, np.stack(zenith, axis=-1), np.stack(azimuth, axis=-1)
 
-def allocate_products(allocate, eb, optical):
+def allocate_products(allocate, eb, optical, *, joint=False):
     """Allocate named assimilation rasters with mode-specific bands and units."""
     qa = ("QA flags", "mean O-B thermal", "mean O-A thermal", "RMS O-A thermal", "DFS",
-          "observations used", "iterations", "background cost", "analysis cost")
+          "observations used", "iterations", "background cost", "analysis cost", "RMS O-B thermal",
+          "controls with analysis sigma < 0.9 background sigma", "analysis adopted (1 yes, 0 kept background)")
     outputs = [allocate("background_components", COMPONENT_NAMES, "K"), allocate("analysis_components", COMPONENT_NAMES, "K"),
                allocate("analysis_uncertainty", COMPONENT_NAMES + CONTROL_NAMES, ("K",)*4 + CONTROL_UNITS),
-               allocate("analysis_qa", qa, ("1","K","K","K","1","1","1","1","1"))]
+               allocate("analysis_qa", qa, ("1","K","K","K","1","1","1","1","1","K","1","1"))]
     if eb or optical:
         outputs.extend((allocate("background_controls", CONTROL_NAMES, CONTROL_UNITS),
                         allocate("analysis_controls", CONTROL_NAMES, CONTROL_UNITS)))
     if eb:
         outputs.append(allocate("analysis_fluxes", ("net radiation", "sensible", "latent", "ground"), "W m-2"))
+    if joint:
+        outputs.append(allocate("analysis_joint", ("LAI",) + COMPONENT_NAMES + CONTROL_NAMES[:2],
+                                (CONTROL_UNITS[2],) + ("K",)*4 + CONTROL_UNITS[:2]))
     return outputs
 
 
-def analysis_products(operator, analysis, prior, bg_temperature, y, valid_input, *, eb, state=None, temperature_sd=5., optical_count=0, surface_controls=None):
+def analysis_products(operator, analysis, prior, bg_temperature, y, valid_input, *, eb, settings,
+                      state=None, optical_count=0, surface_controls=None, adopt_reject_bits=DEFAULT_ADOPT_REJECT_BITS,
+                      joint=False):
     """Build one pixel’s native output bands. For EB, propagate fitted control covariance to four
     temperatures
     with the overpass temperature Jacobian, in K per physical control unit.
     """
     fit = analysis.fit
     valid = valid_input & fit.valid
+    out_of_range = analysis.out_of_range
+    prior_variance = jnp.diag(assimilation_prior(operator, prior, settings=settings).covariance)
+    variance = jnp.maximum(jnp.diag(fit.covariance), 0.)
     if eb:
-        temperature = jnp.where(valid, state.temperature, bg_temperature)
+        temperature = state.temperature
+        lo, hi = (settings[f"param.inversion.temperature_valid_{bound}"] for bound in ("min", "max"))
+        out_of_range |= jnp.any(jnp.isfinite(state.temperature) & ((state.temperature < lo) | (state.temperature > hi)))
         g = jax.jacrev(lambda x: operator.predict_state(x).temperature)(fit.analysis)
         sd = jnp.sqrt(jnp.maximum(jnp.einsum("ij,jk,ik->i", g, fit.covariance, g), 0.))
-        control_sd = jnp.where(fit.active_controls, jnp.sqrt(jnp.diag(fit.covariance)), jnp.nan)
+        control_sd = jnp.where(fit.active_controls, jnp.sqrt(variance), jnp.nan)
     else:
-        temperature = jnp.where(valid, fit.analysis[:4], bg_temperature)
-        sd = jnp.where(fit.active_controls[:4], jnp.sqrt(jnp.diag(fit.covariance)[:4]), temperature_sd)
+        temperature = fit.analysis[:4]
+        sd = jnp.sqrt(jnp.where(fit.active_controls[:4], variance[:4], prior_variance[:4]))
         control_sd = jnp.full((3,), jnp.nan)
         if optical_count:
-            control_sd = control_sd.at[2].set(jnp.where(fit.active_controls[-1], jnp.sqrt(fit.covariance[-1,-1]), jnp.nan))
+            control_sd = control_sd.at[2].set(jnp.where(fit.active_controls[-1], jnp.sqrt(variance[-1]), jnp.nan))
     sd = jnp.where(jnp.isfinite(temperature), sd, jnp.nan)
     stop = jnp.where(fit.converged, 0, jnp.where(fit.stalled, jnp.where(fit.updated,1024,2048),512))
     no_obs = (fit.observations_used == 0) | ~jnp.any(fit.active_controls)
     failed = jnp.where(no_obs, 4097, 8 | jnp.where(fit.ill_conditioned,16,0))
     flag = jnp.where(valid_input, jnp.where(fit.valid, stop | jnp.where(analysis.low_support,256,0)
-                                            | jnp.where(analysis.out_of_range,4,0), failed), 1)
+                                            | jnp.where(out_of_range,4,0)
+                                            | jnp.where(fit.ill_conditioned,16,0), failed), 1)
+    adopted = valid & ((flag & adopt_reject_bits) == 0)
+    temperature = jnp.where(adopted, temperature, bg_temperature)
     used = jnp.isfinite(fit.residual) & (jnp.arange(y.size) < y.size - optical_count)
     n_thermal = jnp.sum(used)
     rms = jnp.sqrt(jnp.sum(jnp.where(used,fit.residual**2,0)) / n_thermal)
-    background_prediction = operator.forward(prior)
-    omb = jnp.sum(jnp.where(used, y - background_prediction, 0)) / n_thermal
+    background_residual = jnp.where(used, y - operator.forward(prior), 0.)
+    omb = jnp.sum(background_residual) / n_thermal
     oma = jnp.sum(jnp.where(used, fit.residual, 0)) / n_thermal
-    diagnostics = jnp.asarray((omb, oma, rms, fit.dfs, fit.observations_used, fit.iterations, fit.background_cost, fit.cost))
+    rms_omb = jnp.sqrt(jnp.sum(background_residual**2) / n_thermal)
+    identified = jnp.sum(fit.active_controls & (variance < .9**2 * prior_variance))
+    diagnostics = jnp.asarray((omb, oma, rms, fit.dfs, fit.observations_used, fit.iterations, fit.background_cost,
+                               fit.cost, rms_omb, identified, adopted))
     diagnostics = jnp.where(valid, diagnostics, jnp.nan)
     diagnostics = diagnostics.at[4].set(jnp.where(valid_input & no_obs,0.,diagnostics[4]))
     products = (bg_temperature, temperature, jnp.where(valid, jnp.concatenate((sd, control_sd)), jnp.nan),
                 jnp.concatenate((flag[None], diagnostics)))
-    if eb:
-        products += (jnp.where(valid_input, prior, jnp.nan), jnp.where(valid, fit.analysis, jnp.nan))
-    elif optical_count:
-        products += (jnp.where(valid_input, surface_controls, jnp.nan), jnp.where(valid, surface_controls.at[2].set(fit.analysis[-1]), jnp.nan))
+    if eb or optical_count:
+        foreground = fit.analysis if eb else surface_controls.at[2].set(fit.analysis[-1])
+        background = jnp.where(valid_input, prior if eb else surface_controls, jnp.nan)
+        analyzed = jnp.where(adopted, foreground, background)
+        products += (background, jnp.where(valid, analyzed, jnp.nan))
     if eb:
         diag = state.nodes.diagnostics
         flux = jnp.stack([field[-1] for field in (diag.net_radiation, diag.sensible, diag.latent, diag.ground)])
-        products += (jnp.where(valid, flux, jnp.nan),)
-    return temperature, products
+        products += (jnp.where(adopted, flux, jnp.nan),)
+    if joint:
+        has_solution = adopted & (fit.converged | fit.updated) & jnp.all(jnp.isfinite(temperature))
+        values = jnp.concatenate((fit.analysis[-1:], temperature, fit.analysis[:2]))
+        products += (jnp.where(has_solution, values, jnp.nan),)
+    return temperature, products, adopted

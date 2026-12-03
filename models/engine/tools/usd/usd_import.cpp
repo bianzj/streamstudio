@@ -1,11 +1,11 @@
 // ==========================================================================
-// 文件：histream_usd.cpp
-// 功能：独立命令行工具 histream-usd：用 OpenUSD 读取任意 USD 场景（usd/usda/usdc/usdz），
-//       把几何导出为 HiStream 可用的 OBJ 文件，并生成 JSON 导入清单 usd-import.json。
+// 文件：usd_import.cpp
+// 功能：独立命令行工具 stream-engine usd read：用 OpenUSD 读取任意 USD 场景（usd/usda/usdc/usdz），
+//       把几何导出为 stream-engine 可用的 OBJ 文件，并生成 JSON 导入清单 usd-import.json。
 // 用法：stream-engine usd read <scene.usd|usda|usdc|usdz> <输出目录>；成功时向标准输出打印
-//       一行 "HISTREAM_USD<TAB><清单路径>"，返回 0；参数错误返回 2，异常返回 1。
+//       一行 "STREAM_ENGINE_USD<TAB><清单路径>"，返回 0；参数错误返回 2，异常返回 1。
 // 主要模块：
-//   1. JSON/属性工具：jsonString、jsonNumber、histreamAttributes、attributesJson、stringAttribute
+//   1. JSON/属性工具：jsonString、jsonNumber、streamAttributes、attributesJson、stringAttribute
 //   2. 数据结构：Group（同材质网格组）、Geometry（可复用几何）、Placement（放置变换）
 //   3. 网格读取：readRawMesh（Mesh/Cube/Sphere）、appendGprim（按 materialBind 子集拆分）
 //   4. 去重与放置：geometryHash、decompose（矩阵 → 平移/Y 旋转/均匀缩放）
@@ -14,14 +14,14 @@
 //   7. 入口：stream-engine 将 UTF-8 参数传给 runUsd
 // 数据流：USD 舞台 →（轴/单位转换）→ OBJ + usd-import.json →
 //         由 server.mjs 的 runUsdReader 读取并导入工程。
-// 约定：输出坐标为 HiStream 轴（Y 向上、单位 m）；Z-up 的舞台按 (x, y, z) → (x, z, -y) 转换；
+// 约定：输出坐标为 stream-engine 轴（Y 向上、单位 m）；Z-up 的舞台按 (x, y, z) → (x, z, -y) 转换；
 //       OBJ 中顶点 y 已减去该几何的最低点 minimumY（物体落在 y=0），放置里再补回；
 //       旋转角单位为度；只取最早时间码（kTime），不处理动画；
-//       带 histream:* 前缀的属性（含 Blender 的 userProperties:histream:*）原样写入清单。
+//       带 stream:* 前缀的属性（含 Blender 的 userProperties:stream:*）原样写入清单。
 //       角色为 ground 的地面网格不导出，只记入清单的 skipped。
 // ==========================================================================
 
-// histream-usd: reads any OpenUSD stage and writes HiStream-ready OBJ files plus a JSON manifest.
+// stream-engine usd read: reads any OpenUSD stage and writes stream-engine-ready OBJ files plus a JSON manifest.
 #include "../../cli/engine_commands.h"
 
 #include <pxr/pxr.h>
@@ -70,7 +70,7 @@ PXR_NAMESPACE_USING_DIRECTIVE
 namespace {
 
 // kFormat：清单格式版本标识；kTime：统一取最早时间码读取所有属性（不支持动画）。
-constexpr const char* kFormat = "histream-usd-read-v1";
+constexpr const char* kFormat = "stream-usd-read-v1";
 constexpr double kPi = 3.14159265358979323846;
 const UsdTimeCode kTime = UsdTimeCode::EarliestTime();
 
@@ -89,7 +89,7 @@ std::string jsonString(const std::string& text)
     return result + "\"";
 }
 
-// 作用：把数值写成 JSON 数字，9 位有效数字；NaN/Inf 被写成 0（见 histreamAttributes 的说明）。
+// 作用：把数值写成 JSON 数字，9 位有效数字；NaN/Inf 被写成 0（见 streamAttributes 的说明）。
 std::string jsonNumber(double value)
 {
     if (!std::isfinite(value)) return "0";
@@ -98,34 +98,44 @@ std::string jsonNumber(double value)
     return text;
 }
 
-// histream:* attributes in any namespace (Blender re-exports them as userProperties:histream:*).
+// stream:* attributes in any namespace (Blender re-exports them as userProperties:stream:*).
 using Attributes = std::map<std::string, std::string>;
 
 // 作用：收集 prim 上名称含 "histream:" 的属性，键为去掉前缀后的名称，值为已序列化的 JSON 片段。
 // 支持的类型：string/token/bool/int/float/double/GfVec3d（写成三元数组）；其余类型丢弃
 // （见下方 DEFERRED 说明）。
-Attributes histreamAttributes(const UsdPrim& prim)
+Attributes streamAttributes(const UsdPrim& prim)
 {
     Attributes result;
+    Attributes aliases;
     for (const UsdAttribute& attribute : prim.GetAttributes()) {
         const std::string name = attribute.GetName().GetString();
-        const size_t position = name.find("histream:");
-        if (position == std::string::npos) continue;
-        const std::string key = name.substr(position + 9);
+        const auto findPrefix = [&](const char* prefix) {
+            const size_t position = name.find(prefix);
+            return position == 0 || (position != std::string::npos && name[position - 1] == ':')
+                ? position : std::string::npos;
+        };
+        const size_t position = findPrefix("stream:");
+        const size_t legacy = position == std::string::npos ? findPrefix("histream:") : std::string::npos;
+        if (position == std::string::npos && legacy == std::string::npos) continue;
+        const bool primary = position != std::string::npos;
+        const std::string key = primary ? name.substr(position + 7) : name.substr(legacy + 9);
+        auto& fields = primary ? result : aliases;
         VtValue value;
         if (!attribute.Get(&value, kTime)) continue;
-        if (value.IsHolding<std::string>()) result[key] = jsonString(value.UncheckedGet<std::string>());
-        else if (value.IsHolding<TfToken>()) result[key] = jsonString(value.UncheckedGet<TfToken>().GetString());
-        else if (value.IsHolding<bool>()) result[key] = value.UncheckedGet<bool>() ? "true" : "false";
-        else if (value.IsHolding<int>()) result[key] = jsonNumber(value.UncheckedGet<int>());
-        else if (value.IsHolding<float>()) result[key] = jsonNumber(value.UncheckedGet<float>());
-        else if (value.IsHolding<double>()) result[key] = jsonNumber(value.UncheckedGet<double>());
+        if (value.IsHolding<std::string>()) fields[key] = jsonString(value.UncheckedGet<std::string>());
+        else if (value.IsHolding<TfToken>()) fields[key] = jsonString(value.UncheckedGet<TfToken>().GetString());
+        else if (value.IsHolding<bool>()) fields[key] = value.UncheckedGet<bool>() ? "true" : "false";
+        else if (value.IsHolding<int>()) fields[key] = jsonNumber(value.UncheckedGet<int>());
+        else if (value.IsHolding<float>()) fields[key] = jsonNumber(value.UncheckedGet<float>());
+        else if (value.IsHolding<double>()) fields[key] = jsonNumber(value.UncheckedGet<double>());
         else if (value.IsHolding<GfVec3d>()) {
             const GfVec3d v = value.UncheckedGet<GfVec3d>();
-            result[key] = "[" + jsonNumber(v[0]) + "," + jsonNumber(v[1]) + "," + jsonNumber(v[2]) + "]";
+            fields[key] = "[" + jsonNumber(v[0]) + "," + jsonNumber(v[1]) + "," + jsonNumber(v[2]) + "]";
         }
         // DEFERRED[低] 错误处理: 其他类型（float3/GfVec3f、int64、double2、数组、asset 路径等）被静默丢弃，DCC 工具常把向量属性写成 float3，导致配置项悄然丢失；jsonNumber 也把 NaN/Inf 静默写成 0。理由：新增类型分支并扩展 skipped 语义属功能扩展，需与下游属性解析一起验证。
     }
+    result.insert(aliases.begin(), aliases.end());
     return result;
 }
 
@@ -159,7 +169,7 @@ std::string stringAttribute(const Attributes& attributes, const std::string& key
 }
 
 // 结构：Group——一个“网格组”，对应 OBJ 里的一个 g 段（同一网格同一材质/子集）。
-// points 已变换到对象根局部坐标（HiStream 轴、m）；counts 为每面顶点数，
+// points 已变换到对象根局部坐标（stream-engine 轴、m）；counts 为每面顶点数，
 // indices 为组内局部顶点序号（0 起）；colors 非空时与 points 一一对应（displayColor）。
 struct Group {
     std::string name, material;
@@ -179,7 +189,7 @@ struct Geometry {
     std::string objFile;
 };
 
-// 结构：Placement——一次放置：引用 Geometry，平移（HiStream 轴，m）、
+// 结构：Placement——一次放置：引用 Geometry，平移（stream-engine 轴，m）、
 // 绕 Y 旋转 rotation（度）与均匀缩放 scale（无量纲）。
 struct Placement {
     size_t geometry{};
@@ -271,7 +281,7 @@ void appendGprim(const UsdPrim& prim, const GfMatrix4d& toRoot, std::vector<Grou
 {
     RawMesh raw;
     if (!readRawMesh(prim, raw)) return;
-    const Attributes attributes = histreamAttributes(prim);
+    const Attributes attributes = streamAttributes(prim);
     std::string baseName = stringAttribute(attributes, "sourceName");
     if (baseName.empty()) baseName = prim.GetName().GetString();
 
@@ -329,7 +339,7 @@ void appendGprim(const UsdPrim& prim, const GfMatrix4d& toRoot, std::vector<Grou
 }
 
 // 作用：对几何做 64 位 FNV-1a 哈希，用于识别相同几何并复用。
-// 输入：组名、材质名、面拓扑和顶点坐标（量化到 1e-5 m）；不含 histream:* 属性
+// 输入：组名、材质名、面拓扑和顶点坐标（量化到 1e-5 m）；不含 stream:* 属性
 //       （这一局限见 read 中的 DEFERRED 说明）。
 uint64_t geometryHash(const std::vector<Group>& groups)
 {
@@ -345,11 +355,11 @@ uint64_t geometryHash(const std::vector<Group>& groups)
     return hash;
 }
 
-// 作用：decompose——把 4×4 变换（行向量约定，HiStream 轴）分解成放置参数。
+// 作用：decompose——把 4×4 变换（行向量约定，stream-engine 轴）分解成放置参数。
 // 输出：placement 的 translation（取第 4 行）、scale、rotation（度）；
 //       变换若含倾斜、镜像（行列式 ≤ 0）、非均匀缩放或非 Y 轴旋转则返回 false，
 //       调用方此时改为把变换烘焙进单独的 OBJ。容差为 1e-4×scale。
-// HiStream placements are translate * rotateY * uniform scale.
+// stream-engine placements are translate * rotateY * uniform scale.
 bool decompose(const GfMatrix4d& matrix, Placement& placement)
 {
     const GfVec3d rows[3] = {GfVec3d(matrix[0][0], matrix[0][1], matrix[0][2]),
@@ -362,7 +372,7 @@ bool decompose(const GfMatrix4d& matrix, Placement& placement)
     if (std::abs(rows[1].GetLength() - scale) > tolerance || std::abs(rows[2].GetLength() - scale) > tolerance) return false;
     if (rows[1][1] <= 0.0 || std::abs(rows[0][1]) > tolerance || std::abs(rows[2][1]) > tolerance
         || std::abs(rows[1][0]) > tolerance || std::abs(rows[1][2]) > tolerance) return false;
-    // USD rotateY(a) maps +X to (cos a, 0, -sin a); HiStream rotation is -a.
+    // USD rotateY(a) maps +X to (cos a, 0, -sin a); stream-engine rotation is -a.
     const double angle = std::atan2(-rows[0][2], rows[0][0]);
     placement.translation = GfVec3d(matrix[3][0], matrix[3][1], matrix[3][2]);
     placement.scale = scale;
@@ -383,7 +393,7 @@ UsdPrim objectRoot(const UsdPrim& gprim, const UsdPrim& defaultPrim)
     return parent;
 }
 
-// 作用：决定几何名称：优先用 histream:objectName，否则用 prim 名并去掉 _001 这类数字后缀。
+// 作用：决定几何名称：优先用 stream:objectName，否则用 prim 名并去掉 _001 这类数字后缀。
 std::string objectName(const UsdPrim& root, const Attributes& attributes)
 {
     std::string name = stringAttribute(attributes, "objectName");
@@ -442,9 +452,9 @@ void writeObj(const std::filesystem::path& path, const Geometry& geometry, const
 }
 
 // 模块：read——工具主流程。输入：USD 文件路径 input、输出目录；输出：若干 .obj 与 usd-import.json。
-// 步骤：1 打开舞台；2 建立轴/单位转换矩阵；3 读取层级自定义数据 histream；
+// 步骤：1 打开舞台；2 建立轴/单位转换矩阵；3 读取层级自定义数据 stream；
 //       4 遍历舞台，筛出几何并按对象归并；5 逐对象构建几何（实例/哈希复用）；
-//       6 求放置，不能分解时烘焙变换；7 写 OBJ；8 写清单并打印 HISTREAM_USD 行。
+//       6 求放置，不能分解时烘焙变换；7 写 OBJ；8 写清单并打印 STREAM_ENGINE_USD 行。
 //       失败时抛出异常，由入口函数捕获。
 int read(const std::string& input, const std::filesystem::path& outputDirectory)
 {
@@ -455,8 +465,8 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
     // 步骤 2：转换矩阵 convert：Z-up 转为 Y-up，并乘以每单位米数（metersPerUnit ≤ 0 时按 1 处理）。
     const TfToken upAxis = UsdGeomGetStageUpAxis(stage);
     const double metersPerUnit = UsdGeomGetStageMetersPerUnit(stage);
-    // Row-vector conversion into HiStream axes (Y-up, metres): Z-up (x, y, z) -> (x, z, -y).
-    // DEFERRED[低] 物理: Z-up 转换把 USD +Y 映射为 HiStream -Z，而清单把 translation[0]/[2] 分别标为 north/east（scene.cpp 约定 +X 北、+Z 东）；对常见 Z-up 约定（+X 东、+Y 北，如 Blender 顶视图/GIS），导出的场景相对真实方位旋转 90°/镜像方位，太阳方位角与建筑朝向不一致。理由：修改方位映射会改变导出场景朝向，需先明确并文档化轴约定或提供可配置旋转。
+    // Row-vector conversion into stream-engine axes (Y-up, metres): Z-up (x, y, z) -> (x, z, -y).
+    // DEFERRED[低] 物理: Z-up 转换把 USD +Y 映射为 stream-engine -Z，而清单把 translation[0]/[2] 分别标为 north/east（scene.cpp 约定 +X 北、+Z 东）；对常见 Z-up 约定（+X 东、+Y 北，如 Blender 顶视图/GIS），导出的场景相对真实方位旋转 90°/镜像方位，太阳方位角与建筑朝向不一致。理由：修改方位映射会改变导出场景朝向，需先明确并文档化轴约定或提供可配置旋转。
     GfMatrix4d convert(1.0);
     if (upAxis == UsdGeomTokens->z) {
         convert.Set(1, 0, 0, 0,
@@ -469,11 +479,12 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
     convert = convert * units;
     const GfMatrix4d convertInverse = convert.GetInverse();
 
-    // 步骤 3：读取根层 customLayerData["histream"] 中的 project（工程 JSON 字符串）与 format，
+    // 步骤 3：读取根层 customLayerData["stream"] 中的 project（工程 JSON 字符串）与 format，
     //         原样放进清单供前端恢复工程设置。
     std::string projectJson, layerFormat;
     const VtDictionary layerData = stage->GetRootLayer()->GetCustomLayerData();
-    const VtValue* entry = layerData.GetValueAtPath("histream");
+    const VtValue* entry = layerData.GetValueAtPath("stream");
+    if (!entry || !entry->IsHolding<VtDictionary>()) entry = layerData.GetValueAtPath("histream");
     if (entry && entry->IsHolding<VtDictionary>()) {
         const VtDictionary& data = entry->UncheckedGet<VtDictionary>();
         if (const auto found = data.find("project"); found != data.end() && found->second.IsHolding<std::string>())
@@ -483,7 +494,7 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
     }
 
     // 步骤 4：遍历舞台（含实例代理）：跳过 guide/proxy 用途与不可见的子树；只取 Mesh/Cube/Sphere；
-    //         角色为 ground 的（histream:role，或 defaultPrim 下名为 ground 的根 prim）记入 skipped；
+    //         角色为 ground 的（stream:role，或 defaultPrim 下名为 ground 的根 prim）记入 skipped；
     //         其余按 objectRoot 归并为 Object。
     const UsdPrim defaultPrim = stage->GetDefaultPrim();
     UsdGeomXformCache cache(kTime);
@@ -506,9 +517,9 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
         }
         if (!prim.IsA<UsdGeomMesh>() && !prim.IsA<UsdGeomCube>() && !prim.IsA<UsdGeomSphere>()) continue;
         const UsdPrim root = objectRoot(prim, defaultPrim);
-        const Attributes rootAttributes = histreamAttributes(root);
+        const Attributes rootAttributes = streamAttributes(root);
         const bool ground = stringAttribute(rootAttributes, "role") == "ground"
-            || stringAttribute(histreamAttributes(prim), "role") == "ground"
+            || stringAttribute(streamAttributes(prim), "role") == "ground"
             || (root == prim && prim.GetParent() == defaultPrim && TfStringToLower(prim.GetName().GetString()) == "ground");
         if (ground) { skipped.push_back(prim.GetPath().GetString() + ": ground surface"); continue; }
         const std::string key = root.GetPath().GetString();
@@ -518,7 +529,7 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
     }
 
     // 步骤 5：逐对象构建几何。同一实例原型（prototype）共用一份几何；
-    //         非实例对象按 geometryHash 去重；几何坐标为相对对象根、已转 HiStream 轴的局部坐标。
+    //         非实例对象按 geometryHash 去重；几何坐标为相对对象根、已转 stream-engine 轴的局部坐标。
     std::vector<Geometry> geometries;
     std::vector<Placement> placements;
     std::unordered_map<std::string, size_t> prototypeGeometry;
@@ -526,7 +537,7 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
     for (const Object& object : objects) {
         const GfMatrix4d rootToWorld = cache.GetLocalToWorldTransform(object.root);
         const GfMatrix4d rootInverse = rootToWorld.GetInverse();
-        const Attributes attributes = histreamAttributes(object.root);
+        const Attributes attributes = streamAttributes(object.root);
         const std::string prototypeKey = object.root.IsInstance()
             ? object.root.GetPrototype().GetPath().GetString() : std::string();
 
@@ -544,7 +555,7 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
                 appendGprim(gprim, cache.GetLocalToWorldTransform(gprim) * rootInverse * convert, built.groups);
             if (built.groups.empty()) continue;
             if (prototypeKey.empty()) {
-                // DEFERRED[中] Bug: 仅凭 64 位哈希判定几何相同，未做逐元素比较；且哈希只包含组名/材质/拓扑/坐标，不包含 gprim 上的 histream:* 属性（如光谱/类型绑定）以及几何对象名，两个网格相同但属性不同的对象会被合并，后者沿用前者的名称与属性（错误材质）。理由：本轮明确禁止改此 64 位哈希去重（需改比较逻辑与性能权衡）。
+                // DEFERRED[中] Bug: 仅凭 64 位哈希判定几何相同，未做逐元素比较；且哈希只包含组名/材质/拓扑/坐标，不包含 gprim 上的 stream:* 属性（如光谱/类型绑定）以及几何对象名，两个网格相同但属性不同的对象会被合并，后者沿用前者的名称与属性（错误材质）。理由：本轮明确禁止改此 64 位哈希去重（需改比较逻辑与性能权衡）。
                 const uint64_t hash = geometryHash(built.groups);
                 if (const auto found = hashedGeometry.find(hash); found != hashedGeometry.end()) {
                     geometryIndex = found->second;
@@ -561,7 +572,7 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
             geometries.push_back(std::move(built));
         }
 
-        // 步骤 6：对象根 → 世界的变换（HiStream 轴下）；先平移 minimumY 补回 OBJ 里减去的底面高度，
+        // 步骤 6：对象根 → 世界的变换（stream-engine 轴下）；先平移 minimumY 补回 OBJ 里减去的底面高度，
         //         再尝试分解为 平移/绕 Y 旋转/均匀缩放；失败则走下面的烘焙分支。
         const GfMatrix4d local = convertInverse * rootToWorld * convert;
         GfMatrix4d grounded(1.0);
@@ -619,13 +630,13 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
         writeObj(objPath, geometry, input);
     }
 
-    // 步骤 8：拼装 usd-import.json：format/source/upAxis/metersPerUnit/histream，
+    // 步骤 8：拼装 usd-import.json：format/source/upAxis/metersPerUnit/stream，
     //         geometries（含各网格组的材质、面数、属性）、placements（north/y/east/scale/rotation）、
     //         skipped；字段 north、east 对应 translation[0]、translation[2]（轴约定见 DEFERRED 说明）。
     std::ostringstream json;
     json << "{\"format\":" << jsonString(kFormat) << ",\"source\":" << jsonString(input)
          << ",\"upAxis\":" << jsonString(upAxis.GetString()) << ",\"metersPerUnit\":" << jsonNumber(metersPerUnit)
-         << ",\"histream\":";
+         << ",\"stream\":";
     if (projectJson.empty()) json << "null";
     else json << "{\"format\":" << jsonString(layerFormat) << ",\"project\":" << jsonString(projectJson) << "}";
     json << ",\"geometries\":[";
@@ -663,7 +674,7 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
     std::ofstream out(manifest, std::ios::binary);
     out << json.str() << '\n';
     if (!out) throw std::runtime_error("cannot write " + manifest.u8string());
-    std::cout << "HISTREAM_USD\t" << manifest.u8string() << std::endl;
+    std::cout << "STREAM_ENGINE_USD\t" << manifest.u8string() << std::endl;
     return 0;
 }
 

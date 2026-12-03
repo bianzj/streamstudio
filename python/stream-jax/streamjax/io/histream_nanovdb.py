@@ -83,8 +83,8 @@ def _check_magic(buffer, start):
     magic = buffer[start:start + len(_MAGIC)]
     if magic != _MAGIC:
         if magic == _MAGIC[::-1]:
-            raise ValueError("HiStream NanoVDB requires little-endian data")
-        raise ValueError("HiStream NanoVDB 32.x expects the NanoVDB0 magic")
+            raise ValueError("stream-engine NanoVDB requires little-endian data")
+        raise ValueError("stream-engine NanoVDB 32.x expects the NanoVDB0 magic")
 
 
 def _raw_grid_header(buffer, start, end):
@@ -92,7 +92,7 @@ def _raw_grid_header(buffer, start, end):
     _check_magic(buffer, start)
     version = _version(_read(_U32, buffer, start + 16))
     if version[0] != _MAJOR:
-        raise ValueError(f"HiStream needs NanoVDB 32.x, found {'.'.join(map(str, version))}")
+        raise ValueError(f"stream-engine needs NanoVDB 32.x, found {'.'.join(map(str, version))}")
     grid_size = _read(_U64, buffer, start + 32)
     grid_index = _read(_U32, buffer, start + 24)
     grid_count = _read(_U32, buffer, start + 28)
@@ -139,7 +139,7 @@ def _file_grid(buffer, wanted):
         _check_magic(buffer, cursor)
         version = _version(_read(_U32, buffer, cursor + 8))
         if version[0] != _MAJOR:
-            raise ValueError(f"HiStream needs a NanoVDB 32.x container, found {'.'.join(map(str, version))}")
+            raise ValueError(f"stream-engine needs a NanoVDB 32.x container, found {'.'.join(map(str, version))}")
         count = _read(_U16, buffer, cursor + 12)
         codec = _read(_U16, buffer, cursor + 14)
         if codec:
@@ -216,7 +216,7 @@ def _integer_coord(values, label):
 
 def _link(value):
     if value < -1:
-        raise ValueError(f"invalid HiStream NanoVDB link index {value}")
+        raise ValueError(f"invalid stream-engine NanoVDB link index {value}")
     return value
 
 
@@ -239,7 +239,7 @@ class HiStreamNanoVDB:
         self._buffer = buffer
         self.version = version
         if _read(_U32, buffer, start + 636) != _INT32:
-            raise ValueError("HiStream VoxelLink lookup requires a NanoVDB Int32 grid")
+            raise ValueError("stream-engine VoxelLink lookup requires a NanoVDB Int32 grid")
 
         name = buffer[start + 40:start + 296].split(b"\0", 1)[0]
         self.name = name.decode("utf-8", errors="replace")
@@ -251,7 +251,7 @@ class HiStreamNanoVDB:
         self.index_bbox = _XYZ.unpack_from(buffer, root), _XYZ.unpack_from(buffer, root + 12)
         self.background = _read(_I32, buffer, root + 28)
         if self.background != -1:
-            raise ValueError("HiStream VoxelLink grid must use a -1 background")
+            raise ValueError("stream-engine VoxelLink grid must use a -1 background")
 
         tile_count = _read(_U32, buffer, root + 24)
         root_end = root + _ABI_ROOT + tile_count * _ABI_ROOT_TILE

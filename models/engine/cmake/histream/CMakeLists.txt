@@ -9,8 +9,8 @@ set(PROJNAME stream-engine)
 project(${PROJNAME} LANGUAGES C CXX)
 message(STATUS "-------------------------------")
 
-option(HISTREAM_ENABLE_FACET "Build integrated FacetRT and FacetEB backends" ON)
-if (HISTREAM_ENABLE_FACET)
+engine_option(ENGINE_ENABLE_FACET HISTREAM_ENABLE_FACET "Build integrated FacetRT and FacetEB backends" ON)
+if (ENGINE_ENABLE_FACET)
     find_package(Vulkan REQUIRED)
 endif()
 message(STATUS "Processing Project ${PROJNAME}:")
@@ -21,7 +21,7 @@ message(STATUS "Processing Project ${PROJNAME}:")
 set(CMAKE_CXX_STANDARD 17)
 add_executable(${PROJNAME}
         "${ENGINE_SOURCE_DIR}/cli/engine_main.cpp"
-        "${ENGINE_SOURCE_DIR}/cli/histream_main.cpp")
+        "${ENGINE_SOURCE_DIR}/cli/scene_main.cpp")
 target_compile_definitions(${PROJNAME} PRIVATE STREAM_ENGINE_SCENE=1)
 if (TARGET stream_pixel)
     target_compile_definitions(${PROJNAME} PRIVATE STREAM_ENGINE_PIXEL=1)
@@ -131,7 +131,7 @@ list(APPEND SOURCE_FILES
     "${ENGINE_SOURCE_DIR}/shared/io/projectjson.cpp"
     "${ENGINE_SOURCE_DIR}/shared/physics/cpu_voxel_ray.cpp")
 
-if (HISTREAM_ENABLE_FACET)
+if (ENGINE_ENABLE_FACET)
     file(GLOB FACET_SOURCE_FILES CONFIGURE_DEPENDS
         "${ENGINE_SOURCE_DIR}/facetrt/*.cpp" "${ENGINE_SOURCE_DIR}/faceteb/*.cpp")
     file(GLOB FACET_HEADER_FILES CONFIGURE_DEPENDS
@@ -147,10 +147,10 @@ else()
     list(APPEND HEADER_FILES ${ENGINE_SOURCE_DIR}/shared/physics/facetrt_vulkan.h)
 endif()
 # engine.h/.cpp compile the eFacetRT/eFacetEB dispatch only when the backends are built.
-if (HISTREAM_ENABLE_FACET)
-    target_compile_definitions(${PROJNAME} PRIVATE HISTREAM_ENABLE_FACET=1)
+if (ENGINE_ENABLE_FACET)
+    target_compile_definitions(${PROJNAME} PRIVATE STREAM_ENGINE_ENABLE_FACET=1)
 else()
-    target_compile_definitions(${PROJNAME} PRIVATE HISTREAM_ENABLE_FACET=0)
+    target_compile_definitions(${PROJNAME} PRIVATE STREAM_ENGINE_ENABLE_FACET=0)
 endif()
 
 #--------------------------------------------------------------------------------------------------
@@ -215,7 +215,7 @@ add_custom_target(histream_raytracing_shaders ALL
         DEPENDS ${HISTREAM_RAYTRACING_SHADER_OUTPUTS})
 add_dependencies(${PROJNAME} histream_raytracing_shaders)
 
-if (HISTREAM_ENABLE_FACET)
+if (ENGINE_ENABLE_FACET)
     target_link_libraries(${PROJNAME} Vulkan::Vulkan)
 
     set(HISTREAM_FACET_SHADER_FILES
@@ -425,20 +425,39 @@ add_executable(histream_cpu_voxel_fluid_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_D
 target_link_libraries(histream_cpu_voxel_fluid_test PRIVATE OpenMP::OpenMP_CXX)
 add_executable(histream_cpu_ray_bvh_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/histream/cpu_ray_bvh_test.cpp" "${ENGINE_SOURCE_DIR}/raytracing/cpu_ray_bvh.cpp")
 add_executable(histream_facet_backend_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/histream/facet_backend_test.cpp")
+add_executable(stream_facet_missing_visibility_test EXCLUDE_FROM_ALL
+    "${ENGINE_SOURCE_DIR}/tests/histream/facet_missing_visibility_test.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/facetrt_vulkan.cpp"
+    "${ENGINE_SOURCE_DIR}/raytracing/cpu_ray_bvh.cpp")
+target_include_directories(stream_facet_missing_visibility_test PRIVATE "${ENGINE_SOURCE_DIR}/shared/physics")
+target_link_libraries(stream_facet_missing_visibility_test PRIVATE Vulkan::Vulkan OpenMP::OpenMP_CXX)
+if (MSVC)
+    target_compile_options(stream_facet_missing_visibility_test PRIVATE /utf-8)
+endif ()
 add_executable(histream_liberty_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/histream/liberty_test.cpp")
 target_link_libraries(histream_liberty_test PRIVATE engine_leaf_optics)
 
+add_executable(stream_voxel_placement_check EXCLUDE_FROM_ALL
+    "${ENGINE_SOURCE_DIR}/tests/geometry/voxel_placement_check.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/geometry/hexvoxel.cpp")
+target_include_directories(stream_voxel_placement_check PRIVATE "${ENGINE_SOURCE_DIR}")
+target_compile_features(stream_voxel_placement_check PRIVATE cxx_std_17)
+target_link_libraries(stream_voxel_placement_check PRIVATE OpenMP::OpenMP_CXX)
+if(MSVC)
+    target_compile_options(stream_voxel_placement_check PRIVATE /utf-8)
+endif()
+
 # Optional OpenUSD reader behind the GUI's "导入 USD" (vcpkg port `usd`).
-option(HISTREAM_REQUIRE_USD "Fail configuration when OpenUSD is missing (release builds)" OFF)
+engine_option(ENGINE_REQUIRE_USD HISTREAM_REQUIRE_USD "Fail configuration when OpenUSD is missing (release builds)" OFF)
 find_package(pxr CONFIG QUIET)
-if (NOT pxr_FOUND AND HISTREAM_REQUIRE_USD)
-    message(FATAL_ERROR "HISTREAM_REQUIRE_USD is ON but OpenUSD (vcpkg port usd) was not found")
+if (NOT pxr_FOUND AND ENGINE_REQUIRE_USD)
+    message(FATAL_ERROR "ENGINE_REQUIRE_USD is ON but OpenUSD (vcpkg port usd) was not found")
 endif ()
 if (pxr_FOUND)
-    target_sources(${PROJNAME} PRIVATE "${ENGINE_SOURCE_DIR}/tools/usd/histream_usd.cpp")
+    target_sources(${PROJNAME} PRIVATE "${ENGINE_SOURCE_DIR}/tools/usd/usd_import.cpp")
     target_compile_definitions(${PROJNAME} PRIVATE STREAM_ENGINE_USD=1 NOMINMAX)
     if (MSVC)
-        set_source_files_properties("${ENGINE_SOURCE_DIR}/tools/usd/histream_usd.cpp" PROPERTIES COMPILE_OPTIONS /bigobj)
+        set_source_files_properties("${ENGINE_SOURCE_DIR}/tools/usd/usd_import.cpp" PROPERTIES COMPILE_OPTIONS /bigobj)
     endif ()
     target_link_libraries(${PROJNAME} usd usdGeom usdShade plug)
 else ()
@@ -460,38 +479,46 @@ endforeach (RELEASELIB)
 
 
 #####################################################################################
-# Optional out-of-tree extensions (see src/base/extension.h). The core build has none.
-# Each directory in HISTREAM_EXTENSION_DIRS provides histream-extension.cmake, which may
-# add targets, link them to ${PROJNAME}, append registrar function names to
-# HISTREAM_EXTENSION_REGISTRARS and runtime deployment commands to
-# HISTREAM_EXTENSION_RUNTIME_COPY. Inside it, CMAKE_CURRENT_LIST_DIR is the extension
-# directory and HISTREAM_CORE_SOURCE_DIR is this directory.
-set(HISTREAM_EXTENSION_DIRS "" CACHE STRING "Semicolon-separated out-of-tree HiStream extension directories")
+# Each extension directory may add targets and register modes through stream-engine-extension.cmake.
+if (NOT DEFINED STREAM_ENGINE_EXTENSION_DIRS AND DEFINED HISTREAM_EXTENSION_DIRS)
+    set(STREAM_ENGINE_EXTENSION_DIRS "${HISTREAM_EXTENSION_DIRS}")
+endif ()
+set(STREAM_ENGINE_EXTENSION_DIRS "${STREAM_ENGINE_EXTENSION_DIRS}" CACHE STRING "Out-of-tree stream-engine extension directories")
+set(STREAM_ENGINE_CORE_SOURCE_DIR "${ENGINE_SOURCE_DIR}")
+set(STREAM_ENGINE_EXTENSION_REGISTRARS)
+set(STREAM_ENGINE_EXTENSION_RUNTIME_COPY)
 set(HISTREAM_CORE_SOURCE_DIR "${ENGINE_SOURCE_DIR}")
 set(HISTREAM_EXTENSION_REGISTRARS)
 set(HISTREAM_EXTENSION_RUNTIME_COPY)
-foreach(HISTREAM_EXTENSION_ENTRY IN LISTS HISTREAM_EXTENSION_DIRS)
-    get_filename_component(HISTREAM_EXTENSION_ENTRY "${HISTREAM_EXTENSION_ENTRY}" ABSOLUTE)
-    if(NOT EXISTS "${HISTREAM_EXTENSION_ENTRY}/histream-extension.cmake")
-        message(FATAL_ERROR "HiStream extension directory has no histream-extension.cmake: ${HISTREAM_EXTENSION_ENTRY}")
+foreach(ENGINE_EXTENSION IN LISTS STREAM_ENGINE_EXTENSION_DIRS)
+    get_filename_component(ENGINE_EXTENSION "${ENGINE_EXTENSION}" ABSOLUTE)
+    set(ENGINE_EXTENSION_CONFIG "${ENGINE_EXTENSION}/stream-engine-extension.cmake")
+    if (NOT EXISTS "${ENGINE_EXTENSION_CONFIG}")
+        set(ENGINE_EXTENSION_CONFIG "${ENGINE_EXTENSION}/histream-extension.cmake")
     endif()
-    message(STATUS "HiStream extension: ${HISTREAM_EXTENSION_ENTRY}")
-    include("${HISTREAM_EXTENSION_ENTRY}/histream-extension.cmake")
+    if (NOT EXISTS "${ENGINE_EXTENSION_CONFIG}")
+        message(FATAL_ERROR "Missing stream-engine-extension.cmake in ${ENGINE_EXTENSION}")
+    endif()
+    message(STATUS "stream-engine extension: ${ENGINE_EXTENSION}")
+    include("${ENGINE_EXTENSION_CONFIG}")
 endforeach()
+list(APPEND STREAM_ENGINE_EXTENSION_REGISTRARS ${HISTREAM_EXTENSION_REGISTRARS})
+list(REMOVE_DUPLICATES STREAM_ENGINE_EXTENSION_REGISTRARS)
+list(APPEND STREAM_ENGINE_EXTENSION_RUNTIME_COPY ${HISTREAM_EXTENSION_RUNTIME_COPY})
 set(HISTREAM_EXTENSION_DECLARATIONS "")
 set(HISTREAM_EXTENSION_CALLS "")
-foreach(HISTREAM_EXTENSION_REGISTRAR IN LISTS HISTREAM_EXTENSION_REGISTRARS)
-    string(APPEND HISTREAM_EXTENSION_DECLARATIONS "void ${HISTREAM_EXTENSION_REGISTRAR}(histream::ExtensionRegistry&);\n")
-    string(APPEND HISTREAM_EXTENSION_CALLS "    ${HISTREAM_EXTENSION_REGISTRAR}(registry);\n")
+foreach(ENGINE_EXTENSION_REGISTRAR IN LISTS STREAM_ENGINE_EXTENSION_REGISTRARS)
+    string(APPEND HISTREAM_EXTENSION_DECLARATIONS "void ${ENGINE_EXTENSION_REGISTRAR}(stream_engine::ExtensionRegistry&);\n")
+    string(APPEND HISTREAM_EXTENSION_CALLS "    ${ENGINE_EXTENSION_REGISTRAR}(registry);\n")
 endforeach()
-if(HISTREAM_EXTENSION_REGISTRARS)
-    string(REPLACE ";" ", " HISTREAM_EXTENSION_SUMMARY "${HISTREAM_EXTENSION_REGISTRARS}")
+if(STREAM_ENGINE_EXTENSION_REGISTRARS)
+    string(REPLACE ";" ", " HISTREAM_EXTENSION_SUMMARY "${STREAM_ENGINE_EXTENSION_REGISTRARS}")
 else()
     set(HISTREAM_EXTENSION_SUMMARY "none")
 endif()
 configure_file("${ENGINE_SOURCE_DIR}/cmake/extensions.cpp.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/generated/histream_extensions.cpp" @ONLY)
-target_sources(${PROJNAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/histream_extensions.cpp")
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/engine_extensions.cpp" @ONLY)
+target_sources(${PROJNAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/engine_extensions.cpp")
 
 # Deploy 3D runtime resources next to stream-engine so XML-driven projects use the same
 # shader and predefined-data layout as the built-in configurations.
@@ -506,7 +533,7 @@ foreach(OBSOLETE_FLUID IN ITEMS fluid_advect fluid_divergence
             "$<TARGET_FILE_DIR:${PROJNAME}>/shader/voxeleb/${OBSOLETE_FLUID}.comp.spv")
 endforeach()
 set(HISTREAM_FACET_RUNTIME_COPY)
-if (HISTREAM_ENABLE_FACET)
+if (ENGINE_ENABLE_FACET)
     foreach(FACET_KIND IN ITEMS facetrt faceteb)
         list(APPEND HISTREAM_FACET_RUNTIME_COPY
             COMMAND ${CMAKE_COMMAND} -E copy_directory
@@ -521,11 +548,11 @@ add_custom_target(histream_core_resources
             "-DDESTINATION=$<TARGET_FILE_DIR:${PROJNAME}>/shader"
             -P "${ENGINE_SOURCE_DIR}/cmake/copy-core-shaders.cmake"
     COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${ENGINE_SOURCE_DIR}/resources/histream"
-            "$<TARGET_FILE_DIR:${PROJNAME}>/defined"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${ENGINE_SOURCE_DIR}/resources/shared"
             "$<TARGET_FILE_DIR:${PROJNAME}>/defined"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${ENGINE_SOURCE_DIR}/../../tests/003-urban/urban_block/meteorology/meteo_default.txt"
+            "$<TARGET_FILE_DIR:${PROJNAME}>/defined/meteo.txt"
     COMMAND ${CMAKE_COMMAND}
             "-DSOURCE=${ENGINE_SOURCE_DIR}/shared/optics/optipar_new.csv"
             "-DDESTINATION=$<TARGET_FILE_DIR:${PROJNAME}>/defined/optipar.txt"
@@ -544,16 +571,16 @@ add_custom_target(histream_core_resources
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${ENGINE_SOURCE_DIR}/thirdparty/histream/lavapipe"
             "$<TARGET_FILE_DIR:${PROJNAME}>/lavapipe"
-    COMMENT "Deploying HiStream shader and defined runtime resources"
+    COMMENT "Deploying stream-engine 3D shaders and runtime resources"
     DEPENDS histream_voxelrt_shaders histream_voxeleb_shaders histream_raytracing_shaders
 )
-if (HISTREAM_ENABLE_FACET)
+if (ENGINE_ENABLE_FACET)
     add_dependencies(histream_core_resources histream_facetrt_shaders histream_faceteb_shaders)
 endif ()
 add_dependencies(${PROJNAME} histream_core_resources)
 # Extensions may stage from files generated by their own linked build targets.
 add_custom_target(histream_runtime_resources ALL
-    ${HISTREAM_EXTENSION_RUNTIME_COPY}
+    ${STREAM_ENGINE_EXTENSION_RUNTIME_COPY}
     DEPENDS ${PROJNAME})
 
 _finalize_target(${PROJNAME})
@@ -583,3 +610,10 @@ add_executable(histream_voxel_limits_tests EXCLUDE_FROM_ALL
     "${ENGINE_SOURCE_DIR}/../../tools/test-voxel-limits.cpp")
 target_include_directories(histream_voxel_limits_tests PRIVATE "${ENGINE_SOURCE_DIR}")
 target_link_libraries(histream_voxel_limits_tests PRIVATE Vulkan::Vulkan)
+
+if (MSVC)
+    foreach (test_target histream_lumped_thermal_tests histream_urban_aerodynamics_tests
+                        histream_lidf_gamma_tests histream_diffuse_directions_tests histream_voxel_limits_tests)
+        target_compile_options(${test_target} PRIVATE /utf-8)
+    endforeach ()
+endif ()

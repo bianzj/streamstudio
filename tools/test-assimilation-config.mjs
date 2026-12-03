@@ -17,7 +17,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createProjectStore, mapStreamScenePaths } from '../server/stream/config.mjs'
+import { createProjectStore, localToUtc, mapStreamScenePaths } from '../server/stream/config.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'stream-assimilation-contract-'))
 after(() => rmSync(dir, { recursive: true }))
@@ -41,15 +41,11 @@ test('forward explicit errors, QA, wavelength and provenance', () => {
   assert.equal(as.lstWavelengthUm, 12)
   assert.deepEqual(as.sourceIds, ['scene'])
 })
-// 2026-12-01 健壮优先：无效或相互矛盾的同化参数不再使提交失败，而是被忽略/修复，并在 sceneWarnings 里给出警告：
-// 分量误差为 0、QA 位掩码非整数、波长为 0、观测层级未知、来源与先验来源重复。
-test('invalid or dependent assimilation options are repaired with a warning, never rejected', () => {
+test('invalid optional assimilation values are repaired with a warning', () => {
   const cases = [
     [{ sigmaComponentK: 0 }, /sigmaComponentK/, as => as.sigmaComponentK === undefined],
     [{ rejectQaBits: 1.2 }, /rejectQaBits/, as => as.rejectQaBits === undefined],
     [{ lstWavelengthUm: 0 }, /lstWavelengthUm/, as => as.lstWavelengthUm === undefined],
-    [{ observationLevel: 'toa' }, /observationLevel/, as => as.observationLevel === 'surface'],
-    [{ sourceIds: ['scene'], priorSourceIds: ['scene'] }, /source IDs/, as => as.priorSourceIds === undefined && as.sourceIds[0] === 'scene'],
     [{ uncertainty: file, covariance: file }, /covariance/, as => as.covariance === undefined && as.uncertainty === file]
   ]
   for (const [extra, pattern, repaired] of cases) {
@@ -58,6 +54,15 @@ test('invalid or dependent assimilation options are repaired with a warning, nev
     assert.ok(repaired(as), JSON.stringify(extra))
     assert.ok(store.sceneWarnings(input).some(text => pattern.test(text)), JSON.stringify(extra))
   }
+})
+test('reject unsupported observation levels and dependent observation/prior sources', () => {
+  const toa = scene({ observation: 'brightness', observationLevel: 'toa' })
+  toa.thermal = { enabled: true, bands: [{ name: 'T', center: 10.5, fwhm: 0.5 }] }
+  assert.throws(() => store.buildEngineConfig(toa, { outputDir: dir, dataDir: dir }), /observationLevel.*canopy/)
+  assert.throws(() => compile({ observationLevel: 'canopy' }), /observationLevel.*surface/)
+  assert.throws(() => compile({ sourceIds: ['scene'], priorSourceIds: ['scene'] }), /source IDs.*重叠/)
+  assert.throws(() => compile({ sourceIds: ['scene'], priorSourceIds: ['scene', ''] }), /priorSourceIds/)
+  assert.throws(() => compile({ observationLevel: 'toa', data: join(dir, 'missing.tif') }), /observationLevel/)
 })
 // 2026-12-01：adoptRejectBits（输出侧掩膜）原样转发；非 uint16 整数被忽略并告警。
 test('adoptRejectBits is forwarded; invalid values are dropped with a warning', () => {
@@ -122,6 +127,19 @@ test('rewrite every assimilation file path', () => {
   assert.equal(input.assimilation.uncertainty, 'mapped/b')
   assert.equal(input.assimilation.opticalQa, 'mapped/f')
   assert.equal(input.assimilation.views[0].uncertainty, 'mapped/h')
+})
+test('legacy local dates reject invalid calendar days and preserve valid time zone conversion', () => {
+  assert.equal(localToUtc('2024-02-29', '7:30', 8), '2024-02-28T23:30:00Z')
+  assert.equal(localToUtc('2019-02-29', '07:30', 8), '')
+  assert.equal(localToUtc('2024-01-31', '24:00', 8), '')
+  assert.equal(localToUtc('2024-01-31', '07:60', 8), '')
+})
+test('map relative paths in spatially explicit terrain inputs', () => {
+  const terrain = { mode: 'ridge', slope: { file: 'slope.tif' }, aspect: { file: 'aspect.tif' }, density: { file: 'density.tif' } }
+  const { surface } = mapStreamScenePaths({ surface: { terrain } }, path => `mapped/${path}`)
+  assert.equal(surface.terrain.slope.file, 'mapped/slope.tif')
+  assert.equal(surface.terrain.aspect.file, 'mapped/aspect.tif')
+  assert.equal(surface.terrain.density.file, 'mapped/density.tif')
 })
 // 2026-11-20: RT runs forward the soil emissivity settings; constant geometry is range-checked; reflected sky.
 // 夹具：RT（正向辐射传输）场景——去掉同化块，打开一个热红外通道（中心 10.5 µm，半宽 0.5 µm）。

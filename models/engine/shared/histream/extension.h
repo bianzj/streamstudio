@@ -12,7 +12,7 @@
 // ==========================================================================
 
 #pragma once
-// Out-of-tree HiStream extensions.
+// Out-of-tree stream-engine extensions.
 //
 // The core engine knows no extension by name. A build may add extension directories with
 // -DHISTREAM_EXTENSION_DIRS=<dir;...>; each directory provides histream-extension.cmake,
@@ -62,3 +62,10 @@ void registerExtensions(ExtensionRegistry& registry);
 std::filesystem::path executablePath(const char* argv0);
 
 }  // namespace histream
+
+namespace stream_engine {
+using histream::ExtensionMode;
+using histream::ExtensionRegistry;
+using histream::executablePath;
+using histream::registerExtensions;
+}

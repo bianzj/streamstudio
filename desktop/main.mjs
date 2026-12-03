@@ -17,7 +17,7 @@
 //         desktop/settings.mjs（桌面设置存取）、desktop/preload.cjs（渲染进程预加载）、
 //         server.mjs（HTTP 服务本体）。
 // 约定：时间单位为毫秒；窗口与页面只允许访问同源（appOrigin）的 URL，其余 http(s) 链接
-//         交给系统浏览器；命令行带 --smoke-test 时不显示窗口，载入成功即输出标记并退出。
+//         交给系统浏览器；命令行带 --smoke-test 时不显示窗口，渲染器完成初始化后输出标记并退出。
 // ==========================================================================
 
 import { app, BrowserWindow, dialog, ipcMain, screen, shell, utilityProcess } from 'electron'
@@ -92,10 +92,17 @@ if (!hasSingleInstanceLock) {
     mainWindow.show()
     mainWindow.focus()
   })
-  app.whenReady().then(createWindow).catch((error) => {
+  app.whenReady().then(createWindow).catch(async (error) => {
     const message = error?.stack || String(error)
     console.error(message)
-    if (!smokeTest) dialog.showErrorBox('Stream Studio 启动失败', message)
+    if (smokeTest) {
+      serverQuitting = true
+      if (serverProcess && !serverProcess.exited) await stopServerProcess(serverProcess)
+      serverProcess = null
+      app.exit(1)
+      return
+    }
+    dialog.showErrorBox('Stream Studio 启动失败', message)
     app.quit()
   })
   app.on('window-all-closed', () => app.quit())
@@ -192,8 +199,7 @@ function serverEnvironment(root, dataRoot) {
     ...env,
     STREAM_STUDIO_RESOURCE_ROOT: root,
     STREAM_STUDIO_DATA_ROOT: dataRoot,
-    STREAM_STUDIO_SERVER_AUTOSTART: '0',
-    HISTREAM_ROOT: join(root, 'engine')
+    STREAM_STUDIO_SERVER_AUTOSTART: '0'
   }
 }
 
@@ -331,6 +337,19 @@ async function waitForServer(url, timeoutMs = 15000) {
   throw lastError || new Error('Stream Studio 本地服务启动超时')
 }
 
+async function waitForRenderer(webContents, timeoutMs = 15000) {
+  let timer, done = false
+  const ready = async () => {
+    while (!done) {
+      if (await webContents.executeJavaScript("document.documentElement.dataset.streamStudioReady === 'true'")) return
+      await new Promise((resolve) => setTimeout(resolve, 150))
+    }
+  }
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Stream Studio 渲染器启动超时')), timeoutMs) })
+  try { await Promise.race([ready(), timeout]) }
+  finally { done = true; clearTimeout(timer) }
+}
+
 // 作用：应用 ready 后的主流程（见文件头第 6 点）。
 // 步骤 1：确定资源根与数据根（%LOCALAPPDATA%/StreamStudio，缺省回退到 userData）。
 // 步骤 2：启动本地服务进程并等待就绪；记录 appOrigin 作为同源判断依据。
@@ -414,8 +433,9 @@ async function createWindow() {
   })
   mainWindow.on('closed', () => { mainWindow = null })
   await mainWindow.loadURL(url)
-  // 冒烟测试：页面载入成功即输出约定标记并退出，供自动检查使用。
+  // 冒烟测试等待脚本启动、界面绑定和 API 连接完成。
   if (smokeTest) {
+    await waitForRenderer(mainWindow.webContents)
     console.log(`STREAM_STUDIO_SMOKE_TEST_OK ${url}`)
     app.quit()
   }

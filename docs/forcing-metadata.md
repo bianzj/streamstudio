@@ -2,9 +2,9 @@
 
 2026-11-24 起，STREAM 能量平衡（EB）的气象强迫不再写死 ERA5 的变量名与单位，而由一份**元数据**描述“数据里每个物理量叫什么、什么单位、测在多高、怎么随时间取值”。换数据源（ERA5、ERA5-Land、GLDAS、气象站 CSV 或其他）只需换/改元数据，引擎按元数据把任何来源标准化为内部强迫量，物理核心不变。
 
-- 引擎实现：`models/stream/forcing/forcing_metadata.{h,cpp}`（元数据解析、预设、标准化）、`forcing_source.h`（强迫源接口）、`era5.{h,cpp}`（网格数据包）、`station_source.{h,cpp}`（站点 CSV）。
+- 引擎实现：`models/engine/pixeleb/forcing/forcing_metadata.{h,cpp}`（元数据解析、预设、标准化）、`forcing_source.h`（强迫源接口）、`era5.{h,cpp}`（网格数据包）、`station_source.{h,cpp}`（站点 CSV）。
 - JSON Schema：`docs/forcing-metadata.schema.json`（界面校验用）。
-- 命令行：`stream forcing-preset <名称>`（输出预设 JSON；不带名称列出预设）、`stream forcing-check <预设名|元数据.json> [--data 数据包索引.json | 站点.csv ...] [--json]`（校验并输出解析结果/警告）、`stream forcing-register <索引.json> --metadata <预设名|元数据.json> <文件.nc>...`（登记非 ERA5 的网格数据包）；原 `stream era5-register` 不变。
+- 命令行：`stream-engine forcing-preset <名称>`（输出预设 JSON；不带名称列出预设）、`stream-engine forcing-check <预设名|元数据.json> [--data 数据包索引.json | 站点.csv ...] [--json]`（校验并输出解析结果/警告）、`stream-engine forcing-register <索引.json> --metadata <预设名|元数据.json> <文件.nc>...`（登记非 ERA5 的网格数据包）；原 `stream-engine era5-register` 不变。
 
 ## 1 概念
 
@@ -15,7 +15,7 @@
 | 元数据 | 把任意来源映射到标准量的 JSON 文件，随数据包或工程保存；内置预设可原样使用，也可复制修改 |
 | 标准化层 | 元数据 + 原始数据 → 标准量（单位换算、湿度换算、风分量、高度订正、时间重采样到逐小时、缺测/范围检查） |
 
-标准化后所有来源都落在**逐小时整点**栅格上（EB 节点是 `marchStart + 3600 s × k`，`spinupHours` 以小时计与强迫时间步无关，见 `models/stream/README.md`）：瞬时量在整点取值，通量量存为“截至该整点的前一小时平均通量（W m⁻²）”。ERA5 路径保持原存储（逐小时累积 J m⁻²）逐位不变。
+标准化后所有来源都落在**逐小时整点**栅格上（EB 节点是 `marchStart + 3600 s × k`，`spinupHours` 以小时计与强迫时间步无关，见 `models/engine/docs/stream.md`）：瞬时量在整点取值，通量量存为“截至该整点的前一小时平均通量（W m⁻²）”。ERA5 路径保持原存储（逐小时累积 J m⁻²）逐位不变。
 
 ## 2 文件结构
 
@@ -46,12 +46,14 @@
 | --- | --- | --- |
 | `variable` | `["valid_time","time"]` | gridded：时间变量名/别名，取文件里第一个存在的；单位取其 `units` 属性（`seconds/minutes/hours/days since 日期[ 时刻]`），可用 `units` 覆盖 |
 | `column` | `"time"` | station：CSV 时间列名 |
-| `format` | `iso8601` | station：`iso8601`（`YYYY-MM-DD[ T]HH:MM[:SS]`，可带 `Z` 或 `±hh:mm`）、`epoch_seconds`、`epoch_milliseconds`、`yyyymmddhh`、`yyyymmddhhmm` |
-| `stepHours` | 自动检测 | 记录间隔（小时，可为 0.25/1/3/6…）；写出时与检测到的中位间隔对照，相差 >1 % 给警告（累积量以此除时长，必须正确）。单变量可在变量对象里用 `stepHours` 覆盖 |
+| `format` | `iso8601` | station：`iso8601`（`YYYY-MM-DD[ T]HH:MM[:SS]`，可带 `Z`、`±hh:mm` 或 `±hhmm`）、`epoch_seconds`、`epoch_milliseconds`、`yyyymmddhh`、`yyyymmddhhmm` |
+| `stepHours` | 自动检测 | 记录间隔（小时，站点可为 0.25/1/3/6…，网格原始时间戳须对齐 UTC 整点）；写出时与检测到的中位间隔对照，相差 >1 % 给警告（累积量以此除时长，必须正确）。单变量可在变量对象里用 `stepHours` 覆盖 |
 | `utcOffsetHours` | `0` | 时间戳相对 UTC 的偏移（本地时 = UTC + 偏移，例如北京时 `8`）；字符串里自带 `Z`/`±hh:mm` 时以字符串为准 |
 | `maxGapHours` | `max(6, 2×步长)` | 瞬时量线性插值允许跨越的最大缺口；超出的整点为缺测（NaN） |
 
 时间戳约定在**变量**上用 `stamp` 表示（见 4）。
+
+网格按 CF 时间原点声明的时区换算为 UTC。`standard` 和 `gregorian` 使用 1582-10-15 及之后的日期，`proleptic_gregorian` 从公元 1 年起支持。网格时间戳不满足 UTC 整点要求时登记会报错。
 
 ### 3.2 `grid`（gridded）
 
@@ -198,7 +200,7 @@ ERA5 预设高度 = 目标高度，订正系数恒为 1，**不做任何算术**
 
 ## 7 校验与错误信息
 
-校验在读取元数据时（结构、枚举、单位、kind/unit 匹配）和打开数据时（变量是否存在）两步完成；`stream forcing-check` 两步都能做。所有消息中文，带元数据名与字段路径，不会静默降级（降级只发生在下表标“警告”的情形）。
+校验在读取元数据时（结构、枚举、单位、kind/unit 匹配）和打开数据时（变量是否存在）两步完成；`stream-engine forcing-check` 两步都能做。所有消息中文，带元数据名与字段路径，不会静默降级（降级只发生在下表标“警告”的情形）。
 
 | 情形 | 级别 | 消息（模板） |
 | --- | --- | --- |
@@ -264,7 +266,7 @@ ERA5 预设高度 = 目标高度，订正系数恒为 1，**不做任何算术**
 ## 10 给服务端与界面
 
 1. 界面设置项：数据来源类型（ERA5 / ERA5-Land / GLDAS / 站点 CSV / 自定义）；自定义时编辑每个物理量的 `source`、`unit`、`kind`、`height_m`、湿度 `type`、风 `type`、时间 `stepHours/utcOffsetHours/stamp`；站点形态的站点表与插值方式；高度订正模式。保存为工程里的 `forcing-metadata.json`，把路径写入 `temperature.forcing.metadata`。
-2. 预设：`stream forcing-preset` 列出，`stream forcing-preset <名称>` 输出完整 JSON 供复制编辑；界面也可只写 `{"preset": "gldas-noah-0.25", "variables": {"wind": {"height_m": 2}}}` 这样的覆盖。
-3. 校验：`stream forcing-check <元数据> [--data …] --json` 输出 `{"ok", "errors": [], "warnings": [], "resolved": {…}}`（同 `scene_summary` 的 `forcing` 结构）；`docs/forcing-metadata.schema.json` 做结构校验。
+2. 预设：`stream-engine forcing-preset` 列出，`stream-engine forcing-preset <名称>` 输出完整 JSON 供复制编辑；界面也可只写 `{"preset": "gldas-noah-0.25", "variables": {"wind": {"height_m": 2}}}` 这样的覆盖。
+3. 校验：`stream-engine forcing-check <元数据> [--data …] --json` 输出 `{"ok", "errors": [], "warnings": [], "resolved": {…}}`（同 `scene_summary` 的 `forcing` 结构）；`docs/forcing-metadata.schema.json` 做结构校验。
 4. 登记：ERA5 继续用 `era5-register`；其他网格数据用 `forcing-register`；站点 CSV 无需登记，直接写进 `forcing.files`。
 5. 服务端文案：数据包登记等处的 “ERA5 数据包” 可改为“气象强迫数据”，仅在选 ERA5 预设时出现 ERA5 字样。

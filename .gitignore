@@ -9,10 +9,14 @@ Thumbs.db
 .test/faceteb-coupled/Input.xml
 *.bin
 .tmp-asset-import/
+.stream-runtime-*/
+.stream-transient-*
 .histream-runtime-*/
 .histream-transient-*/
 .packaging/
 .test/
+.pytest_cache/
+.ruff_cache/
 NUL
 models/bin_x64/Debug/
 models/nvpro_core/
@@ -25,6 +29,7 @@ validation/**/log_nvprosample.txt
 /screenshot/
 **/__pycache__/
 tests/**/output/
+tests/**/.reference-update/
 tests/**/__pycache__/
 **/log_nvprosample.txt
 # Engine build output (exe/dll/shaders) is produced by npm run build:engine, not versioned.

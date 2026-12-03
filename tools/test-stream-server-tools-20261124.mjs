@@ -121,7 +121,7 @@ test('EB mapping: spin-up hours are whole nodes rounded up, like the engine', ()
 //   34735 GeoKey（3072 投影坐标系 = 32650，即 EPSG:32650）。大于 4 字节的值写在 IFD 之后，
 //   像元数据放在最后，并回填条带偏移。
 // Minimal little-endian TIFF: one Float32 strip, GeoTIFF scale / tie point / EPSG key, band-name description.
-function tiffBytes({ width, height, values }) {
+function tiffBytes({ width, height, values, x = 500000, y = 4400000, epsg = 32650 }) {
   const entries = []
   const data = []
   const description = Buffer.from('band names = {alpha}\0', 'ascii')
@@ -132,8 +132,8 @@ function tiffBytes({ width, height, values }) {
   const tags = [
     [256, 3, 1, width], [257, 3, 1, height], [258, 3, 1, 32], [259, 3, 1, 1], [262, 3, 1, 1], [273, 4, 1, 'strip'], [277, 3, 1, 1],
     [278, 3, 1, height], [279, 4, 1, pixels.length], [339, 3, 1, 3],
-    [270, 2, description.length, description], [33550, 12, 3, doubles([30, 30, 0])], [33922, 12, 6, doubles([0, 0, 0, 500000, 4400000, 0])],
-    [34735, 3, 12, shorts([1, 1, 0, 2, 3072, 0, 1, 32650, 1025, 0, 1, 1])]
+    [270, 2, description.length, description], [33550, 12, 3, doubles([30, 30, 0])], [33922, 12, 6, doubles([0, 0, 0, x, y, 0])],
+    [34735, 3, 16, shorts([1, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, epsg])]
   ].sort((a, b) => a[0] - b[0])
   const ifdSize = 2 + tags.length * 12 + 4
   let cursor = 8 + ifdSize
@@ -203,9 +203,9 @@ test('rasters.rasterBand: samples, statistics, band range and missing file', () 
 test('rasters.classStatistics: per-class mean / std and class pixel counts', () => {
   const out = join(root, 'run-out')
   mkdirSync(out, { recursive: true })
-  writeFileSync(join(out, 'components.tif'), 'x')
+  writeFileSync(join(out, 'components.tif'), tiffBytes({ width: 2, height: 2, values: [1, 3, 5, 7] }))
   const typeFile = join(root, 'type.tif')
-  writeFileSync(typeFile, 'x')
+  writeFileSync(typeFile, tiffBytes({ width: 2, height: 2, values: [10, 10, 12, Number.NaN] }))
   const readTiff = (path, band, includeValues) => {
     if (path.endsWith('type.tif')) return { width: 2, height: 2, bands: 1, band, values: Float32Array.from([10, 10, 12, Number.NaN]), unit: '', pixelSizeX: 30, pixelSizeY: 30, originY: 0 }
     return { width: 2, height: 2, bands: 1, band, values: Float32Array.from([1, 3, 5, 7]), bandNames: ['T'] }
@@ -219,6 +219,29 @@ test('rasters.classStatistics: per-class mean / std and class pixel counts', () 
   assert.equal(result.pixelAreaKm2, 900 / 1e6)
   assert.throws(() => tool.classStatistics(out, join(root, 'missing.tif')), /找不到/)
   assert.throws(() => tool.classStatistics(out, typeFile, 0), /波段无效/)
+})
+
+test('class statistics join the registered overlap and refuse CRS or fractional-cell shifts', () => {
+  const out = join(root, 'shifted-stats')
+  mkdirSync(out)
+  const typeFile = join(out, 'type.tif')
+  writeFileSync(typeFile, tiffBytes({ width: 2, height: 1, values: [1, 2] }))
+  writeFileSync(join(out, 'components.tif'), tiffBytes({ width: 2, height: 1, x: 500030, values: [310, 320] }))
+  writeFileSync(join(out, 'lst.tif'), tiffBytes({ width: 1, height: 1, x: 500030, values: [310] }))
+  writeFileSync(join(out, 'lai.tif'), tiffBytes({ width: 2, height: 1, x: 500015, values: [1, 2] }))
+  writeFileSync(join(out, 'cab.tif'), tiffBytes({ width: 2, height: 1, epsg: 32651, values: [1, 2] }))
+  const readTiff = (path, band) => {
+    const file = readFileSync(path)
+    const width = path.endsWith('lst.tif') ? 1 : 2
+    const values = Float32Array.from({ length: width }, (_, i) => file.readFloatLE(file.length - (width - i) * 4))
+    return { width: values.length, height: 1, bands: 1, band, values, unit: 'm', pixelSizeX: 30, pixelSizeY: 30 }
+  }
+  const tool = createRasterTools({ readTiff, normalizeHostPath: identity, windowsPath: identity })
+  const { products, unmatched } = tool.classStatistics(out, typeFile)
+  for (const file of ['components.tif', 'lst.tif']) {
+    assert.deepEqual(products[file].bands[0], { 2: { count: 1, mean: 310, std: 0 } })
+  }
+  assert.deepEqual(unmatched.sort(), ['cab.tif', 'lai.tif'])
 })
 
 // 以下 makeService 构造资源/模型目录都不存在的服务（因此"没有引擎"），请求体用内存回调；
@@ -249,7 +272,7 @@ test('index routes: status without engine, inspect, missing engine on run, run-i
   assert.equal(inspect.payload.rasters[0].width, 3)
   const run = await call('POST', '/api/stream/run', { scene: scene() })
   assert.ok(run.status >= 400, 'run without an engine is rejected')
-  assert.match(JSON.stringify(run.payload), /STREAM 引擎/)
+  assert.match(JSON.stringify(run.payload), /stream-engine/)
   const missing = await call('POST', '/api/stream/run-info', { outputDir: join(root, 'does-not-exist') })
   assert.ok(missing.status >= 400); assert.match(JSON.stringify(missing.payload), /找不到运行输出目录/)
   const notRun = await call('POST', '/api/stream/run-info', { outputDir: root })

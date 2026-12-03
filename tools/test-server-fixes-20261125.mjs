@@ -13,10 +13,13 @@
 
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { createDefaultProject, stringifyProject } from '../src/renderer/src/project-schema.js'
+import { parseUnifiedProject } from '../src/renderer/src/project-unified.js'
 
 const root = mkdtempSync(join(tmpdir(), 'server-fixes-'))
 const engineDir = join(root, 'engine')
@@ -44,6 +47,111 @@ async function post(path, payload) {
   const response = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', origin: base }, body: JSON.stringify(payload) })
   return { status: response.status, data: await response.json() }
 }
+
+test('missing GUI scripts return 404 instead of the HTML startup document', async () => {
+  mkdirSync(join(root, 'gui'), { recursive: true })
+  writeFileSync(join(root, 'gui', 'index.html'), '<main>Stream Studio</main>')
+  assert.equal((await fetch(base + '/')).status, 200)
+  const asset = await fetch(base + '/assets/missing.js')
+  assert.equal(asset.status, 404)
+  assert.doesNotMatch(asset.headers.get('content-type'), /text\/html/)
+})
+
+test('proxy API uses the current route and backend identifier', async () => {
+  for (const route of ['/api/scene-proxy/info', '/api/histream-proxy/info']) {
+    const result = await fetch(base + route)
+    assert.equal(result.status, 200)
+    assert.equal((await result.json()).backend, 'scene-proxy')
+  }
+  const defaults = await (await fetch(base + '/api/defaults')).json()
+  assert.equal(typeof defaults.sceneProxyConfigured, 'boolean')
+  assert.equal(defaults.histreamProxyConfigured, undefined)
+})
+
+test('reopening an example replaces only the project and preserves nested inputs and outputs', async () => {
+  const fixture = join(root, 'tests', 'sample')
+  for (const subdir of ['models', 'output']) mkdirSync(join(fixture, subdir), { recursive: true })
+  writeFileSync(join(root, 'tests', 'catalog.json'), JSON.stringify({ examples: [{ id: 'sample', project: 'tests/sample/project.json' }] }))
+  const source = createDefaultProject({ name: 'built-in' })
+  writeFileSync(join(fixture, 'project.json'), stringifyProject(source))
+  writeFileSync(join(fixture, 'models', 'builtin.txt'), 'stock')
+  writeFileSync(join(fixture, 'output', 'sample-result.txt'), 'example output')
+  const directory = join(root, 'copies')
+  const copy = join(directory, 'sample')
+  const payload = { id: 'sample', directory }
+  assert.equal((await post('/api/examples/open', payload)).status, 200)
+  writeFileSync(join(copy, 'project.json'), stringifyProject({ ...source, name: 'modified' }))
+  writeFileSync(join(copy, 'models', 'user.txt'), 'new asset')
+  writeFileSync(join(copy, 'models', 'builtin.txt'), 'edited stock')
+  writeFileSync(join(copy, 'output', 'user-result.txt'), 'run output')
+  writeFileSync(join(fixture, 'models', 'new-stock.txt'), 'additional built-in asset')
+  const reopened = await post('/api/examples/open', payload)
+  assert.equal(reopened.status, 200, JSON.stringify(reopened.data))
+  assert.equal(reopened.data.overwritten, true)
+  assert.equal(reopened.data.project.name, 'built-in')
+  assert.equal(readFileSync(join(copy, 'models', 'user.txt'), 'utf8'), 'new asset')
+  assert.equal(readFileSync(join(copy, 'models', 'builtin.txt'), 'utf8'), 'edited stock')
+  assert.equal(readFileSync(join(copy, 'models', 'new-stock.txt'), 'utf8'), 'additional built-in asset')
+  assert.equal(readFileSync(join(copy, 'output', 'user-result.txt'), 'utf8'), 'run output')
+  assert.equal(existsSync(join(copy, 'output', 'sample-result.txt')), false)
+  const collision = join(root, 'collision')
+  mkdirSync(collision)
+  const unrelated = join(collision, 'sample')
+  writeFileSync(unrelated, 'unrelated user file')
+  assert.equal((await post('/api/examples/open', { ...payload, directory: collision })).status, 400)
+  assert.equal(readFileSync(unrelated, 'utf8'), 'unrelated user file')
+})
+
+test('a newer unified project cannot be opened or overwritten by this build', async () => {
+  const path = join(root, 'future-project.json')
+  const content = JSON.stringify({ format: 'stream-studio-project', schemaVersion: 5, futureField: { value: 42 } })
+  writeFileSync(path, content)
+  const opened = await post('/api/project/open', { path })
+  assert.equal(opened.status, 400)
+  assert.match(opened.data.error, /版本 5/)
+  const saved = await post('/api/project/save', { path, project: createDefaultProject() })
+  assert.equal(saved.status, 400)
+  assert.match(saved.data.error, /版本 5/)
+  assert.equal(readFileSync(path, 'utf8'), content)
+  assert.throws(() => parseUnifiedProject(content), /版本 5/)
+})
+
+test('a project opened while a 3D run is hashing inputs cannot change the run asset directory', { timeout: 20000 }, async t => {
+  const a = join(root, 'run-a'), b = join(root, 'run-b')
+  mkdirSync(a); mkdirSync(b)
+  const meteo = join(a, 'meteo.txt')
+  writeFileSync(meteo, 'separate meteorology input\n')
+  const project = createDefaultProject({ mode: 'eVoxelRT' })
+  project.configuration.meteo.path = 'meteo.txt'
+  project.configuration.objects.items = [{ name: 'test box', type: 'Building', fileName: 'sample.obj', distribution: {}, dimensions: [1, 1, 1] }]
+  const obj = 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n'
+  for (const directory of [a, b]) {
+    writeFileSync(join(directory, 'project.json'), stringifyProject(project))
+    writeFileSync(join(directory, 'sample.obj'), obj)
+  }
+  const hashing = Promise.withResolvers()
+  const gate = new PassThrough()
+  const original = fs.createReadStream
+  const mock = t.mock.method(fs, 'createReadStream', (path, ...options) => {
+    if (path !== meteo) return original(path, ...options)
+    hashing.resolve()
+    return gate
+  })
+  syncBuiltinESMExports()
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports() })
+  const launch = post('/api/run', { mode: 'eVoxelRT', inputPath: join(a, 'project.json') })
+  try {
+    await Promise.race([hashing.promise, launch.then(result => assert.fail(`Run ended before hashing: ${JSON.stringify(result)}`))])
+    const opened = await post('/api/project/open', { path: join(b, 'project.json') })
+    assert.equal(opened.status, 200, JSON.stringify(opened.data))
+  } finally { gate.end(readFileSync(meteo)) }
+  const result = await launch
+  assert.equal(result.status, 200, JSON.stringify(result.data))
+  const manifest = JSON.parse(readFileSync(join(result.data.outputDir, 'run-manifest.json'), 'utf8'))
+  assert.equal(manifest.kind, 'stream-3d-run')
+  assert.equal(manifest.sourceInput.path, join(a, 'project.json'))
+  assert.equal(manifest.frozenAssets.find(asset => asset.original.endsWith('sample.obj')).original, join(a, 'sample.obj'))
+})
 
 // 模块 1：ENVI 头解析。
 test('enviMetadata parses key={...} as well as key = {...}', () => {
@@ -84,7 +192,7 @@ test('convertEnviToTiff reads band names written without spaces and removes the 
   writeFileSync(image, Buffer.from(new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]).buffer))
   const tiff = convertEnviToTiff(header, 'eVoxelRT')
   assert.equal(tiff, join(directory, `${stem}_v.tif`))
-  assert.ok(readFileSync(tiff).includes('HiStream image bands: {alpha, beta}'))
+  assert.ok(readFileSync(tiff).includes('stream-engine image bands: {alpha, beta}'))
   assert.equal(existsSync(header), false)
   assert.equal(existsSync(image), false)
 })
@@ -206,8 +314,8 @@ test('the 3D workspace uses the selected project JSON and keeps project.json as 
   assert.equal((await post('/api/project/open', { path: report })).status, 400)
 })
 
-test('external USD is imported through the packaged engine usd read command', async () => {
-  const sceneDir = join(root, 'external-scene')
+for (const marker of ['STREAM_ENGINE_USD', 'HISTREAM_USD']) test(`external USD uses the packaged engine read command (${marker})`, async () => {
+  const sceneDir = join(root, `external-scene-${marker}`)
   mkdirSync(sceneDir)
   const source = join(sceneDir, 'scene.usda')
   writeFileSync(source, '#usda 1.0\n')
@@ -225,7 +333,7 @@ writeFileSync(manifest, JSON.stringify({
   geometries: [{ id: 'mesh', name: 'mesh', objFile, meshes: [] }],
   placements: [{ geometry: 'mesh', north: 1, east: 2, y: 3, scale: 1, rotation: 0 }]
 }))
-console.log('HISTREAM_USD\t' + manifest)
+console.log('${marker}\t' + manifest)
 `)
   const opened = await post('/api/project/open', { path: source, mode: 'eVoxelRT' })
   assert.equal(opened.status, 200, JSON.stringify(opened.data))

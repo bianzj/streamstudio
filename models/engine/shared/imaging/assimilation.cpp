@@ -20,6 +20,7 @@
 // ==========================================================================
 
 #include "assimilation.h"
+#include "map_step.h"
 #include "parallel_error.h"
 #include "inversion.h"  // QA bit constants shared with the LST/LSCT retrieval
 #include "../io/utc.h"  // FIX(2026-11-21 C7): overpass day of year
@@ -60,10 +61,10 @@ constexpr double kLaiRelativeSd = 0.3, kLaiMinSd = 0.5, kLaiHigh = 10.0;
 constexpr double kTemperatureLow = 150.0, kTemperatureHigh = 400.0;  // search domain, K
 constexpr double kValidLow = 200.0, kValidHigh = 380.0;              // plausible analysis, K
 constexpr int kMaxIterationsRt = 20, kMaxIterationsEb = 10;
-constexpr double kStepTolerance = 1e-3;  // converged when every step < 1e-3 of its background sd (5e-3 K for temperatures)
+constexpr double kStepTolerance = 1e-3;  // step and projected stationarity residual, in units of the prior sd
 constexpr double kLowSupportDfs = 0.2;
 constexpr int kMoistureSteps = 1000;
-constexpr int kMaxControls = 7;
+using map_detail::kMaxControls, map_detail::Matrix, map_detail::invert, map_detail::boundedMapStep;
 static_assert(kMaxControls <= kAdSize, "controls exceed the dual-number size");
 
 // 控制量种类：前 4 个为组分温度（Tss/Tsh/Tcs/Tch），其后为土壤湿度、Vcmax、LAI。
@@ -92,42 +93,6 @@ bool isMainThread()
 #else
     return true;
 #endif
-}
-
-// 控制量最多 kMaxControls = 7 个，故用固定大小的小矩阵（与 Dual 数导数维数 kAdSize 一致）。
-using Matrix = std::array<std::array<double, kMaxControls>, kMaxControls>;
-
-// 作用：对 a 的前 n×n 子块做带部分选主元的高斯-约当求逆，结果写回 a。
-// 返回：奇异或非有限时返回 false（此时 a 的内容已被破坏）；
-// 原因：控制量未归一化，故奇异性判据取相对于最大元素的 1e-12（见下方英文说明）。
-// Gauss-Jordan inverse with partial pivoting of the leading n x n block. FIX(2026-11-24 A3): the singularity test is
-// relative to the largest entry (1e-12 x scale, as in inversion.cpp) instead of the absolute 1e-14, because the controls
-// are not normalised (Vcmax sigma >= 10 gives B^-1 ~ 1e-2, soil moisture sigma 0.1 gives 1e2).
-bool invert(Matrix& a, int n)
-{
-    Matrix inverse{};
-    for (int i = 0; i < n; ++i) inverse[i][i] = 1.0;
-    double scale = 0.0;
-    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) scale = std::max(scale, std::abs(a[i][j]));
-    if (!(scale > 0.0) || !std::isfinite(scale)) return false;
-    for (int column = 0; column < n; ++column) {
-        int pivot = column;
-        for (int row = column + 1; row < n; ++row)
-            if (std::abs(a[row][column]) > std::abs(a[pivot][column])) pivot = row;
-        if (!(std::abs(a[pivot][column]) > 1e-12 * scale)) return false;
-        std::swap(a[pivot], a[column]);
-        std::swap(inverse[pivot], inverse[column]);
-        const double diagonal = a[column][column];
-        for (int k = 0; k < n; ++k) { a[column][k] /= diagonal; inverse[column][k] /= diagonal; }
-        for (int row = 0; row < n; ++row) {
-            if (row == column) continue;
-            const double factor = a[row][column];
-            if (factor == 0.0) continue;
-            for (int k = 0; k < n; ++k) { a[row][k] -= factor * a[column][k]; inverse[row][k] -= factor * inverse[column][k]; }
-        }
-    }
-    a = inverse;
-    return true;
 }
 
 // 模块：单个观测的描述。Source：场景亮温 / 附加视角亮温 / LST / 组分温度 / 光学反射率；
@@ -534,12 +499,8 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                 return true;
             };
 
-            // 步骤 3g：MAP 高斯-牛顿（围绕背景的增量形式）：
-            //         x_{k+1} = xb + (B^-1 + H^T R^-1 H)^-1 H^T R^-1 [ y - h(x_k) + H (x_k - xb) ]，
-            //         再限幅到 [low, high]；代价 J = (y-h)^T R^-1 (y-h) + (x-xb)^T B^-1 (x-xb)。
-            //         收敛判据：各控制量步长 / 其先验 sd 的最大值 < kStepTolerance。
-            //         局部函数 mapCost 计算上述代价 J。
-            // ---- MAP Gauss-Newton (incremental form around the background) ----
+            // 步骤 3g：在 [low, high] 内求解当前线性化的 MAP 子问题，按非线性代价回溯。
+            //         代价 J = (y-h)^T R^-1 (y-h) + (x-xb)^T B^-1 (x-xb)。
             const size_t m = obs.size();
             std::array<double, kMaxControls> x = xb, xGood = xb;
             std::vector<Ad> hGood;
@@ -580,45 +541,43 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                     if (obs[i].thermal) { const double r = obs[i].y - h[i].v; omb += r; ombSquares += r * r; ++thermalCount; }
                 costGood = mapCost(xGood, hGood);
                 costBackground = costGood;
+                ok = std::isfinite(costGood);
             }
-            // 迭代循环：每步由当前已接受状态 xGood 线性化（雅可比 H = hs[i].d），解增量并限幅。
             for (int iteration = 0; ok && iteration < maxIterations; ++iteration) {
                 const std::array<double, kMaxControls>& xs = xGood;
                 const std::vector<Ad>& hs = hGood;
                 Matrix a = backgroundInverse;
                 std::array<double, kMaxControls> g{};
-                std::vector<double> innovation(m);
-                for (size_t i = 0; i < m; ++i) {
-                    innovation[i] = obs[i].y - hs[i].v;
-                    for (int c = 0; c < n; ++c) innovation[i] += hs[i].d[c] * (xs[c] - xb[c]);
-                }
-                const auto weightedInnovation = applyPrecision(innovation);
+                std::vector<double> residual(m);
+                for (size_t i = 0; i < m; ++i) residual[i] = obs[i].y - hs[i].v;
+                const auto weightedResidual = applyPrecision(residual);
                 for (int c = 0; c < n; ++c) {
+                    for (int d = 0; d < n; ++d) g[c] -= backgroundInverse[c][d] * (xs[d] - xb[d]);
                     std::vector<double> column(m);
                     for (size_t i = 0; i < m; ++i) column[i] = hs[i].d[c];
                     const auto weightedColumn = applyPrecision(column);
                     for (size_t i = 0; i < m; ++i) {
-                        g[c] += hs[i].d[c] * weightedInnovation[i];
+                        g[c] += hs[i].d[c] * weightedResidual[i];
                         for (int d = 0; d < n; ++d) a[d][c] += hs[i].d[d] * weightedColumn[i];
                     }
                 }
-                if (!invert(a, n)) { conditioned = false; break; }
-                // 解高斯-牛顿增量：a 已被求逆为后验协方差 (B^-1 + H^T R^-1 H)^-1，g 为 H^T R^-1 创新量；
-                // 候选状态 next 限幅在 [low, high]，step 为各控制量变化相对先验 sd 的最大值（无量纲）。
-                double step = 0.0;
                 std::array<double, kMaxControls> next{};
+                if (!boundedMapStep(a, g, xs, sd, low, high, n, next)) { conditioned = false; break; }
+                double step = 0.0, projectedStep = 0.0;
                 for (int c = 0; c < n; ++c) {
-                    double increment = 0.0;
-                    for (int d = 0; d < n; ++d) increment += a[c][d] * g[d];
-                    next[c] = std::clamp(xb[c] + increment, low[c], high[c]);
                     step = std::max(step, std::abs(next[c] - xs[c]) / sd[c]);
+                    const double projected = std::clamp(xs[c] + g[c] / a[c][c], low[c], high[c]);
+                    projectedStep = std::max(projectedStep, std::abs(projected - xs[c]) / sd[c]);
                 }
                 ++iterations;
                 const unsigned flagsBefore = flags;
-                if (step < kStepTolerance) {
-                    // Converged: take the (tiny) final step when the operator evaluates there.
-                    if (evaluate(next)) { xGood = next; hGood = h; outcomeGood = outcome; costGood = mapCost(xGood, hGood); }
-                    else flags = flagsBefore;
+                if (step < kStepTolerance && projectedStep < kStepTolerance) {
+                    if (step > 0.0 && evaluate(next)) {
+                        const double candidateCost = mapCost(next, h);
+                        if (std::isfinite(candidateCost) && candidateCost < costGood - 1e-12 * (1.0 + costGood)) {
+                            xGood = next; hGood = h; outcomeGood = outcome; costGood = candidateCost;
+                        } else flags = flagsBefore;
+                    } else flags = flagsBefore;
                     converged = true;
                     break;
                 }

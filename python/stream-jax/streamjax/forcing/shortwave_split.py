@@ -1,4 +1,4 @@
-"""HiStream and STREAM direct/diffuse partition of horizontal shortwave."""
+"""stream-engine and STREAM direct/diffuse partition of horizontal shortwave."""
 from enum import IntEnum
 from typing import NamedTuple
 
@@ -23,7 +23,7 @@ class ShortwaveSource(IntEnum):
 
 
 class HiStreamShortwaveSplit(NamedTuple):
-    """HiStream horizontal direct fraction, dimensionless clearness index and integer source flag."""
+    """stream-engine horizontal direct fraction, dimensionless clearness index and integer source flag."""
     direct_fraction: jnp.ndarray
     clearness_index: jnp.ndarray
     source: jnp.ndarray
@@ -39,7 +39,7 @@ def shortwave_split(global_shortwave, solar_zenith, day_of_year=0, *, configured
     """Split global shortwave [W m⁻²] at a solar zenith in degrees.
 
     STREAM returns requested/effective diffuse fractions and the DNI limit.
-    HiStream returns the direct fraction, clearness index (-1 when unevaluated)
+    stream-engine returns the direct fraction, clearness index (-1 when unevaluated)
     and a ``ShortwaveSource`` code. Fixed mode takes the configured direct
     fraction. Erbs mode uses a valid measured horizontal direct/diffuse pair
     when available. ``mode`` is static when tracing.
@@ -49,7 +49,7 @@ def shortwave_split(global_shortwave, solar_zenith, day_of_year=0, *, configured
     s = resolve(variant, settings, ("st", "hs"), "shortwave_split")
     if variant == "hs":
         if configured is not None or enforce_limit is not None:
-            raise ValueError("HiStream uses fixed_direct_fraction and has no direct-normal limit")
+            raise ValueError("stream-engine uses fixed_direct_fraction and has no direct-normal limit")
         mode = s["param.shortwave_split.mode"] if mode is None else mode
         return _shortwave_split_hs(global_shortwave, solar_zenith, day_of_year, mode,
                                    fixed_direct_fraction, measured_direct, measured_diffuse, s)
@@ -82,7 +82,7 @@ def _shortwave_split_hs(shortwave, zenith, day, mode, fixed, direct, diffuse, s)
     shortwave, zenith, day = jnp.broadcast_arrays(*map(jnp.asarray, (shortwave, zenith, day)))
     if "".join(mode.split()).lower() != "erbs":
         if fixed is None:
-            raise ValueError("HiStream fixed mode requires fixed_direct_fraction")
+            raise ValueError("stream-engine fixed mode requires fixed_direct_fraction")
         fixed, _ = jnp.broadcast_arrays(jnp.clip(fixed, 0.0, 1.0), shortwave)
         return HiStreamShortwaveSplit(fixed, jnp.full_like(fixed, -1.0),
                                      jnp.full(fixed.shape, ShortwaveSource.FIXED.value, dtype=jnp.int32))

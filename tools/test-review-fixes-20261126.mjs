@@ -10,11 +10,27 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { Group } from 'three'
 
 import { createDefaultProject, validateProject } from '../src/renderer/src/project-schema.js'
+import { loadXmlScene } from '../src/renderer/src/scene-loader.js'
 import { ByteLru, resultCacheBudgets } from '../server/result-cache.mjs'
 import { runTaskOnce } from '../server/task-pool.mjs'
 import { createProjectStore, validateEnergy } from '../server/stream/config.mjs'
+
+test('scene objects and the DEM surface use the same elevation for missing samples', async () => {
+  const { configuration: config } = createDefaultProject({ sceneX: 10, sceneY: 10 })
+  Object.assign(config.scene, { terrain: true,
+    demInfo: { minimum: -100, terrainWidth: 2, terrainHeight: 2, terrainValues: [-100, -60, -80, null] } })
+  config.objects.items = [{ name: 'test box', type: 'Building', fileName: 'test.obj', dimensions: [1, 1, 1] }]
+  const world = new Group()
+  const api = { readText: async () => ({ content: 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' }) }
+  const messages = []
+  await loadXmlScene({ api, world, config, log: text => messages.push(text) })
+  const object = world.children.find(item => item.userData.projectObject)
+  assert.ok(object, messages.join('\n'))
+  assert.equal(object.position.y - object.userData.projectVerticalAnchor, 15)
+})
 
 test('validateProject rejects non-positive scene dimensions used by /api/run', () => {
   const project = createDefaultProject({ name: 'bad', mode: 'eFacetRT', sceneX: 60, sceneY: 60, sceneHeight: 20, voxelSize: 1 })

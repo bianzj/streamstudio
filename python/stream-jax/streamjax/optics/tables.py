@@ -60,7 +60,7 @@ class OpticsTables(NamedTuple):
 
 
 def load_optipar(path: str | PathLike, *, variant="fe") -> np.ndarray:
-    """Read the shared CSV or a legacy HiStream whitespace table."""
+    """Read the shared CSV or a legacy stream-engine whitespace table."""
     check_variant(variant, VARIANTS, "load_optipar")
     dtype = np.float32 if variant == "st" else np.float64
     if Path(path).suffix.lower() == ".csv":

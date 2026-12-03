@@ -274,8 +274,8 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
     settings.periodicNeighborCount = std::clamp(ProjectJson::integer(
         control, "periodicTraversalCount", legacyTraversalCount), 0, 20);
     settings.skyboxEnabled = ProjectJson::boolean(control, "skyboxEnabled", false);
-    // RayTracing sampling options (optional; environment HISTREAM_RT_SEED /
-    // HISTREAM_RT_SAMPLER override them at run time). Absent = engine default (Sobol since 2026-11-26).
+    // RayTracing sampling options (optional; environment STREAM_ENGINE_RT_SEED /
+    // STREAM_ENGINE_RT_SAMPLER override them at run time). Absent = engine default (Sobol since 2026-11-26).
     settings.rtSeed = ProjectJson::integer(control, "seed", 0);
     settings.rtAdaptive = ProjectJson::boolean(control, "adaptiveSampling", false);
     {
@@ -299,8 +299,8 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         ProjectJson::integer(control, "voxelCollisionOrders", 2), 2, 5);
     settings.radiationMaxSteps = std::clamp(
         ProjectJson::integer(control, "radiationMaxSteps", 64), 1, 4096);
-    // Voxel transport options (VoxelRT/VoxelEB; src/base/voxelflags.h). The HISTREAM_VOXEL_DIRROT,
-    // HISTREAM_VOXEL_DIRROT_BLOCK and HISTREAM_VOXEL_SKIP environment variables override these fields.
+    // Voxel transport options (VoxelRT/VoxelEB; src/base/voxelflags.h). The STREAM_ENGINE_VOXEL_DIRROT,
+    // STREAM_ENGINE_VOXEL_DIRROT_BLOCK and STREAM_ENGINE_VOXEL_SKIP environment variables override these fields.
     {
         const std::string rotation = ProjectJson::string(control, "voxelDirectionRotation",
             voxelflags::kDefaultDirectionRotation != 0 ? "rot" : "legacy");
@@ -310,7 +310,7 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         settings.voxelDirectionRotationBlock = 1 << voxelflags::blockShift(std::clamp(ProjectJson::integer(
             control, "voxelDirectionRotationBlock", voxelflags::kDefaultDirectionRotationBlock), 1, 16));
         settings.voxelEmptySkip = ProjectJson::boolean(control, "voxelEmptySkip", voxelflags::kDefaultEmptySkip);
-        // control.voxelProxyGeometry: vertex format of the voxel proxy meshes (HISTREAM_VOXEL_PROXY overrides).
+        // control.voxelProxyGeometry: vertex format of the voxel proxy meshes (STREAM_ENGINE_VOXEL_PROXY overrides).
         const char* proxyDefault = voxelflags::kDefaultProxyGeometry == voxelflags::kProxyPositionNoIndex ? "positionNoIndex"
             : voxelflags::kDefaultProxyGeometry == voxelflags::kProxyPosition ? "position" : "full";
         std::string proxy = ProjectJson::string(control, "voxelProxyGeometry", proxyDefault);

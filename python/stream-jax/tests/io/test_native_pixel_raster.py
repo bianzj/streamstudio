@@ -72,6 +72,9 @@ def test_raster_assimilation_updates_imagery(tmp_path, pixel_project, kind, valu
         with rasterio.open(outputs[name]) as src:
             actual = src.read()
         native = np.asarray(bands,dtype=float)
+        if name == "analysis_qa":
+            assert actual.shape[0] == 12
+            actual = actual[:native.shape[0]]  # Frozen native snapshot predates the three adoption diagnostics.
         np.testing.assert_allclose(actual, native, rtol=2e-6, atol=6e-5, err_msg=name)
 def test_joint_assimilation_changes_lai_and_image(tmp_path, pixel_project):
     rasterio, transform, project, data = pixel_project
@@ -93,7 +96,18 @@ def test_joint_assimilation_changes_lai_and_image(tmp_path, pixel_project):
     for name, bands in json.loads((REFERENCE/"joint_analysis.json").read_text()).items():
         with rasterio.open(outputs[name]) as ds:
             actual = ds.read()
+        if name == "analysis_qa":
+            actual = actual[:len(bands)]
         np.testing.assert_allclose(actual, np.asarray(bands,float), atol=8e-5,rtol=3e-6,err_msg=name)
+
+
+def test_joint_assimilation_rejects_pixelrt_config(pixel_project):
+    _, _, project, data = pixel_project
+    config = json.loads(project.read_text())
+    config["assimilation"] = {"joint": True, "observation": "components", "data": "observation.tif", "optical": "optical.tif"}
+    project.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="joint assimilation requires a PixelEB background"):
+        run_stream_project(project, data_dir=data)
 
 
 def test_rejected_observations_keep_full_background(tmp_path, pixel_project):
@@ -110,7 +124,42 @@ def test_rejected_observations_keep_full_background(tmp_path, pixel_project):
         outputs = run_stream_project(project, data_dir=data, batch_size=2)
     for name, bands in json.loads((REFERENCE/"rejected_analysis.json").read_text()).items():
         with rasterio.open(outputs[name]) as ds:
-            np.testing.assert_allclose(ds.read(), np.asarray(bands,float), rtol=0,atol=0,err_msg=name)
+            actual = ds.read()[:len(bands)] if name == "analysis_qa" else ds.read()
+            np.testing.assert_allclose(actual, np.asarray(bands,float), rtol=0,atol=0,err_msg=name)
+
+
+def test_rejected_analysis_uses_background_for_thermal_image(tmp_path, pixel_project):
+    rasterio, transform, project, data = pixel_project
+    with rasterio.open(tmp_path/"observations.tif", "w", driver="GTiff", width=3, height=2, count=4,
+                       dtype="float32", crs="EPSG:4326", transform=transform) as dst:
+        dst.write(np.full((4, 2, 3), 399., dtype=np.float32))
+    config = json.loads(project.read_text())
+    with enable_x64():
+        direct = run_stream_project(project, data_dir=data, output_dir=tmp_path/"direct", batch_size=2)
+
+    config["assimilation"] = {"observation": "components", "data": "observations.tif"}
+    project.write_text(json.dumps(config))
+    with enable_x64():
+        rejected = run_stream_project(project, data_dir=data, output_dir=tmp_path/"rejected", batch_size=2)
+    with rasterio.open(rejected["analysis_qa"]) as ds:
+        assert ds.count == 12
+        flags, omb, oma, rms_oma, dfs, count, _, jb, ja, rms_omb, identified, adopted = ds.read()[:, 0, 1]
+    assert int(flags) & 4 and adopted == 0 and 0 < ja < jb
+    assert count == 4 and identified == 4 and 0 < dfs <= identified
+    assert 0 < oma <= rms_oma < rms_omb and 0 < omb <= rms_omb
+    with rasterio.open(rejected["analysis_components"]) as analysis, rasterio.open(rejected["background_components"]) as background:
+        np.testing.assert_allclose(analysis.read(), background.read(), rtol=0, atol=0)
+    with rasterio.open(rejected["tir_brightness_temperature"]) as actual, rasterio.open(direct["tir_brightness_temperature"]) as expected:
+        np.testing.assert_allclose(actual.read(), expected.read(), rtol=0, atol=0)
+
+    config["assimilation"]["adoptRejectBits"] = 0
+    project.write_text(json.dumps(config))
+    with enable_x64():
+        accepted = run_stream_project(project, data_dir=data, output_dir=tmp_path/"accepted", batch_size=2)
+    with rasterio.open(accepted["analysis_qa"]) as ds:
+        assert ds.read(12)[0, 1] == 1
+    with rasterio.open(accepted["analysis_components"]) as ds:
+        assert np.all(ds.read()[:, 0, 1] > 385.)
 
 
 @pytest.mark.parametrize("target", ("lsct","lst"))

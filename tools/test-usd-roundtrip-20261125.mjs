@@ -42,10 +42,10 @@ function makeProject(offsetY) {
   return normalizeProject(project)
 }
 
-// 解析 usda 中每个实例的平移与 histream:placement* 属性，组装成 usd-import 期望的 manifest。
+// 解析 usda 中每个实例的平移与 stream:placement* 属性，组装成 usd-import 期望的 manifest。
 function manifestFromUsd(text, project) {
   const placements = []
-  const pattern = /def Xform "i\d+" \([\s\S]*?\)\s*\{\s*double3 xformOp:translate = \(([^)]*)\)[\s\S]*?histream:placementRotation = ([-\d.e+]+)\s*custom double histream:placementScale = ([-\d.e+]+)/g
+  const pattern = /def Xform "i\d+" \([\s\S]*?\)\s*\{\s*double3 xformOp:translate = \(([^)]*)\)[\s\S]*?stream:placementRotation = ([-\d.e+]+)\s*custom double stream:placementScale = ([-\d.e+]+)/g
   let match
   const instances = []
   while ((match = pattern.exec(text))) {

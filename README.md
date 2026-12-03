@@ -1,6 +1,6 @@
 # Stream Studio
 
-Stream Studio 是 STREAM 系列模型的桌面与 Web 平台。原生程序 `stream-engine.exe` 提供 STREAM 影像级和 HiStream 高分辨率三维模式。
+Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分辨率三维场景统一由 `stream-engine` 运行。
 
 ## 源码与模型入口
 
@@ -15,15 +15,15 @@ Stream Studio 是 STREAM 系列模型的桌面与 Web 平台。原生程序 `str
 
 开发时用原生引擎做正向结果对照，用有限差分核对 JAX 梯度。代理按训练覆盖范围报告误差和越域状态，针对现场观测的精度另行验证。GUI 中的 Stream3D 画面代理是独立集成。
 
-当前版本 **2.0.1**，发布内容与验证范围见 [2.0.1 发布说明](docs/release-2.0.1.md)。开发版尚未发布的变更（含 HiStream 通用扩展接口）见 [下一版本更新说明（草稿）](docs/release-next-draft.md)。
+仓库版本为 **2.1.0**。本地安装包及其验证范围见 [2.1.0 发布说明](docs/release-2.1.0.md)。下方链接提供 GitHub 上的 2.0.1 安装包。
 
-下载：[Windows 安装程序、手册与案例包](https://github.com/bianzj/streamstudio/releases/tag/v2.0.1)。
+GitHub 下载：[2.0.1 Windows 安装程序、手册与案例包](https://github.com/bianzj/streamstudio/releases/tag/v2.0.1)。
 
-产品已从 HiStream Studio 更名为 Stream Studio，并集成 STREAM 影像级引擎。应用标识改为 `cn.stream.studio`，桌面程序为 `StreamStudio.exe`，安装包为 `Stream-Studio-Setup-<version>-x64-slim.exe`。由于应用标识改变，安装前请先卸载旧版；用户数据首次启动时从旧版目录迁移到 `%APPDATA%\Stream Studio`，桌面数据目录改为 `%LOCALAPPDATA%\StreamStudio`，默认输出与示例目录改为 `文档\Stream Studio`，环境变量前缀为 `STREAM_STUDIO_*`。旧版本发布说明与迁移记录不再随仓库保留。
+桌面程序为 `StreamStudio.exe`，应用标识为 `cn.stream.studio`。用户数据位于 `%APPDATA%\Stream Studio`，桌面数据目录为 `%LOCALAPPDATA%\StreamStudio`，默认输出与示例目录为 `文档\Stream Studio`。
 
 ## 安装与案例入口
 
-开发源码、测试和文档位于 C:/work/streamstudio，通过 GitHub 进行日常更新；小更新以相关测试检查为准，不自动升级为正式发布。完整约定见 [开发更新与用户发布](docs/development-and-release.md)。
+开发源码、测试和文档在本仓库维护。本地研究案例与发布目录见 [开发更新与用户发布](docs/development-and-release.md)。
 
 | 内容 | 入口 |
 | --- | --- |
@@ -43,10 +43,9 @@ Stream Studio 是 STREAM 系列模型的桌面与 Web 平台。原生程序 `str
 | --- | --- | --- |
 | 产品 | Stream Studio | `StreamStudio.exe`、`cn.stream.studio`、`STREAM_STUDIO_*` 环境变量、三维工程 `stream-studio-project` |
 | 模型族 | STREAM | 论文、理论手册 |
-| 影像级模式 | STREAM | `pixelrt`、`pixeleb`、`/api/stream/*` |
-| 高分辨率三维扩展 | HiStream | `voxelrt`、`voxeleb`、`facetrt`、`faceteb`、`raytracing`、`HISTREAM_*` 引擎变量 |
-
-旧产品名 HiStream Studio 只用于读取旧数据：`%APPDATA%\HiStream Studio` 用户数据，以及 `HISTREAM_STUDIO_*` 应用环境变量别名。新写出的文件一律使用上表中的名称。更早的产品名、工程格式与 USD 属性前缀不再读取，旧工程需先在受支持的版本中另存为当前格式。
+| 原生程序 | `stream-engine` | Windows 为 `stream-engine.exe`，运行设置使用 `STREAM_ENGINE_*` |
+| 像元模式 | PixelRT、PixelEB | `pixelrt`、`pixeleb`、`/api/stream/*` |
+| 三维模式 | VoxelRT、VoxelEB、FacetRT、FacetEB、RayTracing | `voxelrt`、`voxeleb`、`facetrt`、`faceteb`、`raytracing` |
 
 ## 结果展示
 
@@ -128,16 +127,19 @@ streamstudio/
 └─ tools/                       构建、打包和数据生成脚本
 ```
 
-启动：
+克隆仓库并启动 Web 界面：
 
 ```powershell
-cd C:\work\streamstudio
-npm install
+git clone https://github.com/bianzj/streamstudio.git
+cd streamstudio
+npm ci
 npm run build:gui
 npm start
 ```
 
 浏览器打开 `http://127.0.0.1:4173`。本地 API 只接受来自本机地址、`Content-Type: application/json` 的请求，以防其他网页跨站调用。
+
+`npm test` 运行标准应用测试。需要从界面执行模拟时，请先完成下方的统一构建。
 
 文档：
 
@@ -155,9 +157,9 @@ npm run build:all
 
 模型重新编译入口：
 
-- `models/engine/cmake/histream/CMakeLists.txt`
-- `models/engine/cli/histream_main.cpp`
-- `models/engine/shared/histream/engine.cpp`
+- [三维模式构建配置](models/engine/cmake/histream/CMakeLists.txt)
+- `models/engine/cli/scene_main.cpp`
+- [三维求解调度](models/engine/shared/histream/engine.cpp)
 - `models/engine/facetrt/`（FacetRT 入口、I/O 和着色器）
 - `models/engine/faceteb/`（FacetEB 入口、I/O 和着色器）
 - `models/engine/shared/physics/`（面元核心及 Vulkan 实现）

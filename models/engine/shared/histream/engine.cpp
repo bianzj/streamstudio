@@ -12,7 +12,7 @@
 //       → 退出码。FacetRT/FacetEB 不经 FileIO，只记录路径，由后端自己解析工程。
 // 约定：run() 返回 0 成功、1 失败；FacetEB 返回 exitCode（2 = 已完成但有节点未收敛，结果保留，
 //       服务端据此把状态置为 non_converged）。
-// 环境变量：HISTREAM_COMPUTE_BACKEND（覆盖计算后端）；input 会设置 HISTREAM_CPU_THREADS 与
+// 环境变量：STREAM_ENGINE_COMPUTE_BACKEND（覆盖计算后端）；input 会设置 STREAM_ENGINE_CPU_THREADS 与
 //       LP_NUM_THREADS（Mesa llvmpipe 的线程数，待核对）。
 // ==========================================================================
 
@@ -20,6 +20,7 @@
 // Created by admin on 2024/1/25.
 //
 
+#include "../io/engine_environment.h"
 #include "../io/projectjson.h"
 #include "engine.h"
 #include "../compute/cpu_executor.h"
@@ -65,7 +66,7 @@ std::filesystem::path executableDirectory()
 // 说明：Facet 模式在此直接返回，不初始化 AppSetting；未编译 Facet 后端时请求 Facet 模式抛异常。
 void Engine::init(Mode mode)
 {
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
     if (mode == Mode::eFacetRT) {
         m_pFacetrt = std::make_shared<Facetrt>();
         m_pFacetrtio = std::make_shared<FacetrtIO>();
@@ -78,11 +79,11 @@ void Engine::init(Mode mode)
     }
 #else
     if (mode == Mode::eFacetRT || mode == Mode::eFacetEB)
-        throw std::runtime_error("This HiStream build has no Facet backends (HISTREAM_ENABLE_FACET=OFF)");
+        throw std::runtime_error("This stream-engine build has no Facet backends (ENGINE_ENABLE_FACET=OFF)");
 #endif
 
     // 步骤 1：确定 GPU 序号与计算后端：默认 0/"gpu"，已读入工程时取其 settingxml，
-    //         最后允许环境变量 HISTREAM_COMPUTE_BACKEND 覆盖。
+    //         最后允许环境变量 STREAM_ENGINE_COMPUTE_BACKEND 覆盖。
     int gpuIndex = 0;
     std::string backend = "gpu";
     if (m_pFileio) {
@@ -98,7 +99,7 @@ void Engine::init(Mode mode)
             backend = settings->computeBackend;
         }
     }
-    if (const char* environment = std::getenv("HISTREAM_COMPUTE_BACKEND"); environment && *environment)
+    if (const char* environment = stream_engine::environment("STREAM_ENGINE_COMPUTE_BACKEND"); environment && *environment)
         backend = environment;
     appSetting.init(gpuIndex, parseComputeBackend(backend));
 
@@ -170,7 +171,7 @@ void Engine::input(std::string path, std::string V, std::string outputPath, int 
         projectThreads = ProjectJson::integer(project->control(), "cpuThreads", kDefaultCpuThreads);
         if (projectThreads < 1) projectThreads = kDefaultCpuThreads;
         if (!facet && !backendOverride) {
-            const char* environment = std::getenv("HISTREAM_COMPUTE_BACKEND");
+            const char* environment = stream_engine::environment("STREAM_ENGINE_COMPUTE_BACKEND");
             const auto backend = environment && *environment ? std::string(environment)
                 : ProjectJson::string(project->control(), "computeBackend");
             m_nativeCpu = backend == "native-cpu";
@@ -185,22 +186,22 @@ void Engine::input(std::string path, std::string V, std::string outputPath, int 
         m_nativeCpuThreads = cpuThreads;
         const std::string value = std::to_string(cpuThreads);
 #ifdef _WIN32
-        _putenv_s("HISTREAM_CPU_THREADS", value.c_str());
+        _putenv_s("STREAM_ENGINE_CPU_THREADS", value.c_str());
         _putenv_s("LP_NUM_THREADS", value.c_str());
 #else
         // 非 Windows：POSIX setenv（overwrite=1，与 _putenv_s 的覆盖语义一致）。
-        setenv("HISTREAM_CPU_THREADS", value.c_str(), 1);
+        setenv("STREAM_ENGINE_CPU_THREADS", value.c_str(), 1);
         setenv("LP_NUM_THREADS", value.c_str(), 1);
 #endif
         if (threadOverride > 0) {
             histream::cpu::applyThreadCount(cpuThreads);
-            std::cout << "HiStream CPU thread budget: " << cpuThreads << std::endl;
+            std::cout << "stream-engine CPU thread budget: " << cpuThreads << std::endl;
         }
     }
     // 步骤 3：Facet 模式只创建后端并记录输入/输出路径与着色器目录，由后端自行读取工程。
     if (facet) {
         init(m_mode);
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
         if (m_mode == Mode::eFacetRT) {
             m_pFacetrtio->inputPath = m_inputPath;
             m_pFacetrtio->shaderDirectory = facetShaderDirectory("facetrt");
@@ -269,7 +270,7 @@ bool Engine::create() {
     }
 
     if (!(
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
           (m_mode == Mode::eFacetRT && m_pFacetrt && m_pFacetrtio) ||
           (m_mode == Mode::eFacetEB && m_pFaceteb && m_pFacetebio) ||
 #endif
@@ -279,7 +280,7 @@ bool Engine::create() {
         throw std::runtime_error("Engine::create: engine not initialized, call input() first");
     }
 
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
     if (m_mode == Mode::eFacetRT) {
         if (!m_pFacetrt || !m_pFacetrt->setup(m_pFacetrtio)) return false;
         if (!m_pFacetrt->upload(m_pFacetrtio)) return false;
@@ -350,7 +351,7 @@ int Engine::run() {
         return 0;
     }
     if (!(
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
           (m_mode == Mode::eFacetRT && m_pFacetrt && m_pFacetrtio) ||
           (m_mode == Mode::eFacetEB && m_pFaceteb && m_pFacetebio) ||
 #endif
@@ -360,7 +361,7 @@ int Engine::run() {
         throw std::runtime_error("Engine::run: engine not initialized, call input() first");
     }
 
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
     if (m_mode == Mode::eFacetRT) {
         return m_pFacetrt && m_pFacetrt->run(m_pFacetrtio) ? 0 : 1;
     }
@@ -397,7 +398,7 @@ void Engine::destroy() {
         return;
     }
 
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
     if (m_mode == Mode::eFacetRT) {
         if (m_pFacetrt) m_pFacetrt->destroy(m_pFacetrtio);
         return;

@@ -2421,7 +2421,7 @@ bool FileIO::writeTIFData(const std::string& projectDir, const float* pData, int
     // 步骤 3：写元数据：图像描述（波段名列表，缺名的用 "Band n"）、方位约定、太阳天顶/方位角（度）。
     if (!bandNames.empty()) {
         std::ostringstream description;
-        description << "HiStream image bands: {";
+        description << "stream-engine image bands: {";
         for (int index = 0; index < band; ++index) {
             if (index > 0) description << ", ";
             description << (index < static_cast<int>(bandNames.size())
@@ -2430,11 +2430,11 @@ bool FileIO::writeTIFData(const std::string& projectDir, const float* pData, int
         description << '}';
         dataset->SetMetadataItem("TIFFTAG_IMAGEDESCRIPTION", description.str().c_str());
     }
-    dataset->SetMetadataItem("HISTREAM_IMAGE_ORIENTATION", "NORTH_UP_EAST_RIGHT");
-    dataset->SetMetadataItem("HISTREAM_SCENE_AXES", "X_NORTH_Y_UP_Z_EAST");
-    dataset->SetMetadataItem("HISTREAM_OBJ_AXES", "X_NORTH_Y_UP_Z_EAST");
-    dataset->SetMetadataItem("HISTREAM_SOLAR_ZENITH_DEG", std::to_string(angle.sza).c_str());
-    dataset->SetMetadataItem("HISTREAM_SOLAR_AZIMUTH_DEG", std::to_string(angle.saa).c_str());
+    dataset->SetMetadataItem("STREAM_IMAGE_ORIENTATION", "NORTH_UP_EAST_RIGHT");
+    dataset->SetMetadataItem("STREAM_SCENE_AXES", "X_NORTH_Y_UP_Z_EAST");
+    dataset->SetMetadataItem("STREAM_OBJ_AXES", "X_NORTH_Y_UP_Z_EAST");
+    dataset->SetMetadataItem("STREAM_SOLAR_ZENITH_DEG", std::to_string(angle.sza).c_str());
+    dataset->SetMetadataItem("STREAM_SOLAR_AZIMUTH_DEG", std::to_string(angle.saa).c_str());
 
     // 步骤 4：逐波段写像素；flipRows 时先把该波段按行倒序拷贝到临时缓冲再写入。任一波段写失败则终止。
     const size_t pixelsPerBand = static_cast<size_t>(width) * height;

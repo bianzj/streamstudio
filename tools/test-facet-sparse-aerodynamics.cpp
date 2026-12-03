@@ -36,10 +36,10 @@ int main() try {
     for (double lai : {.000001, .001, .02, .5, 1.25, 3.5}) {
         const double h=1.5, wind=.4326, sq=std::sqrt(20.6*lai/2);
         const double d=h*(1+std::expm1(-sq)/sq);
-        const double z0=(h-d)*std::exp(-.4*std::max(3.3,std::sqrt(.01+.3*lai/2))+.2);
+        const double z0=(h-d)*std::exp(-.4*std::max(3.3,1/std::sqrt(.01+.35*lai/2))+.2);
         const double z=4, ustar=.4*wind/std::log((z-d)/z0);
         const double uh=ustar/.4*std::log((h-d)/z0);
-        const double uz0=uh*std::exp(.3*lai/(2*.4*.4)*((z0+d)/h-1));
+        const double uz0=uh*std::exp(.2*lai/(2*.4*.4)*((z0+d)/h-1));
         const double boundary=70*std::sqrt(.08/uz0);
         const auto narrow=aerodynamics(4,wind,h,lai,.08);
         const auto wide=aerodynamics(4,wind,h,lai,.32);

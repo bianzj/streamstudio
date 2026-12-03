@@ -1,4 +1,4 @@
-"""Prepare and run the JAX VoxelEB forward path from ordinary HiStream JSON projects."""
+"""Prepare and run the JAX VoxelEB forward path from ordinary stream-engine JSON projects."""
 from __future__ import annotations
 
 import json
@@ -118,7 +118,7 @@ def _terrain_parameters(config, s):
     numeric = np.asarray(p[2:])
     if (not np.isfinite(numeric).all() or min(p.vapor_scale_height, p.soil_scale_height, p.co2_scale_height) <= 0
             or not 0.0 <= p.soil_dry <= p.soil_valley <= 1.0 or p.co2_valley_excess < 0):
-        raise ValueError("invalid HiStream terrain environment scales or moisture range")
+        raise ValueError("invalid stream-engine terrain environment scales or moisture range")
     return p
 
 
@@ -191,7 +191,7 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
     if bool((controls.get("urbanAerodynamics") or {}).get("buildingHeight")):
         raise NotImplementedError("the automatic VoxelEB entry excludes the native urban-canyon air closure")
     if site.get("terrain") and not (site.get("demFile") or site.get("dem")):
-        raise ValueError("HiStream terrain is enabled without an available DEM")
+        raise ValueError("stream-engine terrain is enabled without an available DEM")
     depth = float(np.broadcast_to(scene.spacing, (3,))[1])
     columns = _column_profiles(scene, canopies, b.canopy_names)
     energy_type = [None] * len(b.kinds)
@@ -226,7 +226,7 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
     for slot in np.unique(flat_ids[flat_ids >= 0]):
         name = b.material_names[slot]
         if name and name not in materials:
-            raise ValueError(f"unknown HiStream energy material {name!r}")
+            raise ValueError(f"unknown stream-engine energy material {name!r}")
         record = materials.get(name, {})
         params = record.get("params") or {}
         canopy = canopies.get(b.canopy_names[slot], {})
@@ -272,7 +272,7 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
             reference_moisture = _soil_fraction(_value(params, "SMC", _value(params, "moisture", 0.0 if wood else 25.0)))
             saturation = _value(params, "Satwater", 0.0 if wood else 0.45)
             if not 0.0 <= saturation <= 1.0:
-                raise ValueError(f"HiStream material {name!r} Satwater must be a volumetric fraction")
+                raise ValueError(f"stream-engine material {name!r} Satwater must be a volumetric fraction")
             if terrain.soil_enabled and kind == "soil":
                 profile = terrain_profile(initial_air, 100000.0, air_height, variant="hs", profile=terrain,
                                           soil_saturation=saturation, ground_height=ground_height, settings=s)
@@ -328,7 +328,7 @@ def _fluid_domain(scene, energy_type, wood_slots, config, cap):
     extent[1] = max(extent[1], _value(options, "outputHeight", 2.0) + 0.5 * cell_size)
     shape = tuple(np.maximum(np.ceil(extent / cell_size).astype(int), 1))
     if cap is not None and int(np.prod(shape, dtype=object)) > cap:
-        raise ValueError(f"HiStream fluid grid {shape} exceeds max_fluid_cells={cap:,}")
+        raise ValueError(f"stream-engine fluid grid {shape} exceeds max_fluid_cells={cap:,}")
     kind = np.zeros(shape, dtype=np.int32)
     lad = np.zeros(shape, dtype=np.float32)
     link = np.full(shape, -1, dtype=np.int32)
@@ -497,7 +497,7 @@ def _observation(config, project_path, assets_root, geometry, shapes, density_sh
         lut = load_atmosphere_lut(asset_path(path, project_path.parent, assets_root), model=atmo.get("model"),
                                   aerosol=atmo.get("aerosol"), settings=s)
         if lut is None:
-            raise ValueError("the enabled HiStream atmosphere LUT or model pair is unavailable")
+            raise ValueError("the enabled stream-engine atmosphere LUT or model pair is unavailable")
         sensor_atmosphere = SensorAtmosphere(_value(sensor, "height", 3000.0), lut,
                                              _value(atmo, "waterVapor", s["param.atmosphere.water_vapor_default"]),
                                              _value(atmo, "visibility", s["param.atmosphere.visibility_default"]))
@@ -508,7 +508,7 @@ def prepare_voxel_eb_project(path, *, geometry: PreparedVoxels | None = None, as
                              step_seconds=None, solar_spectra=None, tables=None, image=None, rays=None,
                              samples_per_axis=1, sensor_atmosphere=None, fluid_substeps=None, ground_resolution=256,
                              max_voxel_cells=5_000_000, max_fluid_cells=5_000_000, settings=None) -> PreparedVoxelEBProject:
-    """Read a HiStream or StreamStudio eVoxelEB JSON and prepare the JAX inputs.
+    """Read a stream-engine or StreamStudio eVoxelEB JSON and prepare the JAX inputs.
 
     Weather and incident spectra use the project's local or bundled assets.
     A ``PreparedVoxels`` override must retain the project bindings. A fluid
@@ -533,7 +533,7 @@ def prepare_voxel_eb_project(path, *, geometry: PreparedVoxels | None = None, as
         raise TypeError("VoxelEB project geometry needs a PreparedVoxels grid with its project bindings")
     rows = load_histream_weather(config, path, assets_root, weather_path=weather_path, step_seconds=step_seconds, settings=s)
     if not rows:
-        raise ValueError("HiStream VoxelEB needs weather nodes in the requested interval")
+        raise ValueError("stream-engine VoxelEB needs weather nodes in the requested interval")
     spectra = load_histream_solar_spectra(path, assets_root, required=True) if solar_spectra is None else solar_spectra
     wavelengths, shortwave_direct, shortwave_diffuse = _solar_shapes(spectra, s)
     sensor, control, fluid, meteo = (config.get(key) or {} for key in ("sensor", "control", "fluid", "meteo"))
@@ -604,7 +604,7 @@ def run_voxel_eb_project(project, *, prepare_options=None, **forward_options):
     """
     if isinstance(project, PreparedVoxelEBProject):
         if prepare_options:
-            raise ValueError("prepare_options applies only to a HiStream project path")
+            raise ValueError("prepare_options applies only to a stream-engine project path")
         prepared = project
     else:
         prepared = prepare_voxel_eb_project(project, **({} if prepare_options is None else prepare_options))

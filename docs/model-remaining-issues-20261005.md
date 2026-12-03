@@ -33,7 +33,7 @@
 - 壁板表面能量平衡用上一节点座舱温度（一阶滞后，座舱方程隐式并入壁板响应，每节点热量精确闭合）；节点内迭代、座舱透射光多次反射、座舱分层/气流、行驶中风向和车速变化、轮胎/刹车摩擦热、座舱水汽均未做（排气与停车后发动机余热已在部件分建模中做，见下）。
 - VoxelEB 不实现座舱（体元 ≥ 0.5–1 m，只能用船舶式钢板墙与航速）；RT 模式（VoxelRT/RayTracing/FacetRT）仍用固定温度预设 `vehicle_temperature`。
 - （已修正，见下）车辆参数在对象对话框的“车辆参数”折叠区、新导入车辆对象自动绑定材料族；已有工程不重新绑定。
-- 文献温度对照：部件分建模版已联网核对 Grundstein et al.（BAMS 摘要）、ADAC/广州日报的黑白漆实测（来源见 `docs/vehicle-thermal.md` 10.8），原文细节与第一版的 McLaren et al. 2005 仍标“待核对”；HISTREAM_FACET_VALIDATE_ENERGY 检查不含座舱输入（座舱在主机侧求解，两个后端共用，CPU/GPU 一致性已用整场算例对照）。
+- 文献温度对照：部件分建模版已联网核对 Grundstein et al.（BAMS 摘要）、ADAC/广州日报的黑白漆实测（来源见 `docs/vehicle-thermal.md` 10.8），原文细节与第一版的 McLaren et al. 2005 仍标“待核对”；STREAM_ENGINE_FACET_VALIDATE_ENERGY 检查不含座舱输入（座舱在主机侧求解，两个后端共用，CPU/GPU 一致性已用整场算例对照）。
 
 ## 2026-11-24 车辆部件分建模（vehicleparts）
 
@@ -52,7 +52,7 @@
 
 ### 已修正（2026-11-24）
 
-- **`HISTREAM_FACET_VALIDATE_ENERGY=1` 在基线上就报“叶片潜热不一致”（0.34 W m⁻²）**：结论是检查的问题，不是 CPU 与 GPU 公式不一致。feb_urban 第 23 节点 40842 号叶片面元：CPU 潜热 38.875、GPU 39.216 W m⁻²，由潜热反推两侧气孔电阻 578.2 / 570.7 s m⁻¹（r_b = 283 s m⁻¹），ln 差 0.013；气孔-叶温联立二分在 ln 差 ≤ 0.01 时即退出，两侧舍入差使退出步差一步。把 GPU 的 r_s 强加给 CPU 后全部通量一致（最大 4×10⁻⁴ W m⁻²）。检查改为：自由求解的 r_s 只做 ln 差 ≤ 0.1 的粗界检查，其余逐项用 GPU 的 r_s 严格比较（叶温更新 1×10⁻³ K、其余 2×10⁻⁴ K 与 0.01 W m⁻²）；新增 `=2` 汇总模式，跑完全部节点并按表面类别/字段统计。引擎结果不变。
+- **`STREAM_ENGINE_FACET_VALIDATE_ENERGY=1` 在基线上就报“叶片潜热不一致”（0.34 W m⁻²）**：结论是检查的问题，不是 CPU 与 GPU 公式不一致。feb_urban 第 23 节点 40842 号叶片面元：CPU 潜热 38.875、GPU 39.216 W m⁻²，由潜热反推两侧气孔电阻 578.2 / 570.7 s m⁻¹（r_b = 283 s m⁻¹），ln 差 0.013；气孔-叶温联立二分在 ln 差 ≤ 0.01 时即退出，两侧舍入差使退出步差一步。把 GPU 的 r_s 强加给 CPU 后全部通量一致（最大 4×10⁻⁴ W m⁻²）。检查改为：自由求解的 r_s 只做 ln 差 ≤ 0.1 的粗界检查，其余逐项用 GPU 的 r_s 严格比较（叶温更新 1×10⁻³ K、其余 2×10⁻⁴ K 与 0.01 W m⁻²）；新增 `=2` 汇总模式，跑完全部节点并按表面类别/字段统计。引擎结果不变。
 - 检查走完的算例：feb_urban、feb_urban_mwir、feb_urban_shadow（PASS），feb_crop 等（见发布草稿）；类别含叶片、地面、墙体、薄壳、水体、浸水船体。**未验证**：feb_urban_ship* 与 feb_urban_day 因耗时（审计 ≥ 6 分钟/算例）只部分跑完；开 MOST 的柱稳定度迭代差未单独检查。
 
 ## 2026-11-24 STREAM 剩余项（streambugs3）
@@ -111,7 +111,7 @@
 依据 2026-11-22 两轮效率与精度改进（提交 `376c015`）。完整变更与兼容性见 `docs/release-next-draft.md`。
 
 已修正：
-- STREAM 气象强迫改为元数据驱动（2026-11-24，引擎侧）：变量名、单位、湿度类型、风/气温高度订正、时间步（1 h/3 h/站点任意步长，通量守恒重采样）与站点 CSV（最近站/IDW）由元数据描述，内置预设 `era5`、`era5-land`、`gldas-noah-0.25/1.0`、`station-csv`；ERA5 布局沿用原读取路径，结果与改动前逐字节相同。规格 `docs/forcing-metadata.md`，命令 `stream forcing-preset/forcing-check/forcing-register`，测试 `tools/test-forcing-metadata.py`。
+- STREAM 气象强迫改为元数据驱动（2026-11-24，引擎侧）：变量名、单位、湿度类型、风/气温高度订正、时间步（1 h/3 h/站点任意步长，通量守恒重采样）与站点 CSV（最近站/IDW）由元数据描述，内置预设 `era5`、`era5-land`、`gldas-noah-0.25/1.0`、`station-csv`；ERA5 布局沿用原读取路径，结果与改动前逐字节相同。规格 `docs/forcing-metadata.md`，命令 `stream-engine forcing-preset/forcing-check/forcing-register`，测试 `tools/test-forcing-metadata.py`。
 - STREAM EB 初值统一取起转起点的 2 m 气温（2026-11-24，`models/stream/app/image.cpp` initialState）：土壤（光照/阴影）、叶片、土壤热历史与 `depth` 土柱各层同温；不再用 ERA5 `skt`/`stl1`/`stl2` 初始化土壤（土壤温度并不确切已知）；数据包必需变量放宽为 `u10 v10 t2m d2m sp ssrd strd`，`skt` 仅水体像元用（缺省时水体降级为气温并警告）。旧工程结果会变，见 `docs/release-next-draft.md`。
 - 反射率/HDRF 不再截断到 [0,1]（RayTracing、VoxelRT、VoxelEB、FacetRT、FacetEB）；下文“反射率输出截断在 [0,1]”不再成立。
 - RayTracing：独立 `raytracingDepth`（默认 16），俄罗斯轮盘赌从第 3 次散射开始，周期穿越不占散射次数；阴影射线首次命中终止、起点偏移 1 mm。
@@ -143,7 +143,7 @@
 - 服务端同步重活（已修正，2026-11-23）：原“读 OBJ、FacetRT 出图、ENVI 转换、解析大面元 JSON 在服务进程事件循环内同步执行，期间其他请求排队”。现在这些以及 TIFF/ENVI 解码与响应编码、变化分析、结果列表、DEM 解析、OBJ 导入/预览/篷布、USD 导出、运行准备与运行前检查、STREAM 栅格读取、大请求体解析都在后台计算线程执行（`server/task-pool.mjs`；常驻池默认 2 线程，运行结束后的出图/转换用一次性线程），大响应以 Transferable ArrayBuffer 传回。实测（假引擎、无 GPU）并发 `/api/defaults` 最大延迟：83 MB FacetRT 结果 JSON 读取 464 → 42 ms、35 MB FacetEB 534 → 38 ms、过程结果 546 → 44 ms、64 MB TIFF 变化分析 491 → 18 ms、结果列表 224 → 18 ms、DEM 2000² 941 → 19 ms、FacetRT 出图 1381 → 24 ms、ENVI 转换 667 → 25 ms、USD 首次导出 1011 → 19 ms、运行准备（33.7 MB OBJ）1272 → 20 ms、OBJ 导入 176 → 62 ms；21 + 8 个接口响应与写出文件逐字节相同（`STREAM_STUDIO_TASK_WORKERS=0` 退回旧行为，同样逐字节相同）。尚存：单个重请求总耗时不变（首次使用线程多约 0.1 s 加载）；同一线程内的任务仍按顺序执行；导入时请求体在线程间复制两次（约 0.06 s 阻塞）；打包（asar）环境中后台线程未实测，无法启动时自动退回同步执行。
 - FacetEB 地面显热偏小（已修正，2026-11-23）：核实——地面面元显热/潜热用所在地面柱（约 1.2 m）的阻抗，开阔地面为裸土对数廓线（z₀m = z₀h = 0.01 m、d = 0、参考高度 15 m，建筑高度不参与），树下为 (LAI+1)(r_a + r_ws + 10)；地面朝下一侧无通量，单位 s m⁻¹ 正确。城市一天 12:20：u 0.43 m s⁻¹、ρc_p 980 J m⁻³ K⁻¹，r_a 773 s m⁻¹（u* 0.024 m s⁻¹），1.27 W m⁻² K⁻¹ × 12.3 K = 15.7 W m⁻²（模型 15.4），即中性公式本身算得正确；但整体 Richardson 数 ≈ 32，处于自由对流区，中性廓线不适用，开 MOST 时 ζ 限幅 −5 也只有 3.1 W m⁻² K⁻¹（H 41）。VoxelEB 的 ≈ 8 来自 2026-11-22 加入的地面自由对流（约 5.6）加强迫部分（约 2.6，ρ 取常数 1.2047），FacetEB 漏了这一项——判为实现缺失，不是参数问题；建筑/水面对象面元用 5.8 + 4.1√u（8.5 W m⁻² K⁻¹）不受影响。修正：FacetEB 地面面元（CPU/GPU 同式）表面高于气温时并联 g_free = 0.0025·x·(x²+1)^(−1/3) m s⁻¹，开 MOST 时取大，显热、潜热用同一有效阻抗。城市一天 12:20 地面 H 15.4 → 75.4 W m⁻²（8.1 W m⁻² K⁻¹）、Ts −3.0 K、G 257 → 217、G/Rn 0.820 → 0.651、LE 41 → 41（rss 2000 主导），白天 ΣG/ΣRn 0.746 → 0.575、日较差 23.7 → 21.5 K；新壤土 G/Rn 0.778 → 0.588；开 MOST 0.708 → 0.608；作物 0.838 → 0.712。全部 18 个 FacetEB 算例改变，14 个 VoxelEB 算例逐字节不变；CPU/GPU 地面温差 ≤ 6×10⁻⁵ K（中性）。尚存：G/Rn 仍约 0.6，余下主要是低风速与 rss 2000 s m⁻¹，与 VoxelEB 同量级；裸土 z₀h = z₀m（未计 kB⁻¹，按 kB⁻¹ = 2.3 强迫部分约小 1/4，自由对流主导时影响小）；树下地面柱 (LAI+1)(r_a + r_ws + 10) 在低风速可达 10³–10⁷ s m⁻¹（1.2 m 柱格内局地 LAI 很高），地面低于气温时交换几乎为零；开 MOST 时个别地面柱稳定度迭代不收敛，CPU/GPU 在 22/65536 个柱上 1/L 差 > 1%（单面元 |ΔH| ≤ 0.7 W m⁻²）。
 
-- Hapke 背景光谱求解守恒（已修正，2026-11-23，FacetRT 与 FacetEB 光谱/影像）：核实——FacetRT GPU `spectral.comp`/CPU `makeSpectralOptics` 与 FacetEB 状态光谱 `makeStateSpectralOptics` 对背景面元取“太阳 → 天顶观测”的方向反射因子（在天底归一、半球积分为 Lambert 值的 1.4–1.8 倍）作为辐射度求解的反照率，直射、天空与场景多次散射全按它反射，热红外取天顶方向的方向发射率；FacetEB 能量平衡已按守恒约定（Lambert 底值作白空反照率，直射 base·A(μ0)/A_bh，按直射/天空通量加权成一个反照率）。新增诊断 `HISTREAM_FACET_HAPKE_AUDIT=1`（`HAPKE_ENERGY` 行：地面入射拆为直射 E 与漫射 H，守恒约定反射 base·A(μ0)/A_bh·E + base·H，闭合残差 = (求解再发射 − 守恒值)/地面入射）。作物示例（20 m 玉米田，平地 + 单一冠层，全强度）旧引擎：θs = 30° 时地面再发射 0.102–0.235 对守恒 0.071–0.170（多 38–44%），闭合残差 475/560/668/717/842 nm = 3.5/4.8/5.9/6.3/6.9% 地面入射（场景入射 3.1–6.4%）；太阳在天顶（观测落在热点）时为守恒值的 1.9–2.1 倍，残差 8.3–15.3%（场景 7.5–14.6%）。修正：求解只用半球量（漫射与多次散射 base，直射 base·A(μ0)/A_bh，(R_dir − R_dif)·E 作为源项；热红外用 Lambert 半球发射率），天顶观测方向的形状只进入影像状态并按同一白空反照率归一（直射 BRF f·base/A_bh，其观测半球积分 = R_dir；漫射 base·A(μ)/A_bh，各向同性入射积分回到 base；热红外方向发射率除以形状的半球平均，半球发射率 = Lambert 值），CPU/GPU 同式。修正后残差 ≤ 5×10⁻¹⁰，GPU/CPU 审计 PASS（光学量/状态差 ≤ 1e-6），CPU 光谱后端与 GPU 差 ≤ 1e-6；双精度数值积分核对：影像直射 BRF 半球积分/R_dir = 0.99999，漫射项各向同性积分/base = 0.99997。结论：“影像取天顶观测方向”本身是正确用法（引擎不接收传感器方向，斜视/透视为近似），原问题在于该方向因子未按守恒归一且被当作求解反照率，两条属同一问题。FacetEB 能量平衡的通量加权反照率与精确拆分之差 ≤ 0.08% 地面入射，未改。结果（新增 `frt_crop_hapke`，θs = 30°，与旧 Hapke 比）：受光地面像元 −38%~−42%、阴影地面 −36%~−39%、地面半球辐射度 −28%~−31%、受光冠层 −2.4%~−4.9%，场景均值 842 nm 0.332 → 0.309；与 Lambert 比受光地面 −23%~−25%（天底观测下守恒的 Hapke 形状比平均暗：直射 BRF ≈ 0.76·base、漫射 HDRF = A(1)/A_bh·base ≈ 0.81·base）、地面辐射度 −10%~−11%（A(cos30°)/A_bh ≈ 0.87）；热点（`frt_crop_hapke_hot`，θs = 0）受光地面 −41%~−48%、阴影 −52%~−56%，场景均值 842 nm 0.300 → 0.248；10.5 µm 平地地面 +0.2%（天底发射率 0.95 → 0.956），冠层不变。FacetEB（`feb_crop_hapke`）温度与通量逐字节不变，只有状态光谱变化（地面 −36%~−43%、10.5 µm +0.2%）。Hapke 关闭的 36 个冻结算例（全部 FacetEB/FacetRT/VoxelEB）结果逐字节不变（只有耗时字段及 VoxelEB 散射诊断原子累加和的舍入级差），耗时不变。尚存：观测方向固定为天顶；地面若设透射率 τ > 0，透射的漫射也按 HDRF/R_dif 缩放（地面缺省 τ = 0）；中波太阳反射的热红外影像用 1 − ε(μ) 作直射反射率。
+- Hapke 背景光谱求解守恒（已修正，2026-11-23，FacetRT 与 FacetEB 光谱/影像）：核实——FacetRT GPU `spectral.comp`/CPU `makeSpectralOptics` 与 FacetEB 状态光谱 `makeStateSpectralOptics` 对背景面元取“太阳 → 天顶观测”的方向反射因子（在天底归一、半球积分为 Lambert 值的 1.4–1.8 倍）作为辐射度求解的反照率，直射、天空与场景多次散射全按它反射，热红外取天顶方向的方向发射率；FacetEB 能量平衡已按守恒约定（Lambert 底值作白空反照率，直射 base·A(μ0)/A_bh，按直射/天空通量加权成一个反照率）。新增诊断 `STREAM_ENGINE_FACET_HAPKE_AUDIT=1`（`HAPKE_ENERGY` 行：地面入射拆为直射 E 与漫射 H，守恒约定反射 base·A(μ0)/A_bh·E + base·H，闭合残差 = (求解再发射 − 守恒值)/地面入射）。作物示例（20 m 玉米田，平地 + 单一冠层，全强度）旧引擎：θs = 30° 时地面再发射 0.102–0.235 对守恒 0.071–0.170（多 38–44%），闭合残差 475/560/668/717/842 nm = 3.5/4.8/5.9/6.3/6.9% 地面入射（场景入射 3.1–6.4%）；太阳在天顶（观测落在热点）时为守恒值的 1.9–2.1 倍，残差 8.3–15.3%（场景 7.5–14.6%）。修正：求解只用半球量（漫射与多次散射 base，直射 base·A(μ0)/A_bh，(R_dir − R_dif)·E 作为源项；热红外用 Lambert 半球发射率），天顶观测方向的形状只进入影像状态并按同一白空反照率归一（直射 BRF f·base/A_bh，其观测半球积分 = R_dir；漫射 base·A(μ)/A_bh，各向同性入射积分回到 base；热红外方向发射率除以形状的半球平均，半球发射率 = Lambert 值），CPU/GPU 同式。修正后残差 ≤ 5×10⁻¹⁰，GPU/CPU 审计 PASS（光学量/状态差 ≤ 1e-6），CPU 光谱后端与 GPU 差 ≤ 1e-6；双精度数值积分核对：影像直射 BRF 半球积分/R_dir = 0.99999，漫射项各向同性积分/base = 0.99997。结论：“影像取天顶观测方向”本身是正确用法（引擎不接收传感器方向，斜视/透视为近似），原问题在于该方向因子未按守恒归一且被当作求解反照率，两条属同一问题。FacetEB 能量平衡的通量加权反照率与精确拆分之差 ≤ 0.08% 地面入射，未改。结果（新增 `frt_crop_hapke`，θs = 30°，与旧 Hapke 比）：受光地面像元 −38%~−42%、阴影地面 −36%~−39%、地面半球辐射度 −28%~−31%、受光冠层 −2.4%~−4.9%，场景均值 842 nm 0.332 → 0.309；与 Lambert 比受光地面 −23%~−25%（天底观测下守恒的 Hapke 形状比平均暗：直射 BRF ≈ 0.76·base、漫射 HDRF = A(1)/A_bh·base ≈ 0.81·base）、地面辐射度 −10%~−11%（A(cos30°)/A_bh ≈ 0.87）；热点（`frt_crop_hapke_hot`，θs = 0）受光地面 −41%~−48%、阴影 −52%~−56%，场景均值 842 nm 0.300 → 0.248；10.5 µm 平地地面 +0.2%（天底发射率 0.95 → 0.956），冠层不变。FacetEB（`feb_crop_hapke`）温度与通量逐字节不变，只有状态光谱变化（地面 −36%~−43%、10.5 µm +0.2%）。Hapke 关闭的 36 个冻结算例（全部 FacetEB/FacetRT/VoxelEB）结果逐字节不变（只有耗时字段及 VoxelEB 散射诊断原子累加和的舍入级差），耗时不变。尚存：观测方向固定为天顶；地面若设透射率 τ > 0，透射的漫射也按 HDRF/R_dif 缩放（地面缺省 τ = 0）；中波太阳反射的热红外影像用 1 − ε(μ) 作直射反射率。
 
 - 土壤方法 1 热历史截断（已修正，2026-11-23，VoxelEB `evapo.comp`/`updateTp.comp` 与 FacetEB CPU/GPU）：原 8 个节点（30 min 步长 4 h）之外的历史被丢弃，10/30/60 min 步长日周期谐波振幅 0.66/1.10/1.35 倍、相位 83°/70°/51°（解析 1、45°）。`control.soilInertiaHistory = "full"`（新建工程默认）保留 8 个显式节点，更早的部分用 12 个指数模态累计（τ^−1/2 核的求和-指数近似，速率 1/(10 年)–30/(8Δt)，每状态每模态一个数，晴/阴面积守恒转移同样作用）：振幅 1.000/1.006/1.016、相位 45.0°/44.5°/43.7°，与完整卷积相同到 10⁻³；+5 K 阶跃 1/10/30 天 G 与解析相同（截断做法 8 节点后为 0）；温度恒定 G ≡ 0。旧工程缺字段按 `"truncated"`，39 个旧算例输出逐字节不变。城市两天第二天 12:20：VoxelEB 土壤 G/Rn 0.623 → 0.560、G 180 → 157 W m⁻²、地表 +1.8 K、日较差 20.7 → 19.5 K；FacetEB G/Rn 0.633 → 0.562、G 214 → 184、+1.9 K、日较差 24.8 → 23.0 K；显存 +96 B/体元（城市 6.3 MB），耗时不变。尚存：变步长时模态衰减按当前步长；区间权误差 400 天内 ≤ 3.4%（更长记忆不精确）；木质固体保持 8 节点（有限尺寸枝干不适用半无限解）；均匀初温的长期瞬变（初温与年均地温不符时会持续数周）现在按物理保留，需合理设置初始土温。
 
@@ -166,7 +166,7 @@
 - STREAM 气象强迫的 GLDAS 适配（引擎侧已实现，2026-11-24；**仍未用真实 GLDAS 数据验证**）：预设 `gldas-noah-0.25`/`gldas-noah-1.0` 的变量名、单位、参考高度（Tair/Qair 按 2 m、Wind 按 10 m）与时间戳约定（`*_tavg` 按时段终点戳、时间变量为分钟）都是按产品命名和文档推断的，引擎测试只用合成数据（`tools/test-forcing-metadata.py`）；需要用户对照产品 README 与一份真实 GLDAS-2.x Noah NetCDF 核对后才能认为可用。服务端（元数据 API、`temperature.forcing` 透传与路径校验、通用数据包登记）与界面（来源选择、元数据编辑、校验、保存为工程元数据）已于 2026-11-24 接入（`server/stream/forcing.mjs`、`src/renderer/src/stream/forcing-panel.js`，测试 `tools/test-stream-forcing-server.mjs`）；**界面尚未在打包后的程序里实际点击验证**（只做了语法检查、临时目录构建、假 DOM 逻辑冒烟），GLDAS 预设的真实数据验证仍待用户。EB 取风/气温的高度仍是 ERA5 约定（见 `energy.cpp` DEFERRED），元数据只折算源高度到该约定。
 - 其余见 2026-11-20 更新“仍未处理”。
 
-部署状态（取代 2026-11-20 的哈希）：`models\bin_x64\Release\histream.exe` 于 2026-11-22 22:47 重建（含太阳可见性追踪到出场景、逐节点直散拆分与 Facet 等效地面下边界），SHA256 `4dbe3f245062d0b2e6a81d4367adfc2af45822574bd32e9a4366e014ff920b2b`；`build-manifest.json` 随后由 `tools/write-build-manifest.mjs` 重写。
+部署状态（取代 2026-11-20 的哈希）：`models\bin_x64\Release\stream-engine.exe` 于 2026-11-22 22:47 重建（含太阳可见性追踪到出场景、逐节点直散拆分与 Facet 等效地面下边界），SHA256 `4dbe3f245062d0b2e6a81d4367adfc2af45822574bd32e9a4366e014ff920b2b`；`build-manifest.json` 随后由 `tools/write-build-manifest.mjs` 重写。
 
 ## 2026-11-20 更新
 
@@ -184,8 +184,8 @@
 - FacetRT/FacetEB：Hapke 背景能量约定改为守恒形式（Lambert 底值作白空反照率，直射按 A(μ0)/A_bh 加权）；两者共用 Esun/Esky 形状与 directScatteringRatio，低太阳或 1400 W/m² 封顶丢弃的直射计入漫射；FacetEB 直散比此前被光谱文件覆盖（约 0.806），现取设置值。
 - FacetEB：无 surfaceEnergy 时按 componentType 判定叶片/固体（原一律按叶片）；Tsold 未写时取首个气象节点气温（GUI 总写数值，默认 300 K）；光合实为 SCOPE MD12（Farquhar/von Caemmerer + Ball-Berry），原记录“Farquhar 实为 Jarvis”不成立。
 - STREAM：热红外亮温补反射天空项 (1−Σw)·B(T_sky)；SZA ≥ 90°（含局地背光坡）光照组分并入阴影；地形短波先水平分直散再投影到坡面；BSM 湿土改为 SCOPE soilwat；地类 0/16 无气孔、16 的 N=1.5、水体按水面地面；rar 括号位置同上（北京 Landsat 示例收敛像元 180326→180187）。
-- 集成：HiStream 用法错误退出码改为 64，2 只表示 FacetEB 未收敛；界面、服务端与引擎的波段列表规则一致。
-- Facet 可见性 A-buffer 溢出自动扩层（2026-11-20 晚）：GPU 溢出时把片元层数加倍（64→128→256）并重建可见性/求解资源，单方向太阳可见性溢出时重建可见性图后重试；上限为着色器 256 层、`maxStorageBufferRange` 与显存最大 25%（`HISTREAM_FACET_RASTER_BUDGET_MB` 可覆盖）。crop_gpp_npp 示例此前默认配置报 `Visibility A-buffer overflow`、必须设 `HISTREAM_FACET_RASTER_LAYERS=128`，现可在默认设置下直接运行。CPU 光栅后端同样加倍重试（上限 128 层 / 2 GiB）。
+- 集成：stream-engine 用法错误退出码改为 64，2 只表示 FacetEB 未收敛；界面、服务端与引擎的波段列表规则一致。
+- Facet 可见性 A-buffer 溢出自动扩层（2026-11-20 晚）：GPU 溢出时把片元层数加倍（64→128→256）并重建可见性/求解资源，单方向太阳可见性溢出时重建可见性图后重试；上限为着色器 256 层、`maxStorageBufferRange` 与显存最大 25%（`STREAM_ENGINE_FACET_RASTER_BUDGET_MB` 可覆盖）。crop_gpp_npp 示例此前默认配置报 `Visibility A-buffer overflow`、必须设 `STREAM_ENGINE_FACET_RASTER_LAYERS=128`，现可在默认设置下直接运行。CPU 光栅后端同样加倍重试（上限 128 层 / 2 GiB）。
 - VoxelEB 夜间不再空跑短波（#6 已修正，2026-11-20 深夜）：太阳天顶角 ≥ 90° 且实测短波 ≤ 0.001 W m⁻² 时，清零方向可见性（VoxelDir）、净辐射、PAR 与方向辐射场，跳过 gap、直射与全部散射阶数；散射诊断照旧写出（`elapsedMs`≈0），标准输出打印 `SHORTWAVE_SKIPPED`。forest 示例全天 329 s → 254 s（16 个夜间节点，短波追踪总耗 222 s → 146 s），474 个输出文件除散射诊断的耗时字段外逐字节不变。晨昏（sza<90° 但短波很小）仍照常追踪。
 - STREAM EB 起转（2026-11-21 B10，2026-11-24 改缺省）：起点相对过境往前数 ERA5 整点时次，缺省 7 个（`temperature.spinupHours`，0–240；与表面热历史 7 h 对应，空气温度已对结果约束很强），数据包不覆盖起点时退回最早可用时次并在 `scene_summary.json` 的 `temperature.notes` 写“起转不足”；界面增加“起转节点数”输入，服务端透传并校验。旧工程缺该字段时缺省由 24 h 改 7 个时次，结果变化（北京 Landsat 示例数据包只有 2019-08-15 一天，实际仍只起转 3 个时次；合成 2 日包上 TB10 均值 −0.18 K、G +17 W m⁻²）。同时：STREAM 稳定度 1/L 松弛改为自适应（强不稳定农田像元 6 周期极限环，北京 Landsat 示例未收敛 453 → 55），过境时刻严格校验（2019-02-30、T24:00 等在入队前返回 400）。
 
@@ -200,7 +200,7 @@
 - ~~STREAM EB 从过境当天 00 UTC 起算~~ 已修正（2026-11-21 起相对过境往前启动：过境前 24 h；2026-11-24 缺省改为过境前 7 个 ERA5 整点时次，`temperature.spinupHours` 为时次个数，0–240，见 2026-11-22 更新“STREAM EB 起转”）。
 - STREAM 温度下限 240 K：**已修正（2026-11-24，见“2026-11-24 STREAM 引擎与同化审核”）**，组分温度下限改为 175 K；以下为修正前的实测。冰雪不计融化：**已修正（2026-11-24，`energy.iceMelt`）**。实测触发范围（合成场景：北京 2019-08-15 ERA5 整体下移）：240 K 下限在气温/表面温度低于约 −33 °C 时触发（下移 60 K、气温 227–236 K 时 4 个组分全部钳在 240.00 K，能量残差中位 816 W m⁻²，180408 像元仅 21 个标为收敛），即南极/格陵兰、西伯利亚/蒙古/黑龙江极端冬夜、青藏高原极端低温等极地与极端冬夜；冰雪无 273.15 K 上限与融化潜热在永久冰雪（地类 15）日照强、气温接近 0 °C 时触发（下移 30 K 的场景里 23329 个冰雪像元中 23314 个 Tss > 273.15 K，最高 280.0 K），即夏季高山冰川、青藏、格陵兰边缘。普通中纬度（一般冬季夜间 > −30 °C）两项都不触发。
 
-部署状态（本节取代下文“部署状态”中的哈希）：当前工作区 `C:\work\streamstudio\models\bin_x64\Release\histream.exe` 的 SHA256 为 `78416e907144fe87c08c729dd77f937340d7469dd1b97b54693dbb1437a94a22`（Get-FileHash 实测，2026-11-20 18:09 构建，含建筑法线按几何定向与 A-buffer 自动扩层，与 `build-manifest.json` 一致）。构建产出 36 个 SPV，部署目录已清理 3 个旧文件 `shader/cases/VoxelTriTracing/*.spv` 与 2 个 `- 副本.comp`，清单 `staleShaderBinaries`/`missingShaderBinaries` 均为空。
+部署状态（本节取代下文“部署状态”中的哈希）：当前工作区 `C:\work\streamstudio\models\bin_x64\Release\stream-engine.exe` 的 SHA256 为 `78416e907144fe87c08c729dd77f937340d7469dd1b97b54693dbb1437a94a22`（Get-FileHash 实测，2026-11-20 18:09 构建，含建筑法线按几何定向与 A-buffer 自动扩层，与 `build-manifest.json` 一致）。构建产出 36 个 SPV，部署目录已清理 3 个旧文件 `shader/cases/VoxelTriTracing/*.spv` 与 2 个 `- 副本.comp`，清单 `staleShaderBinaries`/`missingShaderBinaries` 均为空。
 
 ## 2026-10-12 更新
 
@@ -239,15 +239,15 @@
 
 2. **已修正：旧短波和热红外达到追踪上限后补天空。** 两条漫射路径仅在实际向上miss时加入天空；达到上限保留已累积源项，不补虚构天空。传统一阶SW及公用TIR在3个GPU夹具、5项边界检查中通过，旧构建的相同夹具未通过逃逸检查。该验证使用受控域外续追踪层，不能代替参与介质、太阳遮挡或实际复杂建筑误差评估。
 
-3. **固体吸收和反射的投影约定不一致。** 新短波 [voxelrad_scattering_VNIR.comp:242](C:/work/streamstudio/models/histream/shader/voxeleb/voxelrad_scattering_VNIR.comp:242) 对固体吸收沿用 2/N 方向平均，而反射在 144–152 行使用命中法线及入射余弦。太阳主反射 [155 行](C:/work/streamstudio/models/histream/shader/voxeleb/voxelrad_scattering_VNIR.comp:155) 仅检查表面朝向，缺少从水平太阳辐照度到表面辐照度的投影。固体直射吸收也沿用水平约定：[voxelrad_direct_VNIR.comp:104](C:/work/streamstudio/models/histream/shader/voxeleb/voxelrad_direct_VNIR.comp:104)。建筑立面与斜面需要统一吸收/反射的法线和投影定义，再做解析场景验证，不能只改反射一项。
+3. **固体吸收和反射的投影约定不一致。** 新短波 [voxelrad_scattering_VNIR.comp:242](C:/work/streamstudio/models/engine/shared/shader/voxeleb/voxelrad_scattering_VNIR.comp:242) 对固体吸收沿用 2/N 方向平均，而反射在 144–152 行使用命中法线及入射余弦。太阳主反射 [155 行](C:/work/streamstudio/models/engine/shared/shader/voxeleb/voxelrad_scattering_VNIR.comp:155) 仅检查表面朝向，缺少从水平太阳辐照度到表面辐照度的投影。固体直射吸收也沿用水平约定：[voxelrad_direct_VNIR.comp:104](C:/work/streamstudio/models/engine/shared/shader/voxeleb/voxelrad_direct_VNIR.comp:104)。建筑立面与斜面需要统一吸收/反射的法线和投影定义，再做解析场景验证，不能只改反射一项。
 
 ## 数值近似、功能边界和性能
 
-4. **已修正（2026-11-23）：太阳遮挡的截断缺少诊断和误差约束。** 原 [voxelrad_solar.comp:57](C:/work/streamstudio/models/histream/shader/voxeleb/voxelrad_solar.comp:57) 达到最大步数后仍返回剩余透射率，没有检查更后方的遮挡；0.001 阈值仍在。新短波漫射的 0.01 阈值和最大步数有计数，但 [command.cpp:125](C:/work/streamstudio/models/histream/src/voxeleb/command.cpp:125) 明确排除了太阳可见性。路径数及无量纲剩余 throughput 不能作为遗漏能量误差界。现在太阳射线追踪到出场景（几何步数预算），阈值 10⁻⁴ 保留的透射率即该体元直射误差上界（× 法向直射 E_b），截断计数与剩余透射率总和/最大值写入 `solarVisibility` 诊断（见 2026-11-22 更新“已修正”）。
+4. **已修正（2026-11-23）：太阳遮挡的截断缺少诊断和误差约束。** 原 [voxelrad_solar.comp:57](C:/work/streamstudio/models/engine/shared/shader/voxeleb/voxelrad_solar.comp:57) 达到最大步数后仍返回剩余透射率，没有检查更后方的遮挡；0.001 阈值仍在。新短波漫射的 0.01 阈值和最大步数有计数，但 [command.cpp:125](C:/work/streamstudio/models/engine/voxeleb/command.cpp:125) 明确排除了太阳可见性。路径数及无量纲剩余 throughput 不能作为遗漏能量误差界。现在太阳射线追踪到出场景（几何步数预算），阈值 10⁻⁴ 保留的透射率即该体元直射误差上界（× 法向直射 E_b），截断计数与剩余透射率总和/最大值写入 `solarVisibility` 诊断（见 2026-11-22 更新“已修正”）。
 
-5. **已修正（2026-11-23）：三阶尚未进入光学传感器图像。** 改动作用于 VoxelEB 短波能量/PAR 场；热红外传播、VoxelRT/FacetEB 和光学观察 shader 是独立路径。光学图像仍在 [voxelrad_image.comp:463](C:/work/streamstudio/models/histream/shader/voxeleb/voxelrad_image.comp:463) 从直射、天空和材质构造辐亮度，没有读取新逐阶方向场。温度变化能影响热红外结果，但不能据此称光学图像已支持完整三阶散射。现在散射 pass 每阶把有碰撞入射（含尾项）存入每体元、每传感器波段的环境槽，成像按光谱不变量缩放到波段后加入（只存各向同性分量，见 2026-11-22 更新“已修正”）。
+5. **已修正（2026-11-23）：三阶尚未进入光学传感器图像。** 改动作用于 VoxelEB 短波能量/PAR 场；热红外传播、VoxelRT/FacetEB 和光学观察 shader 是独立路径。光学图像仍在 [voxelrad_image.comp:463](C:/work/streamstudio/models/engine/shared/shader/voxeleb/voxelrad_image.comp:463) 从直射、天空和材质构造辐亮度，没有读取新逐阶方向场。温度变化能影响热红外结果，但不能据此称光学图像已支持完整三阶散射。现在散射 pass 每阶把有碰撞入射（含尾项）存入每体元、每传感器波段的环境槽，成像按光谱不变量缩放到波段后加入（只存各向同性分量，见 2026-11-22 更新“已修正”）。
 
-6. **已修正（2026-11-20）：夜间空跑短波。** 原 [command.cpp](C:/work/streamstudio/models/histream/src/voxeleb/command.cpp) 在零短波节点仍跑太阳可见性、直射和全部散射阶数。现在只有在“太阳天顶角 ≥ 90° 且实测短波 ≤ 0.001 W m⁻²”时，先清零短波状态（VoxelDir 的太阳可见性与天空漫射比例、净辐射、PAR、方向辐射场），再跳过 gap、直射与散射阶数；散射诊断照旧写出（`elapsedMs`≈0, 各阶计数为 0），日志打印 `SHORTWAVE_SKIPPED`。forest 示例全天 329 s → 254 s，输出逐字节不变。
+6. **已修正（2026-11-20）：夜间空跑短波。** 原 [command.cpp](C:/work/streamstudio/models/engine/voxeleb/command.cpp) 在零短波节点仍跑太阳可见性、直射和全部散射阶数。现在只有在“太阳天顶角 ≥ 90° 且实测短波 ≤ 0.001 W m⁻²”时，先清零短波状态（VoxelDir 的太阳可见性与天空漫射比例、净辐射、PAR、方向辐射场），再跳过 gap、直射与散射阶数；散射诊断照旧写出（`elapsedMs`≈0, 各阶计数为 0），日志打印 `SHORTWAVE_SKIPPED`。forest 示例全天 329 s → 254 s，输出逐字节不变。
 
 此外，三阶后的收敛误差、64 方向积分、水面窄镜面峰、全域能量闭合、实测精度和北京完整 5 km 场景成本尚未验证。北京已有测试仅为 300 m ROI。
 
@@ -257,8 +257,8 @@
 
 ## 部署状态
 
-- 当前工作区 Release 引擎：`C:\work\streamstudio\models\bin_x64\Release\histream.exe`，2026-10-05 记录的 SHA256 `f87ebc7b8027d77d58d6e6bf76d7d7e2c067382c00681ae9c3620de4cc08eb7e` 已过期，当前值见顶部 2026-11-20 更新。
-- 旧部署目录（2026-10-05 记录，未复核）中的 `resources\engine\histream.exe` 仍为 `9b852d9e02e40048be230dd707387bfc33552f881cb61a651e48ed9a0c4126e3`，未同步本次三阶改动。
+- 当前工作区 Release 引擎：`C:\work\streamstudio\models\bin_x64\Release\stream-engine.exe`，2026-10-05 记录的 SHA256 `f87ebc7b8027d77d58d6e6bf76d7d7e2c067382c00681ae9c3620de4cc08eb7e` 已过期，当前值见顶部 2026-11-20 更新。
+- 旧部署目录（2026-10-05 记录，未复核）中的 `resources\engine\stream-engine.exe` 仍为 `9b852d9e02e40048be230dd707387bfc33552f881cb61a651e48ed9a0c4126e3`，未同步本次三阶改动。
 - 源码默认阶数仍为 1，默认走旧路径；设为 2/3 才启用新短波路径。
 
 预算未闭合按要求保留为诊断并继续步进。后续模型工作仍包括固体几何投影、普通冠层边界及介质长波散射；太阳截断诊断、夜间优化及光学成像的高阶接入另行处理。既有三阶测试证据见 2026-10-04 测试记录（已移出工作区，见 git 历史 `docs/scattering-order-validation-20261004.md`）。

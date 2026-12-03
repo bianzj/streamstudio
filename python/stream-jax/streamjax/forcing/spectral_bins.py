@@ -59,7 +59,7 @@ def bin_spectrum(spectrum, *, width=None, variant="st", settings=None):
     first_nm, width, length, windows = _grid(width, s)
     spectrum = _spectrum(spectrum, length)
     first, last = _ranges(first_nm, windows)
-    return _sums(spectrum, width) / (last - first)
+    return _sums(spectrum, width, first_nm, windows) / (last - first)
 
 
 def _grid(width, s):
@@ -69,6 +69,9 @@ def _grid(width, s):
     length = last_nm - first_nm + 1
     count = max(length // width, 1)
     edges = tuple(range(first_nm, first_nm + count * width, width)) + (last_nm + 1,)
+    par_end = index(s["param.spectral.par_last_nm"]) + 1
+    if first_nm < par_end < last_nm + 1 and par_end not in edges:
+        edges = tuple(sorted((*edges, par_end)))
     return first_nm, width, length, SpectralWindows(edges)
 
 
@@ -84,21 +87,30 @@ def _ranges(first_nm, windows):
     return offsets[:-1], offsets[1:]
 
 
-def _sums(values, width):
-    """Sum disjoint STREAM bins and merge any incomplete 1 nm tail into the last full bin."""
+def _sums(values, width, first_nm, windows):
+    """Sum regular bins and replace the bin split by the PAR edge when necessary."""
     count = max(values.shape[-1] // width, 1)
     tail_start = (count - 1) * width
     heads = values[..., :tail_start].reshape((*values.shape[:-1], count - 1, width)).sum(axis=-1)
     tail = values[..., tail_start:].sum(axis=-1, keepdims=True)
-    return jnp.concatenate((heads, tail), axis=-1)
+    regular = jnp.concatenate((heads, tail), axis=-1)
+    if len(windows.edges_nm) == count + 1:
+        return regular
+    edge = next(offset for offset in (nm - first_nm for nm in windows.edges_nm[1:-1])
+                if offset % width or offset > tail_start)
+    group = min(edge // width, count - 1)
+    stop = (group + 1) * width if group < count - 1 else values.shape[-1]
+    par = values[..., group * width:edge].sum(axis=-1, keepdims=True)
+    remainder = values[..., edge:stop].sum(axis=-1, keepdims=True)
+    return jnp.concatenate((regular[..., :group], par, remainder, regular[..., group + 1:]), axis=-1)
 
 
 def _spectral_bins_st(direct, diffuse, first_nm, width, length, windows, s):
     first, last = _ranges(first_nm, windows)
     wavelengths = jnp.arange(first_nm, first_nm + length)
-    weight = _sums((direct + diffuse) * wavelengths, width)
-    direct = _sums(direct, width)
-    diffuse = _sums(diffuse, width)
+    weight = _sums((direct + diffuse) * wavelengths, width, first_nm, windows)
+    direct = _sums(direct, width, first_nm, windows)
+    diffuse = _sums(diffuse, width, first_nm, windows)
     total = direct + diffuse
     positive = total > 0.0
     mean_nm = jnp.where(positive, weight / jnp.where(positive, total, 1.0), first_nm + 0.5 * (first + last - 1))

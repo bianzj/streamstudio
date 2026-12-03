@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 import time
 from pathlib import Path
@@ -30,13 +31,18 @@ def main() -> int:
     args = ap.parse_args()
 
     inc = args.include_unconverged
+    train_sha256 = [sha256(Path(path).read_bytes()).hexdigest() for path in args.train]
     tr, te = S.load_jsonl(args.train[0], include_unconverged=inc), S.load_jsonl(args.test, include_unconverged=inc)
     for extra in args.train[1:]:                     # 多个训练文件（不同 Sobol 种子）合并
         more = S.load_jsonl(extra, include_unconverged=inc)
-        assert more["names"] == tr["names"]
+        if more["names"] != tr["names"] or more["param_names"] != tr["param_names"]:
+            ap.error(f"{extra}: 参数或输出顺序与首个训练集不一致")
         tr["u"] = np.concatenate([tr["u"], more["u"]])
         tr["y"] = np.concatenate([tr["y"], more["y"]])
-    assert tr["names"] == te["names"]
+    if tr["names"] != te["names"] or tr["param_names"] != te["param_names"]:
+        ap.error("训练集和测试集的参数或输出顺序不一致")
+    if [sha256(Path(path).read_bytes()).hexdigest() for path in args.train] != train_sha256:
+        ap.error("读取训练集时文件发生变化")
     print(f"训练 {len(tr['u'])} 点，测试 {len(te['u'])} 点，输出 {len(tr['names'])} 维")
 
     curve = {}
@@ -54,25 +60,33 @@ def main() -> int:
     metrics = S.evaluate(model, te["u"], te["y"])
     metrics["learning_curve"] = curve
     out = Path(args.out)
-    model.save(out, metrics, extra={"train_file": [str(f) for f in args.train], "test_file": str(args.test), "n_train": len(tr["u"])})
+    out.mkdir(parents=True, exist_ok=True)
     diff = S.export_onnx(model, out / "surrogate.onnx", te["u"][:16])
     metrics["onnx_max_abs_diff"] = diff
+    residuals = None
     if not args.no_cv:
         # 代理误差协方差的来源（invert.py / osse_stats.py 读取）：只用训练集，5 折、每折 5 成员。
         t1 = time.perf_counter()
         residuals = S.cross_validated_residuals(tr["u"], tr["y"], tr["names"], members=args.members, epochs=args.epochs)
-        np.save(out / "cv_residuals.npy", residuals)
         cv_rmse = np.sqrt((residuals ** 2).mean(0))
         metrics["cv_rmse"] = dict(zip(tr["names"], cv_rmse.tolist()))
         test_rmse = np.array([metrics["rmse"][n] for n in tr["names"]])
         metrics["cv_over_test_rmse_median"] = float(np.median(cv_rmse / np.maximum(test_rmse, 1e-12)))
-        print(f"交叉验证残差已保存（{time.perf_counter() - t1:.0f} s）；交叉验证 RMSE / 测试集 RMSE 中位 "
+        print(f"交叉验证残差计算完成（{time.perf_counter() - t1:.0f} s）；交叉验证 RMSE / 测试集 RMSE 中位 "
               f"{metrics['cv_over_test_rmse_median']:.2f}")
     spread = np.array([metrics["ensemble_spread_mean"][n] for n in tr["names"]])
     rmse = np.array([metrics["rmse"][n] for n in tr["names"]])
     metrics["rmse_over_ensemble_spread_median"] = float(np.median(rmse / np.maximum(spread, 1e-12)))
     (out / "metrics.json").write_text(json.dumps(metrics, ensure_ascii=False, indent=1), encoding="utf-8")
-    model.save(out, metrics, extra={"train_file": [str(f) for f in args.train], "test_file": str(args.test), "n_train": len(tr["u"])})
+    model.save(out, metrics, extra={
+        "train_file": args.train,
+        "train_sha256": train_sha256,
+        "train_include_unconverged": inc,
+        "test_file": args.test,
+        "n_train": len(tr["u"]),
+    })
+    if residuals is not None:
+        S.save_cv_residuals(out, tr["names"], residuals)
 
     print(f"ONNX 与 PyTorch 最大绝对差：{diff:.2e}")
     print(f"测试集汇总：{metrics['summary']}")

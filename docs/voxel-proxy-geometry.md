@@ -7,7 +7,7 @@
 体元着色器（`shader/shade_state_voxel.glsl`）只读顶点**位置**，法线由叉积得到。旧格式却给每个代理面 6 个顶点 × 44 B（`VertexAttribute`：位置、法线、颜色、UV）+ 6 个 32 位索引 = 288 B。
 单个网格的顶点缓冲超过 `maxMemoryAllocationSize`（本机 NVIDIA：4,292,870,144 B）后，nvvk 分配器直接崩溃（访问冲突），对应约 1626 万个面（平坦场景约 4033 × 4033 个 1 m 体元）。
 
-## 三种格式（`control.voxelProxyGeometry`，环境变量 `HISTREAM_VOXEL_PROXY` 优先）
+## 三种格式（`control.voxelProxyGeometry`，环境变量 `STREAM_ENGINE_VOXEL_PROXY` 优先）
 
 | 值 | 顶点 | 索引 | 每面（2 三角形）顶点+索引 | 说明 |
 |---|---|---|---|---|
@@ -54,4 +54,4 @@
 
 ## 相关代码
 
-`src/base/proxymesh.h`（格式与分块上传）、`src/base/voxelflags.h`、`src/base/accelstruct.cpp`（BLAS 几何、上传前后的大小检查、`HISTREAM_VOXEL_PROXY_STATS=1` 打印 `PROXY_GEOMETRY` / `PROXY_BLAS`）、`src/voxelrt/buffer.cpp`、`src/voxeleb/buffer.cpp`、`shader/shade_state_voxel.glsl`、`shader/bindingLayout.h`（`PositionVertices`）、`src/base/fileio_json.cpp`、`src/renderer/src/project-schema.js`。
+`src/base/proxymesh.h`（格式与分块上传）、`src/base/voxelflags.h`、`src/base/accelstruct.cpp`（BLAS 几何、上传前后的大小检查、`STREAM_ENGINE_VOXEL_PROXY_STATS=1` 打印 `PROXY_GEOMETRY` / `PROXY_BLAS`）、`src/voxelrt/buffer.cpp`、`src/voxeleb/buffer.cpp`、`shader/shade_state_voxel.glsl`、`shader/bindingLayout.h`（`PositionVertices`）、`src/base/fileio_json.cpp`、`src/renderer/src/project-schema.js`。

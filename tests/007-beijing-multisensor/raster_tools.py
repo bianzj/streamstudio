@@ -296,16 +296,20 @@ def write_reference(runs, sensors, reference_dir, results_dir):
     os.makedirs(reference_dir, exist_ok=True)
     by_id = {run['id']: run for run in runs if run['exitCode'] == 0}
     files = []
-    if 'parent' in by_id:
-        for name in ('components.tif', 'components.json', 'scene_summary.json'):
-            src = os.path.join(by_id['parent']['dir'], name)
-            if os.path.exists(src):
-                shutil.copyfile(src, os.path.join(reference_dir, name if name != 'scene_summary.json' else 'parent_scene_summary.json'))
-                files.append(name)
+    if 'parent' not in by_id:
+        raise ValueError('更新参考结果需要成功的母工程')
+    for name in ('components.tif', 'components.json', 'scene_summary.json'):
+        src = os.path.join(by_id['parent']['dir'], name)
+        target = 'parent_scene_summary.json' if name == 'scene_summary.json' else name
+        shutil.copyfile(src, os.path.join(reference_dir, target))
+        files.append(target)
     for sensor in sensors:
         if sensor['id'] not in by_id:
-            continue
+            raise ValueError(f"缺少成功的传感器运行：{sensor['id']}")
         data = load_run(by_id[sensor['id']])
+        for kind in ('optical', 'thermal'):
+            if sensor[kind] and not data[kind]:
+                raise ValueError(f"{sensor['id']} 缺少 {kind} 产品")
         geo, projection = data['geo']
         if data['optical']:
             names, wavelengths, array = data['optical']
@@ -354,9 +358,15 @@ def analyze(args):
                      'delta_mean_vs_nadir', 'delta_std_vs_nadir', 'delta_max_vs_nadir', 'n_valid', 'exit_code', 'seconds']
     write_csv(os.path.join(args.results, 'angles.csv'), angle_columns, angles)
     aggregation = aggregation_rows(runs)
-    if aggregation:
-        agg_columns = list(dict.fromkeys(key for row in aggregation for key in row))
-        write_csv(os.path.join(args.results, 'aggregation.csv'), agg_columns, aggregation)
+    if args.reference and (not summary or not angles or not aggregation):
+        raise ValueError('更新参考结果需要完整的传感器、角度和聚合统计')
+    agg_columns = ['sensor', 'band', 'kind', 'resolution_m', 'n_300m', 'n_1km',
+                   'mean_300m', 'mean_1km_avg', 'std_300m', 'std_1km_avg', 'max_300m', 'max_1km_avg',
+                   'max_1km_maxagg', 'p95_300m', 'p95_1km_avg', 'mean_1km_radiance_bt', 'bias_radiance_vs_avg']
+    for label in ('p95', '2s'):
+        agg_columns.extend(f'{prefix}_{label}' for prefix in
+                           ('hot_thr', 'hot_frac_300m', 'hot_frac_1km_avg', 'hot_frac_1km_maxagg'))
+    write_csv(os.path.join(args.results, 'aggregation.csv'), agg_columns, aggregation)
     lines = printable(summary, sensors)
     if sza is not None:
         lines.append(f'太阳天顶 {sza:.2f}°，方位 {saa:.2f}°（场景均值）')

@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,7 @@ from streamjax.solve.stream_node_balance import StreamForcing
 from streamjax.solve.time_march import SpinupSchedule
 
 ASSETS = Path(__file__).resolve().parents[4] / "models/engine/resources"
+REFERENCE = Path(__file__).with_name("pixel_eb_reference_par_boundary.json")
 
 def setup(ref):
     utc = datetime(2019, 8, 15, 2, 30, tzinfo=timezone.utc)
@@ -44,7 +46,7 @@ def setup(ref):
     return operator, surface, settings
 
 def test_native_eb_analysis(record_property):
-    ref = json.loads(Path(__file__).with_name("pixel_eb_reference.json").read_text())
+    ref = json.loads(REFERENCE.read_text())
     with enable_x64():
         operator, surface, settings = setup(ref)
         background = jax.jit(operator.forward)(energy_background(surface))
@@ -59,21 +61,26 @@ def test_native_eb_analysis(record_property):
         np.testing.assert_allclose(fit.cost, ref["analysis_qa"][8], atol=.008, rtol=0)
         record_property("max_abs_analysis_temperature_K",
                         float(np.max(abs(np.asarray(result.temperature)-ref["analysis_components"]))))
-@pytest.mark.parametrize("surface_case", ("crop", "snow_water"))
-def test_native_eb_project_analysis(tmp_path, surface_case):
+@pytest.mark.parametrize("surface_case", ("crop", "snow_water", "joint"))
+def test_native_eb_project_analysis(tmp_path, surface_case, monkeypatch):
     rasterio = pytest.importorskip("rasterio")
+    from streamjax.io import stream_project
     from streamjax.io.stream_project import PreparedStreamForcing, run_stream_project
 
-    ref = json.loads(Path(__file__).with_name("pixel_eb_reference.json").read_text())
+    ref = json.loads(REFERENCE.read_text())
     data = tmp_path/"data"
     data.mkdir()
     for path in (ASSETS.parent/"shared/optics/optipar_new.csv", ASSETS/"stream/classes.json",
                  ASSETS/"shared/Esun_.dat", ASSETS/"shared/Esky_.dat"):
         (data/path.name).write_bytes(path.read_bytes())
     snow = surface_case == "snow_water"
-    width = 3 if snow else 1
-    classes = [15,17,18] if snow else [12]
-    for filename, bands in (("type", [classes]), ("obs", [[v]*width for v in [312.,300.,301.,297.]])):
+    joint = surface_case == "joint"
+    classes = [15,17,18] if snow else [12,12] if joint else [12]
+    width = len(classes)
+    inputs = [("type", [classes]), ("obs", [[v]*width for v in [312.,300.,301.,297.]])]
+    if joint:
+        inputs.append(("reflectance", [[.025, np.nan], [.42, np.nan]]))
+    for filename, bands in inputs:
         with rasterio.open(tmp_path/(filename+".tif"), "w", driver="GTiff", width=width, height=1, count=len(bands),
                            dtype="float32", crs="EPSG:4326", transform=rasterio.transform.from_origin(116,40,.01,.01)) as ds:
             ds.write(np.asarray(bands,np.float32).reshape(-1,1,width))
@@ -88,6 +95,27 @@ def test_native_eb_project_analysis(tmp_path, surface_case):
         config["surface"]["lai"]["value"] = 0.
         config["temperature"]["energy"]["maxUnconvergedFraction"] = 1.
         config["thermal"] = {"enabled":True,"bands":[{"name":"thermal","center":10.5,"fwhm":.5}]}
+    if joint:
+        config["optical"] = {"enabled":True,"bands":[{"name":"red","center":665,"fwhm":30},
+                                                     {"name":"NIR","center":865,"fwhm":20}]}
+        config["assimilation"].update(joint=True, optical="reflectance.tif", adoptRejectBits=0)
+        # Keep the actual project, observation screening, MAP solve and GeoTIFF writer in this test.
+        # The crop cases above exercise the full trajectory against the native energy balance.
+        def state(control):
+            moisture, vcmax, lai = control
+            yes, no = jnp.asarray([True]), jnp.asarray([False])
+            diagnostics = SimpleNamespace(converged=yes, implicit_valid=yes, stability_converged=yes, fallback_used=no,
+                                          net_radiation=jnp.asarray([400.]), sensible=jnp.asarray([100.]),
+                                          latent=jnp.asarray([250.]), ground=jnp.asarray([50.]))
+            temperature = jnp.array([311. + 2.*moisture, 300., 300.5 + .025*vcmax, 299.])
+            brf = jnp.array([.025, .41]) + .01*(lai - 2.25)
+            return SimpleNamespace(temperature=temperature, brf=brf, nodes=SimpleNamespace(diagnostics=diagnostics))
+
+        monkeypatch.setattr(stream_project, "energy_operator", lambda *a, **kw: SimpleNamespace(predict_state=state))
+        monkeypatch.setattr(stream_project, "stream_forward", lambda _, surface, *a, **kw: state(energy_background(surface)))
+        monkeypatch.setattr(stream_project, "flux_products",
+                            lambda result, surface, forcing, partition, ice, settings:
+                            jnp.zeros(len(stream_project.FLUX_NAMES) + int(ice)))
     project = tmp_path/"seproject.json"
     project.write_text(json.dumps({"format":"stream-engine-project", "schemaVersion":1, "mode":"pixeleb",
                                    "modes":{"pixeleb":config}}))
@@ -104,6 +132,17 @@ def test_native_eb_project_analysis(tmp_path, surface_case):
     def values(key):
         with rasterio.open(paths[key]) as ds:
             return ds.read().reshape(-1)
+    if joint:
+        qa = values("analysis_qa").reshape(12, width)
+        assert qa[11, 0] == 1. and qa[5, 0] == 6
+        assert int(qa[0, 1]) & 4096 and qa[5, 1] == 0
+        products = values("analysis_joint").reshape(7, width)
+        assert np.all(np.isfinite(products[:, 0])) and np.all(np.isnan(products[:, 1]))
+        components = values("analysis_components").reshape(4, width)
+        controls = values("analysis_controls").reshape(3, width)
+        np.testing.assert_array_equal(products[:, 0], np.r_[controls[2, 0], components[:, 0], controls[:2, 0]])
+        assert np.all(np.isnan(controls[:, 1]))
+        return
     if snow:
         for key, bands in ref["snow_water"].items():
             np.testing.assert_allclose(values(key), np.asarray(bands,float), atol=.001, rtol=2e-5, err_msg=key)

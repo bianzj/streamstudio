@@ -1,6 +1,6 @@
 # STREAM 预设工作流：对统一表单的走查
 
-状态：评审草案（2026-10-27），未改代码。用来检验 `stream-unified-workflow.md` 的“一张表单 + 温度三选一”能否支撑常见用法。依据：`stream.exe` 现有能力（`models/stream/README.md`）、内置示例 `tests/006-landsat-beijing-eb`、`stream-lst-lsct-requirements.md`。
+状态：评审草案（2026-10-27），未改代码。用来检验 `stream-unified-workflow.md` 的“一张表单 + 温度三选一”能否支撑常见用法。依据：`stream-engine.exe` 现有能力（`models/stream/README.md`）、内置示例 `tests/006-landsat-beijing-eb`、`stream-lst-lsct-requirements.md`。
 
 图例：✅ 表单与引擎都已支持 · 🟡 表单能表达，但缺一个便利功能或需要约定 · 🔧 需要修改表单设计 · ⛔ 引擎没有，本轮不做
 

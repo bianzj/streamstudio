@@ -22,9 +22,9 @@ namespace stream {
 //       与 TiRT 取同一数值，保证与 TiRT 对比时逐位一致。
 // Planck radiance [W m-2 sr-1 um-1] for wavelength in um and temperature in K (TiRT c1, c2).
 constexpr double kPlanckC1 = 1.19104297239718841e8;
-// 2026-11-28 HiStream / STREAM 统一：Planck 常数改用 CODATA 2018 精确值（c1 = 2hc²、c2 = hc/k，波长 μm）。
+// 2026-11-28 stream-engine / STREAM 统一：Planck 常数改用 CODATA 2018 精确值（c1 = 2hc²、c2 = hc/k，波长 μm）。
 // 原值（TiRT：c1 = 1.1910439340652e8、c2 = 14388.291040407）的 c2 比 CODATA 大 3.63e-5：10 μm、300 K 时亮温偏高约 0.011 K，
-// 与外部辐亮度（传感器 L1、MODTRAN）互转会有该偏差。HiStream 各引擎同时改为本值；与 TiRT 的逐位一致性从此不再保持
+// 与外部辐亮度（传感器 L1、MODTRAN）互转会有该偏差。stream-engine 各引擎同时改为本值；与 TiRT 的逐位一致性从此不再保持
 // （只要把两个常数改回 TiRT 的值即可恢复）。仓库里 server.mjs、tools/case005 早已使用 14387.7。
 constexpr double kPlanckC2 = 14387.768775039338;
 

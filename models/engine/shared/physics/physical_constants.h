@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：physical_constants.h
-// 功能：HiStream 各模式（FacetEB、VoxelEB 及其 CPU 参考路径）共用的物理常数，header-only。
-// 统一约定（2026-11-28，HiStream / STREAM 统一）：
+// 功能：stream-engine 各模式（FacetEB、VoxelEB 及其 CPU 参考路径）共用的物理常数，header-only。
+// 统一约定（2026-11-28，stream-engine / STREAM 统一）：
 //   1. 基本物理常数取 CODATA 2018（σ、N_A·h·c）与标准重力 9.80665；
 //   2. 材料与经验常数取 SCOPE / TiRT 的值（cp、M_air、M_H2O、R_d），STREAM 已与之对齐；
 //   3. 着色器里的同名常数（shader/global.glsl、shader/faceteb/energy.comp、energy_math.glsl）

@@ -16,25 +16,25 @@ python -m pip install -r statistic\requirements.txt
 分析一个 TIFF：
 
 ```powershell
-python statistic\histream_statistics.py "工程\output\结果.tif"
+python statistic\scene_statistics.py "工程\output\结果.tif"
 ```
 
 分析一个三维过程 JSON，并查看 GPP/NPP：
 
 ```powershell
-python statistic\histream_statistics.py "工程\output\process\voxeleb_T=DOY214_12-20.json" --fields gpp,npp
+python statistic\scene_statistics.py "工程\output\process\voxeleb_T=DOY214_12-20.json" --fields gpp,npp
 ```
 
 分析一个工程的全部输出：
 
 ```powershell
-python statistic\histream_statistics.py "工程\output" -o "工程\statistics"
+python statistic\scene_statistics.py "工程\output" -o "工程\statistics"
 ```
 
 流体三维结果：
 
 ```powershell
-python statistic\histream_statistics.py "工程\output\process\voxelfluid_T=DOY214_12-20.json" --fields windSpeed,airTemperature
+python statistic\scene_statistics.py "工程\output\process\voxelfluid_T=DOY214_12-20.json" --fields windSpeed,airTemperature
 ```
 
 面元正反面可选择 `--facet-side mean`、`front` 或 `back`。大量数据默认最多抽样 50000 个点写入 CSV 和三维图；完整数据始终用于统计，可用 `--max-points` 修改显示抽样数量。
@@ -45,7 +45,7 @@ python statistic\histream_statistics.py "工程\output\process\voxelfluid_T=DOY2
 node statistic/run_scene_examples.mjs
 ```
 
-需要已编译的 `models/bin_x64/Release/histream.exe`，以及安装 numpy、Pillow 的 Python（可用 `STREAM_STUDIO_PYTHON` 环境变量指定）。每次创建独立的 `output/component-scenes-*` 目录，运行单栋房屋、9 株简化树木两个 FacetEB 单时刻场景，再生成中文对照 PNG、汇总 CSV/TXT 和各组详细分布图。输入模型、位置与气象副本均保留。工程含绝对路径，迁移目录后需重新指定路径。
+需要已编译的 `models/bin_x64/Release/stream-engine.exe`，以及安装 numpy、Pillow 的 Python（可用 `STREAM_STUDIO_PYTHON` 环境变量指定）。每次创建独立的 `output/component-scenes-*` 目录，运行单栋房屋、9 株简化树木两个 FacetEB 单时刻场景，再生成中文对照 PNG、汇总 CSV/TXT 和各组详细分布图。输入模型、位置与气象副本均保留。工程含绝对路径，迁移目录后需重新指定路径。
 
 演示采用默认物化参数，森林整株统一赋予植被属性；不代表细分木质部、长期预热或实测标定的结果。对照图采用正反面均值、全量面元统计和统一温度色标，均值未按面积加权。
 
@@ -62,7 +62,7 @@ python statistic/scene_example_report.py "output/component-scenes-实际目录"
 新版 FacetEB/VoxelEB 过程结果携带组分标识。开启“能量过程”保存温度、显热、潜热和储热；同时开启“辐射过程”保存短波、长波和净辐射。运行后直接分析整个 `output/process` 目录：
 
 ```powershell
-python statistic\histream_statistics.py "工程\output\process" -o "工程\statistics"
+python statistic\scene_statistics.py "工程\output\process" -o "工程\statistics"
 ```
 
 每个节点文件的统计目录新增 `components/`：

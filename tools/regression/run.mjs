@@ -11,7 +11,7 @@
 //       缺省引擎：本仓库 models/bin_x64/Release；变体名通常取 base / new 以便 compare.py 对比。
 // 环境变量：REGRESSION_SET="a.b=1;c.d=x"（值按 JSON 解析，失败则按字符串）；REGRESSION_TIMEOUT（秒，缺省 900）。
 // 与其他文件的关系：cases.mjs 提供 CASES 与 FACET_OUTPUT；prepare.mjs 生成输入；compare.py 读取 out/。
-// 注意：HISTREAM_FACET_STEP_SYNC=0 关闭 FacetEB 逐节点与服务端握手（该握手仅在 server.mjs 中开启）。
+// 注意：STREAM_ENGINE_FACET_STEP_SYNC=0 关闭 FacetEB 逐节点与服务端握手（该握手仅在 server.mjs 中开启）。
 // ==========================================================================
 
 // Run prepared regression cases with one engine build.
@@ -24,6 +24,7 @@ import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, rmSyn
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CASES, FACET_OUTPUT } from './cases.mjs'
+import { isProjectFormat } from '../../src/renderer/src/project-schema.js'
 
 const STUDIO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const args = process.argv.slice(2)
@@ -71,6 +72,8 @@ for (const name of names) {
     let value = raw; try { value = JSON.parse(raw) } catch {}
     target[keys.at(-1)] = value
   }
+  // Both engine generations infer the same scene schema when this optional tag is omitted.
+  if (isProjectFormat(doc.format)) delete doc.format
   const project = join(runDir, 'project.json')
   writeFileSync(project, JSON.stringify(doc, null, 2), 'utf8')
   // 步骤 3：命令行 = 模式 + 工程；FacetEB/FacetRT 额外传结果索引 JSON 的输出路径。
@@ -81,7 +84,8 @@ for (const name of names) {
   const started = Date.now()
   // 等待进程结束；超时杀进程并以 'timeout' 作为退出码；启动失败记为 spawn-error。
   const exitCode = await new Promise((done) => {
-    const child = spawn(exe, argv, { cwd: engineDir, stdio: ['ignore', stdout, stderr], env: { ...process.env, HISTREAM_FACET_STEP_SYNC: '0' } })
+    const env = { ...process.env, STREAM_ENGINE_FACET_STEP_SYNC: '0', HISTREAM_FACET_STEP_SYNC: '0' }
+    const child = spawn(exe, argv, { cwd: engineDir, stdio: ['ignore', stdout, stderr], env })
     const timer = setTimeout(() => { child.kill(); done('timeout') }, timeoutSec * 1000)
     child.on('exit', (code) => { clearTimeout(timer); done(code) })
     child.on('error', (error) => { clearTimeout(timer); done('spawn-error:' + error.message) })

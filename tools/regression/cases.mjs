@@ -384,7 +384,7 @@ export const CASES = {
   // Hapke background (2026-11-23) at full strength on the maize field (flat ground + one
   // simple canopy). The radiosity solve must re-emit the conserving hemispherical albedo
   // (beam base*A(mu0)/A_bh, diffuse base); the zenith-view BRF only shapes the image.
-  // _hot puts the sun at the zenith (image view in the hotspot); HISTREAM_FACET_HAPKE_AUDIT=1
+  // _hot puts the sun at the zenith (image view in the hotspot); STREAM_ENGINE_FACET_HAPKE_AUDIT=1
   // prints the ground energy closure (HAPKE_ENERGY lines). feb_crop_hapke: FacetEB state
   // spectra (energy balance and temperatures must not change).
   frt_crop_hapke: { example: 'crop_gpp_npp', mode: 'eFacetRT', set: HAPKE_FULL },

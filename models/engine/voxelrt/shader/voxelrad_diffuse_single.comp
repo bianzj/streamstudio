@@ -141,7 +141,7 @@ bool isThermalWavelength(float wavelength)
 vec3 rotateDiffuseAzimuth(vec3 direction, float angle);
 
 // 作用：第 k 个漫射方向（未归一化的格点方向经旋转）。旧版：绕 y 轴方位偏移 azimuthOffset；
-// HISTREAM_VOXEL_DIRROT=rot：当前 gDiffuseRotation（按体元哈希的完整三维旋转，见 voxel_dirrot.glsl）。
+// STREAM_ENGINE_VOXEL_DIRROT=rot：当前 gDiffuseRotation（按体元哈希的完整三维旋转，见 voxel_dirrot.glsl）。
 vec3 diffuseDirection(uint k, float azimuthOffset)
 {
     if(VoxelDirRotEnabled()) return gDiffuseRotation * DIFFUSE_DIRECTIONS[k];

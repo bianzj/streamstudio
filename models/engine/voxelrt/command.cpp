@@ -29,7 +29,7 @@
 #include <iostream>
 
 namespace {
-// HISTREAM_VOXEL_PASS_TIMING=1: wall-clock time (record to fence) per stage (0 gap, 1 diffuse, 2 out).
+// STREAM_ENGINE_VOXEL_PASS_TIMING=1: wall-clock time (record to fence) per stage (0 gap, 1 diffuse, 2 out).
 struct RtPassTiming {
     std::array<double, 3> milliseconds{};
     std::array<int, 3> calls{};

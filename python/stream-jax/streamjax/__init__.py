@@ -1,4 +1,4 @@
-"""JAX forward models and inversion for HiStream and STREAM.
+"""JAX forward models and inversion for stream-engine and STREAM.
 
 ``registry/modules.md`` maps processes and engine variants to their implementations
 and verification levels. Model kernels generally use a static ``variant``

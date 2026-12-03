@@ -2,12 +2,12 @@
 
 状态：需求草案（2026-10-27）。反演目标限定为 **LST（Land Surface Temperature，地表温度）** 与 **LSCT（Land Surface Component Temperature，组分温度：Tss/Tsh/Tls/Tlh）**；LAI、土壤水分、发射率、大气等作为输入/先验，不作为本轮反演变量。精度指标为建议目标，需用实际验证数据确认。
 
-落地状态（2026-10-30）：反演算法由 **LS4T**（`C:\work\ls4t`）承担，它的定位就是为 HiStream 与 STREAM 的同化提供 LST/LSCT 产品、角度/时间/空间归一化与降尺度链条；本文的方法已分别写入[模型理论手册第 15 章](theory-manual.md#15-地表温度与组分温度反演)与[模型使用手册 5.3 节](user-manual.md#53-地表温度与组分温度反演lst--lsct)，数据契约与已知缺口见 [lst-lsct-inversion.md](lst-lsct-inversion.md)。Stream Studio 引擎与工作台已内建以 STREAM 正向模型为观测算子的同化（“运行方式”：直接模拟 / 同化亮温、地表温度、组分温度；`assimilation` 配置块；RT 背景更新四组分温度，EB 背景更新土壤水分与 Vcmax，有光学观测时更新 LAI，雅可比由模型内置的对偶数可微算子给出），单独的 LST / LSCT 反演保留为 `inversion` 配置块（见 lst-lsct-inversion.md 第 6 节）。
+落地状态（2026-10-30）：反演算法由 **LS4T**（`C:\work\ls4t`）承担，它的定位就是为 stream-engine 与 STREAM 的同化提供 LST/LSCT 产品、角度/时间/空间归一化与降尺度链条；本文的方法已分别写入[模型理论手册第 15 章](theory-manual.md#15-地表温度与组分温度反演)与[模型使用手册 5.3 节](user-manual.md#53-地表温度与组分温度反演lst--lsct)，数据契约与已知缺口见 [lst-lsct-inversion.md](lst-lsct-inversion.md)。Stream Studio 引擎与工作台已内建以 STREAM 正向模型为观测算子的同化（“运行方式”：直接模拟 / 同化亮温、地表温度、组分温度；`assimilation` 配置块；RT 背景更新四组分温度，EB 背景更新土壤水分与 Vcmax，有光学观测时更新 LAI，雅可比由模型内置的对偶数可微算子给出），单独的 LST / LSCT 反演保留为 `inversion` 配置块（见 lst-lsct-inversion.md 第 6 节）。
 
 ## 0. 分工前提
 
 - **TiRT / TIRTEB**：单点/单像元的正向与反演算法研究、参数敏感性、算法验证；单点工作已经在这里开展，STREAM 不重复实现一套单点模型。
-- **HiStream**：三维场景的高保真正向模拟与样本生成；STREAM-NET 在其亮温结果上做前向残差修正。
+- **stream-engine**：三维场景的高保真正向模拟与样本生成；STREAM-NET 在其亮温结果上做前向残差修正。
 - **STREAM**：把 TiRT/TIRTEB 验证过的单点算法扩展到**整景影像**，负责栅格 I/O、逐像元并行、空间约束、邻域/大气/几何配准、批量与时序、QA/不确定性、产品与界面。
 - `python/stream-inv/examples/autograd-demo` 的单像元原型只用于梯度校验和数值对照，不作为 STREAM 的产品形态。
 
@@ -72,7 +72,7 @@
 - “森林高度 + 森林密度”不足以驱动冠层辐射传输；还需要冠形/冠幅、覆盖度、聚集指数、叶倾角分布，才能确定 gap 概率和光照/阴影比例。
 - 当前 STREAM 实际使用的是：LAI（栅格）、冠层高度、叶宽、叶投影（G）、热点；**均匀冠层 + 球面叶倾角**。
 - 代码里有 `treeStand`（株/m²）、`canopyHeight`、`crownShape` 和 `effective_lai.cpp` 的冠层/行结构 gap 计算，但**尚未接入配置和成像主流程**；目前不会因为填了森林密度就自动改变结果。
-- 要真正“考虑森林结构”，最小改动是把株密度/冠形/高度接入有效 LAI 与方向 gap；完整三维结构仍需 HiStream 或多层模型。
+- 要真正“考虑森林结构”，最小改动是把株密度/冠形/高度接入有效 LAI 与方向 gap；完整三维结构仍需 stream-engine 或多层模型。
 
 **地形**
 
@@ -154,7 +154,7 @@
 **STREAM 当前表示**
 
 - 均匀冠层（hom3）：LAI 来自栅格，冠层高度/叶宽/叶投影/热点来自地类参数；球面叶倾角，暂无聚集指数和垂直廓线；
-- HiStream 可解析三维结构，用于生成样本和校验 STREAM 的简化。
+- stream-engine 可解析三维结构，用于生成样本和校验 STREAM 的简化。
 
 **处理原则**
 
@@ -168,7 +168,7 @@
 
 - LAI、冠层高度、叶倾角、聚集指数、热点对 BRF/BT/LST/LSCT 的影响；
 - 结构误差导致的 LST/LSCT 偏差，是否超过产品精度目标；
-- 用 HiStream 三维样本检验均匀冠层近似的偏差边界。
+- 用 stream-engine 三维样本检验均匀冠层近似的偏差边界。
 
 ## 3.3 迭代反演与同化
 
@@ -195,7 +195,7 @@ STREAM 正向（RT/EB）→ 大气 → SRF/PSF → 亮温/反射率；STREAM-NET
 - 状态向量不要过大：LST/LSCT + 土壤温度/水分，结构只作为静态/慢变参数；
 - 观测误差与模型误差分开；结构误差进入模型误差协方差；
 - 云/雨剔除、时间插值、质量标记；
-- 用 OSSE（HiStream 样本）先验证可识别性和同化增益，再上真实卫星。
+- 用 OSSE（stream-engine 样本）先验证可识别性和同化增益，再上真实卫星。
 
 ## 4. 精度目标（建议，待验证）
 
@@ -248,7 +248,7 @@ STREAM 正向（RT/EB）→ 大气 → SRF/PSF → 亮温/反射率；STREAM-NET
 **LSCT MVP**
 1. 输入多角度 TIR（如 SLSTR 双视角）或多时相 + LAI/覆盖度先验；
 2. 输出四组分温度、组分比例、1σ、QA；
-3. 用 UAV 多角度或 HiStream 样本做 OSSE，给出分地类精度；
+3. 用 UAV 多角度或 stream-engine 样本做 OSSE，给出分地类精度；
 4. 明确说明单角度单波段不提供 LSCT 产品。
 
 ## 9. 需要确认
@@ -256,5 +256,5 @@ STREAM 正向（RT/EB）→ 大气 → SRF/PSF → 亮温/反射率；STREAM-NET
 1. 首个观测源：Landsat（单视角、2 波段）还是 Sentinel-3 SLSTR（双视角）或 UAV 多角度？
 2. 发射率来源：NBEM/ASTER/JPL/固定值，谁提供？
 3. 大气：外部大气校正产品，还是 STREAM 内接 MODTRAN LUT？
-4. LSCT 的验证数据：是否有 UAV 多角度/组分温度观测，或先用 HiStream 样本做 OSSE？
+4. LSCT 的验证数据：是否有 UAV 多角度/组分温度观测，或先用 stream-engine 样本做 OSSE？
 5. LST 定义：方向性温度还是归一化到天底？产品给谁用、和哪家产品对比？

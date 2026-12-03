@@ -951,7 +951,7 @@ float TurbidGridTop()
 // DDA skipping (HDDA): clip the traversal box to the occupied bounding box and step over
 // whole empty NanoVDB nodes. Both only drop cells whose extinction is exactly 0, so the
 // optical depth is unchanged up to float rounding of the DDA state. Opt-in with
-// HISTREAM_VOXEL_SKIP=on (VOXEL_FLAG_HDDA); the default is the original per-cell loops.
+// STREAM_ENGINE_VOXEL_SKIP=on (VOXEL_FLAG_HDDA); the default is the original per-cell loops.
 bool TurbidSkipEnabled()
 {
     return turbidGridBoxValid && VoxelFlag(VOXEL_FLAG_HDDA);

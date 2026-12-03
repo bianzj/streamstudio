@@ -9,7 +9,7 @@
 # 参数：-Configuration Debug|Release（默认 Release）、-VcpkgRoot、-DisableStreamVulkan（显式关闭像元 Vulkan 加速，缺省开启）。
 #       -EnableStreamVulkan 是旧参数，现在是空操作（加速默认开启），只为兼容旧脚本保留。
 # 输出：产物与构建清单位于 models/bin_x64/<Configuration>。
-# 注意：产品引擎只含核心，不带外部扩展；Release 要求 USD 支持（HISTREAM_REQUIRE_USD=ON）。
+# 注意：产品引擎只含核心，不带外部扩展；Release 要求 USD 支持（ENGINE_REQUIRE_USD=ON）。
 # 与其他文件：被 tools/build-all.ps1 调用；依赖 tools/write-build-manifest.mjs。
 # ==========================================================================
 
@@ -53,11 +53,11 @@ $RequireUsd = if ($Configuration -eq 'Release') { 'ON' } else { 'OFF' }
 $StreamVulkan = if ($DisableStreamVulkan) { 'OFF' } else { 'ON' }
 $ConfigureArguments = @('-S', $SourceDirectory, '-B', $BuildDirectory,
     "-DBASE_DIRECTORY:PATH=$BaseDirectory", "-DOUTPUT_PATH:PATH=$RuntimeDirectory",
-    '-DENGINE_BUILD_HISTREAM=ON',
-    '-DENGINE_BUILD_STREAM=ON', '-DHISTREAM_ENABLE_FACET=ON', "-DHISTREAM_REQUIRE_USD:BOOL=$RequireUsd",
+    '-DENGINE_BUILD_3D=ON',
+    '-DENGINE_BUILD_STREAM=ON', '-DENGINE_ENABLE_FACET=ON', "-DENGINE_REQUIRE_USD:BOOL=$RequireUsd",
     "-DSTREAM_ENABLE_VULKAN:BOOL=$StreamVulkan")
 # Clear any extension list cached by a separate experimental build.
-$ConfigureArguments += '-DHISTREAM_EXTENSION_DIRS='
+$ConfigureArguments += '-DSTREAM_ENGINE_EXTENSION_DIRS='
 if ($VcpkgRoot) {
     $ToolchainFile = Join-Path $VcpkgRoot 'scripts\buildsystems\vcpkg.cmake'
     if (-not (Test-Path -LiteralPath $ToolchainFile)) { throw "vcpkg toolchain was not found: $ToolchainFile" }

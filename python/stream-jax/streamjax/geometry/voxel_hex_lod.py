@@ -1,4 +1,4 @@
-"""HiStream model-5 HEX hierarchy transmission for prepared, fixed-topology cells."""
+"""stream-engine model-5 HEX hierarchy transmission for prepared, fixed-topology cells."""
 
 from operator import index
 from typing import NamedTuple

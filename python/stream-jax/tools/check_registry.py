@@ -19,6 +19,9 @@ PHASES = {"P0", "P1", "P2", "P3", "P4", "P5", "-"}
 JAX = {"done", "part", "none"}
 LEVELS = {f"V{i}" for i in range(1, 7)}
 ID_RE = re.compile(r"^[a-z]+(\.[a-z_]+){1,2}$")
+SOURCE_RE = re.compile(r"([DT]):([\w./-]+)(?:[#:].*)?$")
+JAX_ROOT = Path(__file__).resolve().parents[1]
+SOURCE_ROOTS = {"D": JAX_ROOT, "T": JAX_ROOT.parents[1]}
 
 # Legacy numbering of histream-physics-modules.md and histream-stream-inventory.md.
 LEGACY = set()
@@ -51,7 +54,7 @@ def parse(path):
 
 def main():
     """Check registry consistency, report progress and return a CLI exit status."""
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "registry" / "modules.md"
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else JAX_ROOT / "registry" / "modules.md"
     errors, records = [], []
     for number, cells in parse(path):
         if len(cells) != len(COLUMNS):
@@ -86,6 +89,12 @@ def main():
             errors.append(f"{where}: done without any verification level")
         if r["route"] in {"K", "D", "X"} and r["phase"] not in {"-", "P4", "P5"}:
             errors.append(f"{where}: route {r['route']} scheduled in {r['phase']}")
+        for token in (source.strip() for source in r["source"].split(";")):
+            match = SOURCE_RE.fullmatch(token)
+            if match is None:
+                errors.append(f"{where}: invalid source reference {token!r}")
+            elif not (SOURCE_ROOTS[match[1]] / match[2]).exists():
+                errors.append(f"{where}: source path does not exist: {token}")
         if r["legacy"] != "-":
             for token in (t.strip() for t in r["legacy"].split(",")):
                 if token not in LEGACY:

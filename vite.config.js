@@ -25,9 +25,9 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 5173,
-    // 开发代理：前端请求的 /api 转发给本地服务（端口与 server.mjs 默认 4173 一致），避免跨域。
+    // 开发代理与 server.mjs 使用同一端口配置。
     proxy: {
-      '/api': 'http://127.0.0.1:4173'
+      '/api': `http://127.0.0.1:${Number(process.env.STREAM_STUDIO_PORT || process.env.HISTREAM_STUDIO_PORT || 4173)}`
     }
   },
   build: {

@@ -3,7 +3,7 @@
   "version": "2.1.0",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
-  "description": "Stream Studio desktop and web front end for the unified STREAM and HiStream simulation engine",
+  "description": "Stream Studio desktop and web front end for the stream-engine simulation and retrieval solvers",
   "type": "module",
   "main": "desktop/main.mjs",
   "scripts": {

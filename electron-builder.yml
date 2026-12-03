@@ -1,5 +1,4 @@
-# Stream Studio uses a new application identity. Uninstall HiStream Studio
-# before installing; user data is migrated on first launch.
+# Stream Studio migrates supported user data on first launch.
 appId: cn.stream.studio
 productName: Stream Studio
 asar: true
@@ -24,6 +23,7 @@ files:
   # 服务端运行期 import 的模块（能量平衡阈值与引擎退出码），必须随包进 asar。
   - src/renderer/src/energy-convergence.js
   - src/renderer/src/engine-protocol.generated.js
+  - src/renderer/src/stream/raster-grid.js
   - package.json
 extraResources:
   - from: gui
@@ -42,6 +42,7 @@ extraResources:
       - "!**/*.exp"
       - "!**/*.ilk"
       - "!{histream,histream-usd,stream,stream_old_audit}.exe"
+      - "!defined{,/**/*}"
       - "!.analysis{,/**/*}"
       - "!log_nvprosample.txt"
       - "!shader/cases/**/*.spv"
@@ -54,6 +55,13 @@ extraResources:
       - "!shader/*副本*"
       # Engine fixture executables (histream_*_tests.exe) are developer tests, not product tools.
       - "!histream_*_tests.exe"
+  - from: models/bin_x64/Release/defined
+    to: engine/defined
+    filter:
+      - "meteo.txt"
+      - "optipar.txt"
+      - "Esun_.dat"
+      - "Esky_.dat"
   - from: docs
     to: docs
     filter:

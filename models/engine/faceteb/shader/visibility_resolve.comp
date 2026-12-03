@@ -18,7 +18,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
 
-#define MAX_FRAGMENTS 256u  // must cover HISTREAM_FACET_RASTER_LAYERS (64/128/256); same as facetrt
+#define MAX_FRAGMENTS 256u  // must cover STREAM_ENGINE_FACET_RASTER_LAYERS (64/128/256); same as facetrt
 // 哈希表空槽标记（64 位全 1；有效键不会取该值）。
 #define EMPTY_KEY 0xfffffffffffffffful
 

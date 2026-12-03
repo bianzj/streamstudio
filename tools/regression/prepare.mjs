@@ -61,7 +61,7 @@ for (const name of names) {
     mkdirSync(dirname(join(projectCopy, file)), { recursive: true })
     writeFileSync(join(projectCopy, file), text, 'utf8')
   }
-  // 步骤 2：去 BOM 后读工程；统一工程格式先转成 HiStream 工程再规范化，旧格式直接规范化。
+  // 步骤 2：去 BOM 后读工程；统一工程格式先转成 stream-engine 工程再规范化，旧格式直接规范化。
   const source = join(projectCopy, 'project.json')
   const doc = JSON.parse(readFileSync(source, 'utf8').replace(/^\uFEFF/, ''))
   const project = unified.isUnifiedProject(doc)

@@ -43,8 +43,9 @@ const report={startedAt:new Date().toISOString(),scope:'Four shipped 4x4 image c
 // 逐案例验收：任何异常都记入 result.issues，不影响后续案例。
 for(const name of names){
  const folder=path.join(caseRoot,name),projectFile=path.join(folder,'project.json');
- const result={name,passed:false,issues:[],projectSha256:sha(projectFile)};
+ const result={name,passed:false,issues:[]};
  try{
+  result.projectSha256=sha(projectFile);
   const original=read(projectFile),p=store.readProjectFile(projectFile),r=p.scene.region;
   if(!r?.enabled||(r.endRow-r.startRow)!==4||(r.endColumn-r.startColumn)!==4)throw Error('The shipped project must explicitly select a 4x4 region.');
   // 步骤 2 的实现是下面的 scan 函数：键名为 file/path/pack/fileName 的字符串视为文件引用，

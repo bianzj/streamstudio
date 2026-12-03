@@ -46,8 +46,13 @@ function invalidLibertyParameter(params = {}) {
 // 模块：工程格式常量与模式列表。
 // PROJECT_SCHEMA_VERSION 为当前工程 schema 版本；PROJECT_MODES 为工程支持的计算模式（带 e 前缀的内部名）。
 export const PROJECT_SCHEMA_VERSION = 6
-export const PROJECT_FORMAT = 'histream-project'
-export const isProjectFormat = (format) => format === PROJECT_FORMAT
+// 三维场景工程的格式名，与引擎输入文件 seproject.json 同名；两者按结构区分（场景有 configuration，引擎输入有 modes）。
+// 旧名 stream-engine-scene、histream-project 照常读取，保存时改写为新名。
+export const PROJECT_FORMAT = 'stream-engine-project'
+const LEGACY_PROJECT_FORMATS = new Set(['stream-engine-scene', 'histream-project'])
+export const isProjectFormat = (format) => format === PROJECT_FORMAT || LEGACY_PROJECT_FORMATS.has(format)
+export const BUILTIN_METEO_PATH = 'defined/meteo.txt'
+export const normalizeMeteoPath = (path) => path === 'HiStream 内置气象数据' ? BUILTIN_METEO_PATH : path
 
 export const PROJECT_MODES = ['eVoxelEB', 'eFacetEB', 'eFacetRT', 'eVoxelRT', 'eRaytracing']
 export const DEFAULT_SCENE_MODEL = 'models/default_building.obj'
@@ -1057,7 +1062,7 @@ export function createDefaultProject(options = {}) {
       // 气象节：path 为气象文件，start/end 为使用的时间节点范围，dTime 为时间步长（s），
       //   latitude/longitude 为站点经纬度（°），year/timezone 供太阳几何使用（气象文件按当地时间存日序）。
       meteo: {
-        path: 'defined/meteo.txt', start: 1, end: 48,
+        path: BUILTIN_METEO_PATH, start: 1, end: 48,
         z: 15, Tsold: 300, SatWater: 0.45, dTime: 1800, Ca: 380,
         latitude: 40, longitude: 116,
         // Meteo files store day-of-year in local time; solar geometry needs both.
@@ -1463,6 +1468,7 @@ export function normalizeProject(value = {}) {
       meteo: {
         ...defaults.configuration.meteo,
         ...sourceMeteo,
+        path: normalizeMeteoPath(sourceMeteo.path) ?? defaults.configuration.meteo.path,
         start: meteoStart,
         end: meteoEnd,
         z: Math.max(0, number(sourceMeteo.z, defaults.configuration.meteo.z)),
@@ -1824,7 +1830,7 @@ function materialXml(item) {
   return `<property><soilSet name="${name}"><method>${number(params.method, 1)}</method><rss>${number(params.rss, 2000)}</rss><cs>${number(params.cs, 1180)}</cs><rhos>${number(params.rhos, 1800)}</rhos><lambdas>${number(params.lambdas, 1.55)}</lambdas><Tsoil>${number(params.Tsoil, 25)}</Tsoil><SMC>${number(params.SMC, 25)}</SMC><Satwater>${number(params.Satwater, 0.45)}</Satwater>${inertia}${wall}${ship}${vehicle}</soilSet></property>`
 }
 
-// 作用：把工程转换为 HiStream 引擎读取的场景 XML 文本（<HiStreamProject>）。
+// 作用：把工程转换为 stream-engine 的三维场景 XML 文本。
 // 输入：value 工程对象；paths 可选 { outputDir, definedDir, resolveProjectPath, atmosphereLutPath }，
 //   用于改写输出目录、defined 目录、相对路径和大气查找表路径。
 // 步骤：1) 规范化并取过程输出开关；2) 解析路径；3) 生成 objects/spectra/canopies/thermals/materials；
@@ -1885,7 +1891,7 @@ export function projectToXml(value, paths = {}) {
   // 步骤 6：拼接 XML。Control 为运行控制（含各 is* 输出开关），Geometry 含光照与传感器，
   //   Atmosphere 为大气，Scene 为场景尺寸、背景与对象，之后为 Attribute（光谱/冠层/热/物化）。
   return `<?xml version="1.0" encoding="UTF-8"?>
-<HiStreamProject schemaVersion="${PROJECT_SCHEMA_VERSION}" mode="${xmlEscape(project.mode)}">
+<StreamEngineScene schemaVersion="${PROJECT_SCHEMA_VERSION}" mode="${xmlEscape(project.mode)}">
   <Control>
     <outDir>${xmlEscape(outputDir)}</outDir>
     <rayTracingDepth>${number(c.control.depth, 4)}</rayTracingDepth>
@@ -1992,6 +1998,6 @@ ${objects}
     <Latitude>${number(c.meteo.latitude, 40)}</Latitude><Longitude>${number(c.meteo.longitude, 116)}</Longitude>
     <Year>${Math.round(number(c.meteo.year, 2019))}</Year><TimeZone>${number(c.meteo.timezone, 8)}</TimeZone>
   </Meteorology>
-</HiStreamProject>
+</StreamEngineScene>
 `
 }

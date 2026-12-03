@@ -16,7 +16,7 @@
 # 与其他文件的关系：ROOT、dump、sha 来自 pv_case005.py；被 compact_promotion005.py、finalize_case005.py、
 #       pv_layout005.py 引入 readtif；结束时回调 pv_layout005.main。
 # 约定：温度单位 °C（状态为 K，减 273.15）；面元编号：前 648 个为草叶（18 x 18 x 2 个三角形），
-#       648–695 为光伏板（48 个三角形，96 m2）；HiStream 坐标 +X 北、+Y 上、+Z 东，场景原点在中心，
+#       648–695 为光伏板（48 个三角形，96 m2）；stream-engine 坐标 +X 北、+Y 上、+Z 东，场景原点在中心，
 #       故设计坐标 = 坐标 + 9 m；10.5 μm 辐亮度用 Planck 公式（c1=1.19104e8, c2=14387.7，波长单位 μm）。
 # ==========================================================================
 
@@ -59,7 +59,7 @@ def main():
     for s in ['grass','pv_grass']:
         # 步骤 1：逐场景读取 faceteb.json（几何）与 faceteb_run.json（节点索引），要求 49 节点全部收敛；
         # 草叶 648 个三角面元总面积须为 324 m2；光伏场景的板面元（648–695）总面积 96 m2，
-        # 且法线为 (-0.5, √3/2, 0)（HiStream 坐标，即朝上偏南 30°）。
+        # 且法线为 (-0.5, √3/2, 0)（stream-engine 坐标，即朝上偏南 30°）。
         base=ROOT/f'runs/{s}/output'; g=read_document(base/'faceteb.json',only={'vertexPositions'}); idx=json.loads((base/'faceteb_run.json').read_text())
         assert idx['status']=='completed' and len(idx['completed'])==49 and all(n['converged'] for n in idx['completed'])
         v=np.array(g['vertexPositions']).reshape(-1,3,3);a=np.linalg.norm(np.cross(v[:,1]-v[:,0],v[:,2]-v[:,0]),axis=1)/2

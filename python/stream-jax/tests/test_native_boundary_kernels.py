@@ -18,11 +18,6 @@ from streamjax.storage.sunlit_transfer import apply, sunlit_transfer
 
 
 ENGINE = Path(__file__).resolve().parents[3] / "models" / "engine"
-NATIVE_SLICES = {
-    "voxeleb/command.cpp": "b9f271bc62f9a83df113d3e22450eb2b22cd99c36d64f010a672c8ac2364cd9b",
-    "shared/shader/histream/functions.glsl": "2d8f8f967b54aaa9fa9dfb9771677de5709742ffc505dd2743a2c314ab83a7ba",
-    "shared/shader/histream/global.glsl": "d94d8340df2abfedeea85376a03ffe82e0986f8c2c3023b7783f49bf29fa6bdd",
-}
 NATIVE_MAIN = r"""
 int main(int argc, char** argv)
 {
@@ -83,15 +78,17 @@ def double_precision():
 
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
-    sources = {}
-    for name, expected in NATIVE_SLICES.items():
-        source = (ENGINE / name).read_bytes()
-        assert sha256(source).hexdigest() == expected, f"Review the extracted native code: {name}"
-        sources[name] = source.decode("utf-8")
-    host = re.search(r"^double nodeAirDensity\(const Meteo& meteo\)\s*\{[^}]*\}", sources["voxeleb/command.cpp"], re.M)
-    shader = re.search(r"^vec2 sunlitStateTransfer\([^\n]*\)\s*\{.*?^\}",
-                       sources["shared/shader/histream/functions.glsl"], re.S | re.M)
-    assert host and shader
+    def pinned_fragment(name, pattern, expected):
+        match = re.search(pattern, (ENGINE / name).read_text(encoding="utf-8"), re.M)
+        assert match and sha256(match[0].encode("utf-8")).hexdigest() == expected, f"Review the extracted native code: {name}"
+        return match[0]
+
+    host = pinned_fragment("voxeleb/command.cpp", r"^double nodeAirDensity\(const Meteo& meteo\)\s*\{[^}]*\}",
+                           "9dd6fd588e311b24924b748552869ee598b7b757ca63549226af0c32654bc464")
+    shader = pinned_fragment("shared/shader/histream/functions.glsl", r"(?s)^vec2 sunlitStateTransfer\([^\n]*\)\s*\{.*?^\}",
+                             "3446e272caf9c5f99fb2ad8b40f4fd7284ac0dc422de51530ef8083990116ce8")
+    pinned_fragment("shared/shader/histream/global.glsl", r"^#define RHOA .*$",
+                    "ebc485a6cfb8e87713df04b636b55feb3674eff29a326e6daa333e9eb95d08c6")
     work = tmp_path_factory.mktemp("native-boundary-kernels")
     source = work / "probe.cpp"
     binary = work / "probe"
@@ -99,7 +96,7 @@ def native(tmp_path_factory):
         '#include "soil_tir_emissivity.h"\n#include <cmath>\n#include <iomanip>\n#include <iostream>\n'
         '#include <string>\nusing std::abs; using std::clamp;\n'
         'struct Meteo { float Ta, p, ea; }; struct vec2 { float x, y; };\n'
-        + host.group() + "\n" + re.sub(r"(\d+\.\d+)", r"\1f", shader.group()) + NATIVE_MAIN,
+        + host + "\n" + re.sub(r"(\d+\.\d+)", r"\1f", shader) + NATIVE_MAIN,
         encoding="utf-8",
     )
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-I", str(ENGINE / "shared/physics"),

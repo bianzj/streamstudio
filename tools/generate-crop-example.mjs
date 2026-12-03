@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { createDefaultProject, stringifyProject } from '../src/renderer/src/project-schema.js'
 
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
-const exampleRoot = join(projectRoot, 'assets', 'examples', 'crop_gpp_npp')
+const exampleRoot = join(projectRoot, 'tests', '001-maize', 'crop_gpp_npp')
 const positionsRoot = join(exampleRoot, 'positions')
 const meteorologyRoot = join(exampleRoot, 'meteorology')
 

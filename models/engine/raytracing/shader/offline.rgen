@@ -78,7 +78,7 @@ layout(constant_id = 9) const int RT_MAX_WAVE = 800;
 float Radiance[RT_MAX_WAVE];
 float RadianceSum[RT_MAX_WAVE];
 float Throughput[RT_MAX_WAVE];
-// 自适应采样（特化常量 10 = RT_ADAPTIVE，主机端按 control.adaptiveSampling / HISTREAM_RT_ADAPTIVE 设置；
+// 自适应采样（特化常量 10 = RT_ADAPTIVE，主机端按 control.adaptiveSampling / STREAM_ENGINE_RT_ADAPTIVE 设置；
 // 为 0 时下面的 AdaptivePass 与 main 里的调用被折叠掉，常规路径的生成代码不变）。
 layout(constant_id = 10) const int RT_ADAPTIVE = 0;
 float RadianceSumSq[RT_MAX_WAVE];

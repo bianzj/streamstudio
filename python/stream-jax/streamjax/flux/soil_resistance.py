@@ -12,7 +12,7 @@ def soil_resistance(moisture, saturated_moisture=None, *, method=None, fixed_res
                     reference_moisture=None, variant="st", settings=None):
     """Return soil resistance in s m⁻¹ from the engine's moisture rule.
 
-    STREAM uses ``constant`` or ``sellers``. HiStream uses the material
+    STREAM uses ``constant`` or ``sellers``. stream-engine uses the material
     resistance and can rescale it by the reference-to-local moisture ratio.
     FacetEB defaults to the unscaled material resistance.
     """
@@ -21,7 +21,7 @@ def soil_resistance(moisture, saturated_moisture=None, *, method=None, fixed_res
     s = resolve(variant, settings, ("hs", "fe", "ve", "st"), "soil_resistance")
     if variant != "st":
         if fixed_resistance is None or (variant != "fe" and reference_moisture is None):
-            raise TypeError("HiStream soil resistance needs the reference material inputs")
+            raise TypeError("stream-engine soil resistance needs the reference material inputs")
         reference = moisture if reference_moisture is None else reference_moisture
         scale = (variant != "fe") if method is None else method == "voxel"
         return histream_soil_surface(moisture, reference, fixed_resistance, scale=scale, settings=s).resistance

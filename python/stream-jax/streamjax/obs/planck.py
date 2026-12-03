@@ -9,7 +9,7 @@ from streamjax.core.settings import default_settings, resolve
 def planck(temperature, wavelength_nm, *, variant="st", settings=None):
     """Return blackbody spectral radiance [W m⁻² sr⁻¹ µm⁻¹] at temperature [K].
 
-    HiStream applies the wavelength and temperature floors of its host operator.
+    stream-engine applies the wavelength and temperature floors of its host operator.
     """
     if variant == "hs" and settings is None:
         settings = default_settings("fe")
@@ -38,7 +38,7 @@ def _planck_st(temperature, wavelength_nm, s):
 def inverse_planck(radiance, wavelength_nm, *, variant="st", settings=None):
     """Return brightness temperature [K].
 
-    STREAM marks nonpositive and NaN radiance with NaN. The HiStream host
+    STREAM marks nonpositive and NaN radiance with NaN. The stream-engine host
     operator uses zero for nonpositive or nonfinite radiance.
     """
     if variant == "hs" and settings is None:

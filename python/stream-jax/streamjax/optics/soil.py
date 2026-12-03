@@ -52,7 +52,7 @@ def _dry_spectrum(params, tab, pi_engine):
 
 
 def _bsm_hs(params, tab, pi_engine, dry_threshold, smc_peak):
-    """Mix dry and wetted soil reflectance on the native HiStream spectral grid."""
+    """Mix dry and wetted soil reflectance on the native stream-engine spectral grid."""
     rdry = _dry_spectrum(params, tab, pi_engine)
     smc = jnp.clip(params[3], 0.0, 1.0)
     mu = (smc - dry_threshold) / smc_peak
@@ -95,7 +95,7 @@ def tir(smc, refl_tir=None, tau_tir=None, refl_tir_wet=None, *, variant="fe", se
         dry_emissivity=None, wet_emissivity=None):
     """Moisture-adjusted soil TIR optics.
 
-    HiStream returns reflectance. The engine derives emissivity as
+    stream-engine returns reflectance. The engine derives emissivity as
     ``1 - reflectance - transmittance``, so this is the link from
     the BSM water content to every temperature / thermal-radiance observation. ``smc`` follows the same
     convention as the engine (>1 means percent). ``refl_tir=None`` is ``param.soil.tir_reflectance_default`` (0.05);
@@ -109,7 +109,7 @@ def tir(smc, refl_tir=None, tau_tir=None, refl_tir_wet=None, *, variant="fe", se
             raise ValueError("STREAM tir expects dry_emissivity and wet_emissivity")
         return _tir_st(smc, dry_emissivity, wet_emissivity, s)
     if dry_emissivity is not None or wet_emissivity is not None:
-        raise ValueError("HiStream tir expects refl_tir, tau_tir and refl_tir_wet")
+        raise ValueError("stream-engine tir expects refl_tir, tau_tir and refl_tir_wet")
     tau_tir = 0.0 if tau_tir is None else tau_tir
     refl_tir_wet = -1.0 if refl_tir_wet is None else refl_tir_wet
     return _tir_hs(smc, refl_tir, tau_tir, refl_tir_wet, variant, s)
@@ -122,7 +122,7 @@ def _soil_wet_weight(smc, dry_threshold, moisture_scale):
 
 
 def _tir_hs(smc, refl_tir, tau_tir, refl_tir_wet, variant, s):
-    """Blend the bounded dry and wet TIR reflectances for HiStream."""
+    """Blend the bounded dry and wet TIR reflectances for stream-engine."""
     dry_default = s["param.soil.tir_reflectance_default"]
     refl_tir = dry_default if refl_tir is None else refl_tir
     smc_dry, gain = s["param.soil_tir.dry_threshold"], s["param.soil_tir.emissivity_gain"]

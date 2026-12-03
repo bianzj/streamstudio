@@ -69,7 +69,7 @@ struct RayQueryOverflow : std::runtime_error
 // Visibility backend. Raster = A-buffer rasterization (default, reference);
 // RayQuery = VK_KHR_ray_query over a BLAS/TLAS of the facets; Auto = ray query when the device
 // supports it, raster otherwise (default). Config default from control.facetVisibility; overridden by
-// HISTREAM_FACET_VISIBILITY=raster|rayquery|auto.
+// STREAM_ENGINE_FACET_VISIBILITY=raster|rayquery|auto.
 enum class VisibilityBackend
 {
     Raster,
@@ -146,11 +146,11 @@ struct GraphDiagnostics
     float groundEscapeGroundFraction{}; // same for the upward ground sides
     float skyFraction{};                // sum(sky) / sum(denominator), object sides
     // Backend that produced the graph ("raster" or "ray-query"), acceleration-structure build
-    // time and, with HISTREAM_FACET_VALIDATE_VISIBILITY=1, the largest differences between the
+    // time and, with STREAM_ENGINE_FACET_VALIDATE_VISIBILITY=1, the largest differences between the
     // two backends (counts relative to the per-side denominator).
     std::string visibilityBackend{"raster"};
     // Graph construction: "gpu" (graph_build.comp) or "cpu", its wall time (hash table -> CSR, ms)
-    // and, with HISTREAM_FACET_VALIDATE_GRAPH=1, whether the GPU CSR equals the CPU CSR bit for bit.
+    // and, with STREAM_ENGINE_FACET_VALIDATE_GRAPH=1, whether the GPU CSR equals the CPU CSR bit for bit.
     std::string graphBuild{"cpu"};
     // Stage times of the visibility graph (ms): backend passes (raster/ray query dispatches), per-side
     // count readback, hash table -> CSR (graphBuildMs), and the rest (lower boundary, count upload,
@@ -158,9 +158,9 @@ struct GraphDiagnostics
     float visibilityPassesMs{};
     float countReadbackMs{};
     float graphFinalizeMs{};
-    // Receiving sides (ground back sides excluded) without any visibility sample: sub-pixel facets,
-    // treated as fully open to the sky by the solvers. Falls with a finer raster.
+    // Receiving sides without a primary visibility sample and count recovered by surface rays.
     uint32_t zeroSampleSides{};
+    uint32_t resampledSides{};
     uint32_t receivingSides{};
     float graphBuildMs{};
     bool graphValidated{};
@@ -177,6 +177,18 @@ struct GraphDiagnostics
 // Marks a side that is not a receiving surface (the soil-facing back side of a
 // ground facet) in the ground-count array: no sky, no ground, no exchange.
 constexpr uint32_t kInactiveSide = 0xffffffffU;
+
+struct CsrEdge
+{
+    uint32_t neighbor{};
+    uint32_t count{};
+};
+
+// Trace cosine-weighted visibility only for active sides without raster samples.
+uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Config& config,
+                                   std::vector<uint32_t>& denominators, std::vector<uint32_t>& skyCounts,
+                                   std::vector<uint32_t>& groundCounts, std::vector<uint32_t>& rowOffsets,
+                                   std::vector<CsrEdge>& edges);
 
 // Lower boundary of the visibility graph. Downward lines that leave the scene
 // without a hit see the "equivalent ground": the area-weighted mean radiosity of
@@ -275,7 +287,7 @@ std::vector<DeviceCandidate> rankDevices(VkInstance instance);
 // 2. A compute pass depth-sorts each pixel and records adjacent oriented sides.
 // 3. The visibility graph is compacted once to CSR.
 // 4. Two-sided reflection/transmission is solved by GPU Jacobi iterations.
-// Optional ray-query backend (HISTREAM_FACET_VISIBILITY=rayquery|auto): steps 1-2 are replaced by
+// Optional ray-query backend (STREAM_ENGINE_FACET_VISIBILITY=rayquery|auto): steps 1-2 are replaced by
 // one compute dispatch per direction that enumerates all hits with VK_KHR_ray_query over a
 // BLAS/TLAS of the facets (periodic replicas are TLAS instances). It writes the same hash/count
 // buffers, so steps 3-4 are unchanged. The raster path remains the default and the fallback.
@@ -377,12 +389,6 @@ class FacetrtVulkan
         VkBuffer buffer{VK_NULL_HANDLE};
         VkDeviceMemory memory{VK_NULL_HANDLE};
         VkDeviceSize size{};
-    };
-
-    struct CsrEdge
-    {
-        uint32_t neighbor{};
-        uint32_t count{};
     };
 
     // 可见性阶段 push constant：viewProjection 为列主序的 4×4 视图投影矩阵；
@@ -540,7 +546,7 @@ class FacetrtVulkan
 
     // Visibility backend state. m_wantRaster / m_wantRayQuery say which resources exist;
     // m_primaryRayQuery selects the backend that produces the graph (the other one is built
-    // only for HISTREAM_FACET_VALIDATE_VISIBILITY=1).
+    // only for STREAM_ENGINE_FACET_VALIDATE_VISIBILITY=1).
     VisibilityBackend m_requestedBackend{VisibilityBackend::Raster};
     bool m_validateVisibility{false};
     bool m_rayQuerySupported{false};
@@ -564,7 +570,7 @@ class FacetrtVulkan
 
     mutable std::vector<uint32_t> m_rowOffsetsCpu;
     mutable std::vector<CsrEdge> m_edgesCpu;
-    // GPU graph build (HISTREAM_FACET_GRAPH_BUILD=gpu|cpu, HISTREAM_FACET_VALIDATE_GRAPH=1).
+    // GPU graph build (STREAM_ENGINE_FACET_GRAPH_BUILD=gpu|cpu, STREAM_ENGINE_FACET_VALIDATE_GRAPH=1).
     bool m_graphBuildGpu{true};
     bool m_validateGraph{false};
     bool m_csrOnDevice{false};          // m_rowOffsets / m_edges were built on the device

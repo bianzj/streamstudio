@@ -105,7 +105,7 @@ int dispatch(std::vector<std::string>& args)
     std::vector<char*> argv;
     argv.reserve(args.size() + 1);
 #ifdef _WIN32
-    // HiStream's existing GDAL and filesystem interfaces use the local code page. argv[0] (the executable) stays lossy
+    // stream-engine's existing GDAL and filesystem interfaces use the local code page. argv[0] (the executable) stays lossy
     // as before; every other argument must survive the conversion or the run stops with an explicit message.
     for (std::size_t index = 0; index < args.size(); ++index) args[index] = localCodePage(args[index], index != 0);
 #endif

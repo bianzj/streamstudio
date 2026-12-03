@@ -32,7 +32,7 @@ constexpr double kVonKarman = 0.4;
 constexpr double kGravity = 9.80665;
 constexpr double kDryAirGasConstant = 287.05;
 constexpr double kKelvin = 273.15;
-// 2026-11-28 HiStream / STREAM 统一（与 models/histream/src/base/physical_constants.h 保持一致）：
+// 2026-11-28 stream-engine / STREAM 统一（与 models/histream/src/base/physical_constants.h 保持一致）：
 // 水汽压 → 比湿的分子量比 ε，以及 PAR 光量子换算 N_A·h·c（CODATA 2018 精确值，J nm µmol-1）。
 constexpr double kVaporMassRatio = kMolarMassWater / kMolarMassAir;
 constexpr double kPhotonDivisor = 119.626565638697;

@@ -37,9 +37,9 @@ void main() {
     // 特殊分支：地面背面只保留直射辐照度，不参与散射交换。
     // Soil-facing back side of a ground facet: not a receiving surface.
     if(groundCounts[s]==INACTIVE_SIDE) { H[s]=max(0.0,optics[s].directIrradiance); return; }
-    // 缺省：分母为 0（没有任何射线）时，整个半空间视为天空，取 skyRadiosity。
+    // 主机已补采样，分母仍为 0 的退化侧没有漫射项。
     // 否则 v = (天空射线数×天空辐射度 + 地面射线数×地面均值 + Σ边权×邻面辐射度) / 分母。
-    double v=double(pc.skyRadiosity);
+    double v=0.0;
     if(denom[s]!=0u) {
         v=double(sky[s])*double(pc.skyRadiosity);
         if(groundCounts[s]!=0u) v+=double(groundCounts[s])*double(groundMean[0]);

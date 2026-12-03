@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：projectjson.cpp
-// 功能：HiStream 引擎读取 project.json（GUI/服务端写出的工程文件）的统一入口，
+// 功能：stream-engine 引擎读取 project.json（GUI/服务端写出的工程文件）的统一入口，
 //       负责加载校验、按段取子对象、路径解析，以及带缺省值的宽松字段读取。
 // 主要模块：
 //   1. 匿名命名空间：空对象/空数组哨兵、objectMember/arrayMember、executableDirectory
@@ -88,14 +88,14 @@ ProjectJson ProjectJson::load(const std::string& path, std::string_view mode) {
         if (mode.empty()) throw std::invalid_argument("A scene mode is required for seproject.json");
         const auto settings = stream_engine::readSeProjectMode(result.m_inputPath, mode);
         result.m_root = Json::parse(settings.Format(CPLJSONObject::PrettyFormat::Plain));
-        if (!result.m_root.contains("format")) result.m_root["format"] = "histream-project";
+        if (!result.m_root.contains("format")) result.m_root["format"] = "stream-engine-project";
         if (!result.m_root.contains("schemaVersion")) result.m_root["schemaVersion"] = 1;
     } else {
         std::string fileName = result.m_inputPath.filename().string();
         std::transform(fileName.begin(), fileName.end(), fileName.begin(),
                        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
         if (fileName != "project.json")
-            throw std::invalid_argument("HiStream accepts seproject.json or project.json");
+            throw std::invalid_argument("stream-engine accepts seproject.json or project.json");
         std::ifstream input(result.m_inputPath, std::ios::binary);
         if (!input) throw std::runtime_error("Cannot open project.json: " + result.m_inputPath.string());
         try { input >> result.m_root; }
@@ -105,8 +105,10 @@ ProjectJson ProjectJson::load(const std::string& path, std::string_view mode) {
         if (!result.m_root.is_object()) throw std::runtime_error("project.json root must be an object");
     }
     // 步骤 3：校验格式标识与 schemaVersion；缺省值兼容没有这些字段的旧工程。
-    const std::string format = string(result.m_root, "format", "histream-project");
-    if (format != "histream-project")
+    // 场景段格式名统一为 stream-engine-project（与 seproject.json 同名，二者按文件名与结构区分）；
+    // 旧名 stream-engine-scene、histream-project 照常读取。
+    const std::string format = string(result.m_root, "format", "stream-engine-project");
+    if (format != "stream-engine-project" && format != "stream-engine-scene" && format != "histream-project")
         throw std::runtime_error("Unsupported project format: " + format);
     const int version = integer(result.m_root, "schemaVersion", 1);
     if (version < 1 || version > kLatestProjectSchemaVersion)
@@ -180,7 +182,7 @@ std::filesystem::path ProjectJson::runtimeDefinedDirectory() const {
 }
 
 // 作用：气象文件路径。path 为空、defined/meteo.txt 或 GUI 的占位文本
-//       "HiStream 内置气象数据" 时使用内置 defined/meteo.txt，否则按工程路径解析。
+//       "stream-engine 内置气象数据" 时使用内置 defined/meteo.txt，否则按工程路径解析。
 std::filesystem::path ProjectJson::meteorologyPath() const {
     const std::string value = string(meteorology(), "path", "defined/meteo.txt");
     if (value.empty() || value == "defined/meteo.txt" || value == "HiStream 内置气象数据")
@@ -440,7 +442,7 @@ std::vector<float> ProjectJson::sensorBands() const {
     std::sort(unique.begin(), unique.end());
     if (unique.size() > kMaxSensorBands) {
         // Same truncation as JS slice(0, 800); report it instead of dropping silently.
-        std::cerr << "HiStream: sensor band list truncated from " << unique.size()
+        std::cerr << "stream-engine: sensor band list truncated from " << unique.size()
                   << " to " << kMaxSensorBands << " bands\n";
         unique.resize(kMaxSensorBands);
     }

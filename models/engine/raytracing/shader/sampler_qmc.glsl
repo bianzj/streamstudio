@@ -2,7 +2,7 @@
 // 文件：RayTracing/sampler_qmc.glsl
 // 功能：RayTracing 模式的可选低差异采样器：Owen 置乱 Sobol（Burley 2020，
 //   "Practical Hash-based Owen Scrambling"，JCGT 9(4)），以二维点对为单位提供随机数。
-// 开关：特化常量 RT_SAMPLER_SOBOL（主机端环境变量 HISTREAM_RT_SAMPLER=sobol 或工程 control.sampler="sobol"）；
+// 开关：特化常量 RT_SAMPLER_SOBOL（主机端环境变量 STREAM_ENGINE_RT_SAMPLER=sobol 或工程 control.sampler="sobol"）；
 //   为 0 时 offline.rgen 完全走原来的 PCG 路径，结果逐位不变。
 // 维度分配（pairId，每个点对 = 一个独立置乱的 (0,2)-序列二维点）：
 //   0                像素内抖动（相机射线）
@@ -23,7 +23,7 @@
 #define QMC_VERTEX_DEPTH 2
 #endif
 
-// 采样器选择：特化常量 8（主机端 pipeline.cpp 按 HISTREAM_RT_SAMPLER / control.sampler 设置）。
+// 采样器选择：特化常量 8（主机端 pipeline.cpp 按 STREAM_ENGINE_RT_SAMPLER / control.sampler 设置）。
 // 取 0 时驱动在建管线阶段把所有 Sobol 分支折叠掉，生成的代码与旧版 PCG 路径相同（结果逐位不变）。
 layout(constant_id = 8) const int RT_SAMPLER_SOBOL = 0;
 const bool RT_QMC_ENABLED = RT_SAMPLER_SOBOL != 0;

@@ -1,3 +1,4 @@
+#include "../shared/io/engine_environment.h"
 #include "cpu_voxelrt.h"
 
 #include "../shared/physics/atmosphere_lut.h"
@@ -104,7 +105,7 @@ void validateCpuInput(const FileIO& input, bool experimentalOpaqueObjects)
     const auto& settings = project.settingxml;
     const auto& background = project.scenexml.background;
     require(sensor.projection == Projection::PARALLAL && !settings.isUAVtrave &&
-        sensor.viewAngles.size() == 1 && !std::getenv("HISTREAM_SENSOR_CAMERA"),
+        sensor.viewAngles.size() == 1 && !stream_engine::environment("STREAM_ENGINE_SENSOR_CAMERA"),
         "requires one configured parallel view without a UAV or external camera");
     require(settings.n_sample == 1, "requires control.samples=1");
     require(sensor.isImage && !sensor.isDisplay && !sensor.isAlbedo && !sensor.isProcess &&

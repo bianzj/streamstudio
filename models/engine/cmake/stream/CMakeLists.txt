@@ -112,6 +112,14 @@ else ()
 endif ()
 target_link_libraries(stream_pixel PRIVATE GDAL::GDAL ${STREAM_NETCDF_TARGET} engine_solar engine_project engine_leaf_optics)
 
+add_executable(stream_audit_numeric_check EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/stream/audit_numeric_check.cpp")
+target_include_directories(stream_audit_numeric_check PRIVATE "${ENGINE_SOURCE_DIR}")
+target_link_libraries(stream_audit_numeric_check PRIVATE stream_pixel GDAL::GDAL)
+if (MSVC)
+    target_compile_options(stream_audit_numeric_check PRIVATE /utf-8)
+    target_compile_definitions(stream_audit_numeric_check PRIVATE NOMINMAX)
+endif ()
+
 add_custom_target(stream_runtime_resources
         COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${ENGINE_SOURCE_DIR}/resources/stream"

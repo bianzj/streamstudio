@@ -1,4 +1,4 @@
-"""Shared HiStream canyon exchange (src/base/urban_aerodynamics.h)."""
+"""Shared stream-engine canyon exchange (src/base/urban_aerodynamics.h)."""
 from __future__ import annotations
 
 import math

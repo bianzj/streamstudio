@@ -109,13 +109,13 @@
 ### 2.1 仓库与进程结构
 
 ```
-前端 src/renderer ──HTTP/SSE──> server.mjs + server/* ──spawn──> histream.exe（C++/Vulkan，models/histream）
-                                                    └──spawn──> stream.exe  （C++/OpenMP，models/stream）
+前端 src/renderer ──HTTP/SSE──> server.mjs + server/* ──spawn──> stream-engine.exe（C++/Vulkan，models/engine）
+                                                    └──spawn──> stream-engine.exe  （C++/OpenMP，models/stream）
 ```
 
-- 两个引擎是两个独立的 CMake 工程。`models/histream` 依赖 Vulkan、GDAL、Eigen、OpenCV、OpenMP、nvpro_core；`models/stream` 依赖 GDAL、netCDF、OpenMP，不依赖 Vulkan。
+- 两个引擎是两个独立的 CMake 工程。`models/engine` 依赖 Vulkan、GDAL、Eigen、OpenCV、OpenMP、nvpro_core；`models/stream` 依赖 GDAL、netCDF、OpenMP，不依赖 Vulkan。
 - 服务端与引擎只通过四种方式耦合：命令行与环境变量、运行目录中的输入文件、stdout 行协议、退出码（`code-modules.md` 1.3 节）。
-- HiStream 的工程：磁盘上是 `stream-studio-project`，运行时由服务端转为 `histream-project`；面元核心再经 `facetInputView` 把 JSON 在内存里转成旧式 XML 标签读取（`facetrtcore.cpp` FC:3787）。
+- 三维模式 的工程：磁盘上是 `stream-studio-project`，运行时由服务端转为 `stream-engine-project`；面元核心再经 `facetInputView` 把 JSON 在内存里转成旧式 XML 标签读取（`facetrtcore.cpp` FC:3787）。
 - GUI 的模式表 `PROJECT_MODES = ['eVoxelEB','eFacetEB','eFacetRT','eVoxelRT','eRaytracing']`（`project-schema.js:31`）；STREAM 走独立的 `/api/stream/*` 路由（`server/stream/index.mjs:701`）。
 
 ### 2.2 七个求解器的现状
@@ -134,8 +134,8 @@
 - 节点循环：太阳位置 → `computeSunlit` → 受光 / 阴影状态面积守恒转移 → 短波分窗口求解 → 耦合迭代（GPU 路径：`evaluateEnergy` 的 phase 2 长波光学 → 长波 Jacobi → phase 0 通量残差 → phase 1 牛顿更新；CPU 路径：阻尼牛顿，±5 K，夹在 [220, 360] K）→ 节点后处理（土壤闭合、车辆舱室、墙板、船体反馈、光伏、成像波段、节点文件）。
 - 收敛判据：失败面元占比 < 0.1 %、最大等效温度残差 ≤ 0.5 K、集总体残差 < 2 W m⁻²。
 - **物理写了两份**：CPU `src/facetrt/energyphysics.h`（命名空间 `facetphysics`，36 KB）与 GPU `shader/faceteb/energy_math.glsl`（19 KB，自实现 FP64 `dexp/dlog/dpow`），只靠文件首行注释 "Keep aligned with facetrt/energyphysics.h" 维持一致。
-- 已有一个**CPU/GPU 影子审计**机制：`HISTREAM_FACET_VALIDATE_ENERGY=1|2` 用 CPU 复算 GPU 的能量评估并比较（FC:6291-6296）。这是本设计 CPU/GPU 对照工具的先例。
-- 集总热质量、或 `HISTREAM_FACET_ENERGY_BACKEND=cpu` 时，能量平衡强制走 CPU（辐射仍可用 GPU）；GPU 能量内核要求 `shaderFloat64`。
+- 已有一个**CPU/GPU 影子审计**机制：`STREAM_ENGINE_FACET_VALIDATE_ENERGY=1|2` 用 CPU 复算 GPU 的能量评估并比较（FC:6291-6296）。这是本设计 CPU/GPU 对照工具的先例。
+- 集总热质量、或 `STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu` 时，能量平衡强制走 CPU（辐射仍可用 GPU）；GPU 能量内核要求 `shaderFloat64`。
 - 退出码：影子审计不一致 3、全部收敛 0、有未收敛 2、异常 1。注意 **3 与"资源创建失败"同码**（`code-modules.md` 1.4 节已记录为缺陷）。
 
 #### 2.2.3 VoxelRT
@@ -167,7 +167,7 @@ for kiter in 0..49:  diffuseTIR → [kiter<25] bio → evapo → clearEnergyStat
 #### 2.2.5 RayTracing
 
 - 1 条光线追踪管线：`offline.rgen`（947 行，每线程一个像素的多样本路径追踪）、`closestHit.rchit`（只写 payload）、`rmiss`、`shadow.rmiss`；周期边界启用时阴影查询改用内联 `rayQuery`。
-- 采样器：Owen 置乱 Sobol（缺省）或 legacy，`HISTREAM_RT_SAMPLER`；自适应采样有侦察遍 + 正式遍；特化常量 `RT_MAX_WAVE` 取 {16,32,64,128,800}。
+- 采样器：Owen 置乱 Sobol（缺省）或 legacy，`STREAM_ENGINE_RT_SAMPLER`；自适应采样有侦察遍 + 正式遍；特化常量 `RT_MAX_WAVE` 取 {16,32,64,128,800}。
 - 按行分块提交，每块约 65536 像素并按 120 ms 目标自调，用于避开 Windows TDR。
 - 同一引擎、同一种子下重复运行逐位相同（`tools/regression/README.md`）。
 - **只有 GPU 代码**，CPU 是 lavapipe。回调式光追管线在 CPU 上没有直接对应物。
@@ -195,8 +195,8 @@ for kiter in 0..49:  diffuseTIR → [kiter<25] bio → evapo → clearEnergyStat
 - 物理核 `canopy`、`radiosity`、`shortwave`、`energy`、`heat_conduction` 写成标量类型模板，显式实例化 `double` 与 `Ad = Dual<8>`；`double` 实例化逐位复现原正向代码（`dual.h:9-13`）。不用 `Ad` 的：`solveEnergyNode`（只 `double`）、`optics`（`float`）、`spa`、`inversion.cpp`。
 - 同化 EB 雅可比冻结 1/L 与对流阵风（准牛顿），README 记录的后果：叶片 dT/dLAI 偏 +40 %、Vcmax 梯度偏约 +55 %。
 - **没有 GPU 版本**。
-- 退出码：0 成功、1 运行时异常、**2 用法错误**、3 校验或登记失败——与 HiStream（2 = 有未收敛、64 = 用法错误）**冲突**。
-- 进度协议：`STREAM\tprogress\t百分比\t阶段`，与 HiStream 的 `PROGRESS\t百分比\t阶段` 不同。
+- 退出码：0 成功、1 运行时异常、**2 用法错误**、3 校验或登记失败——与 三维模式（2 = 有未收敛、64 = 用法错误）**冲突**。
+- 进度协议：`STREAM\tprogress\t百分比\t阶段`，与 三维模式 的 `PROGRESS\t百分比\t阶段` 不同。
 
 #### 2.2.7 汇总
 
@@ -217,20 +217,20 @@ for kiter in 0..49:  diffuseTIR → [kiter<25] bio → evapo → clearEnergyStat
 | GLSL/C++ 公共子集头文件 | `shader/lidf_common.h` | 用 `LIDF_FN`、`LIDF_OUT`、`LIDF_ARRAY`、`LIDF_TABLE` 宏，同时被 VoxelRT/VoxelEB 着色器、宿主 `compo.cpp` 与 `tools/test-lidf-gamma.cpp` 包含，"数值检验跑的就是 GPU 执行的代码" |
 | 共享数据布局 | `shader/settings.h`、`parameters.h`、`bindingLayout.h`、`src/base/structs_cg.h` | 推送常量与结构体 C++/GLSL 同序，部分结构有 `static_assert` 偏移 |
 | 可移植体元格式 | `shader/PNanoVDB.h` | NanoVDB 的 C/GLSL 可移植实现，本身可在 CPU 编译 |
-| CPU 影子审计 | FacetEB `HISTREAM_FACET_VALIDATE_ENERGY` | 逐面元比较 CPU 与 GPU 能量评估 |
+| CPU 影子审计 | FacetEB `STREAM_ENGINE_FACET_VALIDATE_ENERGY` | 逐面元比较 CPU 与 GPU 能量评估 |
 | 线程数无关的图构建 | FacetRT `buildCpuGraph` | 先分片、再按 key 排序 |
 
 ### 2.4 可微与代理的现状
 
 | 部分 | 位置 | 状态 |
 |---|---|---|
-| JAX 物理 | `C:\work\streamsim\diffinv\streamjax`（`diffinv/` 是兼容层） | 注册表 197 行；`st` 71 行 done 50，`fe` 48/30，`hs` 33/6，`ve` 42/1；路线 J 176、K 15、N 2、X 4 |
+| JAX 物理 | `python/stream-jax/streamjax`（`diffinv/` 是兼容层） | 注册表 197 行；`st` 71 行 done 50，`fe` 48/30，`hs` 33/6，`ve` 42/1；路线 J 176、K 15、N 2、X 4 |
 | JAX 求解器装配 | `streamjax/solve/stream_forward.py`、`facet_forward.py`、`voxel_forward.py`、`time_march.py`、`facet_time_march.py`、`voxel_time_march.py`、`implicit_jacobian.py` | 已有单像元 STREAM、面元 EB、体元 EB 的端到端正向，接口各自定义 |
 | JAX 辐射 | `radiation/facet_rt.py`、`voxel_rt.py`、`raytracing.py`、`voxel_eb.py`、`hom3.py`、`facet_graph.py` | 已有；几何求交在 `geometry/triangle_rays.py`、`voxel_rays.py` |
 | 反演接口 | `streamjax/inv/operator.py` | 38 行：`ForwardOperator(parameters, observations, forward, jacobian, gradient)` |
-| 代理原型 | `tools/histream-ml` | PyTorch MLP 集成（线性旁路 + 3 层 SiLU，5 成员）、ONNX、交叉验证误差协方差；只覆盖 FacetEB `feb_crop`；未接服务端 |
+| 代理原型 | `python/stream-proxy` | PyTorch MLP 集成（线性旁路 + 3 层 SiLU，5 成员）、ONNX、交叉验证误差协方差；只覆盖 FacetEB `feb_crop`；未接服务端 |
 | 引擎梯度 | FacetEB `control.facetSensitivity`（G2a，4 个参数的收敛点切线敏感度）；STREAM `Dual<8>` | 互不相通 |
-| 单像元反演原型 | `tools/stream-inverse` | autograd 梯度校验通过 |
+| 单像元反演原型 | `python/stream-inv/examples/autograd-demo` | autograd 梯度校验通过 |
 
 ### 2.5 问题清单（本设计要解决的）
 
@@ -288,13 +288,13 @@ for kiter in 0..49:  diffuseTIR → [kiter<25] bio → evapo → clearEnergyStat
 
 ```
 streamstudio/
-├─ engine/                          # 原 models/histream + models/stream，见第 6.9 节
+├─ engine/                          # 原 models/engine + models/stream，见第 6.9 节
 │  ├─ core/  kernels/  trace/  exec/  solvers/  app/  backends/vk/
 │  ├─ shaders/                      # 着色器"薄壳"（main 与调度），物理在 kernels/
 │  └─ tests/                        # C++ 单元与核测试（含单源核的 CPU 实例化测试）
 ├─ python/
 │  ├─ stream-jax/                   # 原 C:\work\streamsim\diffinv（若决定 3 同意）
-│  ├─ stream-proxy/                 # 原 tools/histream-ml 推广
+│  ├─ stream-proxy/                 # 原 tools/stream-proxy 推广
 │  └─ stream-inv/                   # 原 streamjax/inv + tools/stream-inverse + STREAM 反演/同化逻辑
 ├─ server.mjs  server/              # 服务端
 ├─ src/renderer/                    # 前端
@@ -402,14 +402,14 @@ cutpoints/
   "backend": "auto",
   "scene":   { ... },          // 族相关：facet 为 OBJ/放置/DEM；voxel 为体元化参数与 NanoVDB；pixel 为栅格路径
   "materials": { ... },
-  "forcing": { ... },          // 统一 STREAM 的元数据强迫与 HiStream meteo（第 6.9.2 节）
+  "forcing": { ... },          // 统一 STREAM 的元数据强迫与 三维模式 meteo（第 6.9.2 节）
   "observation": { ... },      // 传感器、角度、波段、UAV 航点
   "control": { ... },          // 迭代、容差、采样、可见性后端、dumpCutpoints 等
   "provenance": { "project": "...", "serverVersion": "...", "createdAt": "..." }
 }
 ```
 
-- 迁移期间，`histream-project` 与 `stream-image-config v2` 由兼容读取器转成内存中的 `stream-run-input`；`facetInputView`（JSON → 内存 XML）在 Facet 核心改为直接读结构体后删除。
+- 迁移期间，`stream-engine-project` 与 `stream-image-config v2` 由兼容读取器转成内存中的 `stream-run-input`；`facetInputView`（JSON → 内存 XML）在 Facet 核心改为直接读结构体后删除。
 
 ---
 
@@ -736,9 +736,9 @@ CPU/GPU 能做统计对照、甚至逐位对照的前提是**同一单元、同�
 ```
 engine/
 ├─ core/                    # 不依赖 Vulkan
-│  ├─ project/              # stream-run-input 读取；histream-project、stream-image-config v2 兼容读取器
+│  ├─ project/              # stream-run-input 读取；stream-engine-project、stream-image-config v2 兼容读取器
 │  ├─ scene/                # 三角网格、实例、DEM、体元化（原 base/scene.cpp、voxeldesigner、hexvoxel）、栅格（原 stream/scene）
-│  ├─ forcing/              # 统一强迫：STREAM 元数据强迫 + HiStream meteo（6.9.2）
+│  ├─ forcing/              # 统一强迫：STREAM 元数据强迫 + 三维模式 meteo（6.9.2）
 │  ├─ materials/            # 材料表、光学表、地类表 classes.json
 │  ├─ io/                   # FacetBinary、GeoTIFF、ENVI、过程产品、切口导出、运行清单
 │  ├─ protocol/             # 进度行、标记行、退出码
@@ -765,9 +765,9 @@ engine/
 
 #### 6.9.2 强迫统一
 
-HiStream 的气象是工程内的逐节点表（`meteo`，`Ta` 为 ℃），STREAM 是元数据驱动的 ERA5 / GLDAS / 站点数据源（`ForcingSource` 接口）。统一为：
+三维模式 的气象是工程内的逐节点表（`meteo`，`Ta` 为 ℃），STREAM 是元数据驱动的 ERA5 / GLDAS / 站点数据源（`ForcingSource` 接口）。统一为：
 
-- `core/forcing` 以 STREAM 的 `ForcingSource` 抽象为基础（它已有元数据、标准化、覆盖检查、空间插值）；HiStream 的逐节点表实现为一种新的数据源 `TableSource`（点源，时间轴为节点）。
+- `core/forcing` 以 STREAM 的 `ForcingSource` 抽象为基础（它已有元数据、标准化、覆盖检查、空间插值）；三维模式 的逐节点表实现为一种新的数据源 `TableSource`（点源，时间轴为节点）。
 - 对求解器暴露统一的 `ForcingAt(cell 或 pixel, time) → Forcing{ta_K, ea_hPa, p_hPa, u, sw_down, lw_down, diffuse_fraction, co2_ppm, ...}`。
 - Facet / Voxel 场景尺度小，整个场景用一个点（与现在一样）；Pixel 逐像元插值。
 - 太阳位置统一用 SPA（两边现已都用 SPA）。
@@ -826,7 +826,7 @@ HiStream 的气象是工程内的逐节点表（`meteo`，`Ta` 为 ℃），STRE
 1. 以 `energyphysics.h` 为蓝本，逐函数改写为 `.inc`，C++ 端 `Kernels<double>` 实例化，替换 CPU 路径的调用，跑 FacetEB 回归，要求**逐位相同**。
 2. 对照 `energy_math.glsl` 的每个函数与新 `.inc` 的差异（分支、容差、NaN 传播、FP64 超越函数）。已知差异：GPU 自实现 `dexp/dlog/dpow`（16 项泰勒级数），与 `std::exp` 末位不同。处理：`ss_math64.glsl` 保留 GPU 的实现，C++ 端 `Kernels<double>` 用 `std::`；另提供 `Kernels<double, Ss64Math>` 变体用同一套泰勒实现，供 CPU/GPU 逐位对照。
 3. GPU 薄壳切换到 `.inc`，跑回归，要求与切换前 GPU **逐位相同**（若因 `dexp` 实现调整而不同，记录差异量级并单独确认）。
-4. 删除 `energy_math.glsl` 中已迁移的部分；`HISTREAM_FACET_VALIDATE_ENERGY` 影子审计保留，改为调用 `Kernels<double>`。
+4. 删除 `energy_math.glsl` 中已迁移的部分；`STREAM_ENGINE_FACET_VALIDATE_ENERGY` 影子审计保留，改为调用 `Kernels<double>`。
 
 **集总热质量上 GPU**：`solveLumpedCore` 是每个集总体的向后欧拉，体数少（一般 < 100），GPU 上一个工作组处理全部即可；或者保留在 CPU、只在节点之间与 GPU 交换（数据量小）。建议后者，改动最小，并取消"含集总体就整个能量平衡走 CPU"的限制。
 
@@ -1008,14 +1008,14 @@ stream-engine preflight <solver> <input.json> [--backend ...]   # 估内存 / �
 stream-engine selftest --parity <solver> <input.json> [--report out.json]
 stream-engine selftest --kernels                             # 单源核 CPU 实例化单元测试
 
-stream-engine era5-register | forcing-register | forcing-preset | forcing-check ...   # 原 stream.exe 子命令，原样保留
+stream-engine era5-register | forcing-register | forcing-preset | forcing-check ...   # 原 stream-engine.exe 子命令，原样保留
 ```
 
 **兼容入口**（保留至少一个版本）：
 
 | 旧命令 | 转成 |
 |---|---|
-| `histream eFacetRT <project.json> [out]` | `stream-engine run facetrt <project.json>`（兼容读取器读 `histream-project`） |
+| `histream eFacetRT <project.json> [out]` | `stream-engine run facetrt <project.json>`（兼容读取器读 `stream-engine-project`） |
 | `histream eFacetEB / eVoxelRT / eVoxelEB / eRaytracing ...` | 同理 |
 | `histream --list-devices` | `stream-engine list-devices` |
 | `stream run <config.json>` | `mode=rt` → `run pixelrt`；`mode=eb` → `run pixeleb`；配置含反演 → `task pixel-invert`；含同化 → `task pixel-assimilate` |
@@ -1039,7 +1039,7 @@ auto:
 
 ### 8.3 退出码（统一）
 
-| 码 | 含义 | 旧 HiStream | 旧 STREAM |
+| 码 | 含义 | 旧 三维模式 | 旧 STREAM |
 |---|---|---|---|
 | 0 | 成功 | 0 | 0 |
 | 1 | 运行失败 | 1 | 1 |
@@ -1056,7 +1056,7 @@ PixelEB 的未收敛像元也返回 2。兼容入口 `stream run` 按旧 STREAM 
 
 | 行 | 格式 | 来源 |
 |---|---|---|
-| 进度 | `PROGRESS\t<0-100>\t<阶段文本>` | HiStream 现有格式；STREAM 的 `STREAM\tprogress\t…` 在兼容入口转换 |
+| 进度 | `PROGRESS\t<0-100>\t<阶段文本>` | 三维模式 现有格式；STREAM 的 `STREAM\tprogress\t…` 在兼容入口转换 |
 | 阶段 | `STAGE\t<solver>\t<stage>\t<begin|end>\t<ms>\t<backend>` | 新；供服务端显示与计时 |
 | 结果 | `RESULT\t<文件>` | 现有 |
 | 过程产品 | `PROCESS\t<路径>` | 现有 |
@@ -1109,7 +1109,7 @@ PixelEB 的未收敛像元也返回 2。兼容入口 `stream run` 按旧 STREAM 
 
 - `stream_vk.dll` 做成动态加载：CPU 运行不加载 Vulkan，坏掉的 GPU 驱动不会阻塞 CPU 运行（现在用 `VK_DRIVER_FILES` 限定 lavapipe 达到类似效果，`appsetting.cpp:83-89`）。
 - 着色器目录全部小写，修 P8（`shader/RayTracing` → `shaders/raytracing`）。
-- OpenCV 只被部分 HiStream 代码使用，迁移时确认用途；能用 GDAL 替代的去掉，以减小包体（待查）。
+- OpenCV 只被部分 三维模式 代码使用，迁移时确认用途；能用 GDAL 替代的去掉，以减小包体（待查）。
 - 打包：`electron-builder.yml` 与 `tools/stage-package-assets.mjs` 增加 `embree4.dll`、`tbb12.dll`（若用 TBB）；lavapipe 继续随包（作为 `vk-cpu`）。
 
 ---
@@ -1137,7 +1137,7 @@ PixelEB 的未收敛像元也返回 2。兼容入口 `stream run` 按旧 STREAM 
 
 | 改动 | 现状 | 目标 |
 |---|---|---|
-| 运行入口 | `/api/run`（HiStream）与 `/api/stream/*`（STREAM）两套 | 统一 `/api/run`，请求体 `{solver, impl, backend, chain}`；`/api/stream/*` 中与运行无关的（强迫数据包、栅格预览）保留 |
+| 运行入口 | `/api/run`（三维模式）与 `/api/stream/*`（STREAM）两套 | 统一 `/api/run`，请求体 `{solver, impl, backend, chain}`；`/api/stream/*` 中与运行无关的（强迫数据包、栅格预览）保留 |
 | 引擎驱动 | `server.mjs` 与 `server/stream/index.mjs` 各自 spawn、各自解析进度 | 一个 `server/engine-runner.mjs`：spawn `stream-engine`、解析统一协议、映射统一退出码 |
 | 预检 | `runPreflight`（`server.mjs:1182`）自己估显存 | 调用 `stream-engine preflight`，前端显示 GPU / CPU 的估计与 auto 的选择 |
 | 结果读取 | 面元 `server/facet-result.mjs`，体元 / RT 读 ENVI 转 TIFF，STREAM 读 GeoTIFF | 不变；加切口读取（与 `facet-result.mjs` 共享数组描述符解析） |
@@ -1319,7 +1319,7 @@ J = JAX 实现；D = 读引擎导出的固定量；"—"表示该求解器没有
 | 粒度 | 学什么 | 输入 → 输出 | 适用范围 | 用途 | 例 |
 |---|---|---|---|---|---|
 | **单元级** | 一个切口区间的局部物理 | C3 + 强迫 + 单元参数 + 状态历史 → C4（温度与通量） | **与场景无关**，训练一次可用于任意场景 | 替换 Solve，加速 EB；可嵌入原生或 JAX 流水线 | FacetEB 叶片 / 地面节点平衡代理；PixelEB 四组分节点代理 |
-| **场景级** | 固定场景下参数到观测 | 参数向量 → C5 或类别均值 | 只对一个场景 | 反演、OSSE、敏感性分析 | 现有 `histream-ml` 的 `feb_crop` |
+| **场景级** | 固定场景下参数到观测 | 参数向量 → C5 或类别均值 | 只对一个场景 | 反演、OSSE、敏感性分析 | 现有 `stream-proxy` 的 `feb_crop` |
 | **跨尺度残差** | 粗模型与三维模型之差 | PixelEB 输出 + 结构描述（LAI、覆盖度、高度、行距、聚集） → (FacetEB/VoxelEB 聚合 − PixelEB) | 训练覆盖的结构类型 | 像元亮温的三维结构修正（STREAM-NET，`stream-scope.md` 第 1 节） | |
 
 推荐优先做单元级，理由：输入维度低（单元 C3 约 5 个量 + 强迫约 8 个 + 参数约 6–10 个），训练数据可以从任何引擎运行的切口导出里取，一次训练多场景复用；输出有物理约束（能量闭合）可以作为训练正则。
@@ -1328,7 +1328,7 @@ J = JAX 实现；D = 读引擎导出的固定量；"—"表示该求解器没有
 
 ```
 streamproxy/
-├─ spaces/            # 参数空间定义（由 histream-ml/hsml/params.py 推广），与 streamjax/params.py 同一份
+├─ spaces/            # 参数空间定义（由 stream-proxy/hsml/params.py 推广），与 streamjax/params.py 同一份
 ├─ datagen/
 │  ├─ sample.py       # Sobol / LHS 采样
 │  ├─ engine.py       # 调 stream-engine（cpu 或 gpu 后端；--dump C3,C4）
@@ -1376,7 +1376,7 @@ constraints:
   - energy_closure: "sw_abs + eps*lw_in - eps*sigma*t^4 - h - le = 0"   # 作为软约束
 ```
 
-- 已有空间（`histream-ml` 的 v1、v2）原样保留，只加 `id` 与 `solver` 字段；规则沿用原型："不要改已有空间，否则旧数据与模型对不上"。
+- 已有空间（`stream-proxy` 的 v1、v2）原样保留，只加 `id` 与 `solver` 字段；规则沿用原型："不要改已有空间，否则旧数据与模型对不上"。
 
 ### 11.4 训练
 
@@ -1456,7 +1456,7 @@ constraints:
 | `models/stream/app/inversion.cpp`（LST / LSCT） | `streaminv.lst`、`streaminv.lsct`；过渡期保留原生 `task pixel-invert` |
 | `models/stream/app/assimilation.cpp`（MAP 高斯-牛顿同化） | `streaminv.assimilate`；过渡期保留 `task pixel-assimilate` |
 | `streamjax/inv/*`（`map.py`、`errors.py`、`stream.py`、`operator.py`） | `streaminv` 主体 |
-| `tools/histream-ml/hsml/inversion.py` | `streaminv.map`（torch 依赖改为通过算子契约） |
+| `tools/stream-proxy/hsml/inversion.py` | `streaminv.map`（torch 依赖改为通过算子契约） |
 | `tools/stream-inverse` | `streaminv` 示例与测试 |
 
 原生任务退役的条件：Python 版对同一组 STREAM 示例（`tests/005-modis-beijing-eb`、`006-landsat-beijing-eb`）的产品与原生版在 QA 一致率 ≥ 99.9%、LST 差 ≤ 0.05 K。
@@ -1631,7 +1631,7 @@ E0 ──┬─> E1 ──> E2
 
 | 阶段 | 任务 | 验收 | 量级 |
 |---|---|---|---|
-| **E0 契约与骨架** | 1. 新建 `engine/` 目录与 CMake 骨架；`stream-engine` 可执行文件先做**转发层**，内部调用现有 HiStream 与 STREAM 代码（同进程链接或子进程）。2. 统一进度协议、退出码（8.3 节，含 FacetEB 影子审计改 6）、`run-manifest.json`。3. 切口导出 `control.dumpCutpoints`：先在 FacetEB（C2、C3、C4）与 PixelEB（C3、C4）实现，Voxel 在 E4 补。4. `stream-engine preflight`（把 `runPreflight` 公式搬进引擎）。5. 兼容入口 `histream …`、`stream run …` | 7 个求解器名都能从命令行跑；全部回归用例逐位不变；旧命令仍可用 | 中 |
+| **E0 契约与骨架** | 1. 新建 `engine/` 目录与 CMake 骨架；`stream-engine` 可执行文件先做**转发层**，内部调用现有 三维模式 与 STREAM 代码（同进程链接或子进程）。2. 统一进度协议、退出码（8.3 节，含 FacetEB 影子审计改 6）、`run-manifest.json`。3. 切口导出 `control.dumpCutpoints`：先在 FacetEB（C2、C3、C4）与 PixelEB（C3、C4）实现，Voxel 在 E4 补。4. `stream-engine preflight`（把 `runPreflight` 公式搬进引擎）。5. 兼容入口 `histream …`、`stream run …` | 7 个求解器名都能从命令行跑；全部回归用例逐位不变；旧命令仍可用 | 中 |
 | **E1 Pixel 拆分 + 单源层** | 1. `ss_lang.h`、`ss_instantiate.h`、子集 CI 检查。2. 拆 `runImage` 为 `solvers/pixel/rt.cpp`、`eb.cpp` 与 `stages/*`，反演与同化移入 `tasks/`。3. Pixel 物理（`canopy`、`radiosity`、`shortwave`、`energy`、`heat_conduction`、`soil_emissivity`、`hapke`、`brightness`、`thermal_view` 的权重部分）改写为 `.inc`，由 `Kernels<double>`、`Kernels<Dual<8>>` 实例化。4. `tests/jacobian_check.cpp` 改用新实例化 | STREAM 示例 `tests/001`–`007` 的产品**逐位相同**；`Dual` 雅可比逐位相同；同化 / 反演产品逐位相同 | 中 |
 | **E2 Pixel GPU** | 1. `CpuExecutor`、`VkExecutor` 的最小实现（dispatch、buffer、reduce）。2. PixelRT GPU（成像）。3. PixelEB GPU（FP64），两遍括号回退。4. FP32 精度试验，决定缺省精度 | 14.2 节判据；PixelEB FP32 ≤ 0.05 K 或保留 FP64 的结论写进文档；性能基准 | 中–大 |
 | **E3 Facet 统一** | 1. 拆 `runFacetRTCore`、`runFacetEBCore` 为阶段函数（逐位）。2. 合并 `energyphysics.h` 与 `energy_math.glsl` 为单源核（7.2 节四步）。3. `EmbreeTracer` 与 CPU Embree 可见性（作为新算法，缺省值变更单独决定）。4. 集总热质量不再强制整个能量平衡走 CPU。5. `facetInputView`（JSON → XML）改为直接读结构体 | FacetEB/FacetRT 回归逐位（步骤 1、2、5）；CPU/GPU 对照（步骤 3、4） | 大 |
@@ -1661,7 +1661,7 @@ E0 ──┬─> E1 ──> E2
 
 | 阶段 | 任务 | 依赖 |
 |---|---|---|
-| X0 | `histream-ml` 推广为 `streamproxy`：参数空间按求解器通用化、数据生成支持 CPU 后端与切口导出、数据集格式带来源哈希、代理卡片 | E0（切口导出）；可先用现有 FacetEB 输出开工 |
+| X0 | `stream-proxy` 推广为 `streamproxy`：参数空间按求解器通用化、数据生成支持 CPU 后端与切口导出、数据集格式带来源哈希、代理卡片 | E0（切口导出）；可先用现有 FacetEB 输出开工 |
 | X1 | 单元级 EB 代理：先 PixelEB 四组分（J1 提供雅可比标签），再 FacetEB 叶片与地面；Sobolev 训练；越域检测；嵌入 stream-jax | J1、J2 |
 | X2 | 跨尺度残差代理（PixelEB → FacetEB / VoxelEB 聚合），即 STREAM-NET；需要成对的三维样本与像元样本 | E2、E4 |
 | X3 | GUI 快速预览：服务端 ONNX 推理，越域回退 | X1、W1 |
@@ -1706,7 +1706,7 @@ E0 ──┬─> E1 ──> E2
 | 编号 | 决定 | 选项 | 建议 |
 |---|---|---|---|
 | 1 | 单源方案 | A：GLSL/C++ 公共子集 + 模板包装（`lidf_common.h` 已有先例，工具链零新增）；B：Slang（泛型，编译到 SPIR-V / CUDA / CPU，自带自动微分，但要引入新编译器，与现有 GLSL 的兼容要先试点） | **A 为主线**；另选一个小核（Planck 或 hom3）做 Slang 试点，再决定是否扩大 |
-| 2 | 可执行文件 | A：合并为一个 `stream-engine.exe`，Vulkan 后端为 `stream_vk.dll`；B：保留 `histream.exe` 与 `stream.exe`，只共享 `core` 与 `kernels` 静态库 | **A**；兼容入口保留一个版本 |
+| 2 | 可执行文件 | A：合并为一个 `stream-engine.exe`，Vulkan 后端为 `stream_vk.dll`；B：保留 `stream-engine.exe` 与 `stream-engine.exe`，只共享 `core` 与 `kernels` 静态库 | **A**；兼容入口保留一个版本 |
 | 3 | stream-jax 位置 | A：迁入仓库 `python/stream-jax/`（包名仍为 `streamjax`），`diffinv` 兼容层保留一个版本后删除；B：继续放在仓库外 `C:\work\streamsim\diffinv` | **A**（单源核做 V2 参考时，两边在一个仓库里最方便） |
 | 4 | 切口导出 | 同意在引擎里加 `control.dumpCutpoints`（会改 C++，之前 JAX 工作的规则是"不改引擎 C++"） | **同意**；随 E0 完成 |
 | 5 | 代理框架 | A：单元级用 JAX（Equinox），场景级可继续 PyTorch，统一导出 ONNX；B：维持 PyTorch，单元级代理不进可微链 | **A** |
@@ -1730,38 +1730,38 @@ E0 ──┬─> E1 ──> E2
 | STREAM `temperature.mode = eb` | `pixeleb` / PixelEB |
 | STREAM 配置含 `inversion` | `task pixel-invert`（过渡）→ `stream-inv` |
 | STREAM 配置含 `assimilation` | `task pixel-assimilate`（过渡）→ `stream-inv` |
-| `histream.exe` / `stream.exe` | `stream-engine.exe`（决定 2） |
+| `stream-engine.exe` / `stream-engine.exe` | `stream-engine.exe`（决定 2） |
 | `control.computeBackend` | `execution.backend` |
-| `histream-project`（运行时） | `stream-run-input`（运行时） |
+| `stream-engine-project`（运行时） | `stream-run-input`（运行时） |
 | `stream-image-config v2` | `stream-run-input`（`solver: pixelrt|pixeleb`） |
 | `diffinv` / `streamjax` | `streamjax`（`python/stream-jax/`） |
-| `tools/histream-ml` | `streamproxy`（`python/stream-proxy/`） |
+| `tools/stream-proxy` | `streamproxy`（`python/stream-proxy/`） |
 | `streamjax/inv`、`tools/stream-inverse` | `streaminv`（`python/stream-inv/`） |
 
 ## 附录 B 源文件迁移映射
 
 | 现有 | 目标 |
 |---|---|
-| `models/histream/src/main.cpp` | `engine/app/main.cpp`（兼容入口逻辑保留） |
+| `models/engine/main.cpp` | `engine/app/main.cpp`（兼容入口逻辑保留） |
 | `models/stream/app/main.cpp` | `engine/app/stream_compat.cpp`（`era5-register` 等子命令） |
-| `models/histream/src/base/engine.*`、`appsetting.*` | `engine/app/`、`engine/exec/vk/`（设备枚举） |
-| `models/histream/src/base/scene.cpp`、`geometry.*`、`objloader.*`、`voxeldesigner.*`、`hexvoxel.*` | `engine/core/scene/` |
-| `models/histream/src/base/fileio*.cpp`、`projectjson.*`、`xmlexamples.*` | `engine/core/project/`（XML 示例只保留给 `--builtin-example`） |
-| `models/histream/src/base/compo.*`、`reflectance_texture.*` | `engine/core/materials/` |
-| `models/histream/src/base/accelstruct.*` | `engine/trace/vk/` |
-| `models/histream/src/base/structs_cg.h`、`shader/settings.h`、`bindingLayout.h`、`parameters.h` | `engine/kernels/layout/`（std430 布局 + `static_assert`） |
-| `models/histream/src/base/shortwave_split.h`、`soil_tir_emissivity.h`、`urban_aerodynamics.h`、`terrain_environment.h`、`radiation_spectrum.h`、`atmosphere_lut.h` | `engine/kernels/forcing/`、`optics/`、`aero/`、`obs/`（单源化） |
-| `models/histream/src/facetrt/facetrtcore.cpp` | `engine/solvers/facet/{rt,eb}.cpp` + `stages/*` + `engine/kernels/*` |
-| `models/histream/src/facetrt/energyphysics.h`、`leafbiochemistry.h`、`lumpedthermal.h` + `shader/faceteb/energy_math.glsl` | `engine/kernels/{solve,aero,leaf,storage}/*.inc`（合并） |
-| `models/histream/src/facetrt/facetrt_vulkan.*` | `engine/exec/vk/` + `engine/trace/vk/` + `engine/solvers/facet/` |
-| `models/histream/src/voxelrt/*`、`voxeleb/*`、`raytracing/*` | `engine/solvers/{voxel,ray}/`；Buffer/Descriptor/Pipeline/Command 由执行器取代 |
-| `models/histream/shader/facetrt/*`、`faceteb/*` | `engine/shaders/facet/`（薄壳）+ `engine/kernels/` |
-| `models/histream/shader/voxelrt/*`、`voxeleb/*` | `engine/shaders/voxel/` + `engine/kernels/` |
-| `models/histream/shader/RayTracing/*` | `engine/shaders/raytracing/` + `engine/kernels/obs/path_trace.inc` |
-| `models/histream/shader/lidf_common.h` | `engine/kernels/geometry/lidf.inc` |
-| `models/histream/shader/PNanoVDB.h` | `engine/trace/nanovdb/PNanoVDB.h` |
-| `models/histream/shader/sampler_qmc.glsl`、`random.glsl`、`sampling.glsl` | `engine/kernels/sample/` |
-| `models/histream/shader/*brdf*.glsl`、`bsdf.glsl`、`background_hapke.glsl` | `engine/kernels/bsdf/` |
+| `历史三维源码/engine.*`、`appsetting.*` | `engine/app/`、`engine/exec/vk/`（设备枚举） |
+| `models/engine/shared/geometry/scene.cpp`、`geometry.*`、`objloader.*`、`voxeldesigner.*`、`hexvoxel.*` | `engine/core/scene/` |
+| `历史三维源码/fileio*.cpp`、`projectjson.*`、`xmlexamples.*` | `engine/core/project/`（XML 示例只保留给 `--builtin-example`） |
+| `历史三维源码/compo.*`、`reflectance_texture.*` | `engine/core/materials/` |
+| `历史三维源码/accelstruct.*` | `engine/trace/vk/` |
+| `models/engine/shared/histream/structs_cg.h`、`shader/settings.h`、`bindingLayout.h`、`parameters.h` | `engine/kernels/layout/`（std430 布局 + `static_assert`） |
+| `models/engine/shared/physics/shortwave_split.h`、`soil_tir_emissivity.h`、`urban_aerodynamics.h`、`terrain_environment.h`、`radiation_spectrum.h`、`atmosphere_lut.h` | `engine/kernels/forcing/`、`optics/`、`aero/`、`obs/`（单源化） |
+| `models/engine/shared/physics/facetrtcore.cpp` | `engine/solvers/facet/{rt,eb}.cpp` + `stages/*` + `engine/kernels/*` |
+| `models/engine/shared/physics/energyphysics.h`、`leafbiochemistry.h`、`lumpedthermal.h` + `shader/faceteb/energy_math.glsl` | `engine/kernels/{solve,aero,leaf,storage}/*.inc`（合并） |
+| `models/engine/shared/physics/facetrt_vulkan.*` | `engine/exec/vk/` + `engine/trace/vk/` + `engine/solvers/facet/` |
+| `models/engine/voxelrt/*`、`voxeleb/*`、`raytracing/*` | `engine/solvers/{voxel,ray}/`；Buffer/Descriptor/Pipeline/Command 由执行器取代 |
+| `models/engine/shared/shader/facetrt/*`、`faceteb/*` | `engine/shaders/facet/`（薄壳）+ `engine/kernels/` |
+| `models/engine/shared/shader/voxelrt/*`、`voxeleb/*` | `engine/shaders/voxel/` + `engine/kernels/` |
+| `models/engine/shared/shader/RayTracing/*` | `engine/shaders/raytracing/` + `engine/kernels/obs/path_trace.inc` |
+| `models/engine/shared/shader/lidf_common.h` | `engine/kernels/geometry/lidf.inc` |
+| `models/engine/shared/shader/PNanoVDB.h` | `engine/trace/nanovdb/PNanoVDB.h` |
+| `models/engine/shared/shader/sampler_qmc.glsl`、`random.glsl`、`sampling.glsl` | `engine/kernels/sample/` |
+| `models/engine/shared/shader/*brdf*.glsl`、`bsdf.glsl`、`background_hapke.glsl` | `engine/kernels/bsdf/` |
 | `models/stream/physics/*` | `engine/kernels/{optics,hom3,geometry,radiation,aero,leaf,storage,solve,obs}/` + `engine/core/util/spa` |
 | `models/stream/forcing/*` | `engine/core/forcing/` |
 | `models/stream/scene/*` | `engine/core/scene/raster`、`engine/core/materials/classes` |
@@ -1769,7 +1769,7 @@ E0 ──┬─> E1 ──> E2
 | `models/stream/app/thermal_view.*` | `engine/kernels/obs/thermal_pixel.inc` + `engine/solvers/pixel/stages/observe.cpp` |
 | `models/stream/app/inversion.*`、`assimilation.*` | `engine/solvers/pixel/tasks/`（过渡）→ `python/stream-inv/` |
 | `models/stream/tests/jacobian_check.cpp` | `engine/tests/pixel_jacobian.cpp` |
-| `models/histream/src/base/xmlexamples.*`、`shader/cases/*` | 评估后删除或移入 `engine/legacy/`（`shader/cases` 是旧案例着色器，CMake 未编译，待核实） |
+| `历史三维源码/xmlexamples.*`、`shader/cases/*` | 评估后删除或移入 `engine/legacy/`（`shader/cases` 是旧案例着色器，CMake 未编译，待核实） |
 
 ## 附录 C 环境变量与控制字段映射
 
@@ -1778,16 +1778,16 @@ E0 ──┬─> E1 ──> E2
 | 旧 | 新 | 说明 |
 |---|---|---|
 | `control.computeBackend` | `execution.backend`；`--backend` | |
-| `HISTREAM_FACET_BACKEND` | `STREAM_ENGINE_BACKEND` | |
-| `HISTREAM_FACET_ENERGY_BACKEND` | `STREAM_ENGINE_STAGE_BACKEND=solve:cpu` | 按阶段指定后端（调试用） |
-| `HISTREAM_FACET_SPECTRAL_BACKEND` | `STREAM_ENGINE_STAGE_BACKEND=optics:cpu` | |
-| `HISTREAM_FACET_VISIBILITY` / `control.facetVisibility` | 不变（`auto|raster|rayquery|embree`） | 新增 `embree` 值（CPU） |
-| `HISTREAM_FACET_VALIDATE_ENERGY` | `STREAM_ENGINE_SHADOW_AUDIT=solve:1|2` | 推广到全部求解器的确定性阶段 |
-| `HISTREAM_FACET_STEP_SYNC` | `STREAM_ENGINE_NODE_SYNC` | 推广到全部 EB |
-| `HISTREAM_RT_SAMPLER`、`HISTREAM_RT_SEED`、`HISTREAM_RT_ADAPTIVE*` | 不变 | |
-| `HISTREAM_VOXEL_SKIP` / `control.voxelEmptySkip` | 不变 | |
-| `HISTREAM_VOXEL_DIRROT*` / `control.voxelDirectionRotation*` | 不变 | |
-| `HISTREAM_VOXEL_PASS_TIMING`、`HISTREAM_GPU_DIAGNOSTICS` | `STREAM_ENGINE_STAGE_TIMING` | 由 `STAGE` 行统一输出 |
+| `STREAM_ENGINE_FACET_BACKEND` | `STREAM_ENGINE_BACKEND` | |
+| `STREAM_ENGINE_FACET_ENERGY_BACKEND` | `STREAM_ENGINE_STAGE_BACKEND=solve:cpu` | 按阶段指定后端（调试用） |
+| `STREAM_ENGINE_FACET_SPECTRAL_BACKEND` | `STREAM_ENGINE_STAGE_BACKEND=optics:cpu` | |
+| `STREAM_ENGINE_FACET_VISIBILITY` / `control.facetVisibility` | 不变（`auto|raster|rayquery|embree`） | 新增 `embree` 值（CPU） |
+| `STREAM_ENGINE_FACET_VALIDATE_ENERGY` | `STREAM_ENGINE_SHADOW_AUDIT=solve:1|2` | 推广到全部求解器的确定性阶段 |
+| `STREAM_ENGINE_FACET_STEP_SYNC` | `STREAM_ENGINE_NODE_SYNC` | 推广到全部 EB |
+| `STREAM_ENGINE_RT_SAMPLER`、`STREAM_ENGINE_RT_SEED`、`STREAM_ENGINE_RT_ADAPTIVE*` | 不变 | |
+| `STREAM_ENGINE_VOXEL_SKIP` / `control.voxelEmptySkip` | 不变 | |
+| `STREAM_ENGINE_VOXEL_DIRROT*` / `control.voxelDirectionRotation*` | 不变 | |
+| `STREAM_ENGINE_VOXEL_PASS_TIMING`、`STREAM_ENGINE_GPU_DIAGNOSTICS` | `STREAM_ENGINE_STAGE_TIMING` | 由 `STAGE` 行统一输出 |
 | — | `control.deterministic` | 新：确定性归约 |
 | — | `control.dumpCutpoints`、`dumpNodes`、`dumpPrecision` | 新：切口导出 |
 | — | `control.solveProxy` | 新：Solve 阶段代理 |
@@ -1797,7 +1797,7 @@ E0 ──┬─> E1 ──> E2
 
 ## 附录 D 单源核示例
 
-以 Planck 辐亮度与逆 Planck 为例（当前 `models/stream/physics/brightness.h` 与 HiStream `planckRadiance` 各有一份）：
+以 Planck 辐亮度与逆 Planck 为例（当前 `models/stream/physics/brightness.h` 与 三维模式 `planckRadiance` 各有一份）：
 
 ```c
 // engine/kernels/obs/planck.inc  —— GLSL 4.60 / C++17 公共子集
@@ -1854,4 +1854,4 @@ GLSL 薄壳（PixelRT 成像核里）：
 float bt = inverse_planck(band_nm[b], radiance, pc.planck);
 ```
 
-同一份 `planck.inc` 由此被 CPU（float / double / Dual）、GPU 与 stream-jax 的 V2 参考共同使用；JAX 的 `obs.planck@st` 只需对 `KernelsD::planck` 做 V2，不再需要对 `brightness.h` 与 HiStream 各做一次。
+同一份 `planck.inc` 由此被 CPU（float / double / Dual）、GPU 与 stream-jax 的 V2 参考共同使用；JAX 的 `obs.planck@st` 只需对 `KernelsD::planck` 做 V2，不再需要对 `brightness.h` 与 三维模式 各做一次。

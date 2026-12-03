@@ -1,4 +1,4 @@
-"""HiStream RT project configuration on prepared mesh or volume geometry."""
+"""stream-engine RT project configuration on prepared mesh or volume geometry."""
 from __future__ import annotations
 
 import json
@@ -70,7 +70,7 @@ def _bands(sensor):
         last = _value(sensor, "bandEnd", 2500)
         step = _value(sensor, "bandStep", 10)
         if not np.isfinite([first, last, step]).all() or step <= 0 or first <= 0 or last < first:
-            raise ValueError("invalid HiStream continuous wavelength range")
+            raise ValueError("invalid stream-engine continuous wavelength range")
         count = int(np.floor((last - first) / step + 1e-9)) + 1
         capacity = max(800 - len(set(map(_nm, custom))), 0)
         merged.extend(first + np.arange(min(count, capacity)) * step)
@@ -97,7 +97,7 @@ def _camera(sensor, scene, control, samples_per_axis, *, jitter=False):
     origin = jnp.asarray((_value(scene, "offsetX", 0.0), _value(scene, "offsetZ", 0.0), _value(scene, "offsetY", 0.0)))
     if projection == "perspective":
         if sensor.get("cruiseEnabled") or control.get("uavTraverse"):
-            raise ValueError("select a HiStream cruise view_index, render the view sequence or supply a RayBundle")
+            raise ValueError("select a stream-engine cruise view_index, render the view sequence or supply a RayBundle")
         eye = origin + jnp.array((_value(sensor, "positionX", 0.5 * width), altitude, _value(sensor, "positionY", 0.5 * depth)))
         fov = np.clip(_value(sensor, "fov", 60.0), 0.1, 120.0)
         # The native perspective camera keeps the horizon level, with north
@@ -107,7 +107,7 @@ def _camera(sensor, scene, control, samples_per_axis, *, jitter=False):
         return perspective_rays(eye, eye - outgoing, resolution, fov, up=up,
                                 samples_per_axis=samples_per_axis), sampler
     if projection != "parallel" or sensor.get("principalPlane") or sensor.get("hemisphere"):
-        raise ValueError("select a HiStream view_index, render the view sequence or supply a RayBundle")
+        raise ValueError("select a stream-engine view_index, render the view sequence or supply a RayBundle")
     center = origin + jnp.array((0.5 * width, 0.0, 0.5 * depth))
     radius = float(np.linalg.norm([width, depth, _value(scene, "height", 30.0)]))
     # Native writeOrthImage maps viewing rays back to a ground grid with
@@ -134,7 +134,7 @@ def _imported_spectrum(path):
     rows = [_numbers(line.split("#", 1)[0]) for line in path.read_text(encoding="utf-8-sig").splitlines()]
     rows = [row for row in rows if row]
     if len(rows) not in (2, 3) or len(rows[0]) < 2 or len({len(row) for row in rows}) != 1:
-        raise ValueError(f"invalid HiStream spectrum file {path}")
+        raise ValueError(f"invalid stream-engine spectrum file {path}")
     wavelengths, reflectance = (np.asarray(row) for row in rows[:2])
     wavelengths = np.where(wavelengths <= 50.0, wavelengths * 1000.0, wavelengths)
     order = np.argsort(wavelengths)
@@ -163,14 +163,14 @@ def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
         diameter, air_space, thickness = parameters[:3]
         if (not np.all(np.isfinite(parameters)) or min(parameters) < 0.0 or diameter <= 0.0 or
                 not 0.0 < air_space <= 0.5 or not 1.0 <= thickness <= 10.0):
-            raise ValueError("invalid HiStream LIBERTY needle parameters")
+            raise ValueError("invalid stream-engine LIBERTY needle parameters")
     elif kind == "bsm":
         names = (("BSMBrightness", 0.5), ("BSMlat", 25), ("BSMlon", 45), ("SMC", 25))
         parameters = [_value(params, name, default) for name, default in names]
     elif kind == "imported":
         name = record.get("fileName")
         if not name:
-            raise ValueError("an imported HiStream spectrum requires fileName")
+            raise ValueError("an imported stream-engine spectrum requires fileName")
         source, reflectance, transmittance = _imported_spectrum(_asset(name, base, assets_root))
     else:
         if not source:
@@ -182,7 +182,7 @@ def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
             if len(values) == len(source):
                 return values[order]
             if len(values) > 1:
-                raise ValueError("custom HiStream spectra need one value per custom wave or one constant")
+                raise ValueError("custom stream-engine spectra need one value per custom wave or one constant")
             return values
 
         reflectance, transmittance = aligned(reflectance), aligned(transmittance)
@@ -206,7 +206,7 @@ def _spectra(names, config, wavelengths, custom, base, assets_root, tables, sett
     liberty_tables = None
     for name in dict.fromkeys(names):
         if name not in by_name:
-            raise ValueError(f"unknown HiStream spectrum {name!r}")
+            raise ValueError(f"unknown stream-engine spectrum {name!r}")
         kind, material = _material(by_name[name], custom, base, assets_root, options.get("specularEnabled", True))
         if kind in ("prospect", "bsm") and tables is None:
             tables = make_tables(settings=settings)
@@ -240,10 +240,10 @@ def _temperatures(geometry, config, settings):
         return tuple(jnp.where(ground, defaults["ground_temperature_" + tag], defaults["object_temperature_" + tag])
                      for tag in ("sunlit", "shaded"))
     if len(names) != len(geometry.vertices):
-        raise ValueError("one HiStream thermal name is required per triangle")
+        raise ValueError("one stream-engine thermal name is required per triangle")
     definitions = {item["name"]: item for item in config.get("thermals", [])}
     if any(name not in definitions for name in names):
-        raise ValueError("prepared triangle references an unknown HiStream thermal material")
+        raise ValueError("prepared triangle references an unknown stream-engine thermal material")
     return tuple(jnp.asarray([_value(definitions[name], key, defaults["object_temperature_" + tag])
                               for name in names]) for tag, key in
                  (("sunlit", "sunlitTemperature"), ("shaded", "shadedTemperature")))
@@ -273,27 +273,29 @@ _ENGINE_MODES = {"facetrt": "eFacetRT", "faceteb": "eFacetEB", "voxelrt": "eVoxe
 
 def _project_config(project, mode=None):
     if not isinstance(project, dict):
-        raise ValueError("expected a HiStream project JSON object")
-    project_format = project.get("format", "histream-project")
-    if project_format == "stream-engine-project":
+        raise ValueError("expected a stream-engine project JSON object")
+    # 场景工程与引擎输入同名（stream-engine-project），按结构区分：引擎输入有 modes、没有 configuration。
+    project_format = project.get("format", "stream-engine-project")
+    if project_format == "stream-engine-project" and "configuration" not in project:
         version, modes = project.get("schemaVersion"), project.get("modes")
         if type(version) is not int or version != 1 or not isinstance(modes, dict):
             raise ValueError("expected a stream-engine-project version 1 with a modes object")
         selected = project.get("mode") if mode is None else next(
             (key for key, legacy in _ENGINE_MODES.items() if mode in (key, legacy)), None)
         if not isinstance(selected, str) or selected not in _ENGINE_MODES:
-            raise ValueError("the engine project needs a HiStream solver mode")
+            raise ValueError("the engine project needs a stream-engine solver mode")
         entry = modes.get(selected)
         config = entry.get("configuration") if isinstance(entry, dict) else None
         if not isinstance(config, dict):
             raise ValueError(f"the engine project needs an object at modes.{selected}.configuration")
         return _ENGINE_MODES[selected], config
-    if project_format == "histream-project":
+    if project_format in ("stream-engine-project", "stream-engine-scene", "histream-project"):
         return project.get("mode") if mode is None else mode, project["configuration"]
     if project_format == "stream-studio-project":
-        engine = project.get("engines", {}).get("histream")
+        engines = project.get("engines") or {}
+        engine = engines.get("scene", engines.get("histream"))
         if not engine:
-            raise ValueError("the StreamStudio project needs a HiStream engine configuration")
+            raise ValueError("the StreamStudio project needs a stream-engine engine configuration")
         shared = project.get("shared") or {}
         observation = shared.get("observation") or {}
         sensor = {**(engine.get("sensor") or {}), **{key: observation[key] for key in ("vza", "vaa") if key in observation}}
@@ -311,12 +313,12 @@ def _project_config(project, mode=None):
             **engine, "sensor": sensor, "scene": scene, "light": shared.get("sky"),
             "atmosphere": shared.get("atmosphere"), "meteo": meteo,
         }
-    raise ValueError("expected a HiStream or StreamStudio project JSON file")
+    raise ValueError("expected a stream-engine or StreamStudio project JSON file")
 
 
 def _geometry(project_path, config, mode, assets_root, ground_resolution, max_voxel_cells, settings):
     if mode not in ("eFacetRT", "eVoxelRT", "eRaytracing", "eFacetEB", "eVoxelEB"):
-        raise ValueError("project mode has no HiStream geometry adapter")
+        raise ValueError("project mode has no stream-engine geometry adapter")
     voxel = mode in ("eVoxelRT", "eVoxelEB")
     band = int((config.get("scene") or {}).get("demBand") or 1)
     mesh = load_project_mesh(config, project_path.parent, assets_root, voxel=voxel, dem_band=band,
@@ -325,8 +327,8 @@ def _geometry(project_path, config, mode, assets_root, ground_resolution, max_vo
         voxel_settings = default_settings("ve") if settings is None else settings
         prepared = prepare_voxels(mesh, config, max_cells=max_voxel_cells, settings=voxel_settings)
         control = config.get("control") or {}
-        lod_table = control.get("hexLodTable") or os.environ.get("HISTREAM_HEX_LOD_TABLE")
-        cone_mode = control.get("hexCone") or os.environ.get("HISTREAM_HEX_CONE")
+        lod_table = control.get("hexLodTable") or os.environ.get("STREAM_ENGINE_HEX_LOD_TABLE", os.environ.get("HISTREAM_HEX_LOD_TABLE"))
+        cone_mode = control.get("hexCone") or os.environ.get("STREAM_ENGINE_HEX_CONE", os.environ.get("HISTREAM_HEX_CONE"))
         if cone_mode and (cone_mode != "lod" or lod_table is None):
             raise ValueError("HEX cone mode must be 'lod' and requires a HEX_LOD_V1 table")
         if lod_table is None:
@@ -417,7 +419,7 @@ def render_histream_rt(path, geometry: PreparedTriangles | PreparedVoxels | None
                        assets_root=None, samples_per_axis=None, spectral_dni=None, spectral_dhi=None,
                        sensor_atmosphere=None, settings=None, ground_resolution=256, max_voxel_cells=5_000_000,
                        view_index=None, **render_options) -> RTProjectImage:
-    """Render a HiStream JSON configuration using project assets or supplied world geometry.
+    """Render a stream-engine JSON configuration using project assets or supplied world geometry.
 
     Select a configured multi-look or cruise frame with `view_index`, or
     use `render_histream_rt_views` for the sequence. Explicit rays remain
@@ -512,7 +514,7 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
                                       model=atmosphere.get("model") or "midlatitude-summer",
                                       aerosol=atmosphere.get("aerosol") or "rural")
         if lut is None:
-            raise ValueError("the enabled HiStream atmosphere LUT or model pair is unavailable")
+            raise ValueError("the enabled stream-engine atmosphere LUT or model pair is unavailable")
         if cache is not None:
             cache["atmosphere"] = lut
         sensor_atmosphere = SensorAtmosphere(_value(sensor, "height", 3000.0), lut,
@@ -571,7 +573,7 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
                          sensor_atmosphere=sensor_atmosphere, settings=settings, **options)
     else:
         if len(geometry.spectrum_names) != len(geometry.vertices):
-            raise ValueError("one HiStream spectrum name is required per triangle")
+            raise ValueError("one stream-engine spectrum name is required per triangle")
         mesh_fields = None if cache is None else cache.get("mesh_fields")
         if mesh_fields is None:
             indices = {name: i for i, name in enumerate(names)}

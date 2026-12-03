@@ -1,4 +1,4 @@
-"""HiStream FacetEB project files to prepared JAX energy and sensor inputs."""
+"""stream-engine FacetEB project files to prepared JAX energy and sensor inputs."""
 from __future__ import annotations
 
 import json
@@ -411,7 +411,7 @@ def _camera_atmosphere(config, sensor, project_path, assets_root):
         model=atmosphere.get("model") or "midlatitude-summer", aerosol=atmosphere.get("aerosol") or "rural",
     )
     if lut is None:
-        raise ValueError("the enabled HiStream atmosphere LUT or model pair is unavailable")
+        raise ValueError("the enabled stream-engine atmosphere LUT or model pair is unavailable")
     return SensorAtmosphere(_value(sensor, "height", 3000.0), lut,
                             np.clip(_value(atmosphere, "waterVapor", 2.0), 0.5, 5.0),
                             np.clip(_value(atmosphere, "visibility", 23.0), 10.0, 50.0))
@@ -427,7 +427,7 @@ def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=Non
     path = Path(path)
     mode, config = _project_config(json.loads(path.read_text(encoding="utf-8-sig")))
     if mode != "eFacetEB":
-        raise ValueError("prepare_facet_eb_project needs an eFacetEB HiStream configuration")
+        raise ValueError("prepare_facet_eb_project needs an eFacetEB stream-engine configuration")
     control, sensor_config, scene_config = (config.get(key) or {} for key in ("control", "sensor", "scene"))
     if sun_raster_size == "native":
         large = max(_value(scene_config, "x", 0.), _value(scene_config, "y", 0.)) >= 1000.

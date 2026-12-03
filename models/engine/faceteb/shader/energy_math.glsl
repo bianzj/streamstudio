@@ -151,7 +151,7 @@ float collatz(uint f,float t,float par,float vapor,float depth) {
         molarConductance=max(molarConductance,1.6lf*a/(csPpm-minCiPpm));
     }
     // 摩尔导度（mol m-2 s-1）→ 速度导度（m s-1）：除以空气摩尔浓度 n_air = ρ_air/M_air；其倒数即气孔阻力。
-    // 2026-11-28 HiStream / STREAM 统一：原为乘 R·T/p（干空气），改为与 STREAM、Farquhar、VoxelEB 相同的 ρ_air/M_air。
+    // 2026-11-28 stream-engine / STREAM 统一：原为乘 R·T/p（干空气），改为与 STREAM、Farquhar、VoxelEB 相同的 ρ_air/M_air。
     double conductance=molarConductance*0.02896lf/double(pc.rho);
     return conductance>0.0lf?float(clamp(1.0lf/conductance,1.0lf,625000.0lf)):625000.0;
 }

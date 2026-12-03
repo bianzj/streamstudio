@@ -396,7 +396,7 @@ def farquhar(leaf: LeafParams, temperature, par, relative_humidity, pressure, re
 
     Closed form (no iteration): Ci follows from Ball-Berry directly. ``gross`` is floored at 0 like the engine's result.
 
-    The same photosynthesis model exists twice in HiStream: ``facetrt/leafbiochemistry.h`` (FacetEB, ``variant="fe"``) and
+    The same photosynthesis model exists twice in stream-engine: ``facetrt/leafbiochemistry.h`` (FacetEB, ``variant="fe"``) and
     ``shader/voxeleb/biochemical_m12.comp`` (VoxelEB, ``variant="ve"``). Their assimilation is identical (checked against
     both); they differ in how the stomatal resistance is formed from it: ``fe`` adds the residual conductance
     ``ball_berry0`` and returns ``1 / conductance`` clamped to [rs_min, rs_max]; ``ve`` is the shader's

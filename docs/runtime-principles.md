@@ -29,7 +29,7 @@ Stream Studio 的技术文档分为三类，各管一件事，互不重复：
 | --- | --- | --- |
 | 1 | 平台与进程架构：桌面/Web 两种形态、本地 HTTP API、后台线程、目录与环境变量、构建与部署 | desktop/、server.mjs、server/task-pool.mjs |
 | 2 | 三维工程数据模型与一次运行的完整生命周期 | project-schema.js、server.mjs |
-| 3 | HiStream 模式的启动、场景构建、RayTracing 与 VoxelRT | `models/engine/{shared,raytracing,voxelrt}` |
+| 3 | stream-engine 模式的启动、场景构建、RayTracing 与 VoxelRT | `models/engine/{shared,raytracing,voxelrt}` |
 | 4 | FacetRT、FacetEB、VoxelEB 的求解流程与耦合迭代 | `models/engine/{facetrt,faceteb,voxeleb}` |
 | 5 | STREAM 影像模式的配置、强迫数据、运行流程 | `models/engine/{pixelrt,pixeleb}`、`server/stream` |
 | 6 | 结果数据、前端运行机制、质量保障与检查清单 | server.mjs、src/renderer |
@@ -44,7 +44,7 @@ Stream Studio 的技术文档分为三类，各管一件事，互不重复：
 
 | 工作流 | 可执行文件 | 面向对象 | 工程格式 | 驱动路径 |
 | --- | --- | --- | --- | --- |
-| HiStream（三维高分辨率） | `stream-engine.exe` | 三维场景（面元/体元）的光谱辐射与能量平衡 | `stream-studio-project` | `/api/run`（server.mjs） |
+| stream-engine（三维高分辨率） | `stream-engine.exe` | 三维场景（面元/体元）的光谱辐射与能量平衡 | `stream-studio-project` | `/api/run`（server.mjs） |
 | STREAM（影像级） | `stream-engine.exe` | 遥感像元尺度的辐射传输与能量平衡，含同化与反演 | `stream-studio-project`，兼容 `stream-image-project` v2 | `/api/stream/*`（server/stream） |
 
 #### 0.4.2 一次运行的数据流（总览）
@@ -72,11 +72,11 @@ Stream Studio 的技术文档分为三类，各管一件事，互不重复：
 
 | 模式 | 引擎 | 一句话 | 详述 |
 | --- | --- | --- | --- |
-| RayTracing | HiStream | 基于网格（OBJ）的 Vulkan 光线追踪成像；唯一支持镜面反射表面的模式 | 第 3 章 |
-| VoxelRT | HiStream | 体元辐射传输成像（含光学与热红外） | 第 3 章 |
-| FacetRT | HiStream | 面元辐射传输，无温度演化 | 第 4 章 |
-| FacetEB | HiStream | 面元辐射传输 + 能量平衡，逐气象节点 | 第 4 章 |
-| VoxelEB | HiStream | 体元辐射传输 + 能量平衡，逐气象节点 | 第 4 章 |
+| RayTracing | stream-engine | 基于网格（OBJ）的 Vulkan 光线追踪成像；唯一支持镜面反射表面的模式 | 第 3 章 |
+| VoxelRT | stream-engine | 体元辐射传输成像（含光学与热红外） | 第 3 章 |
+| FacetRT | stream-engine | 面元辐射传输，无温度演化 | 第 4 章 |
+| FacetEB | stream-engine | 面元辐射传输 + 能量平衡，逐气象节点 | 第 4 章 |
+| VoxelEB | stream-engine | 体元辐射传输 + 能量平衡，逐气象节点 | 第 4 章 |
 | STREAM RT | STREAM | 影像级辐射传输（组分温度为输入） | 第 5 章 |
 | STREAM EB | STREAM | 影像级能量平衡（气象强迫驱动） | 第 5 章 |
 
@@ -84,7 +84,7 @@ Stream Studio 的技术文档分为三类，各管一件事，互不重复：
 
 | 项 | 约定 | 备注 |
 | --- | --- | --- |
-| 三维坐标 | +X 北、+Y 上、+Z 东；工程与位置文件中的 (x, y, z) 为（北、东、高） | models/histream/src/base/scene.cpp:22-25；工程 `scene.y` 对应运行时 Z 轴 |
+| 三维坐标 | +X 北、+Y 上、+Z 东；工程与位置文件中的 (x, y, z) 为（北、东、高） | models/engine/shared/geometry/scene.cpp:22-25；工程 `scene.y` 对应运行时 Z 轴 |
 | 温度 | 对外接口多为 K；体元土壤历史缓冲以 ℃ 存储，着色器内部有换算 | 具体见第 4 章 |
 | 波长 | nm；热红外与光学分界为 2.5 μm | 第 3 章 |
 | 路径 | 引擎侧经窄字符接口读取，**中文/非 ANSI 路径可能打开失败** | 第 3、7 章；运行用例请放在全英文可写路径 |
@@ -100,7 +100,7 @@ Stream Studio 的技术文档分为三类，各管一件事，互不重复：
 Stream Studio 由四类部件组成：
 
 1. **界面（渲染层）**：源码 `src/renderer`，由 Vite 构建到 `gui/`（vite.config.js:19-20,35）。界面只通过 HTTP `/api/*` 与 SSE 事件流和服务端通信（src/renderer/src/web-api.js:74-126）。
-2. **Node 服务端**：`server.mjs` 单文件加 `server/*.mjs`、`server/stream/*.mjs`。它既是 HTTP 服务、SSE 广播源，也是 HiStream 引擎子进程的调度者，同时又被自己加载为后台工作线程脚本（server.mjs:5596-5643）。
+2. **Node 服务端**：`server.mjs` 单文件加 `server/*.mjs`、`server/stream/*.mjs`。它既是 HTTP 服务、SSE 广播源，也是 stream-engine 引擎子进程的调度者，同时又被自己加载为后台工作线程脚本（server.mjs:5596-5643）。
 3. **计算引擎（原生子进程）**：各工作台由服务端启动 `stream-engine.exe`。三维任务通过活动子进程互斥，影像任务由串行队列调度。
 4. **桌面外壳（仅桌面模式）**：Electron 主进程 `desktop/main.mjs`、预加载脚本 `desktop/preload.cjs`、服务进程入口 `desktop/server-process.mjs`、监听辅助 `desktop/local-server.mjs`、设置存储 `desktop/settings.mjs`。
 
@@ -167,7 +167,7 @@ dev.mjs ─ spawn → node server.mjs --api-only   (仅 /api，4173)
 app 启动
  ├─ app.setName('Stream Studio')；userData = %APPDATA%\Stream Studio（有 APPDATA 时）
  ├─ requestSingleInstanceLock  失败 → app.quit()
- ├─ migrateLegacyUserData()   旧 %APPDATA%\HiStream Studio → 新目录（仅一次）
+ ├─ migrateLegacyUserData()   旧 %APPDATA%\Stream Studio → 新目录（仅一次）
  └─ whenReady → createWindow():
       1. root = resourceRoot()；dataRoot = %LOCALAPPDATA%\StreamStudio（无则回退 userData）
       2. startServerProcess(serverEnvironment(root,dataRoot))   ≤30 s 等 listening
@@ -241,7 +241,7 @@ app 启动
 
 #### 1.3.7 退出与进程清理
 
-第一次 `before-quit` 被阻止，调用 `stopServerProcess` 发送 `shutdown`；服务进程内 `shutdown()` 依次：`stopEngines()` → 拒绝等待中的对话框请求 → `server.close` 并 `closeAllConnections()`（断开 SSE）→ 退出（desktop/server-process.mjs:35-45）。`stopEngines()` 终止出图线程、线程池、HiStream 引擎进程树（Windows 用 `taskkill /T /F`）并关闭 STREAM 服务（server.mjs:5652-5662）。主进程 `exit` 事件另有兜底，强杀仍存活的服务进程树（desktop/main.mjs:117-120）。非 Windows 平台 `killProcessTree` 只杀该 pid 本身（desktop/main.mjs:125-132）。
+第一次 `before-quit` 被阻止，调用 `stopServerProcess` 发送 `shutdown`；服务进程内 `shutdown()` 依次：`stopEngines()` → 拒绝等待中的对话框请求 → `server.close` 并 `closeAllConnections()`（断开 SSE）→ 退出（desktop/server-process.mjs:35-45）。`stopEngines()` 终止出图线程、线程池、stream-engine 引擎进程树（Windows 用 `taskkill /T /F`）并关闭 STREAM 服务（server.mjs:5652-5662）。主进程 `exit` 事件另有兜底，强杀仍存活的服务进程树（desktop/main.mjs:117-120）。非 Windows 平台 `killProcessTree` 只杀该 pid 本身（desktop/main.mjs:125-132）。
 
 ### 1.4 HTTP 服务
 
@@ -272,18 +272,18 @@ app 启动
 
 #### 1.4.3 SSE 事件流
 
-HiStream 事件流 `GET /api/events`：响应 `text/event-stream`，先写注释行 `: connected`，再推送一条 `{type:'status', running, pid, …当前运行信息}` 让重连的界面补同步；之后由 `emit()` 向 `clients` 集合广播 `data: <JSON>\n\n`，连接关闭时移出集合（server.mjs:4625-4634,748-752）。服务端发出的事件类型为 `status`、`started`、`stdout`、`stderr`、`error`、`closed`（server.mjs:5028-5294）。没有心跳；浏览器 `EventSource` 自动重连（src/renderer/src/web-api.js:126）。
+stream-engine 事件流 `GET /api/events`：响应 `text/event-stream`，先写注释行 `: connected`，再推送一条 `{type:'status', running, pid, …当前运行信息}` 让重连的界面补同步；之后由 `emit()` 向 `clients` 集合广播 `data: <JSON>\n\n`，连接关闭时移出集合（server.mjs:4625-4634,748-752）。服务端发出的事件类型为 `status`、`started`、`stdout`、`stderr`、`error`、`closed`（server.mjs:5028-5294）。没有心跳；浏览器 `EventSource` 自动重连（src/renderer/src/web-api.js:126）。
 
 STREAM 事件流 `GET /api/stream/events` 独立：先推 `status`，之后为 `job-queued`、`job-started`、`job-progress`、`job-log`、`job-closed`（server/stream/index.mjs:166,196,228,233,702-708）。
 
 #### 1.4.4 路由分类
 
-`api()` 先把请求交给 `streamService.handle`，未处理（返回 `false`）才继续匹配 HiStream 路由（server.mjs:4490-4492）。全部路由如下：
+`api()` 先把请求交给 `streamService.handle`，未处理（返回 `false`）才继续匹配 stream-engine 路由（server.mjs:4490-4492）。全部路由如下：
 
 | 类别 | 路由 | 说明 |
 | --- | --- | --- |
 | STREAM 服务 | `GET /api/stream/status`、`events`、`forcing/presets`；`POST /api/stream/` 下的 `run`、`stop`、`inspect`、`raster`、`runs`、`run-info`、`class-stats`、`project/open`、`project/save`、`era5/list`、`era5/register`、`era5/remove`、`forcing/preset`、`forcing/check`、`forcing/register`、`forcing/metadata/save`、`forcing/metadata/read`、`pick` | 路由表键为“方法 路径”，成功 200，异常 400 `{error}`（server/stream/index.mjs:658-714） |
-| 代理（histream-proxy） | `GET /api/histream-proxy/info`、`GET …/result`、`POST …/run` | 固定抓取帧的代理后端，不调用原生引擎；需环境变量清单（server.mjs:4494-4595） |
+| 代理（histream-proxy） | `GET /api/scene-proxy/info`、`GET …/result`、`POST …/run` | 固定抓取帧的代理后端，不调用原生引擎；需环境变量清单（server.mjs:4494-4595） |
 | 基础信息 | `GET /api/defaults`、`POST /api/help/open`、`GET /api/devices`、`GET /api/events` | `defaults` 返回引擎路径及存在性、当前工程、`runTimeoutSeconds`、`appVersion` 等，桌面主进程用它探测就绪（server.mjs:4598-4634） |
 | 示例 | `GET /api/examples`、`POST /api/examples/open` | 示例复制到用户目录后打开（server.mjs:4636-4650） |
 | 工程 | `POST /api/project/` 下的 `open`、`pick`、`create`、`save-as`、`save`、`tarp-cover`、`import-obj`、`import-meteo`、`import-dem`、`dem-info`、`import-spectrum`、`import-texture`、`distribution`、`read`；`GET /api/project/image` | 工程读写与资源导入（server.mjs:4652-4902） |
@@ -298,7 +298,7 @@ STREAM 事件流 `GET /api/stream/events` 独立：先推 `status`，之后为 `
 
 | 接口 | 允许范围 | 违反时 |
 | --- | --- | --- |
-| `/api/run` 的引擎 `executable` | 内置候选路径或 `STREAM_STUDIO_ENGINE_ALLOWLIST`（按系统路径分隔符分隔），Windows 比较忽略大小写并比较 realpath；缺省取内置引擎（server.mjs:196-211） | 抛错“不允许的 HiStream 引擎路径”（400） |
+| `/api/run` 的引擎 `executable` | 内置候选路径或 `STREAM_STUDIO_ENGINE_ALLOWLIST`（按系统路径分隔符分隔），Windows 比较忽略大小写并比较 realpath；缺省取内置引擎（server.mjs:196-211） | 抛错“不允许的 stream-engine 引擎路径”（400） |
 | `/api/results/read`、`/results/change` | `resultFilePathAllowed`：位于当前工程输出根；或其目录/上级目录带有效 `run-manifest.json`；或目录含 `faceteb.json`/`facetrt.json`/`scene_summary.json`（server.mjs:3036-3047） | 400“只能读取当前工程输出目录或已识别运行目录中的结果文件” |
 | `/api/results/list`、`/results/delete-all` | `resultDirectoryAllowed`：与任何工程输入文件/输入目录相交即拒绝；正在运行的输出目录拒绝；允许输出根、带运行清单的目录或其 `runs/` 下含有效运行目录者，`runs` 为符号链接则拒绝（server.mjs:3013-3029）；删除另拒绝磁盘根，且运行中拒绝（server.mjs:3470,5367） | 400 |
 | `/api/open` | 拒绝 UNC 路径；仅 Windows 实际调用 `explorer.exe`；路径须在当前工程、输出根、`<RESOURCE_ROOT>/assets` 或 `~/Documents/Stream Studio` 内（server.mjs:3051-3058,5452-5459） | 400 |
@@ -438,7 +438,7 @@ STREAM 事件流 `GET /api/stream/events` 独立：先推 `status`，之后为 `
 | `STREAM_STUDIO_MAX_RESULT_BYTES` | 8 GiB | `Number(值) \|\| 缺省` | 无 | server/facet-result.mjs:16 |
 | `STREAM_STUDIO_STREAM_TIMEOUT_MS` | 7 200 000（2 小时） | 有限且 ≥ 0 才采用，0 = 关闭看门狗；空字符串得 0，即关闭（据代码推得） | 无 | server/stream/index.mjs:43-45 |
 
-引擎侧变量：服务端启动 HiStream 时以 `{...process.env, HISTREAM_FACET_STEP_SYNC: '1'|'0'}` 作为子进程环境，FacetEB 为 `1`（逐节点握手），其余为 `0`，用户同名设置会被覆盖（server.mjs:5075-5078）。其余 `HISTREAM_*`（如 `HISTREAM_COMPUTE_BACKEND`、`HISTREAM_FACET_OUTPUT_FORMAT`、`HISTREAM_CPU_THREADS`）原样继承给引擎，由引擎自行读取（models/histream/src/base/engine.cpp:95；facetrt/facetrtcore.cpp:108,5801），其语义不在本章范围。STREAM 引擎子进程同样继承环境（server/stream/index.mjs:212）。
+引擎侧变量：服务端启动 stream-engine 时以 `{...process.env, STREAM_ENGINE_FACET_STEP_SYNC: '1'|'0'}` 作为子进程环境，FacetEB 为 `1`（逐节点握手），其余为 `0`，用户同名设置会被覆盖（server.mjs:5075-5078）。其余 `HISTREAM_*`（如 `STREAM_ENGINE_COMPUTE_BACKEND`、`STREAM_ENGINE_FACET_OUTPUT_FORMAT`、`STREAM_ENGINE_CPU_THREADS`）原样继承给引擎，由引擎自行读取（models/engine/shared/histream/engine.cpp:95；facetrt/facetrtcore.cpp:108,5801），其语义不在本章范围。STREAM 引擎子进程同样继承环境（server/stream/index.mjs:212）。
 
 ### 1.8 构建与部署产物
 
@@ -448,7 +448,7 @@ STREAM 事件流 `GET /api/stream/events` 独立：先推 `status`，之后为 `
 | --- | --- | --- |
 | `dev` | `node dev.mjs` | 后端 `--api-only` + Vite 开发服务器 |
 | `build` / `build:gui` | `vite build` | 把 `src/renderer` 构建到 `gui/`，`emptyOutDir:true` 每次先清空 `gui/`，故 `gui/` 内不要手放文件（vite.config.js:35-37） |
-| `build:engine` | `powershell … tools/build-engine.ps1` | CMake 构建两个引擎并写 `build-manifest.json` |
+| `build:engine` | `powershell … tools/build-engine.ps1` | CMake 构建 stream-engine并写 `build-manifest.json` |
 | `build:all` | `powershell … tools/build-all.ps1` | 先 `npm.cmd run build:gui`，再 `build-engine.ps1`，任一步失败即以其退出码退出（tools/build-all.ps1:23-27） |
 | `start` | `node server.mjs` | Web 模式 |
 | `desktop` | `electron .` | 桌面模式（开发） |
@@ -467,17 +467,17 @@ build-engine.ps1 [-Configuration Debug|Release(默认)] [-VcpkgRoot] [-DisableSt
  ├─ cmake：PATH 优先，否则在 Visual Studio 目录搜索
  ├─ CMake 一次配置：models/engine → build/engine
  ├─ 构建 stream-engine 并部署着色器、defined/、stream-defined/ 和运行库
- │     -DOUTPUT_PATH=models/bin_x64，Release 另加 -DHISTREAM_REQUIRE_USD=ON
+ │     -DOUTPUT_PATH=models/bin_x64，Release 另加 -DENGINE_REQUIRE_USD=ON
  │     可执行文件输出到 ${OUTPUT_PATH}/$<CONFIG>/
  └─ node tools/write-build-manifest.mjs models/bin_x64/<Configuration>
 ```
 见 `tools/build-engine.ps1` 和 `models/engine/cmake/`。
 
-`write-build-manifest.mjs` 写入 `build-manifest.json`（`kind:'stream-studio-build'`，`schemaVersion:1`）：应用版本、构建时间、git `commit` 与 `dirty`（git 不可用时只告警，`commit` 为空串、`dirty` 为 `null`）、`sourceTreeSha256`（对源码清单的 JSON 求 SHA-256；清单含 histream 与 stream 源码、着色器源、`src/renderer`、`server.mjs`、`server/*.mjs`、六个运行时 `tools/*.mjs` 和 `package.json`）、引擎 SHA-256、运行时附带二进制、已部署的 `.spv` 着色器二进制，以及“过期”（`staleShaderBinaries`，非本次构建产物）与“缺失”（`missingShaderBinaries`）列表（tools/write-build-manifest.mjs:41-56,67-114）。每次 HiStream 运行准备时，服务端读取引擎目录旁的该文件，把其路径、字节数、哈希、`applicationVersion`、`sourceTreeSha256` 记入运行清单的 `build` 字段，读取失败则标记 `unreadable:true`（server.mjs:371-377）。当前开发机的清单创建于 2026-11-26，`dirty` 为 `true`（models/bin_x64/Release/build-manifest.json:5-7）。
+`write-build-manifest.mjs` 写入 `build-manifest.json`（`kind:'stream-studio-build'`，`schemaVersion:1`）：应用版本、构建时间、git `commit` 与 `dirty`（git 不可用时只告警，`commit` 为空串、`dirty` 为 `null`）、`sourceTreeSha256`（对源码清单的 JSON 求 SHA-256；清单含 histream 与 stream 源码、着色器源、`src/renderer`、`server.mjs`、`server/*.mjs`、六个运行时 `tools/*.mjs` 和 `package.json`）、引擎 SHA-256、运行时附带二进制、已部署的 `.spv` 着色器二进制，以及“过期”（`staleShaderBinaries`，非本次构建产物）与“缺失”（`missingShaderBinaries`）列表（tools/write-build-manifest.mjs:41-56,67-114）。每次 stream-engine 运行准备时，服务端读取引擎目录旁的该文件，把其路径、字节数、哈希、`applicationVersion`、`sourceTreeSha256` 记入运行清单的 `build` 字段，读取失败则标记 `unreadable:true`（server.mjs:371-377）。当前开发机的清单创建于 2026-11-26，`dirty` 为 `true`（models/bin_x64/Release/build-manifest.json:5-7）。
 
 #### 1.8.3 运行时目录布局（`models/bin_x64/Release`）
 
-观察到的内容：`histream.exe`、`histream-usd.exe`、`stream.exe`；vcpkg 复制的各类 `*.dll`（GDAL、PROJ、netCDF、HDF5、USD、TBB、OpenCV 等）；子目录 `defined/`（气象、光谱、土壤等引擎输入，含 `meteo.txt`）、`shader/`（`facetrt`、`faceteb`、`voxelrt`、`voxeleb`、`RayTracing`、公共 GLSL）、`stream-defined/`（`classes.json`、`optipar_new.csv`、`Esun_.dat`、`Esky_.dat`）、`lavapipe/`（Mesa CPU Vulkan 驱动）、`proj/`、`usd/`；以及 `build-manifest.json`。该目录整体被 `.gitignore` 排除（.gitignore:32），由 `npm run build:engine` 产生。服务端依赖该目录中的 `defined/meteo.txt` 作为内置气象（server.mjs:335-336），`stream-defined` 的四个文件用于判断 STREAM `dataReady`（server/stream/index.mjs:127）。
+观察到的内容：`stream-engine.exe`、`stream-engine usd-import`、`stream-engine.exe`；vcpkg 复制的各类 `*.dll`（GDAL、PROJ、netCDF、HDF5、USD、TBB、OpenCV 等）；子目录 `defined/`（气象、光谱、土壤等引擎输入，含 `meteo.txt`）、`shader/`（`facetrt`、`faceteb`、`voxelrt`、`voxeleb`、`RayTracing`、公共 GLSL）、`stream-defined/`（`classes.json`、`optipar_new.csv`、`Esun_.dat`、`Esky_.dat`）、`lavapipe/`（Mesa CPU Vulkan 驱动）、`proj/`、`usd/`；以及 `build-manifest.json`。该目录整体被 `.gitignore` 排除（.gitignore:32），由 `npm run build:engine` 产生。服务端依赖该目录中的 `defined/meteo.txt` 作为内置气象（server.mjs:335-336），`stream-defined` 的四个文件用于判断 STREAM `dataReady`（server/stream/index.mjs:127）。
 
 #### 1.8.4 桌面安装包布局
 
@@ -509,24 +509,24 @@ build-engine.ps1 [-Configuration Debug|Release(默认)] [-VcpkgRoot] [-DisableSt
 3. `STREAM_STUDIO_DATA_ROOT` 仅用于 `/api/open` 回退，且其默认值（`%LOCALAPPDATA%\StreamStudio`）不在 `userOpenPathAllowed` 的允许范围内，该回退在 Windows 上的实际表现待核实（server.mjs:5451,5457,3051-3058）。
 4. 服务进程崩溃后窗口重新载入页面时当前工程的恢复方式（界面是否自动重新打开工程）待核实（desktop/main.mjs:298）。
 
-## 2. 工程数据模型与运行生命周期（HiStream）
+## 2. 工程数据模型与运行生命周期（stream-engine）
 
-本章描述三维引擎 HiStream 一侧“程序实际如何运行”：磁盘上的工程文件是什么形态、如何被规范化与校验、一次“运行”从点击到终态经过哪些步骤、产生哪些文件。物理方程见《理论手册》，界面操作见《用户手册》，本章只陈述代码行为。每条关键事实后括号内为“仓库相对路径:行号”；无法由代码确认者标“待核对”。
+本章描述三维引擎 stream-engine 一侧“程序实际如何运行”：磁盘上的工程文件是什么形态、如何被规范化与校验、一次“运行”从点击到终态经过哪些步骤、产生哪些文件。物理方程见《理论手册》，界面操作见《用户手册》，本章只陈述代码行为。每条关键事实后括号内为“仓库相对路径:行号”；无法由代码确认者标“待核对”。
 
 涉及的组件与职责：
 
 | 组件 | 文件 | 职责 |
 |---|---|---|
 | 工程模型 | `src/renderer/src/project-schema.js` | 常量、默认工程、规范化 `normalizeProject`、校验 `validateProject`；前端、服务端、tools 共用（`src/renderer/src/project-schema.js:1-21`） |
-| 统一工程转换 | `src/renderer/src/project-unified.js` | `stream-studio-project` 与旧 `histream-project` 互转（`src/renderer/src/project-unified.js:1-16`） |
+| 统一工程转换 | `src/renderer/src/project-unified.js` | `stream-studio-project` 与旧 `stream-engine-project` 互转（`src/renderer/src/project-unified.js:1-16`） |
 | 服务端 | `server.mjs` | 工程读写、预检、隔离运行目录、spawn 引擎、SSE、结果后处理（`server.mjs:1-28`） |
 | 运行时场景 | `tools/runtime-scene.mjs` | 运行前筛选实例、预裁切 OBJ、路径绝对化、偏移归零（`tools/runtime-scene.mjs:1-22`） |
-| 引擎 | `models/histream/src/main.cpp` 等 | 命令行入口、读 `project.json`、计算、退出码（`models/histream/src/main.cpp:1-15`） |
+| 引擎 | `models/engine/main.cpp` 等 | 命令行入口、读 `project.json`、计算、退出码（`models/engine/main.cpp:1-15`） |
 
 总体数据流：
 
 ```
-project.json(磁盘) ──readProject/normalizeProject──► 内存 histream-project 对象
+project.json(磁盘) ──readProject/normalizeProject──► 内存 stream-engine-project 对象
       │                                                   │ validateProject
       │ copy                                              ▼
       ▼                                        createIsolatedRun（runs/<runId>/）
@@ -536,7 +536,7 @@ source-project.json                                       │
                                                           │ cp
                                                           ▼
                                        runs/<runId>/input/project.json (+位置/OBJ/气象)
-                                                          │ spawn histream.exe <mode> <input/project.json> [结果JSON]
+                                                          │ spawn stream-engine.exe <mode> <input/project.json> [结果JSON]
                                                           ▼
                     stdout/stderr ──SSE──► 浏览器；FacetEB 另有 stdin 握手
                                                           │ 退出
@@ -551,11 +551,11 @@ source-project.json                                       │
 | 形态 | `format` | `schemaVersion` | 谁读写 |
 |---|---|---|---|
 | 统一工程 | `stream-studio-project`（`src/renderer/src/project-unified.js:40`） | 1（`src/renderer/src/project-unified.js:41`） | 磁盘上的权威形态；服务端保存时总是写它（`server.mjs:2502-2513`） |
-| HiStream 工程（旧形态） | `histream-project`（`src/renderer/src/project-schema.js:28`） | 当前 6（`src/renderer/src/project-schema.js:27`） | 前端/GUI 的内存形态；也是**引擎唯一接受的输入形态**（`models/histream/src/base/projectjson.cpp:106-112`） |
+| stream-engine 工程（旧形态） | `stream-engine-project`（`src/renderer/src/project-schema.js:28`） | 当前 6（`src/renderer/src/project-schema.js:27`） | 前端/GUI 的内存形态；也是**引擎唯一接受的输入形态**（`models/engine/shared/io/projectjson.cpp:106-112`） |
 
-统一工程把两个引擎的输入放进一个文件：`shared`（地理、DEM、时间、天空与大气、观测角、输出、计算设备）、`engines.histream`（三维场景独有输入）、`engines.stream`（遥感影像独有输入）（`src/renderer/src/project-unified.js:18-30`）。引擎二进制不认识统一格式，读写两侧在边界上互转（`src/renderer/src/project-unified.js:26-29`）。格式识别 `projectFormatOf`：`format` 为统一格式 → unified；`kind` 为 `stream-image-project`/`stream-scene-project` → STREAM；`format` 为 `histream-project` 或存在 `configuration` → histream（`src/renderer/src/project-unified.js:68-75`）。
+统一工程把两类工作台的输入放进一个文件：`shared`（地理、DEM、时间、天空与大气、观测角、输出、计算设备）、`engines.scene`（三维场景独有输入）、`engines.stream`（遥感影像独有输入）（`src/renderer/src/project-unified.js:18-30`）。引擎二进制不认识统一格式，读写两侧在边界上互转（`src/renderer/src/project-unified.js:26-29`）。格式识别 `projectFormatOf`：`format` 为统一格式 → unified；`kind` 为 `stream-image-project`/`stream-scene-project` → STREAM；`format` 为 `stream-engine-project` 或存在 `configuration` → 三维场景（`src/renderer/src/project-unified.js:68-75`）。
 
-HiStream 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，`src/renderer/src/project-unified.js:379-438`）：
+stream-engine 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，`src/renderer/src/project-unified.js:379-438`）：
 
 | 旧工程字段 | 统一工程位置 |
 |---|---|
@@ -567,9 +567,9 @@ HiStream 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，
 | `sensor.vza / vaa` | `shared.observation.vza / vaa` |
 | `control.cpuThreads / gpu / computeBackend` | `shared.compute.cpuThreads / device / backend` |
 | `atmosphere` | `shared.atmosphere` |
-| 其余（scene、sensor、control、fluid、objects、spectra、canopies、thermals、materials、meteo 的其余字段、mode） | `engines.histream.*` |
+| 其余（scene、sensor、control、fluid、objects、spectra、canopies、thermals、materials、meteo 的其余字段、mode） | `engines.scene.*` |
 
-光谱波段 `sensor.bands` 刻意留在 `engines.histream.sensor`，不进共享层，因为 HiStream 的渲染波长列表与 STREAM 的带响应函数语义不同（`src/renderer/src/project-unified.js:31-33`）。
+光谱波段 `sensor.bands` 刻意留在 `engines.scene.sensor`，不进共享层，因为 stream-engine 的渲染波长列表与 STREAM 的带响应函数语义不同（`src/renderer/src/project-unified.js:31-33`）。
 
 #### 2.1.2 读取（readProject）
 
@@ -579,7 +579,7 @@ HiStream 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，
 
 #### 2.1.3 写入（writeProject）与旧文件备份
 
-`writeProject`：`normalizeProject` → `normalizeStoredProjectPaths`（资源路径转存储形式）→ 刷新 `updatedAt`；磁盘上已是统一工程则只替换 HiStream 段（保留 STREAM 段）；否则先备份旧文件为 `project.v<schemaVersion>.json`（已存在不覆盖，失败不抛出），再整体转换为统一格式写入（`server.mjs:2502-2513`、`server.mjs:2468-2479`）。写入为原子操作：先写 `.tmp` 再 rename（`server.mjs:2482-2492`）。因此**首次保存后磁盘上的 project.json 即为统一格式**，而送给引擎的运行时 `input/project.json` 则由 `stringifyProject` 重新生成为 `histream-project` 格式（见 2.5.4）。
+`writeProject`：`normalizeProject` → `normalizeStoredProjectPaths`（资源路径转存储形式）→ 刷新 `updatedAt`；磁盘上已是统一工程则只替换 stream-engine 段（保留 STREAM 段）；否则先备份旧文件为 `project.v<schemaVersion>.json`（已存在不覆盖，失败不抛出），再整体转换为统一格式写入（`server.mjs:2502-2513`、`server.mjs:2468-2479`）。写入为原子操作：先写 `.tmp` 再 rename（`server.mjs:2482-2492`）。因此**首次保存后磁盘上的 project.json 即为统一格式**，而送给引擎的运行时 `input/project.json` 则由 `stringifyProject` 重新生成为 `stream-engine-project` 格式（见 2.5.4）。
 
 路径存储规则 `projectStoredPath`：空串保持空；相对路径统一为正斜杠；位于工程目录内的绝对路径存为相对路径；其他绝对路径存为 Windows 绝对路径（`server.mjs:877-887`）。涉及字段：`outDir`、`meteo.path`、`scene.demFile`、各对象的 `fileName`/`positionFile`、各光谱的 `fileName` 及其 `physicalTexture/classTexture/opennessTexture.fileName`（`server.mjs:890-907`）。
 
@@ -587,18 +587,18 @@ HiStream 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，
 
 #### 2.1.4 与旧 XML 的关系
 
-历史上引擎读取 XML；当前引擎入口只接受名为 `project.json`、`format=histream-project`、`schemaVersion` 1–6、含 `configuration` 对象的文件（`models/histream/src/base/projectjson.cpp:95-96`、`models/histream/src/base/projectjson.cpp:106-115`；引擎侧上限常量 `kLatestProjectSchemaVersion = 6` 须与前端同步，`models/histream/src/base/projectjson.cpp:41`）。XML 现仅是引擎**内部**表示：
+历史上引擎读取 XML；当前引擎入口只接受名为 `project.json`、`format=stream-engine-project`、`schemaVersion` 1–6、含 `configuration` 对象的文件（`models/engine/shared/io/projectjson.cpp:95-96`、`models/engine/shared/io/projectjson.cpp:106-115`；引擎侧上限常量 `kLatestProjectSchemaVersion = 6` 须与前端同步，`models/engine/shared/io/projectjson.cpp:41`）。XML 现仅是引擎**内部**表示：
 
-- Voxel/RayTracing：`FileIO::readJson` 把 JSON 转成 XML 风格的配置结构（`models/histream/src/base/fileio_json.cpp:1-19`）。
-- Facet 两模式：`readTextFile` 对 `.json` 经 `facetInputView` 生成内存 XML 文本再用 `<tag>` 取值（`models/histream/src/facetrt/facetrtcore.cpp:4172-4179`）。
+- Voxel/RayTracing：`FileIO::readJson` 把 JSON 转成 XML 风格的配置结构（`models/engine/shared/io/fileio_json.cpp:1-19`）。
+- Facet 两模式：`readTextFile` 对 `.json` 经 `facetInputView` 生成内存 XML 文本再用 `<tag>` 取值（`models/engine/shared/physics/facetrtcore.cpp:4172-4179`）。
 - `project-schema.js` 中 `projectToXml` 仍可导出 `<HiStreamProject>` XML（`src/renderer/src/project-schema.js:1794-1850`），但服务端运行路径不调用它；仓库内仅 `tools/test-vehicle-parts.mjs` 引用（`tools/test-vehicle-parts.mjs:19`）。
-- `main.cpp` 的 `--builtin-example`（仅 eVoxelEB/eVoxelRT/eRaytracing）才使用引擎内置 XML 示例；空工程路径一律返回 64（`models/histream/src/main.cpp:135-149`）。
+- `main.cpp` 的 `--builtin-example`（仅 eVoxelEB/eVoxelRT/eRaytracing）才使用引擎内置 XML 示例；空工程路径一律返回 64（`models/engine/main.cpp:135-149`）。
 
 #### 2.1.5 与 USD 的关系
 
-每次 `/api/project/save` 成功后，在后台线程把工程镜像导出为同目录 `project.usd`（失败只在响应 `usd` 字段报告，不影响保存）（`server.mjs:4917-4927`、`server.mjs:5557-5559`）。`usd/sync.json` 记录本程序最近写出/导入的各 USD 文件 SHA-256；覆盖 `project.usd` 前若无记录、哈希不符或该文件是“导入”登记的，先复制为 `project.external-<时间戳>.usd`（`server.mjs:2643-2708`）。打开 `.usd/.usda/.usdc/.usdz`：同目录有 `project.json` 且 USD 哈希与同步记录一致则直接按工程打开；否则调用 `histream-usd.exe read` 导出 OBJ 与 `usd-import.json`，按清单生成对象与位置文件，已有工程先备份为 `project.before-usd-import-<时间戳>.json`（`server.mjs:2719-2775`）。USD 不参与引擎运行输入。
+每次 `/api/project/save` 成功后，在后台线程把工程镜像导出为同目录 `project.usd`（失败只在响应 `usd` 字段报告，不影响保存）（`server.mjs:4917-4927`、`server.mjs:5557-5559`）。`usd/sync.json` 记录本程序最近写出/导入的各 USD 文件 SHA-256；覆盖 `project.usd` 前若无记录、哈希不符或该文件是“导入”登记的，先复制为 `project.external-<时间戳>.usd`（`server.mjs:2643-2708`）。打开 `.usd/.usda/.usdc/.usdz`：同目录有 `project.json` 且 USD 哈希与同步记录一致则直接按工程打开；否则调用 `stream-engine usd-import` 导出 OBJ 与 `usd-import.json`，按清单生成对象与位置文件，已有工程先备份为 `project.before-usd-import-<时间戳>.json`（`server.mjs:2719-2775`）。USD 不参与引擎运行输入。
 
-### 2.2 HiStream 工程数据模型（schemaVersion = 6）
+### 2.2 stream-engine 工程数据模型（schemaVersion = 6）
 
 #### 2.2.1 顶层与计算模式
 
@@ -606,11 +606,11 @@ HiStream 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，
 
 | 模式 | 界面名称 | 求解特征 |
 |---|---|---|
-| eRaytracing | 简单光线追踪（`src/renderer/src/main.js:6449`） | 逐观测角追踪，输出 ENVI→TIFF，无时间节点（`models/histream/src/raytracing/raytracing.cpp:598-621`） |
-| eVoxelRT | 体元辐射传输（`src/renderer/src/main.js:6448`） | 逐观测角/航点，输出 ENVI→TIFF（`models/histream/src/voxelrt/voxelrt.cpp:303-343`） |
-| eVoxelEB | 体元辐射传输与能量平衡 | 对 `[start,end)` 内每个气象节点做能量平衡再观测，ENVI→TIFF（`models/histream/src/voxeleb/voxeleb.cpp:490-611`） |
-| eFacetRT | 面元辐射传输 | 单次求解，写 `facetrt.json`，服务端转 TIFF（`models/histream/src/facetrt/facetrtcore.cpp:5823-5876`） |
-| eFacetEB | 面元能量平衡 | 逐节点耦合迭代，支持 stdin 握手逐节点出图（`models/histream/src/facetrt/facetrtcore.cpp:9206-9217`） |
+| eRaytracing | 简单光线追踪（`src/renderer/src/main.js:6449`） | 逐观测角追踪，输出 ENVI→TIFF，无时间节点（`models/engine/raytracing/raytracing.cpp:598-621`） |
+| eVoxelRT | 体元辐射传输（`src/renderer/src/main.js:6448`） | 逐观测角/航点，输出 ENVI→TIFF（`models/engine/voxelrt/voxelrt.cpp:303-343`） |
+| eVoxelEB | 体元辐射传输与能量平衡 | 对 `[start,end)` 内每个气象节点做能量平衡再观测，ENVI→TIFF（`models/engine/voxeleb/voxeleb.cpp:490-611`） |
+| eFacetRT | 面元辐射传输 | 单次求解，写 `facetrt.json`，服务端转 TIFF（`models/engine/shared/physics/facetrtcore.cpp:5823-5876`） |
+| eFacetEB | 面元能量平衡 | 逐节点耦合迭代，支持 stdin 握手逐节点出图（`models/engine/shared/physics/facetrtcore.cpp:9206-9217`） |
 
 “能量平衡模式” = eFacetEB 或 eVoxelEB，只有它们按气象节点逐个输出（`server.mjs:1416-1418`）。引擎模式由 `/api/run` 请求体的 `mode` 决定，服务端只检查它在 `PROJECT_MODES` 内，**不与 `project.mode` 比较**（`server.mjs:4979`）；但 `validateProject` 的若干模式限制读取的是 `project.mode`（`src/renderer/src/project-schema.js:1502-1503`、`src/renderer/src/project-schema.js:1520`）。前端运行时传 `state.mode`（`src/renderer/src/main.js:6410`）；两者是否总一致待核对。
 
@@ -619,7 +619,7 @@ HiStream 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，
 | 字段 | 缺省 | 说明 |
 |---|---|---|
 | `schemaVersion` | 6 | 规范化总是写当前版本（`src/renderer/src/project-schema.js:1222-1223`） |
-| `format` | `histream-project` | 同上 |
+| `format` | `stream-engine-project` | 同上 |
 | `name` | `未命名工程` | |
 | `mode` | `eVoxelEB` | 非法值回退缺省（`src/renderer/src/project-schema.js:1224`） |
 | `createdAt` / `updatedAt` | 当前时刻 | 保存时刷新 `updatedAt`（`server.mjs:2504`） |
@@ -637,7 +637,7 @@ HiStream 旧工程与统一工程的字段映射（`unifiedToHistreamProject`，
 | `voxel` | 1 m | 校验要求 >0（`src/renderer/src/project-schema.js:1499`） |
 | `voxelFillThreshold` | 0.05 | 原样展开 |
 | `terrain` / `demFile` / `demInfo` | false / '' / null | `terrain` 为真且有 `demFile` 才启用地形（`server.mjs:4379-4381`） |
-| `terrainEnvironment` | airEnabled/soilEnabled=false；referenceHeight 2 m；temperatureLapseRate 0.0065 K/m；vaporScaleHeight 2000 m；drainageHeight 0；soilDry 0.08；soilValley 0.35；soilScaleHeight 30 m | 缺字段取缺省（`src/renderer/src/project-schema.js:47-63`）；校验：启用空气/土壤场仅支持 eVoxelEB；vaporScaleHeight>0、soilScaleHeight>0、0≤soilDry≤soilValley≤1（`src/renderer/src/project-schema.js:1500-1506`）。引擎同样在非 eVoxelEB 时抛错（`models/histream/src/base/engine.cpp:139-146`） |
+| `terrainEnvironment` | airEnabled/soilEnabled=false；referenceHeight 2 m；temperatureLapseRate 0.0065 K/m；vaporScaleHeight 2000 m；drainageHeight 0；soilDry 0.08；soilValley 0.35；soilScaleHeight 30 m | 缺字段取缺省（`src/renderer/src/project-schema.js:47-63`）；校验：启用空气/土壤场仅支持 eVoxelEB；vaporScaleHeight>0、soilScaleHeight>0、0≤soilDry≤soilValley≤1（`src/renderer/src/project-schema.js:1500-1506`）。引擎同样在非 eVoxelEB 时抛错（`models/engine/shared/histream/engine.cpp:139-146`） |
 | `background` | spectralName `soil`、thermalName `soil_temperature`、materialType `Soil`、materialName `soilset`、specularEnabled false、heterogeneityEnabled false、angularEffectStrength 0.5 | 预设别名转规范名；angularEffectStrength 限 0–1（`src/renderer/src/project-schema.js:1238-1253`） |
 
 #### 2.2.3 light、sensor、meteo、atmosphere、fluid 节
@@ -663,7 +663,7 @@ meteo（`src/renderer/src/project-schema.js:1035-1041`、`src/renderer/src/proje
 
 | 字段 | 缺省 | 规范化 |
 |---|---|---|
-| `path` | `defined/meteo.txt` | `defined/meteo.txt` 与 `HiStream 内置气象数据` 均指引擎目录内置气象（`server.mjs:335-336`、`models/histream/src/base/projectjson.cpp:168-173`） |
+| `path` | `defined/meteo.txt` | `defined/meteo.txt` 与 `stream-engine 内置气象数据` 均指引擎目录内置气象（`server.mjs:335-336`、`models/engine/shared/io/projectjson.cpp:168-173`） |
 | `start` / `end` | 1 / 48 | start 取整且≥0；end 取整且≥start+1（节点区间 [start,end)，缺省共 47 个节点：1…47）（`src/renderer/src/project-schema.js:1082-1083`） |
 | `z` | 15 | ≥0 |
 | `Tsold` | 300 K | 夹到 150–400（单位 K；材质 `Tsoil` 为 ℃，混用会被静默夹紧，源码标 DEFERRED，`src/renderer/src/project-schema.js:1442-1443`） |
@@ -690,8 +690,8 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 | `voxelCollisionOrders` | 3（旧工程 2） | 夹 2–5 |
 | `shortwaveScatteringOrders` | 2（旧工程 1） | 夹 1–3 |
 | `radiationMaxSteps` | 按场景对角线体元数×1.5，取 16 的倍数，限 64–4096（旧工程 64） | 夹 1–4096（`src/renderer/src/project-schema.js:103-107`） |
-| `couplingIterations` | eFacetEB 60，其余 20 | 规范化不夹；引擎夹 1–100（`models/histream/src/facetrt/facetrtcore.cpp:5970-5972`） |
-| `temperatureTolerance` / `temperatureRelaxation` | 0.05 K / 0.8 | 引擎夹 0.001–10 / 0.05–1（`models/histream/src/facetrt/facetrtcore.cpp:5973-5976`）；容差仅记录，收敛按能量残差判据（`models/histream/src/facetrt/facetrtcore.cpp:5984-5986`） |
+| `couplingIterations` | eFacetEB 60，其余 20 | 规范化不夹；引擎夹 1–100（`models/engine/shared/physics/facetrtcore.cpp:5970-5972`） |
+| `temperatureTolerance` / `temperatureRelaxation` | 0.05 K / 0.8 | 引擎夹 0.001–10 / 0.05–1（`models/engine/shared/physics/facetrtcore.cpp:5973-5976`）；容差仅记录，收敛按能量残差判据（`models/engine/shared/physics/facetrtcore.cpp:5984-5986`） |
 | `stabilityCorrection` | 仅 eVoxelEB 为 true | 旧工程缺字段按 false（`src/renderer/src/project-schema.js:1004`、`src/renderer/src/project-schema.js:1350`） |
 | `soilTemperatureMethod` | 2 | 夹 0–2 |
 | `soilInertiaHistory` | `full` | 仅 `full` 保留，否则 `truncated`（旧工程） |
@@ -699,7 +699,7 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 | `radiationSolver` | `accelerated` | 仅 `traditional` 保留 |
 | `spectralAccelerationWidth` | 100 | 夹 1–1000 |
 | `computeBackend` / `facetBackend` | `gpu` / `gpu` | 仅 `cpu`、`auto` 保留 |
-| `cpuThreads` | 32 | 取整，≥1 且 ≤1024，否则 32；引擎再限制不超过逻辑处理器数（`src/renderer/src/project-schema.js:66-70`、`models/histream/src/base/engine.cpp:152-157`） |
+| `cpuThreads` | 32 | 取整，≥1 且 ≤1024，否则 32；引擎再限制不超过逻辑处理器数（`src/renderer/src/project-schema.js:66-70`、`models/engine/shared/histream/engine.cpp:152-157`） |
 | `periodicTraversalCount` | 0 | 夹 0–20；旧工程由 `periodicBoundary`+`periodicNeighborCount` 迁移 |
 | `sampler` / `seed` | `sobol` / 0 | seed 夹 0–2147483647 |
 | `facetVisibility` | `auto` | auto/raster/rayquery |
@@ -729,7 +729,7 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 
 | 类别 | 条件（错误文本摘要） |
 |---|---|
-| 根/版本/模式 | 根非对象；`format` 非 `histream-project`；`schemaVersion` 非 1–6 的整数；`mode` 不在五个模式内；`configuration` 非对象（`src/renderer/src/project-schema.js:1481-1493`） |
+| 根/版本/模式 | 根非对象；`format` 非 `stream-engine-project`；`schemaVersion` 非 1–6 的整数；`mode` 不在五个模式内；`configuration` 非对象（`src/renderer/src/project-schema.js:1481-1493`） |
 | 场景/传感器 | 2.2.2、2.2.3 所列条件 |
 | 光伏（`energyModel=photovoltaic`） | eta25∈[0,0.5]、gamma∈[−0.02,0]、bifaciality∈[0,1]、heatCapacityPerArea≥0、convectiveScale>0；不能作背景地面；被使用时 `project.mode` 不得为 eVoxelEB（`src/renderer/src/project-schema.js:1512-1520`） |
 | 薄膜（`membrane`） | 面热容、对流倍率>0；不能作背景；被使用时不得为 eVoxelEB（`src/renderer/src/project-schema.js:1522-1531`） |
@@ -765,7 +765,7 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 1. 正在重置 → “模拟环境正在重置”；已有 `child` → “已有模拟任务正在运行”；`runPreparing` 为真 → “已有模拟任务正在准备”（`server.mjs:4967-4970`）。同一时刻最多一个运行。
 2. 置 `runPreparing=true`、`runPreparationCanceled=false`；之后每个 `await` 后调用 `assertPreparationActive()`，被 `/api/stop`、`/api/reset` 置位则抛“模拟准备已取消”（`server.mjs:4971-4978`）。
 3. 校验 `mode`；`resolveProjectFile`；当前工程切换为该文件；`readProject` + `normalizeStoredProjectPaths` + `validateProject`（`server.mjs:4979-4989`）。
-4. `allowedEngine(executable)`：空则取默认引擎；否则只允许内置候选路径或环境变量 `STREAM_STUDIO_ENGINE_ALLOWLIST`/`HISTREAM_STUDIO_ENGINE_ALLOWLIST`（按平台分隔符）列出的路径，Windows 下忽略大小写并比较 realpath；不在其内抛错（`server.mjs:196-211`）。内置候选顺序：`<资源根>/engine/histream.exe`、`models/bin_x64/Release|Debug/histream.exe`、`models/histream/bin/Debug|Release/histream.exe`（`server.mjs:124-130`）。不存在则“找不到 HiStream”（`server.mjs:4992`）。
+4. `allowedEngine(executable)`：空则取默认引擎；否则只允许内置候选路径或环境变量 `STREAM_STUDIO_ENGINE_ALLOWLIST`/`HISTREAM_STUDIO_ENGINE_ALLOWLIST`（按平台分隔符）列出的路径，Windows 下忽略大小写并比较 realpath；不在其内抛错（`server.mjs:196-211`）。内置候选顺序：`<资源根>/engine/stream-engine.exe`、`models/bin_x64/Release|Debug/stream-engine.exe`、`models/engine/bin/Debug|Release/stream-engine.exe`（`server.mjs:124-130`）。不存在则“找不到 stream-engine”（`server.mjs:4992`）。
 
 #### 2.5.2 createIsolatedRun：运行目录与 manifest
 
@@ -782,7 +782,7 @@ run-manifest.json 字段（`server.mjs:356-370`、`server.mjs:5026`、`server.mj
 
 | 字段 | 写入时机 | 含义 |
 |---|---|---|
-| `kind`=`histream-run`、`schemaVersion`=1 | 创建 | 标识；结果读取/删除据此识别运行目录（`server.mjs:2979-2987`） |
+| `kind`=`stream-3d-run`、`schemaVersion`=1 | 创建 | 标识；结果读取/删除据此识别运行目录（`server.mjs:2979-2987`） |
 | `runId`、`mode`、`startedAt`、`outputDir` | 创建 | `outputDir` 为 Windows 形式路径 |
 | `status` | 全程 | 见 2.9 状态机：preparing/running/completed/non_converged/stopped/timeout/failed |
 | `sourceInput`、`engine`、`meteorology`、`build` | 创建 | 各为 `{path,bytes,sha256}`；`meteorology` 后续追加 `snapshot` |
@@ -803,7 +803,7 @@ run-manifest.json 字段（`server.mjs:356-370`、`server.mjs:5026`、`server.mj
 
 后台线程调用 `prepareRuntimeSceneProject(input, project, {resolveAssetPath, terrainHeight})`（`server.mjs:5505-5511`、`server.mjs:5541-5554`），其行为如下（`tools/runtime-scene.mjs:287-506`）：
 
-1. 建立暂存目录 `<工程目录>/.histream-runtime-<pid>-<时间>-<随机>`。`outDir`、DEM、气象（内置标记除外）、大气 LUT、光谱及纹理、对象 OBJ 与位置文件转为绝对路径。
+1. 建立暂存目录 `<工程目录>/.stream-3d-runtime-<pid>-<时间>-<随机>`。`outDir`、DEM、气象（内置标记除外）、大气 LUT、光谱及纹理、对象 OBJ 与位置文件转为绝对路径。
 2. 计算域：X∈[offsetX, offsetX+scene.x]；高度 Y∈[offsetY, offsetY+scene.height]；Z∈[offsetZ, offsetZ+scene.y]——**工程 `scene.y` 对应运行时 Z 轴**（`tools/runtime-scene.mjs:295-299`、`tools/runtime-scene.mjs:15-16`）。
 3. 无 `positionFile` 的对象原样保留（计 1 个实例）；有位置文件的：位置文件每行前三列读为 x、z、y（y 为高度），可选缩放（缺省 1）、旋转角（度，缺省 0）；支持 `#`、`//` 注释；格式非法的行计入 `invalid`；找不到位置文件或 OBJ 直接抛错（`tools/runtime-scene.mjs:31-51`、`tools/runtime-scene.mjs:365-378`）。
 4. **实例边界筛选**：局部包围盒（OBJ 取顶点包围盒，Y 范围取“最低点贴地”与“原始高程”两种解释的并集，保证跨界对象不被提前丢弃；无 OBJ 的基元取 `dimensions`）经缩放→绕 Y 轴旋转（−rotation）→平移后的轴对齐包围盒，与计算域不相交则丢弃并计入 `excluded`；相交（含边界）则保留（`tools/runtime-scene.mjs:63-142`、`tools/runtime-scene.mjs:397-402`）。
@@ -830,7 +830,7 @@ StreamStudio 调用 `stream-engine.exe <input/seproject.json>`。顶层 `mode` �
 
 （`server.mjs:5054-5078`）。路径经 `histreamRuntimePath` 转换（仅 Linux 通过 WSL 运行 .exe 时 `/mnt/x/…` 还原为 `X:\…`，`server.mjs:857-864`）。
 
-环境变量：`{...process.env, HISTREAM_FACET_STEP_SYNC: '1'(仅 eFacetEB) | '0'}`（`server.mjs:5075-5077`）；其余 `HISTREAM_*` 开关（如 `HISTREAM_COMPUTE_BACKEND`、`HISTREAM_FACET_VISIBILITY`、`HISTREAM_RT_SEED` 等）由用户环境透传，引擎读取后覆盖工程字段（`models/histream/src/base/engine.cpp:95-96`、`models/histream/src/facetrt/facetrtcore.cpp:381`）。引擎自身在 `input` 阶段设置 `HISTREAM_CPU_THREADS` 与 `LP_NUM_THREADS`（`models/histream/src/base/engine.cpp:157-165`）。spawn 参数 `windowsHide:true`；stdout/stderr 用 UTF-8（`server.mjs:5076`、`server.mjs:5120-5121`）。
+环境变量：`{...process.env, STREAM_ENGINE_FACET_STEP_SYNC: '1'(仅 eFacetEB) | '0'}`（`server.mjs:5075-5077`）；其余 `STREAM_ENGINE_*` 开关（如 `STREAM_ENGINE_COMPUTE_BACKEND`、`STREAM_ENGINE_FACET_VISIBILITY`、`STREAM_ENGINE_RT_SEED` 等）由用户环境透传，引擎读取后覆盖工程字段（`models/engine/shared/histream/engine.cpp:95-96`、`models/engine/shared/physics/facetrtcore.cpp:381`）。引擎自身在 `input` 阶段设置 `STREAM_ENGINE_CPU_THREADS` 与 `LP_NUM_THREADS`（`models/engine/shared/histream/engine.cpp:157-165`）。spawn 参数 `windowsHide:true`；stdout/stderr 用 UTF-8（`server.mjs:5076`、`server.mjs:5120-5121`）。
 
 引擎解析模式和路径，然后依次运行 `engine.input`、`engine.create`、`engine.run` 和 `engine.destroy`。读取工程时根据模式选择 `seproject.json` 中对应的区块。地形环境要求 VoxelEB，网格镜面反射要求 RayTracing，模式不匹配时返回输入错误码 4。
 
@@ -855,21 +855,21 @@ spawn 成功后：manifest 写 `status:'running'`、`pid`、`command`；`child.h
 
 | 行 | 格式 | 来源/说明 |
 |---|---|---|
-| `PROGRESS` | `PROGRESS\t<百分比整数>\t<阶段文字>` | 前端以 `^PROGRESS\s+(\d+)\s+(.+)$` 解析并更新进度条（`src/renderer/src/main.js:6480-6486`）。各模式进度：RT 5→10+85·(k+1)/n→100（`models/histream/src/voxelrt/voxelrt.cpp:282`、`models/histream/src/voxelrt/voxelrt.cpp:340`、`models/histream/src/voxelrt/voxelrt.cpp:345`）；VoxelEB 5、10、10+85·完成节点/总节点、100（`models/histream/src/voxeleb/voxeleb.cpp:481-482`、`models/histream/src/voxeleb/voxeleb.cpp:559-562`、`models/histream/src/voxeleb/voxeleb.cpp:614`）；FacetEB 3、5、10…10+86·完成/总节点（≤96）、100（`models/histream/src/facetrt/facetrtcore.cpp:6169-6170`、`models/histream/src/facetrt/facetrtcore.cpp:9178-9185`、`models/histream/src/facetrt/facetrtcore.cpp:9379`） |
-| `OBSERVATION` | `OBSERVATION\t    vza_<v>    vaa_<v>    sza_<v>    saa_<v>`，巡航模式为 `OBSERVATION\t航点 i/n X=.. Y=.. H=..` | 前端转“观测角度 · …”日志（`models/histream/src/voxeleb/voxeleb.cpp:592-599`、`src/renderer/src/main.js:6493-6494`） |
-| `RESULT` | `RESULT\t<结果JSON路径>` | 仅面元模式结束时输出（`models/histream/src/facetrt/facetrtcore.cpp:5875`、`models/histream/src/facetrt/facetrtcore.cpp:9380`） |
-| `PROCESS` | `PROCESS\t<过程元数据路径>` | 体元过程输出（`models/histream/src/voxelrt/voxelrt.cpp:501`） |
-| `FACET_CONVERGENCE` | `FACET_CONVERGENCE\t<node>\t<0\|1>\t<迭代数>\t<最大温差K>\t<能量残差W/m²>\t<等效K>` | FacetEB 每节点；服务端在握手模式下记入 manifest（`models/histream/src/facetrt/facetrtcore.cpp:9186-9188`、`server.mjs:5140-5144`） |
-| `FACET_TIMING` | `FACET_TIMING\t<node>\t<短波s>\t<耦合s>\t<出图s>` | FacetEB 每节点（`models/histream/src/facetrt/facetrtcore.cpp:9198-9201`） |
+| `PROGRESS` | `PROGRESS\t<百分比整数>\t<阶段文字>` | 前端以 `^PROGRESS\s+(\d+)\s+(.+)$` 解析并更新进度条（`src/renderer/src/main.js:6480-6486`）。各模式进度：RT 5→10+85·(k+1)/n→100（`models/engine/voxelrt/voxelrt.cpp:282`、`models/engine/voxelrt/voxelrt.cpp:340`、`models/engine/voxelrt/voxelrt.cpp:345`）；VoxelEB 5、10、10+85·完成节点/总节点、100（`models/engine/voxeleb/voxeleb.cpp:481-482`、`models/engine/voxeleb/voxeleb.cpp:559-562`、`models/engine/voxeleb/voxeleb.cpp:614`）；FacetEB 3、5、10…10+86·完成/总节点（≤96）、100（`models/engine/shared/physics/facetrtcore.cpp:6169-6170`、`models/engine/shared/physics/facetrtcore.cpp:9178-9185`、`models/engine/shared/physics/facetrtcore.cpp:9379`） |
+| `OBSERVATION` | `OBSERVATION\t    vza_<v>    vaa_<v>    sza_<v>    saa_<v>`，巡航模式为 `OBSERVATION\t航点 i/n X=.. Y=.. H=..` | 前端转“观测角度 · …”日志（`models/engine/voxeleb/voxeleb.cpp:592-599`、`src/renderer/src/main.js:6493-6494`） |
+| `RESULT` | `RESULT\t<结果JSON路径>` | 仅面元模式结束时输出（`models/engine/shared/physics/facetrtcore.cpp:5875`、`models/engine/shared/physics/facetrtcore.cpp:9380`） |
+| `PROCESS` | `PROCESS\t<过程元数据路径>` | 体元过程输出（`models/engine/voxelrt/voxelrt.cpp:501`） |
+| `FACET_CONVERGENCE` | `FACET_CONVERGENCE\t<node>\t<0\|1>\t<迭代数>\t<最大温差K>\t<能量残差W/m²>\t<等效K>` | FacetEB 每节点；服务端在握手模式下记入 manifest（`models/engine/shared/physics/facetrtcore.cpp:9186-9188`、`server.mjs:5140-5144`） |
+| `FACET_TIMING` | `FACET_TIMING\t<node>\t<短波s>\t<耦合s>\t<出图s>` | FacetEB 每节点（`models/engine/shared/physics/facetrtcore.cpp:9198-9201`） |
 | `FACET_STEP` | `FACET_STEP\t<node>\t<DOYddd_hh-mm>\t<儒略时间>\t<太阳天顶角>\t<太阳方位角>` | 握手专用（见 2.7） |
-| `ENERGY_BALANCE` | `ENERGY_BALANCE\tnode=..\titerations=..\t…\tstatesOutsideTolerance=..\t…` | VoxelEB 每节点；**VoxelEB 未收敛只体现在该计数，不产生退出码 2**（`models/histream/src/voxeleb/voxeleb.cpp:1210-1214`、`src/renderer/src/main.js:6528-6536`） |
+| `ENERGY_BALANCE` | `ENERGY_BALANCE\tnode=..\titerations=..\t…\tstatesOutsideTolerance=..\t…` | VoxelEB 每节点；**VoxelEB 未收敛只体现在该计数，不产生退出码 2**（`models/engine/voxeleb/voxeleb.cpp:1210-1214`、`src/renderer/src/main.js:6528-6536`） |
 | 其他诊断 | `SHORTWAVE_SPLIT`、`SHORTWAVE_SCATTERING`、`VEHICLE_CABIN`、`FACET_SOLVER_DIAG` | 前端 `recordRunQualityLine` 汇总为“运行质量”（`src/renderer/src/main.js:6513-6559`） |
 
 前端丢弃以 `cube`、`OBJ placement` 开头的行（`src/renderer/src/main.js:6479`）。字段顺序依赖引擎输出，变更会使解析失败（`src/renderer/src/main.js:6510`）。
 
 ### 2.7 FacetEB 的 stdin 节点握手
 
-仅 eFacetEB 启用（`HISTREAM_FACET_STEP_SYNC=1`，stdin 为 pipe）。引擎端：每个节点计算完成后输出 `FACET_STEP …` 并**阻塞读取 stdin 一行**，必须恰为 `FACET_ACK\t<node>`；EOF 或内容不符则抛 `FacetEB time-step output was interrupted or failed` 终止（`models/histream/src/facetrt/facetrtcore.cpp:9204-9217`）。握手模式下引擎先把几何占位写入结果文件，供逐节点出图读取（`models/histream/src/facetrt/facetrtcore.cpp:6782-6799`）。
+仅 eFacetEB 启用（`STREAM_ENGINE_FACET_STEP_SYNC=1`，stdin 为 pipe）。引擎端：每个节点计算完成后输出 `FACET_STEP …` 并**阻塞读取 stdin 一行**，必须恰为 `FACET_ACK\t<node>`；EOF 或内容不符则抛 `FacetEB time-step output was interrupted or failed` 终止（`models/engine/shared/physics/facetrtcore.cpp:9204-9217`）。握手模式下引擎先把几何占位写入结果文件，供逐节点出图读取（`models/engine/shared/physics/facetrtcore.cpp:6782-6799`）。
 
 服务端（逐行读取 stdout，兼容分块与 CRLF）（`server.mjs:5135-5179`）：
 
@@ -900,15 +900,15 @@ spawn 成功后：manifest 写 `status:'running'`、`pid`、`command`；`child.h
 
 #### 2.8.4 退出码表
 
-| 码 | 引擎含义（`models/histream/src/main.cpp:50-56`） | 引擎出处 | 服务端处理 |
+| 码 | 引擎含义（`models/engine/main.cpp:50-56`） | 引擎出处 | 服务端处理 |
 |---|---|---|---|
 | 0 | 成功 | `engine.run` 返回 | 结果码，后处理，`completed` |
-| 1 | 运行失败（异常、清理失败、FacetEB 内部错误） | `models/histream/src/main.cpp:185-192`、`models/histream/src/facetrt/facetrtcore.cpp:9384-9386` | `failed` |
-| 2 | FacetEB 已完成但有节点未收敛，结果保留 | `models/histream/src/base/engine.cpp:296-298`、`models/histream/src/facetrt/facetrtcore.cpp:9383` | 仅 eFacetEB 视为结果码，`non_converged`；其他模式的 2 → `failed` |
-| 3 | 资源创建失败（亦被 FacetEB CPU/GPU 影子审计不一致复用） | `models/histream/src/main.cpp:167-175`、`models/histream/src/facetrt/facetrtcore.cpp:9383` | `failed` |
-| 4 | 初始化失败（工程读取/校验失败、模式不兼容） | `models/histream/src/main.cpp:159-163` | `failed` |
-| 5 | 设备查询失败（仅 `--list-devices`） | `models/histream/src/main.cpp:117-124` | 不在运行路径；`/api/devices` 以缺 `HISTREAM_DEVICES` 行报错（`server.mjs:217-231`） |
-| 64 | 用法错误（模式名非法、缺工程路径） | `models/histream/src/main.cpp:56`、`models/histream/src/main.cpp:106`、`models/histream/src/main.cpp:133` | 追加“引擎参数用法错误（退出码 64）”错误并 `failed`（`server.mjs:5208-5211`） |
+| 1 | 运行失败（异常、清理失败、FacetEB 内部错误） | `models/engine/main.cpp:185-192`、`models/engine/shared/physics/facetrtcore.cpp:9384-9386` | `failed` |
+| 2 | FacetEB 已完成但有节点未收敛，结果保留 | `models/engine/shared/histream/engine.cpp:296-298`、`models/engine/shared/physics/facetrtcore.cpp:9383` | 仅 eFacetEB 视为结果码，`non_converged`；其他模式的 2 → `failed` |
+| 3 | 资源创建失败（亦被 FacetEB CPU/GPU 影子审计不一致复用） | `models/engine/main.cpp:167-175`、`models/engine/shared/physics/facetrtcore.cpp:9383` | `failed` |
+| 4 | 初始化失败（工程读取/校验失败、模式不兼容） | `models/engine/main.cpp:159-163` | `failed` |
+| 5 | 设备查询失败（仅 `--list-devices`） | `models/engine/main.cpp:117-124` | 不在运行路径；`/api/devices` 以缺 `STREAM_ENGINE_DEVICES` 行报错（`server.mjs:217-231`） |
+| 64 | 用法错误（模式名非法、缺工程路径） | `models/engine/main.cpp:56`、`models/engine/main.cpp:106`、`models/engine/main.cpp:133` | 追加“引擎参数用法错误（退出码 64）”错误并 `failed`（`server.mjs:5208-5211`） |
 
 服务端常量表 `HISTREAM_EXIT` 与上表一致（`server.mjs:119`）；`histreamResultCodes(mode)`：eFacetEB 为 [0,2]，其余 [0]（`server.mjs:120-121`）。
 
@@ -925,7 +925,7 @@ spawn 成功后：manifest 写 `status:'running'`、`pid`、`command`；`child.h
 7. 终态优先处理引擎超时、用户停止和后处理错误。FacetEB 退出码 `3` 且运行索引报告 `energyVerification.status=MISMATCH` 时，记录 `audit_mismatch`。FacetEB 或原生 CPU VoxelEB 退出码 `2` 时记录 `non_converged`。原生 CPU VoxelEB 的节点诊断用于区分已完成与中止节点。服务端写入运行清单和产物列表，再发 `closed` 事件。
 8. `completeHistreamRun` 抛异常：若 manifest 仍为 `running` 改写 `failed`，发 `error`，并在未处于任何终态时补发 `closed{status:'failed'}`（`server.mjs:5282-5299`）。spawn 错误（`error` 事件）：写 `failed`，无 PID 时释放 `child`，**不发 `closed`**（`server.mjs:5180-5185`）；spawn 同时是否触发 `close` 待核对。
 
-`runProductPaths` 登记产物：运行目录根、`process/`、`.facet_steps/` 下的文件（相对路径、排序），排除 `run-manifest.json(.tmp)`、`source-project.json`、`.histream-transient-*`（`server.mjs:310-320`）。
+`runProductPaths` 登记产物：运行目录根、`process/`、`.facet_steps/` 下的文件（相对路径、排序），排除 `run-manifest.json(.tmp)`、`source-project.json`、`.stream-transient-*`（`server.mjs:310-320`）。
 
 #### 2.9.1 状态机（文字版）
 
@@ -971,7 +971,7 @@ spawn 成功后：manifest 写 `status:'running'`、`pid`、`command`；`child.h
 | T7 | 节点 2 同上；引擎写总结果、`faceteb_run.json`→`completed`/`non_converged`；`PROGRESS 100`、`RESULT` | `faceteb.json`（或 transient） |
 | T8 | 引擎退出（0 或 2）；`close` | — |
 | T9 | 面元质量警告；已握手出图则删 transient 结果；节点登记 | — |
-| T10 | 终态写 manifest；发 `closed`；清理 `.histream-runtime-*`；`child=null` | `status`、`finishedAt`、`exitCode`、`completed.products` |
+| T10 | 终态写 manifest；发 `closed`；清理 `.stream-3d-runtime-*`；`child=null` | `status`、`finishedAt`、`exitCode`、`completed.products` |
 | T11 | 前端 300 ms 后自动打开结果（成功或未收敛）（`src/renderer/src/main.js:6701-6703`） | — |
 
 ### 2.10 运行目录最终结构
@@ -982,7 +982,7 @@ spawn 成功后：manifest 写 `status:'running'`、`pid`、`command`；`child.h
 run-manifest.json              服务端：运行记录（2.5.2）
 source-project.json            服务端：运行时刻磁盘 project.json 的副本（统一或旧格式）
 input/                         服务端：冻结的运行输入
-  project.json                 histream-project 格式，offset 已归零，路径已绝对化，meteo.path 指向 input/meteo.txt
+  project.json                 stream-engine-project 格式，offset 已归零，路径已绝对化，meteo.path 指向 input/meteo.txt
   position-<i>.txt             筛选后的实例（x z y scale rotation）
   object-<i>.obj               预裁切的单实例 OBJ（若发生）
   object-<i>-textured.obj      表面纹理展开后的 OBJ（若启用）
@@ -999,7 +999,7 @@ faceteb_run.json               FacetEB 引擎自写运行索引（status/request
 photovoltaic_summary.csv, photovoltaic_node_<n>.csv   FacetEB 光伏汇总（引擎写）
 ```
 
-出处：`server.mjs:379-381`、`server.mjs:5006-5026`、`tools/runtime-scene.mjs:416-474`、`server.mjs:3084`、`models/histream/src/voxeleb/voxeleb.cpp:469`、`models/histream/src/facetrt/facetrtcore.cpp:5979`、`models/histream/src/facetrt/facetrtcore.cpp:6760-6781`、`models/histream/src/facetrt/facetrtcore.cpp:9121-9122`，以及上述历史运行目录实例（VoxelEB：`input/`、`process/`、`diagnostics/`、`T=DOY214_00-50_VZA=0.00_VAA=0.00_v.tif`）。
+出处：`server.mjs:379-381`、`server.mjs:5006-5026`、`tools/runtime-scene.mjs:416-474`、`server.mjs:3084`、`models/engine/voxeleb/voxeleb.cpp:469`、`models/engine/shared/physics/facetrtcore.cpp:5979`、`models/engine/shared/physics/facetrtcore.cpp:6760-6781`、`models/engine/shared/physics/facetrtcore.cpp:9121-9122`，以及上述历史运行目录实例（VoxelEB：`input/`、`process/`、`diagnostics/`、`T=DOY214_00-50_VZA=0.00_VAA=0.00_v.tif`）。
 
 TIFF 命名 `outputTiffName`：能量平衡模式 `T=<DOYddd_hh-mm>_VZA=<v>_VAA=<v><后缀>.tif`；辐射模式 `SZA=<v>_SAA=<v>_VZA=<v>_VAA=<v><后缀>.tif`；角度保留 2 位小数；后缀：面元 `_f`、体元 `_v`、RayTracing 无；启用大气再加 `_a`（`server.mjs:1409-1413`、`server.mjs:1439-1442`、`server.mjs:1469-1479`）。面元出图与 ENVI 转换均使用该函数（`server.mjs:2298-2299`、`server.mjs:3301-3303`）。
 
@@ -1019,21 +1019,21 @@ TIFF 命名 `outputTiffName`：能量平衡模式 `T=<DOYddd_hh-mm>_VZA=<v>_VAA=
 | 质量提示来源 | — | — | `ENERGY_BALANCE` 的 `statesOutsideTolerance` | `zeroVisibilitySamples` | `FACET_CONVERGENCE` 与 `zeroVisibilitySamples` |
 | 超过规模上限时 | 不检查 | 不检查（仅预检提示显存） | 同左 | 运行前抛错 | 运行前抛错 |
 
-（依据：`server.mjs:354-355`、`server.mjs:5054-5078`、`server.mjs:5218-5262`、`server.mjs:5035-5040`、`server.mjs:1235-1248`、`models/histream/src/voxeleb/voxeleb.cpp:1210-1214`、`models/histream/src/base/engine.cpp:290-299`。）说明：eFacetEB 若本次运行一个节点都未成功握手出图（`streamedSteps` 为 0）、无出图错误且退出码属结果码，后处理会按 eFacetRT 的路径对结果 JSON 一次性出图（`server.mjs:5218`）；握手出图失败的运行因 `stepOutputError` 不再重试。
+（依据：`server.mjs:354-355`、`server.mjs:5054-5078`、`server.mjs:5218-5262`、`server.mjs:5035-5040`、`server.mjs:1235-1248`、`models/engine/voxeleb/voxeleb.cpp:1210-1214`、`models/engine/shared/histream/engine.cpp:290-299`。）说明：eFacetEB 若本次运行一个节点都未成功握手出图（`streamedSteps` 为 0）、无出图错误且退出码属结果码，后处理会按 eFacetRT 的路径对结果 JSON 一次性出图（`server.mjs:5218`）；握手出图失败的运行因 `stepOutputError` 不再重试。
 
 模式之间共用的约束：同一时刻只允许一个引擎子进程（`child` 单例），预检与运行都以当前内存工程副本为准而不读取前端未保存的修改（前端在运行前自动保存，`src/renderer/src/main.js:6320`）；运行期间不能更换工程或删除结果（`server.mjs:4645`、`server.mjs:5367`）；运行目录一经创建便不再被本服务自动清理，旧结果保留供历史耗时估计与结果浏览使用（`server.mjs:1253-1267`）。
 
 
-**保留策略（2026-12-01）。** 每次新运行开始时，服务端在后台按 `server/run-retention.mjs` 清理旧运行：默认保留最新 30 次、总大小 ≤ 50 GB，任一超出就从最旧的开始删，但至少保留最新的一次。环境变量 `STREAM_STUDIO_RUNS_KEEP`（整数，0 = 不按数量）、`STREAM_STUDIO_RUNS_MAX_GB`（数字，0 = 不按容量），两者都为 0 即关闭。只处理 `runs/` 的直接子目录里带本程序运行清单（`kind` 为 `histream-run`/`stream-image-run`/`stream-scene-run`）的目录；跳过当前运行、状态非终态的运行（超过 48 小时没更新的视为崩溃遗留）、清单 `pinned: true` 的运行、符号链接/junction 目录。`POST /api/project/runs/pin` 固定/取消固定一次运行。
+**保留策略（2026-12-01）。** 每次新运行开始时，服务端在后台按 `server/run-retention.mjs` 清理旧运行：默认保留最新 30 次、总大小 ≤ 50 GB，任一超出就从最旧的开始删，但至少保留最新的一次。环境变量 `STREAM_STUDIO_RUNS_KEEP`（整数，0 = 不按数量）、`STREAM_STUDIO_RUNS_MAX_GB`（数字，0 = 不按容量），两者都为 0 即关闭。只处理 `runs/` 的直接子目录里带本程序运行清单（`kind` 为 `stream-3d-run`/`stream-image-run`/`stream-scene-run`）的目录；跳过当前运行、状态非终态的运行（超过 48 小时没更新的视为崩溃遗留）、清单 `pinned: true` 的运行、符号链接/junction 目录。`POST /api/project/runs/pin` 固定/取消固定一次运行。
 
 **非 ASCII 路径（2026-12-01）。** 三维引擎内部按本地代码页读写路径；含非 ASCII 字符的目录由 `server/ascii-path.mjs` 在运行期间映射成纯 ASCII 的 junction 别名（`run-manifest.json` 的 `asciiAlias` 记录对应关系，运行结束后删除；`STREAM_STUDIO_ALIAS_ROOT` 指定位置，`STREAM_STUDIO_ASCII_ALIAS=0` 关闭）。影像链路本来就是 UTF-8，不需要。
 ### 2.11 本章依据的边界与待核对项
 
 已知局限（代码事实）：
 
-- 磁盘工程是统一格式，引擎输入是由 `stringifyProject` 重新生成的 `histream-project`，二者经 `normalizeProject` 往返；统一工程的 `shared.sky.mode='from-time'` 时仍把手动 `zenith/azimuth` 交给 HiStream（`src/renderer/src/project-unified.js:405-415`）。
+- 磁盘工程是统一格式，引擎输入是由 `stringifyProject` 重新生成的 `stream-engine-project`，二者经 `normalizeProject` 往返；统一工程的 `shared.sky.mode='from-time'` 时仍把手动 `zenith/azimuth` 交给 stream-engine（`src/renderer/src/project-unified.js:405-415`）。
 - 运行输入的冻结：工程、气象会复制并在 manifest 记录哈希；外部资源按来源区分——`assets/…` 库路径（大气 LUT、纹理库、光谱库、内置示例输入）原地引用并记录文件身份，工程内/用户外部文件复制到 `input/assets/`（2.5.2）。
-- 引擎的节点区间缺省（`start` 0、`end` 1）与前端缺省（1、48）不同；服务端 manifest 的 `requested.nodes` 按工程值展开（`models/histream/src/base/fileio_json.cpp:878-879`、`src/renderer/src/project-schema.js:1039`）。
+- 引擎的节点区间缺省（`start` 0、`end` 1）与前端缺省（1、48）不同；服务端 manifest 的 `requested.nodes` 按工程值展开（`models/engine/shared/io/fileio_json.cpp:878-879`、`src/renderer/src/project-schema.js:1039`）。
 
 **待核对**：
 
@@ -1042,12 +1042,12 @@ TIFF 命名 `outputTiffName`：能量平衡模式 `T=<DOYddd_hh-mm>_VZA=<v>_VAA=
 3. 引擎被 `taskkill` 终止后 `close` 回调的 `code` 具体取值（代码仅处理空值与非 0 情形）。
 4. spawn 失败（`error` 事件）后是否同时触发 `close`。
 5. `tools/surface-textures.mjs` 在 `input/` 中可能产生的其他文件（本章只列出 `object-<i>-textured.obj`）。
-6. 失败/停止/超时（非结果码）退出后 `.histream-transient-*.json` 是否会被清理（`completeHistreamRun` 中未见相应删除代码，`server.mjs:5234`、`server.mjs:5238`）。
+6. 失败/停止/超时（非结果码）退出后 `.stream-transient-*.json` 是否会被清理（`completeHistreamRun` 中未见相应删除代码，`server.mjs:5234`、`server.mjs:5238`）。
 7. Voxel/RayTracing 的 ENVI 文件名与 `process/`、`diagnostics/` 的完整清单（由引擎各模块输出，本章仅按实例目录与调用点归纳）。
 8. Electron 桌面端入口（`desktop/`）是否对运行流程有附加处理（本章未调查）。
 9. `sensor.x/y` 的物理含义（像元数）与 `Tsold`/`Tsoil` 温度单位混用的产品约定（源码标 DEFERRED）。
 
-## 3. HiStream 引擎核心：启动、场景构建与 RayTracing/VoxelRT
+## 3. stream-engine 引擎核心：启动、场景构建与 RayTracing/VoxelRT
 
 本章描述可执行程序 `histream` 从命令行到退出码的完整运行过程，以及 RayTracing、VoxelRT 两种模式的内部流程。物理方程见《理论手册》（坐标与计算域见其 §2.1，辐射方程见 §3，VoxelRT 见 §5，异质性体元见 §6，周期/天空边界见 §5.5，大气顶层观测见 §3.3）；界面操作见《用户手册》。本章只写“程序实际怎么做”，括号内为依据的源码位置（仓库相对路径:行号）；无法由当前代码确认的写“待核对”。
 
@@ -1057,27 +1057,27 @@ TIFF 命名 `outputTiffName`：能量平衡模式 `T=<DOYddd_hh-mm>_VZA=<v>_VAA=
 
 | 形式 | 含义 | 依据 |
 |---|---|---|
-| `histream <eVoxelEB\|eFacetEB\|eFacetRT\|eVoxelRT\|eRaytracing> <project.json> [output.json]` | 运行一个内置模式；第 3 参数是输出路径（仅 Facet 模式使用，其余模式的输出目录取自工程 `outDir`） | models/histream/src/main.cpp:60-61，models/histream/src/base/engine.cpp:172-178 |
-| `histream <eVoxelEB\|eVoxelRT\|eRaytracing> --builtin-example` | 运行内置示例；FacetRT/FacetEB 没有内置示例，用此开关返回用法错误 | models/histream/src/main.cpp:139-144 |
-| `histream --list-devices` | 枚举可用设备并退出 | models/histream/src/main.cpp:117-125 |
-| 扩展模式 | 由 `ExtensionRegistry` 注册的外部模式，核心构建无扩展 | models/histream/src/main.cpp:100-115 |
+| `histream <eVoxelEB\|eFacetEB\|eFacetRT\|eVoxelRT\|eRaytracing> <project.json> [output.json]` | 运行一个内置模式；第 3 参数是输出路径（仅 Facet 模式使用，其余模式的输出目录取自工程 `outDir`） | models/engine/main.cpp:60-61，models/engine/shared/histream/engine.cpp:172-178 |
+| `histream <eVoxelEB\|eVoxelRT\|eRaytracing> --builtin-example` | 运行内置示例；FacetRT/FacetEB 没有内置示例，用此开关返回用法错误 | models/engine/main.cpp:139-144 |
+| `stream-engine --list-devices` | 枚举可用设备并退出 | models/engine/main.cpp:117-125 |
+| 扩展模式 | 由 `ExtensionRegistry` 注册的外部模式，核心构建无扩展 | models/engine/main.cpp:100-115 |
 
-分派顺序固定：先判断空参数（打印用法，退出 64）→ 扩展模式 → `--list-devices` → 内置模式名校验（不在五个名字内则退出 64）→ 工程路径校验（缺省且不是 `--builtin-example` 则退出 64）（models/histream/src/main.cpp:99-149）。模式名区分大小写，必须是 `eRaytracing`（r 小写）、`eVoxelRT`、`eVoxelEB`、`eFacetRT`、`eFacetEB`（models/histream/src/base/engine.cpp:118-130）。
+分派顺序固定：先判断空参数（打印用法，退出 64）→ 扩展模式 → `--list-devices` → 内置模式名校验（不在五个名字内则退出 64）→ 工程路径校验（缺省且不是 `--builtin-example` 则退出 64）（models/engine/main.cpp:99-149）。模式名区分大小写，必须是 `eRaytracing`（r 小写）、`eVoxelRT`、`eVoxelEB`、`eFacetRT`、`eFacetEB`（models/engine/shared/histream/engine.cpp:118-130）。
 
-进程级设置：Windows 下关闭系统崩溃/中止对话框，失败只通过 stderr 与退出码报告（models/histream/src/main.cpp:76-77）；设置 `GDAL_FILENAME_IS_UTF8=NO`，使 GDAL 与引擎内窄字符路径同样按本地代码页解释（models/histream/src/main.cpp:154）。因此含代码页外字符的命令行路径会被替换为 `?`，源码已将其记为已知缺陷（models/histream/src/main.cpp:126）。
+进程级设置：Windows 下关闭系统崩溃/中止对话框，失败只通过 stderr 与退出码报告（models/engine/main.cpp:76-77）；设置 `GDAL_FILENAME_IS_UTF8=NO`，使 GDAL 与引擎内窄字符路径同样按本地代码页解释（models/engine/main.cpp:154）。因此含代码页外字符的命令行路径会被替换为 `?`，源码已将其记为已知缺陷（models/engine/main.cpp:126）。
 
 #### 3.1.2 退出码
 
 | 码 | 含义 | 产生位置 |
 |---|---|---|
-| 0 | 成功 | models/histream/src/main.cpp:193 |
-| 1 | 运行失败（`run()` 返回 false 或抛异常）；`run` 成功但 `destroy()` 抛异常也记 1 | models/histream/src/main.cpp:180-192 |
-| 2 | 仅 FacetEB：完成但有节点未收敛，结果保留 | models/histream/src/base/engine.cpp:298，models/histream/src/facetrt/facetrtcore.cpp:9383 |
-| 3 | 资源创建失败（`create()` 返回 false 或抛异常，含显存规模超限） | models/histream/src/main.cpp:167-176 |
-| 3（冲突） | FacetEB 的 CPU/GPU 能量审计不一致也返回 3，与上一行同码不同义 | models/histream/src/facetrt/facetrtcore.cpp:9383，models/histream/src/faceteb/command.cpp:11 |
-| 4 | 初始化失败：`Engine::input` 抛异常（工程解析、设备选择、场景构建都发生在这一步） | models/histream/src/main.cpp:159-163 |
-| 5 | `--list-devices` 失败 | models/histream/src/main.cpp:121-124 |
-| 64 | 用法错误（与 FacetEB 的 2 区分） | models/histream/src/main.cpp:56 |
+| 0 | 成功 | models/engine/main.cpp:193 |
+| 1 | 运行失败（`run()` 返回 false 或抛异常）；`run` 成功但 `destroy()` 抛异常也记 1 | models/engine/main.cpp:180-192 |
+| 2 | 仅 FacetEB：完成但有节点未收敛，结果保留 | models/engine/shared/histream/engine.cpp:298，models/engine/shared/physics/facetrtcore.cpp:9383 |
+| 3 | 资源创建失败（`create()` 返回 false 或抛异常，含显存规模超限） | models/engine/main.cpp:167-176 |
+| 3（冲突） | FacetEB 的 CPU/GPU 能量审计不一致也返回 3，与上一行同码不同义 | models/engine/shared/physics/facetrtcore.cpp:9383，models/engine/faceteb/command.cpp:11 |
+| 4 | 初始化失败：`Engine::input` 抛异常（工程解析、设备选择、场景构建都发生在这一步） | models/engine/main.cpp:159-163 |
+| 5 | `--list-devices` 失败 | models/engine/main.cpp:121-124 |
+| 64 | 用法错误（与 FacetEB 的 2 区分） | models/engine/main.cpp:56 |
 
 服务端对应表为 `HISTREAM_EXIT`（server.mjs:119），并仅把 FacetEB 的 2 视为“未收敛但有结果”（server.mjs:5265）。
 
@@ -1098,22 +1098,22 @@ main
  ├─ Engine::run()                                               失败 → 退出码 1
  └─ Engine::destroy()
 ```
-依据：models/histream/src/base/engine.cpp:115-211（input）、215-248（create）、277-311（run）、315-339（destroy）。
+依据：models/engine/shared/histream/engine.cpp:115-211（input）、215-248（create）、277-311（run）、315-339（destroy）。
 
 `Engine::input` 里的两项预检（在读取任何场景之前）：
 
-- 工程含 `scene.terrainEnvironment` 且其 `airEnabled`、`soilEnabled` 为真或 `co2ValleyExcess≠0`，而模式不是 eVoxelEB，则抛 “TerrainEnvironment currently requires eVoxelEB”（models/histream/src/base/engine.cpp:139-146；`readScene` 内有同样检查：models/histream/src/base/fileio_json.cpp:496-497）。
-- 工程存在启用镜面反射的表面（`hasSpecularReflection()`，判定规则见 models/histream/src/base/projectjson.cpp:274-313）而模式不是 eRaytracing，则抛 “Mesh specular reflection requires eRaytracing”（models/histream/src/base/engine.cpp:147-148）。即 VoxelRT/VoxelEB/Facet 均不支持网格镜面反射。
+- 工程含 `scene.terrainEnvironment` 且其 `airEnabled`、`soilEnabled` 为真或 `co2ValleyExcess≠0`，而模式不是 eVoxelEB，则抛 “TerrainEnvironment currently requires eVoxelEB”（models/engine/shared/histream/engine.cpp:139-146；`readScene` 内有同样检查：models/engine/shared/io/fileio_json.cpp:496-497）。
+- 工程存在启用镜面反射的表面（`hasSpecularReflection()`，判定规则见 models/engine/shared/io/projectjson.cpp:274-313）而模式不是 eRaytracing，则抛 “Mesh specular reflection requires eRaytracing”（models/engine/shared/histream/engine.cpp:147-148）。即 VoxelRT/VoxelEB/Facet 均不支持网格镜面反射。
 
-CPU 线程数：取 `control.cpuThreads`（缺省 32；小于 1 回到 32），再限制不超过逻辑处理器数，写入环境变量 `HISTREAM_CPU_THREADS` 与 `LP_NUM_THREADS`（后者供 Mesa lavapipe 使用）（models/histream/src/base/engine.cpp:149-165）。该线程数对 GPU 计算无影响，主要用于 Facet 的 CPU 并行与 CPU 后端。
+CPU 线程数：取 `control.cpuThreads`（缺省 32；小于 1 回到 32），再限制不超过逻辑处理器数，写入环境变量 `STREAM_ENGINE_CPU_THREADS` 与 `LP_NUM_THREADS`（后者供 Mesa lavapipe 使用）（models/engine/shared/histream/engine.cpp:149-165）。该线程数对 GPU 计算无影响，主要用于 Facet 的 CPU 并行与 CPU 后端。
 
 #### 3.1.4 `--list-devices` 与设备选择
 
-`--list-devices` 以 Auto 后端探测（使 lavapipe 也出现在清单中），打印一行 `HISTREAM_DEVICES<TAB><JSON>` 到 stdout（models/histream/src/base/appsetting.cpp:163-174，models/histream/src/main.cpp:119）。JSON 字段：`logicalProcessors`、`lavapipeThreadLimit`（32）、`gpus[]`（每项 `name`、`type`=discrete/integrated/virtual/other、`voxelIndex`、`facetIndex`，-1 表示该后端不支持此设备）、`cpu.lavapipe`（名称或 null）（models/histream/src/base/appsetting.cpp:126-158）。
+`--list-devices` 以 Auto 后端探测（使 lavapipe 也出现在清单中），打印一行 `STREAM_ENGINE_DEVICES<TAB><JSON>` 到 stdout（models/engine/shared/histream/appsetting.cpp:163-174，models/engine/main.cpp:119）。JSON 字段：`logicalProcessors`、`lavapipeThreadLimit`（32）、`gpus[]`（每项 `name`、`type`=discrete/integrated/virtual/other、`voxelIndex`、`facetIndex`，-1 表示该后端不支持此设备）、`cpu.lavapipe`（名称或 null）（models/engine/shared/histream/appsetting.cpp:126-158）。
 
-Voxel 系与 RayTracing 的 GPU 序号 `voxelIndex`：对满足必需扩展的设备按“独立显卡优先、其余保持 Vulkan 枚举顺序”排序，工程 `control.gpu`（缺省 0，负数取 0）即此排序中的位置（models/histream/src/base/appsetting.cpp:351-358，models/histream/src/base/fileio_json.cpp:259）。Facet 后端使用另一套排序 `facetIndex`（models/histream/src/base/appsetting.cpp:139-144，排序规则在 models/histream/src/facetrt/facetrt_vulkan.h，本章不展开）。
+Voxel 系与 RayTracing 的 GPU 序号 `voxelIndex`：对满足必需扩展的设备按“独立显卡优先、其余保持 Vulkan 枚举顺序”排序，工程 `control.gpu`（缺省 0，负数取 0）即此排序中的位置（models/engine/shared/histream/appsetting.cpp:351-358，models/engine/shared/io/fileio_json.cpp:259）。Facet 后端使用另一套排序 `facetIndex`（models/engine/shared/histream/appsetting.cpp:139-144，排序规则在 models/engine/shared/physics/facetrt_vulkan.h，本章不展开）。
 
-计算后端 `control.computeBackend`（缺省 `gpu`，不区分大小写，未识别的值按 gpu；环境变量 `HISTREAM_COMPUTE_BACKEND` 优先于工程）：
+计算后端 `control.computeBackend`（缺省 `gpu`，不区分大小写，未识别的值按 gpu；环境变量 `STREAM_ENGINE_COMPUTE_BACKEND` 优先于工程）：
 
 | 值 | 行为 | 失败条件 |
 |---|---|---|
@@ -1121,41 +1121,41 @@ Voxel 系与 RayTracing 的 GPU 序号 `voxelIndex`：对满足必需扩展的�
 | cpu | 仅加载 Mesa lavapipe（以 `VK_DRIVER_FILES` 指向可执行文件旁 `lavapipe/lvp_icd.x86_64.json`），同一套着色器在 CPU 上运行 | Windows 下找不到清单 → 抛错；非 Windows 直接抛错 |
 | auto | 追加 lavapipe（`VK_ADD_DRIVER_FILES`）；无合格 GPU 时回退 CPU 并向 stderr 打印一行 | 清单缺失仅打印警告，只能用 GPU |
 
-依据：models/histream/src/base/appsetting.cpp:42-49、68-94、365-384，models/histream/src/base/engine.cpp:78-97。
+依据：models/engine/shared/histream/appsetting.cpp:42-49、68-94、365-384，models/engine/shared/histream/engine.cpp:78-97。
 
-设备“合格”的条件是满足 Vulkan 1.3 与光追三件套（加速结构、光追管线、ray query）等必需扩展；`shader_atomic_int64`、`shader_atomic_float`（float32 缓冲原子加）、管线可执行属性、片元着色器互锁等为可选扩展（models/histream/src/base/appsetting.cpp:255-309）。设备初始化的其他事实：
+设备“合格”的条件是满足 Vulkan 1.3 与光追三件套（加速结构、光追管线、ray query）等必需扩展；`shader_atomic_int64`、`shader_atomic_float`（float32 缓冲原子加）、管线可执行属性、片元着色器互锁等为可选扩展（models/engine/shared/histream/appsetting.cpp:255-309）。设备初始化的其他事实：
 
-- 需要一个隐藏的 GLFW 窗口以创建 `VkSurfaceKHR`，窗口不可见、不抢焦点；GLFW 初始化失败（无桌面会话）、窗口创建失败或 Vulkan 不可用都会抛 “GLFW window initialization failed…”，即退出码 4（models/histream/src/base/appsetting.cpp:178-187、207-242）。
-- 设备队列数少于请求数（lavapipe 只有 1 个队列）时降级为只请求 GCT 队列；`m_queues` 顺序为 [GCT, Compute, Transfer]，缺独立队列时回退 GCT（models/histream/src/base/appsetting.cpp:386-398、422-430）。模型只向 GCT 队列提交。
-- 成功后向 stdout 打印 `HiStream compute backend (<gpu|cpu|auto>): <设备名> [GPU|CPU]`，CPU 时附线程数（最多 32）（models/histream/src/base/appsetting.cpp:402-415）。
-- 校验层的 debugPrintf 特性无条件开启（`ENABLE_GPU_PRINTF`），源码已标注为潜在性能问题（models/histream/src/base/appsetting.cpp:311-325）。
-- FacetRT/FacetEB 不经 `AppSetting`，也不调用 `appSetting.destroy()`（models/histream/src/base/engine.cpp:62-71、317-326）。
+- 需要一个隐藏的 GLFW 窗口以创建 `VkSurfaceKHR`，窗口不可见、不抢焦点；GLFW 初始化失败（无桌面会话）、窗口创建失败或 Vulkan 不可用都会抛 “GLFW window initialization failed…”，即退出码 4（models/engine/shared/histream/appsetting.cpp:178-187、207-242）。
+- 设备队列数少于请求数（lavapipe 只有 1 个队列）时降级为只请求 GCT 队列；`m_queues` 顺序为 [GCT, Compute, Transfer]，缺独立队列时回退 GCT（models/engine/shared/histream/appsetting.cpp:386-398、422-430）。模型只向 GCT 队列提交。
+- 成功后向 stdout 打印 `stream-engine compute backend (<gpu|cpu|auto>): <设备名> [GPU|CPU]`，CPU 时附线程数（最多 32）（models/engine/shared/histream/appsetting.cpp:402-415）。
+- 校验层的 debugPrintf 特性无条件开启（`ENABLE_GPU_PRINTF`），源码已标注为潜在性能问题（models/engine/shared/histream/appsetting.cpp:311-325）。
+- FacetRT/FacetEB 不经 `AppSetting`，也不调用 `appSetting.destroy()`（models/engine/shared/histream/engine.cpp:62-71、317-326）。
 
 ### 3.2 工程文件读取
 
 #### 3.2.1 加载与宽松取值
 
-`ProjectJson::load` 的校验：路径非空；**文件名必须是 `project.json`**（不区分大小写，否则抛 “HiStream accepts project.json only”）；根必须是 JSON 对象；`format` 缺省 `histream-project`，其他值抛错；`schemaVersion` 缺省 1，范围 1–6（引擎能读取的上限为 6）；必须含 `configuration` 对象（models/histream/src/base/projectjson.cpp:41、86-117）。
+`ProjectJson::load` 的校验：路径非空；**文件名必须是 `project.json`**（不区分大小写，否则抛 “stream-engine accepts project.json only”）；根必须是 JSON 对象；`format` 缺省 `stream-engine-project`，其他值抛错；`schemaVersion` 缺省 1，范围 1–6（引擎能读取的上限为 6）；必须含 `configuration` 对象（models/engine/shared/io/projectjson.cpp:41、86-117）。
 
-取值函数一律“缺失或类型不符回退缺省值，不抛异常”：`number` 接受数值或可解析字符串，非有限值回退；`integer` 对整型值饱和到 int 范围，浮点按四舍五入；`boolean` 接受布尔、整数（非 0 为真）、字符串 `"true"`/`"1"`（models/histream/src/base/projectjson.cpp:229-268）。只有少数字段显式抛错（如 `shortwaveScatteringOrders`、`voxelDirectionRotation`，见 3.2.3）。
+取值函数一律“缺失或类型不符回退缺省值，不抛异常”：`number` 接受数值或可解析字符串，非有限值回退；`integer` 对整型值饱和到 int 范围，浮点按四舍五入；`boolean` 接受布尔、整数（非 0 为真）、字符串 `"true"`/`"1"`（models/engine/shared/io/projectjson.cpp:229-268）。只有少数字段显式抛错（如 `shortwaveScatteringOrders`、`voxelDirectionRotation`，见 3.2.3）。
 
-路径解析 `resolve`：JSON 字符串按 UTF-8 转路径；绝对路径原样规范化；相对路径相对工程目录；若不存在且以 `assets` 开头，则从可执行文件目录逐级向上查找同名资源，找不到仍返回工程目录下路径（models/histream/src/base/projectjson.cpp:137-154）。输出目录 `configuration.outDir`（缺省 `output`）经同一规则解析（models/histream/src/base/projectjson.cpp:157-159）；服务端在运行前创建目录（server.mjs:5059），引擎的 TIFF 写出本身不创建目录（models/histream/src/base/fileio.cpp:2382 处的注记）。
+路径解析 `resolve`：JSON 字符串按 UTF-8 转路径；绝对路径原样规范化；相对路径相对工程目录；若不存在且以 `assets` 开头，则从可执行文件目录逐级向上查找同名资源，找不到仍返回工程目录下路径（models/engine/shared/io/projectjson.cpp:137-154）。输出目录 `configuration.outDir`（缺省 `output`）经同一规则解析（models/engine/shared/io/projectjson.cpp:157-159）；服务端在运行前创建目录（server.mjs:5059），引擎的 TIFF 写出本身不创建目录（models/engine/shared/io/fileio.cpp:2382 处的注记）。
 
 #### 3.2.2 configuration 段到内部结构
 
 | 工程段 | 读取位置 | 内部结构 |
 |---|---|---|
-| `control` | models/histream/src/base/fileio_json.cpp:258-320 | `SettingXml`（models/histream/src/base/structs.h:358-406） |
-| `sensor`、`light`、`atmosphere` | models/histream/src/base/fileio_json.cpp:322-393、228-242 | `SensorXml`、`LightXml`、`AtmosphereXml` |
-| `scene`（含 `background`、`terrainEnvironment`）、`objects.items` | models/histream/src/base/fileio_json.cpp:470-608 | `SceneXml`：背景 + `ObjEntity`（RayTracing）或 `PrimEntity`（体元模式） |
-| `spectra`、`thermals`、`canopies`、`materials` | models/histream/src/base/fileio_json.cpp:649-861 | `SpectralXml`、`ThermalXml`、`CanopyXml`、`PropertyXml` |
-| `meteo`、`fluid` | models/histream/src/base/fileio_json.cpp:877-912 | 仅 VoxelEB 读取（RayTracing/VoxelRT 只用 `meteo` 的经纬度、年份、时区） |
+| `control` | models/engine/shared/io/fileio_json.cpp:258-320 | `SettingXml`（models/engine/shared/histream/structs.h:358-406） |
+| `sensor`、`light`、`atmosphere` | models/engine/shared/io/fileio_json.cpp:322-393、228-242 | `SensorXml`、`LightXml`、`AtmosphereXml` |
+| `scene`（含 `background`、`terrainEnvironment`）、`objects.items` | models/engine/shared/io/fileio_json.cpp:470-608 | `SceneXml`：背景 + `ObjEntity`（RayTracing）或 `PrimEntity`（体元模式） |
+| `spectra`、`thermals`、`canopies`、`materials` | models/engine/shared/io/fileio_json.cpp:649-861 | `SpectralXml`、`ThermalXml`、`CanopyXml`、`PropertyXml` |
+| `meteo`、`fluid` | models/engine/shared/io/fileio_json.cpp:877-912 | 仅 VoxelEB 读取（RayTracing/VoxelRT 只用 `meteo` 的经纬度、年份、时区） |
 
-`FileIO::readJson` 只支持 eRaytracing、eVoxelRT、eVoxelEB，其余返回 false；VoxelEB 工程中若背景或对象使用 `energyModel=photovoltaic` 的材质，抛 “Photovoltaic … requires eFacetEB”（models/histream/src/base/fileio_json.cpp:618-641）。路径为空时走内置示例 `readXml`（models/histream/src/base/fileio_json.cpp:619）。
+`FileIO::readJson` 只支持 eRaytracing、eVoxelRT、eVoxelEB，其余返回 false；VoxelEB 工程中若背景或对象使用 `energyModel=photovoltaic` 的材质，抛 “Photovoltaic … requires eFacetEB”（models/engine/shared/io/fileio_json.cpp:618-641）。路径为空时走内置示例 `readXml`（models/engine/shared/io/fileio_json.cpp:619）。
 
 #### 3.2.3 control 字段、缺省值与范围
 
-| 字段 | 缺省 | 取值处理 | 依据（models/histream/src/base/fileio_json.cpp） |
+| 字段 | 缺省 | 取值处理 | 依据（models/engine/shared/io/fileio_json.cpp） |
 |---|---|---|---|
 | `depth` | 4 | ≥1；VoxelRT/VoxelEB 用它派生射线步数上限 | :258 |
 | `raytracingDepth` | 16 | 仅 RayTracing，夹到 1–64，覆盖 `depth` | :411-412 |
@@ -1165,30 +1165,30 @@ Voxel 系与 RayTracing 的 GPU 序号 `voxelIndex`：对满足必需扩展的�
 | `heterogeneousVoxel` | false | 开启 HEX | :262 |
 | `periodicTraversalCount` | 旧字段折算 | 夹到 0–20；旧字段 `periodicBoundary`+`periodicNeighborCount`（缺省 8）折算为缺省值，关闭则 0 | :265-269 |
 | `skyboxEnabled` | false | 未命中光线是否取天空盒 | :270 |
-| `seed`、`adaptiveSampling`、`sampler` | 0、false、`sobol` | 仅 RayTracing；`sampler` 只认 `sobol`/`legacy`，其他值取引擎缺省（Sobol）；环境变量 `HISTREAM_RT_SEED`/`HISTREAM_RT_SAMPLER` 覆盖 | :273-279；models/histream/src/base/structs.h:354 |
+| `seed`、`adaptiveSampling`、`sampler` | 0、false、`sobol` | 仅 RayTracing；`sampler` 只认 `sobol`/`legacy`，其他值取引擎缺省（Sobol）；环境变量 `STREAM_ENGINE_RT_SEED`/`STREAM_ENGINE_RT_SAMPLER` 覆盖 | :273-279；models/engine/shared/histream/structs.h:354 |
 | `radiationSolver` | `traditional` | 值为 `accelerated` 时启用 VoxelRT 加速求解 | :280-281 |
 | `shortwaveScatteringOrders` | 1 | **只允许 1–3，越界抛错** | :288-290 |
 | `voxelCollisionOrders` | 2 | 夹到 2–5 | :291-292 |
 | `voxelDirectionRotation` | `legacy` | 只允许 `legacy`/`rot`，否则抛错 | :298-302 |
-| `voxelDirectionRotationBlock` | 1 | 夹到 1–16 后按 2 的幂取整（1/2/4/8/16） | :303-304，models/histream/src/base/voxelflags.h:71-76 |
+| `voxelDirectionRotationBlock` | 1 | 夹到 1–16 后按 2 的幂取整（1/2/4/8/16） | :303-304，models/engine/shared/geometry/voxelflags.h:71-76 |
 | `voxelEmptySkip` | true | 空节点跳过 | :305 |
-| `voxelProxyGeometry` | `positionNoIndex` | 只允许 `full`/`position`/`positionNoIndex`，否则抛错 | :307-314，models/histream/src/base/voxelflags.h:49 |
+| `voxelProxyGeometry` | `positionNoIndex` | 只允许 `full`/`position`/`positionNoIndex`，否则抛错 | :307-314，models/engine/shared/geometry/voxelflags.h:49 |
 | `uavTraverse` / `sensor.cruiseEnabled` | false | 仅在透视投影下才使 `isUAVtrave` 为真 | :317-320 |
-| `cpuThreads` | 32 | 见 3.1.3 | models/histream/src/base/engine.cpp:154 |
+| `cpuThreads` | 32 | 见 3.1.3 | models/engine/shared/histream/engine.cpp:154 |
 
-体元传输开关的优先级是“环境变量 > 工程 control > 引擎缺省”：`HISTREAM_VOXEL_DIRROT`（legacy/rot/rot-all）、`HISTREAM_VOXEL_DIRROT_BLOCK`、`HISTREAM_VOXEL_SKIP`、`HISTREAM_VOXEL_PROXY`（models/histream/src/base/voxelflags.h:80-101），位标志写入推送常量 `voxelFlags`。
+体元传输开关的优先级是“环境变量 > 工程 control > 引擎缺省”：`STREAM_ENGINE_VOXEL_DIRROT`（legacy/rot/rot-all）、`STREAM_ENGINE_VOXEL_DIRROT_BLOCK`、`STREAM_ENGINE_VOXEL_SKIP`、`STREAM_ENGINE_VOXEL_PROXY`（models/engine/shared/geometry/voxelflags.h:80-101），位标志写入推送常量 `voxelFlags`。
 
 #### 3.2.4 传感器、观测角、光源、大气
 
 - **分辨率** `sensor.x/y` 缺省 512，下限 1（:328-331）；**传感器位置** `positionX/Y` 缺省为场景水平中心，高度 `height` 缺省 3000 m、下限 0.01（:332-336）；视场 `fov` 缺省 60°，夹到 0.1–120°（:337）。
-- **波段** `sensorBands()`：解析 `sensor.bands`（分隔符为空白/逗号/分号，只保留 >0 的有限数）；`continuousBands` 为真时按 `bandStart/bandEnd/bandStep`（缺省 400/2500/10）生成连续波段，个数 `floor((end-start)/step+1e-9)+1`，步长不能整除时追加 `end`；所有值取 6 位小数去重、升序，**总数上限 800**（超出截断并 stderr 报告，连续段为自定义波段预留名额）；结果为空时回退单波段 10500（models/histream/src/base/projectjson.cpp:326-437）。此规则须与前端 `project-schema.js` 的 `sensorBandValues()` 逐条一致（models/histream/src/base/projectjson.cpp:315-324）。波长大于 50 视为 nm，否则视为 μm；>2.5 μm 为热红外（models/histream/src/raytracing/raytracing.cpp:190）。
-- **观测角** `viewAngles()`：VZA 夹到 [0, 89.999]，VAA 归一化到 [0,360)，以 1e-4° 量化去重，天顶（VZA≈0）与方位无关合并为一项；透视投影只取单个 `vza/vaa`；平行投影下 `principalPlane` 生成主平面与垂直主平面各 VZA −75…75 步长 5（负角度对应 VAA+180°），`hemisphere` 生成 128 个方向（cosVZA 在 [cos75°,1] 等分，方位按黄金角递增，即 VZA 0–75°球冠）；两者都关时取单个 `vza/vaa`（models/histream/src/base/projectjson.cpp:445-484）。结果为空时回退天底 {0,0} 并警告，因此 `n_angle≥1` 恒成立（models/histream/src/base/fileio_json.cpp:360-363）。
-- **光源**：`zenith` 缺省 30°、`azimuth` 缺省 135°；`direct` 夹到 [0,1]，`diffuse=1−direct`；天空温度缺省 250 K，太阳温度固定 6000 K；`shortwaveIrradiance` 夹到 [0,2000] W m⁻²（RayTracing/VoxelRT 的 2.5–6 μm 绝对太阳项，≤0 用晴空缺省）（models/histream/src/base/fileio_json.cpp:381-393，models/histream/src/base/structs.h:329-331）。
-- **大气**：`model` 只认 tropical/midlatitude-summer/midlatitude-winter，否则取 midlatitude-summer；`waterVapor` 夹到 [0.5,5]；`aerosol` 只认 rural/urban；`visibility` 夹到 [10,50]；`lutFile` 缺省 `assets/atmosphere/simple_modtran_lut.csv`（models/histream/src/base/fileio_json.cpp:228-242）。启用与否由 `atmosphere.enabled`（缺省 false）决定，输出 TIFF 的文件名后缀随之变化（见 3.9.5、3.10.4）。
+- **波段** `sensorBands()`：解析 `sensor.bands`（分隔符为空白/逗号/分号，只保留 >0 的有限数）；`continuousBands` 为真时按 `bandStart/bandEnd/bandStep`（缺省 400/2500/10）生成连续波段，个数 `floor((end-start)/step+1e-9)+1`，步长不能整除时追加 `end`；所有值取 6 位小数去重、升序，**总数上限 800**（超出截断并 stderr 报告，连续段为自定义波段预留名额）；结果为空时回退单波段 10500（models/engine/shared/io/projectjson.cpp:326-437）。此规则须与前端 `project-schema.js` 的 `sensorBandValues()` 逐条一致（models/engine/shared/io/projectjson.cpp:315-324）。波长大于 50 视为 nm，否则视为 μm；>2.5 μm 为热红外（models/engine/raytracing/raytracing.cpp:190）。
+- **观测角** `viewAngles()`：VZA 夹到 [0, 89.999]，VAA 归一化到 [0,360)，以 1e-4° 量化去重，天顶（VZA≈0）与方位无关合并为一项；透视投影只取单个 `vza/vaa`；平行投影下 `principalPlane` 生成主平面与垂直主平面各 VZA −75…75 步长 5（负角度对应 VAA+180°），`hemisphere` 生成 128 个方向（cosVZA 在 [cos75°,1] 等分，方位按黄金角递增，即 VZA 0–75°球冠）；两者都关时取单个 `vza/vaa`（models/engine/shared/io/projectjson.cpp:445-484）。结果为空时回退天底 {0,0} 并警告，因此 `n_angle≥1` 恒成立（models/engine/shared/io/fileio_json.cpp:360-363）。
+- **光源**：`zenith` 缺省 30°、`azimuth` 缺省 135°；`direct` 夹到 [0,1]，`diffuse=1−direct`；天空温度缺省 250 K，太阳温度固定 6000 K；`shortwaveIrradiance` 夹到 [0,2000] W m⁻²（RayTracing/VoxelRT 的 2.5–6 μm 绝对太阳项，≤0 用晴空缺省）（models/engine/shared/io/fileio_json.cpp:381-393，models/engine/shared/histream/structs.h:329-331）。
+- **大气**：`model` 只认 tropical/midlatitude-summer/midlatitude-winter，否则取 midlatitude-summer；`waterVapor` 夹到 [0.5,5]；`aerosol` 只认 rural/urban；`visibility` 夹到 [10,50]；`lutFile` 缺省 `assets/atmosphere/simple_modtran_lut.csv`（models/engine/shared/io/fileio_json.cpp:228-242）。启用与否由 `atmosphere.enabled`（缺省 false）决定，输出 TIFF 的文件名后缀随之变化（见 3.9.5、3.10.4）。
 
 #### 3.2.5 UAV 巡航航线
 
-仅当透视投影且 `cruiseEnabled`/`uavTraverse` 为真时生成。航线点数 `cruiseCount`（缺省 20，夹到 1–10000），点间隔 `cruiseStep`（缺省 25 m，下限 0.01），起点缺省场景水平中心，高度缺省 3000 m；所有水平坐标按场景尺寸周期环绕到 [0,extent)，高度下限 0.01（models/histream/src/base/fileio_json.cpp:130-148）。三种 `cruiseRoute`：
+仅当透视投影且 `cruiseEnabled`/`uavTraverse` 为真时生成。航线点数 `cruiseCount`（缺省 20，夹到 1–10000），点间隔 `cruiseStep`（缺省 25 m，下限 0.01），起点缺省场景水平中心，高度缺省 3000 m；所有水平坐标按场景尺寸周期环绕到 [0,extent)，高度下限 0.01（models/engine/shared/io/fileio_json.cpp:130-148）。三种 `cruiseRoute`：
 
 | 值 | 行为 | 依据 |
 |---|---|---|
@@ -1196,13 +1196,13 @@ Voxel 系与 RayTracing 的 GPU 序号 `voxelIndex`：对满足必需扩展的�
 | `rectangle` | 以起点为中心的矩形（边长缺省取场景 1/4 且不超过 500 m），航向依次 0/90/180/270° | :152-170 |
 | `random` | 固定种子线性同余发生器（乘数 1664525、增量 1013904223，种子 `cruiseRandomSeed` 缺省 1，最小 1），逐点随机航向，可复现 | :174-189 |
 
-航向约定为 `atan2(Δy,Δx)`，其中 x=北向坐标、y=东向坐标。巡航模式下，工程中的方位角是相机相对角（0 前、90 右、180 后、270 左），换算为地面到传感器方位：`(航向 + 相对方位 + 180) mod 360`；逐航点的视方位存入 `uavViewAzimuths`（models/histream/src/base/fileio_json.cpp:346-370）。
+航向约定为 `atan2(Δy,Δx)`，其中 x=北向坐标、y=东向坐标。巡航模式下，工程中的方位角是相机相对角（0 前、90 右、180 后、270 左），换算为地面到传感器方位：`(航向 + 相对方位 + 180) mod 360`；逐航点的视方位存入 `uavViewAzimuths`（models/engine/shared/io/fileio_json.cpp:346-370）。
 
 ### 3.3 坐标约定与体元步长取整规则
 
 #### 3.3.1 坐标约定
 
-引擎内部（体元、OBJ、渲染场景）统一为右手系：**+X 指北、+Y 向上、+Z 指东**；方位角自北顺时针（方位角 0°=+X，90°=+Z）（models/histream/src/base/scene.cpp:22-25，models/histream/src/base/objloader.h:13，models/histream/src/base/geometry.cpp:16、183-185）。工程与位置文件里的 `(x, y, z)` 含义为 **(北, 东, 高)**，进入引擎后对应世界坐标 `(X, Z, Y)`：
+引擎内部（体元、OBJ、渲染场景）统一为右手系：**+X 指北、+Y 向上、+Z 指东**；方位角自北顺时针（方位角 0°=+X，90°=+Z）（models/engine/shared/geometry/scene.cpp:22-25，models/engine/shared/geometry/objloader.h:13，models/engine/shared/geometry/geometry.cpp:16、183-185）。工程与位置文件里的 `(x, y, z)` 含义为 **(北, 东, 高)**，进入引擎后对应世界坐标 `(X, Z, Y)`：
 
 ```
 工程坐标 (北 x, 东 y, 高 z) ──→ 世界坐标 (X=x, Y=z, Z=y)        // RayTracing 再减去场景半宽平移到中心
@@ -1212,63 +1212,63 @@ RayTracing 实例平移 = (x − sceneX/2,  z,  y − sceneY/2)          // scen
 
 说明：
 
-- 场景尺寸 `scene.x`（缺省 60 m）是**南北向长度**，`scene.y`（缺省 60）是东西向宽度，`scene.height`（缺省 15）为高度；`x、y` 下限 0.01，`height` 下限 0（models/histream/src/base/fileio_json.cpp:501-505）。场景原点固定 (0,0,0)（:506）。
-- 设计阶段的基元形状（`VoxelDesigner`）使用 XYZ（z 向上）顺序，经 `XYZ2XZY` 交换 y/z 后进入引擎；该函数只交换位置分量，法向原样复制（源码已标注为已知缺陷，体元代理着色器只读位置，法向由叉积得到）（models/histream/src/base/scene.cpp:3900-3937、3911；models/histream/src/base/proxymesh.h:3-5）。**OBJ 路径不得再调用 `XYZ2XZY`**，因为 OBJ 的高度轴已是 Y（models/histream/src/base/scene.cpp:1574-1576）。
-- 影像朝向：平行投影相机的 up 取地理北在像面的投影，影像“上北右东”；透视相机 up 取世界 +Y 的投影使地平线水平，天底时退化为正北（models/histream/src/base/geometry.cpp:39-91）。输出 TIFF 元数据记录 `HISTREAM_SCENE_AXES=X_NORTH_Y_UP_Z_EAST`、`HISTREAM_IMAGE_ORIENTATION=NORTH_UP_EAST_RIGHT`，不写地理参考（models/histream/src/base/fileio.cpp:2413-2415）。
-- 太阳方向向量 `(r sinθ cosφ, r cosθ, r sinθ sinφ)`，`r=3000`；太阳天顶角恰为 0° 或 45° 时加 `ANGLE_COR=0.1°`，方位角靠近 45° 倍数（差 <0.05°）时偏移 ±0.2°，以避开与体元面对齐的退化方向，用户给定的太阳角因此可能被静默微调（models/histream/src/base/geometry.cpp:165-199，models/histream/src/base/structs.h:61）。
+- 场景尺寸 `scene.x`（缺省 60 m）是**南北向长度**，`scene.y`（缺省 60）是东西向宽度，`scene.height`（缺省 15）为高度；`x、y` 下限 0.01，`height` 下限 0（models/engine/shared/io/fileio_json.cpp:501-505）。场景原点固定 (0,0,0)（:506）。
+- 设计阶段的基元形状（`VoxelDesigner`）使用 XYZ（z 向上）顺序，经 `XYZ2XZY` 交换 y/z 后进入引擎；该函数只交换位置分量，法向原样复制（源码已标注为已知缺陷，体元代理着色器只读位置，法向由叉积得到）（models/engine/shared/geometry/scene.cpp:3900-3937、3911；models/engine/shared/geometry/proxymesh.h:3-5）。**OBJ 路径不得再调用 `XYZ2XZY`**，因为 OBJ 的高度轴已是 Y（models/engine/shared/geometry/scene.cpp:1574-1576）。
+- 影像朝向：平行投影相机的 up 取地理北在像面的投影，影像“上北右东”；透视相机 up 取世界 +Y 的投影使地平线水平，天底时退化为正北（models/engine/shared/geometry/geometry.cpp:39-91）。输出 TIFF 元数据记录 `HISTREAM_SCENE_AXES=X_NORTH_Y_UP_Z_EAST`、`HISTREAM_IMAGE_ORIENTATION=NORTH_UP_EAST_RIGHT`，不写地理参考（models/engine/shared/io/fileio.cpp:2413-2415）。
+- 太阳方向向量 `(r sinθ cosφ, r cosθ, r sinθ sinφ)`，`r=3000`；太阳天顶角恰为 0° 或 45° 时加 `ANGLE_COR=0.1°`，方位角靠近 45° 倍数（差 <0.05°）时偏移 ±0.2°，以避开与体元面对齐的退化方向，用户给定的太阳角因此可能被静默微调（models/engine/shared/geometry/geometry.cpp:165-199，models/engine/shared/histream/structs.h:61）。
 
 #### 3.3.2 体元步长与取整规则
 
-水平与垂直步长同取 `scene.voxel`（缺省 1 m，下限 0.01），`stepsize_surface = stepsize_height`（models/histream/src/base/fileio_json.cpp:507-508）。体元化代码要求各向同性，竖直方向实际一律使用 `stepsize_surface`（models/histream/src/base/scene.cpp:1655；models/histream/src/voxelrt/voxelrt.cpp:206-211）。各处取整规则不完全一致，使用时应注意：
+水平与垂直步长同取 `scene.voxel`（缺省 1 m，下限 0.01），`stepsize_surface = stepsize_height`（models/engine/shared/io/fileio_json.cpp:507-508）。体元化代码要求各向同性，竖直方向实际一律使用 `stepsize_surface`（models/engine/shared/geometry/scene.cpp:1655；models/engine/voxelrt/voxelrt.cpp:206-211）。各处取整规则不完全一致，使用时应注意：
 
 | 量 | 规则 | 依据 |
 |---|---|---|
-| 水平格数 `voxelSize_XZY.(x,z)` | `int(sceneSize/step)`，**向零截断** | models/histream/src/base/scene.cpp:2939-2941、3744 |
-| 竖直层数 | `max(1, ceil(sceneSize.z/step))` | models/histream/src/base/scene.cpp:63-67；models/histream/src/voxelrt/voxelrt.cpp:232-233 |
-| 平地背景网格 | 循环 `i < sceneLength/step`（浮点比较，等效 `ceil`） | models/histream/src/base/voxeldesigner.cpp:1150-1152 |
-| DEM 体元背景 | `max(1, floor(sceneSize/step))`，尾部不足一格被舍去 | models/histream/src/base/scene.cpp:206-207 |
-| 长方体/椭球基元 | 各向 `ceil(size/step)` | models/histream/src/base/voxeldesigner.cpp:69-71、131-133 |
-| 基元放置格 | `int(米/step)`（向零截断；高度为 `(z+DEM 高度)/step`） | models/histream/src/base/scene.cpp:2421-2424 |
-| OBJ 放置格 | `floor(米/step)`；DEM 抬升层 `round(DEM 高/step)` | models/histream/src/base/scene.cpp:1681-1687 |
-| 场景半宽平移 | `floor(格数/2+0.5)` | models/histream/src/base/scene.cpp:1649-1652 |
+| 水平格数 `voxelSize_XZY.(x,z)` | `int(sceneSize/step)`，**向零截断** | models/engine/shared/geometry/scene.cpp:2939-2941、3744 |
+| 竖直层数 | `max(1, ceil(sceneSize.z/step))` | models/engine/shared/geometry/scene.cpp:63-67；models/engine/voxelrt/voxelrt.cpp:232-233 |
+| 平地背景网格 | 循环 `i < sceneLength/step`（浮点比较，等效 `ceil`） | models/engine/shared/geometry/voxeldesigner.cpp:1150-1152 |
+| DEM 体元背景 | `max(1, floor(sceneSize/step))`，尾部不足一格被舍去 | models/engine/shared/geometry/scene.cpp:206-207 |
+| 长方体/椭球基元 | 各向 `ceil(size/step)` | models/engine/shared/geometry/voxeldesigner.cpp:69-71、131-133 |
+| 基元放置格 | `int(米/step)`（向零截断；高度为 `(z+DEM 高度)/step`） | models/engine/shared/geometry/scene.cpp:2421-2424 |
+| OBJ 放置格 | `floor(米/step)`；DEM 抬升层 `round(DEM 高/step)` | models/engine/shared/geometry/scene.cpp:1681-1687 |
+| 场景半宽平移 | `floor(格数/2+0.5)` | models/engine/shared/geometry/scene.cpp:1649-1652 |
 
-《理论手册》§2.1 写作 `Nx = ceil(L/d)`；当前代码的水平格数是截断，当 `scene.x/voxel` 不是整数时，平地背景网格会比计算域格数多出一格，背景体元不做域裁剪（实体基元与 OBJ 则用 `insideVoxelDomain` 裁剪，要求坐标在 `[0,N)` 内）（models/histream/src/base/scene.cpp:63-67、3046-3063）。此处是否造成可见影响：待核对。
+《理论手册》§2.1 写作 `Nx = ceil(L/d)`；当前代码的水平格数是截断，当 `scene.x/voxel` 不是整数时，平地背景网格会比计算域格数多出一格，背景体元不做域裁剪（实体基元与 OBJ 则用 `insideVoxelDomain` 裁剪，要求坐标在 `[0,N)` 内）（models/engine/shared/geometry/scene.cpp:63-67、3046-3063）。此处是否造成可见影响：待核对。
 
-背景体元位于**竖直层 −1**（平地背景 `voxelIds=(i,j,−1)` 经 XZY 变为 `(i,−1,j)`），第一层实体体元在层 0；DEM 背景的每格地表体元在 `top−1`（models/histream/src/base/voxeldesigner.cpp:1142、1182；models/histream/src/base/scene.cpp:276、3918-3923）。
+背景体元位于**竖直层 −1**（平地背景 `voxelIds=(i,j,−1)` 经 XZY 变为 `(i,−1,j)`），第一层实体体元在层 0；DEM 背景的每格地表体元在 `top−1`（models/engine/shared/geometry/voxeldesigner.cpp:1142、1182；models/engine/shared/geometry/scene.cpp:276、3918-3923）。
 
 ### 3.4 材质、光谱与热属性装载
 
-`Compo::createCompOptical` 对每个 `spectra` 条目调用 `resolveSpectrals`，把光谱统一重采样到传感器波段，数组按“材质主序、波段次序”扁平存放（每材质占 `waves.size()` 个元素）（models/histream/src/base/compo.cpp:190-217、222-252）：
+`Compo::createCompOptical` 对每个 `spectra` 条目调用 `resolveSpectrals`，把光谱统一重采样到传感器波段，数组按“材质主序、波段次序”扁平存放（每材质占 `waves.size()` 个元素）（models/engine/shared/histream/compo.cpp:190-217、222-252）：
 
-- 光谱来源 `model`：`Prospect`（叶片 PROSPECT/Fluspect，参数 Cab/Cw/Cdm/Cs/N，缺省 40/0.01/0.01/0/1.5，N<1 或负参数抛错）、`BSM`（土壤，参数 SMC/Brightness/lat/lon 缺省 25/0.5/25/45）、`file`（导入文本：第 1 行波长、第 2 行反射率、可选第 3 行透射率，波长须唯一）、其余按 `custom`（直接给反射率/透射率）（models/histream/src/base/fileio_json.cpp:653-673；models/histream/src/base/compo.cpp:119-150、295-322）。系数表来自 `defined/optipar.txt`，列固定 2001 点（400–2400 nm 每 1 nm，`N1=2001`），读失败不报错（models/histream/src/base/fileio.cpp:1959-1997，models/histream/src/base/structs.h:67）。
-- 缺省值：反射率 0.20、透射率 0、热红外反射 `refTir` 0.05、热红外透射 `tauTir` 0（models/histream/src/base/fileio_json.cpp:654-657）。输出时反射率夹到 [0,1]，透射率夹到 [0,1−反射率]；目标波长超出源光谱范围取端点值，不外推（models/histream/src/base/compo.cpp:155-181、479-483）。
-- **>2.5 μm 的波段不做光谱插值**，取平坦的热红外反射/透射（BSM 土壤的热红外反射随含水量变化）（models/histream/src/base/compo.cpp:463-477）。
-- 镜面：`control.specularEnabled`（缺省 true）与材质 `specular.enabled` 同时为真才启用；`fraction` 缺省 0.5（0–1）、`roughness` 缺省 0.25（0.05–1）（models/histream/src/base/fileio_json.cpp:660-668）。RayTracing 中网格/背景的局部镜面开关通过复制私有光谱（名称 `__mesh_specular_<n>_<i>`、`__background_specular`）实现，不改共享材质；找不到原光谱抛 “Surface spectrum not found”（models/histream/src/base/fileio_json.cpp:440-462）。
-- 物理纹理：启用且给出文件才生效；`strength` 夹到 [0,1]、`relativeStd` 夹到 [0,0.5]、`repeatSize` 下限 0.01（models/histream/src/base/fileio_json.cpp:677-685）。
-- 热属性 `thermals`：向阳/背阴温度缺省 305 K/295 K；RayTracing 在传感器 `temperature=false` 时追加名为 `None` 的 300 K 占位；体元缓冲在热属性为空时放 300 K 占位（models/histream/src/base/fileio_json.cpp:691-695；models/histream/src/base/compo.cpp:212-215；models/histream/src/voxelrt/buffer.cpp:92-93）。
-- 冠层（VoxelRT/VoxelEB）：缺省 LAI 3、density 1、hc 2、G 0.5、LIDFa −0.35、LIDFb −0.15、hspot 0.2、leafwidth 0.1；`structureType` 编码 0 冠层/1 刚体/2 火/3 雾；`scatteringAlbedo` 夹到 [0,1]、`asymmetry` 夹到 [−0.99,0.99]。叶倾角分布由 `withLeafAngles` 派生 13 个 SAIL 频率与 32 个 `diffuseG`；`LIDFa=LIDFb=0`、`LIDFa>1` 或刚体/介质保持常数 G（models/histream/src/base/fileio_json.cpp:702-716；models/histream/src/base/compo.cpp:59-83）。
-- 材质参数 `materials`（VoxelRT/VoxelEB）：按类型分支为植被叶生化、水体、土壤/建筑；木质（`energyModel=wood` 或历史名 `tree_branch_wood`/`tree_trunk_wood`）一律按建筑固体处理（models/histream/src/base/fileio_json.cpp:724-861）。
+- 光谱来源 `model`：`Prospect`（叶片 PROSPECT/Fluspect，参数 Cab/Cw/Cdm/Cs/N，缺省 40/0.01/0.01/0/1.5，N<1 或负参数抛错）、`BSM`（土壤，参数 SMC/Brightness/lat/lon 缺省 25/0.5/25/45）、`file`（导入文本：第 1 行波长、第 2 行反射率、可选第 3 行透射率，波长须唯一）、其余按 `custom`（直接给反射率/透射率）（models/engine/shared/io/fileio_json.cpp:653-673；models/engine/shared/histream/compo.cpp:119-150、295-322）。系数表来自 `defined/optipar.txt`，列固定 2001 点（400–2400 nm 每 1 nm，`N1=2001`），读失败不报错（models/engine/shared/io/fileio.cpp:1959-1997，models/engine/shared/histream/structs.h:67）。
+- 缺省值：反射率 0.20、透射率 0、热红外反射 `refTir` 0.05、热红外透射 `tauTir` 0（models/engine/shared/io/fileio_json.cpp:654-657）。输出时反射率夹到 [0,1]，透射率夹到 [0,1−反射率]；目标波长超出源光谱范围取端点值，不外推（models/engine/shared/histream/compo.cpp:155-181、479-483）。
+- **>2.5 μm 的波段不做光谱插值**，取平坦的热红外反射/透射（BSM 土壤的热红外反射随含水量变化）（models/engine/shared/histream/compo.cpp:463-477）。
+- 镜面：`control.specularEnabled`（缺省 true）与材质 `specular.enabled` 同时为真才启用；`fraction` 缺省 0.5（0–1）、`roughness` 缺省 0.25（0.05–1）（models/engine/shared/io/fileio_json.cpp:660-668）。RayTracing 中网格/背景的局部镜面开关通过复制私有光谱（名称 `__mesh_specular_<n>_<i>`、`__background_specular`）实现，不改共享材质；找不到原光谱抛 “Surface spectrum not found”（models/engine/shared/io/fileio_json.cpp:440-462）。
+- 物理纹理：启用且给出文件才生效；`strength` 夹到 [0,1]、`relativeStd` 夹到 [0,0.5]、`repeatSize` 下限 0.01（models/engine/shared/io/fileio_json.cpp:677-685）。
+- 热属性 `thermals`：向阳/背阴温度缺省 305 K/295 K；RayTracing 在传感器 `temperature=false` 时追加名为 `None` 的 300 K 占位；体元缓冲在热属性为空时放 300 K 占位（models/engine/shared/io/fileio_json.cpp:691-695；models/engine/shared/histream/compo.cpp:212-215；models/engine/voxelrt/buffer.cpp:92-93）。
+- 冠层（VoxelRT/VoxelEB）：缺省 LAI 3、density 1、hc 2、G 0.5、LIDFa −0.35、LIDFb −0.15、hspot 0.2、leafwidth 0.1；`structureType` 编码 0 冠层/1 刚体/2 火/3 雾；`scatteringAlbedo` 夹到 [0,1]、`asymmetry` 夹到 [−0.99,0.99]。叶倾角分布由 `withLeafAngles` 派生 13 个 SAIL 频率与 32 个 `diffuseG`；`LIDFa=LIDFb=0`、`LIDFa>1` 或刚体/介质保持常数 G（models/engine/shared/io/fileio_json.cpp:702-716；models/engine/shared/histream/compo.cpp:59-83）。
+- 材质参数 `materials`（VoxelRT/VoxelEB）：按类型分支为植被叶生化、水体、土壤/建筑；木质（`energyModel=wood` 或历史名 `tree_branch_wood`/`tree_trunk_wood`）一律按建筑固体处理（models/engine/shared/io/fileio_json.cpp:724-861）。
 
-对象 `type` 到内部类别：Soil→SOIL；Building/Human/Vehicle/Ship→BUILDING（刚性不透光表面）；Water→WATER；Vegetation/Fire/Fog→VEGETATION；其余 OTHER（models/histream/src/base/fileio_json.cpp:37-45）。火、雾（`medium`）对象在 RayTracing 中被跳过，只在 VoxelRT/VoxelEB 保留（:536）。
+对象 `type` 到内部类别：Soil→SOIL；Building/Human/Vehicle/Ship→BUILDING（刚性不透光表面）；Water→WATER；Vegetation/Fire/Fog→VEGETATION；其余 OTHER（models/engine/shared/io/fileio_json.cpp:37-45）。火、雾（`medium`）对象在 RayTracing 中被跳过，只在 VoxelRT/VoxelEB 保留（:536）。
 
 ### 3.5 场景构建
 
 场景构建在 `Engine::input` 的 `upload` 阶段完成，全部在 CPU 上进行，结果写入各模式 IO 对象的 `meshio`（网格与 `MeshLink`）、`instanceio`（`Instance`/`InstanceLink`）、`voxelio`（NanoVDB 句柄与 `VoxelLink`）。
 
-关键数据结构：`Instance{meshId, object2worldMatrix, world2objectMatrix}`（models/histream/src/base/structs_cg.h:307-312）；`MeshLink{type, spectralId, thermalId, canopyId, bioId, angularEffectStrength, vertexAddress, indexAddress}`，GPU 经设备地址读顶点/索引（models/histream/src/base/structs_cg.h:345-356）；`Thermal{sunlit, shaded}`（:82-85）；`Angle{vza,vaa,sza,saa}` 度（models/histream/src/base/structs.h:603-608）；`VoxelLink`（48 字节）含 `voxelId(ivec3)`、`instanceId`、`faceId`、`isValid`、`leafDensity`、`hexId`（−1 表示均匀体元）、`normal`（models/histream/src/base/structs_cg.h:363-376）。
+关键数据结构：`Instance{meshId, object2worldMatrix, world2objectMatrix}`（models/engine/shared/histream/structs_cg.h:307-312）；`MeshLink{type, spectralId, thermalId, canopyId, bioId, angularEffectStrength, vertexAddress, indexAddress}`，GPU 经设备地址读顶点/索引（models/engine/shared/histream/structs_cg.h:345-356）；`Thermal{sunlit, shaded}`（:82-85）；`Angle{vza,vaa,sza,saa}` 度（models/engine/shared/histream/structs.h:603-608）；`VoxelLink`（48 字节）含 `voxelId(ivec3)`、`instanceId`、`faceId`、`isValid`、`leafDensity`、`hexId`（−1 表示均匀体元）、`normal`（models/engine/shared/histream/structs_cg.h:363-376）。
 
 #### 3.5.1 RayTracing：网格 + 实例
 
-`Scene::createObjScene`（models/histream/src/base/scene.cpp:1990-2241）：
+`Scene::createObjScene`（models/engine/shared/geometry/scene.cpp:1990-2241）：
 
-1. **背景网格**（网格 0）：有 DEM 时由 `creatBackgroundFromDEM` 生成并导出 `dem.obj` 到输出目录，放置点高度之后插值到地形；否则若背景光谱启用物理纹理，生成网格化平地，否则单个两三角形平面（:2021-2039）。背景 `y=0` 平面以原点为中心，范围 `±sceneSize/2`（models/histream/src/base/objloader.cpp:288-332）。
-2. **DEM 网格**：GDAL 读第 1 波段；nodata 与非有限值替换为有效最小值；高程整体减最小值使最低点 y=0；按 `sceneSize` 重采样（每边最多约 2048 格，格距下限 0.01），行向对应北（+X），列向对应东（+Z）；DEM 少于 2×2 像元、打不开、无有效高程抛错（models/histream/src/base/objloader.cpp:988-1129）。DEM 被拉伸到整个场景范围，忽略其地理变换（models/histream/src/base/objloader.cpp:1043-1046）。
-3. **OBJ 对象**：每个对象按 `meshes` 绑定逐网格 `loadMesh`（顶点不共享，按面角展开；无三角形的网格跳过并警告；单绑定时名字不匹配会加载整个 OBJ，多绑定时不匹配则跳过）（models/histream/src/base/objloader.cpp:204-284，models/histream/src/base/scene.cpp:2164-2172）。放置点来自 `positionFile`（每行 `x y z [scale [rotation]]`，缺省 1、0；少于 3 列或 `scale≤0` 的行丢弃并警告，无有效行抛错）或缺省一个位于场景中心的实例（models/histream/src/base/utils.cpp:102-125，models/histream/src/base/scene.cpp:2112-2120）。
-4. **实例矩阵** `T(shift)·Ry(−rotation°)·S(scale)`，`shift=(x−sceneX/2, z, y−sceneY/2)`（models/histream/src/base/scene.cpp:2215-2224）。光谱绑定必填（缺失抛 “Missing spectral binding”）；热属性名找不到静默取 0 号（:2157-2188）。
+1. **背景网格**（网格 0）：有 DEM 时由 `creatBackgroundFromDEM` 生成并导出 `dem.obj` 到输出目录，放置点高度之后插值到地形；否则若背景光谱启用物理纹理，生成网格化平地，否则单个两三角形平面（:2021-2039）。背景 `y=0` 平面以原点为中心，范围 `±sceneSize/2`（models/engine/shared/geometry/objloader.cpp:288-332）。
+2. **DEM 网格**：GDAL 读第 1 波段；nodata 与非有限值替换为有效最小值；高程整体减最小值使最低点 y=0；按 `sceneSize` 重采样（每边最多约 2048 格，格距下限 0.01），行向对应北（+X），列向对应东（+Z）；DEM 少于 2×2 像元、打不开、无有效高程抛错（models/engine/shared/geometry/objloader.cpp:988-1129）。DEM 被拉伸到整个场景范围，忽略其地理变换（models/engine/shared/geometry/objloader.cpp:1043-1046）。
+3. **OBJ 对象**：每个对象按 `meshes` 绑定逐网格 `loadMesh`（顶点不共享，按面角展开；无三角形的网格跳过并警告；单绑定时名字不匹配会加载整个 OBJ，多绑定时不匹配则跳过）（models/engine/shared/geometry/objloader.cpp:204-284，models/engine/shared/geometry/scene.cpp:2164-2172）。放置点来自 `positionFile`（每行 `x y z [scale [rotation]]`，缺省 1、0；少于 3 列或 `scale≤0` 的行丢弃并警告，无有效行抛错）或缺省一个位于场景中心的实例（models/engine/shared/histream/utils.cpp:102-125，models/engine/shared/geometry/scene.cpp:2112-2120）。
+4. **实例矩阵** `T(shift)·Ry(−rotation°)·S(scale)`，`shift=(x−sceneX/2, z, y−sceneY/2)`（models/engine/shared/geometry/scene.cpp:2215-2224）。光谱绑定必填（缺失抛 “Missing spectral binding”）；热属性名找不到静默取 0 号（:2157-2188）。
 
 #### 3.5.2 体元模式（VoxelRT/VoxelEB 同构）
 
-`Scene::createPrimObjScene` 流程（VoxelRT 版 models/histream/src/base/scene.cpp:3100-3158，VoxelEB 版 :2257-2317）：
+`Scene::createPrimObjScene` 流程（VoxelRT 版 models/engine/shared/geometry/scene.cpp:3100-3158，VoxelEB 版 :2257-2317）：
 
 ```
 GridBuilder<int32_t> nanoBuilder(-1)      // 空体元值 = -1
@@ -1282,62 +1282,62 @@ GridBuilder<int32_t> nanoBuilder(-1)      // 空体元值 = -1
 4 nanoHandle = nanoBuilder.getHandle()          // 体元 → VoxelLink 序号 的 NanoVDB 索引网格
 ```
 
-注意：VoxelRT 版不处理“非 OBJ 的 Water 基元”（SOIL/OTHER 类型的基元在两个模式中都不处理）（models/histream/src/base/scene.cpp:3136-3147）。背景必须最先建，因为它写入后续实体依赖的 `voxelSize_XZY`、`stepsize_surface`（models/histream/src/base/scene.cpp:2922）；背景步长非有限正数抛错（:2936-2938）。
+注意：VoxelRT 版不处理“非 OBJ 的 Water 基元”（SOIL/OTHER 类型的基元在两个模式中都不处理）（models/engine/shared/geometry/scene.cpp:3136-3147）。背景必须最先建，因为它写入后续实体依赖的 `voxelSize_XZY`、`stepsize_surface`（models/engine/shared/geometry/scene.cpp:2922）；背景步长非有限正数抛错（:2936-2938）。
 
-**NanoVDB 写入规则**：每个体元格的值为其首个 `VoxelLink` 的序号；已被占用的格“先到先得”不覆盖（树冠、建筑）。建筑一格占连续 5 个 `VoxelLink`：`faceId` 1–4 为墙面（属墙体实例），5 为屋顶（属实例 +1），`isValid` 取自网格逐体元面有效标志（models/histream/src/base/scene.cpp:2696-2699、2860-2890）。若某放置点没有写入任何新体元，其实例被撤销（:2510-2514）。
+**NanoVDB 写入规则**：每个体元格的值为其首个 `VoxelLink` 的序号；已被占用的格“先到先得”不覆盖（树冠、建筑）。建筑一格占连续 5 个 `VoxelLink`：`faceId` 1–4 为墙面（属墙体实例），5 为屋顶（属实例 +1），`isValid` 取自网格逐体元面有效标志（models/engine/shared/geometry/scene.cpp:2696-2699、2860-2890）。若某放置点没有写入任何新体元，其实例被撤销（:2510-2514）。
 
-**基元形状**：`shape` 为 `cube`（缺省）或 `ellipsoid`，`dimensions` 三个数，不足补 1、非正取 1（models/histream/src/base/fileio_json.cpp:97-103、592-597）。椭球用外接长方体内体元的椭球方程 `((i−c)/c)²…≤1`（水平截面为圆，宽同时作长）判定，长方体取全部 `ceil(size/step)` 个体元（models/histream/src/base/voxeldesigner.cpp:57-159）。形状文件（树冠）行格式 `type height width length x y z`，类型 0/1/2，非数值行、不足 7 列、类型越界、高宽长为负均抛错，不缩放不旋转（models/histream/src/base/scene.cpp:2556-2576）。火焰介质的体元由确定性公式雕刻成向上收窄的火焰形，雾占满整个基元，放置点为水平中心+底部高度（models/histream/src/base/scene.cpp:154-189、2411-2416）。基元树冠/建筑的放置只按平移，**缩放与旋转不影响体元位置**（源码标注为已知不一致）（models/histream/src/base/scene.cpp:2442）。建筑位置文件行为 3–5 列 `x y z [scale [rotation]]`，非法行、`scale≤0`、无实例都抛错（models/histream/src/base/scene.cpp:706-743）。
+**基元形状**：`shape` 为 `cube`（缺省）或 `ellipsoid`，`dimensions` 三个数，不足补 1、非正取 1（models/engine/shared/io/fileio_json.cpp:97-103、592-597）。椭球用外接长方体内体元的椭球方程 `((i−c)/c)²…≤1`（水平截面为圆，宽同时作长）判定，长方体取全部 `ceil(size/step)` 个体元（models/engine/shared/geometry/voxeldesigner.cpp:57-159）。形状文件（树冠）行格式 `type height width length x y z`，类型 0/1/2，非数值行、不足 7 列、类型越界、高宽长为负均抛错，不缩放不旋转（models/engine/shared/geometry/scene.cpp:2556-2576）。火焰介质的体元由确定性公式雕刻成向上收窄的火焰形，雾占满整个基元，放置点为水平中心+底部高度（models/engine/shared/geometry/scene.cpp:154-189、2411-2416）。基元树冠/建筑的放置只按平移，**缩放与旋转不影响体元位置**（源码标注为已知不一致）（models/engine/shared/geometry/scene.cpp:2442）。建筑位置文件行为 3–5 列 `x y z [scale [rotation]]`，非法行、`scale≤0`、无实例都抛错（models/engine/shared/geometry/scene.cpp:706-743）。
 
-**OBJ 体元化**（`createObjFilledVoxels`，models/histream/src/base/scene.cpp:1360-1978）：
+**OBJ 体元化**（`createObjFilledVoxels`，models/engine/shared/geometry/scene.cpp:1360-1978）：
 
-- 把三角形按体元裁剪，累计每体元内表面积，覆盖比 `min(1, 面积/体元面面积)` 小于 `voxelFillThreshold`（缺省 0.05，夹到 [0,1]）的体元被剔除；输出按 (x,y,z) 排序，保证可复现（models/histream/src/base/scene.cpp:586-606）。每个三角形遍历整个 3D 包围盒，大三角形（地面/屋顶）耗时随之放大（源码标注）（:571）。
-- `leafDensitySource=geometry` 时叶面积密度取体元内面积 / 体积（m² m⁻³），否则取冠层密度参数（models/histream/src/base/fileio_json.cpp:603-604，models/histream/src/base/scene.cpp:608-615）。
-- 建筑/土壤/水体按不透明处理并生成面积加权外法向，地面法向不允许朝下；建筑法向用封闭实体索引按几何朝向统一（models/histream/src/base/scene.cpp:1417-1430、1879-1883）。
-- 逐放置点用**逆映射**填格：把局部包围盒角点变换到世界格范围，取每个世界格中心反变换回局部体元；旋转/缩放过的不透明网格补齐对角缝，保证外壳面连通；旋转或缩放过的放置点改用“世界对齐代理网格”（单实例、纯平移），对应实例 `meshId=-1`，TLAS 跳过但保留 id（models/histream/src/base/scene.cpp:1674-1778、1917-1974）。越出 `[0,N)` 的格计入 `clipped` 并丢弃（:1843-1849）。
+- 把三角形按体元裁剪，累计每体元内表面积，覆盖比 `min(1, 面积/体元面面积)` 小于 `voxelFillThreshold`（缺省 0.05，夹到 [0,1]）的体元被剔除；输出按 (x,y,z) 排序，保证可复现（models/engine/shared/geometry/scene.cpp:586-606）。每个三角形遍历整个 3D 包围盒，大三角形（地面/屋顶）耗时随之放大（源码标注）（:571）。
+- `leafDensitySource=geometry` 时叶面积密度取体元内面积 / 体积（m² m⁻³），否则取冠层密度参数（models/engine/shared/io/fileio_json.cpp:603-604，models/engine/shared/geometry/scene.cpp:608-615）。
+- 建筑/土壤/水体按不透明处理并生成面积加权外法向，地面法向不允许朝下；建筑法向用封闭实体索引按几何朝向统一（models/engine/shared/geometry/scene.cpp:1417-1430、1879-1883）。
+- 逐放置点用**逆映射**填格：把局部包围盒角点变换到世界格范围，取每个世界格中心反变换回局部体元；旋转/缩放过的不透明网格补齐对角缝，保证外壳面连通；旋转或缩放过的放置点改用“世界对齐代理网格”（单实例、纯平移），对应实例 `meshId=-1`，TLAS 跳过但保留 id（models/engine/shared/geometry/scene.cpp:1674-1778、1917-1974）。越出 `[0,N)` 的格计入 `clipped` 并丢弃（:1843-1849）。
 - 一个体元被多个对象占用时保留先写入者的类型，只累加叶面积密度（源码标注为已知风险）（:1887-1898）。
 - 每次放置点打印 `OBJ placement <i> terrain-height=… inserted=… mesh-overlap=… clipped=…`；全部网格体元化后为 0 抛错 “no voxelizable triangles”（:1439-1442、1910-1914）。
-- 放置点高度的地形抬升：`demHeightAboveMinimum`，把场景范围线性拉伸到整幅 DEM 后双线性插值，x（北）映射为行（翻转）、y/z（东）映射为列（models/histream/src/base/scene.cpp:133-152）。
+- 放置点高度的地形抬升：`demHeightAboveMinimum`，把场景范围线性拉伸到整幅 DEM 后双线性插值，x（北）映射为行（翻转）、y/z（东）映射为列（models/engine/shared/geometry/scene.cpp:133-152）。
 
 ### 3.6 异质性体元（HEX）
 
-开关 `control.heterogeneousVoxel`（缺省 false）；`uploadSetting` 先于场景构建执行，保证开关在体元化前生效（models/histream/src/voxelrt/voxelrt.cpp:160-166）。物理定义见《理论手册》§6。
+开关 `control.heterogeneousVoxel`（缺省 false）；`uploadSetting` 先于场景构建执行，保证开关在体元化前生效（models/engine/voxelrt/voxelrt.cpp:160-166）。物理定义见《理论手册》§6。
 
 构建流程（仅对 OBJ 体元化路径有效）：
 
-1. `hexvoxel::loadObj` 读完整 OBJ（只识别以 `v `/`f `/`o `/`g ` 开头的行，面最多 32 个顶点，顶点先转 float 体元坐标，投影坐标大时精度下降）；失败仅向 stderr 报 “Heterogeneous voxel extraction failed”，**退回均质体元**（models/histream/src/base/hexvoxel.cpp:230-304，models/histream/src/base/scene.cpp:1531-1533）。
-2. `hexvoxel::compute`（默认 `sampleN=64` 截面采样、`colM=4`、`volK=4`、`includeInteriors=true`）对每个属性网格得到每体元的三轴投影面积、并集覆盖掩码和 `rho`（models/histream/src/base/hexvoxel.h:104-109）。
-3. **稠密网格上限**：`gx×gy×gz` 由网格 AABB 在体元单位下推出（各维 `floor(max)+1`），**超过 25,000,000 格抛 “Heterogeneous voxel grid is too large (…); increase the voxel size or disable heterogeneous voxels”**（models/histream/src/base/hexvoxel.cpp:871-886）。该异常发生在 `Engine::input` 内且未被捕获，退出码 4。每个网格一个 `std::vector` 的实现使内存与格数线性相关（源码标注）（:915-916）。
-4. `finalizeHexMixtures`：按坐标排序保证确定性；沿三个轴的联合覆盖率 `C`、`rho`、`CI`（`−ln(max(1−C, 0.5/N²))/投影面积`，随后由 `hexneighbors::axisQ` 以位掩码重算）写入 `VoxelHex{model=10}`，并为六个面写邻居间隙相关量 `beta`（相邻体元的 `sampleN` 不同则抛 “Neighbour HEX projection resolutions differ”）；要求立方体元，否则抛 “Heterogeneous HEX requires cubic voxels”（models/histream/src/base/scene.cpp:1015-1107）。
-5. **多类别混合**：同一世界体元内按（类型、光谱、热属性）归类，**只保留光学贡献最大的两类**，主类权重量化为 n/1024，相同组合共享一个合成材质；合成光谱只保留反射率/透射率（镜面参数丢失，源码标注），反射率夹到 [0,1]、透射率夹到 [0,1−反射率]；合成热属性按权重线性平均温度（models/histream/src/base/scene.cpp:1229-1320）。
-6. **实例旋转**：HEX 投影仅支持 90° 整数倍的旋转，其他角度被取整为最近的 90° 倍数，而几何按真实角度旋转（源码标注为已知不一致）（models/histream/src/base/scene.cpp:818-820）。
-7. 可选 LOD 表：环境变量 `HISTREAM_HEX_LOD_TABLE`（格式 `HEX_LOD_V1`，层数 1–6，每边细分数从 1 起逐层翻倍且 ≤32，根体元数 ≤100000 且须等于场景中的 HEX 体元数，总条目 <16,000,000），`HISTREAM_HEX_CONE` 当前仅接受 `lod` 且必须同时给 LOD 表（models/histream/src/base/scene.cpp:944-1013）。`HISTREAM_HEX_CONE=lod` 还会把传感器 `aperture` 置 −4 作标记（models/histream/src/base/geometry.cpp:382-392）。
-8. 汇总日志 `Heterogeneous voxel merge: cells=… mixed-categories=… shared-mixtures=… descriptors=…`（models/histream/src/base/scene.cpp:1343-1346）。
+1. `hexvoxel::loadObj` 读完整 OBJ（只识别以 `v `/`f `/`o `/`g ` 开头的行，面最多 32 个顶点，顶点先转 float 体元坐标，投影坐标大时精度下降）；失败仅向 stderr 报 “Heterogeneous voxel extraction failed”，**退回均质体元**（models/engine/shared/geometry/hexvoxel.cpp:230-304，models/engine/shared/geometry/scene.cpp:1531-1533）。
+2. `hexvoxel::compute`（默认 `sampleN=64` 截面采样、`colM=4`、`volK=4`、`includeInteriors=true`）对每个属性网格得到每体元的三轴投影面积、并集覆盖掩码和 `rho`（models/engine/shared/geometry/hexvoxel.h:104-109）。
+3. **稠密网格上限**：`gx×gy×gz` 由网格 AABB 在体元单位下推出（各维 `floor(max)+1`），**超过 25,000,000 格抛 “Heterogeneous voxel grid is too large (…); increase the voxel size or disable heterogeneous voxels”**（models/engine/shared/geometry/hexvoxel.cpp:871-886）。该异常发生在 `Engine::input` 内且未被捕获，退出码 4。每个网格一个 `std::vector` 的实现使内存与格数线性相关（源码标注）（:915-916）。
+4. `finalizeHexMixtures`：按坐标排序保证确定性；沿三个轴的联合覆盖率 `C`、`rho`、`CI`（`−ln(max(1−C, 0.5/N²))/投影面积`，随后由 `hexneighbors::axisQ` 以位掩码重算）写入 `VoxelHex{model=10}`，并为六个面写邻居间隙相关量 `beta`（相邻体元的 `sampleN` 不同则抛 “Neighbour HEX projection resolutions differ”）；要求立方体元，否则抛 “Heterogeneous HEX requires cubic voxels”（models/engine/shared/geometry/scene.cpp:1015-1107）。
+5. **多类别混合**：同一世界体元内按（类型、光谱、热属性）归类，**只保留光学贡献最大的两类**，主类权重量化为 n/1024，相同组合共享一个合成材质；合成光谱只保留反射率/透射率（镜面参数丢失，源码标注），反射率夹到 [0,1]、透射率夹到 [0,1−反射率]；合成热属性按权重线性平均温度（models/engine/shared/geometry/scene.cpp:1229-1320）。
+6. **实例旋转**：HEX 投影仅支持 90° 整数倍的旋转，其他角度被取整为最近的 90° 倍数，而几何按真实角度旋转（源码标注为已知不一致）（models/engine/shared/geometry/scene.cpp:818-820）。
+7. 可选 LOD 表：环境变量 `STREAM_ENGINE_HEX_LOD_TABLE`（格式 `HEX_LOD_V1`，层数 1–6，每边细分数从 1 起逐层翻倍且 ≤32，根体元数 ≤100000 且须等于场景中的 HEX 体元数，总条目 <16,000,000），`STREAM_ENGINE_HEX_CONE` 当前仅接受 `lod` 且必须同时给 LOD 表（models/engine/shared/geometry/scene.cpp:944-1013）。`STREAM_ENGINE_HEX_CONE=lod` 还会把传感器 `aperture` 置 −4 作标记（models/engine/shared/geometry/geometry.cpp:382-392）。
+8. 汇总日志 `Heterogeneous voxel merge: cells=… mixed-categories=… shared-mixtures=… descriptors=…`（models/engine/shared/geometry/scene.cpp:1343-1346）。
 
 ### 3.7 加速结构与规模上限
 
 #### 3.7.1 BLAS/TLAS
 
-`AccelStruct::createAccelStruct`（models/histream/src/base/accelstruct.cpp:94-181）：每个网格一个 BLAS（`PREFER_FAST_TRACE | ALLOW_COMPACTION`，顶点格式 `R32G32B32_SFLOAT`，步长取 `MeshBuffer::vertexStride`，缺省 44 字节；无索引网格 `indexType=NONE`，图元数为 `顶点数/3`）；每个实例一个 TLAS 条目：强制不透明、`mask=0xFF`、`instanceCustomIndex=实例序号`（着色器里的 `gl_InstanceCustomIndexEXT`）、同一 hit group（SBT 偏移 0）。`meshId=-1` 的实例被跳过，但其序号仍占用 `instanceCustomIndex`；`meshId` 越界抛错 “Instance i references invalid meshId”（:151-175）。
+`AccelStruct::createAccelStruct`（models/engine/shared/histream/accelstruct.cpp:94-181）：每个网格一个 BLAS（`PREFER_FAST_TRACE | ALLOW_COMPACTION`，顶点格式 `R32G32B32_SFLOAT`，步长取 `MeshBuffer::vertexStride`，缺省 44 字节；无索引网格 `indexType=NONE`，图元数为 `顶点数/3`）；每个实例一个 TLAS 条目：强制不透明、`mask=0xFF`、`instanceCustomIndex=实例序号`（着色器里的 `gl_InstanceCustomIndexEXT`）、同一 hit group（SBT 偏移 0）。`meshId=-1` 的实例被跳过，但其序号仍占用 `instanceCustomIndex`；`meshId` 越界抛错 “Instance i references invalid meshId”（:151-175）。
 
-体元模式的代理网格格式由 `control.voxelProxyGeometry` 决定：`full`（44 字节顶点+索引，逐位复现旧结果）、`position`（12 字节仅位置+索引）、`positionNoIndex`（缺省，12 字节三角形列表、无索引）；后两者经固定 48 MiB 的 staging 分块上传（models/histream/src/base/voxelflags.h:38-49，models/histream/src/base/proxymesh.h:11、29）。
+体元模式的代理网格格式由 `control.voxelProxyGeometry` 决定：`full`（44 字节顶点+索引，逐位复现旧结果）、`position`（12 字节仅位置+索引）、`positionNoIndex`（缺省，12 字节三角形列表、无索引）；后两者经固定 48 MiB 的 staging 分块上传（models/engine/shared/geometry/voxelflags.h:38-49，models/engine/shared/geometry/proxymesh.h:11、29）。
 
 #### 3.7.2 规模上限与失败条件
 
-所有上限检查都发生在 `create` 阶段（缓冲创建/BLAS 构建），异常经 `main` 捕获后退出码 3；信息均带体元数和上限（models/histream/src/main.cpp:172-175）。
+所有上限检查都发生在 `create` 阶段（缓冲创建/BLAS 构建），异常经 `main` 捕获后退出码 3；信息均带体元数和上限（models/engine/main.cpp:172-175）。
 
 | 检查 | 条件（失败即抛 `runtime_error`） | 依据 |
 |---|---|---|
-| 单个逐体元存储缓冲 | `体元数 × 每体元字节数 > maxStorageBufferRange`（NVIDIA 为 4 GiB−1）。VoxelRT 检查：VoxelLink 48 B、VoxelDir 8 B、VoxelNetRad 16 B、VoxelTempe 12 B、辐射缓冲 `16×n_wave` B | models/histream/src/base/voxellimits.h:26-39，models/histream/src/voxelrt/buffer.cpp:52-58、322-326 |
-| 32 位索引 | `体元数 × 每体元条目数 > 4,294,967,295`（辐射缓冲条目 `2×n_wave`） | models/histream/src/base/voxellimits.h:42-48，models/histream/src/voxelrt/buffer.cpp:327 |
-| 1D 派发组数 | `ceil(体元数/64) > maxComputeWorkGroupCount[0]`（规范下限 65535，即 ≈4.19 M 体元） | models/histream/src/base/voxellimits.h:51-62，models/histream/src/voxelrt/buffer.cpp:58 |
-| 单次显存分配 | BLAS 结构/构建 scratch/代理顶点（含同尺寸 staging）超过 `maxMemoryAllocationSize`（NVIDIA 4,292,870,144 B）。`full` 格式约 16.26 M 个面即超限 | models/histream/src/base/voxellimits.h:64-87，models/histream/src/base/accelstruct.cpp:114-140，models/histream/src/base/proxymesh.h:6、38-48 |
-| 输出影像缓冲 | `W×H×波段数×4 B > maxStorageBufferRange`；任一维 ≤0 也抛错 | models/histream/src/base/outputsize.h:26-41 |
-| RayTracing 纹理因子 | 因子数组（每实例每三角形一个 float）超过 `maxStorageBufferRange`；实例三角形总数需 <2³²−1 | models/histream/src/raytracing/buffer.cpp:121-129，models/histream/src/raytracing/raytracing.cpp:104-105 |
-| RayTracing 空场景 | 无实例或无网格：stderr 提示并 `create` 返回 false → 退出码 3 | models/histream/src/raytracing/raytracing.cpp:339-344 |
-| HEX 稠密网格 | >25,000,000 格 → 退出码 4（场景构建阶段） | models/histream/src/base/hexvoxel.cpp:880-886 |
-| 着色器缺失 | RayTracing 4 个 `.spv` 任一缺失抛错；VoxelRT 只对 gap 阶段缺失打日志，随后创建失败返回 false | models/histream/src/raytracing/pipeline.cpp:174-178，models/histream/src/voxelrt/pipeline.cpp:81-85、116-121 |
+| 单个逐体元存储缓冲 | `体元数 × 每体元字节数 > maxStorageBufferRange`（NVIDIA 为 4 GiB−1）。VoxelRT 检查：VoxelLink 48 B、VoxelDir 8 B、VoxelNetRad 16 B、VoxelTempe 12 B、辐射缓冲 `16×n_wave` B | models/engine/shared/geometry/voxellimits.h:26-39，models/engine/voxelrt/buffer.cpp:52-58、322-326 |
+| 32 位索引 | `体元数 × 每体元条目数 > 4,294,967,295`（辐射缓冲条目 `2×n_wave`） | models/engine/shared/geometry/voxellimits.h:42-48，models/engine/voxelrt/buffer.cpp:327 |
+| 1D 派发组数 | `ceil(体元数/64) > maxComputeWorkGroupCount[0]`（规范下限 65535，即 ≈4.19 M 体元） | models/engine/shared/geometry/voxellimits.h:51-62，models/engine/voxelrt/buffer.cpp:58 |
+| 单次显存分配 | BLAS 结构/构建 scratch/代理顶点（含同尺寸 staging）超过 `maxMemoryAllocationSize`（NVIDIA 4,292,870,144 B）。`full` 格式约 16.26 M 个面即超限 | models/engine/shared/geometry/voxellimits.h:64-87，models/engine/shared/histream/accelstruct.cpp:114-140，models/engine/shared/geometry/proxymesh.h:6、38-48 |
+| 输出影像缓冲 | `W×H×波段数×4 B > maxStorageBufferRange`；任一维 ≤0 也抛错 | models/engine/shared/histream/outputsize.h:26-41 |
+| RayTracing 纹理因子 | 因子数组（每实例每三角形一个 float）超过 `maxStorageBufferRange`；实例三角形总数需 <2³²−1 | models/engine/raytracing/buffer.cpp:121-129，models/engine/raytracing/raytracing.cpp:104-105 |
+| RayTracing 空场景 | 无实例或无网格：stderr 提示并 `create` 返回 false → 退出码 3 | models/engine/raytracing/raytracing.cpp:339-344 |
+| HEX 稠密网格 | >25,000,000 格 → 退出码 4（场景构建阶段） | models/engine/shared/geometry/hexvoxel.cpp:880-886 |
+| 着色器缺失 | RayTracing 4 个 `.spv` 任一缺失抛错；VoxelRT 只对 gap 阶段缺失打日志，随后创建失败返回 false | models/engine/raytracing/pipeline.cpp:174-178，models/engine/voxelrt/pipeline.cpp:81-85、116-121 |
 
-着色器根目录为 `definedDir/shader/<raytracing|voxelrt>/`，`definedDir` 是可执行文件目录（`runtimeDefinedDirectory().parent_path()`，即 `defined/` 的上一级）（models/histream/src/base/fileio_json.cpp:399）。内存预算方面，源码**没有**针对 CPU 内存的统一预算检查；仅有上表各项设备限制，总显存不足时的行为由 Vulkan 分配器决定（待核对）。
+着色器根目录为 `definedDir/shader/<raytracing|voxelrt>/`，`definedDir` 是可执行文件目录（`runtimeDefinedDirectory().parent_path()`，即 `defined/` 的上一级）（models/engine/shared/io/fileio_json.cpp:399）。内存预算方面，源码**没有**针对 CPU 内存的统一预算检查；仅有上表各项设备限制，总显存不足时的行为由 Vulkan 分配器决定（待核对）。
 
 ### 3.8 五种计算模式总览
 
@@ -1345,35 +1345,35 @@ GridBuilder<int32_t> nanoBuilder(-1)      // 空体元值 = -1
 |---|---|---|---|---|
 | RayTracing（eRaytracing） | OBJ 网格 + 背景/DEM + 光谱/热属性，传感器/光源/大气 | 网格→BLAS/TLAS；`raygen` 对每像素做多样本蒙特卡洛路径追踪（含热红外发射），逐观测角/航点出图 | 多波段 float32 TIFF、可选 `albedo.txt`、`result_statistics_raytracing.csv` | 是（§3.9） |
 | VoxelRT（eVoxelRT） | 体元场景（基元/OBJ 体元化，可含 HEX）、冠层、光谱/热属性 | 计算管线 `gap`（太阳可见性）→ `diffuse`（逐波段×碰撞阶数的漫射传输）→ `out`（成像） | 多波段 TIFF、可选 `voxelrt.bin/.json`、`result_statistics_voxelrt.csv` | 是（§3.10） |
-| VoxelEB（eVoxelEB） | 体元场景 + 气象序列 + 土壤/植被/水体参数，可选流体 | 逐时间节点：气象更新 → 太阳角 → 可选流体 → 能量平衡迭代（直射/散射辐射、生化、空气动力、蒸散、温度更新）→ 观测成像 | 逐节点 TIFF、`result_statistics.txt` 等；`PROCESS` 行指向体元过程文件 | 仅在此概述（models/histream/src/voxeleb/voxeleb.cpp:489-613） |
-| FacetRT（eFacetRT） | `project.json`（自读，不经 `FileIO`）、OBJ/DEM | 面元可见性图（GPU/CPU 光栅）→ Jacobi 辐射迭代 | `facetrt.json`，stdout `RESULT` 行 | 仅在此概述（models/histream/src/facetrt/facetrtcore.cpp:5813-5875） |
-| FacetEB（eFacetEB） | 同上 + 气象 | 共享可见性图 → 逐节点辐射-能量耦合迭代（残差收敛） | `faceteb.json`、`faceteb_run.json`、逐节点 `.bin`；退出码 0/2/3 | 仅在此概述（models/histream/src/facetrt/facetrtcore.cpp:5884-5979、9379-9383） |
+| VoxelEB（eVoxelEB） | 体元场景 + 气象序列 + 土壤/植被/水体参数，可选流体 | 逐时间节点：气象更新 → 太阳角 → 可选流体 → 能量平衡迭代（直射/散射辐射、生化、空气动力、蒸散、温度更新）→ 观测成像 | 逐节点 TIFF、`result_statistics.txt` 等；`PROCESS` 行指向体元过程文件 | 仅在此概述（models/engine/voxeleb/voxeleb.cpp:489-613） |
+| FacetRT（eFacetRT） | `project.json`（自读，不经 `FileIO`）、OBJ/DEM | 面元可见性图（GPU/CPU 光栅）→ Jacobi 辐射迭代 | `facetrt.json`，stdout `RESULT` 行 | 仅在此概述（models/engine/shared/physics/facetrtcore.cpp:5813-5875） |
+| FacetEB（eFacetEB） | 同上 + 气象 | 共享可见性图 → 逐节点辐射-能量耦合迭代（残差收敛） | `faceteb.json`、`faceteb_run.json`、逐节点 `.bin`；退出码 0/2/3 | 仅在此概述（models/engine/shared/physics/facetrtcore.cpp:5884-5979、9379-9383） |
 
-共同点：RayTracing/VoxelRT/VoxelEB 经 `FileIO` + `Scene` + Vulkan 设备（`AppSetting`）；Facet 两个模式由 `facetrtcore.cpp` 自管 Vulkan 与输入解析，`Faceteb/Facetrt` 的 setup/upload 只做路径与标志检查（models/histream/src/facetrt/facetrt.cpp:32-49，models/histream/src/faceteb/faceteb.cpp:34-51）。VoxelRT 与 VoxelEB 共享场景构建、NanoVDB 与描述符布局的绝大部分代码，VoxelRT 没有气象、流体与能量平衡（models/histream/src/base/structs.h:745-774）。
+共同点：RayTracing/VoxelRT/VoxelEB 经 `FileIO` + `Scene` + Vulkan 设备（`AppSetting`）；Facet 两个模式由 `facetrtcore.cpp` 自管 Vulkan 与输入解析，`Faceteb/Facetrt` 的 setup/upload 只做路径与标志检查（models/engine/shared/physics/facetrt.cpp:32-49，models/engine/faceteb/faceteb.cpp:34-51）。VoxelRT 与 VoxelEB 共享场景构建、NanoVDB 与描述符布局的绝大部分代码，VoxelRT 没有气象、流体与能量平衡（models/engine/shared/histream/structs.h:745-774）。
 
 ### 3.9 RayTracing 运行流程
 
 #### 3.9.1 阶段与对象
 
-`Raytracing` 的生命周期：`setup → upload → create → run → destroy`，运行状态全部保存在 `RaytracingIO`（models/histream/src/raytracing/raytracing.h:35-85，models/histream/src/raytracing/raytracingio.h:67-235）。
+`Raytracing` 的生命周期：`setup → upload → create → run → destroy`，运行状态全部保存在 `RaytracingIO`（models/engine/raytracing/raytracing.h:35-85，models/engine/raytracing/raytracingio.h:67-235）。
 
-- **setup**：取设备/队列，建命令池、资源分配器、光追属性、`SBTWrapper` 与加速结构构建器（models/histream/src/raytracing/raytracing.cpp:260-308）。
-- **upload**（纯 CPU，顺序有依赖）：`readDefined` → `createCompOptical`（光谱/热属性）→ `createObjScene`（网格与实例）→ `createGeometry`（分辨率、角度表、UAV 航点、初始传感器与光源）→ `uploadSetting` → `buildPhysicalTextureFactors`（models/histream/src/raytracing/raytracing.cpp:316-331）。
-- **create**：缓冲 → 描述符 → 管线（含 SBT）→ 命令 → `updateSetting`（models/histream/src/raytracing/raytracing.cpp:335-351）。
+- **setup**：取设备/队列，建命令池、资源分配器、光追属性、`SBTWrapper` 与加速结构构建器（models/engine/raytracing/raytracing.cpp:260-308）。
+- **upload**（纯 CPU，顺序有依赖）：`readDefined` → `createCompOptical`（光谱/热属性）→ `createObjScene`（网格与实例）→ `createGeometry`（分辨率、角度表、UAV 航点、初始传感器与光源）→ `uploadSetting` → `buildPhysicalTextureFactors`（models/engine/raytracing/raytracing.cpp:316-331）。
+- **create**：缓冲 → 描述符 → 管线（含 SBT）→ 命令 → `updateSetting`（models/engine/raytracing/raytracing.cpp:335-351）。
 
 #### 3.9.2 缓冲与描述符
 
-`Buffer::createBuffer` 的顺序（每个上传独立命令缓冲并同步等待）：光谱材料 → 热材料（空则补一个 300/300 K 元素，因 raygen 总读取）→ 波长集 → 逐网格顶点/索引（`VERTEX|STORAGE|SHADER_DEVICE_ADDRESS|AS_BUILD_INPUT`）→ 回填 `MeshLink` 的顶点/索引设备地址并上传 → 实例链接 → 物理纹理偏移/因子（无纹理时各放 1 个占位）→ BLAS/TLAS → 传感器与光源 uniform（`DEVICE_LOCAL|HOST_COHERENT`）→ 输出存储缓冲（models/histream/src/raytracing/buffer.cpp:25-183）。
+`Buffer::createBuffer` 的顺序（每个上传独立命令缓冲并同步等待）：光谱材料 → 热材料（空则补一个 300/300 K 元素，因 raygen 总读取）→ 波长集 → 逐网格顶点/索引（`VERTEX|STORAGE|SHADER_DEVICE_ADDRESS|AS_BUILD_INPUT`）→ 回填 `MeshLink` 的顶点/索引设备地址并上传 → 实例链接 → 物理纹理偏移/因子（无纹理时各放 1 个占位）→ BLAS/TLAS → 传感器与光源 uniform（`DEVICE_LOCAL|HOST_COHERENT`）→ 输出存储缓冲（models/engine/raytracing/buffer.cpp:25-183）。
 
-输出存储缓冲的元素数为 `W×H×n_wave + 1`（末尾 1 个 float 是 raygen 丢弃的非有限样本计数，读回后非零则 stderr 警告）；开启自适应采样时再加 `16 + 2×W×H` 个 float（覆盖样本数与先导 σ 两个平面）（models/histream/src/raytracing/buffer.cpp:167-174，models/histream/src/raytracing/raytracing.cpp:245-251）。
+输出存储缓冲的元素数为 `W×H×n_wave + 1`（末尾 1 个 float 是 raygen 丢弃的非有限样本计数，读回后非零则 stderr 警告）；开启自适应采样时再加 `16 + 2×W×H` 个 float（覆盖样本数与先导 σ 两个平面）（models/engine/raytracing/buffer.cpp:167-174，models/engine/raytracing/raytracing.cpp:245-251）。
 
-描述符集共 11 个 binding：`spectral, thermal, modelLink, instanceLink, tlas, sensor(UBO), light(UBO), wave, storage, textureOffset, textureFactor`，后两者仅 raygen 可见；光谱、波长集、实例链接缓冲缺失时抛明确错误（models/histream/src/raytracing/descriptor.cpp:38-64，models/histream/src/raytracing/descriptor.h:27-41）。
+描述符集共 11 个 binding：`spectral, thermal, modelLink, instanceLink, tlas, sensor(UBO), light(UBO), wave, storage, textureOffset, textureFactor`，后两者仅 raygen 可见；光谱、波长集、实例链接缓冲缺失时抛明确错误（models/engine/raytracing/descriptor.cpp:38-64，models/engine/raytracing/descriptor.h:27-41）。
 
 #### 3.9.3 管线与命令
 
-管线：1 个描述符集 + 推送常量 `RayRTSetting`（80 字节，raygen/closest-hit/miss 可见）；4 个着色器 `offline.rgen`、`closestHit.rchit`、`rmiss.rmiss`、`shadow.rmiss` 从 `definedDir/shader/raytracing/*.spv` 加载；SBT 布局 raygen(1)|miss(2)|hit(1)（models/histream/src/raytracing/pipeline.cpp:149-178、169-172，models/histream/src/base/structs_cg.h:90-116）。raygen 的特化常量：采样器类型、波段数容量 `RT_MAX_WAVE`（取 {16,32,64,128,800} 中不小于 `n_wave` 的最小值，因此波段数上限 800）、自适应开关（models/histream/src/raytracing/pipeline.cpp:185-199）。
+管线：1 个描述符集 + 推送常量 `RayRTSetting`（80 字节，raygen/closest-hit/miss 可见）；4 个着色器 `offline.rgen`、`closestHit.rchit`、`rmiss.rmiss`、`shadow.rmiss` 从 `definedDir/shader/raytracing/*.spv` 加载；SBT 布局 raygen(1)|miss(2)|hit(1)（models/engine/raytracing/pipeline.cpp:149-178、169-172，models/engine/shared/histream/structs_cg.h:90-116）。raygen 的特化常量：采样器类型、波段数容量 `RT_MAX_WAVE`（取 {16,32,64,128,800} 中不小于 `n_wave` 的最小值，因此波段数上限 800）、自适应开关（models/engine/raytracing/pipeline.cpp:185-199）。
 
-追踪命令 `Command::run`：把整幅图像按行分块，每块设置 `setting.imageOffsetY` 与 `dispatchRowCount` 后 `vkCmdTraceRaysKHR(宽, 块行数, 1)`、提交并等待栅栏；块大小初值约 65536 像素，之后按实测耗时自适应，目标约 120 ms/块，下一块行数 = 本块×clamp(120/耗时, 0.25, 4)，不低于约 32768 像素（避免 Windows TDR）；结果与块大小无关（逐像素种子）（models/histream/src/raytracing/command.cpp:55-99、183-216）。每次提交前插入全局内存屏障（:141-145）。
+追踪命令 `Command::run`：把整幅图像按行分块，每块设置 `setting.imageOffsetY` 与 `dispatchRowCount` 后 `vkCmdTraceRaysKHR(宽, 块行数, 1)`、提交并等待栅栏；块大小初值约 65536 像素，之后按实测耗时自适应，目标约 120 ms/块，下一块行数 = 本块×clamp(120/耗时, 0.25, 4)，不低于约 32768 像素（避免 Windows TDR）；结果与块大小无关（逐像素种子）（models/engine/raytracing/command.cpp:55-99、183-216）。每次提交前插入全局内存屏障（:141-145）。
 
 #### 3.9.4 观测循环
 
@@ -1398,39 +1398,39 @@ run():
         PROGRESS 10+floor(85*(kangle+1)/n_angle) "完成观测 k/n"
   PROGRESS 100 "简单光线追踪计算完成"
 ```
-依据：models/histream/src/raytracing/raytracing.cpp:545-626。
+依据：models/engine/raytracing/raytracing.cpp:545-626。
 
-`trace()`：缺省直接 `Command::run`；开启自适应采样（`control.adaptiveSampling` 或 `HISTREAM_RT_ADAPTIVE`，缺省关）且样本数 ≥8、采样器为 Sobol 时执行两遍：侦察遍用约 25%（`HISTREAM_RT_ADAPTIVE_SCOUT`，夹到 0.05–1，至少 4）预算只估计单样本相对标准差 σ；回读 σ 后二分求缩放系数使每像元样本数 `clamp(round(s·σ), max(2,总/4), 4×总)` 的总和达到预算；正式遍按分配样本数重算，侦察样本不进入结果，故无偏，额外开销约 +25% 样本。自适应与 legacy 采样器不兼容（警告并关闭）（models/histream/src/raytracing/raytracing.cpp:371-417、460-540）。
+`trace()`：缺省直接 `Command::run`；开启自适应采样（`control.adaptiveSampling` 或 `STREAM_ENGINE_RT_ADAPTIVE`，缺省关）且样本数 ≥8、采样器为 Sobol 时执行两遍：侦察遍用约 25%（`STREAM_ENGINE_RT_ADAPTIVE_SCOUT`，夹到 0.05–1，至少 4）预算只估计单样本相对标准差 σ；回读 σ 后二分求缩放系数使每像元样本数 `clamp(round(s·σ), max(2,总/4), 4×总)` 的总和达到预算；正式遍按分配样本数重算，侦察样本不进入结果，故无偏，额外开销约 +25% 样本。自适应与 legacy 采样器不兼容（警告并关闭）（models/engine/raytracing/raytracing.cpp:371-417、460-540）。
 
 #### 3.9.5 输出写出规则
 
-- **透视/UAV**（`output`）：读回 `[波段][行][列]` float 缓冲，逐像元：值为 0 或非有限且位于视场天空区域的像元写天空辐射值（含 `skyTemperature`），其余做大气校正（`atmosphereCorrectOutputValue`，传感器高度取航点高度或 `sensor.position.z`）（models/histream/src/raytracing/raytracing.cpp:845-863）。
-- **平行**（`outputOrth`）：由 `Geometry::orthcorrect` 拟合 4 个角点的双线性映射（`源 = a·c0+b·c1+a·b·c2+c3`，像元中心取 +0.5 偏移），仅在被场景完整覆盖的原始像元范围内**双线性插值**，覆盖区外保持 0，随后大气校正（models/histream/src/raytracing/raytracing.cpp:689-757，models/histream/src/base/geometry.cpp:114-153）。校正缩放固定 1.0，保持真实长宽比（:37）。
-- **TIFF**：`FileIO::writeTIFData` 写 `float32`、`INTERLEAVE=BAND`、`BIGTIFF=IF_SAFER` 的多波段 GeoTIFF；文件名 `SZA=xx.xx_SAA=xx.xx_VZA=xx.xx_VAA=xx.xx[_P=<航点>][_a].tif`，角度保留 2 位小数；大气校正启用时后缀 `_a`。波段说明：≤2.5 μm 为 `Reflectance [-] @ λ nm`，更长波段为 `Brightness temperature [K]`（`sensor.temperature` 缺省 true）或 `Spectral radiance [W m-2 sr-1 um-1]`（models/histream/src/base/fileio.cpp:2335-2380、2402-2417，models/histream/src/raytracing/raytracing.cpp:184-201、763-769）。写失败抛 “RayTracing: failed to write output TIFF”，退出码 1。
-- **统计文件**：每写一个 TIFF 即向 `<outDir>/result_statistics_raytracing.csv` 追加每波段一行（列 `file,mode,time,vza,vaa,sza,saa,band_index,band_name,count,min,max,mean,stddev`），统计忽略非有限值，标准差为总体标准差，无有效像元时 min/max/mean/stddev 留空；同一进程内**首次写入覆盖旧文件并写表头**，之后追加（models/histream/src/base/fileio.cpp:2455-2525，models/histream/src/base/fileio.h:114-117）。
-- **albedo.txt**（`sensor.albedo=true`）：每个观测角每个波段追加一行 `波长 sza saa vza vaa 均值`，均值是**未做大气校正**的原始图像中值 >0 的像元均值，零像元被排除（因此在视场内含真实零值时偏高）（models/histream/src/raytracing/raytracing.cpp:898-939）。该文件路径以 `\\` 拼接（Windows 约定）（:570、928）。
+- **透视/UAV**（`output`）：读回 `[波段][行][列]` float 缓冲，逐像元：值为 0 或非有限且位于视场天空区域的像元写天空辐射值（含 `skyTemperature`），其余做大气校正（`atmosphereCorrectOutputValue`，传感器高度取航点高度或 `sensor.position.z`）（models/engine/raytracing/raytracing.cpp:845-863）。
+- **平行**（`outputOrth`）：由 `Geometry::orthcorrect` 拟合 4 个角点的双线性映射（`源 = a·c0+b·c1+a·b·c2+c3`，像元中心取 +0.5 偏移），仅在被场景完整覆盖的原始像元范围内**双线性插值**，覆盖区外保持 0，随后大气校正（models/engine/raytracing/raytracing.cpp:689-757，models/engine/shared/geometry/geometry.cpp:114-153）。校正缩放固定 1.0，保持真实长宽比（:37）。
+- **TIFF**：`FileIO::writeTIFData` 写 `float32`、`INTERLEAVE=BAND`、`BIGTIFF=IF_SAFER` 的多波段 GeoTIFF；文件名 `SZA=xx.xx_SAA=xx.xx_VZA=xx.xx_VAA=xx.xx[_P=<航点>][_a].tif`，角度保留 2 位小数；大气校正启用时后缀 `_a`。波段说明：≤2.5 μm 为 `Reflectance [-] @ λ nm`，更长波段为 `Brightness temperature [K]`（`sensor.temperature` 缺省 true）或 `Spectral radiance [W m-2 sr-1 um-1]`（models/engine/shared/io/fileio.cpp:2335-2380、2402-2417，models/engine/raytracing/raytracing.cpp:184-201、763-769）。写失败抛 “RayTracing: failed to write output TIFF”，退出码 1。
+- **统计文件**：每写一个 TIFF 即向 `<outDir>/result_statistics_raytracing.csv` 追加每波段一行（列 `file,mode,time,vza,vaa,sza,saa,band_index,band_name,count,min,max,mean,stddev`），统计忽略非有限值，标准差为总体标准差，无有效像元时 min/max/mean/stddev 留空；同一进程内**首次写入覆盖旧文件并写表头**，之后追加（models/engine/shared/io/fileio.cpp:2455-2525，models/engine/shared/io/fileio.h:114-117）。
+- **albedo.txt**（`sensor.albedo=true`）：每个观测角每个波段追加一行 `波长 sza saa vza vaa 均值`，均值是**未做大气校正**的原始图像中值 >0 的像元均值，零像元被排除（因此在视场内含真实零值时偏高）（models/engine/raytracing/raytracing.cpp:898-939）。该文件路径以 `\\` 拼接（Windows 约定）（:570、928）。
 - 标准输出的 `PROGRESS\t<百分比>\t<文字>`、`OBSERVATION\t…` 供服务端解析；其余日志行包括 `GeoTIFF output: <路径>`、`Statistics output: <路径>`。
 
 ### 3.10 VoxelRT 运行流程
 
 #### 3.10.1 阶段与对象
 
-`Voxelrt` 与 `Raytracing` 同构（`setup/upload/create/run/destroy`），状态在 `VoxelrtIO`（models/histream/src/voxelrt/voxelrt.h:43-90，models/histream/src/voxelrt/voxelrtio.h:65-232）。
+`Voxelrt` 与 `Raytracing` 同构（`setup/upload/create/run/destroy`），状态在 `VoxelrtIO`（models/engine/voxelrt/voxelrt.h:43-90，models/engine/voxelrt/voxelrtio.h:65-232）。
 
-- **upload**：`readDefined` → `createCompOptical`（含冠层）→ **`uploadSetting`（必须先于场景）** → `createPrimObjScene` → `createGeometry`（models/histream/src/voxelrt/voxelrt.cpp:155-175）。VoxelRT 的 `createGeometry` 以体元步长作米/单位换算传感器位置（models/histream/src/base/geometry.cpp:919-920、331-343）。
-- **updateSetting**（`create` 末尾）填充推送常量 `VoxelRTSetting`：`scale=stepsize_surface`；`maxStep=clamp(maxDepth×128, 128, 2048)`（缺省 depth=4 时 512，防止稠密植被中数百次有序三角形穿越被截断）；`voxelSize.y` 重算为竖直层数；`collisionOrders=control.voxelCollisionOrders`（2–5）；`periodicNeighborCount`、`skyboxEnabled`、`voxelFlags`（models/histream/src/voxelrt/voxelrt.cpp:212-244）。该结构须 ≤128 字节推送常量范围，但缺少与 GLSL 对应的偏移断言（models/histream/src/base/structs_cg.h:211-240）。
+- **upload**：`readDefined` → `createCompOptical`（含冠层）→ **`uploadSetting`（必须先于场景）** → `createPrimObjScene` → `createGeometry`（models/engine/voxelrt/voxelrt.cpp:155-175）。VoxelRT 的 `createGeometry` 以体元步长作米/单位换算传感器位置（models/engine/shared/geometry/geometry.cpp:919-920、331-343）。
+- **updateSetting**（`create` 末尾）填充推送常量 `VoxelRTSetting`：`scale=stepsize_surface`；`maxStep=clamp(maxDepth×128, 128, 2048)`（缺省 depth=4 时 512，防止稠密植被中数百次有序三角形穿越被截断）；`voxelSize.y` 重算为竖直层数；`collisionOrders=control.voxelCollisionOrders`（2–5）；`periodicNeighborCount`、`skyboxEnabled`、`voxelFlags`（models/engine/voxelrt/voxelrt.cpp:212-244）。该结构须 ≤128 字节推送常量范围，但缺少与 GLSL 对应的偏移断言（models/engine/shared/histream/structs_cg.h:211-240）。
 
 #### 3.10.2 缓冲、描述符、管线
 
-`Buffer::createBuffer`（models/histream/src/voxelrt/buffer.cpp:35-366）顺序：规模检查（见 3.7.2）→ 光谱（空则 1 个占位）→ 热属性（空则 300 K 占位）→ 冠层（空则占位）→ 水体参数（空则占位）→ **逐体元温度（初值 305 K/295 K）** → 逐网格代理顶点/索引（按 `voxelProxyGeometry` 选格式）→ `MeshLink`（回填设备地址）→ 实例链接 → `VoxelLink`、`VoxelHex`、NanoVDB 数据（`nanoHandle` 为空时三者放占位）→ BLAS/TLAS（带设备尺寸检查）→ 传感器/光源 → 波长 → `VoxelDir`（全 0）→ 辐射缓冲 `VoxelRad`（`n_voxel × 2n_wave` 条，每波段一个累计环境项加一对前后碰撞阶乒乓项）→ `VoxelNetRad` → 输出影像 → LAD。
+`Buffer::createBuffer`（models/engine/voxelrt/buffer.cpp:35-366）顺序：规模检查（见 3.7.2）→ 光谱（空则 1 个占位）→ 热属性（空则 300 K 占位）→ 冠层（空则占位）→ 水体参数（空则占位）→ **逐体元温度（初值 305 K/295 K）** → 逐网格代理顶点/索引（按 `voxelProxyGeometry` 选格式）→ `MeshLink`（回填设备地址）→ 实例链接 → `VoxelLink`、`VoxelHex`、NanoVDB 数据（`nanoHandle` 为空时三者放占位）→ BLAS/TLAS（带设备尺寸检查）→ 传感器/光源 → 波长 → `VoxelDir`（全 0）→ 辐射缓冲 `VoxelRad`（`n_voxel × 2n_wave` 条，每波段一个累计环境项加一对前后碰撞阶乒乓项）→ `VoxelNetRad` → 输出影像 → LAD。
 
-描述符 18 个 binding：`spectral, thermal, canopy, meshLink, instanceLink, voxelLink, nano, tlas, sensor, wave, light, dir, rads, netRad, storage, lad, hex, waterSet`，阶段含 compute 与 raygen/intersection 等（models/histream/src/voxelrt/descriptor.cpp:43-61，models/histream/src/voxelrt/descriptor.h:26-46）。
+描述符 18 个 binding：`spectral, thermal, canopy, meshLink, instanceLink, voxelLink, nano, tlas, sensor, wave, light, dir, rads, netRad, storage, lad, hex, waterSet`，阶段含 compute 与 raygen/intersection 等（models/engine/voxelrt/descriptor.cpp:43-61，models/engine/voxelrt/descriptor.h:26-46）。
 
-管线：1 描述符集 + 1 段 compute 推送常量；三条计算管线按 `VoxelRTStage` 创建：`gap`=`voxelrad_solar.comp.spv`、`diffuse`=`voxelrad_diffuse_single.comp.spv`、`out`=`voxelrad_image.comp.spv`（目录 `definedDir/shader/voxelrt/`）；周期边界以特化常量 0（开关）、1（穿越次数上限，夹到 0–20）在管线创建时固化（models/histream/src/voxelrt/pipeline.cpp:62-128）。管线布局的推送常量范围按 `sizeof(VoxelLstSetting)=128` 声明，实际推送 `VoxelRTSetting`，范围不小于实际长度，可用（:60-63）。
+管线：1 描述符集 + 1 段 compute 推送常量；三条计算管线按 `VoxelRTStage` 创建：`gap`=`voxelrad_solar.comp.spv`、`diffuse`=`voxelrad_diffuse_single.comp.spv`、`out`=`voxelrad_image.comp.spv`（目录 `definedDir/shader/voxelrt/`）；周期边界以特化常量 0（开关）、1（穿越次数上限，夹到 0–20）在管线创建时固化（models/engine/voxelrt/pipeline.cpp:62-128）。管线布局的推送常量范围按 `sizeof(VoxelLstSetting)=128` 声明，实际推送 `VoxelRTSetting`，范围不小于实际长度，可用（:60-63）。
 
 #### 3.10.3 派发顺序
 
-`Command::runRT(reuseTransport)`（models/histream/src/voxelrt/command.cpp:96-148）：
+`Command::runRT(reuseTransport)`（models/engine/voxelrt/command.cpp:96-148）：
 
 ```
 voxelSize1D = ceil(n_voxel/64);  voxelSize2D = ceil(W/8) × ceil(H/8)
@@ -1445,9 +1445,9 @@ n_jump = 0; collisionOrder = 1
 submit(out, 2D) → 等待
 ```
 
-加速求解器（`control.radiationSolver="accelerated"`）使用 `runRTAccelerated(批=4)`：diffuse 阶段每次提交处理最多 4 个波段（`spectralBatchSize` 夹到 1–4，最后一批可能不足），其余相同（models/histream/src/voxelrt/command.cpp:152-218）。每次派发前插入全局内存屏障，并 `vkWaitForFences` 等待，阶段之间严格串行（:270-297）。`HISTREAM_VOXEL_PASS_TIMING=1` 时输出 `PASS_TIMING` 行（:55-61）。
+加速求解器（`control.radiationSolver="accelerated"`）使用 `runRTAccelerated(批=4)`：diffuse 阶段每次提交处理最多 4 个波段（`spectralBatchSize` 夹到 1–4，最后一批可能不足），其余相同（models/engine/voxelrt/command.cpp:152-218）。每次派发前插入全局内存屏障，并 `vkWaitForFences` 等待，阶段之间严格串行（:270-297）。`STREAM_ENGINE_VOXEL_PASS_TIMING=1` 时输出 `PASS_TIMING` 行（:55-61）。
 
-**gap 与 diffuse 只依赖太阳方向**。`Voxelrt::run` 记录上一次传输的 `(sza,saa)`，相同则复用，只重跑 `out`（models/histream/src/voxelrt/voxelrt.cpp:284-300）。因此多个观测角共享同一太阳角时漫射传输只算一次。
+**gap 与 diffuse 只依赖太阳方向**。`Voxelrt::run` 记录上一次传输的 `(sza,saa)`，相同则复用，只重跑 `out`（models/engine/voxelrt/voxelrt.cpp:284-300）。因此多个观测角共享同一太阳角时漫射传输只算一次。
 
 #### 3.10.4 观测循环与输出
 
@@ -1470,15 +1470,15 @@ run():
         PROGRESS 10+85*(kangle+1)/n_angle "辐射传输观测 k/n"
   PROGRESS 100 "体元辐射传输计算完成"
 ```
-依据：models/histream/src/voxelrt/voxelrt.cpp:277-347。注意：UAV 分支循环内**不更新** `k_angle`，而 `outputPos` 用 `clamp(k_angle,0,size−1)` 选角度；`k_angle` 在 `VoxelrtIO` 中无初始值，但透视投影下 `viewAngles` 只有 1 项，clamp 后恒为 0（models/histream/src/voxelrt/voxelrtio.h:131，models/histream/src/voxelrt/voxelrt.cpp:635）。
+依据：models/engine/voxelrt/voxelrt.cpp:277-347。注意：UAV 分支循环内**不更新** `k_angle`，而 `outputPos` 用 `clamp(k_angle,0,size−1)` 选角度；`k_angle` 在 `VoxelrtIO` 中无初始值，但透视投影下 `viewAngles` 只有 1 项，clamp 后恒为 0（models/engine/voxelrt/voxelrtio.h:131，models/engine/voxelrt/voxelrt.cpp:635）。
 
 输出差异（相对 RayTracing）：
 
-- **平行投影** `output`：读回 `[波段][行][列]`，用同样的 `orthcorrect` 映射，但**最近邻（截断取整）**取样，不做双线性插值；源值为 0 的像元视为无数据，不做大气校正；映射越界的像元保持 0（models/histream/src/voxelrt/voxelrt.cpp:572-596）。
-- **透视/UAV** `outputPos`：不重采样；天空判定与 RayTracing 相同（models/histream/src/voxelrt/voxelrt.cpp:655-672）。
-- **文件名后缀**：`_v`（启用大气校正为 `_v_a`），时间标记恒为 −1（VoxelRT 无时间节点），故文件名 `SZA=…_SAA=…_VZA=…_VAA=…_v[_a].tif`；统计写入 `result_statistics_voxelrt.csv`，`mode` 列为 `VoxelRT`（后缀以 `_v` 开头即判为体元输出，有时间为 voxeleb、无时间为 voxelrt）（models/histream/src/voxelrt/voxelrt.cpp:598-602、673-677，models/histream/src/base/fileio.cpp:2457-2476）。
-- VoxelRT 的 TIFF 写出**不检查返回值**，写失败不会中止运行（models/histream/src/voxelrt/voxelrt.cpp:599-602）；RayTracing 则抛异常。
-- **辐射过程**（`sensor.radiationProcess`）：首个观测后一次性写 `voxelrt.bin`（float32 小端、体元交错；每体元 `x,y,z`（米，`(体元号+0.5)×步长`）、各波段值、`sunlit_fraction`，共 `4+n_wave` 个 float）与 `voxelrt.json`（`schemaVersion 2`，字段偏移、单位、定义），并向 stdout 打印 `PROCESS\t<json路径>`。光学波段为“归一化入射照明”，>2.5 μm 波段为受光/背阴两态按日照比例混合的出射光谱辐亮度；非有限值置 0（models/histream/src/voxelrt/voxelrt.cpp:353-501）。
+- **平行投影** `output`：读回 `[波段][行][列]`，用同样的 `orthcorrect` 映射，但**最近邻（截断取整）**取样，不做双线性插值；源值为 0 的像元视为无数据，不做大气校正；映射越界的像元保持 0（models/engine/voxelrt/voxelrt.cpp:572-596）。
+- **透视/UAV** `outputPos`：不重采样；天空判定与 RayTracing 相同（models/engine/voxelrt/voxelrt.cpp:655-672）。
+- **文件名后缀**：`_v`（启用大气校正为 `_v_a`），时间标记恒为 −1（VoxelRT 无时间节点），故文件名 `SZA=…_SAA=…_VZA=…_VAA=…_v[_a].tif`；统计写入 `result_statistics_voxelrt.csv`，`mode` 列为 `VoxelRT`（后缀以 `_v` 开头即判为体元输出，有时间为 voxeleb、无时间为 voxelrt）（models/engine/voxelrt/voxelrt.cpp:598-602、673-677，models/engine/shared/io/fileio.cpp:2457-2476）。
+- VoxelRT 的 TIFF 写出**不检查返回值**，写失败不会中止运行（models/engine/voxelrt/voxelrt.cpp:599-602）；RayTracing 则抛异常。
+- **辐射过程**（`sensor.radiationProcess`）：首个观测后一次性写 `voxelrt.bin`（float32 小端、体元交错；每体元 `x,y,z`（米，`(体元号+0.5)×步长`）、各波段值、`sunlit_fraction`，共 `4+n_wave` 个 float）与 `voxelrt.json`（`schemaVersion 2`，字段偏移、单位、定义），并向 stdout 打印 `PROCESS\t<json路径>`。光学波段为“归一化入射照明”，>2.5 μm 波段为受光/背阴两态按日照比例混合的出射光谱辐亮度；非有限值置 0（models/engine/voxelrt/voxelrt.cpp:353-501）。
 
 #### 3.10.5 失败行为小结
 
@@ -1491,23 +1491,23 @@ run():
 
 ### 3.11 待核对与已知实现注记
 
-- 平地背景网格的水平格数（`ceil`）与计算域格数（截断）在 `scene.x/voxel` 非整数时不一致，对结果的影响待核对（models/histream/src/base/scene.cpp:2939、models/histream/src/base/voxeldesigner.cpp:1150）。
+- 平地背景网格的水平格数（`ceil`）与计算域格数（截断）在 `scene.x/voxel` 非整数时不一致，对结果的影响待核对（models/engine/shared/geometry/scene.cpp:2939、models/engine/shared/geometry/voxeldesigner.cpp:1150）。
 - 总内存（CPU/显存）预算：源码仅有 3.7.2 所列单项检查，没有总量预算（待核对）。
 - VoxelRT 着色器文件缺失时仅 gap 阶段有存在性检查，其余阶段的失败路径依赖 `nvh::loadFile`/`vkCreateComputePipelines`（待核对）。
-- FacetEB 退出码 3 与 `main` 的“资源创建失败”同码不同义（models/histream/src/facetrt/facetrtcore.cpp:9383）。
-- 路径经 `std::string` 传递，含代码页外字符的路径在 Windows 上可能失败（models/histream/src/main.cpp:126，models/histream/src/base/fileio_json.cpp:398）。
+- FacetEB 退出码 3 与 `main` 的“资源创建失败”同码不同义（models/engine/shared/physics/facetrtcore.cpp:9383）。
+- 路径经 `std::string` 传递，含代码页外字符的路径在 Windows 上可能失败（models/engine/main.cpp:126，models/engine/shared/io/fileio_json.cpp:398）。
 
 ## 4. 面元与体元求解器运行流程（FacetRT / FacetEB / VoxelEB）
 
 本章描述 `histream` 引擎在 FacetRT、FacetEB、VoxelEB 三种模式下“程序实际如何运行”：阶段划分、入口函数、调用的着色器、读写的缓冲与状态量、收敛判据、退出码与输出文件。物理方程与推导不在此重复，请查《理论手册》（`docs/theory-manual.md`）：面元可见性与辐射度见 §4，体元传输见 §5，能量平衡与 RT–EB 迭代见 §7（7.1–7.5），光谱窗口加速见 §8，水体见 §10，火/雾见 §11，简化流体见 §12。界面参数的含义见《用户手册》。
 
-文中括号内为源码依据（仓库相对路径:行号）。`models/histream/src/facetrt/facetrtcore.cpp` 以下简记为 `core.cpp`（FacetRT 与 FacetEB 的实现都在该文件）。
+文中括号内为源码依据（仓库相对路径:行号）。`models/engine/shared/physics/facetrtcore.cpp` 以下简记为 `core.cpp`（FacetRT 与 FacetEB 的实现都在该文件）。
 
 ### 4.1 进程入口、生命周期与退出码
 
 #### 4.1.1 命令行与引擎生命周期
 
-命令行为 `histream <eFacetRT|eFacetEB|eVoxelEB|eVoxelRT|eRaytracing> <project.json> [输出路径]`（models/histream/src/main.cpp:60）。`main` 依次执行 `Engine::input → create → run → destroy`（main.cpp:159-188）。
+命令行为 `histream <eFacetRT|eFacetEB|eVoxelEB|eVoxelRT|eRaytracing> <project.json> [输出路径]`（models/engine/main.cpp:60）。`main` 依次执行 `Engine::input → create → run → destroy`（main.cpp:159-188）。
 
 | 阶段 | 失败时的进程退出码 | 说明 |
 |---|---|---|
@@ -1519,7 +1519,7 @@ run():
 | 成功 | 0 | |
 | FacetEB 完成但有未收敛节点 | 2 | 结果保留（main.cpp:12） |
 
-Facet 两种模式不经 `FileIO`：`Engine::input` 只记录工程路径、着色器目录（可执行文件旁 `shader/facetrt` 或 `shader/faceteb`，找不到再找当前目录，最后用编译期宏目录）与输出路径（models/histream/src/base/engine.cpp:168-181,252-273），工程由 `core.cpp` 自己解析。`Facetrt/Faceteb` 的 `setup/upload/create` 只校验输入路径与着色器目录非空并置阶段标志，不分配 GPU 资源（models/histream/src/facetrt/facetrt.cpp:32-62；models/histream/src/faceteb/faceteb.cpp:34-64）；所有 Vulkan 资源都在 `run` 内部由 `FacetrtVulkan` 创建（`core.cpp:6177,6204`）。`Engine::run` 对 FacetRT 只返回 0/1（engine.cpp:291），对 FacetEB 返回 `FacetebIO::exitCode`（engine.cpp:293-298）。
+Facet 两种模式不经 `FileIO`：`Engine::input` 只记录工程路径、着色器目录（可执行文件旁 `shader/facetrt` 或 `shader/faceteb`，找不到再找当前目录，最后用编译期宏目录）与输出路径（models/engine/shared/histream/engine.cpp:168-181,252-273），工程由 `core.cpp` 自己解析。`Facetrt/Faceteb` 的 `setup/upload/create` 只校验输入路径与着色器目录非空并置阶段标志，不分配 GPU 资源（models/engine/shared/physics/facetrt.cpp:32-62；models/engine/faceteb/faceteb.cpp:34-64）；所有 Vulkan 资源都在 `run` 内部由 `FacetrtVulkan` 创建（`core.cpp:6177,6204`）。`Engine::run` 对 FacetRT 只返回 0/1（engine.cpp:291），对 FacetEB 返回 `FacetebIO::exitCode`（engine.cpp:293-298）。
 
 #### 4.1.2 JSON 工程到内部输入的转换
 
@@ -1527,9 +1527,9 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 
 | JSON 键 | 默认 | 取值、限幅与说明 | 依据 |
 |---|---|---|---|
-| `facetBackend` | `gpu` | `gpu`/`cpu`/`auto`；环境变量 `HISTREAM_FACET_BACKEND` 优先；其他值按 gpu | core.cpp:3810,5774-5782 |
-| `facetVisibility` | `auto` | `auto`/`raster`/`rayquery`；非法值抛错；环境变量 `HISTREAM_FACET_VISIBILITY` 在 `initialize` 中覆盖 | core.cpp:5786-5795；facetrt_vulkan.cpp:303-311 |
-| `facetOutputFormat` | 引擎缺省 `json` | `json`/`binary`；环境变量 `HISTREAM_FACET_OUTPUT_FORMAT` 覆盖；其他值抛错（Stream Studio 工程模型自行写入 `binary`，见 docs/facet-binary-output.md:16） | core.cpp:5799-5808 |
+| `facetBackend` | `gpu` | `gpu`/`cpu`/`auto`；环境变量 `STREAM_ENGINE_FACET_BACKEND` 优先；其他值按 gpu | core.cpp:3810,5774-5782 |
+| `facetVisibility` | `auto` | `auto`/`raster`/`rayquery`；非法值抛错；环境变量 `STREAM_ENGINE_FACET_VISIBILITY` 在 `initialize` 中覆盖 | core.cpp:5786-5795；facetrt_vulkan.cpp:303-311 |
+| `facetOutputFormat` | 引擎缺省 `json` | `json`/`binary`；环境变量 `STREAM_ENGINE_FACET_OUTPUT_FORMAT` 覆盖；其他值抛错（Stream Studio 工程模型自行写入 `binary`，见 docs/facet-binary-output.md:16） | core.cpp:5799-5808 |
 | `gpu` | 0 | GPU 序号；超出候选数时静默取最后一块 | core.cpp:3813,6166；facetrt_vulkan.cpp:452 |
 | `periodicTraversalCount`/`periodicNeighborCount` | 0 | 周期邻块数，限幅 [0,20]；边界为真且未给时缺省 8；实际取整到 0/4/8/12/20 | core.cpp:3815-3821,5244-5251 |
 | `couplingIterations` | 60 | RT–EB 外层耦合最大次数，限幅 [1,100] | core.cpp:3822,5970-5972 |
@@ -1543,7 +1543,7 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 | `radiationSolver` | `traditional` | `accelerated` 时 FacetRT 光谱波段使用收敛判据加速求解 | core.cpp:3827,4600-4601 |
 | `shortwaveScatteringOrders`（仅 VoxelEB） | 1 | 只能 1/2/3，否则抛错 | fileio_json.cpp:288-290 |
 | `radiationMaxSteps`（仅 VoxelEB） | 64 | 限幅 [1,4096] | fileio_json.cpp:293-294 |
-| `cpuThreads` | 32 | 小于 1 取 32，且不超过逻辑处理器数；通过 `HISTREAM_CPU_THREADS` 传给后端 | engine.cpp:152-165 |
+| `cpuThreads` | 32 | 小于 1 取 32，且不超过逻辑处理器数；通过 `STREAM_ENGINE_CPU_THREADS` 传给后端 | engine.cpp:152-165 |
 
 气象段 `meteo`：`start`（≥0，缺省 0）、`end`（缺省 1，至少 start+1）、`dTime`（秒，缺省 1800）、`latitude`/`longitude`/`year`/`timezone`（缺省 40/116/2019/8）、`z`（参考高度）、`Ca`（CO₂ 浓度，核心中限幅 [100,2000]）、`Tsold`（初始土壤温度）、可选 `timeStepSeconds`（逐节点步长，仅 Facet，个数必须等于 `end`，每个值须在 [1,86400]）（core.cpp:4136-4168；fileio_json.cpp:878-887）。**没有独立的“spin-up 参数”**：节点区间 [start,end) 之前的时段不会被积分，需要预热时由使用者把 `start` 前移；STREAM 的“起转节点数”属于 STREAM 层的节点编排，不在本章范围（models/stream/app/config.h:190-195）。
 
@@ -1604,10 +1604,10 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 | 异常 | 处理 | 失败条件 |
 |---|---|---|
 | `EdgeHashOverflow`（边哈希满） | 容量翻倍、重传几何、重建 | 已达 `maxStorageBufferRange/8` 个槽（2 的幂）仍满 → 抛出，退出码 1（facetrt_vulkan.cpp:773-788,1694） |
-| `RasterLayerOverflow`（A-buffer 层数不足） | `growRasterLayers`：层数 = max(2×当前，实测所需层数向上取 2 的幂)，封顶 256；每片元 8 B | 超过 `maxStorageBufferRange`、显存预算（缺省最大 device-local 堆的 1/4，或环境变量 `HISTREAM_FACET_RASTER_BUDGET_MB`）或已达 256 层 → 抛错（facetrt_vulkan.cpp:841-874） |
+| `RasterLayerOverflow`（A-buffer 层数不足） | `growRasterLayers`：层数 = max(2×当前，实测所需层数向上取 2 的幂)，封顶 256；每片元 8 B | 超过 `maxStorageBufferRange`、显存预算（缺省最大 device-local 堆的 1/4，或环境变量 `STREAM_ENGINE_FACET_RASTER_BUDGET_MB`）或已达 256 层 → 抛错（facetrt_vulkan.cpp:841-874） |
 | `RayQueryOverflow`（同一射线 >256 次命中） | 回退到光栅后端并重建 | — |
 
-规模相关初值：可见性栅格缺省 1024×1024；场景水平尺寸 ≥ 1000 m 时 2048×2048 且层数 16（保持片元缓冲总量）；环境变量 `HISTREAM_FACET_RASTER_SIZE` 取 512–8192 的 2 的幂；初始层数按“全场平均片元深度×16 取 2 的幂”自适应，上限 64，`HISTREAM_FACET_RASTER_LAYERS` 只能取 64/128/256 且只升不降（core.cpp:184-194,403-423,5254-5267,5651-5667）。边哈希初始容量 = 2 的幂 ≥ max(65536, 64×side 数)（facetrt_vulkan.cpp:793-810）。`initialize` 要求每像素层数 ∈ [1,256]；几何必须为非空三角形列表、坐标有限、法向为单位向量（0.99–1.01）；设备需图形+计算队列、`shaderBufferInt64Atomics` 与 `fragmentStoresAndAtomics`（facetrt_vulkan.cpp:297-299,445-449,878-896）。若所有 side 都无采样则抛 “Visibility raster has no surface samples”（facetrt_vulkan.cpp:2383-2384）。
+规模相关初值：可见性栅格缺省 1024×1024；场景水平尺寸 ≥ 1000 m 时 2048×2048 且层数 16（保持片元缓冲总量）；环境变量 `STREAM_ENGINE_FACET_RASTER_SIZE` 取 512–8192 的 2 的幂；初始层数按“全场平均片元深度×16 取 2 的幂”自适应，上限 64，`STREAM_ENGINE_FACET_RASTER_LAYERS` 只能取 64/128/256 且只升不降（core.cpp:184-194,403-423,5254-5267,5651-5667）。边哈希初始容量 = 2 的幂 ≥ max(65536, 64×side 数)（facetrt_vulkan.cpp:793-810）。`initialize` 要求每像素层数 ∈ [1,256]；几何必须为非空三角形列表、坐标有限、法向为单位向量（0.99–1.01）；设备需图形+计算队列、`shaderBufferInt64Atomics` 与 `fragmentStoresAndAtomics`（facetrt_vulkan.cpp:297-299,445-449,878-896）。若所有 side 都无采样则抛 “Visibility raster has no surface samples”（facetrt_vulkan.cpp:2383-2384）。
 
 #### 4.2.5 辐射度求解与光谱路径
 
@@ -1630,7 +1630,7 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 5. 第 0 个光学波段额外做一次“仅漫射”求解，用于 `lightEnhancement`（直射增强量）（core.cpp:3231-3235）。
 6. 光照：JSON 工程取 `light.direct`（`directScatteringRatio`，缺省 0.8）与 `Esun_.dat/Esky_.dat` 的光谱形状，水平总量取 700·cosθs+50 W m⁻²；太阳高度过低或超过 1400 W m⁻² 上限而丢弃的直射并入天空漫射（core.cpp:4802-4846；docs/facetrt-gpu-spectral.md:40-48）。OBJ 或缺少光照设置时保持 700/50 W m⁻²。
 
-环境变量：`HISTREAM_FACET_SPECTRAL_BACKEND=cpu` 让光学组装在 CPU 完成、辐射仍在 GPU；`HISTREAM_FACET_VALIDATE_SPECTRAL=1` 逐波段对照并把结果写入 `spectralVerification`（core.cpp:3149,3323-3326）。
+环境变量：`STREAM_ENGINE_FACET_SPECTRAL_BACKEND=cpu` 让光学组装在 CPU 完成、辐射仍在 GPU；`STREAM_ENGINE_FACET_VALIDATE_SPECTRAL=1` 逐波段对照并把结果写入 `spectralVerification`（core.cpp:3149,3323-3326）。
 
 #### 4.2.6 输出 `facetrt.json`
 
@@ -1675,10 +1675,10 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 
 1. **共享可见性图**：几何不变，图只建一次，所有节点与波段共享；GPU 路径 `initialize → setGeometry → setGroundFacets(leafFacetCount) → buildVisibilityGraph(40 方向)`；`auto` 时失败回退 CPU 光栅（core.cpp:6196-6217；docs/faceteb-gpu-energy.md:15）。不做跨进程缓存。
 2. **能量后端选择**（core.cpp:6273-6316）：
-   - `HISTREAM_FACET_ENERGY_BACKEND=cpu` 或工程含集总热质量（`lumpedGroup` 材质，且此时 `start` 必须为 0，否则抛错）→ CPU 能量平衡（辐射仍可在 GPU）；
+   - `STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu` 或工程含集总热质量（`lumpedGroup` 材质，且此时 `start` 必须为 0，否则抛错）→ CPU 能量平衡（辐射仍可在 GPU）；
    - `facetBackend=auto` 且设备不支持 GPU 能量内核 → 自动改用 CPU 能量；
    - 否则要求 GPU 能量内核；缺 `shaderFloat64` 或 `energy.comp.spv` 时抛错 “GPU FacetEB energy requires shaderFloat64 and energy.comp.spv”（core.cpp:6307-6308）。
-   - `HISTREAM_FACET_VALIDATE_ENERGY=1|2` 在 GPU 能量下并行跑 CPU 影子计算逐项对比（见 4.3.10）。
+   - `STREAM_ENGINE_FACET_VALIDATE_ENERGY=1|2` 在 GPU 能量下并行跑 CPU 影子计算逐项对比（见 4.3.10）。
 3. **状态数组**：温度数组长度 2×面元数，初值 NaN；再分“受光态(0)/阴影态(1)”两套 `stateTemperature`；每面元每侧的平均温度 = 受光比例加权（core.cpp:6330-6335,7417-7422）。
 4. **冠层柱**：水平方向按边长 = max(场景水平尺寸/256, 1 m)（不超过尺寸）划分柱；每个面元按质心归柱，累计叶面积（植被且非光伏的对象面元）、叶宽加权、冠层顶、地面高度，得每柱 LAI、冠高、叶宽（core.cpp:6356-6403）。每个节点用 `aerodynamics()` 为每柱求叶片/土壤空气动力阻抗（含当前 1/L，core.cpp:7317-7321；energyphysics.h:325-396）。
 5. **其他子模型的静态准备**：建筑墙板（材质 `wallMode=wall`，由“黑场景”一次求解得各侧天空视因子，≥0.02 的一侧为室外，core.cpp:6465-6492）、船体吃水线（core.cpp:6493-6560）、内热源（6561-6583）、车辆座舱（6584-6667）、集总热体（6411-6446）、土壤剖面/历史数组（6692-6735）。这些模块按需启用，本章只记录其在流程中的位置。
@@ -1703,7 +1703,7 @@ for node in [startNode, endNode):                                  (core.cpp:684
   ⑥ 成像波段（逐波段独立求解）                                       (8866-8950)
   ⑦ 写 .facet_steps/energy_T=*.bin、process/*                        (8955-9113)
   ⑧ 登记 completed[]、保留最后节点结果、打印进度                      (9121-9202)
-  ⑨ 若 HISTREAM_FACET_STEP_SYNC=1：打印 FACET_STEP 并等待 ACK        (9206-9217)
+  ⑨ 若 STREAM_ENGINE_FACET_STEP_SYNC=1：打印 FACET_STEP 并等待 ACK        (9206-9217)
 写总结果 faceteb.json；status=completed|non_converged；返回 0|2|3     (9226-9383)
 ```
 
@@ -1711,7 +1711,7 @@ for node in [startNode, endNode):                                  (core.cpp:684
 
 **初始温度**：首节点所有面侧（含两态）取首节点气温 +273.15 K，限幅 [220,340]；地面侧若 `initialSoilTemperature`（`meteo.Tsold`，XML 转换时仅在 > 0 才写出，core.cpp:4158-4159）落在 [150,400] K 则改用该值；水体材质可按 `initialTemperatureMode`（`dailyMeanAir` 取自首节点起 24 h 内气温均值，或 `fixed`）指定；浸没船体面元取水温（core.cpp:6861-6903）。运行索引 `initialSoilTemperature.source` 记录采用的来源（core.cpp:6353-6355）。
 
-**受光/阴影状态转移**：节点之间受光比例 p 变化时，改变状态的那部分面积携带自己的热历史，按面积加权并入接收态，使 Σ p·C·T 守恒（`sunlitStateTransfer`，energyphysics.h:81-102；应用于表面温度、方法 1 历史、方法 2 剖面、墙板剖面，core.cpp:6930-6994）。环境变量 `HISTREAM_THERMAL_HISTORY` 取 `remap`（缺省）/`legacy`（旧行为，热量不守恒）/`mixed`（诊断用），其他值抛错（core.cpp:6453-6458）。
+**受光/阴影状态转移**：节点之间受光比例 p 变化时，改变状态的那部分面积携带自己的热历史，按面积加权并入接收态，使 Σ p·C·T 守恒（`sunlitStateTransfer`，energyphysics.h:81-102；应用于表面温度、方法 1 历史、方法 2 剖面、墙板剖面，core.cpp:6930-6994）。环境变量 `STREAM_ENGINE_THERMAL_HISTORY` 取 `remap`（缺省）/`legacy`（旧行为，热量不守恒）/`mixed`（诊断用），其他值抛错（core.cpp:6453-6458）。
 
 #### 4.3.5 短波窗口求解（步骤 ①）
 
@@ -1795,19 +1795,19 @@ for coupling in 0 .. couplingIterations-1:
 |---|---|---|
 | 0 | 全部节点收敛 | 全部写出，`status=completed` |
 | 2 | 完成全部节点但至少一个节点未收敛 | **全部写出并保留**，`status=non_converged`，stdout 提示“存在未收敛节点，结果已保留”，`converged=false`（core.cpp:9350,9379,9383） |
-| 3 | `HISTREAM_FACET_VALIDATE_ENERGY=2`（普查模式）出现 CPU/GPU 不一致 | 同上，`energyVerification` 列出各类别/字段的不一致 |
+| 3 | `STREAM_ENGINE_FACET_VALIDATE_ENERGY=2`（普查模式）出现 CPU/GPU 不一致 | 同上，`energyVerification` 列出各类别/字段的不一致 |
 | 1 | 任何异常（输入非法、GPU 失败、能量状态非有限、写盘失败、握手中断等） | 已写的节点文件保留，`faceteb.json` 视情况不完整；`faceteb_run.json` 状态改为 `failed` |
 
 退出码 3 的优先级最高（`!shadowMismatches.empty() ? 3 : allNodesConverged ? 0 : 2`，core.cpp:9383）。严格模式 `VALIDATE_ENERGY=1` 在首个不一致处抛异常，因此以退出码 1 结束（core.cpp:7981-7985）。`Command::runEB` 的布尔返回值只表示 `exitCode==0`，真正的退出码由 `FacetebIO::exitCode` 经 `Engine::run` 返回（faceteb/command.cpp:34-42；engine.cpp:293-298）。服务端据此只把 FacetEB 的退出码 2 映射为 `non_converged`（server.mjs:119-121,5265-5266）。
 
-#### 4.3.10 步进握手 `HISTREAM_FACET_STEP_SYNC`
+#### 4.3.10 步进握手 `STREAM_ENGINE_FACET_STEP_SYNC`
 
 引擎侧实现（core.cpp:6782-6812,9204-9217）：
 
 - 仅当环境变量恰为字符串 `"1"` 时启用（其他值或未设置均不启用）。启用时在节点循环之前先写一个只含几何的 `faceteb.json`（`backend`、`componentFile`、`facetCount`、`leafFacetCount`、`vertexPositions`、`wavelengths`、`stepRecordFloats = 11 + 2×波段数`），供第一个节点的预览读取；最终总结果写出时覆盖它（core.cpp:6785-6811）。
 - 每个节点的所有输出（`.facet_steps/energy_T=<token>.bin`、`process/*`）写完、该节点的局部数组释放之后，向 stdout 打印一行 `FACET_STEP\t<节点>\t<时间标签>\t<儒略时>\t<天顶角>\t<方位角>`，然后**阻塞**于 `std::getline(std::cin, …)`，必须读到恰为 `FACET_ACK\t<节点号>` 的一行才继续；读不到（EOF/出错）或内容不符则抛异常 “FacetEB time-step output was interrupted or failed”，退出码 1（core.cpp:9206-9217）。
 - 目的是背压：避免下一节点的 GPU 求解与父进程对当前节点的 CPU 影像缓冲重叠（core.cpp:9204-9205 的注释）。
-- 引擎直接运行（无父进程管道）时必须不设置该变量或设为 `0`；回归与统计脚本显式设 `HISTREAM_FACET_STEP_SYNC=0`（tools/regression/run.mjs:74；statistic/run_scene_examples.mjs:83-85）。服务端 `server.mjs` 在需要逐节点出图时设为 `1` 并在处理完节点后向 stdin 写入 `FACET_ACK\t<节点>\n`，等待期间暂停运行超时（server.mjs:5072-5077,5133-5169；服务端细节见其他章节）。
+- 引擎直接运行（无父进程管道）时必须不设置该变量或设为 `0`；回归与统计脚本显式设 `STREAM_ENGINE_FACET_STEP_SYNC=0`（tools/regression/run.mjs:74；statistic/run_scene_examples.mjs:83-85）。服务端 `server.mjs` 在需要逐节点出图时设为 `1` 并在处理完节点后向 stdin 写入 `FACET_ACK\t<节点>\n`，等待期间暂停运行超时（server.mjs:5072-5077,5133-5169；服务端细节见其他章节）。
 
 #### 4.3.11 成像波段（步骤 ⑥）
 
@@ -1855,7 +1855,7 @@ stdout 协议行：`PROGRESS`（10%→96% 随节点线性推进，最后 100）�
 
 #### 4.3.13 CPU/GPU 影子审计
 
-`HISTREAM_FACET_VALIDATE_ENERGY=1|2`（需 GPU 能量）：每次 GPU `evaluateEnergy` 之后读回状态，用 CPU 重算入射（容差 1e-4 W m⁻²）、通量（每项 ≤ 0.01 W m⁻²，叶片气孔阻抗先自由求解只作 ln r_s ≤ 0.1 的粗界检查，再把 GPU 的 r_s 强加给 CPU 严格比较，气孔失配容差 5×10⁻⁴）与温度更新（≤ 0.0002 K，叶片 ≤ 0.001 K）；永不用 CPU 状态替换 GPU 状态（core.cpp:7994-8087,8105-8121）。该模式耗时不可作性能结果（docs/faceteb-gpu-energy.md:25）。
+`STREAM_ENGINE_FACET_VALIDATE_ENERGY=1|2`（需 GPU 能量）：每次 GPU `evaluateEnergy` 之后读回状态，用 CPU 重算入射（容差 1e-4 W m⁻²）、通量（每项 ≤ 0.01 W m⁻²，叶片气孔阻抗先自由求解只作 ln r_s ≤ 0.1 的粗界检查，再把 GPU 的 r_s 强加给 CPU 严格比较，气孔失配容差 5×10⁻⁴）与温度更新（≤ 0.0002 K，叶片 ≤ 0.001 K）；永不用 CPU 状态替换 GPU 状态（core.cpp:7994-8087,8105-8121）。该模式耗时不可作性能结果（docs/faceteb-gpu-energy.md:25）。
 
 #### 4.3.14 FacetEB 资源上限与失败条件（汇总）
 
@@ -1907,7 +1907,7 @@ stdout 协议行：`PROGRESS`（10%→96% 随节点线性推进，最后 100）�
 #### 4.4.2 节点循环（`Voxeleb::run`，voxeleb.cpp:429-616）
 
 ```text
-(HISTREAM_OBSERVER_MANIFEST 存在 → runObserver)                  (430)
+(STREAM_ENGINE_OBSERVER_MANIFEST 存在 → runObserver)                  (430)
 重写 result_statistics.txt 表头                                   (469-478)
 for knode in [startTimeNode, endTimeNode):                         (490)
   updateMeteo(knode)                  // 上传 Meteo；越界抛 out_of_range      (494；278-285)
@@ -2011,11 +2011,11 @@ for kiter in 0..49:
 
 组分编码：土壤 1、植被 2、建筑 3、水体 5，其他 0（voxeleb.cpp:902-911）。`.json` 元数据含 `fields`（偏移）、`energyState`（`finalStateRefreshed`、`temperatureIterations`、`budgetStatesOutsideTolerance`）、辐射/碳通量约定（voxeleb.cpp:1354-1426）。
 
-**stdout 协议行**：`PROGRESS`（5、10、10–95、100）、`SHORTWAVE_SPLIT`、`SHORTWAVE_SCATTERING`、`SHORTWAVE_SKIPPED`、`ENERGY_BALANCE`、`OBSERVATION`、`PROCESS\t<元数据路径>`、可选 `TEMPERATURE_RANGE`（`HISTREAM_TEMPERATURE_DIAGNOSTICS`）、`PASS_TIMING`（`HISTREAM_VOXEL_PASS_TIMING=1`）。
+**stdout 协议行**：`PROGRESS`（5、10、10–95、100）、`SHORTWAVE_SPLIT`、`SHORTWAVE_SCATTERING`、`SHORTWAVE_SKIPPED`、`ENERGY_BALANCE`、`OBSERVATION`、`PROCESS\t<元数据路径>`、可选 `TEMPERATURE_RANGE`（`STREAM_ENGINE_TEMPERATURE_DIAGNOSTICS`）、`PASS_TIMING`（`STREAM_ENGINE_VOXEL_PASS_TIMING=1`）。
 
 #### 4.4.7 体元传输开关
 
-`voxelFlags`（`voxelflags::resolve`，环境变量优先于工程字段）：`control.voxelDirectionRotation`（`legacy` 缺省/`rot`；`HISTREAM_VOXEL_DIRROT`）、`voxelDirectionRotationBlock`（1/2/4/8/16）、`voxelEmptySkip`（缺省 true；`HISTREAM_VOXEL_SKIP`，开启时用 NanoVDB 层级跳过空节点，结果在浮点舍入内相同）、`voxelProxyGeometry`（缺省 `positionNoIndex`，输出与 `full` 逐位相同；`HISTREAM_VOXEL_PROXY`）（voxelflags.h:26-101）。`rot` 只影响 VoxelEB 的热红外漫射，短波多次散射仍用固定 64 方向格点（docs/voxel-adaptive-and-direction.md:47-49,184）。
+`voxelFlags`（`voxelflags::resolve`，环境变量优先于工程字段）：`control.voxelDirectionRotation`（`legacy` 缺省/`rot`；`STREAM_ENGINE_VOXEL_DIRROT`）、`voxelDirectionRotationBlock`（1/2/4/8/16）、`voxelEmptySkip`（缺省 true；`STREAM_ENGINE_VOXEL_SKIP`，开启时用 NanoVDB 层级跳过空节点，结果在浮点舍入内相同）、`voxelProxyGeometry`（缺省 `positionNoIndex`，输出与 `full` 逐位相同；`STREAM_ENGINE_VOXEL_PROXY`）（voxelflags.h:26-101）。`rot` 只影响 VoxelEB 的热红外漫射，短波多次散射仍用固定 64 方向格点（docs/voxel-adaptive-and-direction.md:47-49,184）。
 
 ### 4.5 小结与待核实事项
 
@@ -2073,7 +2073,7 @@ GeoTIFF 产品 + scene_summary.json ──→ 服务端写 run-manifest.json 终
 | 额外产品 | 无 | `components.tif/.json`、`eb_forcing.tif`、`eb_fluxes.tif` |
 | 进度区间 | 读取 1% → BSM 20% → 成像 25–90% | 读取 1–2% → 能量平衡 10–70% → 成像 70–90% |
 
-### 5.2 命令行入口 stream.exe
+### 5.2 命令行入口 stream-engine.exe
 
 入口为 `models/stream/app/main.cpp`。Windows 上用 `wmain` 取 UTF-16 参数并转 UTF-8，全程路径为 UTF-8，并设 `GDAL_FILENAME_IS_UTF8=YES`；标准输出/错误设为无缓冲，使进度行可被服务端实时读取；若可执行文件同目录有 `proj/proj.db` 则覆盖 PROJ 搜索路径（`models/stream/app/main.cpp:52-65`，`:233-250`）。
 
@@ -2211,7 +2211,7 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 
 ### 5.4 地类表、物理数据与输入检查
 
-`dataDir`（服务端取 `stream.exe` 同目录下的 `stream-defined/`）必须含 `classes.json`、`optipar_new.csv`（PROSPECT/BSM 系数）、`Esun_.dat`、`Esky_.dat`（参考太阳光谱，400–2400 nm，1 nm 间隔共 2001 点）；服务端 `status().dataReady` 检查这四个文件（`server/stream/index.mjs:96`，`:127`；`models/stream/physics/constants.h:44-45`；`models/stream/CMakeLists.txt:83-90`）。
+`dataDir`（服务端取 `stream-engine.exe` 同目录下的 `stream-defined/`）必须含 `classes.json`、`optipar_new.csv`（PROSPECT/BSM 系数）、`Esun_.dat`、`Esky_.dat`（参考太阳光谱，400–2400 nm，1 nm 间隔共 2001 点）；服务端 `status().dataReady` 检查这四个文件（`server/stream/index.mjs:96`，`:127`；`models/stream/physics/constants.h:44-45`；`models/stream/CMakeLists.txt:83-90`）。
 
 `classes.json`（`kind = stream-classes`，`schemaVersion = 1`）为 256 项的地类表，按像元地类码四舍五入到 0–255 查表，表中未定义或非有限的码视为无效（`models/stream/scene/classes.cpp:68-75`，`:85-86`）。内置地类码：0 未分类、1–5 森林、6–7 灌丛、8–9 稀树草原、10 草地、11 湿地、12 农田、13 城市（`ground.surface = impervious`）、14 镶嵌、15 冰雪（`snow`）、16 裸地、17 水体（`surface = water`）、18 与 255 填充值（`surface = fill`）（`models/stream/classes/classes.json:34-692`）。三类 `surface` 的运行语义：`vegetation`（含裸地、城市、冰雪，需求解 EB 与成像）、`water`（不求能量平衡）、`fill`（跳过）；`ground.surface` 非 `soil` 的地类按平坦地面处理，用常数反射率（缺省 0.15）与常数发射率，`snow/ice/glacier` 同时置 `ice` 标记（组分温度上限 273.15 K）（`models/stream/scene/classes.cpp:125`，`:174-186`）。土壤缺省含水量 0.25，BSM 亮度缺省 0.25（`classes.cpp:93-96`）。
 
@@ -2262,7 +2262,7 @@ EB 的物理核心只用六个量：近地面气温、水汽压、气压、风�
 
 登记在服务端是一个入队任务（kind = `era5`）：1–4096 个文件且必须存在；`metadata`（缺省取 `product`）不是 `era5/era5-land/auto` 即走 `forcing-register`，内联对象先存成 `<era5-packs>/metadata/pack-<时间戳>.metadata.json`；`station-csv` 与站点形态一律拒绝登记；命令行过长（>30000 字符）时改写 `pack-<时间戳>.files.txt` 并用 `--files-from`；任务**成功退出码只有 0**，因此 `era5-register` 返回 3（必需变量不连续）在服务端等同失败，半成品索引与元数据副本被删除；成功后若给了 `label` 则写回索引（`server/stream/index.mjs:427-486`）。索引目录默认 `~/Documents/Stream Studio/era5-packs/`（`server/stream/index.mjs:84-86`）。
 
-### 5.6 引擎运行流程（`stream run`）
+### 5.6 引擎运行流程（`stream-engine run`）
 
 #### 5.6.1 步骤与进度
 
@@ -2444,7 +2444,7 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 
 #### 5.9.1 引擎定位
 
-`stream.exe` 候选路径依次为 `<resourceRoot>/engine/stream.exe`、`<modelRoot>/bin_x64/Release/stream.exe`、`…/Debug/stream.exe`，取第一个存在者；数据目录为其同目录的 `stream-defined`。提交与启动前 `assertEngine` 检查可执行文件与 `classes.json`，缺失时提示“请先运行 npm run build:engine”（`server/stream/index.mjs:79-97`，`:134-139`）。
+`stream-engine.exe` 候选路径依次为 `<resourceRoot>/engine/stream-engine.exe`、`<modelRoot>/bin_x64/Release/stream-engine.exe`、`…/Debug/stream-engine.exe`，取第一个存在者；数据目录为其同目录的 `stream-defined`。提交与启动前 `assertEngine` 检查可执行文件与 `classes.json`，缺失时提示“请先运行 npm run build:engine”（`server/stream/index.mjs:79-97`，`:134-139`）。
 
 #### 5.9.2 串行队列
 
@@ -2454,7 +2454,7 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 
 #### 5.9.3 launch、进度解析与看门狗
 
-`launch(job, args)`：若 `job.stopped` 已置位则直接以 `stopped` 收尾；否则 `spawn(stream.exe, args, {cwd: 引擎目录, windowsHide, stdio: ['ignore','pipe','pipe']})`，广播 `job-started`（`server/stream/index.mjs:206-228`）。
+`launch(job, args)`：若 `job.stopped` 已置位则直接以 `stopped` 收尾；否则 `spawn(stream-engine.exe, args, {cwd: 引擎目录, windowsHide, stdio: ['ignore','pipe','pipe']})`，广播 `job-started`（`server/stream/index.mjs:206-228`）。
 
 - **stdout 逐行**：匹配 `^STREAM\tprogress\t([\d.]+)\t(.*)$` → 更新 `progress`（数值）与 `stage` 并广播 `job-progress`；其余非空行去掉 `[STREAM] ` 前缀后作为 `job-log`（`:37`，`:229-235`）。
 - **stderr 逐行**：以 `ERROR n:` 或 `Warning n:` 开头的 GDAL/PROJ 库诊断标为 `diagnostic`，其余标为 `error`（`:236-241`）。
@@ -2503,7 +2503,7 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 | `POST /era5/list` | `{include[]}`（工程指向的其他位置索引） | `{packs[], directory}`；已登记在前（`external=false`），再按起始时间新→旧、标签排序；解析失败的索引被忽略（`:387-418`） |
 | `POST /era5/register`、`POST /forcing/register` | `{files[], metadata\|product, label, projectPath}` | 入队任务摘要（kind = `era5`），成功时 `job-closed.result.pack` 为索引摘要 |
 | `POST /era5/remove` | `{path}` | `{removed, path}`；只允许移除登记目录内的索引，同时删除其 `metadata/` 下的副本 |
-| `GET /forcing/presets` | — | `{presets[], builtin[]}`：调 `stream forcing-preset`（15 s 超时），只保留服务端认识的名字 |
+| `GET /forcing/presets` | — | `{presets[], builtin[]}`：调 `stream-engine forcing-preset`（15 s 超时），只保留服务端认识的名字 |
 | `POST /forcing/preset` | `{name}` | `{name, metadata}`（进程内缓存） |
 | `POST /forcing/check` | `{metadata, pack, files[], projectPath}` | `{ok, errors, warnings, notes, resolved, form}` |
 | `POST /forcing/metadata/save` | `{projectPath, metadata, fileName}` | `{path, bytes}`；文件名须形如 `forcing-metadata*.json`，原子写入 |
@@ -2535,19 +2535,19 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 
 | 文件 | 内容 | 依据 |
 |---|---|---|
-| `run-manifest.json` | kind=`histream-run`，含请求节点/视角、输入与引擎 SHA-256、状态、`completed.products` | `server.mjs:356-370` |
+| `run-manifest.json` | kind=`stream-3d-run`，含请求节点/视角、输入与引擎 SHA-256、状态、`completed.products` | `server.mjs:356-370` |
 | `source-project.json` | 源工程副本 | `server.mjs:379` |
 | `input/` | 冻结的运行工程、裁切后的 OBJ、`meteo.txt` 快照；`assets/` 仅含复制进来的工程内/用户外部资源 | `server.mjs:5006-5026` |
 | 产物 | TIFF、统计 CSV、面元/过程 JSON 与 `.bin`、`process/`、`.facet_steps/` | `server.mjs:310-320` |
 
-`run-manifest.json` 每次改动都先写 `.tmp` 再改名，保证读者看到完整文件（`server.mjs:284-291`）。出图前会复核冻结工程与气象快照的 SHA-256，不一致则拒绝生成影像（`server.mjs:296-306`）。`completed.products` 来自 `runProductPaths`：只扫描运行目录、`process/`、`.facet_steps/` 三处的普通文件，排除 manifest、`source-project.json` 和 `.histream-transient-*`（`server.mjs:310-320`）。manifest 同时记录引擎旁 `build-manifest.json` 的文件身份、应用版本与 `sourceTreeSha256`（`server.mjs:371-377`）。
+`run-manifest.json` 每次改动都先写 `.tmp` 再改名，保证读者看到完整文件（`server.mjs:284-291`）。出图前会复核冻结工程与气象快照的 SHA-256，不一致则拒绝生成影像（`server.mjs:296-306`）。`completed.products` 来自 `runProductPaths`：只扫描运行目录、`process/`、`.facet_steps/` 三处的普通文件，排除 manifest、`source-project.json` 和 `.stream-transient-*`（`server.mjs:310-320`）。manifest 同时记录引擎旁 `build-manifest.json` 的文件身份、应用版本与 `sourceTreeSha256`（`server.mjs:371-377`）。
 
 运行终态 `status` 的判定顺序：超时 `timeout` > 用户停止 `stopped` > 后处理失败 `failed` > 审计不一致 `audit_mismatch` > 未收敛 `non_converged` > 退出码 0 `completed` > 其余 `failed`。引擎中途失败（非停止、非超时、非参数用法错误）时，已写出的节点结果仍会转成 TIFF 并保留，状态仍是 `failed`，清单与 `closed` 事件多一个 `partialResults: true`。退出码 6 = 阈值中止（`convergence_aborted`）只由 2026-12-01 之前的旧引擎产生，现在没有任何模式返回它，服务端保留对它的识别以兼容旧清单；退出码只在 `protocol/engine.json` 定义，服务端通过 `ENGINE_EXIT` 读取同一份值。
 
 引擎退出后的收尾（`completeHistreamRun`，`server.mjs:5192-5277`）按固定顺序执行，期间 `child` 仍指向本次运行，界面保持“运行中”，并拒绝新的运行与结果删除：
 
 1. 被“重置”终止：只写 `stopped` 并清理，不做后处理。
-2. 面元模式且没有逐节点出图：在一次性后台线程把面元 JSON 转 TIFF；结果文件在出图后删除，除非启用了过程输出或 FacetEB 含光伏材质（此时保留 `facetrt.json`/`faceteb.json`，否则写为 `.histream-transient-<mode>.json`，`5047-5061,5234`）。
+2. 面元模式且没有逐节点出图：在一次性后台线程把面元 JSON 转 TIFF；结果文件在出图后删除，除非启用了过程输出或 FacetEB 含光伏材质（此时保留 `facetrt.json`/`faceteb.json`，否则写为 `.stream-transient-<mode>.json`，`5047-5061,5234`）。
 3. 非面元模式：ENVI 转 TIFF（见 6.1.3）。
 4. 汇总节点完成情况：引擎自写的 `faceteb_run.json` 的 `completed` 优先；没有它、退出码为 0 且不是逐节点握手的运行，把请求节点全部记为“由退出码确认完成”（`completionSource: engine-exit`）（`5256-5263`）。
 5. 写最终 manifest 与 `closed` 事件，释放运行时场景。后处理抛出的任何异常都会补发 `closed`（`failed`）并把仍为 `running` 的 manifest 改为 `failed`，避免界面永久“运行中”（`5279-5300`）。
@@ -2560,7 +2560,7 @@ FacetEB 使用逐节点握手：引擎每算完一个节点在 stdout 输出 `FA
 
 - 校验：宽、高、波段数须为正整数，数据长度不得小于 W×H×bands，否则抛错（`server.mjs:3129-3131`）。文件含数据区不得超过 4 GiB，否则报“TIFF 超过 4 GiB”（`server.mjs:3178`）。
 - 标签：256/257 宽高、258 位深=32、259 压缩=1、262 光度=1、270 描述、273/279 条带、277 每像素样本、278 RowsPerStrip=高、284 平面配置=1（交错）、339 样本格式=3；多波段加 338 ExtraSamples（全 0，避免被当作 alpha）；有太阳角时加 42112（`server.mjs:3135,3189-3199`）。
-- 波段名：写入 ImageDescription，格式 `HiStream image bands: {名1, 名2, …}`，以 **UTF-8** 编码，避免中文“温度 [K]”被 ASCII 截断（`server.mjs:3161-3166`）。读取端用正则 `(band names|image bands|metrics)\s*[:=]\s*{…}` 还原（`server.mjs:4044-4046`）；缺名时 3 波段 RGB 用“红/绿/蓝”，其余为“波段 n”。
+- 波段名：写入 ImageDescription，格式 `stream-engine image bands: {名1, 名2, …}`，以 **UTF-8** 编码，避免中文“温度 [K]”被 ASCII 截断（`server.mjs:3161-3166`）。读取端用正则 `(band names|image bands|metrics)\s*[:=]\s*{…}` 还原（`server.mjs:4044-4046`）；缺名时 3 波段 RGB 用“红/绿/蓝”，其余为“波段 n”。
 - GDAL_METADATA（tag 42112）：仅当 `solarZenith`、`solarAzimuth` 均为有限数才写，内容为 `HISTREAM_SOLAR_ZENITH_DEG` 与 `HISTREAM_SOLAR_AZIMUTH_DEG` 两个 Item，ASCII 编码（`server.mjs:3133,3167-3172`）。
 - 原子性：先写 `<path>.partial`（64 KiB 分块把 BSQ 转交错，非有限值写 NaN），写完再改名发布；失败时删除 `.partial`（`server.mjs:3205-3237`）。随后立即写统计 CSV（`server.mjs:3238`）。
 
@@ -2634,7 +2634,7 @@ FacetEB 使用逐节点握手：引擎每算完一个节点在 stdout 输出 `FA
 
 注意：删除接口路径是 `/api/results/delete-all`，不是 `/delete`。
 
-**允许范围。** `resultDirectoryAllowed(dir)`（`3013-3029`）按顺序判断：①目录与任一输入文件相交，或工程输入目录（`models/positions/spectral/meteorology/terrain/images/textures`）位于目录内 → 拒绝；②正在运行的输出目录 → 拒绝；③等于工程输出根 → 允许；④含有效 `run-manifest.json` → 允许（kind 须为 `histream-run/stream-image-run/stream-scene-run`，且 `outputDir` 解析后等于该目录，或无 `outputDir` 时 `runId` 等于目录名，`2979-2987`）；⑤含 `faceteb.json/facetrt.json/scene_summary.json` → 允许；⑥`runs/` 下含有效运行目录（`runs` 为符号链接则拒绝）→ 允许。`resultFilePathAllowed(file)`（`3036-3047`）：位于输出根内（含符号链接真实路径检查），或其目录、或其父目录含有效 manifest，或其目录含上述三个产物文件之一。注意文件级检查**不排除**正在运行的目录，且不看工程输入。测试覆盖：任意绝对路径读取返回 400（`tools/test-review-fixes-20261126.mjs:59-77`）。删除只作用于 manifest 的 `products` 列表内、位于本运行目录、且不与任何输入快照重合的文件；找不到任何输入快照时整次运行都不删，快照损坏则抛错（`3406-3462`）。
+**允许范围。** `resultDirectoryAllowed(dir)`（`3013-3029`）按顺序判断：①目录与任一输入文件相交，或工程输入目录（`models/positions/spectral/meteorology/terrain/images/textures`）位于目录内 → 拒绝；②正在运行的输出目录 → 拒绝；③等于工程输出根 → 允许；④含有效 `run-manifest.json` → 允许（kind 须为 `stream-3d-run/stream-image-run/stream-scene-run`，且 `outputDir` 解析后等于该目录，或无 `outputDir` 时 `runId` 等于目录名，`2979-2987`）；⑤含 `faceteb.json/facetrt.json/scene_summary.json` → 允许；⑥`runs/` 下含有效运行目录（`runs` 为符号链接则拒绝）→ 允许。`resultFilePathAllowed(file)`（`3036-3047`）：位于输出根内（含符号链接真实路径检查），或其目录、或其父目录含有效 manifest，或其目录含上述三个产物文件之一。注意文件级检查**不排除**正在运行的目录，且不看工程输入。测试覆盖：任意绝对路径读取返回 400（`tools/test-review-fixes-20261126.mjs:59-77`）。删除只作用于 manifest 的 `products` 列表内、位于本运行目录、且不与任何输入快照重合的文件；找不到任何输入快照时整次运行都不删，快照损坏则抛错（`3406-3462`）。
 
 **变化分析**（`compareTiffResults`，`4204-4304`）：B−A；尺寸须一致，两幅均带地理参考时 CRS、原点、像元大小须一致（容差 1e-8）；波段号不得超过两者共同波段数；任一方非有限的像元不参与，无共同有效像元则报错。统计量：均值差、MAE、RMSE、最值、2%/98% 分位、相关系数（方差为 0 时为 null）、散点（点数夹在 100–10000，缺省 4000）、差值预览（蓝负、白零、红正，按分位限幅线性着色）。
 
@@ -2755,11 +2755,11 @@ STREAM 工作台使用独立通道 `/api/stream/events`，事件类型 `status/j
 | `tools/test-facet-binary-reader-20261126.mjs` | JSON 与二进制面元读取/抽样一致（含稀疏抽样）、旁路文件管理、损坏输入报错、`/api/results/read` 缓存因旁路改变而失效 |
 | `tools/test-usd-roundtrip-20261125.mjs` | USD 导出→导入往返保持车辆与对象高度 |
 
-`docs/` 中记录该集合为 21 项（`review_now/streamstudio-fixes-20261126/FIXES_2026-11-26.md` §2）。不在 `npm test` 内、需手动运行的脚本：STREAM 服务端（`test-stream-forcing-server.mjs`、`test-stream-server-{bugs,review,tools}-20261124.mjs`、`test-assimilation-config.mjs`）；调用真实 `stream.exe` 的 pytest（`test-stream-fixes-20261121.py`、`test-stream-{bugs,review}-20261124.py`、`test-assimilation-contract.py`、`test-forcing-metadata.py`、`test-stream-jacobian.py`）；面元/车辆（`test-vehicle-parts.mjs`、`test-vehicle-cabin.py`）；需编译的 C++ 自检（`test-facet-energy-convergence.cpp`、`test-facet-lumped-thermal.cpp`、`test-facet-nested-budget.cpp`、`test-facet-sparse-aerodynamics.cpp`、`test-lidf-gamma.cpp`、`test-voxel-limits.cpp` 需 Vulkan 设备、`test-diffuse-directions.cpp`、`test-facet-collatz.py`）。仓库中未见统一入口或 CI 配置运行这些脚本，是否在发布流程中执行待核实。
+`docs/` 中记录该集合为 21 项（`review_now/streamstudio-fixes-20261126/FIXES_2026-11-26.md` §2）。不在 `npm test` 内、需手动运行的脚本：STREAM 服务端（`test-stream-forcing-server.mjs`、`test-stream-server-{bugs,review,tools}-20261124.mjs`、`test-assimilation-config.mjs`）；调用真实 `stream-engine.exe` 的 pytest（`test-stream-fixes-20261121.py`、`test-stream-{bugs,review}-20261124.py`、`test-assimilation-contract.py`、`test-forcing-metadata.py`、`test-stream-jacobian.py`）；面元/车辆（`test-vehicle-parts.mjs`、`test-vehicle-cabin.py`）；需编译的 C++ 自检（`test-facet-energy-convergence.cpp`、`test-facet-lumped-thermal.cpp`、`test-facet-nested-budget.cpp`、`test-facet-sparse-aerodynamics.cpp`、`test-lidf-gamma.cpp`、`test-voxel-limits.cpp` 需 Vulkan 设备、`test-diffuse-directions.cpp`、`test-facet-collatz.py`）。仓库中未见统一入口或 CI 配置运行这些脚本，是否在发布流程中执行待核实。
 
 #### 6.3.2 回归测试（tools/regression）
 
-流程：`prepare.mjs` 按 `/api/run` 流程冻结输入 → `run.mjs <workDir> <variant> [--engine <binDir>] [算例…]` 复制输入、改写 `outDir`/气象路径、应用 `REGRESSION_SET` 覆盖、启动引擎（`HISTREAM_FACET_STEP_SYNC=0`）、记录 `result.json`；超时（缺省 900 s，`REGRESSION_TIMEOUT`）杀进程，退出码记为 `'timeout'`（`run.mjs:57-85`）→ `compare.py <workDir> A B [--json] [--tolerance x]`。`run.mjs` 自身不判定通过与否（始终正常结束，缺参数以 64 退出）。
+流程：`prepare.mjs` 按 `/api/run` 流程冻结输入 → `run.mjs <workDir> <variant> [--engine <binDir>] [算例…]` 复制输入、改写 `outDir`/气象路径、应用 `REGRESSION_SET` 覆盖、启动引擎（`STREAM_ENGINE_FACET_STEP_SYNC=0`）、记录 `result.json`；超时（缺省 900 s，`REGRESSION_TIMEOUT`）杀进程，退出码记为 `'timeout'`（`run.mjs:57-85`）→ `compare.py <workDir> A B [--json] [--tolerance x]`。`run.mjs` 自身不判定通过与否（始终正常结束，缺参数以 64 退出）。
 
 `compare.py` 判定规则（`compare.py:176-256`）：
 
@@ -2768,17 +2768,17 @@ STREAM 工作台使用独立通道 `/api/stream/events`，事件类型 `status/j
 - 仅打印不判定：FacetEB 收敛标志/迭代数/残差、VoxelEB 迭代数与未达容差状态、图边数、耗时、p99、`gt1` 计数；变化者标 `[CHANGED, not gated]` 并在末尾汇总（最多列 40 条）。
 - 退出码：**未给 `--tolerance` 时恒为 0**（只报告）；给出 `--tolerance` 后，若有缺失算例、任一算例两侧引擎退出码不同、或最大相对变化 > 容差，打印 `FAIL` 并以 1 退出，否则 0。纯性能改动建议 `--tolerance 1e-4`。
 
-使用注意：示例或 `prepare.mjs` 规范化变化后旧基线不可比；RayTracing 默认 Owen 置乱 Sobol 采样、VoxelRT/EB 默认跳过空节点，与旧基线比较需设 `HISTREAM_RT_SAMPLER=legacy`、`HISTREAM_VOXEL_SKIP=off` 才逐位相同（`tools/regression/README.md:36-38`）。
+使用注意：示例或 `prepare.mjs` 规范化变化后旧基线不可比；RayTracing 默认 Owen 置乱 Sobol 采样、VoxelRT/EB 默认跳过空节点，与旧基线比较需设 `STREAM_ENGINE_RT_SAMPLER=legacy`、`STREAM_ENGINE_VOXEL_SKIP=off` 才逐位相同（`tools/regression/README.md:36-38`）。
 
 #### 6.3.3 check-* 与验收脚本
 
 - `tools/check-facet-par-output.py <运行输出目录>`：校验 `process/facetpar_T=*.json` 的 PAR 过程文件：每记录 2 个 float、`surfaceCount = 2×facetCount`、字段 `incidentParPhotons/absorbedParPhotons`、`.bin` 大小 = `surfaceCount×8` 字节、数值有限且非明显负（容差 1e-5）、吸收不超过入射、夜间入射峰值接近 0；失败抛 `AssertionError`。
-- `tools/check-user-release-cases.mjs <case-root> <新记录目录>`：对 4 个发行版 STREAM 示例各选 4×4 区域真实运行 `stream.exe`（超时 60 s），核对输入引用为案例内相对路径、记录 SHA-256、像元数 = 16、失败计数 = 0、EB 全部收敛、至少 2 个非空 TIFF；有失败退出 1。
+- `tools/check-user-release-cases.mjs <case-root> <新记录目录>`：对 4 个发行版 STREAM 示例各选 4×4 区域真实运行 `stream-engine.exe`（超时 60 s），核对输入引用为案例内相对路径、记录 SHA-256、像元数 = 16、失败计数 = 0、EB 全部收敛、至少 2 个非空 TIFF；有失败退出 1。
 - `tools/validate-obj-library.mjs`（`npm run validate:assets`）校验 OBJ 资产库。
 
 #### 6.3.4 构建清单（build-manifest）
 
-`tools/write-build-manifest.mjs [运行时目录]` 由 `build-engine.ps1` 在构建末尾调用，写 `models/bin_x64/<配置>/build-manifest.json`（`build-engine.ps1:90`）。内容：应用版本、`createdAt`、git `commit` 与 `dirty`（git 不可用时 `commit` 为空串、`dirty` 为 null，仅告警）、`sourceTreeSha256`（对源码清单求哈希，覆盖 histream/stream 源码与着色器、`src/renderer`、`server.mjs`、`server/`、若干 `tools/` 脚本与 `package.json`）、引擎与运行时二进制哈希，以及已部署 `.spv` 的 `shaderBinaries`、非本次构建产物 `staleShaderBinaries`、缺失的 `missingShaderBinaries`（`write-build-manifest.mjs:41-114`）。“清单一致”的含义是：源码哈希一致、`stale/missing` 为空——即部署的引擎与着色器出自当前源码。运行时 `createIsolatedRun` 只把清单的文件身份、版本与 `sourceTreeSha256` 记入每次运行的 manifest（`server.mjs:371-377`）；未见运行期自动比对清单与当前源码的代码，核对需人工比较，待核实。Release 构建要求 USD 支持（`HISTREAM_REQUIRE_USD=ON`，`build-engine.ps1:54`）。
+`tools/write-build-manifest.mjs [运行时目录]` 由 `build-engine.ps1` 在构建末尾调用，写 `models/bin_x64/<配置>/build-manifest.json`（`build-engine.ps1:90`）。内容：应用版本、`createdAt`、git `commit` 与 `dirty`（git 不可用时 `commit` 为空串、`dirty` 为 null，仅告警）、`sourceTreeSha256`（对源码清单求哈希，覆盖 histream/stream 源码与着色器、`src/renderer`、`server.mjs`、`server/`、若干 `tools/` 脚本与 `package.json`）、引擎与运行时二进制哈希，以及已部署 `.spv` 的 `shaderBinaries`、非本次构建产物 `staleShaderBinaries`、缺失的 `missingShaderBinaries`（`write-build-manifest.mjs:41-114`）。“清单一致”的含义是：源码哈希一致、`stale/missing` 为空——即部署的引擎与着色器出自当前源码。运行时 `createIsolatedRun` 只把清单的文件身份、版本与 `sourceTreeSha256` 记入每次运行的 manifest（`server.mjs:371-377`）；未见运行期自动比对清单与当前源码的代码，核对需人工比较，待核实。Release 构建要求 USD 支持（`ENGINE_REQUIRE_USD=ON`，`build-engine.ps1:54`）。
 
 #### 6.3.5 运行前/运行后检查清单
 
@@ -2838,7 +2838,7 @@ STREAM 工作台使用独立通道 `/api/stream/events`，事件类型 `status/j
 | 本地 API 无会话令牌 | 已加 `Sec-Fetch-Site` 与结果路径限制，同机原生进程仍可调用 |
 | 其他体元基元（椭球/水体等）仍用截断循环 | 建筑墙体顶层侧面闭合、内部格 VoxelLink 语义未重构 |
 | STREAM GeoTIFF/JSON 写出非原子 | `4e8` 像元上限与整幅缓冲的内存预算未统一 |
-| HiStream 路径编码 | 窄字符 ifstream/GDAL，未做全链路宽字符改造 |
+| stream-engine 路径编码 | 窄字符 ifstream/GDAL，未做全链路宽字符改造 |
 | `project-unified` 的 STREAM 转换仍无生产调用点 | 2026-12-01 已修复：`streamSceneToEngine` 现在带上 `inversion` 与 `assimilation`（此前会丢），有回归测试；接通时仍须核对其余字段 |
 | TIFF 头解析重复 | `server.mjs` 与 `server/stream/rasters.mjs` 未抽公共实现 |
 | 同步 IO 与渲染层缓存按条数 | P2 未处理 |
@@ -2902,7 +2902,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 5. **热红外结果必须确认温度来源**：VoxelRT/RayTracing 没有热属性时使用 300 K 占位（无提示）；STREAM 组分温度必须以 K 给出（150–400 K），误填 ℃ 在栅格输入时只表现为 `thermalFailedPixels` 增多。
 6. **输入路径使用全英文可写路径**：引擎侧经窄字符接口读取，中文或代码页外字符可能打开失败；STREAM 读取 ERA5 NetCDF 时还依赖 8.3 短文件名。
 7. **运行目录不可复用，也不可手工修改**：每次运行的工程、气象会冻结在 `input/` 下；外部资源中，工程内或用户自己的文件复制到 `input/assets/` 并记录哈希，安装包/仓库库路径（`assets/…`，如大气 LUT、纹理库、光谱库、内置示例输入）原地引用、只记文件身份。运行期间改动“被复制的文件”不会影响本轮；改动“库文件”会在出图前被发现并拒绝出图。
-8. **同一时刻只运行一个引擎进程**：HiStream 与 STREAM 各自串行；STREAM 的反演与同化互斥（第 5 章）。
+8. **同一时刻只运行一个引擎进程**：stream-engine 与 STREAM 各自串行；STREAM 的反演与同化互斥（第 5 章）。
 9. **更改计算域或体元尺寸后要核对取整**：计算域格数与背景网格格数的取整方式不同，`scene.x/voxel` 非整数时对结果的影响尚未评估（7.4）。
 10. **结果文件只从允许范围内读取**：工程输出根、带 `run-manifest.json` 的运行目录，或含 `faceteb.json`/`facetrt.json`/`scene_summary.json` 的产物目录；复制到其他位置的结果需带上这些标志文件才能在界面中打开。
 11. **本地 API 不具备防本机其他进程的能力**：无会话令牌，只靠 Host/Origin/Sec-Fetch-Site/Content-Type 校验；不要在多用户共用的机器上暴露端口。
@@ -2917,8 +2917,8 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 | D1 | server.mjs:5302-5322（`/api/run` 的 catch） | 准备阶段被用户取消时先写入 `stopped`（5306），随后在 5321 无条件覆盖为 `failed`，且接口返回 400 | 取消后以界面“已取消”提示为准；manifest 状态为 failed 并不代表引擎出错 |
 | D2 | server.mjs:3013-3029（`resultDirectoryAllowed`） | 2026-11-26 修复在 3019 行加入“目录含 faceteb/facetrt/scene_summary 即允许”，该函数同时用于**删除**，使删除保护范围变宽 | 删除结果前确认目录；修复应只保留在读取判定 `resultFilePathAllowed` |
 | D3 | src/renderer/src/main.js：`loadXml(result, confirm = true)` | 另存为（成功后调用）、打开示例、选择工程等调用点在服务端已切换工程后才弹“放弃未保存修改”确认；取消后界面与服务端工程不一致，随后保存会被“只能保存到当前工程目录”拒绝 | 取消后重新打开工程；修复应把确认前移到调用 API 之前，内部调用传 `confirm=false` |
-| D4 | models/histream/src/facetrt/facetrtcore.cpp:9383 | FacetEB 退出码 3 同时表示“CPU/GPU 能量审计不一致”和资源失败，服务端一律判 failed | 出现 3 时先看 stderr 区分原因 |
-| D5 | models/histream/src/voxelrt（`VoxelrtIO::k_angle`） | `k_angle` 无初始值，UAV 分支循环中不更新，`outputPos` 用它选观测角（第 3 章） | 透视投影只有 1 个观测角时恒为 0，实际无影响；多角度 UAV 输出需复核 |
+| D4 | models/engine/shared/physics/facetrtcore.cpp:9383 | FacetEB 退出码 3 同时表示“CPU/GPU 能量审计不一致”和资源失败，服务端一律判 failed | 出现 3 时先看 stderr 区分原因 |
+| D5 | models/engine/voxelrt（`VoxelrtIO::k_angle`） | `k_angle` 无初始值，UAV 分支循环中不更新，`outputPos` 用它选观测角（第 3 章） | 透视投影只有 1 个观测角时恒为 0，实际无影响；多角度 UAV 输出需复核 |
 | D6 | server/stream/index.mjs:387-405 | `era5-register` 必需变量不连续时引擎退出 3 且写出索引，服务端注册任务只认 0，会删除该索引 | 登记失败后检查日志，补齐时段后重试 |
 | D7 | 引擎侧 | 路径经 `std::string` 传递，代码页外字符路径可能失败（main.cpp:126、fileio_json.cpp:398） | 使用全英文路径 |
 | D8 | 本轮审阅修复遗留 | VoxelEB LBM τ 限幅决定等效粘度；HEX 仅有 25 000 000 格上限；STREAM 输出写入非原子；本地 API 无令牌（第 6 章 6.4.2） | 见各项说明 |
@@ -2931,7 +2931,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 | C2 | 理论手册 §2.1：Nx = ceil(L/d) | 平地背景网格按 ceil，计算域按截断取整（scene.cpp:2939、voxeldesigner.cpp:1150）；背景体元不做域裁剪 | 非整数倍时影响待评估（第 3 章 3.11） |
 | C3 | 通常认为两种 EB 引擎初值一致 | VoxelEB 缺省 `Tsold=300 K`（fileio_json.cpp:882）；FacetEB 缺省取首节点气温 | 以代码为准，运行时显式设置 |
 | C4 | 气象文件格式通用 | FacetEB 首行为被丢弃的表头；VoxelEB 首行为节点数 | 不可混用气象文件 |
-| C5 | 通常认为存在 spin-up 参数 | HiStream 的 FacetEB/VoxelEB 都没有；预热靠前移 `meteo.start`。STREAM 层的 `spinupHours` 与强迫步长无关 | 见第 4、5 章 |
+| C5 | 通常认为存在 spin-up 参数 | stream-engine 的 FacetEB/VoxelEB 都没有；预热靠前移 `meteo.start`。STREAM 层的 `spinupHours` 与强迫步长无关 | 见第 4、5 章 |
 | C6 | STREAM 配置注释：波段“0 起” | 引擎按 1 起解释；`/api/stream/raster` 的 `band` 为 0 起；配置中 `band=0` 或缺省都取第 1 波段 | 第 5 章 5.11 |
 | C7 | 服务端组分温度要求 150–400 K | 引擎读入后把 100–400 K 之外置 NaN；EB 解被限幅到 175–380 K；反演/同化产物另限 200–380 K | 三层范围并存，见第 5 章 |
 | C8 | 土壤水分限幅 | 强迫来源 0–1；用户来源 0.05–0.55 且大于 1 视为百分数 | 第 5 章 5.11 |
@@ -2949,7 +2949,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 | 章 | 待核实内容 |
 | --- | --- |
 | 1 | `HISTREAM_ROOT` 在源码中无读取点，实际作用未知；打包安装版中后台线程能否启动未实测；`STREAM_STUDIO_DATA_ROOT` 回退目录是否被 `userOpenPathAllowed` 放行；服务进程崩溃重启后界面是否自动恢复工程 |
-| 2 | `mode` 与 `project.mode` 是否总一致；`taskkill` 终止后 `close` 的 `code` 取值；spawn 失败是否同时触发 `close`；`.histream-transient-*.json` 在失败路径是否被清理；Voxel/RayTracing 各模式的 ENVI 文件名与 `process/`、`diagnostics/` 清单；`sensor.x/y` 与 `Tsold/Tsoil` 单位约定 |
+| 2 | `mode` 与 `project.mode` 是否总一致；`taskkill` 终止后 `close` 的 `code` 取值；spawn 失败是否同时触发 `close`；`.stream-transient-*.json` 在失败路径是否被清理；Voxel/RayTracing 各模式的 ENVI 文件名与 `process/`、`diagnostics/` 清单；`sensor.x/y` 与 `Tsold/Tsoil` 单位约定 |
 | 3 | 总内存/显存预算缺失时的行为；VoxelRT 除 gap 阶段外着色器缺失时的失败路径；设备排序细节（`facetrt_vulkan.h`） |
 | 4 | VoxelEB `Tsold` 为 null 时的取值；FacetEB 气象文件中水汽压与气压单位（按 hPa 使用）；成像波段 0.001 换算因子与太阳位置海拔固定 100 m 的依据；VoxelEB `updateL` 是否有其他调用方；`SolarStepLimit` 取值 |
 | 5 | GLDAS 预设的变量与参考高度；强迫重采样与站点插值的细节；工作台是否把 `scene.outputRoot` 设为工程目录下的 output；`readTiff` 的 nodata 与 scale 处理；`/api/stream/raster` 后台线程实现 |
@@ -2989,7 +2989,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 | tools/write-build-manifest.mjs、build-engine.ps1、build-all.ps1 | 构建与 build-manifest 生成 | 1 |
 | tools/build-core-manuals-pdf.py | 生成使用手册、理论手册与运行原理说明 PDF | 本文 0.2 |
 
-### A.2 HiStream 引擎（models/histream）
+### A.2 stream-engine 引擎（models/engine）
 
 | 路径 | 职责 | 章节 |
 | --- | --- | --- |

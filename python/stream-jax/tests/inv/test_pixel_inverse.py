@@ -10,11 +10,66 @@ import numpy as np
 import pytest
 from jax.experimental import enable_x64
 
+from streamjax.core.settings import load
+from streamjax.inv.map import bounded_map
 from streamjax.inv.operator import ForwardOperator, Quantity
-from streamjax.inv.stream import COMPONENTS, assimilate, retrieve_components, retrieve_lst, thermal_samples
+from streamjax.inv.stream import COMPONENTS, ENERGY_CONTROLS, assimilate, retrieve_components, retrieve_lst, thermal_samples
+from streamjax.io.stream_assimilation import analysis_products
 
 NATIVE = Path(__file__).resolve().parents[4] / "models/engine/shared/imaging"
 BACKGROUND = (314., 296., 305., 299.)
+
+
+def test_bounded_map_optimizes_free_direction_after_hitting_a_bound():
+    controls = (Quantity("a", "1"), Quantity("b", "1"))
+    operator = ForwardOperator(controls, (Quantity("sum", "1"),),
+                               lambda x: jnp.asarray([x.sum()]), gradient="autodiff")
+    with enable_x64():
+        def solve(total):
+            return bounded_map(operator, jnp.atleast_1d(total), jnp.zeros(2), jnp.eye(2), -jnp.inf,
+                               jnp.asarray([1., jnp.inf]), sigma=1.)
+
+        result = jax.jit(solve)(6.)
+        derivative = jax.jit(jax.jacrev(lambda total: solve(total).analysis))(6.)
+    assert result.valid and result.converged
+    np.testing.assert_allclose(result.analysis, [1., 2.5], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(result.cost, 13.5, rtol=0, atol=1e-10)
+    np.testing.assert_array_equal(result.at_bound, [True, False])
+    np.testing.assert_allclose(derivative, [0., .5], rtol=0, atol=1e-10)
+
+
+def test_primary_covariance_block_matches_full_covariance_with_masks():
+    operator = ForwardOperator((Quantity("a", "1"), Quantity("b", "1")),
+                               tuple(Quantity(f"y[{i}]", "1") for i in range(4)),
+                               lambda x: jnp.asarray([x[0], x[1], x.sum(), x[0] - x[1]]), gradient="autodiff")
+    with enable_x64():
+        primary = jnp.asarray([[2., .5], [.5, 1.]])
+        sigma = jnp.asarray([1., 1., 2., 3.])
+        full = jnp.diag(sigma**2).at[:2, :2].set(primary)
+
+        def solve(covariance, mask):
+            return bounded_map(operator, jnp.asarray([1., 2., 3., 4.]), jnp.zeros(2), jnp.eye(2), -10., 10.,
+                               sigma=sigma, observation_covariance=covariance, observation_mask=mask)
+
+        for mask in (jnp.ones(4, dtype=bool), jnp.asarray([False, True, True, False])):
+            small, reference = solve(primary, mask), solve(full, mask)
+            assert small.valid and reference.valid
+            np.testing.assert_allclose(small.analysis, reference.analysis, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(small.covariance, reference.covariance, atol=1e-12, rtol=0)
+
+
+def test_joint_assimilation_requires_both_measurements_and_active_vcmax():
+    operator = ForwardOperator(ENERGY_CONTROLS, (Quantity("brightness[0]", "K"), Quantity("reflectance[0]", "1")),
+                               lambda x: jnp.asarray([300. + x[0] + .1*x[1], .02*x[2]]), gradient="autodiff")
+    background = jnp.asarray([.25, 50., 2.])
+    observations = jnp.asarray([308., .08])
+    for mask, vcmax in (([False, True], True), ([True, False], True), ([True, True], False)):
+        result = assimilate(operator, observations, background, mask=mask, vcmax_active=vcmax, joint=True)
+        assert not result.fit.valid and result.fit.observations_used == 0
+        np.testing.assert_array_equal(result.fit.analysis, background)
+    accepted = assimilate(operator, observations, background, joint=True)
+    assert accepted.fit.valid and accepted.fit.updated and accepted.fit.observations_used == 2
+    assert np.all(accepted.fit.active_controls)
 
 
 def test_maximum_window_matches_repeated_independent_views():
@@ -86,13 +141,20 @@ def test_inverse_products_and_observation_sensitivity(native, mode, record_prope
             assert fit.valid and fit.converged
             diagnostics = [jnp.sqrt(jnp.mean(fit.residual**2)), fit.dfs, fit.observations_used,
                            fit.iterations, fit.background_cost, fit.cost]
+            if mode == "assim":
+                operator = ForwardOperator(COMPONENTS, COMPONENTS, lambda x: x, gradient="autodiff")
+                background = jnp.asarray(BACKGROUND)
+                _, products, adopted = analysis_products(operator, result, background, background, obs, True,
+                                                          eb=False, settings=load("st"))
+                assert adopted
+                diagnostics = products[3]
         x = jax.jit(state)(obs)
         jac = np.asarray(jax.jit(jax.jacfwd(state))(obs))
         reverse = np.asarray(jax.jit(jax.jacrev(state))(obs))
         x = np.asarray(x)
     np.testing.assert_allclose(x, analysis, atol=5e-5, rtol=0)
     np.testing.assert_allclose(std, uncertainty[:analysis.size], atol=4e-6, rtol=0)
-    np.testing.assert_allclose(diagnostics, qa[(3 if mode == "assim" else 1):], atol=6e-5, rtol=2e-6)
+    np.testing.assert_allclose(diagnostics, qa[(0 if mode == "assim" else 1):], atol=6e-5, rtol=2e-6)
     assert qa[0] == 0
     # The native product is float32. Difference over a 0.25 K interval
     # resolves its analysis slope to about 1.3e-4 K/K near 300 K.

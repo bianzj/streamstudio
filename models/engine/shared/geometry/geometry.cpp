@@ -22,6 +22,7 @@
 // Created by admin on 2024/1/24.
 //
 
+#include "../io/engine_environment.h"
 #include "../io/projectjson.h"
 #include "geometry.h"
 #include <algorithm>
@@ -350,11 +351,11 @@ SensorMatrix Geometry::createConfiguredSensor(glm::vec3 size_XZY, glm::vec3 orig
                                                float vza, float vaa, float ratio) {
     // The Stream3D bridge supplies the exact sensor frame, including orthographic
     // footprint and roll. Existing project cameras retain their normal behaviour.
-    // 分支 1：环境变量 HISTREAM_SENSOR_CAMERA 指向 JSON 时，直接使用其中给出的
+    // 分支 1：环境变量 STREAM_ENGINE_SENSOR_CAMERA 指向 JSON 时，直接使用其中给出的
     //       viewInverse / projInverse（各 16 个列主序数），忽略工程里的传感器角度。
     //       focalDist 用 ∓1 作为标记：orthographic 为真时取 -1，否则 +1（含义待核对）；
     //       direction 取 viewInverse 第 3 列。
-    if (const char* cameraPath = std::getenv("HISTREAM_SENSOR_CAMERA")) {
+    if (const char* cameraPath = stream_engine::environment("STREAM_ENGINE_SENSOR_CAMERA")) {
         // DEFERRED[低] 安全: getenv 返回 ANSI 代码页字符串，窄字符 ifstream 无法打开含代码页外字符的中文路径；错误信息也未带上路径；JSON 中缺 "viewInverse" 等字段时 at() 抛出的 nlohmann 异常信息难以定位；建议：用 _wgetenv + std::filesystem::path 打开，报错时附带路径与字段名。
         std::ifstream input(cameraPath);
         if (!input) throw std::runtime_error("Cannot open explicit sensor camera");
@@ -379,25 +380,25 @@ SensorMatrix Geometry::createConfiguredSensor(glm::vec3 size_XZY, glm::vec3 orig
         return sensor;
     }
     // 分支 2：透视投影，相机位置为配置的传感器位置。
-    //       HISTREAM_HEX_CONE=lod 时把 aperture 置为 -4 作为 HEX LOD 锥体追踪的标记
+    //       STREAM_ENGINE_HEX_CONE=lod 时把 aperture 置为 -4 作为 HEX LOD 锥体追踪的标记
     //       （含义待核对，仅支持 lod）。
     if (m_sensorProjection == Projection::PERSPECTIVE) {
         SensorMatrix sensor = createPerspectiveSensor(m_sensorPosition_XZY, vza, vaa);
-        if (const char* cone = std::getenv("HISTREAM_HEX_CONE")) {
+        if (const char* cone = stream_engine::environment("STREAM_ENGINE_HEX_CONE")) {
             if (std::string(cone) != "lod") {
                 throw std::runtime_error(
-                    "HISTREAM_HEX_CONE currently supports lod");
+                    "STREAM_ENGINE_HEX_CONE currently supports lod");
             }
             sensor.aperture = -4.0f;
         }
         return sensor;
     }
-    // 分支 3：默认的平行（正射）传感器，同样受 HISTREAM_HEX_CONE 标记影响。
+    // 分支 3：默认的平行（正射）传感器，同样受 STREAM_ENGINE_HEX_CONE 标记影响。
     SensorMatrix sensor = createSensor(size_XZY, origin_XZY, vza, vaa, ratio);
-    if (const char* cone = std::getenv("HISTREAM_HEX_CONE")) {
+    if (const char* cone = stream_engine::environment("STREAM_ENGINE_HEX_CONE")) {
         if (std::string(cone) != "lod") {
             throw std::runtime_error(
-                "HISTREAM_HEX_CONE currently supports lod");
+                "STREAM_ENGINE_HEX_CONE currently supports lod");
         }
         sensor.aperture = -4.0f;
     }

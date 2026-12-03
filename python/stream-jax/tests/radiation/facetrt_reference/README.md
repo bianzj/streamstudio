@@ -12,8 +12,8 @@ From the repository root, point the two diagnostic variables at a fresh copy
 of the native case and run the engine.
 
 ```powershell
-$env:HISTREAM_FACET_DUMP_GRAPH = "<case>/graph.bin"
-$env:HISTREAM_FACET_VALIDATE_SPECTRAL = "1"
+$env:STREAM_ENGINE_FACET_DUMP_GRAPH = "<case>/graph.bin"
+$env:STREAM_ENGINE_FACET_VALIDATE_SPECTRAL = "1"
 & ./models/bin_x64/Release/stream-engine.exe "<case>/seproject.json" --backend gpu --threads 2
 ```
 
@@ -32,7 +32,7 @@ audit's element-wise tolerance of `5e-5 + 5e-6 * abs(reference)`.
 | `visibility.csr` | `1e88a62e6b1dfbec8d20baa77bcc6fe95226840646df0a9709f95b8420f36525` |
 
 The additional `geometry512.json` and `visibility512.csr` use the same scene
-and executable with `HISTREAM_FACET_RASTER_SIZE=512`. The geometry comparison
+and executable with `STREAM_ENGINE_FACET_RASTER_SIZE=512`. The geometry comparison
 rebuilds the graph from the archived triangles and recomputes the solar
 projection. The native input, full output, GPU log and graph are in
 `D:/cases/StreamStudio/streamjax-facet-native-20261130-211409867/native512`.

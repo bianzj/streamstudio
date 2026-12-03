@@ -12,23 +12,46 @@
 // Desktop state lives outside the HTTP origin; web deployments keep using the
 // browser's storage. Migrate legacy values only when this origin has them.
 const desktop = window.streamStudioSettings
+const LEGACY_SETTINGS = {
+  streamStudioExampleDirectory: 'histreamExampleDirectory',
+  streamStudioProjectDirectory: 'histreamProjectDirectory',
+  streamStudioExecutable: 'histreamExecutable'
+}
 
 // 模块：appStorage（键值存取）。getItem 返回字符串或 null；setItem 返回是否写入成功。
 export const appStorage = {
   getItem(key) {
-    if (!desktop) return window.localStorage.getItem(key)
+    const legacy = LEGACY_SETTINGS[key]
+    if (!desktop) {
+      const stored = window.localStorage.getItem(key)
+      if (stored !== null || !legacy) return stored
+      const previous = window.localStorage.getItem(legacy)
+      if (previous !== null) this.setItem(key, previous)
+      return previous
+    }
     const stored = desktop.read(key)
     if (stored.known) return stored.value
+    if (legacy) {
+      const previous = desktop.read(legacy)
+      if (previous.known) {
+        if (previous.value === null) desktop.removeItem(key)
+        else desktop.setItem(key, previous.value)
+        return previous.value
+      }
+    }
     // 步骤：桌面设置中没有该键时，尝试从旧版 localStorage 迁移（localStorage 不可用则忽略）
     let previous = null
-    try { previous = window.localStorage.getItem(key) } catch {}
+    try { previous = window.localStorage.getItem(key) ?? (legacy ? window.localStorage.getItem(legacy) : null) } catch {}
     if (previous !== null) desktop.setItem(key, previous)
     return previous
   },
   setItem(key, value) {
     try {
       if (desktop) desktop.setItem(key, value)
-      else window.localStorage.setItem(key, value)
+      else {
+        window.localStorage.setItem(key, value)
+        if (LEGACY_SETTINGS[key]) window.localStorage.removeItem(LEGACY_SETTINGS[key])
+      }
       return true
     } catch (error) {
       console.warn('[storage] 写入失败', key, error)
@@ -37,6 +60,9 @@ export const appStorage = {
   },
   removeItem(key) {
     if (desktop) desktop.removeItem(key)
-    else window.localStorage.removeItem(key)
+    else {
+      window.localStorage.removeItem(key)
+      if (LEGACY_SETTINGS[key]) window.localStorage.removeItem(LEGACY_SETTINGS[key])
+    }
   }
 }

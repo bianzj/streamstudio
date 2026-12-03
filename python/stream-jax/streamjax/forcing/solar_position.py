@@ -111,7 +111,7 @@ def _date_to_j2000(date, second_of_day, utc_offset_hours):
     return jd - _J2000
 
 
-# Native HiStream's Espenak–Meeus polynomials, descending powers of the scaled year.
+# Native stream-engine Espenak–Meeus polynomials, descending powers of the scaled year.
 _DELTA_T = (
     (-500, 1820, 100, (32., 0., -20.)),
     (500, 0, 100, (.0090316521, .022174192, -.1798452, -5.952053, 33.78311, -1014.41, 10583.6)),

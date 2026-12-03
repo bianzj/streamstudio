@@ -723,7 +723,7 @@ def build_runtime_manual(kind: str = "runtime"):
         "runtime": ("runtime-principles.md", "Stream_Studio_Runtime_Principles_CN.pdf",
                     "Stream Studio 运行原理说明", "从工程文件到结果文件：平台、数据流、引擎与质量保障"),
         "modules": ("code-modules.md", "Stream_Studio_Code_Modules_CN.pdf",
-                    "Stream Studio 代码模块说明", "应用层、前端、HiStream 与 STREAM 引擎的文件职责、接口与修改指南"),
+                    "Stream Studio 代码模块说明", "应用层、前端和 stream-engine 的文件职责、接口与修改指南"),
     }
     source, name, title, subtitle = specs[kind]
     output = OUTPUT_DIR / name

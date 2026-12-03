@@ -11,7 +11,7 @@
 | `catalog.json` | 内置示例索引（打包进安装包的示例，服务端按它列出“打开示例”） |
 | `README.md`、`.gitattributes` | 本说明；字节保持规则 |
 
-- **正向与反演同在一个案例里**：STREAM 遥感工程的 `scene.assimilation` 缺省即直接（正向）模拟，`scene.assimilation.mode = "assimilate"` 即同化（反演；旧的 `scene.inversion` 块也属反演）。同一个案例目录可以并列 `project.json`（正向）和 `project-assimilation-*.json`（反演），共用同一份 `inputs/`。HiStream 三维工程目前没有反演字段，三维案例里的反演工作（`python/stream-proxy`）在命令行侧，对应的三维工程放进同一个案例目录。
+- **正向与反演同在一个案例里**：STREAM 遥感工程的 `scene.assimilation` 缺省即直接（正向）模拟，`scene.assimilation.mode = "assimilate"` 即同化（反演；旧的 `scene.inversion` 块也属反演）。同一个案例目录可以并列 `project.json`（正向）和 `project-assimilation-*.json`（反演），共用同一份 `inputs/`。stream-engine 三维工程目前没有反演字段，三维案例里的反演工作（`python/stream-proxy`）在命令行侧，对应的三维工程放进同一个案例目录。
 - 工程里的路径都用相对路径；运行输出写入工程目录下的 `output/`（已被 `.gitignore` 忽略，不入库）。
 - 仓库内测试采用 `project.json`。打开目录时默认读取该文件，显式选择 `project-maize1.json` 等文件时，StreamStudio 按工程内容校验并使用所选文件。
 - 001–004 的变体目录用场景或参数命名，例如 `001-maize/stage-01/project.json`、`003-urban/baseline/project.json`。同一案例下的输入仍引用 `tests/inputs/`。

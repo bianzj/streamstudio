@@ -1,3 +1,4 @@
+#include "../shared/io/engine_environment.h"
 #include "cpu_voxeleb.h"
 
 #include <nlohmann/json.hpp>
@@ -337,7 +338,7 @@ void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<Voxeleb
         !settings.acceleratedRadiationSolver && !project.atmospherexml.enabled,
         "requires traditional radiation without heterogeneous cells, periodic edges, skybox or atmosphere correction");
     require(sensor.projection == Projection::PARALLAL && sensor.viewAngles.size() == 1 && !settings.isUAVtrave &&
-        settings.n_sample == 1 && !std::getenv("HISTREAM_SENSOR_CAMERA") && !std::getenv("HISTREAM_OBSERVER_MANIFEST"),
+        settings.n_sample == 1 && !stream_engine::environment("STREAM_ENGINE_SENSOR_CAMERA") && !stream_engine::environment("STREAM_ENGINE_OBSERVER_MANIFEST"),
         "requires one configured parallel view and one sample without UAV, external camera or observer capture");
     require(sensor.isImage && !sensor.isDisplay && !sensor.isAlbedo && !sensor.isProcess &&
         !sensor.isRadiationProcess && !sensor.isEnergyProcess, "supports GeoTIFF image output only");

@@ -89,7 +89,7 @@ struct EnergySurface {
     int dayOfYear = 0;
     SoilHeatMethod soilHeatMethod = SoilHeatMethod::Surface;
     bool robustTemperature = true;
-    double soilHeatFraction = 0.35;  // 2026-11-28 HiStream / STREAM 统一：0.25 → 0.35（SCOPE 的 G = 0.35 Rn；HiStream 两个引擎一直用 0.35）
+    double soilHeatFraction = 0.35;  // 2026-11-28 stream-engine / STREAM 统一：0.25 → 0.35（SCOPE 的 G = 0.35 Rn；stream-engine 两个引擎一直用 0.35）
     int maxIterations = 50;
     int maxStabilityIterations = 60;
     // FIX(2026-11-24 ice melt): > 0 limits the four component temperatures to this value (273.15 K for snow / ice grounds).

@@ -1,4 +1,4 @@
-"""HiStream single views, principal planes, hemispherical sets and UAV poses."""
+"""stream-engine single views, principal planes, hemispherical sets and UAV poses."""
 from __future__ import annotations
 
 from math import acos, atan2, cos, degrees, hypot, pi, radians, sin, sqrt

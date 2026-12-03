@@ -21,6 +21,7 @@
 // Created by admin on 2024/1/25.
 //
 
+#include "../shared/io/engine_environment.h"
 #include <io.h>
 #include <algorithm>
 #include <array>
@@ -193,8 +194,8 @@ bool Pipeline::createPipeline(std::shared_ptr<RaytracingIO> &raytracingio)
     {
         if (raytracingio->n_wave <= capacity) { raygenValues.maxWave = capacity; break; }
     }
-    // Experiment override: HISTREAM_RT_MAX_WAVE=<n> forces the capacity (never below n_wave).
-    if (const char* forced = std::getenv("HISTREAM_RT_MAX_WAVE"); forced && *forced)
+    // Experiment override: STREAM_ENGINE_RT_MAX_WAVE=<n> forces the capacity (never below n_wave).
+    if (const char* forced = stream_engine::environment("STREAM_ENGINE_RT_MAX_WAVE"); forced && *forced)
         raygenValues.maxWave = std::clamp<int32_t>(static_cast<int32_t>(std::strtol(forced, nullptr, 10)),
                                                    raytracingio->n_wave, 800);
     const std::array<VkSpecializationMapEntry, 3> raygenEntries{ {

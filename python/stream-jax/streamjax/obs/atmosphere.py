@@ -1,4 +1,4 @@
-"""HiStream atmosphere LUT sampling and sensor-level observation corrections."""
+"""stream-engine atmosphere LUT sampling and sensor-level observation corrections."""
 from __future__ import annotations
 
 from itertools import product
@@ -48,7 +48,7 @@ def _grid_key(value):
 
 
 def load_atmosphere_lut(path, *, model=None, aerosol=None, settings=None) -> AtmosphereLUT | None:
-    """Read a HiStream v1 or v2 LUT on the host and select a static model/aerosol pair.
+    """Read a stream-engine v1 or v2 LUT on the host and select a static model/aerosol pair.
 
     The four axes use data from every combination in the file. The modeled
     spectra use only the selected pair, so absent corners keep the original

@@ -4,7 +4,7 @@
 // 主要模块：
 //   1. Cell：精细网格单元的 4 个分量 {ax, ay, az, rho}（来自 HEX_LOD_V1 表）
 //   2. overlapLogRatio：沿指定轴逐条光线积分光学厚度，得到两个体元透过率的对数联合比
-// 数据流：scene.cpp 读取 HISTREAM_HEX_LOD_TABLE → 取每个根体元最精细层的 n³ 单元 →
+// 数据流：scene.cpp 读取 STREAM_ENGINE_HEX_LOD_TABLE → 取每个根体元最精细层的 n³ 单元 →
 //         对六个面的邻居调用本文件 → 结果写入根 VoxelHex 的 children[6..7] 槽
 // 与其他文件的关系：hexneighbors.h 是未使用 LOD 表时（位掩码路径）的对应量
 // 约定：网格线性下标 index = (x · n + y) · n + z；axis 取 0/1/2 对应 x/y/z；

@@ -18,7 +18,7 @@ const same = (a, b) => a === b || (a !== undefined && b !== undefined && Math.ab
 const clean = (object) => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined))
 
 // 三维工程配置（configuration）里的共用字段。
-export function readHistreamShared(config) {
+export function readSceneShared(config) {
   const meteo = (config && config.meteo) || {}
   const sensor = (config && config.sensor) || {}
   return clean({
@@ -28,7 +28,7 @@ export function readHistreamShared(config) {
 }
 
 // 把 patch 写进三维工程配置；返回实际写入的键。
-export function applyHistreamShared(config, patch) {
+export function applySceneShared(config, patch) {
   const applied = []
   if (!config) return applied
   config.meteo = config.meteo || {}
@@ -63,7 +63,7 @@ export function applyStreamShared(form, patch) {
   const setConstant = (holder, field, value) => {
     const current = holder[field]
     if (current && current.mode === 'file') return false
-    holder[field] = { mode: 'value', file: '', band: '', ...(current || {}), mode: 'value', value }
+    holder[field] = { file: '', band: '', ...(current || {}), mode: 'value', value }
     return true
   }
   if (patch.latitude !== undefined && setConstant(form.surface, 'latitude', patch.latitude)) applied.push('latitude')

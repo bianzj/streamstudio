@@ -25,6 +25,7 @@
 // Created by admin on 2024/1/26.
 //
 
+#include "../shared/io/engine_environment.h"
 #include "command.h"
 #include "../shared/histream/vkcheck.h"
 #include "../shared/geometry/voxelflags.h"
@@ -45,7 +46,7 @@
 // 录入一次填充/拷贝命令并 submitAndWait 同步执行；主流程 Command::runEB 见后文。
 namespace {
 
-// HISTREAM_VOXEL_PASS_TIMING=1: wall-clock time (submit to fence) summed per stage over the whole run.
+// STREAM_ENGINE_VOXEL_PASS_TIMING=1: wall-clock time (submit to fence) summed per stage over the whole run.
 // Printed as PASS_TIMING lines when the run's last node ends (see Command::runEB) so that the
 // per-pass effect of shader changes can be compared without a GPU profiler.
 struct PassTiming {
@@ -402,7 +403,7 @@ void writeScatteringStats(const std::shared_ptr<VoxelebIO>& modelio,
     // 步骤 2：写 JSON 头部：格式标识、请求/完成的散射阶数、体元数、射线步数上限、耗时，
     // 以及各统计量的定义说明和单节点太阳可见度诊断。
     output << std::setprecision(10)
-        << "{\n  \"format\": \"histream-shortwave-scattering-v1\",\n"
+        << "{\n  \"format\": \"stream-shortwave-scattering-v1\",\n"
         << "  \"node\": " << modelio->k_node << ",\n"
         << "  \"requestedOrders\": " << modelio->shortwaveScatteringOrders << ",\n"
         << "  \"completedOrders\": " << modelio->shortwaveScatteringOrders << ",\n"
@@ -1047,7 +1048,7 @@ bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
 // 输入：stage（选择 m_pipelines[stage]）、dispatchSize（工作组数）；push constant 取
 //       modelio->setting 的当前值（按值拷贝，所以改 setting 后须重新 submit 才生效）。
 // 说明：inSemaphores/outSemaphore 参数目前未使用（等待/信号语句已被注释掉）。
-//       环境变量 HISTREAM_GPU_DIAGNOSTICS 存在时打印每个阶段号。
+//       环境变量 STREAM_ENGINE_GPU_DIAGNOSTICS 存在时打印每个阶段号。
 void Command::submit(std::shared_ptr<VoxelebIO> &modelio, VoxelEBStage stage, glm::ivec3 dispatchSize,
                      const std::optional<std::vector<VkSemaphore>> &inSemaphores, const std::optional<VkSemaphore> &outSemaphore)
 {
@@ -1057,7 +1058,7 @@ void Command::submit(std::shared_ptr<VoxelebIO> &modelio, VoxelEBStage stage, gl
     auto & pipelineLayout = modelio->m_pipelineLayout;
     // 步骤 1：取出本阶段的管线（m_pipelines 为 std::map，operator[] 对未创建的阶段会得到空句柄）。
     auto & pipeline = modelio->m_pipelines[stage];
-    if (std::getenv("HISTREAM_GPU_DIAGNOSTICS")) std::cout << "GPU_STAGE\t" << static_cast<int>(stage) << std::endl;
+    if (stream_engine::environment("STREAM_ENGINE_GPU_DIAGNOSTICS")) std::cout << "GPU_STAGE\t" << static_cast<int>(stage) << std::endl;
     if (voxelflags::passTimingEnabled()) {
         passTiming().pendingStage = stage == VoxelEBStage::scatteringTrace && setting.scatteringStage >= 1 && setting.scatteringStage <= 4 ? 14 + setting.scatteringStage : static_cast<int>(stage);
         passTiming().start = std::chrono::steady_clock::now();

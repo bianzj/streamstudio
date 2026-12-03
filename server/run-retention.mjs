@@ -16,10 +16,15 @@
 // 导出：retentionLimits、pruneRuns、pruneRunsInBackground、setRunPinned、RUN_KINDS。
 // ==========================================================================
 
-import { lstat, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-export const RUN_KINDS = ['histream-run', 'stream-image-run', 'stream-scene-run']
+export const SCENE_RUN_KIND = 'stream-3d-run'
+const LEGACY_SCENE_RUN_KIND = 'histream-run'
+export const isSceneRunKind = (kind) => kind === SCENE_RUN_KIND || kind === LEGACY_SCENE_RUN_KIND
+export const RUN_KINDS = [SCENE_RUN_KIND, LEGACY_SCENE_RUN_KIND, 'stream-image-run', 'stream-scene-run']
 export const DEFAULT_KEEP_COUNT = 30
 export const DEFAULT_MAX_GB = 50
 // 清单状态不是终态（仍可能在写）的运行不清理；但超过这个时间没有任何更新的“运行中”清单必然是崩溃遗留。
@@ -50,6 +55,25 @@ async function readManifest(directory) {
     const manifest = JSON.parse((await readFile(join(directory, 'run-manifest.json'), 'utf8')).replace(/^\uFEFF/, ''))
     return manifest && typeof manifest === 'object' ? manifest : null
   } catch { return null }
+}
+
+function readRunManifestSync(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) } catch { return null }
+}
+
+export function publishRunManifest(directory, manifest, { preservePin = true } = {}) {
+  const realDirectory = realpathSync(directory)
+  const path = join(realDirectory, 'run-manifest.json')
+  const temporary = join(realDirectory, `.run-manifest-${randomUUID()}.tmp`)
+  if (preservePin) {
+    const existing = readRunManifestSync(path)
+    if (existing?.pinned === true) manifest.pinned = true
+    else if (existing) delete manifest.pinned
+  }
+  try {
+    writeFileSync(temporary, JSON.stringify(manifest, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' })
+    renameSync(temporary, path)
+  } finally { rmSync(temporary, { force: true }) }
 }
 
 // 清单是否表示“可能仍在使用”：非终态且最近有更新。
@@ -109,6 +133,7 @@ async function directoryBytes(directory) {
 // 输入：keepCount（0 = 不按数量）、maxBytes（0 = 不按容量）、protect（运行目录名或 runId 列表）、log（可选）；
 //       remove 只供测试注入（默认 fs.rm）。
 // 输出：{ removed:[{dir,bytes}], freedBytes, kept, skipped:[{dir,reason}] }。
+const removingRuns = new Set()
 export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, protect = [], log = () => {}, now = Date.now(), remove = rm }) {
   const report = { removed: [], freedBytes: 0, kept: 0, skipped: [] }
   try {
@@ -143,14 +168,17 @@ export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, pr
         // 删除前再确认一次：仍在 runs 目录之内、不是链接、清单没有变成“运行中”或被固定。
         const rel = relative(root, run.dir)
         if (!rel || rel.startsWith('..') || isAbsolute(rel) || rel.includes(sep)) throw new Error('目录不在 runs 之内')
-        if ((await lstat(run.dir)).isSymbolicLink()) throw new Error('目录是符号链接')
-        const manifest = await readManifest(run.dir)
-        if (!manifest || !RUN_KINDS.includes(manifest.kind)) throw new Error('清单已消失或类型不符')
-        let manifestMtime = 0
-        try { manifestMtime = (await lstat(join(run.dir, 'run-manifest.json'))).mtimeMs } catch {}
-        if (manifest.pinned === true || inUse(manifest, manifestMtime, now)) throw new Error('清单显示它已被固定或正在使用')
         const bytes = sizes.get(run) ?? await directoryBytes(run.dir)
-        await remove(run.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 })
+        if (!lstatSync(run.dir, { throwIfNoEntry: false })?.isDirectory()) throw new Error('运行目录不存在或是符号链接')
+        const path = join(run.dir, 'run-manifest.json')
+        const info = lstatSync(path, { throwIfNoEntry: false })
+        const manifest = info?.isFile() ? readRunManifestSync(path) : null
+        if (!manifest || !RUN_KINDS.includes(manifest.kind)) throw new Error('清单已消失或类型不符')
+        if (manifest.pinned === true || inUse(manifest, info.mtimeMs, now)) throw new Error('清单显示它已被固定或正在使用')
+        if (removingRuns.has(run.dir)) throw new Error('正在清理该运行目录')
+        removingRuns.add(run.dir)
+        try { await remove(run.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 150 }) }
+        finally { removingRuns.delete(run.dir) }
         report.removed.push({ dir: run.dir, bytes })
         report.freedBytes += bytes
       } catch (error) {
@@ -191,15 +219,15 @@ export function pruneRunsInBackground({ runsDirectory, protect = [], notify = ()
 // 只接受“runs 目录的直接子目录里、带本程序运行清单”的目录；成功返回新的 pinned 值，否则抛出带原因的错误。
 export async function setRunPinned(runDirectory, pinned) {
   const directory = resolve(String(runDirectory || ''))
-  const info = await lstat(directory).catch(() => null)
-  if (!info || info.isSymbolicLink() || !info.isDirectory()) throw new Error('找不到该运行目录')
-  const manifest = await readManifest(directory)
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) throw new Error('找不到该运行目录')
+  const resolvedDirectory = realpathSync(directory)
+  if (removingRuns.has(resolvedDirectory)) throw new Error('正在清理该运行目录')
+  const path = join(resolvedDirectory, 'run-manifest.json')
+  const manifest = lstatSync(path, { throwIfNoEntry: false })?.isFile() ? readRunManifestSync(path) : null
   if (!manifest || !RUN_KINDS.includes(manifest.kind) || !manifest.runId) throw new Error('该目录不是本程序的运行目录（缺少有效的 run-manifest.json）')
   if (pinned) manifest.pinned = true
   else delete manifest.pinned
   manifest.updatedAt = new Date().toISOString()
-  const path = join(directory, 'run-manifest.json')
-  await writeFile(path + '.tmp', JSON.stringify(manifest, null, 2) + '\n', 'utf8')
-  await rename(path + '.tmp', path)
+  publishRunManifest(resolvedDirectory, manifest, { preservePin: false })
   return Boolean(pinned)
 }

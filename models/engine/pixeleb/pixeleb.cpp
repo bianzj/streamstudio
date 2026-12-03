@@ -567,6 +567,7 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                         for (int k = 0; k < 7; ++k) outputs.forcing[k][pixel] = static_cast<float>(values[k]);
                         if (water) {
                             const float skin = static_cast<float>(forcing.temperature(waterSkinMissing ? "t2m" : "skt", overpass));
+                            if (!(skin >= 100 && skin <= 400)) { ++ebNoForcing; continue; }
                             for (auto& band : components) band[pixel] = skin;
                             ++ebWaterPixels;
                             continue;
@@ -661,6 +662,11 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
         if (status == EnergyConvergence::Aborted) {
             addRunWarning("能量平衡第 " + std::to_string(node + 1) + " 个时次未收敛像元 " + std::to_string(failedUnits) + "/" + std::to_string(totalUnits) +
                           " 超过阈值 " + format(config.maxUnconvergedFraction * 100.0, 1) + "%，该时次结果可疑，已标注并继续运行");
+            status = EnergyConvergence::Warning;
+        }
+        if (finalNode && ebPixels == 0 && ebWaterPixels == 0) {
+            addRunWarning("能量平衡在过境时刻没有产生有效温度像元（无有效气象强迫 " + std::to_string(ebNoForcing) +
+                          " 个，求解失败 " + std::to_string(ebFailed) + " 个）");
             status = EnergyConvergence::Warning;
         }
         outputs.convergenceNodes.push_back({nodes[node], failedUnits, totalUnits, status});

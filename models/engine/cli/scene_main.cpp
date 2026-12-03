@@ -1,16 +1,16 @@
 // ==========================================================================
 // 文件：main.cpp
-// 功能：histream 可执行程序入口：解析命令行、分派模式，并按固定顺序驱动 Engine 的生命周期。
+// 功能：三维模式的命令行入口：解析命令行、分派模式，并按固定顺序驱动 Engine 的生命周期。
 // 主要模块/步骤：
 //   1. 退出码约定与 printUsage（匿名命名空间）
 //   2. main 步骤 1：Windows 下关闭崩溃/中止对话框（本程序是无交互的后台 worker）
 //   3. main 步骤 2：模式分派——扩展模式（ExtensionRegistry）、--list-devices、内置模式
 //   4. main 步骤 3：校验模式名与工程路径（--builtin-example 仅 Voxel/Raytracing 模式）
 //   5. main 步骤 4：Engine.input → create → run → destroy，各阶段异常映射为不同退出码
-// 命令行：histream <eVoxelEB|eFacetEB|eFacetRT|eVoxelRT|eRaytracing> <project.json> [output.json]
+// 命令行：stream-engine <eVoxelEB|eFacetEB|eFacetRT|eVoxelRT|eRaytracing> <project.json> [output.json]
 // 数据流：server.mjs 以子进程启动本程序 → 读取 project.json → 引擎计算 → 写 output.json（输出路径可选）。
 // 退出码：0 成功；1 运行失败；2 FacetEB 有未收敛节点（结果保留）；3 资源创建失败；4 初始化失败；
-//         5 设备查询失败；64 用法错误（与 server.mjs 的 HISTREAM_EXIT 一致）。
+//         5 设备查询失败；64 用法错误（与 server.mjs 的 ENGINE_EXIT 一致）。
 // 与其他文件：engine.h（Engine）、base/extension.h（扩展模式注册）、base/appsetting.cpp（--list-devices）。
 // ==========================================================================
 
@@ -72,7 +72,7 @@ void applyBackend(stream_engine::Backend backend, bool facetMode)
 {
     using stream_engine::Backend;
     if (!facetMode && backend == Backend::Cpu) return;
-    const char* name = facetMode ? "HISTREAM_FACET_BACKEND" : "HISTREAM_COMPUTE_BACKEND";
+    const char* name = facetMode ? "STREAM_ENGINE_FACET_BACKEND" : "STREAM_ENGINE_COMPUTE_BACKEND";
     const char* value = "gpu";
     if (backend == Backend::Cpu || backend == Backend::VulkanCpu) value = "cpu";
     if (backend == Backend::Auto && facetMode) value = "auto";
@@ -98,7 +98,7 @@ void printUsage(const histream::ExtensionRegistry& extensions) {
 
 const char* stream_engine::sceneModes()
 {
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
     return R"json("voxelrt","voxeleb","facetrt","faceteb","raytracing")json";
 #else
     return R"json("voxelrt","voxeleb","raytracing")json";
@@ -156,17 +156,17 @@ int stream_engine::runScene(int argc, char **argv) {
         try {
             return extension->run(argc, argv, histream::executablePath(argv[0]));
         } catch (const std::exception& error) {
-            std::cerr << "HiStream " << mode << " failed: " << error.what() << '\n';
+            std::cerr << "stream-engine " << mode << " failed: " << error.what() << '\n';
             return 1;
         }
     }
-    // --list-devices：输出一行 HISTREAM_DEVICES<TAB>JSON，供服务端枚举可用 GPU/CPU 设备。
+    // --list-devices：输出一行 STREAM_ENGINE_DEVICES<TAB>JSON，供服务端枚举可用 GPU/CPU 设备。
     if (mode == "--list-devices") {
         try {
-            std::cout << "HISTREAM_DEVICES\t" << AppSetting::describeDevices() << std::endl;
+            std::cout << "STREAM_ENGINE_DEVICES\t" << AppSetting::describeDevices() << std::endl;
             return 0;
         } catch (const std::exception& error) {
-            std::cerr << "HiStream device query failed: " << error.what() << '\n';
+            std::cerr << "stream-engine device query failed: " << error.what() << '\n';
             return 5;
         }
     }
@@ -194,12 +194,12 @@ int stream_engine::runScene(int argc, char **argv) {
         if (facetMode && options.backend == Backend::VulkanCpu)
             throw std::invalid_argument("--backend vk-cpu is only available for VoxelRT, VoxelEB and RayTracing");
     } catch (const std::invalid_argument& error) {
-        std::cerr << "HiStream: " << error.what() << '\n';
+        std::cerr << "stream-engine: " << error.what() << '\n';
         return kExitUsage;
     }
     const bool nativeCpu = !facetMode && options.backend == Backend::Cpu;
     if (nativeCpu && (inputPath.empty() || inputPath == "--builtin-example" || !outputPath.empty())) {
-        std::cerr << "HiStream: native CPU requires a project.json and configuration.outDir\n";
+        std::cerr << "stream-engine: native CPU requires a project.json and configuration.outDir\n";
         return kExitUsage;
     }
     // An empty project path used to fall through to FileIO's built-in XML
@@ -213,7 +213,7 @@ int stream_engine::runScene(int argc, char **argv) {
         }
         inputPath.clear();
     } else if (inputPath.empty()) {
-        std::cerr << "HiStream: a seproject.json or project.json path is required for " << mode << '\n';
+        std::cerr << "stream-engine: a seproject.json or project.json path is required for " << mode << '\n';
         printUsage(extensions);
         return kExitUsage;
     }
@@ -229,7 +229,7 @@ int stream_engine::runScene(int argc, char **argv) {
         if (options.backend) applyBackend(*options.backend, facetMode);
         engine.input(inputPath, mode, outputPath, options.threads, options.backend);
     } catch (const std::exception& error) {
-        std::cerr << "HiStream initialization failed: " << error.what() << '\n';
+        std::cerr << "stream-engine initialization failed: " << error.what() << '\n';
         return 4;
     }
 
@@ -242,7 +242,7 @@ int stream_engine::runScene(int argc, char **argv) {
         }
     } catch (const std::exception& error) {
         // Partially created GPU resources are left to process teardown.
-        std::cerr << "HiStream resource creation failed: " << error.what() << '\n';
+        std::cerr << "stream-engine resource creation failed: " << error.what() << '\n';
         return 3;
     }
 
@@ -252,13 +252,13 @@ int stream_engine::runScene(int argc, char **argv) {
     try {
         runCode = engine.run();
     } catch (const std::exception& error) {
-        std::cerr << "HiStream run failed: " << error.what() << '\n';
+        std::cerr << "stream-engine run failed: " << error.what() << '\n';
         runCode = 1;
     }
     try {
         engine.destroy();
     } catch (const std::exception& error) {
-        std::cerr << "HiStream cleanup failed: " << error.what() << '\n';
+        std::cerr << "stream-engine cleanup failed: " << error.what() << '\n';
         if (runCode == 0) runCode = 1;
     }
     return runCode;

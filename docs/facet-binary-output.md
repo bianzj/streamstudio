@@ -11,9 +11,9 @@
 | 方式 | 取值 | 说明 |
 |---|---|---|
 | 工程字段 `control.facetOutputFormat` | `json`（缺省）、`binary` | 其他值报错 |
-| 环境变量 `HISTREAM_FACET_OUTPUT_FORMAT` | `json`、`binary` | 覆盖工程字段 |
+| 环境变量 `STREAM_ENGINE_FACET_OUTPUT_FORMAT` | `json`、`binary` | 覆盖工程字段 |
 
-缺省 `json` 时输出与此前逐位相同。**这是引擎自身的缺省**（直接运行 `histream.exe` 且工程没有该字段时仍写 JSON）；Stream Studio 的工程模型（`createDefaultProject` / `normalizeProject`）自 2026-11-26 起把缺省写成 `binary`，GUI 与服务端运行总会把该字段写入运行用工程，所以经 Stream Studio 运行的工程（包括没有该字段的旧工程）默认得到二进制结果；要旧格式，在工程 `configuration.control` 里写 `"facetOutputFormat": "json"`。
+缺省 `json` 时输出与此前逐位相同。**这是引擎自身的缺省**（直接运行 `stream-engine.exe` 且工程没有该字段时仍写 JSON）；Stream Studio 的工程模型（`createDefaultProject` / `normalizeProject`）自 2026-11-26 起把缺省写成 `binary`，GUI 与服务端运行总会把该字段写入运行用工程，所以经 Stream Studio 运行的工程（包括没有该字段的旧工程）默认得到二进制结果；要旧格式，在工程 `configuration.control` 里写 `"facetOutputFormat": "json"`。
 
 ## 文件
 
@@ -95,10 +95,10 @@ r = load(path, mmap=True)            # 二进制数组用 np.memmap，不整体�
 
 ## 读取 helper 与范例
 
-`tools/facet_result.py` 的 `load(path, mmap=False)`：JSON 模式的数组（长度 > 1024 的数字列表）也转成同样形状的 `float32` 数组，两种格式得到的结果可直接互相比较；命令行 `python tools/facet_result.py facetrt.json` 打印摘要。
+`tools/facet_result.py` 的 `load(path, mmap=False)`：JSON 模式中上表所列的数组也转成同样形状的 `float32` 数组，两种格式得到的结果可直接互相比较；命令行 `python tools/facet_result.py facetrt.json` 打印摘要。
 
 ## Stream Studio 中的读取与缺省格式（2026-11-26）
 
 - **服务端读取器**：`server/facet-result.mjs`（`readFacetResult` / `sampleFacetResult` / `isFacetResultFile` / `facetSidecarFiles` 等）自动识别两种格式，返回与旧 JSON 读取器相同的结果形状。几何模式只读 `vertexPositions`；三维显示抽样只读被选面元所在的数据块；单个数组超过 `STREAM_STUDIO_MAX_RESULT_BYTES`（缺省 8 GB）才拒绝（JSON 格式仍按整个文件计）。结果缓存键包含旁路 `.bin` 的 (mtime, size)；删除三维结果、清理临时结果、`process/` 副本都会连同旁路文件处理；结果列表中的 `size` 为 JSON + `.bin`。
-- **其他读取者**：`tools/facet_document.py`（`read_document(path, only=…)`，JSON 格式与 `json.load` 完全相同）供 `tools/plot-faceteb-day.py`、`tools/compare-facet-outer-stomata.py`、`tools/regression/compare.py`、`tools/case005/*` 使用；独立统计工具 `statistic/histream_statistics.py`（及 `scene_example_report.py`）内置同样的读取（`read_result_document`）。
+- **其他读取者**：`tools/facet_document.py`（`read_document(path, only=…)`，JSON 格式与 `json.load` 完全相同）供 `tools/plot-faceteb-day.py`、`tools/compare-facet-outer-stomata.py`、`tools/regression/compare.py`、`tools/case005/*` 使用；独立统计工具 `statistic/scene_statistics.py`（及 `scene_example_report.py`）内置同样的读取（`read_result_document`）。
 - **缺省改为 binary 的兼容风险**：① 用外部程序（自写脚本、MATLAB、旧版统计脚本）直接 `json.load` `facetrt.json` / `faceteb.json` 读大数组会读不到数据（大数组变成 `{file, offset, …}` 描述符）；请改用 `tools/facet_result.py`、`tools/facet_document.py` 或按上文“读取”一节自行读取；② 复制/归档结果时必须带上同目录同主名的 `.bin`（`faceteb_run.json` 的 `products` 与运行清单已列出）；③ 旧版 Stream Studio 打不开二进制结果；④ 已有的旧 JSON 结果仍可正常读取，不受影响。

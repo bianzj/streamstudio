@@ -31,10 +31,10 @@ import { createInterface } from 'node:readline'
 import { convergencePercent } from '../../src/renderer/src/energy-convergence.js'
 import { ENGINE_EXIT } from '../../src/renderer/src/engine-protocol.generated.js'
 import { nativeEngineCandidates, resolveNativeEngine } from '../native-engine.mjs'
-import { SEPROJECT_FILE, SEPROJECT_FORMAT, stringifyEngineProject } from '../engine-project.mjs'
+import { SEPROJECT_FILE, isEngineProject, stringifyEngineProject } from '../engine-project.mjs'
 import { createProjectStore, mapStreamScenePaths } from './config.mjs'
 import { pixelHistoryConfig, projectHistoryScope, runDirectories, stableValue } from '../run-history.mjs'
-import { pruneRunsInBackground } from '../run-retention.mjs'
+import { pruneRunsInBackground, publishRunManifest } from '../run-retention.mjs'
 import { FORCING_METADATA_FILE, FORCING_PRESETS, createForcingRules, isPlainObject, isPresetName } from './forcing.mjs'
 import { createRasterTools } from './rasters.mjs'
 
@@ -145,15 +145,15 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // 作用：提交/启动前确认引擎可执行文件与 stream-defined 参数目录存在，否则给出可操作的提示。
   function assertEngine() {
     const executable = engine()
-    if (!existsSync(executable)) throw new Error(`找不到 STREAM 引擎：${windowsPath(executable)}，请先运行 npm run build:engine`)
-    if (!existsSync(join(dataDir(), 'classes.json'))) throw new Error('STREAM 引擎缺少 stream-defined 参数目录')
+    if (!existsSync(executable)) throw new Error(`找不到 stream-engine：${windowsPath(executable)}，请先运行 npm run build:engine`)
+    if (!existsSync(join(dataDir(), 'classes.json'))) throw new Error('stream-engine 缺少 stream-defined 参数目录')
     return executable
   }
 
   // 作用：合并 patch 并重写输出目录下的 run-manifest.json（带 updatedAt）。
   function writeManifest(job, patch) {
     Object.assign(job.manifest, patch, { updatedAt: new Date().toISOString() })
-    writeFileSync(join(job.outputDir, 'run-manifest.json'), JSON.stringify(job.manifest, null, 2) + '\n', 'utf8')
+    publishRunManifest(job.outputDir, job.manifest)
   }
 
   // 2026-11-24 (审核 S6): a run that did not complete (engine killed / crashed / failed) can leave a half-written
@@ -399,7 +399,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     try { result = JSON.parse(readFileSync(join(outputDir, 'scene_summary.json'), 'utf8')) } catch {}
     try {
       const project = JSON.parse(readFileSync(join(outputDir, SEPROJECT_FILE), 'utf8').replace(/^\uFEFF/, ''))
-      if (project.format === SEPROJECT_FORMAT) config = project.modes?.[`pixel${manifest.mode || 'rt'}`] ?? null
+      if (isEngineProject(project)) config = project.modes?.[`pixel${manifest.mode || 'rt'}`] ?? null
     } catch {}
     for (const file of ['run-config.json', 'scene-config.json']) {
       if (config) break
@@ -565,8 +565,8 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const executable = assertEngine()
     return new Promise((resolveRun, reject) => {
       execFile(executable, args, { cwd: dirname(executable), windowsHide: true, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
-        if (error && error.killed) return reject(new Error(`STREAM 引擎调用超时（${Math.round(timeoutMs / 1000)} s）：${args[0]}`))
-        if (error && typeof error.code !== 'number') return reject(new Error(`无法运行 STREAM 引擎：${error.message}`))
+        if (error && error.killed) return reject(new Error(`stream-engine 调用超时（${Math.round(timeoutMs / 1000)} s）：${args[0]}`))
+        if (error && typeof error.code !== 'number') return reject(new Error(`无法运行 stream-engine：${error.message}`))
         resolveRun({ code: error ? error.code : 0, stdout: String(stdout || ''), stderr: String(stderr || '') })
       })
     })
@@ -679,9 +679,11 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // 而不是再起一个 PowerShell；90 s 未操作则超时取消（execFile 的 timeout 会结束进程）。
   let pendingPick = null
   function pick(kind) {
-    if (pendingPick) return pendingPick
-    pendingPick = runPick(kind).finally(() => { pendingPick = null })
-    return pendingPick
+    if (pendingPick?.kind === kind) return pendingPick.promise
+    if (pendingPick) throw new Error('另一个文件或目录选择框已打开，请完成后重试')
+    const promise = runPick(kind).finally(() => { pendingPick = null })
+    pendingPick = { kind, promise }
+    return promise
   }
 
   function runPick(kind) {

@@ -107,7 +107,7 @@ LeafState ballBerryLeaf(LeafParameters P, float Tc, float Q, float surfaceCO2, f
     float Kf = 0.05;
     float Kd = max(0.8738, 0.0301*(Tc-273.15)+0.0773);
     float Kp = 4.0;
-    // 2026-11-28 HiStream / STREAM 统一：空气密度用节点湿空气密度 RHOA（原为常数 1.2047），
+    // 2026-11-28 stream-engine / STREAM 统一：空气密度用节点湿空气密度 RHOA（原为常数 1.2047），
     // 摩尔导度 ↔ 速度导度的换算统一为空气摩尔浓度 ρ_air/M_air。
     float rhoa = RHOA;
     float Mair = MAIR;

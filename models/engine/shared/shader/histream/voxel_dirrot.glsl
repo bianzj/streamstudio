@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：voxel_dirrot.glsl
 // 功能：漫射 64 方向格点（global.glsl 的 DIFFUSE_DIRECTIONS）的按体元哈希三维随机旋转，
-//       用于 VoxelRT 漫射与 VoxelEB 热红外漫射（HISTREAM_VOXEL_DIRROT=rot，
+//       用于 VoxelRT 漫射与 VoxelEB 热红外漫射（STREAM_ENGINE_VOXEL_DIRROT=rot，
 //       即 setting.voxelFlags 的 VOXEL_FLAG_DIRROT 位）。
 // 约定：
 //   * 旋转由 (体元编号, salt) 的整数哈希唯一确定（无迭代/时间依赖），同一体元每次运行相同；

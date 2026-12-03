@@ -1,4 +1,4 @@
-"""JAX radiative-transfer entry points for HiStream triangle and voxel scenes."""
+"""JAX radiative-transfer entry points for stream-engine triangle and voxel scenes."""
 from __future__ import annotations
 
 from streamjax.geometry.camera import RayBundle, direction_from_angles, nadir_rays, orthographic_rays, perspective_rays

@@ -124,7 +124,7 @@ float finiteNonnegative(float value)
 // 模块：物理常数与经验系数。单位见各行行尾原注释；RHOA 单位 kg m-3，CP 为 J kg-1 K-1，
 //       SIGMASB 为 W m-2 K-4，C2K 把 °C 换算成 K，R 为摩尔气体常数 J mol-1 K-1。
 //       KV、CD1、CR、PSICOR、CSSOIL、STRESS 为经验/拟合参数（含义待核对）。
-// 2026-11-28 HiStream / STREAM 统一（与 src/base/physical_constants.h、models/stream/physics/constants.h 一致）：
+// 2026-11-28 stream-engine / STREAM 统一（与 src/base/physical_constants.h、models/stream/physics/constants.h 一致）：
 //   GEARTH 9.81 → 9.80665（标准重力），AHC 119.7117122 → CODATA 2018 的 N_A·h·c，SIGMASB 5.67e-8 → 5.670374419e-8，
 //   TMIN_THRESHOLD / TMAX_THRESHOLD 220 / 373 K → 175 / 380 K。
 #define NBAND 2002  // 2001 vnir+1 TIR 

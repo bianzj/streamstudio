@@ -20,6 +20,7 @@
 // Created by admin on 2024/1/28.
 //
 
+#include "../shared/io/engine_environment.h"
 #include "buffer.h"
 #include "../shared/histream/outputsize.h"
 #include "../shared/geometry/voxellimits.h"
@@ -237,6 +238,8 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         || fluidCellCount > std::numeric_limits<uint32_t>::max() / 19U) {
         throw std::runtime_error("D3Q19 fluid grid is too large for 32-bit population indexing");
     }
+    if (voxellstio->fluid.enabled)
+        voxellimits::requireDispatch(voxellstio->m_physicalDevice, "VoxelEB fluid", fluidCellCount, GROUP_SIZEX);
     voxellstio->fluidCellCount = fluidCellCount;
     // 记录空气采样高度的范围；启用流体时扩展到覆盖整个流体网格的垂直范围，
     // 供下面的气象节点检查（validateAirState）使用。
@@ -543,9 +546,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     ///  Scene properties
     ///--------------------------------------------------------------------
     // obj models buffer
-    // Proxy-geometry vertex format (control.voxelProxyGeometry / HISTREAM_VOXEL_PROXY, src/base/proxymesh.h).
+    // Proxy-geometry vertex format (control.voxelProxyGeometry / STREAM_ENGINE_VOXEL_PROXY, src/base/proxymesh.h).
     const int proxyMode = voxelflags::proxyMode(voxellstio->voxelFlags);
-    if (std::getenv("HISTREAM_VOXEL_PROXY_STATS"))
+    if (stream_engine::environment("STREAM_ENGINE_VOXEL_PROXY_STATS"))
         std::cout << "PROXY_GEOMETRY\tmodel=VoxelEB\tmode=" << proxymesh::modeName(proxyMode) << std::endl;
     for (int kmodel = 0; kmodel < meshio->primMeshes.size(); kmodel++)
     {

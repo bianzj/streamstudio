@@ -32,6 +32,7 @@
 import { streamApi } from './api.js'
 import { appStorage } from '../storage.js'
 import { createForcingPanel } from './forcing-panel.js'
+import { rasterGridOffset } from './raster-grid.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from '../energy-convergence.js'
 import { applyStreamShared, readStreamShared } from '../shared-sync.js'
 
@@ -1833,8 +1834,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
 
   // 作用：打开服务端读出的工程：规范化场景、重置查看器与探测结果、刷新数据包列表。
   // 说明：migrated 为真表示读到的是旧版单景工程，已换算为 UTC 过境时刻，标为未保存，保存时另写新格式文件。
-  async function openProject({ path, name, description, scene, migrated }) {
-    if (rendered && !confirmDiscard()) return
+  async function openProject({ path, name, description, scene, migrated }, { confirm = true } = {}) {
+    if (confirm && rendered && !confirmDiscard()) return false
     invalidateProject()
     form = normalizeScene(scene)
     // 工程名是持久名称；旧工程的 scene.name 可能只是历史运行标签，以工程名为准。
@@ -1852,6 +1853,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     void refreshPacks()
     if (migrated) addLog('该工程是旧版单景工程（当地时刻 + 时区），已换算为 UTC 过境时刻；保存时写为新的 stream-project.json，原文件不变。')
     if (description) addLog(description)
+    return true
   }
 
   // 作用：弹出工程选择窗口并打开所选工程。
@@ -2496,9 +2498,10 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     if (file === 'solar_geometry.tif') return summary.solarGeometry || []
     if (file === 'components.tif') return summary.components || []
     if (file === 'eb_fluxes.tif') return summary.fluxes || []
+    if (file === 'lai.tif' || file === 'cab.tif') return summary.inversion?.statistics || []
     if (/^(lst|lsct)(_uncertainty|_qa|_fractions)?\.tif$/.test(file)) {
       const stats = summary.inversion?.statistics || []
-      if (file === 'cab.tif' || file === 'lai.tif' || (file === 'lst.tif' && summary.inversion.method === 'split-window')) return stats
+      if (file === 'lst.tif' && summary.inversion?.method === 'split-window') return stats
       if (file === 'lst.tif') return stats.filter((item) => /^LST \(K\)$/.test(item.name))
       if (file === 'lst_uncertainty.tif') return stats.filter((item) => /^LST uncertainty/.test(item.name))
       if (file === 'lsct.tif') return stats.filter((item) => /temperature \(K\)$/.test(item.name))
@@ -2544,7 +2547,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     const product = classStats?.products?.[fileName(view.product)]
     if (!classStats || !product || !view.layers.length) {
       table.innerHTML = ''
-      if (classStats && view.product) note.textContent = '当前结果不提供分地类统计。'
+      if (classStats && view.product) note.textContent = classStats.unmatched?.includes(fileName(view.product))
+        ? '结果与地类栅格无法对齐或没有重叠区域。' : '当前结果不提供分地类统计。'
       return
     }
     const bands = view.layers.map((layer) => layer.band)
@@ -2601,7 +2605,15 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       if (!geographicLayer) parts.push(`<span title="${escapeHtml(crsLabel(layer.crs))}"><em>X / Y</em>${x.toLocaleString('en-US', { maximumFractionDigits: 1 })}, ${y.toLocaleString('en-US', { maximumFractionDigits: 1 })} m</span>`)
       if (geo) parts.push(`<span><em>经纬度</em>${Math.abs(geo[0]).toFixed(5)}°${geo[0] < 0 ? 'S' : 'N'}, ${Math.abs(geo[1]).toFixed(5)}°${geo[1] < 0 ? 'W' : 'E'}</span>`)
     }
-    const type = view.typeLayer && view.typeLayer.width === layer.width && view.typeLayer.height === layer.height ? view.typeLayer.data[index] : null
+    let type = null
+    const typeLayer = view.typeLayer
+    const offset = rasterGridOffset(typeLayer?.registration, layer.registration)
+    if (offset) {
+      const typeColumn = (sourceColumn + offset.column) / typeLayer.step
+      const typeRow = (sourceRow + offset.row) / typeLayer.step
+      if (Number.isInteger(typeColumn) && Number.isInteger(typeRow) && typeColumn >= 0 && typeRow >= 0 &&
+          typeColumn < typeLayer.width && typeRow < typeLayer.height) type = typeLayer.data[typeRow * typeLayer.width + typeColumn]
+    }
     if (Number.isFinite(type)) parts.push(`<span><em>地类</em>${type} ${escapeHtml(IGBP[type] || '')}</span>`)
     const info = productInfo()
     const values = view.layers.map((item) => `${escapeHtml(shortBand(item.bandNames?.[item.band]))} <strong>${formatValue(item.data[index], info.digits)}</strong>`)
@@ -2999,5 +3011,5 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     return applied
   }
 
-  return { open, openProject, close, command, operation, setCenter, centerKind: () => centerKind, readShared, applyShared, status: workspaceStatus, historyContext, openHistoryRun, isOpen: () => rendered && !root.hidden }
+  return { open, openProject, confirmDiscard, close, command, operation, setCenter, centerKind: () => centerKind, readShared, applyShared, status: workspaceStatus, historyContext, openHistoryRun, isOpen: () => rendered && !root.hidden }
 }

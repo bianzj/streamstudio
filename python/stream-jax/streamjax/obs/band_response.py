@@ -1,4 +1,4 @@
-"""Instrument wavelength handling and HiStream incident spectral coefficients."""
+"""Instrument wavelength handling and stream-engine incident spectral coefficients."""
 from __future__ import annotations
 
 import math
@@ -10,7 +10,7 @@ from streamjax.core.settings import default_settings, resolve
 
 
 class IncidentShortwaveCoefficients(NamedTuple):
-    """Scaled HiStream incidence coefficients with wavelength on the final axis."""
+    """Scaled stream-engine incidence coefficients with wavelength on the final axis."""
     direct: jnp.ndarray
     diffuse: jnp.ndarray
 
@@ -20,7 +20,7 @@ def band_response(center_nm, fwhm_nm=None, irradiance=None, *, kind="optical", v
 
     STREAM optical irradiance is the direct plus diffuse reference spectrum on
     the native grid. Broad optical bands with zero support return NaN weights.
-    HiStream samples optical and thermal bands at their supplied center [nm].
+    stream-engine samples optical and thermal bands at their supplied center [nm].
     """
     if variant == "hs" and settings is None:
         settings = default_settings("fe")
@@ -62,7 +62,7 @@ def _band_response_st(center_nm, fwhm_nm, irradiance, s):
 
 
 def normalized_shortwave_coefficient(sample, integrated_shape, fraction, *, settings=None):
-    """Convert one HiStream spectral sample to the scaled incident coefficient.
+    """Convert one stream-engine spectral sample to the scaled incident coefficient.
 
     The integral spans the input spectral shape [nm]. A zero energy share
     returns zero, including when its integral is also zero. Invalid inputs
@@ -87,7 +87,7 @@ def _normalized_shortwave_coefficient(sample, integral, fraction, s):
 
 
 def incident_shortwave_coefficients(direct, diffuse, direct_fraction, *, wavelength_nm=None, settings=None):
-    """Return HiStream direct/diffuse GPU coefficients on the last spectral axis.
+    """Return stream-engine direct/diffuse GPU coefficients on the last spectral axis.
 
     Integrate each source with the trapezoid rule and half-weight its two end
     samples. The absent wavelength axis means the engine's 400–2400 nm grid.
@@ -100,7 +100,7 @@ def incident_shortwave_coefficients(direct, diffuse, direct_fraction, *, wavelen
     direct, diffuse = map(jnp.asarray, (direct, diffuse))
     if (wavelength_nm.ndim != 1 or wavelength_nm.size < 2 or not direct.ndim or not diffuse.ndim
             or direct.shape[-1] != wavelength_nm.size or diffuse.shape[-1] != wavelength_nm.size):
-        raise ValueError("HiStream incident spectra require a shared wavelength axis with at least two points")
+        raise ValueError("stream-engine incident spectra require a shared wavelength axis with at least two points")
     direct, diffuse = jnp.broadcast_arrays(direct, diffuse)
     index = jnp.arange(wavelength_nm.size)
     endpoint_weight = jnp.where((index == 0) | (index == wavelength_nm.size - 1), 0.5, 1.0)

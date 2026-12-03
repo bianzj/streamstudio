@@ -1,4 +1,4 @@
-"""Host-side HiStream meteorology and incident spectral data."""
+"""Host-side stream-engine meteorology and incident spectral data."""
 from __future__ import annotations
 
 from calendar import isleap
@@ -174,7 +174,7 @@ def load_histream_weather(config, project_path, assets_root=None, *, weather_pat
     if not explicit and name in (None, "", "defined/meteo.txt", "HiStream 内置气象数据"):
         source = _bundled_path(path, assets_root, "meteo.txt")
         if source is None:
-            raise FileNotFoundError("HiStream bundled meteo.txt is unavailable; give weather_path or assets_root")
+            raise FileNotFoundError("stream-engine bundled meteo.txt is unavailable; give weather_path or assets_root")
     else:
         source = asset_path(name, path.parent, assets_root)
     rows = _weather_rows(source)
@@ -228,11 +228,11 @@ def load_histream_weather(config, project_path, assets_root=None, *, weather_pat
 
 
 def load_histream_solar_spectra(project_path, assets_root=None, *, required=False):
-    """Read HiStream's 400–2400 nm shortwave spectral shapes when available."""
+    """Read stream-engine 400–2400 nm shortwave spectral shapes when available."""
     paths = tuple(_bundled_path(project_path, assets_root, name) for name in ("Esun_.dat", "Esky_.dat"))
     if any(path is None for path in paths):
         if required:
-            raise FileNotFoundError("HiStream incident spectra Esun_.dat and Esky_.dat are unavailable")
+            raise FileNotFoundError("stream-engine incident spectra Esun_.dat and Esky_.dat are unavailable")
         return None
     wavelength = np.arange(400.0, 2401.0)
     spectra = []

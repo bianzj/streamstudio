@@ -6,16 +6,16 @@
 
 | 设置 | 取值 | 默认 | 说明 |
 |---|---|---|---|
-| 环境变量 `HISTREAM_RT_SAMPLER` | `legacy` / `sobol` | `sobol`（2026-11-26 起） | 其他值直接报错。优先于工程文件 |
-| 环境变量 `HISTREAM_RT_SEED` | 整数 | 0 | 写入推送常量 `RayRTSetting::frame`，改变逐像元随机序列。0 = 历史序列 |
-| 工程 `control.adaptiveSampling` / 环境变量 `HISTREAM_RT_ADAPTIVE` | `true`/`false`；`1`/`0` | 关 | 方差自适应采样（实验性，见 §11：实测没有收益，保持关闭）。需要 sobol；`HISTREAM_RT_ADAPTIVE_SCOUT`（侦察样本占预算的比例，默认 0.25）、`HISTREAM_RT_ADAPTIVE_TILE`（σ 平均的 tile 边长，默认 1）仅供实验 |
-| 环境变量 `HISTREAM_RT_MAX_WAVE` | 整数 | 自动 | 强制逐线程数组容量（实验用，见 §10；不会小于波段数） |
+| 环境变量 `STREAM_ENGINE_RT_SAMPLER` | `legacy` / `sobol` | `sobol`（2026-11-26 起） | 其他值直接报错。优先于工程文件 |
+| 环境变量 `STREAM_ENGINE_RT_SEED` | 整数 | 0 | 写入推送常量 `RayRTSetting::frame`，改变逐像元随机序列。0 = 历史序列 |
+| 工程 `control.adaptiveSampling` / 环境变量 `STREAM_ENGINE_RT_ADAPTIVE` | `true`/`false`；`1`/`0` | 关 | 方差自适应采样（实验性，见 §11：实测没有收益，保持关闭）。需要 sobol；`STREAM_ENGINE_RT_ADAPTIVE_SCOUT`（侦察样本占预算的比例，默认 0.25）、`STREAM_ENGINE_RT_ADAPTIVE_TILE`（σ 平均的 tile 边长，默认 1）仅供实验 |
+| 环境变量 `STREAM_ENGINE_RT_MAX_WAVE` | 整数 | 自动 | 强制逐线程数组容量（实验用，见 §10；不会小于波段数） |
 | 工程 `control.sampler` | `"legacy"` / `"sobol"` | `"sobol"` | 未知字符串回退到默认值。界面没有对应控件（见 §7），需手工写入 JSON；`normalizeProject` 与统一工程互转都保留该字段 |
 | 工程 `control.seed` | 整数 | 0 | 同上 |
 
 - **默认 `sobol`（2026-11-26 起）**。`legacy`（环境变量或 `control.sampler`）与旧引擎**逐位相同**（见 §4），在默认值为任何一种时都能复现旧结果。默认值只在一处定义：`src/base/structs.h` 的 `kRaytracingDefaultSampler`（0 = legacy，1 = sobol）；工程字段缺省与 `RaytracingIO` 都用它。Sobol 改变每个像元的随机序列（不再有“第 0 个样本固定在像元中心”），与旧结果只在统计意义上一致（§9 给出默认路径与旧采样高采样参考的偏差）。
 - 采样器通过着色器特化常量 8 选择（`pipeline.cpp`），选 `legacy` 时驱动在建管线时折叠掉全部 Sobol 分支，生成的代码与旧版一致，这是 legacy 能逐位一致的原因（直接用运行时分支会使约 0.01% 像元因舍入级差异而路径分叉）。
-- 使用 `HISTREAM_RT_SEED` 时，引擎日志会打印 `raytracing: sampler …, seed …`。
+- 使用 `STREAM_ENGINE_RT_SEED` 时，引擎日志会打印 `raytracing: sampler …, seed …`。
 
 ## 2. 采样器做了什么
 
@@ -43,7 +43,7 @@
 
 ## 4. 验证与数据
 
-引擎：本次修改后的 `histream.exe`；基线：修改前引擎。场景：`rt_crop`（`tests/001-maize/crop_gpp_npp`，20 m 玉米，256² 像元，波段 475/560/668/717/842/10500 nm，太阳天顶角 30°，`raytracingDepth` 16）与 `rt_urban`（城市街区，周期 20，256²，660/860/10500 nm）。
+引擎：本次修改后的 `stream-engine.exe`；基线：修改前引擎。场景：`rt_crop`（`tests/001-maize/crop_gpp_npp`，20 m 玉米，256² 像元，波段 475/560/668/717/842/10500 nm，太阳天顶角 30°，`raytracingDepth` 16）与 `rt_urban`（城市街区，周期 20，256²，660/860/10500 nm）。
 
 **legacy 逐位一致**（MD5 与基线引擎相同）：`rt_crop` 256² 16 采样（含热红外与仅可见光两种波段）、`rt_crop` 1024² 64 采样、`rt_urban` 256² 16 采样、`rt_urban` 仅可见光 1024² 128 采样。
 
@@ -82,8 +82,8 @@
 # 1. 准备冻结输入（一次）
 node tools/regression/prepare.mjs D:\rt-var rt_crop rt_urban
 # 2. 同一引擎不同种子：
-$env:HISTREAM_RT_SAMPLER = 'sobol'      # 或 legacy
-$env:HISTREAM_RT_SEED = '7'
+$env:STREAM_ENGINE_RT_SAMPLER = 'sobol'      # 或 legacy
+$env:STREAM_ENGINE_RT_SEED = '7'
 node tools/regression/run.mjs D:\rt-var new rt_crop
 ```
 
@@ -97,7 +97,7 @@ node tools/regression/run.mjs D:\rt-var new rt_crop
 - `src/renderer/src/main.js:2914` 附近 RayTracing 的“最大散射次数”控件旁加“采样器”下拉与“随机种子”输入，并仿照 3148 行 `bindValue('raytracingDepth', …)` 绑定到 `c.control.sampler` / `c.control.seed`；
 - 运行质量档位（`project-schema.js:84-94`）若要让某档默认 Sobol，把 `sampler` 加进 `QUALITY_PRESETS` 受管参数。
 
-**已做（2026-11-26）：** 工程 JSON 默认值写入 `project-schema.js`：`createDefaultProject` 的 `control` 含 `sampler: 'sobol'`、`seed: 0`；`normalizeProject` 对旧工程缺字段补成 `sobol / 0`，`sampler` 只接受 `'legacy'`/`'sobol'`（其他值回到 `sobol`），`seed` 取整并限幅到 0–2147483647。已用 node 往返核对：新工程、缺字段旧工程 → `sobol/0`；`legacy` + 7.4 → `legacy/7`；非法值 → `sobol/0`。需要旧工程与旧基线逐位一致时，在 JSON 里写 `"sampler": "legacy"`，或设环境变量 `HISTREAM_RT_SAMPLER=legacy`（环境变量优先）。
+**已做（2026-11-26）：** 工程 JSON 默认值写入 `project-schema.js`：`createDefaultProject` 的 `control` 含 `sampler: 'sobol'`、`seed: 0`；`normalizeProject` 对旧工程缺字段补成 `sobol / 0`，`sampler` 只接受 `'legacy'`/`'sobol'`（其他值回到 `sobol`），`seed` 取整并限幅到 0–2147483647。已用 node 往返核对：新工程、缺字段旧工程 → `sobol/0`；`legacy` + 7.4 → `legacy/7`；非法值 → `sobol/0`。需要旧工程与旧基线逐位一致时，在 JSON 里写 `"sampler": "legacy"`，或设环境变量 `STREAM_ENGINE_RT_SAMPLER=legacy`（环境变量优先）。
 - 引擎默认同为 Sobol（`kRaytracingDefaultSampler = 1`），JSON 缺字段时也走 Sobol。
 
 ## 8. 非有限样本的根因（排查记录）
@@ -120,7 +120,7 @@ node tools/regression/run.mjs D:\rt-var new rt_crop
 萤火虫（有限但很大的样本）：用临时计数版统计 `rt_crop` / `rt_urban` 256² 256 采样（各约 1.7×10⁷ 个样本）中单样本 HDRF（π·L/E_ref，可见光与近红外各波段取最大）超过阈值的个数：> 1：46516 / 30151；> 2：1868 / 732；> 5：0 / 0（阈值 10、50、200 也都是 0）。即单样本 HDRF 最大值在 2–5 之间，这两个场景没有同源的萤火虫；修复只改变了原先的 NaN 样本，不改变有限样本，所以“修复前/后”的有限样本最大值相同。
 ## 9. 默认改为 Sobol 后的复核（2026-11-26）
 
-- **legacy 仍逐位复现旧结果**（MD5 与旧基线引擎相同）：`HISTREAM_RT_SAMPLER=legacy` 与 `control.sampler="legacy"` 在 `rt_crop` 256² 16 采样与 `rt_urban` 256² 16 采样上均相同；不设置时输出与显式 `sobol` 逐位相同，与基线不同。
+- **legacy 仍逐位复现旧结果**（MD5 与旧基线引擎相同）：`STREAM_ENGINE_RT_SAMPLER=legacy` 与 `control.sampler="legacy"` 在 `rt_crop` 256² 16 采样与 `rt_urban` 256² 16 采样上均相同；不设置时输出与显式 `sobol` 逐位相同，与基线不同。
 - **默认（Sobol）与旧采样高采样参考的偏差**（参考 = legacy 1024 spp × 24 个种子（`rt_urban` 为 8 个）；默认路径 24 个种子（urban 16 个），相对偏差 %，括号内为 z 值）：
   - `rt_crop` 16 spp：475/560/668/717 nm −0.0003/−0.0006/−0.0004/+0.0005，842 nm +0.0046，10.5 µm −0.0001；64 spp：+0.0021/+0.0022/+0.0017/+0.0041，842 nm +0.0086，10.5 µm 0.0000；256 spp：+0.0019/+0.0020/+0.0017/+0.0028，842 nm +0.0025。全部 |z| ≤ 2.5。
   - `rt_urban` 16 spp：660 nm +0.0041，860 nm +0.0117（z = 1.8），10.5 µm −0.0002；64 spp：+0.0013/+0.0057/0.0000。
@@ -131,7 +131,7 @@ node tools/regression/run.mjs D:\rt-var new rt_crop
 
 ## 10. 逐线程数组按波段数定容（2026-11-26，不改数值）
 
-- 改动：`offline.rgen` 的 `Radiance`/`RadianceSum`/`Throughput` 原来固定 800 个 float（约 9.6 KB/线程，会溢出到本地内存）。容量改为特化常量 9（`RT_MAX_WAVE`），主机（`pipeline.cpp`）取 {16, 32, 64, 128, 800} 中不小于波段数的最小值；循环仍用 `setting.n_wave`；`HISTREAM_RT_MAX_WAVE=<n>` 可强制容量。
+- 改动：`offline.rgen` 的 `Radiance`/`RadianceSum`/`Throughput` 原来固定 800 个 float（约 9.6 KB/线程，会溢出到本地内存）。容量改为特化常量 9（`RT_MAX_WAVE`），主机（`pipeline.cpp`）取 {16, 32, 64, 128, 800} 中不小于波段数的最小值；循环仍用 `setting.n_wave`；`STREAM_ENGINE_RT_MAX_WAVE=<n>` 可强制容量。
 - **逐位不变**：与此前引擎（`engine2` 快照）的 MD5 对比，两种采样器下 `rt_crop` 6 波段、`rt_urban` 3 波段（256² 16 采样）以及 1/3/8/12/20/80/100 波段的 `rt_crop` 全部相同。
 - **下限取 16 而不是 8**：容量 8（6 波段、3 波段的 `rt_crop`/`rt_urban` 自动取到）会让驱动换一种浮点收缩，输出相对差 ≤ 6×10⁻⁷（约 15%/4% 的数值不同，场景均值差 1×10⁻⁷），并且在 `rt_crop` 上更慢（1024²、1024 采样净耗时 2.84 → 3.53 s）。容量 ≥ 16 全部逐位相同。
 - **加速很小**（1024² 像元，best-of-5，净耗时 = 总墙钟 − 1 采样的墙钟）：

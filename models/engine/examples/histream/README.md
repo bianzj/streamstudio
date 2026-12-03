@@ -1,15 +1,11 @@
-# Minimal examples
+# Historical stream-engine examples
 
-Run from this repository's root (`C:\work\streamstudio`). The standalone
-`C:\work\histream` checkout was retired on 2026-10-18; this vendored copy under
-`models/histream` is the maintained one.
+The `shader/` and `src/` directories archive the original stream-engine examples.
+The archived shader trees depend on their original header layout. The current
+engine builds its production shaders from the solver directories.
 
-```bat
-C:\work\bin_x64\Debug\histream.exe eVoxelEB
-C:\work\bin_x64\Debug\histream.exe eWaterEB
-C:\work\bin_x64\Debug\histream.exe eVoxelRT
-C:\work\bin_x64\Debug\histream.exe eRaytracing
-```
+For runnable projects, see the [case catalog](../../../../tests/README.md) and
+the [engine build and run instructions](../../README.md).
 
 VoxelEB surface BRDF selection is optional. Omitted values retain Lambertian
 reflection.
@@ -32,5 +28,3 @@ reflection.
   <diffuseFraction>0.02</diffuseFraction>
 </waterSet>
 ```
-
-The in-memory configurations are defined in `src/base/xmlexamples.h`.

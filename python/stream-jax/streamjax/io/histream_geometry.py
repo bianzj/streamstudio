@@ -1,4 +1,4 @@
-"""Load world-space HiStream geometry from project assets on the host."""
+"""Load world-space stream-engine geometry from project assets on the host."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -66,7 +66,7 @@ class ProjectMesh:
 
 
 def asset_path(value, base, assets_root):
-    """Resolve an absolute, project-relative or bundled HiStream asset path."""
+    """Resolve an absolute, project-relative or bundled stream-engine asset path."""
     target = Path(value)
     if target.is_absolute():
         return target
@@ -89,7 +89,7 @@ def scene_box(scene):
     spacing = float(scene.get("voxel") or 1.0)
     if (not np.isfinite(origin).all() or not np.isfinite(extent).all() or not np.isfinite(spacing)
             or np.any(extent[[0, 2]] <= 0.0) or extent[1] < 0.0 or spacing <= 0.0):
-        raise ValueError("invalid HiStream scene dimensions, origin or voxel spacing")
+        raise ValueError("invalid stream-engine scene dimensions, origin or voxel spacing")
     return origin, extent, spacing
 
 
@@ -260,7 +260,7 @@ def _placements(item, extent, base, assets_root, *, voxel_obj=False, building=Fa
     if building:
         raise ValueError(f"empty building position file {name}")
     if not name and distribution.get("mode", "single") not in ("single", "manual"):
-        raise ValueError(f"{item.get('name', 'object')} needs its generated HiStream position file")
+        raise ValueError(f"{item.get('name', 'object')} needs its generated stream-engine position file")
     if voxel_obj:
         return [(0.0, 0.0, 0.0, 1.0, 0.0)]
     return [(extent[0] * 0.5, extent[2] * 0.5, 0.0, 1.0, 0.0)]

@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：runtime-scene.mjs
 // 功能：运行前把工程整理成“运行时场景”：只保留与计算域相交的对象实例，必要时把单个越界 OBJ
-//       裁剪到计算域内，路径转绝对，偏移归零，并把中间文件写入临时目录 .histream-runtime-<token>
+//       裁剪到计算域内，路径转绝对，偏移归零，并把中间文件写入临时目录 .stream-runtime-<token>
 //       （server.mjs 的 runtime-scene 任务调用 prepareRuntimeSceneProject）
 // 主要模块/步骤：
 //   1. 位置文件解析（positionRecords）与包围盒工具（primitiveBounds / objBounds / transformedBounds）
@@ -27,6 +27,8 @@ import { fileURLToPath } from 'node:url'
 import { effectivePorousSpectrum, groundedPlacementHeight, isGroundedObject, normalizeProject, stringifyProject } from '../src/renderer/src/project-schema.js'
 import { applySurfaceTextures } from './surface-textures.mjs'
 import { SEPROJECT_FILE, stringifyEngineProject } from '../server/engine-project.mjs'
+
+export const RUNTIME_SCENE_PREFIX = '.stream-runtime-'
 
 // 作用：解析位置文件文本，返回 { records, invalid }。支持 # 和 // 注释、逗号/空白分隔、UTF-8 BOM。
 // 每行至少 3 个数：x、z、y，可选缩放（缺省 1）和旋转角（缺省 0，度）；格式非法的行只计入 invalid。
@@ -253,7 +255,7 @@ function clippedObjContent(content, placement, domain, fallbackGroup, clipHeight
   let originalMinY = Infinity
   for (const position of geometry.positions) originalMinY = Math.min(originalMinY, position[1])
   const output = [
-    '# HiStream runtime OBJ clipped to the calculation domain',
+    '# stream-engine runtime OBJ clipped to the calculation domain',
     // Facet solvers ground OBJ files at their minimum Y. Preserve the source
     // minimum with an unreferenced vertex so clipping cannot shift elevation.
     `v 0 ${runtimeNumber(originalMinY)} 0`
@@ -294,7 +296,7 @@ function clippedObjContent(content, placement, domain, fallbackGroup, clipHeight
 // 作用：生成运行时场景。输入：工程文件路径、工程 JSON、options（resolveAssetPath、terrainHeight）。
 // 输出：{ inputPath（运行时工程）, project, textureSummary, total/kept/excluded/invalid,
 //       clippedObjects, sourceTriangles, retainedTriangles, grounded, cleanup }。
-// 副作用：在工程目录下创建 .histream-runtime-<token> 临时目录；调用方运行后需执行 cleanup()，
+// 副作用：在工程目录下创建 .stream-runtime-<token> 临时目录；调用方运行后需执行 cleanup()，
 //       本函数出错时会自行清理。
 export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {}) {
   const baseDir = dirname(inputPath)
@@ -310,7 +312,7 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
   // 计算域（含偏移）。注意高度上界为 offsetY + scene.height，水平第二轴使用 scene.y。
   const domain = { minX: offsetX, maxX, minY: offsetY, maxY, minZ: offsetZ, maxZ }
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
-  const runtimeDirectory = resolve(baseDir, `.histream-runtime-${token}`)
+  const runtimeDirectory = resolve(baseDir, `${RUNTIME_SCENE_PREFIX}${token}`)
   const temporaryPaths = []
   const retainedItems = []
   const boundsCache = new Map()
@@ -325,7 +327,7 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
   // 贴地所需的地形高度函数；无地形或未提供时按平地 0 m 处理。
   const heightAt = scene.terrain && options.terrainHeight ? options.terrainHeight : () => 0
 
-  // 清理：删除本次生成的所有临时文件与资源目录；仅当目录名带 .histream-runtime- 前缀时才删除整个目录。
+  // 清理：删除本次生成的所有临时文件与资源目录；仅当目录名带 .stream-runtime- 前缀时才删除整个目录。
   const cleanup = () => {
     for (const path of temporaryPaths.splice(0)) {
       try {
@@ -333,7 +335,7 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
       } catch {}
     }
     try {
-      if (existsSync(runtimeDirectory) && basename(runtimeDirectory).startsWith('.histream-runtime-')) {
+      if (existsSync(runtimeDirectory) && basename(runtimeDirectory).startsWith(RUNTIME_SCENE_PREFIX)) {
         rmSync(runtimeDirectory, { recursive: true, force: true })
       }
     } catch {}

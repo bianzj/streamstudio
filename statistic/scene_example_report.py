@@ -8,7 +8,7 @@
 #   3. 绘制两场景并排的画布：斜轴测三维温度图（共用色标）、温度直方图、组分均值表
 #   4. 写出 PNG、汇总 CSV（utf-8-sig）和说明与统计摘要 TXT
 # 输入：命令行参数为 run_scene_examples.mjs 创建的 component-scenes-* 目录。
-# 与其他文件：复用 histream_statistics.py 的 colorize、draw_colorbar、load_font、read_structure。
+# 与其他文件：复用 scene_statistics.py 的 colorize、draw_colorbar、load_font、read_structure。
 # 约定：温度 ℃（由 K 减 273.15），通量 W/m2；按面元数量统计，不按面积加权；几何为 Y 轴向上。
 # 注意：画布尺寸与版面坐标为硬编码，只适配这两个固定示例。
 # ==========================================================================
@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from histream_statistics import colorize, draw_colorbar, load_font, read_result_document, read_structure
+from scene_statistics import colorize, draw_colorbar, load_font, read_result_document, read_structure
 
 
 # 作用：完整的报告流程（读取结果 → 统计 → 绘图 → 写文件），见文件头步骤 1-4。
@@ -79,8 +79,15 @@ def main() -> None:
 
     text(40, 24, '建筑与森林 | 温度、能量组分统计', 38, bold=True)
     text(40, 79, 'FacetEB · 24 × 24 m · DOY 213 12:15 · 单时刻演示 · 面元正反面均值', 23)
-    low = float(np.floor(min(scene[4].min() for scene in scenes)))
-    high = float(np.ceil(max(scene[4].max() for scene in scenes)))
+    valid_temperatures = [scene[4][np.isfinite(scene[4])] for scene in scenes]
+    visible = [values for values in valid_temperatures if values.size]
+    if not visible:
+        raise ValueError('no finite scene temperatures for the shared colour scale')
+    low = float(np.floor(min(values.min() for values in visible)))
+    high = float(np.ceil(max(values.max() for values in visible)))
+    if high == low:
+        low -= 0.5
+        high += 0.5
     palette = {1: '#ab7536', 2: '#248866', 3: '#456ac2'}
     for index, (key, title, groups, structure, temperature, triangles) in enumerate(scenes):
         x = 30 + index * 885
@@ -107,12 +114,12 @@ def main() -> None:
         draw_colorbar(canvas, draw, x + 28, 659, 798, 15, low, high)
 
         # 温度直方图：28 个等宽区间，纵轴为该组内面元占比（%），纵轴上限向上取整到 10 的倍数。
-        text(x + 22, 705, '温度分布 · 每组内面元比例（%）', 24, bold=True)
+        text(x + 22, 705, '温度分布 · 每组内有效面元比例（%）', 24, bold=True)
         left, right, top, bottom = x + 72, x + 810, 794, 962
         edges = np.linspace(low, high, 29)
         histogram_data = []
         for component, label in groups:
-            values = temperature[structure.components == component]
+            values = temperature[(structure.components == component) & np.isfinite(temperature)]
             histogram_data.append((component, label, np.histogram(values, edges)[0] * 100 / len(values)))
         ymax = max(10, np.ceil(max(float(hist.max()) for _, _, hist in histogram_data) / 10) * 10)
         for tick in range(5):
@@ -130,8 +137,8 @@ def main() -> None:
             value = low + tick * (high - low) / 4
             text(left + tick * (right - left) / 4 - 15, bottom + 8, f'{value:g}', 18)
         for j, (component, label) in enumerate(groups):
-            n = int((structure.components == component).sum())
-            text(x + 25 + j * 395, 753, f'{label}：{n:,} 面元', 21, palette[component])
+            n = int(np.count_nonzero((structure.components == component) & np.isfinite(temperature)))
+            text(x + 25 + j * 395, 753, f'{label}：{n:,} 个有效面元', 21, palette[component])
 
         # 组分均值表：从 rows 中取各组分、各字段的 mean。
         text(x + 22, 1010, '组分均值 · 通量单位 W/m²', 24, bold=True)
@@ -157,7 +164,7 @@ def main() -> None:
              '每个场景只跑一个节点：检查统计功能，不是实测验证或长期预热结果。',
              '面元正反面取均值；按面元数量统计，不按面积加权。温度℃；能量通量W/m²。',
              '森林9株简化树木，整株使用leaf_c3/green_leaf；未细分树干与叶片。',
-             '三维图使用完整三角面和统一温度色标；直方图统计全部面元。',
+             '三维图使用统一温度色标，缺测面元标为灰色；直方图按各组有效温度计数。',
              '各场景 project.json 可在当前机器打开；inputs 中保存模型、位置和气象副本。',
              'project.json 使用绝对路径，搬到其他位置后需重新指定输入与输出路径。',
              'output 保存原始结果；statistics 保存全部组分CSV、TXT、三维点图和直方图。', '']

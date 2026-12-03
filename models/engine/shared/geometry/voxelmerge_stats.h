@@ -1,8 +1,8 @@
 // ==========================================================================
 // 文件：voxelmerge_stats.h
 // 功能：两级体元（fixscale = k·scale）的潜力统计，只读，不改变任何行为。
-//   HISTREAM_VOXEL_MERGE_STATS=1    ：体元化完成后打印 VOXEL_MERGE_* 行（表格），然后继续运行；
-//   HISTREAM_VOXEL_MERGE_STATS=only ：打印后立即结束进程（只做体元化，几秒内出表）。
+//   STREAM_ENGINE_VOXEL_MERGE_STATS=1    ：体元化完成后打印 VOXEL_MERGE_* 行（表格），然后继续运行；
+//   STREAM_ENGINE_VOXEL_MERGE_STATS=only ：打印后立即结束进程（只做体元化，几秒内出表）。
 // 统计口径（"可合并"的定义）：
 //   * 只考虑浊介质冠层（canopy.structureType == 0）与参与介质（火/雾，structureType 2/3）的体元；
 //     刚体冠层（structureType 1，枝干）、土壤、建筑、水体都当作"表面"，不合并；HEX 层级模型 5 的体元不合并。
@@ -18,6 +18,7 @@
 // ==========================================================================
 #pragma once
 
+#include "../io/engine_environment.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -59,7 +60,7 @@ struct Result {
 template <class Model>
 void report(const std::shared_ptr<Model>& modelio, const char* modelName)
 {
-    const char* env = std::getenv("HISTREAM_VOXEL_MERGE_STATS");
+    const char* env = stream_engine::environment("STREAM_ENGINE_VOXEL_MERGE_STATS");
     if (!env || !*env || std::string(env) == "0") return;
     const bool only = std::string(env) == "only";
 

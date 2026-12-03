@@ -1,4 +1,4 @@
-"""World-space sensor ray generation for the Y-up HiStream geometry."""
+"""World-space sensor ray generation for the Y-up stream-engine geometry."""
 from __future__ import annotations
 
 from operator import index

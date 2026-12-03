@@ -22,7 +22,7 @@ Importing it does not import JAX.
 
 Kernels can close over a settings object when tracing. Physics parameters that
 need derivatives should be array inputs to the kernel. ``hs`` is a shared
-HiStream layer. Kernels that read settings for the ``hs`` variant supply a
+stream-engine layer. Kernels that read settings for the ``hs`` variant supply a
 concrete engine profile or expect it from the caller.
 
 Command line (also through the thin shell ``settings/engine_settings.py``):

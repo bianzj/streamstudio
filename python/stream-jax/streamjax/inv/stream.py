@@ -467,12 +467,14 @@ def _observation_kind(quantity):
 
 def assimilate(operator: ForwardOperator, observations, background, *, sigma=None, observation_covariance=None,
                correlated=None, mask=True, qa=None, reject_qa_bits=None, prior=None, active_controls=None,
-               vcmax_active=True, max_iterations=None, tolerance=None, variant="st", settings=None) -> AssimilationResult:
+               vcmax_active=True, joint=False, max_iterations=None, tolerance=None, variant="st", settings=None) -> AssimilationResult:
     """Assimilate aligned local observations with native defaults or a supplied prior.
 
     A correlated covariance may cover all valid rows or a selected block via
     ``correlated``. Other rows keep their independent errors. QA, mask and
     active-control arrays follow the operator's declared ordering.
+    Joint PixelEB analysis requires usable thermal and optical observations
+    and an active Vcmax25 control.
     """
     s = resolve(variant, settings, ("st",), "assimilate")
     p, t = s.section("param.assimilation"), s.section("param.inversion")
@@ -496,6 +498,10 @@ def assimilate(operator: ForwardOperator, observations, background, *, sigma=Non
                                    vcmax_active=vcmax_active, active_controls=active_controls, settings=s)
     elif active_controls is not None:
         prior = prior._replace(active=prior.active & jnp.asarray(active_controls, dtype=bool))
+    if joint:
+        if operator.parameters != ENERGY_CONTROLS:
+            raise ValueError("joint assimilation requires PixelEB controls")
+        selected &= prior.active[1] & jnp.any(selected & optical) & jnp.any(selected & ~optical)
     if max_iterations is None:
         is_eb = any(quantity.name == "soil_moisture" for quantity in operator.parameters)
         max_iterations = s["control.assimilation_eb_max_iterations" if is_eb else "control.assimilation_rt_max_iterations"]
@@ -503,7 +509,11 @@ def assimilate(operator: ForwardOperator, observations, background, *, sigma=Non
                       observation_covariance=observation_covariance, correlated=correlated, observation_mask=selected,
                       active_controls=prior.active, max_iterations=max_iterations, step_tolerance=tolerance, settings=s)
     xb = jnp.asarray(background)
-    new_bound = fit.at_bound & (xb > prior.lower) & (xb < prior.upper)
+    bound_tolerance = 1.e-9
+    new_bound = fit.active_controls & (
+        ((fit.analysis <= prior.lower + bound_tolerance) & (xb > prior.lower + bound_tolerance))
+        | ((fit.analysis >= prior.upper - bound_tolerance) & (xb < prior.upper - bound_tolerance))
+    )
     thermal = jnp.asarray(tuple(quantity.name in {q.name for q in COMPONENTS} for quantity in operator.parameters))
     temperature_range = ((fit.analysis < t["temperature_valid_min"]) | (fit.analysis > t["temperature_valid_max"]))
     outside = fit.valid & jnp.any(new_bound | (fit.active_controls & thermal & temperature_range))

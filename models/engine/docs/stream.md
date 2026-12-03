@@ -1,6 +1,6 @@
 # STREAM 遥感影像模拟引擎（stream-engine.exe）
 
-Stream Studio 中与 HiStream 三维引擎相互独立的影像级引擎：一次运行对应一个过境时刻，输出整景光学反射率、热红外亮温与方向温度。组分温度有两种来源：
+`stream-engine` 的像元成像模式：一次运行对应一个过境时刻，输出整景光学反射率、热红外亮温与方向温度。组分温度有两种来源：
 
 - **RT**：已知组分温度，直接给出 Tss/Tsh/Tcs/Tch（常数、单波段/24 波段栅格，或 4 波段 `components.tif`）；
 - **EB**：未知温度，由逐小时气象强迫（一天到一年的数据包；以 ERA5 / ERA5-Land 为用例，见下文“气象强迫来源”一节）驱动，从过境前 `temperature.spinupHours` 个整点时次（缺省 7；2026-11-21 FIX B10 起相对过境往前启动，此前固定从过境当天 00 UTC 起算；2026-11-24 缺省由 24 h 改为 7 个时次）逐时次求解四组分能量平衡到过境时刻，再成像。物理与默认值对齐 TiRT/TIRTEB：`hom3` 节点辐射度全阶长波与短波、均匀冠层标准热点闭合、Raupach 气动阻抗（含对流阵风与 400 s m⁻¹ 分段限幅）、Farquhar 气孔 `g0` 下限、1/L 自适应松弛稳定度、7 h 表面热历史或 2 m 土柱。
@@ -21,11 +21,11 @@ STREAM 源码位于原生引擎的 [Pixel 模式和共用模块](../README.md)�
 
 ## 构建
 
-`npm run build:engine` 通过统一的 CMake 项目构建两个引擎。也可只构建 STREAM。
+`npm run build:engine` 通过一个 CMake 项目构建 stream-engine。也可选择仅构建 PixelRT 和 PixelEB。
 
 ```powershell
-cmake -S models/engine -B build/engine-stream -DENGINE_BUILD_HISTREAM=OFF -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
-cmake --build build/engine-stream --config Release --target stream
+cmake -S models/engine -B build/engine-stream -DENGINE_BUILD_3D=OFF -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
+cmake --build build/engine-stream --config Release --target stream-engine
 ```
 
 编译依赖 GDAL 与 netCDF。地类表、光学系数和共用光谱部署至运行目录下的 `stream-defined/`。
@@ -129,7 +129,7 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 
 ## 气象强迫：元数据机制（ERA5 为用例）
 
-EB 的物理核心只用六个量：近地面气温 Ta（K）、水汽压 ea（hPa）、气压 p（hPa）、风速（m s⁻¹）、水平面向下短波（W m⁻²）与向下长波（W m⁻²）。2026-11-24 起，引擎不再写死 ERA5 的变量名与单位：用一份**气象强迫元数据**（JSON）描述“数据里每个物理量叫什么、什么单位、测在多高、怎么随时间取值”，**标准化层**把任何来源转成内部标准量（ERA5 命名、SI 单位：`t2m d2m sp u10 v10 ssrd strd`，可选 `skt swvl1 z`），物理核心不变。完整规格、字段表、预设、换算公式与校验消息见 [`docs/forcing-metadata.md`](../../docs/forcing-metadata.md)，JSON Schema 见 `docs/forcing-metadata.schema.json`。
+EB 的物理核心只用六个量：近地面气温 Ta（K）、水汽压 ea（hPa）、气压 p（hPa）、风速（m s⁻¹）、水平面向下短波（W m⁻²）与向下长波（W m⁻²）。2026-11-24 起，引擎不再写死 ERA5 的变量名与单位：用一份**气象强迫元数据**（JSON）描述“数据里每个物理量叫什么、什么单位、测在多高、怎么随时间取值”，**标准化层**把任何来源转成内部标准量（ERA5 命名、SI 单位：`t2m d2m sp u10 v10 ssrd strd`，可选 `skt swvl1 z`），物理核心不变。完整规格、字段表、预设、换算公式与校验消息见 [`docs/forcing-metadata.md`](../../../docs/forcing-metadata.md)，JSON Schema 见 `docs/forcing-metadata.schema.json`。
 
 | 来源 | 形态 | 元数据 | 说明 |
 | --- | --- | --- | --- |
@@ -139,9 +139,9 @@ EB 的物理核心只用六个量：近地面气温 Ta（K）、水汽压 ea（h
 | 气象站 CSV | 单站/多站 | 预设 `station-csv` | 逐小时重采样、累积差分、最近站/IDW（≤4 站）、可选站点海拔订正；预设故意不写观测高度，请在元数据里补 `height_m` |
 | 其他 | 网格或站点 | 自定义元数据 | 改 `source`/`unit`/`kind`/`height_m`、湿度 `type`（露点/比湿/混合比/相对湿度/水汽压）、风 `type`（分量/风速风向/仅风速）、气压 `type`（地面/海平面/无）等；可写 `{"preset": "...", ...}` 只覆盖差异 |
 
-配置：`temperature.forcing = { "pack": "…/pack.json", "files": ["站点.csv"], "metadata": "预设名 | 元数据.json 路径 | 内联对象" }`（`temperature.forcingMetadata` 为 `forcing.metadata` 的简写）；旧字段 `temperature.era5.pack` 继续有效。数据包用 `stream era5-register`（ERA5）或 `stream forcing-register`（其他网格来源，索引里带元数据）登记，站点 CSV 无需登记。
+配置：`temperature.forcing = { "pack": "…/pack.json", "files": ["站点.csv"], "metadata": "预设名 | 元数据.json 路径 | 内联对象" }`（`temperature.forcingMetadata` 为 `forcing.metadata` 的简写）；旧字段 `temperature.era5.pack` 继续有效。数据包用 `stream-engine era5-register`（ERA5）或 `stream-engine forcing-register`（其他网格来源，索引里带元数据）登记，站点 CSV 无需登记。
 
-**命令**：`stream forcing-preset [名称]`（列出预设 / 输出预设 JSON）、`stream forcing-check <预设名|元数据.json|JSON 文本> [--data 数据包索引.json | 站点.csv ...] [--json]`（校验元数据，加 `--data` 时再按元数据打开数据：变量/列、时间解析、站点位置；`--json` 输出 `{ok, errors, warnings, notes, resolved}`）、`stream forcing-register <索引.json> --metadata <预设|元数据.json> <文件.nc>...`。
+**命令**：`stream-engine forcing-preset [名称]`（列出预设 / 输出预设 JSON）、`stream-engine forcing-check <预设名|元数据.json|JSON 文本> [--data 数据包索引.json | 站点.csv ...] [--json]`（校验元数据，加 `--data` 时再按元数据打开数据：变量/列、时间解析、站点位置；`--json` 输出 `{ok, errors, warnings, notes, resolved}`）、`stream-engine forcing-register <索引.json> --metadata <预设|元数据.json> <文件.nc>...`。
 
 **运行记录**：日志写出所用元数据与警告；`scene_summary.json` 的 `temperature.forcing` 记录元数据名与来源、各量的源变量/单位/高度、高度订正、换算（`derived`）、忽略项（`ignored`）、被 `missing`/`range` 剔除的值数（`valuesRemoved`）与警告；`temperature.era5` 保持原样。
 
@@ -228,13 +228,13 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 
 **同化一致性诊断（2026-12-01）**：`scene_summary.json` 的 `assimilation.consistency` 给出 `meanCostPerObservation`（ΣJ_a/Σm）、`observationCostPerFreeObservation`（ΣJ_o/Σ(m−DFS)，Desroziers）与 `rmsOmbK`。代价取 χ² 形式（无 ½）；线性高斯问题且 B、R 正确时前两者的期望都是 1。显著大于 1 说明 B 或 R 偏小、观测与模型存在控制量无法解释的偏差，或线性化不可信（EB 的准牛顿雅可比会推高它）；显著小于 1 说明 B 或 R 偏大。`analysis_qa.tif` 追加 3 个波段：10 `RMS O-B thermal (K)`、11 `controls with analysis sigma < 0.9 background sigma`（逐控制量的“被约束”个数；DFS 对所有控制量求和，一个组合被约束就接近 1，掩盖其余控制量完全没有信息）、12 `analysis adopted`。前 9 个波段含义与顺序不变。
 
-“收敛”的判据是 GN 步长：每个控制量的步长都小于 1e-3 倍背景 σ（LSCT 为 1e-3 K）。MAP 代价 J = Σ(y−h)ᵀR⁻¹(y−h) + (x−x_b)ᵀB⁻¹(x−x_b) 写在 `analysis_qa.tif` 第 8/9 波段（背景/分析）和 `lsct_qa.tif` 第 6/7 波段。线搜索保证 J_a ≤ J_b。各停止原因的像元数记在 `scene_summary.json` 中：同化为 `assimilation.stopReasons`，反演为 `inversion.counts`。字段说明与配置示例见 [地表温度与组分温度反演：方法与接口](../../docs/lst-lsct-inversion.md) 第 6 节。卫星分裂窗 LST 与产品链由 LS4T 承担。
+“收敛”的判据是 GN 步长：每个控制量的步长都小于 1e-3 倍背景 σ（LSCT 为 1e-3 K）。MAP 代价 J = Σ(y−h)ᵀR⁻¹(y−h) + (x−x_b)ᵀB⁻¹(x−x_b) 写在 `analysis_qa.tif` 第 8/9 波段（背景/分析）和 `lsct_qa.tif` 第 6/7 波段。线搜索保证 J_a ≤ J_b。各停止原因的像元数记在 `scene_summary.json` 中：同化为 `assimilation.stopReasons`，反演为 `inversion.counts`。字段说明与配置示例见 [地表温度与组分温度反演：方法与接口](../../../docs/lst-lsct-inversion.md) 第 6 节。卫星分裂窗 LST 与产品链由 LS4T 承担。
 
 ## 反演原型
 
-`python/stream-inv/examples/autograd-demo/` 是“HiStream 生成样本、STREAM 做反演”的可微单像元原型：用 autograd 复刻本文的 `hom3` 节点辐射度与 Planck 链，做梯度校验和合成 LAI/组分温度反演。当前只支持均匀冠层、单像元、多波段亮温与视角间隙；完整 BRF、大气、EB 时间序列和多像元矢量化尚未接入。见 [python/stream-inv/examples/autograd-demo/README.md](../../python/stream-inv/examples/autograd-demo/README.md)。
+`python/stream-inv/examples/autograd-demo/` 是“stream-engine 生成样本、STREAM 做反演”的可微单像元原型：用 autograd 复刻本文的 `hom3` 节点辐射度与 Planck 链，做梯度校验和合成 LAI/组分温度反演。当前只支持均匀冠层、单像元、多波段亮温与视角间隙；完整 BRF、大气、EB 时间序列和多像元矢量化尚未接入。见 [python/stream-inv/examples/autograd-demo/README.md](../../../python/stream-inv/examples/autograd-demo/README.md)。
 
-LST（分裂窗）与 LSCT（组分温度）反演的算法、产品字段、数据契约与已知缺口见 [地表温度与组分温度反演：方法与接口](../../docs/lst-lsct-inversion.md)。
+LST（分裂窗）与 LSCT（组分温度）反演的算法、产品字段、数据契约与已知缺口见 [地表温度与组分温度反演：方法与接口](../../../docs/lst-lsct-inversion.md)。
 
 ## 输出
 

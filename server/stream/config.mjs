@@ -128,9 +128,11 @@ export function localToUtc(date, time, timezone) {
   const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(date || ''))
   const clock = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(time || ''))
   if (!day || !clock) return ''
+  if (!validUtcParts([null, ...day.slice(1), ...clock.slice(1)])) return ''
   const offset = timezone === null || timezone === undefined || String(timezone).trim() === '' || !Number.isFinite(Number(timezone)) ? 8 : Number(timezone)
   const ms = Date.UTC(Number(day[1]), Number(day[2]) - 1, Number(day[3]), Number(clock[1]), Number(clock[2]), Number(clock[3] || 0)) - offset * 3600000
-  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  const converted = new Date(ms)
+  return Number.isFinite(converted.getTime()) ? converted.toISOString().replace(/\.\d{3}Z$/, 'Z') : ''
 }
 
 // 作用：把 v1 单景工程的 scene 迁移为 v2 形态（surface/view/temperature 等分块）。
@@ -161,7 +163,8 @@ function filePaths(scene) {
   const observationFields = (Array.isArray(inversion.observations) ? inversion.observations : [])
     .flatMap((item) => [item?.value, item?.vza, item?.vaa])
   const viewFields = (Array.isArray(scene.assimilation?.views) ? scene.assimilation.views : []).flatMap((item) => [item?.vza, item?.vaa])
-  const fields = [...Object.values(scene.surface || {}), ...Object.values(scene.view || {}),
+  const terrain = scene.surface?.terrain
+  const fields = [...Object.values(scene.surface || {}), terrain?.slope, terrain?.aspect, terrain?.density, ...Object.values(scene.view || {}),
     ...COMPONENT_KEYS.map((key) => scene.temperature?.components?.[key]), ...observationFields, inversion.mask, ...viewFields,
     ...[...SPLIT_WINDOW_FIELDS, ...SPLIT_WINDOW_EMISSIVITY].filter(([key]) => key !== 'mask').map(([key]) => inversion[key]),
     ...SPLIT_WINDOW_TIRT.map(([key]) => inversion.tirt?.[key]), inversion.laiMask, scene.skyLongwave]
@@ -381,6 +384,19 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     return ['brightness', 'lst', 'components'].includes(source.observation) ? source.observation : 'brightness'
   }
 
+  function assimilationObservationLevel(source, observation) {
+    const expectedLevel = observation === 'brightness' ? 'canopy' : 'surface'
+    if (source.observationLevel !== undefined && source.observationLevel !== expectedLevel)
+      throw new Error(`observationLevel 须为 ${expectedLevel}；尚无 TOA 大气算子`)
+    for (const key of ['sourceIds', 'priorSourceIds']) {
+      if (source[key] !== undefined && (!Array.isArray(source[key]) || source[key].some(id => typeof id !== 'string' || !id.trim())))
+        throw new Error(`${key} 须为非空来源 ID 数组`)
+    }
+    if ((source.sourceIds || []).some(id => (source.priorSourceIds || []).includes(id)))
+      throw new Error('观测与先验 source IDs 重叠，不能假设误差独立')
+    return expectedLevel
+  }
+
   // 作用：生成引擎配置的 assimilation 块并做提交时校验。
   // 输入：界面 assimilation、观测类型、热红外/光学是否启用；输出：块对象，不合法时抛错。
   // 要点：数据文件必须存在；uncertainty 与 covariance 二选一；σ 与 LST 波长（3–25 μm）须为
@@ -410,18 +426,10 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         throw new Error('adoptRejectBits 须为 uint16 位掩码')
       block.adoptRejectBits = source.adoptRejectBits
     }
-    const expectedLevel = observation === 'brightness' ? 'canopy' : 'surface'
-    if (source.observationLevel !== undefined && source.observationLevel !== expectedLevel)
-      throw new Error(`observationLevel 须为 ${expectedLevel}；尚无 TOA 大气算子`)
-    block.observationLevel = expectedLevel
+    block.observationLevel = assimilationObservationLevel(source, observation)
     for (const key of ['sourceIds', 'priorSourceIds']) {
-      if (source[key] === undefined) continue
-      if (!Array.isArray(source[key]) || source[key].some(id => typeof id !== 'string' || !id.trim()))
-        throw new Error(`${key} 须为非空来源 ID 数组`)
-      block[key] = source[key]
+      if (source[key] !== undefined) block[key] = source[key]
     }
-    if ((block.sourceIds || []).some(id => (block.priorSourceIds || []).includes(id)))
-      throw new Error('观测与先验 source IDs 重叠，不能假设误差独立')
     if (observation === 'brightness' && !thermalEnabled) throw new Error('同化亮温需要启用热红外波段（观测文件每个波段对应一个热红外波段）')
     if (String(source.optical || '').trim()) {
       if (!opticalEnabled) throw new Error('光学反射率观测需要启用光学波段（文件每个波段对应一个光学波段）')
@@ -526,6 +534,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     // 3) 同化块
     const source = scene.assimilation
     if (source && typeof source === 'object' && source.mode === 'assimilate') {
+      assimilationObservationLevel(source, assimilationKind(scene))
       if (!usable(source.data)) {
         warn(`同化观测文件不可用（${String(source.data || '').trim() || '未填写'}），已退回直接模拟`)
         source.mode = 'simulate'
@@ -546,21 +555,6 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           warn(`assimilation.${key} 须为 uint16 位掩码，已忽略并使用缺省值`)
           delete source[key]
         }
-      }
-      const expectedLevel = source.observation === 'brightness' ? 'canopy' : 'surface'
-      if (source.observationLevel !== undefined && source.observationLevel !== expectedLevel) {
-        warn(`assimilation.observationLevel 须为 ${expectedLevel}（尚无 TOA 算子），已按 ${expectedLevel} 处理`)
-        delete source.observationLevel
-      }
-      for (const key of ['sourceIds', 'priorSourceIds']) {
-        if (source[key] !== undefined && (!Array.isArray(source[key]) || source[key].some(id => typeof id !== 'string' || !id.trim()))) {
-          warn(`assimilation.${key} 须为非空来源 ID 数组，已忽略`)
-          delete source[key]
-        }
-      }
-      if ((source.sourceIds || []).some(id => (source.priorSourceIds || []).includes(id))) {
-        warn('观测与先验 source IDs 重叠，误差可能不独立（结果可疑）；已忽略先验来源标识并继续')
-        delete source.priorSourceIds
       }
       for (const key of ['uncertainty', 'covariance', 'qa', 'opticalUncertainty', 'opticalQa', 'optical']) {
         if (!blank(source[key]) && !usable(source[key])) { warn(`assimilation.${key} 文件不可用，已忽略`); delete source[key] }

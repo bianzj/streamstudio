@@ -98,7 +98,7 @@ void writeRadiosity(uint side, float value)
 
 // 作用：某一侧的入射辐射（不含直射）= 各方向射线所见辐射度的射线数加权平均。
 // 构成：天空射线 × skyRadiosity + 向下逃逸射线 × 等效地面均值 + 邻面射线 × 邻面辐射度。
-// 特殊：地面背面返回 0；分母为 0（无射线）时视为全天空，返回 skyRadiosity。
+// 地面背面和分母仍为 0 的退化侧均没有漫射项。
 float incoming(uint side)
 {
     const uint ground = groundCounts[side];
@@ -107,7 +107,7 @@ float incoming(uint side)
     }
     const uint denominator = denominators[side];
     if (denominator == 0u) {
-        return pc.skyRadiosity;
+        return 0.0;
     }
 
     float value = float(skyCounts[side]) * pc.skyRadiosity;

@@ -41,7 +41,7 @@ autograd/numpy/__pycache__/random.cpython-311.pyc,,
 autograd/numpy/fft.py,sha256=TRkVy2zoedg76epWArC9IFJcLMqCYllNg2JfMK7jKTM,5101
 autograd/numpy/linalg.py,sha256=PagUBr2Ia7PJQ5QV2YuFtoMYkwz0xtOdDTScTWwm4e8,11375
 autograd/numpy/numpy_boxes.py,sha256=XDDHU-Cxus2FE-DYQPOuhB3KbOe1Ti-Kf1rgo9papBQ,5471
-autograd/numpy/numpy_jvps.py,sha256=5pxu5Eg9MvRtk_P3caDNfwzeRwUMUh38qeA_ZZ-EnR8,10255
+autograd/numpy/numpy_jvps.py,sha256=Am8bVvBL1FgtS1xrNuBgxWQL9SBRBx0rVeT0XOwdUJ4,10256
 autograd/numpy/numpy_vjps.py,sha256=im2f3ffm3FPn6Q-UOx9FJHwts_HpaNbOCyk3ZB0kn9o,32489
 autograd/numpy/numpy_vspaces.py,sha256=1j6mvNgwJxW0aNve5b-alLJlxXj4yJmzHDiuTfJsHFk,3673
 autograd/numpy/numpy_wrapper.py,sha256=KRc72TEls1mX8BdU2KGxQPrjZSbipoDL4mFgf9IimeE,6877

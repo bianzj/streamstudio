@@ -20,7 +20,7 @@ from streamjax.forcing.solar_position import _date_to_j2000, _spa_angles
 from streamjax.inv.operator import ForwardOperator, Quantity
 from streamjax.inv.stream import (COMPONENTS, ENERGY_CONTROLS, EnergyOperator, assimilate, component_operator, energy_background, energy_operator,
                                   retrieve_components, retrieve_lst, thermal_samples)
-from streamjax.io.stream_assimilation import allocate_products, analysis_products, read_assimilation
+from streamjax.io.stream_assimilation import DEFAULT_ADOPT_REJECT_BITS, allocate_products, analysis_products, read_assimilation
 from streamjax.io.stream_energy_products import FLUX_NAMES, FLUX_UNITS, FORCING_NAMES, FORCING_UNITS, flux_products
 from streamjax.io.stream_inversion import lsct_products, lst_products, window_samples
 from streamjax.io.stream_raster import StreamGrid, dem_orientation, geographic_coordinates, input_path, read_bands, read_field, reference_grid, write_raster
@@ -458,10 +458,16 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     if temperature_mode not in ("rt", "eb"):
         raise ValueError("STREAM temperature.mode must be 'rt' or 'eb'")
     eb = temperature_mode == "eb"
-    if eb and prepared_forcing is None:
-        raise ValueError("STREAM EB projects need PreparedStreamForcing with interpolated node data")
     assimilation = scene.get("assimilation") or {}
     assimilation_kind = assimilation.get("observation", "none") if assimilation.get("mode", "assimilate") == "assimilate" else "none"
+    joint = assimilation.get("joint", False)
+    if joint:
+        if not eb:
+            raise ValueError("joint assimilation requires a PixelEB background")
+        if assimilation_kind == "none" or not assimilation.get("data") or not assimilation.get("optical"):
+            raise ValueError("joint assimilation requires thermal and optical observation rasters")
+    if eb and prepared_forcing is None:
+        raise ValueError("STREAM EB projects need PreparedStreamForcing with interpolated node data")
     if eb and energy.get("scheme", "tirt") not in ("tirt", "tirt-analytic"):
         raise NotImplementedError("the STREAM EB adapter uses the TiRT energy balance")
     if energy.get("soilEmissivityModel", "hapke") not in ("hapke", "constant"):
@@ -487,6 +493,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     inversion, inversion_options, inverse_inputs = _inversion_config(scene, geometry, read)
     prior_sd = inversion_options.get("prior") or {}
     analysis_fields = None if assimilation_kind == "none" else read_assimilation(project, assimilation, len(thermal_names), len(optical_names), geometry)
+    adopt_reject_bits = int(assimilation.get("adoptRejectBits", DEFAULT_ADOPT_REJECT_BITS)) if analysis_fields is not None else DEFAULT_ADOPT_REJECT_BITS
     if analysis_fields is not None and inverse_inputs is not None:
         raise ValueError("STREAM inversion and assimilation are mutually exclusive")
     optical_analysis = analysis_fields is not None and bool(assimilation.get("optical"))
@@ -521,7 +528,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                                                    "iterations","MAP cost at background","MAP cost at analysis"), ("1","K","1","1","1","1","1")),
                              allocate("lsct_fractions", _COMPONENT_NAMES,"1"), allocate("lsct_radiance_fractions",_COMPONENT_NAMES,"1"))
 
-    analysis_output = allocate_products(allocate, eb, optical_analysis) if analysis_fields is not None else ()
+    analysis_output = allocate_products(allocate, eb, optical_analysis, joint=joint) if analysis_fields is not None else ()
     soil = soils.get("optics") or {}
     configured_brightness = float(fields.get("soilBrightness", -1.0))
     soil_optics = jnp.asarray((configured_brightness if configured_brightness > 0 else soil.get("brightness", 0.25),
@@ -659,7 +666,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         leaves = common + ((*weather, air, hourly, partition_limited) if local_eb else ())
         if inverse_inputs is not None:
             leaves += (inverse_inputs[2],)
-        analyze = analysis_fields is not None and not water
+        analyze = analysis_fields is not None and kind == "vegetation"
         if analyze:
             leaves += analysis_fields
         leaves = tuple(_flat(value, grid) for value in leaves)
@@ -769,9 +776,10 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                 usable = jnp.ones((thermal_count,), dtype=bool) if assimilation_kind == "components" else direction_valid
                 if optical_analysis:
                     usable = jnp.concatenate((usable, jnp.full((len(optical_names),), sza < 90.)))
+                primary_count = 4 if assimilation_kind == "components" else base_waves.size
                 opts = dict(sigma=obs_sigma, qa=obs_qa, mask=valid_view & usable,
-                            observation_covariance=obs_cov.reshape((obs_y.size, obs_y.size)) if obs_cov.size else None,
-                            reject_qa_bits=assimilation.get("rejectQaBits", 895), settings=cls)
+                            observation_covariance=obs_cov.reshape((primary_count, primary_count)) if obs_cov.size else None,
+                            reject_qa_bits=assimilation.get("rejectQaBits", 895), joint=joint, settings=cls)
                 prior_lai, prior_m = leaf_area, m
 
                 def thermal_prediction(temperature, area, humidity):
@@ -819,10 +827,10 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                     prior = jnp.concatenate((components, prior_lai[None])) if optical_analysis else components
                     analysis = assimilate(op, obs_y, prior, **opts)
                 class_controls = jnp.asarray((prior_m, surface.leaf.vcmax25, prior_lai))
-                components, analysis_bands = analysis_products(op, analysis, prior, components, obs_y, valid_view,
-                                                               eb=local_eb, state=state, optical_count=len(optical_quantities),
-                                                               surface_controls=class_controls)
-                accepted = valid_view & analysis.fit.valid
+                components, analysis_bands, accepted = analysis_products(
+                    op, analysis, prior, components, obs_y, valid_view, eb=local_eb, settings=cls,
+                    state=state, optical_count=len(optical_quantities), surface_controls=class_controls,
+                    adopt_reject_bits=adopt_reject_bits, joint=joint)
                 if local_eb:
                     m = jnp.where(accepted, analysis.fit.analysis[0], prior_m)
                     if surface.is_soil and hapke is None:
@@ -833,7 +841,8 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                     analyzed_material = resolve_material(leaf_optics, soil_optics, tables, ground_kind=ground_kind,
                                                          ground_reflectance=ground_r, soil_moisture=m, width=1,
                                                          mode=mode, settings=cls, liberty_tables=liberty_tables)
-                    reflectance = _optical_brf(imaging, leaf_area, analyzed_material, spectra[0]+spectra[1], fd, cls)
+                    revised = _optical_brf(imaging, leaf_area, analyzed_material, spectra[0]+spectra[1], fd, cls)
+                    reflectance = jnp.where(accepted, revised, reflectance)
             bt, direct_lst = empty, empty
             if thermal_names:
                 views = terrain_view(sza, saa, view_z, view_a, mode=terrain_mode, slope=slope, aspect=aspect, coverage=density,
@@ -852,7 +861,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                 output[ids] = bands
             if component_output is not None:
                 component_output[ids] = temps
-            if eb and analysis_output and water:
+            if eb and analysis_output and not analyze:
                 analysis_output[0][ids] = analysis_output[1][ids] = temps
             brightness[ids], lst[ids], brf[ids] = bt, direct, optical
             if quality is not None:

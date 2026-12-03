@@ -1,7 +1,7 @@
 # 体元网格跳空（HDDA）与漫射方向旋转
 
-2026-11-26。适用 VoxelRT / VoxelEB（`models/histream`）。本文记录两项改动做了什么、没做什么、实测结果与开关。
-**默认值（2026-11-26 更新）**：漫射方向旋转**默认关闭**（`legacy`，与基线可执行文件逐位相同），`rot` 为可选项；DDA 跳空**默认开启**（结果在浮点舍入内相同，不逐位相同；`HISTREAM_VOXEL_SKIP=off` 或工程 `control.voxelEmptySkip=false` 恢复旧逐格 DDA，此时与旧引擎逐位相同）。工程字段与环境变量见第 5 节，环境变量优先。
+2026-11-26。适用 VoxelRT / VoxelEB（`models/engine`）。本文记录两项改动做了什么、没做什么、实测结果与开关。
+**默认值（2026-11-26 更新）**：漫射方向旋转**默认关闭**（`legacy`，与基线可执行文件逐位相同），`rot` 为可选项；DDA 跳空**默认开启**（结果在浮点舍入内相同，不逐位相同；`STREAM_ENGINE_VOXEL_SKIP=off` 或工程 `control.voxelEmptySkip=false` 恢复旧逐格 DDA，此时与旧引擎逐位相同）。工程字段与环境变量见第 5 节，环境变量优先。
 
 ## 1. 现状（调查结论）
 
@@ -14,7 +14,7 @@
 
 单位格假设遍布全引擎，改成多级格要同时动：约 15 处 `floor(position ± 0.05)` 取格（`getVoxelIdSemi` 等）；`voxelLinks.voxelId`（整数 ivec3）与各逐体元缓冲的索引；推送常量里单一的 `setting.scale`；代理面恰落在格面/中面上的约定（`voxeldesigner.cpp`、`scene.cpp` 的世界对齐代理）；周期边界按“格数”折返；`aeresist` 的垂直列扫描；LBM 流体网格；异质体元 HEX 统计按格尺度提取；建筑 5 面状态；VoxelEB 的 N×64 方向场、天空透过率缓存、图像环境槽的步长。收益（空区/均质区用粗格）也有现成手段：粗格 + HEX 模型 5 的层级 mipmap（`functions.glsl` 的 `ResolveHierarchyTransmission`）。因此改做下面这个不改数据结构的方案。
 
-## 3. HDDA 跳空（默认开启；`control.voxelEmptySkip` / `HISTREAM_VOXEL_SKIP`）
+## 3. HDDA 跳空（默认开启；`control.voxelEmptySkip` / `STREAM_ENGINE_VOXEL_SKIP`）
 
 做法（只省略消光恒为 0 的空格，结果在浮点舍入内不变）：
 
@@ -39,12 +39,12 @@
 
 现状：`DIFFUSE_DIRECTIONS[64]`（`global.glsl`）是确定性的全球面黄金角格点（|y| = (2k+1)/64，32 对精确反向，等立体角）。VoxelRT 漫射已经做“体元哈希方位偏移 + 5 组黄金角方位旋转”，但只绕 y 轴，64 个 |y| 层不变；VoxelEB 热红外漫射（TIR）完全固定格点；VoxelEB 短波散射的 `cumulated/induced` 是 N×64 的**逐方向场**，体元之间按方向下标互相读取（`induced[w*64+(k^1)]`）。
 
-`HISTREAM_VOXEL_DIRROT=rot`（可选，非默认；`shader/voxel_dirrot.glsl`）：
+`STREAM_ENGINE_VOXEL_DIRROT=rot`（可选，非默认；`shader/voxel_dirrot.glsl`）：
 
 - VoxelRT 漫射：每体元、每碰撞阶、每采样组一个哈希出的**均匀三维随机旋转**（pcg3d + Shoemake 四元数），射线数不变（5×64）。
 - VoxelEB TIR：每体元一个固定的哈希旋转，**只由体元编号和面编号决定，不随能量平衡迭代变化**（TIR 每次迭代重算，方向集若变会让温度不动点抖动）。
 - 旋转后 |y| 不再是 (2k+1)/64，所以叶片 G 与接收体权重（2G/ΣG、cos/Σcos）改为对旋转后的方向**解析计算**（`CanopyG`），不再查 `diffuseG[]` 表。各向同性天空下权重和仍恒为 1。
-- `HISTREAM_VOXEL_DIRROT=rot-all` 目前等同 `rot`。
+- `STREAM_ENGINE_VOXEL_DIRROT=rot-all` 目前等同 `rot`。
 
 没有做 VoxelEB 短波散射（B3）：它的方向场在体元间按下标交换，只能所有体元共用同一个旋转；而默认只有 1 阶，全局旋转只是把同一套 64 方向格点整体转一个角度，射线效应的图样同样存在，没有平均效果。要真有收益必须 K 个全局旋转各跑一遍完整散射再平均（耗时 ×K，核表还要换成两个旋转之间的核），风险/收益比不合适，留作后续。
 
@@ -55,7 +55,7 @@
 3. 各向同性天空 + 平坦土壤：三种模式的亮温都是 250.600769 K，远场起伏 ~1e-4 K（离线检查中权重和 Σw[y>0] = 1，误差 0）。
 4. forest（VoxelEB）rot：能量平衡 19 次迭代收敛（基线 20），10.5 µm 亮温均值 307.8388 vs 307.8400 K，逐体元温度相对差 99 分位 0.6%、最大 1.8%；urban_block rot：反射率/亮温均值与基线差 ≤1e-4。
 
-`rot` 的代价是耗时（因此不作默认，由用户按需开启）：随机旋转破坏同一 warp 内射线方向的一致性，GPU 空闲时实测 forest 单次 TIR 28 → 61 ms（总耗时 4.4 → 4.8 s，+9%），urban_block VoxelRT 漫射 235 → 355 ms（总耗时 +10%），短波散射不变，显存不变。把解析 G 换成 32 点表插值没有提速（表插值在 μ→1 的端点相对误差可达 17%，已放弃）。开启：`control.voxelDirectionRotation = "rot"` 或 `$env:HISTREAM_VOXEL_DIRROT='rot'`。折中：`control.voxelDirectionRotationBlock`（1/2/4/8/16，缺省 1）或 `HISTREAM_VOXEL_DIRROT_BLOCK=n` 让 n³ 体元块共用一个旋转以恢复相干性——TIR 单次 61 → 57（n=2）/ 41（n=4）/ 37 ms（n=8）；但离线点源检验中 5×5 滤波误差随块变大而回升（a=0.5,h=3：VoxelRT 1.11 → 1.69（n=4）、TIR 2.06 → 2.43，已不优于旧版方位随机化）。
+`rot` 的代价是耗时（因此不作默认，由用户按需开启）：随机旋转破坏同一 warp 内射线方向的一致性，GPU 空闲时实测 forest 单次 TIR 28 → 61 ms（总耗时 4.4 → 4.8 s，+9%），urban_block VoxelRT 漫射 235 → 355 ms（总耗时 +10%），短波散射不变，显存不变。把解析 G 换成 32 点表插值没有提速（表插值在 μ→1 的端点相对误差可达 17%，已放弃）。开启：`control.voxelDirectionRotation = "rot"` 或 `$env:STREAM_ENGINE_VOXEL_DIRROT='rot'`。折中：`control.voxelDirectionRotationBlock`（1/2/4/8/16，缺省 1）或 `STREAM_ENGINE_VOXEL_DIRROT_BLOCK=n` 让 n³ 体元块共用一个旋转以恢复相干性——TIR 单次 61 → 57（n=2）/ 41（n=4）/ 37 ms（n=8）；但离线点源检验中 5×5 滤波误差随块变大而回升（a=0.5,h=3：VoxelRT 1.11 → 1.69（n=4）、TIR 2.06 → 2.43，已不优于旧版方位随机化）。
 
 ## 5. 开关与诊断
 
@@ -63,14 +63,14 @@
 
 | 工程字段（`control.`） | 环境变量 | 取值 | 缺省 |
 |---|---|---|---|
-| `voxelDirectionRotation` | `HISTREAM_VOXEL_DIRROT` | `"legacy"` / `"rot"`（环境另接受 `rot-all`、`off/0/false/fixed`） | `legacy` |
-| `voxelDirectionRotationBlock` | `HISTREAM_VOXEL_DIRROT_BLOCK` | 1 / 2 / 4 / 8 / 16（rot 时 n³ 体元块共用一个旋转） | 1 |
-| `voxelEmptySkip` | `HISTREAM_VOXEL_SKIP` | 布尔 / `on` `off` | `true`（on） |
-| `voxelProxyGeometry` | `HISTREAM_VOXEL_PROXY` | `"full"` / `"position"` / `"positionNoIndex"` | `positionNoIndex`（输出与 `full` 逐位相同，见 `docs/voxel-proxy-geometry.md`） |
-| — | `HISTREAM_VOXEL_PROXY_STATS` | `1` | 关；打印 `PROXY_GEOMETRY`、每个网格的 `PROXY_BLAS`（三角形数、顶点字节、BLAS 与 scratch 大小） |
-| — | `HISTREAM_VOXEL_PASS_TIMING` | `1` | 关；打印各阶段累计耗时（VoxelEB 另有单次最快 `minCallMs` 与短波散射分阶段） |
-| — | `HISTREAM_VOXEL_MERGE_STATS` | `1` / `only` | 关；打印两级体元潜力表（只读，已搁置，见下） |
-| — | `HISTREAM_VOXEL_TEST_RADIANCE_VOXELS` | 整数 N ≥ 实际体元数 | 关；仅测试：VoxelEB 辐射缓冲按 N 个体元布局，用小场景检验超过 2³² 条目的 64 位下标（结果必须与正常运行逐位相同；缓冲按 N×792 B 分配，注意显存） |
+| `voxelDirectionRotation` | `STREAM_ENGINE_VOXEL_DIRROT` | `"legacy"` / `"rot"`（环境另接受 `rot-all`、`off/0/false/fixed`） | `legacy` |
+| `voxelDirectionRotationBlock` | `STREAM_ENGINE_VOXEL_DIRROT_BLOCK` | 1 / 2 / 4 / 8 / 16（rot 时 n³ 体元块共用一个旋转） | 1 |
+| `voxelEmptySkip` | `STREAM_ENGINE_VOXEL_SKIP` | 布尔 / `on` `off` | `true`（on） |
+| `voxelProxyGeometry` | `STREAM_ENGINE_VOXEL_PROXY` | `"full"` / `"position"` / `"positionNoIndex"` | `positionNoIndex`（输出与 `full` 逐位相同，见 `docs/voxel-proxy-geometry.md`） |
+| — | `STREAM_ENGINE_VOXEL_PROXY_STATS` | `1` | 关；打印 `PROXY_GEOMETRY`、每个网格的 `PROXY_BLAS`（三角形数、顶点字节、BLAS 与 scratch 大小） |
+| — | `STREAM_ENGINE_VOXEL_PASS_TIMING` | `1` | 关；打印各阶段累计耗时（VoxelEB 另有单次最快 `minCallMs` 与短波散射分阶段） |
+| — | `STREAM_ENGINE_VOXEL_MERGE_STATS` | `1` / `only` | 关；打印两级体元潜力表（只读，已搁置，见下） |
+| — | `STREAM_ENGINE_VOXEL_TEST_RADIANCE_VOXELS` | 整数 N ≥ 实际体元数 | 关；仅测试：VoxelEB 辐射缓冲按 N 个体元布局，用小场景检验超过 2³² 条目的 64 位下标（结果必须与正常运行逐位相同；缓冲按 N×792 B 分配，注意显存） |
 
 `control.voxelDirectionRotation` 取其他值时引擎报错退出；块边长取最近的 1/2/4/8/16。位定义在 `src/base/voxelflags.h` 与 `shader/voxel_flags.glsl`，经推送常量 `voxelFlags` 传入（VoxelEB 复用原来未使用的 `maxIteration` 位置，VoxelRT 末尾追加；`VOXEL_FLAG_VALID` 位保证新旧着色器/可执行文件混用时按旧行为）。
 
@@ -98,7 +98,7 @@ RayTracing 的 NaN 样本来自 `sampleHemisphereCosine` 对微小负数开根�
 
 设想：`setting.scale` 为细格边长，新增 `setting.fixscale` = k·scale（k = 2/4/8）为粗格边长，粗格只用在 k³ 块内均质的区域，表面与异质处保留细格；k = 1（缺省）即关闭。先做合并潜力统计，未改任何着色器，缺省输出与基线逐位相同。
 
-**统计工具**：`src/base/voxelmerge_stats.h`，在体元化之后由 `voxeleb.cpp` / `voxelrt.cpp` 调用。`HISTREAM_VOXEL_MERGE_STATS=1` 打印 `VOXEL_MERGE*` 表并继续运行，`=only` 打印后立即退出；不设变量时无作用。
+**统计工具**：`src/base/voxelmerge_stats.h`，在体元化之后由 `voxeleb.cpp` / `voxelrt.cpp` 调用。`STREAM_ENGINE_VOXEL_MERGE_STATS=1` 打印 `VOXEL_MERGE*` 表并继续运行，`=only` 打印后立即退出；不设变量时无作用。
 
 **可合并的条件（严格）**：对齐的 k³ 块内全部细格被占据；类型、光谱、热、冠层、生化、气动编号及 HEX 模型相同；密度（HEX rho、几何叶密度或冠层密度）与三轴聚集指数的相对离散 (max−min)/mean ≤ 容差。只有浊介质（冠层 `structureType` 0，雾/火焰 2/3）可合并；刚性植被、土壤、建筑、水体保持表面细格。
 
@@ -143,7 +143,7 @@ RayTracing 的 NaN 样本来自 `sampleHemisphereCosine` 对微小负数开根�
 | `DIRROT=legacy` + `SKIP=off` | forest 6/6、urban_block 2/2 与**最初的基线可执行文件**逐位相同 |
 | VoxelRT 平地土壤 3200×3200 m、1 m 体元（10.2 M 体元，超过旧上限 7.67 M，n_wave=3） | 旧引擎静默给出错误结果（660 nm 反射率 0.1265、10.5 µm 亮温 302.73 K）；新引擎 0.16301 / 0.20455 / 303.574 K，与 64×64 m 小场景逐位一致（均为 0.163007 / 0.204549 / 303.5744）；漫射 236 ms |
 | VoxelRT 4000×4000 m（16 M 体元） | 0.163007 / 0.204549 / 303.5744 K，漫射 368 ms，墙钟 8 s |
-| VoxelEB 虚拟 50 M 与 70 M 体元（测试开关 `HISTREAM_VOXEL_TEST_RADIANCE_VOXELS=N`：辐射缓冲按 N 个体元布局，天空缓存与图像环境槽的偏移超过 2³² 条目；分配 39.6 GB 与 55.4 GB） | forest 的全部输出与正常运行逐位相同 |
+| VoxelEB 虚拟 50 M 与 70 M 体元（测试开关 `STREAM_ENGINE_VOXEL_TEST_RADIANCE_VOXELS=N`：辐射缓冲按 N 个体元布局，天空缓存与图像环境槽的偏移超过 2³² 条目；分配 39.6 GB 与 55.4 GB） | forest 的全部输出与正常运行逐位相同 |
 | VoxelEB 4 M 体元、800 个波段（辐射缓冲 15.9 GB） | 正常完成，墙钟 5.8 s |
 | 守卫：`tools/test-voxel-limits.cpp`（目标 `histream_voxel_limits_tests`，读本机设备限制，不分配显存） | 恰在上限不报错、超 1 个体元报错且信息含体元数与上限：全部通过；整机运行时的 VoxelRT 100 波段 4 M 体元与 VoxelEB 辐射缓冲 119 GB 分配失败（测试开关）均给出明确错误并以状态 3 退出 |
 

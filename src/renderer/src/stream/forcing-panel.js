@@ -43,7 +43,7 @@ const SOIL_UNITS = ['m3 m-3', '%', 'kg m-2']
 // cumulative 自重置时刻起的累计（后两者用能量单位）。
 const STATE_KINDS = { instant: '瞬时', previous: '保持到下一记录' }
 const FLUX_KINDS = { instant: '瞬时', interval_mean: '时段平均', accumulated: '时段累积', cumulative: '自重置累计' }
-const STAMPS = { instant: '时刻', interval_start: '时段起点', interval_end: '时段终点', interval_mid: '时段中点' }
+const STAMPS = { instant: '采样时刻', interval_start: '时段起点', interval_end: '时段终点', interval_mid: '时段中点' }
 const TIME_FORMATS = { iso8601: 'ISO 8601', epoch_seconds: '纪元秒', epoch_milliseconds: '纪元毫秒', yyyymmddhh: 'YYYYMMDDHH', yyyymmddhhmm: 'YYYYMMDDHHMM' }
 const FORM_NAMES = { gridded: '网格', station: '站点' }
 // 辐射类变量：向下短波、向下长波（共用 kind/stamp 的联动规则）
@@ -115,6 +115,11 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
     loading: false, token: 0, result: null, stale: false, busy: '', status: null, presets: new Map()
   }
   const form = () => getForm().temperature
+  const projectPath = () => getProject()?.path || ''
+  const currentRequest = () => {
+    const token = state.token, requestForm = getForm(), path = projectPath()
+    return () => token === state.token && requestForm === getForm() && path === projectPath()
+  }
 
   // ---------- state <-> scene ----------
   // 判断 document 是否与预设 name 等价（忽略 preset 字段），用于决定能否回写成预设名。
@@ -147,8 +152,10 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
   function syncFromForm() {
     const value = form().forcing?.metadata
     const key = canonical(value)
-    if (state.initialized && key === state.committedKey) return
-    Object.assign(state, { initialized: true, committedKey: key, working: null, path: '', dirty: false, result: null, stale: false, status: null, token: state.token + 1 })
+    const currentForm = getForm(), path = projectPath()
+    if (state.initialized && key === state.committedKey && state.form === currentForm && state.projectPath === path) return
+    Object.assign(state, { initialized: true, committedKey: key, form: currentForm, projectPath: path,
+      working: null, path: '', dirty: false, result: null, stale: false, status: null, busy: '', loading: false, token: state.token + 1 })
     if (value === undefined || value === null || value === '') Object.assign(state, { type: 'era5', base: 'era5' })
     else if (isPreset(value)) Object.assign(state, { type: value, base: value })
     else if (typeof value === 'string') Object.assign(state, { type: 'custom', base: null, path: value })
@@ -164,30 +171,30 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
   // 注意：用 token 防止过期响应覆盖较新的选择；失败时在 state.status 显示错误。
   // Fill `working` from the stored value (preset name, metadata file path or default ERA5).
   async function load() {
-    const token = ++state.token
+    state.token += 1
+    const isCurrent = currentRequest()
+    const path = state.path
+    let base = state.base, type = state.type
     state.loading = true; render()
     try {
       let document
-      if (state.path) {
-        const project = getProject()
-        const read = await api.readForcingMetadata({ projectPath: project?.path || '', path: state.path })
-        if (!read.exists) throw new Error(`元数据文件不存在：${state.path}`)
+      if (path) {
+        const read = await api.readForcingMetadata({ projectPath: projectPath(), path })
+        if (!isCurrent()) return
+        if (!read.exists) throw new Error(`元数据文件不存在：${path}`)
         document = read.metadata
-        state.base = isPreset(document.preset) ? document.preset : null
-        state.type = state.base || 'custom'
-        if (state.base) await presetDocument(state.base)
+        base = isPreset(document.preset) ? document.preset : null
+        type = base || 'custom'
+        if (base) await presetDocument(base)
       } else {
-        document = await presetDocument(state.base || 'era5')
-        document.preset = state.base || 'era5'
+        document = await presetDocument(base || 'era5')
+        document.preset = base || 'era5'
       }
-      if (token !== state.token) return
-      state.working = document
-      state.status = null
+      if (isCurrent()) Object.assign(state, { base, type, working: document, status: null })
     } catch (error) {
-      if (token !== state.token) return
-      state.status = { level: 'error', text: error.message }
+      if (isCurrent()) state.status = { level: 'error', text: error.message }
     } finally {
-      if (token === state.token) { state.loading = false; render() }
+      if (isCurrent()) { state.loading = false; render() }
     }
   }
 
@@ -195,28 +202,25 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
   //       其他：丢弃修改，载入对应预设；最后提交并重绘。
   async function chooseType(type) {
     state.token += 1
-    state.type = type; state.result = null; state.stale = false; state.status = null
-    if (type === 'custom') {
-      state.loading = false
-      if (!state.working) { // start from the ERA5 layout
-        try { state.working = await presetDocument(state.base || 'era5') } catch (error) { state.status = { level: 'error', text: error.message }; render(); return }
-      }
-      delete state.working.preset
-      state.working.name = 'custom'
-      state.base = null; state.path = ''; state.dirty = true
-    } else {
-      state.base = type; state.path = ''; state.dirty = false; state.working = null
-      try {
-        const document = await presetDocument(type)
-        state.working = { ...document, preset: type }
-      } catch (error) { state.status = { level: 'error', text: error.message } }
+    const isCurrent = currentRequest(), custom = type === 'custom'
+    state.loading = true; state.busy = ''; state.status = null
+    try {
+      const document = custom ? structuredClone(state.working) || await presetDocument(state.base || 'era5') : await presetDocument(type)
+      if (!isCurrent()) return
+      if (custom) { delete document.preset; document.name = 'custom' }
+      else document.preset = type
+      Object.assign(state, { type, working: document, base: custom ? null : type, path: '', dirty: custom, result: null, stale: false })
+      commit()
+    } catch (error) {
+      if (isCurrent()) state.status = { level: 'error', text: error.message }
+    } finally {
+      if (isCurrent()) { state.loading = false; render() }
     }
-    commit(); render()
   }
 
   // ---------- editing ----------
   // 任何编辑：标记 dirty、使旧的检查结果过期（stale）并提交到场景。
-  const touch = () => { state.dirty = true; state.stale = true; commit() }
+  const touch = () => { state.token += 1; state.loading = false; state.busy = ''; state.dirty = true; state.stale = true; commit() }
   // 若 path 处的单位不在允许列表内，则改为 fallback（缺省取列表首项）。
   function fixUnit(path, units, fallback) {
     const current = getAt(state.working, `${path}.unit`)
@@ -320,6 +324,8 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
   // 输入：metadata（未设置时按 ERA5 数据包产品取 era5-land 或 era5）、projectPath；
   //       站点形态附带 files，网格形态附带 era5.pack。
   async function check() {
+    if (state.busy || state.loading) return
+    const isCurrent = currentRequest()
     const value = currentValue()
     const pack = getPack()
     const stationForm = isStation()
@@ -328,10 +334,13 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
     else if (form().era5?.pack) data.pack = form().era5.pack
     state.busy = 'check'; state.status = null; render()
     try {
-      state.result = await api.checkForcing(data)
-      state.stale = false
-    } catch (error) { state.result = null; state.status = { level: 'error', text: error.message } }
-    state.busy = ''; render()
+      const result = await api.checkForcing(data)
+      if (isCurrent()) { state.result = result; state.stale = false }
+    } catch (error) {
+      if (isCurrent()) { state.result = null; state.status = { level: 'error', text: error.message } }
+    } finally {
+      if (isCurrent()) { state.busy = ''; render() }
+    }
   }
   // 作用：把 working 保存为工程元数据文件（api.saveForcingMetadata → forcing-metadata.json），
   //       成功后 state.path 指向该文件、dirty 清零，并把场景里的 metadata 改写为该路径。
@@ -339,51 +348,60 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
   async function save() {
     const project = getProject()
     if (!project?.path) { state.status = { level: 'error', text: '请先保存工程，再保存工程元数据' }; render(); return }
+    if (state.busy || state.loading || !state.working) return
+    const isCurrent = currentRequest()
     state.busy = 'save'; state.status = null; render()
     try {
-      if (!state.working) await load()
-      const saved = await api.saveForcingMetadata({ projectPath: project.path, metadata: state.working })
+      const saved = await api.saveForcingMetadata({ projectPath: project.path, metadata: structuredClone(state.working) })
+      if (!isCurrent()) return
       state.path = saved.path; state.dirty = false
       commit()
       state.status = { level: 'ok', text: `已保存为工程元数据：${saved.path}` }
-    } catch (error) { state.status = { level: 'error', text: error.message } }
-    state.busy = ''; render()
+    } catch (error) {
+      if (isCurrent()) state.status = { level: 'error', text: error.message }
+    } finally {
+      if (isCurrent()) { state.busy = ''; render() }
+    }
   }
   // 作用：选择并载入外部元数据文件到 working（视为未保存的修改，需“保存为工程元数据”才写入工程）。
   //       state.token 自增以作废进行中的 load()。
   async function importFile() {
+    state.token += 1
+    const isCurrent = currentRequest()
+    state.loading = false; state.busy = 'import'; render()
     try {
       const picked = await api.pick('metadata')
-      if (picked.cancelled) return
+      if (picked.cancelled || !isCurrent()) return
       const read = await api.readForcingMetadata({ import: true, path: picked.path })
-      state.token += 1
-      state.working = read.metadata
-      state.base = isPreset(read.metadata.preset) ? read.metadata.preset : null
-      state.type = state.base || 'custom'
-      if (state.base) { try { await presetDocument(state.base) } catch {} }
-      state.path = ''; state.dirty = true; state.result = null
-      state.status = { level: 'ok', text: `已载入：${read.path}（保存为工程元数据后写入工程）` }
-      commit(); render()
-    } catch (error) { state.status = { level: 'error', text: error.message }; render() }
+      if (!isCurrent()) return
+      const base = isPreset(read.metadata.preset) ? read.metadata.preset : null
+      if (base) { try { await presetDocument(base) } catch {} }
+      if (!isCurrent()) return
+      Object.assign(state, { working: read.metadata, base, type: base || 'custom', path: '', dirty: true, result: null,
+        status: { level: 'ok', text: `已载入：${read.path}（保存为工程元数据后写入工程）` } })
+      commit()
+    } catch (error) {
+      if (isCurrent()) state.status = { level: 'error', text: error.message }
+    } finally {
+      if (isCurrent()) { state.busy = ''; render() }
+    }
   }
   // 作用：丢弃所有修改，把 working 还原为所基于的预设（无预设基础则什么也不做）。
-  async function reset() {
-    if (!state.base) return
-    state.path = ''; state.dirty = false; state.working = null; state.result = null
-    state.working = { ...(await presetDocument(state.base)), preset: state.base }
-    commit(); render()
+  function reset() {
+    if (state.base) void chooseType(state.base)
   }
   // 作用：选择站点 CSV 文件并追加到 temperature.forcing.files（去重）；使旧检查结果过期。
   async function addStationFiles() {
+    const isCurrent = currentRequest()
     try {
       const picked = await api.pick('station')
-      if (picked.cancelled) return
+      if (picked.cancelled || !isCurrent()) return
       const temperature = form()
       const files = [...(temperature.forcing?.files || [])]
       for (const path of picked.paths || [picked.path]) if (!files.includes(path)) files.push(path)
       temperature.forcing = { ...(temperature.forcing || {}), files }
       state.stale = true; commit(); render()
-    } catch (error) { state.status = { level: 'error', text: error.message }; render() }
+    } catch (error) { if (isCurrent()) { state.status = { level: 'error', text: error.message }; render() } }
   }
 
   // ---------- events ----------

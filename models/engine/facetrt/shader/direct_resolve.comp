@@ -7,7 +7,7 @@
 //   3. 按（depthBits, cameraSide）取最近片元，累加 visibleCounts
 // 数据流：visibility.frag 写 records/pixelCounts → 本着色器 → totalCounts/visibleCounts（binding 4/5，由主机读回，visible/total 即该侧在此视角下的可见比例）
 // 注意：每个线程负责一个像素；同深度时用 cameraSide 最小者，保证结果与 GPU 调度顺序无关
-// 注意：MAX_FRAGMENTS 必须不小于主机配置的 HISTREAM_FACET_RASTER_LAYERS
+// 注意：MAX_FRAGMENTS 必须不小于主机配置的 STREAM_ENGINE_FACET_RASTER_LAYERS
 // ==========================================================================
 
 #version 460

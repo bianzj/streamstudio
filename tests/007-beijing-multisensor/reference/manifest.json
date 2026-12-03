@@ -4,7 +4,7 @@
   "files": [
     "components.tif",
     "components.json",
-    "scene_summary.json",
+    "parent_scene_summary.json",
     "landsat89_optical.tif (float16)",
     "landsat89_tir_bt.tif (float32)",
     "modis_optical.tif (float16)",

@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
@@ -91,15 +90,10 @@ std::vector<std::string> readLines(const fs::path& file)
 // Time stamp -> hours since 1970-01-01 UTC.
 bool parseTime(const std::string& text, const std::string& format, double offsetHours, double& hours)
 {
-    const auto seconds = [&](int y, int mo, int d, int h, int mi, double s) {
-        if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 24 || mi < 0 || mi > 59 || s < 0 || s >= 61) return false;
-        hours = (static_cast<double>(daysFromCivil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d))) * 86400.0 + h * 3600.0 + mi * 60.0 + s) / 3600.0 - offsetHours;
-        return true;
-    };
     if (format == "epoch_seconds" || format == "epoch_milliseconds") {
         char* end = nullptr;
         const double value = std::strtod(text.c_str(), &end);
-        if (end == text.c_str() || *end != '\0') return false;
+        if (end == text.c_str() || *end != '\0' || !std::isfinite(value)) return false;
         hours = value / (format == "epoch_seconds" ? 3600.0 : 3600000.0);
         return true;
     }
@@ -107,34 +101,14 @@ bool parseTime(const std::string& text, const std::string& format, double offset
         const size_t digits = format == "yyyymmddhh" ? 10 : 12;
         if (text.size() != digits || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; })) return false;
         const auto part = [&](size_t at, size_t n) { return std::atoi(text.substr(at, n).c_str()); };
-        return seconds(part(0, 4), part(4, 2), part(6, 2), part(8, 2), digits == 12 ? part(10, 2) : 0, 0);
+        const UtcTime time{part(0, 4), part(4, 2), part(6, 2), part(8, 2), digits == 12 ? part(10, 2) : 0, 0};
+        if (!validCivilTime(time)) return false;
+        hours = secondsFromUtc(time) / 3600.0 - offsetHours;
+        return true;
     }
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, used = 0;
-    double s = 0;
-    if (std::sscanf(text.c_str(), "%d-%d-%d%n", &y, &mo, &d, &used) != 3) return false;
-    size_t pos = static_cast<size_t>(used);
-    if (pos >= text.size() || (text[pos] != ' ' && text[pos] != 'T')) return false;
-    ++pos;
-    if (std::sscanf(text.c_str() + pos, "%d:%d%n", &h, &mi, &used) != 2) return false;
-    pos += static_cast<size_t>(used);
-    if (pos < text.size() && text[pos] == ':') {
-        int n = 0;
-        if (std::sscanf(text.c_str() + pos + 1, "%lf%n", &s, &n) != 1) return false;
-        pos += 1 + static_cast<size_t>(n);
-    }
-    double zone = offsetHours;
-    if (pos < text.size()) {
-        const std::string rest = trim(text.substr(pos));
-        if (rest == "Z" || rest == "z") zone = 0;
-        else if (rest[0] == '+' || rest[0] == '-') {
-            int zh = 0, zm = 0;
-            const int parts = std::sscanf(rest.c_str() + 1, "%d:%d", &zh, &zm);
-            if (parts < 1) { if (std::sscanf(rest.c_str() + 1, "%2d%2d", &zh, &zm) < 1) return false; }
-            zone = (rest[0] == '-' ? -1.0 : 1.0) * (zh + zm / 60.0);
-        } else return false;
-    }
-    if (!seconds(y, mo, d, h, mi, s)) return false;
-    hours += offsetHours - zone;  // `seconds` subtracted the configured offset; the string's own zone wins
+    double seconds = 0;
+    if (!parseForcingTimestamp(text, offsetHours, false, seconds)) return false;
+    hours = seconds / 3600.0;
     return true;
 }
 
@@ -401,15 +375,17 @@ bool StationSource::available(const std::string& variable) const
 }
 
 // 作用：单个站点的某通道记录能否覆盖 [firstHour, lastHour]（站点没有该通道返回 false 且 why 为空）。
-// 判定同 recordsCover（forcing_resample.cpp）：通量类要求每个小时都落在记录时段内，瞬时类要求两端有记录且缺口不超过最大缺口。
+// 判定同 recordsCover（forcing_resample.cpp），瞬时辐射按前一小时中点检查。
 bool StationSource::stationCovers(const Station& station, const std::string& key, int64_t firstHour, int64_t lastHour, std::string& why) const
 {
     const auto found = station.channels.find(key);
     if (found == station.channels.end()) return false;
     const ForcingChannel& channel = *channelOf(key);
-    const bool flux = (key == "sw" || key == "lw") && channel.kind != "instant";
+    const bool radiation = key == "sw" || key == "lw";
+    const bool flux = radiation && channel.kind != "instant";
+    const double shift = radiation && !flux ? kInstantRadiationShiftHours : 0.0;
     const double step = stepOf(station, key);
-    return recordsCover(channel, step, found->second.times, flux, forcingMaxGap(meta_.maxGapHours, step), firstHour, lastHour, why);
+    return recordsCover(channel, step, found->second.times, flux, forcingMaxGap(meta_.maxGapHours, step), firstHour, lastHour, why, shift);
 }
 
 // 模块：检查 [firstHour, lastHour] 是否被数据覆盖。每个标准量所需的每个通道，
@@ -482,7 +458,7 @@ void StationSource::load(const std::vector<std::string>& variables, double, doub
                                stations_[s].latitude, stations_[s].longitude, firstHour, lastHour, result);
             else if (fluxChannel) {
                 std::vector<double> shifted(series.times);
-                for (auto& t : shifted) t += 0.5;
+                for (auto& t : shifted) t += kInstantRadiationShiftHours;
                 resampleInstant(shifted, series.values, firstHour, lastHour, maxGap, result);
                 report_.warn("瞬时短波/长波的重采样不守恒（variables." + std::string(key == "sw" ? "shortwaveDown" : "longwaveDown") + ".kind = instant）");
             } else if (channel.kind == "previous") {

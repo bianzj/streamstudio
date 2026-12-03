@@ -226,7 +226,7 @@ void logPixelEbConvergence(size_t nodeIndex, const PixelEbNodeConvergence& node,
 {
     const auto report = pixelEbConvergenceJson(nodeIndex, node, maxUnconvergedFraction);
     std::cout << "STREAM_ENERGY_CONVERGENCE\t" << report.Format(CPLJSONObject::PrettyFormat::Plain) << std::endl;
-    if (node.status != stream_engine::EnergyConvergence::Passed) {
+    if (node.status != stream_engine::EnergyConvergence::Passed && node.totalUnits > 0) {
         log(std::string(node.status == stream_engine::EnergyConvergence::Aborted ? "错误：" : "警告：") +
             "能量平衡节点 " + formatUtc(node.time) + " 有 " + std::to_string(node.failedUnits) + " / " +
             std::to_string(node.totalUnits) + " 个像元未收敛");
@@ -356,7 +356,9 @@ void writePixelEbProducts(const ImageConfig& config, const Grid& grid,
         temperatureInfo.Add("iceMeltPixels", static_cast<GInt64>(diagnostics.iceMeltPixels));
         temperatureInfo.Add("iceMeltMeanFluxWm2", diagnostics.iceMeltPixels ? diagnostics.iceMeltSum / diagnostics.iceMeltPixels : 0.0);
     }
-    if (!ebProducts.convergenceNodes.empty() &&
+    if (diagnostics.solvedPixels == 0 && diagnostics.waterPixels == 0)
+        temperatureInfo.Add("warning", "No valid energy-balance temperature pixels at the overpass");
+    else if (!ebProducts.convergenceNodes.empty() &&
         ebProducts.convergenceNodes.back().status == stream_engine::EnergyConvergence::Warning)
         temperatureInfo.Add("warning", std::to_string(ebProducts.convergenceNodes.back().failedUnits) +
                                            " energy-balance pixels did not converge at the overpass (finite estimates have eb_fluxes band converged = 0)");

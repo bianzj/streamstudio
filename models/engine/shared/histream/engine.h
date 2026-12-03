@@ -3,7 +3,7 @@
 // 功能：声明 Engine——histream 可执行程序的顶层调度器，按模式（Mode）创建并驱动
 //       RayTracing / VoxelEB / VoxelRT / FacetRT / FacetEB 五种后端。
 // 主要模块：
-//   1. 条件编译：HISTREAM_ENABLE_FACET（默认 1）决定是否编译 Facet 后端
+//   1. 条件编译：STREAM_ENGINE_ENABLE_FACET（默认 1）决定是否编译 Facet 后端
 //   2. Engine 公共接口：input（解析模式与工程）→ init（建立后端对象）→ create（建 Vulkan/CPU 资源）
 //      → run（执行并返回退出码）→ destroy（释放）
 //   3. 私有成员：当前模式、输入/输出路径、AppSetting（GPU/后端选择）、FileIO，
@@ -28,12 +28,12 @@
 #include "appsetting.h"
 #include "../compute/run_options.h"
 #include "../io/fileio.h"
-// CMake defines HISTREAM_ENABLE_FACET=0 when the Facet backends are not compiled
-// (option HISTREAM_ENABLE_FACET=OFF); other build setups keep them enabled.
-#ifndef HISTREAM_ENABLE_FACET
-#define HISTREAM_ENABLE_FACET 1
+// CMake defines STREAM_ENGINE_ENABLE_FACET=0 when the Facet backends are not compiled
+// (option ENGINE_ENABLE_FACET=OFF); other build setups keep them enabled.
+#ifndef STREAM_ENGINE_ENABLE_FACET
+#define STREAM_ENGINE_ENABLE_FACET 1
 #endif
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
 #include "../../facetrt/facetrt.h"
 #include "../../faceteb/faceteb.h"
 #endif
@@ -84,7 +84,7 @@ private:
     bool m_nativeCpu = false;
     int m_nativeCpuThreads = 1;
     std::unique_ptr<Geometry> m_nativeCpuGeometry;
-#if HISTREAM_ENABLE_FACET
+#if STREAM_ENGINE_ENABLE_FACET
     std::shared_ptr<Facetrt>    m_pFacetrt;
     std::shared_ptr<FacetrtIO>  m_pFacetrtio;
     std::shared_ptr<Faceteb>    m_pFaceteb;

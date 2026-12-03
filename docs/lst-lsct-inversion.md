@@ -1,6 +1,6 @@
 # 地表温度与组分温度反演：方法与接口
 
-状态：算法与接口说明（2026-10-30）。本文说明 STREAM / HiStream 体系里的 **LST（地表温度）** 与 **LSCT（地表组分温度）** 反演：算法由 LS4T（`C:\work\ls4t`）承担，STREAM 提供影像级观测算子与像元产品，HiStream 提供三维样本与 OSSE 真值。STREAM 引擎与 Stream Studio 工作台已内建**以 STREAM 正向模型为观测算子**的同化（第 7 节，`assimilation` 配置块、工作台“运行方式 → 同化”，雅可比由模型内置的可微算子给出）与 LST / LSCT 影像反演（第 6 节，`inversion` 配置块）；卫星级分裂窗与多传感器产品链仍由 LS4T 承担，`python/stream-inv/examples/autograd-demo/` 是单像元可微原型。本文逐项标注实际状态，不把规划能力写成已有功能。
+状态：算法与接口说明（2026-10-30）。本文说明 STREAM / stream-engine 体系里的 **LST（地表温度）** 与 **LSCT（地表组分温度）** 反演：算法由 LS4T（`C:\work\ls4t`）承担，STREAM 提供影像级观测算子与像元产品，stream-engine 提供三维样本与 OSSE 真值。STREAM 引擎与 Stream Studio 工作台已内建**以 STREAM 正向模型为观测算子**的同化（第 7 节，`assimilation` 配置块、工作台“运行方式 → 同化”，雅可比由模型内置的可微算子给出）与 LST / LSCT 影像反演（第 6 节，`inversion` 配置块）；卫星级分裂窗与多传感器产品链仍由 LS4T 承担，`python/stream-inv/examples/autograd-demo/` 是单像元可微原型。本文逐项标注实际状态，不把规划能力写成已有功能。
 
 物理推导与公式见[模型理论手册第 15 章](theory-manual.md#15-地表温度与组分温度反演)；界面与输入输出说明见[模型使用手册 5.3 节](user-manual.md#53-地表温度与组分温度反演lst--lsct)。需求与精度目标见 [stream-lst-lsct-requirements.md](stream-lst-lsct-requirements.md)，可微同化路线见 [stream-differentiable-assimilation](superpowers/plans/2026-10-27-stream-differentiable-assimilation.md)。
 
@@ -8,7 +8,7 @@
 
 | 角色 | 承担 | 主要输出 |
 |---|---|---|
-| HiStream | 三维场景高保真正向模拟、样本生成、OSSE 真值 | “参数—观测”对、四组分温度真值、方向亮温、光学 BRF |
+| stream-engine | 三维场景高保真正向模拟、样本生成、OSSE 真值 | “参数—观测”对、四组分温度真值、方向亮温、光学 BRF |
 | STREAM | 影像级观测算子 `H(x)`：RT 组分温度 → 亮温；EB 气象驱动 → 组分温度 → 亮温 | 各波段亮温、方向温度、组分温度、能量通量 |
 | LS4T | 卫星观测的影像级反演：分裂窗 LST、多角度/窗口 LSCT、归一化、降尺度、产品与 QA | L2LST / L2LSCT 及 L3N / L3C / L4A 产品 |
 | STREAM-NET | 正向亮温残差修正（5 m 城市/航空域，推理尚未接入） | 修正后的模拟亮温，不是反演算子 |
@@ -159,7 +159,7 @@ J(x) = Σ_j (y_j − h_j(x))² / σ_j² + (x − x_b)ᵀ B⁻¹ (x − x_b)
 
 ## 9. 验证要求
 
-1. **OSSE**：HiStream 三维样本 → 加噪声 → 反演 → 与真值比较，给出分地类、分几何精度的偏差/RMSE 与条件数分布；
+1. **OSSE**：stream-engine 三维样本 → 加噪声 → 反演 → 与真值比较，给出分地类、分几何精度的偏差/RMSE 与条件数分布；
 2. **闭合检查**：反演结果回代 STREAM 正向，残差应在观测噪声量级；
 3. **交叉传感器**：同一时次不同传感器 LST 一致性，在统一发射率、大气与几何后比较；
 4. **图级验证**：除点位 RMSE，还要有图级偏差、空间结构（不出现椒盐噪声）和 QA 有效率；晴空有效率 ≥ 95%；
@@ -170,6 +170,6 @@ J(x) = Σ_j (y_j − h_j(x))² / σ_j² + (x − x_b)ᵀ B⁻¹ (x − x_b)
 1. 首个观测源：Landsat（单视角、2 波段）、Sentinel-3 SLSTR（双视角）还是 UAV 多角度；
 2. 发射率来源：NBEM / ASTER / JPL 库 / 固定值，由谁提供并如何记录；
 3. 大气：外部大气校正产品，还是 STREAM 内接 MODTRAN LUT（`assets/atmosphere/simple_modtran_lut.csv`）；
-4. LSCT 验证数据：UAV 多角度实测，还是先用 HiStream 样本做 OSSE；
+4. LSCT 验证数据：UAV 多角度实测，还是先用 stream-engine 样本做 OSSE；
 5. LST 定义：方向性温度还是归一化到天底，产品对标哪一家外部产品；
-6. 联合同化：LAI / 土壤水分是否进入 `inversion` 块的控制变量，还是只在 LS4T 与 HiStream 一侧完成。
+6. 联合同化：LAI / 土壤水分是否进入 `inversion` 块的控制变量，还是只在 LS4T 与 stream-engine 一侧完成。

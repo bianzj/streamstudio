@@ -1,4 +1,4 @@
-"""HiStream Sobol point pairs, camera jitter, and adaptive sample budgets."""
+"""stream-engine Sobol point pairs, camera jitter, and adaptive sample budgets."""
 from __future__ import annotations
 
 import jax.numpy as jnp

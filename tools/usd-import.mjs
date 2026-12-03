@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：usd-import.mjs
-// 功能：把 histream-usd 清单（manifest：OBJ 几何、网格组材料、实例放置）转换为 Stream Studio 工程的
+// 功能：把 stream-engine USD 清单（manifest：OBJ 几何、网格组材料、实例放置）转换为 Stream Studio 工程的
 //   对象列表（configuration.objects.items），是 usd-export.mjs 的逆过程。
 // 主要模块：
 //   1. 小工具：simplify（名称归一化：小写并去掉非字母数字，用于宽松匹配）、round（6 位小数）、
@@ -15,10 +15,10 @@
 // 约定：placement 的 north/east 为场景坐标，y 为 USD 高度；写位置文件时 高度 = y - 该点地形高度；
 //   单个对象最多保留 100000 个实例（MAX_INSTANCES），超出的丢弃并给警告。
 // 关系：manifest 由 USD 读取端生成（本文件之外，待核对）；字段名与 usd-export.mjs 写出的
-//   histream:* 自定义属性对应（objectName、objectType、spectralName、materialName 等）。
+//   stream:* 自定义属性对应（objectName、objectType、spectralName、materialName 等）。
 // ==========================================================================
 
-// Turns a histream-usd manifest (OBJ files + placements) into the object list of a Stream Studio project.
+// Turns a stream-engine USD manifest (OBJ files + placements) into the object list of a Stream Studio project.
 import { normalizeProject } from '../src/renderer/src/project-schema.js'
 
 const simplify = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '')
@@ -36,10 +36,11 @@ function isPrimitiveItem(item) {
     || (item.type === 'Water' && item.sourceKind === 'prim')
 }
 
-// 作用：读取 manifest.histream.project 中导出时嵌入的工程 JSON 并规范化；缺失或解析失败返回 null。
+// 作用：读取 manifest.stream.project 中导出时嵌入的工程 JSON 并规范化；缺失或解析失败返回 null。
 function parseEmbeddedProject(manifest) {
-  if (!manifest.histream?.project) return null
-  try { return normalizeProject(JSON.parse(manifest.histream.project)) } catch { return null }
+  const project = (manifest.stream ?? manifest.histream)?.project
+  if (!project) return null
+  try { return normalizeProject(JSON.parse(project)) } catch { return null }
 }
 
 // 模块：buildProjectFromUsd(baseProject, manifest, options) —— 返回 { project, stats }。

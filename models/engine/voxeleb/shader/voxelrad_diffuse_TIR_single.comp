@@ -73,7 +73,7 @@ layout(local_size_x = GROUP_SIZEX) in;
 #define NUM_VNIR 2001 
 #define NUM_BAND 2002
 
-// 作用：第 k 个漫射方向。旧版：固定 64 方向格点；HISTREAM_VOXEL_DIRROT=rot：按体元哈希的三维随机旋转
+// 作用：第 k 个漫射方向。旧版：固定 64 方向格点；STREAM_ENGINE_VOXEL_DIRROT=rot：按体元哈希的三维随机旋转
 // （gDiffuseRotation，只取决于体元编号与面编号，不随能量平衡迭代变化——TIR 每次迭代都重算，
 // 方向集若变化会让温度不动点抖动）。
 vec3 tirDiffuseDirection(uint k)
@@ -611,7 +611,7 @@ void main()
         {
         // Cosine-weighted hemisphere quadrature for incident longwave.
         // The legacy loop is kept verbatim (default results stay bitwise identical); the rotated
-        // set (HISTREAM_VOXEL_DIRROT=rot) has its own copy.
+        // set (STREAM_ENGINE_VOXEL_DIRROT=rot) has its own copy.
         if(VoxelDirRotEnabled())
         {
             for(uint iangle=0;iangle < DIFFUSE_ANGLE_NUM;iangle++)

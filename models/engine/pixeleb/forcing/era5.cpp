@@ -139,10 +139,22 @@ public:
     }
     std::string textAttribute(int varid, const char* name) const
     {
+        nc_type type = NC_NAT;
         size_t length = 0;
-        if (nc_inq_attlen(id_, varid, name, &length) != NC_NOERR) return "";
-        std::string text(length, '\0');
-        if (nc_get_att_text(id_, varid, name, text.data()) != NC_NOERR) return "";
+        const auto attrError = [&] { return std::runtime_error("读取 NetCDF 时间属性 " + std::string(name) + " 失败：" + utf8FromPath(path_)); };
+        const int status = nc_inq_att(id_, varid, name, &type, &length);
+        if (status == NC_ENOTATT) return "";
+        if (status != NC_NOERR) throw attrError();
+        std::string text;
+        if (type == NC_CHAR) {
+            text.resize(length);
+            if (nc_get_att_text(id_, varid, name, text.data()) != NC_NOERR) throw attrError();
+        } else if (type == NC_STRING && length == 1) {
+            char* value = nullptr;
+            if (nc_get_att_string(id_, varid, name, &value) != NC_NOERR) throw attrError();
+            if (value) text = value;
+            nc_free_string(1, &value);
+        } else throw attrError();
         while (!text.empty() && text.back() == '\0') text.pop_back();
         return text;
     }
@@ -171,18 +183,8 @@ void timeUnits(const std::string& units, double& scale, double& epoch)
     scale = name.rfind("second", 0) == 0 ? 1.0 : name.rfind("minute", 0) == 0 ? 60.0 : name.rfind("hour", 0) == 0 ? 3600.0
           : name.rfind("day", 0) == 0 ? 86400.0 : 0.0;
     if (!scale) throw std::runtime_error("无法识别 ERA5 时间单位：" + units);
-    const char* rest = units.c_str() + since + 7;
-    int year = 0, month = 0, day = 0, consumed = 0;
-    if (std::sscanf(rest, "%d-%d-%d%n", &year, &month, &day, &consumed) != 3) throw std::runtime_error("无法识别 ERA5 时间单位：" + units);
-    rest += consumed;
-    double clock = 0;
-    if (*rest == ' ' || *rest == 'T') {
-        int hour = 0, minute = 0;
-        double second = 0;
-        const int parts = std::sscanf(rest + 1, "%d:%d:%lf", &hour, &minute, &second);
-        if (parts >= 2) clock = hour * 3600.0 + minute * 60.0 + (parts == 3 ? second : 0.0);
-    }
-    epoch = static_cast<double>(daysFromCivil(year, static_cast<unsigned>(month), static_cast<unsigned>(day))) * 86400.0 + clock;
+    if (!parseForcingTimestamp(std::string_view(units).substr(since + 7), 0, true, epoch))
+        throw std::runtime_error("无法识别 ERA5 时间单位：" + units);
 }
 
 // 模块：规则坐标轴（经度或纬度）。first 为首格点坐标（度），step 为间隔（度，纬度可为负，
@@ -221,7 +223,6 @@ struct FileScan {
 struct Names {
     std::vector<std::string> time{"valid_time", "time"}, latitude{"latitude", "lat"}, longitude{"longitude", "lon"};
     std::string timeUnits;       // overrides the units attribute
-    bool strictHours = false;    // metadata-driven packs: records must be on whole hours
     std::set<std::string> orography{"z"};
 };
 
@@ -251,10 +252,21 @@ FileScan scanFile(const NcFile& file, const Names& names, const std::vector<std:
             throw std::runtime_error("无法读取 ERA5 时间变量的维度：" + utf8FromPath(file.path()));
         double scale = 0, epoch = 0;
         timeUnits(names.timeUnits.empty() ? file.textAttribute(time, "units") : names.timeUnits, scale, epoch);
-        // DEFERRED[低] 数值: llround 把非整点时刻（如 30 min、三小时步长的半点、带 offset 的累积窗口中点）悄悄吸附到最近整点，可能造成重复小时或错位；calendar 属性也被忽略；建议：|x−round(x)|>1e-3 h 时报错，calendar 非 standard/gregorian/proleptic_gregorian 时报错
+        const std::string calendar = file.textAttribute(time, "calendar");
+        const bool mixedCalendar = calendar.empty() || calendar == "standard" || calendar == "gregorian";
+        if (!mixedCalendar && calendar != "proleptic_gregorian")
+            throw std::runtime_error("不支持 NetCDF 日历 " + calendar + "：" + utf8FromPath(file.path()));
+        const double gregorianStart = secondsFromUtc({1582, 10, 15});
+        const double firstSupported = mixedCalendar ? gregorianStart : secondsFromUtc({1, 1, 1});
+        const double endSupported = secondsFromUtc({9999, 12, 31, 24});
+        if (mixedCalendar && epoch < gregorianStart)
+            throw std::runtime_error("standard/gregorian 日历的时间原点早于 1582-10-15：" + utf8FromPath(file.path()));
         for (const double value : file.readAll(time)) {
-            const double hours = (epoch + value * scale) / 3600.0;
-            if (names.strictHours && std::abs(hours - std::round(hours)) > 1e-3)
+            const double seconds = epoch + value * scale;
+            if (!(seconds >= firstSupported && seconds < endSupported))
+                throw std::runtime_error("NetCDF 时间坐标超出支持范围：" + utf8FromPath(file.path()));
+            const double hours = seconds / 3600.0;
+            if (std::abs(hours - std::round(hours)) > 1e-3)
                 throw std::runtime_error("气象强迫数据的时刻必须是整点（收到 " + formatUtc(hours * 3600.0) + "）；非整点或亚小时数据请先重采样：" + utf8FromPath(file.path()));
             scan.hours.push_back(static_cast<int64_t>(std::llround(hours)));
         }
@@ -527,7 +539,7 @@ std::vector<std::string> legacyWanted()
 }
 
 // 作用：把元数据里声明的时间/经纬度变量别名、时间单位覆盖和地形变量名转成扫描规则 Names。
-// 说明：元数据驱动的数据包要求记录在整点（strictHours）。
+// 说明：网格数据包的记录要求落在 UTC 整点。
 Names namesOf(const ForcingMetadata& meta)
 {
     Names names;
@@ -535,7 +547,6 @@ Names namesOf(const ForcingMetadata& meta)
     names.latitude = meta.latitudeNames;
     names.longitude = meta.longitudeNames;
     names.timeUnits = meta.timeUnits;
-    names.strictHours = true;
     names.orography.clear();
     for (const auto& name : meta.orography.source) names.orography.insert(name);
     return names;
@@ -726,10 +737,7 @@ std::vector<std::string> Pack::channelsFor(const std::vector<std::string>& varia
 }
 
 // 作用：检查通道 key 的原始记录能否覆盖 [firstHour, lastHour]；不能时 gap 写出第一处缺口。
-// 规则：不随时间变化的通道恒覆盖。通量类（sw/lw 且 kind 非 instant）：每个小时 [h−1, h]
-// 须落在某条记录代表的时段内（记录终点由 kind/stamp 决定：previous 或 interval_start 为 t+步长，
-// interval_mid 为 t+步长/2，其余为 t）。
-// 瞬时类：区间两端各需一条记录，且区间内相邻记录间隔不得超过允许的最大缺口 maxGap。
+// 不随时间变化的通道恒覆盖。通量需连续覆盖各小时，瞬时辐射按前一小时中点检查。
 bool Pack::channelCovers(const std::string& key, int64_t firstHour, int64_t lastHour, std::string& gap) const
 {
     const std::string raw = rawName(key);
@@ -738,13 +746,15 @@ bool Pack::channelCovers(const std::string& key, int64_t firstHour, int64_t last
     if (found == sources_.end()) { gap = key + " 不在数据包中"; return false; }
     if (found->second.count(std::numeric_limits<int64_t>::min())) return true;
     const double step = stepOf(key);
-    const bool flux = (key == "sw" || key == "lw") && channel->kind != "instant";
+    const bool radiation = key == "sw" || key == "lw";
+    const bool flux = radiation && channel->kind != "instant";
+    const double shift = radiation && !flux ? kInstantRadiationShiftHours : 0.0;
     std::vector<double> times;
     for (const auto& item : found->second) times.push_back(static_cast<double>(item.first));
-    const auto describe = [&](int64_t hour) { return raw + " 缺少 " + formatUtc(static_cast<double>(hour) * 3600.0) + "（原始记录需包住该时段，记录间隔 " + std::to_string(step) + " h）"; };
+    const auto describe = [&](int64_t hour) { return raw + " 缺少 " + formatUtc((static_cast<double>(hour) - shift) * 3600.0) + "（原始记录需包住该时段，记录间隔 " + std::to_string(step) + " h）"; };
     const double maxGap = forcingMaxGap(meta_.maxGapHours, step);
     // 判定规则与站点源共用 checkRecordsCover；这里只负责把结果写成带原始变量名的提示。
-    const RecordsCoverResult result = checkRecordsCover(*channel, step, times, flux, maxGap, firstHour, lastHour);
+    const RecordsCoverResult result = checkRecordsCover(*channel, step, times, flux, maxGap, firstHour, lastHour, shift);
     using Kind = RecordsCoverResult::Kind;
     switch (result.kind) {
     case Kind::Covered: return true;
@@ -971,6 +981,8 @@ void Pack::loadGeneric(const std::vector<std::string>& variables, int64_t firstH
         auto& output = hourly[key];
         output.assign(hours * frame, kNotANumber);
         std::vector<double> series(times.size()), shifted(times.size()), result;
+        if (fluxChannel && !intervals)
+            std::transform(times.begin(), times.end(), shifted.begin(), [](double hour) { return hour + kInstantRadiationShiftHours; });
         for (size_t cell = 0; cell < frame; ++cell) {
             bool any = false;
             for (size_t r = 0; r < times.size(); ++r) { series[r] = convert(frames[r][cell]); any = any || std::isfinite(series[r]); }
@@ -981,7 +993,6 @@ void Pack::loadGeneric(const std::vector<std::string>& variables, int64_t firstH
                 distributeFlux(fluxRecordsFrom(channel, step, times, series), key == "sw" ? FluxShape::Solar : FluxShape::Smooth, latitude, longitude,
                                firstHour, lastHour, result);
             } else if (fluxChannel) {  // instantaneous irradiance: the hour (h - 1, h] takes the value at h - 0.5
-                for (size_t r = 0; r < times.size(); ++r) shifted[r] = times[r] + 0.5;
                 resampleInstant(shifted, series, firstHour, lastHour, maxGap, result);
             } else if (channel.kind == "previous") {  // zero-order hold
                 result.assign(hours, kNotANumber);

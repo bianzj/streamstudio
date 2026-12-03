@@ -28,12 +28,12 @@
 //   --python           Python 解释器，缺省 C:\work\miniconda\python.exe，其次 PATH 里的 python
 //   --only             只运行列出的运行 id（母工程 id 为 parent，传感器 id 见 sensors.json，角度变体 id 为文件名）
 //   --reuse-parent     <out>/parent/components.tif 已存在时跳过母工程
-//   --write-reference  同时重写案例目录的 reference/（默认不改动已有参考结果）
+//   --write-reference  在空目录完整运行后，更新案例目录的 reference/ 与 results/
 //   --no-analysis      只跑引擎，不做统计与聚合
 // =====================================================================================
 import { spawn, spawnSync } from 'node:child_process'
-import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve, basename } from 'node:path'
+import { cpSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const caseDir = dirname(fileURLToPath(import.meta.url))
@@ -168,14 +168,64 @@ function pickPython(options) {
   throw new Error('找不到带 numpy 与 GDAL(osgeo) 的 Python；请用 --python 指定（GDAL 可用 conda install gdal 或 pip 安装 GDAL 轮子）')
 }
 
+function canonicalDirectory(dir) {
+  if (existsSync(dir) || dirname(dir) === dir) return realpathSync.native(dir)
+  return join(canonicalDirectory(dirname(dir)), basename(dir))
+}
+
+function publishReference(outRoot) {
+  const temp = join(realpathSync.native(caseDir), '.reference-update')
+  // An existing directory may belong to a concurrent refresh or hold an interrupted backup.
+  mkdirSync(temp)
+  const groups = ['results', 'reference']
+  const old = []
+  const installed = []
+  try {
+    for (const group of groups) {
+      cpSync(join(outRoot, group), join(temp, group), { recursive: true })
+    }
+    for (const group of groups) {
+      if (existsSync(join(caseDir, group))) {
+        renameSync(join(caseDir, group), join(temp, `${group}.previous`))
+        old.push(group)
+      }
+      renameSync(join(temp, group), join(caseDir, group))
+      installed.push(group)
+    }
+  } catch (error) {
+    for (const group of installed.reverse()) renameSync(join(caseDir, group), join(temp, group))
+    for (const group of old.reverse()) renameSync(join(temp, `${group}.previous`), join(caseDir, group))
+    rmSync(temp, { recursive: true, force: true })
+    throw error
+  }
+  rmSync(temp, { recursive: true, force: true })
+}
+
 // 作用：主流程。
 // 步骤 1：解析参数、定位引擎；步骤 2：准备输出目录与运行计划；步骤 3：母工程；
 // 步骤 4：各传感器与角度变体；步骤 5：写运行清单并调用 Python 统计；步骤 6：打印摘要。
 async function main() {
   const options = parseArgs(process.argv.slice(2))
+  if (options['write-reference'] && (options.only || options['no-analysis'] || options['reuse-parent'])) {
+    throw new Error('--write-reference 需要完整批次和统计，不能与 --only、--no-analysis 或 --reuse-parent 同用')
+  }
+  const defaultOut = options['write-reference']
+    ? join(caseDir, 'output', `refresh-${Date.now()}`)
+    : join(caseDir, 'output')
+  const outRoot = canonicalDirectory(resolve(options.out || defaultOut))
+  const caseRoot = realpathSync.native(caseDir)
+  const within = (parent) => {
+    const path = relative(parent, outRoot)
+    return path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path)
+  }
+  if (!relative(caseRoot, outRoot) || within(join(caseRoot, 'reference')) || within(join(caseRoot, 'results'))) {
+    throw new Error('--out 请选择独立运行目录')
+  }
+  if (options['write-reference'] && existsSync(outRoot) && readdirSync(outRoot).length > 0) {
+    throw new Error('--write-reference 的 --out 必须为空目录')
+  }
   // 步骤 1
   const { engine, data } = locateEngine(options)
-  const outRoot = resolve(options.out || join(caseDir, 'output'))
   mkdirSync(outRoot, { recursive: true })
   console.log(`引擎：${engine}\n数据：${data}\n输出：${outRoot}`)
   // 步骤 2
@@ -212,18 +262,27 @@ async function main() {
   // 步骤 5
   manifest.finishedAt = new Date().toISOString()
   writeJson(join(outRoot, 'multisensor-manifest.json'), manifest)
-  if (!options['no-analysis'] && manifest.runs.some((run) => run.exitCode === 0)) {
+  const failed = manifest.runs.filter((run) => run.exitCode !== 0)
+  const resultsDir = join(outRoot, 'results')
+  const refreshReference = options['write-reference'] && failed.length === 0
+  if (!options['no-analysis']) {
     const python = pickPython(options)
-    const args = ['-I', join(caseDir, 'raster_tools.py'), 'analyze', join(outRoot, 'multisensor-manifest.json'), '--sensors', join(caseDir, 'sensors.json'), '--results', join(caseDir, 'results')]
-    if (options['write-reference']) args.push('--reference', join(caseDir, 'reference'))
+    const args = ['-X', 'utf8', '-I', join(caseDir, 'raster_tools.py'), 'analyze', join(outRoot, 'multisensor-manifest.json'), '--sensors', join(caseDir, 'sensors.json'), '--results', resultsDir]
+    const stage = refreshReference ? mkdtempSync(join(outRoot, '.reference-')) : null
+    if (stage) args.push('--reference', join(stage, 'reference'))
     const analysis = spawnSync(python, args, { encoding: 'utf8', maxBuffer: 1 << 26 })
     if (analysis.status !== 0) {
       console.log(`统计失败（退出码 ${analysis.status}）：\n${String(analysis.stderr).split('\n').slice(-15).join('\n')}`)
       process.exitCode = 1
-    } else console.log(analysis.stdout)
+    } else {
+      console.log(analysis.stdout)
+      if (stage) {
+        cpSync(resultsDir, join(stage, 'results'), { recursive: true })
+        publishReference(stage)
+      }
+    }
   }
   // 步骤 6
-  const failed = manifest.runs.filter((run) => run.exitCode !== 0)
   const total = manifest.runs.reduce((sum, run) => sum + (run.seconds || 0), 0)
   console.log(`共 ${manifest.runs.length} 次运行，失败 ${failed.length} 次${failed.length ? `（${failed.map((run) => run.id).join('、')}）` : ''}，引擎总耗时 ${total.toFixed(1)} s`)
   if (failed.length) process.exitCode = 1

@@ -1,4 +1,4 @@
-"""Resolve HiStream material samples and STREAM energy-balance spectra."""
+"""Resolve stream-engine material samples and STREAM energy-balance spectra."""
 from typing import NamedTuple
 
 import jax.numpy as jnp
@@ -42,7 +42,7 @@ class ResolvedSpectralMaterial(NamedTuple):
 
 def resolve_spectral_material(material: HiStreamMaterial, wavelength_nm, *, kind="custom", table=None,
                               variant="hs", settings=None, liberty_tables=None) -> ResolvedSpectralMaterial:
-    """Resolve a HiStream material's optical properties on the requested nm grid.
+    """Resolve a stream-engine material's optical properties on the requested nm grid.
 
     ``custom`` and ``imported`` take prepared wavelength, reflectance and
     transmittance arrays, with increasing wavelengths. ``prospect`` takes
@@ -60,27 +60,27 @@ def resolve_spectral_material(material: HiStreamMaterial, wavelength_nm, *, kind
     source, rho, tau = material.wavelengths_nm, material.reflectance, material.transmittance
     if kind == "liberty":
         if liberty_tables is None or material.parameters is None:
-            raise ValueError("HiStream LIBERTY requires parameters and optical tables")
+            raise ValueError("stream-engine LIBERTY requires parameters and optical tables")
         source = liberty_tables.wavelength_nm
         rho, tau = liberty(material.parameters, liberty_tables)
     elif kind in ("prospect", "bsm"):
         if table is None or material.parameters is None:
-            raise ValueError(f"HiStream {kind} material requires parameters and optical tables")
+            raise ValueError(f"stream-engine {kind} material requires parameters and optical tables")
         params = jnp.asarray(material.parameters)
         params = params.astype(jnp.result_type(params, float))
         source = table.wl
         if kind == "prospect":
             if params.shape != (5,):
-                raise ValueError("HiStream PROSPECT requires [N, Cab, Cw, Cdm, Cs]")
+                raise ValueError("stream-engine PROSPECT requires [N, Cab, Cw, Cdm, Cs]")
             rho, tau = prospect(params, table, variant=variant, settings=s)
         else:
             if params.shape != (4,):
-                raise ValueError("HiStream BSM requires [B, lat, lon, SMC]")
+                raise ValueError("stream-engine BSM requires [B, lat, lon, SMC]")
             moisture = normalise_smc(params[3], variant=variant, settings=s)
             rho = bsm(params.at[3].set(moisture), table, variant=variant, settings=s)
             tau = jnp.zeros_like(rho)
     elif kind not in ("custom", "imported"):
-        raise ValueError(f"Unknown HiStream material kind: {kind!r}")
+        raise ValueError(f"Unknown stream-engine material kind: {kind!r}")
 
     default_rho = s["param.spectral.material_reflectance_default"]
     default_tau = s["param.spectral.material_transmittance_default"]
@@ -113,7 +113,7 @@ def _resample_material(source, values, target, fallback):
         return jnp.full(target.shape, fallback, dtype=jnp.result_type(target, float))
     source, values = jnp.atleast_1d(jnp.asarray(source)), jnp.atleast_1d(jnp.asarray(values))
     if source.ndim != 1 or values.ndim != 1:
-        raise ValueError("A HiStream material spectrum must have a single wavelength axis")
+        raise ValueError("A stream-engine material spectrum must have a single wavelength axis")
     count = min(source.size, values.size)
     if count == 0:
         return jnp.full(target.shape, fallback, dtype=jnp.result_type(target, float))

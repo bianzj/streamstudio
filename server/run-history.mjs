@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { readTiffHeader } from './stream/rasters.mjs'
+import { isSceneRunKind } from './run-retention.mjs'
 
 export function stableValue(value) {
   if (Array.isArray(value)) return value.map(stableValue)
@@ -83,13 +84,13 @@ export function* runDirectories(parent) {
   }
 }
 
-function ownedRun(scope, outputDir, { normalizeHostPath, readManifest }) {
+export function ownedRun(scope, outputDir, { normalizeHostPath, readManifest }) {
   const parent = runParent(scope)
   if (!samePath(dirname(outputDir), parent) || !lstatSync(parent, {throwIfNoEntry:false})?.isDirectory() ||
     !lstatSync(outputDir, {throwIfNoEntry:false})?.isDirectory() ||
     !lstatSync(join(outputDir, 'run-manifest.json'), {throwIfNoEntry:false})?.isFile()) return null
   const m = readManifest(outputDir)
-  if (!m?.runId || !(scope.workspace === 'scene' ? m.kind === 'histream-run' : ['stream-scene-run', 'stream-image-run'].includes(m.kind))) return null
+  if (!m?.runId || !(scope.workspace === 'scene' ? isSceneRunKind(m.kind) : ['stream-scene-run', 'stream-image-run'].includes(m.kind))) return null
   const sources = [m.sourceInput?.path, m.projectPath].filter(Boolean)
   if (!sources.length || !sources.every(p => {
     const file = normalizeHostPath(p)

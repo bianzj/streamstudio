@@ -15,7 +15,7 @@ PixelRT、PixelEB、VoxelRT、VoxelEB、FacetRT、FacetEB 和 RayTracing 都由 
 
 在仓库根目录运行 `npm run build:engine`。构建树位于 `build/engine/`，Release 的 `stream-engine.exe` 位于 `models/bin_x64/Release/`，同级的 `defined/`、`stream-defined/`、`shader/` 是部署资源。像元（Pixel）模式的 Vulkan 加速**默认开启**（`-DisableStreamVulkan` 才会关闭），构建清单 `build-manifest.json` 的 `capabilities.pixelVulkan` 记录结果，缺失时构建脚本会告警。
 
-使用 `-DENGINE_BUILD_HISTREAM=OFF` 可构建只含 Pixel 模式的 `stream-engine`。三维模式的 `nvpro_core` 依赖位于相邻的 `models/nvpro_core/`。
+使用 `-DENGINE_BUILD_3D=OFF` 可构建只含 Pixel 模式的 `stream-engine`。三维模式的 `nvpro_core` 依赖位于相邻的 `models/nvpro_core/`。
 
 ## 单文件工程
 
@@ -70,10 +70,10 @@ stream-engine.exe usd read scene.usda out
 
 ## 能量平衡的场景收敛判定
 
-PixelEB、VoxelEB 和 FacetEB 在每个时次求解结束后按有效计算单元统计未收敛比例。低于 1% 的节点按通过记录。从 1% 起继续推进并记录警告；**严格超过 `maxUnconvergedFraction` 的节点同样不中止**（2026-12-01 起三个模式一致）：本节点结果照常提交与输出，标注为“结果可疑”，后面的节点继续。PixelEB 在过境节点通过或带警告完成后生成影像，`energy_convergence.json` 记录已检查节点和未收敛比例。
+PixelEB、VoxelEB 和 FacetEB 在每个时次求解结束后按有效计算单元统计未收敛比例。低于 1% 的节点按通过记录。从 1% 起继续推进并记录警告；**严格超过 `maxUnconvergedFraction` 的节点同样不中止**（2026-12-01 起三个模式一致）：本节点结果照常提交与输出，标注为“结果可疑”，后面的节点继续。PixelEB 在过境节点通过或带警告完成后生成影像，`scene_summary.json` 记录节点收敛状态、未收敛比例及无气象强迫的像元数。
 
 默认阈值是 50%。超过阈值时：PixelEB 在 `scene_summary.json` 的 `warnings`、`convergenceStatus=warning` 与日志“警告：”行里写明哪个时次、多少像元未收敛，退出码为 `2`；FacetEB 与 VoxelEB 在节点诊断里写 `convergenceStatus=warning` 与 `exceedsMaxUnconvergedFraction=true`，退出码同为 `2`。StreamStudio 的 EB 参数以百分比显示。直接编辑 `seproject.json` 时，FacetEB 和 VoxelEB 使用 `configuration.control.maxUnconvergedFraction`，PixelEB 使用 `temperature.energy.maxUnconvergedFraction`。取值为 0.01–1 的小数。
 
 运行退出码 `0` 表示通过，`2` 表示完成且有未收敛比例警告（含超过阈值的“结果可疑”节点），`6` 为保留值（旧引擎的超过阈值中止，现在没有任何模式返回）。Pixel CLI 的用法错误也会返回 `2`，运行警告同时附有结构化收敛记录。旧的 `run <config>` 影像命令完成后返回 `0`，警告写入 `scene_summary.json`。
 
-[STREAM 使用说明](docs/stream.md) · [STREAM 物理模块说明](docs/stream-porting.md) · [HiStream 说明](docs/histream.md)
+[STREAM 使用说明](docs/stream.md) · [STREAM 物理模块说明](docs/stream-porting.md) · [stream-engine 说明](docs/3d-solvers.md)

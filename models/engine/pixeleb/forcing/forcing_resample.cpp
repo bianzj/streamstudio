@@ -40,6 +40,17 @@ namespace {
 constexpr double kNotANumber = std::numeric_limits<double>::quiet_NaN();
 // distributeFlux 对时段内部取样的步长（小时）：5 min，与文档 4.5 中“按 5 min 采样平均”一致。
 constexpr double kSampleHours = 5.0 / 60.0;
+
+double fluxRecordEnd(const ForcingChannel& channel, double step, double time)
+{
+    if (channel.kind == "previous" || channel.stamp == "interval_start") return time + step;
+    return channel.stamp == "interval_mid" ? time + 0.5 * step : time;
+}
+
+bool isFluxReset(double start, int resetHourUtc)
+{
+    return std::abs(std::remainder(start - resetHourUtc, 24.0)) < 1e-6;
+}
 }  // namespace
 
 // 作用：瞬时量线性插值允许跨越的最大缺口（小时）。用户设置了 maxGapHours 就用它，
@@ -83,21 +94,14 @@ std::vector<FluxRecord> fluxRecordsFrom(const ForcingChannel& c, double step, co
 {
     std::vector<FluxRecord> records;
     if (c.kind == "instant") return records;
-    const auto endOf = [&](double t) {
-        if (c.kind == "previous" || c.stamp == "interval_start") return t + step;
-        return c.stamp == "interval_mid" ? t + 0.5 * step : t;
-    };
-    const auto hourOfDay = [](double hour) { return std::fmod(std::fmod(hour, 24.0) + 24.0, 24.0); };
     for (size_t i = 0; i < times.size(); ++i) {
         FluxRecord record;
-        record.end = endOf(times[i]);
+        record.end = fluxRecordEnd(c, step, times[i]);
         record.start = record.end - step;
         double mean = kNotANumber;
         if (c.kind == "accumulated") mean = values[i] / (step * 3600.0);
         else if (c.kind == "cumulative") {
-            const double startOfDay = hourOfDay(record.start), reset = static_cast<double>(c.resetHourUtc);
-            const bool restart = std::abs(startOfDay - reset) < 1e-6 || std::abs(startOfDay - reset - 24.0) < 1e-6;
-            if (restart) mean = values[i] / (step * 3600.0);
+            if (isFluxReset(record.start, c.resetHourUtc)) mean = values[i] / (step * 3600.0);
             else if (i > 0 && std::abs(times[i] - times[i - 1] - step) < 1e-6 && std::isfinite(values[i - 1])) {
                 const double difference = values[i] - values[i - 1];
                 mean = (difference >= 0 ? difference : values[i]) / (step * 3600.0);
@@ -314,26 +318,35 @@ std::vector<std::string> forcingChannelKeys(const ForcingMetadata& meta, const s
 }
 
 // 作用：记录覆盖的统一判定（站点源 recordsCover 与网格源 Pack::channelCovers 共用，避免两处规则分叉）。
-// 规则：通量类要求每个 (h−1, h] 都落在某条记录代表的时段内（记录终点由 kind/stamp 决定：
-// previous 或 interval_start 为 t+步长，interval_mid 为 t+步长/2，其余为 t）；瞬时类需要 first 及之前、
-// last 及之后各一条记录，且二者之间相邻记录的间隔不超过 maxGap。返回第一个问题，提示文字由调用方格式化。
+// 通量时段按时间顺序合并，覆盖必须连续；瞬时量按重采样使用的实际时刻检查两端与缺口。
 RecordsCoverResult checkRecordsCover(const ForcingChannel& channel, double step, const std::vector<double>& times, bool flux, double maxGap,
-                                     int64_t first, int64_t last)
+                                     int64_t first, int64_t last, double instantTimeShift)
 {
     RecordsCoverResult result;
+    constexpr double tolerance = 1e-9;
     if (flux) {
-        for (int64_t hour = first; hour <= last; ++hour) {
-            bool covered = false;
-            for (const double t : times) {
-                const double end = (channel.kind == "previous" || channel.stamp == "interval_start") ? t + step : channel.stamp == "interval_mid" ? t + 0.5 * step : t;
-                if (end - step <= hour - 1 + 1e-9 && end >= hour - 1e-9) { covered = true; break; }
-            }
-            if (!covered) { result.kind = RecordsCoverResult::Kind::FluxHourUncovered; result.hour = hour; return result; }
+        double coveredThrough = static_cast<double>(first) - 1.0;
+        for (size_t i = 0; i < times.size(); ++i) {
+            const double end = fluxRecordEnd(channel, step, times[i]);
+            const double start = end - step;
+            if (end <= coveredThrough + tolerance) continue;
+            if (start > coveredThrough + tolerance) break;
+            if (channel.kind == "cumulative" && !isFluxReset(start, channel.resetHourUtc) &&
+                (i == 0 || std::abs(times[i] - times[i - 1] - step) >= 1e-6)) continue;
+            coveredThrough = end;
+            if (coveredThrough >= static_cast<double>(last) - tolerance) return result;
         }
+        result.kind = RecordsCoverResult::Kind::FluxHourUncovered;
+        result.hour = static_cast<int64_t>(std::floor(coveredThrough + tolerance)) + 1;
         return result;
     }
+    const double firstSample = static_cast<double>(first) - instantTimeShift;
+    const double lastSample = static_cast<double>(last) - instantTimeShift;
     double before = kNotANumber, after = kNotANumber;
-    for (const double t : times) { if (t <= first + 1e-9) before = t; if (t >= last - 1e-9 && !std::isfinite(after)) after = t; }
+    for (const double t : times) {
+        if (t <= firstSample + tolerance) before = t;
+        if (t >= lastSample - tolerance) { after = t; break; }
+    }
     if (!std::isfinite(before)) { result.kind = RecordsCoverResult::Kind::NoRecordBefore; return result; }
     if (!std::isfinite(after)) { result.kind = RecordsCoverResult::Kind::NoRecordAfter; return result; }
     for (size_t i = 1; i < times.size(); ++i)
@@ -348,15 +361,15 @@ RecordsCoverResult checkRecordsCover(const ForcingChannel& channel, double step,
 
 // 作用：检查一个通道的记录能否覆盖 [first, last]，不能时 why 写出第一个问题（判定见 checkRecordsCover）。
 bool recordsCover(const ForcingChannel& channel, double step, const std::vector<double>& times, bool flux, double maxGap,
-                  int64_t first, int64_t last, std::string& why)
+                  int64_t first, int64_t last, std::string& why, double instantTimeShift)
 {
-    const RecordsCoverResult result = checkRecordsCover(channel, step, times, flux, maxGap, first, last);
+    const RecordsCoverResult result = checkRecordsCover(channel, step, times, flux, maxGap, first, last, instantTimeShift);
     using Kind = RecordsCoverResult::Kind;
     switch (result.kind) {
     case Kind::Covered: return true;
     case Kind::FluxHourUncovered: why = formatUtc(static_cast<double>(result.hour) * 3600.0) + " 之前的一小时没有记录覆盖"; return false;
-    case Kind::NoRecordBefore: why = "最早的记录晚于 " + formatUtc(static_cast<double>(first) * 3600.0); return false;
-    case Kind::NoRecordAfter: why = "最晚的记录早于 " + formatUtc(static_cast<double>(last) * 3600.0); return false;
+    case Kind::NoRecordBefore: why = "最早的记录晚于 " + formatUtc((static_cast<double>(first) - instantTimeShift) * 3600.0); return false;
+    case Kind::NoRecordAfter: why = "最晚的记录早于 " + formatUtc((static_cast<double>(last) - instantTimeShift) * 3600.0); return false;
     case Kind::GapTooLarge:
         why = formatUtc(result.from * 3600.0) + " 到 " + formatUtc(result.to * 3600.0) + " 之间缺测超过 " + std::to_string(maxGap) + " h";
         return false;

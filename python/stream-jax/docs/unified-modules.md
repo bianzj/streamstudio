@@ -1,4 +1,4 @@
-# HiStream / STREAM 统一模块体系（v2）
+# 三维模式 / STREAM 统一模块体系（v2）
 
 本文记录 StreamJAX 的模块规则和验证流程。物理过程和验证级别见
 [`registry/modules.md`](../registry/modules.md)，当前统计由
@@ -31,7 +31,7 @@ forcing ─> optics ─┐
 
 ### 1.2 归属规则（遇到新模块按此判断）
 
-1. **几何、辐射、观测三分**：只依赖结构与方向 → `geometry`；用到光学性质、输出半球能量量 → `radiation`；沿某个观测方向合成 → `obs`。按这条规则，STREAM 的 `hom3` 节点几何（只依赖 LAI）与 HiStream 的可见性图同属 `geometry.exchange`，二者都是辐射度求解所在的"交换结构"。
+1. **几何、辐射、观测三分**：只依赖结构与方向 → `geometry`；用到光学性质、输出半球能量量 → `radiation`；沿某个观测方向合成 → `obs`。按这条规则，STREAM 的 `hom3` 节点几何（只依赖 LAI）与 三维模式 的可见性图同属 `geometry.exchange`，二者都是辐射度求解所在的"交换结构"。
 2. **公式与迭代分开**：物理公式放过程域；任何迭代、阻尼、不动点、时间推进放 `solve`。例如 VoxelEB 的阻抗几何平均（旧 P6）放 `solve.relaxation`，1/L 外层迭代（旧 A8）放 `solve.stability`。
 3. **数据读取放 `io`**：强迫元数据、重采样、站点读取是 `io.forcing`；对强迫做物理变换的才属于 `forcing`。
 4. **一个旧模块可以拆到多个 ID**（STREAM 的 `balances` 拆成 `radiation.net`、`flux.latent`、`flux.sensible`、`storage.soil.ratio`、`solve.node_balance`、`solve.temperature_cap`），**一个 ID 可以合并多个引擎的同类过程**（变体）。
@@ -55,7 +55,7 @@ forcing ─> optics ─┐
 | `ve` VoxelEB | 体元 | 植被、土壤、建筑、水体 | 日照 / 阴影 | 每状态 1 个 |
 | `st` STREAM | 像元 | 土壤、冠层叶片 | 光照 / 阴影 | 4 个：Tss = 土壤·光照，Tsh = 土壤·阴影，Tcs = 叶·光照，Tch = 叶·阴影 |
 
-统一表示：**容器 × 单元类别 × 状态**。STREAM 的像元就是两个单元（土壤、叶）× 两个状态，与 HiStream 一个面元/体元的两个状态同构；所以 `solve.node_balance` 的输入输出可以对三个引擎写成同一形状。
+统一表示：**容器 × 单元类别 × 状态**。STREAM 的像元就是两个单元（土壤、叶）× 两个状态，与 三维模式 一个面元/体元的两个状态同构；所以 `solve.node_balance` 的输入输出可以对三个引擎写成同一形状。
 
 **面积口径是两个引擎最容易混淆的地方**，现状：
 
@@ -102,7 +102,7 @@ forcing ─> optics ─┐
 
 | 标签 | 含义 |
 |---|---|
-| `hs` | HiStream 两个后端共用的代码（`src/base/`，如 `compo.cpp`、`shortwave_split.h`） |
+| `hs` | 三维模式 两个后端共用的代码（`src/base/`，如 `compo.cpp`、`shortwave_split.h`） |
 | `fe` | FacetEB（C++ 与 GPU 着色器算同一变体，二者差异写在模块说明里） |
 | `ve` | VoxelEB |
 | `st` | STREAM |
@@ -117,7 +117,7 @@ forcing ─> optics ─┐
 | `同` | 公式相同 | 共用一个实现；但每个引擎各自做 V2 后才能定为 `同` |
 | `参` | 只有常数或限幅不同 | 共用实现，数值从引擎设置取（第 4.1 节） |
 | `构` | 结构不同 | 各变体分别实现，共用接口 |
-| `独H` / `独S` | 只在 HiStream / STREAM | |
+| `独H` / `独S` | 只在 三维模式 / STREAM | |
 | `新` | 两个引擎都没有，新建 | |
 
 多引擎内核通过 `variant` 选择公式。引擎参数、限幅、容差和迭代上限由具体设置提供，公式自身的固定系数可以随公式保留。对外接口也包括工程适配器、场景构建器和组合求解器，具体入口以注册表及函数文档为准。`engine` 模式复现原生迭代策略；`exact` 模式的收敛条件和求导范围由各求解器单独定义。
@@ -134,7 +134,7 @@ forcing ─> optics ─┐
 | 模块说明 | `docs/modules/<域>.md`，每个 ID 一节 | |
 | 引擎设置 | `settings/defaults.toml`，加载器 `settings/engine_settings.py` | |
 
-参考的做法：HiStream 沿用原文切片 + SHA-256（`ref/energy_ref.cpp`、`ref/voxeleb_ref.cpp` 的办法）；STREAM 的物理核本身是模板头文件，直接 `#include` 并用 `double` 实例化，不需要切片。
+参考的做法：三维模式 沿用原文切片 + SHA-256（`ref/energy_ref.cpp`、`ref/voxeleb_ref.cpp` 的办法）；STREAM 的物理核本身是模板头文件，直接 `#include` 并用 `double` 实例化，不需要切片。
 
 ### 4.1 引擎设置（`core.settings`）
 
@@ -156,7 +156,7 @@ ve: common → hs → ve ├→ 用户文件 → 调用时 overrides
 st: common → st     ┘
 ```
 
-`common` 放三个引擎相同的值（如 von Kármán 常数、Raupach 的 cd1、Collatz/SCOPE 常数、土壤热红外的含水量权重）；`hs` 放 HiStream 两个后端共用的值（如重力 9.81、PAR 光子常数 119.7117122、地面自由对流）。用户文件与默认文件同样的布局，只写要改的键；用户文件与 overrides **只能改已存在的键且类型相同**，拼错键名会报错。
+`common` 放三个引擎相同的值（如 von Kármán 常数、Raupach 的 cd1、Collatz/SCOPE 常数、土壤热红外的含水量权重）；`hs` 放 三维模式 两个后端共用的值（如重力 9.81、PAR 光子常数 119.7117122、地面自由对流）。用户文件与默认文件同样的布局，只写要改的键；用户文件与 overrides **只能改已存在的键且类型相同**，拼错键名会报错。
 
 **用法**：
 
@@ -204,7 +204,7 @@ python settings/engine_settings.py where const.cp_air
 | V1 | 自洽或独立参考：守恒、解析解、极限情形、上游实现（TiRT、SCOPE、Octave） | 视情形 |
 | V2 | 引擎自己的代码，固定输入；参考带哈希，引擎源码一变测试就失败 | 双精度对双精度 ≤1e-12 相对；对 float32 引擎 ≤1e-5 相对，否则说明来源 |
 | V3 | 梯度：自动微分对中心差分 | ≤1e-5 相对；kink、死区、钳位在模块说明里列出，不计入 |
-| V4 | 引擎闭环：从真实 `histream.exe` / `stream.exe` 运行导出切口量，单元级对比 | 不超过引擎自身停止误差（如 FacetEB 叶片 rs 的 1.3% 台阶、0.01 K 温度容差） |
+| V4 | 引擎闭环：从真实 `stream-engine.exe` / `stream-engine.exe` 运行导出切口量，单元级对比 | 不超过引擎自身停止误差（如 FacetEB 叶片 rs 的 1.3% 台阶、0.01 K 温度容差） |
 | V5 | 跨引擎：同一输入下 `fe`/`ve`/`st` 变体的差异 | 不要求相等；每项差异归因到差异表 |
 | V6 | 观测：站点、UAV、卫星 | RMSE 与偏差 |
 
@@ -240,7 +240,7 @@ V5 的跨引擎差异同时是反演的模型误差先验（`docs/stream-scope.m
 | 阶段 | 内容 | 交付与验收 |
 |---|---|---|
 | **P0 基础** | `core.settings`（已有初版）、`core.variables`、`inv.operator`；包目录骨架；参考切片工具按变体泛化；现有 JAX 文件按第 12 节迁移，并把其中写死的常数改成从设置取 | 迁移后数值逐位不变，现有 134 项测试全过 |
-| **P1 STREAM 全链** | 全部 `@st` 闭式模块，以及与之同族的 `leaf.photosynthesis.collatz@ve`、`leaf.depth_decline@ve` | JAX 版"光谱参数、LAI、SMC、Vcmax → 四组分温度 → 亮温/BRF"；V2 对 STREAM C++，V4 对 `stream.exe` 一个示例 |
+| **P1 STREAM 全链** | 全部 `@st` 闭式模块，以及与之同族的 `leaf.photosynthesis.collatz@ve`、`leaf.depth_decline@ve` | JAX 版"光谱参数、LAI、SMC、Vcmax → 四组分温度 → 亮温/BRF"；V2 对 STREAM C++，V4 对 `stream-engine.exe` 一个示例 |
 | **P2 FacetEB 单元闭环** | `solve.node_balance@fe` 覆盖全部单元类别；吸收积分、窗口光学；`energy.comp` + `energy_math.glsl` 原文切片 | V4：`feb_crop` 导出每面元的输入缓冲与报告的温度、通量对比；`implicit_jacobian@fe` 对照 `facetSensitivity` |
 | **P3 VoxelEB 闭式** | `@ve` 的阻抗、土壤柱、阳叶分类、牛顿与松弛、通量 | V2 对着色器原文 |
 | **P4 辐射与耦合** | FacetEB 可见性图和隐式伴随，VoxelEB 规则网格辐射，场景耦合、稳定度及节点推进 | 准备好的场景可运行 JAX 参数到温度的前向链路 |
@@ -248,19 +248,19 @@ V5 的跨引擎差异同时是反演的模型误差先验（`docs/stream-scope.m
 
 **建议 P1 在 P2 之前**，理由：
 
-- STREAM 的辐射链是闭式的（`hom3`），P1 结束就有一条完整可微的"参数 → 亮温"链；HiStream 要到 P4 才有。
+- STREAM 的辐射链是闭式的（`hom3`），P1 结束就有一条完整可微的"参数 → 亮温"链；三维模式 要到 P4 才有。
 - STREAM 物理核已是模板，V2 参考几乎不用写。
 - P1 直接修正一个已记录的问题：STREAM 同化的隐式导数冻结了 1/L 与对流阵风，README 记录叶片 dT/dLAI 偏 +40%、Vcmax 梯度偏约 +55%、土壤梯度可能反号。JAX 里把 1/L 与阵风并入未知量做联合隐式微分即可。
 - `leaf.photosynthesis.collatz@ve` 与 `@st` 同族，P1 顺带补上 VoxelEB 默认光合。
 
-若 HiStream 优先，P2 可以和 P1 对调；二者只共同依赖 P0。P3 依赖 P1 的 `collatz@ve`。跨引擎 V5 报告从第一个有两个变体完成的模块开始做（候选：`aero.resistance.canopy` 的 `fe` 与 `st`）。
+若 三维模式 优先，P2 可以和 P1 对调；二者只共同依赖 P0。P3 依赖 P1 的 `collatz@ve`。跨引擎 V5 报告从第一个有两个变体完成的模块开始做（候选：`aero.resistance.canopy` 的 `fe` 与 `st`）。
 
 ## 11. 体系直接引出的研究问题
 
 | # | 问题 | 依赖的模块与阶段 |
 |---|---|---|
 | Q1 | 两个引擎同一过程差多少，差异来自哪里 | V5；`aero.resistance.canopy`、`leaf.photosynthesis.collatz`、`storage.soil.*`、`optics.soil.bsm`、`aero.resistance.free_convection` |
-| Q2 | 一维均匀冠层（STREAM）相对三维（HiStream）的结构误差与适用边界 | C2/C3 切口对比：`geometry.exchange@st` 对 HiStream 导出的辐射场；P1 + P4 |
+| Q2 | 一维均匀冠层（STREAM）相对三维（三维模式）的结构误差与适用边界 | C2/C3 切口对比：`geometry.exchange@st` 对 三维模式 导出的辐射场；P1 + P4 |
 | Q3 | 冻结 1/L 的同化雅可比偏差有多大 | `solve.implicit_jacobian@st` 的 JAX 联合版对 STREAM 现有版；P1 |
 | Q4 | 哪些参数能从亮温、BRF、多角度、时间序列中反演 | P1 全链雅可比；已有的光谱可辨识性结果；`python/stream-inv/examples/autograd-demo` 的结论（单组分温度仅靠多波段亮温不可分） |
 | Q5 | 引擎求解误差对外部差分与反演的污染 | `mode="engine"` 对 `mode="exact"`；FacetEB 叶片 rs 台阶已量化，推广到 STREAM 联合迭代、VoxelEB 50 次上限 |

@@ -8,7 +8,7 @@ FacetEB 的 Vulkan 路径将入射辐射汇总、Collatz / Farquhar C3/C4 叶片
 
 CPU 保留几何预处理、每节点土壤列响应准备、气象和短波输入组装、结果写盘。开启 MOST 稳定度修正时，冠层列汇总仍在 CPU，每次稳定度更新会读取状态并更新气动阻力。这里不宣称整个程序完全脱离 CPU。
 
-GPU 能量路径需要 Vulkan `shaderFloat64`。缺少能力或匹配的 `energy.comp.spv` 会明确报错；显式设置环境变量 `HISTREAM_FACET_ENERGY_BACKEND=cpu` 可以运行保留的 CPU 能量对照路径，辐射后端继续沿用项目设置。运行索引 `faceteb_run.json` 的 `execution` 字段记录各阶段实际后端及迭代状态是否驻留显存。
+GPU 能量路径需要 Vulkan `shaderFloat64`。缺少能力或匹配的 `energy.comp.spv` 会明确报错；显式设置环境变量 `STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu` 可以运行保留的 CPU 能量对照路径，辐射后端继续沿用项目设置。运行索引 `faceteb_run.json` 的 `execution` 字段记录各阶段实际后端及迭代状态是否驻留显存。
 
 ## 形状因子复用
 
@@ -22,7 +22,7 @@ GPU 能量路径需要 Vulkan `shaderFloat64`。缺少能力或匹配的 `energy
 
 原有光栅遮挡采样存在重复运行差异：深度相同的片元没有侧编号的排序次序，原引擎重复同一时刻也可产生不同受光比例，并经未采样面元插值传播。一次独立复测出现少量面元约 0.12 K 的中间时刻差异，最终时刻差异仍约 0.000062 K。此处保留原采样算法，不把跨运行采样变化误当成能量迁移误差，也不承诺独立运行逐位相同。
 
-设置 `HISTREAM_FACET_VALIDATE_ENERGY=1` 可在同一运行、相同可见性图、辐射场和温度状态上核对 GPU 与保留的 CPU 入射汇总、能量通量和温度更新；验证不替换 GPU 状态。每次通量差异须不超过 0.01 W/m²，温度更新差异须不超过 0.0002 K（叶片 0.001 K）。取 `HISTREAM_FACET_VALIDATE_ENERGY=2` 为汇总模式：不在第一处不一致时中止，而是跑完全部节点，按“表面类别/字段”（`leaf`、`ground`、`ground(MOST)`、`water`、`wall`、`solid-shell`、`submerged-hull`）统计不一致个数与最大差，写入 `faceteb_run.json` 的 `energyVerification`（`mismatches`、`auditedFacetsByClass`），并在 stderr 打印；有不一致时退出码 3。该审计会执行 CPU 对照，耗时不能用作 GPU 性能结果。
+设置 `STREAM_ENGINE_FACET_VALIDATE_ENERGY=1` 可在同一运行、相同可见性图、辐射场和温度状态上核对 GPU 与保留的 CPU 入射汇总、能量通量和温度更新；验证不替换 GPU 状态。每次通量差异须不超过 0.01 W/m²，温度更新差异须不超过 0.0002 K（叶片 0.001 K）。取 `STREAM_ENGINE_FACET_VALIDATE_ENERGY=2` 为汇总模式：不在第一处不一致时中止，而是跑完全部节点，按“表面类别/字段”（`leaf`、`ground`、`ground(MOST)`、`water`、`wall`、`solid-shell`、`submerged-hull`）统计不一致个数与最大差，写入 `faceteb_run.json` 的 `energyVerification`（`mismatches`、`auditedFacetsByClass`），并在 stderr 打印；有不一致时退出码 3。该审计会执行 CPU 对照，耗时不能用作 GPU 性能结果。
 
 叶片的气孔电阻 $r_s$ 与叶温联立求解，用对数电阻二分、每个试探点内再解叶温，**一进入容差（ln r_s 差 ≤ 0.01）就退出**。CPU 单精度/GPU 双精度生理模块的舍入差会让退出步差一步，两侧 $r_s$ 因此可差约一个容差带（实测最大 ln 差 0.026，超过 2×0.01，因为退出带宽还取决于湿度反馈强度；未推导带宽公式），叶片潜热 ∝ 1/(r_b+r_s) 随之差零点几 W/m²（旧版审计在 feb_urban 第 23 节点 40842 号叶片面元报 CPU 38.875 / GPU 39.216 W/m²，两侧 $r_s$ 578.2 / 570.7 s/m，ln 差 0.013，r_b = 283 s/m）。这是求解器退出步的不连续，不是 CPU 与 GPU 公式不同，所以审计改为：（1）CPU 自由求解，只对 ln r_s 做 0.1 的粗界检查；（2）把 GPU 的 $r_s$（着色器 `energy.comp` 将叶片的 $r_s$ 写入通量槽 11，叶片没有热源，该槽对叶片原为 0）强加给 CPU 叶片，再逐项严格比较全部通量、斜率、气孔失配（ln，容差 5×10⁻⁴）与温度更新。故意把 GPU 的汽化潜热系数、Ball-Berry 斜率或地面显热改 1% 会分别报 `latent`、`stomatalMismatch(ln)`、`ground/sensible`。
 
@@ -76,5 +76,5 @@ GPU 能量路径需要 Vulkan `shaderFloat64`。缺少能力或匹配的 `energy
 ## 2026-11-27 修正与新增
 
 - **未收敛面元计数自检改为容差比较。** 每个节点结束时，主机按下载的通量重数一遍“|残差| ≥ 2 W m⁻²”的面元数，与 GPU 归约的计数比较。GPU 用双精度累加残差、主机用单精度，残差恰在阈值附近的面元可能只被一侧计入；此前差 1 个就以退出码 1 终止整个运行（`feb_crop` 某参数组合可复现）。现在：差值 ≤ 面元总数的 1 % 只在 stderr 警告；节点用满迭代预算时无论差多少都不终止（以运行为先）；其余情况（节点提前收敛且差值 > 1 %）仍报错，因为这说明两份实现不一致、收敛判定本身不可信。每个节点在 `faceteb_run.json` 的 `completed[]` 里记录 `energyFailingFacetsHostRecount` 与 `energyFailingFacetCountDifference`。差值为 0 时输出与此前逐位相同。
-- **收敛点切线敏感度（`control.facetSensitivity`）。** 逗号分隔的参数名，环境变量 `HISTREAM_FACET_SENSITIVITY` 优先；目前支持 `leaf.vcmax`（P[10]，全部植被面元）、`leaf.ballBerrySlope`（P[11]）、`ground.surfaceResistance`（P[7]，全部地面面元）、`ground.thermalConductivity`（不在 P[] 里：按 λ(1 ± h) 重算地面侧土壤柱响应，替换输入槽 I[7]、I[8]；方法 2 用 `soilResponse` 的斜率与截距，方法 1 的储热系数按 √λ 缩放）。每个节点收敛后，从收敛态热启动，把参数乘以 (1 ± h)（`facetSensitivityStep`，缺省 0.05）各做 `facetSensitivityIterations`（缺省 24）次耦合迭代——两侧次数相同，所以基态本身残余的收敛漂移在中心差分里一阶抵消；若沿用收敛判据，扰动解会在第 0 步就满足判据，导数为 0。结果写 `process/facetsens_T=<token>.bin`（[参数][面侧][7]，float32，字段同 `faceteb_T=*.bin`：潜热、显热、表面热通量、温度、净辐射、受光/阴影部分温度），单位为 d/d ln θ；`completed[].sensitivity` 给出面积加权类别均值与耗时，`faceteb_run.json` 顶层 `sensitivity` 记录设置。只用 GPU 能量路径；不重建可见性图、不重算短波；**节点间热历史冻结**（上一节点状态取未扰动值），稳定度修正开启时 1/L 冻结。敏感度只读 GPU 状态、不改主机端状态，开启后原有产品与关闭时逐位相同（`feb_crop` 含影像 10 个产品文件核对，4 个参数全开再核对一次）。验证数字见 `docs/differentiable-inversion-and-surrogate.md`。
+- **收敛点切线敏感度（`control.facetSensitivity`）。** 逗号分隔的参数名，环境变量 `STREAM_ENGINE_FACET_SENSITIVITY` 优先；目前支持 `leaf.vcmax`（P[10]，全部植被面元）、`leaf.ballBerrySlope`（P[11]）、`ground.surfaceResistance`（P[7]，全部地面面元）、`ground.thermalConductivity`（不在 P[] 里：按 λ(1 ± h) 重算地面侧土壤柱响应，替换输入槽 I[7]、I[8]；方法 2 用 `soilResponse` 的斜率与截距，方法 1 的储热系数按 √λ 缩放）。每个节点收敛后，从收敛态热启动，把参数乘以 (1 ± h)（`facetSensitivityStep`，缺省 0.05）各做 `facetSensitivityIterations`（缺省 24）次耦合迭代——两侧次数相同，所以基态本身残余的收敛漂移在中心差分里一阶抵消；若沿用收敛判据，扰动解会在第 0 步就满足判据，导数为 0。结果写 `process/facetsens_T=<token>.bin`（[参数][面侧][7]，float32，字段同 `faceteb_T=*.bin`：潜热、显热、表面热通量、温度、净辐射、受光/阴影部分温度），单位为 d/d ln θ；`completed[].sensitivity` 给出面积加权类别均值与耗时，`faceteb_run.json` 顶层 `sensitivity` 记录设置。只用 GPU 能量路径；不重建可见性图、不重算短波；**节点间热历史冻结**（上一节点状态取未扰动值），稳定度修正开启时 1/L 冻结。敏感度只读 GPU 状态、不改主机端状态，开启后原有产品与关闭时逐位相同（`feb_crop` 含影像 10 个产品文件核对，4 个参数全开再核对一次）。验证数字见 `docs/differentiable-inversion-and-surrogate.md`。
 - **BSM 土壤光谱在含水量 ≤ 5 % 时取干土光谱**（`compo.cpp`，与 SCOPE BSM、STREAM 一致），此前 μ < 0 时被外推成比干土更亮；含水量 > 5 % 的结果逐位不变。

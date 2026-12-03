@@ -108,7 +108,7 @@ test('scene CPU backend survives saving and reopening a unified project', () => 
 })
 
 test('file-only scene execution selects the native CPU solvers and respects a CLI override', t => {
-  const directory = mkdtempSync(resolve(tmpdir(), 'stream-engine-scene-backend-'))
+  const directory = mkdtempSync(resolve(tmpdir(), 'stream-engine-backend-'))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const input = resolve(directory, 'seproject.json')
   for (const [mode, projectMode, name] of [

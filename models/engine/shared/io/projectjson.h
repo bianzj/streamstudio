@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：projectjson.h
-// 功能：声明 ProjectJson——HiStream 对 project.json 的只读封装（实现见 projectjson.cpp）。
+// 功能：声明 ProjectJson——stream-engine 对 project.json 的只读封装（实现见 projectjson.cpp）。
 // 主要模块：
 //   1. load：加载并校验工程文件
 //   2. 配置段访问器（scene/light/sensor/control/objects/spectra/...）

@@ -4,7 +4,7 @@
 # 数据源（--source）：
 #   reference（缺省）：只用 tests/007-beijing-multisensor/reference/ 里的精简结果
 #       （组分温度 components.tif、各传感器 *_optical.tif(float16)、*_tir_bt.tif、results/*.csv），可在仓库内复现；
-#   run：用 run_all.mjs 的完整输出目录（--run-dir，缺省 C:\work\streamsim\scratch\bj_multisensor\run），
+#   run：用 run_all.mjs 的完整输出目录（--run-dir，缺省为案例的 output 目录），
 #       额外生成 EB 通量图，并用 tir_surface_temperature.tif 写出 tables/tir_bt_minus_lst.csv
 #       （亮温 - 发射率归一化地表温度的逐波段统计；reference 源没有该栅格，改读这份 CSV 画图）。
 # 步骤：
@@ -35,11 +35,11 @@ from matplotlib.colors import BoundaryNorm, ListedColormap  # noqa: E402
 from PIL import Image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-CASE = ROOT / "assets" / "examples" / "beijing_multisensor"
+CASE = ROOT / "tests" / "007-beijing-multisensor"
 REPORT_DIR = ROOT / "docs" / "cases" / "beijing-multisensor"
 FIG_DIR = REPORT_DIR / "figures"
 TABLE_DIR = REPORT_DIR / "tables"
-DEFAULT_RUN = Path(r"C:\work\streamsim\scratch\bj_multisensor\run2")
+DEFAULT_RUN = CASE / "output"
 MAX_PX = 3000  # 全局约定：任何图片宽高都必须小于 3000 像素
 DPI = 150
 
@@ -89,9 +89,13 @@ def setup_fonts() -> None:
 # 作用：按数据源读取栅格并缓存。reference 用精简参考结果，run 用 run_all.mjs 的完整输出。
 # 输出：optical(sid)/thermal(sid) → {波段名: (中心波长, 数组)}；components()/fluxes()/lst(sid) 等。
 class Data:
-    def __init__(self, source: str, run_dir: Path):
+    def __init__(self, source: str, run_dir: Path, table_dir: Path):
         self.source = source
         self.run_dir = run_dir
+        self.results_dir = CASE / "results" if source == "reference" else run_dir / "results"
+        self.parent_summary = (CASE / "reference" / "parent_scene_summary.json" if source == "reference"
+                               else run_dir / "parent" / "scene_summary.json")
+        self.table_dir = table_dir
         self.cache: dict = {}
         self.sensors = json.loads((CASE / "sensors.json").read_text(encoding="utf-8"))["sensors"]
         # 网格几何由输入图确定
@@ -381,7 +385,7 @@ def fig_tir_maps(data: Data, out_dir: Path) -> Path:
 
 # 作用：读取（或在 run 源下计算并写出）亮温 - 发射率归一化地表温度的逐波段统计表。
 def bt_minus_lst_table(data: Data) -> list[dict]:
-    path = TABLE_DIR / "tir_bt_minus_lst.csv"
+    path = data.table_dir / "tir_bt_minus_lst.csv"
     if data.source == "run":
         rows = []
         for sid in THERMAL_SENSORS:
@@ -395,7 +399,7 @@ def bt_minus_lst_table(data: Data) -> list[dict]:
                              "lst_mean": float(finite(np.where(data.valid, lst[band][1], np.nan)).mean()),
                              "diff_mean": float(diff.mean()), "diff_std": float(diff.std()),
                              "diff_min": float(diff.min()), "diff_max": float(diff.max())})
-        TABLE_DIR.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
@@ -415,7 +419,7 @@ ANGLE_RUNS = {"hot32": "angles_tirs_b10_vza32_back", "b55": "angles_tirs_b10_vza
 
 
 def class_analysis(data: Data) -> dict:
-    path = TABLE_DIR / "class_analysis.json"
+    path = data.table_dir / "class_analysis.json"
     if data.source != "run":
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     comp = data.components()
@@ -456,7 +460,7 @@ def class_analysis(data: Data) -> dict:
         m = data.valid & np.isfinite(spread) & (base >= lo) & (base < hi)
         bins.append({"lo": lo, "hi": min(hi, 1.0), "n": int(m.sum()), "spread_mean": float(spread[m].mean())})
     result["ndvi_bins"] = bins
-    TABLE_DIR.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return result
 
@@ -502,21 +506,21 @@ def fig_tir_spectral(data: Data, out_dir: Path) -> Path:
 
 
 # 作用：读取 results/ 下的 csv 为字典列表。
-def read_csv(name: str) -> list[dict]:
-    with (CASE / "results" / name).open(encoding="utf-8-sig") as f:
+def read_csv(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8-sig") as f:
         return list(csv.DictReader(f))
 
 
 # 作用：太阳天顶角（场景均值，取自母工程 scene_summary / parent_scene_summary.json）。
-def solar_zenith() -> float:
-    summary = json.loads((CASE / "reference" / "parent_scene_summary.json").read_text(encoding="utf-8"))
+def solar_zenith(path: Path) -> float:
+    summary = json.loads(path.read_text(encoding="utf-8"))
     return float(summary["solarGeometry"][0]["mean"])
 
 
 # 作用：图 7 角度实验：B10 与 MODIS 31 的主平面亮温变化。横轴前向为负、后向为正；热点点用星号标出，虚线为太阳天顶角。
 def fig_angles(data: Data, out_dir: Path) -> Path:
-    rows = read_csv("angles.csv")
-    sza = solar_zenith()
+    rows = read_csv(data.results_dir / "angles.csv")
+    sza = solar_zenith(data.parent_summary)
     fig, axes = plt.subplots(1, 3, figsize=(16, 5))
     series = {"tirs_b10": ("Landsat TIRS B10", "#1f77b4", "o"), "modis_b31": ("MODIS 31", "#d62728", "s")}
     for key, (label, color, marker) in series.items():
@@ -585,7 +589,7 @@ def fig_aggregation(data: Data, out_dir: Path) -> Path:
     ax3.legend(fontsize=8)
     ax3.grid(alpha=0.3)
     # 热点占比：各产品在 300 m / 1 km 均值 / 1 km 取最大下，≥300 m P95 的面积占比
-    rows = read_csv("aggregation.csv")
+    rows = read_csv(data.results_dir / "aggregation.csv")
     pick = [("landsat89", "B10"), ("landsat89", "B4"), ("landsat89", "B5"), ("landsat89", "NDVI(B4,B5)")]
     labels = ["Landsat B10", "Landsat B4", "Landsat B5", "Landsat NDVI"]
     def frac(sid, band, col):
@@ -627,11 +631,12 @@ def fig_aggregation(data: Data, out_dir: Path) -> Path:
 
 
 # 作用：依次生成全部配图并返回 {图名: 路径}。
-def generate_figures(source: str = "reference", run_dir: Path = DEFAULT_RUN, out_dir: Path = FIG_DIR) -> dict:
+def generate_figures(source: str = "reference", run_dir: Path = DEFAULT_RUN, out_dir: Path | None = None) -> dict:
     setup_fonts()
     if source == "run" and not run_dir.exists():
         raise SystemExit(f"run 源目录不存在：{run_dir}")
-    data = Data(source, run_dir)
+    out_dir = out_dir or (FIG_DIR if source == "reference" else run_dir / "figures")
+    data = Data(source, run_dir, TABLE_DIR if source == "reference" else out_dir.parent / "tables")
     print(f"数据源：{source}；输出：{out_dir}")
     figures = {}
     for key, func in (("inputs", fig_inputs), ("eb", fig_eb), ("eb_fluxes", fig_eb_fluxes), ("optical", fig_optical_bands),
@@ -648,7 +653,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="生成北京多传感器案例配图")
     parser.add_argument("--source", choices=("reference", "run"), default="reference")
     parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN)
-    parser.add_argument("--out", type=Path, default=FIG_DIR)
+    parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     generate_figures(args.source, args.run_dir, args.out)
 

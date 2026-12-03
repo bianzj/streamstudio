@@ -355,7 +355,7 @@ struct AtmosphereXml
 
 
 // RayTracing sampler used when neither the project (control.sampler) nor the
-// environment (HISTREAM_RT_SAMPLER) selects one: 0 = legacy PCG (bitwise
+// environment (STREAM_ENGINE_RT_SAMPLER) selects one: 0 = legacy PCG (bitwise
 // identical to older engines), 1 = Owen-scrambled Sobol. The only place to change the default.
 inline constexpr int kRaytracingDefaultSampler = 1;
 
@@ -394,16 +394,16 @@ struct SettingXml
     // per-pixel RNG (0 = historical sequence); sampler 0 = legacy PCG, 1 = Owen-scrambled Sobol.
     int rtSeed{0};
     int rtSampler{kRaytracingDefaultSampler};
-    // RayTracing variance-adaptive per-pixel sampling (control.adaptiveSampling / HISTREAM_RT_ADAPTIVE); opt-in.
+    // RayTracing variance-adaptive per-pixel sampling (control.adaptiveSampling / STREAM_ENGINE_RT_ADAPTIVE); opt-in.
     bool rtAdaptive{false};
     // Voxel transport options (VoxelRT/VoxelEB), project control.voxelDirectionRotation ("legacy" = 0,
     // "rot" = 1), control.voxelDirectionRotationBlock (1/2/4/8/16), control.voxelEmptySkip; the
-    // HISTREAM_VOXEL_DIRROT / _DIRROT_BLOCK / _SKIP environment variables override them (src/base/voxelflags.h).
+    // STREAM_ENGINE_VOXEL_DIRROT / _DIRROT_BLOCK / _SKIP environment variables override them (src/base/voxelflags.h).
     int voxelDirectionRotation{voxelflags::kDefaultDirectionRotation};
     int voxelDirectionRotationBlock{voxelflags::kDefaultDirectionRotationBlock};
     bool voxelEmptySkip{voxelflags::kDefaultEmptySkip};
     // Voxel proxy-mesh vertex format (control.voxelProxyGeometry: "full" = 0, "position" = 1,
-    // "positionNoIndex" = 2; HISTREAM_VOXEL_PROXY overrides).
+    // "positionNoIndex" = 2; STREAM_ENGINE_VOXEL_PROXY overrides).
     int voxelProxyGeometry{voxelflags::kDefaultProxyGeometry};
 
 

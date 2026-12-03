@@ -1,4 +1,4 @@
-"""STREAM elevation correction and the HiStream prescribed terrain fields."""
+"""STREAM elevation correction and the stream-engine prescribed terrain fields."""
 from typing import NamedTuple
 
 import jax.numpy as jnp
@@ -50,7 +50,7 @@ def terrain_profile(temperature, pressure_pa, elevation_shift, *, lapse_rate=Non
     """Correct interpolated source forcing at the pixel elevation.
 
     STREAM takes pixel minus source elevation [m] and corrects air temperature
-    [K] and pressure [hPa] with the hypsometric law. HiStream takes the air height
+    [K] and pressure [hPa] with the hypsometric law. stream-engine takes the air height
     above the scene datum [m] and leaves the meteorological pressure unchanged
     apart from Pa to hPa conversion. It additionally returns vapor pressure
     [hPa], prescribed soil moisture [fraction] and CO2 excess [ppm]. Provide

@@ -1,3 +1,4 @@
+#include "../shared/io/engine_environment.h"
 #include "cpu_raytracing.h"
 
 #include "../shared/physics/atmosphere_lut.h"
@@ -272,13 +273,13 @@ void prepareCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<RaytracingI
     require(!project.scenexml.background.isDEM && project.scenexml.background.angularEffectStrength == 0.0f,
         "requires a flat Lambertian background");
     require((sensor.projection == Projection::PARALLAL || sensor.projection == Projection::PERSPECTIVE) &&
-        !sensor.viewAngles.empty() && !control.isUAVtrave && !std::getenv("HISTREAM_SENSOR_CAMERA") &&
-        !std::getenv("HISTREAM_OBSERVER_MANIFEST"), "requires configured parallel or perspective views without UAV or external observers");
+        !sensor.viewAngles.empty() && !control.isUAVtrave && !stream_engine::environment("STREAM_ENGINE_SENSOR_CAMERA") &&
+        !stream_engine::environment("STREAM_ENGINE_OBSERVER_MANIFEST"), "requires configured parallel or perspective views without UAV or external observers");
     require((sensor.isImage || sensor.isOrth) && !sensor.isAlbedo && !sensor.isDisplay && !sensor.isProcess &&
         !sensor.isRadiationProcess && !sensor.isEnergyProcess, "supports GeoTIFF image output only");
     require(!control.skyboxEnabled && !control.acceleratedRadiationSolver && control.periodicNeighborCount == 0 &&
         !project.atmospherexml.enabled, "requires traditional transport without atmosphere correction, periodic copies or skybox");
-    const char* adaptive = std::getenv("HISTREAM_RT_ADAPTIVE");
+    const char* adaptive = stream_engine::environment("STREAM_ENGINE_RT_ADAPTIVE");
     const bool adaptiveEnabled = adaptive && *adaptive ? std::string(adaptive) != "0" : control.rtAdaptive;
     require(!adaptiveEnabled, "supports fixed Sobol or legacy PCG sampling without adaptive sampling");
     require(control.n_sample > 0 && control.maxDepth > 0 && !sensor.waves.empty(), "requires positive samples, path depth and sensor bands");

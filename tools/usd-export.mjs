@@ -16,7 +16,7 @@
 //   → 原型资产 .usda（assetsDirectory）与根层 .usda（先写 .tmp 再原子改名）→ 返回统计信息。
 // 约定：方位角从北（+X）向东（+Z）顺时针；放置旋转 rotation 以度计，USD 中取负号写入 rotateY；
 //   heightAt(north, east) 返回相对 DEM 最小值的地形高度（场景局部坐标）；
-//   导出格式标识 histream-usd-v1，原型资产布局版本 ASSET_VERSION 变化时缓存重建。
+//   导出格式标识 stream-usd-v1，原型资产布局版本 ASSET_VERSION 变化时缓存重建。
 // 关系：与 usd-import.mjs 成对使用；贴地判断来自 src/renderer/src/project-schema.js
 //   （isGroundedObject、groundedPlacementHeight、stringifyProject）；列顺序与 tools/runtime-scene.mjs 一致。
 // ==========================================================================
@@ -27,7 +27,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { basename, dirname, extname, join, relative, resolve } from 'node:path'
 import { groundedPlacementHeight, isGroundedObject, stringifyProject } from '../src/renderer/src/project-schema.js'
 
-export const USD_EXPORT_FORMAT = 'histream-usd-v1'
+export const USD_EXPORT_FORMAT = 'stream-usd-v1'
 // 常量：ARRAY_CHUNK = 每次拼接写出的数组元素个数（避免一次拼出超长字符串）；
 //   ASSET_FILE = 缓存资产文件名模式（名称-12 位十六进制键.usda/.json），清理缓存时只删匹配的文件。
 const ARRAY_CHUNK = 8192
@@ -186,16 +186,16 @@ function writeArray(writer, type, name, values, width, suffix = '') {
   writer.write(`]${suffix}\n`)
 }
 
-// 作用：把键值对写成 `custom ... histream:<键>` 自定义属性行（布尔 → bool 0/1，数值 → double，
+// 作用：把键值对写成 `custom ... stream:<键>` 自定义属性行（布尔 → bool 0/1，数值 → double，
 //   其余 → string）；undefined / null / 空串的项跳过。这些属性供 usd-import.mjs 回读材料名等信息。
 function attributeLines(indent, attributes) {
   return Object.entries(attributes)
     .filter(([, value]) => value !== undefined && value !== null && value !== '')
     .map(([key, value]) => typeof value === 'boolean'
-      ? `${indent}custom bool histream:${key} = ${value ? 1 : 0}\n`
+      ? `${indent}custom bool stream:${key} = ${value ? 1 : 0}\n`
       : typeof value === 'number'
-        ? `${indent}custom double histream:${key} = ${number(value)}\n`
-        : `${indent}custom string histream:${key} = ${usdString(value)}\n`)
+        ? `${indent}custom double stream:${key} = ${number(value)}\n`
+        : `${indent}custom string stream:${key} = ${usdString(value)}\n`)
     .join('')
 }
 
@@ -368,7 +368,7 @@ export function exportProjectUsd(project, options) {
     metersPerUnit = 1
     upAxis = "Y"
     customLayerData = {
-        dictionary histream = {
+        dictionary stream = {
             string format = ${usdString(USD_EXPORT_FORMAT)}
             string mode = ${usdString(project.mode)}
             string project = ${usdString(stringifyProject(project))}
@@ -518,7 +518,7 @@ export function exportProjectUsd(project, options) {
     //   贴地对象（目前为车辆）的高度 = offsetY + groundedPlacementHeight（取足迹下最高地形点）；
     //   其余用位置文件的高度；再统一加上放置点处的地形高度 ground。
     //   旋转以 -rotation（度）写入 rotateY，即取与 USD 绕 Y 轴正向相反的符号（符号约定待核对）；
-    //   原始 (north, east, height)、旋转、缩放另存为 histream:placement* 属性，未改动的实例可精确回读。
+    //   原始 (north, east, height)、旋转、缩放另存为 stream:placement* 属性，未改动的实例可精确回读。
     for (const { item, index, name, path, footprint } of prototypes) {
       let placements = [{ north: offsetX + sizeNorth / 2, east: offsetZ + sizeEast / 2, height: offsetY, scale: 1, rotation: 0 }]
       if (item.positionFile) {
@@ -549,9 +549,9 @@ export function exportProjectUsd(project, options) {
         writer.write(`                float3 xformOp:scale = ${tuple([placement.scale, placement.scale, placement.scale])}\n`)
         writer.write('                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]\n')
         // The source record, so an unchanged instance round-trips exactly.
-        writer.write(`                custom double3 histream:placement = ${tuple([placement.north, placement.east, placement.height])}\n`)
-        writer.write(`                custom double histream:placementRotation = ${number(placement.rotation)}\n`)
-        writer.write(`                custom double histream:placementScale = ${number(placement.scale)}\n`)
+        writer.write(`                custom double3 stream:placement = ${tuple([placement.north, placement.east, placement.height])}\n`)
+        writer.write(`                custom double stream:placementRotation = ${number(placement.rotation)}\n`)
+        writer.write(`                custom double stream:placementScale = ${number(placement.scale)}\n`)
         writer.write('            }\n')
         stats.instances += 1
       }

@@ -15,6 +15,7 @@
 // Created by admin on 2024/1/24.
 //
 
+#include "../io/engine_environment.h"
 #include "accelstruct.h"
 #include "../geometry/voxellimits.h"
 
@@ -112,7 +113,7 @@ bool AccelStruct::createAccelStruct(VkDevice device, std::shared_ptr<MeshIO> &me
     // Voxel modes: size every BLAS up front (the same query nvvk's buildBlas makes) so that a mesh whose acceleration
     // structure or scratch buffer cannot be allocated fails with a clear message instead of crashing the driver.
     if (m_physicalDevice) {
-        const bool printStats = std::getenv("HISTREAM_VOXEL_PROXY_STATS") != nullptr;
+        const bool printStats = stream_engine::environment("STREAM_ENGINE_VOXEL_PROXY_STATS") != nullptr;
         for (std::size_t i = 0; i < allBlas.size(); ++i) {
             VkAccelerationStructureBuildGeometryInfoKHR buildInfo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
             buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ==========================================================================
-# 文件：histream_statistics.py
-# 功能：HiStream 结果的独立统计与查看命令行工具（不依赖引擎和服务端）。对单个文件或整个结果目录，
+# 文件：scene_statistics.py
+# 功能：stream-engine 结果的独立统计与查看命令行工具（不依赖引擎和服务端）。对单个文件或整个结果目录，
 #       批量导出统计表（CSV/TXT）、热力图、直方图和三维结构示意图（PNG）。
 #       输入三类：GeoTIFF 影像；体元（VoxelRT/VoxelEB/体元流体）过程 JSON + 二进制记录；
 #       面元（FacetRT/FacetEB）过程 JSON 或面元结果 JSON。
@@ -15,7 +15,7 @@
 # 数据流：输入路径 → candidate_files → analyze_image / analyze_structure →
 #       输出目录 <输出根>/<名称>_<哈希>/ 下的 statistics.csv、summary.txt、sample_points.csv、
 #       *_heatmap.png、*_histogram.png、*_3d.png，以及分组统计子目录 components/。
-# 用法：python histream_statistics.py <输入> [-o 输出目录] [--fields 字段] [--bands 波段]
+# 用法：python scene_statistics.py <输入> [-o 输出目录] [--fields 字段] [--bands 波段]
 #       [--facet-side mean|front|back] [--max-points N] [--components soil,vegetation,building|none]
 # 与其他文件：scene_example_report.py 复用其 colorize、draw_colorbar、load_font、read_structure；
 #       run_scene_examples.mjs 以子进程调用本脚本统计 output/process；用法示例见 statistic/README.md。
@@ -23,7 +23,7 @@
 #       原生表面温度为 K，三维统计时另导出 temperatureC（℃）；结果文本与 CSV 为 UTF-8。
 # ==========================================================================
 
-"""HiStream 独立结果查看与统计工具。
+"""stream-engine 独立结果查看与统计工具。
 
 支持：
 1. GeoTIFF 图像：逐波段统计、热力图、直方图。
@@ -232,7 +232,7 @@ def write_statistics(folder: Path, source: Path, kind: str,
 
     txt_path = folder / "summary.txt"
     with txt_path.open("w", encoding="utf-8") as stream:
-        stream.write("HiStream external statistics\n")
+        stream.write("stream-engine external statistics\n")
         stream.write(f"source: {source.resolve()}\n")
         stream.write(f"kind: {kind}\n")
         if metadata:
@@ -267,9 +267,13 @@ COLOR_STOPS = np.asarray(
 
 # 作用：把 0–1 的归一化数组（越界截断）映射为 uint8 RGB 数组，形状为输入形状 + (3,)。
 def colorize(normalized: np.ndarray) -> np.ndarray:
-    normalized = np.clip(np.asarray(normalized, dtype=np.float64), 0.0, 1.0)
+    normalized = np.asarray(normalized, dtype=np.float64)
+    valid = np.isfinite(normalized)
+    normalized = np.clip(np.where(valid, normalized, 0.0), 0.0, 1.0)
     channels = [np.interp(normalized, COLOR_STOPS[:, 0], COLOR_STOPS[:, index]) for index in range(1, 4)]
-    return np.stack(channels, axis=-1).astype(np.uint8)
+    colors = np.stack(channels, axis=-1).astype(np.uint8)
+    colors[~valid] = (180, 180, 180)
+    return colors
 
 
 # 作用：求显示用的数值范围：取有效值 2%–98% 分位数做拉伸，抑制极端值的影响。
@@ -439,7 +443,7 @@ def render_structure(positions: np.ndarray, values: np.ndarray, destination: Pat
 
 
 # 作用：读取 GeoTIFF。读取顺序：rasterio（若已安装，可得到坐标系与仿射变换）→ Pillow →
-# 内置的未压缩 strip TIFF 读取器（Pillow 读不了 HiStream 生成的多波段浮点 TIFF 时使用，避免依赖 GDAL）。
+# 内置的未压缩 strip TIFF 读取器（Pillow 读不了 stream-engine 生成的多波段浮点 TIFF 时使用，避免依赖 GDAL）。
 # 输出：(数据[波段, 行, 列] float64, NoData 值或 None, 各波段描述, 元数据字典)。
 def read_raster(path: Path) -> tuple[np.ndarray, float | None, list[str], dict]:
     try:
@@ -515,7 +519,7 @@ def tag_tuple(image: Image.Image, key: int, default: tuple[int, ...] = ()) -> tu
 # 步骤 3：按 strip 读入（PlanarConfiguration=2 分波段存放，=1 逐像素交错）；
 # 步骤 4：从 GDAL_METADATA 的 XML 里取 role=description 的项作为波段描述；步骤 5：解析 NoData。
 def read_uncompressed_tiff_strips(path: Path, image: Image.Image) -> tuple[np.ndarray, float | None, list[str], dict]:
-    """读取 HiStream 生成的未压缩、strip 布局 TIFF，避免依赖 GDAL。"""
+    """读取 stream-engine 生成的未压缩、strip 布局 TIFF，避免依赖 GDAL。"""
     width = int(image.tag_v2.get(256, image.width))
     height = int(image.tag_v2.get(257, image.height))
     compression = int(image.tag_v2.get(259, 1))
@@ -528,8 +532,15 @@ def read_uncompressed_tiff_strips(path: Path, image: Image.Image) -> tuple[np.nd
     sample_formats = tag_tuple(image, 339, (1,))
     if compression != 1:
         raise ValueError("Pillow 无法读取该 TIFF，且它不是未压缩格式；请安装 rasterio")
-    if not offsets or len(offsets) != len(byte_counts):
-        raise ValueError("TIFF strip 偏移或长度无效；请安装 rasterio")
+    if min(width, height, samples, rows_per_strip) <= 0:
+        raise ValueError("TIFF 图像大小、波段数或 strip 行数无效")
+    if planar not in (1, 2):
+        raise ValueError(f"不支持的 TIFF PlanarConfiguration：{planar}")
+    strips_per_plane = (height + rows_per_strip - 1) // rows_per_strip
+    planes = samples if planar == 2 else 1
+    channels = samples if planar == 1 else 1
+    if len(offsets) != len(byte_counts) or len(offsets) != planes * strips_per_plane:
+        raise ValueError("TIFF strip 数量或长度表与图像行数不一致")
 
     # 步骤 2：按 (样本格式, 位深) 选 numpy 类型；样本格式 1=无符号整型、2=有符号整型、3=浮点；8 位数据无需字节序。
     bit_depth = bits[0]
@@ -546,35 +557,23 @@ def read_uncompressed_tiff_strips(path: Path, image: Image.Image) -> tuple[np.nd
     if type_code is None:
         raise ValueError(f"不支持的 TIFF sampleFormat/bits：{sample_format}/{bit_depth}")
     dtype = np.dtype(type_code if bit_depth == 8 else byte_order + type_code)
+    file_size = path.stat().st_size
+    for index, (offset, count) in enumerate(zip(offsets, byte_counts)):
+        row0 = (index % strips_per_plane) * rows_per_strip
+        rows = min(rows_per_strip, height - row0)
+        if offset <= 0 or count < rows * width * channels * dtype.itemsize or offset + count > file_size:
+            raise ValueError(f"TIFF strip {index} 的偏移或字节数无效")
     data = np.empty((samples, height, width), dtype=np.float64)
-    strips_per_plane = math.ceil(height / rows_per_strip)
 
     with path.open("rb") as stream:
-        if planar == 2:
-            if len(offsets) < samples * strips_per_plane:
-                raise ValueError("TIFF planar strip 数量不足")
-            for band in range(samples):
-                for strip in range(strips_per_plane):
-                    index = band * strips_per_plane + strip
-                    row0 = strip * rows_per_strip
-                    rows = min(rows_per_strip, height - row0)
-                    stream.seek(offsets[index])
-                    raw = stream.read(byte_counts[index])
-                    values = np.frombuffer(raw, dtype=dtype, count=rows * width)
-                    data[band, row0:row0 + rows, :] = values.reshape(rows, width)
-        elif planar == 1:
-            for strip, (offset, byte_count) in enumerate(zip(offsets, byte_counts)):
-                row0 = strip * rows_per_strip
-                if row0 >= height:
-                    break
-                rows = min(rows_per_strip, height - row0)
-                stream.seek(offset)
-                raw = stream.read(byte_count)
-                values = np.frombuffer(raw, dtype=dtype, count=rows * width * samples)
-                chunk = values.reshape(rows, width, samples)
-                data[:, row0:row0 + rows, :] = np.moveaxis(chunk, -1, 0)
-        else:
-            raise ValueError(f"不支持的 TIFF PlanarConfiguration：{planar}")
+        for index, offset in enumerate(offsets):
+            plane, strip = divmod(index, strips_per_plane)
+            row0 = strip * rows_per_strip
+            rows = min(rows_per_strip, height - row0)
+            stream.seek(offset)
+            raw = stream.read(rows * width * channels * dtype.itemsize)
+            chunk = np.frombuffer(raw, dtype=dtype).reshape(rows, width, channels)
+            data[plane:plane + channels, row0:row0 + rows, :] = np.moveaxis(chunk, -1, 0)
 
     # 步骤 4：波段描述缺省为 band_n；GDAL 写入的 description 项覆盖缺省值（sample 为从 0 起的波段序号）。
     descriptions = [f"band_{index + 1}" for index in range(samples)]
@@ -682,6 +681,18 @@ def load_float_records(metadata_path: Path, metadata: dict,
     return np.memmap(data_path, dtype="<f4", mode="r", shape=(record_count, record_floats))
 
 
+def record_offset(records: np.ndarray, value: object, name: str) -> int:
+    try:
+        offset = int(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{name} 必须是整数偏移") from error
+    if isinstance(value, bool) or (isinstance(value, float) and value != offset):
+        raise ValueError(f"{name} 必须是整数偏移")
+    if not 0 <= offset < records.shape[1]:
+        raise ValueError(f"{name} 超出记录范围")
+    return offset
+
+
 # 作用：读取体元过程结果（JSON 元数据 + 二进制记录）为 StructureData。
 # 输入：metadata 需含 voxelCount、recordFloats、dataFile，字段由 fields[{id,label,offset}] 给出；
 # positionOffsets（缺省 0/1/2）指明每条记录里 X/Y/Z 的位置。
@@ -693,14 +704,16 @@ def voxel_structure(metadata_path: Path, metadata: dict) -> StructureData:
     if count <= 0:
         raise ValueError("体元过程 JSON 缺少 voxelCount")
     records = load_float_records(metadata_path, metadata, count)
-    offsets = [int(value) for value in metadata.get("positionOffsets", [0, 1, 2])]
+    offsets = [record_offset(records, value, "positionOffsets")
+               for value in metadata.get("positionOffsets", [0, 1, 2])]
     if len(offsets) != 3:
         raise ValueError("positionOffsets 必须包含 X/Y/Z 三个偏移")
     positions = np.asarray(records[:, offsets], dtype=np.float64)
     fields = [
         FieldData(str(field.get("id", f"field_{field['offset']}")),
                   str(field.get("label", field.get("id", "field"))),
-                  np.asarray(records[:, int(field["offset"])], dtype=np.float64))
+                  np.asarray(records[:, record_offset(records, field["offset"], "field offset")],
+                             dtype=np.float64))
         for field in metadata.get("fields", [])
         if isinstance(field, dict) and "offset" in field
     ]
@@ -713,15 +726,16 @@ def voxel_structure(metadata_path: Path, metadata: dict) -> StructureData:
     if isinstance(profile, dict):
         depths = profile.get("depths", [])
         profile_offsets = profile.get("offsets", [])
+        if len(depths) != len(profile_offsets):
+            raise ValueError("soilProfile.depths 与 soilProfile.offsets 长度不一致")
         for depth, offset in zip(depths, profile_offsets):
             identifier = f"soil_temperature_{str(depth).replace('.', 'p')}m"
+            index = record_offset(records, offset, "soilProfile.offsets")
             fields.append(FieldData(identifier, f"土壤温度 {depth} m [degC]",
-                                    np.asarray(records[:, int(offset)], dtype=np.float64)))
+                                    np.asarray(records[:, index], dtype=np.float64)))
     components = None
     if "componentOffset" in metadata:
-        offset = int(metadata["componentOffset"])
-        if not 0 <= offset < records.shape[1]:
-            raise ValueError("componentOffset 超出记录范围")
+        offset = record_offset(records, metadata["componentOffset"], "componentOffset")
         raw = records[:, offset]
         if not np.isin(raw, list(COMPONENT_LABELS)).all():
             raise ValueError("体元组分字段包含无效编码")
@@ -775,7 +789,8 @@ def facet_process_structure(metadata_path: Path, metadata: dict,
     for field in metadata.get("fields", []):
         if not isinstance(field, dict) or "offset" not in field:
             continue
-        values = np.asarray(records[:, int(field["offset"])], dtype=np.float64).reshape(facet_count, 2)
+        offset = record_offset(records, field["offset"], "field offset")
+        values = np.asarray(records[:, offset], dtype=np.float64).reshape(facet_count, 2)
         if side == "front":
             selected = values[:, 0]
         elif side == "back":
@@ -821,6 +836,8 @@ def facet_result_structure(path: Path, payload: dict, side: str) -> StructureDat
 # 含 vertexPositions 的为面元结果；其他抛 ValueError。
 def read_structure(path: Path, facet_side: str) -> StructureData:
     payload = read_result_document(path, skip=("bandRadiosity", "bandStates"))
+    if not isinstance(payload, dict):
+        raise ValueError("结果 JSON 必须是对象")
     if str(payload.get("kind", "")).endswith("-process"):
         geometry = str(payload.get("geometry", ""))
         if geometry == "voxel":
@@ -830,7 +847,7 @@ def read_structure(path: Path, facet_side: str) -> StructureData:
         raise ValueError(f"不支持的过程几何类型：{geometry}")
     if "vertexPositions" in payload:
         return facet_result_structure(path, payload, facet_side)
-    raise ValueError("JSON 不是 HiStream 三维过程或面元结果")
+    raise ValueError("JSON 不是 stream-engine 三维过程或面元结果")
 
 
 # 作用：等间隔抽样至多 maximum_points 个元素，写出 sample_points.csv（来源下标、坐标 x/y/z、组分名与所选字段值）。
@@ -960,7 +977,9 @@ def candidate_files(root: Path) -> Iterable[Path]:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            if str(payload.get("kind", "")).endswith("-process") or "vertexPositions" in payload:
+            if isinstance(payload, dict) and (
+                str(payload.get("kind", "")).endswith("-process") or "vertexPositions" in payload
+            ):
                 yield path
 
 
@@ -969,7 +988,7 @@ def candidate_files(root: Path) -> Iterable[Path]:
 # 约定：--max-points 不得小于 100；--components 为 none 时保留通用字段/绘图模式。
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="将 HiStream TIFF 和三维过程结果导出为 TXT、CSV 与 PNG。"
+        description="将 stream-engine TIFF 和三维过程结果导出为 TXT、CSV 与 PNG。"
     )
     parser.add_argument("input", type=Path, help="TIFF/JSON 文件，或包含结果的目录")
     parser.add_argument("-o", "--output", type=Path, help="统计输出目录，默认在输入旁创建 statistics_output")

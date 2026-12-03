@@ -10,7 +10,9 @@ JSONL 每行：{"id", "theta"(物理量), "u"(归一化), "y", "names", "converg
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,7 +20,76 @@ from pathlib import Path
 import numpy as np
 
 from hsml import params as P
-from hsml.engine import EngineError, FacetEngine
+from hsml.engine import FacetEngine
+
+
+def sampling_plan(case: Path, engine: FacetEngine, args, us: np.ndarray) -> dict:
+    def digest(path: Path) -> str:
+        result = sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                result.update(chunk)
+        return result.hexdigest()
+
+    return {
+        "version": 1,
+        "case": {path.relative_to(case).as_posix(): digest(path)
+                 for path in sorted(case.rglob("*")) if path.is_file()},
+        "engine": digest(engine.engine_dir / "stream-engine.exe"),
+        "space": args.space,
+        "parameters": [[p.name, p.lo, p.hi, p.default, p.log] for p in P.PARAMS],
+        "rows": len(us),
+        "samples": sha256(us.astype("<f8", copy=False).tobytes()).hexdigest(),
+        "coupling_iterations": args.coupling_iterations,
+        "lean": args.lean,
+    }
+
+
+def lock_plan(stream) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        raise ValueError("无法锁定采样计划，可能已有实例正在写入该数据集") from error
+
+
+def resume_samples(out: Path, stream, plan: dict, us: np.ndarray) -> tuple[set[int], list[str] | None]:
+    stream.seek(0)
+    recorded = stream.read()
+    if recorded:
+        if json.loads(recorded) != plan:
+            raise ValueError("配置或输入与已记录的采样计划不一致，请使用新的 --out")
+    else:
+        if out.exists() and out.stat().st_size:
+            raise ValueError("已有数据集没有采样计划，无法核对来源，请使用新的 --out")
+        json.dump(plan, stream, ensure_ascii=False)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+    done: set[int] = set()
+    names = None
+    if out.exists():
+        with out.open(encoding="utf-8-sig") as rows:
+            for line in rows:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                index = row["id"]
+                if (type(index) is not int or not 0 <= index < len(us) or index in done
+                        or not np.array_equal(row["u"], us[index]) or row["theta"] != P.from_unit(us[index])):
+                    raise ValueError(f"样本 {index} 与采样计划不一致")
+                if names is None:
+                    names = row["names"]
+                if names != row["names"] or len(row["y"]) != len(names):
+                    raise ValueError(f"样本 {index} 的输出字段与已有结果不一致")
+                done.add(index)
+    return done, names
 
 
 def main() -> int:
@@ -36,9 +107,12 @@ def main() -> int:
     args = ap.parse_args()
     P.set_space(args.space)
 
-    out = Path(args.out)
+    out = Path(args.out).resolve()
+    case = Path(args.case).resolve()
+    if out.is_relative_to(case):
+        ap.error("--out 必须位于冻结输入目录之外")
     out.parent.mkdir(parents=True, exist_ok=True)
-    engine = FacetEngine(Path(args.case), Path(args.engine_dir) if args.engine_dir else None,
+    engine = FacetEngine(case, Path(args.engine_dir).resolve() if args.engine_dir else None,
                          work_dir=out.parent / "runs", coupling_iterations=args.coupling_iterations,
                          lean_outputs=args.lean, timeout_s=3600)
     if args.repeat:
@@ -48,34 +122,48 @@ def main() -> int:
     else:
         ap.error("需要 --n 或 --repeat")
 
-    done = set()
-    if out.exists():
-        for line in out.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                done.add(json.loads(line)["id"])
+    plan = sampling_plan(case, engine, args, us)
+    try:
+        with out.with_suffix(out.suffix + ".plan.json").open("a+", encoding="utf-8") as stream:
+            lock_plan(stream)
+            done, names = resume_samples(out, stream, plan, us)
+            return run_samples(out, engine, us, done, names, args.workers)
+    except (ValueError, KeyError) as error:
+        ap.error(str(error))
+
+
+def run_samples(out: Path, engine: FacetEngine, us: np.ndarray, done: set[int],
+                names: list[str] | None, workers: int) -> int:
     lock = threading.Lock()
     stats = {"ok": 0, "failed": 0}
 
     def work(i: int) -> None:
+        nonlocal names
         if i in done:
             return
         theta = P.from_unit(us[i])
         try:
             r = engine.run(theta, f"{out.stem}_{i:05d}")
-        except (EngineError, Exception) as exc:   # noqa: BLE001  记录失败点，继续其余样本
+        except Exception as exc:   # noqa: BLE001  记录失败点，继续其余样本
             with lock:
                 stats["failed"] += 1
                 print(f"[{i}] 失败：{str(exc)[:300]}", flush=True)
             return
         row = {"id": i, "theta": theta, "u": us[i].tolist(), **r}
         with lock:
+            if names is None:
+                names = row["names"]
+            if names != row["names"] or len(row["y"]) != len(names):
+                stats["failed"] += 1
+                print(f"[{i}] 失败：输出字段与已有结果不一致", flush=True)
+                return
             with out.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
             stats["ok"] += 1
             if stats["ok"] % 10 == 0:
                 print(f"已完成 {stats['ok']} / {len(us) - len(done)}，失败 {stats['failed']}，最近一次 {r['wall_s']:.1f} s", flush=True)
 
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         list(pool.map(work, range(len(us))))
     print(f"完成：成功 {stats['ok']}，失败 {stats['failed']}，已有 {len(done)}，输出 {out}")
     return 1 if stats["failed"] else 0

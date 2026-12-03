@@ -742,7 +742,7 @@ double forcingDewPointFromVapourPressure(double hPa)
 }
 
 // 水汽压（hPa）换算：比湿 q（kg kg-1）：ea = q·p/(ε + (1 − ε) q)；混合比 r：ea = r·p/(ε + r)；
-// p 为地面气压（Pa，函数内转 hPa）。ε = kVaporMassRatio = 18/28.96（2026-11-28 起与 EB 及 HiStream 统一，原为 0.622）。
+// p 为地面气压（Pa，函数内转 hPa）。ε = kVaporMassRatio = 18/28.96（2026-11-28 起与 EB 及 stream-engine 统一，原为 0.622）。
 double forcingVapourPressureFromSpecific(double q, double pressurePa) { return q * (pressurePa / 100.0) / (kVaporMassRatio + (1.0 - kVaporMassRatio) * q); }
 double forcingVapourPressureFromMixingRatio(double r, double pressurePa) { return r * (pressurePa / 100.0) / (kVaporMassRatio + r); }
 // 作用：标准大气下由海拔（m）估算气压（Pa）：p = 101325·(1 − 2.25577e-5 h)^5.25588；

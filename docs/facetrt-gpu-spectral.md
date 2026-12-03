@@ -8,7 +8,7 @@
 
 CPU 保留 OBJ 与纹理读取、光谱材质模型求值，以及每材质／波段一次的双精度黑体辐亮度计算；GPU 将这些材质性质组装到每个面元。材质温度固定时，不能把同一黑体计算重复到每个面元。JSON 输出改用 `std::to_chars` 与 64 KiB 分块写入，保留原来的 9 位有效数字，避免数千万次带 locale 的逐值流格式化。JSON／TIFF／PNG 写盘及服务器的相机光栅化仍由 CPU 完成，本次没有迁移相机图像光栅化。
 
-环境变量 `HISTREAM_FACET_SPECTRAL_BACKEND=cpu` 可使用保留的 CPU 光学组装／输出处理路径，辐射仍在 GPU。默认使用新的 GPU 光谱路径。`HISTREAM_FACET_VALIDATE_SPECTRAL=1` 在相同可见性图、受光比例及上一物理波段初值上执行保留路径的对照，核对光学参数、辐射场、受光／阴影状态、归一化输出与迭代次数；参考状态不替换 GPU 输出。审计期间额外 CPU 工作及读回不计入性能测试。
+环境变量 `STREAM_ENGINE_FACET_SPECTRAL_BACKEND=cpu` 可使用保留的 CPU 光学组装／输出处理路径，辐射仍在 GPU。默认使用新的 GPU 光谱路径。`STREAM_ENGINE_FACET_VALIDATE_SPECTRAL=1` 在相同可见性图、受光比例及上一物理波段初值上执行保留路径的对照，核对光学参数、辐射场、受光／阴影状态、归一化输出与迭代次数；参考状态不替换 GPU 输出。审计期间额外 CPU 工作及读回不计入性能测试。
 
 原生 `facetrt.json` 的 `execution` 记录实际后端，`spectralVerification` 记录检查结果；检查关闭时状态为 `not_run`。相同几何的可见性图仍跨波段复用，原光栅采样算法不变。
 

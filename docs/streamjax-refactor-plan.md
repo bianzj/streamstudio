@@ -16,7 +16,7 @@
 
 **现状**（来自注册表和 `tools/check_registry.py`，本轮前）：189 行，done 25、part 6（其中 JAX 部分实现 4 行）、none 158；`fe` 19 done、`hs` 5 done、`ve` 1 done、`st` 0。只有 3 行通过 V4（`optics.leaf.prospect@hs`、`optics.soil.bsm@hs`、`optics.soil.tir@hs`）；局部能量平衡全部没有闭环。
 
-**重构的价值要先说清**：STREAM 的物理核已经是模板（`models/stream/physics/dual.h` 的 `Dual<N>`，别名 `Ad`、8 维），正向成像用 `double`，同化用 `Ad` 跑同一份代码，已有精确的前向雅可比。所以 S 线重写 JAX 的收益**不是**「第一次有梯度」，而是：反向模式（参数多、观测多时更省）、GPU 批量、与 HiStream 在同一框架里联立，以及**修掉同化雅可比的一个已记录缺陷**（冻结 1/L 与对流阵风，见 5.6）。方案据此取舍：能和 HiStream 共用实现的先共用，真正新写的集中在 hom3 辐射与联合隐式微分。
+**重构的价值要先说清**：STREAM 的物理核已经是模板（`models/stream/physics/dual.h` 的 `Dual<N>`，别名 `Ad`、8 维），正向成像用 `double`，同化用 `Ad` 跑同一份代码，已有精确的前向雅可比。所以 S 线重写 JAX 的收益**不是**「第一次有梯度」，而是：反向模式（参数多、观测多时更省）、GPU 批量、与 stream-engine 在同一框架里联立，以及**修掉同化雅可比的一个已记录缺陷**（冻结 1/L 与对流阵风，见 5.6）。方案据此取舍：能和 stream-engine 共用实现的先共用，真正新写的集中在 hom3 辐射与联合隐式微分。
 
 ## 2. 已经做了什么（本轮，如实记录）
 
@@ -126,7 +126,7 @@ A 收尾 ──> F1 单元内闭式件 ─> F2 全单元类别 node_balance ─>
 **F4：隐式雅可比与 V4 闭环**
 
 - `solve.implicit_jacobian@fe`：对应引擎已实现的 G2a（`docs/differentiable-inversion-and-surrogate.md`：收敛点切线敏感度，4 个参数 `leaf.vcmax`、`leaf.ballBerrySlope`、`ground.surfaceResistance`、`ground.thermalConductivity`，两侧各 24 次热启动迭代，`h = 0.05`）。JAX 版在**同样的冻结条件**（辐射场、可见性图、气象不重算）下对收敛点做隐函数微分 `dT/dθ = −(∂R/∂T)⁻¹ ∂R/∂θ`，与 G2a 逐面元对比。该文档记录的局限（节点间热历史冻结、1/L 冻结）要原样复现后再比，否则差异无法归因。
-- **V4**：从真实 `histream.exe` 的 `feb_crop` 运行取每面元输入（吸收短波、入射长波、气象、阻抗输入）和输出（T、各通量），喂给 JAX 的 `node_balance`，单元级对比。阈值不超过引擎自身停止误差（叶片 rs 的 1.3 % 台阶、0.01 K 温度容差）。能否取得输入见 A6 与第 8 节。
+- **V4**：从真实 `stream-engine.exe` 的 `feb_crop` 运行取每面元输入（吸收短波、入射长波、气象、阻抗输入）和输出（T、各通量），喂给 JAX 的 `node_balance`，单元级对比。阈值不超过引擎自身停止误差（叶片 rs 的 1.3 % 台阶、0.01 K 温度容差）。能否取得输入见 A6 与第 8 节。
 
 ### 5.3 S 线：STREAM 核
 
@@ -143,7 +143,7 @@ A 收尾 ──> F1 单元内闭式件 ─> F2 全单元类别 node_balance ─>
 | 模块 | `st` 与 `hs` 的差别（来自注册表 note） | 做法 |
 |---|---|---|
 | `optics.tables@st`、`optics.leaf.prospect@st` | 同一份 optipar，STREAM 为 float | 共用实现，`variant="st"` 通过设置；V2 对 STREAM C++ |
-| `optics.soil.tir@st` | STREAM 作用于发射率，HiStream 作用于反射率，权重公式一致 | 共用权重函数，两个薄适配 |
+| `optics.soil.tir@st` | STREAM 作用于发射率，stream-engine 作用于反射率，权重公式一致 | 共用权重函数，两个薄适配 |
 | `flux.vapor@st` | 不钳位；单元温度本就在限幅内，等价 | 共用 |
 | `storage.soil.ratio@st` | `f = 0.35`，牛顿斜率 `−f·4εσT³`（fe 为 0） | 共用，斜率差异进设置或适配 |
 | `obs.planck@st` | 常数同（CODATA 2018），仅数值实现不同 | 共用公式；V2 对 `brightness.h` |
@@ -196,7 +196,7 @@ F(u, θ) = [ R_i(T, 1/L, w*; θ),  i = 1..4      四组分能量残差
 
 `obs.planck@st`（S1 已做）、`obs.thermal@st`（L = Σw·B(T) + (1 − Σw)·B(T_sky)）、`obs.thermal.multiple_scatter@st`、`obs.optical@st`（BRF，一次散射 + hom3 多次散射）、`obs.optical.multiple_scatter@st`、`obs.reflected_sky@st`、`obs.band_response@st`（热红外只用中心波长）。`inv.operator`（`*` 变体，P0 遗留）在这里定接口：参数说明、`forward`、可选 `jacobian`、梯度性质声明。
 
-**端到端验收（V4）**：「光谱参数、LAI、SMC、Vcmax → 四组分温度 → 亮温 / BRF」一条链，在 `tests/` 里选一个 STREAM 示例工程（沿用 AGENTS.md 的 `NNN-名称` 案例编号约定，不新建独立目录），对 `stream.exe` 的输出逐像元比较。`stream.exe` 是否可由测试驱动，S0 阶段一并确认。
+**端到端验收（V4）**：「光谱参数、LAI、SMC、Vcmax → 四组分温度 → 亮温 / BRF」一条链，在 `tests/` 里选一个 STREAM 示例工程（沿用 AGENTS.md 的 `NNN-名称` 案例编号约定，不新建独立目录），对 `stream-engine.exe` 的输出逐像元比较。`stream-engine.exe` 是否可由测试驱动，S0 阶段一并确认。
 
 ### 5.4 模块清单与阶段的映射（便于对注册表）
 
@@ -228,7 +228,7 @@ F(u, θ) = [ R_i(T, 1/L, w*; θ),  i = 1..4      四组分能量残差
 | 风险 | 影响 | 对策 |
 |---|---|---|
 | STREAM 物理核在 WSL 里不能单独编译（依赖 `spa.cpp` 等） | V2 与 V3 参考建不起来，S 线工作量翻倍 | S0 先做编译试验；退路：只抽模板头文件，或按 `build_energy_ref.py` 的办法切片 |
-| STREAM 已有前向 `Ad` 梯度，JAX 版收益被质疑 | 方案被认为重复 | 第 1 节已说明价值（反向模式、批量、联合隐式微分、与 HiStream 联立）；S4 的缺陷修复是最强理由，**S4 排在 S3 之后但不应被无限推迟** |
+| STREAM 已有前向 `Ad` 梯度，JAX 版收益被质疑 | 方案被认为重复 | 第 1 节已说明价值（反向模式、批量、联合隐式微分、与 stream-engine 联立）；S4 的缺陷修复是最强理由，**S4 排在 S3 之后但不应被无限推迟** |
 | `hs` 与 `st` 标「同」的模块实际不同（常数已统一，但数值实现、边界处理未必） | 共用实现后 V2 在 `st` 上失败 | 每个「同」都要各自做 V2 才能定为同（`unified-modules.md` 差异记号表）；失败就拆成 `构` |
 | 面积口径换算出错（LAI、2·LAI、单侧） | 能量平衡整体偏差，且不易定位 | 口径适配函数单独写单独测，极限情形（LAI → 0、大 LAI）与 `fe` 对照 |
 | float32 引擎与 float64 JAX 的差异被误判为 bug | 浪费调试时间 | V2 阈值按引擎精度设；超出时先看 C++ 参考是否在 float 里做了抵消（如 `es − e`） |
@@ -240,7 +240,7 @@ F(u, θ) = [ R_i(T, 1/L, w*; θ),  i = 1..4      四组分能量残差
 
 ## 8. 需要你确认的决定
 
-1. **F4 的 V4 能不能要求引擎导出每面元的输入缓冲？** 不改 C++ 是已定原则；如果现有输出（A6 评估）不够重建 `I[]/P[]`，需要在引擎里加一个类似 `HISTREAM_FACET_DUMP_GRAPH` 的调试导出环境变量。这要你同意，我不会自行改引擎。
+1. **F4 的 V4 能不能要求引擎导出每面元的输入缓冲？** 不改 C++ 是已定原则；如果现有输出（A6 评估）不够重建 `I[]/P[]`，需要在引擎里加一个类似 `STREAM_ENGINE_FACET_DUMP_GRAPH` 的调试导出环境变量。这要你同意，我不会自行改引擎。
 2. **STREAM 的 V4 用哪个示例工程？** 建议 `tests/` 里已有的 STREAM 案例之一；请指定编号，或授权我从中挑一个最小的。
 3. **S 线与 F 线的并行度**：第 4 节建议 F1 与 S0 并行、之后 S1 优先。若你希望先把 F 线做到 V4 再动 S 线，顺序可以对调（`unified-modules.md` 第 10 节说过二者只共同依赖 P0）。
 4. **`diffinv/` 包名与兼容层**：`unified-modules.md` 第 14 节遗留的问题（名字不再贴切）。本方案不改名；新模块一律进 `streamjax/`，兼容层不再新增。
@@ -258,7 +258,7 @@ F(u, θ) = [ R_i(T, 1/L, w*; θ),  i = 1..4      四组分能量残差
 | S2 | hom3 吸收、观测方向比例、一次散射系数对 STREAM 模板 `double` 实例化 ≤ 1e-12，对 `Ad` 实例化梯度 ≤ 1e-9 |
 | S3 | 四组分温度对 STREAM C++ 一致；`engine` 与 `exact` 模式之差已量化 |
 | S4 | 联合隐式雅可比对中心差分 ≤ 1e-5；Q3 的偏差表写入报告 |
-| S5 | 端到端链在一个示例上对 `stream.exe` 的像元亮温 / BRF 达到引擎停止误差内；`inv.operator` 接口定稿 |
+| S5 | 端到端链在一个示例上对 `stream-engine.exe` 的像元亮温 / BRF 达到引擎停止误差内；`inv.operator` 接口定稿 |
 | 总 | 注册表统计里 `st` 行不再是 0，`fe` 的 `none` 行数下降，统计由 `check_registry.py` 给出 |
 
 ## 10. 参考
@@ -269,4 +269,4 @@ F(u, θ) = [ R_i(T, 1/L, w*; θ),  i = 1..4      四组分能量残差
 - `C:\work\streamsim\diffinv\docs\engine-unification.md`（三引擎常数与限幅的统一与待定项）
 - `docs/differentiable-inversion-and-surrogate.md`（G2a 收敛点切线敏感度，F4 的对照对象）
 - `docs/faceteb-gpu-energy.md`（FacetEB GPU 能量平衡）、`docs/stream-scope.md`、`docs/stream-lst-lsct-requirements.md`
-- 引擎源：`models/histream/shader/faceteb/energy.comp`、`energy_math.glsl`、`src/facetrt/energyphysics.h`、`facetrtcore.cpp`；`models/stream/physics/`（`dual.h`、`energy.h/.cpp`、`radiosity.*`、`canopy.*`、`shortwave.*`）
+- 引擎源：`models/engine/shared/shader/faceteb/energy.comp`、`energy_math.glsl`、`src/facetrt/energyphysics.h`、`facetrtcore.cpp`；`models/stream/physics/`（`dual.h`、`energy.h/.cpp`、`radiosity.*`、`canopy.*`、`shortwave.*`）

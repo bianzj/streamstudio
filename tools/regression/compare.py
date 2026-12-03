@@ -28,7 +28,7 @@ FacetRT per-band statistics. With --tolerance the script exits with status 1
 when any compared mean changes by more than that relative amount (use it for
 changes that must not alter results, e.g. pure performance work).
 """
-import argparse, glob, json, os, re, sys
+import argparse, glob, hashlib, json, os, re, sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -41,9 +41,10 @@ TYPE_NAMES = {0: 'null', 1: 'soil', 2: 'veg', 3: 'bldg', 4: 'water'}
 
 
 # 作用：有限值的 mean/p50/p99/max 及非有限值个数；全部非有限时只返回个数。
-def stats(a):
+def stats(a, finite=None):
     a = np.asarray(a, np.float64)
-    finite = np.isfinite(a)
+    if finite is None:
+        finite = np.isfinite(a)
     if not finite.any():
         return {'n': int(a.size), 'nonfinite': int((~finite).sum())}
     v = a[finite]
@@ -64,17 +65,45 @@ class Variant:
         return json.load(open(p)) if os.path.isfile(p) else None
 
 
-# 作用：统计算例 out/ 下每个 TIFF 的每个波段；键为“文件名前 40 字符|波段名”。
+def masked_dataset(path):
+    try:
+        from osgeo import gdal
+    except ImportError as error:
+        raise ValueError(f'{path}: reading the explicit TIFF mask requires GDAL Python bindings') from error
+    dataset = gdal.Open(path)
+    if dataset is None:
+        raise ValueError(f'{path}: GDAL could not open the masked TIFF')
+    return dataset
+
+
+# 作用：统计算例 out/ 下每个 TIFF 的每个波段；键为“文件名|波段名”。
 # 波段名缺失时用 b0、b1…；名称含 Reflectance 的波段额外统计 > 1 的像元数（反射率不应超过 1）。
 def tiffs(v, case):
     out = {}
     for p in sorted(glob.glob(v.path(case, 'out', '*.tif'))):
-        bands, names, _ = read_tiff(p)
-        for i, n in enumerate(names or [f'b{i}' for i in range(bands.shape[0])]):
-            e = stats(bands[i])
+        bands, names, metadata = read_tiff(p)
+        dataset = masked_dataset(p) if metadata['explicit_mask'] else None
+        nodata = float(metadata['gdal_nodata']) if 'gdal_nodata' in metadata else None
+        dtype = np.dtype(metadata['sample_dtype'])
+        if nodata is not None and dtype.kind == 'f' and abs(nodata) <= np.finfo(dtype).max:
+            nodata = float(dtype.type(nodata))
+        for i, n in enumerate(names):
+            band = bands[i]
+            valid = np.isfinite(band)
+            if nodata is not None:
+                valid &= band != nodata
+            if dataset is not None:
+                mask = dataset.GetRasterBand(i + 1).GetMaskBand().ReadAsArray()
+                if mask is None or mask.shape != band.shape:
+                    raise ValueError(f'{p}: could not read the valid-pixel mask for band {i + 1}')
+                valid &= mask != 0
+            e = stats(band, valid)
+            e['shape'] = band.shape
+            e['validMaskSha256'] = hashlib.sha256(np.packbits(valid)).hexdigest()
             if 'Reflectance' in n:
-                e['gt1'] = int((bands[i] > 1).sum())
-            out[os.path.basename(p)[:40] + '|' + n] = e
+                e['gt1'] = int(np.count_nonzero(valid & (band > 1)))
+            label = n if names.count(n) == 1 else f'b{i}:{n}'
+            out[os.path.basename(p) + '|' + label] = e
     return out
 
 
@@ -146,10 +175,11 @@ def facetrt(v, case):
 
 
 # 作用：按计算模式选择需要汇总的内容（TIFF / VoxelEB / FacetEB / FacetRT）；无 out 目录则只含 run。
-def summary(v, case, mode):
-    s = {'run': v.result(case)}
-    if not os.path.isdir(v.path(case, 'out')):
+def summary(v, case, run):
+    s = {'run': run}
+    if not run or not os.path.isdir(v.path(case, 'out')):
         return s
+    mode = run.get('mode')
     if mode in ('eRaytracing', 'eVoxelRT', 'eVoxelEB'):
         s['tif'] = tiffs(v, case)
     if mode == 'eVoxelEB':
@@ -159,16 +189,6 @@ def summary(v, case, mode):
     if mode == 'eFacetRT':
         s['facetrt'] = facetrt(v, case)
     return s
-
-
-# 作用：相对变化 |b-a| / max(|a|, 1e-12)；任一方缺失不再按 0 处理，
-# 缺失意味着某个变体没有产出，--tolerance 门禁必须失败。
-def relative_change(a, b):
-    if a is None and b is None:
-        return 0.0
-    if a is None or b is None:
-        return float('inf')
-    return abs(b - a) / max(abs(a), 1e-12)
 
 
 # 作用：对两个变体共有的算例逐一打印对比；worst 记录门禁指标的最大相对变化。
@@ -184,46 +204,82 @@ def main():
                              'NOT gated (printed only): FacetEB convergence flag / iteration count / residuals, '
                              'VoxelEB iteration counts and out-of-tolerance states, graph edges, run time, p99, gt1 counts.')
     args = parser.parse_args()
+    if args.tolerance is not None and (not np.isfinite(args.tolerance) or args.tolerance < 0):
+        parser.error('--tolerance must be finite and nonnegative')
     A, B = Variant(args.work, args.a), Variant(args.work, args.b)
     # 只比较两个变体都有运行目录的算例。
-    a_cases = {c for c in os.listdir(A.root) if os.path.isdir(os.path.join(A.root, c))}
-    b_cases = {c for c in os.listdir(B.root) if os.path.isdir(os.path.join(B.root, c))}
+    def case_dirs(variant):
+        if not os.path.isdir(variant.root):
+            return set()
+        return {c for c in os.listdir(variant.root) if os.path.isdir(variant.path(c))}
+
+    a_cases, b_cases = case_dirs(A), case_dirs(B)
     cases = sorted(a_cases & b_cases)
     missing_cases = sorted(a_cases ^ b_cases)
-    gate_failed = bool(missing_cases)
+    gate_issues = []
     if missing_cases:
-        print('missing cases in one variant (not comparable): ' + ', '.join(missing_cases))
+        gate_issues.append('missing cases in one variant: ' + ', '.join(missing_cases))
     worst = 0.0
+    compared = 0
+
+    def compare_mean(a, b, label):
+        nonlocal worst, compared
+        a_valid = a is not None and np.isfinite(a)
+        b_valid = b is not None and np.isfinite(b)
+        if a_valid != b_valid:
+            gate_issues.append(f'{label}: finite mean available in only one variant')
+        if a_valid and b_valid:
+            compared += 1
+            worst = max(worst, abs(b - a) / max(abs(a), 1e-12))
+
+    def common_keys(a, b, label):
+        for key in sorted(a.keys() ^ b.keys()):
+            variant = args.a if key in a else args.b
+            gate_issues.append(f'{label}: {key} only in {variant}')
+        return sorted(a.keys() & b.keys())
+
     report = {}
     # 不参与门禁、但变了就值得提醒的信息：FacetEB 收敛状态/迭代数、节点数；VoxelEB 迭代数。
     notes = []
-    # 模式从 result.json 的 mode 取（A 优先，缺失用 B）。
     for case in cases:
-        mode = (A.result(case) or {}).get('mode') or (B.result(case) or {}).get('mode')
-        a, b = summary(A, case, mode), summary(B, case, mode)
+        ra, rb = A.result(case) or {}, B.result(case) or {}
+        mode = ra.get('mode')
+        succeeded = all(type(run.get('exitCode')) is int and run['exitCode'] == 0 for run in (ra, rb))
+        if succeeded or args.tolerance is None:
+            a, b = summary(A, case, ra), summary(B, case, rb)
+        else:
+            a, b = {'run': ra}, {'run': rb}
         report[case] = {args.a: a, args.b: b}
-        ra, rb = a['run'] or {}, b['run'] or {}
         print(f"\n## {case} [{mode}]: exit {ra.get('exitCode')} -> {rb.get('exitCode')}, time {ra.get('elapsedSec')} s -> {rb.get('elapsedSec')} s")
-        if ra.get('exitCode') != rb.get('exitCode'):
-            gate_failed = True
-            print('  exit code changed; --tolerance gate will fail')
-        for key, x in a.get('tif', {}).items():
-            y = b.get('tif', {}).get(key, {})
-            worst = max(worst, relative_change(x.get('mean'), y.get('mean')))
+        if not succeeded:
+            gate_issues.append(f'{case}: both runs must exit successfully')
+            if args.tolerance is not None:
+                continue
+        if not mode or mode != rb.get('mode'):
+            gate_issues.append(f'{case}: run modes are missing or different')
+            continue
+        compared_before = compared
+        ta, tb = a.get('tif', {}), b.get('tif', {})
+        for key in common_keys(ta, tb, f'{case} TIFFs'):
+            x, y = ta[key], tb[key]
+            if x['shape'] != y['shape'] or x['validMaskSha256'] != y['validMaskSha256']:
+                gate_issues.append(f'{case} {key}: raster shape or valid-pixel mask changed')
+            compare_mean(x.get('mean'), y.get('mean'), f'{case} {key}')
             print(f"  {key:78s} mean {x.get('mean', float('nan')):.5f} -> {y.get('mean', float('nan')):.5f}  p99 {x.get('p99', float('nan')):.5f} -> {y.get('p99', float('nan')):.5f}  gt1 {x.get('gt1', '')} -> {y.get('gt1', '')}")
-        for tok, x in a.get('voxeleb', {}).items():
-            y = b.get('voxeleb', {}).get(tok, {})
+        va, vb = a.get('voxeleb', {}), b.get('voxeleb', {})
+        for tok in common_keys(va, vb, f'{case} VoxelEB nodes'):
+            x, y = va[tok], vb[tok]
             changed = x.get('_iter') != y.get('_iter') or x.get('_outside') != y.get('_outside')
             print(f"  node {tok}: iterations {x.get('_iter')} -> {y.get('_iter')}, states outside {x.get('_outside')} -> {y.get('_outside')}"
                   + ('  [CHANGED, not gated]' if changed else ''))
             if changed:
                 notes.append(f"{case} node {tok}: VoxelEB iterations {x.get('_iter')}->{y.get('_iter')}, states outside {x.get('_outside')}->{y.get('_outside')}")
-            for t, row in x.items():
-                if t.startswith('_'):
-                    continue
-                other = y.get(t, {})
+            xa = {key: row for key, row in x.items() if not key.startswith('_')}
+            yb = {key: row for key, row in y.items() if not key.startswith('_')}
+            for t in common_keys(xa, yb, f'{case} VoxelEB node {tok} types'):
+                row, other = xa[t], yb[t]
                 for k in ('T', 'Rn'):
-                    worst = max(worst, relative_change(row.get(k), other.get(k)))
+                    compare_mean(row[k], other[k], f'{case} VoxelEB node {tok} {t} {k}')
                 print(f"    {t:5s} " + ' '.join(f"{k} {row[k]:.3f}->{other.get(k, float('nan')):.3f}" if row[k] is not None and other.get(k) is not None else f"{k} -" for k in ('T', 'H', 'LE', 'G', 'Rn', 'G/Rn')))
         if len(a.get('conv', [])) != len(b.get('conv', [])):
             notes.append(f"{case}: FacetEB convergence lines {len(a.get('conv', []))} -> {len(b.get('conv', []))}")
@@ -236,11 +292,17 @@ def main():
         fa, fb = a.get('facetrt', {}), b.get('facetrt', {})
         if fa:
             print(f"  graph edges {fa.get('graphEdges')} -> {fb.get('graphEdges')}")
-        for key, x in fa.items():
-            if key.startswith('band'):
-                y = fb.get(key, {})
-                worst = max(worst, relative_change(x.get('mean'), y.get('mean')))
-                print(f"  {key}: mean {x['mean']:.5f} -> {y.get('mean', float('nan')):.5f} p99 {x['p99']:.5f} -> {y.get('p99', float('nan')):.5f} gt1 {x['gt1']} -> {y.get('gt1')}")
+        fa_bands = {key: row for key, row in fa.items() if key.startswith('band')}
+        fb_bands = {key: row for key, row in fb.items() if key.startswith('band')}
+        for key in common_keys(fa_bands, fb_bands, f'{case} FacetRT bands'):
+            x, y = fa_bands[key], fb_bands[key]
+            compare_mean(x.get('mean'), y.get('mean'), f'{case} {key}')
+            print(f"  {key}: mean {x.get('mean', float('nan')):.5f} -> {y.get('mean', float('nan')):.5f} p99 {x.get('p99', float('nan')):.5f} -> {y.get('p99', float('nan')):.5f} gt1 {x['gt1']} -> {y['gt1']}")
+        if mode == 'eFacetEB':
+            if not a.get('conv') or not b.get('conv'):
+                gate_issues.append(f'{case}: missing FacetEB convergence diagnostics')
+        elif compared == compared_before:
+            gate_issues.append(f'{case}: no comparable finite product means')
     if args.json:
         json.dump(report, open(args.json, 'w', encoding='utf-8'), indent=1, ensure_ascii=False)
     print(f"\nlargest relative change of a compared mean: {worst:.3e}")
@@ -251,8 +313,12 @@ def main():
             print('  ' + note)
         if len(notes) > 40:
             print(f"  ... {len(notes) - 40} more")
-    if args.tolerance is not None and (gate_failed or worst > args.tolerance):
-        print(f"FAIL: exceeds tolerance {args.tolerance:g}" if not gate_failed else 'FAIL: missing case or exit-code change')
+    if not compared:
+        gate_issues.append('no finite product means were compared')
+    for issue in gate_issues:
+        print(f'  {issue}')
+    if args.tolerance is not None and (gate_issues or worst > args.tolerance):
+        print('FAIL: incomplete or incompatible results' if gate_issues else f'FAIL: exceeds tolerance {args.tolerance:g}')
         sys.exit(1)
 
 

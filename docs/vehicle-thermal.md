@@ -10,7 +10,7 @@
 
 | 项 | 做法 |
 |---|---|
-| 引擎 | `models/histream/src/facetrt/facetrtcore.cpp`（材料/XML 读写、车辆实例识别、节点内座舱步、输出） |
+| 引擎 | `models/engine/shared/physics/facetrtcore.cpp`（材料/XML 读写、车辆实例识别、节点内座舱步、输出） |
 | 模式 | 仅 FacetEB。VoxelEB 体元 ≥0.5–1 m，车辆仅几个体元，**不实现座舱**，只能用船舶式钢板墙（`wallMode:'wall'`）与 `speed`；建议用 FacetEB 做车辆热分析。RT 模式（VoxelRT/RayTracing/FacetRT）仍用固定温度预设 `vehicle_temperature`（晴 315 K、阴 305 K） |
 | 后端 | 座舱方程在主机侧求解，CPU 与 GPU 能量路径共用同一输入（壁板响应、指数），两者结果一致 |
 | 不做 | 人体生理热模型、车内气流/分层、行驶中风向变化、VoxelEB 座舱 |
@@ -82,7 +82,7 @@ C_i (T_i - T_i⁰)/Δt = f_abs Q_trans - Gi (T_i - T_a)
 
 ## 7. 验证与文献范围
 
-闭合、稳态解析与 CPU/GPU：座舱节点能量闭合相对残差 ≤ 2.7×10⁻¹²；`tools/test-vehicle-cabin.py` 的隐式步在 600/1800/3600 s、ACH 0.5/10/25 下收敛到解析稳态 `Gv(Ta−Tout)=K(Tw−Ta)+Q_occ+f_abs·Q_trans`（相对差 < 10⁻⁶），空调过载时受功率上限；GPU 与 CPU 能量路径整场（28 节点）座舱/内饰/车身/玻璃/底盘平均温度最大差 1.5×10⁻⁵ K（座舱在主机侧求解，两后端共用同一输入，`HISTREAM_FACET_VALIDATE_ENERGY` 未单独纳入座舱量）；旧 FacetEB/VoxelEB 抽样算例输出逐字节不变。数字与解读见用户手册 9.3.4 和理论手册。
+闭合、稳态解析与 CPU/GPU：座舱节点能量闭合相对残差 ≤ 2.7×10⁻¹²；`tools/test-vehicle-cabin.py` 的隐式步在 600/1800/3600 s、ACH 0.5/10/25 下收敛到解析稳态 `Gv(Ta−Tout)=K(Tw−Ta)+Q_occ+f_abs·Q_trans`（相对差 < 10⁻⁶），空调过载时受功率上限；GPU 与 CPU 能量路径整场（28 节点）座舱/内饰/车身/玻璃/底盘平均温度最大差 1.5×10⁻⁵ K（座舱在主机侧求解，两后端共用同一输入，`STREAM_ENGINE_FACET_VALIDATE_ENERGY` 未单独纳入座舱量）；旧 FacetEB/VoxelEB 抽样算例输出逐字节不变。数字与解读见用户手册 9.3.4 和理论手册。
 
 文献对照（均凭记忆，运行环境无法联网，标“待核对”）：McLaren et al. 2005（*Pediatrics*）关窗停放 60 min 升约 19 ℃，其中约 80% 在前 30 min；Grundstein et al. 2009 峰值多比外界高 20–30 K，仪表台/方向盘表面 60–80 ℃。本模型晴面浅色车座舱峰值比室外高 22 K（树荫 6 K、建筑遮阴 10 K、行驶 15 K）、内饰节点 60–64 ℃，同量级偏低端；起升速度从清晨渐强日照起算，不是热车起点，不能直接对照“前 30 min”。
 
@@ -201,7 +201,7 @@ XML：`vcIntModel/vcIntShares/vcIntCapacities/vcIntHcA/vcIntRadArea/vcShellRadFr
 
 **闭合**：座舱（空气 + 4 个内饰节点，含壁板热量）每节点相对残差 ≤ 3.4×10⁻¹³（每节点残差也单独输出，≤ 10⁻¹¹ W）；发动机（块 + 舱内空气，含防火墙与引擎盖壁板）相对残差 ≤ 1.0×10⁻¹²。**单元检查** `tools/test-vehicle-cabin.py`（扩展）：5 节点联立（高斯消元）稳态——φ = 0 与闭式解 `T_a = (Gv T_out + K T_w + Q_occ + Q_sol)/(Gv + K)`、`T_k = T_a + s_k Q_sol/hA_k` 一致（< 10⁻⁶ K），φ = 0.45 时节点、空气与总平衡残差 ≤ 5×10⁻¹² W；步长 60/600/3600 s 瞬态逐步闭合 ≤ 1.3×10⁻¹⁰ W；发动机熄火后余热衰减与两指数解析解（2×2 特征分解）比较：Δt = 10 s 误差 3.7×10⁻⁴、60 s 2.2×10⁻³（相对初始温差，后向欧拉的一阶误差），慢时间常数 55.8 min。`tools/test-vehicle-parts.mjs`：绑定规则表、OBJ 拆组（面元数保持）、XML 字段与旧行为、校验。
 
-**CPU/GPU**：`feb_urban_vehicle_parts_park`（5 辆车、28 个节点）在 GPU 与 CPU（`HISTREAM_FACET_ENERGY_BACKEND=cpu`）能量路径下整场面元平均温度逐节点最大差 3.1×10⁻⁵ K（float32 均值量化），单面元最大 0.028 K（迭代噪声），座舱/内饰四节点/发动机块与舱内空气/车身/玻璃/底盘面积平均温度最大差 ≤ 6.7×10⁻⁶ K，窗户透射量完全一致（主机侧求解，两后端共用输入）；CPU 294 s、GPU 187 s。
+**CPU/GPU**：`feb_urban_vehicle_parts_park`（5 辆车、28 个节点）在 GPU 与 CPU（`STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu`）能量路径下整场面元平均温度逐节点最大差 3.1×10⁻⁵ K（float32 均值量化），单面元最大 0.028 K（迭代噪声），座舱/内饰四节点/发动机块与舱内空气/车身/玻璃/底盘面积平均温度最大差 ≤ 6.7×10⁻⁶ K，窗户透射量完全一致（主机侧求解，两后端共用输入）；CPU 294 s、GPU 187 s。
 
 **旧算例**：缺新字段的车辆材料走旧路径；`feb_urban`、`feb_crop`、`feb_urban_ship`、`feb_urban_vehicle_park/_drive/_ac`（基线 `vehicle_final`）全部输出文件逐字节不变（VoxelEB `veb_urban`、`veb_urban_ship_plate` 仅诊断 JSON 中的 `elapsedMs` 计时字段不同，其余逐字节不变）。上一轮车辆算例本身没有新字段所以不变；同样的场景用新建工程缺省（分节点内饰 + 发动机模型 + 分窗光谱）建立的新算例 `feb_urban_vehicle_parts_*` 与旧集总结果的差别见下表（量级：座舱峰值 −2.7 K、行驶 −1.5 K，内饰由一个节点拆为四个）。
 

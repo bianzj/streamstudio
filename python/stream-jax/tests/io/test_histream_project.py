@@ -8,7 +8,7 @@ import jax
 import numpy as np
 import pytest
 
-from streamjax.io.histream_rt import _camera, prepare_project_geometry, render_histream_rt, write_rt_geotiff
+from streamjax.io.histream_rt import _camera, _project_config, prepare_project_geometry, render_histream_rt, write_rt_geotiff
 
 
 def ground_config():
@@ -23,6 +23,23 @@ def ground_config():
         "thermals": [{"name": "ground", "sunlitTemperature": 301., "shadedTemperature": 301.}],
         "atmosphere": {"enabled": False},
     }
+
+
+@pytest.mark.parametrize("scene_format", ("stream-engine-project", "stream-engine-scene", "histream-project"))
+def test_raw_scene_format_aliases_select_the_same_mode(scene_format):
+    config = ground_config()
+    assert _project_config({"format": scene_format, "mode": "eFacetRT", "configuration": config}) == ("eFacetRT", config)
+
+
+@pytest.mark.parametrize(("version", "key"), ((2, "scene"), (1, "histream")))
+def test_unified_scene_format_aliases_select_the_same_mode(version, key):
+    config = ground_config()
+    mode, scene = _project_config({
+        "format": "stream-studio-project", "schemaVersion": version,
+        "shared": {"observation": {"vza": 12}}, "engines": {key: {"mode": "eFacetRT", **config}},
+    })
+    assert mode == "eFacetRT"
+    assert scene["sensor"]["vza"] == 12
 
 
 @pytest.fixture

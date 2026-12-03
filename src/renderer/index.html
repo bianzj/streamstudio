@@ -182,7 +182,7 @@
             <div class="engine-state"><span id="engineDot"></span><div><strong id="engineState">引擎待命</strong><small id="enginePath">正在检测引擎...</small></div></div>
             <div class="sidebar-footer-actions">
               <button class="text-button" id="engineBtn"><svg><use href="#i-settings"/></svg>配置引擎路径</button>
-              <button class="text-button" id="openHistreamProxyBtn" type="button" hidden><svg><use href="#i-cube"/></svg>histream-proxy 固定场景</button>
+              <button class="text-button" id="openSceneProxyBtn" type="button" hidden><svg><use href="#i-cube"/></svg>固定场景代理</button>
               <button class="text-button" id="referenceBtn"><svg><use href="#i-book"/></svg>理论与参考</button>
             </div>
           </div>
@@ -336,7 +336,7 @@
           <label class="dialog-field dialog-field-wide"><span>示例</span><select class="select" id="exampleSelect" name="id" required></select></label>
           <div class="notice dialog-field-wide" id="exampleSummary"></div>
           <label class="dialog-field dialog-field-wide"><span>复制到目录</span><input class="input path-input" id="exampleDirectory" name="directory" type="text" required autocomplete="off" spellcheck="false"></label>
-          <div class="notice dialog-field-wide">示例会复制到该目录下再打开，运行结果写入副本（output/），不修改内置示例。重复打开同一示例会覆盖该副本的工程文件，output/ 中的历史结果保留。</div>
+          <div class="notice dialog-field-wide">示例会复制到该目录下再打开，运行结果写入副本的 output/。重复打开会替换副本的工程文件并补齐缺少的资源，已有输入和历史结果会保留。</div>
         </div>
         <footer><span>project.json</span><button class="button primary" id="submitExampleBtn" type="submit">复制并打开</button></footer>
       </form>
@@ -602,34 +602,34 @@
         </footer>
       </section>
     </div>
-    <div class="drawer-backdrop" id="histreamProxyDialog" hidden>
-      <section class="histream-proxy-dialog" role="dialog" aria-modal="true" aria-labelledby="histreamProxyTitle">
+    <div class="drawer-backdrop" id="sceneProxyDialog" hidden>
+      <section class="scene-proxy-dialog" role="dialog" aria-modal="true" aria-labelledby="sceneProxyTitle">
         <header>
-          <div><span class="eyebrow">Independent radiometric proxy</span><h2 id="histreamProxyTitle">histream-proxy · 固定场景数值预测</h2></div>
-          <button class="button ghost" id="closeHistreamProxyBtn" type="button">关闭</button>
+          <div><span class="eyebrow">Independent radiometric proxy</span><h2 id="sceneProxyTitle">固定场景数值预测</h2></div>
+          <button class="button ghost" id="closeSceneProxyBtn" type="button">关闭</button>
         </header>
-        <div class="histream-proxy-body">
-          <div class="histream-proxy-scope" id="histreamProxyScope">正在读取训练部署…</div>
-          <div class="histream-proxy-controls">
-            <label class="dialog-field"><span>训练捕获帧（固定数据集）</span><select class="select" id="histreamProxyFrameSelect" disabled></select></label>
-            <label class="dialog-field"><span>显示波段</span><select class="select" id="histreamProxyBandSelect">
+        <div class="scene-proxy-body">
+          <div class="scene-proxy-scope" id="sceneProxyScope">正在读取训练部署…</div>
+          <div class="scene-proxy-controls">
+            <label class="dialog-field"><span>训练捕获帧（固定数据集）</span><select class="select" id="sceneProxyFrameSelect" disabled></select></label>
+            <label class="dialog-field"><span>显示波段</span><select class="select" id="sceneProxyBandSelect">
               <option value="reflectance_475nm">475 nm 反射率 · unitless</option>
               <option value="reflectance_560nm">560 nm 反射率 · unitless</option>
               <option value="reflectance_668nm">668 nm 反射率 · unitless</option>
               <option value="brightness_temperature_10500nm_K">10.5 μm 亮温 · K</option>
             </select></label>
-            <button class="button primary" id="runHistreamProxyBtn" type="button" disabled>生成所选数值影像</button>
+            <button class="button primary" id="runSceneProxyBtn" type="button" disabled>生成所选数值影像</button>
           </div>
-          <div class="histream-proxy-status" id="histreamProxyStatus" role="status">尚未运行</div>
-          <div class="histream-proxy-preview-wrap">
-            <div class="histream-proxy-preview-title" id="histreamProxyPreviewTitle">数值影像预览</div>
-            <img id="histreamProxyPreview" alt="histream-proxy 单波段数值预览" hidden>
+          <div class="scene-proxy-status" id="sceneProxyStatus" role="status">尚未运行</div>
+          <div class="scene-proxy-preview-wrap">
+            <div class="scene-proxy-preview-title" id="sceneProxyPreviewTitle">数值影像预览</div>
+            <img id="sceneProxyPreview" alt="固定场景代理单波段数值预览" hidden>
           </div>
-          <div class="histream-proxy-runtime" id="histreamProxyRuntime"></div>
+          <div class="scene-proxy-runtime" id="sceneProxyRuntime"></div>
         </div>
         <footer>
           <span>此代理只对 Aoyun 训练清单中的登记帧进行推理。当前工程由原生工作台运行。</span>
-          <a class="button ghost" id="downloadHistreamProxyBtn" hidden>下载4波段数值 NPZ</a>
+          <a class="button ghost" id="downloadSceneProxyBtn" hidden>下载4波段数值 NPZ</a>
         </footer>
       </section>
     </div>

@@ -54,25 +54,85 @@ def _precision(covariance, active, settings):
     return jnp.where(mask & precision.valid, precision.matrix, 0.0), precision.valid
 
 
+def _box_step(hessian, gradient, control, lower, upper, unrestricted):
+    """Minimize the local quadratic over feasible displacements from control."""
+    low, high = lower - control, upper - control
+    feasible = jnp.all((unrestricted >= low) & (unrestricted <= high))
+
+    def constrained():
+        n = control.size
+        fixed = low == high
+        dual_tolerance = 32 * jnp.finfo(control.dtype).eps * jnp.maximum(1., jnp.max(jnp.abs(gradient)))
+
+        def refine(_, state):
+            step, held, done = state
+
+            def advance():
+                free = ~held
+                reduced = jnp.where(free[:, None] & free[None, :], hessian, 0.) + jnp.diag(held.astype(control.dtype))
+                residual = gradient - hessian @ step
+                direction = jnp.linalg.solve(reduced, jnp.where(free, residual, 0.))
+                next_step = step + direction
+                above = (direction > 0.) & (next_step > high)
+                below = (direction < 0.) & (next_step < low)
+                crosses = above | below
+                bound = jnp.where(above, high, low)
+                distance = jnp.where(crosses, bound - step, 0.)
+                fractions = jnp.where(crosses, distance / jnp.where(crosses, direction, 1.), jnp.inf)
+                blocker = jnp.argmin(fractions)
+
+                def bind():
+                    point = jnp.clip(step + jnp.minimum(fractions[blocker], 1.) * direction, low, high)
+                    value = jnp.where(crosses[blocker], bound[blocker], point[blocker])
+                    return point.at[blocker].set(value), held.at[blocker].set(True), done
+
+                def check_multipliers():
+                    point = jnp.clip(next_step, low, high)
+                    dual = gradient - hessian @ point
+                    violation = jnp.where(held & ~fixed, jnp.where(point <= low, dual, -dual), 0.)
+                    release = jnp.argmax(violation)
+                    satisfied = violation[release] <= dual_tolerance
+                    return point, held.at[release].set(held[release] & satisfied), satisfied
+
+                return lax.cond(jnp.any(crosses), bind, check_multipliers)
+
+            return lax.cond(done, lambda: state, advance)
+
+        step, _, done = lax.fori_loop(0, 4 * n, refine, (jnp.zeros_like(control), fixed, jnp.asarray(False)))
+        # Keep a feasible descent direction even if the working-set iteration hits its budget.
+        projected = jnp.clip(gradient / jnp.maximum(jnp.diag(hessian), jnp.finfo(control.dtype).tiny), low, high)
+        curvature = projected @ hessian @ projected
+        fraction = jnp.clip((gradient @ projected) / jnp.where(curvature > 0., curvature, 1.), 0., 1.)
+        fallback = fraction * projected
+        gain = 2. * (gradient @ step) - step @ hessian @ step
+        fallback_gain = 2. * (gradient @ fallback) - fallback @ hessian @ fallback
+        return jnp.where(done | (gain >= fallback_gain), step, fallback)
+
+    return lax.cond(feasible, lambda: unrestricted, constrained)
+
+
 def _observation_error(y, mask, sigma, covariance, correlated, settings):
-    if sigma is None and covariance is None:
+    has_sigma = sigma is not None
+    if not has_sigma and covariance is None:
         raise ValueError("supply standard deviations or an observation covariance")
     sigma = jnp.ones_like(y) if sigma is None else jnp.broadcast_to(jnp.asarray(sigma, dtype=y.dtype), y.shape)
     mask = jnp.broadcast_to(mask, y.shape) & jnp.isfinite(y) & jnp.isfinite(sigma) & (sigma > 0.0)
+    variance = jnp.where(mask, sigma, 1.0) ** 2
+    diagonal = jnp.where(mask, 1.0 / variance, 0.0)
+    clean_y = jnp.where(mask, y, 0.0)
     if covariance is None:
-        variance = jnp.where(mask, sigma, 1.0) ** 2
-        precision = jnp.where(mask, 1.0 / variance, 0.0)
-        valid = jnp.all(jnp.isfinite(variance) & jnp.isfinite(precision))
-        return jnp.where(mask, y, 0.0), precision, mask, valid
-    diagonal = jnp.diag(jnp.where(mask, sigma, 1.0) ** 2)
+        valid = jnp.all(jnp.isfinite(variance) & jnp.isfinite(diagonal))
+        return clean_y, diagonal, None, mask, valid
     covariance = jnp.asarray(covariance, dtype=y.dtype)
-    if covariance.shape != diagonal.shape:
-        raise ValueError("observation covariance must match the observation vector")
+    size = covariance.shape[0] if covariance.ndim == 2 else 0
+    if not 0 < size <= y.size or covariance.shape != (size, size) or (size != y.size and not has_sigma):
+        raise ValueError("observation covariance must cover a leading square block; remaining rows need sigmas")
     if correlated is not None:
-        use = jnp.broadcast_to(jnp.asarray(correlated, dtype=bool), y.shape)
-        covariance = jnp.where(use[:, None] & use[None, :], covariance, diagonal)
-    precision, valid = _precision(covariance, mask, settings)
-    return jnp.where(mask, y, 0.0), precision, mask, valid
+        use = jnp.broadcast_to(jnp.asarray(correlated, dtype=bool), y.shape)[:size]
+        covariance = jnp.where(use[:, None] & use[None, :], covariance, jnp.diag(variance[:size]))
+    precision, valid = _precision(covariance, mask[:size], settings)
+    valid &= jnp.all(jnp.isfinite(variance[size:]) & jnp.isfinite(diagonal[size:]))
+    return clean_y, diagonal, precision, mask, valid
 
 
 def bounded_map(operator: ForwardOperator, observations, background, background_covariance, lower, upper, *,
@@ -83,7 +143,8 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
 
     Arrays contain one value per operator observation or control. A full
     covariance supersedes the diagonal errors unless ``correlated`` selects a
-    block. The covariance of a masked block is restricted before inversion.
+    block. A smaller leading covariance block leaves the remaining rows at
+    their independent errors. Masked rows are excluded before inversion.
     Inactive controls retain the given background. The returned covariance
     uses original parameter units with zeros for inactive controls. Validity,
     convergence, and other stops are reported independently.
@@ -123,7 +184,7 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
     scale_valid = jnp.all(~active | (jnp.isfinite(step_scale) & (step_scale > 0.0)))
     step_scale = jnp.where(active & scale_valid, step_scale, 1.0)
 
-    y, data_precision, mask, data_valid = _observation_error(
+    y, independent_precision, block_precision, mask, data_valid = _observation_error(
         y, jnp.asarray(observation_mask, dtype=bool), sigma, observation_covariance, correlated, s)
     count = jnp.sum(mask)
     system_valid = background_valid & data_valid & limit_valid & scale_valid & (count > 0) & jnp.any(active)
@@ -156,9 +217,10 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
         return prediction, jacobian, valid
 
     def apply_precision(values):
-        if observation_covariance is None:
-            return (data_precision if values.ndim == 1 else data_precision[:, None]) * values
-        return data_precision @ values
+        size = 0 if block_precision is None else block_precision.shape[0]
+        weights = independent_precision[size:]
+        tail = (weights if values.ndim == 1 else weights[:, None]) * values[size:]
+        return tail if block_precision is None else jnp.concatenate((block_precision @ values[:size], tail))
 
     def objective(control, prediction):
         residual = y - prediction
@@ -176,28 +238,31 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
         prediction, jacobian, model_valid = model(control)
         hessian = background_precision + jacobian.T @ apply_precision(jacobian)
         posterior, positive = _precision(hessian, active, s)
-        return prediction, jacobian, model_valid, posterior, positive
+        return prediction, jacobian, model_valid, hessian, posterior, positive
 
     def step(_, state):
         def advance():
             control = state.control
-            prediction, jacobian, model_valid, posterior, positive = local_system(control)
+            prediction, jacobian, model_valid, hessian, posterior, positive = local_system(control)
             gradient = jacobian.T @ apply_precision(y - prediction) - background_precision @ control
-            goal = jnp.clip(control + posterior @ gradient, low, high)
-            change = goal - control
-            small = jnp.max(jnp.abs(change) * sd / step_scale) < tolerance
-            linear_valid = model_valid & positive & jnp.all(jnp.isfinite(goal))
+            unconstrained = posterior @ gradient
+            system_ok = model_valid & positive & jnp.all(jnp.isfinite(unconstrained))
+            change = lax.cond(system_ok, lambda: _box_step(hessian, gradient, control, low, high, unconstrained),
+                              lambda: zero)
+            projected = jnp.clip(control + gradient / jnp.where(active, jnp.diag(hessian), 1.), low, high) - control
+            small = jnp.max(jnp.maximum(jnp.abs(change), jnp.abs(projected)) * sd / step_scale) < tolerance
+            linear_valid = system_ok & jnp.all(jnp.isfinite(change))
 
             def search():
                 def trial(i, carry):
                     current, cost, accepted, evaluated = carry
 
                     def assess():
-                        candidate = control + fractions[i] * change
+                        candidate = jnp.clip(control + fractions[i] * change, low, high)
                         candidate_cost = objective(candidate, predict(candidate))
                         finite = jnp.isfinite(candidate_cost)
                         allowance = s["tol.map_cost_decrease"] * (1.0 + jnp.abs(cost))
-                        better = finite & jnp.where(small, candidate_cost <= cost, candidate_cost < cost - allowance)
+                        better = finite & (candidate_cost < cost - jnp.where(small, 0., allowance))
                         return (jnp.where(better, candidate, current), jnp.where(better, candidate_cost, cost),
                                 better, evaluated | finite)
 
@@ -212,7 +277,7 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
             failed = ~model_valid | (linear_valid & ~evaluated)
             return _Iterate(selected, cost, state.iterations + 1,
                             state.updated | (accepted & jnp.any(selected != control)), converged, stalled,
-                            model_valid & (~positive | ~jnp.all(jnp.isfinite(goal))), failed)
+                            model_valid & ~linear_valid, failed)
 
         done = state.converged | state.stalled | state.ill_conditioned | state.step_failed
         return lax.cond(ready & ~done, advance, lambda: state)
@@ -220,8 +285,9 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
     state = lax.fori_loop(0, budget, step, initial)
     final = lax.cond(ready, lambda: local_system(state.control),
                      lambda: (invalid_prediction, jnp.zeros((m, n), dtype=dtype), no,
+                              jnp.zeros((n, n), dtype=dtype),
                               jnp.zeros((n, n), dtype=dtype), no))
-    prediction, _, model_valid, posterior, positive = final
+    prediction, _, model_valid, _, posterior, positive = final
     valid = ready & model_valid & positive
     posterior = jnp.where(active_matrix, posterior, 0.0)
     dfs = jnp.clip(jnp.sum(active) - jnp.trace(posterior @ background_precision), 0.0, jnp.sum(active))

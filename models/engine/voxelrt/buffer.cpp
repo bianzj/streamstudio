@@ -17,6 +17,7 @@
 // Created by admin on 2024/1/28.
 //
 
+#include "../shared/io/engine_environment.h"
 #include "buffer.h"
 #include "../shared/histream/outputsize.h"
 #include "../shared/geometry/voxellimits.h"
@@ -144,9 +145,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     // 步骤 5：逐网格上传顶点/索引缓冲；带 SHADER_DEVICE_ADDRESS 与加速结构构建输入标志，
     //   既供构建 BLAS，也供着色器经设备地址访问。
     // obj models buffer
-    // Proxy-geometry vertex format (control.voxelProxyGeometry / HISTREAM_VOXEL_PROXY, src/base/proxymesh.h).
+    // Proxy-geometry vertex format (control.voxelProxyGeometry / STREAM_ENGINE_VOXEL_PROXY, src/base/proxymesh.h).
     const int proxyMode = voxelflags::proxyMode(voxellstio->voxelFlags);
-    if (std::getenv("HISTREAM_VOXEL_PROXY_STATS"))
+    if (stream_engine::environment("STREAM_ENGINE_VOXEL_PROXY_STATS"))
         std::cout << "PROXY_GEOMETRY\tmodel=VoxelRT\tmode=" << proxymesh::modeName(proxyMode) << std::endl;
     for (int kmodel = 0; kmodel < meshio->primMeshes.size(); kmodel++)
     {

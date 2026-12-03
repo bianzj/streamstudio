@@ -19,6 +19,7 @@
 // Raster inspection, display sampling and per-class statistics for the STREAM image workspace.
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
 import { extname, isAbsolute, join, resolve } from 'node:path'
+import { rasterGridOffset } from '../../src/renderer/src/stream/raster-grid.js'
 
 // TIFF 字段类型编号 → 单个值的字节数（1–12 依次为 BYTE/ASCII/SHORT/LONG/RATIONAL/
 // SBYTE/UNDEFINED/SSHORT/SLONG/SRATIONAL/FLOAT/DOUBLE）；未知类型返回 0。
@@ -82,12 +83,27 @@ export function readTiffHeader(path, includeRegistration = false) {
     const modelType = geoKey(1024)
     const crsCode = modelType === 1 ? projected : modelType === 2 ? geographic : null
     const orientation = (tags.get(274) || [1])[0]
+    const rasterType = geoKey(1025)
+    const matrix = tags.get(34264) || []
+    let affine = null
+    if (matrix.length === 16 && matrix.every(Number.isFinite) && matrix[12] === 0 && matrix[13] === 0 && matrix[15] === 1) {
+      affine = [matrix[3], matrix[0], matrix[1], matrix[7], matrix[4], matrix[5]]
+    } else if (!tags.has(34264) && scale.length === 3 && tie.length === 6 && scale.every(Number.isFinite) && tie.every(Number.isFinite) && scale[0] > 0 && scale[1] > 0) {
+      affine = [tie[3] - tie[0] * scale[0], scale[0], 0, tie[4] + tie[1] * scale[1], 0, -scale[1]]
+    }
+    if (affine && rasterType === 2) {
+      // Convert PixelIsPoint coordinates to the corner convention used by the area grid.
+      affine[0] -= (affine[1] + affine[2]) / 2
+      affine[3] -= (affine[4] + affine[5]) / 2
+    }
+    const registration = orientation === 1 && crsCode && crsCode !== 32767 && affine &&
+      (rasterType === null || rasterType === 1 || rasterType === 2) ? { crs: `EPSG:${crsCode}`, affine } : null
     const grid = orientation === 1 && !tags.has(34264) && scale.length === 3 && tie.length === 6 &&
       scale.every(Number.isFinite) && tie.every(Number.isFinite) && scale[0] > 0 && scale[1] > 0 &&
       crsCode && crsCode !== 32767 ? { crs: `EPSG:${crsCode}`, scale, tie, geoKeys,
         geoParameters: tags.get(34736) || [], geoAscii: tags.get(34737) || '' } : null
     return {
-      ...(includeRegistration ? { grid, orientation, hasSpatialTags: [33550, 33922, 34264, 34735].some(tag => tags.has(tag)) } : {}),
+      ...(includeRegistration ? { grid, registration, orientation, hasSpatialTags: [33550, 33922, 34264, 34735].some(tag => tags.has(tag)) } : {}),
       width: (tags.get(256) || [0])[0], height: (tags.get(257) || [0])[0], bands: (tags.get(277) || [1])[0],
       dataType: `${format === 3 ? 'Float' : format === 2 ? 'Int' : 'UInt'}${bits}`,
       crs: projected && projected !== 32767 ? `EPSG:${projected}` : geographic && geographic !== 32767 ? `EPSG:${geographic}` : '',
@@ -135,6 +151,8 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
     try { fileStat = statSync(path) } catch { throw new Error(`找不到栅格：${windowsPath(path)}`) }
     if (!/\.tiff?$/i.test(path) || !fileStat.isFile()) throw new Error(`找不到栅格：${windowsPath(path)}`)
     const tiff = readTiff(path, band, true)
+    let registration = null
+    try { registration = readTiffHeader(path, true).registration } catch { /* leave unverified grids unregistered */ }
     if (Number(band) >= tiff.bands) throw new Error(`波段序号 ${band} 超出范围：该栅格只有 ${tiff.bands} 个波段`)
     const step = Math.max(1, Math.ceil(Math.max(tiff.width, tiff.height) / 2048))
     const width = Math.ceil(tiff.width / step), height = Math.ceil(tiff.height / step)
@@ -177,6 +195,7 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
       path: windowsPath(path), band: tiff.band, bands: tiff.bands, bandNames: tiff.bandNames,
       width, height, sourceWidth: tiff.width, sourceHeight: tiff.height, step,
       crs: tiff.crs, unit: tiff.unit, pixelSizeX: tiff.pixelSizeX, pixelSizeY: tiff.pixelSizeY, originX: tiff.originX, originY: tiff.originY,
+      registration,
       // 文件身份：前端用它做缓存键，输入栅格被改写后不会继续显示旧数据。
       stamp: { mtimeMs: fileStat.mtimeMs, size: fileStat.size },
       values: Buffer.from(output.buffer).toString('base64'),
@@ -188,7 +207,7 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
 
   // 作用：按地表类型栅格逐类统计本次运行各产品每个波段的像元数、均值、标准差（及面积 km2）。
   // 输入：输出目录、类型栅格路径与波段（1 起）；输出：{ pixelAreaKm2, classes, products }。
-  // 说明：产品与类型栅格尺寸不一致时跳过；类型码非有限值的像元不计。
+  // 只统计同 CRS、同像元轴线及步长且网格对齐的重叠区域；类型码非有限值的像元不计。
   // Per-IGBP-class mean and standard deviation of every band of the run's products.
   function classStatistics(outputDir, typeFile, typeBand = 1) {
     typeFile = typeFile && normalizeHostPath(typeFile)
@@ -196,53 +215,68 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
     if (!Number.isInteger(typeBand) || typeBand < 1) throw new Error('本次运行的地表类型波段无效')
     const type = readTiff(resolve(typeFile), typeBand - 1, true)
     if (type.band !== typeBand - 1) throw new Error('本次运行的地表类型波段不存在')
+    const { registration } = readTiffHeader(resolve(typeFile), true)
     // 经纬度栅格的像元面积随纬度变化，逐行按球面计算；投影栅格按米制像元面积。
     // 球面面积只在 unit 为 '°' 时启用；米制只接受 'm'（以及旧服务端/测试约定的空单位），
     // 已知英尺/未知投影返回 null，由前端显示“—”。
-    const geographic = type.unit === '°' && type.pixelSizeX && type.pixelSizeY && Number.isFinite(type.originY)
+    const [, xx, xy, originY, yx, yy] = registration?.affine || []
+    const geographic = type.unit === '°' && xy === 0 && yx === 0
     // Empty unit is the legacy fixture/old-server contract and has always been
     // treated as metres; known feet are rejected below.
     const metric = type.unit === 'm' || type.unit === ''
-    const area = geographic ? 0 : metric ? Math.abs((type.pixelSizeX || 0) * (type.pixelSizeY || 0)) / 1e6 : null
+    const area = metric && registration ? Math.abs(xx * yy - xy * yx) / 1e6 : null
     // 面积：经纬度栅格按球面逐行计算 R²·Δλ·Δφ·cos φ（φ 取该行中心纬度）；
     // 其他栅格每像元面积固定 = |dx·dy| / 1e6 km2。球面面积只在 unit 为 '°' 时启用。
     const radians = Math.PI / 180, earthRadiusKm = 6371.0088
     const rowArea = geographic
-      ? Array.from({ length: type.height }, (_, row) => earthRadiusKm ** 2 * Math.abs(type.pixelSizeX * radians) * Math.abs(type.pixelSizeY * radians)
-        * Math.abs(Math.cos((type.originY - (row + 0.5) * Math.abs(type.pixelSizeY)) * radians)))
+      ? Array.from({ length: type.height }, (_, row) => earthRadiusKm ** 2 * Math.abs(xx * radians) * Math.abs(yy * radians)
+        * Math.abs(Math.cos((originY + (row + 0.5) * yy) * radians)))
       : null
     // 遍历运行输出里可能存在的产品文件；不存在的跳过。
     const products = {}
+    const unmatched = []
     for (const file of ['optical_reflectance.tif', 'tir_brightness_temperature.tif', 'tir_surface_temperature.tif', 'components.tif', 'eb_forcing.tif', 'eb_fluxes.tif', 'lst.tif', 'lsct.tif', 'lai.tif', 'cab.tif']) {
       const path = join(outputDir, file)
       if (!existsSync(path)) continue
-      // DEFERRED[中] 性能: readTiff 每次都 readFileSync 整个文件并解码全幅像元（includeValues=false 时也照样逐像元循环），这里对每个波段各调用一次，eb_fluxes 这类 20 多个波段的产品会重复解码整个文件 20 多次（原始文件读盘由结果缓存共用；2026-11-23 起整体在后台计算线程执行，不再阻塞服务事件循环，但仍慢）；建议：一次解码后按波段分别取值（或交给引擎写出统计）
-      const first = readTiff(path, 0, false)
-      if (first.width !== type.width || first.height !== type.height) continue
+      const first = readTiffHeader(path, true)
+      const offset = rasterGridOffset(registration, first.registration)
+      if (!offset) { unmatched.push(file); continue }
+      const left = Math.max(0, -offset.column), right = Math.min(first.width, type.width - offset.column)
+      const top = Math.max(0, -offset.row), bottom = Math.min(first.height, type.height - offset.row)
+      if (left >= right || top >= bottom) { unmatched.push(file); continue }
       const bands = []
+      let bandNames = first.bandNames
       for (let band = 0; band < first.bands; band += 1) {
-        const values = readTiff(path, band, true).values
-        // 按类型码累计 count/sum/平方和/面积，再换算成均值与标准差（方差取 max(0, …) 防负）。
+        const raster = readTiff(path, band, true)
+        bandNames ||= raster.bandNames
+        const { values } = raster
+        // 以每类首个有效值为原点累计，避免温度偏置造成方差相消。
         const accumulator = new Map()
-        for (let index = 0; index < values.length; index += 1) {
-          const value = values[index], code = type.values[index]
-          if (!Number.isFinite(value) || !Number.isFinite(code)) continue
-          const entry = accumulator.get(code) || { count: 0, sum: 0, squares: 0, areaKm2: 0 }
-          entry.count += 1; entry.sum += value; entry.squares += value * value
-          if (rowArea) entry.areaKm2 += rowArea[Math.floor(index / type.width)]
-          accumulator.set(code, entry)
+        for (let row = top; row < bottom; row += 1) {
+          const typeRow = row + offset.row
+          const valueStart = row * first.width, typeStart = typeRow * type.width + offset.column
+          for (let column = left; column < right; column += 1) {
+            const value = values[valueStart + column], code = type.values[typeStart + column]
+            if (!Number.isFinite(value) || !Number.isFinite(code)) continue
+            const entry = accumulator.get(code) || { count: 0, first: value, sum: 0, squares: 0, areaKm2: 0 }
+            const centered = value - entry.first
+            entry.count += 1; entry.sum += centered; entry.squares += centered * centered
+            if (rowArea) entry.areaKm2 += rowArea[typeRow]
+            accumulator.set(code, entry)
+          }
         }
         bands.push(Object.fromEntries([...accumulator].map(([code, entry]) => {
-          const mean = entry.sum / entry.count
-          return [code, { count: entry.count, mean, std: Math.sqrt(Math.max(0, entry.squares / entry.count - mean * mean)), ...(rowArea ? { areaKm2: entry.areaKm2 } : {}) }]
+          const centeredMean = entry.sum / entry.count
+          return [code, { count: entry.count, mean: entry.first + centeredMean,
+            std: Math.sqrt(Math.max(0, entry.squares / entry.count - centeredMean ** 2)), ...(rowArea ? { areaKm2: entry.areaKm2 } : {}) }]
         })))
       }
-      products[file] = { bandNames: first.bandNames, bands }
+      products[file] = { bandNames, bands }
     }
     const classes = new Map()
     for (const code of type.values) if (Number.isFinite(code)) classes.set(code, (classes.get(code) || 0) + 1)
     return { outputDir: windowsPath(outputDir), pixelAreaKm2: area || null,
-      classes: [...classes].sort((a, b) => a[0] - b[0]).map(([code, pixels]) => ({ code, pixels })), products }
+      classes: [...classes].sort((a, b) => a[0] - b[0]).map(([code, pixels]) => ({ code, pixels })), products, unmatched }
   }
 
   // 对外接口。
