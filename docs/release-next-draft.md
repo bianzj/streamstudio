@@ -27,7 +27,7 @@
 - **旧开关保留**：`soilResistance: {"method": "constant"}`、`soilThermal: "constant"`、`leafWaterStress: "constant"` 恢复旧行为；`soilResistance` 只写 `value` 不写 `method` 时仍按常数（旧工程不变）。内置示例 005/006/007 工程里显式写了 `"method": "constant"`，**本次未改**，结果与以前相同。
 - **效果（北京 MODIS 示例 20×20 窗口，真实 ERA5，θ 取常数 0.08 与 0.35 对比）**：旧缺省 LST 差 −0.09 K（干土反而略冷）、潜热差 −1 W m⁻²；新缺省 LST 差 +2.43 K、光照土壤 +4.21 K、光照叶片 +2.69 K、潜热 −212 W m⁻²，方向与物理一致。θ = 0.35 时新旧 LST 相差 0.2 K 以内。
 - **StreamJAX**：`stream_project` 的土壤阻抗与土壤热参数缺省随引擎改为 sellers / moisture；β(θ) 尚未移植，`leafWaterStress = moisture` 时给出警告并只用地类 `stress`（干像元叶温与引擎不一致）。JAX 测试本机未跑（JAX 在 WSL）。
-- 检查：引擎重建通过；`stream_jacobian_check` 新增土壤水分列（Sellers + β 打开，3 个场景 × 1/7 节点，Ad 与中心差分一致，0 失败）；`tools/test-stream-server-tools-20261124.mjs` 改为新缺省并新增“显式 constant / 只给 value 仍为常数”的断言；服务端相关 Node 测试 53 项、Python 测试（tools/ 下 12 个文件）全部通过（`test-assimilation-contract.py` 中跨仓库 LS4T 用例在本机 numpy 的 cholesky 处进程崩溃，与本改动无关，其余 23 项通过）。脚本：`C:\work\streamsim\scratch\release22\soil_moisture_chain.py`（不进仓库）。
+- 检查：引擎重建通过；`stream_jacobian_check` 新增土壤水分列（Sellers + β 打开，3 个场景 × 1/7 节点，Ad 与中心差分一致，0 失败）；`tools/test-stream-server-tools-20261124.mjs` 改为新缺省并新增“显式 constant / 只给 value 仍为常数”的断言；服务端相关 Node 测试 53 项、Python 测试（tools/ 下 12 个文件）全部通过（`test-assimilation-contract.py` 中跨仓库 LS4T 用例起初在 numpy 的 cholesky 处进程崩溃，原因是 conda 环境未激活、`Library\bin` 不在 PATH；补上 PATH 后 24 项全部通过）。脚本：`C:\work\streamsim\scratch\release22\soil_moisture_chain.py`（不进仓库）。
 
 ### 版本 2.2.0 安装包（2026-12-03）
 
