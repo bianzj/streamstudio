@@ -1,4 +1,4 @@
-﻿// ==========================================================================
+// ==========================================================================
 // 文件：jacobian_check.cpp
 // 功能：同化 EB 雅可比（隐式导数）的梯度回归测试；独立可执行目标 stream_jacobian_check
 // 主要模块：
@@ -85,6 +85,8 @@ static void buildSpectra(const std::string& dataDir, int binNm)
 }
 
 // 作用：由场景和指定 LAI 构造能量平衡地表参数（EnergySurface）。
+// g_moisturePhysics：打开 Sellers 土壤阻抗与叶片水分胁迫 β(θ)（2026-12-03 起的缺省），只在土壤水分列检查中使用。
+static bool g_moisturePhysics = false;
 // 说明：参考高度 15 m、年积日 196、土壤热方法取 Surface，与引擎缺省一致；
 // 叶发射率 0.985 对应 README 中 leafEmissivity 的缺省值。
 static EnergySurface makeSurface(const Scenario& s, double lai)
@@ -100,6 +102,9 @@ static EnergySurface makeSurface(const Scenario& s, double lai)
     surface.referenceHeight = 15.0;
     surface.dayOfYear = 196;
     surface.soilHeatMethod = SoilHeatMethod::Surface;
+    // 2026-12-03 defaults (sellers rss + leaf water stress), switched on only for the moisture-column check.
+    surface.ground.moistureResistance = g_moisturePhysics;
+    surface.leaf.moistureStress = g_moisturePhysics;
     return surface;
 }
 
@@ -333,6 +338,34 @@ static void report(const Scenario& s, int nodes)
 
 // 入口：argv[1] 为 stream-defined 目录（缺省 "stream-defined"）；光谱按 50 nm 分组。
 // 场景各跑 1 个节点（单时次，起点等温）和 7 个节点（对应缺省起转），退出码 = 失败检查数。
+// 作用：土壤水分列（2026-12-03）：Sellers rss 与叶片 β(θ) 打开时，Ad 的 dR/dθ 与中心差分一致。
+// 说明：与 engineAd 一样，土壤发射率、热惯量、土壤光谱不随 θ 变（引擎里另有各自的导数，不在此检查）。
+static void moistureReport(Scenario s, int nodes)
+{
+    g_moisturePhysics = true;
+    const March base = march(s, s.lai, nodes);
+    const EngineGradient g = engineAd(s, s.lai, base);
+    const double d = 1e-4;
+    auto residualMoisture = [&](double moisture) {
+        EnergySurface surface = makeSurface(s, s.lai);
+        surface.soilMoisture = moisture;
+        return energyResiduals<double>(surface, energyInputs(surface, base.shortwave, base.after), base.meteo, base.sza, base.lit,
+                                       3600.0, base.before, base.after.inverseObukhov, base.after.sceneSensible);
+    };
+    const auto up = residualMoisture(s.moisture + d), dn = residualMoisture(s.moisture - d);
+    std::printf("\n=== %s (moisture physics): theta %.3f, %d node(s) ===\ndR/dtheta Ad / FD:", s.name, s.moisture, nodes);
+    for (int i = 0; i < 4; ++i) {
+        const double fd = (up[i] - dn[i]) / (2 * d);
+        std::printf("  %.3f/%.3f", g.drdMoisture[i], fd);
+        if (!(std::abs(g.drdMoisture[i] - fd) <= 1e-2 + 1e-3 * std::abs(fd))) {
+            std::printf("\nFAIL %s nodes %d component %d: Ad dR/dtheta %.6f vs FD %.6f\n", s.name, nodes, i, g.drdMoisture[i], fd);
+            ++g_failures;
+        }
+    }
+    std::printf("\n");
+    g_moisturePhysics = false;
+}
+
 int main(int argc, char** argv)
 {
     const std::string dataDir = argc > 1 ? argv[1] : "stream-defined";
@@ -347,6 +380,12 @@ int main(int argc, char** argv)
         report(cropLow, nodes);
         report(forest, nodes);
         report(grass, nodes);
+    }
+    // θ = 0.18 (wetness 0.4 of saturation 0.45) sits inside the beta ramp [0.2, 0.6]; the leaf column must move with theta.
+    for (Scenario s : {crop, forest, grass}) {
+        s.moisture = 0.18;
+        moistureReport(s, 1);
+        moistureReport(s, 7);
     }
     std::printf("\n%d failed gradient checks\n", g_failures);
     return g_failures;

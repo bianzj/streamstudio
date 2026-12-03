@@ -8,6 +8,7 @@ from operator import index
 import os
 from pathlib import Path
 from typing import NamedTuple
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -222,10 +223,18 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
     if "o2" in atmosphere:
         settings["param.leaf.o2_permil"] = float(atmosphere["o2"])
     if eb:
-        resistance = (energy.get("soilResistance") or {}).get("method", "constant") if soil else "constant"
+        # 2026-12-03 (engine 2.2.0): sellers / moisture by default; a value without a method keeps "constant" (config.cpp).
+        given = energy.get("soilResistance") or {}
+        default_method = "constant" if ("value" in given and "method" not in given) else "sellers"
+        resistance = given.get("method", default_method) if soil else "constant"
         settings.update({"method.soil_resistance": resistance, "method.soil_heat": energy.get("soilHeatMethod", "surface"),
-                         "method.soil_thermal": energy.get("soilThermal", "constant") if soil else "constant",
+                         "method.soil_thermal": energy.get("soilThermal", "moisture") if soil else "constant",
                          "method.temperature_method": energy.get("temperatureMethod", "robust")})
+        if soil and energy.get("leafWaterStress", "moisture") == "moisture":
+            # The engine's leaf water stress beta(theta) has no JAX counterpart yet; the class `stress` is used alone.
+            warnings.warn("leafWaterStress=moisture (engine default since 2026-12-03) is not implemented in StreamJAX; "
+                          "leaf stress uses the class value only, so leaf temperatures of dry pixels differ from the engine",
+                          stacklevel=2)
         for key, name in (("maxIterations", "control.max_iterations"), ("minWindSpeed", "param.aero.wind_min"),
                           ("maxAerodynamicResistance", "param.aero.max_segment_resistance"),
                           ("soilHeatFraction", "param.soil.ratio")):

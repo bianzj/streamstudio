@@ -160,8 +160,16 @@ struct ImageConfig {
     bool enforceSolarLimit = true;
     SoilHeatMethod soilHeatMethod = SoilHeatMethod::Surface;
     bool robustTemperature = true;
-    bool soilResistanceFromMoisture = false;
+    // 2026-12-03 (2.2.0): the soil moisture now reaches the temperatures by default. Sellers surface resistance,
+    // Johansen soil thermal properties and the leaf water-stress factor follow the pixel moisture; the old behaviour
+    // is soilResistance {"method": "constant"}, soilThermal "constant", leafWaterStress "constant".
+    bool soilResistanceFromMoisture = true;
     double soilResistance = 200.0;
+    // Leaf water stress beta(theta) multiplies Vcmax: 0 below stressWiltingWetness, 1 above stressCriticalWetness,
+    // linear in between, wetness = soil moisture / class saturatedMoisture. Soil grounds only.
+    bool leafStressFromMoisture = true;
+    double stressWiltingWetness = 0.2;
+    double stressCriticalWetness = 0.6;
     double stomatalG0 = 0.01;
     double minWindSpeed = 0.05;
     double maxAerodynamicResistance = 400.0;
@@ -189,7 +197,7 @@ struct ImageConfig {
     double soilVolumetricCapacity = 1.298e6;
     // "moisture": soil conductivity / heat capacity from the pixel soil moisture (Johansen, coarse soil);
     // "constant": soilConductivity / soilVolumetricCapacity for every soil pixel.
-    bool soilThermalFromMoisture = false;
+    bool soilThermalFromMoisture = true;  // 2026-12-03 default "moisture" (was "constant")
     double soilHeatFraction = 0.35;  // 2026-11-28 统一：0.25 → 0.35（与 stream-engine 的 GST、FacetEB 直接法相同）
     int solarBinWidth = 50;  // nm, energy-balance shortwave grouping (1 = full 1 nm integration)
     int maxIterations = 50;

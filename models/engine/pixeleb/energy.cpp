@@ -343,7 +343,7 @@ T latentHeatT(const T& kelvin) { return (2.501 - 0.002361 * (kelvin - 273.15)) *
 // Templated on the leaf temperature, PAR and Vcmax25 (the EB control of the assimilation).
 template <class T>
 T stomatalResistanceT(const EnergySurface& surface, const T& leafTemperature, const T& par, const T& vcmax25,
-                      const Forcing& forcing, double density)
+                      const Forcing& forcing, double density, const T& soilMoisture)
 {
     if (surface.leaf.pathway != 3 && surface.leaf.pathway != 4) return T(625000.0);
     const bool c4 = surface.leaf.pathway == 4;
@@ -366,7 +366,14 @@ T stomatalResistanceT(const EnergySurface& surface, const T& leafTemperature, co
     const T kc = kc25 * ad::exp(std::log(2.1) * qt);
     const T ko = ko25 * ad::exp(std::log(1.2) * qt);
     const T kpep = kpep25 * ad::exp(std::log(1.8) * qt);
-    const double stress = surface.leaf.stress;
+    // 水分胁迫：地类常数 stress × β(θ)。β 在相对含水量 θ/θs 的 [萎蔫, 临界] 区间线性 0→1（可对土壤水分微分）。
+    T stress = T(surface.leaf.stress);
+    if (surface.leaf.moistureStress) {
+        const double saturation = std::max(surface.ground.saturatedMoisture, 1e-6);
+        const double wilting = surface.leaf.stressWiltingWetness, critical = surface.leaf.stressCriticalWetness;
+        const T wetness = ad::clamp(soilMoisture / saturation, 0.0, 1.0);
+        stress = stress * ad::clamp((wetness - wilting) / std::max(critical - wilting, 1e-6), 0.0, 1.0);
+    }
     T vcmax, mm, vsC3;
     double minCi;
     if (!c4) {
@@ -479,8 +486,8 @@ BalancesT<T> balances(const EnergySurface& surface, const EnergyInputsT<T>& in, 
     const T raSoil = ad::max(aero.soil, 1.0);
     out.soilResistance = ad::max(soilSurfaceResistanceT<T>(surface, in.soilMoisture), 0.0);
     if (leaves) {
-        out.leafResistanceSun = stomatalResistanceT<T>(surface, in.leafSunlit, in.parSun, in.vcmax, forcing, density) / lai;
-        out.leafResistanceShade = stomatalResistanceT<T>(surface, in.leafShaded, in.parShade, in.vcmax, forcing, density) / lai;
+        out.leafResistanceSun = stomatalResistanceT<T>(surface, in.leafSunlit, in.parSun, in.vcmax, forcing, density, in.soilMoisture) / lai;
+        out.leafResistanceShade = stomatalResistanceT<T>(surface, in.leafShaded, in.parShade, in.vcmax, forcing, density, in.soilMoisture) / lai;
     }
 
     const auto component = [&](const T& temperature, const T& ra, const T& rs, const T& incoming, const T& factor,

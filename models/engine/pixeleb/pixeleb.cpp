@@ -216,6 +216,10 @@ EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double le
     }
     surface.leaf = entry.photosynthesis;
     surface.leaf.vcmax = static_cast<float>(vcmax);
+    // 2026-12-03: leaf water stress beta(theta) follows the soil moisture under the canopy (soil grounds only).
+    surface.leaf.moistureStress = config.leafStressFromMoisture && entry.groundKind == GroundKind::Soil;
+    surface.leaf.stressWiltingWetness = static_cast<float>(config.stressWiltingWetness);
+    surface.leaf.stressCriticalWetness = static_cast<float>(config.stressCriticalWetness);
     surface.aero = classes.aerodynamics;
     surface.aero.minWindSpeed = config.minWindSpeed;
     surface.aero.maxResistance = config.maxAerodynamicResistance;

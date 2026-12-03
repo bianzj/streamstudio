@@ -3,6 +3,22 @@
 状态：开发版测试阶段，**未发布**。2.1.0（2026-11-27）之前的全部变更已写入 [Stream Studio 2.1.0 发布说明](release-2.1.0.md)。本文件记录 2.1.0 之后、尚未发布的变更；版本号保持 2.1.0，发布时再定新版本号并改写为正式发布说明。
 
 ## 变更内容
+### 土壤水分默认进入温度：Sellers 土壤阻抗、含水量土壤热参数、叶片水分胁迫 β(θ)（2026-12-03，PixelEB；改变缺省工程的数值）
+
+依据 2026-12-01 评审 P0-2：此前 `soilResistance.method` 与 `soilThermal` 缺省都是 `constant`，叶片 `stress` 为地类常数，土壤水分只进 BSM 反照率与发射率；EB 同化里的“土壤水分”控制量实际在吸收发射率/反照率误差，符号还可能与物理相反。
+
+- **新缺省**（引擎 `config.cpp`、服务端 `server/stream/config.mjs` 同步）：`soilResistance.method = "sellers"`（rs = exp(8.206 − 4.255·θ/θs)）、`soilThermal = "moisture"`（Johansen）、新增 `leafWaterStress = "moisture"`：β(θ) 乘到 Vcmax（再乘地类表 `stress`），相对含水量低于 `stressWiltingWetness`（0.2）为 0、高于 `stressCriticalWetness`（0.6）为 1、中间线性，只作用于土壤地面像元。β 对同化的土壤水分控制量可微（自动微分列已有检查）。
+- **旧开关保留**：`soilResistance: {"method": "constant"}`、`soilThermal: "constant"`、`leafWaterStress: "constant"` 恢复旧行为；`soilResistance` 只写 `value` 不写 `method` 时仍按常数（旧工程不变）。内置示例 005/006/007 工程里显式写了 `"method": "constant"`，**本次未改**，结果与以前相同。
+- **效果（北京 MODIS 示例 20×20 窗口，真实 ERA5，θ 取常数 0.08 与 0.35 对比）**：旧缺省 LST 差 −0.09 K（干土反而略冷）、潜热差 −1 W m⁻²；新缺省 LST 差 +2.43 K、光照土壤 +4.21 K、光照叶片 +2.69 K、潜热 −212 W m⁻²，方向与物理一致。θ = 0.35 时新旧 LST 相差 0.2 K 以内。
+- **StreamJAX**：`stream_project` 的土壤阻抗与土壤热参数缺省随引擎改为 sellers / moisture；β(θ) 尚未移植，`leafWaterStress = moisture` 时给出警告并只用地类 `stress`（干像元叶温与引擎不一致）。JAX 测试本机未跑（JAX 在 WSL）。
+- 检查：引擎重建通过；`stream_jacobian_check` 新增土壤水分列（Sellers + β 打开，3 个场景 × 1/7 节点，Ad 与中心差分一致，0 失败）；`tools/test-stream-server-tools-20261124.mjs` 改为新缺省并新增“显式 constant / 只给 value 仍为常数”的断言；服务端相关 Node 测试 53 项、Python 测试（tools/ 下 12 个文件）全部通过（`test-assimilation-contract.py` 中跨仓库 LS4T 用例在本机 numpy 的 cholesky 处进程崩溃，与本改动无关，其余 23 项通过）。脚本：`C:\work\streamsim\scratch\release22\soil_moisture_chain.py`（不进仓库）。
+
+### 版本 2.2.0 安装包（2026-12-03）
+
+- 版本号改为 2.2.0（`package.json`）；引擎与 GUI 重建，`release/Stream-Studio-Setup-2.2.0-x64-slim.exe`。
+- 打包时 electron-builder 访问 GitHub 超时（`connect ETIMEDOUT`）。Electron 38.8.6 的压缩包已在本机缓存，改为解压后用 `npx electron-builder --win nsis -c.electronDist=<解压目录>` 打包，不再联网下载。
+- 安装后冒烟（静默安装到临时目录）：桌面 `--smoke-test` 输出就绪标记；安装后的服务端（asar 内 `server.mjs`）`/api/defaults` 报 2.2.0；真实运行三维 `urban_block`（VoxelRT）completed、影像 `005`（PixelEB，17241 像元）跑完并写出 7 个产品（过境 1% 像元未收敛，按健壮优先标注为 non_converged）；静默卸载正常。注意：DSH 等 Electron 宿主会给子进程设 `ELECTRON_RUN_AS_NODE=1`，在这种 shell 里直接运行 `StreamStudio.exe` 会以 node 模式启动（报 `bad option`），需先清除该变量。
+- 测试：`npm test` 157 项通过；`tools/` 下 Python 测试首次在本机用带 GDAL 的环境（`C:\work\miniconda\envs\python311`）按各文件说明的方式全部跑过。
 ### 三维场景格式名统一为 stream-engine-project，修复 FacetRT 补采样中止（2026-12-02）
 
 - **格式名。** 三维场景工程（引擎输入 `seproject.json` 里 `modes.<模式>` 的场景段、前端内存中的三维工程）的 `format` 由过渡名 `stream-engine-scene`（更早为 `histream-project`）统一改为 `stream-engine-project`，与引擎输入文件同名。两者按结构区分：引擎输入有 `modes`、没有 `configuration`；场景工程有 `configuration`。服务端（`server/engine-project.mjs` 的 `isEngineProject`）、前端格式识别（`projectFormatOf`）、Python（`histream_rt._project_config`）都改为按结构判断。**兼容**：引擎、前端、Python 继续读取 `stream-engine-scene` 与 `histream-project`，前端读入后改写为新名；`tests/` 下以 `histream-project` 存盘的工程不改。

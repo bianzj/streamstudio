@@ -58,7 +58,7 @@ stream-engine forcing-check <预设|元数据.json> [--data 数据包.json|站�
   // 或 { "mode": "eb", "era5": { "pack": "...\\pack.json" }, "soilMoisture": { "source": "era5" },
   //      "elevationCorrection": true, "energy": { "scheme": "tirt", "soilHeatMethod": "surface",
   //      "temperatureMethod": "robust", "diffuseFraction": 0.2, "enforceSolarLimit": true,
-  //      "soilResistance": { "method": "constant", "value": 200 } } }
+  //      "soilResistance": { "method": "sellers" }, "soilThermal": "moisture", "leafWaterStress": "moisture" } }
   "skyLongwave": { "mode": "auto" },   // 可选：反射天空项的下行长波，见下文“热红外观测算子”
   "region": { "startRow": 0, "endRow": 100, "startColumn": 0, "endColumn": 100 },
   "threads": 0
@@ -96,14 +96,16 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 | `temperatureMethod` | `robust` | `robust`（0.8 阻尼牛顿，单步最多 5 K）或 `direct`（含潜热导数的近似导数） |
 | `diffuseFraction` | `0.2` | 直/散分配；`-1` 为 Erbs 反算（仅 EB，需要短波输入）。RT 模式（2026-11-24 C5）也读取该字段（只影响光学成像的直/散分配，0–1，缺省 0.2），RT 没有短波输入，`-1` 或越界明确报错 |
 | `enforceSolarLimit` | `true` | 晴空 DNI 上限，超出直射转漫射 |
-| `soilResistance.method` | `constant` | `constant` 或 `sellers`（含水量关系） |
-| `soilResistance.value` | `200` | 常数土壤阻抗 s m⁻¹；须为 (0, 100000] 的数值，否则报错（2026-11-21 FIX B-S1） |
+| `soilResistance.method` | `sellers` | `sellers`（rs = exp(8.206 − 4.255·θ/θs)，含水量关系）或 `constant`。2026-12-03（2.2.0）起缺省为 `sellers`；只写 `value` 不写 `method` 时仍按 `constant`，旧工程不变 |
+| `soilResistance.value` | `200` | 常数土壤阻抗 s m⁻¹（仅 `constant` 使用）；须为 (0, 100000] 的数值，否则报错（2026-11-21 FIX B-S1） |
+| `soilThermal` | `moisture` | `moisture`：土壤导热率与体积热容按像元含水量（Johansen）；`constant`：用 `soilConductivity` / `soilVolumetricCapacity`。2026-12-03 起缺省 `moisture`（原 `constant`） |
+| `leafWaterStress` | `moisture` | 叶片水分胁迫 β(θ) 乘到 Vcmax 上（再乘地类表的 `stress`）：相对含水量 θ/θs 低于 `stressWiltingWetness`（缺省 0.2）为 0，高于 `stressCriticalWetness`（缺省 0.6）为 1，中间线性；只作用于土壤地面的像元；对同化的土壤水分控制量可微。`constant` 只用地类表的 `stress`（2026-12-03 之前的行为） |
 | `stomatalG0` | `0.01` | 气孔导度下限 mol m⁻² s⁻¹ |
 | `minWindSpeed` / `maxAerodynamicResistance` | `0.05` / `400` | 风与分段气动阻抗限制 |
 | `referenceHeight` | `15` | 气象参考高度 m（冠层更高时抬到冠层顶以上 0.1 m） |
 | `soilEmissivity` / `leafEmissivity` | 地类值 / `0.985` | EB 宽带发射率（**`leafEmissivity` 只作用于 EB 的能量平衡**；热红外成像/反演的叶片发射率取地类的 `1 − reflTir − transTir`，2026-11-24 C6 说明）；`soilEmissivity` 是干端值，给出时同时替换 `classes.json` 中所有土壤地类的 `ground.emissivity`，能量平衡与成像/反演共用；省略时两者都用地类值（表内土壤均为 0.955） |
 | `soilEmissivityWet` | 干端 +0.03（≤0.995） | 饱和土壤发射率；土壤发射率按像元含水量在干端值与该值之间插值（见 `physics/soil_emissivity.h`） |
-| `soilConductivity` / `soilVolumetricCapacity` | `1.55` / `1.298e6` | 土壤热参数（仅土壤地类） |
+| `soilConductivity` / `soilVolumetricCapacity` | `1.55` / `1.298e6` | 土壤热参数（仅土壤地类，仅 `soilThermal: "constant"` 时使用） |
 | `soilHeatFraction` | `0.35` | 仅 `direct` 方法使用（2026-11-28 由 0.25 统一为 0.35） |
 | `spectralBinNm` | `50` | EB 短波分组宽度（nm）；默认 50 nm（约 41 个波段），可设 `1` 做 1 nm 全谱，或设 10 折中 |
 | `maxIterations` | `50` | 温度与 1/L 联合迭代上限 |

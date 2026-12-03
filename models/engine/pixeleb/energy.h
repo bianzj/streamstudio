@@ -26,6 +26,9 @@ struct Photosynthesis {
     float ballBerrySlope = 9.0f;
     float respiration = 0.015f;    // dark respiration / Vcmax25
     float stress = 1.0f;
+    // 2026-12-03: leaf water stress beta(theta) on top of the class `stress` (soil grounds, energy.leafWaterStress).
+    bool moistureStress = false;
+    float stressWiltingWetness = 0.2f, stressCriticalWetness = 0.6f;
     bool temperatureCorrection = true;  // FIX(2026-11-21 B3): TiRT default tcor = 1 (was false)
     float temperature[5] = {0.2f, 0.3f, 281.0f, 308.0f, 328.0f};
 };

@@ -84,7 +84,14 @@ export const ENERGY_KEYS = ['scheme', 'soilHeatMethod', 'temperatureMethod', 'di
   'soilResistance', 'stomatalG0', 'minWindSpeed', 'maxAerodynamicResistance', 'referenceHeight', 'heatRoughnessKb',
   'soilEmissivity', 'soilEmissivityWet', 'soilEmissivityModel', 'soilEmissivityK', 'surfaceTemperatureNormalisation',
   'leafEmissivity', 'soilConductivity', 'soilVolumetricCapacity', 'soilThermal', 'soilHeatFraction', 'spectralBinNm',
-  'maxIterations', 'maxStabilityIterations', 'maxUnconvergedFraction']
+  'maxIterations', 'maxStabilityIterations', 'maxUnconvergedFraction',
+  'leafWaterStress', 'stressWiltingWetness', 'stressCriticalWetness']
+// 2026-12-03 (2.2.0)：土壤水分默认进入温度——土壤阻抗 sellers、土壤热参数 moisture、叶片水分胁迫 moisture。
+// 显式写 constant 的旧工程保持原样；soilResistance 只给 value 不给 method 时仍按常数（与引擎 config.cpp 一致）。
+export function soilResistanceMethod(resistance) {
+  if (resistance?.method === 'constant' || resistance?.method === 'sellers') return resistance.method
+  return resistance && hasNumber(resistance.value) && resistance.method === undefined ? 'constant' : 'sellers'
+}
 const isNumeric = (value) => typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
 export function validateEnergy(energy) {
   if (!energy || typeof energy !== 'object') return
@@ -112,6 +119,12 @@ export function validateEnergy(energy) {
   check('referenceHeight', (v) => v > 0, '须大于 0')
   check('soilConductivity', (v) => v > 0, '须大于 0')
   check('soilVolumetricCapacity', (v) => v > 0, '须大于 0')
+  choice('soilThermal', ['constant', 'moisture'])
+  choice('leafWaterStress', ['constant', 'moisture'])
+  check('stressWiltingWetness', (v) => v >= 0 && v < (hasNumber(energy.stressCriticalWetness) ? Number(energy.stressCriticalWetness) : 0.6),
+    '须在 0 与 stressCriticalWetness（缺省 0.6）之间')
+  check('stressCriticalWetness', (v) => v <= 1 && v > (hasNumber(energy.stressWiltingWetness) ? Number(energy.stressWiltingWetness) : 0.2),
+    '须大于 stressWiltingWetness（缺省 0.2）且不大于 1')
 }
 // Fields of temperature.energy that are not known to the engine mapping; they are ignored (never an error, so old
 // projects keep running) and reported back to the user as warnings.
@@ -756,7 +769,11 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           // FIX(2026-11-24): snow / ice classes are capped at 273.15 K by default; only an explicit false is sent.
           ...(temperatureInput.energy?.iceMelt === false ? { iceMelt: false } : {}),
           spectralBinNm: hasNumber(temperatureInput.energy?.spectralBinNm) ? Number(temperatureInput.energy.spectralBinNm) : 50,
-          soilThermal: temperatureInput.energy?.soilThermal === 'moisture' ? 'moisture' : 'constant',
+          soilThermal: temperatureInput.energy?.soilThermal === 'constant' ? 'constant' : 'moisture',
+          leafWaterStress: temperatureInput.energy?.leafWaterStress === 'constant' ? 'constant' : 'moisture',
+          ...Object.fromEntries(['stressWiltingWetness', 'stressCriticalWetness']
+            .filter((key) => hasNumber(temperatureInput.energy?.[key]))
+            .map((key) => [key, Number(temperatureInput.energy[key])])),
           // Soil directional emissivity and the aerodynamic heat-roughness of the bare-soil path.
           ...emission(temperatureInput.energy),
           ...(hasNumber(temperatureInput.energy?.heatRoughnessKb)
@@ -769,7 +786,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           ...(temperatureInput.energy?.maxIterations !== undefined && temperatureInput.energy?.maxIterations !== null && String(temperatureInput.energy.maxIterations).trim() !== ''
             ? { maxIterations: iterationCount(temperatureInput.energy.maxIterations) } : {}),
           soilResistance: {
-            method: temperatureInput.energy?.soilResistance?.method === 'sellers' ? 'sellers' : 'constant',
+            method: soilResistanceMethod(temperatureInput.energy?.soilResistance),
             value: hasNumber(temperatureInput.energy?.soilResistance?.value) ? Number(temperatureInput.energy.soilResistance.value) : 200
           }
         } }

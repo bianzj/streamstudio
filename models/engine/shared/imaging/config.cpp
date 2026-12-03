@@ -529,7 +529,10 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.enforceSolarLimit = energy.GetBool("enforceSolarLimit", true);
         const auto resistance = energy.GetObj("soilResistance");
         if (resistance.IsValid() && resistance.GetType() == CPLJSONObject::Type::Object) {
-            const auto method = resistance.GetString("method", "constant");
+            // 2026-12-03 (2.2.0): default method is sellers; a value given without a method keeps its old meaning
+            // (constant), so existing projects that only set the value are unchanged.
+            const bool valueOnly = resistance.GetObj("value").IsValid() && !resistance.GetObj("method").IsValid();
+            const auto method = valueOnly ? std::string("constant") : resistance.GetString("method", "sellers");
             if (method != "constant" && method != "sellers") throw std::runtime_error("soilResistance.method 须为 constant 或 sellers");
             config.soilResistanceFromMoisture = method == "sellers";
             // FIX(2026-11-21 B-S1): the value replaces fixedResistance of every soil class (image.cpp buildSurface),
@@ -563,9 +566,18 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.leafEmissivity = numberOr(energy, "leafEmissivity", 0.985, "temperature.energy.leafEmissivity");
         config.soilConductivity = numberOr(energy, "soilConductivity", 1.55, "temperature.energy.soilConductivity");
         config.soilVolumetricCapacity = numberOr(energy, "soilVolumetricCapacity", 1.298e6, "temperature.energy.soilVolumetricCapacity");
-        const auto soilThermal = energy.GetString("soilThermal", "constant");
+        const auto soilThermal = energy.GetString("soilThermal", "moisture");
         if (soilThermal != "constant" && soilThermal != "moisture") throw std::runtime_error("soilThermal 须为 constant 或 moisture");
         config.soilThermalFromMoisture = soilThermal == "moisture";
+        // 叶片水分胁迫 β(θ)：moisture（缺省，2026-12-03）按土壤相对含水量线性插值；constant 只用地类表的 stress。
+        const auto leafStress = energy.GetString("leafWaterStress", "moisture");
+        if (leafStress != "constant" && leafStress != "moisture") throw std::runtime_error("leafWaterStress 须为 constant 或 moisture");
+        config.leafStressFromMoisture = leafStress == "moisture";
+        config.stressWiltingWetness = numberOr(energy, "stressWiltingWetness", 0.2, "temperature.energy.stressWiltingWetness");
+        config.stressCriticalWetness = numberOr(energy, "stressCriticalWetness", 0.6, "temperature.energy.stressCriticalWetness");
+        if (!(config.stressWiltingWetness >= 0.0) || !(config.stressCriticalWetness <= 1.0) ||
+            !(config.stressCriticalWetness > config.stressWiltingWetness + 1e-6))
+            throw std::runtime_error("须满足 0 ≤ stressWiltingWetness < stressCriticalWetness ≤ 1（相对含水量）");
         config.soilHeatFraction = numberOr(energy, "soilHeatFraction", 0.35, "temperature.energy.soilHeatFraction");
         if (!(config.soilHeatFraction >= 0.0 && config.soilHeatFraction <= 1.0))
             throw std::runtime_error("soilHeatFraction 须在 0 与 1 之间");

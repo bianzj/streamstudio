@@ -74,15 +74,21 @@ function engineDefault(key) {
 test('EB mapping: every emitted energy key is read by the engine and the JS defaults equal the engine defaults', () => {
   const { energy } = build(scene()).temperature
   const defaults = { soilHeatMethod: 'surface', temperatureMethod: 'robust', diffuseFraction: 0.2, enforceSolarLimit: true, spectralBinNm: 50,
-    soilThermal: 'constant', soilEmissivityModel: 'hapke', surfaceTemperatureNormalisation: 'retrieval' }
+    soilThermal: 'moisture', leafWaterStress: 'moisture', soilEmissivityModel: 'hapke', surfaceTemperatureNormalisation: 'retrieval' }
   for (const [key, value] of Object.entries(defaults)) {
     assert.deepEqual(energy[key], value, `server default of ${key}`)
     assert.deepEqual(engineDefault(key), value, `engine default of ${key} (config.cpp)`)
   }
   assert.equal(energy.scheme, 'tirt')
-  assert.equal(energy.soilResistance.method, 'constant')
+  // 2026-12-03 (2.2.0): sellers by default; the engine default is in config.cpp `GetString("method", "sellers")`.
+  assert.equal(energy.soilResistance.method, 'sellers')
   assert.equal(energy.soilResistance.value, engineDefault('value'))
-  assert.equal(engineDefault('method'), 'constant')
+  assert.match(engineSource, /resistance\.GetString\("method", "sellers"\)/)
+  // an explicit constant, or a value without a method, keeps the old constant resistance
+  assert.equal(build(scene({ soilResistance: { method: 'constant', value: 150 } })).temperature.energy.soilResistance.method, 'constant')
+  assert.equal(build(scene({ soilResistance: { value: 150 } })).temperature.energy.soilResistance.method, 'constant')
+  assert.equal(build(scene({ soilThermal: 'constant', leafWaterStress: 'constant' })).temperature.energy.soilThermal, 'constant')
+  assert.equal(build(scene({ leafWaterStress: 'constant' })).temperature.energy.leafWaterStress, 'constant')
   // keys that are only forwarded when given must exist in the engine under the same name
   const forwarded = build(scene({ stomatalG0: 0.02, minWindSpeed: 0.1, leafEmissivity: 0.98, soilConductivity: 1.2, soilVolumetricCapacity: 1.1e6,
     soilHeatFraction: 0.3, maxStabilityIterations: 40, heatRoughnessKb: 4, referenceHeight: 10, maxAerodynamicResistance: 300, maxIterations: 70,
