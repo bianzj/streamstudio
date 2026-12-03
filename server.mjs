@@ -53,6 +53,7 @@ import { buildProjectFromUsd } from './tools/usd-import.mjs'
 import { nativeEngineCandidates, resolveNativeEngine } from './server/native-engine.mjs'
 import { SEPROJECT_FILE, isEngineProject, stringifyEngineProject } from './server/engine-project.mjs'
 import { prepareAsciiRun, sweepAsciiAliases } from './server/ascii-path.mjs'
+import { DEFAULT_OSSE_OBSERVATIONS, INVERSION_PARAMETERS, OBSERVATION_FIELDS, runFacetInversion, runFacetOsse } from './server/facet-inversion.mjs'
 import { createStreamService } from './server/stream/index.mjs'
 import { listProjectRuns, ownedRun, projectHistoryScope, projectRunProducts, sceneHistoryConfig } from './server/run-history.mjs'
 import { pruneRunsInBackground, publishRunManifest, RUN_KINDS, SCENE_RUN_KIND, setRunPinned } from './server/run-retention.mjs'
@@ -5097,6 +5098,10 @@ async function api(request, response, url) {
   // 步骤 6：FacetEB 逐节点出图握手（FACET_STEP/FACET_ACK）；引擎退出后 completeSceneRun 做
   //         结果后处理（面元 JSON → TIFF 或 ENVI → TIFF）、写最终状态并发 closed 事件。
   // 失败：任何一步抛错都会清理运行时场景、终止已启动的进程，并把清单标为 failed。
+  if (url.pathname.startsWith('/api/inversion3d/')) {
+    const handled = await handleFacetInversion(request, response, url)
+    if (handled !== false) return handled
+  }
   if (request.method === 'POST' && url.pathname === '/api/run') {
     let runtimeScene = null
     let run = null
@@ -5108,6 +5113,7 @@ async function api(request, response, url) {
       // 步骤 1：互斥检查。
       if (resettingProcesses) throw new Error('模拟环境正在重置，请稍后再运行')
       if (child) throw new Error('已有模拟任务正在运行')
+      if (facetInversionActive()) throw new Error('三维反演正在运行，请等待完成或先停止')
       // 准备阶段含异步哈希/复制，期间第二个 /api/run 不能穿过上面的 child 检查。
       if (runPreparing) throw new Error('已有模拟任务正在准备')
       runPreparationCanceled = false
@@ -5796,6 +5802,139 @@ async function prepareRuntimeSceneInWorker(input, project, baseDir, engineMode, 
     try { if (existsSync(runtimeDirectory)) rmSync(runtimeDirectory, { recursive: true, force: true }) } catch {}
   }
   return { ...prepared, cleanup }
+}
+
+// ---------- 三维 FacetEB 参数反演与 OSSE（2026-12-03，server/facet-inversion.mjs） ----------
+// POST /api/inversion3d/start { inputPath, parameters[], observations（数组或 CSV 文本）| observationsFile, priorFactor, maxRuns }
+// POST /api/inversion3d/osse  { inputPath, parameters[], truthScales{}, seed, priorFactor, maxRuns }
+// GET  /api/inversion3d/status；POST /api/inversion3d/stop。
+// 与 /api/run 互斥（同一时间只有一个三维引擎任务）。输入按 /api/run 相同的方式冻结到 <outDir>/inversions/<id>/input，
+// 之后每次引擎运行就地改写该目录的 seproject.json（参数缩放 + 切线敏感度），结果写 inversion.json / osse.json。
+let facetInversion = null
+const facetInversionActive = () => Boolean(facetInversion && ['preparing', 'running'].includes(facetInversion.status))
+function facetInversionSummary(job = facetInversion) {
+  if (!job) return { status: 'idle' }
+  return { id: job.id, kind: job.kind, status: job.status, outputDir: windowsPath(job.outputDir), startedAt: job.startedAt,
+    finishedAt: job.finishedAt || null, progress: job.progress || null, log: job.log.slice(-200), error: job.error || null,
+    result: job.result || null }
+}
+async function startFacetInversion(data, kind) {
+  if (child || runPreparing || facetInversionActive()) throw new Error('已有模拟或反演任务正在运行')
+  const input = resolveProjectFile(data.inputPath || projectFile)
+  const baseDir = dirname(input)
+  const stored = readProject(input)
+  const project = stored.project ? normalizeStoredProjectPaths(stored.project, baseDir) : null
+  if (!project) throw new Error('无法读取工程配置')
+  const validation = validateProject(project)
+  if (!validation.valid) throw new Error(`工程配置不合法：${validation.errors.join('；')}`)
+  const engine = allowedEngine(data.executable)
+  if (!existsSync(engine)) throw new Error(`找不到 stream-engine：${windowsPath(engine)}`)
+  const configuredMeteo = String(project.configuration.meteo?.path || '')
+  const meteoPath = !configuredMeteo || normalizeMeteoPath(configuredMeteo) === BUILTIN_METEO_PATH
+    ? join(dirname(engine), 'defined', 'meteo.txt') : projectAssetPath(configuredMeteo, baseDir)
+  if (!existsSync(meteoPath)) throw new Error('找不到本轮气象驱动：' + windowsPath(meteoPath))
+  let observations = data.observations
+  if (kind === 'invert' && (observations === undefined || observations === null || observations === '') && data.observationsFile) {
+    const file = resolve(baseDir, normalizeHostPath(String(data.observationsFile)))
+    if (!existsSync(file)) throw new Error('找不到观测文件：' + windowsPath(file))
+    observations = readFileSync(file, 'utf8')
+  }
+  if (kind === 'invert' && !observations) throw new Error('请提供观测（CSV：node,class,field,value,sigma）')
+  const root = resolve(baseDir, normalizeHostPath(project.configuration.outDir || 'output'))
+  const id = `${kind === 'osse' ? 'osse' : 'inv'}-${new Date().toISOString().replace(/[:.]/g, '-')}`
+  const outputDir = join(root, 'inversions', id)
+  const job = { id, kind, status: 'preparing', outputDir, startedAt: new Date().toISOString(), log: [], controller: new AbortController() }
+  facetInversion = job
+  const log = (text) => { job.log.push(text); emit({ type: 'stdout', text }) }
+  const progress = (state) => { job.progress = state; emit({ type: 'inversion3d', ...facetInversionSummary(job), log: undefined }) }
+  void (async () => {
+    let runtimeScene = null
+    try {
+      mkdirSync(outputDir, { recursive: true })
+      const runProject = structuredClone(project)
+      runProject.mode = 'eFacetEB'
+      runProject.configuration.outDir = outputDir
+      runProject.configuration.meteo.path = meteoPath
+      log(`三维${kind === 'osse' ? ' OSSE 自检' : '反演'}：准备冻结输入 ${windowsPath(outputDir)}`)
+      runtimeScene = await prepareRuntimeSceneInWorker(input, runProject, baseDir, 'faceteb', '')
+      const inputDir = join(outputDir, 'input')
+      await cpAsync(dirname(runtimeScene.inputPath), inputDir, { recursive: true })
+      await copyFileAsync(meteoPath, join(inputDir, 'meteo.txt'))
+      if (job.controller.signal.aborted) throw new Error('已停止')
+      job.status = 'running'
+      progress({ phase: 'running' })
+      const options = { engine, inputDir, outputDir, parameters: data.parameters, observations, priorFactor: data.priorFactor,
+        maxRuns: data.maxRuns, couplingIterations: data.couplingIterations, truthScales: data.truthScales, seed: data.seed,
+        signal: job.controller.signal, log, progress, timeoutMs: projectRunTimeoutMs(project) || 0,
+        // 分析场产品由下面写出的 analysis-project 工程在模拟里运行得到（含影像），这里不再多跑一次正向。
+        finalForward: false }
+      job.result = kind === 'osse' ? await runFacetOsse(options) : await runFacetInversion(options)
+      job.status = job.controller.signal.aborted ? 'stopped' : 'completed'
+      // 反演结果另存为可直接打开、运行的工程（材料参数已乘缩放系数；路径改为绝对路径，放在本次反演目录里）。
+      if (kind === 'invert' && job.result?.parameters?.length) {
+        try {
+          const analysis = structuredClone(project)
+          const absolute = (value) => {
+            const text = String(value || '').trim()
+            if (!text || normalizeMeteoPath(text) === BUILTIN_METEO_PATH || /^assets\//i.test(text.replaceAll('\\', '/'))) return value
+            const host = normalizeHostPath(text)
+            return isAbsolute(host) ? value : windowsPath(resolve(baseDir, host))
+          }
+          const c = analysis.configuration
+          if (c.meteo?.path) c.meteo.path = absolute(c.meteo.path)
+          if (c.scene?.demFile) c.scene.demFile = absolute(c.scene.demFile)
+          for (const item of c.objects?.items || []) { item.fileName &&= absolute(item.fileName); item.positionFile &&= absolute(item.positionFile) }
+          for (const item of c.spectra || []) {
+            item.fileName &&= absolute(item.fileName)
+            for (const texture of [item.physicalTexture, item.classTexture, item.opennessTexture]) if (texture?.fileName) texture.fileName = absolute(texture.fileName)
+          }
+          c.outDir = 'output'
+          for (const estimate of job.result.parameters) {
+            const spec = INVERSION_PARAMETERS[estimate.parameter]
+            for (const touched of estimate.materials || []) {
+              const material = c.materials.find((item) => item.name === touched.material)
+              if (material?.params) material.params[spec.key] = Number(touched.value.toPrecision(6))
+            }
+          }
+          analysis.name = `${analysis.name || 'project'} · 反演 ${id}`
+          const file = join(outputDir, 'analysis-project', 'project.json')
+          mkdirSync(dirname(file), { recursive: true })
+          writeFileSync(file, stringifyProject(analysis), 'utf8')
+          job.result.analysisProject = windowsPath(file)
+          log(`已写出用估计参数的工程：${windowsPath(file)}（打开后可直接运行，得到影像等全部产品）`)
+        } catch (error) { log(`写出分析工程失败（估计值仍有效）：${error.message}`) }
+      }
+    } catch (error) {
+      job.status = job.controller.signal.aborted ? 'stopped' : 'failed'
+      job.error = error.message
+      emit({ type: 'error', text: `三维${kind === 'osse' ? ' OSSE' : '反演'}失败：${error.message}` })
+    } finally {
+      try { runtimeScene?.cleanup() } catch {}
+      job.finishedAt = new Date().toISOString()
+      emit({ type: 'inversion3d', ...facetInversionSummary(job), log: undefined })
+    }
+  })()
+  return facetInversionSummary(job)
+}
+async function handleFacetInversion(request, response, url) {
+  try {
+    if (request.method === 'GET' && url.pathname === '/api/inversion3d/status') return json(response, 200, facetInversionSummary())
+    if (request.method === 'GET' && url.pathname === '/api/inversion3d/parameters') {
+      return json(response, 200, { parameters: INVERSION_PARAMETERS, fields: OBSERVATION_FIELDS, osseObservations: DEFAULT_OSSE_OBSERVATIONS })
+    }
+    if (request.method !== 'POST') return false
+    if (url.pathname === '/api/inversion3d/stop') {
+      if (!facetInversionActive()) return json(response, 200, { stopped: false })
+      facetInversion.controller.abort()
+      return json(response, 200, { stopped: true })
+    }
+    const data = await body(request)
+    if (url.pathname === '/api/inversion3d/start') return json(response, 200, await startFacetInversion(data, 'invert'))
+    if (url.pathname === '/api/inversion3d/osse') return json(response, 200, await startFacetInversion(data, 'osse'))
+    return false
+  } catch (error) {
+    return json(response, 400, { error: error.message })
+  }
 }
 
 // project.usd 导出（首次需整读并解析每个 OBJ）；同一工程目录固定到同一线程，保证先后保存按顺序写出。

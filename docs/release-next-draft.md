@@ -3,6 +3,22 @@
 状态：开发版测试阶段，**未发布**。2.1.0（2026-11-27）之前的全部变更已写入 [Stream Studio 2.1.0 发布说明](release-2.1.0.md)。本文件记录 2.1.0 之后、尚未发布的变更；版本号保持 2.1.0，发布时再定新版本号并改写为正式发布说明。
 
 ## 变更内容
+### 三维场景参数反演（FacetEB）与 OSSE 自检（2026-12-03，新功能）
+
+此前三维场景里选“反演”只显示“尚未接入引擎”。现在 FacetEB 下右栏是参数反演面板（说明见 [facet-inversion.md](facet-inversion.md)）：
+
+- **方法**：引擎残差 + 引擎内切线敏感度（`control.facetSensitivity`）的 Levenberg–Marquardt；参数为全场景叶片 Vcmax、Ball-Berry 斜率、土壤表面阻抗、土壤导热率的乘性缩放（对数坐标、先验倍数缺省 2），后验为 Laplace 近似。观测为逐节点叶片/地面类别均值（温度、光照/阴影部分温度、潜热、显热、净辐射、表面热通量），CSV 粘贴或读文件。不依赖 Python，也不用神经代理。
+- **服务端**：`/api/inversion3d/start|osse|status|stop|parameters`，与 `/api/run` 互斥；输入按 `/api/run` 相同的运行时场景冻结到 `<输出目录>/inversions/<id>/input`，结果 `inversion.json`，另写 `analysis-project/project.json`（参数已替换，打开即可运行出影像）。
+- **健壮优先**：试探运行失败只拒绝该步；GPU 切线不可用时改有限差分并标注；节点未收敛照常使用并记警告；缩放到边界标“可疑”；不合法的观测行跳过并记警告。
+- **OSSE 自检**（同一面板一键）：已知缩放运行真值 → 加噪声生成 `observations.csv` → 反演 → 与真值比较（判据：|误差| ≤ 2 个后验 σ 且 χ²/m < 4）。`crop_gpp_npp` 两节点：Vcmax ×1.3 → ×1.84（z = 0.98），土壤阻抗 ×0.7 → ×0.68（z = −0.25），4 次引擎运行约 50 s。
+- **帮助 → 模型与运行方式**：新增“三维参数反演”；神经代理标明为命令行研究原型、只对训练场景有效；Aoyun 帧代理注明与神经代理无关。
+- 检查：`tools/test-facet-inversion.mjs` 4 项（加入 `npm test`，共 161 项通过）；直接调用与经服务端各做 OSSE（3 参数与 2 参数）；用 OSSE 观测经 `/api/inversion3d/start` 反演并运行分析工程（completed，2 张 TIFF）；无头 Edge 真实鼠标走查（VoxelEB 下只提示、FacetEB 下出现面板、缺观测提示、OSSE 跑完并显示结果表、无脚本异常）。
+- 局限：只支持 FacetEB；观测只有类别均值（没有影像像元观测算子）；切线冻结节点间热历史；左栏仍显示二维反演设置；新增界面文字未加英文翻译。
+
+### 验收清单脚本（2026-12-03，`tools/acceptance/`）
+
+`node tools/acceptance/run-acceptance.mjs` 经服务端 HTTP 接口（与界面相同路径）跑 16 项：三维 VoxelRT、VoxelEB×2、FacetRT、FacetEB、RayTracing×2；影像 PixelEB / PixelRT 正向，分裂窗、LSCT、LAI、叶绿素反演，PixelEB / PixelRT 背景同化与协同同化（反演与同化的观测取本次正向输出，清单里注明“用模拟当观测”）。首次运行（2.2.0 引擎）16 项全部跑到终态：12 项通过、4 项带收敛警告通过。说明见 `tools/acceptance/README.md`。验收中记录的可疑点（未改）：GUI 对 LSCT/LAI/叶绿素反演强制整景、LST 同化波长不可设、部分反演的 `scene_summary.json` 缺 `runMode`、RT 同化在裁剪区域外仍写组分温度、EB 地表温度同化信号自由度约 0.09（005 工程显式使用常数土壤阻抗）。
+
 ### 土壤水分默认进入温度：Sellers 土壤阻抗、含水量土壤热参数、叶片水分胁迫 β(θ)（2026-12-03，PixelEB；改变缺省工程的数值）
 
 依据 2026-12-01 评审 P0-2：此前 `soilResistance.method` 与 `soilThermal` 缺省都是 `constant`，叶片 `stress` 为地类常数，土壤水分只进 BSM 反照率与发射率；EB 同化里的“土壤水分”控制量实际在吸收发射率/反照率误差，符号还可能与物理相反。

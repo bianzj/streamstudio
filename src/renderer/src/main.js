@@ -46,6 +46,7 @@ import { specularParametersFromValues, specularParameterFields, normalizeSpecula
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { TransformControls } from 'three/addons/controls/TransformControls.js'
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
+import { renderFacetInversionPanel } from './facet-inversion-panel.js'
 import './styles.css'
 
 // 模块：DOM 简写与全局句柄。$ 取单个元素，$$ 取元素数组；api 为与服务端通信的 webApi；
@@ -8767,6 +8768,8 @@ function selectMode(mode, announce = false) {
     if (state.project) followQualityPresetMode()
     renderInspector()
   }
+  // 三维场景的反演面板只在 FacetEB 下可用：换模型时重排右栏（标题、说明与面板）。
+  if (viewKind === '3d' && sceneOperation !== 'simulate' && previousMode !== mode) applyLayout()
 }
 
 function renderModelSelection() {
@@ -8893,11 +8896,23 @@ function applyLayout() {
       if (!streamWorkspace.isOpen()) streamWorkspace.open()
       if (streamWorkspace.operation() !== sceneOperation) streamWorkspace.command(sceneOperation)
       if (viewKind === '3d') {
+        // 2026-12-03：三维场景的反演已接入 FacetEB（引擎残差 + 引擎内切线 LM，见 facet-inversion-panel.js）。
+        const facetInversion = sceneOperation.includes('inversion')
+        const facetReady = facetInversion && state.mode === 'eFacetEB'
         const host = streamWorkspace.setCenter('3d', {
-          title: `${t(OPERATION_NAMES[sceneOperation])} · ${t('三维场景')} · ${solverName(state.mode)}`,
-          text: t('三维场景的这项操作还没有接入引擎，设置项接入后会出现在这里。左栏是这项操作的设置，与二维影像共用。现在需要的话，可以在二维影像中进行。'),
+          title: facetInversion ? `${t('三维参数反演')} · ${solverName(state.mode)}` : `${t(OPERATION_NAMES[sceneOperation])} · ${t('三维场景')} · ${solverName(state.mode)}`,
+          text: facetReady
+            ? t('用逐节点的叶片/地面类别均值观测（温度、潜热、显热、净辐射、表面热通量）估计全场景的叶片与土壤参数缩放系数。每次迭代运行一次 FacetEB 并由引擎给出切线导数；结果含后验不确定度。')
+            : facetInversion
+              ? t('三维场景的反演目前支持 FacetEB（面元能量平衡）：请在左栏选择面元能量平衡模型后再进行。')
+              : t('三维场景的这项操作还没有接入引擎，设置项接入后会出现在这里。左栏是这项操作的设置，与二维影像共用。现在需要的话，可以在二维影像中进行。'),
           subtitle: state.inputPath ? `${state.project?.name || ''}　${state.inputPath}` : t('三维场景（尚未打开工程）')
         })
+        const panel = document.getElementById('swScene3dPanel')
+        if (panel) {
+          panel.hidden = !facetReady
+          if (facetReady) renderFacetInversionPanel(panel, { getInputPath: () => state.inputPath, t, toast })
+        }
         mountViewport(host)
       } else {
         streamWorkspace.setCenter('2d')
@@ -9454,8 +9469,9 @@ async function showHelp(topic) {
     const routes = [
       ['原生物理模拟', '三维场景工作台与遥感影像工作台在点击「运行模拟」或按 F5 时，默认调用同一个 stream-engine.exe。'],
       ['StreamJAX 可微物理', '在 python/stream-jax/ 中通过 Python 计算物理量和梯度，用于敏感性分析和参数反演。'],
-      ['FacetEB 神经代理', '在 python/stream-proxy/ 中用原生模拟样本训练和验证代理，预测训练范围内的面元类别均值。'],
-      ['Aoyun 帧代理', '配置 Aoyun 代理后，三维工作台可为其登记帧生成数值影像。']
+      ['三维参数反演（FacetEB）', '三维场景里选“反演”并使用 FacetEB：用叶片/地面类别均值观测估计全场景的 Vcmax、气孔斜率、土壤表面阻抗与导热率缩放系数；每次迭代运行一次原生引擎并由引擎给出切线导数，附 OSSE 自检。'],
+      ['FacetEB 神经代理（研究原型）', '在 python/stream-proxy/ 中用原生模拟样本训练和验证整体代理（命令行使用，未接入界面）；只对训练所用的场景和参数范围有效，用作反演加速时仍需原生引擎核对。'],
+      ['Aoyun 帧代理', '配置 Aoyun 代理后，三维工作台可为其登记帧生成数值影像（与神经代理无关）。']
     ]
     body.innerHTML = `<dl class="about-list">${routes.map(([label, detail]) => `<div><dt>${escapeHtml(t(label))}</dt><dd>${escapeHtml(t(detail))}</dd></div>`).join('')}</dl>`
   } else if (topic === 'inversion') {

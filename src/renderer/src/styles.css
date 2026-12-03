@@ -1092,6 +1092,20 @@ body { font-size: 14px; font-weight: 500; }
 .scene-workspace.is-center-3d .sw-only-2d { display:none; }
 .sw-card-3d { border-color:rgba(213,138,28,.45); background:#fff8ec; }
 .sw-card-3d h3 { color:#8a5a12; }
+/* 三维 FacetEB 参数反演面板（facet-inversion-panel.js） */
+.fi-panel { display:grid; gap:8px; margin-top:6px; }
+.fi-group { border:1px solid rgba(0,0,0,.12); border-radius:6px; padding:6px 8px; display:grid; grid-template-columns:1fr 1fr; gap:2px 8px; }
+.fi-group legend { font-size:12px; color:#5b6575; padding:0 4px; }
+.fi-check { font-size:12px; display:flex; align-items:center; gap:4px; }
+.fi-row { display:flex; gap:8px; flex-wrap:wrap; }
+.fi-row label { display:grid; gap:2px; font-size:12px; flex:1; min-width:90px; }
+.fi-obs { display:grid; gap:2px; font-size:12px; }
+.fi-obs textarea { font-family:Consolas, monospace; font-size:11px; resize:vertical; }
+.fi-file { cursor:pointer; font-size:12px; }
+.fi-table { width:100%; border-collapse:collapse; font-size:12px; }
+.fi-table th, .fi-table td { border-bottom:1px solid rgba(0,0,0,.08); padding:2px 4px; text-align:left; }
+.fi-warn { font-size:11px; color:#8a5a12; margin:4px 0; padding-left:16px; }
+.fi-log { max-height:180px; overflow:auto; font-size:11px; white-space:pre-wrap; margin:4px 0 0; }
 .sw-card-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 /* 场景类型切换（三维场景 | 二维影像）：两个视图的中间窗格顶部共用；操作（模拟/反演/同化）与场景类型是两个独立维度。 */
 .scene-kind-switch { padding:2px; border:1px solid var(--border); border-radius:7px; background:rgba(255,255,255,.7); }

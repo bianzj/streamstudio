@@ -688,6 +688,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
           <section class="sw-card sw-card-3d" id="swScene3dNote" hidden>
             <h3 id="swScene3dTitle"></h3>
             <p class="sw-note" id="swScene3dText"></p>
+            <div id="swScene3dPanel"></div>
             <div class="sw-card-actions">
               <button class="button ghost" type="button" data-action="operation-simulate">返回模拟</button>
               <button class="button ghost" type="button" data-action="scene-kind-2d">在二维影像中进行</button>
