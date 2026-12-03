@@ -1,6 +1,6 @@
 {
   "name": "stream-studio",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "Stream Studio desktop and web front end for the stream-engine simulation and retrieval solvers",
