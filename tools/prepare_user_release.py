@@ -43,6 +43,8 @@ def main():
     p.add_argument('--version', required=True); p.add_argument('--previous', type=Path, required=True)
     p.add_argument('--installer', type=Path, required=True); p.add_argument('--out', type=Path, required=True)
     p.add_argument('--add-example', action='append', default=[]); p.add_argument('--start-text', type=Path, required=True)
+    # 本版的检查范围说明；省略时沿用上一版（只有案例与安装包都未变时才合适）。
+    p.add_argument('--scope', default=None)
     a = p.parse_args()
     if a.out.exists():
         raise SystemExit(f'delivery directory already exists: {a.out}')
@@ -72,7 +74,7 @@ def main():
     shutil.copy2(a.start_text, a.out / '开始使用.txt')
     now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
     catalog = dict(version=a.version, checkedAt=now, requiredRunLocation=previous.get('requiredRunLocation'),
-                   scope=previous.get('scope', ''),
+                   scope=a.scope if a.scope is not None else previous.get('scope', ''),
                    carriedOverFrom=str(a.previous).replace('\\', '/'), cases=cases)
     (a.out / '案例目录.json').write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding='utf-8')
     # 步骤 5：交付清单只包含此刻已存在的文件（不含它自己和 SHA256SUMS.txt）；

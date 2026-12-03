@@ -15,7 +15,7 @@ Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分�
 
 开发时用原生引擎做正向结果对照，用有限差分核对 JAX 梯度。代理按训练覆盖范围报告误差和越域状态，针对现场观测的精度另行验证。GUI 中的 Stream3D 画面代理是独立集成。
 
-仓库版本为 **2.1.0**。本地安装包及其验证范围见 [2.1.0 发布说明](docs/release-2.1.0.md)。下方链接提供 GitHub 上的 2.0.1 安装包。
+仓库版本为 **2.2.0**。本地安装包及其验证范围见 [2.2.0 发布说明](docs/release-2.2.0.md)（上一版见 [2.1.0](docs/release-2.1.0.md)）。下方链接提供 GitHub 上的 2.0.1 安装包。
 
 GitHub 下载：[2.0.1 Windows 安装程序、手册与案例包](https://github.com/bianzj/streamstudio/releases/tag/v2.0.1)。
 
