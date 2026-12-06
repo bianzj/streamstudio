@@ -74,7 +74,7 @@ class FacetSurrogate:
 
 
 def load_facet_surrogate(path):
-    """Load arrays exported by python/stream-proxy/export_streamjax.py without PyTorch or pickle."""
+    """Load arrays exported by python/stream-sim/export_streamjax.py without PyTorch or pickle."""
     with np.load(path,allow_pickle=False) as data:
         if data["format"].item() != "streamjax.hsml.v1":
             raise ValueError("unknown FacetEB surrogate format")

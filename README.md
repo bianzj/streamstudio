@@ -8,7 +8,7 @@ Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分�
 | --- | --- | --- |
 | 原生物理引擎 | [models/engine/](models/engine/README.md) | C++、OpenMP 和 Vulkan。统一执行像元、面元、体元和射线追踪七个模式，供 GUI 和命令行使用。 |
 | StreamJAX 可微模型 | [python/stream-jax/](python/stream-jax/README.md) | 物理过程的 JAX 重构，支持梯度、灵敏度分析和反演研究。各模块的对照范围见 [模块注册表](python/stream-jax/registry/modules.md)。 |
-| StreamSim 神经代理 | [python/stream-proxy/](python/stream-proxy/README.md) | 用原生引擎生成训练样本，训练、验证和导出 STREAM 模拟的神经代理。通过实验性导出接口供 StreamJAX 使用，当前验证范围见 [代理研究说明](docs/differentiable-inversion-and-surrogate.md)。 |
+| StreamSim 神经代理 | [python/stream-sim/](python/stream-sim/README.md) | 用原生引擎生成训练样本，训练、验证和导出 STREAM 模拟的神经代理。通过实验性导出接口供 StreamJAX 使用，当前验证范围见 [代理研究说明](docs/differentiable-inversion-and-surrogate.md)。 |
 | 卫星产品 Python 任务 | [python/stream-core/](python/stream-core/) · [stream-inv/](python/stream-inv/README.md) · [stream-normal/](python/stream-normal/) · [stream-fusion/](python/stream-fusion/) · [stream-apps/](python/stream-apps/) · [stream-sensors/](python/stream-sensors/) | 2026-12-06 起由 LS4T 并入：分裂窗 LST、两组分 / 三组分温度（`inv.lsct2` / `inv.lsct3`）、角度与时间归一化、降尺度、多传感器融合与合成、TVDI 和七类传感器读取。经 `python -m streamcore.run` 或服务端 `/api/stream/python/*` 运行，暂无界面。说明见 [Python 任务](docs/python-tasks.md)。单像元 autograd 示例保留在 [stream-inv/examples/](python/stream-inv/examples/autograd-demo/README.md)。 |
 | GUI 与服务端 | [src/renderer/](src/renderer/) · [desktop/](desktop/) · [server.mjs](server.mjs) · [server/stream/](server/stream/) | 前端页面、Electron 外壳、本地服务和影像任务接口。三维仿真、遥感影像模拟均调用原生引擎。 |
 | 工程案例 | [tests/](tests/README.md) | 编号工程与共享输入（测试只用这些工程）。三维工程目录默认打开 `project.json`，也可显式打开结构一致的 `project-maize1.json` 等 JSON 文件。 |
@@ -123,7 +123,7 @@ streamstudio/
 │  └─ nvpro_core/               三维模式的 C++ 构建依赖
 ├─ python/
 │  ├─ stream-jax/               JAX 可微物理与反演
-│  ├─ stream-proxy/             StreamSim 神经代理训练、评估和导出
+│  ├─ stream-sim/               StreamSim 神经代理训练、评估和导出
 │  ├─ stream-core/              任务调度 streamcore.run、栅格与公共工具
 │  ├─ stream-inv/               分裂窗 LST、组分温度反演（examples/ 为单像元示例）
 │  ├─ stream-normal/            角度、时间、传感器与空间归一化，降尺度

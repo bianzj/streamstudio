@@ -1,4 +1,4 @@
-"""Export an hsml FacetEB ensemble to a non-pickle NumPy archive for StreamJAX."""
+"""Export a StreamSim neural surrogate ensemble (hsml) to a non-pickle NumPy archive for StreamJAX."""
 import argparse
 import json
 from pathlib import Path

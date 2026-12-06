@@ -223,7 +223,7 @@ app.whenReady → createWindow (338)
 | 运行目录与 manifest | 284-433 | `writeRunManifest`(284)、`verifyFrozenRunInputs`(296)、`runProductPaths`(310)、`createIsolatedRun`(329)、`processExists`(385)、`taskkill`(392)、`resetSimulationProcesses`(402) |
 | JSON 响应与缓存读取 | 437-526 | `json`(445)、`JsonBytes`(440)、`encodeResultPayload`(451)、`produceResult`(459)、`sendCachedResult`(480)、`processResultDependencies`(518) |
 | 路径安全 | 529-577 | `pathWithin`(529)、`realPathWithin`(538)、`sameResolvedPath`(556)、`sha256File`(569) |
-| histream-proxy 部署检查 | 585-746 | `histreamProxyDeployment`(585)、`histreamProxyHealth`(727) |
+| histream-sim 部署检查 | 585-746 | `histreamProxyDeployment`(585)、`histreamProxyHealth`(727) |
 | SSE 与请求安全 | 749-805 | `emit`(749)、`isLoopbackHostname`(765)、`foreignRequestReason`(776)、`body`(791) |
 | 导入内容清洗 | 808-843 | `sanitizeObjContent`(808)、`normalizeSpectrumContent`(820) |
 | 路径换算与工程路径 | 847-974 | `normalizeHostPath`(847)、`histreamRuntimePath`(857)、`windowsPath`(867)、`projectStoredPath`(877)、`normalizeStoredProjectPaths`(890)、`mapHistreamInputPaths`(912)、`resolveProjectFile`(930)、`projectFromSource`(953)、`projectAssetPath`(967) |
@@ -362,7 +362,7 @@ USD 同步：每次保存都把工程镜像为同目录 `project.usd`。`usd/syn
 
 STREAM 的栅格头读取 `readTiffHeader`（server/stream/rasters.mjs:33）与上述解码器是两份独立实现，对 SSHORT、SLONG、RATIONAL 类型字段的处理不一致，源码已标注为待收敛（server/stream/rasters.mjs:62）。
 
-#### 2.3.10 histream-proxy 与 STREAM 的挂接
+#### 2.3.10 histream-sim 与 STREAM 的挂接
 
 - `histreamProxyDeployment()`（server.mjs:585-723）读取部署清单，并做六类校验：清单格式与 `native_engine_invoked===false`；所有模型/体数据路径在 `artifact_root` 内；清单中的 runner 与 python 必须等于环境变量配置的受信任路径；固定 4 个热状态体数据；源输入 17 个与抓取输入的 SHA 清单必须与规范文件集合完全一致；逐文件核对 SHA-256。`ready` 为真才允许运行。`histreamProxyHealth` 把结果整理给前端（server.mjs:727-746）。三个环境变量 `STREAM_STUDIO_PROXY_MANIFEST/RUNNER/PYTHON` 缺省均为空串，未配置即视为未启用（server.mjs:80-82,586-589）。
 - STREAM 服务：`createStreamService`（server.mjs:184）在主线程与每个 worker 中都会被调用，但只有主线程的实例对外收请求；`api()` 第一行先交给 `streamService.handle`，返回 `false` 才继续匹配 三维模式 路由（server.mjs:4491-4492）。关闭时 `stopEngines` 调用 `streamService.shutdown()`（server.mjs:5661）。
@@ -577,7 +577,7 @@ POST /api/stream/era5/register 或 forcing/register → registerPack (427) → e
 | STREAM_STUDIO_FACET_STEP_RESIDENT_FACETS | 常驻节点出图线程的面元数阈值 | server.mjs:2396 |
 | STREAM_STUDIO_MAX_RESULT_BYTES | 单个结果文件字节上限 | server/facet-result.mjs:16 |
 | STREAM_STUDIO_STREAM_TIMEOUT_MS | STREAM 单任务超时，缺省 2 小时 | server/stream/index.mjs:43 |
-| STREAM_STUDIO_PROXY_MANIFEST、PROXY_RUNNER、PROXY_PYTHON | histream-proxy 部署 | server.mjs:586,621,622 |
+| STREAM_STUDIO_PROXY_MANIFEST、PROXY_RUNNER、PROXY_PYTHON | histream-sim 部署 | server.mjs:586,621,622 |
 | HISTREAM_ROOT | 由桌面主进程设置为 `<root>/engine` | desktop/main.mjs:196 |
 
 ### 2.9 修改指南与注意事项
@@ -714,7 +714,7 @@ package.json 脚本中与前端相关的有：`dev`（`node dev.mjs`，同时拉
 | 6708-7733 | 结果预览与三维视图 | `drawEnviPreview`(6936)、`drawTiffPreview`(7020)、`drawWindPreview`(7037)、`drawImagePreview`(7115)、`showResult3D`(7176)、`showFacet3D`(7332)、`showVoxel3D`(7452)、`showSoilProfile3D`(7585) |
 | 7735-8391 | 统计 CSV 分析图表与变化分析 | `parseCsvRows`(7735)、`lineAnalysisSvg`(7887)、`polarAnalysisSvg`(7958)、`scatterAnalysisSvg`(8141)、`renderChangeAnalysis`(8208)、`drawStatisticsAnalysis`(8378) |
 | 8393-8612 | 结果对话框控制 | `openResultFile`(8393)、`resultFilesForView`(8449)、`setResultView`(8477)、`refreshResults`(8550)、`showResults`(8588) |
-| 8614-8869 | 模式切换、工程对话框、histream-proxy 对话框、另存为与新建 | `selectMode`(8619)、`openHistreamProxyDialog`(8723)、`saveProjectAs`(8822)、`createProject`(8854) |
+| 8614-8869 | 模式切换、工程对话框、histream-sim 对话框、另存为与新建 | `selectMode`(8619)、`openHistreamProxyDialog`(8723)、`saveProjectAs`(8822)、`createProject`(8854) |
 | 8871-9302 | 事件绑定（5 组）、STREAM 接入、帮助、快捷键、引擎路径、`init()` | `streamWorkspace`(9032)、`SHORTCUTS`(9059)、`showHelp`(9070)、`chooseEngine`(9249)、`init`(9276) |
 
 #### 3.5.2 state 对象
@@ -3010,7 +3010,7 @@ OpenMP 并行区内抛出的异常会触发 `std::terminate`。本引擎的统�
 | tools 顶层（约 65 个文件） | 构建、运行时辅助、资产/示例生成、检查、文档生成（2026-12-06 起不含测试脚本） | 仅 6 个运行时辅助脚本（见下） | 入库 |
 | tools/case005 | 案例 005（光伏草场）的运行、发布、校验脚本 | 否 | 入库 |
 | python/stream-inv/examples/autograd-demo | STREAM 单像元可微反演原型，含 vendor 的 autograd 1.9.1 | 否 | 入库 |
-| python/stream-proxy | 三维模式 FacetEB 神经代理（PyTorch MLP 集成，导出 ONNX）与基于代理梯度的参数反演原型；设计与验证见 docs/differentiable-inversion-and-surrogate.md | 否 | 入库（数据与模型不入库） |
+| python/stream-sim | StreamSim 神经代理（PyTorch MLP 集成，导出 ONNX；已有版本为 FacetEB 场景级代理）与基于代理梯度的参数反演原型；设计与验证见 docs/differentiable-inversion-and-surrogate.md | 否 | 入库（数据与模型不入库） |
 | statistic | 独立结果统计工具（Python） | 是，复制到 resources/statistic | 入库 |
 | assets | 内置示例与各类资源库 | 经 stage 精简后复制 | 入库（output 与 `__pycache__` 忽略） |
 | .packaging | assets 的打包暂存副本 | 是 | 忽略（.gitignore:14） |
@@ -3207,7 +3207,7 @@ prepareRuntimeSceneProject
 | --- | --- | --- |
 | tools/case005（11 个文件） | pv_case005.py 准备与运行两个 eFacetEB 场景；pv_media005.py、pv_layout005.py、refine_spatial005.py 出图与 0.25 m 补算；export_case005.mjs 补渲染热红外 TIFF；publish、compact、verify、finalize 四个发布与校验脚本；case005_resources.py 与 case005.* 为网页资源 | 一次性案例脚本，数据根为仓库外 `D:/cases/StreamStudio/case005`，不可在干净检出上直接运行 |
 | python/stream-inv/examples/autograd-demo | stream_inverse.py（465 行）：autograd 可微单像元热红外正向链与 Gauss–Newton 反演；命令行 `--demo`、`--export-sample`、`--sample`；样本 JSON 结构见其 README | 研究原型，尚未并入 stream-engine.exe |
-| python/stream-proxy（`hsml/` 四个模块、六个研究 CLI 与一个权重导出 CLI） | `params.py` 参数空间（v1/v2）与写入工程/气象文件；`engine.py` 运行 `stream-engine.exe eFacetEB`、压成类别均值观测向量、读引擎内切线敏感度（`control.facetSensitivity`）为雅可比；`surrogate.py` MLP 集成训练/评估、交叉验证残差与收缩协方差、ONNX 导出；`inversion.py` 白化 MAP、Laplace 后验、信赖域引擎校正、只用引擎的 Levenberg–Marquardt；入口 `gen_dataset.py`、`train_surrogate.py`、`check_gradients.py`、`invert.py`、`osse_stats.py`、`osse_engine.py`、`export_streamjax.py` | 研究原型，只覆盖 `feb_crop`；不接服务端；需要独立 venv 安装 PyTorch，见其 README |
+| python/stream-sim（`hsml/` 四个模块、六个研究 CLI 与一个权重导出 CLI） | `params.py` 参数空间（v1/v2）与写入工程/气象文件；`engine.py` 运行 `stream-engine.exe eFacetEB`、压成类别均值观测向量、读引擎内切线敏感度（`control.facetSensitivity`）为雅可比；`surrogate.py` MLP 集成训练/评估、交叉验证残差与收缩协方差、ONNX 导出；`inversion.py` 白化 MAP、Laplace 后验、信赖域引擎校正、只用引擎的 Levenberg–Marquardt；入口 `gen_dataset.py`、`train_surrogate.py`、`check_gradients.py`、`invert.py`、`osse_stats.py`、`osse_engine.py`、`export_streamjax.py` | 研究原型，只覆盖 `feb_crop`；不接服务端；需要独立 venv 安装 PyTorch，见其 README |
 | tools/facet_result.py、facet_document.py | FacetRT 与 FacetEB 结果读取：`facet_result.load(path, mmap)` 读 JSON 或二进制，`facet_document.read_document(path, only, mmap)` 读结果文档，格式见 docs/facet-binary-output.md | 被 regression/compare.py 引用（compare.py:36-37） |
 
 `validate-obj-library.mjs`（53 行）与 `check-facet-par-output.py`（45 行）属检查类：前者逐个 catalog 模型核对文件存在、顶点与三角形非零、三角形数（每个 f 行按边数减 2 累计）与 catalog 一致（validate-obj-library.mjs:22-36），并检查 `defaultSets` 引用的模型存在且 `recommended` 为真（行 39-46），失败时退出码为 1（行 48-51）；后者检查 `process/facetpar_T=*.json` 的格式与物理边界。`compare-facet-outer-stomata.py`（121 行）对比同一 144 株作物场景的多次 FacetEB 运行，场景常量硬编码（958 面元每株、中心 9 株、面元 62764、正午 token）。

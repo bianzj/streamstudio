@@ -1,6 +1,6 @@
 # Stream Studio 统一架构设计（详细版）
 
-**七个求解器 × CPU/GPU 并行 · stream-jax 可微重构 · stream-proxy 神经代理**
+**七个求解器 × CPU/GPU 并行 · stream-jax 可微重构 · stream-sim 神经代理**
 
 | 项 | 内容 |
 |---|---|
@@ -10,7 +10,7 @@
 | 依据 | 第 2 章的现状全部来自读源码与现有文档（带 `文件:行号` 或函数名）；第 3 章以后都是方案。工作量、性能数字凡未注明"实测"的都是估计 |
 | 相关文档 | `docs/code-modules.md`（运行链）、`docs/runtime-principles.md`、`docs/streamjax-refactor-plan.md`、`docs/differentiable-inversion-and-surrogate.md`、`docs/stream-unified-workflow.md`、`docs/stream-scope.md`、[JAX 统一模块说明](../python/stream-jax/docs/unified-modules.md)和[JAX 模块注册表](../python/stream-jax/registry/modules.md) |
 
-2026-12-01 的[源码入口索引](../README.md#源码与模型入口)记录已落地的目录。生产运行统一调用 `models/engine/` 构建的 `stream-engine.exe`。可微物理与当前 JAX 反演 API 位于 `python/stream-jax/`，FacetEB 代理训练与导出位于 `python/stream-proxy/`。早期 autograd 对照在 `python/stream-inv/examples/`。下文保留设计时的拆分方案和迁移映射。
+2026-12-01 的[源码入口索引](../README.md#源码与模型入口)记录已落地的目录。生产运行统一调用 `models/engine/` 构建的 `stream-engine.exe`。可微物理与当前 JAX 反演 API 位于 `python/stream-jax/`，StreamSim 神经代理训练与导出位于 `python/stream-sim/`。早期 autograd 对照在 `python/stream-inv/examples/`。下文保留设计时的拆分方案和迁移映射。
 
 ---
 
@@ -27,7 +27,7 @@
 - [8. 命令行、协议、运行清单与构建](#8-命令行协议运行清单与构建)
 - [9. 工程格式、服务端与 GUI](#9-工程格式服务端与-gui)
 - [10. stream-jax：可微重构](#10-stream-jax可微重构)
-- [11. stream-proxy：神经代理](#11-stream-proxy神经代理)
+- [11. stream-sim：神经代理](#11-stream-sim神经代理)
 - [12. stream-inv：反演与同化](#12-stream-inv反演与同化)
 - [13. 统一算子契约](#13-统一算子契约)
 - [14. 验证与测试体系](#14-验证与测试体系)
@@ -81,7 +81,7 @@
 | G2 | 每个求解器有**真正的** CPU 并行版本与 GPU 并行版本 | 7 × 2 = 14 个组合都能对第 14 章的对照用例跑通，并满足对应的一致性判据 |
 | G3 | CPU 与 GPU 共享物理代码，不再出现两份手写的同一公式 | 逐单元物理在 `engine/kernels/` 只有一份；CI 能检测出某个核只被一端使用 |
 | G4 | 可微重构 stream-jax 覆盖 7 个求解器，按同一套阶段与切口组织 | `streamjax.solvers.<name>.run()` 可从任一切口开始、在任一切口停止；与引擎的 V2/V4 记录在注册表 |
-| G5 | 神经代理 stream-proxy，有单元级、场景级、跨尺度三种粒度 | 至少一个单元级 EB 代理与一个场景级代理带代理卡片、误差协方差和越域检测 |
+| G5 | 神经代理 stream-sim，有单元级、场景级、跨尺度三种粒度 | 至少一个单元级 EB 代理与一个场景级代理带代理卡片、误差协方差和越域检测 |
 | G6 | 三种实现经同一个算子契约互换，反演层只认契约 | `stream-inv` 中没有 `import` 任何实现内部模块 |
 | G7 | 重整过程中软件始终可用 | 每个迁移阶段结束时旧入口仍能跑、回归用例通过 |
 
@@ -228,7 +228,7 @@ for kiter in 0..49:  diffuseTIR → [kiter<25] bio → evapo → clearEnergyStat
 | JAX 求解器装配 | `streamjax/solve/stream_forward.py`、`facet_forward.py`、`voxel_forward.py`、`time_march.py`、`facet_time_march.py`、`voxel_time_march.py`、`implicit_jacobian.py` | 已有单像元 STREAM、面元 EB、体元 EB 的端到端正向，接口各自定义 |
 | JAX 辐射 | `radiation/facet_rt.py`、`voxel_rt.py`、`raytracing.py`、`voxel_eb.py`、`hom3.py`、`facet_graph.py` | 已有；几何求交在 `geometry/triangle_rays.py`、`voxel_rays.py` |
 | 反演接口 | `streamjax/inv/operator.py` | 38 行：`ForwardOperator(parameters, observations, forward, jacobian, gradient)` |
-| 代理原型 | `python/stream-proxy` | PyTorch MLP 集成（线性旁路 + 3 层 SiLU，5 成员）、ONNX、交叉验证误差协方差；只覆盖 FacetEB `feb_crop`；未接服务端 |
+| StreamSim 神经代理原型 | `python/stream-sim` | PyTorch MLP 集成（线性旁路 + 3 层 SiLU，5 成员）、ONNX、交叉验证误差协方差；已有版本为 FacetEB `feb_crop` 场景级代理；未接服务端 |
 | 引擎梯度 | FacetEB `control.facetSensitivity`（G2a，4 个参数的收敛点切线敏感度）；STREAM `Dual<8>` | 互不相通 |
 | 单像元反演原型 | `python/stream-inv/examples/autograd-demo` | autograd 梯度校验通过 |
 
@@ -264,7 +264,7 @@ for kiter in 0..49:  diffuseTIR → [kiter<25] bio → evapo → clearEnergyStat
 ══════════════════ 统一契约：场景包 · 阶段 · 切口 C0–C5 · 变量字典 · 算子契约 ══════════════════
         │                              │                              │
 ┌───────▼────────────┐      ┌──────────▼───────────┐      ┌───────────▼──────────┐
-│ stream-engine       │      │ stream-jax           │      │ stream-proxy          │
+│ stream-engine       │      │ stream-jax           │      │ stream-sim          │
 │ C++ / Vulkan        │      │ JAX                  │      │ JAX(Equinox)/PyTorch  │
 │ 7 求解器 × cpu/gpu   │ ref  │ 7 求解器的可微装配    │ data │ 单元级 / 场景级 / 跨尺度│
 │ 参考真值、生产计算    │◄─────│ V2–V5 对引擎核验      │◄─────│ 从引擎与 jax 学习      │
@@ -280,7 +280,7 @@ for kiter in 0..49:  diffuseTIR → [kiter<25] bio → evapo → clearEnergyStat
 
 1. `stream-engine` 不依赖上层任何东西。它是数值的参考。
 2. `stream-jax` 只在测试里依赖引擎（作 V2/V4 参考），运行时可以读入引擎导出的切口数据（路线 D）。
-3. `stream-proxy` 依赖引擎和 stream-jax 生成训练数据；推理时不依赖二者。
+3. `stream-sim` 依赖引擎和 stream-jax 生成训练数据；推理时不依赖二者。
 4. `stream-inv` 只依赖算子契约（第 13 章），不 `import` 任何实现的内部模块。
 5. 服务端只通过命令行与文件驱动引擎；驱动 jax 与 proxy 时通过一个 Python 工作进程（第 9.5 节），协议与引擎相同。
 
@@ -294,7 +294,7 @@ streamstudio/
 │  └─ tests/                        # C++ 单元与核测试（含单源核的 CPU 实例化测试）
 ├─ python/
 │  ├─ stream-jax/                   # 原 C:\work\streamsim\diffinv（若决定 3 同意）
-│  ├─ stream-proxy/                 # 原 tools/stream-proxy 推广
+│  ├─ stream-sim/                   # 原 tools/stream-proxy 推广
 │  └─ stream-inv/                   # 原 streamjax/inv + tools/stream-inverse + STREAM 反演/同化逻辑
 ├─ server.mjs  server/              # 服务端
 ├─ src/renderer/                    # 前端
@@ -312,7 +312,7 @@ streamstudio/
 | 原生引擎 | stream-engine（可执行文件 `stream-engine.exe`，见决定 2） |
 | 求解器 | `facetrt` `faceteb` `voxelrt` `voxeleb` `raytracing` `pixelrt` `pixeleb`（小写，命令行与文件里都用这个） |
 | 显示名 | FacetRT、FacetEB、VoxelRT、VoxelEB、RayTracing、PixelRT、PixelEB |
-| Python 包 | `streamjax`、`streamproxy`、`streaminv` |
+| Python 包 | `streamjax`、`streamsim`、`streaminv` |
 | 环境变量 | 引擎新变量前缀 `STREAM_ENGINE_*`；旧 `HISTREAM_*` 全部保留为别名（附录 C） |
 
 ---
@@ -1159,7 +1159,7 @@ PixelEB 的未收敛像元也返回 2。兼容入口 `stream run` 按旧 STREAM 
 
 ### 9.5 Python 工作进程（jax / proxy 执行）
 
-`impl=jax|proxy` 时，服务端 spawn `python -m streamjax.run <solver> <input.json>` 或 `python -m streamproxy.run ...`，协议与引擎相同（`PROGRESS`、`RESULT`、退出码、运行清单）。Windows 本机 Python 是占位程序，所以这条路径在 Windows 上需要一个打包的 Python 环境，或者只在 WSL / Linux 上开放；GUI 上的"快速预览"（X3）用 ONNX Runtime 在 Node 进程内推理，不依赖 Python。
+`impl=jax|proxy` 时，服务端 spawn `python -m streamjax.run <solver> <input.json>` 或 `python -m streamsim.run ...`，协议与引擎相同（`PROGRESS`、`RESULT`、退出码、运行清单）。Windows 本机 Python 是占位程序，所以这条路径在 Windows 上需要一个打包的 Python 环境，或者只在 WSL / Linux 上开放；GUI 上的"快速预览"（X3）用 ONNX Runtime 在 Node 进程内推理，不依赖 Python。
 
 ---
 
@@ -1184,7 +1184,7 @@ streamjax/
 ├─ solvers/                    # 新：7 个求解器的装配
 │  ├─ base.py                  # Solver 协议、阶段注册、from_cut / to_cut 调度
 │  ├─ facetrt.py  faceteb.py  voxelrt.py  voxeleb.py  raytracing.py  pixelrt.py  pixeleb.py
-├─ params.py                   # 新：参数集（名称、单位、变换、范围），与 stream-proxy 的参数空间同一份定义
+├─ params.py                   # 新：参数集（名称、单位、变换、范围），与 stream-sim 的参数空间同一份定义
 └─ run.py                      # 新：命令行工作进程（9.5 节）
 ```
 
@@ -1312,14 +1312,14 @@ J = JAX 实现；D = 读引擎导出的固定量；"—"表示该求解器没有
 
 ---
 
-## 11. stream-proxy：神经代理
+## 11. stream-sim：神经代理
 
 ### 11.1 三种粒度
 
 | 粒度 | 学什么 | 输入 → 输出 | 适用范围 | 用途 | 例 |
 |---|---|---|---|---|---|
 | **单元级** | 一个切口区间的局部物理 | C3 + 强迫 + 单元参数 + 状态历史 → C4（温度与通量） | **与场景无关**，训练一次可用于任意场景 | 替换 Solve，加速 EB；可嵌入原生或 JAX 流水线 | FacetEB 叶片 / 地面节点平衡代理；PixelEB 四组分节点代理 |
-| **场景级** | 固定场景下参数到观测 | 参数向量 → C5 或类别均值 | 只对一个场景 | 反演、OSSE、敏感性分析 | 现有 `stream-proxy` 的 `feb_crop` |
+| **场景级** | 固定场景下参数到观测 | 参数向量 → C5 或类别均值 | 只对一个场景 | 反演、OSSE、敏感性分析 | 现有 `stream-sim` 的 `feb_crop` |
 | **跨尺度残差** | 粗模型与三维模型之差 | PixelEB 输出 + 结构描述（LAI、覆盖度、高度、行距、聚集） → (FacetEB/VoxelEB 聚合 − PixelEB) | 训练覆盖的结构类型 | 像元亮温的三维结构修正（STREAM-NET，`stream-scope.md` 第 1 节） | |
 
 推荐优先做单元级，理由：输入维度低（单元 C3 约 5 个量 + 强迫约 8 个 + 参数约 6–10 个），训练数据可以从任何引擎运行的切口导出里取，一次训练多场景复用；输出有物理约束（能量闭合）可以作为训练正则。
@@ -1327,8 +1327,8 @@ J = JAX 实现；D = 读引擎导出的固定量；"—"表示该求解器没有
 ### 11.2 包结构
 
 ```
-streamproxy/
-├─ spaces/            # 参数空间定义（由 stream-proxy/hsml/params.py 推广），与 streamjax/params.py 同一份
+streamsim/
+├─ spaces/            # 参数空间定义（由 stream-sim/hsml/params.py 推广），与 streamjax/params.py 同一份
 ├─ datagen/
 │  ├─ sample.py       # Sobol / LHS 采样
 │  ├─ engine.py       # 调 stream-engine（cpu 或 gpu 后端；--dump C3,C4）
@@ -1352,7 +1352,7 @@ streamproxy/
 ### 11.3 参数空间定义（示例）
 
 ```yaml
-# streamproxy/spaces/faceteb_cell_v1.yaml
+# streamsim/spaces/faceteb_cell_v1.yaml
 id: faceteb-cell-v1
 solver: faceteb
 granularity: cell
@@ -1376,7 +1376,7 @@ constraints:
   - energy_closure: "sw_abs + eps*lw_in - eps*sigma*t^4 - h - le = 0"   # 作为软约束
 ```
 
-- 已有空间（`stream-proxy` 的 v1、v2）原样保留，只加 `id` 与 `solver` 字段；规则沿用原型："不要改已有空间，否则旧数据与模型对不上"。
+- 已有空间（`stream-sim` 的 v1、v2）原样保留，只加 `id` 与 `solver` 字段；规则沿用原型："不要改已有空间，否则旧数据与模型对不上"。
 
 ### 11.4 训练
 
@@ -1399,7 +1399,7 @@ constraints:
 
 ```json
 {
-  "kind": "stream-proxy-card", "schemaVersion": 1,
+  "kind": "stream-sim-card", "schemaVersion": 1,
   "id": "faceteb-cell-v1-leaf-2026-12",
   "solver": "faceteb", "granularity": "cell", "category": "leaf",
   "space": "faceteb-cell-v1",
@@ -1534,7 +1534,7 @@ class ForwardOperator:
 | CPU ↔ GPU | 14.2 节 | `stream-engine selftest --parity`，接 `tools/regression` | 每个求解器单源化完成时；之后每周 |
 | 单源核（CPU 实例化） | 解析值、极限、kink 用例 | `stream-engine selftest --kernels`、`ss_kernel_tests` | 每次提交 |
 | jax ↔ 引擎 | V2–V5 | `diffinv/tests`、`check_registry.py` | 每个 JAX 批次 |
-| proxy ↔ 引擎 | 测试集误差、梯度误差、后验覆盖率、越域检出率 | `streamproxy` 评估脚本、OSSE | 每次训练 |
+| proxy ↔ 引擎 | 测试集误差、梯度误差、后验覆盖率、越域检出率 | `streamsim` 评估脚本、OSSE | 每次训练 |
 | 产品 ↔ 旧版本 | STREAM 示例的 GeoTIFF 与 summary | `tests/00x-*` | 每个 Pixel 阶段 |
 
 ### 14.2 CPU/GPU 一致性判据
@@ -1612,7 +1612,7 @@ GPU 侧"不允许变慢 > 5%"是单源化的硬约束：薄壳 + 单源核若在
 
 ## 16. 迁移路线
 
-四条线：**E** 原生引擎、**W** 服务端与 GUI、**J** stream-jax、**X** stream-proxy。E 线的每一步都保持旧入口可用、回归通过。
+四条线：**E** 原生引擎、**W** 服务端与 GUI、**J** stream-jax、**X** stream-sim。E 线的每一步都保持旧入口可用、回归通过。
 
 ### 16.1 依赖图
 
@@ -1657,11 +1657,11 @@ E0 ──┬─> E1 ──> E2
 | J3 | `ve` 线（VoxelEB，最大缺口），与 E4 同步：每单源化一批 Voxel 核，就把它作为对应 JAX 模块的 V2 参考 | E4 |
 | J4 | `voxelrt`、`raytracing` 的固定拓扑可微；蒙特卡罗梯度方差报告 | E5 |
 
-### 16.5 X 线：stream-proxy
+### 16.5 X 线：stream-sim
 
 | 阶段 | 任务 | 依赖 |
 |---|---|---|
-| X0 | `stream-proxy` 推广为 `streamproxy`：参数空间按求解器通用化、数据生成支持 CPU 后端与切口导出、数据集格式带来源哈希、代理卡片 | E0（切口导出）；可先用现有 FacetEB 输出开工 |
+| X0 | `stream-sim` 推广为 `streamsim`：参数空间按求解器通用化、数据生成支持 CPU 后端与切口导出、数据集格式带来源哈希、代理卡片 | E0（切口导出）；可先用现有 FacetEB 输出开工 |
 | X1 | 单元级 EB 代理：先 PixelEB 四组分（J1 提供雅可比标签），再 FacetEB 叶片与地面；Sobolev 训练；越域检测；嵌入 stream-jax | J1、J2 |
 | X2 | 跨尺度残差代理（PixelEB → FacetEB / VoxelEB 聚合），即 STREAM-NET；需要成对的三维样本与像元样本 | E2、E4 |
 | X3 | GUI 快速预览：服务端 ONNX 推理，越域回退 | X1、W1 |
@@ -1735,7 +1735,7 @@ E0 ──┬─> E1 ──> E2
 | `stream-engine-project`（运行时） | `stream-run-input`（运行时） |
 | `stream-image-config v2` | `stream-run-input`（`solver: pixelrt|pixeleb`） |
 | `diffinv` / `streamjax` | `streamjax`（`python/stream-jax/`） |
-| `tools/stream-proxy` | `streamproxy`（`python/stream-proxy/`） |
+| `tools/stream-proxy` | `streamsim`（`python/stream-sim/`） |
 | `streamjax/inv`、`tools/stream-inverse` | `streaminv`（`python/stream-inv/`） |
 
 ## 附录 B 源文件迁移映射

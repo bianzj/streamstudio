@@ -9,7 +9,7 @@ import sys
 import numpy as np
 import torch
 
-HSML = Path(__file__).resolve().parents[4] / "python/stream-proxy"
+HSML = Path(__file__).resolve().parents[4] / "python/stream-sim"
 sys.path.insert(0,str(HSML))
 from export_streamjax import export
 from hsml import params

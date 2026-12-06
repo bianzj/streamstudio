@@ -14,7 +14,7 @@
 | `python/stream-fusion/streamfusion` | 多传感器融合 `fusion`、时间合成与月合成 `composite` | LS4T 4 个文件 |
 | `python/stream-apps/streamapps` | TVDI | LS4T 2 个文件 |
 | `python/stream-sensors/streamsensors` | AATSR、AHI、ASTER、MODIS、MSG、SLSTR、VIIRS 读取与逐景处理，`dual_thermal`、`spatial`；两组分温度参考 `slstr/slstr_lsct2_v2_2`（SLSTR2.2，连同它复用的 `slstr_lsct2_v2_1`、`slstr_lsct2_v2_0` 与逐景/批处理模块） | LS4T 57 个文件 |
-| `python/stream-jax`、`python/stream-proxy` | 已有，不动 | — |
+| `python/stream-jax`、`python/stream-sim` | 已有，不动 | — |
 
 依赖方向：`streamcore` 最底层；`streaminv`、`streamnormal`、`streamapps` 只依赖它；`streamfusion` 依赖 `streamnormal`；`streamsensors` 在最上层。原 `stream-inv` 目录里的 autograd 单像元演示保留在 `python/stream-inv/examples/autograd-demo`。
 

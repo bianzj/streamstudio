@@ -9574,7 +9574,7 @@ async function showHelp(topic) {
       ['原生物理模拟', '三维场景工作台与遥感影像工作台在点击「运行模拟」或按 F5 时，默认调用同一个 stream-engine.exe。'],
       ['StreamJAX 可微物理', '在 python/stream-jax/ 中通过 Python 计算物理量和梯度，用于敏感性分析和参数反演。'],
       ['三维参数反演（FacetEB）', '三维场景里选“反演”并使用 FacetEB：用叶片/地面类别均值观测估计全场景的 Vcmax、气孔斜率、土壤表面阻抗与导热率缩放系数；每次迭代运行一次原生引擎并由引擎给出切线导数，附 OSSE 自检。'],
-      ['FacetEB 神经代理（研究原型）', '在 python/stream-proxy/ 中用原生模拟样本训练和验证整体代理（命令行使用，未接入界面）；只对训练所用的场景和参数范围有效，用作反演加速时仍需原生引擎核对。'],
+      ['StreamSim 神经代理（研究原型）', '在 python/stream-sim/ 中用原生模拟样本训练和验证整体代理（命令行使用，未接入界面）；只对训练所用的场景和参数范围有效，用作反演加速时仍需原生引擎核对。'],
       ['Aoyun 帧代理', '配置 Aoyun 代理后，三维工作台可为其登记帧生成数值影像（与神经代理无关）。']
     ]
     body.innerHTML = `<dl class="about-list">${routes.map(([label, detail]) => `<div><dt>${escapeHtml(t(label))}</dt><dd>${escapeHtml(t(detail))}</dd></div>`).join('')}</dl>`

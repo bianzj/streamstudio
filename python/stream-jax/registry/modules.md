@@ -184,7 +184,7 @@
 | inv.lsct | st | 组分温度反演 | inv | 独S | J | P5 | done | V2,V3,V4 | AP6,EX2 | T:models/engine/shared/imaging/inversion.cpp#runInversion; D:streamjax/inv/stream.py#retrieve_components; D:streamjax/io/stream_inversion.py | 原生裁剪工程的同地类 3×3 窗、四组分 MAP、QA、后验成像及梯度；9×9×32 最大观测数解析对照 |
 | inv.assimilation | st | 同化 | inv | 独S | J | P5 | done | V2,V3,V4 | AP7 | T:models/engine/shared/imaging/assimilation.cpp; D:streamjax/inv/stream.py#assimilate_energy; D:streamjax/io/stream_assimilation.py | RT 组分/亮温/LST、联合红光近红外、多视角、QA 和协方差；EB 005 原生引擎单像元及工程栅格同化回放 |
 | inv.errors | st | 观测误差精度矩阵 | inv | 独S | J | - | done | V2,V3 | SB3 | T:models/engine/shared/imaging/physics/observation_errors.h#observationPrecision; D:streamjax/inv/errors.py#observation_precision | 同一矩阵下三角 Cholesky，按矩阵报告有效性 |
-| inv.surrogate | fe | 神经代理与残差修正 | inv | 构 | N | P5 | done | V2,V3 | - | T:python/stream-proxy/export_streamjax.py; D:streamjax/inv/facet_surrogate.py#load_facet_surrogate | 原有单节点和日变化模型权重回放，集成标准差、梯度与冻结残差修正 |
+| inv.surrogate | fe | 神经代理与残差修正 | inv | 构 | N | P5 | done | V2,V3 | - | T:python/stream-sim/export_streamjax.py; D:streamjax/inv/facet_surrogate.py#load_facet_surrogate | 原有单节点和日变化模型权重回放，集成标准差、梯度与冻结残差修正 |
 | inv.surrogate | st | 神经代理与残差修正 | inv | 构 | N | P5 | done | V2,V3,V4 | EX3 | D:streamjax/inv/streamnet.py | 两个已部署 5 米模型族及三成员集成，黑河 60×60 像元推理和气象梯度 |
 | core.settings | * | 引擎默认设置（常数、参数、限幅、阈值、过程控制、方法、变量名映射） | sup | 新 | J | P0 | done | V1 | - | D:streamjax/core/settings.py; D:settings/defaults.toml | 三引擎分层、用户覆盖、类型校验和缓存隔离通过契约验证 |
 | core.variables | * | 变量与单位字典 | sup | 新 | J | P0 | done | V1 | - | D:streamjax/core/variables.py#variables | 规范量、单位与三引擎默认字段映射通过契约验证 |

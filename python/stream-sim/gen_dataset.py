@@ -1,4 +1,4 @@
-"""生成代理训练/测试数据：Sobol 采样参数空间 → 逐点运行 FacetEB → 追加写入 JSONL（可断点续跑）。
+"""生成 StreamSim 神经代理的训练/测试数据：Sobol 采样参数空间 → 逐点运行引擎（当前为 FacetEB）→ 追加写入 JSONL（可断点续跑）。
 
 示例：
   python gen_dataset.py --case <work>/cases/feb_crop/input --out <work>/data/train.jsonl --n 256 --seed 1

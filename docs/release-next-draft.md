@@ -4,6 +4,12 @@
 
 ## 变更内容
 
+### 神经代理目录改名为 python/stream-sim（2026-12-06，仅目录与文字；代码逻辑不变）
+
+- `python/stream-proxy/` 改名为 `python/stream-sim/`，统称“StreamSim 神经代理”，按求解器和场景分版本扩展；现有的 FacetEB `feb_crop` 场景级类别均值代理是其中一个版本。
+- 同步修改引用：README、AGENTS.md、各文档、StreamJAX 的 `hsml_reference.py` 与模块注册表、界面“原生物理与研究工具”说明及其英文翻译（原英文条目的中文原文已与界面不一致，一并改正）。包内模块名 `hsml`、模型文件名 `surrogate.pt` / `surrogate.json` 与 NPZ 格式标识 `streamjax.hsml.v1` 不变，已训练的模型和导出文件照常可用。
+- `python/stream-sim/README.md` 第 0 步原用的 `tools/regression/prepare.mjs` 已随回归工具删除，改为写明冻结输入的来源（`tests/001-maize/crop_gpp_npp`、eFacetEB、气象节点 23–25）与取回该脚本的提交。
+
 ### 垄行与离散树冠的光学、热红外成像（2026-12-06，像元引擎；不给结构参数时结果逐位不变）
 
 - 背景：像元引擎只实现了 TiRT 的均质冠层。地类表或配置里写了垄行、树冠参数时只打警告，按均质冠层算。这是把 TiRT 全部场景移植进引擎的第一批（T1：平地垄行、树冠，standard 闭合）。
