@@ -151,8 +151,11 @@ def test_native_eb_project_analysis(tmp_path, surface_case, monkeypatch):
         config["temperature"]["energy"].pop("maxUnconvergedFraction")
         project.write_text(json.dumps({"format":"stream-engine-project", "schemaVersion":1,
                                        "mode":"pixeleb", "modes":{"pixeleb":config}}))
-        with enable_x64(), pytest.raises(RuntimeError,match="unconverged"):
-            run_stream_project(project, prepared_forcing=prepared, batch_size=1)
+        # 2026-12-05：与 C++ 一致，超过未收敛上限只告警并保留结果（原先 pytest.raises 把“抛异常”固化成了预期）。
+        with enable_x64(), pytest.warns(RuntimeWarning, match="unconverged"):
+            rerun = run_stream_project(project, prepared_forcing=prepared, batch_size=1, overwrite=True)
+        with rasterio.open(rerun["eb_fluxes"]) as ds:
+            assert ds.tags()["convergence_status"] == "warning" and ds.tags().get("exceeded_nodes")
         return
     np.testing.assert_allclose(values("analysis_components"), ref["analysis_components"], atol=.015, rtol=0)
     np.testing.assert_allclose(values("components"), ref["components"], atol=6e-5, rtol=0)

@@ -809,7 +809,7 @@ void AdaptivePass(ivec2 imageCoords, ivec2 imageRes)
 // 单位：辐亮度为 W m-2 sr-1 µm-1（待核对）；HDRF 无量纲。
 void main()
 {
-	uint64_t start = clockRealtimeEXT();  // Debug - Heatmap
+	// （2026-12-05 删除未使用的 clockRealtimeEXT 计时：它让管线依赖 shader clock 特性，没有该特性的设备上无法创建。）
 	ivec2 imageRes    = setting.imageSize;
 	// 线程索引 + 行偏移 imageOffsetY 得到全图像素坐标；越界线程直接返回。
 	ivec2 imageCoords = ivec2(gl_LaunchIDEXT.xy)

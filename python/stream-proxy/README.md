@@ -19,7 +19,7 @@ $py = "$work/.venv/Scripts/python.exe"
 & $py -m pip install -r python/stream-proxy/requirements.txt
 ```
 
-默认引擎为 `models/bin_x64/Release/stream-engine.exe`。环境变量 `STREAM_ENGINE_ENGINE_DIR` 可指向其他已构建的引擎目录。`control.facetSensitivity` 提供引擎内切线敏感度。
+默认引擎为 `models/bin_x64/Release/stream-engine.exe`。环境变量 `STREAM_ENGINE_DIR`（旧名 `HISTREAM_ENGINE_DIR` 仍可用）可指向其他已构建的引擎目录。`control.facetSensitivity` 提供引擎内切线敏感度。
 
 生成样本时同目录的 `.jsonl.plan.json` 记录采样向量、冻结输入、引擎和运行设置。续跑须使用同一采样计划。历史 JSONL 可用于训练和统计。代理反演只读取校验值与当前权重和输出顺序一致的交叉验证残差。
 

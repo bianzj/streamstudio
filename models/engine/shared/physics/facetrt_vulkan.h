@@ -243,11 +243,13 @@ struct EnergySnapshot
     SolveResult radiation;
 };
 // 一次 evaluateEnergy 的统计：maxima[0..4] 依次为最大残差、最大残差/响应、最大气孔失配、
-// 最大叶残差、最大温度步长；failingFacets 为能量不闭合（|残差| 超限）的面元数。
+// 最大叶残差、最大温度步长；failingFacets 为能量不闭合（|残差| 超限）的面元数；
+// equivalentFailingFacets 为等效温度残差 |R|/(dR/dT) 超过 0.5 K 的面元数（2026-12-05）。
 struct EnergyStatistics
 {
     std::array<float, 5> maxima{};
     uint32_t failingFacets{};
+    uint32_t equivalentFailingFacets{};
 };
 
 // 光谱求解的 push constant（56 字节，与 facetrt/spectral.comp 一致）：phase 阶段；band 当前波段；

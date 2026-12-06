@@ -21,7 +21,20 @@
 // ==========================================================================
 
 import { normalizeSpecular, meshSpecular } from './material-specular.js'
-import { DEFAULT_MAX_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from './energy-convergence.js'
+import { DEFAULT_MAX_UNCONVERGED_FRACTION, NORMAL_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from './energy-convergence.js'
+
+// 作用：未收敛可疑阈值的容错规整（2026-12-05）。它只决定“结果是否标为可疑”（2.2.0 起不再中止），
+//   所以不合规的写法一律修正而不是让工程打不开：字符串数字转数值；1–100 视为百分数；
+//   低于 1% 取 1%；其余非法值（缺省、负数、非数值）取缺省 50%。
+export function normalizeMaxUnconvergedFraction(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_MAX_UNCONVERGED_FRACTION
+  let number = typeof value === 'number' ? value : Number(String(value).trim().replace(/%$/, ''))
+  if (typeof value === 'string' && /%\s*$/.test(value)) number /= 100
+  if (!Number.isFinite(number) || number <= 0) return DEFAULT_MAX_UNCONVERGED_FRACTION
+  if (number > 1 && number <= 100) number /= 100
+  if (number > 1) return 1
+  return Math.max(NORMAL_UNCONVERGED_FRACTION, number)
+}
 
 export const LIBERTY_FIELDS = [
   { key: 'cellDiameter', label: '平均细胞直径（µm）', value: 40, min: 0, exclusiveMin: true },
@@ -88,7 +101,8 @@ export function normalizeTerrainEnvironment(source = {}) {
   return result
 }
 export const MAX_SENSOR_BANDS = 800
-export const normalizeComputeBackend = (value) => ['gpu', 'auto', 'cpu', 'native-cpu'].includes(value) ? value : 'gpu'
+// 计算后端：缺省与未识别的值取 auto（2026-12-05 起，原为 gpu）——优先 GPU，没有合格 GPU 时引擎回退 CPU 并标注。
+export const normalizeComputeBackend = (value) => ['gpu', 'auto', 'cpu', 'native-cpu'].includes(value) ? value : 'auto'
 // control.cpuThreads: default 32; engines clamp it to the machine's logical processors.
 export const DEFAULT_CPU_THREADS = 32
 export const normalizeCpuThreads = (value) => {
@@ -100,7 +114,7 @@ export const normalizeCpuThreads = (value) => {
 //   RayTracing: samples + raytracingDepth；VoxelRT: samples + voxelCollisionOrders；
 //   VoxelEB: samples + shortwaveScatteringOrders + radiationMaxSteps；FacetEB: couplingIterations；
 //   FacetRT 没有受档位管理的参数。'custom' 表示用户手动改过受管参数（旧工程缺省也是 custom）。
-// 数值由 tools/regression 冻结算例标定（以“高精度”为参考，标定表见用户手册 13.2）：
+// 数值由三维冻结算例标定（以“高精度”为参考，标定表见用户手册 13.2）：
 //   - VoxelEB 的像元采样数几乎不增加耗时（8→128 约 +0.3 s），而 16 次采样时影像边角像元可能全部落在
 //     计算域外而输出 0，因此快速档 VoxelEB 也用 32；耗时主要随短波散射阶数增加（每阶约 +50%）。
 //   - FacetEB 的耦合迭代是上限，收敛即停止：标定算例 16–19 次（松弛 0.5）或约 11 次（松弛 0.8）收敛。
@@ -1004,8 +1018,8 @@ export function createDefaultProject(options = {}) {
         voxelEmptySkip: true, voxelDirectionRotation: 'legacy', voxelDirectionRotationBlock: 1,
         voxelProxyGeometry: 'positionNoIndex',
         adaptiveSampling: false,
-        facetBackend: 'gpu',
-        computeBackend: 'gpu',
+        facetBackend: 'auto',
+        computeBackend: 'auto',
         cpuThreads: DEFAULT_CPU_THREADS,
         heterogeneousVoxel: false,
         periodicTraversalCount: 0,
@@ -1081,6 +1095,54 @@ export function createDefaultProject(options = {}) {
   }
 }
 
+// 作用：打开残缺/手改工程时的容错（2026-12-05）。normalizeProject 的各步骤假定这些集合是“对象数组”，
+//   遇到 null 条目、数组写成对象、整个节是字符串等就会抛 TypeError，工程打不开。这里就地把它们规整为：
+//   非数组 → 删除（随后取默认值）；数组里的非对象条目 → 剔除。对正常工程没有任何改动。
+//   修补说明可由 projectNormalizationWarnings() 取得（每次 normalizeProject 开始时清空）。
+// 最近一次 normalizeProject 对残缺输入所做的修补说明（供服务端/界面提示；正常工程为空数组）。
+// 在 sanitizeProjectCollections 之前声明（函数在 normalizeProject 运行时才调用，这里只为可读性）。
+let lastNormalizationWarnings = []
+export function projectNormalizationWarnings() { return [...lastNormalizationWarnings] }
+const OBJECT_ARRAYS = ['spectra', 'materials', 'thermals', 'canopies', 'meshes', 'cars', 'vehicles', 'fires', 'fogs', 'lumpedBodies']
+function sanitizeProjectCollections(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return
+  const warnings = []
+  const isObject = (item) => item && typeof item === 'object' && !Array.isArray(item)
+  if (input.configuration !== undefined && !isObject(input.configuration)) { warnings.push('configuration 不是对象，已用默认配置'); delete input.configuration }
+  const configuration = input.configuration
+  if (!configuration) { if (warnings.length) lastNormalizationWarnings = [...lastNormalizationWarnings, ...warnings]; return }
+  for (const key of Object.keys(configuration)) {
+    // 各配置节（scene、sensor、light、meteo、control…）应为对象；数组型集合单独处理。
+    if (OBJECT_ARRAYS.includes(key)) continue
+    const section = configuration[key]
+    if (section === null) { delete configuration[key]; warnings.push(`配置节 ${key} 为 null，已用默认值`) }
+  }
+  for (const key of OBJECT_ARRAYS) {
+    if (!(key in configuration)) continue
+    if (!Array.isArray(configuration[key])) { warnings.push(`${key} 不是数组，已用默认值`); delete configuration[key]; continue }
+    const before = configuration[key].length
+    configuration[key] = configuration[key].filter(isObject)
+    if (configuration[key].length !== before) warnings.push(`${key} 中 ${before - configuration[key].length} 个无效条目已忽略`)
+  }
+  if (configuration.objects !== undefined) {
+    if (!isObject(configuration.objects)) { warnings.push('objects 不是对象，已用默认值'); delete configuration.objects }
+    else if (configuration.objects.items !== undefined) {
+      const items = configuration.objects.items
+      if (!Array.isArray(items)) { warnings.push('objects.items 不是数组，已视为没有对象'); configuration.objects.items = [] }
+      else {
+        const kept = items.filter(isObject)
+        if (kept.length !== items.length) warnings.push(`objects.items 中 ${items.length - kept.length} 个无效条目已忽略`)
+        for (const item of kept) {
+          if (item.meshes !== undefined && !Array.isArray(item.meshes)) { warnings.push(`对象 ${item.name || ''} 的 meshes 不是数组，已忽略`); delete item.meshes }
+          else if (Array.isArray(item.meshes)) item.meshes = item.meshes.filter(isObject)
+        }
+        configuration.objects.items = kept
+      }
+    }
+  }
+  if (warnings.length) lastNormalizationWarnings = [...lastNormalizationWarnings, ...warnings]
+}
+
 // 作用：把任意版本的工程对象（含旧工程）规范化为当前 schema 的完整工程；不修改传入对象。
 // 输入：value 解析后的 project.json 对象；输出：补全默认值、统一预设别名、限幅后的新对象。
 // 步骤：1) 深拷贝输入并取默认工程；2) 预算传感器/光照/气象派生量；3) 规范化光谱；
@@ -1090,8 +1152,12 @@ export function normalizeProject(value = {}) {
   // 注意：server.mjs 也会在系统 Node 下调用本函数，而 package.json 未声明 engines；
   // structuredClone 需要 Node>=17。工程对象本身就是 JSON 可序列化数据，这里回退到 JSON 往返，
   // 避免旧版 Node 下加载工程直接抛 TypeError。
-  const input =
+  const cloned =
     typeof structuredClone === 'function' ? structuredClone(value) : JSON.parse(JSON.stringify(value))
+  lastNormalizationWarnings = []
+  const input = cloned && typeof cloned === 'object' && !Array.isArray(cloned) ? cloned : {}
+  if (input !== cloned) lastNormalizationWarnings = ['工程内容不是对象，已用默认工程']
+  sanitizeProjectCollections(input)
   const defaults = createDefaultProject(input)
   const { inputFile: _legacyInputFile, ...source } = input
   // 步骤 2：取出各节输入，并预先算出传感器位置、巡航参数、直射比例、气象起止节点等派生量。
@@ -1357,11 +1423,11 @@ export function normalizeProject(value = {}) {
           0
         )))),
         skyboxEnabled: Boolean(configuration.control?.skyboxEnabled),
-        facetBackend: ['cpu', 'auto'].includes(configuration.control?.facetBackend)
-          ? configuration.control.facetBackend : 'gpu',
+        facetBackend: ['cpu', 'auto', 'gpu'].includes(configuration.control?.facetBackend)
+          ? configuration.control.facetBackend : 'auto',
         computeBackend: normalizeComputeBackend(configuration.control?.computeBackend),
         cpuThreads: normalizeCpuThreads(configuration.control?.cpuThreads),
-        maxUnconvergedFraction: configuration.control?.maxUnconvergedFraction ?? DEFAULT_MAX_UNCONVERGED_FRACTION,
+        maxUnconvergedFraction: normalizeMaxUnconvergedFraction(configuration.control?.maxUnconvergedFraction),
         radiationSolver: configuration.control?.radiationSolver === 'traditional'
           ? 'traditional' : 'accelerated',
         spectralAccelerationWidth: Math.max(1, Math.min(1000, number(
@@ -1505,14 +1571,18 @@ export function stringifyProject(value) {
   return `${JSON.stringify(normalizeProject(value), null, 2)}\n`
 }
 
-// 作用：校验工程并返回 { valid, errors, project }，project 为规范化后的工程。
+// 作用：校验工程并返回 { valid, errors, warnings, project }，project 为规范化后的工程。
 // 步骤：1) 根节点/format/schemaVersion/mode 检查；2) 规范化后检查场景、传感器、地形环境；
 //   3) 光伏与薄膜材质的模式限制；4) 墙体、车辆、船舶、水体材质参数范围；5) 光谱的开孔率与纹理。
 // 说明：只收集错误文本，不抛异常；各数值范围来自引擎能稳定求解的区间（待核对）。
+// 2026-12-05 分级（健壮优先）：只有会影响本次计算的问题才是 errors（阻断）；没有被场景引用的材质参数、
+//   未启用功能的参数、缺省可推断的运行模式等降为 warnings（提示，不阻断打开与运行）。
+//   未收敛可疑阈值的各种写法在 normalizeProject 里规整（字符串、百分数、过小值），不再报错。
 export function validateProject(value) {
   const errors = []
+  const warnings = []
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return { valid: false, errors: ['project.json 根节点必须是对象'], project: normalizeProject() }
+    return { valid: false, errors: ['project.json 根节点必须是对象'], warnings, project: normalizeProject() }
   }
   if (value.format && !isProjectFormat(value.format)) errors.push(`format 必须是 ${PROJECT_FORMAT}`)
   // 步骤 1：schemaVersion 缺省视为 1；高于当前版本或非整数则报错。
@@ -1520,13 +1590,19 @@ export function validateProject(value) {
   if (!Number.isInteger(sourceVersion) || sourceVersion < 1 || sourceVersion > PROJECT_SCHEMA_VERSION) {
     errors.push(`schemaVersion 仅支持 1-${PROJECT_SCHEMA_VERSION}`)
   }
-  if (!PROJECT_MODES.includes(value.mode)) errors.push('运行模式无效')
+  if (!PROJECT_MODES.includes(value.mode)) warnings.push(`运行模式${value.mode === undefined ? '缺失' : `“${value.mode}”无效`}，按缺省模式打开`)
   if (!value.configuration || typeof value.configuration !== 'object' || Array.isArray(value.configuration)) {
     errors.push('configuration 必须是对象')
   }
   // 步骤 2：以下检查都针对规范化后的工程 c = project.configuration。
   const project = normalizeProject(value)
+  for (const text of projectNormalizationWarnings()) warnings.push(text)
   const c = project.configuration
+  // 被背景或对象（含网格）引用的材质名：只有它们的参数问题会影响计算。
+  const referencedMaterials = new Set([c.scene?.background?.materialName,
+    ...(c.objects?.items || []).flatMap((o) => [o.materialName, ...(o.meshes || []).map((mesh) => mesh.materialName)])].filter(Boolean))
+  const materialError = (m, text) => (referencedMaterials.has(m.name) ? errors : warnings)
+    .push(text + m.name + (referencedMaterials.has(m.name) ? '' : '（该材质未被场景使用，不影响本次计算）'))
   if (['eFacetEB', 'eVoxelEB'].includes(project.mode) && !isMaxUnconvergedFraction(c.control.maxUnconvergedFraction))
     errors.push('未收敛可疑阈值须在 1%–100% 之间')
   if (!(c.scene.x > 0) || !(c.scene.y > 0) || !(c.scene.height >= 0)) errors.push('场景尺寸无效')
@@ -1538,7 +1614,8 @@ export function validateProject(value) {
     errors.push('地形水热经验场仅支持 VoxelEB')
   if (!(environment.vaporScaleHeight > 0) || !(environment.soilScaleHeight > 0) ||
       environment.soilDry < 0 || environment.soilValley < environment.soilDry || environment.soilValley > 1)
-    errors.push('地形水热参数要求尺度高度大于 0，且 0 ≤ 干端含水量 ≤ 沟谷含水量 ≤ 1')
+    ((environment.airEnabled || environment.soilEnabled) ? errors : warnings)
+      .push('地形水热参数要求尺度高度大于 0，且 0 ≤ 干端含水量 ≤ 沟谷含水量 ≤ 1' + ((environment.airEnabled || environment.soilEnabled) ? '' : '（地形水热场未启用，不影响本次计算）'))
   if (!(Number(c.sensor.x) > 0) || !(Number(c.sensor.y) > 0)) errors.push('传感器分辨率无效')
   if (!sensorBandValues(c.sensor).length) errors.push('至少需要一个有效波段')
   if (!sensorViewAngles(c.sensor, c.light.azimuth).length) errors.push('至少需要一个有效观测角')
@@ -1547,7 +1624,7 @@ export function validateProject(value) {
   const pv = c.materials.filter(m => m.energyModel === 'photovoltaic')
   for (const m of pv) {
     const p = m.params || {}
-    if (![p.eta25,p.gamma,p.bifaciality,p.heatCapacityPerArea,p.convectiveScale].every(Number.isFinite) || !(p.eta25>=0 && p.eta25<=0.5 && p.gamma>=-0.02 && p.gamma<=0 && p.bifaciality>=0 && p.bifaciality<=1 && p.heatCapacityPerArea>=0 && p.convectiveScale>0)) errors.push('光伏参数无效：'+m.name)
+    if (![p.eta25,p.gamma,p.bifaciality,p.heatCapacityPerArea,p.convectiveScale].every(Number.isFinite) || !(p.eta25>=0 && p.eta25<=0.5 && p.gamma>=-0.02 && p.gamma<=0 && p.bifaciality>=0 && p.bifaciality<=1 && p.heatCapacityPerArea>=0 && p.convectiveScale>0)) materialError(m, '光伏参数无效：')
   }
   const names = new Set(pv.map(m=>m.name))
   if (names.has(c.scene.background.materialName)) errors.push('光伏板请作为场景对象添加，背景地面不支持光伏材质')
@@ -1557,7 +1634,7 @@ export function validateProject(value) {
   const membranes = c.materials.filter(m => m.energyModel === 'membrane')
   for (const m of membranes) {
     const p = m.params || {}
-    if (!(Number(p.heatCapacityPerArea) > 0) || !(Number(p.convectiveScale) > 0)) errors.push('薄膜参数无效（面热容与对流倍率必须大于 0）：' + m.name)
+    if (!(Number(p.heatCapacityPerArea) > 0) || !(Number(p.convectiveScale) > 0)) materialError(m, '薄膜参数无效（面热容与对流倍率必须大于 0）：')
   }
   const membraneNames = new Set(membranes.map(m => m.name))
   if (membraneNames.has(c.scene.background.materialName)) errors.push('篷布/薄膜请作为场景对象添加，背景地面不支持薄膜材质')
@@ -1570,19 +1647,19 @@ export function validateProject(value) {
     const p = m.params
     const thickness = Number(p.thickness ?? 0.2), indoor = Number(p.indoorTemperature ?? 22), h = Number(p.indoorHeatTransferCoefficient ?? 8)
     if (!(thickness > 0 && thickness <= 5) || !(indoor > -70 && indoor < 120) || !(h > 0) || !(Number(p.lambdas ?? 1.4) > 0) || !(Number(p.rhos ?? 2300) > 0) || !(Number(p.cs ?? 880) > 0))
-      errors.push('墙体模式参数无效（0 < 厚度 ≤ 5 m，室内换热系数、导热率、密度、比热容大于 0）：' + m.name)
+      materialError(m, '墙体模式参数无效（0 < 厚度 ≤ 5 m，室内换热系数、导热率、密度、比热容大于 0）：')
     if (p.layers !== undefined) {
       const layers = Array.isArray(p.layers) ? p.layers : []
       const total = layers.reduce((sum, layer) => sum + Number(layer?.thickness), 0)
       if (!layers.length || layers.length > 6 || !(total <= 5) || layers.some((layer) => !(Number(layer?.thickness) > 0) || !(Number(layer?.lambda) > 0) || !(Number(layer?.rho) > 0) || !(Number(layer?.cp) > 0)))
-        errors.push('墙体构造层无效（1–6 层，每层厚度、λ、ρ、cp 大于 0，总厚度 ≤ 5 m）：' + m.name)
+        materialError(m, '墙体构造层无效（1–6 层，每层厚度、λ、ρ、cp 大于 0，总厚度 ≤ 5 m）：')
     }
   }
   // 车辆材质检查：vehiclePart 取值，body 材质的座舱（cabin）、内饰（interior）、发动机（engine）参数范围。
   for (const m of c.materials.filter((item) => item.type === 'Vehicle' && !item.energyModel)) {
     const p = m.params || {}
     if (p.vehiclePart !== undefined && p.vehiclePart !== '' && !['body', 'glass', 'underbody', 'hood'].includes(p.vehiclePart))
-      errors.push('载具部件应为 body、glass、underbody 或 hood：' + m.name)
+      materialError(m, '载具部件应为 body、glass、underbody 或 hood：')
     const k = p.cabin
     if (k && p.vehiclePart === 'body') {
       // inRange：值缺省（undefined/null/空串）时用 fallback，再判断是否为有限数且在 [lo, hi] 内。
@@ -1597,7 +1674,7 @@ export function validateProject(value) {
         const shares = nodes.reduce((sum, node) => sum + (nodeShare(node) || 0), 0)
         if (!inRange(it.shellRadFraction, 0, 0.95, 0.45) || !inRange(it.seatEffusivity, 1, 1e4, 300) || Math.abs(shares - 1) > 1e-3 ||
             nodes.some((node) => !inRange(node.share, 0, 1, fallback.share) || !inRange(node.capacity, 10, 1e8, fallback.capacity) || !inRange(node.hcA, 0.01, 1e4, fallback.hcA) || !inRange(node.radArea, 0, 1e3, fallback.radArea)))
-          errors.push('车辆内饰节点参数无效（份额之和 = 1，热容 ≥ 10 J/K，hA > 0）：' + m.name)
+          materialError(m, '车辆内饰节点参数无效（份额之和 = 1，热容 ≥ 10 J/K，hA > 0）：')
       }
       // 发动机：散热器/机体/排气三份额之和必须为 1；热容、换热与舱通风系数需在范围内。
       if (k.engine?.enabled) {
@@ -1606,44 +1683,44 @@ export function validateProject(value) {
         if (!inRange(en.warmTemperature, -20, 200, 90) || !inRange(en.blockCapacity, 100, 1e9, 70000) || !inRange(en.bayCapacity, 10, 1e9, 15000) ||
             !inRange(en.blockToBay, 0.01, 1e5, 40) || !inRange(en.bayVent0, 0, 100, 0.04) || !inRange(en.bayVentK, 0, 100, 0.004) ||
             !inRange(en.firewallG, 0, 1000, 2) || Math.abs(split - 1) > 1e-3 || !(Number(en.bayVent0 ?? 0.04) + Number(en.bayVentK ?? 0.004) > 0))
-          errors.push('车辆发动机/发动机舱参数无效（散热器+机体+排气份额之和 = 1，热容与换热 > 0）：' + m.name)
+          materialError(m, '车辆发动机/发动机舱参数无效（散热器+机体+排气份额之和 = 1，热容与换热 > 0）：')
       }
       if (!inRange(k.occupants, 0, 8, 0) || !inRange(k.speed, 0, 100, 0) || !inRange(k.metabolicW, 0, 1000, 100) || !inRange(k.volume, 0.3, 100, 2.8) ||
           !inRange(k.interiorCapacity, 100, 1e8, 80000) || !inRange(k.interiorArea, 0.01, 1000, 8) || !inRange(k.interiorH, 0.01, 1000, 8) ||
           !inRange(k.absorbedFraction, 0, 1, 0.8) || !inRange(k.ventilationACH, 0, 100, 0.5) || !inRange(k.crackedACH, 0, 200, 10) ||
           !inRange(k.acPower, 0, 2e5, 3500) || !inRange(k.acSetpoint, -20, 50, 24) || !inRange(k.enginePower, 0, 1e6, 15000) || !inRange(k.engineShare, 0, 1, 0.3))
-        errors.push('车辆座舱参数超出范围（乘员 0–8、车速 0–100 m/s、吸收份额 0–1 等）：' + m.name)
+        materialError(m, '车辆座舱参数超出范围（乘员 0–8、车速 0–100 m/s、吸收份额 0–1 等）：')
       const given = (value) => value !== undefined && value !== null && value !== ''
-      if (given(k.heading) !== given(k.windDirection)) errors.push('车辆航向与风向需同时给出：' + m.name)
+      if (given(k.heading) !== given(k.windDirection)) materialError(m, '车辆航向与风向需同时给出：')
     }
   }
   // 船舶材质检查：航速、水线（高度或水面吃水）、水侧换热系数与水温、航向/风向（罗经方位）、内热源功率。
   for (const m of c.materials.filter((item) => item.type === 'Ship' && !item.energyModel)) {
     const p = m.params || {}
     const given = (value) => value !== undefined && value !== null && value !== ''
-    if (given(p.speed) && !(Number(p.speed) >= 0 && Number(p.speed) <= 100)) errors.push('船舶航速无效（0–100 m/s）：' + m.name)
+    if (given(p.speed) && !(Number(p.speed) >= 0 && Number(p.speed) <= 100)) materialError(m, '船舶航速无效（0–100 m/s）：')
     if (given(p.waterlineHeight) && (!Number.isFinite(Number(p.waterlineHeight)) || !(Number(p.waterHeatTransferCoefficient ?? 500) > 0) ||
       (given(p.waterTemperature) && !(Number(p.waterTemperature) > -20 && Number(p.waterTemperature) < 60))))
-      errors.push('船舶水线参数无效（水线高度为有限数，水侧换热系数大于 0，水温 -20–60 ℃）：' + m.name)
+      materialError(m, '船舶水线参数无效（水线高度为有限数，水侧换热系数大于 0，水温 -20–60 ℃）：')
     // Real draft: waterline = the scene water surface (+ offset); wetted fraction per facet.
     const fromWater = !given(p.waterlineHeight) && p.waterlineSource === 'water'
-    if (given(p.waterlineSource) && !['height', 'water'].includes(p.waterlineSource)) errors.push('船舶水线来源无效（height / water）：' + m.name)
+    if (given(p.waterlineSource) && !['height', 'water'].includes(p.waterlineSource)) materialError(m, '船舶水线来源无效（height / water）：')
     if (fromWater && (!Number.isFinite(Number(p.waterlineOffset ?? 0)) || !(Number(p.waterHeatTransferCoefficient ?? 500) > 0) ||
       (given(p.waterTemperature) && !(Number(p.waterTemperature) > -20 && Number(p.waterTemperature) < 60))))
-      errors.push('船舶吃水（水面）参数无效（水线偏移为有限数，水侧换热系数大于 0，水温 -20–60 ℃）：' + m.name)
-    if ((p.waterShielding || p.waterFeedback) && !given(p.waterlineHeight) && !fromWater) errors.push('船舶水体遮蔽/水温反馈需要水线（水线高度或水面吃水）：' + m.name)
-    if (p.waterFeedback && given(p.waterTemperature)) errors.push('船舶水温反馈使用场景水体温度，不能同时给定固定水温：' + m.name)
-    if (given(p.heading) !== given(p.windDirection)) errors.push('船舶航向与风向需同时给出：' + m.name)
+      materialError(m, '船舶吃水（水面）参数无效（水线偏移为有限数，水侧换热系数大于 0，水温 -20–60 ℃）：')
+    if ((p.waterShielding || p.waterFeedback) && !given(p.waterlineHeight) && !fromWater) materialError(m, '船舶水体遮蔽/水温反馈需要水线（水线高度或水面吃水）：')
+    if (p.waterFeedback && given(p.waterTemperature)) materialError(m, '船舶水温反馈使用场景水体温度，不能同时给定固定水温：')
+    if (given(p.heading) !== given(p.windDirection)) materialError(m, '船舶航向与风向需同时给出：')
     if (given(p.heading) && !(Number(p.heading) >= 0 && Number(p.heading) <= 360 && Number(p.windDirection) >= 0 && Number(p.windDirection) <= 360))
-      errors.push('船舶航向/风向无效（0–360°，航向与风来向均为罗经方位：北 0°，顺时针）：' + m.name)
-    if (given(p.internalHeatFlux) && !(Math.abs(Number(p.internalHeatFlux)) <= 1e5)) errors.push('船舶内热源面功率无效（|q| ≤ 1e5 W/m²）：' + m.name)
-    if (given(p.internalHeatPower) && !(Math.abs(Number(p.internalHeatPower)) <= 1e9)) errors.push('船舶内热源总功率无效（|P| ≤ 1e9 W）：' + m.name)
+      materialError(m, '船舶航向/风向无效（0–360°，航向与风来向均为罗经方位：北 0°，顺时针）：')
+    if (given(p.internalHeatFlux) && !(Math.abs(Number(p.internalHeatFlux)) <= 1e5)) materialError(m, '船舶内热源面功率无效（|q| ≤ 1e5 W/m²）：')
+    if (given(p.internalHeatPower) && !(Math.abs(Number(p.internalHeatPower)) <= 1e9)) materialError(m, '船舶内热源总功率无效（|P| ≤ 1e9 W）：')
   }
   // 水体材质检查：初始水温模式只能是 firstAir/dailyMeanAir/fixed，fixed 时水温需在 -50–100 ℃ 内。
   for (const m of c.materials.filter((item) => item.type === 'Water' && item.params?.initialTemperatureMode !== undefined)) {
     const p = m.params
     if (!['firstAir', 'dailyMeanAir', 'fixed'].includes(p.initialTemperatureMode) || (p.initialTemperatureMode === 'fixed' && !(Number(p.initialTemperature ?? 20) > -50 && Number(p.initialTemperature ?? 20) < 100)))
-      errors.push('初始水温设置无效（首节点气温 / 起始 24 h 平均气温 / -50–100 ℃ 指定值）：' + m.name)
+      materialError(m, '初始水温设置无效（首节点气温 / 起始 24 h 平均气温 / -50–100 ℃ 指定值）：')
   }
   // 步骤 5：光谱检查：开孔率与纹理仅支持 custom/TXT 光谱；分类纹理需 PNG、类别光谱存在且不能嵌套分类纹理。
   for (const s of c.spectra) {
@@ -1670,7 +1747,7 @@ export function validateProject(value) {
       if (modeled) errors.push('开孔率纹理仅支持自定义或导入 TXT 光谱：' + s.name)
     }
   }
-  return { valid: errors.length === 0, errors, project }
+  return { valid: errors.length === 0, errors, warnings, project }
 }
 
 // XML 文本转义（& < > " '）；null/undefined 视为空串。

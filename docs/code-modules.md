@@ -496,7 +496,7 @@ STREAM 路由表在 `server/stream/index.mjs` 的 `routes` 对象内，键为“
 - 三维显示抽样上限 `THREE_DIMENSIONAL_FACET_SAMPLE_LIMIT = 1000000`，磁盘上的结果保留全部面元（server/facet-result.mjs:18）。
 - 两处指标清单不完全相同：完整读取含 `photovoltaicPower`，JSON 抽样路径没有（server/facet-result.mjs:145,262-271），改指标时须同时检查四处清单。
 
-调用方：`server.mjs` 的 `readRadiosityResult`、`sampleRadiosityResult`、`isRadiosityResultFile`、`facetResultCount` 等；`tools/export-faceteb-frames.mjs` 与测试也直接导入（tools/test-facet-binary-reader-20261126.mjs:26）。
+调用方：`server.mjs` 的 `readRadiosityResult`、`sampleRadiosityResult`、`isRadiosityResultFile`、`facetResultCount` 等；`tools/export-faceteb-frames.mjs` 也直接导入。
 
 ### 2.6 server/stream/：STREAM 影像模拟服务
 
@@ -586,7 +586,7 @@ POST /api/stream/era5/register 或 forcing/register → registerPack (427) → e
 2. 新增后台任务：在 `HEAVY_TASKS` 加函数（server.mjs:5484），参数与返回值必须可结构化克隆，大结果用 `jsonPayload` 返回 `{ bytes }`，主线程用 `toJsonBytes` 包装；需要命中线程内缓存的任务给 `key`；运行结束后的大内存任务用 `runPostprocessTask`（一次性线程）而不是常驻池。
 3. 往 `server.mjs` 顶层加代码：它会在每个 worker 中重复执行，不得在顶层启动监听、定时器或有副作用的 I/O；全局状态变量（`child`、`projectFile` 等）在 worker 中是独立副本，不能用来跨线程通信（server.mjs:5602-5643）。
 4. 新增工程字段若引用外部文件：同时加入 `normalizeStoredProjectPaths` 与 `mapHistreamInputPaths`（server.mjs:890,912），再检查 `saveProjectAs` 的 `rebasePath` 与 `resultDeletionScope`，STREAM 场景字段则改 `mapStreamScenePaths`（server/stream/config.mjs:161）。字段本身的规范化与校验在 `src/renderer/src/project-schema.js`，由另一章说明。
-5. 修改结果文件命名：同步改 `outputTiffName`、`filenameToken`、`tiffObservation`、`convertEnviToTiff` 以及引擎命名（server.mjs:1469,3245,3344,3274），并核对测试 `tools/test-server-fixes-20261125.mjs`（package.json:16 的 `test` 脚本）。
+5. 修改结果文件命名：同步改 `outputTiffName`、`filenameToken`、`tiffObservation`、`convertEnviToTiff` 以及引擎命名（server.mjs:1469,3245,3344,3274）。
 6. 修改面元结果字段：JSON 解析、二进制解析、JSON 抽样、二进制抽样四处指标清单各自独立，需一起改（server/facet-result.mjs:145,262,528,623）；若新增二进制数组类型，需同时确认 `facetSidecarFiles` 能列出其旁路文件，否则删除与复制会漏文件。
 7. 新增返回给前端的大数值数组：确认键名是否属于 `BINARY_KEYS`（`vertexPositions`、`voxelPositions`、`values`），否则仍走 JSON；改二进制格式时需同时改 `web-api.js` 的解码并提升魔数版本（server/result-cache.mjs:132）。
 8. 修改引擎退出码语义：先改 `models/engine/main.cpp`，再同步 `HISTREAM_EXIT` 与 `histreamResultCodes`（server.mjs:119-121）；`completeHistreamRun` 的状态优先级在 server.mjs:5264-5266，改动要同时更新 `listResults` 与前端对 `runStatus` 的处理。
@@ -626,11 +626,11 @@ POST /api/stream/era5/register 或 forcing/register → registerPack (427) → e
 | Vite 根目录 | `src/renderer`，`index.html` 与 `src/` 均相对该目录解析 | vite.config.js:24 |
 | 开发服务器 | 127.0.0.1:5173，`/api` 代理到 `http://127.0.0.1:4173` | vite.config.js:25-32 |
 | 构建输出 | 项目根下的 `gui/`，`emptyOutDir: true`，每次构建清空该目录 | vite.config.js:35-37 |
-| 依赖版本 | `three` 固定 0.185.1，`vite` 固定 7.3.6，`electron` ^38.0.0，均在 devDependencies | package.json:24-27 |
+| 依赖版本 | `three` 固定 0.185.1，`vite` 固定 7.3.6，`electron` ^38.0.0，均在 devDependencies | package.json:22-27 |
 | 模块类型 | `"type": "module"`，桌面入口 `desktop/main.mjs` | package.json:7-8 |
 | 静态资源 | `src/renderer/public/references/*.png` 为“理论与参考”对话框的参考图（共 6 张） | src/renderer/index.html:292 |
 
-package.json 脚本中与前端相关的有：`dev`（`node dev.mjs`，同时拉起 `server.mjs --api-only` 与 Vite，两个子进程同生共死）、`build` 与 `build:gui`（均为 `vite build`）、`start`（`node server.mjs`，提供 `/api` 与 `gui/` 静态页，默认端口 4173）、`desktop`（`electron .`）、`test`（运行 4 个 `tools/test-*.mjs`，从文件名看不含界面测试，具体覆盖范围待核实）（package.json:10-19，dev.mjs:25-27，server.mjs:5602）。
+package.json 脚本中与前端相关的有：`dev`（`node dev.mjs`，同时拉起 `server.mjs --api-only` 与 Vite，两个子进程同生共死）、`build` 与 `build:gui`（均为 `vite build`）、`start`（`node server.mjs`，提供 `/api` 与 `gui/` 静态页，默认端口 4173）、`desktop`（`electron .`）（package.json:10-19，dev.mjs:25-27，server.mjs:5602）。2026-12-06 起没有 `test` 脚本（测试只保留 `tests/` 下的编号工程）。
 
 发布方式：`server.mjs` 在非 `--api-only` 模式下用 `GUI_OUTPUT_DIR`（资源根下的 `gui`）托管静态文件，找不到文件时回退 `index.html`（server.mjs:72，server.mjs:5583-5589）；Electron 打包把 `gui/` 作为 `extraResources` 原样复制（electron-builder.yml:25-27）。
 
@@ -876,7 +876,7 @@ showResults(view, analysisType)（8588）→ refreshResults（8550）→ POST /a
 
 #### 3.6.4 projectToXml 的现状
 
-`projectToXml` 拼接 `<Control>`、`<Geometry>`、`<Atmosphere>`、`<Scene>`、`<Attribute>`、`<Meteorology>` 六段（project-schema.js:1849-1955）。仓库内除 `tools/test-vehicle-parts.mjs` 外没有调用者（grep 仅命中该测试与本文件），而服务端运行前经 `prepareRuntimeSceneProject` 准备项目（server.mjs:48，5505），文件头注释所写“→ projectToXml → 引擎”（project-schema.js:15）与当前主运行链路是否一致，待核实，见服务端章。
+`projectToXml` 拼接 `<Control>`、`<Geometry>`、`<Atmosphere>`、`<Scene>`、`<Attribute>`、`<Meteorology>` 六段（project-schema.js:1849-1955）。仓库内没有调用者（原唯一调用者 `tools/test-vehicle-parts.mjs` 已于 2026-12-06 删除），而服务端运行前经 `prepareRuntimeSceneProject` 准备项目（server.mjs:48，5505），文件头注释所写“→ projectToXml → 引擎”（project-schema.js:15）与当前主运行链路是否一致，待核实，见服务端章。
 
 ### 3.7 project-unified.js
 
@@ -1119,7 +1119,7 @@ SSE /api/stream/events → handleEvent（2328）
 
 ### 3.14 待核实事项
 
-- `projectToXml` 与服务端运行链路的关系：仓库内只有 `tools/test-vehicle-parts.mjs` 调用它，主运行链路是否改用 `project.json` 直接交给引擎，待核实（见服务端章）。
+- `projectToXml` 与服务端运行链路的关系：仓库内已没有调用者（原唯一调用者 `tools/test-vehicle-parts.mjs` 已删除），主运行链路是否改用 `project.json` 直接交给引擎，待核实（见服务端章）。
 - 各 `/api/*` 路由的请求体与响应字段细节（如 `results/list` 的 `kind` 取值全集、`project/open` 返回的 `usdImport` 结构）以服务端章为准，本章仅依据前端调用侧归纳。
 - `main.js` 4101-5006 与 5333-5802 区段（材质、预设对话框）只读了函数清单与关键入口，字段级细节待核实。
 
@@ -1517,7 +1517,6 @@ orthcorrect(...)           求正射输出的像素到场景坐标双线性系�
 | OpenUSD | `CMakeLists.txt:410-428` | 找到 `pxr` 才生成 `stream-engine usd`；选项 `ENGINE_REQUIRE_USD` 使缺失时配置失败 |
 | 扩展 | `CMakeLists.txt:451-476` | 见 4.2.3 |
 | 运行时部署 | `CMakeLists.txt:499-529` | 目标 `histream_runtime_resources`：删除废弃的 `fluid_*` 旧着色器，复制 `shader/` 源、`defined/`、各 `.spv` 目录、vcpkg 运行库（`../cmake/copy-runtime-dependencies.cmake` 排除 pdb、lib 等）与 `thirdparty/lavapipe/` 到可执行文件旁 |
-| 测试 | `CMakeLists.txt:534-551` | 4 个 `EXCLUDE_FROM_ALL` 可执行文件，源码在仓库根 `tools/test-*.cpp`：`histream_lumped_thermal_tests`、`histream_lidf_gamma_tests`、`histream_diffuse_directions_tests`、`histream_voxel_limits_tests`（后者需 Vulkan 读取设备限制） |
 
 构建的几点事实：
 
@@ -2526,11 +2525,11 @@ sampleFacetResult -> sampleBinaryFacetResult (FR:593) | sampleJsonFacetResult (F
 - 二进制校验：`formatVersion > 1` 报错；描述符 `dtype` 只支持 `float32`；本机必须小端；`shape` 乘积须等于 `length`；`offset + 4×length` 不得越过旁路文件；旁路文件名必须是纯文件名（拒绝路径分隔符、冒号、`.`、`..`）（FR:354-373，FR:450-462）。
 - 内存与体量：单文件或单数组超过 `MAX_RESULT_BYTES`（缺省 8 GiB，`STREAM_STUDIO_MAX_RESULT_BYTES`）拒绝读取（FR:16，FR:26-30，FR:490）；三维抽样最多 1 000 000 面元，抽样序号 `floor(i·N/n)`（FR:18，FR:197-209，FR:593-601）。
 - 二进制元数据按 `(size, mtimeMs)` 缓存最近 8 个（FR:353-366）。
-- 被调用：server.mjs 以别名导入（server.mjs:41-45）；`tools/export-faceteb-frames.mjs`、`tools/case005/export_case005.mjs` 调用 `copyFacetSidecars`；测试为 `tools/test-facet-binary-reader-20261126.mjs`。
+- 被调用：server.mjs 以别名导入（server.mjs:41-45）；`tools/export-faceteb-frames.mjs`、`tools/case005/export_case005.mjs` 调用 `copyFacetSidecars`。
 
 #### 6.10.3 Python 读取器
 
-`load` 返回 dict：描述符字段转 numpy（`mmap=True` 时为 `np.memmap`），JSON 模式下长度大于 1024 的数字列表转 `float32` 数组，并把 `vertexPositions` 重塑为 `(n,3,3)`、`bandRadiosity` 为 `(bands,s)`、`bandStates` 为 `(bands,s,2)`，使两种格式结果可直接比较（facet_result.py:36-66）。描述符 dtype 支持 `float32/int32/float64`（facet_result.py:29），比 Node 读取器宽。常量 `_PER_SIDE` 仅在文件内定义，`load` 未引用（facet_result.py:19，待核实是否有外部使用）。`read_document` 对 JSON 格式等同 `json.load`，对二进制格式把描述符替换为 numpy 数组，`only` 可限定只读部分字段（facet_document.py:22-32），被 `tools/plot-faceteb-day.py`、`tools/compare-facet-outer-stomata.py`、`tools/regression/compare.py`、`tools/case005/*` 使用。
+`load` 返回 dict：描述符字段转 numpy（`mmap=True` 时为 `np.memmap`），JSON 模式下长度大于 1024 的数字列表转 `float32` 数组，并把 `vertexPositions` 重塑为 `(n,3,3)`、`bandRadiosity` 为 `(bands,s)`、`bandStates` 为 `(bands,s,2)`，使两种格式结果可直接比较（facet_result.py:36-66）。描述符 dtype 支持 `float32/int32/float64`（facet_result.py:29），比 Node 读取器宽。常量 `_PER_SIDE` 仅在文件内定义，`load` 未引用（facet_result.py:19，待核实是否有外部使用）。`read_document` 对 JSON 格式等同 `json.load`，对二进制格式把描述符替换为 numpy 数组，`only` 可限定只读部分字段（facet_document.py:22-32），被 `tools/plot-faceteb-day.py`、`tools/compare-facet-outer-stomata.py`、`tools/case005/*` 使用。
 
 #### 6.10.4 字段对应关系（写入端 ↔ 两个读取端）
 
@@ -2583,16 +2582,10 @@ sampleFacetResult -> sampleBinaryFacetResult (FR:593) | sampleJsonFacetResult (F
 
 | 文件 | 类型 | 覆盖内容 |
 |---|---|---|
-| tools/test-facet-lumped-thermal.cpp | C++，CMake 目标 `histream_lumped_thermal_tests`（EXCLUDE_FROM_ALL，仅依赖头文件） | `solveLumpedCore/averageLumpedPower` 的解析解、能量闭合、输入校验（models/engine/CMakeLists.txt:534-536） |
-| tools/test-facet-energy-convergence.cpp | C++，独立可执行 | `facetEnergyViolation/facetEnergyConverged` 的阈值边界与溢出 |
-| tools/test-facet-nested-budget.cpp | C++ | `coupledLeaf/temperatureRoot` 迭代预算与早停 |
-| tools/test-facet-sparse-aerodynamics.cpp | C++ | `aerodynamics()` 稀疏冠层阻抗回归 |
-| tools/test-facet-collatz.py | Python | 按函数签名从 `facetrtcore.cpp` 截取 `saturationVaporPressure/quadraticRoot/leafStomatalResistance` 拼成测试程序，需 `cl` |
 | tools/check-facet-par-output.py | Python | PAR 过程产品格式与物理边界 |
-| tools/test-facet-binary-reader-20261126.mjs | Node | 两种格式的读取器一致性 |
 | tools/export-faceteb-frames.mjs、tools/plot-faceteb-day.py、tools/compare-facet-outer-stomata.py | 辅助 | 导出节点温度 TIFF、整日温度图、外层气孔比较 |
 
-注意 `test-facet-collatz.py` 依赖函数文本边界（按花括号配平截取），改动这些函数的签名或把它们移出 `facetrtcore.cpp` 会使测试失效。
+原来的 `tools/test-facet-*.cpp`、`test-facet-collatz.py`、`test-facet-binary-reader-20261126.mjs` 已于 2026-12-06 删除（测试只保留 `tests/` 下的编号工程，见 8.6.1）。
 
 ### 6.13 待核实清单（本章）
 
@@ -2698,12 +2691,12 @@ physics 不包含 forcing、scene、app 的任何头文件（grep "#include \"..
 | `brightness.h` | 59 | Planck 与逆 Planck | `kPlanckC1/C2`、`planck`、`inversePlanck`、`planckT`、`inversePlanckT` |
 | `observation_errors.h` | 58 | 观测协方差求精度矩阵 | `observationPrecision`（Cholesky，:25），仅被 `assimilation.cpp` 使用 |
 | `spa.h/.cpp` | 148 / 1097 | NREL SPA 太阳位置 | `spa_data`、`SPACalc::spa_calculate`（spa.h:27-146） |
-| `effective_lai.h/.cpp` | 37 / 205 | 垄行与树冠有效 LAI | 已编译、无调用者（effective_lai.cpp:4-5、27） |
-| `stream_core.hpp` | 199 | StreamEarth 观测核心的孤立副本 | 命名空间 `stream_core`，无任何包含者（stream_core.hpp:17-18） |
+| `effective_lai.h/.cpp` | — | 垄行与树冠有效 LAI | 2026-12-06 删除（审计 A6：已编译、无调用者，被 `structured_canopy` 取代） |
+| `stream_core.hpp` | — | StreamEarth 观测核心的孤立副本 | 2026-12-06 删除（审计 A6：无任何包含者） |
 
 #### 7.3.2 公共类型、常数与自动微分
 
-`types.h` 中 `Canopy` 保存 LAI、冠层高度、叶片投影 G、热点、叶宽与 IGBP 码；`treeStand`、`canopyHeight`、`crownShape` 与 `CropRows` 目前不参与计算（types.h:19-47）。`LeafOptics` 含 PROSPECT 的 cab/cw/cdm/cs/n 与热红外反射 `reflTir`、透射 `transTir`，发射率为 `1 − reflTir − transTir`（types.h:49-54）。PROSPECT 参数的物理单位待核实。
+`types.h` 中 `Canopy` 保存 LAI、冠层高度、叶片投影 G、热点、叶宽与 IGBP 码（2026-12-06 删去只供已删除的 `effective_lai.cpp` 使用的 `treeStand`、`canopyHeight`、`crownShape` 字段与 `CropRows`；地类表的这三个键仍由 `classes.cpp` 解析成树冠结构）。`LeafOptics` 含 PROSPECT 的 cab/cw/cdm/cs/n 与热红外反射 `reflTir`、透射 `transTir`，发射率为 `1 − reflTir − transTir`（types.h:49-54）。PROSPECT 参数的物理单位待核实。
 
 `constants.h` 的两个“故意保留”的点：`kRad = 0.01745329` 比 π/180 略短，为与原内核逐位一致而保留，不要改精确（constants.h:19-22）；`kStefanBoltzmann` 全引擎统一一个值，EB、辐射度、热红外成像与强迫长波共用（:30）。`validLai` 规定有效 LAI 为有限且在 [0, 20]，nodata、负值与超限值都按无效输入处理（:40-41）。
 
@@ -2773,7 +2766,7 @@ solveEnergyNode
 
 #### 7.3.6 未接入与孤立文件
 
-`effective_lai.*` 已编译但无调用者，所有冠层按均质处理；地类表中写了树冠或垄行键时，运行日志警告并写入 `scene_summary.json` 的 `canopyStructure`（effective_lai.cpp:27；scene/classes.cpp:134-145；image.cpp:473-485、1618-1634）。`stream_core.hpp` 是 StreamEarth 观测核心的复制品，算法与 TiRT 标准闭合不同（两层指数、阶梯式 alpha 表、无反射天空），不得当作 Studio 的观测算子（stream_core.hpp:2-12、17-24）。`observation_errors.h` 是被使用的：仅 `assimilation.cpp:403` 调用。
+`effective_lai.*` 与 `stream_core.hpp` 已于 2026-12-06 删除（审计 A6，此前已编译 / 存放但无调用者、无包含者）。2026-12-06 起垄行与离散树冠由新文件 `structured_canopy.h/.cpp` 实现（TiRT standard 闭合，只有 double 版本），用于平地像元的光学与热红外成像；地类表或配置里的结构键读入 `ClassParameters::structure` / `ImageConfig::canopyStructures`，实际使用与降级情况写入 `scene_summary.json` 的 `canopyStructure`（本句之前的行号为改动前的位置：effective_lai.cpp:27；scene/classes.cpp:134-145；image.cpp:473-485、1618-1634）。`stream_core.hpp`（已删除）是 StreamEarth 观测核心的复制品，算法与 TiRT 标准闭合不同（两层指数、阶梯式 alpha 表、无反射天空），不得当作 Studio 的观测算子。`observation_errors.h` 是被使用的：仅 `assimilation.cpp:403` 调用。
 
 #### 7.3.7 物理模块与理论手册章节对应
 
@@ -2845,7 +2838,7 @@ lapseRate()                     气温递减率（缺省 0.0065 K m-1，元数�
 
 #### 7.5.4 PixelForcing 与接收面短波
 
-`PixelForcing::at(unixSeconds)` 组装 EB 所需的 `Forcing`（pixel_forcing.cpp:276-288）：气温按递减率与高程差订正（`temperature`，:115-118）；水汽压由露点（不订正）经 Tetens 换算并封顶到订正后气温的饱和值；气压按 `exp(−g·Δh/(Rd·Ta))` 折到像元高程；风速为 10 m 分量合成；长波与短波的小时通量放在小时中心（k−0.5）后线性插值，短波按晴空指数 F/cos z 插值以保持日变化（pixel_forcing.h:13-15；pixel_forcing.cpp:124-165）。`surfaceShortwave` 有两个入口：只给天顶角的 NOAA 版本，以及给定 SPA 天顶/方位角的版本（FIX C10，pixel_forcing.h:63-69）；EB 步进使用后者，使“太阳是否在地平线上”与冠层直射几何一致（image.cpp:880-883）。水平像元的旧算法保持逐位不变（`tilted = false`）；坡面、山包与山脊在内部把直射按入射余弦、漫射按天空视角因子投影，并把总量限制在 1400 W m⁻² 以内（pixel_forcing.cpp:261-269）。
+`PixelForcing::at(unixSeconds)` 组装 EB 所需的 `Forcing`（pixel_forcing.cpp:276-288）：气温按递减率与高程差订正（`temperature`，:115-118）；水汽压由露点（不订正）经 Tetens 换算并封顶到订正后气温的饱和值；气压按 `exp(−g·Δh/(Rd·Ta))` 折到像元高程；风速为 10 m 分量合成；长波与短波的小时通量放在小时中心（k−0.5）后线性插值，短波按晴空指数 F/cos z 插值以保持日变化（pixel_forcing.h:13-15；pixel_forcing.cpp:124-165）。`surfaceShortwave` 有两个入口：只给天顶角的 NOAA 版本，以及给定 SPA 天顶/方位角的版本（FIX C10，pixel_forcing.h:63-69）；EB 步进使用后者，使“太阳是否在地平线上”与冠层直射几何一致（image.cpp:880-883）。水平像元的旧算法保持逐位不变（`tilted = false`）；坡面（单一坡 / DEM 面元）在内部把直射按入射余弦、漫射按天空视角因子投影，并把总量限制在 1400 W m⁻² 以内（2026-12-06 起山包、山脊分支已去掉；统计锥复合地形不经这里，由 `pixeleb/cone_energy.*` 按 13 个面元群分配）。
 
 ### 7.6 app/：主流程与应用层
 
@@ -2877,7 +2870,7 @@ lapseRate()                     气温递减率（缺省 0.0065 K m-1，元数�
 
 #### 7.6.3 config：ImageConfig 与解析
 
-`ImageConfig`（config.h:110-196）按“场景栅格、土壤亮度、区域、波段、温度来源、EB 强迫与地形、TIRTEB 对齐的能量平衡选项、发射率与土壤热参数、迭代与起转”分组；关键枚举为 `TemperatureMode { Rt, Eb }`、`TerrainRadiation { None, Single, Facet, Hill, Ridge }`、`ObservationKind`、`InversionTarget`、`AssimilationObservation`。
+`ImageConfig`（config.h:110-196）按“场景栅格、土壤亮度、区域、波段、温度来源、EB 强迫与地形、TIRTEB 对齐的能量平衡选项、发射率与土壤热参数、迭代与起转”分组；关键枚举为 `TemperatureMode { Rt, Eb }`、`TerrainRadiation { None, Single, Facet, Cones }`（2026-12-06 起；原 `Hill`、`Ridge` 已去掉，旧配置换算成 `Cones`）、`ObservationKind`、`InversionTarget`、`AssimilationObservation`。
 
 `readImageConfig(path)`（config.cpp:89-558）的解析顺序即其代码顺序：基本路径与过境时刻（`kind = stream-image-config`、`schemaVersion = 2`）→ `surface`（类型、LAI、土壤水分、DEM、`terrain`、`soilBrightness`、经纬度）→ `view` → `region` → `optical/thermal` 波段 → `inversion` → `assimilation` → `temperature`（`eb` 或 `rt`）→ 发射率共用块 → `skyLongwave` → 常数几何范围检查 → `threads`。设计约束有三条：数值字段必须是 JSON 数字，使用 `numberOr/integerOr` 严格读取，字符串、布尔或对象报错（config.cpp:30-51）；GDAL 的 `GetDouble` 会把非数值静默当作 0，所以新增数值字段不要直接用它；`temperature.energy` 下的发射率与 Hapke 项在 EB 与 RT 两种模式下都读取（config.cpp:495-525），而 `diffuseFraction` 在 RT 模式不接受 −1（:497-505）。同化与反演互斥（config.cpp:344），至少要启用光学、热红外、反演或同化之一（:348）。`threads` 缺省 0 表示不调用 `omp_set_num_threads`（image.cpp:194-196）。
 
@@ -2931,7 +2924,7 @@ bool thermalPixel<T>(scene, 四组分温度, lai, 含水量, 波长[], 亮温[],
 bool thermalSceneWeights(scene, lai, 含水量, w, fixed, reflectivity)          // 线性形式，供反演
 ```
 
-关键算法（thermal_view.cpp）：权重 w_k = 四组分比例 × 发射率 + hom3 多次散射项，各项下限 0，太阳在（局地）地平线以下时把光照权重并入对应阴影组分，Σw 不变（:60-86）；亮温的辐亮度为 `Σ w_k B(T_k) + (1 − Σw)·B(T_sky)`，亮温由逆 Planck 求得，“表面温度”为发射辐亮度除以有效发射率再逆 Planck，不含反射天空（:282-298）；发射率归一化缺省使用固定的地类干端土壤发射率（`reference = true`，对应 `surfaceTemperatureNormalisation = retrieval`，:253-258）。山包与山脊由 `forEachThermalView` 枚举子视角：hill 为 12 个锥面方位各 1/12，ridge 为两个侧坡加两个端面，并叠加平地背景，投影权重含局地观测余弦（:187-224）；`thermalPixel` 与 `thermalSceneWeights` 共用该枚举，保证反演与成像一致（:317、354）。叶片发射率取地类的 `1 − reflTir − transTir`，而不是 EB 的宽带 `leafEmissivity`（:147）。
+关键算法（thermal_view.cpp）：权重 w_k = 四组分比例 × 发射率 + hom3 多次散射项，各项下限 0，太阳在（局地）地平线以下时把光照权重并入对应阴影组分，Σw 不变（:60-86）；亮温的辐亮度为 `Σ w_k B(T_k) + (1 − Σw)·B(T_sky)`，亮温由逆 Planck 求得，“表面温度”为发射辐亮度除以有效发射率再逆 Planck，不含反射天空（:282-298）；发射率归一化缺省使用固定的地类干端土壤发射率（`reference = true`，对应 `surfaceTemperatureNormalisation = retrieval`，:253-258）。每个像元一个视角（`localViewOf`：平地用水平几何，单一坡 / DEM 面元用坡面局地几何）；`thermalPixel` 与 `thermalSceneWeights` 共用它，保证反演与成像一致。2026-12-06 起原来由 `forEachThermalView` 枚举的山包（12 个锥面方位）、山脊（两个侧坡加两个端面）子视角已去掉，复合地形只有统计锥群（`ThermalScene::cones`，权重由 `physics/terrain_cones.*` 给出，同化与反演按平地）。叶片发射率取地类的 `1 − reflTir − transTir`，而不是 EB 的宽带 `leafEmissivity`（:147）。
 
 `ThermalScene::skyTemperature` 为 NaN 表示不计反射天空；它由 `skyTemperatureFromLongwave(L↓) = (L↓/σ)^¼` 得到，RT 缺省的 L↓ 由 `swinbankLongwave`（5.31e-13·T⁶）估计（thermal_view.cpp:334-338、380-383）。
 
@@ -2970,7 +2963,7 @@ OpenMP 并行区内抛出的异常会触发 `std::terminate`。本引擎的统�
 
 ### 7.7 tests/：雅可比回归测试
 
-`tests/jacobian_check.cpp`（354 行）构成独立目标 `stream_jacobian_check`（`EXCLUDE_FROM_ALL`），只链接 `canopy`、`energy`、`heat_conduction`、`radiosity`、`shortwave` 五个物理源文件，不需要 GDAL（CMakeLists.txt:48-62）。它用四个合成场景（作物 LAI 3 与 1、森林 LAI 4、C4 草地）各跑 1 个节点与 7 个节点的 march，对比 `Ad` 残差对 LAI 的偏导与“阻抗重算”的中心有限差分（容差 1e-3 + 2e-4·|FD|），并检查隐式 dT/dLAI 与差分隐式值一致（容差 1e-4 + 2e-3·|值|）；冻结阻抗的差分与全非线性差分只打印不判定，因 1/L 与阵风冻结的剩余差异是已知的（jacobian_check.cpp:262-319、336-351）。退出码等于失败检查数；运行方式 `stream_jacobian_check <stream-defined 目录>`；由 `tools/test-stream-jacobian.py` 构建并运行（jacobian_check.cpp:28-29；tools 脚本头部）。物理核改动后应运行该测试，特别是动了 `aerodynamicResistances`、`balances`、`shortwave`、`radiosity` 之一时。
+`tests/jacobian_check.cpp`（354 行）构成独立目标 `stream_jacobian_check`（`EXCLUDE_FROM_ALL`），只链接 `canopy`、`energy`、`heat_conduction`、`radiosity`、`shortwave` 五个物理源文件，不需要 GDAL（CMakeLists.txt:48-62）。它用四个合成场景（作物 LAI 3 与 1、森林 LAI 4、C4 草地）各跑 1 个节点与 7 个节点的 march，对比 `Ad` 残差对 LAI 的偏导与“阻抗重算”的中心有限差分（容差 1e-3 + 2e-4·|FD|），并检查隐式 dT/dLAI 与差分隐式值一致（容差 1e-4 + 2e-3·|值|）；冻结阻抗的差分与全非线性差分只打印不判定，因 1/L 与阵风冻结的剩余差异是已知的（jacobian_check.cpp:262-319、336-351）。退出码等于失败检查数；运行方式 `stream_jacobian_check <stream-defined 目录>`；不在默认构建中，需显式构建该目标后手动运行（原构建并运行它的 `tools/test-stream-jacobian.py` 已于 2026-12-06 删除）。物理核改动后应运行该测试，特别是动了 `aerodynamicResistances`、`balances`、`shortwave`、`radiosity` 之一时。
 
 ### 7.8 数据结构与文件格式
 
@@ -2997,25 +2990,24 @@ OpenMP 并行区内抛出的异常会触发 `std::terminate`。本引擎的统�
 5. 新增气象数据源或变量：实现 `ForcingSource` 全部纯虚函数，在 `makeSource` 注册（image.cpp:299-317），把新标准量加入 `requiredVariables/optionalVariables`（era5.cpp:367-381）与 `image.cpp` 的变量清单（:345-362）；若只是新的网格产品，优先写元数据预设，不改 C++（`forcing_metadata.cpp` 预设表，:130-132）。
 6. 改 ERA5 读取：必须保持 `era5Layout()` 路径逐位不变（era5.cpp:600-601），修改后用 ERA5 与 ERA5-Land 小包各做一次前后对比；`hourlyFlux` 的三种分支（元数据、ERA5 累积、ERA5-Land 差分）要分别验证（era5.cpp:1065-1101）。
 7. 新增输出波段或产品：在 `image.cpp` 步骤 12 增加 `writeTiff` 与 `products.Add`，更新 `scene_summary.json` 的统计；扩展 `eb_fluxes` 时只能向后追加波段，不要插入中间（image.cpp:1517-1528）。含冰雪才追加第 19 波段的做法是“有条件追加”的先例。
-8. 新增热红外观测几何（新的地形模式）：改 `config.cpp` 地形解析（:113-155）、`image.cpp` 的地形输入（:591-702）、`thermal_view` 的 `thermalSceneAt` 与 `forEachThermalView`（thermal_view.cpp:100-224），并让 `PixelForcing` 能产生对应的接收面短波（pixel_forcing.cpp:192-269）。`thermalPixel` 与 `thermalSceneWeights` 共用 `forEachThermalView`，只改其一会使反演与成像不一致。
+8. 新增热红外观测几何（新的地形模式）：改 `config.cpp` 地形解析（:113-155）、`image.cpp` 的地形输入（:591-702）、`thermal_view` 的 `thermalSceneAt` 与 `localViewOf`（2026-12-06 起每个像元一个视角；原 `forEachThermalView` 的子面元枚举随山包、山脊一起去掉），并让 `PixelForcing` 能产生对应的接收面短波。`thermalPixel` 与 `thermalSceneWeights` 共用 `localViewOf`，只改其一会使反演与成像不一致。注意按“每项能力只放一个参考实现”的原则，复合地形只有统计锥群 `cones`，不再并列新增同类模式。
 9. 改反演或同化的观测误差、质量位：QA 位常量在 `inversion.h:41-60`，同化的缺省误差与先验在 `assimilation.cpp:55-66`；同化与反演共用同一套位定义，新增位要同时更新 README.md:182-196 的表、`config.h` 的 `rejectQaBits` 注释与 `config.cpp` 的位掩码范围检查（config.cpp:283-286）。
 10. 新增同化控制量：枚举 `ControlKind` 与 `kMaxControls`（assimilation.cpp:66-71）、`evaluate` 中的播种与算子分支、`EbOutcome` 的梯度列数；总数不得超过 `kAdSize = 8`，超过要改 `dual.h` 并重新评估全部 `Ad` 运算的开销。EB 控制量还要在 `ebSolver` 的播种与 `b` 矩阵列数（image.cpp:960-1008）中同步。
 11. 新增并行循环：套用 `ParallelError` 模式（7.6.8），统计量用 `reduction` 或按行部分和；进度行只允许主线程输出（`isMainThread`，image.cpp:98-105）。输出行格式 `STREAM\tprogress\t<百分比>\t<阶段>` 与日志前缀 `[STREAM]` 被服务端解析，不得改格式。
 12. 改常数：`kStefanBoltzmann` 全引擎共用，改它会同时移动 EB、辐射度与成像；`kPlanckC1/C2` 与 `kRad` 是为与旧结果或 TiRT 逐位一致而保留的，改前先读各处注释（constants.h:19-22；brightness.h:25-29）；`kMaxLai = 20` 同时影响配置校验、成像、反演与同化（`validLai` 的所有调用点）。
-13. 接入 `effective_lai`（垄行或树冠）：需要在 `canopy.cpp` 的 `canopyFractionsT` 之前把 LAI 换成方向有效 LAI，并保持 `Ad` 可微；`effective_lai.cpp` 当前使用 `float` 与旧的 π 近似（effective_lai.cpp:26-28），接入前要统一为 `kPi` 并重新验证。接入后删除 `classes.cpp` 与 `image.cpp` 中的“忽略结构”警告。
+13. （已过时，2026-12-06）原“接入 `effective_lai`”一条：垄行、树冠已由 `structured_canopy` 实现，`effective_lai.*` 已删除。
 14. 新增源文件：加入 `CMakeLists.txt` 的 `add_executable(stream …)`；若属于梯度测试链路，也要加入 `stream_jacobian_check` 的列表（CMakeLists.txt:11-34、48-54）。源文件按 UTF-8 保存，MSVC 已加 `/utf-8`，源码内中文日志与错误信息依赖于此。
-15. 易错点汇总：RT 模式组分温度不在 100–400 K 会被静默置 NaN（image.cpp:1174-1178），常见原因是误给了摄氏度；用户土壤水分被截断到 0.05–0.55，而 ERA5 路径截断到 0–1，且“大于 1 视为百分数”（image.cpp:453-460）；`ClassTable::referenceHeight` 未被使用（见 7.4）；`stream_core.hpp` 与 `effective_lai.cpp` 都不在计算路径上，修改它们不会改变任何输出；`config.cpp` 的 `region` 终点不包含（image.cpp:263-269）；面元地形需要 8 邻域，栅格最外一圈坡度恒为 0（image.cpp:693-700）。
+15. 易错点汇总：RT 模式组分温度不在 100–400 K 会被静默置 NaN（image.cpp:1174-1178），常见原因是误给了摄氏度；用户土壤水分被截断到 0.05–0.55，而 ERA5 路径截断到 0–1，且“大于 1 视为百分数”（image.cpp:453-460）；`ClassTable::referenceHeight` 未被使用（见 7.4）；`config.cpp` 的 `region` 终点不包含（image.cpp:263-269）；面元地形需要 8 邻域，栅格最外一圈坡度恒为 0（image.cpp:693-700）。
 
 ## 8. 工具、测试、构建与发布脚本
 
-本章覆盖仓库中“不属于运行时主链路、但开发与发布离不开”的部分：`tools/`（含 `regression/`、`case005/`、`stream-inverse/`）、`statistic/`、`package.json` 脚本、`.packaging/` 与 `electron-builder.yml`、`assets/` 目录组织、`docs/` 文档索引。运行流程本身（工程生命周期、结果缓存、质量保障）见《运行原理说明》第 2 章与第 6 章，本章只讲脚本的职责、接口与相互依赖。以下行号均指仓库根 `C:\work\streamstudio` 下的相对路径；本章调查期间未实际运行任何测试或构建，测试“覆盖什么”均来自文件头注释与用例代码。
+本章覆盖仓库中“不属于运行时主链路、但开发与发布离不开”的部分：`tools/`（含 `case005/`、`stream-inverse/`）、`statistic/`、`package.json` 脚本、`.packaging/` 与 `electron-builder.yml`、`assets/` 目录组织、`docs/` 文档索引。运行流程本身（工程生命周期、结果缓存、质量保障）见《运行原理说明》第 2 章与第 6 章，本章只讲脚本的职责、接口与相互依赖。以下行号均指仓库根 `C:\work\streamstudio` 下的相对路径；本章调查期间未实际运行任何测试或构建，测试“覆盖什么”均来自文件头注释与用例代码。
 
 ### 8.1 总览：目录分工与依赖方向
 
 | 目录或文件 | 用途 | 是否随安装包 | 是否入库 |
 | --- | --- | --- | --- |
-| tools 顶层（约 65 个文件） | 构建、运行时辅助、资产/示例生成、检查、测试、文档生成 | 仅 6 个运行时辅助脚本（见下） | 入库 |
-| tools/regression | 三维模式 引擎冻结输入回归 | 否 | 入库 |
+| tools 顶层（约 65 个文件） | 构建、运行时辅助、资产/示例生成、检查、文档生成（2026-12-06 起不含测试脚本） | 仅 6 个运行时辅助脚本（见下） | 入库 |
 | tools/case005 | 案例 005（光伏草场）的运行、发布、校验脚本 | 否 | 入库 |
 | python/stream-inv/examples/autograd-demo | STREAM 单像元可微反演原型，含 vendor 的 autograd 1.9.1 | 否 | 入库 |
 | python/stream-proxy | 三维模式 FacetEB 神经代理（PyTorch MLP 集成，导出 ONNX）与基于代理梯度的参数反演原型；设计与验证见 docs/differentiable-inversion-and-surrogate.md | 否 | 入库（数据与模型不入库） |
@@ -3039,12 +3031,11 @@ OpenMP 并行区内抛出的异常会触发 `std::terminate`。本引擎的统�
 | build:engine | powershell 调用 tools/build-engine.ps1 | 构建两个原生引擎并写构建清单（package.json:13） |
 | build:all | powershell 调用 tools/build-all.ps1 | 前端加引擎一键构建（package.json:14） |
 | start | node server.mjs | 以浏览器方式运行服务（package.json:15） |
-| test | node --test 加 4 个文件 | 默认回归集合，见 8.6（package.json:16） |
-| validate:assets | node tools/validate-obj-library.mjs | 校验 OBJ 库目录（package.json:17） |
-| lut:modtran | node tools/modtran-lut.mjs | 生成大气 LUT（package.json:18） |
-| desktop | electron . | 运行桌面壳，入口 desktop/main.mjs（package.json:8、19） |
-| stage:package | node tools/stage-package-assets.mjs | 生成 .packaging/assets（package.json:20） |
-| pack:win | build:all，再 stage:package，再 electron-builder --win nsis | 产出 NSIS 安装包（package.json:21） |
+| validate:assets | node tools/validate-obj-library.mjs | 校验 OBJ 库目录（package.json:16） |
+| lut:modtran | node tools/modtran-lut.mjs | 生成大气 LUT（package.json:17） |
+| desktop | electron . | 运行桌面壳，入口 desktop/main.mjs（package.json:8、18） |
+| stage:package | node tools/stage-package-assets.mjs | 生成 .packaging/assets（package.json:19） |
+| pack:win | build:all，再 stage:package，再 electron-builder --win nsis | 产出 NSIS 安装包（package.json:20） |
 
 没有 lint、没有 pytest 或 CTest 入口；Python 与 C++ 测试均需手工运行。
 
@@ -3179,7 +3170,7 @@ prepareRuntimeSceneProject
 
 #### 8.4.4 usd-export.mjs 与 usd-import.mjs
 
-`exportProjectUsd(project, options)` 的 `options` 含 `outputPath`、`assetsDirectory`、`resolveAssetPath`、可选 `heightAt` 与 `sourceProjectFile`，返回 `{ path, prototypes, meshes, faces, instances, skippedObjects, materials }`（usd-export.mjs:337-342）。先写 `<输出>.tmp` 再改名（行 359-361）；根层 `customLayerData` 内嵌完整工程 JSON（行 364-378）；每个工程对象一个 `class` 原型，无 OBJ 的对象用 Cube 或 Sphere（行 398-403）；轴约定为 Y 向上、X 北、Z 东。`buildProjectFromUsd(baseProject, manifest, options)` 是逆过程：先用内嵌工程补全缺失的光谱、热、材料、冠层记录（usd-import.mjs:62-68），再为每个网格组按“USD 属性、同名模板、同光谱兄弟网格、缺省”的优先级选绑定，单对象最多保留 100000 个实例（行 30、85-86）。两者在服务端由 `usd-export` 任务与导入接口使用（server.mjs:2689、2747、5516）。往返一致性由 `tools/test-usd-roundtrip-20261125.mjs` 守护。
+`exportProjectUsd(project, options)` 的 `options` 含 `outputPath`、`assetsDirectory`、`resolveAssetPath`、可选 `heightAt` 与 `sourceProjectFile`，返回 `{ path, prototypes, meshes, faces, instances, skippedObjects, materials }`（usd-export.mjs:337-342）。先写 `<输出>.tmp` 再改名（行 359-361）；根层 `customLayerData` 内嵌完整工程 JSON（行 364-378）；每个工程对象一个 `class` 原型，无 OBJ 的对象用 Cube 或 Sphere（行 398-403）；轴约定为 Y 向上、X 北、Z 东。`buildProjectFromUsd(baseProject, manifest, options)` 是逆过程：先用内嵌工程补全缺失的光谱、热、材料、冠层记录（usd-import.mjs:62-68），再为每个网格组按“USD 属性、同名模板、同光谱兄弟网格、缺省”的优先级选绑定，单对象最多保留 100000 个实例（行 30、85-86）。两者在服务端由 `usd-export` 任务与导入接口使用（server.mjs:2689、2747、5516）。
 
 #### 8.4.5 modtran-lut.mjs
 
@@ -3221,98 +3212,37 @@ prepareRuntimeSceneProject
 
 `validate-obj-library.mjs`（53 行）与 `check-facet-par-output.py`（45 行）属检查类：前者逐个 catalog 模型核对文件存在、顶点与三角形非零、三角形数（每个 f 行按边数减 2 累计）与 catalog 一致（validate-obj-library.mjs:22-36），并检查 `defaultSets` 引用的模型存在且 `recommended` 为真（行 39-46），失败时退出码为 1（行 48-51）；后者检查 `process/facetpar_T=*.json` 的格式与物理边界。`compare-facet-outer-stomata.py`（121 行）对比同一 144 株作物场景的多次 FacetEB 运行，场景常量硬编码（958 面元每株、中心 9 株、面元 62764、正午 token）。
 
+#### 8.5.1 python/：LS4T 并入的 Python 包（2026-12-06）
+
+LS4T（`C:\work\ls4t`）的卫星产品算法由 `tools/sync-ls4t.py` 按映射表 `tools/sync-ls4t-map.json` 同步进来，清单在 `python/sync-manifests/ls4t.json`。同日按单一参考原则精简：每项能力只放一个参考实现，组分温度只有两组分 SLSTR2.2（任务 `inv.lsct2`）与三组分 SLSTR3.2（`inv.lsct3`）；TIRT 的 Python 整包 `python/stream-tirt` 已拿掉，多版本对比留在 `C:\work\tirt`、`C:\work\ls4t`。调用入口是命令行 `python -m streamcore.run` 与服务端 `/api/stream/python/*`（`server/python-bridge.mjs`），暂无界面。两个组分温度任务同日改为整景计算（numba 编译核；没有 numba 时退回逐像元 / 逐窗口路径并在摘要里标注）。详细说明见 docs/python-tasks.md。
+
+| 目录 / 包 | 内容 | 来源与依赖方向 |
+|---|---|---|
+| python/stream-core/streamcore | 质量位、产品、Planck、栅格与文件工具、STREAM 互操作；自有的 `run.py`（任务入口、`--list-tasks`、`--status`）、`context.py`（进度、降级、摘要）、`geotiff.py`（栅格读写）、`optional.py`（可选依赖：缺库时的占位与退回、`STREAM_STUDIO_PYTHON_DISABLED_MODULES` 停用开关、各库是否可用 `module_state`、numba 磁盘缓存目录 `ensure_numba_cache_dir`）、`tasks/`（任务注册表：每个任务声明必需库 `modules` 与加速库 `accelerators`，`--list-tasks` / `--status` 据此给出缺哪些库；各任务适配层：`inversion`（分裂窗）、`component_tasks`（组分温度 `inv.lsct2` / `inv.lsct3`：整景编译核与逐像元 / 逐窗口回退的调度，`inv.lsct2` 按 LS4T 批处理核 `fit_swath` 的步骤调用 `_solve` 并保留逐像元状态，非 10.8 μm 时把批处理核的原函数按该波长重新编译）、`normalization`、`applications`、`fusion_tasks`、`sensor_tasks`、`streamjax_tasks`） | LS4T 11 个模块 + 自有；最底层 |
+| python/stream-inv/streaminv | 分裂窗 `lst`、`calibration`、`rt/`；三组分温度参考 `lsct3_staged`（SLSTR3.2，自有模块，取自 LS4T 的 EVO 案例脚本；逐窗口 Python 实现兼作执行回退与对照基准）及其整景编译核 `lsct3_scene_kernel`（numba `prange`：窗口观测行与近天底去重、单边 Jacobi 的奇异值与最小二乘、沿约束边求带约束最优解并自检，自检不过的窗口交回 `lsct3_staged` 的 SLSQP）；`lsct`、`lsct_window`、`component_map`、`fitting` 是 LS4T 的线性/窗口/有先验变体，不对应任务，因 `slstr_lsct2_scene` 导入 `lsct.cal_fvc_from_lai` 而仍同步 | LS4T + 自有 2 个模块；只依赖 streamcore |
+| python/stream-normal/streamnormal | 角度、日变化、年变化、传感器、空间归一化，降尺度，核函数 | LS4T；只依赖 streamcore |
+| python/stream-fusion/streamfusion | 多传感器融合、时间合成、月合成 | LS4T；依赖 streamnormal |
+| python/stream-apps/streamapps | TVDI | LS4T；只依赖 streamcore |
+| python/stream-sensors/streamsensors | AATSR、AHI、ASTER、MODIS、MSG、SLSTR、VIIRS 读取与逐景处理，`dual_thermal`、`spatial`；两组分温度参考 SLSTR2.2：整景用 numba 批处理核 `slstr/slstr_lsct2_batch`（任务 `inv.lsct2` 的缺省执行方式），标量函数 `slstr/slstr_lsct2_v2_2`（复用 `slstr_lsct2_v2_1`、`slstr_lsct2_v2_0`）用于回退与对照。各传感器的旧组分温度入口（`aatsr_lsct`、`msg_lsct`、`slstr_lsct`）不再同步 | LS4T；最上层 |
+| python/stream-jax/streamjax/inv/__main__.py | `python -m streamjax.inv <工程>`：StreamJAX 反演 / 同化的命令行，实现在 `streamcore/tasks/streamjax_tasks.py`（任务 `jax.stream_project`） | 自有；需要 JAX（不进默认安装包，服务端经 `STREAM_JAX_PYTHON` 使用单独环境，不可用时回退引擎） |
+
+2026-12-06 起不再同步 LS4T 的测试，原 `python/tests-ls4t`、`python/stream-core/tests` 已删除（测试只保留 `tests/` 下的编号工程，见 8.6.1）。
+
+同步过来的文件除映射表 `intentionalFixes` 列出的有意修改（LS4T 缺陷修正）和 `singleReferenceEdits`（去掉两组分批处理命令行的版本选择）外不手改；不同步的并列变体与仍保留的变体代码及原因写在映射表 `excludedVariants`、`retainedVariantCode`；随包 Python 运行时由 `tools/build-python-runtime.mjs` 与 `tools/stage-package-assets.mjs` 整理到 `.packaging/python`（不含 numba；Python 库今后不随安装包带，安装流程待定）。`server/python-bridge.mjs` 给 Python 子进程设 `NUMBA_CACHE_DIR`（用户数据根下的 `numba-cache`）。
+
 ### 8.6 测试
 
-#### 8.6.1 npm test 包含什么
+#### 8.6.1 测试范围（2026-12-06 起）
 
-`npm test` 只运行 4 个 Node 文件（package.json:16），均不需要引擎、浏览器或 GPU：
+测试只保留 `tests/` 下的编号工程（001–007，见 `tests/README.md`），不另写脚本测试。原来的脚本测试已删除：`tools/test-*.mjs`、`tools/test-*.py`、`tools/test-*.cpp`、`tools/test_*.py`、汇总脚本 `tools/run-all-tests.mjs`、`tools/regression/`、`tools/acceptance/`、`tools/osse/`、`python/tests-ls4t/`、`python/stream-core/tests/`；`package.json` 不再有 `test`、`test:all` 脚本，`models/engine/cmake/histream/CMakeLists.txt` 里引用 `tools/test-*.cpp` 的 5 个 `EXCLUDE_FROM_ALL` 测试目标一并去掉。保留的有：引擎内的 `models/engine/tests/`（`stream_jacobian_check`、`stream_tirt_parity_check`）、`tools/tirt-parity/`、`python/stream-jax/tests/`。OBJ 库目录校验仍用 `npm run validate:assets`。
 
-| 文件 | 覆盖内容 | 主要被测模块 |
-| --- | --- | --- |
-| test-review-fixes-20261126.mjs | validateProject 拒绝非正场景尺寸；ByteLru.resize 不超限；STREAM RT 转发 diffuseFraction 并拒绝摄氏度组分温度；/api/results/read 拒绝任意绝对路径（返回 400） | project-schema.js、server/result-cache.mjs、server/stream/config.mjs、server.mjs |
-| test-server-fixes-20261125.mjs | ENVI 头解析 `key={...}`；convertEnviToTiff 与 Voxel 模式删除 ENVI 原文件；输出文件名时间与角度标记对 5000 个随机值与旧实现逐值一致；import-dem 的 64MB 上限 | server.mjs 导出的 enviMetadata、convertEnviToTiff、outputTimeToken、outputAngleToken、outputTiffName |
-| test-facet-binary-reader-20261126.mjs | 合成同一份面元结果，分别按 JSON 与二进制写盘，核对 readFacetResult、sampleFacetResult、isFacetResultFile、facetResultCount 一致；旁路文件列出、计大小、复制、删除；损坏输入报错；/api/results/read 两种格式一致且旁路文件改动使缓存失效 | server/facet-result.mjs、server.mjs |
-| test-usd-roundtrip-20261125.mjs | offsetY 为 0 与 7、有地形时，贴地车辆与普通对象高度经 USD 导出再导入不漂移，再次导出的实例平移与首次相同 | usd-export.mjs、usd-import.mjs |
-
-这些文件在导入 `server.mjs` 前设置 `STREAM_STUDIO_SERVER_AUTOSTART=0`，部分还设置 `STREAM_STUDIO_DATA_ROOT` 指向临时目录（test-server-fixes-20261125.mjs:20-21；test-facet-binary-reader-20261126.mjs:24-25；test-review-fixes-20261126.mjs:60）。需要监听端口的用例在进程内监听 127.0.0.1 的随机端口。
-
-#### 8.6.2 npm test 之外的测试
-
-Node 类，运行方式均为 `node --test <文件>`，不含引擎：
-
-| 文件 | 覆盖内容 |
-| --- | --- |
-| test-assimilation-config.mjs | buildEngineConfig 对同化选项的转发与校验、mapStreamScenePaths 改写路径、RT 土壤发射率与反射天空选项 |
-| test-stream-server-bugs-20261124.mjs | EB 能量参数校验与未知字段只告警、iceMelt 仅显式 false 下发、假引擎下 stop 使排队与运行任务以 stopped 收尾、缓存键含 ctimeMs、rasterBand 统计覆盖全部像元 |
-| test-stream-server-review-20261124.mjs | 过境年份 1900 至 2200、soilBrightness 不得静默丢弃、maxIterations 须为正整数、非法运行请求不留输出目录、非 ASCII ERA5 路径检查 |
-| test-stream-server-tools-20261124.mjs | 服务端发出的每个 energy 键须被引擎 config.cpp 读取且缺省值一致；rasters.inspectRasters、rasterBand、classStatistics；路由在无引擎时的行为 |
-| test-stream-forcing-server.mjs | 气象强迫元数据 API、路径穿越与超大输入拒绝、工程字段透传、元数据保存读取往返；需要真实 stream-engine.exe 的用例在缺引擎时自动跳过（test-stream-forcing-server.mjs:35、71、82、196），另含用假引擎模拟崩溃与成功的 S6 用例 |
-| test-vehicle-parts.mjs | 车辆网格绑定表、splitVehicleObj 拆组、车体材料、validateProject 与 projectToXml 部件标签；直接 `node tools/test-vehicle-parts.mjs` 运行 |
-| stream-server-test-helpers.mjs | 非测试文件，提供 `makeService`、`fakeEngine`、`waitFor`，被两个 stream-server 测试使用（stream-server-test-helpers.mjs:17、36、46） |
-
-Python 类（pytest，调用真实 `models/bin_x64/Release/stream-engine.exe`，需要 GDAL、numpy；环境变量 `STREAM_RUNTIME` 指引擎目录，`STREAM_FIX_CASE` 指算例目录，缺省 `tests/005-modis-beijing-eb`，test-stream-fixes-20261121.py:37-38）：
-
-| 文件 | 覆盖内容 |
-| --- | --- |
-| test-stream-fixes-20261121.py | 地形下 LST 与 LSCT 反演闭合、LST 不确定度、冠层参数报告、土壤阻力校验、spin-up 行为、同化代价与停止原因、ERA5 缺变量；同时是其他 stream 测试按路径导入的辅助库（`run`、`read`、`rt_config`、`eb_config`） |
-| test-stream-review-20261124.py | LAI 填充码、极冷场景温度下限、配置校验、收敛性回退；提供 `REGION` 与 `clone` |
-| test-stream-bugs-20261124.py | C4、C5、A2、I1 与 I2、L5、冰雪融化；用 importlib 按路径加载上两个文件 |
-| test-assimilation-contract.py | 同化与热红外正演契约，1×1 像元合成栅格；跨仓库 LS4T 用例在缺 `LS4T_ROOT` 时跳过 |
-| test-stream-jacobian.py | 构建并运行 `stream_jacobian_check`，对比自动微分残差对 LAI 的导数与有限差分；`build/stream` 不存在时跳过，找不到 cmake 时失败（test-stream-jacobian.py:72-76） |
-| test-forcing-metadata.py | 元数据驱动气象强迫端到端，缺依赖或引擎时输出 SKIP 并以 0 退出，用 `python -I` 运行 |
-| test-vehicle-cabin.py | 车辆座舱热平衡离散方程的纯 Python 复核，失败退出码 1 |
-| test-facet-collatz.py | 从 facetrtcore.cpp 抽取 Collatz 气孔阻抗函数拼成程序并用 `cl` 编译运行，需 VS x64 开发者命令行 |
-
-C++ 类（单文件可执行程序，输出 PASS 与 FAIL 并以退出码报告）：
-
-| 文件 | 覆盖内容 | 构建方式 |
-| --- | --- | --- |
-| test-facet-lumped-thermal.cpp | 集总热体解析解、能量闭合、输入校验 | CMake 目标 `histream_lumped_thermal_tests`（models/engine/CMakeLists.txt:534-537） |
-| test-lidf-gamma.cpp | 叶倾角分布、G 函数与 Gamma 函数数值自检 | 目标 `histream_lidf_gamma_tests`（CMakeLists.txt:539） |
-| test-urban-aerodynamics.cpp | 城市街谷风、屋顶交换系数与显热闭合的数值自检（仅依赖 `urban_aerodynamics.h`） | 目标 `histream_urban_aerodynamics_tests` |
-| test-diffuse-directions.cpp | 漫射 64 方向格点的射线效应评估，不需 GPU | 目标 `histream_diffuse_directions_tests`（CMakeLists.txt:544） |
-| test-voxel-limits.cpp | 体元规模上限检查，需 Vulkan 设备 | 目标 `histream_voxel_limits_tests`，链接 Vulkan（CMakeLists.txt:548-551） |
-| test-facet-energy-convergence.cpp、test-facet-nested-budget.cpp、test-facet-sparse-aerodynamics.cpp | 能量收敛判据边界、耦合求解器工作量预算、稀疏冠层空气动力学 | 仅依赖 energyphysics.h；CMake 中未发现对应目标，构建命令待核实 |
-
-上述 CMake 目标均为 `EXCLUDE_FROM_ALL`，默认构建不会编译它们；`stream_jacobian_check` 同理（models/stream/CMakeLists.txt:48-49）。示例构建命令：`cmake --build build\histream --config Release --target histream_voxel_limits_tests`（test-voxel-limits.cpp:7）。
-
-#### 8.6.3 运行速查
-
-```
-npm test                                                  # 默认 4 个 Node 文件，无需引擎
-node --test tools/test-stream-server-bugs-20261124.mjs    # 其余 Node 文件同理，单文件运行
-node tools/test-vehicle-parts.mjs                         # 非 node:test，直接执行
-python -m pytest tools/test-stream-fixes-20261121.py      # 需 GDAL、numpy 与 Release 版 stream-engine.exe
-python -I tools/test-forcing-metadata.py [--exe ...] [--keep]   # 缺依赖时 SKIP 并以 0 退出
-python tools/test-vehicle-cabin.py                        # 纯 Python
-cmake --build build\histream --config Release --target histream_lidf_gamma_tests
-npm run validate:assets                                   # OBJ 库目录校验
-```
-
-Python 解释器路径在文件头多写作 `C:/work/miniconda/python.exe`（如 test-assimilation-contract.py:5），属本机约定，换环境时自行替换。引擎侧测试结果对 `models/bin_x64/Release` 的构建状态敏感：先按 8.2 构建，再运行 pytest。
-
-#### 8.6.4 端到端验证脚本
+#### 8.6.2 端到端验证脚本
 
 `review/run-examples.mjs`（223 行）与 `review/run-one-project.mjs`（155 行）只通过 HTTP API 驱动已启动的服务，分别运行全部内置示例或单个工程，结果写入忽略目录 `.test/examples-run/<时间戳>`，超时由 `RUN_TIMEOUT_MS` 控制；`review/compare-summary.mjs`（76 行）递归比较两份 JSON 的数值差异，只打印、不设退出码。
 
-### 8.7 tools/regression：三维模式 引擎回归
+### 8.7 tools/regression（已删除）
 
-| 文件 | 行数 | 职责 |
-| --- | --- | --- |
-| cases.mjs | 406 | 算例表 `CASES`（94 项）与 `FACET_OUTPUT`；字段 example、mode、meteo、positions、files、set、addSpectra、addMaterials、addObjects |
-| prepare.mjs | 111 | 生成冻结输入：复制示例、规范化、套用算例、调用 `prepareRuntimeSceneProject`、冻结气象 |
-| run.mjs | 85 | 用指定引擎目录逐算例运行，记录退出码与耗时 |
-| compare.py | 260 | 对比两个变体：TIFF 波段统计、VoxelEB 分类型能量项、FacetEB 收敛、FacetRT 波段统计 |
-| rasterio_lite.py | 166 | 仅依赖 numpy 的 GeoTIFF 与 ENVI 读取器 |
-| README.md | 38 | 用法与已知基线差异说明 |
-
-算例按名称前缀对应五种模式：rt 11 个、vrt 15 个、veb 26 个、frt 6 个、feb 36 个，共 94 个（对 cases.mjs 的实际枚举结果）；STREAM 不在此范围（cases.mjs:17）。用法三步（tools/regression/README.md:15-27）：
-
-```
-node tools/regression/prepare.mjs <workDir> [算例名 ...]            # 生成 <workDir>/cases/<算例>/{project,input,case.json}
-node tools/regression/run.mjs <workDir> <variant> [--engine <binDir>] [算例名 ...]
-python -I tools/regression/compare.py <workDir> <A> <B> [--json out.json] [--tolerance 1e-4]
-```
+三维模式引擎冻结输入回归 `tools/regression/` 已于 2026-12-06 删除（测试只保留 `tests/` 下的编号工程，见 8.6.1）。以下为删除前的说明，仅供查阅历史结果时参考。
 
 调用链：`prepare.mjs` 对统一格式工程先经 `unifiedToHistreamProject` 再 `normalizeProject`（prepare.mjs:64-67），套用 `spec.set` 的点分路径覆盖（行 38-43、74），用 `terrainHeight: () => 0` 调用 `prepareRuntimeSceneProject` 以排除 DEM 影响（行 95），把运行时目录复制到 `input/` 并把气象文件冻结为 `input/meteo.txt`（行 96-108）。`run.mjs` 把 input 复制到 `runs/<variant>/<算例>`，改写 `outDir` 与气象路径，应用环境变量 `REGRESSION_SET`（形如 `a.b=1;c.d=x`，值先按 JSON 解析）后启动 `stream-engine.exe <模式> <project.json>`，FacetEB 与 FacetRT 额外传结果索引文件名 `faceteb.json` 或 `facetrt.json`；超时由 `REGRESSION_TIMEOUT` 控制，缺省 900 s；并固定 `STREAM_ENGINE_FACET_STEP_SYNC=0`（run.mjs:50-80）。`compare.py` 的 `--tolerance` 只门禁 TIFF 波段均值、VoxelEB 的 T 与 Rn、FacetRT 波段均值，FacetEB 收敛与迭代数差异标注 `[CHANGED, not gated]` 只报告（compare.py:15-17）。
 
@@ -3381,17 +3311,15 @@ obj-library 目录条目 `id、label、category、objectType、file、dimensions
 3. 想改引擎构建参数：改 `tools/build-engine.ps1`；Debug 产物落 `models/bin_x64/Debug`，不被打包，清单也写到该目录。
 4. 想减小安装包或调整收录范围：改 `stage-package-assets.mjs:20、27-32、83-91`（体积上限、作物白名单、排除规则）与 `electron-builder.yml` 的 `extraResources` 过滤；超限 OBJ 要同时提供紧凑副本（如 `compact-obj.mjs`），并确认目录 JSON 重写后 `defaultSets` 仍成立。
 5. 想只重新打包：`pack:win` 已包含 stage 与 build:all；单独执行 `electron-builder` 不会刷新 `.packaging/assets`，本机现存副本已过期。
-6. 想增加默认回归测试：把文件追加到 `package.json:16` 的 `node --test` 列表；需要引擎、GPU、GDAL 的测试不应加入，并要像 `test-stream-forcing-server.mjs:35` 那样在缺引擎时跳过；导入 `server.mjs` 前必须先设 `STREAM_STUDIO_SERVER_AUTOSTART=0`。
-7. 想新增 pytest 测试：复用 `test-stream-fixes-20261121.py` 的 `run`、`eb_config`、`rt_config`，用 `STREAM_RUNTIME` 指向引擎目录；文件名含连字符，导入需按路径（importlib）。
-8. 想新增引擎回归算例：在 `tools/regression/cases.mjs` 的 `CASES` 增加条目（名称前缀 rt、vrt、veb、frt、feb 决定模式归类），Facet 模式结果文件名由 `FACET_OUTPUT` 给出；改完需重跑 prepare，并重做基线。
-9. 想验证性能改动不改结果：用 `compare.py --tolerance 1e-4`，但 FacetEB 收敛与迭代数变化不会触发失败，需人工看 `[CHANGED, not gated]` 汇总。
-10. 想更新内置示例：改对应 `generate-*.mjs` 后重新生成，确认 `tests/catalog.json` 与示例 README 同步；示例变化会使回归基线失效。
-11. 想新增 OBJ 模型：放入 `assets/obj-library/<类别>/`，在 `catalog.json` 补条目并写准确的 `triangles`，运行 `npm run validate:assets`；该校验只检查目录到文件方向，不会发现未登记的 OBJ。
-12. 想重新生成大气 LUT：确认 MODTRAN 目录无并行任务，运行 `npm run lut:modtran`（脚本会临时改写 `mod5root.in`，结束时自动恢复，modtran-lut.mjs:188-191）；采样轴改动会改变运行次数与 CSV 行数，需同步确认引擎读取该 CSV 的列约定。
-13. 想新增纹理或光谱类资产：写入对应库并更新 `catalog.json`，纹理 `sha256` 须与文件一致（generate-tarp-assets.py 会自动计算）。
-14. 想改手册或理论文档：修改 `docs/user-manual.md` 或 `theory-manual.md` 后运行 `build-core-manuals-pdf.py` 重新生成 PDF，Markdown 表格单元格不得含未转义竖线；公式矢量图缺失会退化为纯文本。
-15. 想发布用户交付目录：只有用户明确要求时才执行；日常修改不升版本、不构建安装包（AGENTS.md:3-4）。用 `prepare_user_release.py` 前先确认 LICENSE 文件名分支，并在交付目录之外保存安装包原始哈希。
-16. 平台约束：构建脚本依赖 Windows PowerShell、Visual Studio 与 vcpkg；多个脚本含本机硬编码路径（D:/cases、C:/work/miniconda、`D:\work\MODTRAN5.2.1`），迁移环境时需改环境变量或参数；`tools/case005` 脚本依赖仓库外数据根，不能在干净检出上直接运行。
+6. 想增加测试：2026-12-06 起测试只保留 `tests/` 下的编号工程，不另写脚本测试（见 8.6.1）；新增案例按 `tests/README.md` 编号并更新 `tests/catalog.json`。
+7. 想验证性能改动不改结果：用 `tests/` 下的工程，新旧引擎各跑一次并逐位比较产品。
+8. 想更新内置示例：改对应 `generate-*.mjs` 后重新生成，确认 `tests/catalog.json` 与示例 README 同步；示例变化会使回归基线失效。
+9. 想新增 OBJ 模型：放入 `assets/obj-library/<类别>/`，在 `catalog.json` 补条目并写准确的 `triangles`，运行 `npm run validate:assets`；该校验只检查目录到文件方向，不会发现未登记的 OBJ。
+10. 想重新生成大气 LUT：确认 MODTRAN 目录无并行任务，运行 `npm run lut:modtran`（脚本会临时改写 `mod5root.in`，结束时自动恢复，modtran-lut.mjs:188-191）；采样轴改动会改变运行次数与 CSV 行数，需同步确认引擎读取该 CSV 的列约定。
+11. 想新增纹理或光谱类资产：写入对应库并更新 `catalog.json`，纹理 `sha256` 须与文件一致（generate-tarp-assets.py 会自动计算）。
+12. 想改手册或理论文档：修改 `docs/user-manual.md` 或 `theory-manual.md` 后运行 `build-core-manuals-pdf.py` 重新生成 PDF，Markdown 表格单元格不得含未转义竖线；公式矢量图缺失会退化为纯文本。
+13. 想发布用户交付目录：只有用户明确要求时才执行；日常修改不升版本、不构建安装包（AGENTS.md:3-4）。用 `prepare_user_release.py` 前先确认 LICENSE 文件名分支，并在交付目录之外保存安装包原始哈希。
+14. 平台约束：构建脚本依赖 Windows PowerShell、Visual Studio 与 vcpkg；多个脚本含本机硬编码路径（D:/cases、C:/work/miniconda、`D:\work\MODTRAN5.2.1`），迁移环境时需改环境变量或参数；`tools/case005` 脚本依赖仓库外数据根，不能在干净检出上直接运行。
 
 ## 9. 待核实项汇总
 
@@ -3413,10 +3341,9 @@ obj-library 目录条目 `id、label、category、objectType、file、dimensions
 
 | 序号 | 位置与内容 |
 | --- | --- |
-| 1 | package.json 脚本中与前端相关的有：`dev`（`node dev.mjs`，同时拉起 `server.mjs --api-only` 与 Vite，两个子进程同生共死）、`build` 与 `build:gui`（均为 `vite build`）、`start`（`node server.mjs`，提供 `/api` 与 `gui/` 静态页，默认端口 4173）、`desktop`（`electron .`）、`test`（运行 4 个 `tools/test-*.mjs`，从文件名看不含界面测试，具体覆盖范围待核实）（package.json:10-19，dev.mjs:25… |
-| 2 | `projectToXml` 拼接 `<Control>`、`<Geometry>`、`<Atmosphere>`、`<Scene>`、`<Attribute>`、`<Meteorology>` 六段（project-schema.js:1849-1955）。仓库内除 `tools/test-vehicle-parts.mjs` 外没有调用者（grep 仅命中该测试与本文件），而服务端运行前经 `prepareRuntimeSceneProject` 准备项目（server.mjs:48，5505），文件头注释所写“→ projectToXml → 引擎”（project-schema.js:… |
-| 3 | `projectToXml` 与服务端运行链路的关系：仓库内只有 `tools/test-vehicle-parts.mjs` 调用它，主运行链路是否改用 `project.json` 直接交给引擎，待核实（见服务端章）。 |
-| 4 | `main.js` 4101-5006 与 5333-5802 区段（材质、预设对话框）只读了函数清单与关键入口，字段级细节待核实。 |
+| 1 | `projectToXml` 拼接 `<Control>`、`<Geometry>`、`<Atmosphere>`、`<Scene>`、`<Attribute>`、`<Meteorology>` 六段（project-schema.js:1849-1955）。仓库内没有调用者（原唯一调用者 `tools/test-vehicle-parts.mjs` 已于 2026-12-06 删除），而服务端运行前经 `prepareRuntimeSceneProject` 准备项目（server.mjs:48，5505），文件头注释所写“→ projectToXml → 引擎”（project-schema.js:… |
+| 2 | `projectToXml` 与服务端运行链路的关系：仓库内已没有调用者（原唯一调用者 `tools/test-vehicle-parts.mjs` 已删除），主运行链路是否改用 `project.json` 直接交给引擎，待核实（见服务端章）。 |
+| 3 | `main.js` 4101-5006 与 5333-5802 区段（材质、预设对话框）只读了函数清单与关键入口，字段级细节待核实。 |
 
 #### 第 4 三维模式 基础层
 
@@ -3450,7 +3377,7 @@ obj-library 目录条目 `id、label、category、objectType、file、dimensions
 | 序号 | 位置与内容 |
 | --- | --- |
 | 1 | `LICENSE`、`physics/LICENSE-MWRTM`；73、21；前者为 PolyForm Noncommercial；后者为 MIT 声明；`physics/LICENSE-MWRTM` 与 `stream_core.hpp` 微波部分的关系待核实 |
-| 2 | `types.h` 中 `Canopy` 保存 LAI、冠层高度、叶片投影 G、热点、叶宽与 IGBP 码；`treeStand`、`canopyHeight`、`crownShape` 与 `CropRows` 目前不参与计算（types.h:19-47）。`LeafOptics` 含 PROSPECT 的 cab/cw/cdm/cs/n 与热红外反射 `reflTir`、透射 `transTir`，发射率为 `1 − reflTir − transTir`（types.h:49-54）。PROSPECT 参数的物理单位待核实。 |
+| 2 | `types.h` 中 `Canopy` 保存 LAI、冠层高度、叶片投影 G、热点、叶宽与 IGBP 码（2026-12-06 删去只供已删除的 `effective_lai.cpp` 使用的 `treeStand`、`canopyHeight`、`crownShape` 字段与 `CropRows`；地类表的这三个键仍由 `classes.cpp` 解析成树冠结构）。`LeafOptics` 含 PROSPECT 的 cab/cw/cdm/cs/n 与热红外反射 `reflTir`、透射 `transTir`，发射率为 `1 − reflTir − transTir`（types.h:49-54）。PROSPECT 参数的物理单位待核实。 |
 | 3 | `spa`、`brightness`；手册中的具体位置待核实 |
 | 4 | `Pack::open` 的元数据优先级为：调用方传入、索引文件的 `metadata` 键、产品名对应预设（era5.cpp:589-596）；索引文件 `kind` 为 `stream-era5-pack` 或 `stream-forcing-pack`，`schemaVersion = 1`（:586-588）。`registerPack` 写出 `stream-era5-pack`，记录产品、年份、公共时段、`fullYear`、网格、逐变量完整性与文件清单（含字节数，打开时校验，被改动则要求重新登记，era5.cpp:496-508、632-633）；`registerForcing… |
 | 5 | 时间标准化的共用函数在 `forcing_resample.cpp`：瞬时量线性插值，缺口超过 `max(6 h, 2×步长)` 视为缺测（forcing_resample.cpp:45-47）；通量分配到整点时保证每个时段能量守恒，短波按太阳天顶角余弦分配（`approximateCosZenith` 在 `pixel_forcing.cpp` 定义，`forcing_resample.cpp:37` 以外部声明引用）。`StationSource` 构造时读取并校验全部 CSV，`load` 时重采样并交 `standardiseQuantities` 合成标准量，其内部逐站细节待核实。 |
@@ -3462,13 +3389,12 @@ obj-library 目录条目 `id、label、category、objectType、file、dimensions
 | --- | --- |
 | 1 | src/renderer/src 下 project-schema.js 与 material-specular.js；同路径；在 resources 下另存一份（行 65-68），用途待核实 |
 | 2 | `tools/prepare_user_release.py`（91 行，尚未实际使用，docs/development-and-release.md:11）按 `--version`、`--previous`、`--installer`、`--out`、`--start-text`、可重复的 `--add-example NAME=DIR=CASE_JSON` 生成交付目录。步骤：输出目录已存在则拒绝；安装包文件名必须含版本号；复制安装包、LICENSE、两本 PDF 手册；整体带入上一版 `examples/`；追加新案例并记录 `projectSha256`；写 `案例目录.json`、… |
-| 3 | test-facet-energy-convergence.cpp、test-facet-nested-budget.cpp、test-facet-sparse-aerodynamics.cpp；能量收敛判据边界、耦合求解器工作量预算、稀疏冠层空气动力学；仅依赖 energyphysics.h；CMake 中未发现对应目标，构建命令待核实 |
-| 4 | spectral-library；23 个光谱 txt；`catalog.json` 列 20 项（目录与文件数不一致，部分 txt 未登记，待核实），`usage` 为 quick-test-only，波长单位 nm、值为无量纲分数；篷布与遮阳网类 txt 为三行（波长、反射率、透射率），由 `generate-tarp-assets.py` 生成，其余文件格式待核实 |
+| 3 | spectral-library；23 个光谱 txt；`catalog.json` 列 20 项（目录与文件数不一致，部分 txt 未登记，待核实），`usage` 为 quick-test-only，波长单位 nm、值为无量纲分数；篷布与遮阳网类 txt 为三行（波长、反射率、透射率），由 `generate-tarp-assets.py` 生成，其余文件格式待核实 |
 
 ### 9.2 维护规则
 
 1. 修改代码行为时，同步修改对应章节的接口说明、耦合点清单（1.4）与修改指南。
 2. 新发现的缺陷或不一致先登记到对应章节，核实并修复后再移除，不要直接改写历史描述。
-3. 数值性改动（几何取整、角度、热属性、求解器）不得写“已验证”，除非完成 tools/regression 的数值回归。
+3. 数值性改动（几何取整、角度、热属性、求解器）不得写“已验证”，除非用 `tests/` 下的编号工程完成新旧引擎的数值对比。
 4. 重新生成 PDF：`python tools/build-core-manuals-pdf.py modules`（源文件 docs/code-modules.md）。
 

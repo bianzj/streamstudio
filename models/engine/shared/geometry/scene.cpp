@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -569,6 +570,49 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
     const float inverseVoxelSize = 1.0f / voxelSize;
     const size_t triangleCount = mesh.indices.size() / 3;
 
+    // 步骤 0（2026-12-05 规模护栏）：先估算要检查的体元格数（各三角形包围盒格数之和）。单位错的 OBJ（毫米当米）
+    // 或过细的体元会让体元化跑上几小时、直到被运行超时杀掉，期间没有任何输出；坐标过大时 floor→int 还会溢出。
+    // 现在：估算量很大时打印估算与进度；明显不可能完成（> 5×10¹⁰ 次格检查）或坐标超出 int 范围时立即给出原因。
+    double estimatedCells = 0.0;
+    glm::vec3 extentLower(std::numeric_limits<float>::max()), extentUpper(std::numeric_limits<float>::lowest());
+    for (size_t triangle = 0; triangle < triangleCount; ++triangle) {
+        glm::vec3 corners[3];
+        bool valid = true;
+        for (int corner = 0; corner < 3; ++corner) {
+            const uint32_t index = mesh.indices[triangle * 3 + corner];
+            if (index >= mesh.vertices.size()) { valid = false; break; }
+            corners[corner] = mesh.vertices[index].pos * inverseVoxelSize;
+            if (transform) {
+                const auto result = transform->apply({corners[corner].x, corners[corner].y, corners[corner].z});
+                corners[corner] = glm::vec3(result[0], result[1], result[2]);
+            }
+        }
+        if (!valid) continue;
+        const glm::vec3 lower = glm::min(corners[0], glm::min(corners[1], corners[2]));
+        const glm::vec3 upper = glm::max(corners[0], glm::max(corners[1], corners[2]));
+        extentLower = glm::min(extentLower, lower);
+        extentUpper = glm::max(extentUpper, upper);
+        const glm::vec3 span = glm::floor(upper) - glm::floor(lower) + glm::vec3(1.0f);
+        estimatedCells += static_cast<double>(span.x) * span.y * span.z;
+    }
+    if (triangleCount > 0 && extentLower.x <= extentUpper.x) {
+        const float largest = std::max({std::abs(extentLower.x), std::abs(extentLower.y), std::abs(extentLower.z),
+                                        std::abs(extentUpper.x), std::abs(extentUpper.y), std::abs(extentUpper.z)});
+        const glm::vec3 size = (extentUpper - extentLower) * voxelSize;
+        if (!std::isfinite(largest) || largest > 1.0e8f || estimatedCells > 5.0e10)
+            throw std::runtime_error("OBJ voxelization would test about " + std::to_string(static_cast<long long>(estimatedCells))
+                + " voxel cells (model extent " + std::to_string(size.x) + " x " + std::to_string(size.y) + " x "
+                + std::to_string(size.z) + " m at " + std::to_string(voxelSize)
+                + " m voxels); check the OBJ units (millimetres instead of metres?) or use a larger voxel size");
+        if (estimatedCells > 2.0e8)
+            std::cerr << "stream-engine: OBJ voxelization of a " << size.x << " x " << size.y << " x " << size.z
+                      << " m model will test about " << static_cast<long long>(estimatedCells)
+                      << " voxel cells; this can take a while (progress follows)\n";
+    }
+    const bool reportProgress = estimatedCells > 2.0e8;
+    double testedCells = 0.0;
+    int reportedPercent = 0;
+
     for (size_t triangle = 0; triangle < triangleCount; ++triangle) {
         const uint32_t ia = mesh.indices[triangle * 3 + 0];
         const uint32_t ib = mesh.indices[triangle * 3 + 1];
@@ -607,7 +651,15 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
         const int maxY = static_cast<int>(std::floor(maximum.y));
         const int maxZ = static_cast<int>(std::floor(maximum.z));
 
-        // DEFERRED[中] 性能: 对每个三角形遍历其完整 3D 包围盒并对每格做 6 次多边形裁剪（每次分配 std::vector）；大而倾斜的三角形（如数百米的地面/屋顶，体元 0.1–0.5 m）包围盒体积是表面格数的 O(n) 倍，体元化可能耗时数小时；坐标极大时 floor→int 也会溢出；建议：先做三角形-盒 SAT 测试剔除，或按平面逐层扫描，裁剪用固定容量数组。
+        // DEFERRED[中] 性能: 对每个三角形遍历其完整 3D 包围盒并对每格做 6 次多边形裁剪（每次分配 std::vector）；大而倾斜的三角形（如数百米的地面/屋顶，体元 0.1–0.5 m）包围盒体积是表面格数的 O(n) 倍，体元化可能耗时数小时；建议：先做三角形-盒 SAT 测试剔除，或按平面逐层扫描，裁剪用固定容量数组。（2026-12-05 已加估算/进度/上限护栏与坐标范围检查，见步骤 0。）
+        if (reportProgress) {
+            testedCells += static_cast<double>(maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+            const int percent = static_cast<int>(100.0 * testedCells / estimatedCells);
+            if (percent >= reportedPercent + 10) {
+                reportedPercent = percent - percent % 10;
+                std::cerr << "stream-engine: OBJ voxelization " << reportedPercent << "%\n";
+            }
+        }
         for (int x = minX; x <= maxX; ++x) {
             for (int y = minY; y <= maxY; ++y) {
                 for (int z = minZ; z <= maxZ; ++z) {

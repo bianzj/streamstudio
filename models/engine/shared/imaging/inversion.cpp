@@ -170,7 +170,7 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
     // thermalSceneWeights), terrain included; the former warning "weights on a horizontal surface" no longer applies.
     if (config.terrainRadiation != TerrainRadiation::None)
         log(std::string("反演的观测权重按与正向成像相同的地形观测算子计算（") +
-            (in.terrain ? "单坡/面元按局地几何，山包/山脊按面元合成" : "警告：未提供地形场，按水平地表") + "）");
+            (in.terrain ? "单坡/面元按局地几何，统计锥复合地形按平地" : "警告：未提供地形场，按水平地表") + "）");
 
     // 步骤 1：读取各观测的栅格（亮温/LST 值，可选逐观测视角天顶角/方位角）与云/无效掩膜；
     //         观测未给视角时沿用场景的 vza/vaa。
@@ -240,7 +240,7 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
                 if (value < kMinTemperature || value > kMaxTemperature) { ++outOfRangeValues; continue; }
                 if (!std::isfinite(zenith) || zenith < 0 || zenith >= 90 || !std::isfinite(azimuth)) continue;
                 // FIX(2026-11-21 S-1): weights of the imaging operator (thermal_view.cpp) for this view, terrain included
-                // (single slope / facet: local zenith and azimuth; hill / ridge: facet composite). They used to be the
+                // (single slope / facet: local zenith and azimuth; cone terrain is treated as flat). They used to be the
                 // horizontal thermalWeights, so retrieval and imaging disagreed in terrain mode.
                 ThermalScene scene;
                 const TerrainFields flat;

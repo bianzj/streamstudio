@@ -591,7 +591,7 @@ stream-engine 旧工程与统一工程的字段映射（`unifiedToHistreamProjec
 
 - Voxel/RayTracing：`FileIO::readJson` 把 JSON 转成 XML 风格的配置结构（`models/engine/shared/io/fileio_json.cpp:1-19`）。
 - Facet 两模式：`readTextFile` 对 `.json` 经 `facetInputView` 生成内存 XML 文本再用 `<tag>` 取值（`models/engine/shared/physics/facetrtcore.cpp:4172-4179`）。
-- `project-schema.js` 中 `projectToXml` 仍可导出 `<HiStreamProject>` XML（`src/renderer/src/project-schema.js:1794-1850`），但服务端运行路径不调用它；仓库内仅 `tools/test-vehicle-parts.mjs` 引用（`tools/test-vehicle-parts.mjs:19`）。
+- `project-schema.js` 中 `projectToXml` 仍可导出 `<HiStreamProject>` XML（`src/renderer/src/project-schema.js:1794-1850`），但服务端运行路径不调用它；仓库内已无引用（原唯一引用者 `tools/test-vehicle-parts.mjs` 已于 2026-12-06 删除）。
 - `main.cpp` 的 `--builtin-example`（仅 eVoxelEB/eVoxelRT/eRaytracing）才使用引擎内置 XML 示例；空工程路径一律返回 64（`models/engine/main.cpp:135-149`）。
 
 #### 2.1.5 与 USD 的关系
@@ -1807,7 +1807,7 @@ for coupling in 0 .. couplingIterations-1:
 - 仅当环境变量恰为字符串 `"1"` 时启用（其他值或未设置均不启用）。启用时在节点循环之前先写一个只含几何的 `faceteb.json`（`backend`、`componentFile`、`facetCount`、`leafFacetCount`、`vertexPositions`、`wavelengths`、`stepRecordFloats = 11 + 2×波段数`），供第一个节点的预览读取；最终总结果写出时覆盖它（core.cpp:6785-6811）。
 - 每个节点的所有输出（`.facet_steps/energy_T=<token>.bin`、`process/*`）写完、该节点的局部数组释放之后，向 stdout 打印一行 `FACET_STEP\t<节点>\t<时间标签>\t<儒略时>\t<天顶角>\t<方位角>`，然后**阻塞**于 `std::getline(std::cin, …)`，必须读到恰为 `FACET_ACK\t<节点号>` 的一行才继续；读不到（EOF/出错）或内容不符则抛异常 “FacetEB time-step output was interrupted or failed”，退出码 1（core.cpp:9206-9217）。
 - 目的是背压：避免下一节点的 GPU 求解与父进程对当前节点的 CPU 影像缓冲重叠（core.cpp:9204-9205 的注释）。
-- 引擎直接运行（无父进程管道）时必须不设置该变量或设为 `0`；回归与统计脚本显式设 `STREAM_ENGINE_FACET_STEP_SYNC=0`（tools/regression/run.mjs:74；statistic/run_scene_examples.mjs:83-85）。服务端 `server.mjs` 在需要逐节点出图时设为 `1` 并在处理完节点后向 stdin 写入 `FACET_ACK\t<节点>\n`，等待期间暂停运行超时（server.mjs:5072-5077,5133-5169；服务端细节见其他章节）。
+- 引擎直接运行（无父进程管道）时必须不设置该变量或设为 `0`；统计脚本显式设 `STREAM_ENGINE_FACET_STEP_SYNC=0`（statistic/run_scene_examples.mjs:83-85）。服务端 `server.mjs` 在需要逐节点出图时设为 `1` 并在处理完节点后向 stdin 写入 `FACET_ACK\t<节点>\n`，等待期间暂停运行超时（server.mjs:5072-5077,5133-5169；服务端细节见其他章节）。
 
 #### 4.3.11 成像波段（步骤 ⑥）
 
@@ -2128,7 +2128,7 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 | `temperature` | 对象 | `mode` = `rt`/`eb`，见 5.3.4 | `config.mjs:529-600` |
 | `inversion` | 对象（可选） | 见 5.7 | `config.mjs:614` |
 | `assimilation` | 对象（可选） | 见 5.7 | `config.mjs:615` |
-| `skyLongwave` | 对象（可选） | `{mode:'none'}`、`{value}`（0–700 W m⁻²）或 `{file, band}`；省略 = 引擎 `auto` | `config.mjs:618-626`；`config.cpp:529-541` |
+| `skyLongwave` | 对象（可选） | 省略 = 引擎 `auto`（缺省）；`{value}`（0–700 W m⁻²）、`{file, band}` 或 `{mode:'none'}` | `config.mjs:618-626`；`config.cpp:529-541` |
 | `region` | 对象（可选） | `startRow/endRow/startColumn/endColumn`，0 起、终点不含；须为非负整数且终点大于起点 | `config.mjs:628-635` |
 | `threads` | 整数 | 服务端限制在 0–256 | `config.mjs:612` |
 
@@ -2153,7 +2153,7 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 | `soilMoisture.source` | — | `era5`（缺省，取强迫 swvl1，不要求 `surface.soilMoisture`）或 `user`（**必填**土壤水分栅格） |
 | `elevationCorrection` | — | 缺省 true（仅 `=== false` 才关）；需同时有 DEM 且强迫含 `z` 才真正订正 |
 | `spinupHours` | — | 缺省不写（引擎取 7）；服务端校验 0–240，向上取整（减 1e-9 容浮点误差） |
-| `diffuseFraction` | 选填，须 0–1；**不接受 −1/Erbs**（RT 无短波输入） | 缺省 0.2；−1 表示 Erbs，或 0–1 |
+| `diffuseFraction` | 选填，须 0–1；**不接受 −1/Erbs**（RT 无短波输入） | 缺省 0.2；0–1，或 −1 表示 Erbs |
 | `energy` 块 | 只透传发射率相关项（`soilEmissivityModel`、`soilEmissivityK`、`surfaceTemperatureNormalisation`、`soilEmissivity`、`soilEmissivityWet`）与 `diffuseFraction` | 完整的 EB 参数（见 5.3.5） |
 
 （`server/stream/config.mjs:450-459`，`:519-524`，`:529-600`；`models/stream/app/image.cpp:163-181`；`models/stream/app/config.cpp:482-525`）
@@ -2166,12 +2166,12 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 
 | 键 | 引擎缺省 | 范围 / 取值 | 依据 |
 | --- | --- | --- | --- |
-| `scheme` | `tirt` | 仅 `tirt`（兼容 `tirt-analytic`）；服务端固定写 `tirt` | `config.cpp:412-413` |
+| `scheme` | `tirt` | 仅 `tirt`；旧名 `tirt-analytic` 按 `tirt` 计算并写 warning（2026-12-06）；服务端固定写 `tirt` | `config.cpp:412-413` |
 | `soilHeatMethod` | `surface` | `surface` / `depth` / `direct` | `config.cpp:414-418` |
 | `temperatureMethod` | `robust` | `robust` / `direct` | `config.cpp:419-422` |
-| `diffuseFraction` | 0.2 | −1 或 [0,1] | `config.cpp:423-426` |
+| `diffuseFraction` | 0.2 | [0,1]（缺省 0.2）或 −1（Erbs） | `config.cpp:423-426` |
 | `enforceSolarLimit` | true | 布尔 | `config.cpp:427` |
-| `soilResistance.method / value` | `constant` / 200 s m⁻¹ | `constant`/`sellers`；value ∈ (0, 10⁵] | `config.cpp:428-444` |
+| `soilResistance.method / value` | `sellers` / 200 s m⁻¹（2.2.0 起缺省 `sellers`；只给 value 不给 method 时按 `constant`） | `sellers`/`constant`；value ∈ (0, 10⁵] | `config.cpp:428-444` |
 | `stomatalG0` | 0.01 | >0 | `config.cpp:449`，`:476` |
 | `minWindSpeed` | 0.05 m s⁻¹ | ≥0 | `config.cpp:450`，`:476` |
 | `maxAerodynamicResistance` | 400 s m⁻¹ | ≤0 表示不限幅 | `config.cpp:451`，`:457-458` |
@@ -2180,11 +2180,11 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 | `soilEmissivity` / `soilEmissivityWet` | 0.955 / −1（内置 +0.03，上限 0.995） | (0,1]；Wet 须不小于干端 | `config.cpp:459-460`，`:508`，`:519-524`；`config.h:155-157` |
 | `leafEmissivity` | 0.985 | (0,1]；只作用于 EB 的能量平衡 | `config.cpp:461`，`:476` |
 | `soilConductivity` / `soilVolumetricCapacity` | 1.55 / 1.298×10⁶ | >0 | `config.cpp:462-463` |
-| `soilThermal` | `constant` | `constant`/`moisture`（Johansen） | `config.cpp:464-466` |
+| `soilThermal` | `moisture`（2.2.0 起） | `moisture`（Johansen）/`constant` | `config.cpp:464-466` |
 | `soilHeatFraction` | 0.35（2026-11-28 由 0.25 统一） | [0,1]，仅 `direct` 方法使用 | `config.cpp:467-469` |
 | `spectralBinNm` | 50 | 1–100 的整数（nm） | `config.cpp:470-471` |
 | `maxIterations` | 50 | ≥1（服务端要求 1–10000 整数） | `config.cpp:472`；`config.mjs:60-64` |
-| `maxStabilityIterations` | 60 | 仅为兼容保留，不参与求解 | `config.h:176` |
+| `maxStabilityIterations` | — | 已不使用；2026-12-06 起任何取值都忽略并写 warning（不再校验类型），服务端不再转发 | `config.h:176` |
 | `iceMelt` | true | 服务端仅 `false` 时才写出 | `config.mjs:553-554`；`config.cpp:473` |
 | `soilEmissivityModel` | `hapke` | `hapke`/`constant` | `config.cpp:509-512` |
 | `soilEmissivityK` | 1.0 | >0 | `config.cpp:513-514` |
@@ -2201,7 +2201,7 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 | 纬度/经度常数 | [−90, 90] / [−180, 360] | 同左（`config.cpp:545-554`） |
 | 纬度、经度栅格 | 仅 `locationSource === 'input'` 时必填并写入；否则省略，由引擎用地表类型栅格的地理参考换算 WGS84（像元中心） | 省略时 `geographicFromGrid`；无地理参考则报错；经度 0–360 自动折到 ±180 |
 | 土壤亮度 `soilBrightness` | 0.05–1，省略用 classes.json 的 0.25 | 同左（`config.cpp:157-159`） |
-| 地形 `terrain.mode` | `none/single/facet(=composite)/hill/ridge`；`ridge.endFraction` ∈ [0,0.5] | 单一坡坡度 [0,90)、坡向 [0,360)；面元法要求 DEM 为文件；各模式缺必需栅格报错 |
+| 地形 `terrain.mode` | `none/single/facet/cones`（`none` 缺省）；旧名 `composite` 按 `facet` 计算并写 warning（2026-12-06）；旧的 `hill`/`ridge`（2026-12-06 取消）换算成同坡度、同覆盖度的锥群并写 warning | 单一坡坡度 [0,90)、坡向 [0,360)；面元法要求 DEM 为文件；single/facet 缺必需输入报错；cones 参数不可用的地类按平地并写 warning |
 | 反演观测 σ | 0.01–10 K（缺省 0.5） | (0, 10] K |
 | 组分温度 | 常数 150–400 K | 读入后**不在 100–400 K 的像元置 NaN**（`image.cpp:1175-1178`） |
 | 同化 σ、`lstWavelengthUm` | 须为正的 JSON 数字；波长 3–25 μm | 同左（`config.cpp:266-282`） |
@@ -2321,7 +2321,7 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 
 （`image.cpp:719-920`，`:1056-1136`；`models/stream/physics/energy.h:50-51`）
 
-组分温度读入或求解后，统一做有效性过滤：**不在 100–400 K 内的值置 NaN**（`image.cpp:1175-1178`）。地形（`terrain`）模式下，`surface.terrain` 支持单一坡、DEM 面元（3×3 Sobel；最外一圈坡度保持 0 并警告）、山包与山脊复合坡，对应的方法说明见《理论手册》0.2 节与 `docs/terrain-methods.md`（`image.cpp:598-702`）。
+组分温度读入或求解后，统一做有效性过滤：**不在 100–400 K 内的值置 NaN**（`image.cpp:1175-1178`）。地形（`terrain`）模式下，`surface.terrain` 支持单一坡、DEM 面元（3×3 Sobel；最外一圈坡度保持 0 并警告）与统计锥复合地形（`cones`；2026-12-06 起山包与山脊复合坡已取消，旧配置换算成锥群并警告），对应的方法说明见《理论手册》0.2 节与 `docs/terrain-methods.md`（`image.cpp:598-702`）。
 
 #### 5.6.5 步骤 7–8：反射天空与成像准备
 
@@ -2334,7 +2334,7 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 - **光学**：水体/填充类不成像（计入 `waterOrFillPixels`）；太阳天顶角 ≥90° 记 NaN 并计入 `nightPixels`；土壤像元须有有效含水量；直/散比 EB 取求解时记录的水平面比例，否则取配置值（越界如 −1 时由 `requestedDiffuseFraction` 反算）；每个波段调用 `canopyReflectance`（`image.cpp:1346-1374`）。
 - **热红外**：填充类不成像；`thermalSceneAt`（地形几何）+ `setThermalMaterial` + `thermalPixel`，与反演、同化共用同一观测算子，输出各波段亮温与发射率归一化表面温度；组分温度缺失或面元背向传感器计入 `thermalFailedPixels`（`image.cpp:1376-1405`）。
 
-步骤 12 在输出目录写出产品与 `scene_summary.json`（`kind = stream-image-result`，`schemaVersion = 2`），其主要字段：`reflectedSky`、`overpass`、`grid`（含区域范围）、`counts`（10 项计数）、`temperature`（`mode`、EB 的 `era5`/`forcing`/`nodes`/起转与收敛统计/`notes`、`posterior`）、`solarGeometry`、`optical`/`thermal`/`components`/`fluxes` 的波段统计（有效像元数、最小、均值、最大）、`inversion` 或 `assimilation` 块、`runMode`（`simulation`/`assimilation`）、`canopyStructure`、`products`、`elapsedSeconds`。引擎目前只模拟均质冠层，冠层/垄行结构键被记录并警告，不参与计算（`image.cpp:1415-1649`，`:164-165`）。
+步骤 12 在输出目录写出产品与 `scene_summary.json`（`kind = stream-image-result`，`schemaVersion = 2`），其主要字段：`reflectedSky`、`overpass`、`grid`（含区域范围）、`counts`（10 项计数）、`temperature`（`mode`、EB 的 `era5`/`forcing`/`nodes`/起转与收敛统计/`notes`、`posterior`）、`solarGeometry`、`optical`/`thermal`/`components`/`fluxes` 的波段统计（有效像元数、最小、均值、最大）、`inversion` 或 `assimilation` 块、`runMode`（`simulation`/`assimilation`）、`canopyStructure`、`products`、`elapsedSeconds`。2026-12-06 起平地像元的成像可按垄行、离散树冠计算（`physics/structured_canopy.*`，见 `models/engine/docs/stream.md`“冠层结构”）；能量平衡、反演与同化仍按均质冠层，`canopyStructure` 块记录实际使用的结构与降级情况（行号 `image.cpp:1415-1649`、`:164-165` 为改动前的位置）。
 
 ### 5.7 反演与同化
 
@@ -2579,7 +2579,7 @@ FacetEB 使用逐节点握手：引擎每算完一个节点在 stdout 输出 `FA
 | header offset | 仅 0 |
 | `.img` 大小 | 不小于 W×H×bands×4 |
 
-`.hdr` 解析只取 `key = value` 的同一行，`band names={a,b}` 无空白写法也能匹配；多行花括号只取首行（`server.mjs:3639-3643`，测试 `tools/test-server-fixes-20261125.mjs:32-56`）。目录筛选：EB 模式只转文件名含 `T=` 的头文件，辐射模式只转不含者（`server.mjs:3323-3333`）。成功后仅 `eVoxelRT/eVoxelEB/eRaytracing` 删除 ENVI 原文件，失败则原文件保留（`server.mjs:3312-3315`）。单个文件失败记入 manifest `warnings` 与 `closed.warnings`；**全部**失败才把运行记为失败（`server.mjs:5247-5253`）。预览读取器 `readEnvi` 支持 bsq/bil/bip 及类型 1/2/3/4/5/12/13（`server.mjs:3645-3661,4423-4476`）。
+`.hdr` 解析只取 `key = value` 的同一行，`band names={a,b}` 无空白写法也能匹配；多行花括号只取首行（`server.mjs:3639-3643`）。目录筛选：EB 模式只转文件名含 `T=` 的头文件，辐射模式只转不含者（`server.mjs:3323-3333`）。成功后仅 `eVoxelRT/eVoxelEB/eRaytracing` 删除 ENVI 原文件，失败则原文件保留（`server.mjs:3312-3315`）。单个文件失败记入 manifest `warnings` 与 `closed.warnings`；**全部**失败才把运行记为失败（`server.mjs:5247-5253`）。预览读取器 `readEnvi` 支持 bsq/bil/bip 及类型 1/2/3/4/5/12/13（`server.mjs:3645-3661,4423-4476`）。
 
 #### 6.1.4 TIFF 读取（readTiff）
 
@@ -2634,7 +2634,7 @@ FacetEB 使用逐节点握手：引擎每算完一个节点在 stdout 输出 `FA
 
 注意：删除接口路径是 `/api/results/delete-all`，不是 `/delete`。
 
-**允许范围。** `resultDirectoryAllowed(dir)`（`3013-3029`）按顺序判断：①目录与任一输入文件相交，或工程输入目录（`models/positions/spectral/meteorology/terrain/images/textures`）位于目录内 → 拒绝；②正在运行的输出目录 → 拒绝；③等于工程输出根 → 允许；④含有效 `run-manifest.json` → 允许（kind 须为 `stream-3d-run/stream-image-run/stream-scene-run`，且 `outputDir` 解析后等于该目录，或无 `outputDir` 时 `runId` 等于目录名，`2979-2987`）；⑤含 `faceteb.json/facetrt.json/scene_summary.json` → 允许；⑥`runs/` 下含有效运行目录（`runs` 为符号链接则拒绝）→ 允许。`resultFilePathAllowed(file)`（`3036-3047`）：位于输出根内（含符号链接真实路径检查），或其目录、或其父目录含有效 manifest，或其目录含上述三个产物文件之一。注意文件级检查**不排除**正在运行的目录，且不看工程输入。测试覆盖：任意绝对路径读取返回 400（`tools/test-review-fixes-20261126.mjs:59-77`）。删除只作用于 manifest 的 `products` 列表内、位于本运行目录、且不与任何输入快照重合的文件；找不到任何输入快照时整次运行都不删，快照损坏则抛错（`3406-3462`）。
+**允许范围。** `resultDirectoryAllowed(dir)`（`3013-3029`）按顺序判断：①目录与任一输入文件相交，或工程输入目录（`models/positions/spectral/meteorology/terrain/images/textures`）位于目录内 → 拒绝；②正在运行的输出目录 → 拒绝；③等于工程输出根 → 允许；④含有效 `run-manifest.json` → 允许（kind 须为 `stream-3d-run/stream-image-run/stream-scene-run`，且 `outputDir` 解析后等于该目录，或无 `outputDir` 时 `runId` 等于目录名，`2979-2987`）；⑤含 `faceteb.json/facetrt.json/scene_summary.json` → 允许；⑥`runs/` 下含有效运行目录（`runs` 为符号链接则拒绝）→ 允许。`resultFilePathAllowed(file)`（`3036-3047`）：位于输出根内（含符号链接真实路径检查），或其目录、或其父目录含有效 manifest，或其目录含上述三个产物文件之一。注意文件级检查**不排除**正在运行的目录，且不看工程输入。删除只作用于 manifest 的 `products` 列表内、位于本运行目录、且不与任何输入快照重合的文件；找不到任何输入快照时整次运行都不删，快照损坏则抛错（`3406-3462`）。
 
 **变化分析**（`compareTiffResults`，`4204-4304`）：B−A；尺寸须一致，两幅均带地理参考时 CRS、原点、像元大小须一致（容差 1e-8）；波段号不得超过两者共同波段数；任一方非有限的像元不参与，无共同有效像元则报错。统计量：均值差、MAE、RMSE、最值、2%/98% 分位、相关系数（方差为 0 时为 null）、散点（点数夹在 100–10000，缺省 4000）、差值预览（蓝负、白零、红正，按分位限幅线性着色）。
 
@@ -2642,7 +2642,7 @@ FacetEB 使用逐节点握手：引擎每算完一个节点在 stdout 输出 `FA
 
 `/api/results/read` 的响应由 `sendCachedResult` 缓存，键为 `result:<variant>|<binary|json>|<各依赖文件的 fileStamp.key>`，`variant` 如 `tiff:<band>`、`envi:<band>`、`wind`、`facet`、`process`（`server.mjs:480-515`）。`fileStamp.key = 绝对路径|mtimeMs|size|ctimeMs`，其中 `ctimeMs` 是 2026-11-24 加入的，防止保留 mtime 与大小的原地改写（`result-cache.mjs:45-55`）。依赖文件：ENVI = `.hdr`+`.img`；面元 = JSON+旁路；过程 = 元数据+数据文件，面元过程再加几何文件及其旁路（`518-526`）。任一依赖不存在则不缓存；读取期间文件身份变化也不缓存；同键并发请求合并（`484-503`）。
 
-缓存为按字节计费的 LRU：缺省 512 MB，`STREAM_STUDIO_RESULT_CACHE_MB` 调整，≤0 或非数值关闭（`result-cache.mjs:37-41`）。同一路径出现新身份时，依赖旧身份的条目一并作废；单条超过上限不存；`resize` 超限时淘汰最旧项，最旧项就是自身且为唯一条目时自删（`80-113`，测试 `tools/test-review-fixes-20261126.mjs:26-33`）。服务线程缓存已编码响应，每个后台线程缓存原始文件与已解码分块，预算为总量÷线程数；一次性后处理线程不缓存（`server.mjs:149-167,5637-5641`）。请求头 `Accept` 含 `application/vnd.stream-studio.result-v1` 时，`vertexPositions/voxelPositions/values` 三个键下长度 ≥256 的数值数组被抽成 Float32（所有值可精确表示）或 Float64 块；格式为魔数 `SSR1`、uint32 头长、头 JSON、8 字节对齐数据区；响应带 `X-Cache: hit|miss` 与 `Cache-Control: no-store`（`result-cache.mjs:132-207`，`web-api.js:23-42`）。
+缓存为按字节计费的 LRU：缺省 512 MB，`STREAM_STUDIO_RESULT_CACHE_MB` 调整，≤0 或非数值关闭（`result-cache.mjs:37-41`）。同一路径出现新身份时，依赖旧身份的条目一并作废；单条超过上限不存；`resize` 超限时淘汰最旧项，最旧项就是自身且为唯一条目时自删（`80-113`）。服务线程缓存已编码响应，每个后台线程缓存原始文件与已解码分块，预算为总量÷线程数；一次性后处理线程不缓存（`server.mjs:149-167,5637-5641`）。请求头 `Accept` 含 `application/vnd.stream-studio.result-v1` 时，`vertexPositions/voxelPositions/values` 三个键下长度 ≥256 的数值数组被抽成 Float32（所有值可精确表示）或 Float64 块；格式为魔数 `SSR1`、uint32 头长、头 JSON、8 字节对齐数据区；响应带 `X-Cache: hit|miss` 与 `Cache-Control: no-store`（`result-cache.mjs:132-207`，`web-api.js:23-42`）。
 
 #### 6.1.9 结果读取的失败行为汇总
 
@@ -2746,29 +2746,11 @@ STREAM 工作台使用独立通道 `/api/stream/events`，事件类型 `status/j
 
 #### 6.3.1 自动测试
 
-`npm test` 只运行四个 `node:test` 文件，不需要引擎、GPU 或浏览器（`package.json:16`）：
+2026-12-06 起测试只保留 `tests/` 下的编号工程（001–007，见 `tests/README.md`），不另写脚本测试。原来的 `tools/test-*.mjs`、`test-*.py`、`test-*.cpp`、`test_*.py`、汇总脚本 `tools/run-all-tests.mjs`、`tools/regression/`、`tools/acceptance/`、`tools/osse/`、`python/tests-ls4t/`、`python/stream-core/tests/` 已删除，`package.json` 不再有 `test`、`test:all` 脚本。引擎内的 `models/engine/tests/`、`tools/tirt-parity/` 与 `python/stream-jax/tests/` 保留。
 
-| 文件 | 覆盖 |
-|---|---|
-| `tools/test-review-fixes-20261126.mjs` | `validateProject` 拒绝非正场景尺寸；`ByteLru.resize` 不超限；STREAM RT 转发 `diffuseFraction` 并拒绝 ℃ 组分温度；任意路径读取 `/api/results/read` 返回 400 |
-| `tools/test-server-fixes-20261125.mjs` | ENVI 头解析与转 TIFF（波段名、Voxel 删除原件）；输出时间/角度标记与旧实现逐值一致；DEM 导入 64 MB 限制 |
-| `tools/test-facet-binary-reader-20261126.mjs` | JSON 与二进制面元读取/抽样一致（含稀疏抽样）、旁路文件管理、损坏输入报错、`/api/results/read` 缓存因旁路改变而失效 |
-| `tools/test-usd-roundtrip-20261125.mjs` | USD 导出→导入往返保持车辆与对象高度 |
+#### 6.3.2 回归测试
 
-`docs/` 中记录该集合为 21 项（`review_now/streamstudio-fixes-20261126/FIXES_2026-11-26.md` §2）。不在 `npm test` 内、需手动运行的脚本：STREAM 服务端（`test-stream-forcing-server.mjs`、`test-stream-server-{bugs,review,tools}-20261124.mjs`、`test-assimilation-config.mjs`）；调用真实 `stream-engine.exe` 的 pytest（`test-stream-fixes-20261121.py`、`test-stream-{bugs,review}-20261124.py`、`test-assimilation-contract.py`、`test-forcing-metadata.py`、`test-stream-jacobian.py`）；面元/车辆（`test-vehicle-parts.mjs`、`test-vehicle-cabin.py`）；需编译的 C++ 自检（`test-facet-energy-convergence.cpp`、`test-facet-lumped-thermal.cpp`、`test-facet-nested-budget.cpp`、`test-facet-sparse-aerodynamics.cpp`、`test-lidf-gamma.cpp`、`test-voxel-limits.cpp` 需 Vulkan 设备、`test-diffuse-directions.cpp`、`test-facet-collatz.py`）。仓库中未见统一入口或 CI 配置运行这些脚本，是否在发布流程中执行待核实。
-
-#### 6.3.2 回归测试（tools/regression）
-
-流程：`prepare.mjs` 按 `/api/run` 流程冻结输入 → `run.mjs <workDir> <variant> [--engine <binDir>] [算例…]` 复制输入、改写 `outDir`/气象路径、应用 `REGRESSION_SET` 覆盖、启动引擎（`STREAM_ENGINE_FACET_STEP_SYNC=0`）、记录 `result.json`；超时（缺省 900 s，`REGRESSION_TIMEOUT`）杀进程，退出码记为 `'timeout'`（`run.mjs:57-85`）→ `compare.py <workDir> A B [--json] [--tolerance x]`。`run.mjs` 自身不判定通过与否（始终正常结束，缺参数以 64 退出）。
-
-`compare.py` 判定规则（`compare.py:176-256`）：
-
-- 仅比较两个变体**都存在**的算例；只在一边出现的算例使门禁失败。
-- 参与门禁的量：TIFF 各波段均值；VoxelEB 各体元类型的 `T` 与 `Rn`；FacetRT 各波段均值。度量为 `|b−a|/max(|a|,1e-12)`，任一方缺失按 ∞（`relative_change`）。
-- 仅打印不判定：FacetEB 收敛标志/迭代数/残差、VoxelEB 迭代数与未达容差状态、图边数、耗时、p99、`gt1` 计数；变化者标 `[CHANGED, not gated]` 并在末尾汇总（最多列 40 条）。
-- 退出码：**未给 `--tolerance` 时恒为 0**（只报告）；给出 `--tolerance` 后，若有缺失算例、任一算例两侧引擎退出码不同、或最大相对变化 > 容差，打印 `FAIL` 并以 1 退出，否则 0。纯性能改动建议 `--tolerance 1e-4`。
-
-使用注意：示例或 `prepare.mjs` 规范化变化后旧基线不可比；RayTracing 默认 Owen 置乱 Sobol 采样、VoxelRT/EB 默认跳过空节点，与旧基线比较需设 `STREAM_ENGINE_RT_SAMPLER=legacy`、`STREAM_ENGINE_VOXEL_SKIP=off` 才逐位相同（`tools/regression/README.md:36-38`）。
+原 `tools/regression`（冻结输入 → 两版引擎运行 → `compare.py` 比较）已于 2026-12-06 删除。改动引擎后的数值对比改用 `tests/` 下的编号工程：新旧引擎各跑一次，逐位比较产品；比较 RayTracing / 体元结果与旧基线时仍需设 `STREAM_ENGINE_RT_SAMPLER=legacy`、`STREAM_ENGINE_VOXEL_SKIP=off` 才逐位相同。
 
 #### 6.3.3 check-* 与验收脚本
 
@@ -2807,7 +2789,7 @@ STREAM 工作台使用独立通道 `/api/stream/events`，事件类型 `status/j
 - [ ] 热红外温度在合理范围；NoData 与 QA（STREAM：`scene_summary.json` 的 `nonConvergedPixels`、`temperatureLimitedPixels`、`temperature.warning`）已检查，失败像元不参与精度统计。
 - [ ] 变化分析前确认两幅图的波段、单位、投影方向、空间范围与大气标识一致。
 - [ ] 归档：`project.json`、`run-manifest.json`、统计 CSV、运行日志一并保存。
-- [ ] 改动引擎后：用 `tools/regression` 跑基线与新版，`compare.py --tolerance` 通过，并人工查看“CHANGED, not gated”汇总。
+- [ ] 改动引擎后：用 `tests/` 下的编号工程跑旧引擎与新版，逐位比较产品并记录差异。
 
 ### 6.4 已知限制与未完成项
 
@@ -2864,7 +2846,7 @@ STREAM 工作台使用独立通道 `/api/stream/events`，事件类型 `status/j
 | 6 | （保留）旧引擎：能量平衡未收敛比例超过中止阈值（`control.maxUnconvergedFraction`） | convergence_aborted（保留已提交节点的产物）。**2026-12-01 起 FacetEB、VoxelEB、PixelEB 都不再返回 6**：超过阈值同样降为警告，照常提交状态、写出本节点产品并继续后面的节点，诊断里 `convergenceStatus=warning` 且 `exceedsMaxUnconvergedFraction=true`（FacetEB/VoxelEB），退出码 2 | 阈值缺省 50%，正常阈值 1% |
 | 64 | 用法错误（参数、模式名） | failed | 与“未收敛”区分 |
 
-退出码只在 `protocol/engine.json` 定义一次，由 `tools/generate-engine-protocol.mjs` 生成 C++ 头与 JS 模块（测试 `tools/test-engine-protocol.mjs` 防止漂移）。未收敛判定：低于 1% 视为通过；达到 1% 视为 warning（退出码 2）；超过 `maxUnconvergedFraction` 仍是 warning，但标注为“结果可疑”（`exceedsMaxUnconvergedFraction=true`），不中止（2026-12-01 起三个能量平衡模式一致；原来 FacetEB/VoxelEB 在此中止并返回 6）。
+退出码只在 `protocol/engine.json` 定义一次，由 `tools/generate-engine-protocol.mjs` 生成 C++ 头与 JS 模块。未收敛判定：低于 1% 视为通过；达到 1% 视为 warning（退出码 2）；超过 `maxUnconvergedFraction` 仍是 warning，但标注为“结果可疑”（`exceedsMaxUnconvergedFraction=true`），不中止（2026-12-01 起三个能量平衡模式一致；原来 FacetEB/VoxelEB 在此中止并返回 6）。
 
 #### 7.1.2 STREAM（同一个 `stream-engine.exe`）
 
@@ -2898,7 +2880,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 1. **状态与退出码同时检查**：只看界面“完成”不够，必须在 run-manifest 中确认 `status` 与 `exitCode` 一致（completed ↔ 0；non_converged ↔ 2）。
 2. **FacetEB 的 non_converged 不是失败，也不是通过**：结果被保留，但必须读 `facetrt.json`/`faceteb.json` 的收敛诊断，统计未达容差的节点数，再决定能否使用。
 3. **VoxelEB 的收敛看诊断，不只看退出码**：VoxelEB 原生 CPU 与带收敛诊断的 Vulkan 运行会返回 2（non_converged）；没有诊断信息的旧运行仍以 0 退出，必须检查 `statesOutsideTolerance`、`budgetStatesOutsideTolerance` 以及能量闭合残差。
-4. **不要把编译通过或单元测试通过当作数值正确的证明**：几何取整、观测角、占位热属性等修改会改变数值，发布前必须运行 `tools/regression` 并对比 G/Rn、反射率、亮温、迭代次数与耗时（第 6 章 6.3）。
+4. **不要把编译通过或单元测试通过当作数值正确的证明**：几何取整、观测角、占位热属性等修改会改变数值，发布前必须用 `tests/` 下的编号工程做新旧引擎对比，核对 G/Rn、反射率、亮温、迭代次数与耗时（第 6 章 6.3）。
 5. **热红外结果必须确认温度来源**：VoxelRT/RayTracing 没有热属性时使用 300 K 占位（无提示）；STREAM 组分温度必须以 K 给出（150–400 K），误填 ℃ 在栅格输入时只表现为 `thermalFailedPixels` 增多。
 6. **输入路径使用全英文可写路径**：引擎侧经窄字符接口读取，中文或代码页外字符可能打开失败；STREAM 读取 ERA5 NetCDF 时还依赖 8.3 短文件名。
 7. **运行目录不可复用，也不可手工修改**：每次运行的工程、气象会冻结在 `input/` 下；外部资源中，工程内或用户自己的文件复制到 `input/assets/` 并记录哈希，安装包/仓库库路径（`assets/…`，如大气 LUT、纹理库、光谱库、内置示例输入）原地引用、只记文件身份。运行期间改动“被复制的文件”不会影响本轮；改动“库文件”会在出图前被发现并拒绝出图。
@@ -2960,7 +2942,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 1. 修改代码行为时，同步修改对应章节与本章 7.1–7.4 的相关表项。
 2. 新发现的缺陷先登记在 7.3，修复并经验证后再移除，不要直接改写历史描述。
 3. 数值性改动（几何取整、角度、热属性、求解器）必须在 7.2 第 4 条的回归之后才能写“已验证”。
-4. 每次重新生成 PDF 前先运行 `npm test`，并在 0.2 节更新所对应的代码提交号。
+4. 每次重新生成 PDF 前在 0.2 节更新所对应的代码提交号（2026-12-06 起没有 `npm test`，测试只用 `tests/` 下的编号工程）。
 
 ## 附录 A. 代码模块索引
 
@@ -3025,8 +3007,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 
 | 路径 | 职责 | 章节 |
 | --- | --- | --- |
-| tools/test-*.mjs、test-*.py、test-*.cpp | 单元与回归测试（`npm test` 运行其中一部分） | 6 |
-| tools/regression/ | 数值回归与 `compare.py` 比较 | 6 |
+| tests/ | 编号工程（001–007）；2026-12-06 起测试只用这些工程，原 `tools/test-*`、`tools/regression/` 已删除 | 6 |
 | tools/check-*.mjs、check-*.py | 发布案例与输出检查 | 6 |
 | statistic/ | 统计报告与场景示例脚本 | 6 |
 

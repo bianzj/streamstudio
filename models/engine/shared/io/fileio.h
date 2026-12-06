@@ -118,6 +118,8 @@ private:
     // A FileIO instance belongs to one simulation run. The first raster for
     // each model replaces stale statistics; subsequent rasters append.
     std::unordered_set<std::string> m_initializedStatisticsPaths;
+    // 本次运行已写出的影像文件名（2026-12-05）：同名再写（时间标签只到分钟，步长 < 60 s 或跨年）时改用带 _N<k> 的名字，不覆盖。
+    std::unordered_set<std::string> m_writtenTiffs;
 
 
 };

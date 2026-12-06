@@ -13,7 +13,7 @@
 //         多次散射部分由 radiosity.h 的 hom3 节点辐射度提供
 // 约定：角度均为度；方位差取 [0, 180]；叶倾角分布为球面（G = 0.5）；
 //       模板版本可同时用 double 与 Ad（dual.h），分支与限幅按数值走，导数取当前分支
-// 来源：对应 TiRT 的 canopy_closure、hotspot、row_closure、vnir（见 PORTING.md 模块对照）
+// 来源：对应 TiRT 的 canopy_closure、hotspot、row_closure、vnir（见 docs/stream-porting.md 模块对照）
 // ==========================================================================
 
 #include "canopy.h"

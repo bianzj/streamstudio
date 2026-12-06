@@ -134,6 +134,18 @@ std::array<int, 2> periodicTileOffset(uint32_t index)
                        : offsets[std::min<uint32_t>(index - 1U, 19U)];
 }
 
+// 作用：按“每组 64 个线程”派发 items 个一维工作项，工作组数超过每维下限（Vulkan 规范只保证 65535）时
+// 改为二维派发（x 取 65535，y 为行数）；着色器按 gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64+x 取线性下标，
+// 越界线程按原有的边界检查返回（2026-12-05；原先 2048² 栅格派发 65536 组，在上限恰为 65535 的设备上属未定义行为）。
+void dispatchLinear64(VkCommandBuffer commandBuffer, uint64_t items)
+{
+    constexpr uint64_t kMaxGroups = 65535U;
+    const uint64_t groups = std::max<uint64_t>(1U, (items + 63U) / 64U);
+    const uint64_t rows = (groups + kMaxGroups - 1U) / kMaxGroups;
+    if (rows > kMaxGroups) throw std::runtime_error("Facet dispatch exceeds 65535 x 65535 work groups");
+    vkCmdDispatch(commandBuffer, static_cast<uint32_t>(std::min(groups, kMaxGroups)), static_cast<uint32_t>(rows), 1);
+}
+
 } // namespace
 
 uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Config& config,
@@ -1852,7 +1864,17 @@ void FacetrtVulkan::createSolvePipeline()
             require(vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &info, nullptr,
                                             &m_incidentPipeline), "vkCreateComputePipelines(incident)");
         }
-        if (std::ifstream(m_shaderDirectory + "/energy.comp.spv").good()) createEnergyResources();
+        // GPU 能量资源是可选加速：创建失败（显存不足等）时释放已建部分并继续，supportsGpuEnergy() 为 false；
+        // auto 后端随后改用 CPU 能量平衡（辐射仍在 GPU），gpu 后端则在 FacetEB 开始处给出明确报错（2026-12-05）。
+        if (std::ifstream(m_shaderDirectory + "/energy.comp.spv").good()) {
+            try {
+                createEnergyResources();
+            } catch (const std::exception& error) {
+                destroyEnergyResources();
+                std::cerr << "faceteb: GPU energy resources unavailable (" << error.what()
+                          << "); the CPU energy balance can be used instead\n";
+            }
+        }
     }
 }
 
@@ -1969,7 +1991,7 @@ FacetrtVulkan::RawGraph FacetrtVulkan::buildRawGraph(
             vkCmdPushConstants(commandBuffer, m_visibilityPipelineLayout, kVisibilityPushStages, 0,
                                sizeof(push), &push);
             const uint64_t rayCount = uint64_t(m_config.rasterWidth) * m_config.rasterHeight;
-            vkCmdDispatch(commandBuffer, static_cast<uint32_t>((rayCount + 63ULL) / 64ULL), 1, 1);
+            dispatchLinear64(commandBuffer, rayCount);
             VkMemoryBarrier rayToNext{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             rayToNext.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             rayToNext.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
@@ -2022,7 +2044,7 @@ FacetrtVulkan::RawGraph FacetrtVulkan::buildRawGraph(
         vkCmdPushConstants(commandBuffer, m_visibilityPipelineLayout,
                            kVisibilityPushStages, 0, sizeof(push), &push);
         const uint64_t pixels = uint64_t(m_config.rasterWidth) * m_config.rasterHeight;
-        vkCmdDispatch(commandBuffer, static_cast<uint32_t>((pixels + 63ULL) / 64ULL), 1, 1);
+        dispatchLinear64(commandBuffer, pixels);
 
         VkMemoryBarrier resolveToNext{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         resolveToNext.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -2741,7 +2763,7 @@ std::vector<float> FacetrtVulkan::computeSunlitFractionBackend(const Direction& 
             vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_visibilityPipelineLayout, 0, 1,
                                     &m_directDescriptorSet, 0, nullptr);
             vkCmdPushConstants(commandBuffer, m_visibilityPipelineLayout, kVisibilityPushStages, 0, sizeof(push), &push);
-            vkCmdDispatch(commandBuffer, static_cast<uint32_t>((pixels + 63ULL) / 64ULL), 1, 1);
+            dispatchLinear64(commandBuffer, pixels);
             continue;
         }
 
@@ -2795,7 +2817,7 @@ std::vector<float> FacetrtVulkan::computeSunlitFractionBackend(const Direction& 
                                 &m_directDescriptorSet, 0, nullptr);
         vkCmdPushConstants(commandBuffer, m_visibilityPipelineLayout,
                            kVisibilityPushStages, 0, sizeof(push), &push);
-        vkCmdDispatch(commandBuffer, static_cast<uint32_t>((pixels + 63ULL) / 64ULL), 1, 1);
+        dispatchLinear64(commandBuffer, pixels);
     }
     VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     readback.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
@@ -2903,7 +2925,7 @@ uint32_t FacetrtVulkan::recordIterations(VkCommandBuffer commandBuffer, uint32_t
         const SolvePush push{m_facetCount, ping, skyRadiosity, relaxation};
         vkCmdPushConstants(commandBuffer, m_solvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         if (indirect) vkCmdDispatchIndirect(commandBuffer, m_spectralDispatch.buffer, 0);
-        else vkCmdDispatch(commandBuffer, (m_facetCount + 63U) / 64U, 1, 1);
+        else dispatchLinear64(commandBuffer, m_facetCount);
 
         VkMemoryBarrier iterationBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         iterationBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2976,7 +2998,7 @@ void FacetrtVulkan::recordIncident(VkCommandBuffer commandBuffer, uint32_t ping,
                             &m_solveDescriptorSet, 0, nullptr);
     const SolvePush push{m_facetCount, ping, skyRadiosity, 1.0f};
     vkCmdPushConstants(commandBuffer, m_solvePipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(commandBuffer, (surfaceCount() + 63U) / 64U, 1, 1);
+    dispatchLinear64(commandBuffer, surfaceCount());
     computeBarrier(commandBuffer);
 }
 
@@ -2996,7 +3018,7 @@ void FacetrtVulkan::createEnergyResources()
     m_energyInputs = createBuffer(states * 12 * sizeof(float), usage, device);
     m_energyTemperatures = createBuffer(states * sizeof(float), usage, device);
     m_energyFluxes = createBuffer(states * 12 * sizeof(float), usage, device);
-    m_energyStats = createBuffer(7 * sizeof(uint32_t), usage,
+    m_energyStats = createBuffer(8 * sizeof(uint32_t), usage,
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
     for (uint32_t i = 0; i < bindings.size(); ++i)
@@ -3125,17 +3147,18 @@ void FacetrtVulkan::recordEnergy(VkCommandBuffer commandBuffer, uint32_t phase)
                             &m_energyDescriptorSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, m_energyPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(EnergyPush),
                        &m_energyPush);
-    vkCmdDispatch(commandBuffer, (m_facetCount + 63U) / 64U, 1, 1);
+    dispatchLinear64(commandBuffer, m_facetCount);
     computeBarrier(commandBuffer);
 }
-// 作用：读回 energy.comp 写入的 7 个统计量：stats[0..4] 为 EnergyStatistics::maxima
+// 作用：读回 energy.comp 写入的 8 个统计量：stats[0..4] 为 EnergyStatistics::maxima
 // （最大残差、最大残差/响应、最大气孔失配、最大叶残差、最大温度步长），stats[6] 为能量不闭合
-// 面元数；stats[5] 非 0 表示出现非有限值或无效生理量，此时抛 runtime_error。
+// 面元数，stats[7] 为等效温度残差超过 0.5 K 的面元数（2026-12-05，收敛判据改用分位数）；
+// stats[5] 非 0 表示出现非有限值或无效生理量，此时抛 runtime_error。
 EnergyStatistics FacetrtVulkan::readEnergyStatistics()
 {
     void *mapped = nullptr;
     require(vkMapMemory(m_device, m_energyStats.memory, 0, m_energyStats.size, 0, &mapped), "energy statistics map");
-    std::array<uint32_t, 7> bits{};
+    std::array<uint32_t, 8> bits{};
     std::memcpy(bits.data(), mapped, sizeof(bits));
     vkUnmapMemory(m_device, m_energyStats.memory);
     if (bits[5])
@@ -3143,6 +3166,7 @@ EnergyStatistics FacetrtVulkan::readEnergyStatistics()
     EnergyStatistics values;
     std::memcpy(values.maxima.data(), bits.data(), sizeof(values.maxima));
     values.failingFacets = bits[6];
+    values.equivalentFailingFacets = bits[7];
     return values;
 }
 // 作用：对当前温度做一次“长波辐射 + 能量通量”评估，返回残差统计（供外层耦合迭代判断收敛）。
@@ -3502,7 +3526,7 @@ void FacetrtVulkan::recordSpectral(VkCommandBuffer commandBuffer, const Spectral
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_spectralPipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_spectralLayout, 0, 1, &m_spectralSet, 0, nullptr);
     vkCmdPushConstants(commandBuffer, m_spectralLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(commandBuffer, (surfaceCount() + 63U) / 64U, 1, 1);
+    dispatchLinear64(commandBuffer, surfaceCount());
     computeBarrier(commandBuffer);
 }
 

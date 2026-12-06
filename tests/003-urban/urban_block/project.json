@@ -82,7 +82,7 @@
       "depth": 4,
       "samples": 32,
       "gpu": 0,
-      "facetBackend": "gpu",
+      "facetBackend": "auto",
       "heterogeneousVoxel": false,
       "periodicTraversalCount": 20,
       "skyboxEnabled": false,

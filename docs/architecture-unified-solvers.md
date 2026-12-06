@@ -928,7 +928,7 @@ PathTrace(pixel, sample) — 单源
 | Load | 1、2 | — | — | 现有代码搬到 `solvers/pixel/stages/load.cpp` |
 | Optics | 5 | `optics/prospect.inc`（2001 波长，按地类算一次）、`optics/bsm.inc`（含水量 1000 档缓存） | 地类数 × 波长很小，**留在 CPU**，结果作为表上传 | 同 |
 | Exchange | — | `hom3/exchange.inc`（`HomCanopyT` 构造、`split`）、`geometry/canopy_fractions.inc`、`geometry/spherical_coeff.inc`（64 点 Gauss） | 每像素一线程 | `parallel_for` 按行 |
-| Observe | 7、8、11 | `obs/canopy_reflectance.inc`、`obs/thermal_pixel.inc`（含 hill 12 锥面、ridge 两翼 + 端面、反射天空）、`obs/planck.inc`、`optics/hapke_table.inc`（0.1° 表，CPU 建表、上传） | 每像素一线程 | `parallel_for` 按行 |
+| Observe | 7、8、11 | `obs/canopy_reflectance.inc`、`obs/thermal_pixel.inc`（含反射天空；hill 12 锥面、ridge 两翼 + 端面的子面元合成已于 2026-12-06 从像元引擎去掉，复合地形只有统计锥群）、`obs/planck.inc`、`optics/hapke_table.inc`（0.1° 表，CPU 建表、上传） | 每像素一线程 | `parallel_for` 按行 |
 | Write | 12 | — | 回读 | 现有 |
 
 - RT 读入组分温度（四组分常数 / 栅格 / 4 波段文件）是 Load 的一部分。
@@ -1453,7 +1453,7 @@ constraints:
 
 | 来源 | 去向 |
 |---|---|
-| `models/stream/app/inversion.cpp`（LST / LSCT） | `streaminv.lst`、`streaminv.lsct`；过渡期保留原生 `task pixel-invert` |
+| `models/stream/app/inversion.cpp`（LST / LSCT） | `streaminv.lst`（LST）；组分温度（LSCT）的推荐实现是 Python 任务 `inv.lsct2`（SLSTR2.2，`streamsensors.slstr.slstr_lsct2_*`）与 `inv.lsct3`（SLSTR3.2，`streaminv.lsct3_staged`）；`streaminv.lsct` 仍同步在代码里，但没有任务入口，不是推荐实现（2026-12-06，见 `docs/python-tasks.md` 第 2 节末与 3.5 节）；过渡期保留原生 `task pixel-invert` |
 | `models/stream/app/assimilation.cpp`（MAP 高斯-牛顿同化） | `streaminv.assimilate`；过渡期保留 `task pixel-assimilate` |
 | `streamjax/inv/*`（`map.py`、`errors.py`、`stream.py`、`operator.py`） | `streaminv` 主体 |
 | `tools/stream-proxy/hsml/inversion.py` | `streaminv.map`（torch 依赖改为通过算子契约） |

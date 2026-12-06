@@ -236,8 +236,9 @@ int stream_engine::runScene(int argc, char **argv) {
     try {
         // 4b 创建 GPU 资源（失败 → 退出码 3）。
         if (!engine.create()) {
+            // 2026-12-05：不再调用 destroy()——部分创建的对象里有空句柄/空指针，destroy() 会解引用它们，
+            // 退出码 3（资源不足）变成访问违规崩溃。与下面的异常分支一样留给进程退出时回收。
             std::cerr << "Failed to create engine resources for " << mode << '\n';
-            engine.destroy();
             return 3;
         }
     } catch (const std::exception& error) {
@@ -246,8 +247,8 @@ int stream_engine::runScene(int argc, char **argv) {
         return 3;
     }
 
-    // 4c 运行计算（run 的返回值即退出码，异常按 1 处理），随后释放资源；
-    //     若运行成功但清理失败，也记为失败（1）。
+    // 4c 运行计算（run 的返回值即退出码，异常按 1 处理），随后释放资源。
+    //     2026-12-05：结果在 run() 里已经写盘，清理（释放 GPU 资源）失败只告警，不再把成功的运行改判为失败。
     int runCode = 1;
     try {
         runCode = engine.run();
@@ -258,8 +259,7 @@ int stream_engine::runScene(int argc, char **argv) {
     try {
         engine.destroy();
     } catch (const std::exception& error) {
-        std::cerr << "stream-engine cleanup failed: " << error.what() << '\n';
-        if (runCode == 0) runCode = 1;
+        std::cerr << "stream-engine: warning: cleanup failed (" << error.what() << "); results are kept\n";
     }
     return runCode;
 }

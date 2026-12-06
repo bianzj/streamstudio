@@ -10,11 +10,43 @@
 //       净辐射、表面热通量。来源可以是测站/塔/影像统计，也可以是 OSSE 的合成值。
 // 健壮优先：引擎某次试探失败只拒绝该步（加大阻尼）；GPU 敏感度不可用时退回有限差分并标注；
 //       节点未收敛（退出码 2）照常使用并在 warnings 里记录；任何时候都保留最后一次被接受的估计。
+//       2026-12-05：单次评估里的任何异常（清理目录被占用、写工程失败、结果文件截断）都转成“该步失败”而不是让整个反演抛出；
+//       临时目录清理失败只忽略；每接受一步就把当前估计原子写入 inversion.json（partial: true），中途失败也有结果；
+//       非 ASCII 路径经 options.prepareRun（server.mjs 传入 ascii-path.mjs 的 prepareAsciiRun）给引擎纯 ASCII 别名；
+//       正在运行的引擎子进程登记在 activeEngines，服务关闭/重置时由 stopFacetInversionEngines() 结束。
 // 关系：server.mjs 的 /api/inversion3d/* 负责准备冻结输入（与 /api/run 相同的运行时场景）并调用 runFacetInversion。
 // ==========================================================================
 import { spawn } from 'node:child_process'
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+
+// 正在运行的反演引擎子进程（服务关闭或重置时结束它们）。
+const activeEngines = new Set()
+// 作用：结束全部反演引擎子进程（同步发出 taskkill；Windows 结束整棵进程树）。
+export function stopFacetInversionEngines() {
+  for (const child of [...activeEngines]) {
+    try {
+      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill())
+      else child.kill('SIGKILL')
+    } catch { /* already gone */ }
+  }
+}
+
+// 作用：删除临时目录；被杀毒软件/索引器短暂占用时重试，最终失败也只忽略（多留一个目录不影响结果）。
+function removeQuietly(path) {
+  try { rmSync(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }) } catch { /* ignore */ }
+}
+
+// 作用：先写临时文件再改名，读取方不会读到半截 JSON。
+function writeJsonAtomic(path, value) {
+  const temporary = `${path}.tmp`
+  writeFileSync(temporary, JSON.stringify(value, null, 1), 'utf8')
+  for (let attempt = 0; ; attempt += 1) {
+    try { renameSync(temporary, path); return } catch (error) {
+      if (attempt >= 4 || !['EPERM', 'EBUSY', 'EACCES'].includes(error?.code)) { removeQuietly(temporary); throw error }
+    }
+  }
+}
 
 // 可反演参数：引擎敏感度名、材料类型、材料参数键。
 export const INVERSION_PARAMETERS = {
@@ -89,10 +121,20 @@ export function scaleProject(seproject, parameters, x) {
 }
 
 // ---------- 结果读取 ----------
+// 读满 count 个 float32；文件截断时抛出带原因的错误（原先缺失部分静默读成 0 并进入均值）。
 function readFloat32(file, offset, count) {
   const buffer = Buffer.alloc(count * 4)
   const fd = openSync(file, 'r')
-  try { readSync(fd, buffer, 0, buffer.length, offset) } finally { closeSync(fd) }
+  try {
+    const size = fstatSync(fd).size
+    if (offset + buffer.length > size) throw new Error(`结果文件被截断：${file}（需要 ${offset + buffer.length} 字节，实际 ${size}）`)
+    let read = 0
+    while (read < buffer.length) {
+      const count = readSync(fd, buffer, read, buffer.length - read, offset + read)
+      if (count <= 0) throw new Error(`结果文件读取不完整：${file}`)
+      read += count
+    }
+  } finally { closeSync(fd) }
   return new Float32Array(buffer.buffer, buffer.byteOffset, count)
 }
 
@@ -169,12 +211,32 @@ export function inverse(matrix) {
 }
 
 // ---------- 引擎调用 ----------
-function runEngine({ engine, input, signal, timeoutMs }) {
+// prepareRun（可选）：给非 ASCII 路径建别名并改写运行工程，返回 { engine, args, cwd, attach(child), dispose() }。
+function runEngine({ engine, input, signal, timeoutMs, prepareRun }) {
   return new Promise((resolveRun) => {
     let stderr = '', stdout = '', timer = null, settled = false
-    const child = spawn(engine, [input], { cwd: dirname(engine), windowsHide: true,
-      env: { ...process.env, STREAM_ENGINE_FACET_STEP_SYNC: '0' }, stdio: ['ignore', 'pipe', 'pipe'] })
-    const finish = (result) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', kill); resolveRun(result) }
+    let launch = null
+    try { launch = prepareRun ? prepareRun({ engine, args: [input], cwd: dirname(engine), runInput: input }) : null } catch { launch = null }
+    let child
+    try {
+      child = spawn(launch?.engine || engine, launch?.args || [input], { cwd: launch?.cwd || dirname(engine), windowsHide: true,
+        env: { ...process.env, STREAM_ENGINE_FACET_STEP_SYNC: '0' }, stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (error) {
+      try { launch?.dispose() } catch {}
+      resolveRun({ code: -1, stderr: error.message, stdout: '' })
+      return
+    }
+    activeEngines.add(child)
+    try { launch?.attach(child) } catch {}
+    const mapText = launch?.mapText || ((text) => text)
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      activeEngines.delete(child)
+      signal?.removeEventListener('abort', kill)
+      resolveRun({ ...result, stderr: mapText(result.stderr || ''), stdout: mapText(result.stdout || '') })
+    }
     const kill = () => {
       try {
         if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill())
@@ -182,10 +244,16 @@ function runEngine({ engine, input, signal, timeoutMs }) {
       } catch { /* already gone */ }
     }
     signal?.addEventListener('abort', kill)
-    if (timeoutMs > 0) timer = setTimeout(() => { kill(); finish({ code: -1, timedOut: true, stderr, stdout }) }, timeoutMs)
+    // 超时：结束进程树，并等它真正退出（close）再返回，避免下一次运行与仍在退出的引擎同时读写同一目录。
+    if (timeoutMs > 0) timer = setTimeout(() => {
+      kill()
+      const fallback = setTimeout(() => finish({ code: -1, timedOut: true, stderr, stdout }), 10000)
+      fallback.unref?.()
+      child.once('close', () => { clearTimeout(fallback); finish({ code: -1, timedOut: true, stderr, stdout }) })
+    }, timeoutMs)
     child.stdout.on('data', (chunk) => { stdout = (stdout + chunk).slice(-4000) })
     child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-4000) })
-    child.on('error', (error) => finish({ code: -1, stderr: error.message, stdout }))
+    child.on('error', (error) => { if (child.pid === undefined) finish({ code: -1, stderr: error.message, stdout }) })
     child.on('close', (code) => finish({ code, stderr, stdout }))
   })
 }
@@ -195,8 +263,8 @@ function runEngine({ engine, input, signal, timeoutMs }) {
 // 引擎只接受名为 seproject.json 的输入，且相对路径（位置文件、OBJ 副本）相对它所在目录：
 // 每次运行就地改写 inputDir/seproject.json（运行是串行的），结束时恢复原文件（originalText）。
 export async function runFacetForward({ engine, inputDir, seproject, originalText, dir, parameters, x, sensitivity = false, lean = true,
-  couplingIterations = 30, sensitivityIterations = 24, geometry = null, signal, timeoutMs = 0 }) {
-  rmSync(dir, { recursive: true, force: true })
+  couplingIterations = 30, sensitivityIterations = 24, geometry = null, signal, timeoutMs = 0, prepareRun = null }) {
+  removeQuietly(dir)
   mkdirSync(join(dir, 'out'), { recursive: true })
   const { project, touched } = scaleProject(seproject, parameters, x)
   const cfg = project.modes.faceteb.configuration
@@ -215,7 +283,9 @@ export async function runFacetForward({ engine, inputDir, seproject, originalTex
   writeFileSync(file, JSON.stringify(project), 'utf8')
   const started = Date.now()
   let result
-  try { result = await runEngine({ engine, input: file, signal, timeoutMs }) } finally { writeFileSync(file, originalText, 'utf8') }
+  try { result = await runEngine({ engine, input: file, signal, timeoutMs, prepareRun }) } finally {
+    try { writeFileSync(file, originalText, 'utf8') } catch { /* 下一次运行会整体改写该文件 */ }
+  }
   const seconds = (Date.now() - started) / 1000
   if (result.code !== 0 && result.code !== 2) {
     const reason = result.timedOut ? '超时' : `引擎退出码 ${result.code}：${String(result.stderr || result.stdout).trim().split(/\r?\n/).slice(-3).join(' ')}`
@@ -256,13 +326,18 @@ export async function runFacetInversion(options) {
   let geometry = null
   mkdirSync(outputDir, { recursive: true })
 
-  // 一次引擎运行：写缩放后的工程 → 运行 → 读类别均值（和敏感度）。失败返回 { ok: false, reason }。
+  // 一次引擎运行：写缩放后的工程 → 运行 → 读类别均值（和敏感度）。任何失败（包括异常）都返回 { ok: false, reason }。
   const evaluate = async (x, tag, { sensitivity = useSensitivity, lean = true } = {}) => {
     if (options.signal?.aborted) return { ok: false, reason: '已停止', aborted: true }
     runCount += 1
-    const r = await runFacetForward({ engine, inputDir, seproject, originalText, dir: join(outputDir, tag), parameters, x,
-      sensitivity, lean, couplingIterations, sensitivityIterations: options.sensitivityIterations, geometry,
-      signal: options.signal, timeoutMs: options.timeoutMs })
+    let r
+    try {
+      r = await runFacetForward({ engine, inputDir, seproject, originalText, dir: join(outputDir, tag), parameters, x,
+        sensitivity, lean, couplingIterations, sensitivityIterations: options.sensitivityIterations, geometry,
+        signal: options.signal, timeoutMs: options.timeoutMs, prepareRun: options.prepareRun })
+    } catch (error) {
+      return { ok: false, reason: `运行准备或读取失败：${error.message}`, aborted: options.signal?.aborted, dir: join(outputDir, tag) }
+    }
     if (r.ok) geometry ||= r.run.geometry
     return r
   }
@@ -294,7 +369,7 @@ export async function runFacetInversion(options) {
     for (let p = 0; p < n; p++) {
       const xp = [...x]; xp[p] += h
       const r = await evaluate(xp, `${tag}-fd${p}`, { sensitivity: false })
-      if (r.ok) rmSync(r.dir, { recursive: true, force: true })
+      if (r.ok) removeQuietly(r.dir)
       if (!r.ok) { warnings.push(`有限差分列 ${parameters[p]} 失败（${r.reason}），该列取 0`); continue }
       const a = assemble(r.run)
       used.forEach((obs, i) => {
@@ -328,8 +403,26 @@ export async function runFacetInversion(options) {
   const nonConverged = (run) => run.nodes.filter((node) => !node.converged).map((node) => node.node)
   const flagNodes = (run, tag) => { const bad = nonConverged(run); if (bad.length) warnings.push(`${tag}：节点 ${bad.join('、')} 未收敛，结果照常使用`) }
   flagNodes(current.run, '背景运行')
-  rmSync(current.dir, { recursive: true, force: true })
+  removeQuietly(current.dir)
   const history = [{ run: 0, x: [...x], cost: cost.total, accepted: true, seconds: current.seconds }]
+  // 每接受一步就把当前估计原子写入 inversion.json（partial: true）：反演中途失败、被停止或服务退出时，
+  // 最后一次被接受的估计仍在盘上（2026-12-05）。写失败只记一次警告。
+  let partialWarned = false
+  const savePartial = (stage) => {
+    try {
+      writeJsonAtomic(join(outputDir, 'inversion.json'), {
+        kind: 'stream-facet-inversion', schemaVersion: 1, partial: true, stage, runs: runCount,
+        jacobian: useSensitivity ? 'engine-tangent' : 'finite-difference',
+        parameters: parameters.map((name, i) => ({ parameter: name, label: INVERSION_PARAMETERS[name].label, scale: Math.exp(x[i]), lnScale: x[i] })),
+        cost: { background: background.cost, analysis: cost }, history, warnings,
+        note: '中间结果：反演尚未结束（或未正常结束）；这是最后一次被接受的估计，没有后验协方差'
+      })
+    } catch (error) {
+      if (!partialWarned) warnings.push(`中间结果未能写入 inversion.json：${error.message}`)
+      partialWarned = true
+    }
+  }
+  savePartial('background')
   progress({ phase: 'iterating', runs: runCount, cost: cost.total, scales: x.map(Math.exp) })
   log(`背景：J = ${cost.total.toFixed(3)}（观测项 ${cost.observation.toFixed(3)}），用时 ${current.seconds.toFixed(1)} s`)
 
@@ -370,7 +463,7 @@ export async function runFacetInversion(options) {
     const a = assemble(trial.run)
     if (a.used.length !== used.length) {
       warnings.push(`第 ${runCount} 次运行缺少部分观测对应的数值，拒绝该步`)
-      rmSync(trial.dir, { recursive: true, force: true })
+      removeQuietly(trial.dir)
       lambda *= 4
       continue
     }
@@ -385,11 +478,12 @@ export async function runFacetInversion(options) {
       x = proposal; y = a.y; cost = trialCost
       J = a.J || await finiteJacobian(x, y, used, tag)
       lambda = Math.max(1e-6, lambda * (rho > 0.75 ? 1 / 3 : rho > 0.25 ? 1 : 2))
-      rmSync(trial.dir, { recursive: true, force: true })
+      removeQuietly(trial.dir)
       progress({ phase: 'iterating', runs: runCount, cost: cost.total, scales: x.map(Math.exp) })
+      savePartial(`run ${runCount}`)
       if (relative < 1e-3) { stop = 'converged'; break }
     } else {
-      rmSync(trial.dir, { recursive: true, force: true })
+      removeQuietly(trial.dir)
       lambda *= 4
       if (lambda > 1e6) { stop = 'stalled'; break }
     }
@@ -428,7 +522,9 @@ export async function runFacetInversion(options) {
     notes: ['缩放系数作用于场景内全部叶片（Vegetation 材料的 Vcmax、m）或全部土壤（Soil 材料的 rss、lambdas）',
       '雅可比为节点收敛点的切线（节点间热历史冻结）；后验为 Laplace 近似，只计观测误差与先验，不含模型结构误差']
   }
-  writeFileSync(join(outputDir, 'inversion.json'), JSON.stringify(result, null, 1), 'utf8')
+  try { writeJsonAtomic(join(outputDir, 'inversion.json'), result) } catch (error) {
+    warnings.push(`inversion.json 未能写入（结果见运行日志与状态接口）：${error.message}`)
+  }
   log(`三维反演结束（${stop}）：${estimates.map((e) => `${e.label} ×${e.scale.toFixed(3)}${e.scaleRange ? `（${e.scaleRange[0].toFixed(2)}–${e.scaleRange[1].toFixed(2)}）` : ''}`).join('；')}；χ²/m ${result.chi2PerObservation.background.toFixed(2)} → ${result.chi2PerObservation.analysis.toFixed(2)}`)
   return result
 }
@@ -472,11 +568,12 @@ export async function runFacetOsse(options) {
   const coupling = Math.max(Number(seproject.modes?.faceteb?.configuration?.control?.couplingIterations) || 0, Math.round(Number(options.couplingIterations) || 30))
   log(`OSSE：真值缩放 ${parameters.map((name, i) => `${INVERSION_PARAMETERS[name].label} ×${truthScales[i]}`).join('、')}`)
   const truth = await runFacetForward({ engine, inputDir, seproject, originalText, dir: join(outputDir, 'truth'), parameters,
-    x: truthScales.map(Math.log), couplingIterations: coupling, signal: options.signal, timeoutMs: options.timeoutMs })
+    x: truthScales.map(Math.log), couplingIterations: coupling, signal: options.signal, timeoutMs: options.timeoutMs,
+    prepareRun: options.prepareRun })
   if (!truth.ok) throw new Error(`真值运行失败：${truth.reason}`)
   const specs = Array.isArray(options.observationSpecs) && options.observationSpecs.length ? options.observationSpecs : DEFAULT_OSSE_OBSERVATIONS
   const observations = syntheticObservations(truth.run, specs, Number(options.seed) || 1)
-  rmSync(truth.dir, { recursive: true, force: true })
+  removeQuietly(truth.dir)
   writeFileSync(join(outputDir, 'observations.csv'), ['node,class,field,value,sigma',
     ...observations.map((o) => `${o.node},${o.class},${o.field},${o.value.toFixed(4)},${o.sigma}`)].join('\n') + '\n', 'utf8')
   log(`OSSE：生成 ${observations.length} 条合成观测（observations.csv，可直接用于“三维反演”）`)
@@ -496,7 +593,7 @@ export async function runFacetOsse(options) {
     jacobian: inversion.jacobian, stop: inversion.stop, warnings: inversion.warnings,
     criteria: '每个参数 |估计−真值| ≤ 2 个后验 σ（对数坐标），且分析场 χ²/m < 4',
     note: '同一引擎生成真值与观测、强迫与几何已知：只检验流程自洽与后验 σ 的量级，不代表真实观测下的精度' }
-  writeFileSync(join(outputDir, 'osse.json'), JSON.stringify(result, null, 1), 'utf8')
+  try { writeJsonAtomic(join(outputDir, 'osse.json'), result) } catch (error) { result.warnings = [...(result.warnings || []), `osse.json 未能写入：${error.message}`] }
   log(`OSSE ${passed ? '通过' : '未通过'}：${evaluation.map((e) => `${e.label} 真值 ×${e.truth} → ×${e.estimate.toFixed(3)}（z = ${e.z === null ? '—' : e.z.toFixed(2)}）`).join('；')}`)
   return result
 }

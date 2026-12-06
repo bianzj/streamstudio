@@ -80,8 +80,15 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
     //          skt（有水体像元）、z（按 DEM 做高程订正）；缺少可选量时降级并警告。
     std::vector<std::string> variables = era5::requiredVariables();
     if (config.soilMoistureFromEra5) {
-        if (!pack.available("swvl1")) throw std::runtime_error("土壤水分来源为气象强迫，但气象强迫数据里没有土壤水分（variables.soilMoisture）；请把 temperature.soilMoisture.source 设为 user 并提供土壤水分栅格");
-        variables.push_back("swvl1");
+        if (pack.available("swvl1")) variables.push_back("swvl1");
+        else {
+            // 2026-12-05 健壮优先：站点 CSV 等通常没有土壤水分，不再中止整次运行，改用地类缺省含水量并标注。
+            forcing.soilMoistureMissing = true;
+            const std::string text = "土壤水分来源为气象强迫，但气象强迫数据里没有土壤水分（variables.soilMoisture），本次所有像元改用地类缺省含水量；"
+                "需要逐像元土壤水分时请把 temperature.soilMoisture.source 设为 user 并提供土壤水分栅格";
+            addRunWarning(text);
+            forcing.spinupNotes.push_back("土壤水分降级：" + text);
+        }
     }
     // Water pixels take the ERA5 skin temperature skt (the only use left of skt). Without skt in the pack they degrade to the
     // 2 m air temperature at the overpass (warning + scene_summary note) instead of failing the run.
@@ -104,13 +111,27 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
     // Hours the solver reads: the march start through the hour after the overpass (flux interpolation);
     // ERA5-Land de-accumulation also needs the hour before the start.
     int64_t lastHour = static_cast<int64_t>(std::ceil(overpass / 3600.0)) + 1;
+    const int64_t overpassHour = static_cast<int64_t>(std::floor(overpass / 3600.0));
+    {
+        // 2026-12-05 健壮优先：数据包末尾不够长（例如按天的 00–23 UTC 包、过境在 22:00 UTC 之后）时，
+        // 不再中止，而是把读取终点退到数据包覆盖的最后一个时次（取值函数对之后的小时沿用最近一小时），并告警。
+        std::string endGap;
+        int64_t coveredLast = lastHour;
+        while (coveredLast > overpassHour && !pack.covers(variables, overpassHour, coveredLast, endGap)) --coveredLast;
+        if (coveredLast < lastHour && pack.covers(variables, overpassHour, coveredLast, endGap)) {
+            const std::string text = "气象数据包只覆盖到 " + formatUtc(static_cast<double>(coveredLast) * 3600.0) +
+                "，过境时刻之后的时次（插值用）改为沿用最近一小时；请补充过境后一小时的数据以获得完整精度";
+            addRunWarning(text);
+            forcing.spinupNotes.push_back("强迫终点不足：" + text);
+            lastHour = coveredLast;
+        }
+    }
     // FIX(2026-11-21 B10, 2026-11-24): march start = the spinupHours-th whole-hour ERA5 node counted backwards from
     // the last whole hour before the overpass (a whole hour within 5 min before the overpass is replaced by the
     // overpass node, the same tolerance as the node list below), i.e. the floor of the overpass time on the hourly
     // grid, not a fixed clock time. 0 nodes: only the overpass node. If the pack does not cover the start, the
     // march starts at the earliest hour the pack covers continuously up to lastHour (warning + scene_summary note).
     // (Was: 00 UTC of the overpass day; 2026-11-21: floor(overpass - 24 h).)
-    const int64_t overpassHour = static_cast<int64_t>(std::floor(overpass / 3600.0));
     const int64_t lastNodeHour = static_cast<int64_t>(std::ceil((overpass - 300.0) / 3600.0)) - 1;
     const int requestedNodes = config.spinupHours;
     const int64_t desiredStartHour = requestedNodes > 0 ? lastNodeHour - (requestedNodes - 1) : overpassHour;
@@ -156,6 +177,59 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
         for (double node = forcing.marchStart; node < overpass - 300.0; node += 3600.0) forcing.nodes.push_back(node);
     forcing.nodes.push_back(overpass);
     forcing.spinupNodesUsed = static_cast<int>(forcing.nodes.size()) - 1;
+    // 2026-12-05：强迫量级抽查。元数据的单位或 kind 与数据不符（例如累积 J m-2 当作 W m-2、气温 ℃ 当作 K、气压 Pa/kPa 混用）
+    // 时，求解器会静默钳位后照常收敛；这里在载入后按抽样像元 × 全部节点统计越出合理范围的比例，超过 5% 就写入警告与
+    // scene_summary 的说明，提示用户核对单位。只告警、不改值、不中止。
+    {
+        std::vector<size_t> samplePixels;
+        const size_t area = static_cast<size_t>(std::max(0, endRow - startRow)) * static_cast<size_t>(std::max(0, endColumn - startColumn));
+        const size_t stride = std::max<size_t>(1, area / 400);
+        size_t ordinal = 0;
+        for (int row = startRow; row < endRow; ++row)
+            for (int column = startColumn; column < endColumn; ++column, ++ordinal) {
+                if (ordinal % stride) continue;
+                const size_t pixel = static_cast<size_t>(row) * grid.width + column;
+                if (image::validPixelLocation(latitude[pixel], longitude[pixel])) samplePixels.push_back(pixel);
+            }
+        long long samples = 0, daySamples = 0, badTa = 0, badP = 0, badWind = 0, badLw = 0, swCapped = 0;
+        double taSum = 0, pSum = 0;
+        for (const size_t pixel : samplePixels) {
+            const PixelForcing pixelForcing(pack, latitude[pixel], longitude[pixel], 0.0);
+            for (const double when : forcing.nodes) {
+                const Forcing value = pixelForcing.at(when);
+                ++samples;
+                if (std::isfinite(value.ta)) taSum += value.ta;
+                if (std::isfinite(value.p)) pSum += value.p;
+                if (!std::isfinite(value.ta) || value.ta < 190.0 || value.ta > 335.0) ++badTa;
+                if (!std::isfinite(value.p) || value.p < 300.0 || value.p > 1100.0) ++badP;
+                if (!std::isfinite(value.wind) || value.wind > 60.0) ++badWind;
+                if (!std::isfinite(value.longwave) || value.longwave < 80.0 || value.longwave > 600.0) ++badLw;
+                const double mu = approximateCosZenith(latitude[pixel], longitude[pixel], when);
+                if (mu > 0.15) {
+                    ++daySamples;
+                    if (std::isfinite(value.shortwave) && value.shortwave >= 0.999 * 1400.0 * mu) ++swCapped;
+                }
+            }
+        }
+        const auto share = [](long long count, long long total) { return total > 0 ? double(count) / double(total) : 0.0; };
+        const auto percent = [&](long long count, long long total) { return format(100.0 * share(count, total), 1) + "%"; };
+        std::vector<std::string> suspicious;
+        if (share(badTa, samples) > 0.05)
+            suspicious.push_back("2 m 气温 " + percent(badTa, samples) + " 不在 190–335 K（平均 " + format(samples ? taSum / samples : 0.0, 1) +
+                                 " K）：常见原因是 ℃ 被声明为 K（unit 应为 degC）");
+        if (share(badP, samples) > 0.05)
+            suspicious.push_back("地面气压 " + percent(badP, samples) + " 不在 300–1100 hPa（平均 " + format(samples ? pSum / samples : 0.0, 1) +
+                                 " hPa）：常见原因是 Pa / hPa / kPa 混用");
+        if (share(badWind, samples) > 0.05) suspicious.push_back("风速 " + percent(badWind, samples) + " 超过 60 m/s：请核对风分量的单位");
+        if (share(badLw, samples) > 0.05)
+            suspicious.push_back("向下长波 " + percent(badLw, samples) + " 不在 80–600 W m-2：常见原因是累积量（J m-2）被声明为通量（W m-2）");
+        if (share(swCapped, daySamples) > 0.05)
+            suspicious.push_back("白天短波 " + percent(swCapped, daySamples) + " 顶到 1400·cosθ 上限被钳位：常见原因是累积量（J m-2）被声明为通量（W m-2）");
+        for (const auto& text : suspicious) {
+            addRunWarning("气象强迫量级可疑，" + text + "；结果照常输出，请核对气象强迫元数据的单位");
+            forcing.spinupNotes.push_back("强迫量级可疑：" + text);
+        }
+    }
     log("气象强迫（" + pack.product() + "）" + (pack.fullYear() ? std::to_string(pack.year()) + " 整年" : "时段数据") + "：能量平衡从 " + formatUtc(forcing.marchStart) + " 推进到过境时刻（起转 " +
         std::to_string(forcing.spinupNodesUsed) + " 个整点时次 / 请求 " + std::to_string(requestedNodes) + "，" + format(forcing.spinupUsedHours, 2) + " h），共 " +
         std::to_string(forcing.nodes.size()) + " 个时次" + (forcing.elevationCorrection ? "，按 DEM 与气象强迫网格的地形高度差订正气温与气压" : ""));
@@ -174,6 +248,20 @@ std::vector<float> readPixelEbSoilMoisture(const PixelEbScene& scene, PixelEbFor
     const int startColumn = scene.startColumn, endColumn = scene.endColumn;
     long long moistureFallback = 0;
     std::vector<float> soilMoisture(grid.size(), kNaN);
+    if (forcing.soilMoistureMissing) {
+        // 数据包没有 swvl1（见 loadPixelEbForcing）：全部有效像元取地类缺省含水量。
+        for (int row = startRow; row < endRow; ++row)
+            for (int column = startColumn; column < endColumn; ++column) {
+                const size_t pixel = static_cast<size_t>(row) * grid.width + column;
+                if (!image::validPixelLocation(latitude[pixel], longitude[pixel])) continue;
+                soilMoisture[pixel] = classes.defaultSoilMoisture;
+                ++moistureFallback;
+            }
+        log("土壤水分：气象强迫没有 swvl1，" + std::to_string(moistureFallback) + " 个像元使用地类缺省含水量");
+        forcing.moistureFallback = moistureFallback;
+        (void)overpass;
+        return soilMoisture;
+    }
     ParallelError errorsMoisture;
     #pragma omp parallel for schedule(dynamic, 16) reduction(+:moistureFallback)
     for (int row = startRow; row < endRow; ++row) {
@@ -365,6 +453,11 @@ void writePixelEbProducts(const ImageConfig& config, const Grid& grid,
     temperatureInfo.Add("componentTemperatureLimitsK", std::to_string(static_cast<int>(kComponentTemperatureMin)) + "-" + std::to_string(static_cast<int>(kComponentTemperatureMax)));
     temperatureInfo.Add("stabilityConvergedPixels", static_cast<GInt64>(diagnostics.stablePixels));
     temperatureInfo.Add("bracketFallbackPixels", static_cast<GInt64>(diagnostics.bracketPixels));  // 过境时刻使用 1/L 括号法回退的像元数
+    // 联合求解后备（TiRT 移植 T6）：没有开关，固定为 auto（只对主求解未闭合的像元 / 时次启用）；诊断量保留。
+    // "jointSolver": "auto" 已不携带信息，仍恒写，只为不破坏读取 scene_summary.json 该字段的下游（界面、脚本）。
+    temperatureInfo.Add("jointSolver", "auto");
+    temperatureInfo.Add("jointSolverPixels", static_cast<GInt64>(diagnostics.jointSolverPixels));
+    temperatureInfo.Add("jointSolverNodes", static_cast<GInt64>(diagnostics.jointSolverNodes));
     temperatureInfo.Add("stability", "Monin-Obukhov coupled solve: 1/L fixed-point iteration with adaptive relaxation 0.02-0.5 (halved on a sign change of the error, grown by 1.1 otherwise), H-only buoyancy; iteration tolerance 1e-4 + 0.02|target| (m-1), final acceptance 2x iteration tolerance");
     temperatureInfo.Add("energyScheme", "tirt");
     temperatureInfo.Add("soilHeatMethod", config.soilHeatMethod == SoilHeatMethod::Depth ? "depth" :

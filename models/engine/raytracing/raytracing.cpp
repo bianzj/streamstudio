@@ -24,6 +24,7 @@
 // Created by admin on 2024/1/24.
 //
 
+#include "../shared/histream/buffercheck.h"
 #include "../shared/io/engine_environment.h"
 #include <algorithm>
 #include <cmath>
@@ -478,10 +479,10 @@ void Raytracing::trace(std::shared_ptr<RaytracingIO> &io)
     // 读回 σ 平面（辅助平面 1）。
     const VkDeviceSize readBytes = (auxBase + 2 * pixels) * sizeof(float);
     VkBufferUsageFlags usage{VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    nvvk::Buffer readback = io->m_pAlloc->createBuffer(readBytes, usage,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer readback = checkedBuffer(io->m_pAlloc->createBuffer(readBytes, usage,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "raytracing/raytracing.cpp:481");
     m_pVirtual->bufferToBuffer(io, *(io->m_virtualio->m_pBufferStorage), readBytes, readback);
-    const float* mapped = static_cast<const float*>(io->m_pAlloc->map(readback));
+    const float* mapped = static_cast<const float*>(checkedMap(io->m_pAlloc->map(readback), "raytracing/raytracing.cpp:484"));
     std::vector<float> sigma(mapped + auxBase + pixels, mapped + auxBase + 2 * pixels);
     io->m_pAlloc->unmap(readback);
     io->m_pAlloc->destroy(readback);
@@ -579,6 +580,15 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
 
 
     // 步骤 2：按观测方式循环；进度条 10%~95% 之间按航点/观测角均分。
+    // 2026-12-05 健壮优先：某个视角/航点的影像写盘失败只警告并继续其余视角，结束时返回 false（退出码 1）。
+    int outputFailures = 0;
+    const auto guardedOutput = [&](const auto& step) {
+        try { step(); }
+        catch (const std::exception& error) {
+            ++outputFailures;
+            std::cerr << "RayTracing: warning: output failed (" << error.what() << "); continuing with the next view\n";
+        }
+    };
     if (uavTraverse)
     {
         raytracingio->kangle = 0;
@@ -591,7 +601,7 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
                       << " H=" << position.z << std::endl;
             trace(raytracingio);
             if (raytracingio->isImage || raytracingio->isOrth)
-                output(raytracingio, fileio, 0, kpos);
+                guardedOutput([&] { output(raytracingio, fileio, 0, kpos); });
             std::cout << "PROGRESS\t" << 10 + 85 * (kpos + 1) / std::max(1, raytracingio->n_pos)
                       << "\t中心投影巡航 " << (kpos + 1) << "/" << raytracingio->n_pos << std::endl;
         }
@@ -607,12 +617,14 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
             trace(raytracingio);
 
             if (raytracingio->isImage || raytracingio->isOrth) {
-                if (fileio->m_pRaytracingXml->sensorxml.projection == Projection::PERSPECTIVE)
-                    output(raytracingio, fileio, kangle);
-                else
-                    outputOrth(raytracingio, fileio, kangle);
+                guardedOutput([&] {
+                    if (fileio->m_pRaytracingXml->sensorxml.projection == Projection::PERSPECTIVE)
+                        output(raytracingio, fileio, kangle);
+                    else
+                        outputOrth(raytracingio, fileio, kangle);
+                });
             }
-            if (raytracingio->isAlbedo) outputAlbedo(raytracingio,fileio,kangle);
+            if (raytracingio->isAlbedo) guardedOutput([&] { outputAlbedo(raytracingio,fileio,kangle); });
 
             std::cout << "Success: " << kangle << std::endl;
             const int completedProgress = 10 + static_cast<int>(85.0 * (kangle + 1) /
@@ -622,6 +634,10 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
         }
     }
 
+    if (outputFailures) {
+        std::cout << "PROGRESS\t100\t简单光线追踪计算完成，但有 " << outputFailures << " 项输出未写出" << std::endl;
+        return false;
+    }
     std::cout << "PROGRESS\t100\t简单光线追踪计算完成" << std::endl;
     return true;
 }
@@ -653,13 +669,13 @@ VkBufferUsageFlags usage{VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TR
     // 步骤 1：分配主机可见缓冲，把 GPU 存储缓冲拷贝进来，再深拷贝为 CPU 数组（见下方修正说明）。
     // 末尾多读 1 个 float：offline.rgen 丢弃的非有限样本计数（见 reportDroppedSamples）。
     const VkDeviceSize readSize = bufferSize + sizeof(float);
-    nvvk::Buffer pixelBuffer = modelio->m_pAlloc->createBuffer(readSize, usage,
-                                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(readSize, usage,
+                                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "raytracing/raytracing.cpp:671");
 
     m_pVirtual->bufferToBuffer(modelio, *(modelio->m_virtualio->m_pBufferStorage), readSize, pixelBuffer);
 
     // map memory
-    void *data = modelio->m_pAlloc->map(pixelBuffer);
+    void *data = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "raytracing/raytracing.cpp:677");
 
     // 【修正2】创建 CPU 端内存副本 (Deep Copy)
     // 这是解决 0xc0000005 崩溃的核心：将显存数据拷贝到 CPU，使其脱离 Vulkan 生命周期
@@ -794,13 +810,13 @@ void Raytracing::output(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<
 
     // 步骤 1：GPU 存储缓冲 → 主机可见缓冲 → CPU 副本（同 outputOrth）。
     const VkDeviceSize readSize = bufferSize + sizeof(float);
-    nvvk::Buffer pixelBuffer = modelio->m_pAlloc->createBuffer(readSize, usage,
-                                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(readSize, usage,
+                                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "raytracing/raytracing.cpp:812");
 
     m_pVirtual->bufferToBuffer(modelio, *(modelio->m_virtualio->m_pBufferStorage), readSize, pixelBuffer);
 
     // map memory
-    void *data = modelio->m_pAlloc->map(pixelBuffer);
+    void *data = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "raytracing/raytracing.cpp:818");
 
     // 【修正2】创建 CPU 端内存副本 (Deep Copy)
     // 这是解决 0xc0000005 崩溃的核心：将显存数据拷贝到 CPU，使其脱离 Vulkan 生命周期
@@ -894,13 +910,13 @@ void Raytracing::outputAlbedo(std::shared_ptr<RaytracingIO>& modelio, std::share
     int n_wave = modelio->n_wave;
     VkDeviceSize bufferSize = static_cast<VkDeviceSize>(width) * height * n_wave * sizeof(float);
     // 步骤 1：GPU 存储缓冲 → 主机可见缓冲（此处直接在映射内存上统计，不做 CPU 副本）。
-    nvvk::Buffer pixelBuffer = modelio->m_pAlloc->createBuffer(bufferSize, usage,
-                                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(bufferSize, usage,
+                                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "raytracing/raytracing.cpp:912");
 
     m_pVirtual->bufferToBuffer(modelio, *(modelio->m_virtualio->m_pBufferStorage), bufferSize, pixelBuffer);
 
     // write the buffer to disk
-    void *data = modelio->m_pAlloc->map(pixelBuffer);
+    void *data = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "raytracing/raytracing.cpp:918");
     float *pData = reinterpret_cast<float *>(data);
 
     // albedo.txt 口径（说明，未改算法）: per band, the mean of the raw top-of-canopy

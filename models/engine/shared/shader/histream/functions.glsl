@@ -371,7 +371,8 @@ float computeA(float Ci, int Type, float g_m,float Vs_C3,float MM_consts,float R
 // 模块：Planck 与反 Planck。波长 > 50 视为 nm 并换算为 µm。
 //       Planck：W m-2 sr-1 µm-1（c1=1.191e8）；PlanckT：c1 小 1e4 倍，对应 W cm-2 sr-1 µm-1
 //       （由常数推断，待核对）；InvPlanck：由辐亮度（与 Planck 同单位）反求亮温 K。
-//       Planck 内部用 double 计算指数，最后转 float，避免溢出/精度损失。
+//       Planck 全程 float 计算（原来把 float 结果先存进 double 再转回 float，数值完全相同，却让每个包含
+//       本文件的着色器都依赖 shaderFloat64 特性；2026-12-05 去掉）。
 // planck and invplanck functions to convert temperature to radiance
 //--------------------------------------------------------------------------------------------
  float Planck(float wavelength, float temperature)
@@ -382,9 +383,9 @@ float computeA(float Ci, int Type, float g_m,float Vs_C3,float MM_consts,float R
     if(wavelength > 50) wavelength = wavelength / 1000.0;
 
     //if (temperature < 100) temperature = temperature + 273.15;
-    double radiance = c1 / (pow(wavelength, 5) * (exp(c2 / temperature / wavelength) - 1));
+    float radiance = c1 / (pow(wavelength, 5) * (exp(c2 / temperature / wavelength) - 1));
     
-    return float(radiance);
+    return radiance;
 }
 
  float PlanckT(float wavelength, float temperature)
@@ -393,9 +394,9 @@ float computeA(float Ci, int Type, float g_m,float Vs_C3,float MM_consts,float R
     float c2 = 14387.768775039338;
     if(wavelength > 50) wavelength = wavelength / 1000.0;
 
-    double radiance = c1 / (pow(wavelength, 5) * (exp(c2 / temperature / wavelength) - 1)) ;
+    float radiance = c1 / (pow(wavelength, 5) * (exp(c2 / temperature / wavelength) - 1)) ;
     
-    return float(radiance);
+    return radiance;
 }
 
 float InvPlanck(float wavelength,float radiance)
@@ -1610,16 +1611,12 @@ vec2 scattering_phase_function_direct_XZY(vec3 directioni,vec3 directionj)
     // return Gamma;
 
     vec2 Gamma;
-    float thetai = acos(directioni.y);
-    float thetaj = acos(directionj.y);
-    float alphai = 0,alphaj = 0;
-    alphai = atan2(directioni.z,directioni.x);
-    alphaj = atan2(directionj.z,directionj.x);
     //入射方向与出射方向的夹角余弦值; Cosine value of scattering angle between incident direction and exit direction
-    float cosa = cos(thetai) * cos(thetaj) + sin(thetai) * sin(thetaj)*cos(alphai-alphaj);
+    // 2026-12-05：同下方 _paper 版本，用点积并钳位，避免 acos 越界得 NaN。
+    float cosa = clamp(dot(normalize(directioni), normalize(directionj)), -1.0, 1.0);
     //scattering angle 
     float a = acos(cosa);
-    float sina = sin(a);
+    float sina = sqrt(max(1.0 - cosa * cosa, 0.0));
     Gamma.x = abs(sina + (PI - a)*cosa)/(3*PI);
     Gamma.y = abs(sina + a*cosa)/(3*PI);
     return Gamma;
@@ -1648,16 +1645,14 @@ vec2 scattering_phase_function_direct_XZY_paper(vec3 directioni,vec3 directionj)
     // return Gamma;
 
      vec2 Gamma;
-    float thetai = acos(directioni.y);
-    float thetaj = acos(directionj.y);
-    float alphai = 0,alphaj = 0;
-    alphai = atan2(directioni.z,directioni.x);
-    alphaj = atan2(directionj.z,directionj.x);
     //入射方向与出射方向的夹角余弦值; Cosine value of scattering angle between incident direction and exit direction
-    float cosa = cos(thetai) * cos(thetaj) + sin(thetai) * sin(thetaj)*cos(alphai-alphaj);
+    // 2026-12-05：原先由 acos(y)、atan2 重建球面坐标再用球面三角公式求 cosa，浮点舍入会让 |cosa| 略大于 1，
+    // 观测方向与太阳方向重合或相反（热点/逆热点）时 acos(cosa) 得 NaN 并污染像元。
+    // 改为单位向量点积并钳位到 [-1, 1]；对单位向量与原公式在舍入误差内相同。
+    float cosa = clamp(dot(normalize(directioni), normalize(directionj)), -1.0, 1.0);
     //scattering angle 
     float a = acos(cosa);
-    float sina = sin(a);
+    float sina = sqrt(max(1.0 - cosa * cosa, 0.0));
     // Ross (1981) bi-Lambertian spherical leaves; a is the angle between the
     // incident and scattered propagation directions (a = pi: backscatter):
     //   Gamma = (rho+tau)/(3 pi) (sin a - a cos a) + tau/3 cos a

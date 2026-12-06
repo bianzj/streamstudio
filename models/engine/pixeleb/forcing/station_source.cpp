@@ -188,6 +188,7 @@ StationSource::StationSource(const ForcingMetadata& metadata, const std::vector<
     std::map<std::string, std::vector<std::pair<double, double>>> located;  // from columns: first valid latitude/longitude
     struct Pending { bool lat = false, lon = false, elev = false; };
     std::map<std::string, Pending> pending;
+    std::string firstBadTimeAll;  // 全部文件中第一个时间解析失败的行（2026-12-05）
     // 步骤 2：逐文件处理。站点 id 缺省取文件名（不含扩展名），id 必须在全部文件中唯一。
     for (const auto& path : files) {
         if (!fs::is_regular_file(path)) throw std::runtime_error("气象站 CSV 不存在：" + utf8FromPath(path));
@@ -223,14 +224,20 @@ StationSource::StationSource(const ForcingMetadata& metadata, const std::vector<
         }
         // 步骤 3：逐数据行。removed 统计被 missing/range 剔除的值，最后合并进运行报告。
         std::map<std::string, long long> removed;
+        long long badTimeRows = 0;
+        std::string firstBadTime;
         for (; row < lines.size(); ++row) {
             const std::string text = trim(lines[row]);
             if (text.empty() || (!meta_.comment.empty() && text.rfind(meta_.comment, 0) == 0)) continue;
             const auto fields = splitLine(lines[row], delimiter);
             if (static_cast<int>(fields.size()) <= timeColumn) continue;
             double hours = 0;
-            if (!parseTime(fields[timeColumn], meta_.timeFormat, meta_.utcOffsetHours, hours))
-                throw std::runtime_error("气象强迫数据 " + fileName + " 第 " + std::to_string(row + 1) + " 行时间 \"" + fields[timeColumn] + "\" 无法按 " + meta_.timeFormat + " 解析");
+            // 2026-12-05 健壮优先：个别行时间解析失败只跳过该行并计数（最后汇总成一条警告），不再中止整次运行。
+            if (!parseTime(fields[timeColumn], meta_.timeFormat, meta_.utcOffsetHours, hours)) {
+                if (!badTimeRows++) firstBadTime = "气象强迫数据 " + fileName + " 第 " + std::to_string(row + 1) + " 行时间 \"" + fields[timeColumn] + "\" 无法按 " + meta_.timeFormat + " 解析";
+                if (firstBadTimeAll.empty()) firstBadTimeAll = firstBadTime;
+                continue;
+            }
             const std::string id = idColumn >= 0 && static_cast<int>(fields.size()) > idColumn && !fields[idColumn].empty() ? fields[idColumn] : stem;
             const auto known = idFile.find(id);
             if (known != idFile.end() && known->second != fileName) throw std::runtime_error("站点 id \"" + id + "\" 同时出现在 " + known->second + " 和 " + fileName + "，站点 id 在全部文件中必须唯一");
@@ -282,6 +289,8 @@ StationSource::StationSource(const ForcingMetadata& metadata, const std::vector<
             }
         }
         for (const auto& item : removed) report_.removed[item.first] += item.second;
+        if (badTimeRows)
+            report_.warn(fileName + " 有 " + std::to_string(badTimeRows) + " 行时间无法解析，已跳过（首个：" + firstBadTime + "）");
     }
     // 步骤 4：用元数据对全部表头做一次校验（声明的源列是否存在等）。
     ForcingIssues issues;
@@ -308,6 +317,9 @@ StationSource::StationSource(const ForcingMetadata& metadata, const std::vector<
             s = std::move(sorted);
         }
     }
+    // 所有数据行都因时间无法解析被跳过时，给出首个解析失败的行（比“没有数据行”更能说明原因）。
+    if (stations_.empty() && !firstBadTimeAll.empty())
+        throw std::runtime_error(firstBadTimeAll + "（所有数据行的时间都无法解析，请检查 time.format）");
     if (stations_.empty()) throw std::runtime_error("气象站 CSV 里没有数据行");
     double firstTime = std::numeric_limits<double>::infinity();
     for (const auto& station : stations_) for (const auto& item : station.channels) if (!item.second.times.empty()) firstTime = std::min(firstTime, item.second.times.front());

@@ -11,7 +11,7 @@
 // 数据流：energy.cpp 的能量平衡迭代反复调用 surfaceHeatFlux(T) 或 depthHeatFlux(T) 得到 G(T)；
 //         app/image.cpp 逐时次推进节点后调用 advanceThermalState 保存热状态
 // 约定：G 为进入土壤的热通量（W m-2，地表变暖时为正）；温度 K；时间步 dt 至少取 1 s；
-//       历史窗口 kHistorySeconds = 7 h（与 TiRT/TIRTEB 一致，见 PORTING.md）
+//       历史窗口 kHistorySeconds = 7 h（与 TiRT/TIRTEB 一致，见 docs/stream-porting.md）
 // ==========================================================================
 
 #include "heat_conduction.h"

@@ -27,7 +27,7 @@
 - **LST**：用分裂窗（双 TIR 波段）或单通道 + 大气校正做产品基线；STREAM 负责影像级实现、发射率/水汽/云 QA、误差传播、批量与时序，不做可微反演。
 - **LSCT**：给定多角度/多时相/多波段亮温与先验，反演四组分温度 Tss/Tsh/Tls/Tlh；LAI、土壤水分、发射率作为输入/先验，不作为本轮反演变量。方法为变分同化（Gauss–Newton / L-BFGS），梯度来自可微正向链或伴随；EB 用隐式微分或弱约束；后验不确定性用 Laplace 近似或集合方法。SW 的 LST 可作为等式约束或初值。
 
-当前进度：`python/stream-inv/examples/autograd-demo` 单像元原型，autograd 梯度校验通过；LAI/有效温度可识别，单个晴/阴组分温度仅靠多波段亮温条件数高，需要光学 BRF、多角度或先验。LST 的分裂窗基线尚未实现。
+当前进度：`python/stream-inv/examples/autograd-demo` 单像元原型，autograd 梯度校验通过；LAI/有效温度可识别，单个晴/阴组分温度仅靠多波段亮温条件数高，需要光学 BRF、多角度或先验。LST 的分裂窗基线已实现（2026-12-06 更正旧说法“尚未实现”）：引擎 `runSplitWindow`（`models/engine/shared/imaging/inversion.cpp` 约 817 行，与 LS4T 八特征广义分裂窗逐项相同），另有 Python 任务 `inv.split_window`（LS4T 并入，见 [python-tasks.md](python-tasks.md)）。
 
 ### B2. 植被结构约束与卫星同化
 
@@ -66,7 +66,7 @@
 | 工作包 | 内容 | 状态 |
 | --- | --- | --- |
 | WP1 正向完整性 | 大气 LUT/观测算子、完整 BRF、EB 隐式微分、1 nm 选项 | 部分：正向已对齐；无大气；原型无完整 BRF |
-| WP2 LST 基线 / LSCT 反演 | LST：分裂窗 + 发射率/水汽/QA/误差传播；LSCT：多像元反演、先验、不确定性 | LST 基线未实现；LSCT 单像元原型可用 |
+| WP2 LST 基线 / LSCT 反演 | LST：分裂窗 + 发射率/水汽/QA/误差传播；LSCT：多像元反演、先验、不确定性 | LST 分裂窗已实现（引擎 `runSplitWindow` 与 Python `inv.split_window`，2026-12-06 更正）；LSCT 单像元原型可用 |
 | WP3 观测与数据 | Landsat/Sentinel/UAV 读取、SRF/PSF、云/QA、大气校正 | 未开始 |
 | WP4 时间同化 | EB 状态 + 多时相观测；EnKF/4D-Var；物候/土壤水分 | 未开始 |
 | WP5 样本闭环 | stream-engine 样本导出、STREAM-NET 接入、OSSE、精度报告 | STREAM-NET 仅资产，未接推理 |

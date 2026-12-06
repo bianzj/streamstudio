@@ -7,7 +7,7 @@
 // 数据流：scene/classes 提供 LeafOptics/SoilOptics 参数；shortwave / image 逐波段取得叶片
 //         反射率/透射率与土壤反射率，再交给冠层闭合（canopy.cpp）和节点辐射度（radiosity）
 // 约定：光谱网格固定为 400-2400 nm，间隔 1 nm（kSpectralCount = 2001）；
-//       全部用 float 计算，与 TiRT/SCOPE 的 fluspect、soilopt 数值逐项保留（见 PORTING.md）
+//       全部用 float 计算，与 TiRT/SCOPE 的 fluspect、soilopt 数值逐项保留（见 docs/stream-porting.md）
 // 来源：base/soilopt.py（BSM）
 // ==========================================================================
 

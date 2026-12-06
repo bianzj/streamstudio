@@ -33,7 +33,7 @@ layout(push_constant) uniform Push { uint facets,ping;float skyRadiosity,relaxat
 const uint INACTIVE_SIDE=0xffffffffu;
 // 入口：一个线程处理一个面元侧（共 2*facets 个）。输出 H[s]，单位同辐射度/辐照度。
 void main() {
-    uint s=gl_GlobalInvocationID.x; if(s>=2u*pc.facets) return;
+    uint s=(gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x); if(s>=2u*pc.facets) return;
     // 特殊分支：地面背面只保留直射辐照度，不参与散射交换。
     // Soil-facing back side of a ground facet: not a receiving surface.
     if(groundCounts[s]==INACTIVE_SIDE) { H[s]=max(0.0,optics[s].directIrradiance); return; }

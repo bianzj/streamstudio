@@ -37,6 +37,9 @@ import { pixelHistoryConfig, projectHistoryScope, runDirectories, stableValue } 
 import { pruneRunsInBackground, publishRunManifest } from '../run-retention.mjs'
 import { FORCING_METADATA_FILE, FORCING_PRESETS, createForcingRules, isPlainObject, isPresetName } from './forcing.mjs'
 import { createRasterTools } from './rasters.mjs'
+// 2026-12-06：Python 任务（LS4T 并入）经同一个串行队列运行，见 server/python-bridge.mjs、docs/python-tasks.md。
+import { createPythonBridge, ENGINE_FALLBACK_TASKS } from '../python-bridge.mjs'
+const ENGINE_FALLBACK_TASK = (task) => Object.hasOwn(ENGINE_FALLBACK_TASKS, task)
 
 // 常量：PROGRESS 匹配引擎 stdout 的进度行 "STREAM<TAB>progress<TAB>百分比<TAB>阶段"；
 // PRODUCT_FILE 为运行产品的扩展名（.tif/.json）；PACK_KINDS 为合法的气象数据包索引 kind；
@@ -103,6 +106,9 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   const queue = []
   let active = null
   let nextId = 1
+  // 仓库根 = models 的上一级（开发机）；安装后那里是 app.asar，桥接层改用 <resources>/python。
+  const python = createPythonBridge({ repoRoot: modelRoot ? dirname(modelRoot) : null, resourceRoot })
+  const pythonOutputRoot = () => join(documents, 'python')
 
   const engine = () => resolveNativeEngine(candidates)
   const dataDir = () => join(dirname(engine()), 'stream-defined')
@@ -220,9 +226,11 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     if (job.stopped) { finish(job, 'stopped', null); return }
     job.status = 'running'
     job.startedAt = Date.now()
-    job.stage = '启动引擎'
-    const executable = assertEngine()
-    const child = spawn(executable, args, { cwd: dirname(executable), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    job.stage = job.command ? '启动 Python' : '启动引擎'
+    // job.command（Python 任务）：{ executable, args, env, cwd }；否则启动 stream-engine。
+    const executable = job.command ? job.command.executable : assertEngine()
+    const child = spawn(executable, job.command ? job.command.args : args, { cwd: job.command?.cwd || dirname(executable),
+      ...(job.command?.env ? { env: job.command.env } : {}), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     job.child = child
     // A stuck engine (network share, dead loop) would otherwise block the
     // serial queue forever.  Kill the process tree and let the close handler
@@ -317,7 +325,8 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // 3) 检查气象数据包路径的非 ASCII 可达性；4) 入队，真正启动时才建输出目录并写
   // seproject.json 和 run-manifest.json，再调用 launch。
   // ---------- image runs ----------
-  function submitRun(data) {
+  // options.onFinished(outputDir, status, result)：任务结束后回调（Python 任务回退到引擎时写 summary.json 用）。
+  function submitRun(data, options = {}) {
     assertEngine()
     const scene = structuredClone(data.scene && typeof data.scene === 'object' ? data.scene : data)
     const projectPath = scene.projectPath || data.projectPath
@@ -375,7 +384,9 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       collect(status) {
         let result = null
         try { result = JSON.parse(readFileSync(join(job.outputDir, 'scene_summary.json'), 'utf8')) } catch {}
-        return { products: runProducts(job.outputDir, status), summary: result, convergenceNodes: job.convergenceNodes }
+        const collected = { products: runProducts(job.outputDir, status), summary: result, convergenceNodes: job.convergenceNodes }
+        try { options.onFinished?.(job.outputDir, status, collected) } catch {}
+        return collected
       }
     }
     return { ...enqueue(job), ...(warnings.length ? { warnings } : {}) }
@@ -721,6 +732,84 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     })
   }
 
+  // 模块：Python 任务（2026-12-06，LS4T 并入）。请求格式见 docs/python-tasks.md。
+  // 执行顺序：Python 可用且任务就绪 → python -m streamcore.run <outputDir>/request.json；
+  // 否则有引擎实现的任务（目前是分裂窗）改由引擎执行，结果摘要写 executor=engine 并标注；都不行时报错说明缺什么。
+  // Python 运行失败（退出码非 0）且任务有引擎实现时，自动再排一个引擎任务（结果同样标注）。
+  // ---------- python tasks ----------
+  function writePythonSummary(outputDir, patch) {
+    const path = join(outputDir, 'summary.json')
+    let summary = {}
+    try { summary = JSON.parse(readFileSync(path, 'utf8')) } catch {}
+    mkdirSync(outputDir, { recursive: true })
+    writeFileSync(path, JSON.stringify({ kind: 'stream-python-result', schemaVersion: 1, ...summary, ...patch }, null, 2) + '\n', 'utf8')
+  }
+
+  function submitEngineFallback(request, outputDir, planned) {
+    // jax.stream_project：交给引擎的是同一个 Studio 工程（按工程自己的输出目录与相对路径运行）。
+    let data
+    if (planned.projectFile) {
+      const scene = projects.readProjectFile(planned.projectFile)
+      if (!scene) throw new Error(`不能改由引擎执行：${windowsPath(planned.projectFile)} 不是 Studio 的 STREAM 工程（引擎回退只支持 Studio 工程文件）`)
+      const { outputRoot: _ignored, ...rest } = scene.scene && typeof scene.scene === 'object' ? scene.scene : scene
+      data = { scene: { ...rest, projectPath: windowsPath(planned.projectFile) } }
+    } else data = { scene: { ...planned.scene, outputRoot: windowsPath(outputDir) } }
+    return submitRun(data, {
+      onFinished: (engineDir, status, collected) => writePythonSummary(outputDir, {
+        task: request.task, status: ['completed', 'non_converged'].includes(status) ? 'completed' : 'failed',
+        executor: 'engine', executorNote: '由引擎执行', engineOutputDir: windowsPath(engineDir), engineStatus: status,
+        degraded: planned.degraded, warnings: [], products: (collected.products || []).map((file) => ({ file: windowsPath(file) })),
+        result: collected.summary?.inversion || collected.summary || null, finishedAt: new Date().toISOString()
+      })
+    })
+  }
+
+  function submitPython(data) {
+    const request = structuredClone(data && data.request && typeof data.request === 'object' ? data.request : data)
+    if (request && typeof request === 'object' && !request.outputDir) {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      request.outputDir = windowsPath(join(pythonOutputRoot(), `${String(request.task || 'task').replace(/[^\w.-]+/g, '_')}_${stamp}`))
+    }
+    if (request && typeof request.outputDir === 'string') request.outputDir = windowsPath(resolve(normalizeHostPath(request.outputDir)))
+    const planned = python.plan(request, { preferEngine: data?.executor === 'engine', reason: data?.executor === 'engine' ? '请求指定由引擎执行' : '' })
+    const outputDir = resolve(normalizeHostPath(request.outputDir))
+    if (planned.mode === 'engine') {
+      const summary = submitEngineFallback(request, outputDir, planned)
+      return { ...summary, executor: 'engine', degraded: planned.degraded, outputDir: windowsPath(outputDir) }
+    }
+    const label = `Python ${request.task}`
+    const job = {
+      kind: 'python', label, successCodes: [0],
+      command: { ...planned.command, args: ['-X', 'utf8', '-B', '-m', 'streamcore.run', join(outputDir, 'request.json')] },
+      start() {
+        job.outputDir = outputDir
+        mkdirSync(outputDir, { recursive: true })
+        writeFileSync(join(outputDir, 'request.json'), JSON.stringify(request, null, 2) + '\n', 'utf8')
+        const runId = new Date().toISOString().replace(/[:.]/g, '-')
+        job.manifest = { kind: 'stream-python-run', schemaVersion: 1, runId, task: request.task, outputDir: windowsPath(outputDir), status: 'running',
+          executor: 'python', interpreter: windowsPath(planned.interpreter), interpreterSource: planned.source, startedAt: new Date().toISOString() }
+        writeManifest(job, {})
+        launch(job, [])
+      },
+      collect(status) {
+        let summary = null
+        try { summary = JSON.parse(readFileSync(join(outputDir, 'summary.json'), 'utf8')) } catch {}
+        let fallback = null
+        if (status === 'failed' && ENGINE_FALLBACK_TASK(request.task)) {
+          try {
+            const again = python.plan(request, { preferEngine: true, reason: `Python 运行失败：${summary?.errors?.[0] || '退出码非 0'}` })
+            fallback = submitEngineFallback(request, outputDir, again)
+            emit({ type: 'job-log', job: { id: job.id, kind: job.kind, label }, level: 'warning', text: `警告：Python 任务失败，已改由引擎执行（任务 ${fallback.id}）` })
+          } catch (error) {
+            emit({ type: 'job-log', job: { id: job.id, kind: job.kind, label }, level: 'error', text: `Python 任务失败，引擎回退也不可用：${error.message}` })
+          }
+        }
+        return { executor: 'python', summary, outputDir: windowsPath(outputDir), ...(fallback ? { fallbackJob: fallback } : {}) }
+      }
+    }
+    return { ...enqueue(job), executor: 'python', interpreter: windowsPath(planned.interpreter), outputDir: windowsPath(outputDir) }
+  }
+
   // 模块：路由表与请求分发。routes 的键为 "方法 路径"，值为 (请求体) => 结果（可为 Promise）；
   // handle 返回 false 表示不是本服务的接口，由 server.mjs 继续处理。
   // ---------- routes ----------
@@ -761,7 +850,11 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       const kind = ['folder', 'project', 'era5', 'station', 'metadata', 'coefficients'].includes(data.kind) ? data.kind : 'file'
       const paths = await pick(kind)
       return paths.length ? { path: paths[0], paths } : { cancelled: true }
-    }
+    },
+    // Python 任务（docs/python-tasks.md）。GET 的 ?refresh=1 重新探测解释器。
+    'POST /api/stream/python/run': (data) => submitPython(data),
+    'GET /api/stream/python/tasks': (_data, url) => python.tasks({ refresh: url?.searchParams.get('refresh') === '1' }),
+    'GET /api/stream/python/status': (_data, url) => python.status({ refresh: url?.searchParams.get('refresh') === '1' })
   }
 
   // 作用：处理 /api/stream/*。GET /events 建立 SSE 并先推一条 status；
@@ -778,7 +871,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     }
     const route = routes[`${request.method} ${url.pathname}`]
     if (!route) return false
-    try { return json(response, 200, await route(request.method === 'GET' ? {} : await body(request))) }
+    try { return json(response, 200, await route(request.method === 'GET' ? {} : await body(request), url)) }
     catch (error) { return json(response, 400, { error: error.message, ...(error.code ? { code: error.code } : {}) }) }
   }
 

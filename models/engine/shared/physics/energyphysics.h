@@ -50,11 +50,20 @@ inline bool facetEnergyConverged(uint32_t failingFacets, uint32_t totalFacets) {
     return totalFacets > 0 && uint64_t(failingFacets) * 1000U < totalFacets;
 }
 // 完整收敛条件：失败面元比例达标，且最大等效温度残差（|R| / (dR/dT)，K）有限并 ≤ 0.5 K。
+// （2026-12-05 起 FacetEB 节点迭代改用下面的分位数版本；本函数保留给其他调用方与测试。）
 inline bool facetEnergyConverged(uint32_t failingFacets, uint32_t totalFacets,
                                  double maximumEquivalentK) {
     return facetEnergyConverged(failingFacets, totalFacets) &&
         std::isfinite(maximumEquivalentK) &&
         maximumEquivalentK <= facetEnergyMaxEquivalentK;
+}
+// 分位数版本（2026-12-05，审阅 F2）：等效温度残差超过 0.5 K 的面元也必须少于 0.1 %（即 99.9 % 分位数 ≤ 0.5 K），
+// 最大值只进诊断。原先要求“全场最大值 ≤ 0.5 K”：弱风强光下少数叶片的气孔–叶温联立根很平，每轮总有几个叶片
+// 换一个根，最大值永远压不下去，节点跑满迭代上限（结果相同，只是多花数倍时间）。
+inline bool facetEnergyConvergedQuantile(uint32_t failingFacets, uint32_t equivalentFailingFacets,
+                                         uint32_t totalFacets) {
+    return facetEnergyConverged(failingFacets, totalFacets) &&
+        facetEnergyConverged(equivalentFailingFacets, totalFacets);
 }
 
 // 模块：土壤一维热传导（FacetEB 土壤方法 2 的土柱）。13 个层界给出 12 个单元，

@@ -1,0 +1,77 @@
+// ==========================================================================
+// 文件：cone_energy.h
+// 功能：统计锥复合地形（TiRT terrain_type = 2）的能量平衡辐射收支（TiRT 移植 T3b，2026-12-06）：
+//       13 个面元群（平地 + 12 个锥面方位）各自用平面闭合求短波 / 长波，再按 terrain_energy 的互易交换合成
+//       （terrain_energy.flux_weights / prepare_shortwave / prepare_longwave 的复合分支）。
+// 主要接口：
+//   1. ConeRadiation / buildConeRadiation：一个时次的面元群（局地太阳、局地垄行走向、面元冠层与节点、平面通量权重）
+//   2. coneShortwave：短波吸收（每单位组分面积，与 ShortwaveAbsorption 同口径），spectra 为分组后的叶片 / 土壤光谱
+//   3. coneLongwave：长波吸收（四组分温度的函数，能量平衡每次迭代调用）
+// 约定：冠层在锥面上按面元面积折算（LAI、树冠密度乘 cos β）；只用第一类锥（TiRT terrain_energy 只支持一类）；
+//       场景权重（光照土壤份额、光照叶面积）按面元群面积加权后归一到每单位土壤 / 叶面积（引擎能量平衡的口径）。
+// ==========================================================================
+
+#pragma once
+#include "energy.h"
+#include "shortwave.h"
+#include "../shared/imaging/physics/radiosity.h"
+#include "../shared/imaging/physics/terrain_cones.h"
+
+#include <array>
+#include <optional>
+#include <vector>
+
+namespace stream {
+
+struct ConePatch {
+    CanopyStructure structure;          // local row azimuth, scaled crown density
+    double lai = 0.0;
+    const CanopyNodes* nodes = nullptr; // structured canopies
+    const HomCanopy* hom = nullptr;     // homogeneous canopies
+    double zenith = 0.0, azimuth = 0.0, visibility = 0.0;
+    double full[4]{}, dark[4]{};
+    StructuredLayout litLayout, darkLayout;
+};
+
+struct ConeRadiation {
+    ConeEnergyGeometry geometry;
+    std::vector<ConePatch> patches;
+    double weights[4]{};
+    // owned canopy nodes (plane and facet)
+    CanopyNodes planeNodes, facetNodes;
+    std::optional<HomCanopy> planeHom, facetHom;
+};
+
+// 不能移动或复制（patches 指向本对象的节点）。
+void buildConeRadiation(ConeRadiation& out, const ConeShape& shape, const CanopyStructure& structure, double lai,
+                        const RowHemisphere* rowTable, double sza, double saa);
+
+ShortwaveAbsorption coneShortwave(const ConeRadiation& radiation, const SolarBins& sun, const std::vector<float>& leafRho,
+                                  const std::vector<float>& leafTau, const std::vector<float>& soilRho, double globalShortwave,
+                                  double diffuseFraction, double sza);
+
+std::array<double, 4> coneLongwave(const ConeRadiation& radiation, double leafEmissivity, double soilEmissivity, double sky,
+                                   double tss, double tsh, double tls, double tlh, double sigma = kStefanBoltzmann);
+
+// 能量平衡的长波钩子（EnergySurface::longwave）：coneLongwave 对 [L↓, σTss⁴, σTsh⁴, σTls⁴, σTlh⁴] 是线性的（各面元平面闭合与
+// 面元群交换都是线性方程组），每个时次按发射率建一次 4×5 矩阵（5 次完整求解），之后每次迭代只做矩阵乘。发射率变化时自动重建。
+// 与逐次完整求解的差在舍入量级（tirt_parity_check 的 "cone eb longwave, linear form" 项）。
+// （2026-12-06 删去了无使用者的非线性钩子 ConeLongwave——每次迭代直接调 coneLongwave 的并列实现；coneLongwave 本身保留，
+//  线性钩子用它建矩阵，对照程序用它比 TiRT。）
+class ConeLongwaveLinear final : public SurfaceLongwave {
+public:
+    explicit ConeLongwaveLinear(const ConeRadiation& radiation) : radiation_(&radiation) {}
+    std::array<double, 4> absorbed(double leafEmissivity, double soilEmissivity, double sky, double tss, double tsh, double tls,
+                                   double tlh) const override;
+
+private:
+    const ConeRadiation* radiation_;
+    mutable bool built_ = false;
+    mutable double leaf_ = 0.0, soil_ = 0.0;
+    mutable double matrix_[4][5]{};
+};
+
+// 每单位水平面积的土壤表面积（场景通量的土壤项权重，EnergySurface::soilArea）。
+inline double coneSoilArea(const ConeRadiation& radiation) { return radiation.weights[0] + radiation.weights[1]; }
+
+}  // namespace stream

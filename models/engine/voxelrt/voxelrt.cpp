@@ -23,12 +23,15 @@
 // Created by admin on 2024/1/26.
 //
 
+#include "../shared/histream/buffercheck.h"
 #include "voxelrt.h"
 #include "../shared/physics/atmosphere_lut.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <stdexcept>
 
 namespace {
 // 作用：黑体 Planck 光谱辐亮度。
@@ -234,6 +237,17 @@ bool Voxelrt::run(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO> &
         transportSaa = sun.saa;
     };
 
+    // 2026-12-05 健壮优先：单个观测的影像或可选的三维辐射场导出失败只警告并继续其余观测
+    // （原先影像写盘失败被忽略、退出码 0；辐射场导出失败则一张影像都没有），结束时以 false（退出码 1）报告。
+    int outputFailures = 0;
+    const auto guarded = [&](const char* what, const auto& step) {
+        try { step(); }
+        catch (const std::exception& error) {
+            ++outputFailures;
+            std::cerr << "voxelrt: warning: " << what << " failed (" << error.what() << "); continuing\n";
+        }
+    };
+
     // 步骤 2：按观测模式循环——UAV 航点 或 视角序列。
     if(modelio->isUAVTrave && modelio->n_pos > 0) {
 
@@ -245,11 +259,11 @@ bool Voxelrt::run(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO> &
                       << " X=" << position.x << " Y=" << position.y
                       << " H=" << position.z << std::endl;
             runTransport(modelio->angles.front());
-            if (modelio->isRadiationProcess && kpos == 0) {
-                outputRadiationProcess(modelio);
-            }
             if (modelio->isImage) {
-                outputPos(modelio, fileio, -1, kpos);
+                guarded("image output", [&] { outputPos(modelio, fileio, -1, kpos); });
+            }
+            if (modelio->isRadiationProcess && kpos == 0) {
+                guarded("3D radiation export", [&] { outputRadiationProcess(modelio); });
             }
         }
     }else {
@@ -263,20 +277,27 @@ bool Voxelrt::run(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO> &
                       << "    sza_" << std::to_string(angle.sza) << "    saa_" << std::to_string(angle.saa)
                       << std::endl;
             runTransport(angle);
-            if (modelio->isRadiationProcess && kangle == 0) {
-                outputRadiationProcess(modelio);
-            }
+            // 先出影像，再导出可选的三维辐射场（导出失败不再影响影像）。
             if (modelio->isImage) {
-                if (fileio->m_pVoxelrtXml->sensorxml.projection == Projection::PERSPECTIVE)
-                    outputPos(modelio, fileio, -1, -1);
-                else
-                    output(modelio, fileio, -1, kangle);
+                guarded("image output", [&] {
+                    if (fileio->m_pVoxelrtXml->sensorxml.projection == Projection::PERSPECTIVE)
+                        outputPos(modelio, fileio, -1, -1);
+                    else
+                        output(modelio, fileio, -1, kangle);
+                });
+            }
+            if (modelio->isRadiationProcess && kangle == 0) {
+                guarded("3D radiation export", [&] { outputRadiationProcess(modelio); });
             }
             std::cout << "PROGRESS\t" << 10 + 85 * (kangle + 1) / std::max(1, modelio->n_angle)
                       << "\t辐射传输观测 " << kangle + 1 << "/" << modelio->n_angle << std::endl;
         }
     }
 
+    if (outputFailures) {
+        std::cout << "PROGRESS\t100\t体元辐射传输计算完成，但有 " << outputFailures << " 项输出未写出" << std::endl;
+        return false;
+    }
     std::cout << "PROGRESS\t100\t体元辐射传输计算完成" << std::endl;
     return true;
 }
@@ -301,11 +322,11 @@ void Voxelrt::outputRadiationProcess(std::shared_ptr<VoxelrtIO>& modelio) {
     // DEFERRED[低] 内存: 整个 rads 缓冲（n_voxel×2n_wave×8 B）连同等大的 host-visible staging 一起回读，而这里只用到每体元前 n_wave 个环境项；大场景可占用主机内存；建议：用带步长的 vkCmdCopyBuffer 区域只回读所需的段。
     std::vector<VoxelRad> radiosities(voxelCount * radiationStride);
     const auto download = [&](const nvvk::Buffer& source, void* destination, VkDeviceSize size) {
-        nvvk::Buffer staging = modelio->m_pAlloc->createBuffer(
+        nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
             size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxelrt/voxelrt.cpp:324");
         m_pVirtual->bufferToBuffer(modelio, source, size, staging);
-        void* mapped = modelio->m_pAlloc->map(staging);
+        void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxelrt/voxelrt.cpp:328");
         std::memcpy(destination, mapped, static_cast<size_t>(size));
         modelio->m_pAlloc->unmap(staging);
         modelio->m_pAlloc->destroy(staging);
@@ -485,13 +506,13 @@ void Voxelrt::output(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO
     const size_t imageElements = static_cast<size_t>(width) * height;
     const size_t totalElements = imageElements * nWave;
     const VkDeviceSize bufferSize = totalElements * sizeof(float);
-    nvvk::Buffer pixelBuffer = modelio->m_pAlloc->createBuffer(
-        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(
+        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxelrt/voxelrt.cpp:508");
 
     m_pVirtual->bufferToBuffer(
         modelio, *(modelio->m_virtualio->m_pBufferStorage), bufferSize, pixelBuffer);
 
-    void* mappedData = modelio->m_pAlloc->map(pixelBuffer);
+    void* mappedData = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "voxelrt/voxelrt.cpp:514");
     std::vector<float> sourceData(totalElements);
     std::memcpy(sourceData.data(), mappedData, static_cast<size_t>(bufferSize));
     modelio->m_pAlloc->unmap(pixelBuffer);
@@ -531,10 +552,12 @@ void Voxelrt::output(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO
     }
 
     const float time = knode == -1 ? -1.0f : modelio->meteo.t;
-    fileio->writeTIFData(
+    if (!fileio->writeTIFData(
         modelio->projectDir, orthData.data(), width, height, nWave,
         angle, time, fileio->m_pVoxelrtXml->atmospherexml.enabled ? "_v_a" : "_v", -1, false,
-        voxelrtBandNames(modelio->waves, modelio->isTemperature));
+        voxelrtBandNames(modelio->waves, modelio->isTemperature))) {
+        throw std::runtime_error("VoxelRT GeoTIFF output failed");
+    }
 }
 
 // 模块：透视投影或 UAV 航点观测的 TIFF 输出（不做正射重采样，像元与传感器像面一一对应）。
@@ -553,13 +576,13 @@ void Voxelrt::outputPos(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<Fil
 
     const size_t totalElements = static_cast<size_t>(width) * height * nWave;
     const VkDeviceSize bufferSize = totalElements * sizeof(float);
-    nvvk::Buffer pixelBuffer = modelio->m_pAlloc->createBuffer(
-        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(
+        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxelrt/voxelrt.cpp:578");
 
     m_pVirtual->bufferToBuffer(
         modelio, *(modelio->m_virtualio->m_pBufferStorage), bufferSize, pixelBuffer);
 
-    void* mappedData = modelio->m_pAlloc->map(pixelBuffer);
+    void* mappedData = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "voxelrt/voxelrt.cpp:584");
     std::vector<float> outputData(totalElements);
     std::memcpy(outputData.data(), mappedData, static_cast<size_t>(bufferSize));
     modelio->m_pAlloc->unmap(pixelBuffer);
@@ -606,10 +629,12 @@ void Voxelrt::outputPos(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<Fil
         }
     }
     const float time = knode == -1 ? -1.0f : modelio->meteo.t;
-    fileio->writeTIFData(
+    if (!fileio->writeTIFData(
         modelio->projectDir, outputData.data(), width, height, nWave,
         angle, time, fileio->m_pVoxelrtXml->atmospherexml.enabled ? "_v_a" : "_v", kpos, false,
-        voxelrtBandNames(modelio->waves, modelio->isTemperature));
+        voxelrtBandNames(modelio->waves, modelio->isTemperature))) {
+        throw std::runtime_error("VoxelRT GeoTIFF output failed");
+    }
 }
 
 

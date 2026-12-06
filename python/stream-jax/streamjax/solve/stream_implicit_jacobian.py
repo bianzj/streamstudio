@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import NamedTuple
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -14,6 +15,27 @@ class ExactRoot(NamedTuple):
     converged: jnp.ndarray
 
 
+def _effective_tolerance(tolerance, dtype):
+    """Tolerance the dtype can actually reach (2026-12-05, review G3).
+
+    The exact mode asks for 1e-10; without ``jax_enable_x64`` the arrays are float32, rounding alone keeps the scaled
+    residual around 1e-7 and every pixel used to fail silently (QA = 8, no message). Raise the tolerance to 64 ulp of
+    the working dtype and warn once instead.
+    """
+    floor = 64.0 * float(jnp.finfo(dtype).eps)
+    if tolerance < floor:
+        global _WARNED_PRECISION
+        if not _WARNED_PRECISION:
+            warnings.warn(f"STREAM exact solve runs in {jnp.dtype(dtype).name}; tolerance {tolerance:g} relaxed to {floor:.2e} "
+                          "(enable jax_enable_x64 for the full precision)", RuntimeWarning, stacklevel=3)
+            _WARNED_PRECISION = True
+        return floor
+    return tolerance
+
+
+_WARNED_PRECISION = False
+
+
 def solve_exact(function, initial, scales, *, max_iterations, backtracking_steps, tolerance) -> ExactRoot:
     """Solve one coordinate vector using the max norm of function(point) / scales.
 
@@ -21,6 +43,7 @@ def solve_exact(function, initial, scales, *, max_iterations, backtracking_steps
     search keeps the prior point and stops. All three outputs are detached;
     implicit_coordinates attaches the chosen tangent after the caller checks validity.
     """
+    tolerance = _effective_tolerance(tolerance, jnp.asarray(initial).dtype)
     evaluate = lambda point: function(point) / scales
     differentiate = jax.jacfwd(evaluate)
 

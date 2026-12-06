@@ -357,6 +357,12 @@ def _layout(project, read, solar_angles):
     if terrain_mode in ("facet", "composite"):
         slope, aspect = dem_orientation(surface.get("dem"), grid, project.path.parent, lat)
         return geometry, (slope, aspect, np.zeros(grid.shape)), "facet", 0.0, location
+    if terrain_mode == "cones":
+        # 2026-12-06: the engine's statistical cone terrain (TiRT terrain_type 2) has no StreamJAX counterpart. The engine's
+        # inversion / assimilation treat cones as flat terrain, so do the same here and say so instead of failing.
+        warnings.warn('terrain mode "cones" (statistical cone terrain) is not implemented in StreamJAX; '
+                      "treated as flat terrain, as the engine does for inversion and assimilation", stacklevel=2)
+        return geometry, (np.zeros(grid.shape), np.zeros(grid.shape), np.zeros(grid.shape)), "flat", 0.0, location
     if terrain_mode not in ("none", "flat", "single", "hill", "ridge"):
         raise ValueError(f"unknown STREAM terrain mode {terrain_mode!r}")
     slope = read(terrain.get("slope"), "terrain slope", default=None if terrain_mode in ("single", "hill", "ridge") else 0.0)
@@ -888,11 +894,14 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     if eb:
         failures = node_failures / np.maximum(node_attempts, 1)
         exceeded = np.flatnonzero(failures > max_unconverged)
+        # 2026-12-05：与 C++（pixeleb.cpp，2026-12-01 起）一致——未收敛比例超过上限只标注为 warning 并保留整景结果，
+        # 不再抛异常丢掉全部产品。超限节点记在 metadata["exceeded_nodes"]。
         if exceeded.size:
-            node = exceeded[0]
-            raise RuntimeError(f"STREAM EB node {node} has {node_failures[node]}/{node_attempts[node]} unconverged pixels "
-                               f"(limit {max_unconverged:g})")
-        metadata["convergence_status"] = "warning" if np.any(failures >= 0.01) else "passed"
+            node = int(exceeded[0])
+            warnings.warn(f"STREAM EB node {node} has {node_failures[node]}/{node_attempts[node]} unconverged pixels "
+                          f"(limit {max_unconverged:g}); results are kept and flagged", RuntimeWarning, stacklevel=2)
+            metadata["exceeded_nodes"] = ",".join(str(int(item)) for item in exceeded)
+        metadata["convergence_status"] = "warning" if exceeded.size or np.any(failures >= 0.01) else "passed"
         metadata["max_node_unconverged_fraction"] = str(float(failures.max()))
     shaped = {name: item._replace(values=item.values.reshape(grid.shape + (len(item.bands),))) for name, item in products.items()}
     return StreamRasterProducts(project, shaped, metadata)

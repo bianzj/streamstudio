@@ -11,7 +11,7 @@ Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分�
 | FacetEB 神经代理 | [python/stream-proxy/](python/stream-proxy/README.md) | 用原生引擎生成训练样本，训练和验证节点类别均值代理。通过实验性导出接口供 StreamJAX 使用，当前验证范围见 [代理研究说明](docs/differentiable-inversion-and-surrogate.md)。 |
 | 反演示例 | [python/stream-inv/](python/stream-inv/README.md) | 保留早期单像元 autograd 对照示例。当前 JAX 反演模块位于 [streamjax/inv/](python/stream-jax/streamjax/inv/)。 |
 | GUI 与服务端 | [src/renderer/](src/renderer/) · [desktop/](desktop/) · [server.mjs](server.mjs) · [server/stream/](server/stream/) | 前端页面、Electron 外壳、本地服务和影像任务接口。三维仿真、遥感影像模拟均调用原生引擎。 |
-| 工程案例与回归 | [tests/](tests/README.md) · [tools/regression/](tools/regression/) | 编号工程、共享输入和回归脚本。三维工程目录默认打开 `project.json`，也可显式打开结构一致的 `project-maize1.json` 等 JSON 文件。 |
+| 工程案例 | [tests/](tests/README.md) | 编号工程与共享输入（测试只用这些工程）。三维工程目录默认打开 `project.json`，也可显式打开结构一致的 `project-maize1.json` 等 JSON 文件。 |
 
 开发时用原生引擎做正向结果对照，用有限差分核对 JAX 梯度。代理按训练覆盖范围报告误差和越域状态，针对现场观测的精度另行验证。GUI 中的 Stream3D 画面代理是独立集成。
 

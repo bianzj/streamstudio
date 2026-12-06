@@ -8,10 +8,11 @@ namespace histream::facet {
 
 enum class Backend { Cpu, Gpu, Auto };
 
+// 缺省（空串）为 auto（2026-12-05 起，原为 gpu）：先试 GPU，失败回退 CPU 并标注；显式 "gpu" 仍不回退。
 inline Backend requestedBackend(std::string_view name)
 {
     if (name == "cpu") return Backend::Cpu;
-    if (name == "auto") return Backend::Auto;
+    if (name == "auto" || name.empty()) return Backend::Auto;
     return Backend::Gpu;
 }
 

@@ -8,7 +8,7 @@
 //      夜间（太阳在地平线以下）把光照组分并入阴影组分
 //   3. thermalSceneAt / setThermalMaterial：按地形模式与地类构造 ThermalScene 的几何与材料部分
 //   4. localRelativeAzimuth：斜坡面局地坐标系下的太阳—观测相对方位角
-//   5. forEachThermalView：枚举像元内子视角（平地/单坡/面元一个；hill/ridge 为多个面元 + 平地背景）
+//   5. localViewOf：像元的局地视角（平地：水平几何；单坡/面元：坡面局地几何）
 //   6. thermalPixel：合成亮温与发射率归一化表面温度（double 与 Ad 两种标量）
 //   7. thermalSceneWeights：同一算子的线性形式（面积平均权重），供反演使用
 //   8. 天空温度换算：skyTemperatureFromLongwave、swinbankLongwave；显式模板实例化
@@ -94,8 +94,8 @@ std::array<double, 4> thermalWeights(const HomCanopy& nodes, double lai, double 
 }
 
 // 模块：构造 ThermalScene 的几何部分。flat：局地几何 = 水平几何（视天顶角上限 89.9°）；
-// single/facet：按坡度/坡向求局地太阳与观测天顶角及局地相对方位角；
-// hill/ridge：只记录复合参数（坡度、覆盖度、走向、端面比例），由 forEachThermalView 展开。
+// single/facet：按坡度/坡向求局地太阳与观测天顶角及局地相对方位角。
+// 统计锥复合地形（cones）不改这里的几何（水平几何），锥群由调用方设 scene.cones。
 // 返回 false 表示面元背向传感器（cos 观测角 ≤ 0），该像元不可见。
 bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, double saa, double vza, double vaa,
                     ThermalScene& scene)
@@ -106,7 +106,6 @@ bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, doub
     scene.vaa = vaa;
     scene.thermalView = std::min(vza, 89.9);
     scene.thermalSza = sza;
-    scene.terrain = ThermalTerrain::Flat;
     // Single slope and the DEM facet field both give one plane per pixel (2026-11-20: single slope used to be
     // imaged with the horizontal geometry although its shortwave forcing was tilted).
     if ((terrain.mode == TerrainRadiation::Facet || terrain.mode == TerrainRadiation::Single) &&
@@ -123,16 +122,8 @@ bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, doub
         // FIX(2026-11-21 S-2): the hotspot / sunlit-fraction kernels also need the azimuth difference in the slope
         // plane, not the horizontal vaa - saa (only the zenith angles used to be transformed).
         scene.thermalRelative = localRelativeAzimuth(sza, saa, vza, vaa, scene.thermalSza, scene.thermalView);
-    } else if (terrain.mode == TerrainRadiation::Hill && terrain.coneSlope && !terrain.coneSlope->empty()) {
-        scene.terrain = ThermalTerrain::Hill;
-        scene.slope = (*terrain.coneSlope)[pixel];
-        scene.coverage = std::clamp(static_cast<double>((*terrain.coneDensity)[pixel]), 0.0, 1.0);
-    } else if (terrain.mode == TerrainRadiation::Ridge && terrain.ridgeSlope && !terrain.ridgeSlope->empty()) {
-        scene.terrain = ThermalTerrain::Ridge;
-        scene.slope = (*terrain.ridgeSlope)[pixel];
-        scene.coverage = std::clamp(static_cast<double>((*terrain.ridgeDensity)[pixel]), 0.0, 1.0);
-        scene.strike = (*terrain.ridgeAspect)[pixel];
-        scene.endFraction = std::clamp(terrain.endFraction, 0.0, 0.5);
+        scene.facetSlope = (*terrain.slope)[pixel];
+        scene.facetAspect = (*terrain.aspect)[pixel];
     }
     return true;
 }
@@ -171,56 +162,55 @@ double localRelativeAzimuth(double szaDeg, double saaDeg, double vzaDeg, double 
     return std::acos(std::clamp(cosine, -1.0, 1.0)) / d;
 }
 
-// 匿名命名空间：枚举子视角的内部工具。
+// 匿名命名空间：局地视角与结构化冠层权重的内部工具。
 namespace {
 
-// 模块：子视角枚举 forEachThermalView（thermalPixel 与 thermalSceneWeights 共用，保证二者一致）。
-// 投影权重 projection：平地/单坡/面元 = 1；hill/ridge = 覆盖度 × 面元权重 × cos(局地观测角)，
-// 平地背景 = (1 − 覆盖度) × cos(观测角)。hill：12 个锥面方位（每 30°），各 1/12；
-// ridge：两侧坡面（走向 ± 90°）合权重 1 − endFraction，两个竖直端面（β = 90°）合权重 endFraction。
-// FIX(2026-11-21 S-1/S-2): the sub-pixel views of one thermal scene, enumerated once for the radiance synthesis
-// (thermalPixel) and for its linear weights (thermalSceneWeights, used by the LST / LSCT retrieval). visit(localSza,
-// localView, localRelative, projection, clampLow) returns false to abort. Flat / single slope / facet: one view with
-// projection 1; hill / ridge: the visible facets (coverage x facet weight x cos view) plus the flat background.
-// The order and arithmetic are those of the former thermalPixel loops; the facet azimuth is now local (S-2).
-template <class Visit>
-bool forEachThermalView(const ThermalScene& scene, Visit&& visit)
+// 模块：像元的局地视角 localViewOf（thermalPixel、thermalSceneWeights 与 structuredTerrainReflectance 共用，保证三者一致）。
+// 平地：水平几何；单坡 / 面元：坡面局地的太阳、观测天顶角与相对方位角，另带坡度与坡向（度，平地为 0、0）
+// 供垄行 / 树冠在坡面局地坐标中计算。2026-12-06 精简：原来的 forEachThermalView 还枚举山包（12 个锥面方位）
+// 与山脊（两翼 + 端面）的子面元并按投影面积合成，这两种复合地形去掉后每个像元只有一个视角。
+// FIX(2026-11-21 S-1/S-2): one view per pixel, shared by the radiance synthesis and its linear weights; the facet
+// azimuth is local (S-2).
+struct LocalView {
+    double sza = 0.0, view = 0.0, relative = 0.0;  // local sun zenith, view zenith, relative azimuth (degrees)
+    double facetSlope = 0.0, facetAspect = 0.0;    // degrees; 0, 0 on flat pixels
+};
+LocalView localViewOf(const ThermalScene& scene)
 {
     const double horizontal = std::fmod(scene.vaa - scene.saa, 360.0);
-    if (scene.terrain == ThermalTerrain::Flat) {
-        const double relative = std::isfinite(scene.thermalRelative) ? scene.thermalRelative : horizontal;
-        return visit(scene.thermalSza, scene.thermalView, relative, 1.0, false);
+    const bool tilted = std::isfinite(scene.facetSlope) && std::isfinite(scene.facetAspect);
+    return {scene.thermalSza, scene.thermalView, std::isfinite(scene.thermalRelative) ? scene.thermalRelative : horizontal,
+            tilted ? scene.facetSlope : 0.0, tilted ? scene.facetAspect : 0.0};
+}
+
+// 模块：非均质冠层（垄行 / 树冠）是否用于本像元：结构与节点都已给出且有叶。
+// 2026-12-06（T3）：地形像元也走结构化计算（坡面局地坐标），不再限于平地。
+bool structuredScene(const ThermalScene& scene, double lai)
+{
+    return scene.structure && scene.structureNodes && lai > 0.0 && scene.structure->structured();
+}
+
+// 模块：非均质冠层的四组分权重（TiRT canopy_closure.thermal_weights，standard 级别）。
+// 与 thermalWeightsT 相同的后处理：各项下限 0；太阳在地平线以下时光照权重并入阴影组分。
+// facetSlope > 0 的像元（单坡、面元）在坡面局地坐标中计算（run._slope_result）；
+// 平地用 T1 的平面闭合（保持 T1 结果逐位不变）。
+std::array<double, 4> structuredSceneWeights(const ThermalScene& scene, double lai, double soilEmissivity,
+                                             double facetSlope = 0.0, double facetAspect = 0.0)
+{
+    if (facetSlope > 0.0)
+        return structuredSlopeThermalWeights(*scene.structure, *scene.structureNodes, lai, scene.hotspot, scene.leafEmissivity,
+                                             soilEmissivity, soilEmissivity, scene.vza, scene.vaa, scene.sza, scene.saa,
+                                             facetSlope, facetAspect);
+    std::array<double, 4> w = structuredThermalWeights(*scene.structure, *scene.structureNodes, lai, scene.hotspot,
+                                                       scene.leafEmissivity, soilEmissivity, soilEmissivity,
+                                                       scene.thermalView, scene.vaa, scene.sza, scene.saa);
+    for (double& value : w) value = std::max(0.0, value);
+    if (!(scene.sza < 90.0)) {
+        w[1] += w[0];
+        w[3] += w[2];
+        w[0] = w[2] = 0.0;
     }
-    // Sub-pixel terrain composite (12 cone facets or 2 flanks + 2 end faces) over a flat background.
-    const bool hill = scene.terrain == ThermalTerrain::Hill;
-    const double beta = scene.slope * kPi / 180.0;
-    const double strike = hill ? 0.0 : scene.strike * kPi / 180.0;
-    const int facetCount = hill ? 12 : 4;
-    const double vzaRad = scene.vza * kPi / 180.0, vaaRad = scene.vaa * kPi / 180.0;
-    const double szaRad = scene.sza * kPi / 180.0, saaRad = scene.saa * kPi / 180.0;
-    for (int facet = 0; facet < facetCount; ++facet) {
-        double facetBeta = beta, facetPhi = 0.0, facetWeight = 0.0;
-        if (hill) {
-            facetPhi = facet * 30.0 * kPi / 180.0;
-            facetWeight = 1.0 / 12.0;
-        } else if (facet < 2) {
-            facetPhi = strike + (facet == 0 ? 0.5 * kPi : -0.5 * kPi);
-            facetWeight = 0.5 * (1.0 - scene.endFraction);
-        } else {
-            facetBeta = 0.5 * kPi;
-            facetPhi = strike + (facet == 2 ? 0.0 : kPi);
-            facetWeight = 0.5 * scene.endFraction;
-        }
-        const double cosView = std::cos(facetBeta) * std::cos(vzaRad) + std::sin(facetBeta) * std::sin(vzaRad) * std::cos(vaaRad - facetPhi);
-        if (cosView <= 0.0) continue;
-        const double localView = std::acos(std::clamp(cosView, -1.0, 1.0)) * 180.0 / kPi;
-        const double cosSun = std::cos(facetBeta) * std::cos(szaRad) + std::sin(facetBeta) * std::sin(szaRad) * std::cos(saaRad - facetPhi);
-        const double localSza = std::acos(std::clamp(cosSun, -1.0, 1.0)) * 180.0 / kPi;
-        // FIX(2026-11-21 S-2): facet-local relative azimuth (was the horizontal vaa - saa for every facet).
-        const double localRelative = localRelativeAzimuth(scene.sza, scene.saa, scene.vza, scene.vaa, localSza, localView);
-        if (!visit(localSza, localView, localRelative, scene.coverage * facetWeight * cosView, true)) return false;
-    }
-    return visit(scene.thermalSza, scene.thermalView, horizontal, (1.0 - scene.coverage) * std::cos(scene.thermalView * kPi / 180.0), true);
+    return w;
 }
 
 }  // namespace
@@ -240,18 +230,39 @@ bool thermalPixel(const ThermalScene& scene, const std::array<T, 4>& temperature
     std::vector<double> sky(bands, 0.0);
     if (std::isfinite(scene.skyTemperature) && scene.skyTemperature > 0.0)
         for (size_t b = 0; b < bands; ++b) sky[b] = planck(scene.skyTemperature, wavelengths[b]);
-    // FIX(2026-11-21 S-2): the relative azimuth is passed per sub-view (local for slope / facets, horizontal otherwise).
-    const double horizontalRelative = std::fmod(scene.vaa - scene.saa, 360.0);
+    // FIX(2026-11-21 S-2): the relative azimuth is local for slope / facet pixels, horizontal otherwise (localViewOf).
     const HomCanopyT<T> nodes(lai);
     const T soilMoist = scene.soil ? soilEmissivityAtMoistureT<T>(scene.soilFixed, scene.soilWet, moisture) : T(scene.soilFixed);
-    const auto soilAt = [&](double view, bool clampLow) -> T {
+    const auto soilAt = [&](double view) -> T {
         if (!scene.hapke) return soilMoist;
-        const T value = scene.hapke->atT(view, moisture);
-        return clampLow ? ad::clamp(value, 0.01, 1.0) : value;
+        return scene.hapke->atT(view, moisture);
     };
-    const auto weightsAt = [&](double localSza, double localView, double relative, bool clampLow, std::array<T, 4>& w,
-                               std::array<T, 4>& wf) {
-        w = thermalWeightsT<T>(nodes, lai, scene.hotspot, localSza, localView, relative, scene.leafEmissivity, soilAt(localView, clampLow));
+    const bool structured = structuredScene(scene, ad::value(lai));
+    const auto weightsAt = [&](double localSza, double localView, double relative, std::array<T, 4>& w,
+                               std::array<T, 4>& wf, double facetSlope, double facetAspect) {
+        if (scene.cones) {
+            // 统计锥复合地形（T3b）：权重按 terrain_cones，不带导数（同化不走这条路径）。
+            const auto set = [&](double soil, std::array<T, 4>& out) {
+                const auto values = coneSceneWeights(scene, ad::value(lai), soil);
+                for (int k = 0; k < 4; ++k) out[k] = T(values[k]);
+            };
+            set(ad::value(soilAt(localView)), w);
+            if (scene.reference) set(scene.soilFixed, wf);
+            else wf = w;
+            return;
+        }
+        if (structured) {
+            // 垄行 / 树冠：权重按结构计算（坡面在局地坐标中），不带导数（同化不走这条路径）。
+            const auto set = [&](double soil, std::array<T, 4>& out) {
+                const auto values = structuredSceneWeights(scene, ad::value(lai), soil, facetSlope, facetAspect);
+                for (int k = 0; k < 4; ++k) out[k] = T(values[k]);
+            };
+            set(ad::value(soilAt(localView)), w);
+            if (scene.reference) set(scene.soilFixed, wf);
+            else wf = w;
+            return;
+        }
+        w = thermalWeightsT<T>(nodes, lai, scene.hotspot, localSza, localView, relative, scene.leafEmissivity, soilAt(localView));
         if (scene.reference)
             wf = thermalWeightsT<T>(nodes, lai, scene.hotspot, localSza, localView, relative, scene.leafEmissivity, T(scene.soilFixed));
         else wf = w;
@@ -277,54 +288,21 @@ bool thermalPixel(const ThermalScene& scene, const std::array<T, 4>& temperature
         return true;
     };
 
-    // 步骤 2：平地/单坡/面元只有一个视角：直接合成辐亮度。亮温 = 逆 Planck(发射 + 反射天空)，
-    //         表面温度 = 逆 Planck(发射 / 有效发射率)，有效发射率按 LST 约定下限取 1e-6。
-    if (scene.terrain == ThermalTerrain::Flat) {
-        std::array<T, 4> w, wf;
-        weightsAt(scene.thermalSza, scene.thermalView,
-                  std::isfinite(scene.thermalRelative) ? scene.thermalRelative : horizontalRelative,  // FIX(2026-11-21 S-2)
-                  false, w, wf);
-        std::vector<T> radiance;
-        T effective, reflectivity;
-        if (!accumulate(w, wf, radiance, effective, reflectivity)) return false;
-        effective = ad::clamp(effective, 1e-6, 1.0);
-        for (size_t b = 0; b < bands; ++b) {
-            if (!(radiance[b] > 0.0)) return false;
-            // Brightness: surface-leaving radiance = emitted + reflected sky; LST product: emitted / ε (unchanged).
-            brightness[b] = inversePlanckT<T>(radiance[b] + reflectivity * sky[b], wavelengths[b]);
-            surface[b] = inversePlanckT<T>(radiance[b] / effective, wavelengths[b]);
-        }
-        return true;
-    }
-
-    // 步骤 3：hill/ridge 复合地形：对各子视角的辐亮度、有效发射率、反射率按投影面积加权平均，
-    //         再做逆 Planck。（子视角上 Hapke 土壤发射率下限取 0.01。）
-    // Sub-pixel terrain composite (12 cone facets or 2 flanks + 2 end faces) over a flat background.
-    // FIX(2026-11-21 S-1/S-2): enumerated by forEachThermalView (shared with thermalSceneWeights), facet-local azimuth.
-    std::vector<T> radiance(bands, T(0.0)), part;
-    T effective(0.0), partEffective, reflected(0.0), partReflectivity;
-    double area = 0.0;
-    const auto add = [&](double localSza, double localView, double relative, double projection) {
-        std::array<T, 4> w, wf;
-        weightsAt(localSza, localView, relative, true, w, wf);
-        if (!accumulate(w, wf, part, partEffective, partReflectivity)) return false;
-        for (size_t b = 0; b < bands; ++b) radiance[b] += projection * part[b];
-        effective += projection * partEffective;
-        reflected += projection * partReflectivity;
-        area += projection;
-        return true;
-    };
-    if (!forEachThermalView(scene, [&](double localSza, double localView, double relative, double projection, bool) {
-            return add(localSza, localView, relative, projection);
-        })) return false;
-    if (!(area > 0.0)) return false;
-    const T meanEffective = ad::clamp(effective / area, 1e-6, 1.0);
-    const T meanReflectivity = reflected / area;
+    // 步骤 2：每个像元一个视角（平地 / 单坡 / 面元；统计锥复合地形在 weightsAt 里按 terrain_cones 给权重）：
+    //         直接合成辐亮度。亮温 = 逆 Planck(发射 + 反射天空)，表面温度 = 逆 Planck(发射 / 有效发射率)，
+    //         有效发射率按 LST 约定下限取 1e-6。
+    std::array<T, 4> w, wf;
+    const LocalView local = localViewOf(scene);
+    weightsAt(local.sza, local.view, local.relative, w, wf, local.facetSlope, local.facetAspect);
+    std::vector<T> radiance;
+    T effective, reflectivity;
+    if (!accumulate(w, wf, radiance, effective, reflectivity)) return false;
+    effective = ad::clamp(effective, 1e-6, 1.0);
     for (size_t b = 0; b < bands; ++b) {
         if (!(radiance[b] > 0.0)) return false;
-        const T mean = radiance[b] / area;
-        brightness[b] = inversePlanckT<T>(mean + meanReflectivity * sky[b], wavelengths[b]);
-        surface[b] = inversePlanckT<T>(mean / meanEffective, wavelengths[b]);
+        // Brightness: surface-leaving radiance = emitted + reflected sky; LST product: emitted / ε (unchanged).
+        brightness[b] = inversePlanckT<T>(radiance[b] + reflectivity * sky[b], wavelengths[b]);
+        surface[b] = inversePlanckT<T>(radiance[b] / effective, wavelengths[b]);
     }
     return true;
 }
@@ -337,49 +315,91 @@ double skyTemperatureFromLongwave(double longwave)
     return std::isfinite(longwave) && longwave > 0.0 ? std::pow(longwave / kSigma, 0.25) : std::nan("");
 }
 
-// 模块：thermalPixel 的线性形式。输出面积平均的四组分权重 w、固定地类土壤发射率下的权重 fixed
-// （Σfixed 为 LST 产品归一化因子）和平均方向反射率 reflectivity（反射天空 = reflectivity × B(T_sky)）。
-// 没有可见子视角（面积为 0）时返回 false。
+// 模块：thermalPixel 的线性形式。输出四组分权重 w、固定地类土壤发射率下的权重 fixed
+// （Σfixed 为 LST 产品归一化因子）和方向反射率 reflectivity（反射天空 = reflectivity × B(T_sky)）。
 bool thermalSceneWeights(const ThermalScene& scene, double lai, double moisture, std::array<double, 4>& w,
                          std::array<double, 4>& fixed, double& reflectivity)
 {
-    // FIX(2026-11-21 S-1): the per-view weights of thermalPixel, area-averaged with the same projections, so that
+    // FIX(2026-11-21 S-1): the weights of thermalPixel in the same local view, so that
     // sum_k w_k B(T_k) + reflectivity B_sky reproduces the brightness radiance of thermalPixel and sum_k fixed_k its
     // LST normaliser (for finite component temperatures).
     const HomCanopy nodes(lai);
     const double soilMoist = scene.soil ? soilEmissivityAtMoisture(scene.soilFixed, scene.soilWet, moisture) : scene.soilFixed;
-    w.fill(0.0);
-    fixed.fill(0.0);
-    double reflected = 0.0, area = 0.0;
-    const bool ok = forEachThermalView(scene, [&](double localSza, double localView, double relative, double projection, bool clampLow) {
-        double soil = soilMoist;
-        if (scene.hapke) {
-            soil = scene.hapke->at(localView, moisture);
-            if (clampLow) soil = std::clamp(soil, 0.01, 1.0);
-        }
-        const auto part = thermalWeights(nodes, lai, scene.hotspot, localSza, localView, relative, scene.leafEmissivity, soil);
-        const auto partFixed = scene.reference
-            ? thermalWeights(nodes, lai, scene.hotspot, localSza, localView, relative, scene.leafEmissivity, scene.soilFixed) : part;
-        double emissivity = 0.0;
-        for (int k = 0; k < 4; ++k) {
-            w[k] += projection * part[k];
-            fixed[k] += projection * partFixed[k];
-            emissivity += part[k];
-        }
-        reflected += projection * std::clamp(1.0 - emissivity, 0.0, 1.0);
-        area += projection;
-        return true;
-    });
-    if (!ok || !(area > 0.0)) return false;
-    for (int k = 0; k < 4; ++k) { w[k] /= area; fixed[k] /= area; }
-    reflectivity = reflected / area;
+    const bool structured = structuredScene(scene, lai);
+    const LocalView local = localViewOf(scene);
+    const double soil = scene.hapke ? scene.hapke->at(local.view, moisture) : soilMoist;
+    w = scene.cones ? coneSceneWeights(scene, lai, soil)
+        : structured ? structuredSceneWeights(scene, lai, soil, local.facetSlope, local.facetAspect)
+        : thermalWeights(nodes, lai, scene.hotspot, local.sza, local.view, local.relative, scene.leafEmissivity, soil);
+    fixed = !scene.reference ? w
+        : scene.cones ? coneSceneWeights(scene, lai, scene.soilFixed)
+        : structured ? structuredSceneWeights(scene, lai, scene.soilFixed, local.facetSlope, local.facetAspect)
+        : thermalWeights(nodes, lai, scene.hotspot, local.sza, local.view, local.relative, scene.leafEmissivity, scene.soilFixed);
+    double emissivity = 0.0;
+    for (int k = 0; k < 4; ++k) emissivity += w[k];
+    reflectivity = std::clamp(1.0 - emissivity, 0.0, 1.0);
     return true;
 }
-
 // 作用：Swinbank 晴空下行长波 5.31e-13 · Ta^6 (W m-2)；Ta ≤ 150 K 或非有限时返回 NaN。
 double swinbankLongwave(double airTemperatureK)
 {
     return std::isfinite(airTemperatureK) && airTemperatureK > 150.0 ? 5.31e-13 * std::pow(airTemperatureK, 6.0) : std::nan("");
+}
+
+// 2026-12-06（T3）：垄行 / 树冠在地形上的光学方向反射率。坡面（单坡、面元）按 structuredSlopeReflectance
+// （局地几何，直射按 cos i / cos θs、天空按 (1 + cos β)/2 投影到水平面辐照），平地按平面闭合。
+// 观测方向在坡面之下（背向传感器）时返回 NaN。
+double structuredTerrainReflectance(const ThermalScene& scene, double lai, double leafReflectance, double leafTransmittance,
+                                    double soilReflectance, double diffuseFraction, bool sunlit)
+{
+    if (!scene.structure || !scene.structureNodes) return std::nan("");
+    const double view = std::min(scene.vza, 89.9);
+    const LocalView local = localViewOf(scene);
+    const double value = local.facetSlope > 0.0
+        ? structuredSlopeReflectance(*scene.structure, *scene.structureNodes, lai, scene.hotspot, leafReflectance,
+                                     leafTransmittance, soilReflectance, scene.vza, scene.vaa, scene.sza, scene.saa,
+                                     local.facetSlope, local.facetAspect, diffuseFraction, sunlit)
+        : structuredReflectance(*scene.structure, *scene.structureNodes, lai, scene.hotspot, leafReflectance,
+                                leafTransmittance, soilReflectance, view, scene.vaa, scene.sza, scene.saa,
+                                diffuseFraction, sunlit);
+    return std::isfinite(value) ? value : std::nan("");
+}
+// 2026-12-06（T3b）：统计锥复合地形。冠层按 scene.structure（为空 = 均质），standard 闭合；锥面上的 LAI 与树冠密度乘 cos β（terrain_cones 内部处理）。
+namespace {
+ConeCanopy coneCanopyOf(const ThermalScene& scene, double lai)
+{
+    ConeCanopy canopy;
+    if (scene.structure) canopy.structure = *scene.structure;
+    canopy.lai = std::max(lai, 0.0);
+    canopy.hotspot = scene.hotspot;
+    canopy.rowTable = canopy.structure.kind == CanopyKind::Row ? scene.rowTable : nullptr;
+    return canopy;
+}
+}  // namespace
+
+double coneSceneReflectance(const ThermalScene& scene, double lai, double leafReflectance, double leafTransmittance,
+                            double soilReflectance, double diffuseFraction, bool sunlit)
+{
+    if (!scene.cones || !scene.cones->valid()) return std::nan("");
+    const bool lit = sunlit && scene.sza < 90.0;
+    return coneReflectance(*scene.cones, coneCanopyOf(scene, lai), leafReflectance, leafTransmittance, soilReflectance,
+                           std::min(scene.vza, 89.9), scene.vaa, std::min(scene.sza, 89.0), scene.saa,
+                           lit ? diffuseFraction : 1.0, lit);
+}
+
+std::array<double, 4> coneSceneWeights(const ThermalScene& scene, double lai, double soilEmissivity)
+{
+    std::array<double, 4> w{0.0, 0.0, 0.0, 0.0};
+    if (!scene.cones || !scene.cones->valid()) return w;
+    w = coneThermalWeights(*scene.cones, coneCanopyOf(scene, lai), scene.leafEmissivity, soilEmissivity,
+                           std::min(scene.vza, 89.9), scene.vaa, std::min(scene.sza, 89.0), scene.saa);
+    for (double& value : w) value = std::isfinite(value) ? std::max(0.0, value) : 0.0;
+    if (!(scene.sza < 90.0)) {
+        w[1] += w[0];
+        w[3] += w[2];
+        w[0] = w[2] = 0.0;
+    }
+    return w;
 }
 
 // 显式实例化：double（成像、反演）与 Ad（同化自动微分）。

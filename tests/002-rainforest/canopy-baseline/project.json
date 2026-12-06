@@ -95,7 +95,7 @@
       "depth": 6,
       "samples": 32,
       "gpu": 0,
-      "facetBackend": "gpu",
+      "facetBackend": "auto",
       "heterogeneousVoxel": false,
       "periodicTraversalCount": 0,
       "skyboxEnabled": false,
@@ -110,7 +110,7 @@
       "stabilityCorrection": false,
       "soilTemperatureMethod": 2,
       "vegetationTemperatureMethod": 0,
-      "computeBackend": "gpu"
+      "computeBackend": "auto"
     },
     "fluid": {
       "enabled": false,

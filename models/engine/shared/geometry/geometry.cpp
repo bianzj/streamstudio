@@ -806,8 +806,10 @@ void Geometry::updateSolarAngle(std::shared_ptr<VoxelebIO> &modelio, Angle &angl
     data.minute = m;
     data.second = s;
     data.timezone = modelio->m_timezone;
-    data.pressure = std::max(100.0f, modelio->meteo.p);
-    data.temperature = modelio->meteo.Ta;
+    // SPA 只用气压/气温做大气折射修正；超出其有效范围（气压按 Pa 填、气温缺测哨兵）时夹紧，
+    // 不让一个节点的单位问题中止整次运行（2026-12-05）。
+    data.pressure = std::clamp(std::isfinite(modelio->meteo.p) ? modelio->meteo.p : 1013.25f, 100.0f, 5000.0f);
+    data.temperature = std::clamp(std::isfinite(modelio->meteo.Ta) ? modelio->meteo.Ta : 15.0f, -90.0f, 70.0f);
     data.delta_t = Utils::calculateDeltaT(data.year, data.month);
     data.longitude = modelio->lon;
     data.latitude = modelio->lat;

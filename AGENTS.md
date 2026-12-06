@@ -6,5 +6,5 @@
 - 修改模型代码或共享着色器接口后，按需构建 stream-engine，着色器和运行资源随目标部署。构建不附带测试或 SCOPE 对比。
 - 原生物理源码放在 `models/engine/`，JAX 可微物理和反演放在 `python/stream-jax/`，FacetEB 神经代理训练、验证和导出放在 `python/stream-proxy/`。GUI 的源码放在 `src/renderer/`，`gui/` 由前端构建生成。
 - 功能源码、内置使用示例以及用户的原始工程和数据需保留，不把它们视为待删除的测试产物。
-- 工程统一放在 `tests/`（2026-11-27 起；`assets/examples` 与 `tests/research-cases` 已并入），不区分回归、示例或研究案例，编号 `NNN-名称` 续排（现有 001–007）；正向与反演（同化）测试放在同一个案例目录里，由工程 JSON 区分。`D:/cases` 下的外部工程暂不参与测试。新增或移动案例同步更新 `tests/catalog.json`（内置示例）、`tests/README.md` 与 `tools/regression/cases.mjs` 的 `EXAMPLE_DIRS`。
+- 工程统一放在 `tests/`（2026-11-27 起；`assets/examples` 与 `tests/research-cases` 已并入），不区分回归、示例或研究案例，编号 `NNN-名称` 续排（现有 001–007）；正向与反演（同化）测试放在同一个案例目录里，由工程 JSON 区分。`D:/cases` 下的外部工程暂不参与测试。新增或移动案例同步更新 `tests/catalog.json`（内置示例）与 `tests/README.md`。测试只保留 `tests/` 下的编号工程，不另写脚本测试。
 - 三维工作台打开目录时默认选择 `project.json`，也支持显式选择内容符合工程格式的其他 JSON。仓库内测试变体各用独立子目录和 `project.json`，共享输入使用相对路径引用。

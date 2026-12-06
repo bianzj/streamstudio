@@ -146,11 +146,33 @@ std::string utcTimestamp() {
 struct FacetRunIndex {
     std::filesystem::path path;
     ProjectJson::Json value;
+    // 先写临时文件再改名（被占用时短暂重试），读取方不会读到半截文件（2026-12-05）。
     void write() {
-        std::ofstream stream(path, std::ios::trunc);
-        stream << value.dump(2) << '\n';
-        if (!stream) throw std::runtime_error("FacetEB cannot write run index");
+        const std::filesystem::path temporary = path.string() + ".tmp";
+        {
+            std::ofstream stream(temporary, std::ios::trunc);
+            stream << value.dump(2) << '\n';
+            stream.close();
+            if (!stream) throw std::runtime_error("FacetEB cannot write run index");
+        }
+        std::error_code error;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            std::filesystem::rename(temporary, path, error);
+            if (!error) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50 << attempt));
+        }
+        std::filesystem::remove(temporary, error);
+        throw std::runtime_error("FacetEB cannot replace run index: " + path.string());
     }
+    // 节点循环内使用：写不进去只警告一次（下一个节点或运行结束时会再写），不中止计算。
+    void writeOrWarn() {
+        try { write(); }
+        catch (const std::exception& error) {
+            if (!warned) std::cerr << "faceteb: warning: " << error.what() << "; continuing\n";
+            warned = true;
+        }
+    }
+    bool warned = false;
     // 析构保护：运行中途抛异常或被中断而 status 仍为 running 时，改写为 failed 并记录
     // finishedAt；写盘失败被吞掉，避免在析构中再抛异常。
     ~FacetRunIndex() {
@@ -3849,7 +3871,7 @@ std::string facetInputView(const ProjectJson& project)
     xml
         << "<outDir>" << xmlEscaped(project.outputDirectory().string()) << "</outDir>"
         << "<resultFile>" << xmlEscaped(ProjectJson::string(project.root(), "resultFile")) << "</resultFile>"
-        << "<facetBackend>" << xmlEscaped(ProjectJson::string(control, "facetBackend", "gpu")) << "</facetBackend>"
+        << "<facetBackend>" << xmlEscaped(ProjectJson::string(control, "facetBackend", "auto")) << "</facetBackend>"
         << "<facetVisibility>" << xmlEscaped(ProjectJson::string(control, "facetVisibility", "auto")) << "</facetVisibility>"
         << "<facetOutputFormat>" << xmlEscaped(ProjectJson::string(control, "facetOutputFormat", "json")) << "</facetOutputFormat>"
         << "<facetSensitivity>" << xmlEscaped(ProjectJson::string(control, "facetSensitivity", "")) << "</facetSensitivity>"
@@ -5855,12 +5877,19 @@ try {
     };
     if (requestedBackend == Backend::Cpu)
         std::cout << "facetrt: using retained CPU raster backend, " << cpuThreadCount() << " threads" << std::endl;
+    std::string backendFallback;
     auto result = histream::facet::runBackend(requestedBackend, runCpuWithLayerRetry, [&]() {
             return runGpu(scene, shaderDirectory, progress, xml.empty() ? nullptr : &parameters);
-        }, [](const std::exception& gpuError) {
+        }, [&](const std::exception& gpuError) {
             std::cerr << "facetrt: GPU backend unavailable (" << gpuError.what()
                       << "); falling back to retained CPU raster backend\n";
+            backendFallback = std::string("GPU backend unavailable (") + gpuError.what() + "); using the CPU raster backend";
         });
+    // 机器可读的实际后端（2026-12-05）：服务端写进运行清单，auto 回退时提示用户。
+    std::cout << "STREAM_ENGINE_BACKEND\t" << ProjectJson::Json{
+        {"requested", histream::facet::backendName(requestedBackend)},
+        {"kind", requestedBackend == Backend::Cpu || !backendFallback.empty() ? "cpu" : "gpu"},
+        {"fallback", backendFallback}}.dump() << std::endl;
     std::filesystem::create_directories(std::filesystem::path(resultFile).parent_path());
     result.setupMs = setupMs;
     auto execution = facetRtExecution(result, binaryOutput);
@@ -5948,7 +5977,8 @@ try {
     // dTime 为节点步长（s，至少 1，缺省 1800）；nodeTimeStepsSeconds 给出变步长时，个数须等于 endNode。
     const int startNode = std::max(0, static_cast<int>(
         std::lround(xmlFloat(xml, "startTimeNode", 0.0f))));
-    const int endNode = std::max(startNode + 1, static_cast<int>(
+    // 非 const：气象行数少于请求的节点范围时下面会截短到可用行数（2026-12-05）。
+    int endNode = std::max(startNode + 1, static_cast<int>(
         std::lround(xmlFloat(xml, "endTimeNode", static_cast<float>(startNode + 1)))));
     // 名称带 nominal：节点循环内另有逐节点的 dTime（可能取变步长），这里仅是工程给定的名义步长，
     // 只用于未提供气象文件时合成时间轴，避免与循环内的同名变量互相遮蔽。
@@ -6015,7 +6045,7 @@ try {
              {"maxUnconvergedFraction", maxUnconvergedFraction},
             {"facetCounting", "one facet; maximum absolute residual over both solved states and independent sides"},
              {"criterion", "classify each node by the fraction of facets with abs(energy residual) >= 2 W/m2 in the final state"},
-             {"iterationCriterion", "failing facet fraction < 0.001 and maximum temperature-equivalent residual <= 0.5 K, with coupled lumped and urban checks"}}},
+             {"iterationCriterion", "failing facet fraction < 0.001 and fraction of facets with temperature-equivalent residual > 0.5 K < 0.001 (99.9 % quantile; the maximum is a diagnostic), with coupled lumped and urban checks"}}},
         {"completed", ProjectJson::Json::array()}, {"products", ProjectJson::Json::array()}
     }};
     runIndex.write();
@@ -6057,7 +6087,10 @@ try {
     }
 
     // 气象驱动：文件 filePath 首行为表头，之后每行 "儒略时 气温 水汽压 气压 风速 短波 长波 [直射 散射]"；
-    // 非有限值或列不足时抛异常；可选的第 8、9 列为水平面实测直射/散射（W m-2）。
+    // 可选的第 8、9 列为水平面实测直射/散射（W m-2）。
+    // 2026-12-05 健壮优先：坏行与可疑数值“修补并告警”，不再中止整次运行（规则与 VoxelEB 的 FileIO::readMeteo 相同）：
+    //   坏行（列不足、非数值、非有限）→ 沿用上一有效行（时间按名义步长推进）；气温像开尔文（150–350）→ 换算为 °C；
+    //   气温超出 [-90, 70] °C、气压 <= 0 → 沿用上一有效值；水汽压/风速/短波/长波为负 → 置 0。
     std::vector<MeteoStep> meteorology;
     const std::string meteoName = trim(firstXmlTag(xml, "filePath"));
     if (!meteoName.empty()) {
@@ -6070,22 +6103,35 @@ try {
             throw std::runtime_error("FacetEB meteorology has no header or data: " + meteoName);
         }
         int row = 0;
+        int badRows = 0, kelvinRows = 0, airRepaired = 0, pressureRepaired = 0, negativeClamped = 0;
         while (std::getline(meteo, line)) {
+            if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
             std::istringstream values(line);
             MeteoStep step;
-            step.node = row++;
-            if (!(values >> step.julianTime >> step.airTemperature >>
+            const bool parsed = static_cast<bool>(values >> step.julianTime >> step.airTemperature >>
                   step.vaporPressure >> step.pressure >> step.windSpeed >>
-                  step.shortwave >> step.longwave)) {
-                throw std::runtime_error("FacetEB invalid meteorology row at " +
-                    meteoName + ":" + std::to_string(row + 1));
+                  step.shortwave >> step.longwave) && std::isfinite(step.julianTime);
+            if (!parsed) {
+                ++badRows;
+                if (meteorology.empty()) { ++row; continue; }
+                step = meteorology.back();
+                step.julianTime = meteorology.back().julianTime + nominalDTime / 86400.0f;
+                step.node = row++;
+                meteorology.push_back(step);
+                continue;
             }
-            if (!std::isfinite(step.julianTime) ||
-                !std::isfinite(step.airTemperature) || !std::isfinite(step.vaporPressure) ||
-                !std::isfinite(step.pressure) || !std::isfinite(step.windSpeed) ||
-                !std::isfinite(step.shortwave) || !std::isfinite(step.longwave)) {
-                throw std::runtime_error("FacetEB non-finite meteorology values at " +
-                    meteoName + ":" + std::to_string(row + 1));
+            step.node = row++;
+            if (step.airTemperature > 150.0f && step.airTemperature <= 350.0f) { step.airTemperature -= 273.15f; ++kelvinRows; }
+            if (!std::isfinite(step.airTemperature) || step.airTemperature < -90.0f || step.airTemperature > 70.0f) {
+                step.airTemperature = meteorology.empty() ? 20.0f : meteorology.back().airTemperature;
+                ++airRepaired;
+            }
+            if (!std::isfinite(step.pressure) || step.pressure <= 0.0f) {
+                step.pressure = meteorology.empty() ? 1013.25f : meteorology.back().pressure;
+                ++pressureRepaired;
+            }
+            for (float* value : {&step.vaporPressure, &step.windSpeed, &step.shortwave, &step.longwave}) {
+                if (!std::isfinite(*value) || *value < 0.0f) { *value = 0.0f; ++negativeClamped; }
             }
             float measuredDirect = 0.0f, measuredDiffuse = 0.0f;
             if (values >> measuredDirect >> measuredDiffuse &&
@@ -6102,6 +6148,17 @@ try {
         if (meteorology.empty()) {
             throw std::runtime_error("FacetEB meteorology has no data rows: " + meteoName);
         }
+        if (badRows || kelvinRows || airRepaired || pressureRepaired || negativeClamped) {
+            std::cerr << "faceteb: warning: meteorology repaired (" << meteoName << "): "
+                      << badRows << " unreadable row(s) carried forward, "
+                      << kelvinRows << " air temperature(s) in K converted to C, "
+                      << airRepaired << " implausible air temperature(s) and " << pressureRepaired
+                      << " non-positive pressure(s) replaced by the previous value, "
+                      << negativeClamped << " negative or non-finite humidity/wind/radiation value(s) set to 0\n";
+            std::cout << "METEO_REPAIRED\t{\"badRows\":" << badRows << ",\"kelvinAirTemperature\":" << kelvinRows
+                      << ",\"airTemperatureReplaced\":" << airRepaired << ",\"pressureReplaced\":" << pressureRepaired
+                      << ",\"negativeClamped\":" << negativeClamped << "}" << std::endl;
+        }
     }
     // 未提供气象文件时：按 dTime 合成时间轴（儒略日从 1 起，每节点 dTime 秒），
     // 其余气象量取 MeteoStep 的缺省值；随后检查时间范围不超过气象行数。
@@ -6114,7 +6171,12 @@ try {
         }
     }
     if (endNode > static_cast<int>(meteorology.size())) {
-        throw std::runtime_error("FacetEB time range exceeds meteorology rows");
+        if (startNode >= static_cast<int>(meteorology.size()))
+            throw std::runtime_error("FacetEB start node " + std::to_string(startNode) + " is beyond the "
+                + std::to_string(meteorology.size()) + " meteorology rows");
+        std::cerr << "faceteb: warning: requested nodes up to " << endNode << " but the meteorology has "
+                  << meteorology.size() << " rows; computing nodes " << startNode << "-" << meteorology.size() - 1 << '\n';
+        endNode = static_cast<int>(meteorology.size());
     }
 
     // 作用：把儒略日（日序 + 日内小数）转为输出文件名用的时间标签 DOY<日序>_<时>-<分>，
@@ -6160,8 +6222,9 @@ try {
         data.longitude = longitude;
         data.latitude = latitude;
         data.elevation = 100.0;
-        data.pressure = std::max(100.0f, step.pressure);
-        data.temperature = step.airTemperature;
+        // SPA 只用气压/气温做折射修正：夹到其有效范围，单位问题不再让节点失败（2026-12-05）。
+        data.pressure = std::clamp(std::isfinite(step.pressure) ? step.pressure : 1013.25f, 100.0f, 5000.0f);
+        data.temperature = std::clamp(std::isfinite(step.airTemperature) ? step.airTemperature : 15.0f, -90.0f, 70.0f);
         data.slope = 0.0;
         data.azm_rotation = 0.0;
         data.atmos_refract = 0.5667;
@@ -6215,6 +6278,7 @@ try {
         }
     };
     ebSetupMs = milliseconds(ebProcessBegin, Clock::now());
+    std::string backendFallback; // 非空：auto 后端回退的原因，见下方 STREAM_ENGINE_BACKEND 行
     histream::facet::runBackend(requestedBackend, [&] {
         if (requestedBackend == Backend::Auto) {
             buildCpuBackend();
@@ -6231,9 +6295,10 @@ try {
         std::cout << "PROGRESS\t10\t构建共享面元可见性图" << std::endl;
         const StageTimer visibilityTimer(ebVisibilityMs);
         graph = model.buildVisibilityGraph(makeHemisphereDirections());
-    }, [](const std::exception& gpuError) {
+    }, [&](const std::exception& gpuError) {
         std::cerr << "faceteb: GPU backend unavailable (" << gpuError.what()
                   << "); falling back to retained CPU raster backend\n";
+        backendFallback = std::string("GPU backend unavailable (") + gpuError.what() + "); using the CPU raster backend";
     });
     std::cout << "PROGRESS\t10\t" << groundEscapeLog(graph) << std::endl;
     // 以下几个 lambda 统一封装 CPU / GPU 两种后端：solveRadiation 迭代求解面元间多次散射
@@ -6303,9 +6368,11 @@ try {
     // STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu already uses with GPU radiation.
     const bool autoCpuEnergy = requestedBackend == Backend::Auto && !useCpuBackend &&
         !cpuEnergyRequested && !model.supportsGpuEnergy();
-    if (autoCpuEnergy)
+    if (autoCpuEnergy) {
         std::cerr << "faceteb: GPU energy kernel unavailable (requires shaderFloat64 and energy.comp.spv); "
                      "auto backend keeps GPU radiation and uses the CPU energy balance\n";
+        backendFallback = "GPU energy kernel unavailable; GPU radiation with the CPU energy balance";
+    }
     const bool cpuEnergy = cpuEnergyRequested || autoCpuEnergy;
     const bool gpuEnergy = !useCpuBackend && !cpuEnergy && model.supportsGpuEnergy();
     const char* verifyEnergy = stream_engine::environment("STREAM_ENGINE_FACET_VALIDATE_ENERGY");
@@ -6379,6 +6446,12 @@ try {
         {"iterativeStateDeviceResident", gpuEnergy},
         {"soilColumnPreparation", "cpu once per node"}, {"stabilityAggregation", "cpu when enabled"}});
     runIndex.value["execution"] = execution;
+    // 机器可读的实际后端（2026-12-05）：服务端写进运行清单，auto 回退时提示用户。
+    std::cout << "STREAM_ENGINE_BACKEND\t" << ProjectJson::Json{
+        {"requested", histream::facet::backendName(requestedBackend)},
+        {"kind", useCpuBackend ? "cpu" : "gpu"},
+        {"radiation", useCpuBackend ? "cpu" : "gpu"}, {"energy", gpuEnergy ? "gpu" : "cpu"},
+        {"fallback", backendFallback}}.dump() << std::endl;
     // Small quality summary for the server warning: receiving sides without a visibility sample are
     // treated as open sky (sub-pixel facets).
     runIndex.value["quality"] = facetVisibilityQuality(graph);
@@ -6971,7 +7044,13 @@ try {
     // 节点步长 dTime 优先取 nodeTimeStepsSeconds 的变步长；集总热质量累计经过的秒数。
     const auto totalBegin = Clock::now();
     double lumpedElapsedSeconds=0;
-    for (int node = startNode; node < endNode; ++node) {
+    // 节点级隔离（2026-12-05）：某个节点出错（或服务端回复 FACET_ERROR / 关闭握手）时不再整轮直接退出，
+    // 而是记下原因、停止后续节点，并照常用最后一个已提交节点（latest*）写出汇总结果与运行索引，退出码 1。
+    // 没有任何已提交节点时仍按原样失败。可选的敏感度产品失败只记在 sensitivityFailures 里。
+    std::string nodeLoopError;
+    int failedNode = -1;
+    ProjectJson::Json sensitivityFailures = ProjectJson::Json::array();
+    for (int node = startNode; node < endNode; ++node) try {
         const auto nodeBegin = Clock::now();
         auto shortwaveDone = nodeBegin;
         auto couplingDone = nodeBegin;
@@ -7523,17 +7602,19 @@ try {
         float maximumStabilityChange = 0.0f;
         float maximumStomatalMismatch = 0.0f, maximumLeafEnergyResidual = 0.0f;
         uint32_t failingEnergyFacets = 0;
+        uint32_t equivalentFailingFacets = 0;   // 等效温度残差 > 0.5 K 的面元数（分位数判据，2026-12-05）
         // GPU path only: host recount of failingEnergyFacets from the downloaded fluxes and the
         // absolute difference to the GPU reduction (both 0 on the CPU path).
         struct { uint32_t host = 0, difference = 0; } failingCountCheck;
         ProjectJson::Json nodeSensitivity;   // control.facetSensitivity 的本节点记录（无请求时为 null）
         double lumpedSurfaceResidual=0;
-        // 能量平衡收敛判据：超限面元数与温度等效残差由 facetEnergyConverged 判定，
+        // 能量平衡收敛判据：超限面元数与“等效温度残差 > 0.5 K 的面元数”都少于 0.1 %（分位数判据，
+        // 2026-12-05；原先要求全场最大等效残差 ≤ 0.5 K，最大值现在只进诊断），
         // 且集总体表面的最大残差 < 2 W m-2（阈值为经验取值，来源待核对）。
         const auto energyConverged = [&]() {
-            return facetphysics::facetEnergyConverged(
-                       failingEnergyFacets, scene.facetCount(),
-                       maximumEnergyResidualEquivalent) &&
+            return facetphysics::facetEnergyConvergedQuantile(
+                       failingEnergyFacets, equivalentFailingFacets, scene.facetCount()) &&
+                std::isfinite(maximumEnergyResidualEquivalent) &&
                 lumpedSurfaceResidual<2 && urbanCanyonChange <= 1.0;
         };
         const auto nodeConvergence = [&]() {
@@ -7952,6 +8033,9 @@ try {
             lumpedSurfaceResidual=0;
             maximumEnergyResidualEquivalent = 0.0f;
             maximumStomatalMismatch = maximumLeafEnergyResidual = 0.0f;
+            equivalentFailingFacets = 0;
+            // 每个面元（两个状态、两侧合计）只计一次，与 GPU 的 stats[7] 口径相同。
+            std::vector<uint8_t> equivalentFlag(scene.facetCount(), 0);
             for (int state = 0; state < 2; ++state) {
                 const StateFluxes& flux = stateFlux[state];
                 const std::vector<float>& T = stateTemperature[state];
@@ -7972,9 +8056,12 @@ try {
                         maximumEnergyResidual = std::max(maximumEnergyResidual, std::abs(residual));
                         if(lumpedFacet[facet]>=0)lumpedSurfaceResidual=std::max(lumpedSurfaceResidual,double(std::abs(residual)));
                         maximumEnergyResidualEquivalent = std::max(maximumEnergyResidualEquivalent, std::abs(residual) / std::max(1.0f, response));
+                        if (std::abs(residual) / std::max(1.0f, response) > static_cast<float>(facetphysics::facetEnergyMaxEquivalentK))
+                            equivalentFlag[facet] = 1;
                     }
                 }
             }
+            for (const uint8_t flag : equivalentFlag) equivalentFailingFacets += flag;
             failingEnergyFacets = countFailingEnergyFacets();
         };
 
@@ -8172,6 +8259,7 @@ try {
                 maximumStomatalMismatch = statistics.maxima[2];
                 maximumLeafEnergyResidual = statistics.maxima[3];
                 failingEnergyFacets = statistics.failingFacets;
+                equivalentFailingFacets = statistics.equivalentFailingFacets;
             };
             // 以下为可选的 CPU/GPU “影子”审计（shadowEnergy）：每次 GPU 评估后，用 CPU 实现复算入射、
             // 通量与温度更新并和 GPU 结果比较；严格模式遇到首个不一致即抛异常，调查模式（shadowSurvey）只
@@ -8372,8 +8460,8 @@ try {
             // whose residual lies within rounding of the 2 W m-2 threshold can be counted
             // on one side only. Policy (2026-11-27): a difference of at most 1 % of the
             // facets is a warning; a node that used its whole iteration budget is never
-            // aborted (the run comes first); otherwise a larger difference means the two
-            // implementations disagree and the run stops.
+            // aborted (the run comes first). 2026-12-05：更大的差异也不再中止整轮运行——
+            // 记警告、取两者中较大的未收敛数（保守地标为“未收敛”），结果照常保留。
             {
                 const uint32_t hostFailing = countFailingEnergyFacets();
                 const uint32_t difference = hostFailing > failingEnergyFacets
@@ -8382,11 +8470,12 @@ try {
                 if (difference != 0) {
                     const bool budgetExhausted = couplingIterations >= maximumCouplingIterations;
                     const bool withinTolerance = double(difference) <= 0.01 * double(scene.facetCount());
-                    if (!withinTolerance && !budgetExhausted && nodeConvergence() != stream_engine::EnergyConvergence::Aborted)
-                        throw std::runtime_error("CPU/GPU energy failing-facet count mismatch at node " +
-                            std::to_string(node) + ": GPU " + std::to_string(failingEnergyFacets) + ", host " +
-                            std::to_string(hostFailing) + " of " + std::to_string(scene.facetCount()) +
-                            " facets (tolerance 1 %)");
+                    if (!withinTolerance && !budgetExhausted && nodeConvergence() != stream_engine::EnergyConvergence::Aborted) {
+                        std::cerr << "faceteb: warning: CPU/GPU energy failing-facet count mismatch at node " << node
+                                  << ": GPU " << failingEnergyFacets << ", host " << hostFailing << " of "
+                                  << scene.facetCount() << " facets (above the 1 % tolerance); the larger count is used\n";
+                        failingEnergyFacets = std::max(failingEnergyFacets, hostFailing);
+                    }
                     std::cerr << "faceteb: warning: node " << node << " failing-facet count GPU " << failingEnergyFacets
                               << " vs host " << hostFailing << " (difference " << difference << " of "
                               << scene.facetCount() << " facets" << (withinTolerance ? ", within 1 %" : ", iteration budget exhausted")
@@ -8395,7 +8484,9 @@ try {
             }
             // 收敛点切线敏感度（见 sensitivityParameters 的说明）。只读 GPU 状态、不改主机端状态，
             // 因此本节点的产品与下一节点的初值都不受影响；下一节点 beginEnergyNode 重新上传全部状态。
-            if (!sensitivityParameters.empty() && nodeConvergence() != stream_engine::EnergyConvergence::Aborted) {
+            // 2026-12-05：它是可选产品，任何失败（扰动求解出错、写盘失败、内存不足）只记警告并丢弃本节点的敏感度，
+            // 不再让整轮运行中止（原先在本节点产品写出之前抛出，本节点和之后的节点都会丢失）。
+            if (!sensitivityParameters.empty() && nodeConvergence() != stream_engine::EnergyConvergence::Aborted) try {
                 const auto sensitivityStart = Clock::now();
                 // The canyon (urban air temperature and wall/road coefficient) stays frozen at its converged
                 // state in the perturbed solves: beginEnergyNode takes the push constants as they are.
@@ -8508,6 +8599,11 @@ try {
                     {"units", "per unit relative change of the parameter (d/d ln theta)"},
                     {"classMeans", "area-weighted over the geometric-normal side; objects = facets below leafFacetCount"},
                     {"wallSeconds", std::chrono::duration<double>(Clock::now() - sensitivityStart).count()}};
+            } catch (const std::exception& error) {
+                nodeSensitivity = nullptr;
+                sensitivityFailures.push_back({{"node", node}, {"error", error.what()}});
+                std::cerr << "faceteb: warning: node " << node << " sensitivity skipped (" << error.what()
+                          << "); the node's other products are kept\n";
             }
             finalLongwaveOptics = std::move(snapshot.optics);
             finalLongwaveSolution = std::move(snapshot.radiation);
@@ -8610,7 +8706,9 @@ try {
             {"energyFailingFacetFraction", convergenceFields["unconvergedFraction"]},
             {"temperatureDelta", maximumTemperatureDelta}, {"temperatureTolerance", temperatureTolerance},
             {"energyResidual", maximumEnergyResidual}, {"energyResidualUnits", "W m-2"},
-            {"energyResidualTemperatureEquivalent", maximumEnergyResidualEquivalent}
+            {"energyResidualTemperatureEquivalent", maximumEnergyResidualEquivalent},
+            {"energyEquivalentFailingFacets", equivalentFailingFacets},
+            {"convergenceCriterion", "quantile: facets with |R| >= 2 W m-2 and facets with |R|/(dR/dT) > 0.5 K each < 0.1 %; maxima are diagnostics"}
         };
         nodeRecord.update(convergenceFields);
         if (gpuEnergy) {
@@ -8629,13 +8727,18 @@ try {
         diagnostic["lowerBoundary"]["longwaveGroundRadiosity_W_m2"] = finalLongwaveSolution.groundRadiosity;
         diagnostic["lowerBoundary"]["skyLongwave_W_m2"] = skyLongwave;
         const std::string diagnosticFile = "diagnostics/facet_physics_node=" + std::to_string(node) + ".json";
+        // 节点诊断是附带产品：写不进去只警告（2026-12-05 起不再中止整轮运行）。
         const auto writeNodeDiagnostics = [&]() {
-            const auto path = outputDirectory / diagnosticFile;
-            std::filesystem::create_directories(path.parent_path());
-            std::ofstream stream(path);
-            stream << diagnostic.dump(2) << '\n';
-            stream.close();
-            if (!stream) throw std::runtime_error("FacetEB cannot write node diagnostics");
+            try {
+                const auto path = outputDirectory / diagnosticFile;
+                std::filesystem::create_directories(path.parent_path());
+                std::ofstream stream(path);
+                stream << diagnostic.dump(2) << '\n';
+                stream.close();
+                if (!stream) throw std::runtime_error("cannot write " + diagnosticFile);
+            } catch (const std::exception& error) {
+                std::cerr << "faceteb: warning: node diagnostics not written (" << error.what() << "); continuing\n";
+            }
         };
         if (!converged) {
             const bool exceeded = convergenceFields["exceedsMaxUnconvergedFraction"].get<bool>();
@@ -9197,7 +9300,7 @@ try {
                 }
             }
             runIndex.value["vehicleCabinSummary"] = summary;
-            runIndex.write();
+            runIndex.writeOrWarn();
         }
         // 步骤 K：船体向水体的热反馈（滞后一个节点）：本节点湿润船体面元传给水体的热量，
         // 按水面面积摊成下一节点的水面热源 waterFeedbackSource（W m-2）。
@@ -9562,7 +9665,7 @@ try {
         runIndex.value.update(convergenceMetadata(worstFailingFacets, runConvergence));
         runIndex.value["convergenceNode"] = worstConvergenceNode;
         runIndex.value["lastCompletedNode"] = node;
-        runIndex.write();
+        runIndex.writeOrWarn();
 
         latestNode = node;
         latest.graph = graph;
@@ -9615,17 +9718,33 @@ try {
         // 以免下一节点的 GPU 求解与当前节点的 CPU 图像缓冲重叠（背压）。
         if (synchronizeStepOutput) {
             // Backpressure: never overlap the next GPU solve with the current
-            // node's CPU image buffers. EOF/error aborts instead of hanging.
+            // node's CPU image buffers. EOF or any reply other than the ACK stops the
+            // remaining nodes gracefully (2026-12-05: the summary of the committed nodes
+            // is still written below instead of aborting the whole run).
             std::cout << "FACET_STEP\t" << node << '\t' << token << '\t'
                       << std::setprecision(9) << meteo.julianTime << '\t'
                       << scene.sunZenith << '\t' << scene.sunAzimuth << std::endl;
             std::string acknowledgment;
             if (!std::getline(std::cin, acknowledgment) ||
                 acknowledgment != "FACET_ACK\t" + std::to_string(node)) {
-                throw std::runtime_error("FacetEB time-step output was interrupted or failed");
+                nodeLoopError = acknowledgment.rfind("FACET_ERROR", 0) == 0
+                    ? "time-step output failed in the server; remaining nodes were not computed"
+                    : "time-step output handshake was interrupted; remaining nodes were not computed";
+                failedNode = node + 1 < endNode ? node + 1 : -1;
+                std::cerr << "faceteb: " << nodeLoopError << " (after node " << node << ")\n";
+                break;
             }
         }
+    } catch (const std::exception& error) {
+        nodeLoopError = error.what();
+        failedNode = node;
+        std::cerr << "faceteb: node " << node << " failed: " << error.what()
+                  << "; stopping and keeping the " << (latestNode - startNode + 1) << " committed node(s)\n";
+        break;
     }
+    const bool interrupted = !nodeLoopError.empty();
+    // 没有任何已提交节点：没有可写的汇总，按原样失败。
+    if (interrupted && latestNode < startNode) throw std::runtime_error(nodeLoopError);
 
     // The result fields describe the last committed node; the policy fields
     // summarize the worst node, including a stopped node.
@@ -9769,7 +9888,13 @@ try {
     runIndex.value.update(runConvergenceFields);
     runIndex.value["convergenceNode"] = worstConvergenceNode;
     runIndex.value["lastCompletedNode"] = lastCompletedNode;
-    runIndex.value["status"] = convergenceAborted ? "aborted" : allNodesConverged ? "completed" : "non_converged";
+    runIndex.value["status"] = interrupted ? "failed" : convergenceAborted ? "aborted" : allNodesConverged ? "completed" : "non_converged";
+    if (interrupted) {
+        runIndex.value["error"] = nodeLoopError;
+        runIndex.value["stopped"] = {{"node", failedNode >= 0 ? ProjectJson::Json(failedNode) : ProjectJson::Json(nullptr)},
+                                     {"reason", nodeLoopError}, {"resultsFrom", "last committed node"}};
+    }
+    if (!sensitivityFailures.empty()) runIndex.value["sensitivityFailures"] = sensitivityFailures;
     runIndex.value["finishedAt"] = utcTimestamp();
     {
         // 叶片求根未收敛次数（temperatureRoot：叶温牛顿-二分；coupledLeaf：叶温-气孔阻抗耦合二分）。
@@ -9798,12 +9923,16 @@ try {
                       << ", at node " << entry.node << " facet " << entry.facet << " state " << entry.state
                       << " CPU " << entry.cpu << " GPU " << entry.gpu << "\n";
     }
-    if (!convergenceAborted)
+    if (interrupted)
+        std::cout << "PROGRESS\t100\t面元计算在节点 " << (failedNode >= 0 ? failedNode : latestNode + 1)
+                  << " 处停止，已保留前 " << (latestNode - startNode + 1) << " 个节点的结果" << std::endl;
+    else if (!convergenceAborted)
         std::cout << "PROGRESS\t100\t" << (allNodesConverged ? "面元辐射传输与能量平衡计算完成" : "面元计算完成：存在收敛警告，结果已保留") << std::endl;
     const auto history = runIndex.value.find("visibilityHistory");
     if (history == runIndex.value.end()) printFacetStages("faceteb", requestedBackend, runIndex.value.at("execution"));
     else printFacetStages("faceteb", requestedBackend, runIndex.value.at("execution"), *history);
     std::cout << "RESULT\t" << resultFile << std::endl;
+    if (interrupted) return 1;   // 部分结果已写出；服务端按“引擎中途失败、保留已有结果”处理
     if (convergenceAborted) return stream_engine::kEnergyConvergenceAbortExit;
     if (!shadowMismatches.empty()) return 3;
     return allNodesConverged ? 0 : stream_engine::kEnergyConvergenceWarningExit;

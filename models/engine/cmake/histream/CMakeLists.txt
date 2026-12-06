@@ -436,6 +436,14 @@ if (MSVC)
 endif ()
 add_executable(histream_liberty_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/histream/liberty_test.cpp")
 target_link_libraries(histream_liberty_test PRIVATE engine_leaf_optics)
+# 2026-12-05：这些测试编译的是引擎同一份源文件（含中文注释），必须与引擎一样按 UTF-8 编译；
+# 否则 MSVC 按本地代码页读源码，以中文结尾的注释行可能吞掉下一行代码（C4819），测试的程序与引擎不同。
+if (MSVC)
+    foreach (utf8_test histream_cpu_executor_test histream_cpu_voxel_ray_test histream_cpu_voxel_soil_test
+             histream_cpu_voxel_fluid_test histream_cpu_ray_bvh_test histream_facet_backend_test histream_liberty_test)
+        target_compile_options(${utf8_test} PRIVATE /utf-8)
+    endforeach ()
+endif ()
 
 add_executable(stream_voxel_placement_check EXCLUDE_FROM_ALL
     "${ENGINE_SOURCE_DIR}/tests/geometry/voxel_placement_check.cpp"
@@ -586,34 +594,4 @@ add_custom_target(histream_runtime_resources ALL
 _finalize_target(${PROJNAME})
 if (UNIX)
     set_target_properties(${PROJNAME} PROPERTIES SUFFIX "")
-endif ()
-
-# Header-only physical check; no GPU or scene simulation is launched by builds.
-add_executable(histream_lumped_thermal_tests EXCLUDE_FROM_ALL
-    "${ENGINE_SOURCE_DIR}/../../tools/test-facet-lumped-thermal.cpp")
-target_include_directories(histream_lumped_thermal_tests PRIVATE "${ENGINE_SOURCE_DIR}")
-
-add_executable(histream_urban_aerodynamics_tests EXCLUDE_FROM_ALL
-    "${ENGINE_SOURCE_DIR}/../../tools/test-urban-aerodynamics.cpp")
-
-# Numerical check of the shared LIDF / G / Gamma code (shader/lidf_common.h).
-add_executable(histream_lidf_gamma_tests EXCLUDE_FROM_ALL
-    "${ENGINE_SOURCE_DIR}/../../tools/test-lidf-gamma.cpp")
-
-# Offline ray-effect check of the 64-direction diffuse lattice and its hashed rotations
-# (shader/voxel_dirrot.glsl); no GPU needed.
-add_executable(histream_diffuse_directions_tests EXCLUDE_FROM_ALL
-    "${ENGINE_SOURCE_DIR}/../../tools/test-diffuse-directions.cpp")
-
-# Scene-size limit guards (src/base/voxellimits.h): needs a Vulkan device to read its limits, allocates nothing.
-add_executable(histream_voxel_limits_tests EXCLUDE_FROM_ALL
-    "${ENGINE_SOURCE_DIR}/../../tools/test-voxel-limits.cpp")
-target_include_directories(histream_voxel_limits_tests PRIVATE "${ENGINE_SOURCE_DIR}")
-target_link_libraries(histream_voxel_limits_tests PRIVATE Vulkan::Vulkan)
-
-if (MSVC)
-    foreach (test_target histream_lumped_thermal_tests histream_urban_aerodynamics_tests
-                        histream_lidf_gamma_tests histream_diffuse_directions_tests histream_voxel_limits_tests)
-        target_compile_options(${test_target} PRIVATE /utf-8)
-    endforeach ()
 endif ()

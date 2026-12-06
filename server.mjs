@@ -6,7 +6,7 @@
 // 主要模块（按文件内出现顺序）：
 //   1. 常量、环境变量与全局运行状态（超时、结果缓存、后台线程池 heavyTasks、STREAM 服务）
 //   2. 引擎定位与白名单（executable/allowedEngine）、计算设备枚举、文件 SHA-256 缓存
-//   3. 隔离运行目录与 run-manifest（createIsolatedRun/writeRunManifest/verifyFrozenRunInputs）
+//   3. 隔离运行目录与 run-manifest（createIsolatedRun/writeRunManifest/frozenRunInputProblems）
 //   4. 进程重置（resetSimulationProcesses）、JSON 响应与带缓存的结果读取（sendCachedResult）
 //   5. 路径安全与路径映射（pathWithin/realPathWithin、normalizeHostPath、windowsPath 等）
 //   6. Stream3D 代理部署检查（sceneProxyDeployment/Health）与 SSE 事件广播（emit）
@@ -53,10 +53,12 @@ import { buildProjectFromUsd } from './tools/usd-import.mjs'
 import { nativeEngineCandidates, resolveNativeEngine } from './server/native-engine.mjs'
 import { SEPROJECT_FILE, isEngineProject, stringifyEngineProject } from './server/engine-project.mjs'
 import { prepareAsciiRun, sweepAsciiAliases } from './server/ascii-path.mjs'
-import { DEFAULT_OSSE_OBSERVATIONS, INVERSION_PARAMETERS, OBSERVATION_FIELDS, runFacetInversion, runFacetOsse } from './server/facet-inversion.mjs'
+import { DEFAULT_OSSE_OBSERVATIONS, INVERSION_PARAMETERS, OBSERVATION_FIELDS, runFacetInversion, runFacetOsse, stopFacetInversionEngines } from './server/facet-inversion.mjs'
 import { createStreamService } from './server/stream/index.mjs'
 import { listProjectRuns, ownedRun, projectHistoryScope, projectRunProducts, sceneHistoryConfig } from './server/run-history.mjs'
 import { pruneRunsInBackground, publishRunManifest, RUN_KINDS, SCENE_RUN_KIND, setRunPinned } from './server/run-retention.mjs'
+import { renameSyncRetry } from './server/fs-retry.mjs'
+import { backendFallbackWarning, createBackendTracker } from './server/engine-backend.mjs'
 import { mapStreamScenePaths } from './server/stream/config.mjs'
 import { BINARY_RESULT_TYPE, ByteLru, encodeBinaryResult, fileStamp, resultCacheBudgets } from './server/result-cache.mjs'
 import { createRasterTools } from './server/stream/rasters.mjs'
@@ -346,25 +348,31 @@ function writeRunManifest(run, patch = {}) {
   publishRunManifest(run.outputDir, run.manifest)
 }
 
-// 作用：出图前复核“冻结工程”和“气象快照”的 SHA-256 与 manifest 一致，不一致就拒绝生成影像。
-// Image export rereads the frozen project and meteorology; refuse to use them
+// 作用：出图前复核“冻结工程”和“气象快照”的 SHA-256 与 manifest 一致，返回发现的问题（空数组 = 一致）。
+// 2026-12-05 起不再拒绝出图（健壮优先）：调用方照常出图，把问题作为警告写进日志与清单。
+// 冻结资源按 mtime + 大小比较（不含 ctime：同步盘、杀毒软件只改属性时 ctime 也会变）。
+// Image export rereads the frozen project and meteorology; report (not refuse)
 // if either changed after the run recorded its hashes.
-function verifyFrozenRunInputs(manifest, runInput) {
+function frozenRunInputProblems(manifest, runInput) {
+  const problems = []
   const checks = [
     [runInput, manifest.runtimeInput?.sha256, '本轮冻结工程'],
     [manifest.meteorology?.snapshot?.path, manifest.meteorology?.snapshot?.sha256, '本轮气象快照']
   ]
   for (const [path, expected, label] of checks) {
     if (!expected) continue
-    const actual = path ? fileIdentity(path) : null
-    if (!actual || actual.sha256 !== expected) throw new Error(`${label}已被修改或丢失，拒绝生成结果影像：${windowsPath(path || '')}`)
+    let actual = null
+    try { actual = path ? fileIdentity(path) : null } catch {}
+    if (!actual || actual.sha256 !== expected) problems.push(`${label}在运行后被修改或丢失：${windowsPath(path || '')}`)
   }
   // 冻结资源复核：复制的资源查 input/assets/，共享库资源查原始路径；大文件用文件身份而不是重算哈希。
+  const contentKey = (key) => String(key || '').split('|').slice(-3, -1).join('|') // mtime|size
   for (const asset of manifest.frozenAssets || []) {
     const absolute = asset.shared ? normalizeHostPath(asset.original) : join(manifest.inputDirectory || '', asset.path)
     const stamp = fileStamp(absolute)
-    if (!stamp || stamp.key !== asset.stamp) throw new Error(`本轮冻结资源已被修改或丢失，拒绝生成结果影像：${windowsPath(absolute)}`)
+    if (!stamp || contentKey(stamp.key) !== contentKey(asset.stamp)) problems.push(`本轮冻结资源在运行后被修改或丢失：${windowsPath(absolute)}`)
   }
+  return problems
 }
 
 // 作用：列出运行目录（含 process、.facet_steps 子目录）中的产物文件，返回相对路径（正斜杠、已排序）。
@@ -627,8 +635,22 @@ function sameResolvedPath(left, right) {
 
 // 预览读取白名单：当前工程目录，或 PREVIEW_SHARED_ROOTS 中的共享只读库。
 // 用 realPathWithin 解析真实路径，工程或共享库内指向库外的链接/junction 仍被拒绝。
-function previewReadAllowed(path) {
-  return Boolean((projectDir && realPathWithin(projectDir, path)) || PREVIEW_SHARED_ROOTS.some((root) => realPathWithin(root, path)))
+// baseDir：界面所在工程的目录（请求带 projectPath 时，见 requestProject）；缺省用服务端记录的当前工程。
+function previewReadAllowed(path, baseDir = projectDir) {
+  return Boolean((baseDir && realPathWithin(baseDir, path)) || PREVIEW_SHARED_ROOTS.some((root) => realPathWithin(root, path)))
+}
+
+// 作用：取一次工程内操作的目标工程（2026-12-05）。界面在请求里带 projectPath（它当前打开的 project.json），
+// 服务端按它定位，不再依赖服务端自己记的“当前工程”——两者可能分叉（运行中新建工程、另存为期间又改动等），
+// 原先导入的 OBJ/纹理会写进另一个工程目录。没带 projectPath 的旧调用方仍用服务端记录的当前工程。
+function requestProject(projectPath) {
+  const value = String(projectPath || '').trim()
+  if (value) {
+    const file = resolveProjectFile(value)
+    return { file, dir: dirname(file) }
+  }
+  if (!projectDir || !projectFile) throw new Error('请先新建或打开工程')
+  return { file: projectFile, dir: projectDir }
 }
 
 // 代理产物的哈希缓存：体量很大，仅在 size 或 mtime 变化时重算。
@@ -2463,9 +2485,10 @@ function writeRadiosityTiff(jsonPath, inputPath, mode, step = null, cachedGeomet
     jsonPath, inputPath, mode, angle, index === 0, !step && index === angles.length - 1, step, sharedResult))
   // Delete only this completed node, after every direction succeeds. On export
   // failure retain its binary so results can be recovered/retried externally.
+  // 删除节点文件失败（被占用）只留下一个多余文件，不算出图失败。
   if (step) {
     const stepPath = join(dirname(jsonPath), '.facet_steps', 'energy_T=' + step.token + '.bin')
-    if (existsSync(stepPath)) unlinkSync(stepPath)
+    try { if (existsSync(stepPath)) unlinkSync(stepPath) } catch (error) { console.warn(`节点文件未删除：${windowsPath(stepPath)}：${error.message}`) }
   }
   const first = results[0]
   return {
@@ -3217,9 +3240,14 @@ function writeRasterStatistics(path, width, height, bands, values, bandNames = [
   const prefix = csvCell(name) + ','
   const lines = existsSync(statisticsPath) ? readFileSync(statisticsPath, 'utf8').trimEnd().split(/\r?\n/) : []
   const existing = lines[0] === header ? lines.slice(1) : []
-  writeFileSync(statisticsPath + '.tmp', header + '\n' +
-    [...existing.filter(line => line && !line.startsWith(prefix)), ...rows].join('\n') + '\n', 'utf8')
-  renameSync(statisticsPath + '.tmp', statisticsPath)
+  try {
+    writeFileSync(statisticsPath + '.tmp', header + '\n' +
+      [...existing.filter(line => line && !line.startsWith(prefix)), ...rows].join('\n') + '\n', 'utf8')
+    renameSyncRetry(statisticsPath + '.tmp', statisticsPath)
+  } catch (error) {
+    try { rmSync(statisticsPath + '.tmp', { force: true }) } catch {}
+    throw error
+  }
   return statisticsPath
 }
 
@@ -3339,9 +3367,14 @@ function writeFloatTiff(path, width, height, bands, values, bandNames = [], sola
     try { closeSync(fd) } catch {}
     if (writeFailed) { try { unlinkSync(temporaryPath) } catch {} }
   }
-  // 步骤 5：用 realpath 规范化后再改名，避免目录为符号链接/联接点时 rename 出错；改名即发布。
-  renameSync(realpathSync(temporaryPath), join(realpathSync(dirname(path)), basename(path)))
-  writeRasterStatistics(path, width, height, bands, values, bandNames, solar, mode)
+  // 步骤 5：用 realpath 规范化后再改名，避免目录为符号链接/联接点时 rename 出错；改名即发布（短暂占用时重试）。
+  renameSyncRetry(realpathSync(temporaryPath), join(realpathSync(dirname(path)), basename(path)))
+  // 统计表是附带产物：它写失败（例如运行中被 Excel 打开而锁住）不能让已发布的 TIFF 算作失败（健壮优先，2026-12-05）。
+  try {
+    writeRasterStatistics(path, width, height, bands, values, bandNames, solar, mode)
+  } catch (error) {
+    console.warn(`统计表未更新（TIFF 已写出）：${windowsPath(path)}：${error.message}`)
+  }
   return path
 }
 
@@ -4838,7 +4871,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/tarp-cover') {
     try {
       const data = await body(request)
-      if (!projectDir || !projectFile) throw new Error('请先新建或打开工程')
+      const { dir: projectDir } = requestProject(data.projectPath)
       const target = projectAssetPath(data.fileName, projectDir)
       if (extname(target).toLowerCase() !== '.obj' || !existsSync(target)) throw new Error(`找不到目标 OBJ：${data.fileName}`)
       const name = basename(String(data.name || '').trim())
@@ -4852,7 +4885,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/import-obj') {
     try {
       const data = await body(request)
-      if (!projectDir || !projectFile) throw new Error('请先新建或打开工程')
+      const { dir: projectDir } = requestProject(data.projectPath)
       const sourceName = basename(String(data.name || '').trim())
       const extension = extname(sourceName).toLowerCase()
       if (!sourceName || extension !== '.obj') throw new Error('只能导入 OBJ 文件')
@@ -4865,7 +4898,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/import-meteo') {
     try {
       const data = await body(request)
-      if (!projectDir || !projectFile) throw new Error('请先新建或打开工程')
+      const { dir: projectDir } = requestProject(data.projectPath)
       const sourceName = basename(String(data.name || '').trim())
       const allowedExtensions = new Set(['.txt', '.meteo', '.dat', '.csv'])
       const extension = extname(sourceName).toLowerCase()
@@ -4945,7 +4978,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/import-spectrum') {
     try {
       const data = await body(request)
-      if (!projectDir || !projectFile) throw new Error('请先新建或打开工程')
+      const { dir: projectDir } = requestProject(data.projectPath)
       const sourceName = basename(String(data.name || '').trim())
       const allowedExtensions = new Set(['.txt', '.dat', '.csv'])
       const extension = extname(sourceName).toLowerCase()
@@ -4971,8 +5004,9 @@ async function api(request, response, url) {
       const extension = extname(stored).toLowerCase()
       const types = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg' }
       if (!types[extension]) throw new Error('只能读取 PNG 或 JPG 图像')
-      const path = projectAssetPath(stored, projectDir || PROJECT_ROOT)
-      if (!previewReadAllowed(path)) throw new Error('图像必须位于当前工程、Stream Studio assets 目录或共享输入库（tests/inputs）')
+      const context = url.searchParams.get('projectPath') ? requestProject(url.searchParams.get('projectPath')).dir : projectDir
+      const path = projectAssetPath(stored, context || PROJECT_ROOT)
+      if (!previewReadAllowed(path, context)) throw new Error('图像必须位于当前工程、Stream Studio assets 目录或共享输入库（tests/inputs）')
       if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`找不到图像：${stored}`)
       if (statSync(path).size > 32 * 1024 * 1024) throw new Error('图像超过 32MB')
       response.writeHead(200, { 'Content-Type': types[extension], 'Cache-Control': 'no-cache' })
@@ -4984,7 +5018,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/import-texture') {
     try {
       const data = await body(request)
-      if (!projectDir || !projectFile) throw new Error('请先新建或打开工程')
+      const { dir: projectDir } = requestProject(data.projectPath)
       const sourceName = basename(String(data.name || '').trim())
       const extension = extname(sourceName).toLowerCase()
       if (!sourceName || !new Set(['.png', '.jpg', '.jpeg', '.tif', '.tiff']).has(extension)) throw new Error('纹理仅支持 PNG、JPG 或 TIF 图像')
@@ -5008,13 +5042,13 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/distribution') {
     try {
       const data = await body(request)
-      if (!projectDir || !projectFile) throw new Error('请先新建或打开工程')
+      const { dir: projectDir } = requestProject(data.projectPath)
       if (!Array.isArray(data.instances) || !data.instances.length) throw new Error('实例分布不能为空')
       if (data.instances.length > 100000) throw new Error('单个 OBJ 最多支持 100000 个实例')
       const positionsDir = resolve(projectDir, 'positions')
       mkdirSync(positionsDir, { recursive: true })
       const safeName = basename(String(data.name || 'object')).replace(/\.[^.]+$/, '').replace(/[^\p{L}\p{N}_-]+/gu, '_') || 'object'
-      const path = data.path ? resolveAsset(data.path) : join(positionsDir, `${safeName}_position.txt`)
+      const path = data.path ? projectAssetPath(data.path, projectDir) : join(positionsDir, `${safeName}_position.txt`)
       if (!sameResolvedPath(dirname(path), positionsDir) || extname(path).toLowerCase() !== '.txt') throw new Error('实例分布文件必须位于当前工程 positions 目录，且为 .txt 文件')
       const lines = data.instances.map((item, index) => {
         const values = [item.x, item.y, item.z ?? 0, item.scale ?? 1, item.rotation ?? 0].map(Number)
@@ -5031,9 +5065,10 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/read') {
     try {
       const data = await body(request)
+      const { dir: projectDir } = requestProject(data.projectPath)
       const path = projectAssetPath(data.path, projectDir)
       if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`找不到场景资源：${path}`)
-      if (!previewReadAllowed(path)) throw new Error('只能读取当前工程、Stream Studio assets 目录或共享输入库（tests/inputs）中的资源')
+      if (!previewReadAllowed(path, projectDir)) throw new Error('只能读取当前工程、Stream Studio assets 目录或共享输入库（tests/inputs）中的资源')
       if (statSync(path).size > 80 * 1024 * 1024) throw new Error('预览资源超过 80MB，请使用简化模型')
       // 读文件与 JSON 序列化（OBJ 可达 80 MB）在后台线程执行。
       return json(response, 200, toJsonBytes(await heavyTasks.run('project-read', { path })))
@@ -5046,10 +5081,12 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/project/save') {
     try {
       const data = await body(request)
-      const path = resolveProjectFile(data.path || projectFile)
+      const path = resolveProjectFile(data.path || data.projectPath || projectFile)
       // Save (not Save As) must stay inside the currently opened project folder;
       // Save As is the explicit route for choosing a new folder.
-      if (projectDir && !realPathWithin(projectDir, path, true)) throw new Error('只能保存到当前工程目录；请使用“另存为”更改位置')
+      // “当前工程”取界面打开的工程（projectPath，2026-12-05），没带时用服务端记录的。
+      const currentDir = data.projectPath ? requestProject(data.projectPath).dir : projectDir
+      if (currentDir && !realPathWithin(currentDir, path, true)) throw new Error('只能保存到当前工程目录；请使用“另存为”更改位置')
       let candidate = data.project
       if (!candidate) {
         try { candidate = JSON.parse(String(data.content || '')) }
@@ -5258,7 +5295,7 @@ async function api(request, response, url) {
         writeRunManifest(run, { ...(runtimeInput ? { runtimeInput } : {}), ...(record ? { asciiAlias: record } : {}) })
       } })
       // manifest 里的 command 与路径始终是真实路径；asciiAlias 记录别名与真实路径的对应，供排查。
-      // 运行期间冻结工程里是别名路径，runtimeInput 暂记其哈希（verifyFrozenRunInputs 按磁盘文件复核），结束后恢复。
+      // 运行期间冻结工程里是别名路径，runtimeInput 暂记其哈希（frozenRunInputProblems 按磁盘文件复核），结束后恢复。
       writeRunManifest(run, { status: 'running', pid: running.pid, command: [engine, ...args], computeBackend,
         ...(asciiRun.runtimeInput ? { runtimeInput: asciiRun.runtimeInput } : {}), ...(asciiRun.record ? { asciiAlias: asciiRun.record } : {}) })
       // 超时计时器：runTimeRemaining 记录剩余毫秒；pauseRunTimer/resumeRunTimer 在“节点出图”期间暂停计时，
@@ -5309,23 +5346,45 @@ async function api(request, response, url) {
       // 引擎打印的路径（RESULT、diagnostics=、报错信息）可能是别名路径：入日志前先映射回真实路径
       // （没有别名时映射器是恒等的，输出与原来逐块一致；有别名时按行缓冲，避免路径被拆在两个数据块里）。
       const mapEngineStdout = asciiRun.mapper(), mapEngineStderr = asciiRun.mapper()
-      running.stdout.on('data', (chunk) => { const text = mapEngineStdout.push(chunk.toString()); if (text) emit({ type: 'stdout', text, engine: true }) })
+      const backendTracker = createBackendTracker() // 引擎报告的实际计算后端（STREAM_ENGINE_BACKEND 行）
+      running.stdout.on('data', (chunk) => { const text = mapEngineStdout.push(chunk.toString()); backendTracker.push(text); if (text) emit({ type: 'stdout', text, engine: true }) })
       running.stderr.on('data', (chunk) => { const text = mapEngineStderr.push(chunk.toString()); if (text) emit({ type: 'stderr', text }) })
-      running.stdout.once('end', () => { const text = mapEngineStdout.flush(); if (text) emit({ type: 'stdout', text, engine: true }) })
+      running.stdout.once('end', () => { const text = mapEngineStdout.flush(); backendTracker.push(text); backendTracker.flush(); if (text) emit({ type: 'stdout', text, engine: true }) })
       running.stderr.once('end', () => { const text = mapEngineStderr.flush(); if (text) emit({ type: 'stderr', text }) })
-      // FacetEB 逐节点出图状态：已出图节点数、第一个出图错误、是否有节点正在处理（不允许并发）。
-      let streamedSteps = 0, stepOutputError = null, stepPending = false
+      // FacetEB 逐节点出图状态：已处理节点数、致命错误（协议异常或出图超时）、是否有节点正在处理（不允许并发）、出图失败的节点数。
+      let streamedSteps = 0, stepOutputError = null, stepPending = false, failedStepExports = 0
       const nodeDiagnostics = new Map()
+      // 收尾/出图过程中的非致命问题（健壮优先，2026-12-05）：
+      //   imageWarnings 某个节点/视角没出成图（数据保留）→ closed.warnings；
+      //   bookkeepingWarnings 清单、统计表、冻结输入复核等附带步骤的问题 → closed.runWarnings。
+      const imageWarnings = [], bookkeepingWarnings = []
+      const warnOnce = (list, text) => {
+        if (list.includes(text)) return
+        list.push(text)
+        emit({ type: 'stdout', text: `警告：${text}` })
+      }
       // FacetEB 握手协议（逐行读 stdout）：
       //   FACET_CONVERGENCE<TAB>节点<TAB>是否收敛<TAB>迭代数<TAB>温度变化<TAB>能量残差<TAB>等效温度残差
       //   FACET_STEP<TAB>节点<TAB>时间标记(DOYddd_hh-mm)<TAB>儒略时间[<TAB>太阳天顶角<TAB>太阳方位角]
-      // 收到 FACET_STEP 后：暂停超时计时 → 校验冻结输入 → exportFacetStep 逐方向写 TIFF →
-      // 更新清单 → 恢复计时 → 向 stdin 写 FACET_ACK<TAB>节点 让引擎继续；
-      // 出错则写 FACET_ERROR 让引擎中止（已写出的节点文件保留）。
+      // 收到 FACET_STEP 后：暂停超时计时 → 复核冻结输入（只警告）→ exportFacetStep 逐方向写 TIFF →
+      // 更新清单 → 恢复计时 → 向 stdin 写 FACET_ACK<TAB>节点 让引擎继续。
+      // 2026-12-05 起只有“协议异常”和“出图超时”才写 FACET_ERROR 让引擎中止；某个节点出图失败、
+      // 清单/统计表写不进去等只记警告并照常放行，该节点的 energy_T=*.bin 保留在 .facet_steps，后续节点继续计算。
       if (streamFacetSteps) {
         // readline handles split/coalesced stdout chunks and CRLF safely.
         const lines = createInterface({ input: running.stdout, crlfDelay: Infinity })
         running.stdin.on('error', () => { /* Engine may be stopped during output. */ })
+        const abortSteps = (error) => {
+          if (running.sceneReset || running.sceneStopped || running.sceneFinished) return
+          stepOutputError = error
+          emit({ type: 'error', text: `节点影像生成失败（已保留节点文件）：${error.message}` })
+          if (error.code === 'POSTPROCESS_TIMEOUT') {
+            // Give the engine a short window to shut down through the handshake.
+            runTimer = setTimeout(killRunningEngine, 5000)
+            runTimer.unref()
+          } else resumeRunTimer()
+          running.stdin.end('FACET_ERROR\n')
+        }
         lines.on('line', async (engineLine) => {
           const line = asciiRun.mapText(engineLine) // 解析协议行之前先把别名路径映射回真实路径
           if (line.startsWith('FACET_CONVERGENCE\t')) {
@@ -5346,29 +5405,37 @@ async function api(request, response, url) {
             if (!Number.isFinite(step.julianTime)) throw new Error('面元节点时间无效')
             stepPending = true
             emit({ type: 'stdout', text: `节点 ${step.node + 1} 已计算，正在逐方向保存图像：${step.token}` })
-            verifyFrozenRunInputs(run.manifest, runInput)
+            for (const problem of frozenRunInputProblems(run.manifest, runInput)) warnOnce(bookkeepingWarnings, problem)
             const exportStartedAt = Date.now()
-            const result = await watchPostprocess(running, exportFacetStep(running, radiosityJsonPath, runInput, step),
-              'facet-step', `节点 ${step.node + 1} 出图`, step.node)
+            let result = null, exportError = null
+            try {
+              result = await watchPostprocess(running, exportFacetStep(running, radiosityJsonPath, runInput, step),
+                'facet-step', `节点 ${step.node + 1} 出图`, step.node)
+            } catch (error) {
+              // 出图超时说明出图线程卡住：仍按原协议中止，避免后续节点越积越多。
+              if (error.code === 'POSTPROCESS_TIMEOUT') throw error
+              exportError = error
+            }
             if (running.sceneReset || running.sceneStopped || running.exitCode !== null) return
             streamedSteps += 1
             stepPending = false
-            run.manifest.completed.nodes.push({ ...step, ...nodeDiagnostics.get(step.node) })
+            run.manifest.completed.nodes.push({ ...step, ...nodeDiagnostics.get(step.node), ...(exportError ? { imageError: exportError.message } : {}) })
             run.manifest.completed.nodeCount = run.manifest.completed.nodes.length
-            writeRunManifest(run, { completed: { ...run.manifest.completed, products: runProductPaths(run.outputDir) } })
-            emit({ type: 'stdout', text: `节点 ${step.node + 1} 已保存 ${result.tifPaths.length} 个 TIFF（出图 ${((Date.now() - exportStartedAt) / 1000).toFixed(2)} s），输出缓存已释放：${step.token}` })
+            try {
+              writeRunManifest(run, { completed: { ...run.manifest.completed, products: runProductPaths(run.outputDir) } })
+            } catch (error) {
+              warnOnce(bookkeepingWarnings, `运行清单暂未更新（运行结束时会再写一次）：${error.message}`)
+            }
+            if (exportError) {
+              failedStepExports += 1
+              warnOnce(imageWarnings, `节点 ${step.node + 1}（${step.token}）出图失败，该节点数据已保留在 .facet_steps\\energy_T=${step.token}.bin，后续节点照常计算：${exportError.message}`)
+            } else {
+              emit({ type: 'stdout', text: `节点 ${step.node + 1} 已保存 ${result.tifPaths.length} 个 TIFF（出图 ${((Date.now() - exportStartedAt) / 1000).toFixed(2)} s），输出缓存已释放：${step.token}` })
+            }
             resumeRunTimer()
             running.stdin.write(`FACET_ACK\t${step.node}\n`)
           } catch (error) {
-            if (running.sceneReset || running.sceneStopped || running.sceneFinished) return
-            stepOutputError = error
-            emit({ type: 'error', text: `节点影像生成失败（已保留节点文件）：${error.message}` })
-            if (error.code === 'POSTPROCESS_TIMEOUT') {
-              // Give the engine a short window to shut down through the handshake.
-              runTimer = setTimeout(killRunningEngine, 5000)
-              runTimer.unref()
-            } else resumeRunTimer()
-            running.stdin.end('FACET_ERROR\n')
+            abortSteps(error)
           }
         })
       }
@@ -5427,29 +5494,52 @@ async function api(request, response, url) {
         }
         const facetMayHaveResults = convergenceAborted ? Boolean(nativeRun?.completed?.length) && existsSync(radiosityJsonPath)
           : !auditMismatch || existsSync(radiosityJsonPath)
+        // 出图失败或被停止时保留面元结果（JSON + 旁路 .bin），不再删除引擎刚算完的结果（2026-12-05）。
+        let retainedFacetResult = ''
         if (postprocess && radiosityJsonPath && !streamedSteps && facetMayHaveResults) {
+          let imagesWritten = false
           try {
-            verifyFrozenRunInputs(run.manifest, runInput)
+            for (const problem of frozenRunInputProblems(run.manifest, runInput)) warnOnce(bookkeepingWarnings, problem)
             // 读面元 JSON 与出图在一次性后台线程中执行，期间其他请求照常响应；“停止”会终止该线程。
             const tif = await runPostprocessTask(running, 'facet-tiff', { jsonPath: radiosityJsonPath, inputPath: runInput, mode: data.mode })
+            imagesWritten = true
             if (tif.tifPaths.length) {
               const timing = isEnergyBalanceMode(data.mode) ? ' 个逐时间 TIFF' : ' 个 TIFF'
               emit({ type: 'stdout', text: '已生成 ' + tif.tifPaths.length + timing + '（' + tif.width + ' × ' + tif.height + '，' + tif.bands + ' 波段）' })
             }
             if (tif.processPaths.length) emit({ type: 'stdout', text: '已保存 ' + tif.processPaths.length + ' 个时间节点索引' })
           } catch (error) {
-            finalCode = 1
-            // 结果处理失败也要写进清单，否则运行只显示 failed 而没有原因。
-            stepOutputError = running.sceneStopped ? new Error('结果影像生成已被停止') : error
-            if (!running.sceneReset) emit({ type: 'error', text: running.sceneStopped ? stepOutputError.message : `结果影像生成失败：${stepOutputError.message}` })
-          } finally {
-            if (!running.scenePostprocessTimeout && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
-              removeFacetResult(radiosityJsonPath)
+            if (running.sceneStopped) {
+              finalCode = 1
+              stepOutputError = new Error('结果影像生成已被停止')
+              if (!running.sceneReset) emit({ type: 'error', text: stepOutputError.message })
+            } else if (existsSync(radiosityJsonPath) && isRadiosityResultFile(radiosityJsonPath)) {
+              // 引擎已经算完且面元结果可读：出图失败只降级为警告，结果保留在运行目录里（可在三维结果中查看）。
+              warnOnce(imageWarnings, `结果影像生成失败，面元结果已保留为 ${basename(radiosityJsonPath)}（可在三维结果中查看）：${error.message}`)
+            } else {
+              // 面元结果本身不可读：没有可保留的结果，仍按失败处理。
+              finalCode = 1
+              stepOutputError = error
+              if (!running.sceneReset) emit({ type: 'error', text: `结果影像生成失败：${error.message}` })
             }
+          } finally {
+            if (imagesWritten && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
+              try { removeFacetResult(radiosityJsonPath) } catch (error) {
+                warnOnce(bookkeepingWarnings, `临时面元结果未能删除（不影响结果）：${error.message}`)
+              }
+            } else if (!imagesWritten && existsSync(radiosityJsonPath) && isRadiosityResultFile(radiosityJsonPath)) retainedFacetResult = radiosityJsonPath
           }
           if (running.sceneReset) return finishReset()
         }
-        if (streamedSteps && postprocess && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) removeFacetResult(radiosityJsonPath)
+        if (streamedSteps && postprocess && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
+          // 有节点没出成图时保留面元几何：保留的 .facet_steps/energy_T=*.bin 离开它就无法再出图。
+          if (failedStepExports) retainedFacetResult = radiosityJsonPath
+          else {
+            try { removeFacetResult(radiosityJsonPath) } catch (error) {
+              warnOnce(bookkeepingWarnings, `临时面元结果未能删除（不影响结果）：${error.message}`)
+            }
+          }
+        }
         // 步骤 3：转换 ENVI 结果。原生 CPU 后端直接写出 TIFF。
         let conversionWarnings = []
         if ((postprocess || engineFailed) && !radiosityJsonPath && !nativeCpu) {
@@ -5484,9 +5574,10 @@ async function api(request, response, url) {
         const status = running.sceneTimedOut ? 'timeout' : running.sceneStopped ? 'stopped'
           : stepOutputError ? 'failed' : convergenceAborted ? 'convergence_aborted' : auditMismatch ? 'audit_mismatch' : nonConverged ? 'non_converged'
           : finalCode === ENGINE_EXIT.ok ? 'completed' : 'failed'
-        const products = runProductPaths(run.outputDir)
+        let products = []
+        try { products = runProductPaths(run.outputDir) } catch (error) { warnOnce(bookkeepingWarnings, `结果文件列表读取失败：${error.message}`) }
         const hasImages = products.some(path => /\.tiff?$/i.test(path))
-        const hasGeometry = Boolean(radiosityJsonPath && keepThreeDimensionalResults && isRadiosityResultFile(radiosityJsonPath))
+        const hasGeometry = Boolean(radiosityJsonPath && (keepThreeDimensionalResults || retainedFacetResult) && isRadiosityResultFile(radiosityJsonPath))
         const hasResults = hasImages || hasGeometry
         const convergenceStatus = isEnergyBalanceMode(data.mode)
           ? convergenceAborted ? 'aborted' : nonConverged ? 'warning' : finalCode === ENGINE_EXIT.ok ? 'passed' : undefined
@@ -5495,27 +5586,42 @@ async function api(request, response, url) {
         // 超过 maxUnconvergedFraction 的节点：引擎（2026-12-01 起）只标注、不中止；这里汇总成节点序号列表，界面据此提示“结果可疑”。
         const exceededNodes = (run.manifest.completed.nodes || [])
           .filter(node => node?.exceedsMaxUnconvergedFraction === true && Number.isInteger(node.node)).map(node => node.node)
+        backendTracker.flush()
+        const computeDevice = backendTracker.result()
         const diagnostics = {
           computeBackend,
+          ...(computeDevice ? { computeDevice } : {}),
           ...(convergenceStatus ? { convergenceStatus } : {}),
           ...(engineFailed && hasResults ? { partialResults: true } : {}),
           ...(convergenceStoppedNode ? { convergenceStoppedNode } : {}),
           ...(exceededNodes.length ? { exceededNodes } : {}),
           ...(energyVerification?.status ? { energyVerification } : {}),
           ...(nativeVoxelEb || voxelNodes?.failed.length ? { failedNodes: voxelNodes.failed } : {}),
-          ...(running.scenePostprocessTimeout ? { postprocessTimeout: running.scenePostprocessTimeout } : {})
+          ...(running.scenePostprocessTimeout ? { postprocessTimeout: running.scenePostprocessTimeout } : {}),
+          ...(retainedFacetResult ? { retainedFacetResult: relative(run.outputDir, retainedFacetResult).replaceAll('\\', '/') } : {}),
+          ...(failedStepExports ? { failedImageNodes: failedStepExports } : {})
         }
         const terminalError = running.sceneTimedOut ? `运行超过 ${runTimeoutLabel(runTimeoutMs)}，已终止` : stepOutputError?.message
-        writeRunManifest(run, { status, finishedAt: new Date().toISOString(), exitCode: finalCode, signal,
-          ...diagnostics,
-          ...(conversionWarnings.length ? { warnings: conversionWarnings } : {}),
-          ...(runWarnings.length ? { runWarnings } : {}),
-          ...(terminalError ? { error: terminalError } : {}), completed: { ...run.manifest.completed, products } })
+        const warnings = [...conversionWarnings, ...imageWarnings]
+        const allRunWarnings = [...runWarnings, ...bookkeepingWarnings]
+        const fallbackWarning = backendFallbackWarning(computeDevice)
+        if (fallbackWarning) allRunWarnings.unshift(fallbackWarning)
+        // 最终清单写失败（被占用、磁盘满）也必须发 closed，否则界面永远停在“运行中”（2026-12-05）。
+        try {
+          writeRunManifest(run, { status, finishedAt: new Date().toISOString(), exitCode: finalCode, signal,
+            ...diagnostics,
+            ...(warnings.length ? { warnings } : {}),
+            ...(allRunWarnings.length ? { runWarnings: allRunWarnings } : {}),
+            ...(terminalError ? { error: terminalError } : {}), completed: { ...run.manifest.completed, products } })
+        } catch (error) {
+          allRunWarnings.push(`运行清单未能写入（结果文件不受影响）：${error.message}`)
+          try { emit({ type: 'error', text: allRunWarnings.at(-1) }) } catch {}
+        }
         emit({ type: 'closed', code: finalCode, signal, status, runId: run.runId, outputDir: windowsPath(run.outputDir), elapsed: Date.now() - startedAt,
           ...diagnostics, completedNodeCount, hasResults, hasImages, hasGeometry,
           ...(terminalError ? { error: terminalError } : {}),
-          ...(conversionWarnings.length ? { warnings: conversionWarnings } : {}),
-          ...(runWarnings.length ? { runWarnings } : {}) })
+          ...(warnings.length ? { warnings } : {}),
+          ...(allRunWarnings.length ? { runWarnings: allRunWarnings } : {}) })
         runtimeScene?.cleanup()
         if (child === running) { child = null; childExecutable = '' }
       }
@@ -5601,6 +5707,8 @@ async function api(request, response, url) {
         runPreparationCanceled = true
         return json(response, 200, { activePid: null, terminated: [], preparationCanceled: true })
       }
+      // 重置也结束三维反演/OSSE 的引擎（2026-12-05）。
+      if (facetInversionActive()) { try { facetInversion.controller.abort() } catch {} ; stopFacetInversionEngines() }
       return json(response, 200, await resetSimulationProcesses())
     } catch (error) {
       return json(response, 500, { error: error.message })
@@ -5867,7 +5975,11 @@ async function startFacetInversion(data, kind) {
         maxRuns: data.maxRuns, couplingIterations: data.couplingIterations, truthScales: data.truthScales, seed: data.seed,
         signal: job.controller.signal, log, progress, timeoutMs: projectRunTimeoutMs(project) || 0,
         // 分析场产品由下面写出的 analysis-project 工程在模拟里运行得到（含影像），这里不再多跑一次正向。
-        finalForward: false }
+        finalForward: false,
+        // 与 /api/run 相同：非 ASCII 路径给引擎纯 ASCII 别名（2026-12-05；原先反演/OSSE 在中文路径下跑不了）。
+        prepareRun: ({ engine: launchEngine, args, cwd, runInput }) => prepareAsciiRun({ mode: 'eFacetEB', engine: launchEngine, args, cwd,
+          runDir: dirname(dirname(runInput)), runInput, sharedRoots: SHARED_ASSET_ROOTS, identify: fileIdentity,
+          warn: (text) => { if (!job.aliasWarned) { job.aliasWarned = true; log(text) } } }) }
       job.result = kind === 'osse' ? await runFacetOsse(options) : await runFacetInversion(options)
       job.status = job.controller.signal.aborted ? 'stopped' : 'completed'
       // 反演结果另存为可直接打开、运行的工程（材料参数已乘缩放系数；路径改为绝对路径，放在本次反演目录里）。
@@ -6059,7 +6171,7 @@ else if (workerData?.kind === 'task-once') {
 
 // 导出给桌面进程使用（desktop/server-process.mjs）：HTTP 服务对象与引擎停止函数。
 export { server, stopEngines, installProcessGuards }
-// 供测试（tools/test-server-fixes-20261125.mjs）直接调用的纯函数：ENVI 头解析/转换与输出文件名标记。
+// 可直接调用的纯函数：ENVI 头解析/转换与输出文件名标记。
 export { convertEnviToTiff, enviMetadata, outputAngleToken, outputTimeToken, outputTiffName }
 
 // 作用：停止所有后台工作：面元出图线程、后台线程池、正在运行的 histream 子进程（Windows 用 taskkill
@@ -6074,6 +6186,9 @@ function stopEngines() {
     } else child.kill('SIGTERM')
   }
   streamService.shutdown()
+  // 三维反演/OSSE 的引擎子进程（2026-12-05 起纳入；原先关程序后会成为孤儿进程继续占 GPU）。
+  try { facetInversion?.controller?.abort() } catch {}
+  stopFacetInversionEngines()
 }
 
 // 独立运行时对 SIGINT/SIGTERM 的处理：停止引擎，关闭服务器后退出进程。

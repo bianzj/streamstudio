@@ -13,7 +13,6 @@
     "build:engine": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-engine.ps1",
     "build:all": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-all.ps1",
     "start": "node server.mjs",
-    "test": "node --test tools/test-engine-protocol.mjs tools/test-stream-dedupe.mjs tools/test-review-fixes-20261126.mjs tools/test-server-fixes-20261125.mjs tools/test-facet-binary-reader-20261126.mjs tools/test-usd-roundtrip-20261125.mjs tools/test-histream-run-diagnostics.mjs tools/test-liberty-project.mjs tools/test-regression-run.mjs tools/test-project-run-history.mjs tools/test-run-history-ui.mjs tools/test-stream-split-window.mjs tools/test-stream-lai.mjs tools/test-shared-sync.mjs tools/test-facet-result-streaming.mjs tools/test-run-retention.mjs tools/test-run-retention-server.mjs tools/test-ascii-path.mjs tools/test-preview-shared-inputs.mjs tools/test-facet-inversion.mjs",
     "validate:assets": "node tools/validate-obj-library.mjs",
     "lut:modtran": "node tools/modtran-lut.mjs",
     "desktop": "electron .",

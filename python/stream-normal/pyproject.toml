@@ -1,0 +1,17 @@
+# stream-normal：角度、日变化、年变化、传感器、空间归一化与降尺度（来自 LS4T）
+# 由 StreamStudio 维护（2026-12-06）。来自 LS4T 的模块由 tools/sync-ls4t.py 同步，清单见 python/sync-manifests/。
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streamnormal"
+version = "0.1.0"
+description = "角度、日变化、年变化、传感器、空间归一化与降尺度（来自 LS4T）"
+requires-python = ">=3.10"
+dependencies = ["streamcore", "numpy>=1.24", "scipy>=1.10"]
+
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["streamnormal*"]

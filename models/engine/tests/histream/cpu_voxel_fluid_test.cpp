@@ -54,22 +54,23 @@ int main()
         require(std::abs(heated.cells()[air].scalar.temperatureK - expectedAir) < 0.001f && heated.cells()[air].velocity[1] > 0.0f,
             "surface heating did not warm the incident air or drive buoyancy");
 
-        const auto beforeRejectedStep = heated.cells();
+        // 2026-12-05：与 GPU 对齐，非有限的加速度/分布函数不再抛异常中止整次运行，而是当作 0 / 重置为平衡态继续；
+        // 这里检查该步照常完成且全部单元保持有限（原测试把“抛异常、回滚本步”固化成了预期）。
         auto excessive = parameters;
         excessive.buoyancy = std::numeric_limits<float>::max();
-        bool rejectedStep = false;
+        bool threw = false;
         try {
             heated.step(excessive, ambient, {{400.0f, 400.0f}}, 4);
         } catch (const std::runtime_error&) {
-            rejectedStep = true;
+            threw = true;
         }
-        require(rejectedStep, "non-finite acceleration did not reject the current step");
-        for (std::size_t i = 0; i < heated.cells().size(); ++i) {
-            const auto& before = beforeRejectedStep[i];
-            const auto& after = heated.cells()[i];
-            require(before.populations == after.populations && before.velocity == after.velocity &&
-                before.scalar.temperatureK == after.scalar.temperatureK && before.density == after.density,
-                "failed substep committed its partial results");
+        require(!threw, "non-finite acceleration must be absorbed, not abort the run");
+        for (const auto& cell : heated.cells()) {
+            require(std::isfinite(cell.density) && std::isfinite(cell.velocity[0]) && std::isfinite(cell.velocity[1]) &&
+                std::isfinite(cell.velocity[2]) && std::isfinite(cell.scalar.temperatureK),
+                "a cell became non-finite after an excessive step");
+            for (const float population : cell.populations)
+                require(std::isfinite(population), "a population became non-finite after an excessive step");
         }
 
         parameters.ambientWind = {0.8f, 0.0f, 0.0f};

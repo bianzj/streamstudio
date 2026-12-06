@@ -949,8 +949,6 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
         std::to_string(stopNotUpdated) + "，迭代上限 " + std::to_string(stopIterationLimit) + "）" +
         (thermalPixels > 0 ? "，平均 O−B " + format(sumOmb / thermalPixels) + " K，O−A " + format(sumOma / thermalPixels) + " K" : "") +
         (analysed > 0 ? "，平均 DFS " + format(sumDfs / analysed) : ""));
-    if (config.terrainRadiation == TerrainRadiation::Hill || config.terrainRadiation == TerrainRadiation::Ridge)
-        log("同化：复合地形像元按与成像相同的面元合成计算观测算子");
     return result;
 }
 

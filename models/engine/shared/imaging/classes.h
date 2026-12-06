@@ -7,16 +7,20 @@
 //   3. ClassTable：256 个地类码的参数数组 + 土壤光学、缺省土壤水分、空气动力学、大气常数
 //   4. loadClassTable：从 JSON 文件读入 ClassTable
 // 关系：app/image.cpp 用 ClassTable::find 按像元地类码取参数；结构体类型来自 physics/types.h、physics/energy.h。
-// 约定：地类码 0–255；表中未定义的码 find() 返回 nullptr；填充值 18 与 255 一律视为填充（见 PORTING.md）。
+// 约定：地类码 0–255；表中未定义的码 find() 返回 nullptr；填充值 18 与 255 一律视为填充（见 docs/stream-porting.md）。
 // ==========================================================================
 
 #pragma once
 #include "../../pixeleb/energy.h"
+#include "physics/structured_canopy.h"
 #include "physics/types.h"
+#include "urban_spec.h"
 
 #include <array>
 #include <filesystem>
 #include <string>
+
+class CPLJSONObject;
 
 namespace stream {
 
@@ -37,10 +41,33 @@ struct ClassParameters {
     float groundReflectance = 0.15f;  // flat spectral reflectance of a non-soil ground
     Ground ground;
     bool ice = false;  // ground.surface is snow / ice / glacier: component temperatures are capped at 273.15 K (energy.iceMelt)
+    // 2026-12-06（TiRT 移植 T1）：冠层结构——均质（缺省）、垄行或离散树冠。平地像元的光学与热红外成像按该结构计算
+    // （physics/structured_canopy）；能量平衡、反演与同化仍按均质冠层。来源见 parseCanopyStructure。
+    // Canopy structure of the class: homogeneous (default), rows or crowns. Used by the optical and thermal imaging of
+    // flat pixels; the energy balance, retrievals and assimilation still treat every canopy as homogeneous.
+    CanopyStructure structure;
+    // 结构键存在但参数不可用时的原因（空 = 没有问题）；该地类按均质冠层处理，image.cpp 给出警告。
+    std::string structureProblem;
     // FIX(2026-11-21 C9): crown / row structure keys found in classes.json for this class (comma separated, empty =
-    // none). They are read into `canopy` for the record only: the engine simulates a homogeneous canopy.
+    // none) that could NOT be turned into a usable structure (2026-12-06: usable ones are in `structure`).
     std::string ignoredStructure;
+    // 2026-12-06（单一参考原则）：该地类的结构条目里还写着已取消的 "closure" 键（闭合级别只有 standard）。
+    // 键被忽略，image.cpp 对用到的地类写一条 warning。
+    bool retiredClosureKey = false;
+    // 2026-12-06（TiRT 移植 T4）：城市参数（classes.json 的 "urban"）。enabled 为真时该地类按城市模型成像
+    // （physics/urban）；缺省不启用，结果与以前相同。urbanProblem 为参数不可用的原因。
+    UrbanSpec urban;
+    std::string urbanProblem;
 };
+
+// 作用：解析一组冠层结构参数（地类表与运行配置共用）。typeHint 为省略 "type" 时的类型（"row" / "crown" / ""）。
+//   垄行：width 行宽、blank 行间空白（或 spacing 行距 = 行宽 + 行间）、height 行高（m）、azimuth 走向（度，自北顺时针，缺省 0）。
+//   树冠：density 株密度（株 m-2）、radius 水平半径、halfHeight 垂直半轴（或 crownHeight 冠高 = 2 × 垂直半轴）、
+//         baseHeight 冠底高（m，缺省取垂直半轴）；也接受旧的三元组 treeStand、canopyHeight（冠高）、crownShape（冠高 / 冠径）。
+// 返回：true = structure 已填好且可用；false = 参数缺失或越界，problem 给出原因（调用方按均质冠层继续，不抛异常）。
+// "type": "homogeneous" 返回 true 并给出均质结构。
+bool parseCanopyStructure(const CPLJSONObject& object, const std::string& typeHint, CanopyStructure& structure,
+                          std::string& problem);
 
 // 结构体：地类参数表。classes 按地类码索引；soilOptics 为 BSM 参数；defaultSoilMoisture 为缺省土壤含水量；
 // aerodynamics 为空气动力学系数；referenceHeight（m）、co2、o2 为大气常数（缺省来自 classes.json，单位待核对）。

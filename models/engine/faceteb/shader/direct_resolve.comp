@@ -51,7 +51,7 @@ layout(push_constant) uniform VisibilityPush {
 // 副作用：对 totalCounts/visibleCounts 做 atomicAdd（跨像素累加，顺序无关）。
 void main()
 {
-    const uint pixel = gl_GlobalInvocationID.x;
+    const uint pixel = (gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x);
     const uint pixelTotal = pc.raster.x * pc.raster.y;
     if (pixel >= pixelTotal) {
         return;

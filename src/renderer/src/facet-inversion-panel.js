@@ -16,9 +16,13 @@ const escapeHtml = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&
 const fmt = (value, digits = 3) => (Number.isFinite(value) ? Number(value).toFixed(digits) : '—')
 
 // 作用：把面板渲染进 host；getInputPath() 返回当前三维工程路径；t 为界面翻译函数。
-export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, toast = () => {} }) {
+// beforeStart()（可选，2026-12-05）：开始前调用，返回 false 则不开始。反演读取磁盘上的 project.json，
+//   主界面用它在有未保存修改时先保存（否则结果与屏幕上的配置不对应）。
+export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, toast = () => {}, beforeStart = async () => true }) {
   if (!host) return
-  if (host.dataset.ready === '1') { refresh(); return }
+  // 面板已渲染过：调用第一次渲染时登记的 refresh（它闭包里的 $、timer 属于第一次渲染）。
+  // 2026-12-05 前这里直接调本次调用里的 refresh，用到尚未初始化的 $/timer，每次都抛 ReferenceError。
+  if (host.dataset.ready === '1') { void host.fiRefresh?.(); return }
   host.dataset.ready = '1'
   host.innerHTML = `
     <div class="fi-panel">
@@ -62,7 +66,8 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
       payload.observations = text
     }
     try {
-      await post(kind === 'osse' ? '/api/inversion3d/osse' : '/api/inversion3d/start', payload)
+      if (await beforeStart() === false) return
+      await post(kind === 'osse' ? '/api/inversion3d/osse' : '/api/inversion3d/start', { ...payload, inputPath: getInputPath() || payload.inputPath })
       poll()
     } catch (error) { toast(t('无法开始三维反演'), error.message, 'error') }
   }
@@ -90,6 +95,7 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
     }
     if (active && !timer) poll()
   }
+  host.fiRefresh = refresh
   refresh()
 }
 

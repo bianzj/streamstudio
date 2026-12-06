@@ -19,6 +19,17 @@
 
 namespace stream {
 
+struct StructuredRadiation;  // shared/imaging/physics/structured_canopy.h
+
+// 2026-12-06（TiRT 移植 T3b）：正向求解的长波吸收由调用方提供（统计锥复合地形：面元群之间的互易交换，
+// pixeleb/cone_energy.h）。返回每单位组分面积的 [光照土壤, 阴影土壤, 光照叶片, 阴影叶片] 长波吸收。
+// 用虚接口，energy.cpp 不依赖具体实现（同化的 Ad 路径不使用）。
+struct SurfaceLongwave {
+    virtual ~SurfaceLongwave() = default;
+    virtual std::array<double, 4> absorbed(double leafEmissivity, double soilEmissivity, double sky, double tss, double tsh,
+                                           double tls, double tlh) const = 0;
+};
+
 // Farquhar photosynthesis with Ball-Berry stomatal closure (TiRT base/biochemical.py).
 struct Photosynthesis {
     int pathway = 3;               // 3 = C3, 4 = C4, 0 = no photosynthesis
@@ -93,12 +104,22 @@ struct EnergySurface {
     SoilHeatMethod soilHeatMethod = SoilHeatMethod::Surface;
     bool robustTemperature = true;
     double soilHeatFraction = 0.35;  // 2026-11-28 stream-engine / STREAM 统一：0.25 → 0.35（SCOPE 的 G = 0.35 Rn；stream-engine 两个引擎一直用 0.35）
-    int maxIterations = 50;
-    int maxStabilityIterations = 60;
+    int maxIterations = 50;  // temperatures and 1/L share it (the former maxStabilityIterations field was removed 2026-12-06)
     // FIX(2026-11-24 ice melt): > 0 limits the four component temperatures to this value (273.15 K for snow / ice grounds).
     // Energy that would warm a component above it is not stored: it is reported as a melt flux and the component balance
     // closes with Rn - H - LE - G - melt = 0 (0 = no limit, the previous behaviour).
     double temperatureCap = 0.0;
+    // 2026-12-06（TiRT 移植 T2）：垄行 / 离散树冠。非空时正向求解（double）的长波交换按 row3 / crown2 节点
+    // （structured_canopy.h 的 structuredLongwave），短波吸收由调用方用 absorbShortwaveStructured 给出；
+    // 为空（缺省）时按均质冠层 hom3，结果与以前逐位相同。同化的 Ad 求导始终按均质冠层。
+    const StructuredRadiation* structured = nullptr;
+    // 联合求解后备（TiRT energy_solver.solve_coupled，T6）没有开关：只对标量迭代与 1/L 括号法都没闭合的节点启用，
+    // 已闭合节点不受影响（与 TiRT pipeline 相同）。2026-12-06 按单一参考原则去掉了原来的 jointSolver 0 / 1 / 2 选项。
+    // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形。longwave 非空时正向求解的长波吸收取它（无叶也用）；
+    // soilArea 为每单位水平面积的土壤表面积（平地背景 + 锥面，>= 1），场景 Rn / H / LE / G 与阵风显热的土壤项乘它
+    // （TiRT scene_fluxes 的地形权重）。缺省 nullptr / 1.0 时结果与以前逐位相同。
+    const SurfaceLongwave* longwave = nullptr;
+    double soilArea = 1.0;
 };
 
 // 结构：气象强迫（标准量）：气温 ta（K）、水汽压 ea、气压 p（hPa）、风速、
@@ -136,6 +157,7 @@ struct EnergyDiagnostics {
     bool meltLimited = false;       // at least one component sat on the temperature cap with a surplus of energy
     bool valid = false;  // a finite estimate is available for this node
     bool converged = false, stabilityConverged = false, stabilityLimited = false, fallbackUsed = false;
+    bool jointUsed = false;  // T6: the joint LM fallback was applied (and its result kept) at this node
 };
 
 // 接口：单节点求解，原地更新 state 并返回诊断量；bracketFallback 仅用于过境节点。
@@ -171,5 +193,11 @@ void johansenSoilThermal(double saturatedMoisture, const T& moisture, T& conduct
 
 // Tetens saturation vapour pressure [hPa] at a temperature in Celsius.
 double saturationVapourPressure(double celsius);
+
+// 2026-12-06（TiRT 移植 T5）：城市能量平衡复用：叶片气孔阻抗（每单位叶面积，s m-1；Farquhar + Ball-Berry，
+// 与四组分能量平衡相同）与湿空气密度（kg m-3）。
+double leafStomatalResistance(const EnergySurface& surface, double leafTemperature, double par, const Forcing& forcing,
+                              double soilMoisture);
+double moistAirDensity(const Forcing& forcing);
 
 }  // namespace stream

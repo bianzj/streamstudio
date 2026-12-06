@@ -22,8 +22,10 @@ int main()
         const auto initial = initialSoilState(298.15f, material.deepTemperatureC);
         const SoilWeather day{24.15f, 16.779f, 839.0f, 0.7185f, 25.0f, 770.3f * 0.8f * 0.8f, 770.3f * 0.2f * 0.8f, 333.2f, 1800.0f, true};
         const auto equilibrium = solveSoilNode(day, material, initial);
-        require(equilibrium.converged && equilibrium.iterations == 5, "incorrect daytime convergence");
-        require(std::abs(equilibrium.state.sunlitK - 315.774f) < 0.01f, "incorrect daytime surface temperature");
+        // 2026-12-05：空气密度改用与 GPU 相同的湿空气公式（839 hPa、24 °C 时约 0.976 kg m-3，原常数 1.2047），
+        // 显热交换变弱，日间光照面温度由 315.774 K 升到 318.358 K；迭代次数 5 → 6。
+        require(equilibrium.converged && equilibrium.iterations == 6, "incorrect daytime convergence");
+        require(std::abs(equilibrium.state.sunlitK - 318.358f) < 0.01f, "incorrect daytime surface temperature");
         require(equilibrium.state.shadedK < equilibrium.state.sunlitK, "daytime sunlit/shaded states were not solved separately");
         require(std::abs(equilibrium.sunlit.storage - 0.35f * equilibrium.sunlit.netRadiation) < 0.001f, "method 0 storage should be 35 percent of net radiation");
 

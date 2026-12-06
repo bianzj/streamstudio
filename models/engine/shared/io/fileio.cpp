@@ -2038,19 +2038,26 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
     std::vector<std::string> fields;
     std::string deli(" "), line;
 
+    if (!infile.is_open()) {
+        throw std::runtime_error("Meteorology file cannot be opened: " + meteofile);
+    }
     if (!std::getline(infile, line)) {
         throw std::runtime_error("Meteorology file is empty: " + meteofile);
     }
+    // 2026-12-05 健壮优先：气象表的格式与数值问题一律“修补并告警”，不再中止整次运行。
+    //   首行节点数非法或与实际行数不符 → 以实际行数为准；坏行（字段不足或非数值）→ 沿用上一有效行（时间按 dTime 推进）；
+    //   气温像开尔文（150–350）→ 换算为 °C；气温超出 [-90, 70] °C、气压 <= 0 → 沿用上一有效值；
+    //   水汽压、风速、短波、长波为负（如夜间短波的零点偏置）→ 置 0。各类修补计数后在 stderr 汇总一次。
     std::istringstream header(line);
     int fileNodeCount = 0;
-    if (!(header >> fileNodeCount) || (!header.eof() && !std::isspace(static_cast<unsigned char>(header.peek())))) {
-        throw std::runtime_error("Meteorology header is invalid: " + meteofile);
-    }
-    if (fileNodeCount <= 0) {
-        throw std::runtime_error("Meteorology node count must be positive");
+    if (!(header >> fileNodeCount) || (!header.eof() && !std::isspace(static_cast<unsigned char>(header.peek())))
+        || fileNodeCount <= 0) {
+        std::cerr << "stream-engine: warning: meteorology header (node count) is invalid in " << meteofile
+                  << "; the actual number of rows is used\n";
+        fileNodeCount = 0;
     }
     meteos.clear();
-    meteos.reserve(static_cast<size_t>(fileNodeCount));
+    meteos.reserve(static_cast<size_t>(std::min(fileNodeCount, 1000000)));
     m_meteoMeasuredSplit.clear();
 
     // 步骤 2：取全局元数据作为每个节点的缺省值（观测高度 z、土壤湿度 sm、CO2 Ca、O2 Oa、时间步 dTime）。
@@ -2068,23 +2075,38 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
     }
 
     int rowIndex = 0;
-    // 步骤 3：逐行读节点：必须有 7 个数值，且 p>0、ea/u/Rin/Rli >= 0，否则抛异常；空行跳过。
+    int badRows = 0, kelvinRows = 0, airRepaired = 0, pressureRepaired = 0, negativeClamped = 0;
+    const auto fixedMeteo = [](float value) { return std::isfinite(value) ? value : 0.0f; };
+    // 步骤 3：逐行读节点（7 个数值：t Ta ea p u Rin Rli）；问题行按上面的规则修补并计数；空行跳过。
     while (std::getline(infile, line))
     {
         if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
         std::istringstream row(line);
         Meteo mi;
-        if (!(row >> mi.t >> mi.Ta >> mi.ea >> mi.p >> mi.u >> mi.Rin >> mi.Rli) ||
-            (!row.eof() && !std::isspace(static_cast<unsigned char>(row.peek())))) {
-            throw std::runtime_error("Meteorology node " + std::to_string(rowIndex) +
-                                     " requires seven numeric fields");
-        }
-        if (!std::isfinite(mi.t) || !std::isfinite(mi.Ta) ||
-            !std::isfinite(mi.ea) || !std::isfinite(mi.p) ||
-            !std::isfinite(mi.u) || !std::isfinite(mi.Rin) || !std::isfinite(mi.Rli) ||
-            mi.p <= 0.0f || mi.ea < 0.0f || mi.u < 0.0f || mi.Rin < 0.0f || mi.Rli < 0.0f) {
-            throw std::runtime_error("Meteorology node " + std::to_string(rowIndex) +
-                                     " has non-finite or invalid physical values");
+        const bool parsed = static_cast<bool>(row >> mi.t >> mi.Ta >> mi.ea >> mi.p >> mi.u >> mi.Rin >> mi.Rli) &&
+            (row.eof() || std::isspace(static_cast<unsigned char>(row.peek())));
+        if (!parsed || !std::isfinite(mi.t)) {
+            ++badRows;
+            if (meteos.empty()) {
+                std::cerr << "stream-engine: warning: meteorology row " << rowIndex << " is unreadable and skipped\n";
+                ++rowIndex;
+                continue;
+            }
+            mi = meteos.back();
+            mi.t = meteos.back().t + dTime / 86400.0f;
+        } else {
+            if (mi.Ta > 150.0f && mi.Ta <= 350.0f) { mi.Ta -= 273.15f; ++kelvinRows; }
+            if (!std::isfinite(mi.Ta) || mi.Ta < -90.0f || mi.Ta > 70.0f) {
+                mi.Ta = meteos.empty() ? 20.0f : meteos.back().Ta;
+                ++airRepaired;
+            }
+            if (!std::isfinite(mi.p) || mi.p <= 0.0f) {
+                mi.p = meteos.empty() ? 1013.25f : meteos.back().p;
+                ++pressureRepaired;
+            }
+            for (float* value : {&mi.ea, &mi.u, &mi.Rin, &mi.Rli}) {
+                if (!std::isfinite(*value) || *value < 0.0f) { *value = std::max(0.0f, fixedMeteo(*value)); ++negativeClamped; }
+            }
         }
         mi.sm = sm;
         mi.z = z;
@@ -2112,10 +2134,25 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
         ++rowIndex;
         //m_meteoParams.emplace_back(mi);
     }
-    if (meteos.size() < static_cast<size_t>(fileNodeCount)) {
-        throw std::runtime_error("Meteorology file contains fewer rows than its header");
+    if (meteos.empty()) {
+        throw std::runtime_error("Meteorology file contains no readable rows: " + meteofile);
     }
-    // 节点数取实际读到的行数：少于首行声明时已在上面抛异常，多于声明时全部使用。
+    if (fileNodeCount > 0 && meteos.size() < static_cast<size_t>(fileNodeCount)) {
+        std::cerr << "stream-engine: warning: meteorology file declares " << fileNodeCount << " rows but has "
+                  << meteos.size() << "; the available rows are used\n";
+    }
+    if (badRows || kelvinRows || airRepaired || pressureRepaired || negativeClamped) {
+        std::cerr << "stream-engine: warning: meteorology repaired (" << meteofile << "): "
+                  << badRows << " unreadable row(s) carried forward, "
+                  << kelvinRows << " air temperature(s) in K converted to C, "
+                  << airRepaired << " implausible air temperature(s) and " << pressureRepaired
+                  << " non-positive pressure(s) replaced by the previous value, "
+                  << negativeClamped << " negative or non-finite humidity/wind/radiation value(s) set to 0\n";
+        std::cout << "METEO_REPAIRED\t{\"badRows\":" << badRows << ",\"kelvinAirTemperature\":" << kelvinRows
+                  << ",\"airTemperatureReplaced\":" << airRepaired << ",\"pressureReplaced\":" << pressureRepaired
+                  << ",\"negativeClamped\":" << negativeClamped << "}" << std::endl;
+    }
+    // 节点数取实际读到的行数。
     n_node = static_cast<int>(meteos.size());
 
     ///-----------------------------------------------------------------------------
@@ -2397,10 +2434,31 @@ bool FileIO::writeTIFData(const std::string& projectDir, const float* pData, int
 
     // 步骤 1：组装输出文件名。有时间（t>=0）：T=DOYddd_hh-mm_VZA=_VAA=（t 的小数部分转为分钟，
     // 进位到 1440 分钟时 DOY 加 1）；无时间：SZA=_SAA=_VZA=_VAA=（角度保留 2 位小数）。
-    const auto outputPath = projectDir + "/" + observationTiffName(angle, t, modelSuffix, positionIndex);
+    // 2026-12-05：本次运行已写过同名文件（时间标签只到分钟：步长 < 60 s、跨年的同一日序）时不再覆盖，
+    // 改在时间/角度段后插入 _N<k>（解析时间与角度的读取方不受影响），并告警。
+    std::string fileName = observationTiffName(angle, t, modelSuffix, positionIndex);
+    if (!m_writtenTiffs.insert(fileName).second) {
+        const size_t insertAt = fileName.find("_VZA=") != std::string::npos ? fileName.find("_VZA=") : fileName.rfind(".tif");
+        for (int copy = 2;; ++copy) {
+            std::string candidate = fileName;
+            candidate.insert(insertAt, "_N" + std::to_string(copy));
+            if (m_writtenTiffs.insert(candidate).second) {
+                std::cerr << "stream-engine: warning: output name " << fileName << " was already written in this run; using "
+                          << candidate << " instead of overwriting it\n";
+                fileName = candidate;
+                break;
+            }
+        }
+    }
+    const auto outputPath = projectDir + "/" + fileName;
+    const auto partialPath = outputPath + ".partial";
+    {
+        std::error_code directoryError;
+        std::filesystem::create_directories(projectDir, directoryError);
+    }
 
-    // DEFERRED[低] 错误处理: projectDir 不存在时 Create 失败只打印并返回 false（调用方多数忽略返回值）；outputPath 为窄字符串，进程设置 GDAL_FILENAME_IS_UTF8=NO 时中文输出目录依赖 ANSI 代码页；文件名中的角度含 '=' 与 '.'，在部分工具中不友好；建议：写出前 create_directories 并让调用方检查返回值。
     // 步骤 2：用 GDAL 的 GTiff 驱动创建 Float32 多波段文件（按波段交错，BIGTIFF=IF_SAFER 在大文件时自动启用）。
+    // 先写 <名>.partial，全部写完且关闭成功后再改名为最终文件名：引擎被中止时不会留下“看起来完整”的半截 TIFF（2026-12-05）。
     GDALAllRegister();
     GDALDriver* driver = GetGDALDriverManager()->GetDriverByName("GTiff");
     if (driver == nullptr) {
@@ -2413,7 +2471,7 @@ bool FileIO::writeTIFData(const std::string& projectDir, const float* pData, int
         nullptr
     };
     GDALDataset* dataset = driver->Create(
-        outputPath.c_str(), width, height, band, GDT_Float32, creationOptions);
+        partialPath.c_str(), width, height, band, GDT_Float32, creationOptions);
     if (dataset == nullptr) {
         std::cerr << "Failed to create GeoTIFF: " << outputPath << std::endl;
         return false;
@@ -2466,11 +2524,23 @@ bool FileIO::writeTIFData(const std::string& projectDir, const float* pData, int
             break;
         }
     }
-    dataset->FlushCache();
-    GDALClose(dataset);
+    if (dataset->FlushCache() != CE_None) succeeded = false;
+    if (GDALClose(dataset) != CE_None) succeeded = false;
     if (!succeeded) {
+        std::error_code ignored;
+        std::filesystem::remove(partialPath, ignored);
         std::cerr << "Failed to write GeoTIFF pixels: " << outputPath << std::endl;
         return false;
+    }
+    {
+        std::error_code renameError;
+        std::filesystem::rename(partialPath, outputPath, renameError);
+        if (renameError) {
+            std::error_code ignored;
+            std::filesystem::remove(partialPath, ignored);
+            std::cerr << "Failed to publish GeoTIFF " << outputPath << ": " << renameError.message() << std::endl;
+            return false;
+        }
     }
     // 步骤 5：追加统计 CSV。文件名由模式决定：_v* 后缀且有时间为 voxeleb，无时间为 voxelrt，其余为 raytracing；
     // 同一 FileIO 实例内首次写某个 CSV 时覆盖旧文件并写表头，之后追加。

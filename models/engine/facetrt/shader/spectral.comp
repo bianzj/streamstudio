@@ -175,15 +175,17 @@ vec2 materialOptics(uint f,bool thermal) {
 }
 // 入口：线程号 s 对应一侧（共 n = 2*facets 侧）；phase 5/6 只用线程 0，其余阶段见文件头。
 void main() {
-    uint s=gl_GlobalInvocationID.x,n=2u*pc.facets;
+    uint s=(gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x),n=2u*pc.facets;
     // 步骤 1：加速模式的间接调度控制（单线程）。
     //   dispatchData[0] 为工作组数（0 表示已收敛，后续批次空转）；[3] 累计迭代数；
     //   [4] 最近一批的残差位模式。phase 5 初始化；phase 6 在每批 8 次迭代后累加并判收敛。
     if(pc.phase==5u || pc.phase==6u) {
         if(s!=0u)return;
         if(pc.phase==5u) {
-            dispatchData[0]=(pc.facets+63u)/64u;
-            dispatchData[1]=1u;dispatchData[2]=1u;
+            // 工作组数超过每维下限 65535 时改为二维（y 行），着色器按线性下标取面元（2026-12-05）。
+            uint groups=(pc.facets+63u)/64u;
+            dispatchData[0]=min(groups,65535u);
+            dispatchData[1]=(groups+65534u)/65535u;dispatchData[2]=1u;
             dispatchData[3]=0u;dispatchData[4]=0u;
         } else if(dispatchData[0]!=0u) {
             dispatchData[3]+=8u;dispatchData[4]=residual[0];

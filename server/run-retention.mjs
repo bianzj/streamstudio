@@ -17,9 +17,10 @@
 // ==========================================================================
 
 import { randomUUID } from 'node:crypto'
-import { lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { lstat, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { renameSyncRetry } from './fs-retry.mjs'
 
 export const SCENE_RUN_KIND = 'stream-3d-run'
 const LEGACY_SCENE_RUN_KIND = 'histream-run'
@@ -72,8 +73,9 @@ export function publishRunManifest(directory, manifest, { preservePin = true } =
   }
   try {
     writeFileSync(temporary, JSON.stringify(manifest, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' })
-    renameSync(temporary, path)
-  } finally { rmSync(temporary, { force: true }) }
+    // 清单被杀毒/同步盘短暂占用时重试改名（2026-12-05）；清理临时文件失败不能盖掉原错误。
+    renameSyncRetry(temporary, path)
+  } finally { try { rmSync(temporary, { force: true }) } catch {} }
 }
 
 // 清单是否表示“可能仍在使用”：非终态且最近有更新。

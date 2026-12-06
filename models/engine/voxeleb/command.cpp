@@ -25,6 +25,7 @@
 // Created by admin on 2024/1/26.
 //
 
+#include "../shared/histream/buffercheck.h"
 #include "../shared/io/engine_environment.h"
 #include "command.h"
 #include "../shared/histream/vkcheck.h"
@@ -40,6 +41,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 
 // 模块 A：文件内部辅助函数（匿名命名空间）。多数函数各自新建临时 nvvk::CommandPool，
@@ -166,7 +168,7 @@ uint32_t readEnergyState(const std::shared_ptr<VoxelebIO>& modelio,
         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     commandPool.submitAndWait(command);
 
-    const void* mapped = modelio->m_pAlloc->map(readback);
+    const void* mapped = checkedMap(modelio->m_pAlloc->map(readback), "voxeleb/command.cpp:170");
     const uint32_t count = *static_cast<const uint32_t*>(mapped);
     if (full != nullptr) std::memcpy(full, mapped, sizeof(EBState));
     modelio->m_pAlloc->unmap(readback);
@@ -256,9 +258,9 @@ std::array<ScatteringOrderStats, 4> readScatteringStats(
 {
     std::array<ScatteringOrderStats, 4> stats{};
     const VkDeviceSize bytes = sizeof(stats);
-    nvvk::Buffer staging = modelio->m_pAlloc->createBuffer(bytes,
+    nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(bytes,
         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/command.cpp:260");
     nvvk::CommandPool pool(modelio->m_device, modelio->m_queueIndex);
     VkCommandBuffer command = pool.createCommandBuffer();
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -274,7 +276,7 @@ std::array<ScatteringOrderStats, 4> readScatteringStats(
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     pool.submitAndWait(command);
-    const void* mapped = modelio->m_pAlloc->map(staging);
+    const void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/command.cpp:278");
     std::memcpy(stats.data(), mapped, static_cast<size_t>(bytes));
     modelio->m_pAlloc->unmap(staging);
     modelio->m_pAlloc->destroy(staging);
@@ -302,9 +304,9 @@ SolarVisibilityStats readSolarStats(const std::shared_ptr<VoxelebIO>& modelio)
 {
     SolarVisibilityStats stats{};
     const VkDeviceSize bytes = sizeof(stats);
-    nvvk::Buffer staging = modelio->m_pAlloc->createBuffer(bytes,
+    nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(bytes,
         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/command.cpp:306");
     nvvk::CommandPool pool(modelio->m_device, modelio->m_queueIndex);
     VkCommandBuffer command = pool.createCommandBuffer();
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -321,7 +323,7 @@ SolarVisibilityStats readSolarStats(const std::shared_ptr<VoxelebIO>& modelio)
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     pool.submitAndWait(command);
-    const void* mapped = modelio->m_pAlloc->map(staging);
+    const void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/command.cpp:325");
     std::memcpy(&stats, mapped, static_cast<size_t>(bytes));
     modelio->m_pAlloc->unmap(staging);
     modelio->m_pAlloc->destroy(staging);
@@ -393,7 +395,11 @@ void writeScatteringStats(const std::shared_ptr<VoxelebIO>& modelio,
     std::filesystem::create_directories(directory);
     const auto file = directory / ("scattering_node=" + std::to_string(modelio->k_node) + ".json");
     std::ofstream output(file);
-    if (!output) throw std::runtime_error("Cannot write scattering diagnostics: " + file.string());
+    // 诊断文件是附带产物：打不开只警告（2026-12-05 起不再中止运行）。
+    if (!output) {
+        std::cerr << "voxeleb: warning: cannot write scattering diagnostics: " << file.string() << '\n';
+        return;
+    }
     const auto jsonNumber = [](double value) {
         if (!std::isfinite(value)) return std::string("null");
         std::ostringstream text;
@@ -462,7 +468,14 @@ void writeScatteringStats(const std::shared_ptr<VoxelebIO>& modelio,
         << "\tsolarBeyondMaxSteps=" << solar.legacyTruncations
         << "\tsolarMaxSteps=" << solar.maxStepsUsed
         << "\tdiagnostics=" << file.string() << std::endl;
-    if (!valid) throw std::runtime_error("Invalid shortwave scattering state: " + file.string());
+    // 2026-12-05：统计里出现无效值（着色器已按 0 处理并继续）不再抛异常中止整轮运行，
+    // 而是把本节点标为“状态可疑”（收敛状态记为 warning、退出码 2），节点照常出图。
+    if (!valid) {
+        modelio->nodeStateSuspect = true;
+        std::cerr << "voxeleb: warning: node " << modelio->k_node
+                  << " shortwave scattering statistics contain invalid values (treated as 0); node flagged: "
+                  << file.string() << '\n';
+    }
 }
 
 } // namespace
@@ -643,9 +656,9 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     waitFence(modelio);
 
     // 步骤 5：创建 EBState 的主机读回缓冲，并复位本节点的迭代诊断量。
-    nvvk::Buffer stateReadback = modelio->m_pAlloc->createBuffer(
+    nvvk::Buffer stateReadback = checkedBuffer(modelio->m_pAlloc->createBuffer(
         sizeof(EBState), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/command.cpp:658");
 
 
     setting.energyFinalize = 0;

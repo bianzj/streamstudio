@@ -11,13 +11,22 @@ namespace {
 
 constexpr float kelvinOffset = 273.15f;
 constexpr float sigma = 5.67e-8f;
-constexpr float airDensity = 1.2047f;
 constexpr float heatCapacityAir = 1004.0f;
-constexpr float airHeatCapacity = airDensity * heatCapacityAir;
 constexpr float soilRadiationFraction = 0.35f;
 constexpr float closureTolerance = 2.0f;
-constexpr float minTemperatureK = 220.0f;
-constexpr float maxTemperatureK = 373.0f;
+// 2026-12-05 与 GPU（shared/shader/histream/global.glsl、voxeleb/shader/budget.comp）对齐：
+//   温度限幅 [175, 380] K（原 220–373 K）、湿空气密度（原常数 1.2047 kg m-3）、牛顿单步限幅 ±5 K（原无限幅）。
+constexpr float minTemperatureK = 175.0f;   // TMIN_THRESHOLD
+constexpr float maxTemperatureK = 380.0f;   // TMAX_THRESHOLD
+constexpr float newtonStepMaxK = 5.0f;      // NEWTON_STEP_MAX
+// 湿空气密度（kg m-3），与 GPU 的 RHOA 宏同式：p（hPa）、ea（hPa）、Ta（°C）。
+float moistAirDensity(const SoilWeather& weather)
+{
+    const float pressure = (std::max)(weather.pressureHpa, 1.0e-6f);
+    const float vapour = (std::max)(weather.vaporPressureHpa, 0.0f);
+    const float density = 100.0f * pressure * (1.0f - 0.378f * vapour / pressure) / (287.05f * (weather.airTemperatureC + kelvinOffset));
+    return std::isfinite(density) && density > 0.0f ? density : 1.2047f;
+}
 using SoilProfile = decltype(SoilState::profileC);
 
 struct ColumnResult {
@@ -74,6 +83,8 @@ Evaluation evaluate(float temperature, float shortwave, float resistance, float 
     const float temperatureC = temperature - kelvinOffset;
     const float excess = temperatureC - weather.airTemperatureC;
     const auto exchange = facetphysics::groundExchange(resistance, excess, false);
+    const float airDensity = moistAirDensity(weather);
+    const float airHeatCapacity = airDensity * heatCapacityAir;
     const float scaledTemperature = temperature / 100.0f;
     const float emitted = scaledTemperature * scaledTemperature * scaledTemperature * scaledTemperature * material.longwaveEmissivity * 5.6704f;
     const float net = shortwave + weather.downwellingLongwave * material.longwaveEmissivity - emitted;
@@ -149,7 +160,8 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
         const auto shaded = evaluateState(state.shadedK, false);
         const float damping = iteration < 8 ? 0.9f : iteration < 20 ? 0.5f : 0.25f;
         const auto updated = [&](float temperature, const Evaluation& evaluation) {
-            const float next = temperature + damping * evaluation.flux.residual / evaluation.slope;
+            const float step = std::clamp(damping * evaluation.flux.residual / evaluation.slope, -newtonStepMaxK, newtonStepMaxK);
+            const float next = temperature + step;
             return std::isfinite(next) ? std::clamp(next, minTemperatureK, maxTemperatureK) : temperature;
         };
         state.sunlitK = updated(state.sunlitK, sunlit);

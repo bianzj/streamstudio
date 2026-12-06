@@ -82,10 +82,10 @@ void Engine::init(Mode mode)
         throw std::runtime_error("This stream-engine build has no Facet backends (ENGINE_ENABLE_FACET=OFF)");
 #endif
 
-    // 步骤 1：确定 GPU 序号与计算后端：默认 0/"gpu"，已读入工程时取其 settingxml，
+    // 步骤 1：确定 GPU 序号与计算后端：默认 0/"auto"（2026-12-05 起，原为 "gpu"），已读入工程时取其 settingxml，
     //         最后允许环境变量 STREAM_ENGINE_COMPUTE_BACKEND 覆盖。
     int gpuIndex = 0;
-    std::string backend = "gpu";
+    std::string backend = "auto";
     if (m_pFileio) {
         const SettingXml* settings = nullptr;
         if (mode == Mode::eRaytracing && m_pFileio->m_pRaytracingXml)

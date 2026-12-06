@@ -62,6 +62,18 @@ extraResources:
       - "optipar.txt"
       - "Esun_.dat"
       - "Esky_.dat"
+  # VC++ 运行库与 Vulkan 加载器（app-local）：引擎静态导入它们，干净机器上没有。
+  # 由 tools/stage-package-assets.mjs 按导入表整理，打包前必须先运行 npm run stage:package。
+  - from: .packaging/engine-runtime
+    to: engine
+  # 随包 Python 3.12 运行时与 StreamStudio 的 Python 包（LS4T 并入，2026-12-06）。由 tools/build-python-runtime.mjs
+  # 建干净环境、tools/stage-package-assets.mjs 按导入表整理；服务端经 server/python-bridge.mjs 在 <resources>/python 找解释器。
+  - from: .packaging/python
+    to: python
+    filter:
+      - "**/*"
+      - "!**/__pycache__{,/**/*}"
+      - "!**/*.pdb"
   - from: docs
     to: docs
     filter:

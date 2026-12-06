@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +45,14 @@ def main() -> int:
     names = None
     compare = json.loads(Path(args.compare).read_text(encoding="utf-8")) if args.compare else None
     out = {"args": vars(args), "free": free, "native": native, "fd": fd_cols}
+
+    def save(document, partial):
+        """原子写出（先写 .tmp 再替换）；partial=True 表示仍在运行或中途失败。"""
+        target = Path(args.out)
+        temporary = target.with_name(target.name + ".tmp")
+        temporary.write_text(json.dumps({**document, "partial": partial}, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(temporary, target)
+
     for obs_name in args.obs.split(","):
         rows = []
         for i in range(args.truths):
@@ -79,8 +88,17 @@ def main() -> int:
             rng = np.random.default_rng(1000 * i + 0)               # 与 osse_stats.py 相同的噪声
             y_obs = te["y"][i][sel] + rng.normal(0.0, sigma)
             print(f"[{obs_name}] 真值 {i}", flush=True)
-            res = gauss_newton_engine(evaluate, sel, y_obs, sigma, prior_u, np.full(len(free), args.prior_sd),
-                                      prior_u.copy(), verbose=False)
+            # 2026-12-05（审阅 G5）：单个真值的反演失败（引擎超时、输出截断、LinAlgError 等）只记一行失败并继续，
+            # 每完成一个真值就把当前结果写盘（partial），跑了几小时的结果不会因为最后一个个例出错而全丢。
+            try:
+                res = gauss_newton_engine(evaluate, sel, y_obs, sigma, prior_u, np.full(len(free), args.prior_sd),
+                                          prior_u.copy(), verbose=False)
+            except Exception as error:  # noqa: BLE001 - robustness first: keep the other truths
+                print(f"   真值 {i} 失败，跳过：{type(error).__name__}: {error}", flush=True)
+                rows.append({"truth": i, "failed": f"{type(error).__name__}: {error}"})
+                out[obs_name] = {"rows": rows, "partial": True}
+                save(out, partial=True)
+                continue
             true_u = te["u"][i][free_idx]
             z = (res.u - true_u) / res.sd_u
             rows.append({
@@ -93,6 +111,14 @@ def main() -> int:
             print(f"   GN {len(res.history) - 1} 步，引擎 {res.engine_runs} 次，{res.wall_s:.0f} s；"
                   + "  ".join(f"{n} {rows[-1]['est_theta'][j]:.3g}/{rows[-1]['true_theta'][j]:.3g}" for j, n in enumerate(free)),
                   flush=True)
+            out[obs_name] = {"rows": rows, "partial": True}
+            save(out, partial=True)
+        rows_ok = [r for r in rows if "failed" not in r]
+        if not rows_ok:
+            out[obs_name] = {"rows": rows, "summary": None}
+            continue
+        failed_truths = [r["truth"] for r in rows if "failed" in r]
+        rows_all, rows = rows, rows_ok
         zs = np.array([r["z"] for r in rows])
         bound = np.array([r["at_bound"] for r in rows])
         cov1 = {n: float(np.mean(np.abs(zs[~bound[:, j], j]) <= 1)) for j, n in enumerate(free)}
@@ -100,18 +126,19 @@ def main() -> int:
         rmse = {n: float(np.sqrt(np.mean([(r["est_theta"][j] - r["true_theta"][j]) ** 2 for r in rows]))) for j, n in enumerate(free)}
         summary = {"coverage_1sigma": cov1, "coverage_1sigma_pooled": pooled, "rmse_theta": rmse,
                    "engine_runs_mean": float(np.mean([r["engine_runs"] for r in rows])),
-                   "wall_s_mean": float(np.mean([r["wall_s"] for r in rows]))}
+                   "wall_s_mean": float(np.mean([r["wall_s"] for r in rows])),
+                   "failed_truths": failed_truths}
         print(f"[{obs_name}] 引擎 GN：1σ 覆盖 {pooled:.0%} {cov1}；RMSE {rmse}；平均引擎 {summary['engine_runs_mean']:.1f} 次，"
               f"{summary['wall_s_mean']:.0f} s")
         if compare and "refined" in compare and obs_name in compare.get("refined", {}):
             ref = compare[obs_name]["_records_full_cv"]           # 代理 MAP（full_cv），按 (真值, 种子) 顺序
             seeds = compare["args"]["seeds"]
-            sur = [ref[i * seeds] for i in range(args.truths)]
+            sur = [ref[r["truth"] * seeds] for r in rows]
             rmse_s = {n: float(np.sqrt(np.mean([(r["est_theta"][j] - r["true_theta"][j]) ** 2 for r in sur]))) for j, n in enumerate(free)}
             summary["surrogate_map_rmse_theta_same_cases"] = rmse_s
             print(f"   同样个例的代理 MAP RMSE：{rmse_s}")
-        out[obs_name] = {"summary": summary, "rows": rows}
-    Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+        out[obs_name] = {"summary": summary, "rows": rows_all}
+    save(out, partial=False)
     return 0
 
 

@@ -1,9 +1,13 @@
 #pragma once
 
 #include "../shared/imaging/assimilation.h"
+#include "../shared/imaging/physics/structured_canopy.h"
+#include "../shared/imaging/physics/terrain_cones.h"
+#include "../shared/imaging/urban_spec.h"
 
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -40,6 +44,19 @@ struct PixelEbInputs {
     const std::vector<float>& soilMoisture;
     PixelEbSpectra spectra;
     int dayOfYear;
+    // 2026-12-06（TiRT 移植 T2）：各地类的冠层结构与垄行半球间隙查找表（image.cpp 已按场景降级过）。
+    // 为空或地类为均质冠层时按 hom3 求解，结果与以前逐位相同；只用于平地、正向求解（同化仍按均质冠层）。
+    const std::array<CanopyStructure, 256>* structures = nullptr;
+    const std::map<int, RowHemisphere>* rowTables = nullptr;
+    // 2026-12-06（TiRT 移植 T5）：城市地类（image.cpp 已降级过）。urbanBuilding 给出像元的建筑参数（地类值或逐像元栅格），
+    // urbanExchange 给出缓存的墙面-街道视角因子；为空时用地类值、逐像元计算。城市像元走 8 组分城市能量平衡。
+    const std::array<const UrbanSpec*, 256>* urbanSpecs = nullptr;
+    std::function<UrbanBuilding(size_t pixel, int code)> urbanBuilding;
+    std::function<UrbanExchange(size_t pixel, int code, const UrbanBuilding& building)> urbanExchange;
+    // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形（surface.terrain.mode = "cones"）。非空且地类有锥时，该像元的短波 /
+    // 长波按 13 个面元群（平地 + 12 个锥面方位）合成（pixeleb/cone_energy.h，TiRT terrain_energy）；只用一类锥
+    // （image.cpp 已选好并标注）。为空时与以前逐位相同。
+    const std::array<const ConeShape*, 256>* coneShapes = nullptr;
 };
 
 struct PixelEbDiagnostics {
@@ -55,6 +72,11 @@ struct PixelEbDiagnostics {
     long long iceCappedPixels = 0;
     double iceMeltSum = 0.0;
     bool iceInScene = false;
+    long long structuredPixels = 0;  // 过境时刻按垄行 / 树冠求解的像元（T2）
+    long long urbanPixels = 0;       // 过境时刻按城市能量平衡求解的像元（T5）
+    long long jointSolverPixels = 0; // 任一时次用过联合求解后备的像元（T6）
+    long long jointSolverNodes = 0;  // 用过联合求解后备的像元时次（T6）
+    long long conePixels = 0;        // 过境时刻按统计锥复合地形求解的像元（T3b）
 };
 
 // Zero-based indices in the forcing raster, also consumed by the imaging operators.
@@ -70,6 +92,7 @@ struct PixelEbNodeConvergence {
 
 struct PixelEbProducts {
     std::vector<std::vector<float>> forcing, fluxes;
+    std::vector<std::vector<float>> urbanComponents;  // T5: 8 bands (urban_scene.h order), empty without urban classes
     std::vector<float> diffuseFraction;
     PixelEbDiagnostics diagnostics;
     std::vector<PixelEbNodeConvergence> convergenceNodes;

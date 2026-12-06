@@ -1246,7 +1246,7 @@ $$
 | LST（地表温度） | 1 个像元等效方向辐射温度 | 单/双热红外波段、单角度 | 分裂窗为基线，成熟可业务化 |
 | LSCT（组分温度） | Tss/Tsh/Tls/Tlh 四个组分温度 | 多角度/多波段热红外 + 光学先验 | 单角度单波段欠定，必须加先验或空间/时间约束 |
 
-**实现归属。** 卫星级分裂窗 LST、多角度/窗口 LSCT 与产品链由 LS4T（`C:\work\ls4t`）承担。STREAM 引擎与工作台另外内建了以 STREAM 正向热红外模型为观测算子的 LST / LSCT 影像反演（15.6 节，`inversion` 配置块）；LAI、土壤水分等参数的联合同化仍属**扩展方向**。`python/stream-inv/examples/autograd-demo/` 是单像元可微原型，不是产品反演器。工程接口、产品字段与已知缺口见 [lst-lsct-inversion.md](lst-lsct-inversion.md)。
+**实现归属。** 卫星级分裂窗 LST、多角度/窗口 LSCT 与产品链最初由 LS4T（`C:\work\ls4t`）承担。分裂窗也已在 STREAM 引擎内实现（`runSplitWindow`，`models/engine/shared/imaging/inversion.cpp` 约 817 行，公式与 15.2 节的 LS4T 八特征广义分裂窗逐项相同；2026-12-06 更正旧版“分裂窗不在 STREAM 内实现”的说法），LS4T 的算法另以 Python 包并入 `python/`（`streaminv` 等，见 [python-tasks.md](python-tasks.md)）。STREAM 引擎与工作台另外内建了以 STREAM 正向热红外模型为观测算子的 LST / LSCT 影像反演（15.6 节，`inversion` 配置块）；LAI、土壤水分等参数的联合同化仍属**扩展方向**。`python/stream-inv/examples/autograd-demo/` 是单像元可微原型，不是产品反演器。工程接口、产品字段与已知缺口见 [lst-lsct-inversion.md](lst-lsct-inversion.md)。
 
 ### 15.1 反演问题与可识别性
 
@@ -1327,6 +1327,8 @@ eps = min(eps, 0.995)
 
 ### 15.4 组分温度反演的线性系统（当前实现）
 
+> **业务推荐实现（2026-12-06）**：StreamStudio 组分温度任务的推荐实现（排第一、作默认）是——两组分 `inv.lsct2` = LS4T 的 **SLSTR2.2**（留出中心的 5×5 窗口拟合 → 中心像元双视角 MAP → −4 < Ts − Tv < 15 K 硬边界），三组分 `inv.lsct3` = **SLSTR3.2**（含中心的 5×5 窗口分阶段反演：先求阳照土壤，再分解阴影土壤与植被，两个阶段都施加温差硬边界）。算法、输入输出与验证见 `docs/python-tasks.md` 3.5 节。本节与 15.5 节描述的线性 / 窗口 / 先验求解器（`streaminv.lsct`、`lsct_window` 等）也同步在代码里，属于“只在代码里、任务和界面不体现”的一层（`docs/python-tasks.md` 第 2 节末）；作为组分温度反演的通用理论背景保留在这里。
+
 在辐射域记四个组分的黑体辐亮度为 x = [B_λ(Tss), B_λ(Tsh), B_λ(Tls), B_λ(Tlh)]，则每个观测（角度或波段）是它们的线性组合：
 
 ```text
@@ -1351,7 +1353,7 @@ T_k = B_lambda^-1(x_hat_k)
 ```
 
 - 有效观测数小于组分数 → `INPUT_INVALID | RETRIEVAL_FAILED`；
-- `cond(A~) > 1e6` → `ILL_CONDITIONED | RETRIEVAL_FAILED`；该判断先于 ridge，ridge 不救已判奇异的矩阵；
+- 条件数超过 1e6 → `ILL_CONDITIONED | RETRIEVAL_FAILED`。LS4T 原版按未正则化的 `cond(A~)` 判断，且先于 ridge，所以 ridge 救不回已判奇异的矩阵；StreamStudio 的同步副本按岭回归的增广矩阵 `cond([A~; sqrt(lambda) I])` 判断（`lambda = 0` 时两者相同），这是登记在同步映射表 `intentionalFixes` 里的业务侧有意修改 `ls4t-fix-3-ridge-condition`，同步时自动重新施加（见 `docs/python-tasks.md` 2.1 节）；
 - 任一 `x_k ≤ 0` → `OUT_OF_RANGE | RETRIEVAL_FAILED`；
 - 逆 Planck 后任一温度超出 200–380 K → 该像元全部置 NoData 并标记 `OUT_OF_RANGE`。
 
@@ -1402,7 +1404,7 @@ min(x) <= min(B(LST))
 | EB（ERA5 能量平衡） | 土壤水分 θ、Vcmax25 | 由能量平衡解 T(x) 给出 |
 | 任一背景 + 光学反射率观测 | 追加 LAI | — |
 
-**观测算子就是正向成像。** 热红外与成像共用 `thermalPixel`（`app/thermal_view.cpp`），包括面元坡面几何与山包/山脊复合面元：
+**观测算子就是正向成像。** 热红外与成像共用 `thermalPixel`（`shared/imaging/thermal_view.cpp`），包括单一坡与面元的坡面几何（统计锥复合地形没有可求导的算子，同化与反演按平地；2026-12-06 起山包/山脊复合面元已取消）：
 
 ```text
 L_j = Σ_k w_jk(LAI, ε_s(θ), θv_j, φv_j, θs) · B(λ_j, T_k)

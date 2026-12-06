@@ -26,6 +26,8 @@
 #include "physics/hapke.h"
 #include "physics/radiosity.h"
 #include "physics/soil_emissivity.h"
+#include "physics/structured_canopy.h"
+#include "physics/terrain_cones.h"
 
 #include <algorithm>
 #include <array>
@@ -84,18 +86,17 @@ std::array<T, 4> thermalWeightsT(const HomCanopyT<T>& nodes, const T& lai, doubl
                                  const T& soilEmissivity);
 
 // 模块：ThermalScene——单像元、单视角的热红外场景参数。
-// 字段单位：角度为度；slope/strike 为度，coverage/endFraction 为 0-1；skyTemperature 为 K。
-// Thermal view of one pixel: geometry, sub-pixel terrain composite and emissivity settings.
-enum class ThermalTerrain { Flat, Hill, Ridge };
+// 字段单位：角度为度；skyTemperature 为 K。
+// Thermal view of one pixel: geometry (flat, or the local frame of a single slope / DEM facet) and emissivity settings.
+// 2026-12-06 精简：山包 / 山脊的子面元复合（ThermalTerrain::Hill / Ridge 及 slope、coverage、strike、endFraction）已去掉；
+// 复合地形只有统计锥群（cones 指针）。
 struct ThermalScene {
     double sza = 0, saa = 0;                 // horizontal solar geometry, degrees
     double vza = 0, vaa = 0;                 // view geometry, degrees
     double thermalSza = 0, thermalView = 0;  // local geometry (facet slope), = sza / min(vza, 89.9) otherwise
     // FIX(2026-11-21 S-2): sun-view relative azimuth in the local (slope-plane) frame of a single-slope / facet
-    // pixel, degrees in [0, 180]; NaN = horizontal vaa - saa (flat pixels and the flat part of a composite).
+    // pixel, degrees in [0, 180]; NaN = horizontal vaa - saa (flat pixels).
     double thermalRelative = std::numeric_limits<double>::quiet_NaN();
-    ThermalTerrain terrain = ThermalTerrain::Flat;
-    double slope = 0, coverage = 0, strike = 0, endFraction = 0;  // hill / ridge composite, degrees / 0-1
     double hotspot = 0.2, leafEmissivity = 0.985;
     double soilFixed = 0.955, soilWet = -1.0;  // dry class emissivity, saturated value (-1 = built-in gain)
     bool soil = true;                          // soil ground (moisture-dependent) or flat ground
@@ -105,6 +106,22 @@ struct ThermalScene {
     // T_sky = (L↓/σ)^(1/4), K. The brightness temperature adds (1 − Σw)·B(T_sky, λ), Σw = directional effective
     // emissivity (Kirchhoff). NaN = no reflected sky (legacy). The LST product stays emitted radiance / ε.
     double skyTemperature = std::numeric_limits<double>::quiet_NaN();
+    // 2026-12-06（TiRT 移植 T1）：非均质冠层（垄行 / 离散树冠）。两个指针都非空时，四组分权重改由
+    // physics/structured_canopy 计算（需要绝对方位 saa、vaa）：平地走平面闭合；T3 起单一坡、DEM 面元
+    // 在坡面局地坐标中计算（垄行走向也换到局地坐标）。否则按均质冠层。
+    // 只有正向成像设置它们：同化与反演不设置，仍用均质冠层（这两个量不可自动微分）。
+    // Rows / crowns: when both pointers are set the component weights come from physics/structured_canopy
+    // (flat: plane closure; T3: single slope / facet in the local frame). Forward imaging only.
+    const CanopyStructure* structure = nullptr;
+    const CanopyNodes* structureNodes = nullptr;
+    // 2026-12-06（T3）：单一坡 / DEM 面元像元的坡度与坡向（度），垄行、树冠在坡面局地坐标中计算用；平地为 NaN。
+    double facetSlope = std::numeric_limits<double>::quiet_NaN();
+    double facetAspect = std::numeric_limits<double>::quiet_NaN();
+    // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形（surface.terrain.mode = "cones"）。非空时四组分权重与光学反射率按
+    // physics/terrain_cones（TiRT terrain_forest / optical_terrain_standard）计算：冠层取 structure（为空 = 均质），
+    // 闭合按 standard，垄行半球间隙取 rowTable。只有正向成像设置它（double，不可自动微分）；同化与反演按平地。
+    const ConeTerrain* cones = nullptr;
+    const RowHemisphere* rowTable = nullptr;
 };
 
 // 模块：反射天空项的来源换算（宽带下行长波 → 等效黑体天空温度；RT 缺省的 Swinbank 估计）。
@@ -122,11 +139,10 @@ template <class T>
 bool thermalPixel(const ThermalScene& scene, const std::array<T, 4>& temperatures, const T& lai, const T& moisture,
                   const std::vector<double>& wavelengths, std::vector<T>& brightness, std::vector<T>& surface);
 
-// FIX(2026-11-21 S-1): the linear form of thermalPixel for one scene: area-mean effective weights `w` (radiance =
+// FIX(2026-11-21 S-1): the linear form of thermalPixel for one scene: effective weights `w` (radiance =
 // sum_k w_k B(T_k)), the weights `fixed` with the fixed class soil emissivity (LST-product normaliser = sum fixed)
-// and the mean directional reflectivity (reflected sky = reflectivity * B(T_sky)). Same sub-pixel enumeration
-// (flat / single slope / facet / hill / ridge) and the same local geometry as thermalPixel, so the LST / LSCT
-// retrieval uses the imaging operator also with terrain. False when no sub-view is visible.
+// and the directional reflectivity (reflected sky = reflectivity * B(T_sky)). Same geometry (flat / single slope /
+// facet, local frame) as thermalPixel, so the LST / LSCT retrieval uses the imaging operator also with terrain.
 bool thermalSceneWeights(const ThermalScene& scene, double lai, double moisture, std::array<double, 4>& w,
                          std::array<double, 4>& fixed, double& reflectivity);
 
@@ -138,19 +154,13 @@ bool thermalSceneWeights(const ThermalScene& scene, double lai, double moisture,
 double localRelativeAzimuth(double szaDeg, double saaDeg, double vzaDeg, double vaaDeg, double localSzaDeg,
                             double localVzaDeg);
 
-// 模块：地形字段与场景构造（面元 facet 用 slope/aspect，hill 用 coneSlope/coneDensity，
-// ridge 用 ridgeSlope/ridgeAspect/ridgeDensity；不使用的模式为空指针）。
+// 模块：地形字段与场景构造（单一坡与面元 facet 用 slope/aspect；不使用的模式为空指针）。
+// 统计锥复合地形（cones）的参数按地类给（ConeTerrain），不在这里。
 // Per-pixel terrain fields of the run (null / empty when the mode does not use them).
 struct TerrainFields {
     TerrainRadiation mode = TerrainRadiation::None;
-    const std::vector<float>* slope = nullptr;  // facet
+    const std::vector<float>* slope = nullptr;  // single slope / facet
     const std::vector<float>* aspect = nullptr;
-    const std::vector<float>* coneSlope = nullptr;  // hill
-    const std::vector<float>* coneDensity = nullptr;
-    const std::vector<float>* ridgeSlope = nullptr;  // ridge
-    const std::vector<float>* ridgeAspect = nullptr;
-    const std::vector<float>* ridgeDensity = nullptr;
-    double endFraction = 0.0;
 };
 // Geometry part of the thermal scene of one pixel and view; false when the facet faces away from the sensor.
 bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, double saa, double vza, double vaa,
@@ -158,5 +168,17 @@ bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, doub
 // Material part (hotspot, leaf / soil emissivity, Hapke table, LST convention) from the class and the run config.
 void setThermalMaterial(ThermalScene& scene, const ImageConfig& config, const ClassParameters& entry,
                         const std::map<int, MoistureSoilEmissivity>& tables, int code);
+
+// 2026-12-06（T3）：垄行 / 树冠像元在地形上的光学方向反射率（scene 需设置 structure 与 structureNodes）。
+// 单一坡 / 面元：坡面闭合（structuredSlopeReflectance，以水平面总辐照为参照）；平地：平面闭合。
+// 观测方向在坡面之下时返回 NaN。
+double structuredTerrainReflectance(const ThermalScene& scene, double lai, double leafReflectance, double leafTransmittance,
+                                    double soilReflectance, double diffuseFraction, bool sunlit);
+
+// 2026-12-06（T3b）：统计锥复合地形像元（scene.cones 非空）的光学方向反射率（optical_terrain_standard，以水平面辐照为
+// 参照）与四组分有效发射率权重（terrain_forest；太阳在地平线以下时光照并入阴影）。
+double coneSceneReflectance(const ThermalScene& scene, double lai, double leafReflectance, double leafTransmittance,
+                            double soilReflectance, double diffuseFraction, bool sunlit);
+std::array<double, 4> coneSceneWeights(const ThermalScene& scene, double lai, double soilEmissivity);
 
 }  // namespace stream

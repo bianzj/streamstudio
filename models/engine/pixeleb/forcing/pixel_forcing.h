@@ -51,15 +51,12 @@ struct SurfaceShortwave {
 class PixelForcing {
 public:
     PixelForcing(const ForcingSource& pack, double latitude, double longitude, double elevationShift,
-                 double slopeDeg = 0.0, double aspectDeg = 0.0, double diffuseFraction = 0.2,
-                 double coneSlopeDeg = 0.0, double coneDensity = 0.0,
-                 double ridgeSlopeDeg = 0.0, double ridgeStrikeDeg = 0.0, double ridgeDensity = 0.0,
-                 double ridgeEndFraction = 0.0);
+                 double slopeDeg = 0.0, double aspectDeg = 0.0, double diffuseFraction = 0.2);
     Forcing at(double unixSeconds) const;
     // Instantaneous temperature-like (K) or other state variable linearly interpolated in time.
     double temperature(const std::string& variable, double unixSeconds) const;
     double state(const std::string& variable, double unixSeconds) const;
-    bool tilted() const { return coneDensity_ > 0.0 || ridgeDensity_ > 0.0 || slope_ > 1e-6; }
+    bool tilted() const { return slope_ > 1e-6; }
     SurfaceShortwave surfaceShortwave(double unixSeconds, double szaDeg, int dayOfYear, bool enforceLimit) const;
     // FIX(2026-11-21 C10): same, with the solar position of the caller (NREL SPA zenith / azimuth, degrees) instead of
     // the NOAA approximation for the instantaneous cos(z), the tilt and the sign test, so "sun above the horizon"
@@ -75,12 +72,6 @@ private:
     double slope_ = 0.0;   // radians
     double aspect_ = 0.0;  // radians, clockwise from north
     double diffuse_ = 0.2;
-    double coneSlope_ = 0.0;   // radians, cone facet slope
-    double coneDensity_ = 0.0; // 0-1, fraction covered by cones
-    double ridgeSlope_ = 0.0;  // radians, ridge flank slope
-    double ridgeStrike_ = 0.0; // radians, ridge strike (flanks face strike ± 90)
-    double ridgeDensity_ = 0.0; // 0-1, fraction covered by ridges
-    double ridgeEndFraction_ = 0.0; // end-face share; 0 = long ridge
     double instant(const std::string& variable, double unixSeconds) const;
     double longwave(double unixSeconds) const;
     double shortwave(double unixSeconds) const;

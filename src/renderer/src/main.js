@@ -31,7 +31,7 @@
 import { webApi } from './web-api.js'
 import { appStorage } from './storage.js'
 import { getLocale, startLocalization, t } from './i18n.js'
-import { createDemHeightSampler, invalidateImageTextures, loadXmlScene, sceneTerrainHeight, updateSceneDynamics } from './scene-loader.js'
+import { createDemHeightSampler, invalidateImageTextures, loadXmlScene, sceneTerrainHeight, setProjectImageUrl, updateSceneDynamics } from './scene-loader.js'
 import { createVehicleBodyMaterial, VEHICLE_PAINT_COLORS, VEHICLE_SEAT_TYPES, VEHICLE_SPECTRA, splitVehicleObj, vehicleEngineDefaults, vehicleInteriorDefaults, vehicleMeshBinding, vehiclePaintSpectrumName } from './project-schema.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from './energy-convergence.js'
 import { autoRadiationMaxSteps, BUILTIN_METEO_PATH, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
@@ -54,6 +54,7 @@ import './styles.css'
 const $ = (selector) => document.querySelector(selector)
 const $$ = (selector) => [...document.querySelectorAll(selector)]
 const api = webApi
+setProjectImageUrl(api.projectImageUrl)
 const sceneProxyState = { info: null, result: null }
 
 // 模块：纹理预设清单。每项为 [资源相对路径或内置键, 界面显示名]，供各纹理下拉框使用。
@@ -622,6 +623,60 @@ function parseXml(content, mode = state.mode) {
 function markXmlDirty() {
   state.xmlDirty = true
   state.editRevision += 1
+  scheduleProjectDraft()
+}
+
+// 模块：三维工程草稿（2026-12-05）。有未保存修改时，把待保存的 project.json 文本防抖写进本地存储；
+// 保存成功、打开/新建其他工程时清除。页面被关闭、刷新或本地服务崩溃后自动重载，下次启动打开同一工程时
+// 询问是否恢复。超过 4 MB（例如带大 DEM 采样）的工程不写草稿，只提示一次。
+const PROJECT_DRAFT_KEY = 'streamStudio3dDraft'
+const PROJECT_DRAFT_LIMIT = 4 * 1024 * 1024
+let projectDraftTimer = null
+let projectDraftWarned = false
+function scheduleProjectDraft() {
+  if (projectDraftTimer) clearTimeout(projectDraftTimer)
+  projectDraftTimer = setTimeout(writeProjectDraft, 1500)
+}
+function writeProjectDraft() {
+  if (projectDraftTimer) { clearTimeout(projectDraftTimer); projectDraftTimer = null }
+  if (!state.xmlDirty || !state.inputPath) return
+  flushProjectTextSync()
+  const text = state.xmlText
+  if (!text) return
+  if (text.length > PROJECT_DRAFT_LIMIT) {
+    if (!projectDraftWarned) addLog('工程较大（超过 4 MB），未写本地草稿；请及时保存', 'warning')
+    projectDraftWarned = true
+    return
+  }
+  appStorage.setItem(PROJECT_DRAFT_KEY, JSON.stringify({ path: state.inputPath, mode: state.mode, savedAt: new Date().toISOString(), text }))
+}
+function clearProjectDraft() {
+  if (projectDraftTimer) { clearTimeout(projectDraftTimer); projectDraftTimer = null }
+  appStorage.removeItem(PROJECT_DRAFT_KEY)
+}
+function readProjectDraft() {
+  try {
+    const draft = JSON.parse(appStorage.getItem(PROJECT_DRAFT_KEY) || 'null')
+    return draft && typeof draft.text === 'string' && typeof draft.path === 'string' ? draft : null
+  } catch { return null }
+}
+const sameProjectPath = (a, b) => String(a || '').replaceAll('\\', '/').toLowerCase() === String(b || '').replaceAll('\\', '/').toLowerCase()
+// 启动时：上次的工程有草稿则询问是否恢复；恢复后保持“未保存”，由用户决定是否保存。
+function offerProjectDraft(draft) {
+  if (!draft || !sameProjectPath(draft.path, state.inputPath)) return
+  if (draft.text === state.xmlText) { clearProjectDraft(); return }
+  const when = new Date(draft.savedAt).toLocaleString()
+  if (!window.confirm(`工程 ${fileName(draft.path)} 有上次未保存的修改（${when}），是否恢复？\n选择“取消”将丢弃这些修改。`)) { clearProjectDraft(); return }
+  try {
+    const project = parseProjectJson(draft.text)
+    loadXml({ path: draft.path, content: draft.text, project, projectPath: state.projectPath }, false, { startup: true })
+    markXmlDirty()
+    $('#unsavedMark').hidden = false
+    $('#xmlStatus').textContent = '有未保存的修改（已从草稿恢复）'
+    addLog(`已从本地草稿恢复未保存的修改（${when}）；确认无误后请保存`, 'warning')
+  } catch (error) {
+    addLog(`草稿无法恢复：${error.message}`, 'error')
+  }
 }
 
 // 作用：把当前 state.config / state.mode 写回 state.project，规范化后序列化为 project.json 文本，
@@ -3486,6 +3541,17 @@ function confirmDiscardChanges(action = '继续') {
   return window.confirm(`当前工程有未保存的修改，${action}将放弃这些修改。是否继续？`)
 }
 
+// 关窗、刷新、离开页面前：三维工程有未保存修改时请浏览器/桌面壳先确认（2026-12-05）。
+// 浏览器里由浏览器弹“离开此页”；桌面版由 desktop/main.mjs 的 will-prevent-unload 弹中文确认框。
+// 二维工作台自己在 beforeunload 时写草稿，不在此列。
+window.addEventListener('beforeunload', (event) => {
+  if (!state.xmlDirty) return
+  // 先把草稿写下：即使用户选择离开（或桌面壳因服务重启直接重载），下次打开时还能恢复。
+  try { writeProjectDraft() } catch {}
+  event.preventDefault()
+  event.returnValue = ''
+})
+
 function canOpenProject() {
   if (state.running || state.runPending || state.resetPending || streamWorkspace?.status().running) {
     toast('无法打开工程', '模拟运行中，不能更换工程', 'error')
@@ -3494,8 +3560,8 @@ function canOpenProject() {
   return true
 }
 
-function loadXml(result, confirm = true) {
-  if (!canOpenProject()) return
+function loadXml(result, confirm = true, { startup = false } = {}) {
+  if (!startup && !canOpenProject()) return
   // Opening/reloading a project replaces the whole editor state.  Ask before
   // silently discarding unsaved changes (the dirty flag was previously only
   // used by the window title).
@@ -3520,11 +3586,14 @@ function loadXml(result, confirm = true) {
     invalidateTextureCaches()
     state.projectGeneration += 1
     Object.assign(state, { inputPath: result.path, xmlText: result.content, xmlDirty: false, xmlManualEdit: false, project, projectPath: result.projectPath || '', config, outputDir: config.outDir || result.path.replace(/[\\/][^\\/]+$/, '') , selectedObjectIndex: -1, editingObjectIndex: -1, editingAttributeIndex: -1 })
+    api.setProjectContext(result.path)
+    clearProjectDraft()
     selectMode(projectMode)
     // 步骤 4：刷新编辑器文本与标题，重建预览与实际场景、属性面板，并写日志。
     $('#xmlEditor').value = result.content; $('#xmlEditor').hidden = false; $('#emptyEditor').hidden = true; $('#applyXmlBtn').disabled = false; $('#xmlStatus').textContent = result.path
     $('#projectName').textContent = project?.name || fileName(result.path); $('#unsavedMark').hidden = true
     refreshFromState(); restoreActualScene(); renderInspector(); addLog(`已加载配置：${result.path}`, 'success'); toast('配置已加载', fileName(result.path))
+    resetSharedSnapshot('3d')
     void reportUsdOpen(result)
   } catch (error) { toast('无法读取配置', error.message, 'error'); addLog(error.message, 'error') }
 }
@@ -3742,11 +3811,13 @@ async function saveXml(fromProject = false) {
     state.config = sourceConfig
     if (fromProject && sourceConfig?.scene) sourceConfig.scene.demInfo = config.scene.demInfo
     state.inputPath = result.path
+    api.setProjectContext(result.path)
     state.project = result.project || project
     state.projectPath = result.projectPath || state.projectPath
     state.xmlText = result.content || state.xmlText
     state.xmlDirty = false
     state.xmlManualEdit = false
+    clearProjectDraft()
     $('#xmlEditor').value = state.xmlText
     $('#unsavedMark').hidden = true; $('#xmlStatus').textContent = result.path; $('#projectName').textContent = state.project?.name || fileName(result.path)
     if (replaced) { refreshFromState(); restoreActualScene(); renderInspector() }
@@ -3760,6 +3831,16 @@ async function saveXml(fromProject = false) {
 }
 
 // 作用：保证 state.project 存在；没有时按工程文件所在目录名建一个默认工程并挂上当前配置。
+// 三维反演开始前（2026-12-05）：反演读取磁盘上的 project.json；有未保存修改时询问并先保存，
+// 不保存就不开始（原先直接用旧的磁盘内容，结果与屏幕上的配置对不上）。
+async function saveBeforeFacetInversion() {
+  if (!state.xmlDirty) return true
+  if (!window.confirm('三维反演使用磁盘上的工程文件。当前有未保存的修改，是否先保存再开始？')) return false
+  const saved = await saveXml(true)
+  if (saved !== true) { toast('未开始三维反演', '工程保存失败或已被新的操作取代', 'error'); return false }
+  return true
+}
+
 function ensureProjectState() {
   if (state.project) return state.project
   const parts = state.inputPath.replaceAll('\\', '/').split('/')
@@ -4404,7 +4485,7 @@ function imagePalette(fileName) {
       resolve(colors)
     }
     image.onerror = () => reject(new Error('图像加载失败'))
-    image.src = `/api/project/image?path=${encodeURIComponent(fileName)}`
+    image.src = api.projectImageUrl(fileName)
   })
   promise.catch(() => imagePaletteCache.delete(fileName))
   imagePaletteCache.set(fileName, promise)
@@ -6297,6 +6378,8 @@ async function addTarpCover(index) {
 async function deleteSceneObject(index) {
   const item = state.config?.objects?.items?.[index]
   if (!item) return
+  // 删除后立即保存工程且没有撤销，先确认（2026-12-05）。
+  if (!window.confirm(`从场景删除对象“${item.name}”？\n删除后会立即保存工程，且不能撤销；对象的 OBJ 与位置文件仍留在工程目录。`)) return
   const previousSelectedIndex = state.selectedObjectIndex
   state.config.objects.items.splice(index, 1)
   if (state.selectedObjectIndex === index) state.selectedObjectIndex = -1
@@ -6713,6 +6796,12 @@ function handleSimulationEvent(event) {
   }
   else if (event.type === 'stderr' || event.type === 'error') addLog(event.text, 'error')
   else if (event.type === 'closed') {
+    // 不是本界面正在跟踪的那次运行（例如刷新页面前启动、或另一个窗口启动的旧运行）：只记日志，
+    // 不改输出目录、不打开结果、不改运行状态（2026-12-05；原先会把输出目录改成旧工程的）。
+    if (event.runId && ((state.runId && event.runId !== state.runId) || (!state.runId && !state.running && !state.runPending))) {
+      addLog(`另一次运行（${event.runId}）已结束：${event.status || `退出码 ${event.code}`}；输出目录 ${event.outputDir || '—'}`, 'warning')
+      return
+    }
     if (event.outputDir) state.outputDir = event.outputDir
     if (state.stdoutCarry) {
       const tail = normalizedEngineLog(state.stdoutCarry)
@@ -6760,11 +6849,16 @@ function handleSimulationEvent(event) {
       : event.error || (timedOut ? '模拟超时终止' : `模拟已结束，退出码 ${event.code}${event.signal ? `，信号 ${event.signal}` : ''}`),
       success ? 'success' : (auditMismatch || nonConverged) ? 'warning' : stopped ? '' : 'error')
     // Non-fatal output problems (e.g. ENVI results that could not be converted to TIFF).
-    for (const warning of event.warnings || []) addLog(`结果转换提示：${warning}`, 'warning')
+    for (const warning of event.warnings || []) addLog(`结果提示：${warning}`, 'warning')
+    // 实际计算后端（引擎 STREAM_ENGINE_BACKEND 行，2026-12-05）；回退原因另在“结果质量提示”里。
+    if (event.computeDevice?.kind) {
+      const device = event.computeDevice
+      addLog(`实际计算后端：${device.kind === 'cpu' ? 'CPU' : 'GPU'}${device.device ? ` · ${device.device}` : ''}${device.energy ? `（能量平衡 ${device.energy === 'cpu' ? 'CPU' : 'GPU'}）` : ''}`)
+    }
     // 引擎结果诊断（如面元 zeroVisibilitySamples 占比过高）；不影响运行状态。
     for (const warning of event.runWarnings || []) addLog(`结果质量提示：${warning}`, 'warning')
     if (success && event.runWarnings?.length) toast('模拟完成（有质量提示）', event.runWarnings[0], 'warning')
-    if (success && event.warnings?.length) toast('模拟完成', `${event.warnings.length} 个结果文件未能转换为 TIFF，详见日志`, 'warning')
+    if (success && event.warnings?.length) toast('模拟完成（有提示）', event.warnings[0], 'warning')
     if (auditMismatch || nonConverged) {
       toast(state.progressStage, auditMismatch ? auditDetail : voxelPartial ? voxelPartialDetail : exceededNote.replace(/^；/, ''), 'warning')
     } else if (!success) {
@@ -8676,8 +8770,11 @@ async function refreshResults(openFirst = false, chooseHistoryView = false) {
 //   删除后刷新列表并提示删除个数。
 async function deleteAllResults() {
   if (state.resultDirectoryOverride) return
+  const kind = state.resultView === 'analysis' && state.analysisType === '3d' ? '3d' : 'image'
+  // 一次删除整个输出目录的结果文件且不能撤销，先确认（2026-12-05）。
+  const what = kind === '3d' ? '全部三维输出（面元/体元结果与过程文件）' : '全部 TIFF 图像结果与统计表'
+  if (!window.confirm(`删除输出目录中的${what}？\n${state.outputDir || ''}\n此操作不能撤销。`)) return
   try {
-    const kind = state.resultView === 'analysis' && state.analysisType === '3d' ? '3d' : 'image'
     const result = await api.deleteResults(state.outputDir, kind)
     disposeResultViewer()
     state.selectedResult = null
@@ -8842,6 +8939,11 @@ const sharedSnapshots = {}        // 两侧各自“上次同步后”的共用�
 const sceneKind = () => viewKind
 const sceneKindName = (kind) => (kind === '2d' ? '二维影像' : '三维场景')
 const readSharedOf = (kind) => (kind === '3d' ? readSceneShared(state.config) : streamWorkspace.readShared())
+// 作用：打开/新建工程后把该侧快照重置为刚载入的值。打开工程不是用户改动，否则下次切换视图时
+// 会把整个工程的经纬度、时区、观测角当成“改过”推给另一侧（2026-12-05）。
+function resetSharedSnapshot(kind) {
+  try { sharedSnapshots[kind] = readSharedOf(kind) } catch { /* 读不到就留旧值，只影响下一次判断 */ }
+}
 
 function applySharedTo(kind, patch) {
   if (kind === '2d') return streamWorkspace.applyShared(patch)
@@ -8911,7 +9013,7 @@ function applyLayout() {
         const panel = document.getElementById('swScene3dPanel')
         if (panel) {
           panel.hidden = !facetReady
-          if (facetReady) renderFacetInversionPanel(panel, { getInputPath: () => state.inputPath, t, toast })
+          if (facetReady) renderFacetInversionPanel(panel, { getInputPath: () => state.inputPath, t, toast, beforeStart: saveBeforeFacetInversion })
         }
         mountViewport(host)
       } else {
@@ -9170,7 +9272,8 @@ async function saveProjectAs(event) {
 // 作用：按“新建工程”表单（名称、目录、模式）创建工程，成功后记住目录并加载。
 async function createProject(event) {
   event.preventDefault()
-  if (!confirmDiscardChanges('新建工程')) return
+  // 运行中不能换工程：先在这里拦下，避免服务端已经建好并切到新工程、界面却拒绝载入（2026-12-05）。
+  if (!canOpenProject() || !confirmDiscardChanges('新建工程')) return
   const submit = $('#projectForm button[type="submit"]')
   const values = Object.fromEntries(new FormData($('#projectForm')).entries())
   try {
@@ -9416,7 +9519,8 @@ window.addEventListener('keydown', (event) => {
 streamWorkspace = createStreamWorkspace({
   toast, onModeChange: renderModelSelection, onSceneKind: setSceneKind,
   // 外壳里的按钮（返回直接模拟、运行方式切换等）改变操作时，主界面同步并重排布局。
-  onOperationChange: (command) => { sceneOperation = command; applyLayout() }
+  onOperationChange: (command) => { sceneOperation = command; applyLayout() },
+  onProjectLoaded: () => resetSharedSnapshot('2d')
 })
 sharedSnapshots['2d'] = streamWorkspace.readShared()
 // 工作台的草稿里可能保存着上次的操作：主界面采用它，两边一致（场景类型默认三维）。
@@ -9709,15 +9813,20 @@ async function init() {
     state.defaultExecutable = defaults.executable; state.defaultExecutableExists = defaults.executableExists
     state.serverRunTimeoutSeconds = Number(defaults.runTimeoutSeconds) || 0
     $('#openSceneProxyBtn').hidden = !defaults.sceneProxyConfigured
-    setRunning(false)
+    // 事件流的 status 可能已经报告“有运行在进行”并接管了运行态；这里只刷新按钮，不把它抹成待命（2026-12-05）。
+    setRunning(Boolean(state.running))
     addLog(`stream-engine：${defaults.executable}`, defaults.executableExists ? 'success' : 'error')
     addLog(`Three.js ${defaults.versions.three} · Node ${defaults.versions.node}`)
     loadComputeDevices()
   } catch (error) { state.executableExists = false; setEngineState('桌面桥接不可用', error.message, ''); addLog(error.message, 'error'); return }
   document.documentElement.dataset.streamStudioReady = 'true'
   if (!defaults.projectFile) return
-  try { loadXml(await api.openProject(defaults.projectFile)) }
+  // 先读草稿：loadXml 会清除草稿。
+  const draft = readProjectDraft()
+  // 启动时重新打开上次的工程：即使有运行在进行（刷新页面前启动的）也要打开，否则界面是空的。
+  try { loadXml(await api.openProject(defaults.projectFile), true, { startup: true }) }
   catch (error) { addLog(`无法重新打开上次的工程：${error.message}`, 'error') }
+  offerProjectDraft(draft)
 }
 
 // 启动界面本地化；语言切换后回调重绘依赖 t() 的动态内容（检查器、导航徽标、场景范围/航线/太阳提示）。

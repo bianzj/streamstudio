@@ -20,6 +20,11 @@ import * as THREE from 'three'
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
 import { groundedPlacementHeight, isGroundedObject } from './project-schema.js'
 
+// 工程图像地址的构造函数；main.js 换成 webApi.projectImageUrl（带当前工程路径，2026-12-05）。
+// 本模块不直接引用 web-api.js，保持可在 Node 测试中导入。
+let projectImageUrl = (fileName) => `/api/project/image?path=${encodeURIComponent(fileName)}`
+export function setProjectImageUrl(builder) { if (typeof builder === 'function') projectImageUrl = builder }
+
 // 预览中每个实例化物体最多绘制的实例数（超出时由 samplePlacements 均匀抽样）
 const PREVIEW_INSTANCE_LIMIT = 5000
 
@@ -272,7 +277,7 @@ export function invalidateImageTextures(fileName) {
 function loadImageTexture(fileName) {
   if (!imageTextureCache.has(fileName)) {
     const texture = new THREE.TextureLoader().load(
-      `/api/project/image?path=${encodeURIComponent(fileName)}`,
+      projectImageUrl(fileName),
       undefined,
       undefined,
       () => { if (imageTextureCache.get(fileName) === texture) imageTextureCache.delete(fileName) }

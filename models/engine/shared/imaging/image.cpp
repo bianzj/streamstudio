@@ -49,6 +49,7 @@
 #include "physics/soil_emissivity.h"
 #include "physics/spa.h"
 #include "classes.h"
+#include "urban_scene.h"
 #include "../io/raster.h"
 
 #include <cpl_json.h>
@@ -59,6 +60,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -177,6 +179,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     if (expectedMode && config.mode != *expectedMode)
         throw std::invalid_argument(*expectedMode == TemperatureMode::Rt
             ? "pixelrt requires temperature.mode=rt" : "pixeleb requires temperature.mode=eb");
+    // 2026-12-06（单一参考原则）：旧配置里已取消的选项（闭合级别、联合求解后备开关）只忽略并登记 warning。
+    for (const auto& text : config.retiredOptionWarnings) addRunWarning("配置里的 " + text);
     // Vulkan 加速按波段分流，不区分“光学/热红外”这类产品概念：配置里 3–20 µm 的波段交给 GPU 合成，
     // 其余波段、能量平衡、反演与同化都在 CPU 上计算。--backend gpu / auto 请求它；条件不满足（没有这类波段、
     // 地形模式或反演/同化不支持、设备不可用、构建时关闭）时回退 CPU 并标注原因，绝不因此失败（健壮优先）。
@@ -320,18 +324,325 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             const float value = type[static_cast<size_t>(row) * grid.width + column];
             if (classes.find(value)) typeUsed[static_cast<size_t>(std::lround(value))] = 1;
         }
-    // FIX(2026-11-21 C9): crown / row structure parameters are not simulated; say so instead of ignoring them silently.
-    std::vector<std::pair<int, std::string>> ignoredStructureClasses;
+    // 2026-12-06（TiRT 移植 T1）：冠层结构。地类表给出各地类的结构（均质 / 垄行 / 离散树冠），运行配置可按地类覆盖。
+    // 平地场景的光学与热红外成像按垄行、树冠计算（physics/structured_canopy，与 TiRT standard 闭合逐项对照）；
+    // T2 起能量平衡、T3 起地形场景（坡面局地坐标）也按结构计算；反演与同化仍按均质冠层，并在日志与
+    // scene_summary.json 里写明（健壮优先：降级并标注，不中止）。
+    std::array<CanopyStructure, 256> canopyStructures{};
+    std::array<std::string, 256> structureSources{};
     for (int code = 0; code < 256; ++code)
-        if (typeUsed[code] && !classes.classes[code].ignoredStructure.empty()) {
-            ignoredStructureClasses.push_back({code, classes.classes[code].ignoredStructure});
-            log("警告：地类 " + std::to_string(code) + "（" + classes.classes[code].name + "）配置了树冠/垄行结构参数 " +
-                classes.classes[code].ignoredStructure + "，本版本未接入（physics/effective_lai.cpp 未调用），按均质冠层处理");
+        if (classes.classes[code].structure.structured()) {
+            canopyStructures[code] = classes.classes[code].structure;
+            structureSources[code] = "classes.json";
         }
+    for (const auto& entry : config.canopyStructures)
+        for (const int code : entry.classes) {
+            canopyStructures[code] = entry.structure;
+            structureSources[code] = entry.source;
+        }
+    // 闭合级别只有 standard（2026-12-06 精简，upgrade 已去掉）。地类表里还写着 "closure" 键的地类：忽略并写一条 warning。
+    {
+        std::string codes;
+        for (int code = 0; code < 256; ++code)
+            if (typeUsed[code] && classes.classes[code].retiredClosureKey) codes += (codes.empty() ? "" : "、") + std::to_string(code);
+        if (!codes.empty())
+            addRunWarning("地类表（classes.json）里地类 " + codes + " 的冠层结构条目写了 closure：闭合级别已取消（只有 standard），该键已忽略");
+    }
+    std::vector<int> structuredClasses;                                   // imaged with rows / crowns in this run
+    std::vector<std::pair<int, std::string>> homogeneousFallbackClasses;  // structure given but not used, with the reason
+    std::vector<std::pair<int, std::string>> ignoredStructureClasses;
+    for (int code = 0; code < 256; ++code) {
+        if (!typeUsed[code]) continue;
+        const auto& entry = classes.classes[code];
+        if (!canopyStructures[code].structured()) {
+            if (!entry.ignoredStructure.empty()) {
+                ignoredStructureClasses.push_back({code, entry.ignoredStructure});
+                addRunWarning("地类 " + std::to_string(code) + "（" + entry.name + "）的冠层结构参数不可用，按均质冠层处理：" +
+                              (entry.structureProblem.empty() ? entry.ignoredStructure : entry.structureProblem));
+            }
+            continue;
+        }
+        std::string reason;
+        if (entry.surface != SurfaceKind::Vegetation) reason = "不是植被地类";
+        // 2026-12-06（T3）：地形场景（单一坡、DEM 面元；T3b 起统计锥群）上的垄行与树冠已实现，不再降级。
+        if (!reason.empty()) {
+            homogeneousFallbackClasses.push_back({code, reason});
+            addRunWarning("地类 " + std::to_string(code) + "（" + entry.name + "）给出了冠层结构，但" + reason + "，按均质冠层处理");
+            canopyStructures[code] = CanopyStructure{};
+            continue;
+        }
+        structuredClasses.push_back(code);
+    }
+    for (const auto& problem : config.structureProblems) addRunWarning("运行配置的冠层结构不可用，按均质冠层处理：" + problem);
     if (!config.ignoredStructureKeys.empty()) {
         std::string keys;
         for (const auto& key : config.ignoredStructureKeys) keys += (keys.empty() ? "" : "、") + key;
-        log("警告：配置中的冠层结构参数 " + keys + " 本版本未接入，按均质冠层处理");
+        log("警告：配置中的冠层结构参数 " + keys + " 未使用");
+    }
+    // 垄行的半球间隙随 LAI 的查找表（每个垄行地类建一次；逐像元精确计算约 0.7 ms，查表后约 10 µs）。
+    std::map<int, RowHemisphere> rowTables;
+    for (const int code : structuredClasses) {
+        const auto& structure = canopyStructures[code];
+        if (structure.kind == CanopyKind::Row) {
+            rowTables[code].build(structure);
+            log("地类 " + std::to_string(code) + "（" + classes.classes[code].name + "）按垄行成像：行宽 " + format(structure.rowWidth, 2) +
+                " m，行间 " + format(structure.rowBlank, 2) + " m，行高 " + format(structure.rowHeight, 2) + " m，走向 " +
+                format(structure.rowAzimuth, 1) + "°");
+        } else {
+            log("地类 " + std::to_string(code) + "（" + classes.classes[code].name + "）按离散树冠成像：密度 " + format(structure.crownDensity, 4) +
+                " 株 m⁻²，水平半径 " + format(structure.crownHorizontal, 2) + " m，垂直半轴 " + format(structure.crownVertical, 2) +
+                " m，冠底高 " + format(structure.crownBase, 2) + " m");
+        }
+    }
+    if (!structuredClasses.empty()) {
+        if (eb) log("垄行/树冠地类的能量平衡按 row3 / crown2 节点求短波吸收与长波交换（TiRT 移植 T2），成像按垄行/树冠几何");
+        if (config.inversion.enabled() || config.assimilation.observation != AssimilationObservation::None)
+            addRunWarning("反演与同化的观测算子（含同化时的能量平衡重解）仍按均质冠层，垄行/树冠地类的正向影像与它不一致");
+    }
+    // 2026-12-06（TiRT 移植 T4）：城市地类（建筑、街道、墙面、屋顶）。地类表的 "urban" 与运行配置 surface.urban（覆盖前者）
+    // 启用后，该地类的光学与热红外按 physics/urban（TiRT standard 闭合）成像；城市 8 组分温度写进 urban_components.tif，
+    // components.tif 保持 4 组分（映射规则见 urban_scene.h）。不可用的参数降级为原模型并标注（健壮优先）。
+    std::array<const UrbanSpec*, 256> urbanSpecs{};
+    std::array<std::string, 256> urbanSources{};
+    std::array<int, 256> urbanOverride{};
+    urbanOverride.fill(-1);
+    for (int code = 0; code < 256; ++code)
+        if (classes.classes[code].urban.enabled) {
+            urbanSpecs[code] = &classes.classes[code].urban;
+            urbanSources[code] = "classes.json";
+        }
+    for (size_t index = 0; index < config.urbanSpecs.size(); ++index)
+        for (const int code : config.urbanSpecs[index].classes) {
+            urbanSpecs[code] = &config.urbanSpecs[index].spec;
+            urbanSources[code] = config.urbanSpecs[index].source;
+            urbanOverride[code] = static_cast<int>(index);
+        }
+    std::vector<int> urbanClasses;
+    for (int code = 0; code < 256; ++code) {
+        if (!typeUsed[code]) continue;
+        const auto& entry = classes.classes[code];
+        if (!urbanSpecs[code]) {
+            if (!entry.urbanProblem.empty())
+                addRunWarning("地类 " + std::to_string(code) + "（" + entry.name + "）的城市参数不可用，按原模型处理：" + entry.urbanProblem);
+            continue;
+        }
+        if (entry.surface != SurfaceKind::Vegetation) {
+            addRunWarning("地类 " + std::to_string(code) + "（" + entry.name + "）给出了城市参数，但不是陆面地类，按原模型处理");
+            urbanSpecs[code] = nullptr;
+            continue;
+        }
+        urbanClasses.push_back(code);
+        const auto& b = urbanSpecs[code]->building;
+        log("地类 " + std::to_string(code) + "（" + entry.name + "）按城市模型成像：建筑 " + format(b.length, 1) + " × " + format(b.width, 1) +
+            " × " + format(b.height, 1) + " m，密度 " + format(b.density, 5) + " 栋 m⁻²，朝向 " + format(b.azimuth, 1) + "°（" + urbanSources[code] + "）");
+    }
+    for (const auto& problem : config.urbanProblems) addRunWarning("运行配置的城市参数不可用，按原模型处理：" + problem);
+    // 逐像元建筑参数栅格（运行配置），每个 surface.urban 条目一组。
+    std::vector<std::array<std::vector<float>, 5>> urbanRasters(config.urbanSpecs.size());
+    for (size_t index = 0; index < config.urbanSpecs.size(); ++index) {
+        const auto& item = config.urbanSpecs[index];
+        const Field* fields[] = {&item.length, &item.width, &item.height, &item.density, &item.azimuth};
+        const char* labels[] = {"建筑长度", "建筑宽度", "建筑高度", "建筑密度", "建筑朝向"};
+        for (int k = 0; k < 5; ++k)
+            if (fields[k]->fromFile()) urbanRasters[index][k] = fieldRaster(*fields[k], grid, labels[k], 0, false);
+    }
+    // 不随像元变的建筑：墙面-街道视角因子每个地类算一次。
+    std::map<int, UrbanExchange> urbanExchanges;
+    for (const int code : urbanClasses) {
+        const int index = urbanOverride[code];
+        bool raster = false;
+        if (index >= 0) for (const auto& field : urbanRasters[index]) raster = raster || !field.empty();
+        if (!raster) urbanExchanges[code] = urbanWallExchange(urbanSpecs[code]->building, 0.0);
+    }
+    if (!urbanClasses.empty()) {
+        if (config.terrainRadiation != TerrainRadiation::None)
+            addRunWarning("城市像元不考虑地形（TiRT 的城市模型只有平地），按平地成像");
+        if (config.inversion.enabled() || config.assimilation.enabled())
+            addRunWarning("反演与同化的观测算子仍按均质冠层（4 组分），城市地类的正向影像与它不一致");
+        if (eb) log("城市地类的能量平衡按 8 组分城市能量平衡求解（TiRT 移植 T5：屋顶、墙面、街道、叶片），结果写 urban_components.tif");
+        if (gpuThermal) {
+            log("场景含城市地类：热红外改在 CPU 合成（城市 8 组分不走 Vulkan）");
+            gpuThermal.reset();
+        }
+    }
+    // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形（surface.terrain.mode = "cones"）。全局锥群作用于全部非城市、非水体地类，
+    // classes 覆盖按地类给出（enabled = false 按平地）。参数不可用（尺寸非正、锥底覆盖 Σ density·π·radius² ≥ 1）的地类按平地
+    // 并写入 warnings（健壮优先）。成像（光学、热红外）用全部锥类；能量平衡按 TiRT terrain_energy 只用第一类锥。
+    std::vector<std::unique_ptr<ConeTerrain>> coneTerrainStore;
+    std::array<const ConeTerrain*, 256> coneTerrains{};
+    std::array<const ConeShape*, 256> coneEnergyShapes{};
+    std::array<std::string, 256> coneSources{};
+    std::vector<int> coneClasses;
+    std::vector<std::pair<int, std::string>> coneFlatClasses;
+    long long conePixels = 0;
+    // 旧配置兼容（2026-12-06，单一参考原则）：surface.terrain.mode = "hill" / "ridge" 已取消，这里换算成一类统计锥：
+    // 锥面坡度相同、锥底覆盖度相同——名义锥底半径 R = kLegacyConeRadius，height = R·tan(坡度)，数密度 = 覆盖度 / (π R²)
+    // （锥群模型在坡度与覆盖度固定时与 R 无关）。坡度、覆盖度是常数时直接用；是栅格时取处理区域内有效像元的平均值
+    // （覆盖度算术平均，坡度按覆盖度加权），逐像元的差别不再保留。覆盖度截到 kLegacyConeMaxCover（锥群要求 < 1），
+    // 坡度截到 kLegacyConeMaxSlope。参数缺失、文件读不了、坡度或覆盖度为 0 时按平地。都写 warning，不中止。
+    std::vector<ConeShape> legacyCones;
+    struct LegacyTerrain {
+        bool used = false, raster = false, slopeClamped = false, coverClamped = false;
+        double slope = kNaN, cover = kNaN, slopeUsed = kNaN, coverUsed = kNaN;
+        long long validPixels = 0, invalidPixels = 0;
+        std::string problem;
+    } legacyTerrain;
+    if (config.terrainRadiation == TerrainRadiation::Cones && !config.legacyTerrainMode.empty()) {
+        const bool ridge = config.legacyTerrainMode == "ridge";
+        const std::string head = "surface.terrain.mode = \"" + config.legacyTerrainMode + "\"（" + (ridge ? "山脊" : "山包") +
+                                 "复合坡）已取消，复合地形只留统计锥群（cones）";
+        try {
+            if (!config.legacySlopeField.present() || !config.legacyDensityField.present())
+                throw std::runtime_error("缺少坡度 slope 或覆盖度 density");
+            legacyTerrain.raster = config.legacySlopeField.fromFile() || config.legacyDensityField.fromFile();
+            if (!legacyTerrain.raster) {
+                legacyTerrain.slope = config.legacySlopeField.value;
+                legacyTerrain.cover = std::clamp(config.legacyDensityField.value, 0.0, 1.0);
+                if (!(legacyTerrain.slope >= 0.0 && legacyTerrain.slope <= 90.0)) throw std::runtime_error("坡度须在 0–90 度之间");
+            } else {
+                const auto slope = fieldRaster(config.legacySlopeField, grid, "旧复合地形的坡度", 0, false);
+                const auto cover = fieldRaster(config.legacyDensityField, grid, "旧复合地形的覆盖度", 0, false);
+                double sumCover = 0.0, sumSlope = 0.0;
+                for (int row = startRow; row < endRow; ++row)
+                    for (int column = startColumn; column < endColumn; ++column) {
+                        const size_t p = static_cast<size_t>(row) * grid.width + column;
+                        if (!std::isfinite(slope[p]) || slope[p] < 0.0f || slope[p] > 90.0f || !std::isfinite(cover[p])) {
+                            ++legacyTerrain.invalidPixels;
+                            continue;
+                        }
+                        const double d = std::clamp(static_cast<double>(cover[p]), 0.0, 1.0);
+                        ++legacyTerrain.validPixels;
+                        sumCover += d;
+                        sumSlope += d * slope[p];
+                    }
+                if (legacyTerrain.validPixels == 0) throw std::runtime_error("处理区域内没有有效的坡度 / 覆盖度像元");
+                legacyTerrain.cover = sumCover / static_cast<double>(legacyTerrain.validPixels);
+                legacyTerrain.slope = sumCover > 0.0 ? sumSlope / sumCover : 0.0;
+            }
+        } catch (const std::exception& error) {
+            legacyTerrain.problem = error.what();
+        }
+        if (!legacyTerrain.problem.empty()) {
+            addRunWarning(head + "；它的参数不可用（" + legacyTerrain.problem + "），本次按平地处理");
+        } else if (!(legacyTerrain.cover > 0.0) || !(legacyTerrain.slope > 0.0)) {
+            legacyTerrain.problem = "坡度或覆盖度为 0";
+            addRunWarning(head + "；给出的坡度（" + format(legacyTerrain.slope, 2) + "°）或覆盖度（" + format(legacyTerrain.cover, 3) +
+                          "）为 0，本次按平地处理");
+        } else {
+            legacyTerrain.slopeUsed = std::min(legacyTerrain.slope, ImageConfig::kLegacyConeMaxSlope);
+            legacyTerrain.coverUsed = std::min(legacyTerrain.cover, ImageConfig::kLegacyConeMaxCover);
+            legacyTerrain.slopeClamped = legacyTerrain.slopeUsed < legacyTerrain.slope;
+            legacyTerrain.coverClamped = legacyTerrain.coverUsed < legacyTerrain.cover;
+            const double radius = ImageConfig::kLegacyConeRadius;
+            legacyCones.push_back(ConeShape{radius * std::tan(legacyTerrain.slopeUsed * kPi / 180.0), radius,
+                                            legacyTerrain.coverUsed / (kPi * radius * radius)});
+            legacyTerrain.used = true;
+            std::string text = head + "；本次按" + (ridge ? "同坡度、同覆盖度的锥群近似（山脊没有严格等价的锥群，走向与端面比例不再使用）"
+                                                         : "等价锥群（锥面坡度相同、锥底覆盖度相同）") + "计算：坡度 " +
+                               format(legacyTerrain.slopeUsed, 2) + "°、覆盖度 " + format(legacyTerrain.coverUsed, 3) + " → 锥高 " +
+                               format(legacyCones.front().height, 2) + " m、锥底半径 " + format(radius, 1) + " m（名义值）、密度 " +
+                               format(legacyCones.front().density, 6) + " m⁻²";
+            if (legacyTerrain.raster)
+                text += "；坡度、覆盖度栅格取处理区域内 " + std::to_string(legacyTerrain.validPixels) +
+                        " 个有效像元的平均值（坡度按覆盖度加权），逐像元的差别不再保留" +
+                        (legacyTerrain.invalidPixels ? "，无效像元 " + std::to_string(legacyTerrain.invalidPixels) + " 个未计入" : "");
+            if (legacyTerrain.slopeClamped)
+                text += "；原坡度 " + format(legacyTerrain.slope, 2) + "° 超过上限，已截到 " + format(ImageConfig::kLegacyConeMaxSlope, 0) + "°";
+            if (legacyTerrain.coverClamped)
+                text += "；原覆盖度 " + format(legacyTerrain.cover, 3) + " 超过锥群允许的上限，已截到 " + format(ImageConfig::kLegacyConeMaxCover, 2);
+            text += "。锥群模型含锥间遮挡与面元间交换，结果与原" + std::string(ridge ? "山脊" : "山包") + "模型不同；请把工程改为 mode = \"cones\"";
+            addRunWarning(text);
+        }
+    }
+    if (config.terrainRadiation == TerrainRadiation::Cones) {
+        for (const auto& problem : config.coneProblems) addRunWarning("统计锥复合地形的参数不可用：" + problem);
+        std::array<const std::vector<ConeShape>*, 256> assigned{};
+        if (config.coneGlobalGiven)
+            for (int code = 0; code < 256; ++code) { assigned[code] = &config.coneShapes; coneSources[code] = "surface.terrain"; }
+        if (legacyTerrain.used)
+            for (int code = 0; code < 256; ++code) {
+                assigned[code] = &legacyCones;
+                coneSources[code] = "surface.terrain（旧 " + config.legacyTerrainMode + " 换算）";
+            }
+        for (const auto& entry : config.coneOverrides)
+            for (const int code : entry.classes) {
+                assigned[code] = entry.enabled ? &entry.shapes : nullptr;
+                coneSources[code] = entry.source;
+            }
+        std::map<const std::vector<ConeShape>*, const ConeTerrain*> built;
+        std::string multiShapeCodes;  // one warning (listing the classes)
+        for (int code = 0; code < 256; ++code) {
+            if (!typeUsed[code]) continue;
+            const auto& entry = classes.classes[code];
+            if (entry.surface == SurfaceKind::Missing || entry.surface == SurfaceKind::Fill) continue;
+            if (!assigned[code]) {
+                // 按地类覆盖的条目 enabled = false 或参数不可用（原因已在 coneProblems 里）：列入 flatClasses。
+                if (!coneSources[code].empty()) coneFlatClasses.push_back({code, coneSources[code] + "：enabled = false 或参数不可用"});
+                continue;
+            }
+            if (entry.surface == SurfaceKind::Water) {
+                coneFlatClasses.push_back({code, "水体"});
+                continue;
+            }
+            if (urbanSpecs[code]) {
+                coneFlatClasses.push_back({code, "城市地类按平地（TiRT 城市模型只有平地）"});
+                continue;
+            }
+            auto found = built.find(assigned[code]);
+            if (found == built.end()) {
+                coneTerrainStore.push_back(std::make_unique<ConeTerrain>(*assigned[code]));
+                found = built.emplace(assigned[code], coneTerrainStore.back().get()).first;
+            }
+            const ConeTerrain* terrain = found->second;
+            if (!terrain->valid()) {
+                coneFlatClasses.push_back({code, terrain->problem()});
+                addRunWarning("地类 " + std::to_string(code) + "（" + entry.name + "）的统计锥参数不可用（" + coneSources[code] + "：" +
+                              terrain->problem() + "），按平地处理");
+                continue;
+            }
+            if (terrain->flat()) {
+                coneFlatClasses.push_back({code, "锥密度全为 0"});
+                continue;
+            }
+            coneTerrains[code] = terrain;
+            coneEnergyShapes[code] = &terrain->shapes().front();
+            coneClasses.push_back(code);
+
+            std::string text;
+            for (const auto& shape : terrain->shapes())
+                text += (text.empty() ? "" : "；") + std::string("锥高 ") + format(shape.height, 1) + " m、锥底半径 " + format(shape.radius, 1) +
+                        " m、密度 " + format(shape.density, 6) + " m⁻²";
+            log("地类 " + std::to_string(code) + "（" + entry.name + "）按统计锥复合地形成像（" + coneSources[code] + "，锥底覆盖 " +
+                format(terrain->occupied(), 3) + "）：" + text);
+            if (eb && terrain->shapes().size() > 1)
+                multiShapeCodes += (multiShapeCodes.empty() ? "" : "、") + std::to_string(code);
+        }
+
+        if (!multiShapeCodes.empty())
+            addRunWarning("地类 " + multiShapeCodes + " 给了多类锥：成像用全部锥类，能量平衡按 TiRT terrain_energy 只用每个地类的第一类锥");
+        if (coneClasses.empty() && (config.legacyTerrainMode.empty() || legacyTerrain.used))
+            addRunWarning("统计锥复合地形没有可用的地类（全部按平地处理）");
+        else {
+            log("地形辐射：统计锥复合地形（TiRT terrain_type 2：Poisson 锥群 + 平地背景；成像按 terrain_forest / optical_terrain_standard，"
+                "能量平衡按 13 个面元群的 terrain_energy），" + std::to_string(coneClasses.size()) + " 个地类");
+            if (config.inversion.enabled() || config.assimilation.enabled())
+                addRunWarning("反演与同化的观测算子（含同化时的能量平衡重解）按平地计算，统计锥复合地形的正向影像与它不一致");
+            if (gpuThermal) gpuThermal.reset();  // not reachable (the Vulkan path is refused for this terrain mode), kept for safety
+        }
+    }
+    // RT 模式的城市 8 组分温度输入（temperature.urban）：8 波段文件或逐个字段；没有时由 4 组分映射。
+    std::array<std::vector<float>, kUrbanComponents> urbanTemperatureInput;
+    if (!urbanClasses.empty()) {
+        if (!config.urbanTemperatureFile.empty()) {
+            auto dataset = openRaster(config.urbanTemperatureFile, "城市组分温度");
+            const int count = dataset->GetRasterCount();
+            for (int k = 0; k < kUrbanComponents && k < count; ++k)
+                urbanTemperatureInput[k] = readBand(*dataset, k + 1, grid, "城市组分温度");
+            if (count < kUrbanComponents) addRunWarning("城市组分温度文件只有 " + std::to_string(count) + " 个波段（应为 8），其余由 4 组分映射");
+        }
+        for (int k = 0; k < kUrbanComponents; ++k)
+            if (urbanTemperatureInput[k].empty() && config.urbanTemperatures[k].present())
+                urbanTemperatureInput[k] = fieldRaster(config.urbanTemperatures[k], grid, "城市组分温度", std::nan(""), false);
     }
     const bool needSpectra = config.opticalEnabled || eb;
     std::map<int, std::vector<float>> leafReflectance, leafTransmittance, leafRhoBins, leafTauBins, flatGroundBins;
@@ -614,49 +925,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     // 过境日在年内的序号（1 起）。
     const int dayOfYear = static_cast<int>(daysFromCivil(overpassTime.year, overpassTime.month, overpassTime.day) -
                                            daysFromCivil(overpassTime.year, 1, 1)) + 1;
-    // 步骤 6a：地形辐射输入（可选）。Hill/Ridge：读坡度/密度（/走向）栅格并校验，无效像元置 0，坡度须在 0–90°；
-    //          Single：常数或栅格的单一坡；Facet：由 DEM 的 3×3 Sobel 算子求逐像元坡度与坡向
+    // 步骤 6a：地形辐射输入（可选）。Single：常数或栅格的单一坡；Facet：由 DEM 的 3×3 Sobel 算子求逐像元坡度与坡向
     //          （坡向 = 下坡方向的方位角，自北起顺时针，度，0 = 朝北、90 = 朝东。栅格按
     //          经纬度坐标的 DEM 先按纬度把像元尺寸换算成米；栅格最外一圈无 8 邻域，坡度保持 0。
-    // Optional receiving-surface orientation for the shortwave forcing: one plane, a per-pixel DEM
-    // slope/aspect field, or a statistical cone + density composite. Elevation correction is independent.
-    std::vector<float> terrainSlope, terrainAspect, coneSlope, coneDensity, ridgeSlope, ridgeAspect, ridgeDensity;
-    if (config.terrainRadiation == TerrainRadiation::Hill) {
-        coneSlope = fieldRaster(config.terrainSlopeField, grid, "山包坡度", 0, false);
-        coneDensity = fieldRaster(config.terrainDensityField, grid, "山包密度", 0, false);
-        long long invalid = 0;
-        for (size_t p = 0; p < grid.size(); ++p) {
-            if (!std::isfinite(coneSlope[p]) || coneSlope[p] < 0.0f || coneSlope[p] > 90.0f || !std::isfinite(coneDensity[p])) {
-                coneSlope[p] = 0.0f;
-                coneDensity[p] = 0.0f;
-                ++invalid;
-                continue;
-            }
-            coneDensity[p] = std::clamp(coneDensity[p], 0.0f, 1.0f);
-        }
-        // FIX(2026-11-21 B-S4): the shortwave forcing integrates max(0, cos i) analytically over the cone azimuths
-        // (pixel_forcing.cpp); only the thermal view composite uses 12 azimuth facets (thermal_view.cpp).
-        log("地形辐射：山包复合坡（短波按锥面方位解析积分 + 密度，热红外按 12 方位面元合成），坡度/密度来自栅格" + (invalid ? "，无效像元 " + std::to_string(invalid) : ""));
-    } else if (config.terrainRadiation == TerrainRadiation::Ridge) {
-        ridgeSlope = fieldRaster(config.terrainSlopeField, grid, "山脊坡度", 0, false);
-        ridgeAspect = fieldRaster(config.terrainAspectField, grid, "山脊走向", 0, false);
-        ridgeDensity = fieldRaster(config.terrainDensityField, grid, "山脊密度", 0, false);
-        long long invalid = 0;
-        for (size_t p = 0; p < grid.size(); ++p) {
-            if (!std::isfinite(ridgeSlope[p]) || ridgeSlope[p] < 0.0f || ridgeSlope[p] > 90.0f ||
-                !std::isfinite(ridgeAspect[p]) || !std::isfinite(ridgeDensity[p])) {
-                ridgeSlope[p] = 0.0f;
-                ridgeAspect[p] = 0.0f;
-                ridgeDensity[p] = 0.0f;
-                ++invalid;
-                continue;
-            }
-            while (ridgeAspect[p] < 0.0f) ridgeAspect[p] += 360.0f;
-            while (ridgeAspect[p] >= 360.0f) ridgeAspect[p] -= 360.0f;
-            ridgeDensity[p] = std::clamp(ridgeDensity[p], 0.0f, 1.0f);
-        }
-        log("地形辐射：山脊复合坡（两坡面 + 走向 + 密度），来自栅格" + (invalid ? "，无效像元 " + std::to_string(invalid) : ""));
-    } else if (config.terrainRadiation != TerrainRadiation::None) {
+    //          统计锥复合地形（Cones，含由旧 hill / ridge 换算来的）没有逐像元坡度场，锥参数按地类（见上面的 coneTerrains）。
+    // Optional receiving-surface orientation for the shortwave forcing: one plane or a per-pixel DEM
+    // slope/aspect field. Elevation correction is independent.
+    std::vector<float> terrainSlope, terrainAspect;
+    if (config.terrainRadiation != TerrainRadiation::None && config.terrainRadiation != TerrainRadiation::Cones) {
         terrainSlope.assign(grid.size(), 0.0f);
         terrainAspect.assign(grid.size(), 0.0f);
         if (config.terrainRadiation == TerrainRadiation::Single) {
@@ -733,17 +1009,28 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     terrainFields.mode = config.terrainRadiation;
     terrainFields.slope = &terrainSlope;
     terrainFields.aspect = &terrainAspect;
-    terrainFields.coneSlope = &coneSlope;
-    terrainFields.coneDensity = &coneDensity;
-    terrainFields.ridgeSlope = &ridgeSlope;
-    terrainFields.ridgeAspect = &ridgeAspect;
-    terrainFields.ridgeDensity = &ridgeDensity;
-    terrainFields.endFraction = config.terrainEndFraction;
 
     PixelEbProducts ebProducts;
     if (eb) {
         const PixelEbSpectra spectra{solarBins, leafRhoBins, leafTauBins, flatGroundBins, soilBins};
-        ebProducts = runPixelEb({ebScene, ebForcing, terrainFields, lai, dem, soilMoisture, spectra, dayOfYear}, components);
+        // 城市能量平衡（T5）：像元的建筑参数（地类值，或运行配置给的逐像元栅格）与缓存的视角因子。
+        const auto urbanBuildingAt = [&](size_t pixel, int code) {
+            UrbanBuilding building = urbanSpecs[code] ? urbanSpecs[code]->building : UrbanBuilding{};
+            const int index = urbanOverride[code];
+            if (index >= 0) {
+                double* values[] = {&building.length, &building.width, &building.height, &building.density, &building.azimuth};
+                for (int k = 0; k < 5; ++k)
+                    if (!urbanRasters[index][k].empty() && std::isfinite(urbanRasters[index][k][pixel])) *values[k] = urbanRasters[index][k][pixel];
+            }
+            return building;
+        };
+        const auto urbanExchangeAt = [&](size_t, int code, const UrbanBuilding& building) {
+            const auto cached = urbanExchanges.find(code);
+            return cached != urbanExchanges.end() ? cached->second : urbanWallExchange(building, 0.0);
+        };
+        ebProducts = runPixelEb({ebScene, ebForcing, terrainFields, lai, dem, soilMoisture, spectra, dayOfYear,
+                                 &canopyStructures, &rowTables, urbanClasses.empty() ? nullptr : &urbanSpecs,
+                                 urbanBuildingAt, urbanExchangeAt, coneClasses.empty() ? nullptr : &coneEnergyShapes}, components);
         if (ebProducts.convergenceStatus == stream_engine::EnergyConvergence::Aborted) {
             writePixelEbAbortedReport(config, ebProducts);
             return stream_engine::kEnergyConvergenceAbortExit;
@@ -751,11 +1038,24 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     } else if (needComponents) {
         components = readPixelRtTemperatures(config, grid);
     }
-    // 组分温度有效性：不在 100–400 K 内的值置为 NaN（输入必须为 K）。
-    if (needComponents)
+    // 组分温度有效性：须为 K。2026-12-05 健壮优先：-90…90 之间的值几乎必然是 ℃（地表不可能是几十 K），
+    // 换算为 K 并计数告警；其余不在 100–400 K 内的值置为 NaN 并计数告警（原先静默置 NaN，产品为空也报“完成”）。
+    if (needComponents) {
+        long long celsius = 0, rejected = 0, finite = 0;
         for (auto& band : components)
-            // DEFERRED[低] 错误处理: RT 模式下若组分温度误给成 °C（如 25），会在这里静默变成 NaN，最后只体现为 thermalFailed 计数，没有任何单位提示；建议：统计被剔除的像元，大多数值落在 −50..60 时报错或警告"组分温度须为 K"
-            for (auto& value : band) if (!(value >= 100 && value <= 400)) value = kNaN;
+            for (auto& value : band) {
+                if (!std::isfinite(value)) continue;
+                ++finite;
+                if (value >= -90.0f && value <= 90.0f) { value += 273.15f; ++celsius; }
+                if (!(value >= 100 && value <= 400)) { value = kNaN; ++rejected; }
+            }
+        if (celsius)
+            addRunWarning("组分温度中 " + std::to_string(celsius) + " / " + std::to_string(finite) +
+                          " 个值在 -90…90 之间，按 ℃ 换算为 K；组分温度应以 K 给出");
+        if (rejected)
+            addRunWarning("组分温度中 " + std::to_string(rejected) + " / " + std::to_string(finite) +
+                          " 个值不在 100–400 K 内，已记为无效（对应像元的热红外产品为空值）");
+    }
 
     // 步骤 7：热红外反射天空项的下行长波 L↓（W m-2）。来源：配置的栅格/常数；EB 取过境时刻的 strd；
     //         RT 的 auto 取 Swinbank 晴空公式。成像、反演、同化共用，且由背景状态一次确定。
@@ -907,6 +1207,10 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     // 步骤 11：逐像元成像（按行并行）。进度区间 [imageStart, 90]。每个像元：检查输入 → 太阳位置 →
     //          光学方向反射率（canopyReflectance）→ 热红外亮温与表面温度（thermalPixel）。
     long long invalidInput = 0, invalidType = 0, waterPixels = 0, nightPixels = 0, opticalPixels = 0, thermalPixels = 0, thermalFailed = 0, solarFailed = 0;
+    long long structuredPixels = 0;  // 按垄行 / 树冠成像的像元数（2026-12-06）
+    long long urbanPixels = 0, urbanInvalid = 0;  // 按城市模型成像的像元、逐像元建筑参数无效的像元（T4）
+    std::vector<std::vector<float>> urbanBands(urbanClasses.empty() ? 0 : kUrbanComponents,
+                                               std::vector<float>(urbanClasses.empty() ? 0 : grid.size(), kNaN));
     std::atomic<int> rowsDone{0}; int progressMark = 0;  // FIX(2026-11-24 E2): main thread only; reports whenever it finishes a row after enough rows are done
     const int rowCount = endRow - startRow;
     const double imageStart = assimilationSpan > 0 ? assimilationStart + assimilationSpan
@@ -928,7 +1232,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         const int columnEnd = columnStart + std::min(columnsPerTile, endColumn - columnStart);
         const std::size_t tileWidth = columnEnd - columnStart;
         std::vector<ThermalVulkanSample> thermalSamples(gpuThermal ? tileWidth * (rowEnd - rowStart) : 0);
-        #pragma omp parallel for schedule(dynamic, 4) reduction(+:invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed, solarFailed)
+        #pragma omp parallel for schedule(dynamic, 4) reduction(+:invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed, solarFailed, structuredPixels, urbanPixels, urbanInvalid, conePixels)
         for (int row = rowStart; row < rowEnd; ++row) {
             if (errorsImaging.failed()) continue;
             try {
@@ -956,9 +1260,91 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 const double relative = std::fmod(viewAzimuth - saa, 360.0);
                 const int code = static_cast<int>(std::lround(type[pixel]));
                 const bool waterOrFill = entry->surface != SurfaceKind::Vegetation;
+                // 垄行 / 树冠（2026-12-06）：有叶的平地植被像元按该地类的冠层结构成像。节点几何每个像元只建一次，
+                // 光学各波段与热红外共用；垄行的半球间隙取查找表。其余像元 structure 为空，走原有的均质冠层路径。
+                const CanopyStructure* structure = !waterOrFill && leafArea > 0.0f &&
+                        canopyStructures[code].structured()
+                    ? &canopyStructures[code] : nullptr;
+                CanopyNodes structureNodes;
+                if (structure && structure->structured()) {
+                    const auto table = rowTables.find(code);
+                    structureNodes = structuredNodes(*structure, leafArea, table != rowTables.end() ? &table->second : nullptr);
+                    ++structuredPixels;
+                }
+                // 城市（2026-12-06，T4）：建筑参数（地类值或逐像元栅格）、街道植被（LAI 与该地类的冠层结构）、视角因子。
+                const UrbanSpec* urban = !waterOrFill ? urbanSpecs[code] : nullptr;
+                UrbanBuilding building;
+                UrbanCanopy urbanCanopy;
+                UrbanExchange pixelExchange;
+                const UrbanExchange* urbanExchange = nullptr;
+                std::array<double, kUrbanComponents> urbanTemperatures{};
+                if (urban) {
+                    building = urban->building;
+                    const int index = urbanOverride[code];
+                    if (index >= 0) {
+                        double* values[] = {&building.length, &building.width, &building.height, &building.density, &building.azimuth};
+                        for (int k = 0; k < 5; ++k)
+                            if (!urbanRasters[index][k].empty() && std::isfinite(urbanRasters[index][k][pixel]))
+                                *values[k] = urbanRasters[index][k][pixel];
+                    }
+                    if (!building.valid()) {
+                        urban = nullptr;  // 无效的逐像元建筑参数：该像元按原模型
+                        ++urbanInvalid;
+                    } else {
+                        urbanCanopy.lai = leafArea;
+                        urbanCanopy.hotspot = entry->canopy.hotspot;
+                        urbanCanopy.structure = structure;
+                        urbanCanopy.nodes = structure ? &structureNodes : nullptr;
+                        const auto cached = urbanExchanges.find(code);
+                        if (cached != urbanExchanges.end()) urbanExchange = &cached->second;
+                        else if (!building.empty()) { pixelExchange = urbanWallExchange(building, 0.0); urbanExchange = &pixelExchange; }
+                        // 8 组分温度：temperature.urban 给出的值优先，其余由 4 组分映射。
+                        const std::array<double, 4> four{components[0][pixel], components[1][pixel], components[2][pixel], components[3][pixel]};
+                        urbanTemperatures = urbanFromFour(four);
+                        for (int k = 0; k < kUrbanComponents; ++k)
+                            if (!urbanTemperatureInput[k].empty() && std::isfinite(urbanTemperatureInput[k][pixel]))
+                                urbanTemperatures[k] = urbanTemperatureInput[k][pixel];
+                        // 能量平衡（T5）：城市能量平衡的 8 组分解优先（反演 / 同化替换了 4 组分时仍以替换后的映射为准）。
+                        if (eb && !assimilationRan && !(lsctInversion && inversionRan) && !ebProducts.urbanComponents.empty() &&
+                            std::isfinite(ebProducts.urbanComponents[0][pixel]))
+                            for (int k = 0; k < kUrbanComponents; ++k) urbanTemperatures[k] = ebProducts.urbanComponents[k][pixel];
+                        for (int k = 0; k < kUrbanComponents; ++k) urbanBands[k][pixel] = static_cast<float>(urbanTemperatures[k]);
+                        ++urbanPixels;
+                    }
+                }
+                // 统计锥复合地形（T3b）：该地类有锥时，光学与热红外按 terrain_cones（冠层结构取地类的垄行 / 树冠，否则均质）。
+                const ConeTerrain* cone = !waterOrFill && !urban ? coneTerrains[code] : nullptr;
+                const CanopyStructure* coneStructure = cone && structure && structure->structured() ? structure : nullptr;
+                const RowHemisphere* coneTable = nullptr;
+                if (coneStructure && coneStructure->kind == CanopyKind::Row)
+                    if (const auto table = rowTables.find(code); table != rowTables.end()) coneTable = &table->second;
+                if (cone) ++conePixels;
 
                 if (config.opticalEnabled) {
                     const float moisture = soilMoisture[pixel];
+                    // 2026-12-06（T3）：地形上的垄行 / 树冠按坡面局地几何（与热红外相同的局地视角）求光学反射率；
+                    // 面元背向传感器时光学记为空值。均质冠层与平地像元保持原路径（逐位不变）。
+                    ThermalScene opticalScene;
+                    bool terrainOptical = false, opticalVisible = true;
+                    if (cone) {
+                        // T3b：统计锥复合地形（全部冠层类型，均质也走这里）。
+                        terrainOptical = true;
+                        opticalScene.sza = sza;
+                        opticalScene.saa = saa;
+                        opticalScene.vza = viewZenith;
+                        opticalScene.vaa = viewAzimuth;
+                        opticalScene.hotspot = entry->canopy.hotspot;
+                        opticalScene.structure = coneStructure;
+                        opticalScene.cones = cone;
+                        opticalScene.rowTable = coneTable;
+                    } else if (structure && !urban && config.terrainRadiation != TerrainRadiation::None &&
+                               config.terrainRadiation != TerrainRadiation::Cones) {
+                        terrainOptical = true;
+                        opticalVisible = thermalSceneAt(terrainFields, pixel, sza, saa, viewZenith, viewAzimuth, opticalScene);
+                        opticalScene.hotspot = entry->canopy.hotspot;
+                        opticalScene.structure = structure;
+                        opticalScene.structureNodes = &structureNodes;
+                    }
                     // 光学：水体/填充类不成像（只计数）；太阳在地平线以下的像元光学记为空值；土壤像元须有有效含水量。
                     if (waterOrFill) ++waterPixels;
                     else if (sza >= 90) ++nightPixels;
@@ -979,7 +1365,20 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                         eb && std::isfinite(ebProducts.forcing[kPixelEbShortwaveBand][pixel])
                                             ? ebProducts.forcing[kPixelEbShortwaveBand][pixel] : 0.0,
                                         sza, config.diffuseFraction, dayOfYear);  // FIX(2026-11-21 C7): E0 of the overpass day
-                                optical[band][pixel] = static_cast<float>(canopyReflectance(
+                                optical[band][pixel] = static_cast<float>(urban
+                                    ? urbanReflectance(building, urbanCanopy,
+                                                       UrbanSpec::at(urban->roofReflectance, band, config.opticalBands.size(), 0.2),
+                                                       UrbanSpec::at(urban->wallReflectance, band, config.opticalBands.size(), 0.25),
+                                                       UrbanSpec::at(urban->streetReflectance, band, config.opticalBands.size(), ground),
+                                                       lr, lt, view, viewAzimuth, sza, saa, diffuse, sza < 90.0, urbanExchange)
+                                    : terrainOptical
+                                    ? (!opticalVisible ? std::numeric_limits<double>::quiet_NaN()
+                                       : cone ? coneSceneReflectance(opticalScene, leafArea, lr, lt, ground, diffuse, sza < 90.0)
+                                              : structuredTerrainReflectance(opticalScene, leafArea, lr, lt, ground, diffuse, sza < 90.0))
+                                    : structure
+                                    ? structuredReflectance(*structure, structureNodes, leafArea, entry->canopy.hotspot, lr, lt,
+                                                            ground, view, viewAzimuth, sza, saa, diffuse, sza < 90.0)
+                                    : canopyReflectance(
                                     leafArea, entry->canopy.hotspot, sza, saa, view, viewAzimuth, lr, lt, ground,
                                     diffuse, sza < 90.0));
                             }
@@ -991,12 +1390,47 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 // 热红外：用与反演、同化共用的观测算子合成各波段亮温与发射率归一化表面温度；填充类不成像；
                 // 地形面元背向传感器或求值失败（如组分温度缺失）计入 thermalFailed。
                 if (config.thermalEnabled && entry->surface != SurfaceKind::Fill) {
+                    if (urban) {
+                        // 城市（T4）：8 组分有效发射率（physics/urban）+ 反射天空，CPU 合成；太阳在地平线以下时光照并入阴影。
+                        const double leafE = std::clamp(1.0 - entry->leaf.reflTir - entry->leaf.transTir, 0.01, 1.0);
+                        const double streetE = urban->streetEmissivity > 0.0 ? urban->streetEmissivity
+                                                                             : std::clamp(static_cast<double>(entry->ground.emissivity), 0.01, 1.0);
+                        auto weights = urbanThermalWeights(building, urbanCanopy, leafE, streetE, urban->wallEmissivity,
+                                                           urban->roofEmissivity, viewZenith, viewAzimuth, std::min(sza, 89.0), saa,
+                                                           urbanExchange);
+                        if (!(sza < 90.0))
+                            for (int k = 0; k < 8; k += 2) { weights[k + 1] += weights[k]; weights[k] = 0.0; }
+                        const double skyT = skyLongwave.empty() ? std::numeric_limits<double>::quiet_NaN()
+                                                                : skyTemperatureFromLongwave(skyLongwave[pixel]);
+                        std::vector<double> bandBrightness, bandSurface;
+                        if (urbanThermalPixel(weights, urbanTemperatures, thermalWavelengths, skyT, bandBrightness, bandSurface)) {
+                            for (size_t band = 0; band < config.thermalBands.size(); ++band) {
+                                brightness[band][pixel] = static_cast<float>(bandBrightness[band]);
+                                surfaceTemperature[band][pixel] = static_cast<float>(bandSurface[band]);
+                            }
+                            ++thermalPixels;
+                        } else {
+                            for (size_t band = 0; band < config.thermalBands.size(); ++band) brightness[band][pixel] = surfaceTemperature[band][pixel] = kNaN;
+                            ++thermalFailed;
+                        }
+                        continue;
+                    }
                     // Shared observation operator (app/thermal_view.cpp): the assimilation evaluates exactly this code on
                     // dual numbers, so a simulated image and the analysis operator can never drift apart. Facet slope
-                    // geometry and hill / ridge sub-pixel composites are handled inside thermalSceneAt / thermalPixel.
+                    // geometry is handled inside thermalSceneAt / thermalPixel; cone terrain through scene.cones.
                     ThermalScene scene;
                     if (!thermalSceneAt(terrainFields, pixel, sza, saa, viewZenith, viewAzimuth, scene)) { ++thermalFailed; continue; }
                     setThermalMaterial(scene, config, *entry, soilEmissivityTables, code);
+                    if (structure) {
+                        scene.structure = structure;
+                        scene.structureNodes = &structureNodes;
+                    }
+                    if (cone) {
+                        scene.structure = coneStructure;
+                        scene.structureNodes = nullptr;
+                        scene.cones = cone;
+                        scene.rowTable = coneTable;
+                    }
                     scene.skyTemperature = skyLongwave.empty() ? std::numeric_limits<double>::quiet_NaN()
                                                                : skyTemperatureFromLongwave(skyLongwave[pixel]);
                     // Physical value: wetter soil emits more, so the radiance synthesis uses the water-content value.
@@ -1136,10 +1570,23 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     CPLJSONObject temperatureInfo;
     temperatureInfo.Add("mode", eb ? "eb" : "rt");
     CPLJSONArray products;
+    // 2026-12-05 健壮优先：每个产品单独写，某个产品写失败（磁盘满、被占用等）只记 warning、不列入 products，
+    // 其余产品与 scene_summary.json 照常写出；原先任一写失败都让整次运行失败且不列任何产品。
+    long long failedProducts = 0;
+    const auto writeProduct = [&](const std::string& name, const std::function<void()>& write) {
+        try {
+            write();
+            return true;
+        } catch (const std::exception& error) {
+            ++failedProducts;
+            addRunWarning("产品 " + name + " 未能写出：" + error.what());
+            return false;
+        }
+    };
 
     const std::vector<std::string> geometryNames{"solar zenith angle (deg)", "solar azimuth angle (deg)"};
-    writeTiff(outputDir / "solar_geometry.tif", grid, solar, geometryNames);
-    products.Add("solar_geometry.tif");
+    if (writeProduct("solar_geometry.tif", [&] { writeTiff(outputDir / "solar_geometry.tif", grid, solar, geometryNames); }))
+        products.Add("solar_geometry.tif");
     CPLJSONArray solarStats;
     for (size_t index = 0; index < solar.size(); ++index) solarStats.Add(bandStatistics(geometryNames[index], solar[index]));
     summary.Add("solarGeometry", solarStats);
@@ -1162,8 +1609,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             names.push_back(config.opticalBands[index].name + " reflectance @ " + format(config.opticalBands[index].center, 0) + " nm");
             stats.Add(bandStatistics(names.back(), optical[index]));
         }
-        writeTiff(outputDir / "optical_reflectance.tif", grid, optical, names);
-        products.Add("optical_reflectance.tif");
+        if (writeProduct("optical_reflectance.tif", [&] { writeTiff(outputDir / "optical_reflectance.tif", grid, optical, names); }))
+            products.Add("optical_reflectance.tif");
         summary.Add("optical", stats);
     }
     if (config.thermalEnabled) {
@@ -1176,24 +1623,169 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             stats.Add(bandStatistics(brightnessNames.back(), brightness[index]));
             stats.Add(bandStatistics(surfaceNames.back(), surfaceTemperature[index]));
         }
-        writeTiff(outputDir / "tir_brightness_temperature.tif", grid, brightness, brightnessNames);
-        writeTiff(outputDir / "tir_surface_temperature.tif", grid, surfaceTemperature, surfaceNames);
-        products.Add("tir_brightness_temperature.tif");
-        products.Add("tir_surface_temperature.tif");
+        if (writeProduct("tir_brightness_temperature.tif", [&] { writeTiff(outputDir / "tir_brightness_temperature.tif", grid, brightness, brightnessNames); }))
+            products.Add("tir_brightness_temperature.tif");
+        if (writeProduct("tir_surface_temperature.tif", [&] { writeTiff(outputDir / "tir_surface_temperature.tif", grid, surfaceTemperature, surfaceNames); }))
+            products.Add("tir_surface_temperature.tif");
         summary.Add("thermal", stats);
     }
     if (eb) {
         const bool hasPosterior = !ebComponents[0].empty();
-        writePixelEbProducts(config, grid, ebForcing, ebProducts, hasPosterior ? ebComponents : components,
-                             hasPosterior ? &components : nullptr, summary, temperatureInfo, products);
+        writeProduct("能量平衡产品（components / eb_fluxes / eb_qa）", [&] {
+            writePixelEbProducts(config, grid, ebForcing, ebProducts, hasPosterior ? ebComponents : components,
+                                 hasPosterior ? &components : nullptr, summary, temperatureInfo, products);
+        });
     }
+    // 2026-12-06（TiRT 移植 T4）：城市 8 组分温度与城市地类的参数。
+    if (!urbanClasses.empty()) {
+        CPLJSONObject urbanInfo;
+        urbanInfo.Add("model", "tirt-urban-standard");
+        urbanInfo.Add("pixels", static_cast<GInt64>(urbanPixels));
+        urbanInfo.Add("invalidBuildingPixels", static_cast<GInt64>(urbanInvalid));
+        urbanInfo.Add("componentOrder", "roof sunlit, roof shaded, wall sunlit, wall shaded, street sunlit, street shaded, leaf sunlit, leaf shaded");
+        urbanInfo.Add("fourComponentMapping",
+                      "components.tif keeps 4 bands: soil sunlit/shaded = street sunlit/shaded; leaf sunlit/shaded = leaves "
+                      "(without leaves: mean of roof and wall). Inputs with only 4 components give roof and wall = leaf "
+                      "(soil when the leaf value is missing), street = soil, leaves = leaf.");
+        urbanInfo.Add("temperatureSource", eb ? "urban energy balance (8 components, TiRT urban_energy)"
+                                              : (!config.urbanTemperatureFile.empty() ? "temperature.urban file" : "4 components, mapped"));
+        if (eb) urbanInfo.Add("energyBalancePixels", static_cast<GInt64>(ebProducts.diagnostics.urbanPixels));
+        CPLJSONArray urbanList;
+        for (const int code : urbanClasses) {
+            const auto& spec = *urbanSpecs[code];
+            CPLJSONObject item;
+            item.Add("code", code);
+            item.Add("source", urbanSources[code]);
+            item.Add("length", spec.building.length);
+            item.Add("width", spec.building.width);
+            item.Add("height", spec.building.height);
+            item.Add("density", spec.building.density);
+            item.Add("azimuth", spec.building.azimuth);
+            item.Add("roofEmissivity", spec.roofEmissivity);
+            item.Add("wallEmissivity", spec.wallEmissivity);
+            item.Add("streetEmissivity", spec.streetEmissivity > 0.0 ? spec.streetEmissivity : static_cast<double>(classes.classes[code].ground.emissivity));
+            item.Add("perPixelBuilding", urbanExchanges.find(code) == urbanExchanges.end());
+            urbanList.Add(item);
+        }
+        urbanInfo.Add("classes", urbanList);
+        std::vector<std::string> urbanNames;
+        for (int k = 0; k < kUrbanComponents; ++k) urbanNames.push_back(urbanComponentName(k));
+        if (urbanPixels > 0 &&
+            writeProduct("urban_components.tif", [&] { writeTiff(outputDir / "urban_components.tif", grid, urbanBands, urbanNames); }))
+            products.Add("urban_components.tif");
+        CPLJSONArray urbanStats;
+        for (int k = 0; k < kUrbanComponents; ++k) urbanStats.Add(bandStatistics(urbanNames[k], urbanBands[k]));
+        urbanInfo.Add("components", urbanStats);
+        if (urbanInvalid > 0) addRunWarning(std::to_string(urbanInvalid) + " 个城市像元的逐像元建筑参数无效，按原模型成像");
+        summary.Add("urban", urbanInfo);
+    }
+    // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形实际用到的地类、锥参数与按平地处理的地类。
+    if (config.terrainRadiation == TerrainRadiation::Cones) {
+        CPLJSONObject coneInfo;
+        coneInfo.Add("model", "tirt-statistical-cones");
+        coneInfo.Add("pixels", static_cast<GInt64>(conePixels));
+        if (eb) coneInfo.Add("energyBalancePixels", static_cast<GInt64>(ebProducts.diagnostics.conePixels));
+        coneInfo.Add("note", "Poisson cone populations over a flat background (TiRT terrain_type 2). Imaging: terrain_forest "
+                             "(effective emissivity weights) and optical_terrain_standard (reflectance per horizontal irradiance), every "
+                             "cone class. Energy balance: terrain_energy (13 facet populations, reciprocal exchange), first cone class; "
+                             "facet LAI and crown density = horizontal value * cos(slope); standard closure. Retrievals and the "
+                             "assimilation treat these pixels as flat.");
+        CPLJSONArray used, flatList, problems;
+        for (const int code : coneClasses) {
+            CPLJSONObject item;
+            item.Add("code", code);
+            item.Add("source", coneSources[code]);
+            item.Add("occupied", coneTerrains[code]->occupied());
+            CPLJSONArray shapes;
+            for (const auto& shape : coneTerrains[code]->shapes()) {
+                CPLJSONObject s;
+                s.Add("height", shape.height);
+                s.Add("radius", shape.radius);
+                s.Add("density", shape.density);
+                shapes.Add(s);
+            }
+            item.Add("shapes", shapes);
+            used.Add(item);
+        }
+        for (const auto& [code, reason] : coneFlatClasses) {
+            CPLJSONObject item;
+            item.Add("code", code);
+            item.Add("reason", reason);
+            flatList.Add(item);
+        }
+        for (const auto& problem : config.coneProblems) problems.Add(problem);
+        coneInfo.Add("classes", used);
+        coneInfo.Add("flatClasses", flatList);
+        coneInfo.Add("problems", problems);
+        // 旧配置的 hill / ridge 换算记录（2026-12-06）：原模式、所用坡度与覆盖度、来源（常数 / 栅格平均）、是否截断。
+        if (!config.legacyTerrainMode.empty()) {
+            CPLJSONObject legacyInfo;
+            legacyInfo.Add("mode", config.legacyTerrainMode);
+            legacyInfo.Add("converted", legacyTerrain.used);
+            legacyInfo.Add("source", legacyTerrain.raster ? "raster-mean" : "constant");
+            if (std::isfinite(legacyTerrain.slope)) legacyInfo.Add("slopeDeg", legacyTerrain.slope);
+            if (std::isfinite(legacyTerrain.cover)) legacyInfo.Add("cover", legacyTerrain.cover);
+            if (legacyTerrain.used) {
+                legacyInfo.Add("slopeUsedDeg", legacyTerrain.slopeUsed);
+                legacyInfo.Add("coverUsed", legacyTerrain.coverUsed);
+                legacyInfo.Add("nominalRadius", ImageConfig::kLegacyConeRadius);
+                legacyInfo.Add("slopeClamped", legacyTerrain.slopeClamped);
+                legacyInfo.Add("coverClamped", legacyTerrain.coverClamped);
+            }
+            if (legacyTerrain.raster) {
+                legacyInfo.Add("validPixels", static_cast<GInt64>(legacyTerrain.validPixels));
+                legacyInfo.Add("invalidPixels", static_cast<GInt64>(legacyTerrain.invalidPixels));
+            }
+            if (!legacyTerrain.problem.empty()) legacyInfo.Add("problem", legacyTerrain.problem);
+            legacyInfo.Add("note", "retired terrain mode; converted to one cone class with the same facet slope and base cover "
+                                   "(height = radius * tan(slope), density = cover / (pi * radius^2)); raster inputs are averaged "
+                                   "over the valid pixels of the region (slope weighted by cover)");
+            coneInfo.Add("legacy", legacyInfo);
+        }
+        summary.Add("terrainCones", coneInfo);
+    }
+    if (failedProducts) summary.Add("failedProducts", static_cast<GInt64>(failedProducts));
     summary.Add("temperature", temperatureInfo);
-    // FIX(2026-11-21 C9): the canopy structure actually simulated, and any crown / row inputs that were not used.
+    // 2026-12-06（TiRT 移植 T1）：实际用于成像的冠层结构，以及给出了但没有用上的结构参数。
+    // The canopy structure actually imaged, and any crown / row inputs that were not used.
     {
         CPLJSONObject structure;
-        structure.Add("model", "homogeneous");
-        structure.Add("note", "crown / row structure (physics/effective_lai.cpp) is not connected in this version; every canopy is a homogeneous turbid medium");
-        CPLJSONArray ignoredClasses, ignoredKeys;
+        structure.Add("model", structuredClasses.empty() ? "homogeneous" : "structured");
+        structure.Add("closure", "tirt-standard");
+        structure.Add("structuredPixels", static_cast<GInt64>(structuredPixels));
+        structure.Add("note", structuredClasses.empty()
+            ? "every canopy is a homogeneous turbid medium"
+            : "rows / crowns (TiRT standard closure, physics/structured_canopy) are used by the optical and thermal imaging and the "
+              "energy balance (row3 / crown2 shortwave and longwave exchange); on terrain (single slope, DEM facets, cone "
+              "facets) in the slope-local frame; the retrievals and the assimilation treat every canopy as homogeneous");
+        if (eb) structure.Add("energyBalancePixels", static_cast<GInt64>(ebProducts.diagnostics.structuredPixels));
+        CPLJSONArray usedClasses, fallbackClasses, ignoredClasses, ignoredKeys, problems;
+        for (const int code : structuredClasses) {
+            const auto& shape = canopyStructures[code];
+            CPLJSONObject item;
+            item.Add("code", code);
+            item.Add("source", structureSources[code]);
+            if (shape.kind == CanopyKind::Row) {
+                item.Add("type", "row");
+                item.Add("width", shape.rowWidth);
+                item.Add("blank", shape.rowBlank);
+                item.Add("height", shape.rowHeight);
+                item.Add("azimuth", shape.rowAzimuth);
+            } else {
+                item.Add("type", "crown");
+                item.Add("density", shape.crownDensity);
+                item.Add("radius", shape.crownHorizontal);
+                item.Add("halfHeight", shape.crownVertical);
+                item.Add("baseHeight", shape.crownBase);
+            }
+            usedClasses.Add(item);
+        }
+        for (const auto& [code, reason] : homogeneousFallbackClasses) {
+            CPLJSONObject item;
+            item.Add("code", code);
+            item.Add("reason", reason);
+            fallbackClasses.Add(item);
+        }
         for (const auto& [code, keys] : ignoredStructureClasses) {
             CPLJSONObject item;
             item.Add("code", code);
@@ -1201,8 +1793,12 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             ignoredClasses.Add(item);
         }
         for (const auto& key : config.ignoredStructureKeys) ignoredKeys.Add(key);
+        for (const auto& problem : config.structureProblems) problems.Add(problem);
+        structure.Add("classes", usedClasses);
+        structure.Add("homogeneousFallback", fallbackClasses);
         structure.Add("ignoredClassParameters", ignoredClasses);
         structure.Add("ignoredConfigKeys", ignoredKeys);
+        structure.Add("configProblems", problems);
         summary.Add("canopyStructure", structure);
     }
     summary.Add("products", products);
@@ -1210,6 +1806,13 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     // degraded=true 表示至少有一项降级或可疑；不影响退出码，产品照常写出。
     // Suspicious-but-survived events of this run; products are written regardless.
     {
+        // 已启用的产品整幅没有有效像元：产品是空的，必须在 warnings 里说明（2026-12-05；原先 degraded=false）。
+        if (config.opticalEnabled && opticalPixels == 0)
+            addRunWarning("光学产品没有任何有效像元（输入无效 " + std::to_string(invalidInput) + "、未知地类 " + std::to_string(invalidType) +
+                          "、夜间 " + std::to_string(nightPixels) + "）；请核对 LAI、地类、观测角与过境时刻");
+        if (config.thermalEnabled && thermalPixels == 0)
+            addRunWarning("热红外产品没有任何有效像元（输入无效 " + std::to_string(invalidInput) + "、未知地类 " + std::to_string(invalidType) +
+                          "）；请核对组分温度（须为 K）、LAI 与观测角");
         const auto warningList = runWarnings();
         CPLJSONArray warningArray;
         for (const auto& text : warningList) warningArray.Add(text);

@@ -14,6 +14,7 @@
 // Created by admin on 2024/1/24.
 //
 
+#include "../shared/histream/buffercheck.h"
 #include "buffer.h"
 #include "../shared/histream/outputsize.h"
 #include <stdexcept>
@@ -47,7 +48,7 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
     {
         VkCommandBuffer cmdBufSpectral = cmdGen.createCommandBuffer();
         VkBufferUsageFlags     usage_ = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        meshio->m_pBufferSpectral = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufSpectral, meshio->spectrals, usage_));
+        meshio->m_pBufferSpectral = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufSpectral, meshio->spectrals, usage_), "raytracing/buffer.cpp:50"));
         cmdGen.submitAndWait(cmdBufSpectral);
     }
 
@@ -55,14 +56,14 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
     if (meshio->thermals.empty()) meshio->thermals.push_back(Thermal{300.0f, 300.0f});
     {
         VkCommandBuffer cmdBufThermal = cmdGen.createCommandBuffer();
-        meshio->m_pBufferThermal = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufThermal, meshio->thermals, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        meshio->m_pBufferThermal = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufThermal, meshio->thermals, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "raytracing/buffer.cpp:58"));
         cmdGen.submitAndWait(cmdBufThermal);
     }
 
     if (raytracingio->waves.size() > 0)
     {
         VkCommandBuffer cmdBufWave = cmdGen.createCommandBuffer();
-        raytracingio->m_pBufferWave = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufWave, raytracingio->waves, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        raytracingio->m_pBufferWave = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufWave, raytracingio->waves, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "raytracing/buffer.cpp:65"));
         cmdGen.submitAndWait(cmdBufWave);
     }
 
@@ -82,13 +83,13 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
         meshbuffer.nbIndices = static_cast<uint32_t>(meshio->objMeshes[kmodel].nIndices);
 
         meshbuffer.vertexBuffer =
-                m_pAlloc->createBuffer(cmdBufModel, meshio->objMeshes[kmodel].vertices,
+                checkedBuffer(m_pAlloc->createBuffer(cmdBufModel, meshio->objMeshes[kmodel].vertices,
                                        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
-                                       | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
+                                       | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR), "raytracing/buffer.cpp:85");
         meshbuffer.indexBuffer =
-                m_pAlloc->createBuffer(cmdBufModel, meshio->objMeshes[kmodel].indices,
+                checkedBuffer(m_pAlloc->createBuffer(cmdBufModel, meshio->objMeshes[kmodel].indices,
                                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
-                                       | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
+                                       | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR), "raytracing/buffer.cpp:89");
         cmdBufGet.submitAndWait(cmdBufModel);
         //m_pAlloc->finalizeAndReleaseStaging();
         meshio->m_bufferMeshes.emplace_back(meshbuffer);
@@ -103,14 +104,14 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
         meshio->meshLinks[kmodel].vertexAddress = nvvk::getBufferDeviceAddress(m_device, meshio->m_bufferMeshes[kmodel].vertexBuffer.buffer);
         meshio->meshLinks[kmodel].indexAddress = nvvk::getBufferDeviceAddress(m_device, meshio->m_bufferMeshes[kmodel].indexBuffer.buffer);
     }
-    meshio->m_pBufferMeshLink = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufModelLink, meshio->meshLinks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+    meshio->m_pBufferMeshLink = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufModelLink, meshio->meshLinks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "raytracing/buffer.cpp:106"));
     cmdGen.submitAndWait(cmdBufModelLink);
 
     // 步骤 5：上传实例链接缓冲（instanceLinks，binding instanceLink）；没有实例时不创建。
     // instanceLink : add address first and then creat
     VkCommandBuffer cmdBufLink = cmdGen.createCommandBuffer();
     if (instanceio->instanceLinks.size() > 0)
-        instanceio->m_pBufferInstanceLink = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufLink, instanceio->instanceLinks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        instanceio->m_pBufferInstanceLink = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLink, instanceio->instanceLinks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "raytracing/buffer.cpp:113"));
     cmdGen.submitAndWait(cmdBufLink);
 
     // 步骤 6：物理纹理因子：无纹理时放入 1 个占位值（偏移为 kNoTextureOffset、因子 1.0），保证绑定有效；
@@ -128,8 +129,8 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
                 " bytes; reduce textured instances/triangles or disable the physical texture");
     }
     VkCommandBuffer cmdBufTexture = cmdGen.createCommandBuffer();
-    raytracingio->m_pBufferTextureOffset = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufTexture, raytracingio->instanceTextureOffsets, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
-    raytracingio->m_pBufferTextureFactor = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufTexture, raytracingio->textureFactors, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+    raytracingio->m_pBufferTextureOffset = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufTexture, raytracingio->instanceTextureOffsets, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "raytracing/buffer.cpp:131"));
+    raytracingio->m_pBufferTextureFactor = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufTexture, raytracingio->textureFactors, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "raytracing/buffer.cpp:132"));
     cmdGen.submitAndWait(cmdBufTexture);
 
     ///--------------------------------------------------------------------
@@ -145,8 +146,8 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
     // 步骤 8：传感器与光源参数（uniform buffer）。同时具备 DEVICE_LOCAL 与 HOST_COHERENT，
     // 便于之后由主机直接更新（待核对）。
     VkCommandBuffer cmdBufSensor = cmdGen.createCommandBuffer();
-    raytracingio->m_pBufferSensor = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufSensor, sizeof(SensorMatrix), &raytracingio->sensor,
-                                                                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    raytracingio->m_pBufferSensor = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufSensor, sizeof(SensorMatrix), &raytracingio->sensor,
+                                                                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "raytracing/buffer.cpp:148"));
     cmdGen.submitAndWait(cmdBufSensor);
 
 //    VkCommandBuffer cmdBufWaveInds = cmdGen.createCommandBuffer();
@@ -154,8 +155,8 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
 //    cmdGen.submitAndWait(cmdBufWaveInds);
 
     VkCommandBuffer cmdBufLight = cmdGen.createCommandBuffer();
-    raytracingio->m_pBufferLight = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufLight, sizeof(LightSet), &raytracingio->light,
-                                                                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    raytracingio->m_pBufferLight = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLight, sizeof(LightSet), &raytracingio->light,
+                                                                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "raytracing/buffer.cpp:157"));
     cmdGen.submitAndWait(cmdBufLight);
 
     ///--------------------------------------------------------------------
@@ -170,7 +171,7 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
     const size_t adaptiveExtra = raytracingio->rtAdaptive
         ? 16 + 2 * static_cast<size_t>(raytracingio->imageSize.x) * raytracingio->imageSize.y : 0;
     std::vector<float> outputImage(outputSize + 1 + adaptiveExtra, 0.0);
-    virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufStorage, outputImage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufStorage, outputImage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "raytracing/buffer.cpp:173"));
     cmdGen.submitAndWait(cmdBufStorage);
 
 

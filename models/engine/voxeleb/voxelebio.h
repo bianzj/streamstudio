@@ -156,6 +156,12 @@ VoxelebIO(){
     bool energyStateCommitted{false};
     // 本节点未收敛比例是否超过 maxUnconvergedFraction（健壮优先：只标注，不中止）。
     bool energyExceededMaximum{false};
+    // 本节点状态可疑（短波散射统计出现无效值、主机端校验发现未回退的非有限体元等）：
+    // 2026-12-05 起只标注（该节点收敛状态记为 warning、退出码 2），不再中止整轮运行。每个节点开始时清零。
+    bool nodeStateSuspect{false};
+    // LBM 松弛时间：按配置算出的值与着色器限幅后实际使用的值（两者不同即限幅生效，见 buffer.cpp，2026-12-05）。
+    float fluidRelaxationRequested{0.0f};
+    float fluidRelaxationUsed{0.0f};
     // Monin-Obukhov stability iteration (control.stabilityCorrection) and
     // its per-node diagnostics: scene 1/L [m-1], ground-column mean u*
     // [m/s] and z-d [m], scene sensible heat per ground area [W/m2],

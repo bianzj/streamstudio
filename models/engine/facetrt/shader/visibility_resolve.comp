@@ -120,7 +120,7 @@ uint centralWeight(FragmentRecord record) { return (record.cameraSide & REPLICA_
 // 入口：一个线程处理一个像素（一条沿视线的射线）。
 void main()
 {
-    const uint pixel = gl_GlobalInvocationID.x;
+    const uint pixel = (gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x);
     const uint pixelTotal = pc.raster.x * pc.raster.y;
     if (pixel >= pixelTotal) {
         return;

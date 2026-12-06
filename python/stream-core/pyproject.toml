@@ -1,0 +1,20 @@
+# stream-core：StreamStudio Python 公共底层：质量位、产品、Planck、栅格读写、可选依赖、任务调度（python -m streamcore.run）
+# 由 StreamStudio 维护（2026-12-06）。来自 LS4T 的模块由 tools/sync-ls4t.py 同步，清单见 python/sync-manifests/。
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "streamcore"
+version = "0.1.0"
+description = "StreamStudio Python 公共底层：质量位、产品、Planck、栅格读写、可选依赖、任务调度（python -m streamcore.run）"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+raster = ["GDAL>=3.6"]
+hdf = ["h5py>=3", "netCDF4>=1.6"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["streamcore*"]

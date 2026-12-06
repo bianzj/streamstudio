@@ -14,6 +14,9 @@ add_library(stream_pixel STATIC
         "${ENGINE_SOURCE_DIR}/pixeleb/energy.cpp"
         "${ENGINE_SOURCE_DIR}/pixeleb/heat_conduction.cpp"
         "${ENGINE_SOURCE_DIR}/pixeleb/shortwave.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/structured_shortwave.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/urban_energy.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/cone_energy.cpp"
         "${ENGINE_SOURCE_DIR}/cli/stream_main.cpp"
         "${ENGINE_SOURCE_DIR}/shared/imaging/assimilation.cpp"
         "${ENGINE_SOURCE_DIR}/shared/imaging/config.cpp"
@@ -29,8 +32,13 @@ add_library(stream_pixel STATIC
         "${ENGINE_SOURCE_DIR}/pixeleb/forcing/station_source.cpp"
         "${ENGINE_SOURCE_DIR}/shared/io/utc.cpp"
         "${ENGINE_SOURCE_DIR}/shared/imaging/physics/canopy.cpp"
-        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/effective_lai.cpp"        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/optics.cpp"
-        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/radiosity.cpp"        "${ENGINE_SOURCE_DIR}/shared/imaging/classes.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/optics.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/radiosity.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/structured_canopy.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/urban.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/terrain_cones.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/urban_scene.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/classes.cpp"
         "${ENGINE_SOURCE_DIR}/shared/io/raster.cpp")
 
 # Vulkan accelerator for the pixel imaging stage. It is band-driven: bands in 3-20 um are synthesised on the GPU,
@@ -78,13 +86,14 @@ else ()
 endif ()
 
 # Gradient regression test of the assimilation EB Jacobian (FIX 2026-11-24 M3): Ad dR/dLAI against finite differences.
-# Not part of the default build; tools/test-stream-jacobian.py builds and runs it.
+# Not part of the default build; build it explicitly and run: stream_jacobian_check <stream-defined dir>.
 add_executable(stream_jacobian_check EXCLUDE_FROM_ALL
         "${ENGINE_SOURCE_DIR}/tests/stream/jacobian_check.cpp"
         "${ENGINE_SOURCE_DIR}/shared/imaging/physics/canopy.cpp"
         "${ENGINE_SOURCE_DIR}/pixeleb/energy.cpp"
         "${ENGINE_SOURCE_DIR}/pixeleb/heat_conduction.cpp"
         "${ENGINE_SOURCE_DIR}/shared/imaging/physics/radiosity.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/structured_canopy.cpp"
         "${ENGINE_SOURCE_DIR}/pixeleb/shortwave.cpp")
 target_include_directories(stream_jacobian_check PRIVATE "${ENGINE_SOURCE_DIR}")
 target_compile_features(stream_jacobian_check PRIVATE cxx_std_20)
@@ -93,6 +102,35 @@ set_target_properties(stream_jacobian_check PROPERTIES
 if (MSVC)
     target_compile_options(stream_jacobian_check PRIVATE /utf-8 /bigobj /wd4244 /wd4267 /wd4305 /wd4996)
     target_compile_definitions(stream_jacobian_check PRIVATE NOMINMAX _USE_MATH_DEFINES)
+endif ()
+
+# TiRT parity (2026-12-06): every TiRT batch ported to the engine (T1 plane rows / crowns, T2 their energy-balance
+# radiation budget, T3 rows / crowns on a slope, T3b statistical cone terrain, T4 urban optics and thermal, T5 urban
+# energy balance) against reference values generated from the TiRT Python code (tools/tirt-parity/generate_t*.py ->
+# tests/stream/data/tirt_parity_t*.txt; file headers record the TiRT commit and the SHA-256 of every TiRT file read).
+# Not part of the default build. Run: stream_tirt_parity_check <tirt_parity_t*.txt>... [tolerance]; exit code = number of
+# failed checks (unknown / malformed reference rows and reference files with no checked row count as failures).
+# tools/tirt-parity/build-check.ps1 builds and runs the same physics sources without CMake.
+add_executable(stream_tirt_parity_check EXCLUDE_FROM_ALL
+        "${ENGINE_SOURCE_DIR}/tests/stream/tirt_parity_check.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/structured_canopy.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/canopy.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/radiosity.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/shortwave.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/structured_shortwave.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/urban.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/urban_energy.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/cone_energy.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/imaging/physics/terrain_cones.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/energy.cpp"
+        "${ENGINE_SOURCE_DIR}/pixeleb/heat_conduction.cpp")
+target_include_directories(stream_tirt_parity_check PRIVATE "${ENGINE_SOURCE_DIR}")
+target_compile_features(stream_tirt_parity_check PRIVATE cxx_std_20)
+set_target_properties(stream_tirt_parity_check PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests/$<CONFIG>/")
+if (MSVC)
+    target_compile_options(stream_tirt_parity_check PRIVATE /utf-8 /openmp /wd4244 /wd4267 /wd4305 /wd4996)
+    target_compile_definitions(stream_tirt_parity_check PRIVATE NOMINMAX _USE_MATH_DEFINES)
 endif ()
 
 # FIX(2026-11-21 B-S5): GDAL / netCDF are found through their CMake package configs on every platform (vcpkg on

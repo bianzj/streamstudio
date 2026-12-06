@@ -34,7 +34,8 @@ FluidVector limited(FluidVector vector, float limit)
     const float squared = dot(vector, vector);
     const double speed = std::isfinite(squared) ? std::sqrt(squared) : std::hypot(
         static_cast<double>(vector[0]), static_cast<double>(vector[1]), static_cast<double>(vector[2]));
-    if (!std::isfinite(speed)) throw std::runtime_error("D3Q19 produced non-finite velocity or acceleration");
+    // 2026-12-05 与 GPU（fluid_lbm.comp 对非有限值重置并继续）对齐：非有限的速度/加速度当作 0，不再抛异常中止整次运行。
+    if (!std::isfinite(speed)) return FluidVector{};
     return speed > limit ? scaled(vector, static_cast<float>(limit / speed)) : vector;
 }
 
@@ -289,8 +290,12 @@ void CpuFluidLattice::step(const FluidParametersCpu& p, const std::vector<FluidS
                 scalar.vaporHpa = std::clamp(scalar.vaporHpa, 0.0f, saturated);
             }
             scalar.smoke = std::clamp(scalar.smoke, 0.0f, 1.0f);
-            if (!std::isfinite(scalar.temperatureK) || !std::isfinite(scalar.smoke) || !std::isfinite(scalar.vaporHpa))
-                throw std::runtime_error("D3Q19 produced non-finite scalar fields");
+            // 与 GPU 对齐（2026-12-05）：标量场出现非有限值时退回上一步的值（再不行取背景），不抛异常。
+            if (!std::isfinite(scalar.temperatureK) || !std::isfinite(scalar.smoke) || !std::isfinite(scalar.vaporHpa)) {
+                const bool previousFinite = std::isfinite(previous.scalar.temperatureK) && std::isfinite(previous.scalar.smoke)
+                    && std::isfinite(previous.scalar.vaporHpa);
+                scalar = previousFinite ? previous.scalar : FluidScalars{background.temperatureK, 0.0f, background.vaporHpa};
+            }
 
             FluidVector acceleration{0, p.buoyancy * (scalar.temperatureK - background.temperatureK), 0};
             if (meta.kind == FluidCellKind::Vegetation) {
@@ -321,8 +326,9 @@ void CpuFluidLattice::step(const FluidParametersCpu& p, const std::vector<FluidS
                 const float forcing = weight(direction) * (1.0f - 0.5f * omega) *
                     (3.0f * (cForce - dot(latticeVelocity, force)) + 9.0f * dot(c, latticeVelocity) * cForce);
                 next.populations[direction] = inlet ? target : pulled[direction] - omega * (pulled[direction] - target) + forcing;
+                // 与 GPU 的“密度异常即重置为平衡态”对齐（2026-12-05）：非有限的分布函数取平衡态，不抛异常。
                 if (!std::isfinite(next.populations[direction]))
-                    throw std::runtime_error("D3Q19 produced a non-finite population");
+                    next.populations[direction] = std::isfinite(target) ? target : weight(direction);
             }
         }
     });

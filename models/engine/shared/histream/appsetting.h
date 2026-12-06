@@ -84,5 +84,7 @@ private:
 	ComputeBackend  computeBackend{ ComputeBackend::Gpu };
 	std::string*    m_deviceReport{ nullptr };
 	GLFWwindow*     m_window{ nullptr };
+	// GLFW 窗口是否建立（2026-12-05：建不起来时无窗口运行，不再失败）。
+	bool            m_hasWindow{ false };
 	VkSurfaceKHR    m_surface{};
 };

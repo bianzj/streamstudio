@@ -56,7 +56,21 @@ const numeric = (value, fallback) => {
 }
 const text = (value, fallback = '') => (value === null || value === undefined || value === '' ? fallback : String(value))
 const cleanNumber = (value, fallback) => Number(numeric(value, fallback).toFixed(6))
+// 经纬度保留 9 位小数（约 0.1 mm）；原先与其他量一样截到 6 位（约 0.1 m），每次保存都会改动用户输入（2026-12-05）。
+const cleanCoordinate = (value, fallback) => Number(numeric(value, fallback).toFixed(9))
 const trimPath = (value) => String(value ?? '').trim().replace(/^"|"$/g, '')
+
+// 保存时保留不认识的字段（2026-12-05）：脚本或新版本写进工程的自定义顶层键、配置节（如 voxelization）、
+// folders 的额外目录，原先在“旧工程 ↔ 统一工程”转换里被静默丢掉。
+// TOP_LEVEL_KNOWN：两种格式各自由转换函数显式生成的顶层键；其余顶层键原样往返。
+// SCENE_ENGINE_KNOWN：engines.scene 段由 sceneEngineSection 显式生成的键；其余键是旧工程 configuration 里
+//   不认识的配置节，写回 configuration。CONFIGURATION_KNOWN：configuration 里由共享层或引擎段显式承载的节。
+const TOP_LEVEL_KNOWN = new Set(['format', 'schemaVersion', 'name', 'description', 'mode', 'createdAt', 'updatedAt',
+  'folders', 'shared', 'engines', 'configuration', 'inputFile', 'kind'])
+const SCENE_ENGINE_KNOWN = new Set(['enabled', 'mode', 'scene', 'sensor', 'control', 'meteo', 'fluid', 'objects',
+  'spectra', 'canopies', 'thermals', 'materials'])
+const CONFIGURATION_KNOWN = new Set([...SCENE_ENGINE_KNOWN, 'outDir', 'light', 'atmosphere'])
+const extraKeys = (value, known) => Object.fromEntries(Object.entries(object(value)).filter(([key]) => !known.has(key)).map(([key, item]) => [key, clone(item)]))
 
 // 判断对象是否为统一工程（format === UNIFIED_FORMAT）。
 export const isUnifiedProject = (value) =>
@@ -175,6 +189,7 @@ export function normalizeUnified(value = {}) {
   const sourceStream = object(engines.stream)
 
   return {
+    ...extraKeys(source, TOP_LEVEL_KNOWN),
     format: UNIFIED_FORMAT,
     schemaVersion: UNIFIED_SCHEMA_VERSION,
     name: text(source.name, defaults.name),
@@ -186,8 +201,8 @@ export function normalizeUnified(value = {}) {
     //   atmosphere 大气、observation 观测角 vza/vaa（°）、output 输出根目录、compute 计算设备、bands 共享波段。
     shared: {
       location: {
-        latitude: cleanNumber(location.latitude, configuration.meteo.latitude),
-        longitude: cleanNumber(location.longitude, configuration.meteo.longitude),
+        latitude: cleanCoordinate(location.latitude, configuration.meteo.latitude),
+        longitude: cleanCoordinate(location.longitude, configuration.meteo.longitude),
         timezone: cleanNumber(location.timezone, configuration.meteo.timezone),
         dem: { file: trimPath(dem.file), band: Math.max(0, Math.trunc(numeric(dem.band, 0))) },
         demInfo: location.demInfo ?? null
@@ -290,6 +305,8 @@ function sceneEngineSection(project) {
   delete meteo.year
   delete meteo.timezone
   return {
+    // 旧工程 configuration 里不认识的配置节（如 voxelization）放进引擎段，unifiedToSceneProject 再写回。
+    ...extraKeys(configuration, CONFIGURATION_KNOWN),
     enabled: true,
     mode: project.mode,
     scene, sensor, control,
@@ -324,8 +341,8 @@ function sharedFromScene(project, previous, suppliedScene) {
     // 保留上一份工程里由 STREAM 侧写入、三维场景 没有对应字段的内容（过境时刻等）。
     ...previousShared,
     location: {
-      latitude: cleanNumber(meteo.latitude, 40),
-      longitude: cleanNumber(meteo.longitude, 116),
+      latitude: cleanCoordinate(meteo.latitude, 40),
+      longitude: cleanCoordinate(meteo.longitude, 116),
       timezone: cleanNumber(meteo.timezone, 8),
       dem: { file: demFile, band },
       demInfo
@@ -368,6 +385,9 @@ export function sceneProjectToUnified(legacy, previous = {}) {
   const project = normalizeProject(legacy || {})
   const previousSource = object(previous)
   return normalizeUnified({
+    // 旧工程里不认识的顶层键（脚本写入的自定义键等）原样带入统一工程（三维侧打开时它们已由
+    // unifiedToSceneProject 带回旧工程，所以以旧工程为准，用户删掉的键不会被上一份工程复活）。
+    ...extraKeys(project, TOP_LEVEL_KNOWN),
     format: UNIFIED_FORMAT,
     schemaVersion: UNIFIED_SCHEMA_VERSION,
     name: project.name,
@@ -395,21 +415,17 @@ export function unifiedToSceneProject(unified) {
   const shared = project.shared
   const engine = project.engines.scene
   return normalizeProject({
+    ...extraKeys(project, TOP_LEVEL_KNOWN),
     format: PROJECT_FORMAT,
     schemaVersion: PROJECT_SCHEMA_VERSION,
     name: project.name,
     mode: engine.mode,
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
-    folders: {
-      models: project.folders.models,
-      positions: project.folders.positions,
-      spectral: project.folders.spectral,
-      meteorology: project.folders.meteorology,
-      terrain: project.folders.terrain,
-      output: project.folders.output
-    },
+    // folders：除 STREAM 专用的 images 外全部带回（含用户/脚本加的额外目录键）。
+    folders: (({ images: _images, ...rest }) => rest)(project.folders),
     configuration: {
+      ...extraKeys(engine, SCENE_ENGINE_KNOWN),
       outDir: shared.output.root,
       scene: {
         ...engine.scene,

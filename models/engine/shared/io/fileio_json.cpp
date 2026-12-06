@@ -257,7 +257,8 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
     SettingXml settings{};
     settings.maxDepth = std::max(1, ProjectJson::integer(control, "depth", 4));
     settings.theGPU = std::max(0, ProjectJson::integer(control, "gpu", 0));
-    settings.computeBackend = ProjectJson::string(control, "computeBackend", "gpu");
+    // 缺省 auto（2026-12-05 起，原为 gpu）：优先 GPU，没有合格 GPU 时回退 Mesa lavapipe 并在输出中标注。
+    settings.computeBackend = ProjectJson::string(control, "computeBackend", "auto");
     if (mode == Mode::eVoxelEB && control.contains("maxUnconvergedFraction")) {
         const auto& limit = control.at("maxUnconvergedFraction");
         if (!limit.is_number() || !stream_engine::validMaxUnconvergedFraction(limit.get<double>()))

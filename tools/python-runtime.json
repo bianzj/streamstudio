@@ -1,0 +1,21 @@
+{
+  "comment": "随包 Python 运行时的内容（tools/build-python-runtime.mjs 建环境、tools/stage-package-assets.mjs 整理到 .packaging/python 都读本文件）。不加 pandas、matplotlib（设计稿第 7 节第 4 条）；JAX 不进默认安装包（第 5 条）。",
+  "python": "3.12",
+  "channel": "conda-forge",
+  "condaPackages": ["python=3.12", "numpy", "scipy", "gdal", "h5py", "netcdf4", "scikit-learn", "libblas=*=*openblas"],
+  "condaRoots": ["numpy", "scipy", "gdal", "h5py", "netcdf4", "scikit-learn"],
+  "condaExclude": ["python", "pip", "setuptools", "wheel", "pytest", "tk"],
+  "sitePackages": [
+    "numpy", "numpy.libs", "scipy", "scipy.libs", "sklearn", "joblib", "threadpoolctl.py", "osgeo", "h5py", "netCDF4", "cftime",
+    "certifi", "packaging", "_distutils_hack", "typing_extensions.py"
+  ],
+  "sitePackagesDistInfo": ["numpy", "scipy", "scikit_learn", "joblib", "threadpoolctl", "gdal", "GDAL", "h5py", "netCDF4", "cftime", "certifi", "packaging", "typing_extensions"],
+  "excludeStdlib": ["test", "idlelib", "tkinter", "turtledemo", "ensurepip", "lib2to3", "pydoc_data", "venv", "__pycache__", "site-packages", "unittest/test", "distutils/tests"],
+  "shareDirectories": ["gdal", "proj"],
+  "dynamicDlls": {
+    "comment": "运行时用 LoadLibrary 加载、导入表里看不到的 DLL（conda-forge 的 libcblas/liblapack 是转发到 openblas.dll 的桩）；按通配符从 Library\\bin 带上",
+    "patterns": ["openblas.dll", "libopenblas*.dll", "libblas.dll", "libcblas.dll", "liblapack.dll", "liblapacke.dll", "vcomp140.dll", "libiomp5md.dll", "mkl_*.dll", "tbb*.dll"]
+  },
+  "smokeImports": ["numpy", "scipy.optimize", "scipy.linalg", "sklearn.linear_model", "osgeo.gdal", "osgeo.osr", "h5py", "netCDF4"],
+  "streamPackages": ["stream-core/streamcore", "stream-inv/streaminv", "stream-normal/streamnormal", "stream-fusion/streamfusion", "stream-apps/streamapps", "stream-sensors/streamsensors"]
+}

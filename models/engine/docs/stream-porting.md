@@ -4,20 +4,27 @@
 
 ## 模块对照
 
-| 本目录 | 参考来源 | 处理 |
-| --- | --- | --- |
-| `physics/optics.*` | `base/leafopt.py` fluspect、`base/soilopt.py` BSM、`scifuns.cpp` calctav | 数值逐项保留；BSM 湿土于 2026-11-20 改为 SCOPE soilwat（k = 0..6 水膜 Poisson 混合、双程 tw），与 `soilopt._soilwat` 相差 < 2×10⁻⁶ |
-| `physics/radiosity.*` | `base/node_radiosity.py` 的 `hom3` 调度、`base/canopy_closure.py` | 均匀冠层两层的 5 状态节点系统：交换因子、全阶短波/长波、有效发射率、方向多次散射 |
-| `physics/canopy.*` | `base/canopy_closure.py` fractions/reflectance、`base/hotspot.py`、`base/row_closure.py`、`base/vnir.py` | 均匀冠层标准闭合：双尺度热点、两层光照叶近似、球面叶片一次散射系数 |
-| `physics/shortwave.*` | `base/tirteb_radiation.py` `_plane_prepare_shortwave`、`base/radiation.py` 直散分配 | 默认 50 nm 分组（约 41 个波段）节点辐射度吸收，`spectralBinNm` 可设 1 做 1 nm 全谱；0.8/0.2 直散分配、晴空 DNI 限幅、PAR |
-| `physics/energy.*` | `base/pipeline.py`、`base/aerodynamic.py`、`base/eb.py`、`base/biochemical.py`、`base/evapo.py` | TIRTEB 组件能量平衡、气动/气孔阻抗、温度修正、1/L 松弛求解 |
-| `physics/heat_conduction.*` | `base/heat_conduction.py` | `surface` 7 h 温度历史卷积（与 TIRTEB `HISTORY_SECONDS` 相同）、`depth` 2 m 土柱（16 节点，向后欧拉） |
-| `physics/brightness.h` | `base/brightness.py` / TiRT c1、c2 | Planck 辐亮度与反演亮温 |
-| `forcing/*` | 无（TiRT 读 CSV 气象） | 气象强迫元数据驱动：ERA5 / ERA5-Land（原路径）、GLDAS 风格 3 h 网格、气象站 CSV，统一标准化为 ERA5 命名的 SI 标准量（`docs/forcing-metadata.md`） |
-| `scene/classes.*`、`classes/classes.json` | `base/io.py` `read_defined`、`defined.txt` | IGBP 参数表，带单位说明 |
-| `app/image.cpp` | 成像链路 | 逐像元 EB 时序与方向成像 |
+路径相对 `models/engine/`（2026-12-06 按现行目录更正：原表的 `physics/energy.*`、`physics/shortwave.*`、`physics/heat_conduction.*`、`scene/classes.*`、`classes/classes.json`、`app/image.cpp` 都是搬迁前的旧路径）。逐项对照 TiRT 的批次见 `tests/stream/data/tirt_parity_t*.txt`（下表“对照”列），替换流程见文末“研究 → 业务替换流程”。
 
-## 能量平衡（`physics/energy.*`）
+| 本目录 | 参考来源 | 处理 | 对照 |
+| --- | --- | --- | --- |
+| `shared/imaging/physics/optics.*` | `base/leafopt.py` fluspect、`base/soilopt.py` BSM、`scifuns.cpp` calctav | 数值逐项保留；BSM 湿土于 2026-11-20 改为 SCOPE soilwat（k = 0..6 水膜 Poisson 混合、双程 tw），与 `soilopt._soilwat` 相差 < 2×10⁻⁶ | — |
+| `shared/imaging/physics/radiosity.*` | `base/node_radiosity.py` 的 `hom3` 调度、`base/canopy_closure.py` | 均匀冠层两层的 5 状态节点系统：交换因子、全阶短波/长波、有效发射率、方向多次散射 | T1 |
+| `shared/imaging/physics/canopy.*` | `base/canopy_closure.py` fractions/reflectance、`base/hotspot.py`、`base/row_closure.py`、`base/vnir.py` | 均匀冠层标准闭合：双尺度热点、两层光照叶近似、球面叶片一次散射系数（标量模板，可自动微分，平地均质像元与反演 / 同化用） | T1 |
+| `shared/imaging/physics/structured_canopy.*` | `base/gap.py`、`base/row_closure.py`、`base/crown_parametric.py`、`base/hotspot.py`、`base/canopy_closure.py`、`base/node_radiosity.py` | 垄行（row3）、离散树冠（crown2）的四组分比例、有效发射率、方向反射率（2026-12-06，T1；坡面局地坐标 T3），只有 double 版本 | T1、T3 |
+| `pixeleb/shortwave.*` | `base/tirteb_radiation.py` `_plane_prepare_shortwave`、`base/radiation.py` 直散分配 | 默认 50 nm 分组（约 41 个波段）节点辐射度吸收，`spectralBinNm` 可设 1 做 1 nm 全谱；0.8/0.2 直散分配、晴空 DNI 限幅、PAR | T2（经 structured_shortwave） |
+| `pixeleb/structured_shortwave.*` | `base/tirteb_radiation.py` 的 row3 / crown2 节点表 | 垄行、树冠能量平衡的场景权重、短波与长波收支（2026-12-06，T2） | T2 |
+| `pixeleb/energy.*` | `base/pipeline.py`、`base/aerodynamic.py`、`base/eb.py`、`base/biochemical.py`、`base/evapo.py`、`base/energy_solver.py` | TIRTEB 组件能量平衡、气动/气孔阻抗、温度修正、1/L 松弛求解、联合求解后备（有界 LM） | 无（四组分能量平衡核心没有 TiRT 参考值） |
+| `pixeleb/heat_conduction.*` | `base/heat_conduction.py` | `surface` 7 h 温度历史卷积（与 TIRTEB `HISTORY_SECONDS` 相同）、`depth` 2 m 土柱（16 节点，向后欧拉） | 城市围护结构部分 T5 |
+| `shared/imaging/physics/brightness.h` | `base/brightness.py` / TiRT c1、c2 | Planck 辐亮度与反演亮温 | — |
+| `pixeleb/forcing/*` | 无（TiRT 读 CSV 气象） | 气象强迫元数据驱动：ERA5 / ERA5-Land（原路径）、GLDAS 风格 3 h 网格、气象站 CSV，统一标准化为 ERA5 命名的 SI 标准量（`docs/forcing-metadata.md`） | — |
+| `shared/imaging/physics/terrain_cones.*`、`pixeleb/cone_energy.*` | `base/terrain_exchange.py`、`base/terrain_forest.py`、`base/optical_terrain_standard.py`、`base/terrain_energy.py` | 统计锥复合地形（2026-12-06，T3b）：成像与能量平衡逐句移植，standard 闭合，只有 double 版本 | T3b |
+| `shared/imaging/physics/urban.*`、`shared/imaging/urban_scene.*`、`shared/imaging/urban_spec.h` | `base/optical_urban.py`、`base/urban_veg.py`、`base/urban_radiosity.py`、`base/optical_urban_layer.py` | 城市 8 组分（屋顶、墙面、街道、街道植被）的有效发射率与方向反射率（2026-12-06，T4） | T4 |
+| `pixeleb/urban_energy.*` | `base/urban_energy.py`、`base/aerodynamic.py` 城市分支、`base/heat_conduction.py` `implicit_profile`、`base/evapo.py` `urban_evapotranspiration`、`base/eb.py` `rebalance_urban` | 城市能量平衡：辐射收支、城市阻抗、围护结构热传导（2026-12-06，T5） | T5 |
+| `shared/imaging/classes.*`、`resources/stream/classes.json` | `base/io.py` `read_defined`、`defined.txt` | IGBP 参数表，带单位说明；地类条目的冠层结构键（`structure`、`rows`、`crown`、旧三元组）解析成 `CanopyStructure` | — |
+| `shared/imaging/image.cpp`、`shared/imaging/thermal_view.*`、`pixeleb/pixeleb.*`、`pixelrt/pixelrtio.*` | 成像链路 | 逐像元 EB 时序与方向成像 | — |
+
+## 能量平衡（`pixeleb/energy.*`）
 
 与 TIRTEB 现行默认值一致：
 
@@ -33,21 +40,21 @@
 - **初值与起转**（2026-11-21 FIX B9/B10 更正）：能量平衡从过境前第 `temperature.spinupHours` 个整点时次（**缺省 7，2026-11-24 由 24 h 改为 7 个时次**；起点相对过境往前数，不是固定的 00 UTC 或 24 h；向前取整到整点：最后一个早于“过境前 5 min”的整点往前数 N 个）开始逐时推进。改 7 的理由：2 m 气温已对结果约束很强，不需要起转太久；7 与 TIRTEB 表面热历史保留的 7 h 对应；相对过境计数，与经度无关。ERA5 数据包不覆盖该起点时退回数据包连续覆盖的最早时次并给出警告，`scene_summary.json` 的 `temperature.notes` 写“起转不足”，`spinupNodesRequested`/`spinupNodesUsed`/`spinupHoursUsed`/`marchStart` 记录实际起转。**初值（2026-11-24 改为全部用空气温度）**：土壤（光照/阴影）、叶片、土壤热历史（半无限方法 `history`）与 `depth` 土柱各层（同温）的初温都取起转起点时刻的 2 m 气温 `t2m`；起点 `t2m` 无效时退回起点后第一个有效 `t2m`，再退回首个模拟日（起点起至多 24 h）平均气温并在日志警告。理由：土壤温度并不确切已知（用户决定：EB 所有初值都用空气温度，不用 ERA5 `skt`/`stl1`/`stl2` 初始化土壤）；起转只有 7 个左右的节点，起点气温比“当天平均气温”更接近起点的实际状态。**旧做法**：土壤取起转起点的 `skt`（无效时退回首日平均气温），`depth` 土柱按 `stl1`/`stl2` 初始化，叶片取起点起至多 24 h 平均气温。`inverseObukhov`、`sceneSensible` 等其他初值不变。此前文档写“土壤与叶片取首日平均气温”与代码（`image.cpp` initialState）不符；此前起点固定为过境当天 00 UTC，东亚上午过境只积分约 2.5 h；2026-11-21 改为过境前 24 h，2026-11-24 改为过境前 7 个整点时次。
 - **水体（17）**：不求能量平衡，四组分取过境时刻插值的 ERA5 `skt`（`skt` 现为可选变量；数据包没有 `skt` 时水体改取过境时刻 2 m 气温并警告，`scene_summary.json` 的 `temperature.notes` 记“水体降级”）。
 
-## 方向成像（`app/image.cpp`）
+## 方向成像（`shared/imaging/image.cpp`、`shared/imaging/thermal_view.cpp`）
 
 - **光学**：`canopyReflectance` = 一次散射（球面叶片系数、热点四组分）+ 节点辐射度多次散射（直射与天空）。不再使用 StreamEarth 的二流核。
 - **热红外**：`fractions × 发射率 + homThermalScatter` 得到四组分有效发射率，按 Planck 在波段中心波长合成发射辐亮度，加反射天空项 (1 − Σw)·B(T_sky)（T_sky 由下行长波换算，见 README“热红外观测算子”）后反演亮温；方向温度 = 发射辐亮度/有效发射率反演，不含反射天空。太阳在局地地平线以下时，光照组分的权重并入阴影组分。半高宽只记录，不参与积分（与 TiRT 观测一致）。
-- **波段发射率**：叶片 `1−reflTir−transTir`；土壤/不透水面/冰雪/水体用 `classes.json` 的 `ground.emissivity`；EB 宽带叶片发射率另取 `leafEmissivity=0.985`，土壤干端发射率与成像共用地类值（配置 `energy.soilEmissivity` 时两者同时替换）。土壤发射率随像元含水量在干端值与该值的饱和端之间插值（`physics/soil_emissivity.h`，与 BSM 共用 `SMC ≥ 0.05`、`SMCp = 0.25` 的几何，缺省增益 +0.03、上限 0.995，`energy.soilEmissivityWet` 可覆盖饱和值）；不透水面与冰雪不随含水量变化。
+- **波段发射率**：叶片 `1−reflTir−transTir`；土壤/不透水面/冰雪/水体用 `classes.json` 的 `ground.emissivity`；EB 宽带叶片发射率另取 `leafEmissivity=0.985`，土壤干端发射率与成像共用地类值（配置 `energy.soilEmissivity` 时两者同时替换）。土壤发射率随像元含水量在干端值与该值的饱和端之间插值（`shared/imaging/physics/soil_emissivity.h`，与 BSM 共用 `SMC ≥ 0.05`、`SMCp = 0.25` 的几何，缺省增益 +0.03、上限 0.995，`energy.soilEmissivityWet` 可覆盖饱和值）；不透水面与冰雪不随含水量变化。
 
 ## 与 TIRTEB 的有意差异
 
 1. **短波光谱分组**：EB 默认按 50 nm 分组（约 41 个波段），与 TIRTEB 当前默认一致；`energy.spectralBinNm` 可设为 1 做 1 nm 全谱（叶片/土壤反射率取组内均值，太阳谱按组积分）。成像按波段中心单色计算。
-2. **土壤热历史窗**：STREAM 与 TIRTEB 均只保留最近 7 h（`physics/heat_conduction.cpp` 的 `kHistorySeconds`）；更早的清晨温度不再进入表面热通量卷积。
-3. **城市**：保留不透水地面 + 绿地冠层的四组分简化，不移植 TIRTEB 的屋顶/墙面/街道多组分与城市辐射度。城市结果不能与 TIRTEB 城市分支逐像元比较。
-4. **几何**：冠层只支持均匀冠层与裸地；垄行、离散树冠（`physics/effective_lai.cpp` 已编译但未调用，地类表中给出 `treeStand`/`canopyHeight`/`crownShape`/`rows` 等参数时运行日志警告并在 `scene_summary.json` 的 `canopyStructure` 中记录“按均质冠层处理”）与 DEM 光线追踪未移植。地形（2026-11-21 FIX B-S4 更正，此前写“单坡、复合地形未移植”与代码不符）：已实现单一坡（single）、DEM 面元（facet）、山包复合坡（hill）与山脊复合坡（ridge）——短波按坡面入射与天空视角（hill 为锥面方位解析积分，`forcing/pixel_forcing.cpp`），热红外在坡面局地坐标中计算（天顶角与相对方位角，2026-11-21 FIX S-2），hill/ridge 按 12 方位面元或两翼加端面合成（`app/thermal_view.cpp`）；LST/LSCT 反演与同化使用同一地形观测算子（2026-11-21 FIX S-1）。不计他山遮挡与周围地面反射。
+2. **土壤热历史窗**：STREAM 与 TIRTEB 均只保留最近 7 h（`pixeleb/heat_conduction.cpp` 的 `kHistorySeconds`）；更早的清晨温度不再进入表面热通量卷积。
+3. **城市**：2026-12-06 前为不透水地面 + 绿地冠层的四组分简化；T4 / T5 起城市地类可按 TiRT 的屋顶 / 墙面 / 街道 8 组分成像与求解能量平衡（见下条与 `docs/stream.md`“城市”），不给城市参数时仍是原来的简化。
+4. **几何**：2026-12-06 起平地像元的光学与热红外成像支持垄行、离散树冠（TiRT standard 闭合，`physics/structured_canopy.*`，与 TiRT 逐项对照，见 `docs/stream.md`“冠层结构”）；同日（T2）平地垄行、树冠的能量平衡辐射收支也按 row3 / crown2 节点表（`tirteb_radiation`，`pixeleb/structured_shortwave.*`）；同日（T3）单一坡、DEM 面元上的垄行、树冠按 TiRT 单一坡的局地坐标做法（`slope1` 旋转观测、太阳与垄行走向；光学按水平面辐照投影），三个过程都接入；反演与同化仍按均质冠层，DEM 光线追踪未移植；TiRT 的统计锥复合地形（`terrain_forest`、`terrain_veg`、`terrain_exchange`、`optical_terrain*`，锥高、锥半径、锥密度描述的 Poisson 锥群与面元间交换）同日（T3b）作为地形模式 `surface.terrain.mode = "cones"` 移植（`physics/terrain_cones.*`：`terrain_exchange` 一次交换几何、`terrain_forest` 有效发射率、`optical_terrain_standard` 反射率；`pixeleb/cone_energy.*`：`terrain_energy` 13 个面元群与互易交换；均质 / 垄行 / 树冠三种冠层、三个过程，与 TiRT 逐项对照 221 例，见 `docs/stream.md`“统计锥复合地形”），能量平衡与 TiRT 一样只用第一类锥，闭合只有 standard。同日（T4）城市（建筑、街道、墙面、屋顶，街道植被）的光学与热红外按 TiRT standard 闭合移植（`physics/urban.*`、`urban_scene.*`，见 `docs/stream.md`“城市”），8 组分温度写 `urban_components.tif`，`components.tif` 保持 4 组分；同日（T5）城市能量平衡（`pixeleb/urban_energy.*`：8 组分、围护结构热传导、城市阻抗）接入 EB 模式；同日（T6）能量平衡联合求解后备移植（与 TiRT 相同，只对主求解未闭合的像元时次启用；没有开关）。同日晚些时候按“业务产品每项能力只放一个参考实现”的原则精简：T6 一并移植的升级闭合级别（`physics/canopy_upgrade.cpp`、`surface.canopyClosure`）、联合求解后备的 `energy.jointSolver` true / false 开关、引擎自己的山包 / 山脊复合坡已去掉——闭合只有 standard（legacy 也不移植），复合地形只有 `cones`；旧配置里的这些键忽略或换算并写 warning（见 `docs/stream.md`）。这些情形降级为均质冠层并在 `scene_summary.json` 里标注。原来已编译但无调用者的旧结构冠层实现 `physics/effective_lai.*`（及只供它用的 `Canopy::treeStand/canopyHeight/crownShape` 字段、`CropRows`）、StreamEarth 观测核心的参考副本 `physics/stream_core.hpp`、无使用者的非线性锥群长波钩子 `ConeLongwave` 于 2026-12-06 删去（审计 A6；结果逐位不变）。地形（2026-11-21 FIX B-S4 更正，此前写“单坡、复合地形未移植”与代码不符）：已实现单一坡（single）、DEM 面元（facet）与统计锥复合地形（cones，2026-12-06）——单一坡 / 面元的短波按坡面入射与天空视角（`forcing/pixel_forcing.cpp`），热红外在坡面局地坐标中计算（天顶角与相对方位角，2026-11-21 FIX S-2，`shared/imaging/thermal_view.cpp`）；LST/LSCT 反演与同化对单一坡 / 面元使用同一地形观测算子（2026-11-21 FIX S-1），对统计锥复合地形按平地并警告。单一坡 / 面元不计他山遮挡与周围地面反射。原有的山包（hill）、山脊（ridge）复合坡于 2026-12-06 去掉，旧配置换算成同坡度、同覆盖度的锥群（`docs/stream.md`“旧配置 hill / ridge 的换算”）；它们原来在同化、反演里可用的子面元算子随之没有了。
 5. **冠层上方阻抗 rar**：稳定度修正项 phstar 放在 1/(κu*) 括号内（2026-11-20 修正；TIRTEB `aerodynamic.py` 与 SCOPE resistances.m 把它直接减在 s m⁻¹ 量纲的阻抗上）。中性层结无差别；北京 Landsat 300 m 示例白天不稳定像元组分温度平均降低约 0.02–0.27 K，个别像元达 5–6 K。
-6. **联合后备求解**：标量温度/稳定度不收敛时本版只标记 `converged=false` 并保留结果，尚未移植 TIRTEB 的信赖域 T/H/1/L 联合后备。
-7. **土壤阻抗默认值**：`input_tirteb.csv` 的 `soil_rss=200` 常数模式；STREAM 同为常数 200，可在配置中改为 `sellers` 含水量关系。土壤水分仍驱动 BSM 光谱；用户输入的土壤水大于 1 时按百分数除以 100，BSM 内限制在 0.05–0.55。
+6. **联合后备求解**：标量温度/稳定度不收敛时保留结果并标记 `converged=false`；2026-12-06（T6）起对未闭合的像元时次用有界 LM 联合求解 T / H / 1/L（没有开关；原 `energy.jointSolver` 的 true / false 同日精简时去掉，旧配置的该键忽略并警告）（TiRT `energy_solver.solve_coupled` 用 scipy 信赖域反射法，迭代路径不同）。
+7. **土壤阻抗默认值**：`input_tirteb.csv` 的 `soil_rss=200` 常数模式；STREAM 自 2.2.0（2026-12-03）起缺省为 `sellers` 含水量关系（`energy.soilResistance.method`，`shared/imaging/config.cpp`、`docs/stream.md`），写 `{"method": "constant"}`（或只给 `value` 不给 `method` 的旧写法）时才是常数，常数值缺省 200 s m⁻¹。（2026-12-06 更正：此前写“STREAM 同为常数 200，可在配置中改为 sellers”，与 2.2.0 起的缺省相反。）土壤水分仍驱动 BSM 光谱；用户输入的土壤水大于 1 时按百分数除以 100，BSM 内限制在 0.05–0.55。
 8. **叶片发射率**：EB 宽带取 0.985；成像按 `1−reflTir−transTir`（现表为 0.975）。TIRTEB 同样区分宽带与观测波段发射率。
 
 ## 气象强迫（`forcing/*`；ERA5 为用例）
@@ -59,11 +66,11 @@
 - 空间双线性、时间线性；短波按 `通量/cos(太阳天顶角)` 插值再乘当前 `cos`；水汽压由露点按 Tetens 换算。
 - 高程订正（有 `z` 且给 DEM）：温度 6.5 K km⁻¹、气压压高公式，水汽压不变且不超过饱和值。
 
-## 地类参数（`classes/classes.json`）
+## 地类参数（`resources/stream/classes.json`）
 
 数值来自 TiRT/TIRTEB 的 `read_defined` 默认值与 StreamEarth 地类表，以下为有意调整：
 
-- 土壤：`emissivity=0.955`（干端值，实际发射率按像元含水量升到饱和端）、`conductivity=1.55`、热惯量 1418.4（`volumetricCapacity` 由 `I²/λ` 换算为 1.298e6）、`surfaceResistance=200` 常数模式。
+- 土壤：`emissivity=0.955`（干端值，实际发射率按像元含水量升到饱和端）、`conductivity=1.55`、热惯量 1418.4（`volumetricCapacity` 由 `I²/λ` 换算为 1.298e6）、`surfaceResistance=200`、`resistance: "constant"`。注意（2026-12-06 更正）：能量平衡对土壤地类一律用运行配置的 `energy.soilResistance`（缺省 sellers，常数缺省 200）、`energy.soilConductivity`、`energy.soilVolumetricCapacity`（及 `soilThermal`）覆盖地类表的这几项（`pixeleb/pixeleb.cpp` buildSurface），表里土壤的 `resistance` / `surfaceResistance` / `conductivity` / `thermalInertia` 对土壤 EB 不起作用；此前写“`surfaceResistance=200` 常数模式”容易误解为实际生效。
 - 城市（13）：不透水地面（反射率 0.15、发射率 0.95、表面阻抗 3662.86 s m⁻¹、热惯量 2000、导热率 1.5）+ 输入 LAI 的城市绿地（C3，Vcmax 60）。
 - 冰雪（15）：地面反射率 0.75、发射率 0.985、表面阻抗 100 s m⁻¹、导热率 0.5、热惯量 600；不进行光合作用。
 
@@ -74,4 +81,20 @@
 
 ## 未移植
 
-植被生长（CTSM）、水碳收支、EnKF 同化、降水、垄行与树冠结构参数（`effective_lai.cpp` 未接入，见上文“几何”）、六组分城市、`legacy` 能量平衡方案、TIRTEB 的联合信赖域后备。（2026-11-21 FIX B-S4：删去此处“参数化山体与单一坡面”，二者已实现。）
+植被生长（CTSM）、水碳收支、EnKF 同化、降水、`legacy` 能量平衡方案与闭合级别（不移植）。TiRT 统计锥复合地形已于 2026-12-06 移植为 `cones` 地形模式（T3b，见上文“几何”）。TIRTEB 的联合信赖域后备已于 2026-12-06 以有界 LM 移植（只对未闭合的像元时次启用，没有开关）。TiRT 的 upgrade 闭合级别不放在引擎里（2026-12-06 精简，多级别对比在 TiRT 里做）。（2026-11-21 FIX B-S4：删去此处“参数化山体与单一坡面”，二者已实现。）
+
+## 研究 → 业务替换流程（TIRT → 引擎）
+
+适用：TIRT（`C:\work\tirt`，研究库，本流程只读不改）里有了比引擎现行实现更好的正向或逆向模型，或要把 TIRT 的一项新能力带进 StreamStudio。原则：运行时**默认用推荐的参考实现**，保证业务能跑；研究库有了更好的，就把它变成引擎的默认（推荐层，排第一）；其余方法按“备选 / 隐藏”分层（见第 3 步）。算法修改先进研究库，再按下面的步骤进入引擎。命令都在仓库根目录 `C:\work\streamstudio` 运行；Python 用 `C:\work\miniconda\python.exe -X utf8 -B`（conda 未激活时先把 `C:\work\miniconda\Library\bin` 加进 PATH）。
+
+1. **记录 TIRT 版本**：TIRT 里定稿并提交，记下提交号：`git -C C:\work\tirt rev-parse HEAD`、`git -C C:\work\tirt status --porcelain`（应无与本次模型相关的未提交改动）。TIRT 目录可用环境变量 `STREAM_TIRT_ROOT` 指定。
+2. **生成参考值**：已有批次用 `tools/tirt-parity/generate_t1.py`、`generate_t2.py`、`generate_t3.py`、`generate_t3b.py`、`generate_t4.py`、`generate_t5.py` 重新生成（`python tools/tirt-parity/generate_tN.py [--tirt <TIRT 目录>]`，输出 `models/engine/tests/stream/data/tirt_parity_tN.txt`）；新模型新开一个批次（照现有脚本写 `generate_tN.py`，并在 `tests/stream/tirt_parity_check.cpp` 加对应的行标签与列数）。文件头由 `tools/tirt-parity/tirt_provenance.py` 自动写：`# tirt-commit`、`# tirt-worktree`（是否有未提交改动）和本次实际读到的全部 TIRT 文件（导入闭包，含函数体里的延迟导入，以及运行时打开的文件）的 `# sha256`。TIRT 不在时脚本以退出码 2 给出提示。只想确认参考值是否仍对应当前 TIRT：`node tools/tirt-parity/check-hashes.mjs`（不一致即失败）。
+3. **改引擎：先定层级，更好的实现设为默认并排第一**。TIRT 对 StreamStudio 的支持可以是全面的，但进入 StreamStudio 的每个方法先定属于哪一层：① **推荐**——缺省值，在候选里排第一（报错信息、`docs/stream.md` 表格、`server/stream/config.mjs` 的候选列表、界面下拉都按“推荐在前”列出），保证业务能跑；② **备选**——界面上可以选；③ **隐藏**——不在界面上体现，只在代码 / 配置里可用。哪些进界面由我们决定。研究库有了更好的，就把它设为推荐（默认、排第一）；原来的推荐实现视情况删除，或降为备选 / 隐藏（配置键取值不变、只改缺省值），并在 `docs/stream.md` 对应选项旁标注层级、在本文件登记两者的关系。TIRT 里为对比准备的多个版本（a–d 之类）不需要都进来，对比在 TIRT / LS4T 里做。源码里写 TIRT 溯源注释（模块 + 函数，如 `structured_canopy.cpp` 文件头），并注明参考值批次。
+4. **对照 0 失败**：`powershell -ExecutionPolicy Bypass -File tools/tirt-parity/build-check.ps1`（不经 CMake 编译 `tirt_parity_check` 并对全部 `tirt_parity_t*.txt` 运行，容差 1e-9，退出码 = 失败项数；未知行、列数不符的行、一个参考文件里 0 行被检查都算失败），或 CMake 目标 `stream_tirt_parity_check`（`cmake --build <build> --config Release --target stream_tirt_parity_check`，运行 `stream_tirt_parity_check models/engine/tests/stream/data/tirt_parity_t*.txt`）。涉及同化雅可比时另跑 `stream_jacobian_check <引擎目录>/stream-defined`（输出须含 `0 failed gradient checks`）。
+5. **回归**：单独构建到临时目录（不动 `models/bin_x64`）：`cmake -S models/engine -B <build> -DOUTPUT_PATH=<bin> ...` 后 `--build <build> --config Release --target stream-engine`（做法见 `docs/development-and-release.md` 与 TiRT 移植记录）。然后（测试只用 `tests/` 下的编号工程；原 `tools/run-all-tests.mjs`、`tools/regression` 已于 2026-12-06 删除）：
+   - 北京算例 `tests/007-beijing-multisensor`：新引擎与已部署引擎（`models/bin_x64/Release`）在 RT 与 EB、平地 / 单坡 / DEM 面元 / 城市 / 结构化冠层 / 锥群各跑一次，逐位比较全部产品（未改到的场景必须逐位相同；改到的场景记录差异的均值、p95、最大值，按地类分开）；
+   - 三维引擎相关改动另用 `tests/` 下的三维编号工程，新旧引擎各跑一次并逐位比较产品。
+6. **登记有意差异**：引擎与 TIRT 不一致而有意保留的地方（数值常数、求解器、业务侧的物理处理等）写进本文件“与 TIRTEB 的有意差异”，注明业务侧有意差异的理由与影响范围；替换后不再成立的条目删掉或改写。
+7. **旧配置键**：被取代的配置键、取值按“忽略或映射，并写 warning”处理，不报错、不中止：引擎在 `shared/imaging/config.cpp` 写 `retiredOptionWarnings`（进入 `scene_summary.json` 的 `warnings` 与日志），服务端在 `server/stream/config.mjs` 的 `sanitizeScene` 第 5 步登记 warning 并不再转发（例：`composite` → `facet`、`energy.scheme = "tirt-analytic"`、`energy.maxStabilityIterations`、`energy.jointSolver`）；同时更新 `docs/stream.md` 的说明。
+8. **构建、构建清单、部署**：`npm run build:engine`（`tools/build-engine.ps1`：构建到 `models/bin_x64/Release` 并调用 `node tools/write-build-manifest.mjs` 写 `build-manifest.json`，记录源码哈希与 git 提交 / 是否有未提交改动）；部署后再用 `tests/` 下的编号工程跑一遍（同第 5 步）。
+9. **发布说明**：在 `docs/release-next-draft.md` 写：替换了什么（对应 TIRT 提交号、参考值批次）、默认是否改变、旧工程重算会变化的场景与幅度（第 5 步的回归数字）、旧配置键的处理（第 7 步）。

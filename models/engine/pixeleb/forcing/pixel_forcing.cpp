@@ -3,7 +3,7 @@
 // 功能：把强迫源（ForcingSource）的网格/站点数据插值为单个像元的瞬时气象强迫，并给出地形下的接收面短波
 // 主要模块：
 //   1. approximateCosZenith / approximateSunAzimuth：NOAA 近似太阳天顶角余弦与方位角
-//   2. PixelForcing 构造：按像元经纬度取插值权重，记录高程差、坡度坡向与地形（锥/脊）参数
+//   2. PixelForcing 构造：按像元经纬度取插值权重，记录高程差、坡度坡向
 //   3. instant / temperature / state：整点值之间的线性时间插值，气温按高程差做递减率订正
 //   4. longwave / shortwave：小时通量放在小时中心后插值；短波按晴空指数 F/cos(z) 插值以保持日变化
 //   5. surfaceShortwave：水平短波拆分直射/漫射，再按坡面（平面/锥/脊）入射余弦与天空视角因子
@@ -85,17 +85,13 @@ double approximateSunAzimuth(double latitudeDeg, double longitudeDeg, double uni
     return std::atan2(sinAzimuth, cosAzimuth);
 }
 // 作用：为一个像元建立强迫视图。构造时即取好插值权重；elevationShift = 像元高程 − 数据源海拔（m）。
-// slope/aspect（度）描述接收面（0 为水平）；cone*（统计锥）与 ridge*（山脊）为复合地形参数，
-// 密度为 0–1 的覆盖比例；diffuseFraction 为水平短波的缺省漫射份额。
+// slope/aspect（度）描述接收面（0 为水平；单一坡或 DEM 面元）；diffuseFraction 为水平短波的缺省漫射份额。
+// 复合地形（统计锥群 cones）不在这里倾斜，由 pixeleb/cone_energy 按 13 个面元群分配水平短波
+// （2026-12-06 精简：原来的山包 / 山脊复合坡分支已去掉）。
 PixelForcing::PixelForcing(const ForcingSource& pack, double latitude, double longitude, double elevationShift,
-                           double slopeDeg, double aspectDeg, double diffuseFraction,
-                           double coneSlopeDeg, double coneDensity,
-                           double ridgeSlopeDeg, double ridgeStrikeDeg, double ridgeDensity, double ridgeEndFraction)
+                           double slopeDeg, double aspectDeg, double diffuseFraction)
     : pack_(pack), weights_(pack.weights(latitude, longitude)), latitude_(latitude), longitude_(longitude), shift_(elevationShift),
-      slope_(slopeDeg * kPi / 180.0), aspect_(aspectDeg * kPi / 180.0), diffuse_(diffuseFraction),
-      coneSlope_(coneSlopeDeg * kPi / 180.0), coneDensity_(coneDensity),
-      ridgeSlope_(ridgeSlopeDeg * kPi / 180.0), ridgeStrike_(ridgeStrikeDeg * kPi / 180.0),
-      ridgeDensity_(ridgeDensity), ridgeEndFraction_(ridgeEndFraction)
+      slope_(slopeDeg * kPi / 180.0), aspect_(aspectDeg * kPi / 180.0), diffuse_(diffuseFraction)
 {
 }
 
@@ -186,7 +182,7 @@ SurfaceShortwave PixelForcing::surfaceShortwave(double unixSeconds, double szaDe
 // 步骤 1：水平短波 horizontal；水平像元（非 tilted）直接返回；
 // 步骤 2：按配置/Erbs 与晴空 DNI 上限得到可接受的水平漫射份额 fd（被上限抬高则 limited）；
 // 步骤 3：太阳在地平线下或水平短波为 0 时，全部视为漫射、无直射入射；
-// 步骤 4：按地形类型求面积平均入射余弦 meanCos 与天空视角项 skyTerm；
+// 步骤 4：求坡面的入射余弦 meanCos 与天空视角项 skyTerm（单一平面）；
 // 步骤 5：direct = 水平 × (1−fd) × meanCos/mu（法向直射 × 平均入射余弦），diffuse = 水平 × fd × skyTerm；
 // 合计超过 1400 W m-2 时等比缩小；输出 global、漫射占比与冠层直射用的有效入射余弦。
 SurfaceShortwave PixelForcing::surfaceShortwave(double unixSeconds, double szaDeg, int dayOfYear, bool enforceLimit,
@@ -211,53 +207,11 @@ SurfaceShortwave PixelForcing::surfaceShortwave(double unixSeconds, double szaDe
     // Area-mean max(0, cos i) of the receiving surface (NOAA sun, as the old tilt) and its sky-view factor.
     double meanCos = 0.0, skyTerm = 1.0;
     const double sinZenith = std::sqrt(std::max(0.0, 1.0 - mu * mu));
-    // 地形分支 A：统计锥。坡度 β 的面元在方位上均匀分布：cos i = a + b·cosφ，a = cosβ·mu，
-    // b = sinβ·sin z；对 φ 平均 max(0, cos i) 的解析式为 (a·φ0 + b·sinφ0)/π，φ0 = acos(−a/b)；
-    // ratio ≤ −1 时处处受光，ratio ≥ 1 时处处背光。锥占比 d，其余为水平面。
-    if (coneDensity_ > 0.0) {
-        // Statistical cone: facets of slope beta uniformly distributed in azimuth; density d of the pixel
-        // is covered by cones and the rest is flat. The direct term averages max(0, cosI) over the facets.
-        const double a = std::cos(coneSlope_) * mu;
-        const double b = std::sin(coneSlope_) * sinZenith;
-        double average = std::max(0.0, a);
-        if (b > 1e-12) {
-            const double ratio = -a / b;
-            if (ratio <= -1.0) average = a;
-            else if (ratio < 1.0) {
-                const double phi0 = std::acos(ratio);
-                average = (a * phi0 + b * std::sin(phi0)) / kPi;
-            } else average = 0.0;
-        }
-        meanCos = coneDensity_ * average + (1.0 - coneDensity_) * mu;
-        skyTerm = coneDensity_ * 0.5 * (1.0 + std::cos(coneSlope_)) + (1.0 - coneDensity_);
-    // 地形分支 B：山脊（占比 ridgeDensity_）：两个坡面（坡度 ridgeSlope_，朝向 走向 ± 90°）加两个竖直端面，
-    // 端面占脊面积的 endFraction（限幅到 0–0.5）；天空视角项为坡面 (1+cosβ)/2 与端面 1/2 的面积加权。
-    } else if (ridgeDensity_ > 0.0) {
-        // Ridge: two flanks (slope beta, facing strike ± 90°) plus two vertical end faces (facing strike
-        // and strike + 180°). endFraction e is the end-face share of the ridge surface; density d is
-        // the ridge footprint coverage, the rest is flat.
-        const double azimuth = sunAzimuth;  // FIX(2026-11-21 C10): solar azimuth of the selected solar position
-        const double endFraction = std::clamp(ridgeEndFraction_, 0.0, 0.5);
-        double sum = 0.0;
-        for (int side = 0; side < 2; ++side) {
-            const double phi = ridgeStrike_ + (side == 0 ? kPi / 2.0 : -kPi / 2.0);
-            sum += 0.5 * (1.0 - endFraction) * std::max(0.0, std::cos(ridgeSlope_) * mu + std::sin(ridgeSlope_) * sinZenith * std::cos(phi - azimuth));
-        }
-        for (int end = 0; end < 2; ++end) {
-            const double phi = ridgeStrike_ + (end == 0 ? 0.0 : kPi);
-            sum += 0.5 * endFraction * std::max(0.0, sinZenith * std::cos(phi - azimuth));
-        }
-        meanCos = ridgeDensity_ * sum + (1.0 - ridgeDensity_) * mu;
-        const double skyView = (1.0 - endFraction) * 0.5 * (1.0 + std::cos(ridgeSlope_)) + endFraction * 0.5;
-        skyTerm = ridgeDensity_ * skyView + (1.0 - ridgeDensity_);
-    } else {
-        // 地形分支 C：单一平面（single / facet / hill 等）：cos i = cosβ·mu + sinβ·sin z·cos(az − aspect)，
-        // 天空视角因子 (1 + cosβ)/2。
-        // One plane: beam by the surface normal, diffuse by the sky-view factor.
-        const double azimuth = sunAzimuth;  // FIX(2026-11-21 C10): solar azimuth of the selected solar position
-        meanCos = std::max(0.0, std::cos(slope_) * mu + std::sin(slope_) * sinZenith * std::cos(azimuth - aspect_));
-        skyTerm = 0.5 * (1.0 + std::cos(slope_));
-    }
+    // 单一平面（单一坡 / DEM 面元）：cos i = cosβ·mu + sinβ·sin z·cos(az − aspect)，天空视角因子 (1 + cosβ)/2。
+    // One plane: beam by the surface normal, diffuse by the sky-view factor.
+    const double azimuth = sunAzimuth;  // FIX(2026-11-21 C10): solar azimuth of the selected solar position
+    meanCos = std::max(0.0, std::cos(slope_) * mu + std::sin(slope_) * sinZenith * std::cos(azimuth - aspect_));
+    skyTerm = 0.5 * (1.0 + std::cos(slope_));
     const double fd = out.horizontalDiffuseFraction;
     double direct = out.horizontal * (1.0 - fd) * meanCos / mu;  // beam normal flux × mean cos i
     double diffuse = out.horizontal * fd * skyTerm;

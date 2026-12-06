@@ -1,6 +1,6 @@
 # 地表温度与组分温度反演：方法与接口
 
-状态：算法与接口说明（2026-10-30）。本文说明 STREAM / stream-engine 体系里的 **LST（地表温度）** 与 **LSCT（地表组分温度）** 反演：算法由 LS4T（`C:\work\ls4t`）承担，STREAM 提供影像级观测算子与像元产品，stream-engine 提供三维样本与 OSSE 真值。STREAM 引擎与 Stream Studio 工作台已内建**以 STREAM 正向模型为观测算子**的同化（第 7 节，`assimilation` 配置块、工作台“运行方式 → 同化”，雅可比由模型内置的可微算子给出）与 LST / LSCT 影像反演（第 6 节，`inversion` 配置块）；卫星级分裂窗与多传感器产品链仍由 LS4T 承担，`python/stream-inv/examples/autograd-demo/` 是单像元可微原型。本文逐项标注实际状态，不把规划能力写成已有功能。
+状态：算法与接口说明（2026-10-30）。本文说明 STREAM / stream-engine 体系里的 **LST（地表温度）** 与 **LSCT（地表组分温度）** 反演：算法由 LS4T（`C:\work\ls4t`）承担，STREAM 提供影像级观测算子与像元产品，stream-engine 提供三维样本与 OSSE 真值。STREAM 引擎与 Stream Studio 工作台已内建**以 STREAM 正向模型为观测算子**的同化（第 7 节，`assimilation` 配置块、工作台“运行方式 → 同化”，雅可比由模型内置的可微算子给出）与 LST / LSCT 影像反演（第 6 节，`inversion` 配置块）；卫星级分裂窗与多传感器产品链仍由 LS4T 承担（2026-12-06：分裂窗也已在引擎内实现，LS4T 算法以 Python 包并入 `python/`；同日按单一参考原则，Python 侧的组分温度只保留两组分 SLSTR2.2 与三组分 SLSTR3.2 两个参考，见 [python-tasks.md](python-tasks.md)），`python/stream-inv/examples/autograd-demo/` 是单像元可微原型。本文逐项标注实际状态，不把规划能力写成已有功能。
 
 物理推导与公式见[模型理论手册第 15 章](theory-manual.md#15-地表温度与组分温度反演)；界面与输入输出说明见[模型使用手册 5.3 节](user-manual.md#53-地表温度与组分温度反演lst--lsct)。需求与精度目标见 [stream-lst-lsct-requirements.md](stream-lst-lsct-requirements.md)，可微同化路线见 [stream-differentiable-assimilation](superpowers/plans/2026-10-27-stream-differentiable-assimilation.md)。
 
@@ -38,6 +38,8 @@ LSCT 必须同时给出组分比例或权重来源，否则四个温度不可解
 
 ## 4. LSCT：辐射域线性反演（当前实现）
 
+> 2026-12-06（单一参考原则）：下表是 LS4T 研究库里的求解器谱系，多版本的对比和分析留在 LS4T 做。StreamStudio 的 Python 任务每项能力只放一个参考实现：两组分 `inv.lsct2` = SLSTR2.2，三组分 `inv.lsct3` = SLSTR3.2，见 4.1 节；原来的 `inv.lsct_linear`、`inv.lsct_prior` 两个任务已删除。
+
 观测写为 `y = A x`：`A` 是有效发射率权重矩阵（`hom3` 四组分比例 × 组分发射率），`x` 是组分黑体辐亮度，最后用逆 Planck 转温度。四组分顺序固定为 `[soil_sunlit, soil_shaded, leaf_sunlit, leaf_shaded]`；2/3 组分模式是把两土壤或两叶片按权重合并，不是另一套物理。
 
 | 求解器 | 位置 | 用途与边界 |
@@ -49,6 +51,17 @@ LSCT 必须同时给出组分比例或权重来源，否则四个温度不可解
 | 高斯 MAP | `cases/slstr/slstr_lsct3_bayes_scene.py` | 辐射似然 + 相关温度先验 + 温差软先验，两步 Gauss–Newton 与局部顺序约束投影；没有 MCMC 或后验样本，应称 MAP/Laplace 风格近似 |
 
 重要边界：这些求解器给出的是**点估计**，`ComponentRetrievalResult` 有 `residual_rms`、`condition_number`、`quality_flag`，但没有组分后验协方差或温度标准差字段。
+
+### 4.1 StreamStudio 的组分温度参考（2026-12-06）
+
+定义见 LS4T `docs/SLSTR_COMPONENT_RETRIEVAL_DRAFT.md`（2026-11-23 稿）；输入输出、质量门槛与验证见 [python-tasks.md](python-tasks.md) 3.5 节。两者都用同一景的双视角（近天底 + 斜视）观测，按实际地理位置把近天底像元配到斜视网格，在 5×5 窗口内拟合组分黑体辐射。
+
+| 任务 | 参考算法 | 做法 | 代码 |
+|---|---|---|---|
+| `inv.lsct2` | SLSTR2.2（两组分：土壤、植被） | 留出中心的窗口拟合给出窗口解和协方差；中心像元用自己的双视角观测做 MAP 更新（代表性误差 1 K）；中心求解中施加 −4 < Ts − Tv < 15 K 的硬边界，越界时按同一 MAP 目标在可行域内联合重求 | LS4T `base/slstr/slstr_lsct2_*.py` 同步为 `streamsensors.slstr`（同步文件未改）。主要执行路径是 LS4T 的 numba 批处理核 `slstr_lsct2_batch._solve`：任务适配层 `streamcore/tasks/component_tasks.py` 按 LS4T 整景入口 `fit_swath` 的步骤调用它（另调 `v21._finalize` 完成个别像元，并保留逐像元状态；非 10.8 μm 时按该波长重新编译）；没有 numba 时退回逐像元调用标量函数 `slstr_lsct2_v2_2.fit_swath`（复用 `slstr_lsct2_v2_1.py`）。适配层按 LS4T 的调度步骤调用其私有函数，LS4T 有公开接口时可改为直接调用 |
+| `inv.lsct3` | SLSTR3.2（三组分：阳照土壤、阴影土壤、植被） | 含中心的窗口；阶段一令阴影土壤与植被同温、先求阳照土壤，阶段二固定阳照土壤、分解阴影土壤与植被；两个阶段都施加混合土壤−植被 (−4, 15)、阳照−阴影土壤 (0, 20)、阴影土壤−植被 (−10, 10) K 的硬边界；混合土壤由中心像元阳照土壤面积份额按 Planck 混合派生 | `streaminv/lsct3_staged.py`（StreamStudio 自有模块，取自 LS4T 的 EVO 案例脚本 `compare_window_methods.py`）与整景编译核 `streaminv/lsct3_scene_kernel.py`（只在 StreamStudio 侧）。LS4T `base/` 暂无 3.2 模块，本模块不经同步；同步脚本 `--check` 核对文件头记录的来源哈希，来源改了会告警（[python-tasks.md](python-tasks.md) 2 节） |
+
+边界同上：点估计，没有后验标准差产品；2.2 的中心 MAP 内部有后验协方差，但 LS4T 的接口不输出。分阶段的 3.2 在阴影土壤与植被温度不同时有方法本身的偏差（合成算例里 5 K 的阴影土壤−植被温差带来 2–3 K 的土壤组分偏差）。
 
 ## 5. 数据契约
 
@@ -155,7 +168,7 @@ J(x) = Σ_j (y_j − h_j(x))² / σ_j² + (x − x_b)ᵀ B⁻¹ (x − x_b)
 7. **优化器状态未检查**：部分历史窗口函数不检查 `success/status`，不收敛结果可能与收敛结果同样入库；
 8. **传感器系数**：分裂窗系数按传感器与大气条件标定，跨场景泛化没有独立地面验证证据；MODIS 入口不等同官方 MODIS LST 算法；
 9. **双实现漂移**：`python/stream-inv/examples/autograd-demo/` 与 `models/engine/shared/imaging/physics/` 的常数、分支和默认值必须保持一致，改动需同步；
-10. **内建反演的几何与窗口**：`inversion` 块在地形坡面模式下观测权重按水平地表计算（`assimilation` 已与成像共用地形处理）；窗口只按地类筛选邻域，不检查空间相似性或最少有效像元比例；分裂窗不在 STREAM 内实现（STREAM 用物理观测算子直接拟合，分裂窗系数路线由 LS4T 承担）。
+10. **内建反演的几何与窗口**：`inversion` 块在地形坡面模式下观测权重按水平地表计算（`assimilation` 已与成像共用地形处理）；窗口只按地类筛选邻域，不检查空间相似性或最少有效像元比例。（2026-12-06 更正：旧版此处写“分裂窗不在 STREAM 内实现”，已过时。引擎有分裂窗 `runSplitWindow`（`models/engine/shared/imaging/inversion.cpp` 约 817 行，`inversion.target = "split-window"`），公式与 LS4T `base/lst.py` 的八特征广义分裂窗逐项相同；LS4T 的分裂窗另以 Python 任务 `inv.split_window` 并入 `python/stream-inv`，Python 不可用时回退到引擎，见 [python-tasks.md](python-tasks.md)。）
 
 ## 9. 验证要求
 

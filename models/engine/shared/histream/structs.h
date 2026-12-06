@@ -371,7 +371,7 @@ struct SettingXml
   //  bool isDisplay{0};
   //  bool isTemperature{0};
     int theGPU{0};
-    std::string computeBackend{"gpu"}; // gpu | cpu (Mesa lavapipe) | auto | native-cpu
+    std::string computeBackend{"auto"}; // gpu | cpu (Mesa lavapipe) | auto（缺省，2026-12-05 起） | native-cpu
     int n_sample{32};
     int maxDepth{5};
     int isUAVtrave{false};

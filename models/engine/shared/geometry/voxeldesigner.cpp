@@ -478,9 +478,12 @@ PrimMesh VoxelDesigner::createTriCube(Shape shape, float stepSize)
     return voxelTriModel;
 }
 
-// 模块：建筑墙体网格（长方体去掉最顶一层）。顶点单位为体元。
+// 模块：建筑墙体网格。顶点单位为体元。
 // 输入：shape（length/width/height，米）、stepSize（米）；输出：PrimMesh（参数非法时为空网格）。
-// 说明：层循环为 k < height/stepSize - 1，即只生成下面的 H-1 层，最顶层交给 createTriCube_roof；
+// 说明：2026-12-05 起层循环为 k < nHeight（含最顶层）。原先只生成下面的 nHeight-1 层、最顶层交给
+//       createTriCube_roof，但未旋转的放置只登记墙体 voxelIds，于是少最顶一层体元、顶层侧面没有墙面
+//       （旋转/缩放路径取墙体与屋顶体元的并集，含顶层），同一栋建筑旋转与否高度不同，高度 ≤ 1 格的建筑没有体元。
+//       现在墙体覆盖全部 nHeight 层，屋顶网格仍只给最顶面；旋转路径的并集不变。
 //       每个体元三张面（z=k、x=i、y=j），再补 x/y 方向最大面；voxelIds / isValids / faceIds
 //       在 x-z 面循环里逐体元追加；meshcenter 为米单位的水平中心（与顶点单位不同，见 DEFERRED）。
 PrimMesh VoxelDesigner::createTriCube_wall(Shape shape, float stepSize)
@@ -502,7 +505,7 @@ PrimMesh VoxelDesigner::createTriCube_wall(Shape shape, float stepSize)
 
     // 步骤 1：依次生成每个体元的 z=k（x-y）、x=i（y-z）、y=j（x-z）三个方向的面。
     // 绘制每一层x,y平面
-    for (int k = 0; k < nHeight - 1; k++) //height,绘制每一层的面
+    for (int k = 0; k < nHeight; k++) //height,绘制每一层的面（2026-12-05：含最顶层，见函数头）
     {
         for (int i = 0; i < nLength; i++)
         {
@@ -542,7 +545,7 @@ PrimMesh VoxelDesigner::createTriCube_wall(Shape shape, float stepSize)
     }
 
     // 绘制每一层y,z平面
-    for (int k = 0; k < nHeight - 1; k++) //height,绘制每一层的面
+    for (int k = 0; k < nHeight; k++) //height,绘制每一层的面（2026-12-05：含最顶层，见函数头）
     {
         for (int i = 0; i < nLength; i++)
         {
@@ -582,7 +585,7 @@ PrimMesh VoxelDesigner::createTriCube_wall(Shape shape, float stepSize)
     }
 
     // 绘制每一层x,z平面
-    for (int k = 0; k < nHeight - 1; k++) //height,绘制每一层的面
+    for (int k = 0; k < nHeight; k++) //height,绘制每一层的面（2026-12-05：含最顶层，见函数头）
     {
         for (int i = 0; i < nLength; i++)
         {
@@ -627,7 +630,7 @@ PrimMesh VoxelDesigner::createTriCube_wall(Shape shape, float stepSize)
 
     // 步骤 2：补 x 最大面（y-z 平面）与 y 最大面（x-z 平面），使墙体外表面封闭。
     // 外表面坐标与格数使用同一 ceil 规则（nLength/nWidth）。
-    for (int k = 0; k < nHeight - 1; k++) //height,绘制每一层的面
+    for (int k = 0; k < nHeight; k++) //height,绘制每一层的面（2026-12-05：含最顶层，见函数头）
     {
         for (int j = 0; j < nWidth; j++)
         {
@@ -664,7 +667,7 @@ PrimMesh VoxelDesigner::createTriCube_wall(Shape shape, float stepSize)
     }
 
     // 绘制x,z最大面
-    for (int k = 0; k < nHeight - 1; k++) //height,绘制每一层的面
+    for (int k = 0; k < nHeight; k++) //height,绘制每一层的面（2026-12-05：含最顶层，见函数头）
     {
         for (int i = 0; i < nLength; i++)
         {

@@ -19,6 +19,9 @@
 #include "../../pixeleb/energy.h"
 #include "../physics/energy_convergence.h"
 #include "../io/raster.h"
+#include "physics/structured_canopy.h"
+#include "physics/terrain_cones.h"
+#include "urban_spec.h"
 
 #include <array>
 #include <filesystem>
@@ -118,11 +121,12 @@ struct AssimilationConfig {
 };
 
 // 地形辐射模式：None 水平面；Single 全场景单一坡面；Facet 由 DEM 逐像元坡度/坡向；
-// Hill 统计山丘（亚像元锥形面元 + 密度）；Ridge 山脊（可带端面，见 terrainEndFraction）。
+// Cones 统计锥复合地形（TiRT terrain_type 2：Poisson 锥群 + 平地背景，T3b）。
+// 2026-12-06 按“每项能力只放一个参考实现”精简：复合地形只留 Cones，引擎自己的山包（hill）与山脊（ridge）
+// 子面元模型已去掉；旧配置的 mode = "hill" / "ridge" 换算成同坡度、同覆盖度的锥群并写 warning（见 legacyTerrainMode）。
 // Surface orientation used by the shortwave forcing: none (horizontal), one plane for the whole scene,
-// a per-pixel slope/aspect facet field from the DEM (facet method), or a statistical hill composite
-// (sub-pixel cone facets + density).
-enum class TerrainRadiation { None, Single, Facet, Hill, Ridge };
+// a per-pixel slope/aspect facet field from the DEM (facet method), or the statistical cone terrain.
+enum class TerrainRadiation { None, Single, Facet, Cones };
 
 // 模块：一次成像运行的完整配置（输入栅格、波段、EB 物理选项、反演与同化子配置）。
 // 各字段分组：场景栅格 → 土壤亮度 → 分区范围 → 波段 → 温度来源 → EB 强迫与地形
@@ -153,8 +157,30 @@ struct ImageConfig {
     TerrainRadiation terrainRadiation = TerrainRadiation::None;
     double terrainSlope = 0.0;   // degrees from the horizontal, single-slope mode
     double terrainAspect = 0.0;  // degrees clockwise from north (downslope), single-slope mode
-    Field terrainSlopeField, terrainAspectField, terrainDensityField;  // hill/ridge: slope (deg), strike/aspect (deg), density (0-1)
-    double terrainEndFraction = 0.0;  // ridge: end-face share; 0 = infinite ridge (no ends)
+    Field terrainSlopeField, terrainAspectField;  // single slope: slope (deg), aspect (deg); constant or raster
+    // 旧配置兼容（2026-12-06）：surface.terrain.mode 为 "hill" 或 "ridge" 时 terrainRadiation = Cones，
+    // legacyTerrainMode 记原模式名，legacySlopeField（度）与 legacyDensityField（锥底 / 山脊覆盖度，0–1）为原来的
+    // 坡度、密度（常数或栅格）。image.cpp 取处理区域内有效像元的平均值（坡度按覆盖度加权），换算成一类锥：
+    // 名义锥底半径 kLegacyConeRadius，height = radius·tan(slope)，数密度 = 覆盖度 / (π·radius²)，并写 warning。
+    // 缺参数或文件读不了时按平地并写 warning（不抛异常）。ridge 的走向与端面比例不再使用。
+    std::string legacyTerrainMode;
+    Field legacySlopeField, legacyDensityField;
+    static constexpr double kLegacyConeRadius = 10.0;     // m, nominal (the cone model is scale-free at fixed slope and cover)
+    static constexpr double kLegacyConeMaxCover = 0.9;    // cone-base cover is clamped below 1 (the model needs Σ n·π·r² < 1)
+    static constexpr double kLegacyConeMaxSlope = 80.0;   // degrees; steeper legacy slopes are clamped (tan diverges at 90)
+    // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形 surface.terrain = {"mode": "cones", height, radius, density | shapes,
+    // classes: [{"classes": [地类码…], height, radius, density | shapes, enabled}]}。coneShapes 为全局锥群（可多类），
+    // coneOverrides 按地类覆盖；coneProblems 为不可用条目的原因（相应地类按平地，写入 warnings）。
+    struct ConeTerrainOverride {
+        std::vector<int> classes;
+        std::vector<ConeShape> shapes;
+        bool enabled = true;
+        std::string source;
+    };
+    std::vector<ConeShape> coneShapes;
+    bool coneGlobalGiven = false;
+    std::vector<ConeTerrainOverride> coneOverrides;
+    std::vector<std::string> coneProblems;
     // TIRTEB-aligned energy-balance options (defaults follow input_tirteb.csv).
     double diffuseFraction = 0.2;
     bool enforceSolarLimit = true;
@@ -201,9 +227,11 @@ struct ImageConfig {
     double soilHeatFraction = 0.35;  // 2026-11-28 统一：0.25 → 0.35（与 stream-engine 的 GST、FacetEB 直接法相同）
     int solarBinWidth = 50;  // nm, energy-balance shortwave grouping (1 = full 1 nm integration)
     int maxIterations = 50;
+    // 联合求解后备（TiRT energy_solver）没有开关：固定为只对主求解未闭合的像元 / 时次启用（2026-12-06 精简，
+    // 原 energy.jointSolver 的 true / false 已去掉；旧配置里的该键忽略并写 warning）。
     double maxUnconvergedFraction = stream_engine::kDefaultMaxUnconvergedFraction;
     bool iceMelt = true;  // FIX(2026-11-24): snow / ice classes are capped at 273.15 K (melt flux); false restores the old behaviour
-    int maxStabilityIterations = 60;  // accepted for compatibility; the solver shares maxIterations (unused)
+    // （energy.maxStabilityIterations 已不使用，2026-12-06 删去该字段；配置里给了只写 warning，见 config.cpp。）
     // Reflected sky of the thermal brightness (2026-11-20). "skyLongwave": {"mode": "auto" | "none"} or a
     // constant / raster field {"value": W m-2} / {"file": ..., "band": n}. auto: EB uses ERA5 strd at the
     // overpass; RT uses the Swinbank clear-sky L↓ of the shaded component temperature. none: legacy (no term).
@@ -216,11 +244,41 @@ struct ImageConfig {
     bool retrieveCab = false;
     AssimilationConfig assimilation;
     int threads = 0;
-    // 忽略的冠层/行结构键：配置中给出但模型不模拟；运行时仅警告，并在 scene_summary.json 中
-    // 按均匀冠层记录。
-    // FIX(2026-11-21 C9): crown / row structure keys given in the run config (surface.*); not simulated, the run
-    // warns and records a homogeneous canopy in scene_summary.json.
+    // 忽略的冠层/行结构键：配置中给出但无法用于计算的键（2026-12-06 起可用的结构进入 canopyStructures）；
+    // 运行时警告，并在 scene_summary.json 的 canopyStructure 里记录。
+    // FIX(2026-11-21 C9): crown / row structure keys given in the run config (surface.*) that could not be used.
     std::vector<std::string> ignoredStructureKeys;
+    // 2026-12-06（TiRT 移植 T1）：运行配置给出的冠层结构，覆盖地类表里同一地类的结构。
+    //   surface.canopyStructure：一个对象或对象数组，每项 {"type": "row"|"crown"|"homogeneous", "classes": [地类码…], 参数…}；
+    //   surface.rows / surface.cropRows、surface.crown：同上的简写（type 由键名决定）。
+    //   省略 classes 时：垄行作用于 IGBP 12、14（农田），树冠作用于 IGBP 1–5（森林）。参数见 classes.h 的 parseCanopyStructure。
+    // Canopy structures of the run configuration; they override the class table for the listed class codes.
+    struct CanopyStructureOverride {
+        std::vector<int> classes;
+        CanopyStructure structure;
+        std::string source;  // configuration key, for the summary
+    };
+    std::vector<CanopyStructureOverride> canopyStructures;
+    std::vector<std::string> structureProblems;  // unusable structure entries (the run continues homogeneous)
+    // 2026-12-06（单一参考原则）：旧配置里已取消的选项（surface.canopyClosure、结构条目的 closure、
+    // temperature.energy.jointSolver）。这些键被忽略，每条在运行开始时写成一条 warning；不影响计算，也不报错。
+    std::vector<std::string> retiredOptionWarnings;
+    // 2026-12-06（TiRT 移植 T4）：运行配置的城市参数 surface.urban（对象或对象数组），覆盖地类表的 "urban"。
+    //   每项 {"classes": [地类码…]（省略时 IGBP 13）, length, width, height, density, azimuth, roof/wall/street
+    //   Reflectance、Emissivity…}（见 urban_spec.h）；length、width、height、density、azimuth 也可写成栅格
+    //   {"file": …, "band": n}（逐像元建筑参数）。enabled = false 关掉该项。
+    struct UrbanOverride {
+        std::vector<int> classes;
+        UrbanSpec spec;
+        std::string source;
+        Field length, width, height, density, azimuth;  // optional per-pixel rasters (fromFile)
+    };
+    std::vector<UrbanOverride> urbanSpecs;
+    std::vector<std::string> urbanProblems;  // unusable urban entries (those classes keep the previous model)
+    // temperature.urban（RT 模式）：城市 8 组分温度，一个 8 波段文件（顺序见 urban_scene.h）或按 roofSunlit、roofShaded、
+    // wallSunlit、wallShaded、streetSunlit、streetShaded、leafSunlit、leafShaded 分别给出；缺省由 4 组分映射。
+    std::string urbanTemperatureFile;
+    std::array<Field, 8> urbanTemperatures;
     // FIX(2026-11-21 B10, 2026-11-24): EB spin-up = number of whole-hour ERA5 nodes before the overpass
     // (temperature.spinupHours, default 7, 0–240). The march starts at the whole hour that is the spinupHours-th node
     // counted backwards from the last whole hour before the overpass (nodes within 5 min before the overpass do not

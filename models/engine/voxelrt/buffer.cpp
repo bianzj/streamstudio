@@ -17,6 +17,7 @@
 // Created by admin on 2024/1/28.
 //
 
+#include "../shared/histream/buffercheck.h"
 #include "../shared/io/engine_environment.h"
 #include "buffer.h"
 #include "../shared/histream/outputsize.h"
@@ -64,7 +65,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     {
         VkCommandBuffer cmdBufSpectral = cmdGen.createCommandBuffer();
         VkBufferUsageFlags usage_ = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        meshio->m_pBufferSpectral = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufSpectral, meshio->spectrals, usage_));
+        meshio->m_pBufferSpectral = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufSpectral, meshio->spectrals, usage_), "voxelrt/buffer.cpp:67"));
         cmdGen.submitAndWait(cmdBufSpectral);
     }
     else
@@ -73,7 +74,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         VkCommandBuffer cmdBufSpectral = cmdGen.createCommandBuffer();
         std::vector<Spectral> spectralPlaceholder(1);
         meshio->m_pBufferSpectral = std::make_shared<nvvk::Buffer>(
-            m_pAlloc->createBuffer(cmdBufSpectral, spectralPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+            checkedBuffer(m_pAlloc->createBuffer(cmdBufSpectral, spectralPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:76"));
         cmdGen.submitAndWait(cmdBufSpectral);
     }
 
@@ -95,7 +96,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     {
         VkCommandBuffer cmdBufSpectral = cmdGen.createCommandBuffer();
         VkBufferUsageFlags usage_ = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        meshio->m_pBufferThermal = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufSpectral, thermals, usage_));
+        meshio->m_pBufferThermal = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufSpectral, thermals, usage_), "voxelrt/buffer.cpp:98"));
         cmdGen.submitAndWait(cmdBufSpectral);
     }
 
@@ -107,7 +108,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     if (meshio->canopies.size() > 0)
     {
         VkCommandBuffer cmdBufCanopy = cmdGen.createCommandBuffer();
-        meshio->m_pBufferCanopy = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufCanopy, meshio->canopies, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        meshio->m_pBufferCanopy = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufCanopy, meshio->canopies, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:110"));
         cmdGen.submitAndWait(cmdBufCanopy);
     }
     else
@@ -115,7 +116,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         VkCommandBuffer cmdBufCanopy = cmdGen.createCommandBuffer();
         std::vector<Canopy> canopyPlaceholder(1);
         meshio->m_pBufferCanopy = std::make_shared<nvvk::Buffer>(
-            m_pAlloc->createBuffer(cmdBufCanopy, canopyPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+            checkedBuffer(m_pAlloc->createBuffer(cmdBufCanopy, canopyPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:118"));
         cmdGen.submitAndWait(cmdBufCanopy);
     }
 
@@ -124,8 +125,8 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     if (meshio->watersets.empty()) meshio->watersets.emplace_back();
     VkCommandBuffer cmdBufWaterSet = cmdGen.createCommandBuffer();
     meshio->m_pWaterSetBuffer = std::make_shared<nvvk::Buffer>(
-        m_pAlloc->createBuffer(cmdBufWaterSet, meshio->watersets,
-                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        checkedBuffer(m_pAlloc->createBuffer(cmdBufWaterSet, meshio->watersets,
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:127"));
     cmdGen.submitAndWait(cmdBufWaterSet);
 
     // 步骤 4：逐体元温度缓冲，初值向阳 305、背阴 295（单位 K，待核对）；
@@ -133,9 +134,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     // tempe
     VkCommandBuffer cmdBufTempe = cmdGen.createCommandBuffer();
     std::vector<VoxelTempe> voxelTempes(n_voxel, VoxelTempe{305, 295});
-    voxelio->m_pTempeBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufTempe, voxelTempes,
+    voxelio->m_pTempeBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufTempe, voxelTempes,
                                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                                                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:136"));
     cmdGen.submitAndWait(cmdBufTempe);
 
 
@@ -171,12 +172,12 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         VkBufferUsageFlags usage_ = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         model.vertexBuffer =
-                m_pAlloc->createBuffer(cmdBufModel, meshio->primMeshes[kmodel].vertices, usage_);
+                checkedBuffer(m_pAlloc->createBuffer(cmdBufModel, meshio->primMeshes[kmodel].vertices, usage_), "voxelrt/buffer.cpp:174");
 
         usage_ = VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         model.indexBuffer =
-                m_pAlloc->createBuffer(cmdBufModel, meshio->primMeshes[kmodel].indices, usage_);
+                checkedBuffer(m_pAlloc->createBuffer(cmdBufModel, meshio->primMeshes[kmodel].indices, usage_), "voxelrt/buffer.cpp:179");
         cmdBufGet.submitAndWait(cmdBufModel);
         m_pAlloc->finalizeAndReleaseStaging();
         meshio->m_bufferMeshes.emplace_back(model);
@@ -191,7 +192,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         meshio->meshLinks[kmodel].indexAddress = meshio->m_bufferMeshes[kmodel].indexed
             ? nvvk::getBufferDeviceAddress(m_device, meshio->m_bufferMeshes[kmodel].indexBuffer.buffer) : 0;
     }
-    meshio->m_pBufferMeshLink = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufModelLink, meshio->meshLinks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+    meshio->m_pBufferMeshLink = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufModelLink, meshio->meshLinks, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:194"));
     cmdGen.submitAndWait(cmdBufModelLink);
 
 
@@ -201,7 +202,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     {
         VkCommandBuffer cmdBufInstanceLink = cmdGen.createCommandBuffer();
         VkBufferUsageFlags usage_ = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        instanceio->m_pBufferInstanceLink = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufInstanceLink, instanceio->instanceLinks, usage_));
+        instanceio->m_pBufferInstanceLink = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufInstanceLink, instanceio->instanceLinks, usage_), "voxelrt/buffer.cpp:204"));
         cmdGen.submitAndWait(cmdBufInstanceLink);
     }
     else
@@ -210,7 +211,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         VkBufferUsageFlags usage_ = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         std::vector<InstanceLink> instanceLinkPlaceholder(1);
         instanceio->m_pBufferInstanceLink = std::make_shared<nvvk::Buffer>(
-            m_pAlloc->createBuffer(cmdBufInstanceLink, instanceLinkPlaceholder, usage_));
+            checkedBuffer(m_pAlloc->createBuffer(cmdBufInstanceLink, instanceLinkPlaceholder, usage_), "voxelrt/buffer.cpp:213"));
         cmdGen.submitAndWait(cmdBufInstanceLink);
     }
 
@@ -222,20 +223,20 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         // voxel link; ps: this is not voxel intance link, but the voxel link
         VkCommandBuffer cmdBufVoxelLink = cmdGen.createCommandBuffer();
         VkBufferUsageFlags usage_ = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        voxelio->m_pVoxelLinkBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufVoxelLink, voxelio->voxellinks, usage_));
+        voxelio->m_pVoxelLinkBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufVoxelLink, voxelio->voxellinks, usage_), "voxelrt/buffer.cpp:225"));
         cmdGen.submitAndWait(cmdBufVoxelLink);
 
         if (voxelio->voxelHexs.empty()) voxelio->voxelHexs.emplace_back();
         VkCommandBuffer cmdBufVoxelHex = cmdGen.createCommandBuffer();
         voxelio->m_pVoxelHexBuffer = std::make_shared<nvvk::Buffer>(
-            m_pAlloc->createBuffer(cmdBufVoxelHex, voxelio->voxelHexs, usage_));
+            checkedBuffer(m_pAlloc->createBuffer(cmdBufVoxelHex, voxelio->voxelHexs, usage_), "voxelrt/buffer.cpp:231"));
         cmdGen.submitAndWait(cmdBufVoxelHex);
 
         // voxel Nano
         VkCommandBuffer cmdBufVoxelNano = cmdGen.createCommandBuffer();
-        voxelio->m_pVoxelNanoBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufVoxelNano, voxelio->nanoHandle.size(), voxelio->nanoHandle.data(),
+        voxelio->m_pVoxelNanoBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufVoxelNano, voxelio->nanoHandle.size(), voxelio->nanoHandle.data(),
                                                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                                                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                                                                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:236"));
         cmdGen.submitAndWait(cmdBufVoxelNano);
     }
     else
@@ -244,20 +245,20 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         VkCommandBuffer cmdBufVoxelLink = cmdGen.createCommandBuffer();
         std::vector<VoxelLink> voxelLinkPlaceholder(1);
         voxelio->m_pVoxelLinkBuffer = std::make_shared<nvvk::Buffer>(
-            m_pAlloc->createBuffer(cmdBufVoxelLink, voxelLinkPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+            checkedBuffer(m_pAlloc->createBuffer(cmdBufVoxelLink, voxelLinkPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:247"));
         cmdGen.submitAndWait(cmdBufVoxelLink);
 
         VkCommandBuffer cmdBufVoxelHex = cmdGen.createCommandBuffer();
         std::vector<VoxelHex> voxelHexPlaceholder(1);
         voxelio->m_pVoxelHexBuffer = std::make_shared<nvvk::Buffer>(
-            m_pAlloc->createBuffer(cmdBufVoxelHex, voxelHexPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+            checkedBuffer(m_pAlloc->createBuffer(cmdBufVoxelHex, voxelHexPlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:253"));
         cmdGen.submitAndWait(cmdBufVoxelHex);
 
         VkCommandBuffer cmdBufVoxelNano = cmdGen.createCommandBuffer();
         std::vector<uint32_t> nanoPlaceholder(1, 0U);
-        voxelio->m_pVoxelNanoBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufVoxelNano, nanoPlaceholder.size(), nanoPlaceholder.data(),
+        voxelio->m_pVoxelNanoBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufVoxelNano, nanoPlaceholder.size(), nanoPlaceholder.data(),
                                                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                                                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                                                                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:258"));
         cmdGen.submitAndWait(cmdBufVoxelNano);
     }
 
@@ -276,21 +277,21 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     // 步骤 10：传感器矩阵与光源作为 UNIFORM 缓冲（设备本地 + HOST_COHERENT，
     //   便于后续更新，待核对），随后上传波长表（为空时占位）。
     VkCommandBuffer cmdBufSensor = cmdGen.createCommandBuffer();
-    voxellstio->m_pBufferSensor = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufSensor, sizeof(SensorMatrix), &voxellstio->sensor,
-                                                                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    voxellstio->m_pBufferSensor = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufSensor, sizeof(SensorMatrix), &voxellstio->sensor,
+                                                                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxelrt/buffer.cpp:279"));
     cmdGen.submitAndWait(cmdBufSensor);
 
 
     VkCommandBuffer cmdBufLight = cmdGen.createCommandBuffer();
-    voxellstio->m_pBufferLight = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufLight, sizeof(LightSet), &voxellstio->light,
-                                                                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT));
+    voxellstio->m_pBufferLight = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLight, sizeof(LightSet), &voxellstio->light,
+                                                                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxelrt/buffer.cpp:285"));
     cmdGen.submitAndWait(cmdBufLight);
 
     // sensor wave
     if (voxellstio->waves.size() > 0)
     {
         VkCommandBuffer cmdBufWave = cmdGen.createCommandBuffer();
-        voxellstio->m_pBufferWave = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufWave, voxellstio->waves, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        voxellstio->m_pBufferWave = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufWave, voxellstio->waves, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:293"));
         cmdGen.submitAndWait(cmdBufWave);
     }
     else
@@ -298,7 +299,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         VkCommandBuffer cmdBufWave = cmdGen.createCommandBuffer();
         std::vector<float> wavePlaceholder(1, 0.0f);
         voxellstio->m_pBufferWave = std::make_shared<nvvk::Buffer>(
-            m_pAlloc->createBuffer(cmdBufWave, wavePlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+            checkedBuffer(m_pAlloc->createBuffer(cmdBufWave, wavePlaceholder, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:301"));
         cmdGen.submitAndWait(cmdBufWave);
     }
 
@@ -308,9 +309,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     // dir
     VkCommandBuffer cmdBufDir = cmdGen.createCommandBuffer();
     std::vector<VoxelDir> voxelDirs(n_voxel, VoxelDir{0, 0});
-    voxelio->m_pDirBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufDir, voxelDirs,
+    voxelio->m_pDirBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufDir, voxelDirs,
                                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                                                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:311"));
     cmdGen.submitAndWait(cmdBufDir);
 
     // 步骤 12：辐射场缓冲 VoxelRad，总条数 n_voxel × 2·n_wave，全零初始化（2026-11-26 起不再有 64 个方向暂存槽，
@@ -327,18 +328,18 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
         static_cast<uint64_t>(n_voxel), radiationStride * sizeof(VoxelRad));
     voxellimits::requireIndex32("VoxelRT", "radiance (voxelRads)", static_cast<uint64_t>(n_voxel), radiationStride);
     std::vector<VoxelRad> voxelRads(static_cast<size_t>(n_voxel) * radiationStride, VoxelRad{0, 0});
-    voxelio->m_pRadsBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufRads, voxelRads,
+    voxelio->m_pRadsBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufRads, voxelRads,
                                                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                                                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:330"));
     cmdGen.submitAndWait(cmdBufRads);
 
     // 步骤 13：逐体元 VoxelNetRad（VNIR/TIR 直射与散射辐亮度）缓冲，初值全 0。
     // netRad
     VkCommandBuffer cmdBufNetRad = cmdGen.createCommandBuffer();
     std::vector<VoxelNetRad> voxelNetRads(n_voxel, VoxelNetRad{0, 0, 0, 0});
-    voxelio->m_pNetRadBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufNetRad, voxelNetRads,
+    voxelio->m_pNetRadBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufNetRad, voxelNetRads,
                                                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                                                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:339"));
     cmdGen.submitAndWait(cmdBufNetRad);
 
     ///--------------------------------------------------------------------
@@ -350,14 +351,14 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     VkCommandBuffer cmdBufStorage = cmdGen.createCommandBuffer();
     const size_t outputSize = checkedOutputImageElements(voxellstio->m_physicalDevice, voxellstio->imageSize.x, voxellstio->imageSize.y, voxellstio->n_wave);
     std::vector<float> outputImage(outputSize, 0.0);
-    virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufStorage, outputImage,
+    virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufStorage, outputImage,
                                                                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                                                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                                                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:353"));
     cmdGen.submitAndWait(cmdBufStorage);
 
 
     VkCommandBuffer cmdBufLad = cmdGen.createCommandBuffer();
-    surfio->m_pBufferLad = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufLad, surfio->lads, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    surfio->m_pBufferLad = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLad, surfio->lads, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:360"));
     cmdGen.submitAndWait(cmdBufLad);
 
 

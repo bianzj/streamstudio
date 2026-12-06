@@ -6,9 +6,9 @@
 //   2. readGround()：读取地面热/辐射/阻抗参数并校验范围（热惯量可换算体积热容）
 //   3. ClassTable::find()：按像元地类码（浮点，四舍五入到 0–255）查表，缺失返回 nullptr
 //   4. loadClassTable()：解析土壤光学、大气、空气动力学、各地类的冠层/叶片/光合/地面参数
-// 数据流：classes.json → loadClassTable → ClassTable（256 项）→ app/image.cpp 逐像元取参数。
-// 关系：类型定义在 classes.h，冠层/叶片/BSM 结构在 physics/types.h，光合/空气动力学/地面在 physics/energy.h。
-// 约定：缺省值与 TiRT/TIRTEB read_defined 对齐（见 PORTING.md“地类参数”）；参数错误一律抛 std::runtime_error，
+// 数据流：classes.json → loadClassTable → ClassTable（256 项）→ shared/imaging/image.cpp 逐像元取参数。
+// 关系：类型定义在 classes.h，冠层/叶片/BSM 结构在 physics/types.h，光合/空气动力学/地面在 pixeleb/energy.h。
+// 约定：缺省值与 TiRT/TIRTEB read_defined 对齐（见 docs/stream-porting.md“地类参数”）；参数错误一律抛 std::runtime_error，
 //       消息为中文并指出出错的地类字段路径（如 classes[13].ground）。
 // ==========================================================================
 
@@ -18,8 +18,11 @@
 #include <cpl_json.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <initializer_list>
 #include <stdexcept>
+#include <vector>
 
 namespace stream {
 namespace {
@@ -60,6 +63,116 @@ Ground readGround(const CPLJSONObject& object, Ground ground, const std::string&
         !(ground.saturatedMoisture > 0 && ground.saturatedMoisture <= 1) || !(ground.fixedResistance > 0))
         throw std::runtime_error("地类参数 " + context + " 的地面参数超出范围");
     return ground;
+}
+
+// 作用：按候选键依次读取可选数值；键都不存在返回 NaN，存在但不是数值时把 bad 置真并返回 NaN。
+double optionalNumber(const CPLJSONObject& object, std::initializer_list<const char*> keys, bool& bad)
+{
+    for (const char* key : keys) {
+        const auto value = object.GetObj(key);
+        if (!value.IsValid() || value.GetType() == CPLJSONObject::Type::Null) continue;
+        const auto type = value.GetType();
+        if (type != CPLJSONObject::Type::Integer && type != CPLJSONObject::Type::Long && type != CPLJSONObject::Type::Double) {
+            bad = true;
+            return std::nan("");
+        }
+        return value.ToDouble();
+    }
+    return std::nan("");
+}
+
+}  // namespace
+
+// 说明见 classes.h。结构参数出错不抛异常：健壮优先，调用方按均质冠层继续并给出警告。
+bool parseCanopyStructure(const CPLJSONObject& object, const std::string& typeHint, CanopyStructure& structure,
+                          std::string& problem)
+{
+    structure = CanopyStructure{};
+    problem.clear();
+    if (!object.IsValid() || object.GetType() != CPLJSONObject::Type::Object) {
+        problem = "冠层结构须为对象";
+        return false;
+    }
+    std::string type = object.GetString("type", typeHint);
+    std::transform(type.begin(), type.end(), type.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    bool bad = false;
+    // 闭合级别只有 standard（2026-12-06 精简）。旧配置里的 "closure" 键不读取；调用方发现该键时写一条 warning
+    // （地类表：ClassParameters::retiredClosureKey；运行配置：ImageConfig::retiredOptionWarnings）。
+    if (type == "hom" || type == "homogeneous" || type == "none") return true;
+    if (type == "row" || type == "rows" || type == "croprows") {
+        structure.kind = CanopyKind::Row;
+        structure.rowWidth = optionalNumber(object, {"width", "rowWidth"}, bad);
+        structure.rowBlank = optionalNumber(object, {"blank", "rowBlank"}, bad);
+        const double spacing = optionalNumber(object, {"spacing", "rowSpacing"}, bad);
+        if (!std::isfinite(structure.rowBlank) && std::isfinite(spacing)) structure.rowBlank = spacing - structure.rowWidth;
+        structure.rowHeight = optionalNumber(object, {"height", "rowHeight"}, bad);
+        const double azimuth = optionalNumber(object, {"azimuth", "rowAzimuth"}, bad);
+        structure.rowAzimuth = std::isfinite(azimuth) ? azimuth : 0.0;
+        if (bad || !structure.valid()) {
+            problem = "垄行结构需要 width > 0、blank >= 0（或 spacing >= width）、height > 0，单位 m";
+            structure = CanopyStructure{};
+            return false;
+        }
+        return true;
+    }
+    if (type == "crown" || type == "crowns" || type == "forest") {
+        structure.kind = CanopyKind::Crown;
+        structure.crownDensity = optionalNumber(object, {"density", "crownDensity", "treeStand"}, bad);
+        structure.crownVertical = optionalNumber(object, {"halfHeight", "crownVertical"}, bad);
+        const double crownHeight = optionalNumber(object, {"crownHeight", "canopyHeight"}, bad);
+        if (!std::isfinite(structure.crownVertical) && std::isfinite(crownHeight)) structure.crownVertical = 0.5 * crownHeight;
+        structure.crownHorizontal = optionalNumber(object, {"radius", "crownRadius"}, bad);
+        const double shape = optionalNumber(object, {"shape", "crownShape"}, bad);  // crown height / crown diameter
+        if (!std::isfinite(structure.crownHorizontal) && shape > 0.0) structure.crownHorizontal = structure.crownVertical / shape;
+        const double base = optionalNumber(object, {"baseHeight", "crownBase"}, bad);
+        structure.crownBase = std::isfinite(base) ? base : structure.crownVertical;
+        if (bad || !structure.valid() || structure.crownBase < 0.0) {
+            problem = "树冠结构需要 density > 0（株 m-2）、radius > 0、halfHeight > 0（或 crownHeight）、baseHeight >= 0，单位 m";
+            structure = CanopyStructure{};
+            return false;
+        }
+        return true;
+    }
+    problem = "冠层结构的 type 须为 homogeneous（缺省）、row 或 crown" + (type.empty() ? std::string() : "，当前为 " + type);
+    return false;
+}
+
+namespace {
+
+// 作用：从一个地类条目里找冠层结构。优先级：structure（带 type）> rows / cropRows > crown >
+//       canopy.treeStand + canopy.canopyHeight + canopy.crownShape 三元组。找到可用结构后其余键不再看。
+// 输出：entry.structure；有结构键但都不可用时 entry.structureProblem 与 entry.ignoredStructure 记录原因与键名。
+void readClassStructure(const CPLJSONObject& item, const CPLJSONObject& canopy, ClassParameters& entry)
+{
+    struct Source { CPLJSONObject object; const char* key; const char* hint; };
+    struct Key { const char* key; const char* hint; };
+    static constexpr Key classKeys[] = {{"structure", ""}, {"rows", "row"}, {"cropRows", "row"}, {"crown", "crown"}};
+    static constexpr Key canopyKeys[] = {{"rows", "row"}, {"cropRows", "row"}};
+    std::vector<Source> sources;
+    for (const Key& item_ : classKeys)
+        if (item.GetObj(item_.key).IsValid()) sources.push_back({item.GetObj(item_.key), item_.key, item_.hint});
+    for (const Key& item_ : canopyKeys)
+        if (canopy.GetObj(item_.key).IsValid()) sources.push_back({canopy.GetObj(item_.key), item_.key, item_.hint});
+    const bool triple = canopy.GetObj("treeStand").IsValid() || canopy.GetObj("canopyHeight").IsValid() || canopy.GetObj("crownShape").IsValid();
+    if (triple) sources.push_back({canopy, "canopy.treeStand/canopyHeight/crownShape", "crown"});
+    std::string problems, keys;
+    // 旧的闭合级别键（2026-12-06 起只有 standard）：忽略，记下来由 image.cpp 写 warning。
+    for (const auto& source : sources)
+        if (source.object.GetType() == CPLJSONObject::Type::Object && source.object["closure"].IsValid()) entry.retiredClosureKey = true;
+    for (const auto& source : sources) {
+        CanopyStructure structure;
+        std::string problem;
+        if (parseCanopyStructure(source.object, source.hint, structure, problem)) {
+            entry.structure = structure;
+            return;
+        }
+        problems += (problems.empty() ? "" : "；") + std::string(source.key) + "：" + problem;
+        keys += (keys.empty() ? "" : ",") + std::string(source.key);
+    }
+    for (const char* key : {"crownHeight", "crownRadius"})
+        if (canopy.GetObj(key).IsValid() && !triple) keys += (keys.empty() ? "" : ",") + std::string("canopy.") + key;
+    entry.structureProblem = problems;
+    entry.ignoredStructure = keys;
 }
 
 }  // namespace
@@ -131,18 +244,12 @@ ClassTable loadClassTable(const std::filesystem::path& file)
             entry.canopy.leafWidth = static_cast<float>(number(canopy, "leafWidth", 0.05, context));
             entry.canopy.leafProjection = static_cast<float>(number(canopy, "leafProjection", 0.5, context));
             entry.canopy.hotspot = static_cast<float>(number(canopy, "hotspot", 0.2, context));
-            // 冠层缺省：高度 1 m、叶宽 0.05 m、叶片投影 G = 0.5、热点 0.2。下面记录但不使用的树冠/垄行结构键。
-            // FIX(2026-11-21 C9): crown / row structure is not simulated (physics/effective_lai.cpp is not called).
-            // Record the keys instead of ignoring them silently; image.cpp warns and writes them to the summary.
-            for (const char* key : {"treeStand", "canopyHeight", "crownShape", "crownHeight", "crownRadius", "rows", "cropRows"})
-                if (canopy.GetObj(key).IsValid())
-                    entry.ignoredStructure += (entry.ignoredStructure.empty() ? "" : ",") + std::string("canopy.") + key;
-            for (const char* key : {"rows", "cropRows", "crown", "structure"})
-                if (item.GetObj(key).IsValid())
-                    entry.ignoredStructure += (entry.ignoredStructure.empty() ? "" : ",") + std::string(key);
-            if (canopy.GetObj("treeStand").IsValid()) entry.canopy.treeStand = static_cast<float>(number(canopy, "treeStand", 0.0, context));
-            if (canopy.GetObj("canopyHeight").IsValid()) entry.canopy.canopyHeight = static_cast<float>(number(canopy, "canopyHeight", 0.0, context));
-            if (canopy.GetObj("crownShape").IsValid()) entry.canopy.crownShape = static_cast<float>(number(canopy, "crownShape", 0.0, context));
+            // 冠层缺省：高度 1 m、叶宽 0.05 m、叶片投影 G = 0.5、热点 0.2。
+            // 2026-12-06（TiRT 移植 T1）：树冠/垄行结构键读入 entry.structure，平地像元的成像按该结构计算；
+            // 键存在但参数不可用时记入 entry.ignoredStructure / structureProblem，image.cpp 警告并按均质冠层处理。
+            readClassStructure(item, canopy, entry);
+            // （2026-12-06 审计 A6：原来这里还把三元组另存进 Canopy::treeStand/canopyHeight/crownShape，只供已删除的
+            //  effective_lai.cpp 使用，已去掉；三元组由上面的 readClassStructure 解析成树冠结构。）
             // 叶片 PROSPECT 参数与热红外反/透射率；缺省取 LeafOptics 的内置值。
             const auto leaf = item.GetObj("leaf");
             entry.leaf.cab = static_cast<float>(number(leaf, "cab", entry.leaf.cab, context));
@@ -154,7 +261,7 @@ ClassTable loadClassTable(const std::filesystem::path& file)
             entry.leaf.transTir = static_cast<float>(number(leaf, "transTir", entry.leaf.transTir, context));
             // PROSPECT is defined for N >= 1 (one compact layer at least); N < 1 gives non-physical R/T.
             if (!(entry.leaf.n >= 1)) throw std::runtime_error("地类参数 " + context + ".leaf.n 须不小于 1（PROSPECT 结构参数）");
-            // 光合：pathway C3 → 3，C4 → 4，其他（含 none）→ 0（无气孔光合，叶片阻抗取 625000 s m-1 的无气孔处理，见 PORTING.md）。
+            // 光合：pathway C3 → 3，C4 → 4，其他（含 none）→ 0（无气孔光合，叶片阻抗取 625000 s m-1 的无气孔处理，见 docs/stream-porting.md）。
             // vcmax 缺省 0、Ball-Berry 斜率 9、暗呼吸/Vcmax 为 0.015、胁迫 1；temperature 数组需恰好 5 个数才覆盖缺省。
             const auto photo = item.GetObj("photosynthesis");
             const auto pathway = photo.GetString("pathway", "none");
@@ -184,6 +291,12 @@ ClassTable loadClassTable(const std::filesystem::path& file)
                     if (!(entry.groundReflectance >= 0 && entry.groundReflectance <= 1))
                         throw std::runtime_error("地类参数 " + context + ".ground.reflectance 须在 0–1 之间");
                 }
+            }
+            // 2026-12-06（TiRT 移植 T4）：城市参数（建筑、屋顶 / 墙面 / 街道）。不可用时只记原因，image.cpp 警告并按原模型处理。
+            const auto urban = item.GetObj("urban");
+            if (urban.IsValid() && urban.GetType() == CPLJSONObject::Type::Object && urban.GetBool("enabled", true)) {
+                std::string problem;
+                if (!parseUrbanSpec(urban, entry.urban, problem)) entry.urbanProblem = problem;
             }
         }
         table.classes[static_cast<size_t>(code)] = entry;

@@ -1,0 +1,2243 @@
+{
+  "schema": "streamstudio.python-sync-manifest/v1",
+  "source": "ls4t",
+  "sourceRoot": "C:\\work\\ls4t",
+  "sourceGit": {
+    "commit": "c1bb4c257ea2e32ed8d5ebac6831590a6ac8615b",
+    "dirtyEntries": 76,
+    "syncedFilesUntracked": [
+      "base/component_map.py",
+      "base/slstr/slstr_lsct2_batch.py",
+      "base/slstr/slstr_lsct2_scene.py",
+      "base/slstr/slstr_lsct2_v2_0.py",
+      "base/slstr/slstr_lsct2_v2_1.py",
+      "base/slstr/slstr_lsct2_v2_2.py",
+      "base/slstr/swath.py",
+      "base/stream_exchange.py"
+    ],
+    "syncedFilesModified": {
+      "base/composite/monthly_paired.py": "M",
+      "base/lsct.py": "M",
+      "base/lsct_window.py": "M",
+      "base/rt/emissivity.py": "M",
+      "base/rt/hom.py": "M",
+      "base/rt/hotspot.py": "M",
+      "base/rt/proportion.py": "M",
+      "base/rt/radiance.py": "M",
+      "base/rt/scatter.py": "M"
+    },
+    "reproducible": false
+  },
+  "generatedAt": "2026-12-06T12:46:53+08:00",
+  "generator": "tools/sync-ls4t.py",
+  "map": "tools/sync-ls4t-map.json",
+  "summary": {
+    "files": 103,
+    "extraFiles": 4,
+    "rewrites": 202,
+    "rewritesByKind": {
+      "import-head": 180,
+      "optional": 2,
+      "intentional-fix": 5,
+      "line-edit": 4,
+      "import-split": 10,
+      "single-reference": 1
+    }
+  },
+  "intentionalFixes": [
+    {
+      "id": "ls4t-fix-1-window-wavelength",
+      "file": "base/lsct.py",
+      "date": "2026-12-06",
+      "reason": "窗口温差约束 constraint_func_Nangle_2/3component 的辐射差下半项写死 10.8 μm，与上半项的 wl 不一致；改为 wl（wl=10.8 时结果不变）。LS4T 的 lsct_window.py 已自行修正，lsct.py 里的副本未改"
+    },
+    {
+      "id": "ls4t-fix-2-optimizer-success",
+      "file": "base/kernel.py",
+      "date": "2026-12-06",
+      "reason": "核函数拟合 fitting_kernel_R_min 的有界优化不检查 res.success，失败时返回最后一次迭代；改为失败或非有限时返回 NaN。LS4T 的 lsct_window.fitting_unknown_nonlinear_min 已自行加了检查"
+    },
+    {
+      "id": "ls4t-fix-2b-optimizer-success",
+      "file": "base/kernel.py",
+      "date": "2026-12-06",
+      "reason": "同 ls4t-fix-2，fitting_kernel_RL_min"
+    },
+    {
+      "id": "ls4t-fix-3-ridge-condition",
+      "file": "base/lsct.py",
+      "date": "2026-12-06",
+      "reason": "retrieve_components 先按未正则化矩阵检查条件数再做岭回归，ridge>0 也救不回病态像元；改为按岭回归的增广矩阵 [A; sqrt(ridge)·I] 计算条件数（ridge=0 时不变）"
+    },
+    {
+      "id": "ls4t-fix-4-run-emis2",
+      "file": "base/lsct.py",
+      "date": "2026-12-06",
+      "reason": "cal_effective_emissivity_hom 的 m=2 区域分支经 sample_hom_Emis2 调用不存在的 Hom.run_emis2（旧版 run_emis2 与 run_emis 相同），必然 AttributeError；改为 run_emis"
+    }
+  ],
+  "singleReferenceEdits": [
+    {
+      "id": "single-ref-1-lsct2-cli-version",
+      "file": "base/slstr/slstr_lsct2_scene.py",
+      "date": "2026-12-06",
+      "reason": "单一参考原则：StreamStudio 的两组分温度只有 SLSTR2.2，批处理命令行 batch_cli 不再提供 2.0 / 2.1 / all 的版本选择（--version 只接受 2.2，缺省也是 2.2）。只改命令行参数这两行，算法函数不动；2.1 的代码是 2.2 的组成部分，2.0 的窗口入口与共用代码同在 slstr_lsct2_v2_0.py，仍保留"
+    }
+  ],
+  "excludedVariants": {
+    "base/known_inputs.py": "已知输入的单点组分温度工作台（least_squares 直接拟合），是组分温度的另一种做法；StreamStudio 的组分温度参考只有 SLSTR2.2 / SLSTR3.2。没有保留模块导入它",
+    "base/aatsr/aatsr_lsct.py": "AATSR 的旧组分温度入口（retrieve_components / retrieve_components_window 的线性与窗口变体）。没有保留模块导入它",
+    "base/msg/msg_lsct.py": "MSG 的旧组分温度入口（线性与窗口变体）。没有保留模块导入它",
+    "base/slstr/slstr_lsct.py": "SLSTR 的旧组分温度入口（线性与窗口变体）；SLSTR 两组分的参考是 slstr_lsct2_v2_2（经 slstr_lsct2_scene / slstr_lsct2_batch）。没有保留模块导入它"
+  },
+  "retainedVariantCode": {
+    "base/lsct.py": "线性 / 窗口组分温度变体所在的文件，仍同步：保留的 slstr_lsct2_scene.py（SLSTR2.2 的逐景输入输出）从它导入 cal_fvc_from_lai；它在模块级导入 component_map、lsct_window、fitting，所以这三个文件也一并保留。LS4T 把 cal_fvc_from_lai 移出 lsct.py 后，这四个文件可以直接列入 exclude",
+    "base/component_map.py": "被 base/lsct.py 在模块级导入（见上）",
+    "base/lsct_window.py": "被 base/lsct.py 在模块级导入（见上）",
+    "base/fitting.py": "被 base/lsct.py 在模块级导入（见上）",
+    "base/slstr/slstr_lsct2_v2_0.py": "2.0 的窗口入口 fit_swath 与 2.1 / 2.2 共用的常数、质量筛选、窗口遍历（run_window_methods、_WindowOutput、WL…）在同一个文件里，2.1、2.2、scene、batch 都导入它，不能单独去掉 2.0 入口",
+    "base/slstr/slstr_lsct2_v2_1.py": "2.2 的组成部分：留出中心的窗口拟合与中心 MAP"
+  },
+  "files": [
+    {
+      "source": "base/aatsr/__init__.py",
+      "target": "stream-sensors/streamsensors/aatsr/__init__.py",
+      "module": "streamsensors.aatsr",
+      "sourceSha256": "c149791170fd3abd04aed6307de8a3f1e6020f24d092deaee6cd47ce7fb8a5e3",
+      "targetSha256": "c149791170fd3abd04aed6307de8a3f1e6020f24d092deaee6cd47ce7fb8a5e3",
+      "rewrites": []
+    },
+    {
+      "source": "base/aatsr/aatsr_data.py",
+      "target": "stream-sensors/streamsensors/aatsr/aatsr_data.py",
+      "module": "streamsensors.aatsr.aatsr_data",
+      "sourceSha256": "369aa10db0d47ffdf3acd35879abaf76abb0fe78e6b81041770836549729842e",
+      "targetSha256": "a544415a12e0066b1e6ed75756fe1a2ac30b3a453e7ce46169aac6362c89693c",
+      "rewrites": [
+        {
+          "line": 17,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        }
+      ]
+    },
+    {
+      "source": "base/aatsr/aatsr_lst.py",
+      "target": "stream-sensors/streamsensors/aatsr/aatsr_lst.py",
+      "module": "streamsensors.aatsr.aatsr_lst",
+      "sourceSha256": "89a69ec6d20ad9d15553e4b4e87fa8b3b023e86e39c01ae31f6446965996b917",
+      "targetSha256": "1836afe87258a5fa5d23dc327e2dff233252fbcb0f9470ce1379bd723965f074",
+      "rewrites": [
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.aatsr.aatsr_data import AatsrDataProduct, add_lst_auxiliary, read_data_product",
+          "after": "from streamsensors.aatsr.aatsr_data import AatsrDataProduct, add_lst_auxiliary, read_data_product"
+        },
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.calibration import load_split_window_model",
+          "after": "from streaminv.calibration import load_split_window_model"
+        },
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.lst import DualChannelObservation, SplitWindowResult, retrieve_dual_channel_lst",
+          "after": "from streaminv.lst import DualChannelObservation, SplitWindowResult, retrieve_dual_channel_lst"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.product import ProductLevel, ProductMetadata, TemperatureProduct",
+          "after": "from streamcore.product import ProductLevel, ProductMetadata, TemperatureProduct"
+        },
+        {
+          "line": 14,
+          "kind": "import-head",
+          "before": "from base.data import write_product",
+          "after": "from streamcore.data import write_product"
+        }
+      ]
+    },
+    {
+      "source": "base/aatsr/aatsr_project.py",
+      "target": "stream-sensors/streamsensors/aatsr/aatsr_project.py",
+      "module": "streamsensors.aatsr.aatsr_project",
+      "sourceSha256": "655384af378c12bb0df5f3c86316c993df2ebcaf1dd406f51b15b6705e1ec0d5",
+      "targetSha256": "ce9d656f7ac0f20a78c96a92a87a9c838d8a0bd1550aa7ba307a999d4124f749",
+      "rewrites": [
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.aatsr.aatsr_data import read_data_product, write_data_product",
+          "after": "from streamsensors.aatsr.aatsr_data import read_data_product, write_data_product"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 7,
+          "kind": "import-head",
+          "before": "from base.spatial import project_observation",
+          "after": "from streamsensors.spatial import project_observation"
+        }
+      ]
+    },
+    {
+      "source": "base/aatsr/aatsr_region.py",
+      "target": "stream-sensors/streamsensors/aatsr/aatsr_region.py",
+      "module": "streamsensors.aatsr.aatsr_region",
+      "sourceSha256": "1dc6fecd98a580641f37761ddddb8e5138cca90a8c646ff7756e83e728bb2334",
+      "targetSha256": "a802f5d6f1ba21fbe0a145befec7515e31d595fc43ac678ccabfe85b99b6d34b",
+      "rewrites": [
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.aatsr.aatsr_data import read_data_product, write_data_product",
+          "after": "from streamsensors.aatsr.aatsr_data import read_data_product, write_data_product"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.data import read_product, write_product",
+          "after": "from streamcore.data import read_product, write_product"
+        },
+        {
+          "line": 14,
+          "kind": "import-head",
+          "before": "from base.spatial import (",
+          "after": "from streamsensors.spatial import ("
+        }
+      ]
+    },
+    {
+      "source": "base/ahi/__init__.py",
+      "target": "stream-sensors/streamsensors/ahi/__init__.py",
+      "module": "streamsensors.ahi",
+      "sourceSha256": "0a20a3526c582b5e05df55be4036bf9f0b008dfbe4fa384803a9cba6ba06369d",
+      "targetSha256": "0a20a3526c582b5e05df55be4036bf9f0b008dfbe4fa384803a9cba6ba06369d",
+      "rewrites": []
+    },
+    {
+      "source": "base/ahi/ahi_data.py",
+      "target": "stream-sensors/streamsensors/ahi/ahi_data.py",
+      "module": "streamsensors.ahi.ahi_data",
+      "sourceSha256": "f63f1d2a30482b45473dee3e8ad9094017a993d69eb06b6eca880410ea68bb05",
+      "targetSha256": "b993f1ee21b87397a91425d0d3660b110fe1a7f8fab19b7994a451989c8515be",
+      "rewrites": [
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import (",
+          "after": "from streamsensors.dual_thermal import ("
+        }
+      ]
+    },
+    {
+      "source": "base/ahi/ahi_extract.py",
+      "target": "stream-sensors/streamsensors/ahi/ahi_extract.py",
+      "module": "streamsensors.ahi.ahi_extract",
+      "sourceSha256": "786e5a8f7872072d0d882c028396dfc347eb1e5c91ba0ad79c2ce33d2d6e37e2",
+      "targetSha256": "64394d896fcb87d13010bace6a7035bda701f3087f69dca02f7c686f30ef019e",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.ahi.ahi_data import AhiDataProduct, SPEC",
+          "after": "from streamsensors.ahi.ahi_data import AhiDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import extract_sensor_products",
+          "after": "from streamsensors.dual_thermal import extract_sensor_products"
+        }
+      ]
+    },
+    {
+      "source": "base/ahi/ahi_lst.py",
+      "target": "stream-sensors/streamsensors/ahi/ahi_lst.py",
+      "module": "streamsensors.ahi.ahi_lst",
+      "sourceSha256": "9a27c63e128d8826d2d29666c3a6f6be9c288e314681d75d4780f7c80eb9889a",
+      "targetSha256": "204b71ff035cc7f5ec2a9ff37ec65205f86e91df3bcbebc4469f4088ab3a67e6",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.ahi.ahi_data import AhiDataProduct, SPEC",
+          "after": "from streamsensors.ahi.ahi_data import AhiDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import produce_sensor_lst, retrieve_sensor_lst, retrieve_sensor_years",
+          "after": "from streamsensors.dual_thermal import produce_sensor_lst, retrieve_sensor_lst, retrieve_sensor_years"
+        }
+      ]
+    },
+    {
+      "source": "base/ahi/ahi_merge.py",
+      "target": "stream-sensors/streamsensors/ahi/ahi_merge.py",
+      "module": "streamsensors.ahi.ahi_merge",
+      "sourceSha256": "e23bd96502d3dbe8ce73844762c944cba41a8c7352ce02a132dc6ca84b7c2208",
+      "targetSha256": "55a92812f20184214cf820f494ef41285bccd60e547541752fba7e55790299e0",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.ahi.ahi_data import AhiDataProduct, SPEC",
+          "after": "from streamsensors.ahi.ahi_data import AhiDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data"
+        }
+      ]
+    },
+    {
+      "source": "base/ahi/ahi_project.py",
+      "target": "stream-sensors/streamsensors/ahi/ahi_project.py",
+      "module": "streamsensors.ahi.ahi_project",
+      "sourceSha256": "7e04e9f484c2fe7634ff68a667a5335be78d34e5ff60e5bc403e301d264e2b1b",
+      "targetSha256": "4096927b8c7e69a55e6a4aef35039af100b67067a8d767dd96ede0050367fa7f",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.ahi.ahi_data import AhiDataProduct, SPEC",
+          "after": "from streamsensors.ahi.ahi_data import AhiDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import project_sensor_products",
+          "after": "from streamsensors.dual_thermal import project_sensor_products"
+        },
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.spatial import project_observation",
+          "after": "from streamsensors.spatial import project_observation"
+        }
+      ]
+    },
+    {
+      "source": "base/ahi/ahi_region.py",
+      "target": "stream-sensors/streamsensors/ahi/ahi_region.py",
+      "module": "streamsensors.ahi.ahi_region",
+      "sourceSha256": "e75b10fa1a4feb87fc1e32da0d106b72e37aece47a3b9101418ea64728687c35",
+      "targetSha256": "d3e9d5b5b0c79a1801c6cc76d6c1974e9f7204f958bf4ad8a8172b385949dc78",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.ahi.ahi_data import AhiDataProduct, SPEC",
+          "after": "from streamsensors.ahi.ahi_data import AhiDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data, merge_sensor_results",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data, merge_sensor_results"
+        }
+      ]
+    },
+    {
+      "source": "base/applications/__init__.py",
+      "target": "stream-apps/streamapps/__init__.py",
+      "module": "streamapps",
+      "sourceSha256": "3dca78fc8323ff9f57eb888ebc1df0574bb15526ddcc187e3b4f0cfbc49741c7",
+      "targetSha256": "3dca78fc8323ff9f57eb888ebc1df0574bb15526ddcc187e3b4f0cfbc49741c7",
+      "rewrites": []
+    },
+    {
+      "source": "base/applications/tvdi.py",
+      "target": "stream-apps/streamapps/tvdi.py",
+      "module": "streamapps.tvdi",
+      "sourceSha256": "afc3d83b25059c49a063089086ac0cd3b3ba192ae7fd22bd0b2245e82ca93e87",
+      "targetSha256": "1a9f1bdb82af9355468511d8e3ce6b4a407f1bc79a26f02dafc0df9e2446c813",
+      "rewrites": [
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.files import read_npz_payload, write_npz_atomic",
+          "after": "from streamcore.files import read_npz_payload, write_npz_atomic"
+        },
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        }
+      ]
+    },
+    {
+      "source": "base/aster/__init__.py",
+      "target": "stream-sensors/streamsensors/aster/__init__.py",
+      "module": "streamsensors.aster",
+      "sourceSha256": "a3f342aca62e9831748b69453dd1e0d0334c88bc19f394758c2e47a4690d6bf5",
+      "targetSha256": "a3f342aca62e9831748b69453dd1e0d0334c88bc19f394758c2e47a4690d6bf5",
+      "rewrites": []
+    },
+    {
+      "source": "base/aster/aster_data.py",
+      "target": "stream-sensors/streamsensors/aster/aster_data.py",
+      "module": "streamsensors.aster.aster_data",
+      "sourceSha256": "6cd7984e8d50962a2fae3ff79bd2d7408dacd3c10041c5cf62ed70ae5210bcb3",
+      "targetSha256": "7bcae29fdaa4c7e0421dfb340cd5b95d9335389276a3d14b211dc7930d6871d0",
+      "rewrites": [
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import (",
+          "after": "from streamsensors.dual_thermal import ("
+        }
+      ]
+    },
+    {
+      "source": "base/aster/aster_extract.py",
+      "target": "stream-sensors/streamsensors/aster/aster_extract.py",
+      "module": "streamsensors.aster.aster_extract",
+      "sourceSha256": "a24101d9934a0c2af75a55240c0d583a877049544401650860af2d7b91673326",
+      "targetSha256": "c333673fcae675d1edced969b9ca75eff1458293beef7a07cf85f24b9bb3195b",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.aster.aster_data import AsterDataProduct, SPEC",
+          "after": "from streamsensors.aster.aster_data import AsterDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import extract_sensor_products",
+          "after": "from streamsensors.dual_thermal import extract_sensor_products"
+        }
+      ]
+    },
+    {
+      "source": "base/aster/aster_lst.py",
+      "target": "stream-sensors/streamsensors/aster/aster_lst.py",
+      "module": "streamsensors.aster.aster_lst",
+      "sourceSha256": "8a187e698b510dc83c745ef375f832fd1dff8f4ad699cc4713d9ee28beb0bb60",
+      "targetSha256": "cc9e48acc1d4708ffe4bc314084da121509aba4daf66ee8424fa13c1a399f2cb",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.aster.aster_data import AsterDataProduct, SPEC",
+          "after": "from streamsensors.aster.aster_data import AsterDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import produce_sensor_lst, retrieve_sensor_lst, retrieve_sensor_years",
+          "after": "from streamsensors.dual_thermal import produce_sensor_lst, retrieve_sensor_lst, retrieve_sensor_years"
+        }
+      ]
+    },
+    {
+      "source": "base/aster/aster_merge.py",
+      "target": "stream-sensors/streamsensors/aster/aster_merge.py",
+      "module": "streamsensors.aster.aster_merge",
+      "sourceSha256": "af5c1b574e2316b4625db477dcb54c589b31c9be1489aa54ad0840227d96f889",
+      "targetSha256": "e8518b45e1a3a33c762ca3f346121d8a20948390e58f4133068bfc108107a2d5",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.aster.aster_data import AsterDataProduct, SPEC",
+          "after": "from streamsensors.aster.aster_data import AsterDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data"
+        }
+      ]
+    },
+    {
+      "source": "base/aster/aster_project.py",
+      "target": "stream-sensors/streamsensors/aster/aster_project.py",
+      "module": "streamsensors.aster.aster_project",
+      "sourceSha256": "5b4975e168caa00d470eccdfeb064ac166262ce15a763e5907364bb31ac239f4",
+      "targetSha256": "a3498906d697e199098068e31d9e20c4145a238d61370261f287c4c6fcb0d62e",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.aster.aster_data import AsterDataProduct, SPEC",
+          "after": "from streamsensors.aster.aster_data import AsterDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import project_sensor_products",
+          "after": "from streamsensors.dual_thermal import project_sensor_products"
+        },
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.spatial import project_observation",
+          "after": "from streamsensors.spatial import project_observation"
+        }
+      ]
+    },
+    {
+      "source": "base/aster/aster_region.py",
+      "target": "stream-sensors/streamsensors/aster/aster_region.py",
+      "module": "streamsensors.aster.aster_region",
+      "sourceSha256": "fc26b9fb34502fb9ee49655256a2ee2c6b7f705af790e4ae3d3c79fb62467028",
+      "targetSha256": "222eb94ea7240483ddb51b197125c51689823f086399e67bd5d101345c111c89",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.aster.aster_data import AsterDataProduct, SPEC",
+          "after": "from streamsensors.aster.aster_data import AsterDataProduct, SPEC"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data, merge_sensor_results",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data, merge_sensor_results"
+        }
+      ]
+    },
+    {
+      "source": "base/calibration.py",
+      "target": "stream-inv/streaminv/calibration.py",
+      "module": "streaminv.calibration",
+      "sourceSha256": "11282571125085c035d7c701caa9320320d7ea651bcbd9f16da915c690fa7b43",
+      "targetSha256": "11282571125085c035d7c701caa9320320d7ea651bcbd9f16da915c690fa7b43",
+      "rewrites": []
+    },
+    {
+      "source": "base/component_map.py",
+      "target": "stream-inv/streaminv/component_map.py",
+      "module": "streaminv.component_map",
+      "sourceSha256": "0349c7e5a1972f613a418b0129098e07aef897a28ef3a5586def824e8ba32ff6",
+      "targetSha256": "87ea303f653e87863438bfed444db791a1a43cb4fac1f97ac19230954e4f8fc2",
+      "rewrites": [
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from .quality import QualityFlag",
+          "after": "from streamcore.quality import QualityFlag"
+        },
+        {
+          "line": 14,
+          "kind": "import-head",
+          "before": "from .radiometry import C2_UM_K, planck_radiance",
+          "after": "from streamcore.radiometry import C2_UM_K, planck_radiance"
+        },
+        {
+          "line": 179,
+          "kind": "import-head",
+          "before": "from .stream_exchange import export_component_map_for_stream  # noqa: E402,F401",
+          "after": "from streamcore.stream_exchange import export_component_map_for_stream  # noqa: E402,F401"
+        }
+      ]
+    },
+    {
+      "source": "base/composite/__init__.py",
+      "target": "stream-fusion/streamfusion/composite/__init__.py",
+      "module": "streamfusion.composite",
+      "sourceSha256": "e3292fd69ed3bce3e3c2c7ac27ff0553ab6adfba2ce89ccd3123792bd6695e27",
+      "targetSha256": "e3292fd69ed3bce3e3c2c7ac27ff0553ab6adfba2ce89ccd3123792bd6695e27",
+      "rewrites": []
+    },
+    {
+      "source": "base/composite/monthly_paired.py",
+      "target": "stream-fusion/streamfusion/composite/monthly_paired.py",
+      "module": "streamfusion.composite.monthly_paired",
+      "sourceSha256": "e32a761f1dd71c3e83475c47c960b7525126e361773e2ea2465dc71e3a5037e8",
+      "targetSha256": "cfbc813999fdb02824b5e6782008caa2b5a16f528cd03024b1a3adcd5805ae46",
+      "rewrites": [
+        {
+          "line": 28,
+          "kind": "optional",
+          "before": "import rasterio",
+          "after": "from streamcore.optional import optional_module; rasterio = optional_module('rasterio', 'LS4T 月合成函数 composite.monthly_paired 需要 rasterio（可选依赖；任务 fusion.monthly 用 GDAL 重写，不需要它）', bind_top=True)"
+        }
+      ]
+    },
+    {
+      "source": "base/composite/temporal.py",
+      "target": "stream-fusion/streamfusion/composite/temporal.py",
+      "module": "streamfusion.composite.temporal",
+      "sourceSha256": "301c22f707ea00db173b23731d9e34b6aeffb25ad1518d8cc257fe604b049f5c",
+      "targetSha256": "5d0283d7bec1e6e7497c619a52532000eb5760b2e4c5510795dd86293d2a2437",
+      "rewrites": [
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.quality import QualityFlag, new_flags, set_flag, usable",
+          "after": "from streamcore.quality import QualityFlag, new_flags, set_flag, usable"
+        },
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.files import write_npz_atomic",
+          "after": "from streamcore.files import write_npz_atomic"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        }
+      ]
+    },
+    {
+      "source": "base/data.py",
+      "target": "stream-core/streamcore/data.py",
+      "module": "streamcore.data",
+      "sourceSha256": "a9583a028cfeacf61999b05eafdc2fb3c87fbfa5eba354de27d1a3d2bf64d34d",
+      "targetSha256": "a9583a028cfeacf61999b05eafdc2fb3c87fbfa5eba354de27d1a3d2bf64d34d",
+      "rewrites": []
+    },
+    {
+      "source": "base/dates.py",
+      "target": "stream-core/streamcore/dates.py",
+      "module": "streamcore.dates",
+      "sourceSha256": "df83b0180cf2910b47739be8a3d1a099b93b2fb7baba0b027d120d809a0bcf76",
+      "targetSha256": "df83b0180cf2910b47739be8a3d1a099b93b2fb7baba0b027d120d809a0bcf76",
+      "rewrites": []
+    },
+    {
+      "source": "base/dual_thermal.py",
+      "target": "stream-sensors/streamsensors/dual_thermal.py",
+      "module": "streamsensors.dual_thermal",
+      "sourceSha256": "e4cf6c76b6df3ea917592837580d9ff44b4dd629391b94c6dc9ae0016b1866d6",
+      "targetSha256": "8325fbc587cd8b4ec5f0a277c4accdaa2e8ea433cf4cba8ba104b198c48d595c",
+      "rewrites": [
+        {
+          "line": 18,
+          "kind": "import-head",
+          "before": "from .calibration import load_split_window_model",
+          "after": "from streaminv.calibration import load_split_window_model"
+        },
+        {
+          "line": 19,
+          "kind": "import-head",
+          "before": "from .files import read_npz_payload, write_npz_atomic",
+          "after": "from streamcore.files import read_npz_payload, write_npz_atomic"
+        },
+        {
+          "line": 20,
+          "kind": "import-head",
+          "before": "from .lst import DualChannelObservation, SplitWindowResult, retrieve_dual_channel_lst",
+          "after": "from streaminv.lst import DualChannelObservation, SplitWindowResult, retrieve_dual_channel_lst"
+        },
+        {
+          "line": 21,
+          "kind": "import-head",
+          "before": "from .parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 22,
+          "kind": "import-head",
+          "before": "from .product import ProductLevel, ProductMetadata, TemperatureProduct",
+          "after": "from streamcore.product import ProductLevel, ProductMetadata, TemperatureProduct"
+        },
+        {
+          "line": 23,
+          "kind": "import-head",
+          "before": "from .raster import metadata as raster_metadata",
+          "after": "from streamcore.raster import metadata as raster_metadata"
+        },
+        {
+          "line": 24,
+          "kind": "import-head",
+          "before": "from .raster import read_raster, read_temperature_product, write_raster, write_temperature_product",
+          "after": "from streamcore.raster import read_raster, read_temperature_product, write_raster, write_temperature_product"
+        },
+        {
+          "line": 25,
+          "kind": "import-head",
+          "before": "from .data import read_product",
+          "after": "from streamcore.data import read_product"
+        }
+      ]
+    },
+    {
+      "source": "base/files.py",
+      "target": "stream-core/streamcore/files.py",
+      "module": "streamcore.files",
+      "sourceSha256": "4ff16fdb7351961c7799ff2535b869fe052ebc64395a542a31b6328724c8d4f4",
+      "targetSha256": "4ff16fdb7351961c7799ff2535b869fe052ebc64395a542a31b6328724c8d4f4",
+      "rewrites": []
+    },
+    {
+      "source": "base/fitting.py",
+      "target": "stream-inv/streaminv/fitting.py",
+      "module": "streaminv.fitting",
+      "sourceSha256": "59409f724eafd944ba126658967b62ff87eaad9879bd046cf1e800532c9719ca",
+      "targetSha256": "59409f724eafd944ba126658967b62ff87eaad9879bd046cf1e800532c9719ca",
+      "rewrites": []
+    },
+    {
+      "source": "base/kernel.py",
+      "target": "stream-normal/streamnormal/kernel.py",
+      "module": "streamnormal.kernel",
+      "sourceSha256": "fc84a0c48fba4623c59320d4aa2be3232be6fce5ada013269c64423e4ea0a131",
+      "targetSha256": "a9940c751af699c478904739f4885d0fa4b3d6a551a0d7ccce8e0db158887b22",
+      "rewrites": [
+        {
+          "line": 884,
+          "kind": "intentional-fix",
+          "id": "ls4t-fix-2-optimizer-success",
+          "reason": "核函数拟合 fitting_kernel_R_min 的有界优化不检查 res.success，失败时返回最后一次迭代；改为失败或非有限时返回 NaN。LS4T 的 lsct_window.fitting_unknown_nonlinear_min 已自行加了检查",
+          "before": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs),\n                   method=method,\n                   bounds=bnds, )\n    return res.x\n",
+          "after": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs),\n                   method=method,\n                   bounds=bnds, )\n    return res.x if res.success and np.all(np.isfinite(res.x)) else np.full(np.shape(x0), np.nan)  # StreamStudio 2026-12-06 有意修改 ls4t-fix-2：优化失败返回 NaN，不把最后一次迭代当结果\n"
+        },
+        {
+          "line": 903,
+          "kind": "intentional-fix",
+          "id": "ls4t-fix-2b-optimizer-success",
+          "reason": "同 ls4t-fix-2，fitting_kernel_RL_min",
+          "before": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs,fn),\n                   method=method,\n                   bounds=bnds, )\n    return res.x\n",
+          "after": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs,fn),\n                   method=method,\n                   bounds=bnds, )\n    return res.x if res.success and np.all(np.isfinite(res.x)) else np.full(np.shape(x0), np.nan)  # StreamStudio 2026-12-06 有意修改 ls4t-fix-2：优化失败返回 NaN，不把最后一次迭代当结果\n"
+        }
+      ]
+    },
+    {
+      "source": "base/lsct.py",
+      "target": "stream-inv/streaminv/lsct.py",
+      "module": "streaminv.lsct",
+      "sourceSha256": "4809952dd3763a4fae31e045622f9d5b32a83fa10491a02c4788dadff38f1fc8",
+      "targetSha256": "402c74ed85c813f9bb83ffe559b450177d4d68c8dce40b38a0592b6b768430e6",
+      "rewrites": [
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from .quality import QualityFlag, new_flags, set_flag",
+          "after": "from streamcore.quality import QualityFlag, new_flags, set_flag"
+        },
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from .radiometry import inverse_planck",
+          "after": "from streamcore.radiometry import inverse_planck"
+        },
+        {
+          "line": 15,
+          "kind": "import-head",
+          "before": "from base.lsct_window import inv_lsct2_window, inv_lsct3_window  # noqa: F401",
+          "after": "from streaminv.lsct_window import inv_lsct2_window, inv_lsct3_window  # noqa: F401"
+        },
+        {
+          "line": 191,
+          "kind": "import-head",
+          "before": "from base.radiometry import planck",
+          "after": "from streamcore.radiometry import planck"
+        },
+        {
+          "line": 192,
+          "kind": "import-head",
+          "before": "from base.rt.gap import gap_probability_hom_analytical",
+          "after": "from streaminv.rt.gap import gap_probability_hom_analytical"
+        },
+        {
+          "line": 193,
+          "kind": "import-head",
+          "before": "from base.rt.hom import Hom",
+          "after": "from streaminv.rt.hom import Hom"
+        },
+        {
+          "line": 337,
+          "kind": "import-head",
+          "before": "from base.fitting import fitting_unknown_linear_ls, fitting_unknown_linear_sklearn",
+          "after": "from streaminv.fitting import fitting_unknown_linear_ls, fitting_unknown_linear_sklearn"
+        },
+        {
+          "line": 338,
+          "kind": "import-head",
+          "before": "from base.radiometry import planck",
+          "after": "from streamcore.radiometry import planck"
+        },
+        {
+          "line": 394,
+          "kind": "intentional-fix",
+          "id": "ls4t-fix-1-window-wavelength",
+          "reason": "窗口温差约束 constraint_func_Nangle_2/3component 的辐射差下半项写死 10.8 μm，与上半项的 wl 不一致；改为 wl（wl=10.8 时结果不变）。LS4T 的 lsct_window.py 已自行修正，lsct.py 里的副本未改",
+          "before": "- planck(10.8, lsta - ",
+          "after": "- planck(wl, lsta - "
+        },
+        {
+          "line": 78,
+          "kind": "intentional-fix",
+          "id": "ls4t-fix-3-ridge-condition",
+          "reason": "retrieve_components 先按未正则化矩阵检查条件数再做岭回归，ridge>0 也救不回病态像元；改为按岭回归的增广矩阵 [A; sqrt(ridge)·I] 计算条件数（ridge=0 时不变）",
+          "before": "        condition[index] = np.linalg.cond(weighted_a)\n",
+          "after": "        condition[index] = np.linalg.cond(np.vstack([weighted_a, np.sqrt(ridge) * np.eye(n_components)]) if ridge else weighted_a)  # StreamStudio 2026-12-06 有意修改 ls4t-fix-3：条件数按岭回归后的增广矩阵计算\n"
+        },
+        {
+          "line": 223,
+          "kind": "intentional-fix",
+          "id": "ls4t-fix-4-run-emis2",
+          "reason": "cal_effective_emissivity_hom 的 m=2 区域分支经 sample_hom_Emis2 调用不存在的 Hom.run_emis2（旧版 run_emis2 与 run_emis 相同），必然 AttributeError；改为 run_emis",
+          "before": "    emis = hom.run_emis2()\n",
+          "after": "    emis = hom.run_emis()  # StreamStudio 2026-12-06 有意修改 ls4t-fix-4：Hom 没有 run_emis2（旧版与 run_emis 相同）\n"
+        }
+      ]
+    },
+    {
+      "source": "base/lsct_window.py",
+      "target": "stream-inv/streaminv/lsct_window.py",
+      "module": "streaminv.lsct_window",
+      "sourceSha256": "a7bdda807b0dc8afc983de50922f5545ebce25412b413b2bb3986687bd0eb8c2",
+      "targetSha256": "897309d0b1898ea7788029225c00391359cd70a4927be699f2b31993ea97f6b8",
+      "rewrites": [
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.radiometry import planck_c1, planck_c2",
+          "after": "from streamcore.radiometry import planck_c1, planck_c2"
+        }
+      ]
+    },
+    {
+      "source": "base/lst.py",
+      "target": "stream-inv/streaminv/lst.py",
+      "module": "streaminv.lst",
+      "sourceSha256": "aab3d6a34acdf5f5aba61ce06ff22895b3888c1f1e815436ca1592a8077880e5",
+      "targetSha256": "85babcdfc0e5f2e2ee5202c67a392a20de2f9a1b47cde5486facfba0b6913731",
+      "rewrites": [
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from .quality import QualityFlag, new_flags, set_flag",
+          "after": "from streamcore.quality import QualityFlag, new_flags, set_flag"
+        }
+      ]
+    },
+    {
+      "source": "base/metrics.py",
+      "target": "stream-core/streamcore/metrics.py",
+      "module": "streamcore.metrics",
+      "sourceSha256": "92731cd7ae18a0958390df61e14072fb2fcae171ab3e3e439caa2c456a9e5142",
+      "targetSha256": "92731cd7ae18a0958390df61e14072fb2fcae171ab3e3e439caa2c456a9e5142",
+      "rewrites": []
+    },
+    {
+      "source": "base/modis/__init__.py",
+      "target": "stream-sensors/streamsensors/modis/__init__.py",
+      "module": "streamsensors.modis",
+      "sourceSha256": "1b3cb5de94405bcf4a858c9dcdcc2d762545f26215f372c7261e8727e2667b04",
+      "targetSha256": "1b3cb5de94405bcf4a858c9dcdcc2d762545f26215f372c7261e8727e2667b04",
+      "rewrites": []
+    },
+    {
+      "source": "base/modis/modis_data.py",
+      "target": "stream-sensors/streamsensors/modis/modis_data.py",
+      "module": "streamsensors.modis.modis_data",
+      "sourceSha256": "89a1220df68c80fe96a66607817de286b88b5d90113f73b1f8441360775271ff",
+      "targetSha256": "be286bcabc8198cb9f6bf120c4af2e703b38f69fbb7e20817bc0f2b98e8c2b85",
+      "rewrites": [
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import (",
+          "after": "from streamsensors.dual_thermal import ("
+        }
+      ]
+    },
+    {
+      "source": "base/modis/modis_extract.py",
+      "target": "stream-sensors/streamsensors/modis/modis_extract.py",
+      "module": "streamsensors.modis.modis_extract",
+      "sourceSha256": "550a40d992ec6ab4c4f1691edcdd7182107ea7a7909d28b9a97ed70f2649e950",
+      "targetSha256": "826aa206b5d66e0de07a2d07181ab10580456658b821c7a7fe1e3bf4d4321f07",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import extract_sensor_products",
+          "after": "from streamsensors.dual_thermal import extract_sensor_products"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.modis.modis_data import ModisDataProduct, SPEC",
+          "after": "from streamsensors.modis.modis_data import ModisDataProduct, SPEC"
+        }
+      ]
+    },
+    {
+      "source": "base/modis/modis_lst.py",
+      "target": "stream-sensors/streamsensors/modis/modis_lst.py",
+      "module": "streamsensors.modis.modis_lst",
+      "sourceSha256": "4aaa26939198c8d9fe87ff8d626da54e725802f1a0bb514c8b1bf6bad9bca8a0",
+      "targetSha256": "6a15f181edaf9058a29cb66ac4c88df263a4d9daca090a26f9d887f7c6431d67",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import (",
+          "after": "from streamsensors.dual_thermal import ("
+        },
+        {
+          "line": 8,
+          "kind": "import-head",
+          "before": "from base.modis.modis_data import ModisDataProduct, SPEC",
+          "after": "from streamsensors.modis.modis_data import ModisDataProduct, SPEC"
+        }
+      ]
+    },
+    {
+      "source": "base/modis/modis_merge.py",
+      "target": "stream-sensors/streamsensors/modis/modis_merge.py",
+      "module": "streamsensors.modis.modis_merge",
+      "sourceSha256": "7d88173edfff166944fafb5d03947e0e8c491e50308a2eb5ea1c722fedcc4ab1",
+      "targetSha256": "b9f3da675a11698b505a2e2d0fe8ed1e3ca6d03995b3052914a54430d5275abe",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.modis.modis_data import ModisDataProduct, SPEC",
+          "after": "from streamsensors.modis.modis_data import ModisDataProduct, SPEC"
+        }
+      ]
+    },
+    {
+      "source": "base/modis/modis_project.py",
+      "target": "stream-sensors/streamsensors/modis/modis_project.py",
+      "module": "streamsensors.modis.modis_project",
+      "sourceSha256": "878cc82593adac914922851dfc65aa578c93facf39ba6d3061d5f334ee419e71",
+      "targetSha256": "084e3c6e3ba5bf6abc4f17435e3d4f2d1ea8a412144383bd9c8fd1d8d235e4e2",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import project_sensor_products",
+          "after": "from streamsensors.dual_thermal import project_sensor_products"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.spatial import project_observation",
+          "after": "from streamsensors.spatial import project_observation"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.modis.modis_data import ModisDataProduct, SPEC",
+          "after": "from streamsensors.modis.modis_data import ModisDataProduct, SPEC"
+        }
+      ]
+    },
+    {
+      "source": "base/modis/modis_region.py",
+      "target": "stream-sensors/streamsensors/modis/modis_region.py",
+      "module": "streamsensors.modis.modis_region",
+      "sourceSha256": "756b95b3beaca2c5ffea0dfa30217cdf30797ea504eca99a21b0cb6b2d31fce3",
+      "targetSha256": "e071efc59bb533c760076103af1ceb7d71936625342c2fed40805007695f1aa3",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data, merge_sensor_results",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data, merge_sensor_results"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.modis.modis_data import ModisDataProduct, SPEC",
+          "after": "from streamsensors.modis.modis_data import ModisDataProduct, SPEC"
+        }
+      ]
+    },
+    {
+      "source": "base/msg/__init__.py",
+      "target": "stream-sensors/streamsensors/msg/__init__.py",
+      "module": "streamsensors.msg",
+      "sourceSha256": "b03e4202fa4ca6e746a2341081d35d263feb278dd3632603772a986f1e98e37d",
+      "targetSha256": "b03e4202fa4ca6e746a2341081d35d263feb278dd3632603772a986f1e98e37d",
+      "rewrites": []
+    },
+    {
+      "source": "base/msg/msg_data.py",
+      "target": "stream-sensors/streamsensors/msg/msg_data.py",
+      "module": "streamsensors.msg.msg_data",
+      "sourceSha256": "30da26ea2873293653ad3955f9f9aa27075162792cb74e59f3b8ce0f5076692a",
+      "targetSha256": "6dec01af54927b441fa9863243baa722fd71f9e182c7b76db30f42220508d6b9",
+      "rewrites": [
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 14,
+          "kind": "import-head",
+          "before": "from base.raster import metadata as raster_metadata",
+          "after": "from streamcore.raster import metadata as raster_metadata"
+        },
+        {
+          "line": 15,
+          "kind": "import-head",
+          "before": "from base.raster import read_raster, write_raster",
+          "after": "from streamcore.raster import read_raster, write_raster"
+        }
+      ]
+    },
+    {
+      "source": "base/msg/msg_lst.py",
+      "target": "stream-sensors/streamsensors/msg/msg_lst.py",
+      "module": "streamsensors.msg.msg_lst",
+      "sourceSha256": "106aa4f15d5ce80afb3de4626e095131457396caafa1b24431af217c60e57274",
+      "targetSha256": "a7b48c15f473c2bd663784a594cc9ec3a71d2ee5132b64a320e981226ffab04d",
+      "rewrites": [
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.calibration import load_split_window_model",
+          "after": "from streaminv.calibration import load_split_window_model"
+        },
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.lst import DualChannelObservation, retrieve_dual_channel_lst",
+          "after": "from streaminv.lst import DualChannelObservation, retrieve_dual_channel_lst"
+        },
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.product import ProductLevel, ProductMetadata, TemperatureProduct",
+          "after": "from streamcore.product import ProductLevel, ProductMetadata, TemperatureProduct"
+        },
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.raster import write_temperature_product",
+          "after": "from streamcore.raster import write_temperature_product"
+        },
+        {
+          "line": 14,
+          "kind": "import-head",
+          "before": "from base.msg.msg_data import MsgDataProduct, add_lst_auxiliary, read_data_product",
+          "after": "from streamsensors.msg.msg_data import MsgDataProduct, add_lst_auxiliary, read_data_product"
+        }
+      ]
+    },
+    {
+      "source": "base/msg/msg_project.py",
+      "target": "stream-sensors/streamsensors/msg/msg_project.py",
+      "module": "streamsensors.msg.msg_project",
+      "sourceSha256": "7b6011d0c95468586b2ff65108b6f560daebd84ea7053819f4eae8870d4c0a6c",
+      "targetSha256": "431aeee48d29b775f98989a880957faecd6b173bdac426676b3c76d8fd341e71",
+      "rewrites": [
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.spatial import project_observation",
+          "after": "from streamsensors.spatial import project_observation"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 7,
+          "kind": "import-head",
+          "before": "from base.msg.msg_data import read_data_product, write_data_product",
+          "after": "from streamsensors.msg.msg_data import read_data_product, write_data_product"
+        }
+      ]
+    },
+    {
+      "source": "base/msg/msg_region.py",
+      "target": "stream-sensors/streamsensors/msg/msg_region.py",
+      "module": "streamsensors.msg.msg_region",
+      "sourceSha256": "4ec9de262faa511022ce98e729cc73f567f7af86ef4a85a9840d03fd30de3744",
+      "targetSha256": "ae0c285c00b1ea4ff5d7f1671dbd7b44592b9dfdff98bd6c82f07568c38df65a",
+      "rewrites": [
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.raster import read_temperature_product, write_temperature_product",
+          "after": "from streamcore.raster import read_temperature_product, write_temperature_product"
+        },
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.spatial import (",
+          "after": "from streamsensors.spatial import ("
+        },
+        {
+          "line": 18,
+          "kind": "import-head",
+          "before": "from base.msg.msg_data import read_data_product, write_data_product",
+          "after": "from streamsensors.msg.msg_data import read_data_product, write_data_product"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/__init__.py",
+      "target": "stream-normal/streamnormal/__init__.py",
+      "module": "streamnormal",
+      "sourceSha256": "cfc8b8f3dfbb73b62e331e3b0d5843e391b399315580df30bd030ad0e9cd7f94",
+      "targetSha256": "4f154669034b034ab357545c0ab6bab4821bc83fea85928d175ed3d30af7e2e6",
+      "rewrites": [
+        {
+          "line": 7,
+          "kind": "line-edit",
+          "before": "from .fusion import FusionResult, NormalizedField, fuse_l3n",
+          "after": "# sync-ls4t：融合模块移到 streamfusion.fusion，避免 streamnormal 与 streamfusion 互相依赖（设计稿 3.2）"
+        },
+        {
+          "line": 27,
+          "kind": "line-edit",
+          "before": "    \"FusionResult\",",
+          "after": "    # \"FusionResult\",  sync-ls4t：见 streamfusion.fusion"
+        },
+        {
+          "line": 28,
+          "kind": "line-edit",
+          "before": "    \"NormalizedField\",",
+          "after": "    # \"NormalizedField\",  sync-ls4t：见 streamfusion.fusion"
+        },
+        {
+          "line": 34,
+          "kind": "line-edit",
+          "before": "    \"fuse_l3n\",",
+          "after": "    # \"fuse_l3n\",  sync-ls4t：见 streamfusion.fusion"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/_fit.py",
+      "target": "stream-normal/streamnormal/_fit.py",
+      "module": "streamnormal._fit",
+      "sourceSha256": "c3564f1dd5df7e7a0b39856696a0509d47eae612fb4b7c6ee226bc991dcf0a14",
+      "targetSha256": "c3564f1dd5df7e7a0b39856696a0509d47eae612fb4b7c6ee226bc991dcf0a14",
+      "rewrites": []
+    },
+    {
+      "source": "base/normalization/_validation.py",
+      "target": "stream-normal/streamnormal/_validation.py",
+      "module": "streamnormal._validation",
+      "sourceSha256": "e990f67f895a49f15a6d87f793ad0ef2b9f1ec4fbca77f2b9c21f32413dd6359",
+      "targetSha256": "3ad78f5138e72de1f74c145daad7ee5b5a6b62cbff334ca4d7a761cd7b75f305",
+      "rewrites": [
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.quality import QualityFlag",
+          "after": "from streamcore.quality import QualityFlag"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/angle.py",
+      "target": "stream-normal/streamnormal/angle.py",
+      "module": "streamnormal.angle",
+      "sourceSha256": "5f808db6c6110025f8578112375a4d09d9f9567dfabce4dca87e54579f12ee74",
+      "targetSha256": "ac75c1c4f320f5643c22c1d59f655fbbe3664bf5d265e31b3c3469569535a643",
+      "rewrites": [
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.files import read_npz_payload, write_npz_atomic",
+          "after": "from streamcore.files import read_npz_payload, write_npz_atomic"
+        },
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.quality import usable",
+          "after": "from streamcore.quality import usable"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/annual.py",
+      "target": "stream-normal/streamnormal/annual.py",
+      "module": "streamnormal.annual",
+      "sourceSha256": "2517967418d333561062fd9f851f728a6b9d8e7cdbeeccb532ac403892984cc8",
+      "targetSha256": "4704071fe4799175e8b6ac1cd274dd1bd0d7608b595c990d997e158dcb2b76ae",
+      "rewrites": [
+        {
+          "line": 16,
+          "kind": "import-head",
+          "before": "from base.quality import usable",
+          "after": "from streamcore.quality import usable"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/downscale.py",
+      "target": "stream-normal/streamnormal/downscale.py",
+      "module": "streamnormal.downscale",
+      "sourceSha256": "280b3857ec518a467f294c831cdca6d2ae294308dd21748dff8a4136fc93e95f",
+      "targetSha256": "118bae110cdaf46ae92a2930a59aa14823845cd4f48fc1be11783610a076f333",
+      "rewrites": [
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.quality import QualityFlag, usable",
+          "after": "from streamcore.quality import QualityFlag, usable"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/fusion.py",
+      "target": "stream-fusion/streamfusion/fusion.py",
+      "module": "streamfusion.fusion",
+      "sourceSha256": "95978686568285fb3d1c2c08d21f7409f8854287560e04ed2bf944adb16a219b",
+      "targetSha256": "7509788d5de16b473f88613d73488ea16cc69a8bd790a0729b369f3f2841f02d",
+      "rewrites": [
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.quality import QualityFlag, new_flags, set_flag, usable",
+          "after": "from streamcore.quality import QualityFlag, new_flags, set_flag, usable"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.files import read_npz_payload, write_npz_atomic",
+          "after": "from streamcore.files import read_npz_payload, write_npz_atomic"
+        },
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 14,
+          "kind": "import-head",
+          "before": "from .profile import NormalizationProfile",
+          "after": "from streamnormal.profile import NormalizationProfile"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/kernels.py",
+      "target": "stream-normal/streamnormal/kernels.py",
+      "module": "streamnormal.kernels",
+      "sourceSha256": "869e2771ef76e9c887066f7ab2c74d5863a69a0969ac2814fa8ef268ed70eae0",
+      "targetSha256": "836b8e5e6e83f0a8dd54451f6108f6d4e168a98e6a905a83cd6eb3c26336c0b2",
+      "rewrites": [
+        {
+          "line": 17,
+          "kind": "import-split",
+          "before": "from base import kernel as legacy",
+          "after": "from streamnormal import kernel as legacy"
+        },
+        {
+          "line": 18,
+          "kind": "import-head",
+          "before": "from base.quality import usable",
+          "after": "from streamcore.quality import usable"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/profile.py",
+      "target": "stream-normal/streamnormal/profile.py",
+      "module": "streamnormal.profile",
+      "sourceSha256": "db602eafe149bff46af90da7b1931abd7027cd907fb6dad156c1fbe72f8e8325",
+      "targetSha256": "db602eafe149bff46af90da7b1931abd7027cd907fb6dad156c1fbe72f8e8325",
+      "rewrites": []
+    },
+    {
+      "source": "base/normalization/raster.py",
+      "target": "stream-normal/streamnormal/raster.py",
+      "module": "streamnormal.raster",
+      "sourceSha256": "f4a4b375cedc5729ae79515fb92d49364e6dfad8f5f5ce382a0e490a35addb39",
+      "targetSha256": "ce0d9bc8a0ab56567178fe7d99e49a89b6dba7c5282a1aca67b5bfe4325e9fc5",
+      "rewrites": [
+        {
+          "line": 8,
+          "kind": "import-head",
+          "before": "from base.quality import QualityFlag, usable",
+          "after": "from streamcore.quality import QualityFlag, usable"
+        },
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.raster import _gdal, write_raster",
+          "after": "from streamcore.raster import _gdal, write_raster"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/sensor.py",
+      "target": "stream-normal/streamnormal/sensor.py",
+      "module": "streamnormal.sensor",
+      "sourceSha256": "702c0191d0b052addb5d2a99f669ea5fe6a405b8273ff619e475e5bceacd3bd1",
+      "targetSha256": "2aa0d60c4c17c20a240b56bbc75d7a529ad25ae0ca4e42f4700071cd9b313c05",
+      "rewrites": [
+        {
+          "line": 8,
+          "kind": "import-head",
+          "before": "from base.files import read_npz_payload, write_npz_atomic",
+          "after": "from streamcore.files import read_npz_payload, write_npz_atomic"
+        },
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/space.py",
+      "target": "stream-normal/streamnormal/space.py",
+      "module": "streamnormal.space",
+      "sourceSha256": "0064c5695f8341a9a3cf9413da5ca5e6358b356fd9310fe8855355f4d781a514",
+      "targetSha256": "de0ca99fe1863ae96192c245a4741706a26c602618474c87f081d3bfbf5d8fe0",
+      "rewrites": [
+        {
+          "line": 7,
+          "kind": "import-head",
+          "before": "from base.files import read_npz_payload, write_npz_atomic",
+          "after": "from streamcore.files import read_npz_payload, write_npz_atomic"
+        },
+        {
+          "line": 8,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.quality import QualityFlag, set_flag, usable",
+          "after": "from streamcore.quality import QualityFlag, set_flag, usable"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/time.py",
+      "target": "stream-normal/streamnormal/time.py",
+      "module": "streamnormal.time",
+      "sourceSha256": "535f51cae57b28bca011699d996b3c1c36de37d7930b0d0f18cf2af24b2ef0d6",
+      "targetSha256": "c2b6df2c96063d382f4777dc34be78ce085a22f18b8c0d8a703876f54f5e9a1f",
+      "rewrites": [
+        {
+          "line": 8,
+          "kind": "import-head",
+          "before": "from base.files import read_npz_payload, write_npz_atomic",
+          "after": "from streamcore.files import read_npz_payload, write_npz_atomic"
+        },
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.quality import usable",
+          "after": "from streamcore.quality import usable"
+        }
+      ]
+    },
+    {
+      "source": "base/normalization/workbench.py",
+      "target": "stream-normal/streamnormal/workbench.py",
+      "module": "streamnormal.workbench",
+      "sourceSha256": "d25c51ac0fc6905a79614fcfec90b02ede7343f155cbcc46b38f4dabf6d75fbe",
+      "targetSha256": "d25c51ac0fc6905a79614fcfec90b02ede7343f155cbcc46b38f4dabf6d75fbe",
+      "rewrites": []
+    },
+    {
+      "source": "base/parameters.py",
+      "target": "stream-core/streamcore/parameters.py",
+      "module": "streamcore.parameters",
+      "sourceSha256": "f3b61b01568d963871a8ba443d328477f9a364fd6aa5312483faca8dd7be3ea8",
+      "targetSha256": "f3b61b01568d963871a8ba443d328477f9a364fd6aa5312483faca8dd7be3ea8",
+      "rewrites": []
+    },
+    {
+      "source": "base/product.py",
+      "target": "stream-core/streamcore/product.py",
+      "module": "streamcore.product",
+      "sourceSha256": "8705aaaca66b7bcfd2421198d0050a6d0b5f4c8a5e1d0c0c883a665fdc41bb74",
+      "targetSha256": "8705aaaca66b7bcfd2421198d0050a6d0b5f4c8a5e1d0c0c883a665fdc41bb74",
+      "rewrites": []
+    },
+    {
+      "source": "base/quality.py",
+      "target": "stream-core/streamcore/quality.py",
+      "module": "streamcore.quality",
+      "sourceSha256": "746201ea3278083ab426014fd1377000ee4119744a50e41a6797f77f08b382e3",
+      "targetSha256": "746201ea3278083ab426014fd1377000ee4119744a50e41a6797f77f08b382e3",
+      "rewrites": []
+    },
+    {
+      "source": "base/radiometry.py",
+      "target": "stream-core/streamcore/radiometry.py",
+      "module": "streamcore.radiometry",
+      "sourceSha256": "93edab1406ac8e2726f79df41a0b9355564d0ce5f12e2d5dc06f92a40af2df3e",
+      "targetSha256": "93edab1406ac8e2726f79df41a0b9355564d0ce5f12e2d5dc06f92a40af2df3e",
+      "rewrites": []
+    },
+    {
+      "source": "base/raster.py",
+      "target": "stream-core/streamcore/raster.py",
+      "module": "streamcore.raster",
+      "sourceSha256": "03bd23b9417ba538240482baf71a48a95c978948d7a4f42dabc33f253abe03b8",
+      "targetSha256": "03bd23b9417ba538240482baf71a48a95c978948d7a4f42dabc33f253abe03b8",
+      "rewrites": []
+    },
+    {
+      "source": "base/rt/__init__.py",
+      "target": "stream-inv/streaminv/rt/__init__.py",
+      "module": "streaminv.rt",
+      "sourceSha256": "4a71d1320798b9e5f204a96c648777e0e760f79f79ba99ee7b553fff3ebbb97b",
+      "targetSha256": "4a71d1320798b9e5f204a96c648777e0e760f79f79ba99ee7b553fff3ebbb97b",
+      "rewrites": []
+    },
+    {
+      "source": "base/rt/emissivity.py",
+      "target": "stream-inv/streaminv/rt/emissivity.py",
+      "module": "streaminv.rt.emissivity",
+      "sourceSha256": "7ffa58e37d98e418420ad0a8b5bdab0cc0eeb9b2c023294734de32313172039b",
+      "targetSha256": "d41da332858d4535621473a09e98f8618b952a5d9cbe89cfa60d42579f358a19",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.rt.scatter import multiple_scattering_analytical_sunlit",
+          "after": "from streaminv.rt.scatter import multiple_scattering_analytical_sunlit"
+        }
+      ]
+    },
+    {
+      "source": "base/rt/gap.py",
+      "target": "stream-inv/streaminv/rt/gap.py",
+      "module": "streaminv.rt.gap",
+      "sourceSha256": "7ae92bcc95076896561a7a4f7b149930727c2cdda4fef9273be865c360e30d35",
+      "targetSha256": "7ae92bcc95076896561a7a4f7b149930727c2cdda4fef9273be865c360e30d35",
+      "rewrites": []
+    },
+    {
+      "source": "base/rt/hom.py",
+      "target": "stream-inv/streaminv/rt/hom.py",
+      "module": "streaminv.rt.hom",
+      "sourceSha256": "52151286e038b5769f9248fe80a7e4b08d85b7a8e330c2169f878d0d25e0dfac",
+      "targetSha256": "d151072bc0785e7af1f40ead6a0480c7f9a61e9147974a84b0ee762e2e9f6fd0",
+      "rewrites": [
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.rt.emissivity import emissivity_direct, emissivity_scatter_analytical",
+          "after": "from streaminv.rt.emissivity import emissivity_direct, emissivity_scatter_analytical"
+        },
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.rt.physicsF import inv_planck, planck",
+          "after": "from streaminv.rt.physicsF import inv_planck, planck"
+        },
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.rt.proportion import proportion_bidirectional_hom_one",
+          "after": "from streaminv.rt.proportion import proportion_bidirectional_hom_one"
+        },
+        {
+          "line": 12,
+          "kind": "import-head",
+          "before": "from base.rt.radiance import radiance_direct, radiance_scatter",
+          "after": "from streaminv.rt.radiance import radiance_direct, radiance_scatter"
+        }
+      ]
+    },
+    {
+      "source": "base/rt/hotspot.py",
+      "target": "stream-inv/streaminv/rt/hotspot.py",
+      "module": "streaminv.rt.hotspot",
+      "sourceSha256": "f7ac4f7babc1a4ceed03925675e2179f19d143c417244e5717344c07a50fdeb8",
+      "targetSha256": "f7ac4f7babc1a4ceed03925675e2179f19d143c417244e5717344c07a50fdeb8",
+      "rewrites": []
+    },
+    {
+      "source": "base/rt/physicsF.py",
+      "target": "stream-inv/streaminv/rt/physicsF.py",
+      "module": "streaminv.rt.physicsF",
+      "sourceSha256": "0453423d90c6bd10536c34dd79246f8f4ac7f0a891aadb230ec88d81da6a9519",
+      "targetSha256": "0453423d90c6bd10536c34dd79246f8f4ac7f0a891aadb230ec88d81da6a9519",
+      "rewrites": []
+    },
+    {
+      "source": "base/rt/proportion.py",
+      "target": "stream-inv/streaminv/rt/proportion.py",
+      "module": "streaminv.rt.proportion",
+      "sourceSha256": "73d401425c68600f1078134aaf11db809506f97f0cfcdcf8d0629c13cad3110e",
+      "targetSha256": "d813b8d920c178f50246651ce96678449d4c0218e65031b5e74ddb2397f29c93",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.rt.gap import gap_probability_hom_analytical",
+          "after": "from streaminv.rt.gap import gap_probability_hom_analytical"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.rt.hotspot import hotspot_analytical, hotspot_layer",
+          "after": "from streaminv.rt.hotspot import hotspot_analytical, hotspot_layer"
+        }
+      ]
+    },
+    {
+      "source": "base/rt/radiance.py",
+      "target": "stream-inv/streaminv/rt/radiance.py",
+      "module": "streaminv.rt.radiance",
+      "sourceSha256": "cf4d34f81aa3b7d2d42aaeeb5ce1a553050eb2224e7935dbe0cd607b55785ced",
+      "targetSha256": "cf4d34f81aa3b7d2d42aaeeb5ce1a553050eb2224e7935dbe0cd607b55785ced",
+      "rewrites": []
+    },
+    {
+      "source": "base/rt/scatter.py",
+      "target": "stream-inv/streaminv/rt/scatter.py",
+      "module": "streaminv.rt.scatter",
+      "sourceSha256": "5c0ffa914eec4f835e7f6aad35a9c9bd8fdbe03bfd644d631e08ef6d43f48a7b",
+      "targetSha256": "7ee2a8decebdd20aab5092fe9cddfe0dab0ea9f8570707ea2f4b977eab1706e1",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.rt.gap import gap_probability_hom_analytical, gap_probability_hom_hemisphere_analytical",
+          "after": "from streaminv.rt.gap import gap_probability_hom_analytical, gap_probability_hom_hemisphere_analytical"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.rt.hotspot import hotspot_vegetation_volume",
+          "after": "from streaminv.rt.hotspot import hotspot_vegetation_volume"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/__init__.py",
+      "target": "stream-sensors/streamsensors/slstr/__init__.py",
+      "module": "streamsensors.slstr",
+      "sourceSha256": "1d962edb03f0ec53ce99c194b635a941121ab3aa92ad0b019cab2cb1e298a50e",
+      "targetSha256": "1d962edb03f0ec53ce99c194b635a941121ab3aa92ad0b019cab2cb1e298a50e",
+      "rewrites": []
+    },
+    {
+      "source": "base/slstr/slstr_data.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_data.py",
+      "module": "streamsensors.slstr.slstr_data",
+      "sourceSha256": "c4cadfac0bd68f4d87310fabbf21e0ba7d3d7f32da9aff6772e7749042eed1ab",
+      "targetSha256": "e61aa9e3c1f2f0d1327047eac696470630b47cab0e517ddeb2969b0ff9cd6021",
+      "rewrites": [
+        {
+          "line": 747,
+          "kind": "import-head",
+          "before": "    from base.product import ProductMetadata, TemperatureProduct",
+          "after": "    from streamcore.product import ProductMetadata, TemperatureProduct"
+        },
+        {
+          "line": 802,
+          "kind": "import-head",
+          "before": "    from base.slstr.slstr_unzip import slstr_unzip as run_stage",
+          "after": "    from streamsensors.slstr.slstr_unzip import slstr_unzip as run_stage"
+        },
+        {
+          "line": 816,
+          "kind": "import-head",
+          "before": "    from base.slstr.slstr_extract import slstr_extract as run_stage",
+          "after": "    from streamsensors.slstr.slstr_extract import slstr_extract as run_stage"
+        },
+        {
+          "line": 829,
+          "kind": "import-head",
+          "before": "    from base.slstr.slstr_reconstruct import slstr_reconstruct as run_stage",
+          "after": "    from streamsensors.slstr.slstr_reconstruct import slstr_reconstruct as run_stage"
+        },
+        {
+          "line": 845,
+          "kind": "import-head",
+          "before": "    from base.slstr.slstr_project import slstr_project as run_stage",
+          "after": "    from streamsensors.slstr.slstr_project import slstr_project as run_stage"
+        },
+        {
+          "line": 866,
+          "kind": "import-head",
+          "before": "    from base.slstr.slstr_merge import slstr_merge as run_stage",
+          "after": "    from streamsensors.slstr.slstr_merge import slstr_merge as run_stage"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_extract.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_extract.py",
+      "module": "streamsensors.slstr.slstr_extract",
+      "sourceSha256": "0ce0db73fdb69bb98b2c9943ee58cea24df0543698d46e1b9343c8fc5f6b6887",
+      "targetSha256": "299af9111b25753abc993101868e4e0bbc0221b8bd74c56c70492cc7b0f41510",
+      "rewrites": [
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_data import extract_native_product, write_extracted_product",
+          "after": "from streamsensors.slstr.slstr_data import extract_native_product, write_extracted_product"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_grid.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_grid.py",
+      "module": "streamsensors.slstr.slstr_grid",
+      "sourceSha256": "4f8c92189c0fbf57dcc8cd44203d7189697721e6688cfde253f54c3f80170c0a",
+      "targetSha256": "4f8c92189c0fbf57dcc8cd44203d7189697721e6688cfde253f54c3f80170c0a",
+      "rewrites": []
+    },
+    {
+      "source": "base/slstr/slstr_lsct2_batch.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_lsct2_batch.py",
+      "module": "streamsensors.slstr.slstr_lsct2_batch",
+      "sourceSha256": "c770266bbac79ae1a143445857fc16203c4e99853999441808a5c589969de401",
+      "targetSha256": "1eb1c1428121f874dcc6e518da9bcb1420b828cce782b74c11b7771cf354dbcc",
+      "rewrites": [
+        {
+          "line": 6,
+          "kind": "optional",
+          "before": "from numba import njit",
+          "after": "from streamcore.optional import optional_attr; njit = optional_attr('numba', 'njit', 'SLSTR 批量组分温度的 numba 加速；缺失时退回纯 Python（结果相同，较慢）', fallback='passthrough_decorator')"
+        },
+        {
+          "line": 8,
+          "kind": "import-head",
+          "before": "from base.radiometry import planck_c1, planck_c2",
+          "after": "from streamcore.radiometry import planck_c1, planck_c2"
+        },
+        {
+          "line": 9,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_0 as v20",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_0 as v20"
+        },
+        {
+          "line": 10,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_1 as v21",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_1 as v21"
+        },
+        {
+          "line": 11,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_2 as v22",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_2 as v22"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_lsct2_scene.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_lsct2_scene.py",
+      "module": "streamsensors.slstr.slstr_lsct2_scene",
+      "sourceSha256": "abb4290a163a9db371ecf80d9368764534183d0e9b2045fd4705eb7e9598a97b",
+      "targetSha256": "a62ae6f4f4b700aefdac2ee94d2519035bb6c48fc4da7d688f05ef390019549e",
+      "rewrites": [
+        {
+          "line": 34,
+          "kind": "import-head",
+          "before": "from base.files import read_txt_array",
+          "after": "from streamcore.files import read_txt_array"
+        },
+        {
+          "line": 35,
+          "kind": "import-head",
+          "before": "from base.lsct import cal_fvc_from_lai",
+          "after": "from streaminv.lsct import cal_fvc_from_lai"
+        },
+        {
+          "line": 36,
+          "kind": "import-head",
+          "before": "from base.radiometry import planck",
+          "after": "from streamcore.radiometry import planck"
+        },
+        {
+          "line": 37,
+          "kind": "import-head",
+          "before": "from base.spatial import geo2imagexy, lonlat2geo",
+          "after": "from streamsensors.spatial import geo2imagexy, lonlat2geo"
+        },
+        {
+          "line": 38,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_0 as v20",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_0 as v20"
+        },
+        {
+          "line": 39,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_1 as v21",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_1 as v21"
+        },
+        {
+          "line": 40,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_2 as v22",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_2 as v22"
+        },
+        {
+          "line": 41,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_lsct2_v2_0 import MAX_WINDOW_CONDITION, TEMPERATURE_RANGE_K, WL",
+          "after": "from streamsensors.slstr.slstr_lsct2_v2_0 import MAX_WINDOW_CONDITION, TEMPERATURE_RANGE_K, WL"
+        },
+        {
+          "line": 42,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_scene_skip import is_useless, load_scene_skip",
+          "after": "from streamsensors.slstr.slstr_scene_skip import is_useless, load_scene_skip"
+        },
+        {
+          "line": 43,
+          "kind": "import-head",
+          "before": "from base.slstr.swath import (",
+          "after": "from streamsensors.slstr.swath import ("
+        },
+        {
+          "line": 402,
+          "kind": "import-head",
+          "before": "        from base.slstr.slstr_lsct2_batch import fit_swath",
+          "after": "        from streamsensors.slstr.slstr_lsct2_batch import fit_swath"
+        },
+        {
+          "line": 742,
+          "kind": "import-head",
+          "before": "        from base.slstr.slstr_lsct2_batch import fit_swath",
+          "after": "        from streamsensors.slstr.slstr_lsct2_batch import fit_swath"
+        },
+        {
+          "line": 613,
+          "kind": "single-reference",
+          "id": "single-ref-1-lsct2-cli-version",
+          "reason": "单一参考原则：StreamStudio 的两组分温度只有 SLSTR2.2，批处理命令行 batch_cli 不再提供 2.0 / 2.1 / all 的版本选择（--version 只接受 2.2，缺省也是 2.2）。只改命令行参数这两行，算法函数不动；2.1 的代码是 2.2 的组成部分，2.0 的窗口入口与共用代码同在 slstr_lsct2_v2_0.py，仍保留",
+          "before": "    ap.add_argument(\"--version\", choices=(*METHOD_SOLVERS, \"all\"), default=default_method,\n                    help=\"2.0 window, 2.1 center MAP, 2.2 hard temperature gap, or all in one pass\")\n",
+          "after": "    ap.add_argument(\"--version\", choices=(\"2.2\",), default=\"2.2\",  # StreamStudio 2026-12-06 单一参考 single-ref-1：只保留 SLSTR2.2\n                    help=\"SLSTR2.2 only (StreamStudio keeps a single reference): center MAP with the hard temperature gap\")\n"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_lsct2_v2_0.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_lsct2_v2_0.py",
+      "module": "streamsensors.slstr.slstr_lsct2_v2_0",
+      "sourceSha256": "137784b3dd45055701a01110b70c1df10b2121af13cb4c386c0cdabb06daed7c",
+      "targetSha256": "4a702e0f0b9171e7209211eb913152baf9d8003e8b0b500117ceee03cedd65f4",
+      "rewrites": [
+        {
+          "line": 15,
+          "kind": "import-head",
+          "before": "from base.radiometry import inv_planck, planck",
+          "after": "from streamcore.radiometry import inv_planck, planck"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_lsct2_v2_1.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_lsct2_v2_1.py",
+      "module": "streamsensors.slstr.slstr_lsct2_v2_1",
+      "sourceSha256": "256ebe2262c29788583261f22c1f60b5220ec28e525299acf5de75e580b96c17",
+      "targetSha256": "22dfe423175cba82914eaf2bf383d1133280fb0b66acf680aceb82346f2313dd",
+      "rewrites": [
+        {
+          "line": 12,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_0 as v20",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_0 as v20"
+        },
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_lsct2_v2_0 import planck_slope",
+          "after": "from streamsensors.slstr.slstr_lsct2_v2_0 import planck_slope"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_lsct2_v2_2.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_lsct2_v2_2.py",
+      "module": "streamsensors.slstr.slstr_lsct2_v2_2",
+      "sourceSha256": "183ba09e2e91ae01fd62352ad80c3f1ec32913788b59c348784b503edfb54bae",
+      "targetSha256": "1271b1c71aff30752c5929b78b2dc25f8e16839653ed6a0ff355e70d5e57924f",
+      "rewrites": [
+        {
+          "line": 13,
+          "kind": "import-head",
+          "before": "from base.radiometry import planck",
+          "after": "from streamcore.radiometry import planck"
+        },
+        {
+          "line": 14,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_0 as v20",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_0 as v20"
+        },
+        {
+          "line": 15,
+          "kind": "import-split",
+          "before": "from base.slstr import slstr_lsct2_v2_1 as v21",
+          "after": "from streamsensors.slstr import slstr_lsct2_v2_1 as v21"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_lst.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_lst.py",
+      "module": "streamsensors.slstr.slstr_lst",
+      "sourceSha256": "2d4d1a315730c1dfc615f0e101b5613560842a831442e3c87be939beae05c2b2",
+      "targetSha256": "bbe2cafdcb28667ec26f44d0514469a93fed9e8d2c7717da44f5459ee8b438c4",
+      "rewrites": [
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.calibration import (",
+          "after": "from streaminv.calibration import ("
+        },
+        {
+          "line": 14,
+          "kind": "import-head",
+          "before": "from base.lst import DualChannelObservation, SplitWindowResult, retrieve_dual_channel_lst",
+          "after": "from streaminv.lst import DualChannelObservation, SplitWindowResult, retrieve_dual_channel_lst"
+        },
+        {
+          "line": 15,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 16,
+          "kind": "import-head",
+          "before": "from base.product import ProductLevel, ProductMetadata, TemperatureProduct",
+          "after": "from streamcore.product import ProductLevel, ProductMetadata, TemperatureProduct"
+        },
+        {
+          "line": 17,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_data import SlstrDataProduct, add_lst_auxiliary, read_data_product, write_lst_product",
+          "after": "from streamsensors.slstr.slstr_data import SlstrDataProduct, add_lst_auxiliary, read_data_product, write_lst_product"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_merge.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_merge.py",
+      "module": "streamsensors.slstr.slstr_merge",
+      "sourceSha256": "652ed44b9c725d42c57f3bad44217bc4e8d492ecba32608ce6da3db46f934836",
+      "targetSha256": "d2a611cd2f1997456d8b3fdf34b9a75c6bae653464c638c9e6021136d6c2f8fb",
+      "rewrites": [
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.spatial import mosaic_observations",
+          "after": "from streamsensors.spatial import mosaic_observations"
+        },
+        {
+          "line": 7,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_data import read_data_product, write_data_product",
+          "after": "from streamsensors.slstr.slstr_data import read_data_product, write_data_product"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_project.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_project.py",
+      "module": "streamsensors.slstr.slstr_project",
+      "sourceSha256": "68a51b9c1596d4223728e9ba11554f746bc5faae3d0f4fad5d1008283019852b",
+      "targetSha256": "3f585ebcb437ae5582adf6b72491017b3f5809537c990b34bc5ee27850834d40",
+      "rewrites": [
+        {
+          "line": 7,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 8,
+          "kind": "import-head",
+          "before": "from base.normalization.space import aggregate_to_grid",
+          "after": "from streamnormal.space import aggregate_to_grid"
+        },
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_data import LST_AUXILIARY_FIELDS, SlstrDataProduct, read_data_product, write_data_product",
+          "after": "from streamsensors.slstr.slstr_data import LST_AUXILIARY_FIELDS, SlstrDataProduct, read_data_product, write_data_product"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_reconstruct.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_reconstruct.py",
+      "module": "streamsensors.slstr.slstr_reconstruct",
+      "sourceSha256": "7f30b6224f8d615c5ae5ca94d30564c6e4e4b6771690f1f54f074c8f08635155",
+      "targetSha256": "13f8c9ffcba7253ca4f5fba6afaf3ea06c4f38554bb099c1332c134abd8644c2",
+      "rewrites": [
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_data import read_extracted_product, reconstruct_product, write_data_product",
+          "after": "from streamsensors.slstr.slstr_data import read_extracted_product, reconstruct_product, write_data_product"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_region.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_region.py",
+      "module": "streamsensors.slstr.slstr_region",
+      "sourceSha256": "0e335507839457af1ad512e7b4d9793d168cafaeae3c92963d546c89455d5bc9",
+      "targetSha256": "32960ab6d9554cebba91d2267b6a8dfd02f63f2e07c6ac215bef80dbf25daee8",
+      "rewrites": [
+        {
+          "line": 9,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.spatial import (",
+          "after": "from streamsensors.spatial import ("
+        },
+        {
+          "line": 16,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_data import (",
+          "after": "from streamsensors.slstr.slstr_data import ("
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/slstr_scene_skip.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_scene_skip.py",
+      "module": "streamsensors.slstr.slstr_scene_skip",
+      "sourceSha256": "c8058b4fc1daf2b87bdeff1726529d70940c1d8bf1a9f3d25e872a73fec88359",
+      "targetSha256": "c8058b4fc1daf2b87bdeff1726529d70940c1d8bf1a9f3d25e872a73fec88359",
+      "rewrites": []
+    },
+    {
+      "source": "base/slstr/slstr_unzip.py",
+      "target": "stream-sensors/streamsensors/slstr/slstr_unzip.py",
+      "module": "streamsensors.slstr.slstr_unzip",
+      "sourceSha256": "a2f5d28975f8ab5cec4131e2e540225e6b3d1139d8b45d38fa8e295982f1da46",
+      "targetSha256": "7baea8a5a615b8cc97294ffc394ebcbc2609cbe8806e25b5a94e373270662b5d",
+      "rewrites": [
+        {
+          "line": 10,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 11,
+          "kind": "import-head",
+          "before": "from base.slstr.slstr_data import unpack_archive",
+          "after": "from streamsensors.slstr.slstr_data import unpack_archive"
+        }
+      ]
+    },
+    {
+      "source": "base/slstr/swath.py",
+      "target": "stream-sensors/streamsensors/slstr/swath.py",
+      "module": "streamsensors.slstr.swath",
+      "sourceSha256": "855bc9346f3e0311d3d09a89f8b841a4caba0d9e6db3967a0eacf9ad9d33f5b1",
+      "targetSha256": "855bc9346f3e0311d3d09a89f8b841a4caba0d9e6db3967a0eacf9ad9d33f5b1",
+      "rewrites": []
+    },
+    {
+      "source": "base/spatial.py",
+      "target": "stream-sensors/streamsensors/spatial.py",
+      "module": "streamsensors.spatial",
+      "sourceSha256": "3c6ea28f2e4dd40c5df0249922e5c1c84c53d4ba67a05ec3b49a246c8bdedfcc",
+      "targetSha256": "ab598c984e1d952d3010580842c4ffa39b711e2855f84bea81c342cb5c460d57",
+      "rewrites": [
+        {
+          "line": 16,
+          "kind": "import-head",
+          "before": "from .product import TemperatureProduct",
+          "after": "from streamcore.product import TemperatureProduct"
+        },
+        {
+          "line": 17,
+          "kind": "import-head",
+          "before": "from .quality import QualityFlag, usable",
+          "after": "from streamcore.quality import QualityFlag, usable"
+        },
+        {
+          "line": 449,
+          "kind": "import-head",
+          "before": "from base.raster import getSRSPair",
+          "after": "from streamcore.raster import getSRSPair"
+        }
+      ]
+    },
+    {
+      "source": "base/stream_era5.py",
+      "target": "stream-core/streamcore/stream_era5.py",
+      "module": "streamcore.stream_era5",
+      "sourceSha256": "1e031b11b977fa4f2ab389cc558f5a08a61cebe3b709a82f0f06c1204f243fef",
+      "targetSha256": "1e031b11b977fa4f2ab389cc558f5a08a61cebe3b709a82f0f06c1204f243fef",
+      "rewrites": []
+    },
+    {
+      "source": "base/stream_exchange.py",
+      "target": "stream-core/streamcore/stream_exchange.py",
+      "module": "streamcore.stream_exchange",
+      "sourceSha256": "5b4cd2512d9f143cb8029e9bc287fce050a7238db9481f6e0927967f56f24bed",
+      "targetSha256": "5b4cd2512d9f143cb8029e9bc287fce050a7238db9481f6e0927967f56f24bed",
+      "rewrites": []
+    },
+    {
+      "source": "base/viirs/__init__.py",
+      "target": "stream-sensors/streamsensors/viirs/__init__.py",
+      "module": "streamsensors.viirs",
+      "sourceSha256": "034b82d461499afe30bf1aadf10fae9c7ffd680c01e6e4e1e966f408f670ed97",
+      "targetSha256": "034b82d461499afe30bf1aadf10fae9c7ffd680c01e6e4e1e966f408f670ed97",
+      "rewrites": []
+    },
+    {
+      "source": "base/viirs/viirs_data.py",
+      "target": "stream-sensors/streamsensors/viirs/viirs_data.py",
+      "module": "streamsensors.viirs.viirs_data",
+      "sourceSha256": "b21a144bc142ae8a1d829d430f86d31ec34440e6c5bbcd9b6cd33b0b1db04c00",
+      "targetSha256": "fbe2820f2b6562300ffe9c5a6955d302e1e153dbeac05cac8745b14d565f2c48",
+      "rewrites": [
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import (",
+          "after": "from streamsensors.dual_thermal import ("
+        }
+      ]
+    },
+    {
+      "source": "base/viirs/viirs_extract.py",
+      "target": "stream-sensors/streamsensors/viirs/viirs_extract.py",
+      "module": "streamsensors.viirs.viirs_extract",
+      "sourceSha256": "477d69c430cab64777780dd82bb55db37c63e8ef021a6e4eae7558fe12c15193",
+      "targetSha256": "c851174d2df84445ca2c46b606ab9050bd6e36567fb9342bd97e5a555bbe923d",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import extract_sensor_products",
+          "after": "from streamsensors.dual_thermal import extract_sensor_products"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.viirs.viirs_data import SPEC, ViirsDataProduct",
+          "after": "from streamsensors.viirs.viirs_data import SPEC, ViirsDataProduct"
+        }
+      ]
+    },
+    {
+      "source": "base/viirs/viirs_lst.py",
+      "target": "stream-sensors/streamsensors/viirs/viirs_lst.py",
+      "module": "streamsensors.viirs.viirs_lst",
+      "sourceSha256": "e6555aa1aeb5a8c50d23b6825c789e1ba1ebe58f72a223e13aa5e9d93409c05a",
+      "targetSha256": "6065d15e6ffa8fcf68c3e98495270e91fa301bfc821f96a3f8c81187427c4941",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import produce_sensor_lst, retrieve_sensor_lst, retrieve_sensor_years",
+          "after": "from streamsensors.dual_thermal import produce_sensor_lst, retrieve_sensor_lst, retrieve_sensor_years"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.viirs.viirs_data import SPEC, ViirsDataProduct",
+          "after": "from streamsensors.viirs.viirs_data import SPEC, ViirsDataProduct"
+        }
+      ]
+    },
+    {
+      "source": "base/viirs/viirs_merge.py",
+      "target": "stream-sensors/streamsensors/viirs/viirs_merge.py",
+      "module": "streamsensors.viirs.viirs_merge",
+      "sourceSha256": "59052fb6194f36616d23e3b66b2d9277bc0affbec705e5ec5b644645e67addbe",
+      "targetSha256": "4a448d9cfb9a933822b13bfd0714e96612434548879a789432e80637e0172824",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.viirs.viirs_data import SPEC, ViirsDataProduct",
+          "after": "from streamsensors.viirs.viirs_data import SPEC, ViirsDataProduct"
+        }
+      ]
+    },
+    {
+      "source": "base/viirs/viirs_project.py",
+      "target": "stream-sensors/streamsensors/viirs/viirs_project.py",
+      "module": "streamsensors.viirs.viirs_project",
+      "sourceSha256": "aaef4f87680cf01166395aea9c66c669c36c72b4b45e6d486e6b3876ad631047",
+      "targetSha256": "792b0b10bd98ef9848c3dd9c910c179424007d9748f5e9eb0f7d248a28bca24b",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import project_sensor_products",
+          "after": "from streamsensors.dual_thermal import project_sensor_products"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.parameters import require_parameters",
+          "after": "from streamcore.parameters import require_parameters"
+        },
+        {
+          "line": 5,
+          "kind": "import-head",
+          "before": "from base.spatial import project_observation",
+          "after": "from streamsensors.spatial import project_observation"
+        },
+        {
+          "line": 6,
+          "kind": "import-head",
+          "before": "from base.viirs.viirs_data import SPEC, ViirsDataProduct",
+          "after": "from streamsensors.viirs.viirs_data import SPEC, ViirsDataProduct"
+        }
+      ]
+    },
+    {
+      "source": "base/viirs/viirs_region.py",
+      "target": "stream-sensors/streamsensors/viirs/viirs_region.py",
+      "module": "streamsensors.viirs.viirs_region",
+      "sourceSha256": "38394e1940628cdf40f330469e9c2b47707345f0ce18de42cb2eb0b185562200",
+      "targetSha256": "9160e888c162aa138e6e0972e815cfc6f20779368b9a4a6f996ffcce720c8fc9",
+      "rewrites": [
+        {
+          "line": 3,
+          "kind": "import-head",
+          "before": "from base.dual_thermal import merge_sensor_data, merge_sensor_results",
+          "after": "from streamsensors.dual_thermal import merge_sensor_data, merge_sensor_results"
+        },
+        {
+          "line": 4,
+          "kind": "import-head",
+          "before": "from base.viirs.viirs_data import SPEC, ViirsDataProduct",
+          "after": "from streamsensors.viirs.viirs_data import SPEC, ViirsDataProduct"
+        }
+      ]
+    }
+  ],
+  "extraFiles": [
+    {
+      "source": "base/ahi/README.md",
+      "target": "stream-sensors/streamsensors/ahi/README.md",
+      "sourceSha256": "150db6b5f775e777cd4e26aa55230d08f081973383dc7ee93b32488e02c31236"
+    },
+    {
+      "source": "base/aster/README.md",
+      "target": "stream-sensors/streamsensors/aster/README.md",
+      "sourceSha256": "b6c93d6e139e63137487f6c9481a89b86cd0a094060a3f85b2339db1d104a83e"
+    },
+    {
+      "source": "base/modis/README.md",
+      "target": "stream-sensors/streamsensors/modis/README.md",
+      "sourceSha256": "518a11f42d298cb85d1f21d6edd823eeb8432827102a7bd68836f9e618c9ac67"
+    },
+    {
+      "source": "base/viirs/README.md",
+      "target": "stream-sensors/streamsensors/viirs/README.md",
+      "sourceSha256": "5b3cac1bb3e837a912c65c94674835b95567f1b0e4f1de2c23ede13c753668c5"
+    }
+  ]
+}

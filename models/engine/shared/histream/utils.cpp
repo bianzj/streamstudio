@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -729,7 +730,8 @@ bool Utils::isLeapYear(int year) {
 }
 
 // 作用：把年内日序 kdoy（1 起）换算为月（1..12）和日；闰年 2 月按 29 天。
-// 输入越界（平年 >365、闰年 >366 或 <1）时抛 std::runtime_error。
+// 2026-12-05 健壮优先：越界的日序（跨年序列的 366、367…，或从 0 起算的 0）不再抛异常中止运行，
+// 而是按一年的天数回绕到 [1, 365/366]（太阳位置按同一日历日计算），首次出现时在 stderr 告警一次。
 void Utils::calculateMonthAndDay(int kyear, int kdoy, int *kmonth, int *kday) {
     // 各个月的天数（平年）
     int daysInMonth[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
@@ -737,8 +739,16 @@ void Utils::calculateMonthAndDay(int kyear, int kdoy, int *kmonth, int *kday) {
     if (isLeapYear(kyear)) {
         daysInMonth[1] = 29;
     }
-    if (kdoy < 1 || kdoy > (isLeapYear(kyear) ? 366 : 365)) {
-        throw std::runtime_error("Day of year out of range: " + std::to_string(kdoy));
+    const int yearDays = isLeapYear(kyear) ? 366 : 365;
+    if (kdoy < 1 || kdoy > yearDays) {
+        const int wrapped = ((kdoy - 1) % yearDays + yearDays) % yearDays + 1;
+        static bool warned = false;
+        if (!warned) {
+            std::cerr << "stream-engine: warning: day of year " << kdoy << " is outside 1-" << yearDays
+                      << "; wrapped to " << wrapped << " for the solar position (further occurrences are not reported)\n";
+            warned = true;
+        }
+        kdoy = wrapped;
     }
     int dayOfYear = kdoy;
     int month = 0;

@@ -15,16 +15,18 @@
 // 关系：声明见 energy.h；调用 heat_conduction（G）、radiosity（长波吸收）、dual.h（自动微分）
 // 约定：温度 K，通量 W m-2，阻抗 s m-1，气压/水汽压 hPa，风速 m s-1；
 //       四组分温度限制在 [175, 380] K（冰雪类另有 273.15 K 上限，多余能量记为融化热汇）；
-//       1/L 限制在 ±5 m-1；收敛判据与最终验收阈值不同（见 PORTING.md“稳定度”）
+//       1/L 限制在 ±5 m-1；收敛判据与最终验收阈值不同（见 docs/stream-porting.md“稳定度”）
 // ==========================================================================
 
 #include "energy.h"
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/radiosity.h"
+#include "../shared/imaging/physics/structured_canopy.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace stream {
 
@@ -39,7 +41,7 @@ namespace {
 // 模块：能量平衡数值常数与收敛判据（数值取自 TIRTEB，README/PORTING 的描述需与此保持一致）。
 // 说明：kInnerResidual（组分能量残差 W m-2）、kGustTolerance（阵风显热 W m-2）、
 //       kStabilityAbsTol/RelTol（1/L 残差）是迭代中的收敛判据；kResidualThreshold
-//       等“最终验收”阈值比迭代判据宽（见 PORTING.md“稳定度”）。
+//       等“最终验收”阈值比迭代判据宽（见 docs/stream-porting.md“稳定度”）。
 constexpr double kCP = 1004.0;
 constexpr double kRd = 287.05;
 constexpr double kMAir = 28.96;
@@ -407,7 +409,7 @@ T stomatalResistanceT(const EnergySurface& surface, const T& leafTemperature, co
     const T ag = smallerRoot<T>(0.98, -(v + vs), v * vs);
     const T assimilation = ag - rd;
     T gs = 1.6 * assimilation * ppm2bar / ad::max(cs - ci, 1e-12);
-    // 下限：净同化 <= 0（夜间等）或非有限时 gs 取 stomatalG0，而不是 625000 s m-1（见 PORTING.md“气孔”）。
+    // 下限：净同化 <= 0（夜间等）或非有限时 gs 取 stomatalG0，而不是 625000 s m-1（见 docs/stream-porting.md“气孔”）。
     gs = ad::max(ad::isfinite(gs) ? gs : T(0.0), surface.stomatalG0);
     return (density / (kMAir * 1e-3)) / gs;
 }
@@ -470,7 +472,32 @@ BalancesT<T> balances(const EnergySurface& surface, const EnergyInputsT<T>& in, 
     const bool leaves = lai > 0.0;
 
     LongwaveAbsorptionT<T> longwave;
-    if (leaves) {
+    bool structuredLongwaveDone = false;
+    if constexpr (std::is_same_v<T, double>) {
+        // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形的长波（面元群互易交换，有叶无叶都走它）。
+        if (surface.longwave) {
+            const auto values = surface.longwave->absorbed(surface.leafEmissivity, in.soilEmissivity, forcing.longwave,
+                                                           in.soilSunlit, in.soilShaded, in.leafSunlit, in.leafShaded);
+            longwave.soilSun = values[0];
+            longwave.soilShade = values[1];
+            longwave.leafSun = values[2];
+            longwave.leafShade = values[3];
+            structuredLongwaveDone = true;
+        }
+        // 2026-12-06（TiRT 移植 T2）：垄行 / 树冠按 row3 / crown2 节点求全阶长波交换（tirteb_radiation.longwave）。
+        if (!structuredLongwaveDone && leaves && surface.structured) {
+            const auto values = structuredLongwave(surface.structured->nodes, surface.structured->layout, surface.leafEmissivity,
+                                                   in.soilEmissivity, forcing.longwave, in.soilSunlit, in.soilShaded,
+                                                   in.leafSunlit, in.leafShaded);
+            longwave.soilSun = values[0];
+            longwave.soilShade = values[1];
+            longwave.leafSun = values[2];
+            longwave.leafShade = values[3];
+            structuredLongwaveDone = true;
+        }
+    }
+    if (structuredLongwaveDone) {
+    } else if (leaves) {
         const HomCanopyT<T> nodes(lai);
         longwave = homLongwave<T>(nodes, T(surface.leafEmissivity), in.soilEmissivity, forcing.longwave,
                                   in.soilSunlit, in.soilShaded, in.leafSunlit, in.leafShaded, szaDeg, sunlit);
@@ -579,12 +606,14 @@ void fluxes(const EnergySurface& surface, const Forcing& forcing, const Shortwav
     solution.laiSunlit = laiSunlit;
     const auto leafWeightSun = lai > 0.0 ? laiSunlit / lai : 0.0;
     const auto leafWeightShade = lai > 0.0 ? laiShade / lai : 0.0;
-    const double sceneH = soilSunFraction * result.soilSunlit.sensible +
-                          (1.0 - soilSunFraction) * result.soilShaded.sensible +
+    // T3b：soilArea（统计锥地形的土壤表面积 / 水平面积）只乘土壤项；缺省 1.0 时 1.0 * x == x，结果逐位不变。
+    const double soilArea = surface.soilArea;
+    const double sceneH = soilArea * (soilSunFraction * result.soilSunlit.sensible +
+                                      (1.0 - soilSunFraction) * result.soilShaded.sensible) +
                           leafWeightSun * result.leafSunlit.sensible + leafWeightShade * result.leafShaded.sensible;
     solution.gustResidual = std::abs(sceneH - sceneSensible);
     solution.sceneSensible = sceneH;
-    solution.sceneMelt = soilSunFraction * result.soilSunlit.melt + (1.0 - soilSunFraction) * result.soilShaded.melt +
+    solution.sceneMelt = soilArea * (soilSunFraction * result.soilSunlit.melt + (1.0 - soilSunFraction) * result.soilShaded.melt) +
                          leafWeightSun * result.leafSunlit.melt + leafWeightShade * result.leafShaded.melt;
     solution.fluxes = result;
     double maximum;
@@ -686,6 +715,16 @@ void johansenSoilThermal(double saturatedMoisture, const T& moisture, T& conduct
     volumetricCapacity = (1.0 - porosity) * 2.0e6 + theta * 4.18e6;
 }
 
+// 2026-12-06（TiRT 移植 T5）：城市能量平衡复用的叶片气孔阻抗与湿空气密度（与四组分能量平衡同一实现）。
+double leafStomatalResistance(const EnergySurface& surface, double leafTemperature, double par, const Forcing& forcing,
+                              double soilMoisture)
+{
+    return stomatalResistanceT<double>(surface, leafTemperature, par, static_cast<double>(surface.leaf.vcmax), forcing,
+                                       airDensity(forcing), soilMoisture);
+}
+
+double moistAirDensity(const Forcing& forcing) { return airDensity(forcing); }
+
 template std::array<double, 4> energyResiduals<double>(const EnergySurface&, const EnergyInputsT<double>&,
                                                        const Forcing&, double, bool, double, const EnergyState&,
                                                        double, double);
@@ -777,7 +816,8 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
     // One joint iteration, at most maxIterations (default 50) in total: each pass evaluates the fluxes, takes a
     // damped Newton step on the four component temperatures, updates the convective-gust heat flux and relaxes
     // 1/L towards its Monin-Obukhov target. Converged when energy, gust and stability residuals are all small.
-    // maxStabilityIterations is accepted for compatibility only: temperature and 1/L share maxIterations (README).
+    // Temperature and 1/L share maxIterations; the old configuration key maxStabilityIterations is ignored with a warning
+    // (config.cpp).
     for (int iteration = 0; iteration < limit; ++iteration) {
         fluxes(surface, forcing, shortwave, szaDeg, sunlit, inverse, density, dtSeconds, state.sceneSensible,
                state, solution);
@@ -890,6 +930,125 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
         finalScore = finalEvaluation();
         closed = false;
     }
+    // 2026-12-06（TiRT 移植 T6）：联合求解后备（TiRT energy_solver.solve_coupled）。标量迭代与括号法都没有闭合时，
+    // 把四组分温度、阵风显热与 1/L 一起作为未知量，用有界 Levenberg–Marquardt（有限差分雅可比）求解
+    // [组分残差, H(x) − H, H(x) + ρcpTa/(κg)·u*³·(1/L)] = 0。没有开关：只对未闭合的节点启用（与 TiRT pipeline 相同），
+    // 已闭合的节点不受影响；结果更好（闭合或评分更低）才采用，否则恢复原估计。
+    bool jointUsed = false;
+    if (!closed && std::isfinite(finalScore + 0.0)) {
+        const bool closedBefore = closed;
+        const auto before = saveEstimate();
+        const double beforeScore = finalScore;
+        const int n = leaves ? 6 : 4;  // [Tls, Tlh,] Tss, Tsh, H, 1/L
+        const double coefficient = density * kCP * forcing.ta / (kVonKarman * kGravity);
+        const auto pack = [&]() {
+            std::array<double, 6> x{};
+            int k = 0;
+            if (leaves) { x[k++] = state.leafSunlit; x[k++] = state.leafShaded; }
+            x[k++] = state.soilSunlit; x[k++] = state.soilShaded; x[k++] = state.sceneSensible; x[k++] = inverse;
+            return x;
+        };
+        const auto unpack = [&](const std::array<double, 6>& x) {
+            int k = 0;
+            if (leaves) { state.leafSunlit = x[k++]; state.leafShaded = x[k++]; }
+            state.soilSunlit = x[k++]; state.soilShaded = x[k++]; state.sceneSensible = x[k++]; inverse = x[k++];
+        };
+        double lower[6], upper[6], scale[6];
+        for (int k = 0; k < n - 2; ++k) {
+            lower[k] = kComponentTemperatureMin;
+            upper[k] = surface.temperatureCap > 0.0 ? surface.temperatureCap : kComponentTemperatureMax;
+            scale[k] = 10.0;
+        }
+        lower[n - 2] = -1e6; upper[n - 2] = 1e6; scale[n - 2] = 100.0;
+        lower[n - 1] = -kMaxInverseObukhov; upper[n - 1] = kMaxInverseObukhov;
+        scale[n - 1] = std::max(std::abs(inverse), 0.1);
+        int evaluations = 0;
+        const auto residuals = [&](const std::array<double, 6>& x, std::array<double, 6>& r) {
+            unpack(x);
+            fluxes(surface, forcing, shortwave, szaDeg, sunlit, inverse, density, dtSeconds, state.sceneSensible, state, solution);
+            ++evaluations;
+            const auto& f = solution.fluxes;
+            int k = 0;
+            if (leaves) { r[k++] = f.leafSunlit.residual; r[k++] = f.leafShaded.residual; }
+            r[k++] = f.soilSunlit.residual; r[k++] = f.soilShaded.residual;
+            r[k++] = solution.sceneSensible - x[n - 2];
+            r[k++] = solution.sceneSensible + coefficient * std::pow(std::max(solution.aero.ustar, 1e-8), 3.0) * x[n - 1];
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i) sum += r[i] * r[i];
+            return std::isfinite(sum) ? sum : std::numeric_limits<double>::infinity();
+        };
+        std::array<double, 6> x = pack(), r{};
+        for (int k = 0; k < n; ++k) x[k] = std::clamp(x[k], lower[k], upper[k]);
+        double cost = residuals(x, r);
+        double lambda = 1e-3;
+        const int budget = 4 * std::max(1, surface.maxIterations);
+        while (evaluations < budget && std::isfinite(cost) && cost > 1e-10) {
+            // 有限差分雅可比（按尺度取步长），J 为 n×n。
+            double jacobian[6][6]{};
+            std::array<double, 6> rp{};
+            bool ok = true;
+            for (int j = 0; j < n && ok; ++j) {
+                std::array<double, 6> xp = x;
+                double h = 1e-6 * scale[j];
+                if (xp[j] + h > upper[j]) h = -h;
+                xp[j] += h;
+                if (!std::isfinite(residuals(xp, rp))) { ok = false; break; }
+                for (int i = 0; i < n; ++i) jacobian[i][j] = (rp[i] - r[i]) / h;
+            }
+            if (!ok || evaluations >= budget) break;
+            // 带尺度的 LM 步：(JᵀJ + λ diag(JᵀJ)) δ = −Jᵀr，投影回边界。
+            bool improved = false;
+            for (int attempt = 0; attempt < 8 && evaluations < budget; ++attempt) {
+                double a[6][6]{}, g[6]{};
+                for (int i = 0; i < n; ++i) {
+                    for (int j = 0; j < n; ++j)
+                        for (int k = 0; k < n; ++k) a[i][j] += jacobian[k][i] * jacobian[k][j];
+                    for (int k = 0; k < n; ++k) g[i] -= jacobian[k][i] * r[k];
+                }
+                for (int i = 0; i < n; ++i) a[i][i] += lambda * std::max(a[i][i], 1e-12 / (scale[i] * scale[i]));
+                // Gauss elimination with partial pivoting.
+                double step[6];
+                for (int i = 0; i < n; ++i) step[i] = g[i];
+                for (int c = 0; c < n; ++c) {
+                    int p = c;
+                    for (int i = c + 1; i < n; ++i) if (std::abs(a[i][c]) > std::abs(a[p][c])) p = i;
+                    if (p != c) { for (int k = 0; k < n; ++k) std::swap(a[c][k], a[p][k]); std::swap(step[c], step[p]); }
+                    if (std::abs(a[c][c]) < 1e-300) continue;
+                    for (int i = c + 1; i < n; ++i) {
+                        const double m = a[i][c] / a[c][c];
+                        for (int k = c; k < n; ++k) a[i][k] -= m * a[c][k];
+                        step[i] -= m * step[c];
+                    }
+                }
+                for (int i = n - 1; i >= 0; --i) {
+                    if (std::abs(a[i][i]) < 1e-300) { step[i] = 0.0; continue; }
+                    double v = step[i];
+                    for (int k = i + 1; k < n; ++k) v -= a[i][k] * step[k];
+                    step[i] = v / a[i][i];
+                }
+                std::array<double, 6> trial = x, rt{};
+                for (int i = 0; i < n; ++i) trial[i] = std::clamp(x[i] + (std::isfinite(step[i]) ? step[i] : 0.0), lower[i], upper[i]);
+                const double trialCost = residuals(trial, rt);
+                if (trialCost < cost) {
+                    x = trial; r = rt; cost = trialCost;
+                    lambda = std::max(lambda / 3.0, 1e-9);
+                    improved = true;
+                    break;
+                }
+                lambda *= 4.0;
+            }
+            if (!improved) break;
+        }
+        unpack(x);
+        finalScore = finalEvaluation();
+        jointUsed = true;
+        if (!(finalScore < beforeScore || (!closedBefore && closed))) {
+            restoreEstimate(before);
+            finalScore = finalEvaluation();
+            jointUsed = false;
+        }
+        iterations += evaluations;
+    }
     diagnostics.valid = std::isfinite(finalScore);
     if (!diagnostics.valid) {
         // Keep the previous temperatures and advance their history by this step.
@@ -913,12 +1072,13 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
     const auto leafSunWeight = lai > 0.0 ? laiSunlit / lai : 0.0;
     const auto leafShadeWeight = lai > 0.0 ? laiShade / lai : 0.0;
     const auto& f = solution.fluxes;
-    diagnostics.netRadiation = soilSunFraction * f.soilSunlit.net + (1.0 - soilSunFraction) * f.soilShaded.net +
+    const double soilArea = surface.soilArea;  // T3b, see fluxes()
+    diagnostics.netRadiation = soilArea * (soilSunFraction * f.soilSunlit.net + (1.0 - soilSunFraction) * f.soilShaded.net) +
                                leafSunWeight * f.leafSunlit.net + leafShadeWeight * f.leafShaded.net;
     diagnostics.sensible = solution.sceneSensible;
-    diagnostics.latent = soilSunFraction * f.soilSunlit.latent + (1.0 - soilSunFraction) * f.soilShaded.latent +
+    diagnostics.latent = soilArea * (soilSunFraction * f.soilSunlit.latent + (1.0 - soilSunFraction) * f.soilShaded.latent) +
                          leafSunWeight * f.leafSunlit.latent + leafShadeWeight * f.leafShaded.latent;
-    diagnostics.ground = soilSunFraction * f.soilSunlit.ground + (1.0 - soilSunFraction) * f.soilShaded.ground;
+    diagnostics.ground = soilArea * (soilSunFraction * f.soilSunlit.ground + (1.0 - soilSunFraction) * f.soilShaded.ground);
     diagnostics.residual = solution.maxResidual;
     diagnostics.meltFlux = solution.sceneMelt;
     diagnostics.meltLimited = solution.melting;
@@ -940,6 +1100,7 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
     // fallbackUsed：本节点是否进入过 1/L 括号法回退（仅过境节点在 maxIterations 内未闭合时才会进入；
     // 结果是否最终采用括号法终点，以 converged 与残差为准——括号法不更好时会恢复到普通迭代的终点）。
     diagnostics.fallbackUsed = bracketMode;
+    diagnostics.jointUsed = jointUsed;
     state.sceneSensible = solution.sceneSensible;
     return diagnostics;
 }

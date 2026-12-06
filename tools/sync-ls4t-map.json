@@ -1,0 +1,101 @@
+{
+  "schema": "streamstudio.python-sync-map/v1",
+  "comment": "tools/sync-ls4t.py 的映射表。from 是源仓库内路径（以 / 结尾表示整个目录，递归取 .py），to 是 python/ 下的目标路径；先匹配的规则优先。算法代码不改，只改写导入语句与 lineEdits 列出的行；intentionalFixes 是 StreamStudio 的有意修改（LS4T 缺陷修正，2026-12-06），同步时重新施加、不被源文件覆盖（业务侧对同步代码的有意修改都登记在这里，见 docs/python-tasks.md 2.1 节）。recordedSourceHeaders 列出文件头里记录了来源 SHA-256 的自有模块，同步与 --check 时核对来源是否改动（只告警）。2026-12-06 按单一参考原则精简：StreamStudio 每项能力只放一个参考实现（两组分温度 = SLSTR2.2），并列变体列在 exclude 并在 excludedVariants 写明原因，singleReferenceEdits 去掉批处理命令行的版本选择；TIRT 的 Python 整包不再同步（对比留在 C:/work/tirt）。LS4T 的测试也不再同步（2026-12-06：测试只保留 tests/ 下的编号工程）。",
+  "sources": {
+    "ls4t": {
+      "defaultRoot": "C:/work/ls4t",
+      "package": "base",
+      "manifest": "sync-manifests/ls4t.json",
+      "recordedSourceHeaders": {
+        "stream-inv/streaminv/lsct3_staged.py": "三组分参考 SLSTR3.2 是自有模块，求解核心取自 D:/cases 下的 EVO 案例脚本与 LS4T 未跟踪的 solve_lsct3.py，不经同步；以后若改为从 LS4T 同步，删掉这一条"
+      },
+      "exclude": [
+        "base/__init__.py",
+        "base/templates/",
+        "base/known_inputs.py",
+        "base/aatsr/aatsr_lsct.py",
+        "base/msg/msg_lsct.py",
+        "base/slstr/slstr_lsct.py"
+      ],
+      "excludedVariants": {
+        "base/known_inputs.py": "已知输入的单点组分温度工作台（least_squares 直接拟合），是组分温度的另一种做法；StreamStudio 的组分温度参考只有 SLSTR2.2 / SLSTR3.2。没有保留模块导入它",
+        "base/aatsr/aatsr_lsct.py": "AATSR 的旧组分温度入口（retrieve_components / retrieve_components_window 的线性与窗口变体）。没有保留模块导入它",
+        "base/msg/msg_lsct.py": "MSG 的旧组分温度入口（线性与窗口变体）。没有保留模块导入它",
+        "base/slstr/slstr_lsct.py": "SLSTR 的旧组分温度入口（线性与窗口变体）；SLSTR 两组分的参考是 slstr_lsct2_v2_2（经 slstr_lsct2_scene / slstr_lsct2_batch）。没有保留模块导入它"
+      },
+      "retainedVariantCode": {
+        "base/lsct.py": "线性 / 窗口组分温度变体所在的文件，仍同步：保留的 slstr_lsct2_scene.py（SLSTR2.2 的逐景输入输出）从它导入 cal_fvc_from_lai；它在模块级导入 component_map、lsct_window、fitting，所以这三个文件也一并保留。LS4T 把 cal_fvc_from_lai 移出 lsct.py 后，这四个文件可以直接列入 exclude",
+        "base/component_map.py": "被 base/lsct.py 在模块级导入（见上）",
+        "base/lsct_window.py": "被 base/lsct.py 在模块级导入（见上）",
+        "base/fitting.py": "被 base/lsct.py 在模块级导入（见上）",
+        "base/slstr/slstr_lsct2_v2_0.py": "2.0 的窗口入口 fit_swath 与 2.1 / 2.2 共用的常数、质量筛选、窗口遍历（run_window_methods、_WindowOutput、WL…）在同一个文件里，2.1、2.2、scene、batch 都导入它，不能单独去掉 2.0 入口",
+        "base/slstr/slstr_lsct2_v2_1.py": "2.2 的组成部分：留出中心的窗口拟合与中心 MAP"
+      },
+      "files": [
+        ["base/quality.py", "stream-core/streamcore/quality.py"],
+        ["base/product.py", "stream-core/streamcore/product.py"],
+        ["base/radiometry.py", "stream-core/streamcore/radiometry.py"],
+        ["base/raster.py", "stream-core/streamcore/raster.py"],
+        ["base/files.py", "stream-core/streamcore/files.py"],
+        ["base/data.py", "stream-core/streamcore/data.py"],
+        ["base/dates.py", "stream-core/streamcore/dates.py"],
+        ["base/parameters.py", "stream-core/streamcore/parameters.py"],
+        ["base/metrics.py", "stream-core/streamcore/metrics.py"],
+        ["base/stream_exchange.py", "stream-core/streamcore/stream_exchange.py"],
+        ["base/stream_era5.py", "stream-core/streamcore/stream_era5.py"],
+
+        ["base/lst.py", "stream-inv/streaminv/lst.py"],
+        ["base/calibration.py", "stream-inv/streaminv/calibration.py"],
+        ["base/lsct.py", "stream-inv/streaminv/lsct.py"],
+        ["base/lsct_window.py", "stream-inv/streaminv/lsct_window.py"],
+        ["base/component_map.py", "stream-inv/streaminv/component_map.py"],
+        ["base/fitting.py", "stream-inv/streaminv/fitting.py"],
+        ["base/rt/", "stream-inv/streaminv/rt/"],
+
+        ["base/normalization/fusion.py", "stream-fusion/streamfusion/fusion.py"],
+        ["base/composite/", "stream-fusion/streamfusion/composite/"],
+
+        ["base/kernel.py", "stream-normal/streamnormal/kernel.py"],
+        ["base/normalization/", "stream-normal/streamnormal/"],
+
+        ["base/applications/", "stream-apps/streamapps/"],
+
+        ["base/dual_thermal.py", "stream-sensors/streamsensors/dual_thermal.py"],
+        ["base/spatial.py", "stream-sensors/streamsensors/spatial.py"],
+        ["base/aatsr/", "stream-sensors/streamsensors/aatsr/"],
+        ["base/ahi/", "stream-sensors/streamsensors/ahi/"],
+        ["base/aster/", "stream-sensors/streamsensors/aster/"],
+        ["base/modis/", "stream-sensors/streamsensors/modis/"],
+        ["base/msg/", "stream-sensors/streamsensors/msg/"],
+        ["base/slstr/", "stream-sensors/streamsensors/slstr/"],
+        ["base/viirs/", "stream-sensors/streamsensors/viirs/"]
+      ],
+      "extraFiles": [
+        ["base/ahi/README.md", "stream-sensors/streamsensors/ahi/README.md"],
+        ["base/aster/README.md", "stream-sensors/streamsensors/aster/README.md"],
+        ["base/modis/README.md", "stream-sensors/streamsensors/modis/README.md"],
+        ["base/viirs/README.md", "stream-sensors/streamsensors/viirs/README.md"]
+      ],
+      "lineEdits": [
+        {"file": "base/normalization/__init__.py", "line": "from .fusion import FusionResult, NormalizedField, fuse_l3n", "replace": "# sync-ls4t：融合模块移到 streamfusion.fusion，避免 streamnormal 与 streamfusion 互相依赖（设计稿 3.2）"},
+        {"file": "base/normalization/__init__.py", "line": "\"FusionResult\",", "replace": "# \"FusionResult\",  sync-ls4t：见 streamfusion.fusion"},
+        {"file": "base/normalization/__init__.py", "line": "\"NormalizedField\",", "replace": "# \"NormalizedField\",  sync-ls4t：见 streamfusion.fusion"},
+        {"file": "base/normalization/__init__.py", "line": "\"fuse_l3n\",", "replace": "# \"fuse_l3n\",  sync-ls4t：见 streamfusion.fusion"}
+      ],
+      "singleReferenceEdits": [
+        {"id": "single-ref-1-lsct2-cli-version", "file": "base/slstr/slstr_lsct2_scene.py", "date": "2026-12-06", "reason": "单一参考原则：StreamStudio 的两组分温度只有 SLSTR2.2，批处理命令行 batch_cli 不再提供 2.0 / 2.1 / all 的版本选择（--version 只接受 2.2，缺省也是 2.2）。只改命令行参数这两行，算法函数不动；2.1 的代码是 2.2 的组成部分，2.0 的窗口入口与共用代码同在 slstr_lsct2_v2_0.py，仍保留", "find": "    ap.add_argument(\"--version\", choices=(*METHOD_SOLVERS, \"all\"), default=default_method,\n                    help=\"2.0 window, 2.1 center MAP, 2.2 hard temperature gap, or all in one pass\")\n", "replace": "    ap.add_argument(\"--version\", choices=(\"2.2\",), default=\"2.2\",  # StreamStudio 2026-12-06 单一参考 single-ref-1：只保留 SLSTR2.2\n                    help=\"SLSTR2.2 only (StreamStudio keeps a single reference): center MAP with the hard temperature gap\")\n"}
+      ],
+      "intentionalFixes": [
+        {"id": "ls4t-fix-1-window-wavelength", "file": "base/lsct.py", "date": "2026-12-06", "count": 6, "reason": "窗口温差约束 constraint_func_Nangle_2/3component 的辐射差下半项写死 10.8 μm，与上半项的 wl 不一致；改为 wl（wl=10.8 时结果不变）。LS4T 的 lsct_window.py 已自行修正，lsct.py 里的副本未改", "find": "- planck(10.8, lsta - ", "replace": "- planck(wl, lsta - "},
+        {"id": "ls4t-fix-2-optimizer-success", "file": "base/kernel.py", "date": "2026-12-06", "reason": "核函数拟合 fitting_kernel_R_min 的有界优化不检查 res.success，失败时返回最后一次迭代；改为失败或非有限时返回 NaN。LS4T 的 lsct_window.fitting_unknown_nonlinear_min 已自行加了检查", "find": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs),\n                   method=method,\n                   bounds=bnds, )\n    return res.x\n", "replace": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs),\n                   method=method,\n                   bounds=bnds, )\n    return res.x if res.success and np.all(np.isfinite(res.x)) else np.full(np.shape(x0), np.nan)  # StreamStudio 2026-12-06 有意修改 ls4t-fix-2：优化失败返回 NaN，不把最后一次迭代当结果\n"},
+        {"id": "ls4t-fix-2b-optimizer-success", "file": "base/kernel.py", "date": "2026-12-06", "reason": "同 ls4t-fix-2，fitting_kernel_RL_min", "find": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs,fn),\n                   method=method,\n                   bounds=bnds, )\n    return res.x\n", "replace": "    res = minimize(fun, x0,\n                   args=(y,kvol,fhs,fn),\n                   method=method,\n                   bounds=bnds, )\n    return res.x if res.success and np.all(np.isfinite(res.x)) else np.full(np.shape(x0), np.nan)  # StreamStudio 2026-12-06 有意修改 ls4t-fix-2：优化失败返回 NaN，不把最后一次迭代当结果\n"},
+        {"id": "ls4t-fix-3-ridge-condition", "file": "base/lsct.py", "date": "2026-12-06", "reason": "retrieve_components 先按未正则化矩阵检查条件数再做岭回归，ridge>0 也救不回病态像元；改为按岭回归的增广矩阵 [A; sqrt(ridge)·I] 计算条件数（ridge=0 时不变）", "find": "        condition[index] = np.linalg.cond(weighted_a)\n", "replace": "        condition[index] = np.linalg.cond(np.vstack([weighted_a, np.sqrt(ridge) * np.eye(n_components)]) if ridge else weighted_a)  # StreamStudio 2026-12-06 有意修改 ls4t-fix-3：条件数按岭回归后的增广矩阵计算\n"},
+        {"id": "ls4t-fix-4-run-emis2", "file": "base/lsct.py", "date": "2026-12-06", "reason": "cal_effective_emissivity_hom 的 m=2 区域分支经 sample_hom_Emis2 调用不存在的 Hom.run_emis2（旧版 run_emis2 与 run_emis 相同），必然 AttributeError；改为 run_emis", "find": "    emis = hom.run_emis2()\n", "replace": "    emis = hom.run_emis()  # StreamStudio 2026-12-06 有意修改 ls4t-fix-4：Hom 没有 run_emis2（旧版与 run_emis 相同）\n"}
+      ],
+      "optionalImports": {
+        "rasterio": {"feature": "LS4T 月合成函数 composite.monthly_paired 需要 rasterio（可选依赖；任务 fusion.monthly 用 GDAL 重写，不需要它）"},
+        "numba": {"feature": "SLSTR 批量组分温度的 numba 加速；缺失时退回纯 Python（结果相同，较慢）", "fallbacks": {"njit": "passthrough_decorator"}}
+      }
+    }
+  }
+}

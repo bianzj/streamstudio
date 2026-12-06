@@ -209,15 +209,21 @@ void geographicFromGrid(const Grid& grid, std::vector<float>& latitude, std::vec
 
 // 作用：把若干波段写成 float32 GeoTIFF（DEFLATE 压缩）；带地理变换/坐标系；nodata 设为 NaN。
 // 说明：波段名同时写入每个波段的描述与 TIFFTAG_IMAGEDESCRIPTION（格式 band names = {a, b, …}）。
+// 2026-12-05：先写 <名>.partial 再改名为最终文件名（被中止时不会留下“看起来完整”的半截 TIFF；服务端不列出 .partial）；
+//   BIGTIFF=IF_SAFER：压缩后可能超过 4 GiB 的大影像自动用 BigTIFF，不再在收尾时失败。
 void writeTiff(const std::filesystem::path& path, const Grid& grid, const std::vector<std::vector<float>>& bands,
                const std::vector<std::string>& names)
 {
     auto* driver = GetGDALDriverManager()->GetDriverByName("GTiff");
     if (!driver) throw std::runtime_error("GDAL 缺少 GTiff 驱动");
+    std::filesystem::path partial = path;
+    partial += ".partial";
     char** options = CSLSetNameValue(nullptr, "COMPRESS", "DEFLATE");
-    GDALDatasetUniquePtr dataset(driver->Create(utf8FromPath(path).c_str(), grid.width, grid.height, static_cast<int>(bands.size()), GDT_Float32, options));
+    options = CSLSetNameValue(options, "BIGTIFF", "IF_SAFER");
+    GDALDatasetUniquePtr dataset(driver->Create(utf8FromPath(partial).c_str(), grid.width, grid.height, static_cast<int>(bands.size()), GDT_Float32, options));
     CSLDestroy(options);
     if (!dataset) throw std::runtime_error("无法创建结果文件：" + utf8FromPath(path));
+    const auto discard = [&]() { dataset.reset(); std::error_code ignored; std::filesystem::remove(partial, ignored); };
     if (grid.hasTransform) dataset->SetGeoTransform(const_cast<double*>(grid.transform));
     if (!grid.projection.empty()) dataset->SetProjection(grid.projection.c_str());
     std::string description = "band names = {";
@@ -226,15 +232,27 @@ void writeTiff(const std::filesystem::path& path, const Grid& grid, const std::v
     dataset->SetMetadataItem("TIFFTAG_IMAGEDESCRIPTION", description.c_str());
     for (size_t index = 0; index < bands.size(); ++index) {
         auto* band = dataset->GetRasterBand(static_cast<int>(index) + 1);
-        band->SetDescription(names[index].c_str());
+        if (index < names.size()) band->SetDescription(names[index].c_str());
         band->SetNoDataValue(std::numeric_limits<double>::quiet_NaN());
-        if (band->RasterIO(GF_Write, 0, 0, grid.width, grid.height, const_cast<float*>(bands[index].data()), grid.width, grid.height, GDT_Float32, 0, 0) != CE_None)
+        if (band->RasterIO(GF_Write, 0, 0, grid.width, grid.height, const_cast<float*>(bands[index].data()), grid.width, grid.height, GDT_Float32, 0, 0) != CE_None) {
+            discard();
             throw std::runtime_error("写入结果失败：" + utf8FromPath(path));
+        }
     }
     // FIX(2026-11-24 R5): flushing and closing can fail (disk full, truncated file) after every RasterIO succeeded.
     // Only the return code counts: unrelated CPL errors (e.g. PROJ missing proj.db while writing the CRS) must not fail the run.
-    if (dataset->Close() != CE_None)
+    if (dataset->Close() != CE_None) {
+        discard();
         throw std::runtime_error("写入结果失败（刷盘或关闭文件出错，磁盘空间不足？）：" + utf8FromPath(path));
+    }
+    dataset.reset();
+    std::error_code error;
+    std::filesystem::rename(partial, path, error);
+    if (error) {
+        std::error_code ignored;
+        std::filesystem::remove(partial, ignored);
+        throw std::runtime_error("写入结果失败（无法改名为最终文件名：" + error.message() + "）：" + utf8FromPath(path));
+    }
 }
 
 // 作用：统计有限值的个数、最小、均值、最大，返回 JSON 条目；没有有限值时只含 name 与 validPixels。

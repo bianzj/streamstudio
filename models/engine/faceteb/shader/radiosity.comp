@@ -124,7 +124,7 @@ float incoming(uint side)
 // 入口：一个线程更新一个面元的两侧并上报本轮最大变化量。
 void main()
 {
-    const uint facet = gl_GlobalInvocationID.x;
+    const uint facet = (gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x);
     if (facet >= pc.facetCount) {
         return;
     }

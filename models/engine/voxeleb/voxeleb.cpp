@@ -20,6 +20,7 @@
 // Created by admin on 2024/1/26.
 //
 
+#include "../shared/histream/buffercheck.h"
 #include "../shared/io/engine_environment.h"
 #include <algorithm>
 #include <cmath>
@@ -522,9 +523,13 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
     //modelio->startTimeNode = 63;
     //modelio->endTimeNode = 74;
     // 步骤 4：时间节点循环（半开区间 [startTimeNode, endTimeNode)）。
+    // 2026-12-05 健壮优先：节点状态可疑（散射统计无效值、未回退的非有限体元）只把该节点标为 warning；
+    // 过程/诊断文件与单个观测影像写失败只警告、其余节点照常计算，运行结束时以退出码 1 报告“有产品未写出”。
+    int productFailures = 0;
     for(int knode = modelio->startTimeNode; knode < modelio->endTimeNode;knode = knode +1) {
     // for(int knode = 0; knode < 144;knode = knode + 1) {
         modelio->k_node = knode;
+        modelio->nodeStateSuspect = false;
 
         updateMeteo(modelio, knode);
 
@@ -543,7 +548,8 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
 
         // 步骤 5：未收敛比例超过阈值的节点只标注（runEB 已把它降为 Warning、仍提交状态），
         //   本节点照常出图，运行继续到下一个节点；收敛诊断在节点结束时写出。
-        const auto convergence = m_pCommand->runEB(modelio, maximum);
+        const auto solvedConvergence = m_pCommand->runEB(modelio, maximum);
+        auto convergence = solvedConvergence;
         if (convergence == EnergyConvergence::Warning) exitCode = kEnergyConvergenceWarningExit;
 
         // 诊断（仅在设置环境变量时）：回读 VoxelTempe，按网格类型（0..5）统计向阳/背阴温度极值，
@@ -553,12 +559,12 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
             const size_t count = static_cast<size_t>(modelio->n_voxel);
             std::vector<VoxelTempe> temperatures(count);
             const VkDeviceSize bytes = count * sizeof(VoxelTempe);
-            nvvk::Buffer staging = modelio->m_pAlloc->createBuffer(
+            nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
                 bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:561");
             m_pVirtual->bufferToBuffer(modelio, *modelio->m_voxelio->m_pTempeBuffer,
                                        bytes, staging);
-            void* mapped = modelio->m_pAlloc->map(staging);
+            void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/voxeleb.cpp:566");
             std::memcpy(temperatures.data(), mapped, static_cast<size_t>(bytes));
             modelio->m_pAlloc->unmap(staging);
             modelio->m_pAlloc->destroy(staging);
@@ -598,7 +604,18 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
                   << completed << "/" << total << " T="
                   << std::to_string(modelio->meteo.t) << std::endl;
         // Validate the completed GPU state even when process export is disabled.
-        outputVoxel(modelio,fileio);
+        // 过程/诊断文件写失败只警告；状态校验发现问题时 outputVoxel 置 nodeStateSuspect。
+        try {
+            outputVoxel(modelio,fileio);
+        } catch (const std::exception& error) {
+            ++productFailures;
+            std::cerr << "voxeleb: warning: node " << knode << " process/diagnostic output failed (" << error.what()
+                      << "); continuing\n";
+        }
+        if (modelio->nodeStateSuspect && convergence == EnergyConvergence::Passed) {
+            convergence = EnergyConvergence::Warning;
+            exitCode = kEnergyConvergenceWarningExit;
+        }
     //
     //    if (knode == 73)
         // if (1)
@@ -637,16 +654,32 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
                 }
 
                 // isImage 为真时写出影像 TIFF；outputTxt 总是追加统计行。
-                if (modelio->isImage)
-                {
-                    output(modelio,fileio,knode, kangle, cruisePosition);
+                // 单个观测写失败只警告，其余观测与节点照常（2026-12-05）。
+                try {
+                    if (modelio->isImage)
+                    {
+                        output(modelio,fileio,knode, kangle, cruisePosition);
+                    }
+                    outputTxt(modelio, fileio, kangle);
+                } catch (const std::exception& error) {
+                    ++productFailures;
+                    std::cerr << "voxeleb: warning: node " << knode << " observation " << kangle
+                              << " output failed (" << error.what() << "); continuing\n";
                 }
-
-                outputTxt(modelio, fileio, kangle);
             }
             // output(modelio,fileio,knode, kangle);
         }
-        writeConvergenceDiagnostic(*modelio, convergenceDirectory, maximum, convergence);
+        try {
+            writeConvergenceDiagnostic(*modelio, convergenceDirectory, maximum, convergence);
+        } catch (const std::exception& error) {
+            ++productFailures;
+            std::cerr << "voxeleb: warning: " << error.what() << "; continuing\n";
+        }
+    }
+    if (productFailures) {
+        std::cerr << "voxeleb: " << productFailures << " output step(s) failed; the computed nodes were kept\n";
+        std::cout << "PROGRESS\t100\t体元能量平衡计算完成，但有 " << productFailures << " 项输出未写出" << std::endl;
+        return 1;
     }
     std::cout << "PROGRESS\t100\t体元能量平衡计算完成" << std::endl;
     return exitCode;
@@ -701,13 +734,13 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
     const size_t imageElements = static_cast<size_t>(width) * height;
     const size_t totalElements = imageElements * nWave;
     const VkDeviceSize bufferSize = totalElements * sizeof(float);
-    nvvk::Buffer pixelBuffer = modelio->m_pAlloc->createBuffer(
-        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(
+        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:736");
 
     m_pVirtual->bufferToBuffer(
         modelio, *(modelio->m_virtualio->m_pBufferStorage), bufferSize, pixelBuffer);
 
-    void* mappedData = modelio->m_pAlloc->map(pixelBuffer);
+    void* mappedData = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "voxeleb/voxeleb.cpp:742");
     std::vector<float> sourceData(totalElements);
     std::memcpy(sourceData.data(), mappedData, static_cast<size_t>(bufferSize));
     modelio->m_pAlloc->unmap(pixelBuffer);
@@ -811,13 +844,13 @@ void Voxeleb::outputTxt(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<Fil
     const size_t imageElements = static_cast<size_t>(width) * height;
     const size_t totalElements = imageElements * nWave;
     const VkDeviceSize bufferSize = totalElements * sizeof(float);
-    nvvk::Buffer pixelBuffer = modelio->m_pAlloc->createBuffer(
-        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(
+        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:846");
 
     m_pVirtual->bufferToBuffer(
         modelio, *(modelio->m_virtualio->m_pBufferStorage), bufferSize, pixelBuffer);
 
-    void* mappedData = modelio->m_pAlloc->map(pixelBuffer);
+    void* mappedData = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "voxeleb/voxeleb.cpp:852");
     std::vector<float> sourceData(totalElements);
     std::memcpy(sourceData.data(), mappedData, static_cast<size_t>(bufferSize));
     modelio->m_pAlloc->unmap(pixelBuffer);
@@ -920,11 +953,11 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     std::vector<VoxelPnet> photonFlux(voxelCount);
     std::vector<VoxelRss> surfaceResistance(voxelCount);
     const auto download = [&](const nvvk::Buffer& source, void* destination, VkDeviceSize size) {
-        nvvk::Buffer staging = modelio->m_pAlloc->createBuffer(
+        nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
             size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:955");
         m_pVirtual->bufferToBuffer(modelio, source, size, staging);
-        void* mapped = modelio->m_pAlloc->map(staging);
+        void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/voxeleb.cpp:959");
         std::memcpy(destination, mapped, static_cast<size_t>(size));
         modelio->m_pAlloc->unmap(staging);
         modelio->m_pAlloc->destroy(staging);
@@ -1154,10 +1187,13 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     diagnostic << "]\n}\n";
     diagnostic.close();
     if (!diagnostic) throw std::runtime_error("Cannot save physiology diagnostics");
-    // 存在无效体元则抛异常（诊断 JSON 已写出，路径随异常信息给出）。
+    // 主机端校验发现未被着色器回退的无效体元：2026-12-05 起只标注本节点“状态可疑”（收敛状态记为 warning、
+    // 退出码 2），诊断 JSON 已写出，节点照常出图、运行继续（原先在出图之前抛异常，本节点与之后的节点都丢失）。
     if (unhandledInvalidVoxelCount != 0) {
-        throw std::runtime_error("Non-finite or invalid VoxelEB state in " + std::to_string(unhandledInvalidVoxelCount)
-            + " voxels; diagnostic: " + diagnosticPath.string());
+        modelio->nodeStateSuspect = true;
+        std::cerr << "voxeleb: warning: node " << modelio->k_node << " has " << unhandledInvalidVoxelCount
+                  << " voxels with a non-finite or invalid state; node flagged, results kept; diagnostic: "
+                  << diagnosticPath.string() << '\n';
     }
     // 步骤 6：能量收支闭合诊断（6 项：吸收短波、吸收长波、发射长波、净辐射、热通量和、残差）。
     // Keep process binary offsets unchanged and expose closure separately.
@@ -1534,6 +1570,10 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                  << "  \"voxelSize\": " << modelio->fluidParameters.spacingTime.x << ",\n"
                  << "  \"gridSize\": [" << modelio->fluidGridSize.x << ','
                  << modelio->fluidGridSize.y << ',' << modelio->fluidGridSize.z << "],\n"
+                 << "  \"relaxationTime\": {\"requested\": " << modelio->fluidRelaxationRequested
+                 << ", \"used\": " << modelio->fluidRelaxationUsed << ", \"clamped\": "
+                 << (modelio->fluidRelaxationUsed != modelio->fluidRelaxationRequested ? "true" : "false")
+                 << ", \"stableRange\": [0.52, 1.95]},\n"
                  << "  \"dataFile\": \"" << binaryPath.filename().string() << "\",\n"
                  << "  \"dataType\": \"float32-little-endian\",\n"
                  << "  \"layout\": \"voxel-interleaved\",\n"
@@ -1580,11 +1620,11 @@ void Voxeleb::outputFluidSlices(std::shared_ptr<VoxelebIO>& modelio)
     if (modelio->fluid.outputAirTemperature) scalar.resize(cellCount);
 
     const auto download = [&](const nvvk::Buffer& source, void* destination, VkDeviceSize size) {
-        nvvk::Buffer staging = modelio->m_pAlloc->createBuffer(
+        nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
             size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:1618");
         m_pVirtual->bufferToBuffer(modelio, source, size, staging);
-        void* mapped = modelio->m_pAlloc->map(staging);
+        void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/voxeleb.cpp:1622");
         std::memcpy(destination, mapped, static_cast<size_t>(size));
         modelio->m_pAlloc->unmap(staging);
         modelio->m_pAlloc->destroy(staging);

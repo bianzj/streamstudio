@@ -84,7 +84,7 @@ export const ENERGY_KEYS = ['scheme', 'soilHeatMethod', 'temperatureMethod', 'di
   'soilResistance', 'stomatalG0', 'minWindSpeed', 'maxAerodynamicResistance', 'referenceHeight', 'heatRoughnessKb',
   'soilEmissivity', 'soilEmissivityWet', 'soilEmissivityModel', 'soilEmissivityK', 'surfaceTemperatureNormalisation',
   'leafEmissivity', 'soilConductivity', 'soilVolumetricCapacity', 'soilThermal', 'soilHeatFraction', 'spectralBinNm',
-  'maxIterations', 'maxStabilityIterations', 'maxUnconvergedFraction',
+  'maxIterations', 'maxUnconvergedFraction',
   'leafWaterStress', 'stressWiltingWetness', 'stressCriticalWetness']
 // 2026-12-03 (2.2.0)：土壤水分默认进入温度——土壤阻抗 sellers、土壤热参数 moisture、叶片水分胁迫 moisture。
 // 显式写 constant 的旧工程保持原样；soilResistance 只给 value 不给 method 时仍按常数（与引擎 config.cpp 一致）。
@@ -107,7 +107,7 @@ export function validateEnergy(energy) {
   }
   choice('soilHeatMethod', ['surface', 'depth', 'direct'])
   choice('temperatureMethod', ['robust', 'direct'])
-  check('diffuseFraction', (v) => v === -1 || (v >= 0 && v <= 1), '须为 -1（Erbs）或 0 到 1 之间的数')
+  check('diffuseFraction', (v) => v === -1 || (v >= 0 && v <= 1), '须为 0 到 1 之间的数（缺省 0.2）或 -1（Erbs）')
   check('maxUnconvergedFraction', isMaxUnconvergedFraction, '须在 1%–100% 之间')
   check('spectralBinNm', (v) => Number.isInteger(v) && v >= 1 && v <= 100, '须为 1–100 的整数（nm）')
   check('heatRoughnessKb', (v) => v <= 20, '须不大于 20（≤0 表示按地类）')
@@ -119,8 +119,8 @@ export function validateEnergy(energy) {
   check('referenceHeight', (v) => v > 0, '须大于 0')
   check('soilConductivity', (v) => v > 0, '须大于 0')
   check('soilVolumetricCapacity', (v) => v > 0, '须大于 0')
-  choice('soilThermal', ['constant', 'moisture'])
-  choice('leafWaterStress', ['constant', 'moisture'])
+  choice('soilThermal', ['moisture', 'constant'])  // 默认在前（2026-12-06）
+  choice('leafWaterStress', ['moisture', 'constant'])
   check('stressWiltingWetness', (v) => v >= 0 && v < (hasNumber(energy.stressCriticalWetness) ? Number(energy.stressCriticalWetness) : 0.6),
     '须在 0 与 stressCriticalWetness（缺省 0.6）之间')
   check('stressCriticalWetness', (v) => v <= 1 && v > (hasNumber(energy.stressWiltingWetness) ? Number(energy.stressWiltingWetness) : 0.2),
@@ -131,8 +131,22 @@ export function validateEnergy(energy) {
 export function unknownEnergyFields(scene) {
   const energy = scene?.temperature?.energy
   if (!energy || typeof energy !== 'object' || Array.isArray(energy)) return []
-  return Object.keys(energy).filter((key) => !ENERGY_KEYS.includes(key))
+  return Object.keys(energy).filter((key) => !ENERGY_KEYS.includes(key) && !RETIRED_ENERGY_KEYS.includes(key))
 }
+// 2026-12-06（单一参考原则：每项能力只放一个参考实现）已取消的选项。旧工程里还写着这些键时不报错：
+// sanitizeScene 把它们从拷贝里去掉并登记一条 warning（见该函数第 5 步）。
+//   temperature.energy.jointSolver：联合求解后备固定为只对主求解未闭合的像元 / 时次启用，没有开关；
+//   temperature.energy.maxStabilityIterations（2026-12-06 审计 A10）：早已不用（温度与 1/L 共用 maxIterations），不再转给引擎；
+//   temperature.energy.scheme 只有 tirt（服务端总是写 tirt；旧值 tirt-analytic 等登记 warning）；
+//   surface.terrain.mode = composite：facet（DEM 面元法）的旧名，映射为 facet 并登记 warning；
+//   surface.canopyClosure 与冠层结构条目的 closure：冠层闭合只有 standard（upgrade 级别已去掉）；
+//   surface.terrain.mode = hill / ridge：复合地形只留统计锥群 cones，引擎把旧模式换算成同坡度、同覆盖度的锥群。
+export const RETIRED_ENERGY_KEYS = ['jointSolver', 'maxStabilityIterations']
+const RETIRED_ENERGY_REASONS = {
+  jointSolver: '联合求解后备固定为只对主求解未闭合的像元/时次启用',
+  maxStabilityIterations: '已不使用，温度与稳定度 1/L 共用 maxIterations'
+}
+export const RETIRED_TERRAIN_MODES = ['hill', 'ridge']
 
 // 作用：把旧版（v1）工程的本地日期、时钟、时区（相对 UTC 的小时数）换算成 ISO UTC 过境时刻。
 // 时区缺省或无效时按 +8（北京时间）处理，保持旧工程行为；格式不合法返回空串。
@@ -608,6 +622,66 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         scene.inversion.target = 'none'
       }
     }
+    // 5) 2026-12-06 单一参考原则：已取消的选项（见 RETIRED_ENERGY_KEYS 处的说明）。忽略并登记 warning，不报错。
+    if (energy && typeof energy === 'object' && !Array.isArray(energy)) {
+      for (const key of RETIRED_ENERGY_KEYS) {
+        if (!(key in energy)) continue
+        warn(`temperature.energy.${key}（${JSON.stringify(energy[key])}）已取消：${RETIRED_ENERGY_REASONS[key]}，该键已忽略`)
+        delete energy[key]
+      }
+      // energy.scheme 只有 tirt（buildEngineConfig 总是写 tirt）；tirt-analytic 是旧名，其他值也不再使用。
+      if (!blank(energy.scheme) && energy.scheme !== 'tirt') {
+        warn(`temperature.energy.scheme（${JSON.stringify(energy.scheme)}）已忽略：能量平衡方案只有 tirt` +
+          `${energy.scheme === 'tirt-analytic' ? '（tirt-analytic 是它的旧名）' : ''}`)
+        delete energy.scheme
+      }
+    }
+    const surface = scene.surface
+    if (surface && typeof surface === 'object' && !Array.isArray(surface)) {
+      if (!blank(surface.canopyClosure)) warn(`surface.canopyClosure（${JSON.stringify(surface.canopyClosure)}）已取消：冠层闭合只有 standard，该键已忽略`)
+      delete surface.canopyClosure
+      const closureKeys = []
+      const dropClosure = (item, label) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item) || !('closure' in item)) return
+        closureKeys.push(label)
+        delete item.closure
+      }
+      if (Array.isArray(surface.canopyStructure)) surface.canopyStructure.forEach((item, index) => dropClosure(item, `canopyStructure[${index}]`))
+      else dropClosure(surface.canopyStructure, 'canopyStructure')
+      for (const key of ['rows', 'cropRows', 'crown']) dropClosure(surface[key], key)
+      if (closureKeys.length) warn(`surface.${closureKeys.join('、')} 的 closure 已取消：冠层闭合只有 standard，该键已忽略`)
+      // 旧的山包 / 山脊复合坡：交给引擎换算成统计锥群（同坡度、同覆盖度；栅格取有效像元平均）。坡度、覆盖度缺失或
+      // 文件不可用时按平地。走向 aspect、端面比例 endFraction 不再使用。
+      const terrain = surface.terrain
+      const legacyMode = terrain && typeof terrain === 'object' ? String(terrain.mode ?? '').trim() : ''
+      // composite 是 facet（DEM 面元法）的旧名：映射为 facet 并登记 warning（2026-12-06 审计 A10）。
+      if (legacyMode === 'composite') {
+        warn('surface.terrain.mode = composite 是 facet（DEM 面元法）的旧名，已按 facet 计算；请把工程改为 mode = facet')
+        terrain.mode = 'facet'
+      }
+      if (RETIRED_TERRAIN_MODES.includes(legacyMode)) {
+        const label = legacyMode === 'hill' ? '山包' : '山脊'
+        const fieldOf = (value) => (typeof value === 'number' && Number.isFinite(value) ? { value }
+          : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)) ? { value: Number(value) } : value)
+        const problems = []
+        const kept = {}
+        for (const [key, name] of [['slope', '坡度'], ['density', '覆盖度']]) {
+          const field = fieldOf(terrain[key])
+          if (!field || typeof field !== 'object' || !present(field)) { problems.push(`缺少${name} ${key}`); continue }
+          if (!blank(field.file) && field.mode !== 'value' && !usable(normalizeHostPath(String(field.file).trim().replace(/^"|"$/g, '')))) { problems.push(`${name}文件不可用`); continue }
+          kept[key] = field
+        }
+        if (problems.length) {
+          warn(`surface.terrain.mode = ${legacyMode}（${label}复合坡）已取消，且其参数不可用（${problems.join('，')}），已按平地处理`)
+          surface.terrain = { mode: 'none' }
+        } else {
+          warn(`surface.terrain.mode = ${legacyMode}（${label}复合坡）已取消，复合地形只留统计锥群（cones）：引擎按` +
+            `${legacyMode === 'hill' ? '等价锥群（锥面坡度相同、锥底覆盖度相同）' : '同坡度、同覆盖度的锥群近似（走向与端面比例不再使用）'}` +
+            '计算，坡度/覆盖度栅格取有效像元的平均值；结果与原模型不同，请把工程改为 mode = cones')
+          surface.terrain = { mode: legacyMode, ...kept }
+        }
+      }
+    }
     return { scene, warnings }
   }
 
@@ -675,9 +749,10 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       surface.latitude = inputField(surfaceInput.latitude, '纬度', { required: true })
       surface.longitude = inputField(surfaceInput.longitude, '经度', { required: true })
     }
-    // 地形模式：single 单一坡面（坡度、坡向可为常数）；facet/composite 面元法（界面里的 composite
-    // 按 facet 传给引擎）；hill 山包与 ridge 山脊需要坡度/密度（及走向）栅格；
-    // ridge 的 endFraction（端面比例）限制在 0–0.5。
+    // 地形模式：single 单一坡面（坡度、坡向可为常数）；facet 面元法（旧名 composite 已在 sanitizeScene 第 5 步映射为
+    // facet 并登记 warning）；cones 统计锥复合地形。2026-12-06 起复合地形只留 cones：旧工程的 hill 山包 /
+    // ridge 山脊不报错，原样把模式名与坡度、覆盖度（常数或栅格）交给引擎，由引擎换算成同坡度、同覆盖度的
+    // 锥群并写 warning（sanitizeScene 第 5 步已检查参数并登记提示；参数不可用时那里已改成平地）。
     // Optional receiving-surface orientation for the shortwave: one plane for the scene (single) or a
     // per-pixel slope/aspect field from the DEM (composite).
     const terrainInput = surfaceInput.terrain
@@ -687,21 +762,44 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         const slope = inputField(terrainInput.slope, '单一坡坡度', { constant: true, required: true })
         const aspect = inputField(terrainInput.aspect, '单一坡坡向', { constant: true, required: true })
         surface.terrain = { mode: 'single', slope, aspect }
-      } else if (terrainMode === 'facet' || terrainMode === 'composite') {
+      } else if (terrainMode === 'facet') {
         surface.terrain = { mode: 'facet' }
-      } else if (terrainMode === 'hill') {
-        const slope = inputField(terrainInput.slope, '山包坡度栅格', { constant: false, required: true })
-        const density = inputField(terrainInput.density, '山包密度栅格', { constant: false, required: true })
-        surface.terrain = { mode: 'hill', slope, density }
-      } else if (terrainMode === 'ridge') {
-        const slope = inputField(terrainInput.slope, '山脊坡度栅格', { constant: false, required: true })
-        const aspect = inputField(terrainInput.aspect, '山脊走向栅格', { constant: false, required: true })
-        const density = inputField(terrainInput.density, '山脊密度栅格', { constant: false, required: true })
-        const endFraction = Number(terrainInput.endFraction ?? 0)
-        if (!(endFraction >= 0 && endFraction <= 0.5)) throw new Error('山脊端面比例 endFraction 须在 0–0.5 之间')
-        surface.terrain = { mode: 'ridge', slope, aspect, density, endFraction }
+      } else if (RETIRED_TERRAIN_MODES.includes(terrainMode)) {
+        // 旧模式兼容（见上）：只转模式名、坡度与覆盖度；引擎换算成 cones。
+        const slope = inputField(terrainInput.slope, '旧复合地形的坡度')
+        const density = inputField(terrainInput.density, '旧复合地形的覆盖度')
+        surface.terrain = { mode: terrainMode, ...(slope ? { slope } : {}), ...(density ? { density } : {}) }
+      } else if (terrainMode === 'cones') {
+        // 统计锥复合地形（2026-12-06，TiRT 移植 T3b，terrain_type 2）：全局 height / radius / density 或 shapes（多类锥），
+        // classes 数组按地类覆盖（{classes: [地类码…], height, radius, density | shapes, enabled}）。这里只整理类型：
+        // 数值（含数字字符串）转成数，其他值转 null 交给引擎；参数是否可用由引擎判断，不可用的地类按平地并写入 warnings。
+        const coneNumber = (value) => {
+          const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
+          return typeof number === 'number' && Number.isFinite(number) ? number : null
+        }
+        const coneShape = (item) => {
+          const shape = {}
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return shape
+          for (const key of ['height', 'radius', 'density'])
+            if (item[key] !== undefined) shape[key] = coneNumber(item[key]?.value ?? item[key])
+          return shape
+        }
+        const coneEntry = (item) => {
+          const entry = coneShape(item)
+          if (Array.isArray(item?.shapes)) entry.shapes = item.shapes.map(coneShape)
+          return entry
+        }
+        surface.terrain = { mode: 'cones', ...coneEntry(terrainInput) }
+        if (Array.isArray(terrainInput.classes)) {
+          surface.terrain.classes = terrainInput.classes.filter((item) => item && typeof item === 'object' && !Array.isArray(item)).map((item) => {
+            const entry = coneEntry(item)
+            entry.classes = (Array.isArray(item.classes) ? item.classes : []).map(Number).filter((code) => Number.isInteger(code) && code >= 0 && code <= 255)
+            if (typeof item.enabled === 'boolean') entry.enabled = item.enabled
+            return entry
+          })
+        }
       } else {
-        throw new Error('地形辐射模式须为 none、single、facet、hill 或 ridge')
+        throw new Error('地形辐射模式须为 none、single、facet 或 cones')
       }
     }
     // 土壤亮度（BSM 参数）：给出时限制在 0.05–1，省略则沿用 classes.json 的 0.25。
@@ -712,6 +810,51 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       const brightness = Number(brightnessInput)
       if (!Number.isFinite(brightness) || brightness < 0.05 || brightness > 1) throw new Error('地表土壤亮度 soilBrightness 须为 0.05–1 之间的数（省略则用默认 0.25）')
       surface.soilBrightness = brightness
+    }
+    // 冠层结构（2026-12-06，TiRT 移植 T1）：垄行 / 离散树冠。界面暂不提供入口；工程文件或接口请求里给出
+    // surface.canopyStructure（对象或数组）、surface.rows / cropRows、surface.crown 时转给引擎。
+    // 这里只保留 type、classes 和数值参数；参数是否可用由引擎判断，不可用的条目引擎按均质冠层继续，
+    // 并在 scene_summary.json 的 warnings 与 canopyStructure 里说明（健壮优先，不在此处报错）。
+    const structureEntry = (item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+      const entry = {}
+      for (const [key, value] of Object.entries(item)) {
+        if (key === 'type' && typeof value === 'string') entry.type = value.trim()
+        else if (key === 'classes' && Array.isArray(value)) entry.classes = value.map(Number).filter((code) => Number.isInteger(code) && code >= 0 && code <= 255)
+        else if (typeof value === 'number' && Number.isFinite(value)) entry[key] = value
+      }
+      return Object.keys(entry).length ? entry : null
+    }
+    if (surfaceInput.canopyStructure !== undefined && surfaceInput.canopyStructure !== null) {
+      const list = (Array.isArray(surfaceInput.canopyStructure) ? surfaceInput.canopyStructure : [surfaceInput.canopyStructure]).map(structureEntry).filter(Boolean)
+      if (list.length) surface.canopyStructure = list
+    }
+    for (const key of ['rows', 'cropRows', 'crown']) {
+      const entry = structureEntry(surfaceInput[key])
+      if (entry) surface[key] = entry
+    }
+    // 冠层闭合只有 standard（2026-12-06 精简）：surface.canopyClosure 与条目的 closure 不再转给引擎
+    // （sanitizeScene 第 5 步已从拷贝里去掉并登记 warning）。
+    // 城市（2026-12-06，TiRT 移植 T4）：surface.urban（对象或数组）转给引擎：classes、enabled、数值参数、
+    // 反射率数组，以及建筑参数的栅格字段 {file, band}。参数是否可用由引擎判断（不可用时按原模型继续并标注）。
+    const urbanEntry = (item, index) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+      const entry = {}
+      for (const [key, value] of Object.entries(item)) {
+        if (key === 'classes' && Array.isArray(value)) entry.classes = value.map(Number).filter((code) => Number.isInteger(code) && code >= 0 && code <= 255)
+        else if (key === 'enabled' && typeof value === 'boolean') entry.enabled = value
+        else if (typeof value === 'number' && Number.isFinite(value)) entry[key] = value
+        else if (Array.isArray(value) && value.every((v) => typeof v === 'number' && Number.isFinite(v))) entry[key] = value
+        else if (['length', 'width', 'height', 'density', 'azimuth'].includes(key) && value && typeof value === 'object') {
+          const field = inputField(value, `城市建筑参数 ${key}${index === undefined ? '' : `（第 ${index + 1} 项）`}`)
+          if (field) entry[key] = field
+        }
+      }
+      return Object.keys(entry).length ? entry : null
+    }
+    if (surfaceInput.urban !== undefined && surfaceInput.urban !== null) {
+      const list = (Array.isArray(surfaceInput.urban) ? surfaceInput.urban : [surfaceInput.urban]).map((item, index) => urbanEntry(item, index)).filter(Boolean)
+      if (list.length) surface.urban = list
     }
     // 步骤 4：观测几何与位置的常数范围检查（栅格由引擎逐像元检查）：VZA ∈ [0, 90)、
     // VAA ∈ [−360, 360]、纬度 ∈ [−90, 90]、经度 ∈ [−180, 360]，与 README 一致。
@@ -757,7 +900,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           scheme: 'tirt',
           // Preserve supported overrides; omitted fields keep the native engine's existing defaults.
           ...Object.fromEntries(['stomatalG0', 'minWindSpeed', 'leafEmissivity',
-            'soilConductivity', 'soilVolumetricCapacity', 'soilHeatFraction', 'maxStabilityIterations']
+            'soilConductivity', 'soilVolumetricCapacity', 'soilHeatFraction']
             .filter((key) => hasNumber(temperatureInput.energy?.[key]))
             .map((key) => [key, Number(temperatureInput.energy[key])])),
           soilHeatMethod: temperatureInput.energy?.soilHeatMethod || 'surface',
@@ -785,6 +928,8 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           // FIX(2026-11-24 S4): an invalid maxIterations is an error, not silently the engine default.
           ...(temperatureInput.energy?.maxIterations !== undefined && temperatureInput.energy?.maxIterations !== null && String(temperatureInput.energy.maxIterations).trim() !== ''
             ? { maxIterations: iterationCount(temperatureInput.energy.maxIterations) } : {}),
+          // 联合求解后备（TiRT 移植 T6）没有开关：引擎固定为只对主求解未闭合的像元/时次启用；旧工程的
+          // energy.jointSolver 不转给引擎（sanitizeScene 第 5 步登记 warning）。
           soilResistance: {
             method: soilResistanceMethod(temperatureInput.energy?.soilResistance),
             value: hasNumber(temperatureInput.energy?.soilResistance?.value) ? Number(temperatureInput.energy.soilResistance.value) : 200
@@ -817,6 +962,17 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         rtEnergy.diffuseFraction = diffuseFraction
       }
       temperature = { mode: 'rt', components, energy: rtEnergy }
+      // 城市 8 组分温度（T4，可选）：8 波段文件 {file} 或逐个字段；省略时引擎由 4 组分映射。
+      const urbanInput = temperatureInput.urban
+      if (urbanInput && typeof urbanInput === 'object') {
+        const urban = {}
+        if (String(urbanInput.file || '').trim()) urban.file = existingFile(urbanInput.file, '城市组分温度文件（8 波段）')
+        for (const key of ['roofSunlit', 'roofShaded', 'wallSunlit', 'wallShaded', 'streetSunlit', 'streetShaded', 'leafSunlit', 'leafShaded']) {
+          const field = inputField(urbanInput[key], `城市组分温度 ${key}（K）`)
+          if (field) urban[key] = field
+        }
+        if (Object.keys(urban).length) temperature.urban = urban
+      }
     }
 
     // 步骤 6：汇总配置。threads 限制在 0–256 的整数（0 的含义由引擎决定，待核对）；

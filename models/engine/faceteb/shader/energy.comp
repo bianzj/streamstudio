@@ -69,7 +69,7 @@ const float T_SURFACE_MAX=380.0;
 void maximum(uint k,float v) { if(isnan(v)||isinf(v)) atomicOr(stats[5],1u); else atomicMax(stats[k],floatBitsToUint(max(0.0,v))); }
 // 入口：一线程处理一个面元的全部（状态, 侧）。副作用：写 optics/T/F/stats。
 void main() {
-    uint f=gl_GlobalInvocationID.x;
+    uint f=(gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x);
     if(f>=pc.facets) return;
     // 步骤 1：定位面元：s0 = 第 0 侧编号，p = P 偏移，object = 物体面元，
     //   leaf = 植被叶片（P[0]>0.5）；faces 为能量平衡中参与长波发射的面数（用于响应系数）。
@@ -88,6 +88,9 @@ void main() {
     }
     // 步骤 2：对日照(0)与阴影(1)两个状态循环；index 为该状态下第 0 侧在 T/I/F 中的位置。
     bool energyViolation=false;
+    // 等效温度残差超过 0.5 K（与 energyphysics.h 的 facetEnergyMaxEquivalentK 相同）：按面元计数，
+    // 收敛判据要求这类面元少于 0.1 %（分位数），最大值只进诊断（2026-12-05）。
+    bool equivalentViolation=false;
     for(uint state=0u;state<2u;++state) {
         uint index=state*surfaces+s0,b=index*12u,z=index*12u;
         // phase 1：牛顿更新温度。残差 = 净辐射 − 显热 − 潜热 − 储热 − 光伏 (+ 非叶物体热源)，
@@ -232,9 +235,11 @@ void main() {
             // 统计：最大残差、最大“残差/响应”（等效温度偏差 K）、能量不闭合判据 |残差| ≥ 2 W m-2。
             maximum(0u,abs(residual));maximum(1u,abs(residual)/max(1.0,response));
             energyViolation=energyViolation||abs(residual)>=2.0;
+            equivalentViolation=equivalentViolation||abs(residual)/max(1.0,response)>0.5;
             if(leaf) {maximum(2u,F[j+10u]);maximum(3u,abs(residual));}
         }
     }
     // One invocation owns one facet: count once across both states and sides.
     if(pc.phase==0u&&energyViolation) atomicAdd(stats[6],1u);
+    if(pc.phase==0u&&equivalentViolation) atomicAdd(stats[7],1u);
 }

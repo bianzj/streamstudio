@@ -36,6 +36,8 @@ let mainWindow = null
 let serverProcess = null
 let serverQuitting = false
 let appOrigin = ''
+// 为 true 时不再询问“放弃未保存的修改”：本地服务已停止、页面必须重新载入或程序必须关闭的场合。
+let skipUnloadPrompt = false
 // serverCrashTimes：记录服务进程最近的崩溃时刻（毫秒时间戳），用于限制自动重启频率。
 const serverCrashTimes = []
 
@@ -110,6 +112,13 @@ if (!hasSingleInstanceLock) {
   // 退出流程：第一次 before-quit 先阻止退出，等服务进程优雅停止后再 app.quit()；
   // serverQuitting 防止重复进入，第二次 quit 时 serverProcess 已置空而直接放行。
   app.on('before-quit', (event) => {
+    // 窗口还开着时先关窗口：页面有未保存的三维工程修改会先确认（will-prevent-unload）；
+    // 用户取消则窗口和本地服务都保持原样。窗口关掉后 window-all-closed 会再次 app.quit()（2026-12-05）。
+    if (mainWindow && !mainWindow.isDestroyed() && !skipUnloadPrompt && !serverQuitting) {
+      event.preventDefault()
+      mainWindow.close()
+      return
+    }
     const record = serverProcess
     if (!record || record.exited) return
     event.preventDefault()
@@ -291,6 +300,7 @@ async function handleServerExit(record, environment) {
   if (serverCrashTimes.length > 2 || smokeTest) {
     if (!smokeTest) dialog.showErrorBox('Stream Studio 本地服务已停止', `本地服务进程反复意外退出（代码 ${record.exitCode}），程序将关闭。${detail ? `\n\n${detail}` : ''}`)
     serverProcess = null
+    skipUnloadPrompt = true
     app.quit()
     return
   }
@@ -301,7 +311,9 @@ async function handleServerExit(record, environment) {
     await waitForServer(restarted.url)
     appOrigin = new URL(restarted.url).origin
     if (mainWindow && !mainWindow.isDestroyed()) {
-      await mainWindow.loadURL(restarted.url)
+      // 旧页面连着已退出的服务，必须重新载入；此时不再询问未保存修改（已无法保存到旧服务）。
+      skipUnloadPrompt = true
+      try { await mainWindow.loadURL(restarted.url) } finally { skipUnloadPrompt = false }
       dialog.showMessageBox(mainWindow, {
         type: 'warning', title: 'Stream Studio',
         message: '本地服务进程意外退出，已自动重启。',
@@ -311,6 +323,7 @@ async function handleServerExit(record, environment) {
   } catch (error) {
     dialog.showErrorBox('Stream Studio 本地服务重启失败', error?.stack || String(error))
     serverProcess = null
+    skipUnloadPrompt = true
     app.quit()
   }
 }
@@ -430,6 +443,18 @@ async function createWindow() {
   })
   mainWindow.once('ready-to-show', () => {
     if (!smokeTest) mainWindow.show()
+  })
+  // 页面在 beforeunload 里表示“有未保存的三维工程修改”时（关窗、Ctrl+R 重新载入），Electron 默认静默取消关闭；
+  // 这里弹中文确认框：选“放弃修改”时 event.preventDefault() 表示忽略页面的阻止、照常关闭/重新载入（2026-12-05）。
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    if (skipUnloadPrompt || smokeTest) { event.preventDefault(); return }
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning', title: 'Stream Studio',
+      buttons: ['放弃修改并继续', '取消'], defaultId: 1, cancelId: 1, noLink: true,
+      message: '当前三维工程有未保存的修改。',
+      detail: '继续关闭或重新载入将放弃这些修改。选择“取消”回到程序，可先保存工程（Ctrl+S）。'
+    })
+    if (choice === 0) event.preventDefault()
   })
   mainWindow.on('closed', () => { mainWindow = null })
   await mainWindow.loadURL(url)

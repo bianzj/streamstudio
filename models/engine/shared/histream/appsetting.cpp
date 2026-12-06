@@ -117,6 +117,36 @@ const char* deviceTypeName(VkPhysicalDeviceType type)
 	}
 }
 
+// 作用：体元/光线追踪着色器实际依赖、但 nvvk 只按“扩展是否存在”筛选时查不出来的特性（2026-12-05）。
+// 返回缺失特性名（逗号分隔），空串表示齐全。原先缺这些特性的设备也会被选中，随后在建管线或运行着色器时
+// 失败（或结果未定义）；现在这类设备不进入候选：auto 改用下一块 GPU 或 CPU，gpu 时给出缺失的特性名。
+std::string missingShaderFeatures(VkPhysicalDevice device)
+{
+	VkPhysicalDeviceShaderAtomicFloatFeaturesEXT atomicFloat{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT };
+	VkPhysicalDeviceRayQueryFeaturesKHR rayQuery{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+	rayQuery.pNext = &atomicFloat;
+	VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+	acceleration.pNext = &rayQuery;
+	VkPhysicalDeviceVulkan12Features vulkan12{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+	vulkan12.pNext = &acceleration;
+	VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+	features.pNext = &vulkan12;
+	vkGetPhysicalDeviceFeatures2(device, &features);
+	std::string missing;
+	const auto need = [&](VkBool32 value, const char* name) {
+		if (value == VK_TRUE) return;
+		if (!missing.empty()) missing += ", ";
+		missing += name;
+	};
+	need(features.features.shaderInt64, "shaderInt64");
+	need(vulkan12.bufferDeviceAddress, "bufferDeviceAddress");
+	need(vulkan12.scalarBlockLayout, "scalarBlockLayout");
+	need(acceleration.accelerationStructure, "accelerationStructure");
+	need(rayQuery.rayQuery, "rayQuery");
+	need(atomicFloat.shaderBufferFloat32AtomicAdd, "shaderBufferFloat32AtomicAdd");
+	return missing;
+}
+
 // voxelIndex/facetIndex are the "gpu" control values that select each device
 // in the ray-tracing (VoxelRT/VoxelEB/Raytracing) and Facet backends; -1 = unsupported.
 // 作用：生成可用设备的 JSON 报告（逻辑处理器数、lavapipe 线程上限、各 GPU 及其在 Voxel/Facet
@@ -160,6 +190,7 @@ std::string deviceReportJson(const std::vector<VkPhysicalDevice>& physicalDevice
 
 // 作用：不做完整初始化，只临时创建窗口与 Vulkan 实例来枚举设备并返回 JSON 报告。
 // 说明：以 Auto 后端探测，这样 lavapipe 也会出现在报告里；探测后立即 destroy。
+//       2026-12-05：窗口建不起来（无桌面会话）时照样无窗口探测。
 std::string AppSetting::describeDevices()
 {
 	std::string report;
@@ -167,7 +198,7 @@ std::string AppSetting::describeDevices()
 	probe.m_deviceReport = &report;
 	probe.computeBackend = ComputeBackend::Auto;
 	registerLavapipe(ComputeBackend::Auto);
-	probe.initWindow();
+	probe.m_hasWindow = probe.initWindow() != 0;
 	probe.initVulkan();
 	probe.destroy();
 	return report;
@@ -175,15 +206,23 @@ std::string AppSetting::describeDevices()
 
 // 作用：完整初始化：注册驱动 → 创建隐藏窗口 → 创建 Vulkan 上下文 → 创建表面。
 // 输入：gpuIndex（所选 GPU 在合格设备中的下标）、backend；失败时抛 std::runtime_error。
+// 2026-12-05：引擎是批处理计算，从不呈现画面。窗口/表面只是历史遗留：GLFW 起不来（无桌面会话、服务账户、
+//   远程会话）或表面建不起来时不再失败，改为无窗口运行（swapchain 扩展也改为可选）。
 void AppSetting::init(int gpuIndex, ComputeBackend backend)
 {
 	gpuDeviceIndex = gpuIndex;
 	computeBackend = backend;
 	registerLavapipe(backend);
-	if (initWindow() == 0)
-		throw std::runtime_error("GLFW window initialization failed; a Vulkan surface cannot be created");
+	m_hasWindow = initWindow() != 0;
+	if (!m_hasWindow)
+		std::cerr << "stream-engine: no window/surface available; running headless (batch computation does not present)\n";
 	initVulkan();
-	initSurface();
+	if (m_hasWindow) {
+		try { initSurface(); }
+		catch (const std::exception& error) {
+			std::cerr << "stream-engine: " << error.what() << "; continuing headless\n";
+		}
+	}
 }
 
 // 作用：按创建的逆序释放表面、Vulkan 上下文与 GLFW 窗口。
@@ -200,7 +239,8 @@ void AppSetting::destroy()
 
 	if (m_window) glfwDestroyWindow(m_window);
 	m_window = nullptr;
-	glfwTerminate();
+	if (m_hasWindow) glfwTerminate();
+	m_hasWindow = false;
 }
 
 // 作用：初始化 GLFW 并创建不可见窗口；返回 1 成功，0 失败（失败时已自行清理 GLFW）。
@@ -247,7 +287,9 @@ int AppSetting::initVulkan()
 	// Vulkan required extensions
 	if (m_ifDisplay) { assert(glfwVulkanSupported() == 1); }
 	uint32_t count{ 0 };
-	auto     reqExtensions = glfwGetRequiredInstanceExtensions(&count);
+	// 无窗口时不需要（也取不到）GLFW 的表面类实例扩展。
+	const char** reqExtensions = m_hasWindow ? glfwGetRequiredInstanceExtensions(&count) : nullptr;
+	if (!reqExtensions) count = 0;
 
 	// Requesting Vulkan extensions and layers
 	// 步骤 1：声明所需的实例/设备扩展与特性（Vulkan 1.3；光追加速结构、ray query、原子操作等）。
@@ -256,10 +298,12 @@ int AppSetting::initVulkan()
 	for (uint32_t ext_id = 0; ext_id < count; ext_id++)  // Adding required extensions (surface, win32, linux, ..)
 		m_contextInfo.addInstanceExtension(reqExtensions[ext_id]);
 	m_contextInfo.addInstanceExtension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, true);  // Allow debug names
-	m_contextInfo.addDeviceExtension(VK_KHR_SWAPCHAIN_EXTENSION_NAME);            // Enabling ability to present rendering
+	// 批处理从不呈现：swapchain 改为可选（2026-12-05），不暴露它的计算卡也能用。
+	m_contextInfo.addDeviceExtension(VK_KHR_SWAPCHAIN_EXTENSION_NAME, true);
 
 	VkPhysicalDeviceShaderClockFeaturesKHR clockFeature{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR };
-	m_contextInfo.addDeviceExtension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME, false, &clockFeature);
+	// shader clock 只用于可选的计时诊断，改为可选扩展（2026-12-05）。
+	m_contextInfo.addDeviceExtension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME, true, &clockFeature);
 	// #VKRay: Activate the ray tracing extension
 	// 光线追踪三件套：加速结构 + 光追管线 + ray query（体元模式的 compute 着色器用 ray query 追踪）。
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeatures = nvvk::make<VkPhysicalDeviceAccelerationStructureFeaturesKHR>();
@@ -349,8 +393,19 @@ int AppSetting::initVulkan()
 		return properties.deviceType;
 	};
 	std::vector<uint32_t> gpuDevices, cpuDevices;
-	for (const uint32_t index : compatibleDevices)
+	std::string rejectedDevices; // 有扩展、但缺少着色器实际用到的特性而被排除的设备（2026-12-05）
+	for (const uint32_t index : compatibleDevices) {
+		const std::string missing = missingShaderFeatures(physicalDevices[index]);
+		if (!missing.empty()) {
+			VkPhysicalDeviceProperties properties{};
+			vkGetPhysicalDeviceProperties(physicalDevices[index], &properties);
+			rejectedDevices += std::string(rejectedDevices.empty() ? "" : "; ") + properties.deviceName + " lacks " + missing;
+			continue;
+		}
 		(deviceType(index) == VK_PHYSICAL_DEVICE_TYPE_CPU ? cpuDevices : gpuDevices).push_back(index);
+	}
+	if (!rejectedDevices.empty() && !m_deviceReport)
+		std::cerr << "stream-engine: excluded Vulkan device(s): " << rejectedDevices << '\n';
 	// GPU index order: discrete GPUs first, then Vulkan enumeration order.
 	std::sort(gpuDevices.begin(), gpuDevices.end());
 	// GPU 下标顺序：独立显卡优先，其余保持 Vulkan 枚举顺序；gpuIndex 即指该顺序中的位置。
@@ -364,22 +419,34 @@ int AppSetting::initVulkan()
 	}
 	const std::vector<uint32_t>& gpuCandidates = gpuDevices;
 	// 步骤 5：按后端决定物理设备。Cpu 用 lavapipe；Auto 在没有合格 GPU 时回退到 CPU；
-	//       否则按 gpuDeviceIndex 取 GPU（越界抛错并给出有效范围）。
+	//       否则按 gpuDeviceIndex 取 GPU（gpu 后端越界抛错并给出有效范围；auto 后端越界时改用 GPU 0 并标注）。
 	uint32_t selectedDevice = 0;
+	std::string fallback; // 非空：实际设备与请求不同的原因（写进 STREAM_ENGINE_BACKEND 行，服务端据此提示）
 	if (computeBackend == ComputeBackend::Cpu
 		|| (computeBackend == ComputeBackend::Auto && gpuCandidates.empty() && !cpuDevices.empty())) {
 		if (cpuDevices.empty())
 			throw std::runtime_error("Mesa lavapipe CPU Vulkan device is unavailable or lacks the required features");
-		if (computeBackend == ComputeBackend::Auto)
+		if (computeBackend == ComputeBackend::Auto) {
 			std::cerr << "stream-engine: no compatible Vulkan GPU; falling back to the CPU backend\n";
+			fallback = rejectedDevices.empty()
+				? "no compatible Vulkan GPU (hardware ray tracing); using Mesa lavapipe on the CPU"
+				: "no compatible Vulkan GPU (" + rejectedDevices + "); using Mesa lavapipe on the CPU";
+		}
 		selectedDevice = cpuDevices.front();
 	} else {
 		if (gpuCandidates.empty())
-			throw std::runtime_error("No Vulkan GPU supports the required ray tracing features");
-		if (gpuDeviceIndex < 0 || static_cast<size_t>(gpuDeviceIndex) >= gpuCandidates.size())
-			throw std::runtime_error("GPU index " + std::to_string(gpuDeviceIndex) + " is out of range; "
+			throw std::runtime_error(rejectedDevices.empty()
+				? std::string("No Vulkan GPU supports the required ray tracing features")
+				: "No Vulkan GPU supports the required features (" + rejectedDevices + "); choose the auto or cpu backend");
+		if (gpuDeviceIndex < 0 || static_cast<size_t>(gpuDeviceIndex) >= gpuCandidates.size()) {
+			const std::string range = "GPU index " + std::to_string(gpuDeviceIndex) + " is out of range; "
 				+ std::to_string(gpuCandidates.size()) + " compatible GPU(s) found (valid: 0-"
-				+ std::to_string(gpuCandidates.size() - 1) + ")");
+				+ std::to_string(gpuCandidates.size() - 1) + ")";
+			if (computeBackend != ComputeBackend::Auto) throw std::runtime_error(range);
+			std::cerr << "stream-engine: " << range << "; auto backend uses GPU 0\n";
+			fallback = range + "; using GPU 0";
+			gpuDeviceIndex = 0;
+		}
 		selectedDevice = gpuCandidates[static_cast<size_t>(gpuDeviceIndex)];
 	}
 	{
@@ -412,6 +479,10 @@ int AppSetting::initVulkan()
 				std::cout << " (requested " << requested << ", lavapipe max " << kLavapipeMaxThreads << ")";
 		}
 		std::cout << std::endl;
+		// 机器可读的实际后端（2026-12-05）：服务端写进运行清单，auto 回退时提示用户。
+		std::cout << "STREAM_ENGINE_BACKEND\t{\"requested\":\"" << backendName(computeBackend)
+			<< "\",\"kind\":\"" << (cpu ? "cpu" : "gpu") << "\",\"device\":" << jsonString(properties.deviceName)
+			<< ",\"fallback\":" << jsonString(fallback.c_str()) << "}" << std::endl;
 	}
 	// （屏蔽校验层中编号 1303270965 的“general layout”性能警告，原作者认为是误报。）
 	m_context.ignoreDebugMessage(1303270965);  // Bogus "general layout" perf warning.

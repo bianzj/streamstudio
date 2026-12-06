@@ -581,7 +581,7 @@ function loadDraft() {
 // 输入：toast（消息提示回调）、onClose（返回三维场景工作台的回调）；输出：{ open, openProject, close, command, isOpen }。
 // 说明：工作台的状态（表单、工程、运行任务、栅格缓存、显示参数）都封装在本闭包内，
 // 界面以 innerHTML 重绘 + 事件委托的方式更新，不依赖框架。
-export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange = () => {}, onSceneKind = () => {}, onOperationChange = () => {} }) {
+export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange = () => {}, onSceneKind = () => {}, onOperationChange = () => {}, onProjectLoaded = () => {} }) {
   const api = streamApi
   const root = document.getElementById('streamWorkspace')
   const $ = (selector) => root.querySelector(selector)
@@ -871,15 +871,17 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   function syncAssimilationUI() {
     const button = $('#swRun')
     const label = $('#swRunLabel')
+    // 工作台尚未渲染（例如启动后第一次从三维同步共用信息）时没有这些元素，直接返回（2026-12-05）。
+    if (!button || !label) return
     const retrieval = retrievalActive()
-    $('[data-action="era5"]').hidden = retrieval
+    const era5Button = $('[data-action="era5"]')
+    if (era5Button) era5Button.hidden = retrieval
     if (retrieval) {
       label.textContent = '运行反演'
       button.disabled = centerKind === '3d' || running || starting || !(status?.executableExists && status?.dataReady)
       button.title = centerKind === '3d' ? '三维场景的这项操作尚未接入引擎' : 'F5'
       return
     }
-    if (!button || !label) return
     const as = form.assimilation
     const eb = form.temperature.mode === 'eb'
     const on = assimilating()
@@ -1792,6 +1794,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     renderHeader()
     showRun(null)
     show()
+    try { onProjectLoaded() } catch {}
   }
 
   // 作用：保存工程。已有路径且非另存为时直接覆盖保存；否则选择目录，目标已有工程时询问是否覆盖。
@@ -1854,6 +1857,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     void refreshPacks()
     if (migrated) addLog('该工程是旧版单景工程（当地时刻 + 时区），已换算为 UTC 过境时刻；保存时写为新的 stream-project.json，原文件不变。')
     if (description) addLog(description)
+    // 主界面据此把“二维一侧上次同步的共用信息”重置为本工程的值：打开工程不是用户改动，不能推给三维（2026-12-05）。
+    try { onProjectLoaded() } catch {}
     return true
   }
 

@@ -29,6 +29,8 @@ struct PixelEbForcing {
     int spinupNodesUsed = 0;
     bool elevationCorrection = false;
     bool waterSkinMissing = false;
+    // 土壤水分来源为气象强迫、但数据里没有 swvl1：2026-12-05 起不再中止，改用地类缺省含水量并标注。
+    bool soilMoistureMissing = false;
     long long moistureFallback = 0;
     std::vector<std::string> spinupNotes;
 };

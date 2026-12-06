@@ -9373,7 +9373,7 @@
         "depth": 4,
         "samples": 16,
         "specularEnabled": true,
-        "facetBackend": "gpu",
+        "facetBackend": "auto",
         "heterogeneousVoxel": false,
         "periodicTraversalCount": 0,
         "skyboxEnabled": false,

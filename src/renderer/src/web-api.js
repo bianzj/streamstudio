@@ -69,8 +69,16 @@ function chooseFile(accept) {
   })
 }
 
+// 界面当前打开的三维工程（project.json 路径）。2026-12-05：导入、读取、保存等工程内操作都带上它，
+// 服务端按它定位工程目录，而不是按服务端自己记的“当前工程”——两者可能分叉（运行中新建工程、
+// 另存为期间又有修改等），原先会把导入的 OBJ/纹理写进另一个工程。
+let projectContext = ''
+const withProject = (value = {}) => (projectContext ? { ...value, projectPath: projectContext } : value)
+
 // 模块：webApi 接口表。多数为 POST + JSON；readResult 通过 Accept 头请求二进制格式。
 export const webApi = {
+  setProjectContext: (path) => { projectContext = String(path || '') },
+  projectContext: () => projectContext,
   defaults: () => request('/api/defaults'),
   devices: (executable, refresh = false) => request(`/api/devices?${new URLSearchParams({ executable: executable || '', refresh: refresh ? '1' : '0' })}`),
   openProject: (path, mode) => post('/api/project/open', { path, mode }),
@@ -94,16 +102,18 @@ export const webApi = {
   },
   createProject: (project) => post('/api/project/create', project),
   chooseObj: () => chooseFile('.obj,text/plain'),
-  importObj: ({ name, content }) => post('/api/project/import-obj', { name, content }),
-  generateTarpCover: ({ fileName, name }) => post('/api/project/tarp-cover', { fileName, name }),
-  importMeteo: ({ name, content }) => post('/api/project/import-meteo', { name, content }),
-  importDem: ({ name, contentBase64, projectPath }) => post('/api/project/import-dem', { name, contentBase64, projectPath }),
-  inspectDem: ({ path, projectPath }) => post('/api/project/dem-info', { path, projectPath }),
-  importSpectrum: ({ name, content }) => post('/api/project/import-spectrum', { name, content }),
-  importTexture: ({ name, contentBase64 }) => post('/api/project/import-texture', { name, contentBase64 }),
-  saveDistribution: (data) => post("/api/project/distribution", data),
-  readText: (path) => post('/api/project/read', { path }),
-  saveXml: ({ path, content, project }) => post('/api/project/save', { path, content, project }),
+  importObj: ({ name, content }) => post('/api/project/import-obj', withProject({ name, content })),
+  generateTarpCover: ({ fileName, name }) => post('/api/project/tarp-cover', withProject({ fileName, name })),
+  importMeteo: ({ name, content }) => post('/api/project/import-meteo', withProject({ name, content })),
+  importDem: ({ name, contentBase64, projectPath }) => post('/api/project/import-dem', { name, contentBase64, projectPath: projectPath || projectContext }),
+  inspectDem: ({ path, projectPath }) => post('/api/project/dem-info', { path, projectPath: projectPath || projectContext }),
+  importSpectrum: ({ name, content }) => post('/api/project/import-spectrum', withProject({ name, content })),
+  importTexture: ({ name, contentBase64 }) => post('/api/project/import-texture', withProject({ name, contentBase64 })),
+  saveDistribution: (data) => post("/api/project/distribution", withProject(data)),
+  readText: (path) => post('/api/project/read', withProject({ path })),
+  // 工程内图像预览地址（带当前工程，服务端据此解析相对路径）。
+  projectImageUrl: (path) => `/api/project/image?${new URLSearchParams({ path: String(path || ''), ...(projectContext ? { projectPath: projectContext } : {}) })}`,
+  saveXml: ({ path, content, project }) => post('/api/project/save', withProject({ path, content, project })),
   saveProjectAs: (project) => post('/api/project/save-as', project),
   openPath: async (path) => { await post('/api/open', { path }); return '' },
   openHelpDocument: (document) => post('/api/help/open', { document }),

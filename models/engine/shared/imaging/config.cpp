@@ -15,6 +15,7 @@
 // ==========================================================================
 
 #include "config.h"
+#include "classes.h"
 #include "../../pixeleb/forcing/forcing_metadata.h"
 #include "../io/utc.h"
 #include "../io/seproject.h"
@@ -183,9 +184,10 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             throw std::runtime_error("surface.needleLeafModel 必须为 Prospect 或 Liberty");
         config.libertyForNeedleleaf = name == "Liberty";
     }
-    // 步骤 2a：地形辐射模式 none / single / facet(composite) / hill / ridge；
-    //         各模式检查必须提供的坡度、坡向、密度、DEM 栅格及取值范围（坡度 0–90°，
-    //         坡向 0–360°，山脊端面比例 0–0.5）。
+    // 步骤 2a：地形辐射模式 none / single / facet / cones（旧名 composite 映射为 facet 并写 warning）；
+    //         single、facet 检查必须提供的坡度、坡向、DEM 栅格及取值范围（坡度 0–90°，坡向 0–360°）。
+    //         旧配置的 hill / ridge（2026-12-06 起已取消，复合地形只留 cones）不报错：记下原模式与坡度、密度字段，
+    //         由 image.cpp 换算成同坡度、同覆盖度的锥群并写 warning。
     const auto terrain = surface.GetObj("terrain");
     if (terrain.IsValid() && terrain.GetType() == CPLJSONObject::Type::Object) {
         const auto terrainMode = terrain.GetString("mode", "none");
@@ -206,27 +208,104 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
                     throw std::runtime_error("单一坡坡向须在 0–360 度之间");
             }
         } else if (terrainMode == "facet" || terrainMode == "composite") {
+            // composite 是 facet（DEM 面元法）的旧名（自 2.0.0 起只是别名）：映射为 facet 并写 warning（2026-12-06 审计 A10）。
+            if (terrainMode == "composite")
+                config.retiredOptionWarnings.push_back("surface.terrain.mode = composite 是 facet（DEM 面元法）的旧名，已按 facet 计算；"
+                                                       "请把工程改为 mode = facet");
             if (!config.dem.fromFile()) throw std::runtime_error("面元法需要 DEM 栅格");
             config.terrainRadiation = TerrainRadiation::Facet;
-        } else if (terrainMode == "hill") {
-            config.terrainRadiation = TerrainRadiation::Hill;
-            config.terrainSlopeField = inputField(terrain, "slope");
-            config.terrainDensityField = inputField(terrain, "density");
-            if (!config.terrainSlopeField.present()) throw std::runtime_error("山包复合坡需要山包坡度栅格");
-            if (!config.terrainDensityField.present()) throw std::runtime_error("山包复合坡需要密度栅格");
-        } else if (terrainMode == "ridge") {
-            config.terrainRadiation = TerrainRadiation::Ridge;
-            config.terrainSlopeField = inputField(terrain, "slope");
-            config.terrainAspectField = inputField(terrain, "aspect");
-            config.terrainDensityField = inputField(terrain, "density");
-            if (!config.terrainSlopeField.present()) throw std::runtime_error("山脊复合坡需要山脊坡度栅格");
-            if (!config.terrainAspectField.present()) throw std::runtime_error("山脊复合坡需要山脊走向栅格");
-            if (!config.terrainDensityField.present()) throw std::runtime_error("山脊复合坡需要密度栅格");
-            config.terrainEndFraction = terrain.GetDouble("endFraction", 0.0);
-            if (!(config.terrainEndFraction >= 0.0 && config.terrainEndFraction <= 0.5))
-                throw std::runtime_error("山脊端面比例 endFraction 须在 0–0.5 之间");
+        } else if (terrainMode == "hill" || terrainMode == "ridge") {
+            // 旧配置兼容：山包 / 山脊复合坡已取消，按统计锥群（cones）计算。这里不校验、不抛异常；
+            // 字段读不出来（类型不对等）时当作没给，image.cpp 按平地并写 warning。
+            config.terrainRadiation = TerrainRadiation::Cones;
+            config.legacyTerrainMode = terrainMode;
+            const auto legacyField = [&](const char* key) {
+                Field field;
+                try { field = inputField(terrain, key); } catch (const std::exception&) { field = Field{}; }
+                if (!field.present()) {  // 也接受直接写成数的旧写法（"slope": 30）
+                    const auto value = terrain[key];
+                    if (value.IsValid() && (value.GetType() == CPLJSONObject::Type::Integer || value.GetType() == CPLJSONObject::Type::Long ||
+                                            value.GetType() == CPLJSONObject::Type::Double))
+                        field.value = value.ToDouble();
+                }
+                return field;
+            };
+            config.legacySlopeField = legacyField("slope");
+            config.legacyDensityField = legacyField("density");
+        } else if (terrainMode == "cones") {
+            // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形（TiRT terrain_type = 2）。全局参数 height / radius / density
+            // 或 shapes（多类锥的数组），按地类的覆盖写在 classes 数组里（每项 {"classes": [地类码…], 参数或 shapes，
+            // "enabled": false 表示这些地类按平地}）。参数不可用只记原因（coneProblems），相应地类按平地继续，不抛异常。
+            config.terrainRadiation = TerrainRadiation::Cones;
+            const auto number = [](const CPLJSONObject& object, const char* key) {
+                const auto value = object[key];
+                if (!value.IsValid()) return std::numeric_limits<double>::quiet_NaN();
+                if (value.GetType() == CPLJSONObject::Type::Integer || value.GetType() == CPLJSONObject::Type::Long ||
+                    value.GetType() == CPLJSONObject::Type::Double)
+                    return value.ToDouble(std::numeric_limits<double>::quiet_NaN());
+                return std::numeric_limits<double>::quiet_NaN();
+            };
+            // 一个对象的锥形：shapes 数组优先，否则 height / radius / density；全部缺省时返回 false（没有给锥）。
+            const auto shapesOf = [&](const CPLJSONObject& object, const std::string& source, std::vector<ConeShape>& shapes) {
+                shapes.clear();
+                const auto list = object["shapes"];
+                const auto one = [&](const CPLJSONObject& item, const std::string& where) {
+                    const ConeShape shape{number(item, "height"), number(item, "radius"), number(item, "density")};
+                    if (!(std::isfinite(shape.height) && shape.height > 0.0 && std::isfinite(shape.radius) && shape.radius > 0.0 &&
+                          std::isfinite(shape.density) && shape.density >= 0.0)) {
+                        config.coneProblems.push_back(where + "：锥高 height、锥底半径 radius 须为正数，密度 density（个 m⁻²）须为非负数");
+                        return false;
+                    }
+                    shapes.push_back(shape);
+                    return true;
+                };
+                if (list.IsValid() && list.GetType() == CPLJSONObject::Type::Array) {
+                    const auto items = list.ToArray();
+                    if (items.Size() == 0) {
+                        config.coneProblems.push_back(source + ".shapes：空数组");
+                        return false;
+                    }
+                    for (int index = 0; index < items.Size(); ++index)
+                        if (!one(items[index], source + ".shapes[" + std::to_string(index) + "]")) { shapes.clear(); return false; }
+                    return true;
+                }
+                if (!object["height"].IsValid() && !object["radius"].IsValid() && !object["density"].IsValid()) return false;
+                return one(object, source);
+            };
+            config.coneGlobalGiven = shapesOf(terrain, "surface.terrain", config.coneShapes);
+            const auto overrides = terrain["classes"];
+            if (overrides.IsValid() && overrides.GetType() == CPLJSONObject::Type::Array) {
+                const auto items = overrides.ToArray();
+                for (int index = 0; index < items.Size(); ++index) {
+                    const auto item = items[index];
+                    const std::string source = "surface.terrain.classes[" + std::to_string(index) + "]";
+                    ImageConfig::ConeTerrainOverride entry;
+                    entry.source = source;
+                    const auto codes = item.GetArray("classes");
+                    if (codes.IsValid())
+                        for (int k = 0; k < codes.Size(); ++k) {
+                            const int code = codes[k].ToInteger(-1);
+                            if (code >= 0 && code <= 255) entry.classes.push_back(code);
+                        }
+                    if (entry.classes.empty()) {
+                        config.coneProblems.push_back(source + "：没有可用的地类码（classes 须为 0–255 的整数数组），忽略该项");
+                        continue;
+                    }
+                    entry.enabled = item.GetBool("enabled", true);
+                    if (entry.enabled && !shapesOf(item, source, entry.shapes)) {
+                        if (entry.shapes.empty())
+                            config.coneProblems.push_back(source + "：没有可用的锥参数，这些地类按平地处理");
+                        entry.enabled = false;
+                    }
+                    config.coneOverrides.push_back(std::move(entry));
+                }
+            } else if (overrides.IsValid() && overrides.GetType() != CPLJSONObject::Type::Null) {
+                config.coneProblems.push_back("surface.terrain.classes 须为数组，忽略");
+            }
+            if (!config.coneGlobalGiven && config.coneOverrides.empty())
+                config.coneProblems.push_back("统计锥复合地形没有给出锥参数（height、radius、density 或 shapes），全部按平地处理");
         } else if (terrainMode != "none") {
-            throw std::runtime_error("地形辐射模式须为 none、single、facet、composite、hill 或 ridge");
+            throw std::runtime_error("地形辐射模式须为 none、single、facet 或 cones");
         }
     }
     // 步骤 2b：BSM 土壤亮度；负值（缺省 -1）表示使用 classes.json；给定则须在 0.05–1.0。
@@ -235,10 +314,105 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         throw std::runtime_error("地表土壤亮度 soilBrightness 须为 0.05–1.0 或省略（使用 classes.json）");
     config.latitude = inputField(surface, "latitude");
     config.longitude = inputField(surface, "longitude");
-    // 步骤 2c：记录不被模拟的冠层/行结构键（见 config.h ignoredStructureKeys），之后由主程序警告。
-    // FIX(2026-11-21 C9): structure inputs that this engine does not simulate are reported instead of ignored silently.
-    for (const char* key : {"treeStand", "canopyHeight", "crownShape", "crown", "rows", "cropRows", "canopyStructure"})
-        if (surface.GetObj(key).IsValid()) config.ignoredStructureKeys.push_back(std::string("surface.") + key);
+    // 步骤 2c：冠层结构（2026-12-06，TiRT 移植 T1）。surface.canopyStructure（对象或数组）、surface.rows / cropRows、
+    //         surface.crown 解析为 config.canopyStructures；参数不可用的条目只记录原因（structureProblems）并列入
+    //         ignoredStructureKeys，运行继续按均质冠层处理（健壮优先，不抛异常）。
+    //         场景级的旧标量键（treeStand、canopyHeight、crownShape）仍不使用，照旧记入 ignoredStructureKeys。
+    {
+        const auto addStructure = [&](const CPLJSONObject& item, const std::string& hint, const std::string& source) {
+            // 旧的闭合级别键（2026-12-06 起闭合只有 standard）：忽略并写一条 warning，条目本身照常使用。
+            if (item.IsValid() && item.GetType() == CPLJSONObject::Type::Object && item["closure"].IsValid())
+                config.retiredOptionWarnings.push_back(source + ".closure（" + item["closure"].ToString() +
+                                                       "）已取消：冠层闭合只有 standard，该键已忽略");
+            CanopyStructure structure;
+            std::string problem;
+            if (!parseCanopyStructure(item, hint, structure, problem)) {
+                config.structureProblems.push_back(source + "：" + problem);
+                config.ignoredStructureKeys.push_back(source);
+                return;
+            }
+            ImageConfig::CanopyStructureOverride entry;
+            entry.structure = structure;
+            entry.source = source;
+            const auto codes = item.GetArray("classes");
+            if (codes.IsValid() && codes.Size() > 0) {
+                for (int index = 0; index < codes.Size(); ++index) {
+                    const int code = codes[index].ToInteger(-1);
+                    if (code >= 0 && code <= 255) entry.classes.push_back(code);
+                }
+            } else if (structure.kind == CanopyKind::Row) entry.classes = {12, 14};
+            else if (structure.kind == CanopyKind::Crown) entry.classes = {1, 2, 3, 4, 5};
+            if (entry.classes.empty()) {
+                config.structureProblems.push_back(source + "：没有可用的地类码（classes 须为 0–255 的整数数组）");
+                config.ignoredStructureKeys.push_back(source);
+                return;
+            }
+            config.canopyStructures.push_back(std::move(entry));
+        };
+        const auto structure = surface["canopyStructure"];
+        if (structure.IsValid() && structure.GetType() == CPLJSONObject::Type::Array) {
+            const auto list = structure.ToArray();
+            for (int index = 0; index < list.Size(); ++index)
+                addStructure(list[index], "", "surface.canopyStructure[" + std::to_string(index) + "]");
+        } else if (structure.IsValid() && structure.GetType() != CPLJSONObject::Type::Null) {
+            addStructure(structure, "", "surface.canopyStructure");
+        }
+        for (const char* key : {"rows", "cropRows"})
+            if (surface.GetObj(key).IsValid()) addStructure(surface.GetObj(key), "row", std::string("surface.") + key);
+        if (surface.GetObj("crown").IsValid()) addStructure(surface.GetObj("crown"), "crown", "surface.crown");
+        for (const char* key : {"treeStand", "canopyHeight", "crownShape"})
+            if (surface.GetObj(key).IsValid()) config.ignoredStructureKeys.push_back(std::string("surface.") + key);
+        // 旧的全局闭合级别键 surface.canopyClosure（2026-12-06 起已取消，闭合只有 standard）：忽略并写 warning。
+        if (const auto closure = surface["canopyClosure"]; closure.IsValid() && closure.GetType() != CPLJSONObject::Type::Null)
+            config.retiredOptionWarnings.push_back("surface.canopyClosure（" + closure.ToString() +
+                                                   "）已取消：冠层闭合只有 standard，该键已忽略");
+    }
+    // 步骤 2d：城市参数（2026-12-06，TiRT 移植 T4）。surface.urban 为对象或数组；不可用的条目只记原因（urbanProblems），
+    //         这些地类按原来的模型继续（健壮优先，不抛异常）。
+    {
+        const auto addUrban = [&](const CPLJSONObject& item, const std::string& source) {
+            if (!item.GetBool("enabled", true)) return;
+            ImageConfig::UrbanOverride entry;
+            entry.source = source;
+            // 栅格形式的建筑参数先取出来，常数部分交给 parseUrbanSpec。
+            CPLJSONObject constants;
+            constants = item.Clone();
+            const char* rasterKeys[] = {"length", "width", "height", "density", "azimuth"};
+            Field* rasters[] = {&entry.length, &entry.width, &entry.height, &entry.density, &entry.azimuth};
+            for (int k = 0; k < 5; ++k) {
+                const auto value = item.GetObj(rasterKeys[k]);
+                if (value.IsValid() && value.GetType() == CPLJSONObject::Type::Object) {
+                    *rasters[k] = inputField(item, rasterKeys[k]);
+                    constants.Delete(rasterKeys[k]);
+                    if (!rasters[k]->fromFile() && std::isfinite(rasters[k]->value)) constants.Add(rasterKeys[k], rasters[k]->value);
+                }
+            }
+            std::string problem;
+            if (!parseUrbanSpec(constants, entry.spec, problem)) {
+                config.urbanProblems.push_back(source + "：" + problem);
+                return;
+            }
+            const auto codes = item.GetArray("classes");
+            if (codes.IsValid() && codes.Size() > 0) {
+                for (int index = 0; index < codes.Size(); ++index) {
+                    const int code = codes[index].ToInteger(-1);
+                    if (code >= 0 && code <= 255) entry.classes.push_back(code);
+                }
+            } else entry.classes = {13};
+            if (entry.classes.empty()) {
+                config.urbanProblems.push_back(source + "：没有可用的地类码（classes 须为 0–255 的整数数组）");
+                return;
+            }
+            config.urbanSpecs.push_back(std::move(entry));
+        };
+        const auto urban = surface["urban"];
+        if (urban.IsValid() && urban.GetType() == CPLJSONObject::Type::Array) {
+            const auto list = urban.ToArray();
+            for (int index = 0; index < list.Size(); ++index) addUrban(list[index], "surface.urban[" + std::to_string(index) + "]");
+        } else if (urban.IsValid() && urban.GetType() == CPLJSONObject::Type::Object) {
+            addUrban(urban, "surface.urban");
+        }
+    }
     // 步骤 3：观测几何 vza / vaa（常数或栅格）；地表类型必须来自栅格文件。
     const auto view = root.GetObj("view");
     config.vza = inputField(view, "vza");
@@ -511,8 +685,11 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         //         土壤阻抗（constant 或 sellers 依湿度）；各物理参数缺省值对齐 TIRTEB
         //         （input_tirteb.csv），并做范围检查。
         const auto energy = temperature.GetObj("energy");
+        // 方案只有 tirt。旧值 tirt-analytic（同一方案的旧名）忽略并写 warning（2026-12-06 审计 A10）；其他值仍报错。
         const auto scheme = energy.GetString("scheme", "tirt");
-        if (scheme != "tirt" && scheme != "tirt-analytic") throw std::runtime_error("能量平衡方案须为 tirt");
+        if (scheme == "tirt-analytic")
+            config.retiredOptionWarnings.push_back("temperature.energy.scheme = tirt-analytic 是 tirt 的旧名，已按 tirt 计算；该值已忽略");
+        else if (scheme != "tirt") throw std::runtime_error("能量平衡方案须为 tirt");
         const auto heat = energy.GetString("soilHeatMethod", "surface");
         if (heat == "surface") config.soilHeatMethod = SoilHeatMethod::Surface;
         else if (heat == "depth") config.soilHeatMethod = SoilHeatMethod::Depth;
@@ -525,7 +702,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.diffuseFraction = numberOr(energy, "diffuseFraction", 0.2, "temperature.energy.diffuseFraction");
         if (!std::isfinite(config.diffuseFraction) ||
             !(config.diffuseFraction == -1.0 || (config.diffuseFraction >= 0.0 && config.diffuseFraction <= 1.0)))
-            throw std::runtime_error("diffuseFraction 须为 -1（Erbs）或 0 到 1 之间的数");
+            throw std::runtime_error("diffuseFraction 须为 0 到 1 之间的数（缺省 0.2）或 -1（Erbs）");
         config.enforceSolarLimit = energy.GetBool("enforceSolarLimit", true);
         const auto resistance = energy.GetObj("soilResistance");
         if (resistance.IsValid() && resistance.GetType() == CPLJSONObject::Type::Object) {
@@ -533,7 +710,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             // (constant), so existing projects that only set the value are unchanged.
             const bool valueOnly = resistance.GetObj("value").IsValid() && !resistance.GetObj("method").IsValid();
             const auto method = valueOnly ? std::string("constant") : resistance.GetString("method", "sellers");
-            if (method != "constant" && method != "sellers") throw std::runtime_error("soilResistance.method 须为 constant 或 sellers");
+            if (method != "constant" && method != "sellers") throw std::runtime_error("soilResistance.method 须为 sellers（缺省）或 constant");
             config.soilResistanceFromMoisture = method == "sellers";
             // FIX(2026-11-21 B-S1): the value replaces fixedResistance of every soil class (image.cpp buildSurface),
             // so it gets the class-table rule (> 0, classes.cpp) plus a type check and a physical upper bound; 0 or a
@@ -567,11 +744,11 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.soilConductivity = numberOr(energy, "soilConductivity", 1.55, "temperature.energy.soilConductivity");
         config.soilVolumetricCapacity = numberOr(energy, "soilVolumetricCapacity", 1.298e6, "temperature.energy.soilVolumetricCapacity");
         const auto soilThermal = energy.GetString("soilThermal", "moisture");
-        if (soilThermal != "constant" && soilThermal != "moisture") throw std::runtime_error("soilThermal 须为 constant 或 moisture");
+        if (soilThermal != "constant" && soilThermal != "moisture") throw std::runtime_error("soilThermal 须为 moisture（缺省）或 constant");
         config.soilThermalFromMoisture = soilThermal == "moisture";
         // 叶片水分胁迫 β(θ)：moisture（缺省，2026-12-03）按土壤相对含水量线性插值；constant 只用地类表的 stress。
         const auto leafStress = energy.GetString("leafWaterStress", "moisture");
-        if (leafStress != "constant" && leafStress != "moisture") throw std::runtime_error("leafWaterStress 须为 constant 或 moisture");
+        if (leafStress != "constant" && leafStress != "moisture") throw std::runtime_error("leafWaterStress 须为 moisture（缺省）或 constant");
         config.leafStressFromMoisture = leafStress == "moisture";
         config.stressWiltingWetness = numberOr(energy, "stressWiltingWetness", 0.2, "temperature.energy.stressWiltingWetness");
         config.stressCriticalWetness = numberOr(energy, "stressCriticalWetness", 0.6, "temperature.energy.stressCriticalWetness");
@@ -584,12 +761,21 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.solarBinWidth = integerOr(energy, "spectralBinNm", 50, "temperature.energy.spectralBinNm");
         if (config.solarBinWidth < 1 || config.solarBinWidth > 100) throw std::runtime_error("spectralBinNm 须在 1–100 nm 之间");
         config.maxIterations = integerOr(energy, "maxIterations", 50, "temperature.energy.maxIterations");
+        // 联合求解后备没有开关（固定为只对主求解未闭合的像元 / 时次启用）。旧配置里的 energy.jointSolver
+        // （auto / true / false，2026-12-06 起已取消）忽略并写 warning，任何取值都不报错。
+        if (const auto joint = energy["jointSolver"]; joint.IsValid() && joint.GetType() != CPLJSONObject::Type::Null)
+            config.retiredOptionWarnings.push_back("temperature.energy.jointSolver（" + joint.ToString() +
+                                                   "）已取消：联合求解后备固定为只对主求解未闭合的像元 / 时次启用，该键已忽略");
         config.maxUnconvergedFraction = numberOr(energy, "maxUnconvergedFraction", config.maxUnconvergedFraction,
                                                  "temperature.energy.maxUnconvergedFraction");
         if (!stream_engine::validMaxUnconvergedFraction(config.maxUnconvergedFraction))
             throw std::runtime_error("temperature.energy.maxUnconvergedFraction 须在 0.01–1 之间");
         config.iceMelt = energy.GetBool("iceMelt", true);
-        config.maxStabilityIterations = integerOr(energy, "maxStabilityIterations", 60, "temperature.energy.maxStabilityIterations");
+        // energy.maxStabilityIterations：早已不用（温度与 1/L 共用 maxIterations）。2026-12-06（审计 A10）起不再读取、不校验类型
+        // （此前写成 1.5、"x" 会让整次运行报错），任何取值都忽略并写 warning。
+        if (const auto stability = energy["maxStabilityIterations"]; stability.IsValid() && stability.GetType() != CPLJSONObject::Type::Null)
+            config.retiredOptionWarnings.push_back("temperature.energy.maxStabilityIterations（" + stability.Format(CPLJSONObject::PrettyFormat::Plain) +
+                                                   "）已不使用：温度与稳定度 1/L 共用 maxIterations，该键已忽略");
         // EB 参数的统一合法性检查（正数/范围）。
         if (!(config.stomatalG0 > 0) || !(config.minWindSpeed >= 0) || !(config.referenceHeight > 0) ||
             !(config.leafEmissivity > 0 && config.leafEmissivity <= 1) ||
@@ -602,6 +788,14 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.componentsFile = inputFile(components.GetString("file", ""));
         const char* keys[] = {"soilSunlit", "soilShaded", "leafSunlit", "leafShaded"};
         for (int index = 0; index < 4; ++index) config.components[index] = inputField(components, keys[index]);
+        // 2026-12-06（T4）：城市 8 组分温度（可选）。
+        const auto urban = temperature.GetObj("urban");
+        if (urban.IsValid() && urban.GetType() == CPLJSONObject::Type::Object) {
+            config.urbanTemperatureFile = inputFile(urban.GetString("file", ""));
+            const char* urbanKeys[] = {"roofSunlit", "roofShaded", "wallSunlit", "wallShaded",
+                                       "streetSunlit", "streetShaded", "leafSunlit", "leafShaded"};
+            for (int index = 0; index < 8; ++index) config.urbanTemperatures[index] = inputField(urban, urbanKeys[index]);
+        }
     } else {
         throw std::runtime_error("温度模式须为 rt 或 eb");
     }
