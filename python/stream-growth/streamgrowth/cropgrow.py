@@ -138,7 +138,7 @@ class CropSetup:
 
 
 RECORD_FIELDS = (
-    "stage", "dvs", "lai", "lai_dead", "sai", "eai", "gai", "height", "sm", "tranrf", "rd", "tra", "evs", "et0", "irrigation", "rain",
+    "stage", "dvs", "lai", "lai_dead", "sai", "eai", "gai", "cover", "height", "sm", "tranrf", "rd", "tra", "evs", "et0", "irrigation", "rain",
     "wlvg", "wlvd", "wst", "wso", "wrt", "tagp", "cab", "vcmax25", "cdm", "cw", "n_struct", "gtotal",
 )
 
@@ -234,7 +234,9 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
         vals = {
             "stage": stage.astype(float), "dvs": np.where(growing_like, dvs, np.where(stage == SOWN, -1.0 + np.minimum(tsume / float(p["TSUMEM"]), 1.0), np.nan)),
             "lai": np.where(growing_like, lai, 0.0), "lai_dead": np.where(growing_like, lai_dead, 0.0), "sai": sai, "eai": eai,
-            "gai": np.where(growing_like, lai + 0.5 * (sai + eai), 0.0), "height": np.where(growing_like, height, 0.0),
+            "gai": np.where(growing_like, lai + 0.5 * (sai + eai), 0.0),
+            "cover": np.where(growing_like, 1.0 - np.exp(-0.5 * (lai + 0.5 * (sai + eai))), 0.0),  # 天顶方向的植被覆盖度（球形叶角）
+            "height": np.where(growing_like, height, 0.0),
             "sm": water.sm,
             "tranrf": np.where(stage == GROWING, tranrf, np.nan), "rd": np.where(growing_like, water.rd, np.nan), "tra": tra, "evs": evs,
             "et0": np.full(n, et0_all[t]), "irrigation": irr, "rain": np.full(n, rain_all[t]),
@@ -383,7 +385,7 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
         for t in sorted(record_set - set(rec_index)):
             rec_index.append(t)
             for k in fields:
-                records[k].append(np.full(n, np.nan if k not in ("lai", "lai_dead", "height", "gai", "sai", "eai") else 0.0, dtype=np.float32))
+                records[k].append(np.full(n, np.nan if k not in ("lai", "lai_dead", "height", "gai", "cover", "sai", "eai") else 0.0, dtype=np.float32))
         order = np.argsort(rec_index)
         rec_index = [rec_index[i] for i in order]
         records = {k: [v[i] for i in order] for k, v in records.items()}

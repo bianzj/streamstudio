@@ -17,13 +17,13 @@ from . import cropgrow
 from .soils import SOIL_TEXTURES
 
 STATE_COLUMNS = (
-    "date", "stage", "stage_name", "dvs", "lai", "lai_senescent", "stem_area_index", "ear_area_index", "green_area_index", "canopy_height_m",
+    "date", "stage", "stage_name", "dvs", "lai", "lai_senescent", "stem_area_index", "ear_area_index", "green_area_index", "cover", "canopy_height_m",
     "soil_moisture", "water_stress", "rooting_depth_cm", "transpiration_mm", "soil_evaporation_mm", "et0_mm", "irrigation_mm", "rain_mm",
     "leaf_green_kg_ha", "leaf_dead_kg_ha", "stem_kg_ha", "storage_kg_ha", "root_kg_ha", "above_ground_kg_ha",
     "cab", "vcmax25", "cdm", "cw", "prospect_n",
 )
 _RECORD_TO_COLUMN = {
-    "dvs": "dvs", "lai": "lai", "lai_dead": "lai_senescent", "sai": "stem_area_index", "eai": "ear_area_index", "gai": "green_area_index",
+    "dvs": "dvs", "lai": "lai", "lai_dead": "lai_senescent", "sai": "stem_area_index", "eai": "ear_area_index", "gai": "green_area_index", "cover": "cover",
     "height": "canopy_height_m", "sm": "soil_moisture", "tranrf": "water_stress", "rd": "rooting_depth_cm", "tra": "transpiration_mm",
     "evs": "soil_evaporation_mm", "et0": "et0_mm", "irrigation": "irrigation_mm", "rain": "rain_mm", "wlvg": "leaf_green_kg_ha",
     "wlvd": "leaf_dead_kg_ha", "wst": "stem_kg_ha", "wso": "storage_kg_ha", "wrt": "root_kg_ha", "tagp": "above_ground_kg_ha",
@@ -186,7 +186,7 @@ def run_point(daily, cfg: CropConfig) -> CropResult:
 
 def run_cells(daily, cfg: CropConfig, n: int, *, start_offset=None, smw=None, smfc=None, sm0=None, rooting_depth=None,
               initial_water_fraction=None, rue_scale=None, output_dates=None, interval_days: int = 10,
-              fields=("stage", "dvs", "lai", "lai_dead", "gai", "height", "sm", "cab", "vcmax25")):
+              fields=("stage", "dvs", "lai", "lai_dead", "gai", "cover", "height", "sm", "cab", "vcmax25")):
     """栅格（逐像元）模式：n 个格点共用气象，各格点可有不同的播种偏移（天）、土壤水分常数、可扎根深度、初始水分、管理系数。
     各数组里的 NaN 用 cfg 的缺省值。返回 dict：result（cropgrow.simulate 的结果）、record_dates、params、key、regime、notes、info。"""
     notes = list(daily.notes)

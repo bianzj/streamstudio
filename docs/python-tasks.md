@@ -190,7 +190,7 @@ GDAL 的处理：栅格任务的常规输入是 GeoTIFF，读入要 GDAL，所�
 | `sensors.read` | 传感器数据读取 | `streamsensors.<传感器>` 的 `read_data_product` / `read_native_product`、`add_lst_auxiliary`；双通道传感器可顺带分裂窗 LST | 无 |
 | `growth.crop` | 作物生长（STREAM 植被生长模块） | `streamgrowth.cropgrow`（作物分支，自有）；点模式或栅格（逐像元）模式；见 3.6 | 无 |
 | `growth.orchard` | 果园生长（STREAM 植被生长模块） | `streamgrowth.orchard`（果园分支，自有）；点模式或栅格模式；见 3.6.2 | 无 |
-| `growth.forest` | 森林生长（STREAM 植被生长模块 · 3-PG） | `streamgrowth.threepg`（森林分支，自有实现，与 r3PG 对照一致）；见 3.6.3 | 无 |
+| `growth.forest` | 森林生长（STREAM 植被生长模块 · 3-PG） | `streamgrowth.threepg`（森林分支，自有实现，逐像元向量化，与 r3PG 对照一致）；点模式或栅格模式；见 3.6.3 | 无 |
 
 组分温度任务没有版本或方法参数，也不接受外部给定的权重矩阵：权重由 LAI、组分发射率与各视角几何按参考算法自己的辐射模型计算（3.5 节）。
 
@@ -345,7 +345,7 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 |---|---|---|---|---|
 | 作物（一年生） | `growth.crop` | 作物分支 `streamgrowth.cropgrow` | 小麦（冬、春）、玉米（夏、春）、水稻（单季、东北粳稻、双季早 / 晚）、大豆（春、夏）、棉花 | `streamgrowth.wofost`：经 PCSE 调用 WOFOST 7.2，只用来核对物候实现；SAFY 已并入（同一种光能利用率碳来源），模块删除。AquaCrop、DSSAT、APSIM 不接 |
 | 果园（多年生果树） | `growth.orchard` | 果园分支 `streamgrowth.orchard` | 苹果（黄土高原）、柑橘（赣南脐橙） | — |
-| 森林 | `growth.forest` | 森林分支 3-PG `streamgrowth.threepg` | 杉木、马尾松、桉树（尾巨桉）、杨树（欧美杨）、栎类（蒙古栎）；另有蓝桉、欧洲赤松、欧洲山毛榉（与 r3PG 对照用） | r3PG（GPL）只作对照；个体树模型、LPJ-GUESS / Biome-BGC 不接 |
+| 森林 | `growth.forest` | 森林分支 3-PG `streamgrowth.threepg`（逐像元向量化，点 / 栅格） | 杉木、马尾松、桉树（尾巨桉）、杨树（欧美杨）、栎类（蒙古栎）；另有蓝桉、欧洲赤松、欧洲山毛榉（与 r3PG 对照用） | r3PG（GPL）只作对照；个体树模型、LPJ-GUESS / Biome-BGC 不接 |
 
 ②备选（计划）：作物与果园的碳来源改用引擎逐日 GPP 的“耦合模式”。
 
@@ -390,7 +390,7 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 | | 点模式（没有栅格输入） | 栅格模式（给了任一栅格输入） |
 |---|---|---|
 | 输入 | 全部是参数 | 另可给栅格：`sowingOffsetDays`（相对 `startDate` 的播种偏移天数）、`wiltingPoint`、`fieldCapacity`、`saturation`、`rootingDepthCm`、`initialWaterFraction`、`rueScale`、`mask`；第一个栅格定义网格，NaN 用参数缺省值 |
-| 产品 | `crop_daily.csv`（逐日，见 `streamgrowth.crop.STATE_COLUMNS`）；`stream_states.json`（schemaVersion 2：`lai`、`laiSenescent`、`stemAreaIndex`、`earAreaIndex`、`canopyHeightM`、`soilMoisture`、`waterStress`、`stage`、`dvs`、`cab`、`vcmax25`、`cdm`、`cw`、`prospectN`，另有 `keyDates`） | 按输出日期（`outputDates`，缺省从播种起每 `outputIntervalDays` = 10 天，去掉全部收获之后的日子）的多波段 GeoTIFF：`lai`、`lai_senescent`、`green_area_index`、`canopy_height`、`soil_moisture`、`dvs`、`cab`、`vcmax25`、`stage`；`key_dates.tif`（出苗、开花、成熟、收获距 `startDate` 的天数）、`yield.tif`（干重、标准含水率产量、地上生物量、最大 LAI；棉花另有皮棉）、`status.tif`（0 成熟、1 未成熟、2 失败、255 掩膜外）、`scene_mean.csv` |
+| 产品 | `crop_daily.csv`（逐日，见 `streamgrowth.crop.STATE_COLUMNS`）；`stream_states.json`（schemaVersion 3：3.6.4 的共用字段，另有 `dvs`、`stemAreaIndex`、`earAreaIndex` 与 `keyDates`） | 按输出日期（`outputDates`，缺省从播种起每 `outputIntervalDays` = 10 天，去掉全部收获之后的日子）的多波段 GeoTIFF：`lai`、`lai_senescent`、`green_area_index`、`cover`、`canopy_height`、`soil_moisture`、`dvs`、`cab`、`vcmax25`、`stage`；`key_dates.tif`（出苗、开花、成熟、收获距 `startDate` 的天数）、`yield.tif`（干重、标准含水率产量、地上生物量、最大 LAI；棉花另有皮棉）、`status.tif`（0 成熟、1 未成熟、2 失败、255 掩膜外）、`scene_mean.csv` |
 | `summary.json` 的 `result` | 关键日期、产量（干重与标准含水率）、产品（皮棉）、地上生物量、收获指数、最大 LAI、蒸腾 / 土壤蒸发 / 灌溉 / 降水总量、水分管理、所用参数 | 像元数、成熟 / 失败像元数、产量的均值与范围 |
 
 #### 3.6.2 果园分支
@@ -417,13 +417,20 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 荔枝、龙眼、芒果、柚、枇杷按常绿通用参数并写 `orchard-generic`。
 
-产品：点模式 `orchard_daily.csv`（逐日物候、LAI、枯叶、枝干面积、覆盖度、树高、冠幅、根区含水量、水分胁迫、蒸腾、生产量、树上果实干重与鲜重、Cab、Vcmax25、Cdm、Cw、N）、`orchard_seasons.csv`（逐年萌芽、盛花、成熟、采收、落叶、休眠日期，鲜果产量、最大 LAI、生产量、蒸腾、灌溉、降水）、`stream_states.json`。栅格模式（给了 `cover`、`treeHeight`、`crownDiameter`、土壤、`rootingDepthCm`、`initialWaterFraction`、`rueScale`、`mask` 任一栅格）：按输出日期的 `lai`、`lai_senescent`、`soil_moisture`、`fruit_fresh`、`cab`、`vcmax25`、`stage`，逐年的 `fruit_yield.tif`、`bloom_doy.tif`、`harvest_doy.tif`，以及 `status.tif`。
+产品：点模式 `orchard_daily.csv`（逐日物候、LAI、枯叶、枝干面积、覆盖度、树高、冠幅、根区含水量、水分胁迫、蒸腾、生产量、树上果实干重与鲜重、Cab、Vcmax25、Cdm、Cw、N）、`orchard_seasons.csv`（逐年萌芽、盛花、成熟、采收、落叶、休眠日期，鲜果产量、最大 LAI、生产量、蒸腾、灌溉、降水）、`stream_states.json`（schemaVersion 3：共用字段，另有 `dvs`、`woodyAreaIndex`、`treeHeightM`、`crownDiameterM`、`fruitFreshKgHa`）。栅格模式（给了 `cover`、`treeHeight`、`crownDiameter`、土壤、`rootingDepthCm`、`initialWaterFraction`、`rueScale`、`mask` 任一栅格）：按输出日期的 `lai`、`lai_senescent`、`cover`、`canopy_height`、`soil_moisture`、`fruit_fresh`、`cab`、`vcmax25`、`stage`，逐年的 `fruit_yield.tif`、`bloom_doy.tif`、`harvest_doy.tif`，以及 `status.tif`。
 
 #### 3.6.3 森林分支 3-PG
 
-`streamgrowth/threepg.py`，按 Landsberg & Waring 1997、Sands & Landsberg 2002、Forrester & Tang 2016 的方程编写。
+`streamgrowth/threepg.py`，按 Landsberg & Waring 1997、Sands & Landsberg 2002、Forrester & Tang 2016 的方程编写。核心 `simulate` 逐像元向量化（numpy，一次算 n 个林分，共用同一份逐月气象与一套树种参数），按月步进；`run_3pg` 是单个林分（n = 1）的接口。
 
-- 产品：`forest_monthly.csv`（逐月林龄、株数、胸径、树高、冠幅、冠长、枝下高、树冠覆盖度、LAI、断面积、材积、叶 / 干 / 根生物量、GPP / NPP、蒸散与蒸腾、土壤可用水、修正因子、自疏与死亡株数）；`stream_states.json`（schemaVersion 2：结构量，加上按功能型的 Cab、Vcmax25、Cw、PROSPECT N 与由 3-PG 比叶面积换算的 Cdm；落叶树无叶期为 null）。`startYear` / `endYear` 只用一段气象（如一个轮伐期）。
+- **与作物 / 果园分支对齐（2026-12-08）**：
+  - 同一份逐日气象驱动（逐日按月聚合；也可直接给逐月表）。
+  - 输出逐日：月末状态在相邻两个月末之间按日线性插值，落叶树的展叶、落叶因此分摊在 `leafgrow` / `leaffall` 那个月；水分胁迫（3-PG 的 fSW）与物候阶段取日期所在月。物候阶段：常绿树 `evergreen`（常绿）；落叶树 `leaf-out`（展叶）、`leaf-on`（有叶期）、`leaf-fall`（落叶）、`leafless`（无叶期）。
+  - 土壤水分换成与作物分支同口径的根区体积含水量：凋萎点 + (ASW / ASWmax) × (田间持水量 − 凋萎点)，凋萎点、田间持水量按 `soilTexture`（缺省 medium）或 `wiltingPoint`、`fieldCapacity`；`waterLimited = false` 时为 null。
+  - 字段与作物、果园分支统一（3.6.4 的共用字段）；森林的枯叶 LAI 为 0（落叶直接进凋落物）。
+- **点模式**（没有栅格输入）：`forest_monthly.csv`（逐月林龄、株数、胸径、树高、冠幅、冠长、枝下高、树冠覆盖度、LAI、断面积、材积、叶 / 干 / 根生物量、GPP / NPP、蒸散与蒸腾、土壤可用水、修正因子、自疏与死亡株数，内容不变）、`forest_daily.csv`（逐日：物候、LAI、枯叶 LAI、树高、覆盖度、根区含水量、水分胁迫、株数、胸径、冠幅、冠长、枝下高、材积、地上生物量、Cab、Vcmax25、Cdm、Cw、N）、`stream_states.json`（schemaVersion 3，逐日：共用字段，另有 `stemsPerHa`、`dbhCm`、`crownDiameterM`、`crownLengthM`、`crownBaseM`、`volumeM3Ha`、`aboveGroundTHa`）。
+- **栅格模式**（给了任一栅格输入）：栅格输入 `standAge`、`stemsPerHa`、`dbhCm` / `stemBiomass`、`lai` / `foliageBiomass`、`rootBiomass`、`fertility`、`aswMaxMm`、`aswInitialMm`、`wiltingPoint`、`fieldCapacity`、`speciesId`、`mask`；第一个栅格定义网格，NaN 用同名参数（参数也没有时按起始林分的缺省值）。树种编号图 `speciesId` 的含义由 `speciesCodes`（如 `["1:杉木", "2:马尾松"]`）给出，编号缺失或不认识的像元用 `species` 参数并写 `species-id-default`；按树种分组、每组按 `chunkPixels`（缺省 20 万）分批计算。只记录输出日期前后的月末状态。产品：按输出日期（`outputDates`，缺省为每年盛夏——北半球 7 月 1 日、南半球 1 月 1 日——加最后一个月末）的多波段 GeoTIFF `lai`、`canopy_height`、`cover`、`soil_moisture`、`stage`、`dbh`、`stems`、`crown_diameter`、`volume`、`cab`、`vcmax25`，`status.tif`（0 正常、2 失败、255 掩膜外）、`scene_mean.csv`。
+- `startYear` / `endYear` 只用一段气象（如一个轮伐期）。
 - 国内树种（`data/threepg_species.json`，树种名也认中文“杉木”“马尾松”“桉树”“杨树”“栎类”等）：初值取 3-PG 缺省值 + 树种特性（木材密度、比叶面积、物候、温度三基点、自疏上限）+ 由典型林分（胸径、树高、冠幅、冠长、材积）反推的异速关系，生产力 `alphaCx` 按典型生长量级标定；**没有逐项采用某篇文献的参数表**。
 
   | 树种键 | 树种（代表站点） | 习性 | 标定目标（林龄：胸径 cm / 树高 m / 材积 m³/ha） | `alphaCx` |
@@ -436,9 +443,24 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
   其他树种按 `functionalType` 取通用参数（常绿针叶 → 杉木，落叶阔叶 → 栎类，常绿阔叶 → 桉树）并写 `species-functional-type`；`speciesParameters` 可给参数文件。蓝桉、欧洲赤松、欧洲山毛榉是 r3PG 示例参数集（只取参数数值），留作与 r3PG 对照。
 - 时间约定与 r3PG 相同：第一个月输出初始状态；年龄相关参数用月初年龄；生产用上月末的 LAI；月日数不分闰年。落叶树落叶月起叶全部凋落（记为欠账），无叶期不生长、不周转；展叶月按欠账长出新叶，欠账从 NPP 扣还——所以落叶树要给**夏季**叶量或 LAI，给 0 时按 LAI = 3 × 郁闭进度起算并写 `stand-deciduous-foliage`。
-- 起始林分各项都可缺（按胸径 10 cm、LAI = 3 × 郁闭进度、根 = 干的 25% 起算并标注）；树种没有树高 / 冠幅 / 冠长异速关系时用经验式（冠幅由林内树冠覆盖度 0.75 反推），写 `degraded`。森林分支只有点（林分）模式。
+- 起始林分各项都可缺（按胸径 10 cm、LAI = 3 × 郁闭进度、根 = 干的 25% 起算并标注）；树种没有树高 / 冠幅 / 冠长异速关系时用经验式（冠幅由林内树冠覆盖度 0.75 反推），写 `degraded`；栅格模式里这些缺省按像元数汇总成一条（如“（616 个像元）”）。林龄截到 0.1–500 年、株数截到 1–10⁵ 株/ha、最大可用水至少 1 mm；单个像元出现非有限值或株数为 0 时只让该像元失败。
 
-#### 3.6.4 气象与健壮性
+#### 3.6.4 共用输出字段、气象与健壮性
+
+**共用输出字段**（2026-12-08 对齐）：三个分支的 `stream_states.json` 都是 schemaVersion 3、逐日（`timeStep: "day"`），`branch` 为 `crop` / `orchard` / `forest`，`fields` 里写明每个字段。共用字段：
+
+| 字段 | 作物 | 果园 | 森林 |
+|---|---|---|---|
+| `date`、`stage`、`stageName` | 生育期（按 DVS 分段） | 休眠、萌芽-盛花、果实发育、采收后、落叶 | 常绿；展叶、有叶期、落叶、无叶期 |
+| `lai`、`laiSenescent` | 绿叶 / 枯叶 LAI | 叶 / 枯叶 LAI（地面尺度） | 林分 LAI；枯叶为 0 |
+| `canopyHeightM` | 株高 | 树高 | 平均树高 |
+| `cover` | 1 − e^(−0.5·GAI)（天顶方向、球形叶角） | 树冠投影覆盖度 | 树冠投影覆盖度 |
+| `soilMoisture` | 根区体积含水量 | 同左 | 3-PG 可用水换算的根区体积含水量 |
+| `waterStress` | 实际 / 潜在蒸腾 | 同左 | fSW |
+| `cab`、`vcmax25`、`cdm`、`cw`、`prospectN` | 按 DVS 的经验关系 | 随新叶成熟 / 落叶变化 | 按功能型典型值，Cdm 由比叶面积换算 |
+
+栅格产品的文件名也统一：`lai.tif`、`lai_senescent.tif`、`canopy_height.tif`、`cover.tif`、`soil_moisture.tif`、`cab.tif`、`vcmax25.tif`、`stage.tif`、`status.tif`（作物另有 `green_area_index`、`dvs`、`key_dates`、`yield`；果园另有 `fruit_fresh`、`fruit_yield`、`bloom_doy`、`harvest_doy`；森林另有 `dbh`、`stems`、`crown_diameter`、`volume`）。状态码各分支不同（见各分支说明）。
+
 
 **气象**（`streamgrowth.weather`，三个分支共用）：逐日 CSV 的列名不分大小写、认常见别名（`date` 或 `year`+`doy`；`tmin`、`tmax`、`tmean`；`radiation`/`srad` MJ m⁻² d⁻¹，也认 J、kJ 与 W m⁻²；`vap` hPa / kPa、`rh`、`tdew`；`wind`（2 m）或 `wind10m`；`rain`/`prcp` mm）。NASA POWER 的 CSV 可以直接用。缺测（−999 等）、超出合理范围的值、缺的日子线性插值补齐；没有辐射按 Hargreaves 估算、没有湿度取露点 = 最低气温、没有风速按 2 m/s，都写 `degraded`。没有降水时：雨养作物 / 果园改按 `potential`（`no-rain-potential`），自动灌溉照常（水全靠灌溉），森林按土壤水不受限。3-PG 给逐日就按月聚合，也可直接给逐月表。
 
@@ -448,12 +470,18 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 #### 3.6.5 验证（2026-12-08）
 
-开发机 miniconda Python 3.11；对照与标定脚本在 `C:\work\streamsim\scratch\growth\`（`calibrate.py`、`calibrate_orchard.py`、`calibrate_forest.py`、`compare_pheno_pcse.py`、`compare_3pg*.py`、`compare_baseline.py`、`robust_check.py`），不入库。
+开发机 miniconda Python 3.11；对照与标定脚本在 `C:\work\streamsim\scratch\growth\`（`calibrate.py`、`calibrate_orchard.py`、`calibrate_forest.py`、`compare_pheno_pcse.py`、`compare_3pg*.py`、`compare_vector_3pg.py`、`check_forest_raster_point.py`、`compare_baseline.py`、`robust_check.py`、`robust_forest.py`），不入库。
 
 - 物候实现与 PCSE WOFOST 7.2（6.1.0）对照：把 10 个 WOFOST 品种（冬小麦 4 个、玉米 2 个、水稻、大豆、向日葵、春大麦）的物候参数原样放进作物分支，同一气象、同一播种日，出苗日期都早 1 天（PCSE 把状态记在次日），开花、成熟早 1–3 天。
 - 作物标定：典型农时是农事历常见日期（不是田间观测）；每个作物 2–3 季（2021–2023），按二分法定 `TSUM1`、`TSUM2`，各季开花 / 成熟与目标差多在 ±8 天以内（东北、西北站点年际差异较大）。产量靠 `RUE`、比叶面积、`CVO_REL` 调到目标量级。
 - 水桶抽成共用模块 `soilwater.py` 前后，作物分支的全部产品（点模式 CSV 与栅格 GeoTIFF）逐值相同。
-- `tests/008-growth` 的 22 个请求都完成，各约 1 s（2022 年季，产量为标准含水率）：
+- 森林分支向量化（2026-12-08）：
+  - 与改造前的逐点实现对照（8 个算例：5 个国内树种、杨树土壤水不受限、欧洲山毛榉、带死亡与自疏的年轻蓝桉；23 年 276 个月）：每一行的字段相同，数值最大相对差 1.2×10⁻¹²（`math` 与 numpy 的末位舍入差）；50 个随机林分一起算与逐个算逐值相同。与 r3PG 的对照结论不变（除材积外 ≤ 1×10⁻⁸）。
+  - 对齐后，tests/008-growth 原有产品（作物、果园、森林的 CSV 与 GeoTIFF）逐值不变，只新增了 `cover` 列 / 文件与 `forest_daily.csv`。
+  - 栅格模式与点模式一致：`request-forest-raster.json` 里 4 个像元（杉木、马尾松、编号不认识按杉木）用同样参数跑点模式，输出日期上的 LAI、树高、覆盖度、土壤水分、胸径、株数、材积、Cab 最大相对差 1.3×10⁻⁶（点模式 CSV 保留 6 位小数、栅格为 float32）。
+  - 规模：杉木 23 年（276 个月）、23 个输出日期，1 万 / 20 万 / 100 万像元分别 0.6 / 30 / 148 s（单线程 numpy；逐点循环 100 万像元约 45 分钟）。
+  - 健壮性（`robust_forest.py`）：林龄缺失或为负、株数为 0 或极大、极端胸径、负的可用水、格式不对 / 不存在的树种编号、时段外的输出日期，都完成并标注；输出日期全在时段外时失败并说明原因。
+- `tests/008-growth` 的 23 个请求都完成，各约 1 s（2022 年季，产量为标准含水率）：
 
   | 请求 | 开花 / 成熟 | 产量 | 最大 LAI | 说明 |
   |---|---|---|---|---|
@@ -473,6 +501,7 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
   | 桉树（南宁，0.5 → 7.4 年） | — | 15.0 cm、21.7 m、162 m³/ha | 3–5 | |
   | 杨树（高唐，1 → 12.9 年，土壤水不受限） | — | 27.5 cm、22.6 m、326 m³/ha | 5–5.5（夏季） | |
   | 栎类（清原，20 → 43 年） | — | 17.6 cm、12.9 m、157 m³/ha | 3.5–4（夏季） | |
+  | 森林栅格（40 × 30，会同 2013–2023，杉木 / 马尾松按编号图） | — | 1106 像元无失败；2023 年底全景平均胸径 16.3 cm、树高 13.6 m、材积 200 m³/ha | 2.6–3.0 | 林龄 2–30 年按林班 |
   | 欧洲赤松参数（赛罕坝） | — | 十年后胸径 14 → 15.9 cm | | 与 r3PG 对照用的树种 |
 
   量级与各地常见水平一致，但没有与田间、样地实测对比。

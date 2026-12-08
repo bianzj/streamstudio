@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""3-PG 林分生长模型（单树种、同龄林；3-PGpjs 的光、蒸腾与生理修正，3-PGmix 的树高 / 冠幅 / 冠长异速关系）。
+"""STREAM 植被生长模块 · 森林分支：3-PG 林分生长模型（单树种、同龄林；3-PGpjs 的光、蒸腾与生理修正，3-PGmix 的树高 / 冠幅 / 冠长异速关系）。
 
 StreamStudio 自有实现，按公开文献的方程编写：Landsberg & Waring (1997) Forest Ecology and Management 95:209–228；
 Sands & Landsberg (2002) FEM 163:273–292（3-PGpjs）；Forrester & Tang (2016) Ecological Modelling 319:233–254（3-PGmix 的异速关系）。
 r3PG（Trotsiuk et al. 2020，GPL-3）只用作数值对照，代码不取自它。逐月步进，时间约定与 r3PG 相同：
-第一个月输出初始状态，此后每个月用该月气象生长一次。
+第一个月输出初始状态，此后每个月用该月气象生长一次。核心 ``simulate`` 逐像元向量化（numpy，一次算 n 个林分，
+共用同一份逐月气象、同一套树种参数）；``run_3pg`` 是单个林分的接口（n = 1）。
 
 每月：
     年龄相关：SLA、枝皮比例 fracBB、木材密度、凋落速率 γF、年龄修正 fAge
@@ -17,14 +18,18 @@ r3PG（Trotsiuk et al. 2020，GPL-3）只用作数值对照，代码不取自它
     死亡：  与密度无关的 γN；自疏（wSmax = wSx1000·(1000/N)^thinPower，牛顿迭代求死亡株数）
     结构：  D = (WS·1000/N / aWS)^(1/nWS)；H = aH·D^nHB·C^nHC；冠幅 = aK·D^nKB·H^nKH·C^nKC；冠长 = aHL·D^nHLB·LAI^nHLL·C^nHLC
             （C = 木材密度 × 断面积；单树种时相对高度为 1）
+健壮性：某个像元出现非有限值或株数为 0 时只让该像元失败（记录为 NaN），其余像元照常计算。
 """
 from __future__ import annotations
 
 import calendar
+import datetime as dt
 import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import numpy as np
 
 DATA = Path(__file__).with_name("data") / "threepg_species.json"
 SOIL_CLASSES = {  # 3-PG 的土壤类别 → (SWconst, SWpower)
@@ -115,30 +120,35 @@ def day_length_seconds(latitude: float, month: int) -> float:
 
 
 def _age_curve(final, initial, half_age, age, power=2.0):
-    """3-PG 的年龄过渡函数：final + (initial − final)·exp(−ln2·(age/half)^power)。"""
+    """3-PG 的年龄过渡函数：final + (initial − final)·exp(−ln2·(age/half)^power)。标量或数组。"""
     if half_age <= 0:
-        return final
-    return final + (initial - final) * math.exp(-LN2 * (age / half_age) ** power)
+        return final + 0.0 * np.asarray(age, dtype=float)
+    return final + (initial - final) * np.exp(-LN2 * (np.asarray(age, dtype=float) / half_age) ** power)
 
 
 def _self_thinning(stems, stem_mass, p):
-    """自疏：返回死亡株数（3-PG 的牛顿迭代，精度 1/1000 株每千株，最多 5 次）。"""
+    """自疏：返回死亡株数（3-PG 的牛顿迭代，精度 1/1000 株每千株，最多 5 次；逐元素收敛）。"""
     n = stems / 1000.0
     x1 = 1000.0 * p["mS"] * stem_mass / stems
+    active = np.ones(np.shape(stems), dtype=bool)
     for _ in range(5):
         x2 = p["wSx1000"] * n ** (1 - p["thinPower"])
         f = x2 - x1 * n - (1 - p["mS"]) * stem_mass
         df = (1 - p["thinPower"]) * x2 / n - x1
         dn = -f / df
-        n += dn
-        if n <= 0:
-            n = 1e-3
-        if abs(dn) <= 1e-3:
+        n = np.where(active, n + dn, n)
+        n = np.where(active & (n <= 0), 1e-3, n)
+        active = active & ~(np.abs(dn) <= 1e-3)
+        if not active.any():
             break
-    return max(0.0, stems - 1000.0 * n)
+    return np.maximum(0.0, stems - 1000.0 * n)
 
 
-def _is_leafy(month, p):
+def is_deciduous(p) -> bool:
+    return int(p.get("leafgrow", 0)) != 0 or int(p.get("leaffall", 0)) != 0
+
+
+def is_leafy(month, p):
     grow, fall = int(p.get("leafgrow", 0)), int(p.get("leaffall", 0))
     if grow == 0 and fall == 0:
         return True
@@ -147,90 +157,139 @@ def _is_leafy(month, p):
     return month >= grow or month < fall  # 南半球
 
 
-def structure(stand: Stand, p: dict, age: float, notes: list, warned: set) -> dict:
-    """由生物量与株数算林分结构。"""
-    stems = max(stand.stems, 1e-6)
-    av_stem = stand.stem * 1000.0 / stems  # kg/株
+_is_leafy = is_leafy  # 旧名
+
+
+def structure(stem, foliage, stems, p: dict, age, notes: list, warned: set) -> dict:
+    """由生物量与株数算林分结构（标量或数组）。"""
+    stems_ = np.maximum(stems, 1e-6)
+    av_stem = stem * 1000.0 / stems_  # kg/株
     dbh = (av_stem / p["aWS"]) ** (1.0 / p["nWS"])
-    basal_area = (dbh / 200.0) ** 2 * math.pi * stems
+    basal_area = (dbh / 200.0) ** 2 * math.pi * stems_
     density = _age_curve(p["rhoMax"], p["rhoMin"], p["tRho"], age, 1.0)
     competition = density * basal_area
     sla = _age_curve(p["SLA1"], p["SLA0"], p["tSLA"], age)
-    lai = stand.foliage * sla * 0.1
+    lai = foliage * sla * 0.1
     if p.get("aH", 0) > 0:
         height = p["aH"] * dbh ** p["nHB"] * (competition ** p["nHC"] if p.get("nHC", 0) else 1.0)
     else:
-        height = 1.3 + 30.0 * (1.0 - math.exp(-0.035 * dbh)) ** 1.2
+        height = 1.3 + 30.0 * (1.0 - np.exp(-0.035 * dbh)) ** 1.2
         if "height" not in warned:
             warned.add("height")
             notes.append(("height-empirical", "树种参数没有树高异速关系（aH = 0），树高按通用经验式 1.3 + 30·(1 − e^(−0.035·D))^1.2 估算"))
-    cover_age = 1.0 if p.get("fullCanAge", 0) <= 0 or age >= p["fullCanAge"] else (age + 0.01) / p["fullCanAge"]
+    age_arr = np.asarray(age, dtype=float)
+    if p.get("fullCanAge", 0) <= 0:
+        cover_age = np.ones_like(age_arr)
+    else:
+        cover_age = np.where(age_arr >= p["fullCanAge"], 1.0, (age_arr + 0.01) / p["fullCanAge"])
     if p.get("aK", 0) > 0:
         crown_width = p["aK"] * dbh ** p["nKB"] * height ** p.get("nKH", 0) * (competition ** p["nKC"] if p.get("nKC", 0) else 1.0)
     else:
         cover = 0.75 * cover_age  # 林内树冠覆盖度缺省 0.75
-        crown_width = math.sqrt(4.0 * cover * 10000.0 / (math.pi * stems))
+        crown_width = np.sqrt(4.0 * cover * 10000.0 / (math.pi * stems_))
         if "crown" not in warned:
             warned.add("crown")
             notes.append(("crown-from-cover", "树种参数没有冠幅异速关系（aK = 0），冠幅按林内树冠覆盖度 0.75 × 郁闭进度与株数反推"))
     if p.get("aHL", 0) > 0:
-        crown_length = p["aHL"] * dbh ** p["nHLB"] * (lai ** p["nHLL"] if p.get("nHLL", 0) and lai > 0 else 1.0) * \
-            (competition ** p["nHLC"] if p.get("nHLC", 0) else 1.0)
+        if p.get("nHLL", 0):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                lai_term = np.where(lai > 0, np.abs(lai) ** p["nHLL"], 1.0)
+        else:
+            lai_term = 1.0
+        crown_length = p["aHL"] * dbh ** p["nHLB"] * lai_term * (competition ** p["nHLC"] if p.get("nHLC", 0) else 1.0)
     else:
         crown_length = 0.5 * height
         if "crownlength" not in warned:
             warned.add("crownlength")
             notes.append(("crown-length-empirical", "树种参数没有冠长异速关系（aHL = 0），冠长按树高的一半"))
-    crown_length = min(crown_length, height)
+    crown_length = np.minimum(crown_length, height)
     frac_bb = _age_curve(p["fracBB1"], p["fracBB0"], p["tBB"], age, 1.0)
-    volume = stand.stem * (1 - frac_bb) / density
-    canopy_cover = min(1.0, stems * math.pi * (crown_width / 2) ** 2 / 10000.0)
+    volume = stem * (1 - frac_bb) / density
+    canopy_cover = np.minimum(1.0, stems_ * math.pi * (crown_width / 2) ** 2 / 10000.0)
     return {"dbh_cm": dbh, "basal_area_m2_ha": basal_area, "height_m": height, "crown_width_m": crown_width,
-            "crown_length_m": crown_length, "crown_base_m": max(0.0, height - crown_length), "lai": lai, "sla": sla,
+            "crown_length_m": crown_length, "crown_base_m": np.maximum(0.0, height - crown_length), "lai": lai, "sla": sla,
             "wood_density": density, "frac_bb": frac_bb, "volume_m3_ha": volume, "crown_cover": canopy_cover,
             "canopy_closure": cover_age, "competition": competition, "stem_mass_kg_tree": av_stem}
 
 
-def run_3pg(monthly, site: Site, stand: Stand, p: dict) -> ForestResult:
+STATE_FIELDS = ("age", "stems_ha", "biom_foliage", "biom_root", "biom_stem", "asw_mm")
+STRUCTURE_FIELDS = ("dbh_cm", "basal_area_m2_ha", "height_m", "crown_width_m", "crown_length_m", "crown_base_m", "lai", "sla", "wood_density",
+                    "frac_bb", "volume_m3_ha", "crown_cover", "canopy_closure", "competition", "stem_mass_kg_tree")
+FLUX_FIELDS = ("gpp", "npp", "evapotranspiration_mm", "transpiration_mm", "rain_interception_mm", "f_age", "f_t", "f_frost", "f_vpd",
+               "f_sw", "f_nutr", "f_phys", "p_f", "p_s", "p_r", "litterfall", "mortality_stems", "self_thinning_stems",
+               "transpiration_scale", "foliage_debt", "leafless")
+ALL_FIELDS = STATE_FIELDS + STRUCTURE_FIELDS + FLUX_FIELDS
+
+
+def _arr(value, n, default=None):
+    if value is None:
+        value = default
+    return np.broadcast_to(np.asarray(value, dtype=float), (n,)).astype(float).copy()
+
+
+def simulate(monthly, p: dict, *, n: int, latitude: float, age, stems, foliage, root, stem, fertility=0.5, asw_max=150.0,
+             asw_min=0.0, asw_initial=None, soil_class="clay-loam", co2=400.0, water_limited=True, record_months=None, fields=None):
+    """逐像元运行 3-PG（n 个林分共用同一份逐月气象与树种参数）。
+
+    record_months：要记录的月份下标（None 为每个月都记录）；fields：只记录这些字段（缺省 ALL_FIELDS）。
+    返回 dict：records（{字段: 数组 (记录数, n)}）、record_index（记录的月份下标）、notes、failed（bool 数组）。
+    """
     p = dict(p)
     notes = list(monthly.notes)
     warned: set = set()
-    if site.soil_class in SOIL_CLASSES:
-        sw_const, sw_power = SOIL_CLASSES[site.soil_class]
+    fields = tuple(fields) if fields else ALL_FIELDS
+    nmonth = len(monthly.month)
+    record_set = None if record_months is None else {int(i) for i in record_months if 0 <= int(i) < nmonth}
+    if soil_class in SOIL_CLASSES:
+        sw_const, sw_power = SOIL_CLASSES[soil_class]
     else:
         sw_const, sw_power = p["SWconst"], p["SWpower"]
-    asw_max = max(site.asw_max, 1.0)
-    asw_min = min(max(site.asw_min, 0.0), asw_max)
-    asw = asw_max if site.asw_initial is None else min(max(site.asw_initial, asw_min), asw_max)
-    water_limited = site.water_limited and monthly.rain is not None
-    if site.water_limited and monthly.rain is None:
+    age = _arr(age, n)
+    stems = _arr(stems, n)
+    foliage = _arr(foliage, n)
+    root = _arr(root, n)
+    stem = _arr(stem, n)
+    asw_max = np.maximum(_arr(asw_max, n), 1.0)
+    asw_min = np.minimum(np.maximum(_arr(asw_min, n), 0.0), asw_max)
+    asw_init = _arr(asw_initial, n, np.nan)
+    asw = np.where(np.isnan(asw_init), asw_max, np.minimum(np.maximum(asw_init, asw_min), asw_max))
+    requested = bool(water_limited)
+    water_limited = requested and monthly.rain is not None
+    if requested and monthly.rain is None:
         notes.append(("no-rain-unlimited", "气象里没有降水，按土壤水分不受限制（fSW = 1）运行"))
-    fertility = min(max(site.fertility, 0.0), 1.0)
-    f_nutr = 1.0 if p["fNn"] == 0 else 1 - (1 - p["fN0"]) * (1 - fertility) ** p["fNn"]
-    m = p["m0"] + (1 - p["m0"]) * fertility
+    fert = np.minimum(np.maximum(_arr(fertility, n), 0.0), 1.0)
+    f_nutr = np.ones(n) if p["fNn"] == 0 else 1 - (1 - p["fN0"]) * (1 - fert) ** p["fNn"]
+    m = p["m0"] + (1 - p["m0"]) * fert
     fcalphax = p["fCalpha700"] / (2 - p["fCalpha700"])
     fcg0 = p["fCg700"] / (2 * p["fCg700"] - 1)
     pfs_power = math.log(p["pFS20"] / p["pFS2"]) / math.log(10.0)
     pfs_const = p["pFS2"] / 2 ** pfs_power
     k_gamma_f = 12 * math.log(1 + p["gammaF1"] / p["gammaF0"]) / p["tgammaF"] if p["tgammaF"] * p["gammaF1"] != 0 else 0.0
-    deciduous = int(p.get("leafgrow", 0)) != 0 or int(p.get("leaffall", 0)) != 0
-    debt = 0.0
-    if deciduous and not _is_leafy(int(monthly.month[0]), p):
-        debt, stand.foliage = stand.foliage, 0.0
+    deciduous = is_deciduous(p)
+    debt = np.zeros(n)
+    if deciduous and not is_leafy(int(monthly.month[0]), p):
+        debt, foliage = foliage.copy(), np.zeros(n)
+    failed = np.zeros(n, dtype=bool)
+    nan = np.full(n, np.nan)
+    rec_index, records = [], {k: [] for k in fields}
 
-    rows = []
+    def record(index, extra, param_age):
+        s = structure(stem, foliage, stems, p, param_age, notes, warned)
+        if deciduous:
+            s["lai"] = np.where(foliage <= 0, 0.0, s["lai"])
+        if record_set is None or index in record_set:
+            row = {"age": age, "stems_ha": stems, "biom_foliage": foliage, "biom_root": root, "biom_stem": stem, "asw_mm": asw, **s}
+            rec_index.append(index)
+            for k in fields:
+                v = row.get(k, extra.get(k, nan))
+                v = np.array(np.broadcast_to(v, (n,)), dtype=float)
+                v[failed] = np.nan
+                records[k].append(v)
+        return s["lai"]
 
-    def record(index, extra, param_age=None):
-        s = structure(stand, p, stand.age if param_age is None else param_age, notes, warned)
-        if deciduous and stand.foliage <= 0:
-            s["lai"] = 0.0
-        row = {"year": int(monthly.year[index]), "month": int(monthly.month[index]), "age": stand.age, "stems_ha": stand.stems,
-               "biom_foliage": stand.foliage, "biom_root": stand.root, "biom_stem": stand.stem, "asw_mm": asw, **s}
-        row.update(extra)
-        rows.append(row)
-
-    record(0, {"gpp": 0.0, "npp": 0.0, "evapotranspiration_mm": 0.0, "transpiration_mm": 0.0})
-    for i in range(1, len(monthly.month)):
+    zero = np.zeros(n)
+    prev_lai = record(0, {"gpp": zero, "npp": zero, "evapotranspiration_mm": zero, "transpiration_mm": zero}, age)
+    for i in range(1, nmonth):
         month, year = int(monthly.month[i]), int(monthly.year[i])
         days = calendar.mdays[month]  # 3-PG 约定：月日数不分闰年（2 月按 28 天）
         tmin, tmax = float(monthly.tmin[i]), float(monthly.tmax[i])
@@ -238,131 +297,334 @@ def run_3pg(monthly, site: Site, stand: Stand, p: dict) -> ForestResult:
         rad = float(monthly.radiation[i])
         frost = float(monthly.frost_days[i])
         rain = float(monthly.rain[i]) if monthly.rain is not None else 0.0
-        co2 = float(monthly.co2[i]) if monthly.co2 is not None else site.co2
+        co2_i = float(monthly.co2[i]) if monthly.co2 is not None else float(co2)
         vpd = (_svp(tmax) - _svp(tmin)) / 2.0
-        day_length = day_length_seconds(site.latitude, month)
-        age = stand.age + 1.0 / 12.0
+        day_length = day_length_seconds(latitude, month)
+        age_new = age + 1.0 / 12.0
+        _ = year
 
         # 落叶树：落叶月叶全部凋落（记为欠账），无叶期不生长、不周转；展叶月按欠账重新长出，欠账从 NPP 扣还
-        leaf_loss = 0.0
-        regrown = False
+        regrown = np.zeros(n, dtype=bool)
         if deciduous:
-            if not _is_leafy(month, p):
-                if stand.foliage > 0:
-                    debt += stand.foliage
-                    leaf_loss = stand.foliage
-                    stand.foliage = 0.0
+            if not is_leafy(month, p):
+                leaf_loss = np.where(foliage > 0, foliage, 0.0)
+                debt = debt + leaf_loss
+                foliage = np.where(foliage > 0, 0.0, foliage)
                 if water_limited:
-                    asw = min(asw + rain, asw_max)
-                stand.age = age
-                record(i, {"gpp": 0.0, "npp": 0.0, "evapotranspiration_mm": 0.0, "transpiration_mm": 0.0, "rain_interception_mm": 0.0,
-                           "litterfall": leaf_loss, "foliage_debt": debt, "leafless": True}, param_age=age - 1.0 / 12.0)
+                    asw = np.minimum(asw + rain, asw_max)
+                age = age_new
+                prev_lai = record(i, {"gpp": zero, "npp": zero, "evapotranspiration_mm": zero, "transpiration_mm": zero,
+                                      "rain_interception_mm": zero, "litterfall": leaf_loss, "foliage_debt": debt,
+                                      "leafless": np.ones(n)}, age_new - 1.0 / 12.0)
                 continue
-            if stand.foliage <= 0 and debt > 0:
-                stand.foliage = debt
-                regrown = True
+            regrown = (foliage <= 0) & (debt > 0)
+            foliage = np.where(regrown, debt, foliage)
 
-        age_start = stand.age  # 年龄相关参数（SLA、密度、枝皮比例）用月初年龄（与 r3PG 一致）
-        s = structure(stand, p, age_start, notes, warned)
-        # 生产用上月末的 LAI（上月的比叶面积）；本月刚展叶时用本月的比叶面积（与 r3PG 一致）
-        lai = (s["lai"] if regrown else rows[-1]["lai"]) if stand.foliage > 0 else 0.0
-        sla = s["sla"]
-        f_age = 1.0 if p["nAge"] == 0 else 1.0 / (1.0 + ((stand.age / p["MaxAge"]) / p["rAge"]) ** p["nAge"])  # 月初年龄（与 r3PG 一致）
-        f_t = 0.0
-        if p["Tmin"] < tav < p["Tmax"]:
-            f_t = ((tav - p["Tmin"]) / (p["Topt"] - p["Tmin"])) * ((p["Tmax"] - tav) / (p["Tmax"] - p["Topt"])) ** \
-                ((p["Tmax"] - p["Topt"]) / (p["Topt"] - p["Tmin"]))
-        f_frost = max(0.0, 1.0 - p["kF"] * frost / days)
-        f_vpd = math.exp(-p["CoeffCond"] * vpd)
-        f_sw = 1.0 / (1.0 + ((1.0 - asw / asw_max) / sw_const) ** sw_power) if water_limited else 1.0
-        f_calpha = fcalphax * co2 / (350 * (fcalphax - 1) + co2)
-        f_cg = fcg0 / (1 + (fcg0 - 1) * co2 / 350)
-        phys = min(f_vpd, f_sw) * f_age
+        with np.errstate(all="ignore"):
+            age_start = age  # 年龄相关参数（SLA、密度、枝皮比例）用月初年龄（与 r3PG 一致）
+            s = structure(stem, foliage, stems, p, age_start, notes, warned)
+            # 生产用上月末的 LAI（上月的比叶面积）；本月刚展叶时用本月的比叶面积（与 r3PG 一致）
+            lai = np.where(foliage > 0, np.where(regrown, s["lai"], prev_lai), 0.0)
+            f_age = np.ones(n) if p["nAge"] == 0 else 1.0 / (1.0 + ((age / p["MaxAge"]) / p["rAge"]) ** p["nAge"])  # 月初年龄
+            f_t = 0.0
+            if p["Tmin"] < tav < p["Tmax"]:
+                f_t = ((tav - p["Tmin"]) / (p["Topt"] - p["Tmin"])) * ((p["Tmax"] - tav) / (p["Tmax"] - p["Topt"])) ** \
+                    ((p["Tmax"] - p["Topt"]) / (p["Topt"] - p["Tmin"]))
+            f_frost = max(0.0, 1.0 - p["kF"] * frost / days)
+            f_vpd = math.exp(-p["CoeffCond"] * vpd)
+            f_sw = 1.0 / (1.0 + ((1.0 - asw / asw_max) / sw_const) ** sw_power) if water_limited else np.ones(n)
+            f_calpha = fcalphax * co2_i / (350 * (fcalphax - 1) + co2_i)
+            f_cg = fcg0 / (1 + (fcg0 - 1) * co2_i / 350)
+            phys = np.minimum(f_vpd, f_sw) * f_age
 
-        cover = s["canopy_closure"]
-        interception = 1.0 - math.exp(-p["k"] * lai / cover) if lai > 0 else 0.0
-        rad_int = rad * days * interception * cover
-        alpha_c = p["alphaCx"] * f_nutr * f_t * f_frost * f_calpha * phys
-        gpp = p["gDM_mol"] * p["molPAR_MJ"] * alpha_c * rad_int / 100.0
-        npp = gpp * p["Y"]
+            cover = s["canopy_closure"]
+            interception = np.where(lai > 0, 1.0 - np.exp(-p["k"] * lai / cover), 0.0)
+            rad_int = rad * days * interception * cover
+            alpha_c = p["alphaCx"] * f_nutr * f_t * f_frost * f_calpha * phys
+            gpp = p["gDM_mol"] * p["molPAR_MJ"] * alpha_c * rad_int / 100.0
+            npp = gpp * p["Y"]
 
-        # 水分
-        net_rad = p["Qa"] + p["Qb"] * (rad * 1e6 / day_length) if day_length > 0 else 0.0
-        conductance = (p["MinCond"] + (p["MaxCond"] - p["MinCond"]) * min(1.0, lai / p["LAIgcx"])) * phys * f_cg
-        transp = 0.0
-        if conductance > 0 and day_length > 0 and lai > 0:
+            # 水分
+            net_rad = p["Qa"] + p["Qb"] * (rad * 1e6 / day_length) if day_length > 0 else 0.0
+            conductance = (p["MinCond"] + (p["MaxCond"] - p["MinCond"]) * np.minimum(1.0, lai / p["LAIgcx"])) * phys * f_cg
             rho_air, lam, vpd_conv, e20 = 1.2, 2460000.0, 0.000622, 2.2
             def_term = rho_air * lam * (vpd_conv * vpd) * p["BLcond"]
             e_transp = conductance * (e20 * net_rad + def_term) / (conductance * (1 + e20) + p["BLcond"])
-            transp = max(0.0, days * e_transp / lam * day_length)
-        intercept_fraction = 0.0
-        if lai > 0:
-            intercept_fraction = p["MaxIntcptn"] if p["LAImaxIntcptn"] <= 0 else p["MaxIntcptn"] * min(1.0, lai / p["LAImaxIntcptn"])
-        rain_intercepted = rain * intercept_fraction
-        scale = 1.0
+            transp = np.where((conductance > 0) & (day_length > 0) & (lai > 0), np.maximum(0.0, days * e_transp / lam * day_length), 0.0)
+            if p["LAImaxIntcptn"] <= 0:
+                intercept_fraction = np.where(lai > 0, p["MaxIntcptn"], 0.0)
+            else:
+                intercept_fraction = np.where(lai > 0, p["MaxIntcptn"] * np.minimum(1.0, lai / p["LAImaxIntcptn"]), 0.0)
+            rain_intercepted = rain * intercept_fraction
+            if water_limited:
+                asw = asw + rain
+                demand = transp + rain_intercepted
+                evapotranspiration = np.minimum(asw, demand)
+                asw = asw - evapotranspiration
+                asw = np.minimum(asw, asw_max)
+                asw = np.maximum(asw, asw_min)
+                scale = np.where(demand > 0, evapotranspiration / demand, 1.0)
+            else:
+                evapotranspiration = transp + rain_intercepted
+                scale = np.ones(n)
+            gpp = gpp * scale
+            npp = npp * scale
+
+            # 落叶树的新叶欠账先从 NPP 扣还（npp 输出仍是扣还前的值）
+            npp_available = npp
+            if deciduous:
+                pay = np.where(debt > 0, np.minimum(debt, npp), 0.0)
+                debt = debt - pay
+                npp_available = npp - pay
+
+            dbh = s["dbh_cm"]
+            pfs = pfs_const * dbh ** pfs_power
+            p_r = p["pRx"] * p["pRn"] / (p["pRn"] + (p["pRx"] - p["pRn"]) * phys * m)
+            p_s = (1 - p_r) / (1 + pfs)
+            p_f = 1 - p_r - p_s
+            if k_gamma_f:
+                gamma_f = p["gammaF1"] * p["gammaF0"] / (p["gammaF0"] + (p["gammaF1"] - p["gammaF0"]) * np.exp(-k_gamma_f * age_start))
+            else:
+                gamma_f = p["gammaF1"]
+            litter = gamma_f * foliage
+            root_loss = p["gammaR"] * root
+            foliage = foliage + npp_available * p_f - litter
+            root = root + npp_available * p_r - root_loss
+            stem = stem + npp_available * p_s
+
+            # 死亡
+            if p.get("tgammaN", 0) != 0:
+                gamma_n = p["gammaN1"] + (p["gammaN0"] - p["gammaN1"]) * np.exp(-LN2 * (age_new / p["tgammaN"]) ** p["ngammaN"])
+            else:
+                gamma_n = np.full(n, float(p["gammaN1"]))
+            dead_n = np.where(gamma_n > 0, gamma_n * stems / 12.0 / 100.0, 0.0)
+            foliage, root, stem, stems = _remove_trees(foliage, root, stem, stems, dead_n, p)
+            wsmax = p["wSx1000"] * (1000.0 / stems) ** p["thinPower"]
+            need = stem * 1000.0 / stems > wsmax
+            thin_n = np.zeros(n)
+            if need.any():
+                thin_n = np.where(need, _self_thinning(stems, stem, p), 0.0)
+                foliage, root, stem, stems = _remove_trees(foliage, root, stem, stems, thin_n, p)
+            age = age_new
+            # 健壮性：非有限值或株数为 0 的像元失败，状态置为安全值、之后的记录为 NaN
+            bad = ~(np.isfinite(foliage) & np.isfinite(root) & np.isfinite(stem) & np.isfinite(stems) & np.isfinite(asw)
+                    & np.isfinite(debt) & (stems > 0)) & ~failed
+            if bad.any():
+                failed |= bad
+                foliage[bad], root[bad], stem[bad], stems[bad], debt[bad] = 0.0, 0.0, 1e-3, 1.0, 0.0
+                asw[bad] = asw_max[bad]
+        prev_lai = record(i, {"gpp": gpp, "npp": npp, "evapotranspiration_mm": evapotranspiration, "transpiration_mm": transp * scale,
+                              "rain_interception_mm": rain_intercepted, "f_age": f_age, "f_t": np.full(n, f_t),
+                              "f_frost": np.full(n, f_frost), "f_vpd": np.full(n, f_vpd), "f_sw": f_sw, "f_nutr": f_nutr,
+                              "f_phys": phys, "p_f": p_f, "p_s": p_s, "p_r": p_r, "litterfall": litter, "mortality_stems": dead_n,
+                              "self_thinning_stems": thin_n, "transpiration_scale": scale, "foliage_debt": debt,
+                              "leafless": np.zeros(n)}, age_start)
+    return {"records": {k: np.array(v) for k, v in records.items()}, "record_index": rec_index, "notes": notes, "failed": failed}
+
+
+def _remove_trees(foliage, root, stem, stems, dead, p):
+    mask = (dead > 0) & (stems > 0)
+    if not mask.any():
+        return foliage, root, stem, stems
+    dead = np.where(mask, np.minimum(dead, stems * 0.999), 0.0)
+    safe = np.where(stems > 0, stems, 1.0)
+    foliage = np.where(mask, foliage - p["mF"] * dead * foliage / safe, foliage)
+    root = np.where(mask, root - p["mR"] * dead * root / safe, root)
+    stem = np.where(mask, stem - p["mS"] * dead * stem / safe, stem)
+    stems = np.where(mask, stems - dead, stems)
+    return foliage, root, stem, stems
+
+
+_FIRST_ROW_KEYS = {"gpp", "npp", "evapotranspiration_mm", "transpiration_mm"}
+_LEAFLESS_KEYS = _FIRST_ROW_KEYS | {"rain_interception_mm", "litterfall", "foliage_debt", "leafless"}
+
+
+def run_3pg(monthly, site: Site, stand: Stand, p: dict) -> ForestResult:
+    """单个林分（n = 1）。返回逐月 rows（与旧逐点实现同样的键；某月不适用的量不出现在该行）。"""
+    res = simulate(monthly, p, n=1, latitude=site.latitude, age=stand.age, stems=stand.stems, foliage=stand.foliage, root=stand.root,
+                   stem=stand.stem, fertility=site.fertility, asw_max=site.asw_max, asw_min=site.asw_min,
+                   asw_initial=site.asw_initial, soil_class=site.soil_class, co2=site.co2, water_limited=site.water_limited)
+    return ForestResult(rows_from(res, monthly), res["notes"])
+
+
+def rows_from(res, monthly, cell: int = 0) -> list:
+    """把 simulate 的记录（每个月都记录时）换成格点 cell 的逐月 rows。"""
+    rec = res["records"]
+    rows = []
+    for j, i in enumerate(res["record_index"]):
+        row = {"year": int(monthly.year[i]), "month": int(monthly.month[i])}
+        leafless = bool(rec["leafless"][j][cell] == 1.0)
+        for k in ALL_FIELDS:
+            if k in FLUX_FIELDS:
+                if i == 0 and k not in _FIRST_ROW_KEYS:
+                    continue
+                if leafless and k not in _LEAFLESS_KEYS:
+                    continue
+                if k == "leafless":
+                    if leafless:
+                        row[k] = True
+                    continue
+            row[k] = float(rec[k][j][cell])
+        rows.append(row)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# 起始林分（点模式与栅格模式共用；NaN 表示没有给）
+# ---------------------------------------------------------------------------
+def initial_stand(p: dict, n: int, *, age, stems, stem_biomass=None, dbh=None, foliage_biomass=None, lai=None, root_biomass=None):
+    """由林龄、株数和可选的干重 / 胸径、叶重 / LAI、根重推出起始林分（数组）。返回 (age, stems, foliage, root, stem, notes)。"""
+    notes = []
+
+    def a(v):
+        return _arr(v, n, np.nan)
+
+    age, stems = a(age), a(stems)
+    suffix = (lambda k: f"（{k} 个像元）") if n > 1 else (lambda k: "")
+    stem = a(stem_biomass)
+    dbh = a(dbh)
+    from_dbh = np.isnan(stem) & np.isfinite(dbh)
+    stem = np.where(from_dbh, p["aWS"] * np.maximum(dbh, 0.1) ** p["nWS"] * stems / 1000.0, stem)
+    miss = np.isnan(stem)
+    if miss.any():
+        stem = np.where(miss, p["aWS"] * 10.0 ** p["nWS"] * stems / 1000.0, stem)
+        notes.append(("stand-default-stem", "没有给干生物量 stemBiomass 或平均胸径 dbhCm，按平均胸径 10 cm 起算" + suffix(int(miss.sum()))))
+    sla = _age_curve(p["SLA1"], p["SLA0"], p["tSLA"], age)
+    foliage = a(foliage_biomass)
+    lai = a(lai)
+    foliage = np.where(np.isnan(foliage) & np.isfinite(lai), lai / (sla * 0.1), foliage)
+    if p.get("fullCanAge", 0) <= 0:
+        closure = np.ones(n)
+    else:
+        closure = np.where(age >= p["fullCanAge"], 1.0, (age + 0.01) / p["fullCanAge"])
+    miss = np.isnan(foliage)
+    if miss.any():
+        foliage = np.where(miss, 3.0 * closure / (sla * 0.1), foliage)
+        text = f"按 LAI = 3 × 郁闭进度（{float(closure[miss][0]):.2f}）起算" if n == 1 else "按 LAI = 3 × 郁闭进度起算"
+        notes.append(("stand-default-foliage", "没有给叶生物量或 LAI，" + text + suffix(int(miss.sum()))))
+    if is_deciduous(p):
+        zero = foliage <= 0
+        if zero.any():
+            foliage = np.where(zero, 3.0 * closure / (sla * 0.1), foliage)
+            notes.append(("stand-deciduous-foliage", "落叶树的起始叶量为 0 时来年不会展叶：按夏季 LAI = 3 × 郁闭进度起算（落叶树请给夏季叶量或 LAI）"
+                          + suffix(int(zero.sum()))))
+    root = a(root_biomass)
+    miss = np.isnan(root)
+    if miss.any():
+        root = np.where(miss, 0.25 * stem, root)
+        notes.append(("stand-default-root", "没有给根生物量 rootBiomass，按干生物量的 25% 起算" + suffix(int(miss.sum()))))
+    return age, stems, foliage, root, stem, notes
+
+
+# ---------------------------------------------------------------------------
+# 逐日对齐：月末状态按日插值；与作物 / 果园分支同一套字段
+# ---------------------------------------------------------------------------
+STAGE_CODES = {"leafless": 0, "leaf-out": 1, "leaf-on": 2, "leaf-fall": 3, "failed": 5}
+STAGE_NAMES = {"leafless": "无叶期", "leaf-out": "展叶", "leaf-on": "有叶期", "leaf-fall": "落叶", "evergreen": "常绿", "failed": "计算失败"}
+
+
+def month_end_dates(monthly):
+    return [dt.date(int(y), int(mo), calendar.monthrange(int(y), int(mo))[1]) for y, mo in zip(monthly.year, monthly.month)]
+
+
+def stage_of_month(month: int, p: dict) -> str:
+    if not is_deciduous(p):
+        return "evergreen"
+    if month == int(p.get("leafgrow", 0)):
+        return "leaf-out"
+    if month == int(p.get("leaffall", 0)):
+        return "leaf-fall"
+    return "leaf-on" if is_leafy(month, p) else "leafless"
+
+
+def stage_code(name: str) -> int:
+    return STAGE_CODES.get(name, 2)
+
+
+def soil_moisture(asw, asw_max, smw, smfc):
+    """3-PG 的可用水 ASW 换成与作物分支同口径的根区体积含水量：SMW + (ASW / ASWmax)·(SMFC − SMW)。"""
+    return smw + np.clip(asw / np.maximum(asw_max, 1e-6), 0.0, 1.0) * (smfc - smw)
+
+
+def daily_plan(month_dates, out_dates):
+    """每个输出日期的插值方案：(k0, k1, w, 所在月下标)；超出月末序列范围的日期返回 None。"""
+    plan = []
+    ords = np.array([d.toordinal() for d in month_dates])
+    for d in out_dates:
+        o = d.toordinal()
+        if o < ords[0] or o > ords[-1]:
+            plan.append(None)
+            continue
+        k1 = int(np.searchsorted(ords, o, side="left"))
+        if ords[k1] == o:
+            plan.append((k1, k1, 0.0, k1))
+            continue
+        k0 = k1 - 1
+        w = (o - ords[k0]) / (ords[k1] - ords[k0])
+        plan.append((k0, k1, w, k1))  # 所在月 = 下一个月末（同年同月）
+    return plan
+
+
+def needed_months(plan):
+    out = set()
+    for item in plan:
+        if item is not None:
+            out.update((item[0], item[1], item[3]))
+    return sorted(out)
+
+
+DAILY_FIELDS_NEEDED = ("lai", "height_m", "crown_cover", "asw_mm", "f_sw", "leafless", "stems_ha", "dbh_cm", "crown_width_m",
+                       "crown_length_m", "crown_base_m", "volume_m3_ha", "biom_stem", "biom_foliage", "sla")
+
+
+def daily_states(res, monthly, p: dict, traits: dict, plan, *, smw, smfc, asw_max, water_limited: bool):
+    """把逐月记录按日期插值成与作物 / 果园分支同一套字段的逐日状态。
+
+    plan 来自 daily_plan（None 的日期给 NaN）。连续量（LAI、树高、覆盖度、土壤水、胸径、株数、材积……）在相邻两个月末之间线性插值；
+    落叶树的展叶、落叶因此分摊到 leafgrow / leaffall 那个月里。水分胁迫（fSW）与物候阶段取日期所在月。
+    返回 (dict{字段: (日期数, n)}, 阶段名列表)。"""
+    rec = res["records"]
+    pos = {mi: j for j, mi in enumerate(res["record_index"])}
+    n = next(iter(rec.values())).shape[1]
+    nd = len(plan)
+    out = {k: np.full((nd, n), np.nan) for k in ("lai", "lai_senescent", "canopy_height", "cover", "soil_moisture", "water_stress",
+                                                 "stems", "dbh", "crown_diameter", "crown_length", "crown_base", "volume", "above_ground",
+                                                 "cab", "vcmax25", "cdm", "cw", "prospect_n", "stage")}
+    stages = []
+    smw = np.broadcast_to(np.asarray(smw, dtype=float), (n,))
+    smfc = np.broadcast_to(np.asarray(smfc, dtype=float), (n,))
+    asw_max = np.broadcast_to(np.asarray(asw_max, dtype=float), (n,))
+    for d, item in enumerate(plan):
+        if item is None:
+            stages.append(None)
+            continue
+        k0, k1, w, km = item
+        j0, j1, jm = pos[k0], pos[k1], pos[km]
+
+        def lin(name):
+            return (1.0 - w) * rec[name][j0] + w * rec[name][j1]
+
+        lai = lin("lai")
+        out["lai"][d] = lai
+        out["lai_senescent"][d] = np.where(np.isfinite(lai), 0.0, np.nan)
+        out["canopy_height"][d] = lin("height_m")
+        out["cover"][d] = lin("crown_cover")
         if water_limited:
-            asw += rain
-            demand = transp + rain_intercepted
-            evapotranspiration = min(asw, demand)
-            asw -= evapotranspiration
-            if asw > asw_max:
-                asw = asw_max
-            if asw < asw_min:
-                asw = asw_min
-            scale = evapotranspiration / demand if demand > 0 else 1.0
-        else:
-            evapotranspiration = transp + rain_intercepted
-        gpp *= scale
-        npp *= scale
-
-        # 落叶树的新叶欠账先从 NPP 扣还（npp 输出仍是扣还前的值）
-        npp_available = npp
-        if deciduous and debt > 0:
-            pay = min(debt, npp)
-            debt -= pay
-            npp_available = npp - pay
-
-        dbh = s["dbh_cm"]
-        pfs = pfs_const * dbh ** pfs_power
-        p_r = p["pRx"] * p["pRn"] / (p["pRn"] + (p["pRx"] - p["pRn"]) * phys * m)
-        p_s = (1 - p_r) / (1 + pfs)
-        p_f = 1 - p_r - p_s
-        gamma_f = p["gammaF1"] * p["gammaF0"] / (p["gammaF0"] + (p["gammaF1"] - p["gammaF0"]) * math.exp(-k_gamma_f * age_start)) \
-            if k_gamma_f else p["gammaF1"]
-        litter = gamma_f * stand.foliage
-        root_loss = p["gammaR"] * stand.root
-        stand.foliage += npp_available * p_f - litter
-        stand.root += npp_available * p_r - root_loss
-        stand.stem += npp_available * p_s
-
-        # 死亡
-        dead_n = 0.0
-        if p.get("tgammaN", 0) != 0:
-            gamma_n = p["gammaN1"] + (p["gammaN0"] - p["gammaN1"]) * math.exp(-LN2 * (age / p["tgammaN"]) ** p["ngammaN"])
-        else:
-            gamma_n = p["gammaN1"]
-        if gamma_n > 0:
-            dead_n = gamma_n * stand.stems / 12.0 / 100.0
-            _remove_trees(stand, dead_n, p)
-        thin_n = 0.0
-        wsmax = p["wSx1000"] * (1000.0 / stand.stems) ** p["thinPower"]
-        if stand.stem * 1000.0 / stand.stems > wsmax:
-            thin_n = _self_thinning(stand.stems, stand.stem, p)
-            _remove_trees(stand, thin_n, p)
-        stand.age = age
-        record(i, {"gpp": gpp, "npp": npp, "evapotranspiration_mm": evapotranspiration, "transpiration_mm": transp * scale,
-                   "rain_interception_mm": rain_intercepted, "f_age": f_age, "f_t": f_t, "f_frost": f_frost, "f_vpd": f_vpd,
-                   "f_sw": f_sw, "f_nutr": f_nutr, "f_phys": phys, "p_f": p_f, "p_s": p_s, "p_r": p_r,
-                   "litterfall": litter + leaf_loss, "mortality_stems": dead_n, "self_thinning_stems": thin_n,
-                   "transpiration_scale": scale, "foliage_debt": debt}, param_age=age_start)
-    return ForestResult(rows, notes)
-
-
-def _remove_trees(stand: Stand, dead: float, p: dict):
-    if dead <= 0 or stand.stems <= 0:
-        return
-    dead = min(dead, stand.stems * 0.999)
-    stand.foliage -= p["mF"] * dead * stand.foliage / stand.stems
-    stand.root -= p["mR"] * dead * stand.root / stand.stems
-    stand.stem -= p["mS"] * dead * stand.stem / stand.stems
-    stand.stems -= dead
+            out["soil_moisture"][d] = soil_moisture(lin("asw_mm"), asw_max, smw, smfc)
+        fsw = rec["f_sw"][jm]
+        out["water_stress"][d] = np.where(rec["leafless"][jm] == 1.0, np.nan, fsw)
+        for src, dst in (("stems_ha", "stems"), ("dbh_cm", "dbh"), ("crown_width_m", "crown_diameter"), ("crown_length_m", "crown_length"),
+                         ("crown_base_m", "crown_base"), ("volume_m3_ha", "volume")):
+            out[dst][d] = lin(src)
+        out["above_ground"][d] = lin("biom_stem") + lin("biom_foliage")
+        leafy = lai > 0
+        cdm = 1.0 / (lin("sla") * 10.0)
+        out["cab"][d] = np.where(leafy, traits["CABMAX"], np.nan)
+        out["vcmax25"][d] = np.where(leafy, traits["VCMAX25"], np.nan)
+        out["cdm"][d] = np.where(leafy, cdm, np.nan)
+        out["cw"][d] = np.where(leafy, cdm * traits["CW_RATIO"], np.nan)
+        out["prospect_n"][d] = np.where(leafy, traits["PROSPECT_N"], np.nan)
+        name = stage_of_month(int(monthly.month[km]), p)
+        stages.append(name)
+        out["stage"][d] = np.where(np.isfinite(lai), stage_code(name), STAGE_CODES["failed"])
+    return out, stages

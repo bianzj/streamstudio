@@ -558,9 +558,25 @@ FOREST_GROWTH = TaskSpec(
                 "逐月给出株数、胸径、树高、冠幅、冠长、LAI、各器官生物量、GPP/NPP、蒸散、土壤可用水，以及按功能型的叶片参数。"
                 "国内树种杉木、马尾松、桉树（尾巨桉）、杨树（欧美杨）、栎类（蒙古栎）按典型生长量级标定；另有蓝桉、欧洲赤松、欧洲山毛榉（与 r3PG 对照用）。"
                 "其他树种按功能型取通用参数（常绿针叶 → 杉木、落叶阔叶 → 栎类、常绿阔叶 → 桉树）并标注，或用 speciesParameters 给参数文件。"
-                "与 r3PG 对照逐月一致（生物量、结构、通量相对差 ≤ 1e-8）。输出 forest_monthly.csv 与给引擎用的 stream_states.json。",
+                "与 r3PG 对照逐月一致（生物量、结构、通量相对差 ≤ 1e-8）。核心逐像元向量化：点模式输出 forest_monthly.csv、forest_daily.csv"
+                "（月末状态按日插值，字段与作物 / 果园统一）与 stream_states.json；给了任一栅格输入时为栅格模式，按输出日期写多波段 GeoTIFF。",
     entry="streamcore.tasks.growth_tasks:forest", modules=("numpy",), packages=("streamcore", "streamgrowth"),
-    inputs={},
+    inputs={
+        "standAge": Input(_raster_doc("林龄 年")),
+        "stemsPerHa": Input(_raster_doc("株数 株/ha")),
+        "dbhCm": Input(_raster_doc("平均胸径 cm（与 stemBiomass 二选一）")),
+        "stemBiomass": Input(_raster_doc("干生物量（含枝、皮）t DM/ha")),
+        "lai": Input(_raster_doc("LAI（落叶树给夏季值；与 foliageBiomass 二选一）")),
+        "foliageBiomass": Input(_raster_doc("叶生物量 t DM/ha")),
+        "rootBiomass": Input(_raster_doc("根生物量 t DM/ha")),
+        "fertility": Input(_raster_doc("立地肥力等级 FR 0–1")),
+        "aswMaxMm": Input(_raster_doc("最大土壤可用水 mm")),
+        "aswInitialMm": Input(_raster_doc("初始土壤可用水 mm")),
+        "wiltingPoint": Input(_raster_doc("凋萎点体积含水量（只用于把可用水换成体积含水量）")),
+        "fieldCapacity": Input(_raster_doc("田间持水量体积含水量（同上）")),
+        "speciesId": Input(_raster_doc("树种编号（含义由 speciesCodes 给出）")),
+        "mask": Input(_raster_doc("掩膜，非 0 为不计算")),
+    },
     parameters={
         "weather": Param("path", None, "气象 CSV：逐日（同 growth.crop）或逐月（year、month、tmin、tmax、rain mm/月、srad MJ/m²/d、"
                                         "frost_days 可缺、tmean 可缺、co2 可缺）", required=True),
@@ -588,8 +604,16 @@ FOREST_GROWTH = TaskSpec(
         "waterLimited": Param("boolean", True, "考虑土壤水分限制（false 时 fSW = 1）"),
         "startYear": Param("integer", None, "只用这一年起的气象（起始林分对应该年 1 月）", minimum=1800, maximum=2300),
         "endYear": Param("integer", None, "只用到这一年的气象（如一个轮伐期结束）", minimum=1800, maximum=2300),
+        "soilTexture": Param("string", "medium", "土壤质地（只用于把 3-PG 可用水换成与作物分支同口径的体积含水量）",
+                             choices=("medium", "coarse", "medium-fine", "fine", "very-fine", "peat")),
+        "wiltingPoint": Param("number", None, "凋萎点体积含水量（覆盖质地缺省值）", minimum=0.01, maximum=0.6),
+        "fieldCapacity": Param("number", None, "田间持水量体积含水量（覆盖质地缺省值）", minimum=0.05, maximum=0.7),
+        "speciesCodes": Param("string-list", None, "栅格模式的树种编号 [\"1:杉木\", \"2:马尾松\", ...]；编号缺失或不认识的像元用 species"),
+        "outputDates": Param("string-list", None, "栅格模式的输出日期 [\"YYYY-MM-DD\", ...]；缺省为每年盛夏（北半球 7 月 1 日）加最后一个月末"),
+        "chunkPixels": Param("integer", 200000, "栅格模式每批计算的像元数（控制内存）", minimum=1000, maximum=10000000),
     },
-    notes="林分尺度（单树种、同龄林）。第一个月输出初始状态。缺树高 / 冠幅 / 冠长异速参数时用经验关系（冠幅由林内树冠覆盖度 0.75 反推）并标注。",
+    notes="林分尺度（每个像元单树种、同龄林）。第一个月输出初始状态，月末状态按日期线性插值（落叶树的展叶、落叶分摊在 leafgrow / leaffall 月）。"
+          "缺树高 / 冠幅 / 冠长异速参数时用经验关系（冠幅由林内树冠覆盖度 0.75 反推）并标注。同一景共用一个站点的气象。",
 )
 
 TASKS: dict[str, TaskSpec] = {spec.name: spec for spec in (SPLIT_WINDOW, LSCT2, LSCT3, ANGLE, TIME, TVDI, STREAM_PROJECT,

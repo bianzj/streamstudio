@@ -23,6 +23,7 @@
 | `request-forest-poplar.json` | 森林 | 高唐（36.86°N）欧美杨，2001 年 1 年生、667 株/ha 起，到 2012 年，土壤水不受限 |
 | `request-forest-oak.json` | 森林 | 清原（41.85°N）蒙古栎天然次生林，20 年生、1500 株/ha、胸径 10 cm 起 |
 | `request-forest-3pg.json` | 森林 | 赛罕坝（42.40°N）20 年生针叶林，欧洲赤松参数（与 r3PG 对照用的树种），2014–2023 |
+| `request-forest-raster.json` | 森林（栅格） | 会同杉木 / 马尾松林，2013–2023：`inputs/raster/` 的林龄（2–30 年按林班）、树种编号（1 杉木、2 马尾松、9 不在编号表里按杉木）、最大可用水（80–180 mm）栅格，掩膜同上，5 个输出日期 |
 
 `inputs/weather_*.csv` 是 NASA POWER 逐日气象（`T2M_MAX`、`T2M_MIN`、`T2M`、`ALLSKY_SFC_SW_DWN`、`T2MDEW`、`WS2M`、`PRECTOTCORR`），原样保存，任务直接读：作物、果园站点 2021–2023，森林站点 2001–2023（赛罕坝 2014–2023）。
 

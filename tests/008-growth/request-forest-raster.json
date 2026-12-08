@@ -1,0 +1,39 @@
+{
+    "kind": "stream-python-request",
+    "schemaVersion": 1,
+    "task": "growth.forest",
+    "outputDir": "output/forest-raster",
+    "inputs": {
+        "standAge": {
+            "file": "inputs/raster/stand_age.tif"
+        },
+        "speciesId": {
+            "file": "inputs/raster/species_id.tif"
+        },
+        "aswMaxMm": {
+            "file": "inputs/raster/asw_max.tif"
+        },
+        "mask": {
+            "file": "inputs/raster/mask.tif"
+        }
+    },
+    "parameters": {
+        "weather": "inputs/weather_huitong_2001-2023_nasa-power.csv",
+        "latitude": 26.85,
+        "species": "杉木",
+        "speciesCodes": [
+            "1:杉木",
+            "2:马尾松"
+        ],
+        "stemsPerHa": 2000,
+        "fertility": 0.6,
+        "startYear": 2013,
+        "outputDates": [
+            "2016-07-01",
+            "2019-07-01",
+            "2022-01-15",
+            "2022-07-01",
+            "2023-12-31"
+        ]
+    }
+}
