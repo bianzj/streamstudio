@@ -1,0 +1,17 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.forest",
+    "outputDir":  "output/forest-oak",
+    "parameters":  {
+                       "weather":  "inputs/weather_qingyuan_2001-2023_nasa-power.csv",
+                       "latitude":  41.85,
+                       "species":  "quercus-mongolica",
+                       "standAge":  20,
+                       "stemsPerHa":  1500,
+                       "dbhCm":  10,
+                       "lai":  3.5,
+                       "fertility":  0.5,
+                       "aswMaxMm":  160
+                   }
+}

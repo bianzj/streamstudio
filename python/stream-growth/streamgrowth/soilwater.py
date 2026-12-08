@@ -1,0 +1,116 @@
+# -*- coding: utf-8 -*-
+"""根区水桶（作物分支、果园分支共用；StreamStudio 自有，按 WOFOST 经典水量平衡与 FAO-56 编写）。
+
+两层：根区（深度 rd，随根系下扎）与根区之下到可扎根深度 rdm 的下层。单位：含水量体积分数，水量 cm，通量 mm d⁻¹。
+- 蒸腾：潜在蒸腾按 WOFOST 的临界含水量（抗旱组 DEPNR）减少；
+- 土壤蒸发：入水 ≥ 1 cm 当天取潜在值，否则按距上次湿润天数 DSLR 以 √t 规律递减（WOFOST 经典水量平衡）；
+- 超过田间持水量下渗（每日上限 SOPE cm），超过饱和产流；下层超过田间持水量深层渗漏；根系下扎时带入下层的水；
+- 灌溉：自动（根区可用水比例低于阈值时灌到田间持水量）与定时事件。
+水分管理：rainfed、irrigated 计算水量平衡；paddy、potential 不计算（无水分胁迫；paddy 的含水量报告为饱和）。
+"""
+from __future__ import annotations
+
+import numpy as np
+
+WATER_REGIMES = ("rainfed", "irrigated", "paddy", "potential")
+
+
+def critical_soil_moisture(et0, depnr, smw, smfc):
+    """WOFOST 的临界含水量（低于它蒸腾开始减少）。"""
+    sweaf = 1.0 / (0.76 + 1.5 * et0) - 0.10 * (5.0 - depnr)
+    if depnr < 3.0:
+        sweaf += (et0 - 0.6) / (depnr * (depnr + 3.0))
+    sweaf = min(max(sweaf, 0.10), 0.95)
+    return (1.0 - sweaf) * (smfc - smw) + smw
+
+
+class Bucket:
+    def __init__(self, n, *, smw, smfc, sm0, rd, rdm, initial_fraction, regime, sope=10.0, infiltration_loss=0.0):
+        self.n = n
+        self.smw, self.smfc, self.sm0 = smw, smfc, sm0
+        self.rd, self.rdm = rd, rdm
+        self.regime = regime
+        self.on = regime in ("rainfed", "irrigated")
+        self.sope = float(sope)
+        self.infiltration_loss = float(infiltration_loss)
+        avail0 = np.clip(initial_fraction, 0.0, 1.0)
+        sm_init = smw + avail0 * (smfc - smw)
+        self.w_root = sm_init * rd
+        self.w_low = sm_init * np.maximum(rdm - rd, 0.0)
+        self.dslr = np.full(n, 1.0)  # 距上次湿润（入水 ≥ 1 cm）的天数
+        self.totals = {k: np.zeros(n) for k in ("tra", "evs", "irrigation", "rain", "drainage", "runoff")}
+
+    @property
+    def sm(self):
+        """报告用的根区含水量：计算水量平衡时为根区平均；水田为饱和；potential 为 NaN。"""
+        if self.on:
+            return self.w_root / self.rd
+        if self.regime == "paddy":
+            return self.sm0.copy()
+        return np.full(self.n, np.nan)
+
+    def relative_available(self):
+        return (self.w_root / self.rd - self.smw) / np.maximum(self.smfc - self.smw, 1e-6)
+
+    def irrigate(self, active, auto_threshold=None, event_mm=0.0):
+        """灌溉（用当天开始时的含水量判断），返回灌水 mm。active：在季 / 需要灌溉的格点。"""
+        irr = np.zeros(self.n)
+        if not self.on:
+            return irr
+        if self.regime == "irrigated" and auto_threshold is not None:
+            sm_now = self.w_root / self.rd
+            rel = (sm_now - self.smw) / np.maximum(self.smfc - self.smw, 1e-6)
+            need = active & (rel < auto_threshold)
+            irr = np.where(need, np.maximum(self.smfc * self.rd - self.w_root, 0.0) * 10.0, 0.0)
+        if event_mm:
+            irr = irr + np.where(active, float(event_mm), 0.0)
+        self.w_root += irr / 10.0
+        return irr
+
+    def fluxes(self, et0, tramx, evsmx, depnr, rain_mm, irr):
+        """实际蒸腾与土壤蒸发 mm d⁻¹（受根区可用水限制）。"""
+        if not self.on:
+            return tramx.copy(), evsmx.copy()
+        sm = self.w_root / self.rd
+        smcr = critical_soil_moisture(et0, depnr, self.smw, self.smfc)
+        rwu = np.clip((sm - self.smw) / np.maximum(smcr - self.smw, 1e-6), 0.0, 1.0)
+        tra = tramx * rwu
+        smad = self.smw / 3.0
+        rin_mm = rain_mm * (1.0 - self.infiltration_loss) + irr
+        wet = rin_mm >= 10.0
+        self.dslr = np.where(wet, 1.0, self.dslr + 1.0)
+        evs = np.where(wet, evsmx, np.minimum(evsmx, evsmx * (np.sqrt(self.dslr) - np.sqrt(self.dslr - 1.0)) + rin_mm))
+        evs = np.where(sm > smad, evs, 0.0)
+        avail_cm = np.maximum(self.w_root - smad * self.rd, 0.0)
+        demand = (tra + evs) / 10.0
+        scale = np.where(demand > avail_cm, avail_cm / np.maximum(demand, 1e-12), 1.0)
+        return tra * scale, evs * scale
+
+    def update(self, rain_mm, tra, evs, irr, drd):
+        """积分一天的水量平衡，然后根区加深 drd cm。"""
+        if self.on:
+            inflow = rain_mm * (1.0 - self.infiltration_loss) / 10.0
+            self.w_root += inflow - (tra + evs) / 10.0
+            cap = self.smfc * self.rd
+            drain = np.minimum(np.maximum(self.w_root - cap, 0.0), self.sope)
+            self.w_root -= drain
+            runoff = np.maximum(self.w_root - self.sm0 * self.rd, 0.0)
+            self.w_root -= runoff
+            self.w_low += drain
+            low_cap = self.smfc * np.maximum(self.rdm - self.rd, 0.0)
+            perc = np.maximum(self.w_low - low_cap, 0.0)
+            self.w_low -= perc
+            take = np.where(self.rdm - self.rd > 1e-9, self.w_low * drd / np.maximum(self.rdm - self.rd, 1e-9), 0.0)
+            self.w_low -= take
+            self.w_root += take
+            self.totals["drainage"] += perc
+            self.totals["runoff"] += runoff * 10.0
+        self.rd = self.rd + drd
+        self.totals["tra"] += tra
+        self.totals["evs"] += evs
+        self.totals["irrigation"] += irr
+        self.totals["rain"] += rain_mm
+
+    def repair(self, bad):
+        """格点失败时把非有限的水量恢复到田间持水量，避免影响后续统计。"""
+        self.w_root[bad] = np.where(np.isfinite(self.w_root[bad]), self.w_root[bad], self.smfc[bad] * self.rd[bad])

@@ -1,0 +1,13 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.crop",
+    "outputDir":  "output/wheat-spring",
+    "parameters":  {
+                       "weather":  "inputs/weather_yinchuan_2021-2023_nasa-power.csv",
+                       "latitude":  38.47,
+                       "elevation":  1110,
+                       "crop":  "wheat-spring",
+                       "startDate":  "2022-03-08"
+                   }
+}

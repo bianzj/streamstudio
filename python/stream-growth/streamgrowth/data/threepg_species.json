@@ -1,0 +1,988 @@
+{
+ "kind": "stream-3pg-species",
+ "schemaVersion": 1,
+ "comment": "3-PG 树种参数。国内树种（杉木、马尾松、尾巨桉、欧美杨、蒙古栎）是初值 + 典型生长量级标定；蓝桉、欧洲赤松、欧洲山毛榉取自公开参数集（经 r3PG 的数据表整理，代码不来自 r3PG），用于与 r3PG 对照。用户可在请求里给 speciesParameters 覆盖或新增树种。",
+ "parameterInfo": {
+  "pFS2": {
+   "description": "Foliage:stem partitioning ratio @ D=2 cm",
+   "unit": "-"
+  },
+  "pFS20": {
+   "description": "Foliage:stem partitioning ratio @ D=20 cm",
+   "unit": "-"
+  },
+  "aWS": {
+   "description": "Constant in the stem mass v. diam. relationship",
+   "unit": "-"
+  },
+  "nWS": {
+   "description": "Power in the stem mass v. diam. relationship",
+   "unit": "-"
+  },
+  "pRx": {
+   "description": "Maximum fraction of NPP to roots",
+   "unit": "-"
+  },
+  "pRn": {
+   "description": "Minimum fraction of NPP to roots",
+   "unit": "-"
+  },
+  "gammaF1": {
+   "description": "Maximum litterfall rate",
+   "unit": "1/month"
+  },
+  "gammaF0": {
+   "description": "Litterfall rate at t = 0",
+   "unit": "1/month"
+  },
+  "tgammaF": {
+   "description": "Age at which litterfall rate has median value",
+   "unit": "months"
+  },
+  "gammaR": {
+   "description": "Average monthly root turnover rate",
+   "unit": "1/month"
+  },
+  "leafgrow": {
+   "description": "If deciduous, leaves are produced at end of this month",
+   "unit": "month"
+  },
+  "leaffall": {
+   "description": "If deciduous, leaves all fall at start of this month",
+   "unit": "month"
+  },
+  "Tmin": {
+   "description": "Minimum temperature for growth",
+   "unit": "deg. C"
+  },
+  "Topt": {
+   "description": "Optimum temperature for growth",
+   "unit": "deg. C"
+  },
+  "Tmax": {
+   "description": "Maximum temperature for growth",
+   "unit": "deg. C"
+  },
+  "kF": {
+   "description": "Days production lost per frost day",
+   "unit": "days"
+  },
+  "SWconst": {
+   "description": "Moisture ratio deficit for fq = 0.5",
+   "unit": "-"
+  },
+  "SWpower": {
+   "description": "Power of moisture ratio deficit",
+   "unit": "-"
+  },
+  "fCalpha700": {
+   "description": "Assimilation enhancement factor at 700 ppm",
+   "unit": "-"
+  },
+  "fCg700": {
+   "description": "Canopy conductance enhancement factor at 700 ppm",
+   "unit": "-"
+  },
+  "m0": {
+   "description": "Value of 'm' when FR = 0",
+   "unit": "-"
+  },
+  "fN0": {
+   "description": "Value of 'fNutr' when FR = 0",
+   "unit": "-"
+  },
+  "fNn": {
+   "description": "Power of (1-FR) in 'fNutr'",
+   "unit": "-"
+  },
+  "MaxAge": {
+   "description": "Maximum stand age used in age modifier",
+   "unit": "years"
+  },
+  "nAge": {
+   "description": "Power of relative age in function for fAge",
+   "unit": "-"
+  },
+  "rAge": {
+   "description": "Relative age to give fAge = 0.5",
+   "unit": "-"
+  },
+  "gammaN1": {
+   "description": "Mortality rate for large t",
+   "unit": "%/year"
+  },
+  "gammaN0": {
+   "description": "Seedling mortality rate (t = 0)",
+   "unit": "%/year"
+  },
+  "tgammaN": {
+   "description": "Age at which mortality rate has median value",
+   "unit": "years"
+  },
+  "ngammaN": {
+   "description": "Shape of mortality response",
+   "unit": "-"
+  },
+  "wSx1000": {
+   "description": "Max. stem mass per tree @ 1000 trees/hectare",
+   "unit": "kg/tree"
+  },
+  "thinPower": {
+   "description": "Power in self-thinning rule",
+   "unit": "-"
+  },
+  "mF": {
+   "description": "Fraction mean single-tree foliage biomass lost per dead tree",
+   "unit": "-"
+  },
+  "mR": {
+   "description": "Fraction mean single-tree root biomass lost per dead tree",
+   "unit": "-"
+  },
+  "mS": {
+   "description": "Fraction mean single-tree stem biomass lost per dead tree",
+   "unit": "-"
+  },
+  "SLA0": {
+   "description": "Specific leaf area at age 0",
+   "unit": "m2/kg"
+  },
+  "SLA1": {
+   "description": "Specific leaf area for mature leaves",
+   "unit": "m2/kg"
+  },
+  "tSLA": {
+   "description": "Age at which specific leaf area = (SLA0+SLA1)/2",
+   "unit": "years"
+  },
+  "k": {
+   "description": "Extinction coefficient for absorption of PAR by canopy",
+   "unit": "-"
+  },
+  "fullCanAge": {
+   "description": "Age at canopy closure",
+   "unit": "years"
+  },
+  "MaxIntcptn": {
+   "description": "Maximum proportion of rainfall evaporated from canopy",
+   "unit": "-"
+  },
+  "LAImaxIntcptn": {
+   "description": "LAI for maximum rainfall interception",
+   "unit": "-"
+  },
+  "cVPD": {
+   "description": "LAI for 50% reduction of VPD in canopy",
+   "unit": "-"
+  },
+  "alphaCx": {
+   "description": "Canopy quantum efficiency",
+   "unit": "molC/molPAR"
+  },
+  "Y": {
+   "description": "Ratio NPP/GPP",
+   "unit": "-"
+  },
+  "MinCond": {
+   "description": "Minimum canopy conductance",
+   "unit": "m/s"
+  },
+  "MaxCond": {
+   "description": "Maximum canopy conductance",
+   "unit": "m/s"
+  },
+  "LAIgcx": {
+   "description": "LAI for maximum canopy conductance",
+   "unit": "-"
+  },
+  "CoeffCond": {
+   "description": "Defines stomatal response to VPD",
+   "unit": "1/mBar"
+  },
+  "BLcond": {
+   "description": "Canopy boundary layer conductance",
+   "unit": "m/s"
+  },
+  "fracBB0": {
+   "description": "Branch and bark fraction at age 0",
+   "unit": "-"
+  },
+  "fracBB1": {
+   "description": "Branch and bark fraction for mature stands",
+   "unit": "-"
+  },
+  "tBB": {
+   "description": "Age at which fracBB = (fracBB0+fracBB1)/2",
+   "unit": "years"
+  },
+  "rhoMin": {
+   "description": "Minimum basic density - for young trees",
+   "unit": "Mg/m3 = g/cm3"
+  },
+  "rhoMax": {
+   "description": "Maximum basic density - for older trees",
+   "unit": "Mg/m3 = g/cm3"
+  },
+  "tRho": {
+   "description": "Age at which rho = (rhoMin+rhoMax)/2",
+   "unit": "years"
+  },
+  "aH": {
+   "description": "Constant in the stem height relationship",
+   "unit": "-"
+  },
+  "nHB": {
+   "description": "Power of DBH in the stem height relationship",
+   "unit": "-"
+  },
+  "nHC": {
+   "description": "Power of competition in the stem height relationship",
+   "unit": "-"
+  },
+  "aK": {
+   "description": "Constant in the crown diameter relationship",
+   "unit": "-"
+  },
+  "nKB": {
+   "description": "Power of DBH in the crown diameter relationship",
+   "unit": "-"
+  },
+  "nKH": {
+   "description": "Power of height in the crown diameter relationship",
+   "unit": "-"
+  },
+  "nKC": {
+   "description": "Power of competition in the crown diameter relationship",
+   "unit": "-"
+  },
+  "nKrh": {
+   "description": "Power of relative height in the crown diameter relationship",
+   "unit": "-"
+  },
+  "aHL": {
+   "description": "Constant in the LCL relationship",
+   "unit": "-"
+  },
+  "nHLB": {
+   "description": "Power of DBH in the LCL relationship",
+   "unit": "-"
+  },
+  "nHLL": {
+   "description": "Power of LAI in the LCL relationship",
+   "unit": "-"
+  },
+  "nHLC": {
+   "description": "Power of competition in the LCL relationship",
+   "unit": "-"
+  },
+  "nHLrh": {
+   "description": "Power of relative height in the LCL relationship",
+   "unit": "-"
+  },
+  "Qa": {
+   "description": "Intercept of net v. solar radiation relationship",
+   "unit": "W/m2"
+  },
+  "Qb": {
+   "description": "Slope of net v. solar radiation relationship",
+   "unit": "-"
+  },
+  "gDM_mol": {
+   "description": "Molecular weight of dry matter",
+   "unit": "gDM/mol"
+  },
+  "molPAR_MJ": {
+   "description": "Conversion of solar radiation to PAR",
+   "unit": "mol/MJ"
+  }
+ },
+ "functionalTypes": {
+  "evergreen-needleleaf": "cunninghamia-lanceolata",
+  "deciduous-broadleaf": "quercus-mongolica",
+  "evergreen-broadleaf": "eucalyptus-urophylla-grandis"
+ },
+ "species": {
+  "cunninghamia-lanceolata": {
+   "title": "杉木 Cunninghamia lanceolata（南方人工林）",
+   "functionalType": "evergreen-needleleaf",
+   "parameters": {
+    "pFS2": 1.0,
+    "pFS20": 0.2,
+    "aWS": 0.06,
+    "nWS": 2.4,
+    "pRx": 0.7,
+    "pRn": 0.3,
+    "gammaF1": 0.022,
+    "gammaF0": 0.001,
+    "tgammaF": 24,
+    "gammaR": 0.015,
+    "leafgrow": 0,
+    "leaffall": 0,
+    "Tmin": 0.0,
+    "Topt": 22.0,
+    "Tmax": 38.0,
+    "kF": 0.5,
+    "SWconst": 0.6,
+    "SWpower": 7,
+    "fCalpha700": 1.0,
+    "fCg700": 1.0,
+    "m0": 0.0,
+    "fN0": 0.6,
+    "fNn": 1.0,
+    "MaxAge": 60,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 1.0,
+    "gammaN0": 2.0,
+    "tgammaN": 5.0,
+    "ngammaN": 1.0,
+    "wSx1000": 220,
+    "thinPower": 1.5,
+    "mF": 0.0,
+    "mR": 0.2,
+    "mS": 0.2,
+    "SLA0": 9.0,
+    "SLA1": 6.5,
+    "tSLA": 4.0,
+    "k": 0.45,
+    "fullCanAge": 6,
+    "MaxIntcptn": 0.15,
+    "LAImaxIntcptn": 5.0,
+    "cVPD": 5,
+    "alphaCx": 0.0342,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.05,
+    "BLcond": 0.2,
+    "fracBB0": 0.6,
+    "fracBB1": 0.2,
+    "tBB": 3.0,
+    "rhoMin": 0.3,
+    "rhoMax": 0.36,
+    "tRho": 8.0,
+    "aH": 0.85,
+    "nHB": 1.0,
+    "nHC": 0.0,
+    "aK": 0.59,
+    "nKB": 0.6,
+    "nKH": 0.0,
+    "nKC": 0.0,
+    "nKrh": 0.0,
+    "aHL": 1.28,
+    "nHLB": 0.6,
+    "nHLL": 0.0,
+    "nHLC": 0.0,
+    "nHLrh": 0.0,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   },
+   "source": "国内树种初值：3-PG 缺省值（Sands & Landsberg 2002）+ 树种特性与典型林分反推的异速关系，生产力（alphaCx）按典型生长量级标定；未逐项采用某篇文献的参数表，见 docs/python-tasks.md 3.6"
+  },
+  "pinus-massoniana": {
+   "title": "马尾松 Pinus massoniana（南方丘陵）",
+   "functionalType": "evergreen-needleleaf",
+   "parameters": {
+    "pFS2": 1.0,
+    "pFS20": 0.15,
+    "aWS": 0.09,
+    "nWS": 2.4,
+    "pRx": 0.7,
+    "pRn": 0.3,
+    "gammaF1": 0.03,
+    "gammaF0": 0.001,
+    "tgammaF": 24,
+    "gammaR": 0.015,
+    "leafgrow": 0,
+    "leaffall": 0,
+    "Tmin": 0.0,
+    "Topt": 22.0,
+    "Tmax": 38.0,
+    "kF": 0.5,
+    "SWconst": 0.6,
+    "SWpower": 7,
+    "fCalpha700": 1.0,
+    "fCg700": 1.0,
+    "m0": 0.0,
+    "fN0": 0.6,
+    "fNn": 1.0,
+    "MaxAge": 80,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 1.0,
+    "gammaN0": 2.0,
+    "tgammaN": 5.0,
+    "ngammaN": 1.0,
+    "wSx1000": 260,
+    "thinPower": 1.5,
+    "mF": 0.0,
+    "mR": 0.2,
+    "mS": 0.2,
+    "SLA0": 6.0,
+    "SLA1": 4.5,
+    "tSLA": 4.0,
+    "k": 0.45,
+    "fullCanAge": 8,
+    "MaxIntcptn": 0.15,
+    "LAImaxIntcptn": 4.0,
+    "cVPD": 5,
+    "alphaCx": 0.0447,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.05,
+    "BLcond": 0.2,
+    "fracBB0": 0.6,
+    "fracBB1": 0.25,
+    "tBB": 5.0,
+    "rhoMin": 0.4,
+    "rhoMax": 0.48,
+    "tRho": 10.0,
+    "aH": 0.62,
+    "nHB": 1.1,
+    "nHC": 0.0,
+    "aK": 0.69,
+    "nKB": 0.6,
+    "nKH": 0.0,
+    "nKC": 0.0,
+    "nKrh": 0.0,
+    "aHL": 0.98,
+    "nHLB": 0.6,
+    "nHLL": 0.0,
+    "nHLC": 0.0,
+    "nHLrh": 0.0,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   },
+   "source": "国内树种初值：3-PG 缺省值（Sands & Landsberg 2002）+ 树种特性与典型林分反推的异速关系，生产力（alphaCx）按典型生长量级标定；未逐项采用某篇文献的参数表，见 docs/python-tasks.md 3.6"
+  },
+  "eucalyptus-urophylla-grandis": {
+   "title": "桉树 尾巨桉 Eucalyptus urophylla × grandis（华南速生人工林）",
+   "functionalType": "evergreen-broadleaf",
+   "parameters": {
+    "pFS2": 0.6,
+    "pFS20": 0.08,
+    "aWS": 0.085,
+    "nWS": 2.5,
+    "pRx": 0.6,
+    "pRn": 0.2,
+    "gammaF1": 0.04,
+    "gammaF0": 0.001,
+    "tgammaF": 12,
+    "gammaR": 0.015,
+    "leafgrow": 0,
+    "leaffall": 0,
+    "Tmin": 8.0,
+    "Topt": 25.0,
+    "Tmax": 40.0,
+    "kF": 0.5,
+    "SWconst": 0.6,
+    "SWpower": 7,
+    "fCalpha700": 1.0,
+    "fCg700": 1.0,
+    "m0": 0.0,
+    "fN0": 0.8,
+    "fNn": 1.0,
+    "MaxAge": 25,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 1.0,
+    "gammaN0": 2.0,
+    "tgammaN": 5.0,
+    "ngammaN": 1.0,
+    "wSx1000": 320,
+    "thinPower": 1.5,
+    "mF": 0.0,
+    "mR": 0.2,
+    "mS": 0.2,
+    "SLA0": 11.0,
+    "SLA1": 6.5,
+    "tSLA": 2.5,
+    "k": 0.5,
+    "fullCanAge": 2,
+    "MaxIntcptn": 0.15,
+    "LAImaxIntcptn": 3.0,
+    "cVPD": 5,
+    "alphaCx": 0.0673,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.05,
+    "BLcond": 0.2,
+    "fracBB0": 0.75,
+    "fracBB1": 0.15,
+    "tBB": 2.0,
+    "rhoMin": 0.45,
+    "rhoMax": 0.55,
+    "tRho": 4.0,
+    "aH": 1.45,
+    "nHB": 1.0,
+    "nHC": 0.0,
+    "aK": 0.63,
+    "nKB": 0.6,
+    "nKH": 0.0,
+    "nKC": 0.0,
+    "nKrh": 0.0,
+    "aHL": 1.57,
+    "nHLB": 0.6,
+    "nHLL": 0.0,
+    "nHLC": 0.0,
+    "nHLrh": 0.0,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   },
+   "source": "国内树种初值：3-PG 缺省值（Sands & Landsberg 2002）+ 树种特性与典型林分反推的异速关系，生产力（alphaCx）按典型生长量级标定；未逐项采用某篇文献的参数表，见 docs/python-tasks.md 3.6"
+  },
+  "populus-euramericana": {
+   "title": "杨树 欧美杨 Populus × euramericana（华北平原人工林）",
+   "functionalType": "deciduous-broadleaf",
+   "parameters": {
+    "pFS2": 0.45,
+    "pFS20": 0.04,
+    "aWS": 0.08,
+    "nWS": 2.45,
+    "pRx": 0.7,
+    "pRn": 0.25,
+    "gammaF1": 0.02,
+    "gammaF0": 0.001,
+    "tgammaF": 12,
+    "gammaR": 0.015,
+    "leafgrow": 4,
+    "leaffall": 11,
+    "Tmin": 2.0,
+    "Topt": 24.0,
+    "Tmax": 38.0,
+    "kF": 0.5,
+    "SWconst": 0.6,
+    "SWpower": 7,
+    "fCalpha700": 1.0,
+    "fCg700": 1.0,
+    "m0": 0.0,
+    "fN0": 0.6,
+    "fNn": 1.0,
+    "MaxAge": 30,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 1.0,
+    "gammaN0": 2.0,
+    "tgammaN": 5.0,
+    "ngammaN": 1.0,
+    "wSx1000": 420,
+    "thinPower": 1.5,
+    "mF": 0.0,
+    "mR": 0.2,
+    "mS": 0.2,
+    "SLA0": 16.0,
+    "SLA1": 15.0,
+    "tSLA": 2.0,
+    "k": 0.5,
+    "fullCanAge": 3,
+    "MaxIntcptn": 0.15,
+    "LAImaxIntcptn": 3.0,
+    "cVPD": 5,
+    "alphaCx": 0.0844,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.05,
+    "BLcond": 0.2,
+    "fracBB0": 0.6,
+    "fracBB1": 0.2,
+    "tBB": 3.0,
+    "rhoMin": 0.33,
+    "rhoMax": 0.4,
+    "tRho": 5.0,
+    "aH": 2.39,
+    "nHB": 0.678,
+    "nHC": 0.0,
+    "aK": 0.74,
+    "nKB": 0.65,
+    "nKH": 0.0,
+    "nKC": 0.0,
+    "nKrh": 0.0,
+    "aHL": 1.59,
+    "nHLB": 0.6,
+    "nHLL": 0.0,
+    "nHLC": 0.0,
+    "nHLrh": 0.0,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   },
+   "source": "国内树种初值：3-PG 缺省值（Sands & Landsberg 2002）+ 树种特性与典型林分反推的异速关系，生产力（alphaCx）按典型生长量级标定；未逐项采用某篇文献的参数表，见 docs/python-tasks.md 3.6"
+  },
+  "quercus-mongolica": {
+   "title": "栎类 蒙古栎 Quercus mongolica（东北、华北天然次生林）",
+   "functionalType": "deciduous-broadleaf",
+   "parameters": {
+    "pFS2": 0.4,
+    "pFS20": 0.04,
+    "aWS": 0.1,
+    "nWS": 2.45,
+    "pRx": 0.7,
+    "pRn": 0.3,
+    "gammaF1": 0.02,
+    "gammaF0": 0.001,
+    "tgammaF": 12,
+    "gammaR": 0.015,
+    "leafgrow": 5,
+    "leaffall": 10,
+    "Tmin": -2.0,
+    "Topt": 20.0,
+    "Tmax": 35.0,
+    "kF": 0.5,
+    "SWconst": 0.6,
+    "SWpower": 7,
+    "fCalpha700": 1.0,
+    "fCg700": 1.0,
+    "m0": 0.0,
+    "fN0": 0.6,
+    "fNn": 1.0,
+    "MaxAge": 200,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 1.0,
+    "gammaN0": 2.0,
+    "tgammaN": 5.0,
+    "ngammaN": 1.0,
+    "wSx1000": 320,
+    "thinPower": 1.5,
+    "mF": 0.0,
+    "mR": 0.2,
+    "mS": 0.2,
+    "SLA0": 14.0,
+    "SLA1": 13.0,
+    "tSLA": 5.0,
+    "k": 0.5,
+    "fullCanAge": 10,
+    "MaxIntcptn": 0.15,
+    "LAImaxIntcptn": 4.0,
+    "cVPD": 5,
+    "alphaCx": 0.0478,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.05,
+    "BLcond": 0.2,
+    "fracBB0": 0.7,
+    "fracBB1": 0.3,
+    "tBB": 10.0,
+    "rhoMin": 0.6,
+    "rhoMax": 0.68,
+    "tRho": 20.0,
+    "aH": 2.07,
+    "nHB": 0.637,
+    "nHC": 0.0,
+    "aK": 0.83,
+    "nKB": 0.6,
+    "nKH": 0.0,
+    "nKC": 0.0,
+    "nKrh": 0.0,
+    "aHL": 1.16,
+    "nHLB": 0.6,
+    "nHLL": 0.0,
+    "nHLC": 0.0,
+    "nHLrh": 0.0,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   },
+   "source": "国内树种初值：3-PG 缺省值（Sands & Landsberg 2002）+ 树种特性与典型林分反推的异速关系，生产力（alphaCx）按典型生长量级标定；未逐项采用某篇文献的参数表，见 docs/python-tasks.md 3.6"
+  },
+  "eucalyptus-globulus": {
+   "title": "蓝桉 Eucalyptus globulus",
+   "functionalType": "evergreen-broadleaf",
+   "source": "3-PGpjs 缺省参数（Sands & Landsberg 2002, Forest Ecology and Management 163:273–292），r3PG i_parameters 的 default 列",
+   "parameters": {
+    "pFS2": 1,
+    "pFS20": 0.15,
+    "aWS": 0.095,
+    "nWS": 2.4,
+    "pRx": 0.8,
+    "pRn": 0.25,
+    "gammaF1": 0.027,
+    "gammaF0": 0.001,
+    "tgammaF": 12,
+    "gammaR": 0.015,
+    "leafgrow": 0,
+    "leaffall": 0,
+    "Tmin": 8.5,
+    "Topt": 16,
+    "Tmax": 40,
+    "kF": 0,
+    "SWconst": 0.7,
+    "SWpower": 9,
+    "fCalpha700": 1.4,
+    "fCg700": 0.7,
+    "m0": 0,
+    "fN0": 1,
+    "fNn": 0,
+    "MaxAge": 50,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 0,
+    "gammaN0": 0,
+    "tgammaN": 0,
+    "ngammaN": 1,
+    "wSx1000": 300,
+    "thinPower": 1.5,
+    "mF": 0,
+    "mR": 0.2,
+    "mS": 0.2,
+    "SLA0": 11,
+    "SLA1": 4,
+    "tSLA": 2.5,
+    "k": 0.5,
+    "fullCanAge": 3,
+    "MaxIntcptn": 0.15,
+    "LAImaxIntcptn": 0,
+    "cVPD": 5,
+    "alphaCx": 0.06,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.05,
+    "BLcond": 0.2,
+    "fracBB0": 0.75,
+    "fracBB1": 0.15,
+    "tBB": 2,
+    "rhoMin": 0.45,
+    "rhoMax": 0.45,
+    "tRho": 4,
+    "aH": 0,
+    "nHB": 0,
+    "nHC": 0,
+    "aK": 0,
+    "nKB": 0,
+    "nKH": 0,
+    "nKC": 0,
+    "nKrh": 0,
+    "aHL": 0,
+    "nHLB": 0,
+    "nHLL": 0,
+    "nHLC": 0,
+    "nHLrh": 0,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   }
+  },
+  "pinus-sylvestris": {
+   "title": "欧洲赤松 Pinus sylvestris",
+   "functionalType": "evergreen-needleleaf",
+   "source": "r3PG 示例参数集 d_parameters（Trotsiuk, Hartig & Forrester 2020, Methods in Ecology and Evolution 11:1470–1475；中欧站点的 3-PGmix 参数化）",
+   "parameters": {
+    "pFS2": 0.7,
+    "pFS20": 0.21,
+    "aWS": 0.1259168645,
+    "nWS": 2.2679,
+    "pRx": 0.7,
+    "pRn": 0.3,
+    "gammaF1": 0.015,
+    "gammaF0": 0.001,
+    "tgammaF": 60,
+    "gammaR": 0.004,
+    "leafgrow": 0,
+    "leaffall": 0,
+    "Tmin": -5,
+    "Topt": 15,
+    "Tmax": 35,
+    "kF": 1,
+    "SWconst": 0.7,
+    "SWpower": 9,
+    "fCalpha700": 1,
+    "fCg700": 1,
+    "m0": 0,
+    "fN0": 0.2,
+    "fNn": 1,
+    "MaxAge": 350,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 0,
+    "gammaN0": 0,
+    "tgammaN": 0,
+    "ngammaN": 1,
+    "wSx1000": 400,
+    "thinPower": 1.5,
+    "mF": 0,
+    "mR": 0.2,
+    "mS": 0.4,
+    "SLA0": 4.2920969348,
+    "SLA1": 4.2920969348,
+    "tSLA": 1,
+    "k": 0.3827702014,
+    "fullCanAge": 10,
+    "MaxIntcptn": 0.3945714286,
+    "LAImaxIntcptn": 3,
+    "cVPD": 5,
+    "alphaCx": 0.0485655742,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.05,
+    "BLcond": 0.2,
+    "fracBB0": 0.75,
+    "fracBB1": 0.15,
+    "tBB": 2,
+    "rhoMin": 0.395,
+    "rhoMax": 0.395,
+    "tRho": 1,
+    "aH": 4.5886853161,
+    "nHB": 0.4738211,
+    "nHC": 0,
+    "aK": 1.3764906079,
+    "nKB": 0.5536277,
+    "nKH": 0,
+    "nKC": -0.2772431,
+    "nKrh": 0,
+    "aHL": 2.1885791578,
+    "nHLB": 0.5632526,
+    "nHLL": 0,
+    "nHLC": -0.2656748,
+    "nHLrh": 0.6778992,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   }
+  },
+  "fagus-sylvatica": {
+   "title": "欧洲山毛榉 Fagus sylvatica",
+   "functionalType": "deciduous-broadleaf",
+   "source": "r3PG 示例参数集 d_parameters（Trotsiuk, Hartig & Forrester 2020, Methods in Ecology and Evolution 11:1470–1475；中欧站点的 3-PGmix 参数化）",
+   "parameters": {
+    "pFS2": 0.7,
+    "pFS20": 0.06,
+    "aWS": 0.1833884811,
+    "nWS": 2.3895,
+    "pRx": 0.7,
+    "pRn": 0.3,
+    "gammaF1": 0.02,
+    "gammaF0": 0.001,
+    "tgammaF": 60,
+    "gammaR": 0.015,
+    "leafgrow": 5,
+    "leaffall": 11,
+    "Tmin": -5,
+    "Topt": 20,
+    "Tmax": 25,
+    "kF": 1,
+    "SWconst": 0.7,
+    "SWpower": 9,
+    "fCalpha700": 1,
+    "fCg700": 1,
+    "m0": 0,
+    "fN0": 0.5,
+    "fNn": 1,
+    "MaxAge": 300,
+    "nAge": 4,
+    "rAge": 0.95,
+    "gammaN1": 0,
+    "gammaN0": 0,
+    "tgammaN": 0,
+    "ngammaN": 1,
+    "wSx1000": 400,
+    "thinPower": 1.5,
+    "mF": 0,
+    "mR": 0.2,
+    "mS": 0.4,
+    "SLA0": 24.7189994118,
+    "SLA1": 19.4020502039,
+    "tSLA": 35,
+    "k": 0.4178182559,
+    "fullCanAge": 10,
+    "MaxIntcptn": 0.2373333333,
+    "LAImaxIntcptn": 3,
+    "cVPD": 5,
+    "alphaCx": 0.0498100733,
+    "Y": 0.47,
+    "MinCond": 0,
+    "MaxCond": 0.02,
+    "LAIgcx": 3.33,
+    "CoeffCond": 0.057,
+    "BLcond": 0.2,
+    "fracBB0": 0.75,
+    "fracBB1": 0.15,
+    "tBB": 2,
+    "rhoMin": 0.567,
+    "rhoMax": 0.567,
+    "tRho": 1,
+    "aH": 1.0079269438,
+    "nHB": 0.5375352,
+    "nHC": 0.4498478,
+    "aK": 0.9389524249,
+    "nKB": 0.5812155,
+    "nKH": 0,
+    "nKC": 0,
+    "nKrh": 0,
+    "aHL": 6.2690037345,
+    "nHLB": 0.1891636,
+    "nHLL": 0,
+    "nHLC": 0,
+    "nHLrh": 0.6551283,
+    "Qa": -90,
+    "Qb": 0.8,
+    "gDM_mol": 24,
+    "molPAR_MJ": 2.3
+   }
+  }
+ },
+ "functionalTypeTraits": {
+  "_comment": "引擎用的叶片生化与光学参数（按功能型的典型值，经验取值）：CABMAX 叶绿素 a+b μg/cm²，VCMAX25 μmol m⁻² s⁻¹，CW_RATIO 叶片含水量/干物质，PROSPECT_N 叶片结构参数；Cdm 由 3-PG 的比叶面积换算（1/SLA）",
+  "evergreen-needleleaf": {
+   "CABMAX": 45.0,
+   "VCMAX25": 45.0,
+   "CW_RATIO": 1.3,
+   "PROSPECT_N": 2.0
+  },
+  "deciduous-broadleaf": {
+   "CABMAX": 40.0,
+   "VCMAX25": 55.0,
+   "CW_RATIO": 1.8,
+   "PROSPECT_N": 1.6
+  },
+  "evergreen-broadleaf": {
+   "CABMAX": 45.0,
+   "VCMAX25": 50.0,
+   "CW_RATIO": 1.5,
+   "PROSPECT_N": 1.8
+  }
+ },
+ "aliases": {
+  "杉木": "cunninghamia-lanceolata",
+  "chinese-fir": "cunninghamia-lanceolata",
+  "cunninghamia": "cunninghamia-lanceolata",
+  "马尾松": "pinus-massoniana",
+  "masson-pine": "pinus-massoniana",
+  "桉树": "eucalyptus-urophylla-grandis",
+  "尾巨桉": "eucalyptus-urophylla-grandis",
+  "eucalyptus": "eucalyptus-urophylla-grandis",
+  "杨树": "populus-euramericana",
+  "poplar": "populus-euramericana",
+  "欧美杨": "populus-euramericana",
+  "栎类": "quercus-mongolica",
+  "栎树": "quercus-mongolica",
+  "蒙古栎": "quercus-mongolica",
+  "oak": "quercus-mongolica",
+  "quercus": "quercus-mongolica",
+  "蓝桉": "eucalyptus-globulus",
+  "欧洲赤松": "pinus-sylvestris",
+  "欧洲山毛榉": "fagus-sylvatica"
+ }
+}

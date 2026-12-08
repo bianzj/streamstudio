@@ -40,12 +40,12 @@ def status(scratch: str | None = None) -> dict:
     from . import optional
     from .context import library_versions
     from .geotiff import self_test
-    from .tasks import TASKS, missing_modules, module_states
+    from .tasks import TASKS, missing_modules, missing_optional, module_states
 
     versions = library_versions()
     states = module_states()
     packages = {}
-    for name in ("streamcore", "streaminv", "streamnormal", "streamfusion", "streamapps", "streamsensors", "streamjax"):
+    for name in ("streamcore", "streaminv", "streamnormal", "streamfusion", "streamapps", "streamsensors", "streamjax", "streamgrowth"):
         try:
             module = __import__(name)
             packages[name] = {"available": True, "path": str(Path(module.__file__).parent)}
@@ -70,7 +70,7 @@ def status(scratch: str | None = None) -> dict:
         missing += [pkg for pkg in spec.packages if not packages.get(pkg, {}).get("available")]
         # ready 只看必需库；加速库缺失时任务照常运行（较慢），单列在 missingAccelerators 里
         tasks[name] = {"ready": not missing, "missing": missing, "missingAccelerators": accelerators,
-                       "engineFallback": spec.engine_fallback or None}
+                       "missingOptional": missing_optional(spec, states), "engineFallback": spec.engine_fallback or None}
     return {"kind": "stream-python-status", "schemaVersion": 1, "executable": sys.executable, "versions": versions,
             "modules": states, "packages": packages, "gdalSelfTest": gdal_check, "jax": jax, "tasks": tasks,
             "environment": {key: os.environ.get(key) for key in ("GDAL_DATA", "PROJ_LIB", "PROJ_DATA", "PYTHONPATH", "NUMBA_CACHE_DIR",

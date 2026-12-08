@@ -46,6 +46,7 @@ class TaskSpec:
     entry: str
     modules: tuple = ("numpy",)
     accelerators: tuple = ()  # 加速用的可选库（如 numba）：缺失时任务仍可运行，退回较慢的执行方式并写 degraded
+    optional_modules: tuple = ()  # 推荐算法用的可选库：缺失时任务仍可运行，降级为备选算法并写 degraded（2026-12-08 起没有任务使用）
     packages: tuple = ("streamcore",)
     inputs: dict = field(default_factory=dict)
     parameters: dict = field(default_factory=dict)
@@ -64,7 +65,8 @@ class TaskSpec:
     def describe(self) -> dict:
         return {
             "name": self.name, "title": self.title, "description": self.description,
-            "modules": list(self.modules), "accelerators": list(self.accelerators), "packages": list(self.packages),
+            "modules": list(self.modules), "accelerators": list(self.accelerators), "optionalModules": list(self.optional_modules),
+            "packages": list(self.packages),
             "engineFallback": self.engine_fallback or None, "notes": self.notes or None,
             "inputs": {k: {"description": v.description, "required": v.required, "list": v.list} for k, v in self.inputs.items()},
             "parameters": {k: {"type": v.type, "default": v.default, "description": v.description, "required": v.required,
@@ -163,7 +165,7 @@ _LS4T_RASTER_MODULES = ("numpy", "scipy", "h5py", "osgeo")
 
 # 导入名 → 安装用的包名（conda-forge / pip），--list-tasks / --status 的 modules[*].package 给出，供提示用户安装
 MODULE_PACKAGES = {"numpy": "numpy", "scipy": "scipy", "h5py": "h5py", "osgeo": "gdal", "sklearn": "scikit-learn",
-                   "numba": "numba", "jax": "jax"}
+                   "numba": "numba", "jax": "jax", "pcse": "pcse"}
 
 
 SPLIT_WINDOW = TaskSpec(
@@ -430,8 +432,169 @@ SENSOR_READ = TaskSpec(
     },
 )
 
+# ---------------------------------------------------------------------------
+# STREAM 植被生长模块（2026-12-08）：作物分支 growth.crop（自有：WOFOST 式物候与分配 + 光能利用率 + LINTUL 衰老 + 根区水桶），
+# 森林分支 growth.forest（3-PG，自有实现）。PCSE 的 WOFOST 只在代码里作物候对照（streamgrowth.wofost），任务不用。
+# ---------------------------------------------------------------------------
+_WEATHER_DOC = ("逐日气象 CSV（date 或 year + doy、tmin、tmax、radiation MJ/m²/d、vap hPa 或 rh / tdew、wind m/s、rain mm；NASA POWER 的 CSV 可直接用；"
+                "缺辐射、湿度、风速时估算并标注降级，缺降水时雨养改按无水分限制运行）")
+
+
+def _raster_doc(text):
+    return text + "；{file, band} 栅格或 {value} 常数。给了任一栅格输入时任务按栅格（逐像元）模式运行"
+
+
+CROP_GROWTH = TaskSpec(
+    name="growth.crop", title="作物生长（STREAM 植被生长模块）",
+    description="STREAM 植被生长模块的作物分支（自有实现）：WOFOST 式物候（积温、日长、春化），光能利用率驱动的干物质生产（截获 PAR × RUE × 温度、"
+                "CO2、水分修正），按发育期分配到根、叶、茎、籽粒并在开花后转运茎储备，LINTUL 式叶片衰老，根区水桶（FAO-56 参考蒸散、"
+                "雨养 / 自动灌溉 / 定时灌溉 / 水田）。逐日给出发育期、生育期、绿叶与枯叶 LAI、茎 / 穗面积、株高、根区含水量、水分胁迫、"
+                "器官干重、产量，以及引擎用的 Cab、Vcmax25、Cdm、Cw。已标定小麦（冬、春）、玉米（夏、春）、水稻（单季、粳稻、双季早 / 晚）、大豆（春、夏）、棉花；"
+                "其他作物用通用 C3 / C4 参数并标注。点模式输出 crop_daily.csv 与 stream_states.json；给了栅格输入时逐像元计算并按输出日期写 GeoTIFF。",
+    entry="streamcore.tasks.growth_tasks:crop", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    inputs={
+        "sowingOffsetDays": Input(_raster_doc("各像元播种（出苗）日相对 startDate 的天数，可为负")),
+        "wiltingPoint": Input(_raster_doc("凋萎点体积含水量")),
+        "fieldCapacity": Input(_raster_doc("田间持水量体积含水量")),
+        "saturation": Input(_raster_doc("饱和体积含水量")),
+        "rootingDepthCm": Input(_raster_doc("土壤可扎根深度 cm")),
+        "initialWaterFraction": Input(_raster_doc("初始根区可用水占田间可用水的比例 0–1")),
+        "rueScale": Input(_raster_doc("管理 / 肥力系数（乘在光能利用率上，1 为标定水平）")),
+        "mask": Input(_raster_doc("掩膜，非 0 为不计算")),
+    },
+    parameters={
+        "weather": Param("path", None, _WEATHER_DOC, required=True),
+        "latitude": Param("number", None, "纬度 度（日长、参考蒸散）", required=True, minimum=-90, maximum=90),
+        "longitude": Param("number", 0.0, "经度 度（只作记录）", minimum=-180, maximum=180),
+        "elevation": Param("number", 50.0, "海拔 m（参考蒸散）", minimum=-300, maximum=6000),
+        "crop": Param("string", "wheat", "作物（已标定，也认中文名）：wheat 冬小麦（华北）、wheat-spring 春小麦（西北）、maize 夏玉米（华北）、"
+                                         "maize-spring 春玉米（东北）、rice 单季稻（长江中下游）、rice-japonica 粳稻（东北）、rice-early / rice-late 双季早 / 晚稻、"
+                                         "soybean 春大豆（东北）、soybean-summer 夏大豆（黄淮海）、cotton 棉花（新疆膜下滴灌）；generic-c3 / generic-c4 "
+                                         "或其他名称用通用参数并标注（高粱、谷子、甘蔗按 C4）"),
+        "startDate": Param("string", None, "播种日期 YYYY-MM-DD（水稻为移栽日）", required=True),
+        "startType": Param("string", None, "startDate 是播种（sowing）还是出苗 / 移栽（emergence）；缺省按作物（水稻为 emergence）",
+                           choices=("sowing", "emergence")),
+        "harvestDate": Param("string", None, "收获日期 YYYY-MM-DD；缺省为成熟后 harvestDelayDays 天"),
+        "harvestDelayDays": Param("integer", 3, "没有给收获日期时，成熟到收获的天数", minimum=0, maximum=60),
+        "maxDurationDays": Param("integer", 330, "出苗后最长天数（超过即收获）", minimum=30, maximum=400),
+        "waterRegime": Param("string", None, "水分管理：rainfed 雨养、irrigated 自动灌溉、paddy 水田、potential 无水分限制；缺省按作物（水稻 paddy，其余 rainfed）",
+                             choices=("rainfed", "irrigated", "paddy", "potential")),
+        "irrigationEvents": Param("string-list", None, "定时灌溉 [\"YYYY-MM-DD:毫米\", ...]（rainfed / irrigated 时有效）"),
+        "autoIrrigationThreshold": Param("number", 0.65, "自动灌溉：根区可用水比例低于它时灌到田间持水量", minimum=0.05, maximum=0.95),
+        "soilTexture": Param("string", "medium", "土壤质地（决定凋萎点、田间持水量、饱和含水量）",
+                             choices=("medium", "coarse", "medium-fine", "fine", "very-fine", "peat")),
+        "wiltingPoint": Param("number", None, "凋萎点体积含水量（覆盖质地缺省值）", minimum=0.01, maximum=0.6),
+        "fieldCapacity": Param("number", None, "田间持水量体积含水量", minimum=0.05, maximum=0.7),
+        "saturation": Param("number", None, "饱和体积含水量", minimum=0.1, maximum=0.9),
+        "rootingDepthCm": Param("number", 120.0, "土壤可扎根深度 cm", minimum=10, maximum=300),
+        "initialWaterFraction": Param("number", 0.8, "初始根区可用水占田间可用水的比例", minimum=0, maximum=1),
+        "rueScale": Param("number", 1.0, "管理 / 肥力系数（乘在光能利用率上）", minimum=0, maximum=3),
+        "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+        "tsum1": Param("number", None, "覆盖出苗-开花积温 TSUM1 °C·d（按当地物候标定用）", minimum=50, maximum=4000),
+        "tsum2": Param("number", None, "覆盖开花-成熟积温 TSUM2 °C·d", minimum=50, maximum=4000),
+        "maxCanopyHeightM": Param("number", None, "覆盖最大株高 HMAX m", minimum=0.05, maximum=6),
+        "cropParameterOverrides": Param("path", None, "覆盖作物参数的 JSON 文件 {\"参数名\": 值}（参数名见 streamgrowth/data/crop_parameters.json）"),
+        "cropLibrary": Param("path", None, "新增作物的参数文件 {\"crops\": {键: {...}}}（格式同 crop_parameters.json）"),
+        "outputDates": Param("string-list", None, "栅格模式的输出日期 [\"YYYY-MM-DD\", ...]；缺省按 outputIntervalDays 间隔"),
+        "outputIntervalDays": Param("integer", 10, "栅格模式缺省输出间隔 天", minimum=1, maximum=60),
+    },
+    notes="点模式与栅格模式共用同一个逐像元向量化的模型；同一景共用一个站点的气象。株高、茎 / 穗面积、Cab、Vcmax25、Cw、PROSPECT N 是按发育期的经验关系。"
+          "物候实现与 PCSE WOFOST 7.2 对照：同一套物候参数下出苗、开花、成熟日期差 1–3 天（PCSE 把状态记在次日）。",
+)
+ORCHARD_GROWTH = TaskSpec(
+    name="growth.orchard", title="果园生长（STREAM 植被生长模块）",
+    description="STREAM 植被生长模块的果园分支（自有实现）：多年生果树，木质结构（树高、冠幅、覆盖度、枝干面积）按经营水平给定，冠层与果实逐年循环。"
+                "积温物候（萌芽、盛花、果实成熟，限定采收窗口），落叶果树按积温展叶、按日长 / 霜冻落叶，常绿果树春梢更替老叶；"
+                "光能利用率（成行树冠的聚集截获）驱动生产，盛花后按发育期分给果实；与作物分支共用根区水桶（雨养、自动 / 定时灌溉）。"
+                "已标定苹果（黄土高原）、柑橘（赣南脐橙）；其他果树按落叶 / 常绿通用参数并标注。可连续跑多年。"
+                "点模式输出 orchard_daily.csv、orchard_seasons.csv、stream_states.json；给了栅格输入时逐像元计算并写 GeoTIFF。",
+    entry="streamcore.tasks.growth_tasks:orchard", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    inputs={
+        "cover": Input(_raster_doc("树冠投影覆盖度 0–1")),
+        "treeHeight": Input(_raster_doc("树高 m")),
+        "crownDiameter": Input(_raster_doc("冠幅 m")),
+        "wiltingPoint": Input(_raster_doc("凋萎点体积含水量")),
+        "fieldCapacity": Input(_raster_doc("田间持水量体积含水量")),
+        "saturation": Input(_raster_doc("饱和体积含水量")),
+        "rootingDepthCm": Input(_raster_doc("可扎根深度 cm")),
+        "initialWaterFraction": Input(_raster_doc("初始根区可用水比例 0–1")),
+        "rueScale": Input(_raster_doc("管理 / 肥力系数（乘在光能利用率上）")),
+        "mask": Input(_raster_doc("掩膜，非 0 为不计算")),
+    },
+    parameters={
+        "weather": Param("path", None, _WEATHER_DOC + "；最好从 1 月 1 日开始、覆盖整年", required=True),
+        "latitude": Param("number", None, "纬度 度", required=True, minimum=-90, maximum=90),
+        "elevation": Param("number", 50.0, "海拔 m（参考蒸散）", minimum=-300, maximum=6000),
+        "orchard": Param("string", "apple", "果树：apple（苹果，黄土高原）、citrus（柑橘，赣南脐橙）已标定；generic-deciduous / generic-evergreen "
+                                            "或其他名称用通用参数并标注（荔枝、龙眼、芒果、柚、枇杷按常绿）"),
+        "cover": Param("number", None, "树冠投影覆盖度（缺省按果树参数 COVER）", minimum=0.05, maximum=1),
+        "treeHeightM": Param("number", None, "树高 m（缺省按果树参数）", minimum=0.5, maximum=15),
+        "crownDiameterM": Param("number", None, "冠幅 m（缺省按果树参数）", minimum=0.3, maximum=15),
+        "laiMax": Param("number", None, "覆盖参考覆盖度下的地面尺度最大 LAI", minimum=0.3, maximum=10),
+        "harvestDate": Param("string", None, "每年固定采收日 MM-DD；缺省为成熟即采收（限定在采收窗口内）"),
+        "waterRegime": Param("string", None, "rainfed 雨养、irrigated 自动灌溉、potential 无水分限制；缺省按果树（rainfed）",
+                             choices=("rainfed", "irrigated", "potential")),
+        "irrigationEvents": Param("string-list", None, "定时灌溉 [\"YYYY-MM-DD:毫米\", ...]"),
+        "autoIrrigationThreshold": Param("number", 0.6, "自动灌溉：根区可用水比例低于它时灌到田间持水量", minimum=0.05, maximum=0.95),
+        "soilTexture": Param("string", "medium", "土壤质地", choices=("medium", "coarse", "medium-fine", "fine", "very-fine", "peat")),
+        "wiltingPoint": Param("number", None, "凋萎点体积含水量", minimum=0.01, maximum=0.6),
+        "fieldCapacity": Param("number", None, "田间持水量体积含水量", minimum=0.05, maximum=0.7),
+        "saturation": Param("number", None, "饱和体积含水量", minimum=0.1, maximum=0.9),
+        "rootingDepthCm": Param("number", 200.0, "可扎根深度 cm（果树取作物参数 RDMCR 与它的小者）", minimum=20, maximum=400),
+        "initialWaterFraction": Param("number", 0.8, "初始根区可用水比例", minimum=0, maximum=1),
+        "rueScale": Param("number", 1.0, "管理 / 肥力系数", minimum=0, maximum=3),
+        "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+        "orchardParameterOverrides": Param("path", None, "覆盖果树参数的 JSON 文件 {\"参数名\": 值}（参数名见 streamgrowth/data/orchard_parameters.json）"),
+        "orchardLibrary": Param("path", None, "新增果树的参数文件 {\"orchards\": {键: {...}}}"),
+        "outputDates": Param("string-list", None, "栅格模式的输出日期；缺省按 outputIntervalDays 间隔覆盖整个气象时段"),
+        "outputIntervalDays": Param("integer", 10, "栅格模式缺省输出间隔 天", minimum=1, maximum=60),
+    },
+    notes="木质结构年内不变；参数按典型物候与单产量级标定，未与果园实测对比。同一景共用一个站点的气象。",
+)
+
+FOREST_GROWTH = TaskSpec(
+    name="growth.forest", title="森林生长（STREAM 植被生长模块 · 3-PG）",
+    description="STREAM 植被生长模块的森林分支（3-PG：3-PGpjs 的光能利用、冠层蒸腾、土壤水与生理修正，3-PGmix 的树高 / 冠幅 / 冠长异速关系），"
+                "逐月给出株数、胸径、树高、冠幅、冠长、LAI、各器官生物量、GPP/NPP、蒸散、土壤可用水，以及按功能型的叶片参数。"
+                "国内树种杉木、马尾松、桉树（尾巨桉）、杨树（欧美杨）、栎类（蒙古栎）按典型生长量级标定；另有蓝桉、欧洲赤松、欧洲山毛榉（与 r3PG 对照用）。"
+                "其他树种按功能型取通用参数（常绿针叶 → 杉木、落叶阔叶 → 栎类、常绿阔叶 → 桉树）并标注，或用 speciesParameters 给参数文件。"
+                "与 r3PG 对照逐月一致（生物量、结构、通量相对差 ≤ 1e-8）。输出 forest_monthly.csv 与给引擎用的 stream_states.json。",
+    entry="streamcore.tasks.growth_tasks:forest", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    inputs={},
+    parameters={
+        "weather": Param("path", None, "气象 CSV：逐日（同 growth.crop）或逐月（year、month、tmin、tmax、rain mm/月、srad MJ/m²/d、"
+                                        "frost_days 可缺、tmean 可缺、co2 可缺）", required=True),
+        "latitude": Param("number", None, "纬度 度（昼长）", required=True, minimum=-90, maximum=90),
+        "species": Param("string", None, "树种：cunninghamia-lanceolata（杉木）、pinus-massoniana（马尾松）、eucalyptus-urophylla-grandis（桉树）、"
+                                         "populus-euramericana（杨树）、quercus-mongolica（栎类），也认中文名；另有 eucalyptus-globulus、pinus-sylvestris、"
+                                         "fagus-sylvatica，或 speciesParameters 里的键；缺省或没有参数时按 functionalType"),
+        "functionalType": Param("string", "evergreen-needleleaf", "功能型（树种没有参数时用）",
+                                choices=("evergreen-needleleaf", "deciduous-broadleaf", "evergreen-broadleaf")),
+        "speciesParameters": Param("path", None, "树种参数 JSON：{species: {键: {title, parameters}}} 新增树种，或 {parameters: {...}} 覆盖所选树种的部分参数"),
+        "standAge": Param("number", 10.0, "起始林龄 年", minimum=0.1, maximum=500),
+        "stemsPerHa": Param("number", 1500.0, "起始株数 株/ha", minimum=1, maximum=100000),
+        "stemBiomass": Param("number", None, "起始干生物量（含枝、皮）t DM/ha；与 dbhCm 二选一", minimum=0.001),
+        "dbhCm": Param("number", None, "起始平均胸径 cm（由干重异速关系换成干生物量）", minimum=0.1, maximum=300),
+        "foliageBiomass": Param("number", None, "起始叶生物量 t DM/ha；与 lai 二选一", minimum=0),
+        "lai": Param("number", None, "起始 LAI（由比叶面积换成叶生物量）", minimum=0, maximum=15),
+        "rootBiomass": Param("number", None, "起始根生物量 t DM/ha；缺省为干生物量的 25%", minimum=0),
+        "fertility": Param("number", 0.6, "立地肥力等级 FR（0–1）；国内树种按 0.5–0.7 标定", minimum=0, maximum=1),
+        "soilClass": Param("string", "clay-loam", "土壤类别（决定土壤水分修正的形状）；species 表示用树种参数",
+                           choices=("clay-loam", "sand", "sandy-loam", "clay", "species")),
+        "aswMaxMm": Param("number", 150.0, "最大土壤可用水 mm", minimum=1, maximum=2000),
+        "aswMinMm": Param("number", 0.0, "最小土壤可用水 mm", minimum=0, maximum=2000),
+        "aswInitialMm": Param("number", None, "初始土壤可用水 mm；缺省为最大值", minimum=0, maximum=2000),
+        "co2": Param("number", 400.0, "大气 CO2 ppm（逐月气象里有 co2 列时用该列）", minimum=150, maximum=2000),
+        "waterLimited": Param("boolean", True, "考虑土壤水分限制（false 时 fSW = 1）"),
+        "startYear": Param("integer", None, "只用这一年起的气象（起始林分对应该年 1 月）", minimum=1800, maximum=2300),
+        "endYear": Param("integer", None, "只用到这一年的气象（如一个轮伐期结束）", minimum=1800, maximum=2300),
+    },
+    notes="林分尺度（单树种、同龄林）。第一个月输出初始状态。缺树高 / 冠幅 / 冠长异速参数时用经验关系（冠幅由林内树冠覆盖度 0.75 反推）并标注。",
+)
+
 TASKS: dict[str, TaskSpec] = {spec.name: spec for spec in (SPLIT_WINDOW, LSCT2, LSCT3, ANGLE, TIME, TVDI, STREAM_PROJECT,
-                                                            DOWNSCALE, FUSION, TEMPORAL, MONTHLY, SENSOR_READ)}
+                                                            DOWNSCALE, FUSION, TEMPORAL, MONTHLY, SENSOR_READ,
+                                                            CROP_GROWTH, ORCHARD_GROWTH, FOREST_GROWTH)}
 
 
 def register(spec: TaskSpec) -> None:
@@ -442,9 +605,15 @@ def module_states() -> dict:
     """注册表里出现的全部第三方库（必需的 modules 与加速用的 accelerators）是否可用及版本。会真的导入各库。
     package 是安装用的包名（导入名 osgeo 对应 gdal、sklearn 对应 scikit-learn）。"""
     from .. import optional
-    names = sorted({name for spec in TASKS.values() for name in (*spec.modules, *spec.accelerators)})
-    roles = {name: ("required" if any(name in spec.modules for spec in TASKS.values()) else "accelerator") for name in names}
-    return {name: {**optional.module_state(name), "role": roles[name], "package": MODULE_PACKAGES.get(name, name)} for name in names}
+    names = sorted({name for spec in TASKS.values() for name in (*spec.modules, *spec.accelerators, *spec.optional_modules)})
+
+    def role(name):
+        if any(name in spec.modules for spec in TASKS.values()):
+            return "required"
+        if any(name in spec.optional_modules for spec in TASKS.values()):
+            return "optional"
+        return "accelerator"
+    return {name: {**optional.module_state(name), "role": role(name), "package": MODULE_PACKAGES.get(name, name)} for name in names}
 
 
 def missing_modules(spec: TaskSpec, states: dict) -> tuple[list, list]:
@@ -453,13 +622,20 @@ def missing_modules(spec: TaskSpec, states: dict) -> tuple[list, list]:
             [name for name in spec.accelerators if not states[name]["available"]])
 
 
+def missing_optional(spec: TaskSpec, states: dict) -> list:
+    """缺失的可选库（推荐算法用；缺了任务照常运行、降级为备选算法）。"""
+    return [name for name in spec.optional_modules if not states[name]["available"]]
+
+
 def describe_all() -> dict:
-    """任务表。modules：各库是否可用及版本（role = required 表示至少有一个任务必须用它，accelerator 表示只用于加速）；
-    每个任务的 missingModules（缺了不能运行）与 missingAccelerators（缺了照常运行但较慢）供界面提示用户安装。"""
+    """任务表。modules：各库是否可用及版本（role = required 表示至少有一个任务必须用它，accelerator 表示只用于加速，
+    optional 表示推荐算法用、缺了降级）；每个任务的 missingModules（缺了不能运行）、missingAccelerators（缺了照常运行但较慢）、
+    missingOptional（缺了照常运行、改用备选算法）供界面提示用户安装。"""
     states = module_states()
     tasks = []
     for name in sorted(TASKS):
         entry = TASKS[name].describe()
         entry["missingModules"], entry["missingAccelerators"] = missing_modules(TASKS[name], states)
+        entry["missingOptional"] = missing_optional(TASKS[name], states)
         tasks.append(entry)
     return {"kind": "stream-python-tasks", "schemaVersion": 1, "modules": states, "tasks": tasks}

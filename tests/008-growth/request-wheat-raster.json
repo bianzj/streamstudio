@@ -1,0 +1,36 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.crop",
+    "outputDir":  "output/wheat-raster",
+    "inputs":  {
+                   "sowingOffsetDays":  {
+                                            "file":  "inputs/raster/sowing_offset_days.tif"
+                                        },
+                   "fieldCapacity":  {
+                                         "file":  "inputs/raster/field_capacity.tif"
+                                     },
+                   "rueScale":  {
+                                    "file":  "inputs/raster/rue_scale.tif"
+                                },
+                   "mask":  {
+                                "file":  "inputs/raster/mask.tif"
+                            }
+               },
+    "parameters":  {
+                       "weather":  "inputs/weather_luancheng_2021-2023_nasa-power.csv",
+                       "latitude":  37.89,
+                       "longitude":  114.69,
+                       "elevation":  47,
+                       "crop":  "wheat",
+                       "startDate":  "2021-10-05",
+                       "waterRegime":  "rainfed",
+                       "outputDates":  [
+                                           "2022-03-15",
+                                           "2022-04-15",
+                                           "2022-05-05",
+                                           "2022-05-25",
+                                           "2022-06-10"
+                                       ]
+                   }
+}

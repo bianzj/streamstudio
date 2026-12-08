@@ -1,0 +1,18 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.forest",
+    "outputDir":  "output/forest-3pg",
+    "parameters":  {
+                       "weather":  "inputs/weather_saihanba_2014-2023_nasa-power.csv",
+                       "latitude":  42.4,
+                       "species":  "pinus-sylvestris",
+                       "standAge":  20,
+                       "stemsPerHa":  1200,
+                       "dbhCm":  14,
+                       "lai":  2.5,
+                       "fertility":  0.5,
+                       "soilClass":  "sandy-loam",
+                       "aswMaxMm":  120
+                   }
+}

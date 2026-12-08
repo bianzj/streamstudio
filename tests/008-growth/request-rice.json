@@ -1,0 +1,14 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.crop",
+    "outputDir":  "output/rice",
+    "parameters":  {
+                       "weather":  "inputs/weather_nanjing_2021-2023_nasa-power.csv",
+                       "latitude":  32.05,
+                       "longitude":  118.8,
+                       "elevation":  10,
+                       "crop":  "rice",
+                       "startDate":  "2022-06-15"
+                   }
+}

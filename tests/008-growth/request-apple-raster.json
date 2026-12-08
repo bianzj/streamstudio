@@ -1,0 +1,30 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.orchard",
+    "outputDir":  "output/apple-raster",
+    "inputs":  {
+                   "fieldCapacity":  {
+                                         "file":  "inputs/raster/field_capacity.tif"
+                                     },
+                   "rueScale":  {
+                                    "file":  "inputs/raster/rue_scale.tif"
+                                },
+                   "mask":  {
+                                "file":  "inputs/raster/mask.tif"
+                            }
+               },
+    "parameters":  {
+                       "weather":  "inputs/weather_luochuan_2021-2023_nasa-power.csv",
+                       "latitude":  35.76,
+                       "elevation":  1100,
+                       "orchard":  "apple",
+                       "outputDates":  [
+                                           "2022-04-15",
+                                           "2022-06-01",
+                                           "2022-08-01",
+                                           "2022-10-01",
+                                           "2022-11-01"
+                                       ]
+                   }
+}

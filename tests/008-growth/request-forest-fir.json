@@ -1,0 +1,19 @@
+{
+    "kind": "stream-python-request",
+    "schemaVersion": 1,
+    "task": "growth.forest",
+    "outputDir": "output/forest-fir",
+    "parameters": {
+        "weather": "inputs/weather_huitong_2001-2023_nasa-power.csv",
+        "latitude": 26.85,
+        "species": "杉木",
+        "standAge": 1,
+        "stemsPerHa": 2500,
+        "stemBiomass": 0.6,
+        "foliageBiomass": 0.6,
+        "rootBiomass": 0.3,
+        "fertility": 0.6,
+        "soilClass": "clay-loam",
+        "aswMaxMm": 150
+    }
+}

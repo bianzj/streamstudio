@@ -1,0 +1,13 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.crop",
+    "outputDir":  "output/maize-spring",
+    "parameters":  {
+                       "weather":  "inputs/weather_harbin_2021-2023_nasa-power.csv",
+                       "latitude":  45.75,
+                       "elevation":  150,
+                       "crop":  "maize-spring",
+                       "startDate":  "2022-05-01"
+                   }
+}

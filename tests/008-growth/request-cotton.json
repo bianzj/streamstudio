@@ -1,0 +1,14 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.crop",
+    "outputDir":  "output/cotton",
+    "parameters":  {
+                       "weather":  "inputs/weather_shihezi_2021-2023_nasa-power.csv",
+                       "latitude":  44.31,
+                       "elevation":  450,
+                       "crop":  "cotton",
+                       "startDate":  "2022-04-20",
+                       "harvestDelayDays":  15
+                   }
+}

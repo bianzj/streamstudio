@@ -1,0 +1,13 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.crop",
+    "outputDir":  "output/soybean-summer",
+    "parameters":  {
+                       "weather":  "inputs/weather_luancheng_2021-2023_nasa-power.csv",
+                       "latitude":  37.89,
+                       "elevation":  47,
+                       "crop":  "soybean-summer",
+                       "startDate":  "2022-06-15"
+                   }
+}

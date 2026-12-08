@@ -43,6 +43,8 @@ def _json_safe(value):
         return _json_safe(value.tolist())
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, (_dt.date, _dt.datetime)):
+        return value.isoformat()
     return value
 
 

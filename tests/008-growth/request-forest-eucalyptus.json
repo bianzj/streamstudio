@@ -1,0 +1,19 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.forest",
+    "outputDir":  "output/forest-eucalyptus",
+    "parameters":  {
+                       "weather":  "inputs/weather_nanning_2001-2023_nasa-power.csv",
+                       "latitude":  22.82,
+                       "species":  "eucalyptus-urophylla-grandis",
+                       "standAge":  0.5,
+                       "stemsPerHa":  1600,
+                       "stemBiomass":  0.3,
+                       "foliageBiomass":  0.3,
+                       "rootBiomass":  0.15,
+                       "fertility":  0.7,
+                       "aswMaxMm":  160,
+                       "endYear":  2007
+                   }
+}

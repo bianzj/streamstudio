@@ -17,5 +17,5 @@
     "patterns": ["openblas.dll", "libopenblas*.dll", "libblas.dll", "libcblas.dll", "liblapack.dll", "liblapacke.dll", "vcomp140.dll", "libiomp5md.dll", "mkl_*.dll", "tbb*.dll"]
   },
   "smokeImports": ["numpy", "scipy.optimize", "scipy.linalg", "sklearn.linear_model", "osgeo.gdal", "osgeo.osr", "h5py", "netCDF4"],
-  "streamPackages": ["stream-core/streamcore", "stream-inv/streaminv", "stream-normal/streamnormal", "stream-fusion/streamfusion", "stream-apps/streamapps", "stream-sensors/streamsensors"]
+  "streamPackages": ["stream-core/streamcore", "stream-inv/streaminv", "stream-normal/streamnormal", "stream-fusion/streamfusion", "stream-apps/streamapps", "stream-sensors/streamsensors", "stream-growth/streamgrowth"]
 }

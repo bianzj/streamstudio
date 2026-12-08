@@ -15,8 +15,9 @@
 | `python/stream-apps/streamapps` | TVDI | LS4T 2 个文件 |
 | `python/stream-sensors/streamsensors` | AATSR、AHI、ASTER、MODIS、MSG、SLSTR、VIIRS 读取与逐景处理，`dual_thermal`、`spatial`；两组分温度参考 `slstr/slstr_lsct2_v2_2`（SLSTR2.2，连同它复用的 `slstr_lsct2_v2_1`、`slstr_lsct2_v2_0` 与逐景/批处理模块） | LS4T 57 个文件 |
 | `python/stream-jax`、`python/stream-sim` | 已有，不动 | — |
+| `python/stream-growth/streamgrowth` | STREAM 植被生长模块（2026-12-08）：作物分支 `cropgrow`（模型）与 `crop`（点 / 栅格入口）、果园分支 `orchard`、森林分支 `threepg`（3-PG）、气象 `weather`、日长与参考蒸散 `atmosphere`、根区水桶 `soilwater`、土壤质地 `soils`、参数 `data/crop_parameters.json`、`data/orchard_parameters.json`、`data/threepg_species.json`；`wofost` 只作物候对照（PCSE），见 3.6 | 自有 |
 
-依赖方向：`streamcore` 最底层；`streaminv`、`streamnormal`、`streamapps` 只依赖它；`streamfusion` 依赖 `streamnormal`；`streamsensors` 在最上层。原 `stream-inv` 目录里的 autograd 单像元演示保留在 `python/stream-inv/examples/autograd-demo`。
+依赖方向：`streamcore` 最底层；`streaminv`、`streamnormal`、`streamapps` 只依赖它；`streamfusion` 依赖 `streamnormal`；`streamsensors` 在最上层。`streamgrowth` 只依赖 numpy（物候对照用的 `streamgrowth.wofost` 另需 pcse，任务不用），任务适配层在 `streamcore/tasks/growth_tasks.py`。原 `stream-inv` 目录里的 autograd 单像元演示保留在 `python/stream-inv/examples/autograd-demo`。
 
 开发机上把各包目录加进 `PYTHONPATH` 即可导入（服务端桥接层自动设置）；每个包也有 `pyproject.toml`，可 `pip install -e`。
 
@@ -120,10 +121,10 @@ C:\work\miniconda\python.exe -X utf8 -B tools\sync-ls4t.py --check    :: 只比�
 
 | 位置 | 字段 | 含义 |
 |---|---|---|
-| 两者的顶层 | `modules` | 任务表里出现的全部第三方库（按导入名）：`{available, version, role, package, error}`。`role = required` 表示至少有一个任务必须用它，`accelerator` 表示只用于加速（目前只有 numba）；`package` 是安装用的包名（`osgeo` → `gdal`、`sklearn` → `scikit-learn`） |
-| `--list-tasks` 的每个任务 | `modules`、`accelerators` | 必需库与加速库的声明（注册表 `TaskSpec.modules` / `TaskSpec.accelerators`），见下表 |
-| `--list-tasks` 的每个任务 | `missingModules`、`missingAccelerators` | 当前解释器里缺的必需库、缺的加速库 |
-| `--status` 的 `tasks.<任务>` | `ready`、`missing`、`missingAccelerators` | `ready` 只看必需库与包；加速库缺失时任务仍就绪，照常运行但较慢（见 3.5.1）。服务端对未就绪的任务不交给 Python：有引擎实现的改由引擎执行，没有的报出缺什么 |
+| 两者的顶层 | `modules` | 任务表里出现的全部第三方库（按导入名）：`{available, version, role, package, error}`。`role = required` 表示至少有一个任务必须用它，`accelerator` 表示只用于加速（目前只有 numba），`optional` 表示推荐算法要用、缺了降级为备选算法（注册表支持，2026-12-08 起没有任务使用）；`package` 是安装用的包名（`osgeo` → `gdal`、`sklearn` → `scikit-learn`） |
+| `--list-tasks` 的每个任务 | `modules`、`accelerators`、`optionalModules` | 必需库、加速库与可选库的声明（注册表 `TaskSpec.modules` / `accelerators` / `optional_modules`），见下表 |
+| `--list-tasks` 的每个任务 | `missingModules`、`missingAccelerators`、`missingOptional` | 当前解释器里缺的必需库、加速库、可选库 |
+| `--status` 的 `tasks.<任务>` | `ready`、`missing`、`missingAccelerators`、`missingOptional` | `ready` 只看必需库与包；加速库缺失时任务仍就绪，照常运行但较慢（见 3.5.1）；可选库缺失时任务仍就绪，改用备选算法（见 3.6）。服务端对未就绪的任务不交给 Python：有引擎实现的改由引擎执行，没有的报出缺什么 |
 | `--status` | `versions.numba`、`environment.NUMBA_CACHE_DIR` | numba 版本（没有时为 null）、numba 磁盘缓存目录 |
 
 各任务的必需库（2026-12-06 逐个任务动态核对：用合成算例真正运行任务，逐个拦截第三方库，缺了就运行失败的才算必需；当时用 `python/stream-core/tests/test_task_dependencies.py` 核对“屏蔽全部未声明的库仍能完成”与“屏蔽任一声明的库就失败、且 `missingModules` 报出它”，该测试已于 2026-12-06 删除，改动任务依赖时须重新动态核对）：
@@ -137,6 +138,9 @@ C:\work\miniconda\python.exe -X utf8 -B tools\sync-ls4t.py --check    :: 只比�
 | `fusion.monthly` | numpy、h5py、osgeo | — | 直接用 GDAL 读写日文件，没有 `.npy` 退路 |
 | `sensors.read` | numpy、h5py | — | MODIS、VIIRS、AHI、ASTER 的读取模块在导入时就要 h5py；SLSTR 原始产品要 netCDF4、AATSR 要 pyepr、MSG 要 satpy，只在读到该格式时导入，缺了在读取失败的原因里写明，不列入必需库。没有 GDAL 时输出写成 `.npy` 并标注 `no-gdal-output` |
 | `jax.stream_project` | numpy、jax | — | 未做动态核对（需要单独的 JAX 环境） |
+| `growth.crop` | numpy | — | 点模式只用 numpy；栅格模式读写 GeoTIFF 要 GDAL（没有时 `streamcore.geotiff` 退回 .npy）。未做逐库拦截的动态核对 |
+| `growth.orchard` | numpy | — | 同 `growth.crop` |
+| `growth.forest` | numpy | — | 3-PG 是自有实现 |
 
 GDAL 的处理：栅格任务的常规输入是 GeoTIFF，读入要 GDAL，所以都声明 `osgeo`。`streamcore.geotiff` 在没有 GDAL 时只能读写 `.npy`——命令行直接运行（不检查就绪）时这条路还能用，服务端则按“缺 osgeo”处理。
 
@@ -184,6 +188,9 @@ GDAL 的处理：栅格任务的常规输入是 GeoTIFF，读入要 GDAL，所�
 | `fusion.temporal` | 时间合成 | `streamfusion.composite.temporal.temporal_composite` | 无 |
 | `fusion.monthly` | LST / 组分温度配对月合成 | `streamfusion.composite.monthly_paired` 的同一算术（GDAL 读写，不需要 rasterio；配对用 LS4T `collect_month`） | 无 |
 | `sensors.read` | 传感器数据读取 | `streamsensors.<传感器>` 的 `read_data_product` / `read_native_product`、`add_lst_auxiliary`；双通道传感器可顺带分裂窗 LST | 无 |
+| `growth.crop` | 作物生长（STREAM 植被生长模块） | `streamgrowth.cropgrow`（作物分支，自有）；点模式或栅格（逐像元）模式；见 3.6 | 无 |
+| `growth.orchard` | 果园生长（STREAM 植被生长模块） | `streamgrowth.orchard`（果园分支，自有）；点模式或栅格模式；见 3.6.2 | 无 |
+| `growth.forest` | 森林生长（STREAM 植被生长模块 · 3-PG） | `streamgrowth.threepg`（森林分支，自有实现，与 r3PG 对照一致）；见 3.6.3 | 无 |
 
 组分温度任务没有版本或方法参数，也不接受外部给定的权重矩阵：权重由 LAI、组分发射率与各视角几何按参考算法自己的辐射模型计算（3.5 节）。
 
@@ -329,6 +336,149 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 | `inv.lsct3`，大面积越界（81% 的窗口重求） | 45.3 / 41.6 分钟（2.5–2.7 ms/窗口） | — | 6.9 s（核 2.8 s） |
 
 命中缓存后的几秒钟主要是读写栅格和算权重。`inv.lsct3` 的核用了全部 128 个逻辑核；`inv.lsct2` 的 LS4T 批处理核单线程，约 0.6–1.4 μs/像元。`.packaging/python` 里没有 numba（不随包带），那里走的是回退路径：120×90 的四个合成景耗时 5–22 s（与上表的每像元时间一致），`degraded` 里有 `scene-kernel-unavailable`，产品与开发机整景核的结果相比状态相同、温度最多差 float32 的一个末位（大面积越界的 `inv.lsct3` 有 9 / 9454 个窗口是上面说的 SLSQP 不收敛）。没有用真实 SLSTR 景测过。
+
+### 3.6 STREAM 植被生长模块：作物、果园、森林（2026-12-08）
+
+经过：2026-12-08 先接了 WOFOST（经 PCSE）+ SAFY 降级 + 3-PG；同日用户定改为**自己的植被生长模块**——WOFOST、LINTUL / SAFY、3-PG 各取所长，补上引擎需要而它们都不给的量（株高、茎 / 穗面积、枯叶面积、Cab、Vcmax25、Cw、Cdm），不依赖 PCSE（EUPL）和来源不明的参数文件，安装包里能跑。随后用户定了**至少要有**的种类：作物 玉米、水稻、小麦、大豆；植被 棉花、果园；林地 栎类、杉木、杨树、马尾松、桉树。三个分支、三个任务：
+
+| 分支 | 任务 | ①推荐（默认） | 已标定 | ③只在代码里 / 不做 |
+|---|---|---|---|---|
+| 作物（一年生） | `growth.crop` | 作物分支 `streamgrowth.cropgrow` | 小麦（冬、春）、玉米（夏、春）、水稻（单季、东北粳稻、双季早 / 晚）、大豆（春、夏）、棉花 | `streamgrowth.wofost`：经 PCSE 调用 WOFOST 7.2，只用来核对物候实现；SAFY 已并入（同一种光能利用率碳来源），模块删除。AquaCrop、DSSAT、APSIM 不接 |
+| 果园（多年生果树） | `growth.orchard` | 果园分支 `streamgrowth.orchard` | 苹果（黄土高原）、柑橘（赣南脐橙） | — |
+| 森林 | `growth.forest` | 森林分支 3-PG `streamgrowth.threepg` | 杉木、马尾松、桉树（尾巨桉）、杨树（欧美杨）、栎类（蒙古栎）；另有蓝桉、欧洲赤松、欧洲山毛榉（与 r3PG 对照用） | r3PG（GPL）只作对照；个体树模型、LPJ-GUESS / Biome-BGC 不接 |
+
+②备选（计划）：作物与果园的碳来源改用引擎逐日 GPP 的“耦合模式”。
+
+三个分支共用：`weather`（气象读取）、`atmosphere`（日长、FAO-56 参考蒸散）、`soilwater`（根区水桶，作物、果园共用）、`soils`（土壤质地分级）。
+
+#### 3.6.1 作物分支
+
+**组成**（`cropgrow.py` 文件头有逐项来源）：
+
+| 部分 | 做法 |
+|---|---|
+| 物候 | WOFOST 7.2 的写法：播种-出苗积温（`TBASEM`、`TEFFMX`、`TSUMEM`）；出苗后 DVS（0 出苗、1 开花、2 成熟），开花前 `TSUM1`、开花后 `TSUM2`，有效温度表 `DTSMTB`；`IDSL` ≥ 1 加日长修正（`DLO`、`DLC`，−4° 光周期日长），≥ 2 再加春化（`VERNSAT`、`VERNBASE`、`VERNDVS`、`VERNRTB`）；开花当天 DVS 取 1 |
+| 碳来源 | 截获 PAR（0.5 × 总辐射 × (1 − e^(−K·GAI))，GAI = LAI + ½(茎 + 穗面积)）× `RUE` × 白天温度修正 `RUETEMPTB` × 随 DVS 的折减 `RUEDVSTB` × CO2（1 + β·ln(CO2/360)）× 水分（实际 / 潜在蒸腾）× 管理系数 `rueScale` |
+| 分配 | 按 DVS 的 `FRTB`（根）、`FLTB` / `FSTB` / `FOTB`（地上部给叶 / 茎 / 储藏器官）；水分胁迫时根的比例按 WOFOST 加大（上限 0.6）；开花后到 `DVSTRANS` 把开花时茎重的 `FTRANSL` 按 DVS 进度转运到储藏器官；储藏器官按相对转化效率 `CVO_REL` 折算（WOFOST 的 CVO / CVL 之比：谷物 1，大豆 0.45，棉花 0.6——高蛋白、高油的籽粒合成成本高） |
+| 叶面积与衰老 | 幼苗期（DVS < 0.2 且 LAI < 0.75）积温驱动的指数扩展（`RGRLAI`、`TBASE`），受同化物限制；之后叶重 × 比叶面积 `SLATB`。叶片相对死亡率取三者最大（LINTUL3）：开花后的发育老化 `RDRTB`（`DVSSEN` 起）、遮荫（LAI 超过 `LAICR`）、水分胁迫 `RDRWS`；枯叶按 `KDET` 脱落 |
+| 土壤水（`soilwater.Bucket`） | 根区水桶 + 根下土层（可扎根深度取土壤与作物 `RDMCR` 的小者，根系 `RRI` cm/d 下扎到 `DVSROOT`，带入下层的水）；FAO-56 参考蒸散；潜在蒸腾 = ET0 × (1 − e^(−0.75·KDIF·GAI))，实际蒸腾按 WOFOST 的临界含水量（抗旱组 `DEPNR`）减少；土壤蒸发按 WOFOST 经典水量平衡（入水 ≥ 1 cm 当天取潜在值，否则按距上次湿润天数的 √t 递减）；超过田间持水量下渗、超过饱和产流 |
+| 水分管理 | `rainfed` 雨养；`irrigated` 根区可用水比例低于 `autoIrrigationThreshold`（0.65）时灌到田间持水量；`irrigationEvents` 定时灌溉；`paddy` 水田（饱和、无水分胁迫）；`potential` 不算水 |
+| 结构与生化（经验） | 株高：`HMAX` × 潜在曲线 `HTB`(DVS) 的增量 × (0.5 + 0.5 × 水分系数)；茎面积指数 = 茎重 × `SSA`；穗（荚、铃）面积 = `EAIMAX` × `EARTB`(DVS)；Cab = `CABMAX` × `CABTB`(DVS)；Vcmax25 = `VCMAX25` × `VCMTB`(DVS)；Cdm = 1 / 比叶面积；Cw = Cdm × `CW_RATIO` × (0.75 + 0.25 × 水分系数)；PROSPECT N = 1.5 → 2.0（开花到成熟） |
+| 产品 | 产量按标准含水率报告（小麦 13%、玉米 15.5%、水稻 14%、大豆 13%、籽棉 8%）；有 `PRODUCT_FRACTION` 时另报产品（棉花：皮棉 = 籽棉 × 0.40） |
+
+参数在 `streamgrowth/data/crop_parameters.json`（含每个参数的中文说明 `parameterInfo`、中文别名 `aliases`：如“春玉米”“粳稻”“早稻”“夏大豆”“棉花”）。按公开文献（WOFOST / LINTUL 的参数化与综述）取初值，再按典型农时与产量量级标定，不来自 WOFOST_crop_parameters 文件：
+
+| 作物键 | 作物（代表站点） | 缺省 | `TSUM1` / `TSUM2` | 典型农时目标（起始 / 开花 / 成熟） | 产量目标 |
+|---|---|---|---|---|---|
+| `wheat` | 冬小麦（栾城） | 播种，雨养；`IDSL = 2` | 698 / 811 | 10-10 / 05-03 / 06-08 | 灌溉 7.5 t/ha |
+| `wheat-spring` | 春小麦（银川） | 播种，自动灌溉；`IDSL = 1` | 892 / 842 | 03-08 / 06-05 / 07-10 | 6.0 |
+| `maize` | 夏玉米（栾城），C4 | 播种，雨养 | 952 / 1103 | 06-15 / 07-30 / 09-28 | 8.5 |
+| `maize-spring` | 春玉米（哈尔滨），C4 | 播种，雨养 | 996 / 779 | 05-01 / 07-25 / 09-20 | 8.5 |
+| `rice` | 单季稻（南京） | 移栽（`startDate` 为移栽日），水田 | 1518 / 756 | 06-15 / 08-28 / 10-15 | 8.5 |
+| `rice-japonica` | 东北粳稻（哈尔滨） | 移栽，水田 | 972 / 540 | 05-20 / 08-01 / 09-20 | 7.5 |
+| `rice-early` | 双季早稻（南昌） | 移栽，水田 | 796 / 544 | 04-25 / 06-15 / 07-12 | 6.0 |
+| `rice-late` | 双季晚稻（南昌） | 移栽，水田 | 1026 / 661 | 07-25 / 09-12 / 10-25 | 6.5 |
+| `soybean` | 春大豆（哈尔滨） | 播种，雨养 | 588 / 1053 | 05-05 / 07-05 / 09-20 | 2.3 |
+| `soybean-summer` | 夏大豆（栾城） | 播种，雨养 | 703 / 1262 | 06-15 / 07-20 / 09-28 | 2.7 |
+| `cotton` | 棉花（石河子，膜下滴灌） | 播种，自动灌溉 | 759 / 1028 | 04-20 / 07-05（开花）/ 09-10（吐絮） | 籽棉 5.5（皮棉约 2.2） |
+| `generic-c3`、`generic-c4` | 通用 C3 / C4（未标定） | 其他作物名落到这里并写 `crop-generic`（高粱、谷子、甘蔗按 C4） | — | — | — |
+
+“大豆”（`soybean`）是东北春大豆的参数；黄淮海夏播请用 `soybean-summer`（用春大豆参数夏播，生育期太短、产量偏低）。用户可以用 `tsum1`、`tsum2`、`maxCanopyHeightM` 直接改物候和株高，`cropParameterOverrides` 覆盖任意参数（不认识的参数名忽略并写 `crop-override-unknown`），`cropLibrary` 新增作物。
+
+**两种运行方式**（同一个逐像元向量化的模型，同一景共用一个站点的气象）：
+
+| | 点模式（没有栅格输入） | 栅格模式（给了任一栅格输入） |
+|---|---|---|
+| 输入 | 全部是参数 | 另可给栅格：`sowingOffsetDays`（相对 `startDate` 的播种偏移天数）、`wiltingPoint`、`fieldCapacity`、`saturation`、`rootingDepthCm`、`initialWaterFraction`、`rueScale`、`mask`；第一个栅格定义网格，NaN 用参数缺省值 |
+| 产品 | `crop_daily.csv`（逐日，见 `streamgrowth.crop.STATE_COLUMNS`）；`stream_states.json`（schemaVersion 2：`lai`、`laiSenescent`、`stemAreaIndex`、`earAreaIndex`、`canopyHeightM`、`soilMoisture`、`waterStress`、`stage`、`dvs`、`cab`、`vcmax25`、`cdm`、`cw`、`prospectN`，另有 `keyDates`） | 按输出日期（`outputDates`，缺省从播种起每 `outputIntervalDays` = 10 天，去掉全部收获之后的日子）的多波段 GeoTIFF：`lai`、`lai_senescent`、`green_area_index`、`canopy_height`、`soil_moisture`、`dvs`、`cab`、`vcmax25`、`stage`；`key_dates.tif`（出苗、开花、成熟、收获距 `startDate` 的天数）、`yield.tif`（干重、标准含水率产量、地上生物量、最大 LAI；棉花另有皮棉）、`status.tif`（0 成熟、1 未成熟、2 失败、255 掩膜外）、`scene_mean.csv` |
+| `summary.json` 的 `result` | 关键日期、产量（干重与标准含水率）、产品（皮棉）、地上生物量、收获指数、最大 LAI、蒸腾 / 土壤蒸发 / 灌溉 / 降水总量、水分管理、所用参数 | 像元数、成熟 / 失败像元数、产量的均值与范围 |
+
+#### 3.6.2 果园分支
+
+多年生果树（`orchard.py` 文件头有逐项说明）：木质结构（树高、冠幅、树冠投影覆盖度、枝干面积指数）按经营水平给定、年内不变；冠层与果实逐年循环，可连续跑多年。
+
+| 部分 | 做法 |
+|---|---|
+| 物候 | 每年 1 月 1 日（南半球 7 月 1 日）起累计 > `TBASE_BUD` 的积温（有效温度上限 `TEFFMX`），到 `GDD_BUD` 萌芽；DVS 0 → 1（盛花，`TSUM1`）→ 2（果实成熟，`TSUM2`）；成熟即采收，但限定在 `HARVEST_EARLIEST`–`HARVEST_LATEST`（年内日序）之间，也可用 `harvestDate`（MM-DD）给固定采收日 |
+| 叶面积 | 落叶果树：萌芽后按积温 `GDD_LEAF` 展到 `LAIMAX`（水分胁迫累计折减）；9 月起日长短于 `DL_FALL` 或最低气温低于 `T_FROST` 时开始落叶（`RDR_FALL`），LAI < 0.05 休眠。常绿果树：平时为 `LAIMAX`，春梢新叶按 `GDD_LEAF` 展开（LAI 暂时升到 (1 + `LEAF_TURNOVER`) × `LAIMAX`），盛花后 30 天内老叶按 `LEAF_TURNOVER` 脱落。干旱都加速落叶（`RDRWS`） |
+| 碳来源 | 0.5 × 辐射 × 覆盖度 × (1 − e^(−K·LAI/覆盖度))（成行树冠的聚集截获）× `RUE` × 白天温度、CO2、水分修正 × 管理系数 |
+| 果实 | 盛花后按 `FRTB_FRUIT`(DVS) 把当天干物质分给果实（`CVO_REL` 折算）；鲜果 = 果实干重 / `FRUIT_DM` |
+| 水分 | 与作物分支同一个根区水桶（根深固定为可扎根深度，缺省 200 cm）；蒸腾随叶、枝干面积变化 |
+| 地面尺度 | LAI 与枝干面积按覆盖度相对参考覆盖度 `COVER` 等比缩放；`cover`、`treeHeightM`、`crownDiameterM`、`laiMax` 可改 |
+| 生化（经验） | Cab、Vcmax25 随新叶成熟上升、随落叶下降；Cdm = 1 / `SLA`；Cw = Cdm × `CW_RATIO` × 水分修正；PROSPECT N 固定 |
+
+参数在 `streamgrowth/data/orchard_parameters.json`：
+
+| 键 | 果树（代表站点） | 习性 | `GDD_BUD` / `TSUM1` / `TSUM2`（基温） | 典型物候目标（萌芽 / 盛花 / 成熟） | 单产目标 |
+|---|---|---|---|---|---|
+| `apple` | 苹果（洛川，富士类） | 落叶 | 106 / 105 / 2466（5 °C，上限 22 °C）；采收窗口 9-25 – 11-05 | 04-03 / 04-20 / 10-15 | 鲜果 35 t/ha |
+| `citrus` | 柑橘（赣州，脐橙） | 常绿 | 63 / 146 / 2786（12.5 °C，上限 28 °C）；采收窗口 11-10 – 12-20 | 03-05 / 04-05 / 11-20 | 鲜果 30 t/ha |
+| `generic-deciduous`、`generic-evergreen` | 通用落叶 / 常绿果树（同苹果 / 柑橘参数，未标定） | | | | |
+
+荔枝、龙眼、芒果、柚、枇杷按常绿通用参数并写 `orchard-generic`。
+
+产品：点模式 `orchard_daily.csv`（逐日物候、LAI、枯叶、枝干面积、覆盖度、树高、冠幅、根区含水量、水分胁迫、蒸腾、生产量、树上果实干重与鲜重、Cab、Vcmax25、Cdm、Cw、N）、`orchard_seasons.csv`（逐年萌芽、盛花、成熟、采收、落叶、休眠日期，鲜果产量、最大 LAI、生产量、蒸腾、灌溉、降水）、`stream_states.json`。栅格模式（给了 `cover`、`treeHeight`、`crownDiameter`、土壤、`rootingDepthCm`、`initialWaterFraction`、`rueScale`、`mask` 任一栅格）：按输出日期的 `lai`、`lai_senescent`、`soil_moisture`、`fruit_fresh`、`cab`、`vcmax25`、`stage`，逐年的 `fruit_yield.tif`、`bloom_doy.tif`、`harvest_doy.tif`，以及 `status.tif`。
+
+#### 3.6.3 森林分支 3-PG
+
+`streamgrowth/threepg.py`，按 Landsberg & Waring 1997、Sands & Landsberg 2002、Forrester & Tang 2016 的方程编写。
+
+- 产品：`forest_monthly.csv`（逐月林龄、株数、胸径、树高、冠幅、冠长、枝下高、树冠覆盖度、LAI、断面积、材积、叶 / 干 / 根生物量、GPP / NPP、蒸散与蒸腾、土壤可用水、修正因子、自疏与死亡株数）；`stream_states.json`（schemaVersion 2：结构量，加上按功能型的 Cab、Vcmax25、Cw、PROSPECT N 与由 3-PG 比叶面积换算的 Cdm；落叶树无叶期为 null）。`startYear` / `endYear` 只用一段气象（如一个轮伐期）。
+- 国内树种（`data/threepg_species.json`，树种名也认中文“杉木”“马尾松”“桉树”“杨树”“栎类”等）：初值取 3-PG 缺省值 + 树种特性（木材密度、比叶面积、物候、温度三基点、自疏上限）+ 由典型林分（胸径、树高、冠幅、冠长、材积）反推的异速关系，生产力 `alphaCx` 按典型生长量级标定；**没有逐项采用某篇文献的参数表**。
+
+  | 树种键 | 树种（代表站点） | 习性 | 标定目标（林龄：胸径 cm / 树高 m / 材积 m³/ha） | `alphaCx` |
+  |---|---|---|---|---|
+  | `cunninghamia-lanceolata` | 杉木（会同），2500 株/ha | 常绿针叶 | 10 年：11 / 8.5；20 年：16 / 14 / 230 | 0.0342 |
+  | `pinus-massoniana` | 马尾松（千烟洲），2500 株/ha | 常绿针叶 | 10 年：9 / 6.5；20 年：14.5 / 12 / 160 | 0.0447 |
+  | `eucalyptus-urophylla-grandis` | 桉树 尾巨桉（南宁），1600 株/ha | 常绿阔叶 | 3.5 年：10.5 / 14；6.5 年：14 / 21 / 150 | 0.0673 |
+  | `populus-euramericana` | 杨树 欧美杨（高唐），667 株/ha | 落叶阔叶（4 月展叶、11 月落叶） | 5 年：16 / 15；10 年：24 / 21 / 230（按土壤水不受限标定：华北平原杨树多有灌溉或浅层地下水） | 0.0844 |
+  | `quercus-mongolica` | 栎类 蒙古栎（清原），天然次生林 20 年生、1500 株/ha、胸径 10 cm 起 | 落叶阔叶（5 月展叶、10 月落叶） | 30 年：13.5 / 11；40 年：17 / 13 / 130 | 0.0478 |
+
+  其他树种按 `functionalType` 取通用参数（常绿针叶 → 杉木，落叶阔叶 → 栎类，常绿阔叶 → 桉树）并写 `species-functional-type`；`speciesParameters` 可给参数文件。蓝桉、欧洲赤松、欧洲山毛榉是 r3PG 示例参数集（只取参数数值），留作与 r3PG 对照。
+- 时间约定与 r3PG 相同：第一个月输出初始状态；年龄相关参数用月初年龄；生产用上月末的 LAI；月日数不分闰年。落叶树落叶月起叶全部凋落（记为欠账），无叶期不生长、不周转；展叶月按欠账长出新叶，欠账从 NPP 扣还——所以落叶树要给**夏季**叶量或 LAI，给 0 时按 LAI = 3 × 郁闭进度起算并写 `stand-deciduous-foliage`。
+- 起始林分各项都可缺（按胸径 10 cm、LAI = 3 × 郁闭进度、根 = 干的 25% 起算并标注）；树种没有树高 / 冠幅 / 冠长异速关系时用经验式（冠幅由林内树冠覆盖度 0.75 反推），写 `degraded`。森林分支只有点（林分）模式。
+
+#### 3.6.4 气象与健壮性
+
+**气象**（`streamgrowth.weather`，三个分支共用）：逐日 CSV 的列名不分大小写、认常见别名（`date` 或 `year`+`doy`；`tmin`、`tmax`、`tmean`；`radiation`/`srad` MJ m⁻² d⁻¹，也认 J、kJ 与 W m⁻²；`vap` hPa / kPa、`rh`、`tdew`；`wind`（2 m）或 `wind10m`；`rain`/`prcp` mm）。NASA POWER 的 CSV 可以直接用。缺测（−999 等）、超出合理范围的值、缺的日子线性插值补齐；没有辐射按 Hargreaves 估算、没有湿度取露点 = 最低气温、没有风速按 2 m/s，都写 `degraded`。没有降水时：雨养作物 / 果园改按 `potential`（`no-rain-potential`），自动灌溉照常（水全靠灌溉），森林按土壤水不受限。3-PG 给逐日就按月聚合，也可直接给逐月表。
+
+**健壮性**：某个像元出现非有限值只让该像元失败（`status.tif` = 2），其余照常；水量平衡整体出错时按 `potential` 重跑并写 `water-balance-failed`；播种偏移超出气象时段、土壤常数不满足 凋萎点 < 田间持水量 < 饱和、格式不对的灌溉事件 / 采收日、气象时段外的灌溉 / 输出 / 收获日期、不认识的作物 / 果树 / 树种 / 覆盖参数，都改用缺省、通用参数或忽略并标注。播种日期早于气象起点、掩膜后没有像元、`startYear` / `endYear` 里不足两个月气象时任务失败并说明原因。
+
+`stream_states.json` 与栅格产品**还没有接到工程**（没有自动写进 PixelRT/PixelEB 的 LAI、三维植株阶段或树冠尺寸），这是后续工作。
+
+#### 3.6.5 验证（2026-12-08）
+
+开发机 miniconda Python 3.11；对照与标定脚本在 `C:\work\streamsim\scratch\growth\`（`calibrate.py`、`calibrate_orchard.py`、`calibrate_forest.py`、`compare_pheno_pcse.py`、`compare_3pg*.py`、`compare_baseline.py`、`robust_check.py`），不入库。
+
+- 物候实现与 PCSE WOFOST 7.2（6.1.0）对照：把 10 个 WOFOST 品种（冬小麦 4 个、玉米 2 个、水稻、大豆、向日葵、春大麦）的物候参数原样放进作物分支，同一气象、同一播种日，出苗日期都早 1 天（PCSE 把状态记在次日），开花、成熟早 1–3 天。
+- 作物标定：典型农时是农事历常见日期（不是田间观测）；每个作物 2–3 季（2021–2023），按二分法定 `TSUM1`、`TSUM2`，各季开花 / 成熟与目标差多在 ±8 天以内（东北、西北站点年际差异较大）。产量靠 `RUE`、比叶面积、`CVO_REL` 调到目标量级。
+- 水桶抽成共用模块 `soilwater.py` 前后，作物分支的全部产品（点模式 CSV 与栅格 GeoTIFF）逐值相同。
+- `tests/008-growth` 的 22 个请求都完成，各约 1 s（2022 年季，产量为标准含水率）：
+
+  | 请求 | 开花 / 成熟 | 产量 | 最大 LAI | 说明 |
+  |---|---|---|---|---|
+  | 冬小麦 灌溉 / 雨养（栾城） | 05-04 / 06-10 | 8.5 / 4.1 t/ha | 6.5 / 4.8 | 灌溉 291 mm |
+  | 春小麦（银川，灌溉） | 06-01 / 07-06 | 6.3 | 3.6 | 灌溉 328 mm |
+  | 夏玉米（栾城）/ 春玉米（哈尔滨） | 07-31 / 09-28；07-27 / 09-27 | 9.2 / 9.6 | 5.0 / 5.9 | |
+  | 单季稻（南京）/ 粳稻（哈尔滨） | 08-24 / 10-09；08-03 / 09-28 | 8.1 / 8.5 | 6.7 / 5.4 | 水田 |
+  | 双季早稻 / 晚稻（南昌） | 06-17 / 07-14；09-11 / 10-22 | 6.2 / 7.5 | 4.4 / 4.8 | |
+  | 春大豆（哈尔滨）/ 夏大豆（栾城） | 07-07 / 09-28；07-21 / 09-28 | 2.8 / 2.3 | 5.1 / 3.4 | |
+  | 棉花（石河子，膜下滴灌） | 06-27 / 09-02 | 籽棉 5.6、皮棉 2.2 | 4.8 | 灌溉 563 mm |
+  | 冬小麦栅格（40 × 30，掩膜 94 像元，雨养） | — | 1106 像元全部成熟，2.0–4.5 t/ha（干重） | | |
+  | 苹果（洛川，2021–2023） | 盛花 04-19 – 04-23，采收 10-02 – 10-30 | 鲜果 35 / 40 / 38 t/ha | 2.8 | 11 月中旬休眠 |
+  | 柑橘（赣州，2021–2023） | 盛花 03-30 – 04-09，采收 11-10 – 12-20 | 鲜果 36 / 31 / 34 t/ha | 3.5（春梢时 4.0） | 2022 年到最晚采收日仍未成熟 |
+  | 苹果栅格（40 × 30） | — | 1106 像元，无失败 | | |
+  | 杉木（会同，1 → 24 年） | — | 胸径 18.4 cm、树高 15.7 m、材积 277 m³/ha | 约 4–4.5 | |
+  | 马尾松（千烟洲，1 → 24 年） | — | 15.8 cm、12.9 m、201 m³/ha | 1.5–2.5 | |
+  | 桉树（南宁，0.5 → 7.4 年） | — | 15.0 cm、21.7 m、162 m³/ha | 3–5 | |
+  | 杨树（高唐，1 → 12.9 年，土壤水不受限） | — | 27.5 cm、22.6 m、326 m³/ha | 5–5.5（夏季） | |
+  | 栎类（清原，20 → 43 年） | — | 17.6 cm、12.9 m、157 m³/ha | 3.5–4（夏季） | |
+  | 欧洲赤松参数（赛罕坝） | — | 十年后胸径 14 → 15.9 cm | | 与 r3PG 对照用的树种 |
+
+  量级与各地常见水平一致，但没有与田间、样地实测对比。
+- 3-PG 与 r3PG 0.1.6 逐月对照（5 个算例，含落叶、死亡、自疏、缺水）：除材积外相对差 ≤ 1×10⁻⁸；年轻林分材积最多差 0.07%（r3PG 输出的材积滞后一个月，不照搬）。
+- 规模：作物栅格模式 1 万 / 25 万 / 100 万像元一季冬小麦（36 个输出日期）分别 0.4 / 26 / 101 s（单线程 numpy）。
+- 健壮性（`robust_check.py`）：只有日期和气温（缺几天、有 −999）的气象、没有降水的自动灌溉、未知作物（高粱 → 通用 C4）、中文作物名（“春玉米”）、雨养棉花、格式不对 / 时段外的灌溉事件 + 不认识的覆盖参数、收获早于成熟、气象只到生长季中途、栅格里土壤常数为 NaN 或无效 + 播种偏移超出时段、未知果树（荔枝 → 通用常绿）、格式不对的采收日、落叶树起始叶量为 0、未知树种，都完成并标注；播种早于气象起点、全部掩膜、年份范围里没有气象时失败并说明原因；缺 `startDate` 时请求无效（退出码 2）。
 
 ## 4. 健壮性
 

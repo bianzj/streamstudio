@@ -1,0 +1,18 @@
+{
+    "kind":  "stream-python-request",
+    "schemaVersion":  1,
+    "task":  "growth.forest",
+    "outputDir":  "output/forest-masson-pine",
+    "parameters":  {
+                       "weather":  "inputs/weather_qianyanzhou_2001-2023_nasa-power.csv",
+                       "latitude":  26.74,
+                       "species":  "pinus-massoniana",
+                       "standAge":  1,
+                       "stemsPerHa":  2500,
+                       "stemBiomass":  0.5,
+                       "foliageBiomass":  0.5,
+                       "rootBiomass":  0.25,
+                       "fertility":  0.5,
+                       "aswMaxMm":  140
+                   }
+}

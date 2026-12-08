@@ -10,6 +10,7 @@ Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分�
 | StreamJAX 可微模型 | [python/stream-jax/](python/stream-jax/README.md) | 物理过程的 JAX 重构，支持梯度、灵敏度分析和反演研究。各模块的对照范围见 [模块注册表](python/stream-jax/registry/modules.md)。 |
 | StreamSim 神经代理 | [python/stream-sim/](python/stream-sim/README.md) | 用原生引擎生成训练样本，训练、验证和导出 STREAM 模拟的神经代理。通过实验性导出接口供 StreamJAX 使用，当前验证范围见 [代理研究说明](docs/differentiable-inversion-and-surrogate.md)。 |
 | 卫星产品 Python 任务 | [python/stream-core/](python/stream-core/) · [stream-inv/](python/stream-inv/README.md) · [stream-normal/](python/stream-normal/) · [stream-fusion/](python/stream-fusion/) · [stream-apps/](python/stream-apps/) · [stream-sensors/](python/stream-sensors/) | 2026-12-06 起由 LS4T 并入：分裂窗 LST、两组分 / 三组分温度（`inv.lsct2` / `inv.lsct3`）、角度与时间归一化、降尺度、多传感器融合与合成、TVDI 和七类传感器读取。经 `python -m streamcore.run` 或服务端 `/api/stream/python/*` 运行，暂无界面。说明见 [Python 任务](docs/python-tasks.md)。单像元 autograd 示例保留在 [stream-inv/examples/](python/stream-inv/examples/autograd-demo/README.md)。 |
+| 植被生长模块 Python 任务 | [python/stream-growth/](python/stream-growth/) | 2026-12-08 起：自有的 STREAM 植被生长模块。作物分支 `growth.crop`（WOFOST 式物候与分配 + 光能利用率 + LINTUL 衰老 + 根区水桶；小麦、玉米、水稻、大豆、棉花的主要种植类型已标定），果园分支 `growth.orchard`（苹果、柑橘），森林分支 `growth.forest`（3-PG；杉木、马尾松、桉树、杨树、栎类）。作物与果园支持点模式和逐像元栅格模式。输出给引擎用的 LAI、枯叶 LAI、茎 / 穗面积、株高、土壤水分、生育期、Cab、Vcmax25、Cdm、Cw 与树高、冠幅、覆盖度等状态（尚未自动接到工程）。说明见 [Python 任务](docs/python-tasks.md) 3.6 节。 |
 | GUI 与服务端 | [src/renderer/](src/renderer/) · [desktop/](desktop/) · [server.mjs](server.mjs) · [server/stream/](server/stream/) | 前端页面、Electron 外壳、本地服务和影像任务接口。三维仿真、遥感影像模拟均调用原生引擎。 |
 | 工程案例 | [tests/](tests/README.md) | 编号工程与共享输入（测试只用这些工程）。三维工程目录默认打开 `project.json`，也可显式打开结构一致的 `project-maize1.json` 等 JSON 文件。 |
 
@@ -130,6 +131,7 @@ streamstudio/
 │  ├─ stream-fusion/            多传感器融合与时间合成
 │  ├─ stream-apps/              TVDI 等应用
 │  ├─ stream-sensors/           AATSR、AHI、ASTER、MODIS、MSG、SLSTR、VIIRS 读取
+│  ├─ stream-growth/            STREAM 植被生长模块：作物、果园、森林（3-PG）分支
 │  └─ sync-manifests/           LS4T 同步清单（来源提交与 SHA-256）
 ├─ src/renderer/                GUI 源码（src/stream/ 为遥感影像工作台）
 ├─ desktop/                     Electron 桌面端
