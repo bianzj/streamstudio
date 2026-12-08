@@ -19,6 +19,7 @@
 #include <array>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 class CPLJSONObject;
 
@@ -82,5 +83,21 @@ struct ClassTable {
 };
 
 ClassTable loadClassTable(const std::filesystem::path& file);
+
+// 2026-12-08：用户地类参数（工程或运行配置的 classTable）。地类参数写在引擎外，改参数不必改引擎。
+//   file：一个地类参数文件（kind 可省略），可以是完整的表，也可以只写要改的地类与字段；
+//   entries：同样格式的地类条目数组（JSON 文本），在 file 之后应用。
+// 合并规则：按地类码把条目与内置表（stream-defined/classes.json）深度合并——对象逐键合并，数值 / 字符串 / 数组整项替换；
+// 表里没有的地类码作为新地类加入；文件顶层的 soil / atmosphere / aerodynamics 同样深度合并。
+struct ClassTableOverlay {
+    std::filesystem::path file;
+    std::string entries;  // JSON array text; empty = none
+    bool empty() const { return file.empty() && entries.empty(); }
+};
+
+// 作用：读内置表并应用用户地类参数。健壮优先：文件读不了、条目格式不对、某个地类合并后参数越界时，
+// 只跳过这一处并在 warnings 里说明，其余照常应用；applied 列出实际生效的条目（如 "file:classes[12]"）。
+ClassTable loadClassTable(const std::filesystem::path& file, const ClassTableOverlay& overlay,
+                          std::vector<std::string>& warnings, std::vector<std::string>& applied);
 
 }  // namespace stream

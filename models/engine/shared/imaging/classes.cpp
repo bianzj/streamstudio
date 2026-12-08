@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <initializer_list>
 #include <stdexcept>
 #include <vector>
@@ -190,6 +191,10 @@ const ClassParameters* ClassTable::find(float code) const
 // 作用：读取并校验 classes.json，返回 ClassTable。
 // 步骤 1：检查 kind / schemaVersion；2：读取土壤（BSM 光学、缺省含水量、地面参数、阻抗模式）；
 // 步骤 3：读取大气（CO2、O2、气象参考高度）与空气动力学系数；4：逐个地类读取名称、类型、冠层、叶片、光合、地面。
+namespace {
+ClassTable parseClassTable(const CPLJSONObject& root);
+}
+
 ClassTable loadClassTable(const std::filesystem::path& file)
 {
     CPLJSONDocument document;
@@ -197,7 +202,148 @@ ClassTable loadClassTable(const std::filesystem::path& file)
     const auto root = document.GetRoot();
     if (root.GetString("kind", "") != "stream-classes" || root.GetInteger("schemaVersion", 0) != 1)
         throw std::runtime_error("地类参数表格式无效：" + utf8FromPath(file));
+    return parseClassTable(root);
+}
 
+namespace {
+
+// 作用：把 overlay 深度合并进 base（就地修改 base 所指的 JSON）：两边都是对象的键递归合并，其余整项替换或新增。
+void mergeInto(CPLJSONObject base, const CPLJSONObject& overlay)
+{
+    for (const auto& child : overlay.GetChildren()) {
+        const std::string name = child.GetName();
+        if (name.empty() || name.find('/') != std::string::npos) continue;
+        auto existing = base.GetObj(name);
+        const auto type = child.GetType();
+        if (existing.IsValid() && existing.GetType() == CPLJSONObject::Type::Object && type == CPLJSONObject::Type::Object) {
+            mergeInto(existing, child);
+            continue;
+        }
+        base.Delete(name);
+        // 标量按类型写入（CPLJSONObject::Clone 只适用于对象 / 数组）；null 表示删除该键（回到缺省值）。
+        switch (type) {
+        case CPLJSONObject::Type::Integer: base.Add(name, child.ToInteger()); break;
+        case CPLJSONObject::Type::Long: base.Add(name, static_cast<GInt64>(child.ToLong())); break;
+        case CPLJSONObject::Type::Double: base.Add(name, child.ToDouble()); break;
+        case CPLJSONObject::Type::Boolean: base.Add(name, child.ToBool()); break;
+        case CPLJSONObject::Type::String: base.Add(name, child.ToString()); break;
+        case CPLJSONObject::Type::Object:
+        case CPLJSONObject::Type::Array: base.Add(name, child.Clone()); break;
+        default: break;
+        }
+    }
+}
+
+// 作用：把一个地类条目合并进表（按 code 找；没有则加入）。返回 false 表示条目没有有效的 code。
+bool mergeClass(CPLJSONObject& root, const CPLJSONObject& item)
+{
+    if (item.GetType() != CPLJSONObject::Type::Object) return false;
+    const auto codeValue = item.GetObj("code");
+    if (!codeValue.IsValid() || (codeValue.GetType() != CPLJSONObject::Type::Integer && codeValue.GetType() != CPLJSONObject::Type::Long))
+        return false;
+    const int code = codeValue.ToInteger();
+    if (code < 0 || code > 255) return false;
+    auto list = root.GetArray("classes");
+    if (!list.IsValid()) {
+        root.Add("classes", CPLJSONArray());
+        list = root.GetArray("classes");
+    }
+    for (int index = 0; index < list.Size(); ++index) {
+        auto target = list[index];
+        if (target.GetInteger("code", -1) == code) {
+            mergeInto(target, item);
+            return true;
+        }
+    }
+    list.Add(item.Clone());
+    return true;
+}
+
+}  // namespace
+
+ClassTable loadClassTable(const std::filesystem::path& file, const ClassTableOverlay& overlay,
+                          std::vector<std::string>& warnings, std::vector<std::string>& applied)
+{
+    CPLJSONDocument document;
+    if (!document.Load(utf8FromPath(file))) throw std::runtime_error("无法读取地类参数表：" + utf8FromPath(file));
+    const auto base = document.GetRoot();
+    if (base.GetString("kind", "") != "stream-classes" || base.GetInteger("schemaVersion", 0) != 1)
+        throw std::runtime_error("地类参数表格式无效：" + utf8FromPath(file));
+    ClassTable table = parseClassTable(base);
+    if (overlay.empty()) return table;
+
+    // 逐项应用：每个改动先在副本上合并并完整解析一遍，解析通过才采用；不通过的只跳过这一项（健壮优先）。
+    CPLJSONObject working = base.Clone();
+    const auto tryApply = [&](const std::string& label, const std::function<bool(CPLJSONObject&)>& change) {
+        CPLJSONObject trial = working.Clone();
+        try {
+            if (!change(trial)) {
+                warnings.push_back("用户地类参数 " + label + " 没有有效的地类码 code（0–255），已跳过");
+                return;
+            }
+            table = parseClassTable(trial);
+            working = trial;
+            applied.push_back(label);
+        } catch (const std::exception& error) {
+            warnings.push_back("用户地类参数 " + label + " 不可用（" + error.what() + "），已跳过，该处沿用内置值");
+        }
+    };
+    const auto applyDocument = [&](const CPLJSONObject& root, const std::string& source) {
+        if (root.GetType() == CPLJSONObject::Type::Array) {  // 只有条目数组
+            const CPLJSONArray list(root);
+            for (int index = 0; index < list.Size(); ++index) {
+                const auto item = list[index];
+                tryApply(source + "[" + std::to_string(index) + "]：地类 " + std::to_string(item.GetInteger("code", -1)),
+                         [&](CPLJSONObject& trial) { return mergeClass(trial, item); });
+            }
+            return;
+        }
+        if (root.GetType() != CPLJSONObject::Type::Object) {
+            warnings.push_back("用户地类参数 " + source + " 须为对象或条目数组，已忽略");
+            return;
+        }
+        for (const char* key : {"soil", "atmosphere", "aerodynamics"}) {
+            const auto part = root.GetObj(key);
+            if (part.IsValid() && part.GetType() == CPLJSONObject::Type::Object)
+                tryApply(source + "." + key, [&](CPLJSONObject& trial) {
+                    auto target = trial.GetObj(key);
+                    if (!target.IsValid()) { trial.Add(key, part.Clone()); return true; }
+                    mergeInto(target, part);
+                    return true;
+                });
+        }
+        const auto list = root.GetArray("classes");
+        if (root.GetObj("classes").IsValid() && !list.IsValid())
+            warnings.push_back("用户地类参数 " + source + ".classes 须为数组，已忽略");
+        for (int index = 0; list.IsValid() && index < list.Size(); ++index) {
+            const auto item = list[index];
+            tryApply(source + ".classes[" + std::to_string(index) + "]：地类 " + std::to_string(item.GetInteger("code", -1)),
+                     [&](CPLJSONObject& trial) { return mergeClass(trial, item); });
+        }
+    };
+    if (!overlay.file.empty()) {
+        CPLJSONDocument user;
+        if (!std::filesystem::is_regular_file(overlay.file) || !user.Load(utf8FromPath(overlay.file)))
+            warnings.push_back("用户地类参数文件读不了（" + utf8FromPath(overlay.file) + "），沿用内置地类表");
+        else {
+            const auto root = user.GetRoot();
+            const std::string kind = root.GetType() == CPLJSONObject::Type::Object ? root.GetString("kind", "stream-classes") : "stream-classes";
+            if (kind != "stream-classes") warnings.push_back("用户地类参数文件的 kind 为 " + kind + "（应为 stream-classes），按地类表读取");
+            applyDocument(root, "文件");
+        }
+    }
+    if (!overlay.entries.empty()) {
+        CPLJSONDocument user;
+        if (!user.LoadMemory(overlay.entries)) warnings.push_back("用户地类参数 classTable.entries 不是有效 JSON，已忽略");
+        else applyDocument(user.GetRoot(), "entries");
+    }
+    return table;
+}
+
+namespace {
+
+ClassTable parseClassTable(const CPLJSONObject& root)
+{
     ClassTable table;
     // 步骤 2：土壤。BSM 缺省 brightness 0.25、“latitude”25、“longitude”45（BSM 光谱形状参数），缺省含水量 0.25；
     //         resistance = "moisture" 时土壤表面阻抗取含水量关系，否则常数。
@@ -303,6 +449,8 @@ ClassTable loadClassTable(const std::filesystem::path& file)
     }
     return table;
 }
+
+}  // namespace
 
 }  // namespace stream
 

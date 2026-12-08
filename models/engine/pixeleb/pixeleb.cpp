@@ -149,7 +149,12 @@ public:
 
 private:
     PixelForcing pixelForcing(size_t pixel) const;
-    EnergySurface buildSurface(const ClassParameters& entry, double leafArea, double moisture, double vcmax) const;
+    EnergySurface buildSurface(const ClassParameters& entry, double leafArea, double moisture, double vcmax,
+                               double height = std::numeric_limits<double>::quiet_NaN()) const;
+    // 2026-12-08：逐像元植被参数（PixelEbInputs::leafKeys / vcmax / canopyHeight）；没给时返回地类值。
+    int pixelLeafKey(size_t pixel, int code) const;
+    double pixelVcmax(size_t pixel, double classValue) const;
+    double pixelHeight(size_t pixel) const;
     const std::vector<float>& groundBins(const ClassParameters& entry, int code, double moisture) const;
     void leafBins(int code, const std::vector<float>*& rho, const std::vector<float>*& tau) const;
     EnergyState initialState(const PixelForcing& forcing, double temperatureCap);
@@ -193,13 +198,32 @@ PixelForcing PixelEbSolve::pixelForcing(size_t pixel) const
 // 作用：由地类参数、LAI、土壤含水量与 Vcmax 组装能量平衡输入 EnergySurface。
 // 土壤地类：宽带发射率按含水量在干端与饱和端之间插值，导热率/体积热容与土壤阻抗取自配置
 // （可选由含水量按 Johansen 公式给出）；冰雪地类设组分温度上限为融化点，多余能量记为融化热汇。
-EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double leafArea, double moisture, double vcmax) const
+int PixelEbSolve::pixelLeafKey(size_t pixel, int code) const
+{
+    const auto* keys = inputs_.leafKeys;
+    return keys && pixel < keys->size() && (*keys)[pixel] >= 0 ? (*keys)[pixel] : code;
+}
+
+double PixelEbSolve::pixelVcmax(size_t pixel, double classValue) const
+{
+    const auto* values = inputs_.vcmax;
+    return values && pixel < values->size() && std::isfinite((*values)[pixel]) ? (*values)[pixel] : classValue;
+}
+
+double PixelEbSolve::pixelHeight(size_t pixel) const
+{
+    const auto* values = inputs_.canopyHeight;
+    return values && pixel < values->size() && std::isfinite((*values)[pixel]) ? (*values)[pixel]
+                                                                              : std::numeric_limits<double>::quiet_NaN();
+}
+
+EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double leafArea, double moisture, double vcmax, double height) const
 {
     const auto& config = inputs_.scene.config;
     const auto& classes = inputs_.scene.classes;
     EnergySurface surface;
     surface.lai = leafArea;
-    surface.height = entry.canopy.height;
+    surface.height = std::isfinite(height) && height > 0.0 ? height : entry.canopy.height;  // 2026-12-08：逐像元冠层高度
     surface.leafWidth = entry.canopy.leafWidth;
     surface.hotspot = entry.canopy.hotspot;
     surface.leafEmissivity = config.leafEmissivity;
@@ -531,11 +555,11 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
     const PixelForcing forcing = pixelForcing(pixel);
     if (!validForcing(forcing.at(overpass))) return false;
     const int code = static_cast<int>(std::lround(type[pixel]));
-    const EnergySurface surface = buildSurface(*entry, leafArea, moisture, controls.vcmax);
+    const EnergySurface surface = buildSurface(*entry, leafArea, moisture, controls.vcmax, pixelHeight(pixel));
     const std::vector<float>& ground = groundBins(*entry, code, moisture);
     const std::vector<float>* rho = nullptr;
     const std::vector<float>* tau = nullptr;
-    leafBins(code, rho, tau);
+    leafBins(pixelLeafKey(pixel, code), rho, tau);
     if ((leafArea > 0 && rho->empty()) || ground.empty()) return false;
     const OpticalSpectra spectra{rho, tau, &ground};
     EnergyState state = initialState(forcing, surface.temperatureCap);
@@ -736,11 +760,12 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                     }
                     const int code = static_cast<int>(std::lround(type[pixel]));
                     const double moisture = std::isfinite(soilMoisture[pixel]) ? soilMoisture[pixel] : classes.defaultSoilMoisture;
-                    const EnergySurface surface = buildSurface(*entry, leafArea, moisture, entry->photosynthesis.vcmax);
+                    const EnergySurface surface = buildSurface(*entry, leafArea, moisture, pixelVcmax(pixel, entry->photosynthesis.vcmax),
+                                                               pixelHeight(pixel));
                     const std::vector<float>& ground = groundBins(*entry, code, surface.soilMoisture);
                     const std::vector<float>* rho = nullptr;
                     const std::vector<float>* tau = nullptr;
-                    leafBins(code, rho, tau);
+                    leafBins(pixelLeafKey(pixel, code), rho, tau);
                     if ((leafArea > 0 && rho->empty()) || ground.empty()) {
                         if (finalNode) ++ebFailed;
                         continue;

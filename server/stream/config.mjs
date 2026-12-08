@@ -31,6 +31,9 @@ import { createForcingRules, looksLikeMetadataPath } from './forcing.mjs'
 // STREAM 工程文件名；COMPONENT_KEYS/LABELS 为四组分温度（光照/阴影土壤、光照/阴影叶片）
 // 的键名与界面显示名；OVERPASS 为过境时刻的严格 ISO UTC 格式（秒可省略，必须以 Z 结尾）。
 export const PROJECT_FILE = 'stream-project.json'
+// 2026-12-08：逐像元植被参数（surface 下的栅格或常数字段），缺省按地类参数。
+export const VEGETATION_FIELDS = [['cab', '叶绿素 Cab（μg cm⁻²）'], ['cw', '等效水厚 Cw（cm）'], ['cdm', '干物质 Cdm（g cm⁻²）'],
+  ['leafN', '叶片结构参数 N'], ['vcmax', 'Vcmax25（μmol m⁻² s⁻¹）'], ['vegetationHeight', '植被（冠层）高度（m）']]
 const SPLIT_WINDOW_FIELDS = [
   ['btShort', '短波段亮温', false], ['btLong', '长波段亮温', false],
   ['waterVapour', '柱水汽', true], ['vza', '观测天顶角', true], ['mask', '云/无效掩膜', false]
@@ -225,6 +228,10 @@ export function mapStreamScenePaths(scene, convert) {
       for (const key of ['data', 'uncertainty', 'qa'])
         if (view && String(view[key] || '').trim()) view[key] = convert(view[key])
   }
+  // 2026-12-08：用户地类参数文件（classTable 为路径字符串或 {file, entries}）。
+  if (typeof scene.classTable === 'string' && scene.classTable.trim()) scene.classTable = convert(scene.classTable)
+  else if (scene.classTable && typeof scene.classTable === 'object' && String(scene.classTable.file || '').trim())
+    scene.classTable.file = convert(scene.classTable.file)
   if (String(scene.outputRoot || '').trim()) scene.outputRoot = convert(scene.outputRoot, 'output')
   return scene
 }
@@ -333,6 +340,21 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     }
     if (required) throw new Error(`缺少${label}`)
     return undefined
+  }
+
+  // 作用：规整用户地类参数 classTable：路径字符串或 {file, entries}。file 须为存在的文件；entries 为地类条目数组
+  // （或带 classes / soil / atmosphere / aerodynamics 的对象），原样交给引擎。都没有时返回 undefined。
+  function buildClassTable(value) {
+    if (value === undefined || value === null || value === '') return undefined
+    const source = typeof value === 'string' ? { file: value } : value
+    if (typeof source !== 'object' || Array.isArray(source)) throw new Error('classTable 须为地类参数文件路径或 {file, entries}')
+    const result = {}
+    if (String(source.file || '').trim()) result.file = existingFile(source.file, '地类参数文件 classTable.file')
+    if (source.entries !== undefined && source.entries !== null) {
+      if (typeof source.entries !== 'object') throw new Error('classTable.entries 须为地类条目数组或对象')
+      result.entries = source.entries
+    }
+    return Object.keys(result).length ? result : undefined
   }
 
   // 作用：校验并规整波段列表（最多 64 个）。center 须在 [low, high]，fwhm 在 [0, high−low]。
@@ -682,6 +704,14 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         }
       }
     }
+    // 2026-12-08：用户地类参数文件读不到时不阻断运行：去掉文件、沿用内置地类表并提示（entries 照常交给引擎）。
+    const classTable = scene.classTable
+    const classFile = typeof classTable === 'string' ? classTable : classTable && typeof classTable === 'object' ? classTable.file : undefined
+    if (!blank(classFile) && !usable(classFile)) {
+      warn(`地类参数文件 classTable.file 不存在或不是绝对路径（${classFile}），已忽略，沿用内置地类参数`)
+      if (typeof classTable === 'string') delete scene.classTable
+      else delete classTable.file
+    }
     return { scene, warnings }
   }
 
@@ -743,6 +773,11 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       // engine silently fall back to 0.25 when it is missing.
       const requiredForField = key === 'soilMoisture' && mode === 'eb' && temperatureInput.soilMoisture?.source === 'user' ? true : required
       const field = inputField(surfaceInput[key], label, { required: requiredForField })
+      if (field) surface[key] = field
+    }
+    // 2026-12-08：逐像元植被参数（可选，常数或栅格；NaN 像元由引擎按地类参数）。
+    for (const [key, label] of VEGETATION_FIELDS) {
+      const field = inputField(surfaceInput[key], label)
       if (field) surface[key] = field
     }
     if (scene.locationSource === 'input') {
@@ -987,6 +1022,9 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       temperature,
       threads: Math.max(0, Math.min(256, Math.trunc(Number(scene.threads) || 0)))
     }
+    // 2026-12-08：用户地类参数（写在引擎外：按地类码深度合并到内置 classes.json；不可用的条目由引擎跳过并标注）。
+    const classTable = buildClassTable(scene.classTable)
+    if (classTable) config.classTable = classTable
     if (opticalRetrieval) {
       config.inversion = { target, reflectance: existingFile(scene.inversion.reflectance, '地表反射率栅格') }
       const mask = inputField(scene.inversion.laiMask, '云与无效像元掩膜', { constant: false })

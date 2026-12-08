@@ -2121,7 +2121,8 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 | `kind`、`schemaVersion` | `"stream-image-config"`、2 | 引擎严格检查 | `config.cpp:95-96` |
 | `outputDir`、`dataDir` | 路径 | 引擎要求两个目录**已存在**，否则报“输出目录不存在”“STREAM 数据目录不存在” | `config.cpp:98-101` |
 | `overpass` | UTC 字符串 | 须匹配 `YYYY-MM-DDTHH:MM[:SS]Z`，年份 1900–2200，且为真实存在的日期（拒绝 2019-02-30、T24:00）；无秒时服务端补 `:00` | `config.mjs:35-48`，`:429-431`，`:607`；`config.cpp:102` |
-| `surface` | 对象 | `type`（IGBP 地类栅格，必须为文件）、`lai`（必填）、`soilMoisture`、`dem`、`latitude/longitude`、`terrain`、`soilBrightness` | `config.mjs:448-501` |
+| `surface` | 对象 | `type`（IGBP 地类栅格，必须为文件）、`lai`（必填）、`soilMoisture`、`dem`、`latitude/longitude`、`terrain`、`soilBrightness`；2026-12-08 起可选逐像元植被参数 `cab`、`cw`、`cdm`、`leafN`、`vcmax`、`vegetationHeight`（常数或栅格，NaN 按地类） | `config.mjs` `VEGETATION_FIELDS`；`config.cpp` 步骤 2 |
+| `classTable` | 路径或 `{file, entries}`（可选，2026-12-08） | 用户地类参数，按地类码深度合并到 `classes.json`；文件读不到时服务端去掉并提示，引擎对不可用条目逐项跳过并写 warning | `config.mjs` `buildClassTable`；`classes.cpp` `loadClassTable(file, overlay, …)` |
 | `view` | 对象 | `vza`、`vaa`（必填，常数或栅格） | `config.mjs:514-517` |
 | `optical` | `{enabled, bands[]}` | 波段中心 400–2400 nm | `config.mjs:440`；`config.cpp:187` |
 | `thermal` | `{enabled, bands[]}` | 波段中心 3–20 μm；`fwhm` 只记录，热红外按波段中心单色计算 | `config.mjs:441`；`config.cpp:75-77` |
@@ -2214,6 +2215,8 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 `dataDir`（服务端取 `stream-engine.exe` 同目录下的 `stream-defined/`）必须含 `classes.json`、`optipar_new.csv`（PROSPECT/BSM 系数）、`Esun_.dat`、`Esky_.dat`（参考太阳光谱，400–2400 nm，1 nm 间隔共 2001 点）；服务端 `status().dataReady` 检查这四个文件（`server/stream/index.mjs:96`，`:127`；`models/stream/physics/constants.h:44-45`；`models/stream/CMakeLists.txt:83-90`）。
 
 `classes.json`（`kind = stream-classes`，`schemaVersion = 1`）为 256 项的地类表，按像元地类码四舍五入到 0–255 查表，表中未定义或非有限的码视为无效（`models/stream/scene/classes.cpp:68-75`，`:85-86`）。内置地类码：0 未分类、1–5 森林、6–7 灌丛、8–9 稀树草原、10 草地、11 湿地、12 农田、13 城市（`ground.surface = impervious`）、14 镶嵌、15 冰雪（`snow`）、16 裸地、17 水体（`surface = water`）、18 与 255 填充值（`surface = fill`）（`models/stream/classes/classes.json:34-692`）。三类 `surface` 的运行语义：`vegetation`（含裸地、城市、冰雪，需求解 EB 与成像）、`water`（不求能量平衡）、`fill`（跳过）；`ground.surface` 非 `soil` 的地类按平坦地面处理，用常数反射率（缺省 0.15）与常数发射率，`snow/ice/glacier` 同时置 `ice` 标记（组分温度上限 273.15 K）（`models/stream/scene/classes.cpp:125`，`:174-186`）。土壤缺省含水量 0.25，BSM 亮度缺省 0.25（`classes.cpp:93-96`）。
+
+**植被参数的两种给法（2026-12-08）**：①**按地类、写在引擎外**——工程（或运行配置）的 `classTable` 指向一个地类参数文件，或在 `classTable.entries` 里直接写条目；格式与 `stream-defined/classes.json` 相同，但只写要改的地类与字段即可（如 `{"classes": [{"code": 12, "canopy": {"height": 2.2}, "photosynthesis": {"vcmax": 40}}]}`），引擎按地类码深度合并到内置表（对象逐键合并，数值 / 字符串 / 数组整项替换，表里没有的地类码作为新地类加入，顶层 `soil` / `atmosphere` / `aerodynamics` 同样合并）。改参数不必改引擎、也不动内置文件。②**按外部栅格逐像元**——`surface` 下的 `cab`（μg cm⁻²）、`cw`（cm）、`cdm`（g cm⁻²）、`leafN`、`vcmax`（Vcmax25，μmol m⁻² s⁻¹）、`vegetationHeight`（m），常数或栅格；NaN 的像元按地类参数。叶片参数用于光学成像与能量平衡的短波（按 Cab 0.5、Cw 0.0002、Cdm 0.0001、N 0.02 的步长量化去重，每个组合算一次 PROSPECT；组合超过 6 万时步长加倍并写 warning），Vcmax 与植被高度用于能量平衡。越界值截断（Cab 0–150、Cw / Cdm 1e-5–0.1、N 1–4、Vcmax 0–300、高度 0.01–100 m）并计数。健壮优先：地类参数文件读不到、条目没有 `code`、合并后参数越界（如 N < 1）时只跳过那一处并写 warning，其余照常。`scene_summary.json` 的 `vegetationParameters` 记录生效的条目、给了哪些逐像元字段、叶片光谱组数与截断像元数。反演与同化的观测算子（含 StreamJAX）仍按内置地类参数（同时给了时写 warning）。
 
 输入有效性（植被像元）：LAI 有效范围 [0, 20]（`kMaxLai`），nodata、负值、>20 均按无效输入处理；日志警告并计入 `counts.laiOutOfRangePixels / laiNoDataPixels`；水体与填充类不受 LAI 影响（`models/stream/physics/constants.h:40-41`，`models/stream/app/image.cpp:275-287`，`:1328-1331`）。土壤水分：EB+强迫时取过境时刻 swvl1 并限幅到 0–1，强迫无值的像元取地类缺省 0.25；用户来源时 >1 视为百分数（÷100）并限幅到 **0.05–0.55**（BSM 有效范围），两种来源的限幅不一致，源码已标为遗留问题（`models/stream/app/image.cpp:433-461`）。
 

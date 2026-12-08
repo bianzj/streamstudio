@@ -28,7 +28,7 @@
 | `request-grass-alpine.json` | 草地 | 海北（37.61°N，3200 m）高寒草甸，2018–2023，日放牧 0.5% |
 | `request-grass-lawn.json` | 草地 | 北京城市草坪（灌溉、每 15 天修剪），2018–2019 |
 | `request-scene-beijing.json` | 整景 | `../006-landsat-beijing-eb/inputs/type.tif`（北京 300 m IGBP 地类）按缺省规则分派到各分支，北京 2018–2019 气象，4 个输出日期 |
-| `request-stream-beijing.json` | 对接影像模拟 | 读 `../006-landsat-beijing-eb/project.json`，在 2019-05-01、2019-08-15 生成 LAI、土壤水分栅格与新的影像工程 `project_YYYYMMDD.json`（工程自带的 ERA5 只有 2019-08-15，所以 05-01 的工程写了 `forcing-outside` 提示） |
+| `request-stream-beijing.json` | 对接影像模拟 | 读 `../006-landsat-beijing-eb/project.json`，在 2019-05-01、2019-08-15 生成 LAI、土壤水分、逐像元植被参数（Cab、Cw、Cdm、Vcmax25、植被高度）栅格与新的影像工程 `project_YYYYMMDD.json`，并把示例地类参数文件 `inputs/class_table_beijing.json`（农田高度 2.2 m、草地 Cab 35）写进工程（工程自带的 ERA5 只有 2019-08-15，所以 05-01 的工程写了 `forcing-outside` 提示） |
 
 `inputs/weather_*.csv` 是 NASA POWER 逐日气象（`T2M_MAX`、`T2M_MIN`、`T2M`、`ALLSKY_SFC_SW_DWN`、`T2MDEW`、`WS2M`、`PRECTOTCORR`），原样保存，任务直接读：作物、果园站点 2021–2023，森林站点 2001–2023（赛罕坝 2014–2023），草地站点锡林浩特、海北 2018–2023，北京 2018–2019。
 

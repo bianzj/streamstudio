@@ -1,0 +1,8 @@
+{
+ "kind": "stream-classes",
+ "description": "用户地类参数示例（tests/008-growth）：按地类码合并到引擎内置 stream-defined/classes.json，只写要改的地类与字段。这里把北京 8 月的农田（12，夏玉米）冠层高度改为 2.2 m，草地（10）叶绿素改为 35。",
+ "classes": [
+  {"code": 12, "canopy": {"height": 2.2}},
+  {"code": 10, "leaf": {"cab": 35.0}}
+ ]
+}

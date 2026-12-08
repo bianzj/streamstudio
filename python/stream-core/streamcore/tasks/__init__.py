@@ -696,7 +696,8 @@ STREAM_COUPLING = TaskSpec(
     name="growth.stream", title="植被生长 → STREAM 影像模拟",
     description="把植被生长模块接到 STREAM 遥感影像模拟：读取影像工程（stream-image-project），按它的地表类型栅格与过境日期"
                 "（或 overpassDates 给的多个日期）运行整景植被生长，写出同网格的 LAI、根区土壤水分栅格（另有冠层高、覆盖度、Cab、Vcmax25 供参考），"
-                "并生成新的影像工程 project_YYYYMMDD.json：LAI 与土壤水分换成植被生长的结果，EB 的土壤水分来源改为用户栅格，其余设置不变，"
+                "并生成新的影像工程 project_YYYYMMDD.json：LAI、土壤水分与逐像元植被参数（Cab、Cw、Cdm、Vcmax25、植被高度）换成植被生长的结果，"
+                "EB 的土壤水分来源改为用户栅格，其余设置不变，"
                 "可在影像工作台打开或用 stream-engine 直接运行。" + _SCENE_DESCRIPTION,
     entry="streamcore.tasks.growth_tasks:stream_task", modules=("numpy",), packages=("streamcore", "streamgrowth"),
     inputs=_SCENE_INPUTS,
@@ -706,9 +707,11 @@ STREAM_COUPLING = TaskSpec(
         "latitude": Param("number", None, "纬度 度；缺省取地表类型栅格中心", minimum=-90, maximum=90),
         "elevation": Param("number", 50.0, "海拔 m", minimum=-300, maximum=6000),
         "overpassDates": Param("string-list", None, "要生成的日期 [\"YYYY-MM-DD\", ...]（过境时刻沿用工程的 UTC 时分）；缺省为工程的过境日"),
+        "vegetationParameters": Param("boolean", True, "把逐像元植被参数（Cab、Cw、Cdm、Vcmax25、植被高度）写进生成的工程；false 时只写 LAI 与土壤水分"),
+        "classTable": Param("path", None, "写进生成工程的用户地类参数文件（按地类码合并到引擎内置 classes.json）"),
         **_SCENE_PARAMETERS,
     },
-    notes="引擎的叶片光学（Cab、Cw、Cdm、N）与光合（Vcmax）参数按地类取 classes.json，暂不能逐像元输入；生成的 cab / vcmax25 栅格未写进工程。",
+    notes="叶片结构参数 N 与其他参数仍按地类（classes.json，可用 classTable 改）；不模拟的像元、无叶像元的植被参数为 NaN，由引擎按地类参数。",
 )
 
 TASKS: dict[str, TaskSpec] = {spec.name: spec for spec in (SPLIT_WINDOW, LSCT2, LSCT3, ANGLE, TIME, TVDI, STREAM_PROJECT,

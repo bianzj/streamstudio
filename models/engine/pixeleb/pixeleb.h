@@ -57,6 +57,11 @@ struct PixelEbInputs {
     // 长波按 13 个面元群（平地 + 12 个锥面方位）合成（pixeleb/cone_energy.h，TiRT terrain_energy）；只用一类锥
     // （image.cpp 已选好并标注）。为空时与以前逐位相同。
     const std::array<const ConeShape*, 256>* coneShapes = nullptr;
+    // 2026-12-08：逐像元植被参数（为空时全部按地类参数，结果与以前逐位相同）。leafKeys[像元] 为叶片光谱的键
+    // （spectra.leafReflectance 的键：地类码或 256 起的变体），-1 表示按地类码；vcmax、canopyHeight 中 NaN 的像元按地类。
+    const std::vector<int>* leafKeys = nullptr;
+    const std::vector<float>* vcmax = nullptr;
+    const std::vector<float>* canopyHeight = nullptr;
 };
 
 struct PixelEbDiagnostics {

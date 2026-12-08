@@ -214,7 +214,29 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
 #endif
     if (config.splitWindow) return runSplitWindow(config, formatUtc(config.overpass));
     const bool eb = config.mode == TemperatureMode::Eb;
-    ClassTable classes = loadClassTable(config.dataDir / "classes.json");
+    // 2026-12-08：地类参数 = 内置 classes.json + 用户地类参数（classTable，写在引擎外，改参数不必改引擎）。
+    std::vector<std::string> classTableWarnings, classTableApplied;
+    ClassTable classes = loadClassTable(config.dataDir / "classes.json",
+                                        ClassTableOverlay{config.classTableFile, config.classTableEntries},
+                                        classTableWarnings, classTableApplied);
+    for (const auto& text : classTableWarnings) addRunWarning(text);
+    // 2026-12-08：scene_summary.json 的 vegetationParameters：用户地类参数与逐像元植被参数的使用情况。
+    CPLJSONObject vegetationSummary;
+    {
+        CPLJSONObject classTableInfo;
+        classTableInfo.Add("file", config.classTableFile.empty() ? std::string() : utf8FromPath(config.classTableFile));
+        classTableInfo.Add("inlineEntries", !config.classTableEntries.empty());
+        CPLJSONArray appliedList;
+        for (const auto& item : classTableApplied) appliedList.Add(item);
+        classTableInfo.Add("applied", appliedList);
+        classTableInfo.Add("skipped", static_cast<int>(classTableWarnings.size()));
+        vegetationSummary.Add("classTable", classTableInfo);
+    }
+    if (!classTableApplied.empty()) {
+        std::string list;
+        for (const auto& item : classTableApplied) list += (list.empty() ? "" : "；") + item;
+        log("用户地类参数已应用 " + std::to_string(classTableApplied.size()) + " 项：" + list);
+    }
     if (config.soilBrightness > 0.0) {
         classes.soilOptics.brightness = static_cast<float>(config.soilBrightness);
         log("BSM 土壤亮度按本场景设置：" + format(config.soilBrightness, 3));
@@ -252,6 +274,45 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     const auto vza = fieldRaster(config.vza, grid, "观测天顶角 VZA", 0, true);
     const auto vaa = fieldRaster(config.vaa, grid, "观测方位角 VAA", 0, true);
     const auto dem = fieldRaster(config.dem, grid, "高程 DEM", 0, false);
+    // 2026-12-08：逐像元植被参数（没给时为空数组，全部按地类参数；给了的像元里 NaN 也按地类参数）。
+    const auto optionalRaster = [&](const Field& field, const char* label) {
+        return field.present() ? fieldRaster(field, grid, label, std::nan(""), false) : std::vector<float>{};
+    };
+    const auto cabRaster = optionalRaster(config.cab, "叶绿素 Cab");
+    const auto cwRaster = optionalRaster(config.cw, "等效水厚 Cw");
+    const auto cdmRaster = optionalRaster(config.cdm, "干物质 Cdm");
+    const auto leafNRaster = optionalRaster(config.leafN, "叶片结构参数 N");
+    auto vcmaxRaster = optionalRaster(config.vcmax, "Vcmax25");
+    auto heightRaster = optionalRaster(config.canopyHeight, "植被高度");
+    // 越界值截断（Vcmax25 0–300，高度 0.01–100 m），只统计植被像元。
+    long long vcmaxClamped = 0, heightClamped = 0;
+    const auto clampRaster = [&](std::vector<float>& raster, float low, float high, long long& count) {
+        for (size_t pixel = 0; pixel < raster.size(); ++pixel) {
+            float& value = raster[pixel];
+            if (!std::isfinite(value) || (value >= low && value <= high)) continue;
+            value = std::clamp(value, low, high);
+            const auto* entry = classes.find(type[pixel]);
+            if (entry && entry->surface == SurfaceKind::Vegetation) ++count;
+        }
+    };
+    clampRaster(vcmaxRaster, 0.0f, 300.0f, vcmaxClamped);
+    clampRaster(heightRaster, 0.01f, 100.0f, heightClamped);
+    if (vcmaxClamped) addRunWarning(std::to_string(vcmaxClamped) + " 个植被像元的 Vcmax25 超出 0–300，已截断");
+    if (heightClamped) addRunWarning(std::to_string(heightClamped) + " 个植被像元的植被高度超出 0.01–100 m，已截断");
+    const bool pixelLeafParameters = !cabRaster.empty() || !cwRaster.empty() || !cdmRaster.empty() || !leafNRaster.empty();
+    {
+        CPLJSONArray given;
+        for (const auto& [name, raster] : {std::pair<const char*, const std::vector<float>*>{"cab", &cabRaster}, {"cw", &cwRaster},
+                                           {"cdm", &cdmRaster}, {"leafN", &leafNRaster}, {"vcmax", &vcmaxRaster},
+                                           {"vegetationHeight", &heightRaster}})
+            if (!raster->empty()) given.Add(name);
+        vegetationSummary.Add("pixelFields", given);
+        vegetationSummary.Add("vcmaxClampedPixels", static_cast<GInt64>(vcmaxClamped));
+        vegetationSummary.Add("heightClampedPixels", static_cast<GInt64>(heightClamped));
+    }
+    if ((pixelLeafParameters || !vcmaxRaster.empty() || !heightRaster.empty()) &&
+        (config.inversion.enabled() || config.assimilation.enabled()))
+        addRunWarning("逐像元植被参数只用于正向成像与能量平衡；反演与同化的观测算子仍按地类参数");
     std::vector<float> latitude, longitude;
     if (config.latitude.present() || config.longitude.present()) {
         latitude = fieldRaster(config.latitude, grid, "纬度", 0, true);
@@ -650,6 +711,13 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     constexpr double cabStep = 2;
     constexpr int cabSamples = 51;
     std::map<int, std::vector<std::array<double, 2>>> leafCabBands;
+    // 2026-12-08：逐像元叶片参数 → 叶片光谱“变体”，键从 kLeafVariantBase 起（地类码 0–255 之后）。
+    // leafKey[像元] 为该像元叶片光谱的键，-1（或数组为空）表示按地类码。
+    constexpr int kLeafVariantBase = 256;
+    std::vector<int> leafKey;
+    const auto leafSpectrumKey = [&](size_t pixel, int code) {
+        return leafKey.empty() || leafKey[pixel] < 0 ? code : leafKey[pixel];
+    };
     std::vector<std::vector<double>> soilBandReflectance(kMoistureSteps + 1);
     std::vector<std::vector<float>> soilBins(kMoistureSteps + 1);
     std::vector<std::vector<std::pair<int, double>>> weights;
@@ -676,21 +744,90 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             // IGBP 1 and 3 are evergreen and deciduous needleleaf forest.
             return config.libertyForNeedleleaf && (code == 1 || code == 3);
         };
+        // 2026-12-08：逐像元叶片参数（Cab、Cw、Cdm、N；NaN 的分量取地类值）。按步长量化去重，每个组合算一次 PROSPECT；
+        // 组合超过 kMaxLeafVariants 时步长加倍重来。越界值截断到 PROSPECT 的有效范围并计数。LIBERTY 针叶地类不用。
+        std::vector<LeafOptics> leafVariants;
+        if (pixelLeafParameters) {
+            constexpr size_t kMaxLeafVariants = 60000;  // 约 60000 次 PROSPECT，单线程几秒
+            double steps[4] = {0.5, 2e-4, 1e-4, 0.02};
+            long long clamped = 0, overridden = 0;
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                std::map<std::array<long long, 4>, int> index;
+                leafKey.assign(grid.size(), -1);
+                leafVariants.clear();
+                clamped = overridden = 0;
+                for (int row = startRow; row < endRow; ++row)
+                    for (int column = startColumn; column < endColumn; ++column) {
+                        const size_t pixel = static_cast<size_t>(row) * grid.width + column;
+                        const auto* entry = classes.find(type[pixel]);
+                        if (!entry || entry->surface != SurfaceKind::Vegetation) continue;
+                        const int code = static_cast<int>(std::lround(type[pixel]));
+                        if (useLiberty(code)) continue;
+                        LeafOptics leaf = entry->leaf;
+                        bool any = false;
+                        const auto take = [&](const std::vector<float>& raster, float& value, float low, float high) {
+                            if (raster.empty() || !std::isfinite(raster[pixel])) return;
+                            any = true;
+                            value = raster[pixel];
+                            if (value < low || value > high) { value = std::clamp(value, low, high); ++clamped; }
+                        };
+                        take(cabRaster, leaf.cab, 0.0f, 150.0f);
+                        take(cwRaster, leaf.cw, 1e-5f, 0.1f);
+                        take(cdmRaster, leaf.cdm, 1e-5f, 0.1f);
+                        take(leafNRaster, leaf.n, 1.0f, 4.0f);
+                        if (!any) continue;
+                        ++overridden;
+                        const std::array<long long, 4> key{std::llround(leaf.cab / steps[0]), std::llround(leaf.cw / steps[1]),
+                                                           std::llround(leaf.cdm / steps[2]), std::llround(leaf.n / steps[3])};
+                        auto [found, inserted] = index.try_emplace(key, static_cast<int>(leafVariants.size()));
+                        if (inserted) {
+                            LeafOptics quantized = leaf;
+                            quantized.cab = static_cast<float>(key[0] * steps[0]);
+                            quantized.cw = static_cast<float>(std::max<double>(key[1] * steps[1], 1e-5));
+                            quantized.cdm = static_cast<float>(std::max<double>(key[2] * steps[2], 1e-5));
+                            quantized.n = static_cast<float>(std::max<double>(key[3] * steps[3], 1.0));
+                            leafVariants.push_back(quantized);
+                        }
+                        leafKey[pixel] = kLeafVariantBase + found->second;
+                    }
+                if (leafVariants.size() <= kMaxLeafVariants) break;
+                for (double& step : steps) step *= 2.0;
+            }
+            if (clamped) addRunWarning(std::to_string(clamped) + " 个像元的叶片参数（Cab 0–150、Cw / Cdm 1e-5–0.1、N 1–4）超出范围，已截断");
+            if (steps[0] > 0.5)
+                addRunWarning("逐像元叶片参数的组合太多，量化步长放宽到 Cab " + format(steps[0], 2) + " μg cm⁻²、Cw " + format(steps[1], 5) +
+                              " cm、Cdm " + format(steps[2], 5) + " g cm⁻²、N " + format(steps[3], 3) + "（叶片光谱按量化后的值计算）");
+            vegetationSummary.Add("leafPixels", static_cast<GInt64>(overridden));
+            vegetationSummary.Add("leafSpectra", static_cast<GInt64>(leafVariants.size()));
+            vegetationSummary.Add("leafClampedPixels", static_cast<GInt64>(clamped));
+            vegetationSummary.Add("cabStep", steps[0]);
+            log("逐像元叶片参数：" + std::to_string(overridden) + " 个像元，量化后 " + std::to_string(leafVariants.size()) +
+                " 组叶片光谱（Cab 步长 " + format(steps[0], 2) + " μg cm⁻²）");
+            if (leafVariants.empty()) leafKey.clear();
+        }
+        std::vector<int> spectrumKeys = leafTypes;
+        for (size_t k = 0; k < leafVariants.size(); ++k) {
+            const int key = kLeafVariantBase + static_cast<int>(k);
+            spectrumKeys.push_back(key);
+            leafReflectance[key];
+            leafTransmittance[key];
+        }
         const leafoptics::ProspectCoefficients leafCoefficients{coeff.nr, coeff.kab, coeff.kw, coeff.kdm, coeff.ks};
         static_assert(kFirstWavelength == leafoptics::firstWavelength);
         static_assert(kSpectralCount == leafoptics::prospectSampleCount);
         ParallelError errorsLeafSpectra;
         #pragma omp parallel for schedule(dynamic, 1)
-        for (int item = 0; item < static_cast<int>(leafTypes.size()); ++item) {
+        for (int item = 0; item < static_cast<int>(spectrumKeys.size()); ++item) {
             if (errorsLeafSpectra.failed()) continue;
             try {
-                const int code = leafTypes[item];
-                const auto& leaf = classes.classes[code].leaf;
-                auto spectrum = useLiberty(code) ? leafoptics::needleSpectrum({})
+                const int code = spectrumKeys[item];
+                const bool variant = code >= kLeafVariantBase;
+                const auto& leaf = variant ? leafVariants[static_cast<size_t>(code - kLeafVariantBase)] : classes.classes[code].leaf;
+                auto spectrum = !variant && useLiberty(code) ? leafoptics::needleSpectrum({})
                     : leafoptics::prospect(leafCoefficients, {leaf.cab, leaf.cw, leaf.cdm, leaf.cs, leaf.n});
                 leafReflectance.at(code) = std::move(spectrum.reflectance);
                 leafTransmittance.at(code) = std::move(spectrum.transmittance);
-                if (config.retrieveCab) {
+                if (config.retrieveCab && !variant) {
                     auto& lut = leafCabBands.at(code);
                     lut.reserve(cabSamples * weights.size());
                     for (int sample = 0; sample < cabSamples; ++sample) {
@@ -704,7 +841,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             } catch (...) { errorsLeafSpectra.capture(); }
         }
         errorsLeafSpectra.rethrow("叶片光谱");
-        for (const int code : leafTypes) {
+        for (const int code : spectrumKeys) {
             if (config.opticalEnabled) {
                 auto& reflectance = leafBandReflectance[code];
                 auto& transmittance = leafBandTransmittance[code];
@@ -1030,7 +1167,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         };
         ebProducts = runPixelEb({ebScene, ebForcing, terrainFields, lai, dem, soilMoisture, spectra, dayOfYear,
                                  &canopyStructures, &rowTables, urbanClasses.empty() ? nullptr : &urbanSpecs,
-                                 urbanBuildingAt, urbanExchangeAt, coneClasses.empty() ? nullptr : &coneEnergyShapes}, components);
+                                 urbanBuildingAt, urbanExchangeAt, coneClasses.empty() ? nullptr : &coneEnergyShapes,
+                                leafKey.empty() ? nullptr : &leafKey, vcmaxRaster.empty() ? nullptr : &vcmaxRaster,
+                                heightRaster.empty() ? nullptr : &heightRaster}, components);
         if (ebProducts.convergenceStatus == stream_engine::EnergyConvergence::Aborted) {
             writePixelEbAbortedReport(config, ebProducts);
             return stream_engine::kEnergyConvergenceAbortExit;
@@ -1349,8 +1488,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                     if (waterOrFill) ++waterPixels;
                     else if (sza >= 90) ++nightPixels;
                     else if (entry->groundKind == GroundKind::Flat || std::isfinite(moisture)) {
-                        const auto& leafR = leafBandReflectance.at(code);
-                        const auto& leafT = leafBandTransmittance.at(code);
+                        const int leafCode = leafSpectrumKey(pixel, code);  // 2026-12-08：逐像元叶片参数的变体
+                        const auto& leafR = leafBandReflectance.at(leafCode);
+                        const auto& leafT = leafBandTransmittance.at(leafCode);
                         try {
                             for (size_t band = 0; band < config.opticalBands.size(); ++band) {
                                 const double ground = entry->groundKind == GroundKind::Flat ? entry->groundReflectance : soilBandReflectance[moistureStep(moisture)][band];
@@ -1567,6 +1707,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     counts.Add("solarFailedPixels", static_cast<GInt64>(solarFailed));
     counts.Add("thermalFailedPixels", static_cast<GInt64>(thermalFailed));
     summary.Add("counts", counts);
+    summary.Add("vegetationParameters", vegetationSummary);
     CPLJSONObject temperatureInfo;
     temperatureInfo.Add("mode", eb ? "eb" : "rt");
     CPLJSONArray products;

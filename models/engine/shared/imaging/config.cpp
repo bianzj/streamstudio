@@ -176,6 +176,30 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     config.type = inputField(surface, "type");
     config.lai = inputField(surface, "lai");
     config.soilMoisture = inputField(surface, "soilMoisture");
+    // 2026-12-08：逐像元植被参数（可选，常数或栅格）。
+    config.cab = inputField(surface, "cab");
+    config.cw = inputField(surface, "cw");
+    config.cdm = inputField(surface, "cdm");
+    config.leafN = inputField(surface, "leafN");
+    config.vcmax = inputField(surface, "vcmax");
+    config.canopyHeight = inputField(surface, "vegetationHeight");  // 不叫 canopyHeight：那是旧树冠三元组的键
+    // 2026-12-08：用户地类参数 classTable：字符串（文件路径）或 {file, entries}。文件不存在等问题不在这里报错，
+    // 由 loadClassTable 写 warning 并沿用内置值（健壮优先）。
+    const auto classTable = root.GetObj("classTable");
+    if (classTable.IsValid()) {
+        if (classTable.GetType() == CPLJSONObject::Type::String) {
+            const std::string file = classTable.ToString();
+            if (!file.empty()) config.classTableFile = pathFromUtf8(inputFile(file));
+        } else if (classTable.GetType() == CPLJSONObject::Type::Object) {
+            const std::string file = classTable.GetString("file", "");
+            if (!file.empty()) config.classTableFile = pathFromUtf8(inputFile(file));
+            const auto entries = classTable.GetObj("entries");
+            if (entries.IsValid() && entries.GetType() != CPLJSONObject::Type::Null)
+                config.classTableEntries = entries.Format(CPLJSONObject::PrettyFormat::Plain);
+        } else {
+            config.retiredOptionWarnings.push_back("classTable 须为文件路径或 {file, entries}，已忽略");
+        }
+    }
     config.dem = inputField(surface, "dem");
     const auto needleLeafModel = surface["needleLeafModel"];
     if (needleLeafModel.IsValid()) {

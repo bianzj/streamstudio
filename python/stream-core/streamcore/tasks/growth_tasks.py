@@ -1182,6 +1182,10 @@ def stream_task(ctx):
             if original_lai.shape != shape:
                 original_lai = None
     codes_valid = np.round(codes[valid]).astype(int)
+    class_table_path = _path(ctx, "classTable")
+    if class_table_path and not class_table_path.is_file():
+        ctx.degrade("class-table-missing", f"地类参数文件 {class_table_path} 不存在，生成的工程不带 classTable（引擎沿用内置地类参数）")
+        class_table_path = None
     projects, comparison = [], []
     for i, d in enumerate(out_dates):
         tag = d.strftime("%Y%m%d")
@@ -1189,14 +1193,27 @@ def stream_task(ctx):
         sm = out["soil_moisture"][i]
         sm = np.where(np.isfinite(sm), sm, float(np.nanmean(sm)) if np.isfinite(sm).any() else 0.25)
         sm_path = write_single(f"soil_moisture_{tag}.tif", np.clip(sm, 0.01, 0.6), f"植被生长模块根区土壤水分 {d}")
-        for key, label in (("canopy_height", "冠层高 m"), ("cover", "植被覆盖度"), ("cab", "叶绿素 μg/cm²"), ("vcmax25", "Vcmax25")):
-            write_single(f"{key}_{tag}.tif", out[key][i], f"植被生长模块 {label} {d}")
+        # 植被参数栅格：不模拟的像元（branch 0）与无叶像元为 NaN，引擎对 NaN 按地类参数。
+        simulated = branch > 0
+        vegetation_paths = {}
+        for key, engine_key, label in (("canopy_height", "vegetationHeight", "植被高度 m"), ("cab", "cab", "叶绿素 μg/cm²"),
+                                       ("cw", "cw", "等效水厚 cm"), ("cdm", "cdm", "干物质 g/cm²"), ("vcmax25", "vcmax", "Vcmax25"),
+                                       ("cover", None, "植被覆盖度")):
+            values = np.where(simulated, out[key][i], np.nan)
+            path = write_single(f"{key}_{tag}.tif", values, f"植被生长模块 {label} {d}")
+            if engine_key:
+                vegetation_paths[engine_key] = path
         new = copy.deepcopy(project)
         _project_paths_absolute(new.get("scene"), base)
         sc = new["scene"]
         sc.setdefault("surface", {})
         sc["surface"]["lai"] = {"file": str(lai_path)}
         sc["surface"]["soilMoisture"] = {"file": str(sm_path)}
+        if p.get("vegetationParameters", True):
+            for engine_key, path in vegetation_paths.items():
+                sc["surface"][engine_key] = {"file": str(path)}
+        if class_table_path:
+            sc["classTable"] = {"file": str(class_table_path)}
         temperature = sc.get("temperature") or {}
         if temperature.get("mode") == "eb":
             pack_file = ((temperature.get("era5") or {}).get("pack"))
@@ -1217,8 +1234,10 @@ def stream_task(ctx):
         out_root = sc.get("outputRoot") or "output"
         sc["outputRoot"] = str((ctx.output_dir / f"stream_{tag}").resolve()) if not Path(out_root).is_absolute() else out_root
         new["name"] = f"{project.get('name', 'STREAM')} · 植被生长 {d}"
-        new["description"] = (f"由植被生长模块（growth.stream）从 {project_path.name} 生成：LAI 与土壤水分来自植被生长模块在 {d} 的状态"
-                              f"（气象 {Path(weather_path).name}），其余设置不变。" + (" EB 的土壤水分来源改为用户栅格。" if temperature.get("mode") == "eb" else ""))
+        new["description"] = (f"由植被生长模块（growth.stream）从 {project_path.name} 生成：LAI 与土壤水分"
+                              + ("、叶片参数（Cab、Cw、Cdm）、Vcmax25 与植被高度" if p.get("vegetationParameters", True) else "")
+                              + f"来自植被生长模块在 {d} 的状态（气象 {Path(weather_path).name}），其余设置不变。"
+                              + (" EB 的土壤水分来源改为用户栅格。" if temperature.get("mode") == "eb" else ""))
         new["growth"] = {"task": "growth.stream", "date": d.isoformat(), "sourceProject": str(project_path), "weather": str(weather_path),
                          "branches": counts}
         target = ctx.output_dir / f"project_{tag}.json"
@@ -1242,8 +1261,10 @@ def stream_task(ctx):
     ctx.result.update({"model": "STREAM", "mode": "stream-project", "sourceProject": str(project_path), "pixels": int(valid.sum()),
                        "branches": counts, "dates": [d.isoformat() for d in out_dates], "projects": projects, "latitude": latitude,
                        "weather": str(weather_path),
-                       "notes": "引擎按地类从 classes.json 取叶片光学（Cab、Cw、Cdm、N）与光合（Vcmax）参数，暂不能逐像元输入；"
-                                "生成的 cab / vcmax25 栅格只作参考，未写进工程。"})
+                       "vegetationParameters": bool(p.get("vegetationParameters", True)),
+                       "classTable": str(class_table_path) if class_table_path else None,
+                       "notes": "工程的 surface.cab / cw / cdm / vcmax / vegetationHeight 为逐像元植被参数（NaN 像元由引擎按地类参数）；"
+                                "叶片结构参数 N 与其他参数按地类（可用 classTable 改）。"})
 
 
 # ---------------------------------------------------------------------------

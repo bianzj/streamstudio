@@ -135,6 +135,13 @@ struct ImageConfig {
     std::filesystem::path outputDir, dataDir;
     double overpass = 0;  // seconds since 1970-01-01 UTC
     Field type, lai, soilMoisture, dem, latitude, longitude, vza, vaa;
+    // 2026-12-08：逐像元植被参数（常数或栅格；NaN / 缺省的像元用地类参数）。叶片 PROSPECT 的 Cab（μg cm⁻²）、
+    // Cw（cm）、Cdm（g cm⁻²）、结构参数 N，光合 Vcmax25（μmol m⁻² s⁻¹）与植被高度（m，surface.vegetationHeight）。叶片参数用于光学成像与
+    // 能量平衡的短波，Vcmax 与冠层高度用于能量平衡；反演与同化的观测算子仍按地类参数。
+    Field cab, cw, cdm, leafN, vcmax, canopyHeight;
+    // 2026-12-08：用户地类参数（classTable.file / classTable.entries），按地类码深度合并到内置 classes.json。
+    std::filesystem::path classTableFile;
+    std::string classTableEntries;
     bool libertyForNeedleleaf = false;
     // BSM soil brightness of this scene; <= 0 keeps classes.json. The table holds one global value (0.25, the
     // TiRT template setting), which is far too dark for bright arid targets such as the Heihe Gobi.

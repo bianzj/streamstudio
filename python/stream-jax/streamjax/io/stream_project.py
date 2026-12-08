@@ -354,6 +354,14 @@ def _layout(project, read, solar_angles):
     geometry = (sza, saa, vza, vaa)
     terrain = surface.get("terrain") or {}
     terrain_mode = terrain.get("mode", "none")
+    # 2026-12-08: the engine accepts per-pixel vegetation parameters (surface.cab / cw / cdm / leafN / vcmax /
+    # vegetationHeight) and a user class table (scene.classTable). StreamJAX keeps the built-in class parameters; the
+    # engine's own inversion and assimilation operators do the same, so only say so.
+    ignored = [key for key in ("cab", "cw", "cdm", "leafN", "vcmax", "vegetationHeight") if surface.get(key)]
+    if ignored or scene.get("classTable"):
+        warnings.warn("per-pixel vegetation parameters (" + ", ".join(ignored or ["-"]) + ") and scene.classTable are not "
+                      "used by StreamJAX; the built-in class parameters are used, as in the engine's inversion and assimilation",
+                      stacklevel=2)
     if terrain_mode in ("facet", "composite"):
         slope, aspect = dem_orientation(surface.get("dem"), grid, project.path.parent, lat)
         return geometry, (slope, aspect, np.zeros(grid.shape)), "facet", 0.0, location

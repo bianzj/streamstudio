@@ -2872,6 +2872,8 @@ lapseRate()                     气温递减率（缺省 0.0065 K m-1，元数�
 
 `ImageConfig`（config.h:110-196）按“场景栅格、土壤亮度、区域、波段、温度来源、EB 强迫与地形、TIRTEB 对齐的能量平衡选项、发射率与土壤热参数、迭代与起转”分组；关键枚举为 `TemperatureMode { Rt, Eb }`、`TerrainRadiation { None, Single, Facet, Cones }`（2026-12-06 起；原 `Hill`、`Ridge` 已去掉，旧配置换算成 `Cones`）、`ObservationKind`、`InversionTarget`、`AssimilationObservation`。
 
+2026-12-08：地类表加载改为 `loadClassTable(file, ClassTableOverlay, warnings, applied)`（内置表 + 用户 `classTable` 逐项深度合并，每项合并后完整解析一遍，不通过的跳过）；`ImageConfig` 新增逐像元植被参数 `cab`、`cw`、`cdm`、`leafN`、`vcmax`、`canopyHeight`（配置键 `surface.vegetationHeight`）与 `classTableFile` / `classTableEntries`；image.cpp 把逐像元叶片参数量化成叶片光谱“变体”（键 256 起，`leafKey[像元]`），光学成像与 `PixelEbInputs::leafKeys / vcmax / canopyHeight` 共用；反演与同化仍按地类码。
+
 `readImageConfig(path)`（config.cpp:89-558）的解析顺序即其代码顺序：基本路径与过境时刻（`kind = stream-image-config`、`schemaVersion = 2`）→ `surface`（类型、LAI、土壤水分、DEM、`terrain`、`soilBrightness`、经纬度）→ `view` → `region` → `optical/thermal` 波段 → `inversion` → `assimilation` → `temperature`（`eb` 或 `rt`）→ 发射率共用块 → `skyLongwave` → 常数几何范围检查 → `threads`。设计约束有三条：数值字段必须是 JSON 数字，使用 `numberOr/integerOr` 严格读取，字符串、布尔或对象报错（config.cpp:30-51）；GDAL 的 `GetDouble` 会把非数值静默当作 0，所以新增数值字段不要直接用它；`temperature.energy` 下的发射率与 Hapke 项在 EB 与 RT 两种模式下都读取（config.cpp:495-525），而 `diffuseFraction` 在 RT 模式不接受 −1（:497-505）。同化与反演互斥（config.cpp:344），至少要启用光学、热红外、反演或同化之一（:348）。`threads` 缺省 0 表示不调用 `omp_set_num_threads`（image.cpp:194-196）。
 
 #### 7.6.4 image.cpp：runImage 的结构
