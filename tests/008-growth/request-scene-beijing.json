@@ -1,0 +1,22 @@
+{
+    "kind": "stream-python-request",
+    "schemaVersion": 1,
+    "task": "growth.scene",
+    "outputDir": "output/scene-beijing",
+    "inputs": {
+        "landCover": {
+            "file": "../006-landsat-beijing-eb/inputs/type.tif"
+        }
+    },
+    "parameters": {
+        "weather": "inputs/weather_beijing_2018-2019_nasa-power.csv",
+        "latitude": 40.0,
+        "elevation": 100,
+        "outputDates": [
+            "2019-04-15",
+            "2019-06-01",
+            "2019-08-15",
+            "2019-10-15"
+        ]
+    }
+}

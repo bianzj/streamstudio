@@ -141,6 +141,8 @@ C:\work\miniconda\python.exe -X utf8 -B tools\sync-ls4t.py --check    :: 只比�
 | `growth.crop` | numpy | — | 点模式只用 numpy；栅格模式读写 GeoTIFF 要 GDAL（没有时 `streamcore.geotiff` 退回 .npy）。未做逐库拦截的动态核对 |
 | `growth.orchard` | numpy | — | 同 `growth.crop` |
 | `growth.forest` | numpy | — | 3-PG 是自有实现 |
+| `growth.grass`、`growth.scene` | numpy | — | 同 `growth.crop` |
+| `growth.stream` | numpy、GDAL | — | 读影像工程的地表类型栅格 |
 
 GDAL 的处理：栅格任务的常规输入是 GeoTIFF，读入要 GDAL，所以都声明 `osgeo`。`streamcore.geotiff` 在没有 GDAL 时只能读写 `.npy`——命令行直接运行（不检查就绪）时这条路还能用，服务端则按“缺 osgeo”处理。
 
@@ -191,6 +193,9 @@ GDAL 的处理：栅格任务的常规输入是 GeoTIFF，读入要 GDAL，所�
 | `growth.crop` | 作物生长（STREAM 植被生长模块） | `streamgrowth.cropgrow`（作物分支，自有）；点模式或栅格（逐像元）模式；见 3.6 | 无 |
 | `growth.orchard` | 果园生长（STREAM 植被生长模块） | `streamgrowth.orchard`（果园分支，自有）；点模式或栅格模式；见 3.6.2 | 无 |
 | `growth.forest` | 森林生长（STREAM 植被生长模块 · 3-PG） | `streamgrowth.threepg`（森林分支，自有实现，逐像元向量化，与 r3PG 对照一致）；点模式或栅格模式；见 3.6.3 | 无 |
+| `growth.grass` | 草地生长（STREAM 植被生长模块） | `streamgrowth.grass`（草地分支：草本、灌丛）；见 3.6.4 | 无 |
+| `growth.scene` | 整景植被生长 | `streamgrowth.scene`：按土地覆盖把像元分派到四个分支；见 3.6.6 | 无 |
+| `growth.stream` | 植被生长 → STREAM 影像模拟 | 读影像工程，生成 LAI、土壤水分栅格与新的影像工程；见 3.6.6 | 无 |
 
 组分温度任务没有版本或方法参数，也不接受外部给定的权重矩阵：权重由 LAI、组分发射率与各视角几何按参考算法自己的辐射模型计算（3.5 节）。
 
@@ -337,19 +342,22 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 命中缓存后的几秒钟主要是读写栅格和算权重。`inv.lsct3` 的核用了全部 128 个逻辑核；`inv.lsct2` 的 LS4T 批处理核单线程，约 0.6–1.4 μs/像元。`.packaging/python` 里没有 numba（不随包带），那里走的是回退路径：120×90 的四个合成景耗时 5–22 s（与上表的每像元时间一致），`degraded` 里有 `scene-kernel-unavailable`，产品与开发机整景核的结果相比状态相同、温度最多差 float32 的一个末位（大面积越界的 `inv.lsct3` 有 9 / 9454 个窗口是上面说的 SLSQP 不收敛）。没有用真实 SLSTR 景测过。
 
-### 3.6 STREAM 植被生长模块：作物、果园、森林（2026-12-08）
+### 3.6 STREAM 植被生长模块：作物、果园、森林、草地与整景（2026-12-08）
 
-经过：2026-12-08 先接了 WOFOST（经 PCSE）+ SAFY 降级 + 3-PG；同日用户定改为**自己的植被生长模块**——WOFOST、LINTUL / SAFY、3-PG 各取所长，补上引擎需要而它们都不给的量（株高、茎 / 穗面积、枯叶面积、Cab、Vcmax25、Cw、Cdm），不依赖 PCSE（EUPL）和来源不明的参数文件，安装包里能跑。随后用户定了**至少要有**的种类：作物 玉米、水稻、小麦、大豆；植被 棉花、果园；林地 栎类、杉木、杨树、马尾松、桉树。三个分支、三个任务：
+经过：2026-12-08 先接了 WOFOST（经 PCSE）+ SAFY 降级 + 3-PG；同日用户定改为**自己的植被生长模块**——WOFOST、LINTUL / SAFY、3-PG 各取所长，补上引擎需要而它们都不给的量（株高、茎 / 穗面积、枯叶面积、Cab、Vcmax25、Cw、Cdm），不依赖 PCSE（EUPL）和来源不明的参数文件，安装包里能跑。随后用户定了**至少要有**的种类：作物 玉米、水稻、小麦、大豆；植被 棉花、果园；林地 栎类、杉木、杨树、马尾松、桉树。之后补了草地分支，并加了整景入口与对接 STREAM 影像模拟的任务。四个分支、六个任务：
 
 | 分支 | 任务 | ①推荐（默认） | 已标定 | ③只在代码里 / 不做 |
 |---|---|---|---|---|
 | 作物（一年生） | `growth.crop` | 作物分支 `streamgrowth.cropgrow` | 小麦（冬、春）、玉米（夏、春）、水稻（单季、东北粳稻、双季早 / 晚）、大豆（春、夏）、棉花 | `streamgrowth.wofost`：经 PCSE 调用 WOFOST 7.2，只用来核对物候实现；SAFY 已并入（同一种光能利用率碳来源），模块删除。AquaCrop、DSSAT、APSIM 不接 |
 | 果园（多年生果树） | `growth.orchard` | 果园分支 `streamgrowth.orchard` | 苹果（黄土高原）、柑橘（赣南脐橙） | — |
 | 森林 | `growth.forest` | 森林分支 3-PG `streamgrowth.threepg`（逐像元向量化，点 / 栅格） | 杉木、马尾松、桉树（尾巨桉）、杨树（欧美杨）、栎类（蒙古栎）；另有蓝桉、欧洲赤松、欧洲山毛榉（与 r3PG 对照用） | r3PG（GPL）只作对照；个体树模型、LPJ-GUESS / Biome-BGC 不接 |
+| 草地（多年生草本、灌丛） | `growth.grass` | 草地分支 `streamgrowth.grass` | 典型草原（锡林浩特）、高寒草甸（海北）、灌丛、湿地草本、城市草坪（北京） | — |
+| 整景 | `growth.scene` | `streamgrowth.scene`：按土地覆盖（缺省 IGBP）把像元分派到四个分支 | — | — |
+| 对接影像模拟 | `growth.stream` | 读影像工程，生成 LAI、土壤水分栅格与新的影像工程 | — | — |
 
 ②备选（计划）：作物与果园的碳来源改用引擎逐日 GPP 的“耦合模式”。
 
-三个分支共用：`weather`（气象读取）、`atmosphere`（日长、FAO-56 参考蒸散）、`soilwater`（根区水桶，作物、果园共用）、`soils`（土壤质地分级）。
+各分支共用：`weather`（气象读取）、`atmosphere`（日长、FAO-56 参考蒸散）、`soilwater`（根区水桶，作物、果园、草地共用）、`soils`（土壤质地分级）。
 
 #### 3.6.1 作物分支
 
@@ -390,7 +398,7 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 | | 点模式（没有栅格输入） | 栅格模式（给了任一栅格输入） |
 |---|---|---|
 | 输入 | 全部是参数 | 另可给栅格：`sowingOffsetDays`（相对 `startDate` 的播种偏移天数）、`wiltingPoint`、`fieldCapacity`、`saturation`、`rootingDepthCm`、`initialWaterFraction`、`rueScale`、`mask`；第一个栅格定义网格，NaN 用参数缺省值 |
-| 产品 | `crop_daily.csv`（逐日，见 `streamgrowth.crop.STATE_COLUMNS`）；`stream_states.json`（schemaVersion 3：3.6.4 的共用字段，另有 `dvs`、`stemAreaIndex`、`earAreaIndex` 与 `keyDates`） | 按输出日期（`outputDates`，缺省从播种起每 `outputIntervalDays` = 10 天，去掉全部收获之后的日子）的多波段 GeoTIFF：`lai`、`lai_senescent`、`green_area_index`、`cover`、`canopy_height`、`soil_moisture`、`dvs`、`cab`、`vcmax25`、`stage`；`key_dates.tif`（出苗、开花、成熟、收获距 `startDate` 的天数）、`yield.tif`（干重、标准含水率产量、地上生物量、最大 LAI；棉花另有皮棉）、`status.tif`（0 成熟、1 未成熟、2 失败、255 掩膜外）、`scene_mean.csv` |
+| 产品 | `crop_daily.csv`（逐日，见 `streamgrowth.crop.STATE_COLUMNS`）；`stream_states.json`（schemaVersion 3：3.6.5 的共用字段，另有 `dvs`、`stemAreaIndex`、`earAreaIndex` 与 `keyDates`） | 按输出日期（`outputDates`，缺省从播种起每 `outputIntervalDays` = 10 天，去掉全部收获之后的日子）的多波段 GeoTIFF：`lai`、`lai_senescent`、`green_area_index`、`cover`、`canopy_height`、`soil_moisture`、`dvs`、`cab`、`vcmax25`、`stage`；`key_dates.tif`（出苗、开花、成熟、收获距 `startDate` 的天数）、`yield.tif`（干重、标准含水率产量、地上生物量、最大 LAI；棉花另有皮棉）、`status.tif`（0 成熟、1 未成熟、2 失败、255 掩膜外）、`scene_mean.csv` |
 | `summary.json` 的 `result` | 关键日期、产量（干重与标准含水率）、产品（皮棉）、地上生物量、收获指数、最大 LAI、蒸腾 / 土壤蒸发 / 灌溉 / 降水总量、水分管理、所用参数 | 像元数、成熟 / 失败像元数、产量的均值与范围 |
 
 #### 3.6.2 果园分支
@@ -425,9 +433,9 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 - **与作物 / 果园分支对齐（2026-12-08）**：
   - 同一份逐日气象驱动（逐日按月聚合；也可直接给逐月表）。
-  - 输出逐日：月末状态在相邻两个月末之间按日线性插值，落叶树的展叶、落叶因此分摊在 `leafgrow` / `leaffall` 那个月；水分胁迫（3-PG 的 fSW）与物候阶段取日期所在月。物候阶段：常绿树 `evergreen`（常绿）；落叶树 `leaf-out`（展叶）、`leaf-on`（有叶期）、`leaf-fall`（落叶）、`leafless`（无叶期）。
+  - 输出逐日：月末状态在相邻两个月末之间按日线性插值；水分胁迫（3-PG 的 fSW）取日期所在月。落叶树有逐日气象时展叶、落叶按日：每年 1 月 1 日起 > `TBASE_LEAF`（5 °C）的积温到 `GDD_LEAF_START` 开始展叶、到 `GDD_LEAF_FULL` 展完，9 月起日长短于 `DL_FALL` 或最低气温低于 `T_FALL` 时开始落叶、`FALL_DAYS` 天落完；LAI = 夏季叶量（无叶期取 3-PG 记下的展叶欠账）按月插值 × 逐日叶量比例（缺省 120 / 400 °C·d、11 h、−2 °C、30 天；杨树 60 / 250 °C·d、10.3 h）。这只改输出的叶量与物候阶段，3-PG 的生长仍按 `leafgrow` / `leaffall` 月。只有逐月气象表时按月插值、阶段取所在月，写 `forest-monthly-phenology`。物候阶段：常绿树 `evergreen`（常绿）；落叶树 `leaf-out`（展叶）、`leaf-on`（有叶期）、`leaf-fall`（落叶）、`leafless`（无叶期）。
   - 土壤水分换成与作物分支同口径的根区体积含水量：凋萎点 + (ASW / ASWmax) × (田间持水量 − 凋萎点)，凋萎点、田间持水量按 `soilTexture`（缺省 medium）或 `wiltingPoint`、`fieldCapacity`；`waterLimited = false` 时为 null。
-  - 字段与作物、果园分支统一（3.6.4 的共用字段）；森林的枯叶 LAI 为 0（落叶直接进凋落物）。
+  - 字段与作物、果园分支统一（3.6.5 的共用字段）；森林的枯叶 LAI 为 0（落叶直接进凋落物）。
 - **点模式**（没有栅格输入）：`forest_monthly.csv`（逐月林龄、株数、胸径、树高、冠幅、冠长、枝下高、树冠覆盖度、LAI、断面积、材积、叶 / 干 / 根生物量、GPP / NPP、蒸散与蒸腾、土壤可用水、修正因子、自疏与死亡株数，内容不变）、`forest_daily.csv`（逐日：物候、LAI、枯叶 LAI、树高、覆盖度、根区含水量、水分胁迫、株数、胸径、冠幅、冠长、枝下高、材积、地上生物量、Cab、Vcmax25、Cdm、Cw、N）、`stream_states.json`（schemaVersion 3，逐日：共用字段，另有 `stemsPerHa`、`dbhCm`、`crownDiameterM`、`crownLengthM`、`crownBaseM`、`volumeM3Ha`、`aboveGroundTHa`）。
 - **栅格模式**（给了任一栅格输入）：栅格输入 `standAge`、`stemsPerHa`、`dbhCm` / `stemBiomass`、`lai` / `foliageBiomass`、`rootBiomass`、`fertility`、`aswMaxMm`、`aswInitialMm`、`wiltingPoint`、`fieldCapacity`、`speciesId`、`mask`；第一个栅格定义网格，NaN 用同名参数（参数也没有时按起始林分的缺省值）。树种编号图 `speciesId` 的含义由 `speciesCodes`（如 `["1:杉木", "2:马尾松"]`）给出，编号缺失或不认识的像元用 `species` 参数并写 `species-id-default`；按树种分组、每组按 `chunkPixels`（缺省 20 万）分批计算。只记录输出日期前后的月末状态。产品：按输出日期（`outputDates`，缺省为每年盛夏——北半球 7 月 1 日、南半球 1 月 1 日——加最后一个月末）的多波段 GeoTIFF `lai`、`canopy_height`、`cover`、`soil_moisture`、`stage`、`dbh`、`stems`、`crown_diameter`、`volume`、`cab`、`vcmax25`，`status.tif`（0 正常、2 失败、255 掩膜外）、`scene_mean.csv`。
 - `startYear` / `endYear` 只用一段气象（如一个轮伐期）。
@@ -445,19 +453,46 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 - 时间约定与 r3PG 相同：第一个月输出初始状态；年龄相关参数用月初年龄；生产用上月末的 LAI；月日数不分闰年。落叶树落叶月起叶全部凋落（记为欠账），无叶期不生长、不周转；展叶月按欠账长出新叶，欠账从 NPP 扣还——所以落叶树要给**夏季**叶量或 LAI，给 0 时按 LAI = 3 × 郁闭进度起算并写 `stand-deciduous-foliage`。
 - 起始林分各项都可缺（按胸径 10 cm、LAI = 3 × 郁闭进度、根 = 干的 25% 起算并标注）；树种没有树高 / 冠幅 / 冠长异速关系时用经验式（冠幅由林内树冠覆盖度 0.75 反推），写 `degraded`；栅格模式里这些缺省按像元数汇总成一条（如“（616 个像元）”）。林龄截到 0.1–500 年、株数截到 1–10⁵ 株/ha、最大可用水至少 1 mm；单个像元出现非有限值或株数为 0 时只让该像元失败。
 
-#### 3.6.4 共用输出字段、气象与健壮性
+#### 3.6.4 草地分支
 
-**共用输出字段**（2026-12-08 对齐）：三个分支的 `stream_states.json` 都是 schemaVersion 3、逐日（`timeStep: "day"`），`branch` 为 `crop` / `orchard` / `forest`，`fields` 里写明每个字段。共用字段：
+`streamgrowth/grass.py`（多年生草本与灌丛），逐日、逐像元向量化，可连续多年，与作物分支共用根区水桶：
 
-| 字段 | 作物 | 果园 | 森林 |
+| 部分 | 做法 |
+|---|---|
+| 物候 | 每年 1 月 1 日（南半球 7 月 1 日）起 > `TBASE` 的积温到 `GDD_GREEN` 返青；8 月起日长短于 `DL_SEN`、最低气温低于 `T_SEN`、或返青后积温超过 `GDD_SEN_MAX` 时枯黄；绿叶 LAI < 0.05 休眠 |
+| 返青 | 根与储藏库把最多 `FRES_GREEN` 转成新叶，返青 LAI = `LAI_GREEN0` |
+| 碳来源 | 0.5 × 辐射 × (1 − e^(−K·LAI)) × `RUE` × 白天温度、CO2、水分修正 × 管理系数 |
+| 分配 | 生长期 `FL` 进绿叶，其余进根与储藏库（保留 `RES_EFF`，日周转 `RES_TURN`） |
+| 衰老与立枯物 | 叶片相对死亡率取老化、遮荫、水分胁迫、枯黄期四者最大；枯叶按 `KDET` 倒伏，立枯物按 `DEAD_AREA` 计入枯叶 LAI |
+| 管理 | 放牧 `grazing`（每天取食绿叶比例）、刈割（`mowIntervalDays` 或 `mowingDates`，割到 `LAI_CUT`） |
+| 灌丛 | 常绿部分 `LAI_EVERGREEN`、枝干面积 `WAI`、固定高度 `HEIGHT_WOODY` |
+| 结构与生化 | 草层高 = `HMAX` × (地上生物量 / `W_HMAX`)^0.5；覆盖度 1 − e^(−0.5·(LAI + 0.5·(枯叶 + 枝干)))；Cab、Vcmax25 随返青上升、随枯黄下降 |
+
+参数在 `streamgrowth/data/grass_parameters.json`（中文别名：典型草原、高寒草甸、灌丛、湿地、城市草坪等），按典型物候与地上生物量量级标定：
+
+| 键 | 类型（代表站点） | 返青 / 枯黄目标 | 峰值 LAI / 地上生物量目标 |
 |---|---|---|---|
-| `date`、`stage`、`stageName` | 生育期（按 DVS 分段） | 休眠、萌芽-盛花、果实发育、采收后、落叶 | 常绿；展叶、有叶期、落叶、无叶期 |
-| `lai`、`laiSenescent` | 绿叶 / 枯叶 LAI | 叶 / 枯叶 LAI（地面尺度） | 林分 LAI；枯叶为 0 |
-| `canopyHeightM` | 株高 | 树高 | 平均树高 |
-| `cover` | 1 − e^(−0.5·GAI)（天顶方向、球形叶角） | 树冠投影覆盖度 | 树冠投影覆盖度 |
-| `soilMoisture` | 根区体积含水量 | 同左 | 3-PG 可用水换算的根区体积含水量 |
-| `waterStress` | 实际 / 潜在蒸腾 | 同左 | fSW |
-| `cab`、`vcmax25`、`cdm`、`cw`、`prospectN` | 按 DVS 的经验关系 | 随新叶成熟 / 落叶变化 | 按功能型典型值，Cdm 由比叶面积换算 |
+| `grass-temperate` | 典型草原（锡林浩特） | 04-25 / 09-15 | 1.1 / 1.6 t/ha |
+| `grass-alpine` | 高寒草甸（海北，3200 m） | 05-10 / 09-10 | 2.5 / 3.2 t/ha（放牧前） |
+| `shrub` | 温带灌丛（北京） | 04-10 / 10-01 | 2.5 |
+| `wetland` | 湿地草本（北京，水分饱和） | 04-05 / 10-05 | 4.0 / 12 t/ha |
+| `lawn` | 城市草坪（北京，灌溉、每 15 天修剪） | 03-25 / 10-25 | 2.5 |
+
+点模式输出 `grass_daily.csv`、`grass_seasons.csv`（逐年返青、枯黄、休眠日期，峰值 LAI 与地上生物量、生产量、蒸腾、降水）、`stream_states.json`（共用字段，另有 `woodyAreaIndex`、`agbKgHa`）；整景用 `growth.scene`。状态码：0 休眠、1 返青-生长、2 枯黄、5 失败。
+
+#### 3.6.5 共用输出字段、气象与健壮性
+
+**共用输出字段**（2026-12-08 对齐）：四个分支的 `stream_states.json` 都是 schemaVersion 3、逐日（`timeStep: "day"`），`branch` 为 `crop` / `orchard` / `forest` / `grass`，`fields` 里写明每个字段。共用字段：
+
+| 字段 | 作物 | 果园 | 森林 | 草地 |
+|---|---|---|---|---|
+| `date`、`stage`、`stageName` | 生育期（按 DVS 分段） | 休眠、萌芽-盛花、果实发育、采收后、落叶 | 常绿；展叶、有叶期、落叶、无叶期 | 休眠、返青-生长、枯黄 |
+| `lai`、`laiSenescent` | 绿叶 / 枯叶 LAI | 叶 / 枯叶 LAI（地面尺度） | 林分 LAI；枯叶为 0 | 绿叶 / 立枯物 LAI |
+| `canopyHeightM` | 株高 | 树高 | 平均树高 | 草层高（灌丛为固定高度） |
+| `cover` | 1 − e^(−0.5·GAI)（天顶方向、球形叶角） | 树冠投影覆盖度 | 树冠投影覆盖度 | 同作物 |
+| `soilMoisture` | 根区体积含水量 | 同左 | 3-PG 可用水换算的根区体积含水量 | 根区体积含水量 |
+| `waterStress` | 实际 / 潜在蒸腾 | 同左 | fSW | 实际 / 潜在蒸腾 |
+| `cab`、`vcmax25`、`cdm`、`cw`、`prospectN` | 按 DVS 的经验关系 | 随新叶成熟 / 落叶变化 | 按功能型典型值，Cdm 由比叶面积换算 | 随返青、枯黄变化 |
 
 栅格产品的文件名也统一：`lai.tif`、`lai_senescent.tif`、`canopy_height.tif`、`cover.tif`、`soil_moisture.tif`、`cab.tif`、`vcmax25.tif`、`stage.tif`、`status.tif`（作物另有 `green_area_index`、`dvs`、`key_dates`、`yield`；果园另有 `fruit_fresh`、`fruit_yield`、`bloom_doy`、`harvest_doy`；森林另有 `dbh`、`stems`、`crown_diameter`、`volume`）。状态码各分支不同（见各分支说明）。
 
@@ -466,11 +501,33 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 **健壮性**：某个像元出现非有限值只让该像元失败（`status.tif` = 2），其余照常；水量平衡整体出错时按 `potential` 重跑并写 `water-balance-failed`；播种偏移超出气象时段、土壤常数不满足 凋萎点 < 田间持水量 < 饱和、格式不对的灌溉事件 / 采收日、气象时段外的灌溉 / 输出 / 收获日期、不认识的作物 / 果树 / 树种 / 覆盖参数，都改用缺省、通用参数或忽略并标注。播种日期早于气象起点、掩膜后没有像元、`startYear` / `endYear` 里不足两个月气象时任务失败并说明原因。
 
-`stream_states.json` 与栅格产品**还没有接到工程**（没有自动写进 PixelRT/PixelEB 的 LAI、三维植株阶段或树冠尺寸），这是后续工作。
+#### 3.6.6 整景与对接 STREAM 影像模拟
 
-#### 3.6.5 验证（2026-12-08）
+**引擎里原来就有的部分**（`models/engine/shared/imaging`、`resources/stream/classes.json`；见 [用户手册](user-manual.md) 5.2）：影像工程的地表输入是**地表类型（IGBP 0–17）栅格 + 逐像元 LAI（必填）+ 土壤水分（可选，EB 缺省取气象强迫的 `swvl1`）+ DEM**；冠层高度、叶宽、叶片光学（Cab、Cw、Cdm、Cs、N）、光合（C3 / C4、Vcmax、Ball-Berry 斜率）和地面参数都**按地类**从 `classes.json` 取，不能逐像元输入；EB 只在过境时刻前几个小时求解瞬时能量平衡与叶片光合（三维 VoxelEB 另输出瞬时 GPP / NPP）。引擎**没有**任何随时间的植被生长、物候或碳累积；同化模块能把 LAI、土壤水分作为控制量用观测订正。所以植被生长模块与引擎的接口就是**逐像元的 LAI 与土壤水分**：生长模块给出某天的 LAI、土壤水分，引擎在那一天成像与求能量平衡。
 
-开发机 miniconda Python 3.11；对照与标定脚本在 `C:\work\streamsim\scratch\growth\`（`calibrate.py`、`calibrate_orchard.py`、`calibrate_forest.py`、`compare_pheno_pcse.py`、`compare_3pg*.py`、`compare_vector_3pg.py`、`check_forest_raster_point.py`、`compare_baseline.py`、`robust_check.py`、`robust_forest.py`），不入库。
+**`growth.scene`（整景）**：按土地覆盖栅格（缺省 IGBP，与影像工程地表类型同一套编码）把每个像元分派到四个分支，同一景共用一个站点的逐日气象，在输出日期写统一字段的栅格：`lai`、`lai_senescent`、`canopy_height`、`cover`、`soil_moisture`、`water_stress`、`cab`、`vcmax25`、`stage`，以及 `branch.tif`（0 不模拟、1 作物、2 果园、3 森林、4 草地）、`class_rules.csv`、`class_mean.csv`。
+
+| IGBP | 地类 | 缺省规则 |
+|---|---|---|
+| 1、2 | 常绿针叶 / 阔叶林 | 森林（功能型：杉木 / 桉树参数） |
+| 3、4、5 | 落叶针叶林、落叶阔叶林、混交林 | 森林（栎类参数；暂无落叶松参数） |
+| 6、7、8 | 灌丛、木本稀树草原 | 草地分支 · 灌丛 |
+| 9、10 | 稀树草原、草地 | 草地分支 · 典型草原 |
+| 11 | 永久湿地 | 草地分支 · 湿地 |
+| 12 | 农田 | 作物 · 冬小麦（10-10 播）–夏玉米（06-15 播）轮作 |
+| 14 | 农田与自然植被镶嵌 | 同上，植被比例 0.6 |
+| 13 | 城市 | 草地分支 · 城市草坪，绿地比例 0.3（STREAM 把城市按不透水地面 + 绿地冠层，LAI 是像元平均的绿地冠层） |
+| 0、15、16、17、18、255 | 未分类、冰雪、裸地、水体、填充 | 不模拟：LAI 0，土壤水分取模拟像元的全景平均（水体取饱和） |
+
+`classMap` 覆盖或补充规则：`"代码=分支:类型"`，作物写播种季（`"12=crop:wheat@10-10,maize@06-15"` 按月-日每年重复，`"12=crop:maize-spring@2019-05-01"` 只种一季），`"20=orchard:apple"`、`"4=forest:杨树"`、`"10=grass:高寒草甸"`、`"16=none"`；末尾 `*比例` 是像元内植被比例（LAI、枯叶 LAI、覆盖度按它缩放）。作物像元在每个输出日期取最近一个已开始的季节，季间为休闲地（LAI 0）。森林起始林分可给栅格 `standAge`、`stemsPerHa`、`dbhCm`、`forestLai`（缺省 30 年、1000 株、18 cm、夏季 LAI 3.5），土壤可给 `wiltingPoint`、`fieldCapacity`、`saturation`、`rueScale` 栅格。格式不对的规则汇总成一条 `class-map-invalid`、没有规则的代码按不模拟（`class-unknown`）、某个分支整体出错时只让那些像元为 NaN（`branch-failed`）。
+
+**`growth.stream`（对接影像模拟）**：给影像工程（`stream-image-project`，工程文件或目录）和逐日气象（要覆盖过境日之前至少一年，否则写 `weather-spinup-short`）。任务读工程的地表类型栅格（纬度缺省取栅格中心），在工程的过境日（或 `overpassDates` 给的多个日期，沿用工程的 UTC 时分）运行整景植被生长，写出同网格的 `lai_YYYYMMDD.tif`、`soil_moisture_YYYYMMDD.tif`（另有 `canopy_height`、`cover`、`cab`、`vcmax25` 供参考），并生成新的影像工程 `project_YYYYMMDD.json`：LAI 与土壤水分换成植被生长的结果，EB 的土壤水分来源改为用户栅格，相对路径换成绝对路径，输出目录放在任务输出下，其余设置不变，可在影像工作台打开或直接运行。原工程有 LAI 时另写 `lai_vs_project.csv`（各地类两者的平均）。工程的 EB 气象数据包不覆盖某个日期时照常写工程，并写 `forcing-outside-YYYYMMDD`（运行前要换数据包或改用 RT）。
+
+叶片光学与光合参数按地类取的限制还在：生成的 `cab`、`vcmax25` 栅格**没有**写进工程；要让它们起作用，需要引擎支持逐像元 Cab / Vcmax 输入（后续工作）。三维场景（器官级植株、树冠）与生长状态的对接也还没有做。
+
+#### 3.6.7 验证（2026-12-08）
+
+开发机 miniconda Python 3.11；对照与标定脚本在 `C:\work\streamsim\scratch\growth\`（`calibrate.py`、`calibrate_orchard.py`、`calibrate_forest.py`、`calibrate_grass.py`、`robust_scene.py`、`run_stream_project.mjs`、`compare_stream_runs.py`、`compare_pheno_pcse.py`、`compare_3pg*.py`、`compare_vector_3pg.py`、`check_forest_raster_point.py`、`compare_baseline.py`、`robust_check.py`、`robust_forest.py`），不入库。
 
 - 物候实现与 PCSE WOFOST 7.2（6.1.0）对照：把 10 个 WOFOST 品种（冬小麦 4 个、玉米 2 个、水稻、大豆、向日葵、春大麦）的物候参数原样放进作物分支，同一气象、同一播种日，出苗日期都早 1 天（PCSE 把状态记在次日），开花、成熟早 1–3 天。
 - 作物标定：典型农时是农事历常见日期（不是田间观测）；每个作物 2–3 季（2021–2023），按二分法定 `TSUM1`、`TSUM2`，各季开花 / 成熟与目标差多在 ±8 天以内（东北、西北站点年际差异较大）。产量靠 `RUE`、比叶面积、`CVO_REL` 调到目标量级。
@@ -481,7 +538,20 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
   - 栅格模式与点模式一致：`request-forest-raster.json` 里 4 个像元（杉木、马尾松、编号不认识按杉木）用同样参数跑点模式，输出日期上的 LAI、树高、覆盖度、土壤水分、胸径、株数、材积、Cab 最大相对差 1.3×10⁻⁶（点模式 CSV 保留 6 位小数、栅格为 float32）。
   - 规模：杉木 23 年（276 个月）、23 个输出日期，1 万 / 20 万 / 100 万像元分别 0.6 / 30 / 148 s（单线程 numpy；逐点循环 100 万像元约 45 分钟）。
   - 健壮性（`robust_forest.py`）：林龄缺失或为负、株数为 0 或极大、极端胸径、负的可用水、格式不对 / 不存在的树种编号、时段外的输出日期，都完成并标注；输出日期全在时段外时失败并说明原因。
-- `tests/008-growth` 的 23 个请求都完成，各约 1 s（2022 年季，产量为标准含水率）：
+- 草地分支标定（`calibrate_grass.py`；典型物候与生物量是常见水平，不是样地观测）：典型草原 2018–2023 返青 04-18 – 04-29、枯黄 09-14 – 09-15、峰值地上生物量 1.1–2.3 t/ha（随降水 280–420 mm 变化）；高寒草甸返青 05-02 – 05-15、峰值 1.7–2.5 t/ha（含 0.5% 日放牧）；城市草坪返青 03-22 – 03-27、峰值 LAI 3.1–3.2。
+- 整景与对接（北京 Landsat 300 m 地类栅格，592 × 598，模拟像元 180 408；NASA POWER 北京 2018–2019 气象）：`growth.scene` 4 个日期约 6 s；`growth.stream` 在 2019-05-01、2019-08-15 生成影像工程约 5.5 s。用服务端同一套 `buildEngineConfig` 和 `stream-engine.exe run` 实际运行：2019-08-15 的工程跑通（1.7 s，过境时刻收敛 180 356 / 180 408，与原工程同量级）；2019-05-01 因工程自带的 ERA5 数据包只有 2019-08-15 而按预期失败（任务已写 `forcing-outside-20190501`）。2019-08-15 各地类平均（原工程 → 接入植被生长）：
+
+  | 地类 | LAI | 土壤水分 | NDVI | 地表温度 K | 潜热 W/m² |
+  |---|---|---|---|---|---|
+  | 落叶阔叶林（62 642） | 1.86 → 3.18 | 0.344 → 0.227 | 0.830 → 0.895 | 301.88 → 301.39 | 457 → 476 |
+  | 常绿针叶林（5 510） | 1.58 → 2.72 | 0.340 → 0.265 | 0.678 → 0.781 | 302.33 → 301.54 | 341 → 385 |
+  | 农田（51 748） | 1.55 → 3.75 | 0.332 → 0.308 | 0.777 → 0.907 | 304.27 → 303.41 | 404 → 439 |
+  | 草地（30 195） | 1.72 → 1.33 | 0.340 → 0.312 | 0.762 → 0.712 | 304.29 → 304.51 | 228 → 231 |
+  | 城市（29 846） | 0.83 → 0.60 | 0.328 → 0.313 | 0.533 → 0.439 | 307.94 → 308.23 | 116 → 93 |
+
+  原工程的 LAI 来自 30 m 产品聚合，300 m 像元里混有其他地类；植被生长模块按纯像元给出地类的典型生长，农田、森林 LAI 偏高、空间上按地类成块。这只说明接口能跑通、量级合理，不是精度检验；要用于具体研究，应以遥感 LAI 同化或按像元植被比例（`*比例`、`classMap`）订正。南部边缘一条原 LAI 约 0.06 的像元（2 531 个），接入后按地类给 LAI，地表温度降 4–9 K。
+- 健壮性（`robust_scene.py`）：土地覆盖含 NaN 与未知代码、格式不对的 `classMap`、不存在的树种、田间持水量低于凋萎点、时段外的输出日期、输出日期在森林逐月时段之前、作物季在输出日期前没有开始、未知草地类型与错误刈割日、过境日不在气象时段内，都完成并标注；缺土地覆盖栅格时请求无效，`project` 不是影像工程时失败并说明原因。随包运行时（Python 3.12）跑 `growth.grass`、`growth.scene`、`growth.stream`，结果与开发机逐值相同。
+- `tests/008-growth` 的 28 个请求都完成，各约 1 s（2022 年季，产量为标准含水率）：
 
   | 请求 | 开花 / 成熟 | 产量 | 最大 LAI | 说明 |
   |---|---|---|---|---|

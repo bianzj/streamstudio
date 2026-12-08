@@ -1,0 +1,12 @@
+{
+    "kind": "stream-python-request",
+    "schemaVersion": 1,
+    "task": "growth.grass",
+    "outputDir": "output/grass-steppe",
+    "parameters": {
+        "weather": "inputs/weather_xilinhot_2018-2023_nasa-power.csv",
+        "latitude": 43.95,
+        "elevation": 1000,
+        "grass": "典型草原"
+    }
+}

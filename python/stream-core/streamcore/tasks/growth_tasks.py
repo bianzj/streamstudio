@@ -17,6 +17,8 @@ import json
 import math
 import re
 
+import numpy as np
+
 from ..geotiff import InputError
 
 
@@ -357,10 +359,12 @@ def _forest_weather(ctx):
     p = ctx.parameters
     weather_path = _path(ctx, "weather", required=True)
     try:
+        daily_weather = None
         if is_monthly_table(weather_path):
             monthly, step = read_monthly(weather_path), "month"
         else:
-            monthly, step = to_monthly(read_daily(weather_path, float(p["latitude"]))), "day→month"
+            daily_weather = read_daily(weather_path, float(p["latitude"]))
+            monthly, step = to_monthly(daily_weather), "day→month"
     except WeatherError as exc:
         raise InputError(str(exc)) from None
     y0, y1 = p.get("startYear"), p.get("endYear")
@@ -379,7 +383,19 @@ def _forest_weather(ctx):
                 setattr(monthly, name, value[keep])
     if len(monthly.month) < 2:
         raise InputError("气象不足两个月，3-PG 至少要一个初始月加一个生长月")
+    ctx._forest_daily_weather = daily_weather  # 逐日气象（逐月表时为 None）：落叶树逐日展叶 / 落叶用
     return monthly, step, weather_path
+
+
+def forest_phenology(daily_weather, dates, latitude, params):
+    """落叶树在各日期的 (叶量比例, 阶段名)；常绿树或没有逐日气象时返回 None（按月插值）。"""
+    from streamgrowth import threepg
+
+    if daily_weather is None or not threepg.is_deciduous(params):
+        return None
+    frac, names = threepg.leaf_phenology(daily_weather.dates, daily_weather.tmin, daily_weather.tmax, latitude, params)
+    index = {d: i for i, d in enumerate(daily_weather.dates)}
+    return [((frac[index[d]], names[index[d]]) if d in index else (np.nan, None)) for d in dates]
 
 
 def _forest_library(ctx, notes):
@@ -459,7 +475,10 @@ def _forest_point(ctx, monthly, step, weather_path):
     ends = threepg.month_end_dates(monthly)
     days = [ends[0] + _dt.timedelta(days=i) for i in range((ends[-1] - ends[0]).days + 1)]
     plan = threepg.daily_plan(ends, days)
-    daily, stages = threepg.daily_states(res, monthly, params, traits, plan, smw=smw, smfc=smfc, asw_max=kw["asw_max"],
+    pheno = forest_phenology(getattr(ctx, "_forest_daily_weather", None), days, kw["latitude"], params)
+    if pheno is None and threepg.is_deciduous(params):
+        ctx.degrade("forest-monthly-phenology", "气象是逐月表：落叶树的展叶、落叶按月插值（给逐日气象时按积温与日长逐日计算）")
+    daily, stages = threepg.daily_states(res, monthly, params, traits, plan, smw=smw, smfc=smfc, asw_max=kw["asw_max"], phenology=pheno,
                                          water_limited=kw["water_limited"] and monthly.rain is not None)
     drows = []
     for i, d in enumerate(days):
@@ -638,7 +657,8 @@ def _forest_raster(ctx, monthly, step, weather_path):
                                    asw_initial=pick("aswInitialMm", kw["asw_initial"]), soil_class=kw["soil_class"], co2=kw["co2"],
                                    water_limited=kw["water_limited"], record_months=months, fields=threepg.DAILY_FIELDS_NEEDED)
             notes.extend(res["notes"])
-            daily, _ = threepg.daily_states(res, monthly, params, traits, plan, smw=smw[sel], smfc=smfc[sel], asw_max=asw_max[sel],
+            pheno = forest_phenology(getattr(ctx, "_forest_daily_weather", None), out_dates, kw["latitude"], params)
+            daily, _ = threepg.daily_states(res, monthly, params, traits, plan, smw=smw[sel], smfc=smfc[sel], asw_max=asw_max[sel], phenology=pheno,
                                             water_limited=kw["water_limited"] and monthly.rain is not None)
             for k in fields:
                 result[k][:, sel] = daily[k]
@@ -879,3 +899,450 @@ def _orchard_raster(ctx, daily, cfg, weather_path):
                                  for s in res["seasons"]},
         "firstPixelSeasons": point, "weather": str(weather_path),
     })
+
+
+# ---------------------------------------------------------------------------
+# 整景（土地覆盖 → 各分支）与对接 STREAM 影像模拟工程
+# ---------------------------------------------------------------------------
+_SCENE_RASTER_INPUTS = ("landCover", "wiltingPoint", "fieldCapacity", "saturation", "rueScale", "standAge", "stemsPerHa", "dbhCm", "forestLai", "mask")
+_SCENE_PRODUCTS = (
+    ("lai", "lai.tif", "叶面积指数 m²/m²（像元平均）"),
+    ("lai_senescent", "lai_senescent.tif", "枯叶面积指数"),
+    ("canopy_height", "canopy_height.tif", "冠层（树）高 m"),
+    ("cover", "cover.tif", "植被覆盖度 0–1"),
+    ("soil_moisture", "soil_moisture.tif", "根区体积含水量 m³/m³（不模拟的像元取全景平均，水体取饱和）"),
+    ("water_stress", "water_stress.tif", "水分胁迫系数 0–1（1 为无胁迫）"),
+    ("cab", "cab.tif", "叶绿素 a+b μg/cm²"),
+    ("vcmax25", "vcmax25.tif", "Vcmax25 μmol m⁻² s⁻¹"),
+    ("stage", "stage.tif", "分支内的状态码（作物：0 未播种、1 播种-出苗、2 生长、3 成熟；果园：0 休眠…4 落叶；森林：0 无叶…3 落叶；草地：0 休眠、1 生长、2 枯黄）"),
+)
+
+
+def _scene_common(ctx, codes_raster_name, valid, arrays, out_dates, daily, latitude, elevation):
+    """整景计算的公共部分：规则、土壤、森林起始林分；返回 (out, branch, counts, notes)。"""
+    import numpy as np
+    from streamgrowth import scene
+    from streamgrowth.soils import SOIL_TEXTURES
+
+    p = ctx.parameters
+    notes = []
+    rules = scene.class_rules(p.get("classMap"), notes)
+    texture = dict(SOIL_TEXTURES.get(p.get("soilTexture") or "medium", SOIL_TEXTURES["medium"]))
+    for key, name in (("SMW", "wiltingPoint"), ("SMFCF", "fieldCapacity"), ("SM0", "saturation")):
+        if p.get(name) is not None:
+            texture[key] = float(p[name])
+    if not texture["SMW"] < texture["SMFCF"] < texture["SM0"]:
+        notes.append(("soil-invalid", f"土壤水分常数不满足 凋萎点 < 田间持水量 < 饱和（{texture}），改用 medium 质地"))
+        texture = dict(SOIL_TEXTURES["medium"])
+
+    def cells(name):
+        a = arrays.get(name)
+        return None if a is None else a[valid].astype(float)
+
+    codes = arrays[codes_raster_name][valid].astype(float)
+    out, branch, counts = scene.run_scene(
+        daily, codes, out_dates, latitude=latitude, elevation=elevation, co2=float(p["co2"]), rules=rules, soil=texture,
+        cells={"smw": cells("wiltingPoint"), "smfc": cells("fieldCapacity"), "sm0": cells("saturation"), "rue_scale": cells("rueScale")},
+        forest_init={"age": cells("standAge"), "stems": cells("stemsPerHa"), "dbh": cells("dbhCm"), "lai": cells("forestLai")},
+        notes=notes, progress=lambda f, s: ctx.progress(20 + 55 * f, f"植被生长：{s}"))
+    _ = np
+    return out, branch, counts, notes, rules
+
+
+def _scene_dates(ctx, daily, name="outputDates", required=True):
+    dates = []
+    for item in ctx.parameters.get(name) or []:
+        d = _date(item, name)
+        if d is None:
+            continue
+        if d not in daily.dates:
+            ctx.degrade("output-date-outside", f"输出日期 {d} 不在气象时段（{daily.dates[0]}–{daily.dates[-1]}）内，已忽略")
+            continue
+        dates.append(d)
+    if required and not dates:
+        raise InputError(f"{name} 里没有落在气象时段内的日期")
+    return sorted(set(dates))
+
+
+def _rule_table(rules, counts_by_code):
+    rows = []
+    for code in sorted(counts_by_code):
+        rule = rules.get(code)
+        rows.append({"code": code, "pixels": counts_by_code[code], "branch": rule.branch if rule else "none",
+                     "type": rule.kind if rule else "", "vegetation_fraction": rule.fraction if rule else 1.0})
+    return rows
+
+
+def scene_task(ctx):
+    import numpy as np
+    from streamgrowth.weather import WeatherError, read_daily
+
+    p = ctx.parameters
+    ctx.progress(5, "读取气象与栅格")
+    weather_path = _path(ctx, "weather", required=True)
+    try:
+        daily = read_daily(weather_path, float(p["latitude"]))
+    except WeatherError as exc:
+        raise InputError(str(exc)) from None
+    out_dates = _scene_dates(ctx, daily)
+    ctx.read_all(list(_SCENE_RASTER_INPUTS))
+    if not ctx.has("landCover") or ctx.grid is None:
+        raise InputError("缺少土地覆盖栅格 landCover（IGBP 编码，或用 classMap 定义的编码）")
+    shape = ctx.grid.shape
+    arrays = {name: (ctx.array(ctx.field(name)) if ctx.has(name) else None) for name in _SCENE_RASTER_INPUTS}
+    valid = np.isfinite(arrays["landCover"])
+    if arrays["mask"] is not None:
+        valid &= ~(np.nan_to_num(arrays["mask"], nan=1.0) != 0)
+    if not valid.any():
+        raise InputError("掩膜之后没有有效像元")
+    out, branch, counts, notes, rules = _scene_common(ctx, "landCover", valid, arrays, out_dates, daily, float(p["latitude"]),
+                                                      float(p.get("elevation") or 0.0))
+    _note_all(ctx, list(daily.notes) + notes)
+    ctx.progress(80, "写出栅格")
+
+    def to_grid(values, fill=np.nan):
+        g = np.full(shape, fill, dtype=np.float64)
+        g[valid] = values
+        return g
+
+    names = [d.isoformat() for d in out_dates]
+    for key, file_name, description in _SCENE_PRODUCTS:
+        ctx.write(file_name, [to_grid(out[key][i]) for i in range(len(out_dates))], names, description)
+    ctx.write("branch.tif", [to_grid(branch, fill=255.0)], ["branch"], "分支：0 不模拟、1 作物、2 果园、3 森林、4 草地；255 无效 / 掩膜外",
+              dtype="uint16", stats=False)
+    codes = np.round(arrays["landCover"][valid]).astype(int)
+    by_code = {int(c): int((codes == c).sum()) for c in np.unique(codes)}
+    _write_csv(ctx, "class_rules.csv", _rule_table(rules, by_code), ("code", "pixels", "branch", "type", "vegetation_fraction"),
+               "各土地覆盖代码的像元数与所用分支、类型、植被比例")
+    means = []
+    for code in sorted(by_code):
+        sel = codes == code
+        for i, d in enumerate(out_dates):
+            row = {"code": code, "date": d}
+            for key in ("lai", "canopy_height", "cover", "soil_moisture", "water_stress"):
+                v = out[key][i][sel]
+                row[key] = float(np.nanmean(v)) if np.isfinite(v).any() else None
+            means.append(row)
+    _write_csv(ctx, "class_mean.csv", means, ("code", "date", "lai", "canopy_height", "cover", "soil_moisture", "water_stress"),
+               "各土地覆盖代码在各输出日期的平均值")
+    ctx.result.update({"model": "STREAM", "mode": "scene", "pixels": int(valid.sum()), "branches": counts, "outputDates": names,
+                       "weather": str(weather_path)})
+
+
+def _project_paths_absolute(node, base):
+    """把工程 scene 里相对工程目录的文件路径（file、pack、metadata 等字符串）换成绝对路径，便于把新工程写到别处。"""
+    from pathlib import Path
+
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, str) and key in ("file", "pack", "metadata", "path", "metadataFile") and value and not Path(value).is_absolute():
+                candidate = (Path(base) / value)
+                if candidate.exists():
+                    node[key] = str(candidate.resolve())
+            else:
+                _project_paths_absolute(value, base)
+    elif isinstance(node, list):
+        for item in node:
+            _project_paths_absolute(item, base)
+
+
+def _raster_latitude(path):
+    try:
+        from osgeo import gdal, osr
+        ds = gdal.Open(str(path))
+        gt = ds.GetGeoTransform()
+        x = gt[0] + gt[1] * ds.RasterXSize / 2 + gt[2] * ds.RasterYSize / 2
+        y = gt[3] + gt[4] * ds.RasterXSize / 2 + gt[5] * ds.RasterYSize / 2
+        src = osr.SpatialReference()
+        src.ImportFromWkt(ds.GetProjection())
+        dst = osr.SpatialReference()
+        dst.ImportFromEPSG(4326)
+        dst.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        src.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+        lon, lat, _ = osr.CoordinateTransformation(src, dst).TransformPoint(x, y)
+        return float(lat), float(lon)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def stream_task(ctx):
+    """对接 STREAM 影像模拟：读 stream-image-project，按其地表类型栅格与过境日期生成 LAI、土壤水分栅格，写出新的影像工程。"""
+    import copy
+    from pathlib import Path
+
+    import numpy as np
+    from osgeo import gdal
+    from streamgrowth.weather import WeatherError, read_daily
+
+    p = ctx.parameters
+    ctx.progress(3, "读取影像工程")
+    project_path = _path(ctx, "project", required=True)
+    if project_path.is_dir():
+        for name in ("stream-project.json", "project.json"):
+            if (project_path / name).exists():
+                project_path = project_path / name
+                break
+    try:
+        project = json.loads(project_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:  # noqa: BLE001
+        raise InputError(f"影像工程读不了：{project_path}（{type(exc).__name__}: {exc}）") from None
+    if project.get("kind") != "stream-image-project":
+        raise InputError(f"{project_path} 不是 STREAM 影像模拟工程（kind = stream-image-project）")
+    scene_cfg = project.get("scene") or {}
+    base = project_path.parent
+    type_file = ((scene_cfg.get("surface") or {}).get("type") or {}).get("file")
+    if not type_file:
+        raise InputError("影像工程没有地表类型栅格 surface.type.file")
+    type_path = (base / type_file) if not Path(type_file).is_absolute() else Path(type_file)
+    if not type_path.exists():
+        raise InputError(f"地表类型栅格不存在：{type_path}")
+    latitude = p.get("latitude")
+    location = _raster_latitude(type_path)
+    if latitude is None:
+        if location is None:
+            raise InputError("地表类型栅格没有可用的地理参考，请给 latitude")
+        latitude = location[0]
+        ctx.degrade("latitude-from-raster", f"纬度取地表类型栅格中心 {latitude:.3f}°")
+    latitude = float(latitude)
+    overpass = str(scene_cfg.get("overpass") or "")
+    if p.get("overpassDates"):
+        dates = [_date(x, "overpassDates") for x in p["overpassDates"]]
+    else:
+        if not overpass:
+            raise InputError("影像工程没有过境时刻 scene.overpass，请给 overpassDates")
+        dates = [dt.date.fromisoformat(overpass[:10])]
+    weather_path = _path(ctx, "weather", required=True)
+    try:
+        daily = read_daily(weather_path, latitude)
+    except WeatherError as exc:
+        raise InputError(str(exc)) from None
+    out_dates = []
+    for d in dates:
+        if d in daily.dates:
+            out_dates.append(d)
+        else:
+            ctx.degrade("overpass-outside-weather", f"过境日期 {d} 不在气象时段（{daily.dates[0]}–{daily.dates[-1]}）内，跳过")
+    if not out_dates:
+        raise InputError("没有过境日期落在气象时段内")
+    if (out_dates[0] - daily.dates[0]).days < 300:
+        ctx.degrade("weather-spinup-short", f"气象从 {daily.dates[0]} 开始，离第一个过境日不足 300 天：森林、草地、果园的起转不足一年，"
+                                            "冬小麦等跨年作物可能没有完整的季节")
+    ctx.progress(8, "读取地表类型")
+    ds = gdal.Open(str(type_path))
+    codes = ds.GetRasterBand(1).ReadAsArray().astype(float)
+    nodata = ds.GetRasterBand(1).GetNoDataValue()
+    if nodata is not None:
+        codes[codes == nodata] = np.nan
+    shape = codes.shape
+    arrays = {"type": codes}
+    ctx.read_all([name for name in _SCENE_RASTER_INPUTS if name not in ("landCover",)])
+    for name in _SCENE_RASTER_INPUTS:
+        if name != "landCover" and ctx.has(name):
+            a = ctx.array(ctx.field(name))
+            if a.shape != shape:
+                ctx.degrade("raster-grid-mismatch", f"{name} 的网格 {a.shape} 与地表类型 {shape} 不同，已忽略")
+                continue
+            arrays[name] = a
+    valid = np.isfinite(codes) & (np.round(np.nan_to_num(codes, nan=255)) != 255)
+    if arrays.get("mask") is not None:
+        valid &= ~(np.nan_to_num(arrays["mask"], nan=1.0) != 0)
+    out, branch, counts, notes, rules = _scene_common(ctx, "type", valid, arrays, out_dates, daily, latitude,
+                                                      float(p.get("elevation") or 0.0))
+    _note_all(ctx, list(daily.notes) + notes)
+    ctx.progress(80, "写出 LAI、土壤水分与影像工程")
+    driver = gdal.GetDriverByName("GTiff")
+
+    def write_single(name, values, description):
+        g = np.full(shape, np.nan, dtype=np.float32)
+        g[valid] = values
+        ctx.output_dir.mkdir(parents=True, exist_ok=True)
+        path = ctx.output_dir / name
+        out_ds = driver.Create(str(path), shape[1], shape[0], 1, gdal.GDT_Float32, options=["COMPRESS=DEFLATE", "TILED=YES"])
+        out_ds.SetGeoTransform(ds.GetGeoTransform())
+        out_ds.SetProjection(ds.GetProjection())
+        band = out_ds.GetRasterBand(1)
+        band.SetNoDataValue(float("nan"))
+        band.WriteArray(g)
+        band.SetDescription(description)
+        out_ds = None
+        ctx.products.append({"file": name, "description": description})
+        return path
+
+    original_lai = None
+    lai_input = (scene_cfg.get("surface") or {}).get("lai") or {}
+    if lai_input.get("file"):
+        lp = (base / lai_input["file"]) if not Path(lai_input["file"]).is_absolute() else Path(lai_input["file"])
+        if lp.exists():
+            lds = gdal.Open(str(lp))
+            original_lai = lds.GetRasterBand(1).ReadAsArray().astype(float)
+            nd = lds.GetRasterBand(1).GetNoDataValue()
+            if nd is not None:
+                original_lai[original_lai == nd] = np.nan
+            original_lai[(original_lai < 0) | (original_lai > 20)] = np.nan
+            if original_lai.shape != shape:
+                original_lai = None
+    codes_valid = np.round(codes[valid]).astype(int)
+    projects, comparison = [], []
+    for i, d in enumerate(out_dates):
+        tag = d.strftime("%Y%m%d")
+        lai_path = write_single(f"lai_{tag}.tif", np.nan_to_num(out["lai"][i], nan=0.0), f"植被生长模块 LAI {d}")
+        sm = out["soil_moisture"][i]
+        sm = np.where(np.isfinite(sm), sm, float(np.nanmean(sm)) if np.isfinite(sm).any() else 0.25)
+        sm_path = write_single(f"soil_moisture_{tag}.tif", np.clip(sm, 0.01, 0.6), f"植被生长模块根区土壤水分 {d}")
+        for key, label in (("canopy_height", "冠层高 m"), ("cover", "植被覆盖度"), ("cab", "叶绿素 μg/cm²"), ("vcmax25", "Vcmax25")):
+            write_single(f"{key}_{tag}.tif", out[key][i], f"植被生长模块 {label} {d}")
+        new = copy.deepcopy(project)
+        _project_paths_absolute(new.get("scene"), base)
+        sc = new["scene"]
+        sc.setdefault("surface", {})
+        sc["surface"]["lai"] = {"file": str(lai_path)}
+        sc["surface"]["soilMoisture"] = {"file": str(sm_path)}
+        temperature = sc.get("temperature") or {}
+        if temperature.get("mode") == "eb":
+            pack_file = ((temperature.get("era5") or {}).get("pack"))
+            try:
+                period = json.loads(Path(pack_file).read_text(encoding="utf-8-sig")).get("period") or {} if pack_file else {}
+                first = dt.date.fromisoformat(str(period.get("start", ""))[:10]) if period.get("start") else None
+                last = dt.date.fromisoformat(str(period.get("end", ""))[:10]) if period.get("end") else None
+            except Exception:  # noqa: BLE001
+                first = last = None
+            if first and last and not (first <= d <= last):
+                ctx.degrade(f"forcing-outside-{tag}", f"{d}：工程的气象数据包只覆盖 {first}–{last}，能量平衡（EB）在这一天跑不了；"
+                                                      "工程照常写出，运行前请换成覆盖该日的数据包，或改用 RT（已知组分温度）")
+            temperature.setdefault("soilMoisture", {})
+            temperature["soilMoisture"]["source"] = "user"
+        sc["temperature"] = temperature
+        time_part = overpass[10:] if len(overpass) > 10 else "T03:00:00Z"
+        sc["overpass"] = d.isoformat() + time_part
+        out_root = sc.get("outputRoot") or "output"
+        sc["outputRoot"] = str((ctx.output_dir / f"stream_{tag}").resolve()) if not Path(out_root).is_absolute() else out_root
+        new["name"] = f"{project.get('name', 'STREAM')} · 植被生长 {d}"
+        new["description"] = (f"由植被生长模块（growth.stream）从 {project_path.name} 生成：LAI 与土壤水分来自植被生长模块在 {d} 的状态"
+                              f"（气象 {Path(weather_path).name}），其余设置不变。" + (" EB 的土壤水分来源改为用户栅格。" if temperature.get("mode") == "eb" else ""))
+        new["growth"] = {"task": "growth.stream", "date": d.isoformat(), "sourceProject": str(project_path), "weather": str(weather_path),
+                         "branches": counts}
+        target = ctx.output_dir / f"project_{tag}.json"
+        target.write_text(json.dumps(new, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        ctx.products.append({"file": target.name, "description": f"STREAM 影像模拟工程（{d}，LAI 与土壤水分来自植被生长模块），可在影像工作台打开或直接运行"})
+        projects.append(str(target))
+        if original_lai is not None:
+            orig = original_lai[valid]
+            for code in np.unique(codes_valid):
+                sel = codes_valid == code
+                g, o = out["lai"][i][sel], orig[sel]
+                comparison.append({"date": d, "code": int(code), "pixels": int(sel.sum()),
+                                   "growth_lai": float(np.nanmean(g)) if np.isfinite(g).any() else None,
+                                   "project_lai": float(np.nanmean(o)) if np.isfinite(o).any() else None})
+    if comparison:
+        _write_csv(ctx, "lai_vs_project.csv", comparison, ("date", "code", "pixels", "growth_lai", "project_lai"),
+                   "各地类：植被生长模块 LAI 与原工程 LAI 的平均值对比")
+    by_code = {int(c): int((codes_valid == c).sum()) for c in np.unique(codes_valid)}
+    _write_csv(ctx, "class_rules.csv", _rule_table(rules, by_code), ("code", "pixels", "branch", "type", "vegetation_fraction"),
+               "各地表类型代码的像元数与所用分支、类型、植被比例")
+    ctx.result.update({"model": "STREAM", "mode": "stream-project", "sourceProject": str(project_path), "pixels": int(valid.sum()),
+                       "branches": counts, "dates": [d.isoformat() for d in out_dates], "projects": projects, "latitude": latitude,
+                       "weather": str(weather_path),
+                       "notes": "引擎按地类从 classes.json 取叶片光学（Cab、Cw、Cdm、N）与光合（Vcmax）参数，暂不能逐像元输入；"
+                                "生成的 cab / vcmax25 栅格只作参考，未写进工程。"})
+
+
+# ---------------------------------------------------------------------------
+# 草地（STREAM 植被生长模块 · 草地分支）点模式；整景请用 growth.scene
+# ---------------------------------------------------------------------------
+GRASS_DAILY_COLUMNS = ("date", "stage", "stage_name", "lai", "lai_senescent", "woody_area_index", "cover", "canopy_height_m", "soil_moisture",
+                       "water_stress", "transpiration_mm", "soil_evaporation_mm", "et0_mm", "irrigation_mm", "rain_mm", "production_kg_ha",
+                       "agb_kg_ha", "green_biomass_kg_ha", "reserve_kg_ha", "cab", "vcmax25", "cdm", "cw", "prospect_n")
+_GRASS_REC = {"lai": "lai", "lai_dead": "lai_senescent", "wai": "woody_area_index", "cover": "cover", "height": "canopy_height_m",
+              "sm": "soil_moisture", "tranrf": "water_stress", "tra": "transpiration_mm", "evs": "soil_evaporation_mm", "et0": "et0_mm",
+              "irrigation": "irrigation_mm", "rain": "rain_mm", "production": "production_kg_ha", "agb": "agb_kg_ha",
+              "green_biomass": "green_biomass_kg_ha", "reserve": "reserve_kg_ha", "cab": "cab", "vcmax25": "vcmax25", "cdm": "cdm", "cw": "cw",
+              "n_struct": "prospect_n"}
+STATE_FIELDS_GRASS = {"woodyAreaIndex": "枝干面积指数（灌丛）", "agbKgHa": "地上生物量（绿叶 + 立枯物 + 木质）kg/ha"}
+
+
+def grass_task(ctx):
+    import numpy as np
+    from streamgrowth import grass
+    from streamgrowth.cropgrow import DailyForcing
+    from streamgrowth.soils import SOIL_TEXTURES
+    from streamgrowth.weather import WeatherError, read_daily
+
+    p = ctx.parameters
+    ctx.progress(5, "读取气象")
+    weather_path = _path(ctx, "weather", required=True)
+    try:
+        daily = read_daily(weather_path, float(p["latitude"]))
+    except WeatherError as exc:
+        raise InputError(str(exc)) from None
+    notes = list(daily.notes)
+    overrides = {}
+    if p.get("grazing") is not None:
+        overrides["GRAZE"] = float(p["grazing"])
+    if p.get("mowIntervalDays") is not None:
+        overrides["MOW_INTERVAL"] = int(p["mowIntervalDays"])
+    override_file = _path(ctx, "grassParameterOverrides")
+    if override_file:
+        try:
+            overrides.update(json.loads(override_file.read_text(encoding="utf-8-sig")))
+        except Exception as exc:  # noqa: BLE001
+            notes.append(("grass-override-file", f"草地参数覆盖文件读不了（{type(exc).__name__}: {exc}），已忽略"))
+    key, params = grass.resolve(grass.load_library(), p["grass"], overrides, notes)
+    texture = dict(SOIL_TEXTURES.get(p["soilTexture"], SOIL_TEXTURES["medium"]))
+    for k, name in (("SMW", "wiltingPoint"), ("SMFCF", "fieldCapacity"), ("SM0", "saturation")):
+        if p.get(name) is not None:
+            texture[k] = float(p[name])
+    if not texture["SMW"] < texture["SMFCF"] < texture["SM0"]:
+        notes.append(("soil-invalid", "土壤水分常数不满足 凋萎点 < 田间持水量 < 饱和，改用 medium 质地"))
+        texture = dict(SOIL_TEXTURES["medium"])
+    regime = p.get("waterRegime") or params.get("WATER_REGIME", "rainfed")
+    if regime == "rainfed" and daily.rain is None:
+        notes.append(("no-rain-potential", "气象里没有降水，按无水分限制（potential）运行"))
+        regime = "potential"
+    mow = []
+    for item in p.get("mowingDates") or []:
+        try:
+            month, day = (int(x) for x in str(item).strip().split("-")[-2:])
+            mow.append(dt.date(2001, month, day).timetuple().tm_yday)
+        except ValueError:
+            notes.append(("mowing-date-invalid", f"刈割日 {item!r} 不是 “MM-DD”，已忽略"))
+    setup = grass.GrassSetup(params=params, n=1, latitude=float(p["latitude"]), elevation=float(p.get("elevation") or 0.0), co2=float(p["co2"]),
+                             water_regime=regime, smw=texture["SMW"], smfc=texture["SMFCF"], sm0=texture["SM0"],
+                             rooting_depth=float(p["rootingDepthCm"]), initial_water_fraction=float(p["initialWaterFraction"]),
+                             rue_scale=float(p["rueScale"]), mowing_doys=tuple(mow))
+    ctx.progress(20, f"运行草地分支（{params.get('title', key)}）")
+    try:
+        res = grass.simulate(DailyForcing.from_weather(daily), setup, record_all=True)
+    except Exception as exc:  # noqa: BLE001
+        if regime == "potential":
+            raise
+        notes.append(("water-balance-failed", f"水量平衡计算出错（{type(exc).__name__}: {exc}），改按无水分限制运行"))
+        setup.water_regime = regime = "potential"
+        res = grass.simulate(DailyForcing.from_weather(daily), setup, record_all=True)
+    _note_all(ctx, notes)
+    rec = res["records"]
+    rows = []
+    for i, t in enumerate(res["record_index"]):
+        code = int(rec["stage"][i][0]) if np.isfinite(rec["stage"][i][0]) else grass.FAILED
+        row = {"date": daily.dates[t], "stage": grass.stage_name(code)[0], "stage_name": grass.stage_name(code)[1]}
+        for rk, col in _GRASS_REC.items():
+            v = float(rec[rk][i][0])
+            row[col] = v if np.isfinite(v) else None
+        rows.append(row)
+    seasons = grass.season_dates(res["seasons"], daily.dates)
+    ctx.progress(80, "写出结果")
+    _write_csv(ctx, "grass_daily.csv", rows, GRASS_DAILY_COLUMNS,
+               "逐日草地 / 灌丛状态：物候、绿叶 / 枯叶 LAI、枝干面积、覆盖度、草层高、根区含水量、水分胁迫、蒸腾与土壤蒸发、生产量、地上生物量、储藏库、Cab、Vcmax25、Cdm、Cw、N")
+    _write_csv(ctx, "grass_seasons.csv", seasons, ("year", "greenup", "senescence", "dormancy", "lai_max", "agb_max_kg_ha", "production_kg_ha",
+                                                   "transpiration_mm", "rain_mm"), "逐年：返青、枯黄、休眠日期，峰值 LAI 与地上生物量、生产量、蒸腾、降水")
+    states = [_common_state(r) | {"woodyAreaIndex": _clean(r["woody_area_index"]), "agbKgHa": _clean(r["agb_kg_ha"])} for r in rows]
+    _write_json(ctx, "stream_states.json", {
+        "kind": "stream-growth-states", "schemaVersion": 3, "model": "STREAM", "branch": "grass", "grass": key, "timeStep": "day",
+        "fields": {**COMMON_STATE_FIELDS, **STATE_FIELDS_GRASS}, "seasons": seasons, "states": states},
+        "给 STREAM 引擎的逐日草地状态（共用字段，另有枝干面积、地上生物量）")
+    ctx.result.update({
+        "model": "STREAM", "modelDetail": "STREAM 植被生长模块 · 草地分支（积温返青、日长 / 霜冻枯黄、光能利用率、储藏库、立枯物、放牧 / 刈割、根区水桶）",
+        "grass": key, "grassTitle": params.get("title", key), "waterRegime": regime, "seasons": seasons, "days": len(rows),
+        "simulatedPeriod": [rows[0]["date"], rows[-1]["date"]], "weather": str(weather_path), "soil": texture, "parameters": params,
+        "notes": "参数按典型物候与地上生物量量级标定，未与样地实测对比；第一年的储藏库是缺省初值，建议多跑一年起转。"})
+    if res["failed"][0]:
+        ctx.warn("计算中出现非有限值，之后的状态无效")

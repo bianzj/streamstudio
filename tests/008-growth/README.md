@@ -1,6 +1,6 @@
 # 008 STREAM 植被生长模块
 
-`growth.crop`（作物分支）、`growth.orchard`（果园分支）与 `growth.forest`（森林分支，3-PG）的测试请求。说明见 `docs/python-tasks.md` 第 3.6 节。
+`growth.crop`（作物分支）、`growth.orchard`（果园分支）、`growth.forest`（森林分支，3-PG）、`growth.grass`（草地分支）、`growth.scene`（整景）与 `growth.stream`（对接 STREAM 影像模拟）的测试请求。说明见 `docs/python-tasks.md` 第 3.6 节。
 
 | 请求 | 任务 | 内容 |
 | --- | --- | --- |
@@ -24,8 +24,13 @@
 | `request-forest-oak.json` | 森林 | 清原（41.85°N）蒙古栎天然次生林，20 年生、1500 株/ha、胸径 10 cm 起 |
 | `request-forest-3pg.json` | 森林 | 赛罕坝（42.40°N）20 年生针叶林，欧洲赤松参数（与 r3PG 对照用的树种），2014–2023 |
 | `request-forest-raster.json` | 森林（栅格） | 会同杉木 / 马尾松林，2013–2023：`inputs/raster/` 的林龄（2–30 年按林班）、树种编号（1 杉木、2 马尾松、9 不在编号表里按杉木）、最大可用水（80–180 mm）栅格，掩膜同上，5 个输出日期 |
+| `request-grass-steppe.json` | 草地 | 锡林浩特（43.95°N，1000 m）典型草原，2018–2023 |
+| `request-grass-alpine.json` | 草地 | 海北（37.61°N，3200 m）高寒草甸，2018–2023，日放牧 0.5% |
+| `request-grass-lawn.json` | 草地 | 北京城市草坪（灌溉、每 15 天修剪），2018–2019 |
+| `request-scene-beijing.json` | 整景 | `../006-landsat-beijing-eb/inputs/type.tif`（北京 300 m IGBP 地类）按缺省规则分派到各分支，北京 2018–2019 气象，4 个输出日期 |
+| `request-stream-beijing.json` | 对接影像模拟 | 读 `../006-landsat-beijing-eb/project.json`，在 2019-05-01、2019-08-15 生成 LAI、土壤水分栅格与新的影像工程 `project_YYYYMMDD.json`（工程自带的 ERA5 只有 2019-08-15，所以 05-01 的工程写了 `forcing-outside` 提示） |
 
-`inputs/weather_*.csv` 是 NASA POWER 逐日气象（`T2M_MAX`、`T2M_MIN`、`T2M`、`ALLSKY_SFC_SW_DWN`、`T2MDEW`、`WS2M`、`PRECTOTCORR`），原样保存，任务直接读：作物、果园站点 2021–2023，森林站点 2001–2023（赛罕坝 2014–2023）。
+`inputs/weather_*.csv` 是 NASA POWER 逐日气象（`T2M_MAX`、`T2M_MIN`、`T2M`、`ALLSKY_SFC_SW_DWN`、`T2MDEW`、`WS2M`、`PRECTOTCORR`），原样保存，任务直接读：作物、果园站点 2021–2023，森林站点 2001–2023（赛罕坝 2014–2023），草地站点锡林浩特、海北 2018–2023，北京 2018–2019。
 
 运行（开发机；输出写到 `output/`，不入库）：
 
@@ -34,4 +39,4 @@ set PYTHONPATH=<仓库>\python\stream-core;<仓库>\python\stream-growth
 C:\work\miniconda\python.exe -X utf8 -m streamcore.run request-wheat-irrigated.json
 ```
 
-只依赖 numpy（栅格模式读写 GeoTIFF 用 GDAL）。2026-12-08 的结果见 `docs/python-tasks.md` 3.6.5 节的验证表。
+只依赖 numpy（栅格模式读写 GeoTIFF 用 GDAL）。`growth.stream` 生成的工程可在影像工作台打开，或在服务端同一套配置下用 `stream-engine.exe run` 运行（2019-08-15 已跑通）。2026-12-08 的结果见 `docs/python-tasks.md` 3.6.5 节的验证表。

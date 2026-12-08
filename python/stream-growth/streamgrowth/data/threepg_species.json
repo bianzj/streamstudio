@@ -618,7 +618,12 @@
     "Qa": -90,
     "Qb": 0.8,
     "gDM_mol": 24,
-    "molPAR_MJ": 2.3
+    "molPAR_MJ": 2.3,
+    "GDD_LEAF_START": 60.0,
+    "GDD_LEAF_FULL": 250.0,
+    "DL_FALL": 10.3,
+    "T_FALL": -3.0,
+    "FALL_DAYS": 25.0
    },
    "source": "国内树种初值：3-PG 缺省值（Sands & Landsberg 2002）+ 树种特性与典型林分反推的异速关系，生产力（alphaCx）按典型生长量级标定；未逐项采用某篇文献的参数表，见 docs/python-tasks.md 3.6"
   },
@@ -698,7 +703,12 @@
     "Qa": -90,
     "Qb": 0.8,
     "gDM_mol": 24,
-    "molPAR_MJ": 2.3
+    "molPAR_MJ": 2.3,
+    "GDD_LEAF_START": 120.0,
+    "GDD_LEAF_FULL": 400.0,
+    "DL_FALL": 11.0,
+    "T_FALL": -2.0,
+    "FALL_DAYS": 30.0
    },
    "source": "国内树种初值：3-PG 缺省值（Sands & Landsberg 2002）+ 树种特性与典型林分反推的异速关系，生产力（alphaCx）按典型生长量级标定；未逐项采用某篇文献的参数表，见 docs/python-tasks.md 3.6"
   },

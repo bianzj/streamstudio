@@ -616,9 +616,105 @@ FOREST_GROWTH = TaskSpec(
           "缺树高 / 冠幅 / 冠长异速参数时用经验关系（冠幅由林内树冠覆盖度 0.75 反推）并标注。同一景共用一个站点的气象。",
 )
 
+
+_SOIL_TEXTURES = ("medium", "coarse", "medium-fine", "fine", "very-fine", "peat")
+
+GRASS_GROWTH = TaskSpec(
+    name="growth.grass", title="草地生长（STREAM 植被生长模块）",
+    description="STREAM 植被生长模块的草地分支（自有实现）：多年生草本与灌丛，积温返青、日长 / 霜冻枯黄，光能利用率生产，根与储藏库、"
+                "立枯物（枯叶 LAI），放牧与刈割，与作物分支共用根区水桶。已标定典型草原（锡林浩特）、高寒草甸（海北）、灌丛、湿地草本、"
+                "城市草坪（北京）。可连续跑多年。点模式输出 grass_daily.csv、grass_seasons.csv、stream_states.json；整景请用 growth.scene。",
+    entry="streamcore.tasks.growth_tasks:grass_task", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    inputs={},
+    parameters={
+        "weather": Param("path", None, _WEATHER_DOC + "；最好从 1 月 1 日开始，多跑一年起转", required=True),
+        "latitude": Param("number", None, "纬度 度", required=True, minimum=-90, maximum=90),
+        "elevation": Param("number", 50.0, "海拔 m（参考蒸散）", minimum=-300, maximum=6000),
+        "grass": Param("string", "grass-temperate", "类型（也认中文）：grass-temperate 典型草原、grass-alpine 高寒草甸、shrub 灌丛、wetland 湿地草本、"
+                                                      "lawn 城市草坪；其他名称按典型草原并标注"),
+        "grazing": Param("number", None, "放牧：每天取食绿叶的比例（如 0.01）", minimum=0, maximum=0.2),
+        "mowIntervalDays": Param("integer", None, "刈割间隔天数（0 不刈割；草坪缺省 15）", minimum=0, maximum=365),
+        "mowingDates": Param("string-list", None, "每年固定刈割日 [\"MM-DD\", ...]（给了就不按间隔刈割）"),
+        "waterRegime": Param("string", None, "rainfed 雨养、irrigated 自动灌溉、paddy 水分饱和、potential 不限水；缺省按类型",
+                             choices=("rainfed", "irrigated", "paddy", "potential")),
+        "soilTexture": Param("string", "medium", "土壤质地", choices=_SOIL_TEXTURES),
+        "wiltingPoint": Param("number", None, "凋萎点体积含水量", minimum=0.01, maximum=0.6),
+        "fieldCapacity": Param("number", None, "田间持水量体积含水量", minimum=0.05, maximum=0.7),
+        "saturation": Param("number", None, "饱和体积含水量", minimum=0.1, maximum=0.9),
+        "rootingDepthCm": Param("number", 100.0, "可扎根深度 cm（取类型参数 RDMCR 与它的小者）", minimum=10, maximum=400),
+        "initialWaterFraction": Param("number", 0.8, "初始根区可用水比例", minimum=0, maximum=1),
+        "rueScale": Param("number", 1.0, "管理 / 肥力系数", minimum=0, maximum=3),
+        "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+        "grassParameterOverrides": Param("path", None, "覆盖草地参数的 JSON 文件（参数名见 streamgrowth/data/grass_parameters.json）"),
+    },
+    notes="参数按典型物候与地上生物量量级标定，未与样地实测对比。",
+)
+
+_SCENE_PARAMETERS = {
+    "classMap": Param("string-list", None, "土地覆盖规则，覆盖或补充缺省 IGBP 规则：[\"代码=分支:类型\", ...]，分支 crop / orchard / forest / grass / none；"
+                                           "作物写播种季 \"12=crop:wheat@10-10,maize@06-15\"（轮作）或 \"12=crop:maize-spring@2019-05-01\"；"
+                                           "末尾 *比例 为像元内植被比例（如 \"13=grass:lawn*0.3\"）"),
+    "soilTexture": Param("string", "medium", "缺省土壤质地", choices=_SOIL_TEXTURES),
+    "wiltingPoint": Param("number", None, "凋萎点体积含水量（全景缺省）", minimum=0.01, maximum=0.6),
+    "fieldCapacity": Param("number", None, "田间持水量体积含水量（全景缺省）", minimum=0.05, maximum=0.7),
+    "saturation": Param("number", None, "饱和体积含水量（全景缺省）", minimum=0.1, maximum=0.9),
+    "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+}
+_SCENE_INPUTS = {
+    "wiltingPoint": Input(_raster_doc("凋萎点体积含水量")),
+    "fieldCapacity": Input(_raster_doc("田间持水量体积含水量")),
+    "saturation": Input(_raster_doc("饱和体积含水量")),
+    "rueScale": Input(_raster_doc("管理 / 肥力系数")),
+    "standAge": Input(_raster_doc("森林林龄 年（缺省 30）")),
+    "stemsPerHa": Input(_raster_doc("森林株数 株/ha（缺省 1000）")),
+    "dbhCm": Input(_raster_doc("森林平均胸径 cm（缺省 18）")),
+    "forestLai": Input(_raster_doc("森林起始夏季 LAI（缺省 3.5）")),
+    "mask": Input(_raster_doc("掩膜，非 0 为不计算")),
+}
+_SCENE_DESCRIPTION = ("缺省按 IGBP：1、2 常绿针叶 / 阔叶林 → 森林（杉木 / 桉树参数），3、4、5 → 森林（栎类），6、7、8 → 灌丛，9、10 → 典型草原，"
+                      "11 → 湿地草本，12 → 冬小麦–夏玉米轮作，14 → 同上（植被比例 0.6），13 城市 → 草坪（绿地比例 0.3），"
+                      "0、15、16、17、18、255 → 不模拟。同一景共用一个站点的气象。")
+
+SCENE_GROWTH = TaskSpec(
+    name="growth.scene", title="整景植被生长（STREAM 植被生长模块）",
+    description="STREAM 植被生长模块的整景入口：按土地覆盖栅格把每个像元分派到作物 / 果园 / 森林 / 草地分支（逐像元向量化），"
+                "在输出日期写统一字段的多波段 GeoTIFF：LAI、枯叶 LAI、冠层高、覆盖度、根区土壤水分、水分胁迫、Cab、Vcmax25、状态码，"
+                "另有 branch.tif、各地类规则与平均值表。" + _SCENE_DESCRIPTION,
+    entry="streamcore.tasks.growth_tasks:scene_task", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    inputs={"landCover": Input(_raster_doc("土地覆盖（IGBP 或 classMap 里的编码）；定义网格"), required=True), **_SCENE_INPUTS},
+    parameters={
+        "weather": Param("path", None, _WEATHER_DOC + "；要覆盖第一个输出日期之前至少一年（森林、草地、果园起转，冬小麦跨年）", required=True),
+        "latitude": Param("number", None, "纬度 度", required=True, minimum=-90, maximum=90),
+        "elevation": Param("number", 50.0, "海拔 m", minimum=-300, maximum=6000),
+        "outputDates": Param("string-list", None, "输出日期 [\"YYYY-MM-DD\", ...]", required=True),
+        **_SCENE_PARAMETERS,
+    },
+    notes="作物、果园、草地按日，森林按月（月末状态按日插值）。某个分支整体出错时只让对应像元为 NaN 并标注。",
+)
+
+STREAM_COUPLING = TaskSpec(
+    name="growth.stream", title="植被生长 → STREAM 影像模拟",
+    description="把植被生长模块接到 STREAM 遥感影像模拟：读取影像工程（stream-image-project），按它的地表类型栅格与过境日期"
+                "（或 overpassDates 给的多个日期）运行整景植被生长，写出同网格的 LAI、根区土壤水分栅格（另有冠层高、覆盖度、Cab、Vcmax25 供参考），"
+                "并生成新的影像工程 project_YYYYMMDD.json：LAI 与土壤水分换成植被生长的结果，EB 的土壤水分来源改为用户栅格，其余设置不变，"
+                "可在影像工作台打开或用 stream-engine 直接运行。" + _SCENE_DESCRIPTION,
+    entry="streamcore.tasks.growth_tasks:stream_task", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    inputs=_SCENE_INPUTS,
+    parameters={
+        "project": Param("path", None, "STREAM 影像模拟工程（stream-project.json / project.json 或其目录）", required=True),
+        "weather": Param("path", None, _WEATHER_DOC + "；要覆盖过境日之前至少一年", required=True),
+        "latitude": Param("number", None, "纬度 度；缺省取地表类型栅格中心", minimum=-90, maximum=90),
+        "elevation": Param("number", 50.0, "海拔 m", minimum=-300, maximum=6000),
+        "overpassDates": Param("string-list", None, "要生成的日期 [\"YYYY-MM-DD\", ...]（过境时刻沿用工程的 UTC 时分）；缺省为工程的过境日"),
+        **_SCENE_PARAMETERS,
+    },
+    notes="引擎的叶片光学（Cab、Cw、Cdm、N）与光合（Vcmax）参数按地类取 classes.json，暂不能逐像元输入；生成的 cab / vcmax25 栅格未写进工程。",
+)
+
 TASKS: dict[str, TaskSpec] = {spec.name: spec for spec in (SPLIT_WINDOW, LSCT2, LSCT3, ANGLE, TIME, TVDI, STREAM_PROJECT,
                                                             DOWNSCALE, FUSION, TEMPORAL, MONTHLY, SENSOR_READ,
-                                                            CROP_GROWTH, ORCHARD_GROWTH, FOREST_GROWTH)}
+                                                            CROP_GROWTH, ORCHARD_GROWTH, FOREST_GROWTH, GRASS_GROWTH, SCENE_GROWTH,
+                                                            STREAM_COUPLING)}
 
 
 def register(spec: TaskSpec) -> None:

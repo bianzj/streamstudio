@@ -1,0 +1,13 @@
+{
+    "kind": "stream-python-request",
+    "schemaVersion": 1,
+    "task": "growth.grass",
+    "outputDir": "output/grass-alpine",
+    "parameters": {
+        "weather": "inputs/weather_haibei_2018-2023_nasa-power.csv",
+        "latitude": 37.61,
+        "elevation": 3200,
+        "grass": "高寒草甸",
+        "grazing": 0.005
+    }
+}

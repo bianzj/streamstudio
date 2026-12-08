@@ -574,18 +574,55 @@ def needed_months(plan):
 
 
 DAILY_FIELDS_NEEDED = ("lai", "height_m", "crown_cover", "asw_mm", "f_sw", "leafless", "stems_ha", "dbh_cm", "crown_width_m",
-                       "crown_length_m", "crown_base_m", "volume_m3_ha", "biom_stem", "biom_foliage", "sla")
+                       "crown_length_m", "crown_base_m", "volume_m3_ha", "biom_stem", "biom_foliage", "sla", "foliage_debt")
+LEAF_PHENOLOGY_DEFAULTS = {"GDD_LEAF_START": 120.0, "GDD_LEAF_FULL": 400.0, "TBASE_LEAF": 5.0, "DL_FALL": 11.0, "T_FALL": -2.0, "FALL_DAYS": 30.0}
 
 
-def daily_states(res, monthly, p: dict, traits: dict, plan, *, smw, smfc, asw_max, water_limited: bool):
+def leaf_phenology(dates, tmin, tmax, latitude: float, p: dict):
+    """落叶树的逐日叶量比例 0–1（逐日气象，2026-12-08）：每年 1 月 1 日（南半球 7 月 1 日）起累计 > TBASE_LEAF 的积温，
+    GDD_LEAF_START 开始展叶、GDD_LEAF_FULL 展叶完成（线性）；9 月起（南半球 3 月起）日长短于 DL_FALL 或最低气温低于 T_FALL 时开始落叶，
+    FALL_DAYS 天内落完。返回 (比例数组, 阶段名列表：leafless / leaf-out / leaf-on / leaf-fall)。常绿树返回 None。"""
+    if not is_deciduous(p):
+        return None
+    q = {k: float(p.get(k, v)) for k, v in LEAF_PHENOLOGY_DEFAULTS.items()}
+    from .atmosphere import day_length
+
+    doy = np.array([d.timetuple().tm_yday for d in dates])
+    daylen = day_length(doy, latitude, 0.0)
+    tmean = (np.asarray(tmin) + np.asarray(tmax)) / 2.0
+    south = latitude < 0
+    frac = np.zeros(len(dates))
+    names = []
+    gdd, fall_start, prev = 0.0, None, 0.0
+    for i, d in enumerate(dates):
+        new_year = (d.month == 7 and d.day == 1) if south else (d.month == 1 and d.day == 1)
+        if new_year or i == 0:
+            gdd, fall_start = 0.0, None
+        gdd += max(0.0, tmean[i] - q["TBASE_LEAF"])
+        autumn = (d.month >= 3 and d.month < 7) if south else d.month >= 9
+        if fall_start is None and autumn and prev > 0 and (daylen[i] < q["DL_FALL"] or tmin[i] < q["T_FALL"]):
+            fall_start = i
+        if fall_start is not None:
+            f = max(0.0, 1.0 - (i - fall_start) / max(q["FALL_DAYS"], 1.0))
+            name = "leaf-fall" if f > 0 else "leafless"
+        else:
+            f = float(np.clip((gdd - q["GDD_LEAF_START"]) / max(q["GDD_LEAF_FULL"] - q["GDD_LEAF_START"], 1.0), 0.0, 1.0))
+            name = "leafless" if f <= 0 else ("leaf-on" if f >= 1 else "leaf-out")
+        frac[i], prev = f, f
+        names.append(name)
+    return frac, names
+
+
+def daily_states(res, monthly, p: dict, traits: dict, plan, *, smw, smfc, asw_max, water_limited: bool, phenology=None):
     """把逐月记录按日期插值成与作物 / 果园分支同一套字段的逐日状态。
 
     plan 来自 daily_plan（None 的日期给 NaN）。连续量（LAI、树高、覆盖度、土壤水、胸径、株数、材积……）在相邻两个月末之间线性插值；
-    落叶树的展叶、落叶因此分摊到 leafgrow / leaffall 那个月里。水分胁迫（fSW）与物候阶段取日期所在月。
-    返回 (dict{字段: (日期数, n)}, 阶段名列表)。"""
+    水分胁迫（fSW）取日期所在月。落叶树给了 phenology（每个输出日期的 (叶量比例, 阶段名)，来自 leaf_phenology）时，
+    LAI = 夏季叶量（无叶期取 3-PG 记下的展叶欠账）按月插值 × 逐日叶量比例，展叶、落叶按日；没给时按月插值（展叶、落叶分摊在
+    leafgrow / leaffall 那个月）、阶段取所在月。返回 (dict{字段: (日期数, n)}, 阶段名列表)。"""
     rec = res["records"]
     pos = {mi: j for j, mi in enumerate(res["record_index"])}
-    n = next(iter(rec.values())).shape[1]
+    n = int(np.asarray(res["failed"]).size)
     nd = len(plan)
     out = {k: np.full((nd, n), np.nan) for k in ("lai", "lai_senescent", "canopy_height", "cover", "soil_moisture", "water_stress",
                                                  "stems", "dbh", "crown_diameter", "crown_length", "crown_base", "volume", "above_ground",
@@ -604,7 +641,11 @@ def daily_states(res, monthly, p: dict, traits: dict, plan, *, smw, smfc, asw_ma
         def lin(name):
             return (1.0 - w) * rec[name][j0] + w * rec[name][j1]
 
-        lai = lin("lai")
+        if phenology is not None and is_deciduous(p):
+            potential = {j: np.where(rec["leafless"][j] == 1.0, rec["foliage_debt"][j] * rec["sla"][j] * 0.1, rec["lai"][j]) for j in (j0, j1)}
+            lai = ((1.0 - w) * potential[j0] + w * potential[j1]) * phenology[d][0]
+        else:
+            lai = lin("lai")
         out["lai"][d] = lai
         out["lai_senescent"][d] = np.where(np.isfinite(lai), 0.0, np.nan)
         out["canopy_height"][d] = lin("height_m")
@@ -624,7 +665,7 @@ def daily_states(res, monthly, p: dict, traits: dict, plan, *, smw, smfc, asw_ma
         out["cdm"][d] = np.where(leafy, cdm, np.nan)
         out["cw"][d] = np.where(leafy, cdm * traits["CW_RATIO"], np.nan)
         out["prospect_n"][d] = np.where(leafy, traits["PROSPECT_N"], np.nan)
-        name = stage_of_month(int(monthly.month[km]), p)
+        name = phenology[d][1] if (phenology is not None and is_deciduous(p)) else stage_of_month(int(monthly.month[km]), p)
         stages.append(name)
         out["stage"][d] = np.where(np.isfinite(lai), stage_code(name), STAGE_CODES["failed"])
     return out, stages

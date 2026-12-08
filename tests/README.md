@@ -30,7 +30,7 @@
 | 005 | `005-modis-beijing-eb/` | 北京 MODIS 1 km，ERA5 能量平衡（STREAM 遥感） | 内置示例 |
 | 006 | `006-landsat-beijing-eb/` | 北京 Landsat 300 m，ERA5 能量平衡（STREAM 遥感） | 内置示例 |
 | 007 | `007-beijing-multisensor/` | 北京多传感器观测模拟（7 个传感器、16 个观测角变体，`run_all.mjs`） | 内置示例 |
-| 008 | `008-growth/` | STREAM 植被生长模块 Python 任务（23 个请求）：小麦、玉米、水稻、大豆、棉花的主要种植类型，苹果、柑橘果园，杉木、马尾松、桉树、杨树、栎类与欧洲赤松森林，作物、果园、森林各一个栅格模式；`request-*.json` 用 `python -m streamcore.run` 运行，气象是 NASA POWER 逐日数据（`inputs/`） | 测试工程 |
+| 008 | `008-growth/` | STREAM 植被生长模块 Python 任务（28 个请求）：小麦、玉米、水稻、大豆、棉花的主要种植类型，苹果、柑橘果园，杉木、马尾松、桉树、杨树、栎类与欧洲赤松森林，典型草原、高寒草甸、城市草坪，作物、果园、森林各一个栅格模式，北京地类栅格的整景植被生长与对接 STREAM 影像工程；`request-*.json` 用 `python -m streamcore.run` 运行，气象是 NASA POWER 逐日数据（`inputs/`） | 测试工程 |
 
 图文案例库（报告、图件、`manifest.json` 的文件哈希清单）在 [docs/cases](../docs/cases)。001–004 的输入和发布字节用 SHA-256 登记，`.gitattributes` 保持这些文件不做行尾转换；原内置示例（`crop_gpp_npp`、`forest`、`urban_block`、005–007）沿用仓库默认的行尾规范化。
 

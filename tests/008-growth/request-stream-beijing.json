@@ -1,0 +1,15 @@
+{
+    "kind": "stream-python-request",
+    "schemaVersion": 1,
+    "task": "growth.stream",
+    "outputDir": "output/stream-beijing",
+    "parameters": {
+        "project": "../006-landsat-beijing-eb/project.json",
+        "weather": "inputs/weather_beijing_2018-2019_nasa-power.csv",
+        "elevation": 100,
+        "overpassDates": [
+            "2019-05-01",
+            "2019-08-15"
+        ]
+    }
+}

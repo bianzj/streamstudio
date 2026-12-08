@@ -1,4 +1,4 @@
-# stream-growth：STREAM 植被生长模块（作物、果园、森林 3-PG 分支）
+# stream-growth：STREAM 植被生长模块（作物、果园、森林 3-PG、草地分支与整景入口）
 # StreamStudio 自有（2026-12-08）。只依赖 numpy；streamgrowth.wofost 是物候对照用的 PCSE 接口（可选依赖 reference，任务不用）。
 [build-system]
 requires = ["setuptools>=68"]
@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "streamgrowth"
 version = "0.3.0"
-description = "STREAM 植被生长模块：作物分支（WOFOST 式物候与分配 + 光能利用率 + LINTUL 衰老 + 根区水桶）、果园分支与森林分支（3-PG）"
+description = "STREAM 植被生长模块：作物分支（WOFOST 式物候与分配 + 光能利用率 + LINTUL 衰老 + 根区水桶）、果园、森林（3-PG）、草地分支与整景入口"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
