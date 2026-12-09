@@ -6,6 +6,7 @@
 #include <exception>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 
 namespace histream::cpu {
 
@@ -15,6 +16,14 @@ template <typename Body>
 bool parallelRanges(std::size_t count, std::size_t grain, int threads, Body&& body,
                     const std::atomic<bool>* cancelled = nullptr)
 {
+#ifndef _OPENMP
+    // Without OpenMP in the calling source file the pragma below is silently ignored and the loop
+    // runs on one thread (2026-12-09: facetrt_vulkan.cpp was missing from the /openmp file list and
+    // the forest FacetRT resampling ran single-threaded for hours). Checked only on instantiation,
+    // so files that include this header without calling parallelRanges are unaffected.
+    static_assert(std::is_void_v<std::remove_reference_t<Body>>,
+                  "histream::cpu::parallelRanges requires the calling source file to be compiled with OpenMP");
+#endif
     if (count == 0) return true;
     if (threads < 1) throw std::invalid_argument("OpenMP thread count must be positive");
     if (cancelled && cancelled->load(std::memory_order_relaxed)) return false;

@@ -161,6 +161,9 @@ struct GraphDiagnostics
     // Receiving sides without a primary visibility sample and count recovered by surface rays.
     uint32_t zeroSampleSides{};
     uint32_t resampledSides{};
+    // 补算每侧射线数（72，边表容量不足时 48/24；无补算为 0）与因容量不足未补算的侧数（2026-12-09）。
+    uint32_t resampleRaysPerSide{};
+    uint32_t resampleSkippedSides{};
     uint32_t receivingSides{};
     float graphBuildMs{};
     bool graphValidated{};
@@ -185,10 +188,22 @@ struct CsrEdge
 };
 
 // Trace cosine-weighted visibility only for active sides without raster samples.
+// edgeCapacity 为补算后 CSR 有向边总数上限（GPU 路径取单个存储缓冲/单次分配/显存堆可容纳的边数）。
+// 2026-12-09：森林 1024² 下 82% 的接收侧无样本，按每侧 72 条射线全量补算后边表达 8.3 亿条（6.6 GB），
+// 超过 GPU 单缓冲 4 GB，GPU 后端分配失败。现在先抽样试算：72 条放不下时每侧改用 48 或 24 条射线
+// （每个原点 24 条本身就是完整的余弦加权半球样本，结果无偏、噪声增大）；仍超出时按侧号顺序补到容量为止，
+// 其余侧保持“无样本”。容量足够时（作物、城市等）与原来逐位相同。stats 可选，返回实际射线数等。
+struct ResampleStats
+{
+    uint32_t raysPerSide{};            // 每个补算侧的射线数：72、48 或 24
+    uint32_t capacitySkippedSides{};   // 因边表容量不足未补算、保持无样本的侧数
+    uint64_t edgeCapacity{};           // 使用的边表容量上限
+};
 uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Config& config,
                                    std::vector<uint32_t>& denominators, std::vector<uint32_t>& skyCounts,
                                    std::vector<uint32_t>& groundCounts, std::vector<uint32_t>& rowOffsets,
-                                   std::vector<CsrEdge>& edges);
+                                   std::vector<CsrEdge>& edges, uint64_t edgeCapacity = 0xffffffffULL,
+                                   ResampleStats* stats = nullptr);
 
 // Lower boundary of the visibility graph. Downward lines that leave the scene
 // without a hit see the "equivalent ground": the area-weighted mean radiosity of

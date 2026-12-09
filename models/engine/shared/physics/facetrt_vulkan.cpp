@@ -28,12 +28,14 @@
 #include "../compute/cpu_executor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -151,8 +153,9 @@ void dispatchLinear64(VkCommandBuffer commandBuffer, uint64_t items)
 uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Config& config,
                                    std::vector<uint32_t>& denominators, std::vector<uint32_t>& skyCounts,
                                    std::vector<uint32_t>& groundCounts, std::vector<uint32_t>& rowOffsets,
-                                   std::vector<CsrEdge>& edges)
+                                   std::vector<CsrEdge>& edges, uint64_t edgeCapacity, ResampleStats* stats)
 {
+    if (stats) *stats = ResampleStats{0U, 0U, edgeCapacity};
     const size_t sides = denominators.size();
     if (vertices.size() % 3U != 0U || sides != vertices.size() / 3U * 2U || skyCounts.size() != sides ||
         groundCounts.size() != sides || rowOffsets.size() != sides + 1U || rowOffsets.back() != edges.size())
@@ -166,6 +169,20 @@ uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Co
         missing.push_back(side);
     }
     if (missing.empty()) return 0U;
+    // 进度输出（2026-12-09）：缺采样侧多时（森林 1024² 下约 82% 的接收侧）这一段是数千万侧 × 72 条
+    // CPU 射线，需要数分钟；开始、BVH 建好、追踪中每 10 s、结束各打印一行，避免长时间无输出。
+    const auto resampleBegin = std::chrono::steady_clock::now();
+    const auto resampleSeconds = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - resampleBegin).count();
+    };
+    constexpr size_t grain = 64U;
+    const int threads = std::min(omp_get_max_threads(), static_cast<int>((missing.size() + grain - 1U) / grain));
+    const uint32_t tiles = std::min(config.periodicNeighborCount, 20U) + 1U;
+    std::cout << "facetrt: surface-ray resampling: " << missing.size() << " undersampled receiving sides of "
+              << sides << " (" << std::fixed << std::setprecision(1) << 100.0 * missing.size() / sides
+              << std::defaultfloat << std::setprecision(6) << "%), BVH over " << vertices.size() / 3U
+              << " facets x " << tiles << " tiles, " << threads << " threads, edge capacity " << edgeCapacity
+              << std::endl;
 
     using namespace histream::raytracing;
     std::vector<std::vector<Triangle>> meshes(1);
@@ -175,7 +192,7 @@ uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Co
         for (size_t corner = 0; corner < 3U; ++corner)
             for (size_t axis = 0; axis < 3U; ++axis)
                 triangles[facet].vertices[corner][axis] = vertices[facet * 3U + corner].position[axis];
-    std::vector<Instance> instances(std::min(config.periodicNeighborCount, 20U) + 1U);
+    std::vector<Instance> instances(tiles);
     for (uint32_t tile = 1; tile < instances.size(); ++tile) {
         const auto offset = periodicTileOffset(tile);
         const double dx = static_cast<double>(offset[0]) * config.periodicSizeX;
@@ -186,6 +203,7 @@ uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Co
         instances[tile].worldToLocal.rows[2][3] = -dz;
     }
     const TriangleBvh tree(std::move(meshes), std::move(instances));
+    std::cout << "facetrt: surface-ray resampling: CPU BVH built in " << resampleSeconds() << " s" << std::endl;
 
     std::array<std::array<Vector3, kVisibilityRayDirections>, kVisibilityRayOrigins> localDirections{};
     for (size_t p = 0; p < kVisibilityRayOrigins; ++p) {
@@ -201,60 +219,145 @@ uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Co
         uint32_t sky{}, ground{};
         std::vector<CsrEdge> neighbors;
     };
-    std::vector<SupplementalRow> supplemental(missing.size());
-    constexpr size_t grain = 64U;
-    const int threads = std::min(omp_get_max_threads(), static_cast<int>((missing.size() + grain - 1U) / grain));
-    histream::cpu::parallelRanges(missing.size(), grain, threads, [&](size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i) {
-            const uint32_t side = missing[i];
-            const uint32_t facet = side / 2U;
-            const Vertex* v = &vertices[size_t(facet) * 3U];
-            std::array<float, 3> ab{}, ac{}, normal{};
-            for (size_t axis = 0; axis < 3U; ++axis) {
-                ab[axis] = v[1].position[axis] - v[0].position[axis];
-                ac[axis] = v[2].position[axis] - v[0].position[axis];
-                normal[axis] = (side & 1U) ? -v[0].normal[axis] : v[0].normal[axis];
-            }
-            const auto cross = cross3(ab, ac);
-            if (!(dot3(cross, cross) > 0.0f) || !(dot3(normal, normal) > 1.0e-16f)) continue;
-            normal = normalize3(normal);
-            const auto tangent = normalize3(cross3(normal, std::abs(normal[1]) < 0.9f
-                ? std::array<float, 3>{0.0f, 1.0f, 0.0f} : std::array<float, 3>{1.0f, 0.0f, 0.0f}));
-            const auto bitangent = cross3(normal, tangent);
+    // 追踪一个缺采样侧：前 origins 个原点各 kVisibilityRayDirections 条余弦加权射线（每个原点本身就是完整的
+    // 半球样本，只用前 1 或 2 个原点结果无偏、噪声更大）。distinct 非空时（试算）记录只用前 k+1 个原点时的
+    // 不同邻侧数，用于估计补算后的边数。origins = 3 时与原实现的射线、顺序、计数完全相同。
+    const auto traceSide = [&](uint32_t side, size_t origins, SupplementalRow& row,
+                               std::array<uint32_t, kVisibilityRayOrigins>* distinct) {
+        const uint32_t facet = side / 2U;
+        const Vertex* v = &vertices[size_t(facet) * 3U];
+        std::array<float, 3> ab{}, ac{}, normal{};
+        for (size_t axis = 0; axis < 3U; ++axis) {
+            ab[axis] = v[1].position[axis] - v[0].position[axis];
+            ac[axis] = v[2].position[axis] - v[0].position[axis];
+            normal[axis] = (side & 1U) ? -v[0].normal[axis] : v[0].normal[axis];
+        }
+        const auto cross = cross3(ab, ac);
+        if (!(dot3(cross, cross) > 0.0f) || !(dot3(normal, normal) > 1.0e-16f)) return;
+        normal = normalize3(normal);
+        const auto tangent = normalize3(cross3(normal, std::abs(normal[1]) < 0.9f
+            ? std::array<float, 3>{0.0f, 1.0f, 0.0f} : std::array<float, 3>{1.0f, 0.0f, 0.0f}));
+        const auto bitangent = cross3(normal, tangent);
 
-            auto& row = supplemental[i];
-            std::array<uint32_t, kVisibilityRaySamples> seen{};
-            size_t hits = 0;
-            for (size_t p = 0; p < kVisibilityRayOrigins; ++p) {
-                Ray ray;
+        std::array<uint32_t, kVisibilityRaySamples> seen{};
+        size_t hits = 0;
+        for (size_t p = 0; p < origins; ++p) {
+            Ray ray;
+            for (size_t axis = 0; axis < 3U; ++axis)
+                ray.origin[axis] = (4.0 * v[p].position[axis] + v[(p + 1) % 3U].position[axis] +
+                                    v[(p + 2) % 3U].position[axis]) / 6.0;
+            ray.minimum = 64.0 * std::numeric_limits<double>::epsilon() *
+                std::max({1.0, std::abs(ray.origin[0]), std::abs(ray.origin[1]), std::abs(ray.origin[2])});
+            for (const auto& local : localDirections[p]) {
                 for (size_t axis = 0; axis < 3U; ++axis)
-                    ray.origin[axis] = (4.0 * v[p].position[axis] + v[(p + 1) % 3U].position[axis] +
-                                        v[(p + 2) % 3U].position[axis]) / 6.0;
-                ray.minimum = 64.0 * std::numeric_limits<double>::epsilon() *
-                    std::max({1.0, std::abs(ray.origin[0]), std::abs(ray.origin[1]), std::abs(ray.origin[2])});
-                for (const auto& local : localDirections[p]) {
-                    for (size_t axis = 0; axis < 3U; ++axis)
-                        ray.direction[axis] = tangent[axis] * local[0] + bitangent[axis] * local[1] + normal[axis] * local[2];
-                    const auto hit = tree.closestHit(ray);
-                    if (!hit) {
-                        ++(ray.direction[1] < 0.0 ? row.ground : row.sky);
-                        continue;
-                    }
-                    const auto& hitNormal = vertices[hit->triangle * 3U].normal;
-                    const double facing = hitNormal[0] * ray.direction[0] + hitNormal[1] * ray.direction[1] +
-                                          hitNormal[2] * ray.direction[2];
-                    const uint32_t neighbor = static_cast<uint32_t>(hit->triangle * 2U) + (facing > 0.0 ? 1U : 0U);
-                    if (groundCounts[neighbor] == kInactiveSide) ++row.ground;
-                    else seen[hits++] = neighbor;
+                    ray.direction[axis] = tangent[axis] * local[0] + bitangent[axis] * local[1] + normal[axis] * local[2];
+                const auto hit = tree.closestHit(ray);
+                if (!hit) {
+                    ++(ray.direction[1] < 0.0 ? row.ground : row.sky);
+                    continue;
                 }
+                const auto& hitNormal = vertices[hit->triangle * 3U].normal;
+                const double facing = hitNormal[0] * ray.direction[0] + hitNormal[1] * ray.direction[1] +
+                                      hitNormal[2] * ray.direction[2];
+                const uint32_t neighbor = static_cast<uint32_t>(hit->triangle * 2U) + (facing > 0.0 ? 1U : 0U);
+                if (groundCounts[neighbor] == kInactiveSide) ++row.ground;
+                else seen[hits++] = neighbor;
             }
-            std::sort(seen.begin(), seen.begin() + hits);
-            for (size_t h = 0; h < hits; ++h) {
-                if (!row.neighbors.empty() && row.neighbors.back().neighbor == seen[h]) ++row.neighbors.back().count;
-                else row.neighbors.push_back({seen[h], 1U});
+            if (distinct) {
+                std::array<uint32_t, kVisibilityRaySamples> sorted = seen;
+                std::sort(sorted.begin(), sorted.begin() + hits);
+                (*distinct)[p] = static_cast<uint32_t>(std::unique(sorted.begin(), sorted.begin() + hits) - sorted.begin());
             }
         }
-    });
+        std::sort(seen.begin(), seen.begin() + hits);
+        for (size_t h = 0; h < hits; ++h) {
+            if (!row.neighbors.empty() && row.neighbors.back().neighbor == seen[h]) ++row.neighbors.back().count;
+            else row.neighbors.push_back({seen[h], 1U});
+        }
+    };
+
+    // 边表容量：补算行的邻边总数不得超过 room（edges 里缺采样行的旧边会被删掉，这里不扣，偏保守）。
+    // 最坏情况（每条射线一个不同邻侧）也放得下时直接用 72 条射线，不试算——作物、城市走这条路，结果不变。
+    // 否则按侧号等距抽约 16384 个缺采样侧试算，估计 72/48/24 条射线时的边数，取放得下的最多射线数。
+    const uint64_t room = edgeCapacity > edges.size() ? edgeCapacity - edges.size() : 0U;
+    size_t origins = kVisibilityRayOrigins;
+    if (uint64_t(missing.size()) * kVisibilityRaySamples > room) {
+        const size_t stride = std::max<size_t>(1U, missing.size() / 16384U);
+        const size_t pilotCount = (missing.size() + stride - 1U) / stride;
+        std::vector<std::array<uint32_t, kVisibilityRayOrigins>> pilot(pilotCount);
+        const int pilotThreads = std::min(threads, static_cast<int>((pilotCount + 15U) / 16U));
+        histream::cpu::parallelRanges(pilotCount, 16U, pilotThreads, [&](size_t begin, size_t end) {
+            for (size_t j = begin; j < end; ++j) {
+                SupplementalRow scratch;
+                traceSide(missing[j * stride], kVisibilityRayOrigins, scratch, &pilot[j]);
+            }
+        });
+        std::array<double, kVisibilityRayOrigins> estimate{};
+        for (size_t k = 0; k < kVisibilityRayOrigins; ++k) {
+            uint64_t sum = 0;
+            for (const auto& sample : pilot) sum += sample[k];
+            // 5% 余量覆盖抽样误差；真正超出时由下面的追踪守卫截断。
+            estimate[k] = 1.05 * double(sum) / double(pilotCount) * double(missing.size());
+        }
+        origins = 1U;
+        for (size_t k = kVisibilityRayOrigins; k > 1U; --k)
+            if (estimate[k - 1U] <= double(room)) { origins = k; break; }
+        std::cout << "facetrt: surface-ray resampling: pilot of " << pilotCount << " sides estimates "
+                  << std::fixed << std::setprecision(0) << estimate[2] << " / " << estimate[1] << " / " << estimate[0]
+                  << std::defaultfloat << std::setprecision(6) << " supplemental edges for 72 / 48 / 24 rays, room "
+                  << room << "; using " << origins * kVisibilityRayDirections << " rays per side ("
+                  << resampleSeconds() << " s)" << std::endl;
+        if (origins < kVisibilityRayOrigins)
+            std::cout << "facetrt: warning: surface-ray resampling uses " << origins * kVisibilityRayDirections
+                      << " instead of " << kVisibilityRaySamples << " rays per side so that the visibility graph fits "
+                      << "the edge capacity " << edgeCapacity << " (unbiased, more per-facet noise)" << std::endl;
+    }
+    const uint32_t raysPerSide = static_cast<uint32_t>(origins * kVisibilityRayDirections);
+    if (stats) stats->raysPerSide = raysPerSide;
+
+    std::vector<SupplementalRow> supplemental(missing.size());
+    // 每个块结束后计数；越过下一个报告时刻的那个线程负责打印一行（compare_exchange 保证只打一次）。
+    // 已追踪的邻边数超过 room 时置取消标志：块按顺序领取，已领取的块都会做完，所以下面按侧号顺序
+    // 截取的前缀全部已追踪，截断位置与线程调度无关。
+    constexpr double kProgressIntervalSeconds = 10.0;
+    const double traceBegin = resampleSeconds();
+    std::atomic<size_t> tracedSides{0};
+    std::atomic<uint64_t> tracedEdges{0};
+    std::atomic<bool> overCapacity{false};
+    std::atomic<double> nextReport{traceBegin + kProgressIntervalSeconds};
+    histream::cpu::parallelRanges(missing.size(), grain, threads, [&](size_t begin, size_t end) {
+        uint64_t chunkEdges = 0;
+        for (size_t i = begin; i < end; ++i) {
+            traceSide(missing[i], origins, supplemental[i], nullptr);
+            chunkEdges += supplemental[i].neighbors.size();
+        }
+        if (tracedEdges.fetch_add(chunkEdges, std::memory_order_relaxed) + chunkEdges > room)
+            overCapacity.store(true, std::memory_order_relaxed);
+        const size_t done = tracedSides.fetch_add(end - begin, std::memory_order_relaxed) + (end - begin);
+        double due = nextReport.load(std::memory_order_relaxed);
+        const double now = resampleSeconds();
+        if (now < due || !nextReport.compare_exchange_strong(due, now + kProgressIntervalSeconds)) return;
+        const double rate = done / (std::max)(now - traceBegin, 1.0e-3);
+        std::ostringstream line;
+        line << "facetrt: surface-ray resampling: " << done << " / " << missing.size() << " sides ("
+             << std::fixed << std::setprecision(1) << 100.0 * done / missing.size() << "%), "
+             << std::setprecision(0) << now << " s, about " << (missing.size() - done) / rate << " s left\n";
+        std::cout << line.str() << std::flush;
+    }, &overCapacity);
+    if (overCapacity.load()) {
+        // 估计偏小的兜底：按侧号顺序保留放得下的前缀，其余侧清空，保持“无样本”。
+        uint64_t used = 0;
+        size_t cut = 0;
+        while (cut < missing.size() && used + supplemental[cut].neighbors.size() <= room)
+            used += supplemental[cut++].neighbors.size();
+        for (size_t i = cut; i < missing.size(); ++i) supplemental[i] = SupplementalRow{};
+        if (stats) stats->capacitySkippedSides = static_cast<uint32_t>(missing.size() - cut);
+        std::cout << "facetrt: warning: surface-ray resampling reached the edge capacity " << edgeCapacity
+                  << "; " << missing.size() - cut << " undersampled sides keep no visibility sample" << std::endl;
+    }
+    std::cout << "facetrt: surface-ray resampling: traced " << tracedSides.load() << " sides x " << raysPerSide
+              << " rays, " << tracedEdges.load() << " supplemental edges, in " << resampleSeconds() << " s"
+              << std::endl;
 
     // Keep measured rows and counts unchanged. Supplemental rows estimate only the
     // receiving side, avoiding a new sample weight on already-measured neighbors.
@@ -301,7 +404,7 @@ uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Co
         const SupplementalRow* row = next != 0U && side == missing[next - 1U] ? &supplemental[--next] : nullptr;
         if (row && filled(*row)) {
             // 该行已在上面清空，这里只写入补采样结果。
-            denominators[side] = kVisibilityRaySamples;
+            denominators[side] = raysPerSide;
             skyCounts[side] = row->sky;
             groundCounts[side] = row->ground;
             std::copy_backward(row->neighbors.begin(), row->neighbors.end(), edges.begin() + writeEnd);
@@ -2590,8 +2693,28 @@ GraphDiagnostics FacetrtVulkan::buildVisibilityGraphOnce(
     diagnostics.receivingSides = receivingSides;
     if (diagnostics.zeroSampleSides != 0U) {
         ensureHostCsr();
+        // 补算后的边表要整块放进一个存储缓冲（求解着色器按单个绑定读 edges），并经同样大小的暂存缓冲上传：
+        // 容量取 maxStorageBufferRange、单次分配上限 maxMemoryAllocationSize 与最大显存堆 1/4 的最小值。
+        // 2026-12-09：森林全量补算 8.3 亿条边（6.6 GB）超过 4 GB 单次分配上限，GPU 后端整体失败回退 CPU。
+        VkPhysicalDeviceMaintenance3Properties maintenance3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        properties2.pNext = &maintenance3;
+        vkGetPhysicalDeviceProperties2(m_physicalDevice, &properties2);
+        VkPhysicalDeviceMemoryProperties memoryProperties{};
+        vkGetPhysicalDeviceMemoryProperties(m_physicalDevice, &memoryProperties);
+        VkDeviceSize deviceHeap = 0;
+        for (uint32_t heap = 0; heap < memoryProperties.memoryHeapCount; ++heap)
+            if (memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                deviceHeap = std::max(deviceHeap, memoryProperties.memoryHeaps[heap].size);
+        VkDeviceSize edgeBytes = std::min<VkDeviceSize>(properties2.properties.limits.maxStorageBufferRange,
+                                                        maintenance3.maxMemoryAllocationSize);
+        if (deviceHeap != 0U) edgeBytes = std::min<VkDeviceSize>(edgeBytes, deviceHeap / 4U);
+        ResampleStats resample;
         diagnostics.resampledSides = completeMissingVisibility(m_geometry, m_config, m_denominatorCpu,
-            m_skyCountsCpu, m_groundCountsCpu, m_rowOffsetsCpu, m_edgesCpu);
+            m_skyCountsCpu, m_groundCountsCpu, m_rowOffsetsCpu, m_edgesCpu,
+            std::min<uint64_t>(edgeBytes / sizeof(CsrEdge), std::numeric_limits<uint32_t>::max()), &resample);
+        diagnostics.resampleRaysPerSide = resample.raysPerSide;
+        diagnostics.resampleSkippedSides = resample.capacitySkippedSides;
         if (diagnostics.resampledSides != 0U) {
             if (m_csrOnDevice) {
                 destroyBuffer(m_rowOffsets);

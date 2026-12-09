@@ -407,8 +407,11 @@ target_link_libraries(${PROJNAME} ${OpenCV_LIBS})
 
 # The heterogeneous-voxel preprocessor and the Facet CPU backend are written for
 # OpenMP. Scope the flag to those files so Eigen elsewhere is not implicitly parallelised.
+# facetrt_vulkan.cpp 的缺采样补算（completeMissingVisibility）用 cpu::parallelRanges 多线程追踪 CPU 射线；
+# 不带 /openmp 时 #pragma omp 被静默忽略、整段退化为单线程（森林 2590 万侧约需数小时，2026-12-09）。
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 set_source_files_properties("${ENGINE_SOURCE_DIR}/shared/compute/cpu_executor.cpp" "${ENGINE_SOURCE_DIR}/shared/geometry/hexvoxel.cpp" "${ENGINE_SOURCE_DIR}/shared/physics/facetrtcore.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/facetrt_vulkan.cpp"
     "${ENGINE_SOURCE_DIR}/voxelrt/cpu_voxelrt.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_voxeleb.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_fluid_lbm.cpp" "${ENGINE_SOURCE_DIR}/raytracing/cpu_raytracing.cpp"
     PROPERTIES COMPILE_OPTIONS "${OpenMP_CXX_FLAGS}")
 target_link_libraries(${PROJNAME} ${OpenMP_CXX_LIBRARIES})

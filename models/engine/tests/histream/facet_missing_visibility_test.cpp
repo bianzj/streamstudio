@@ -98,6 +98,35 @@ int main(int argc, char** argv)
                     "an unresampled row was modified");
         }
         std::cout << "unsampled sides with existing edges are replaced or kept, never fatal\n";
+        // 边表容量不足（2026-12-09，森林全量补算超过 GPU 单缓冲）：减少每侧射线数或截断，补算后的边数
+        // 不超过容量，补算行仍闭合、分母等于实际射线数，其余缺采样侧保持无样本，已测量行不变。
+        for (const uint64_t room : {0ULL, 1ULL, 2ULL, 3ULL, 1000ULL}) {
+            std::vector<uint32_t> d{0, 0, 8, 8, 8, 8, 8, 0};
+            std::vector<uint32_t> s{0, 0, 8, 5, 8, 5, 8, 0};
+            std::vector<uint32_t> g{0, 0, 0, 0, 0, 0, 0, facetvk::kInactiveSide};
+            std::vector<uint32_t> r{0, 0, 0, 0, 1, 1, 2, 2, 2};
+            std::vector<facetvk::CsrEdge> e{{5, 3}, {3, 3}};
+            const uint64_t capacity = e.size() + room;
+            facetvk::ResampleStats stats;
+            const uint32_t resampled = facetvk::completeMissingVisibility(vertices, {}, d, s, g, r, e, capacity, &stats);
+            require(stats.raysPerSide == 24 || stats.raysPerSide == 48 || stats.raysPerSide == 72,
+                    "resampling used an unexpected ray count");
+            require(resampled + stats.capacitySkippedSides == 2, "capacity-limited sides were lost");
+            require(e.size() <= capacity && r.back() == e.size(), "supplemented graph exceeds the edge capacity");
+            require(room < 1000ULL || (stats.raysPerSide == 72 && resampled == 2 && d[0] == denom[0] &&
+                                        s[0] == sky[0] && r == rows && e.size() == edges.size()),
+                    "ample capacity changed the unlimited result");
+            for (uint32_t side = 0; side < 2; ++side) {
+                uint32_t total = s[side] + g[side];
+                for (uint32_t k = r[side]; k < r[side + 1]; ++k) total += e[k].count;
+                require(d[side] == 0 ? total == 0 && r[side] == r[side + 1] : d[side] == stats.raysPerSide && total == d[side],
+                        "capacity-limited row is not closed or kept unsampled");
+            }
+            require(d[3] == 8 && s[3] == 5 && r[4] - r[3] == 1 && e[r[3]].neighbor == 5 && e[r[3]].count == 3,
+                    "capacity-limited resampling changed a sampled row");
+            std::cout << "edge room " << room << ": " << stats.raysPerSide << " rays, " << resampled << " resampled, "
+                      << stats.capacitySkippedSides << " kept unsampled\n";
+        }
         if (argc > 1) {
             facetvk::Config config;
             config.rasterWidth = config.rasterHeight = 32;

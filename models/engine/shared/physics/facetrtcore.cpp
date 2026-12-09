@@ -2708,9 +2708,12 @@ CpuGraph buildCpuGraph(const Scene& scene, const Progress& progress)
         config.periodicNeighborCount = scene.periodicNeighborCount;
         config.periodicSizeX = scene.periodicSizeX;
         config.periodicSizeZ = scene.periodicSizeZ;
+        facetvk::ResampleStats resample;
         graph.diagnostics.resampledSides = facetvk::completeMissingVisibility(
             scene.vertices, config, graph.denominators, graph.skyCounts, graph.groundCounts,
-            graph.rowOffsets, graph.edges);
+            graph.rowOffsets, graph.edges, std::numeric_limits<uint32_t>::max(), &resample);
+        graph.diagnostics.resampleRaysPerSide = resample.raysPerSide;
+        graph.diagnostics.resampleSkippedSides = resample.capacitySkippedSides;
     }
     if (std::none_of(graph.denominators.begin(), graph.denominators.end(), [](uint32_t n) { return n > 0U; }))
         throw std::runtime_error("Facet visibility graph has no receiving samples");
@@ -3621,6 +3624,7 @@ ProjectJson::Json facetVisibilityQuality(const facetvk::GraphDiagnostics& graph)
 {
     return {{"visibilityBackend", graph.visibilityBackend}, {"receivingSides", graph.receivingSides},
         {"resampledVisibilitySides", graph.resampledSides},
+        {"resampleRaysPerSide", graph.resampleRaysPerSide}, {"resampleSkippedSides", graph.resampleSkippedSides},
         {"zeroVisibilitySampleSides", graph.zeroSampleSides}, {"zeroVisibilitySamples", graph.receivingSides != 0U
             ? static_cast<double>(graph.zeroSampleSides) / graph.receivingSides : 0.0}};
 }
@@ -3668,6 +3672,8 @@ void writeWebResult(const std::string& fileName,
            << (result.backend == "Vulkan GPU" ? result.graph.visibilityBackend : std::string("cpu-raster"))
            << "\",\"receivingSides\":" << result.graph.receivingSides
            << ",\"resampledVisibilitySides\":" << result.graph.resampledSides
+           << ",\"resampleRaysPerSide\":" << result.graph.resampleRaysPerSide
+           << ",\"resampleSkippedSides\":" << result.graph.resampleSkippedSides
            << ",\"zeroVisibilitySampleSides\":" << result.graph.zeroSampleSides
            << ",\"zeroVisibilitySamples\":"
            << (result.graph.receivingSides != 0U
