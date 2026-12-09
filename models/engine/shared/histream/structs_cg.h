@@ -560,8 +560,12 @@ struct alignas(16) FluidParameters
     glm::vec4 unifiedExchange{0.0f, 0.0f, 0.3f, 0.3f};
     // x = 街谷风 U_can（m s-1，街谷墙 DOE-2 的 V），y = 屋顶风（m s-1，屋面 DOE-2 的 V），z = 街谷顶 outlet（W m-2 K-1），w 保留。
     glm::vec4 urbanWinds{0.0f};
+    // 2026-12-09 方法选项（决定 #3、#6、#7）：x = urbanRoughnessMethod（0 macdonald / 1 ruleOfThumb），
+    // y = canopyResistanceNetwork（0 ground / 1 scope），z = soilBottomBoundary（0 zeroFlux / 1 fixedTemperature），w 保留。
+    // 编码 = 共用库 enum = GLSL UE_*。
+    glm::vec4 methodOptions{0.0f};
 };
-static_assert(sizeof(FluidParameters) == 176);
+static_assert(sizeof(FluidParameters) == 192);
 static_assert(offsetof(FluidParameters, heightProfile) == 96);
 static_assert(offsetof(FluidParameters, localExchange) == 112);
 static_assert(offsetof(FluidParameters, urbanExchange) == 128);

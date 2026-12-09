@@ -244,7 +244,7 @@ project-name/
 | 项目 | 默认值 |
 |---|---|
 | 计算模式 | `eVoxelEB`：体元辐射传输与能量平衡 / Voxel Radiative Transfer & Energy Balance |
-| 土壤温度方法 | `soilTemperatureMethod = 2`：温度廓线传导模型 |
+| 土壤热方法 | `soilHeatMethod = "surface"`：半无限热惯量历史法（2026-12-09 起；此前新工程为 `soilTemperatureMethod = 2` 温度廓线传导，现为备选 `depth`） |
 | 方法 1 热历史 | `soilInertiaHistory = "full"`：完整历史（旧工程缺字段为 `"truncated"`） |
 | 气象节点 | 界面开始节点 1、结束节点 48，实际计算区间为 `[1, 48)` |
 
@@ -348,23 +348,48 @@ project-name/
 | `{"value": 350}` 或 `{"file": "...", "band": 1}` | 常数（0–700 W m⁻²）或同网格栅格，0 表示该像元不计 |
 | `{"mode": "none"}` | 不计反射天空（旧版行为） |
 
-宽带 L↓ 折算的天空温度在 8–13 μm 窗区偏高，ε≈0.97 时亮温约高 0.1–0.2 K。土壤发射率参数 `soilEmissivityModel`（hapke/constant）、`soilEmissivityK`、`surfaceTemperatureNormalisation`、`soilEmissivity`、`soilEmissivityWet` 写在 `temperature.energy` 下，RT 模式同样生效（此前只在 EB 读取）；给出 `soilEmissivity` 时能量平衡与成像共用该值。工作台表单暂无这些输入项，场景 JSON 中的 `skyLongwave` 与 `temperature.energy` 同名字段由服务端转给引擎，也可直接写入 `run-config.json`。太阳在地平线（地形时为局地坡面）以下时没有光照组分，其权重并入阴影组分。地形模式下气象强迫短波先在水平面分直射/漫射并限幅，再投影到坡面（直射乘 cos i / cos θs，漫射乘天空视角因子）用于能量平衡。
+宽带 L↓ 折算的天空温度在 8–13 μm 窗区偏高，ε≈0.97 时亮温约高 0.1–0.2 K。土壤发射率参数 `soilEmissivityModel`（hapke/constant）、`soilEmissivityK`、`surfaceTemperatureNormalisation`、`soilEmissivity`、`soilEmissivityWet` 写在 `temperature.energy` 下，RT 模式同样生效（此前只在 EB 读取）；给出 `soilEmissivity` 时能量平衡与成像共用该值。工作台 EB / RT 区有“土壤发射率模型”“天空亮温角度分布”两个下拉框（2026-12-09），其余发射率参数与 `skyLongwave` 写在场景 JSON 中，由服务端转给引擎，也可直接写入 `run-config.json`。太阳在地平线（地形时为局地坡面）以下时没有光照组分，其权重并入阴影组分。地形模式下气象强迫短波先在水平面分直射/漫射并限幅，再投影到坡面（直射乘 cos i / cos θs，漫射乘天空视角因子）用于能量平衡。
 
 **公式统一（2026-12-08）。** 同一物理关系在 STREAM、FacetEB、VoxelEB 里只保留一种做法（取文献上最好的，公式与出处见《理论手册》7.2“统一交换公式”与 `models/engine/docs/stream.md`“公式统一（2026-12-08）”）。与使用有关的变化：
 
-- **新键与缺省**：
-  - STREAM `temperature.energy.heatRoughnessKb`：≤ 0（缺省 −1）= 按公式计算裸土 kB⁻¹（裸土/冰雪 Yang 2008、城市/不透水面 Kanda 2007、水面 Brutsaert，按地类 `ground.surface` 选），> 0 为全局覆盖（≤ 20）；内置 classes.json 已删除各地类的 kB⁻¹ 常数，用户 classTable 写 `ground.heatRoughnessKb` > 0 时为该地类覆盖。FacetEB/VoxelEB 对应 `control.heatRoughnessKb`（0 = 公式，> 0 覆盖，≤ 25）。
-  - STREAM 城市参数 `indoorConvection`（W m⁻² K⁻¹，缺省 7.69）：墙体内表面改为 Robin 边界 q = h_in(T_n − T_in)（原 Dirichlet：最内节点 = 室内温度）。
-  - 三维工程：`control.stabilityCorrection` 缺省 true（缺字段也按开）；土壤物化 `rssMethod`、`thermalMethod`、`Satwater`（13.3 节）；物体物化 `roughnessMultiplier`、`convectiveScale`（9.3.1 节）；`control.urbanAerodynamics.planAreaIndex/frontalAreaIndex`（13.3 节 TEB 街谷）；`indoorHeatTransferCoefficient` 缺省 7.69；FacetEB 可选 `meteo.elevation`（m，太阳位置视差，未给时 0 m，原固定 100 m）。
-  - 气象：VoxelEB 气象文件 Rli 缺测（≤ 0）时按晴空 Prata 1996 / Swinbank 补，不再报错；FacetEB 原固定 250 K 天空回退改为同一晴空式；STREAM `longwaveDown.fallback: "brutsaert"` 值名不变，按 Prata 1996 计算。
+- **新键与缺省**（2026-12-09 起部分键名统一，见下面“方法选项”）：
+  - kB⁻¹：缺省按公式计算（裸土/冰雪 Yang 2008、城市/不透水面 Kanda 2007、水面 Brutsaert，按地类 `ground.surface` 选）；常数改为方法选项 `heatRoughnessMethod = "constant"` + `heatRoughnessKb`（上限 25）。
+  - 墙体室内换热系数 h_in 缺省 7.69 W m⁻² K⁻¹，STREAM 城市参数 `indoorHeatTransferCoefficient`（旧键 `indoorConvection`）：墙体内表面改为 Robin 边界 q = h_in(T_n − T_in)（原 Dirichlet：最内节点 = 室内温度）。
+  - 三维工程：`control.stabilityCorrection` 缺省 true（缺字段也按开）；土壤物化 `soilResistanceMethod`、`soilThermalMethod`（旧键 `rssMethod`、`thermalMethod`）、`Satwater`（13.3 节）；物体物化 `roughnessMultiplier`、`convectiveScale`（9.3.1 节）；`control.urbanAerodynamics.planAreaIndex/frontalAreaIndex`（13.3 节 TEB 街谷）；`indoorHeatTransferCoefficient` 缺省 7.69；FacetEB 可选 `meteo.elevation`（m，太阳位置视差，未给时 0 m，原固定 100 m）。
+  - 气象：VoxelEB 气象文件 Rli 缺测（≤ 0）时按晴空式补，不再报错；FacetEB 原固定 250 K 天空回退改为同一晴空式；方法由 `longwaveFallback` 选（缺省 Prata 1996）。
 - **结果变化提示**（同一工程重算与 2026-12-08 前的结果不同，属预期）：
   - 叶温：Ball–Berry 改为叶面湿度/叶面 CO₂ 自洽，白天气孔导度变大，叶温降 0.1–3 K（作物正午可达 −2.7 K），显热降 20–75 %、潜热升高；晴夜凝露时潜热绝对值增大（绕过气孔/土壤阻抗）。
   - 裸土：Kondo–Ishida 自由对流删除、改为 Deardorff 阵风 + Yang kB⁻¹；FacetEB/VoxelEB 静风午间裸土白天升温（VoxelEB CPU 例约 +2 K（MOST）到 +9 K（中性））；STREAM 原 kB⁻¹ = 5 的裸地白天 ra 降 10–15 %、夜间降约 35 %。
   - 城市：屋面、墙面改为 DOE-2，路面对数律 + Kanda，城市表面与空气的显热交换系数降 3–8 倍，白天屋面、墙面、路面明显升温（几 K 到 10 K 以上），更多能量进入 G 与长波。
   - 物体：建筑、车辆、船体外表面对流改 DOE-2（U = 3 m/s、ΔT = 10 K 立面约 10–12 W m⁻² K⁻¹，原 VoxelEB 约 20）；枝干改 Churchill–Bernstein（U = 3 m/s 约 16–20，原 42）。
   - 土壤：缺省 Sellers rss 与 Johansen 热物性（θ = 0.10 时 rss 约 1424 s m⁻¹，θ = 0.30 时约 215）；深层土柱 3 m、17 层、零通量；VoxelEB“多层土壤温度”为 17 层、显存温度缓冲约 ×2.1。
-  - 天空：VoxelEB/FacetEB 热红外天空像元与反射天空改由 (L↓/σ)^¼ 推出且各向同性（L↓ ≈ 340 W m⁻² 时约 278 K，原缺省 250 K；地平线方向原 +8 K 的角度项已删除）。
+  - 天空：VoxelEB/FacetEB 热红外天空像元与反射天空改由 (L↓/σ)^¼ 推出，缺省各向同性（L↓ ≈ 340 W m⁻² 时约 278 K，原缺省 250 K；原地平线方向 +8 K 的程序化角度项不恢复，需要角分布时选 `skyAngularModel = angular`）。
   - 太阳位置：STREAM 加大气折射（天顶角 80° 时约 −0.09°），FacetEB/VoxelEB 海拔 100 m → 0 m（影响 < 1e-5°）。
+
+**方法选项（2026-12-09）。** 主流上有不同做法的关系保留为方法选项，STREAM、FacetEB、VoxelEB（及 StreamJAX）用同一键名、同一取值、同一缺省。三层：推荐（缺省，界面排第一、标“推荐”）、备选（界面可选）、隐藏（只在工程 JSON 里；旧工程用到时界面显示为“旧工程设置”，可改回推荐值）。旧键、旧取值照常读取，打开保存后改写为新键；写错的取值按推荐值运行并警告，不报错。
+
+| 键 | 推荐（缺省） | 备选 | 隐藏 | 旧键 / 旧值 |
+|---|---|---|---|---|
+| `stabilityCorrection` | `true`（MOST） | — | `false`（中性）、`"prescribedL"` | — |
+| `heatRoughnessMethod`（+`heatRoughnessKb`） | `formula` | `constant`（无值：三维 ln 10，STREAM 地类常数表） | — | 只写正数 `heatRoughnessKb` → constant |
+| `urbanRoughnessMethod` | `macdonald` | `ruleOfThumb`（d = 0.7h、z0 = 0.1h，Grimmond & Oke 1999） | — | — |
+| `longwaveFallback` | `prata` | `brutsaert`（Brutsaert 1975） | `swinbank`、`none` | STREAM 元数据 `longwaveDown.fallback` |
+| `skyAngularModel` | `isotropic` | `angular`（Unsworth & Monteith 1975，半球积分归一到 L↓，只影响方向成像） | — | — |
+| `canopyResistanceNetwork` | `ground` | — | `scope`（SCOPE (LAI+1) 网络） | — |
+| `soilBottomBoundary` | `zeroFlux` | — | `fixedTemperature`（只对 depth；三维取材质 Tsoil，STREAM `deepSoilTemperature` → ERA5 stl4） | — |
+| `soilResistanceMethod` | `sellers` | `constant` | — | `rssMethod`；STREAM `soilResistance.method` |
+| `soilThermalMethod` | `johansen` | `constant` | — | `thermalMethod`；STREAM `soilThermal`（moisture） |
+| `soilHeatMethod` | `surface` | `depth` | `direct` | `soilTemperatureMethod` / 材质 `method` 1/2/0 |
+| `photosynthesisModel` | `collatz` | `md12`（STREAM 无，回退 collatz） | — | `vegetationTemperatureMethod` 0/1 |
+| `diffuseSplit` | `erbs` | `fixed`（比例：三维 `light.direct`，STREAM `diffuseFraction`） | — | `diffuseFractionMode`；STREAM `diffuseFraction = -1` |
+| `soilEmissivityModel` | `hapke` | `constant` | 三维强度 `angularEffectStrength`（0.5） | `heterogeneityEnabled`；`None` |
+| `indoorHeatTransferCoefficient` | 7.69 | — | 数值本身隐藏 | STREAM `indoorConvection` |
+
+位置：三维在耦合、温度方法、辐照条件、背景面板与土壤材质对话框（键在 `control.*`、`light.diffuseSplit`、`scene.background.soilEmissivityModel`、Soil 材质 `params.*`）；STREAM 在工作台 EB 区“能量平衡方法”折叠块（键在 `temperature.energy.*`）。
+
+**旧工程结果会变的三处缺省**（没写这些键的旧工程重算时）：三维 `soilHeatMethod` 由 depth 改为 surface（新工程）；`diffuseSplit` 缺字段由 fixed 改为 erbs（三维与 STREAM；STREAM 只写了 `diffuseFraction` 的旧工程仍按 fixed）；三维 `soilEmissivityModel` 缺字段由 constant 改为 hapke。要恢复旧行为，在工程里写 `"soilHeatMethod": "depth"`、`"diffuseSplit": "fixed"`、`"soilEmissivityModel": "constant"`。另外 STREAM 强迫没有向下长波时，原来（没写 `fallback`）报错，现在按 prata 估算并警告；要保持报错写 `"longwaveFallback": "none"`。
+
+**已知差异**：STREAM 水体只取强迫水温，FacetEB/VoxelEB 只有水体能量平衡；叶片水分胁迫 `leafWaterStress` 只有 STREAM 有；STREAM 没有 MD12；三维 Hapke 按天底归一并以强度 0.5 混合，STREAM 按半球归一，不等价；FacetEB/FacetRT 面元图像没有天空像元，`angular` 不起作用（警告）。
 
 ### 5.3 运行方式：直接模拟与同化（亮温 / 地表温度 / 组分温度）
 
@@ -485,7 +510,7 @@ DEM 的水平范围与场景 X（南北）、Z（东西）不一致时，系统�
 - 温度属性；
 - 物化属性。
 
-Hapke 角度效应用于面元背景的非朗伯反射和热红外方向发射率。“结构强度”范围为 0–1：0 表示退化为各向同性，1 表示完整应用当前参数化角度效应。当前研究建议主要在 FacetRT/FacetEB 中使用该选项。FacetRT/FacetEB 中背景的材质反射率/发射率是白空（半球）值，能量与多次散射按半球量计，方向形状只改变影像（按天顶观测方向）：因此天底观测、斜射太阳下的 Hapke 背景比同一材质的 Lambert 背景暗约 20–25%，向热点方向变亮；白空反照率与 Lambert 相同，直射反照率随太阳角变化（2026-11-23 起）。设置 `STREAM_ENGINE_FACET_HAPKE_AUDIT=1` 时 FacetRT 日志打印 `HAPKE_ENERGY` 地面能量闭合诊断。
+Hapke 角度效应用于面元背景的非朗伯反射和热红外方向发射率，由背景面板的“土壤发射率模型”选择：`hapke`（推荐，缺省；2026-12-09 起缺字段的旧工程也开启）或 `constant`（各向同性，旧键 `heterogeneityEnabled = false`）。结构强度 `angularEffectStrength`（0–1，缺省 0.5）改为隐藏参数，界面不再有滑块，旧工程已有的值保留。当前研究建议主要在 FacetRT/FacetEB 中使用该选项。FacetRT/FacetEB 中背景的材质反射率/发射率是白空（半球）值，能量与多次散射按半球量计，方向形状只改变影像（按天顶观测方向）：因此天底观测、斜射太阳下的 Hapke 背景比同一材质的 Lambert 背景暗约 20–25%，向热点方向变亮；白空反照率与 Lambert 相同，直射反照率随太阳角变化（2026-11-23 起）。设置 `STREAM_ENGINE_FACET_HAPKE_AUDIT=1` 时 FacetRT 日志打印 `HAPKE_ENERGY` 地面能量闭合诊断。
 
 ## 7. 太阳、天空与传感器
 
@@ -496,7 +521,7 @@ Hapke 角度效应用于面元背景的非朗伯反射和热红外方向发射�
 - 直射比例与漫射比例之和固定为 1；
 - 天空温度用于热红外下行天空辐射计算；2026-12-08 公式统一起只在没有气象的 RT 模式（RayTracing、VoxelRT、FacetRT）使用（L↓ = σT⁴）。VoxelEB/FacetEB 的天空温度由气象向下长波推出 T = (L↓/σ)^¼（与能量平衡同一个 L↓、各向同性），L↓ 缺测时按晴空 Prata 1996（有水汽压）或 Swinbank（只有气温）估算，不再用此项（FacetEB 原回退 250 K，VoxelEB 原缺 Rli 报错、天空像元另加方向项）；
 - 地表水平短波总辐照（W/m²，`light.shortwaveIrradiance`，只在 RayTracing、VoxelRT、FacetRT 下显示）：给定 2500–6000 nm 中波红外波段太阳反射的绝对量，按上面的直射/漫射比例拆分；0 或留空为默认（RayTracing/VoxelRT 用按太阳天顶角的晴空总辐照，30° 时约 890 W/m²；FacetRT 用 Haurwitz 晴空公式 1098·cosθs·exp(−0.057/cosθs)，与 RayTracing/VoxelRT 相同，2026-12-08 起；此前为 700·cosθs + 50 W/m²）。阴天场景可同时调低该值与直射比例（如 200 W/m²、直射 0.2），中波太阳增量随总量成比例降低。可见光–短波红外输出是归一化反射率，> 6000 nm 波段不计太阳反射，都不受此项影响；VoxelEB/FacetEB 用气象短波 Rin，不读此项。
-- 气象短波直散拆分（`light.diffuseFractionMode`，只在 VoxelEB、FacetEB 下显示，2026-11-23 起）：“逐节点（实测列或 Erbs 模型）”（`erbs`，新建工程默认）按每个气象节点确定气象短波 Rin 的直射份额——气象文件第 8、9 列给出水平直射与水平散射短波时按两者比例拆分，否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 模型求散射份额（晴天正午 kt≈0.75 时散射约 0.18，kt≈0.5 时约 0.65），夜间与太阳高度 < 1° 全部按漫射；“固定为上面的直射比例”（`fixed`）全时段用直射比例。旧工程没有该字段，按 `fixed` 运行，结果不变；切换到逐节点会改变直射/漫射分配，从而改变阴影区与受光区的净辐射和温度（示例城市 08:50 土壤净辐射约 −8%，正午节点 ±1–2%）。运行日志每个节点打印 `SHORTWAVE_SPLIT`（来源 fixed/erbs/measured、kt 与直射份额），逐节点模式下运行记录列出各节点直射份额。
+- 气象短波直散拆分（`light.diffuseSplit`，旧键 `diffuseFractionMode`，只在 VoxelEB、FacetEB 下显示）：“逐节点（实测列或 Erbs 模型）”（`erbs`，推荐，缺省）按每个气象节点确定气象短波 Rin 的直射份额——气象文件第 8、9 列给出水平直射与水平散射短波时按两者比例拆分，否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 模型求散射份额（晴天正午 kt≈0.75 时散射约 0.18，kt≈0.5 时约 0.65），夜间与太阳高度 < 1° 全部按漫射；“固定为上面的直射比例”（`fixed`，备选）全时段用直射比例。2026-12-09 起没有该字段的旧工程也按 `erbs` 运行（此前按 `fixed`，结果会变；写 `"diffuseSplit": "fixed"` 恢复）；切换到逐节点会改变直射/漫射分配，从而改变阴影区与受光区的净辐射和温度（示例城市 08:50 土壤净辐射约 −8%，正午节点 ±1–2%）。运行日志每个节点打印 `SHORTWAVE_SPLIT`（来源 fixed/erbs/measured、kt 与直射份额），逐节点模式下运行记录列出各节点直射份额。
 
 能量平衡模式会结合气象时间节点更新辐射条件；界面角度仍用于静态模式和初始配置。
 
@@ -661,7 +686,7 @@ FacetEB 水面初温由“初始水温”（`initialTemperatureMode`）决定：
 | `thickness` | 单层墙/屋顶厚度，m（有 `layers` 时忽略） | 0.2 |
 | `lambdas`、`rhos`、`cs` | 单层墙体导热率、密度、比热容（与土壤参数同名；有 `layers` 时 FacetEB 忽略，VoxelEB 仍用作半无限固体） | 1.4、2300、880（混凝土） |
 | `indoorTemperature` | 室内气温，℃（恒定） | 22 |
-| `indoorHeatTransferCoefficient` | 室内侧综合换热系数（对流 + 辐射），W·m⁻²·K⁻¹ | 7.69（ISO 6946 Rsi = 0.13 m²K/W；2026-12-08 公式统一，原 8；已保存的工程保留原值） |
+| `indoorHeatTransferCoefficient` | 室内侧综合换热系数（对流 + 辐射），W·m⁻²·K⁻¹ | 7.69（ISO 6946 Rsi = 0.13 m²K/W；2026-12-08 公式统一，原 8；已保存的工程保留原值）。2026-12-09 起为隐藏参数：墙体对话框不再显示，只在工程 JSON 中修改 |
 | `roughnessMultiplier` | DOE-2 外表面粗糙度系数 R_f（2026-12-08 公式统一新增，建筑/一般物体/车辆/船体的物化属性都有）。外表面对流 h = h_n + R_f·(√(h_n² + (a·V^b)²) − h_n)，h_n 为 TARP 自然对流，V 为面心高度局地风 | 0 = 按类别：一般/混凝土 1.52、玻璃/光伏 1.00、金属/车辆/船体 1.11 |
 | `convectiveScale` | 对流换热倍率：乘在上式 DOE-2 h 上的附加系数（2026-12-08 前乘在经验式 5.8 + 4.1√U 上） | 1 |
 
@@ -919,11 +944,11 @@ VoxelRT 的加速模式每批最多同时求解 4 个相邻波段，共享几何
 
 ### 13.3 能量平衡参数
 
-土壤温度方法：
+土壤热方法（`control.soilHeatMethod`，2026-12-09 起用字符串；旧 `soilTemperatureMethod` 0/1/2 与材质“方法”照常读取）：
 
-- 0：瞬时能量平衡；
-- 1：热惯性动态模型；
-- 2：温度廓线传导模型（默认）。
+- `direct`（旧 0，隐藏）：瞬时能量平衡，G = 0.35 Rn；
+- `surface`（旧 1，推荐，新建工程缺省）：热惯性动态模型；
+- `depth`（旧 2，备选）：温度廓线传导模型（此前新建工程默认）。
 
 方法 1 的热历史（界面“方法 1 热历史”，工程字段 `control.soilInertiaHistory`，2026-11-23）：
 
@@ -932,14 +957,14 @@ VoxelRT 的加速模式每批最多同时求解 4 个相邻波段，共享几何
 
 此开关只影响方法 1 的土壤与建筑（VoxelEB）以及土壤（FacetEB），木质固体始终用 8 节点；方法 0、2 不受影响。XML 中写作 Control `<soilInertiaHistory>1</soilInertiaHistory>` 与 soilSet `<inertiaHistory>full</inertiaHistory>`。
 
-方法 2（2026-12-08 公式统一起 FacetEB 与 VoxelEB 相同，也与 STREAM 的 `depth` 方法相同）：0–3 m 共 17 层有限体积隐式传导（顶层 1 cm，逐层 ×1.3 加厚），**下边界零通量**，层温随气象节点连续推进，表面热通量 = 柱储热变化。此前 FacetEB 为 12 层（层边界 0、0.01、0.025、0.05、0.1、0.2、0.35、0.55、0.8、1.1、1.5、2、3 m）、3 m 下边界固定为初始土壤温度；VoxelEB 为 0–1 m 8 节点、1 m 节点固定为材料 `Tsoil`（`Tsoil` 现只用于土柱初值）。下面是改动前的说明：各层初温取工程初始土壤温度，3 m 下边界保持该温度；层温随气象节点连续推进。表面热通量包含向下传导，满足“表面通量 = 底部通量 + 柱储热”。底边界是固定温度而非零通量：3 m 远大于日周期阻尼深度（示例壤土约 0.12 m）和 7 天热穿透深度（约 0.5 m），三日对照中 3 m 处温度变化 < 10⁻⁴ K，表现等同半无限土壤；FacetEB 不读取材料 `Tsoil`。VoxelEB 方法 2 的 1 m 节点固定为材料 `Tsoil`，建议设为与 `Tsold`（初始地温）一致，超过约 14 天或持续升降温的算例其偏差约每 K 1 W m⁻²。`faceteb_run.json` 的每个节点 `completed[].soilColumn` 记录方法 2 地面的面积平均表面温度、表面/底边界通量、土柱热含量与平均温度、3 m 层温度，可用于检查多日热量闭合与漂移。该配置暂不包含水分迁移、冻结融化或分层热物性。方法 0 仍为 `G = 0.35 Rn`，方法 1 仍为热惯性历史卷积。
+方法 2（2026-12-08 公式统一起 FacetEB 与 VoxelEB 相同，也与 STREAM 的 `depth` 方法相同）：0–3 m 共 17 层有限体积隐式传导（顶层 1 cm，逐层 ×1.3 加厚），**下边界缺省零通量**（`control.soilBottomBoundary = "fixedTemperature"` 为隐藏选项，底层固定为材料 `Tsoil`，只在旧工程用到时界面显示），层温随气象节点连续推进，表面热通量 = 柱储热变化。此前 FacetEB 为 12 层（层边界 0、0.01、0.025、0.05、0.1、0.2、0.35、0.55、0.8、1.1、1.5、2、3 m）、3 m 下边界固定为初始土壤温度；VoxelEB 为 0–1 m 8 节点、1 m 节点固定为材料 `Tsoil`（`Tsoil` 现只用于土柱初值）。下面是改动前的说明：各层初温取工程初始土壤温度，3 m 下边界保持该温度；层温随气象节点连续推进。表面热通量包含向下传导，满足“表面通量 = 底部通量 + 柱储热”。底边界是固定温度而非零通量：3 m 远大于日周期阻尼深度（示例壤土约 0.12 m）和 7 天热穿透深度（约 0.5 m），三日对照中 3 m 处温度变化 < 10⁻⁴ K，表现等同半无限土壤；FacetEB 不读取材料 `Tsoil`。VoxelEB 方法 2 的 1 m 节点固定为材料 `Tsoil`，建议设为与 `Tsold`（初始地温）一致，超过约 14 天或持续升降温的算例其偏差约每 K 1 W m⁻²。`faceteb_run.json` 的每个节点 `completed[].soilColumn` 记录方法 2 地面的面积平均表面温度、表面/底边界通量、土柱热含量与平均温度、3 m 层温度，可用于检查多日热量闭合与漂移。该配置暂不包含水分迁移、冻结融化或分层热物性。方法 0 仍为 `G = 0.35 Rn`，方法 1 仍为热惯性历史卷积。
 
-**土壤阻抗与热物性方法（2026-12-08 公式统一，STREAM/FacetEB/VoxelEB 同一公式）。** 土壤物化属性新增 `rssMethod`（`sellers` | `constant`，缺省 `sellers`）与 `thermalMethod`（`johansen` | `constant`，缺省 `johansen`），界面“土壤表面阻抗方法”“土壤热物性方法”下拉框：
+**土壤阻抗与热物性方法（STREAM/FacetEB/VoxelEB 同一公式）。** 土壤物化属性 `soilResistanceMethod`（`sellers` | `constant`，缺省 `sellers`）与 `soilThermalMethod`（`johansen` | `constant`，缺省 `johansen`）（2026-12-09 统一键名；旧键 `rssMethod`、`thermalMethod` 打开时转换），界面“土壤表面阻抗方法”“土壤热物性方法”下拉框：
 - `sellers`：rss = exp(8.206 − 4.255·θ/θs)（Sellers 1992），θ 为 `SMC`（或地形土壤水的局地含水量），θs 为饱和含水量 `Satwater`（须填写，缺省 0.45）；材质 `rss` 只在 `constant` 时使用。原 VoxelEB 的 rss × 参考SMC/局地SMC 缩放与“含水量 < 0.03 时蒸发为 0”的截断已删除；凝露（空气水汽压 ≥ 表面饱和水汽压）时潜热绕过 rss 与气孔阻抗。
 - `johansen`：导热率与体积热容按 Johansen 随含水量（孔隙水热容 4.186×10⁶ J m⁻³ K⁻¹）；材质 `lambdas`、`cs`、`rhos` 只在 `constant` 时使用。
-已保存的工程不写这两个键时也按 `sellers` / `johansen` 计算（与引擎缺省相同），想保持旧行为请显式选“常数”。STREAM 的对应开关为运行配置 `temperature.energy.soilResistance.method`（`sellers`/`constant`）与 `soilThermal`（`moisture`/`constant`）。
+已保存的工程不写这两个键时也按 `sellers` / `johansen` 计算（与引擎缺省相同），想保持旧行为请显式选“常数”。STREAM 的对应开关为运行配置 `temperature.energy.soilResistanceMethod`（`sellers`/`constant`，常数值 `soilResistance.value`）与 `soilThermalMethod`（`johansen`/`constant`），旧键 `soilResistance.method`、`soilThermal`（moisture）照常读取。
 
-土壤物化参数 `cs`（比热容，J·kg⁻¹·K⁻¹）、`rhos`（密度，kg·m⁻³）、`lambdas`（导热率，W·m⁻¹·K⁻¹）按**含水量为 `SMC` 时的整体土壤**填写（2026-12-08 公式统一起只在 `thermalMethod: "constant"` 时使用，缺省 Johansen 按含水量计算）：体积热容 C = cs × rhos 已包含孔隙水，热惯量 √(λC)（与 SCOPE 的 GAM 相同）。FacetEB、VoxelEB 的方法 1、2 都按此口径；VoxelEB 方法 2 只在地形土壤水使局地含水量偏离 `SMC` 时增减孔隙水热容（2026-11-23 之前 VoxelEB 方法 2 会再把 `SMC` 的水加一遍，示例壤土热惯量由 1814 变成约 2200）。内置参考值：
+土壤物化参数 `cs`（比热容，J·kg⁻¹·K⁻¹）、`rhos`（密度，kg·m⁻³）、`lambdas`（导热率，W·m⁻¹·K⁻¹）按**含水量为 `SMC` 时的整体土壤**填写（2026-12-08 公式统一起只在 `soilThermalMethod: "constant"` 时使用，缺省 Johansen 按含水量计算）：体积热容 C = cs × rhos 已包含孔隙水，热惯量 √(λC)（与 SCOPE 的 GAM 相同）。FacetEB、VoxelEB 的方法 1、2 都按此口径；VoxelEB 方法 2 只在地形土壤水使局地含水量偏离 `SMC` 时增减孔隙水热容（2026-11-23 之前 VoxelEB 方法 2 会再把 `SMC` 的水加一遍，示例壤土热惯量由 1814 变成约 2200）。内置参考值：
 
 | 材料 | cs | rhos | λ | SMC | 热惯量 √(λ·cs·rhos)（J·m⁻²·K⁻¹·s⁻½） |
 |---|---|---|---|---|---|
@@ -953,10 +978,10 @@ VoxelRT 的加速模式每批最多同时求解 4 个相邻波段，共享几何
 
 多节点计算中，受光和阴影两部分各自保存热历史。阴影移入或移出时，改变状态的那部分面积会带着自己的储热转入另一状态（面积守恒），因此阴影到达时路面、墙面和屋顶不再因沿用"一直在阴影中"的冷历史而瞬间多降温（旧版本在城市示例中约多降 7 K，最多约 20 K）。这适用于 FacetEB 的结构面元和方法 1、2 土壤，以及 VoxelEB 的方法 1 土壤与建筑；VoxelEB 方法 2 本来就是单一土柱。单节点计算和阳照比例不变的面元结果不变。
 
-植被温度方法：
+光合模型（`control.photosynthesisModel`，旧 `vegetationTemperatureMethod` 0/1）：
 
-- 0：Ball–Berry 经验耦合；
-- 1：Farquhar 机制耦合。
+- `collatz`（推荐，缺省）：Ball–Berry 经验耦合；
+- `md12`（备选）：Farquhar 机制耦合。STREAM 没有该实现，选 md12 时按 collatz 计算并警告，所以 STREAM 工作台不提供此项。
 
 两种方法的 Ball–Berry 气孔自 2026-12-08 公式统一起都按叶面湿度、叶面 CO₂ 自洽求解（e_s = (g_b·e_a + g_s·e_i)/(g_b + g_s)，C_s = C_a − 1.37A/g_b，对 Ci 二分最多 40 次、1e-6 ppm；原用环境湿度与 C_s = C_a），STREAM、FacetEB、VoxelEB 同一函数；白天气孔导度变大，叶温降低 0.1–3 K、显热减小、潜热增大。
 
@@ -964,15 +989,17 @@ VoxelRT 的加速模式每批最多同时求解 4 个相邻波段，共享几何
 
 土壤热红外发射率随含水量变化：对 BSM 光谱材质，热红外反射率在“TIR 反射率”（干端，`SMC ≤ 0.05 m³/m³`）与“湿端 TIR 反射率”之间按含水量插值，权重与 BSM 反射率共用同一几何 `1 - exp(-(SMC - 0.05)/0.25)`，`SMC` 即光谱材料中的土壤含水量。湿端留空时取干端发射率 +0.03（上限 0.995）；含水量只降低热红外反射率，因此发射率随含水量单调不减。发射率仍按 1 - TIR 反射率 - TIR 透射率 计算，FacetEB/VoxelEB 的发射、长波交换与成像亮温同步变化；叶片、混凝土和导入波谱等非 BSM 材质不受含水量影响。物化属性里的“土壤含水量 SMC”是水热参数（蒸发干湿判据），不改变发射率。
 
-RT–EB 耦合参数包括光谱加速宽度（默认 100 nm），FacetEB 另有最大耦合迭代和温度松弛系数（新工程默认 0.8；迭代用满或出现振荡时再调小）。VoxelEB 的温度迭代由引擎自动控制：最多 50 次，阻尼随迭代递减，判据为全部体元能量残差 < 2 W/m²（开启大气稳定度时另加 z/L 收敛），界面不显示耦合迭代、阈值和松弛系数。FacetEB 的“温度收敛阈值”只写入运行记录、不参与判据，界面不再显示。
+RT–EB 耦合参数包括光谱加速宽度（默认 100 nm），FacetEB 另有最大耦合迭代和温度松弛系数（新工程默认 0.8；迭代用满或出现振荡时再调小）。VoxelEB 的温度迭代由引擎自动控制：普通迭代最多 50 次（开启大气稳定度且未闭合时进入括号法回退，最多再 400 次），阻尼随迭代递减，判据为全部体元能量残差 < 2 W/m²（开启大气稳定度时另加 1/L 收敛），界面不显示耦合迭代、阈值和松弛系数。FacetEB 的“温度收敛阈值”只写入运行记录、不参与判据，界面不再显示。
 
 FacetEB 新建项目默认最多 60 次耦合迭代，已有项目显式保存的迭代上限保持有效。节点收敛要求同时满足：能量残差 ≥ 2 W/m² 的面元少于 0.1%，且任一面元侧的温度等效残差 |残差|/(d残差/dT) ≤ 0.5 K。每次辐射耦合迭代均联合求解叶温、叶表湿度与气孔阻力，取消后半程冻结气孔。固定阻力的温度内层使用区间保护 Newton 求解，再在阻力外层闭合生理方程，避免极干条件下固定叶温的湿度解发生分支跳变。收敛同时检查温度变化、能量残差、气孔方程和稳定度变化；叶片能量残差还须不超过 1 W/m²、气孔阻力对数失配不超过 0.001，达到迭代上限不等于收敛。
 
-FacetEB 可在“大气稳定度”中开启 Monin–Obukhov 稳定度修正；2026-12-08 公式统一起 FacetEB、VoxelEB、STREAM 缺省都开（新建工程与缺该字段的旧工程都按开，只有显式选“中性大气”才关闭；此前 FacetEB 兼容默认值为中性大气）。稳定度修正会显著改变夜间交换，不能直接沿用中性配置的验证误差。每个地面柱由显热通量更新 Obukhov 长度及冠层/土壤阻力；使用稳定和不稳定相似函数（Paulson/Dyer），适用区间限制为 -5 ≤ (z-d)/L ≤ 1。这是柱尺度交换参数化，不是三维流场计算。2026-12-08 公式统一：建筑/光伏/车辆/船体等物体的强迫对流改为 DOE-2（见 7.x“物化属性”中的 `roughnessMultiplier` 与 `convectiveScale`），原经验系数 5.8 + 4.1√U 已删除；地面自由对流（Kondo–Ishida）已删除，静风暖面的交换改由 Deardorff 阵风速度 w*（按场景平均显热，不论是否开稳定度修正都更新）提供，裸地热量粗糙度按 Yang 2008 公式（`control.heatRoughnessKb` > 0 可全局覆盖）。`diagnostics/facet_physics_node=*.json` 保存稳定度收敛信息；开启能量过程输出后还保存各柱阻力和方法 2 的土壤温度剖面。
+FacetEB 可在“大气稳定度”中开启 Monin–Obukhov 稳定度修正；2026-12-08 公式统一起 FacetEB、VoxelEB、STREAM 缺省都开（新建工程与缺该字段的旧工程都按开，只有显式选“中性大气”才关闭；此前 FacetEB 兼容默认值为中性大气）。稳定度修正会显著改变夜间交换，不能直接沿用中性配置的验证误差。每个地面柱由显热通量更新 Obukhov 长度及冠层/土壤阻力；使用稳定和不稳定相似函数（Paulson/Dyer），适用区间限制为 -5 ≤ (z-d)/L ≤ 1。这是柱尺度交换参数化，不是三维流场计算。2026-12-08 公式统一：建筑/光伏/车辆/船体等物体的强迫对流改为 DOE-2（见 7.x“物化属性”中的 `roughnessMultiplier` 与 `convectiveScale`），原经验系数 5.8 + 4.1√U 已删除；地面自由对流（Kondo–Ishida）已删除，静风暖面的交换改由 Deardorff 阵风速度 w*（按场景平均显热，不论是否开稳定度修正都更新）提供，裸地热量粗糙度按 Yang 2008 公式（`control.heatRoughnessMethod = "constant"` 时用常数 `heatRoughnessKb`）。`diagnostics/facet_physics_node=*.json` 保存稳定度收敛信息；开启能量过程输出后还保存各柱阻力和方法 2 的土壤温度剖面。
+
+**开启稳定度修正时的收敛（2026-12-08 修复）。** 低风、显热接近 0 的节点（夜间、傍晚转稳定、蒸腾强的树冠）原来常因 1/L 在稳定 / 不稳定两支间来回跳而不收敛。现在 1/L 按显热精度（1 W/m²）判收敛并检查 1/L 与显热符号一致，松弛系数自适应；FacetEB 原预算用完后最多再迭代一倍轮次（冻结 1/L、只闭合温度），VoxelEB 50 次未闭合时用括号法回退。因此开稳定度修正时迭代数可超过“最大耦合迭代”或 50；运行记录的“稳定度收敛”一行与清单 `diagnostics.stabilityFallbackNodes` 列出进入回退的节点（字段 `iterationLimit`、`stabilityFrozenPhase`、`bracketFallbackIterations`）。关闭稳定度修正时结果不变。已知个例：001-maize 作物算例在缺长波、`longwaveFallback = brutsaert` 时，节点 35（傍晚转稳定、低风）用满 450 次仍有 1533/3476 个单元未收敛（标“可疑”，输出照常写出）。
 
 VoxelEB 同样在“RT–EB 耦合”中显示“大气稳定度”（工程字段 `control.stabilityCorrection`，XML `<stabilityCorrection>`）。新建 VoxelEB 工程默认选“Monin–Obukhov 修正”；2026-12-08 公式统一起旧工程缺该字段时也按开（此前按中性大气），内置示例显式保存为中性的仍为中性（但中性管线的 ψ、阻抗网络与 kB⁻¹ 也已改为统一公式，不再与旧版逐位一致）。开启后引擎在温度迭代中按场景平均显热（每地面面积）和地面柱平均摩擦速度 u* 松弛更新一个场景 Obukhov 长度（相似函数与 FacetEB 相同，-5 ≤ (z-d)/L ≤ 1），并在 1/L 变化时重算全部气动阻抗；节点收敛另要求 |Δ(z/L)| ≤ 0.02 + 0.02|z/L|。地面自由对流已删除（2026-12-08），不论是否开修正都按场景平均显热更新 Deardorff 阵风速度 w*（收敛另要求 |Δw*| ≤ 0.05 m/s），诊断新增 `sceneConvectiveVelocity_m_s`。典型影响：低风速正午叶温更接近气温（示例中下降 3–6 K）、蒸腾增加；夜间稳定层结使显热交换减弱约 3 倍；土壤 G/Rn 基本不变。运行日志的 `ENERGY_BALANCE` 行与 `diagnostics/energy_balance_node=*.json` 输出 1/L、z/L、u*、场景显热和阻抗重算次数，界面运行记录中显示 z/L 与 u*。localExchange 局地交换模式和没有土壤/水体的场景不使用该修正（按中性计算）。场景只有一个 Obukhov 长度，是对异质场景的近似。
 
-FacetEB 与 VoxelEB 的“RT–EB 耦合”里另有“TEB 街谷显热”开关（工程字段 `control.urbanAerodynamics`，XML `<urbanBuildingHeight>`、`<urbanStreetWidth>`；2026-11-27 起，缺省关闭）。开启后填“平均建筑高度”和“代表街宽”（米，均须为正），**气象风速的参考高度（气象设置里的 z）须高于平均建筑高度**，否则引擎报错。城市固体表面（屋顶、墙、道路）的显热按 Masson (2000) 的街谷交换计算：屋顶与参考气温交换，道路与墙面共用一个街谷空气温度，该温度在每次耦合迭代中由各表面温度与换热系数重算并写入运行记录（`urbanCanyonAirTemperature_K` 等）。2026-12-08 公式统一：零平面位移 d 与粗糙度 z0 按 Macdonald (1998)（可选填“平面面积指数 λp”“迎风面积指数 λf”，工程字段 `urbanAerodynamics.planAreaIndex/frontalAreaIndex`，XML `<urbanPlanAreaIndex>`/`<urbanFrontalAreaIndex>`；留空时 FacetEB 由场景建筑几何推算，VoxelEB 取 λp 0.3、λf = λp），屋面与墙面按 DOE-2（屋面用屋顶风、墙用街谷风 √(U_can² + w*²)），道路按对数律（z0 0.05 m）+ Kanda kB⁻¹（原 d = h/3、z0 = h/10、中性屋顶系数与 Rowley 11.8 + 4.2U 已删除）；城市表面与空气的显热交换系数比旧公式低 3–8 倍，白天屋面、墙面、路面温度会明显升高（几 K 到 10 K 以上）；道路的潜热与显热用同一个阻抗；行道树叶片和树下地面的显热参考温度改为街谷空气温度，水汽压仍取参考值；水面、车辆、船舶和辐射、导热都不变。关闭时与旧版逐位一致。`urban_block` 示例默认开启（31 m、31.5 m，参考高度 45 m）。注意屋顶与街谷出口仍是**中性**公式、无风时屋顶交换趋于 0，弱风时屋顶会比旧公式热约 10 K（2026-12-08 起屋面改为 DOE-2，含自然对流项，无风时不再为 0），街谷水汽量与路面积水没有建模（道路按土壤材料蒸发，可把道路材料的表面阻力设大），没有人为热，目前没有与实测温度比较，街谷几何为整景一个值；填写时用实际的屋顶以上风速测量高度，不要沿用 10–15 m 的默认值。公式与验证数字见理论手册和发布草稿。
+FacetEB 与 VoxelEB 的“RT–EB 耦合”里另有“TEB 街谷显热”开关（工程字段 `control.urbanAerodynamics`，XML `<urbanBuildingHeight>`、`<urbanStreetWidth>`；2026-11-27 起，缺省关闭）。开启后填“平均建筑高度”和“代表街宽”（米，均须为正），**气象风速的参考高度（气象设置里的 z）须高于平均建筑高度**，否则引擎报错。城市固体表面（屋顶、墙、道路）的显热按 Masson (2000) 的街谷交换计算：屋顶与参考气温交换，道路与墙面共用一个街谷空气温度，该温度在每次耦合迭代中由各表面温度与换热系数重算并写入运行记录（`urbanCanyonAirTemperature_K` 等）。2026-12-08 公式统一：零平面位移 d 与粗糙度 z0 缺省按 Macdonald (1998)（“城市 d、z0 方法”可改为经验比例 `ruleOfThumb`：d = 0.7h、z0 = 0.1h，Grimmond & Oke 1999，此时不用 λp、λf；可选填“平面面积指数 λp”“迎风面积指数 λf”，工程字段 `urbanAerodynamics.planAreaIndex/frontalAreaIndex`，XML `<urbanPlanAreaIndex>`/`<urbanFrontalAreaIndex>`；留空时 FacetEB 由场景建筑几何推算，VoxelEB 取 λp 0.3、λf = λp），屋面与墙面按 DOE-2（屋面用屋顶风、墙用街谷风 √(U_can² + w*²)），道路按对数律（z0 0.05 m）+ Kanda kB⁻¹（原 d = h/3、z0 = h/10、中性屋顶系数与 Rowley 11.8 + 4.2U 已删除）；城市表面与空气的显热交换系数比旧公式低 3–8 倍，白天屋面、墙面、路面温度会明显升高（几 K 到 10 K 以上）；道路的潜热与显热用同一个阻抗；行道树叶片和树下地面的显热参考温度改为街谷空气温度，水汽压仍取参考值；水面、车辆、船舶和辐射、导热都不变。关闭时与旧版逐位一致。`urban_block` 示例默认开启（31 m、31.5 m，参考高度 45 m）。注意屋顶与街谷出口仍是**中性**公式、无风时屋顶交换趋于 0，弱风时屋顶会比旧公式热约 10 K（2026-12-08 起屋面改为 DOE-2，含自然对流项，无风时不再为 0），街谷水汽量与路面积水没有建模（道路按土壤材料蒸发，可把道路材料的表面阻力设大），没有人为热，目前没有与实测温度比较，街谷几何为整景一个值；填写时用实际的屋顶以上风速测量高度，不要沿用 10–15 m 的默认值。公式与验证数字见理论手册和发布草稿。
 
 FacetEB 的短波净辐射按窗口分别积分直射和漫射，再累加各窗口；最终传感器图像仍对选定波段逐个求解。VoxelEB 的直射和漫射都服从相同的窗口加速。
 

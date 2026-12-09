@@ -91,7 +91,7 @@ def spinup_state(start_temperature, hourly_temperatures=(), *, history_capacity,
         fallback = jnp.where(later.any(axis=-1), later_value, mean)
         initial = jnp.where(jnp.isfinite(start) & (start > minimum) & (start < maximum), start, fallback)
     initial = jnp.where((cap > 0) & (initial > cap), cap, initial)
-    profile = initialize_column(initial, initial, initial, settings=s) if s["method.soil_heat"] == "depth" else ()
+    profile = initialize_column(initial, initial, initial, settings=s) if s["method.soilHeatMethod"] == "depth" else ()
     history = stream_history(history_capacity, initial[..., None], profile=profile)
     temperature = jnp.broadcast_to(initial[..., None], initial.shape + (4,))
     zeros = jnp.zeros_like(initial)

@@ -267,7 +267,7 @@ def energy_pass(state, surface, forcing, radiation, storage=None, *, material, l
     if is_leaf:
         if surface.leaf is None:
             raise TypeError("vegetation balance requires leaf parameters")
-        method = s["method.vegetation_temperature_method"] if leaf_method is None else leaf_method
+        method = ue.option_code("photosynthesisModel", s["method.photosynthesisModel"]) if leaf_method is None else leaf_method
         if method not in (0, 1):
             raise ValueError("VoxelEB vegetation method must be 0 or 1")
         active = jnp.asarray(update_physiology, dtype=bool)

@@ -121,14 +121,18 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelebIO> &modelio)
     // 步骤 3：特化常量，编号与 shader/periodic_walk.glsl 的 constant_id 对应：
     // 0 = PERIODIC_BOUNDARY_ENABLED（周期边界开关），1 = PERIODIC_CROSSING_LIMIT（穿越次数上限，
     // 此处限幅到 [0, 20]）。
-    struct PeriodicSpecData { VkBool32 enabled; int32_t limit; };
+    // 2026-12-09 方法选项（决定 #5）：特化常量 2 = SKY_ANGULAR_MODEL（shared/shader/histream/sky_angular.glsl，
+    // 值 = control.skyAngularModel 的共用库编码；没有声明它的着色器忽略此项）。
+    struct PeriodicSpecData { VkBool32 enabled; int32_t limit; int32_t skyAngularModel; };
     const PeriodicSpecData periodicData{
         modelio->periodicNeighborCount > 0 ? VK_TRUE : VK_FALSE,
-        std::clamp<int32_t>(modelio->periodicNeighborCount, 0, 20)};
-    const VkSpecializationMapEntry periodicEntries[2] = {
+        std::clamp<int32_t>(modelio->periodicNeighborCount, 0, 20),
+        static_cast<int32_t>(modelio->skyAngularModel)};
+    const VkSpecializationMapEntry periodicEntries[3] = {
         {0, offsetof(PeriodicSpecData, enabled), sizeof(VkBool32)},
-        {1, offsetof(PeriodicSpecData, limit), sizeof(int32_t)}};
-    const VkSpecializationInfo periodicSpecialization{2, periodicEntries, sizeof(PeriodicSpecData), &periodicData};
+        {1, offsetof(PeriodicSpecData, limit), sizeof(int32_t)},
+        {2, offsetof(PeriodicSpecData, skyAngularModel), sizeof(int32_t)}};
+    const VkSpecializationInfo periodicSpecialization{3, periodicEntries, sizeof(PeriodicSpecData), &periodicData};
 
     // 步骤 4：逐阶段加载 SPIR-V、创建计算管线；着色器模块在管线创建后立即销毁（管线已持有副本）。
     // 任一阶段失败即中止并返回 false。

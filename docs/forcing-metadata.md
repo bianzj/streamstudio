@@ -82,7 +82,7 @@
 
 | 键 | 缺省 | 说明 |
 | --- | --- | --- |
-| `source` | 必填（有 fallback 者除外） | 变量名/CSV 列名，字符串或别名列表（取第一个存在的）；大小写敏感，CSV 列名首尾空白忽略 |
+| `source` | 必填（`longwaveDown` 缺测可按晴空估算，见 4.6） | 变量名/CSV 列名，字符串或别名列表（取第一个存在的）；大小写敏感，CSV 列名首尾空白忽略 |
 | `unit` | 该物理量的缺省单位 | 源单位，见 4.9 |
 | `scale`、`offset` | `1`、`0` | `值 = 原始值 × scale + offset`，先于单位换算（NetCDF 自带的 `scale_factor/add_offset` 由读取库先处理，不要重复写） |
 | `kind` | 见各量 | `instant` 瞬时；`previous` 记录值保持到下一记录（零阶保持）；`interval_mean` 时段平均率（W m⁻² 等）；`accumulated` 时段内累积量（单位含能量，如 J m⁻²，按步长换算为平均率）；`cumulative` 自某个重置时刻起的累计量，用相邻记录差分 |
@@ -125,9 +125,20 @@
 
 时间处理（保持通量的重采样）：把每条记录还原为时段 `[终点−步长, 终点]` 上的平均通量 `R`，再用晴空指数分配到逐小时：`R_h = k·mean(max(μ,0))`（μ 为小时内太阳天顶角余弦，按位置与时刻由 NOAA 近似式在 5 min 采样平均；`k = R / mean_{时段}(max(μ,0))`，夜间且 `R≈0` 时 k=0）。这样每个原始时段内的小时通量之和与原始通量×时段长度严格相等，白天形状跟随太阳。引擎随后仍按 `ssrd/cos(zenith)` 在小时中心之间插值。`instant` 的短波按线性插值（站点瞬时辐照度），警告“瞬时短波重采样不守恒”。步长 ≤1 h 且时刻整点对齐的数据无需重采样。
 
-### 4.6 向下长波 `longwaveDown`（必需，除非 fallback）
+### 4.6 向下长波 `longwaveDown`（缺测时按晴空估算，除非 `longwaveFallback = none`）
 
-通道对象，规则同 4.5，但时间分配用保持时段平均的线性插值（相邻时段中点之间线性，再逐时段加常数使时段平均不变）。缺少长波数据时 `fallback`：`"none"`（缺省，报错）或 `"brutsaert"`（键名沿用；2026-12-08 公式统一起按 Prata 1996 晴空参数化：`LW = ε σ T_a⁴`，`ε = 1 − (1+ξ)·exp(−√(1.2+3ξ))`，`ξ = 46.5·ea/T_a`，ea hPa、T_a K；露点/湿度缺测而气温有效时按 Swinbank 1963 `LW = 5.31×10⁻¹³·T_a⁶`，不再给 NaN。原为 Brutsaert 1975 `ε = 1.24·(ea/T_a)^(1/7)`，ea = 5/15/25 hPa、293 K 时新旧值约 305/339/362 对 290/339/365 W m⁻²。STREAM、FacetEB、VoxelEB 共用同一函数 `stream::unified::clearSkyLongwave`）。**使用参数化时日志与 `scene_summary.json` 强制警告：不含云，阴天长波偏低（可达 20–60 W m⁻²）**；默认关闭。短波缺失无参数化，一律报错。
+通道对象，规则同 4.5，但时间分配用保持时段平均的线性插值（相邻时段中点之间线性，再逐时段加常数使时段平均不变）。缺少长波数据时的处理由运行配置 `temperature.energy.longwaveFallback` 决定（2026-12-09 起；STREAM、FacetEB、VoxelEB、StreamJAX 同一键名与取值，共用库 `stream::unified::clearSkyLongwave(method, e, T)`）：
+
+| 取值 | 层级 | 公式 |
+| --- | --- | --- |
+| `prata`（缺省） | 推荐 | Prata 1996：`LW = ε σ T_a⁴`，`ε = 1 − (1+ξ)·exp(−√(1.2+3ξ))`，`ξ = 46.5·ea/T_a`（ea hPa、T_a K） |
+| `brutsaert` | 备选 | Brutsaert 1975：`ε = 1.24·(ea/T_a)^(1/7)`（ea hPa，下限 0.01 hPa）。ea = 5/15/25 hPa、293 K 时约 290/339/365 W m⁻²（Prata 305/339/362） |
+| `swinbank` | 隐藏 | Swinbank 1963：`LW = 5.31×10⁻¹³·T_a⁶`（不用湿度） |
+| `none` | 隐藏 | STREAM：缺长波时报错。FacetEB / VoxelEB：按 `prata` 计算并警告 |
+
+prata / brutsaert 在露点/湿度缺测而气温有效时改用 Swinbank 并警告。元数据可以不写 `longwaveDown` 块（不再报错，只有 `none` 时长波是必需的）。**使用估算时日志与 `scene_summary.json` 强制警告：不含云，阴天长波偏低（可达 20–60 W m⁻²）**。短波缺失无参数化，一律报错。
+
+旧键 `longwaveDown.fallback`（`"none"` / `"brutsaert"`，也接受上表四个取值）只作别名读取，运行配置的 `longwaveFallback` 优先；界面的元数据编辑器不再写它（已有时显示为旧设置，可删除）。旧值 `brutsaert` 2026-12-08 至 12-09 之间按 Prata 计算，2026-12-09 起恢复按字面用 Brutsaert 1975。
 
 ### 4.7 可选量
 
@@ -217,7 +228,7 @@ ERA5 预设高度 = 目标高度，订正系数恒为 1，**不做任何算术**
 | 高度与目标不同且不订正 | 警告 | `气温高度 10 m 与引擎约定 2 m 不同，heightCorrection.airTemperature.mode = none，未订正` |
 | 风订正 | 信息 | `风速由 2 m 订正到 10 m（对数律，z0 = 0.03 m，系数 1.381）` |
 | 无气压且无海拔 | 警告 | `没有气压且没有站点/格点海拔，地面气压取 1013.25 hPa` |
-| 长波参数化 | 警告 | `没有向下长波，按晴空参数化（Prata 1996）估算（不含云，阴天偏低）`（2026-12-08 公式统一起；原文字为“按 Brutsaert 晴空参数化”） |
+| 长波参数化 | 警告 | `没有向下长波，按晴空参数化（<方法>，longwaveFallback = <取值>）估算（不含云，阴天偏低）`（2026-12-09 起写出实际方法） |
 | 范围外/缺测值 | 警告 | `variables.<量>：<n> 个值超出 range 或为缺测标记，已按缺测处理` |
 | 站点缺经纬度 | 错误 | `站点 "<id>"（<文件>）缺少经纬度：请在 station.stations 登记或在 CSV 里提供 lat/lon 列` |
 | 数据覆盖不足 | 错误 | 沿用现有“气象数据包未覆盖本次能量平衡所需时段 …”，对粗步长另说明“原始记录需包住该时段” |
@@ -271,14 +282,14 @@ ERA5 预设高度 = 目标高度，订正系数恒为 1，**不做任何算术**
 4. 登记：ERA5 继续用 `era5-register`；其他网格数据用 `forcing-register`；站点 CSV 无需登记，直接写进 `forcing.files`。
 5. 服务端文案：数据包登记等处的 “ERA5 数据包” 可改为“气象强迫数据”，仅在选 ERA5 预设时出现 ERA5 字样。
 
-## 11 三维引擎气象文件的长波缺测（2026-12-08 公式统一）
+## 11 三维引擎气象文件的长波缺测
 
-本文元数据机制只用于 STREAM。FacetEB 与 VoxelEB 读自己的逐节点气象文本（列 `t Ta ea p u Rin Rli`，见《运行原理》4.3.2、4.4.1），其向下长波 `Rli`（相当于 `strd`）缺测时的处理与 STREAM 的 `fallback: "brutsaert"` 用同一函数 `stream::unified::clearSkyLongwave`：
+本文元数据机制只用于 STREAM。FacetEB 与 VoxelEB 读自己的逐节点气象文本（列 `t Ta ea p u Rin Rli`，见《运行原理》4.3.2、4.4.1），其向下长波 `Rli`（相当于 `strd`）缺测时按工程 `control.longwaveFallback`（取值见 4.6，缺省 `prata`）估算，与 STREAM 用同一函数 `stream::unified::clearSkyLongwave(method, e, T)`：
 
-| 引擎 | 缺测判定 | 2026-12-08 起 | 此前 |
+| 引擎 | 缺测判定 | 现行（2026-12-08 起，12-09 起可选方法） | 2026-12-08 之前 |
 | --- | --- | --- | --- |
-| VoxelEB | `Rli` 非有限、≤ 0 | 按晴空参数化补：有水汽压 `ea` 时 Prata 1996，否则 Swinbank；stderr 汇总一次告警（补了多少行），**不报错**；天空温度与能量平衡用补后的 L↓（`shared/io/fileio.cpp` `readMeteo`） | 负值置 0 后 CPU 路径校验失败，成像天空 (Rli/σ)^¼ = 0 |
-| FacetEB | 长波 ≤ 0 | 同上（Prata/Swinbank） | 固定 σ·250⁴ ≈ 221 W m⁻²（`skyTemperature` 回退） |
-| STREAM | 元数据未声明长波 | `fallback: "brutsaert"` 时 Prata/Swinbank（见 4.6）；`"none"` 仍报错（未改） | Brutsaert 1975 |
+| VoxelEB | `Rli` 非有限、≤ 0 | 按 `longwaveFallback` 补（无水汽压时 Swinbank）；`none` 按 prata 并警告；stderr 汇总一次告警（补了多少行），**不报错**；天空温度与能量平衡用补后的 L↓（`shared/io/fileio.cpp` `readMeteo`） | 负值置 0 后 CPU 路径校验失败，成像天空 (Rli/σ)^¼ = 0 |
+| FacetEB | 长波 ≤ 0 | 同上，运行结束汇总警告 | 固定 σ·250⁴ ≈ 221 W m⁻²（`skyTemperature` 回退） |
+| STREAM | 元数据未声明长波 | 按 `temperature.energy.longwaveFallback`（见 4.6）；`none` 报错 | 旧键 `fallback: "brutsaert"` 时 Brutsaert 1975，否则报错 |
 
 晴空式不含云，阴天 L↓ 偏低（可达 20–60 W m⁻²），有实测长波时应尽量提供。

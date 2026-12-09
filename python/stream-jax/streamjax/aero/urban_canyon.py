@@ -78,12 +78,13 @@ def urban_canyon(canyon: Canyon, reference_height, wind, rho_cp, *, gust_speed=0
                             viscosity)
 
 
-def morphology(canyon: Canyon):
-    """Macdonald (1998) displacement and roughness (m) of the canyon array."""
+def morphology(canyon: Canyon, method="macdonald"):
+    """Displacement and roughness (m) of the canyon array by urbanRoughnessMethod (2026-12-09 方法选项（决定 #3）：
+    macdonald = Macdonald (1998) λp/λf, recommended; ruleOfThumb = Grimmond & Oke (1999) d = 0.7h, z0 = 0.1h)."""
     h = jnp.asarray(canyon.building_height)
     lp = PLAN_AREA_DEFAULT if canyon.plan_area_index is None else canyon.plan_area_index
     lf = -1.0 if canyon.frontal_area_index is None else canyon.frontal_area_index
-    return ue.macdonald_displacement(h, lp, xp=X), ue.macdonald_roughness(h, lp, lf, xp=X)
+    return ue.urban_displacement_roughness(method, h, lp, lf, xp=X)
 
 
 def _urban_canyon_hs(canyon, reference_height, wind, rho_cp, gust_speed, inverse_l, wall_delta_t, roof_delta_t, s,
@@ -93,7 +94,7 @@ def _urban_canyon_hs(canyon, reference_height, wind, rho_cp, gust_speed, inverse
     h = jnp.where(valid, h, 1.0)
     width = jnp.where(valid, width, 1.0)
     zref = jnp.where(valid, reference_height, 2.0)
-    d, z0 = morphology(canyon._replace(building_height=h))
+    d, z0 = morphology(canyon._replace(building_height=h), s["method.urbanRoughnessMethod"])
     # w* 先并入参考风（U_eff = hypot(max(U, 0.05), w*)），屋顶风、U_can、outlet、路面都由 U_eff 求（macdonaldExchange 同）
     speed = ue.effective_wind(wind, gust_speed, xp=X)
     u_star = ue.friction_velocity(speed, zref - d, z0, inverse_l, xp=X)

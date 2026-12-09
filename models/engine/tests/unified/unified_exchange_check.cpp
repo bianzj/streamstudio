@@ -5,6 +5,8 @@
 //       1. 读取 unified_exchange_vectors.txt（Python 生成），逐行用 double 版函数重算并比对
 //          （相对容差缺省 1e-12；|期望| 很小时另设绝对下限 1e-13，用于 0 附近的输出）。
 //       2. 用 Ad（Dual<8>）实例化全部模板，核对 Ad 值与 double 值逐位相同，导数与中心差分一致（容差 1e-6）。
+//       3. 2026-12-09 方法选项：option 行（取值解析，与 Python 别名表比对）；枚举往返、旧整数编码、天空方向辐亮度
+//          半球积分归一化（1e-9）的单元检查。
 // 构建：tests/unified/build-check.ps1（MSVC 直接编译，不经 CMake，不链接 GDAL）。
 // 用法：unified_exchange_check.exe <vectors.txt> [相对容差]；退出码 = 失败项数。
 // ==========================================================================
@@ -101,6 +103,40 @@ std::map<std::string, Fn> table()
     t["charnock_solve"] = [](const Vec& a) {
         const auto w = ue::charnockSolve(a[0], a[1], a[2], a[3]);
         return Vec{w.ustar, w.z0m};
+    };
+    // 2026-12-09 方法选项：新函数（方法参数为整数编码，7 = 未知编码）。
+    t["constant_heat_roughness_kb"] = [](const Vec& a) {
+        const auto r = ue::constantHeatRoughnessKb(a[0]);
+        return Vec{r.value, r.fellBack ? 1.0 : 0.0};
+    };
+    t["urban_roughness_rule_of_thumb"] = [](const Vec& a) {
+        const auto r = ue::urbanRoughnessRuleOfThumb(a[0]);
+        return Vec{r.displacement, r.z0m};
+    };
+    t["urban_displacement_roughness"] = [](const Vec& a) {
+        const auto r = ue::urbanDisplacementRoughness(static_cast<ue::UrbanRoughnessMethod>(I(a[0])), a[1], a[2], a[3]);
+        return Vec{r.displacement, r.z0m};
+    };
+    t["scope_soil_resistance"] = [](const Vec& a) { return Vec{ue::scopeSoilResistance(a[0], a[1], a[2], a[3])}; };
+    t["scope_leaf_resistance"] = [](const Vec& a) { return Vec{ue::scopeLeafResistance(a[0], a[1], a[2], a[3])}; };
+    t["scope_leaf_resistance_ground"] = [](const Vec& a) { return Vec{ue::scopeLeafResistanceGround(a[0], a[1], a[2], a[3])}; };
+    t["canopy_soil_resistance"] = [](const Vec& a) {
+        return Vec{ue::canopySoilResistance(static_cast<ue::CanopyResistanceNetwork>(I(a[0])), a[1], a[2], a[3], a[4])};
+    };
+    t["canopy_leaf_resistance_per_leaf"] = [](const Vec& a) {
+        return Vec{ue::canopyLeafResistancePerLeaf(static_cast<ue::CanopyResistanceNetwork>(I(a[0])), a[1], a[2], a[3], a[4])};
+    };
+    t["canopy_leaf_resistance_ground"] = [](const Vec& a) {
+        return Vec{ue::canopyLeafResistanceGround(static_cast<ue::CanopyResistanceNetwork>(I(a[0])), a[1], a[2], a[3], a[4])};
+    };
+    t["sky_emissivity_brutsaert1975"] = [](const Vec& a) { return Vec{ue::skyEmissivityBrutsaert1975(a[0], a[1])}; };
+    t["brutsaert_longwave"] = [](const Vec& a) { return Vec{ue::brutsaertLongwave(a[0], a[1])}; };
+    t["clear_sky_longwave_method"] = [](const Vec& a) {
+        const auto r = ue::clearSkyLongwave(static_cast<ue::LongwaveFallback>(I(a[0])), a[1], a[2]);
+        return Vec{r.value, r.fellBack ? 1.0 : 0.0};
+    };
+    t["sky_angular_radiance"] = [](const Vec& a) {
+        return Vec{ue::skyAngularRadiance(a[0], a[1], static_cast<ue::SkyAngularModel>(I(a[2])), a[3])};
     };
     return t;
 }
@@ -203,6 +239,121 @@ void adTests()
     };
     adCheck("ballBerrySolve gs d/dVmax", bbGs, {60.0, 15.0}, 0, 1.0e-4);
     adCheck("ballBerrySolve gs d/dea", bbGs, {60.0, 15.0}, 1, 1.0e-4);
+    // 2026-12-09 方法选项：新函数的 Ad 实例化。
+    adCheck("brutsaert d/de", [](const auto& v) { return ue::brutsaertLongwave(v[0], 293.0); }, {15.0}, 0);
+    adCheck("brutsaert d/dT", [](const auto& v) { return ue::brutsaertLongwave(15.0, v[0]); }, {293.0}, 0);
+    adCheck("clearSky(brutsaert) d/de",
+            [](const auto& v) { return ue::clearSkyLongwave(ue::LongwaveFallback::brutsaert, v[0], 293.0).value; }, {12.0}, 0);
+    adCheck("clearSky(prata) d/dT",
+            [](const auto& v) { return ue::clearSkyLongwave(ue::LongwaveFallback::prata, 12.0, v[0]).value; }, {290.0}, 0);
+    adCheck("rule of thumb z0 d/dh", [](const auto& v) { return ue::urbanRoughnessRuleOfThumb(v[0]).z0m; }, {15.0}, 0);
+    adCheck("urban(macdonald) d d/dlp",
+            [](const auto& v) { return ue::urbanDisplacementRoughness(ue::UrbanRoughnessMethod::macdonald, 15.0, v[0], -1.0).displacement; },
+            {0.3}, 0);
+    adCheck("scope soil d/dLAI", [](const auto& v) { return ue::scopeSoilResistance(50.0, v[0], 30.0, 10.0); }, {3.0}, 0);
+    adCheck("scope leaf d/dLAI", [](const auto& v) { return ue::scopeLeafResistance(50.0, v[0], 0.05, 1.0); }, {3.0}, 0);
+    adCheck("scope leaf ground d/dLAI", [](const auto& v) { return ue::scopeLeafResistanceGround(50.0, v[0], 0.05, 1.0); }, {3.0}, 0);
+    adCheck("sky angular d/dmu",
+            [](const auto& v) { return ue::skyAngularRadiance(340.0, v[0], ue::SkyAngularModel::angular, 293.0); }, {0.4}, 0);
+    adCheck("sky angular d/dL",
+            [](const auto& v) { return ue::skyAngularRadiance(v[0], 0.4, ue::SkyAngularModel::angular, 293.0); }, {340.0}, 0);
+    adCheck("sky angular d/dT",
+            [](const auto& v) { return ue::skyAngularRadiance(340.0, 0.4, ue::SkyAngularModel::angular, v[0]); }, {293.0}, 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2026-12-09 方法选项：枚举工具与天空方向辐亮度归一化的单元检查。
+// ---------------------------------------------------------------------------------------------------------------------
+int unitFailures = 0, unitChecks = 0;
+void expect(bool ok, const char* what)
+{
+    ++unitChecks;
+    if (!ok) {
+        ++unitFailures;
+        std::printf("UNIT FAIL %s\n", what);
+    }
+}
+
+template <class E>
+void roundTrip()
+{
+    for (const auto* e = ue::OptionTraits<E>::names; e->text; ++e) {
+        const auto parsed = ue::parseOption<E>(ue::optionName(e->value));
+        expect(parsed.value == e->value && !parsed.fellBack && !parsed.alias, ue::optionKey<E>());
+        const auto fromCode = ue::optionFromCode<E>(ue::optionCode(e->value));
+        expect(fromCode.value == e->value && !fromCode.fellBack, ue::optionKey<E>());
+    }
+    const auto bad = ue::optionFromCode<E>(97);
+    expect(bad.fellBack && bad.value == ue::optionRecommended<E>(), ue::optionKey<E>());
+    expect(ue::optionCode(ue::optionRecommended<E>()) == ue::optionCode(ue::OptionTraits<E>::names[0].value), ue::optionKey<E>());
+}
+
+// ∫ L cosθ dΩ = 2π ∫₀¹ L(μ) μ dμ：[0, 1/S] 上 L 为常数（解析），[1/S, 1] 用复合 Simpson（20000 段）。
+double skyIntegral(double lw, double airTemperature)
+{
+    const double muC = 1.0 / ue::kSkySecantMax;
+    const auto L = [&](double mu) { return ue::skyAngularRadiance(lw, mu, ue::SkyAngularModel::angular, airTemperature); };
+    double total = 2.0 * ue::kPi * L(0.5 * muC) * muC * muC / 2.0;
+    const int n = 20000;
+    const double h = (1.0 - muC) / n;
+    double s = L(muC) * muC + L(1.0) * 1.0;
+    for (int i = 1; i < n; ++i) {
+        const double mu = muC + i * h;
+        s += (i % 2 ? 4.0 : 2.0) * L(mu) * mu;
+    }
+    return total + 2.0 * ue::kPi * s * h / 3.0;
+}
+
+void unitTests()
+{
+    roundTrip<ue::StabilityCorrection>();
+    roundTrip<ue::HeatRoughnessMethod>();
+    roundTrip<ue::UrbanRoughnessMethod>();
+    roundTrip<ue::LongwaveFallback>();
+    roundTrip<ue::SkyAngularModel>();
+    roundTrip<ue::CanopyResistanceNetwork>();
+    roundTrip<ue::SoilBottomBoundary>();
+    roundTrip<ue::SoilResistanceMethod>();
+    roundTrip<ue::SoilThermalMethod>();
+    roundTrip<ue::SoilHeatMethod>();
+    roundTrip<ue::PhotosynthesisModel>();
+    roundTrip<ue::DiffuseSplit>();
+    roundTrip<ue::SoilEmissivityModel>();
+    expect(ue::parseOption<ue::SoilEmissivityModel>("  Hapke ").value == ue::SoilEmissivityModel::hapke, "trim + case");
+    expect(ue::optionRecommended<ue::SoilHeatMethod>() == ue::SoilHeatMethod::surface, "soilHeat default surface");
+    expect(ue::optionRecommended<ue::DiffuseSplit>() == ue::DiffuseSplit::erbs, "diffuseSplit default erbs");
+    // GPU 旧整数字段编码保持不变。
+    expect(ue::optionCode(ue::SoilResistanceMethod::sellers) == 1 && ue::optionCode(ue::SoilThermalMethod::johansen) == 1 &&
+               ue::optionCode(ue::SoilHeatMethod::depth) == 2 && ue::optionCode(ue::PhotosynthesisModel::md12) == 1,
+           "legacy integer codes");
+    for (const double lw : {340.0, 300.0, 450.0, 20.0, 250.0})
+        for (const double t : {-1.0, 293.0, 250.0, 280.0}) {
+            const double got = skyIntegral(lw, t);
+            char what[96];
+            std::snprintf(what, sizeof what, "sky normalisation L=%g T=%g: %.15g", lw, t, got);
+            expect(std::abs(got - lw) <= 1.0e-9 * lw, what);
+        }
+    // isotropic 与 angular 半球积分一致、地平线有界（θ → 90° 与 cosθ = 1/S 相同）。
+    expect(ue::skyAngularRadiance(340.0, 0.0, ue::SkyAngularModel::angular, 293.0) ==
+               ue::skyAngularRadiance(340.0, 1.0 / ue::kSkySecantMax, ue::SkyAngularModel::angular, 293.0),
+           "sky horizon bounded");
+}
+
+// option 行：option | key value | code fellBack alias（value "" 表示空串）。
+bool optionLine(const std::string& inputs, const std::string& outputs, std::string& message)
+{
+    std::istringstream in(inputs);
+    std::string key, value;
+    in >> key >> value;
+    if (value == "\"\"") value.clear();
+    const auto r = ue::parseOptionByKey(key, value);
+    const Vec want = parse(outputs);
+    const Vec got{double(r.code), r.fellBack ? 1.0 : 0.0, r.alias ? 1.0 : 0.0};
+    if (want.size() == 3 && got == want) return true;
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "C++ %d %d %d", r.code, int(r.fellBack), int(r.alias));
+    message = buf;
+    return false;
 }
 
 }  // namespace
@@ -229,6 +380,17 @@ int main(int argc, char** argv)
         const auto p1 = line.find('|'), p2 = line.find('|', p1 + 1);
         if (p1 == std::string::npos || p2 == std::string::npos) continue;
         const std::string name = trim(line.substr(0, p1));
+        if (name == "option") {
+            ++lines;
+            ++perFunction[name];
+            std::string message;
+            if (!optionLine(line.substr(p1 + 1, p2 - p1 - 1), line.substr(p2 + 1), message)) {
+                ++failures;
+                std::printf("FAIL option [%s] expected [%s] %s\n", trim(line.substr(p1 + 1, p2 - p1 - 1)).c_str(),
+                            trim(line.substr(p2 + 1)).c_str(), message.c_str());
+            }
+            continue;
+        }
         const Vec args = parse(line.substr(p1 + 1, p2 - p1 - 1));
         const Vec want = parse(line.substr(p2 + 1));
         ++lines;
@@ -263,5 +425,7 @@ int main(int argc, char** argv)
                 lines, values, perFunction.size(), failures, rel, absolute, worst);
     adTests();
     std::printf("Ad checks: %d, failures %d\n", adChecks, adFailures);
-    return failures + adFailures;
+    unitTests();
+    std::printf("unit checks (options, sky normalisation): %d, failures %d\n", unitChecks, unitFailures);
+    return failures + adFailures + unitFailures;
 }

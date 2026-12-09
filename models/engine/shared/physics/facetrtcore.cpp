@@ -52,6 +52,7 @@
 #include "../shader/histream/facet_thermal_shared.h"
 #include "../compute/cpu_executor.h"
 #include "../io/projectjson.h"
+#include "../io/method_options.h"  // 2026-12-09 方法选项：新键 + 旧键别名（共用库 parseOption）
 #include "../io/seproject.h"
 #include "facetrt_vulkan.h"
 #include "leafbiochemistry.h"
@@ -295,6 +296,8 @@ struct SurfaceParameters {
     double lumpedWeight{1};
     double lumpedMaxSurfaceK{500};
     int soilTemperatureMethod{1};
+    // 2026-12-09 方法选项（决定 #7）：soilSet 的 Tsoil 换算成 K（soilBottomBoundary = fixedTemperature 的底温；< 0 = 未给出）。
+    double deepSoilTemperatureK{-1.0};
     std::vector<float> energyReflectance;
     std::vector<float> energyTransmittance;
     std::shared_ptr<const ReflectanceVarianceTexture> reflectanceTexture;
@@ -3875,13 +3878,33 @@ std::string facetInputView(const ProjectJson& project)
     // 随后依次写 Light（天顶/方位角、天空温度、直射比例、短波辐照限幅 0–2000 W m-2）、
     // Sensor（波段）、Scene（场景尺寸、背景材料与 Hapke/Lambert 选择）。
     const auto canyon = project.urbanCanyon();
+    // 2026-12-09 方法选项（决定 #1–#7、#11、#12、#13；scratch/param-audit/method-options-decisions.md）：工程 JSON 的新键
+    //   （旧键作别名，共用库 parseOption，见 shared/io/method_options.h）在这里一次解析，XML 只写实际生效的值。
+    namespace mo = method_options;
+    namespace ueo = stream::unified;
+    const auto stabilityOption = mo::stability(control);
+    if (stabilityOption == ueo::StabilityCorrection::prescribedL)
+        mo::warn("control.stabilityCorrection = \"prescribedL\": FacetEB has no prescribed Obukhov length; neutral (as false)");
+    const auto heatRoughnessOption = mo::heatRoughness(control);
+    const auto skyAngularOption = mo::controlOption<ueo::SkyAngularModel>(control);
+    if (skyAngularOption == ueo::SkyAngularModel::angular)
+        mo::warn("control.skyAngularModel = \"angular\" has no effect in FacetEB/FacetRT: the facet image has no sky pixels and "
+                 "its reflected sky is the Lambertian radiosity term (hemispheric L-down unchanged)");
     xml << "<HiStreamProject><Control>";
     if (canyon)
         xml << "<urbanBuildingHeight>" << canyon.buildingHeight << "</urbanBuildingHeight>"
             << "<urbanStreetWidth>" << canyon.streetWidth << "</urbanStreetWidth>"
             // 2026-12-08 公式统一（规范 §1.6）：可选 λp、λf（< 0 未给出）。
             << "<urbanPlanAreaIndex>" << canyon.planAreaIndex << "</urbanPlanAreaIndex>"
-            << "<urbanFrontalAreaIndex>" << canyon.frontalAreaIndex << "</urbanFrontalAreaIndex>";
+            << "<urbanFrontalAreaIndex>" << canyon.frontalAreaIndex << "</urbanFrontalAreaIndex>"
+            << "<urbanRoughnessMethod>" << ueo::optionName(canyon.roughnessMethod) << "</urbanRoughnessMethod>";
+    xml << "<heatRoughnessMethod>" << ueo::optionName(heatRoughnessOption.method) << "</heatRoughnessMethod>"
+        << "<longwaveFallback>" << ueo::optionName(mo::longwaveFallback(control)) << "</longwaveFallback>"
+        << "<skyAngularModel>" << ueo::optionName(skyAngularOption) << "</skyAngularModel>"
+        << "<canopyResistanceNetwork>" << ueo::optionName(mo::controlOption<ueo::CanopyResistanceNetwork>(control))
+        << "</canopyResistanceNetwork>"
+        << "<soilBottomBoundary>" << ueo::optionName(mo::controlOption<ueo::SoilBottomBoundary>(control))
+        << "</soilBottomBoundary>";
     if (const auto maximum = control.find("maxUnconvergedFraction"); maximum != control.end())
         xml << "<maxUnconvergedFraction>" << xmlEscaped(maximum->dump()) << "</maxUnconvergedFraction>";
     xml
@@ -3904,12 +3927,14 @@ std::string facetInputView(const ProjectJson& project)
         << "</periodicNeighborCount>"
         << "<couplingIterations>" << ProjectJson::integer(control, "couplingIterations", 60) << "</couplingIterations>"
         << "<temperatureTolerance>" << ProjectJson::number(control, "temperatureTolerance", 0.05f) << "</temperatureTolerance>"
-        << "<stabilityCorrection>" << (ProjectJson::boolean(control, "stabilityCorrection", true) ? 1 : 0) << "</stabilityCorrection>"
-        << "<heatRoughnessKb>" << ProjectJson::number(control, "heatRoughnessKb", 0.0f) << "</heatRoughnessKb>"  // 2026-12-08 公式统一（规范 §1.23）：缺省开 MOST
+        << "<stabilityCorrection>" << (stabilityOption == ueo::StabilityCorrection::on ? 1 : 0) << "</stabilityCorrection>"
+        // 2026-12-09 方法选项（决定 #2）：实际生效的 kB⁻¹ 覆盖值（formula = 0；constant = 值，缺省 2.302585…，上限 25）。
+        << "<heatRoughnessKb>" << std::setprecision(17) << heatRoughnessOption.kb << std::setprecision(6) << "</heatRoughnessKb>"
         << "<temperatureRelaxation>" << ProjectJson::number(control, "temperatureRelaxation", 0.8f) << "</temperatureRelaxation>"
         << "<spectralAccelerationWidth>" << ProjectJson::number(control, "spectralAccelerationWidth", 100.0f) << "</spectralAccelerationWidth>"
         << "<radiationSolver>" << xmlEscaped(ProjectJson::string(control, "radiationSolver", "traditional")) << "</radiationSolver>"
-        << "<vegetationTemperatureMethod>" << ProjectJson::integer(control, "vegetationTemperatureMethod", 0) << "</vegetationTemperatureMethod>"
+        // 2026-12-09 方法选项（决定 #11）：photosynthesisModel（旧 vegetationTemperatureMethod 0/1 作别名），写编码。
+        << "<vegetationTemperatureMethod>" << ueo::optionCode(mo::photosynthesis(control)) << "</vegetationTemperatureMethod>"
         << "<soilInertiaHistory>" << (ProjectJson::string(control, "soilInertiaHistory", "truncated") == "full" ? 1 : 0) << "</soilInertiaHistory>"
         << "<isDEM>" << (ProjectJson::boolean(scene, "terrain", false) ? 1 : 0) << "</isDEM>"
         << "<isProcess>" << (ProjectJson::boolean(sensor, "process", false) ? 1 : 0) << "</isProcess>"
@@ -3922,7 +3947,8 @@ std::string facetInputView(const ProjectJson& project)
         << "<directScatteringRatio>" << ProjectJson::number(light, "direct", 0.8f) << "</directScatteringRatio>"
         << "<shortwaveIrradiance>" << std::clamp(ProjectJson::number(light, "shortwaveIrradiance", 0.0f), 0.0f, 2000.0f)
         << "</shortwaveIrradiance>"
-        << "<diffuseFractionMode>" << xmlEscaped(ProjectJson::string(light, "diffuseFractionMode", "fixed"))
+        // 2026-12-09 方法选项（决定 #12）：light.diffuseSplit（旧 diffuseFractionMode 作别名），缺字段 erbs（原 fixed）。
+        << "<diffuseFractionMode>" << ueo::optionName(mo::diffuseSplit(light))
         << "</diffuseFractionMode>"
         << "<esunFileName>" << xmlEscaped((defined / "Esun_.dat").string()) << "</esunFileName>"
         << "<eskyFileName>" << xmlEscaped((defined / "Esky_.dat").string()) << "</eskyFileName>"
@@ -3936,8 +3962,10 @@ std::string facetInputView(const ProjectJson& project)
         << "<bgSpectral>" << xmlEscaped(ProjectJson::string(background, "spectralName", "soil")) << "</bgSpectral>"
         << "<bgThermal>" << xmlEscaped(ProjectJson::string(background, "thermalName", "soil_temperature")) << "</bgThermal>"
         << "<bgBioName>" << xmlEscaped(ProjectJson::string(background, "materialName", "soilset")) << "</bgBioName>"
-        << "<backgroundHeterogeneity>" << (ProjectJson::boolean(background, "heterogeneityEnabled", false) ? "Hapke" : "Lambert") << "</backgroundHeterogeneity>"
-        << "<backgroundAngularStrength>" << ProjectJson::number(background, "angularEffectStrength", 0.5f) << "</backgroundAngularStrength>";
+        // 2026-12-09 方法选项（决定 #13）：scene.background.soilEmissivityModel（hapke | constant，缺字段 hapke；旧
+        // heterogeneityEnabled 作别名），hapke 时强度 angularEffectStrength（隐藏，缺省 0.5），constant 时 0。
+        << "<backgroundHeterogeneity>" << ueo::optionName(mo::soilEmissivity(background)) << "</backgroundHeterogeneity>"
+        << "<backgroundAngularStrength>" << mo::angularEffectStrength(background) << "</backgroundAngularStrength>";
     if (ProjectJson::boolean(scene, "terrain", false) && !ProjectJson::string(scene, "demFile").empty())
         xml << "<DEM>" << xmlEscaped(project.resolve(ProjectJson::string(scene, "demFile")).string()) << "</DEM>";
     // 步骤 3：对象列表；Fire、Fog 与带 medium 字段的对象不属于面元场景，跳过。
@@ -4021,15 +4049,20 @@ std::string facetInputView(const ProjectJson& project)
     for (const auto& item : project.materials()) {
         if (ProjectJson::string(item, "type", "Soil") != "Soil") continue;
         const auto params = item.contains("params") ? item["params"] : ProjectJson::Json::object();
+        // 2026-12-09 方法选项（决定 #10）：<method> = soilHeatMethod 编码（control.soilHeatMethod，旧 control.soilTemperatureMethod
+        //   与材质 params.method 作别名，缺省 surface = 1）；（#8、#9）rssMethod / thermalMethod 写 canonical 名
+        //   （材质 params.soilResistanceMethod / soilThermalMethod，旧 rssMethod / thermalMethod 作别名）；
+        //   （#7）Tsoil（°C）供 soilBottomBoundary = fixedTemperature 的底温。
         xml << "<property><soilSet name=\"" << xmlEscaped(ProjectJson::string(item, "name", "soilset")) << "\">"
-            << "<method>" << ProjectJson::integer(control, "soilTemperatureMethod", ProjectJson::integer(params, "method", 1)) << "</method>"
+            << "<method>" << ueo::optionCode(mo::materialSoilHeat(control, params)) << "</method>"
             << "<rss>" << ProjectJson::number(params, "rss", 200) << "</rss><cs>" << ProjectJson::number(params, "cs", 1180)
             << "</cs><rhos>" << ProjectJson::number(params, "rhos", 1100) << "</rhos><lambdas>"
             << ProjectJson::number(params, "lambdas", 1.55f) << "</lambdas><SMC>" << ProjectJson::number(params, "SMC", 25)
             // 2026-12-08 公式统一（规范 §1.14、§1.16）：θs 与方法选择（缺省 sellers / johansen；写 constant 用材质常数）。
             << "</SMC><Satwater>" << ProjectJson::number(params, "Satwater", .45f) << "</Satwater><rssMethod>"
-            << xmlEscaped(ProjectJson::string(params, "rssMethod", "sellers")) << "</rssMethod><thermalMethod>"
-            << xmlEscaped(ProjectJson::string(params, "thermalMethod", "johansen")) << "</thermalMethod></soilSet></property>";
+            << ueo::optionName(mo::soilResistance(params)) << "</rssMethod><thermalMethod>"
+            << ueo::optionName(mo::soilThermal(params)) << "</thermalMethod><Tsoil>"
+            << ProjectJson::number(params, "Tsoil", 25) << "</Tsoil></soilSet></property>";
     }
     for (const auto& item : project.materials()) {
         // 步骤 7：逐材料写 surfaceEnergy（FacetEB 的能量平衡参数）。依材料类别分支：
@@ -4689,8 +4722,17 @@ void loadSoilParameters(const std::string& xml,
     // rssMethod = constant / thermalMethod = constant 时保留材质常数（可选方法）。θs 取 Satwater（缺省 0.45）。
     const float saturated = xmlFloat(soil, "Satwater", surface.saturatedMoisture);
     surface.saturatedMoisture = std::clamp(saturated > 1.0f ? saturated * 0.01f : saturated, 0.05f, 1.0f);
-    surface.soilResistanceSellers = !equalIgnoringCase(trim(firstXmlTag(soil, "rssMethod")), "constant");
-    surface.soilThermalJohansen = !equalIgnoringCase(trim(firstXmlTag(soil, "thermalMethod")), "constant");
+    // 2026-12-09 方法选项（决定 #8、#9）：取值按共用库 parseOption 解析（canonical 名，大小写不同与旧写法同样接受）；
+    // 标签缺失 = 推荐值（sellers / johansen），与原规则相同。
+    surface.soilResistanceSellers = stream::unified::parseOption<stream::unified::SoilResistanceMethod>(
+        trim(firstXmlTag(soil, "rssMethod"))).value == stream::unified::SoilResistanceMethod::sellers;
+    surface.soilThermalJohansen = stream::unified::parseOption<stream::unified::SoilThermalMethod>(
+        trim(firstXmlTag(soil, "thermalMethod"))).value == stream::unified::SoilThermalMethod::johansen;
+    // 决定 #7：Tsoil（°C；> 150 视为 K，与 VoxelEB 同一规则）。
+    if (const std::string tsoil = trim(firstXmlTag(soil, "Tsoil")); !tsoil.empty()) {
+        const float value = xmlFloat(soil, "Tsoil", 25.0f);
+        surface.deepSoilTemperatureK = value > 150.0f ? double(value) : double(value) + 273.15;
+    }
     if (surface.soilResistanceSellers)
         surface.surfaceResistance = static_cast<float>(
             stream::unified::sellersSoilResistance(surface.soilMoisture, surface.saturatedMoisture));
@@ -5402,8 +5444,10 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
         xmlFloat(xml, "backgroundAngularStrength", 0.0f), 0.0f, 1.0f);
     const std::string backgroundModel = trim(
         firstXmlTag(xml, "backgroundHeterogeneity"));
-    if (!backgroundModel.empty() && backgroundModel != "Hapke" &&
-        backgroundModel != "hapke") {
+    // 2026-12-09 方法选项（决定 #13）：取值按共用库 soilEmissivityModel 解析（hapke；constant / 旧 None、Lambert）。
+    if (!backgroundModel.empty() &&
+        stream::unified::parseOption<stream::unified::SoilEmissivityModel>(backgroundModel).value !=
+            stream::unified::SoilEmissivityModel::hapke) {
         scene.backgroundAngularStrength = 0.0f;
     }
     const OptCoeff opticalCoefficients = loadOpticalCoefficients(xml, inputPath);
@@ -6059,10 +6103,22 @@ try {
     // temperatureTolerance（K，缺省 0.05）、temperatureRelaxation（松弛系数 0.05–1，缺省 0.8）。
     // 2026-12-08 公式统一（规范 §1.23）：MOST 稳定度修正缺省开（原缺省 0 = 中性）；显式 0 关闭。
     const bool stabilityCorrection = xmlFloat(xml, "stabilityCorrection", 1.0f) > 0.5f;
-    const auto urbanCanyon = firstXmlTag(xml, "urbanBuildingHeight").empty() &&
-        firstXmlTag(xml, "urbanStreetWidth").empty() ? urban::Canyon{} : urban::canyonGeometry(
-            xmlFloat(xml, "urbanBuildingHeight", 0), xmlFloat(xml, "urbanStreetWidth", 0),
-            xmlFloat(xml, "urbanPlanAreaIndex", -1), xmlFloat(xml, "urbanFrontalAreaIndex", -1));
+    // 2026-12-09 方法选项（决定 #3、#4、#6、#7）：取值是 facetInputView 写出的 canonical 名（共用库 parseOption 解析；
+    // 标签缺失 = 推荐值）。
+    namespace ueo = stream::unified;
+    const auto longwaveFallbackOption = ueo::parseOption<ueo::LongwaveFallback>(trim(firstXmlTag(xml, "longwaveFallback"))).value;
+    const auto canopyNetworkOption = ueo::parseOption<ueo::CanopyResistanceNetwork>(
+        trim(firstXmlTag(xml, "canopyResistanceNetwork"))).value;
+    const bool soilBottomFixed = ueo::parseOption<ueo::SoilBottomBoundary>(trim(firstXmlTag(xml, "soilBottomBoundary"))).value ==
+        ueo::SoilBottomBoundary::fixedTemperature;
+    const auto urbanCanyon = [&]() {
+        urban::Canyon canyon = firstXmlTag(xml, "urbanBuildingHeight").empty() &&
+            firstXmlTag(xml, "urbanStreetWidth").empty() ? urban::Canyon{} : urban::canyonGeometry(
+                xmlFloat(xml, "urbanBuildingHeight", 0), xmlFloat(xml, "urbanStreetWidth", 0),
+                xmlFloat(xml, "urbanPlanAreaIndex", -1), xmlFloat(xml, "urbanFrontalAreaIndex", -1));
+        canyon.roughnessMethod = ueo::parseOption<ueo::UrbanRoughnessMethod>(trim(firstXmlTag(xml, "urbanRoughnessMethod"))).value;
+        return canyon;
+    }();
     const uint32_t maximumCouplingIterations = static_cast<uint32_t>(std::clamp(
         static_cast<int>(std::lround(xmlFloat(xml, "couplingIterations", 60.0f))),
         1, 100));
@@ -6153,6 +6209,8 @@ try {
     //   坏行（列不足、非数值、非有限）→ 沿用上一有效行（时间按名义步长推进）；气温像开尔文（150–350）→ 换算为 °C；
     //   气温超出 [-90, 70] °C、气压 <= 0 → 沿用上一有效值；水汽压/风速/短波/长波为负 → 置 0。
     std::vector<MeteoStep> meteorology;
+    // 2026-12-09 方法选项（决定 #4、#7）：晴空长波回退的节点数、固定底温缺 Tsoil 回退的地面侧数（运行结束时警告）。
+    std::uint64_t longwaveFilledNodes = 0, longwaveSwinbankNodes = 0, soilBottomFallbackSides = 0;
     const std::string meteoName = trim(firstXmlTag(xml, "filePath"));
     if (!meteoName.empty()) {
         std::ifstream meteo(resolveProjectAsset(input, meteoName));
@@ -7338,11 +7396,22 @@ try {
             const size_t side = firstGroundSide + g;
             const auto& soil = surfaceForFacet(scene, static_cast<uint32_t>(side / 2));
             if (soil.soilTemperatureMethod != 2) continue;
-            if (node == startNode) soilBottomTemperature[g] = previousStateTemperature[0][side];
+            if (node == startNode) {
+                soilBottomTemperature[g] = previousStateTemperature[0][side];
+                // 2026-12-09 方法选项（决定 #7）：fixedTemperature 时底温 = 材质 soilSet Tsoil（K，175–380 K 有效），
+                // 否则（缺失/非法）回退起始地表状态温度（c9dd762 原 Dirichlet 底温）并在运行结束时警告。
+                if (soilBottomFixed) {
+                    if (soil.deepSoilTemperatureK >= facetphysics::surfaceTemperatureMinK &&
+                        soil.deepSoilTemperatureK <= facetphysics::surfaceTemperatureMaxK)
+                        soilBottomTemperature[g] = soil.deepSoilTemperatureK;
+                    else
+                        ++soilBottomFallbackSides;
+                }
+            }
             for (int state = 0; state < 2; ++state) {
                 if (node == startNode) soilProfiles[state][g].fill(previousStateTemperature[state][side]);
                 soilResponses[state][g] = facetphysics::soilResponse(soilProfiles[state][g], soilBottomTemperature[g],
-                    soil.thermalConductivity, soil.specificHeat * soil.density, dTime);
+                    soil.thermalConductivity, soil.specificHeat * soil.density, dTime, soilBottomFixed);
             }
         }
         // 车辆实例的舱内温度初始化（先于下面的墙板响应）：首节点把舱内空气与内饰温度设为室外气温
@@ -7566,11 +7635,17 @@ try {
         (void)skyTemperature;
         const float airTemperature =
             std::clamp(meteo.airTemperature + 273.15f, 220.0f, 340.0f);
+        // 2026-12-09 方法选项（决定 #4）：回退式按 control.longwaveFallback（prata | brutsaert | swinbank；none 读取时已换成
+        // prata 并警告）；无湿度时退到 Swinbank 并警告。
+        const auto filledLongwave = ue::clearSkyLongwave(longwaveFallbackOption,
+            std::isfinite(meteo.vaporPressure) && meteo.vaporPressure >= 0.0f ? meteo.vaporPressure : -1.0f, airTemperature);
+        if (!(meteo.longwave > 0.0f)) {
+            ++longwaveFilledNodes;
+            if (filledLongwave.fellBack) ++longwaveSwinbankNodes;
+        }
         const float skyLongwave = meteo.longwave > 0.0f
             ? meteo.longwave
-            : static_cast<float>(ue::clearSkyLongwave(
-                  std::isfinite(meteo.vaporPressure) && meteo.vaporPressure >= 0.0f ? meteo.vaporPressure : -1.0f,
-                  airTemperature));
+            : static_cast<float>(filledLongwave.value);
         const float airPressure = std::max(100.0f, meteo.pressure);
         // 2026-11-28 stream-engine / STREAM 统一：湿空气密度 ρ = p(1 − 0.378 e/p)/(R_d T)（虚温形式，
         // 与 STREAM energy.cpp airDensity、VoxelEB global.glsl RHOA 相同；原为干空气 p/(R_d T)）。
@@ -7688,7 +7763,8 @@ try {
             columnAerodynamics[index] = aerodynamics(
                 referenceHeight, effectiveWind(), columns[index].height,
                 columns[index].lai, columns[index].leafWidth, columnInverseL[index],
-                facetphysics::BareSoilExchange{columnSensible[index], airDensity, airViscosity, heatRoughnessKbOverride});
+                facetphysics::BareSoilExchange{columnSensible[index], airDensity, airViscosity, heatRoughnessKbOverride},
+                canopyNetworkOption);  // 2026-12-09 方法选项（决定 #6）
         };
         for (size_t index = 0; index < columns.size(); ++index) updateColumnAerodynamics(index);
         updateObjectExchange();
@@ -8724,7 +8800,7 @@ try {
                                             const size_t g = side - firstGroundSide;
                                             const auto response = facetphysics::soilResponse(soilProfiles[state][g],
                                                 soilBottomTemperature[g], soil.thermalConductivity * factor,
-                                                soil.specificHeat * soil.density, dTime);
+                                                soil.specificHeat * soil.density, dTime, soilBottomFixed);
                                             data[7] = static_cast<float>(response.fluxSlope());
                                             data[8] = static_cast<float>(response.flux(0));
                                         } else {
@@ -8921,7 +8997,8 @@ try {
             {"energyResidualThreshold_W_m2", facetphysics::facetEnergyResidualThreshold},
             {"maximumStabilityChange", maximumStabilityChange}, {"stomataFrozen", false},
             {"maximumStomatalLogMismatch", maximumStomatalMismatch}, {"maximumLeafEnergyResidual_W_m2", maximumLeafEnergyResidual},
-            {"soilLayerEdges_m", facetphysics::soilEdges}, {"soilBottomBoundary", "zero flux at 3 m (2026-12-08 formula unification)"},
+            {"soilLayerEdges_m", facetphysics::soilEdges}, {"soilBottomBoundary", soilBottomFixed ? "fixed temperature (soilSet Tsoil) at 3 m (2026-12-09 method option)"
+                                                                                   : "zero flux at 3 m (2026-12-08 formula unification)"},
             {"columns", ProjectJson::Json::array()}, {"soilProfiles", ProjectJson::Json::array()}};
         diagnostic.update(nodeRecord);
         diagnostic["lowerBoundary"] = groundEscapeJson(graph);
@@ -9001,7 +9078,11 @@ try {
                 const auto next = soilResponses[state][g].profile(stateTemperature[state][side]);
                 const double topFlux = soilResponses[state][g].flux(stateTemperature[state][side]);
                 // 2026-12-08 公式统一（规范 §1.17）：下边界零通量。
-                const double bottomFlux = 0.0;
+                // 2026-12-09 方法选项（决定 #7）：fixedTemperature 时底部通量 = k/(½Δz_last)·(T_last − T_bottom)（向下为正）。
+                const double lastWidth = facetphysics::soilEdges[facetphysics::soilLayers] -
+                    facetphysics::soilEdges[facetphysics::soilLayers - 1];
+                const double bottomFlux = soilBottomFixed
+                    ? soil.thermalConductivity / (0.5 * lastWidth) * (next.back() - soilBottomTemperature[g]) : 0.0;
                 (void)next;
                 conducted += weight * (topFlux - bottomFlux);
                 heat += weight * soilColumnHeat(soil, next);
@@ -10117,6 +10198,28 @@ try {
         std::cout << "FACET_SOLVER_DIAG\t" << rootCalls << '\t' << rootUnconverged
                   << '\t' << leafCalls << '\t' << leafUnconverged << std::endl;
     }
+    // 2026-12-09 方法选项：本次运行实际使用的方法（canonical 名）与晴空长波回退计数（运行摘要 faceteb_run.json）。
+    runIndex.value["methodOptions"] = {
+        {"stabilityCorrection", stabilityCorrection},
+        {"heatRoughnessKb", heatRoughnessKbOverride},
+        {"urbanRoughnessMethod", ueo::optionName(urbanCanyon.roughnessMethod)},
+        {"longwaveFallback", ueo::optionName(longwaveFallbackOption)},
+        {"canopyResistanceNetwork", ueo::optionName(canopyNetworkOption)},
+        {"soilBottomBoundary", soilBottomFixed ? "fixedTemperature" : "zeroFlux"},
+        {"photosynthesisModel", vegetationTemperatureMethod == 1 ? "md12" : "collatz"},
+        {"diffuseSplit", diffuseFractionMode == shortwave_split::kModeErbs ? "erbs" : "fixed"}};
+    if (longwaveFilledNodes > 0) {
+        std::cerr << "stream-engine: warning: " << longwaveFilledNodes
+                  << " node(s) without downwelling longwave; clear-sky estimate used (longwaveFallback = "
+                  << ueo::optionName(longwaveFallbackOption) << "; no clouds)";
+        if (longwaveSwinbankNodes > 0) std::cerr << ", " << longwaveSwinbankNodes << " of them without humidity (Swinbank 1963)";
+        std::cerr << "\n";
+        runIndex.value["methodOptions"]["longwaveFilledNodes"] = longwaveFilledNodes;
+        runIndex.value["methodOptions"]["longwaveSwinbankNodes"] = longwaveSwinbankNodes;
+    }
+    if (soilBottomFallbackSides > 0)
+        std::cerr << "stream-engine: warning: soilBottomBoundary = fixedTemperature: " << soilBottomFallbackSides
+                  << " ground side(s) without a valid soilSet Tsoil (175-380 K) use the initial surface temperature\n";
     runIndex.write();
     if (shadowEnergy) {
         std::cerr << "faceteb: audited facets by class:";

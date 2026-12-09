@@ -190,10 +190,40 @@ def _schedule_error(value: Any, *, require_unbounded: bool = False) -> str | Non
     return None
 
 
+# 2026-12-09 方法选项（决定 #1、#8–#12、#14；用户规则 5）：改名前的 toml 键只作别名读取（用户文件与 overrides），
+# 新键名与工程键名相同。取值经共用库 ue.parse_option 换成新取值名（0/1 → collatz/md12、moisture → johansen 等）。
+KEY_ALIASES = {
+    "method.stability_correction": "method.stabilityCorrection",
+    "method.vegetation_temperature_method": "method.photosynthesisModel",
+    "method.soil_resistance": "method.soilResistanceMethod",
+    "method.soil_thermal": "method.soilThermalMethod",
+    "method.soil_heat": "method.soilHeatMethod",
+    "param.shortwave_split.mode": "method.diffuseSplit",
+    "param.wall.indoor_coefficient_default": "param.unified.indoor_convection",
+}
+
+
+def _alias(key: str, value: Any, values: Mapping[str, Any]) -> tuple[str, Any]:
+    """Map an old dotted key (and its old value) to the current key; other keys pass through."""
+    new = KEY_ALIASES.get(key)
+    if new is None or key in values:
+        return key, value
+    leaf = new.split(".")[-1]
+    if new.startswith("method."):
+        from streamjax.physics.unified_exchange import OPTIONS, parse_option   # lazy: keeps this module JAX-free
+
+        if leaf in OPTIONS:
+            name, bad, _ = parse_option(leaf, value)
+            if not bad:
+                value = (name == "true") if isinstance(values.get(new), bool) else name
+    return new, value
+
+
 def _apply(values: dict, origin: dict, layer: Mapping[str, Any], label: str, strict: bool, errors: list[str]) -> None:
     """Overlay one layer and collect invalid user overrides for a single error."""
     for key, value in _flatten(layer).items():
         if strict:
+            key, value = _alias(key, value, values)
             if key not in values:
                 errors.append(f"{label}: unknown key {key!r}")
                 continue

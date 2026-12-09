@@ -244,6 +244,11 @@ bool Voxeleb::uploadSetting(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Vox
     modelio->stabilityCorrection = fileio->m_pVoxelebXml->settingxml.stabilityCorrection;
     modelio->urbanCanyon = fileio->m_pVoxelebXml->settingxml.urbanCanyon;
     modelio->heatRoughnessKb = std::max(0.0f, fileio->m_pVoxelebXml->settingxml.heatRoughnessKb);
+    // 2026-12-09 方法选项（决定 #3、#5、#6、#7）。
+    modelio->urbanRoughnessMethod = fileio->m_pVoxelebXml->settingxml.urbanRoughnessMethod;
+    modelio->canopyResistanceNetwork = fileio->m_pVoxelebXml->settingxml.canopyResistanceNetwork;
+    modelio->soilBottomBoundary = fileio->m_pVoxelebXml->settingxml.soilBottomBoundary;
+    modelio->skyAngularModel = fileio->m_pVoxelebXml->settingxml.skyAngularModel;
     if (modelio->stabilityCorrection && modelio->fluid.localExchange) {
         std::cout << "STABILITY_CORRECTION\tdisabled\treason=fluid.localExchange uses a local-wind bulk closure" << std::endl;
         modelio->stabilityCorrection = false;
@@ -800,7 +805,9 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
                         fileio->m_pVoxelebXml->atmospherexml,
                         modelio->waves[band], sensorHeight, skyZenith,
                         modelio->isTemperature,
-                        skyTemperatureForImage);
+                        skyTemperatureForImage,
+                        modelio->skyAngularModel,  // 2026-12-09 方法选项（决定 #5）
+                        modelio->meteo.Ta + 273.15f);
                     if (isOpticalWavelength(modelio->waves[band]) && modelio->meteo.Rin <= 0.5f)
                         value = 0.0f;
                 } else {
@@ -1249,6 +1256,23 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
             // 2026-12-08 公式统一（规范 §1.3）：场景 Deardorff w* 与场景平均显热（所有组分的有效风、Yang kB⁻¹）。
             << ",\"sceneConvectiveVelocity_m_s\":" << modelio->sceneConvectiveVelocity
             << ",\"sceneMeanSensibleHeat_W_m2\":" << modelio->sceneSensibleHeat;
+        {
+            // 2026-12-09 方法选项：本次运行实际使用的方法（canonical 名）。
+            namespace ue = stream::unified;
+            const auto& s = fileio->m_pVoxelebXml->settingxml;
+            balanceDiagnostic << ",\"methodOptions\":{\"stabilityCorrection\":\""
+                << (s.stabilityPrescribedL ? "prescribedL" : modelio->stabilityCorrection ? "true" : "false")
+                << "\",\"heatRoughnessMethod\":\"" << ue::optionName(static_cast<ue::HeatRoughnessMethod>(s.heatRoughnessMethod))
+                << "\",\"heatRoughnessKb\":" << s.heatRoughnessKb
+                << ",\"urbanRoughnessMethod\":\"" << ue::optionName(static_cast<ue::UrbanRoughnessMethod>(modelio->urbanRoughnessMethod))
+                << "\",\"longwaveFallback\":\"" << ue::optionName(static_cast<ue::LongwaveFallback>(s.longwaveFallback))
+                << "\",\"skyAngularModel\":\"" << ue::optionName(static_cast<ue::SkyAngularModel>(modelio->skyAngularModel))
+                << "\",\"canopyResistanceNetwork\":\"" << ue::optionName(static_cast<ue::CanopyResistanceNetwork>(modelio->canopyResistanceNetwork))
+                << "\",\"soilBottomBoundary\":\"" << ue::optionName(static_cast<ue::SoilBottomBoundary>(modelio->soilBottomBoundary))
+                << "\",\"photosynthesisModel\":\"" << ue::optionName(static_cast<ue::PhotosynthesisModel>(s.vegetationTemperatureMethod))
+                << "\",\"diffuseSplit\":\"" << ue::optionName(static_cast<ue::DiffuseSplit>(modelio->diffuseFractionMode))
+                << "\"}";
+        }
         if (modelio->urbanCanyon)
             balanceDiagnostic << ",\"urbanCanyonAirTemperature_K\":" << modelio->fluidParameters.urbanExchange.w
                               << ",\"urbanCanyonSurfaceCoefficient_W_m2_K\":" << modelio->fluidParameters.urbanExchange.y
@@ -1688,6 +1712,13 @@ bool Voxeleb::uploadAero(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Voxele
 
     if(fileio->m_pVoxelebXml->aerocondxml.aerotype == AeroType::ONE) {
         modelio->aeroconds.emplace_back(fileio->m_pVoxelebXml->aerocondxml.aerocond);
+        // 2026-12-09 方法选项（决定 #1）：关 MOST 时只有 stabilityCorrection = "prescribedL" 才用 XML 给定的 L
+        // （aeresist.comp 非 MOST 变体 sceneInverseObukhov）；false 为纯中性，L 置 0。工程 JSON 的 L 本来就是 0。
+        if (!fileio->m_pVoxelebXml->settingxml.stabilityPrescribedL) {
+            modelio->aeroconds.back().L = 0.0f;
+        } else if (modelio->aeroconds.back().L != 0.0f) {
+            std::cout << "STABILITY_CORRECTION\tprescribedL\tL=" << modelio->aeroconds.back().L << std::endl;
+        }
     }else if (fileio->m_pVoxelebXml->aerocondxml.aerotype == AeroType::image)
     {
         int a = 10;

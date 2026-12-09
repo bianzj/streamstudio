@@ -172,6 +172,34 @@ case("charnock_roughness", lambda *a: [u.charnock_roughness(*a)], [(0.2, 1.5e-5)
 case("charnock_solve", lambda *a: list(u.charnock_solve(*a)),
      [(3, 10, 0, 1.5e-5), (10, 10, 0, 1.5e-5), (0, 10, 0, 1.5e-5), (5, 2, -0.1, 1.4e-5), (8, 10, 0.05, 1.5e-5)])
 
+# 2026-12-09 方法选项（method-options-decisions.md）：新函数。方法参数以整数编码传入（7 = 未知编码，测回退）。
+case("constant_heat_roughness_kb", lambda v: list(u.constant_heat_roughness_kb(v)),
+     [(2.0,), (5.0,), (25.0,), (30.0,), (0.0,), (-1.0,), (NAN,), (INF,)])
+case("urban_roughness_rule_of_thumb", lambda h: list(u.urban_roughness_rule_of_thumb(h)),
+     [(15,), (0.05,), (3,), (80,), (NAN,), (-2,)])
+case("urban_displacement_roughness", lambda m, *a: list(u.urban_displacement_roughness(int(m), *a)),
+     [(0, 15, 0.3, -1), (1, 15, 0.3, -1), (0, 100, 0.2, 0.3), (1, 100, 0.2, 0.3), (7, 15, 0.3, 0.45), (1, NAN, 0.3, -1)])
+scope_soil = [(50, 3, 30, 10), (50, 0, 30, 10), (50, NAN, 30, 10), (20, -1, 5, 10), (0, 0, 0, 0), (40, 0.5, 12, 10)]
+case("scope_soil_resistance", lambda *a: [u.scope_soil_resistance(*a)], scope_soil)
+scope_leaf = [(50, 3, 0.05, 1), (50, 0, 0.05, 1), (20, 0.5, 0.1, 0.2), (20, NAN, 0.1, 0.2), (20, 6, 0.02, 0), (0, 3, 0.05, 1)]
+case("scope_leaf_resistance", lambda *a: [u.scope_leaf_resistance(*a)], scope_leaf)
+case("scope_leaf_resistance_ground", lambda *a: [u.scope_leaf_resistance_ground(*a)], scope_leaf)
+case("canopy_soil_resistance", lambda n, *a: [u.canopy_soil_resistance(int(n), *a)],
+     [(0, 50, 3, 30, 10), (1, 50, 3, 30, 10), (7, 50, 3, 30, 10)])
+case("canopy_leaf_resistance_per_leaf", lambda n, *a: [u.canopy_leaf_resistance_per_leaf(int(n), *a)],
+     [(0, 50, 3, 0.05, 1), (1, 50, 3, 0.05, 1), (7, 50, 3, 0.05, 1)])
+case("canopy_leaf_resistance_ground", lambda n, *a: [u.canopy_leaf_resistance_ground(int(n), *a)],
+     [(0, 50, 3, 0.05, 1), (1, 50, 3, 0.05, 1), (7, 50, 3, 0.05, 1)])
+case("sky_emissivity_brutsaert1975", lambda *a: [u.sky_emissivity_brutsaert1975(*a)],
+     [(15, 293), (0, 293), (0.005, 260), (30, 303), (-1, 293), (15, 0), (NAN, 293), (15, NAN)])
+case("brutsaert_longwave", lambda *a: [u.brutsaert_longwave(*a)], [(15, 293), (5, 260), (25, 300), (15, NAN)])
+case("clear_sky_longwave_method", lambda m, e, t: list(u.clear_sky_longwave_method(int(m), e, t)),
+     [(m, e, t) for m in (0, 1, 2, 3, 7) for (e, t) in ((15, 293), (-1, 293), (NAN, 280), (0, 260))])
+case("sky_angular_radiance", lambda l, c, m, t: [u.sky_angular_radiance(l, c, int(m), t)],
+     [(340, c, m, t) for m in (0, 1) for t in (-1, 293) for c in (1.0, 0.5, 0.2, 0.1, 0.05, 0.0, -0.3)] +
+     [(300, 0.7, 1, 250), (450, 0.7, 1, 280), (20, 0.5, 1, 300), (340, NAN, 1, 293), (0, 0.5, 1, 293),
+      (-5, 0.5, 0, 293), (NAN, 0.5, 1, 293), (340, 0.5, 7, 293), (340, 0.5, 1, NAN)])
+
 
 def fmt(x: float) -> str:
     x = float(x)
@@ -225,8 +253,66 @@ def check_constants() -> list[str]:
     return problems
 
 
+def check_option_codes() -> list[str]:
+    """2026-12-09 方法选项：GLSL #define UE_* must equal Python OPTIONS codes (C++ enum codes are checked via the
+    ``option`` vector lines in unified_exchange_check.cpp)."""
+    import re
+
+    glsl = (ENGINE / "shared" / "shader" / "histream" / "unified_exchange.glsl").read_text(encoding="utf-8")
+    defines = {name: int(value) for name, value in re.findall(r"^#define\s+(UE_\w+)\s+(-?\d+)\b", glsl, flags=re.M)}
+    problems: list[str] = []
+    count = 0
+    for key, spec in u.OPTIONS.items():
+        if set(spec["names"]) != set(spec["codes"]) or len(set(spec["codes"].values())) != len(spec["codes"]):
+            problems.append(f"option {key}: names/codes table inconsistent")
+        for alias, name in spec["aliases"].items():
+            if name not in spec["codes"]:
+                problems.append(f"option {key}: alias {alias!r} -> unknown value {name!r}")
+        for name, macro in spec["glsl"].items():
+            count += 1
+            if macro not in defines:
+                problems.append(f"option {key}={name}: GLSL macro {macro} missing")
+            elif defines[macro] != spec["codes"][name]:
+                problems.append(f"option {key}={name}: GLSL {macro} = {defines[macro]} but Python code {spec['codes'][name]}")
+    print(f"option codes checked: {len(u.OPTIONS)} keys, {count} values against GLSL #define")
+    return problems
+
+
+def check_sky_normalization() -> list[str]:
+    """∫ L(θ) cosθ dΩ = 2π ∫₀¹ L(μ) μ dμ must equal L↓ (angular model); split at μ = 1/S where the secant cap starts."""
+    problems: list[str] = []
+    mu_c = 1.0 / u.C.sky_secant_max
+    x, w = np.polynomial.legendre.leggauss(64)
+    for lw, t in ((340.0, None), (340.0, 293.0), (300.0, 250.0), (450.0, 280.0), (20.0, 300.0), (250.0, 260.0)):
+        low = 2.0 * np.pi * f(u.sky_angular_radiance(lw, 0.5 * mu_c, "angular", t)) * mu_c * mu_c / 2.0
+        # [mu_c, 1]: composite Gauss–Legendre (64 points on each of 200 panels)
+        edges = np.linspace(mu_c, 1.0, 201)
+        mid, half = 0.5 * (edges[1:] + edges[:-1]), 0.5 * (edges[1:] - edges[:-1])
+        mu = (mid[:, None] + half[:, None] * x[None, :]).ravel()
+        wt = (half[:, None] * w[None, :]).ravel()
+        high = 2.0 * np.pi * float(np.sum(wt * mu * u.sky_angular_radiance(lw, mu, "angular", t)))
+        total = low + high
+        if abs(total - lw) > 1e-10 * lw:
+            problems.append(f"sky_angular_radiance normalisation L={lw} T={t}: integral {total!r}")
+    print("sky angular normalisation checked (6 cases, tolerance 1e-10)")
+    return problems
+
+
+def option_lines() -> list[str]:
+    """``option | key value | code fell_back alias`` for every canonical name, alias, case variant and an unknown value."""
+    lines = []
+    for key, spec in u.OPTIONS.items():
+        values = list(spec["names"]) + list(spec["aliases"]) + [spec["names"][0].capitalize(), spec["names"][-1].upper(),
+                                                                 "noSuchValue", '""']
+        for value in values:
+            name, fell_back, alias = u.parse_option(key, "" if value == '""' else value)
+            lines.append(f"option | {key} {value} | {u.option_code(key, name)} {int(fell_back)} {int(alias)}")
+    lines.append("option | noSuchKey prata | -1 1 0")
+    return lines
+
+
 def main() -> int:
-    problems = check_constants()
+    problems = check_constants() + check_option_codes() + check_sky_normalization()
     for p in problems:
         print("CONSTANT MISMATCH:", p)
     if problems:
@@ -240,8 +326,12 @@ def main() -> int:
             values = [f(v) for v in func(*[float(a) for a in args])]
             lines.append(f"{name} | {' '.join(fmt(a) for a in args)} | {' '.join(fmt(v) for v in values)}")
             count += 1
+    # 2026-12-09 方法选项：取值解析（字符串输入；C++ 用 parseOptionByKey 比对编码与两个标志）。
+    options = option_lines()
+    lines.append("# option | key value | code fellBack alias  (value \"\" = empty string)")
+    lines.extend(options)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"wrote {count} vectors ({len(CASES)} functions) to {out}")
+    print(f"wrote {count} vectors ({len(CASES)} functions) and {len(options)} option lines to {out}")
     return 0
 
 

@@ -2,7 +2,7 @@
 
 2026-12-08 公式统一（规范 §1.14）：三个引擎缺省都用 Sellers (1992) rss = exp(8.206 − 4.255·θ/θs)
 （``ue.sellers_soil_resistance``，θs 为地类/材料饱和含水量）；常数 rss 仍是可选方法 ``"constant"``
-（``method.soil_resistance``，现为 common 键）。删除 fe 的常数材料 rss、ve 的 rss·θref/θ 缩放与 fe/ve 的干土截断
+（``method.soilResistanceMethod``，common 键；2026-12-09 方法选项（决定 #8）由 ``method.soil_resistance`` 改名，未知取值回退 sellers 并警告）。删除 fe 的常数材料 rss、ve 的 rss·θref/θ 缩放与 fe/ve 的干土截断
 （θ < 0.03 时 LE = 0）；``HiStreamSoilSurface.dry`` 只为兼容保留，恒为 False。
 """
 from __future__ import annotations
@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 import jax.numpy as jnp
 
+from streamjax.core.method_options import method as _method
 from streamjax.core.settings import default_settings, resolve
 from streamjax.physics import unified_exchange as ue
 
@@ -21,7 +22,8 @@ def soil_resistance(moisture, saturated_moisture=None, *, method=None, fixed_res
     if settings is None and variant == "hs":
         settings = default_settings("fe")
     s = resolve(variant, settings, ("hs", "fe", "ve", "st"), "soil_resistance")
-    method = s["method.soil_resistance"] if method is None else method
+    # 2026-12-09 方法选项（决定 #8）：键 soilResistanceMethod；未知取值回退推荐 sellers 并警告（原抛异常）
+    method = _method("soilResistanceMethod", method, default=s["method.soilResistanceMethod"])
     if variant != "st":
         return histream_soil_surface(moisture, moisture if reference_moisture is None else reference_moisture,
                                      fixed_resistance, saturated_moisture=saturated_moisture, method=method,
@@ -49,7 +51,7 @@ def histream_soil_surface(moisture, reference_moisture, fixed_resistance=None, *
     ``scale`` is accepted for the old call signature and ignored (the ve θref/θ scaling was removed).
     """
     s = default_settings("fe") if settings is None else settings
-    method = s["method.soil_resistance"] if method is None else method
+    method = _method("soilResistanceMethod", method, default=s["method.soilResistanceMethod"])
     reference = _fraction(reference_moisture)
     local = jnp.asarray(moisture)
     effective = jnp.where(local >= 0.0, _fraction(local), reference)

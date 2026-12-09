@@ -344,9 +344,11 @@ void main()
             // 方法 2：共用土柱（§1.17）的 dG/dTs。
             float cs, rhos, lamb, referenceMoisture;
             localSoilThermal(bufferId, bioId, typeId, cs, rhos, lamb, referenceMoisture);
+            // 2026-12-09 方法选项（决定 #7）：固定底温时斜率含底边界导度。
             storageDerivative = soilHeatFluxSurfaceDerivative(
                 localSoilMoisture(bufferId, bioId), ubom.meteo.dtime, cs, rhos, lamb,
-                soilSets[bioId].SatWater, referenceMoisture);
+                soilSets[bioId].SatWater, referenceMoisture,
+                int(fluidParameters.methodOptions.z + 0.5) == UE_SOIL_BOTTOM_FIXED_TEMPERATURE);
         }
     }
     // if(setting.theIteration>5) wc = 0.3;

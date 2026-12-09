@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from streamjax.core.method_options import method as _method
 from streamjax.core.settings import default_settings
 from streamjax.geometry.camera import direction_from_angles, orthographic_rays, perspective_rays
 from streamjax.geometry.triangle_rays import build_triangle_bvh
@@ -559,6 +560,10 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
         options.setdefault("collision_orders", int(np.clip(_value(control, "voxelCollisionOrders", 2), 2, 5)))
         options.setdefault("max_steps", 128 * int(np.clip(_value(control, "depth", 4), 1, 16)))
         options.setdefault("include_sky", bool(control.get("skyboxEnabled")))
+        # 2026-12-09 方法选项（决定 #5）：control.skyAngularModel（isotropic 推荐 | angular：天空像元按方向分配，
+        # RT 无气温 → 参考半球发射率；同 voxelrt voxelrad_image.comp）
+        options.setdefault("sky_angular_model", _method("skyAngularModel", control.get("skyAngularModel"),
+                                                        default=s["method.skyAngularModel"], where="VoxelRT control."))
         options.setdefault("coverage_normalized", not options["include_sky"] and options.get("background_radiance") is None)
         options.setdefault("periodic_axes", geometry.periodic_axes)
         _voxel_surface_input(options, np.shape(geometry.scene.material_id), project_path.parent, assets_root, cache)
@@ -573,6 +578,9 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
         image = voxel_rt(geometry.scene, voxel_optics, illumination, wavelengths, rays,
                          sensor_atmosphere=sensor_atmosphere, settings=settings, **options)
     else:
+        # 2026-12-09 方法选项（决定 #5）：面元图像的天空项不按方向分配（引擎 FacetRT 同样警告无效果）：angular → 警告
+        _method("skyAngularModel", control.get("skyAngularModel"), default=s["method.skyAngularModel"],
+                where="FacetRT control.", implemented=("isotropic",))
         if len(geometry.spectrum_names) != len(geometry.vertices):
             raise ValueError("one stream-engine spectrum name is required per triangle")
         mesh_fields = None if cache is None else cache.get("mesh_fields")

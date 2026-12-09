@@ -23,6 +23,8 @@ def mixed_path(tmp_path):
     settings = config["modes"]["voxeleb"]["configuration"]
     settings["objects"] = {"names": ["canopy"], "count": 1, "items": [records["object"]]}
     settings["control"]["shortwaveScatteringOrders"] = 2
+    # 2026-12-09 方法选项（决定 #12）：缺字段的缺省改为 erbs；原生参考按固定比例（light.direct）生成，显式写 fixed
+    settings["light"]["diffuseSplit"] = "fixed"
     for section, record in (("canopies", "canopy"), ("spectra", "spectrum"),
                             ("materials", "material"), ("thermals", "thermal")):
         settings[section].append(records[record])

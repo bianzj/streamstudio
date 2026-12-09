@@ -100,6 +100,12 @@ float canopyProfile(float n, float hc, float y)
     return log((exp(n * y / hc) - 1.0) / (exp(n * y / hc) + 1.0));
 }
 
+// 2026-12-09 方法选项（决定 #6）：canopyResistanceNetwork 编码（UE_CANOPY_GROUND / UE_CANOPY_SCOPE，主机 command.cpp 写入）。
+int canopyNetwork()
+{
+    return int(fluidParameters.methodOptions.y + 0.5);
+}
+
 // 2026-12-08 公式统一（规范 §1.7、§1.8）：固体（TYPE_BUILDING）体元的交换量。
 //   枝干/树干（thermalClass 1）：Churchill–Bernstein 圆柱 h = Nu·k_air/D（D 缺省 0.1 m，无半径数据），
 //     乘材质 convectiveScale，返回正的 raa = ρcp/h；
@@ -294,8 +300,12 @@ void main()
     if(aerotype == AEROTYPE_URBAN){
         float hb = max(aeroConds[aeroId].hc_build, 0.0);
         z = max(ubom.meteo.z, hb + max(2.0, 0.5 * hb));
-        float d = ue_macdonaldDisplacement(hb, fluidParameters.unifiedExchange.z);
-        float z0m = ue_macdonaldRoughness(hb, fluidParameters.unifiedExchange.z, fluidParameters.unifiedExchange.w);
+        // 2026-12-09 方法选项（决定 #3）：urbanRoughnessMethod（fluidParameters.methodOptions.x）：macdonald（原式）|
+        //   ruleOfThumb（Grimmond & Oke 1999 d = 0.7h、z0 = 0.1h），共用库 ue_urbanDisplacementRoughness。
+        vec2 urbanRough = ue_urbanDisplacementRoughness(int(fluidParameters.methodOptions.x + 0.5), hb,
+            fluidParameters.unifiedExchange.z, fluidParameters.unifiedExchange.w);
+        float d = urbanRough.x;
+        float z0m = urbanRough.y;
         ustar = ue_frictionVelocity(u, z - d, z0m, invL);
         aeroConds[aeroId].ustar = ustar;
         if(typeId == TYPE_BUILDING) {
@@ -380,7 +390,9 @@ void main()
     {
         // 冠下土壤：above + rws + rbs（地面面积制，§1.10），稀疏冠层 smoothstep(LAI/0.5) 过渡到裸地（§1.4）。
         float rws = scale * (canopyProfile(n, hcmax, y1) - canopyProfile(n, hcmax, 0.01));
-        float raaCanopy = ue_soilPathResistance(above, rws, rbs);
+        // 2026-12-09 方法选项（决定 #6）：canopyResistanceNetwork（fluidParameters.methodOptions.y）：ground = above + rws + rbs，
+        //   scope = (LAI + 1)(above + rws + rbs)（共用库 ue_canopySoilResistance）。
+        float raaCanopy = ue_canopySoilResistance(canopyNetwork(), above, laimax, rws, rbs);
         float x = clamp(laimax / 0.5, 0.0, 1.0), weight = x * x * (3.0 - 2.0 * x);
         raa = weight * raaCanopy + (1.0 - weight) * raaBare;
         reportGroundColumn(bufferId0, weight * ustar + (1.0 - weight) * ustarBare,
@@ -393,9 +405,10 @@ void main()
         voxelRaas[bufferId0].raa = solidExchangeRaa(bufferId0, bioId, v, viscosity);
     } else if (typeId == TYPE_VEGETATION) {
         // 叶片（按单片叶面积，§1.10）：LAI·above + 70√(w/u_z0)，每面 ×2（H、LE 按叶面计）。
+        // 2026-12-09 方法选项（决定 #6）：scope 网络时公共路径系数 LAI → LAI + 1（ue_canopyLeafResistancePerLeaf）。
         float hctemp = canopy.height;
         if(hctemp >= hcmax){
-            raa = 2.0 * ue_leafPathResistancePerLeaf(above, laimax, leafwidth, uz0);
+            raa = 2.0 * ue_canopyLeafResistancePerLeaf(canopyNetwork(), above, laimax, leafwidth, uz0);
         } else {
             // 林下植被：共同路径再加冠内 y1 → 林下植被顶 y2 的一段。
             float laitemp = canopy.lai;
@@ -405,7 +418,7 @@ void main()
             float z0mtemp = max((hctemp - dtemp)*exp(-kappa*g1temp + PSICOR), 0.01);
             float y2 = dtemp + z0mtemp;
             float rwcs = scale * (canopyProfile(n, hcmax, y1) - canopyProfile(n, hcmax, y2));
-            raa = 2.0 * ue_leafPathResistancePerLeaf(above + rwcs, laimax, canopy.leafwidth, uz0);
+            raa = 2.0 * ue_canopyLeafResistancePerLeaf(canopyNetwork(), above + rwcs, laimax, canopy.leafwidth, uz0);
         }
         if(isnan(raa) || isinf(raa) || raa < 1.0) raa = 50.0;
         voxelRaas[bufferId0].raa = raa;

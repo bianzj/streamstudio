@@ -102,11 +102,23 @@ function buildRunConfig(projectFile, { outputDir, dataDir, componentsFile }) {
   const input = scene.temperature
   const emission = (energy = {}) => ({
     soilEmissivityModel: energy.soilEmissivityModel === 'constant' ? 'constant' : 'hapke',
-    surfaceTemperatureNormalisation: energy.surfaceTemperatureNormalisation === 'directional' ? 'directional' : 'retrieval'
+    surfaceTemperatureNormalisation: energy.surfaceTemperatureNormalisation === 'directional' ? 'directional' : 'retrieval',
+    // 2026-12-09 方法选项（决定 #5）：天空亮温角度分布（方向成像反射天空项），EB 与 RT 都转发，工程写了才转。
+    ...(['isotropic', 'angular'].includes(energy.skyAngularModel) ? { skyAngularModel: energy.skyAngularModel } : {})
   })
   let temperature
   if (input.mode === 'eb') {
     const energy = input.energy || {}
+    // 2026-12-09 方法选项（决定 #8、#9、#12）：写统一新键 diffuseSplit（+ diffuseFraction）、soilThermalMethod、
+    // soilResistanceMethod（+ soilResistance.value）；工程里的旧键（diffuseFraction = −1、soilThermal、soilResistance.method）
+    // 只作别名读取。取值与改名前逐项相同（本脚本缺省仍是 fixed 0.2、constant 热物性、constant 200 s/m），reference/ 不变。
+    const diffuseSplit = ['erbs', 'fixed'].includes(energy.diffuseSplit) ? energy.diffuseSplit
+      : (Number(energy.diffuseFraction) < 0 ? 'erbs' : 'fixed')
+    const legacyThermal = energy.soilThermal === 'moisture' ? 'johansen' : 'constant'
+    const legacyResistance = energy.soilResistance?.method === 'sellers' ? 'sellers' : 'constant'
+    // 其余方法键（决定 #1–#7、#11）工程写了才原样转给引擎，未写的由引擎缺省（推荐值）决定。
+    const methodKeys = ['stabilityCorrection', 'heatRoughnessMethod', 'heatRoughnessKb', 'urbanRoughnessMethod', 'longwaveFallback',
+      'canopyResistanceNetwork', 'soilBottomBoundary', 'deepSoilTemperature', 'photosynthesisModel']
     temperature = {
       mode: 'eb',
       era5: { pack: abs(base, input.era5.pack) },
@@ -114,10 +126,14 @@ function buildRunConfig(projectFile, { outputDir, dataDir, componentsFile }) {
       elevationCorrection: input.elevationCorrection !== false,
       energy: {
         scheme: 'tirt', soilHeatMethod: energy.soilHeatMethod || 'surface', temperatureMethod: energy.temperatureMethod || 'robust',
-        diffuseFraction: energy.diffuseFraction ?? 0.2, enforceSolarLimit: energy.enforceSolarLimit !== false,
-        spectralBinNm: energy.spectralBinNm ?? 50, soilThermal: energy.soilThermal === 'moisture' ? 'moisture' : 'constant',
+        diffuseSplit, ...(diffuseSplit === 'fixed' ? { diffuseFraction: Number(energy.diffuseFraction) >= 0 ? Number(energy.diffuseFraction) : 0.2 } : {}),
+        enforceSolarLimit: energy.enforceSolarLimit !== false,
+        spectralBinNm: energy.spectralBinNm ?? 50,
+        soilThermalMethod: ['johansen', 'constant'].includes(energy.soilThermalMethod) ? energy.soilThermalMethod : legacyThermal,
         ...emission(energy),
-        soilResistance: { method: energy.soilResistance?.method === 'sellers' ? 'sellers' : 'constant', value: energy.soilResistance?.value ?? 200 }
+        soilResistanceMethod: ['sellers', 'constant'].includes(energy.soilResistanceMethod) ? energy.soilResistanceMethod : legacyResistance,
+        soilResistance: { value: energy.soilResistance?.value ?? 200 },
+        ...Object.fromEntries(methodKeys.filter((key) => energy[key] !== undefined && energy[key] !== null && energy[key] !== '').map((key) => [key, energy[key]]))
       }
     }
   } else {

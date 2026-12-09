@@ -34,7 +34,9 @@ import { appStorage } from '../storage.js'
 import { createForcingPanel } from './forcing-panel.js'
 import { rasterGridOffset } from './raster-grid.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from '../energy-convergence.js'
-import { DEFAULT_HOTSPOT, LSCT_DEFAULTS } from '../param-defaults.js'
+import { DEFAULT_HOTSPOT, FORMULA_DEFAULTS, LSCT_DEFAULTS, SCENE_FALLBACKS, methodDefault } from '../param-defaults.js'
+// 2026-12-09 方法选项（决定 #1–#14）：能量平衡方法下拉与 temperature.energy 旧键别名转换（与服务端 config.mjs 同源）。
+import { isHiddenMethod, methodFromOption, methodOptionsHtml, streamEnergyMethods, streamUrbanMethods } from '../method-options.js'
 import { applyStreamShared, readStreamShared } from '../shared-sync.js'
 
 const STORAGE_KEY = 'streamStudioImage'
@@ -300,6 +302,10 @@ function normalizeScene(saved) {
       era5: { ...base.temperature.era5, ...temperature.era5 }, soilMoisture: { ...base.temperature.soilMoisture, ...temperature.soilMoisture } } }
   if (!form.temperature.componentsPackage?.file && temperature.components?.file) form.temperature.componentsPackage = { file: temperature.components.file }
   delete form.temperature.components.file
+  // 2026-12-09 方法选项：旧键 / 旧取值（soilThermal、soilResistance.method、diffuseFraction = −1、indoorConvection 等）转为统一新键。
+  if (form.temperature.energy && typeof form.temperature.energy === 'object') form.temperature.energy = streamEnergyMethods(form.temperature.energy)
+  if (form.surface.urban && typeof form.surface.urban === 'object')
+    form.surface.urban = Array.isArray(form.surface.urban) ? form.surface.urban.map(streamUrbanMethods) : streamUrbanMethods(form.surface.urban)
   delete form.inputs; delete form.time
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?Z$/.test(String(form.overpass || ''))) form.overpass = base.overpass
   else if (/T\d{2}:\d{2}Z$/.test(form.overpass)) form.overpass = form.overpass.replace(/Z$/, ':00Z')
@@ -1005,6 +1011,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
 
   // 作用：生成“温度来源”分组：RT 模式（四组分分别输入，或 4 波段组分温度文件）与
   // EB 模式（气象强迫元数据、数据包、土壤水分来源、DEM 订正、起转节点数）。
+  // 2026-12-09 方法选项：“能量平衡方法”折叠区是否展开（默认收起）。
+  let energyMethodsOpen = false
   function temperatureGroup() {
     const t = form.temperature
     const segment = (attribute, value, label, current) => `<button type="button" data-${attribute}="${value}"${current === value ? ' class="active"' : ''}>${label}</button>`
@@ -1035,7 +1043,41 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         <p class="sw-field-info" id="swEbWarn"></p>
         <label class="sw-row"><span>未收敛可疑阈值（%）</span><input class="input" data-path="temperature.energy.maxUnconvergedFraction" data-number data-percent type="number" min="1" max="100" step="any" value="${escapeHtml((t.energy?.maxUnconvergedFraction ?? DEFAULT_MAX_UNCONVERGED_FRACTION) * 100)}"></label>
         <p class="sw-hint">每个时次按有效像元统计。低于 1% 按通过记录；超过该阈值的时次标注为结果可疑，仍然保留结果并继续运行。</p>
-      </div>`)
+        ${energyMethodRows(t)}
+      </div>
+      ${emissionMethodRows(t)}`)
+  }
+
+  // 2026-12-09 方法选项（决定 #1–#13，C:\work\streamsim\scratch\param-audit\method-options-decisions.md）：
+  //   能量平衡方法下拉写 temperature.energy 的统一新键；推荐项排第一并标“（推荐）”，未改动时不写键（由引擎缺省 = 推荐值决定）。
+  //   隐藏项（中性大气、SCOPE 阻抗网络、固定深层温度下边界、瞬时 G、Swinbank / 不估算长波）只在工程里已有时出现，避免丢值。
+  //   光合模型 MD12 STREAM 没有实现（引擎回退 Collatz 并警告），这里不提供。
+  const methodSelect = (key, energy, label, labels) => `<label class="sw-row"><span>${label}</span><select class="select" data-path="temperature.energy.${key}">${methodOptionsHtml(key, energy?.[key] === undefined || energy?.[key] === '' ? methodDefault(key) : energy[key], labels)}</select></label>`
+  function energyMethodRows(t) {
+    const energy = t.energy || {}
+    const hidden = [['stabilityCorrection', '大气稳定度'], ['canopyResistanceNetwork', '冠层阻抗网络'], ['soilBottomBoundary', '土柱下边界']]
+      .filter(([key]) => energy[key] !== undefined && energy[key] !== '' && isHiddenMethod(key, key === 'stabilityCorrection' ? methodFromOption(key, String(energy[key])) : energy[key]))
+      .map(([key, label]) => `<label class="sw-row"><span>${label}</span><select class="select" data-path="temperature.energy.${key}">${methodOptionsHtml(key, key === 'stabilityCorrection' ? methodFromOption(key, String(energy[key])) : energy[key])}</select></label>`).join('')
+    return `<details class="sw-fm-details" data-energy-methods${energyMethodsOpen ? ' open' : ''}><summary>能量平衡方法</summary>
+        ${methodSelect('soilHeatMethod', energy, '土壤热通量')}
+        ${methodSelect('diffuseSplit', energy, '短波直散拆分')}
+        <label class="sw-row"><span>固定散射比例</span><input class="input" data-path="temperature.energy.diffuseFraction" data-number type="number" min="0" max="1" step="any" value="${escapeHtml(Number(energy.diffuseFraction) >= 0 ? energy.diffuseFraction : '')}" placeholder="缺省 ${SCENE_FALLBACKS.diffuseFraction}，仅固定比例时使用"></label>
+        ${methodSelect('longwaveFallback', energy, '晴空长波回退')}
+        ${methodSelect('soilResistanceMethod', energy, '土壤表面阻抗', { constant: '常数' })}
+        <label class="sw-row"><span>常数阻抗 rss（s/m）</span><input class="input" data-path="temperature.energy.soilResistance.value" data-number type="number" min="0" step="any" value="${escapeHtml(energy.soilResistance?.value ?? '')}" placeholder="留空按地类表，仅常数时使用"></label>
+        ${methodSelect('soilThermalMethod', energy, '土壤热物性', { constant: '常数' })}
+        ${methodSelect('heatRoughnessMethod', energy, '热粗糙度 kB⁻¹')}
+        <label class="sw-row"><span>kB⁻¹ 常数</span><input class="input" data-path="temperature.energy.heatRoughnessKb" data-number type="number" min="0.01" max="${FORMULA_DEFAULTS.heatRoughnessKbMax}" step="any" value="${escapeHtml(energy.heatRoughnessKb ?? '')}" placeholder="留空按地类常数表，仅常数时使用"></label>
+        ${methodSelect('urbanRoughnessMethod', energy, '城市 d、z0')}
+        ${hidden}
+        <p class="sw-hint">推荐项为缺省。晴空长波回退：气象缺向下长波时由气温、湿度估算（Prata 1996 或 Brutsaert 1975，不含云，阴天偏低，会给出警告）。kB⁻¹ 常数上限 ${FORMULA_DEFAULTS.heatRoughnessKbMax}。城市经验比例：d = 0.7h、z0 = 0.1h。</p>
+      </details>`
+  }
+  // 热红外发射与天空（EB、RT 都用）：土壤发射率模型、天空亮温角度分布。
+  function emissionMethodRows(t) {
+    const energy = t.energy || {}
+    return `${methodSelect('soilEmissivityModel', energy, '土壤发射率模型')}
+      ${methodSelect('skyAngularModel', energy, '天空亮温角度分布')}`
   }
 
   // 作用：重绘左侧参数栏，各分组顺序：模拟模式 → 运行方式 → 位置与过境时刻 → 观测几何 → 地表输入
@@ -1344,6 +1386,11 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       const value = target.type === 'checkbox' ? target.checked : target.dataset.number !== undefined
         ? (target.value === '' ? '' : Number(target.value) / (target.dataset.percent === undefined ? 1 : 100)) : target.value
       setPath(form, target.dataset.path, value)
+      // 2026-12-09 方法选项：常数值框只在对应方法为“常数 / 固定”时使用。方法键还没写时，先把界面上显示的推荐值写进去，
+      //   免得旧工程别名规则（只写数值 = 常数方法）让运行结果与下拉显示不一致。
+      const governing = { 'temperature.energy.diffuseFraction': 'diffuseSplit', 'temperature.energy.heatRoughnessKb': 'heatRoughnessMethod',
+        'temperature.energy.soilResistance.value': 'soilResistanceMethod' }[target.dataset.path]
+      if (governing && (form.temperature.energy?.[governing] === undefined || form.temperature.energy[governing] === '')) form.temperature.energy[governing] = methodDefault(governing)
       if (target.dataset.path === 'region.enabled') $('#swRegion').hidden = !value
       if (target.dataset.path === 'thermal.enabled') scheduleInspect()
       markDirty()
@@ -2706,7 +2753,11 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     params.addEventListener('input', onParamInput)
     params.addEventListener('change', onParamChange)
     params.addEventListener('click', onParamClick)
-    params.addEventListener('toggle', (event) => { void forcing.onToggle(event) }, true)
+    params.addEventListener('toggle', (event) => {
+      // 2026-12-09：记住“能量平衡方法”折叠区的展开状态（重绘参数栏后保持）。
+      if (event.target?.hasAttribute?.('data-energy-methods')) { energyMethodsOpen = event.target.open; return }
+      void forcing.onToggle(event)
+    }, true)
     $('#swProduct').addEventListener('change', (event) => selectProduct(event.target.value))
     $('#swDisplay').addEventListener('change', (event) => { view.display = event.target.value; view.manual = null; void showView() })
     $('#swColormap').addEventListener('change', (event) => { view.colormap = event.target.value; buildImage(); draw(); renderLegend() })

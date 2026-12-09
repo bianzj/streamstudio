@@ -285,7 +285,10 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
             ThermalScene scene;
             const bool sceneOk = thermalSceneAt(in.terrain, pixel, sun.zenith, sun.azimuth, vz, va, scene);
             setThermalMaterial(scene, config, *entry, in.soilEmissivity, code);
-            const double skyTemperature = in.skyLongwave ? skyTemperatureFromLongwave((*in.skyLongwave)[pixel]) : NAN;
+            // 2026-12-09 方法选项（决定 #5）：反射天空的等效温度随观测天顶角（skyAngularModel = angular；isotropic 时与原来逐位相同）。
+            const double skyAir = in.skyAirTemperature ? static_cast<double>((*in.skyAirTemperature)[pixel]) : -1.0;
+            const double skyLw = in.skyLongwave ? static_cast<double>((*in.skyLongwave)[pixel]) : NAN;
+            const double skyTemperature = in.skyLongwave ? skyTemperatureForView(skyLw, vz, config.skyAngularModel, skyAir) : NAN;
             scene.skyTemperature = skyTemperature;
             std::vector<ThermalScene> viewScenes(as.views.size());
             std::vector<char> viewOk(as.views.size(), 0);
@@ -294,7 +297,7 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                 if (!(z >= 0 && z < 90) || !(a >= -360 && a <= 360)) continue;
                 viewOk[v] = thermalSceneAt(in.terrain, pixel, sun.zenith, sun.azimuth, z, a, viewScenes[v]) ? 1 : 0;
                 setThermalMaterial(viewScenes[v], config, *entry, in.soilEmissivity, code);
-                viewScenes[v].skyTemperature = skyTemperature;
+                viewScenes[v].skyTemperature = in.skyLongwave ? skyTemperatureForView(skyLw, z, config.skyAngularModel, skyAir) : NAN;
             }
             std::vector<Observation> obs;
             const auto temperatureValid = [](float y) { return std::isfinite(y) && y >= kTemperatureLow && y <= kTemperatureHigh; };

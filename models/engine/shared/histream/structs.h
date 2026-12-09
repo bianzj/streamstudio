@@ -397,6 +397,16 @@ struct SettingXml
     bool stabilityCorrection{true};  // 2026-12-08 公式统一（规范 §1.23）：缺省开 MOST（原 false）
     // 2026-12-08 公式统一（规范 §1.4）：control.heatRoughnessKb > 0 时全局覆盖裸土 kB⁻¹（缺省 0 = 按公式）。
     float heatRoughnessKb{0.0f};
+    // 2026-12-09 方法选项（决定 #1–#7，scratch/param-audit/method-options-decisions.md）：整数 = 共用库编码
+    // （stream::unified 的 enum class = GLSL UE_*）。stabilityPrescribedL：control.stabilityCorrection = "prescribedL"
+    // （stabilityCorrection 此时为 false；VoxelEB 只在这时取 XML 的 L，false 一律纯中性）。
+    bool stabilityPrescribedL{false};
+    int heatRoughnessMethod{0};      // 0 formula | 1 constant（值即 heatRoughnessKb）
+    int urbanRoughnessMethod{0};     // 0 macdonald | 1 ruleOfThumb
+    int longwaveFallback{0};         // 0 prata | 1 brutsaert | 2 swinbank（none 已在读取时换成 prata）
+    int skyAngularModel{0};          // 0 isotropic | 1 angular（只影响方向成像的天空项）
+    int canopyResistanceNetwork{0};  // 0 ground | 1 scope
+    int soilBottomBoundary{0};       // 0 zeroFlux | 1 fixedTemperature（土壤方法 2；固定温度取材质 Tsoil）
     double maxUnconvergedFraction{stream_engine::kDefaultMaxUnconvergedFraction};
     urban::Canyon urbanCanyon{};
     // RayTracing sampling (control.seed / control.sampler): seed feeds the

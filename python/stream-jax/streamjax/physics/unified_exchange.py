@@ -54,6 +54,12 @@ __all__ = [
     "molar_to_velocity", "velocity_to_molar", "vapour_resistance",
     "sellers_soil_resistance", "johansen_soil_thermal", "soil_column_layers", "indoor_surface_flux",
     "charnock_roughness", "charnock_solve",
+    # 2026-12-09 方法选项
+    "OPTIONS", "option_recommended", "parse_option", "option_code", "option_from_code",
+    "constant_heat_roughness_kb", "urban_roughness_rule_of_thumb", "urban_displacement_roughness",
+    "scope_soil_resistance", "scope_leaf_resistance", "scope_leaf_resistance_ground",
+    "canopy_soil_resistance", "canopy_leaf_resistance_per_leaf", "canopy_leaf_resistance_ground",
+    "sky_emissivity_brutsaert1975", "brutsaert_longwave", "clear_sky_longwave_method", "sky_angular_radiance",
 ]
 
 KB_YANG2008 = 0          # 自然土壤/裸地/冰雪
@@ -62,6 +68,133 @@ KB_BRUTSAERT_SMOOTH = 2  # 水面
 EXPOSURE_WINDWARD = 0
 EXPOSURE_LEEWARD = 1
 EXPOSURE_AVERAGE = 2
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 2026-12-09 方法选项（决定 #1–#13；scratch/param-audit/method-options-decisions.md）：取值名（canonical，写工程/元数据用）、
+# 整数编码（= C++ unified_exchange.h 第 0b 节 enum class = GLSL #define UE_*）与旧值别名。names 按“推荐、备选、隐藏”排列，
+# names[0] 为推荐（默认）。已有 GPU 字段整数的键沿用原整数，其余推荐值 = 0。未知取值 → 推荐值 + fell_back（警告，不报错）。
+# indoorHeatTransferCoefficient（#14）只有数值（C.indoor_convection），没有取值表。
+# ---------------------------------------------------------------------------------------------------------------------
+STABILITY_ON = "true"
+STABILITY_OFF = "false"
+STABILITY_PRESCRIBED_L = "prescribedL"
+HEAT_ROUGHNESS_FORMULA = "formula"
+HEAT_ROUGHNESS_CONSTANT = "constant"
+URBAN_MACDONALD = "macdonald"
+URBAN_RULE_OF_THUMB = "ruleOfThumb"
+LONGWAVE_PRATA = "prata"
+LONGWAVE_BRUTSAERT = "brutsaert"
+LONGWAVE_SWINBANK = "swinbank"
+LONGWAVE_NONE = "none"
+SKY_ISOTROPIC = "isotropic"
+SKY_ANGULAR = "angular"
+CANOPY_GROUND = "ground"
+CANOPY_SCOPE = "scope"
+SOIL_BOTTOM_ZERO_FLUX = "zeroFlux"
+SOIL_BOTTOM_FIXED_TEMPERATURE = "fixedTemperature"
+SOIL_RESISTANCE_SELLERS = "sellers"
+SOIL_RESISTANCE_CONSTANT = "constant"
+SOIL_THERMAL_JOHANSEN = "johansen"
+SOIL_THERMAL_CONSTANT = "constant"
+SOIL_HEAT_SURFACE = "surface"
+SOIL_HEAT_DEPTH = "depth"
+SOIL_HEAT_DIRECT = "direct"
+PHOTOSYNTHESIS_COLLATZ = "collatz"
+PHOTOSYNTHESIS_MD12 = "md12"
+DIFFUSE_ERBS = "erbs"
+DIFFUSE_FIXED = "fixed"
+SOIL_EMISSIVITY_HAPKE = "hapke"
+SOIL_EMISSIVITY_CONSTANT = "constant"
+
+
+def _option(*entries, aliases=None):
+    """entries: (canonical name, code, GLSL macro); aliases: {old value: canonical name}."""
+    return {"names": tuple(e[0] for e in entries), "codes": {e[0]: e[1] for e in entries},
+            "glsl": {e[0]: e[2] for e in entries}, "aliases": dict(aliases or {})}
+
+
+OPTIONS: dict[str, dict] = {
+    "stabilityCorrection": _option(("true", 1, "UE_STABILITY_ON"), ("false", 0, "UE_STABILITY_OFF"),
+                                   ("prescribedL", 2, "UE_STABILITY_PRESCRIBED_L"), aliases={"1": "true", "0": "false"}),
+    "heatRoughnessMethod": _option(("formula", 0, "UE_HEAT_ROUGHNESS_FORMULA"), ("constant", 1, "UE_HEAT_ROUGHNESS_CONSTANT")),
+    "urbanRoughnessMethod": _option(("macdonald", 0, "UE_URBAN_MACDONALD"), ("ruleOfThumb", 1, "UE_URBAN_RULE_OF_THUMB")),
+    "longwaveFallback": _option(("prata", 0, "UE_LONGWAVE_PRATA"), ("brutsaert", 1, "UE_LONGWAVE_BRUTSAERT"),
+                                ("swinbank", 2, "UE_LONGWAVE_SWINBANK"), ("none", 3, "UE_LONGWAVE_NONE")),
+    "skyAngularModel": _option(("isotropic", 0, "UE_SKY_ISOTROPIC"), ("angular", 1, "UE_SKY_ANGULAR")),
+    "canopyResistanceNetwork": _option(("ground", 0, "UE_CANOPY_GROUND"), ("scope", 1, "UE_CANOPY_SCOPE")),
+    "soilBottomBoundary": _option(("zeroFlux", 0, "UE_SOIL_BOTTOM_ZERO_FLUX"),
+                                  ("fixedTemperature", 1, "UE_SOIL_BOTTOM_FIXED_TEMPERATURE")),
+    "soilResistanceMethod": _option(("sellers", 1, "UE_SOIL_RESISTANCE_SELLERS"), ("constant", 0, "UE_SOIL_RESISTANCE_CONSTANT")),
+    "soilThermalMethod": _option(("johansen", 1, "UE_SOIL_THERMAL_JOHANSEN"), ("constant", 0, "UE_SOIL_THERMAL_CONSTANT"),
+                                 aliases={"moisture": "johansen"}),
+    "soilHeatMethod": _option(("surface", 1, "UE_SOIL_HEAT_SURFACE"), ("depth", 2, "UE_SOIL_HEAT_DEPTH"),
+                              ("direct", 0, "UE_SOIL_HEAT_DIRECT"), aliases={"1": "surface", "2": "depth", "0": "direct"}),
+    "photosynthesisModel": _option(("collatz", 0, "UE_PHOTOSYNTHESIS_COLLATZ"), ("md12", 1, "UE_PHOTOSYNTHESIS_MD12"),
+                                   aliases={"0": "collatz", "1": "md12"}),
+    "diffuseSplit": _option(("erbs", 1, "UE_DIFFUSE_ERBS"), ("fixed", 0, "UE_DIFFUSE_FIXED")),
+    "soilEmissivityModel": _option(("hapke", 0, "UE_SOIL_EMISSIVITY_HAPKE"), ("constant", 1, "UE_SOIL_EMISSIVITY_CONSTANT"),
+                                   aliases={"None": "constant", "Lambert": "constant"}),
+}
+
+
+def option_recommended(key: str) -> str:
+    """Recommended (default) value name of a method key."""
+    return OPTIONS[key]["names"][0]
+
+
+def parse_option(key: str, value: Any) -> tuple:
+    """Parse a method value (C++ ``parseOption``): returns ``(name, fell_back, alias)``.
+
+    Exact canonical name → (name, False, False); canonical name in another case or an old alias → (name, False, True);
+    ``None`` / empty → (recommended, False, False); anything else → (recommended, True, False). bool → "true"/"false",
+    integral numbers → their decimal text (old integer codes are aliases where listed). Unknown key → (None, True, False).
+    """
+    spec = OPTIONS.get(key)
+    if spec is None:
+        return None, True, False
+    if value is None:
+        return spec["names"][0], False, False
+    if isinstance(value, (bool, np.bool_)):
+        text = "true" if value else "false"
+    elif isinstance(value, (float, np.floating)) and math.isfinite(float(value)) and float(value).is_integer():
+        text = str(int(value))
+    else:
+        text = str(value)
+    text = text.strip()
+    if not text:
+        return spec["names"][0], False, False
+    if text in spec["codes"]:
+        return text, False, False
+    folded = text.casefold()
+    for name in spec["names"]:
+        if name.casefold() == folded:
+            return name, False, True
+    for old, name in spec["aliases"].items():
+        if old.casefold() == folded:
+            return name, False, True
+    return spec["names"][0], True, False
+
+
+def option_code(key: str, name: str) -> int:
+    """Integer code of a canonical value name (= C++ enum = GLSL UE_*)."""
+    return OPTIONS[key]["codes"][name]
+
+
+def option_from_code(key: str, code: int) -> tuple:
+    """Integer code → ``(name, fell_back)``; unknown code → (recommended, True) (C++ ``optionFromCode``)."""
+    for name, c in OPTIONS[key]["codes"].items():
+        if c == int(code):
+            return name, False
+    return OPTIONS[key]["names"][0], True
+
+
+def _method(key: str, method: Any) -> tuple:
+    """Method argument (name, alias or integer code) → (code, fell_back)."""
+    if isinstance(method, (int, np.integer)) and not isinstance(method, (bool, np.bool_)):
+        name, fell_back = option_from_code(key, int(method))
+    else:
+        name, fell_back, _ = parse_option(key, method)
+    return OPTIONS[key]["codes"][name], fell_back
 
 
 def load_constants(settings: Any = None) -> SimpleNamespace:
@@ -317,6 +450,20 @@ def heat_roughness(z0m, kb, *, xp=None):
     return xp.maximum(_arr(xp, z0m) * xp.exp(-_arr(xp, kb)), C.z0h_min)
 
 
+@_quiet
+def constant_heat_roughness_kb(value, *, xp=None):
+    """2026-12-09 方法选项（决定 #2）：constant kB⁻¹ → ``(kb, fell_back)``.
+
+    Non-finite or ≤ 0 (not given) → kb_constant_default = 2.3026 (fell back); > kb_max = 25 → 25 (fell back).
+    """
+    xp = _pick((value,), xp)
+    v = _arr(xp, value)
+    given = xp.isfinite(v) & (v > 0.0)
+    too_big = given & (v > C.kb_max)
+    kb = xp.where(given, xp.where(too_big, C.kb_max, v), C.kb_constant_default)
+    return kb, (~given) | too_big
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # §1.5 log profile and bulk resistance
 # ---------------------------------------------------------------------------------------------------------------------
@@ -407,6 +554,25 @@ def macdonald_roughness(height, plan_area_index, frontal_area, *, xp=None):
     safe = xp.where(argument > 0.0, argument, 1.0)
     z0 = xp.clip(h * ratio * xp.exp(-1.0 / xp.sqrt(safe)), C.urban_z0_min, C.urban_z0_max)
     return xp.where(argument > 0.0, z0, C.urban_z0_min)
+
+
+@_quiet
+def urban_roughness_rule_of_thumb(height, *, xp=None):
+    """2026-12-09 方法选项（决定 #3）：Grimmond & Oke (1999) d = 0.7h, z0 = 0.1h (z0 clipped to [0.01, 5] m) → (d, z0)."""
+    xp = _pick((height,), xp)
+    h0 = _arr(xp, height)
+    h = xp.where(xp.isfinite(h0), xp.maximum(h0, C.urban_height_min), C.urban_height_min)
+    return C.rule_of_thumb_displacement * h, xp.clip(C.rule_of_thumb_roughness * h, C.urban_z0_min, C.urban_z0_max)
+
+
+def urban_displacement_roughness(method, height, plan_area_index, frontal_area, *, xp=None):
+    """(d, z0) by urbanRoughnessMethod ("macdonald" | "ruleOfThumb", alias or code); unknown → macdonald."""
+    xp = _pick((height, plan_area_index, frontal_area), xp)
+    code, _ = _method("urbanRoughnessMethod", method)
+    if code == OPTIONS["urbanRoughnessMethod"]["codes"][URBAN_RULE_OF_THUMB]:
+        return urban_roughness_rule_of_thumb(height, xp=xp)
+    return (macdonald_displacement(height, plan_area_index, xp=xp),
+            macdonald_roughness(height, plan_area_index, frontal_area, xp=xp))
 
 
 def roof_wind(reference_wind, reference_height, height, displacement, z0m, inverse_obukhov_value, *, xp=None):
@@ -551,6 +717,62 @@ def leaf_path_resistance_per_leaf(above, lai, leaf_width, leaf_wind, *, xp=None)
     return xp.maximum(area * _arr(xp, above) + leaf_boundary_resistance(leaf_width, leaf_wind, xp=xp), C.resistance_min)
 
 
+# 2026-12-09 方法选项（决定 #6）：SCOPE (LAI+1) 冠层网络（隐藏选项）；出处与原式见 C++ scopeSoilResistance 等。
+@_quiet
+def scope_soil_resistance(above, lai, soil_profile, soil_boundary, *, xp=None):
+    """SCOPE soil (ground area): (LAI + 1)·(above + rws + rbs) ≥ 1e-3; LAI invalid/< 0 → 0."""
+    xp = _pick((above, lai, soil_profile, soil_boundary), xp)
+    a0 = _arr(xp, lai)
+    area = xp.where(xp.isfinite(a0), xp.maximum(a0, 0.0), 0.0)
+    return xp.maximum((area + 1.0) * (_arr(xp, above) + _arr(xp, soil_profile) + _arr(xp, soil_boundary)), C.resistance_min)
+
+
+@_quiet
+def scope_leaf_resistance(above, lai, leaf_width, leaf_wind, *, xp=None):
+    """SCOPE leaf (per one-sided leaf area): (LAI + 1)·above + 70·√(w/u) ≥ 1e-3."""
+    xp = _pick((above, lai, leaf_width, leaf_wind), xp)
+    a0 = _arr(xp, lai)
+    area = xp.where(xp.isfinite(a0), xp.maximum(a0, 0.0), 0.0)
+    return xp.maximum((area + 1.0) * _arr(xp, above) + leaf_boundary_resistance(leaf_width, leaf_wind, xp=xp),
+                      C.resistance_min)
+
+
+@_quiet
+def scope_leaf_resistance_ground(above, lai, leaf_width, leaf_wind, *, xp=None):
+    """SCOPE leaf (ground area, st): [(LAI + 1)·above + 70·√(w/u)]/LAI, LAI ≥ 1e-6; ≥ 1e-3."""
+    xp = _pick((above, lai, leaf_width, leaf_wind), xp)
+    a0 = _arr(xp, lai)
+    area = xp.where(xp.isfinite(a0), xp.maximum(a0, C.lai_min), C.lai_min)
+    return xp.maximum(((area + 1.0) * _arr(xp, above) + leaf_boundary_resistance(leaf_width, leaf_wind, xp=xp)) / area,
+                      C.resistance_min)
+
+
+def _scope_network(network) -> bool:
+    code, _ = _method("canopyResistanceNetwork", network)
+    return code == OPTIONS["canopyResistanceNetwork"]["codes"][CANOPY_SCOPE]
+
+
+def canopy_soil_resistance(network, above, lai, soil_profile, soil_boundary, *, xp=None):
+    """Soil path by canopyResistanceNetwork ("ground" | "scope"); unknown → ground."""
+    if _scope_network(network):
+        return scope_soil_resistance(above, lai, soil_profile, soil_boundary, xp=xp)
+    return soil_path_resistance(above, soil_profile, soil_boundary, xp=xp)
+
+
+def canopy_leaf_resistance_per_leaf(network, above, lai, leaf_width, leaf_wind, *, xp=None):
+    """Leaf path per one-sided leaf area by canopyResistanceNetwork; unknown → ground."""
+    if _scope_network(network):
+        return scope_leaf_resistance(above, lai, leaf_width, leaf_wind, xp=xp)
+    return leaf_path_resistance_per_leaf(above, lai, leaf_width, leaf_wind, xp=xp)
+
+
+def canopy_leaf_resistance_ground(network, above, lai, leaf_width, leaf_wind, *, xp=None):
+    """Leaf path per ground area by canopyResistanceNetwork; unknown → ground."""
+    if _scope_network(network):
+        return scope_leaf_resistance_ground(above, lai, leaf_width, leaf_wind, xp=xp)
+    return leaf_path_resistance_ground(above, lai, leaf_width, leaf_wind, xp=xp)
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # §1.11 clear-sky longwave
 # ---------------------------------------------------------------------------------------------------------------------
@@ -592,6 +814,49 @@ def clear_sky_longwave(vapour_pressure, air_temperature, *, xp=None):
 
 
 @_quiet
+def sky_emissivity_brutsaert1975(vapour_pressure, air_temperature, *, xp=None):
+    """2026-12-09 方法选项（决定 #4）：Brutsaert (1975) ε = 1.24·(max(e, 0.01)/T)^(1/7) (e hPa); invalid → 0.7."""
+    xp = _pick((vapour_pressure, air_temperature), xp)
+    e, t = _arr(xp, vapour_pressure), _arr(xp, air_temperature)
+    valid = _fin(xp, e, t) & (t > 0.0)
+    ratio = xp.maximum(xp.where(valid, e, 1.0), C.brutsaert_vapour_min) / xp.where(valid, t, 1.0)
+    return xp.where(valid, C.brutsaert_sky_a * xp.power(ratio, 1.0 / 7.0), 0.7)
+
+
+@_quiet
+def brutsaert_longwave(vapour_pressure, air_temperature, *, xp=None):
+    """Brutsaert clear-sky L↓ = ε σ T⁴."""
+    xp = _pick((vapour_pressure, air_temperature), xp)
+    t0 = _arr(xp, air_temperature)
+    t = xp.where(xp.isfinite(t0), t0, 0.0)
+    return sky_emissivity_brutsaert1975(vapour_pressure, air_temperature, xp=xp) * C.sigma * (t * t * t * t)
+
+
+@_quiet
+def clear_sky_longwave_method(method, vapour_pressure, air_temperature, *, xp=None):
+    """Clear-sky L↓ by longwaveFallback (C++ ``clearSkyLongwave(method, e, T)``) → ``(longwave, fell_back)``.
+
+    prata / brutsaert with humidity (e finite and ≥ 0) → that formula; without → Swinbank, fell back.
+    swinbank → Swinbank. none or unknown → prata, fell back (st handles ``none`` = error before calling).
+    """
+    xp = _pick((vapour_pressure, air_temperature), xp)
+    codes = OPTIONS["longwaveFallback"]["codes"]
+    code, unknown = _method("longwaveFallback", method)
+    e = _arr(xp, vapour_pressure)
+    humid = xp.isfinite(e) & (e >= 0.0)
+    swinbank = swinbank_longwave(air_temperature, xp=xp)
+    if code == codes[LONGWAVE_SWINBANK] and not unknown:
+        return swinbank, xp.zeros_like(humid)
+    if code == codes[LONGWAVE_BRUTSAERT]:
+        humid_value = brutsaert_longwave(vapour_pressure, air_temperature, xp=xp)
+        flagged = False
+    else:
+        humid_value = prata_longwave(vapour_pressure, air_temperature, xp=xp)
+        flagged = unknown or code != codes[LONGWAVE_PRATA]
+    return xp.where(humid, humid_value, swinbank), (~humid) | flagged
+
+
+@_quiet
 def sky_temperature(longwave, *, xp=None):
     """T_sky = (L↓/σ)^¼; L ≤ 0 → 0."""
     xp = _pick((longwave,), xp)
@@ -607,6 +872,36 @@ def sky_longwave(sky_temperature_value, *, xp=None):
     t0 = _arr(xp, sky_temperature_value)
     t = xp.where(xp.isfinite(t0), xp.maximum(t0, 0.0), 0.0)
     return C.sigma * (t * t * t * t)
+
+
+@_quiet
+def sky_angular_radiance(longwave, cos_theta, model=SKY_ISOTROPIC, air_temperature=None, *, xp=None):
+    """2026-12-09 方法选项（决定 #5）：sky radiance L(θ) (W m-2 sr-1) from hemispherical L↓ (C++ ``skyAngularRadiance``).
+
+    isotropic: L↓/π. angular: Unsworth & Monteith (1975) ε(θ) = a + b·ln(u secθ), secθ capped at sky_secant_max,
+    L = (L↓/π)·[1 + (b/ε_h)·(ln min(secθ, S) − (1 − 1/S²)/2)] with ε_h = L↓/(σT_a⁴) (T_a given, > 0) or a + b/2,
+    clipped to [sky_emissivity_min, 1]; ∫ L cosθ dΩ = L↓ exactly. L↓ ≤ 0/invalid → 0; cosθ invalid → isotropic.
+    """
+    xp = _pick((longwave, cos_theta), xp)
+    code, _ = _method("skyAngularModel", model)
+    l0, c0 = _arr(xp, longwave), _arr(xp, cos_theta)
+    valid = xp.isfinite(l0) & (l0 > 0.0)
+    lw = xp.where(valid, l0, 0.0)
+    isotropic = lw / C.pi
+    if code != OPTIONS["skyAngularModel"]["codes"][SKY_ANGULAR]:
+        return isotropic + xp.zeros_like(c0)
+    mu_min = 1.0 / C.sky_secant_max
+    mu = xp.clip(xp.where(xp.isfinite(c0), c0, 1.0), mu_min, 1.0)
+    emissivity = C.unsworth_a + 0.5 * C.unsworth_b
+    if air_temperature is not None:
+        t0 = _arr(xp, air_temperature)
+        has_t = xp.isfinite(t0) & (t0 > 0.0)
+        t = xp.where(has_t, t0, 1.0)
+        emissivity = xp.where(has_t, xp.where(valid, lw, 1.0) / (C.sigma * t * t * t * t), emissivity)
+    emissivity = xp.clip(emissivity, C.sky_emissivity_min, 1.0)
+    mean = 0.5 * (1.0 - mu_min * mu_min)
+    angular = isotropic * (1.0 + C.unsworth_b / emissivity * (-xp.log(mu) - mean))
+    return xp.where(valid & xp.isfinite(c0), angular, isotropic)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

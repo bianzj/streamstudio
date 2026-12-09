@@ -16,7 +16,7 @@ What is solved: for one leaf facet side with fixed inputs, find (T, rs) with
     rs      = physiology(T, rs)                                                                          stomatal
 
 ``physiology`` is Collatz (``method=0``) or Farquhar (``method=1``); ``method=None`` is
-``method.vegetation_temperature_method``. ``mode="engine"`` repeats the engine's iterations and tolerances
+``method.photosynthesisModel`` (2026-12-09 方法选项（决定 #11）：collatz = 0, md12 = 1; formerly ``method.vegetation_temperature_method``). ``mode="engine"`` repeats the engine's iterations and tolerances
 (``tol.leaf_thermal``, ``tol.stomatal_log``, ``control.leaf_*_max_iterations``, Ci bisection); ``mode="exact"`` uses the
 ``*_exact`` tolerances and iteration budgets. Check the reported convergence flags.
 The two solvers attach local implicit tangents to their accepted values.
@@ -35,6 +35,7 @@ from streamjax.core.settings import resolve
 from streamjax.flux.photovoltaic import photovoltaic
 from streamjax.flux.water_evap import water_evap
 from streamjax.optics.longwave import emissivity
+from streamjax.physics import unified_exchange as ue
 from streamjax.radiation.net import emission_faces, net, object_net, slope
 from streamjax.solve.newton_step import newton_step, residual, response
 from streamjax.solve.relaxation import relaxation, relaxed_leaf_step
@@ -127,7 +128,7 @@ def leaf(leaf: LeafParams, env: LeafEnv, method: int | None = None, imposed_resi
     ``mode``: ``"engine"`` or ``"exact"``."""
     s = resolve(variant, settings, ("fe",), "leaf")
     if method is None:
-        method = s["method.vegetation_temperature_method"]
+        method = ue.option_code("photosynthesisModel", s["method.photosynthesisModel"])
     if mode == "engine":
         t_tol, t_it = s["tol.leaf_thermal"], s["control.leaf_thermal_max_iterations"]
         c_tol, c_it, ci_mode = s["tol.stomatal_log"], s["control.leaf_stomatal_max_iterations"], "engine"
@@ -448,7 +449,7 @@ def leaf_flux(facet: LeafFacet, *, method=None, relax=None, iteration=0, mode="e
     s = resolve(variant, settings, ("fe",), "leaf_flux")
     _check_mode(mode)
     if method is None:
-        method = s["method.vegetation_temperature_method"]
+        method = ue.option_code("photosynthesisModel", s["method.photosynthesisModel"])
     damping = relaxation(relax, iteration=iteration, is_leaf=True, settings=s) if mode == "engine" else None
     return _leaf_flux_fe(facet, method, damping, mode, s)
 

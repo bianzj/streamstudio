@@ -9,8 +9,8 @@
 //   roofEmissivity、wallEmissivity、streetEmissivity：热红外发射率；缺省屋顶 0.95、墙面 0.92（TiRT rebalance_urban
 //     的缺省值）、街道取地类的 ground.emissivity；
 //   能量平衡（T5）：roofConductivity、wallConductivity（W m-1 K-1）、roofCapacity、wallCapacity（J m-3 K-1）、
-//     wallThickness、roofThickness（m）、indoorTemperature（K）、indoorConvection（W m-2 K-1，室内 Robin 边界，
-//     缺省 7.69，2026-12-08 公式统一）——见 docs/stream.md。
+//     wallThickness、roofThickness（m）、indoorTemperature（K）、indoorHeatTransferCoefficient（W m-2 K-1，室内 Robin 边界，
+//     缺省 7.69，2026-12-08 公式统一；2026-12-09 起旧键 indoorConvection 只作别名）——见 docs/stream.md。
 // 约定：parseUrbanSpec 不抛异常；参数不可用时返回 false 并给出原因，调用方按原来的均质冠层处理并标注。
 // ==========================================================================
 
@@ -35,8 +35,9 @@ struct UrbanSpec {
     double roofCapacity = 1.0e6, wallCapacity = 1.0e6;
     double roofThickness = 0.5, wallThickness = 0.5;
     double indoorTemperature = 297.15;
-    // 2026-12-08 公式统一（规范 §1.18）：室内 Robin 边界综合换热系数 h_in（W m-2 K-1，ISO 6946 Rsi = 0.13 → 7.69；JSON 键 indoorConvection）。
-    double indoorConvection = 7.69;
+    // 2026-12-08 公式统一（规范 §1.18）：室内 Robin 边界综合换热系数 h_in（W m-2 K-1，ISO 6946 Rsi = 0.13 → 7.69）。
+    // 2026-12-09 方法选项（决定 #14）：JSON 键统一为 indoorHeatTransferCoefficient（与 FacetEB 同名）；旧键 indoorConvection 为别名。
+    double indoorHeatTransferCoefficient = 7.69;
 
     // 第 band 个光学波段（共 bands 个）的反射率：数组长度与波段数相同时按波段取，否则取第一个值；空数组返回 fallback。
     static double at(const std::vector<double>& values, size_t band, size_t bands, double fallback)

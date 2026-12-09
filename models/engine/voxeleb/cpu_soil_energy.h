@@ -34,6 +34,9 @@ struct SoilMaterial {
     float density;
     float conductivity;
     float deepTemperatureC;
+    // 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature 时方法 2 土柱底部（3 m）固定为 deepTemperatureC
+    // （材质 Tsoil）；缺省 false = 零通量。
+    bool fixedBottom{false};
 };
 
 struct SoilState {

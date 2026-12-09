@@ -181,6 +181,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             ? "pixelrt requires temperature.mode=rt" : "pixeleb requires temperature.mode=eb");
     // 2026-12-06（单一参考原则）：旧配置里已取消的选项（闭合级别、联合求解后备开关）只忽略并登记 warning。
     for (const auto& text : config.retiredOptionWarnings) addRunWarning("配置里的 " + text);
+    // 2026-12-09 方法选项：不可用 / 未实现的方法取值（已回退到推荐值）写 warning；旧键名、旧取值按别名读取只写日志。
+    for (const auto& text : config.optionWarnings) addRunWarning("方法选项：" + text);
+    for (const auto& text : config.optionNotes) log("方法选项：" + text);
     // Vulkan 加速按波段分流，不区分“光学/热红外”这类产品概念：配置里 3–20 µm 的波段交给 GPU 合成，
     // 其余波段、能量平衡、反演与同化都在 CPU 上计算。--backend gpu / auto 请求它；条件不满足（没有这类波段、
     // 地形模式或反演/同化不支持、设备不可用、构建时关闭）时回退 CPU 并标注原因，绝不因此失败（健壮优先）。
@@ -1002,7 +1005,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                             }
                             const double prediction = canopyReflectance(leafArea, entry->canopy.hotspot, sun.zenith,
                                 sun.azimuth, vza[p], vaa[p], lr, std::min(lt, 1 - lr), soil,
-                                config.diffuseFraction, true);
+                                // 2026-12-09 方法选项（决定 #12）：这里没有短波输入，erbs（缺省）时用固定比例 diffuseFractionFixed（0.2）。
+                                config.diffuseFraction >= 0.0 ? config.diffuseFraction : config.diffuseFractionFixed, true);
                             const double difference = prediction - observed[b][p];
                             squared += difference * difference;
                         }
@@ -1261,6 +1265,18 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         }
         log("热红外反射天空项：下行长波来源 " + skySource + (count ? "，均值 " + format(sum / count, 1) + " W m⁻²" : "，无有效值"));
     }
+    // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时反射天空取观测方向镜面对称方向的天空辐亮度（thermal_view.cpp
+    // skyTemperatureForView）。半球发射率 ε_h = L↓/(σTa⁴) 用过境时刻气温（EB 强迫；RT 没有气温，用参考值 0.745）。
+    std::vector<float> skyAirTemperature;
+    if (!skyLongwave.empty() && config.skyAngularModel == stream::unified::SkyAngularModel::angular) {
+        if (eb) skyAirTemperature = ebProducts.forcing[kPixelEbAirTemperatureBand];
+        log("热红外反射天空项：天空亮温角度分布 angular（Unsworth & Monteith 1975，归一到半球积分 = L↓，镜面方向取天空辐亮度）");
+    }
+    const auto skyTemperatureAt = [&](size_t pixel, double viewZenithDeg) {
+        if (skyLongwave.empty()) return std::numeric_limits<double>::quiet_NaN();
+        const double air = skyAirTemperature.empty() ? -1.0 : static_cast<double>(skyAirTemperature[pixel]);
+        return skyTemperatureForView(skyLongwave[pixel], viewZenithDeg, config.skyAngularModel, air);
+    };
 
     // 步骤 8：成像准备：分配光学/热红外/太阳几何的输出缓冲，并为每个土壤地类建立
     //         Hapke 方向发射率表（干端与饱和端各一张）。
@@ -1304,7 +1320,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                      soilEmissivityTables, startRow, endRow, startColumn, endColumn, overpass,
                                      inversionStart, inversionSpan, skyLongwave.empty() ? nullptr : &skyLongwave,
                                      skyFromObservations && config.skySource == ImageConfig::SkySource::Auto,
-                                     &terrainFields};  // FIX(2026-11-21 S-1)
+                                     &terrainFields,  // FIX(2026-11-21 S-1)
+                                     skyAirTemperature.empty() ? nullptr : &skyAirTemperature};  // 2026-12-09 决定 #5
         // 2026-12-01 健壮优先：反演整段失败（观测读不到、波段数不符等）不中止整次运行，按“未反演”继续输出背景/正向结果，
         // 并在 warnings 与 inversion.skipped 里标注。
         // Robust-first: a failing retrieval stage is skipped (background / forward products are still written) and flagged.
@@ -1344,7 +1361,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                         soilEmissivityTables, terrainFields, leafBandReflectance, leafBandTransmittance,
                                         soilBandReflectance, startRow, endRow, startColumn, endColumn, overpass, eb,
                                         ebProducts.solver, assimilationStart, assimilationSpan,
-                                        skyLongwave.empty() ? nullptr : &skyLongwave};
+                                        skyLongwave.empty() ? nullptr : &skyLongwave,
+                                        skyAirTemperature.empty() ? nullptr : &skyAirTemperature};  // 2026-12-09 决定 #5
         // 2026-12-01 健壮优先：同化整段失败（观测文件缺失/波段数不符/协方差栅格有误等）不中止整次运行，
         // 退回背景场正向模拟并输出，在 warnings 与 assimilation.skipped 里标注；runMode 记为 simulation。
         // Robust-first: a failing assimilation stage falls back to the background simulation, flagged as skipped.
@@ -1574,8 +1592,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                                            urbanExchange);
                         if (!(sza < 90.0))
                             for (int k = 0; k < 8; k += 2) { weights[k + 1] += weights[k]; weights[k] = 0.0; }
-                        const double skyT = skyLongwave.empty() ? std::numeric_limits<double>::quiet_NaN()
-                                                                : skyTemperatureFromLongwave(skyLongwave[pixel]);
+                        const double skyT = skyTemperatureAt(pixel, viewZenith);  // 2026-12-09 决定 #5（isotropic 时与原来逐位相同）
                         std::vector<double> bandBrightness, bandSurface;
                         if (urbanThermalPixel(weights, urbanTemperatures, thermalWavelengths, skyT, bandBrightness, bandSurface)) {
                             for (size_t band = 0; band < config.thermalBands.size(); ++band) {
@@ -1605,8 +1622,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         scene.cones = cone;
                         scene.rowTable = coneTable;
                     }
-                    scene.skyTemperature = skyLongwave.empty() ? std::numeric_limits<double>::quiet_NaN()
-                                                               : skyTemperatureFromLongwave(skyLongwave[pixel]);
+                    scene.skyTemperature = skyTemperatureAt(pixel, viewZenith);  // 2026-12-09 决定 #5（isotropic 时与原来逐位相同）
                     // Physical value: wetter soil emits more, so the radiance synthesis uses the water-content value.
                     const double pixelMoisture = std::isfinite(soilMoisture[pixel])
                         ? static_cast<double>(soilMoisture[pixel])
@@ -1744,6 +1760,33 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     summary.Add("vegetationParameters", vegetationSummary);
     CPLJSONObject temperatureInfo;
     temperatureInfo.Add("mode", eb ? "eb" : "rt");
+    {
+        // 2026-12-09 方法选项：本次实际使用的方法（统一键名与取值名，与 fe/ve/py 相同；见 unified_exchange.h 第 0b 节）。
+        namespace ue = stream::unified;
+        CPLJSONObject methods;
+        if (eb) {
+            methods.Add("stabilityCorrection", config.stabilityCorrection == ue::StabilityCorrection::on);
+            methods.Add("heatRoughnessMethod", ue::optionName(config.heatRoughnessMethod));
+            if (config.heatRoughnessMethod == ue::HeatRoughnessMethod::constant && config.heatRoughnessKb > 0.0)
+                methods.Add("heatRoughnessKb", config.heatRoughnessKb);
+            methods.Add("urbanRoughnessMethod", ue::optionName(config.urbanRoughnessMethod));
+            methods.Add("longwaveFallback", ue::optionName(config.longwaveFallback));
+            methods.Add("canopyResistanceNetwork", ue::optionName(config.canopyResistanceNetwork));
+            methods.Add("soilHeatMethod", config.soilHeatMethod == SoilHeatMethod::Depth ? "depth"
+                                          : config.soilHeatMethod == SoilHeatMethod::Direct ? "direct" : "surface");
+            methods.Add("soilBottomBoundary", ue::optionName(config.soilBottomBoundary));
+            if (std::isfinite(config.deepSoilTemperature)) methods.Add("deepSoilTemperature", config.deepSoilTemperature);
+            methods.Add("soilResistanceMethod", config.soilResistanceMethodSet
+                                                    ? (config.soilResistanceFromMoisture ? "sellers" : "constant") : "classTable");
+            methods.Add("soilThermalMethod", config.soilThermalFromMoisture ? "johansen" : "constant");
+            methods.Add("photosynthesisModel", ue::optionName(config.photosynthesisModel));
+        }
+        methods.Add("diffuseSplit", ue::optionName(config.diffuseSplit));
+        if (config.diffuseSplit == ue::DiffuseSplit::fixed) methods.Add("diffuseFraction", config.diffuseFractionFixed);
+        methods.Add("soilEmissivityModel", config.hapkeSoilEmissivity ? "hapke" : "constant");
+        methods.Add("skyAngularModel", ue::optionName(config.skyAngularModel));
+        temperatureInfo.Add("methodOptions", methods);
+    }
     CPLJSONArray products;
     // 2026-12-05 健壮优先：每个产品单独写，某个产品写失败（磁盘满、被占用等）只记 warning、不列入 products，
     // 其余产品与 scene_summary.json 照常写出；原先任一写失败都让整次运行失败且不列任何产品。

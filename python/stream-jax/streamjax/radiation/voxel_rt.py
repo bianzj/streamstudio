@@ -18,6 +18,7 @@ from streamjax.geometry.voxel_surface import VoxelSurfaceMesh, voxel_surface_hit
 from streamjax.obs.planck import inverse_planck, planck
 from streamjax.radiation.voxel_periodic import periodic_solar_segments
 from streamjax.obs.rt_image import SensorAtmosphere, at_sensor
+from streamjax.physics import unified_exchange as ue
 
 
 FACE_NORMALS = ((0., 0., 0.), (0., 0., 1.), (0., 0., -1.), (-1., 0., 0.), (1., 0., 0.), (0., 1., 0.))
@@ -1051,7 +1052,7 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
              include_sky=False, background_radiance=None, sample_axis=None, coverage_normalized=False,
              sensor_atmosphere: SensorAtmosphere | None = None, surface_mesh: VoxelSurfaceMesh | None = None,
              settings=None, camera_direction=None, thermal_environment_temperature=None,
-             initial_samples=None) -> VoxelRTImage:
+             initial_samples=None, sky_angular_model=None, sky_air_temperature=None) -> VoxelRTImage:
     """Trace a RayBundle or `(origins, directions)` ending in an xyz axis.
 
     Radiance is [W m⁻² sr⁻¹ µm⁻¹]; BRF is πL over horizontal spectral
@@ -1074,6 +1075,10 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
     Grid shape and tracing options are static.
     ``thermal_environment_temperature`` supplies the final VoxelEB per-state
     longwave environment in kelvins when rendering an accepted EB solution.
+    ``sky_angular_model`` (None → ``method.skyAngularModel``; 2026-12-09 方法选项（决定 #5）) distributes the thermal
+    sky pixels by direction when "angular" (Unsworth & Monteith 1975, normalized to the same L↓ = σT_sky⁴; the
+    factor L(θ)/(L↓/π) of the engines' sky_angular.glsl), using ``sky_air_temperature`` [K] (VoxelEB final node air
+    temperature; None = RT, reference hemispherical emissivity). "isotropic" leaves the image unchanged.
     """
     s = resolve("ve", settings, ("ve",), "voxel_rt")
     p = s.section("param.voxel_rt")
@@ -1135,13 +1140,34 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
     max_distance = None if max_distance is None else jnp.asarray(max_distance, dtype=zero.dtype)
     if max_distance is not None and max_distance.ndim:
         raise ValueError("VoxelRT max_distance is a single ray length [m]")
+    # 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时天空像元的热红外项乘方向因子 L(θ)/(L↓/π)
+    # （共用库 ue.sky_angular_radiance，L↓ = σT_sky⁴，同 C++ sky_angular.glsl）；isotropic（推荐）不变
+    sky_model, _, _ = ue.parse_option("skyAngularModel", s["method.skyAngularModel"] if sky_angular_model is None
+                                      else sky_angular_model)
+    angular_sky = sky_model == ue.SKY_ANGULAR and include_sky and not explicit_background
+    if angular_sky:
+        sky_t = p["sky_temperature"] if illumination.sky_temperature is None else illumination.sky_temperature
+        sky_lw = ue.sky_longwave(jnp.asarray(sky_t, dtype=zero.dtype), xp=jnp)
+        sky_ta = None if sky_air_temperature is None else jnp.asarray(sky_air_temperature, dtype=zero.dtype)
+        sky_thermal = illumination.sky_longwave_radiance
+        if sky_thermal is None:
+            sky_thermal = planck(sky_t, wave, variant="hs", settings=s)
+        sky_thermal = jnp.where(light.thermal, jnp.broadcast_to(jnp.asarray(sky_thermal, dtype=zero.dtype), wave.shape), 0.)
+
+    def directional_sky(direction, values):
+        if not angular_sky:
+            return values
+        safe = jnp.where(sky_lw > 0., sky_lw, 1.)
+        factor = ue.sky_angular_radiance(safe, direction[1], ue.SKY_ANGULAR, sky_ta, xp=jnp) / (safe / ue.C.pi)
+        return values + jnp.where(sky_lw > 0., factor - 1., 0.) * sky_thermal
 
     def camera(sample):
         origin, direction, ray_valid, background = sample
 
         def render(_):
             projection = _projection(materials, direction, s)
-            sky = background if explicit_background else jnp.where(direction[1] > 0.0, background, zero)
+            sky = background if explicit_background else jnp.where(direction[1] > 0.0,
+                                                                   directional_sky(direction, background), zero)
             return _trace(grid, materials, light, solar, incident, origin, direction, projection, -1, max_steps,
                           p, s, primary=True, background=sky, use_hotspot=True, periodic_axes=periodic_axes,
                           t_max=max_distance, surface_mesh=surface_mesh, surface_normals=normals,

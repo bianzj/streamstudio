@@ -4,7 +4,7 @@
 （与 fe、st 相同的 ψ、φ*、rar、Kh、u*、bulkResistance、kB⁻¹、阻抗网络与阵风 U_eff）；体素特有的只是几何
 （参考高度余量、冠层/林下层选择、局地空气闭合）。
 
-* MOST 缺省开（``ve.method.stability_correction = true``）。显式关掉 MOST 的旧工程（B11）只改 1/L 的来源（XML 的 L，
+* MOST 缺省开（``method.stabilityCorrection = true``，2026-12-09 由 ``ve.method.stability_correction`` 改名）。显式关掉 MOST 的旧工程（B11）只改 1/L 的来源（XML 的 L，
   0 < |L| < 500 m，其余中性），ψ、φ*、Kh 与 MOST 同为共用库（同 aeresist.comp；原 legacy ψ 已删除）。
 * 叶片每面 = 2 × (LAI·above + 70√(w/u))（删除 2(LAI+1)(…)）；土壤 = above + rws + rbs（删除 (LAI+1)），
   冠下土壤按 smoothstep(LAI/0.5) 过渡到裸地（u*、有效高度同）。
@@ -107,11 +107,12 @@ def _valid_resistance(value, s):
     return jnp.where(valid, value, s["param.aero.raa_fallback"])
 
 
-def _urban_geometry(building, options):
+def _urban_geometry(building, options, s):
     lp = URBAN_PLAN_AREA_DEFAULT if options.plan_area_index is None else jnp.asarray(options.plan_area_index)
     lf = -1.0 if options.frontal_area_index is None else jnp.asarray(options.frontal_area_index)
     h = jnp.maximum(building, ue.C.urban_height_min)
-    return ue.macdonald_displacement(h, lp, xp=X), ue.macdonald_roughness(h, lp, lf, xp=X)
+    # 2026-12-09 方法选项（决定 #3）：urbanRoughnessMethod（macdonald 推荐；ruleOfThumb = GO99 d = 0.7h、z0 = 0.1h）
+    return ue.urban_displacement_roughness(s["method.urbanRoughnessMethod"], h, lp, lf, xp=X)
 
 
 def _bulk(zref, wind, height, roughness, inverse, most, options, kb_override, air, s):
@@ -119,7 +120,7 @@ def _bulk(zref, wind, height, roughness, inverse, most, options, kb_override, ai
     city = jnp.asarray(options.urban, dtype=bool)
     building = jnp.maximum(jnp.asarray(options.building_height), 0.0)
     z = _reference_height(zref, jnp.where(city, building, height), s)
-    d_city, z0_city = _urban_geometry(building, options)
+    d_city, z0_city = _urban_geometry(building, options, s)
     z0 = jnp.where(city, z0_city, roughness)
     d = jnp.where(city, d_city, 0.0)
     effective = z - d
@@ -148,7 +149,7 @@ def voxel_bulk(reference_height, wind, inverse_l=0.0, *, roughness=None, options
     """Evaluate the bare or urban VoxelEB logarithmic profile (unified bulkResistance)."""
     s = resolve(variant, settings, ("ve",), "voxel_bulk")
     options = VoxelAeroOptions() if options is None else options
-    most = s["method.stability_correction"] if most is None else most
+    most = s["method.stabilityCorrection"] if most is None else most
     z0 = s["param.raupach.bare_roughness"] if roughness is None else roughness
     inverse, _ = _inverse_length(inverse_l, options, most, scene_enabled, s)
     u = ue.effective_wind(jnp.maximum(wind, s["param.aero.wind_min"]), 0.0 if gust_speed is None else gust_speed, xp=X)
@@ -166,8 +167,10 @@ def _canopy_profile(zref, wind, h, lai, width, inverse, most, options, s):
     kh = core.diffusivity
     bare = s["param.raupach.bare_roughness"]
     rbs = s["param.raupach.soil_boundary_resistance"]
-    leaf = 2.0 * ue.leaf_path_resistance_per_leaf(above, lai, width, leaf_speed, xp=X)     # per face
-    soil = ue.soil_path_resistance(above, rws, rbs, xp=X)
+    # 2026-12-09 方法选项（决定 #6）：canopyResistanceNetwork（ground 推荐；scope = SCOPE (LAI+1)，ue.canopy_*）
+    network = s["method.canopyResistanceNetwork"]
+    leaf = 2.0 * ue.canopy_leaf_resistance_per_leaf(network, above, lai, width, leaf_speed, xp=X)     # per face
+    soil = ue.canopy_soil_resistance(network, above, lai, rws, rbs, xp=X)
     if options.understory_height is not None:
         n = s["param.aero.cd"] * lai / (2.0 * kappa * kappa)
         scale = h * jnp.sinh(n) / (n * kh)
@@ -180,8 +183,8 @@ def _canopy_profile(zref, wind, h, lai, width, inverse, most, options, s):
         d_low = jnp.maximum(d_low, bare)
         z0_low = jnp.maximum(z0_low, bare)
         lower_path = scale * (integral(z0 + d) - integral(d_low + z0_low))
-        lower_leaf = 2.0 * ue.leaf_path_resistance_per_leaf(above + lower_path, lai,
-                                                            jnp.where(valid, lower_width, width), leaf_speed, xp=X)
+        lower_leaf = 2.0 * ue.canopy_leaf_resistance_per_leaf(network, above + lower_path, lai,
+                                                              jnp.where(valid, lower_width, width), leaf_speed, xp=X)
         leaf = jnp.where(lower_h < h, jnp.where(valid, lower_leaf, s["param.aero.raa_fallback"]), leaf)
     return _valid_resistance(leaf, s), _valid_resistance(soil, s), ustar, z - d, uh
 
@@ -196,7 +199,7 @@ def voxel_aerodynamics(reference_height, wind, height, lai, leaf_width, inverse_
     """
     s = resolve(variant, settings, ("ve",), "voxel_aerodynamics")
     options = VoxelAeroOptions() if options is None else options
-    most = s["method.stability_correction"] if most is None else most
+    most = s["method.stabilityCorrection"] if most is None else most
     return _voxel_aerodynamics_ve(reference_height, wind, height, lai, leaf_width, inverse_l,
                                    options, most, scene_enabled, gust_speed, heat_roughness_kb, air, s)
 
@@ -239,7 +242,7 @@ def _voxel_aerodynamics_ve(zref, wind, height, lai, leaf_width, inverse_l, optio
     # 2026-12-08 公式统一收尾（规范 §1.4、§1.7、§1.10）：城市（Macdonald）几何下的行道树与固体
     city = jnp.asarray(options.urban, dtype=bool)
     building = jnp.maximum(jnp.asarray(options.building_height), 0.0)
-    d_city, z0_city = _urban_geometry(building, options)
+    d_city, z0_city = _urban_geometry(building, options, s)
     z_city = _reference_height(zref, building, s)
     above_ground = None if options.height_above_ground is None else jnp.maximum(
         jnp.asarray(options.height_above_ground), 0.01)

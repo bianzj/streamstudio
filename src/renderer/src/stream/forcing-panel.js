@@ -433,15 +433,19 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
     }
     return true
   }
-  // 作用：处理 change 事件：来源类型、辐射时间戳、可选变量开关、长波回退（值名 brutsaert 沿用；2026-12-08 公式统一起
-  //   引擎按 Prata 1996 晴空参数化，无湿度时 Swinbank）、
+  // 作用：处理 change 事件：来源类型、辐射时间戳、可选变量开关、旧长波回退键（2026-12-09 起只可删除，方法在能量平衡方法里选）、
   //       以及其余字段（交给 onField）。data-fm-open 的事件只拦截不处理。
   function onChange(event) {
     const target = event.target
     if (target.dataset.fmSource !== undefined) { void chooseType(target.value); return true }
     if (target.dataset.fmStamp !== undefined && state.working) { setStamp(target.value); touch(); render(); return true }
     if (target.dataset.fmOptional !== undefined && state.working) { toggleOptional(target.dataset.fmOptional, target.checked); touch(); render(); return true }
-    if (target.dataset.fmFallback !== undefined && state.working) { setAt(state.working, 'variables.longwaveDown.fallback', target.checked ? 'brutsaert' : undefined); touch(); render(); return true }
+    if (target.dataset.fmFallback !== undefined && state.working) {
+      // 2026-12-09 方法选项（决定 #4）：长波回退的方法改在“能量平衡方法 → 晴空长波回退”（temperature.energy.longwaveFallback）里选；
+      //   元数据的 variables.longwaveDown.fallback 是旧键（别名），这里只允许去掉它，不再写入。
+      if (!target.checked) setAt(state.working, 'variables.longwaveDown.fallback', undefined)
+      touch(); render(); return true
+    }
     if (target.dataset.fmOpen !== undefined) return true
     return onField(event)
   }
@@ -564,7 +568,8 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
       </div></div>
       <div class="sw-fm-block"><h4>物理量</h4>
         <table class="sw-table sw-fm-table"><thead><tr><th>物理量</th><th>表示方式</th><th>源变量 / 列名</th><th>源单位</th><th>取值类型</th><th>高度（m）</th></tr></thead><tbody>${variableRows(w)}</tbody></table>
-        <label class="sw-check"><input type="checkbox" data-fm-fallback${longwave.fallback === 'brutsaert' ? ' checked' : ''}> 没有向下长波数据时按晴空参数化估算（不含云，阴天偏低，会给出警告）</label>
+        ${longwave.fallback !== undefined && longwave.fallback !== '' ? `<label class="sw-check"><input type="checkbox" data-fm-fallback checked> 保留旧设置 fallback = ${escapeText(longwave.fallback)}（旧键，引擎按别名读取：brutsaert = Brutsaert 1975，none = 不估算；取消勾选即删除）</label>` : ''}
+        <p class="sw-hint">没有向下长波数据时源变量可留空：缺测时按“能量平衡方法 → 晴空长波回退”估算（推荐 Prata 1996，不含云，阴天偏低，会给出警告）。</p>
       </div>
       ${stationForm ? stationSection(w) : ''}
       <div class="sw-fm-block"><h4>高度订正</h4><div class="sw-fm-grid">

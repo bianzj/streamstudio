@@ -73,6 +73,12 @@ ColumnResult advanceColumn(const SoilProfile& prior, const SoilMaterial& materia
         const double storage = capacity * layerThickness(i) / timestep;
         double diagonal = storage + up + down;
         double rhs = storage * prior[i] + (i == 0 ? up * surfaceC : 0.0);
+        // 2026-12-09 方法选项（决定 #7）：fixedTemperature 时最深单元经半层距离连到固定底温（GPU Soilheatflux 同式）。
+        if (material.fixedBottom && i + 1 == n) {
+            const double bottom = conductivity / (0.5 * layerThickness(i));
+            diagonal += bottom;
+            rhs += bottom * double(material.deepTemperatureC);
+        }
         if (i > 0) {
             diagonal -= up * p[i - 1];
             rhs += up * q[i - 1];

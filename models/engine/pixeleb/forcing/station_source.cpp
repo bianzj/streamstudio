@@ -379,7 +379,7 @@ bool StationSource::available(const std::string& variable) const
     if (variable == "sp") return meta_.pressureType == "none" || hasKey("p");
     if (variable == "u10" || variable == "v10") return meta_.windType == "components" ? hasKey("u") && hasKey("v") : hasKey("speed");
     if (variable == "ssrd") return hasKey("sw");
-    if (variable == "strd") return hasKey("lw") || meta_.longwaveFallback == "brutsaert";
+    if (variable == "strd") return hasKey("lw") || meta_.longwaveFallback != "none";  // 2026-12-09 决定 #4：任一晴空式都可补长波
     if (variable == "skt") return hasKey("skt");
     if (variable == "swvl1") return hasKey("swvl");
     if (variable == "z") return anyElevation_;

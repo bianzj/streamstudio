@@ -11,6 +11,8 @@
 //       只在 include 前 #define UE_FP64 时编译（fe energy.comp 已启用 GL_ARB_gpu_shader_fp64）。
 // 健壮性：与 C++ 相同的回退值（非有限输入不产生 NaN 传播，见各函数注释）。
 // 单位：K、Pa（ν）、hPa（水汽压）、m s-1、m、s m-1、W m-2 K-1、mol m-2 s-1、ppm、µmol m-2 s-1。
+// 2026-12-09 方法选项：方法取值整数编码 #define UE_*（与 C++ enum class 一致），Brutsaert 1975 与按方法分派的晴空 L↓、
+//       城市经验比例 d/z0、天空方向辐亮度、SCOPE (LAI+1) 冠层网络、constant kB⁻¹。返回“值 + 回退标志”的函数返回 vec2。
 // ==========================================================================
 #ifndef UE_UNIFIED_EXCHANGE_GLSL
 #define UE_UNIFIED_EXCHANGE_GLSL
@@ -44,6 +46,8 @@ const float UE_USTAR_MIN_KB = 0.01;
 const float UE_KB_MIN = 0.0;
 const float UE_KB_MAX = 25.0;
 const float UE_KB_FALLBACK = 2.302585092994046;
+// 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod = constant 无值时的 kB⁻¹ = 2.3026（= ln 10，同 UE_KB_FALLBACK）
+const float UE_KB_CONSTANT_DEFAULT = 2.302585092994046;
 const float UE_YANG_REYNOLDS = 70.0;
 const float UE_YANG_BETA = 7.2;
 const float UE_YANG_TSTAR_MIN = 1.0e-12;  // 2026-12-08：|T*|^¼ 的安全下限（与 C++ / Python 相同）
@@ -71,6 +75,9 @@ const float UE_LAMBDA_P_MAX = 0.99;
 const float UE_URBAN_HEIGHT_MIN = 0.1;
 const float UE_URBAN_Z0_MIN = 0.01;
 const float UE_URBAN_Z0_MAX = 5.0;
+// 2026-12-09 方法选项（决定 #3）：Grimmond & Oke 1999 经验比例 d = 0.7h、z0 = 0.1h
+const float UE_RULE_OF_THUMB_DISPLACEMENT = 0.7;
+const float UE_RULE_OF_THUMB_ROUGHNESS = 0.1;
 const float UE_STREET_WIDTH_MIN = 0.1;
 const float UE_MASSON_FACTOR = 0.63661977236758134; // 2/π
 const float UE_MASSON_DECAY = 0.25;
@@ -111,6 +118,14 @@ const float UE_PRATA_XI = 46.5;
 const float UE_PRATA_A = 1.2;
 const float UE_PRATA_B = 3.0;
 const float UE_SWINBANK = 5.31e-13;
+// 2026-12-09 方法选项（决定 #4）：Brutsaert 1975 ε = 1.24(e/T)^(1/7)，e 下限 0.01 hPa
+const float UE_BRUTSAERT_SKY_A = 1.24;
+const float UE_BRUTSAERT_VAPOUR_MIN = 0.01;
+// 2026-12-09 方法选项（决定 #5）：Unsworth & Monteith 1975 ε(θ) = a + b ln(u secθ)，secθ ≤ 10，ε_h ∈ [0.1, 1]
+const float UE_UNSWORTH_A = 0.70;
+const float UE_UNSWORTH_B = 0.090;
+const float UE_SKY_SECANT_MAX = 10.0;
+const float UE_SKY_EMISSIVITY_MIN = 0.1;
 // §1.13 Ball–Berry
 const float UE_TETENS_A = 6.107;
 const float UE_TETENS_B = 7.5;
@@ -148,6 +163,41 @@ const float UE_CHARNOCK_ALPHA = 0.011;
 const float UE_CHARNOCK_SMOOTH = 0.11;
 const int UE_CHARNOCK_ITERATIONS = 8;
 const float UE_CHARNOCK_START_Z0 = 1.0e-4;
+
+// --------------------------------------------------------------------------
+// 2026-12-09 方法选项（决定 #1–#13）：取值整数编码，与 C++ unified_exchange.h 第 0b 节 enum class、Python
+// unified_exchange.OPTIONS[key]["codes"] 数值相同（tests/unified 核对）。已有 GPU 字段整数的键沿用原整数。
+// --------------------------------------------------------------------------
+#define UE_STABILITY_OFF 0                  // stabilityCorrection = "false"
+#define UE_STABILITY_ON 1                   // "true"（推荐）
+#define UE_STABILITY_PRESCRIBED_L 2         // "prescribedL"（隐藏，ve 旧工程）
+#define UE_HEAT_ROUGHNESS_FORMULA 0         // heatRoughnessMethod
+#define UE_HEAT_ROUGHNESS_CONSTANT 1
+#define UE_URBAN_MACDONALD 0                // urbanRoughnessMethod
+#define UE_URBAN_RULE_OF_THUMB 1
+#define UE_LONGWAVE_PRATA 0                 // longwaveFallback
+#define UE_LONGWAVE_BRUTSAERT 1
+#define UE_LONGWAVE_SWINBANK 2
+#define UE_LONGWAVE_NONE 3
+#define UE_SKY_ISOTROPIC 0                  // skyAngularModel
+#define UE_SKY_ANGULAR 1
+#define UE_CANOPY_GROUND 0                  // canopyResistanceNetwork
+#define UE_CANOPY_SCOPE 1
+#define UE_SOIL_BOTTOM_ZERO_FLUX 0          // soilBottomBoundary
+#define UE_SOIL_BOTTOM_FIXED_TEMPERATURE 1
+#define UE_SOIL_RESISTANCE_CONSTANT 0       // soilResistanceMethod（= 材质 rssMethod）
+#define UE_SOIL_RESISTANCE_SELLERS 1
+#define UE_SOIL_THERMAL_CONSTANT 0          // soilThermalMethod（= 材质 thermalMethod）
+#define UE_SOIL_THERMAL_JOHANSEN 1
+#define UE_SOIL_HEAT_DIRECT 0               // soilHeatMethod（= soilTemperatureMethod）
+#define UE_SOIL_HEAT_SURFACE 1
+#define UE_SOIL_HEAT_DEPTH 2
+#define UE_PHOTOSYNTHESIS_COLLATZ 0         // photosynthesisModel（= vegetationTemperatureMethod）
+#define UE_PHOTOSYNTHESIS_MD12 1
+#define UE_DIFFUSE_FIXED 0                  // diffuseSplit（= shortwave_split::kMode*）
+#define UE_DIFFUSE_ERBS 1
+#define UE_SOIL_EMISSIVITY_HAPKE 0          // soilEmissivityModel
+#define UE_SOIL_EMISSIVITY_CONSTANT 1
 
 // --------------------------------------------------------------------------
 // 工具
@@ -287,6 +337,13 @@ float ue_heatRoughnessKb(int scheme, float z0m, float ustar, float sensible, flo
     return ue_kbYang2008(z0m, ustar, sensible, density, viscosity);
 }
 float ue_heatRoughness(float z0m, float kb) { return max(z0m * exp(-kb), UE_Z0H_MIN); }
+// 2026-12-09 方法选项（决定 #2）：constant kB⁻¹；返回 vec2(kB⁻¹, 回退标志 0/1)：≤ 0 或非有限 → 2.3026，> 25 → 25。
+// C++ constantHeatRoughnessKb。
+vec2 ue_constantHeatRoughnessKb(float value) {
+    if (!ue_finite(value) || !(value > 0.0)) return vec2(UE_KB_CONSTANT_DEFAULT, 1.0);
+    if (value > UE_KB_MAX) return vec2(UE_KB_MAX, 1.0);
+    return vec2(value, 0.0);
+}
 
 // --------------------------------------------------------------------------
 // §1.5 对数廓线与整体阻抗
@@ -344,6 +401,16 @@ float ue_macdonaldRoughness(float height, float planAreaIndex, float frontalArea
     float argument = 0.5 * UE_MACDONALD_BETA * (UE_MACDONALD_CD / (UE_KARMAN * UE_KARMAN)) * ratio * lf;
     if (!(argument > 0.0)) return UE_URBAN_Z0_MIN;
     return clamp(h * ratio * exp(-1.0 / sqrt(argument)), UE_URBAN_Z0_MIN, UE_URBAN_Z0_MAX);
+}
+// 2026-12-09 方法选项（决定 #3）：Grimmond & Oke 1999 d = 0.7h、z0 = 0.1h；返回 vec2(d, z0)。C++ urbanRoughnessRuleOfThumb。
+vec2 ue_urbanRoughnessRuleOfThumb(float height) {
+    float h = ue_finite(height) ? max(height, UE_URBAN_HEIGHT_MIN) : UE_URBAN_HEIGHT_MIN;
+    return vec2(UE_RULE_OF_THUMB_DISPLACEMENT * h, clamp(UE_RULE_OF_THUMB_ROUGHNESS * h, UE_URBAN_Z0_MIN, UE_URBAN_Z0_MAX));
+}
+// 按 urbanRoughnessMethod（UE_URBAN_*）分派，返回 vec2(d, z0)；未知 → macdonald。C++ urbanDisplacementRoughness。
+vec2 ue_urbanDisplacementRoughness(int method, float height, float planAreaIndex, float frontalArea) {
+    if (method == UE_URBAN_RULE_OF_THUMB) return ue_urbanRoughnessRuleOfThumb(height);
+    return vec2(ue_macdonaldDisplacement(height, planAreaIndex), ue_macdonaldRoughness(height, planAreaIndex, frontalArea));
 }
 // 屋顶风。C++ roofWind。
 float ue_roofWind(float referenceWind, float referenceHeight, float height, float displacement, float z0m, float inverseObukhov) {
@@ -428,6 +495,36 @@ float ue_leafPathResistancePerLeaf(float above, float lai, float leafWidth, floa
     float area = ue_finite(lai) ? max(lai, 0.0) : 0.0;
     return max(area * above + ue_leafBoundaryResistance(leafWidth, leafWind), UE_RESISTANCE_MIN);
 }
+// 2026-12-09 方法选项（决定 #6）：SCOPE (LAI+1) 冠层网络（隐藏选项）。出处与原式见 C++ scopeSoilResistance 等。
+// 土壤（地面面积制）(LAI+1)(above + rws + rbs)。C++ scopeSoilResistance。
+float ue_scopeSoilResistance(float above, float lai, float soilProfile, float soilBoundary) {
+    float area = ue_finite(lai) ? max(lai, 0.0) : 0.0;
+    return max((area + 1.0) * (above + soilProfile + soilBoundary), UE_RESISTANCE_MIN);
+}
+// 叶片（单片叶面积制）(LAI+1)·above + 70√(w/u)。C++ scopeLeafResistance。
+float ue_scopeLeafResistance(float above, float lai, float leafWidth, float leafWind) {
+    float area = ue_finite(lai) ? max(lai, 0.0) : 0.0;
+    return max((area + 1.0) * above + ue_leafBoundaryResistance(leafWidth, leafWind), UE_RESISTANCE_MIN);
+}
+// 叶片（地面面积制）[(LAI+1)·above + 70√(w/u)]/LAI。C++ scopeLeafResistanceGround。
+float ue_scopeLeafResistanceGround(float above, float lai, float leafWidth, float leafWind) {
+    float area = ue_finite(lai) ? max(lai, UE_LAI_MIN) : UE_LAI_MIN;
+    return max(((area + 1.0) * above + ue_leafBoundaryResistance(leafWidth, leafWind)) / area, UE_RESISTANCE_MIN);
+}
+// 按 canopyResistanceNetwork（UE_CANOPY_*）分派；未知 → ground。C++ canopySoilResistance / canopyLeafResistancePerLeaf /
+// canopyLeafResistanceGround。
+float ue_canopySoilResistance(int network, float above, float lai, float soilProfile, float soilBoundary) {
+    if (network == UE_CANOPY_SCOPE) return ue_scopeSoilResistance(above, lai, soilProfile, soilBoundary);
+    return ue_soilPathResistance(above, soilProfile, soilBoundary);
+}
+float ue_canopyLeafResistancePerLeaf(int network, float above, float lai, float leafWidth, float leafWind) {
+    if (network == UE_CANOPY_SCOPE) return ue_scopeLeafResistance(above, lai, leafWidth, leafWind);
+    return ue_leafPathResistancePerLeaf(above, lai, leafWidth, leafWind);
+}
+float ue_canopyLeafResistanceGround(int network, float above, float lai, float leafWidth, float leafWind) {
+    if (network == UE_CANOPY_SCOPE) return ue_scopeLeafResistanceGround(above, lai, leafWidth, leafWind);
+    return ue_leafPathResistanceGround(above, lai, leafWidth, leafWind);
+}
 
 // --------------------------------------------------------------------------
 // §1.11 晴空长波与天空温度
@@ -451,6 +548,24 @@ float ue_clearSkyLongwave(float vapourPressure, float airTemperature) {
     if (ue_finite(vapourPressure) && vapourPressure >= 0.0) return ue_prataLongwave(vapourPressure, airTemperature);
     return ue_swinbankLongwave(airTemperature);
 }
+// 2026-12-09 方法选项（决定 #4）：Brutsaert 1975 ε = 1.24(max(e, 0.01)/T)^(1/7)；无效 → 0.7。C++ skyEmissivityBrutsaert1975。
+float ue_skyEmissivityBrutsaert1975(float vapourPressure, float airTemperature) {
+    if (!(ue_finite(vapourPressure) && ue_finite(airTemperature)) || !(airTemperature > 0.0)) return 0.7;
+    return UE_BRUTSAERT_SKY_A * pow(max(vapourPressure, UE_BRUTSAERT_VAPOUR_MIN) / airTemperature, 1.0 / 7.0);
+}
+float ue_brutsaertLongwave(float vapourPressure, float airTemperature) {
+    float t = ue_finite(airTemperature) ? airTemperature : 0.0;
+    return ue_skyEmissivityBrutsaert1975(vapourPressure, airTemperature) * UE_SIGMA * (t * t * t * t);
+}
+// 按 longwaveFallback（UE_LONGWAVE_*）分派；返回 vec2(L↓, 回退标志 0/1)。无湿度（e < 0 或非有限）时 prata/brutsaert
+// → Swinbank 并置标志；none 或未知 → prata 并置标志。C++ clearSkyLongwave(method, e, T)。
+vec2 ue_clearSkyLongwave(int method, float vapourPressure, float airTemperature) {
+    bool humid = ue_finite(vapourPressure) && vapourPressure >= 0.0;
+    if (method == UE_LONGWAVE_SWINBANK) return vec2(ue_swinbankLongwave(airTemperature), 0.0);
+    if (!humid) return vec2(ue_swinbankLongwave(airTemperature), 1.0);
+    if (method == UE_LONGWAVE_BRUTSAERT) return vec2(ue_brutsaertLongwave(vapourPressure, airTemperature), 0.0);
+    return vec2(ue_prataLongwave(vapourPressure, airTemperature), method == UE_LONGWAVE_PRATA ? 0.0 : 1.0);
+}
 // T_sky = (L↓/σ)^¼。C++ skyTemperature。
 float ue_skyTemperature(float longwave) {
     if (!ue_finite(longwave) || !(longwave > 0.0)) return 0.0;
@@ -459,6 +574,25 @@ float ue_skyTemperature(float longwave) {
 float ue_skyLongwave(float skyTemperature) {
     float t = ue_finite(skyTemperature) ? max(skyTemperature, 0.0) : 0.0;
     return UE_SIGMA * (t * t * t * t);
+}
+// 2026-12-09 方法选项（决定 #5）：天空方向辐亮度（W m-2 sr-1），model = UE_SKY_*；airTemperature ≤ 0 表示未知。
+// isotropic：L↓/π；angular：Unsworth & Monteith 1975，L = (L↓/π)[1 + (b/ε_h)(ln min(secθ, 10) − (1 − 0.01)/2)]，
+// 半球积分 ∫L cosθ dΩ = L↓ 精确成立（推导见 C++ skyAngularRadiance）。C++ skyAngularRadiance。
+float ue_skyAngularRadiance(float longwave, float cosTheta, int model, float airTemperature) {
+    if (!ue_finite(longwave) || !(longwave > 0.0)) return 0.0;
+    float isotropic = longwave / UE_PI;
+    if (model != UE_SKY_ANGULAR || !ue_finite(cosTheta)) return isotropic;
+    float muMin = 1.0 / UE_SKY_SECANT_MAX;
+    float mu = clamp(cosTheta, muMin, 1.0);
+    float emissivity = UE_UNSWORTH_A + 0.5 * UE_UNSWORTH_B;
+    if (ue_finite(airTemperature) && airTemperature > 0.0)
+        emissivity = longwave / (UE_SIGMA * airTemperature * airTemperature * airTemperature * airTemperature);
+    emissivity = clamp(emissivity, UE_SKY_EMISSIVITY_MIN, 1.0);
+    float mean = 0.5 * (1.0 - muMin * muMin);
+    return isotropic * (1.0 + UE_UNSWORTH_B / emissivity * (-log(mu) - mean));
+}
+float ue_skyAngularRadiance(float longwave, float cosTheta, int model) {
+    return ue_skyAngularRadiance(longwave, cosTheta, model, -1.0);
 }
 
 // --------------------------------------------------------------------------

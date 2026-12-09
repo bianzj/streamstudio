@@ -265,7 +265,7 @@ def advance_voxel_node(state, groups, node, *, voxel_scale=None, domain_columns=
     iteration_budget = iteration_budget if iterations is None else iterations
     if iteration_budget < 1:
         raise ValueError("the VoxelEB iteration budget must be positive")
-    enabled = s["method.stability_correction"] if stability is None else stability
+    enabled = s["method.stabilityCorrection"] if stability is None else stability
     if enabled and any(value is None for value in (node.aerodynamics, node.scene_temperature, node.scene_density,
                                                     voxel_scale, domain_columns)):
         raise ValueError("scene MOST requires profiles, scene meteorology, voxel scale and domain columns")

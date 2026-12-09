@@ -54,6 +54,7 @@
 #include "../background_hapke.glsl"
 #include "../mwir_solar.glsl"
 #include "../water_brdf.glsl"
+#include "../sky_angular.glsl"  // 2026-12-09 方法选项（决定 #5）：skyAngularModel
 #include "../shade_state_voxel.glsl"
 #include "../random.glsl"
 
@@ -234,9 +235,12 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                 } else {
                     float wavelengthUm = wavelength > 50.0
                         ? wavelength / 1000.0 : wavelength;
+                    // 2026-12-09 方法选项（决定 #5）：RT 模式 L↓ = σ·skyTemperature⁴，angular 时按方向分配（无气温，
+                    //   ε_h 取 Unsworth–Monteith 参考值）；isotropic 时因子恒为 1。
                     Radiance[kwave] += alpha_toSensor * Planck(wavelengthUm,
                         proceduralSkyTemperature(ray.direction,
-                            lightSet.skyTemperature));
+                            lightSet.skyTemperature))
+                        * skyAngularFactor(ray.direction, lightSet.skyTemperature, -1.0);
                 }
             }
             return true;

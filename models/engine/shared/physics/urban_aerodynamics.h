@@ -24,6 +24,8 @@ struct Canyon {
     // 2026-12-08 公式统一（规范 §1.6）：可选 λp（建筑平面面积指数）与 λf（迎风面积指数），< 0 表示未给出。
     double planAreaIndex{-1.0};
     double frontalAreaIndex{-1.0};
+    // 2026-12-09 方法选项（决定 #3）：control.urbanRoughnessMethod（macdonald | ruleOfThumb），城市 d、z0 的方法。
+    stream::unified::UrbanRoughnessMethod roughnessMethod{stream::unified::UrbanRoughnessMethod::macdonald};
 
     explicit operator bool() const { return buildingHeight > 0 && streetWidth > 0; }
 };
@@ -34,7 +36,7 @@ inline Canyon canyonGeometry(double height, double width, double planAreaIndex =
     // 健壮优先：λp、λf 非有限或越界时视为未给出（不报错）。
     if (!(std::isfinite(planAreaIndex) && planAreaIndex > 0.0 && planAreaIndex < 1.0)) planAreaIndex = -1.0;
     if (!(std::isfinite(frontalAreaIndex) && frontalAreaIndex > 0.0)) frontalAreaIndex = -1.0;
-    return {height, width, planAreaIndex, frontalAreaIndex};
+    return {height, width, planAreaIndex, frontalAreaIndex, stream::unified::UrbanRoughnessMethod::macdonald};
 }
 
 // 规范 §1.6：λp 推不出来时的回退值。
@@ -65,8 +67,11 @@ inline Exchange macdonaldExchange(Canyon canyon, double planAreaIndex, double fr
         : canyon.planAreaIndex > 0.0 ? canyon.planAreaIndex : kFallbackPlanAreaIndex;
     out.frontalAreaIndex = frontalAreaIndex > 0.0 ? frontalAreaIndex
         : canyon.frontalAreaIndex > 0.0 ? canyon.frontalAreaIndex : out.planAreaIndex;
-    out.displacement = ue::macdonaldDisplacement(h, out.planAreaIndex);
-    out.roughness = ue::macdonaldRoughness(h, out.planAreaIndex, out.frontalAreaIndex);
+    // 2026-12-09 方法选项（决定 #3）：d、z0 按 canyon.roughnessMethod 分派（macdonald 与原式逐位相同；ruleOfThumb =
+    // Grimmond & Oke 1999 d = 0.7h、z0 = 0.1h，不用 λp、λf）。
+    const auto rough = ue::urbanDisplacementRoughness(canyon.roughnessMethod, h, out.planAreaIndex, out.frontalAreaIndex);
+    out.displacement = rough.displacement;
+    out.roughness = rough.z0m;
     const double u = std::max(wind, ue::kMinWind);
     out.roofWind = ue::roofWind(u, referenceHeight, h, out.displacement, out.roughness, inverseObukhov);
     out.canyonWind = ue::massonCanyonWind(u, referenceHeight, h, canyon.streetWidth, out.displacement,

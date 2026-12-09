@@ -24,8 +24,15 @@ namespace {
 // 站点数据优先取 forcing.files，缺省时使用元数据登记的 CSV。其他数据源使用网格数据包。
 std::unique_ptr<ForcingSource> openForcingSource(const ImageConfig& config)
 {
+    // 2026-12-09 方法选项（决定 #4）：运行配置 temperature.energy.longwaveFallback 写了时优先于元数据旧键 variables.longwaveDown.fallback。
+    const std::string longwaveFallback = config.longwaveFallbackSet ? stream::unified::optionName(config.longwaveFallback) : "";
     ForcingMetadata forcingMetadata;
-    if (!config.forcingMetadata.empty()) forcingMetadata = resolveForcingMetadata(config.forcingMetadata, config.forcingBaseDir);
+    if (!config.forcingMetadata.empty()) {
+        forcingMetadata = resolveForcingMetadata(config.forcingMetadata, config.forcingBaseDir);
+        ForcingIssues issues;
+        applyLongwaveFallback(forcingMetadata, longwaveFallback, issues);
+        if (!issues.ok()) throw std::runtime_error(issues.errorText());
+    }
     if (!config.forcingMetadata.empty() && forcingMetadata.station()) {
         std::vector<std::filesystem::path> csv;
         const auto absolute = [&](const std::filesystem::path& file, const std::filesystem::path& base) { return file.is_absolute() ? file : base / file; };
@@ -36,7 +43,7 @@ std::unique_ptr<ForcingSource> openForcingSource(const ImageConfig& config)
         return std::make_unique<StationSource>(forcingMetadata, csv);
     }
     auto grid = std::make_unique<era5::Pack>();
-    grid->open(config.era5Pack, config.forcingMetadata.empty() ? nullptr : &forcingMetadata);
+    grid->open(config.era5Pack, config.forcingMetadata.empty() ? nullptr : &forcingMetadata, longwaveFallback);
     return grid;
 }
 
@@ -162,6 +169,22 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
     //          然后只载入所需范围与变量，并生成节点序列 nodes = 整点起转节点 + 过境节点。
     //          leadHours 为 ERA5-Land 累积辐射差分需要的起点之前的小时数。
     const int64_t firstHour = startHour - pack.leadHours();
+    // 2026-12-09 方法选项（决定 #7）：深层土柱固定温度下边界的深层温度：deepSoilTemperature 没给时取 ERA5 stl4（数据包有且覆盖本时段），
+    // 否则保持起转初值并警告。只有 ERA5 原布局的数据包能提供 stl4（元数据标准化路径与站点数据没有这个量）。
+    if (config.soilHeatMethod == SoilHeatMethod::Depth && config.soilBottomBoundary == stream::unified::SoilBottomBoundary::fixedTemperature &&
+        !std::isfinite(config.deepSoilTemperature)) {
+        std::string stlGap;
+        if (pack.available("stl4") && pack.covers({"stl4"}, firstHour, lastHour, stlGap)) {
+            variables.push_back("stl4");
+            forcing.deepSoilFromStl4 = true;
+            log("土柱下边界：soilBottomBoundary = fixedTemperature，深层温度取起转起点的 ERA5 stl4（100–289 cm 土温）");
+        } else {
+            const std::string text = "soilBottomBoundary = fixedTemperature 但没有给 deepSoilTemperature，气象强迫也没有 ERA5 stl4，"
+                "土柱底部（3 m）固定为起转初值（起点 2 m 气温）";
+            addRunWarning(text);
+            forcing.spinupNotes.push_back("下边界降级：" + text);
+        }
+    }
     std::string gap;
     // A whole-year pack keeps the year-edge rule: hours just outside the year reuse the nearest one.
     if (!pack.covers(variables, firstHour, lastHour, gap) && !(pack.fullYear() && pack.year() == when.year))

@@ -92,6 +92,8 @@ struct AssimilationInputs {
     // Downwelling longwave of the reflected-sky term (W m-2 per pixel, NaN = none), the same field the forward
     // imaging uses, so h(x) of brightness observations includes (1 − Σw)·B(T_sky). Null disables the term.
     const std::vector<float>* skyLongwave = nullptr;
+    // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时的屏蔽高度气温（K）；null = 未知（参考 ε_h）。
+    const std::vector<float>* skyAirTemperature = nullptr;
 };
 
 // 模块：同化输出。未被分析的像元：components 保持背景值，其余分析量为 NaN。

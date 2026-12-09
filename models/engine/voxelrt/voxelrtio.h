@@ -150,6 +150,8 @@ VoxelrtIO(){
 int voxelFlags{0};
     int periodicNeighborCount{0};
     bool skyboxEnabled{false};
+    // 2026-12-09 方法选项（决定 #5）：control.skyAngularModel（0 isotropic / 1 angular），图像管线特化常量 2。
+    int skyAngularModel{0};
 
 
     std::shared_ptr<MeshIO> m_meshio;

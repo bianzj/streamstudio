@@ -30,7 +30,8 @@ class SoilStorage(NamedTuple):
     conductivity: jnp.ndarray
     volumetric_capacity: jnp.ndarray
     use_memory: bool | None = None
-
+    # 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature 的深层土柱底温（K）；None = 起始地表温度
+    bottom_temperature: jnp.ndarray | None = None
 
 class WallStorage(NamedTuple):
     """One wall layer layout and material per batch."""
@@ -143,7 +144,8 @@ def initial_facet_state(graph, node, *, storage=None, temperature=None, inverse_
         t = jnp.moveaxis(temperature[:, batch.indices], 0, -1)
         p = fraction[batch.indices]
         if isinstance(model, SoilStorage) and isinstance(batch.sunlit, GroundEnv):
-            states.append(initialize_history(t, p, soil_method=model.method, use_memory=model.use_memory, settings=s))
+            states.append(initialize_history(t, p, soil_method=model.method, use_memory=model.use_memory,
+                                             bottom_temperature=model.bottom_temperature, settings=s))
         elif isinstance(model, WallStorage) and isinstance(batch.sunlit, WallEnv):
             states.append(initialize_history(t[:, 0], p[:, 0], wall_slab=model.slab, settings=s))
         elif model is None:

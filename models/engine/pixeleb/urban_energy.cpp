@@ -222,12 +222,12 @@ void exchangeOf(const UrbanEnergySetup& s, double factors[5][5], double sky[5])
 // 2026-12-08 公式统一（规范 §1.18）：室内边界由 Dirichlet（最后一个节点 = 室内温度）改为 Robin：最后一个节点是
 // 内表面温度（半个控制体储热），q_in = h_in·(T_n − T_indoor)，h_in = 7.69 W m-2 K-1（ISO 6946 Rsi = 0.13）。
 std::vector<double> implicitProfile(const std::vector<double>& old, double surface, double indoor, double conductivity,
-                                    double capacity, double dz, double dt, double indoorConvection)
+                                    double capacity, double dz, double dt, double indoorHeatTransferCoefficient)
 {
     const int count = static_cast<int>(old.size()) - 1;  // unknown nodes 1..count (count = inner surface)
     if (count <= 0) return {surface};
     const double ratio = conductivity * dt / (capacity * dz * dz);
-    const double robin = 2.0 * std::max(indoorConvection, 0.0) * dt / (capacity * dz);
+    const double robin = 2.0 * std::max(indoorHeatTransferCoefficient, 0.0) * dt / (capacity * dz);
     std::vector<double> lower(count, -ratio), diagonal(count, 1.0 + 2.0 * ratio), upper(count, -ratio), rhs(old.begin() + 1, old.end());
     rhs[0] += ratio * surface;
     lower[0] = 0.0;
@@ -467,8 +467,11 @@ UrbanResistances urbanResistances(const UrbanEnergySetup& s, double referenceHei
     // λf = 密度·高·(长 + 宽)/2（风向未知，两组立面平均）。原 d 用 4^(−λp)、z0 = 0.1h。
     const double lambdaP = std::clamp(b.footprint(), 0.0, 0.99);
     const double lambdaF = ue::frontalAreaIndex(b.density, b.width, b.length, hc);
-    const double displacement = ue::macdonaldDisplacement(hc, lambdaP);
-    const double roughness = ue::macdonaldRoughness(hc, lambdaP, lambdaF);
+    // 2026-12-09 方法选项（决定 #3）：urbanRoughnessMethod 分派（共用库）；ruleOfThumb = Grimmond & Oke 1999 d = 0.7h、z0 = 0.1h（不用 λp、λf）。
+    // macdonald（缺省）与原来调用的两个函数相同。
+    const auto urbanRoughness = ue::urbanDisplacementRoughness(s.urbanRoughnessMethod, hc, lambdaP, lambdaF);
+    const double displacement = urbanRoughness.displacement;
+    const double roughness = urbanRoughness.z0m;
     out.ustar = ue::frictionVelocity(wind, z - displacement, roughness, inverseObukhov);
     // 屋顶风：参考风（含 w* 的有效风）按对数廓线（含 ψm）换到屋顶高度；街谷风：Masson U_can = (2/π)·exp(−h/4W)·U_top
     // （U_top 取不含 w* 的参考风廓线，W 取建筑宽，TiRT 原样），再与场景 w* 合成 √(U_can² + w*²)——即 Masson 街谷的
@@ -514,30 +517,31 @@ double surfaceResistance(double deltaT, double cosTilt, double wind, double dens
 
 double envelopeFlux(double surfaceTemperature, const std::vector<double>& profile, double dt, double conductivity,
                     double capacity, double thickness, double indoor, int layers, std::vector<double>* next,
-                    double indoorConvection)
+                    double indoorHeatTransferCoefficient)
 {
     layers = std::max(layers, 1);
     const double dz = std::max(thickness, 1.0e-3) / layers;
     std::vector<double> old(profile.begin(), profile.end());
     old.resize(layers + 1, indoor);
     const std::vector<double> nodes =
-        implicitProfile(old, surfaceTemperature, indoor, conductivity, capacity, dz, std::max(dt, 1.0), indoorConvection);
+        implicitProfile(old, surfaceTemperature, indoor, conductivity, capacity, dz, std::max(dt, 1.0), indoorHeatTransferCoefficient);
     if (next) *next = nodes;
     return conductivity * (nodes[0] - nodes[1]) / dz;
 }
 
-void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup, double initial, SoilHeatMethod method)
+void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup, double initial, SoilHeatMethod method,
+                          double bottomTemperature)
 {
     state.temperatures.fill(initial);
     state.inverseObukhov = 0.0;
     state.sceneSensible = 0.0;
     // TiRT pipeline：屋顶剖面初值全部取地表初温，墙面剖面全部取室内温度。2026-12-08 公式统一（规范 §1.18）：
-    // 最后一个节点是内表面温度（Robin 边界，h_in = indoorConvection），不再固定为室内温度。
+    // 最后一个节点是内表面温度（Robin 边界，h_in = indoorHeatTransferCoefficient），不再固定为室内温度。
     for (int k = 0; k < 4; ++k)
         state.envelope[k].assign(setup.envelopeLayers + 1, k < 2 ? initial : setup.indoorTemperature);
     state.streetSun = SoilThermalState{};
     state.streetSun.history = {initial};
-    if (method == SoilHeatMethod::Depth) initializeColumn(state.streetSun.profile, initial, initial, initial);
+    if (method == SoilHeatMethod::Depth) initializeColumn(state.streetSun.profile, initial, initial, initial, bottomTemperature);
     state.streetShade = state.streetSun;
 }
 
@@ -608,7 +612,7 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
                 f.net[k] = incoming - emissivity[k] * sigma * std::pow(t[k], 4.0);
                 if (k < 4) {
                     f.ground[k] = envelopeFlux(t[k], state.envelope[k], dt, conductivity[k], capacity[k], thickness[k],
-                                               s.indoorTemperature, s.envelopeLayers, nullptr, s.indoorConvection);
+                                               s.indoorTemperature, s.envelopeLayers, nullptr, s.indoorHeatTransferCoefficient);
                 } else {
                     const SoilThermalState& history = k == 4 ? state.streetSun : state.streetShade;
                     switch (surface.soilHeatMethod) {
@@ -631,7 +635,9 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
         return 0.0;
     };
     std::array<double, 8> t = state.temperatures;
-    double inverse = std::isfinite(state.inverseObukhov) ? state.inverseObukhov : 0.0;
+    // 2026-12-09 方法选项（决定 #1）：stabilityCorrection = false → 中性，1/L 恒为 0（目标也取 0）；缺省时与原来逐位相同。
+    const bool neutral = !surface.stabilityCorrection;
+    double inverse = neutral ? 0.0 : (std::isfinite(state.inverseObukhov) ? state.inverseObukhov : 0.0);
     double sceneSensible = state.sceneSensible;
     std::array<double, 8> best = t;
     double bestInverse = inverse, bestSensible = sceneSensible, bestScore = std::numeric_limits<double>::infinity();
@@ -644,7 +650,7 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
         evaluate(t, inverse, sceneSensible, f);
         double worst = 0.0;
         for (int k = 0; k < 8; ++k) if (std::isfinite(f.residual[k])) worst = std::max(worst, std::abs(f.residual[k])); else worst = 1e300;
-        const double target = buoyancy * f.sceneH / std::pow(std::max(aero.ustar, 1e-3), 3.0);
+        const double target = neutral ? 0.0 : buoyancy * f.sceneH / std::pow(std::max(aero.ustar, 1e-3), 3.0);
         const double stabilityError = std::abs(inverse - target);
         const double gust = std::abs(f.sceneH - sceneSensible);
         const double score = worst + gust;
@@ -696,7 +702,7 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
     result.airDensity = density;
     result.obukhovLength = inverse != 0.0 ? 1.0 / inverse : std::numeric_limits<double>::infinity();
     result.gustResidual = std::abs(f.sceneH - sceneSensible);
-    const double target = buoyancy * f.sceneH / std::pow(std::max(aero.ustar, 1e-3), 3.0);
+    const double target = neutral ? 0.0 : buoyancy * f.sceneH / std::pow(std::max(aero.ustar, 1e-3), 3.0);
     result.stabilityResidual = std::abs(inverse - target);
     bool finite = std::isfinite(result.netRadiation) && std::isfinite(result.sensible);
     for (const double value : t) finite = finite && std::isfinite(value);
@@ -708,7 +714,7 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
     for (int k = 0; k < 4; ++k) {
         std::vector<double> next;
         envelopeFlux(t[k], state.envelope[k], dt, conductivity[k], capacity[k], thickness[k], s.indoorTemperature, s.envelopeLayers, &next,
-                     s.indoorConvection);
+                     s.indoorHeatTransferCoefficient);
         state.envelope[k] = next;
     }
     advanceThermalState(t[4], state.streetSun, dt, street, surface.soilHeatMethod == SoilHeatMethod::Depth);

@@ -40,12 +40,14 @@ class FacetStorage(NamedTuple):
 
 
 def initialize_history(temperature, sunlit_fraction, *, soil_method=0, wall_slab=None, use_memory=None,
-                       variant="fe", settings=None) -> FacetHistory:
+                       bottom_temperature=None, variant="fe", settings=None) -> FacetHistory:
     """Initialize one object's or upward ground face's two thermal states.
 
     Temperature has final axis (sunlit, shaded); history and layer profiles
     append a trailing sample axis. Groups have a static soil method and wall
     layer layout. A wall uses the supplied slab's steady initial profile.
+    ``bottom_temperature`` (K) is the method-2 bottom of soilBottomBoundary = fixedTemperature (2026-12-09 方法选项
+    决定 #7); None keeps the initial sunlit temperature (only used by the fixed boundary).
     """
     s = resolve(variant, settings, ("fe",), "initialize_history")
     if soil_method not in (0, 1, 2):
@@ -65,6 +67,8 @@ def initialize_history(temperature, sunlit_fraction, *, soil_method=0, wall_slab
         n = len(soil_physics.column_edges()) - 1   # 2026-12-08 公式统一（规范 §1.17）：统一土柱 17 层
         profile = jnp.broadcast_to(temperature[..., None], temperature.shape + (n,))
         bottom = temperature[..., 0]
+        if bottom_temperature is not None:
+            bottom = jnp.broadcast_to(jnp.asarray(bottom_temperature, dtype=temperature.dtype), bottom.shape)
     if wall_slab is not None:
         slab_profile = jax.vmap(wall_slab.steady_profile)(temperature.reshape(-1)).reshape(
             temperature.shape + (wall_slab.cells,))

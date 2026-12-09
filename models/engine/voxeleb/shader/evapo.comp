@@ -343,9 +343,12 @@ void main()
                 }
                 float cs, rhos, lamb, referenceMoisture;
                 localSoilThermal(bufferId, bioId, typeId, cs, rhos, lamb, referenceMoisture);
+                // 2026-12-09 方法选项（决定 #7）：soilBottomBoundary（methodOptions.z），fixedTemperature 取材质 Tsoil。
                 Soilheatflux(ToldProfile, localSoilMoisture(bufferId, bioId), Tc - 273.15,
                              Gst, TnewProfile, dtime, cs, rhos, lamb,
-                             soilSets[bioId].SatWater, referenceMoisture);
+                             soilSets[bioId].SatWater, referenceMoisture,
+                             int(fluidParameters.methodOptions.z + 0.5) == UE_SOIL_BOTTOM_FIXED_TEMPERATURE,
+                             soilBottomTemperatureC(soilSets[bioId].Tsoil));
             }
         }// if soil
 

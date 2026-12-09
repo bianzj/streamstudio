@@ -60,9 +60,12 @@ std::vector<double> columnStart(const std::vector<double>& profile, double tempe
 //         上边界通过 rhs[0] 与对角项同时引入（见下面注释）。
 // 步骤 3：Thomas 算法前消去 + 回代；返回 [surface, 各层节点温度]。
 // Backward-Euler finite volumes: Dirichlet surface, zero-flux bottom.
-std::vector<double> columnProfile(const std::vector<double>& old, double surface, double conductivity,
-                                  double capacity, const std::vector<double>& layers, double dt)
+// 2026-12-09 方法选项（决定 #7）：material.fixedBottom 时下边界为固定温度（Dirichlet，soilBottomBoundary = fixedTemperature）：
+// 最底节点（3 m）取 material.bottomTemperature（NaN 时保持其上一步的值，即起转初值）。零通量（缺省）时逐位不变。
+std::vector<double> columnProfile(const std::vector<double>& old, double surface, const ThermalMaterial& material,
+                                  const std::vector<double>& layers, double dt)
 {
+    const double conductivity = material.conductivity, capacity = material.volumetricCapacity;
     const size_t count = layers.size();
     if (count == 0) return {surface};
     std::vector<double> conductance(count), storage(count);
@@ -84,6 +87,14 @@ std::vector<double> columnProfile(const std::vector<double>& old, double surface
         diagonal[index] = storage[index] + above + below;
         rhs[index] = storage[index] * old[index + 1];
     }
+    if (material.fixedBottom && count > 1) {
+        // Dirichlet bottom: the last unknown is the prescribed deep temperature.
+        const double bottom = std::isfinite(material.bottomTemperature) ? material.bottomTemperature : old[count];
+        lower[count - 1] = 0.0;
+        upper[count - 1] = 0.0;
+        diagonal[count - 1] = 1.0;
+        rhs[count - 1] = bottom;
+    }
     rhs[0] += conductance[0] * surface;
     for (size_t index = 1; index < count; ++index) {
         const double multiplier = lower[index] / diagonal[index - 1];
@@ -103,7 +114,7 @@ std::vector<double> columnProfile(const std::vector<double>& old, double surface
 // 模块：用三个锚点温度初始化土柱剖面：地表 surface、ERA5 第 1 层（0-7 cm，锚在 3.5 cm）
 //       level1、第 2 层（7-28 cm，锚在 17.5 cm）level2；锚点之间线性插值，
 //       17.5 cm 以下保持 level2。当前 app/image.cpp 以同一数值调用（均匀土柱）。
-void initializeColumn(std::vector<double>& profile, double surface, double level1, double level2)
+void initializeColumn(std::vector<double>& profile, double surface, double level1, double level2, double bottom)
 {
     const std::vector<double>& layers = sharedColumnLayers();
     constexpr double kLevel1Depth = 0.035;   // ERA5 soil temperature level 1: 0-7 cm
@@ -114,10 +125,14 @@ void initializeColumn(std::vector<double>& profile, double surface, double level
         return level2;
     };
     profile.assign(layers.size() + 1, surface);
+    double total = 0.0;
+    for (const double layer : layers) total += layer;
     double depth = 0.0;
     for (size_t index = 0; index < layers.size(); ++index) {
         depth += layers[index];
         profile[index + 1] = at(depth);
+        // 2026-12-09 方法选项（决定 #7）：固定深层温度时线性过渡到底部的 bottom（缺省 NaN 时不变）。
+        if (std::isfinite(bottom) && total > 0.0) profile[index + 1] += (bottom - at(total)) * (depth / total);
     }
 }
 
@@ -170,8 +185,8 @@ double depthHeatFlux(double temperature, const SoilThermalState& state, double d
         // changing. The implicit column is linear in that boundary value, so two solves give G(T) exactly.
         const std::vector<double>& layers = sharedColumnLayers();
         const std::vector<double> old = columnStart(state.profile, state.profile.front(), layers.size() + 1);
-        const std::vector<double> zero = columnProfile(old, 0.0, material.conductivity, material.volumetricCapacity, layers, dt);
-        const std::vector<double> unit = columnProfile(old, 1.0, material.conductivity, material.volumetricCapacity, layers, dt);
+        const std::vector<double> zero = columnProfile(old, 0.0, material, layers, dt);
+        const std::vector<double> unit = columnProfile(old, 1.0, material, layers, dt);
         const double response = unit[1] - zero[1];   // d(node 1)/d(surface)
         const double conduction = material.conductivity / layers[0];
         const double storage = material.volumetricCapacity * 0.5 * layers[0] / dt;
@@ -212,7 +227,7 @@ void advanceThermalState(double temperature, SoilThermalState& state, double dtS
         const std::vector<double>& layers = sharedColumnLayers();
         const size_t nodes = layers.size() + 1;
         const std::vector<double> old = columnStart(state.profile, temperature, nodes);
-        state.profile = columnProfile(old, temperature, material.conductivity, material.volumetricCapacity, layers, dt);
+        state.profile = columnProfile(old, temperature, material, layers, dt);
         state.depthCached = false;
     }
 }

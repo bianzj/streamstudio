@@ -252,10 +252,13 @@ ResistancesT<T> aerodynamicResistances(const EnergySurface& surface, const Forci
     // 土 above + rws + rbs）；分段上限 maxResistance 仍由这里施加（库不含上限）。
     const T above = ad::min(rai + rar + rac, cap);
     const T boundary = ue::canopyLeafBoundaryResistance(surface.leafWidth, windLeaf, lai);
-    result.leaf = ad::value(boundary) <= cap ? T(ue::leafPathResistanceGround(above, lai, surface.leafWidth, windLeaf))
+    // 2026-12-09 方法选项（决定 #6）：canopyResistanceNetwork = scope 时用 SCOPE 的 (LAI+1) 放大网络（共用库
+    // scopeLeafResistanceGround / scopeSoilResistance）；ground（缺省）调用原来的两个函数，结果逐位不变。
+    const auto network = surface.canopyNetwork;
+    result.leaf = ad::value(boundary) <= cap ? T(ue::canopyLeafResistanceGround(network, above, lai, surface.leafWidth, windLeaf))
                                              : T(ue::soilPathResistance(above, cap, 0.0));
     const T soilPath = soilProfile + surface.aero.soilBoundary;
-    result.soil = ad::value(soilPath) <= cap ? T(ue::soilPathResistance(above, soilProfile, surface.aero.soilBoundary))
+    result.soil = ad::value(soilPath) <= cap ? T(ue::canopySoilResistance(network, above, lai, soilProfile, surface.aero.soilBoundary))
                                              : T(ue::soilPathResistance(above, cap, 0.0));
     result.ustar = ad::value(ustar);
     result.displacement = ad::value(displacement);
@@ -741,7 +744,10 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
         return -surface.soilHeatFraction * 4.0 * surface.ground.emissivity * kSigma * std::pow(temperature, 3.0);
     };
     Solution solution;
-    double inverse = std::isfinite(state.inverseObukhov) ? state.inverseObukhov : 0.0;
+    // 2026-12-09 方法选项（决定 #1）：stabilityCorrection = false → 中性：1/L 恒为 0（ψ = 0），目标 1/L 取 0（稳定度残差恒 0），
+    // 不进入 1/L 括号法；联合后备里 1/L 也固定为 0。缺省 true 时下面各处与原来逐位相同。
+    const bool neutral = !surface.stabilityCorrection;
+    double inverse = neutral ? 0.0 : (std::isfinite(state.inverseObukhov) ? state.inverseObukhov : 0.0);
     double target = 0.0;
     bool closed = false, stabilityClosed = false;
     int iterations = 0;
@@ -765,6 +771,19 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
         const double u = std::max(ustarValue, 1e-8);
         return factor * std::max(kStabilityAbsTol + kStabilityRelTol * std::abs(estimateTarget),
                                  std::abs(buoyancyCoefficient) * kGustTolerance / (u * u * u));
+    };
+    // 2026-12-09（方法选项“另外一并做”，与 VoxelEB / FacetEB 一致，scratch/param-audit/formula-ve-conv-report.md §4）：
+    // 1/L 收敛判据 = 原 ζ 型容差（kStabilityAbsTol + 2 %），或 H 空间容差（|b|ΔH/u*³）且“符号一致”：sign(1/L)·H ≤ ΔH/4
+    // （不动点上 1/L 与 −H 同号，允许 ΔH/4 的显热噪声）或近中性 |ζ| = |(z − d)/L| ≤ 0.1。没有这条保护时 u* 很小、
+    // H(1/L) ≈ 0 的节点上任何稳定的 1/L 都“满足”H 判据，迭代可能停在错误的稳定支。只用于判断收敛（评分 scoreEstimate 不变）。
+    const auto stabilityClosedAt = [&](double estimateTarget, double ustarValue, double factor) {
+        const double error = std::abs(inverse - estimateTarget);
+        if (error <= factor * (kStabilityAbsTol + kStabilityRelTol * std::abs(estimateTarget))) return true;
+        const double u = std::max(ustarValue, 1e-8);
+        if (!(error <= factor * std::abs(buoyancyCoefficient) * kGustTolerance / (u * u * u))) return false;
+        const double signedSensible = inverse >= 0.0 ? solution.sceneSensible : -solution.sceneSensible;
+        const double height = std::max(solution.aero.height - solution.aero.displacement, 1e-3);
+        return signedSensible <= 0.25 * kGustTolerance * factor || std::abs(inverse * height) <= 0.1;
     };
     const auto saveEstimate = [&]() {
         return std::array<double, 6>{state.leafSunlit, state.leafShaded, state.soilSunlit, state.soilShaded,
@@ -809,8 +828,8 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
         const double ustar = std::max(solution.aero.ustar, 1e-8);
         // 步骤 2a：1/L 的 Monin–Obukhov 目标值 -κ g H / (ρ cp Ta u*³)，只用场景显热 H；
         //         收敛 = 组分残差、阵风显热残差与 1/L 残差同时在容差内。
-        target = buoyancyCoefficient * solution.sceneSensible / std::pow(ustar, 3.0);
-        stabilityClosed = std::abs(inverse - target) <= stabilityTolerance(target, ustar, 1.0);
+        target = neutral ? 0.0 : buoyancyCoefficient * solution.sceneSensible / std::pow(ustar, 3.0);
+        stabilityClosed = stabilityClosedAt(target, ustar, 1.0);
         const double score = scoreEstimate(target);
         if (score < bestScore) {
             best = saveEstimate();
@@ -875,7 +894,7 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
         relax = previousError * error < 0.0 ? std::max(kStabilityRelaxMin, relax * kStabilityRelaxShrink) : std::min(kStabilityRelax, relax * kStabilityRelaxGrow);
         previousError = error;
         inverse = std::clamp(inverse + relax * error, -kMaxInverseObukhov, kMaxInverseObukhov);
-        if (bracketFallback && iteration + 1 == std::max(1, surface.maxIterations)) {  // original budget exhausted without closure
+        if (bracketFallback && !neutral && iteration + 1 == std::max(1, surface.maxIterations)) {  // original budget exhausted without closure
             bracketMode = true;
             limit = iteration + 1 + kBracketBudget * std::max(1, surface.maxIterations);
             snapshot = saveEstimate();  // The ordinary iteration's final estimate.
@@ -889,10 +908,10 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
     const auto finalEvaluation = [&]() {
         fluxes(surface, forcing, shortwave, szaDeg, sunlit, inverse, density, dtSeconds, state.sceneSensible, state, solution);
         const double ustar = std::max(solution.aero.ustar, 1e-8);
-        const double finalTarget = buoyancyCoefficient * solution.sceneSensible / std::pow(ustar, 3.0);
+        const double finalTarget = neutral ? 0.0 : buoyancyCoefficient * solution.sceneSensible / std::pow(ustar, 3.0);
         finalError = inverse - finalTarget;
         const double score = scoreEstimate(finalTarget);
-        stabilityClosed = std::abs(finalError) <= stabilityTolerance(finalTarget, ustar, 2.0);
+        stabilityClosed = stabilityClosedAt(finalTarget, ustar, 2.0);
         closed = std::isfinite(score) && stabilityClosed && solution.maxResidual <= kResidualThreshold &&
                  solution.gustResidual <= 2.0 * kGustTolerance;
         return score;
@@ -944,11 +963,12 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
             scale[k] = 10.0;
         }
         lower[n - 2] = -1e6; upper[n - 2] = 1e6; scale[n - 2] = 100.0;
-        lower[n - 1] = -kMaxInverseObukhov; upper[n - 1] = kMaxInverseObukhov;
+        lower[n - 1] = neutral ? 0.0 : -kMaxInverseObukhov; upper[n - 1] = neutral ? 0.0 : kMaxInverseObukhov;
         scale[n - 1] = std::max(std::abs(inverse), 0.1);
         int evaluations = 0;
         const auto residuals = [&](const std::array<double, 6>& x, std::array<double, 6>& r) {
             unpack(x);
+            if (neutral) inverse = 0.0;  // 2026-12-09 决定 #1：中性时 1/L 固定为 0，最后一个残差只约束 x = 0
             fluxes(surface, forcing, shortwave, szaDeg, sunlit, inverse, density, dtSeconds, state.sceneSensible, state, solution);
             ++evaluations;
             const auto& f = solution.fluxes;
@@ -956,7 +976,7 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
             if (leaves) { r[k++] = f.leafSunlit.residual; r[k++] = f.leafShaded.residual; }
             r[k++] = f.soilSunlit.residual; r[k++] = f.soilShaded.residual;
             r[k++] = solution.sceneSensible - x[n - 2];
-            r[k++] = solution.sceneSensible + coefficient * std::pow(std::max(solution.aero.ustar, 1e-8), 3.0) * x[n - 1];
+            r[k++] = neutral ? x[n - 1] : solution.sceneSensible + coefficient * std::pow(std::max(solution.aero.ustar, 1e-8), 3.0) * x[n - 1];
             double sum = 0.0;
             for (int i = 0; i < n; ++i) sum += r[i] * r[i];
             return std::isfinite(sum) ? sum : std::numeric_limits<double>::infinity();

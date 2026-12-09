@@ -125,6 +125,7 @@ declination = [0.006918, -0.399912, 0.070257, -0.006758, 0.000907, -0.002697, 0.
 [common.param.aero]
 cd = 0.2                                 # Raupach 冠内风速衰减的拖曳系数 n = cd·LAI/(2κ²)；H:src/facetrt/energyphysics.h:338 cd；H:shader/global.glsl:169 CD；S:physics/energy.h:37（2026-11-28 统一：hs 原为 0.3，与 SCOPE / TiRT 的 0.2 一致；待定 T1 已决）
 g1_form = "inverse_sqrt"                 # G1 = U_h/u* = max(g1_min, (cssoil + cr·LAI/2)^−0.5)（Raupach 1994）；"sqrt" 为旧式 max(g1_min, sqrt(cssoil + cd·LAI/2))；H:energyphysics.h:359；H:aeresist.comp:534,714；S:physics/energy.cpp:256（2026-11-28 统一：hs 原为 "sqrt"）
+heat_roughness_kb = 0.0                  # 裸地/不透水面整体阻抗的 kB⁻¹ 覆盖：≤ 0 = 公式（heatRoughnessMethod = formula）；> 0 = 常数（heatRoughnessMethod = constant，工程 heatRoughnessKb，缺省 ln 10，上限 25）。2026-12-09 方法选项（决定 #2）：原只在 st.param.aero，fe/ve 未读工程 control.heatRoughnessKb；现三引擎共用，由 io 按方法键写入
 
 [common.param.unified]
 # 2026-12-08 公式统一（规范 §0、§1，scratch/param-audit/formula-spec.md）：统一公式库的全部常数。
@@ -158,6 +159,7 @@ ustar_min_kb = 0.01
 kb_min = 0.0
 kb_max = 25.0
 kb_fallback = 2.302585092994046          # 非有限输入的回退 ln10
+kb_constant_default = 2.302585092994046  # 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod = constant 无值时的 kB⁻¹（2.3026 = ln 10，同 kb_fallback）；上限同 kb_max = 25
 yang_reynolds = 70.0                     # Yang et al. 2008 JAMC 47:276：z0h = (70ν/u*)·exp(−β u*^½ |T*|^¼)
 yang_beta = 7.2                          # s^½ m^-½ K^-¼（2002 原为 10，2008 改为 7.2）
 yang_tstar_min = 1.0e-12                 # K；2026-12-08：|T*|^¼ 写成 max(|T*|, 1e-12)^¼（H = 0 时导数有限，三种语言相同）
@@ -182,6 +184,8 @@ lambda_p_max = 0.99
 urban_height_min = 0.1
 urban_z0_min = 0.01
 urban_z0_max = 5.0
+rule_of_thumb_displacement = 0.7         # 2026-12-09 方法选项（决定 #3）：urbanRoughnessMethod = ruleOfThumb，Grimmond & Oke 1999 d = 0.7h
+rule_of_thumb_roughness = 0.1            # z0 = 0.1h（夹到 [urban_z0_min, urban_z0_max]）
 street_width_min = 0.1
 masson_decay = 0.25                      # U_can = (2/π)·exp(−0.25 h/W)·U_top
 # §1.7 DOE-2（EnergyPlus）与 TARP 自然对流
@@ -218,6 +222,12 @@ prata_xi = 46.5
 prata_a = 1.2
 prata_b = 3.0
 swinbank = 5.31e-13
+brutsaert_sky_a = 1.24                   # 2026-12-09 方法选项（决定 #4）：Brutsaert 1975 ε = 1.24·(e/T)^(1/7)（e hPa）
+brutsaert_vapour_min = 0.01              # hPa，e 下限（c9dd762 forcing_metadata.cpp:761 原式）
+unsworth_a = 0.70                        # 2026-12-09 方法选项（决定 #5）：Unsworth & Monteith 1975 ε(θ) = a + b·ln(u·secθ)
+unsworth_b = 0.090
+sky_secant_max = 10.0                    # secθ 截断（θ ≤ 84.26°，地平线附近有界）
+sky_emissivity_min = 0.1                 # 归一化用半球发射率的下限（上限 1）
 # §1.13 Ball–Berry
 tetens_a = 6.107
 tetens_b = 7.5
@@ -277,11 +287,31 @@ max_films = 6                            # k = 1..6 水膜 Poisson 混合；S:ph
 
 [common.method]
 air_density = "virtual_temperature"      # 节点湿空气密度 ρ = p(1 − 0.378·e/p)/(R_d·T)；H:facetrtcore.cpp:7395-7397（GPU 经 pc.rho）；H:global.glsl:133 RHOA（由 ubom.meteo 计算）；H:src/voxeleb/command.cpp:211 nodeAirDensity；S:energy.cpp:86-94（2026-11-28 统一：fe 原 "dry_ideal_gas" P/(287.05·T)，ve 原 "constant" 1.2047）
+# 2026-12-09 方法选项（决定 #1–#13，scratch/param-audit/method-options-decisions.md）：三引擎与工程同名同值同默认（键名即
+# 工程键名：st temperature.energy.*，fe/ve control.* / light.* / scene.background.* / Soil 材质 params.*）。取值表、整数编码与
+# 旧值别名只在 streamjax.physics.unified_exchange.OPTIONS（= C++ unified_exchange.h 第 0b 节）；工程读取见
+# streamjax.core.method_options。每个键的第一个取值为推荐（即此处缺省），其余为备选或隐藏。未实现 / 无效取值回退推荐值并警告。
+# 旧 toml 键名只作别名读取（core.settings.KEY_ALIASES）：fe/ve method.stability_correction、method.vegetation_temperature_method
+# （0/1）、common method.soil_resistance、st method.soil_thermal（moisture）、method.soil_heat、hs/st param.shortwave_split.mode。
+stabilityCorrection = true               # #1 true（MOST，推荐）| false（中性 ψ = 0，隐藏）；工程还可写 "prescribedL"（只 ve 旧工程：取给定 L；StreamJAX 无给定 L → 中性并警告）。原 fe/ve method.stability_correction，st 原无此键（总是 MOST）
+heatRoughnessMethod = "formula"          # #2 formula（推荐：裸土/冰雪 Yang 2008，水面 Brutsaert，其他 Kanda 2007）| constant（备选：用 heatRoughnessKb，缺省 kb_constant_default = ln 10，上限 kb_max = 25 夹并警告；st 地类表 heatRoughnessKbConstant）；只写正数 heatRoughnessKb 而无方法键 → constant
+urbanRoughnessMethod = "macdonald"       # #3 macdonald（推荐，Macdonald 1998 λp/λf）| ruleOfThumb（备选，Grimmond & Oke 1999 d = 0.7h、z0 = 0.1h）
+longwaveFallback = "prata"               # #4 缺测 L↓ 的晴空回退：prata（推荐，Prata 1996）| brutsaert（备选，Brutsaert 1975）| swinbank（隐藏）| none（隐藏：st 缺 L↓ 报错；fe/ve 视为 prata 并警告）；无湿度时 prata/brutsaert 退到 Swinbank 并警告
+skyAngularModel = "isotropic"            # #5 isotropic（推荐）| angular（备选：Unsworth & Monteith 1975，归一到半球积分 = L↓）；只影响方向成像的反射天空项，EB 的 L↓ 不变
+canopyResistanceNetwork = "ground"       # #6 ground（推荐，地面面积串联）| scope（隐藏，SCOPE (LAI+1) 网络）
+soilBottomBoundary = "zeroFlux"          # #7 zeroFlux（推荐）| fixedTemperature（隐藏，Dirichlet；只对 soilHeatMethod = depth 有效：fe/ve 取材质 Tsoil，st 取 deepSoilTemperature）
+soilResistanceMethod = "sellers"         # #8 sellers（推荐，Sellers 1992 rss = exp(8.206 − 4.255θ/θs)）| constant（备选：st soilResistance.value、fe/ve 材质 rss）。原 common method.soil_resistance；工程旧键 st soilResistance.method、fe/ve 材质 rssMethod
+soilThermalMethod = "johansen"           # #9 johansen（推荐，随含水量）| constant（备选）。原 st method.soil_thermal = "constant"（与引擎缺省 moisture 不符，已改）；工程旧键 st soilThermal（moisture = johansen）、fe/ve 材质 thermalMethod
+soilHeatMethod = "surface"               # #10 surface（推荐：st 7 h 表面热历史；fe/ve 方法 1 半无限历史）| depth（备选：17 层 0–3 m 土柱，下边界见 soilBottomBoundary）| direct（隐藏：G = ratio·Rn）。原 st method.soil_heat；工程旧键 fe/ve control.soilTemperatureMethod 与材质 params.method（0 direct、1 surface、2 depth）
+photosynthesisModel = "collatz"          # #11 collatz（推荐，SCOPE biochemical）| md12（备选，Farquhar/MD12；st 未实现 → collatz 并警告）。原 fe/ve method.vegetation_temperature_method（0/1）
+diffuseSplit = "erbs"                    # #12 erbs（推荐：逐节点，有实测直散列时用实测，否则 Erbs 1982）| fixed（备选：st diffuseFraction（缺省 0.2）、fe/ve light.direct）。原 hs/st param.shortwave_split.mode = "fixed"；st 旧 diffuseFraction = −1 → erbs、0–1 → fixed；st RT 模式没有短波输入，始终用固定比例
+soilEmissivityModel = "hapke"            # #13 hapke（推荐）| constant（备选）；fe/ve 旧键 scene.background.heterogeneityEnabled / backgroundHeterogeneity（Hapke / None）；fe/ve 强度 angularEffectStrength 为隐藏参数（缺省 0.5，constant → 0）
+# #14 indoorHeatTransferCoefficient：只有数值，单一定义 [common.param.unified] indoor_convection = 7.69（原 fe.param.wall.indoor_coefficient_default 重复同值，已删除，旧键作别名）
 
 # ============================================================================
 # hs：HiStream 两个后端（fe、ve）共用
 # ============================================================================
-soil_resistance = "sellers"               # 2026-12-08 公式统一（规范 §1.14）：三引擎缺省 Sellers rss = exp(8.206 − 4.255θ/θs)；"constant" 可选（原 st.method.soil_resistance，st 缺省原为 constant）
+# 2026-12-09 方法选项（决定 #8）：soil_resistance（原 common.method，"sellers"）改名 [common.method] soilResistanceMethod。
 
 [hs.const]
 # gravity（原 9.81）与 photon_divisor（原 119.7117122）2026-11-28 统一后与 st 相同，已移到 common.const。
@@ -289,7 +319,7 @@ pi_engine = 3.1415926                    # 光学用的 7 位 π（calctav、BSM
 
 [hs.param.shortwave_split]               # H:src/base/shortwave_split.h；solar_constant_erbs / orbital_factor / all_diffuse_below_cos_sza 2026-11-28 统一后见 common
 dni_limit = false
-mode = "fixed"                           # :45-53；fixed 模式的直射比例由工程给出（缺省值未读）
+# 2026-12-09 方法选项（决定 #12）：mode = "fixed" 已删除，改为 [common.method] diffuseSplit（缺省 erbs）；fixed 的直射比例由工程 light.direct 给出
 
 [hs.param.terrain]                       # H:src/base/terrain_environment.h:26–37,66–74
 air_enabled = false
@@ -368,7 +398,7 @@ memory_slowest_seconds = 3.15e8          # 最慢模态 1/(10 年)；H:functions
 memory_fastest_factor = 30.0             # 最快模态 30/(history_nodes·dt)；H:functions.glsl:1923
 # 2026-12-08 公式统一：dry_moisture, resistance_moisture_floor 已删除（删除 θ < 0.03 时 LE = 0 的干土截断与 ve 的 rss·θref/θ 缩放，改为 Sellers，规范 §1.14）。
 tir_reflectance_default = 0.05           # 非 BSM 材料的平坦 TIR 反射率；H:src/base/compo.cpp:473
-fixed_resistance = 200.0                 # 2026-12-08 公式统一（规范 §1.14）：method.soil_resistance = "constant" 时的材料 rss 缺省（H:fileio_json.cpp:799）
+fixed_resistance = 200.0                 # 2026-12-08 公式统一（规范 §1.14）：method.soilResistanceMethod = "constant" 时的材料 rss 缺省（H:fileio_json.cpp:799）
 saturated_moisture_default = 0.45       # 2026-12-08 公式统一（规范 §1.14）：Sellers 的 θs 缺省（材料 saturatedMoisture 可改）
 
 # 2026-12-08 公式统一：[hs.param.bsm] 整节已删除（合并到 [common.param.bsm]，规范 §1.12）。
@@ -521,10 +551,11 @@ reference_temperature = 298.15           # η = η25·(1 + γ·(T − 298.15))�
 
 [fe.param.wall]
 indoor_temperature_default = 297.15      # 墙体室内气温缺省（make_slab）；2026-12-08 参数统一：原 295.15，改为城市 T5 / FacetEB 墙体回退 24 ℃
-indoor_coefficient_default = 7.69        # 2026-12-08 公式统一：Robin 边界 h_in = 7.69（ISO 6946 Rsi = 0.13；原 8），规范 §1.18
+# 2026-12-09 方法选项（决定 #14）：indoor_coefficient_default（7.69）已删除，室内换热系数 indoorHeatTransferCoefficient 的缺省只在
+# [common.param.unified] indoor_convection（= C++ kIndoorConvection）；旧键作别名读取
 
 [fe.param.soil]
-# 2026-12-08 公式统一：column_edges, column_lower_boundary 已删除（方法 2 土柱统一为 1 cm × 1.3 到 3 m、零通量底（[common.param.unified] column_*；原 12 层 Dirichlet），规范 §1.17）。
+# 2026-12-08 公式统一：column_edges, column_lower_boundary 已删除（方法 2 土柱统一为 1 cm × 1.3 到 3 m、零通量底（[common.param.unified] column_*；原 12 层 Dirichlet），规范 §1.17）。2026-12-09 方法选项（决定 #7）：Dirichlet 底恢复为隐藏选项 [common.method] soilBottomBoundary = "fixedTemperature"（取材质 Tsoil）。
 wall_edge_fractions = [0.0, 0.025, 0.07, 0.15, 0.3, 0.5, 0.7, 0.85, 0.93, 0.975, 1.0] # H:energyphysics.h:158
 wall_max_layers = 6                      # H:energyphysics.h:160
 
@@ -603,8 +634,8 @@ collatz_ci_max_iterations_exact = 80     # JAX ci_mode="exact"；diffinv 原代�
 # 1/L 的收敛容差：未读（maximumStabilityChange 以 z/L 计，H:facetrtcore.cpp:7916）
 
 [fe.method]
-vegetation_temperature_method = 0        # 0 Collatz，1 Farquhar；H:facetrtcore.cpp:6027-6029
-stability_correction = true              # 2026-12-08 公式统一：三个引擎缺省都开 MOST（原 false），规范 §1.23
+# 2026-12-09 方法选项（决定 #1、#11）：vegetation_temperature_method（0）、stability_correction（true）改名为
+# [common.method] photosynthesisModel（collatz）、stabilityCorrection（true），旧键作别名读取。
 thermal_history = "remap"                # H:facetrtcore.cpp:6524-6528
 soil_full_history = false                # soilInertiaHistory 缺省 0（不用记忆模态）；H:facetrtcore.cpp:6032
 # 2026-12-08 公式统一：collatz_g0 已删除（Ball–Berry 三引擎同一个自洽解（ue.ball_berry_solve），规范 §1.13）。
@@ -826,10 +857,10 @@ exact_relaxation = 0.5
 lidf_max_iterations = 100000             # H:shader/lidf_common.h
 
 [ve.method]
-vegetation_temperature_method = 0        # 0 → biochemical.comp（Collatz/SCOPE），1 → biochemical_m12.comp；H:src/voxeleb/pipeline.cpp:99-102
+# 2026-12-09 方法选项（决定 #1、#11）：vegetation_temperature_method（0 → biochemical.comp，1 → biochemical_m12.comp）与
+# stability_correction 改名为 [common.method] photosynthesisModel、stabilityCorrection，旧键作别名读取。
 # 2026-12-08 公式统一：collatz_g0 已删除（Ball–Berry 三引擎同一个自洽解，规范 §1.13）。
 o2_source = "meteo"                      # ubom.meteo.Oa；H:biochemical.comp:270
-stability_correction = true              # 2026-12-08 公式统一：三个引擎缺省都开 MOST（原 false）；legacy 中性 ψ 只在显式关掉时用，规范 §1.23
 # air_density：2026-11-28 统一为湿空气（原 "constant" 1.2047），见 common.method。
 area_basis = "one_side_per_face"         # 叶片单侧、每面；budget 里 ×2；H:evapo.comp:154-156；H:budget.comp:379-392
 
@@ -925,8 +956,8 @@ meinel_transmission = 0.7              # S:physics/shortwave.cpp:55
 meinel_exponent = 0.678                # S:physics/shortwave.cpp:55
 erbs_kt_max = 1.2                       # S:physics/shortwave.cpp:130
 dni_limit = true                         # enforceSolarLimit 缺省 true；S:energy.h:88
-diffuse_fraction = 0.2                   # 缺省 0.2；−1 为 Erbs；S:energy.h:87
-mode = "fixed"
+diffuse_fraction = 0.2                   # diffuseSplit = fixed 时的漫射比例（工程 temperature.energy.diffuseFraction，缺省 0.2）；S:energy.h:87
+# 2026-12-09 方法选项（决定 #12）：mode = "fixed" 已删除，改为 [common.method] diffuseSplit（缺省 erbs，原 st 缺省固定 0.2）
 
 [st.param.aero]
 # cd（0.2）2026-11-28 统一后见 common.param.aero；cr 与 g1_form 同见 common
@@ -935,7 +966,7 @@ canopy_height_min = 0.1                 # S:physics/energy.cpp:224
 reference_height_margin_min = 0.1       # S:physics/energy.cpp:235
 wind_min = 0.05                          # minWindSpeed；S:energy.h:38
 max_segment_resistance = 400.0           # 每段阻抗上限；S:energy.h:39
-heat_roughness_kb = 0.0                  # 2026-12-08 公式统一：≤ 0 表示用公式（裸土 Yang 2008）；> 0 为显式覆盖（energy.heatRoughnessKb / 地类表），原缺省 2.3，规范 §1.4
+# heat_roughness_kb：2026-12-09 方法选项（决定 #2）移到 [common.param.aero]（同名同值 0.0，三引擎共用）
 sparse_lai = 0.5                         # LAI < 0.5 时 smoothstep 向裸土过渡；S:energy.cpp:72,147-157
 leaf_resistance_form = "ground"          # above + 70/LAI·sqrt(w/uz0)；通量按地面面积；S:energy.cpp:286-293
 
@@ -1095,8 +1126,9 @@ first_node_dt = 3600.0
 initial_temperature = "t2m"              # 起点 2 m 气温
 
 [st.method]
-soil_thermal = "constant"               # constant | moisture；S:app/config.cpp:464-466
-soil_heat = "surface"                    # surface（7 h 历史）| depth（2 m 土柱）| direct；S:energy.h:90
+# 2026-12-09 方法选项（决定 #9、#10）：soil_thermal（原 "constant"，与引擎缺省 moisture 不符）、soil_heat 改名为
+# [common.method] soilThermalMethod（johansen）、soilHeatMethod（surface：7 h 表面热历史；depth：17 层 0–3 m 土柱，
+# 原注释“2 m 土柱”已过时；direct：G = ratio·Rn），旧键与旧值 moisture 作别名读取。
 temperature_method = "robust"            # robust | direct；S:energy.h:91
 # 2026-12-08 公式统一：soil_resistance, collatz_g0 已删除（soil_resistance 移到 common.method（缺省 sellers）；Ball–Berry 统一自洽解，规范 §1.13/§1.14）。
 # air_density = "virtual_temperature"（S:energy.cpp:86-94）2026-11-28 起三个引擎相同，见 common.method。

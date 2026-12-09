@@ -91,14 +91,17 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelrtIO> &modelio)
     // drops every periodic branch; with them the crossing limit is a
     // compile-time constant, so the periodic and non-periodic code paths of
     // a call site are no longer both kept.
-    struct PeriodicSpecData { VkBool32 enabled; int32_t limit; };
+    // 2026-12-09 方法选项（决定 #5）：特化常量 2 = SKY_ANGULAR_MODEL（sky_angular.glsl，control.skyAngularModel 编码）。
+    struct PeriodicSpecData { VkBool32 enabled; int32_t limit; int32_t skyAngularModel; };
     const PeriodicSpecData periodicData{
         modelio->periodicNeighborCount > 0 ? VK_TRUE : VK_FALSE,
-        std::clamp<int32_t>(modelio->periodicNeighborCount, 0, 20)};
-    const VkSpecializationMapEntry periodicEntries[2] = {
+        std::clamp<int32_t>(modelio->periodicNeighborCount, 0, 20),
+        static_cast<int32_t>(modelio->skyAngularModel)};
+    const VkSpecializationMapEntry periodicEntries[3] = {
         {0, offsetof(PeriodicSpecData, enabled), sizeof(VkBool32)},
-        {1, offsetof(PeriodicSpecData, limit), sizeof(int32_t)}};
-    const VkSpecializationInfo periodicSpecialization{2, periodicEntries, sizeof(PeriodicSpecData), &periodicData};
+        {1, offsetof(PeriodicSpecData, limit), sizeof(int32_t)},
+        {2, offsetof(PeriodicSpecData, skyAngularModel), sizeof(int32_t)}};
+    const VkSpecializationInfo periodicSpecialization{3, periodicEntries, sizeof(PeriodicSpecData), &periodicData};
 
     // 步骤 4：逐阶段加载 SPIR-V、绑定特化常量并创建计算管线。
     //         着色器模块创建管线后即可销毁（成功与失败路径都销毁）。

@@ -1332,13 +1332,18 @@ LightXml FileIO::readLightXML(TiXmlNode *geometryNode, Mode mode){
             if (text) lightxml.shortwaveIrradiance = std::clamp(
                 static_cast<float>(std::atof(text)), 0.0f, 2000.0f);
         }
-        // Missing element = legacy fixed split (old projects stay unchanged).
-        // 步骤 4：散射比例模式 diffuseFractionMode（解析见 shortwave_split::parseMode）；
-        // 缺省为固定比例，保证旧工程结果不变。
-        lightxml.diffuseFractionMode = shortwave_split::kModeFixed;
-        if (sonExists("diffuseFractionMode", pEle->ToElement())) {
-            const char* text = pEle->FirstChildElement("diffuseFractionMode")->GetText();
-            if (text) lightxml.diffuseFractionMode = shortwave_split::parseMode(text);
+        // 步骤 4：散射比例模式。2026-12-09 方法选项（决定 #12）：新标签 diffuseSplit（erbs | fixed），旧标签
+        // diffuseFractionMode 作别名（共用库 parseOption）；都没有时 erbs（原缺省 fixed，与 JSON 同一有意的默认变化）。
+        lightxml.diffuseFractionMode = stream::unified::optionCode(stream::unified::DiffuseSplit::erbs);
+        for (const char* tag : {"diffuseSplit", "diffuseFractionMode"}) {
+            if (!sonExists(tag, pEle->ToElement())) continue;
+            const char* text = pEle->FirstChildElement(tag)->GetText();
+            const auto parsed = stream::unified::parseOption<stream::unified::DiffuseSplit>(text ? text : "");
+            if (parsed.fellBack)
+                std::cerr << "stream-engine: warning: <Light> " << tag << " = \"" << (text ? text : "")
+                          << "\" is not erbs or fixed; using erbs\n";
+            lightxml.diffuseFractionMode = stream::unified::optionCode(parsed.value);
+            break;
         }
         // 步骤 5：直射/散射分配。给出 directScatteringRatio 时，direct=k、diffuse=1-k，太阳温度固定为 6000 K；
         // VoxelEB 同时记录 Esun/Esky 文件名（esunFileName/eskyFileName）。
@@ -1419,9 +1424,23 @@ SettingXml FileIO::readSettingXML(TiXmlNode *controlNode, Mode mode){
         settingxml.spectralAccelerationWidth = std::clamp(
             requiredChildInt(controlNode, "spectralAccelerationWidth", "<Control>"), 1, 1000);
     }
+    // 2026-12-09 方法选项（决定 #1）：true(1) | false(0) | prescribedL。false = 纯中性；只有 prescribedL 时 VoxelEB
+    // 才取 <AeroCond> 的 L（原 0 即取 L）。数值写法按原规则 > 0.5 为开。
     if (sonExists("stabilityCorrection", controlNode->ToElement())) {
-        const char* text = controlNode->FirstChildElement("stabilityCorrection")->GetText();
-        settingxml.stabilityCorrection = text != nullptr && std::atof(text) > 0.5;
+        const char* raw = controlNode->FirstChildElement("stabilityCorrection")->GetText();
+        const std::string text = raw ? raw : "";
+        auto parsed = stream::unified::parseOption<stream::unified::StabilityCorrection>(text);
+        if (parsed.fellBack) {
+            char* end = nullptr;
+            const double number = std::strtod(text.c_str(), &end);
+            if (end != text.c_str())
+                parsed.value = number > 0.5 ? stream::unified::StabilityCorrection::on : stream::unified::StabilityCorrection::off;
+            else
+                std::cerr << "stream-engine: warning: <Control> stabilityCorrection = \"" << text
+                          << "\" is not true, false or prescribedL; using true\n";
+        }
+        settingxml.stabilityCorrection = parsed.value == stream::unified::StabilityCorrection::on;
+        settingxml.stabilityPrescribedL = parsed.value == stream::unified::StabilityCorrection::prescribedL;
     }
     if (controlNode->FirstChildElement("urbanBuildingHeight") || controlNode->FirstChildElement("urbanStreetWidth"))
         settingxml.urbanCanyon = urban::canyonGeometry(
@@ -2083,7 +2102,8 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
     }
 
     int rowIndex = 0;
-    int badRows = 0, kelvinRows = 0, airRepaired = 0, pressureRepaired = 0, negativeClamped = 0, longwaveFilled = 0;
+    int badRows = 0, kelvinRows = 0, airRepaired = 0, pressureRepaired = 0, negativeClamped = 0, longwaveFilled = 0,
+        longwaveSwinbank = 0;
     const auto fixedMeteo = [](float value) { return std::isfinite(value) ? value : 0.0f; };
     // 步骤 3：逐行读节点（7 个数值：t Ta ea p u Rin Rli）；问题行按上面的规则修补并计数；空行跳过。
     while (std::getline(infile, line))
@@ -2118,10 +2138,15 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
             }
             // 2026-12-08 公式统一（规范 §1.11）：向下长波缺测（非有限、负或 0）时不再让 VoxelEB 报错，按晴空回退：
             // 有水汽压时 Prata 1996，否则 Swinbank（共用库 clearSkyLongwave，与 FacetEB、STREAM 同一函数）。
+            // 2026-12-09 方法选项（决定 #4）：回退式按 control.longwaveFallback（prata | brutsaert | swinbank；none 读取时已换
+            // 成 prata 并警告）；无湿度时 prata/brutsaert 退到 Swinbank 并计数警告。
             if (!(mi.Rli > 0.0f)) {
-                mi.Rli = static_cast<float>(stream::unified::clearSkyLongwave(
-                    vapourMeasured ? double(mi.ea) : -1.0, double(mi.Ta) + 273.15));
+                const auto filled = stream::unified::clearSkyLongwave(
+                    static_cast<stream::unified::LongwaveFallback>(m_pVoxelebXml->settingxml.longwaveFallback),
+                    vapourMeasured ? double(mi.ea) : -1.0, double(mi.Ta) + 273.15);
+                mi.Rli = static_cast<float>(filled.value);
                 ++longwaveFilled;
+                if (filled.fellBack) ++longwaveSwinbank;
             }
         }
         mi.sm = sm;
@@ -2169,8 +2194,13 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
                   << ",\"negativeClamped\":" << negativeClamped << "}" << std::endl;
     }
     if (longwaveFilled) {
+        const auto method = static_cast<stream::unified::LongwaveFallback>(m_pVoxelebXml->settingxml.longwaveFallback);
         std::cerr << "stream-engine: warning: " << longwaveFilled << " meteorology row(s) without downwelling longwave (Rli <= 0) in "
-                  << meteofile << "; clear-sky estimate used (Prata 1996, Swinbank without humidity; no clouds)\n";
+                  << meteofile << "; clear-sky estimate used (longwaveFallback = " << stream::unified::optionName(method)
+                  << "; no clouds)\n";
+        if (longwaveSwinbank)
+            std::cerr << "stream-engine: warning: " << longwaveSwinbank
+                      << " of them without humidity; Swinbank (1963) used instead\n";
     }
     // 节点数取实际读到的行数。
     n_node = static_cast<int>(meteos.size());

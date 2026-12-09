@@ -1815,10 +1815,13 @@ float soilColumnThickness(int i)
     return 3.0 - total;
 }
 
+// 2026-12-09 方法选项（决定 #7）：soilBottomBoundary。fixedBottom = false（zeroFlux，推荐）同上；true（fixedTemperature，
+//   隐藏）时最深单元经半层距离连到 3 m 处的固定温度 bottomC（°C，材质 Tsoil；Noah/Noah-MP 的 TBOT 做法，
+//   c9dd762 FacetEB energyphysics.h 的原 Dirichlet 离散）。
 void Soilheatflux(in float Tprofile[SOIL_COLUMN_LAYERS], float moisture, float Tsi,
                   inout float G, inout float T[SOIL_COLUMN_LAYERS], float dtime,
                   float cs, float rhos, float lambdas, float saturatedWater,
-                  float referenceMoisture)
+                  float referenceMoisture, bool fixedBottom, float bottomC)
 {
     float timestep = max(dtime, 1.0);
     float conductivity = max(lambdas, 1.0e-6);
@@ -1836,6 +1839,11 @@ void Soilheatflux(in float Tprofile[SOIL_COLUMN_LAYERS], float moisture, float T
         float storage = capacity * dz[i] / timestep;
         float rhs = storage * Tprofile[i] + (i == 0 ? up * Tsi : 0.0);
         float diagonal = storage + up + down;
+        if (fixedBottom && i + 1 == SOIL_COLUMN_LAYERS) {
+            float bottom = conductivity / (0.5 * dz[i]);
+            diagonal += bottom;
+            rhs += bottom * bottomC;
+        }
         if (i > 0) {
             diagonal -= up * P[i - 1];
             rhs += up * Q[i - 1];
@@ -1852,14 +1860,21 @@ void Soilheatflux(in float Tprofile[SOIL_COLUMN_LAYERS], float moisture, float T
 //       与 Soilheatflux 使用完全相同的容量、网格与时间步（供牛顿迭代的斜率）。
 float soilHeatFluxSurfaceDerivative(float moisture, float dtime,
                                    float cs, float rhos, float lambdas,
-                                   float saturatedWater, float referenceMoisture)
+                                   float saturatedWater, float referenceMoisture, bool fixedBottom)
 {
     float previous[SOIL_COLUMN_LAYERS], response[SOIL_COLUMN_LAYERS];
     for(int i = 0; i < SOIL_COLUMN_LAYERS; ++i) previous[i] = 0.0;
     float derivative = 0.0;
+    // 线性系统：单位响应取底温 0（固定底温只贡献常数项，不影响斜率）。
     Soilheatflux(previous, moisture, 1.0, derivative, response, dtime,
-                 cs, rhos, lambdas, saturatedWater, referenceMoisture);
+                 cs, rhos, lambdas, saturatedWater, referenceMoisture, fixedBottom, 0.0);
     return derivative;
+}
+
+// 2026-12-09 方法选项（决定 #7）：固定底温（°C）= 材质 Tsoil；> 150 视为 K（与木材分支同一规则）。
+float soilBottomTemperatureC(float tsoil)
+{
+    return tsoil > 150.0 ? tsoil - 273.15 : tsoil;
 }
 
 // 模块：soilMemoryMode —— 土壤方法 1 的“指数和”记忆核：用 SOIL_MEMORY_MODES 个指数项近似

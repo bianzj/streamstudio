@@ -57,6 +57,26 @@ int main()
                 conduction.state.profileC.front() < conduction.state.sunlitK - 273.15f, "top soil layer must warm towards the surface");
         require(std::abs(conduction.state.profileC.back() - initial.profileC.back()) < 1.0e-3f, "zero-flux deep layer should not change within one step");
 
+        // 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature。底温等于土柱初温时一步内与零通量几乎相同；
+        // 底温比土柱冷 10 K 时最深层向底温冷却，表面解几乎不变（3 m 深处的边界在一步内传不到表面）。
+        {
+            SoilMaterial fixedMaterial = material;
+            fixedMaterial.fixedBottom = true;
+            const auto same = solveSoilNode(day, fixedMaterial, initial);
+            require(same.converged && std::abs(same.state.sunlitK - conduction.state.sunlitK) < 1.0e-4f &&
+                    std::abs(same.state.profileC.back() - conduction.state.profileC.back()) < 1.0e-4f,
+                    "fixed bottom at the column temperature must match the zero-flux solution");
+            fixedMaterial.deepTemperatureC = initial.profileC.back() - 10.0f;
+            const auto colder = solveSoilNode(day, fixedMaterial, initial);
+            std::cout << "day method2 fixed bottom -10 K: sunlit " << colder.state.sunlitK << " K, bottom layer "
+                      << colder.state.profileC.back() << " C (zero flux " << conduction.state.profileC.back() << " C)\n";
+            require(colder.converged && colder.state.profileC.back() < conduction.state.profileC.back() - 1.0e-4f &&
+                    colder.state.profileC.back() > fixedMaterial.deepTemperatureC,
+                    "fixed bottom temperature must cool the deepest layer towards it");
+            require(std::abs(colder.state.sunlitK - conduction.state.sunlitK) < 1.0e-3f,
+                    "a 3 m bottom boundary must not change the surface within one step");
+        }
+
         auto extreme = day;
         extreme.absorbedDirectShortwave = 15000.0f;
         const auto nonConverged = solveSoilNode(extreme, material, initial);

@@ -411,8 +411,10 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
             density = static_cast<float>(thermal.volumetricCapacity / (std::max)(double(soil.cs), 1.0));
         }
     }
+    // 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature → 土柱底部固定为材质 Tsoil。
     const SoilMaterial material{soil.method, 1.0f - fixed.at(spectralBase + shortwaveBands).reflectance,
-        surfaceResistance, moisture, soil.cs, density, conductivity, soil.Tsoil};
+        surfaceResistance, moisture, soil.cs, density, conductivity, soil.Tsoil,
+        project.settingxml.soilBottomBoundary == static_cast<int>(stream::unified::SoilBottomBoundary::fixedTemperature)};
 
     float directAbsorption = 0.0f, diffuseAbsorption = 0.0f;
     for (std::size_t band = 0; band < shortwaveBands; ++band) {

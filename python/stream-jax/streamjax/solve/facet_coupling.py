@@ -382,7 +382,7 @@ def couple_with_stability(graph, batches, sunlit_fraction, sky, columns: FacetCo
     l0 = jnp.broadcast_to(jnp.asarray(initial_inverse_l, dtype=start.dtype), jnp.shape(columns.area))
     leaf_mask, ground_mask = (jnp.broadcast_to(jnp.asarray(mask, dtype=bool), (facets,))
                               for mask in (leaf_aero_mask, ground_aero_mask))
-    enabled = jnp.asarray(s["method.stability_correction"] if enabled is None else enabled, dtype=bool)
+    enabled = jnp.asarray(s["method.stabilityCorrection"] if enabled is None else enabled, dtype=bool)
     fixed_gust = gust_speed
 
     def evaluate(t, inverse_l, warm, *, advance, gust=0.0):

@@ -35,7 +35,7 @@
 // 本模块是纯函数，既被浏览器（gui）引用，也被 server.mjs / server/stream 引用，不要引入 fs 或 DOM。
 
 import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, normalizeMeteoPath, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
-import { SCENE_FALLBACKS, SKY_TEMPERATURE } from './param-defaults.js'
+import { METHOD_OPTIONS, SCENE_FALLBACKS, SKY_TEMPERATURE, methodDefault } from './param-defaults.js'
 
 // 统一工程格式常量：UNIFIED_FORMAT 为 format 字段取值，IMAGE_FOLDER 为 STREAM 影像子目录名。
 export const UNIFIED_FORMAT = 'stream-studio-project'
@@ -60,6 +60,13 @@ const cleanNumber = (value, fallback) => Number(numeric(value, fallback).toFixed
 // 经纬度保留 9 位小数（约 0.1 mm）；原先与其他量一样截到 6 位（约 0.1 m），每次保存都会改动用户输入（2026-12-05）。
 const cleanCoordinate = (value, fallback) => Number(numeric(value, fallback).toFixed(9))
 const trimPath = (value) => String(value ?? '').trim().replace(/^"|"$/g, '')
+// 2026-12-09 方法选项（决定 #12）：天空 / 光照节的直散拆分：新键 diffuseSplit，旧键 diffuseFractionMode（fixed | erbs）为别名，
+//   都缺时取 fallback（缺省 erbs）。
+const skyDiffuseSplit = (sky, fallback = methodDefault('diffuseSplit')) => {
+  const value = METHOD_OPTIONS.diffuseSplit.values.includes(sky?.diffuseSplit) ? sky.diffuseSplit
+    : sky?.diffuseFractionMode === 'erbs' || sky?.diffuseFractionMode === 'fixed' ? sky.diffuseFractionMode : fallback
+  return METHOD_OPTIONS.diffuseSplit.values.includes(value) ? value : methodDefault('diffuseSplit')
+}
 
 // 保存时保留不认识的字段（2026-12-05）：脚本或新版本写进工程的自定义顶层键、配置节（如 voxelization）、
 // folders 的额外目录，原先在“旧工程 ↔ 统一工程”转换里被静默丢掉。
@@ -220,7 +227,9 @@ export function normalizeUnified(value = {}) {
         diffuse: cleanNumber(sky.diffuse, configuration.light.diffuse),
         skyTemperature: cleanNumber(sky.skyTemperature, configuration.light.skyTemperature),
         shortwaveIrradiance: cleanNumber(sky.shortwaveIrradiance, configuration.light.shortwaveIrradiance ?? 0),
-        diffuseFractionMode: (sky.diffuseFractionMode ?? configuration.light.diffuseFractionMode) === 'erbs' ? 'erbs' : 'fixed'
+        // 2026-12-09 方法选项（决定 #12）：共享层天空的直散拆分键名改为 diffuseSplit（erbs | fixed，缺省 erbs）；
+        //   旧键 diffuseFractionMode 只作别名读取，不再写出。
+        diffuseSplit: skyDiffuseSplit(sky, configuration.light.diffuseSplit)
       },
       atmosphere: { ...configuration.atmosphere, ...object(shared.atmosphere) },
       observation: {
@@ -252,7 +261,10 @@ function mergeSceneEngine(base, source) {
   next.mode = ['eVoxelEB', 'eFacetEB', 'eFacetRT', 'eVoxelRT', 'eRaytracing'].includes(input.mode) ? input.mode : base.mode
   next.scene = { ...base.scene, ...object(input.scene) }
   next.sensor = { ...base.sensor, ...object(input.sensor) }
-  next.control = { ...base.control, ...object(input.control) }
+  // 2026-12-09 方法选项：缺省底里的方法键（soilHeatMethod 等）不参与合并——否则旧工程的旧键（soilTemperatureMethod = 2 等）
+  //   会被缺省的新键盖掉；方法键由随后的 normalizeProject（sceneMethodSettings）按“新键 > 旧键别名 > 推荐值”统一给出。
+  const baseControl = Object.fromEntries(Object.entries(base.control).filter(([key]) => !(key in METHOD_OPTIONS) && key !== 'heatRoughnessKb'))
+  next.control = { ...baseControl, ...object(input.control) }
   next.meteo = { ...base.meteo, ...object(input.meteo) }
   next.meteo.path = normalizeMeteoPath(next.meteo.path)
   next.fluid = { ...base.fluid, ...object(input.fluid) }
@@ -359,7 +371,8 @@ function sharedFromScene(project, previous, suppliedScene) {
       diffuse: cleanNumber(light.diffuse, SCENE_FALLBACKS.diffuseFraction),
       skyTemperature: cleanNumber(light.skyTemperature, SKY_TEMPERATURE.default),
       shortwaveIrradiance: cleanNumber(light.shortwaveIrradiance, 0),
-      diffuseFractionMode: light.diffuseFractionMode === 'erbs' ? 'erbs' : 'fixed'
+      diffuseSplit: skyDiffuseSplit(light),
+      diffuseFractionMode: undefined
     },
     atmosphere: { ...object(configuration.atmosphere) },
     observation: {
@@ -442,7 +455,7 @@ export function unifiedToSceneProject(unified) {
         diffuse: shared.sky.diffuse,
         skyTemperature: shared.sky.skyTemperature,
         shortwaveIrradiance: shared.sky.shortwaveIrradiance ?? 0,
-        diffuseFractionMode: shared.sky.diffuseFractionMode === 'erbs' ? 'erbs' : 'fixed'
+        diffuseSplit: skyDiffuseSplit(shared.sky)
       },
       sensor: { ...engine.sensor, vza: shared.observation.vza, vaa: shared.observation.vaa },
       control: {

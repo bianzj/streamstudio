@@ -5,6 +5,7 @@
 
 #include "urban_scene.h"
 #include "physics/brightness.h"
+#include "../physics/unified_exchange.h"  // kIndoorConvection = 7.69（indoorHeatTransferCoefficient 缺省）
 
 #include <cpl_json.h>
 
@@ -60,7 +61,9 @@ bool parseUrbanSpec(const CPLJSONObject& object, UrbanSpec& spec, std::string& p
         {"wallConductivity", &parsed.wallConductivity}, {"roofCapacity", &parsed.roofCapacity},
         {"wallCapacity", &parsed.wallCapacity}, {"roofThickness", &parsed.roofThickness},
         {"wallThickness", &parsed.wallThickness}, {"indoorTemperature", &parsed.indoorTemperature},
-        {"indoorConvection", &parsed.indoorConvection}};
+        // 2026-12-09 方法选项（决定 #14）：先读旧键 indoorConvection（别名），再读新键 indoorHeatTransferCoefficient，两者都写时新键为准。
+        {"indoorConvection", &parsed.indoorHeatTransferCoefficient},
+        {"indoorHeatTransferCoefficient", &parsed.indoorHeatTransferCoefficient}};
     for (const auto& item : numbers)
         if (!readNumber(object, item.key, *item.value, problem)) return false;
     for (const auto& [key, list] : {std::pair<const char*, std::vector<double>*>{"roofReflectance", &parsed.roofReflectance},
@@ -86,7 +89,8 @@ bool parseUrbanSpec(const CPLJSONObject& object, UrbanSpec& spec, std::string& p
         if (!(v > 0.0)) { problem = "屋顶、墙面的导热率、热容、厚度须为正"; return false; }
     if (!(parsed.indoorTemperature > 200.0 && parsed.indoorTemperature < 350.0)) { problem = "室内温度须在 200–350 K"; return false; }
     // 2026-12-08 公式统一（规范 §1.18）：室内 Robin 边界 h_in；不可用（非正 / 非有限 / 过大）时回退 7.69，不使整个城市参数失效。
-    if (!(parsed.indoorConvection > 0.0 && parsed.indoorConvection <= 1000.0)) parsed.indoorConvection = 7.69;
+    if (!(parsed.indoorHeatTransferCoefficient > 0.0 && parsed.indoorHeatTransferCoefficient <= 1000.0))
+        parsed.indoorHeatTransferCoefficient = stream::unified::kIndoorConvection;
     b.azimuth = std::fmod(std::fmod(b.azimuth, 360.0) + 360.0, 360.0);
     parsed.enabled = true;
     spec = parsed;

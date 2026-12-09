@@ -130,6 +130,12 @@ struct ThermalScene {
 // 模块：反射天空项的来源换算（宽带下行长波 → 等效黑体天空温度；RT 缺省的 Swinbank 估计）。
 // Equivalent sky temperature of a broadband downwelling longwave flux [W m-2]; NaN when the flux is not positive.
 double skyTemperatureFromLongwave(double longwave);
+// 2026-12-09 方法选项（决定 #5）：反射天空项按观测方向的等效天空温度。isotropic（缺省）：与 skyTemperatureFromLongwave
+// 逐位相同。angular：镜面方向（天顶角 = 观测天顶角 viewZenithDeg，水平面）的天空辐亮度 L(θ)（共用库 skyAngularRadiance，
+// Unsworth & Monteith 1975，归一到 ∫L cosθ dΩ = L↓）换成等效温度 (π·L(θ)/σ)^¼。airTemperatureK 为屏蔽高度气温（≤ 0 / NaN = 未知，
+// 用参考半球发射率 0.745）。只影响方向成像的反射天空项；能量平衡的 L↓ 不变。
+double skyTemperatureForView(double longwave, double viewZenithDeg, stream::unified::SkyAngularModel model,
+                             double airTemperatureK = -1.0);
 // Clear-sky downwelling longwave from the air temperature (Swinbank 1963, L↓ = 5.31e-13 Ta^6 W m-2); the RT
 // default when no L↓ is configured (the shaded component temperature stands in for the air temperature).
 double swinbankLongwave(double airTemperatureK);

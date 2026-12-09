@@ -84,6 +84,8 @@ struct InversionInputs {
     // FIX(2026-11-21 S-1): terrain fields of the thermal observation operator (same object as the imaging and the
     // assimilation); null = horizontal surface.
     const TerrainFields* terrain = nullptr;
+    // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时的屏蔽高度气温（K，EB 过境时刻强迫）；null = 未知（参考 ε_h）。
+    const std::vector<float>* skyAirTemperature = nullptr;
 };
 
 // 模块：反演结果。components 供成像使用（LSCT 无反演处保持背景）；summary 并入 scene_summary.json。

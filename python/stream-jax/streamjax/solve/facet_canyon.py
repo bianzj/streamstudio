@@ -284,7 +284,7 @@ def canyon_engine_sweep(graph, prepared, node, leaf_method, relaxation, settings
     indices, rho, tau, _ = _prepare(prepared.batches, len(fraction), prepared.temperature)
     boundary = node.boundary
     if boundary is not None:
-        enabled = jnp.asarray(settings["method.stability_correction"] if boundary.enabled is None else boundary.enabled)
+        enabled = jnp.asarray(settings["method.stabilityCorrection"] if boundary.enabled is None else boundary.enabled)
         masks = tuple(jnp.broadcast_to(jnp.asarray(mask, bool), (len(fraction),))
                       for mask in (boundary.leaf_aero_mask, boundary.ground_aero_mask))
         object_mask = True if role is None else urban_object_mask(role)

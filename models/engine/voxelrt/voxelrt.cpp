@@ -619,7 +619,8 @@ void Voxelrt::outputPos(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<Fil
                     fileio->m_pVoxelrtXml->atmospherexml,
                     modelio->waves[band], sensorHeight, skyZenith[pixel],
                     modelio->isTemperature,
-                    fileio->m_pVoxelrtXml->lightxml.skyTemperature);
+                    fileio->m_pVoxelrtXml->lightxml.skyTemperature,
+                    fileio->m_pVoxelrtXml->settingxml.skyAngularModel);  // 2026-12-09 方法选项（决定 #5）
             } else {
                 value = atmosphereCorrectOutputValue(
                     value, fileio->m_pVoxelrtXml->atmospherexml,

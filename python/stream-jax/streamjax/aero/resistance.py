@@ -28,6 +28,11 @@ from streamjax.physics import unified_exchange as ue
 X = jnp
 
 
+def _scope(s) -> bool:
+    """2026-12-09 方法选项（决定 #6）：canopyResistanceNetwork = scope（未知取值经库回退 ground）。"""
+    return ue.parse_option("canopyResistanceNetwork", s["method.canopyResistanceNetwork"])[0] == ue.CANOPY_SCOPE
+
+
 class Aero(NamedTuple):
     """FacetEB leaf and soil resistances with friction velocity and displaced height."""
     leaf_resistance: jnp.ndarray
@@ -89,7 +94,11 @@ def bare_heat_roughness_kb(z0m, ustar, air: ExchangeAir | None = None, override=
                        jnp.where(code == ue.KB_BRUTSAERT_SMOOTH, ue.kb_brutsaert_smooth(z0m, ustar, nu, xp=X),
                                  ue.kb_yang2008(z0m, ustar, h, rho, nu, xp=X)))
     if override is None:
-        return kb
+        # 2026-12-09 方法选项（决定 #2）：没有逐像元覆盖时取 param.aero.heat_roughness_kb（> 0 = heatRoughnessMethod
+        # constant，由 io 写入；fe/ve 的工程 control.heatRoughnessKb 走这里）
+        override = s["param.aero.heat_roughness_kb"]
+        if not override > 0.0:
+            return kb
     override = jnp.asarray(override)
     return jnp.where(override > 0.0, override, kb)
 
@@ -213,9 +222,12 @@ def _canopy_fe(reference_height, wind, height, lai, leaf_width, inverse_l, gust_
     z = jnp.maximum(reference_height, h + jnp.maximum(margin_min, margin_factor * h))
     core = canopy_core(z, u, h, area, inverse_l, s)
     width = jnp.maximum(width_min, leaf_width)
-    leaf_v = jnp.maximum(r_min, ue.leaf_path_resistance_per_leaf(core.above, area, width, core.leaf_wind, xp=X))
-    soil_v = jnp.maximum(r_min, ue.soil_path_resistance(core.above, core.soil_profile,
-                                                        s["param.raupach.soil_boundary_resistance"], xp=X))
+    # 2026-12-09 方法选项（决定 #6）：canopyResistanceNetwork（ground 推荐；scope = SCOPE (LAI+1) 放大，ue.canopy_*）
+    network = s["method.canopyResistanceNetwork"]
+    leaf_v = jnp.maximum(r_min, ue.canopy_leaf_resistance_per_leaf(network, core.above, area, width, core.leaf_wind,
+                                                                   xp=X))
+    soil_v = jnp.maximum(r_min, ue.canopy_soil_resistance(network, core.above, area, core.soil_profile,
+                                                          s["param.raupach.soil_boundary_resistance"], xp=X))
 
     # 2026-12-08 公式统一（规范 §1.4）：稀疏植被 smoothstep(LAI/0.5) 过渡（叶阻抗不混合；原 LAI ≤ 0.01 硬切换）
     x = jnp.clip(area / sparse_lai, 0.0, 1.0)
@@ -327,6 +339,13 @@ def _canopy_st(reference_height, wind, height, lai, leaf_width, inverse_l, gust_
     leaf = jnp.maximum(above + jnp.minimum(boundary, cap), resistance_floor)
     soil = jnp.maximum(above + jnp.minimum(core.soil_profile + s["param.raupach.soil_boundary_resistance"], cap),
                        resistance_floor)
+    if _scope(s):
+        # 2026-12-09 方法选项（决定 #6）：SCOPE (LAI+1) 网络（隐藏）：土 (LAI+1)(above + rws + rbs)，
+        # 叶（地面面积）[(LAI+1)·above + 70√(w/u)]/LAI（ue.scope_*，同 C++ scopeLeafResistanceGround）
+        below = jnp.minimum(core.soil_profile + s["param.raupach.soil_boundary_resistance"], cap)
+        leaf = jnp.maximum(ue.scope_leaf_resistance_ground(above, area, leaf_width, core.leaf_wind, xp=X),
+                           resistance_floor)
+        soil = jnp.maximum(ue.scope_soil_resistance(above, area, below, 0.0, xp=X), resistance_floor)
 
     # Only the ground path and diagnostics blend toward bare soil for sparse foliage.
     soil = weight * soil + (1.0 - weight) * bare_resistance

@@ -33,6 +33,7 @@ void prepareHostScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelrtIO>
     scene->n_sample = settings.n_sample;
     scene->heterogeneousVoxel = settings.heterogeneousVoxel;
     scene->periodicNeighborCount = settings.periodicNeighborCount;
+    scene->skyAngularModel = settings.skyAngularModel;  // 2026-12-09 方法选项（决定 #5）
     scene->skyboxEnabled = settings.skyboxEnabled;
     scene->acceleratedRadiationSolver = settings.acceleratedRadiationSolver;
     scene->collisionOrders = settings.voxelCollisionOrders;

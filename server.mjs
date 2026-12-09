@@ -156,7 +156,10 @@ function voxelEbNodeDiagnostics(outputDir, requestedNodes) {
       : {}
     const entry = { node, julianTime: report.julianTime, iterations: report.temperatureIterations,
       converged: report.convergenceStatus ? report.convergenceStatus === 'passed' : report.stateCommitted,
-      stateCommitted: report.stateCommitted, diagnosticFile, ...convergence }
+      stateCommitted: report.stateCommitted, diagnosticFile, ...convergence,
+      // 2026-12-09：开 MOST 时引擎在 50 轮内未闭合会做 1/L 括号法回退（迭代数可超过 50）；是否用了回退只看这个诊断字段，
+      //   不用“迭代数 == 预算”判断（formula-ve-conv-report.md §2.1）。关 MOST 或旧引擎没有该字段。
+      ...(Number.isFinite(report.stability?.bracketFallbackIterations) ? { bracketFallbackIterations: report.stability.bracketFallbackIterations } : {}) }
     if (!entry.stateCommitted) {
       failed.push(entry)
       break
@@ -5586,6 +5589,19 @@ async function api(request, response, url) {
         // 超过 maxUnconvergedFraction 的节点：引擎（2026-12-01 起）只标注、不中止；这里汇总成节点序号列表，界面据此提示“结果可疑”。
         const exceededNodes = (run.manifest.completed.nodes || [])
           .filter(node => node?.exceedsMaxUnconvergedFraction === true && Number.isInteger(node.node)).map(node => node.node)
+        // 2026-12-09：开 MOST 时的稳定度收敛控制（引擎诊断新字段，不用“迭代数 == 预算”推断）：FacetEB 节点记录
+        //   stabilityFrozenPhase（超出 iterationBudget 后冻结 1/L 只闭合温度）、iterationLimit、stabilityUnconvergedColumns；
+        //   VoxelEB stability.bracketFallbackIterations（1/L 括号法回退轮数）。只汇总并提示，不改变运行状态。
+        const stabilityFallbackNodes = [...(facetNodes || []), ...(voxelNodes?.completed || [])]
+          .filter(node => Number.isInteger(node?.node) && (node.stabilityFrozenPhase === true || Number(node.bracketFallbackIterations) > 0))
+          .map(node => ({ node: node.node,
+            ...(node.stabilityFrozenPhase === true ? { stabilityFrozenPhase: true, iterationLimit: node.iterationLimit, stabilityUnconvergedColumns: node.stabilityUnconvergedColumns } : {}),
+            ...(Number(node.bracketFallbackIterations) > 0 ? { bracketFallbackIterations: node.bracketFallbackIterations } : {}) }))
+        if (stabilityFallbackNodes.length) {
+          const facetFrozen = stabilityFallbackNodes.filter(node => node.stabilityFrozenPhase)
+          const voxelBracket = stabilityFallbackNodes.filter(node => node.bracketFallbackIterations > 0)
+          emit({ type: 'stdout', text: `稳定度收敛：${facetFrozen.length ? `${facetFrozen.length} 个节点超出耦合迭代预算后冻结 1/L 继续闭合温度（节点 ${facetFrozen.map(node => node.node + 1).join('、')}）` : ''}${facetFrozen.length && voxelBracket.length ? '；' : ''}${voxelBracket.length ? `${voxelBracket.length} 个节点用了 1/L 括号法回退（节点 ${voxelBracket.map(node => node.node + 1).join('、')}，最多 ${Math.max(...voxelBracket.map(node => node.bracketFallbackIterations))} 轮）` : ''}；是否收敛以各节点的收敛判据为准` })
+        }
         backendTracker.flush()
         const computeDevice = backendTracker.result()
         const diagnostics = {
@@ -5595,6 +5611,7 @@ async function api(request, response, url) {
           ...(engineFailed && hasResults ? { partialResults: true } : {}),
           ...(convergenceStoppedNode ? { convergenceStoppedNode } : {}),
           ...(exceededNodes.length ? { exceededNodes } : {}),
+          ...(stabilityFallbackNodes.length ? { stabilityFallbackNodes } : {}),
           ...(energyVerification?.status ? { energyVerification } : {}),
           ...(nativeVoxelEb || voxelNodes?.failed.length ? { failedNodes: voxelNodes.failed } : {}),
           ...(running.scenePostprocessTimeout ? { postprocessTimeout: running.scenePostprocessTimeout } : {}),

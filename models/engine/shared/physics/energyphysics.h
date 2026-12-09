@@ -135,11 +135,13 @@ inline void applySunlitStateTransfer(const SunlitStateTransfer& t, T& sunlit, T&
 // Backward Euler: C_i (T_i-new - T_i-old)/dt = q_upper - q_lower.
 // Eliminate the tridiagonal interior once per node, not once per EB iteration.
 // 2026-12-08 公式统一（规范 §1.17）：下边界零通量；bottomTemperature 参数保留（接口兼容），不再参与计算。
-inline SoilResponse soilResponse(const SoilProfile& previous, double /*bottomTemperature*/,
-                                 double conductivity, double volumetricCapacity, double dt) {
+// 2026-12-09 方法选项（决定 #7，soilBottomBoundary）：fixedBottom = true（fixedTemperature，隐藏选项）时最深单元经半层距离
+// 连到 3 m 处的固定温度 bottomTemperature（K，c9dd762 原 Dirichlet 离散）；缺省 false = 零通量（推荐，逐位同原式）。
+inline SoilResponse soilResponse(const SoilProfile& previous, double bottomTemperature,
+                                 double conductivity, double volumetricCapacity, double dt, bool fixedBottom = false) {
     // 步骤 1：参数必须为正且有限，否则直接抛错，避免静默产生 NaN。
     if (!(conductivity > 0 && volumetricCapacity > 0 && dt > 0) ||
-        !std::isfinite(conductivity + volumetricCapacity + dt))
+        !std::isfinite(conductivity + volumetricCapacity + dt) || (fixedBottom && !std::isfinite(bottomTemperature)))
         throw std::runtime_error("Invalid FacetEB soil thermal parameters");
     // 步骤 2：逐层组装三对角方程并前向消元；第 0 层的上邻是表面（取半个单元距离），
     // boundary[i] 记录 Ts 对该层方程右端的贡献系数。
@@ -149,12 +151,13 @@ inline SoilResponse soilResponse(const SoilProfile& previous, double /*bottomTem
         const double width = soilEdges[i + 1] - soilEdges[i];
         // up/down：与上/下相邻节点的导度；两单元中心间距为两侧半宽之和，首/末单元到边界取半宽。
         const double up = conductivity / (i ? .5 * (soilEdges[i + 1] - soilEdges[i - 1]) : .5 * width);
-        // 最深单元下边界零通量（规范 §1.17），down = 0。
-        const double down = i + 1 < soilLayers ? conductivity / (.5 * (soilEdges[i + 2] - soilEdges[i])) : 0.0;
+        // 最深单元下边界零通量（规范 §1.17），down = 0；固定底温时为到底边界的半宽导度。
+        const double down = i + 1 < soilLayers ? conductivity / (.5 * (soilEdges[i + 2] - soilEdges[i]))
+            : fixedBottom ? conductivity / (.5 * width) : 0.0;
         const double storage = volumetricCapacity * width / dt;
         diagonal[i] = storage + up + down;
         upper[i] = i + 1 < soilLayers ? -down : 0;
-        rhs[i] = storage * previous[i];
+        rhs[i] = storage * previous[i] + (fixedBottom && i + 1 == soilLayers ? down * bottomTemperature : 0.0);
         boundary[i] = i == 0 ? up : 0;
         if (i) {
             const double factor = -up / diagonal[i - 1];
@@ -355,7 +358,8 @@ struct BareSoilExchange {
 //        原为 LAI ≤ 0.01 硬切换。
 inline Aerodynamics aerodynamics(double referenceHeight, double wind, double height,
                                  double lai, double leafWidth, double inverseL = 0,
-                                 const BareSoilExchange& bareInput = {}) {
+                                 const BareSoilExchange& bareInput = {},
+                                 stream::unified::CanopyResistanceNetwork network = stream::unified::CanopyResistanceNetwork::ground) {
     namespace ue = stream::unified;
     // cd 冠层拖曳系数 0.2；cr、cssoil 为 Raupach (1994) 的粗糙元/基底拖曳系数。
     constexpr double kappa = physconst::kVonKarman, cd = .2, cr = .35, cssoil = .01;
@@ -394,9 +398,10 @@ inline Aerodynamics aerodynamics(double referenceHeight, double wind, double hei
     const double rac = scale * (profile(h) - profile(z0 + d));
     const double rws = scale * (profile(z0 + d) - profile(.01));
     // 步骤 7：阻抗网络（规范 §1.10）：共同路径 above；叶按单片叶面积，土壤按地面面积。
+    // 2026-12-09 方法选项（决定 #6）：network = scope 时为 SCOPE (LAI+1) 网络（共用库 canopy*Resistance 分派，ground 同原式）。
     const double above = rai + rar + rac;
-    const double leaf = std::max(1.0, ue::leafPathResistancePerLeaf(above, area, leafWidth, uz0));
-    const double soilCanopy = std::max(1.0, ue::soilPathResistance(above, rws, 10.0));
+    const double leaf = std::max(1.0, ue::canopyLeafResistancePerLeaf(network, above, area, leafWidth, uz0));
+    const double soilCanopy = std::max(1.0, ue::canopySoilResistance(network, above, area, rws, 10.0));
     if (!std::isfinite(leaf + soilCanopy)) throw std::runtime_error("Nonfinite FacetEB aerodynamic resistance");
     // 步骤 8：稀疏植被过渡（st smoothstep(LAI/0.5)）。
     const double x = std::clamp(area / 0.5, 0.0, 1.0), weight = x * x * (3.0 - 2.0 * x);

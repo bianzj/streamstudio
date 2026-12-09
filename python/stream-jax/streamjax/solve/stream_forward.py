@@ -6,6 +6,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 
 from streamjax.core.settings import resolve
+from streamjax.forcing.sky_longwave import sky_longwave_for_view
 from streamjax.forcing.spectral_bins import bin_spectrum, spectral_bins
 from streamjax.obs.band_response import band_response
 from streamjax.obs.optical import optical
@@ -152,6 +153,10 @@ def stream_forward(schedule: SpinupSchedule, surface: StreamSurface, forcing: St
             views = terrain_view(observation.sun_zenith_deg, observation.sun_azimuth_deg,
                                  observation.view_zenith_deg, observation.view_azimuth_deg, settings=s)
         sky_longwave = forcing.sky_down[-1] if observation.sky_longwave is None else observation.sky_longwave
+        # 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时反射天空项取观测方向的 π·L(θ)（Unsworth & Monteith
+        # 1975，归一到半球积分 = L↓；ε_h 用过境时刻气温）；isotropic（推荐）原样，EB 的 L↓ 不变（C++ skyTemperatureForView）
+        sky_longwave = sky_longwave_for_view(sky_longwave, observation.view_zenith_deg,
+                                             air_temperature=forcing.temperature[-1], settings=s)
         reference = dry if reference_surface_temperature else None
         thermal_result = thermal(state.temperature, surface.lai, None, None, None, leaf, soil,
                                  observation.thermal_wavelengths_nm, soil_reference_emissivity=reference,

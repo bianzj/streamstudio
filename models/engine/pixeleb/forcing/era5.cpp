@@ -386,9 +386,10 @@ const std::vector<std::string>& requiredVariables()
 
 // 作用：可选标准量：地表温度 skt（仅水体像元用）、土壤温度 stl1/stl2（模型已不再使用，仅保留兼容）、
 // 表层土壤水分 swvl1、地表位势 z（用于 DEM 高程订正）。
+// 2026-12-09 方法选项（决定 #7）：stl4（第 4 层土温，100–289 cm）用作土柱固定温度下边界的深层温度（soilBottomBoundary = fixedTemperature）。
 const std::vector<std::string>& optionalVariables()
 {
-    static const std::vector<std::string> names{"skt", "stl1", "stl2", "swvl1", "z"};
+    static const std::vector<std::string> names{"skt", "stl1", "stl2", "stl4", "swvl1", "z"};
     return names;
 }
 
@@ -589,7 +590,7 @@ double medianStep(const std::map<int64_t, int>& hours)
 // 步骤 1：读索引并决定元数据；步骤 2：读网格并判断经度是否全球环绕/0–360；
 // 步骤 3：逐文件校验（存在、字节数未变）并扫描；
 // 步骤 4：ERA5 原路径校验必需变量并计算 fullYear_；元数据路径校验变量名、记录间隔须为整小时。
-void Pack::open(const fs::path& index, const ForcingMetadata* metadata)
+void Pack::open(const fs::path& index, const ForcingMetadata* metadata, const std::string& longwaveFallback)
 {
     CPLJSONDocument document;
     if (!document.Load(utf8FromPath(index))) throw std::runtime_error("无法读取气象数据包索引：" + utf8FromPath(index));
@@ -605,6 +606,13 @@ void Pack::open(const fs::path& index, const ForcingMetadata* metadata)
         meta_ = resolveForcingMetadata(spec, fs::absolute(index).parent_path());
         meta_.origin = "pack";
     } else meta_ = forcingMetadataForProduct(indexProduct_);
+    {
+        // 2026-12-09 方法选项（决定 #4）：确定缺长波时的晴空式（运行配置优先，其次元数据旧键，缺省 prata）；none 且没有长波 → 报错。
+        // 调用方传入的元数据已按同一规则处理过时再调用一次结果相同。
+        ForcingIssues longwaveIssues;
+        applyLongwaveFallback(meta_, longwaveFallback, longwaveIssues);
+        if (!longwaveIssues.ok()) throw std::runtime_error(longwaveIssues.errorText() + "：" + utf8FromPath(index));
+    }
     if (meta_.station()) throw std::runtime_error("气象强迫元数据 \"" + meta_.name + "\" 是站点形态，不能用于网格数据包：" + utf8FromPath(index));
     // generic_：元数据不是恒等的 ERA5 布局时走标准化路径；ERA5-Land 仅在原路径下由
     // “短波为累计量（cumulative）”识别。
@@ -803,7 +811,7 @@ int64_t Pack::leadHours() const
 }
 
 // 作用：标准量 variable 在该数据包中能否得到。元数据路径下按通道声明判断：
-// 气压类型为 none 时 sp 由海拔估算，恒可得；长波缺失但声明了 brutsaert 回退时 strd 也可得。
+// 气压类型为 none 时 sp 由海拔估算，恒可得；长波缺失时按晴空式回退（longwaveFallback 不是 none）strd 也可得。
 bool Pack::available(const std::string& variable) const
 {
     if (!generic_) return sources_.count(variable) > 0;
@@ -812,7 +820,8 @@ bool Pack::available(const std::string& variable) const
     if (variable == "sp") return meta_.pressureType == "none" || !rawName("p").empty();
     if (variable == "u10" || variable == "v10") return meta_.windType == "components" ? !rawName("u").empty() && !rawName("v").empty() : !rawName("speed").empty();
     if (variable == "ssrd") return !rawName("sw").empty();
-    if (variable == "strd") return !rawName("lw").empty() || meta_.longwaveFallback == "brutsaert";
+    // 2026-12-09 方法选项（决定 #4）：任一晴空式（prata / brutsaert / swinbank）都可补长波；none 时必须有数据。
+    if (variable == "strd") return !rawName("lw").empty() || meta_.longwaveFallback != "none";
     if (variable == "skt") return !rawName("skt").empty();
     if (variable == "swvl1") return !rawName("swvl").empty();
     if (variable == "z") return !rawName("z").empty();

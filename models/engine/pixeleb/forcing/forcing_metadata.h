@@ -106,7 +106,11 @@ struct ForcingMetadata {
     std::string windConvention = "from";          // from | to
     double windHeight_m = 10.0;
     bool windHeightDeclared = false;
-    std::string longwaveFallback = "none";        // none | brutsaert（键名沿用；2026-12-08 起公式为 Prata 1996）
+    // 2026-12-09 方法选项（决定 #4）：缺长波时的晴空式 prata | brutsaert | swinbank | none（取值名同 stream::unified::LongwaveFallback）。
+    // 解析时只记元数据旧键 variables.longwaveDown.fallback（longwaveFallbackDeclared）；空串 = 未定，由 applyLongwaveFallback 定为
+    // 运行配置的 temperature.energy.longwaveFallback（优先）、元数据旧键或缺省 prata。
+    std::string longwaveFallback;
+    bool longwaveFallbackDeclared = false;
     // height correction
     std::string windMode = "log", temperatureMode = "none";
     double windTargetHeight_m = 10.0, temperatureTargetHeight_m = 2.0, roughness_m = 0.03, lapseRatePerM = 0.0065;
@@ -146,6 +150,10 @@ void checkForcingAgainstNames(const ForcingMetadata& metadata, const std::vector
                               ForcingIssues& issues);
 // Canonical metadata as JSON text (what the run records in scene_summary.json under temperature.forcing.metadata).
 std::string forcingMetadataSummaryJson(const ForcingMetadata& metadata);
+// 2026-12-09 方法选项（决定 #4）：定下 metadata.longwaveFallback。overrideName 非空（运行配置 temperature.energy.longwaveFallback，
+// canonical 名）时用它；否则用元数据旧键 variables.longwaveDown.fallback；都没有时 prata。结果为 none 而元数据没有声明长波
+// → issues 加一条错误（STREAM 的 none = 缺 L↓ 报错，保持原义）。之后 longwaveFallbackDeclared = true（再次调用结果不变）。
+void applyLongwaveFallback(ForcingMetadata& metadata, const std::string& overrideName, ForcingIssues& issues);
 
 // ---- conversions (shared by the readers) ----
 // Looks up a unit of a quantity class (temperature, pressure, fraction, relativeHumidity, speed, direction, power, energy,
@@ -160,6 +168,9 @@ double forcingPressureFromAltitude(double altitudeM);    // Pa, standard atmosph
 double forcingPressureFromSeaLevel(double seaLevelPa, double altitudeM, double airTemperatureK);  // Pa
 // 2026-12-08 公式统一（规范 §1.11）：晴空长波回退 Prata 1996（有水汽压）/ Swinbank（水汽压非有限），原 Brutsaert 1975。
 double forcingClearSkyLongwave(double airTemperatureK, double vapourPressureHPa);  // W m-2
+// 2026-12-09 方法选项（决定 #4）：按 method（prata | brutsaert | swinbank；none 与未知按 prata）计算；fellBack = 无湿度改用
+// Swinbank（或方法未知）。
+double forcingClearSkyLongwave(const std::string& method, double airTemperatureK, double vapourPressureHPa, bool& fellBack);
 // Channel of a standard quantity name (t2m, d2m, sp, u10, v10, ssrd, strd, skt, swvl1, z) as used by readers.
 bool forcingStandardQuantity(const std::string& name);
 

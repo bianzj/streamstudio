@@ -384,7 +384,9 @@ inline float atmosphereSkyOutputValue(const AtmosphereXml& settings,
                                       float sensorAltitudeMeters,
                                       float skyZenithDegrees,
                                       bool temperatureOutput,
-                                      float skyTemperatureKelvin = 250.0f)
+                                      float skyTemperatureKelvin = 250.0f,
+                                      int skyAngularModel = 0,
+                                      float airTemperatureKelvin = -1.0f)
 {
     const float wavelength = wavelengthNanometers > 0.0f && wavelengthNanometers <= 50.0f
         ? wavelengthNanometers * 1000.0f : wavelengthNanometers;
@@ -419,8 +421,17 @@ inline float atmosphereSkyOutputValue(const AtmosphereXml& settings,
         // 2026-12-08 公式统一（规范 §1.11）：删除经验方向天空（天顶发射率 0.72、按 cosθ 插值到地平线黑体），
         // 改为各向同性 Planck(T_sky)。T_sky 由调用方给出：有气象的 EB 为 (L↓/σ)^¼（与能量平衡同一 L↓），
         // RT 模式为工程 skyTemperature。2026-12-08 参数统一：T_sky 限幅 100–400 K。
-        radiance = atmospherePlanckRadiance(
-            wavelength, std::clamp(skyTemperatureKelvin, 100.0f, 400.0f));
+        const float skyKelvin = std::clamp(skyTemperatureKelvin, 100.0f, 400.0f);
+        radiance = atmospherePlanckRadiance(wavelength, skyKelvin);
+        // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时按天顶角分配，因子 = L(θ)/(L↓/π)
+        // （共用库 skyAngularRadiance，Unsworth & Monteith 1975，半球积分归一到 L↓ = σT_sky⁴）；isotropic 不变。
+        if (skyAngularModel == static_cast<int>(stream::unified::SkyAngularModel::angular)) {
+            const double longwave = stream::unified::skyLongwave(double(skyKelvin));
+            const double cosine = std::cos(double(std::clamp(skyZenithDegrees, 0.0f, 90.0f)) * 3.14159265358979323846 / 180.0);
+            radiance *= static_cast<float>(stream::unified::skyAngularRadiance(
+                longwave, cosine, stream::unified::SkyAngularModel::angular, double(airTemperatureKelvin)) /
+                (longwave / stream::unified::kPi));
+        }
     }
     return temperatureOutput
         ? atmosphereInversePlanckTemperature(wavelength, radiance) : radiance;

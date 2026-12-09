@@ -124,7 +124,7 @@
         "shortwaveDown": {"$ref": "#/$defs/channel"},
         "longwaveDown": {
           "allOf": [{"$ref": "#/$defs/channelFields"}],
-          "properties": {"fallback": {"enum": ["none", "brutsaert"]}}
+          "properties": {"fallback": {"enum": ["prata", "brutsaert", "swinbank", "none"], "deprecated": true, "description": "旧键，只作别名读取（大小写不敏感）：缺向下长波时的晴空估算方法。新工程写在运行配置 temperature.energy.longwaveFallback（缺省 prata），两者都写时以运行配置为准。见 docs/forcing-metadata.md 4.6。"}}
         },
         "precipitation": {"$ref": "#/$defs/channel"},
         "skinTemperature": {"$ref": "#/$defs/channel"},

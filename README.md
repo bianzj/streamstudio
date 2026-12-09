@@ -18,7 +18,7 @@ Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分�
 
 **参考实现原则**：Stream Studio 是业务产品，每项能力只放一个推荐实现，排第一、作默认，保证业务能跑；少数备选供用户选择，其余同步进来的代码只在代码和配置里保留，不在界面体现。多版本对比与算法研究在研究库 TIRT 与 LS4T 中进行，研究库有了更好的正向或逆向算法时再设为默认。LS4T 的代码用 `tools/sync-ls4t.py` 同步，不手工复制；引擎移植的 TIRT 物理用 [tools/tirt-parity/](tools/tirt-parity/) 逐项对照。旧配置里已去掉的选项不报错，会降级或换算，并写入 warning。
 
-仓库版本为 **2.2.0**。本地安装包及其验证范围见 [2.2.0 发布说明](docs/release-2.2.0.md)（上一版见 [2.1.0](docs/release-2.1.0.md)），2.2.0 之后的改动记在 [下一版变更草稿](docs/release-next-draft.md)。下方链接提供 GitHub 上的 2.0.1 安装包。
+仓库版本为 **2.3.0**。本地安装包及其验证范围见 [2.3.0 发布说明](docs/release-2.3.0.md)（上一版见 [2.2.0](docs/release-2.2.0.md)、[2.1.0](docs/release-2.1.0.md)），2.3.0 之后的改动记在 [下一版变更草稿](docs/release-next-draft.md)。下方链接提供 GitHub 上的 2.0.1 安装包。
 
 GitHub 下载：[2.0.1 Windows 安装程序、手册与案例包](https://github.com/bianzj/streamstudio/releases/tag/v2.0.1)。
 

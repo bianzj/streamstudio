@@ -36,6 +36,8 @@ export const FACET_INVERSION_PRIOR = Object.freeze({ default: 2, min: 1.05, max:
 // 2026-12-08 与 unify-3d 代理核对：fileio_json.cpp / facetrtcore.cpp 的缺键回退用同一组值）。
 export const SCENE_FALLBACKS = Object.freeze({
   directFraction: 0.8,
+  // 2026-12-09 方法选项（决定 #12）：0.2 只是 diffuseSplit = fixed（备选）时的固定散射比例；缺省直散拆分为 erbs
+  //   （逐节点：有实测直散列时用实测，否则 Erbs 1982），见 METHOD_OPTIONS.diffuseSplit。
   diffuseFraction: 0.2,
   referenceHeight: 15,         // 气象参考高度 m
   co2: 380,                    // ppm
@@ -74,23 +76,45 @@ export const SCENE_FALLBACKS = Object.freeze({
 export const FORMULA_DEFAULTS = Object.freeze({
   // 规范 §1.23：Monin–Obukhov 稳定度修正三个引擎缺省都开；旧工程缺字段也按开（与引擎缺键行为一致），显式 false 仍为中性。
   stabilityCorrection: true,
-  // 规范 §1.14：土壤表面阻抗方法 sellers（Sellers 1992，rss = exp(8.206 − 4.255·θ/θs)）| constant（材质 rss 常数）。
-  rssMethod: 'sellers',
-  rssMethods: Object.freeze(['sellers', 'constant']),
-  // 规范 §1.16：土壤热物性方法 johansen（λ、C 随含水量）| constant（材质 lambdas、cs·rhos 常数）。
-  thermalMethod: 'johansen',
-  thermalMethods: Object.freeze(['johansen', 'constant']),
+  // 2026-12-09 方法选项（决定 #8、#9）：土壤表面阻抗 / 热物性方法的键名统一为 soilResistanceMethod / soilThermalMethod，
+  //   取值与缺省见下方 METHOD_OPTIONS（旧键 rssMethod、thermalMethod、soilResistance.method、soilThermal 只作别名读取）。
   // 规范 §1.7：DOE-2 外表面粗糙度系数 R_f；0 = 按材质类别（一般/混凝土 1.52、玻璃/光伏 1.00、金属/车辆/船体 1.11）。
   roughnessMultiplier: 0,
   roughnessByCategory: Object.freeze({ general: 1.52, glass: 1.0, metal: 1.11 }),
   // 规范 §1.6：城市 Macdonald 形态参数（可选）。λp 未给出时引擎取 0.3（FacetEB 由几何推算），λf 未给出时取 λp。
   urbanPlanAreaIndex: 0.3,
-  // 规范 §1.4：裸土 kB⁻¹，0 = 按公式（Yang 2008 / Kanda 2007 / Brutsaert），> 0 为显式覆盖（上限 STREAM 20、FacetEB/VoxelEB 25）。
+  // 规范 §1.4：裸土 kB⁻¹。2026-12-09 方法选项（决定 #2）：由 heatRoughnessMethod（formula | constant）决定；
+  //   constant 的值为 heatRoughnessKb，三个引擎上限统一 25（超出夹到 25 并警告），constant 未给值时用 ln 10 = 2.302585092994046（与引擎共用库 kKbConstantDefault 相同）。
   heatRoughnessKb: 0,
+  heatRoughnessKbMax: 25,
+  heatRoughnessKbConstant: 2.302585092994046,
   // 规范 §1.17：深层土柱（STREAM depth、FacetEB/VoxelEB 方法 2）顶层 1 cm、逐层 ×1.3 加厚到 3 m，共 17 层，下边界零通量。
   soilColumnLayers: 17,
   soilColumnDepth: 3
 })
+
+// 2026-12-09 方法选项（C:\work\streamsim\scratch\param-audit\method-options-decisions.md）：三个引擎与界面共用的
+//   方法键、取值与默认。values 的第一个为推荐值（新工程与缺字段时的默认）；ui 为界面下拉里出现的取值（推荐 + 备选），
+//   其余取值为隐藏项（只在配置里，读旧工程时保留不丢）。各引擎的容器：STREAM temperature.energy.*，
+//   FacetEB/VoxelEB configuration.control.*（diffuseSplit 在 light，soilEmissivityModel 在 scene.background，
+//   soilResistanceMethod / soilThermalMethod 在 Soil 材质 params）。别名转换见 method-options.js。
+export const METHOD_OPTIONS = Object.freeze({
+  stabilityCorrection: Object.freeze({ values: Object.freeze([true, false, 'prescribedL']), ui: Object.freeze([true]) }),          // 决定 #1
+  heatRoughnessMethod: Object.freeze({ values: Object.freeze(['formula', 'constant']), ui: Object.freeze(['formula', 'constant']) }), // #2
+  urbanRoughnessMethod: Object.freeze({ values: Object.freeze(['macdonald', 'ruleOfThumb']), ui: Object.freeze(['macdonald', 'ruleOfThumb']) }), // #3
+  longwaveFallback: Object.freeze({ values: Object.freeze(['prata', 'brutsaert', 'swinbank', 'none']), ui: Object.freeze(['prata', 'brutsaert']) }), // #4
+  skyAngularModel: Object.freeze({ values: Object.freeze(['isotropic', 'angular']), ui: Object.freeze(['isotropic', 'angular']) }),   // #5
+  canopyResistanceNetwork: Object.freeze({ values: Object.freeze(['ground', 'scope']), ui: Object.freeze(['ground']) }),             // #6
+  soilBottomBoundary: Object.freeze({ values: Object.freeze(['zeroFlux', 'fixedTemperature']), ui: Object.freeze(['zeroFlux']) }),    // #7
+  soilResistanceMethod: Object.freeze({ values: Object.freeze(['sellers', 'constant']), ui: Object.freeze(['sellers', 'constant']) }), // #8
+  soilThermalMethod: Object.freeze({ values: Object.freeze(['johansen', 'constant']), ui: Object.freeze(['johansen', 'constant']) }),  // #9
+  soilHeatMethod: Object.freeze({ values: Object.freeze(['surface', 'depth', 'direct']), ui: Object.freeze(['surface', 'depth']) }),   // #10
+  photosynthesisModel: Object.freeze({ values: Object.freeze(['collatz', 'md12']), ui: Object.freeze(['collatz', 'md12']) }),         // #11
+  diffuseSplit: Object.freeze({ values: Object.freeze(['erbs', 'fixed']), ui: Object.freeze(['erbs', 'fixed']) }),                    // #12
+  soilEmissivityModel: Object.freeze({ values: Object.freeze(['hapke', 'constant']), ui: Object.freeze(['hapke', 'constant']) })       // #13
+})
+// 方法键的推荐（默认）值：values 的第一个。
+export const methodDefault = (key) => METHOD_OPTIONS[key].values[0]
 
 // 光谱缺 refTir 时的回退：BSM（土壤）0.045，其余 0.025（与引擎 fileio_json.cpp / facetrtcore.cpp / fileio.cpp 相同）。
 export const tirReflectanceFallback = (model) =>

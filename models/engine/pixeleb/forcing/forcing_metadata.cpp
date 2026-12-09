@@ -521,13 +521,24 @@ struct Parser {
             channel(o, "variables.shortwaveDown", radiation, "W m-2", "interval_mean", m.shortwaveDown);
         else missingVariable("shortwaveDown", "向下短波辐射，必需");
         if (const Json o = variables.GetObj("longwaveDown"); o.IsValid()) {
-            m.longwaveFallback = o.GetString("fallback", "none");
-            oneOf(m.longwaveFallback, {"none", "brutsaert"}, "variables.longwaveDown.fallback");
-            // 长波：没有 source 且选择 brutsaert 回退时视为“未声明”，由标准化层用晴空参数化代替
+            // 2026-12-09 方法选项（决定 #4）：fallback 是 temperature.energy.longwaveFallback 的旧键（别名），取值按共用库解析：
+            // prata | brutsaert（按字面 Brutsaert 1975）| swinbank | none；未知取值按 prata 并警告。没写时由 applyLongwaveFallback
+            // 决定（运行配置的 longwaveFallback，缺省 prata）。
+            if (const Json fallback = o.GetObj("fallback"); fallback.IsValid() && fallback.GetType() != Json::Type::Null) {
+                const std::string text = fallback.ToString();
+                const auto parsed = stream::unified::parseOption<stream::unified::LongwaveFallback>(text);
+                m.longwaveFallback = stream::unified::optionName(parsed.value);
+                m.longwaveFallbackDeclared = !stream::unified::detail::trimOption(text).empty();
+                if (parsed.fellBack)
+                    issues.warning("variables.longwaveDown.fallback = \"" + text + "\" 不是可用取值（prata、brutsaert、swinbank、none），已按 prata 计算");
+            }
+            // 长波：没有 source 且回退不是 none 时视为“未声明”，由标准化层用晴空参数化代替
             // （不含云，阴天偏低，docs/forcing-metadata.md 4.6）。
-            if (!o.GetObj("source").IsValid() && m.longwaveFallback == "brutsaert") m.longwaveDown.declared = false;
+            if (!o.GetObj("source").IsValid() && m.longwaveFallback != "none") m.longwaveDown.declared = false;
             else channel(o, "variables.longwaveDown", radiation, "W m-2", "interval_mean", m.longwaveDown);
-        } else missingVariable("longwaveDown", "向下长波辐射；没有数据时写 {\"fallback\": \"brutsaert\"}");
+        }
+        // 2026-12-09 方法选项（决定 #4）：没有 longwaveDown 不再在这里报错——缺长波时按 longwaveFallback（缺省 prata）晴空参数化并警告；
+        // 只有 longwaveFallback = none 时报错（applyLongwaveFallback）。
         // optional
         if (const Json o = variables.GetObj("skinTemperature"); o.IsValid())
             channel(o, "variables.skinTemperature", {"temperature"}, "K", "instant", m.skinTemperature);
@@ -765,6 +776,31 @@ double forcingClearSkyLongwave(double airTemperatureK, double vapourPressureHPa)
     return stream::unified::clearSkyLongwave(vapour, airTemperatureK);
 }
 
+// 2026-12-09 方法选项（决定 #4）：按 longwaveFallback 分派的晴空 L↓（共用库 ue::clearSkyLongwave(method, e, T)）。
+// brutsaert = Brutsaert 1975 ε = 1.24(e/T)^(1/7)（c9dd762 本文件原式）；无湿度时 prata / brutsaert 改用 Swinbank 并置 fellBack。
+double forcingClearSkyLongwave(const std::string& method, double airTemperatureK, double vapourPressureHPa, bool& fellBack)
+{
+    namespace ue = stream::unified;
+    const auto parsed = ue::parseOption<ue::LongwaveFallback>(method);
+    const double vapour = std::isfinite(vapourPressureHPa) ? std::max(vapourPressureHPa, 0.0) : -1.0;  // < 0: missing → Swinbank
+    const auto result = ue::clearSkyLongwave(parsed.value == ue::LongwaveFallback::none ? ue::LongwaveFallback::prata : parsed.value,
+                                             vapour, airTemperatureK);
+    fellBack = result.fellBack || parsed.fellBack;
+    return result.value;
+}
+
+void applyLongwaveFallback(ForcingMetadata& m, const std::string& overrideName, ForcingIssues& issues)
+{
+    namespace ue = stream::unified;
+    if (!overrideName.empty()) m.longwaveFallback = ue::optionName(ue::parseOption<ue::LongwaveFallback>(overrideName).value);
+    else if (!m.longwaveFallbackDeclared || m.longwaveFallback.empty())
+        m.longwaveFallback = ue::optionName(ue::optionRecommended<ue::LongwaveFallback>());
+    m.longwaveFallbackDeclared = true;
+    if (m.longwaveFallback == "none" && !m.longwaveDown.declared)
+        issues.error("气象强迫元数据 \"" + m.name + "\" 没有向下长波（variables.longwaveDown），而 longwaveFallback = none（缺长波时报错）；"
+                     "请补充长波数据，或把 temperature.energy.longwaveFallback 设为 prata（推荐）/ brutsaert / swinbank 按晴空参数化估算");
+}
+
 // 作用：name 是否为引擎内部标准量名（ERA5 短名）。
 bool forcingStandardQuantity(const std::string& name)
 {
@@ -879,7 +915,8 @@ void checkForcingAgainstNames(const ForcingMetadata& m, const std::vector<std::s
     need(m.windSpeed, "variables.wind.speed", true);
     need(m.windDirection, "variables.wind.direction", true);
     need(m.shortwaveDown, "variables.shortwaveDown", true);
-    if (m.longwaveDown.declared) need(m.longwaveDown, "variables.longwaveDown", m.longwaveFallback != "brutsaert");
+    // 2026-12-09 方法选项（决定 #4）：只有 longwaveFallback = none 时长波数据必需（未定的空串按缺省 prata）。
+    if (m.longwaveDown.declared) need(m.longwaveDown, "variables.longwaveDown", m.longwaveFallback == "none");
     for (const auto& pair : std::vector<std::pair<const ForcingChannel*, const char*>>{{&m.skinTemperature, "variables.skinTemperature"},
              {&m.soilMoisture, "variables.soilMoisture"}, {&m.orography, "variables.orography"}})
         need(*pair.first, pair.second, false);
@@ -916,7 +953,9 @@ std::string forcingMetadataSummaryJson(const ForcingMetadata& m)
     if (m.windType == "components") { add("windU", m.windU, "components"); add("windV", m.windV); }
     else { add("windSpeed", m.windSpeed, m.windType); add("windDirection", m.windDirection); }
     add("shortwaveDown", m.shortwaveDown);
-    add("longwaveDown", m.longwaveDown, m.longwaveFallback == "brutsaert" ? "brutsaert-fallback" : "");
+    add("longwaveDown", m.longwaveDown);
+    // 2026-12-09 方法选项（决定 #4）：缺长波时用的晴空式（新键名 longwaveFallback）。
+    if (!m.longwaveFallback.empty()) root.Add("longwaveFallback", m.longwaveFallback);
     add("skinTemperature", m.skinTemperature);
     add("soilMoisture", m.soilMoisture);
     add("orography", m.orography);

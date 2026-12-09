@@ -150,7 +150,10 @@ public:
 private:
     PixelForcing pixelForcing(size_t pixel) const;
     EnergySurface buildSurface(const ClassParameters& entry, double leafArea, double moisture, double vcmax,
-                               double height = std::numeric_limits<double>::quiet_NaN()) const;
+                               double height = std::numeric_limits<double>::quiet_NaN(),
+                               double deepTemperature = std::numeric_limits<double>::quiet_NaN()) const;
+    // 2026-12-09 方法选项（决定 #7）：本像元的深层土温（K）：deepSoilTemperature，否则起转起点的 ERA5 stl4，否则 NaN（保持初值）。
+    double deepSoilTemperature(const PixelForcing& forcing) const;
     // 2026-12-08：逐像元植被参数（PixelEbInputs::leafKeys / vcmax / canopyHeight）；没给时返回地类值。
     int pixelLeafKey(size_t pixel, int code) const;
     double pixelVcmax(size_t pixel, double classValue) const;
@@ -171,7 +174,24 @@ private:
     const int64_t initialLastHour_;
     const std::vector<float> noSpectrum_;
     std::atomic<long long> initialLaterHour_{0}, initialDayMean_{0};
+    // 2026-12-09 方法选项（决定 #2、#7）：运行结束时汇总成一条 warning 的情况。
+    mutable std::atomic<bool> kbClamped_{false}, kbLegacyIgnored_{false};
+    mutable std::atomic<long long> stl4Invalid_{0};
 };
+
+double PixelEbSolve::deepSoilTemperature(const PixelForcing& forcing) const
+{
+    const auto& config = inputs_.scene.config;
+    if (config.soilHeatMethod != SoilHeatMethod::Depth || config.soilBottomBoundary != stream::unified::SoilBottomBoundary::fixedTemperature)
+        return std::numeric_limits<double>::quiet_NaN();
+    if (std::isfinite(config.deepSoilTemperature)) return config.deepSoilTemperature;
+    if (inputs_.forcing.deepSoilFromStl4) {
+        const double value = forcing.temperature("stl4", inputs_.forcing.marchStart);
+        if (std::isfinite(value) && value > 200.0 && value < 350.0) return value;
+        ++stl4Invalid_;
+    }
+    return std::numeric_limits<double>::quiet_NaN();
+}
 
 // 作用：构造某像元的 PixelForcing（强迫的空间双线性、时间线性插值）。有 z 且给出 DEM 时，
 // 高程差 shift = DEM − 强迫网格海拔（orography = z / g），用于气温与气压的高程订正；
@@ -217,7 +237,8 @@ double PixelEbSolve::pixelHeight(size_t pixel) const
                                                                               : std::numeric_limits<double>::quiet_NaN();
 }
 
-EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double leafArea, double moisture, double vcmax, double height) const
+EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double leafArea, double moisture, double vcmax, double height,
+                                         double deepTemperature) const
 {
     const auto& config = inputs_.scene.config;
     const auto& classes = inputs_.scene.classes;
@@ -259,7 +280,34 @@ EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double le
     surface.aero = classes.aerodynamics;
     surface.aero.minWindSpeed = config.minWindSpeed;
     surface.aero.maxResistance = config.maxAerodynamicResistance;
-    if (config.heatRoughnessKb > 0.0) surface.ground.heatRoughnessKb = config.heatRoughnessKb;
+    // 2026-12-09 方法选项（决定 #2）：kB⁻¹ 的方法。surface.ground.heatRoughnessKb > 0 是进入阻抗的常数 kB⁻¹（覆盖公式），0 = 公式。
+    //   constant：运行配置 heatRoughnessKb > 0 → 它；否则用户 classTable 旧写法 ground.heatRoughnessKb > 0 → 它；否则地类常数表
+    //     ground.heatRoughnessKbConstant（classes.json，缺省 ln 10）；> 25 夹到 25（共用库 constantHeatRoughnessKb）并警告。
+    //   没写方法键（缺省 formula）：用户 classTable 旧写法 ground.heatRoughnessKb > 0 仍按该地类常数覆盖（旧工程不变）。
+    //   显式 formula：一律按公式，classTable 旧写法的值不用（警告）。
+    {
+        namespace ue = stream::unified;
+        const double legacy = entry.ground.heatRoughnessKb;
+        double kb = 0.0;
+        if (config.heatRoughnessMethod == ue::HeatRoughnessMethod::constant) {
+            const double value = config.heatRoughnessKb > 0.0 ? config.heatRoughnessKb : legacy > 0.0 ? legacy : entry.ground.heatRoughnessKbConstant;
+            const auto constant = ue::constantHeatRoughnessKb(value);
+            if (constant.fellBack && value > ue::kKbMax) kbClamped_ = true;
+            kb = constant.value;
+        } else if (!config.heatRoughnessMethodSet && legacy > 0.0) {
+            if (legacy > ue::kKbMax) kbClamped_ = true;
+            kb = std::min(legacy, ue::kKbMax);
+        } else if (legacy > 0.0) kbLegacyIgnored_ = true;
+        surface.ground.heatRoughnessKb = kb;
+    }
+    // 2026-12-09 方法选项（决定 #1、#6）。
+    surface.stabilityCorrection = config.stabilityCorrection != stream::unified::StabilityCorrection::off;
+    surface.canopyNetwork = config.canopyResistanceNetwork;
+    // 2026-12-09 方法选项（决定 #7）：深层土柱（depth）固定温度下边界；deepTemperature 为 NaN 时保持起转初值（见 heat_conduction.cpp）。
+    if (config.soilHeatMethod == SoilHeatMethod::Depth && config.soilBottomBoundary == stream::unified::SoilBottomBoundary::fixedTemperature) {
+        surface.ground.fixedBottom = true;
+        surface.ground.bottomTemperature = deepTemperature;
+    }
     // 2026-12-08：参考高度缺省取地类表 atmosphere.referenceHeight（内置 15 m），配置写了 energy.referenceHeight 才覆盖。
     surface.referenceHeight = config.referenceHeightSet ? config.referenceHeight : classes.referenceHeight;
     surface.co2 = classes.co2;
@@ -332,7 +380,8 @@ EnergyState PixelEbSolve::initialState(const PixelForcing& forcing, double tempe
     state.soilSunState.history = {initial};
     state.soilShadeState.history = {initial};
     if (config.soilHeatMethod == SoilHeatMethod::Depth) {
-        initializeColumn(state.soilSunState.profile, initial, initial, initial);  // uniform column
+        // 2026-12-09 方法选项（决定 #7）：固定温度下边界且深层温度已知时，初始剖面线性过渡到 3 m 处的深层温度（否则均匀）。
+        initializeColumn(state.soilSunState.profile, initial, initial, initial, deepSoilTemperature(forcing));
         state.soilShadeState.profile = state.soilSunState.profile;
     }
     return state;
@@ -564,7 +613,7 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
     const PixelForcing forcing = pixelForcing(pixel);
     if (!validForcing(forcing.at(overpass))) return false;
     const int code = static_cast<int>(std::lround(type[pixel]));
-    const EnergySurface surface = buildSurface(*entry, leafArea, moisture, controls.vcmax, pixelHeight(pixel));
+    const EnergySurface surface = buildSurface(*entry, leafArea, moisture, controls.vcmax, pixelHeight(pixel), deepSoilTemperature(forcing));
     const std::vector<float>& ground = groundBins(*entry, code, moisture);
     const std::vector<float>* rho = nullptr;
     const std::vector<float>* tau = nullptr;
@@ -771,7 +820,7 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                     const int code = static_cast<int>(std::lround(type[pixel]));
                     const double moisture = std::isfinite(soilMoisture[pixel]) ? soilMoisture[pixel] : classes.defaultSoilMoisture;
                     const EnergySurface surface = buildSurface(*entry, leafArea, moisture, pixelVcmax(pixel, entry->photosynthesis.vcmax),
-                                                               pixelHeight(pixel));
+                                                               pixelHeight(pixel), deepSoilTemperature(forcing));
                     const std::vector<float>& ground = groundBins(*entry, code, surface.soilMoisture);
                     const std::vector<float>* rho = nullptr;
                     const std::vector<float>* tau = nullptr;
@@ -832,13 +881,15 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                         setup.wallCapacity = urbanSpec->wallCapacity;
                         setup.wallThickness = urbanSpec->wallThickness;
                         setup.indoorTemperature = urbanSpec->indoorTemperature;
-                        setup.indoorConvection = urbanSpec->indoorConvection;  // 2026-12-08 公式统一（规范 §1.18）
+                        setup.indoorHeatTransferCoefficient = urbanSpec->indoorHeatTransferCoefficient;  // 2026-12-08 公式统一（规范 §1.18）；2026-12-09 键名统一（决定 #14）
+                        setup.urbanRoughnessMethod = config.urbanRoughnessMethod;  // 2026-12-09 方法选项（决定 #3）
                         if (inputs_.urbanExchange) setup.exchange = inputs_.urbanExchange(pixel, code, setup.building);
                         else setup.exchange = urbanWallExchange(setup.building, 0.0);
                         auto& urbanState = urbanStates[marchPixel];
                         if (node == 0 || !urbanState) {
                             urbanState = std::make_unique<UrbanEnergyState>();
-                            initializeUrbanState(*urbanState, setup, initialState(forcing, 0.0).soilSunlit, config.soilHeatMethod);
+                            initializeUrbanState(*urbanState, setup, initialState(forcing, 0.0).soilSunlit, config.soilHeatMethod,
+                                                 surface.ground.bottomTemperature);
                         }
                         UrbanEnergyResult urbanResult;
                         double diffuseUsed = std::numeric_limits<double>::quiet_NaN();
@@ -997,6 +1048,12 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
     if (initialLaterHour_ > 0 || initialDayMean_ > 0)
         log("警告：起转起点的 2 m 气温无效，初值改取起点后第一个有效时次 " + std::to_string(initialLaterHour_.load()) + " 个像元、改取首个模拟日平均气温 " +
             std::to_string(initialDayMean_.load()) + " 个像元");
+    // 2026-12-09 方法选项：运行中发现的回退，各写一条 warning。
+    if (kbClamped_) addRunWarning("方法选项：地类表的常数 kB⁻¹（heatRoughnessKbConstant 或 classTable ground.heatRoughnessKb）超过上限 25，已按 25 计算");
+    if (kbLegacyIgnored_)
+        addRunWarning("方法选项：heatRoughnessMethod = formula 时不使用用户地类表 ground.heatRoughnessKb（旧写法）；常数 kB⁻¹ 请写 heatRoughnessMethod = constant");
+    if (stl4Invalid_ > 0)
+        addRunWarning("方法选项：部分像元的 ERA5 stl4 无效（" + std::to_string(stl4Invalid_.load()) + " 次），土柱底部改为保持起转初值");
     outputs.diagnostics = {ebPixels, ebConverged, ebStable, ebBracket, ebWaterPixels, ebFailed, ebNoForcing, ebClamped,
                            iceMeltPixels, iceCappedPixels, iceMeltSum, iceInScene, ebStructured, ebUrban};
     for (const unsigned char touched : jointTouched) outputs.diagnostics.jointSolverPixels += touched;

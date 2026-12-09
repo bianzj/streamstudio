@@ -727,6 +727,11 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
                                                                               : planArea;
         modelio->fluidParameters.unifiedExchange = {0.0f, 0.0f, static_cast<float>(planArea), static_cast<float>(frontalArea)};
         modelio->fluidParameters.urbanWinds = {0.0f, 0.0f, 0.0f, modelio->heatRoughnessKb};
+        // 2026-12-09 方法选项（决定 #3、#6、#7）：x = urbanRoughnessMethod，y = canopyResistanceNetwork，
+        // z = soilBottomBoundary（共用库编码 = GLSL UE_*），w 保留。
+        modelio->fluidParameters.methodOptions = {static_cast<float>(modelio->urbanRoughnessMethod),
+                                                  static_cast<float>(modelio->canopyResistanceNetwork),
+                                                  static_cast<float>(modelio->soilBottomBoundary), 0.0f};
     }
     urban::Exchange urbanExchange;
     const auto updateUrbanExchange = [&]() {

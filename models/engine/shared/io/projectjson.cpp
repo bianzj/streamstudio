@@ -20,6 +20,7 @@
 // ==========================================================================
 
 #include "projectjson.h"
+#include "method_options.h"  // 2026-12-09 方法选项（决定 #3）
 #include "seproject.h"
 
 #include <algorithm>
@@ -139,8 +140,11 @@ urban::Canyon ProjectJson::urbanCanyon() const {
     const auto it = settings.find("urbanAerodynamics");
     if (it == settings.end() || it->is_null()) return {};
     // 2026-12-08 公式统一（规范 §1.6）：可选 planAreaIndex（λp）、frontalAreaIndex（λf），缺省 −1 = 未给出。
-    return urban::canyonGeometry(number(*it, "buildingHeight", 0), number(*it, "streetWidth", 0),
-                                 number(*it, "planAreaIndex", -1), number(*it, "frontalAreaIndex", -1));
+    urban::Canyon canyon = urban::canyonGeometry(number(*it, "buildingHeight", 0), number(*it, "streetWidth", 0),
+                                                 number(*it, "planAreaIndex", -1), number(*it, "frontalAreaIndex", -1));
+    // 2026-12-09 方法选项（决定 #3）：control.urbanRoughnessMethod（macdonald | ruleOfThumb）。
+    canyon.roughnessMethod = method_options::controlOption<stream::unified::UrbanRoughnessMethod>(settings);
+    return canyon;
 }
 const ProjectJson::Json& ProjectJson::objects() const { return arrayMember(objectMember(m_configuration, "objects"), "items"); }
 const ProjectJson::Json& ProjectJson::spectra() const { return arrayMember(m_configuration, "spectra"); }

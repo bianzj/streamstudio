@@ -25,6 +25,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 #include <set>
 
@@ -89,6 +90,71 @@ std::vector<SpectralBand> readBands(const CPLJSONObject& section, double low, do
     }
     if (bands.size() > 64) throw std::runtime_error(label + "波段不能超过 64 个");
     return bands;
+}
+
+// 2026-12-09 方法选项（scratch/param-audit/method-options-decisions.md）：方法键的读取。取值一律交给共用库
+// stream::unified::parseOption（canonical 名、大小写、旧取值别名与回退规则三引擎相同）；这里只负责“新键优先、旧键别名”
+// 与提示文字。JSON 布尔与整数转成文本再解析（stabilityCorrection 的 true / false，旧整数编码）。
+namespace ue = stream::unified;
+
+// 作用：字段写了（非 null、非空串）时返回其文本；布尔 → "true" / "false"，整数值的数 → 整数文本。
+std::optional<std::string> optionText(const CPLJSONObject& parent, const std::string& key)
+{
+    if (!parent.IsValid() || parent.GetType() != CPLJSONObject::Type::Object) return std::nullopt;
+    const auto value = parent.GetObj(key);
+    if (!value.IsValid() || value.GetType() == CPLJSONObject::Type::Null) return std::nullopt;
+    std::string text;
+    switch (value.GetType()) {
+    case CPLJSONObject::Type::Boolean: text = value.ToBool() ? "true" : "false"; break;
+    case CPLJSONObject::Type::Integer:
+    case CPLJSONObject::Type::Long: text = std::to_string(value.ToLong()); break;
+    case CPLJSONObject::Type::Double: {
+        const double number = value.ToDouble();
+        text = std::isfinite(number) && number == std::floor(number) && std::abs(number) < 1e9
+            ? std::to_string(static_cast<long long>(number)) : value.ToString();
+        break;
+    }
+    case CPLJSONObject::Type::String: text = value.ToString(); break;
+    default: text = value.Format(CPLJSONObject::PrettyFormat::Plain); break;
+    }
+    if (ue::detail::trimOption(text).empty()) return std::nullopt;
+    return text;
+}
+
+// 作用：可选取值列表文字（用于提示），如 “formula、constant”。
+template <class E>
+std::string optionChoices()
+{
+    std::string list;
+    for (const auto* e = ue::OptionTraits<E>::names; e->text; ++e) list += (list.empty() ? "" : "、") + std::string(e->text);
+    return list;
+}
+
+// 作用：读取一个方法键。先读新键 temperature.energy.<key>；没写时读旧键（legacyParent.legacyKey，路径 legacyPath）。
+// 都没写 → 推荐值（set 不变）。未知取值 → 推荐值并写 warning（健壮优先，不报错）；旧键 / 旧取值 → 只写日志提示。
+template <class E>
+E readMethodOption(const CPLJSONObject& energy, ImageConfig& config, bool* set = nullptr,
+                   const CPLJSONObject* legacyParent = nullptr, const char* legacyKey = nullptr, const char* legacyPath = nullptr)
+{
+    const char* key = ue::optionKey<E>();
+    std::string path = std::string("temperature.energy.") + key;
+    auto text = optionText(energy, key);
+    bool legacy = false;
+    if (!text && legacyParent && legacyKey) {
+        text = optionText(*legacyParent, legacyKey);
+        path = legacyPath ? legacyPath : legacyKey;
+        legacy = true;
+    }
+    if (!text) return ue::optionRecommended<E>();
+    if (set) *set = true;
+    const auto parsed = ue::parseOption<E>(*text);
+    if (parsed.fellBack)
+        config.optionWarnings.push_back(path + " = \"" + *text + "\" 不是可用取值（可选：" + optionChoices<E>() + "），已按推荐值 " +
+                                        ue::optionName(parsed.value) + " 计算");
+    else if (legacy || parsed.alias)
+        config.optionNotes.push_back(path + " = \"" + *text + "\" 是旧写法，已按 " + key + " = " + ue::optionName(parsed.value) +
+                                     " 读取（新工程请写 temperature.energy." + key + "）");
+    return parsed.value;
 }
 
 }  // namespace
@@ -685,9 +751,16 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         for (int index = 0; index < files.Size(); ++index)
             config.forcingFiles.push_back(pathFromUtf8(inputFile(files[index].ToString())));
         bool stationForm = false;
+        // 2026-12-09 方法选项（决定 #4）：缺 L↓ 时的晴空式 temperature.energy.longwaveFallback（prata 推荐 | brutsaert | swinbank | none），
+        // 优先于强迫元数据的旧键 variables.longwaveDown.fallback（见 forcing_metadata.cpp applyLongwaveFallback）。在这里先读，
+        // 以便下面的元数据校验就按最终取值判断（none 而元数据没有长波 → 报错，保持原义）。
+        config.longwaveFallback = readMethodOption<ue::LongwaveFallback>(temperature.GetObj("energy"), config, &config.longwaveFallbackSet);
         if (!config.forcingMetadata.empty()) {
             // Validated here so a wrong document fails before any raster is read; the data side is checked when the data open.
-            const ForcingMetadata resolved = resolveForcingMetadata(config.forcingMetadata, config.forcingBaseDir);
+            ForcingMetadata resolved = resolveForcingMetadata(config.forcingMetadata, config.forcingBaseDir);
+            ForcingIssues longwaveIssues;
+            applyLongwaveFallback(resolved, config.longwaveFallbackSet ? ue::optionName(config.longwaveFallback) : "", longwaveIssues);
+            if (!longwaveIssues.ok()) throw std::runtime_error(longwaveIssues.errorText());
             stationForm = resolved.station();
             if (stationForm && config.forcingFiles.empty() && resolved.stations.empty())
                 throw std::runtime_error("气象强迫元数据 \"" + resolved.name + "\" 是站点形态，需要 temperature.forcing.files（站点 CSV）或元数据里登记的站点文件");
@@ -725,32 +798,45 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         if (scheme == "tirt-analytic")
             config.retiredOptionWarnings.push_back("temperature.energy.scheme = tirt-analytic 是 tirt 的旧名，已按 tirt 计算；该值已忽略");
         else if (scheme != "tirt") throw std::runtime_error("能量平衡方案须为 tirt");
-        const auto heat = energy.GetString("soilHeatMethod", "surface");
-        if (heat == "surface") config.soilHeatMethod = SoilHeatMethod::Surface;
-        else if (heat == "depth") config.soilHeatMethod = SoilHeatMethod::Depth;
-        else if (heat == "direct") config.soilHeatMethod = SoilHeatMethod::Direct;
-        else throw std::runtime_error("soilHeatMethod 须为 surface、depth 或 direct");
+        // 2026-12-09 方法选项（决定 #10）：soilHeatMethod 取 surface（推荐，缺省）| depth | direct，共用库解析
+        // （fe/ve 的旧整数编码 1/2/0 也接受）；未知取值按 surface 并警告（原为报错）。
+        switch (readMethodOption<ue::SoilHeatMethod>(energy, config)) {
+            case ue::SoilHeatMethod::depth: config.soilHeatMethod = SoilHeatMethod::Depth; break;
+            case ue::SoilHeatMethod::direct: config.soilHeatMethod = SoilHeatMethod::Direct; break;
+            case ue::SoilHeatMethod::surface: default: config.soilHeatMethod = SoilHeatMethod::Surface; break;
+        }
         const auto temperatureMethod = energy.GetString("temperatureMethod", "robust");
         if (temperatureMethod != "robust" && temperatureMethod != "direct")
             throw std::runtime_error("temperatureMethod 须为 robust 或 direct");
         config.robustTemperature = temperatureMethod == "robust";
-        config.diffuseFraction = numberOr(energy, "diffuseFraction", 0.2, "temperature.energy.diffuseFraction");
-        if (!std::isfinite(config.diffuseFraction) ||
-            !(config.diffuseFraction == -1.0 || (config.diffuseFraction >= 0.0 && config.diffuseFraction <= 1.0)))
-            throw std::runtime_error("diffuseFraction 须为 0 到 1 之间的数（缺省 0.2）或 -1（Erbs）");
+        // 2026-12-09 方法选项（决定 #12）：直散拆分 diffuseSplit = erbs（推荐，缺字段即 erbs）| fixed，固定比例 diffuseFraction
+        // （0–1，缺省 0.2）。旧写法：没有 diffuseSplit 时 diffuseFraction = −1 即 erbs，0–1 的数即 fixed（旧工程结果不变）。
+        // 这是有意的缺省变化：原来什么都不写时按固定 0.2。有实测直散列时仍优先实测（pixel_forcing，未改）。
+        const double fraction = numberOr(energy, "diffuseFraction", 0.2, "temperature.energy.diffuseFraction");
+        if (!std::isfinite(fraction) || !(fraction == -1.0 || (fraction >= 0.0 && fraction <= 1.0)))
+            throw std::runtime_error("diffuseFraction 须为 0 到 1 之间的数（固定比例，缺省 0.2；旧写法 -1 表示 Erbs）");
+        const bool fractionGiven = given(energy, "diffuseFraction");
+        if (optionText(energy, "diffuseSplit")) {
+            config.diffuseSplit = readMethodOption<ue::DiffuseSplit>(energy, config);
+            if (config.diffuseSplit == ue::DiffuseSplit::fixed && fraction < 0.0)
+                config.optionWarnings.push_back("temperature.energy.diffuseSplit = fixed 而 diffuseFraction = -1（Erbs 的旧写法），已按固定比例 0.2 计算");
+        } else if (fractionGiven) {
+            config.diffuseSplit = fraction < 0.0 ? ue::DiffuseSplit::erbs : ue::DiffuseSplit::fixed;
+            config.optionNotes.push_back("temperature.energy.diffuseFraction = " + std::to_string(fraction) + " 没有 diffuseSplit，按旧义读作 diffuseSplit = " +
+                                         ue::optionName(config.diffuseSplit) + "（新工程请写 temperature.energy.diffuseSplit）");
+        } else config.diffuseSplit = ue::optionRecommended<ue::DiffuseSplit>();
+        config.diffuseFractionFixed = fraction >= 0.0 ? fraction : 0.2;
+        config.diffuseFraction = config.diffuseSplit == ue::DiffuseSplit::erbs ? -1.0 : config.diffuseFractionFixed;
         config.enforceSolarLimit = energy.GetBool("enforceSolarLimit", true);
+        // 2026-12-09 方法选项（决定 #8）：土壤表面阻抗方法 soilResistanceMethod = sellers（推荐）| constant，常数值仍为
+        // soilResistance.value。旧写法 soilResistance.method 为别名；只写 value 不写方法时按旧义为 constant。
+        // 只有写了方法（或只写 value）才覆盖地类表的阻抗方法；只有写了 value 才覆盖 soil.surfaceResistance。
         const auto resistance = energy.GetObj("soilResistance");
-        if (resistance.IsValid() && resistance.GetType() == CPLJSONObject::Type::Object) {
-            // 2026-12-03 (2.2.0): default method is sellers; a value given without a method keeps its old meaning
-            // (constant), so existing projects that only set the value are unchanged.
-            const bool valueOnly = resistance.GetObj("value").IsValid() && !resistance.GetObj("method").IsValid();
-            const auto method = valueOnly ? std::string("constant") : resistance.GetString("method", "sellers");
-            if (method != "constant" && method != "sellers") throw std::runtime_error("soilResistance.method 须为 sellers（缺省）或 constant");
-            config.soilResistanceFromMoisture = method == "sellers";
-            // 2026-12-08：只有写了 method（或只写 value，按旧义视为 constant）才覆盖地类表的阻抗方法；
-            //             只有写了 value 才覆盖地类表的 soil.surfaceResistance。都没写时用地类表（classes.json / classTable）。
-            config.soilResistanceMethodSet = valueOnly || given(resistance, "method");
-            config.soilResistanceValueSet = given(resistance, "value");
+        const bool resistanceObject = resistance.IsValid() && resistance.GetType() == CPLJSONObject::Type::Object;
+        bool resistanceMethodSet = false;
+        const ue::SoilResistanceMethod resistanceMethod = readMethodOption<ue::SoilResistanceMethod>(
+            energy, config, &resistanceMethodSet, resistanceObject ? &resistance : nullptr, "method", "temperature.energy.soilResistance.method");
+        if (resistanceObject) {
             // FIX(2026-11-21 B-S1): the value replaces fixedResistance of every soil class (image.cpp buildSurface),
             // so it gets the class-table rule (> 0, classes.cpp) plus a type check and a physical upper bound; 0 or a
             // negative value used to reach the latent-heat resistance unchecked.
@@ -762,6 +848,16 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             if (!std::isfinite(config.soilResistance) || !(config.soilResistance > 0.0) || config.soilResistance > 1.0e5)
                 throw std::runtime_error("soilResistance.value 须在 (0, 100000] s m⁻¹ 之间（土壤表面阻抗，TIRTEB 默认 200），当前为 " +
                                          std::to_string(config.soilResistance));
+            config.soilResistanceValueSet = given(resistance, "value");
+        }
+        if (resistanceMethodSet) {
+            config.soilResistanceMethodSet = true;
+            config.soilResistanceFromMoisture = resistanceMethod == ue::SoilResistanceMethod::sellers;
+        } else if (config.soilResistanceValueSet) {
+            // 2026-12-03 (2.2.0): a value given without a method keeps its old meaning (constant).
+            config.soilResistanceMethodSet = true;
+            config.soilResistanceFromMoisture = false;
+            config.optionNotes.push_back("temperature.energy.soilResistance 只写了 value，按旧义读作 soilResistanceMethod = constant");
         }
         // 以下参数缺省值：stomatalG0 0.01、minWindSpeed 0.05 m s-1、maxAerodynamicResistance 400 s m-1
         // （<=0 表示不限幅）、referenceHeight 15 m（2026-12-08 起只在写了时覆盖地类表 atmosphere.referenceHeight）、heatRoughnessKb -1（<=0 按公式：2026-12-08 公式统一，规范 §4）、
@@ -773,8 +869,50 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.referenceHeight = numberOr(energy, "referenceHeight", 15.0, "temperature.energy.referenceHeight");
         config.referenceHeightSet = given(energy, "referenceHeight");
         config.heatRoughnessKb = numberOr(energy, "heatRoughnessKb", -1.0, "temperature.energy.heatRoughnessKb");
-        if (!std::isfinite(config.heatRoughnessKb) || config.heatRoughnessKb > 20)
-            throw std::runtime_error("heatRoughnessKb 须在 0–20 之间（<=0 表示按公式计算 kB⁻¹）");
+        if (!std::isfinite(config.heatRoughnessKb))
+            throw std::runtime_error("heatRoughnessKb 须为数值（heatRoughnessMethod = constant 时的 kB⁻¹，0–25）");
+        // 2026-12-09 方法选项（决定 #2）：kB⁻¹ 方法 heatRoughnessMethod = formula（推荐）| constant。上限三引擎统一 25：
+        // 超出时夹到 25 并警告（原 st 上限 20、超出报错）。没写方法键而 heatRoughnessKb > 0 → constant（旧义：全局覆盖）。
+        if (config.heatRoughnessKb > ue::kKbMax) {
+            config.optionWarnings.push_back("temperature.energy.heatRoughnessKb = " + std::to_string(config.heatRoughnessKb) +
+                                            " 超过上限 25，已按 25 计算");
+            config.heatRoughnessKb = ue::kKbMax;
+        }
+        config.heatRoughnessMethod = readMethodOption<ue::HeatRoughnessMethod>(energy, config, &config.heatRoughnessMethodSet);
+        if (!config.heatRoughnessMethodSet && config.heatRoughnessKb > 0.0) {
+            config.heatRoughnessMethod = ue::HeatRoughnessMethod::constant;
+            config.optionNotes.push_back("temperature.energy.heatRoughnessKb > 0 而没有 heatRoughnessMethod，按旧义读作 heatRoughnessMethod = constant");
+        }
+        if (config.heatRoughnessMethodSet && config.heatRoughnessMethod == ue::HeatRoughnessMethod::formula && config.heatRoughnessKb > 0.0)
+            config.optionWarnings.push_back("temperature.energy.heatRoughnessMethod = formula 时不使用 heatRoughnessKb（" +
+                                            std::to_string(config.heatRoughnessKb) + "）；常数 kB⁻¹ 请写 heatRoughnessMethod = constant");
+        // 2026-12-09 方法选项（决定 #1）：stabilityCorrection = true（推荐，MOST）| false（隐藏：中性，ψ = 0、1/L 固定为 0）。
+        // prescribedL（VoxelEB 旧工程取 XML 里的 L）对 st 没有意义：按 true 并警告。
+        config.stabilityCorrection = readMethodOption<ue::StabilityCorrection>(energy, config);
+        if (config.stabilityCorrection == ue::StabilityCorrection::prescribedL) {
+            config.optionWarnings.push_back("temperature.energy.stabilityCorrection = prescribedL 只用于 VoxelEB 旧工程（取 XML 给定的 L），"
+                                            "STREAM 没有给定 L 的输入，已按 true（MOST）计算");
+            config.stabilityCorrection = ue::StabilityCorrection::on;
+        }
+        // 2026-12-09 方法选项（决定 #3、#6；#4 longwaveFallback 已在上面气象强迫处读取）。
+        config.urbanRoughnessMethod = readMethodOption<ue::UrbanRoughnessMethod>(energy, config);
+        config.canopyResistanceNetwork = readMethodOption<ue::CanopyResistanceNetwork>(energy, config);
+        // 2026-12-09 方法选项（决定 #7）：深层土柱下边界 soilBottomBoundary = zeroFlux（推荐）| fixedTemperature（隐藏），
+        // 只对 soilHeatMethod = depth 有效；固定温度取 deepSoilTemperature（K，200–350），否则 ERA5 stl4，否则起转初值（警告，见 pixelebio / pixeleb）。
+        config.soilBottomBoundary = readMethodOption<ue::SoilBottomBoundary>(energy, config);
+        if (given(energy, "deepSoilTemperature")) {
+            const double deep = numberOr(energy, "deepSoilTemperature", NAN, "temperature.energy.deepSoilTemperature");
+            if (std::isfinite(deep) && deep > 200.0 && deep < 350.0) config.deepSoilTemperature = deep;
+            else config.optionWarnings.push_back("temperature.energy.deepSoilTemperature = " + std::to_string(deep) +
+                                                 " K 不在 200–350 K，已忽略");
+        }
+        if (config.soilBottomBoundary == ue::SoilBottomBoundary::fixedTemperature && config.soilHeatMethod != SoilHeatMethod::Depth)
+            config.optionWarnings.push_back("temperature.energy.soilBottomBoundary = fixedTemperature 只对 soilHeatMethod = depth 有效，本次不起作用");
+        // 2026-12-09 方法选项（决定 #11）：photosynthesisModel = collatz（推荐）| md12。STREAM 只有 Collatz（SCOPE biochemical）实现，
+        // md12 按 collatz 计算并警告（不新增实现）。
+        if (readMethodOption<ue::PhotosynthesisModel>(energy, config) == ue::PhotosynthesisModel::md12)
+            config.optionWarnings.push_back("temperature.energy.photosynthesisModel = md12：STREAM 没有 MD12 光合模型的实现，已按 collatz 计算");
+        config.photosynthesisModel = ue::PhotosynthesisModel::collatz;
         // maxAerodynamicResistance <= 0 deliberately means "no cap" (energy.cpp resistanceCap).
         if (!std::isfinite(config.maxAerodynamicResistance))
             throw std::runtime_error("maxAerodynamicResistance 须为数值（<=0 表示不限幅）");
@@ -786,9 +924,9 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.soilVolumetricCapacity = numberOr(energy, "soilVolumetricCapacity", 1.298e6, "temperature.energy.soilVolumetricCapacity");
         config.soilConductivitySet = given(energy, "soilConductivity");
         config.soilVolumetricCapacitySet = given(energy, "soilVolumetricCapacity");
-        const auto soilThermal = energy.GetString("soilThermal", "moisture");
-        if (soilThermal != "constant" && soilThermal != "moisture") throw std::runtime_error("soilThermal 须为 moisture（缺省）或 constant");
-        config.soilThermalFromMoisture = soilThermal == "moisture";
+        // 2026-12-09 方法选项（决定 #9）：soilThermalMethod = johansen（推荐，按含水量）| constant；旧键 soilThermal（moisture = johansen）为别名。
+        config.soilThermalFromMoisture = readMethodOption<ue::SoilThermalMethod>(energy, config, nullptr, &energy, "soilThermal",
+                                                                                 "temperature.energy.soilThermal") == ue::SoilThermalMethod::johansen;
         // 叶片水分胁迫 β(θ)：moisture（缺省，2026-12-03）按土壤相对含水量线性插值；constant 只用地类表的 stress。
         const auto leafStress = energy.GetString("leafWaterStress", "moisture");
         if (leafStress != "constant" && leafStress != "moisture") throw std::runtime_error("leafWaterStress 须为 moisture（缺省）或 constant");
@@ -858,18 +996,30 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             if (!(config.leafEmissivity > 0 && config.leafEmissivity <= 1))
                 throw std::runtime_error("temperature.energy.leafEmissivity 须在 (0, 1] 之间");
             // FIX(2026-11-24 C5): RT imaging (optical reflectance) used a hard-coded 0.2 and ignored energy.diffuseFraction.
-            // It is now read here. RT has no shortwave input, so -1 (Erbs) cannot be evaluated and is rejected explicitly.
-            config.diffuseFraction = numberOr(energy, "diffuseFraction", 0.2, "temperature.energy.diffuseFraction");
-            if (!(config.diffuseFraction >= 0.0 && config.diffuseFraction <= 1.0))
-                throw std::runtime_error("RT 模式没有短波辐射输入，diffuseFraction 须为 0 到 1 之间的数（-1/Erbs 仅 EB 模式可用）");
+            // It is now read here. RT has no shortwave input, so Erbs cannot be evaluated.
+            // 2026-12-09 方法选项（决定 #12）：RT 只能用固定比例 diffuseFraction（缺省 0.2）。显式要求 erbs（diffuseSplit = erbs 或旧写法
+            // diffuseFraction = −1）时按固定比例并警告（原为报错）；没写 diffuseSplit 时直接用固定比例（RT 不适用 Erbs 缺省）。
+            const double fraction = numberOr(energy, "diffuseFraction", 0.2, "temperature.energy.diffuseFraction");
+            if (!std::isfinite(fraction) || !(fraction == -1.0 || (fraction >= 0.0 && fraction <= 1.0)))
+                throw std::runtime_error("diffuseFraction 须为 0 到 1 之间的数（固定比例，缺省 0.2）");
+            const bool erbsRequested = (optionText(energy, "diffuseSplit") &&
+                                        readMethodOption<ue::DiffuseSplit>(energy, config) == ue::DiffuseSplit::erbs) || fraction < 0.0;
+            config.diffuseFractionFixed = fraction >= 0.0 ? fraction : 0.2;
+            config.diffuseFraction = config.diffuseFractionFixed;
+            config.diffuseSplit = ue::DiffuseSplit::fixed;
+            if (erbsRequested)
+                config.optionWarnings.push_back("RT 模式没有短波辐射输入，diffuseSplit = erbs 不可用，已按固定比例 diffuseFraction = " +
+                                                std::to_string(config.diffuseFractionFixed) + " 计算");
         }
         // Negative selects the built-in dry-to-wet gain; otherwise it is the
         // emissivity at saturation and must be a valid value above the dry one.
         config.soilEmissivityWet = numberOr(energy, "soilEmissivityWet", -1.0, "temperature.energy.soilEmissivityWet");
-        const auto emissivityModel = energy.GetString("soilEmissivityModel", "hapke");
-        if (emissivityModel != "hapke" && emissivityModel != "constant")
-            throw std::runtime_error("soilEmissivityModel 须为 hapke 或 constant");
-        config.hapkeSoilEmissivity = emissivityModel == "hapke";
+        // 2026-12-09 方法选项（决定 #13）：soilEmissivityModel = hapke（推荐，缺省）| constant，共用库解析
+        // （fe/ve 旧值 Hapke / None / Lambert 也接受）；未知取值按 hapke 并警告（原为报错）。
+        config.hapkeSoilEmissivity = readMethodOption<ue::SoilEmissivityModel>(energy, config) == ue::SoilEmissivityModel::hapke;
+        // 2026-12-09 方法选项（决定 #5）：天空亮温角度分布 skyAngularModel = isotropic（推荐）| angular（Unsworth & Monteith 1975，
+        // 归一到半球积分 = L↓），只影响方向成像的反射天空项（thermal_view.cpp skyTemperatureForView）；EB 与 RT 都读。
+        config.skyAngularModel = readMethodOption<ue::SkyAngularModel>(energy, config);
         config.hapkeSoilK = numberOr(energy, "soilEmissivityK", 1.0, "temperature.energy.soilEmissivityK");
         if (!(config.hapkeSoilK > 0)) throw std::runtime_error("soilEmissivityK 须为正数");
         const auto normalisation = energy.GetString("surfaceTemperatureNormalisation", "retrieval");

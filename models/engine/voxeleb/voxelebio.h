@@ -167,6 +167,12 @@ VoxelebIO(){
     // [m/s] and z-d [m], scene sensible heat per ground area [W/m2],
     // number of aerodynamic evaluations and the last |delta(z/L)|.
     bool stabilityCorrection{false};
+    // 2026-12-09 方法选项（决定 #3、#5、#6、#7）：共用库编码（command.cpp 写入 fluidParameters.methodOptions，
+    // skyAngularModel 写入 lightSet）。
+    int urbanRoughnessMethod{0};
+    int canopyResistanceNetwork{0};
+    int soilBottomBoundary{0};
+    int skyAngularModel{0};
     bool stabilityAvailable{false};
     double inverseObukhov{0.0};
     double frictionVelocity{0.0};

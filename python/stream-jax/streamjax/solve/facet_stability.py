@@ -116,7 +116,7 @@ def stability_step(inverse_l, sensible, sunlit_fraction, facet_area, facet_colum
     if current_aero is None:
         current_aero = canopy(zref, speed, columns.height, columns.lai, columns.leaf_width, current,
                               gust_speed=gust[..., None], settings=s)
-    enabled = s["method.stability_correction"] if enabled is None else enabled
+    enabled = s["method.stabilityCorrection"] if enabled is None else enabled
     heating = column_sensible(sensible, sunlit_fraction, facet_area, facet_column, columns.area,
                               num_columns=current.shape[-1])
     area = jnp.asarray(columns.area)

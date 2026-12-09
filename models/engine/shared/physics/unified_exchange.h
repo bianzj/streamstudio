@@ -17,14 +17,19 @@
 // 单位：温度 K；气压 p 为 Pa（只有 ν(T,p) 用到）；水汽压 hPa；风速 m s-1；长度 m；阻抗 s m-1；
 //       换热系数 W m-2 K-1；通量 W m-2；导度（Ball–Berry）mol m-2 s-1；CO2 ppm（µmol mol-1）；
 //       同化速率 µmol m-2 s-1。
+// 2026-12-09 方法选项（scratch/param-audit/method-options-decisions.md）：新增方法选项编码（第 0b 节：enum class +
+//       字符串/旧别名解析）、Brutsaert 1975 与按方法分派的晴空 L↓、城市经验比例 d/z0 与分派、天空方向辐亮度
+//       skyAngularRadiance、SCOPE (LAI+1) 冠层阻抗网络与分派、constant kB⁻¹ 缺省 2.3026 与上限 25。
 // ==========================================================================
 #pragma once
 
 #include "../imaging/physics/dual.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -65,6 +70,9 @@ constexpr double kUstarMinKb = 0.01;               // kB⁻¹ 公式里的 u* �
 constexpr double kKbMin = 0.0;
 constexpr double kKbMax = 25.0;
 constexpr double kKbFallback = 2.302585092994046;  // 输入非有限时的回退值 ln 10（z0h = 0.1 z0，Garratt & Hicks 1973）
+// 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod = constant 无值时的 kB⁻¹ = 2.3026（= ln 10，z0h = 0.1 z0m；
+// c9dd762 classes.json Ground 缺省；与 kKbFallback 同值，见下面 static_assert）。上限与 formula 相同，统一为 kKbMax = 25。
+constexpr double kKbConstantDefault = 2.302585092994046;
 // Yang et al. (2008, JAMC 47:276) 式：z0h = (Re_c ν/u*)·exp(−β u*^½ |T*|^¼)，Re_c = 70，β = 7.2 s^½ m^-½ K^-¼（SI；
 // Yang et al. 2002 QJRMS 原取 β = 10，2008 改为 7.2；见 Noah-MP / CCPP module_sf_noahmplsm.F90 yang_2008 注释）
 constexpr double kYangReynolds = 70.0;
@@ -101,6 +109,10 @@ constexpr double kLambdaPMax = 0.99;
 constexpr double kUrbanHeightMin = 0.1;            // m
 constexpr double kUrbanZ0Min = 0.01;               // m（λp → 0 时 z0 → 0，用裸地 z0 兜底）
 constexpr double kUrbanZ0Max = 5.0;                // m（Masson 2000 的 z0_town 上限）
+// 2026-12-09 方法选项（决定 #3）：urbanRoughnessMethod = ruleOfThumb，Grimmond & Oke (1999, JAM 38:1262) 经验比例
+// d = 0.7h、z0 = 0.1h（原 fe/ve 的 2h/3 与 h/10 合并为这一个）；h 下限与 z0 夹取同 Macdonald。
+constexpr double kRuleOfThumbDisplacement = 0.7;
+constexpr double kRuleOfThumbRoughness = 0.1;
 constexpr double kStreetWidthMin = 0.1;            // m
 // Masson (2000, BLM 94:357) 街谷风：U_can = (2/π)·exp(−h/(4W))·U_top
 constexpr double kMassonFactor = 2.0 / kPi;
@@ -148,6 +160,17 @@ constexpr double kPrataXi = 46.5;                  // ξ = 46.5·e/T（e hPa，T
 constexpr double kPrataA = 1.2;
 constexpr double kPrataB = 3.0;
 constexpr double kSwinbank = 5.31e-13;             // L↓ = 5.31e-13·T⁶
+// 2026-12-09 方法选项（决定 #4）：Brutsaert (1975, WRR 11:742) ε = 1.24·(e/T)^(1/7)（e hPa，T K）；
+// e 下限 0.01 hPa（c9dd762 pixeleb/forcing/forcing_metadata.cpp:761 原式）。
+constexpr double kBrutsaertSkyA = 1.24;
+constexpr double kBrutsaertVapourMin = 0.01;       // hPa
+// 2026-12-09 方法选项（决定 #5）：天空方向辐亮度 skyAngularModel = angular。Unsworth & Monteith (1975, QJRMS 101:13)
+// ε(θ) = a + b·ln(u·secθ)，英格兰 46 次晴空扫描均值 a = 0.70 ± 0.05、b = 0.090 ± 0.002（u 为折算可降水 cm）。
+// secθ 截断到 kSkySecantMax（θ ≤ 84.26°，地平线附近有界）；归一化用的半球发射率夹到 [kSkyEmissivityMin, 1]。
+constexpr double kUnsworthA = 0.70;
+constexpr double kUnsworthB = 0.090;
+constexpr double kSkySecantMax = 10.0;
+constexpr double kSkyEmissivityMin = 0.1;
 
 // §1.13 Ball–Berry（Ball, Woodrow & Berry 1987；叶面湿度与叶面 CO2；Collatz et al. 1991）
 constexpr double kTetensA = 6.107;                 // es = 6.107·10^(7.5c/(237.3+c)) hPa（引擎统一 Tetens）
@@ -200,6 +223,240 @@ constexpr double kCharnockStartZ0 = 1.0e-4;
 constexpr int kKbYang2008 = 0;        // 自然土壤/裸地/冰雪
 constexpr int kKbKanda2007 = 1;       // 不透水面/屋面/路面/城市
 constexpr int kKbBrutsaertSmooth = 2; // 水面
+
+static_assert(kKbConstantDefault == kKbFallback, "constant kB-1 default must stay ln 10 (= kKbFallback)");
+
+// ==========================================================================
+// 0b. 方法选项编码（2026-12-09 方法选项，决定 #1–#13；scratch/param-audit/method-options-decisions.md）
+// ==========================================================================
+// 每个键一个 enum class。取值名（canonical）是工程/元数据里写出的字符串；旧值只作别名读取（决定的用户规则 5）。
+// 整数编码：已有 GPU 缓冲/控制字段整数的键沿用原整数（soilResistanceMethod = 材质 rssMethod、soilThermalMethod =
+// 材质 thermalMethod、soilHeatMethod = soilTemperatureMethod、photosynthesisModel = vegetationTemperatureMethod、
+// diffuseSplit = shortwave_split::kMode*），其余键推荐值 = 0。GLSL #define UE_*（unified_exchange.glsl）与 Python
+// unified_exchange.OPTIONS 的 code 数值相同（tests/unified 逐项核对）。
+// 未知取值 → 推荐值并置 fellBack（调用方警告，不报错退出；用户规则 4）。indoorHeatTransferCoefficient（#14）只有数值，
+// 即 kIndoorConvection，没有枚举。
+enum class StabilityCorrection : int { off = 0, on = 1, prescribedL = 2 };              // #1 "true"|"false"|"prescribedL"(隐藏)
+enum class HeatRoughnessMethod : int { formula = 0, constant = 1 };                       // #2
+enum class UrbanRoughnessMethod : int { macdonald = 0, ruleOfThumb = 1 };                 // #3
+enum class LongwaveFallback : int { prata = 0, brutsaert = 1, swinbank = 2, none = 3 };   // #4
+enum class SkyAngularModel : int { isotropic = 0, angular = 1 };                          // #5
+enum class CanopyResistanceNetwork : int { ground = 0, scope = 1 };                       // #6
+enum class SoilBottomBoundary : int { zeroFlux = 0, fixedTemperature = 1 };               // #7
+enum class SoilResistanceMethod : int { constant = 0, sellers = 1 };                      // #8（= 材质 rssMethod）
+enum class SoilThermalMethod : int { constant = 0, johansen = 1 };                        // #9（= 材质 thermalMethod）
+enum class SoilHeatMethod : int { direct = 0, surface = 1, depth = 2 };                   // #10（= soilTemperatureMethod）
+enum class PhotosynthesisModel : int { collatz = 0, md12 = 1 };                           // #11（= vegetationTemperatureMethod）
+enum class DiffuseSplit : int { fixed = 0, erbs = 1 };                                    // #12（= shortwave_split::kMode*）
+enum class SoilEmissivityModel : int { hapke = 0, constant = 1 };                         // #13
+
+// 名表项；表以 {nullptr, …} 结尾。names 按“推荐、备选、隐藏”排列，names[0] 即推荐值（默认）。
+template <class E> struct OptionEntry {
+    const char* text;
+    E value;
+};
+template <class E> struct OptionTraits;
+
+template <> struct OptionTraits<StabilityCorrection> {
+    static constexpr const char* key = "stabilityCorrection";
+    static constexpr OptionEntry<StabilityCorrection> names[] = {
+        {"true", StabilityCorrection::on}, {"false", StabilityCorrection::off},
+        {"prescribedL", StabilityCorrection::prescribedL}, {nullptr, StabilityCorrection::on}};
+    static constexpr OptionEntry<StabilityCorrection> aliases[] = {
+        {"1", StabilityCorrection::on}, {"0", StabilityCorrection::off}, {nullptr, StabilityCorrection::on}};
+};
+template <> struct OptionTraits<HeatRoughnessMethod> {
+    static constexpr const char* key = "heatRoughnessMethod";
+    static constexpr OptionEntry<HeatRoughnessMethod> names[] = {
+        {"formula", HeatRoughnessMethod::formula}, {"constant", HeatRoughnessMethod::constant},
+        {nullptr, HeatRoughnessMethod::formula}};
+    static constexpr OptionEntry<HeatRoughnessMethod> aliases[] = {{nullptr, HeatRoughnessMethod::formula}};
+};
+template <> struct OptionTraits<UrbanRoughnessMethod> {
+    static constexpr const char* key = "urbanRoughnessMethod";
+    static constexpr OptionEntry<UrbanRoughnessMethod> names[] = {
+        {"macdonald", UrbanRoughnessMethod::macdonald}, {"ruleOfThumb", UrbanRoughnessMethod::ruleOfThumb},
+        {nullptr, UrbanRoughnessMethod::macdonald}};
+    static constexpr OptionEntry<UrbanRoughnessMethod> aliases[] = {{nullptr, UrbanRoughnessMethod::macdonald}};
+};
+template <> struct OptionTraits<LongwaveFallback> {
+    static constexpr const char* key = "longwaveFallback";
+    static constexpr OptionEntry<LongwaveFallback> names[] = {
+        {"prata", LongwaveFallback::prata}, {"brutsaert", LongwaveFallback::brutsaert},
+        {"swinbank", LongwaveFallback::swinbank}, {"none", LongwaveFallback::none}, {nullptr, LongwaveFallback::prata}};
+    // st 旧键 variables.longwaveDown.fallback 的取值 none | brutsaert 与新取值同名（brutsaert 按字面实现 Brutsaert）。
+    static constexpr OptionEntry<LongwaveFallback> aliases[] = {{nullptr, LongwaveFallback::prata}};
+};
+template <> struct OptionTraits<SkyAngularModel> {
+    static constexpr const char* key = "skyAngularModel";
+    static constexpr OptionEntry<SkyAngularModel> names[] = {
+        {"isotropic", SkyAngularModel::isotropic}, {"angular", SkyAngularModel::angular}, {nullptr, SkyAngularModel::isotropic}};
+    static constexpr OptionEntry<SkyAngularModel> aliases[] = {{nullptr, SkyAngularModel::isotropic}};
+};
+template <> struct OptionTraits<CanopyResistanceNetwork> {
+    static constexpr const char* key = "canopyResistanceNetwork";
+    static constexpr OptionEntry<CanopyResistanceNetwork> names[] = {
+        {"ground", CanopyResistanceNetwork::ground}, {"scope", CanopyResistanceNetwork::scope},
+        {nullptr, CanopyResistanceNetwork::ground}};
+    static constexpr OptionEntry<CanopyResistanceNetwork> aliases[] = {{nullptr, CanopyResistanceNetwork::ground}};
+};
+template <> struct OptionTraits<SoilBottomBoundary> {
+    static constexpr const char* key = "soilBottomBoundary";
+    static constexpr OptionEntry<SoilBottomBoundary> names[] = {
+        {"zeroFlux", SoilBottomBoundary::zeroFlux}, {"fixedTemperature", SoilBottomBoundary::fixedTemperature},
+        {nullptr, SoilBottomBoundary::zeroFlux}};
+    static constexpr OptionEntry<SoilBottomBoundary> aliases[] = {{nullptr, SoilBottomBoundary::zeroFlux}};
+};
+template <> struct OptionTraits<SoilResistanceMethod> {
+    static constexpr const char* key = "soilResistanceMethod";
+    static constexpr OptionEntry<SoilResistanceMethod> names[] = {
+        {"sellers", SoilResistanceMethod::sellers}, {"constant", SoilResistanceMethod::constant},
+        {nullptr, SoilResistanceMethod::sellers}};
+    static constexpr OptionEntry<SoilResistanceMethod> aliases[] = {{nullptr, SoilResistanceMethod::sellers}};
+};
+template <> struct OptionTraits<SoilThermalMethod> {
+    static constexpr const char* key = "soilThermalMethod";
+    static constexpr OptionEntry<SoilThermalMethod> names[] = {
+        {"johansen", SoilThermalMethod::johansen}, {"constant", SoilThermalMethod::constant}, {nullptr, SoilThermalMethod::johansen}};
+    // st 旧键 soilThermal 的取值 moisture 即 Johansen。
+    static constexpr OptionEntry<SoilThermalMethod> aliases[] = {
+        {"moisture", SoilThermalMethod::johansen}, {nullptr, SoilThermalMethod::johansen}};
+};
+template <> struct OptionTraits<SoilHeatMethod> {
+    static constexpr const char* key = "soilHeatMethod";
+    static constexpr OptionEntry<SoilHeatMethod> names[] = {
+        {"surface", SoilHeatMethod::surface}, {"depth", SoilHeatMethod::depth}, {"direct", SoilHeatMethod::direct},
+        {nullptr, SoilHeatMethod::surface}};
+    // fe/ve 旧键 control.soilTemperatureMethod / 材质 params.method：1 = surface，2 = depth，0 = direct。
+    static constexpr OptionEntry<SoilHeatMethod> aliases[] = {
+        {"1", SoilHeatMethod::surface}, {"2", SoilHeatMethod::depth}, {"0", SoilHeatMethod::direct}, {nullptr, SoilHeatMethod::surface}};
+};
+template <> struct OptionTraits<PhotosynthesisModel> {
+    static constexpr const char* key = "photosynthesisModel";
+    static constexpr OptionEntry<PhotosynthesisModel> names[] = {
+        {"collatz", PhotosynthesisModel::collatz}, {"md12", PhotosynthesisModel::md12}, {nullptr, PhotosynthesisModel::collatz}};
+    // fe/ve 旧键 vegetationTemperatureMethod：0 = collatz，1 = md12。
+    static constexpr OptionEntry<PhotosynthesisModel> aliases[] = {
+        {"0", PhotosynthesisModel::collatz}, {"1", PhotosynthesisModel::md12}, {nullptr, PhotosynthesisModel::collatz}};
+};
+template <> struct OptionTraits<DiffuseSplit> {
+    static constexpr const char* key = "diffuseSplit";
+    static constexpr OptionEntry<DiffuseSplit> names[] = {
+        {"erbs", DiffuseSplit::erbs}, {"fixed", DiffuseSplit::fixed}, {nullptr, DiffuseSplit::erbs}};
+    // fe/ve 旧键 light.diffuseFractionMode 取值同名；st 旧 diffuseFraction = −1 / 正数 由调用方按数值换算。
+    static constexpr OptionEntry<DiffuseSplit> aliases[] = {{nullptr, DiffuseSplit::erbs}};
+};
+template <> struct OptionTraits<SoilEmissivityModel> {
+    static constexpr const char* key = "soilEmissivityModel";
+    static constexpr OptionEntry<SoilEmissivityModel> names[] = {
+        {"hapke", SoilEmissivityModel::hapke}, {"constant", SoilEmissivityModel::constant}, {nullptr, SoilEmissivityModel::hapke}};
+    // fe/ve 旧键 Scene.backgroundHeterogeneity：Hapke → hapke（大小写不敏感即可），None / Lambert → constant。
+    static constexpr OptionEntry<SoilEmissivityModel> aliases[] = {
+        {"None", SoilEmissivityModel::constant}, {"Lambert", SoilEmissivityModel::constant}, {nullptr, SoilEmissivityModel::hapke}};
+};
+
+// 解析结果：value 为取值；fellBack = 未知取值已回退到推荐值（调用方警告）；alias = 用了旧值/大小写不同的写法
+// （调用方可提示“请改用 canonical 名”）。空串视为未给出：推荐值，两个标志都为 false。
+template <class E> struct ParsedOption {
+    E value;
+    bool fellBack = false;
+    bool alias = false;
+};
+
+namespace detail {
+inline std::string_view trimOption(std::string_view s)
+{
+    const auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    while (!s.empty() && space(s.front())) s.remove_prefix(1);
+    while (!s.empty() && space(s.back())) s.remove_suffix(1);
+    return s;
+}
+inline bool equalsNoCase(std::string_view a, const char* b)
+{
+    const std::string_view bv(b);
+    if (a.size() != bv.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(bv[i]))) return false;
+    return true;
+}
+}  // namespace detail
+
+// 推荐值（= names[0]，即默认值）。
+template <class E> constexpr E optionRecommended() { return OptionTraits<E>::names[0].value; }
+// 统一键名（叶子名）。
+template <class E> constexpr const char* optionKey() { return OptionTraits<E>::key; }
+// 整数编码（= GLSL UE_* = Python OPTIONS[key]["codes"]）。
+template <class E> constexpr int optionCode(E value) { return static_cast<int>(value); }
+
+// 字符串 → 取值：先比 canonical 名（区分大小写），再不区分大小写比 canonical 名与别名；都不中 → 推荐值 + fellBack。
+template <class E>
+ParsedOption<E> parseOption(std::string_view text)
+{
+    using Tr = OptionTraits<E>;
+    const std::string_view t = detail::trimOption(text);
+    if (t.empty()) return {optionRecommended<E>(), false, false};
+    for (const auto* e = Tr::names; e->text; ++e)
+        if (t == e->text) return {e->value, false, false};
+    for (const auto* e = Tr::names; e->text; ++e)
+        if (detail::equalsNoCase(t, e->text)) return {e->value, false, true};
+    for (const auto* e = Tr::aliases; e->text; ++e)
+        if (detail::equalsNoCase(t, e->text)) return {e->value, false, true};
+    return {optionRecommended<E>(), true, false};
+}
+
+// 整数编码 → 取值（GPU/旧整数字段）；不在表中 → 推荐值 + fellBack。
+template <class E>
+ParsedOption<E> optionFromCode(int code)
+{
+    for (const auto* e = OptionTraits<E>::names; e->text; ++e)
+        if (static_cast<int>(e->value) == code) return {e->value, false, false};
+    return {optionRecommended<E>(), true, false};
+}
+
+// 取值 → canonical 名（写工程/元数据用）；非法枚举值 → 推荐值的名。
+template <class E>
+const char* optionName(E value)
+{
+    for (const auto* e = OptionTraits<E>::names; e->text; ++e)
+        if (e->value == value) return e->text;
+    return OptionTraits<E>::names[0].text;
+}
+
+// 按键名解析（配置读取处的通用入口、测试用）：code 为整数编码；未知键 → code = −1、fellBack、knownKey = false。
+struct OptionParse {
+    int code = -1;
+    bool fellBack = true;
+    bool alias = false;
+    bool knownKey = false;
+};
+namespace detail {
+template <class E>
+bool parseOptionKey(std::string_view key, std::string_view text, OptionParse& out)
+{
+    if (key != OptionTraits<E>::key) return false;
+    const ParsedOption<E> p = parseOption<E>(text);
+    out = {static_cast<int>(p.value), p.fellBack, p.alias, true};
+    return true;
+}
+}  // namespace detail
+inline OptionParse parseOptionByKey(std::string_view key, std::string_view text)
+{
+    OptionParse out;
+    (void)(detail::parseOptionKey<StabilityCorrection>(key, text, out) || detail::parseOptionKey<HeatRoughnessMethod>(key, text, out) ||
+           detail::parseOptionKey<UrbanRoughnessMethod>(key, text, out) || detail::parseOptionKey<LongwaveFallback>(key, text, out) ||
+           detail::parseOptionKey<SkyAngularModel>(key, text, out) || detail::parseOptionKey<CanopyResistanceNetwork>(key, text, out) ||
+           detail::parseOptionKey<SoilBottomBoundary>(key, text, out) || detail::parseOptionKey<SoilResistanceMethod>(key, text, out) ||
+           detail::parseOptionKey<SoilThermalMethod>(key, text, out) || detail::parseOptionKey<SoilHeatMethod>(key, text, out) ||
+           detail::parseOptionKey<PhotosynthesisModel>(key, text, out) || detail::parseOptionKey<DiffuseSplit>(key, text, out) ||
+           detail::parseOptionKey<SoilEmissivityModel>(key, text, out));
+    return out;
+}
+
+// 带回退标志的结果（方法分派函数用）：fellBack = 缺数据或未知方法，已按注释回退（调用方警告）。
+template <class T> struct WithFallback {
+    T value{};
+    bool fellBack = false;
+};
 
 // ==========================================================================
 // 标量工具
@@ -446,6 +703,16 @@ Scalar<Z0, K> heatRoughness(const Z0& z0m, const K& kb)
     return ad::max(T(z0m) * ad::exp(-T(kb)), kZ0hMin);
 }
 
+// 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod = constant 的 kB⁻¹（值取 st classes.json heatRoughnessKbConstant /
+// energy.heatRoughnessKb，fe/ve 材质或控制项）。value 非有限或 ≤ 0（未给）→ kKbConstantDefault = 2.3026，fellBack；
+// > kKbMax = 25 → 25，fellBack（夹到 25 并警告，不报错）；否则原值。
+inline WithFallback<double> constantHeatRoughnessKb(double value)
+{
+    if (!std::isfinite(value) || !(value > 0.0)) return {kKbConstantDefault, true};
+    if (value > kKbMax) return {kKbMax, true};
+    return {value, false};
+}
+
 // ==========================================================================
 // §1.5 对数廓线与整体阻抗
 // ==========================================================================
@@ -533,6 +800,36 @@ Scalar<Hh, P, F> macdonaldRoughness(const Hh& height, const P& planAreaIndex, co
     if (!(val(argument) > 0.0)) return T(kUrbanZ0Min);
     const T z0 = h * ratio * ad::exp(-1.0 / ad::sqrt(argument));
     return ad::clamp(z0, kUrbanZ0Min, kUrbanZ0Max);
+}
+
+// 城市 d 与 z0（从地面起算，m）。
+template <class T> struct UrbanRoughness {
+    T displacement{};
+    T z0m{};
+};
+
+// 2026-12-09 方法选项（决定 #3）：Grimmond & Oke (1999, JAM 38:1262) 经验比例 d = 0.7h、z0 = 0.1h；
+// h ≥ 0.1 m（非有限 → 0.1），z0 夹到 [0.01, 5] m（同 macdonaldRoughness）。
+template <class Hh>
+UrbanRoughness<Scalar<Hh>> urbanRoughnessRuleOfThumb(const Hh& height)
+{
+    using T = Scalar<Hh>;
+    const T h = finite(height) ? ad::max(T(height), kUrbanHeightMin) : T(kUrbanHeightMin);
+    return {kRuleOfThumbDisplacement * h, ad::clamp(T(kRuleOfThumbRoughness * h), kUrbanZ0Min, kUrbanZ0Max)};
+}
+
+// 按 urbanRoughnessMethod 分派：macdonald → {macdonaldDisplacement(h, λp), macdonaldRoughness(h, λp, λf)}；
+// ruleOfThumb → urbanRoughnessRuleOfThumb(h)（不用 λp、λf）。未知枚举值 → macdonald。
+template <class Hh, class P, class F>
+UrbanRoughness<Scalar<Hh, P, F>> urbanDisplacementRoughness(UrbanRoughnessMethod method, const Hh& height, const P& planAreaIndex,
+                                                            const F& frontalArea)
+{
+    using T = Scalar<Hh, P, F>;
+    if (method == UrbanRoughnessMethod::ruleOfThumb) {
+        const auto r = urbanRoughnessRuleOfThumb(T(height));
+        return {r.displacement, r.z0m};
+    }
+    return {macdonaldDisplacement(T(height), T(planAreaIndex)), macdonaldRoughness(T(height), T(planAreaIndex), T(frontalArea))};
 }
 
 // 屋顶风：参考风按对数廓线（含 ψm）换到屋顶高度 h：U_top = windAtHeight(U_ref, zref − d, h − d, z0, 1/L)。
@@ -680,6 +977,71 @@ Scalar<A, L, W, U> leafPathResistancePerLeaf(const A& above, const L& lai, const
     return ad::max(area * T(above) + leafBoundaryResistance(T(leafWidth), T(leafWind)), kResistanceMin);
 }
 
+// --------------------------------------------------------------------------
+// 2026-12-09 方法选项（决定 #6）：canopyResistanceNetwork = scope（隐藏选项）。
+// SCOPE（van der Tol et al. 2009, Biogeosciences 6:3109；resistances.m / ebal.m，Wallace & Verhoef 2000）：冠层公共路径
+// above = rai + rar + rac 由 LAI 个叶单元与 1 个土壤单元共享，按 (LAI + 1) 放大。参数与 ground 网络相同（above、rws、rbs、
+// 叶宽 w、叶面风 u），LAI 非有限或 < 0 → 0。下限 1e-3。
+// 土壤（地面面积制）r = (LAI + 1)·(above + rws + rbs)：c9dd762 shared/physics/energyphysics.h:407
+//   (area + 1)·(raa + rws + 10) 与 voxeleb/shader/aeresist.comp:653 (laimax + 1)·(rai + rar + rac + rwcs + rbs) 同式
+//   （= SCOPE ebal.m ras = (LAI+1)(raa + raws)，raws = rws + rbs；rbs 在括号内，rac 也在公共路径内）。
+//   对应 ground 网络 soilPathResistance(above, rws, rbs) = above + rws + rbs。
+template <class A, class L, class Rw, class Rb>
+Scalar<A, L, Rw, Rb> scopeSoilResistance(const A& above, const L& lai, const Rw& soilProfile, const Rb& soilBoundary)
+{
+    using T = Scalar<A, L, Rw, Rb>;
+    const T area = finite(lai) ? ad::max(T(lai), 0.0) : T(0.0);
+    return ad::max((area + 1.0) * (T(above) + T(soilProfile) + T(soilBoundary)), kResistanceMin);
+}
+
+// 叶片（单片叶面积制，fe 面元叶 / ve 每面）r = (LAI + 1)·above + 70·√(w/u)：c9dd762 energyphysics.h:405 原式
+//   （(LAI + 1) 只放大公共路径，叶边界层不放大）。对应 ground 网络 leafPathResistancePerLeaf = LAI·above + 70·√(w/u)，
+//   两者只差公共路径系数 LAI → LAI + 1。（c9dd762 aeresist.comp:698 为 SCOPE 严格式 (LAI + 1)·(above + 70/LAI·√(w/u))，
+//   多出 70/LAI·√(w/u) 一项；按决定 #6 取 energyphysics.h 写法，见 options-lib-report.md。）
+template <class A, class L, class W, class U>
+Scalar<A, L, W, U> scopeLeafResistance(const A& above, const L& lai, const W& leafWidth, const U& leafWind)
+{
+    using T = Scalar<A, L, W, U>;
+    const T area = finite(lai) ? ad::max(T(lai), 0.0) : T(0.0);
+    return ad::max((area + 1.0) * T(above) + leafBoundaryResistance(T(leafWidth), T(leafWind)), kResistanceMin);
+}
+
+// 叶片（地面面积制，st 冠层通量用）r = [(LAI + 1)·above + 70·√(w/u)]/LAI，LAI ≥ 1e-6；即 scopeLeafResistance/LAI，
+//   与 ground 网络 leafPathResistanceGround = leafPathResistancePerLeaf/LAI 对应。
+template <class A, class L, class W, class U>
+Scalar<A, L, W, U> scopeLeafResistanceGround(const A& above, const L& lai, const W& leafWidth, const U& leafWind)
+{
+    using T = Scalar<A, L, W, U>;
+    const T area = finite(lai) ? ad::max(T(lai), kLaiMin) : T(kLaiMin);
+    return ad::max(((area + 1.0) * T(above) + leafBoundaryResistance(T(leafWidth), T(leafWind))) / area, kResistanceMin);
+}
+
+// 按 canopyResistanceNetwork 分派（未知枚举值 → ground）。
+template <class A, class L, class Rw, class Rb>
+Scalar<A, L, Rw, Rb> canopySoilResistance(CanopyResistanceNetwork network, const A& above, const L& lai, const Rw& soilProfile,
+                                          const Rb& soilBoundary)
+{
+    using T = Scalar<A, L, Rw, Rb>;
+    if (network == CanopyResistanceNetwork::scope) return scopeSoilResistance(T(above), T(lai), T(soilProfile), T(soilBoundary));
+    return soilPathResistance(T(above), T(soilProfile), T(soilBoundary));
+}
+template <class A, class L, class W, class U>
+Scalar<A, L, W, U> canopyLeafResistancePerLeaf(CanopyResistanceNetwork network, const A& above, const L& lai, const W& leafWidth,
+                                               const U& leafWind)
+{
+    using T = Scalar<A, L, W, U>;
+    if (network == CanopyResistanceNetwork::scope) return scopeLeafResistance(T(above), T(lai), T(leafWidth), T(leafWind));
+    return leafPathResistancePerLeaf(T(above), T(lai), T(leafWidth), T(leafWind));
+}
+template <class A, class L, class W, class U>
+Scalar<A, L, W, U> canopyLeafResistanceGround(CanopyResistanceNetwork network, const A& above, const L& lai, const W& leafWidth,
+                                              const U& leafWind)
+{
+    using T = Scalar<A, L, W, U>;
+    if (network == CanopyResistanceNetwork::scope) return scopeLeafResistanceGround(T(above), T(lai), T(leafWidth), T(leafWind));
+    return leafPathResistanceGround(T(above), T(lai), T(leafWidth), T(leafWind));
+}
+
 // ==========================================================================
 // §1.11 晴空长波（A6/A7）
 // ==========================================================================
@@ -721,6 +1083,40 @@ Scalar<E, Ta> clearSkyLongwave(const E& vapourPressure, const Ta& airTemperature
     return T(swinbankLongwave(airTemperature));
 }
 
+// 2026-12-09 方法选项（决定 #4）：Brutsaert (1975, WRR 11:742) 晴空发射率 ε = 1.24·(max(e, 0.01)/T)^(1/7)
+// （e hPa，T K；c9dd762 pixeleb/forcing/forcing_metadata.cpp:761 原式）。e 或 T 非有限、T ≤ 0 → 0.7（同 prataEmissivity）。
+template <class E, class Ta>
+Scalar<E, Ta> skyEmissivityBrutsaert1975(const E& vapourPressure, const Ta& airTemperature)
+{
+    using T = Scalar<E, Ta>;
+    if (!allFinite(vapourPressure, airTemperature) || !(val(T(airTemperature)) > 0.0)) return T(0.7);
+    return kBrutsaertSkyA * ad::pow(ad::max(T(vapourPressure), kBrutsaertVapourMin) / T(airTemperature), 1.0 / 7.0);
+}
+
+// Brutsaert 晴空 L↓ = ε σ T⁴（T 非有限 → 0）。
+template <class E, class Ta>
+Scalar<E, Ta> brutsaertLongwave(const E& vapourPressure, const Ta& airTemperature)
+{
+    using T = Scalar<E, Ta>;
+    const T t = finite(airTemperature) ? T(airTemperature) : T(0.0);
+    return skyEmissivityBrutsaert1975(vapourPressure, airTemperature) * kSigma * (t * t * t * t);
+}
+
+// 按 longwaveFallback 分派的晴空 L↓（W m-2）。有效湿度 = e 有限且 ≥ 0（e < 0 表示缺测）。
+//   prata / brutsaert：有湿度 → 该式；无湿度 → Swinbank，fellBack。
+//   swinbank：Swinbank，不置 fellBack。
+//   none 或未知枚举值：按 prata 计算并置 fellBack（fe/ve 的 none 视为 prata 并警告；st 的 none = 缺 L↓ 报错，由调用方在调用前处理）。
+template <class E, class Ta>
+WithFallback<Scalar<E, Ta>> clearSkyLongwave(LongwaveFallback method, const E& vapourPressure, const Ta& airTemperature)
+{
+    using T = Scalar<E, Ta>;
+    const bool humid = finite(vapourPressure) && val(T(vapourPressure)) >= 0.0;
+    if (method == LongwaveFallback::swinbank) return {T(swinbankLongwave(airTemperature)), false};
+    if (!humid) return {T(swinbankLongwave(airTemperature)), true};
+    if (method == LongwaveFallback::brutsaert) return {T(brutsaertLongwave(vapourPressure, airTemperature)), false};
+    return {T(prataLongwave(vapourPressure, airTemperature)), method != LongwaveFallback::prata};
+}
+
 // 等效天空温度 T_sky = (L↓/σ)^¼；L↓ ≤ 0 或非有限 → 0。
 template <class Lw>
 Scalar<Lw> skyTemperature(const Lw& longwave)
@@ -737,6 +1133,36 @@ Scalar<Ts> skyLongwave(const Ts& skyTemperatureValue)
     using T = Scalar<Ts>;
     const T t = finite(skyTemperatureValue) ? ad::max(T(skyTemperatureValue), 0.0) : T(0.0);
     return kSigma * (t * t * t * t);
+}
+
+// 2026-12-09 方法选项（决定 #5）：天空方向辐亮度 L(θ)（W m-2 sr-1），只用于方向成像的反射天空项；能量平衡用的 L↓ 不变。
+//   longwave = 半球 L↓（W m-2）；cosTheta = 天顶角余弦；airTemperature = 屏蔽高度气温 K（可选，≤ 0 或非有限表示未知）。
+// isotropic：L = L↓/π。
+// angular：Unsworth & Monteith (1975, QJRMS 101:13) ε(θ) = a + b·ln(u·secθ) = ε_z + b·ln secθ（ε_z 为天顶发射率），
+//   L(θ) = ε(θ)σT_a⁴/π。secθ 截断到 S = kSkySecantMax（cosθ ≤ 1/S，含地平线以下，按 secθ = S，有界）。
+//   截断后半球积分解析：∫₀¹ 2μ·ln min(1/μ, S) dμ = (1 − 1/S²)/2，所以半球发射率 ε_h = ε_z + b(1 − 1/S²)/2，且
+//     L(θ) = (L↓/π)·[1 + (b/ε_h)·(ln min(secθ, S) − (1 − 1/S²)/2)]
+//   对任意 ε_h 都精确满足 ∫ L(θ) cosθ dΩ = L↓（与能量平衡一致）。ε_h = L↓/(σT_a⁴)（给出 T_a 时；此时 L(θ) 即
+//   U&M 原式），否则取参考值 a + b/2 = 0.745（u = 1 cm）；ε_h 夹到 [kSkyEmissivityMin, 1] 保证 L > 0。
+// L↓ ≤ 0 或非有限 → 0；cosθ 非有限 → 各向同性值；未知枚举值 → isotropic。
+template <class Lw, class C, class Ta = double>
+Scalar<Lw, C, Ta> skyAngularRadiance(const Lw& longwave, const C& cosTheta, SkyAngularModel model, const Ta& airTemperature = -1.0)
+{
+    using T = Scalar<Lw, C, Ta>;
+    if (!finite(longwave) || !(val(T(longwave)) > 0.0)) return T(0.0);
+    const T lw(longwave);
+    const T isotropic = lw / kPi;
+    if (model != SkyAngularModel::angular || !finite(cosTheta)) return isotropic;
+    const double muMin = 1.0 / kSkySecantMax;
+    const T mu = ad::clamp(T(cosTheta), muMin, 1.0);
+    T emissivity = T(kUnsworthA + 0.5 * kUnsworthB);
+    if (finite(airTemperature) && val(T(airTemperature)) > 0.0) {
+        const T t(airTemperature);
+        emissivity = lw / (kSigma * t * t * t * t);
+    }
+    emissivity = ad::clamp(emissivity, kSkyEmissivityMin, 1.0);
+    const double mean = 0.5 * (1.0 - muMin * muMin);
+    return isotropic * (1.0 + kUnsworthB / emissivity * (-ad::log(mu) - mean));
 }
 
 // ==========================================================================

@@ -320,6 +320,17 @@ double skyTemperatureFromLongwave(double longwave)
     return std::isfinite(longwave) && longwave > 0.0 ? stream::unified::skyTemperature(longwave) : std::nan("");
 }
 
+double skyTemperatureForView(double longwave, double viewZenithDeg, stream::unified::SkyAngularModel model, double airTemperatureK)
+{
+    namespace ue = stream::unified;
+    if (model != ue::SkyAngularModel::angular || !std::isfinite(viewZenithDeg)) return skyTemperatureFromLongwave(longwave);
+    if (!(std::isfinite(longwave) && longwave > 0.0)) return std::nan("");
+    const double cosTheta = std::cos(viewZenithDeg * ue::kPi / 180.0);
+    const double radiance = ue::skyAngularRadiance(longwave, cosTheta, model,
+                                                   std::isfinite(airTemperatureK) && airTemperatureK > 0.0 ? airTemperatureK : -1.0);
+    return skyTemperatureFromLongwave(ue::kPi * radiance);
+}
+
 // 模块：thermalPixel 的线性形式。输出四组分权重 w、固定地类土壤发射率下的权重 fixed
 // （Σfixed 为 LST 产品归一化因子）和方向反射率 reflectivity（反射天空 = reflectivity × B(T_sky)）。
 bool thermalSceneWeights(const ThermalScene& scene, double lai, double moisture, std::array<double, 4>& w,

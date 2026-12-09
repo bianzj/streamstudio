@@ -14,7 +14,8 @@ from streamjax.io.histream_rt import _camera, _project_config, prepare_project_g
 def ground_config():
     return {
         "scene": {"x": 2, "y": 2, "height": 2, "voxel": 1,
-                  "background": {"spectralName": "soil", "thermalName": "ground"}},
+                  # 2026-12-09 方法选项（决定 #13）：缺省改为 hapke；平地朗伯参考值需显式 constant
+                  "background": {"spectralName": "soil", "thermalName": "ground", "soilEmissivityModel": "constant"}},
         "light": {"zenith": 30, "azimuth": 135, "direct": 1., "skyTemperature": 250},
         "sensor": {"x": 2, "y": 2, "bands": "680 10500", "projection": "parallel", "vza": 0, "vaa": 0},
         "control": {"periodicTraversalCount": 0, "radiationSolver": "traditional", "samples": 4, "raytracingDepth": 1},

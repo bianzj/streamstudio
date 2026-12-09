@@ -38,7 +38,10 @@ struct UrbanEnergySetup {
     double wallConductivity = 1.5, wallCapacity = 1.0e6, wallThickness = 0.5;
     double indoorTemperature = 297.15;
     // 2026-12-08 公式统一（规范 §1.18）：墙体 / 屋顶室内 Robin 边界的综合换热系数 h_in（ISO 6946 Rsi = 0.13 → 7.69）。
-    double indoorConvection = 7.69;  // W m-2 K-1
+    // 2026-12-09 方法选项（决定 #14）：名称统一为 indoorHeatTransferCoefficient（与 FacetEB 同名；旧 JSON 键 indoorConvection 为别名）。
+    double indoorHeatTransferCoefficient = 7.69;  // W m-2 K-1
+    // 2026-12-09 方法选项（决定 #3）：城市 d、z0 的方法 macdonald（推荐，Macdonald 1998）| ruleOfThumb（Grimmond & Oke 1999）。
+    stream::unified::UrbanRoughnessMethod urbanRoughnessMethod = stream::unified::UrbanRoughnessMethod::macdonald;
     // 2026-12-08 公式统一（规范 §4、§1.7）：路面 kB⁻¹ 按 Kanda 2007 公式；> 0 为显式覆盖（classTable ground.heatRoughnessKb
     // 或运行配置 energy.heatRoughnessKb）。屋面 / 墙面改用 DOE-2 换热系数，不再有 kB⁻¹ 与 rbs（原 boundaryResistance 已删除）。
     double heatRoughnessKb = 0.0;
@@ -92,7 +95,7 @@ double surfaceResistance(double deltaT, double cosTilt, double wind, double dens
 // 返回表面热通量（进入墙体为正），next 非空时写出本时次的剖面。
 double envelopeFlux(double surfaceTemperature, const std::vector<double>& profile, double dtSeconds, double conductivity,
                     double capacity, double thickness, double indoor, int layers, std::vector<double>* next = nullptr,
-                    double indoorConvection = 7.69);
+                    double indoorHeatTransferCoefficient = 7.69);
 
 // 一个像元的城市能量平衡状态（逐时次传递）。
 struct UrbanEnergyState {
@@ -101,8 +104,9 @@ struct UrbanEnergyState {
     std::array<std::vector<double>, 4> envelope;  // roof sunlit, roof shaded, wall sunlit, wall shaded profiles
     SoilThermalState streetSun, streetShade;
 };
+// 2026-12-09 方法选项（决定 #7）：bottomTemperature 有限时街道土柱（depth）初始剖面线性过渡到 3 m 处的该温度。
 void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup, double initialTemperature,
-                          SoilHeatMethod method);
+                          SoilHeatMethod method, double bottomTemperature = std::numeric_limits<double>::quiet_NaN());
 
 struct UrbanEnergyResult {
     double netRadiation = 0, sensible = 0, latent = 0, ground = 0, residual = 0;

@@ -7,6 +7,8 @@ from typing import NamedTuple
 
 import numpy as np
 
+from streamjax.core.method_options import soil_emissivity_model
+
 
 class PreparedTriangles(NamedTuple):
     """World triangles and matching project spectrum and temperature names."""
@@ -454,10 +456,14 @@ def load_project_mesh(config, base, assets_root=None, *, voxel=False, dem_band=1
     else:
         ground, shading = _ground(origin, extent, spacing, terrain, ground_resolution)
     angular = np.clip(float(background.get("angularEffectStrength", 0.5)), 0.0, 1.0)
+    # 2026-12-09 方法选项（决定 #13）：scene.background.soilEmissivityModel（hapke 推荐 = 缺省，原缺省“关”）；旧键
+    # heterogeneityEnabled（true = hapke、false = constant）/ backgroundHeterogeneity（Hapke / None）只作别名。
+    # hapke 用隐藏强度 angularEffectStrength（缺省 0.5，opt-hs 定），constant → 0
+    hapke = soil_emissivity_model(background, scene) == "hapke"
     parts.append(MeshPart(ground, shading, background.get("spectralName") or "soil",
                           background.get("thermalName") or "soil_temperature",
                           background.get("materialType") or "Soil", "rigid_body",
-                          angular if background.get("heterogeneityEnabled") else 0.0,
+                          angular if hapke else 0.0,
                           specular=_specular(background), ground=True, material=background.get("materialName") or "soilset"))
     return ProjectMesh(tuple(parts), origin, extent, spacing, terrain, _offsets(config.get("control") or {}, extent))
 

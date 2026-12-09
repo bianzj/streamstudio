@@ -18,6 +18,7 @@
 #pragma once
 #include "../../pixeleb/energy.h"
 #include "../physics/energy_convergence.h"
+#include "../physics/unified_exchange.h"  // 2026-12-09 方法选项：取值编码（stream::unified 枚举）
 #include "../io/raster.h"
 #include "physics/structured_canopy.h"
 #include "physics/terrain_cones.h"
@@ -25,6 +26,7 @@
 
 #include <array>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -205,7 +207,12 @@ struct ImageConfig {
     std::vector<ConeTerrainOverride> coneOverrides;
     std::vector<std::string> coneProblems;
     // TIRTEB-aligned energy-balance options (defaults follow input_tirteb.csv).
-    double diffuseFraction = 0.2;
+    // 2026-12-09 方法选项（决定 #12）：diffuseFraction 是求解实际用的“请求值”（−1 = Erbs，否则固定比例），由
+    // temperature.energy.diffuseSplit（erbs 推荐、缺字段即 erbs | fixed）与 diffuseFraction（固定比例，缺省 0.2）换算得到；
+    // 旧写法 diffuseFraction = −1 是 erbs 的别名，只写正数是 fixed。RT 没有短波输入，只能用固定比例（见 config.cpp）。
+    double diffuseFraction = -1.0;
+    stream::unified::DiffuseSplit diffuseSplit = stream::unified::DiffuseSplit::erbs;
+    double diffuseFractionFixed = 0.2;  // fixed 的比例值（erbs 时也记下，供没有短波的路径用，如光学 LAI/Cab 反演）
     bool enforceSolarLimit = true;
     SoilHeatMethod soilHeatMethod = SoilHeatMethod::Surface;
     bool robustTemperature = true;
@@ -233,6 +240,33 @@ struct ImageConfig {
     double referenceHeight = 15.0;  // override only when referenceHeightSet; else classes.json atmosphere.referenceHeight
     double heatRoughnessKb = -1.0;  // >0 overrides the kB^-1 formula (2026-12-08 formula unification) and any classTable value
                                     // FIX(2026-11-21 B4): bare-soil path only (LAI < 0.5), see energy.h Ground
+    // 2026-12-09 方法选项（scratch/param-audit/method-options-decisions.md，决定 #1–#7、#11、#13）：temperature.energy 下的
+    // 统一方法键（取值名、编码与 fe/ve/py 相同，见 shared/physics/unified_exchange.h 第 0b 节；缺省 = 推荐值）。
+    //   stabilityCorrection：on（true，MOST）| off（false，中性 ψ = 0）；prescribedL 对 st 无意义，按 on 并警告。
+    //   heatRoughnessMethod：formula | constant（值 heatRoughnessKb > 0，否则地类表 ground.heatRoughnessKbConstant；上限 25，超出夹取并警告）。
+    //     没写方法键而 heatRoughnessKb > 0 → constant（旧义：全局覆盖）；heatRoughnessMethodSet 记录是否写了方法键。
+    //   urbanRoughnessMethod：macdonald | ruleOfThumb（Grimmond & Oke 1999 d = 0.7h、z0 = 0.1h）。
+    //   longwaveFallback：prata | brutsaert | swinbank | none（气象强迫缺 L↓ 时的晴空式；优先于强迫元数据的旧键
+    //     variables.longwaveDown.fallback；none = 缺 L↓ 时报错）。longwaveFallbackSet = 运行配置写了该键。
+    //   skyAngularModel：isotropic | angular（只影响方向成像的反射天空项；能量平衡的 L↓ 不变）。
+    //   canopyResistanceNetwork：ground | scope（SCOPE (LAI+1) 放大）。
+    //   soilBottomBoundary：zeroFlux | fixedTemperature（只对 soilHeatMethod = depth 有效）；fixed 的深层温度依次取
+    //     deepSoilTemperature（K）、ERA5 stl4、起转初值（警告）。
+    //   photosynthesisModel：collatz | md12；st 没有 md12 实现，按 collatz 并警告（photosynthesisModel 记录实际用的值）。
+    stream::unified::StabilityCorrection stabilityCorrection = stream::unified::StabilityCorrection::on;
+    stream::unified::HeatRoughnessMethod heatRoughnessMethod = stream::unified::HeatRoughnessMethod::formula;
+    bool heatRoughnessMethodSet = false;
+    stream::unified::UrbanRoughnessMethod urbanRoughnessMethod = stream::unified::UrbanRoughnessMethod::macdonald;
+    stream::unified::LongwaveFallback longwaveFallback = stream::unified::LongwaveFallback::prata;
+    bool longwaveFallbackSet = false;
+    stream::unified::SkyAngularModel skyAngularModel = stream::unified::SkyAngularModel::isotropic;
+    stream::unified::CanopyResistanceNetwork canopyResistanceNetwork = stream::unified::CanopyResistanceNetwork::ground;
+    stream::unified::SoilBottomBoundary soilBottomBoundary = stream::unified::SoilBottomBoundary::zeroFlux;
+    double deepSoilTemperature = std::numeric_limits<double>::quiet_NaN();  // K; NaN = not given
+    stream::unified::PhotosynthesisModel photosynthesisModel = stream::unified::PhotosynthesisModel::collatz;
+    // 方法键的提示：optionWarnings 进入运行 warning（scene_summary.json warnings，未实现 / 不可用的取值、夹取等）；
+    // optionNotes 只写日志（旧键名 / 旧取值按别名读取，不算降级）。
+    std::vector<std::string> optionWarnings, optionNotes;
     // Soil emissivity (dry end). When `soilEmissivitySet` (energy.soilEmissivity given) it replaces
     // ground.emissivity of every soil class, so the EB balance and the imaging / retrieval use one value;
     // otherwise both use the class value of classes.json (0.955 for all soil classes).

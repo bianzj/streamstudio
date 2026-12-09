@@ -220,6 +220,7 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
             // without component temperatures (plain LST retrieval) the observed brightness stands in for the air
             // temperature of the Swinbank clear-sky L↓.
             double skyTemperature = in.skyLongwave ? skyTemperatureFromLongwave(in.skyLongwave->at(pixel)) : NAN;
+            double skyLongwaveUsed = in.skyLongwave ? static_cast<double>(in.skyLongwave->at(pixel)) : NAN;
             if (!std::isfinite(skyTemperature) && in.skyFromObservations) {
                 double sum = 0.0;
                 int count = 0;
@@ -227,8 +228,14 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
                     const float v = values[j][pixel];
                     if (std::isfinite(v) && v >= kMinTemperature && v <= kMaxTemperature) { sum += v; ++count; }
                 }
-                if (count) skyTemperature = skyTemperatureFromLongwave(swinbankLongwave(sum / count));
+                if (count) {
+                    skyLongwaveUsed = swinbankLongwave(sum / count);
+                    skyTemperature = skyTemperatureFromLongwave(skyLongwaveUsed);
+                }
             }
+            // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时每个观测按自己的观测天顶角取反射天空的等效温度（与成像同一函数）。
+            const bool angularSky = config.skyAngularModel == stream::unified::SkyAngularModel::angular && std::isfinite(skyTemperature);
+            const double skyAir = in.skyAirTemperature ? static_cast<double>(in.skyAirTemperature->at(pixel)) : -1.0;
             int valid = 0;
             for (size_t j = 0; j < observations; ++j) {
                 Sample& sample = samples[local * observations + j];
@@ -259,7 +266,9 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
                 sample.sigma = static_cast<float>(item.sigma);
                 sample.lst = item.kind == ObservationKind::Lst;
                 if (!sample.lst && std::isfinite(skyTemperature)) {
-                    sample.sky = static_cast<float>(planck(skyTemperature, item.wavelength));
+                    const double sampleSky = angularSky ? skyTemperatureForView(skyLongwaveUsed, zenith, config.skyAngularModel, skyAir)
+                                                        : skyTemperature;
+                    sample.sky = static_cast<float>(planck(sampleSky, item.wavelength));
                     // FIX(2026-11-21 S-1): mean directional reflectivity of the composite (= 1 - sum w when flat).
                     sample.reflected = static_cast<float>(std::clamp(reflectivity, 0.0, 1.0) * sample.sky);
                 }

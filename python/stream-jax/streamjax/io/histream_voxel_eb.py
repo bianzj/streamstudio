@@ -18,6 +18,9 @@ from streamjax.forcing.voxel_fluid import (
     prepare_voxel_fluid_domain,
 )
 from streamjax.io.histream_geometry import asset_path
+from streamjax.forcing.sky_longwave import sky_longwave
+from streamjax.core.method_options import (deep_soil_temperature, histream_project_methods, method as _method,
+                                           soil_heat_method, with_methods)
 from streamjax.io.histream_rt import _bands, _camera, _numbers, _project_config, _value, _voxel_spectra, prepare_project_geometry
 from streamjax.io.histream_voxels import PreparedVoxels
 from streamjax.io.histream_weather import load_histream_solar_spectra, load_histream_weather
@@ -242,7 +245,9 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
     surface_cells = np.flatnonzero(exposed & (flat_ids >= 0)).astype(np.int32)
     ordered = surface_cells[np.argsort(flat_ids[surface_cells], kind="stable")]
     boundaries = np.searchsorted(flat_ids[ordered], np.arange(len(b.kinds) + 1))
-    veg_method = int(np.clip(_value(controls, "vegetationTemperatureMethod", s["method.vegetation_temperature_method"]), 0, 1))
+    # 2026-12-09 方法选项（决定 #11）：control.photosynthesisModel（旧 vegetationTemperatureMethod 0/1 只作别名，
+    # prepare_voxel_eb_project 已解析进 settings）
+    veg_method = ue.option_code("photosynthesisModel", s["method.photosynthesisModel"])
     local_air_height = (0.5 * max(0.1, _value(fluid, "voxelSize", depth)) if fluid.get("localExchange") else 2.0)
     for slot in np.unique(flat_ids[flat_ids >= 0]):
         name = b.material_names[slot]
@@ -289,7 +294,10 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
                                    water_volumetric_heat_capacity=_value(params, "heatCapacity", s["param.water.volumetric_heat_capacity"]),
                                    water_mixing_depth=_value(params, "mixingDepth", s["param.water.mixing_depth"]))
         else:
-            method = 1 if wood else int(np.clip(_value(controls, "soilTemperatureMethod", _value(params, "method", 1)), 0, 2))
+            # 2026-12-09 方法选项（决定 #10）：control.soilHeatMethod（surface 推荐）；旧 control.soilTemperatureMethod、
+            # 材质 params.method（0/1/2）只作别名
+            method = 1 if wood else ue.option_code(
+                "soilHeatMethod", soil_heat_method(controls, params, default=s["method.soilHeatMethod"]))
             reference_moisture = _soil_fraction(_value(params, "SMC", _value(params, "moisture", 0.0 if wood else 25.0)))
             saturation = _value(params, "Satwater", 0.0 if wood else 0.45)
             if not 0.0 <= saturation <= 1.0:
@@ -300,18 +308,29 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
                 soil_moisture = profile.soil_moisture
             deep_c = _value(params, "Tsoil", 25.0)
             deep = deep_c + s["const.kelvin"] if kind == "soil" and -100.0 < deep_c < 100.0 else seed
+            # 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature → 3 m 底 Dirichlet = 材质 Tsoil（°C，
+            # > 150 按 K；无效 → 起始地表温度并警告，同 opt-hs）；zeroFlux 时 Tsoil 只作初始剖面的底温（原行为）
+            if kind == "soil" and method == 2 and s["method.soilBottomBoundary"] == "fixedTemperature":
+                deep = deep_soil_temperature(params.get("Tsoil"), s["const.kelvin"], seed,
+                                             where=f"VoxelEB material {name!r}: ")
             # 2026-12-08 参数统一：土壤缺字段回退 rss 2000 → 200、rhos 1800 → 1100（cs×rhos = 1.298e6），镜像 fileio_json.cpp
             # 2026-12-08 公式统一（规范 §1.14、§1.16）：同 fileio_json.cpp / fluid_coupling.glsl：材质 rssMethod 缺省
             # "sellers"（rss = Sellers(θ, θs)，θs = Satwater 夹 [0.05, 1]），"constant" 用材质 rss；土壤 thermalMethod
             # 缺省 "johansen"（λ = Johansen k，cs 保持、rhos = C/cs）。2026-12-08 公式统一收尾：Johansen 在时间推进中按
             # 局部含水量求（VoxelGroup.johansen → voxel_history.prepare_history，同 localSoilThermal）；这里的参考含水量值
             # 只作初值 / 缺测回退。
-            constant_rss = str(params.get("rssMethod", "sellers")).strip().lower() == "constant"
+            # 2026-12-09 方法选项（决定 #8、#9）：材质 params.soilResistanceMethod / soilThermalMethod（旧 rssMethod /
+            # thermalMethod 只作别名），无效取值回退推荐值并警告
+            where = f"material {name!r} params."
+            constant_rss = _method("soilResistanceMethod", params.get("soilResistanceMethod"), params.get("rssMethod"),
+                                   default=s["method.soilResistanceMethod"], where=where) == "constant"
             theta_s = float(np.clip(saturation, 0.05, 1.0))
             specific_heat = _value(params, "cs", _value(params, "specificHeat", 1700.0 if wood else 1180.0))
             density = _value(params, "rhos", _value(params, "density", 600.0 if wood else 1100.0))
             conductivity = _value(params, "lambdas", _value(params, "thermalConductivity", 0.15 if wood else 1.55))
-            use_johansen = kind == "soil" and str(params.get("thermalMethod", "johansen")).strip().lower() != "constant"
+            use_johansen = kind == "soil" and _method(
+                "soilThermalMethod", params.get("soilThermalMethod"), params.get("thermalMethod"),
+                default=s["method.soilThermalMethod"], where=where) == "johansen"
             if use_johansen:
                 johansen = thermal_props(theta_s, reference_moisture, variant="ve", settings=s)
                 conductivity = float(johansen.conductivity)
@@ -463,7 +482,10 @@ def _sky_flux(row, light, s):
     if "skyTemperature" in (light or {}):
         return s["const.stefan_boltzmann"] * _value(light, "skyTemperature", 0.0) ** 4
     vapor = getattr(row, "vapor_pressure", None)
-    return float(ue.clear_sky_longwave(-1.0 if vapor is None else vapor, row.air_temperature))
+    # 2026-12-09 方法选项（决定 #4）：回退公式按 method.longwaveFallback（prata 推荐 / brutsaert / swinbank；none → prata
+    # 并警告，见 forcing.sky_longwave）
+    return float(sky_longwave(jnp.nan, vapor_pressure=vapor, air_temperature=row.air_temperature, variant="ve",
+                              settings=s))
 
 
 def _nodes(rows, profiles, groups, spectral_direct, spectral_diffuse, terrain, fluid_domain, fluid_steps,
@@ -570,6 +592,9 @@ def prepare_voxel_eb_project(path, *, geometry: PreparedVoxels | None = None, as
     s = default_settings("ve") if settings is None else settings
     if s.engine != "ve":
         raise ValueError("a VoxelEB project needs settings for the ve engine")
+    # 2026-12-09 方法选项（决定 #1–#7、#10–#13）：工程方法键（新键优先，旧键只作别名）→ 设置覆盖；prepared.settings
+    # 带着它们，run 时同样生效
+    s = with_methods(s, histream_project_methods(config, s, engine="VoxelEB"))
     if geometry is None:
         geometry = prepare_project_geometry(path, assets_root=assets_root, ground_resolution=ground_resolution,
                                              max_voxel_cells=max_voxel_cells, settings=s)
@@ -617,13 +642,15 @@ def prepare_voxel_eb_project(path, *, geometry: PreparedVoxels | None = None, as
                                    custom, tables, rays, samples_per_axis, sensor_atmosphere, s)
         image_options = dict(collision_orders=int(np.clip(_value(control, "voxelCollisionOrders", 2), 2, 5)),
                              periodic_axes=geometry.periodic_axes, include_sky=bool(control.get("skyboxEnabled")))
+        # 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 的天空像元半球发射率用末节点气温（同 voxelrad_image.comp）
+        image_options["sky_air_temperature"] = float(rows[-1].air_temperature)
         if rays is None and samples_per_axis > 1:
             image_options["sample_axis"] = -1
     options = dict(mode="engine", observation=observation, image_options=image_options,
                    scattering_orders=int(np.clip(_value(control, "shortwaveScatteringOrders", 1), 1, 3)),
                    spectral_packet_size=int(np.clip(_value(control, "spectralAccelerationWidth", 100), 1, 1000)),
                    max_steps=int(np.clip(_value(control, "radiationMaxSteps", 64), 1, 4096)),
-                   stability=bool(control.get("stabilityCorrection", s["method.stability_correction"])),
+                   stability=bool(s["method.stabilityCorrection"]),
                    local_exchange=bool(fluid.get("localExchange", False)))
     legacy_count = control.get("periodicNeighborCount", 8) if control.get("periodicBoundary") else 0
     traversals = int(np.clip(control.get("periodicTraversalCount", legacy_count), 0, 20))

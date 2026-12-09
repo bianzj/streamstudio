@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from streamjax.core.method_options import method as _method
 from streamjax.core.settings import default_settings
 from streamjax.forcing.shortwave_split import shortwave_split
 from streamjax.forcing.solar_position import _angles_to_direction, _date_to_j2000, _histream_delta_t, _spa_angles
@@ -210,8 +211,12 @@ def load_histream_weather(config, project_path, assets_root=None, *, weather_pat
     delta_t = np.array([_histream_delta_t(day) for day in dates])
     zenith, azimuth = _spa_angles(elapsed, lat, lon, 100.0, delta_t, np.maximum(100.0, pressure), air, 0.5667, xp=np)
     sun = _angles_to_direction(zenith, azimuth, np)
+    # 2026-12-09 方法选项（决定 #12）：light.diffuseSplit（erbs 推荐 = 缺省：有实测直散列用实测，否则 Erbs；fixed 用
+    # light.direct）；旧键 light.diffuseFractionMode 只作别名（原缺字段为 fixed）
+    split = _method("diffuseSplit", light.get("diffuseSplit"), light.get("diffuseFractionMode"),
+                    default=s["method.diffuseSplit"], where="light.")
     direct = np.asarray(shortwave_split(shortwave, zenith, days, variant="hs", settings=s,
-                                        mode=light.get("diffuseFractionMode") or "fixed",
+                                        mode=split,
                                         fixed_direct_fraction=_number(light, "direct", 0.8),
                                         measured_direct=measured_direct, measured_diffuse=measured_diffuse).direct_fraction)
     co2 = float(np.clip(_number(meteo, "Ca", 380.0), 100.0, 2000.0))

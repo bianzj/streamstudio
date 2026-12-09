@@ -26,7 +26,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isUnifiedProject } from '../../src/renderer/src/project-unified.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from '../../src/renderer/src/energy-convergence.js'
-import { LSCT_DEFAULTS } from '../../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：反演缺省与界面同源
+import { LSCT_DEFAULTS, METHOD_OPTIONS } from '../../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：反演缺省与界面同源
+// 2026-12-09 方法选项（决定 #1–#14）：temperature.energy / surface.urban[] 旧键与旧取值的别名转换（与界面同源）。
+import { streamEnergyMethods, streamUrbanMethods } from '../../src/renderer/src/method-options.js'
 import { createForcingRules, looksLikeMetadataPath } from './forcing.mjs'
 
 // STREAM 工程文件名；COMPONENT_KEYS/LABELS 为四组分温度（光照/阴影土壤、光照/阴影叶片）
@@ -89,21 +91,28 @@ export const ENERGY_KEYS = ['scheme', 'soilHeatMethod', 'temperatureMethod', 'di
   'soilEmissivity', 'soilEmissivityWet', 'soilEmissivityModel', 'soilEmissivityK', 'surfaceTemperatureNormalisation',
   'leafEmissivity', 'soilConductivity', 'soilVolumetricCapacity', 'soilThermal', 'soilHeatFraction', 'spectralBinNm',
   'maxIterations', 'maxUnconvergedFraction',
-  'leafWaterStress', 'stressWiltingWetness', 'stressCriticalWetness']
-// 2026-12-03 (2.2.0)：土壤水分默认进入温度——土壤阻抗 sellers、土壤热参数 moisture、叶片水分胁迫 moisture。
-// 显式写 constant 的旧工程保持原样；soilResistance 只给 value 不给 method 时仍按常数（与引擎 config.cpp 一致）。
-export function soilResistanceMethod(resistance) {
-  if (resistance?.method === 'constant' || resistance?.method === 'sellers') return resistance.method
-  return resistance && hasNumber(resistance.value) && resistance.method === undefined ? 'constant' : 'sellers'
+  'leafWaterStress', 'stressWiltingWetness', 'stressCriticalWetness',
+  // 2026-12-09 方法选项（决定 #1–#13）：统一的方法键（soilThermal、soilResistance.method、diffuseFraction = −1 为旧别名，
+  //   读入时由 streamEnergyMethods 转换；写给引擎只用新键）。deepSoilTemperature（K）为 soilBottomBoundary = fixedTemperature 的给定值。
+  'stabilityCorrection', 'heatRoughnessMethod', 'urbanRoughnessMethod', 'longwaveFallback', 'skyAngularModel',
+  'canopyResistanceNetwork', 'soilBottomBoundary', 'deepSoilTemperature', 'soilResistanceMethod', 'soilThermalMethod',
+  'photosynthesisModel', 'diffuseSplit']
+// 2026-12-09 方法选项（决定 #8）：土壤表面阻抗方法 soilResistanceMethod（sellers 推荐 | constant），常数值仍为 soilResistance.value。
+// 旧写法 soilResistance.method 为别名；只给 value 不给方法时按旧义视为 constant（与引擎 config.cpp 一致）。
+export function soilResistanceMethod(energy) {
+  const normalized = streamEnergyMethods(energy && typeof energy === 'object' ? energy : {})
+  return normalized.soilResistanceMethod ?? METHOD_OPTIONS.soilResistanceMethod.values[0]
 }
-// 2026-12-08：只转写工程里实际给出的部分。只给 value（不给 method）按旧义写成 constant + value；
-// 只给 method 时不写 value（value 由地类表 soil.surfaceResistance 提供）；都没给时返回 {}，引擎按地类表。
-export function soilResistanceOverride(resistance) {
-  if (!resistance || typeof resistance !== 'object') return {}
-  const explicitMethod = resistance.method === 'constant' || resistance.method === 'sellers'
-  const value = hasNumber(resistance.value) ? Number(resistance.value) : undefined
-  if (!explicitMethod && value === undefined) return {}
-  return { soilResistance: { method: soilResistanceMethod(resistance), ...(value !== undefined ? { value } : {}) } }
+// 2026-12-08：只转写工程里实际给出的部分。只给 value（不给方法）按旧义写成 constant + value；
+// 只给方法时不写 value（value 由地类表 soil.surfaceResistance 提供）；都没给时返回 {}，引擎按地类表。
+// 2026-12-09：输入为（已做别名转换的）energy，输出新键 soilResistanceMethod 与 soilResistance.value。
+export function soilResistanceOverride(energy) {
+  const normalized = streamEnergyMethods(energy && typeof energy === 'object' ? energy : {})
+  const value = hasNumber(normalized.soilResistance?.value) ? Number(normalized.soilResistance.value) : undefined
+  return {
+    ...(normalized.soilResistanceMethod ? { soilResistanceMethod: normalized.soilResistanceMethod } : {}),
+    ...(value !== undefined ? { soilResistance: { value } } : {})
+  }
 }
 const isNumeric = (value) => typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
 export function validateEnergy(energy) {
@@ -118,14 +127,23 @@ export function validateEnergy(energy) {
     if (energy[key] !== undefined && energy[key] !== null && energy[key] !== '' && !allowed.includes(energy[key]))
       throw new Error(`${key} 须为 ${allowed.join('、')} 之一`)
   }
-  choice('soilHeatMethod', ['surface', 'depth', 'direct'])
+  choice('soilHeatMethod', METHOD_OPTIONS.soilHeatMethod.values)
   choice('temperatureMethod', ['robust', 'direct'])
   check('diffuseFraction', (v) => v === -1 || (v >= 0 && v <= 1), '须为 0 到 1 之间的数（缺省 0.2）或 -1（Erbs）')
   check('maxUnconvergedFraction', isMaxUnconvergedFraction, '须在 1%–100% 之间')
   check('spectralBinNm', (v) => Number.isInteger(v) && v >= 1 && v <= 100, '须为 1–100 的整数（nm）')
   // 2026-12-08 公式统一（规范 §4）：≤0 表示按公式（Yang 2008 / Kanda 2007 / Brutsaert，按地类 ground.surface 选），>0 为显式覆盖；
   // 不写时服务端不转发，引擎按公式（config.cpp 缺省 −1）。
-  check('heatRoughnessKb', (v) => v <= 20, '须不大于 20（≤0 表示按公式计算 kB⁻¹）')
+  // 2026-12-09 方法选项（决定 #2）：方法由 heatRoughnessMethod 给出；上限统一 25（sanitizeScene 先夹到 25 并警告，这里只拒绝非数）。
+  check('heatRoughnessKb', (v) => v <= 25, '须不大于 25（heatRoughnessMethod = constant 时的 kB⁻¹）')
+  // 2026-12-09 方法选项（决定 #1–#13）：方法键只接受统一取值（旧取值在 streamEnergyMethods 中按别名转换）。
+  for (const key of ['heatRoughnessMethod', 'urbanRoughnessMethod', 'longwaveFallback', 'skyAngularModel', 'canopyResistanceNetwork',
+    'soilBottomBoundary', 'soilResistanceMethod', 'soilThermalMethod', 'photosynthesisModel', 'diffuseSplit', 'soilEmissivityModel']) {
+    choice(key, METHOD_OPTIONS[key].values)
+  }
+  if (energy.stabilityCorrection !== undefined && energy.stabilityCorrection !== null && energy.stabilityCorrection !== '' && typeof energy.stabilityCorrection !== 'boolean')
+    throw new Error('stabilityCorrection 须为 true 或 false')
+  check('deepSoilTemperature', (v) => v > 200 && v < 350, '须在 200–350 K 之间（固定深层温度下边界）')
   check('soilEmissivityK', (v) => v > 0, '须大于 0')
   check('soilHeatFraction', (v) => v >= 0 && v <= 1, '须在 0 与 1 之间')
   check('leafEmissivity', (v) => v > 0 && v <= 1, '须在 (0, 1] 之间')
@@ -196,6 +214,17 @@ export function migrateScene(scene) {
     thermal: { enabled: thermal.enabled, preset: thermal.preset, bands: thermal.bands },
     temperature: { mode: 'rt', components: { source: 'fields', ...(thermal.components || {}) } }
   }
+}
+
+// 作用：2026-12-09 方法选项（决定 #1–#14）：读写工程时把 temperature.energy 与 surface.urban[] 的旧键 / 旧取值换成统一新键
+//   （原地修改 scene）。读：工作台下拉显示的就是新键；写：新保存的工程只含新键。别名规则见 method-options.js。
+export function migrateMethodKeys(scene) {
+  if (!scene || typeof scene !== 'object') return scene
+  const energy = scene.temperature?.energy
+  if (energy && typeof energy === 'object' && !Array.isArray(energy)) scene.temperature.energy = streamEnergyMethods(energy)
+  const urban = scene.surface?.urban
+  if (urban && typeof urban === 'object') scene.surface.urban = Array.isArray(urban) ? urban.map(streamUrbanMethods) : streamUrbanMethods(urban)
+  return scene
 }
 
 // 作用：收集 scene 中所有“栅格输入字段”对象（地表、观测几何、组分、反演观测与掩膜、
@@ -281,6 +310,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     } else return null
     const scene = migrateScene(structuredClone(source.scene))
     if (!scene) throw new Error('STREAM 工程缺少 scene 配置')
+    migrateMethodKeys(scene)
     mapStreamScenePaths(scene, (file) => windowsPath(resolve(baseDir, normalizeHostPath(String(file).trim()))))
     return { path: windowsPath(path), name: String(source.name || basename(baseDir)), description: String(source.description || ''),
       migrated: source.kind === 'stream-scene-project', scene }
@@ -297,6 +327,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     if (!isAbsolute(target) || extname(target).toLowerCase() !== '.json') throw new Error('工程文件须为 .json 的绝对路径')
     const scene = data.scene && typeof data.scene === 'object' ? migrateScene(structuredClone(data.scene)) : null
     if (!scene) throw new Error('缺少影像模拟配置')
+    migrateMethodKeys(scene)
     const baseDir = dirname(target)
     const stored = structuredClone(scene)
     mapStreamScenePaths(stored, (file) => {
@@ -575,6 +606,9 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     const present = (field) => Boolean(field) && (!blank(field.file) || !blank(field.value))
 
     // 1) temperature.energy：引擎会拒绝的取值 → 忽略该项，使用缺省值
+    // 2026-12-09 方法选项：先把旧键 / 旧取值按别名转换为统一方法键（无效取值回退推荐值并登记 warning；kB⁻¹ 超过 25 夹到 25）。
+    if (scene.temperature?.energy && typeof scene.temperature.energy === 'object' && !Array.isArray(scene.temperature.energy))
+      scene.temperature.energy = streamEnergyMethods(scene.temperature.energy, warn)
     const energy = scene.temperature?.energy
     if (energy && typeof energy === 'object' && !Array.isArray(energy)) {
       for (const key of ENERGY_KEYS) {
@@ -589,6 +623,9 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         delete energy.diffuseFraction
       }
     }
+    // 2026-12-09 方法选项（决定 #14）：城市参数 indoorConvection（旧键）→ indoorHeatTransferCoefficient。
+    if (scene.surface?.urban && typeof scene.surface.urban === 'object')
+      scene.surface.urban = Array.isArray(scene.surface.urban) ? scene.surface.urban.map(streamUrbanMethods) : streamUrbanMethods(scene.surface.urban)
     // 2) 起转节点数
     if (scene.temperature && !blank(scene.temperature.spinupHours)) {
       const number = Number(scene.temperature.spinupHours)
@@ -935,11 +972,25 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       vaa: constantInRange(inputField(scene.view?.vaa, '观测方位角 VAA', { required: true }), -360, 360, '观测方位角 VAA')
     }
     // Thermal emission settings shared by EB and RT (the engine reads them from temperature.energy in both modes).
+    // 2026-12-09 方法选项（决定 #5）：天空亮温角度分布只影响方向成像的反射天空项，EB 与 RT 都转发（工程写了才转）。
     const emission = (energy = {}) => ({
       soilEmissivityModel: energy.soilEmissivityModel === 'constant' ? 'constant' : 'hapke',
       ...(hasNumber(energy.soilEmissivityK) ? { soilEmissivityK: Number(energy.soilEmissivityK) } : {}),
       surfaceTemperatureNormalisation: energy.surfaceTemperatureNormalisation === 'directional' ? 'directional' : 'retrieval',
-      ...Object.fromEntries(['soilEmissivity', 'soilEmissivityWet'].filter((key) => hasNumber(energy[key])).map((key) => [key, Number(energy[key])]))
+      ...Object.fromEntries(['soilEmissivity', 'soilEmissivityWet'].filter((key) => hasNumber(energy[key])).map((key) => [key, Number(energy[key])])),
+      ...(METHOD_OPTIONS.skyAngularModel.values.includes(energy.skyAngularModel) ? { skyAngularModel: energy.skyAngularModel } : {})
+    })
+    // 2026-12-09 方法选项（决定 #1–#4、#6、#7、#11、#12）：EB 的方法键只在工程写了时转给引擎（未写的由引擎缺省 = 推荐值决定），
+    //   一律用统一新键名；旧键已在 sanitizeScene 中由 streamEnergyMethods 转换。
+    const energyMethods = (energy = {}) => ({
+      ...(typeof energy.stabilityCorrection === 'boolean' ? { stabilityCorrection: energy.stabilityCorrection } : {}),
+      ...Object.fromEntries(['urbanRoughnessMethod', 'longwaveFallback', 'canopyResistanceNetwork', 'soilBottomBoundary', 'photosynthesisModel', 'diffuseSplit']
+        .filter((key) => METHOD_OPTIONS[key].values.includes(energy[key])).map((key) => [key, energy[key]])),
+      ...(energy.soilBottomBoundary === 'fixedTemperature' && hasNumber(energy.deepSoilTemperature) ? { deepSoilTemperature: Number(energy.deepSoilTemperature) } : {}),
+      // kB⁻¹ constant：工程给了值才写 heatRoughnessKb（上限 25）；没给值时由引擎按地类常数表（classes.json heatRoughnessKbConstant）取值。
+      ...(energy.heatRoughnessMethod === 'constant'
+        ? { heatRoughnessMethod: 'constant', ...(hasNumber(energy.heatRoughnessKb) && Number(energy.heatRoughnessKb) > 0 ? { heatRoughnessKb: Math.min(25, Number(energy.heatRoughnessKb)) } : {}) }
+        : energy.heatRoughnessMethod === 'formula' ? { heatRoughnessMethod: 'formula' } : {})
     })
 
     // 步骤 5：温度来源。mode='eb'：由逐小时气象强迫做能量平衡，需要气象强迫块、起转节点数
@@ -969,22 +1020,24 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           // 引擎缺省以后调整时界面发起的运行也随之生效（此前这里总写 surface / robust / 0.2 / 50）。
           ...(temperatureInput.energy?.soilHeatMethod ? { soilHeatMethod: temperatureInput.energy.soilHeatMethod } : {}),
           ...(temperatureInput.energy?.temperatureMethod ? { temperatureMethod: temperatureInput.energy.temperatureMethod } : {}),
-          ...(hasNumber(temperatureInput.energy?.diffuseFraction) ? { diffuseFraction: Number(temperatureInput.energy.diffuseFraction) } : {}),
+          // 2026-12-09 方法选项（决定 #12）：直散拆分写 diffuseSplit（erbs | fixed）；固定比例值仍为 diffuseFraction（0–1，旧的 −1 已转换）。
+          ...(hasNumber(temperatureInput.energy?.diffuseFraction) && Number(temperatureInput.energy.diffuseFraction) >= 0
+            ? { diffuseFraction: Number(temperatureInput.energy.diffuseFraction) } : {}),
+          ...energyMethods(temperatureInput.energy),
           enforceSolarLimit: temperatureInput.energy?.enforceSolarLimit !== false,
           maxUnconvergedFraction: hasNumber(temperatureInput.energy?.maxUnconvergedFraction)
             ? Number(temperatureInput.energy.maxUnconvergedFraction) : DEFAULT_MAX_UNCONVERGED_FRACTION,
           // FIX(2026-11-24): snow / ice classes are capped at 273.15 K by default; only an explicit false is sent.
           ...(temperatureInput.energy?.iceMelt === false ? { iceMelt: false } : {}),
           ...(hasNumber(temperatureInput.energy?.spectralBinNm) ? { spectralBinNm: Number(temperatureInput.energy.spectralBinNm) } : {}),
-          soilThermal: temperatureInput.energy?.soilThermal === 'constant' ? 'constant' : 'moisture',
+          // 2026-12-09 方法选项（决定 #9）：土壤热物性写 soilThermalMethod（johansen 推荐 | constant；旧 soilThermal = moisture 为别名）。
+          soilThermalMethod: temperatureInput.energy?.soilThermalMethod === 'constant' ? 'constant' : 'johansen',
           leafWaterStress: temperatureInput.energy?.leafWaterStress === 'constant' ? 'constant' : 'moisture',
           ...Object.fromEntries(['stressWiltingWetness', 'stressCriticalWetness']
             .filter((key) => hasNumber(temperatureInput.energy?.[key]))
             .map((key) => [key, Number(temperatureInput.energy[key])])),
-          // Soil directional emissivity and the aerodynamic heat-roughness of the bare-soil path.
+          // Soil directional emissivity and the aerodynamic heat-roughness of the bare-soil path（kB⁻¹ 见 energyMethods）.
           ...emission(temperatureInput.energy),
-          ...(hasNumber(temperatureInput.energy?.heatRoughnessKb)
-            ? { heatRoughnessKb: Number(temperatureInput.energy.heatRoughnessKb) } : {}),
           ...(hasNumber(temperatureInput.energy?.referenceHeight)
             ? { referenceHeight: Number(temperatureInput.energy.referenceHeight) } : {}),
           ...(hasNumber(temperatureInput.energy?.maxAerodynamicResistance)
@@ -997,7 +1050,8 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           // 2026-12-08：土壤表面阻抗只在工程写了 method 或 value 时转给引擎；都没写时引擎按地类表
           // （classes.json soil.resistance / surfaceResistance，可由 classTable 覆盖）。此前总写 {method, value: 200}，
           // 地类表与 classTable 的这两项永远不生效。
-          ...soilResistanceOverride(temperatureInput.energy?.soilResistance)
+          // 2026-12-09 方法选项（决定 #8）：写 soilResistanceMethod 与 soilResistance.value（旧 soilResistance.method 不再写出）。
+          ...soilResistanceOverride(temperatureInput.energy)
         } }
     } else {
       // RT：组分温度（K）。source 为 'package' 时用 4 波段 components.tif，否则四个组分逐项给出

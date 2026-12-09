@@ -14,8 +14,10 @@
 #pragma once
 #include "heat_conduction.h"
 #include "shortwave.h"
+#include "../shared/physics/unified_exchange.h"  // 2026-12-09 方法选项：stream::unified 枚举
 
 #include <array>
+#include <limits>
 
 namespace stream {
 
@@ -88,7 +90,14 @@ struct Ground {
     // （用户 classTable 写了 ground.heatRoughnessKb，或运行配置 energy.heatRoughnessKb > 0）；内置 classes.json 不再写它，缺省 0 = 公式。
     double heatRoughnessKb = 0.0;
     int heatRoughnessScheme = kHeatRoughnessYang;  // 由 classes.cpp 按 ground.surface 设置
-    ThermalMaterial material() const { return ThermalMaterial{conductivity, volumetricCapacity}; }
+    // 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod = constant 的地类常数 kB⁻¹（classes.json ground.heatRoughnessKbConstant，
+    // 恢复 c9dd762 的地类表：裸土 / 城市 5、稀疏灌丛 / 稀树草原 3、农田镶嵌 2.5、短植被 / 冰雪 / 水体 2、森林 1.5；缺省 ln 10）。
+    // formula 时不用。实际进入阻抗的覆盖值由 pixeleb.cpp buildSurface 按方法写到 heatRoughnessKb。
+    double heatRoughnessKbConstant = 2.302585092994046;  // = stream::unified::kKbConstantDefault
+    // 2026-12-09 方法选项（决定 #7）：深层土柱下边界（见 ThermalMaterial）；由 pixeleb.cpp 按 soilBottomBoundary 设置。
+    bool fixedBottom = false;
+    double bottomTemperature = std::numeric_limits<double>::quiet_NaN();
+    ThermalMaterial material() const { return ThermalMaterial{conductivity, volumetricCapacity, fixedBottom, bottomTemperature}; }
 };
 
 // 结构：单像元能量平衡所需的全部地表参数与求解设置（LAI、冠层高、叶片发射率、土壤水分、
@@ -125,6 +134,10 @@ struct EnergySurface {
     // （TiRT scene_fluxes 的地形权重）。缺省 nullptr / 1.0 时结果与以前逐位相同。
     const SurfaceLongwave* longwave = nullptr;
     double soilArea = 1.0;
+    // 2026-12-09 方法选项（决定 #1）：stabilityCorrection = false 时中性（ψ = 0）：1/L 固定为 0，不做 1/L 迭代与括号法回退。
+    bool stabilityCorrection = true;
+    // 2026-12-09 方法选项（决定 #6）：冠层阻抗网络 ground（推荐，地面面积串联）| scope（SCOPE (LAI+1) 放大，共用库）。
+    stream::unified::CanopyResistanceNetwork canopyNetwork = stream::unified::CanopyResistanceNetwork::ground;
 };
 
 // 结构：气象强迫（标准量）：气温 ta（K）、水汽压 ea、气压 p（hPa）、风速、

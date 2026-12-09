@@ -75,7 +75,7 @@ def stability_step(inverse_l, sensible, sunlit_fraction, lad, is_leaf, voxel_sca
     s = resolve(variant, settings, ("ve",), "stability_step")
     if mode not in ("engine", "exact"):
         raise ValueError(f"unknown VoxelEB stability mode {mode!r}")
-    enabled = s["method.stability_correction"] if enabled is None else enabled
+    enabled = s["method.stabilityCorrection"] if enabled is None else enabled
     return _stability_step_ve(inverse_l, sensible, sunlit_fraction, lad, is_leaf, voxel_scale, domain_columns,
                               aero, ground_mask, rho, air_temperature, mode, enabled, advance, s)
 

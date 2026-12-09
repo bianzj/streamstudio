@@ -325,3 +325,213 @@ charnock_solve | 10.0 10.0 0.0 1.5e-05 | 0.36013083030498105 0.00015005809134466
 charnock_solve | 0.0 10.0 0.0 1.5e-05 | 0.0021145250906825165 0.0007803220743359086
 charnock_solve | 5.0 2.0 -0.1 1.4e-05 | 0.19800149495576744 5.175303295324458e-05
 charnock_solve | 8.0 10.0 0.05 1.5e-05 | 0.2208748268506431 6.219260847188243e-05
+constant_heat_roughness_kb | 2.0 | 2.0 0.0
+constant_heat_roughness_kb | 5.0 | 5.0 0.0
+constant_heat_roughness_kb | 25.0 | 25.0 0.0
+constant_heat_roughness_kb | 30.0 | 25.0 1.0
+constant_heat_roughness_kb | 0.0 | 2.302585092994046 1.0
+constant_heat_roughness_kb | -1.0 | 2.302585092994046 1.0
+constant_heat_roughness_kb | nan | 2.302585092994046 1.0
+constant_heat_roughness_kb | inf | 2.302585092994046 1.0
+urban_roughness_rule_of_thumb | 15.0 | 10.5 1.5
+urban_roughness_rule_of_thumb | 0.05 | 0.06999999999999999 0.010000000000000002
+urban_roughness_rule_of_thumb | 3.0 | 2.0999999999999996 0.30000000000000004
+urban_roughness_rule_of_thumb | 80.0 | 56.0 5.0
+urban_roughness_rule_of_thumb | nan | 0.06999999999999999 0.010000000000000002
+urban_roughness_rule_of_thumb | -2.0 | 0.06999999999999999 0.010000000000000002
+urban_displacement_roughness | 0.0 15.0 0.3 -1.0 | 8.281564049755003 1.642305434177856
+urban_displacement_roughness | 1.0 15.0 0.3 -1.0 | 10.5 1.5
+urban_displacement_roughness | 0.0 100.0 0.2 0.3 | 40.59688192342838 5.0
+urban_displacement_roughness | 1.0 100.0 0.2 0.3 | 70.0 5.0
+urban_displacement_roughness | 7.0 15.0 0.3 0.45 | 8.281564049755003 2.1267867053772243
+urban_displacement_roughness | 1.0 nan 0.3 -1.0 | 0.06999999999999999 0.010000000000000002
+scope_soil_resistance | 50.0 3.0 30.0 10.0 | 360.0
+scope_soil_resistance | 50.0 0.0 30.0 10.0 | 90.0
+scope_soil_resistance | 50.0 nan 30.0 10.0 | 90.0
+scope_soil_resistance | 20.0 -1.0 5.0 10.0 | 35.0
+scope_soil_resistance | 0.0 0.0 0.0 0.0 | 0.001
+scope_soil_resistance | 40.0 0.5 12.0 10.0 | 93.0
+scope_leaf_resistance | 50.0 3.0 0.05 1.0 | 215.65247584249852
+scope_leaf_resistance | 50.0 0.0 0.05 1.0 | 65.65247584249853
+scope_leaf_resistance | 20.0 0.5 0.1 0.2 | 79.49747468305833
+scope_leaf_resistance | 20.0 nan 0.1 0.2 | 69.49747468305833
+scope_leaf_resistance | 20.0 6.0 0.02 0.0 | 238.99494936611666
+scope_leaf_resistance | 0.0 3.0 0.05 1.0 | 15.652475842498527
+scope_leaf_resistance_ground | 50.0 3.0 0.05 1.0 | 71.88415861416617
+scope_leaf_resistance_ground | 50.0 0.0 0.05 1.0 | 65652525.842498526
+scope_leaf_resistance_ground | 20.0 0.5 0.1 0.2 | 158.99494936611666
+scope_leaf_resistance_ground | 20.0 nan 0.1 0.2 | 69497494.68305834
+scope_leaf_resistance_ground | 20.0 6.0 0.02 0.0 | 39.832491561019445
+scope_leaf_resistance_ground | 0.0 3.0 0.05 1.0 | 5.217491947499509
+canopy_soil_resistance | 0.0 50.0 3.0 30.0 10.0 | 90.0
+canopy_soil_resistance | 1.0 50.0 3.0 30.0 10.0 | 360.0
+canopy_soil_resistance | 7.0 50.0 3.0 30.0 10.0 | 90.0
+canopy_leaf_resistance_per_leaf | 0.0 50.0 3.0 0.05 1.0 | 165.65247584249852
+canopy_leaf_resistance_per_leaf | 1.0 50.0 3.0 0.05 1.0 | 215.65247584249852
+canopy_leaf_resistance_per_leaf | 7.0 50.0 3.0 0.05 1.0 | 165.65247584249852
+canopy_leaf_resistance_ground | 0.0 50.0 3.0 0.05 1.0 | 55.21749194749951
+canopy_leaf_resistance_ground | 1.0 50.0 3.0 0.05 1.0 | 71.88415861416617
+canopy_leaf_resistance_ground | 7.0 50.0 3.0 0.05 1.0 | 55.21749194749951
+sky_emissivity_brutsaert1975 | 15.0 293.0 | 0.8110078578716167
+sky_emissivity_brutsaert1975 | 0.0 293.0 | 0.2852973511098947
+sky_emissivity_brutsaert1975 | 0.005 260.0 | 0.2902092206312562
+sky_emissivity_brutsaert1975 | 30.0 303.0 | 0.8911425961092427
+sky_emissivity_brutsaert1975 | -1.0 293.0 | 0.2852973511098947
+sky_emissivity_brutsaert1975 | 15.0 0.0 | 0.7
+sky_emissivity_brutsaert1975 | nan 293.0 | 0.7
+sky_emissivity_brutsaert1975 | 15.0 nan | 0.7
+brutsaert_longwave | 15.0 293.0 | 338.9278683369303
+brutsaert_longwave | 5.0 260.0 | 182.71890286958902
+brutsaert_longwave | 25.0 300.0 | 399.3463241307547
+brutsaert_longwave | 15.0 nan | 0.0
+clear_sky_longwave_method | 0.0 15.0 293.0 | 339.25121399439274 0.0
+clear_sky_longwave_method | 0.0 -1.0 293.0 | 335.969801835191 1.0
+clear_sky_longwave_method | 0.0 nan 280.0 | 255.88375142399997 1.0
+clear_sky_longwave_method | 0.0 0.0 260.0 | 172.47433904538096 0.0
+clear_sky_longwave_method | 1.0 15.0 293.0 | 338.9278683369303 0.0
+clear_sky_longwave_method | 1.0 -1.0 293.0 | 335.969801835191 1.0
+clear_sky_longwave_method | 1.0 nan 280.0 | 255.88375142399997 1.0
+clear_sky_longwave_method | 1.0 0.0 260.0 | 75.19973936786289 0.0
+clear_sky_longwave_method | 2.0 15.0 293.0 | 335.969801835191 0.0
+clear_sky_longwave_method | 2.0 -1.0 293.0 | 335.969801835191 0.0
+clear_sky_longwave_method | 2.0 nan 280.0 | 255.88375142399997 0.0
+clear_sky_longwave_method | 2.0 0.0 260.0 | 164.03427705599998 0.0
+clear_sky_longwave_method | 3.0 15.0 293.0 | 339.25121399439274 1.0
+clear_sky_longwave_method | 3.0 -1.0 293.0 | 335.969801835191 1.0
+clear_sky_longwave_method | 3.0 nan 280.0 | 255.88375142399997 1.0
+clear_sky_longwave_method | 3.0 0.0 260.0 | 172.47433904538096 1.0
+clear_sky_longwave_method | 7.0 15.0 293.0 | 339.25121399439274 1.0
+clear_sky_longwave_method | 7.0 -1.0 293.0 | 335.969801835191 1.0
+clear_sky_longwave_method | 7.0 nan 280.0 | 255.88375142399997 1.0
+clear_sky_longwave_method | 7.0 0.0 260.0 | 172.47433904538096 1.0
+sky_angular_radiance | 340.0 1.0 0.0 -1.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.5 0.0 -1.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.2 0.0 -1.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.1 0.0 -1.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.05 0.0 -1.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.0 0.0 -1.0 | 108.22536130248884
+sky_angular_radiance | 340.0 -0.3 0.0 -1.0 | 108.22536130248884
+sky_angular_radiance | 340.0 1.0 0.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.5 0.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.2 0.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.1 0.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.05 0.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.0 0.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 -0.3 0.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 1.0 1.0 -1.0 | 101.75362996554135
+sky_angular_radiance | 340.0 0.5 1.0 -1.0 | 110.81597810603952
+sky_angular_radiance | 340.0 0.2 1.0 -1.0 | 122.79575071861431
+sky_angular_radiance | 340.0 0.1 1.0 -1.0 | 131.85809885911246
+sky_angular_radiance | 340.0 0.05 1.0 -1.0 | 131.85809885911246
+sky_angular_radiance | 340.0 0.0 1.0 -1.0 | 131.85809885911246
+sky_angular_radiance | 340.0 -0.3 1.0 -1.0 | 131.85809885911246
+sky_angular_radiance | 340.0 1.0 1.0 293.0 | 102.29911013724909
+sky_angular_radiance | 340.0 0.5 1.0 293.0 | 110.59762384730166
+sky_angular_radiance | 340.0 0.2 1.0 293.0 | 121.5676622664281
+sky_angular_radiance | 340.0 0.1 1.0 293.0 | 129.8661759764807
+sky_angular_radiance | 340.0 0.05 1.0 293.0 | 129.8661759764807
+sky_angular_radiance | 340.0 0.0 1.0 293.0 | 129.8661759764807
+sky_angular_radiance | 340.0 -0.3 1.0 293.0 | 129.8661759764807
+sky_angular_radiance | 300.0 0.7 1.0 250.0 | 94.30414956815403
+sky_angular_radiance | 450.0 0.7 1.0 280.0 | 141.45622435223106
+sky_angular_radiance | 20.0 0.5 1.0 300.0 | 7.501497440525968
+sky_angular_radiance | 340.0 nan 1.0 293.0 | 108.22536130248884
+sky_angular_radiance | 0.0 0.5 1.0 293.0 | 0.0
+sky_angular_radiance | -5.0 0.5 0.0 293.0 | 0.0
+sky_angular_radiance | nan 0.5 1.0 293.0 | 0.0
+sky_angular_radiance | 340.0 0.5 7.0 293.0 | 108.22536130248884
+sky_angular_radiance | 340.0 0.5 1.0 nan | 110.81597810603952
+# option | key value | code fellBack alias  (value "" = empty string)
+option | stabilityCorrection true | 1 0 0
+option | stabilityCorrection false | 0 0 0
+option | stabilityCorrection prescribedL | 2 0 0
+option | stabilityCorrection 1 | 1 0 1
+option | stabilityCorrection 0 | 0 0 1
+option | stabilityCorrection True | 1 0 1
+option | stabilityCorrection PRESCRIBEDL | 2 0 1
+option | stabilityCorrection noSuchValue | 1 1 0
+option | stabilityCorrection "" | 1 0 0
+option | heatRoughnessMethod formula | 0 0 0
+option | heatRoughnessMethod constant | 1 0 0
+option | heatRoughnessMethod Formula | 0 0 1
+option | heatRoughnessMethod CONSTANT | 1 0 1
+option | heatRoughnessMethod noSuchValue | 0 1 0
+option | heatRoughnessMethod "" | 0 0 0
+option | urbanRoughnessMethod macdonald | 0 0 0
+option | urbanRoughnessMethod ruleOfThumb | 1 0 0
+option | urbanRoughnessMethod Macdonald | 0 0 1
+option | urbanRoughnessMethod RULEOFTHUMB | 1 0 1
+option | urbanRoughnessMethod noSuchValue | 0 1 0
+option | urbanRoughnessMethod "" | 0 0 0
+option | longwaveFallback prata | 0 0 0
+option | longwaveFallback brutsaert | 1 0 0
+option | longwaveFallback swinbank | 2 0 0
+option | longwaveFallback none | 3 0 0
+option | longwaveFallback Prata | 0 0 1
+option | longwaveFallback NONE | 3 0 1
+option | longwaveFallback noSuchValue | 0 1 0
+option | longwaveFallback "" | 0 0 0
+option | skyAngularModel isotropic | 0 0 0
+option | skyAngularModel angular | 1 0 0
+option | skyAngularModel Isotropic | 0 0 1
+option | skyAngularModel ANGULAR | 1 0 1
+option | skyAngularModel noSuchValue | 0 1 0
+option | skyAngularModel "" | 0 0 0
+option | canopyResistanceNetwork ground | 0 0 0
+option | canopyResistanceNetwork scope | 1 0 0
+option | canopyResistanceNetwork Ground | 0 0 1
+option | canopyResistanceNetwork SCOPE | 1 0 1
+option | canopyResistanceNetwork noSuchValue | 0 1 0
+option | canopyResistanceNetwork "" | 0 0 0
+option | soilBottomBoundary zeroFlux | 0 0 0
+option | soilBottomBoundary fixedTemperature | 1 0 0
+option | soilBottomBoundary Zeroflux | 0 0 1
+option | soilBottomBoundary FIXEDTEMPERATURE | 1 0 1
+option | soilBottomBoundary noSuchValue | 0 1 0
+option | soilBottomBoundary "" | 0 0 0
+option | soilResistanceMethod sellers | 1 0 0
+option | soilResistanceMethod constant | 0 0 0
+option | soilResistanceMethod Sellers | 1 0 1
+option | soilResistanceMethod CONSTANT | 0 0 1
+option | soilResistanceMethod noSuchValue | 1 1 0
+option | soilResistanceMethod "" | 1 0 0
+option | soilThermalMethod johansen | 1 0 0
+option | soilThermalMethod constant | 0 0 0
+option | soilThermalMethod moisture | 1 0 1
+option | soilThermalMethod Johansen | 1 0 1
+option | soilThermalMethod CONSTANT | 0 0 1
+option | soilThermalMethod noSuchValue | 1 1 0
+option | soilThermalMethod "" | 1 0 0
+option | soilHeatMethod surface | 1 0 0
+option | soilHeatMethod depth | 2 0 0
+option | soilHeatMethod direct | 0 0 0
+option | soilHeatMethod 1 | 1 0 1
+option | soilHeatMethod 2 | 2 0 1
+option | soilHeatMethod 0 | 0 0 1
+option | soilHeatMethod Surface | 1 0 1
+option | soilHeatMethod DIRECT | 0 0 1
+option | soilHeatMethod noSuchValue | 1 1 0
+option | soilHeatMethod "" | 1 0 0
+option | photosynthesisModel collatz | 0 0 0
+option | photosynthesisModel md12 | 1 0 0
+option | photosynthesisModel 0 | 0 0 1
+option | photosynthesisModel 1 | 1 0 1
+option | photosynthesisModel Collatz | 0 0 1
+option | photosynthesisModel MD12 | 1 0 1
+option | photosynthesisModel noSuchValue | 0 1 0
+option | photosynthesisModel "" | 0 0 0
+option | diffuseSplit erbs | 1 0 0
+option | diffuseSplit fixed | 0 0 0
+option | diffuseSplit Erbs | 1 0 1
+option | diffuseSplit FIXED | 0 0 1
+option | diffuseSplit noSuchValue | 1 1 0
+option | diffuseSplit "" | 1 0 0
+option | soilEmissivityModel hapke | 0 0 0
+option | soilEmissivityModel constant | 1 0 0
+option | soilEmissivityModel None | 1 0 1
+option | soilEmissivityModel Lambert | 1 0 1
+option | soilEmissivityModel Hapke | 0 0 1
+option | soilEmissivityModel CONSTANT | 1 0 1
+option | soilEmissivityModel noSuchValue | 0 1 0
+option | soilEmissivityModel "" | 0 0 0
+option | noSuchKey prata | -1 1 0

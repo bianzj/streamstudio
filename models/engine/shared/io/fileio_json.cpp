@@ -21,12 +21,15 @@
 #include "projectjson.h"
 #include "fileio.h"
 #include "../physics/shortwave_split.h"
+#include "method_options.h"  // 2026-12-09 方法选项：新键 + 旧键别名（共用库 parseOption）
 
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
+
+namespace ue = stream::unified;
 
 namespace {
 using Json = ProjectJson::Json;
@@ -288,15 +291,29 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         ProjectJson::string(control, "radiationSolver", "traditional") == "accelerated";
     settings.spectralAccelerationWidth = std::clamp(
         ProjectJson::integer(control, "spectralAccelerationWidth", 100), 1, 1000);
-    settings.vegetationTemperatureMethod = std::clamp(ProjectJson::integer(control, "vegetationTemperatureMethod", 0), 0, 1);
-    // Missing field = neutral (same compatibility rule as FacetEB).
-    // 2026-12-08 公式统一（规范 §1.23）：MOST 缺省开（原 false）；显式 false 时走 legacy 中性 ψ 管线（旧工程兼容）。
-    settings.stabilityCorrection = ProjectJson::boolean(control, "stabilityCorrection", true);
-    // 2026-12-08 公式统一（规范 §1.4）：裸土 kB⁻¹ 的显式覆盖（>0 生效；缺省 0 = Yang 2008 公式），与 FacetEB 同键。
+    // 2026-12-09 方法选项（决定 #11）：control.photosynthesisModel（collatz | md12），旧 vegetationTemperatureMethod 0/1 作别名。
+    settings.vegetationTemperatureMethod = ue::optionCode(method_options::photosynthesis(control));
+    // 2026-12-08 公式统一（规范 §1.23）：MOST 缺省开（原 false）。
+    // 2026-12-09 方法选项（决定 #1）：true | false | "prescribedL"。false = 纯中性（VoxelEB 不再取 XML 的 L）；
+    //   "prescribedL"（隐藏，旧工程兼容）= 关 MOST、取 XML 的 L（工程 JSON 的 L 恒为 0，即中性）。
     {
-        const float kb = ProjectJson::number(control, "heatRoughnessKb", 0.0f);
-        settings.heatRoughnessKb = std::isfinite(kb) && kb > 0.0f ? std::min(kb, 25.0f) : 0.0f;
+        const auto stability = method_options::stability(control);
+        settings.stabilityCorrection = stability == ue::StabilityCorrection::on;
+        settings.stabilityPrescribedL = stability == ue::StabilityCorrection::prescribedL;
     }
+    // 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod（formula | constant）+ heatRoughnessKb（constant 的值，
+    //   无值 2.302585…，上限 25 夹并警告）；只写正数 heatRoughnessKb 而无方法键 → constant（原 > 0 即覆盖，同值）。
+    {
+        const auto kb = method_options::heatRoughness(control);
+        settings.heatRoughnessMethod = ue::optionCode(kb.method);
+        settings.heatRoughnessKb = static_cast<float>(kb.kb);
+    }
+    // 2026-12-09 方法选项（决定 #3–#7）。
+    settings.urbanRoughnessMethod = ue::optionCode(method_options::controlOption<ue::UrbanRoughnessMethod>(control));
+    settings.longwaveFallback = ue::optionCode(method_options::longwaveFallback(control));
+    settings.skyAngularModel = ue::optionCode(method_options::controlOption<ue::SkyAngularModel>(control));
+    settings.canopyResistanceNetwork = ue::optionCode(method_options::controlOption<ue::CanopyResistanceNetwork>(control));
+    settings.soilBottomBoundary = ue::optionCode(method_options::controlOption<ue::SoilBottomBoundary>(control));
     settings.urbanCanyon = project.urbanCanyon();
     // 短波散射阶数只允许 1~3，超出范围直接报错（不静默截断）。
     settings.shortwaveScatteringOrders = ProjectJson::integer(control, "shortwaveScatteringOrders", 1);
@@ -403,9 +420,9 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
     lightData.solarTemperature = 6000.0f;
     lightData.shortwaveIrradiance = std::clamp(
         ProjectJson::number(light, "shortwaveIrradiance", 0.0f), 0.0f, 2000.0f);
-    // Missing field = legacy fixed split; new projects save "erbs".
-    lightData.diffuseFractionMode = shortwave_split::parseMode(
-        ProjectJson::string(light, "diffuseFractionMode", "fixed"));
+    // 2026-12-09 方法选项（决定 #12）：light.diffuseSplit（erbs | fixed），旧 light.diffuseFractionMode 作别名；
+    //   缺字段 = erbs（原缺字段 = fixed，有意的默认变化）。fixed 的比例仍为 light.direct。
+    lightData.diffuseFractionMode = ue::optionCode(method_options::diffuseSplit(light));
     // 步骤 4：大气配置与输出目录 / 工程定义目录（definedDir 为运行时定义目录的上一级）。
     const AtmosphereXml atmosphere = readAtmosphere(project);
 
@@ -533,8 +550,9 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
     scene.background.bgThermalName = ProjectJson::string(background, "thermalName", "soil_temperature");
     scene.background.bgPropName = ProjectJson::string(background, "materialName", "soilset");
     scene.background.type = objectType(ProjectJson::string(background, "materialType", "Soil"));
-    scene.background.angularEffectStrength = ProjectJson::boolean(background, "heterogeneityEnabled", false)
-        ? std::clamp(ProjectJson::number(background, "angularEffectStrength", 0.5f), 0.0f, 1.0f) : 0.0f;
+    // 2026-12-09 方法选项（决定 #13）：scene.background.soilEmissivityModel（hapke | constant，缺字段 hapke；旧
+    //   heterogeneityEnabled 作别名）。hapke 时强度 angularEffectStrength（隐藏，缺省 0.5），constant 时 0。
+    scene.background.angularEffectStrength = method_options::angularEffectStrength(background);
     scene.background.isDEM = ProjectJson::boolean(source, "terrain", false) && !ProjectJson::string(source, "demFile").empty();
     if (scene.background.isDEM) scene.background.DEMFile = project.resolve(ProjectJson::string(source, "demFile")).string();
     // 步骤 4：地理位置与时间（缺省北京：40°N、116°E、2019 年、东八区），用于 SPA 太阳位置计算。
@@ -802,7 +820,9 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             // DEFERRED[低] 物理: 土壤/建筑的 Tsoil 默认 25（摄氏）且原样传入，而上面的木材分支对 >150 的值自动做 K→°C 转换；用户按开尔文填写 Tsoil=300 时土壤初温变为 300 °C；SMC 默认 25（百分比）与 Satwater 0.45（体积分数）单位也不一致；建议：与木材分支统一温度单位处理，并统一含水量为体积分数。
             // 2026-12-08 参数统一：土壤缺字段回退 rss 2000 → 200、cs×rhos 1180×1800 → 1180×1100（=1.298e6 J m-3 K-1），
             //   lambdas 1.55、Satwater 0.45 不变（classes.json soil.* 值）。
-            value.soilset = {std::clamp(ProjectJson::integer(project.control(),"soilTemperatureMethod",ProjectJson::integer(params,"method",1)),0,2),ProjectJson::number(params,"rss",200),ProjectJson::number(params,"cs",1180),ProjectJson::number(params,"rhos",1100),ProjectJson::number(params,"lambdas",1.55f),ProjectJson::number(params,"Tsoil",25),ProjectJson::number(params,"SMC",25),ProjectJson::number(params,"Satwater",.45f)};
+            // 2026-12-09 方法选项（决定 #10）：soilHeatMethod = control.soilHeatMethod（surface | depth | direct），
+            //   旧 control.soilTemperatureMethod 与材质 params.method（1/2/0）作别名；都没有时 surface（= 原缺省 1）。
+            value.soilset = {ue::optionCode(method_options::materialSoilHeat(project.control(), params)),ProjectJson::number(params,"rss",200),ProjectJson::number(params,"cs",1180),ProjectJson::number(params,"rhos",1100),ProjectJson::number(params,"lambdas",1.55f),ProjectJson::number(params,"Tsoil",25),ProjectJson::number(params,"SMC",25),ProjectJson::number(params,"Satwater",.45f)};
             // Method 1 (semi-infinite conduction): "full" adds the history older
             // than TLASTNUM nodes as exponential modes; absent/"truncated" keeps
             // the legacy 8-node Duhamel sum (bitwise).  Wood (thermalClass 1,
@@ -811,8 +831,10 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
                 ProjectJson::string(project.control(), "soilInertiaHistory", "truncated") == "full" ? 1 : 0;
             // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤表面阻抗缺省 Sellers、热物性缺省 Johansen（与 FacetEB、STREAM
             // 同一共用库函数）；材质写 rssMethod / thermalMethod = "constant" 时用常数 rss、cs·rhos、lambdas。
-            value.soilset.rssMethod = ProjectJson::string(params, "rssMethod", "sellers") == "constant" ? 0 : 1;
-            value.soilset.thermalMethod = ProjectJson::string(params, "thermalMethod", "johansen") == "constant" ? 0 : 1;
+            // 2026-12-09 方法选项（决定 #8、#9）：材质 params.soilResistanceMethod / params.soilThermalMethod
+            //   （旧 rssMethod / thermalMethod 作别名），编码 = 原 rssMethod / thermalMethod 整数。
+            value.soilset.rssMethod = ue::optionCode(method_options::soilResistance(params));
+            value.soilset.thermalMethod = ue::optionCode(method_options::soilThermal(params));
             // Ship hull options (minimal VoxelEB version, all default off):
             // speed through the air, course vs. wind-from direction, and a
             // fixed waterline below which hull voxels exchange heat with the

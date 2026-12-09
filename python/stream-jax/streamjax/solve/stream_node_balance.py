@@ -8,6 +8,7 @@ import jax.numpy as jnp
 
 from streamjax.aero.resistance import ExchangeAir, StreamAero, canopy, gust
 from streamjax.aero.stability import inverse_obukhov
+from streamjax.core.method_options import method as _method, stability as _stability
 from streamjax.core.settings import resolve
 from streamjax.flux.latent import latent, latent_slope_engine
 from streamjax.flux.sensible import leaf_conductance
@@ -45,6 +46,9 @@ class StreamSurface(NamedTuple):
     # 2026-12-08 公式统一（规范 §1.4）：裸地 kB⁻¹ 方案按地类 ground.surface：soil/snow/ice/glacier → Yang 2008（0），
     # water → Brutsaert 光滑面（2），其他（impervious 等）→ Kanda 2007（1）；同 classes.cpp readGround
     heat_roughness_scheme: int = 0
+    # 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature 的 3 m 底温（K，energy.deepSoilTemperature）；
+    # NaN = 保持起转初始剖面的底温
+    deep_soil_temperature: float = float("nan")
 
 def stream_surface(*, settings=None) -> StreamSurface:
     """Default local STREAM surface; replace per-class material and biophysical inputs."""
@@ -146,6 +150,11 @@ def _pack_soil(sun, shade):
     return jnp.stack((sun, shade, jnp.zeros_like(sun), jnp.zeros_like(shade)))
 
 
+def _most(s):
+    """2026-12-09 方法选项（决定 #1）：STREAM stabilityCorrection（true = MOST；false = 中性）。"""
+    return _stability(s["method.stabilityCorrection"], where="STREAM ") == "true"
+
+
 def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=False):
     lai = jnp.maximum(surface.lai, 0.0)
     leaves = lai > 0.0
@@ -153,18 +162,21 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=
     nodes = exchange(safe_lai, settings=s)
     density = air_state(forcing.temperature, forcing.pressure, forcing.vapor_pressure, variant="st", settings=s).density
     material = SoilThermalProps(surface.conductivity, surface.volumetric_capacity)
-    if s["method.soil_thermal"] == "moisture":
+    # 2026-12-09 方法选项（决定 #9）：键 soilThermalMethod，johansen（原取值名 moisture，旧键 method.soil_thermal）
+    if s["method.soilThermalMethod"] == "johansen":
         wet = thermal_props(surface.saturated_moisture, surface.soil_moisture, settings=s)
         material = SoilThermalProps(*(jnp.where(surface.is_soil, a, b) for a, b in zip(wet, material)))
     gamma = material.thermal_inertia()
-    soil_heat = s["method.soil_heat"]
-    if soil_heat not in ("direct", "surface", "depth"):
-        raise ValueError("Unsupported STREAM soil heat method")
+    # 2026-12-09 方法选项（决定 #10）：键 soilHeatMethod（原 method.soil_heat）；未知取值回退 surface 并警告（原抛异常）
+    soil_heat = _method("soilHeatMethod", s["method.soilHeatMethod"])
+    most = _most(s)
     dt = jnp.maximum(forcing.dt, s["limit.soil_timestep_min"])
     if soil_heat == "depth":
         coefficients = SoilThermalProps(*(lax.stop_gradient(a) for a in material)) if frozen_profile else material
-        sun_column = column(state.soil_sun.profile, None, *coefficients, dt, variant="st", settings=s)
-        shade_column = column(state.soil_shade.profile, None, *coefficients, dt, variant="st", settings=s)
+        sun_column = column(state.soil_sun.profile, surface.deep_soil_temperature, *coefficients, dt, variant="st",
+                            settings=s)
+        shade_column = column(state.soil_shade.profile, surface.deep_soil_temperature, *coefficients, dt, variant="st",
+                              settings=s)
         ground_slope = sun_column.flux_slope()
     else:
         ground_slope = 2.0 * gamma / jnp.sqrt(jnp.pi * dt)
@@ -221,6 +233,9 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=
         melt = temperature_cap(temperature, raw, surface.temperature_cap)
         scene_h = _weight(h, weights)
         target = inverse_obukhov(scene_h, density, forcing.temperature, aero, variant="st", settings=s)
+        if not most:
+            # 2026-12-09 方法选项（决定 #1）：stabilityCorrection = false → 中性 1/L = 0（ψ = 0）；w* 照常
+            target = jnp.zeros_like(target)
         return StreamTerms(radiation, h, le, g, raw, melt.residual, melt.melt_flux,
                            target, scene_h, aero, ra, rs, g_slope)
 
@@ -457,6 +472,8 @@ def node_balance(state, surface, forcing, shortwave, *, bracket_fallback=False, 
     s = resolve(variant, settings, ("st",), "node_balance")
     evaluate, weights, active, density, material = _problem(state, surface, forcing, shortwave, s, exact=mode == "exact")
     inverse = jnp.where(jnp.isfinite(state.inverse_l), state.inverse_l, 0.0)
+    if not _most(s):
+        inverse = jnp.zeros_like(inverse)   # 2026-12-09 方法选项（决定 #1）：中性
     original_t = jnp.asarray(state.temperature)
     absent = (~active) & ~jnp.isfinite(original_t)
     initial_t = jnp.where(absent, forcing.temperature, original_t)
@@ -471,7 +488,8 @@ def node_balance(state, surface, forcing, shortwave, *, bracket_fallback=False, 
         scene_sensible = x.gust_flux
     else:
         raise ValueError("STREAM node balance mode must be 'engine' or 'exact'")
-    column_material = material if s["method.soil_heat"] == "depth" else None
+    column_material = ((*material, surface.deep_soil_temperature)
+                       if _method("soilHeatMethod", s["method.soilHeatMethod"]) == "depth" else None)
     sun, _ = roll_soil_history(state.soil_sun, None, x.temperature[0], forcing.dt, variant="st", settings=s,
                                column_material=column_material)
     shade, _ = roll_soil_history(state.soil_shade, None, x.temperature[1], forcing.dt, variant="st", settings=s,

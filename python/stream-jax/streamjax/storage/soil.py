@@ -141,35 +141,49 @@ class SoilResponse(NamedTuple):
 def column(previous, bottom_temperature, conductivity, volumetric_capacity, dt, *, variant="fe", settings=None,
            moisture=None, moisture_profile=None, saturated_moisture=1.0,
            reference_moisture=0.0) -> SoilResponse | StreamSoilResponse | VoxelSoilResponse:
-    """Backward-Euler response of the unified soil column (:func:`column_edges`: 17 layers to 3 m, zero-flux bottom).
+    """Backward-Euler response of the unified soil column (:func:`column_edges`: 17 layers to 3 m).
 
+    The bottom boundary is ``method.soilBottomBoundary`` (2026-12-09 方法选项，决定 #7): ``zeroFlux`` (recommended)
+    or ``fixedTemperature`` (hidden; Dirichlet at 3 m = ``bottom_temperature`` in K; STREAM: None / non-finite keeps
+    the previous bottom node, i.e. the spin-up initial profile).
     ``previous``: (cells,) temperature profile at the previous step (K). Positive conductivity / capacity / dt are the
-    caller's responsibility (the engine throws otherwise). STREAM uses a zero-flux bottom and takes a prior profile
+    caller's responsibility (the engine throws otherwise). STREAM takes a prior profile
     including the surface boundary. VoxelEB profiles are ``[..., depth]``
     including both boundaries. It takes bulk volumetric capacity at reference
     moisture, with optional local ``moisture`` per profile or a full ``moisture_profile``.
     """
     s = resolve(variant, settings, ("fe", "ve", "st"), "column")
+    fixed = _fixed_bottom(s)
     if variant == "st":
-        return _column_st(previous, conductivity, volumetric_capacity, dt, s)
+        return _column_st(previous, conductivity, volumetric_capacity, dt, s, bottom_temperature, fixed)
     if variant == "ve":
         return _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, dt,
-                          moisture, moisture_profile, saturated_moisture, reference_moisture, s)
-    return _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s)
+                          moisture, moisture_profile, saturated_moisture, reference_moisture, s, fixed)
+    return _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s, fixed)
 
 
-def _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s) -> SoilResponse:
+def _fixed_bottom(s) -> bool:
+    """2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature（未知取值经库回退 zeroFlux）。"""
+    return ue.parse_option("soilBottomBoundary", s["method.soilBottomBoundary"])[0] == ue.SOIL_BOTTOM_FIXED_TEMPERATURE
+
+
+def _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s, fixed=False) -> SoilResponse:
     e = column_edges()
     n = len(e) - 1
     upper, diagonal, rhs, boundary = [None] * n, [None] * n, [None] * n, [None] * n
     for i in range(n):
         width = e[i + 1] - e[i]
         up = conductivity / (0.5 * (e[i + 1] - e[i - 1]) if i else 0.5 * width)
-        down = conductivity / (0.5 * (e[i + 2] - e[i])) if i + 1 < n else 0.0   # zero-flux bottom
+        if i + 1 < n:
+            down = conductivity / (0.5 * (e[i + 2] - e[i]))
+        else:   # bottom: zero flux, or Dirichlet at 3 m half a cell below the last centre (fixedTemperature)
+            down = conductivity / (0.5 * width) if fixed else 0.0
         storage = volumetric_capacity * width / dt
         diagonal[i] = storage + up + down
         upper[i] = -down if i + 1 < n else 0.0
         rhs[i] = storage * previous[i]
+        if fixed and i + 1 == n:
+            rhs[i] = rhs[i] + down * bottom_temperature
         boundary[i] = up if i == 0 else 0.0
         if i:
             factor = -up / diagonal[i - 1]
@@ -212,7 +226,7 @@ def _moisture_fraction_ve(moisture, saturated_moisture):
 
 
 def _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, dt,
-               moisture, moisture_profile, saturated_moisture, reference_moisture, s):
+               moisture, moisture_profile, saturated_moisture, reference_moisture, s, fixed=False):
     depths = column_edges()
     n = len(depths)
     previous = jnp.asarray(previous)
@@ -235,6 +249,12 @@ def _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, 
     p, q, unit = [zero], [zero], [jnp.ones_like(zero)]
     for k in range(1, n):
         last = k == n - 1                                   # zero-flux half cell at the bottom
+        if last and fixed:
+            # 2026-12-09 方法选项（决定 #7）：fixedTemperature → 3 m 节点 = 材质 Tsoil（Dirichlet，相对上一步地表温度）
+            p.append(zero)
+            q.append(zero + bottom)
+            unit.append(zero)
+            continue
         width = 0.5 * (depths[k] - depths[k - 1]) if last else 0.5 * (depths[k + 1] - depths[k - 1])
         storage = capacity[..., k] * width / timestep
         down = 0.0 if last else conductivity / (depths[k + 1] - depths[k])
@@ -306,7 +326,7 @@ def initialize_column(surface, upper, lower, *, variant="st", settings=None):
     return jnp.where(depths <= upper_depth, top, jnp.where(depths <= lower_depth, middle, lower))
 
 
-def _column_st(previous, conductivity, volumetric_capacity, dt, s):
+def _column_st(previous, conductivity, volumetric_capacity, dt, s, bottom_temperature=None, fixed=None):
     layers = _column_layers_st(s)
     n = len(layers)
     previous = jnp.asarray(previous)
@@ -318,6 +338,14 @@ def _column_st(previous, conductivity, volumetric_capacity, dt, s):
     if previous.shape[-1] < n + 1:
         pad = [(0, 0)] * (previous.ndim - 1) + [(0, n + 1 - previous.shape[-1])]
         previous = jnp.pad(previous, pad, mode="edge")
+    if fixed is None:
+        fixed = _fixed_bottom(s)
+    if fixed:
+        # 2026-12-09 方法选项（决定 #7）：fixedTemperature → 3 m 节点 Dirichlet：deepSoilTemperature（K，给了就用）；
+        # 否则保持上一步底节点（= 起转初始剖面的底温，调用处已警告）
+        held = previous[..., n]
+        bottom = held if bottom_temperature is None else jnp.asarray(bottom_temperature)
+        bottom = jnp.where(jnp.isfinite(bottom), bottom, held)
 
     dt = jnp.maximum(dt, s["limit.soil_timestep_min"])
     conductance = [conductivity / width for width in layers]
@@ -327,6 +355,12 @@ def _column_st(previous, conductivity, volumetric_capacity, dt, s):
     for i in range(n):
         above = conductance[i]
         below = conductance[i + 1] if i + 1 < n else 0.0
+        if fixed and i == n - 1:
+            diagonal.append(jnp.ones_like(storage[i] + above + previous[..., i + 1]))
+            rhs_zero.append(bottom + jnp.zeros_like(previous[..., i + 1]))
+            rhs_unit.append(bottom + jnp.zeros_like(previous[..., i + 1]))
+            upper.append(0.0)
+            continue
         diag = storage[i] + above + below
         zero = storage[i] * previous[..., i + 1]
         unit = zero + above if i == 0 else zero

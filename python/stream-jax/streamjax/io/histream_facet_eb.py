@@ -10,6 +10,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from streamjax.aero.urban_canyon import canyon_geometry
+from streamjax.core.method_options import (deep_soil_temperature, histream_project_methods, method as _method,
+                                           soil_heat_method, with_methods)
 from streamjax.flux.soil_resistance import histream_soil_surface
 from streamjax.core.settings import resolve
 from streamjax.forcing.air_state import air_state
@@ -21,6 +23,7 @@ from streamjax.io.histream_weather import load_histream_solar_spectra, load_hist
 from streamjax.leaf.photosynthesis import LeafParams
 from streamjax.obs.atmosphere import load_atmosphere_lut
 from streamjax.obs.rt_image import SensorAtmosphere, at_sensor
+from streamjax.physics import unified_exchange as ue
 from streamjax.radiation.facet_graph import INACTIVE_SIDE
 from streamjax.radiation.facet_rt import FacetRTMaterial, reflectance_texture_factor
 from streamjax.solve.facet_canyon import UrbanRole
@@ -53,6 +56,8 @@ class PreparedFacetEBProject(NamedTuple):
     temperature_relaxation: float
     aggregate_camera_samples: bool
     sensor_atmosphere: SensorAtmosphere | None = None
+    # 2026-12-09 方法选项：工程方法键解析后的设置覆盖（method.*、param.aero.heat_roughness_kb），run 时并入 settings
+    method_settings: dict | None = None
 
 
 class _Material(NamedTuple):
@@ -284,7 +289,8 @@ def _wall_slab(params, s):
     }]
     layers = np.asarray([[_value(row, key, 0.0) for key in ("thickness", "lambda", "rho", "cp")] for row in rows])
     # 2026-12-08 公式统一（规范 §1.18）：室内换热系数缺省 8 → 7.69（ISO 6946 Rsi = 0.13，facetrtcore.cpp 同）
-    coefficient = _value(params, "indoorHeatTransferCoefficient", s["param.wall.indoor_coefficient_default"])
+    # 2026-12-09 方法选项（决定 #14）：缺省取共用库常数 indoor_convection（原重复键 param.wall.indoor_coefficient_default）
+    coefficient = _value(params, "indoorHeatTransferCoefficient", s["param.unified.indoor_convection"])
     indoor = _value(params, "indoorTemperature", 24.0) + s["const.kelvin"]
     if (len(rows) > s["param.soil.wall_max_layers"] or not np.isfinite(layers).all()
             or np.any(layers <= 0.0) or not np.isfinite(indoor) or coefficient <= 0.0):
@@ -340,7 +346,9 @@ def _part_batches(mesh, types, scene, layout, tir_rho, tir_tau, energy_tau, wave
         radiation = SideRadiation(0.0, 0.0, rho, tau, 0.0)
         solar_storage = None
         if model == "ground":
-            method = int(np.clip(_value(control, "soilTemperatureMethod", _value(params, "method", 1)), 0, 2))
+            # 2026-12-09 方法选项（决定 #10）：control.soilHeatMethod（surface 推荐）；旧 control.soilTemperatureMethod、
+            # 材质 params.method（0/1/2）只作别名
+            method = ue.option_code("soilHeatMethod", soil_heat_method(control, params, default=s["method.soilHeatMethod"]))
             if not material.defined:
                 method = 1
             moisture = _value(params, "SMC", 25.0)
@@ -354,15 +362,24 @@ def _part_batches(mesh, types, scene, layout, tir_rho, tir_tau, energy_tau, wave
             # thermalMethod 缺省 "johansen"（λ、c·ρ 取 Johansen；"constant" 用材质 lambdas、cs·rhos）
             saturated = _value(params, "Satwater", s["param.soil.saturated_moisture_default"])
             saturated = float(np.clip(saturated * 0.01 if saturated > 1.0 else saturated, 0.05, 1.0))
-            rss_method = str(params.get("rssMethod", s["method.soil_resistance"])).strip().lower()
-            rss_method = "constant" if rss_method == "constant" else "sellers"
+            # 2026-12-09 方法选项（决定 #8、#9）：材质 params.soilResistanceMethod / soilThermalMethod（旧 rssMethod /
+            # thermalMethod 只作别名），无效取值回退推荐值并警告
+            rss_method = _method("soilResistanceMethod", params.get("soilResistanceMethod"), params.get("rssMethod"),
+                                 default=s["method.soilResistanceMethod"], where=f"material {material.name!r} params.")
             resistance = float(histream_soil_surface(moisture, moisture, resistance, method=rss_method, settings=s,
                                                      saturated_moisture=saturated).resistance)
-            if str(params.get("thermalMethod", "johansen")).strip().lower() != "constant":
+            if _method("soilThermalMethod", params.get("soilThermalMethod"), params.get("thermalMethod"),
+                       default=s["method.soilThermalMethod"], where=f"material {material.name!r} params.") == "johansen":
                 johansen = thermal_props(saturated, moisture, variant="fe", settings=s)
                 conductivity, capacity = float(johansen.conductivity), float(johansen.volumetric_capacity)
             memory = control.get("soilInertiaHistory", "truncated") == "full"
-            solar_storage = None if method == 0 else SoilStorage(method, conductivity, capacity, memory)
+            # 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature 时深层土柱底取材质 Tsoil（°C，缺省 25；
+            # 无效 → 起始地表温度并警告，同 opt-hs）；zeroFlux 时 None（底温只作初值 = 起始地表温度）
+            bottom = None
+            if method == 2 and s["method.soilBottomBoundary"] == "fixedTemperature":
+                bottom = deep_soil_temperature(params.get("Tsoil"), s["const.kelvin"], None,
+                                               where=f"FacetEB material {material.name!r}: ")
+            solar_storage = None if method == 0 else SoilStorage(method, conductivity, capacity, memory, bottom)
             seed = GroundEnv(soil_t, radiation, air, 1.0, resistance, soil_method=method)
         else:
             temperature = _water_seed(params, weather, s) if model == "water" else air_t
@@ -470,6 +487,9 @@ def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=Non
     if mode != "eFacetEB":
         raise ValueError("prepare_facet_eb_project needs an eFacetEB stream-engine configuration")
     control, sensor_config, scene_config = (config.get(key) or {} for key in ("control", "sensor", "scene"))
+    # 2026-12-09 方法选项（决定 #1–#7、#10–#13）：工程方法键（新键优先，旧键只作别名）→ 设置覆盖；本函数与 run 都用它
+    method_settings = histream_project_methods(config, s, engine="FacetEB")
+    s = with_methods(s, method_settings)
     if sun_raster_size == "native":
         large = max(_value(scene_config, "x", 0.), _value(scene_config, "y", 0.)) >= 1000.
         sun_raster_size = 2048 if large else s["param.facet_rt.native_raster_size"]
@@ -539,7 +559,7 @@ def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=Non
     # MOST 缺省开（method.stability_correction）
     sky_temperature = (np.clip(_value(light, "skyTemperature", 0.0), s["limit.sky_temperature_min"],
                                s["limit.sky_temperature_max"]) if "skyTemperature" in light else None)
-    use_most = bool(control.get("stabilityCorrection", s["method.stability_correction"]))
+    use_most = bool(s["method.stabilityCorrection"])
     nodes = []
     for value in weather:
         height = max(0.5, value.reference_height)
@@ -567,13 +587,13 @@ def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=Non
             sky_temperature=sky_temperature, boundary=boundary, storage=storage, air=air, canyon=urban_node,
             sunlit=sunlit,
         ))
-    method = int(np.clip(_value(control, "vegetationTemperatureMethod", s["method.vegetation_temperature_method"]), 0, 1))
+    method = ue.option_code("photosynthesisModel", s["method.photosynthesisModel"])   # 2026-12-09（决定 #11）
     width = int(np.clip(_value(control, "spectralAccelerationWidth", s["param.spectral.bin_nm"]), 1, 1000))
     iterations = max(1, int(_value(control, "couplingIterations", s["control.max_iterations"])))
     relaxation = float(np.clip(_value(control, "temperatureRelaxation", 0.8),
                                s["limit.temperature_relaxation_min"], s["limit.temperature_relaxation_max"]))
     return PreparedFacetEBProject(scene, tuple(nodes), material, sensor, method, width, iterations, relaxation,
-                                  grouped_camera, sensor_atmosphere)
+                                  grouped_camera, sensor_atmosphere, method_settings)
 
 
 def run_facet_eb_project(project, *, initial_state: FacetState | None = None, start=None, stop=None,
@@ -587,6 +607,8 @@ def run_facet_eb_project(project, *, initial_state: FacetState | None = None, st
         if forward_options.get("samples_per_axis") is not None:
             options.setdefault("sun_raster_size", None)
         prepared = prepare_facet_eb_project(project, settings=s, **options)
+    # 2026-12-09 方法选项：工程方法键的设置覆盖（prepare 时解析）
+    s = with_methods(s, prepared.method_settings or {})
     options = dict(forward_options)
     options.setdefault("leaf_method", prepared.leaf_method)
     options.setdefault("window_width", prepared.window_width)

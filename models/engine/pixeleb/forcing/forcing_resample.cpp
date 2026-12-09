@@ -262,14 +262,24 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
         else if (name == "strd") {
             if (!!hourly.count("lw")) store(name, [&](size_t h, size_t c) { return value("lw", h, c); });
             else {
-                // 2026-12-08 公式统一（规范 §1.11）：晴空回退由 Brutsaert 改为 Prata 1996（共用库）。
-                report.warn("没有向下长波，按晴空参数化（Prata 1996）估算（不含云，阴天偏低）");
-                report.derived.push_back("strd 由 Prata 晴空参数化估算");
+                // 2026-12-09 方法选项（决定 #4）：晴空式按 longwaveFallback（prata 推荐 | brutsaert | swinbank；未定按 prata）。
+                // brutsaert 按字面为 Brutsaert 1975（c9dd762 原式，共用库）。无湿度的时次 prata / brutsaert 改用 Swinbank 并警告。
+                const std::string method = meta_.longwaveFallback.empty() || meta_.longwaveFallback == "none" ? "prata" : meta_.longwaveFallback;
+                const char* label = method == "brutsaert" ? "Brutsaert 1975" : method == "swinbank" ? "Swinbank 1963" : "Prata 1996";
+                report.warn(std::string("没有向下长波，按晴空参数化（") + label + "，longwaveFallback = " + method + "）估算（不含云，阴天偏低）");
+                report.derived.push_back(std::string("strd 由 ") + label + " 晴空参数化估算");
+                bool swinbankUsed = false;
                 store(name, [&](size_t h, size_t c) {
                     const double ta = temperature(h, c), td = dewpoint(h, c);
-                    return std::isfinite(ta) && std::isfinite(td) ? forcingClearSkyLongwave(ta, forcingSaturationVapourPressure(td - 273.15))
-                         : std::isfinite(ta) ? forcingClearSkyLongwave(ta, kNotANumber) : kNotANumber;
+                    if (!std::isfinite(ta)) return kNotANumber;
+                    bool fellBack = false;
+                    const double value = forcingClearSkyLongwave(method, ta, std::isfinite(td) ? forcingSaturationVapourPressure(td - 273.15) : kNotANumber,
+                                                                 fellBack);
+                    if (fellBack) swinbankUsed = true;
+                    return value;
                 });
+                if (swinbankUsed && method != "swinbank")
+                    report.warn("部分时次没有湿度，晴空长波改用 Swinbank 1963（只用气温）");
             }
         } else if (name == "skt") store(name, [&](size_t h, size_t c) { return value("skt", h, c); });
         else if (name == "swvl1") store(name, [&](size_t h, size_t c) { return value("swvl", h, c); });

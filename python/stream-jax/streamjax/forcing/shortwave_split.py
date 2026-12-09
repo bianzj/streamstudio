@@ -50,11 +50,14 @@ def shortwave_split(global_shortwave, solar_zenith, day_of_year=0, *, configured
     if variant == "hs":
         if configured is not None or enforce_limit is not None:
             raise ValueError("stream-engine uses fixed_direct_fraction and has no direct-normal limit")
-        mode = s["param.shortwave_split.mode"] if mode is None else mode
+        # 2026-12-09 方法选项（决定 #12）：缺省取 method.diffuseSplit（erbs；原 param.shortwave_split.mode = "fixed"）
+        mode = s["method.diffuseSplit"] if mode is None else mode
         return _shortwave_split_hs(global_shortwave, solar_zenith, day_of_year, mode,
                                    fixed_direct_fraction, measured_direct, measured_diffuse, s)
     if configured is None:
-        configured = s["param.shortwave_split.diffuse_fraction"]
+        # 2026-12-09 方法选项（决定 #12）：diffuseSplit = erbs（缺省）→ 内部哨兵 −1（Erbs）；fixed → diffuse_fraction（0.2）
+        configured = (-1.0 if s["method.diffuseSplit"] == "erbs"
+                      else s["param.shortwave_split.diffuse_fraction"])
     if enforce_limit is None:
         enforce_limit = s["param.shortwave_split.dni_limit"]
     return _shortwave_split_st(global_shortwave, solar_zenith, day_of_year, configured, enforce_limit, s)

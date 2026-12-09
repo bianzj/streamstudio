@@ -56,9 +56,16 @@ Ground readGround(const CPLJSONObject& object, Ground ground, const std::string&
     ground.saturatedMoisture = static_cast<float>(number(object, "saturatedMoisture", ground.saturatedMoisture, context));
     // 2026-12-08 公式统一（规范 §4）：kB⁻¹ 由公式按地面类型给出；内置 classes.json 不再写 heatRoughnessKb。
     // 用户 classTable（文件或 entries）写了 ground.heatRoughnessKb（或 soil.heatRoughnessKb）时，> 0 的值作为该地类的显式覆盖；
+    // （2026-12-09 方法选项：这是旧写法。没写 heatRoughnessMethod 时仍按该地类常数覆盖；constant 时代替 heatRoughnessKbConstant；
+    //  显式 formula 时不用，见 pixeleb.cpp buildSurface。）
     // <= 0 表示按公式。地面类型决定方案：soil / snow / ice / glacier → Yang 2008，water → Brutsaert 光滑面，
     // 其他（impervious、urban、road、asphalt、concrete、roof…）→ Kanda 2007。
     ground.heatRoughnessKb = std::max(number(object, "heatRoughnessKb", ground.heatRoughnessKb, context), 0.0);
+    // 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod = constant 的地类常数表 ground.heatRoughnessKbConstant（恢复 c9dd762
+    // 的地类值；缺省 ln 10 = 2.302585092994046）。formula 时不用。须 ≥ 0；> 25 在使用时夹到 25 并警告（pixeleb.cpp）。
+    ground.heatRoughnessKbConstant = number(object, "heatRoughnessKbConstant", ground.heatRoughnessKbConstant, context);
+    if (!(ground.heatRoughnessKbConstant >= 0.0))
+        throw std::runtime_error("地类参数 " + context + ".heatRoughnessKbConstant 须不小于 0（常数 kB⁻¹）");
     if (object.GetObj("surface").IsValid()) {
         const std::string surface = object.GetString("surface", "soil");
         ground.heatRoughnessScheme = surface == "water" ? kHeatRoughnessBrutsaert

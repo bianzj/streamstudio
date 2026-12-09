@@ -117,13 +117,14 @@ class WallSlab(NamedTuple):
 def make_slab(thickness, conductivity, capacity, indoor_k=None, indoor_coefficient=None, *, variant="fe",
               settings=None) -> WallSlab:
     """Wall slab from per-layer arrays (scalars broadcast). ``indoor_k`` / ``indoor_coefficient`` default to
-    ``param.wall.indoor_temperature_default`` (297.15 K) / ``param.wall.indoor_coefficient_default`` (7.69 W m-2 K-1;
-    2026-12-08 公式统一（规范 §1.18）：Robin 边界 h_in = 7.69，ISO 6946 Rsi = 0.13，原 8)."""
+    ``param.wall.indoor_temperature_default`` (297.15 K) / ``param.unified.indoor_convection`` (7.69 W m-2 K-1;
+    2026-12-08 公式统一（规范 §1.18）：Robin 边界 h_in = 7.69，ISO 6946 Rsi = 0.13，原 8；2026-12-09 方法选项（决定 #14）：
+    indoorHeatTransferCoefficient 的缺省只在共用库常数，原 param.wall.indoor_coefficient_default 已删除)."""
     s = resolve(variant, settings, ("fe",), "make_slab")
     if indoor_k is None:
         indoor_k = s["param.wall.indoor_temperature_default"]
     if indoor_coefficient is None:
-        indoor_coefficient = s["param.wall.indoor_coefficient_default"]
+        indoor_coefficient = s["param.unified.indoor_convection"]
     t = jnp.atleast_1d(jnp.asarray(thickness, dtype=float))
     return WallSlab(t, jnp.broadcast_to(jnp.atleast_1d(jnp.asarray(conductivity, dtype=float)), t.shape),
                     jnp.broadcast_to(jnp.atleast_1d(jnp.asarray(capacity, dtype=float)), t.shape),

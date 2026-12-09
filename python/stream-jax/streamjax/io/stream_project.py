@@ -14,10 +14,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from streamjax.core.method_options import (heat_roughness as _heat_roughness, method as _method, stream_project_methods,
+                                           with_methods)
 from streamjax.core.settings import Settings, resolve
-from streamjax.forcing.sky_longwave import sky_longwave
+from streamjax.forcing.sky_longwave import sky_longwave, sky_longwave_for_view
 from streamjax.forcing.shortwave_split import shortwave_split
 from streamjax.forcing.solar_position import _date_to_j2000, _spa_angles
+from streamjax.physics import unified_exchange as ue
 from streamjax.inv.operator import ForwardOperator, Quantity
 from streamjax.inv.stream import (COMPONENTS, ENERGY_CONTROLS, EnergyOperator, assimilate, component_operator, energy_background, energy_operator,
                                   retrieve_components, retrieve_lst, thermal_samples)
@@ -200,6 +203,40 @@ def _band_spec(scene, key):
         scale * width)
 
 
+def _deep_soil_temperature(energy, s):
+    """2026-12-09 方法选项（决定 #7）：soilHeatMethod = depth 且 soilBottomBoundary = fixedTemperature 时 3 m 底温：
+    energy.deepSoilTemperature（K，给了就用）；StreamJAX 的已准备强迫没有 ERA5 stl4，缺省保持起转初始剖面的底温并警告。"""
+    if s["method.soilHeatMethod"] != "depth" or s["method.soilBottomBoundary"] != "fixedTemperature":
+        return float("nan")
+    value = energy.get("deepSoilTemperature")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = float("nan")
+    if np.isfinite(number) and 175.0 <= number <= 380.0:
+        return number
+    warnings.warn(f"soilBottomBoundary = fixedTemperature without a valid temperature.energy.deepSoilTemperature "
+                  f"({value!r}; ERA5 stl4 is not part of the prepared StreamJAX forcing): the 3 m boundary keeps the "
+                  "spin-up initial profile temperature", UserWarning, stacklevel=3)
+    return float("nan")
+
+
+def _fixed_diffuse_fraction(energy, s):
+    """diffuseSplit = fixed 的漫射比例 temperature.energy.diffuseFraction（缺省 0.2）；不在 [0, 1] → 缺省并警告
+    （−1 为旧的 Erbs 别名，不是比例）。2026-12-09 方法选项（决定 #12）。"""
+    default = s["param.shortwave_split.diffuse_fraction"]
+    value = energy.get("diffuseFraction", default)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = np.nan
+    if 0.0 <= number <= 1.0:
+        return number
+    warnings.warn(f"temperature.energy.diffuseFraction = {value!r} is not a fraction in [0, 1] (Erbs needs EB "
+                  f"shortwave forcing); using {default}", UserWarning, stacklevel=3)
+    return default
+
+
 def _settings(settings, overrides):
     values = settings.flat()
     origins = {key: settings.origin(key) for key in values}
@@ -230,15 +267,19 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
         own_ground = item.get("ground") or {}
         class_method = ("constant" if "surfaceResistance" in own_ground or soils.get("resistance", "sellers") == "constant"
                         else "sellers")
+        # 2026-12-09 方法选项（决定 #8、#9）：新键 energy.soilResistanceMethod / soilThermalMethod 优先；旧键
+        # soilResistance.method（只写 value → constant）/ soilThermal（moisture = johansen）只作别名；无效取值回退推荐值并警告
         if "method" in given:
-            default_method = given["method"]
+            old_method = given["method"]
         elif "value" in given:
-            default_method = "constant"
+            old_method = "constant"
         else:
-            default_method = class_method
-        resistance = default_method if soil else "constant"
-        settings.update({"method.soil_resistance": resistance, "method.soil_heat": energy.get("soilHeatMethod", "surface"),
-                         "method.soil_thermal": energy.get("soilThermal", "moisture") if soil else "constant",
+            old_method = None
+        resistance = (_method("soilResistanceMethod", energy.get("soilResistanceMethod"), old_method,
+                              default=class_method, where="temperature.energy.") if soil else "constant")
+        thermal = (_method("soilThermalMethod", energy.get("soilThermalMethod"), energy.get("soilThermal"),
+                           default=s["method.soilThermalMethod"], where="temperature.energy.") if soil else "constant")
+        settings.update({"method.soilResistanceMethod": resistance, "method.soilThermalMethod": thermal,
                          "method.temperature_method": energy.get("temperatureMethod", "robust")})
         if soil and energy.get("leafWaterStress", "moisture") == "moisture":
             # The engine's leaf water stress beta(theta) has no JAX counterpart yet; the class `stress` is used alone.
@@ -280,8 +321,13 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
         # 2026-12-08: the run configuration overrides the class values only when it gives them (pixeleb.cpp).
         conduct = float(energy.get("soilConductivity", conduct))
         capacity = float(energy.get("soilVolumetricCapacity", capacity))
-    default_kb = ground.get("heatRoughnessKb", s["param.aero.heat_roughness_kb"])
-    kb = float(energy.get("heatRoughnessKb", default_kb))
+    # 2026-12-09 方法选项（决定 #2）：energy.heatRoughnessMethod（formula 推荐 | constant）。constant 的值：
+    # energy.heatRoughnessKb > 地类表旧覆盖 ground.heatRoughnessKb > 地类常数表 ground.heatRoughnessKbConstant
+    # （classes.json，formula 时不用）> ln 10；上限 25（夹并警告，原 > 20 报错）。无方法键时正数 kB 即 constant（旧工程）
+    kb_name, kb = _heat_roughness(energy.get("heatRoughnessMethod"),
+                                  energy.get("heatRoughnessKb", ground.get("heatRoughnessKb")),
+                                  class_constant=ground.get("heatRoughnessKbConstant"),
+                                  default=s["method.heatRoughnessMethod"], where="temperature.energy.")
     # 2026-12-08 参数统一：叶片宽带热红外发射率取地类 1 − reflTir − transTir（回退 reflTir 0.025、transTir 0 → 0.975），
     # EB 原先用 toml emissivity_broadband 0.985；energy.leafEmissivity 写了才覆盖，并同时作用于 EB 与热红外成像 / 反演发射率（与引擎一致）。
     emissivity = float(np.clip(1.0 - float(optics.get("reflTir", 0.025)) - float(optics.get("transTir", 0.0)),
@@ -297,11 +343,12 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
         co2=float(atmosphere.get("co2", s["param.leaf.co2_ppm"])),
         # 2026-12-08 公式统一（规范 §1.4）：kB⁻¹ ≤ 0 表示用 Yang (2008) 公式；energy.heatRoughnessKb 或地类表
         # ground.heatRoughnessKb > 0 为显式覆盖（内置地类不再给 kB）
-        heat_roughness_kb=kb if kb > 0.0 else 0.0, conductivity=conduct, volumetric_capacity=capacity,
+        heat_roughness_kb=kb, conductivity=conduct, volumetric_capacity=capacity,
         heat_roughness_scheme=(0 if ground.get("surface", "soil") in ("soil", "snow", "ice", "glacier") else
                                2 if ground.get("surface") == "water" else 1),   # classes.cpp readGround
         fixed_soil_resistance=float((energy.get("soilResistance") or {}).get("value", ground.get("surfaceResistance", s["param.soil.fixed_resistance"]))
-                                    if soil else ground.get("surfaceResistance", s["param.soil.fixed_resistance"])), is_soil=soil)
+                                    if soil else ground.get("surfaceResistance", s["param.soil.fixed_resistance"])), is_soil=soil,
+        deep_soil_temperature=_deep_soil_temperature(energy, s) if eb else float("nan"))
     leaf_optics = jnp.asarray([float(optics.get(key, value)) for key, value in zip(
         ("n", "cab", "cw", "cdm", "cs"), (1.5, 40.0, 0.015, 0.005, 0.0), strict=True)])
     return (surface, leaf_optics, emissivity, float(canopy.get("hotspot", c["hotspot"])),
@@ -453,6 +500,27 @@ def _weather(prepared, grid, overpass):
     return forcing + light, air, hourly, skin, horizontal
 
 
+def _fill_longwave(weather, s):
+    """2026-12-09 方法选项（决定 #4）：已准备强迫里缺测（非有限或 ≤ 0）的向下长波按 temperature.energy.longwaveFallback
+    补齐（prata 推荐 | brutsaert | swinbank；无水汽压时 prata / brutsaert 退到 Swinbank；共用库
+    ue.clear_sky_longwave_method，同 C++ forcing_resample.cpp 的晴空参数化，不含云）并警告。longwaveFallback = none：
+    缺长波时报错（st 原义，forcing_metadata.cpp applyLongwaveFallback）。气温也缺的节点保持缺测（像元照旧不推进）。"""
+    down = np.asarray(weather[4], dtype=float)
+    missing = ~(np.isfinite(down) & (down > 0.0)) & np.isfinite(weather[0])
+    if not np.any(missing):
+        return weather
+    name = s["method.longwaveFallback"]
+    if name == ue.LONGWAVE_NONE:
+        raise ValueError("prepared STREAM forcing has nodes without downwelling longwave and temperature.energy."
+                         "longwaveFallback = none (error when longwave is missing); supply longwave data or set "
+                         "longwaveFallback to prata (recommended) / brutsaert / swinbank")
+    estimate, _ = ue.clear_sky_longwave_method(name, np.asarray(weather[1], dtype=float),
+                                               np.asarray(weather[0], dtype=float), xp=np)
+    warnings.warn(f"{int(np.count_nonzero(missing))} STREAM forcing node value(s) without downwelling longwave; "
+                  f"clear-sky estimate used (longwaveFallback = {name}; no clouds)", UserWarning, stacklevel=3)
+    return weather[:4] + (np.where(missing, estimate, down),) + weather[5:]
+
+
 def _inversion_config(scene, geometry, read, s=None):
     config = scene.get("inversion") or {}
     target = config.get("target", "none")
@@ -535,8 +603,9 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         raise ValueError("STREAM EB projects need PreparedStreamForcing with interpolated node data")
     if eb and energy.get("scheme", "tirt") not in ("tirt", "tirt-analytic"):
         raise NotImplementedError("the STREAM EB adapter uses the TiRT energy balance")
-    if energy.get("soilEmissivityModel", "hapke") not in ("hapke", "constant"):
-        raise ValueError("soilEmissivityModel must be hapke or constant")
+    # 2026-12-09 方法选项（决定 #1、#3–#7、#10–#13）：temperature.energy 的方法键（新键优先，旧键/旧值只作别名，无效或
+    # 未实现取值回退推荐值并警告，不再抛异常）→ 设置覆盖；地类相关的 #2、#8、#9 在 _class_material 里解析
+    s = with_methods(s, stream_project_methods(energy, s))
     if energy.get("surfaceTemperatureNormalisation", "retrieval") not in ("retrieval", "directional"):
         raise ValueError("surfaceTemperatureNormalisation must be retrieval or directional")
 
@@ -612,6 +681,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         tables = spectra = None
     if eb:
         weather, air, hourly, skin, horizontal = _weather(prepared_forcing, grid, project.overpass)
+        weather = _fill_longwave(weather, s)
         node_attempts = np.zeros(len(prepared_forcing.schedule.times), dtype=np.int64)
         node_failures = np.zeros_like(node_attempts)
         max_unconverged = float(energy.get("maxUnconvergedFraction", 0.5))
@@ -640,8 +710,11 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         auto_sky = weather[4][..., -1]
         last_forcing = np.stack((*[item[..., -1] for item in weather[:4]], horizontal_sw, auto_sky, raw_moisture), axis=-1)
         forcing_output = allocate("eb_forcing", FORCING_NAMES, FORCING_UNITS)
+        # 2026-12-09 方法选项（决定 #12）：diffuseSplit = erbs（推荐，缺字段也是 erbs；原缺省固定 0.2）→ 内部哨兵 −1；
+        # fixed → diffuseFraction（缺省 0.2）
+        configured = -1.0 if s["method.diffuseSplit"] == "erbs" else _fixed_diffuse_fraction(energy, s)
         split = shortwave_split(horizontal_sw, geometry[0], project.overpass.timetuple().tm_yday,
-                                configured=energy.get("diffuseFraction", 0.2), enforce_limit=energy.get("enforceSolarLimit", True), settings=s)
+                                configured=configured, enforce_limit=energy.get("enforceSolarLimit", True), settings=s)
         partition_limited = np.where(np.isfinite(horizontal_sw), np.asarray(split.diffuse > split.requested + 1e-12), np.nan)
         has_ice = energy.get("iceMelt", True) and any(
             item.get("surface", "vegetation") == "vegetation" and (item.get("ground") or {}).get("surface") in ("snow", "ice", "glacier")
@@ -654,9 +727,8 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         if analysis_output:
             # Native RT analysis rasters start as complete copies of the supplied background.
             analysis_output[0][:] = analysis_output[1][:] = initial.reshape(-1,4)
-        if not 0.0 <= float(energy.get("diffuseFraction", 0.2)) <= 1.0:
-            raise ValueError("STREAM RT diffuse fraction must be between zero and one")
-        horizontal = np.full(grid.shape, float(energy.get("diffuseFraction", 0.2)))
+        # RT 模式没有短波输入：始终用固定比例 diffuseFraction（引擎同）；无效值回退 0.2 并警告（2026-12-09，原抛异常）
+        horizontal = np.full(grid.shape, _fixed_diffuse_fraction(energy, s))
         proxy = initial[..., 3]
         proxy = np.where(np.isfinite(proxy), proxy, initial[..., 1])
         proxy = np.where(np.isfinite(proxy), proxy, initial[..., 0])
@@ -672,10 +744,14 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     else:
         sky = auto_sky
         allow_sky_proxy = not eb
+    # 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 的反射天空项按观测方向修正，半球发射率用过境时刻气温
+    # （EB 强迫；RT 没有气温 → NaN = 参考值，同 C++ image.cpp）。逐像元 (L↓, 气温) 成对传入，isotropic 时只用 L↓（不变）
+    sky_air = weather[0][..., -1] if eb else np.full(grid.shape, np.nan)
+    sky = np.stack(np.broadcast_arrays(np.asarray(sky, dtype=float), np.asarray(sky_air, dtype=float)), axis=-1)
     wet = energy.get("soilEmissivityWet")
     if wet is not None and float(wet) < 0:
         wet = None
-    use_hapke = energy.get("soilEmissivityModel", "hapke") == "hapke"
+    use_hapke = s["method.soilEmissivityModel"] == "hapke"
     roughness = float(energy.get("soilEmissivityK", s["param.hapke.roughness"]))
     normalize = energy.get("surfaceTemperatureNormalisation", "retrieval") == "retrieval"
     bin_width = index(energy.get("spectralBinNm", s["param.spectral.bin_nm"]))
@@ -747,9 +823,12 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                 if hapke is None and surface.is_soil:
                     soil = tir(m, dry_emissivity=soil, wet_emissivity=wet, variant="st", settings=cls)
                 in_range = jnp.isfinite(values) & (values >= 150.) & (values <= 400.)
+                down, down_air = down[0], down[1]
                 if allow_sky_proxy:
                     proxy = jnp.sum(jnp.where(in_range, values, 0.)) / jnp.maximum(jnp.sum(in_range), 1)
                     down = jnp.where(jnp.isfinite(down), down, sky_longwave(0., proxy, method="swinbank", variant="st",settings=cls))
+                # 2026-12-09 方法选项（决定 #5）：逐样本观测天顶角的反射天空（isotropic 原样；C++ inversion.cpp）
+                down = sky_longwave_for_view(down, jnp.where(mask, obs_z, 0.), air_temperature=down_air, settings=cls)
                 views = terrain_view(sun_z,sun_a,jnp.where(mask,obs_z,0.),jnp.where(mask,obs_a,0.),mode=terrain_mode,
                                      slope=slope,aspect=aspect,coverage=density,end_fraction=end_fraction,settings=cls)
                 rows = thermal_samples(wavelength, area, imaging_e, soil, views=views,
@@ -762,6 +841,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
             gather = window_samples(selected, raw_class, window, chunks)
 
         def solve(leaf_area, moisture, sza, saa, vza, vaa, slope, aspect, density, down, fd, initial_t, *extra):
+            down, down_air = down[0], down[1]   # 2026-12-09 方法选项（决定 #5）：(L↓, 过境气温)
             if analyze:
                 obs_y, obs_sigma, obs_qa, obs_cov, obs_z, obs_a = extra[-6:]
                 extra = extra[:-6]
@@ -839,6 +919,9 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                                      jnp.repeat(jnp.where(obs_angles_valid, obs_a, 0), base_waves.size), mode=terrain_mode,
                                      slope=slope, aspect=aspect, coverage=density, end_fraction=end_fraction, settings=cls)
                 direction_valid = jnp.repeat(obs_angles_valid, base_waves.size) & jnp.any(views.visible, axis=-1)
+                # 2026-12-09 方法选项（决定 #5）：逐观测方向的反射天空（isotropic 原样；C++ assimilation.cpp）
+                obs_sky = sky_longwave_for_view(down, jnp.repeat(jnp.where(obs_angles_valid, obs_z, 0), base_waves.size),
+                                                air_temperature=down_air, settings=cls)
                 usable = jnp.ones((thermal_count,), dtype=bool) if assimilation_kind == "components" else direction_valid
                 if optical_analysis:
                     usable = jnp.concatenate((usable, jnp.full((len(optical_names),), sza < 90.)))
@@ -856,7 +939,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                         soil = tir(humidity, dry_emissivity=surface.soil_emissivity, wet_emissivity=wet, variant="st", settings=cls)
                     rows = thermal_samples(jnp.tile(base_waves, obs_z.size), area, imaging_e, soil, views=views,
                                            soil_reference_emissivity=surface.soil_emissivity if normalize else None,
-                                           sky_longwave=down, is_lst=assimilation_kind == "lst", hotspot=hotspot,
+                                           sky_longwave=obs_sky, is_lst=assimilation_kind == "lst", hotspot=hotspot,
                                            hapke_table=hapke, soil_moisture=humidity, settings=cls)
                     return component_operator(rows, settings=cls).forward(temperature)
 
@@ -915,7 +998,8 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                                      end_fraction=end_fraction, settings=cls)
                 output = thermal(components, leaf_area, None, None, None, imaging_e, physical_soil, wave_thermal,
                                  soil_reference_emissivity=surface.soil_emissivity if normalize else None, hotspot=hotspot,
-                                 sky_longwave=down, views=views, hapke_table=hapke, soil_moisture=m, settings=cls)
+                                 sky_longwave=sky_longwave_for_view(down, view_z, air_temperature=down_air, settings=cls),
+                                 views=views, hapke_table=hapke, soil_moisture=m, settings=cls)
                 bt, direct_lst = output.brightness_temperature, output.surface_temperature
             return (initial_t if eb else components, jnp.where(valid_view, bt, jnp.nan), jnp.where(valid_view, direct_lst, jnp.nan),
                     jnp.where(valid_view, reflectance, jnp.nan), flags, retrieved, uncertainty, fit, analysis_bands,

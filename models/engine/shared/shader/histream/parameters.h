@@ -402,6 +402,8 @@ struct FluidParameters
     vec4 unifiedExchange;
     // x 街谷风 U_can [m s-1]，y 屋顶风 [m s-1]，z 街谷顶 outlet [W m-2 K-1]，w 保留。
     vec4 urbanWinds;
+    // 2026-12-09 方法选项：x urbanRoughnessMethod，y canopyResistanceNetwork，z soilBottomBoundary（UE_* 编码），w 保留。
+    vec4 methodOptions;
 };
 
 

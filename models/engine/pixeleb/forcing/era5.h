@@ -46,7 +46,9 @@ using Weights = ForcingWeights;
 class Pack : public ForcingSource {
 public:
     // `metadata` (optional) decides how the files are read; without it the index "metadata" key or the preset of its product.
-    void open(const std::filesystem::path& index, const ForcingMetadata* metadata = nullptr);
+    // 2026-12-09 方法选项（决定 #4）：longwaveFallback 非空（运行配置 temperature.energy.longwaveFallback 写了）时覆盖元数据的
+    // variables.longwaveDown.fallback（applyLongwaveFallback）；空串 = 元数据旧键或缺省 prata。
+    void open(const std::filesystem::path& index, const ForcingMetadata* metadata = nullptr, const std::string& longwaveFallback = "");
     const ForcingMetadata& metadata() const override { return meta_; }
     // False for the identity ERA5 / ERA5-Land layout, which is read exactly as before the metadata layer existed.
     bool standardised() const override { return generic_; }

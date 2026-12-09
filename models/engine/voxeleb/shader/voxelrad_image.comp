@@ -64,6 +64,7 @@
 #include "../shade_state_voxel.glsl"
 #include "../random.glsl"
 #include "image_environment.glsl"
+#include "../sky_angular.glsl"  // 2026-12-09 方法选项（决定 #5）：skyAngularModel
 
 PtPayload        prd;
 ShadowHitPayload shadow_payload;
@@ -296,8 +297,11 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                     //   Rli 无效时用工程 skyTemperature。
                     float skyT = ubom.meteo.Rli > 0.0
                         ? Inv_Stefen_Boltzmann(ubom.meteo.Rli, 1) : lightSet.skyTemperature;
+                    // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时按方向分配（归一到同一 L↓），
+                    //   isotropic 时因子恒为 1（逐位不变）。
                     Radiance[kwave] += alpha_toSensor * Planck(wavelengthUm,
-                        proceduralSkyTemperature(ray.direction, skyT));
+                        proceduralSkyTemperature(ray.direction, skyT))
+                        * skyAngularFactor(ray.direction, skyT, ubom.meteo.Ta + 273.15);
                 }
             }
             return true;
