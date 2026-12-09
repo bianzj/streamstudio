@@ -69,6 +69,7 @@
 
 ## 已知限制
 
+- **安装包不带 Python 解释器**（按 2026-12-06 的决定：反演用的 Python 库由用户自行安装）。安装包只带 StreamStudio 的 Python 包（`resources/python/stream-packages`）；需要 Python 任务时安装 Python 并把环境变量 `STREAM_PYTHON` 指向其 `python.exe`，服务端会自动把这些包加入 `PYTHONPATH`（2026-12-09 起支持）。没有 Python 时，有引擎实现的任务改由引擎执行，其余任务提示缺 Python。打包时 `npm run stage:package` 仍会从开发机 miniconda 降级挑选运行时（自检未通过），2.3.0 打包时手工删去了解释器与 site-packages，只留 `stream-packages`。
 - 引擎间的已知差异（不做的新功能）：STREAM 水体温度只取强迫（ERA5 `skt`），FacetEB / VoxelEB 只有水体能量平衡；叶片水分胁迫 `leafWaterStress` 只有 STREAM 有；STREAM 没有 MD12，选 `md12` 回退 collatz；FacetEB / VoxelEB 的 Hapke 按天底归一并以强度 0.5 混合，与 STREAM 的半球归一不等价；FacetEB / FacetRT 的面元图像没有天空像元，`skyAngularModel = angular` 不起作用（警告）。
 - VoxelEB 缺 L↓ 且 `longwaveFallback = brutsaert` 时，001-maize 节点 35（傍晚转稳定、低风）用满 450 次迭代仍有 1533/3476 个单元未收敛（状态可疑，退出码 2，输出照常写出）；同节点基线 147 次、prata 216 次、swinbank 58 次。属 VoxelEB 稳定转换时段的已知脆弱点，求解器未再改。
 - StreamJAX（Python）：14 个方法键与恢复的方法已同步（键名、取值、缺省与引擎相同）；开 MOST 的收敛控制（显热判据、括号法回退）未同步。镜像的已准备强迫里没有 ERA5 `stl4`，`soilBottomBoundary = fixedTemperature` 只用 `deepSoilTemperature`，没给时保持起转底温并警告；强迫元数据旧键 `variables.longwaveDown.fallback` 在 Python 侧不读，只认 `temperature.energy.longwaveFallback`；STREAM 城市能量平衡不在镜像里（`urbanRoughnessMethod`、`indoorHeatTransferCoefficient` 只读不用）。12-08 公式统一后 StreamJAX 的原生对照与黄金数据需重生成，叶片水分胁迫 β(θ) 仍未移植。
