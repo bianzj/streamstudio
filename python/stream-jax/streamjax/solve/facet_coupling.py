@@ -7,8 +7,9 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from streamjax.aero.resistance import canopy
+from streamjax.aero.resistance import FacetColumnProfile, canopy, facet_column_profile, object_wind
 from streamjax.core.settings import resolve
+from streamjax.physics import unified_exchange as ue
 from streamjax.radiation.facet_graph import Transfer, _solve_linear, longwave_transfer
 from streamjax.solve.facet_stability import FacetColumns, FacetStabilityStep, select_sensible_side, stability_step
 from streamjax.solve.node_balance import GroundEnv, LeafFacet, NodeResult, ShellEnv, WallEnv, ground, leaf_flux, shell, wall
@@ -285,8 +286,11 @@ def _couple_exact(evaluate, initial, warm, count, damping, s):
     solution = jax.tree.map(lambda x: jnp.where(good, x, lax.stop_gradient(x)), (t, radiation, lit, shade))
     return CoupledFacets(*solution, discrepancy, good)
 
-def _replace_resistances(case, leaf_ra, soil_ra, leaf_mask, ground_mask, enabled):
+def _replace_resistances(case, leaf_ra, soil_ra, leaf_mask, ground_mask, enabled, objects=None):
     def insert(field, values, mask):
+        field = jnp.asarray(field)
+        if field.ndim == 0:
+            field = jnp.broadcast_to(field, mask.shape)
         trailing = (1,) * (field.ndim - 1)
         return jnp.where(mask.reshape((-1, *trailing)), values.reshape((-1, *trailing)), field)
 
@@ -297,27 +301,57 @@ def _replace_resistances(case, leaf_ra, soil_ra, leaf_mask, ground_mask, enabled
         ra = insert(case.aero_resistance, soil_ra, ground_mask)
         use_most = insert(case.stability_correction, jnp.broadcast_to(enabled, ground_mask.shape), ground_mask)
         return case._replace(aero_resistance=ra, stability_correction=use_most)
+    if objects is not None and isinstance(case, (ShellEnv, WallEnv)):
+        # 2026-12-08 公式统一收尾（规范 §1.7、§1.19）：非叶物体 V = 柱廓线换到面心高度的局地风，水面为参考有效风 U_eff；
+        # 水面 ψ 用所在柱的 1/L（facetrtcore.cpp updateObjectExchange）
+        local, reference, inverse, mask = objects
+        water = jnp.broadcast_to(jnp.asarray(case.water if isinstance(case, ShellEnv) else False) != 0, mask.shape)
+        body = case.body
+        wind = insert(body.wind, jnp.where(water, reference, local).astype(jnp.result_type(body.wind, float)), mask)
+        inverse_l = insert(body.inverse_l, inverse.astype(jnp.result_type(body.inverse_l, float)), mask)
+        return case._replace(body=body._replace(wind=wind, inverse_l=inverse_l))
     return case
 
 
-def _with_column_resistances(batches, facet_column, aero, leaf_mask, ground_mask, enabled):
+def _with_column_resistances(batches, facet_column, aero, leaf_mask, ground_mask, enabled, objects=None):
+    """Insert column leaf/soil resistances; ``objects`` = per-facet (V at the face, U_eff, column 1/L, mask) for
+    non-leaf objects (None keeps the supplied object wind)."""
     updated = []
     for batch in batches:
         indices = batch.indices
         column = facet_column[indices]
         la = aero.leaf_resistance[column]
         ga = aero.soil_resistance[column]
-        options = (la, ga, leaf_mask[indices], ground_mask[indices], enabled)
+        local = None if objects is None else tuple(jnp.broadcast_to(value, facet_column.shape)[indices]
+                                                    for value in objects)
+        options = (la, ga, leaf_mask[indices], ground_mask[indices], enabled, local)
         updated.append(batch._replace(sunlit=_replace_resistances(batch.sunlit, *options),
                                       shaded=_replace_resistances(batch.shaded, *options)))
     return tuple(updated)
+
+
+def column_object_winds(columns: FacetColumns, facet_column, height_above_ground, reference_height, wind, gust,
+                        inverse_l, mask=True, *, settings=None):
+    """Per-facet (V, U_eff, column 1/L, mask) for :func:`_with_column_resistances` (规范 §1.7, §1.19).
+
+    ``height_above_ground`` is the facet-centroid height above its column ground (m); ``mask`` marks the object
+    facets whose wind follows the column profile (urban walls and roofs use the canyon/roof wind instead).
+    """
+    profile = facet_column_profile(reference_height, columns.height, columns.lai, settings=settings)
+    column = jnp.asarray(facet_column, dtype=jnp.int32)
+    per_facet = FacetColumnProfile(*(jnp.asarray(value)[..., column] for value in profile))
+    inverse = jnp.broadcast_to(jnp.asarray(inverse_l), jnp.shape(columns.height))[..., column]
+    local = object_wind(wind, gust, per_facet, height_above_ground, inverse, settings=settings)
+    reference = jnp.broadcast_to(ue.effective_wind(wind, gust, xp=jnp), local.shape)
+    return local, reference, inverse, jnp.broadcast_to(jnp.asarray(mask, dtype=bool), local.shape)
 
 
 def couple_with_stability(graph, batches, sunlit_fraction, sky, columns: FacetColumns, facet_column, heat_side,
                           facet_area, reference_height, wind, rho, air_temperature, initial_inverse_l,
                           *, enabled=None, leaf_aero_mask=True, ground_aero_mask=True, leaf_method=None,
                           mode="engine", iterations=None, relaxation=None, initial_temperature=None,
-                          initial_radiosity=None, stop_when_converged=True, variant="fe",
+                          initial_radiosity=None, stop_when_converged=True, facet_height_above_ground=None,
+                          object_wind_mask=True, gust_speed=None, variant="fe",
                           settings=None) -> tuple[CoupledFacets, FacetStabilityStep]:
     """Couple two-state facet temperatures, fixed-graph longwave and column stability.
 
@@ -326,6 +360,11 @@ def couple_with_stability(graph, batches, sunlit_fraction, sky, columns: FacetCo
     and 1/L use their common column order. The two masks allow individual
     leaf/ground facets to retain supplied resistance. Urban references and
     sensible-coefficient overrides remain attached to the inputs.
+
+    ``facet_height_above_ground`` (m, one per facet) enables the engine's object wind: non-leaf objects selected by
+    ``object_wind_mask`` take V from their column profile at the face-centre height, water the reference U_eff and
+    the column 1/L (规范 §1.7, §1.19). ``gust_speed`` fixes the scene w* (the canyon closure supplies it); otherwise
+    w* is iterated here from the scene-mean H.
     """
     s = resolve(variant, settings, ("fe",), "couple_with_stability")
     count = _coupling_budget(mode, iterations, s)
@@ -338,27 +377,41 @@ def couple_with_stability(graph, batches, sunlit_fraction, sky, columns: FacetCo
         raise ValueError("facet_column, heat_side and facet_area must have one entry per facet")
     if jnp.ndim(columns.area) != 1 or not jnp.size(columns.area):
         raise ValueError("column footprint areas must be a nonempty column vector")
+    if facet_height_above_ground is not None and jnp.shape(facet_height_above_ground) != (facets,):
+        raise ValueError("facet_height_above_ground must have one entry per facet")
     l0 = jnp.broadcast_to(jnp.asarray(initial_inverse_l, dtype=start.dtype), jnp.shape(columns.area))
     leaf_mask, ground_mask = (jnp.broadcast_to(jnp.asarray(mask, dtype=bool), (facets,))
                               for mask in (leaf_aero_mask, ground_aero_mask))
     enabled = jnp.asarray(s["method.stability_correction"] if enabled is None else enabled, dtype=bool)
+    fixed_gust = gust_speed
 
-    def evaluate(t, inverse_l, warm, *, advance):
-        aero = canopy(reference_height, wind, columns.height, columns.lai, columns.leaf_width, inverse_l, settings=s)
-        active = _with_column_resistances(batches, facet_column, aero, leaf_mask, ground_mask, enabled)
+    def evaluate(t, inverse_l, warm, *, advance, gust=0.0):
+        if fixed_gust is not None:
+            gust = fixed_gust
+        # 2026-12-08 公式统一（规范 §1.3）：aero 用上一次求值的场景 w*（U_eff = hypot(U, w*)）
+        aero = canopy(reference_height, wind, columns.height, columns.lai, columns.leaf_width, inverse_l,
+                      gust_speed=jnp.asarray(gust)[..., None], settings=s)
+        objects = None
+        if facet_height_above_ground is not None:
+            objects = column_object_winds(columns, facet_column, facet_height_above_ground, reference_height, wind,
+                                          gust, inverse_l, object_wind_mask, settings=s)
+        active = _with_column_resistances(batches, facet_column, aero, leaf_mask, ground_mask, enabled, objects)
         lw, first, second = _evaluate_facets(graph, active, indices, rt, tau, fraction.reshape(-1), sky, t, warm,
                                              mode, leaf_method, relaxation, s)
         sensible = jnp.stack((first.flux.h, second.flux.h), axis=-1)
         heat, sunlit = select_sensible_side(sensible, fraction, heat_side)
         stability = stability_step(inverse_l, heat, sunlit, facet_area, facet_column, columns, reference_height,
                                    wind, rho, air_temperature, current_aero=aero, enabled=enabled,
-                                   advance=advance, settings=s)
+                                   advance=advance, gust_speed=gust, settings=s)
+        if fixed_gust is not None:
+            stability = stability._replace(convective_velocity=jnp.asarray(fixed_gust, dtype=jnp.result_type(float)))
         return lw, first, second, stability
 
     if mode == "engine":
         return _stability_engine(evaluate, start, l0, initial_radiosity, count, stop_when_converged, s)
     damping = temperature_relaxation(relaxation, settings=s)
-    return _stability_exact(evaluate, start, l0, initial_radiosity, count, damping, reference_height, enabled, s)
+    return _stability_exact(evaluate, start, l0, initial_radiosity, count, damping, reference_height, enabled, s,
+                            solve_gust=fixed_gust is None)
 
 
 def _stability_engine(evaluate, start, l0, warm, count, stop_when_converged, s):
@@ -369,46 +422,58 @@ def _stability_engine(evaluate, start, l0, warm, count, stop_when_converged, s):
             t, inverse_l, lw, sunlit, shaded, next_stability, _ = current
             next_t = jnp.stack((sunlit.temperature, shaded.temperature)).astype(t.dtype)
             next_inverse = next_stability.inverse_l.astype(inverse_l.dtype)
-            radiation, first, second, stability = evaluate(next_t, next_inverse, lw.radiosity, advance=True)
+            radiation, first, second, stability = evaluate(next_t, next_inverse, lw.radiosity, advance=True,
+                                                           gust=next_stability.convective_velocity)
             return next_t, next_inverse, radiation, first, second, stability, jnp.max(jnp.abs(next_t - t))
 
         if stop_when_converged:
             return lax.cond(_energy_converged(state[3], state[4], s), lambda current: current, update, state)
         return update(state)
 
-    t, inverse_l, radiation, _, _, _, change = lax.fori_loop(0, count, iteration, state)
-    lw, lit, shade, stability = evaluate(t, inverse_l, radiation.radiosity, advance=False)
+    t, inverse_l, radiation, _, _, last, change = lax.fori_loop(0, count, iteration, state)
+    lw, lit, shade, stability = evaluate(t, inverse_l, radiation.radiosity, advance=False,
+                                         gust=last.convective_velocity)
     good = _energy_converged(lit, shade, s)
     coupled = CoupledFacets(t, lw, lit._replace(temperature=t[0]), shade._replace(temperature=t[1]), change, good)
     return coupled, stability
 
 
-def _stability_exact(evaluate, start, l0, warm, count, temperature_damping, reference_height, enabled, s):
+def _stability_exact(evaluate, start, l0, warm, count, temperature_damping, reference_height, enabled, s,
+                     solve_gust=True):
+    # 2026-12-08 公式统一（规范 §1.3）：场景 w* 作为第三组未知量（w* − w*(H 场景平均) = 0）与 T、1/L 联立；
+    # 街谷闭合给定 w* 时（solve_gust=False）只解 T、1/L
     length = jnp.asarray(reference_height, dtype=start.dtype)
-    initial = jnp.concatenate((start.reshape(-1), l0 * length))
-    damping = jnp.concatenate((jnp.full((start.size,), temperature_damping, dtype=start.dtype),
-                               jnp.full_like(l0, s["control.stability_relaxation"])))
+    nt, nl = start.size, l0.size
+    ng = 1 if solve_gust else 0
+    initial = jnp.concatenate((start.reshape(-1), l0 * length, jnp.zeros((ng,), start.dtype)))
+    damping = jnp.concatenate((jnp.full((nt,), temperature_damping, dtype=start.dtype),
+                               jnp.full_like(l0, s["control.stability_relaxation"]),
+                               jnp.full((ng,), s["control.stability_relaxation"], dtype=start.dtype)))
 
     def unpack(x):
-        return x[:start.size].reshape(start.shape), x[start.size:] / length
+        gust = x[nt + nl] if solve_gust else 0.0
+        return x[:nt].reshape(start.shape), x[nt:nt + nl] / length, gust
 
-    def defect(t, inverse_l, lit, shade, stability):
+    def defect(t, inverse_l, gust, lit, shade, stability):
         proposed = jnp.stack((lit.temperature, shade.temperature)).astype(t.dtype)
         d_temperature = (t - proposed).reshape(-1)
         target = jnp.where(enabled, stability.target_inverse_l, l0)
         d_stability = (inverse_l - target).astype(t.dtype) * length
-        return jnp.concatenate((d_temperature, d_stability))
+        if not solve_gust:
+            return jnp.concatenate((d_temperature, d_stability))
+        d_gust = jnp.reshape(gust - stability.convective_velocity, (1,)).astype(t.dtype)
+        return jnp.concatenate((d_temperature, d_stability, d_gust))
 
     def residual(x):
-        t, inverse_l = unpack(x)
-        _, lit, shade, stability = evaluate(t, inverse_l, warm, advance=False)
-        return defect(t, inverse_l, lit, shade, stability)
+        t, inverse_l, gust = unpack(x)
+        _, lit, shade, stability = evaluate(t, inverse_l, warm, advance=False, gust=gust)
+        return defect(t, inverse_l, gust, lit, shade, stability)
 
     exact = _implicit_coupling_root(residual, initial, count, damping, s)
-    t, inverse_l = unpack(exact)
-    lw, lit, shade, stability = evaluate(t, inverse_l, warm, advance=False)
-    difference = jnp.abs(defect(t, inverse_l, lit, shade, stability))
+    t, inverse_l, gust = unpack(exact)
+    lw, lit, shade, stability = evaluate(t, inverse_l, warm, advance=False, gust=gust)
+    difference = jnp.abs(defect(t, inverse_l, gust, lit, shade, stability))
     good = (jnp.max(difference) <= s["tol.coupling_exact"]) & lw.converged & jnp.all(lit.converged) & jnp.all(shade.converged)
     solution = jax.tree.map(lambda x: jnp.where(good, x, lax.stop_gradient(x)), (t, lw, lit, shade, stability))
-    return CoupledFacets(*solution[:4], jnp.max(difference[:start.size]), good), solution[4]
+    return CoupledFacets(*solution[:4], jnp.max(difference[:nt]), good), solution[4]
 

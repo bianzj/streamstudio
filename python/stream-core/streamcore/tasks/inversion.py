@@ -81,10 +81,12 @@ def split_window(ctx):
         ctx.result["emissivitySource"] = "supplied effective emissivity"
     elif all(ctx.has(key) for key in mixing_keys):
         soil1, soil2 = ctx.array(ctx.field("soilEmissivityShort")), ctx.array(ctx.field("soilEmissivityLong"))
-        leaf1 = ctx.array(ctx.field("leafEmissivityShort", default=0.985))
-        leaf2 = ctx.array(ctx.field("leafEmissivityLong", default=0.985))
+        # 2026-12-08 参数统一：缺省叶片发射率 0.985 → 0.975（streamcore.unified_params.LEAF_EMISSIVITY，= classes.json 1 − reflTir）
+        from streamcore.unified_params import LEAF_EMISSIVITY
+        leaf1 = ctx.array(ctx.field("leafEmissivityShort", default=LEAF_EMISSIVITY))
+        leaf2 = ctx.array(ctx.field("leafEmissivityLong", default=LEAF_EMISSIVITY))
         if not (ctx.has("leafEmissivityShort") and ctx.has("leafEmissivityLong")):
-            ctx.degrade("leaf-emissivity-default", "缺少叶片发射率，按 0.985 计算")
+            ctx.degrade("leaf-emissivity-default", f"缺少叶片发射率，按 {LEAF_EMISSIVITY} 计算")
         fraction = vegetation_fraction_from_lai(ctx.array(ctx.field("lai")), vza)
         e1 = effective_emissivity(soil1, leaf1, fraction, scattering_factor=float(p["scatteringFactor"]))
         e2 = effective_emissivity(soil2, leaf2, fraction, scattering_factor=float(p["scatteringFactor"]))

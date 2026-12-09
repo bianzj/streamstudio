@@ -33,15 +33,15 @@ struct SurfaceLongwave {
 // Farquhar photosynthesis with Ball-Berry stomatal closure (TiRT base/biochemical.py).
 struct Photosynthesis {
     int pathway = 3;               // 3 = C3, 4 = C4, 0 = no photosynthesis
-    float vcmax = 50.0f;           // umol m-2 s-1 at 25 C
-    float ballBerrySlope = 9.0f;
+    float vcmax = 60.0f;           // umol m-2 s-1 at 25 C (2026-12-08 参数统一：回退值 50 → 60，与 FacetEB/VoxelEB/Python 相同)
+    float ballBerrySlope = 8.0f;   // 2026-12-08 参数统一：9 → 8
     float respiration = 0.015f;    // dark respiration / Vcmax25
     float stress = 1.0f;
     // 2026-12-03: leaf water stress beta(theta) on top of the class `stress` (soil grounds, energy.leafWaterStress).
     bool moistureStress = false;
     float stressWiltingWetness = 0.2f, stressCriticalWetness = 0.6f;
     bool temperatureCorrection = true;  // FIX(2026-11-21 B3): TiRT default tcor = 1 (was false)
-    float temperature[5] = {0.2f, 0.3f, 281.0f, 308.0f, 328.0f};
+    float temperature[5] = {0.2f, 0.3f, 288.0f, 313.0f, 328.0f};  // 2026-12-08 参数统一：281/308 → 288/313
 };
 
 // 结构：空气动力学阻抗参数。cd、cd1、cr、psicor、cssoil 为 Raupach 位移高度/粗糙度公式的系数
@@ -51,13 +51,16 @@ struct Aerodynamics {
     double cd = 0.2, cd1 = 20.6, cr = 0.35, psicor = 0.2, cssoil = 0.01, soilBoundary = 10.0;
     double minWindSpeed = 0.05;
     double maxResistance = 400.0;
-    // kB^-1 = ln(z0/z0h) of the bare-soil path. 2.3026 is the historical z0h = 0.1 z0; arid bare soil is
-    // 5-10 (Beljaars & Holtslag), which raises the aerodynamic resistance and the midday surface temperature.
-    double heatRoughnessKb = 2.302585093;
+    // 2026-12-08 公式统一（规范 §4）：原来这里有一个未被使用的 heatRoughnessKb 副本，已删除；kB⁻¹ 见 Ground。
 };
 
+// kB⁻¹ 方案（与 shared/physics/unified_exchange.h 的 kKbYang2008 / kKbKanda2007 / kKbBrutsaertSmooth 相同编号）。
+constexpr int kHeatRoughnessYang = 0;       // 自然土壤 / 裸地 / 冰雪：Yang et al. 2008
+constexpr int kHeatRoughnessKanda = 1;      // 不透水面 / 屋面 / 路面 / 城市：Kanda et al. 2007
+constexpr int kHeatRoughnessBrutsaert = 2;  // 水面：Brutsaert 光滑面
+
 // 土壤热通量方法：Direct = G 取净辐射的固定比例；Surface = 7 h 表面温度历史卷积；
-// Depth = 2 m 土柱（见 heat_conduction.h）。
+// Depth = 3 m 土柱（2026-12-08 公式统一，规范 §17：顶层 1 cm、×1.3 加厚、零通量下边界；见 heat_conduction.h）。
 enum class SoilHeatMethod { Direct, Surface, Depth };
 
 // Hard limits of the component temperatures in the energy-balance solve, K (FIX 2026-11-24 M2: lower limit 240 -> 175).
@@ -74,15 +77,17 @@ struct Ground {
     double emissivity = 0.955;
     double conductivity = 1.55;
     double volumetricCapacity = 1.298e6;
-    // kB^-1 = ln(z0/z0h) of this class. Arid bare soil / gravel is 5-10 (Beljaars & Holtslag), short vegetation
-    // about 2, tall vegetation about 1.5; it sets how strongly the surface is coupled to the air and therefore how
-    // wide the diurnal cycle is.
-    // FIX(2026-11-21 B4): documentation only. Like TiRT aerodynamic.py (_bulk_resistance, z0h = 0.1 z0, used only by
+    // kB^-1 = ln(z0/z0h) of this class (2026-12-08: formula by default, see heatRoughnessKb below).
+    // FIX(2026-11-21 B4): documentation only. Like TiRT aerodynamic.py (_bulk_resistance, used only by
     // the bare-soil and urban bulk paths), kB^-1 enters only the bare-soil bulk resistance: fully for LAI = 0 and with
     // weight 1 - smoothstep(LAI / 0.5) for 0 < LAI < 0.5. For LAI >= 0.5 it has no effect: the canopy network
     // (rai + rar + rac, leaf boundary layer 70/LAI sqrt(w/u), soil path soilProfile + rbs) carries the excess heat
-    // resistance. The class values of vegetated classes therefore matter only for sparse (LAI < 0.5) pixels.
-    double heatRoughnessKb = 2.302585093;
+    // resistance.
+    // 2026-12-08 公式统一（规范 §4）：kB⁻¹ 不再取地类表常数，而由公式按地面类型计算（自然土壤 / 冰雪 Yang 2008，
+    // 不透水面 Kanda 2007，水面 Brutsaert 光滑面），见 unified_exchange.h heatRoughnessKb。heatRoughnessKb > 0 是显式覆盖
+    // （用户 classTable 写了 ground.heatRoughnessKb，或运行配置 energy.heatRoughnessKb > 0）；内置 classes.json 不再写它，缺省 0 = 公式。
+    double heatRoughnessKb = 0.0;
+    int heatRoughnessScheme = kHeatRoughnessYang;  // 由 classes.cpp 按 ground.surface 设置
     ThermalMaterial material() const { return ThermalMaterial{conductivity, volumetricCapacity}; }
 };
 
@@ -90,7 +95,7 @@ struct Ground {
 //       光合、气动、参考高度、CO2/O2、短波直散分配、迭代上限、冰雪温度上限等）。
 struct EnergySurface {
     double lai = 0, height = 1, leafWidth = 0.05, hotspot = 0.2;
-    double leafEmissivity = 0.985;
+    double leafEmissivity = 0.975;  // 2026-12-08 参数统一：调用方用地类 1 − reflTir − transTir
     double soilMoisture = 0.25;
     Ground ground;
     Photosynthesis leaf;
@@ -160,12 +165,14 @@ struct EnergyDiagnostics {
     bool jointUsed = false;  // T6: the joint LM fallback was applied (and its result kept) at this node
 };
 
-// 接口：单节点求解，原地更新 state 并返回诊断量；bracketFallback 仅用于过境节点。
+// 接口：单节点求解，原地更新 state 并返回诊断量；bracketFallback：maxIterations 内未闭合时启用 1/L 括号法回退
+// （PixelEB 自 2026-12-08 起对所有时次传 true，原只对过境节点）。
 EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& forcing,
                                   const ShortwaveAbsorption& shortwave, double szaDeg, bool sunlit,
                                   double dtSeconds, EnergyState& state, bool bracketFallback = false);
-// bracketFallback (the overpass node): a node that has not closed after maxIterations continues with a bracketing / bisection
-// search of 1/L (FIX 2026-11-24, see energy.cpp); earlier nodes keep the plain iteration (their history is not output).
+// bracketFallback: a node that has not closed after maxIterations continues with a bracketing / bisection search of 1/L
+// (FIX 2026-11-24, see energy.cpp). Until 2026-12-08 only the overpass node used it; since then PixelEB enables it for every
+// node, because low-wind spin-up nodes (u* ~ 0.03-0.05 m s-1, H ~ 0) otherwise cycle between the stable and neutral branches.
 
 // Inputs of the four component balances at one node on any scalar type (double or Ad). The forward solve uses
 // double; the assimilation evaluates the same balance with Ad to get dR/dT and dR/dx at the converged state
@@ -196,8 +203,10 @@ double saturationVapourPressure(double celsius);
 
 // 2026-12-06（TiRT 移植 T5）：城市能量平衡复用：叶片气孔阻抗（每单位叶面积，s m-1；Farquhar + Ball-Berry，
 // 与四组分能量平衡相同）与湿空气密度（kg m-3）。
+// 2026-12-08 公式统一（规范 §13）：Ball–Berry 用叶面湿度与叶面 CO2 自洽求解，需要叶片到参考空气的水汽阻抗
+// leafAeroResistance（每单位叶面积，s m-1，= LAI × 地面面积制叶片阻抗）。
 double leafStomatalResistance(const EnergySurface& surface, double leafTemperature, double par, const Forcing& forcing,
-                              double soilMoisture);
+                              double soilMoisture, double leafAeroResistance);
 double moistAirDensity(const Forcing& forcing);
 
 }  // namespace stream

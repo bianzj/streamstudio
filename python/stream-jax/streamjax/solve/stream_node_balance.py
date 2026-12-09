@@ -6,7 +6,7 @@ from typing import NamedTuple
 from jax import lax
 import jax.numpy as jnp
 
-from streamjax.aero.resistance import StreamAero, canopy, gust
+from streamjax.aero.resistance import ExchangeAir, StreamAero, canopy, gust
 from streamjax.aero.stability import inverse_obukhov
 from streamjax.core.settings import resolve
 from streamjax.flux.latent import latent, latent_slope_engine
@@ -42,7 +42,9 @@ class StreamSurface(NamedTuple):
     volumetric_capacity: float
     fixed_soil_resistance: float
     is_soil: bool
-
+    # 2026-12-08 公式统一（规范 §1.4）：裸地 kB⁻¹ 方案按地类 ground.surface：soil/snow/ice/glacier → Yang 2008（0），
+    # water → Brutsaert 光滑面（2），其他（impervious 等）→ Kanda 2007（1）；同 classes.cpp readGround
+    heat_roughness_scheme: int = 0
 
 def stream_surface(*, settings=None) -> StreamSurface:
     """Default local STREAM surface; replace per-class material and biophysical inputs."""
@@ -144,7 +146,7 @@ def _pack_soil(sun, shade):
     return jnp.stack((sun, shade, jnp.zeros_like(sun), jnp.zeros_like(shade)))
 
 
-def _problem(state, surface, forcing, shortwave, s, frozen_profile=False):
+def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=False):
     lai = jnp.maximum(surface.lai, 0.0)
     leaves = lai > 0.0
     safe_lai = jnp.where(leaves, lai, 1.0)
@@ -180,7 +182,9 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False):
     def evaluate(temperature, inverse_l, scene_sensible):
         aero = canopy(surface.reference_height, forcing.wind, surface.height, lai, surface.leaf_width, inverse_l,
                       variant="st", gust_speed=gust(scene_sensible, density, forcing.temperature, settings=s),
-                      heat_roughness_kb=surface.heat_roughness_kb, freeze_stability_profile=frozen_profile, settings=s)
+                      heat_roughness_kb=surface.heat_roughness_kb, freeze_stability_profile=frozen_profile, settings=s,
+                      heat_roughness_scheme=surface.heat_roughness_scheme,
+                      air=ExchangeAir(scene_sensible, density, forcing.temperature, forcing.pressure))
         lw = jnp.stack(longwave_transfer(nodes, surface.leaf_emissivity, surface.soil_emissivity,
                        forcing.sky_down, temperature, forcing.sun_zenith_deg, forcing.sunlit, settings=s))
         bare_lw = surface.soil_emissivity * forcing.sky_down
@@ -192,8 +196,10 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False):
         radiation = jnp.concatenate((soil_net, leaf_net))
         ra = jnp.stack((aero.soil_resistance, aero.soil_resistance, aero.leaf_resistance, aero.leaf_resistance))
         leaf_temperature = jnp.where(leaves, temperature[2:], forcing.temperature)
+        # 2026-12-08 公式统一（规范 §1.13）：统一自洽 Ball–Berry，gb 取每片叶的整条阻抗 LAI·r_leaf(地面面积)
         leaf_rs = collatz(surface.leaf, leaf_temperature, shortwave.par_leaf, forcing.vapor_pressure,
-                          forcing.pressure, 0.0, surface.co2, density, variant="st", settings=s) / safe_lai
+                          forcing.pressure, 0.0, surface.co2, density, "exact" if exact else "engine", variant="st",
+                          settings=s, boundary_resistance=jnp.where(leaves, aero.leaf_resistance * safe_lai, 1.0)) / safe_lai
         rs = jnp.concatenate((jnp.stack((rss, rss)), leaf_rs))
         conductance = leaf_conductance(density, ra, variant="st", settings=s)
         h = jnp.where(active, conductance * (temperature - forcing.temperature), 0.0)
@@ -419,7 +425,7 @@ def _exact_root(state, surface, forcing, shortwave, evaluate, initial, weights, 
     differentiable = differentiable & (jnp.abs(point.gust_flux) > tolerance * s["tol.gust_residual"])
     differentiable = differentiable & ~jnp.any(active & near_cap & (jnp.abs(raw) <= tolerance))
     if frozen:
-        evaluate_frozen, _, _, _, _ = _problem(state, surface, forcing, shortwave, s, frozen_profile=True)
+        evaluate_frozen, _, _, _, _ = _problem(state, surface, forcing, shortwave, s, frozen_profile=True, exact=True)
 
         def temperature_equations(t):
             return balance(t, evaluate_frozen(t, point.inverse_l, point.gust_flux))
@@ -449,7 +455,7 @@ def node_balance(state, surface, forcing, shortwave, *, bracket_fallback=False, 
     diagnostics.implicit_valid reports whether that local derivative was attached.
     """
     s = resolve(variant, settings, ("st",), "node_balance")
-    evaluate, weights, active, density, material = _problem(state, surface, forcing, shortwave, s)
+    evaluate, weights, active, density, material = _problem(state, surface, forcing, shortwave, s, exact=mode == "exact")
     inverse = jnp.where(jnp.isfinite(state.inverse_l), state.inverse_l, 0.0)
     original_t = jnp.asarray(state.temperature)
     absent = (~active) & ~jnp.isfinite(original_t)

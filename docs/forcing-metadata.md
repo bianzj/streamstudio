@@ -127,7 +127,7 @@
 
 ### 4.6 向下长波 `longwaveDown`（必需，除非 fallback）
 
-通道对象，规则同 4.5，但时间分配用保持时段平均的线性插值（相邻时段中点之间线性，再逐时段加常数使时段平均不变）。缺少长波数据时 `fallback`：`"none"`（缺省，报错）或 `"brutsaert"`（Brutsaert 1975 晴空参数化：`LW = ε σ T_a⁴`，`ε = 1.24·(ea/T_a)^(1/7)`，ea hPa、T_a K）。**使用参数化时日志与 `scene_summary.json` 强制警告：不含云，阴天长波偏低（可达 20–60 W m⁻²）**；默认关闭。短波缺失无参数化，一律报错。
+通道对象，规则同 4.5，但时间分配用保持时段平均的线性插值（相邻时段中点之间线性，再逐时段加常数使时段平均不变）。缺少长波数据时 `fallback`：`"none"`（缺省，报错）或 `"brutsaert"`（键名沿用；2026-12-08 公式统一起按 Prata 1996 晴空参数化：`LW = ε σ T_a⁴`，`ε = 1 − (1+ξ)·exp(−√(1.2+3ξ))`，`ξ = 46.5·ea/T_a`，ea hPa、T_a K；露点/湿度缺测而气温有效时按 Swinbank 1963 `LW = 5.31×10⁻¹³·T_a⁶`，不再给 NaN。原为 Brutsaert 1975 `ε = 1.24·(ea/T_a)^(1/7)`，ea = 5/15/25 hPa、293 K 时新旧值约 305/339/362 对 290/339/365 W m⁻²。STREAM、FacetEB、VoxelEB 共用同一函数 `stream::unified::clearSkyLongwave`）。**使用参数化时日志与 `scene_summary.json` 强制警告：不含云，阴天长波偏低（可达 20–60 W m⁻²）**；默认关闭。短波缺失无参数化，一律报错。
 
 ### 4.7 可选量
 
@@ -217,7 +217,7 @@ ERA5 预设高度 = 目标高度，订正系数恒为 1，**不做任何算术**
 | 高度与目标不同且不订正 | 警告 | `气温高度 10 m 与引擎约定 2 m 不同，heightCorrection.airTemperature.mode = none，未订正` |
 | 风订正 | 信息 | `风速由 2 m 订正到 10 m（对数律，z0 = 0.03 m，系数 1.381）` |
 | 无气压且无海拔 | 警告 | `没有气压且没有站点/格点海拔，地面气压取 1013.25 hPa` |
-| 长波参数化 | 警告 | `没有向下长波，按 Brutsaert 晴空参数化（不含云，阴天偏低）` |
+| 长波参数化 | 警告 | `没有向下长波，按晴空参数化（Prata 1996）估算（不含云，阴天偏低）`（2026-12-08 公式统一起；原文字为“按 Brutsaert 晴空参数化”） |
 | 范围外/缺测值 | 警告 | `variables.<量>：<n> 个值超出 range 或为缺测标记，已按缺测处理` |
 | 站点缺经纬度 | 错误 | `站点 "<id>"（<文件>）缺少经纬度：请在 station.stations 登记或在 CSV 里提供 lat/lon 列` |
 | 数据覆盖不足 | 错误 | 沿用现有“气象数据包未覆盖本次能量平衡所需时段 …”，对粗步长另说明“原始记录需包住该时段” |
@@ -270,3 +270,15 @@ ERA5 预设高度 = 目标高度，订正系数恒为 1，**不做任何算术**
 3. 校验：`stream-engine forcing-check <元数据> [--data …] --json` 输出 `{"ok", "errors": [], "warnings": [], "resolved": {…}}`（同 `scene_summary` 的 `forcing` 结构）；`docs/forcing-metadata.schema.json` 做结构校验。
 4. 登记：ERA5 继续用 `era5-register`；其他网格数据用 `forcing-register`；站点 CSV 无需登记，直接写进 `forcing.files`。
 5. 服务端文案：数据包登记等处的 “ERA5 数据包” 可改为“气象强迫数据”，仅在选 ERA5 预设时出现 ERA5 字样。
+
+## 11 三维引擎气象文件的长波缺测（2026-12-08 公式统一）
+
+本文元数据机制只用于 STREAM。FacetEB 与 VoxelEB 读自己的逐节点气象文本（列 `t Ta ea p u Rin Rli`，见《运行原理》4.3.2、4.4.1），其向下长波 `Rli`（相当于 `strd`）缺测时的处理与 STREAM 的 `fallback: "brutsaert"` 用同一函数 `stream::unified::clearSkyLongwave`：
+
+| 引擎 | 缺测判定 | 2026-12-08 起 | 此前 |
+| --- | --- | --- | --- |
+| VoxelEB | `Rli` 非有限、≤ 0 | 按晴空参数化补：有水汽压 `ea` 时 Prata 1996，否则 Swinbank；stderr 汇总一次告警（补了多少行），**不报错**；天空温度与能量平衡用补后的 L↓（`shared/io/fileio.cpp` `readMeteo`） | 负值置 0 后 CPU 路径校验失败，成像天空 (Rli/σ)^¼ = 0 |
+| FacetEB | 长波 ≤ 0 | 同上（Prata/Swinbank） | 固定 σ·250⁴ ≈ 221 W m⁻²（`skyTemperature` 回退） |
+| STREAM | 元数据未声明长波 | `fallback: "brutsaert"` 时 Prata/Swinbank（见 4.6）；`"none"` 仍报错（未改） | Brutsaert 1975 |
+
+晴空式不含云，阴天 L↓ 偏低（可达 20–60 W m⁻²），有实测长波时应尽量提供。

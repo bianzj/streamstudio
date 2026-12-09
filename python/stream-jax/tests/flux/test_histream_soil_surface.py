@@ -43,18 +43,13 @@ def verified_sources_and_x64():
 
 
 def _native_soil(points, scale):
-    # fluid_coupling.glsl's localSoilMoisture/localSoilResistance and
-    # evapo.comp's dry cutoff. FacetEB uses the material values directly.
-    local, ref, fixed = np.asarray(points, dtype=np.float32).T
-    ref = np.where(ref > 1, ref * np.float32(.01), ref)
-    if scale:
-        moisture = np.where(local < 0, ref, local)
-        floor = np.float32(.001)
-        scaled = fixed * np.maximum(ref, floor) / np.maximum(moisture, floor)
-        resistance = np.where(local < 0, fixed, scaled)
-    else:
-        moisture, resistance = ref, fixed
-    return np.stack((resistance, moisture, moisture < np.float32(.03)), axis=-1)
+    # 2026-12-08 公式统一（规范 §1.14）：缺省 Sellers rss = exp(8.206 − 4.255·θ/θs)，θs = 0.45（材质 Satwater 缺省），
+    # θ 为局部（体素）或材质含水量；θ < 0.03 时 LE = 0 的干土截断已删除（dry 恒为 False）。
+    local, ref, fixed = np.asarray(points, dtype=np.float64).T
+    ref = np.where(ref > 1, ref * .01, ref)
+    moisture = np.where(local < 0, ref, local) if scale else ref
+    resistance = np.exp(8.206 - 4.255 * np.clip(moisture / .45, 0.0, 1.0))
+    return np.stack((resistance, moisture, np.zeros_like(moisture)), axis=-1)
 
 
 def _native_gas(points):
@@ -93,19 +88,19 @@ def _gradient_report(fn, point):
 
 
 @pytest.mark.parametrize("scale", [False, True], ids=["facet-material", "voxel-local"])
-def test_soil_resistance_and_dry_cutoff_match_native(scale):
+def test_soil_resistance_sellers_without_dry_cutoff(scale):
     expected = _native_soil(SOIL_CASES, scale)
     actual = np.asarray(jax.jit(jax.vmap(lambda p: _soil(p, scale)))(SOIL_CASES))
-    np.testing.assert_allclose(actual, expected, rtol=4e-7, atol=1e-10)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
     local, ref, fixed = SOIL_CASES.T
     tracked = soil_resistance(local if scale else actual[:, 1], reference_moisture=ref, fixed_resistance=fixed,
                               variant="hs" if scale else "fe")
-    np.testing.assert_array_equal(tracked, actual[:, 0])
+    np.testing.assert_allclose(tracked, actual[:, 0], rtol=1e-13, atol=0)   # jit vs eager exp: last-ulp only
     print(f"scale={scale} resistance max relative error {np.max(np.abs(actual[:, 0] - expected[:, 0]) / expected[:, 0]):.3e}")
 
 
 @pytest.mark.parametrize("point", SOIL_CASES[[0, 1, 2, 4, 6]])
-def test_local_soil_derivatives_in_scaled_dry_and_fallback_branches(point):
+def test_local_soil_derivatives_in_sellers_and_fallback_branches(point):
     _gradient_report(lambda p: _soil(p, True), point)
     _gradient_report(lambda p: _soil(p, False), point)
 

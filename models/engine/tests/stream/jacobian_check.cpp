@@ -27,6 +27,8 @@
 // finite difference of the solved march (the remaining difference is the frozen 1/L and gust, review item A5).
 // Build/run: cmake --build build/stream --config Release --target stream_jacobian_check ; stream_jacobian_check <stream-defined dir>
 // Exit code = number of failed checks.
+// 2026-12-08 公式统一（规范 §1.13）：叶片气孔改为 Ball–Berry 叶面湿度 / 叶面 CO2 自洽求解（Ci 二分最多 40 次、1e-6 ppm）。
+// 二分收敛到 1e-6 ppm 后 double 残差的量化台阶远小于中心差分步长，检查不需要任何测试专用宏（原 0.01 ppm 时叶片组分差 1–15 %）。
 #include "../../pixeleb/energy.h"
 #include "../../pixeleb/shortwave.h"
 #include "../../shared/imaging/physics/constants.h"
@@ -88,14 +90,14 @@ static void buildSpectra(const std::string& dataDir, int binNm)
 // g_moisturePhysics：打开 Sellers 土壤阻抗与叶片水分胁迫 β(θ)（2026-12-03 起的缺省），只在土壤水分列检查中使用。
 static bool g_moisturePhysics = false;
 // 说明：参考高度 15 m、年积日 196、土壤热方法取 Surface，与引擎缺省一致；
-// 叶发射率 0.985 对应 README 中 leafEmissivity 的缺省值。
+// 叶发射率 0.975 = 地类表 1 − reflTir − transTir 的内置值（2026-12-08 参数统一）。
 static EnergySurface makeSurface(const Scenario& s, double lai)
 {
     EnergySurface surface;
     surface.lai = lai;
     surface.height = s.hc;
     surface.leafWidth = s.leafWidth;
-    surface.leafEmissivity = 0.985;
+    surface.leafEmissivity = 0.975;
     surface.soilMoisture = s.moisture;
     surface.leaf.pathway = s.pathway;
     surface.leaf.vcmax = static_cast<float>(s.vcmax);

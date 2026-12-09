@@ -15,6 +15,7 @@
 #pragma once
 
 #include "physical_constants.h"
+#include "unified_exchange.h"
 
 #include <algorithm>
 #include <array>
@@ -37,7 +38,7 @@ struct LeafBiochemistry {
     float kV{0.6396f};
     float stressFactor{1.0f};
     int type{3};
-    int temperatureCorrection{0}; // Collatz only; MD12 always corrects temperature.
+    int temperatureCorrection{1}; // Collatz only; MD12 always corrects temperature. 2026-12-08 参数统一：缺省 0 → 1（classes.json temperatureCorrection=true）
     std::array<float, 5> tparam{0.2f, 0.3f, 288.0f, 313.0f, 328.0f};
     float annualTemperature{25.0f};
     float beta{0.507f};
@@ -54,26 +55,32 @@ struct FarquharResult {
     float resistance; // whole-leaf water-vapour resistance, s m-1
 };
 
-// 作用：给定叶温、吸收 PAR、相对湿度、气压、冠层相对深度与 CO2，求同化速率与气孔阻抗。
-// 步骤：1 参数合法性检查；2 单位换算与温度响应；3 电子传输速率；4 由 Ball-Berry 估计 Ci；
-// 5 C3 / C4 的总同化；6 净同化与导度、阻抗。输入非法时抛 std::runtime_error。
+// 作用：给定叶温、吸收 PAR、空气与叶内水汽压、气压、冠层相对深度、CO2 与叶片整条交换阻抗，求同化速率与气孔阻抗。
+// 步骤：1 参数合法性检查；2 单位换算与温度响应；3 电子传输速率；4 A(Ci)（C3 / C4）；
+// 5 Ball–Berry 自洽求解（共用库 ballBerrySolve）；6 导度 → 阻抗。输入非法时抛 std::runtime_error。
 // SCOPE 1.73 biochemical_MD12.m / VoxelEB biochemical_m12.comp:
 // Farquhar C3 and von Caemmerer C4, with Ball-Berry stomatal coupling.
-// Temperature K, absorbed PAR umol photons m-2 s-1, pressure hPa, RH [0,1], air density kg m-3.
+// Temperature K, absorbed PAR umol photons m-2 s-1, pressure hPa, vapour pressures hPa, air density kg m-3,
+// boundaryResistance s m-1（叶片到参考高度的整条交换阻抗，换成摩尔导度 gb 用于叶面湿度与叶面 CO2）。
 // MD12 has an intrinsic temperature response; Tcor/Tparam control Collatz only.
-// 2026-11-28 stream-engine / STREAM 统一：摩尔导度 ↔ 速度导度的换算统一用空气摩尔浓度 n_air = ρ_air/M_air
-// （ρ_air 为调用方的湿空气密度）；原为 g0 用 R·T/P、同化项用常数 1.2047/28.96。
+// 2026-11-28 stream-engine / STREAM 统一：摩尔导度 ↔ 速度导度的换算统一用空气摩尔浓度 n_air = ρ_air/M_air。
+// 2026-12-08 公式统一（规范 §1.13）：Ci 不再用 Ci = Cs(1 − 1.6/(m·RH·胁迫)) 闭式（Cs = Ca、RH 由调用方给），
+//   改为共用库 stream::unified::ballBerrySolve：叶面水汽压 e_s = (gb·ea + gs·ei)/(gb + gs)、叶面 CO2
+//   Cs = Ca − 1.37A/gb 与 gs = g0 + m·胁迫·A·RH_s/Cs 自洽，对 Ci 二分（最多 40 次，容差 1e-6 ppm（共用库常数））。Ci 下限保持 MD12 原值
+//   （C3：Γ*；C4：9.9 ppm）；g0 只计一次（原来 g0 与扩散项并联相加）。
 inline FarquharResult farquhar(const LeafBiochemistry& leaf, double temperature,
-    double absorbedPar, double relativeHumidity, double pressure,
-    double relativeDepth, double co2Ppm, double airDensity)
+    double absorbedPar, double vapourPressure, double saturatedVapourPressure, double pressure,
+    double relativeDepth, double co2Ppm, double airDensity, double boundaryResistance)
 {
-    // 步骤 1：检查输入与参数合法（有限、非负，且 RH、胁迫、beta、qLs 不超过 1，类型只能是 3 或 4）。
+    namespace ue = stream::unified;
+    // 步骤 1：检查输入与参数合法（有限、非负，且胁迫、beta、qLs 不超过 1，类型只能是 3 或 4）。
     const auto nonnegative = [](double x) { return std::isfinite(x) && x >= 0.0; };
     if (!std::isfinite(temperature) || temperature <= 0.0 ||
         !std::isfinite(pressure) || pressure <= 0.0 ||
         !std::isfinite(airDensity) || airDensity <= 0.0 ||
         !nonnegative(absorbedPar) || !nonnegative(co2Ppm) ||
-        !nonnegative(relativeHumidity) || relativeHumidity > 1.0 ||
+        !nonnegative(vapourPressure) || !(saturatedVapourPressure > 0.0) || !std::isfinite(saturatedVapourPressure) ||
+        !(boundaryResistance > 0.0) || !std::isfinite(boundaryResistance) ||
         !std::isfinite(relativeDepth) || !nonnegative(leaf.vcmax25) ||
         !nonnegative(leaf.ballBerrySlope) || !nonnegative(leaf.ballBerry0) ||
         !nonnegative(leaf.rdParam) || !nonnegative(leaf.kV) ||
@@ -84,14 +91,12 @@ inline FarquharResult farquhar(const LeafBiochemistry& leaf, double temperature,
         (leaf.type != 3 && leaf.type != 4))
         throw std::runtime_error("Invalid FacetEB Farquhar leaf/environment parameters");
 
-    // 步骤 2：单位换算与温度响应。ppmToBar：ppm 乘总压（Pa）换成分压（bar）；氧分压按 20.9%；
-    // vcmo 为按冠层深度衰减后的 vcmax25；arrhenius 为 Arrhenius 型因子，peaked 为带高温失活的峰形因子；
-    // 据此得 rd（暗呼吸）、vcmax、jmax、Rubisco 常数 kc/ko 与特异性 specificity。
+    // 步骤 2：单位换算与温度响应（ppmToBar：ppm 乘总压换成分压 bar；氧分压按 20.9%）。
     constexpr double reference = 298.15, gasConstant = 8.31;
     const bool c4 = leaf.type == 4;
     const double pressurePa = pressure * 100.0;
     const double ppmToBar = pressurePa * 1.0e-11;
-    const double cs = co2Ppm * ppmToBar, oxygen = 209.0 * pressurePa * 1.0e-8;
+    const double oxygen = 209.0 * pressurePa * 1.0e-8;
     const double vcmo = leaf.vcmax25 * std::exp(leaf.kV * std::clamp(relativeDepth, -1.0, 0.0));
     const double rt = gasConstant * temperature / 1000.0;
     const double rtRef = gasConstant * reference / 1000.0;
@@ -113,78 +118,73 @@ inline FarquharResult farquhar(const LeafBiochemistry& leaf, double temperature,
     const double kc = (c4 ? 944.0 * std::pow(2.1, qt) : 404.9 * arrhenius(79.43)) * ppmToBar;
     const double ko = (c4 ? 633.0 * std::pow(1.2, qt) : 278.4 * arrhenius(36.38)) * pressurePa * 1.0e-8;
 
-    // 步骤 3：电子传输速率（含叶绿素荧光相关速率常数 kf、kd、kPSII 和 NPQ）：
-    // 用非直角双曲线（曲率 theta）取较小根，由激发速率 excitation 与容量 jmax·qLs 得 electronTransport；
-    // 写成“有理化的较小根”形式以覆盖 qLs = 0、黑暗和 theta = 0 的情形。
+    // 步骤 3：电子传输速率（非直角双曲线的有理化较小根，覆盖 qLs = 0、黑暗和 theta = 0）。
     constexpr double kf = 3.0e7, kd = 1.0e8, kPSII = (kd + kf) * 0.88 / 0.12;
     const double kps = kPSII * leaf.qLs;
     const double denominator = kps + kf + kd + leaf.sustainedNPQ * (kf + kd);
     const double theta = (kps - 1.95e8 * leaf.qLs) / denominator;
     const double excitation = leaf.beta * absorbedPar * kps / denominator;
     const double capacity = jmax * leaf.qLs;
-    // Rationalized smaller root also handles qLs=0, darkness and theta=0.
     const double sum = excitation + capacity;
     const double electronTransport = sum > 0.0 ? 2.0 * excitation * capacity /
         (sum + std::sqrt(std::max(0.0, sum * sum - 4.0 * theta * excitation * capacity))) : 0.0;
-    // 步骤 4：Ci 估计。由 Ball-Berry 与扩散比 1.6 得 Ci = Cs·(1 - 1.6 / (m·RH·胁迫))，
-    // 下限为 C3 的补偿点 gamma 或 C4 的 9.9 ppm（对应 bar）。
     const double gamma = 0.5 * oxygen / specificity;
-    const double lowerCi = c4 ? 9.9 * ppmToBar : gamma;
-    const double product = leaf.ballBerrySlope * relativeHumidity * leaf.stressFactor;
-    const double ci = product > 0.0 ? std::max(lowerCi, cs * (1.0 - 1.6 / product)) : lowerCi;
+    const double slope = static_cast<double>(leaf.ballBerrySlope) * leaf.stressFactor;
 
-    // 步骤 5：总同化。C3：取 Rubisco 限制与光（电子传输）限制中的较小者再乘 (1 - gamma/Ci)；
-    // C4：用完整 C4 方程（MD12，alpha = 0、x = 0.4），Ac、Aj 各为一个二次方程的较小根，取二者较小者再加 rd。
-    // 无光、无电子传输、无 Ball-Berry 驱动或 Cs <= 0 时总同化为 0。
-    double gross = 0.0;
-    if (absorbedPar > 0.0 && electronTransport > 0.0 && product > 0.0 && cs > 0.0) {
+    // 步骤 4：总同化 Ag(Ci)（Ci 为 bar）。C3：(1 − Γ*/Ci)·min(Rubisco, 光)；C4：完整 C4 方程（MD12，alpha = 0、x = 0.4）。
+    // 无光、无电子传输、Ball–Berry 斜率×胁迫为 0 或 Ci ≤ 0 时为 0。
+    const auto gross = [&](double ci) {
+        if (!(absorbedPar > 0.0 && electronTransport > 0.0 && slope > 0.0 && ci > 0.0)) return 0.0;
         if (!c4) {
             const double rubisco = vcmax * ci / (ci + kc * (1.0 + oxygen / ko));
             const double light = electronTransport * ci / (4.5 * ci + 10.5 * gamma);
-            gross = (1.0 - gamma / ci) * std::min(rubisco, light);
-        } else {
-            const double vpmax = vcmo * 2.33 * peaked(70.37, 117.93, 0.376);
-            const double kp = 82.0 * std::pow(2.1, qt) * ppmToBar;
-            const double vp = std::min(vpmax * ci / (ci + kp), 80.0);
-            const double gbs = (0.0207 * vcmo + 0.4806) * 1000.0;
-            const double gam = 0.5 / specificity;
-            // Complete C4 equations with MD12's alpha=0 and x=0.4.
-            const double supply = vp - 0.5 * rd + gbs * ci;
-            const double carboxylation = vcmax - rd;
-            const double michaelis = gbs * kc * (1.0 + oxygen / ko);
-            const double lightSupply = 0.2 * electronTransport - 0.5 * rd + gbs * ci;
-            const double lightCapacity = 0.2 * electronTransport;
-            const auto smallerRoot = [](double b, double c) {
-                const double disc = b * b - 4.0 * c;
-                if (disc < -1.0e-12 * (b * b + std::abs(4.0 * c)))
-                    throw std::runtime_error("Invalid FacetEB C4 assimilation discriminant");
-                const double root = std::sqrt(std::max(0.0, disc));
-                return b < 0.0 ? (b == root ? 0.0 : 2.0 * c / (-b + root)) : (-b - root) / 2.0;
-            };
-            const double ac = smallerRoot(-(supply + carboxylation + michaelis),
-                carboxylation * supply - gam * vcmax * gbs * oxygen + rd * michaelis);
-            const double aj = smallerRoot(-(lightSupply + lightCapacity - rd + gbs * gam * oxygen * 7.0 / 3.0),
-                lightSupply * (lightCapacity - rd) - gbs * gam * oxygen * (lightCapacity + rd * 7.0 / 3.0));
-            gross = std::min(ac, aj) + rd;
+            return (1.0 - gamma / ci) * std::min(rubisco, light);
         }
-    }
-    // 步骤 6：净同化 = 总同化 - rd。导度 = 残余导度 g0（换算为速度单位）+ 由同化驱动的部分：
-    // CO2 阻抗 = (Cs - Ci)/net，乘 0.625（= 1/1.6，水汽/CO2 扩散比）后经单位换算得水汽阻抗；
-    // 总阻抗 = 1/导度，限幅在 [1, 625000] s m-1（导度为 0 时取上限）。
-    const double net = gross - rd;
-    // Retain the configured g0 as residual conductance, as in FacetEB Collatz.
-    const double molarAirDensity = airDensity / (physconst::kMolarMassAir * 1.0e-3);  // mol m-3
-    double conductance = leaf.ballBerry0 / molarAirDensity;
-    if (net > 0.0 && cs > ci) {
-        const double resistance = 0.625 * (cs - ci) / net *
-            airDensity / physconst::kMolarMassAir * 1.0e3 * 1.0e6 / pressurePa * 1.0e5;
-        conductance += 1.0 / resistance;
-    }
-    if (!std::isfinite(gross) || !std::isfinite(net) || !std::isfinite(ci) ||
+        const double vpmax = vcmo * 2.33 * peaked(70.37, 117.93, 0.376);
+        const double kp = 82.0 * std::pow(2.1, qt) * ppmToBar;
+        const double vp = std::min(vpmax * ci / (ci + kp), 80.0);
+        const double gbs = (0.0207 * vcmo + 0.4806) * 1000.0;
+        const double gam = 0.5 / specificity;
+        const double supply = vp - 0.5 * rd + gbs * ci;
+        const double carboxylation = vcmax - rd;
+        const double michaelis = gbs * kc * (1.0 + oxygen / ko);
+        const double lightSupply = 0.2 * electronTransport - 0.5 * rd + gbs * ci;
+        const double lightCapacity = 0.2 * electronTransport;
+        const auto smallerRoot = [](double b, double c) {
+            const double disc = b * b - 4.0 * c;
+            if (disc < -1.0e-12 * (b * b + std::abs(4.0 * c)))
+                throw std::runtime_error("Invalid FacetEB C4 assimilation discriminant");
+            const double root = std::sqrt(std::max(0.0, disc));
+            return b < 0.0 ? (b == root ? 0.0 : 2.0 * c / (-b + root)) : (-b - root) / 2.0;
+        };
+        const double ac = smallerRoot(-(supply + carboxylation + michaelis),
+            carboxylation * supply - gam * vcmax * gbs * oxygen + rd * michaelis);
+        const double aj = smallerRoot(-(lightSupply + lightCapacity - rd + gbs * gam * oxygen * 7.0 / 3.0),
+            lightSupply * (lightCapacity - rd) - gbs * gam * oxygen * (lightCapacity + rd * 7.0 / 3.0));
+        return std::min(ac, aj) + rd;
+    };
+
+    // 步骤 5：Ball–Berry 自洽求解（Ci 单位 ppm；回调返回净同化 A = Ag − rd）。
+    ue::BallBerryParams<double> params;
+    params.ca = co2Ppm;
+    params.gb = ue::velocityToMolar(1.0 / boundaryResistance, airDensity);
+    params.ea = vapourPressure;
+    params.ei = saturatedVapourPressure;
+    params.g0 = leaf.ballBerry0;
+    params.slope = slope;
+    const double lowerCiPpm = c4 ? 9.9 : gamma / ppmToBar;
+    params.ciMinFraction = co2Ppm > 0.0 ? std::clamp(lowerCiPpm / co2Ppm, 0.0, 0.99) : 0.3;
+    const auto net = [&](double ciPpm) { return gross(ciPpm * ppmToBar) - rd; };
+    const auto solved = ue::ballBerrySolve(net, params);
+
+    // 步骤 6：摩尔导度 → 速度导度 → 阻抗，限幅 [1, 625000] s m-1。
+    const double conductance = ue::molarToVelocity(solved.gs, airDensity);
+    const double grossValue = gross(solved.ci * ppmToBar);
+    const double netValue = grossValue - rd;
+    if (!std::isfinite(grossValue) || !std::isfinite(netValue) || !std::isfinite(solved.ci) ||
         !nonnegative(conductance))
         throw std::runtime_error("Nonfinite FacetEB Farquhar result");
     const double resistance = conductance > 0.0 ? std::clamp(1.0 / conductance, 1.0, 625000.0) : 625000.0;
-    return {std::max(0.0, gross), net, ci / ppmToBar, static_cast<float>(resistance)};
+    return {std::max(0.0, grossValue), netValue, solved.ci, static_cast<float>(resistance)};
 }
-
 } // namespace facetbio

@@ -810,12 +810,14 @@ void Geometry::updateSolarAngle(std::shared_ptr<VoxelebIO> &modelio, Angle &angl
     // 不让一个节点的单位问题中止整次运行（2026-12-05）。
     data.pressure = std::clamp(std::isfinite(modelio->meteo.p) ? modelio->meteo.p : 1013.25f, 100.0f, 5000.0f);
     data.temperature = std::clamp(std::isfinite(modelio->meteo.Ta) ? modelio->meteo.Ta : 15.0f, -90.0f, 70.0f);
-    data.delta_t = Utils::calculateDeltaT(data.year, data.month);
+    data.delta_t = Utils::calculateDeltaT(data.year, data.month);  // = spaDeltaT（2026-12-08 规范 §1.20：ΔT 唯一定义）
     data.longitude = modelio->lon;
     data.latitude = modelio->lat;
-    data.atmos_refract = 0.5667;
-    // DEFERRED[中] 物理: 观测点海拔硬编码为 100 m，忽略场景实际海拔/DEM；更重要的是 zenith>90°（夜间/日出前）时没有任何处理，createLight 会把太阳放到地平面以下并照常施加 direct 辐照，能量平衡在夜间得到非物理的直射加热；另 kdoy 为 0 或超出当年天数时 calculateMonthAndDay 的行为未校验；建议：elevation 取配置值，sza>=90 时将 direct 置 0，并校验 1<=kdoy<=365/366。
-    data.elevation = 100;
+    data.atmos_refract = kSpaAtmosphericRefraction;
+    // 2026-12-08 公式统一（规范 §1.20）：海拔取 DEM 或场景海拔，没有时 0 m。VoxelEB 的输入目前没有场景海拔字段，
+    // 故取 0 m（原硬编码 100 m；SPA 中海拔只进视差修正，100 m 与 0 m 的天顶角差 < 1e-5°）。
+    // DEFERRED[中] 物理: zenith>90°（夜间/日出前）时没有任何处理，createLight 会把太阳放到地平面以下并照常施加 direct 辐照，能量平衡在夜间得到非物理的直射加热；另 kdoy 为 0 或超出当年天数时 calculateMonthAndDay 的行为未校验；建议：sza>=90 时将 direct 置 0，并校验 1<=kdoy<=365/366。（海拔一项 2026-12-08 已处理，见上。）
+    data.elevation = 0;
     data.slope = 0;
     data.azm_rotation = 0;
     data.function = SPA_ZA;

@@ -44,7 +44,7 @@ def reference(p, lighting):
     if lighting == "thermal":
         # voxelrad_diffuse_TIR_single.comp: temperature-weighted emission
         # and attenuated sky or solid contribution at the two vertical ordinates.
-        black = 5.6704*(solar*(ts/100.)**4 + (1.-solar)*(th/100.)**4)
+        black = 5.670374419*(solar*(ts/100.)**4 + (1.-solar)*(th/100.)**4)
         above_ground = black[1]*(1.-solar[0]) + sky_lw*solar[0]
         above_leaf = black[1]*(1.-solar[1]) + sky_lw*solar[1]
         below_leaf = black[1]*(1.-solar[1]) + .985*black[0]*solar[1]

@@ -20,6 +20,7 @@
 // ==========================================================================
 
 #include "assimilation.h"
+#include "image.h"  // image::kMoistureSteps (soil reflectance table size)
 #include "map_step.h"
 #include "parallel_error.h"
 #include "inversion.h"  // QA bit constants shared with the LST/LSCT retrieval
@@ -45,7 +46,7 @@ namespace stream {
 namespace {
 
 // 模块：内置缺省值（工作台不暴露）。
-// 先验：温度 sd 5 K、温度间相关 0.5；土壤湿度 sd 0.10（范围 0.02–0.60）；
+// 先验：温度 sd 5 K、温度间相关 0.25（2026-12-08 与反演统一）；土壤湿度 sd 0.10（范围 0.05–0.55）；
 // Vcmax 相对 sd 0.3（下限 10，范围 5–250）；LAI 相对 sd 0.3（下限 0.5，上限 10）。
 // kTemperatureLow/High：控制量温度搜索域；kValid*：分析结果合理范围（K）。
 // kMaxIterations*：RT 20 步、EB 10 步（EB 每步要重解能量平衡，较贵）。
@@ -53,17 +54,20 @@ namespace {
 //   观测合计提供的独立信息不足 0.2 个自由度（分析几乎等于背景），像元置 QA 位 8（低支持，缺省拒收，见 README 质量位表）；
 // kMoistureSteps：土壤反射率按湿度的查表步数。
 // ---- built-in defaults (not exposed in the workbench) ----
-constexpr double kTemperatureSd = 5.0;      // K, background error of each component
-constexpr double kTemperatureCorrelation = 0.5;
-constexpr double kMoistureSd = 0.10, kMoistureLow = 0.02, kMoistureHigh = 0.60;  // m3 m-3
+// 2026-12-08 参数统一：温度先验 sd 与组分相关系数用反演同一处定义（config.h，相关系数 0.5 → 0.25）；
+//            土壤含水量上下界与 STREAM 输入截断相同（0.02–0.60 → 0.05–0.55，image.cpp）。
+constexpr double kTemperatureSd = kDefaultTemperaturePriorSd;      // K, background error of each component
+constexpr double kTemperatureCorrelation = kDefaultTemperatureCorrelation;
+constexpr double kMoistureSd = 0.10, kMoistureLow = 0.05, kMoistureHigh = 0.55;  // m3 m-3
 constexpr double kVcmaxRelativeSd = 0.3, kVcmaxMinSd = 10.0, kVcmaxLow = 5.0, kVcmaxHigh = 250.0;
 constexpr double kLaiRelativeSd = 0.3, kLaiMinSd = 0.5, kLaiHigh = 10.0;
-constexpr double kTemperatureLow = 150.0, kTemperatureHigh = 400.0;  // search domain, K
-constexpr double kValidLow = 200.0, kValidHigh = 380.0;              // plausible analysis, K
+constexpr double kTemperatureLow = kComponentInputLowK, kTemperatureHigh = kComponentInputHighK;  // search domain, K
+constexpr double kValidLow = kProductValidLowK, kValidHigh = kProductValidHighK;                  // plausible analysis, K
 constexpr int kMaxIterationsRt = 20, kMaxIterationsEb = 10;
 constexpr double kStepTolerance = 1e-3;  // step and projected stationarity residual, in units of the prior sd
 constexpr double kLowSupportDfs = 0.2;
-constexpr int kMoistureSteps = 1000;
+// 2026-12-08：查表步数只在 image.h 定义一处（soilBandReflectance 由 image.cpp 按它建表，这里按它索引；两处各写一份时改一处会越界）。
+using image::kMoistureSteps;
 using map_detail::kMaxControls, map_detail::Matrix, map_detail::invert, map_detail::boundedMapStep;
 static_assert(kMaxControls <= kAdSize, "controls exceed the dual-number size");
 

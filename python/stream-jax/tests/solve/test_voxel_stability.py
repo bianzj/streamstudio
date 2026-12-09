@@ -50,7 +50,7 @@ def model(x, sensible, fractions, mask, mode, enabled, advance):
     flux = jnp.asarray(sensible).at[:, 0].add(beam)
     return jnp.stack(stability_step(cur, flux, fractions, jnp.array([lad, 1., .3, .2]),
                                   jnp.array([True, False, True, False]), scale, 3, aero, mask, density, air,
-                                  mode=mode, enabled=enabled, advance=advance))
+                                  mode=mode, enabled=enabled, advance=advance)[:8])   # 2026-12-08：第 9 项为 w*（另测）
 
 
 SENSIBLE = np.array([[83.24, -12.35], [10.38, 25.96], [8.2, 2.3], [74., 7.]])

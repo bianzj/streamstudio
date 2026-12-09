@@ -40,8 +40,11 @@ namespace stream {
 // 太阳位置：zenith/azimuth 为度，ok 表示计算有效。
 struct Sun { double zenith = 0, azimuth = 0; bool ok = false; };
 
-// NREL SPA geometric solar position (no refraction), degrees; azimuth clockwise from north.
-Sun solarPosition(double unixSeconds, double latitude, double longitude, double elevation);
+// NREL SPA solar position, degrees; azimuth clockwise from north.
+// 2026-12-08 公式统一（规范 §1.20）：做大气折射，pressureHPa / temperatureC 取气象；缺省（RT 无气象）1013.25 hPa、15 °C；
+// ΔT = spaDeltaT（Espenak–Meeus）；elevation 取 DEM（非有限时 0 m）。
+Sun solarPosition(double unixSeconds, double latitude, double longitude, double elevation, double pressureHPa = 1013.25,
+                  double temperatureC = 15.0);
 
 // 模块：随含水量变化的土壤方向发射率（干端与饱和端两张 Hapke 表按含水量权重混合）。
 // atT 为模板版本，可对含水量求导（同化用）。
@@ -97,7 +100,7 @@ struct ThermalScene {
     // FIX(2026-11-21 S-2): sun-view relative azimuth in the local (slope-plane) frame of a single-slope / facet
     // pixel, degrees in [0, 180]; NaN = horizontal vaa - saa (flat pixels).
     double thermalRelative = std::numeric_limits<double>::quiet_NaN();
-    double hotspot = 0.2, leafEmissivity = 0.985;
+    double hotspot = 0.2, leafEmissivity = 0.975;  // 2026-12-08 参数统一（实际由地类值填入）
     double soilFixed = 0.955, soilWet = -1.0;  // dry class emissivity, saturated value (-1 = built-in gain)
     bool soil = true;                          // soil ground (moisture-dependent) or flat ground
     const MoistureSoilEmissivity* hapke = nullptr;

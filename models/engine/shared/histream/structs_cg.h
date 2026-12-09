@@ -60,12 +60,14 @@ struct alignas(16) SensorMatrix
 struct alignas(16) LightSet
 {
     glm::vec3 direction{ 100, 100, 0 };
-    float direct{ 0.9 };
-    float diffuse{ 0.1 };
+    // 2026-12-08 参数统一：缺省直射/散射 0.9/0.1 → 0.8/0.2、天空温度 150.1 → 250 K（与工程 JSON light 缺省、
+    // LightXml、atmosphereSkyOutputValue 一致）。只是缺省值，createLight 总会覆盖。
+    float direct{ 0.8f };
+    float diffuse{ 0.2f };
     float Rin{600};
     float Rli{450};
-    // DEFERRED[低] 可维护性: 默认 skyTemperature 为 150.1 K，而 LightXml 默认 250 K、atmosphereSkyOutputValue 默认 250 K；direction{100,100,0} 也未归一化且水平（太阳在地平线上）；若某路径未覆盖默认值，天空长波与太阳方向会明显偏离；建议：统一默认天空温度，并给出归一化的合理默认方向。
-    float skyTemperature{ 150.1 };
+    // DEFERRED[低] 可维护性: direction{100,100,0} 未归一化且水平（太阳在地平线上）；建议给出归一化的合理默认方向。
+    float skyTemperature{ 250.0f };
     float solarTemperature{ 6000.0 };
 
 };
@@ -552,12 +554,19 @@ struct alignas(16) FluidParameters
     // correction (control.stabilityCorrection); z is the current scene 1/L
     // [m-1] used by aeresist.comp; w reserved.
     glm::vec4 localExchange{0.0f};
-    glm::vec4 urbanExchange{0.0f}; // enabled, road/wall h, roof h, canyon temperature K
+    glm::vec4 urbanExchange{0.0f}; // enabled, road h (rho cp / ra_road), reserved, canyon temperature K
+    // 2026-12-08 公式统一（规范 §1.3、§1.4、§1.6、§1.7）：x = 场景 Deardorff w*（m s-1，所有组分的有效风速
+    // U_eff = hypot(U, w*)），y = 场景平均显热（W m-2，Yang 2008 kB⁻¹ 的 T*），z = λp，w = λf（Macdonald）。
+    glm::vec4 unifiedExchange{0.0f, 0.0f, 0.3f, 0.3f};
+    // x = 街谷风 U_can（m s-1，街谷墙 DOE-2 的 V），y = 屋顶风（m s-1，屋面 DOE-2 的 V），z = 街谷顶 outlet（W m-2 K-1），w 保留。
+    glm::vec4 urbanWinds{0.0f};
 };
-static_assert(sizeof(FluidParameters) == 144);
+static_assert(sizeof(FluidParameters) == 176);
 static_assert(offsetof(FluidParameters, heightProfile) == 96);
 static_assert(offsetof(FluidParameters, localExchange) == 112);
 static_assert(offsetof(FluidParameters, urbanExchange) == 128);
+static_assert(offsetof(FluidParameters, unifiedExchange) == 144);
+static_assert(offsetof(FluidParameters, urbanWinds) == 160);
 
 
 // 模块：叶片生化/光合参数（Vcmax、Ball-Berry 气孔参数、温度响应参数、非光化学淬灭速率等）。
@@ -619,9 +628,13 @@ struct SoilSet
     float plateThickness{0.0f};
     float plateLambda{0.0f};
     float plateCapacity{0.0f};     // rho * cp, J m-3 K-1
-    float plateIndoorC{22.0f};
-    float plateIndoorH{8.0f};
+    float plateIndoorC{24.0f};     // 2026-12-08 参数统一：22 → 24 ℃（= 297.15 K，与 FacetEB 墙体、城市 T5 一致）
+    float plateIndoorH{7.69f};  // 2026-12-08 公式统一（规范 §1.18）：8 → 7.69
     float internalHeatFlux{0.0f};
+    // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤表面阻抗 1 = Sellers 1992（缺省）/ 0 = 常数 rss；
+    // 热物性 1 = Johansen（随局部含水量，缺省）/ 0 = 材质常数 cs·rhos、lambdas。只作用于土壤（TYPE_SOIL）。
+    int rssMethod{1};
+    int thermalMethod{1};
     //BSMParam bsm;
 };
 

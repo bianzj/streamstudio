@@ -6,7 +6,7 @@ Entry functions:
 * :func:`column`   ``storage.soil.column@fe``: backward-Euler response of the 12-layer soil column (finite volumes,
   fixed bottom temperature) eliminated into a linear response to the surface temperature
   (facetphysics::soilResponse in models/engine/shared/physics/energyphysics.h).
-  Layer edges: ``param.soil.column_edges``.
+  Layer edges: :func:`column_edges` (unified, 规范 §1.17).
 * :func:`inertia`  ``storage.soil.inertia@fe``: soil method 1, the heat flux of a semi-infinite soil driven by the
   surface-temperature history, ``G = 2 Gamma / sqrt(pi dt) * sum_k dT_k (sqrt(k+1) - sqrt(k))`` with the last
   ``param.soil.history_nodes`` (8) temperatures explicit and older increments folded into ``param.soil.memory_modes`` (12)
@@ -20,6 +20,15 @@ Entry functions:
 
 The separate soil columns use a differentiable Thomas elimination on their
 static grids.
+
+2026-12-08 公式统一（规范 §1.16、§1.17）：
+* 土壤热物性（选项 ``moisture``）三引擎同一个 Johansen（``ue.johansen_soil_thermal``，水的体积热容 4.186e6）；
+  ``constant`` 仍是可选方法。原 st 的 ``param.soil.johansen_*`` 键已删除（常数见 ``[common.param.unified]``）。
+* 深层土柱（st ``depth``、fe 方法 2、ve 方法 2）同一网格与下边界：顶层 1 cm、按 1.3 倍加厚到 3 m（17 层，
+  ``ue.soil_column_layers``），下边界零通量。离散方式各引擎保留：fe 为 17 个单元中心（地表到第 1 层中心按半格导热），
+  ve 为 18 个层界面节点（0 号为地表 Dirichlet，末节点半格零通量），st 为层界面节点。原 fe 12 层到 3 m 的 Dirichlet、
+  ve 8 节点到 1 m 的 Dirichlet、st 到 2 m 已删除；``bottom_temperature`` 只用于初始化剖面。
+* ve 土柱热容随含水量的修正改用统一的水热容 4.186e6（原 4.195e6）。
 """
 from __future__ import annotations
 
@@ -31,6 +40,7 @@ import numpy as np
 from jax import lax
 
 from streamjax.core.settings import resolve
+from streamjax.physics import unified_exchange as ue
 
 
 class SoilThermalProps(NamedTuple):
@@ -42,28 +52,24 @@ class SoilThermalProps(NamedTuple):
 
 
 def thermal_props(saturated_moisture, moisture, *, variant="st", settings=None) -> SoilThermalProps:
-    """Johansen coarse-soil conductivity (W m^-1 K^-1) and heat capacity (J m^-3 K^-1)."""
-    s = resolve(variant, settings, ("st",), "thermal_props")
-    return _thermal_props_st(saturated_moisture, moisture, s)
+    """Johansen coarse-soil conductivity (W m^-1 K^-1) and heat capacity (J m^-3 K^-1), ``ue.johansen_soil_thermal``
+    (the same function for st, fe and ve; 规范 §1.16)."""
+    resolve(variant, settings, ("st", "fe", "ve"), "thermal_props")
+    return _thermal_props_st(saturated_moisture, moisture)
 
 
-def _thermal_props_st(saturated_moisture, moisture, s):
-    p = s.section("param.soil")
-    porosity = jnp.clip(saturated_moisture, p["johansen_porosity_min"], p["johansen_porosity_max"])
-    water = jnp.clip(moisture, 0.0, porosity)
-    mineral_density = p["johansen_mineral_density"]
-    bulk_density = (1.0 - porosity) * mineral_density
-    dry = (p["johansen_dry_numerator_density_coefficient"] * bulk_density + p["johansen_dry_numerator_offset"])
-    dry /= mineral_density - p["johansen_dry_denominator_density_coefficient"] * bulk_density
-    saturated = p["johansen_mineral_conductivity"] ** (1.0 - porosity)
-    saturated *= p["johansen_water_conductivity"] ** porosity
-    saturation = water / porosity
-    active = saturation > p["johansen_kersten_cutoff"]
-    safe = jnp.where(active, saturation, 1.0)
-    kersten = jnp.clip(p["johansen_kersten_log_coefficient"] * jnp.log10(safe) + 1.0, 0.0, 1.0)
-    conductivity = dry + jnp.where(active, kersten, 0.0) * (saturated - dry)
-    capacity = (1.0 - porosity) * p["johansen_solid_volumetric_capacity"] + water * p["johansen_water_volumetric_capacity"]
-    return SoilThermalProps(conductivity, capacity)
+def _thermal_props_st(saturated_moisture, moisture, s=None):
+    return SoilThermalProps(*ue.johansen_soil_thermal(saturated_moisture, moisture, xp=jnp))
+
+
+def column_layers():
+    """Unified soil-column layer thicknesses (m): 1 cm × 1.3 to 3 m (规范 §1.17)."""
+    return tuple(float(v) for v in ue.soil_column_layers())
+
+
+def column_edges():
+    """Layer interfaces (m) from the surface, len = layers + 1."""
+    return tuple(float(v) for v in np.cumsum((0.0, *column_layers())))
 
 
 class StreamHistory(NamedTuple):
@@ -135,7 +141,7 @@ class SoilResponse(NamedTuple):
 def column(previous, bottom_temperature, conductivity, volumetric_capacity, dt, *, variant="fe", settings=None,
            moisture=None, moisture_profile=None, saturated_moisture=1.0,
            reference_moisture=0.0) -> SoilResponse | StreamSoilResponse | VoxelSoilResponse:
-    """Backward-Euler response of the soil column (``param.soil.column_edges``: 12 cells, 3 m deep, fixed bottom temperature).
+    """Backward-Euler response of the unified soil column (:func:`column_edges`: 17 layers to 3 m, zero-flux bottom).
 
     ``previous``: (cells,) temperature profile at the previous step (K). Positive conductivity / capacity / dt are the
     caller's responsibility (the engine throws otherwise). STREAM uses a zero-flux bottom and takes a prior profile
@@ -153,17 +159,17 @@ def column(previous, bottom_temperature, conductivity, volumetric_capacity, dt, 
 
 
 def _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s) -> SoilResponse:
-    e = tuple(s["param.soil.column_edges"])
+    e = column_edges()
     n = len(e) - 1
     upper, diagonal, rhs, boundary = [None] * n, [None] * n, [None] * n, [None] * n
     for i in range(n):
         width = e[i + 1] - e[i]
         up = conductivity / (0.5 * (e[i + 1] - e[i - 1]) if i else 0.5 * width)
-        down = conductivity / (0.5 * (e[i + 2] - e[i]) if i + 1 < n else 0.5 * width)
+        down = conductivity / (0.5 * (e[i + 2] - e[i])) if i + 1 < n else 0.0   # zero-flux bottom
         storage = volumetric_capacity * width / dt
         diagonal[i] = storage + up + down
         upper[i] = -down if i + 1 < n else 0.0
-        rhs[i] = storage * previous[i] + (down * bottom_temperature if i + 1 == n else 0.0)
+        rhs[i] = storage * previous[i]
         boundary[i] = up if i == 0 else 0.0
         if i:
             factor = -up / diagonal[i - 1]
@@ -207,7 +213,7 @@ def _moisture_fraction_ve(moisture, saturated_moisture):
 
 def _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, dt,
                moisture, moisture_profile, saturated_moisture, reference_moisture, s):
-    depths = tuple(s["param.soil.column_depths"])
+    depths = column_edges()
     n = len(depths)
     previous = jnp.asarray(previous)
     if previous.shape[-1] != n:
@@ -223,21 +229,23 @@ def _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, 
     else:
         local = _moisture_fraction_ve(moisture_profile, jnp.asarray(saturated_moisture)[..., None])
     capacity = jnp.maximum(s["limit.soil_column_capacity_min"],
-                           capacity + s["param.soil.column_water_capacity"] * (local - reference))
+                           capacity + ue.C.water_capacity * (local - reference))
     capacity = jnp.broadcast_to(capacity, jnp.broadcast_shapes(capacity.shape, previous.shape))
     zero, _ = jnp.broadcast_arrays(jnp.zeros_like(surface), bottom + conductivity + timestep + capacity[..., 0])
     p, q, unit = [zero], [zero], [jnp.ones_like(zero)]
-    for k in range(1, n - 1):
-        width = 0.5 * (depths[k + 1] - depths[k - 1])
+    for k in range(1, n):
+        last = k == n - 1                                   # zero-flux half cell at the bottom
+        width = 0.5 * (depths[k] - depths[k - 1]) if last else 0.5 * (depths[k + 1] - depths[k - 1])
         storage = capacity[..., k] * width / timestep
-        down = conductivity / (depths[k + 1] - depths[k])
+        down = 0.0 if last else conductivity / (depths[k + 1] - depths[k])
         up = conductivity / (depths[k] - depths[k - 1])
         denominator = storage + down + up - up * p[-1]
         p.append(down / denominator)
         q.append((storage * (previous[..., k] - surface) + up * q[-1]) / denominator)
         unit.append(up * unit[-1] / denominator)
+    del bottom
     offset, slope = [None] * n, [None] * n
-    offset[-1], slope[-1] = bottom + zero, zero
+    offset[-1], slope[-1] = q[-1], unit[-1]
     for k in range(n - 2, -1, -1):
         offset[k] = q[k] + p[k] * offset[k + 1]
         slope[k] = unit[k] + p[k] * slope[k + 1]
@@ -266,10 +274,8 @@ class StreamSoilResponse(NamedTuple):
         return self.offset + self.slope * jnp.asarray(surface)[..., None]
 
 
-def _column_layers_st(s):
-    p = s.section("param.soil")
-    depth, top, growth = p["column_depth"], p["column_top_layer"], p["column_growth"]
-    return _layer_thickness_st(depth, top, growth, p["column_layer_remainder_tolerance"])
+def _column_layers_st(s=None):
+    return column_layers()
 
 
 @lru_cache

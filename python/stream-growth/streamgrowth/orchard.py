@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .atmosphere import day_length, et0_fao56
+from .atmosphere import ATMOSPHERE_CO2_PPM, day_length, et0_fao56
 from .cropgrow import DailyForcing, afgen
 from .soilwater import Bucket
 
@@ -75,7 +75,7 @@ class OrchardSetup:
     n: int
     latitude: float = 35.0
     elevation: float = 50.0
-    co2: float = 415.0
+    co2: float = ATMOSPHERE_CO2_PPM  # 2026-12-08 参数统一：原 415，改为 classes.json atmosphere.co2（380）
     water_regime: str = "rainfed"
     smw: np.ndarray | float = 0.10
     smfc: np.ndarray | float = 0.32
@@ -336,7 +336,7 @@ class OrchardConfig:
     crown_diameter: float | None = None
     harvest_date_md: tuple | None = None  # (月, 日)
     rue_scale: float = 1.0
-    co2: float = 415.0
+    co2: float = ATMOSPHERE_CO2_PPM  # 2026-12-08 参数统一：原 415，改为 classes.json atmosphere.co2（380）
     overrides: dict = field(default_factory=dict)
     library_extra: str | dict | None = None
 

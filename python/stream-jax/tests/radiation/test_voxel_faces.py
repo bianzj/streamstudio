@@ -102,6 +102,6 @@ def test_longwave_gather_uses_fractional_source_face_sunlit_area():
 
         fraction = .25
         flux, derivative = jax.jit(jax.value_and_grad(received))(fraction)
-        emitted_hot, emitted_cold = 5.6704e-8 * np.array([315., 285.])**4
+        emitted_hot, emitted_cold = 5.670374419e-8 * np.array([315., 285.])**4
         np.testing.assert_allclose(flux, fraction * emitted_hot + (1. - fraction) * emitted_cold, rtol=1e-10)
         np.testing.assert_allclose(derivative, emitted_hot - emitted_cold, rtol=1e-10)

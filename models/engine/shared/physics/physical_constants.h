@@ -23,5 +23,8 @@ inline constexpr double kMolarMassWater = 18.0;              // g mol-1 (SCOPE)
 inline constexpr double kVaporMassRatio = kMolarMassWater / kMolarMassAir;  // vapour pressure -> specific humidity
 // W m-2 x wavelength [nm] / kPhotonDivisor = umol photons m-2 s-1; N_A h c with the exact CODATA 2018 values.
 inline constexpr double kPhotonDivisor = 119.626565638697;
+// 2026-12-08 参数统一：ln10 用精确值，取代各处的 2.3026 近似。
+inline constexpr double kLn10 = 2.302585092994046;
+inline constexpr double kHalfPi = 1.5707963267948966;        // ψm 中的 π/2（取代 1.557963）
 
 }  // namespace physconst

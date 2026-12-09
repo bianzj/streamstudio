@@ -16,6 +16,7 @@
 
 #include "config.h"
 #include "classes.h"
+#include "physics/constants.h"  // kDefaultHotspot
 #include "../../pixeleb/forcing/forcing_metadata.h"
 #include "../io/utc.h"
 #include "../io/seproject.h"
@@ -42,6 +43,13 @@ double numberOr(const CPLJSONObject& parent, const std::string& key, double fall
     if (type != CPLJSONObject::Type::Integer && type != CPLJSONObject::Type::Long && type != CPLJSONObject::Type::Double)
         throw std::runtime_error(path + " 须为数值（JSON 数字），当前为 " + value.ToString());
     return value.ToDouble();
+}
+
+// 作用：字段是否“写了”（存在且不是 null），与 numberOr 的缺省判据一致（2026-12-08，用于“写了才覆盖地类表”的参数）。
+bool given(const CPLJSONObject& parent, const std::string& key)
+{
+    const auto value = parent.GetObj(key);
+    return value.IsValid() && value.GetType() != CPLJSONObject::Type::Null;
 }
 
 int integerOr(const CPLJSONObject& parent, const std::string& key, int fallback, const std::string& path)
@@ -158,7 +166,8 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
                 required(tirt, "lai"), required(tirt, "soilShort"), required(tirt, "soilLong"),
                 required(tirt, "leafShort"), required(tirt, "leafLong"),
                 required(tirt, "sza"), required(tirt, "saa"), required(tirt, "vaa"),
-                numberOr(tirt, "hotspot", 0.1, "inversion.tirt.hotspot")};
+                // 2026-12-08 参数统一：分裂窗没有地类图，热点缺省用通用回退值 0.2（原 0.1，与地类表回退不一致）。
+                numberOr(tirt, "hotspot", kDefaultHotspot, "inversion.tirt.hotspot")};
             if (!(request.tirt->hotspot > 0 && request.tirt->hotspot <= 1))
                 throw std::runtime_error("TiRT 热点参数须在 (0, 1] 内");
         } else {
@@ -502,12 +511,14 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             else if (kind != "brightness") throw std::runtime_error("观测 " + observation.name + " 的类型须为 brightness 或 lst");
             observation.value = inputField(item, "value");
             if (!observation.value.present()) throw std::runtime_error("观测 " + observation.name + " 缺少亮温栅格或常数");
-            observation.wavelength = item.GetDouble("wavelength", NAN);
+            // 2026-12-08 参数统一：LST 观测缺波长时取代表波长 10.5 µm（与服务端、同化 lstWavelengthUm 相同）；亮温观测仍须给出。
+            observation.wavelength = item.GetDouble("wavelength", observation.kind == ObservationKind::Lst ? kDefaultLstWavelengthUm : NAN);
             if (!(observation.wavelength >= 3 && observation.wavelength <= 20))
                 throw std::runtime_error("观测 " + observation.name + " 的波长须在 3–20 μm");
-            observation.sigma = item.GetDouble("sigma", 0.5);
-            if (!(observation.sigma > 0 && observation.sigma <= 10))
-                throw std::runtime_error("观测 " + observation.name + " 的误差 σ 须在 0–10 K");
+            // 2026-12-08 参数统一：σ 缺省按观测类型取，与同化相同（LST 1 K、亮温 0.5 K）；下限 0.01 K 与服务端相同。
+            observation.sigma = item.GetDouble("sigma", observation.kind == ObservationKind::Lst ? kDefaultSigmaLstK : kDefaultSigmaBrightnessK);
+            if (!(observation.sigma >= 0.01 && observation.sigma <= 10))
+                throw std::runtime_error("观测 " + observation.name + " 的误差 σ 须在 0.01–10 K");
             observation.vza = inputField(item, "vza");
             observation.vaa = inputField(item, "vaa");
             inv.observations.push_back(observation);
@@ -515,11 +526,11 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         inv.mask = inputField(inversion, "mask");
         const auto prior = inversion.GetObj("prior");
         if (prior.IsValid() && prior.GetType() == CPLJSONObject::Type::Object) {
-            inv.priorSd = prior.GetDouble("sd", 5.0);
-            inv.priorCorrelation = prior.GetDouble("correlation", 0.0);
+            inv.priorSd = prior.GetDouble("sd", kDefaultTemperaturePriorSd);
+            inv.priorCorrelation = prior.GetDouble("correlation", kDefaultTemperatureCorrelation);
         }
         inv.emissivitySd = inversion.GetDouble("emissivitySd", 0.01);
-        inv.window = inversion.GetInteger("window", 1);
+        inv.window = inversion.GetInteger("window", kDefaultInversionWindow);
         inv.maxIterations = inversion.GetInteger("maxIterations", 20);
         if (!(inv.priorSd >= 0.1 && inv.priorSd <= 100)) throw std::runtime_error("背景场误差 prior.sd 须在 0.1–100 K");
         if (!(inv.priorCorrelation >= 0 && inv.priorCorrelation <= 0.95)) throw std::runtime_error("背景场相关系数须在 0–0.95");
@@ -736,6 +747,10 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             const auto method = valueOnly ? std::string("constant") : resistance.GetString("method", "sellers");
             if (method != "constant" && method != "sellers") throw std::runtime_error("soilResistance.method 须为 sellers（缺省）或 constant");
             config.soilResistanceFromMoisture = method == "sellers";
+            // 2026-12-08：只有写了 method（或只写 value，按旧义视为 constant）才覆盖地类表的阻抗方法；
+            //             只有写了 value 才覆盖地类表的 soil.surfaceResistance。都没写时用地类表（classes.json / classTable）。
+            config.soilResistanceMethodSet = valueOnly || given(resistance, "method");
+            config.soilResistanceValueSet = given(resistance, "value");
             // FIX(2026-11-21 B-S1): the value replaces fixedResistance of every soil class (image.cpp buildSurface),
             // so it gets the class-table rule (> 0, classes.cpp) plus a type check and a physical upper bound; 0 or a
             // negative value used to reach the latent-heat resistance unchecked.
@@ -749,24 +764,28 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
                                          std::to_string(config.soilResistance));
         }
         // 以下参数缺省值：stomatalG0 0.01、minWindSpeed 0.05 m s-1、maxAerodynamicResistance 400 s m-1
-        // （<=0 表示不限幅）、referenceHeight 15 m、heatRoughnessKb -1（<=0 按地类）、
-        // 发射率 土壤 0.955 / 叶 0.985、土壤导热率 1.55、体积热容 1.298e6、soilHeatFraction 0.35（2026-11-28 由 0.25 统一）、
-        // 光谱分组宽度 50 nm、最大迭代 50。
+        // （<=0 表示不限幅）、referenceHeight 15 m（2026-12-08 起只在写了时覆盖地类表 atmosphere.referenceHeight）、heatRoughnessKb -1（<=0 按公式：2026-12-08 公式统一，规范 §4）、
+        // 发射率 土壤 0.955 / 叶 = 地类 1 − reflTir − transTir（内置 0.975，2026-12-08 起与成像共用）、土壤导热率 1.55、体积热容 1.298e6（这两项 2026-12-08 起只在写了时覆盖地类表 soil.*）、
+        // soilHeatFraction 0.35（2026-11-28 由 0.25 统一）、光谱分组宽度 50 nm、最大迭代 50。
         config.stomatalG0 = numberOr(energy, "stomatalG0", 0.01, "temperature.energy.stomatalG0");
         config.minWindSpeed = numberOr(energy, "minWindSpeed", 0.05, "temperature.energy.minWindSpeed");
         config.maxAerodynamicResistance = numberOr(energy, "maxAerodynamicResistance", 400.0, "temperature.energy.maxAerodynamicResistance");
         config.referenceHeight = numberOr(energy, "referenceHeight", 15.0, "temperature.energy.referenceHeight");
+        config.referenceHeightSet = given(energy, "referenceHeight");
         config.heatRoughnessKb = numberOr(energy, "heatRoughnessKb", -1.0, "temperature.energy.heatRoughnessKb");
         if (!std::isfinite(config.heatRoughnessKb) || config.heatRoughnessKb > 20)
-            throw std::runtime_error("heatRoughnessKb 须在 0–20 之间（<=0 表示按地类）");
+            throw std::runtime_error("heatRoughnessKb 须在 0–20 之间（<=0 表示按公式计算 kB⁻¹）");
         // maxAerodynamicResistance <= 0 deliberately means "no cap" (energy.cpp resistanceCap).
         if (!std::isfinite(config.maxAerodynamicResistance))
             throw std::runtime_error("maxAerodynamicResistance 须为数值（<=0 表示不限幅）");
         config.soilEmissivity = numberOr(energy, "soilEmissivity", 0.955, "temperature.energy.soilEmissivity");
         config.soilEmissivitySet = energy.GetObj("soilEmissivity").IsValid();
-        config.leafEmissivity = numberOr(energy, "leafEmissivity", 0.985, "temperature.energy.leafEmissivity");
+        config.leafEmissivity = numberOr(energy, "leafEmissivity", 0.975, "temperature.energy.leafEmissivity");
+        config.leafEmissivitySet = given(energy, "leafEmissivity");
         config.soilConductivity = numberOr(energy, "soilConductivity", 1.55, "temperature.energy.soilConductivity");
         config.soilVolumetricCapacity = numberOr(energy, "soilVolumetricCapacity", 1.298e6, "temperature.energy.soilVolumetricCapacity");
+        config.soilConductivitySet = given(energy, "soilConductivity");
+        config.soilVolumetricCapacitySet = given(energy, "soilVolumetricCapacity");
         const auto soilThermal = energy.GetString("soilThermal", "moisture");
         if (soilThermal != "constant" && soilThermal != "moisture") throw std::runtime_error("soilThermal 须为 moisture（缺省）或 constant");
         config.soilThermalFromMoisture = soilThermal == "moisture";
@@ -833,6 +852,11 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         if (mode != "eb") {
             config.soilEmissivity = numberOr(energy, "soilEmissivity", 0.955, "temperature.energy.soilEmissivity");
             config.soilEmissivitySet = energy.GetObj("soilEmissivity").IsValid();
+            // 2026-12-08 参数统一：叶片发射率覆盖同样作用于 RT 成像（EB 在上面的 energy 子节读取）。
+            config.leafEmissivity = numberOr(energy, "leafEmissivity", 0.975, "temperature.energy.leafEmissivity");
+            config.leafEmissivitySet = given(energy, "leafEmissivity");
+            if (!(config.leafEmissivity > 0 && config.leafEmissivity <= 1))
+                throw std::runtime_error("temperature.energy.leafEmissivity 须在 (0, 1] 之间");
             // FIX(2026-11-24 C5): RT imaging (optical reflectance) used a hard-coded 0.2 and ignored energy.diffuseFraction.
             // It is now read here. RT has no shortwave input, so -1 (Erbs) cannot be evaluated and is rejected explicitly.
             config.diffuseFraction = numberOr(energy, "diffuseFraction", 0.2, "temperature.energy.diffuseFraction");

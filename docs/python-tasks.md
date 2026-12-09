@@ -260,7 +260,7 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 | 代码 | LS4T 同步代码，未改：整景用批处理核 `streamsensors.slstr.slstr_lsct2_batch._solve`（numba），执行回退用标量函数 `slstr_lsct2_v2_2.fit_swath`（复用 `slstr_lsct2_v2_1` 的窗口拟合与中心 MAP）；观测辐射与两组分权重用 LS4T 的 `slstr_lsct2_scene._view_radiance` | `streaminv/lsct3_staged.py`，整景编译核在 `streaminv/lsct3_scene_kernel.py`。**LS4T `base/` 暂无 3.2 模块，本模块取自 EVO 案例脚本，LS4T 入库后改为同步**。来源脚本（路径与 SHA-256 写在文件头）：`D:\cases\ls4t\evo-slstr3-window-joint-staged-bounds-2017-2018-20261123\compare_window_methods.py` 及它调用的 `compare_slstr3.py`、`compare_boundary_only.py`、LS4T `cases/slstr/amazon/solve_lsct3.py` 的 `build_view`（该文件里的求解器 `solve_scene` 是另一种方案——软先验、AATSR 月气候偏移——没有取用） |
 | 输出 | `components.tif`（土壤、植被）、`quality.tif`、`diagnostics.tif` | `components.tif`（阳照土壤、阴影土壤、植被）、`mixed_soil.tif`（派生的混合土壤：按中心像元阳照土壤面积份额对阳照、阴影土壤做 Planck 混合）、`quality.tif`、`diagnostics.tif`；四项共用有效掩膜 |
 | 诊断波段 | 留出中心的窗口辐射残差、边界是否激活、状态码（给了配准距离时另有 `nadir_match_distance_km`）。2026-12-06 改为整景计算后去掉了留出中心的窗口解、窗口观测行数、独立近天底观测数、条件数四项——LS4T 的批处理核不保留这些中间量；两种执行方式的波段布局相同 | 去重后两个视角的独立样本数、条件数（三列、阶段一、阶段二）、窗口辐射残差、两个阶段是否重求（位 1、2）、触边项（位图）、阳照土壤份额、三项终解温差、状态码（整景计算后不变） |
-| 质量门槛（草案第七节） | 窗口至少 3 对有效观测、至少 2 个独立近天底观测、条件数 ≤ 30、终解 200–380 K（都是 LS4T 模块里的常数） | 去重后每视角至少 8 个独立样本；三列与两个阶段的设计矩阵满秩；两个视角输入温度 ≥ `inputMinimumK`（285 K）；四项终解在 `validRangeK`（285–400 K）内。后两项草案注明“适用区域待审”，所以留作参数 |
+| 质量门槛（草案第七节） | 窗口至少 3 对有效观测、至少 2 个独立近天底观测、条件数 ≤ 30、终解 200–380 K（都是 LS4T 模块里的常数） | 去重后每视角至少 8 个独立样本；三列与两个阶段的设计矩阵满秩；两个视角输入温度 ≥ `inputMinimumK`（285 K）；四项终解在 `validRangeK`（缺省 200–380 K，2026-12-08 参数统一为产品有效域，原 285–400 K）内。后两项草案注明“适用区域待审”，所以留作参数 |
 
 **输入**（列表型的两个元素依次是近天底、斜视；其余输入可给两个元素的数组，或两个视角共用的一个字段）：
 
@@ -269,13 +269,13 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 | `temperature`（必需，列表） | 各视角的方向地表温度 K（已做各自视角的大气与发射率校正）；`observationType = brightness_temperature` 时为地表出射亮温。斜视一项定义输出网格 |
 | `viewZenith`（必需，列表） | 观测天顶角 |
 | `lai`（必需） | 叶面积指数（0.05–10 之外的像元无效） |
-| `emissivitySoil`、`emissivityLeaf` | 组分发射率，栅格或常数；缺失时用 `defaultEmissivitySoil/Leaf`（0.96 / 0.98）并写 `degraded` |
+| `emissivitySoil`、`emissivityLeaf` | 组分发射率，栅格或常数；缺失时用 `defaultEmissivitySoil/Leaf`（0.955 / 0.975；2026-12-08 参数统一，原 0.96 / 0.98）并写 `degraded` |
 | `mask` | 云/无效掩膜，非 0 为无效 |
 | `solarZenith`（`inv.lsct3` 必需）、`viewAzimuth`、`solarAzimuth`（`inv.lsct3`） | 太阳与观测几何；两个方位角缺一时按相对方位角 90° 计算并写 `degraded`。两组分算法只用观测天顶角 |
 | `nadirNativeRow`、`nadirNativeCol`、`matchDistance` | 已配准给法的可选项：各格点对应的原生近天底像元行列号（用于去重，同一原生像元映射到多个格点时只算一次独立观测）和配准距离 km（超过 `maxMatchDistanceKm` 的格点不参与）。不给行列号时按每个格点都是独立观测处理，并在摘要里注明 |
 | `latitude`、`longitude`、`nadirLatitude`、`nadirLongitude` | 条带给法（四个同时给）：这时各输入的“近天底”一项在近天底原生网格上（尺寸可与斜视网格不同），任务用 LS4T 的 `streamsensors.slstr.swath.nadir_to_oblique` 按实际地理位置把近天底像元配到斜视网格，距离上限 `maxMatchDistanceKm`（缺省 2 km，草案的待审起始值） |
 
-参数：`wavelengthUm`（缺省 10.8）、`observationType`（`lst` / `brightness_temperature`）、两个缺省发射率、`maxMatchDistanceKm`；`inv.lsct3` 另有 `inputMinimumK`、`validRangeK`。没有 `version`、没有 2.0 / 2.1 / 3.0 / 3.1 的开关，也没有选择执行方式的参数。LS4T 的两组分代码把波长写成模块常数 10.8 μm，`wavelengthUm` 取别的值时任务在运行期间临时替换该常数、结束后恢复，摘要里有 `wavelengthNote`；批处理核的处理见 3.5.1。
+参数：`wavelengthUm`（缺省 10.5；2026-12-08 参数统一，原 10.8）、`observationType`（`lst` / `brightness_temperature`）、两个缺省发射率、`maxMatchDistanceKm`；`inv.lsct3` 另有 `inputMinimumK`、`validRangeK`。没有 `version`、没有 2.0 / 2.1 / 3.0 / 3.1 的开关，也没有选择执行方式的参数。LS4T 的两组分代码把波长写成模块常数（StreamStudio 副本 2026-12-08 起为 10.5 μm），`wavelengthUm` 取别的值时任务在运行期间临时替换该常数、结束后恢复，摘要里有 `wavelengthNote`；批处理核的处理见 3.5.1。`inv.lsct3` 的均质冠层热点参数缺省 0.2（原 0.25）。
 
 **从 SLSTR 景直接进**：`sensors.read`（`sensor=SLSTR`，`view=nadir` 与 `view=oblique` 各一次）给出两个视角原生网格上的亮温、观测天顶角、经纬度和云掩膜；各视角的方向 LST 用 `inv.split_window` 算；然后用条带给法把两个视角的 LST、`view_zenith_deg`、`latitude_deg` / `longitude_deg`、`cloud_mask` 交给 `inv.lsct2`，配准在任务里完成。`inv.lsct3` 还需要太阳天顶/方位角与观测方位角的栅格，`sensors.read` 的 SLSTR 读取器不输出这些量（LS4T 的三组分案例读的是它自己预处理目录里的 `sza/saa/vaa_*.tif`），需要另行准备。这条路径只用合成条带验证过（近天底网格比斜视多一列），没有用真实 SLSTR 景跑过；LS4T 的逐景批处理 `slstr_lsct2_scene.batch_cli`（LS4T 预处理目录布局、全球 0.01° 辅助栅格）仍随包同步，但没有接成任务。
 
@@ -297,7 +297,7 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 **`inv.lsct2`**：整幅数组一次交给 LS4T 的批处理核 `slstr_lsct2_batch._solve`（只启用 2.2），调用步骤与 LS4T 自己的整景入口 `slstr_lsct2_batch.fit_swath` 相同——编译核给出每个中心的状态、温度、窗口残差、边界是否激活；带边界的中心解用编译的 `_bounded_center`（沿激活的那条温差边做黄金分割搜索），自由解超出数值温度范围或不能换算成温度的像元（核里的 `FAILURE`）用 LS4T 的 `v21._finalize(v22.bounded_temperature, …)`（scipy SLSQP）完成。适配层只是保留了逐像元状态（`fit_swath` 只返回计数），同步过来的 LS4T 文件没有改。任务不设拟合质量门槛（与标量路径一样），两个上限传 +inf。
 
-- 波长：批处理核在导入时按 `v20.WL = 10.8` 算好 Planck 常数 `C1`、`C2`，numba 编译时把它们冻结进机器码，`cache=True` 还会落盘；运行期间临时替换 `v20.WL` 对它无效。处理办法：(1) 适配层保证批处理核在替换波长**之前**导入，所以它自己的常数和磁盘缓存永远对应 10.8 μm；(2) `wavelengthUm` 不是 10.8 时，取各编译函数的原始 Python 函数（`Dispatcher.py_func`），连同一份把 `C1`、`C2` 换成该波长的模块全局字典重新 `njit`（不用磁盘缓存，每次运行多花 1.4–3.1 s 编译），函数体仍是 LS4T 的原代码；(3) 无论哪个波长，核在首次使用时先过自检——一个 8×12 的小合成场上与标量函数 `v22.fit_swath` 比较，可行区还原真值、越界区贴在温差上界、两者都接受处温度差 < 0.01 K——常数不对（包括误用了别的波长的缓存）时自检不过，任务退回逐像元求解。
+- 波长：批处理核在导入时按 `v20.WL`（2026-12-08 起 10.5，原 10.8）算好 Planck 常数 `C1`、`C2`，numba 编译时把它们冻结进机器码，`cache=True` 还会落盘；运行期间临时替换 `v20.WL` 对它无效。处理办法：(1) 适配层保证批处理核在替换波长**之前**导入，所以它自己的常数和磁盘缓存永远对应 `v20.WL`；(2) `wavelengthUm` 不是 `v20.WL` 时，取各编译函数的原始 Python 函数（`Dispatcher.py_func`），连同一份把 `C1`、`C2` 换成该波长的模块全局字典重新 `njit`（不用磁盘缓存，每次运行多花 1.4–3.1 s 编译），函数体仍是 LS4T 的原代码；(3) 无论哪个波长，核在首次使用时先过自检——一个 8×12 的小合成场上与标量函数 `v22.fit_swath` 比较，可行区还原真值、越界区贴在温差上界、两者都接受处温度差 < 0.01 K——常数不对（包括误用了别的波长的缓存）时自检不过，任务退回逐像元求解。
 - LS4T 的编译核与标量函数是同一算法的两种写法（窗口拟合：正规方程 / lstsq；中心 MAP：信息形式 / 增益形式；边界解：黄金分割 / SLSQP）。差别的量级见下面的“一致性”。
 
 **`inv.lsct3`**：`streaminv/lsct3_scene_kernel.py` 的编译核 `_solve_centers`（`prange` 并行，核内不抛异常，全部用状态码）。算法定义、常数、门槛都取自 `lsct3_staged`，运行时作为参数传进核里（核内不冻结任何算法常数，换波长不需要重新编译）。每个中心像元：
@@ -360,6 +360,8 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 **层级**：这一节是**模块层级**——回答“有没有这个功能”（各分支能不能算、整景能不能分派、能不能把结果交给影像引擎）。产品工作流程（**业务层级**，如用遥感 LAI 反演 / 同化订正生长状态、界面上的操作流程）另行考虑，不在这里。
 
 各分支共用：`weather`（气象读取）、`atmosphere`（日长、FAO-56 参考蒸散）、`soilwater`（根区水桶，作物、果园、草地共用）、`soils`（土壤质地分级）。
+
+2026-12-08 公式统一（规范 §1.21）：饱和水汽压在本包只有一处实现 `atmosphere.saturation_vapour_pressure_hpa`，与引擎同式的 Tetens es = 6.107·10^(7.5c/(237.3 + c)) hPa（`weather`、`threepg`、FAO-56 的 `svp_kpa` 都调用它，FAO-56 的斜率 Δ 取它的解析导数）；原 FAO 0.6108·exp(17.27c/(c + 237.3)) 与 6.1078·exp(17.269c/(237.3 + c)) 已删除。太阳赤纬 `atmosphere.solar_declination` 用 NOAA 分数年级数、日地距离订正 `inverse_relative_distance` 用 Spencer (1971) 级数（与引擎 `pixel_forcing.cpp`、`shortwave_split.h` 同一组系数，γ = 2π(doy − 1)/365），日长、天文辐射 Ra 与 3-PG 的日长都用它们；原 Cooper 23.45° 式、FAO 0.409·sin、1 + 0.033cos 与 3-PG 的 0.4·sin 已删除。FAO-56 ET0 的其余部分保持标准方法。数值影响：30 °C 时饱和水汽压差约 0.02 %，春秋分附近赤纬差 0.4–1.1°（日长差 2–4 min），日地距离差约 0.1 %。
 
 #### 3.6.1 作物分支
 

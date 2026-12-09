@@ -22,6 +22,7 @@
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/radiosity.h"
 #include "../shared/imaging/physics/structured_canopy.h"
+#include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §0）：st 侧交换关系全部调用共用库
 
 #include <algorithm>
 #include <cmath>
@@ -30,10 +31,13 @@
 
 namespace stream {
 
+namespace ue = stream::unified;
+
 // 作用：Tetens 饱和水汽压 es（hPa），输入摄氏温度（水面公式，冰面未单独处理）。
+// 2026-12-08 公式统一（规范 §1.13）：与共用库 ue::saturationVapourPressure 同式（库输入为 K）。
 double saturationVapourPressure(double celsius)
 {
-    return 6.107 * std::pow(10.0, 7.5 * celsius / (237.3 + celsius));
+    return ue::saturationVapourPressure(celsius + ue::kKelvin);
 }
 
 namespace {
@@ -75,13 +79,14 @@ constexpr double kTmin = kComponentTemperatureMin;
 constexpr double kTmax = kComponentTemperatureMax;
 constexpr double kSparseLai = 0.5;
 constexpr double kBracketDamping = 0.25;       // under-relaxation of the temperature and gust updates in the bracketing mode
-constexpr int kBracketBudget = 4;            // extra iterations of the bracketing mode, in units of maxIterations
+constexpr int kBracketBudget = 8;            // extra iterations of the bracketing mode, in units of maxIterations
+                                             // (2026-12-08: 4 → 8; with the bracket enabled on every node, low-wind spin-up nodes need it)
 
 // 作用：饱和水汽压对温度的导数 des/dT（hPa K-1），对应上面 Tetens 公式的解析导数。
 double saturationSlope(double celsius)
 {
     const double es = saturationVapourPressure(celsius);
-    return es * 2.3026 * 7.5 * 237.3 / std::pow(237.3 + celsius, 2.0);
+    return es * std::log(10.0) * 7.5 * 237.3 / std::pow(237.3 + celsius, 2.0);  // 2026-12-08: exact ln 10 (was 2.3026)
 }
 
 // 作用：水的汽化潜热 L（J kg-1），随温度线性变化（0 °C 时 2.501e6）。
@@ -98,52 +103,15 @@ double airDensity(const Forcing& forcing)
 }
 
 // 模块：Monin–Obukhov 相似性函数（稳定度修正）。
-// 说明：inverseObukhov 为 1/L（m-1）；L < 0 不稳定（Paulson 型 psim/psih，x = (1-16 z/L)^(1/4)），
-//       L > 0 稳定（-5 z/L），L = 0（中性）全部为 0。稳定侧的 1/L 取 min(1/L, 1/zref)，
-//       即 xeff，避免参考高度以上 z/L > 1 时稳定度修正过强。
-//       phstar 为粗糙度亚层（roughness sublayer）的修正项（来自 SCOPE resistances）。
+// 2026-12-08 公式统一（规范 §1.1、§1.2）：ψm、ψh、φ* 全部调用共用库 shared/physics/unified_exchange.h
+// （Paulson / Dyer，ζ = z·(1/L) 一律夹到 [−5, 1]）。原来本文件自带的 Similarity（稳定侧 1/L 取 min(1/L, 1/zref)，
+// 不稳定侧不限幅）已删除；这里只留一个把 1/L 绑在一起的薄包装，避免每处都写 ue::psim(ue::zeta(z, 1/L))。
 struct Similarity {
-    double length = std::numeric_limits<double>::infinity();
-    double stableInverse = 0.0;
-
-    static Similarity make(double inverseObukhov, double referenceHeight)
-    {
-        Similarity result;
-        result.length = inverseObukhov != 0.0 ? 1.0 / inverseObukhov : std::numeric_limits<double>::infinity();
-        if (result.length > 0.0) result.stableInverse = std::min(1.0 / result.length, 1.0 / std::max(referenceHeight, 1e-6));
-        return result;
-    }
-    // FIX(2026-11-24 M3): templated on the scalar so that displacement, roughness and heights may carry Ad derivatives.
+    double inverse = 0.0;  // 1/L, m-1
     template <class T>
-    T psim(const T& value) const
-    {
-        if (length < 0.0) {
-            const T x = ad::pow(ad::max(1.0 - 16.0 * value / length, 1e-8), 0.25);
-            return 2.0 * ad::log((1.0 + x) / 2.0) + ad::log((1.0 + x * x) / 2.0) - 2.0 * ad::atan(x) + kPi / 2.0;
-        }
-        if (length > 0.0) return -5.0 * ad::max(value, 0.0) * stableInverse;
-        return T(0.0);
-    }
+    T psim(const T& height) const { return T(ue::psim(ue::zeta(height, inverse))); }
     template <class T>
-    T psih(const T& value) const
-    {
-        if (length < 0.0) {
-            const T x = ad::pow(ad::max(1.0 - 16.0 * value / length, 1e-8), 0.25);
-            return 2.0 * ad::log((1.0 + x * x) / 2.0);
-        }
-        if (length > 0.0) return -5.0 * ad::max(value, 0.0) * stableInverse;
-        return T(0.0);
-    }
-    template <class T>
-    T phstar(const T& value, double reference, const T& displacement) const
-    {
-        if (length < 0.0) {
-            const T x = ad::pow(ad::max(1.0 - 16.0 * value / length, 1e-8), 0.25);
-            return (value - displacement) / ad::max(reference - displacement, 1e-9) * ((x * x - 1.0) / (x * x + 1.0));
-        }
-        if (length > 0.0) return -5.0 * ad::max(value, 0.0) * stableInverse;
-        return T(0.0);
-    }
+    T psih(const T& height) const { return T(ue::psih(ue::zeta(height, inverse))); }
 };
 
 // 模块：冠层权重 = smoothstep(LAI / 0.5)。LAI 越过 kSparseLai = 0.5 时从裸土阻抗路径
@@ -161,20 +129,20 @@ double canopyWeight(double lai)
 }
 
 // 模块：裸土/稀疏植被的整体空气动力阻抗 ra（s m-1）。
-// 说明：ra = ln(z/z0m)·ln(z/z0h) / (κ² u)（含稳定度修正）；z0h = z0m·exp(-kB^-1)。
-//       高度下限 1.01 m、z0 限幅 [1e-4, z/2]、风速下限 0.05 m s-1，保证对数项为正；
-//       结果下限 1e-3 s m-1。
-double bulkResistance(double height, double roughness, double wind, const Similarity& similarity, double heatRoughnessKb)
+// 2026-12-08 公式统一（规范 §1.4、§1.5）：ra = ue::bulkResistance（与 st 原式同式，保护值见库）；
+//       kB⁻¹ 由 ue::heatRoughnessKb 按地面类型给出（自然土壤 / 冰雪 Yang 2008，不透水面 Kanda 2007，水面 Brutsaert），
+//       ground.heatRoughnessKb > 0（用户 classTable 或运行配置 energy.heatRoughnessKb）为显式覆盖。
+//       Yang 用的 H 取场景显热（与阵风、1/L 同一个冻结量），ν(T, p) 用气温与气压。
+// FIX(2026-11-21 B4): kB^-1 acts only here, i.e. on the bare-soil bulk path (LAI = 0, and the 1 - smoothstep share
+// for LAI < 0.5); the canopy network has no kB^-1 term (see energy.h).
+constexpr double kBareRoughness = 0.01;  // m, bare-soil z0m (TiRT)
+double bareSoilResistance(const EnergySurface& surface, const Forcing& forcing, double height, double wind, double ustar,
+                          double inverseObukhov, double density, double sceneSensible)
 {
-    // FIX(2026-11-21 B4): kB^-1 acts only here, i.e. on the bare-soil bulk path (LAI = 0, and the 1 - smoothstep share
-    // for LAI < 0.5), as z0h = 0.1 z0 in TiRT _bulk_resistance; the canopy network has no kB^-1 term (see energy.h).
-    height = std::max(height, 1.01);
-    roughness = std::clamp(roughness, 1e-4, height / 2.0);
-    wind = std::max(wind, 0.05);
-    const double heatRoughness = std::max(roughness * std::exp(-heatRoughnessKb), 1e-12);
-    const double momentumLog = std::log(height / roughness) - similarity.psim(height) + similarity.psim(roughness);
-    const double heatLog = std::log(height / heatRoughness) - similarity.psih(height) + similarity.psih(heatRoughness);
-    return std::max(momentumLog * heatLog / (kVonKarman * kVonKarman * wind), 1e-3);
+    const double viscosity = ue::airKinematicViscosity(forcing.ta, forcing.p * 100.0);  // hPa → Pa
+    const double kb = ue::heatRoughnessKb(surface.ground.heatRoughnessScheme, kBareRoughness, ustar, sceneSensible, density,
+                                          viscosity, surface.ground.heatRoughnessKb);
+    return ue::bulkResistance(height, kBareRoughness, kb, wind, inverseObukhov);
 }
 
 // 工具：分段阻抗上限 maxResistance（缺省 400 s m-1）；<= 0 表示不设上限。
@@ -225,30 +193,27 @@ ResistancesT<T> aerodynamicResistances(const EnergySurface& surface, const Forci
     const T lai = ad::max(leafArea, 0.0);
     const double hc = std::max(surface.height, 0.1);
     const double cap = resistanceCap(surface.aero);
-    double wind0 = std::max({forcing.wind, surface.aero.minWindSpeed, 0.01});
-    const double buoyancy = std::max(sceneSensible, 0.0);
-    const double wstar = buoyancy > 0.0
-        ? std::cbrt(kGravity * buoyancy * 1000.0 / (density * kCP * forcing.ta))
-        : 0.0;
-    wind0 = std::hypot(wind0, wstar);
+    // 2026-12-08 公式统一（规范 §1.3）：Deardorff w*（zi = 1000 m，场景显热）与有效风速 U_eff = √(U² + w*²) 调用共用库。
+    const double wstar = ue::convectiveVelocity(sceneSensible, density, forcing.ta);
+    const double wind0 = ue::effectiveWind(std::max({forcing.wind, surface.aero.minWindSpeed, 0.01}), wstar);
     const T wind(wind0);
     // （已知近似：气象驱动量被直接当作参考高度 z 处的值，见 README“EB 的参考高度”。）
     // DEFERRED[中] 物理: 驱动量是 ERA5 的 10 m 风（u10/v10）和 2 m 气温/露点（t2m/d2m），这里却直接当作高度 z=max(15 m, hc+0.1) 处的值。森林（hc 10–30 m）时 z 远高于 10 m 和 2 m，而 ERA5 诊断量是相对于其自身 d+z0 的；风偏小、气温梯度偏大，导致 ra 偏大、H 符号/量级偏差；建议：用 ERA5 自身粗糙度按对数廓线把 u10、t2m 外推到 z（或把 z 设为 10 m/2 m 并相应计算 rai），至少对 hc>2 m 的地类记日志提示
     const double z = std::max(surface.referenceHeight, hc + 0.1);
     const T weight = canopyWeightT<T>(lai);
     const T profileReference = z + weight * (std::max(z, 2.5 * hc) - z);
-    const Similarity similarity = Similarity::make(inverseObukhov, ad::value(profileReference));
-    result.limited = inverseObukhov > 0.0 && ad::value(profileReference) * inverseObukhov > 1.0;
+    const Similarity similarity{inverseObukhov};
+    // 2026-12-08 公式统一（规范 §1.1）：limited = 廓线参考高度处的 ζ 超出 [−5, 1] 被夹取。
+    const double referenceZeta = ad::value(profileReference) * inverseObukhov;
+    result.limited = referenceZeta > ue::kZetaMax || referenceZeta < ue::kZetaMin;
     result.weight = ad::value(weight);
 
     if (!(ad::value(lai) > 0.0)) {
-        const double roughness = 0.01;
-        result.ustar = std::max(0.001, kVonKarman * wind0 /
-            std::max(std::log(z / roughness) - similarity.psim(z) + similarity.psim(roughness), 1e-6));
-        result.soil = std::min(bulkResistance(z, roughness, wind0, similarity, surface.ground.heatRoughnessKb), cap);
+        result.ustar = ue::frictionVelocity(wind0, z, kBareRoughness, inverseObukhov);
+        result.soil = std::min(bareSoilResistance(surface, forcing, z, wind0, result.ustar, inverseObukhov, density, sceneSensible), cap);
         result.leaf = 0.0;
         result.height = z;
-        result.roughness = roughness;
+        result.roughness = kBareRoughness;
         result.weight = 0.0;
         return result;
     }
@@ -264,37 +229,34 @@ ResistancesT<T> aerodynamicResistances(const EnergySurface& surface, const Forci
     const T roughness = ad::max((hc - displacement) * ad::exp(-kVonKarman * g1 + surface.aero.psicor), 1e-4);
     // FIX(2026-11-24 L3): the former `if (hc > z)` branch (SCOPE's "wind at a point below the canopy top") was dead code:
     // z = max(referenceHeight, hc + 0.1) is always above hc. Removed; results unchanged.
-    const T ustar = ad::max(kVonKarman * wind /
-        ad::max(ad::log(ad::max((z - displacement) / roughness, 1.01)) - similarity.psim(z - displacement) +
-                similarity.psim(roughness), 1e-6), 0.001);
-    T kh = kVonKarman * ustar * ad::max(zr - displacement, 1e-6);
-    if (similarity.length < 0.0)
-        kh *= ad::sqrt(ad::max(1.0 - 16.0 * (hc - displacement) / similarity.length, 1e-6));
-    else if (similarity.length > 0.0)
-        kh /= 1.0 + 5.0 * (hc - displacement) * ad::min(1.0 / similarity.length, 1.0 / profileReference);
-    kh = ad::max(kh, 1e-6);
-    const T canopyWind = ad::max(ustar / kVonKarman *
-        (ad::log(ad::max((hc - displacement) / roughness, 1.01)) - similarity.psim(hc - displacement)), 0.01);
+    // 2026-12-08 公式统一（规范 §1.2、§1.5）：u*、冠顶 Kh（√(1−16ζ) / (1+5ζ) 修正）、粗糙子层 rar（Garratt φ*）与
+    // 冠顶风速（对数廓线换算）调用共用库。
+    const T ustar = ue::frictionVelocity(wind, z - displacement, roughness, inverseObukhov);
+    const T kh = ue::canopyTopKh(ustar, zr, hc, displacement, inverseObukhov);
+    const T canopyWind = ue::windAtHeight(wind, z - displacement, hc - displacement, roughness, inverseObukhov);
     const T rai = z > zr ? 1.0 / (kVonKarman * ustar) *
         (ad::log(ad::max((z - displacement) / ad::max(zr - displacement, 1e-6), 1.01)) -
-         similarity.psih(z - displacement) + similarity.psih(zr - displacement)) : T(0.0);
+         similarity.psih(T(z - displacement)) + similarity.psih(T(zr - displacement))) : T(0.0);
     // 2026-11-20: the stability terms belong inside 1/(κu*) (they were subtracted from the resistance in s m-1, a
     // unit error inherited from SCOPE resistances.m / TIRTEB). phstar = 0 when neutral, so neutral runs are unchanged.
-    // FIX(2026-11-21 B9): duplicated copy of the two comment lines above removed.
-    const T rar = 1.0 / (kVonKarman * ustar) * ((zr - hc) / ad::max(zr - displacement, 1e-6) -
-                  similarity.phstar(T(zr), zr, displacement) + similarity.phstar(T(hc), zr, displacement));
+    const T rar = ue::roughnessSublayerResistance(ustar, zr, hc, displacement, inverseObukhov);
     const bool nPositive = ad::value(n) > 1e-12;
     const T profile = nPositive ? hc * ad::sinh(n) / (n * kh) : hc / kh;
     const T rac = nPositive ? profile * (logRatio<T>(n) - logRatio<T>(n * (roughness + displacement) / hc)) : T(0.0);
     const T windLeaf = ad::max(canopyWind * ad::exp(n * ((roughness + displacement) / hc - 1.0)), 0.01);
-    const T boundary = 70.0 / lai * ad::sqrt(ad::max(surface.leafWidth / windLeaf, 1e-8));
     const T soilProfile = nPositive
         ? profile * (logRatio<T>(n * (roughness + displacement) / hc) - logRatio<T>(n * 0.01 / hc))
         : T(0.0);
     // 步骤 5：冠层上方三段（rai + rar + rac）共用，分别加叶片边界层/土壤路径阻抗后限幅。
+    // 2026-12-08 公式统一（规范 §1.9、§1.10）：地面面积制串联网络调用共用库（叶 above + 70/LAI·√(w/u)，
+    // 土 above + rws + rbs）；分段上限 maxResistance 仍由这里施加（库不含上限）。
     const T above = ad::min(rai + rar + rac, cap);
-    result.leaf = ad::max(above + ad::min(boundary, cap), 1e-3);
-    result.soil = ad::max(above + ad::min(soilProfile + surface.aero.soilBoundary, cap), 1e-3);
+    const T boundary = ue::canopyLeafBoundaryResistance(surface.leafWidth, windLeaf, lai);
+    result.leaf = ad::value(boundary) <= cap ? T(ue::leafPathResistanceGround(above, lai, surface.leafWidth, windLeaf))
+                                             : T(ue::soilPathResistance(above, cap, 0.0));
+    const T soilPath = soilProfile + surface.aero.soilBoundary;
+    result.soil = ad::value(soilPath) <= cap ? T(ue::soilPathResistance(above, soilProfile, surface.aero.soilBoundary))
+                                             : T(ue::soilPathResistance(above, cap, 0.0));
     result.ustar = ad::value(ustar);
     result.displacement = ad::value(displacement);
     result.height = z;
@@ -303,13 +265,12 @@ ResistancesT<T> aerodynamicResistances(const EnergySurface& surface, const Forci
     // 步骤 6：稀疏植被（冠层权重 < 1）：u*、土壤阻抗、位移高度按权重向裸土值过渡，
     //         粗糙度在对数空间混合。
     if (ad::value(weight) < 1.0) {
-        const double bareUstar = std::max(0.001, kVonKarman * wind0 /
-            std::max(std::log(std::max(z / 0.01, 1.01)) - similarity.psim(z) + similarity.psim(0.01), 1e-6));
-        const double bareSoil = std::min(bulkResistance(z, 0.01, wind0, similarity, surface.ground.heatRoughnessKb), cap);
+        const double bareUstar = ue::frictionVelocity(wind0, z, kBareRoughness, inverseObukhov);
+        const double bareSoil = std::min(bareSoilResistance(surface, forcing, z, wind0, bareUstar, inverseObukhov, density, sceneSensible), cap);
         result.ustar = ad::value(weight) * result.ustar + (1.0 - ad::value(weight)) * bareUstar;
         result.soil = weight * result.soil + (1.0 - weight) * bareSoil;
         result.displacement *= ad::value(weight);
-        result.roughness = std::exp(ad::value(weight) * std::log(result.roughness) + (1.0 - ad::value(weight)) * std::log(0.01));
+        result.roughness = std::exp(ad::value(weight) * std::log(result.roughness) + (1.0 - ad::value(weight)) * std::log(kBareRoughness));
     }
     return result;
 }
@@ -322,30 +283,33 @@ T smallerRoot(double a, const T& b, const T& c)
     return (-b - ad::sqrt(ad::max(b * b - 4.0 * a * c, 0.0))) / (2.0 * a);
 }
 
-// 作用：Tetens 饱和水汽压的模板版本，可对温度自动微分。
+// 作用：Tetens 饱和水汽压的模板版本，可对温度自动微分（2026-12-08 公式统一：调用共用库，输入摄氏度）。
 template <class T>
 T saturationVapourPressureT(const T& celsius)
 {
-    return 6.107 * ad::pow(10.0, 7.5 * celsius / (237.3 + celsius));
+    return T(ue::saturationVapourPressure(celsius + ue::kKelvin));
 }
 
 template <class T>
 T latentHeatT(const T& kelvin) { return (2.501 - 0.002361 * (kelvin - 273.15)) * 1.0e6; }
 
 // 模块：叶片气孔阻抗（Farquhar 光合 + Ball-Berry 气孔模型，TiRT base/biochemical.py）。
-// 输入：叶温、叶片吸收的 PAR、25 °C 的 Vcmax（同化的控制量之一）、气象强迫与空气密度。
+// 输入：叶温、叶片吸收的 PAR、25 °C 的 Vcmax（同化的控制量之一）、气象强迫与空气密度，
+//       以及叶片到参考空气的水汽阻抗 leafAero（每单位叶面积，s m-1；= LAI × 地面面积制叶片阻抗）。
 // 输出：每单位叶面积的气孔阻抗（s m-1）；非 C3/C4（pathway = 0）时取 625000 s m-1（等效不蒸腾）。
 // 步骤 1：设定 C3/C4 参数；温度修正因子 qt、th、tl 仅在 temperatureCorrection 时启用。
 // 步骤 2：Rubisco 限制 vc、光限制 ve、输出（sink）限制 vs；C4 用 PEP 羧化 kpep。
-// 步骤 3：Ball-Berry 求 Ci = cs(1 - 1.6/(m·rh))，下限 minCi·cs（C3 0.3，C4 0.1）。
+// 步骤 3：2026-12-08 公式统一（规范 §1.13）：Ball–Berry 改为叶面湿度 e_s = (gb·ea + gs·ei)/(gb + gs) 与叶面 CO2
+//         Cs = Ca − 1.37A/gb 的自洽求解（ue::ballBerrySolve：对 Ci 二分，最多 40 次，容差 1e-6 ppm，与 FacetEB / VoxelEB 相同；
+//         Ad 下按隐函数定理传导数）。原式 RH = ea/es(Tl)、Cs = Ca 的闭式 Ci = Cs(1 − 1.6/(m·RH)) 已删除。
 // 步骤 4：用 smallerRoot 做钝化最小值（θ = 0.8 合并 vc、ve，θ = 0.98 再合并 vs）得总同化 ag，
-//         净同化 = ag - rd；气孔导度 gs = 1.6·A / (cs - ci)，下限 stomatalG0；
-//         阻抗 = (空气摩尔密度 ρ/M_air) / gs。
+//         净同化 A = ag - rd；gs（mol m-2 s-1）由求解器给出（A ≤ 0 时 gs = g0），
+//         阻抗 = (空气摩尔密度 ρ/M_air) / gs，限幅 [1, 625000] s m-1（健壮优先，不新增中止）。
 // Farquhar / Ball-Berry leaf resistance [s m-1] per unit leaf area, with the g0 conductance floor.
 // Templated on the leaf temperature, PAR and Vcmax25 (the EB control of the assimilation).
 template <class T>
 T stomatalResistanceT(const EnergySurface& surface, const T& leafTemperature, const T& par, const T& vcmax25,
-                      const Forcing& forcing, double density, const T& soilMoisture)
+                      const Forcing& forcing, double density, const T& soilMoisture, const T& leafAero)
 {
     if (surface.leaf.pathway != 3 && surface.leaf.pathway != 4) return T(625000.0);
     const bool c4 = surface.leaf.pathway == 4;
@@ -392,37 +356,47 @@ T stomatalResistanceT(const EnergySurface& surface, const T& leafTemperature, co
     const T specificity = 2600.0 * ad::exp(std::log(0.75) * qt);
     const T rd = surface.leaf.respiration * vcmax25 * ad::exp(std::log(1.8) * qt) /
                  (1.0 + ad::exp(1.3 * (leafTemperature - trdm)));
-    // 步骤 2（续）：光系统量子产率 po0、电子传递限制 je、CO2 补偿点 gamma 与叶面相对湿度 rh。
+    // 步骤 2（续）：光系统量子产率 po0、电子传递限制 je、CO2 补偿点 gamma。
     const T po0 = 4.0 / (0.05 + kd + 4.0);
     const T je = 0.5 * po0 * par;
     const T gamma = 0.5 * oxygen / specificity;
-    const T rh = ad::min(T(1.0), forcing.ea / ad::max(saturationVapourPressureT(leafTemperature - 273.15), 1e-6));
     const double ppm2bar = 1e-6 * (p * 1e-3);
-    const double cs = ca * ppm2bar;
-    // 步骤 3：Ball-Berry 的 Ci / Cs 关系；cs 为叶表面 CO2 分压（bar）。
-    const T ci = ad::max(T(minCi * cs), cs * (1.0 - 1.6 / (surface.leaf.ballBerrySlope * rh)));
-    const T vc = c4 ? vcmax : vcmax * (ci - gamma) / (mm + ci);
-    const T vs = c4 ? kpep * ci : vsC3;
-    const T ve = c4 ? je * effcon : je * (ci - gamma) / (ci + 2.0 * gamma) * effcon;
-    // 步骤 4：非直角双曲线的联合限制（SCOPE 做法）：v = min_θ(vc, ve)，ag = min_θ(v, vs)。
-    const T v = smallerRoot<T>(0.8, -(vc + ve), vc * ve);
-    const T ag = smallerRoot<T>(0.98, -(v + vs), v * vs);
-    const T assimilation = ag - rd;
-    T gs = 1.6 * assimilation * ppm2bar / ad::max(cs - ci, 1e-12);
-    // 下限：净同化 <= 0（夜间等）或非有限时 gs 取 stomatalG0，而不是 625000 s m-1（见 docs/stream-porting.md“气孔”）。
-    gs = ad::max(ad::isfinite(gs) ? gs : T(0.0), surface.stomatalG0);
-    return (density / (kMAir * 1e-3)) / gs;
+    // 净同化 A(Ci)（µmol m-2 s-1）；Ci 为 ppm，内部按 bar 分压计算（与原式相同）。
+    const auto assimilation = [&](const T& ciPpm) -> T {
+        const T ci = ciPpm * ppm2bar;
+        const T vc = c4 ? vcmax : vcmax * (ci - gamma) / (mm + ci);
+        const T vs = c4 ? kpep * ci : vsC3;
+        const T ve = c4 ? je * effcon : je * (ci - gamma) / (ci + 2.0 * gamma) * effcon;
+        // 非直角双曲线的联合限制（SCOPE 做法）：v = min_θ(vc, ve)，ag = min_θ(v, vs)。
+        const T v = smallerRoot<T>(0.8, -(vc + ve), vc * ve);
+        const T ag = smallerRoot<T>(0.98, -(v + vs), v * vs);
+        return ag - rd;
+    };
+    // 步骤 3：叶面湿度 / 叶面 CO2 自洽的 Ball–Berry（ue::ballBerrySolve）。gb 为叶片到参考空气的水汽导度（mol m-2 s-1）。
+    ue::BallBerryParams<T> params;
+    params.ca = T(ca);
+    params.gb = ue::velocityToMolar(1.0 / ad::max(leafAero, 1e-3), density);
+    params.ea = T(std::max(forcing.ea, 0.0));
+    params.ei = T(ue::saturationVapourPressure(leafTemperature));
+    params.g0 = T(std::max(surface.stomatalG0, 0.0));
+    params.slope = T(surface.leaf.ballBerrySlope);
+    params.ciMinFraction = minCi;
+    const ue::BallBerryResult<T> solved = ue::ballBerrySolve(assimilation, params);
+    // 下限：净同化 <= 0（夜间等）或非有限时 gs 取 stomatalG0（见 docs/stream-porting.md“气孔”）。
+    T gs = ad::isfinite(solved.gs) ? solved.gs : T(0.0);
+    gs = ad::max(gs, surface.stomatalG0);
+    const T resistance = (density / (kMAir * 1e-3)) / ad::max(gs, 1e-12);
+    return ad::clamp(resistance, 1.0, 625000.0);
 }
 
 // 作用：土壤表面阻抗 rs（s m-1）。常数模式取 fixedResistance；
-//       含水量模式（moistureResistance）取 exp(8.206 - 4.255·相对湿度)（Sellers 型，相对湿度限幅 0-1）。
+//       含水量模式（moistureResistance，缺省）：2026-12-08 公式统一（规范 §1.14）调用 ue::sellersSoilResistance
+//       （Sellers 1992：exp(8.206 − 4.255·θ/θs)，θs 为地类饱和含水量；不对干土截断）。
 template <class T>
 T soilSurfaceResistanceT(const EnergySurface& surface, const T& moisture)
 {
     if (!surface.ground.moistureResistance) return T(std::max(surface.ground.fixedResistance, 0.0));
-    const double saturation = std::max(surface.ground.saturatedMoisture, 1e-6);
-    const T wetness = ad::clamp(moisture / saturation, 0.0, 1.0);
-    return ad::exp(8.206 - 4.255 * wetness);
+    return T(ue::sellersSoilResistance(moisture, surface.ground.saturatedMoisture));
 }
 
 // 结构：单个组分的通量（W m-2）：净辐射、显热、潜热、土壤热通量、残差 R = Rn - H - LE (- G)、
@@ -513,8 +487,10 @@ BalancesT<T> balances(const EnergySurface& surface, const EnergyInputsT<T>& in, 
     const T raSoil = ad::max(aero.soil, 1.0);
     out.soilResistance = ad::max(soilSurfaceResistanceT<T>(surface, in.soilMoisture), 0.0);
     if (leaves) {
-        out.leafResistanceSun = stomatalResistanceT<T>(surface, in.leafSunlit, in.parSun, in.vcmax, forcing, density, in.soilMoisture) / lai;
-        out.leafResistanceShade = stomatalResistanceT<T>(surface, in.leafShaded, in.parShade, in.vcmax, forcing, density, in.soilMoisture) / lai;
+        // 2026-12-08 公式统一（规范 §1.13）：Ball–Berry 叶面湿度 / 叶面 CO2 需要每单位叶面积的叶片水汽阻抗 = LAI × ra_leaf。
+        const T leafAero = raLeaf * lai;
+        out.leafResistanceSun = stomatalResistanceT<T>(surface, in.leafSunlit, in.parSun, in.vcmax, forcing, density, in.soilMoisture, leafAero) / lai;
+        out.leafResistanceShade = stomatalResistanceT<T>(surface, in.leafShaded, in.parShade, in.vcmax, forcing, density, in.soilMoisture, leafAero) / lai;
     }
 
     const auto component = [&](const T& temperature, const T& ra, const T& rs, const T& incoming, const T& factor,
@@ -522,9 +498,11 @@ BalancesT<T> balances(const EnergySurface& surface, const EnergyInputsT<T>& in, 
         ComponentFluxT<T> flux;
         const T resistanceAero = ad::max(ra, 1.0);
         const T resistanceSurface = ad::max(rs, 0.0);
-        const T qi = saturationVapourPressureT(temperature - 273.15) * eToQ;
+        const T es = saturationVapourPressureT(temperature - 273.15);
+        const T qi = es * eToQ;
         const T lambda = latentHeatT(temperature);
-        flux.latent = density / (resistanceAero + resistanceSurface) * lambda * (qi - qa);
+        // 2026-12-08 公式统一（规范 §1.15）：允许负潜热；凝露（ea ≥ es(T)）时绕过气孔 / 土壤表面阻抗，只用 ra。
+        flux.latent = density / ue::vapourResistance(resistanceAero, resistanceSurface, forcing.ea, es) * lambda * (qi - qa);
         flux.sensible = density * kCP / resistanceAero * (temperature - ta);
         flux.net = incoming - emissivity * kSigma * ad::pow(temperature, 4.0) * factor;
         flux.residual = flux.net - flux.latent - flux.sensible;
@@ -639,6 +617,8 @@ void updateTemperature(double& temperature, double residual, double ra, double r
     ra = std::max(ra, 1.0);
     rs = std::max(rs, 0.0);
     const double t = std::clamp(old, kTmin, kTmax);
+    // 2026-12-08 公式统一（规范 §1.15）：与通量一致，凝露（ea ≥ es(T)）时水汽路径只有 ra。
+    if (forcing.ea >= saturationVapourPressure(old - 273.15)) rs = 0.0;
     const double denominator = density * kCP / ra +
                                density * latentHeat(t) * (kMH2O / kMAir / std::max(forcing.p, 1e-6)) *
                                    saturationSlope(t - 273.15) / (ra + rs) +
@@ -697,30 +677,24 @@ std::array<T, 4> energyResiduals(const EnergySurface& surface, const EnergyInput
 }
 
 // 模块：Johansen 土壤导热率与体积热容随含水量的关系（粗质土）。
+// 2026-12-08 公式统一（规范 §1.16）：调用共用库 ue::johansenSoilThermal（参数原样；水的体积热容 4.18e6 → 4.186e6）。
 // 说明：孔隙度由 saturatedMoisture 限幅到 [0.2, 0.7]；干土导热率由容重经验式给出，
 //       饱和导热率为 3^(1-n)·0.57^n，按 Kersten 数（0.7·log10(Sr) + 1，Sr <= 0.05 取 0）插值；
-//       体积热容 = (1-n)·2e6 + θ·4.18e6 J m-3 K-1。
+//       体积热容 = (1-n)·2e6 + θ·4.186e6 J m-3 K-1。
 template <class T>
 void johansenSoilThermal(double saturatedMoisture, const T& moisture, T& conductivity, T& volumetricCapacity)
 {
-    // Johansen (coarse soil): dry sand ~0.2 W m-1 K-1 / inertia ~600, wet soil ~1.4 / ~1900.
-    const double porosity = std::clamp(saturatedMoisture, 0.2, 0.7);
-    const T theta = ad::clamp(moisture, 0.0, porosity);
-    const double bulk = (1.0 - porosity) * 2700.0;
-    const double dry = (0.135 * bulk + 64.7) / (2700.0 - 0.947 * bulk);
-    const double saturated = std::pow(3.0, 1.0 - porosity) * std::pow(0.57, porosity);
-    const T saturation = theta / porosity;
-    const T kersten = saturation > 0.05 ? ad::clamp(0.7 * ad::log10(saturation) + 1.0, 0.0, 1.0) : T(0.0);
-    conductivity = dry + kersten * (saturated - dry);
-    volumetricCapacity = (1.0 - porosity) * 2.0e6 + theta * 4.18e6;
+    const auto thermal = ue::johansenSoilThermal(saturatedMoisture, moisture);
+    conductivity = T(thermal.conductivity);
+    volumetricCapacity = T(thermal.volumetricCapacity);
 }
 
 // 2026-12-06（TiRT 移植 T5）：城市能量平衡复用的叶片气孔阻抗与湿空气密度（与四组分能量平衡同一实现）。
 double leafStomatalResistance(const EnergySurface& surface, double leafTemperature, double par, const Forcing& forcing,
-                              double soilMoisture)
+                              double soilMoisture, double leafAeroResistance)
 {
     return stomatalResistanceT<double>(surface, leafTemperature, par, static_cast<double>(surface.leaf.vcmax), forcing,
-                                       airDensity(forcing), soilMoisture);
+                                       airDensity(forcing), soilMoisture, leafAeroResistance);
 }
 
 double moistAirDensity(const Forcing& forcing) { return airDensity(forcing); }
@@ -782,6 +756,16 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
     int limit = std::max(1, surface.maxIterations);
     std::array<double, 6> snapshot{};
     const double buoyancyCoefficient = -kVonKarman * kGravity / (density * kCP * forcing.ta);
+    // 2026-12-08 公式统一后的收敛控制（不改物理公式）：1/L 的容差与显热容差一致。目标 1/L = −κgH/(ρcpTa u*³) 由场景显热 H 给出，
+    // H 本身只收敛到阵风容差 ΔH（迭代 1 W m-2、验收 2 W m-2），所以 1/L 的要求不应严于 ΔH 对应的 |∂target/∂H|·ΔH
+    // = |b|ΔH/u*³（b = buoyancyCoefficient）。等价于联合后备 LM 的稳定度残差 H + ρcpTa/(κg)·u*³·(1/L) 以 W m-2 计不超过 ΔH。
+    // u* 大时这一项远小于原容差（u* = 0.3 m s-1 时约 4e-4 m-1），结果不变；只在低风、u* ~ 0.03–0.05 m s-1、H ≈ 0 时起作用——
+    // 那时 1/L 对 0.1 W m-2 的显热都敏感（约 0.2 m-1 每 W m-2），原判据实际不可达，迭代在稳定 / 中性两支之间振荡。
+    const auto stabilityTolerance = [&](double estimateTarget, double ustarValue, double factor) {
+        const double u = std::max(ustarValue, 1e-8);
+        return factor * std::max(kStabilityAbsTol + kStabilityRelTol * std::abs(estimateTarget),
+                                 std::abs(buoyancyCoefficient) * kGustTolerance / (u * u * u));
+    };
     const auto saveEstimate = [&]() {
         return std::array<double, 6>{state.leafSunlit, state.leafShaded, state.soilSunlit, state.soilShaded,
                                      inverse, state.sceneSensible};
@@ -808,7 +792,7 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
                         !finiteFlux(flux.leafSunlit) || !finiteFlux(flux.leafShaded))))
             return std::numeric_limits<double>::infinity();
         return std::max({solution.maxResidual / kResidualThreshold, solution.gustResidual / (2.0 * kGustTolerance),
-                         std::abs(inverse - estimateTarget) / (2.0 * (kStabilityAbsTol + kStabilityRelTol * std::abs(estimateTarget)))});
+                         std::abs(inverse - estimateTarget) / stabilityTolerance(estimateTarget, solution.aero.ustar, 2.0)});
     };
 
     // 步骤 2：联合迭代。每轮：评估通量 → 检查收敛 → 四组分温度牛顿更新 → 更新阵风显热 →
@@ -826,7 +810,7 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
         // 步骤 2a：1/L 的 Monin–Obukhov 目标值 -κ g H / (ρ cp Ta u*³)，只用场景显热 H；
         //         收敛 = 组分残差、阵风显热残差与 1/L 残差同时在容差内。
         target = buoyancyCoefficient * solution.sceneSensible / std::pow(ustar, 3.0);
-        stabilityClosed = std::abs(inverse - target) <= kStabilityAbsTol + kStabilityRelTol * std::abs(target);
+        stabilityClosed = std::abs(inverse - target) <= stabilityTolerance(target, ustar, 1.0);
         const double score = scoreEstimate(target);
         if (score < bestScore) {
             best = saveEstimate();
@@ -908,7 +892,7 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
         const double finalTarget = buoyancyCoefficient * solution.sceneSensible / std::pow(ustar, 3.0);
         finalError = inverse - finalTarget;
         const double score = scoreEstimate(finalTarget);
-        stabilityClosed = std::abs(finalError) <= 2.0 * (kStabilityAbsTol + kStabilityRelTol * std::abs(finalTarget));
+        stabilityClosed = std::abs(finalError) <= stabilityTolerance(finalTarget, ustar, 2.0);
         closed = std::isfinite(score) && stabilityClosed && solution.maxResidual <= kResidualThreshold &&
                  solution.gustResidual <= 2.0 * kGustTolerance;
         return score;

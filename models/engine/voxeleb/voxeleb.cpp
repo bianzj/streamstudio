@@ -36,6 +36,7 @@
 #include "voxeleb.h"
 #include "fluid_raster.h"
 #include "../shared/physics/atmosphere_lut.h"
+#include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一：共用公式库
 #include "../shared/histream/energy_output.h"
 #include "../shared/physics/shortwave_split.h"
 #include "../shared/geometry/voxelflags.h"
@@ -242,6 +243,7 @@ bool Voxeleb::uploadSetting(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Vox
     // local-wind bulk formula, so it has no scene surface layer to correct.
     modelio->stabilityCorrection = fileio->m_pVoxelebXml->settingxml.stabilityCorrection;
     modelio->urbanCanyon = fileio->m_pVoxelebXml->settingxml.urbanCanyon;
+    modelio->heatRoughnessKb = std::max(0.0f, fileio->m_pVoxelebXml->settingxml.heatRoughnessKb);
     if (modelio->stabilityCorrection && modelio->fluid.localExchange) {
         std::cout << "STABILITY_CORRECTION\tdisabled\treason=fluid.localExchange uses a local-wind bulk closure" << std::endl;
         modelio->stabilityCorrection = false;
@@ -283,7 +285,8 @@ bool Voxeleb::updateSetting(std::shared_ptr<VoxelebIO> &modelio){
 
 
 // 模块：读入气象序列（meteos、atomconds）及直散分离所需数据，备份到 m_stableMeteos。
-// 说明：初始土壤温度 Tsold 仅在 150–400 K 内才采用，否则保持 NaN（即沿用气温）。
+// 说明：初始土壤温度 Tsold 仅在 175–380 K 内才采用，否则保持 NaN（即沿用气温）。
+//       2026-12-08 参数统一：有效范围由 150–400 K 改为统一的 175–380 K（与 CPU 路径、牛顿限幅一致）。
 bool  Voxeleb::uploadMeteo(std::shared_ptr<FileIO> &fileio, std::shared_ptr<VoxelebIO> &modelio){
 
 
@@ -291,8 +294,8 @@ bool  Voxeleb::uploadMeteo(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Voxe
    modelio->startTimeNode = fileio->m_pVoxelebXml->meteoxml.startTimeNode;
    modelio->endTimeNode = fileio->m_pVoxelebXml->meteoxml.endTimeNode;
    const float initialSoilTemperature = fileio->m_pVoxelebXml->meteoxml.meta.Tsold;
-   if (std::isfinite(initialSoilTemperature) && initialSoilTemperature >= 150.0f
-       && initialSoilTemperature <= 400.0f) {
+   if (std::isfinite(initialSoilTemperature) && initialSoilTemperature >= 175.0f
+       && initialSoilTemperature <= 380.0f) {
        modelio->initialSoilTemperature = initialSoilTemperature;
    }
    fileio->readMeteo(modelio->m_defined,modelio->n_node,modelio->meteos,modelio->atomconds);
@@ -789,11 +792,15 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
                 float value = sourceValue;
                 // 天空像元且源值无效或为 0：用大气模型填值；光学波段在夜间（Rin ≤ 0.5）置 0。
                 if ((!std::isfinite(sourceValue) || sourceValue == 0.0f) && isSkyPixel && !thermalSurfaceHit) {
+                    // 2026-12-08 公式统一（规范 §1.11）：天空温度用与能量平衡同一 Rli 推出的 (Rli/σ)^¼（Rli 无效时用工程值）。
+                    const float skyTemperatureForImage = modelio->meteo.Rli > 0.0f && std::isfinite(modelio->meteo.Rli)
+                        ? static_cast<float>(stream::unified::skyTemperature(double(modelio->meteo.Rli)))
+                        : fileio->m_pVoxelebXml->lightxml.skyTemperature;
                     value = atmosphereSkyOutputValue(
                         fileio->m_pVoxelebXml->atmospherexml,
                         modelio->waves[band], sensorHeight, skyZenith,
                         modelio->isTemperature,
-                        fileio->m_pVoxelebXml->lightxml.skyTemperature);
+                        skyTemperatureForImage);
                     if (isOpticalWavelength(modelio->waves[band]) && modelio->meteo.Rin <= 0.5f)
                         value = 0.0f;
                 } else {
@@ -1068,9 +1075,10 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     }
     std::vector<TLAST> soilProfile;
     if (hasSoilProfile) {
-        soilProfile.resize(voxelCount * TLASTNUM);
+        // 2026-12-08 公式统一（规范 §1.17）：每体元 TLAST_STRIDE 个槽，方法 2 土柱 SOIL_COLUMN_LAYERS 层。
+        soilProfile.resize(voxelCount * TLAST_STRIDE);
         download(*modelio->m_voxelio->m_pTLASTBuffer, soilProfile.data(),
-                 voxelCount * TLASTNUM * sizeof(TLAST));
+                 voxelCount * TLAST_STRIDE * sizeof(TLAST));
     }
 
     // 时间标签：meteo.t 为 年积日 + 日内小数；换算为 DOY<d>_<HH>-<MM>，进位处理四舍五入后的 1440 分钟。
@@ -1237,10 +1245,15 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
             << ",\"budgetResidualToleranceWm2\":2"
             << ",\"budgetStatesOutsideTolerance\":" << modelio->energyFinalUnconvergedStateCount
             << ",\"retainedPreviousStateUnits\":" << modelio->energyRetainedPreviousStateCount
-            << ",\"stabilityCorrection\":" << (modelio->stabilityCorrection ? "true" : "false");
+            << ",\"stabilityCorrection\":" << (modelio->stabilityCorrection ? "true" : "false")
+            // 2026-12-08 公式统一（规范 §1.3）：场景 Deardorff w* 与场景平均显热（所有组分的有效风、Yang kB⁻¹）。
+            << ",\"sceneConvectiveVelocity_m_s\":" << modelio->sceneConvectiveVelocity
+            << ",\"sceneMeanSensibleHeat_W_m2\":" << modelio->sceneSensibleHeat;
         if (modelio->urbanCanyon)
             balanceDiagnostic << ",\"urbanCanyonAirTemperature_K\":" << modelio->fluidParameters.urbanExchange.w
                               << ",\"urbanCanyonSurfaceCoefficient_W_m2_K\":" << modelio->fluidParameters.urbanExchange.y
+                              << ",\"urbanCanyonWind_m_s\":" << modelio->fluidParameters.urbanWinds.x
+                              << ",\"urbanRoofWind_m_s\":" << modelio->fluidParameters.urbanWinds.y
                               << ",\"urbanCanyonConvectiveVelocity_m_s\":" << modelio->urbanConvectiveVelocity;
         if (modelio->stabilityCorrection) {
             balanceDiagnostic << ",\"stability\":{\"available\":" << (modelio->stabilityAvailable ? "true" : "false")
@@ -1251,6 +1264,8 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                 << ",\"sceneSensibleHeat\":" << modelio->stabilitySensibleHeat
                 << ",\"aerodynamicUpdates\":" << modelio->stabilityAeroUpdates
                 << ",\"lastZOverLChange\":" << modelio->stabilityChange
+                << ",\"bracketFallbackIterations\":" << modelio->stabilityBracketIterations
+                << ",\"convergence\":\"|d(z/L)| <= 0.02+0.02|z/L|, or |H - H(1/L)| <= 1 W m-2 with sign(1/L)*H <= 0.25 W m-2 or |z/L| <= 0.1; 1/L bracketing fallback after 50 iterations\""
                 << ",\"basis\":\"scene 1/L from domain-mean H (per ground area) and ground-column mean u*; Paulson/linear MOST, -5<=z/L<=1\"}";
         }
         {
@@ -1379,7 +1394,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         const std::filesystem::path binaryPath = directory / (stem + ".bin");
         const std::filesystem::path metadataPath = directory / (stem + ".json");
         const bool writeSoilProfile = type == "energy" && hasSoilProfile;
-        const int componentOffset = (type == "energy" ? 8 : 6) + (writeSoilProfile ? TLASTNUM : 0);
+        const int componentOffset = (type == "energy" ? 8 : 6) + (writeSoilProfile ? SOIL_COLUMN_LAYERS : 0);
         std::ofstream binary(binaryPath, std::ios::binary | std::ios::trunc);
         if (!binary) {
             throw std::runtime_error("Cannot write voxel process file: " + binaryPath.string());
@@ -1412,15 +1427,15 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
             }
             binary.write(reinterpret_cast<const char*>(values), valueCount * sizeof(float));
             if (writeSoilProfile) {
-                float layerTemperatures[TLASTNUM];
+                float layerTemperatures[SOIL_COLUMN_LAYERS];
                 if (isProfileSoilVoxel(voxel)) {
-                    for (int layer = 0; layer < TLASTNUM; ++layer) {
-                        const TLAST& temperature = soilProfile[voxel * TLASTNUM + layer];
+                    for (int layer = 0; layer < SOIL_COLUMN_LAYERS; ++layer) {
+                        const TLAST& temperature = soilProfile[voxel * TLAST_STRIDE + layer];
                         layerTemperatures[layer] =
                             sunlit * temperature.sunlit + shaded * temperature.shaded;
                     }
                 } else {
-                    std::fill_n(layerTemperatures, TLASTNUM,
+                    std::fill_n(layerTemperatures, SOIL_COLUMN_LAYERS,
                                 std::numeric_limits<float>::quiet_NaN());
                 }
                 binary.write(reinterpret_cast<const char*>(layerTemperatures),
@@ -1477,7 +1492,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                      << "    \"netRadiation\": \"independent absorbed shortwave + absorbed longwave - thermal emission\",\n"
                      << "    \"leafNetRadiation\": \"diffuse(SW+LW, both faces) + sunlitFraction*direct(SW+LW) - 2*emissivity*sigma*weighted(T^4); per leaf area\",\n"
                      << "    \"solidNetRadiation\": \"diffuse(SW+LW) + sunlitFraction*direct(SW+LW) - emissivity*sigma*weighted(T^4); per surface area\",\n"
-                     << "    \"thermalSpectrum\": \"fixed 10500 nm material emissivity; sigma=5.6704e-8 W m-2 K-4\",\n"
+                     << "    \"thermalSpectrum\": \"fixed 10500 nm material emissivity; sigma=5.670374419e-8 W m-2 K-4\",\n"
                      << "    \"prescribedMediumNetRadiation\": \"notApplicable; finite zero placeholder for fire/fog without a solved surface energy balance\",\n"
                      << "    \"stateTiming\": \"LW and heat flux refreshed at exported temperatures before history advances\"\n"
                      << "  },\n"
@@ -1491,14 +1506,25 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                         "{\"id\":\"npp\",\"label\":\"叶片净同化 [μmol CO₂ m⁻²叶面积 s⁻¹]\",\"offset\":7},"
                         "{\"id\":\"temperature\",\"label\":\"温度 [K]\",\"offset\":" << componentOffset + 1 << "}]";
             if (writeSoilProfile) {
+                // 2026-12-08 公式统一（规范 §1.17）：共用土柱的单元中心深度（1 cm×1.3 到 3 m，17 层），下边界零通量。
+                const std::vector<double> layers = stream::unified::soilColumnLayers();
                 metadata << ",\n  \"soilProfile\": {\n"
-                         << "    \"layerCount\": " << TLASTNUM << ",\n"
+                         << "    \"layerCount\": " << SOIL_COLUMN_LAYERS << ",\n"
                          << "    \"temperatureUnit\": \"degC\",\n"
                          << "    \"depthUnit\": \"m\",\n"
-                         << "    \"depths\": [0,0.02,0.04,0.10,0.20,0.40,0.60,1.00],\n"
-                         << "    \"offsets\": [8,9,10,11,12,13,14,15],\n"
+                         << "    \"depths\": [";
+                double top = 0.0;
+                for (int layer = 0; layer < SOIL_COLUMN_LAYERS; ++layer) {
+                    const double thickness = layer < static_cast<int>(layers.size()) ? layers[static_cast<size_t>(layer)] : 0.0;
+                    metadata << (layer ? "," : "") << top + 0.5 * thickness;
+                    top += thickness;
+                }
+                metadata << "],\n    \"offsets\": [";
+                for (int layer = 0; layer < SOIL_COLUMN_LAYERS; ++layer) metadata << (layer ? "," : "") << 8 + layer;
+                metadata << "],\n"
                          << "    \"aggregation\": \"actual-soil-column\",\n"
-                         << "    \"lowerBoundary\": \"material-Tsoil-at-1m\"\n"
+                         << "    \"depthDefinition\": \"cell-centre\",\n"
+                         << "    \"lowerBoundary\": \"zero-flux-at-3m\"\n"
                          << "  }";
             }
             metadata << ",\n  \"carbonConvention\": {\n"

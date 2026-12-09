@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from streamjax.aero.urban_canyon import canyon_geometry
+from streamjax.flux.soil_resistance import histream_soil_surface
 from streamjax.core.settings import resolve
 from streamjax.forcing.air_state import air_state
 from streamjax.geometry.facet_sunlit import projected_sunlit
@@ -37,6 +38,7 @@ from streamjax.solve.facet_forward import (
 from streamjax.solve.facet_stability import column_structure, stability_side
 from streamjax.solve.facet_time_march import ColumnBoundary, FacetState, SoilStorage, WallStorage
 from streamjax.solve.node_balance import Air, GroundEnv, LeafFacet, ObjectEnv, PhotovoltaicSpec, ShellEnv, SideRadiation, WallEnv
+from streamjax.storage.soil import thermal_props
 from streamjax.storage.wall import make_slab
 
 
@@ -70,6 +72,7 @@ class _ColumnLayout(NamedTuple):
     lower: np.ndarray
     shape: tuple[int, int]
     size: float
+    height_above_ground: jax.Array | None = None
 
 
 def _material_kind(part, records, canopies):
@@ -212,8 +215,13 @@ def _column_layout(scene, is_leaf, leaf_width, s):
     active = is_leaf & (heights > 0.0)
     rel_depth = jnp.where(active, (center[:, 1] - jnp.where(active, leaf_tops, center[:, 1]))
                           / jnp.where(active, heights, 1.0), 0.0)
+    # 2026-12-08 公式统一收尾（规范 §1.7）：面心离所在柱地面的高度（柱地面 = 柱内地面面元最低形心，无则场景最低点，
+    # 同 column_structure / facetrtcore.cpp column.ground），供物体 V 的廓线换算
+    min_ground = jax.ops.segment_min(jnp.where(scene.is_ground, center[:, 1], jnp.inf), idx, num_segments=count)
+    column_ground = jnp.where(jnp.isfinite(min_ground), min_ground, lower[1])
+    above_ground = center[:, 1] - column_ground[idx]
     return _ColumnLayout(columns, idx, geometry.area, stability_side(scene.is_ground, scene.normal[:, 1]),
-                         rel_depth, lower, (int(nx), int(nz)), size)
+                         rel_depth, lower, (int(nx), int(nz)), size, above_ground)
 
 
 def _urban_roles(scene, layout, is_leaf, is_building):
@@ -257,7 +265,7 @@ def _leaf_params(params):
         rd_param=max(0.0, _value(params, "Rdparam", defaults.rd_param)),
         kv=max(0.0, _value(params, "kV", defaults.kv)),
         stress=np.clip(_value(params, "stressfactor", 1.0), 0.0, 1.0),
-        temp_corr=float(_value(params, "Tcor", 0.0) > 0.5), tparam=tuple(tparam),
+        temp_corr=float(_value(params, "Tcor", 1.0) > 0.5), tparam=tuple(tparam),  # 2026-12-08 参数统一：缺 Tcor 回退 0 → 1（镜像 facetrtcore.cpp）
         annual_temperature=_value(params, "Tyear", defaults.annual_temperature),
         beta=_value(params, "beta", defaults.beta), qls=_value(params, "qLs", defaults.qls),
         sustained_npq=_value(params, "kNPQs", defaults.sustained_npq),
@@ -268,13 +276,16 @@ def _wall_slab(params, s):
     """Convert project layers to thickness (m), conductivity (W m⁻¹ K⁻¹) and volumetric heat capacity
     (J m⁻³ K⁻¹).
     """
+    # 2026-12-08 参数统一：单层墙缺字段回退改为城市 T5 同一套（镜像 facetrtcore.cpp）：厚度 0.2 → 0.5 m、导热率 1.4 → 1.5、
+    # 体积热容 2300×880 → 1000×1000 = 1.0e6 J m-3 K-1、室内温度 22 → 24 ℃（297.15 K）；室内换热系数 8 不变。
     rows = params.get("layers") or [{
-        "thickness": _value(params, "thickness", 0.2), "lambda": _value(params, "lambdas", 1.4),
-        "rho": _value(params, "rhos", 2300.0), "cp": _value(params, "cs", 880.0),
+        "thickness": _value(params, "thickness", 0.5), "lambda": _value(params, "lambdas", 1.5),
+        "rho": _value(params, "rhos", 1000.0), "cp": _value(params, "cs", 1000.0),
     }]
     layers = np.asarray([[_value(row, key, 0.0) for key in ("thickness", "lambda", "rho", "cp")] for row in rows])
-    coefficient = _value(params, "indoorHeatTransferCoefficient", 8.0)
-    indoor = _value(params, "indoorTemperature", 22.0) + s["const.kelvin"]
+    # 2026-12-08 公式统一（规范 §1.18）：室内换热系数缺省 8 → 7.69（ISO 6946 Rsi = 0.13，facetrtcore.cpp 同）
+    coefficient = _value(params, "indoorHeatTransferCoefficient", s["param.wall.indoor_coefficient_default"])
+    indoor = _value(params, "indoorTemperature", 24.0) + s["const.kelvin"]
     if (len(rows) > s["param.soil.wall_max_layers"] or not np.isfinite(layers).all()
             or np.any(layers <= 0.0) or not np.isfinite(indoor) or coefficient <= 0.0):
         raise ValueError("FacetEB wall layers require positive thickness, conductivity, density, heat capacity and indoor coefficient")
@@ -334,12 +345,25 @@ def _part_batches(mesh, types, scene, layout, tir_rho, tir_tau, energy_tau, wave
                 method = 1
             moisture = _value(params, "SMC", 25.0)
             moisture = np.clip(moisture * 0.01 if moisture > 1.0 else moisture, 0.0, 1.0)
-            resistance = max(0.0, _value(params, "rss", 2000.0 if material.defined else 120.0))
+            # 2026-12-08 参数统一：缺字段回退 rss 2000 / 120 → 200、rhos 1800 → 1100（cs×rhos = 1.298e6），镜像 facetrtcore.cpp
+            resistance = max(0.0, _value(params, "rss", 200.0))
             conductivity = max(1.0e-3, _value(params, "lambdas", 1.55))
-            capacity = max(1.0, _value(params, "cs", 1180.0)) * max(1.0, _value(params, "rhos", 1800.0))
+            capacity = max(1.0, _value(params, "cs", 1180.0)) * max(1.0, _value(params, "rhos", 1100.0))
+            # 2026-12-08 公式统一（规范 §1.14、§1.16）：同 facetrtcore.cpp soilSet：θs = Satwater（缺省 0.45，> 1 按百分数，
+            # 夹 [0.05, 1]）；rssMethod 缺省 "sellers"（"constant" 用材质 rss），删除 θ < 0.03 时 LE = 0 的干土截断；
+            # thermalMethod 缺省 "johansen"（λ、c·ρ 取 Johansen；"constant" 用材质 lambdas、cs·rhos）
+            saturated = _value(params, "Satwater", s["param.soil.saturated_moisture_default"])
+            saturated = float(np.clip(saturated * 0.01 if saturated > 1.0 else saturated, 0.05, 1.0))
+            rss_method = str(params.get("rssMethod", s["method.soil_resistance"])).strip().lower()
+            rss_method = "constant" if rss_method == "constant" else "sellers"
+            resistance = float(histream_soil_surface(moisture, moisture, resistance, method=rss_method, settings=s,
+                                                     saturated_moisture=saturated).resistance)
+            if str(params.get("thermalMethod", "johansen")).strip().lower() != "constant":
+                johansen = thermal_props(saturated, moisture, variant="fe", settings=s)
+                conductivity, capacity = float(johansen.conductivity), float(johansen.volumetric_capacity)
             memory = control.get("soilInertiaHistory", "truncated") == "full"
             solar_storage = None if method == 0 else SoilStorage(method, conductivity, capacity, memory)
-            seed = GroundEnv(soil_t, radiation, air, 1.0, resistance, soil_method=method, dry=moisture < 0.03)
+            seed = GroundEnv(soil_t, radiation, air, 1.0, resistance, soil_method=method)
         else:
             temperature = _water_seed(params, weather, s) if model == "water" else air_t
             pv = PhotovoltaicSpec(model == "pv", _value(params, "eta25", 0.22), _value(params, "gamma", -0.0035),
@@ -350,7 +374,16 @@ def _part_batches(mesh, types, scene, layout, tir_rho, tir_tau, energy_tau, wave
                         or not 0.0 <= pv.bifaciality <= 1.0 or not convective_scale > 0.0
                         or tau > 1.0e-6 or np.any(energy_tau[wave_slots[indices[0]]] > 1.0e-6)):
                     raise ValueError(f"invalid FacetEB photovoltaic parameters or transmittance for {material.name!r}")
-            body = ObjectEnv(temperature, temperature, radiation, air, first.wind, convective_scale=convective_scale, pv=pv)
+            # 2026-12-08 公式统一（规范 §1.7、§1.19）：DOE-2 R_f 按材料（光伏玻璃 1.00、其余 MediumRough 1.52，
+            # 材质 roughnessMultiplier > 0 覆盖）；水面对数律参考高度取气象参考高度（核内再取 ≥ 2 m）
+            rough = _value(params, "roughnessMultiplier", 0.0)
+            # roughnessOf：光伏（玻璃）1.00；船体/吃水线（金属）1.11；其余 1.52（船、车辆材质本适配器不支持）
+            hull = (_value(params, "shipSpeed", 0.0) > 0.0 or "waterlineHeight" in params
+                    or str(params.get("waterlineSource", "")).strip() == "water")
+            rough = rough if rough > 0.0 else (1.0 if model == "pv" else 1.11 if hull and model != "water" else 1.52)
+            ref_height = float(getattr(first, "reference_height", 2.0) or 2.0)
+            body = ObjectEnv(temperature, temperature, radiation, air, first.wind, convective_scale=convective_scale, pv=pv,
+                             roughness=rough, reference_height=ref_height)
             defaults = {"leaf": 1000.0 if material.defined else 60000.0, "pv": 12000.0}
             default_capacity = defaults.get(model, 60000.0)
             if model == "water":
@@ -392,6 +425,14 @@ def _batch(seed, indices, scene, layout, outdoor_side=None):
         case = case._replace(rel_depth=layout.rel_depth[ids])
     elif isinstance(case, WallEnv):
         case = case._replace(outdoor_side=jnp.asarray(outdoor_side, dtype=jnp.int32))
+    # 2026-12-08 公式统一（规范 §1.7）：DOE-2/TARP 的 cosΣ 取面元法向 y 分量（水面 |ny|；墙板按外侧取号），同 facetrtcore.cpp
+    ny = jnp.asarray(scene.normal)[ids, 1]
+    if isinstance(case, ShellEnv):
+        cos_tilt = jnp.where(jnp.asarray(case.water) != 0, jnp.abs(ny), ny)
+        case = case._replace(body=case.body._replace(cos_tilt=cos_tilt.astype(jnp.asarray(case.body.cos_tilt).dtype)))
+    elif isinstance(case, WallEnv):
+        cos_tilt = jnp.where(jnp.asarray(case.outdoor_side) == 0, ny, -ny)
+        case = case._replace(body=case.body._replace(cos_tilt=cos_tilt.astype(jnp.asarray(case.body.cos_tilt).dtype)))
     return packed._replace(indices=ids, sunlit=case, shaded=case)
 
 
@@ -481,7 +522,8 @@ def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=Non
     urban_height = _value(urban, "buildingHeight", 0.0)
     street_width = _value(urban, "streetWidth", 0.0)
     if urban_height > 0.0 and street_width > 0.0:
-        canyon = canyon_geometry(urban_height, street_width)
+        # 2026-12-08 公式统一（规范 §1.6）：Macdonald 用 λp / λf；可选键 planAreaIndex / frontalAreaIndex，缺省 λp = 0.3、λf = λp
+        canyon = canyon_geometry(urban_height, street_width, urban.get("planAreaIndex"), urban.get("frontalAreaIndex"))
         building = np.repeat([part.kind.casefold() == "building" and record.model in ("wall", "shell")
                               for part, record in zip(mesh.parts, part_material, strict=True)], lengths)
         roles = _urban_roles(scene, layout, is_leaf, building)
@@ -493,21 +535,25 @@ def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=Non
         direct = np.interp(sample, incident.wavelength_nm, incident.direct)
         diffuse = np.interp(sample, incident.wavelength_nm, incident.diffuse)
     light = config.get("light") or {}
-    sky_temperature = np.clip(_value(light, "skyTemperature", s["param.radiation.sky_temperature"]),
-                              s["limit.sky_temperature_min"], s["limit.sky_temperature_max"])
-    use_most = bool(control.get("stabilityCorrection", False))
+    # 2026-12-08 公式统一（规范 §1.11、§1.23）：没有 skyTemperature 时不再用固定 250 K，L↓ 缺测按 Prata/Swinbank 回退；
+    # MOST 缺省开（method.stability_correction）
+    sky_temperature = (np.clip(_value(light, "skyTemperature", 0.0), s["limit.sky_temperature_min"],
+                               s["limit.sky_temperature_max"]) if "skyTemperature" in light else None)
+    use_most = bool(control.get("stabilityCorrection", s["method.stability_correction"]))
     nodes = []
     for value in weather:
         height = max(0.5, value.reference_height)
         air = FacetWeatherAir(value.air_temperature, value.pressure, value.vapor_pressure, value.wind)
         boundary = ColumnBoundary(layout.columns, layout.facet_column, layout.heat_side, layout.facet_area,
-                                  height, value.wind, atm.density, value.air_temperature, enabled=use_most)
+                                  height, value.wind, atm.density, value.air_temperature, enabled=use_most,
+                                  facet_height_above_ground=layout.height_above_ground)
         urban_node = None
         if canyon is not None:
             if height <= canyon.building_height:
                 raise ValueError("FacetEB urban reference height must exceed building height")
             urban_node = prepare_facet_canyon(scene, canyon, roles, height, value.wind, atm.density,
-                                              value.air_temperature, heat_side=layout.heat_side)
+                                              value.air_temperature, heat_side=layout.heat_side,
+                                              air_pressure=value.pressure)
         sunlit = None
         if sun_raster_size is not None:
             raster = s.section("param.facet_rt")

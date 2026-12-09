@@ -52,6 +52,66 @@
 // 对植被体元的受阳(sunlit)/阴(shaded)两个节点各求一次光合—气孔耦合（见 main 内步骤）。
 layout(local_size_x = GROUP_SIZEX) in;
 
+// 2026-12-08 公式统一（规范 §1.13）：MD12 光合在给定 Ci 下的净同化 A（umol m-2 s-1）。
+// 从 main 的 C3（Farquhar）/C4（von Caemmerer 完整模型）原样搬出，供 Ball–Berry 自洽二分反复求值。
+// Ci 单位 bar；Ag、Ja 为总同化与实际电子传输速率。C4 的根无效时返回 biochemicalMissing()。
+struct M12State
+{
+    bool c3;
+    float Vcmax, Kc, Ko, O, J, Rd, gstar, Vpmax, Kp, gbs, gam, x, alpha, Vpr;
+};
+
+float m12Net(M12State s, float Ci, out float Ag, out float Ja)
+{
+    float A;
+    if (s.c3)
+    {
+        float Cc = Ci;
+        float Wc = Cc > 0.0 ? s.Vcmax * Cc / (Cc + s.Kc * (1 + s.O / s.Ko)) : 0.0;
+        float Wj = Cc > 0.0 ? s.J*Cc / (4.5*Cc + 10.5*s.gstar) : 0.0;
+        float W = min(Wc, Wj);
+        Ag = Cc > 0.0 ? (1 - s.gstar / Cc) * W : 0.0;
+        A = Ag - s.Rd;
+        Ja = Wj > 0.0 ? clamp(s.J*W / Wj, 0.0, s.J) : 0.0;
+        return A;
+    }
+    float Cm = Ci;
+    float Rm = 0.5 * s.Rd;
+    float Vpc = s.Vpmax * Cm / (Cm + s.Kp);
+    float Vp = min(Vpc, s.Vpr);
+    float dum1 = s.alpha / 0.047;
+    float dum2 = s.Kc / s.Ko;
+    float dum3 = Vp - Rm + s.gbs*Cm;
+    float dum4 = s.Vcmax - s.Rd;
+    float dum5 = s.gbs*s.Kc*(1 + s.O / s.Ko);
+    float dum6 = s.gam*s.Vcmax;
+    float dum7 = s.x*s.J / 2. - Rm + s.gbs*Cm;
+    float dum8 = (1. - s.x)*s.J / 3.;
+    float dum9 = dum8 - s.Rd;
+    float dum10 = dum8 + s.Rd * 7 / 3;
+    float a = 1. - dum1 * dum2;
+    float b = -(dum3 + dum4 + dum5 + dum1*(dum6 + s.Rd*dum2));
+    float c = dum4*dum3 - dum6*s.gbs*s.O + s.Rd*dum5;
+    float Ac = biochemicalQuadraticRoot(a, b, c, -1.0);
+    a = 1.0 - 7.0 / 3.0 * s.gam*dum1;
+    b = -(dum7 + dum9 + s.gbs*s.gam*s.O * 7 / 3. + dum1*s.gam*dum10);
+    c = dum7*dum9 - s.gbs*s.gam*s.O*dum10;
+    float Aj = biochemicalQuadraticRoot(a, b, c, -1.0);
+    A = biochemicalFinite(Ac) && biochemicalFinite(Aj) ? min(Ac, Aj) : biochemicalMissing();
+    Ag = A + s.Rd;
+    Ja = s.J;
+    // 若 A 受 Ac 限制，由二次方程反求实际电子传输速率 Ja（系数整体乘 A，避免补偿点附近 1/A 奇异）。
+    if (biochemicalFinite(A) && A == Ac && s.J > 0.0)
+    {
+        a = s.x*(1 - s.x) / 6.0;
+        b = (1 - s.x) / 3.0 * (s.gbs*Cm - Rm - s.gbs*s.gam*s.O - A*(1 + s.alpha*s.gam / 0.047)) - s.x / 2.0 * (A + s.Rd);
+        c = (A + s.Rd)*(Rm - s.gbs*Cm - 7.0*s.gbs*s.gam*s.O / 3.0) + A*(s.Rd + A)*(1 - 7.0*s.alpha*s.gam / 3.0 / 0.047);
+        Ja = clamp(biochemicalQuadraticRoot(a, b, c, A < 0.0 ? -1.0 : 1.0), 0.0, s.J);
+    }
+    return A;
+}
+
+
 void main()
 {
 
@@ -191,8 +251,10 @@ void main()
 			// leaf-surface values left by the previous node.
 			// 叶表面水汽压 es（hPa）与 CO2 浓度 cs（ppm）：能量迭代第 0 轮用体元环境空气值，
 			// 之后沿用上一轮结果（叶表面值）。注意：RH 用叶温下的饱和水汽压归一并限制在 [0,1]。
-			float esLeaf = setting.energyIteration == 0 ? localVaporPressureHpa(bufferId0) : voxelAirs[bufferId0].es[state];
-			float csLeaf = setting.energyIteration == 0 ? localAmbientCo2Ppm(bufferId0) : voxelAirs[bufferId0].cs[state];
+			// 2026-12-08 公式统一（规范 §1.13）：Ball–Berry 自洽求解用空气水汽压与局地 CO2（叶面值在求解内部自洽），
+			// 不再读取 evapo 更新的叶面 es/cs。
+			float esLeaf = localVaporPressureHpa(bufferId0);
+			float csLeaf = localAmbientCo2Ppm(bufferId0);
 			RH = clamp(esLeaf / es_fun(Tc-273.15), 0.0, 1.0);
             // 单位换算：p(Pa)·1e-6 为 ppm 折算的分压(Pa)，再 ×1e-5 得 bar，合 p·1e-11（ppm → bar）。
             float ppmToBar = p * 1e-11;
@@ -387,112 +449,59 @@ void main()
 
 																						//---------------------------------------------------------------------------------------------------------
 																						//% Calculation of net photosynthesis
-			if (Type < 3.5)                                           // C3 species, based on Farquhar model (Farquhar et al. 1980)
-			{
-
-				// 步骤 16a（C3，Farquhar 模型）：CO2 补偿点 GSTAR、由 Ball-Berry 得胞间 Ci（下限取 GSTAR），
-				// Wc（Rubisco 限制）与 Wj（电子传递限制）取小者；Ag = (1 - GSTAR/Cc)·W，A = Ag - Rd；
-				// Ja 为实际使用的电子传输速率，用于后面的 PSII 产额（Cc>0 的保护避免除零）。
-				GSTAR = 0.5*O / SCO;                             // [bar]             CO2 compensation point in the absence of mitochondrial respiration
-				Ci = biochemicalIntercellularCO2(cs, GSTAR, leafM, RH, stress);
-				// [bar]             intercellular CO2 concentration from Ball-Berry model (Ball et al. 1987)
-				Cc = Ci;                                        // [bar]             CO2 concentration at carboxylation sites (neglecting mesophyll resistance)
-
-				Wc = Cc > 0.0 ? Vcmax * Cc / (Cc + Kc * (1 + O / Ko)) : 0.0;
-				Wj = Cc > 0.0 ? J*Cc / (4.5*Cc + 10.5*GSTAR) : 0.0;
-
-				W = min(Wc, Wj);                                // [umol/m2/s]       carboxylation rate
-				Ag = Cc > 0.0 ? (1 - GSTAR / Cc) *W : 0.0;
-				A = Ag - Rd;                                   // [umol/m2/s]       net photosynthesis rate
-				Ja = Wj > 0.0 ? clamp(J*W / Wj, 0.0, J) : 0.0;
-
-			}
-			else                                             // C4 species, based on von Caemmerer model (von Caemmerer 2000)
-			{
-				// 步骤 16b（C4，von Caemmerer 2000 完整模型）：Ci 下限 9.9e-6·p·1e-5（约 9.9 ppm 折算为 bar），
-				// Ac（酶限制）与 Aj（光限制）各自求一元二次方程（a、b、c 系数中 dum1~dum10 为复用的中间量），
-				// A 取二者较小者；两者任一无效则记缺测。
-				Ci = biochemicalIntercellularCO2(cs, 9.9e-6*(p*1e-5), leafM, RH, stress);
-				// [bar]             intercellular CO2 concentration from Ball-Berry model (Ball et al. 1987)
-				Cm = Ci;                                     // [bar]             mesophyll CO2 concentration (neglecting mesophyll resistance)
-				Rs = 0.5 * Rd;                               // [umol/m2/s]       bundle sheath mitochondrial respiration (von Caemmerer 2000)
-				Rm = Rs;                                     // [umol/m2/s]       mesophyll mitochondrial respiration
-				gam = 0.5 / SCO;                               // []                half the reciprocal of Rubisco specificity for CO2
-
-				Vpc = Vpmax * Cm / (Cm + Kp);                     // [umol/m2/s]       PEP carboxylation rate under limiting CO2 (saturating PEP)
-				Vp = min(Vpc, Vpr);                            // [umol/m2/s]       PEP carboxylation rate
-
-															// Complete model proposed by von Caemmerer (2000)
-				dum1 = alpha / 0.047;                           // dummy variables, to reduce computation time
-				dum2 = Kc / Ko;
-				dum3 = Vp - Rm + gbs*Cm;
-				dum4 = Vcmax - Rd;
-				dum5 = gbs*Kc*(1 + O / Ko);
-				dum6 = gam*Vcmax;
-				dum7 = x*J / 2. - Rm + gbs*Cm;
-				dum8 = (1. - x)*J / 3.;
-				dum9 = dum8 - Rd;
-				dum10 = dum8 + Rd * 7 / 3;
-
-				a = 1. - dum1 * dum2;
-				b = -(dum3 + dum4 + dum5 + dum1*(dum6 + Rd*dum2));
-				c = dum4*dum3 - dum6*gbs*O + Rd*dum5;
-				Ac = biochemicalQuadraticRoot(a, b, c, -1.0);
-
-				a = 1.0 - 7.0 / 3.0 * gam*dum1;
-				b = -(dum7 + dum9 + gbs*gam*O * 7 / 3. + dum1*gam*dum10);
-				c = dum7*dum9 - gbs*gam*O*dum10;
-				Aj = biochemicalQuadraticRoot(a, b, c, -1.0);
-
-				A = biochemicalFinite(Ac) && biochemicalFinite(Aj) ? min(Ac, Aj) : biochemicalMissing();
-				Ag = A + Rd;                                                            // [umol/m2/s]       gross photosynthesis
-
-				Ja = J;                                      // [umole-/m2/s]     actual electron transport rate, CO2-limited
-
-
-				// 若 A 受 Ac 限制，需重新由二次方程反求实际电子传输速率 Ja（上限不超过 J）；
-				// 系数已整体乘以 A，避免补偿点附近 1/A 奇异（见下方原注释）。
-				if (biochemicalFinite(A) && A == Ac && J > 0.0)
-				{
-
-					// ind=A==Ac;
-                    // Multiply the whole polynomial by A before solving. This
-                    // removes the artificial 1/A singularity at compensation.
-					a = x*(1 - x) / 6.0;
-					b = (1 - x) / 3.0 * (gbs*Cm - Rm - gbs*gam*O - A*(1 + alpha*gam / 0.047)) - x / 2.0 * (A + Rd);
-					c = (A + Rd)*(Rm - gbs*Cm - 7.0*gbs*gam*O / 3.0) + A*(Rd + A)*(1 - 7.0*alpha*gam / 3.0 / 0.047);
-					Ja = clamp(biochemicalQuadraticRoot(a, b, c, A < 0.0 ? -1.0 : 1.0), 0.0, J);
-
+			// 步骤 16（2026-12-08 公式统一，规范 §1.13）：Ball–Berry 自洽求解，与 Collatz 路径、FacetEB MD12、STREAM 同一做法：
+			//   叶面水汽压 e_s = (gb·ea + gs·ei)/(gb + gs)、叶面 CO2 Cs = Ca − 1.37A/gb、gs = g0 + m·胁迫·A·RH_s/Cs，
+			//   对 Ci（ppm）在 [Ci_min, Ca] 上二分（共用库 ue_bbCiTarget / ue_bbBisectUpdate，最多 UE_BB_MAX_ITERATIONS 次）；
+			//   Ci 下限保持 MD12 原值（C3：Γ*；C4：9.9 ppm），g0 = leafBio.BallBerry（原 MD12 路径无 g0）。
+			//   原为 Ci = Cs(1 − 1.6/(m·RH·胁迫)) 闭式，Cs、RH 取 evapo 更新的叶面值。
+			M12State m12;
+			m12.c3 = Type < 3.5;
+			m12.Vcmax = Vcmax; m12.Kc = Kc; m12.Ko = Ko; m12.O = O; m12.J = J; m12.Rd = Rd;
+			m12.gstar = 0.5*O / SCO;
+			m12.Vpmax = Type < 3.5 ? 0.0 : Vpmax; m12.Kp = Type < 3.5 ? 1.0 : Kp;
+			m12.gbs = Type < 3.5 ? 0.0 : gbs; m12.gam = 0.5 / SCO;
+			m12.x = Type < 3.5 ? 0.0 : x; m12.alpha = Type < 3.5 ? 0.0 : alpha; m12.Vpr = Type < 3.5 ? 0.0 : Vpr;
+			float caPpm = max(csLeaf, 1.0e-3);
+			float lowerPpm = Type < 3.5 ? m12.gstar / ppmToBar : 9.9;
+			float ciMinPpm = clamp(lowerPpm / caPpm, 0.0, 0.99) * caPpm;
+			float slopeBB = leafM * stress;
+			float g0 = max(leafBios[bioId].BallBerry, 0.0);
+			float eiLeaf = es_fun(Tc - 273.15);
+			float gbLeaf = ue_velocityToMolar(2.0 / max(voxelRaas[bufferId0].raa, 1.0), rhoa);
+			bool photosynthesizing = !(Q == 0.0 || J == 0.0 || leafM == 0.0 || stress == 0.0 || csLeaf == 0.0);
+			float ciPpmSolve = caPpm;
+			if (photosynthesizing) {
+				float aCa = m12Net(m12, caPpm * ppmToBar, Ag, Ja);
+				if (biochemicalFinite(aCa) && aCa > 0.0) {
+					float lower = ciMinPpm, upper = caPpm;
+					for (int i = 0; i < UE_BB_MAX_ITERATIONS; ++i) {
+						ciPpmSolve = 0.5 * (lower + upper);
+						float aTry = m12Net(m12, ciPpmSolve * ppmToBar, Ag, Ja);
+						if (!biochemicalFinite(aTry)) aTry = 0.0;
+						if (ue_bbBisectUpdate(ciPpmSolve, ue_bbCiTarget(aTry, caPpm, gbLeaf, esLeaf, eiLeaf, g0, slopeBB, ciMinPpm),
+						                      lower, upper)) break;
+					}
 				}
-
-
-				// Simplified model (von Caemmerer 2000), should be chosen ONLY if computation times are excessive
-				//        dum3  =  Vp-Rm+gbs*Cm;
-				//        dum4  =  Vcmax-Rd;
-				//        dum7  =  x*J/2. - Rm + gbs*Cm;
-				//        dum8  =  (1.-x)*J/3.;
-				//        dum9  =  dum8 - Rd;
-				//
-				//        Ac    = min(dum3,dum4);                          // [umol/m2/s]       light saturated CO2 assimilation rate
-				//        Aj    = min(dum7,dum9);                          // [umol/m2/s]       light-limited CO2 assimilation rate
-				//
-				//        A     = min(Ac,Aj);                              // [umol/m2/s]       net photosynthesis rate
-				//        Ja  = J * A/ Aj;                               // [umole-/m2/s]     actual electron transport rate (simple empirical formulation based on results)
-
 			}
+			Ci = ciPpmSolve * ppmToBar;
+			A = m12Net(m12, Ci, Ag, Ja);
+			GSTAR = m12.gstar;
 
             // Closed stomata and darkness have zero gross assimilation while
             // mitochondrial respiration continues. This also covers qLs=0.
             // 步骤 17：黑暗或气孔关闭等极端情形的统一处理：总同化为 0、净同化 = -Rd（呼吸仍进行）。
-            if(Q == 0.0 || J == 0.0 || leafM == 0.0 || RH == 0.0 || stress == 0.0 || cs == 0.0)
+            if(!photosynthesizing)
             {
                 Ag = 0.0;
                 A = -Rd;
                 Ja = 0.0;
             }
-            // 步骤 18：由 cs、Ci 和净同化 A 反推叶片阻抗 rss（A<=0 时取 625000 的大阻抗，
-            // 单位为 s m-1，待核对）；ciPpm 为胞间 CO2 折回 ppm，供后续步骤写回 voxelAirs。
-            rss = biochemicalResistance(cs, Ci, A, rhoa, Mair, p);
+            // 步骤 18：自洽求解的收尾（Cs、gs，A > 0 时 gs ≥ 1.6A/(Cs − Ci_min)），摩尔导度 → 阻抗 [1, 625000] s m-1。
+            cs = ue_leafSurfaceCO2(caPpm, biochemicalFinite(A) ? A : 0.0, gbLeaf);
+            float gsLeaf = ue_bbStomatalConductance(biochemicalFinite(A) ? A : 0.0, cs, gbLeaf, esLeaf, eiLeaf, g0, slopeBB);
+            if (biochemicalFinite(A) && A > 0.0) gsLeaf = max(gsLeaf, 1.6 * A / max(cs - ciMinPpm, 1.0e-3));
+            float velocity = ue_molarToVelocity(max(gsLeaf, 0.0), rhoa);
+            rss = velocity > 0.0 ? clamp(1.0 / velocity, 1.0, 625000.0) : 625000.0;
             float ciPpm = Ci / ppmToBar;
             // 步骤 19：结果有效性检查：先检查中间速率（ratesValid），再检查输出（resultValid）。
             // 任何一项非有限或越界，Ag、A、Ci、ciPpm、rss 全部置缺测（NaN），避免把假的碳通量传给下游。

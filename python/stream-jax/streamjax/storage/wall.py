@@ -117,7 +117,8 @@ class WallSlab(NamedTuple):
 def make_slab(thickness, conductivity, capacity, indoor_k=None, indoor_coefficient=None, *, variant="fe",
               settings=None) -> WallSlab:
     """Wall slab from per-layer arrays (scalars broadcast). ``indoor_k`` / ``indoor_coefficient`` default to
-    ``param.wall.indoor_temperature_default`` (295.15 K) / ``param.wall.indoor_coefficient_default`` (8 W m-2 K-1)."""
+    ``param.wall.indoor_temperature_default`` (297.15 K) / ``param.wall.indoor_coefficient_default`` (7.69 W m-2 K-1;
+    2026-12-08 公式统一（规范 §1.18）：Robin 边界 h_in = 7.69，ISO 6946 Rsi = 0.13，原 8)."""
     s = resolve(variant, settings, ("fe",), "make_slab")
     if indoor_k is None:
         indoor_k = s["param.wall.indoor_temperature_default"]

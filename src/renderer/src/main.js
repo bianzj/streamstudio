@@ -34,6 +34,7 @@ import { getLocale, startLocalization, t } from './i18n.js'
 import { createDemHeightSampler, invalidateImageTextures, loadXmlScene, sceneTerrainHeight, setProjectImageUrl, updateSceneDynamics } from './scene-loader.js'
 import { createVehicleBodyMaterial, VEHICLE_PAINT_COLORS, VEHICLE_SEAT_TYPES, VEHICLE_SPECTRA, splitVehicleObj, vehicleEngineDefaults, vehicleInteriorDefaults, vehicleMeshBinding, vehiclePaintSpectrumName } from './project-schema.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from './energy-convergence.js'
+import { SCENE_FALLBACKS, SKY_TEMPERATURE, FORMULA_DEFAULTS, tirReflectanceFallback } from './param-defaults.js'
 import { autoRadiationMaxSteps, BUILTIN_METEO_PATH, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
 import { createStreamWorkspace } from './stream/workspace.js'
 import { validateProject } from './project-schema.js'
@@ -261,19 +262,20 @@ function projectModeFromXml(content, fallback = state.mode) {
 function parseMaterialNode(node) {
   const type = node.tagName === 'leafBio' ? 'Vegetation' : node.tagName === 'waterSet' ? 'Water' : 'Soil'
   let params
+  // 2026-12-08 参数统一：导入旧 XML 时缺标签的回退值取 param-defaults.js（与 project-schema.js 写出和引擎缺键回退相同）。
   if (type === 'Vegetation') {
     params = {
-      Vcmax: Number(xmlValue(node, 'Vcmax', 80)), m: Number(xmlValue(node, 'm', 9)),
+      Vcmax: Number(xmlValue(node, 'Vcmax', SCENE_FALLBACKS.vcmax25)), m: Number(xmlValue(node, 'm', SCENE_FALLBACKS.ballBerryM)),
       BallBerry: Number(xmlValue(node, 'BallBerry', 0.01)), Type: Number(xmlValue(node, 'Type', 3)),
-      kV: Number(xmlValue(node, 'kV', 0.6396)), Rdparam: Number(xmlValue(node, 'Rdparam', 0.015)),
+      kV: Number(xmlValue(node, 'kV', 0.6396)), Rdparam: Number(xmlValue(node, 'Rdparam', SCENE_FALLBACKS.darkRespiration)),
       Tparam: xmlValue(node, 'Tparam', '0.2,0.3,288,313,328'), Tyear: Number(xmlValue(node, 'Tyear', 25)),
       beta: Number(xmlValue(node, 'beta', 0.507)), kNPQs: Number(xmlValue(node, 'kNPQs', 0)),
-      qLs: Number(xmlValue(node, 'qLs', 1)), stressfactor: Number(xmlValue(node, 'stressfactor', 1)), Tcor: Number(xmlValue(node, 'Tcor', 0))
+      qLs: Number(xmlValue(node, 'qLs', 1)), stressfactor: Number(xmlValue(node, 'stressfactor', 1)), Tcor: Number(xmlValue(node, 'Tcor', SCENE_FALLBACKS.tcor))
     }
   } else if (type === 'Water') {
     params = {
       rss: Number(xmlValue(node, 'rss', 0)), heatCapacity: Number(xmlValue(node, 'heatCapacity', 4186000)),
-      mixingDepth: Number(xmlValue(node, 'mixingDepth', 0.5)), evaporationCoefficient: Number(xmlValue(node, 'evaporationCoefficient', 1)),
+      mixingDepth: Number(xmlValue(node, 'mixingDepth', SCENE_FALLBACKS.waterMixingDepth)), evaporationCoefficient: Number(xmlValue(node, 'evaporationCoefficient', 1)),
       brdfModel: ['1', 'coxmunk', 'cox-munk'].includes(xmlValue(node, 'brdfModel', 'CoxMunk').toLowerCase()) ? 1 : 0,
       refractiveIndex: Number(xmlValue(node, 'refractiveIndex', 1.333)), slopeVariance: Number(xmlValue(node, 'slopeVariance', 0)),
       diffuseFraction: Number(xmlValue(node, 'diffuseFraction', 0.02))
@@ -284,15 +286,19 @@ function parseMaterialNode(node) {
     if (waterInitial === 'fixed') params.initialTemperature = Number(xmlValue(node, 'waterInitialTemperature', 20))
   } else {
     params = {
-      method: Number(xmlValue(node, 'method', 2)), rss: Number(xmlValue(node, 'rss', 2000)),
-      cs: Number(xmlValue(node, 'cs', 1180)), rhos: Number(xmlValue(node, 'rhos', 1800)),
-      lambdas: Number(xmlValue(node, 'lambdas', 1.55)), Tsoil: Number(xmlValue(node, 'Tsoil', 25)),
-      SMC: Number(xmlValue(node, 'SMC', 25)), Satwater: Number(xmlValue(node, 'Satwater', 0.45))
+      method: Number(xmlValue(node, 'method', 2)), rss: Number(xmlValue(node, 'rss', SCENE_FALLBACKS.soilResistance)),
+      cs: Number(xmlValue(node, 'cs', SCENE_FALLBACKS.soilSpecificHeat)), rhos: Number(xmlValue(node, 'rhos', SCENE_FALLBACKS.soilDensity)),
+      lambdas: Number(xmlValue(node, 'lambdas', SCENE_FALLBACKS.soilConductivity)), Tsoil: Number(xmlValue(node, 'Tsoil', 25)),
+      SMC: Number(xmlValue(node, 'SMC', SCENE_FALLBACKS.soilMoisturePercent)), Satwater: Number(xmlValue(node, 'Satwater', SCENE_FALLBACKS.saturatedMoisture))
     }
+    // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤阻抗 / 热物性方法（XML 写了才带入；缺省 sellers / johansen）。
+    if (xmlValue(node, 'rssMethod', '').trim()) params.rssMethod = xmlValue(node, 'rssMethod', '').trim() === 'constant' ? 'constant' : 'sellers'
+    if (xmlValue(node, 'thermalMethod', '').trim()) params.thermalMethod = xmlValue(node, 'thermalMethod', '').trim() === 'constant' ? 'constant' : 'johansen'
     if (xmlValue(node, 'wallMode', '') === 'wall') Object.assign(params, {
-      wallMode: 'wall', thickness: Number(xmlValue(node, 'thickness', 0.2)),
-      indoorTemperature: Number(xmlValue(node, 'indoorTemperature', 22)),
-      indoorHeatTransferCoefficient: Number(xmlValue(node, 'indoorHeatTransferCoefficient', 8))
+      wallMode: 'wall', thickness: Number(xmlValue(node, 'thickness', SCENE_FALLBACKS.wallThickness)),
+      indoorTemperature: Number(xmlValue(node, 'indoorTemperature', SCENE_FALLBACKS.wallIndoorTemperature)),
+      // 2026-12-08 公式统一（规范 §1.18）：缺键回退 8 → 7.69。
+      indoorHeatTransferCoefficient: Number(xmlValue(node, 'indoorHeatTransferCoefficient', SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient))
     })
     if (params.wallMode === 'wall' && xmlValue(node, 'wallLayers', '').trim()) params.layers = parseWallLayers(xmlValue(node, 'wallLayers', ''))
     // FacetEB ship hull options (soilSet of a Ship material).
@@ -441,7 +447,7 @@ function parseXml(content, mode = state.mode) {
   const spectra = [...doc.querySelectorAll('Attribute Spectral spectral')].map((node) => ({
     name: node.getAttribute('name') || 'spectral', model: node.getAttribute('type') || 'custom',
     reflectance: xmlValue(node, 'reflectance', '0.20'), transmittance: xmlValue(node, 'transmittance', '0.0'),
-    refTir: Number(xmlValue(node, 'ref_TIR', 0.05)), tauTir: Number(xmlValue(node, 'tau_TIR', 0)), fileName: xmlValue(node, 'spectral_file', ''),
+    refTir: Number(xmlValue(node, 'ref_TIR', tirReflectanceFallback(node.getAttribute('type')))), tauTir: Number(xmlValue(node, 'tau_TIR', SCENE_FALLBACKS.tirTransmittance)), fileName: xmlValue(node, 'spectral_file', ''),
     refTirWet: xmlValue(node, 'ref_TIR_wet', '') === '' ? undefined : Number(xmlValue(node, 'ref_TIR_wet')),
     specular: normalizeSpecular({ enabled: xmlValue(node, 'specularEnabled', '0'), fraction: xmlValue(node, 'specularFraction', 0.5), roughness: xmlValue(node, 'specularRoughness', 0.25) }),
     physicalTexture: {
@@ -452,7 +458,7 @@ function parseXml(content, mode = state.mode) {
     },
     params: node.getAttribute('type') === 'Liberty'
       ? Object.fromEntries(LIBERTY_FIELDS.map(({ key, value }) => [key, Number(xmlValue(node, key, value))]))
-      : { Cab: Number(xmlValue(node, 'Cab', 40)), Cw: Number(xmlValue(node, 'Cw', 0.01)), Cdm: Number(xmlValue(node, 'Cdm', 0.01)), Cs: Number(xmlValue(node, 'Cs', 0)), N: Number(xmlValue(node, 'N', 1.5)), SMC: Number(xmlValue(node, 'SMC', 25)), BSMBrightness: Number(xmlValue(node, 'BSMBrightness', 0.5)), BSMlat: Number(xmlValue(node, 'BSMlat', 25)), BSMlon: Number(xmlValue(node, 'BSMlon', 45)) }
+      : { Cab: Number(xmlValue(node, 'Cab', 40)), Cw: Number(xmlValue(node, 'Cw', 0.01)), Cdm: Number(xmlValue(node, 'Cdm', 0.01)), Cs: Number(xmlValue(node, 'Cs', 0)), N: Number(xmlValue(node, 'N', 1.5)), SMC: Number(xmlValue(node, 'SMC', SCENE_FALLBACKS.soilMoisturePercent)), BSMBrightness: Number(xmlValue(node, 'BSMBrightness', SCENE_FALLBACKS.soilBrightness)), BSMlat: Number(xmlValue(node, 'BSMlat', SCENE_FALLBACKS.soilLatitude)), BSMlon: Number(xmlValue(node, 'BSMlon', SCENE_FALLBACKS.soilLongitude)) }
   }))
   // 热预设：给定向阳/背阴温度（缺省 305 / 295，单位推测为 K，待核对）。
   const thermals = [...doc.querySelectorAll('Attribute Thermal thermal')].map((node) => ({ name: node.getAttribute('name') || 'temperature', sunlitTemperature: Number(xmlValue(node, 'sunlitTemperature', 305)), shadedTemperature: Number(xmlValue(node, 'shadedTemperature', 295)) }))
@@ -569,11 +575,15 @@ function parseXml(content, mode = state.mode) {
       temperatureTolerance: Number(xmlValue(doc, 'Control temperatureTolerance', base.control.temperatureTolerance)),
       maxUnconvergedFraction: Number(xmlValue(doc, 'Control maxUnconvergedFraction', DEFAULT_MAX_UNCONVERGED_FRACTION)),
       temperatureRelaxation: Number(xmlValue(doc, 'Control temperatureRelaxation', base.control.temperatureRelaxation)),
-      stabilityCorrection: xmlValue(doc, 'Control stabilityCorrection', '0') === '1',
+      // 2026-12-08 公式统一（规范 §1.23）：XML 缺 stabilityCorrection 时按开（与引擎缺键相同），只有显式 0 为中性。
+      stabilityCorrection: Number(xmlValue(doc, 'Control stabilityCorrection', FORMULA_DEFAULTS.stabilityCorrection ? '1' : '0')) > 0.5,
       ...(doc.querySelector('Control urbanBuildingHeight, Control urbanStreetWidth') ? {
         urbanAerodynamics: {
           buildingHeight: Number(xmlValue(doc, 'Control urbanBuildingHeight', '0')),
-          streetWidth: Number(xmlValue(doc, 'Control urbanStreetWidth', '0'))
+          streetWidth: Number(xmlValue(doc, 'Control urbanStreetWidth', '0')),
+          // 2026-12-08 公式统一（规范 §1.6）：可选 Macdonald λp、λf（缺省不写 = 引擎回退 0.3 / λp）。
+          ...(Number(xmlValue(doc, 'Control urbanPlanAreaIndex', '-1')) > 0 ? { planAreaIndex: Number(xmlValue(doc, 'Control urbanPlanAreaIndex', '-1')) } : {}),
+          ...(Number(xmlValue(doc, 'Control urbanFrontalAreaIndex', '-1')) > 0 ? { frontalAreaIndex: Number(xmlValue(doc, 'Control urbanFrontalAreaIndex', '-1')) } : {})
         }
       } : {}),
       soilTemperatureMethod: Math.max(0, Math.min(2, Math.round(Number(xmlValue(
@@ -2575,8 +2585,12 @@ function physicalValues(item) {
   if (item.energyModel === 'membrane') return [['模型', '双面薄膜'], ['面热容', p.heatCapacityPerArea], ['对流倍率', p.convectiveScale], ['蒸腾', '关闭']]
   if (item.type === 'Vegetation') return [['Vcmax', p.Vcmax], ['BallBerry', p.BallBerry], ['kV', p.kV], ['Rd', p.Rdparam], ['Tyear', p.Tyear], ['胁迫', p.stressfactor]]
   if (item.type === 'Water') return [['辐射模型', Number(p.brdfModel) === 1 ? 'Cox–Munk' : 'Lambert'], ['折射率', p.refractiveIndex], ['坡度方差', Number(p.slopeVariance) > 0 ? p.slopeVariance : '随风速'], ['漫反射比例', p.diffuseFraction], ['rss', p.rss], ['热容', p.heatCapacity], ['混合深度', p.mixingDepth], ['蒸发系数', p.evaporationCoefficient], ['初始水温', p.initialTemperatureMode === 'dailyMeanAir' ? '首日平均气温' : p.initialTemperatureMode === 'fixed' ? `${p.initialTemperature ?? 20} ℃` : '首节点气温']]
-  return [['rss', p.rss], ['热容', p.cs], ['密度', p.rhos], ['导热率', p.lambdas], ['SMC', p.SMC], ['饱和量', p.Satwater],
-    ...(p.wallMode === 'wall' ? [['墙体模式', `${Array.isArray(p.layers) && p.layers.length ? `${p.layers.length} 层构造 ${p.layers.reduce((sum, layer) => sum + Number(layer.thickness || 0), 0).toFixed(3)} m` : `墙体 ${p.thickness ?? 0.2} m`}，室内 ${p.indoorTemperature ?? 22} ℃，h=${p.indoorHeatTransferCoefficient ?? 8}`]] : []),
+  // 2026-12-08 公式统一：土壤显示阻抗 / 热物性方法（sellers、johansen 时 rss、λ、cs·rhos 不生效）；非土壤物体显示 DOE-2 R_f。
+  const soilMethodRows = item.type === 'Soil'
+    ? [['阻抗方法', p.rssMethod === 'constant' ? '常数 rss' : 'Sellers（随含水量）'], ['热物性方法', p.thermalMethod === 'constant' ? '常数 λ、cs·rhos' : 'Johansen（随含水量）']]
+    : (Number(p.roughnessMultiplier) > 0 ? [['DOE-2 R_f', p.roughnessMultiplier]] : [])
+  return [['rss', p.rss], ['热容', p.cs], ['密度', p.rhos], ['导热率', p.lambdas], ['SMC', p.SMC], ['饱和量', p.Satwater], ...soilMethodRows,
+    ...(p.wallMode === 'wall' ? [['墙体模式', `${Array.isArray(p.layers) && p.layers.length ? `${p.layers.length} 层构造 ${p.layers.reduce((sum, layer) => sum + Number(layer.thickness || 0), 0).toFixed(3)} m` : `墙体 ${p.thickness ?? 0.2} m`}，室内 ${p.indoorTemperature ?? 22} ℃，h=${p.indoorHeatTransferCoefficient ?? SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient}`]] : []),
     ...(item.type === 'Ship' && Number(p.speed) > 0 ? [['航速', `${p.speed} m/s`]] : []),
     ...(item.type === 'Ship' && shipValueGiven(p.waterlineHeight) ? [['水线', `${p.waterlineHeight} m，水侧 h=${p.waterHeatTransferCoefficient ?? 500}，水温 ${shipValueGiven(p.waterTemperature) ? `${p.waterTemperature} ℃` : '场景水体'}`]] : []),
     ...(item.type === 'Ship' && !shipValueGiven(p.waterlineHeight) && p.waterlineSource === 'water' ? [['水线', `场景水面${Number(p.waterlineOffset) ? ` ${p.waterlineOffset > 0 ? '+' : ''}${p.waterlineOffset} m` : ''}（吃水），水侧 h=${p.waterHeatTransferCoefficient ?? 500}`]] : []),
@@ -2812,7 +2826,7 @@ function renderInspector() {
     // 分支 light：太阳位置与辐照条件。EB 模式显示气象短波直散拆分；
     // RT 模式显示地表水平短波总辐照（仅影响热红外波段的太阳反射绝对量）。
     html = `<div class="property-group"><h3>太阳位置</h3>${field('太阳天顶角', inputUnit('sunZenith', c.light.zenith, '°', 'type="number" min="0" max="90"'))}${field('太阳方位角', inputUnit('sunAzimuth', c.light.azimuth, '°', 'type="number" min="0" max="360"'))}</div>
-      <div class="property-group"><h3>辐照条件</h3>${field('直射比例', `<div class="range-wrap"><input class="range" id="directLight" type="range" min="0" max="1" step="0.01" value="${c.light.direct}"><span class="range-value" id="directValue">${c.light.direct.toFixed(2)}</span></div>`)}${field('漫射比例', `<div class="range-wrap"><input class="range" id="diffuseLight" type="range" min="0" max="1" step="0.01" value="${c.light.diffuse}"><span class="range-value" id="diffuseValue">${c.light.diffuse.toFixed(2)}</span></div>`)}${field('天空温度', inputUnit('skyTemperature', c.light.skyTemperature, 'K', 'type="number"'))}<div class="notice">漫射比例自动 = 1 − 直射比例。</div>${['eVoxelEB', 'eFacetEB'].includes(state.mode) ? `${field('气象短波直散拆分', `<select class="select" id="diffuseFractionMode"><option value="erbs" ${c.light.diffuseFractionMode === 'erbs' ? 'selected' : ''}>逐节点（实测列或 Erbs 模型）</option><option value="fixed" ${c.light.diffuseFractionMode !== 'erbs' ? 'selected' : ''}>固定为上面的直射比例（旧工程兼容）</option></select>`)}<div class="notice">逐节点：气象文件第 8、9 列给出水平直射与散射短波（W/m²）时按其比例拆分 Rin；否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 求散射份额（晴天正午 kt≈0.75 时散射约 0.18）；夜间与太阳高度 < 1° 全部按漫射。固定：全时段用直射比例。运行日志每个节点打印所用直射份额（SHORTWAVE_SPLIT）。</div>` : ''}${['eRaytracing', 'eVoxelRT', 'eFacetRT'].includes(state.mode) ? `${field('地表水平短波总辐照', inputUnit('shortwaveIrradiance', c.light.shortwaveIrradiance ?? 0, 'W/m²', 'type="number" min="0" max="2000" step="10"'))}<div class="notice">只用于 2.5–6 µm 热红外波段的太阳反射绝对量（按上面的直射/漫射比例拆分）；0 = 默认（${state.mode === 'eFacetRT' ? '700·cosθs + 50 W/m²' : '晴空 Haurwitz 公式'}）。可见光–短波红外输出是归一化反射率，不受影响。</div>` : ''}</div>${builtinNotice()}`
+      <div class="property-group"><h3>辐照条件</h3>${field('直射比例', `<div class="range-wrap"><input class="range" id="directLight" type="range" min="0" max="1" step="0.01" value="${c.light.direct}"><span class="range-value" id="directValue">${c.light.direct.toFixed(2)}</span></div>`)}${field('漫射比例', `<div class="range-wrap"><input class="range" id="diffuseLight" type="range" min="0" max="1" step="0.01" value="${c.light.diffuse}"><span class="range-value" id="diffuseValue">${c.light.diffuse.toFixed(2)}</span></div>`)}${field('天空温度', inputUnit('skyTemperature', c.light.skyTemperature, 'K', `type="number" min="${SKY_TEMPERATURE.min}" max="${SKY_TEMPERATURE.max}" title="有效范围 ${SKY_TEMPERATURE.min}–${SKY_TEMPERATURE.max} K，缺省 ${SKY_TEMPERATURE.default} K；仅无气象的 RT 模式使用，EB 由气象 L↓ 推出"`))}<div class="notice">漫射比例自动 = 1 − 直射比例。天空温度仅用于无气象的 RT 模式（L↓ = σT⁴）；EB 模式的天空温度由气象向下长波 L↓ 推出 T = (L↓/σ)^¼，L↓ 缺测时按晴空 Prata 1996 / Swinbank 估算（2026-12-08 公式统一）。</div>${['eVoxelEB', 'eFacetEB'].includes(state.mode) ? `${field('气象短波直散拆分', `<select class="select" id="diffuseFractionMode"><option value="erbs" ${c.light.diffuseFractionMode === 'erbs' ? 'selected' : ''}>逐节点（实测列或 Erbs 模型）</option><option value="fixed" ${c.light.diffuseFractionMode !== 'erbs' ? 'selected' : ''}>固定为上面的直射比例（旧工程兼容）</option></select>`)}<div class="notice">逐节点：气象文件第 8、9 列给出水平直射与散射短波（W/m²）时按其比例拆分 Rin；否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 求散射份额（晴天正午 kt≈0.75 时散射约 0.18）；夜间与太阳高度 < 1° 全部按漫射。固定：全时段用直射比例。运行日志每个节点打印所用直射份额（SHORTWAVE_SPLIT）。</div>` : ''}${['eRaytracing', 'eVoxelRT', 'eFacetRT'].includes(state.mode) ? `${field('地表水平短波总辐照', inputUnit('shortwaveIrradiance', c.light.shortwaveIrradiance ?? 0, 'W/m²', 'type="number" min="0" max="2000" step="10"'))}<div class="notice">只用于 2.5–6 µm 热红外波段的太阳反射绝对量（按上面的直射/漫射比例拆分）；0 = 默认（晴空 Haurwitz 公式 1098·cosθs·exp(−0.057/cosθs)）。可见光–短波红外输出是归一化反射率，不受影响。</div>` : ''}</div>${builtinNotice()}`
   } else if (state.panel === 'sensor') {
     // 分支 sensor：观测方向、采样方式、成像参数；中心投影时额外显示位置/视场角/航点巡航。
     // 步骤 1：预览巡航位置（最多 8 个；更多时只列前 5 个和最后 2 个，中间用省略号）。
@@ -2981,19 +2995,21 @@ function renderInspector() {
     const spectralAcceleration = field('光谱加速宽度', inputUnit('spectralAccelerationWidth', c.control.spectralAccelerationWidth ?? 100, 'nm', 'type="number" min="1" max="1000" step="1"'))
     // RT–EB 耦合说明：VoxelEB 与 FacetEB 的迭代上限和收敛判据不同，具体数值以下面文字为准（待核对与引擎一致）。
     const couplingNotice = state.mode === 'eVoxelEB'
-      ? '默认100 nm。直射逐波段积分，漫射与多次散射按窗口内辐照度加权的平均光学属性求解。温度迭代由引擎自动控制（最多 50 次，逐步减小步长），收敛判据为全部体元能量残差 < 2 W/m²。大气稳定度选 Monin–Obukhov 时，按场景显热与地面柱 u* 在迭代中更新 Obukhov 长度（-5 ≤ z/L ≤ 1）并重算气动阻抗，同时要求 z/L 收敛；中性大气与旧版逐位一致。'
+      ? '默认100 nm。直射逐波段积分，漫射与多次散射按窗口内辐照度加权的平均光学属性求解。温度迭代由引擎自动控制（最多 50 次，逐步减小步长），收敛判据为全部体元能量残差 < 2 W/m²。大气稳定度选 Monin–Obukhov（默认）时，按场景显热与地面柱 u* 在迭代中更新 Obukhov 长度（-5 ≤ z/L ≤ 1）并重算气动阻抗，同时要求 z/L 收敛；不论是否开稳定度修正，都按场景平均显热更新 Deardorff 阵风速度 w*（静风暖面的交换由它提供，2026-12-08 公式统一）。'
       : '默认100 nm。短波净辐射按窗口分别积分直射和漫射，并使用窗口加权光学属性求解后累加；最终影像对传感器选定波段逐个独立求解，不进行输出波段插值。收敛判据：能量残差 ≥ 2 W/m² 的面元 < 0.1%，且任一面元的温度等效残差 ≤ 0.5 K；未收敛节点会在运行质量中标出。'
-    // FacetEB 与 VoxelEB 共用 control.stabilityCorrection；字段缺失 = 中性（旧工程兼容）。
-    const stabilityControl = field('大气稳定度', `<select class="select" id="stabilityCorrection"><option value="1" ${c.control.stabilityCorrection === true ? 'selected' : ''}>Monin–Obukhov 修正</option><option value="0" ${c.control.stabilityCorrection !== true ? 'selected' : ''}>中性大气（旧工程兼容）</option></select>`)
+    // FacetEB 与 VoxelEB 共用 control.stabilityCorrection。2026-12-08 公式统一（规范 §1.23）：缺省开（字段缺失也按开），
+    // 只有显式选“中性大气”才关闭。
+    const stabilityOn = c.control.stabilityCorrection !== false
+    const stabilityControl = field('大气稳定度', `<select class="select" id="stabilityCorrection"><option value="1" ${stabilityOn ? 'selected' : ''}>Monin–Obukhov 修正（默认）</option><option value="0" ${stabilityOn ? '' : 'selected'}>中性大气</option></select>`)
     const facetCouplingControls = state.mode === 'eVoxelEB'
       ? stabilityControl
       : state.mode === 'eFacetEB'
       ? `${stabilityControl}${field('最大耦合迭代', `<input class="input" id="couplingIterations" type="number" min="1" max="100" value="${escapeHtml(c.control.couplingIterations)}">`)}${field('温度松弛系数', `<input class="input" id="temperatureRelaxation" type="number" min="0.05" max="1" step="0.05" value="${escapeHtml(c.control.temperatureRelaxation)}">`)}`
       : ''
     const canyon = c.control.urbanAerodynamics
-    const canyonControls = canyon ? `${field('平均建筑高度', inputUnit('urbanBuildingHeight', canyon.buildingHeight, 'm', 'type="number" min="0.01" step="any"'))}${field('代表街宽', inputUnit('urbanStreetWidth', canyon.streetWidth, 'm', 'type="number" min="0.01" step="any"'))}<div class="notice">气象风速参考高度须高于平均建筑高度。</div>` : ''
+    const canyonControls = canyon ? `${field('平均建筑高度', inputUnit('urbanBuildingHeight', canyon.buildingHeight, 'm', 'type="number" min="0.01" step="any"'))}${field('代表街宽', inputUnit('urbanStreetWidth', canyon.streetWidth, 'm', 'type="number" min="0.01" step="any"'))}${field('平面面积指数 λp（可选）', inputUnit('urbanPlanAreaIndex', canyon.planAreaIndex ?? '', '0–1', 'type="number" min="0" max="0.99" step="0.01" placeholder="自动"'))}${field('迎风面积指数 λf（可选）', inputUnit('urbanFrontalAreaIndex', canyon.frontalAreaIndex ?? '', '', 'type="number" min="0" step="0.01" placeholder="自动"'))}<div class="notice">气象风速参考高度须高于平均建筑高度。零平面位移 d 与粗糙度 z0 按 Macdonald et al. (1998)：d/h = 1 + 4.43^(−λp)(λp − 1)，z0 由 λp、λf 给出（2026-12-08 公式统一，原 d = 2h/3、z0 = h/10）。λp 为建筑占地面积比（0–1），λf 为迎风立面面积与地面面积之比；留空或 0 = 自动（FacetEB 由场景建筑几何推算，VoxelEB 取 λp ${FORMULA_DEFAULTS.urbanPlanAreaIndex}、λf = λp）。墙、屋面按 DOE-2 对流（墙用街谷风、屋面用屋顶风），路面按对数律 + Kanda kB⁻¹。</div>` : ''
     const coupling = couplingGeometry ? `<div class="property-group"><h3>${couplingGeometry} RT–EB 耦合</h3>${spectralAcceleration}${facetCouplingControls}${switchRow('TEB 街谷显热', 'urbanCanyonSwitch', Boolean(canyon))}${canyonControls}<div class="notice">${couplingNotice}场景几何和${couplingGeometry}辐射结构只初始化一次。${state.mode === 'eFacetEB' ? '松弛系数默认 0.8；出现振荡（运行质量中迭代用满）时再调小。' : ''}</div></div>` : ''
-    const temperatureMethods = energyBalanceOutput ? `<div class="property-group"><h3>温度模拟方法</h3>${field('土壤温度', `<select class="select" id="soilTemperatureMethod"><option value="0" ${c.control.soilTemperatureMethod === 0 ? 'selected' : ''}>0 · 瞬时能量平衡</option><option value="1" ${c.control.soilTemperatureMethod === 1 ? 'selected' : ''}>1 · 热惯性动态模型</option><option value="2" ${c.control.soilTemperatureMethod === 2 ? 'selected' : ''}>2 · 温度廓线传导模型（默认）</option></select>`)}${field('方法 1 热历史', `<select class="select" id="soilInertiaHistory"><option value="full" ${c.control.soilInertiaHistory === 'full' ? 'selected' : ''}>完整历史（8 节点 + 指数模态，新建默认）</option><option value="truncated" ${c.control.soilInertiaHistory !== 'full' ? 'selected' : ''}>仅最近 8 个节点（旧工程）</option></select>`)}${field('植被温度', `<select class="select" id="vegetationTemperatureMethod"><option value="0" ${c.control.vegetationTemperatureMethod === 0 ? 'selected' : ''}>经验法 · Ball–Berry</option><option value="1" ${c.control.vegetationTemperatureMethod === 1 ? 'selected' : ''}>机制法 · Farquhar</option></select>`)}<div class="notice">初始温度只作为求解初值；能量平衡各时刻均由所选方法动态更新。土壤方法会同步应用到全部土壤物化属性。</div></div>` : ''
+    const temperatureMethods = energyBalanceOutput ? `<div class="property-group"><h3>温度模拟方法</h3>${field('土壤温度', `<select class="select" id="soilTemperatureMethod"><option value="0" ${c.control.soilTemperatureMethod === 0 ? 'selected' : ''}>0 · 瞬时能量平衡</option><option value="1" ${c.control.soilTemperatureMethod === 1 ? 'selected' : ''}>1 · 热惯性动态模型</option><option value="2" ${c.control.soilTemperatureMethod === 2 ? 'selected' : ''}>2 · 温度廓线传导模型（默认）</option></select>`)}${field('方法 1 热历史', `<select class="select" id="soilInertiaHistory"><option value="full" ${c.control.soilInertiaHistory === 'full' ? 'selected' : ''}>完整历史（8 节点 + 指数模态，新建默认）</option><option value="truncated" ${c.control.soilInertiaHistory !== 'full' ? 'selected' : ''}>仅最近 8 个节点（旧工程）</option></select>`)}${field('植被温度', `<select class="select" id="vegetationTemperatureMethod"><option value="0" ${c.control.vegetationTemperatureMethod === 0 ? 'selected' : ''}>经验法 · Ball–Berry</option><option value="1" ${c.control.vegetationTemperatureMethod === 1 ? 'selected' : ''}>机制法 · Farquhar</option></select>`)}<div class="notice">初始温度只作为求解初值；能量平衡各时刻均由所选方法动态更新。土壤方法会同步应用到全部土壤物化属性。方法 2 的土柱为 0–3 m 共 ${FORMULA_DEFAULTS.soilColumnLayers} 层（顶层 1 cm，逐层 ×1.3 加厚），下边界零通量，FacetEB 与 VoxelEB 相同（2026-12-08 公式统一，原 VoxelEB 0–1 m 8 层、底部固定 Tsoil）；VoxelEB“多层土壤温度”结果显示这 ${FORMULA_DEFAULTS.soilColumnLayers} 层。</div></div>` : ''
     const convergenceControl = energyBalanceOutput ? `${field('未收敛可疑阈值', inputUnit('maxUnconvergedPercent', c.control.maxUnconvergedFraction * 100, '%', 'type="number" min="1" max="100" step="any"'))}<div class="notice">每个时次按有效单元统计。低于 1% 按通过记录；超过 1% 带提示继续；超过该阈值的时次标注为结果可疑，仍然保留结果并继续运行。</div>` : ''
     // 拼装 simulation 面板：运行质量/时限 → 模拟产出 → 计算控制 → 温度方法 → RT–EB 耦合。
     html = `<div class="property-group"><h3>运行质量与时限</h3>${qualityPresetControl(c)}${runTimeoutControl(c)}${convergenceControl}</div><div class="property-group"><h3>模拟产出</h3>${switchRow(imageOutputLabel, 'imageSwitch', c.sensor.image)}${processOutputSwitches}${processOutputNotice}${switchRow('输出温度', 'temperatureSwitch', c.sensor.temperature)}${switchRow('输出反照率', 'albedoSwitch', c.sensor.albedo)}</div><div class="property-group"><h3>计算控制</h3>${depthControl}${samplingControl}${periodicBoundaryControl}${heterogeneousVoxelControl}${radiationSolverControl}${collisionOrdersControl}${backendNotice}</div>${temperatureMethods}${coupling}${builtinNotice()}`
@@ -3231,6 +3247,22 @@ function bindInspector() {
   })
   bindValue('urbanBuildingHeight', (v) => { c.control.urbanAerodynamics.buildingHeight = v }, positiveScene)
   bindValue('urbanStreetWidth', (v) => { c.control.urbanAerodynamics.streetWidth = v }, positiveScene)
+  // 2026-12-08 公式统一（规范 §1.6）：可选 Macdonald λp、λf；留空或 ≤ 0 删除该键（引擎按几何或 0.3 / λp 回退）。
+  for (const [id, key, maximum] of [['urbanPlanAreaIndex', 'planAreaIndex', 0.99], ['urbanFrontalAreaIndex', 'frontalAreaIndex', 10]]) {
+    $(`#${id}`)?.addEventListener('change', (event) => {
+      const canyonSettings = c.control.urbanAerodynamics
+      if (!canyonSettings) return
+      const value = Number(event.target.value)
+      if (String(event.target.value).trim() === '' || !Number.isFinite(value) || value <= 0) {
+        delete canyonSettings[key]
+        event.target.value = ''
+      } else {
+        canyonSettings[key] = Math.min(maximum, value)
+        event.target.value = String(canyonSettings[key])
+      }
+      syncProjectText()
+    })
+  }
   bindValue('soilTemperatureMethod', (v) => {
     c.control.soilTemperatureMethod = Math.max(0, Math.min(2, Math.round(v)))
     c.materials.filter((item) => item.type === 'Soil').forEach((item) => { item.params.method = c.control.soilTemperatureMethod })
@@ -3356,7 +3388,11 @@ function bindInspector() {
     syncProjectText()
     refreshFromState(false)
   })
-  bindValue('skyTemperature', (v) => c.light.skyTemperature = v, (value) => Math.max(0, Math.min(1000, Number(value) || 250)))
+  // 2026-12-08 参数统一：天空等效温度有效范围 100–400 K、缺省 250 K（与引擎 FacetRT 截断一致；此前界面 0–1000 K）。
+  bindValue('skyTemperature', (v) => c.light.skyTemperature = v, (value) => {
+    const number = Number(value)
+    return Number.isFinite(number) && number > 0 ? Math.max(SKY_TEMPERATURE.min, Math.min(SKY_TEMPERATURE.max, number)) : SKY_TEMPERATURE.default
+  })
   bindValue('shortwaveIrradiance', (v) => c.light.shortwaveIrradiance = Math.max(0, Math.min(2000, v)))
   // 传感器：图像分辨率、波段、投影方式、位置/视场角与航点巡航参数。
   bindValue('sensorX', (v) => c.sensor.x = v, (value) => Math.max(1, Math.round(Number(value) || 1))); bindValue('sensorY', (v) => c.sensor.y = v, (value) => Math.max(1, Math.round(Number(value) || 1)))
@@ -4234,10 +4270,27 @@ function physicalInput(label, name, value, step = 'any') {
   return `<label class="dialog-field"><span>${escapeHtml(label)}</span><input class="input" name="${name}" type="number" step="${step}" value="${escapeHtml(value)}"></label>`
 }
 
+// 2026-12-08 公式统一（规范 §1.7）：非叶物体（建筑、一般物体、车辆、船体）外表面对流按 DOE-2（EnergyPlus 缺省）
+// h_c = h_n + R_f·(√(h_n² + (a·V^b)²) − h_n)。R_f = roughnessMultiplier（0 = 按材质类别：一般/混凝土 1.52、玻璃/光伏 1.00、
+// 金属/车辆/船体 1.11）；convectiveScale 是乘在 DOE-2 h_c 上的附加倍率（缺省 1）。
+function exchangeFields(defaults = {}) {
+  const byCategory = FORMULA_DEFAULTS.roughnessByCategory
+  return `${physicalInput('DOE-2 粗糙度系数 R_f（0 = 按类别）', 'roughnessMultiplier', defaults.roughnessMultiplier ?? FORMULA_DEFAULTS.roughnessMultiplier, 0.01)}${physicalInput('对流换热倍率（乘在 DOE-2 h 上）', 'exchangeConvectiveScale', defaults.convectiveScale ?? 1, 0.1)}<div class="notice" style="grid-column:1 / -1">外表面对流换热按 DOE-2：h = h_n + R_f·(√(h_n² + (a·V^b)²) − h_n)，h_n 为 TARP 自然对流（随表面−气温差与倾角），V 为面心高度局地风（船/车为相对风，城市墙为街谷风、屋面为屋顶风）。R_f 取 0 时按类别：一般/混凝土 ${byCategory.general}、玻璃/光伏 ${byCategory.glass.toFixed(2)}、金属/车辆/船体 ${byCategory.metal}；粗糙砖 1.67、光滑涂层 1.13 可手工填写。对流换热倍率是在 DOE-2 结果上再乘的系数（缺省 1）。原经验式 5.8 + 4.1√U、8.3 + 4.1U 已删除（2026-12-08 公式统一）。地面、路面不用此式（对数律 + kB⁻¹）。</div>`
+}
+
+// 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤材质的表面阻抗方法与热物性方法选项。
+// sellers：rss = exp(8.206 − 4.255·θ/θs)（θ = SMC，θs = 饱和含水量），johansen：λ、C 随含水量；
+// 选 constant 时才使用材质的 rss、导热率 λ、比热容 cs × 密度 rhos。
+function soilMethodFields(defaults = {}) {
+  const rssMethod = defaults.rssMethod === 'constant' ? 'constant' : FORMULA_DEFAULTS.rssMethod
+  const thermalMethod = defaults.thermalMethod === 'constant' ? 'constant' : FORMULA_DEFAULTS.thermalMethod
+  return `<label class="dialog-field"><span>土壤表面阻抗方法</span><select class="select" name="rssMethod"><option value="sellers" ${rssMethod === 'sellers' ? 'selected' : ''}>Sellers 1992（随含水量，默认）</option><option value="constant" ${rssMethod === 'constant' ? 'selected' : ''}>常数（用上面的 rss）</option></select></label><label class="dialog-field"><span>土壤热物性方法</span><select class="select" name="thermalMethod"><option value="johansen" ${thermalMethod === 'johansen' ? 'selected' : ''}>Johansen（随含水量，默认）</option><option value="constant" ${thermalMethod === 'constant' ? 'selected' : ''}>常数（用上面的 λ、cs·rhos）</option></select></label><div class="notice" style="grid-column:1 / -1">表面阻力 rss 仅在阻抗方法为“常数”时使用；导热率 λ、比热容 cs、密度 rhos 仅在热物性方法为“常数”时使用。默认按 Sellers 1992 rss = exp(8.206 − 4.255·SMC/饱和含水量) 与 Johansen 热物性随含水量计算，饱和含水量 θs 须填写（2026-12-08 公式统一，STREAM / FacetEB / VoxelEB 同一公式）。凝露时潜热绕过 rss，不再有“含水量 < 0.03 时蒸发为 0”的截断。</div>`
+}
+
 // FacetEB building wall/roof mode for solid (Building/Soil/Ship) materials on scene objects.
 function wallModeFields(defaults = {}) {
   const wall = defaults.wallMode === 'wall'
-  return `<label class="dialog-field"><span>墙体模式（FacetEB 对象面元）</span><select class="select" name="wallMode"><option value="shell" ${wall ? '' : 'selected'}>薄壳（两面室外，旧算法）</option><option value="wall" ${wall ? 'selected' : ''}>墙体/屋顶（厚度导热 + 恒温室内）</option></select></label>${physicalInput('墙体厚度（m，无构造层时使用）', 'wallThickness', defaults.thickness ?? 0.2, 0.01)}${physicalInput('室内温度（℃）', 'indoorTemperature', defaults.indoorTemperature ?? 22, 0.1)}${physicalInput('室内换热系数（W·m⁻²·K⁻¹）', 'indoorHeatTransferCoefficient', defaults.indoorHeatTransferCoefficient ?? 8, 0.1)}<label class="dialog-field" style="grid-column:1 / -1"><span>构造层（由外到内，每行：厚度 m, λ W·m⁻¹·K⁻¹, ρ kg·m⁻³, cp J·kg⁻¹·K⁻¹；最多 6 层；留空 = 用上面的厚度与 λ/ρ/cs 单层均质）</span><textarea class="input" name="wallLayers" rows="3">${escapeHtml(wallLayersText(defaults.layers))}</textarea></label>`
+  return `<label class="dialog-field"><span>墙体模式（FacetEB 对象面元）</span><select class="select" name="wallMode"><option value="shell" ${wall ? '' : 'selected'}>薄壳（两面室外，旧算法）</option><option value="wall" ${wall ? 'selected' : ''}>墙体/屋顶（厚度导热 + 恒温室内）</option></select></label>${physicalInput('墙体厚度（m，无构造层时使用）', 'wallThickness', defaults.thickness ?? 0.2, 0.01)}${physicalInput('室内温度（℃）', 'indoorTemperature', defaults.indoorTemperature ?? 22, 0.1)}${physicalInput('室内换热系数（W·m⁻²·K⁻¹，缺省 7.69 = ISO 6946）', 'indoorHeatTransferCoefficient', defaults.indoorHeatTransferCoefficient ?? SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient, 0.01)}<label class="dialog-field" style="grid-column:1 / -1"><span>构造层（由外到内，每行：厚度 m, λ W·m⁻¹·K⁻¹, ρ kg·m⁻³, cp J·kg⁻¹·K⁻¹；最多 6 层；留空 = 用上面的厚度与 λ/ρ/cs 单层均质）</span><textarea class="input" name="wallLayers" rows="3">${escapeHtml(wallLayersText(defaults.layers))}</textarea></label>`
 }
 
 // FacetEB ship hull options (Ship materials): relative wind and waterline contact.
@@ -4669,7 +4722,7 @@ function renderModelParameters(fileName = '') {
   } else if (model === 'Liberty') {
     $('#modelParameterFields').innerHTML = libertyParameterFields()
   } else if (model === 'BSM') {
-    $('#modelParameterFields').innerHTML = `${field('SMC', '<input class="input" name="paramSMC" type="number" step="0.1" value="25">')}${field('亮度', '<input class="input" name="paramBSMBrightness" type="number" step="0.1" value="0.5">')}${field('纬度参数', '<input class="input" name="paramBSMlat" type="number" step="0.1" value="25">')}${field('经度参数', '<input class="input" name="paramBSMlon" type="number" step="0.1" value="45">')}${field('湿端 TIR 反射率', '<input class="input" name="refTirWet" type="number" step="0.005" min="0" max="1" placeholder="留空自动">')}`
+    $('#modelParameterFields').innerHTML = `${field('SMC', '<input class="input" name="paramSMC" type="number" step="0.1" value="25">')}${field('亮度', `<input class="input" name="paramBSMBrightness" type="number" step="0.05" value="${SCENE_FALLBACKS.soilBrightness}">`)}${field('纬度参数', '<input class="input" name="paramBSMlat" type="number" step="0.1" value="25">')}${field('经度参数', '<input class="input" name="paramBSMlon" type="number" step="0.1" value="45">')}${field('湿端 TIR 反射率', '<input class="input" name="refTirWet" type="number" step="0.005" min="0" max="1" placeholder="留空自动">')}`
   } else if (model === 'file') {
     $('#modelParameterFields').innerHTML = spectrumFileImportFields('material', fileName)
     bindSpectrumFileInput('material', '#materialForm')
@@ -4708,8 +4761,8 @@ function applySpectrumPreset() {
     nameInput.value = selected.name
     nameInput.readOnly = true
     document.querySelector('#spectralModel').value = selected.model || 'custom'
-    setFormField('refTir', selected.refTir ?? 0.05)
-    setFormField('tauTir', selected.tauTir ?? 0)
+    setFormField('refTir', selected.refTir ?? tirReflectanceFallback(selected.model))
+    setFormField('tauTir', selected.tauTir ?? SCENE_FALLBACKS.tirTransmittance)
     renderModelParameters(selected.fileName || '')
     // The BSM branch of renderModelParameters rebuilds #modelParameterFields, so the wet TIR value has to be
     // applied after it, next to the model parameters.
@@ -4800,11 +4853,14 @@ function renderPhysicalParameters() {
       waterInitialFields(defaults)
     ].join('')
   } else {
+    // 2026-12-08 公式统一：土壤给出阻抗 / 热物性方法选项（rss、λ、cs·rhos 仅 constant 时使用）；其余固体给出 DOE-2 对流参数。
+    const soilType = type === 'Soil'
     $('#physicalParameterFields').innerHTML = [
-      physicalInput('方法', 'soilMethod', defaults.method, 1), physicalInput('表面阻力 rss', 'soilRss', defaults.rss, 1),
-      physicalInput('比热容 cs', 'soilCs', defaults.cs, 1), physicalInput('密度 rhos', 'soilRhos', defaults.rhos, 1),
-      physicalInput('导热率 λ', 'soilLambdas', defaults.lambdas, 0.01), physicalInput('初始温度', 'soilTsoil', defaults.Tsoil, 0.1),
-      physicalInput('土壤含水量 SMC', 'soilSMC', defaults.SMC, 0.1), physicalInput('饱和含水量', 'soilSatwater', defaults.Satwater, 0.01),
+      physicalInput('方法', 'soilMethod', defaults.method, 1), physicalInput(soilType ? '表面阻力 rss（仅常数阻抗方法时使用）' : '表面阻力 rss', 'soilRss', defaults.rss, 1),
+      physicalInput(soilType ? '比热容 cs（仅常数热物性时使用）' : '比热容 cs', 'soilCs', defaults.cs, 1), physicalInput(soilType ? '密度 rhos（仅常数热物性时使用）' : '密度 rhos', 'soilRhos', defaults.rhos, 1),
+      physicalInput(soilType ? '导热率 λ（仅常数热物性时使用）' : '导热率 λ', 'soilLambdas', defaults.lambdas, 0.01), physicalInput('初始温度', 'soilTsoil', defaults.Tsoil, 0.1),
+      physicalInput('土壤含水量 SMC', 'soilSMC', defaults.SMC, 0.1), physicalInput('饱和含水量 θs（Satwater）', 'soilSatwater', defaults.Satwater, 0.01),
+      soilType ? soilMethodFields(defaults) : exchangeFields(defaults),
       wallModeFields(defaults), type === 'Ship' ? shipFields(defaults) : '', type === 'Vehicle' ? vehicleFields(defaults) : ''
     ].join('')
   }
@@ -5471,6 +5527,13 @@ function physicalFromForm(values, type) {
       method: Number(values.soilMethod), rss: Number(values.soilRss), cs: Number(values.soilCs), rhos: Number(values.soilRhos),
       lambdas: Number(values.soilLambdas), Tsoil: Number(values.soilTsoil), SMC: Number(values.soilSMC), Satwater: Number(values.soilSatwater)
     }
+    // 2026-12-08 公式统一：土壤写阻抗 / 热物性方法（sellers|constant、johansen|constant）；其余固体写 DOE-2 R_f 与附加对流倍率。
+    if (values.rssMethod !== undefined) params.rssMethod = values.rssMethod === 'constant' ? 'constant' : FORMULA_DEFAULTS.rssMethod
+    if (values.thermalMethod !== undefined) params.thermalMethod = values.thermalMethod === 'constant' ? 'constant' : FORMULA_DEFAULTS.thermalMethod
+    if (values.roughnessMultiplier !== undefined && String(values.roughnessMultiplier).trim() !== '')
+      params.roughnessMultiplier = Math.max(0, Math.min(5, Number(values.roughnessMultiplier) || 0))
+    if (values.exchangeConvectiveScale !== undefined && String(values.exchangeConvectiveScale).trim() !== '')
+      params.convectiveScale = Math.max(0.1, Number(values.exchangeConvectiveScale) || 1)
     if (values.wallMode === 'wall') Object.assign(params, {
       wallMode: 'wall', thickness: Number(values.wallThickness), indoorTemperature: Number(values.indoorTemperature),
       indoorHeatTransferCoefficient: Number(values.indoorHeatTransferCoefficient)
@@ -5633,7 +5696,7 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
       parameters = spectrumFileImportFields('preset', current.fileName || '')
     }
     const spectrumValues = spectralModel === 'Liberty' ? '' : `${presetSpectrumFields('反射率', 'reflectance', current.reflectance, spectralModel === 'Prospect' ? '0.08' : '0.20', spectralModel === 'custom')}${presetSpectrumFields('透射率', 'transmittance', current.transmittance, spectralModel === 'Prospect' ? '0.04' : '0.0', spectralModel === 'custom')}`
-    target.innerHTML = `${presetSelect('光谱模型', 'presetSpectralModel', 'spectralModel', modelOptions)}${spectrumValues}${physicalInput('TIR 反射率', 'refTir', current.refTir ?? 0.05, 0.01)}${physicalInput('TIR 透射率', 'tauTir', current.tauTir ?? 0, 0.01)}${opennessField(current.openness)}${parameters}${previewTextureFields(current.previewTexture)}${physicalTextureFields(current.physicalTexture)}${specularParameterFields(current.specular)}${classTextureFields(current.classTexture)}${opennessTextureFields(current.opennessTexture)}`
+    target.innerHTML = `${presetSelect('光谱模型', 'presetSpectralModel', 'spectralModel', modelOptions)}${spectrumValues}${physicalInput('TIR 反射率', 'refTir', current.refTir ?? tirReflectanceFallback(spectralModel), 0.01)}${physicalInput('TIR 透射率', 'tauTir', current.tauTir ?? SCENE_FALLBACKS.tirTransmittance, 0.01)}${opennessField(current.openness)}${parameters}${previewTextureFields(current.previewTexture)}${physicalTextureFields(current.physicalTexture)}${specularParameterFields(current.specular)}${classTextureFields(current.classTexture)}${opennessTextureFields(current.opennessTexture)}`
     bindPhysicalTextureImport('#presetForm')
     bindSurfaceTextureFields('#presetForm', current.name || $('#presetName').value)
     // 切换光谱模型：收集当前 param* 参数、反射/透射、TIR、纹理、镜面等表单值作为新的 item 再重绘；
@@ -5709,7 +5772,8 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
     if (!item.params?.wallMode) delete defaults.wallMode
     if (!Array.isArray(item.params?.layers)) delete defaults.layers
     if (!item.params?.initialTemperatureMode) delete defaults.initialTemperatureMode
-    if (state.presetPhysicalType === 'Water' && item.params?.mixingDepth === undefined) defaults.mixingDepth = 0.5
+    // 2026-12-08 参数统一：缺 mixingDepth 的已有水体显示引擎缺键回退 2 m（与新工程缺省相同，此前回退 0.5 m）。
+    if (state.presetPhysicalType === 'Water' && item.params?.mixingDepth === undefined) defaults.mixingDepth = SCENE_FALLBACKS.waterMixingDepth
   }
   // 步骤 5：按物化类型生成参数输入框（薄膜、光伏、植被、水体、木质，其余为土壤/建筑/船舶/载具的
   // 固体参数 + 墙体模式 + 船体/载具专有字段）；各字段保存时由 physicalFromForm 读回。
@@ -5733,7 +5797,9 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
   } else if (state.presetPhysicalType === 'Wood') {
     parameters = `${physicalInput('比热容 cs（J·kg⁻¹·K⁻¹）', 'soilCs', defaults.cs, 1)}${physicalInput('密度 rhos（kg·m⁻³）', 'soilRhos', defaults.rhos, 1)}${physicalInput('导热率 λ（W·m⁻¹·K⁻¹）', 'soilLambdas', defaults.lambdas, 0.01)}${physicalInput('对流换热倍率', 'woodConvectiveScale', defaults.convectiveScale ?? 1, 0.1)}${physicalInput('初始温度（℃）', 'soilTsoil', defaults.Tsoil, 0.1)}<div class="notice">木质固体不计算光合作用和蒸腾，温度由辐射、对流、导热与热储存共同求解。</div>`
   } else {
-    parameters = `${physicalInput('方法', 'soilMethod', defaults.method, 1)}${physicalInput('表面阻力 rss', 'soilRss', defaults.rss, 1)}${physicalInput('比热容 cs', 'soilCs', defaults.cs, 1)}${physicalInput('密度 rhos', 'soilRhos', defaults.rhos, 1)}${physicalInput('导热率 λ', 'soilLambdas', defaults.lambdas, 0.01)}${physicalInput('初始温度', 'soilTsoil', defaults.Tsoil, 0.1)}${physicalInput('土壤含水量 SMC', 'soilSMC', defaults.SMC, 0.1)}${physicalInput('饱和含水量', 'soilSatwater', defaults.Satwater, 0.01)}${wallModeFields(defaults)}${state.presetPhysicalType === 'Ship' ? shipFields(defaults) : ''}${state.presetPhysicalType === 'Vehicle' ? vehicleFields(defaults) : ''}`
+    // 2026-12-08 公式统一：土壤给出阻抗 / 热物性方法选项（rss、λ、cs·rhos 仅 constant 时使用）；其余固体给出 DOE-2 对流参数。
+    const soilType = state.presetPhysicalType === 'Soil'
+    parameters = `${physicalInput('方法', 'soilMethod', defaults.method, 1)}${physicalInput(soilType ? '表面阻力 rss（仅常数阻抗方法时使用）' : '表面阻力 rss', 'soilRss', defaults.rss, 1)}${physicalInput(soilType ? '比热容 cs（仅常数热物性时使用）' : '比热容 cs', 'soilCs', defaults.cs, 1)}${physicalInput(soilType ? '密度 rhos（仅常数热物性时使用）' : '密度 rhos', 'soilRhos', defaults.rhos, 1)}${physicalInput(soilType ? '导热率 λ（仅常数热物性时使用）' : '导热率 λ', 'soilLambdas', defaults.lambdas, 0.01)}${physicalInput('初始温度', 'soilTsoil', defaults.Tsoil, 0.1)}${physicalInput('土壤含水量 SMC', 'soilSMC', defaults.SMC, 0.1)}${physicalInput('饱和含水量 θs（Satwater）', 'soilSatwater', defaults.Satwater, 0.01)}${soilType ? soilMethodFields(defaults) : exchangeFields(defaults)}${wallModeFields(defaults)}${state.presetPhysicalType === 'Ship' ? shipFields(defaults) : ''}${state.presetPhysicalType === 'Vehicle' ? vehicleFields(defaults) : ''}`
   }
   // 步骤 6：写入类型下拉框与参数；切换物化类型时更新 state.presetPhysicalType 并按 custom 重绘。
   target.innerHTML = `${presetSelect('物化类型', 'presetPhysicalType', 'physicalType', typeOptions)}${parameters}`

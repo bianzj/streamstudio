@@ -1,4 +1,16 @@
+// ==========================================================================
+// 文件：shared/physics/urban_aerodynamics.h（FacetEB / VoxelEB 城市街谷交换）
+// 2026-12-08 公式统一（规范 §1.6、§1.7、§1.3；scratch/param-audit/formula-spec.md）：
+//   - 城市 d、z0 由 Masson 2000 的 d = 2h/3、z0 = min(h/10, 5) 改为 Macdonald et al. (1998) 交错阵列
+//     （共用库 macdonaldDisplacement / macdonaldRoughness），λp、λf 有几何就用，否则 λf = λp，λp 推不出时 0.3；
+//   - 屋顶风按对数廓线到屋顶高度、街谷风 U_can = (2/π)·e^{−h/4W}·U_top（Masson 式，用 Macdonald d、z0）；
+//   - 墙、屋面的换热系数不再用 Rowley 11.8 + 4.2U，改为 DOE-2（由调用方按面元/体元的 ΔT、朝向、局地风求）；
+//   - 路面走对数律 + Kanda 2007 kB⁻¹（TEB 2002 做法），参考高度 h/2，z0 = 0.05 m，风为 U_can；
+//   - Masson 的街谷局地 w* 删除：所有组分共用 Deardorff w*（场景平均 H），调用方把它并入参考风 U_eff 后传入。
+// ==========================================================================
 #pragma once
+
+#include "unified_exchange.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,68 +21,75 @@ namespace urban {
 struct Canyon {
     double buildingHeight{};
     double streetWidth{};
+    // 2026-12-08 公式统一（规范 §1.6）：可选 λp（建筑平面面积指数）与 λf（迎风面积指数），< 0 表示未给出。
+    double planAreaIndex{-1.0};
+    double frontalAreaIndex{-1.0};
 
     explicit operator bool() const { return buildingHeight > 0 && streetWidth > 0; }
 };
 
-inline Canyon canyonGeometry(double height, double width) {
+inline Canyon canyonGeometry(double height, double width, double planAreaIndex = -1.0, double frontalAreaIndex = -1.0) {
     if (!std::isfinite(height) || !std::isfinite(width) || height <= 0 || width <= 0)
         throw std::runtime_error("Urban aerodynamics needs positive buildingHeight and streetWidth in metres");
-    return {height, width};
+    // 健壮优先：λp、λf 非有限或越界时视为未给出（不报错）。
+    if (!(std::isfinite(planAreaIndex) && planAreaIndex > 0.0 && planAreaIndex < 1.0)) planAreaIndex = -1.0;
+    if (!(std::isfinite(frontalAreaIndex) && frontalAreaIndex > 0.0)) frontalAreaIndex = -1.0;
+    return {height, width, planAreaIndex, frontalAreaIndex};
 }
 
+// 规范 §1.6：λp 推不出来时的回退值。
+inline constexpr double kFallbackPlanAreaIndex = 0.3;
+// 路面（TEB）动量粗糙度。
+inline constexpr double kRoadRoughness = 0.05;
+
 struct Exchange {
-    double roof{};
-    double surface{}; // Neutral wall / road coefficient, W m-2 K-1 (no convective velocity).
-    double outlet{}; // Per unit street plan area, W m-2 K-1.
-    double canyonWind{}; // U_can, m s-1.
-    double frictionVelocity{}; // u*, m s-1.
+    double roofWind{};          // 屋顶高度风，m s-1（屋面 DOE-2 的 V）
+    double canyonWind{};        // U_can，m s-1（街谷墙 DOE-2 的 V，路面对数律的风）
+    double outlet{};            // 街谷顶向上的交换系数（每单位街道平面面积），W m-2 K-1
+    double road{};              // 路面换热系数 ρcp/ra_road，W m-2 K-1
+    double frictionVelocity{};  // u*，m s-1
+    double displacement{}, roughness{}, planAreaIndex{}, frontalAreaIndex{};
 };
 
-// Neutral subset of Masson (2000), sections 2.9.3–2.9.7. Rowley's
-// 11.8 + 4.2 U is a heat transfer coefficient in W m-2 K-1.
-inline Exchange neutralExchange(Canyon canyon, double referenceHeight, double wind, double rhoCp) {
-    constexpr double kappa = 0.4;
-    constexpr double roofRoughness = 0.15;
+// 输入：街谷几何、λp/λf（< 0 未知：λp 用 Canyon 的值，否则回退 0.3；λf 用 Canyon 的值，否则 = λp）、参考高度 z（m）、
+// 有效风速 U_eff（m s-1，已并入 Deardorff w*）、ρcp、1/L、空气运动黏度 ν（m2 s-1）。
+inline Exchange macdonaldExchange(Canyon canyon, double planAreaIndex, double frontalAreaIndex,
+                                  double referenceHeight, double wind, double rhoCp,
+                                  double inverseObukhov = 0.0, double viscosity = -1.0) {
+    namespace ue = stream::unified;
     const double h = canyon.buildingHeight;
     if (!(referenceHeight > h))
         throw std::runtime_error("Urban aerodynamics needs meteo.z above the mean roof height");
-    const double zAboveRoof = std::max(referenceHeight - h, 2 * roofRoughness);
-    const double displacementToRoof = h / 3;
-    const double z0 = std::min(h / 10, 5.0);
-    const double logTown = std::log((zAboveRoof + displacementToRoof) / z0);
-    const double logRoof = std::log(zAboveRoof / roofRoughness);
-    const double windAtReference = std::max(wind, 0.0);
-    const double ustar = kappa * windAtReference / logTown;
-    const double canyonWind = (2.0 / 3.14159265358979323846) * windAtReference *
-        std::exp(-h / (4 * canyon.streetWidth)) * std::log(displacementToRoof / z0) / logTown;
-    return {rhoCp * kappa * kappa * windAtReference / (logRoof * logRoof),
-            11.8 + 4.2 * std::hypot(canyonWind, ustar),
-            rhoCp * kappa * ustar / logTown,
-            canyonWind, ustar};
+    Exchange out;
+    out.planAreaIndex = planAreaIndex > 0.0 ? planAreaIndex
+        : canyon.planAreaIndex > 0.0 ? canyon.planAreaIndex : kFallbackPlanAreaIndex;
+    out.frontalAreaIndex = frontalAreaIndex > 0.0 ? frontalAreaIndex
+        : canyon.frontalAreaIndex > 0.0 ? canyon.frontalAreaIndex : out.planAreaIndex;
+    out.displacement = ue::macdonaldDisplacement(h, out.planAreaIndex);
+    out.roughness = ue::macdonaldRoughness(h, out.planAreaIndex, out.frontalAreaIndex);
+    const double u = std::max(wind, ue::kMinWind);
+    out.roofWind = ue::roofWind(u, referenceHeight, h, out.displacement, out.roughness, inverseObukhov);
+    out.canyonWind = ue::massonCanyonWind(u, referenceHeight, h, canyon.streetWidth, out.displacement,
+                                          out.roughness, inverseObukhov);
+    out.frictionVelocity = ue::frictionVelocity(u, referenceHeight - out.displacement, out.roughness, inverseObukhov);
+    // 街谷顶交换：动量型整体阻抗（z0h = z0，同原 Masson ρcp κ u*/ln((z−d)/z0)）。
+    out.outlet = rhoCp / ue::bulkResistance(referenceHeight - out.displacement, out.roughness, 0.0, u, inverseObukhov);
+    // 路面：对数律 + Kanda kB⁻¹，参考高度 h/2（下限 1.01 m 由 bulkResistance 保证），风为 U_can，街谷内按中性。
+    const double nu = viscosity > 0.0 ? viscosity : ue::airKinematicViscosity(-1.0, -1.0);
+    const double roadHeight = 0.5 * h;
+    const double roadUstar = ue::frictionVelocity(out.canyonWind, roadHeight, kRoadRoughness, 0.0);
+    const double roadKb = ue::kbKanda2007(kRoadRoughness, roadUstar, nu);
+    out.road = rhoCp / ue::bulkResistance(roadHeight, kRoadRoughness, roadKb, out.canyonWind, 0.0);
+    return out;
 }
 
-// Convective velocity w* = (g / T_can * Q0 * h)^(1/3) of the canyon (Masson 2000; SURFEX scientific
-// documentation eq. 3.23). Q0 is the kinematic sensible heat flux of the road and wall surfaces per
-// street plan area, K m s-1; only an upward flux (unstable canyon) contributes.
-inline double convectiveVelocity(double kinematicHeatFlux, double canyonTemperature, double buildingHeight) {
-    constexpr double gravity = 9.80665;
-    if (!(kinematicHeatFlux > 0) || !(canyonTemperature > 0)) return 0.0;
-    return std::cbrt(gravity / canyonTemperature * kinematicHeatFlux * buildingHeight);
-}
-
-// Wall and road exchange coefficient with the convective velocity (SURFEX eq. 3.23):
-// 11.8 + 4.2 sqrt(U_can^2 + (u* + w*)^2). wStar = 0 gives Exchange::surface.
-inline double surfaceCoefficient(const Exchange& exchange, double convectiveVelocityValue) {
-    return 11.8 + 4.2 * std::hypot(exchange.canyonWind, exchange.frictionVelocity + convectiveVelocityValue);
-}
-
-// Enforce sum(A_i h_s (T_i - T_can)) = A_road h_top (T_can - T_ref).
-inline double canyonAirTemperature(Exchange exchange, double air, double roadArea,
-                                   double surfaceArea, double areaTemperature) {
-    const double outlet = roadArea * exchange.outlet;
-    const double total = outlet + surfaceArea * exchange.surface;
-    return total > 0 ? (outlet * air + exchange.surface * areaTemperature) / total : air;
+// 街谷空气温度闭合：Σ A_i g_i (T_i − T_can) = A_road·outlet·(T_can − T_ref)。
+// conductanceArea = Σ A_i g_i（W K-1），conductanceAreaTemperature = Σ A_i g_i T_i。
+inline double canyonAirTemperature(double outlet, double air, double roadArea,
+                                   double conductanceArea, double conductanceAreaTemperature) {
+    const double top = roadArea * outlet;
+    const double total = top + conductanceArea;
+    return total > 0 ? (top * air + conductanceAreaTemperature) / total : air;
 }
 
 } // namespace urban

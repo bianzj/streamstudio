@@ -26,7 +26,7 @@
 namespace stream {
 namespace {
 
-constexpr double kG = 0.5;
+constexpr double kG = kLeafProjection;  // 2026-12-08: single definition in physics/constants.h
 // 精确的 π/180。constants.h 的 kRad 是为旧内核保留的截断值 0.01745329，与 TiRT 对照时不能用。
 constexpr double kDegree = kPi / 180.0;
 // 低于此 LAI 时由间隙率反求“空相份额”会丢失全部精度，改用此 LAI 处的份额（node_radiosity._PHASE_LAI）。

@@ -6,7 +6,7 @@ from typing import NamedTuple
 import jax.numpy as jnp
 
 from streamjax.core.settings import resolve
-from streamjax.solve.facet_canyon import canyon_engine_sweep, couple_canyon
+from streamjax.solve.facet_canyon import canyon_engine_sweep, couple_canyon, urban_object_mask
 from streamjax.solve.facet_coupling import CoupledFacets, FacetBatch, couple, couple_with_stability, side_fractions
 from streamjax.solve.facet_stability import FacetColumns, FacetStabilityStep
 from streamjax.solve.implicit_jacobian import SoilColumnInputs
@@ -50,6 +50,9 @@ class ColumnBoundary(NamedTuple):
     enabled: bool | None = None
     leaf_aero_mask: jnp.ndarray = True
     ground_aero_mask: jnp.ndarray = True
+    # 2026-12-08 公式统一收尾（规范 §1.7）：面心高度 − 所在柱地面高度（m，每面元一个）。给出时非叶物体的 V 按柱廓线
+    # 换到面心高度、水面用所在柱 1/L（facetrtcore.cpp updateObjectExchange）；None 保留输入的物体风。
+    facet_height_above_ground: jnp.ndarray | None = None
 
 
 class FacetNode(NamedTuple):
@@ -243,8 +246,12 @@ def facet_time_march(graph, nodes, initial_state=None, *, storage=None, history_
     for node, canyon in zip(nodes, canyons):
         prepared = prepare_facet_node(graph, node, state, storage=storage, history_mode=history_mode, settings=s)
         boundary = node.boundary
+        object_mask = True if canyon is None else urban_object_mask(canyon.role)
+        if canyon is not None and boundary is not None and canyon.footprint_area is None:
+            # 场景平均显热（w*）的占地面积 = 各柱面积之和（facetrtcore.cpp columnSize²·columns）
+            canyon = canyon._replace(footprint_area=jnp.sum(jnp.asarray(boundary.columns.area)))
 
-        def evaluate(batches, temperature, inverse_l):
+        def evaluate(batches, temperature, inverse_l, gust=None):
             options = dict(leaf_method=leaf_method, mode=mode, iterations=iterations, relaxation=relaxation,
                            initial_temperature=temperature, settings=s)
             if boundary is None:
@@ -255,7 +262,9 @@ def facet_time_march(graph, nodes, initial_state=None, *, storage=None, history_
                 graph, batches, prepared.sunlit_fraction, node.sky, boundary.columns, boundary.facet_column,
                 boundary.heat_side, boundary.facet_area, boundary.reference_height, boundary.wind, boundary.air_density,
                 boundary.air_temperature, inverse_l, enabled=boundary.enabled, leaf_aero_mask=boundary.leaf_aero_mask,
-                ground_aero_mask=boundary.ground_aero_mask, **options)
+                ground_aero_mask=boundary.ground_aero_mask,
+                facet_height_above_ground=boundary.facet_height_above_ground, object_wind_mask=object_mask,
+                gust_speed=gust, **options)
             return energy, stability, stability.inverse_l
 
         if canyon is None:
@@ -265,7 +274,7 @@ def facet_time_march(graph, nodes, initial_state=None, *, storage=None, history_
             count = canyon_iterations
             inverse_l = state.inverse_l
             if mode == "engine":
-                sweep = canyon_engine_sweep(graph, prepared, node, leaf_method, relaxation, s)
+                sweep = canyon_engine_sweep(graph, prepared, node, leaf_method, relaxation, s, role=canyon.role)
                 budget = s["control.max_iterations"] if iterations is None else iterations
                 count = budget if count is None else min(count, budget)
                 if inverse_l is None and boundary is not None:

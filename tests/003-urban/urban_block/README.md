@@ -16,10 +16,15 @@ and 31.5 m (effective width from the wall-to-open-plan-area ratio). Its idealize
 wind forcing uses a 45 m reference height, above the representative roof level.
 Use the actual above-roof wind measurement height for a calibrated project.
 
-Roofs exchange with the reference air (neutral coefficient, which vanishes in
-calm air). Outdoor roads and walls share one diagnostic canyon air temperature
-per scene and time step, with a coefficient that includes the canyon convective
-velocity. Roads use one aerodynamic resistance for sensible and latent heat.
+Roofs exchange with the reference air. Outdoor roads and walls share one
+diagnostic canyon air temperature per scene and time step. Since the 2026-12-08
+formula unification (公式统一) the displacement height and roughness follow
+Macdonald et al. (1998) (optional `planAreaIndex` / `frontalAreaIndex`),
+roofs and walls use the DOE-2 convection coefficient (roof wind for roofs, canyon
+wind combined with the Deardorff convective velocity for walls), and roads use
+the log-law resistance with the Kanda kB⁻¹; the former neutral roof coefficient
+(which vanished in calm air) and the Rowley canyon coefficient were removed.
+Roads use one aerodynamic resistance for sensible and latent heat.
 Street-tree leaves and the ground under them exchange sensible heat with the
 canyon air; vapour pressure stays at the reference value. FacetEB weights the
 canyon balance by triangle area, and VoxelEB by voxel face area. The rest of

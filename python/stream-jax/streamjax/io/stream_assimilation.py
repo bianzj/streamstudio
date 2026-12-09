@@ -3,6 +3,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from streamjax.core.settings import default_settings
 from streamjax.inv.stream import assimilation_prior
 from streamjax.io.stream_raster import input_path, read_bands, read_field
 
@@ -38,12 +39,16 @@ def read_assimilation(project, config, thermal_count, optical_count, geometry):
     adopt_bits = config.get("adoptRejectBits", DEFAULT_ADOPT_REJECT_BITS)
     if type(adopt_bits) not in (int, float) or not 0 <= adopt_bits <= 65535 or int(adopt_bits) != adopt_bits:
         raise ValueError("adoptRejectBits must be a uint16 mask")
-    if not 3 <= config.get("lstWavelengthUm", 10.5) <= 25:
+    # 2026-12-08 参数统一：缺省值取 defaults.toml [st.param.assimilation]（单一定义；数值不变：lst 1 K、brightness 0.5 K、
+    # components 2 K、reflectance 0.02、LST 代表波长 10.5 µm）
+    p = default_settings("st").section("param.assimilation")
+    if not 3 <= config.get("lstWavelengthUm", p["lst_wavelength_nm"] / 1000.0) <= 25:
         raise ValueError("assimilation LST wavelength must be 3–25 µm")
     count = 4 if kind == "components" else 1 if kind == "lst" else thermal_count
     if not count:
         raise ValueError("brightness assimilation needs thermal bands")
-    fields = {"components": ("sigmaComponentK", 2.), "brightness": ("sigmaBrightnessK", .5), "lst": ("sigmaLstK", 1.)}
+    fields = {"components": ("sigmaComponentK", p["sigma_component"]), "brightness": ("sigmaBrightnessK", p["sigma_brightness"]),
+              "lst": ("sigmaLstK", p["sigma_lst"])}
     key, default = fields[kind]
     sigma = float(config.get(key, default))
     if not np.isfinite(sigma) or sigma <= 0:
@@ -75,7 +80,7 @@ def read_assimilation(project, config, thermal_count, optical_count, geometry):
         for name, target in (("vza", zenith), ("vaa", azimuth)):
             target.append(read_field(view[name], project.grid, project.path.parent, name))
     if config.get("optical"):
-        sigma_r = config.get("sigmaReflectance", .02)
+        sigma_r = config.get("sigmaReflectance", p["sigma_reflectance"])
         if not np.isfinite(sigma_r) or sigma_r <= 0:
             raise ValueError("sigmaReflectance must be positive")
         blocks.append(rows(config["optical"], config.get("opticalUncertainty"), config.get("opticalQa"), optical_count, sigma_r))

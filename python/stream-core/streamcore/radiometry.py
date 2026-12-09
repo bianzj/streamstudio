@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import numpy as np
 
-C1_UM = 1.191042972e8
-C2_UM_K = 1.438776877e4
+# 2026-12-08 参数统一：Planck 常数统一为 CODATA 2018 全精度（与 stream-jax defaults.toml
+# const.planck_c1/c2、引擎 physics/brightness.h 一致）；本包其余 Planck 定义都引用这两个值。
+C1_UM = 1.19104297239718841e8  # 2hc², W m-2 sr-1 um4
+C2_UM_K = 14387.768775039338  # hc/k, um K
 
 
 def planck_radiance(wavelength_um: float, temperature_k: np.ndarray | float) -> np.ndarray:
@@ -62,10 +64,12 @@ def decode_temperature(
 import numpy as np
 
 
-planck_c1 = 11910.439340652
+# 2026-12-08 参数统一：原 TiRT 旧值 planck_c1 = 11910.439340652、planck_c2 = 14388.291040407，
+# 改为引用上面的 CODATA 2018 定义。planck_c1 沿用旧写法的单位（W m-2 sr-1 um4 / 1e4，调用处再 ×10000）。
+planck_c1 = C1_UM / 10000.0
 
 
-planck_c2 = 14388.291040407
+planck_c2 = C2_UM_K
 
 
 temperature_threshold = 100

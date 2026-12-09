@@ -8,6 +8,9 @@ from copy import deepcopy
 from datetime import datetime
 import numpy as np
 
+# 2026-12-08 参数统一：LST 产品有效域 220–365 K → 200–380 K（streamcore.unified_params）
+from streamcore.unified_params import PRODUCT_TEMPERATURE_RANGE_K as _LST_RANGE_K
+
 
 def _number(value, label, low, high):
     try:
@@ -39,7 +42,7 @@ def normalize_observations(payload):
             raise ValueError('需要有效无云 LST 观测')
         if row.get('sensor') not in ('AHI', 'SLSTR'):
             raise ValueError('传感器应为 AHI 或 SLSTR')
-        y.append(_number(row.get('lst_k'), 'LST (K)，归一化不接收亮温', 220, 365))
+        y.append(_number(row.get('lst_k'), 'LST (K)，归一化不接收亮温', *_LST_RANGE_K))
         v.append(_number(row.get('vza'), '观测天顶角', 0, 80))
         sigma.append(_number(row.get('sigma_k', 1), '不确定度', .01, 20))
         use = row.get('use_for_fit', True)
@@ -84,8 +87,8 @@ def normalize_observations(payload):
         coefficient = _number(payload.get('coefficient_k'), '已有角度系数 (K)', -100, 100)
     correction = coefficient*(_kernel(reference)-k)
     normalized = y+correction
-    if not np.all(np.isfinite(normalized)) or np.any((normalized < 220) | (normalized > 365)):
-        raise ValueError('归一化结果超出 220–365 K，请检查角度系数的适用范围')
+    if not np.all(np.isfinite(normalized)) or np.any((normalized < _LST_RANGE_K[0]) | (normalized > _LST_RANGE_K[1])):
+        raise ValueError(f'归一化结果超出 {_LST_RANGE_K[0]:g}–{_LST_RANGE_K[1]:g} K，请检查角度系数的适用范围')
     for i, row in enumerate(rows):
         row.update(lst_k=float(y[i]), correction_k=float(correction[i]), normalized_k=float(normalized[i]))
         if predicted is not None:

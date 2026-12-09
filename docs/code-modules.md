@@ -652,6 +652,7 @@ package.json 脚本中与前端相关的有：`dev`（`node dev.mjs`，同时拉
 | main.js | 9302 | 三维工作台全部逻辑：state、Three.js 预览、属性面板、对话框、保存与运行、结果查看、事件绑定、`init()` | 无导出；模块加载即执行（src/renderer/src/main.js:9302） |
 | project-schema.js | 1957 | 三维模式 工程数据模型：常量、默认值、规范化、校验、XML 导出 | `createDefaultProject`、`normalizeProject`、`parseProjectJson`、`stringifyProject`、`validateProject`、`projectToXml`、`QUALITY_PRESETS` 等 |
 | project-unified.js | 652 | 统一工程与两种旧工程的互转 | `normalizeUnified`、`histreamProjectToUnified`、`unifiedToHistreamProject`、`streamProjectToUnified`、`unifiedToStreamScene` |
+| param-defaults.js | 97 | 界面与服务端共用的参数缺省（2026-12-08 参数统一新建）；2026-12-08 公式统一新增 `FORMULA_DEFAULTS`（`stabilityCorrection` true、`rssMethod` sellers、`thermalMethod` johansen、DOE-2 `roughnessMultiplier` 0 与按类别 R_f、`urbanPlanAreaIndex` 0.3、`heatRoughnessKb` 0、土柱 17 层 / 3 m）与 `SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient` 7.69；`SKY_TEMPERATURE` 注明只用于无气象的 RT 模式 | `LSCT_DEFAULTS`、`SKY_TEMPERATURE`、`SCENE_FALLBACKS`、`FORMULA_DEFAULTS`、`tirReflectanceFallback` |
 | scene-loader.js | 1014 | 把工程对象载入 Three.js 预览场景并驱动动画 | `loadXmlScene`、`updateSceneDynamics`、`invalidateImageTextures` |
 | web-api.js | 134 | 三维工作台访问 `/api/*` 的客户端 | `webApi`（含 SSE 订阅） |
 | http.js | 36 | fetch 封装，统一错误转换 | `request`、`post` |
@@ -1271,12 +1272,13 @@ void Engine::destroy();              // 释放后端；非 Facet 模式再 appSe
 
 | 文件 | 行数(约) | 职责 | 关键导出/类型/函数 |
 | --- | --- | --- | --- |
-| `atmosphere_lut.h` | 474 | 大气 LUT 读取（按路径缓存）、四轴多线性插值、透过率加程辐射校正、Planck 与其反函数、天空像元输出值 | `sampleAtmosphereLut`、`atmosphereCorrectRadiance`、`atmosphereSkyOutputValue` |
+| `atmosphere_lut.h` | 474 | 大气 LUT 读取（按路径缓存）、四轴多线性插值、透过率加程辐射校正、Planck 与其反函数、天空像元输出值（2026-12-08 公式统一：LUT 不可用时天空像元为各向同性 Planck(T_sky)，原经验方向天空已删除） | `sampleAtmosphereLut`、`atmosphereCorrectRadiance`、`atmosphereSkyOutputValue` |
 | `energy_output.h` | 135 | 能量平衡输出汇总：Rn、热通量和、闭合残差 | `stream::energy_output::calculate/Input/Balance` |
 | `radiation_spectrum.h` | 79 | 入射光谱读取与短波归一化系数 | `readIncidentSpectrum`、`normalizedShortwaveCoefficient` |
 | `shortwave_split.h` | 127 | 气象节点总短波拆分直射与散射（fixed 或 Erbs） | `shortwave_split::parseMode/split` |
 | `soil_tir_emissivity.h` | 92 | 由土壤含水量修正热红外反射率 | `soiloptics::tirReflectance` |
-| `urban_aerodynamics.h` | 78 | 城市街谷显热（Masson 2000 中性子集）：屋顶/道路墙面/街谷出口交换系数与街谷空气温度闭合；FacetEB 与 VoxelEB 共用，由 `control.urbanAerodynamics` 开启 | `urban::Canyon`、`urban::neutralExchange`、`urban::convectiveVelocity`、`urban::surfaceCoefficient`、`urban::canyonAirTemperature` |
+| `urban_aerodynamics.h` | 96 | 城市街谷显热：屋顶/墙面/路面交换与街谷空气温度闭合；FacetEB 与 VoxelEB 共用，由 `control.urbanAerodynamics` 开启。2026-12-08 公式统一：d、z0 改 Macdonald (1998)，墙/屋面改 DOE-2、路面对数律 + Kanda（`kRoadRoughness` 0.05 m），`canyonAirTemperature` 改由出口导热 `outlet` 与各面自己的系数闭合；**已删除** `urban::neutralExchange`、`urban::surfaceCoefficient`、`urban::convectiveVelocity`（Masson 中性系数、Rowley 系数与街谷局地 w*） | `urban::Canyon`（新字段 `planAreaIndex`、`frontalAreaIndex`）、`urban::canyonGeometry`、`urban::Exchange`、`urban::macdonaldExchange`、`urban::canyonAirTemperature`、`kFallbackPlanAreaIndex`（0.3） |
+| `unified_exchange.h`（`shared/physics/`） | 1050 | 2026-12-08 公式统一共用库（`namespace stream::unified`，模板化，Ad 可用）：ψ/φ、Garratt φ*、Deardorff w*、kB⁻¹（Yang/Kanda/Brutsaert）、整体阻抗、Macdonald、DOE-2/TARP、Churchill–Bernstein、叶边界层与阻抗网络、Prata/Swinbank 长波、Ball–Berry 自洽求解、Sellers、Johansen、土柱网格、室内 Robin、Charnock；GLSL 同名 `ue_*` 在 `shared/shader/histream/unified_exchange.glsl`，Python 在 `python/stream-jax/streamjax/physics/unified_exchange.py`；测试向量 `models/engine/tests/unified/` | 见 `scratch/param-audit/formula-lib-report.md` §2 函数表 |
 | `reflectance_texture.h` / `.cpp` | 61 / 312 | 反射率扰动纹理加载、三平面采样、强度换算 | `loadReflectanceVarianceTexture`、`sampleReflectanceVarianceTriplanar`、`physicalTextureScale` |
 
 #### 4.3.6 体元运行选项与规模限制
@@ -1380,7 +1382,7 @@ readJson(path, mode)
 | `VoxelRTXml` | 上述加 `propxmls/canopyxmls/meteoxml/aerocondxml/atomcondxml` | `readJson` 只填前半部分，气象与气动字段不填（`fileio_json.cpp:869-870`） |
 | `VoxelEBXml` | 在 VoxelRT 基础上加 `fluidxml` | 气象、流体、气动由 `readJson` 填写（871-919） |
 
-其他要点：全局宏 `PI` 与 `DEG2RAD` 只有约 7 位有效数字（`structs.h:48,62`）；`N1=2001`（短波点数）与 `N2=161`（热红外点数）固定了光谱表长度（67-68）；`TLASTNUM=8`、`SOIL_MEMORY_MODES=12`、`DIFFUSENUM=64` 必须与着色器一致（53-64）。枚举 `Mode` 的取值顺序为 eRaytracing、eVoxelEB、eVoxelRT、eFacetRT、eFacetEB（129-135）。许多字段（如 `FluspectParam`、`Shape`、`MeteoMeta` 的部分成员）没有默认值，依赖解析代码赋值，源码以 DEFERRED 标注。
+其他要点：全局宏 `PI` 与 `DEG2RAD` 只有约 7 位有效数字（`structs.h:48,62`）；`N1=2001`（短波点数）与 `N2=161`（热红外点数）固定了光谱表长度（67-68）；`TLASTNUM=8`、`SOIL_MEMORY_MODES=12`、`DIFFUSENUM=64` 必须与着色器一致（53-64；2026-12-08 公式统一新增 `SOIL_COLUMN_LAYERS=17`、`TLAST_STRIDE=17`，同样须与 global.glsl 一致）。枚举 `Mode` 的取值顺序为 eRaytracing、eVoxelEB、eVoxelRT、eFacetRT、eFacetEB（129-135）。许多字段（如 `FluspectParam`、`Shape`、`MeteoMeta` 的部分成员）没有默认值，依赖解析代码赋值，源码以 DEFERRED 标注。
 
 `structs_cg.h` 的结构以缓冲或 push constant 形式上传，布局由 `static_assert` 与着色器对应：
 
@@ -1390,7 +1392,7 @@ readJson(path, mode)
 | `VoxelLstSetting`（128 字节） | `VoxellstSetting` | 7 个 offsetof 加 `sizeof==128`（162-170） |
 | `VoxelRTSetting` | `VoxelrtSetting` | 只断言 `<=128`（240）；字段增删无法被编译期发现 |
 | `VoxelLink`（48 字节）、`VoxelHex`（160 字节）、`VoxelTempe`（12 字节）、`VoxelAir`（36 字节） | `parameters.h` 同名 | `sizeof` 断言（394-395,424,472） |
-| `EBState`、`FluidParameters`（128 字节） | 同名 | 断言（517,544-546） |
+| `EBState`、`FluidParameters`（128 字节；2026-12-08 公式统一起 176 字节） | 同名 | 断言（517,544-546） |
 | `Canopy`、`SoilSet`、`LeafBio`、`WaterSet`、`Meteo`、`SensorMatrix`、`LightSet`、`MeshLink` | 同名 | 无任何断言，须人工对照 `shader/parameters.h` |
 
 注意命名差异：C++ 的 `VoxelLstSetting`、`VoxelRTSetting` 在 GLSL 中为 `VoxellstSetting`、`VoxelrtSetting`；C++ 的 `VoxelHeatflux` 在 GLSL 中为 `VoxelHeatFlux`；GLSL 的 `VoxelLink` 把法线拆成 `normalX/Y/Z` 三个 float，与 C++ 的 `glm::vec3 normal` 字节等价（`shader/parameters.h:217-230`）。`MeshBuffer` 增加了 `vertexStride`（缺省 44）与 `indexed` 两个字段，供位置专用代理网格使用（`structs_cg.h:329-341`）。
@@ -1480,7 +1482,7 @@ orthcorrect(...)           求正射输出的像素到场景坐标双线性系�
 
 1. `createConfiguredSensor` 三条分支（`src/base/geometry.cpp:349-405`）：环境变量 `STREAM_ENGINE_SENSOR_CAMERA` 指向 JSON 时直接使用其中 `viewInverse/projInverse`（各 16 个列主序数），忽略工程角度；透视投影；平行（正射）投影，平行传感器视场固定 `SENSOR_FOV=0.5` 并将相机拟合到场景范围。`STREAM_ENGINE_HEX_CONE=lod` 把 `aperture` 置为 -4 作为着色器标记，其他取值抛异常。
 2. `createLight` 在 `sza` 恰为 0 或 45 度、`saa` 贴近 45 度倍数时做 `ANGLE_COR=0.1` 度偏移，避免与体元面对齐的退化方向（`geometry.cpp:165-176`）；这会静默改变用户给定的太阳角。方位角自北顺时针，+X 北、+Z 东（183-185）。
-3. VoxelEB 的 `updateAngle` 先调用 `updateSolarAngle`，用 SPA 算法由气象时间、经纬度、年份、时区重算 `sza/saa`，并覆盖角度表中的值（`geometry.cpp:714-724,781-824`）；观测点海拔硬编码 100 m，天顶角大于 90 度时没有处理（812 行 DEFERRED 标注）。
+3. VoxelEB 的 `updateAngle` 先调用 `updateSolarAngle`，用 SPA 算法由气象时间、经纬度、年份、时区重算 `sza/saa`，并覆盖角度表中的值（`geometry.cpp:714-724,781-824`）；观测点海拔原硬编码 100 m，2026-12-08 公式统一改为 0 m（VoxelEB 输入无场景海拔字段；海拔只进视差，影响 < 1e-5°），并做大气折射（`kSpaAtmosphericRefraction`）；天顶角大于 90 度时没有处理（812 行 DEFERRED 标注）。
 4. 三个后端的 `updateSensor/updateLight` 用 `vkCmdUpdateBuffer` 同步写入；RayTracing 与 VoxelEB 加 transfer 到 compute 屏障，VoxelRT 版本不加（`geometry.cpp:534-561,1021-1049`）。
 5. 正射校正基于 `solveNadirMapping`，缩放系数固定 1.0（`geometry.cpp:37,110-155`）。
 
@@ -1576,7 +1578,7 @@ CPU 侧定义在 `src/base/structs_cg.h`，GPU 侧在 `shader/parameters.h` 与 
 | 位置 | 内容 | 说明 |
 | --- | --- | --- |
 | `src/thirdparty/tinyxml.*`、`tinystr.*`、`tinyxmlerror.cpp`、`tinyxmlparser.cpp` | TinyXML | 仅旧 XML 路径使用；4 个 `.cpp` 被 glob 编入 |
-| `src/thirdparty/spa.h` / `spa.cpp` | NREL 太阳位置算法 `SPACalc`、`spa_data` | `Geometry::updateSolarAngle` 使用 |
+| `src/thirdparty/spa.h` / `spa.cpp` | NREL 太阳位置算法 `SPACalc`、`spa_data` | 2026-12-08 公式统一：这第二份 SPA（`thirdparty/histream/src/spa.*`，原已被 CMake REMOVE_ITEM 排除）已删除；`Geometry::updateSolarAngle` 用 `shared/imaging/physics/spa.h/.cpp` 唯一一份（新增 `spaDeltaT`、`kSpaStandardPressure/Temperature`、`kSpaAtmosphericRefraction`；`Utils::calculateDeltaT` 改为转调 `spaDeltaT`） |
 | `src/thirdparty/NanoVDB.h`、`CNanoVDB.h`、`nanoutil/` | NanoVDB 与 GridBuilder 等 | `structs.h:41-43` 包含；`scene.cpp` 用 `GridBuilder<int32_t>(-1)` 建体元索引网格 |
 | `src/thirdparty/magic_enum.hpp`、`tiny_obj_loader.h` | 枚举反射、OBJ 解析 | `objloader.cpp` 定义 `TINYOBJLOADER_IMPLEMENTATION` |
 | `thirdparty/lavapipe/` | Mesa lavapipe 26.2.4：`vulkan_lvp.dll`、`lvp_icd.x86_64.json`、`README.md` | 构建时复制到可执行文件旁 `lavapipe/`，CPU 或 Auto 后端使用 |
@@ -2040,9 +2042,11 @@ updateL 管线会被创建，但源码中没有任何 `submit(VoxelEBStage::upda
 | fluidLbm、fluidCommit | fluid_lbm.comp、fluid_lbm_commit.comp | 302、39 | D3Q19 BGK LBM 一步；B 缓冲提交回 A |
 | out | voxelrad_image.comp | 922 | 传感器成像，写 outImage |
 
-公共头：fluid_common.glsl（网格索引与边界）、fluid_coupling.glsl（局部气象、船体、自由对流与 MOST 函数，仅被 include）、image_environment.glsl（图像环境系数存取）、scatter_stats.glsl（散射与太阳可见度统计，仅被 include）。
+公共头：fluid_common.glsl（网格索引与边界）、fluid_coupling.glsl（局部气象、船体、MOST 函数，仅被 include；2026-12-08 公式统一：删除自由对流与 mostPsiM/H/PhiH，新增 `voxelDoe2Coefficient`（DOE-2 系数）、`surfaceExchangeRaa`、`surfaceSensibleSlope`、`localSoilResistance`（缺省 Sellers，`rssMethod` 常数时为材质值，不再按 θref/θ 缩放）、`localSoilThermal`（缺省 Johansen）；aeresist 把面心局地风以 raa = −V 编码给 evapo/budget）、image_environment.glsl（图像环境系数存取）、scatter_stats.glsl（散射与太阳可见度统计，仅被 include）、共用库 `unified_exchange.glsl`（`ue_*`，ve/fe/voxelrt/raytracing 共用；`functions.glsl` 的 `proceduralSkyTemperature` 改为各向同性 T_sky，`soilColumnThickness/Soilheatflux/soilHeatFluxSurfaceDerivative` 改为 17 层零通量土柱）。
 
-VoxelLstSetting 为 128 字节，偏移由 static_assert 固定：radianceAddress 80、scatteringBandStart 88、scatteringStatsAddress 104、energyFinalize 112、scatteringOrders 116、energyIteration 120、imageEnvironment 124（structs_cg.h:162-170）。着色器侧结构名为 VoxellstSetting，字段在 VOXELLST 宏下含地址类字段（shader/settings.h:53-86）。统计记录 ScatteringOrderStats 为 32 字节，SolarVisibilityStats 为 64 字节，紧随 4 条散射记录之后（structs_cg.h:174-207）；FluidParameters 为 128 字节，其中 localExchange 的 x 为局部交换开关，y 为 MOST 开关，z 为场景 1/L，w 为船体水温（structs_cg.h:530-546；command.cpp:180-218）。
+VoxelEB CPU 回退（`voxeleb/cpu_soil_energy.h/.cpp`，2026-12-08 重写）：与 GPU 同公式（Yang kB⁻¹ + 整体阻抗、Deardorff w*、可选 MOST、凝露旁路、无干土截断、17 层零通量土柱）；`SoilWeather` 新增 `stabilityCorrection`、`heatRoughnessKb`，`SoilState::profileC` 为 `kCpuSoilColumnLayers = 17` 层；`SoilMaterial.vaporResistance`、`heatCapacity·density`、`conductivity` 由 `cpu_voxeleb.cpp` 按 Sellers/Johansen 或材质常数给出；不再要求关闭 MOST。
+
+VoxelLstSetting 为 128 字节，偏移由 static_assert 固定：radianceAddress 80、scatteringBandStart 88、scatteringStatsAddress 104、energyFinalize 112、scatteringOrders 116、energyIteration 120、imageEnvironment 124（structs_cg.h:162-170）。着色器侧结构名为 VoxellstSetting，字段在 VOXELLST 宏下含地址类字段（shader/settings.h:53-86）。统计记录 ScatteringOrderStats 为 32 字节，SolarVisibilityStats 为 64 字节，紧随 4 条散射记录之后（structs_cg.h:174-207）；FluidParameters 为 128 字节（2026-12-08 公式统一起 176 字节：新增 vec4 `unifiedExchange`（含 λp、λf 等，`.zw`）与 `urbanWinds`（街谷风、屋顶风、w*、`.w` = `control.heatRoughnessKb`），C++ structs_cg.h 与 GLSL parameters.h 同步、static_assert 已更新），其中 localExchange 的 x 为局部交换开关，y 为 MOST 开关，z 为场景 1/L，w 为船体水温（structs_cg.h:530-546；command.cpp:180-218）。`SoilSet` 末尾新增 int `rssMethod`、`thermalMethod`（0 = constant，1 = sellers/johansen，structs_cg.h:625-630、parameters.h:460-463、fileio_json.cpp:806-815）。
 
 #### 5.4.6 输出文件与标准输出标记
 
@@ -2057,12 +2061,12 @@ VoxelLstSetting 为 128 字节，偏移由 static_assert 固定：radianceAddres
 | process/voxelthermal_T=*.bin | outputVoxel | 每体元 3 个 float：向阳温度、背阴温度、向阳比例 |
 | process/voxel_scene_links.bin、material_sensor_spectra.csv | outputVoxel | 首个节点一次；每体元 6 个 int32 链接 |
 | process/voxelrt_T=*.bin 与 .json | outputVoxel | 辐射过程：位置 3 个、值 3 个（短波、长波、净辐射）、状态 2 个（组分编码、温度） |
-| process/voxeleb_T=*.bin 与 .json | outputVoxel | 能量过程：位置 3 个、值 5 个（LE、H、G、GPP、NPP）、可选土壤剖面 TLASTNUM 个、状态 2 个 |
+| process/voxeleb_T=*.bin 与 .json | outputVoxel | 能量过程：位置 3 个、值 5 个（LE、H、G、GPP、NPP）、可选土壤剖面 `SOIL_COLUMN_LAYERS` = 17 个（2026-12-08 公式统一，原 TLASTNUM = 8 个）、状态 2 个 |
 | process/voxelfluid_T=*.bin 与 .json | outputVoxel | 流体格：位置、风速、气温、烟、可选水汽压与相对湿度 |
 | fluid_wind_H=*.tif、fluid_air_temperature_H=*.tif | outputFluidSlices | 指定高度的水平切片 GeoTIFF，无效值 NaN |
 | capture_records.jsonl、surface_mask_P=*.bin | runObserver、output | 观测器模式的相机记录与热红外地表命中掩膜 |
 
-过程文件的记录布局：radiation 的 `recordFloats = 8`，energy 的 `recordFloats = 10 + TLASTNUM（有土壤剖面时）`，由 `componentOffset + 2` 计算（voxeleb.cpp:1297、1371）；元数据 JSON 写明偏移，读取方应以 JSON 为准。元数据里土壤剖面固定写 8 层深度（voxeleb.cpp:1413-1414）。
+过程文件的记录布局：radiation 的 `recordFloats = 8`，energy 的 `recordFloats = 10 + SOIL_COLUMN_LAYERS（有土壤剖面时，即 27；2026-12-08 前为 10 + TLASTNUM = 18）`，由 `componentOffset + 2` 计算（voxeleb.cpp:1395）；元数据 JSON 写明偏移，读取方应以 JSON 为准。元数据里土壤剖面写 17 层单元中心深度（1 cm×1.3 到 3 m，voxeleb.cpp:1507；原固定 8 层深度）。温度缓冲 `voxelTlasts` 每体元 `TLAST_STRIDE = 17` 槽（方法 1 历史与船体钢板仍只用前 `TLASTNUM = 8` 槽；显存约 ×2.1，structs.h:56-61、global.glsl:92-96、buffer.cpp:131、:939-990）。
 
 标准输出标记（供前端或脚本解析）：PROGRESS、OBSERVATION、PROCESS、FLUID_OUTPUT、SHORTWAVE_SPLIT、SHORTWAVE_SCATTERING、SHORTWAVE_SKIPPED、ENERGY_BALANCE、RADIANCE_BUFFER；仅在对应环境变量打开时输出的有 TEMPERATURE_RANGE（STREAM_ENGINE_TEMPERATURE_DIAGNOSTICS）、PASS_TIMING（STREAM_ENGINE_VOXEL_PASS_TIMING）、GPU_STAGE（STREAM_ENGINE_GPU_DIAGNOSTICS）、PROXY_GEOMETRY（STREAM_ENGINE_VOXEL_PROXY_STATS）。
 
@@ -2442,11 +2446,12 @@ computeSunlit()  -> sunlit -> sunlitPart（对象面元两侧共用一个受光�
 | 符号 | 行号 | 作用 |
 |---|---|---|
 | `facetEnergyResidualThreshold=2.0`、`facetEnergyMaxEquivalentK=0.5`、`facetEnergyViolation`、`facetEnergyConverged`（两重载） | EP:32-51 | 收敛判据 |
-| `soilEdges`（13 个层界，3 m）、`SoilResponse`、`soilResponse` | EP:57-109 | 12 层土壤向后欧拉，得 `T_i = offset_i + slope_i·Ts` |
-| `sunlitStateTransfer`、`applySunlitStateTransfer` | EP:81-102 | 受光/阴影两态面积守恒转移 |
-| `WallLayer/WallSlab/WallResponse/wallResponse` | EP:165-260 | 墙/屋面多层（最多 6 层×10 单元） |
-| `psiM/psiH/phiH`、`Aerodynamics`、`aerodynamics` | EP:299-325 | Monin–Obukhov 相似函数与冠层阻抗 |
-| `groundFreeConductance`、`groundExchange`、`inverseObukhov` | EP:409-438 | 地面自由对流修正与 1/L |
+| `soilEdges`（18 个层界，顶层 1 cm ×1.3 到 3 m，2026-12-08 公式统一，原 13 个层界）、`soilLayers`、`SoilResponse`、`soilResponse` | EP:75-170 | 17 层土壤向后欧拉，下边界零通量（原 12 层、底部固定初温），得 `T_i = offset_i + slope_i·Ts` |
+| `sunlitStateTransfer`、`applySunlitStateTransfer` | EP:109-130 | 受光/阴影两态面积守恒转移 |
+| `WallLayer/WallSlab/WallResponse/wallResponse` | EP:187-330 | 墙/屋面多层（最多 6 层×10 单元）；室内 Robin 边界 h_in 缺省 7.69（2026-12-08 公式统一，原 8） |
+| `psiM/psiH/phiH`、`Aerodynamics`、`BareSoilExchange`、`aerodynamics` | EP:330-416 | ψ/φ 改为转调共用库 `stream::unified::psim/psih/phih`（ζ 夹 [−5,1]）；`aerodynamics()` 裸地 Yang kB⁻¹ + `bulkResistance`、Garratt φ*、`canopyTopKh`、去掉 (LAI+1)、smoothstep(LAI/0.5) 过渡（2026-12-08 公式统一） |
+| `inverseObukhov` | EP:418-424 | 1/L（ζ 先夹限再换回） |
+| `ConvectionExchange`、`doe2Exchange(ΔT, cosΣ, V, R_f, faces, …)` | EP:426-450 | 2026-12-08 新增：非叶物体 DOE-2 对流系数与对 T 的斜率（含 TARP h_n 随 ΔT 项）。**已删除**：`groundFreeConductance`、`groundExchange`（Kondo–Ishida 地面自由对流） |
 | `SolverDiagnostics`、`solverDiagnostics()` | EP:447-457 | 叶片求根未收敛原子计数（运行开始 reset，FC:6002） |
 | `temperatureRoot`、`coupledLeaf`、`stomatalRoot`；`leafStomatalMaxIterations=24`、`leafStomatalLogTolerance=0.01`、`leafThermalToleranceK=0.01` | EP:462-545 | 叶温—气孔阻抗耦合求根 |
 
@@ -2474,7 +2479,7 @@ GPU 与 CPU 公式须保持一致：`energy_math.glsl` 首行注明与 `energyph
 | incident.comp | 50 | 入射辐照度，double 累加（`GL_ARB_gpu_shader_fp64`） | 求解集 | `m_incidentPipeline` |
 | spectral.comp（仅 facetrt） | 287 | 按 `pc.phase`：0 生成 optics/发射，4 漫射清直射，5/6 间接调度，2/3 输出 | Facets F、Materials M 等 10 个 | `m_spectralPipeline` |
 | energy.comp（仅 faceteb） | 211 | 按 `pc.phase`：2 长波 optics，0 通量与残差，1 牛顿更新温度；一线程一面元 | P、I、T、F、optics、H、stats | `m_energyPipeline` |
-| energy_math.glsl（仅 faceteb） | 263 | `#include` 到 energy.comp：FP64 `dexp/dlog/dpow`、饱和水汽压、Collatz、Farquhar、`thermal`、`groundExchange` | — | — |
+| energy_math.glsl（仅 faceteb） | 263 | `#include` 到 energy.comp：FP64 `dexp/dlog/dpow`、饱和水汽压、Collatz、Farquhar、`thermal`、`doe2Exchange`（2026-12-08 公式统一：原 `groundExchange` 删除；Ball–Berry 自洽循环用共用库 `UE_BB_MAX_ITERATIONS`、`ue_bbCiTarget_d/ue_bbBisectUpdate_d`；凝露带符号潜热、删干土截断） | — | — |
 
 要点：
 
@@ -2680,17 +2685,18 @@ physics 不包含 forcing、scene、app 的任何头文件（grep "#include \"..
 | `types.h` | 66 | 共用简单结构 | `Canopy`、`CropRows`、`LeafOptics`、`SoilOptics`、`OptCoeff`（types.h:27-62） |
 | `constants.h` | 47 | 常数与 LAI 有效性 | `kStefanBoltzmann = 5.670374419e-8`（:30）、`kMaxLai = 20`、`validLai`（:40-41）、`kSpectralCount = 2001`（:44） |
 | `dual.h` | 165 | 前向自动微分 | `Dual<N>`、`Ad`、`kAdSize`、`ad::exp/log/sqrt/pow/min/max/clamp`（:29-162） |
-| `optics.h/.cpp` | 31 / 217 | PROSPECT 叶片、BSM 土壤 | `readOptCoeff`、`prospect`、`bsm`、`calctav`、`expint`（optics.h:20-29） |
+| `optics.h/.cpp` | 31 / 217 | PROSPECT 叶片、BSM 土壤（2026-12-08 公式统一：`bsm` 的逐波长 soilwat 水膜混合移到共享头文件 `shared/optics/bsm_soil.h` 的 `leafoptics::soilwatReflectance`、`normalizeSoilMoisture`，本文件只合成 rdry 并调用，结果逐位不变；FacetEB/VoxelEB 的 `shared/histream/compo.cpp` 也改调同一内核，原单程水膜闭式删除） | `readOptCoeff`、`prospect`、`bsm`、`calctav`、`expint`（optics.h:20-29） |
 | `canopy.h/.cpp` | 44 / 267 | 均匀冠层四组分比例与方向反射率 | `canopyFractionsT`、`sphericalCoefficients`、`canopyReflectanceT`（canopy.h:26-42） |
 | `radiosity.h/.cpp` | 104 / 551 | hom3 节点辐射度 | `HomCanopyT<T>`、`homAbsorbed`、`homThermalScatter`、`homBeamMultiple`、`homSkyMultiple`、`homLongwave` |
 | `shortwave.h/.cpp` | 96 / 369 | 太阳谱分组、直散分配、各组分短波吸收 | `SolarBins`、`makeSolarBins`、`absorbShortwave`、`shortwaveComponents<T>`、`requestedDiffuseFraction`、`admissibleDiffuseFraction` |
-| `energy.h/.cpp` | 171 / 895 | 四组分能量平衡 | `solveEnergyNode`、`energyInputs`、`energyResiduals<T>`、`johansenSoilThermal<T>`、结构 `EnergySurface`、`Forcing`、`EnergyState`、`EnergyDiagnostics` |
-| `heat_conduction.h/.cpp` | 56 / 232 | 土壤热通量 G：7 h 历史卷积、2 m 土柱 | `surfaceHeatFluxT`、`depthHeatFlux`、`initializeColumn`、`advanceThermalState`、`SoilThermalState` |
+| `energy.h/.cpp` | 171 / 895 | 四组分能量平衡（2026-12-08 公式统一：ψ、w*、u*、冠顶 Kh、rar、叶/土路径、裸土整体阻抗、Sellers、Johansen、凝露分母 `vapourResistance` 都改调共用库 `unified_exchange.h`；`Ground::heatRoughnessKb` 缺省 0 = 公式，新增 `heatRoughnessScheme`（`kHeatRoughnessYang/Kanda/Brutsaert`），删除 `Aerodynamics::heatRoughnessKb` 副本；`stomatalResistanceT`/`leafStomatalResistance` 多一个叶片气动阻抗参数，内部用 `ue::ballBerrySolve`） | `solveEnergyNode`、`energyInputs`、`energyResiduals<T>`、`johansenSoilThermal<T>`、结构 `EnergySurface`、`Forcing`、`EnergyState`、`EnergyDiagnostics` |
+| `urban_energy.h/.cpp`（`pixeleb/`） | — | STREAM 城市像元（2026-12-08 公式统一：删除自带 `Stability`/`bulkResistance` 副本，d、z0 用 Macdonald，屋面/墙面 DOE-2，路面对数律 + Kanda，围护结构内表面 Robin 边界 `UrbanEnergySetup::indoorConvection` = 7.69；`UrbanEnergySetup::heatRoughnessKb` 缺省 0，删除 `boundaryResistance`；`UrbanResistances` 新字段 wall、street、roofWind、canyonWind） | `urbanResistances`、`implicitProfile`、`envelopeFlux` |
+| `heat_conduction.h/.cpp` | 56 / 232 | 土壤热通量 G：7 h 历史卷积、3 m 土柱（2026-12-08 公式统一：`columnLayers` 改用共用库 `soilColumnLayers()`，17 层零通量，原 2 m、16 层） | `surfaceHeatFluxT`、`depthHeatFlux`、`initializeColumn`、`advanceThermalState`、`SoilThermalState` |
 | `soil_emissivity.h` | 103 | 土壤发射率随含水量 | `soilWetWeight(T)`、`soilSaturatedEmissivity`、`soilEmissivityAtMoisture(T)`（:51-101） |
 | `hapke.h` | 103 | 粗糙土壤方向发射率 | `hapkeEmissivity`、`hapkeAlbedoForHemispherical`、`SoilEmissivityTable`（:31-101） |
 | `brightness.h` | 59 | Planck 与逆 Planck | `kPlanckC1/C2`、`planck`、`inversePlanck`、`planckT`、`inversePlanckT` |
 | `observation_errors.h` | 58 | 观测协方差求精度矩阵 | `observationPrecision`（Cholesky，:25），仅被 `assimilation.cpp` 使用 |
-| `spa.h/.cpp` | 148 / 1097 | NREL SPA 太阳位置 | `spa_data`、`SPACalc::spa_calculate`（spa.h:27-146） |
+| `spa.h/.cpp` | 148 / 1097 | NREL SPA 太阳位置（2026-12-08 公式统一：全仓唯一一份；新增 `spaDeltaT`（Espenak–Meeus ΔT）与标准大气/折射常数，`thermal_view.cpp` `solarPosition` 按气象 p、T 做折射） | `spa_data`、`SPACalc::spa_calculate`、`spaDeltaT`（spa.h:27-155） |
 | `effective_lai.h/.cpp` | — | 垄行与树冠有效 LAI | 2026-12-06 删除（审计 A6：已编译、无调用者，被 `structured_canopy` 取代） |
 | `stream_core.hpp` | — | StreamEarth 观测核心的孤立副本 | 2026-12-06 删除（审计 A6：无任何包含者） |
 
@@ -2758,7 +2764,7 @@ solveEnergyNode
 
 #### 7.3.5 土壤热、发射率与亮度
 
-`heat_conduction.cpp` 的 `kHistorySeconds = 7 h` 是 `surface` 方法的历史窗口，与 TIRTEB 相同（heat_conduction.cpp:25-29）；`depth` 方法用 1 cm 起按 1.3 倍递增到 2 m 的土柱，向后欧拉，且对地表温度精确线性化为 `G = depthIntercept + depthSlope × T` 并缓存于 `SoilThermalState`（heat_conduction.h:21-30；`depthHeatFlux` :174）。`SoilThermalState::history` 为最新在前的“上一步”温度，`advanceThermalState` 在节点提交时移位历史并推进土柱（:203）。
+`heat_conduction.cpp` 的 `kHistorySeconds = 7 h` 是 `surface` 方法的历史窗口，与 TIRTEB 相同（heat_conduction.cpp:25-29）；`depth` 方法用 1 cm 起按 1.3 倍递增到 2 m 的土柱（2026-12-08 公式统一起到 3 m、17 层、下边界零通量，与 FacetEB/VoxelEB 方法 2 同一网格），向后欧拉，且对地表温度精确线性化为 `G = depthIntercept + depthSlope × T` 并缓存于 `SoilThermalState`（heat_conduction.h:21-30；`depthHeatFlux` :174）。`SoilThermalState::history` 为最新在前的“上一步”温度，`advanceThermalState` 在节点提交时移位历史并推进土柱（:203）。
 
 土壤发射率有两层：`soil_emissivity.h` 给出宽带半球值随含水量由干端向饱和端插值（权重 `1 − exp(−max(SMC−0.05,0)/0.25)`，缺省饱和值为干端加 0.03 且不超过 0.995，soil_emissivity.h:42-83），EB 与成像共用；`hapke.h` 给出方向发射率，先二分反求单次散射反照率使半球均值等于该宽带值，再按观测天顶角取值，`SoilEmissivityTable` 以 0.1° 间隔建表（hapke.h:57-101）。`app/thermal_view.h` 的 `MoistureSoilEmissivity` 把干端与饱和端两张表按同一含水量权重混合（thermal_view.h:51-71）。
 
@@ -2790,7 +2796,7 @@ solveEnergyNode
 
 `Field` 表示一个栅格输入：`{file, band}` 或 `{value}`，`present()` 判定二者之一存在（raster.h:44-50）；`fieldRaster(field, grid, label, fallback, required)` 把它展开为整幅 `float` 数组，文件来源读取指定波段，常数来源铺满全网格（raster.cpp:145-147）。所有输入必须与地表类型栅格同网格，`requireAlignedGrid` 检查尺寸、坐标系与地理变换，不一致直接报错，不做重投影或重采样（raster.cpp:30-36）。`writeTiff` 写 float32 GeoTIFF，DEFLATE 压缩，nodata 为 NaN，波段名写入描述（raster.cpp:201）。`geographicFromGrid` 由地理变换与 CRS 求每个像元中心的 WGS84 经纬度，失败为 NaN（raster.cpp:170）。`pathFromUtf8` 与 `utf8FromPath` 是全引擎处理路径编码的唯一入口，`main.cpp` 设置 `GDAL_FILENAME_IS_UTF8`（main.cpp:247）。
 
-`ClassTable` 持有 256 个 `ClassParameters`，`find(code)` 对浮点地类码四舍五入，超出 0–255 或表项为 `Missing` 时返回空指针（classes.cpp:68-75），调用方据此把像元记为未知地类。`loadClassTable` 要求 `kind = stream-classes`、`schemaVersion = 1`，所有错误一律抛带字段路径的中文 `std::runtime_error`（classes.cpp:80-86）。读取规则：所有地类先继承土壤地面参数，再被各自的 `ground` 块覆盖；`ground.surface` 不是 `soil` 时按平面地面（`GroundKind::Flat`），`snow/ice/glacier` 另置 `ice = true`（classes.cpp:172-187）；光合途径 `C3/C4` 以外一律为 0（无气孔，叶片阻抗 625000 s m⁻¹，classes.cpp:157-161；energy.cpp:346）；叶片结构参数 N 必须 ≥ 1（classes.cpp:156）。`ClassTable::referenceHeight` 虽被读入（classes.cpp:105），但在 `models/stream` 内没有其他引用，能量平衡实际使用 `config.referenceHeight`（image.cpp:770）；要改参考高度，改配置而不是 `classes.json`。
+`ClassTable` 持有 256 个 `ClassParameters`，`find(code)` 对浮点地类码四舍五入，超出 0–255 或表项为 `Missing` 时返回空指针（classes.cpp:68-75），调用方据此把像元记为未知地类。`loadClassTable` 要求 `kind = stream-classes`、`schemaVersion = 1`，所有错误一律抛带字段路径的中文 `std::runtime_error`（classes.cpp:80-86）。读取规则：所有地类先继承土壤地面参数，再被各自的 `ground` 块覆盖；`ground.surface` 不是 `soil` 时按平面地面（`GroundKind::Flat`），`snow/ice/glacier` 另置 `ice = true`（classes.cpp:172-187）；光合途径 `C3/C4` 以外一律为 0（无气孔，叶片阻抗 625000 s m⁻¹，classes.cpp:157-161；energy.cpp:346）；叶片结构参数 N 必须 ≥ 1（classes.cpp:156）。2026-12-08 起 `ClassTable::referenceHeight`（缺省 15）是能量平衡参考高度的缺省来源，运行配置写了 `energy.referenceHeight` 才覆盖（pixeleb.cpp buildSurface）；土壤的导热率、热容、表面阻抗及方法同样取地类表，配置写了才覆盖。
 
 ### 7.5 forcing/：气象强迫
 
@@ -2799,7 +2805,7 @@ solveEnergyNode
 | 文件 | 行数(约) | 职责 | 关键导出 |
 | --- | --- | --- | --- |
 | `forcing_source.h/.cpp` | 80 / 25 | 数据源抽象接口与运行报告 | `ForcingSource`、`ForcingWeights`、`ForcingReport`（去重的 `warn/info`） |
-| `forcing_metadata.h/.cpp` | 165 / 939 | 元数据结构、预设、解析校验、单位与物理换算 | `ForcingMetadata`、`ForcingChannel`、`ForcingIssues`、`resolveForcingMetadata`、`forcingPresetNames/Json`、`forcingMetadataSummaryJson`、`forcingUnit`、`forcingBrutsaertLongwave` |
+| `forcing_metadata.h/.cpp` | 165 / 939 | 元数据结构、预设、解析校验、单位与物理换算 | `ForcingMetadata`、`ForcingChannel`、`ForcingIssues`、`resolveForcingMetadata`、`forcingPresetNames/Json`、`forcingMetadataSummaryJson`、`forcingUnit`、`forcingClearSkyLongwave`（2026-12-08 公式统一：原 `forcingBrutsaertLongwave` 改名，改调共用库 Prata 1996 / Swinbank） |
 | `era5.h/.cpp` | 107 / 1188 | 网格数据包登记与读取（ERA5、ERA5-Land、元数据驱动的其他网格） | `registerPack`、`registerForcingPack`、`Pack`、`requiredVariables`、`optionalVariables` |
 | `station_source.h/.cpp` | 85 / 557 | 站点 CSV 数据源 | `StationSource`（最近站或 IDW，最多 4 站） |
 | `forcing_resample.h/.cpp` | 89 / 366 | 时间标准化：瞬时插值、通量分配、标准量合成、覆盖检查 | `resampleInstant`、`fluxRecordsFrom`、`distributeFlux`、`standardiseQuantities`、`forcingChannelKeys`、`checkRecordsCover` |
@@ -2949,7 +2955,7 @@ QA 位常量集中在 `inversion.h:41-60`，同化直接引用，位定义与默
   构造观测列表 obs（温度 150–400 K、σ 有限为正、QA 与 rejectQaBits 与运算为 0）  (:321-355)
   确定控制量：RT 为有效背景的四组分温度；EB 为土壤水分加 Vcmax（C3/C4 且 LAI>0）；
               有光学观测时加 LAI                                                 (:362-387)
-  背景协方差：对角 σ²，组分温度间相关 0.5，求逆得 B^-1                          (:418-425)
+  背景协方差：对角 σ²，组分温度间相关 0.25（2026-12-08 与反演统一），求逆得 B^-1                          (:418-425)
   evaluate(x)：Ad 播种 → [RT: 温度即控制量；EB: ebSolver] → thermalPixel<Ad> 或
               canopyReflectanceT<Ad> → h[i] 及对控制量的导数                     (:436-516)
   MAP 高斯-牛顿：增量形式，回溯步长 1、1/2、1/4，仅在代价 J 下降时接受            (:524-628)
@@ -2957,7 +2963,7 @@ QA 位常量集中在 `inversion.h:41-60`，同化直接引用，位定义与默
 写 analysis_* / background_* 产品                                               (:748-783)
 ```
 
-内置缺省全部是 `assimilation.cpp` 顶部的 `constexpr`：背景温度 σ 5 K 且相关 0.5、土壤水分 σ 0.10、Vcmax 相对 σ 0.3、LAI 相对 σ 0.3；迭代 RT 20 次、EB 10 次；收敛判据为各控制量步长小于其先验 σ 的 1e-3（assimilation.cpp:55-66）。`analysis_qa.tif` 12 个波段依次为 QA、O−B、O−A、O−A RMS、DFS、观测数、迭代次数、J_b、J_a，以及 2026-12-01 追加的 O−B RMS、σ 缩小到 0.9 以下的控制量个数、是否采用分析场（assimilation.cpp 约 :258，只能向后追加）。同化只分析 `SurfaceKind::Vegetation` 的像元（:285）。分析 QA 带 `adoptRejectBits`（缺省位 2、4）的像元不采用分析场、回退背景；位 8/9/10/11 仍只标注。EB 背景的过境节点未闭合（`EbOutcome::converged` 为假）时不线性化：背景处未闭合则该像元不分析。
+内置缺省全部是 `assimilation.cpp` 顶部的 `constexpr`：背景温度 σ 5 K 且相关 0.25（与反演共用 config.h 的 kDefaultTemperature*）、土壤水分 σ 0.10（上下界 0.05–0.55）、Vcmax 相对 σ 0.3、LAI 相对 σ 0.3；迭代 RT 20 次、EB 10 次；收敛判据为各控制量步长小于其先验 σ 的 1e-3（assimilation.cpp:55-66）。`analysis_qa.tif` 12 个波段依次为 QA、O−B、O−A、O−A RMS、DFS、观测数、迭代次数、J_b、J_a，以及 2026-12-01 追加的 O−B RMS、σ 缩小到 0.9 以下的控制量个数、是否采用分析场（assimilation.cpp 约 :258，只能向后追加）。同化只分析 `SurfaceKind::Vegetation` 的像元（:285）。分析 QA 带 `adoptRejectBits`（缺省位 2、4）的像元不采用分析场、回退背景；位 8/9/10/11 仍只标注。EB 背景的过境节点未闭合（`EbOutcome::converged` 为假）时不线性化：背景处未闭合则该像元不分析。
 
 #### 7.6.8 parallel_error.h
 
@@ -2999,7 +3005,7 @@ OpenMP 并行区内抛出的异常会触发 `std::terminate`。本引擎的统�
 12. 改常数：`kStefanBoltzmann` 全引擎共用，改它会同时移动 EB、辐射度与成像；`kPlanckC1/C2` 与 `kRad` 是为与旧结果或 TiRT 逐位一致而保留的，改前先读各处注释（constants.h:19-22；brightness.h:25-29）；`kMaxLai = 20` 同时影响配置校验、成像、反演与同化（`validLai` 的所有调用点）。
 13. （已过时，2026-12-06）原“接入 `effective_lai`”一条：垄行、树冠已由 `structured_canopy` 实现，`effective_lai.*` 已删除。
 14. 新增源文件：加入 `CMakeLists.txt` 的 `add_executable(stream …)`；若属于梯度测试链路，也要加入 `stream_jacobian_check` 的列表（CMakeLists.txt:11-34、48-54）。源文件按 UTF-8 保存，MSVC 已加 `/utf-8`，源码内中文日志与错误信息依赖于此。
-15. 易错点汇总：RT 模式组分温度不在 100–400 K 会被静默置 NaN（image.cpp:1174-1178），常见原因是误给了摄氏度；用户土壤水分被截断到 0.05–0.55，而 ERA5 路径截断到 0–1，且“大于 1 视为百分数”（image.cpp:453-460）；`ClassTable::referenceHeight` 未被使用（见 7.4）；`config.cpp` 的 `region` 终点不包含（image.cpp:263-269）；面元地形需要 8 邻域，栅格最外一圈坡度恒为 0（image.cpp:693-700）。
+15. 易错点汇总：RT 模式组分温度不在 100–400 K 会被静默置 NaN（image.cpp:1174-1178），常见原因是误给了摄氏度；用户土壤水分被截断到 0.05–0.55，而 ERA5 路径截断到 0–1，且“大于 1 视为百分数”（image.cpp:453-460）；`ClassTable::referenceHeight` 是参考高度缺省来源（2026-12-08 起，见 7.4）；`config.cpp` 的 `region` 终点不包含（image.cpp:263-269）；面元地形需要 8 邻域，栅格最外一圈坡度恒为 0（image.cpp:693-700）。
 
 ## 8. 工具、测试、构建与发布脚本
 

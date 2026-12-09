@@ -30,7 +30,7 @@ LSCT 必须同时给出组分比例或权重来源，否则四个温度不可解
 
 输入：两个热红外波段亮温 `BT1/BT2`（K）、两波段发射率 `ε1/ε2`、柱水汽（cm）、观测天顶角（°）、可选云掩膜。输出：`temperature_k`、`quality_flag`。
 
-系数为 `(VZA 节点, 水汽分箱边界, 8)` 的三维数组：相邻 VZA 节点线性插值系数，水汽只做分箱不插值，超出标定域不外推（VZA 最末节点允许，水汽最末边界不允许）。结果超出 220–365 K 置 NoData 并标记 `OUT_OF_RANGE`。
+系数为 `(VZA 节点, 水汽分箱边界, 8)` 的三维数组：相邻 VZA 节点线性插值系数，水汽只做分箱不插值，超出标定域不外推（VZA 最末节点允许，水汽最末边界不允许）。结果超出 200–380 K（2026-12-08 与 LST/LSCT/同化的产品有效域统一，原 220–365 K）置 NoData 并标记 `OUT_OF_RANGE`。
 
 配套的输入构造：方向植被覆盖率 `fvc = 1 - exp(-G·LAI/cos θv)`（`G = 0.5`）与混合有效发射率（含多次散射项，公共默认散射因子 0.75，部分案例用 0.05 并需显式记录）。**T–ε 退化**：单波段热红外不能同时反演温度和发射率，单通道产品必须外部给定发射率与大气校正。
 
@@ -96,7 +96,7 @@ y_j = B⁻¹(λ_j, L_j / ε_fix,j)                          （LST 产品观测�
 T_sky = (L↓ / σ)^(1/4)
 ```
 
-L↓ 由配置 `skyLongwave` 决定（见 `models/stream/README.md`“热红外观测算子”）：缺省时 EB 取过境时刻 ERA5 `strd`，RT 取 Swinbank 晴空公式（阴影叶片温度代替气温；只做 LST 反演且没有组分温度时用该像元观测亮温的均值），`{"mode": "none"}` 关闭。L↓ 在反演前由背景状态一次确定，反演与其后验的正向图像用同一算子。LST 观测的方差中发射率项相应改为 σ_ε · (B(T) − B(T_sky)) / B′(y_j)（亮温观测），LST 产品观测仍为 σ_ε · B(T) / (ε_fix B′(y_j))。
+L↓ 由配置 `skyLongwave` 决定（见 `models/stream/README.md`“热红外观测算子”）：缺省时 EB 取过境时刻 ERA5 `strd`（强迫无长波而元数据写了 `fallback: "brutsaert"` 时，2026-12-08 公式统一起按 Prata 1996 晴空式补，原 Brutsaert 1975），RT 取 Swinbank 晴空公式（阴影叶片温度代替气温；只做 LST 反演且没有组分温度时用该像元观测亮温的均值），`{"mode": "none"}` 关闭。L↓ 在反演前由背景状态一次确定，反演与其后验的正向图像用同一算子。LST 观测的方差中发射率项相应改为 σ_ε · (B(T) − B(T_sky)) / B′(y_j)（亮温观测），LST 产品观测仍为 σ_ε · B(T) / (ε_fix B′(y_j))。
 
 因此反演 STREAM 自己模拟的影像时，可以精确回到生成它的温度（闭合性）。地形坡面模式下观测权重仍按水平地表计算，日志给出警告。
 
@@ -125,7 +125,7 @@ J(x) = Σ_j (y_j − h_j(x))² / σ_j² + (x − x_b)ᵀ B⁻¹ (x − x_b)
   "mask": { "file": "cloud.tif" },          // 可选，非 0 不参与
   "prior": { "sd": 5, "correlation": 0 },   // LSCT 背景场误差（K）与组分间相关
   "emissivitySd": 0.01,                     // LST 发射率误差
-  "window": 1,                              // LSCT 窗口，1–9 的奇数
+  "window": 3,                              // LSCT 窗口，1–9 的奇数（缺省 3）
   "maxIterations": 20
 }
 ```
@@ -154,7 +154,7 @@ J(x) = Σ_j (y_j − h_j(x))² / σ_j² + (x − x_b)ᵀ B⁻¹ (x − x_b)
 | RT | Tss/Tsh/Tcs/Tch（+ LAI） | 对偶数前向自动微分贯通四组分权重、hom3、土壤发射率、Planck、冠层反射率 |
 | EB | 土壤水分、Vcmax（+ LAI） | 同上，组分温度对控制变量的导数由过境时刻能量平衡收敛点隐式微分 dT/dx = −(∂R/∂T)⁻¹∂R/∂x 给出 |
 
-发射率不是控制变量。默认值：σ_o 亮温 0.5 K、LST 1.0 K、组分 2.0 K、反射率 0.02；σ_b 组分温度 5 K（相关 0.5）、土壤水分 0.10、Vcmax 30%、LAI 30%；RT 20 次、EB 10 次 Gauss–Newton 迭代。输出 `analysis_components.tif`、`background_components.tif`、`analysis_uncertainty.tif`、`analysis_qa.tif`（质量位、O−B、O−A、O−A RMS、DFS、观测数、迭代），EB 或有光学时加 `analysis_controls.tif`、`background_controls.tif`，EB 加 `analysis_fluxes.tif`；同次 `optical_*`/`tir_*` 为分析场的正向图像。摘要写入 `scene_summary.json` 的 `assimilation` 字段。公式见理论手册 15.6 节。
+发射率不是控制变量。默认值：σ_o 亮温 0.5 K、LST 1.0 K、组分 2.0 K、反射率 0.02；σ_b 组分温度 5 K（相关 0.25）、土壤水分 0.10（范围 0.05–0.55）、Vcmax 30%、LAI 30%；RT 20 次、EB 10 次 Gauss–Newton 迭代。输出 `analysis_components.tif`、`background_components.tif`、`analysis_uncertainty.tif`、`analysis_qa.tif`（质量位、O−B、O−A、O−A RMS、DFS、观测数、迭代），EB 或有光学时加 `analysis_controls.tif`、`background_controls.tif`，EB 加 `analysis_fluxes.tif`；同次 `optical_*`/`tir_*` 为分析场的正向图像。摘要写入 `scene_summary.json` 的 `assimilation` 字段。公式见理论手册 15.6 节。
 
 尚未实现：EnKF / 时间序列 4D-Var、跨像元的空间背景相关、过境前土壤热历史的导数（求导时冻结）。
 ## 8. 实现边界与已知缺口

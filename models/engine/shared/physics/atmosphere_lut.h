@@ -413,26 +413,14 @@ inline float atmosphereSkyOutputValue(const AtmosphereXml& settings,
         return std::clamp(apparentReflectance, 0.002f, 0.85f);
     }
 
-    const float zenith = std::clamp(skyZenithDegrees, 0.0f, 89.5f) *
-                          3.14159265358979323846f / 180.0f;
-    const float cosineZenith = std::max(0.05f, std::cos(zenith));
-    // 热红外：优先使用 LUT 程辐射；LUT 不可用或为 0 时走下面的经验方向天空模型。
+    // 热红外：优先使用 LUT 程辐射；LUT 不可用或为 0 时用各向同性天空。
     float radiance = settings.enabled ? correction.pathRadiance : 0.0f;
     if (!(radiance > 0.0f)) {
-        // Empirical directional sky: interpolate radiance by cos(theta).
-        // Zenith uses the configured zenith emissivity; the longer horizon
-        // path approaches black-body radiance at the configured sky temperature.
-        // This retains a visible, continuous angular gradient even for the
-        // near-horizontal views used by perspective sensors.
-        const float zenithEmissivity = settings.enabled &&
-                                       correction.transmittance < 0.999f
-            ? std::clamp(1.0f - correction.transmittance, 0.08f, 0.995f)
-            : 0.72f;
-        const float atmosphericFraction = std::clamp(
-            1.0f - (1.0f - zenithEmissivity) * cosineZenith,
-            zenithEmissivity, 1.0f);
+        // 2026-12-08 公式统一（规范 §1.11）：删除经验方向天空（天顶发射率 0.72、按 cosθ 插值到地平线黑体），
+        // 改为各向同性 Planck(T_sky)。T_sky 由调用方给出：有气象的 EB 为 (L↓/σ)^¼（与能量平衡同一 L↓），
+        // RT 模式为工程 skyTemperature。2026-12-08 参数统一：T_sky 限幅 100–400 K。
         radiance = atmospherePlanckRadiance(
-            wavelength, std::max(120.0f, skyTemperatureKelvin)) * atmosphericFraction;
+            wavelength, std::clamp(skyTemperatureKelvin, 100.0f, 400.0f));
     }
     return temperatureOutput
         ? atmosphereInversePlanckTemperature(wavelength, radiance) : radiance;

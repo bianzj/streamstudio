@@ -433,7 +433,8 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
     }
     return true
   }
-  // 作用：处理 change 事件：来源类型、辐射时间戳、可选变量开关、长波回退（brutsaert 晴空参数化）、
+  // 作用：处理 change 事件：来源类型、辐射时间戳、可选变量开关、长波回退（值名 brutsaert 沿用；2026-12-08 公式统一起
+  //   引擎按 Prata 1996 晴空参数化，无湿度时 Swinbank）、
   //       以及其余字段（交给 onField）。data-fm-open 的事件只拦截不处理。
   function onChange(event) {
     const target = event.target

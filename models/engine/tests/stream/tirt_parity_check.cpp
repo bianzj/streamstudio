@@ -17,6 +17,8 @@
 //   被检查（只有注释 / spectrum 行）时，各记一次失败（检查项 "reference format: ..."），并打印文件名与行号。
 //   这样参考文件改了列布局而检查程序没跟着改时，不会因为行被静默跳过而“0 失败”通过。
 // 说明：只比无量纲量。引擎的 Planck 常数与 TiRT 不同，亮温不在这里比。
+// 2026-12-08 公式统一：T5 的 uaero（城市空气动力阻抗）与 uenv（围护结构传导，室内边界改 Robin）两组标为
+//   “2026-12-08 公式统一后有意偏离 TiRT”，只报告差值、不计失败；辐射部分（比例、权重、反射率、短波 / 长波吸收）仍按 1e-9 对照。
 // ==========================================================================
 
 #include "../../shared/imaging/physics/canopy.h"
@@ -48,10 +50,14 @@ struct Tally {
     double worst = 0.0;
     long long checks = 0, failures = 0;
     std::string where;
+    // 2026-12-08 公式统一：被统一公式替换掉的关系（城市空气动力阻抗、围护结构室内边界）有意偏离 TiRT，
+    // 这些检查组只报告差值，不计入失败（见 docs/stream.md“TiRT 对照”）。
+    bool informational = false;
 };
 
 std::map<std::string, Tally> tallies;
 double tolerance = 1e-9;
+constexpr const char* kIntentionalDeviation = "2026-12-08 公式统一后有意偏离 TiRT";
 
 void check(const std::string& name, double actual, double expected, const std::string& where, double limit = -1.0)
 {
@@ -75,9 +81,11 @@ void formatFailure(const std::string& name, const std::string& where)
 }
 
 // 有量纲的通量（W m-2、μmol m-2 s-1）按相对差比：|差| / max(1, |参考值|)。
-void checkRelative(const std::string& name, double actual, double expected, const std::string& where)
+// informational = true：该组为“2026-12-08 公式统一后有意偏离 TiRT”，只报告差值，不计失败。
+void checkRelative(const std::string& name, double actual, double expected, const std::string& where, bool informational = false)
 {
     Tally& tally = tallies[name + " [relative]"];
+    tally.informational = tally.informational || informational;
     const double difference = std::isfinite(actual) && std::isfinite(expected)
         ? std::abs(actual - expected) / std::max(1.0, std::abs(expected))
         : (std::isnan(actual) && std::isnan(expected) ? 0.0 : 1e300);
@@ -295,6 +303,8 @@ int main(int argc, char** argv)
             }
             ++cases;
         } else if (tag == "uaero" && v.size() == 19) {
+            // 2026-12-08 公式统一（规范 §1.3、§1.6、§1.7）：城市阻抗改为 Macdonald d/z0、DOE-2 屋面 / 墙面、路面对数律 + Kanda kB⁻¹，
+            // 有意偏离 TiRT aerodynamic.py 的城市分支：只报告差值（屋面 = ΔT=0 的 DOE-2 参考阻抗，街谷 = 路面阻抗）。
             UrbanEnergySetup setup;
             setup.building.length = v[0]; setup.building.width = v[1]; setup.building.height = v[2]; setup.building.density = v[3];
             setup.canopy.lai = v[4];
@@ -302,17 +312,21 @@ int main(int argc, char** argv)
             const std::string where = "aero building h " + std::to_string(v[2]) + " lai " + std::to_string(v[4]) + " L " +
                                       std::to_string(v[12]) + " H " + std::to_string(v[13]) + " u " + std::to_string(v[8]);
             const auto r = urbanResistances(setup, v[7], v[5], v[6], 0.05, 400.0, v[8], v[9], v[14], inverse, v[13]);
-            checkRelative("urban aerodynamic resistances", r.roof, v[15], where);
-            checkRelative("urban aerodynamic resistances", r.canyon, v[16], where);
-            checkRelative("urban aerodynamic resistances", r.leaf, v[17], where);
-            checkRelative("urban aerodynamic resistances", r.ustar, v[18], where);
+            const std::string group = std::string("urban aerodynamic resistances (") + kIntentionalDeviation + ")";
+            checkRelative(group, r.roof, v[15], where, true);
+            checkRelative(group, r.street, v[16], where, true);
+            checkRelative(group, r.leaf, v[17], where, true);
+            checkRelative(group, r.ustar, v[18], where, true);
             ++cases;
         } else if (tag == "uenv" && v.size() == 15) {
+            // 2026-12-08 公式统一（规范 §1.18）：室内边界 Dirichlet → Robin（h_in = 7.69），有意偏离 TiRT：只报告差值。
             std::vector<double> next;
             const double flux = envelopeFlux(v[0], {v[1], v[2], v[3], v[4]}, v[5], v[6], v[7], v[8], v[9], 3, &next);
             const std::string where = "envelope T " + std::to_string(v[0]) + " dt " + std::to_string(v[5]);
-            checkRelative("urban envelope conduction", flux, v[10], where);
-            for (int k = 0; k < 4 && k < static_cast<int>(next.size()); ++k) checkRelative("urban envelope profile", next[k], v[11 + k], where);
+            const std::string suffix = std::string(" (") + kIntentionalDeviation + ")";
+            checkRelative("urban envelope conduction" + suffix, flux, v[10], where, true);
+            for (int k = 0; k < 4 && k < static_cast<int>(next.size()); ++k)
+                checkRelative("urban envelope profile" + suffix, next[k], v[11 + k], where, true);
             ++cases;
         } else if (tag == "urban" && v.size() == 37) {
             // T4：城市 8 组分有效发射率（TiRT run._surface_result 端到端）与方向反射率。
@@ -508,12 +522,20 @@ int main(int argc, char** argv)
                         1e6 * exactSeconds / rowCases.size(), 1e6 * tableSeconds / rowCases.size(), tables.size(), total);
     }
 
-    long long failures = 0;
+    long long failures = 0, deviations = 0;
     std::printf("%-52s %10s %9s %12s  %s\n", "quantity", "checks", "failures", "max |diff|", "worst case");
     for (const auto& [name, tally] : tallies) {
+        if (tally.informational) {
+            // 只报告：失败列写超出容差的个数（不计入退出码）。
+            std::printf("%-52s %10lld %9s %12.3e  %s  [report only: %lld above tolerance]\n", name.c_str(), tally.checks, "-",
+                        tally.worst, tally.where.c_str(), tally.failures);
+            deviations += tally.failures;
+            continue;
+        }
         std::printf("%-52s %10lld %9lld %12.3e  %s\n", name.c_str(), tally.checks, tally.failures, tally.worst, tally.where.c_str());
         failures += tally.failures;
     }
-    std::printf("%lld cases, tolerance %.1e, %lld failed checks\n", cases, tolerance, failures);
+    std::printf("%lld cases, tolerance %.1e, %lld failed checks (%lld report-only differences: %s)\n", cases, tolerance, failures,
+                deviations, kIntentionalDeviation);
     return static_cast<int>(std::min<long long>(failures, 999));
 }

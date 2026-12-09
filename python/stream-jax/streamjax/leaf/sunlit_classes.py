@@ -61,9 +61,9 @@ def _sunlit_classes_ve(leaf, temperature, diffuse_par, direct_par, diffuse_absor
     def update(_, state):
         """Update per-class resistance and temperature while preserving invalid states."""
         t, leaf_result = state
-        ei = _saturation_st(t, s)
-        eb = jnp.maximum(0.0, ea + (ei - ea) * ra / (ra + 2.0 * leaf_result.resistance))
-        solved = _collatz_ve(leaf, t, par, eb, p, rel_depth, cs, rho, oxygen, s)
+        # 2026-12-08 公式统一（规范 §1.13）：叶面湿度由统一 Ball–Berry 自洽求解（gb = 每片叶阻抗 ra/2），
+        # 原 eb = ea + (ei − ea)·ra/(ra + 2rs) 已删除
+        solved = _collatz_ve(leaf, t, par, ea, p, rel_depth, cs, rho, oxygen, s, 0.5 * ra)
         valid = leaf_result.valid & solved.valid
         resistance = jnp.where(valid, solved.resistance, leaf_result.resistance)
         le = _latent_ve(t, rho, p, ea, ra, 2.0 * resistance, s)

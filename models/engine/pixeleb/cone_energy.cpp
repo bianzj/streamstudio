@@ -7,6 +7,7 @@
 // ==========================================================================
 
 #include "cone_energy.h"
+#include "../shared/imaging/physics/constants.h"
 #include "structured_shortwave.h"
 
 #include <algorithm>
@@ -15,7 +16,7 @@
 namespace stream {
 namespace {
 
-constexpr double kG = 0.5;
+constexpr double kG = kLeafProjection;  // 2026-12-08: single definition in physics/constants.h
 constexpr double kDeg = kPi / 180.0;
 
 bool hasCanopy(const ConePatch& p)

@@ -1,8 +1,8 @@
 // ==========================================================================
 // 文件：heat_conduction.cpp
-// 功能：土壤（地表）导热通量 G 的两种算法：7 h 表面温度历史卷积、2 m 土柱隐式有限体积
+// 功能：土壤（地表）导热通量 G 的两种算法：7 h 表面温度历史卷积、3 m 土柱隐式有限体积
 // 主要模块：
-//   1. 土柱网格 columnLayers / sharedColumnLayers：1 cm 起按 1.3 倍递增至 2 m
+//   1. 土柱网格 columnLayers / sharedColumnLayers：1 cm 起按 1.3 倍递增至 3 m（2026-12-08 公式统一，规范 §17：共用库网格）
 //   2. columnStart / columnProfile：向后欧拉有限体积求解（上边界给定地表温度，下边界零通量）
 //   3. initializeColumn：按分层锚点温度初始化土柱
 //   4. surfaceHeatFluxT / surfaceHeatFlux：半无限介质对分段线性温度历史的地表热通量
@@ -15,6 +15,7 @@
 // ==========================================================================
 
 #include "heat_conduction.h"
+#include "../shared/physics/unified_exchange.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,31 +23,18 @@
 namespace stream {
 namespace {
 
-// 常数：历史窗口与土柱几何（深度 2 m；最上层 1 cm，每层比上一层厚 1.3 倍）。
+// 常数：历史窗口（土柱几何见下方 columnLayers：3 m，最上层 1 cm，每层比上一层厚 1.3 倍）。
 // FIX(2026-11-21 B9): TiRT/TIRTEB keep the same 7 h window (heat_conduction.py HISTORY_SECONDS; TIRTEB theory §G
 // "保存实际经过的 7 小时时间窗"), so this is not a STREAM-only shortening. (Former, wrong comment: "TiRT/TIRTEB
 // integrate 48 h of surface temperature; STREAM only needs the last 7 h (project decision).")
 constexpr double kHistorySeconds = 7.0 * 3600.0;
-constexpr double kColumnDepth = 2.0;      // m
-constexpr double kColumnTopLayer = 0.01;  // m
-constexpr double kColumnGrowth = 1.3;
 
 // 模块：生成土柱各层厚度（m）。
-// 说明：从 1 cm 开始逐层 × 1.3 直到接近 2 m；最后剩余厚度小于最后一层时并入最后一层，
-//       否则单独成层，保证总厚度恰为 2 m。
+// 2026-12-08 公式统一（规范 §1.17）：网格调用共用库 ue::soilColumnLayers()——顶层 1 cm，逐层 ×1.3，总深 3 m
+// （原 2 m），最后剩余厚度小于最后一层时并入最后一层；下边界零通量（columnProfile）。FacetEB / VoxelEB 方法 2 用同一网格。
 std::vector<double> columnLayers()
 {
-    std::vector<double> layers;
-    double total = 0.0, thickness = kColumnTopLayer;
-    while (total + thickness < kColumnDepth - 1.0e-9) {
-        layers.push_back(thickness);
-        total += thickness;
-        thickness *= kColumnGrowth;
-    }
-    const double remainder = kColumnDepth - total;
-    if (!layers.empty() && remainder < layers.back()) layers.back() += remainder;
-    else layers.push_back(remainder);
-    return layers;
+    return stream::unified::soilColumnLayers();
 }
 
 // The layer geometry is fixed; build it once (thread-safe static initialisation).

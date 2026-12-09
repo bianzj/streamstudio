@@ -129,8 +129,9 @@ float surfaceThermalEmissivity(float reflectance, float transmittance,
     //       使天底方向仍保持基础发射率，仅在斜视方向产生变化。
     float singleScatteringAlbedo = clamp(
         1.0 - baseEmissivity * baseEmissivity, 1e-5, 0.999);
-    float directional = Emissivity_Hapke(mu, singleScatteringAlbedo, 1.5);
-    float reference = Emissivity_Hapke(1.0, singleScatteringAlbedo, 1.5);
+    // 2026-12-08 公式统一（规范 §1.22）：Hapke 热红外 K 1.5 → 1.0（与 st、FacetEB CPU 相同）。
+    float directional = Emissivity_Hapke(mu, singleScatteringAlbedo, 1.0);
+    float reference = Emissivity_Hapke(1.0, singleScatteringAlbedo, 1.0);
     float hapkeEmissivity = clamp(
         baseEmissivity * directional / max(reference, 1e-6), 0.0, 1.0);
     return mix(baseEmissivity, hapkeEmissivity, strength);

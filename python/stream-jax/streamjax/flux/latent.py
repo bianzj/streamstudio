@@ -7,6 +7,9 @@ Source: ``H:shader/faceteb/energy_math.glsl:73-83`` and ``S:physics/energy.cpp:4
 Settings: ``const.kelvin``, ``const.vapor_mass_ratio``, ``param.vapor.latent_heat_0c`` / ``latent_heat_slope``
 (lambda = (latent_heat_0c/1e6 - (-latent_heat_slope/1e6)·c)·1e6, the engine's operand order; both quotients are exact),
 ``limit.pressure_min``, ``limit.latent_resistance_min``.
+
+2026-12-08 公式统一（规范 §1.15）：三个引擎都允许凝露（负潜热，fe 原 max(0, es − e)）；凝露时（e_a ≥ es(T)）绕过表面/
+气孔阻抗，只用空气动力阻抗（与 ``ue.vapour_resistance`` 同式）。
 """
 from __future__ import annotations
 
@@ -14,6 +17,11 @@ import jax.numpy as jnp
 
 from streamjax.core.settings import resolve
 from streamjax.flux.vapor import _saturation, _saturation_slope_engine, _saturation_slope_engine_st, _saturation_st
+
+
+def _path(aero_resistance, surface_resistance, vapor_pressure, saturation):
+    """Vapour path: ra + rs, or ra alone under condensation (e_a ≥ es, 规范 §1.15)."""
+    return jnp.where(vapor_pressure >= saturation, aero_resistance, aero_resistance + surface_resistance)
 
 
 def _lambda_terms(s):
@@ -27,7 +35,7 @@ def latent(temperature, air_density, air_pressure, vapor_pressure, aero_resistan
 
     Temperature is in K, density in kg m⁻³, both pressures in hPa and
     resistances in s m⁻¹. VoxelEB takes surface resistance per leaf face.
-    FacetEB floors the vapour deficit at zero.
+    Condensation (negative LE) is allowed in every variant and bypasses the surface resistance.
     """
     s = resolve(variant, settings, ("fe", "ve", "st"), "latent")
     if variant == "st":
@@ -43,8 +51,9 @@ def _latent_fe(temperature, air_density, air_pressure, vapor_pressure, aero_resi
     ratio, p_min, r_min = s["const.vapor_mass_ratio"], s["limit.pressure_min"], s["limit.latent_resistance_min"]
     c = temperature - s["const.kelvin"]
     lam = (l0 - l1 * c) * 1.0e6
-    deficit = ratio * jnp.maximum(0.0, _saturation(temperature, s) - vapor_pressure) / jnp.maximum(p_min, air_pressure)
-    return air_density * lam * deficit / jnp.maximum(r_min, aero_resistance + surface_resistance)
+    es = _saturation(temperature, s)
+    deficit = ratio * (es - vapor_pressure) / jnp.maximum(p_min, air_pressure)
+    return air_density * lam * deficit / jnp.maximum(r_min, _path(aero_resistance, surface_resistance, vapor_pressure, es))
 
 
 def latent_slope_engine(temperature, air_density, air_pressure, vapor_pressure, aero_resistance, surface_resistance, *,
@@ -72,8 +81,8 @@ def _latent_slope_engine_fe(temperature, air_density, air_pressure, vapor_pressu
     es = _saturation(temperature, s)
     slope = _saturation_slope_engine(temperature, s)
     lam = (l0 - l1 * c) * 1.0e6
-    deficit = ratio * jnp.maximum(0.0, es - vapor_pressure) / jnp.maximum(p_min, air_pressure)
-    d = air_density / jnp.maximum(r_min, aero_resistance + surface_resistance) * (
+    deficit = ratio * (es - vapor_pressure) / jnp.maximum(p_min, air_pressure)
+    d = air_density / jnp.maximum(r_min, _path(aero_resistance, surface_resistance, vapor_pressure, es)) * (
         s["param.vapor.latent_heat_slope"] * deficit + lam * ratio * slope / jnp.maximum(p_min, air_pressure))
     return jnp.maximum(0.0, d)
 
@@ -83,7 +92,8 @@ def _latent_ve(temperature, air_density, air_pressure, vapor_pressure, aero_resi
     l0, l1 = _lambda_terms(s)
     lam = (l0 - l1 * (temperature - s["const.kelvin"])) * 1.0e6
     e_to_q = s["const.vapor_mass_ratio"] / air_pressure
-    return air_density * lam * e_to_q * (_saturation_st(temperature, s) - vapor_pressure) / (aero_resistance + surface_resistance)
+    es = _saturation_st(temperature, s)
+    return air_density * lam * e_to_q * (es - vapor_pressure) / _path(aero_resistance, surface_resistance, vapor_pressure, es)
 
 
 def _latent_slope_engine_ve(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s):
@@ -100,11 +110,12 @@ def _latent_st(temperature, air_density, air_pressure, vapor_pressure, aero_resi
     l0, l1 = _lambda_terms(s)
     lam = (l0 - l1 * (temperature - s["const.kelvin"])) * 1.0e6
     e_to_q = s["const.vapor_mass_ratio"] / jnp.maximum(air_pressure, s["limit.pressure_min"])
-    q_surface = _saturation_st(temperature, s) * e_to_q
+    es = _saturation_st(temperature, s)
+    q_surface = es * e_to_q
     q_air = vapor_pressure * e_to_q
     ra = jnp.maximum(aero_resistance, s["limit.ra_min"])
     rs = jnp.maximum(surface_resistance, 0.0)
-    return air_density / (ra + rs) * lam * (q_surface - q_air)
+    return air_density / _path(ra, rs, vapor_pressure, es) * lam * (q_surface - q_air)
 
 
 def _latent_slope_engine_st(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s):

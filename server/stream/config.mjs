@@ -26,6 +26,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isUnifiedProject } from '../../src/renderer/src/project-unified.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from '../../src/renderer/src/energy-convergence.js'
+import { LSCT_DEFAULTS } from '../../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：反演缺省与界面同源
 import { createForcingRules, looksLikeMetadataPath } from './forcing.mjs'
 
 // STREAM 工程文件名；COMPONENT_KEYS/LABELS 为四组分温度（光照/阴影土壤、光照/阴影叶片）
@@ -95,6 +96,15 @@ export function soilResistanceMethod(resistance) {
   if (resistance?.method === 'constant' || resistance?.method === 'sellers') return resistance.method
   return resistance && hasNumber(resistance.value) && resistance.method === undefined ? 'constant' : 'sellers'
 }
+// 2026-12-08：只转写工程里实际给出的部分。只给 value（不给 method）按旧义写成 constant + value；
+// 只给 method 时不写 value（value 由地类表 soil.surfaceResistance 提供）；都没给时返回 {}，引擎按地类表。
+export function soilResistanceOverride(resistance) {
+  if (!resistance || typeof resistance !== 'object') return {}
+  const explicitMethod = resistance.method === 'constant' || resistance.method === 'sellers'
+  const value = hasNumber(resistance.value) ? Number(resistance.value) : undefined
+  if (!explicitMethod && value === undefined) return {}
+  return { soilResistance: { method: soilResistanceMethod(resistance), ...(value !== undefined ? { value } : {}) } }
+}
 const isNumeric = (value) => typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
 export function validateEnergy(energy) {
   if (!energy || typeof energy !== 'object') return
@@ -113,7 +123,9 @@ export function validateEnergy(energy) {
   check('diffuseFraction', (v) => v === -1 || (v >= 0 && v <= 1), '须为 0 到 1 之间的数（缺省 0.2）或 -1（Erbs）')
   check('maxUnconvergedFraction', isMaxUnconvergedFraction, '须在 1%–100% 之间')
   check('spectralBinNm', (v) => Number.isInteger(v) && v >= 1 && v <= 100, '须为 1–100 的整数（nm）')
-  check('heatRoughnessKb', (v) => v <= 20, '须不大于 20（≤0 表示按地类）')
+  // 2026-12-08 公式统一（规范 §4）：≤0 表示按公式（Yang 2008 / Kanda 2007 / Brutsaert，按地类 ground.surface 选），>0 为显式覆盖；
+  // 不写时服务端不转发，引擎按公式（config.cpp 缺省 −1）。
+  check('heatRoughnessKb', (v) => v <= 20, '须不大于 20（≤0 表示按公式计算 kB⁻¹）')
   check('soilEmissivityK', (v) => v > 0, '须大于 0')
   check('soilHeatFraction', (v) => v >= 0 && v <= 1, '须在 0 与 1 之间')
   check('leafEmissivity', (v) => v > 0 && v <= 1, '须在 (0, 1] 之间')
@@ -383,8 +395,9 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     return windowsPath(path)
   }
 
-  // 作用：组装反演配置块（inversion）：观测列表（1–32 个）、各观测的波长（3–20 μm）、
-  // σ（缺省 0.5 K，范围 0.01–10 K）以及可选的观测几何；其余参数的范围校验见下文。
+  // 作用：组装反演配置块（inversion）：观测列表（1–32 个）、各观测的波长（3–20 μm；kind=lst 未给出时取代表波长 10.5 μm）、
+  // σ（缺省按观测类型：lst 1 K、brightness 0.5 K，与同化 sigmaLstK / sigmaBrightnessK 相同；范围 0.01–10 K）以及可选的观测几何；
+  // 背景场 sd 缺省 5 K、相关系数 0.25、同地类窗口 3（2026-12-08 参数统一：与界面 workspace.js 新建工程的缺省一致）。
   // LST / LSCT retrieval block, validated with the same ranges as the engine (models/engine/shared/imaging/config.cpp).
   function buildInversion(input, target) {
     const source = input && typeof input === 'object' ? input : {}
@@ -399,11 +412,14 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     const observations = list.map((item, index) => {
       const name = String(item?.name || `obs${index + 1}`).replace(/[,{}\r\n]/g, ' ').trim().slice(0, 40) || `obs${index + 1}`
       const label = `观测 ${name}`
+      const kind = item?.kind === 'lst' ? 'lst' : 'brightness'
+      // 2026-12-08 参数统一：σ 缺省按观测类型（lst 1 K / brightness 0.5 K）；lst 的代表波长缺省 10.5 μm，亮温观测仍须给出波段波长。
       const observation = {
-        name, kind: item?.kind === 'lst' ? 'lst' : 'brightness',
+        name, kind,
         value: inputField(item?.value, `${label}（K）`, { required: true }),
-        wavelength: range(item?.wavelength, NaN, 3, 20, `${label}的波长（μm）`),
-        sigma: range(item?.sigma, 0.5, 0.01, 10, `${label}的误差 σ（K）`)
+        wavelength: range(item?.wavelength, kind === 'lst' ? LSCT_DEFAULTS.lstWavelengthUm : NaN, 3, 20, `${label}的波长（μm）`),
+        sigma: range(item?.sigma, kind === 'lst' ? LSCT_DEFAULTS.sigmaLstK : LSCT_DEFAULTS.sigmaBrightnessK, LSCT_DEFAULTS.sigmaMinK, 10,
+          `${label}的误差 σ（K，缺省 lst ${LSCT_DEFAULTS.sigmaLstK} / 亮温 ${LSCT_DEFAULTS.sigmaBrightnessK}）`)
       }
       const vza = inputField(item?.vza, `${label}的天顶角`)
       const vaa = inputField(item?.vaa, `${label}的方位角`)
@@ -412,10 +428,11 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       return observation
     })
     const block = { target, observations,
-      prior: { sd: range(source.prior?.sd, 5, 0.1, 100, '背景场误差（K）'), correlation: range(source.prior?.correlation, 0, 0, 0.95, '背景场相关系数') },
+      prior: { sd: range(source.prior?.sd, LSCT_DEFAULTS.priorSdK, 0.1, 100, `背景场误差（K，缺省 ${LSCT_DEFAULTS.priorSdK}）`),
+        correlation: range(source.prior?.correlation, LSCT_DEFAULTS.priorCorrelation, 0, 0.95, `背景场相关系数（缺省 ${LSCT_DEFAULTS.priorCorrelation}）`) },
       emissivitySd: range(source.emissivitySd, 0.01, 0, 0.1, '发射率误差'),
       maxIterations: Math.trunc(range(source.maxIterations, 20, 1, 100, '反演迭代次数')) }
-    const window = Math.trunc(range(source.window, 1, 1, 9, '反演窗口'))
+    const window = Math.trunc(range(source.window, LSCT_DEFAULTS.window, 1, 9, `反演窗口（缺省 ${LSCT_DEFAULTS.window}）`))
     if (window % 2 === 0) throw new Error('反演窗口须为奇数')
     block.window = window
     const mask = inputField(source.mask, '反演云/无效掩膜', { constant: false })
@@ -672,6 +689,15 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       else dropClosure(surface.canopyStructure, 'canopyStructure')
       for (const key of ['rows', 'cropRows', 'crown']) dropClosure(surface[key], key)
       if (closureKeys.length) warn(`surface.${closureKeys.join('、')} 的 closure 已取消：冠层闭合只有 standard，该键已忽略`)
+      // 2026-12-08 参数统一（健壮优先）：土壤亮度越界或不是数字时不再拒绝整次提交，忽略并沿用 classes.json 的 0.25。
+      const brightnessInput = surface.soilBrightness?.value ?? surface.soilBrightness
+      if (!blank(brightnessInput)) {
+        const brightness = typeof brightnessInput === 'object' ? NaN : Number(brightnessInput)
+        if (!Number.isFinite(brightness) || brightness < 0.05 || brightness > 1) {
+          warn(`surface.soilBrightness（${JSON.stringify(brightnessInput)}）须为 0.05–1 之间的数，已忽略并使用地类表缺省 0.25`)
+          delete surface.soilBrightness
+        }
+      }
       // 旧的山包 / 山脊复合坡：交给引擎换算成统计锥群（同坡度、同覆盖度；栅格取有效像元平均）。坡度、覆盖度缺失或
       // 文件不可用时按平地。走向 aspect、端面比例 endFraction 不再使用。
       const terrain = surface.terrain
@@ -840,11 +866,12 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     // 土壤亮度（BSM 参数）：给出时限制在 0.05–1，省略则沿用 classes.json 的 0.25。
     // Optional BSM soil brightness of the scene; omitted keeps classes.json (0.25).
     // FIX(2026-11-24 S3): a given value must be valid; 0 / negative / non-numeric used to be dropped silently (default 0.25).
+    // 2026-12-08 参数统一（健壮优先）：越界值由 sanitizeScene 忽略并登记 warning（与 energy 项相同），这里不再报错；
+    // 仍无效的值（未经 sanitizeScene 的调用）同样不写，引擎沿用 classes.json 的 0.25。
     const brightnessInput = surfaceInput.soilBrightness?.value ?? surfaceInput.soilBrightness
     if (brightnessInput !== undefined && brightnessInput !== null && String(brightnessInput).trim() !== '') {
       const brightness = Number(brightnessInput)
-      if (!Number.isFinite(brightness) || brightness < 0.05 || brightness > 1) throw new Error('地表土壤亮度 soilBrightness 须为 0.05–1 之间的数（省略则用默认 0.25）')
-      surface.soilBrightness = brightness
+      if (Number.isFinite(brightness) && brightness >= 0.05 && brightness <= 1) surface.soilBrightness = brightness
     }
     // 冠层结构（2026-12-06，TiRT 移植 T1）：垄行 / 离散树冠。界面暂不提供入口；工程文件或接口请求里给出
     // surface.canopyStructure（对象或数组）、surface.rows / cropRows、surface.crown 时转给引擎。
@@ -938,15 +965,17 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
             'soilConductivity', 'soilVolumetricCapacity', 'soilHeatFraction']
             .filter((key) => hasNumber(temperatureInput.energy?.[key]))
             .map((key) => [key, Number(temperatureInput.energy[key])])),
-          soilHeatMethod: temperatureInput.energy?.soilHeatMethod || 'surface',
-          temperatureMethod: temperatureInput.energy?.temperatureMethod || 'robust',
-          diffuseFraction: hasNumber(temperatureInput.energy?.diffuseFraction) ? Number(temperatureInput.energy.diffuseFraction) : 0.2,
+          // 2026-12-08：方法、直散比、光谱分组只在工程写了时才转给引擎，未写的由引擎缺省（config.cpp）决定，
+          // 引擎缺省以后调整时界面发起的运行也随之生效（此前这里总写 surface / robust / 0.2 / 50）。
+          ...(temperatureInput.energy?.soilHeatMethod ? { soilHeatMethod: temperatureInput.energy.soilHeatMethod } : {}),
+          ...(temperatureInput.energy?.temperatureMethod ? { temperatureMethod: temperatureInput.energy.temperatureMethod } : {}),
+          ...(hasNumber(temperatureInput.energy?.diffuseFraction) ? { diffuseFraction: Number(temperatureInput.energy.diffuseFraction) } : {}),
           enforceSolarLimit: temperatureInput.energy?.enforceSolarLimit !== false,
           maxUnconvergedFraction: hasNumber(temperatureInput.energy?.maxUnconvergedFraction)
             ? Number(temperatureInput.energy.maxUnconvergedFraction) : DEFAULT_MAX_UNCONVERGED_FRACTION,
           // FIX(2026-11-24): snow / ice classes are capped at 273.15 K by default; only an explicit false is sent.
           ...(temperatureInput.energy?.iceMelt === false ? { iceMelt: false } : {}),
-          spectralBinNm: hasNumber(temperatureInput.energy?.spectralBinNm) ? Number(temperatureInput.energy.spectralBinNm) : 50,
+          ...(hasNumber(temperatureInput.energy?.spectralBinNm) ? { spectralBinNm: Number(temperatureInput.energy.spectralBinNm) } : {}),
           soilThermal: temperatureInput.energy?.soilThermal === 'constant' ? 'constant' : 'moisture',
           leafWaterStress: temperatureInput.energy?.leafWaterStress === 'constant' ? 'constant' : 'moisture',
           ...Object.fromEntries(['stressWiltingWetness', 'stressCriticalWetness']
@@ -965,10 +994,10 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
             ? { maxIterations: iterationCount(temperatureInput.energy.maxIterations) } : {}),
           // 联合求解后备（TiRT 移植 T6）没有开关：引擎固定为只对主求解未闭合的像元/时次启用；旧工程的
           // energy.jointSolver 不转给引擎（sanitizeScene 第 5 步登记 warning）。
-          soilResistance: {
-            method: soilResistanceMethod(temperatureInput.energy?.soilResistance),
-            value: hasNumber(temperatureInput.energy?.soilResistance?.value) ? Number(temperatureInput.energy.soilResistance.value) : 200
-          }
+          // 2026-12-08：土壤表面阻抗只在工程写了 method 或 value 时转给引擎；都没写时引擎按地类表
+          // （classes.json soil.resistance / surfaceResistance，可由 classTable 覆盖）。此前总写 {method, value: 200}，
+          // 地类表与 classTable 的这两项永远不生效。
+          ...soilResistanceOverride(temperatureInput.energy?.soilResistance)
         } }
     } else {
       // RT：组分温度（K）。source 为 'package' 时用 4 波段 components.tif，否则四个组分逐项给出

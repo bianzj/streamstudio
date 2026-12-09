@@ -34,6 +34,7 @@
 #include "../compute/observation_time.h"
 #include "../physics/radiation_spectrum.h"
 #include "../physics/shortwave_split.h"
+#include "../physics/unified_exchange.h"  // 2026-12-08 公式统一：晴空长波回退
 #pragma once
 //#include "tinyxml.h"
 #include "../histream/structs.h"
@@ -603,19 +604,21 @@ std::vector<SpectralXml> FileIO::readSpectralXML(TiXmlNode *node, Mode mode) {
             spectralXml.transmittance = {parseCurve("transmittance")};
 //红外波段只取一个值
 
-            // BSM 土壤光谱模型参数：缺省值 SMC=25、BSMBrightness=0.5、BSMlat=25、BSMlon=45（BSM 的亮度与光谱形状参数）。
+            // BSM 土壤光谱模型参数：缺省值 SMC=25、BSMBrightness=0.25（2026-12-08 参数统一，原 0.5）、BSMlat=25、BSMlon=45。
             const auto bsmValue = [Node](const char* name, float fallback) {
                 TiXmlElement* value = Node->FirstChildElement(name);
                 return value && value->GetText() ? stof(value->GetText()) : fallback;
             };
             spectralXml.bsm = {
                     bsmValue("SMC", 25.0f),
-                    bsmValue("BSMBrightness", 0.5f),
+                    bsmValue("BSMBrightness", 0.25f),
                     bsmValue("BSMlat", 25.0f),
                     bsmValue("BSMlon", 45.0f)
             };
         }
-        // 热红外波段的单值透射率/反射率（干、湿）；各类型通用，缺省时保持结构体默认值。
+        // 热红外波段的单值透射率/反射率（干、湿）；各类型通用，缺省时保持结构体默认值
+        // （2026-12-08 参数统一：refl_tir 结构体缺省 0.025；BSM 土壤缺 ref_TIR 时取 0.045，即干端发射率 0.955）。
+        if (spectralXml.type == spectralType::BSM) spectralXml.refl_tir = 0.045f;
         if (TiXmlElement *value = Node->FirstChildElement("tau_TIR"); value && value->GetText())
             spectralXml.tau_tir = stof(value->GetText());
         if (TiXmlElement *value = Node->FirstChildElement("ref_TIR"); value && value->GetText())
@@ -1320,9 +1323,9 @@ LightXml FileIO::readLightXML(TiXmlNode *geometryNode, Mode mode){
 
         }
 
-        // 步骤 3：天空等效温度 skyTemperature（必填，用于热红外天空辐射，单位待核对，疑为 K）；
+        // 步骤 3：天空等效温度 skyTemperature（必填，K，2026-12-08 参数统一：限幅到 100–400 K）；
         // shortwaveIrradiance 为可选的实测短波辐照度（W m-2），限幅到 [0, 2000]，缺省 0 表示不使用。
-        lightxml.skyTemperature = requiredChildFloat(pEle, "skyTemperature", "<Light>");
+        lightxml.skyTemperature = std::clamp(requiredChildFloat(pEle, "skyTemperature", "<Light>"), 100.0f, 400.0f);
         lightxml.shortwaveIrradiance = 0.0f;
         if (sonExists("shortwaveIrradiance", pEle->ToElement())) {
             const char* text = pEle->FirstChildElement("shortwaveIrradiance")->GetText();
@@ -1423,7 +1426,12 @@ SettingXml FileIO::readSettingXML(TiXmlNode *controlNode, Mode mode){
     if (controlNode->FirstChildElement("urbanBuildingHeight") || controlNode->FirstChildElement("urbanStreetWidth"))
         settingxml.urbanCanyon = urban::canyonGeometry(
             requiredChildFloat(controlNode, "urbanBuildingHeight", "<Control>"),
-            requiredChildFloat(controlNode, "urbanStreetWidth", "<Control>"));
+            requiredChildFloat(controlNode, "urbanStreetWidth", "<Control>"),
+            // 2026-12-08 公式统一（规范 §1.6）：可选 λp、λf（缺省 −1 = 未给出，λp 回退 0.3、λf = λp）。
+            controlNode->FirstChildElement("urbanPlanAreaIndex") && controlNode->FirstChildElement("urbanPlanAreaIndex")->GetText()
+                ? std::atof(controlNode->FirstChildElement("urbanPlanAreaIndex")->GetText()) : -1.0,
+            controlNode->FirstChildElement("urbanFrontalAreaIndex") && controlNode->FirstChildElement("urbanFrontalAreaIndex")->GetText()
+                ? std::atof(controlNode->FirstChildElement("urbanFrontalAreaIndex")->GetText()) : -1.0);
     if (sonExists("vegetationTemperatureMethod", controlNode->ToElement())) {
         settingxml.vegetationTemperatureMethod = std::clamp(
             requiredChildInt(controlNode, "vegetationTemperatureMethod", "<Control>"), 0, 1);
@@ -2075,7 +2083,7 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
     }
 
     int rowIndex = 0;
-    int badRows = 0, kelvinRows = 0, airRepaired = 0, pressureRepaired = 0, negativeClamped = 0;
+    int badRows = 0, kelvinRows = 0, airRepaired = 0, pressureRepaired = 0, negativeClamped = 0, longwaveFilled = 0;
     const auto fixedMeteo = [](float value) { return std::isfinite(value) ? value : 0.0f; };
     // 步骤 3：逐行读节点（7 个数值：t Ta ea p u Rin Rli）；问题行按上面的规则修补并计数；空行跳过。
     while (std::getline(infile, line))
@@ -2104,8 +2112,16 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
                 mi.p = meteos.empty() ? 1013.25f : meteos.back().p;
                 ++pressureRepaired;
             }
+            const bool vapourMeasured = std::isfinite(mi.ea) && mi.ea >= 0.0f;
             for (float* value : {&mi.ea, &mi.u, &mi.Rin, &mi.Rli}) {
                 if (!std::isfinite(*value) || *value < 0.0f) { *value = std::max(0.0f, fixedMeteo(*value)); ++negativeClamped; }
+            }
+            // 2026-12-08 公式统一（规范 §1.11）：向下长波缺测（非有限、负或 0）时不再让 VoxelEB 报错，按晴空回退：
+            // 有水汽压时 Prata 1996，否则 Swinbank（共用库 clearSkyLongwave，与 FacetEB、STREAM 同一函数）。
+            if (!(mi.Rli > 0.0f)) {
+                mi.Rli = static_cast<float>(stream::unified::clearSkyLongwave(
+                    vapourMeasured ? double(mi.ea) : -1.0, double(mi.Ta) + 273.15));
+                ++longwaveFilled;
             }
         }
         mi.sm = sm;
@@ -2151,6 +2167,10 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
         std::cout << "METEO_REPAIRED\t{\"badRows\":" << badRows << ",\"kelvinAirTemperature\":" << kelvinRows
                   << ",\"airTemperatureReplaced\":" << airRepaired << ",\"pressureReplaced\":" << pressureRepaired
                   << ",\"negativeClamped\":" << negativeClamped << "}" << std::endl;
+    }
+    if (longwaveFilled) {
+        std::cerr << "stream-engine: warning: " << longwaveFilled << " meteorology row(s) without downwelling longwave (Rli <= 0) in "
+                  << meteofile << "; clear-sky estimate used (Prata 1996, Swinbank without humidity; no clouds)\n";
     }
     // 节点数取实际读到的行数。
     n_node = static_cast<int>(meteos.size());

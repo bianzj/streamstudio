@@ -78,7 +78,7 @@ def test_rotated_thermal_ray_and_gradients(native_rotation):
     def reference(p):
         lad,ts,th,sky = p
         solar = np.exp(-.25*lad)
-        emitted = 5.6704*(solar*(ts/100.)**4+(1.-solar)*(th/100.)**4)
+        emitted = 5.670374419*(solar*(ts/100.)**4+(1.-solar)*(th/100.)**4)
         gap = np.exp(-.5*lad*distance)
         return .93*(gap*sky+2.*(1.-gap)*emitted)
     with jax.experimental.enable_x64():
@@ -122,7 +122,7 @@ def test_native_crossed_plane_longwave_hit_and_escape(ray, sees_leaf_plane):
                                  diffuse_directions=jnp.asarray([direction,-direction]))[0,0,0]
     def expected(x):
         transmission = np.exp(-.5*x[0]*length)
-        emission = 5.6704e-8*x[1]**4 if sees_leaf_plane else 0.
+        emission = 5.670374419e-8*x[1]**4 if sees_leaf_plane else 0.
         return .9*(transmission*350.+(1.-transmission)*emission)
     with jax.experimental.enable_x64():
         value=np.array([.83,300.])

@@ -204,6 +204,9 @@ def direct_lst(temperature, samples: ThermalSamples, *, variant="st", settings=N
 def _rows(samples, observations, sigma, mask, p):
     """Flatten view/window/band axes into aligned observation, uncertainty and validity vectors."""
     samples = _broadcast_samples(samples)
+    if sigma is None:
+        # 2026-12-08 参数统一：缺省观测误差按观测类型取（lst → sigma_lst 1 K，brightness → sigma_brightness 0.5 K），与同化一致
+        sigma = jnp.where(samples.is_lst, p["sigma_lst"], p["sigma_brightness"])
     observations, sigma, mask = map(jnp.asarray, (observations, sigma, mask))
     shape = jnp.broadcast_shapes(samples.wavelength_nm.shape, jnp.shape(observations), jnp.shape(sigma), jnp.shape(mask))
     y, sigma, mask = (jnp.broadcast_to(value, shape).reshape(-1) for value in (observations, sigma, mask))
@@ -224,7 +227,6 @@ def retrieve_lst(samples: ThermalSamples, observations, *, sigma=None, mask=True
     """Fit an isothermal temperature to thermal rows with native reweighted emissivity errors."""
     s = resolve(variant, settings, ("st",), "retrieve_lst")
     p = s.section("param.inversion")
-    sigma = p["sigma"] if sigma is None else sigma
     emissivity_sd = p["emissivity_sd"] if emissivity_sd is None else emissivity_sd
     budget = s["control.retrieval_max_iterations"] if max_iterations is None else max_iterations
     tolerance = s["tol.retrieval_temperature_step"] if tolerance is None else tolerance
@@ -309,7 +311,7 @@ def retrieve_components(samples: ThermalSamples, observations, background, *, si
     p = s.section("param.inversion")
     sd = p["prior_sd"] if prior_sd is None else prior_sd
     correlation = p["prior_correlation"] if prior_correlation is None else prior_correlation
-    sigmas = p["sigma"] if sigma is None else sigma
+    sigmas = sigma  # None → _rows 按观测类型取缺省（2026-12-08 参数统一）
     rows, y, sigmas, used = _rows(samples, observations, sigmas, mask, p)
     active = jnp.sum(jnp.where(used[:, None], rows.weights, 0.0), axis=0) > s["tol.retrieval_absent_weight"]
     prior = sd ** 2 * (correlation + (1.0 - correlation) * jnp.eye(4))
@@ -434,7 +436,8 @@ def assimilation_prior(operator: ForwardOperator, background, *, optical_availab
             deviation, lo, hi = p["temperature_sd"], t["temperature_search_min"], t["temperature_search_max"]
             active = (xb >= lo) & (xb <= hi)
         elif name == "soil_moisture":
-            deviation, lo, hi = p["moisture_sd"], p["moisture_min"], p["moisture_max"]
+            # 2026-12-08 参数统一：上下界与用户栅格 / 强迫路径同一个范围键 st.limit.soil_moisture_min/max（0.05–0.55）
+            deviation, lo, hi = p["moisture_sd"], s["limit.soil_moisture_min"], s["limit.soil_moisture_max"]
             active = True
         elif name == "vcmax25":
             deviation = jnp.maximum(p["vcmax_min_sd"], p["vcmax_relative_sd"] * xb)

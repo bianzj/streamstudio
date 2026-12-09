@@ -27,6 +27,7 @@
 #include "../shared/geometry/voxellimits.h"
 #include "../shared/geometry/voxelflags.h"
 #include "../shared/geometry/proxymesh.h"
+#include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一：soilColumnLayers（§1.17）
 
 #include <algorithm>
 #include <array>
@@ -128,7 +129,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         voxellimits::requireStorageRange(device, "VoxelEB", "leaf air state", voxels, sizeof(VoxelAir));
         voxellimits::requireStorageRange(device, "VoxelEB", "heat flux", voxels, sizeof(VoxelHeatflux));
         voxellimits::requireStorageRange(device, "VoxelEB", "temperature history (TLAST)", voxels,
-                                         static_cast<uint64_t>(TLASTNUM) * sizeof(TLAST));
+                                         static_cast<uint64_t>(TLAST_STRIDE) * sizeof(TLAST));
         voxellimits::requireDispatch(device, "VoxelEB", voxels, GROUP_SIZEX);
     }
 
@@ -936,22 +937,26 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     if (!voxelio->m_pFluxBuffer->buffer) throw std::runtime_error("Cannot allocate voxel flux buffer");
     vkCmdFillBuffer(cmdBufEvapo, voxelio->m_pFluxBuffer->buffer, 0, VK_WHOLE_SIZE, 0);
     // tLast
-    // TLAST 初值（单位 °C）：每体元 TLASTNUM 层，由表面温度向深层温度线性过渡。
+    // TLAST 初值（单位 °C）：每体元 TLAST_STRIDE 个槽（2026-12-08 公式统一 §1.17：方法 2 土柱 17 层到 3 m）。
     // 表面温度：土壤体元用 initialSoilTemperature，否则用初始气温；
     // 深层温度：方法 2 土壤取该土壤集的 Tsoil（仅接受 -100~100 °C 的有限值），否则等于表面温度。
+    // 方法 2：按单元中心深度 / 3 m 由表面温度线性过渡到 Tsoil（下边界零通量，Tsoil 只作初值）；
+    // 其他（方法 1 历史、钢板）：前 TLASTNUM 个槽按原式 k/(TLASTNUM−1) 过渡，其余槽取深层值（不使用）。
     const float initialTemperatureC = initialTemperature - 273.15f;
-    const size_t tlastElementCount = static_cast<size_t>(n_voxel) * static_cast<size_t>(TLASTNUM);
+    const size_t tlastElementCount = static_cast<size_t>(n_voxel) * static_cast<size_t>(TLAST_STRIDE);
     if (n_voxel < 0
-        || tlastElementCount / static_cast<size_t>(TLASTNUM) != static_cast<size_t>(n_voxel)) {
+        || tlastElementCount / static_cast<size_t>(TLAST_STRIDE) != static_cast<size_t>(n_voxel)) {
         throw std::overflow_error("Voxeleb: tLast element count overflow");
     }
     std::vector<TLAST> tlast(
         tlastElementCount,
         TLAST{initialTemperatureC, initialTemperatureC});
+    const std::vector<double> columnLayers = stream::unified::soilColumnLayers();
     for (int i = 0; i < n_voxel; ++i) {
         const float surfaceTemperatureC = hasInitialSoilTemperature && isSoilVoxel(i)
             ? voxellstio->initialSoilTemperature - 273.15f : initialTemperatureC;
         float deepSoilTemperature = surfaceTemperatureC;
+        bool soilColumn = false;
         const int instanceId = voxelio->voxellinks[i].instanceId;
         if (instanceId >= 0
             && instanceId < static_cast<int>(instanceio->instanceLinks.size())) {
@@ -963,21 +968,28 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
                 if (meshLink.type == static_cast<int>(Type::SOIL)
                     && bioId >= 0
                     && bioId < static_cast<int>(meshio->soilsets.size())
-                    && meshio->soilsets[bioId].method == 2
-                    && std::isfinite(meshio->soilsets[bioId].Tsoil)
-                    && meshio->soilsets[bioId].Tsoil > -100.0f
-                    && meshio->soilsets[bioId].Tsoil < 100.0f) {
-                    deepSoilTemperature = meshio->soilsets[bioId].Tsoil;
+                    && meshio->soilsets[bioId].method == 2) {
+                    soilColumn = true;
+                    if (std::isfinite(meshio->soilsets[bioId].Tsoil)
+                        && meshio->soilsets[bioId].Tsoil > -100.0f
+                        && meshio->soilsets[bioId].Tsoil < 100.0f)
+                        deepSoilTemperature = meshio->soilsets[bioId].Tsoil;
                 }
             }
         }
-        for (int k = 0; k < TLASTNUM; ++k) {
-            const float depthFraction = TLASTNUM > 1
-                ? static_cast<float>(k) / static_cast<float>(TLASTNUM - 1)
-                : 0.0f;
+        double top = 0.0;
+        for (int k = 0; k < TLAST_STRIDE; ++k) {
+            float depthFraction = 1.0f;
+            if (soilColumn) {
+                const double thickness = k < static_cast<int>(columnLayers.size()) ? columnLayers[static_cast<size_t>(k)] : 0.0;
+                depthFraction = static_cast<float>(std::clamp((top + 0.5 * thickness) / stream::unified::kColumnDepth, 0.0, 1.0));
+                top += thickness;
+            } else if (k < TLASTNUM) {
+                depthFraction = TLASTNUM > 1 ? static_cast<float>(k) / static_cast<float>(TLASTNUM - 1) : 0.0f;
+            }
             const float profileTemperature = surfaceTemperatureC
                 + depthFraction * (deepSoilTemperature - surfaceTemperatureC);
-            tlast[i * TLASTNUM + k] =
+            tlast[static_cast<size_t>(i) * TLAST_STRIDE + k] =
                 TLAST{profileTemperature, profileTemperature};
         }
     }

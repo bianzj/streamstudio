@@ -28,6 +28,9 @@
 //   stats：[0] 最大 |残差|、[1] 最大 |残差|/响应、[2] 最大气孔失配、[3] 最大叶残差、
 //   [4] 最大温度步长、[5] 错误标志（bit0 非有限值，bit1 生理目标无效）、[6] 能量不闭合面元数。
 // 注意：能量闭合判据为 |残差| < 2 W m-2；叶片 F[9] 直接给出温度步长而不是由残差/响应求得。
+// 2026-12-08 公式统一（规范 §1.7、§1.19、§1.3、§1.14）：非叶物体 I[4] = 面心局地风 V（水面为 ρcp/ra_water）、
+//   I[5] = 换热面倾角余弦 cosΣ、P[10] = DOE-2 粗糙度系数 R_f、P[3] = 材质对流乘数；城市屋面 P[30] = −1、P[31] = 0；
+//   地面 P[8]（干土标志）与 P[28]（自由对流模式）不再使用；pc.reserved（风速）不再使用；pc.canyonSurface 为路面系数。
 // ==========================================================================
 
 #version 460
@@ -135,20 +138,27 @@ void main() {
             // their internal heat through the slab I[7], I[8]).
             float source=0.0;
             if(!leaf) { rn*=P[p+24u]; source=wall?0.0:P[p+23u]; }
-            // 显热导度：叶片 ρ·cp·对流尺度/rb；其余物体用经验换热系数 (5.8 + 4.1·√U)·尺度，
-            //   水体/墙只算一个交换面故系数 1，薄壳两面故系数 2；风速下限 0.1 m/s。
-            float conductance=leaf?pc.rho*CP_AIR*P[p+3u]/rb:(water||wall?1.0:2.0)*(5.8+4.1*sqrt(max(.1,pc.reserved)))*P[p+3u];
             // P[30] > 0: ship-hull facet below the waterline, total sensible
             // conductance P[30] towards the reference temperature P[31] (host).
-            // P[30] < 0: city solid, roof conductance −P[30]−1 towards the reference air; with
-            // P[31] > 0.5 a wall (pc.canyonSurface towards pc.canyonAir). P[31] < −0.5 on a leaf:
-            // sensible reference is the canyon air.
+            // P[30] < 0: city solid (wall or roof); P[31] > 0.5 a canyon wall, whose sensible reference is
+            // pc.canyonAir. P[31] < −0.5 on a leaf: sensible reference is the canyon air.
             bool submerged=!leaf&&P[p+30u]>0.0;
             bool urban=!leaf&&P[p+30u]<0.0;
             bool urbanWall=urban&&P[p+31u]>0.5;
             float reference=(urbanWall||P[p+31u]<-0.5)?pc.canyonAir:pc.air;
-            if(submerged) conductance=P[p+30u];
-            if(urban) conductance=urbanWall?pc.canyonSurface:-P[p+30u]-1.0;
+            // 显热导度与斜率（2026-12-08 公式统一，规范 §1.7、§1.19）：叶片 ρ·cp·对流尺度/rb（不变）；浸没面元 P[30]；
+            //   水面 = 对流尺度 × I[4]（主机给 ρcp/ra_water，对数律 + Charnock）；其余物体（墙、屋面、薄壳、船体、车辆）
+            //   用 DOE-2：V = I[4]、cosΣ = I[5]、R_f = P[10]、面数（水面/墙板 1，薄壳 2），乘对流尺度 P[3]。
+            //   原为 (5.8 + 4.1·√U)·尺度·面数、城市墙 Rowley、屋面 Masson。
+            float conductance,sensibleSlope;
+            if(leaf) { conductance=pc.rho*CP_AIR*P[p+3u]/rb; sensibleSlope=conductance; }
+            else if(submerged) { conductance=P[p+30u]; sensibleSlope=conductance; }
+            else if(water) { conductance=P[p+3u]*I[b+4u]; sensibleSlope=conductance; }
+            else {
+                float slopeDoe2;
+                conductance=P[p+3u]*doe2Exchange(temp-reference,I[b+5u],I[b+4u],P[p+10u],wall?1:2,slopeDoe2);
+                sensibleSlope=P[p+3u]*slopeDoe2;
+            }
             // 显热 h = 导度 × (温度 − 参考温度)；储热 = 热容/dt × (T − 上步 T)，墙板用导热斜率与偏移。
             float h=conductance*(temp-(submerged?P[p+31u]:reference)),ss=wall?I[b+7u]:max(0.0,P[p+2u])/pc.dt;
             float storage=wall?ss*(temp-previous)+I[b+8u]:ss*(temp-previous);
@@ -196,7 +206,7 @@ void main() {
             for(uint side=0u;side<2u;++side) {
                 uint j=(index+side)*12u;
                 // 把结果写入两侧（物体共用一份通量）。slot 11：叶片存 rs（供 CPU 审计），其余存热源。
-                F[j]=rn;F[j+1u]=h;F[j+2u]=conductance;F[j+3u]=le;F[j+4u]=ls;
+                F[j]=rn;F[j+1u]=h;F[j+2u]=sensibleSlope;F[j+3u]=le;F[j+4u]=ls;
                 F[j+5u]=storage;F[j+6u]=ss;F[j+7u]=power;F[j+8u]=ps;F[j+9u]=step;F[j+10u]=mismatch;F[j+11u]=leaf?stomatal:source; // leaf: slot 11 reports r_s for the CPU audit (the leaf heat source is 0)
             }
         } else {
@@ -204,24 +214,18 @@ void main() {
             for(uint side=0u;side<2u;++side) {
                 // Back side of a ground facet: no fluxes (zeroed above).
                 if(P[p+27u]>0.5&&side==uint(P[p+27u]+0.5)-1u) continue;
-                uint k=index+side,j=k*12u;float temp=T[k],extra;
-                // Free convection of a side warmer than the air (P[28]: 1 neutral, 2 MOST).
-                // City road (P[29] > 0.5): exchange coefficient pc.canyonSurface with the canyon air,
-                // aerodynamic resistance rho cp / coefficient for sensible and latent heat alike.
+                uint k=index+side,j=k*12u;float temp=T[k];
+                // City road (P[29] > 0.5): exchange coefficient pc.canyonSurface (rho cp / ra_road, log law + Kanda)
+                // with the canyon air, aerodynamic resistance rho cp / coefficient for sensible and latent heat alike.
                 // Ground under street trees (P[31] < −0.5): the canyon air is the reference.
-                // 地面显热阻力 = groundExchange(土壤阻力 I[5], 比气温暖的 excess, 模式 P[28])。
+                // 2026-12-08 公式统一：地面显热阻力直接取柱土壤阻抗 I[5]（Kondo–Ishida 自由对流已删除，§1.3）；
+                //   删除干土 LE = 0 截断（§1.14，P[8] 不再使用），潜热按凝露规则（§1.15）。
                 bool road=P[p+29u]>0.5;
                 float reference=(road||P[p+31u]<-0.5)?pc.canyonAir:pc.air;
-                float rb=groundExchange(I[j+5u],temp-reference,P[p+28u],extra),conductance=pc.rho*CP_AIR/rb;
-                F[j]=net[side]; F[j+1u]=conductance*(temp-reference); F[j+2u]=extra>0.0?conductance+pc.rho*CP_AIR*extra:conductance;
-                if(road) {
-                    rb=pc.rho*CP_AIR/pc.canyonSurface;
-                    F[j+1u]=pc.canyonSurface*(temp-reference);
-                    F[j+2u]=pc.canyonSurface;
-                }
-                // 土壤很干（P[8]=1）时不蒸发；否则潜热用 rb 与表面阻力 P[7]。
-                F[j+3u]=P[p+8u]>.5?0.0:latent(temp,rb,P[p+7u]);
-                F[j+4u]=P[p+8u]>.5?0.0:latentSlope(temp,rb,P[p+7u]);
+                float rb=road?pc.rho*CP_AIR/pc.canyonSurface:I[j+5u],conductance=pc.rho*CP_AIR/rb;
+                F[j]=net[side]; F[j+1u]=conductance*(temp-reference); F[j+2u]=conductance;
+                F[j+3u]=latent(temp,rb,P[p+7u]);
+                F[j+4u]=latentSlope(temp,rb,P[p+7u]);
                 // 储热/地中热通量：土壤温度方法 0 取 0.35×净辐射（经验比例，斜率 I[7]=0）；
                 //   方法 1/2 用线性化土壤响应 斜率·T + 偏移。
                 F[j+6u]=I[j+7u]; F[j+5u]=P[p+9u]<.5?.35*net[side]:I[j+7u]*temp+I[j+8u];

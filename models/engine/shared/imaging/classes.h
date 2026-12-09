@@ -77,7 +77,7 @@ struct ClassTable {
     SoilOptics soilOptics;
     float defaultSoilMoisture = 0.25f;
     Aerodynamics aerodynamics;
-    double referenceHeight = 10.0, co2 = 380.0, o2 = 209.0;
+    double referenceHeight = 15.0, co2 = 380.0, o2 = 209.0;  // 2026-12-08：referenceHeight 回退 10 → 15，与 classes.json、config 一致
 
     const ClassParameters* find(float code) const;
 };

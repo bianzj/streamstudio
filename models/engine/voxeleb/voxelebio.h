@@ -173,6 +173,8 @@ VoxelebIO(){
     double stabilityHeight{0.0};
     double stabilitySensibleHeat{0.0};
     int stabilityAeroUpdates{0};
+    // 2026-12-08 收敛控制：本节点 1/L 括号法回退用掉的迭代数（0 = 普通迭代内已闭合或关 MOST；见 command.cpp kBracketBudget）。
+    int stabilityBracketIterations{0};
     double stabilityChange{0.0};
     // Ship waterline contact (Ship material waterHeatTransferCoefficient > 0):
     // scene mean water temperature [K] of the last budget pass (0 = not yet
@@ -200,7 +202,11 @@ VoxelebIO(){
     int fluidSubsteps{1};
     FluidParameters fluidParameters{};
     urban::Canyon urbanCanyon{};
-    double urbanConvectiveVelocity{0.0}; // canyon convective velocity w* of the last pass, m s-1
+    double urbanConvectiveVelocity{0.0}; // scene Deardorff w* of the last pass (2026-12-08: no canyon-local w*), m s-1
+    // 2026-12-08 公式统一（规范 §1.3、§1.4）：场景 Deardorff w*、场景平均显热（W m-2）与 kB⁻¹ 覆盖（control.heatRoughnessKb）。
+    double sceneConvectiveVelocity{0.0};
+    double sceneSensibleHeat{0.0};
+    float heatRoughnessKb{0.0f};
 
     // 模块 5：子 IO 结构、推送常量设置与 GPU 缓冲句柄。
     std::shared_ptr<MeshIO> m_meshio;

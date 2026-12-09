@@ -3,11 +3,11 @@
 // 功能：VoxelEB 体元（稀疏辐射体元）与流体网格（LBM 风场/温度场/水汽场）之间的耦合辅助函数库，
 //       也包含船体、地表自由对流和 Monin–Obukhov（MOST）相似函数。仅被 include，不含 main。
 // 主要模块：
-//   1. 局部大气量：局部 CO2、地形背景气温/水汽、土壤含水量与土壤表面阻抗
+//   1. 局部大气量：局部 CO2、地形背景气温/水汽、土壤含水量、土壤表面阻抗（Sellers）与热物性（Johansen）
 //   2. 流体网格索引 fluidLinearIndex，及从流体格取体元邻近的气温、水汽压、风速
 //   3. 船体：吃水线判断、水侧交换阻抗、钢板隐式多层导热（线性通量 G(Ts)）
-//   4. 地表自由对流有效阻抗 groundExchangeRaa（MOST 与非 MOST 两个版本）
-//   5. MOST 稳定度函数 mostPsiM / mostPsiH / mostPhiH（仅 VOXELEB_MOST 编译）
+//   4. 固体外表面 DOE-2 对流（surfaceExchangeRaa / surfaceSensibleSlope；2026-12-08 起替换 Kondo–Ishida 自由对流）
+//   5. 场景 1/L 开关 stabilityCorrectionEnabled（ψ 函数统一用共用库 ue_psim/ue_psih）
 // 数据流：体元坐标 voxelId → 流体网格格点（按两套网格间距换算）→ 读 fluidScalarA/fluidVelocityA；
 //         固体格（fluidMeta.kind == 1）取其六邻居非固体格的平均；越界/非有限值回退到背景值。
 // 与其他文件：被 biochemical_m12/budget/evapo 等体元着色器与 fluid_common.glsl 包含；
@@ -19,6 +19,9 @@
 #ifndef HISTREAM_FLUID_COUPLING_GLSL
 #define HISTREAM_FLUID_COUPLING_GLSL
 
+// 2026-12-08 公式统一（规范 §0）：共用公式库（GLSL 版，与 C++ unified_exchange.h 逐式对应）。
+#include "../unified_exchange.glsl"
+
 // 局部环境 CO2（ppm）= 气象背景 Ca + 体元所在位置的 CO2 超额（流体输运得到）。
 float localAmbientCo2Ppm(uint sparseIndex)
 {
@@ -26,7 +29,8 @@ float localAmbientCo2Ppm(uint sparseIndex)
 }
 
 // 地形背景气温（°C）：打开 heightProfile 时按直减率 y 从参考高度 z 外推，否则取气象站 Ta。
-// terrainSaturationHpa 为 Magnus 式饱和水汽压（hPa），温度限幅 ±80 °C。
+// terrainSaturationHpa 为 Magnus 式饱和水汽压（hPa），温度限幅到统一的 175–380 K
+// （−98.15–106.85 °C；2026-12-08 参数统一，原 ±80 °C）。
 // terrainBackgroundVaporHpa 让水汽压随高度按标高 w 指数衰减，并不超过饱和值。
 float terrainBackgroundTemperatureC(float heightM)
 {
@@ -36,7 +40,7 @@ float terrainBackgroundTemperatureC(float heightM)
 
 float terrainSaturationHpa(float temperatureC)
 {
-    float t = clamp(temperatureC, -80.0, 80.0);
+    float t = clamp(temperatureC, 175.0 - 273.15, 380.0 - 273.15);
     return 6.107 * pow(10.0, 7.5 * t / (237.3 + t));
 }
 
@@ -50,8 +54,6 @@ float terrainBackgroundVaporHpa(float heightM, float temperatureC)
 }
 
 // 土壤体积含水量：体元无局部值（<0）时用材质 SMC（>1 视为百分数，乘 0.01）。
-// localSoilResistance：有局部含水量时按“材质参考 rss × 参考SMC / 局部SMC”缩放，
-// 是一个预设的水分可用性近似（下限 0.001 防除零）。
 float localSoilMoisture(uint sparseIndex, uint bioId)
 {
     float local = voxelAirs[sparseIndex].soilMoisture;
@@ -60,16 +62,43 @@ float localSoilMoisture(uint sparseIndex, uint bioId)
     return local;
 }
 
+// 饱和含水量 θs（体积分数；>1 视为百分数）。
+float localSaturatedMoisture(uint bioId)
+{
+    float saturated = soilSets[bioId].SatWater;
+    return clamp(saturated > 1.0 ? saturated * 0.01 : saturated, 0.05, 1.0);
+}
+
+// 2026-12-08 公式统一（规范 §1.14）：缺省（rssMethod = 1）为 Sellers 1992 rss = exp(8.206 − 4.255·θ/θs)
+// （共用库 ue_sellersSoilResistance，与 FacetEB、STREAM 同一函数），θ 为局部（或材质）含水量、θs 为 SatWater；
+// rssMethod = 0（constant，可选方法）：材质常数 rss（与 FacetEB、STREAM 的 constant 相同；原“参考 rss × 参考SMC / 局部SMC”
+// 缩放删除，含水量依赖统一由 Sellers 给出）。
 float localSoilResistance(uint sparseIndex, uint bioId)
 {
-    float resistance = soilSets[bioId].rss;
-    if (voxelAirs[sparseIndex].soilMoisture < 0.0) return resistance;
-    // Keep material rss as the resistance at its configured reference SMC.
-    // This inverse-moisture scaling is a prescribed availability approximation.
-    float reference = soilSets[bioId].SMC;
-    if (reference > 1.0) reference *= 0.01;
-    return resistance * max(reference, 0.001)
-        / max(localSoilMoisture(sparseIndex, bioId), 0.001);
+    if (soilSets[bioId].rssMethod != 0)
+        return ue_sellersSoilResistance(localSoilMoisture(sparseIndex, bioId), localSaturatedMoisture(bioId));
+    return soilSets[bioId].rss;
+}
+
+// 2026-12-08 公式统一（规范 §1.16）：土壤热物性。thermalMethod = 1（缺省，仅 TYPE_SOIL）时用 Johansen
+// （共用库 ue_johansenSoilThermal(θs, θ)，水的体积热容 4.186e6），返回 lambdas = k，并保持材质比热 cs、
+// 令 rhos = C/cs（所有使用点都只用乘积 cs·rhos）；referenceMoisture 返回局部含水量本身，使 Soilheatflux 不再叠加
+// 偏离参考含水量的孔隙水热容（Johansen 的 C 已含水）。thermalMethod = 0 或非土壤：材质常数原样返回。
+void localSoilThermal(uint sparseIndex, uint bioId, uint typeId,
+                      out float cs, out float rhos, out float lambdas, out float referenceMoisture)
+{
+    cs = soilSets[bioId].cs;
+    rhos = soilSets[bioId].rhos;
+    lambdas = soilSets[bioId].lambdas;
+    referenceMoisture = soilSets[bioId].SMC;
+    if (typeId != TYPE_SOIL || soilSets[bioId].thermalMethod == 0) return;
+    float moisture = localSoilMoisture(sparseIndex, bioId);
+    vec2 thermal = ue_johansenSoilThermal(localSaturatedMoisture(bioId), moisture);
+    if (!(ue_finite(thermal.x) && ue_finite(thermal.y) && thermal.x > 0.0 && thermal.y > 0.0)) return;
+    cs = max(cs, 1.0);
+    rhos = thermal.y / cs;
+    lambdas = thermal.x;
+    referenceMoisture = moisture;
 }
 
 // 流体网格线性索引（越界返回 -1）；与 fluid_common.glsl 的 fluidCellFromLinear 互逆。
@@ -207,19 +236,23 @@ float shipWaterTemperatureC(float airTemperatureC)
     return kelvin > 1.0 ? kelvin - 273.15 : airTemperatureC;
 }
 
-// Aerodynamic resistance of a ship hull voxel: wetted voxels use the water
-// coefficient; with a speed the forced convection of the relative wind
-// |u_wind - v_ship| competes with the scene exchange (larger conductance wins).
+// Aerodynamic resistance of a ship hull voxel: wetted voxels use the water coefficient.
+// 2026-12-08 公式统一（规范 §1.7）：水线以上的船体与其他固体一样走 DOE-2（aeresist.comp 已把相对风
+// |u_wind − v_ship| 作为局地风 V 编码进 raa），这里不再用 8.3 + 4.1·U_rel 与场景阻抗竞争。
 float shipHullRaa(uint sparseIndex, uint bioId, float raa)
 {
     if (shipSubmerged(sparseIndex, bioId))
         return max(RHOA * CP / soilSets[bioId].waterHeatTransferCoefficient, 1.0);
+    return raa;
+}
+
+// 船体相对风：|u_wind − v_ship| = √(u² + v² + 2uv·cos)（航速 0 时返回 wind）。
+float shipRelativeWind(uint bioId, float wind)
+{
     float speed = soilSets[bioId].shipSpeed;
-    if (!(speed > 0.0)) return raa;
-    float wind = max(localWindSpeed(sparseIndex), 0.05);
-    float relative = sqrt(max(wind * wind + speed * speed
+    if (!(speed > 0.0)) return wind;
+    return sqrt(max(wind * wind + speed * speed
         + 2.0 * wind * speed * soilSets[bioId].shipWindCosine, 0.0));
-    return min(raa, max(RHOA * CP / (8.3 + 4.1 * max(relative, 0.1)), 1.0));
 }
 
 // Ship hull steel plate (SoilSet plate* fields; plateThickness 0 = off).
@@ -275,50 +308,71 @@ float shipPlateSurfaceSlope(uint bioId, float h0)
     return gs * h0;
 }
 
-// Effective aerodynamic resistance of a ground-type surface (soil, water,
-// building) including free convection. With the neutral wind-driven
-// resistance (control.stabilityCorrection off) exchange collapses at low
-// wind and left sunlit soil with G/Rn ~ 0.9. Under unstable conditions
-// (surface warmer than air) the windless conductance of Kondo & Ishida
-// (1997), as used in TSEB (Kustas & Norman 1999), is then added in
-// parallel: g_free ~ 0.0025 (Ts - Ta)^(1/3) m/s. The form
-// 0.0025 x (x^2 + 1)^(-1/3) keeps that asymptote but has a finite slope at
-// x = 0, so the Newton update in budget.comp does not oscillate around
-// Ts = Ta. Stable or neutral cases and vegetation are unchanged.
-//
-// With the Monin-Obukhov correction on (the *_most.comp.spv pipelines,
-// compiled with -DVOXELEB_MOST), 1/raa already contains the buoyant
-// enhancement of the scene surface layer; adding g_free in parallel would
-// count buoyancy twice. The larger of the two conductances is used
-// instead: MOST governs forced/mixed convection, the free-convection floor
-// only takes over in the windless limit. The neutral pipelines keep the
-// pre-MOST code token for token (bit-identical results).
-// 自由对流适用的类别：土壤、水体、建筑；植被不适用。
-// groundFreeConductance(x) = 0.0025·x·(x²+1)^(-1/3)，x 为表面-气温差（K，限幅 [0,60]）。
-bool groundFreeConvectionApplies(uint typeId)
+// 2026-12-08 公式统一（规范 §1.3、§1.7）：删除 Kondo & Ishida (1997) 地面自由对流（groundExchangeRaa /
+// groundFreeConductance 等）。低风与对流增强改为所有组分统一的 Deardorff w* 有效风速 U_eff = hypot(U, w*)
+// （主机由场景平均显热算出，fluidParameters.unifiedExchange.x，已在 aeresist.comp 中并入参考风）。
+// 固体外表面（建筑、一般物体、船体水线以上）的显热换热改为 DOE-2（EnergyPlus 默认），随表面温度变化，
+// 因此由 aeresist.comp 把面心局地风 V 以负数编码进 voxelRaas.raa（raa = −V），evapo/budget 按每个
+// 受阳/阴状态的 ΔT 求 h：h = h_n + R_f(√(h_n² + (aV^b)²) − h_n)（迎/背风平均，风向未知），h_n 为 TARP 自然对流；
+// R_f：船体（thermalClass 2）金属 1.11，其余 MediumRough 1.52；再乘材质 convectiveScale。
+bool doe2Encoded(float raa)
 {
-    return typeId == TYPE_SOIL || typeId == TYPE_WATER || typeId == TYPE_BUILDING;
+    return raa < 0.0;
 }
 
-float groundFreeConductance(float excess)
+// 换热面法向与竖直向上夹角的余弦 cosΣ（与 functions.glsl solidSurfaceNormal 同一约定：faceId 1..4 立面、
+// 5 顶面，其余用体元存储的面元法线，太短视为水平向上）。本文件也被不含 functions.glsl 的 fluid_lbm 引用，故独立实现。
+float voxelSurfaceCosTilt(uint sparseIndex)
 {
-    float x = clamp(excess, 0.0, 60.0);
-    return 0.0025 * x * pow(x * x + 1.0, -1.0 / 3.0);
+    int face = voxelLinks[sparseIndex].faceId;
+    if (face >= 1 && face <= 4) return 0.0;
+    if (face == 5) return 1.0;
+    vec3 n = vec3(voxelLinks[sparseIndex].normalX, voxelLinks[sparseIndex].normalY, voxelLinks[sparseIndex].normalZ);
+    float len = length(n);
+    return len > 0.5 ? n.y / len : 1.0;
 }
 
-// d(g_free * excess)/d(excess) - g_free: the extra sensible-heat slope that
-// the free-convection term adds beyond rho*cp/raa_eff.
-float groundFreeConductanceExtraSlope(float excess)
+// 作用：DOE-2 换热系数 h（W m-2 K-1）与显热斜率 d(h·ΔT)/dT。deltaT = T_surf − T_ref（K），V = −raa。
+float voxelDoe2Coefficient(uint sparseIndex, uint bioId, float wind, float deltaT, out float slope)
 {
-    if (!(excess > 0.0) || excess >= 60.0) return 0.0;
-    float x = excess;
-    float s = x * x + 1.0;
-    float dg = 0.0025 * (pow(s, -1.0 / 3.0) - (2.0 / 3.0) * x * x * pow(s, -4.0 / 3.0));
-    return x * dg;
+    float cosTilt = voxelSurfaceCosTilt(sparseIndex);
+    float rf = soilSets[bioId].thermalClass == 2 ? UE_ROUGHNESS_SMOOTH : UE_ROUGHNESS_MEDIUM_ROUGH;
+    float scale = max(soilSets[bioId].convectiveScale, 0.1);
+    float v = max(wind, UE_MIN_WIND);
+    float h = ue_doe2Convection(deltaT, cosTilt, v, rf, UE_EXPOSURE_AVERAGE);
+    float hn = ue_tarpNaturalConvection(deltaT, cosTilt);
+    float fw = ue_doe2ForcedTerm(v, UE_EXPOSURE_WINDWARD), fl = ue_doe2ForcedTerm(v, UE_EXPOSURE_LEEWARD);
+    float rw = sqrt(hn * hn + fw * fw), rl = sqrt(hn * hn + fl * fl);
+    float pw = 1.0 + rf * ((rw > 0.0 ? hn / rw : 0.0) - 1.0);
+    float pl = 1.0 + rf * ((rl > 0.0 ? hn / rl : 0.0) - 1.0);
+    // dh/dΔT·ΔT = dh/dh_n · h_n/3（h_n ∝ |ΔT|^⅓），与 FacetEB doe2Exchange 相同。
+    slope = scale * (h + 0.5 * (pw + pl) * hn / 3.0);
+    if (!(ue_finite(h) && h > 0.0)) { slope = 1.0; return 1.0; }
+    return scale * h;
 }
 
-// MOST 版本：stabilityCorrectionEnabled 由宿主在 localExchange.y 中打开；
-// groundExchangeRaa 在 MOST 开启时取 1/ra 与自由对流导纳的较大者，避免浮力重复计入。
+// 作用：某个状态（表面温度 surfaceTemperatureK、参考气温 referenceC）的有效空气动力阻抗（s m-1，≥1）。
+//   DOE-2 编码（raa < 0）→ ρcp/h；否则原值（下限 1）。
+float surfaceExchangeRaa(uint sparseIndex, uint bioId, float raa, float surfaceTemperatureK, float referenceC)
+{
+    if (!doe2Encoded(raa)) return max(raa, 1.0);
+    float slope;
+    float h = voxelDoe2Coefficient(sparseIndex, bioId, -raa, surfaceTemperatureK - 273.15 - referenceC, slope);
+    return max(RHOA * CP / max(h, 1.0e-3), 1.0);
+}
+
+// 作用：显热对表面温度的斜率 dH/dT（W m-2 K-1）：DOE-2 含 h_n 随 ΔT 的变化，其余为 ρcp/raa。
+float surfaceSensibleSlope(uint sparseIndex, uint bioId, float raa, float surfaceTemperatureK, float referenceC)
+{
+    if (!doe2Encoded(raa)) return RHOA * CP / max(raa, 1.0);
+    float slope;
+    float h = voxelDoe2Coefficient(sparseIndex, bioId, -raa, surfaceTemperatureK - 273.15 - referenceC, slope);
+    return max(slope, h);
+}
+
+// 2026-12-08 公式统一（规范 §1.1、§1.23）：ψ 函数统一为共用库 ue_psim/ue_psih/ue_phih（ζ 夹到 [−5, 1]）；
+// 原 mostPsiM/mostPsiH/mostPhiH 删除。MOST 管线（-DVOXELEB_MOST，缺省开）用主机迭代的场景 1/L；
+// 显式关闭 MOST 的旧工程（legacy 管线）只取 XML 的 L（0 < |L| < 500 m），其余中性。
 #ifdef VOXELEB_MOST
 // y lane: MOST active for this node (cleared when the scene has no ground
 // column to define a surface layer); z lane: scene 1/L [m-1].
@@ -326,64 +380,10 @@ bool stabilityCorrectionEnabled()
 {
     return fluidParameters.localExchange.y > 0.5;
 }
-
-float groundExchangeRaa(float raa, float surfaceTemperatureK,
-                        float airTemperatureC, uint typeId)
-{
-    raa = max(raa, 1.0);
-    if (!groundFreeConvectionApplies(typeId)) return raa;
-    float excess = surfaceTemperatureK - 273.15 - airTemperatureC;
-    if (!(excess > 0.0)) return raa;
-    if (stabilityCorrectionEnabled())
-        return 1.0 / max(1.0 / raa, groundFreeConductance(excess));
-    return 1.0 / (1.0 / raa + groundFreeConductance(excess));
-}
-
-// Extra Newton slope of the free-convection branch actually in use.
-float groundFreeExchangeExtraSlope(float raa, float surfaceTemperatureK,
-                                   float airTemperatureC)
-{
-    float excess = surfaceTemperatureK - 273.15 - airTemperatureC;
-    if (stabilityCorrectionEnabled() &&
-        !(groundFreeConductance(excess) > 1.0 / max(raa, 1.0))) return 0.0;
-    return groundFreeConductanceExtraSlope(excess);
-}
-
-// Monin-Obukhov similarity functions, the GLSL port of
-// src/facetrt/energyphysics.h (Paulson unstable / linear stable, valid
-// for -5 <= zeta = z/L <= 1).
-// MOST 稳定度修正函数：zeta = z/L 限幅在 [-5, 1]；不稳定时 psi_M 用 Paulson 形式，
-// 稳定时用线性（-5ζ）；psiH、phiH 为对应的热量修正与无量纲梯度函数。
-float mostPsiM(float zeta)
-{
-    zeta = clamp(zeta, -5.0, 1.0);
-    if (zeta >= 0.0) return -5.0 * zeta;
-    float x = pow(1.0 - 16.0 * zeta, 0.25);
-    return 2.0 * log((1.0 + x) / 2.0) + log((1.0 + x * x) / 2.0)
-        - 2.0 * atan(x) + 1.5707963267948966;
-}
-
-float mostPsiH(float zeta)
-{
-    zeta = clamp(zeta, -5.0, 1.0);
-    return zeta >= 0.0 ? -5.0 * zeta : 2.0 * log((1.0 + sqrt(1.0 - 16.0 * zeta)) / 2.0);
-}
-
-float mostPhiH(float zeta)
-{
-    zeta = clamp(zeta, -5.0, 1.0);
-    return zeta >= 0.0 ? 1.0 + 5.0 * zeta : 1.0 / sqrt(1.0 - 16.0 * zeta);
-}
 #else
-// 非 MOST（中性）版本：始终把自由对流导纳与 1/ra 并联（见上方长注释）。
-float groundExchangeRaa(float raa, float surfaceTemperatureK,
-                        float airTemperatureC, uint typeId)
+bool stabilityCorrectionEnabled()
 {
-    raa = max(raa, 1.0);
-    if (!groundFreeConvectionApplies(typeId)) return raa;
-    float excess = surfaceTemperatureK - 273.15 - airTemperatureC;
-    if (!(excess > 0.0)) return raa;
-    return 1.0 / (1.0 / raa + groundFreeConductance(excess));
+    return false;
 }
 #endif
 

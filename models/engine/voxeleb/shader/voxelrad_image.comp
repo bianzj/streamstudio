@@ -292,9 +292,12 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                 } else {
                     float wavelengthUm = wavelength > 50.0
                         ? wavelength / 1000.0 : wavelength;
+                    // 2026-12-08 公式统一（规范 §1.11）：各向同性 T_sky = (Rli/σ)^¼（与能量平衡同一 L↓）；
+                    //   Rli 无效时用工程 skyTemperature。
+                    float skyT = ubom.meteo.Rli > 0.0
+                        ? Inv_Stefen_Boltzmann(ubom.meteo.Rli, 1) : lightSet.skyTemperature;
                     Radiance[kwave] += alpha_toSensor * Planck(wavelengthUm,
-                        proceduralSkyTemperature(ray.direction,
-                            lightSet.skyTemperature));
+                        proceduralSkyTemperature(ray.direction, skyT));
                 }
             }
             return true;

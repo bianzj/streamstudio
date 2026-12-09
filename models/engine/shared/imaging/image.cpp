@@ -249,6 +249,15 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 entry.ground.emissivity = static_cast<float>(config.soilEmissivity);
         log("土壤（干端）发射率按配置 " + format(config.soilEmissivity, 3) + "，能量平衡与成像共用");
     }
+    // 2026-12-08 参数统一：叶片宽带热红外发射率只有一个值 = 地类 1 − reflTir − transTir（内置 0.975），能量平衡与
+    // 成像 / 反演 / 同化共用（此前 EB 用配置缺省 0.985、成像用地类值）。写了 energy.leafEmissivity 时同样替换所有
+    // 植被地类的叶片发射率（改 reflTir，transTir 不变），两边仍然共用。
+    if (config.leafEmissivitySet) {
+        for (auto& entry : classes.classes)
+            if (entry.surface != SurfaceKind::Missing && entry.surface != SurfaceKind::Fill)
+                entry.leaf.reflTir = static_cast<float>(std::clamp(1.0 - config.leafEmissivity - entry.leaf.transTir, 0.0, 1.0));
+        log("叶片宽带发射率按配置 " + format(config.leafEmissivity, 3) + "，能量平衡与成像共用");
+    }
     const double overpass = config.overpass;
     log("过境时刻 " + formatUtc(overpass) + "，温度来源：" + (eb ? "EB（气象强迫驱动能量平衡）" : "RT（给定组分温度）"));
 
@@ -358,21 +367,28 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     PixelEbForcing ebForcing;
     if (eb) ebForcing = loadPixelEbForcing(ebScene);
 
-    // 步骤 4：土壤水分栅格。EB 且来源为强迫时取过境时刻 swvl1（限幅 0–1，无值像元用地类缺省值）；
-    //         否则读用户栅格/常数（> 1 视为百分数，限幅 0.05–0.55，对应 BSM 的有效范围）。
+    // 步骤 4：土壤水分栅格。EB 且来源为强迫时取过境时刻 swvl1（无值像元用地类缺省值）；否则读用户栅格/常数。
+    //         2026-12-08 参数统一：两种来源用同一规则——大于 1 视为百分数，截断到 kSoilMoistureMin–Max（0.05–0.55，config.h）
+    //         （此前强迫路径截断 0–1、用户路径 0.05–0.55，同一变量两个范围）。
     // ---------------- soil moisture ----------------
     std::vector<float> soilMoisture;
     if (eb && config.soilMoistureFromEra5) {
         soilMoisture = readPixelEbSoilMoisture(ebScene, ebForcing);
     } else {
         soilMoisture = fieldRaster(config.soilMoisture, grid, "土壤水分 SM", classes.defaultSoilMoisture, false);
-        // DEFERRED[低] 物理: 用户土壤水分截断到 0.05–0.55，而 ERA5 路径（上面）截断到 0–1，两种来源对同一湿度的处理不一致；这个截断还会传入 EB（sellers 土壤阻抗、Johansen 热参数），并非只影响 BSM；另外"大于 1 视为百分比"的判据会把恰为 1.0（100%）或 0.x% 的输入误判；建议：BSM 的截断只在 bsm() 调用处做，EB 使用原值；百分比换算改为配置里的显式单位字段
-        // Accept legacy percent input and keep BSM inside its 0.05-0.55 range.
+    }
+    {
+        long long clipped = 0;
         for (auto& value : soilMoisture) {
             if (!std::isfinite(value)) continue;
             if (value > 1.0f) value /= 100.0f;
-            value = std::clamp(value, 0.05f, 0.55f);
+            const float limited = std::clamp(value, static_cast<float>(kSoilMoistureMin), static_cast<float>(kSoilMoistureMax));
+            if (limited != value) ++clipped;
+            value = limited;
         }
+        if (clipped)
+            log("提示：" + std::to_string(clipped) + " 个像元的土壤含水量超出 " + format(kSoilMoistureMin, 2) + "–" +
+                format(kSoilMoistureMax, 2) + " m³ m⁻³，已截断");
     }
 
     // 步骤 5：光谱准备。统计用到的地类 → 参考太阳光谱与光学波段权重 → PROSPECT 叶片光谱（按地类并行）
@@ -408,6 +424,17 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             if (typeUsed[code] && classes.classes[code].retiredClosureKey) codes += (codes.empty() ? "" : "、") + std::to_string(code);
         if (!codes.empty())
             addRunWarning("地类表（classes.json）里地类 " + codes + " 的冠层结构条目写了 closure：闭合级别已取消（只有 standard），该键已忽略");
+    }
+    // 2026-12-08（参数外置审计）：canopy.leafProjection 以前读入后无人使用、也不提示。TiRT 标准闭合（节点容量 4τ = 2G·LAI）
+    // 按球面叶倾角 G = 0.5 推导，各辐射内核统一用 kDefaultLeafProjection；地类表写了其他值时如实警告，仍按 0.5 计算。
+    {
+        std::string codes;
+        for (int code = 0; code < 256; ++code)
+            if (typeUsed[code] && classes.classes[code].surface != SurfaceKind::Fill &&
+                std::abs(classes.classes[code].canopy.leafProjection - kDefaultLeafProjection) > 1e-6f)
+                codes += (codes.empty() ? "" : "、") + std::to_string(code) + "（" + format(classes.classes[code].canopy.leafProjection, 3) + "）";
+        if (!codes.empty())
+            addRunWarning("地类 " + codes + " 的 canopy.leafProjection 不是 0.5：辐射闭合按球面叶倾角 G = 0.5 推导，该值未使用，仍按 0.5 计算");
     }
     std::vector<int> structuredClasses;                                   // imaged with rows / crowns in this run
     std::vector<std::pair<int, std::string>> homogeneousFallbackClasses;  // structure given but not used, with the reason
@@ -1178,7 +1205,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         components = readPixelRtTemperatures(config, grid);
     }
     // 组分温度有效性：须为 K。2026-12-05 健壮优先：-90…90 之间的值几乎必然是 ℃（地表不可能是几十 K），
-    // 换算为 K 并计数告警；其余不在 100–400 K 内的值置为 NaN 并计数告警（原先静默置 NaN，产品为空也报“完成”）。
+    // 换算为 K 并计数告警；其余不在 150–400 K 内（2026-12-08 参数统一，原 100–400，与服务端、反演搜索域相同）的值置为 NaN 并计数告警（原先静默置 NaN，产品为空也报“完成”）。
     if (needComponents) {
         long long celsius = 0, rejected = 0, finite = 0;
         for (auto& band : components)
@@ -1186,14 +1213,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 if (!std::isfinite(value)) continue;
                 ++finite;
                 if (value >= -90.0f && value <= 90.0f) { value += 273.15f; ++celsius; }
-                if (!(value >= 100 && value <= 400)) { value = kNaN; ++rejected; }
+                if (!(value >= kComponentInputLowK && value <= kComponentInputHighK)) { value = kNaN; ++rejected; }
             }
         if (celsius)
             addRunWarning("组分温度中 " + std::to_string(celsius) + " / " + std::to_string(finite) +
                           " 个值在 -90…90 之间，按 ℃ 换算为 K；组分温度应以 K 给出");
         if (rejected)
             addRunWarning("组分温度中 " + std::to_string(rejected) + " / " + std::to_string(finite) +
-                          " 个值不在 100–400 K 内，已记为无效（对应像元的热红外产品为空值）");
+                          " 个值不在 150–400 K 内，已记为无效（对应像元的热红外产品为空值）");
     }
 
     // 步骤 7：热红外反射天空项的下行长波 L↓（W m-2）。来源：配置的栅格/常数；EB 取过境时刻的 strd；
@@ -1386,7 +1413,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 if (entry->surface != SurfaceKind::Vegetation && !validLai(leafArea)) leafArea = 0.0f;
                 if (!image::validPixelLocation(latitude[pixel], longitude[pixel]) || !std::isfinite(viewZenith) || viewZenith < 0 || viewZenith >= 90 || !std::isfinite(viewAzimuth) ||
                     viewAzimuth < -360 || viewAzimuth > 360 || !validLai(leafArea)) { ++invalidInput; continue; }
-                const Sun sun = solarPosition(overpass, latitude[pixel], longitude[pixel], dem[pixel]);
+                // 2026-12-08 公式统一（规范 §1.20）：SPA 折射；EB 时 p、T 取过境时刻的气象强迫（与 EB 过境节点同一太阳），
+                // RT 没有气象时 solarPosition 取 1013.25 hPa、15 °C。
+                const auto ebForcingAt = [&](size_t band) {
+                    return eb && band < ebProducts.forcing.size() && pixel < ebProducts.forcing[band].size()
+                        ? static_cast<double>(ebProducts.forcing[band][pixel]) : std::numeric_limits<double>::quiet_NaN();
+                };
+                const Sun sun = solarPosition(overpass, latitude[pixel], longitude[pixel], dem[pixel], ebForcingAt(kPixelEbPressureBand),
+                                              ebForcingAt(kPixelEbAirTemperatureBand) - 273.15);
                 if (!sun.ok) { ++solarFailed; continue; }
                 const double sza = sun.zenith, saa = sun.azimuth;
                 solar[0][pixel] = static_cast<float>(sza);

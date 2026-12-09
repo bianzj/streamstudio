@@ -16,6 +16,8 @@
 #include "cpu_soil_energy.h"
 #include "fluid_raster.h"
 #include "../shared/physics/cpu_voxel_ray.h"
+#include "../shared/physics/physical_constants.h"
+#include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一：Sellers、Johansen
 
 #include <algorithm>
 #include <cmath>
@@ -32,7 +34,8 @@ namespace histream::voxeleb {
 namespace {
 
 constexpr float solarCutoff = 0.01f;
-constexpr float broadbandStefan = 5.6704f;
+// 2026-12-08 参数统一：σ·1e8，由 5.6704 改为 CODATA 2018 的 5.670374419（与着色器 Stefen_Boltzmann 同值）。
+constexpr float broadbandStefan = static_cast<float>(physconst::kStefanBoltzmann * 1.0e8);
 constexpr std::size_t shortwaveBands = 2001;
 
 void require(bool condition, const char* message)
@@ -330,8 +333,9 @@ void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<Voxeleb
     require(project.scenexml.primEntities.empty() && background.type == Type::SOIL && !background.isDEM && !background.isLad &&
         background.angularEffectStrength == 0.0f, "requires flat Lambertian soil without objects, LAD or terrain");
     require(!terrain.airEnabled && !terrain.soilEnabled && terrain.co2ValleyExcess == 0.0f &&
-        !settings.stabilityCorrection && !settings.urbanCanyon,
-        "requires neutral meteorology without urban or terrain exchange");
+        !settings.urbanCanyon,
+        // 2026-12-08 公式统一（规范 §1.23）：MOST 缺省开，CPU 回退也支持（平坦土壤即场景，见 cpu_soil_energy.cpp）。
+        "requires meteorology without urban or terrain exchange");
     require(project.fluidxml.enabled || (!project.fluidxml.localExchange && !project.fluidxml.outputWind &&
         !project.fluidxml.outputAirTemperature), "requires fluid.enabled for local exchange or fluid output");
     require(!settings.heterogeneousVoxel && settings.periodicNeighborCount == 0 && !settings.skyboxEnabled &&
@@ -342,8 +346,9 @@ void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<Voxeleb
         "requires one configured parallel view and one sample without UAV, external camera or observer capture");
     require(sensor.isImage && !sensor.isDisplay && !sensor.isAlbedo && !sensor.isProcess &&
         !sensor.isRadiationProcess && !sensor.isEnergyProcess, "supports GeoTIFF image output only");
-    require(project.meteoxml.meta.Tsold >= 220.0f && project.meteoxml.meta.Tsold <= 373.0f,
-        "meteo.Tsold must be between 220 and 373 K");
+    // 2026-12-08 参数统一：Tsold 有效范围由 220–373 K 改为统一的 175–380 K（与 GPU、牛顿限幅一致）。
+    require(project.meteoxml.meta.Tsold >= 175.0f && project.meteoxml.meta.Tsold <= 380.0f,
+        "meteo.Tsold must be between 175 and 380 K");
     require(!sensor.waves.empty(), "requires sensor bands");
     for (const float wavelength : sensor.waves) {
         const float wave = wavelengthUm(wavelength);
@@ -392,8 +397,22 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
     const auto& fixed = scene->m_meshio->fixedSpectrals;
     const auto& optics = scene->m_meshio->spectrals;
     const auto spectralBase = static_cast<std::size_t>(link.spectralId) * (shortwaveBands + 1);
+    // 2026-12-08 公式统一（规范 §1.14、§1.16）：rss 缺省 Sellers 1992、热物性缺省 Johansen（与 GPU fluid_coupling.glsl
+    // localSoilResistance / localSoilThermal、FacetEB、STREAM 同一共用库函数）；rssMethod / thermalMethod = 0 时用材质常数。
+    const float moisture = soilMoisture(soil.smc);
+    const float saturated = std::clamp(soil.SatWater > 1.0f ? soil.SatWater * 0.01f : soil.SatWater, 0.05f, 1.0f);
+    float surfaceResistance = soil.rss, conductivity = soil.lambdas, density = soil.rhos;
+    if (soil.rssMethod != 0)
+        surfaceResistance = static_cast<float>(stream::unified::sellersSoilResistance(double(moisture), double(saturated)));
+    if (soil.thermalMethod != 0) {
+        const auto thermal = stream::unified::johansenSoilThermal(double(saturated), double(moisture));
+        if (std::isfinite(thermal.conductivity) && thermal.conductivity > 0.0 && thermal.volumetricCapacity > 0.0) {
+            conductivity = static_cast<float>(thermal.conductivity);
+            density = static_cast<float>(thermal.volumetricCapacity / (std::max)(double(soil.cs), 1.0));
+        }
+    }
     const SoilMaterial material{soil.method, 1.0f - fixed.at(spectralBase + shortwaveBands).reflectance,
-        soil.rss, soilMoisture(soil.smc), soil.cs, soil.rhos, soil.lambdas, soil.Tsoil};
+        surfaceResistance, moisture, soil.cs, density, conductivity, soil.Tsoil};
 
     float directAbsorption = 0.0f, diffuseAbsorption = 0.0f;
     for (std::size_t band = 0; band < shortwaveBands; ++band) {
@@ -438,7 +457,8 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
         const float beam = meteo.Rin * split.directFraction * directAbsorption;
         const float sky = meteo.Rin * (1.0f - split.directFraction) * diffuseAbsorption;
         const SoilWeather weather{meteo.Ta, meteo.ea, meteo.p, meteo.u, meteo.z,
-            sunlit ? beam : 0.0f, sky + (sunlit ? 0.0f : beam), meteo.Rli, meteo.dTime, sunlit};
+            sunlit ? beam : 0.0f, sky + (sunlit ? 0.0f : beam), meteo.Rli, meteo.dTime, sunlit,
+            project.settingxml.stabilityCorrection, project.settingxml.heatRoughnessKb};
         const int fluidSteps = airflow ? airflow->advance(meteo, states, threads) : 0;
         cpu::parallelRanges(solveCount, 32, threads, [&](std::size_t begin, std::size_t end) {
             for (auto surface = begin; surface < end; ++surface) {

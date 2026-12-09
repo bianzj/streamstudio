@@ -54,6 +54,11 @@
 #define GROUP_SIZEX 64
 // TLASTNUM：土壤/材料温度历史的显式节点数（每体元存 8 个，下标 0 为最新），与 shader/global.glsl 一致。
 #define TLASTNUM 8
+// 2026-12-08 公式统一（规范 §1.17）：VoxelEB 土壤方法 2 的土柱改为共用网格（顶层 1 cm，逐层 ×1.3，到 3 m，
+// 17 个单元，下边界零通量），每体元温度缓冲的槽数 TLAST_STRIDE = 17（方法 1 历史、船体钢板仍只用前 TLASTNUM 个）。
+// 与 shader/global.glsl 一致；层数须等于 stream::unified::soilColumnLayers().size()。
+#define SOIL_COLUMN_LAYERS 17
+#define TLAST_STRIDE 17
 // Sum-of-exponentials modes of the soil method-1 history beyond TLASTNUM nodes
 // (SoilSet.inertiaHistory = 1); keep equal to shader/global.glsl.
 #define SOIL_MEMORY_MODES 12
@@ -233,11 +238,11 @@ struct FluspectParam
 };
 
 // 结构：BSM 土壤光谱模型参数：SMC 土壤含水量（缺省 25，按百分数写法；soil_tir_emissivity.h 同时兼容百分数与体积分数）、
-// BSMBrightness 亮度、BSMlat/BSMlon 光谱角参数（待核对）。
+// BSMBrightness 亮度、BSMlat/BSMlon 光谱角参数（待核对）。2026-12-08 参数统一：BSMBrightness 缺省 0.5 → 0.25（classes.json）。
 struct BSMParam
 {
     float SMC{25.0f};
-    float BSMBrightness{0.5f};
+    float BSMBrightness{0.25f};
     float BSMlat{25.0f};
     float BSMlon{45.0f};
 };
@@ -265,7 +270,7 @@ struct SpectralXml
     liberty::Parameters needle;
     std::string path;
     float tau_tir{0.0f};
-    float refl_tir{0.0f};
+    float refl_tir{0.025f};  // 2026-12-08 参数统一：缺 ref_TIR 时回退 0.025（原 0，即发射率 1）
     // TIR reflectance at saturation for a soil (BSM) material; -1 keeps the
     // built-in dry-to-wet emissivity gain, see soil_tir_emissivity.h.
     float refl_tir_wet{-1.0f};
@@ -280,11 +285,12 @@ struct SpectralXml
 };
 
 // 结构：固定温度材质：向阳面与背阴面的温度（RayTracing/VoxelRT 直接使用）。
+// 2026-12-08 参数统一：缺省 305/295 K（与工程 JSON thermal 缺省一致；原值初始化为 0 K）。
 struct ThermalXml
 {
     std::string thermalName;
-    float sunlitTemperature;
-    float shadedTemperature;
+    float sunlitTemperature{305.0f};
+    float shadedTemperature{295.0f};
 };
 
 // 结构：冠层参数（名称 + Canopy，见 structs_cg.h）。
@@ -326,10 +332,11 @@ struct SensorXml
 // 以及 VoxelEB/FacetEB 的直射/散射拆分模式（见 shortwave_split.h）。
 struct LightXml {
     std::string name;
-    // 零值初始化。solarAngle = {zenith, azimuth}，单位度；direct / diffuse 单位 W/m²。
+    // 零值初始化。solarAngle = {zenith, azimuth}，单位度；direct / diffuse 为直射/散射比例。
+    // 2026-12-08 参数统一：direct/diffuse 缺省 0/0 → 0.8/0.2（XML 缺 directScatteringRatio 时的回退，与 JSON 一致）。
     glm::vec2 solarAngle{0.0f, 0.0f};
-    float direct{0.0f};
-    float diffuse{0.0f};
+    float direct{0.8f};
+    float diffuse{0.2f};
     float skyTemperature{250};
     float solarTemperature{6000};
     // Horizontal global shortwave irradiance (W m-2) for the absolute 2.5-6 um
@@ -387,7 +394,9 @@ struct SettingXml
     // 0: Ball-Berry empirical coupling; 1: Farquhar mechanistic coupling.
     int vegetationTemperatureMethod{0};
     // VoxelEB Monin-Obukhov stability iteration (control.stabilityCorrection).
-    bool stabilityCorrection{false};
+    bool stabilityCorrection{true};  // 2026-12-08 公式统一（规范 §1.23）：缺省开 MOST（原 false）
+    // 2026-12-08 公式统一（规范 §1.4）：control.heatRoughnessKb > 0 时全局覆盖裸土 kB⁻¹（缺省 0 = 按公式）。
+    float heatRoughnessKb{0.0f};
     double maxUnconvergedFraction{stream_engine::kDefaultMaxUnconvergedFraction};
     urban::Canyon urbanCanyon{};
     // RayTracing sampling (control.seed / control.sampler): seed feeds the
@@ -497,8 +506,8 @@ struct Background
 // 参考高度 z、Rin/Rli 入射短波/长波、风速 u、气压 p、起止年和年积日等）；单位见 DEFERRED 说明。
 struct MeteoMeta
 {
-    // 零值初始化（其余字段原本就有默认值）。注意单位不统一：Tsold{25} 为摄氏度，其它温度为开尔文；ea 为 hPa——
-    // 这是历史约定，统一单位属物理约定变更，不在此处处理。
+    // 零值初始化（其余字段原本就有默认值）。Tsold 为开尔文（2026-12-08 参数统一：初值由 25（注释称 °C，
+    // 实际各使用处均按 K）改为工程 JSON 缺省 300 K；有效范围 175–380 K）；ea 为 hPa。
     float t{0.0f};
     float Oa{209};
     float Ca{380};
@@ -507,7 +516,7 @@ struct MeteoMeta
     float z{15};
     float RIn{0.0f};
     float Rli{0.0f};
-    float Tsold{25};
+    float Tsold{300};
     float SatWater{0.45};
     float sm{0.25};
     float u{0.0f};

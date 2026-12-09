@@ -148,7 +148,10 @@ def _fill(values: np.ndarray, label: str, notes: list, *, minimum_fraction=0.5):
 
 
 def saturation_vapour_pressure_hpa(t_c):
-    return 6.1078 * np.exp(17.269 * np.asarray(t_c) / (237.3 + np.asarray(t_c)))
+    """2026-12-08 公式统一（规范 §1.21）：与引擎同式的 Tetens，实现在 atmosphere.saturation_vapour_pressure_hpa。"""
+    from .atmosphere import saturation_vapour_pressure_hpa as _tetens
+
+    return _tetens(t_c)
 
 
 def read_daily(path, latitude: float) -> DailyWeather:

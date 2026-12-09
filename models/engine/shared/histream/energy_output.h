@@ -58,14 +58,14 @@ struct Balance {
     bool closureApplicable{};
 };
 
-// 作用：灰体出射长波 = ε·σ·T^4，σ=5.6704e-8 W m-2 K-4（写成 (T/100)^4 × 5.6704 的形式）。
+// 作用：灰体出射长波 = ε·σ·T^4，σ=5.670374419e-8 W m-2 K-4（写成 (T/100)^4 × σ·1e8 的形式）。
 // 输入：温度 temperatureK（K）、发射率 emissivity；输出：W m-2。
-// Keep the emission coefficient used by production Stefen_Boltzmann(), rather
-// than the slightly different SIGMASB constant used in its Newton derivative.
+// 与着色器 Stefen_Boltzmann() 一致。2026-12-08 参数统一：σ 由 5.6704e-8 改为 CODATA 2018 值，
+// 着色器发射项与牛顿导数的 SIGMASB 现已同值。
 inline double emittedFlux(double temperatureK, double emissivity)
 {
     const double scaled = temperatureK / 100.0;
-    return scaled * scaled * scaled * scaled * emissivity * 5.6704;
+    return scaled * scaled * scaled * scaled * emissivity * 5.670374419;
 }
 
 // 作用：由 Input 计算 Balance。

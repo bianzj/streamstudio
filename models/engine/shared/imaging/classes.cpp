@@ -54,7 +54,17 @@ Ground readGround(const CPLJSONObject& object, Ground ground, const std::string&
     if (inertia > 0.0 && !object.GetObj("volumetricCapacity").IsValid())
         ground.volumetricCapacity = inertia * inertia / std::max(ground.conductivity, 1e-6);
     ground.saturatedMoisture = static_cast<float>(number(object, "saturatedMoisture", ground.saturatedMoisture, context));
-    ground.heatRoughnessKb = number(object, "heatRoughnessKb", ground.heatRoughnessKb, context);
+    // 2026-12-08 公式统一（规范 §4）：kB⁻¹ 由公式按地面类型给出；内置 classes.json 不再写 heatRoughnessKb。
+    // 用户 classTable（文件或 entries）写了 ground.heatRoughnessKb（或 soil.heatRoughnessKb）时，> 0 的值作为该地类的显式覆盖；
+    // <= 0 表示按公式。地面类型决定方案：soil / snow / ice / glacier → Yang 2008，water → Brutsaert 光滑面，
+    // 其他（impervious、urban、road、asphalt、concrete、roof…）→ Kanda 2007。
+    ground.heatRoughnessKb = std::max(number(object, "heatRoughnessKb", ground.heatRoughnessKb, context), 0.0);
+    if (object.GetObj("surface").IsValid()) {
+        const std::string surface = object.GetString("surface", "soil");
+        ground.heatRoughnessScheme = surface == "water" ? kHeatRoughnessBrutsaert
+            : (surface == "soil" || surface == "snow" || surface == "ice" || surface == "glacier") ? kHeatRoughnessYang
+            : kHeatRoughnessKanda;
+    }
     if (object.GetObj("surfaceResistance").IsValid()) {
         ground.moistureResistance = false;
         ground.fixedResistance = static_cast<float>(number(object, "surfaceResistance", ground.fixedResistance, context));
@@ -346,7 +356,9 @@ ClassTable parseClassTable(const CPLJSONObject& root)
 {
     ClassTable table;
     // 步骤 2：土壤。BSM 缺省 brightness 0.25、“latitude”25、“longitude”45（BSM 光谱形状参数），缺省含水量 0.25；
-    //         resistance = "moisture" 时土壤表面阻抗取含水量关系，否则常数。
+    //         resistance = "sellers"（缺省；旧写法 "moisture" 同义）时土壤表面阻抗取含水量关系（Sellers 型），"constant" 时取 surfaceResistance。
+    //         2026-12-08：缺省由 constant 改为 sellers，与引擎实际缺省一致——此前 PixelEB 总用运行配置覆盖这一项，
+    //         地类表写的 constant 从未生效；现在配置不写 energy.soilResistance 时按地类表执行。
     const auto soil = root.GetObj("soil");
     const auto optics = soil.GetObj("optics");
     table.soilOptics.brightness = static_cast<float>(number(optics, "brightness", 0.25, "soil.optics"));
@@ -355,13 +367,18 @@ ClassTable parseClassTable(const CPLJSONObject& root)
     table.defaultSoilMoisture = static_cast<float>(number(soil, "defaultMoisture", 0.25, "soil"));
     Ground soilGround;
     soilGround = readGround(soil, soilGround, "soil");
-    soilGround.moistureResistance = soil.GetString("resistance", "constant") == "moisture";
+    const auto resistanceMethod = soil.GetString("resistance", "sellers");
+    if (resistanceMethod != "sellers" && resistanceMethod != "moisture" && resistanceMethod != "constant")
+        throw std::runtime_error("地类参数 soil.resistance 须为 sellers（缺省）或 constant");
+    soilGround.moistureResistance = resistanceMethod != "constant";
 
-    // 步骤 3：大气成分（CO2 ppm、O2 缺省 380 / 209，单位待核对）、气象参考高度缺省 10 m 与空气动力学系数缺省值。
+    // 步骤 3：大气成分（CO2 ppm、O2 缺省 380 / 209，单位待核对）、气象参考高度缺省 15 m（2026-12-08 由 10 改为 15，
+    //         与 classes.json 和运行配置一致；PixelEB 在配置未写 energy.referenceHeight 时用它）与空气动力学系数缺省值。
     const auto atmosphere = root.GetObj("atmosphere");
     table.co2 = number(atmosphere, "co2", 380, "atmosphere");
     table.o2 = number(atmosphere, "o2", 209, "atmosphere");
-    table.referenceHeight = number(atmosphere, "referenceHeight", 10, "atmosphere");
+    table.referenceHeight = number(atmosphere, "referenceHeight", 15, "atmosphere");
+    if (!(table.referenceHeight > 0)) throw std::runtime_error("地类参数 atmosphere.referenceHeight 须大于 0");
     const auto aero = root.GetObj("aerodynamics");
     table.aerodynamics.cd = static_cast<float>(number(aero, "cd", 0.2, "aerodynamics"));
     table.aerodynamics.cd1 = static_cast<float>(number(aero, "cd1", 20.6, "aerodynamics"));
@@ -408,12 +425,13 @@ ClassTable parseClassTable(const CPLJSONObject& root)
             // PROSPECT is defined for N >= 1 (one compact layer at least); N < 1 gives non-physical R/T.
             if (!(entry.leaf.n >= 1)) throw std::runtime_error("地类参数 " + context + ".leaf.n 须不小于 1（PROSPECT 结构参数）");
             // 光合：pathway C3 → 3，C4 → 4，其他（含 none）→ 0（无气孔光合，叶片阻抗取 625000 s m-1 的无气孔处理，见 docs/stream-porting.md）。
-            // vcmax 缺省 0、Ball-Berry 斜率 9、暗呼吸/Vcmax 为 0.015、胁迫 1；temperature 数组需恰好 5 个数才覆盖缺省。
+            // 缺字段回退（2026-12-08 参数统一，与 FacetEB / VoxelEB / Python 同值）：vcmax C3/C4 为 60、none 为 0；Ball-Berry 斜率 8；
+            // 暗呼吸/Vcmax 0.015、胁迫 1；temperature 数组需恰好 5 个数才覆盖缺省 [0.2, 0.3, 288, 313, 328]（energy.h）。
             const auto photo = item.GetObj("photosynthesis");
             const auto pathway = photo.GetString("pathway", "none");
             entry.photosynthesis.pathway = pathway == "C3" ? 3 : pathway == "C4" ? 4 : 0;
-            entry.photosynthesis.vcmax = static_cast<float>(number(photo, "vcmax", 0, context));
-            entry.photosynthesis.ballBerrySlope = static_cast<float>(number(photo, "ballBerrySlope", 9, context));
+            entry.photosynthesis.vcmax = static_cast<float>(number(photo, "vcmax", entry.photosynthesis.pathway ? 60 : 0, context));
+            entry.photosynthesis.ballBerrySlope = static_cast<float>(number(photo, "ballBerrySlope", 8, context));
             entry.photosynthesis.respiration = static_cast<float>(number(photo, "respiration", 0.015, context));
             entry.photosynthesis.stress = static_cast<float>(number(photo, "stress", 1, context));
             // FIX(2026-11-21 B3): default true as TiRT biochemical.py (tcor = 1) and StreamEarth (Tcor = 1); false left

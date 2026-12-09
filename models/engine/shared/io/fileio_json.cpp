@@ -290,7 +290,13 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         ProjectJson::integer(control, "spectralAccelerationWidth", 100), 1, 1000);
     settings.vegetationTemperatureMethod = std::clamp(ProjectJson::integer(control, "vegetationTemperatureMethod", 0), 0, 1);
     // Missing field = neutral (same compatibility rule as FacetEB).
-    settings.stabilityCorrection = ProjectJson::boolean(control, "stabilityCorrection", false);
+    // 2026-12-08 公式统一（规范 §1.23）：MOST 缺省开（原 false）；显式 false 时走 legacy 中性 ψ 管线（旧工程兼容）。
+    settings.stabilityCorrection = ProjectJson::boolean(control, "stabilityCorrection", true);
+    // 2026-12-08 公式统一（规范 §1.4）：裸土 kB⁻¹ 的显式覆盖（>0 生效；缺省 0 = Yang 2008 公式），与 FacetEB 同键。
+    {
+        const float kb = ProjectJson::number(control, "heatRoughnessKb", 0.0f);
+        settings.heatRoughnessKb = std::isfinite(kb) && kb > 0.0f ? std::min(kb, 25.0f) : 0.0f;
+    }
     settings.urbanCanyon = project.urbanCanyon();
     // 短波散射阶数只允许 1~3，超出范围直接报错（不静默截断）。
     settings.shortwaveScatteringOrders = ProjectJson::integer(control, "shortwaveScatteringOrders", 1);
@@ -384,7 +390,8 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
     sensorData.isAlbedo = ProjectJson::boolean(sensor, "albedo", false);
 
     // 步骤 3：光源。缺省太阳天顶角 30°、方位角 135°；直射占比 direct 限幅 [0,1]，
-    //       散射 = 1 - direct；天空等效温度缺省 250 K；太阳等效温度固定 6000 K；
+    //       散射 = 1 - direct；天空等效温度缺省 250 K，限幅到统一有效范围 100–400 K（2026-12-08 参数统一，
+    //       与 FacetRT/FacetEB 一致；原不限幅）；太阳等效温度固定 6000 K；
     //       水平面全球短波 shortwaveIrradiance 限幅 [0, 2000]（单位待核对，应为 W m-2）。
     LightXml lightData{};
     lightData.name = "Solar";
@@ -392,7 +399,7 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
                             ProjectJson::number(light, "azimuth", 135.0f)};
     lightData.direct = std::clamp(ProjectJson::number(light, "direct", 0.8f), 0.0f, 1.0f);
     lightData.diffuse = 1.0f - lightData.direct;
-    lightData.skyTemperature = ProjectJson::number(light, "skyTemperature", 250.0f);
+    lightData.skyTemperature = std::clamp(ProjectJson::number(light, "skyTemperature", 250.0f), 100.0f, 400.0f);
     lightData.solarTemperature = 6000.0f;
     lightData.shortwaveIrradiance = std::clamp(
         ProjectJson::number(light, "shortwaveIrradiance", 0.0f), 0.0f, 2000.0f);
@@ -650,7 +657,8 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
 
     // 步骤 4：光谱材质。model 为 Prospect / BSM / file 时分别对应 PROSPECT / BSM / OTHER，
     //       其余按 CUSTOM（直接给反射率/透过率）。缺省反射率 0.20、透过率 0、
-    //       热红外反射 0.05、热红外透过 0。
+    //       热红外反射回退：BSM 土壤 0.045（干端发射率 0.955）、其余 0.025（叶片 reflTir）
+    //       （2026-12-08 参数统一，原一律 0.05）、热红外透过 0。
     std::vector<SpectralXml> spectra;
     for (const Json& item : project.spectra()) {
         SpectralXml value{};
@@ -663,7 +671,7 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             : spectralType::CUSTOM;
         value.reflectances = ProjectJson::numbers(item.contains("reflectance") ? item["reflectance"] : Json("0.20"));
         value.transmittance = ProjectJson::numbers(item.contains("transmittance") ? item["transmittance"] : Json("0.0"));
-        value.refl_tir = ProjectJson::number(item, "refTir", 0.05f);
+        value.refl_tir = ProjectJson::number(item, "refTir", value.type == spectralType::BSM ? 0.045f : 0.025f);
         value.tau_tir = ProjectJson::number(item, "tauTir", 0.0f);
         // Negative (or absent) keeps the built-in dry-to-wet emissivity gain for BSM soil.
         value.refl_tir_wet = ProjectJson::number(item, "refTirWet", -1.0f);
@@ -677,10 +685,10 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             value.specularRoughness = std::clamp(ProjectJson::number(specular, "roughness", 0.25f), 0.05f, 1.0f);
         }
         // PROSPECT 叶片参数 fp = {Cab, Cw, Cdm, Cs, N}，BSM 土壤参数 bsm = {SMC, 亮度, 纬度, 经度}
-        // （含义以 PROSPECT / BSM 模型为准，缺省值见下）。
+        // （含义以 PROSPECT / BSM 模型为准，缺省值见下；2026-12-08 参数统一：BSMBrightness 回退 0.5 → 0.25）。
         const Json params = item.contains("params") ? item["params"] : Json::object();
         value.fp = {ProjectJson::number(params, "Cab", 40), ProjectJson::number(params, "Cw", .01f), ProjectJson::number(params, "Cdm", .01f), ProjectJson::number(params, "Cs", 0), ProjectJson::number(params, "N", 1.5f)};
-        value.bsm = {ProjectJson::number(params, "SMC", 25), ProjectJson::number(params, "BSMBrightness", .5f), ProjectJson::number(params, "BSMlat", 25), ProjectJson::number(params, "BSMlon", 45)};
+        value.bsm = {ProjectJson::number(params, "SMC", 25), ProjectJson::number(params, "BSMBrightness", .25f), ProjectJson::number(params, "BSMlat", 25), ProjectJson::number(params, "BSMlon", 45)};
         if (value.type == spectralType::LIBERTY) {
             value.needle = liberty::readParameters([&](const char* name, float fallback) {
                 return ProjectJson::number(params, name, fallback);
@@ -776,12 +784,13 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
                     t.push_back(tparamDefaults[i]);
                 }
             }
-            value.leafbio = {ProjectJson::number(params,"Vcmax",80),ProjectJson::number(params,"m",9),ProjectJson::number(params,"BallBerry",.01f),ProjectJson::number(params,"Type",3),ProjectJson::number(params,"kV",.6396f),ProjectJson::number(params,"Rdparam",.015f),{t[0],t[1],t[2],t[3],t[4]},ProjectJson::number(params,"Tyear",25),ProjectJson::number(params,"beta",.507f),ProjectJson::number(params,"kNPQs",0),ProjectJson::number(params,"qLs",1),ProjectJson::number(params,"stressfactor",1),ProjectJson::integer(params,"Tcor",0)};
+            // 2026-12-08 参数统一：缺字段回退 Vcmax 80 → 60、m 9 → 8、Tcor 0 → 1（与 FacetEB、classes.json 一致）。
+            value.leafbio = {ProjectJson::number(params,"Vcmax",60),ProjectJson::number(params,"m",8),ProjectJson::number(params,"BallBerry",.01f),ProjectJson::number(params,"Type",3),ProjectJson::number(params,"kV",.6396f),ProjectJson::number(params,"Rdparam",.015f),{t[0],t[1],t[2],t[3],t[4]},ProjectJson::number(params,"Tyear",25),ProjectJson::number(params,"beta",.507f),ProjectJson::number(params,"kNPQs",0),ProjectJson::number(params,"qLs",1),ProjectJson::number(params,"stressfactor",1),ProjectJson::integer(params,"Tcor",1)};
         } else if (value.type == Type::WATER) {
-            // 水体：热容缺省 4.186e6（J m-3 K-1，待核对）、混合深度 0.5 m；
+            // 水体：热容缺省 4.186e6（J m-3 K-1，待核对）、混合深度 2 m（2026-12-08 参数统一，原 0.5 m；新建工程值）；
             //       brdfModel 仅 1 有效否则置 0；折射率下限 1，缺省 1.333；
             //       slopeVariance 非负；diffuseFraction 限幅 [0,1]，缺省 0.02。
-            value.waterset = {ProjectJson::number(params,"rss",0),ProjectJson::number(params,"heatCapacity",4186000),ProjectJson::number(params,"mixingDepth",.5f),ProjectJson::number(params,"evaporationCoefficient",1)};
+            value.waterset = {ProjectJson::number(params,"rss",0),ProjectJson::number(params,"heatCapacity",4186000),ProjectJson::number(params,"mixingDepth",2.0f),ProjectJson::number(params,"evaporationCoefficient",1)};
             value.waterset.brdfModel = ProjectJson::integer(params, "brdfModel", 1) == 1 ? 1 : 0;
             value.waterset.refractiveIndex = std::max(1.0f, ProjectJson::number(params, "refractiveIndex", 1.333f));
             value.waterset.slopeVariance = std::max(0.0f, ProjectJson::number(params, "slopeVariance", 0.0f));
@@ -791,13 +800,19 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             // layout, but retain their impermeable-solid physical type.
             if (value.type != Type::BUILDING) value.type = Type::SOIL;
             // DEFERRED[低] 物理: 土壤/建筑的 Tsoil 默认 25（摄氏）且原样传入，而上面的木材分支对 >150 的值自动做 K→°C 转换；用户按开尔文填写 Tsoil=300 时土壤初温变为 300 °C；SMC 默认 25（百分比）与 Satwater 0.45（体积分数）单位也不一致；建议：与木材分支统一温度单位处理，并统一含水量为体积分数。
-            value.soilset = {std::clamp(ProjectJson::integer(project.control(),"soilTemperatureMethod",ProjectJson::integer(params,"method",1)),0,2),ProjectJson::number(params,"rss",2000),ProjectJson::number(params,"cs",1180),ProjectJson::number(params,"rhos",1800),ProjectJson::number(params,"lambdas",1.55f),ProjectJson::number(params,"Tsoil",25),ProjectJson::number(params,"SMC",25),ProjectJson::number(params,"Satwater",.45f)};
+            // 2026-12-08 参数统一：土壤缺字段回退 rss 2000 → 200、cs×rhos 1180×1800 → 1180×1100（=1.298e6 J m-3 K-1），
+            //   lambdas 1.55、Satwater 0.45 不变（classes.json soil.* 值）。
+            value.soilset = {std::clamp(ProjectJson::integer(project.control(),"soilTemperatureMethod",ProjectJson::integer(params,"method",1)),0,2),ProjectJson::number(params,"rss",200),ProjectJson::number(params,"cs",1180),ProjectJson::number(params,"rhos",1100),ProjectJson::number(params,"lambdas",1.55f),ProjectJson::number(params,"Tsoil",25),ProjectJson::number(params,"SMC",25),ProjectJson::number(params,"Satwater",.45f)};
             // Method 1 (semi-infinite conduction): "full" adds the history older
             // than TLASTNUM nodes as exponential modes; absent/"truncated" keeps
             // the legacy 8-node Duhamel sum (bitwise).  Wood (thermalClass 1,
             // finite branches) always keeps the 8-node sum.
             value.soilset.inertiaHistory =
                 ProjectJson::string(project.control(), "soilInertiaHistory", "truncated") == "full" ? 1 : 0;
+            // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤表面阻抗缺省 Sellers、热物性缺省 Johansen（与 FacetEB、STREAM
+            // 同一共用库函数）；材质写 rssMethod / thermalMethod = "constant" 时用常数 rss、cs·rhos、lambdas。
+            value.soilset.rssMethod = ProjectJson::string(params, "rssMethod", "sellers") == "constant" ? 0 : 1;
+            value.soilset.thermalMethod = ProjectJson::string(params, "thermalMethod", "johansen") == "constant" ? 0 : 1;
             // Ship hull options (minimal VoxelEB version, all default off):
             // speed through the air, course vs. wind-from direction, and a
             // fixed waterline below which hull voxels exchange heat with the
@@ -840,7 +855,8 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
                     ProjectJson::boolean(params, "voxelWall", false)) {
                     // 多层壁：总厚度、总热阻 Σ t/k、总热容 Σ t·rho·cp；至多 6 层；
                     //       无 layers 时用单层的 thickness / lambdas / rhos / cs。
-                    double thickness = ProjectJson::number(params, "thickness", 0.2f);
+                    // 2026-12-08 参数统一：单层厚度回退 0.2 → 0.5 m、室内温度回退 22 → 24 ℃（与 FacetEB 墙体、城市 T5 一致）。
+                    double thickness = ProjectJson::number(params, "thickness", 0.5f);
                     double resistance = 0.0, capacity = 0.0;
                     if (params.contains("layers") && params["layers"].is_array() && !params["layers"].empty()) {
                         if (params["layers"].size() > 6)
@@ -866,8 +882,9 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
                     hull.plateThickness = static_cast<float>(thickness);
                     hull.plateLambda = static_cast<float>(thickness / resistance);
                     hull.plateCapacity = static_cast<float>(capacity / thickness);
-                    hull.plateIndoorC = ProjectJson::number(params, "indoorTemperature", 22.0f);
-                    hull.plateIndoorH = ProjectJson::number(params, "indoorHeatTransferCoefficient", 8.0f);
+                    hull.plateIndoorC = ProjectJson::number(params, "indoorTemperature", 24.0f);
+                    // 2026-12-08 公式统一（规范 §1.18）：缺省 h_in 8 → 7.69 W m-2 K-1（ISO 6946，与 FacetEB 墙体相同）。
+                    hull.plateIndoorH = ProjectJson::number(params, "indoorHeatTransferCoefficient", 7.69f);
                     if (!(hull.plateIndoorC > -70.0f && hull.plateIndoorC < 120.0f) || !(hull.plateIndoorH > 0.0f))
                         throw std::runtime_error("Invalid ship wall indoor side (-70 < T < 120 C, h > 0): " + value.name);
                 }

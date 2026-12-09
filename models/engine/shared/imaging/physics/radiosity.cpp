@@ -19,6 +19,7 @@
 // ==========================================================================
 
 #include "radiosity.h"
+#include "constants.h"
 
 #include <algorithm>
 #include <cmath>
@@ -28,7 +29,7 @@ namespace stream {
 namespace {
 
 // 常数：叶片投影系数 G（球面叶片分布取 0.5），光束消光系数 k = kG / cos(天顶角)。
-constexpr double kG = 0.5;  // leaf projection used by the TiRT standard closure
+constexpr double kG = kLeafProjection;  // leaf projection used by the TiRT standard closure (2026-12-08: defined once in constants.h)
 
 // 天顶角（度）的余弦；角度限幅到 89.999° 以避免 cos → 0 造成除零。
 double cosZenith(double deg) { return std::cos(std::min(std::abs(deg), 89.999) * kPi / 180.0); }

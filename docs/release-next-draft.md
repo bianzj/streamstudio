@@ -4,6 +4,14 @@
 
 ## 变更内容
 
+### 公式统一：同一物理关系在 STREAM、FacetEB、VoxelEB 只保留一种做法（2026-12-08，引擎 + Python + 界面；**结果会变**）
+
+- 三个引擎与 StreamJAX 改为调用同一共用公式库（C++ `shared/physics/unified_exchange.h`、GLSL `unified_exchange.glsl`、Python `streamjax/physics/unified_exchange.py`，测试向量逐值比对）。公式与文献出处见《理论手册》7.2“统一交换公式”。
+- 主要变化：稳定度 ζ 一律夹 [−5, 1]、MOST 缺省开；Deardorff 阵风 w* 替代 Kondo–Ishida 地面自由对流；裸土/城市/水面 kB⁻¹ 改为 Yang 2008 / Kanda 2007 / Brutsaert 公式（删除地类常数与 ln 10 缺省）；冠层阻抗网络删除 (LAI+1)；城市 d、z0 用 Macdonald 1998；墙、屋面、物体、车辆、船体对流用 DOE-2（删除 5.8 + 4.1√U、8.3 + 4.1U、Rowley 11.8 + 4.2U），枝干用 Churchill–Bernstein，路面对数律 + Kanda；水面 Charnock + Brutsaert；晴空长波回退 Prata 1996 / Swinbank，天空温度一律 (L↓/σ)^¼（删除 Brutsaert 回退、固定 250 K、VoxelEB 缺 Rli 报错与天空角度项）；湿土 soilwat 唯一实现；Ball–Berry 叶面湿度/CO₂ 自洽（40 次、1e-6 ppm）；Sellers rss（删除 θ < 0.03 截断与 θref/θ 缩放）与凝露旁路；Johansen 热物性（水热容 4.186e6）；深层土柱 3 m、17 层、零通量（VoxelEB 原 1 m、8 层）；墙体室内 h_in 7.69（ISO 6946）；SPA 唯一一份、折射、海拔 0 m 或工程值；Hapke 热红外 K = 1.0。
+- 新键：三维工程土壤 `rssMethod`/`thermalMethod`、物体 `roughnessMultiplier`（DOE-2 R_f）、`urbanAerodynamics.planAreaIndex/frontalAreaIndex`、`control.heatRoughnessKb`、FacetEB `meteo.elevation`；STREAM 城市 `indoorConvection`。界面：新建工程与缺字段的旧工程都开 MOST；材质编辑增加土壤阻抗/热物性方法下拉框与 DOE-2 R_f；TEB 街谷可填 λp、λf；天空温度说明改为“仅无气象的 RT 模式使用”。
+- 结果变化提示（详见《用户手册》5.2“公式统一（2026-12-08）”）：白天叶温降 0.1–3 K；城市表面显热交换系数降 3–8 倍、白天升温数 K；静风午间裸土升温；VoxelEB 过程文件土壤剖面 17 层（记录 27 个 float），温度缓冲显存约 ×2.1。引擎重建后需重生成 StreamJAX 原生对照数据与黄金数据。
+- 各部分改动清单：`scratch/param-audit/formula-{lib,st,hs,py,docs}-report.md`（仓库外）。
+
 ### STREAM 影像引擎：植被参数可按地类写在引擎外，或按栅格逐像元给（2026-12-08，引擎 + 服务端；界面暂无入口）
 
 - **按地类、写在引擎外**：工程的 `classTable`（文件路径或 `{file, entries}`）给出用户地类参数，格式同 `classes.json`、只写要改的地类与字段，引擎按地类码深度合并到内置表。改参数不必改引擎。

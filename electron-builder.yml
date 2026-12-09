@@ -23,6 +23,8 @@ files:
   # 服务端运行期 import 的模块（能量平衡阈值与引擎退出码），必须随包进 asar。
   - src/renderer/src/energy-convergence.js
   - src/renderer/src/engine-protocol.generated.js
+  # 2026-12-08 参数统一：服务端（config.mjs、facet-inversion.mjs）与界面共用的参数缺省。
+  - src/renderer/src/param-defaults.js
   - src/renderer/src/stream/raster-grid.js
   - package.json
 extraResources:
@@ -96,6 +98,8 @@ extraResources:
     to: src/renderer/src/energy-convergence.js
   - from: src/renderer/src/engine-protocol.generated.js
     to: src/renderer/src/engine-protocol.generated.js
+  - from: src/renderer/src/param-defaults.js
+    to: src/renderer/src/param-defaults.js
   - from: design/branding/stream-studio-logo.ico
     to: branding/stream-studio.ico
 win:

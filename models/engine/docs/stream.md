@@ -87,6 +87,12 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 
 太阳在（局地坡面）地平线以下时没有光照组分：光照土壤/叶片的权重并入阴影组分（与光学路径一致），有效发射率不变。`soilEmissivityModel`、`soilEmissivityK`、`surfaceTemperatureNormalisation`、`soilEmissivity`、`soilEmissivityWet` 写在 `temperature.energy` 下，EB 与 RT 两种模式都读取。取值与层级（推荐 = 缺省、排第一；备选 = 界面可选；隐藏 = 只能写配置，见下节开头）：`soilEmissivityModel` 为 `hapke`（推荐）或 `constant`（隐藏）；`surfaceTemperatureNormalisation` 为 `retrieval`（推荐）或 `directional`（隐藏）；针叶林（IGBP 1、3）叶片光谱 `surface.needleLeafModel` 为 `Prospect`（推荐）或 `Liberty`（备选，STREAM 工作台“针叶林光谱”下拉框；Cab 反演时固定用 PROSPECT）。
 
+### 地类参数表（`classTable`）与逐像元植被参数
+
+地类参数写在引擎外：内置表是运行目录 `stream-defined/classes.json`（源文件 `resources/stream/classes.json`，IGBP 0–17 的 `canopy` / `leaf` / `photosynthesis` / `ground` 与顶层 `soil` / `atmosphere` / `aerodynamics`）。运行配置根键 `classTable`（路径字符串，或 `{ "file": "...", "entries": {…} }`）给出的文件与内置表格式相同，只写要改的地类与字段：对象逐键深度合并，标量 / 数组整项替换，新的 `code` 加入；合并后不能通过校验的项跳过并写 warning，不中止。逐像元的 `surface.cab / cw / cdm / leafN / vcmax / vegetationHeight`（常数或栅格，NaN 按地类）优先于地类表。
+
+2026-12-08 起，能量平衡真正读取地类表的土壤 `conductivity`、`volumetricCapacity` / `thermalInertia`、`surfaceResistance`、`resistance`（`sellers` 缺省 / `constant`）以及 `atmosphere.referenceHeight`；下表中 `energy` 的同名键只在写了时覆盖它们（此前 PixelEB 总用配置缺省值覆盖，地类表与 `classTable` 的这几项不生效）。`canopy.leafProjection` 必须为 0.5：TiRT 标准闭合按球面叶倾角推导，写其他值时引擎警告并仍按 0.5 计算。
+
 ### 能量平衡参数（`energy`）
 
 多选一的方法按三层组织（2026-12-06）：**推荐**＝缺省值，在下表与报错信息里排第一，保证业务能跑；**备选**＝界面上可以选；**隐藏**＝只能写在配置里（工程 JSON / 接口）。`energy` 下的方法目前都不在 STREAM 界面上，所以非缺省取值都属于“隐藏”层。
@@ -94,26 +100,40 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
 | `scheme` | `tirt` | 只有 `tirt`。旧值 `tirt-analytic`（`tirt` 的旧名）按 `tirt` 计算并写 warning（2026-12-06 起；此前静默接受） |
-| `soilHeatMethod` | `surface` | `surface`（推荐）7 h 温度历史；`depth`（隐藏）2 m 土柱；`direct`（隐藏）净辐射比例 |
+| `soilHeatMethod` | `surface` | `surface`（推荐）7 h 温度历史；`depth`（隐藏）3 m 土柱（顶层 1 cm、×1.3 加厚、零通量下边界；2026-12-08 公式统一由 2 m 改为 3 m，与 FacetEB / VoxelEB 方法 2 同一网格）；`direct`（隐藏）净辐射比例 |
 | `temperatureMethod` | `robust` | `robust`（推荐，0.8 阻尼牛顿，单步最多 5 K）或 `direct`（隐藏，含潜热导数的近似导数） |
 | `diffuseFraction` | `0.2` | 直/散分配：0–1 常数（推荐，缺省 0.2）；`-1`（隐藏）为 Erbs 反算（仅 EB，需要短波输入）。RT 模式（2026-11-24 C5）也读取该字段（只影响光学成像的直/散分配，0–1，缺省 0.2），RT 没有短波输入，`-1` 或越界明确报错 |
 | `enforceSolarLimit` | `true` | 晴空 DNI 上限，超出直射转漫射 |
-| `soilResistance.method` | `sellers` | `sellers`（推荐，rs = exp(8.206 − 4.255·θ/θs)，含水量关系）或 `constant`（隐藏）。2026-12-03（2.2.0）起缺省为 `sellers`；只写 `value` 不写 `method` 时仍按 `constant`，旧工程不变 |
-| `soilResistance.value` | `200` | 常数土壤阻抗 s m⁻¹（仅 `constant` 使用）；须为 (0, 100000] 的数值，否则报错（2026-11-21 FIX B-S1） |
+| `soilResistance.method` | 地类表（内置 `sellers`） | `sellers`（推荐，rs = exp(8.206 − 4.255·θ/θs)，含水量关系）或 `constant`（隐藏）。2026-12-03（2.2.0）起缺省为 `sellers`；只写 `value` 不写 `method` 时仍按 `constant`，旧工程不变。2026-12-08 起不写时取地类表 `soil.resistance`（`classes.json` 内置 `sellers`，可由 `classTable` 改），写了才覆盖 |
+| `soilResistance.value` | 地类表（内置 `200`） | 常数土壤阻抗 s m⁻¹（仅 `constant` 使用）；须为 (0, 100000] 的数值，否则报错（2026-11-21 FIX B-S1）。2026-12-08 起不写时取地类表 `soil.surfaceResistance` |
 | `soilThermal` | `moisture` | `moisture`（推荐）：土壤导热率与体积热容按像元含水量（Johansen）；`constant`（隐藏）：用 `soilConductivity` / `soilVolumetricCapacity`。2026-12-03 起缺省 `moisture`（原 `constant`） |
 | `leafWaterStress` | `moisture` | `moisture`（推荐）：叶片水分胁迫 β(θ) 乘到 Vcmax 上（再乘地类表的 `stress`）：相对含水量 θ/θs 低于 `stressWiltingWetness`（缺省 0.2）为 0，高于 `stressCriticalWetness`（缺省 0.6）为 1，中间线性；只作用于土壤地面的像元；对同化的土壤水分控制量可微。`constant`（隐藏）只用地类表的 `stress`（2026-12-03 之前的行为） |
 | `stomatalG0` | `0.01` | 气孔导度下限 mol m⁻² s⁻¹ |
 | `minWindSpeed` / `maxAerodynamicResistance` | `0.05` / `400` | 风与分段气动阻抗限制 |
-| `referenceHeight` | `15` | 气象参考高度 m（冠层更高时抬到冠层顶以上 0.1 m） |
-| `soilEmissivity` / `leafEmissivity` | 地类值 / `0.985` | EB 宽带发射率（**`leafEmissivity` 只作用于 EB 的能量平衡**；热红外成像/反演的叶片发射率取地类的 `1 − reflTir − transTir`，2026-11-24 C6 说明）；`soilEmissivity` 是干端值，给出时同时替换 `classes.json` 中所有土壤地类的 `ground.emissivity`，能量平衡与成像/反演共用；省略时两者都用地类值（表内土壤均为 0.955） |
+| `referenceHeight` | 地类表（内置 `15`） | 气象参考高度 m（冠层更高时抬到冠层顶以上 0.1 m）。2026-12-08 起不写时取地类表 `atmosphere.referenceHeight`，写了才覆盖 |
+| `soilEmissivity` / `leafEmissivity` | 地类值 / 地类值（内置 0.975） | 宽带发射率。2026-12-08 参数统一：叶片发射率只有一个值 = 地类 `1 − reflTir − transTir`（内置 0.975），能量平衡与热红外成像/反演/同化共用（此前 EB 用 0.985）；写了 `leafEmissivity` 时替换所有植被地类的叶片发射率，两边仍共用；`soilEmissivity` 是干端值，给出时同时替换 `classes.json` 中所有土壤地类的 `ground.emissivity`，能量平衡与成像/反演共用；省略时两者都用地类值（表内土壤均为 0.955） |
 | `soilEmissivityWet` | 干端 +0.03（≤0.995） | 饱和土壤发射率；土壤发射率按像元含水量在干端值与该值之间插值（见 `shared/imaging/physics/soil_emissivity.h`） |
-| `soilConductivity` / `soilVolumetricCapacity` | `1.55` / `1.298e6` | 土壤热参数（仅土壤地类，仅 `soilThermal: "constant"` 时使用） |
+| `soilConductivity` / `soilVolumetricCapacity` | 地类表（内置 `1.55` / 热惯量 1418.4 换算的 ≈`1.298e6`） | 土壤热参数（仅土壤地类，仅 `soilThermal: "constant"` 时使用）。2026-12-08 起不写时取地类表 `soil.conductivity` / `volumetricCapacity`（或 `thermalInertia` 换算），写了才覆盖 |
 | `soilHeatFraction` | `0.35` | 仅 `direct` 方法使用（2026-11-28 由 0.25 统一为 0.35） |
 | `spectralBinNm` | `50` | EB 短波分组宽度（nm）；默认 50 nm（约 41 个波段），可设 `1` 做 1 nm 全谱，或设 10 折中 |
 | `maxIterations` | `50` | 温度与 1/L 联合迭代上限 |
 | `maxStabilityIterations` | — | 已不使用（温度与 1/L 共用 `maxIterations`）。2026-12-06 起任何取值（含非整数、字符串）都忽略并写 warning，不再报错（此前写成 `1.5`、`"x"` 会让整次运行报错）；服务端不再转发 |
 | `iceMelt` | `true` | `true`（推荐）：冰雪地类（`classes.json` 中 `ground.surface` 为 `snow`/`ice`/`glacier`，内置类 15）的组分温度上限 273.15 K，多余能量记为融化热汇；`false`（隐藏）为无上限的旧行为（2026-11-24，见下“冰雪融化”） |
-| `heatRoughnessKb` | 地类值 | 裸土整体阻抗的 kB⁻¹=ln(z0/z0h)；只作用于 LAI<0.5 的裸土路径（LAI≥0.5 无效，与 TiRT 相同，2026-11-21 FIX B4 说明） |
+| `heatRoughnessKb` | 公式（`<=0`） | 2026-12-08 公式统一（规范 §4）：缺省按公式计算 kB⁻¹=ln(z0/z0h)——自然土壤 / 冰雪 Yang et al. 2008，不透水面（含城市路面）Kanda et al. 2007，水面 Brutsaert 光滑面（可为负）；写了 `>0` 的值为全局显式覆盖。用户 `classTable` 写了某地类的 `ground.heatRoughnessKb`（>0）时作为该地类的覆盖；内置 `classes.json` 不再写它。只作用于 LAI<0.5 的裸土路径与城市路面（LAI≥0.5 由冠层阻抗网络决定，2026-11-21 FIX B4 说明） |
+
+**公式统一（2026-12-08，规范 `formula-spec.md`）**：STREAM/PixelEB 的地表交换关系全部改为调用共用库 `shared/physics/unified_exchange.h`（与 FacetEB、VoxelEB、stream-jax 同一实现）：
+- 稳定度：Paulson / Dyer ψ，ζ 一律夹到 [−5, 1]（原稳定侧取 min(1/L, 1/zref)、不稳定侧不限幅）；粗糙子层 φ*、冠顶 Kh 修正、u*、冠顶风速、整体阻抗、地面面积制阻抗网络（叶 above + 70/LAI·√(w/u)，土 above + rws + rbs）调用库函数；Deardorff w*（zi = 1000 m）与有效风速不变。
+- 裸土 kB⁻¹：见上表 `heatRoughnessKb`（按地面类型的公式，取代地类常数）。
+- 叶片气孔：Ball–Berry 改用叶面湿度 e_s = (gb·ea + gs·ei)/(gb + gs) 与叶面 CO₂ Cs = Ca − 1.37A/gb 的自洽求解（对 Ci 二分，最多 40 次、1e-6 ppm，与 FacetEB / VoxelEB 同一数值控制），gb 取叶片到参考空气的水汽导度（LAI × 地面面积制叶片阻抗）；同化（Ad）按隐函数定理传导数。原 RH = ea/es(Tl)、Cs = Ca 的闭式解低估 gs。气孔阻抗限幅 [1, 625000] s m⁻¹。
+- 凝露：ea ≥ es(T) 时潜热为负且绕过气孔 / 土壤表面阻抗，只用空气动力阻抗（牛顿步同此）。
+- 土壤：Sellers rss、Johansen 热物性调用库（水的体积热容 4.18e6 → 4.186e6）；`depth` 土柱 3 m（见上表）。
+- 长波：强迫缺长波时的晴空回退由 Brutsaert 改为 Prata 1996（无湿度时 Swinbank）；RT 反射天空的 Swinbank 估计与 T_sky = (L↓/σ)^¼ 经库函数，公式不变。
+- 湿土反射率：SCOPE soilwat 逐波长内核移到 `shared/optics/bsm_soil.h`（`leafoptics::soilwatReflectance`），FacetEB / VoxelEB 共用；结果逐位不变；含水量 > 1 时按百分数处理。
+- 太阳位置：只保留一份 NREL SPA（`shared/imaging/physics/spa.cpp`，删除 `thirdparty/histream/src/spa.*`）；ΔT 用 Espenak–Meeus 多项式（`spaDeltaT`，一处定义；原固定 69 s）；做大气折射（原不做），p、T 取气象（EB 各时次与过境成像），RT 无气象时 1013.25 hPa、15 °C；海拔取 DEM。天顶角变化约 −0.005°（高太阳）到 −0.26°（天顶角 87°）。
+- 城市：见“城市 / 能量平衡”（Macdonald、DOE-2、路面对数律 + Kanda、Robin 室内边界）。
+- 求解控制（不改物理）：公式统一后低风时次（u* ~ 0.03–0.05 m s⁻¹、H ≈ 0）的普通迭代常在稳定 / 中性两支间振荡。1/L 的收敛容差加一项 |κg/(ρcpTa)|·ΔH/u*³（ΔH 为阵风显热容差，与联合后备 LM 的稳定度残差同一尺度；u* 大时可忽略）；1/L 括号法回退对所有时次启用（原只对过境节点），预算 4 × → 8 × `maxIterations`。006 示例区（91×91）02:00 起转节点未收敛比例：改前 18 %，公式统一初版 42 %，现 1.2 %；过境节点平均迭代 10.3 → 12.9。
+- Hapke 热红外粗糙度 K = 1.0（STREAM 原值即规范值，不变；规范 §22 要求 FacetEB / VoxelEB 同为 1.0）。逐项旧式 → 新式与影响量级见 `scratch/param-audit/formula-st-report.md`（不在仓库内）。
+
 
 起转节点数 `temperature.spinupHours`（与 `era5` 同级，**缺省 7**，范围 0–240，单位是逐小时气象强迫的**时次个数**，不是固定时刻或固定时长；2026-11-21 FIX B10 引入，2026-11-24 缺省由 24 h 改为 7 个时次）：能量平衡从过境前第 N 个整点时次开始逐时推进。取整规则（向前取整到整点，沿用 B10 的整点实现）：先取严格早于“过境前 5 min”的最后一个整点（过境 02:55 → 02:00；过境 03:00 → 02:00；过境 03:06 → 03:00），再往前数 N 个整点（含它自己），该整点就是起点；时次序列为起点…该整点，加上过境时刻本身，共 N+1 个时次。例：过境 02:55，N=7 → 起点前一日 20:00，共 8 个时次；起点永远相对过境往前数，不是固定的 00 UTC 或固定的 24 h。N=0 只求解过境时刻 1 个时次；非整数向上取整。数据包不覆盖起点时从数据包连续覆盖的最早时次开始并警告（ERA5-Land 起点前还需一小时），同时在 `scene_summary.json` 的 `temperature.notes` 写“起转不足”提示；过境时刻之前没有任何整点时次时（N>0）报错。`scene_summary.json` 记录 `spinupNodesRequested`/`spinupNodesUsed`（不含过境时刻的整点时次数）、`ebNodeCount`（含过境时刻）、`marchStart`、`spinupHoursUsed`（过境减起点，小时）。缺省 7 的理由：2 m 气温已对结果约束很强，不需要起转太久；7 与 TIRTEB 表面热历史保留的 7 h 对应（过境时历史恰好填满）；相对过境计数，与经度无关。兼容性：旧工程未写该字段时，缺省由 24 h 改为 7 个时次，结果会变化（见 docs/release-next-draft.md）；显式写了值的工程仍按其值，但含义由“小时”变为“时次个数”，过境不在整点时相差最多 1 个时次（例：过境 02:55、值 24，旧版 25 个整点时次，现为 24 个）；旧版的小数值现在向上取整。初值（2026-11-24 起）：土壤（光照/阴影）、叶片、土壤热历史（半无限方法的 `history`）与 `depth` 土柱各层的初温**全部取起转起点时刻的 2 m 气温 `t2m`**（土柱各层同温）；起点 `t2m` 无效时退回起点后第一个有效 `t2m`，再退回首个模拟日（起点起至多 24 h）的平均气温，并在日志警告。不再用 ERA5 `skt`/`stl1`/`stl2` 初始化土壤：土壤温度并不确切已知，初值统一用空气温度。起转只有几个节点，起点气温比“当天平均气温”更接近起点的实际状态。旧做法（2026-11-24 之前）：土壤取起点 `skt`、`depth` 土柱按 `stl1`/`stl2`、叶片取起点起至多 24 h 的平均气温。兼容性：旧工程重算结果会变化（见 docs/release-next-draft.md）；`inverseObukhov`、`sceneSensible` 等其他初值不变；水体像元仍取过境时刻的 ERA5 `skt`（数据包没有 `skt` 时水体改取过境时刻 2 m 气温并警告，`notes` 记“水体降级”）。
 
@@ -153,7 +173,7 @@ EB 的物理核心只用六个量：近地面气温 Ta（K）、水汽压 ea（h
 
 **3 小时（粗时间分辨率）强迫下的语义。** EB 的节点是 EB 自己的整点时间栅格（`marchStart + 3600 s × k`），表面热历史是 7 h 的**时间窗**，所以 `spinupHours` 的“时次个数”= 小时数，与强迫数据的时间步无关。粗步长数据由标准化层重采样到逐小时（瞬时量线性插值，缺口超过 `max(6 h, 2×步长)` 视为缺测；通量量守恒分配）；此时 7 个节点只跨约 2–3 个强迫时次，起点气温是插值值而不是观测，建议把 `spinupHours` 调到 ≥ 12。不建议把 EB 节点直接改为 3 h。
 
-**限制**：网格数据须为整点记录（步长为整数小时），亚小时网格数据请先重采样；GRIB 请先转 NetCDF；`precipitation`、直射/散射短波只解析校验、EB 不使用；无向下长波时可选 Brutsaert 晴空参数化（`longwaveDown.fallback`，不含云，阴天偏低，强制警告）；无向下短波无法运行。
+**限制**：网格数据须为整点记录（步长为整数小时），亚小时网格数据请先重采样；GRIB 请先转 NetCDF；`precipitation`、直射/散射短波只解析校验、EB 不使用；无向下长波时可选晴空参数化（`longwaveDown.fallback`，取值仍写 `"brutsaert"` 以兼容旧元数据；2026-12-08 公式统一起按 Prata 1996，没有湿度时 Swinbank；不含云，阴天偏低，强制警告）；无向下短波无法运行。
 ## 同化（直接模拟 / 同化）
 
 配置块 `assimilation`（`stream-image-config` v2，可选）。只需给出观测是什么和数据文件，其余（观测/背景误差、迭代、控制变量）是 `shared/imaging/assimilation.cpp` 的内置默认值：
@@ -173,7 +193,7 @@ EB 的物理核心只用六个量：近地面气温 Ta（K）、水汽压 ea（h
 - 雅可比来自模型内置的可微算子：物理核为标量类型模板，同化以 `Dual<8>`（`physics/dual.h`）前向自动微分运行与成像相同的代码；
 - 输出 `analysis_components.tif`、`background_components.tif`、`analysis_uncertainty.tif`、`analysis_qa.tif`（质量位、O−B、O−A、O−A RMS、DFS、观测数、迭代、MAP 代价 J_b、J_a；质量位见下文“温度反演”一节的 QA 表），EB 或有光学时加 `analysis_controls.tif`、`background_controls.tif`，EB 加 `analysis_fluxes.tif`；本次 `optical_*`/`tir_*` 为分析场的正向图像。
 
-默认值：σ_o 亮温 0.5 K、LST 1.0 K、组分 2.0 K、反射率 0.02；σ_b 组分温度 5 K（相关 0.5）、土壤水分 0.10、Vcmax 30%、LAI 30%；RT 20 次、EB 10 次迭代。每个 Gauss–Newton 步都要在候选点求值、确认 MAP 代价下降后才接受，否则依次回溯到 1/2、1/4（2026-11-21 FIX S-5）。EB 背景的雅可比只是过境节点的隐式导数，不含热历史，GN 方向不一定是下降方向，因此多数 EB 像元以“线搜索停滞”（位 10，代价已下降，默认不拒收）结束。**准牛顿说明（2026-11-24）**：隐式导数在已收敛状态上冻结了 1/L（Monin–Obukhov 稳定度）与对流阵风热通量，所以 x（Vcmax、土壤水分、LAI）改变时经稳定度反馈引起的温度变化没有进入雅可比；2026-11-24（M3）起气动阻抗、位移高度、粗糙度、u*、rac、叶边界层对 LAI 的偏导已进入雅可比（此前 LAI 只通过辐射与通量面积缩放起作用，叶光照 dT/dLAI 偏 +80 %）。冻结 1/L 与阵风的影响（合成作物场景）：LAI 的叶光照 dT/dLAI 比全非线性有限差分仍偏 +40 %，Vcmax25 的叶光照梯度偏约 +55 %，土壤光照梯度符号可能相反；因此 EB 同化的增量是“方向近似”，以 MAP 代价下降（线搜索）为准。联合隐函数求导（把 1/L 与阵风并入未知量）的评估与不实现的理由见 `docs/model-remaining-issues-20261005.md`。
+默认值：σ_o 亮温 0.5 K、LST 1.0 K、组分 2.0 K、反射率 0.02；σ_b 组分温度 5 K（相关 0.25，2026-12-08 与反演统一，原 0.5）、土壤水分 0.10（上下界 0.05–0.55，与 STREAM 输入截断相同，原 0.02–0.60）、Vcmax 30%、LAI 30%；RT 20 次、EB 10 次迭代。每个 Gauss–Newton 步都要在候选点求值、确认 MAP 代价下降后才接受，否则依次回溯到 1/2、1/4（2026-11-21 FIX S-5）。EB 背景的雅可比只是过境节点的隐式导数，不含热历史，GN 方向不一定是下降方向，因此多数 EB 像元以“线搜索停滞”（位 10，代价已下降，默认不拒收）结束。**准牛顿说明（2026-11-24）**：隐式导数在已收敛状态上冻结了 1/L（Monin–Obukhov 稳定度）与对流阵风热通量，所以 x（Vcmax、土壤水分、LAI）改变时经稳定度反馈引起的温度变化没有进入雅可比；2026-11-24（M3）起气动阻抗、位移高度、粗糙度、u*、rac、叶边界层对 LAI 的偏导已进入雅可比（此前 LAI 只通过辐射与通量面积缩放起作用，叶光照 dT/dLAI 偏 +80 %）。冻结 1/L 与阵风的影响（合成作物场景）：LAI 的叶光照 dT/dLAI 比全非线性有限差分仍偏 +40 %，Vcmax25 的叶光照梯度偏约 +55 %，土壤光照梯度符号可能相反；因此 EB 同化的增量是“方向近似”，以 MAP 代价下降（线搜索）为准。联合隐函数求导（把 1/L 与阵风并入未知量）的评估与不实现的理由见 `docs/model-remaining-issues-20261005.md`。
 
 ## 地表温度的分裂窗反演
 
@@ -183,7 +203,7 @@ EB 的物理核心只用六个量：近地面气温 Ta（K）、水汽压 ea（h
 
 系数可用 JSON 字段 `viewZenithNodesDeg`、`waterVapourEdgesCm` 和 `coefficients`，数组顺序为 `[角度节点][水汽箱][c0…c7]`。也可使用 SLSTR 的 66 行、15 列旧版 TXT 表，使用第 3 至 10 列。选择与传感器、波段顺序和昼夜条件匹配的表。
 
-输出 `lst.tif`（K）、`lst_qa.tif`（质量位、短波段有效发射率、长波段有效发射率）及运行摘要。质量位 1 表示输入无效或超出系数域，2 表示云/掩膜，4 表示温度超出 220–365 K。
+输出 `lst.tif`（K）、`lst_qa.tif`（质量位、短波段有效发射率、长波段有效发射率）及运行摘要。质量位 1 表示输入无效或超出系数域，2 表示云/掩膜，4 表示温度超出 200–380 K（2026-12-08 与 LST/LSCT/同化的产品有效域统一，原 220–365 K）。TiRT 有效发射率的热点参数 `tirt.hotspot` 缺省 0.2（原 0.1，与地类表回退值统一）。
 
 ## 叶面积指数反演
 
@@ -318,6 +338,7 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 | `roofReflectance`、`wallReflectance`、`streetReflectance` | 可见–短波红外反射率，一个数或与光学波段一一对应的数组 | 0.20、0.25、地类 `ground.reflectance` |
 | `roofEmissivity`、`wallEmissivity`、`streetEmissivity` | 热红外发射率 | 0.95、0.92、地类 `ground.emissivity` |
 | `roofConductivity`、`wallConductivity`、`roofCapacity`、`wallCapacity`、`roofThickness`、`wallThickness`、`indoorTemperature` | 能量平衡的围护结构热学参数（W m⁻¹ K⁻¹、J m⁻³ K⁻¹、m、K） | 1.5、1.5、1e6、1e6、0.5、0.5、297.15 |
+| `indoorConvection` | 室内 Robin 边界的综合换热系数 h_in（W m⁻² K⁻¹，2026-12-08 公式统一；非正 / 非有限 / >1000 时回退缺省） | 7.69 |
 | `enabled` | `false` 关掉该项 | true |
 
 地类表里在地类条目下写 `"urban": {…}`，参数同上（不支持栅格）。
@@ -332,12 +353,12 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 **能量平衡**（2026-12-06，T5，`pixeleb/urban_energy.*`）：EB 模式下城市像元按 8 组分求解，结果写 `urban_components.tif`，`components.tif` 按上面的规则映射，`eb_fluxes.tif` 的 Rn、H、LE、G 为按组分面积加权的场景通量（屋顶、墙面、街道每单位地面的面积，TiRT `scene_fluxes.urban_weights`）。
 - 短波：按太阳光谱分组，街道（或街道植被：hom3 / row3 / crown2 节点算子）+ 四面墙的全阶辐射度，屋顶只吸收（`urban_energy.shortwave_inputs`）；屋顶、墙面、街道反射率取各自数组的平均作为宽带值。
 - 长波：植被 / 街道边界的发射与反射加墙面辐射度（`longwave_inputs`），屋顶只看天空。
-- 阻抗：TiRT 城市分支（屋顶整体阻抗、峡谷风与峡谷阻抗、街道植被叶片边界层）。
-- 热通量：屋顶、墙面为围护结构隐式差分（3 层，底边界为室内温度；参数见上表，缺省与 TiRT 相同）；街道按 `energy.soilHeatMethod`（与土壤相同的 direct / surface / depth）。城市表面没有潜热，街道植被叶片按四组分能量平衡的气孔阻抗。
+- 阻抗（2026-12-08 公式统一，规范 §1.3、§1.6、§1.7，有意偏离 TiRT）：位移高度与粗糙度按 Macdonald et al. 1998 交错阵列（λp = 建筑覆盖率，λf = 密度·高·(长 + 宽)/2）；屋面与墙面用 DOE-2 外表面对流换热系数（EnergyPlus 缺省，R_f = 1.52；屋面 V = 对数廓线换到屋顶高度的风、按迎风，墙面 V = Masson 街谷风与场景 w* 合成 √(U_can² + w*²)、风向未知取迎 / 背风平均；h_c 随组分温度变化）；街道路面按对数律从路面（z0 = 0.05 m）到 h/2，kB⁻¹ 用 Kanda 2007（TEB 做法）；街道植被叶片 = 街谷湍流段 + 70/LAI·√(w/u)。原 TiRT 城市分支（屋顶 / 街谷整体阻抗 + rbs）已删除。阻抗上限仍为 `maxAerodynamicResistance`。
+- 热通量：屋顶、墙面为围护结构隐式差分（3 层；2026-12-08 公式统一，规范 §1.18：室内侧由 Dirichlet 改为 Robin 边界，最后一个节点为内表面温度，h_in = `indoorConvection`，缺省 7.69 W m⁻² K⁻¹，ISO 6946 Rsi = 0.13）；街道按 `energy.soilHeatMethod`（与土壤相同的 direct / surface / depth）。城市表面没有潜热，街道植被叶片按四组分能量平衡的气孔阻抗。
 - 迭代：每个组分带阻尼的牛顿步（TiRT `rebalance_urban`），与对流阵风、1/L 一起松弛迭代；未收敛时取迭代中残差最小的状态并在 `eb_fluxes` 的收敛标志里标注（健壮优先）。
 - 同化与反演仍按 4 组分均质冠层。
 
-**与 TiRT 的对照**（T5）：`tirt_parity_t5.txt`（`generate_t5.py`）比对城市能量平衡的组成部分——64 组短波吸收（8 组分直射 / 漫射、叶片 PAR、街道冠层场景权重、逸出 / 入射）与 64 组长波吸收（σ 传入 TiRT 的 5.67e-8）、72 组城市空气动力学阻抗（屋顶、峡谷、叶片、u*）、12 组围护结构热传导（表面通量与新剖面），全部按相对差 1e-9，实测最大 5.5e-14。组分温度不做端到端逐项对照：引擎能量平衡的迭代控制、σ（CODATA）、街道热通量方法与 TiRT 有文档化的差异；σ 的相对差 6.6e-6 本身只带来 < 0.01 K 的差，但迭代与热历史的差异没有逐项验证，列为已知未做项。2026-12-06（T3b 时）补做端到端粗对照：同一站点、同一逐时气象（TiRT 气象按引擎每个时次的实际强迫写出）、同一建筑与材料参数，引擎与 TiRT `tirteb_run` 城市入口各跑约 2 天。缺省参数下屋顶、墙面差 ≤ 0.2 K，街道低 0.5–0.9 K、G 多 20–45 W m⁻²（引擎街道取地类 13 的不透水地面热参数：导热率 1.5、热惯量 2000；TiRT 街道用土壤参数 1.55、1418），街道植被叶片光照正午高约 2.8 K（地类 13 的 Vcmax 60、高温抑制 311 K 与 TiRT 输入缺省 80、313 K 不同）；把这两组参数改成 TiRT 的值后，全部 8 组分 ≤ 0.25 K、Rn / H / LE / G ≤ 4 W m⁻²。要与 TiRT 城市结果对齐，可在地类表里把地类 13 的 `ground.conductivity` / `thermalInertia` 与光合参数改成 TiRT 的取值。脚本与结果在 `D:\cases\streamstudio\tirt-port-t3b\urban-e2e`。
+**与 TiRT 的对照**（T5）：`tirt_parity_t5.txt`（`generate_t5.py`）比对城市能量平衡的组成部分——64 组短波吸收（8 组分直射 / 漫射、叶片 PAR、街道冠层场景权重、逸出 / 入射）与 64 组长波吸收（σ 传入 TiRT 的 5.67e-8）、72 组城市空气动力学阻抗（屋顶、峡谷、叶片、u*）、12 组围护结构热传导（表面通量与新剖面），全部按相对差 1e-9，实测最大 5.5e-14。**2026-12-08 公式统一后**：城市空气动力学阻抗与围护结构传导两组在检查程序里标为“2026-12-08 公式统一后有意偏离 TiRT”，只报告差值、不计失败（阻抗改为 Macdonald / DOE-2 / 路面对数律 + Kanda，室内边界改为 Robin；ΔT = 0 时 DOE-2 参考阻抗比 TiRT 整体阻抗大 2–10 倍，即换热系数从 TiRT 的 10–60 W m⁻² K⁻¹ 降到 3–14 W m⁻² K⁻¹；围护结构表面通量差约 0.1 %（一个时次））；短波、长波吸收等辐射部分仍按 1e-9 对照，0 失败。组分温度不做端到端逐项对照：引擎能量平衡的迭代控制、σ（CODATA）、街道热通量方法与 TiRT 有文档化的差异；σ 的相对差 6.6e-6 本身只带来 < 0.01 K 的差，但迭代与热历史的差异没有逐项验证，列为已知未做项。2026-12-06（T3b 时）补做端到端粗对照：同一站点、同一逐时气象（TiRT 气象按引擎每个时次的实际强迫写出）、同一建筑与材料参数，引擎与 TiRT `tirteb_run` 城市入口各跑约 2 天。缺省参数下屋顶、墙面差 ≤ 0.2 K，街道低 0.5–0.9 K、G 多 20–45 W m⁻²（引擎街道取地类 13 的不透水地面热参数：导热率 1.5、热惯量 2000；TiRT 街道用土壤参数 1.55、1418），街道植被叶片光照正午高约 2.8 K（地类 13 的 Vcmax 60、高温抑制 311 K 与 TiRT 输入缺省 80、313 K 不同）；把这两组参数改成 TiRT 的值后，全部 8 组分 ≤ 0.25 K、Rn / H / LE / G ≤ 4 W m⁻²。要与 TiRT 城市结果对齐，可在地类表里把地类 13 的 `ground.conductivity` / `thermalInertia` 与光合参数改成 TiRT 的取值。脚本与结果在 `D:\cases\streamstudio\tirt-port-t3b\urban-e2e`。
 
 **当前范围**（未覆盖的情形降级并标注，不中止）：
 - 城市像元不考虑地形（TiRT 的城市模型只有平地），给了地形时按平地成像并警告。
@@ -355,6 +376,8 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 - `target: "lsct"`：以 RT 输入或 EB 解为背景的 MAP Gauss–Newton，可选同地类 s×s 窗口；输出 `lsct.tif`、`lsct_uncertainty.tif`（后验 1σ）、`lsct_qa.tif`（质量位、残差、DFS、观测数、迭代、MAP 代价 J_b、J_a）、`lsct_fractions.tif`（中心像元首个有效观测的四组分归一化有效权重 w_k/Σw，不是几何面积比例）、`lsct_radiance_fractions.tif`（同一观测按后验温度计算的发射辐亮度贡献比例 w_k B(T_k)/Σ w_j B(T_j)，不含反射天空），后验组分温度同时用于本次热红外成像。
 
 亮温观测的模型值含反射天空项（同上节），LST 产品观测不含；EB 运行时 `scene_summary.json` 的 `components` 统计与 `components.tif` 一致（EB 解），被反演/同化后验替换时另有 `posteriorComponents`。
+
+缺省值（2026-12-08 参数统一，以界面为准，引擎、服务端、StreamJAX 同值，定义在 `shared/imaging/config.h`）：背景场 `prior.sd` 5 K、`prior.correlation` 0.25（原 0）、同地类窗口 `window` 3（原 1）；观测误差 `sigma` 按观测类型——LST 1 K、亮温 0.5 K（与同化相同；原一律 0.5 K）；代表波长 10.5 µm。
 
 质量位 0–8 与 LS4T `base/quality.py` 一致，位 9–11 为 STREAM 扩展。反演（`lst_qa.tif`/`lsct_qa.tif` 第 1 波段）与同化（`analysis_qa.tif` 第 1 波段）共用同一套定义（2026-11-21 FIX S-5 QA 调整）：
 
@@ -378,7 +401,7 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 
 **健壮优先：可疑就标注，不中止（2026-12-01）**：STREAM 引擎的原则是“中间出错也要有结果”。(1) **像元级**：成像、EB 求解、LST/LSCT 反演、同化的逐像元循环里，一个像元抛异常只让该像元无效（产品为空值或回退背景，QA 位 3“求解失败”），其余像元照常计算（`ParallelError::tolerate`）；阶段级失败（读不到输入栅格等）才走 `capture/rethrow`。(2) **阶段级降级**：同化或 LST/LSCT 反演整段失败（观测文件缺失、波段数不符、协方差栅格有误）时，退回背景场正向模拟并照常输出，`scene_summary.json` 的 `assimilation.skipped`（或 `inversion.skipped`）为 true 并给出 `reason`，`runMode=simulation`。(3) **PixelEB 收敛**：未收敛像元比例超过 `maxUnconvergedFraction` 不再中止，降为警告（见上）。(4) **标注**：所有可疑事件登记到进程内的 `warnings` 列表，写入日志（“警告：”前缀，服务端显示为 warning 级）与 `scene_summary.json` 的 `warnings` 数组，`degraded` 为 true 表示至少有一项降级或可疑；这些都不改变退出码（PixelEB 收敛警告仍为 `2`），产品照常写出。(5) 服务端提交期的可恢复问题（取值越界、可选文件缺失、互斥选项同时给出）同样不再拒绝，在拷贝上钳位/回缺省/忽略，并由 `sceneWarnings` 返回提示。仍然拒绝的只有无法继续的输入：过境时刻非法、必需的地表栅格缺失或无效、没有任何任务。
 
-**同化质量位与分析场的采用（2026-11-24 澄清，2026-12-01 修订）**：上表“默认拒收”只作用于**输入观测**的 QA 掩膜（`rejectQaBits`）。同化**输出**另有一道掩膜 `assimilation.adoptRejectBits`（缺省 20 = 位 2 + 位 4）：分析结果的 QA 带有这些位之一（位 2：分析温度超出 200–380 K 或控制量触到搜索边界；位 4：病态）时，该像元**不采用分析场**，组分温度、LAI、土壤水分、Vcmax 回退为背景，`analysis_fluxes.tif` 置 NaN，成像用背景状态，`analysis_qa.tif` 第 12 波段“analysis adopted”记 0，`scene_summary.json` 的 `assimilation.rejectedAnalysisPixels` 计数；QA 与 O−B、O−A、DFS、代价等诊断量照常保留以便检查。位 8/9/10/11（信息量不足、未收敛、线搜索停滞、未更新）仍只标注、照常采用。`adoptRejectBits=0` 恢复 2026-12-01 之前“总是采用”的行为；也可按需加入位 8、9。**兼容性**：此前带位 2 或位 4 的像元现在回退背景，EB 同化里控制量（土壤水分 0.02/0.60、Vcmax、LAI）触界的像元可能不少，对比旧结果时先设 `adoptRejectBits=0` 以排除这一项。
+**同化质量位与分析场的采用（2026-11-24 澄清，2026-12-01 修订）**：上表“默认拒收”只作用于**输入观测**的 QA 掩膜（`rejectQaBits`）。同化**输出**另有一道掩膜 `assimilation.adoptRejectBits`（缺省 20 = 位 2 + 位 4）：分析结果的 QA 带有这些位之一（位 2：分析温度超出 200–380 K 或控制量触到搜索边界；位 4：病态）时，该像元**不采用分析场**，组分温度、LAI、土壤水分、Vcmax 回退为背景，`analysis_fluxes.tif` 置 NaN，成像用背景状态，`analysis_qa.tif` 第 12 波段“analysis adopted”记 0，`scene_summary.json` 的 `assimilation.rejectedAnalysisPixels` 计数；QA 与 O−B、O−A、DFS、代价等诊断量照常保留以便检查。位 8/9/10/11（信息量不足、未收敛、线搜索停滞、未更新）仍只标注、照常采用。`adoptRejectBits=0` 恢复 2026-12-01 之前“总是采用”的行为；也可按需加入位 8、9。**兼容性**：此前带位 2 或位 4 的像元现在回退背景，EB 同化里控制量（土壤水分 0.05/0.55，2026-12-08 前为 0.02/0.60、Vcmax、LAI）触界的像元可能不少，对比旧结果时先设 `adoptRejectBits=0` 以排除这一项。
 
 **EB 背景节点未闭合的像元不做同化（2026-12-01）**：EB 同化的隐式导数以过境节点 R(T,x)=0 为前提。`EbOutcome` 现在带 `converged`、`meltLimited`、`stabilityLimited`；过境节点未在 `maxIterations` 与括号法内闭合的状态，无论在背景还是在迭代候选点，都按“不可线性化”处理——背景处未闭合则该像元不分析（`scene_summary.json` 的 `assimilation.ebBackgroundRejectedPixels`，该计数也包含背景求解直接失败的像元），候选点未闭合则回溯线搜索把它当作评估失败。1/L 触及限幅（`stabilityLimited`）只作信息：此时 1/L 对控制量是常数，冻结线性化与之自洽。
 

@@ -239,7 +239,7 @@ def cal_rad_from_lst(lst,wl,lai,vza,emisS,emisV):
     fvc = 1 - gap_probability_hom_analytical(lai, vza)
     rad = planck(wl, lst)
     # 多次散射项
-    F = 0.75
+    F = 0.05  # 2026-12-08 参数统一：原 0.75（streamcore.unified_params.SCATTERING_FACTOR）
     C = (1 - emisS) * emisV * F * (1 - fvc)
     rad = rad * (fvc * emisV + (1 - fvc) * emisS + C)
     return rad
@@ -350,7 +350,7 @@ def cal_rad_from_lst_fvc(lst,wl,fvc,emisS,emisV):
     '''
     rad = planck(wl, lst)
     # 多次散射项
-    F = 0.75
+    F = 0.05  # 2026-12-08 参数统一：原 0.75（streamcore.unified_params.SCATTERING_FACTOR）
     C = (1 - emisS) * emisV * F * (1 - fvc)
     rad = rad * (fvc * emisV + (1 - fvc) * emisS + C)
     return rad
@@ -375,7 +375,7 @@ def cal_psoil_hom(lai,sza):
     return psoil
 
 
-def constraint_func_Nangle_2component(x, lst, d, ws=None, wl=10.8):
+def constraint_func_Nangle_2component(x, lst, d, ws=None, wl=10.5):  # 2026-12-08 参数统一：缺省代表波长 10.8 → 10.5 µm
     '''
     两组分温差限制,土壤植被 温差限制
     :param x: 组分能量
@@ -400,7 +400,7 @@ def constraint_func_Nangle_2component(x, lst, d, ws=None, wl=10.8):
     return [constraint1, constraint2, constraint3, constraint4]
 
 
-def constraint_func_Nangle_3component(x, lst, d12, d23, ws=None, wl=10.8):
+def constraint_func_Nangle_3component(x, lst, d12, d23, ws=None, wl=10.5):  # 2026-12-08 参数统一：缺省代表波长 10.8 → 10.5 µm
     '''
     三组分温差限制,光照阴影土壤、阴影土壤植被 温差限制
     :param x: 组分能量
@@ -444,7 +444,7 @@ def set_weights(window_size):
     return weights
 
 
-def set_x0_bnds_Nangle_Mcomponent(lst, n, m, ws=None, wl=10.8):
+def set_x0_bnds_Nangle_Mcomponent(lst, n, m, ws=None, wl=10.5):  # 2026-12-08 参数统一：缺省代表波长 10.8 → 10.5 µm
     '''
     设置初值和边界
     :param lst: LST,注意此处为 (n,)
@@ -473,7 +473,7 @@ def set_x0_bnds_Nangle_Mcomponent(lst, n, m, ws=None, wl=10.8):
     return x0, bounds
 
 
-def set_x0_bnds_Nangle_Mcomponent_night(lst, n, m, ws=None, wl=10.8):
+def set_x0_bnds_Nangle_Mcomponent_night(lst, n, m, ws=None, wl=10.5):  # 2026-12-08 参数统一：缺省代表波长 10.8 → 10.5 µm
     '''
     设置初值和边界
     :param lst: LST,注意此处为 (n,)

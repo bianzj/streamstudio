@@ -35,6 +35,7 @@
 // 本模块是纯函数，既被浏览器（gui）引用，也被 server.mjs / server/stream 引用，不要引入 fs 或 DOM。
 
 import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, normalizeMeteoPath, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
+import { SCENE_FALLBACKS, SKY_TEMPERATURE } from './param-defaults.js'
 
 // 统一工程格式常量：UNIFIED_FORMAT 为 format 字段取值，IMAGE_FOLDER 为 STREAM 影像子目录名。
 export const UNIFIED_FORMAT = 'stream-studio-project'
@@ -353,9 +354,10 @@ function sharedFromScene(project, previous, suppliedScene) {
       mode: object(previousShared.sky).mode === 'from-time' ? 'from-time' : 'manual',
       zenith: cleanNumber(light.zenith, 30),
       azimuth: cleanNumber(light.azimuth, 135),
-      direct: cleanNumber(light.direct, 0.8),
-      diffuse: cleanNumber(light.diffuse, 0.2),
-      skyTemperature: cleanNumber(light.skyTemperature, 250),
+      // 2026-12-08 参数统一：直射/漫射 0.8/0.2、天空温度 250 K 取 param-defaults.js（与 project-schema.js、引擎同源）。
+      direct: cleanNumber(light.direct, SCENE_FALLBACKS.directFraction),
+      diffuse: cleanNumber(light.diffuse, SCENE_FALLBACKS.diffuseFraction),
+      skyTemperature: cleanNumber(light.skyTemperature, SKY_TEMPERATURE.default),
       shortwaveIrradiance: cleanNumber(light.shortwaveIrradiance, 0),
       diffuseFractionMode: light.diffuseFractionMode === 'erbs' ? 'erbs' : 'fixed'
     },

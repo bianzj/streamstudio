@@ -145,4 +145,15 @@ class SPACalc {
     int spa_calculate(spa_data *spa);
 };
 
+// 2026-12-08 公式统一（规范 §1.20）：ΔT = TT − UT（s）的唯一定义——Espenak & Meeus 多项式（NASA “Polynomial Expressions
+// for Delta T”），y = year + (month − 0.5)/12，分段按整数年份。原在 shared/histream/utils.cpp（Utils::calculateDeltaT，
+// 现转调本函数）；STREAM 原固定 69 s。实现见 spa.cpp（engine_solar，st 与 stream-engine 都链接）。
+double spaDeltaT(int year, int month);
+
+// 2026-12-08 公式统一（规范 §1.20）：无气象时 SPA 大气折射用的标准大气（1013.25 hPa、15 °C）；
+// SPA 太阳视半径加折射的“日出日落”参数 atmos_refract = 0.5667°（NREL SPA 缺省）。
+constexpr double kSpaStandardPressure = 1013.25;   // hPa (mbar)
+constexpr double kSpaStandardTemperature = 15.0;   // °C
+constexpr double kSpaAtmosphericRefraction = 0.5667;
+
 #endif

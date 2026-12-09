@@ -397,7 +397,11 @@ struct FluidParameters
     vec4 couplingSpacing; // xyz spacing, w terrain soil enabled
     vec4 heightProfile; // enabled, K/m lapse, reference height [m], vapor scale [m]
     vec4 localExchange; // x enables local leaf/soil exchange, yzw reserved (VoxelEB MOST: y on, z scene 1/L)
-    vec4 urbanExchange; // enabled, road/wall h, roof h, canyon temperature K
+    vec4 urbanExchange; // enabled, road h (rho cp / ra_road), reserved, canyon temperature K
+    // 2026-12-08 公式统一：x 场景 Deardorff w* [m s-1]，y 场景平均显热 [W m-2]，z λp，w λf（与 structs_cg.h 同步）。
+    vec4 unifiedExchange;
+    // x 街谷风 U_can [m s-1]，y 屋顶风 [m s-1]，z 街谷顶 outlet [W m-2 K-1]，w 保留。
+    vec4 urbanWinds;
 };
 
 
@@ -457,6 +461,9 @@ struct SoilSet
     float plateIndoorC;
     float plateIndoorH;
     float internalHeatFlux;
+    // 2026-12-08 公式统一（规范 §1.14、§1.16）：1 = Sellers rss / Johansen 热物性（缺省），0 = 材质常数（constant）。
+    int rssMethod;
+    int thermalMethod;
 
     //BSMParam bsm;
 };

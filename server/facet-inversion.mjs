@@ -19,6 +19,7 @@
 import { spawn } from 'node:child_process'
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { FACET_INVERSION_PRIOR } from '../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：先验倍数范围与界面面板同源
 
 // 正在运行的反演引擎子进程（服务关闭或重置时结束它们）。
 const activeEngines = new Set()
@@ -301,7 +302,7 @@ export async function runFacetForward({ engine, inputDir, seproject, originalTex
 
 // ---------- 反演主循环 ----------
 // options: { engine, inputDir（含 seproject.json 与 meteo.txt 的冻结输入）, outputDir, parameters, observations,
-//   priorFactor（缺省 2）, maxRuns（缺省 10）, couplingIterations（缺省 max(工程值, 30)）, sensitivityIterations（24）,
+//   priorFactor（缺省 2，范围 1.05–10）, maxRuns（缺省 10）, couplingIterations（缺省 max(工程值, 30)）, sensitivityIterations（24）,
 //   finalForward（缺省 true：用估计值按原传感器设置再跑一次完整正向，产品放 analysis/）, timeoutMs, signal, log(text), progress(state) }
 export async function runFacetInversion(options) {
   const { engine, inputDir, outputDir } = options
@@ -313,7 +314,12 @@ export async function runFacetInversion(options) {
   const parsed = parseObservations(options.observations || [])
   warnings.push(...parsed.warnings)
   if (!parsed.observations.length) throw new Error('没有可用的观测')
-  const priorSigma = Math.log(Math.max(1.05, Number(options.priorFactor) || 2))
+  // 2026-12-08 参数统一：先验倍数缺省 2，有效范围 1.05–10（与面板 facet-inversion-panel.js 同一定义）；越界时截到范围内并登记 warning。
+  const requestedPrior = Number(options.priorFactor) || FACET_INVERSION_PRIOR.default
+  const priorFactor = Math.max(FACET_INVERSION_PRIOR.min, Math.min(FACET_INVERSION_PRIOR.max, requestedPrior))
+  if (priorFactor !== requestedPrior)
+    warnings.push(`先验倍数 priorFactor ${requestedPrior} 超出 ${FACET_INVERSION_PRIOR.min}–${FACET_INVERSION_PRIOR.max}，已按 ${priorFactor} 计算`)
+  const priorSigma = Math.log(priorFactor)
   const maxRuns = Math.max(2, Math.min(60, Math.round(Number(options.maxRuns) || 10)))
   const originalText = readFileSync(join(inputDir, 'seproject.json'), 'utf8')
   const seproject = JSON.parse(originalText)

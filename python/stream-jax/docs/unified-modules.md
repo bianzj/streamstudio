@@ -156,7 +156,7 @@ ve: common → hs → ve ├→ 用户文件 → 调用时 overrides
 st: common → st     ┘
 ```
 
-`common` 放三个引擎相同的值（如 von Kármán 常数、Raupach 的 cd1、Collatz/SCOPE 常数、土壤热红外的含水量权重）；`hs` 放 三维模式 两个后端共用的值（如重力 9.81、PAR 光子常数 119.7117122、地面自由对流）。用户文件与默认文件同样的布局，只写要改的键；用户文件与 overrides **只能改已存在的键且类型相同**，拼错键名会报错。
+`common` 放三个引擎相同的值（如 von Kármán 常数、Raupach 的 cd1、Collatz/SCOPE 常数、土壤热红外的含水量权重）；`hs` 放 三维模式 两个后端共用的值（如重力 9.81、PAR 光子常数 119.7117122；地面自由对流 2026-12-08 已删除）。用户文件与默认文件同样的布局，只写要改的键；用户文件与 overrides **只能改已存在的键且类型相同**，拼错键名会报错。
 
 **用法**：
 
@@ -178,6 +178,39 @@ python settings/engine_settings.py where const.cp_air
 **JAX 里的用法**：设置在追踪前解析成 Python 数，作为静态参数传给函数；数组不从设置里来。这样同一函数换一份设置就是另一个引擎的默认，也可以拿 STREAM 的公式配 FacetEB 的阈值做对照（V5 的一种做法）。
 
 **规则**：每个值的注释写引擎源码位置；没读到的值不写，在注释里标"未读"（校验脚本拒绝 `"未读"` 这类占位值）。
+
+### 4.1 共用公式库与 2026-12-08 公式统一
+
+同一个物理关系在三个引擎、三种语言里只有一种做法（`scratch/param-audit/formula-spec.md`）。Python 的唯一实现是 `streamjax/physics/unified_exchange.py`（与 C++ `models/engine/shared/physics/unified_exchange.h`、GLSL `shared/shader/histream/unified_exchange.glsl` 逐式相同；常数在 `[common.param.unified]`，三处由 `models/engine/tests/unified/gen_unified_exchange_vectors.py` 核对，测试向量 `unified_exchange_vectors.txt`）。传入 jax 数组时用 `jax.numpy`，否则 numpy。各 `variant` 只保留几何与离散上真正不同的部分：
+
+| 关系（规范） | 各引擎现在的做法 | StreamJAX 位置 |
+|---|---|---|
+| 稳定度（§1.1、§1.23） | Paulson/Dyer，ζ 夹 [−5, 1]；三引擎缺省开 MOST；VoxelEB 显式关 MOST 的旧工程只换 1/L 来源（XML 的 L），ψ 相同 | `aero/stability.py` |
+| 粗糙子层、冠顶 Kh（§1.2） | Garratt φ*（st 原式），fe/ve 的 φH 中点积分删除 | `aero/resistance.py canopy_core` |
+| 阵风（§1.3） | U_eff = hypot(max(U, 0.05), w*)，Deardorff w*（zi = 1000 m，场景平均 H）；Kondo–Ishida 地面自由对流删除；城市街谷同一个 w* | `aero/resistance.gust`；fe `solve/facet_coupling.py`（w* 随 1/L 迭代，精确模式作为第三组未知量）、ve `solve/voxel_time_march.py`、st `solve/stream_node_balance.py` |
+| kB⁻¹（§1.4） | 裸土 / 冰雪 Yang 2008，不透水 Kanda 2007，水面 Brutsaert 光滑面（可为负，z0h ≤ 0.01 m）；`heat_roughness_kb > 0` 为显式覆盖；st 按地类 `ground.surface` 选方案（`StreamSurface.heat_roughness_scheme`）；LAI < 0.5 的 smoothstep 过渡三引擎相同 | `aero/resistance.bare_heat_roughness_kb` |
+| 整体阻抗（§1.5） | `ue.bulk_resistance`；fe/ve 裸地 z = max(z_ref, 2)、d = 0、z0 = 0.01 | `aero/resistance.py`、`aero/voxel.py` |
+| 城市形态（§1.6） | Macdonald 1998 d、z0（λp 缺省 0.3，λf 缺省 λp），屋顶风对数廓线，Masson 街谷风 | `aero/urban_canyon.py`、`aero/voxel.py` |
+| 固体外表面（§1.7） | DOE-2（TARP h_n + 强迫项，R_f：一般 1.52、玻璃 1.00、金属 1.11，风向未知取迎/背风平均）；路面对数律 + Kanda | `aero/resistance.forced_object` / `doe2`、`solve/node_balance.py`（`ObjectEnv.roughness`、`cos_tilt`） |
+| 枝干（§1.8） | Churchill–Bernstein 圆柱（D 缺省 0.1 m） | `aero/voxel.py` |
+| 叶边界层、阻抗网络（§1.9、§1.10） | 70√(w/u)；地面面积串联网络，删除 SCOPE 的 (LAI+1)；fe 每片叶 LAI·above + 70√(w/u)，ve 每面再 ×2，st 按地面面积 | `aero/resistance.py`、`aero/voxel.py` |
+| 长波（§1.11） | 缺测 L↓：有水汽压 Prata 1996，否则 Swinbank；T_sky = (L↓/σ)^¼ 与能量平衡同一值；RT 模式用户 skyTemperature；fe 固定 250 K 回退删除 | `forcing/sky_longwave.py`、`solve/facet_forward.py`、`io/histream_voxel_eb.py` |
+| 湿土反射率（§1.12） | SCOPE soilwat（`[common.param.bsm]`） | `optics/soil.py` |
+| Ball–Berry（§1.13） | 叶面湿度 / 叶面 CO₂ 自洽，对 Ci 二分（40 次、1e-6 ppm，库缺省）；ve Ca 用局地 CO₂ | `leaf/photosynthesis.ball_berry` |
+| 土壤表面阻抗（§1.14）、凝露（§1.15） | Sellers 1992（材质 `rssMethod = "constant"` 可选），删除 θ < 0.03 干土截断；凝露时绕过表面 / 气孔阻抗 | `flux/soil_resistance.py`、`flux/latent.py` |
+| 土壤热物性（§1.16）、土柱（§1.17） | Johansen（水热容 4.186e6，材质 `thermalMethod = "constant"` 可选）；1 cm × 1.3 到 3 m、零通量底 | `storage/soil.py`、`io/histream_facet_eb.py`、`io/histream_voxel_eb.py` |
+| 墙体室内边界（§1.18） | Robin，h_in = 7.69 | `storage/wall.py` |
+| 水面（§1.19） | 对数律 + Charnock z0m + Brutsaert kB⁻¹（fe、ve）；ψ 用所在柱（fe）/ 场景（ve）的 1/L | `aero/resistance.water_resistance` |
+| Hapke 热红外粗糙度（§1.22） | K = 1.0 | `defaults.toml` |
+
+收尾（unify-pyf3）补齐的几处（与引擎同式）：
+
+- fe 非叶物体的 V：参考有效风 U_eff 按所在柱 d、z0 与 1/L 的对数廓线换到面心离地高度（`aero/resistance.facet_column_profile` / `object_wind`，`solve/facet_coupling.column_object_winds`，`ColumnBoundary.facet_height_above_ground`）；水面 V = U_eff，ψ 用柱 1/L（`ObjectEnv.inverse_l`）。
+- fe 城市街谷：只有一个场景 w*（全部面元显热 / 场景占地面积），先并入参考风再求屋顶风、U_can、outlet、路面；冠层柱 aero 与物体风也用它；墙/屋面按各面元 DOE-2（V = U_can / 屋顶风），街谷气温用各墙面元自己的 g_i（`solve/facet_canyon.py`）。
+- ve 城市行道树：公共路径为动量型城市整体阻抗（kB⁻¹ = 0，植被公共路径不含 kB⁻¹，同 st 冠层网络），每片叶 LAI·above + 70√(w/u_leaf)，每面 ×2，u_leaf 为体元高度处的城市廓线风；ve 固体：面心局地风（冠内指数 / 冠上对数 / 裸地对数 / 流场贴面风 / 城市廓线、街谷墙 U_can、屋面屋顶风），DOE-2 按每个受光/阴影状态的 ΔT 求 h 与斜率，R_f 按 thermalClass（船体 1.11），乘 max(convectiveScale, 0.1)（`aero/voxel.py`、`solve/voxel_node.py`、`VoxelAeroOptions.height_above_ground`）。
+- ve 土壤 Johansen：λ、c·ρ 按局部含水量求（`storage/voxel_history.prepare_history(johansen=...)`、`VoxelGroup.johansen`）。
+
+stream-growth 不依赖 StreamJAX，包内 `atmosphere.py` 有与引擎同式的 Tetens 与 NOAA / Spencer 级数（规范 §1.21，见 `docs/python-tasks.md` 3.6）。
 
 ## 5. 注册表
 
@@ -259,7 +292,7 @@ V5 的跨引擎差异同时是反演的模型误差先验（`docs/stream-scope.m
 
 | # | 问题 | 依赖的模块与阶段 |
 |---|---|---|
-| Q1 | 两个引擎同一过程差多少，差异来自哪里 | V5；`aero.resistance.canopy`、`leaf.photosynthesis.collatz`、`storage.soil.*`、`optics.soil.bsm`、`aero.resistance.free_convection` |
+| Q1 | 两个引擎同一过程差多少，差异来自哪里 | V5；`aero.resistance.canopy`、`leaf.photosynthesis.collatz`、`storage.soil.*`、`optics.soil.bsm`（2026-12-08 起后三者三引擎同式，差异只剩几何） |
 | Q2 | 一维均匀冠层（STREAM）相对三维（三维模式）的结构误差与适用边界 | C2/C3 切口对比：`geometry.exchange@st` 对 三维模式 导出的辐射场；P1 + P4 |
 | Q3 | 冻结 1/L 的同化雅可比偏差有多大 | `solve.implicit_jacobian@st` 的 JAX 联合版对 STREAM 现有版；P1 |
 | Q4 | 哪些参数能从亮温、BRF、多角度、时间序列中反演 | P1 全链雅可比；已有的光谱可辨识性结果；`python/stream-inv/examples/autograd-demo` 的结论（单组分温度仅靠多波段亮温不可分） |
@@ -289,7 +322,7 @@ V5 的跨引擎差异同时是反演的模型误差先验（`docs/stream-scope.m
 | `optics.py` | `optics/tables`、`optics/leaf`（prospect、pigments_extra）、`optics/soil`（bsm、tir） |
 | `fluorescence.py` | `optics/leaf`（fluorescence） |
 | `leaf.py` | `leaf/photosynthesis`（farquhar、collatz@fe）、`leaf/depth_decline`、`flux/vapor`、`flux/latent` |
-| `aero.py` | `aero/stability`（most、inverse_obukhov）、`aero/resistance`（canopy@fe、bulk@fe、free_convection@fe） |
+| `aero.py` | `aero/stability`（most、inverse_obukhov）、`aero/resistance`（canopy@fe、bulk@fe；free_convection 2026-12-08 删除，见 4.1） |
 | `soil.py` | `storage/soil`（column@fe）、`storage/lumped_body` |
 | `wall.py` | `storage/wall`、`storage/sunlit_transfer` |
 | `surface.py` | `storage/soil`（inertia@fe）、`storage/history`、`flux/water_evap`、`flux/photovoltaic` |

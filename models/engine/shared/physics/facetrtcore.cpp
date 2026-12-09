@@ -232,6 +232,15 @@ constexpr std::array<float, 36> kMwirSolarShape = {
     1.1073e-06f, 3.5406e-08f, 9.0807e-14f, 0.0f, 0.0f, 0.0f};
 constexpr float kMwirSkySolarRatio = 0.0847f;
 
+// 2026-12-08 参数统一：未给 light.shortwaveIrradiance 时的水平面总短波改用 Haurwitz 晴空公式
+// G = 1098·cosθs·exp(−0.057/cosθs)（与 shader/histream/mwir_solar.glsl 的 clearSkyGlobalShortwave 同式；
+// 原 FacetRT 用历史值 700·cosθs + 50 W m-2）。太阳在地平线或以下时为 0。
+float clearSkyGlobalShortwave(float cosSolarZenith)
+{
+    return cosSolarZenith > 0.0f
+        ? 1098.0f * cosSolarZenith * std::exp(-0.057f / cosSolarZenith) : 0.0f;
+}
+
 // 作用：2.5–6 um 反射太阳光谱形状（kMwirSolarShape，100 nm 间隔）的线性插值。
 // 输入：波长（>50 视为 nm，否则 um）；输出：um-1，乘以水平总短波（W m-2）得 W m-2 um-1。
 // 区间 (2.5, 6) um 之外恒为 0。
@@ -259,15 +268,27 @@ using facetbio::LeafBiochemistry;
 struct SurfaceParameters {
     std::vector<float> reflectance{0.10f};
     std::vector<float> transmittance{0.05f};
-    float tirReflectance{0.03f};
+    // 2026-12-08 参数统一（缺字段时的回退值，与 classes.json / canonical.md 一致）：
+    //   热红外反射率 0.03 → 0.025；受光/背光温度 300/296 → 305/295 K（工程 JSON 缺省）；
+    //   土壤表面阻抗 rss 120 → 200 s m-1；体积热容 1180×1800=2.124e6 → 1.298e6 J m-3 K-1
+    //   （拆分为比热 1180 × 密度 1100，与 JS/VoxelEB 回退一致）；导热率 1.55 不变。
+    float tirReflectance{0.025f};
     float tirTransmittance{};
-    float sunlitTemperature{300.0f};
-    float shadedTemperature{296.0f};
-    float surfaceResistance{120.0f};
+    float sunlitTemperature{305.0f};
+    float shadedTemperature{295.0f};
+    float surfaceResistance{200.0f};
     float specificHeat{1180.0f};
-    float density{1800.0f};
+    float density{1100.0f};
     float thermalConductivity{1.55f};
     float soilMoisture{0.25f};
+    // 2026-12-08 公式统一：地面土壤的饱和含水量 θs（Sellers rss 与 Johansen 用，缺省 0.45，与 VoxelEB Satwater 同键）；
+    // soilResistanceSellers（规范 §1.14，缺省 true，soilSet rssMethod = constant 时用常数 rss）；
+    // soilThermalJohansen（规范 §1.16，缺省 true，soilSet thermalMethod = constant 时用材质 λ、c·ρ）。
+    float saturatedMoisture{0.45f};
+    bool soilResistanceSellers{true};
+    bool soilThermalJohansen{true};
+    // 2026-12-08 公式统一（规范 §1.7）：DOE-2 外表面粗糙度系数 R_f（≤0 按材质类别取缺省：一般 1.52、玻璃/光伏 1.00、金属 1.11）。
+    float roughnessMultiplier{0.0f};
     float heatCapacityPerArea{60000.0f};
     std::string lumpedGroup;
     facetphysics::LumpedThermalParameters lumped;
@@ -352,12 +373,13 @@ struct SurfaceParameters {
 };
 
 // 模块：FacetRT/FacetEB 的辐射参数。wavelengths 为波长（nm，缺省 550）；object / ground 为
-// 物体与地面材质参数（ground 缺省 ρ=0.20、sunlit 305 K、shaded 295 K）；skyTemperature（K）；
+// 物体与地面材质参数（ground 缺省 ρ=0.20、热红外反射率 0.025、sunlit 305 K、shaded 295 K）；skyTemperature（K）；
 // bandBeamNormal / bandSkyDiffuse 为逐波段光照，为空时回退到 Scene 的宽带缺省。
 struct FacetRTParameters {
     std::vector<float> wavelengths{550.0f};
     SurfaceParameters object;
-    SurfaceParameters ground{{0.20f}, {0.0f}, 0.05f, 0.0f, 305.0f, 295.0f};
+    // 2026-12-08 参数统一：地面（土壤）热红外反射率回退 0.05 → 0.045（土壤干端发射率 0.955）。
+    SurfaceParameters ground{{0.20f}, {0.0f}, 0.045f, 0.0f, 305.0f, 295.0f};
     float skyTemperature{250.0f};
     bool acceleratedSolver{};
     // FacetRT per-band illumination (beam-normal direct and horizontal sky
@@ -391,7 +413,7 @@ struct Scene {
     float beamNormalIrradiance{kBeamNormalIrradiance};
     float skyDiffuseIrradiance{kSkyDiffuseIrradiance * 0.5f};
     // Configured horizontal global shortwave (light.shortwaveIrradiance,
-    // W m-2) for the FacetRT 2.5-6 um solar term; 0 = 700 cos + 50 W m-2.
+    // W m-2) for the FacetRT 2.5-6 um solar term; 0 = Haurwitz clear sky (2026-12-08，原 700 cos + 50).
     float shortwaveIrradiance{};
     uint32_t visibilityRasterSize{kRasterSize};
     uint32_t visibilityRasterLayers{kRasterLayers};
@@ -799,9 +821,10 @@ Scene loadTreeWithSoil(const std::string& fileName)
     const bool hasTerrain = terrainTriangleStart != std::numeric_limits<size_t>::max() &&
                             terrainTriangleStart < triangles.size();
     Scene scene;
+    // 2026-12-08 参数统一：地面（土壤）热红外反射率回退 0.05 → 0.045（土壤干端发射率 0.955）。
     scene.materials = {
         SurfaceParameters{},
-        SurfaceParameters{{0.20f}, {0.0f}, 0.05f, 0.0f, 305.0f, 295.0f}
+        SurfaceParameters{{0.20f}, {0.0f}, 0.045f, 0.0f, 305.0f, 295.0f}
     };
     const uint32_t soilFacetCount = hasTerrain ? 0U :
         2U * kStandaloneSoilGridResolution * kStandaloneSoilGridResolution;
@@ -889,8 +912,8 @@ facetvk::Direction sunDirection(const Scene& scene)
 // Planck sky. The FacetRT illumination split (beamNormalIrradiance,
 // skyDiffuseIrradiance, from the light settings or the historical defaults)
 // is scaled to the horizontal shortwave total: light.shortwaveIrradiance when
-// set, otherwise the historical 700 cos + 50 W m-2. Exactly 0 outside
-// 2.5-6 um and with the sun at or below the horizon.
+// set, otherwise the Haurwitz clear-sky value (2026-12-08 参数统一，原 700 cos + 50 W m-2).
+// Exactly 0 outside 2.5-6 um and with the sun at or below the horizon.
 std::array<float, 2> facetRtThermalSolar(const Scene& scene, float wavelength)
 {
     const float shape = mwirSolarShape(wavelength);
@@ -898,7 +921,7 @@ std::array<float, 2> facetRtThermalSolar(const Scene& scene, float wavelength)
     if (!(shape > 0.0f) || !(cosine > 0.0f)) return {0.0f, 0.0f};
     const float total = scene.shortwaveIrradiance > 0.0f
         ? scene.shortwaveIrradiance
-        : kBeamNormalIrradiance * cosine + kSkyDiffuseIrradiance * 0.5f;
+        : clearSkyGlobalShortwave(cosine);
     const float reference =
         scene.beamNormalIrradiance * cosine + scene.skyDiffuseIrradiance;
     if (!(reference > 1.0e-6f)) return {0.0f, 0.0f};
@@ -1026,13 +1049,15 @@ float hapkeClampedFactor(float base, float mu0, float mu, float phaseAngle)
 
 // Raw (unclamped, unnormalized) Hapke directional emission shape of the
 // thermal background, emission angle cosine mu; see Emissivity_Hapke.
+// 2026-12-08 公式统一（规范 §1.22）：Hapke 热红外粗糙度/孔隙参数 K 统一为 st 的 1.0（原 1.5）。
+constexpr float kHapkeThermalK = 1.0f;
 float infraredHapkeShape(float base, float mu)
 {
     const float singleScatteringAlbedo = std::clamp(
         1.0f - base * base, 1.0e-5f, 0.999f);
     const float root = std::sqrt(1.0f - singleScatteringAlbedo);
-    return root * (1.0f + 2.0f * mu / 1.5f) /
-        (1.0f + 2.0f * mu / 1.5f * root);
+    return root * (1.0f + 2.0f * mu / kHapkeThermalK) /  // 2026-12-08 公式统一（规范 §1.22）：K 1.5 → 1.0
+        (1.0f + 2.0f * mu / kHapkeThermalK * root);
 }
 
 // Former image factor, normalized at nadir. Its hemispherical albedo exceeds
@@ -1243,8 +1268,8 @@ float infraredHapkeDirectionalFactor(float base, float cosine)
         1.0f - base * base, 1.0e-5f, 0.999f);
     const auto directional = [singleScatteringAlbedo](float mu) {
         const float root = std::sqrt(1.0f - singleScatteringAlbedo);
-        return root * (1.0f + 2.0f * mu / 1.5f) /
-            (1.0f + 2.0f * mu / 1.5f * root);
+        return root * (1.0f + 2.0f * mu / kHapkeThermalK) /  // 2026-12-08 公式统一（规范 §1.22）：K 1.5 → 1.0
+            (1.0f + 2.0f * mu / kHapkeThermalK * root);
     };
     return std::clamp(
         base * directional(std::clamp(cosine, 1.0e-4f, 1.0f)) /
@@ -1350,7 +1375,7 @@ const SurfaceParameters& surfaceForFacet(const Scene& scene, uint32_t facet)
     }
     static const SurfaceParameters objectFallback{};
     static const SurfaceParameters groundFallback{
-        {0.20f}, {0.0f}, 0.05f, 0.0f, 305.0f, 295.0f};
+        {0.20f}, {0.0f}, 0.045f, 0.0f, 305.0f, 295.0f};  // 2026-12-08 参数统一：土壤热红外反射率 0.05 → 0.045（干端发射率 0.955）
     return facet < scene.leafFacetCount
         ? objectFallback : groundFallback;
 }
@@ -1515,7 +1540,7 @@ float reflectanceTextureFactor(const Scene& scene, uint32_t facet)
 
 // 作用：饱和水汽压 e_s（hPa），Tetens 型公式 6.107·10^(7.5·T/(237.3+T))，T 为摄氏度。
 // 输入：温度 K，内部限幅到单元温度范围 [175, 380] K（2026-11-28 前为 [-80, 80] °C）；saturationVaporPressureSlope 为其对 T 的解析导数
-// （hPa K-1，2.3026 = ln10）。
+// （hPa K-1，ln10 取精确值，2026-12-08 参数统一，原近似 2.3026）。
 float saturationVaporPressure(float temperature)
 {
     // 2026-11-28 统一：温度范围取单元温度限幅 [175, 380] K（原 ±80 °C 会把 353 K 以上热表面的 e_s 压低；STREAM、VoxelEB 本来就不限幅）。
@@ -1527,14 +1552,15 @@ float saturationVaporPressureSlope(float temperature)
 {
     const float celsius = std::clamp(temperature - 273.15f, kSurfaceTemperatureMin - 273.15f, kSurfaceTemperatureMax - 273.15f);
     const float saturation = saturationVaporPressure(temperature);
-    return saturation * 2.3026f * 7.5f * 237.3f /
+    return saturation * static_cast<float>(physconst::kLn10) * 7.5f * 237.3f /
         std::pow(237.3f + celsius, 2.0f);
 }
 
-// 作用：潜热通量 LE = ρ_air·λ·ε·max(0, e_s(T)-e)/p / (ra + rs)，ε = M_H2O/M_air，单位 W m-2。
+// 作用：潜热通量 LE = ρ_air·λ·ε·(e_s(T)-e)/p / r，ε = M_H2O/M_air，单位 W m-2。
 // 输入：温度 K、空气密度 kg m-3、气压 hPa（下限 100）、水汽压 hPa、
-// 空气动力阻抗 ra 与表面阻抗 rs（s m-1，两者之和下限 1）。
-// λ = (2.501 - 0.002361·T_C)×1e6 J kg-1。
+// 空气动力阻抗 ra 与表面阻抗 rs（s m-1）。λ = (2.501 - 0.002361·T_C)×1e6 J kg-1。
+// 2026-12-08 公式统一（规范 §1.15）：允许凝露（负潜热）。原来亏缺截断为 max(0, e_s − e)；现为带符号的 e_s − e，
+// 凝露（e ≥ e_s(T)）时绕过气孔/土壤表面阻抗，r = ra（共用库 vapourResistance），否则 r = ra + rs；r 下限 1。
 float latentHeatFlux(float temperature,
                      float airDensity,
                      float airPressure,
@@ -1545,16 +1571,16 @@ float latentHeatFlux(float temperature,
     const float celsius = temperature - 273.15f;
     const float vaporizationHeat =
         (2.501f - 0.002361f * celsius) * 1.0e6f;
-    const float humidityDeficit = kVaporRatio *
-        std::max(0.0f, saturationVaporPressure(temperature) - vaporPressure) /
+    const float saturation = saturationVaporPressure(temperature);
+    const float humidityDeficit = kVaporRatio * (saturation - vaporPressure) /
         std::max(100.0f, airPressure);
-    // DEFERRED[低] 物理: 饱和差被截断为 >=0，夜间表面低于露点时的凝结（负潜热）被忽略，冷表面能量平衡缺少一个热源；导数函数也同样截断。建议：允许负值（或至少对土壤/水面允许凝结），或在诊断中记录被截断的面元数。
-    return airDensity * vaporizationHeat * humidityDeficit /
-        std::max(1.0f, aerodynamicResistance + surfaceResistance);
+    const float resistance = vaporPressure >= saturation ? aerodynamicResistance
+        : aerodynamicResistance + std::max(0.0f, surfaceResistance);
+    return airDensity * vaporizationHeat * humidityDeficit / std::max(1.0f, resistance);
 }
 
 // 作用：latentHeatFlux 对温度的导数（W m-2 K-1），包含饱和水汽压斜率项和 λ 随温度变化项
-// （-2361 J kg-1 K-1）；结果下限 0，用于能量残差对温度的斜率。
+// （-2361 J kg-1 K-1）；结果下限 0，用于能量残差对温度的斜率（与 latentHeatFlux 同一凝露分支）。
 float latentHeatFluxDerivative(float temperature,
                                float airDensity,
                                float airPressure,
@@ -1567,17 +1593,16 @@ float latentHeatFluxDerivative(float temperature,
     const float slope = saturationVaporPressureSlope(temperature);
     const float vaporizationHeat =
         (2.501f - 0.002361f * celsius) * 1.0e6f;
-    const float humidityDeficit = kVaporRatio *
-        std::max(0.0f, saturation - vaporPressure) /
+    const float humidityDeficit = kVaporRatio * (saturation - vaporPressure) /
         std::max(100.0f, airPressure);
-    const float derivative = airDensity /
-        std::max(1.0f, aerodynamicResistance + surfaceResistance) *
+    const float resistance = vaporPressure >= saturation ? aerodynamicResistance
+        : aerodynamicResistance + std::max(0.0f, surfaceResistance);
+    const float derivative = airDensity / std::max(1.0f, resistance) *
         (-2361.0f * humidityDeficit +
          vaporizationHeat * kVaporRatio * slope /
              std::max(100.0f, airPressure));
     return std::max(0.0f, derivative);
 }
-
 using CanopyAerodynamics = facetphysics::Aerodynamics;
 using facetphysics::aerodynamics;
 
@@ -1599,10 +1624,15 @@ double quadraticRoot(double a, double b, double c, bool larger)
 // 输出：rs，限幅在 [1, 625000] s m-1（625000 为气孔关闭时的上限）。
 // Whole-leaf Collatz resistance [s m-1]. A(Ci), Ball-Berry and CO2 diffusion
 // must use the SAME Ci, including the nonzero Ball-Berry intercept.
+// 2026-12-08 公式统一（规范 §1.13）：气孔导度改为共用库 ballBerrySolve——叶面水汽压 e_s = (gb·ea + gs·ei)/(gb + gs)、
+// 叶面 CO2 Cs = Ca − 1.37A/gb 与 gs = g0 + m·A·RH_s/Cs 自洽（对 Ci 二分最多 40 次，容差 1e-6 ppm（共用库常数）；Ci 下限 0.3/0.1·Ca）。
+// 原来由调用方给叶面水汽压、Cs = Ca。vaporPressure 现为空气水汽压 ea，saturation 为叶温饱和水汽压 ei，
+// boundaryResistance 为叶片整条交换阻抗（s m-1，换成摩尔 gb）。
 float leafStomatalResistance(const LeafBiochemistry& leaf, float temperature,
-                             float absorbedPar, float vaporPressure, float pressure,
-                             float relativeDepth, float co2Ppm, float airDensity)
+                             float absorbedPar, float vaporPressure, float saturation, float pressure,
+                             float relativeDepth, float co2Ppm, float airDensity, float boundaryResistance)
 {
+    namespace ue = stream::unified;
     // 步骤 1：温度与深度修正的光合参数：vcmax25 随深度指数衰减；qt 为 0.1·(T-298.15)·修正系数，
     // 各酶动力学参数（kc、ko、kpep、vcmax、比选择性、暗呼吸 rd）按 Q10 型因子随温度变化；
     // je 为光限制的电子传输速率；gammaStar 为 C3 的 CO2 补偿点。
@@ -1627,11 +1657,7 @@ float leafStomatalResistance(const LeafBiochemistry& leaf, float temperature,
     const double kd = std::max(0.8738, 0.0301 * (tc - 273.15) + 0.0773);
     const double je = 0.5 * 4.0 / (0.05 + kd + 4.0) * std::max(0.0f, absorbedPar);
     const double gammaStar = 0.5 * o / specificity;
-    const double relativeHumidity = std::clamp(
-        static_cast<double>(vaporPressure) / saturationVaporPressure(temperature), 0.0, 1.0);
-    const double product = leaf.ballBerrySlope * relativeHumidity;
-    const double minCiPpm = (c4 ? 0.1 : 0.3) * co2Ppm;
-    const double intercept = std::max(0.0f, leaf.ballBerry0);
+    const double minCiFraction = c4 ? 0.1 : 0.3;
     // 步骤 2：净同化 A(Ci) = 总同化 - rd。C4：vc = vcmax、vs = kpep·Ci、ve = je/6；
     // C3：Rubisco 限制 vc、光限制 ve、产物限制 vs；总同化由两次非直角双曲线（曲率 0.8、0.98）
     // 平滑取最小。无光、无 Ball-Berry 斜率或胁迫因子 <= 0 时总同化为 0。
@@ -1647,33 +1673,20 @@ float leafStomatalResistance(const LeafBiochemistry& leaf, float temperature,
         }
         const double v = quadraticRoot(0.8, -(vc + ve), vc * ve, vc < 0.0);
         double ag = quadraticRoot(0.98, -(v + vs), v * vs, false);
-        if (absorbedPar <= 0.0f || product <= 0.0 || leaf.stressFactor <= 0.0f) ag = 0.0;
+        if (absorbedPar <= 0.0f || !(leaf.ballBerrySlope > 0.0f) || leaf.stressFactor <= 0.0f) ag = 0.0;
         return ag - rd;
     };
-    // 步骤 3：求 Ci 使 Ci = Cs - 1.6·A/gs，其中 gs = g0 + m·RH·A/Cs（Ball-Berry）。
-    // 无截距 g0 时有解析闭式 Ci = Cs·(1 - 1.6/(m·RH))（下限 minCiPpm）；有截距时用二分法
-    // （最多 24 次，容差 0.01 ppm）。
-    double molarConductance = intercept;
-    if (co2Ppm > 0.0 && assimilation(co2Ppm) > 0.0) {
-        double ci = product > 0.0 ? std::max(minCiPpm, co2Ppm * (1.0 - 1.6 / product)) : minCiPpm;
-        if (intercept > 0.0) {
-            double lower = minCiPpm, upper = co2Ppm;
-            // Bounded scalar Ci solve, ppm tolerance; outer rs/T tolerances are unchanged.
-            for (int i = 0; i < 24; ++i) {
-                ci = .5 * (lower + upper);
-                const double a = assimilation(ci);
-                const double gs = std::max(intercept, intercept + product * a / co2Ppm);
-                const double target = std::max(minCiPpm, co2Ppm - 1.6 * a / gs);
-                if (std::abs(ci - target) <= .01 || upper - lower <= .01) break;
-                if (ci > target) upper = ci; else lower = ci;
-            }
-        }
-        const double a = assimilation(ci);
-        // Preserve the existing minimum-Ci safeguard as a conductance floor.
-        // Never add g0 again: it already participated in the Ci closure.
-        molarConductance = std::max(intercept, intercept + product * a / co2Ppm);
-        molarConductance = std::max(molarConductance, 1.6 * a / (co2Ppm - minCiPpm));
-    }
+    // 步骤 3：Ball–Berry 自洽求解（共用库）。
+    (void)cs;
+    ue::BallBerryParams<double> params;
+    params.ca = co2Ppm;
+    params.gb = ue::velocityToMolar(1.0 / std::max(1.0e-3f, boundaryResistance), static_cast<double>(airDensity));
+    params.ea = std::max(0.0f, vaporPressure);
+    params.ei = saturation;
+    params.g0 = std::max(0.0f, leaf.ballBerry0);
+    params.slope = std::max(0.0f, leaf.ballBerrySlope);
+    params.ciMinFraction = minCiFraction;
+    const double molarConductance = co2Ppm > 0.0f ? ue::ballBerrySolve(assimilation, params).gs : params.g0;
     // 步骤 4：摩尔导度 → 速度导度：g[m s-1] = g[mol m-2 s-1] / n_air，n_air = ρ_air / M_air 为空气摩尔浓度；
     // 阻抗取倒数并限幅；导度非正时按关闭处理。
     // 2026-11-28 stream-engine / STREAM 统一：原为 R·T/P（干空气理想气体，R = 8.314），改为与 STREAM、
@@ -3865,7 +3878,10 @@ std::string facetInputView(const ProjectJson& project)
     xml << "<HiStreamProject><Control>";
     if (canyon)
         xml << "<urbanBuildingHeight>" << canyon.buildingHeight << "</urbanBuildingHeight>"
-            << "<urbanStreetWidth>" << canyon.streetWidth << "</urbanStreetWidth>";
+            << "<urbanStreetWidth>" << canyon.streetWidth << "</urbanStreetWidth>"
+            // 2026-12-08 公式统一（规范 §1.6）：可选 λp、λf（< 0 未给出）。
+            << "<urbanPlanAreaIndex>" << canyon.planAreaIndex << "</urbanPlanAreaIndex>"
+            << "<urbanFrontalAreaIndex>" << canyon.frontalAreaIndex << "</urbanFrontalAreaIndex>";
     if (const auto maximum = control.find("maxUnconvergedFraction"); maximum != control.end())
         xml << "<maxUnconvergedFraction>" << xmlEscaped(maximum->dump()) << "</maxUnconvergedFraction>";
     xml
@@ -3888,7 +3904,8 @@ std::string facetInputView(const ProjectJson& project)
         << "</periodicNeighborCount>"
         << "<couplingIterations>" << ProjectJson::integer(control, "couplingIterations", 60) << "</couplingIterations>"
         << "<temperatureTolerance>" << ProjectJson::number(control, "temperatureTolerance", 0.05f) << "</temperatureTolerance>"
-        << "<stabilityCorrection>" << (ProjectJson::boolean(control, "stabilityCorrection", false) ? 1 : 0) << "</stabilityCorrection>"
+        << "<stabilityCorrection>" << (ProjectJson::boolean(control, "stabilityCorrection", true) ? 1 : 0) << "</stabilityCorrection>"
+        << "<heatRoughnessKb>" << ProjectJson::number(control, "heatRoughnessKb", 0.0f) << "</heatRoughnessKb>"  // 2026-12-08 公式统一（规范 §1.23）：缺省开 MOST
         << "<temperatureRelaxation>" << ProjectJson::number(control, "temperatureRelaxation", 0.8f) << "</temperatureRelaxation>"
         << "<spectralAccelerationWidth>" << ProjectJson::number(control, "spectralAccelerationWidth", 100.0f) << "</spectralAccelerationWidth>"
         << "<radiationSolver>" << xmlEscaped(ProjectJson::string(control, "radiationSolver", "traditional")) << "</radiationSolver>"
@@ -3964,13 +3981,14 @@ std::string facetInputView(const ProjectJson& project)
             << "\" type=\"" << xmlEscaped(ProjectJson::string(item, "model", "custom")) << "\">"
             << "<reflectance>" << xmlEscaped(ProjectJson::string(item, "reflectance", "0.2")) << "</reflectance>"
             << "<transmittance>" << xmlEscaped(ProjectJson::string(item, "transmittance", "0")) << "</transmittance>"
-            << "<ref_TIR>" << ProjectJson::number(item, "refTir", 0.05f) << "</ref_TIR>"
+            << "<ref_TIR>" << ProjectJson::number(item, "refTir",
+                   ProjectJson::string(item, "model", "custom") == "BSM" ? 0.045f : 0.025f) << "</ref_TIR>"  // 2026-12-08 参数统一：回退 0.05 → 土壤 0.045 / 其余 0.025
             << "<ref_TIR_wet>" << ProjectJson::number(item, "refTirWet", -1.0f) << "</ref_TIR_wet>"
             << "<tau_TIR>" << ProjectJson::number(item, "tauTir", 0.0f) << "</tau_TIR>"
             << "<Cab>" << ProjectJson::number(params, "Cab", 40) << "</Cab><Cw>" << ProjectJson::number(params, "Cw", .01f)
             << "</Cw><Cdm>" << ProjectJson::number(params, "Cdm", .01f) << "</Cdm><Cs>" << ProjectJson::number(params, "Cs", 0)
             << "</Cs><N>" << ProjectJson::number(params, "N", 1.5f) << "</N><SMC>" << ProjectJson::number(params, "SMC", 25)
-            << "</SMC><BSMBrightness>" << ProjectJson::number(params, "BSMBrightness", .5f) << "</BSMBrightness><BSMlat>"
+            << "</SMC><BSMBrightness>" << ProjectJson::number(params, "BSMBrightness", .25f) << "</BSMBrightness><BSMlat>"  // 2026-12-08 参数统一：回退 0.5 → 0.25
             << ProjectJson::number(params, "BSMlat", 25) << "</BSMlat><BSMlon>" << ProjectJson::number(params, "BSMlon", 45) << "</BSMlon>"
             << "<physicalTextureEnabled>" << (ProjectJson::boolean(physicalTexture, "enabled", false) ? 1 : 0) << "</physicalTextureEnabled>"
             << "<physicalTextureStrength>" << ProjectJson::number(physicalTexture, "strength", 0.2f) << "</physicalTextureStrength>"
@@ -3997,16 +4015,21 @@ std::string facetInputView(const ProjectJson& project)
             << ProjectJson::number(item, "shadedTemperature", 295) << "</shadedTemperature></thermal>";
     // 步骤 6：Biochemistry 段。先写土壤材料的 soilSet（rss、cs、rhos、lambdas、SMC，
     //         method 优先取 control.soilTemperatureMethod）。
+    //         2026-12-08 参数统一：缺字段回退 rss 2000 → 200、cs×rhos 1180×1800 → 1180×1100（=1.298e6）、
+    //         lambdas 1.55（classes.json soil.* 值）。
     xml << "</Thermal><Biochemistry>";
     for (const auto& item : project.materials()) {
         if (ProjectJson::string(item, "type", "Soil") != "Soil") continue;
         const auto params = item.contains("params") ? item["params"] : ProjectJson::Json::object();
         xml << "<property><soilSet name=\"" << xmlEscaped(ProjectJson::string(item, "name", "soilset")) << "\">"
             << "<method>" << ProjectJson::integer(control, "soilTemperatureMethod", ProjectJson::integer(params, "method", 1)) << "</method>"
-            << "<rss>" << ProjectJson::number(params, "rss", 2000) << "</rss><cs>" << ProjectJson::number(params, "cs", 1180)
-            << "</cs><rhos>" << ProjectJson::number(params, "rhos", 1800) << "</rhos><lambdas>"
+            << "<rss>" << ProjectJson::number(params, "rss", 200) << "</rss><cs>" << ProjectJson::number(params, "cs", 1180)
+            << "</cs><rhos>" << ProjectJson::number(params, "rhos", 1100) << "</rhos><lambdas>"
             << ProjectJson::number(params, "lambdas", 1.55f) << "</lambdas><SMC>" << ProjectJson::number(params, "SMC", 25)
-            << "</SMC></soilSet></property>";
+            // 2026-12-08 公式统一（规范 §1.14、§1.16）：θs 与方法选择（缺省 sellers / johansen；写 constant 用材质常数）。
+            << "</SMC><Satwater>" << ProjectJson::number(params, "Satwater", .45f) << "</Satwater><rssMethod>"
+            << xmlEscaped(ProjectJson::string(params, "rssMethod", "sellers")) << "</rssMethod><thermalMethod>"
+            << xmlEscaped(ProjectJson::string(params, "thermalMethod", "johansen")) << "</thermalMethod></soilSet></property>";
     }
     for (const auto& item : project.materials()) {
         // 步骤 7：逐材料写 surfaceEnergy（FacetEB 的能量平衡参数）。依材料类别分支：
@@ -4018,8 +4041,9 @@ std::string facetInputView(const ProjectJson& project)
         const bool water=!pv && ProjectJson::string(item,"type")=="Water";
         // A thin leaf stores about 0.2 kg m-2 of water: ~1000 J m-2 K-1.
         // A water facet stores its mixed layer: heatCapacity (J m-3 K-1) x mixingDepth.
+        // 2026-12-08 参数统一：缺 mixingDepth 时回退 0.5 → 2 m（新建工程 water_set 的值）。
         const float waterCapacity = water
-            ? ProjectJson::number(p,"heatCapacity",4186000.0f)*std::max(0.01f,ProjectJson::number(p,"mixingDepth",.5f)) : 0.0f;
+            ? ProjectJson::number(p,"heatCapacity",4186000.0f)*std::max(0.01f,ProjectJson::number(p,"mixingDepth",2.0f)) : 0.0f;
         // 缺省单位面积热容（J m-2 K-1）：光伏 12000、叶片 1000、水体按上式混合层热容、其余 60000。
         const float defaultHeatCapacity = pv ? 12000.0f : leaf ? 1000.0f : water ? waterCapacity : 60000.0f;
         xml << "<surfaceEnergy name=\"" << xmlEscaped(ProjectJson::string(item,"name")) << "\">"
@@ -4029,7 +4053,9 @@ std::string facetInputView(const ProjectJson& project)
             << "<gamma>" << ProjectJson::number(p,"gamma",-.0035f) << "</gamma>"
             << "<bifaciality>" << ProjectJson::number(p,"bifaciality",0) << "</bifaciality>"
             << "<heatCapacityPerArea>" << ProjectJson::number(p,"heatCapacityPerArea",defaultHeatCapacity) << "</heatCapacityPerArea>"
-            << "<convectiveScale>" << ProjectJson::number(p,"convectiveScale",1) << "</convectiveScale>";
+            << "<convectiveScale>" << ProjectJson::number(p,"convectiveScale",1) << "</convectiveScale>"
+            // 2026-12-08 公式统一（规范 §1.7）：可选 DOE-2 粗糙度系数 R_f（0 = 按材质类别缺省）。
+            << "<roughnessMultiplier>" << ProjectJson::number(p,"roughnessMultiplier",0) << "</roughnessMultiplier>";
         if (water)
             xml << "<water>1</water><waterRss>" << std::max(0.0f,ProjectJson::number(p,"rss",0)) << "</waterRss>"
                 << "<evaporationCoefficient>" << std::clamp(ProjectJson::number(p,"evaporationCoefficient",1),0.0f,1.0f)
@@ -4043,11 +4069,14 @@ std::string facetInputView(const ProjectJson& project)
         // Building wall/roof slab: only written for wallMode "wall" (shell = old thin facet).
         if (!pv && !leaf && !water && ProjectJson::string(item,"energyModel")!="membrane" &&
             ProjectJson::string(p,"wallMode","shell")=="wall") {
-            xml << "<wallMode>wall</wallMode><thickness>" << ProjectJson::number(p,"thickness",.2f) << "</thickness>"
-                << "<lambdas>" << ProjectJson::number(p,"lambdas",1.4f) << "</lambdas>"
-                << "<rhos>" << ProjectJson::number(p,"rhos",2300) << "</rhos><cs>" << ProjectJson::number(p,"cs",880) << "</cs>"
-                << "<indoorTemperature>" << ProjectJson::number(p,"indoorTemperature",22) << "</indoorTemperature>"
-                << "<indoorHeatTransferCoefficient>" << ProjectJson::number(p,"indoorHeatTransferCoefficient",8)
+            // 2026-12-08 参数统一：墙体缺字段回退改为城市 T5（urban_spec.h）同一套：厚度 0.2 → 0.5 m、
+            // 导热率 1.4 → 1.5、体积热容 2300×880=2.024e6 → 1000×1000=1.0e6 J m-3 K-1、室内 22 → 24 ℃（297.15 K）；
+            // 室内换热系数 8 不变（城市侧无对应参数）。
+            xml << "<wallMode>wall</wallMode><thickness>" << ProjectJson::number(p,"thickness",.5f) << "</thickness>"
+                << "<lambdas>" << ProjectJson::number(p,"lambdas",1.5f) << "</lambdas>"
+                << "<rhos>" << ProjectJson::number(p,"rhos",1000) << "</rhos><cs>" << ProjectJson::number(p,"cs",1000) << "</cs>"
+                << "<indoorTemperature>" << ProjectJson::number(p,"indoorTemperature",24) << "</indoorTemperature>"
+                << "<indoorHeatTransferCoefficient>" << ProjectJson::number(p,"indoorHeatTransferCoefficient",7.69f)  /* 2026-12-08 公式统一（规范 §1.18）：缺省 8 → 7.69 */
                 << "</indoorHeatTransferCoefficient>";
             // Layered construction (outer to inner): "t k rho cp;" per layer.
             if (p.contains("layers") && p["layers"].is_array() && !p["layers"].empty()) {
@@ -4169,7 +4198,7 @@ std::string facetInputView(const ProjectJson& project)
                 << "<kV>" << ProjectJson::number(p,"kV",.6396f) << "</kV>"
                 << "<Rdparam>" << ProjectJson::number(p,"Rdparam",.015f) << "</Rdparam>"
                 << "<stressfactor>" << ProjectJson::number(p,"stressfactor",1) << "</stressfactor>"
-                << "<Tcor>" << ProjectJson::number(p,"Tcor",0) << "</Tcor>"
+                << "<Tcor>" << ProjectJson::number(p,"Tcor",1) << "</Tcor>"  // 2026-12-08 参数统一：回退 0 → 1（温度修正开）
                 << "<Tyear>" << ProjectJson::number(p,"Tyear",25) << "</Tyear>"
                 << "<beta>" << ProjectJson::number(p,"beta",.507f) << "</beta>"
                 << "<qLs>" << ProjectJson::number(p,"qLs",1) << "</qLs>"
@@ -4227,7 +4256,7 @@ std::string facetInputView(const ProjectJson& project)
     //          缺省值（dTime 1800、纬度 40、经度 116、年 2019、时区 8）沿用旧工程设置。
     xml << "</Biochemistry></Attribute><Meteorology>"
         << "<filePath>" << xmlEscaped(project.meteorologyPath().string()) << "</filePath>"
-        << "<referenceHeight>" << ProjectJson::number(meteo, "z", 10) << "</referenceHeight>";
+        << "<referenceHeight>" << ProjectJson::number(meteo, "z", 15) << "</referenceHeight>";  // 2026-12-08 参数统一：回退 10 → 15 m
     // Initial soil temperature only when the project sets a number. Absent or
     // null Tsold leaves the tag out, and FacetEB starts the ground from the
     // first meteorological air temperature (the documented default).
@@ -4240,8 +4269,11 @@ std::string facetInputView(const ProjectJson& project)
         << "<Latitude>" << ProjectJson::number(meteo, "latitude", 40) << "</Latitude>"
         << "<Longitude>" << ProjectJson::number(meteo, "longitude", 116) << "</Longitude>"
         << "<Year>" << ProjectJson::integer(meteo, "year", 2019) << "</Year>"
-        << "<TimeZone>" << ProjectJson::number(meteo, "timezone", 8) << "</TimeZone>"
-        << "</Meteorology></HiStreamProject>";
+        << "<TimeZone>" << ProjectJson::number(meteo, "timezone", 8) << "</TimeZone>";
+    // 2026-12-08 公式统一（规范 §1.20）：可选工程海拔 meteo.elevation（m，SPA 视差用）；未给出时 SPA 用 0 m。
+    if (const auto elevation = meteo.find("elevation"); elevation != meteo.end() && elevation->is_number())
+        xml << "<Elevation>" << ProjectJson::number(meteo, "elevation", 0) << "</Elevation>";
+    xml << "</Meteorology></HiStreamProject>";
     return xml.str();
 }
 
@@ -4531,7 +4563,7 @@ void loadSurfaceParameters(const std::string& xml,
         };
         material.bsm = {
             xmlFloat(spectral, "SMC", 25.0f),
-            xmlFloat(spectral, "BSMBrightness", 0.5f),
+            xmlFloat(spectral, "BSMBrightness", 0.25f),  // 2026-12-08 参数统一：回退 0.5 → 0.25
             xmlFloat(spectral, "BSMlat", 25.0f),
             xmlFloat(spectral, "BSMlon", 45.0f)
         };
@@ -4652,6 +4684,22 @@ void loadSoilParameters(const std::string& xml,
         xmlFloat(soil, "SMC", surface.soilMoisture);
     surface.soilMoisture = std::clamp(
         moisture > 1.0f ? moisture * 0.01f : moisture, 0.0f, 1.0f);
+    // 2026-12-08 公式统一（规范 §1.14、§1.16）：缺省 Sellers 土壤表面阻抗与 Johansen 热物性（与 st 相同的共用库函数），
+    // 土壤含水量在一次运行内不变，所以在读入时一次算好，后续 rss、λ、c·ρ 的所有使用点（CPU、GPU、方法 1/2）自动一致。
+    // rssMethod = constant / thermalMethod = constant 时保留材质常数（可选方法）。θs 取 Satwater（缺省 0.45）。
+    const float saturated = xmlFloat(soil, "Satwater", surface.saturatedMoisture);
+    surface.saturatedMoisture = std::clamp(saturated > 1.0f ? saturated * 0.01f : saturated, 0.05f, 1.0f);
+    surface.soilResistanceSellers = !equalIgnoringCase(trim(firstXmlTag(soil, "rssMethod")), "constant");
+    surface.soilThermalJohansen = !equalIgnoringCase(trim(firstXmlTag(soil, "thermalMethod")), "constant");
+    if (surface.soilResistanceSellers)
+        surface.surfaceResistance = static_cast<float>(
+            stream::unified::sellersSoilResistance(surface.soilMoisture, surface.saturatedMoisture));
+    if (surface.soilThermalJohansen) {
+        const auto thermal = stream::unified::johansenSoilThermal(surface.saturatedMoisture, surface.soilMoisture);
+        surface.thermalConductivity = static_cast<float>(thermal.conductivity);
+        // 比热保持材质值，密度换算使 c·ρ = Johansen 体积热容（所有使用点都用乘积 c·ρ）。
+        surface.density = static_cast<float>(thermal.volumetricCapacity / std::max(1.0f, surface.specificHeat));
+    }
 }
 
 // 模块：从输入 XML 组装 FacetRTParameters（波段、天空温度、求解器类型、地物与背景表面参数）。
@@ -4875,9 +4923,9 @@ ShortwaveSpectrum loadShortwaveSpectrum(
 //       （W m-2 nm-1；热红外波段保持 0，天空由 skyTemperature 给出）。
 // FacetRT illumination. Without light settings (OBJ input, or XML without
 // directScatteringRatio/Esun/Esky) the historical 700 W m-2 beam-normal and
-// 50 W m-2 sky are kept. Otherwise the same Esun/Esky shapes and
-// directScatteringRatio as FacetEB are used with the historical horizontal
-// total for this sun (700 cos + 50 W m-2; optical outputs are normalized, so
+// 50 W m-2 sky are kept as the direct/diffuse split. Otherwise the same Esun/Esky shapes and
+// directScatteringRatio as FacetEB are used with the Haurwitz clear-sky horizontal
+// total for this sun (2026-12-08 参数统一，原 700 cos + 50 W m-2; optical outputs are normalized, so
 // only the direct/diffuse split and the spectral shape matter). Direct light
 // lost to low sun or the beam cap is returned to the sky diffuse.
 void configureFacetRTLight(const std::string& xml, const std::filesystem::path& inputPath,
@@ -4900,9 +4948,11 @@ void configureFacetRTLight(const std::string& xml, const std::filesystem::path& 
     const size_t samples = spectrum.sampleCount();
     if (samples < 2U) return;
     const float cosine = std::max(0.0f, sunDirection(scene).y);
-    // 水平面总辐照：沿用历史取值 kBeamNormalIrradiance·cosθs + 0.5·kSkyDiffuseIrradiance；
-    // 光学输出已归一，因此只有直射/漫射比例与谱形有影响。
-    const float total = kBeamNormalIrradiance * cosine + kSkyDiffuseIrradiance * 0.5f;
+    // 水平面总辐照：2026-12-08 参数统一，改用 Haurwitz 晴空值（原历史取值 kBeamNormalIrradiance·cosθs +
+    // 0.5·kSkyDiffuseIrradiance = 700·cos + 50）；光学输出已归一，因此只有直射/漫射比例与谱形有影响。
+    // 太阳在地平线或以下时 Haurwitz 为 0：保留 Scene 的宽带缺省照明（与原夜间只有天空漫射的结果相当），不中止。
+    const float total = clearSkyGlobalShortwave(cosine);
+    if (!(total > 0.0f)) return;
     const float directIntegral = spectrum.integrate(spectrum.direct, 0U, samples - 1U);
     const float diffuseIntegral = spectrum.integrate(spectrum.diffuse, 0U, samples - 1U);
     const float normalFactor = directHorizontalToNormal(total, directIntegral, cosine);
@@ -5435,7 +5485,7 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                 if (!material.vegetation && (componentType == "Water" || (componentType.empty() && !waterBlock.empty()))) {
                     material.water = true;
                     material.heatCapacityPerArea = xmlFloat(waterBlock, "heatCapacity", 4186000.0f) *
-                        std::max(0.01f, xmlFloat(waterBlock, "mixingDepth", 0.5f));
+                        std::max(0.01f, xmlFloat(waterBlock, "mixingDepth", 2.0f));  // 2026-12-08 参数统一：回退 0.5 → 2 m
                     material.surfaceResistance = std::max(0.0f, xmlFloat(waterBlock, "rss", 0.0f));
                     material.evaporationCoefficient = std::clamp(xmlFloat(waterBlock, "evaporationCoefficient", 1.0f), 0.0f, 1.0f);
                     readWaterInitial(waterBlock, material);
@@ -5451,6 +5501,7 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                 material.pvBifaciality=xmlFloat(physical,"bifaciality",0);
                 material.heatCapacityPerArea=xmlFloat(physical,"heatCapacityPerArea",60000);
                 material.convectiveScale=xmlFloat(physical,"convectiveScale",1);
+                material.roughnessMultiplier=std::max(0.0f,xmlFloat(physical,"roughnessMultiplier",0));
                 material.water=xmlFloat(physical,"water",0)>0.5f && !material.vegetation && !material.photovoltaic;
                 if(material.water) {
                     material.surfaceResistance=std::max(0.0f,xmlFloat(physical,"waterRss",0));
@@ -5479,7 +5530,7 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                     leaf.kV=std::max(0.0f,xmlFloat(physical,"kV",leaf.kV));
                     leaf.rdParam=std::max(0.0f,xmlFloat(physical,"Rdparam",leaf.rdParam));
                     leaf.stressFactor=std::clamp(xmlFloat(physical,"stressfactor",1),0.0f,1.0f);
-                    leaf.temperatureCorrection=xmlFloat(physical,"Tcor",0)>0.5f?1:0;
+                    leaf.temperatureCorrection=xmlFloat(physical,"Tcor",1)>0.5f?1:0;  // 2026-12-08 参数统一：缺标签回退 0 → 1
                     leaf.annualTemperature=xmlFloat(physical,"Tyear",leaf.annualTemperature);
                     leaf.beta=xmlFloat(physical,"beta",leaf.beta);
                     leaf.qLs=xmlFloat(physical,"qLs",leaf.qLs);
@@ -5528,12 +5579,15 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                             slab.layers[slab.layerCount++] = {thickness, conductivity, density * specificHeat};
                         }
                     } else {
-                        slab.layers[0].thickness = xmlFloat(wallBlock, "thickness", .2f);
-                        slab.layers[0].conductivity = xmlFloat(wallBlock, "lambdas", 1.4f);
-                        slab.layers[0].volumetricCapacity = double(xmlFloat(wallBlock, "rhos", 2300)) * xmlFloat(wallBlock, "cs", 880);
+                        // 2026-12-08 参数统一：单层墙缺字段回退 0.5 m / 1.5 / 1000×1000=1.0e6（原 0.2 m / 1.4 / 2300×880）。
+                        slab.layers[0].thickness = xmlFloat(wallBlock, "thickness", .5f);
+                        slab.layers[0].conductivity = xmlFloat(wallBlock, "lambdas", 1.5f);
+                        slab.layers[0].volumetricCapacity = double(xmlFloat(wallBlock, "rhos", 1000)) * xmlFloat(wallBlock, "cs", 1000);
                     }
-                    slab.indoorK = double(xmlFloat(wallBlock, "indoorTemperature", 22)) + 273.15;
-                    slab.indoorCoefficient = xmlFloat(wallBlock, "indoorHeatTransferCoefficient", 8);
+                    // 室内温度回退 22 → 24 ℃（= 297.15 K，城市 T5 缺省）；室内换热系数 8 不变（城市侧无此参数）。
+                    slab.indoorK = double(xmlFloat(wallBlock, "indoorTemperature", 24)) + 273.15;
+                    // 2026-12-08 公式统一（规范 §1.18）：缺省 h_in 8 → 7.69 W m-2 K-1（ISO 6946）。
+                    slab.indoorCoefficient = xmlFloat(wallBlock, "indoorHeatTransferCoefficient", 7.69f);
                     slab.validate();
                     material.wall = true;
                 }
@@ -6003,13 +6057,19 @@ try {
     const bool saveProcess = saveRadiationProcess || saveEnergyProcess;
     // 耦合迭代控制：stabilityCorrection（稳定度修正开关）、couplingIterations（1–100，缺省 60）、
     // temperatureTolerance（K，缺省 0.05）、temperatureRelaxation（松弛系数 0.05–1，缺省 0.8）。
-    const bool stabilityCorrection = xmlFloat(xml, "stabilityCorrection", 0.0f) > 0.5f;
+    // 2026-12-08 公式统一（规范 §1.23）：MOST 稳定度修正缺省开（原缺省 0 = 中性）；显式 0 关闭。
+    const bool stabilityCorrection = xmlFloat(xml, "stabilityCorrection", 1.0f) > 0.5f;
     const auto urbanCanyon = firstXmlTag(xml, "urbanBuildingHeight").empty() &&
         firstXmlTag(xml, "urbanStreetWidth").empty() ? urban::Canyon{} : urban::canyonGeometry(
-            xmlFloat(xml, "urbanBuildingHeight", 0), xmlFloat(xml, "urbanStreetWidth", 0));
+            xmlFloat(xml, "urbanBuildingHeight", 0), xmlFloat(xml, "urbanStreetWidth", 0),
+            xmlFloat(xml, "urbanPlanAreaIndex", -1), xmlFloat(xml, "urbanFrontalAreaIndex", -1));
     const uint32_t maximumCouplingIterations = static_cast<uint32_t>(std::clamp(
         static_cast<int>(std::lround(xmlFloat(xml, "couplingIterations", 60.0f))),
         1, 100));
+    // 2026-12-08 收敛控制（不改物理公式）：开 MOST 时，couplingIterations 轮内没有闭合的节点再迭代至多同样轮数，
+    // 这一阶段冻结各柱 1/L（w* 照常更新），只闭合温度——与 STREAM 括号法回退“先在冻结的 1/L 下闭合温度”同一做法
+    // （FacetEB 每柱一个 1/L，不再逐柱二分）。预算内闭合的节点与关 MOST 的节点不受影响。
+    const uint32_t couplingLimit = maximumCouplingIterations * (stabilityCorrection ? 2U : 1U);
     const float temperatureTolerance = std::clamp(
         xmlFloat(xml, "temperatureTolerance", 0.05f), 0.001f, 10.0f);
     const float temperatureRelaxation = std::clamp(
@@ -6067,8 +6127,9 @@ try {
     const float longitude = std::clamp(xmlFloat(xml, "Longitude", 116.0f), -180.0f, 180.0f);
     const int calendarYear = std::clamp(static_cast<int>(std::lround(xmlFloat(xml, "Year", 2019.0f))), -2000, 6000);
     const double timeZoneHours = std::clamp(xmlFloat(xml, "TimeZone", 8.0f), -18.0f, 18.0f);
+    // 2026-12-08 参数统一：天空等效温度有效范围 150–350 → 100–400 K（与 FacetRT 路径一致），缺省 250 K。
     const float skyTemperature = std::clamp(
-        xmlFloat(xml, "skyTemperature", 250.0f), 150.0f, 350.0f);
+        xmlFloat(xml, "skyTemperature", 250.0f), 100.0f, 400.0f);
     const float directShortwaveFraction = std::clamp(
         xmlFloat(xml, "directScatteringRatio", 0.8f), 0.0f, 1.0f);
     // 读取辐射参数与短波光谱；光谱直射/散射比例由 directScatteringRatio 给定（缺省 0.8）。
@@ -6198,8 +6259,12 @@ try {
 
     // 作用：用 NREL SPA 算法按该节点时刻、经纬度、时区、气压和气温计算太阳天顶角/方位角（度），
     // 写入 scene.sunZenith / scene.sunAzimuth。
-    // 说明：秒数取最近整秒并封顶 86399，与 VoxelEB 一致，避免日期进位；海拔固定 100 m（SPA 输入，
-    // 其取值依据待核对）；气压下限 100。
+    // 说明：秒数取最近整秒并封顶 86399，与 VoxelEB 一致，避免日期进位；海拔取工程海拔，未给出时 0 m；气压下限 100。
+    const double siteElevation = [&]() {
+        const float value = xmlFloat(xml, "Elevation", std::numeric_limits<float>::quiet_NaN());
+        return std::isfinite(value) && value > -500.0f && value < 9000.0f ? double(value)
+                                                                          : std::numeric_limits<double>::quiet_NaN();
+    }();
     const auto updateSolarPosition = [&](const MeteoStep& step) {
         int month = 1;
         int day = 1;
@@ -6221,7 +6286,9 @@ try {
         data.delta_t = Utils::calculateDeltaT(data.year, data.month);
         data.longitude = longitude;
         data.latitude = latitude;
-        data.elevation = 100.0;
+        // 2026-12-08 公式统一（规范 §1.20）：海拔原固定 100 m；改为工程海拔（<Elevation>，来自 meteo.elevation）
+        // 有效时用它，否则 0 m（与 VoxelEB geometry.cpp 相同；SPA 中海拔只进视差，影响 < 1e-5°）。
+        data.elevation = std::isfinite(siteElevation) ? siteElevation : 0.0;
         // SPA 只用气压/气温做折射修正：夹到其有效范围，单位问题不再让节点失败（2026-12-05）。
         data.pressure = std::clamp(std::isfinite(step.pressure) ? step.pressure : 1013.25f, 100.0f, 5000.0f);
         data.temperature = std::clamp(std::isfinite(step.airTemperature) ? step.airTemperature : 15.0f, -90.0f, 70.0f);
@@ -6475,14 +6542,15 @@ try {
         float ground{std::numeric_limits<float>::infinity()};
         float lai{}, height{}, leafWidth{0.1f};
     };
-    // 参考高度 referenceHeight（m，下限 0.5，缺省 10）与大气 CO2 浓度 carbonDioxide（限幅 100–2000，缺省 380，
-    // 单位按 ppm，待核对）；initialSoilTemperature 仅在 150–400 K 内才采用，否则取首个气象气温。
-    const float referenceHeight = std::max(0.5f, xmlFloat(xml, "referenceHeight", 10.0f));
+    // 参考高度 referenceHeight（m，下限 0.5，缺省 15）与大气 CO2 浓度 carbonDioxide（限幅 100–2000，缺省 380，
+    // 单位按 ppm，待核对）；initialSoilTemperature 仅在 175–380 K 内才采用，否则取首个气象气温。
+    // 2026-12-08 参数统一：参考高度回退 10 → 15 m；Tsold 有效范围 150–400 → 175–380 K（与 VoxelEB、牛顿限幅一致）。
+    const float referenceHeight = std::max(0.5f, xmlFloat(xml, "referenceHeight", 15.0f));
     const float carbonDioxide = std::clamp(xmlFloat(xml, "carbonDioxide", 380.0f), 100.0f, 2000.0f);
     // Configured initial soil temperature Tsold [K]; ground surfaces start there.
     const float configuredSoilTemperature = xmlFloat(xml, "initialSoilTemperature", -1.0f);
     const bool hasInitialSoilTemperature =
-        configuredSoilTemperature >= 150.0f && configuredSoilTemperature <= 400.0f;
+        configuredSoilTemperature >= kSurfaceTemperatureMin && configuredSoilTemperature <= kSurfaceTemperatureMax;
     runIndex.value["initialSoilTemperature"] = hasInitialSoilTemperature
         ? ProjectJson::Json{{"source", "configured"}, {"value_K", configuredSoilTemperature}}
         : ProjectJson::Json{{"source", "first meteorological air temperature"}};
@@ -6536,6 +6604,12 @@ try {
     }
     std::vector<CanopyAerodynamics> columnAerodynamics(columns.size());
     std::vector<double> columnInverseL(columns.size(), 0.0);
+    // 2026-12-08 公式统一（规范 §1.3、§1.4）：柱平均显热（Yang 2008 kB⁻¹ 的 T* 用，与 1/L 同一来源）与场景 Deardorff w*
+    // （场景平均显热，上一轮迭代值，0.5 欠松弛；跨节点保留，与 1/L 相同）。
+    std::vector<double> columnSensible(columns.size(), 0.0);
+    double sceneConvectiveVelocity = 0.0;
+    // 裸地 kB⁻¹ 的显式覆盖（control.heatRoughnessKb > 0；缺省 0 = 按 Yang 2008 公式）。
+    const double heatRoughnessKbOverride = std::max(0.0f, xmlFloat(xml, "heatRoughnessKb", 0.0f));
     std::vector<double> facetAreas(scene.facetCount());
     for (uint32_t f = 0; f < scene.facetCount(); ++f) facetAreas[f] = facetArea(scene, f);
     // 集总热质量体：同一 lumpedGroup 的所有面元共享一个内部节点温度（单一容量与导热系数），
@@ -6830,6 +6904,7 @@ try {
     std::vector<UrbanSurface> urbanSurfaces;
     std::vector<std::pair<size_t, double>> canyonFaces;
     double canyonRoadArea = 0, canyonSurfaceArea = 0;
+    double urbanPlanAreaIndex = -1.0, urbanFrontalAreaIndex = -1.0;  // < 0：未推出（λp 回退 0.3，λf = λp）
     if (urbanCanyon) {
         urbanSurfaces.resize(scene.facetCount());
         std::vector<bool> roofAbove(columns.size());
@@ -6885,6 +6960,21 @@ try {
                 if (ground) canyonRoadArea += area;
             }
         }
+        // 2026-12-08 公式统一（规范 §1.6）：Macdonald 的 λp、λf 由场景几何推出（工程显式给出时用工程值）：
+        // λp = 有屋顶覆盖的柱数 / 总柱数；λf = Σ 墙面积·½(|n_x| + |n_z|)·½ / 场景平面积
+        // （风向未知取 x、z 两立面平均；每栋建筑迎风、背风两面各计一次，故再乘 ½）。无屋顶时 λp 回退 0.3。
+        const double roofColumns = static_cast<double>(std::count(roofAbove.begin(), roofAbove.end(), true));
+        if (urbanCanyon.planAreaIndex > 0.0) urbanPlanAreaIndex = urbanCanyon.planAreaIndex;
+        else if (roofColumns > 0.0) urbanPlanAreaIndex = std::clamp(roofColumns / double(columns.size()), 0.01, 0.95);
+        double frontal = 0.0;
+        for (uint32_t f = 0; f < scene.leafFacetCount; ++f) {
+            if (urbanSurfaces[f] != UrbanSurface::Wall) continue;
+            const auto& normal = scene.vertices[size_t(f) * 3U].normal;
+            frontal += facetArea(scene, f) * 0.5 * (std::abs(normal[0]) + std::abs(normal[2])) * 0.5;
+        }
+        const double planArea = double(columnExtentX) * double(columnExtentZ);
+        if (urbanCanyon.frontalAreaIndex > 0.0) urbanFrontalAreaIndex = urbanCanyon.frontalAreaIndex;
+        else if (frontal > 0.0 && planArea > 0.0) urbanFrontalAreaIndex = frontal / planArea;
     }
     const auto urbanSurface = [&](uint32_t f) {
         return urbanCanyon ? urbanSurfaces[f] : UrbanSurface::Other;
@@ -7465,64 +7555,110 @@ try {
             }
         }
 
-        // 步骤 B：节点气象量。长波下行缺测（<=0）时用天空等效温度的黑体辐射代替；
-        // 气温限幅在 [220, 340] K；气压（hPa）下限 100；空气密度用湿空气（虚温）ρ = p(1 − 0.378 e/p)/(287.05·T)。
-        // 空气动力学导热 = 5.8 + 4.1·sqrt(风速)（W m-2 K-1，风速下限 0.1 m s-1），
-        // 阻抗 ra = ρ·cp/导热（cp = physconst::kAirHeatCapacity = 1004 J kg-1 K-1）。
+        // 步骤 B：节点气象量。气温限幅在 [220, 340] K；气压（hPa）下限 100；空气密度用湿空气（虚温）
+        // ρ = p(1 − 0.378 e/p)/(287.05·T)。
+        // 2026-12-08 公式统一（规范 §1.11）：长波下行缺测（<=0）时不再用固定 250 K 天空温度（σ·250⁴ ≈ 221 W m-2），
+        // 改为晴空回退：有水汽压时 Prata 1996，否则 Swinbank（共用库 clearSkyLongwave）。工程的 skyTemperature
+        // 只用于无气象的 FacetRT 模式（L↓ = σT_sky⁴）。
+        // 2026-12-08 公式统一（规范 §1.7）：删除物体经验换热系数 5.8 + 4.1√U，改为 DOE-2（见 objectExchange）。
         shortwaveDone = Clock::now();
-        const float skyLongwave = meteo.longwave > 0.0f
-            ? meteo.longwave
-            : kStefanBoltzmann * std::pow(skyTemperature, 4.0f);
+        namespace ue = stream::unified;
+        (void)skyTemperature;
         const float airTemperature =
             std::clamp(meteo.airTemperature + 273.15f, 220.0f, 340.0f);
-        const float aerodynamicConductance =
-            5.8f + 4.1f * std::sqrt(std::max(0.1f, meteo.windSpeed));
+        const float skyLongwave = meteo.longwave > 0.0f
+            ? meteo.longwave
+            : static_cast<float>(ue::clearSkyLongwave(
+                  std::isfinite(meteo.vaporPressure) && meteo.vaporPressure >= 0.0f ? meteo.vaporPressure : -1.0f,
+                  airTemperature));
         const float airPressure = std::max(100.0f, meteo.pressure);
         // 2026-11-28 stream-engine / STREAM 统一：湿空气密度 ρ = p(1 − 0.378 e/p)/(R_d T)（虚温形式，
         // 与 STREAM energy.cpp airDensity、VoxelEB global.glsl RHOA 相同；原为干空气 p/(R_d T)）。
         const float airDensity = airPressure * 100.0f *
             (1.0f - 0.378f * std::max(0.0f, meteo.vaporPressure) / airPressure) /
             (static_cast<float>(physconst::kDryAirGasConstant) * airTemperature);
-        const urban::Exchange urbanExchange = urbanCanyon ? urban::neutralExchange(
-            urbanCanyon, referenceHeight, meteo.windSpeed, airDensity * physconst::kAirHeatCapacity) : urban::Exchange{};
+        const double rhoCpAir = double(airDensity) * physconst::kAirHeatCapacity;
+        // 空气运动黏度 ν(T, p)（kB⁻¹、Charnock 用；p 换成 Pa）。
+        const double airViscosity = ue::airKinematicViscosity(double(airTemperature), double(airPressure) * 100.0);
+        // 2026-12-08 公式统一（规范 §1.3）：所有组分的参考风为 Deardorff 有效风速 U_eff = hypot(max(U, 0.05), w*)，
+        // w* 由场景平均显热给出（sceneConvectiveVelocity，耦合迭代中更新）。
+        const auto effectiveWind = [&]() {
+            return ue::effectiveWind(double(meteo.windSpeed), sceneConvectiveVelocity);
+        };
+        // 2026-12-08 公式统一（规范 §1.6、§1.7）：城市街谷改为 Macdonald d/z0 + Masson U_can；墙/屋面 DOE-2，路面对数律 + Kanda。
+        urban::Exchange urbanExchange{};
+        const auto updateUrbanExchange = [&]() {
+            if (urbanCanyon)
+                urbanExchange = urban::macdonaldExchange(urbanCanyon, urbanPlanAreaIndex, urbanFrontalAreaIndex,
+                    referenceHeight, effectiveWind(), rhoCpAir, 0.0, airViscosity);
+        };
+        updateUrbanExchange();
         float canyonAir = airTemperature;
-        // Wall / road exchange coefficient with the convective velocity (SURFEX eq. 3.23); starts neutral and is
-        // relaxed towards the flux-dependent value every coupling iteration (updateUrbanAir).
-        double canyonSurfaceH = urbanExchange.surface;
+        // Road exchange coefficient rho cp / ra_road (log law + Kanda, U_can); refreshed with w* every coupling iteration.
+        double canyonSurfaceH = urbanExchange.road;
         double canyonConvectiveVelocity = 0.0;
-        // Change of the canyon air temperature (in units of 0.02 K) and of the wall/road coefficient (in units of
-        // 0.2 %) in the last update, the larger of the two: a node is not converged while this exceeds 1.
+        // Change of the canyon air temperature (in units of 0.02 K) in the last update: a node is not converged
+        // while this exceeds 1.
         double urbanCanyonChange = 0.0;
-        const float aerodynamicResistance = airDensity * kAirCp /
-            std::max(0.1f, aerodynamicConductance);
-        // 步骤 C：节点级对流/接触辅助量（下面 3 个 lambda）：objectConvectiveScale（船体相对风）、
-        // facetConvectiveScale（车辆面元用车速的相对风，否则同船体）、waterContact（浸没面元的
-        // 总显热导热与参考温度）。三者的结果都作为 GPU 参数 P[3]、P[30]、P[31] 的来源。
-        // Ship hulls (energy.comp P[3]): the forced-convection coefficient at the
-        // relative wind |u_wind - v_ship| as a multiplier of the material
-        // convective scale; speed 0 keeps the material value. Without a heading
-        // and wind direction the wind is taken perpendicular to the course,
-        // sqrt(u^2 + v^2); with them u^2 + v^2 + 2 u v cos(heading - wind from).
-        const auto objectConvectiveScale = [&](const SurfaceParameters& s) {
-            if (!(s.shipSpeed > 0)) return s.convectiveScale;
-            const float squared = s.shipWindCosine == 0.0f ? meteo.windSpeed * meteo.windSpeed + s.shipSpeed * s.shipSpeed
-                : meteo.windSpeed * meteo.windSpeed + s.shipSpeed * s.shipSpeed +
-                    2.0f * meteo.windSpeed * s.shipSpeed * s.shipWindCosine;
-            const float relative = std::sqrt(std::max(0.0f, squared));
-            return s.convectiveScale * (5.8f + 4.1f * std::sqrt(std::max(0.1f, relative))) / aerodynamicConductance;
+        // 步骤 C：物体面元的对流换热（规范 §1.7 DOE-2；§1.19 水面对数律 + Charnock）。逐面元预先求不随表面温度
+        // 变化的量：面心高度的局地风 V（参考风 U_eff 按所在柱的 d、z0 与 1/L 的对数廓线换到面心离地高度；
+        // 船体/车辆为相对风 |u − v|；城市墙为 U_can、屋面为屋顶风）、换热面的倾角余弦 cosΣ、面数（墙板/水面 1，
+        // 薄壳 2）、粗糙度系数 R_f；水面直接给出导热 ρcp/ra_water。fe 的气象无风向，exposure 一律取迎/背风平均。
+        // 这些量也是 GPU 的输入 I[4]（V 或水面导热）、I[5]（cosΣ）、P[10]（R_f）。
+        std::vector<float> objectWind(scene.leafFacetCount, float(ue::kMinWind));
+        std::vector<float> objectCosine(scene.leafFacetCount, 0.0f);
+        std::vector<float> objectWaterConductance(scene.leafFacetCount, 0.0f);
+        const auto roughnessOf = [&](const SurfaceParameters& s) {
+            if (s.roughnessMultiplier > 0.0f) return double(s.roughnessMultiplier);
+            if (s.photovoltaic || s.vehiclePart == 2) return ue::kRoughnessVerySmooth;     // 玻璃
+            if (s.vehiclePart != 0 || s.shipSpeed > 0.0f || s.waterline) return ue::kRoughnessSmooth;  // 金属
+            return ue::kRoughnessMediumRough;                                               // 混凝土/砖/一般物体
         };
-        // Facets of a vehicle instance use the vehicle's own speed / course
-        // (body material cabin parameters), same relative-wind rule as the ship.
-        const auto facetConvectiveScale = [&](uint32_t facet, const SurfaceParameters& s) {
-            const SurfaceParameters* body = facet < scene.leafFacetCount ? facetConvectiveScaleVehicle(facet) : nullptr;
-            if (!body) return objectConvectiveScale(s);
-            const float squared = body->vehicleWindCosine == 0.0f
-                ? meteo.windSpeed * meteo.windSpeed + body->vehicleSpeed * body->vehicleSpeed
-                : meteo.windSpeed * meteo.windSpeed + body->vehicleSpeed * body->vehicleSpeed +
-                    2.0f * meteo.windSpeed * body->vehicleSpeed * body->vehicleWindCosine;
-            const float relative = std::sqrt(std::max(0.0f, squared));
-            return s.convectiveScale * (5.8f + 4.1f * std::sqrt(std::max(0.1f, relative))) / aerodynamicConductance;
+        const auto relativeWind = [&](uint32_t facet, const SurfaceParameters& s, double v) {
+            const SurfaceParameters* body = facetConvectiveScaleVehicle(facet);
+            const double speed = body ? body->vehicleSpeed : s.shipSpeed;
+            const double cosine = body ? body->vehicleWindCosine : s.shipWindCosine;
+            if (!(speed > 0.0)) return v;
+            return std::sqrt(std::max(0.0, v * v + speed * speed + 2.0 * v * speed * cosine));
         };
+        // 作用：由当前柱气动参数与 w*、1/L 更新逐面元的 V、cosΣ 与水面导热（节点开始与每次稳定度/w* 更新后调用）。
+        const auto updateObjectExchange = [&]() {
+            const double windRef = effectiveWind();
+            for (uint32_t facet = 0; facet < scene.leafFacetCount; ++facet) {
+                const auto& s = surfaceForFacet(scene, facet);
+                if (s.vegetation) continue;
+                const auto& a = columnAerodynamics[facetColumn[facet]];
+                const double invL = columnInverseL[facetColumn[facet]];
+                const double above = double(facetHeight[facet]) - columns[facetColumn[facet]].ground;
+                double v = ue::windAtHeight(windRef, a.effectiveHeight, above - a.displacement, a.roughness, invL);
+                const auto role = urbanSurface(facet);
+                if (role == UrbanSurface::Wall) v = urbanExchange.canyonWind;
+                else if (role == UrbanSurface::Roof) v = urbanExchange.roofWind;
+                objectWind[facet] = static_cast<float>(std::max(ue::kMinWind, relativeWind(facet, s, v)));
+                const float ny = scene.vertices[size_t(facet) * 3U].normal[1];
+                const int32_t wall = wallIndex[facet];
+                objectCosine[facet] = s.water ? std::abs(ny) : wall >= 0 ? (wallOuter[size_t(wall)] == 0 ? ny : -ny) : ny;
+                if (s.water) {
+                    // 水面（规范 §1.19）：z0m 用 Charnock，z0h 用 Brutsaert 光滑面 kB⁻¹，ra = bulkResistance（对数律含 ψ）。
+                    const double zMinusD = std::max(double(referenceHeight), 2.0);
+                    const auto rough = ue::charnockSolve(windRef, zMinusD, invL, airViscosity);
+                    const double kb = ue::kbBrutsaertSmooth(rough.z0m, rough.ustar, airViscosity);
+                    objectWaterConductance[facet] = static_cast<float>(
+                        rhoCpAir / ue::bulkResistance(zMinusD, rough.z0m, kb, windRef, invL));
+                }
+            }
+        };
+        // 作用：非叶物体面元的显热导热与斜率（W m-2 K-1；规范 §1.7 DOE-2，含 TARP 自然对流 h_n(ΔT, cosΣ)）。
+        // deltaT = T − 参考气温；薄壳两面求和。convectiveScale 为材质的附加乘数（缺省 1）。
+        const auto objectExchange = [&](uint32_t facet, const SurfaceParameters& s, double deltaT) {
+            const int faces = (s.water || wallIndex[facet] >= 0) ? 1 : 2;
+            auto ex = facetphysics::doe2Exchange(deltaT, objectCosine[facet], objectWind[facet], roughnessOf(s), faces);
+            ex.coefficient *= s.convectiveScale;
+            ex.slope *= s.convectiveScale;
+            return ex;
+        };
+        // 浸没面元的空气侧导热（与水侧混合，节点开始时按强迫项 ΔT = 0 的 DOE-2 值冻结，CPU/GPU 共用）。
+        std::vector<float> contactAirConductance(scene.leafFacetCount, 0.0f);
         // Submerged hull facet (energy.comp P[30], P[31]): total sensible
         // conductance and its reference temperature; {0, air} = air exchange.
         // A wall slab's outer face touches the water; a thin shell has one face
@@ -7534,7 +7670,7 @@ try {
                 return {0.0f, airTemperature};
             const float waterK = shipWaterK(s, nodeWaterK);
             const float wet = wetFraction[facet];
-            const float air = aerodynamicConductance * objectConvectiveScale(s);
+            const float air = contactAirConductance[facet];
             if (wallIndex[facet] >= 0) {
                 if (wet >= 1.0f) return {s.waterCoefficient, waterK};
                 const float water = wet * s.waterCoefficient, dry = (1.0f - wet) * air, total = water + dry;
@@ -7547,13 +7683,21 @@ try {
             const float water = wet * s.waterCoefficient, dry = (2.0f - wet) * air, total = water + dry;
             return {total, (water * waterK + dry * airTemperature) / total};
         };
-        // 按冠层柱（高度、LAI、叶宽、当前 1/L）初始化每柱的空气动力学参数（叶片阻抗、土壤阻抗等）。
-        for (size_t index = 0; index < columns.size(); ++index) {
+        // 作用：按冠层柱（高度、LAI、叶宽、当前 1/L、柱平均显热）求每柱的空气动力学参数（叶片阻抗、土壤阻抗等）。
+        const auto updateColumnAerodynamics = [&](size_t index) {
             columnAerodynamics[index] = aerodynamics(
-                referenceHeight, meteo.windSpeed, columns[index].height,
-                columns[index].lai, columns[index].leafWidth, columnInverseL[index]);
+                referenceHeight, effectiveWind(), columns[index].height,
+                columns[index].lai, columns[index].leafWidth, columnInverseL[index],
+                facetphysics::BareSoilExchange{columnSensible[index], airDensity, airViscosity, heatRoughnessKbOverride});
+        };
+        for (size_t index = 0; index < columns.size(); ++index) updateColumnAerodynamics(index);
+        updateObjectExchange();
+        for (uint32_t facet = 0; facet < scene.leafFacetCount; ++facet) {
+            const auto& s = surfaceForFacet(scene, facet);
+            if (s.vegetation || submergedFacet.empty() || !submergedFacet[facet]) continue;
+            contactAirConductance[facet] = static_cast<float>(
+                s.convectiveScale * facetphysics::doe2Exchange(0.0, objectCosine[facet], objectWind[facet], roughnessOf(s), 1).coefficient);
         }
-
         // 步骤 D：能量平衡的通量容器与收敛量。每个面元侧都有两个状态：state 0 = 受光点，
         // state 1 = 阴影点；最终输出通量按 sunlitPart 在两态间加权混合。
         // Side fluxes for output: area-weighted sunlit/shaded combinations.
@@ -7664,29 +7808,27 @@ try {
                     (1.0f - sunlitPart[side]) * stateTemperature[1][side];
             }
         };
-        // 街谷更新（每次耦合迭代）：1 由路面/墙面面积加权表面温度与当前墙/路面系数闭合街谷空气温度；
-        // 2 由这些面当前的显热通量（单位街道面积的运动学热通量 Q0）得对流速度 w*，目标系数 11.8 + 4.2√(U_can² +
-        // (u* + w*)²)，按 0.5 松弛（系数依赖通量、通量又依赖系数，是不动点）。sensibleHeat 来自最近一次通量评估。
+        // 街谷更新（每次耦合迭代）。2026-12-08 公式统一（规范 §1.6、§1.7、§1.3）：
+        //   路面系数 = ρcp/ra_road（对数律 + Kanda，风为 U_can，随 w* 更新）；墙面系数 = 各墙面元当前温度下的 DOE-2 h；
+        //   街谷气温由 Σ A_i g_i (T_i − T_can) = A_road·outlet·(T_can − T_a) 闭合（g_i 为各面自己的系数）。
+        //   原 Rowley 11.8 + 4.2√(U_can² + (u* + w*)²) 与 Masson 街谷局地 w* 删除（w* 统一为场景 Deardorff w*，已并入 U_eff）。
         const auto updateUrbanAir = [&]() {
-            double areaTemperature = 0, heat = 0;
+            canyonSurfaceH = urbanExchange.road;
+            double conductanceArea = 0, conductanceAreaTemperature = 0;
             for (const auto& [side, area] : canyonFaces) {
-                areaTemperature += area * (sunlitPart[side] * double(stateTemperature[0][side]) +
-                    (1.0 - sunlitPart[side]) * double(stateTemperature[1][side]));
-                heat += area * double(sensibleHeat[side]);
+                const double mean = sunlitPart[side] * double(stateTemperature[0][side]) +
+                    (1.0 - sunlitPart[side]) * double(stateTemperature[1][side]);
+                const uint32_t facet = static_cast<uint32_t>(side / 2U);
+                const double g = facet >= scene.leafFacetCount ? canyonSurfaceH
+                    : objectExchange(facet, surfaceForFacet(scene, facet), mean - canyonAir).coefficient;
+                conductanceArea += area * g;
+                conductanceAreaTemperature += area * g * mean;
             }
-            urban::Exchange live = urbanExchange;
-            live.surface = canyonSurfaceH;
             const float previousAir = canyonAir;
-            canyonAir = static_cast<float>(urban::canyonAirTemperature(live,
-                airTemperature, canyonRoadArea, canyonSurfaceArea, areaTemperature));
-            const double rhoCp = airDensity * physconst::kAirHeatCapacity;
-            canyonConvectiveVelocity = urban::convectiveVelocity(
-                canyonRoadArea > 0 ? heat / canyonRoadArea / rhoCp : 0.0, canyonAir, urbanCanyon.buildingHeight);
-            const double target = urban::surfaceCoefficient(urbanExchange, canyonConvectiveVelocity);
-            const double previousSurface = canyonSurfaceH;
-            canyonSurfaceH += 0.5 * (target - canyonSurfaceH);
-            urbanCanyonChange = std::max(std::abs(double(canyonAir) - previousAir) / 0.02,
-                                         std::abs(canyonSurfaceH - previousSurface) / std::max(1.0, canyonSurfaceH) / 0.002);
+            canyonAir = static_cast<float>(urban::canyonAirTemperature(urbanExchange.outlet,
+                airTemperature, canyonRoadArea, conductanceArea, conductanceAreaTemperature));
+            canyonConvectiveVelocity = sceneConvectiveVelocity;
+            urbanCanyonChange = std::abs(double(canyonAir) - previousAir) / 0.02;
         };
         if (urbanCanyon) updateUrbanAir();
         // 作用：给定两态温度 stateTemperature、长波光学量与长波入射，计算所有面侧的净辐射、
@@ -7766,18 +7908,27 @@ try {
                             // 其余 = 空气动力导热 × 对流缩放 × 换热面数（水面/墙体 1 个面，薄壳 2 个面）。
                             // 显热 = 导热 × (T - 参考温度)，参考温度为气温或浸没时的水温。
                             const auto urbanRole = urbanSurface(facet);
-                            const float facetSensibleConductance = urbanRole == UrbanSurface::Wall
-                                ? static_cast<float>(canyonSurfaceH)
-                                : urbanRole == UrbanSurface::Roof ? static_cast<float>(urbanExchange.roof)
-                                : leafExchange
-                                ? airDensity * kAirCp * surface.convectiveScale /
-                                    aerodynamics.leafResistance
-                                : contact[0] > 0.0f ? contact[0]
-                                : (waterSurface || wall >= 0 ? 1.0f : 2.0f) * aerodynamicConductance * facetConvectiveScale(facet, surface);
                             // Sensible-heat reference: the canyon air for city walls and for street-tree leaves,
                             // otherwise the (reference-height or water) temperature of `contact`.
                             const float sensibleReference =
                                 urbanRole == UrbanSurface::Wall || urbanRole == UrbanSurface::Canopy ? canyonAir : contact[1];
+                            // 2026-12-08 公式统一（规范 §1.7、§1.19）：叶片 ρcp·scale/叶阻抗（不变）；浸没面元用 waterContact 的总导热；
+                            // 水面 = scale·ρcp/ra_water（对数律 + Charnock）；其余物体（墙、屋面、薄壳、船体、车辆，含城市墙/屋面）
+                            // 用 DOE-2 h(ΔT, cosΣ, V, R_f)·scale，斜率含 h_n 随 ΔT 的变化。原为 (5.8 + 4.1√U)·scale·面数、城市墙 Rowley、屋面 Masson。
+                            facetphysics::ConvectionExchange facetExchange{0.0, 0.0};
+                            if (leafExchange) {
+                                facetExchange.coefficient = facetExchange.slope =
+                                    airDensity * kAirCp * surface.convectiveScale / aerodynamics.leafResistance;
+                            } else if (contact[0] > 0.0f) {
+                                facetExchange.coefficient = facetExchange.slope = contact[0];
+                            } else if (waterSurface) {
+                                facetExchange.coefficient = facetExchange.slope =
+                                    surface.convectiveScale * objectWaterConductance[facet];
+                            } else {
+                                facetExchange = objectExchange(facet, surface, double(T[side0]) - sensibleReference);
+                            }
+                            const float facetSensibleConductance = static_cast<float>(facetExchange.coefficient);
+                            const float facetSensibleSlope = static_cast<float>(facetExchange.slope);
                             const float facetSensibleHeat = facetSensibleConductance *
                                 (T[side0] - sensibleReference);
                             const CanopyColumn& column = columns[facetColumn[facet]];
@@ -7837,15 +7988,16 @@ try {
                                     return latentHeatFlux(static_cast<float>(t), airDensity, airPressure,
                                         meteo.vaporPressure, aerodynamics.leafResistance, static_cast<float>(resistance));
                                 };
-                                const auto physiology = [&](double t, double resistance) {
+                                // 2026-12-08 公式统一（规范 §1.13）：叶面湿度与叶面 CO2 在 Ball–Berry 求解内部自洽（共用库
+                                // ballBerrySolve，gb = 叶片整条交换阻抗的倒数），目标阻抗只依赖叶温；外层 ln r_s 二分与叶温根不变。
+                                const auto physiology = [&](double t, double /*resistance*/) {
                                     const float saturation = saturationVaporPressure(static_cast<float>(t));
-                                    const double vapor = meteo.vaporPressure + std::max(0.0f, saturation - meteo.vaporPressure) *
-                                        aerodynamics.leafResistance / (aerodynamics.leafResistance + resistance);
                                     return vegetationTemperatureMethod == 0
                                         ? leafStomatalResistance(surface.leaf, static_cast<float>(t), statePar,
-                                            static_cast<float>(vapor), airPressure, relativeDepth, carbonDioxide, airDensity)
-                                        : facetbio::farquhar(surface.leaf, t, statePar, std::clamp(vapor / saturation, 0.0, 1.0),
-                                            airPressure, relativeDepth, carbonDioxide, airDensity).resistance;
+                                            meteo.vaporPressure, saturation, airPressure, relativeDepth, carbonDioxide, airDensity,
+                                            aerodynamics.leafResistance)
+                                        : facetbio::farquhar(surface.leaf, t, statePar, std::max(0.0f, meteo.vaporPressure), saturation,
+                                            airPressure, relativeDepth, carbonDioxide, airDensity, aerodynamics.leafResistance).resistance;
                                 };
                                 const auto thermal = [&](double resistance) {
                                     return facetphysics::temperatureRoot(T[side0], [&](double trial) {
@@ -7888,7 +8040,7 @@ try {
                                 flux.photovoltaicSlope[side] = pvSlope;
                                 flux.net[side] = facetNetRadiation;
                                 flux.sensible[side] = facetSensibleHeat;
-                                flux.sensibleSlope[side] = facetSensibleConductance;
+                                flux.sensibleSlope[side] = facetSensibleSlope;
                                 flux.latent[side] = facetLatentHeat;
                                 flux.latentSlope[side] = facetLatentHeatSlope;
                                 flux.storage[side] = facetStorageHeat;
@@ -7901,12 +8053,11 @@ try {
                             }
                         } else {
                             // 分支 2：地面面元。逐侧计算，朝下（接触土壤）的一侧通量全部置 0；
-                            // 朝上一侧：显热用冠层/裸地阻抗，潜热在干土（含水率 < 0.03）时为 0，
+                            // 朝上一侧：显热、潜热用冠层/裸地阻抗（共用库整体阻抗与阻抗网络），
                             // 储热按 soilTemperatureMethod：0 = 0.35×净辐射的经验取值；1 = 半无限导热 + 表面温度历史；
                             // 其余 = 多层土壤热响应 soilResponses。
-                            // Ground under vegetation is sheltered by its column's
-                            // canopy, (LAI+1)*(raa+rws+rbs); open ground uses raa;
-                            // both add free convection (facetphysics::groundExchange).
+                            // 2026-12-08 公式统一：删除 (LAI+1) 放大（§1.10）、Kondo–Ishida 自由对流（§1.3，改 U_eff）与
+                            // 含水率 < 0.03 时 LE = 0 的截断（§1.14，Sellers rss 自然给出大阻抗）；凝露时绕过 rss（§1.15）。
                             const float columnResistance =
                                 columnAerodynamics[facetColumn[facet]].soilResistance;
                             for (uint32_t localSide = 0;
@@ -7920,37 +8071,26 @@ try {
                                         (flux.*field)[side] = 0.0f;
                                     continue;
                                 }
-                                // 地面对流阻抗（可含自由对流并联与 MOST 稳定度修正，见 groundExchange）。
-                                // Free convection when the side is warmer than the
-                                // air (energy.comp: same rule, P[28] = 1 + MOST).
-                                // City road: coefficient canyonSurfaceH to the canyon air, with the aerodynamic
-                                // resistance rho cp / coefficient for sensible and latent heat alike. Ground
-                                // under street trees: the canyon air is the sensible-heat reference.
+                                // City road: coefficient canyonSurfaceH (rho cp / ra_road, log law + Kanda) to the canyon air,
+                                // with the aerodynamic resistance rho cp / coefficient for sensible and latent heat alike.
+                                // Ground under street trees: the canyon air is the sensible-heat reference.
                                 const auto groundRole = urbanSurface(facet);
                                 const bool road = groundRole == UrbanSurface::Road;
                                 const float groundReference =
                                     road || groundRole == UrbanSurface::Canopy ? canyonAir : airTemperature;
-                                const auto exchange = facetphysics::groundExchange(
-                                    columnResistance, T[side] - groundReference, stabilityCorrection);
                                 const float groundResistance = road
-                                    ? static_cast<float>(airDensity * kAirCp / canyonSurfaceH) : exchange.resistance;
+                                    ? static_cast<float>(airDensity * kAirCp / canyonSurfaceH) : columnResistance;
                                 const float groundConductance = airDensity * kAirCp / groundResistance;
                                 flux.net[side] = radiativeNet[side];
-                                flux.sensible[side] = road ? static_cast<float>(canyonSurfaceH) * (T[side] - canyonAir)
-                                    : groundConductance * (T[side] - groundReference);
-                                flux.sensibleSlope[side] = road ? static_cast<float>(canyonSurfaceH)
-                                    : exchange.extraSlope > 0.0f
-                                    ? groundConductance + airDensity * kAirCp * exchange.extraSlope
-                                    : groundConductance;
-                                const bool drySoil =
-                                    surface.soilMoisture < 0.03f;
-                                flux.latent[side] = drySoil ? 0.0f :
+                                flux.sensible[side] = groundConductance * (T[side] - groundReference);
+                                flux.sensibleSlope[side] = groundConductance;
+                                flux.latent[side] =
                                     latentHeatFlux(
                                         T[side], airDensity,
                                         airPressure, meteo.vaporPressure,
                                         groundResistance,
                                         surface.surfaceResistance);
-                                flux.latentSlope[side] = drySoil ? 0.0f :
+                                flux.latentSlope[side] =
                                     latentHeatFluxDerivative(
                                         T[side], airDensity,
                                         airPressure, meteo.vaporPressure,
@@ -8003,30 +8143,75 @@ try {
                 });
             };
 
+        // 2026-12-08 公式统一（规范 §1.1、§1.3、§1.4）：每次耦合迭代由各柱平均显热更新 Yang kB⁻¹ 的 H、场景平均显热的
+        // Deardorff w*（不论是否开 MOST，0.5 欠松弛）与（开 MOST 时）各柱 1/L，然后重算柱气动参数与物体面元的 V。
+        // maximumStabilityChange（诊断量）取各柱 |Δζ| 与 |Δw*|（m s-1）中的较大者。
+        // 2026-12-08 收敛控制（不改物理公式，与 STREAM pixeleb/energy.cpp、VoxelEB command.cpp 同一思路）：各柱 1/L 的
+        // 目标 −κgH/(ρcpTa u*³) 由柱显热 H 给出，H 只能精确到 ΔH = 1 W m-2；弱风 / H ≈ 0 的柱（阴影地面、街道树）u* 很小，
+        // 0.1 W m-2 的显热变化就让目标 ζ 在 −5 与 +1 之间跳，原来每轮按 0.5 无条件松弛，这些柱的 1/L（以及叶片 / 地面阻抗）
+        // 每轮都变，叶片和地面残差永远闭合不了（urban_block 开 MOST：每节点 3–9 % 面元未闭合）。现在：
+        //   - 收敛（不再移动该柱 1/L）：原 ζ 判据 |Δζ| ≤ 0.02 + 0.02|ζ|，或显热空间 |H + ρcpTa u*³(1/L)/(κg)| ≤ ΔH 且 1/L 与 H
+        //     不矛盾（H·(1/L) ≤ ΔH/4 的噪声，或近中性 |ζ| ≤ 0.1）；
+        //   - 未收敛：自适应欠松弛（误差变号时系数减半、下限 0.02，同号 ×1.1、上限 0.5），与 STREAM 相同。
+        // 关 MOST 时 1/L 恒为 0，这些都不起作用，结果逐位不变。
+        constexpr double kColumnSensibleTolerance = 1.0;
+        std::vector<double> columnStabilityRelax(columns.size(), 0.5), columnStabilityError(columns.size(), 0.0);
+        bool stabilityFrozen = false;   // 超出 couplingIterations 后的冻结 1/L 阶段（见 couplingLimit）
+        uint32_t stabilityUnconvergedColumns = 0;   // 诊断：最近一次更新时 1/L 未满足上述判据的柱数
         const auto updateStability = [&](bool advance = true) {
+            if (advance) stabilityUnconvergedColumns = 0;
             maximumStabilityChange = 0.0f;
-            if (!stabilityCorrection) return;
             std::vector<double> heat(columns.size(), 0.0);
+            double sceneHeat = 0.0;
             for (uint32_t f = 0; f < scene.facetCount(); ++f) {
                 const size_t side = 2U * static_cast<size_t>(f) +
                     (f >= scene.leafFacetCount && scene.vertices[f * 3U].normal[1] < 0.0f ? 1U : 0U);
                 const double mixed = sunlitPart[side] * stateFlux[0].sensible[side] +
                     (1 - sunlitPart[side]) * stateFlux[1].sensible[side];
                 heat[facetColumn[f]] += facetAreas[f] * mixed;
+                sceneHeat += facetAreas[f] * mixed;
             }
+            const double columnArea = double(columnSize) * double(columnSize);
+            const double sceneMean = sceneHeat / std::max(1.0e-6, columnArea * double(columns.size()));
+            const double wstarTarget = ue::convectiveVelocity(sceneMean, double(airDensity), double(airTemperature));
+            maximumStabilityChange = static_cast<float>(std::abs(wstarTarget - sceneConvectiveVelocity));
             for (size_t i = 0; i < columns.size(); ++i) {
-                const double desired = facetphysics::inverseObukhov(heat[i] / (columnSize * columnSize),
-                    airDensity, airTemperature, columnAerodynamics[i]);
+                const double desired = stabilityCorrection ? facetphysics::inverseObukhov(heat[i] / columnArea,
+                    airDensity, airTemperature, columnAerodynamics[i]) : 0.0;
                 maximumStabilityChange = std::max(maximumStabilityChange,
                     static_cast<float>(std::abs(desired - columnInverseL[i]) * columnAerodynamics[i].effectiveHeight));
                 if (advance) {
-                    columnInverseL[i] += .5 * (desired - columnInverseL[i]);
-                    columnAerodynamics[i] = aerodynamics(referenceHeight, meteo.windSpeed,
-                        columns[i].height, columns[i].lai, columns[i].leafWidth, columnInverseL[i]);
+                    columnSensible[i] = heat[i] / columnArea;
+                    if (stabilityCorrection) {
+                        const auto& a = columnAerodynamics[i];
+                        const double inverseL = columnInverseL[i];
+                        const double zeta = desired * a.effectiveHeight;
+                        const double u = std::max(a.frictionVelocity, ue::kUstarMin);
+                        const double mismatch = std::abs(columnSensible[i] + double(airDensity) * ue::kCpAir *
+                            double(airTemperature) * u * u * u * inverseL / (ue::kKarman * ue::kGravity));
+                        const bool signConsistent = (inverseL >= 0.0 ? columnSensible[i] : -columnSensible[i]) <=
+                            0.25 * kColumnSensibleTolerance || std::abs(inverseL * a.effectiveHeight) <= 0.1;
+                        const bool converged =
+                            std::abs(desired - inverseL) * a.effectiveHeight <= 0.02 + 0.02 * std::abs(zeta) ||
+                            (signConsistent && mismatch <= kColumnSensibleTolerance);
+                        if (!converged) ++stabilityUnconvergedColumns;
+                        if (!converged && !stabilityFrozen) {
+                            const double error = desired - inverseL;
+                            double& relax = columnStabilityRelax[i];
+                            relax = columnStabilityError[i] * error < 0.0 ? std::max(0.02, 0.5 * relax) : std::min(0.5, 1.1 * relax);
+                            columnStabilityError[i] = error;
+                            columnInverseL[i] += relax * error;
+                        }
+                    }
                 }
             }
+            if (advance) {
+                sceneConvectiveVelocity += .5 * (wstarTarget - sceneConvectiveVelocity);
+                for (size_t i = 0; i < columns.size(); ++i) updateColumnAerodynamics(i);
+                updateUrbanExchange();
+                updateObjectExchange();
+            }
         };
-
         // Maxima and temperature-equivalent residuals are diagnostics only.
         const auto measureEnergyResidual = [&](const std::vector<facetvk::SurfaceOptics>& optics) {
             maximumEnergyResidual = 0.0f;
@@ -8072,6 +8257,20 @@ try {
         {
             // Static scene and per-node forcing are uploaded once. Inner RT/EB
             // iterations exchange only seven reduction scalars with the host.
+            // 2026-12-08 公式统一（规范 §1.7、§1.19）：I[4]、I[5] 的含义按面元类别：叶片/地面为柱的叶片/土壤阻抗；
+            // 非叶物体 I[4] = 面心局地风 V（水面为 ρcp/ra_water），I[5] = 换热面倾角余弦 cosΣ（DOE-2 用）。
+            const auto fillExchangeInputs = [&](float* data, size_t side) {
+                const auto facet = static_cast<uint32_t>(side / 2U);
+                const auto& aero = columnAerodynamics[facetColumn[facet]];
+                const auto& mat = surfaceForFacet(scene, facet);
+                if (facet < scene.leafFacetCount && !mat.vegetation) {
+                    data[4] = mat.water ? objectWaterConductance[facet] : objectWind[facet];
+                    data[5] = objectCosine[facet];
+                } else {
+                    data[4] = aero.leafResistance;
+                    data[5] = aero.soilResistance;
+                }
+            };
             std::vector<float> gpuParameters(size_t(scene.facetCount()) * 32U, 0.0f);
             std::vector<float> gpuInputs(surfaceCount * 2U * 12U, 0.0f);
             std::vector<float> gpuTemperatures;
@@ -8086,19 +8285,21 @@ try {
                 data[0] = mat.vegetation ? 1.0f : 0.0f;
                 data[1] = mat.photovoltaic ? 1.0f : 0.0f;
                 data[2] = mat.heatCapacityPerArea;
-                data[3] = mat.vegetation ? mat.convectiveScale : facetConvectiveScale(facet, mat);
+                // 2026-12-08 公式统一（规范 §1.7）：P[3] 只是材质对流乘数（船/车的相对风已并入 I[4] 的 V）。
+                data[3] = mat.convectiveScale;
                 data[4] = mat.pvEta25;
                 data[5] = mat.pvGamma;
                 data[6] = mat.pvBifaciality;
                 data[7] = mat.surfaceResistance;
-                data[8] = mat.soilMoisture < 0.03f ? 1.0f : 0.0f;
+                data[8] = 0.0f;  // 2026-12-08 公式统一（规范 §1.14）：删除 θ < 0.03 时 LE = 0 的干土截断（槽位保留为 0）
                 data[9] = float(mat.soilTemperatureMethod);
                 const auto &leaf = mat.leaf;
                 // Retain the CPU model's input-domain checks before dispatch.
                 // Checking once per material avoids repeated validation per leaf.
                 if (vegetationTemperatureMethod == 1 && mat.vegetation && !mat.photovoltaic &&
                     (facet == 0 || scene.materialIndices[facet] != scene.materialIndices[facet - 1]))
-                    (void)facetbio::farquhar(leaf, airTemperature, 0.0, 0.5, airPressure, 0.0, carbonDioxide, airDensity);
+                    (void)facetbio::farquhar(leaf, airTemperature, 0.0, 0.5 * saturationVaporPressure(airTemperature),
+                        saturationVaporPressure(airTemperature), airPressure, 0.0, carbonDioxide, airDensity, 100.0);
                 data[10] = leaf.vcmax25;
                 data[11] = leaf.ballBerrySlope;
                 data[12] = leaf.ballBerry0;
@@ -8117,8 +8318,7 @@ try {
                 // energy.comp P[28]: 0 thin shell, 1 water mixed layer (one exchanging
                 // face, open-water LE; P[29] evaporation coefficient), 2 wall slab
                 // (outdoor face only; P[29] its local side, conduction from I[7], I[8]).
-                // Ground facets: P[28] = 1 neutral (free convection in parallel),
-                // 2 MOST (larger of the two conductances), as groundExchange().
+                // Ground facets: P[28] = 1 neutral / 2 MOST（2026-12-08 起自由对流已删除，只作诊断标记）.
                 const bool waterFacet = facet < scene.leafFacetCount && mat.water && !mat.vegetation;
                 const bool wallFacet = facet < scene.leafFacetCount && wallIndex[facet] >= 0;
                 data[28] = facet >= scene.leafFacetCount ? (stabilityCorrection ? 2.0f : 1.0f)
@@ -8138,7 +8338,7 @@ try {
                     data[30] = -1.0f;
                     data[31] = 1.0f;
                 } else if (urbanRole == UrbanSurface::Roof) {
-                    data[30] = -1.0f - static_cast<float>(urbanExchange.roof);
+                    data[30] = -1.0f;   // 2026-12-08：屋面改 DOE-2（V = 屋顶风，I[4]），只保留“城市固体、参考气温”的标记
                     data[31] = 0.0f;
                 } else if (urbanRole == UrbanSurface::Canopy) {
                     data[31] = -1.0f;  // sensible-heat reference is the canyon air
@@ -8153,6 +8353,8 @@ try {
                         if (waterFeedbackSource != 0.0f && mat.water) data[23] += waterFeedbackSource;
                     }
                     data[24] = shieldFraction(facet);
+                    // 2026-12-08 公式统一（规范 §1.7）：非叶物体的叶片生化槽 P[10] 改放 DOE-2 粗糙度系数 R_f。
+                    data[10] = static_cast<float>(roughnessOf(mat));
                 }
             }
             for (int state = 0; state < 2; ++state)
@@ -8166,8 +8368,7 @@ try {
                     data[1] = stateValue(absorbedShortwave, absorbedDirect, state, side);
                     data[2] = stateValue(absorbedParPhotons, absorbedParDirect, state, side);
                     data[3] = stateValue(incidentShortwave, incidentDirect, state, side);
-                    data[4] = columnAerodynamics[facetColumn[facet]].leafResistance;
-                    data[5] = columnAerodynamics[facetColumn[facet]].soilResistance;
+                    fillExchangeInputs(data, side);
                     data[6] = column.height > 0.0f ? -(column.top - facetHeight[facet]) / column.height : 0.0f;
                     if (facet >= scene.leafFacetCount && mat.soilTemperatureMethod == 1)
                     {
@@ -8396,16 +8597,16 @@ try {
             // 步骤 E（GPU 路径）：能量-辐射耦合迭代，最多 maximumCouplingIterations 轮。每轮：
             // GPU 评估能量（含长波辐射度）→ 导入统计 → 可选审计 → 稳定度修正时检查稳定度变化 →
             // 收敛则退出 → GPU 更新温度 → 稳定度修正时更新 1/L 并把新的叶片/土壤阻抗回传 GPU（I[4]、I[5]）。
-            // 主机与 GPU 每轮只交换少量归约标量。
-            for (uint32_t coupling = 0; coupling < maximumCouplingIterations; ++coupling)
+            // 主机与 GPU 每轮只交换少量归约标量。2026-12-08：开 MOST 时上限为 couplingLimit，超出 maximumCouplingIterations
+            // 的轮次冻结各柱 1/L。
+            for (uint32_t coupling = 0; coupling < couplingLimit; ++coupling)
             {
+                stabilityFrozen = coupling >= maximumCouplingIterations;
                 importGpuStatistics(model.evaluateEnergy(skyLongwave));
                 verifyGpuEvaluation();
-                if (stabilityCorrection)
-                {
-                    importGpuState(model.readEnergyState());
-                    updateStability(false);
-                }
+                // 2026-12-08 公式统一（规范 §1.3）：w* 不论是否开 MOST 都随场景显热更新，所以每轮都读回状态。
+                importGpuState(model.readEnergyState());
+                updateStability(false);
                 if (energyConverged())
                     break;
                 maximumTemperatureDelta = model.updateEnergyTemperature();
@@ -8426,27 +8627,19 @@ try {
                     }
                     ++shadowUpdates;
                 }
-                if (stabilityCorrection || urbanCanyon)
                 {
                     importGpuState(model.readEnergyState());
                     updateStability();
                     if (urbanCanyon) {
-                        // Canyon air and wall/road coefficient travel as push constants (no buffer upload).
+                        // Canyon air and road coefficient travel as push constants (no buffer upload).
                         updateUrbanAir();
                         model.setEnergyCanyon(canyonAir, static_cast<float>(canyonSurfaceH));
                     }
-                    if (stabilityCorrection)
-                    {
-                        for (int state = 0; state < 2; ++state)
-                            for (size_t side = 0; side < surfaceCount; ++side)
-                            {
-                                float *data = gpuInputs.data() + (size_t(state) * surfaceCount + side) * 12U;
-                                const auto &aero = columnAerodynamics[facetColumn[side / 2U]];
-                                data[4] = aero.leafResistance;
-                                data[5] = aero.soilResistance;
-                            }
-                        model.updateEnergyInputs(gpuInputs);
-                    }
+                    // 新的柱阻抗、物体面元 V / 水面导热（w*、1/L 改变后）回传 GPU 的 I[4]、I[5]。
+                    for (int state = 0; state < 2; ++state)
+                        for (size_t side = 0; side < surfaceCount; ++side)
+                            fillExchangeInputs(gpuInputs.data() + (size_t(state) * surfaceCount + side) * 12U, side);
+                    model.updateEnergyInputs(gpuInputs);
                 }
                 couplingIterations = coupling + 1;
             }
@@ -8614,9 +8807,10 @@ try {
         {
             // 步骤 E（CPU 路径）：同样的耦合迭代。每轮：按当前温度重解长波辐射度 → 入射 →
             // evaluateEnergyFluxes → 残差诊断 → 收敛则退出 → 逐面侧阻尼牛顿更新温度 →
-            // 更新平均温度与稳定度（1/L）。
-            for (uint32_t coupling = 0; coupling < maximumCouplingIterations; ++coupling)
+            // 更新平均温度与稳定度（1/L）。2026-12-08：上限 couplingLimit，同 GPU 路径。
+            for (uint32_t coupling = 0; coupling < couplingLimit; ++coupling)
             {
+                stabilityFrozen = coupling >= maximumCouplingIterations;
                 const std::vector<facetvk::SurfaceOptics> longwaveOptics =
                     makeEnergyLongwaveOptics(scene, stateTemperature, sunlitPart);
                 const facetvk::SolveResult longwaveSolution =
@@ -8711,6 +8905,13 @@ try {
             {"convergenceCriterion", "quantile: facets with |R| >= 2 W m-2 and facets with |R|/(dR/dT) > 0.5 K each < 0.1 %; maxima are diagnostics"}
         };
         nodeRecord.update(convergenceFields);
+        if (stabilityCorrection) {
+            // 2026-12-08 收敛控制诊断（只在开 MOST 时写，关 MOST 的记录不变）：迭代上限（超出 iterationBudget 的轮次冻结 1/L）、
+            // 是否进入冻结阶段、最后一次更新时 1/L 未满足判据的柱数。
+            nodeRecord["iterationLimit"] = couplingLimit;
+            nodeRecord["stabilityFrozenPhase"] = couplingIterations >= maximumCouplingIterations;
+            nodeRecord["stabilityUnconvergedColumns"] = stabilityUnconvergedColumns;
+        }
         if (gpuEnergy) {
             nodeRecord["energyFailingFacetsHostRecount"] = failingCountCheck.host;
             nodeRecord["energyFailingFacetCountDifference"] = failingCountCheck.difference;
@@ -8720,7 +8921,7 @@ try {
             {"energyResidualThreshold_W_m2", facetphysics::facetEnergyResidualThreshold},
             {"maximumStabilityChange", maximumStabilityChange}, {"stomataFrozen", false},
             {"maximumStomatalLogMismatch", maximumStomatalMismatch}, {"maximumLeafEnergyResidual_W_m2", maximumLeafEnergyResidual},
-            {"soilLayerEdges_m", facetphysics::soilEdges}, {"soilBottomBoundary", "fixed initial temperature at 3 m"},
+            {"soilLayerEdges_m", facetphysics::soilEdges}, {"soilBottomBoundary", "zero flux at 3 m (2026-12-08 formula unification)"},
             {"columns", ProjectJson::Json::array()}, {"soilProfiles", ProjectJson::Json::array()}};
         diagnostic.update(nodeRecord);
         diagnostic["lowerBoundary"] = groundEscapeJson(graph);
@@ -8799,8 +9000,9 @@ try {
                 const double weight = state == 0 ? sunlitPart[side] : 1.0 - sunlitPart[side];
                 const auto next = soilResponses[state][g].profile(stateTemperature[state][side]);
                 const double topFlux = soilResponses[state][g].flux(stateTemperature[state][side]);
-                const double bottomFlux = soil.thermalConductivity * (next.back() - soilBottomTemperature[g]) /
-                    (.5 * (facetphysics::soilEdges.back() - facetphysics::soilEdges[facetphysics::soilLayers - 1]));
+                // 2026-12-08 公式统一（规范 §1.17）：下边界零通量。
+                const double bottomFlux = 0.0;
+                (void)next;
                 conducted += weight * (topFlux - bottomFlux);
                 heat += weight * soilColumnHeat(soil, next);
                 topSum += weight * topFlux; bottomSum += weight * bottomFlux;
@@ -9445,8 +9647,9 @@ try {
             // 天空份额（W m-2 sr-1 um-1）。
             const float skySpectralRadiance = optical
                 ? diffuseSpectralIrradiance
-                // DEFERRED[低] 物理: 热红外图像的天空辐射用固定 skyTemperature 的普朗克辐射，而能量平衡用的是气象驱动 meteo.longwave（Rli）；两者不一致会使热红外图像与求得的温度场不自洽；建议：由 Rli 反推等效天空亮温 (Rli/σ)^(1/4) 用于光谱天空辐射。
-                : planckRadiance(wavelength, skyTemperature) + mwirSky;
+                // 2026-12-08 公式统一（规范 §1.11）：反射天空一律用与能量平衡同一个 L↓ 推出的各向同性 T_sky = (L↓/σ)^¼
+                // （原为固定 skyTemperature，缺省 250 K，与能量平衡的 meteo.longwave 不一致）。
+                : planckRadiance(wavelength, static_cast<float>(stream::unified::skyTemperature(skyLongwave))) + mwirSky;
             // Same residual-based early exit as the shortwave windows, scaled
             // by the band's illumination (optical) or by the Planck radiance
             // at air temperature (thermal; r+t is small there).
@@ -9655,9 +9858,13 @@ try {
         if (urbanCanyon) {
             nodeRecord["urbanCanyonAirTemperature_K"] = canyonAir;
             nodeRecord["urbanCanyonSurfaceCoefficient_W_m2_K"] = canyonSurfaceH;
-            nodeRecord["urbanCanyonNeutralSurfaceCoefficient_W_m2_K"] = urbanExchange.surface;
+            // 2026-12-08 公式统一：街谷改 Macdonald + DOE-2 + 路面对数律；记录路面系数、U_can、屋顶风、λp、λf。
+            nodeRecord["urbanRoadCoefficient_W_m2_K"] = urbanExchange.road;
+            nodeRecord["urbanCanyonWind_m_s"] = urbanExchange.canyonWind;
+            nodeRecord["urbanPlanAreaIndex"] = urbanExchange.planAreaIndex;
+            nodeRecord["urbanFrontalAreaIndex"] = urbanExchange.frontalAreaIndex;
             nodeRecord["urbanCanyonConvectiveVelocity_m_s"] = canyonConvectiveVelocity;
-            nodeRecord["urbanRoofCoefficient_W_m2_K"] = urbanExchange.roof;
+            nodeRecord["urbanRoofWind_m_s"] = urbanExchange.roofWind;
         }
         if (!nodeSensitivity.is_null()) nodeRecord["sensitivity"] = nodeSensitivity;
         runIndex.value["products"].push_back(diagnosticFile);

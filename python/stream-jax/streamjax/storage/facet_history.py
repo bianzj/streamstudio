@@ -62,7 +62,7 @@ def initialize_history(temperature, sunlit_fraction, *, soil_method=0, wall_slab
         if keep_memory:
             memory = jnp.zeros(temperature.shape + (s["param.soil.memory_modes"],), dtype=temperature.dtype)
     elif soil_method == 2:
-        n = len(s["param.soil.column_edges"]) - 1
+        n = len(soil_physics.column_edges()) - 1   # 2026-12-08 公式统一（规范 §1.17）：统一土柱 17 层
         profile = jnp.broadcast_to(temperature[..., None], temperature.shape + (n,))
         bottom = temperature[..., 0]
     if wall_slab is not None:

@@ -123,7 +123,7 @@ foreach (DIR IN LISTS HISTREAM_SOURCE_DIRS)
     list(APPEND SOURCE_FILES ${PART_SOURCES})
     list(APPEND HEADER_FILES ${PART_HEADERS})
 endforeach ()
-list(REMOVE_ITEM SOURCE_FILES "${ENGINE_SOURCE_DIR}/thirdparty/histream/src/spa.cpp")
+# 2026-12-08 公式统一（规范 §1.20）：thirdparty/histream/src/spa.* 已删除，唯一的 SPA 在 engine_solar（shared/imaging/physics/spa.cpp）。
 list(APPEND SOURCE_FILES
     "${ENGINE_SOURCE_DIR}/shared/io/fileio.cpp"
     "${ENGINE_SOURCE_DIR}/shared/io/fileio_json.cpp"

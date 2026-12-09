@@ -40,6 +40,22 @@ struct SpectralBand {
 // 温度来源：Rt = 由配置提供四个组分温度（辐射传输成像）；Eb = 由能量平衡求解。
 enum class TemperatureMode { Rt, Eb };
 
+// 2026-12-08 参数统一：反演与同化共用的缺省值只在这里定义一处（用户定：以界面为准）。
+// 观测误差按观测类型：LST 1 K、亮温 0.5 K；组分温度先验 sd 5 K、组分间相关 0.25；LSCT 同地类窗口 3。
+constexpr double kDefaultSigmaBrightnessK = 0.5;
+constexpr double kDefaultSigmaLstK = 1.0;
+constexpr double kDefaultTemperaturePriorSd = 5.0;
+constexpr double kDefaultTemperatureCorrelation = 0.25;
+constexpr int kDefaultInversionWindow = 3;
+constexpr double kDefaultLstWavelengthUm = 10.5;
+// 温度有效域（2026-12-08 参数统一，引擎、服务端、Python 同值）：
+//   地表温度产品有效域 200–380 K（LST / LSCT / 同化 / 分裂窗 QA）；组分温度输入合理性检查 150–400 K（也是反演搜索域）。
+constexpr double kProductValidLowK = 200.0, kProductValidHighK = 380.0;
+constexpr double kComponentInputLowK = 150.0, kComponentInputHighK = 400.0;
+// 土壤体积含水量进入 STREAM 的截断范围（m³ m⁻³，2026-12-08 参数统一）：用户栅格、强迫 swvl1、生长模块输出、StreamJAX、
+// 同化控制量上下界共用；大于 1 的值一律按百分数（÷100）。
+constexpr double kSoilMoistureMin = 0.05, kSoilMoistureMax = 0.55;
+
 // One thermal observation used by the inversion: a brightness-temperature (or LST-product) band, its wavelength,
 // 1-sigma error and view geometry (absent VZA/VAA reuse the scene view geometry).
 // 反演观测种类：Brightness 亮温，Lst 地表温度产品；见上方 InversionObservation 说明。
@@ -48,8 +64,8 @@ struct InversionObservation {
     std::string name;
     ObservationKind kind = ObservationKind::Brightness;
     Field value;              // K
-    double wavelength = 10.5; // um
-    double sigma = 0.5;       // K
+    double wavelength = kDefaultLstWavelengthUm; // um
+    double sigma = kDefaultSigmaBrightnessK;     // K (LST observations default to kDefaultSigmaLstK, see config.cpp)
     Field vza, vaa;           // degrees
 };
 
@@ -63,17 +79,17 @@ struct InversionConfig {
     InversionTarget target = InversionTarget::None;
     std::vector<InversionObservation> observations;
     Field mask;                    // optional; non-zero = cloud / unusable
-    double priorSd = 5.0;          // K, background error of each component
-    double priorCorrelation = 0.0; // between components of one pixel
+    double priorSd = kDefaultTemperaturePriorSd;              // K, background error of each component
+    double priorCorrelation = kDefaultTemperatureCorrelation; // between components of one pixel (2026-12-08: 0 → 0.25)
     double emissivitySd = 0.01;    // LST: emissivity error propagated into the uncertainty
-    int window = 1;                // LSCT: odd s x s window of same-class pixels sharing the components
+    int window = kDefaultInversionWindow;  // LSCT: odd s x s window of same-class pixels sharing the components (2026-12-08: 1 → 3)
     int maxIterations = 20;
     double tolerance = 1e-3;       // K
     bool enabled() const { return target != InversionTarget::None; }
 };
 struct SplitWindowTiRT {
     Field lai, soilShort, soilLong, leafShort, leafLong, sza, saa, vaa;
-    double hotspot = 0.1;
+    double hotspot = 0.2;  // 2026-12-08: 0.1 → 0.2 (kDefaultHotspot, physics/constants.h)
 };
 
 struct SplitWindowConfig {
@@ -104,8 +120,8 @@ struct AssimilationConfig {
     std::vector<AssimilationView> views;  // brightness only
     std::string optical;                  // optional: one band per optical band
     std::string uncertainty, covariance, qa, opticalUncertainty, opticalQa;
-    double sigmaBrightnessK = 0.5, sigmaLstK = 1.0, sigmaComponentK = 2.0, sigmaReflectance = 0.02;
-    double lstWavelengthUm = 10.5;
+    double sigmaBrightnessK = kDefaultSigmaBrightnessK, sigmaLstK = kDefaultSigmaLstK, sigmaComponentK = 2.0, sigmaReflectance = 0.02;
+    double lstWavelengthUm = kDefaultLstWavelengthUm;
     // rejectQaBits = 895 = 二进制 1101111111：剔除 QA 第 0–6、8–9 位被置位的观测，第 7 位不剔除；
     // 各位定义见 README
     unsigned rejectQaBits = 895;  // invalid/ill-conditioned/low-support/not-converged; bits 0-6,8-9 except bit 7
@@ -198,6 +214,14 @@ struct ImageConfig {
     // is soilResistance {"method": "constant"}, soilThermal "constant", leafWaterStress "constant".
     bool soilResistanceFromMoisture = true;
     double soilResistance = 200.0;
+    // 2026-12-08: the soil surface resistance, conductivity, heat capacity and the reference height are taken from
+    // the class table (classes.json soil / atmosphere, overridable through classTable) unless the run configuration
+    // gives them explicitly; the *Set flags record which ones were given. The values above are then the overrides.
+    bool soilResistanceMethodSet = false;
+    bool soilResistanceValueSet = false;
+    bool soilConductivitySet = false;
+    bool soilVolumetricCapacitySet = false;
+    bool referenceHeightSet = false;
     // Leaf water stress beta(theta) multiplies Vcmax: 0 below stressWiltingWetness, 1 above stressCriticalWetness,
     // linear in between, wetness = soil moisture / class saturatedMoisture. Soil grounds only.
     bool leafStressFromMoisture = true;
@@ -206,8 +230,8 @@ struct ImageConfig {
     double stomatalG0 = 0.01;
     double minWindSpeed = 0.05;
     double maxAerodynamicResistance = 400.0;
-    double referenceHeight = 15.0;
-    double heatRoughnessKb = -1.0;  // >0 overrides the per-class value in classes.json
+    double referenceHeight = 15.0;  // override only when referenceHeightSet; else classes.json atmosphere.referenceHeight
+    double heatRoughnessKb = -1.0;  // >0 overrides the kB^-1 formula (2026-12-08 formula unification) and any classTable value
                                     // FIX(2026-11-21 B4): bare-soil path only (LAI < 0.5), see energy.h Ground
     // Soil emissivity (dry end). When `soilEmissivitySet` (energy.soilEmissivity given) it replaces
     // ground.emissivity of every soil class, so the EB balance and the imaging / retrieval use one value;
@@ -217,7 +241,10 @@ struct ImageConfig {
     // Emissivity of saturated soil. Negative keeps the built-in dry-to-wet gain
     // (soilEmissivity + 0.03, capped at 0.995), see physics/soil_emissivity.h.
     double soilEmissivityWet = -1.0;
-    double leafEmissivity = 0.985;
+    // 2026-12-08 参数统一：叶片宽带发射率缺省 = 地类 1 − reflTir − transTir（内置 0.975），EB 与成像共用；
+    // leafEmissivitySet（写了 energy.leafEmissivity）时替换所有植被地类的叶片发射率（image.cpp），两边仍共用。
+    double leafEmissivity = 0.975;
+    bool leafEmissivitySet = false;
     // Thermal imaging: soil directional emissivity from the Hapke rough-surface model, anchored to the class
     // hemispherical value so the broadband balance is unchanged. "constant" keeps the flat class value.
     bool hapkeSoilEmissivity = true;
@@ -226,10 +253,10 @@ struct ImageConfig {
     // convention of MODIS/AHI/SLSTR LST products, so the view-angle response survives. "directional": normalise by
     // the directional emissivity, which removes the angular signal for an isothermal bare soil.
     bool referenceSurfaceTemperature = true;
-    double soilConductivity = 1.55;
-    double soilVolumetricCapacity = 1.298e6;
+    double soilConductivity = 1.55;       // override only when soilConductivitySet; else the class ground value
+    double soilVolumetricCapacity = 1.298e6;  // override only when soilVolumetricCapacitySet; else the class value
     // "moisture": soil conductivity / heat capacity from the pixel soil moisture (Johansen, coarse soil);
-    // "constant": soilConductivity / soilVolumetricCapacity for every soil pixel.
+    // "constant": the class values (or soilConductivity / soilVolumetricCapacity when given) for every soil pixel.
     bool soilThermalFromMoisture = true;  // 2026-12-03 default "moisture" (was "constant")
     double soilHeatFraction = 0.35;  // 2026-11-28 统一：0.25 → 0.35（与 stream-engine 的 GST、FacetEB 直接法相同）
     int solarBinWidth = 50;  // nm, energy-balance shortwave grouping (1 = full 1 nm integration)

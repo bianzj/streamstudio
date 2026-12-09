@@ -59,9 +59,9 @@ def _net_ve(sw_abs, lw_abs, temperature, emissivity, is_leaf, s):
 
 
 def _blackbody_exitance_ve(temperature, s):
-    # Stefen_Boltzmann in the VoxelEB shader emits with 5.6704e-8.
-    # Its Newton denominator separately uses the CODATA SIGMASB constant.
-    emission_sigma = s["const.stefan_boltzmann"] * (5.6704 / 5.670374419)
+    # 2026-12-08 参数统一：VoxelEB 着色器 Stefen_Boltzmann 的 5.6704e-8 统一为 5.670374419e-8（CODATA 2018，与 SIGMASB 同值），
+    # 这里相应去掉原先复刻 5.6704 的缩放 (5.6704 / 5.670374419)，直接用 const.stefan_boltzmann。
+    emission_sigma = s["const.stefan_boltzmann"]
     return emission_sigma * temperature ** 4
 
 def canopy_ground_fluxes(absorbed, emitted_one_side, lai):

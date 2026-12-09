@@ -138,7 +138,9 @@ urban::Canyon ProjectJson::urbanCanyon() const {
     const auto& settings = control();
     const auto it = settings.find("urbanAerodynamics");
     if (it == settings.end() || it->is_null()) return {};
-    return urban::canyonGeometry(number(*it, "buildingHeight", 0), number(*it, "streetWidth", 0));
+    // 2026-12-08 公式统一（规范 §1.6）：可选 planAreaIndex（λp）、frontalAreaIndex（λf），缺省 −1 = 未给出。
+    return urban::canyonGeometry(number(*it, "buildingHeight", 0), number(*it, "streetWidth", 0),
+                                 number(*it, "planAreaIndex", -1), number(*it, "frontalAreaIndex", -1));
 }
 const ProjectJson::Json& ProjectJson::objects() const { return arrayMember(objectMember(m_configuration, "objects"), "items"); }
 const ProjectJson::Json& ProjectJson::spectra() const { return arrayMember(m_configuration, "spectra"); }

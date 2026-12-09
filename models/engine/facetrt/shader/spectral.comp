@@ -77,7 +77,8 @@ float backgroundReflectance(float value,uint f) {
 // mu 为视线余弦；公式形式来自 Hapke 型发射近似（待核对其文献来源）。
 float directionalEmission(float base,float mu) {
     float root=sqrt(1.0-clamp(1.0-base*base,1e-5,0.999));
-    precise float value=root*(1.0+2.0*mu/1.5)/(1.0+2.0*mu/1.5*root);
+    // 2026-12-08 公式统一（规范 §1.22）：Hapke 热红外 K 1.5 → 1.0（与 CPU kHapkeThermalK 相同）。
+    precise float value=root*(1.0+2.0*mu/1.0)/(1.0+2.0*mu/1.0*root);
     return value;
 }
 // 作用：背景面元的方向性发射率（旧版本，同上仅在 strength<=0 时被调用）：

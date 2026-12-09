@@ -85,6 +85,8 @@ struct PixelEbDiagnostics {
 };
 
 // Zero-based indices in the forcing raster, also consumed by the imaging operators.
+constexpr size_t kPixelEbAirTemperatureBand = 0;  // 2026-12-08（规范 §1.20）：成像的过境太阳位置折射用 Ta、p
+constexpr size_t kPixelEbPressureBand = 2;
 constexpr size_t kPixelEbShortwaveBand = 4;
 constexpr size_t kPixelEbLongwaveBand = 5;
 

@@ -87,8 +87,9 @@ void main()
     float Ts,Gst;
 
 
-    // 该体元的历史温度在 voxelTlasts 中的起点（每体元 TLASTNUM 个节点，下标 0 为最新）。
-    uint TlastId = bufferId * TLASTNUM;
+    // 该体元的历史温度在 voxelTlasts 中的起点（每体元 TLAST_STRIDE 个槽：方法 1 历史/钢板用前 TLASTNUM 个，
+    // 方法 2 土柱用 SOIL_COLUMN_LAYERS 个；2026-12-08 公式统一 §1.17）。
+    uint TlastId = bufferId * TLAST_STRIDE;
  
     // 只有土壤、建筑、水体需要历史温度（类别用浮点近似比较，等价于相等判断）。
     bool type = (abs(typeId*1.0 - TYPE_SOIL*1.0) < 0.1)
@@ -220,8 +221,8 @@ void main()
                 voxelTempes[bufferId].sunlit,
                 sunlitFraction);
 
-            float ToldProfile[TLASTNUM], Mprofile[TLASTNUM], TnewProfile[TLASTNUM];
-            for(int kdepth = 0; kdepth < TLASTNUM; kdepth++){
+            float ToldProfile[SOIL_COLUMN_LAYERS], TnewProfile[SOIL_COLUMN_LAYERS];
+            for(int kdepth = 0; kdepth < SOIL_COLUMN_LAYERS; kdepth++){
                 // Both slots now represent the same physical soil column.
                 // mix() also removes any stale split-column state safely.
                 ToldProfile[kdepth] = mix(
@@ -230,18 +231,16 @@ void main()
                     sunlitFraction);
                 if (isnan(ToldProfile[kdepth]) || isinf(ToldProfile[kdepth])) ToldProfile[kdepth] = Ta;
                 TnewProfile[kdepth] = 0.0;
-                Mprofile[kdepth] = soilMoistureFraction(
-                    localSoilMoisture(bufferId, bioId), soilSets[bioId].SatWater);
             }
-            Soilheatflux(ToldProfile, Mprofile,
+            // 2026-12-08 公式统一（规范 §1.16、§1.17）：共用土柱（17 层到 3 m，零通量）+ 缺省 Johansen 热物性。
+            float cs, rhos, lamb, referenceMoisture;
+            localSoilThermal(bufferId, bioId, typeId, cs, rhos, lamb, referenceMoisture);
+            Soilheatflux(ToldProfile, localSoilMoisture(bufferId, bioId),
                          actualSurfaceTemperature - 273.15,
-                         soilSets[bioId].Tsoil,
-                         Gst, TnewProfile, dtime,
-                         soilSets[bioId].cs, soilSets[bioId].rhos,
-                         soilSets[bioId].lambdas, soilSets[bioId].SatWater,
-                         soilSets[bioId].SMC);
+                         Gst, TnewProfile, dtime, cs, rhos, lamb,
+                         soilSets[bioId].SatWater, referenceMoisture);
 
-            for(int kdepth = 0; kdepth < TLASTNUM; kdepth++){
+            for(int kdepth = 0; kdepth < SOIL_COLUMN_LAYERS; kdepth++){
                 voxelTlasts[TlastId + kdepth].sunlit = TnewProfile[kdepth];
                 voxelTlasts[TlastId + kdepth].shaded = TnewProfile[kdepth];
             }

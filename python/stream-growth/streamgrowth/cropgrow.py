@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .atmosphere import day_length, et0_fao56
+from .atmosphere import ATMOSPHERE_CO2_PPM, day_length, et0_fao56
 from .soilwater import WATER_REGIMES, Bucket  # noqa: F401  （WATER_REGIMES 供 crop.py 用）
 
 DATA = Path(__file__).with_name("data") / "crop_parameters.json"
@@ -124,7 +124,7 @@ class CropSetup:
     max_duration: int = 330
     latitude: float = 35.0
     elevation: float = 50.0
-    co2: float = 415.0
+    co2: float = ATMOSPHERE_CO2_PPM  # 2026-12-08 参数统一：原 415，改为 classes.json atmosphere.co2（380）
     water_regime: str = "rainfed"
     smw: np.ndarray | float = 0.10  # 凋萎点
     smfc: np.ndarray | float = 0.32  # 田间持水量

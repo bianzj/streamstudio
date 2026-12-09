@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import cropgrow
+from .atmosphere import ATMOSPHERE_CO2_PPM
 from .soils import SOIL_TEXTURES
 
 STATE_COLUMNS = (
@@ -50,7 +51,7 @@ class CropConfig:
     irrigation_events: dict = field(default_factory=dict)  # date -> mm
     auto_irrigation_threshold: float = 0.65
     rue_scale: float = 1.0
-    co2: float = 415.0
+    co2: float = ATMOSPHERE_CO2_PPM  # 2026-12-08 参数统一：原 415，改为 classes.json atmosphere.co2（380）
     overrides: dict = field(default_factory=dict)
     library_extra: str | dict | None = None
 

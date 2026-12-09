@@ -36,7 +36,7 @@ from ..geotiff import InputError, RasterReader
 LSCT2_STATUSES = ("not_attempted", "accepted", "insufficient_observations", "ill_conditioned", "nonphysical", "solver_failure",
                   "pixel_failed", "edge")
 LSCT2_CODE = {name: code for code, name in enumerate(LSCT2_STATUSES)}
-LS4T_WAVELENGTH_UM = 10.8  # LS4T 两组分代码里写成模块常数的反演波长
+LS4T_WAVELENGTH_UM = 10.5  # LS4T 两组分代码里写成模块常数的反演波长（slstr_lsct2_v2_0.WL）；2026-12-08 参数统一：10.8 → 10.5
 
 
 # ---------------------------------------------------------------------------
@@ -185,11 +185,11 @@ def _nadir_index(views, shape):
 # ---------------------------------------------------------------------------
 @contextlib.contextmanager
 def ls4t_lsct2_modules(wavelength_um: float):
-    """取 LS4T 两组分模块。LS4T 把反演波长写成模块常数 WL = 10.8 μm（v2_0 定义、scene 里有一份拷贝），
+    """取 LS4T 两组分模块。LS4T 把反演波长写成模块常数 WL（v2_0 定义、scene 里有一份拷贝；2026-12-08 起为 10.5 μm），
     算法函数在调用时读它；要用别的波长时在任务运行期间临时替换这两个常数，结束后恢复，算法代码不动。
 
     批处理核 slstr_lsct2_batch 在导入时就用 v20.WL 算好 Planck 常数 C1、C2（numba 编译时再冻结进机器码、
-    cache=True 还会落盘），所以它必须在替换波长之前导入——这里先导入它，保证它的常数与磁盘缓存永远对应 10.8 μm；
+    cache=True 还会落盘），所以它必须在替换波长之前导入——这里先导入它，保证它的常数与磁盘缓存永远对应 LS4T_WAVELENGTH_UM；
     其它波长由 lsct2_scene_kernel 另行处理。"""
     try:  # 先于波长替换导入（见上）；导入失败（缺库以外的问题，如缓存目录不可写）只影响整景核，任务退回逐像元
         from streamsensors.slstr import slstr_lsct2_batch  # noqa: F401
@@ -218,9 +218,9 @@ LSCT2_KERNEL_CHUNK = 1 << 18    # 每次调用编译核处理的中心像元数�
 def _lsct2_specialized_solve(batch, wavelength_um: float):
     """按给定波长重新编译 LS4T 批处理核（不改 LS4T 文件，不用磁盘缓存）。
 
-    numba 把模块全局量当编译期常数，批处理核里的 C1、C2 是导入时按 10.8 μm 算好的；换波长时临时改 v20.WL 对它无效。
+    numba 把模块全局量当编译期常数，批处理核里的 C1、C2 是导入时按 LS4T_WAVELENGTH_UM 算好的；换波长时临时改 v20.WL 对它无效。
     做法：取各编译函数的原始 Python 函数（Dispatcher.py_func），连同一份把 C1、C2 换成新波长的模块全局字典，
-    重新 njit（cache=False，避免与 10.8 μm 的磁盘缓存混用）。函数体仍是 LS4T 的原代码。"""
+    重新 njit（cache=False，避免与 LS4T_WAVELENGTH_UM 的磁盘缓存混用）。函数体仍是 LS4T 的原代码。"""
     import types
 
     import numba
@@ -240,7 +240,7 @@ def _lsct2_specialized_solve(batch, wavelength_um: float):
 def lsct2_scene_kernel(wavelength_um: float, modules) -> tuple:
     """返回 (LS4T 批处理核的 _solve, 说明)。须在 ls4t_lsct2_modules(wavelength_um) 的上下文里调用。
 
-    10.8 μm 直接用 LS4T 的核（磁盘缓存有效）；其它波长用 _lsct2_specialized_solve 重编译的核。首次取得时做自检：
+    LS4T_WAVELENGTH_UM（10.5 μm）直接用 LS4T 的核（磁盘缓存有效）；其它波长用 _lsct2_specialized_solve 重编译的核。首次取得时做自检：
     一个小合成场上，可行区整景核与 LS4T 标量函数 v22.fit_swath 都接受并还原真值、越界区整景核的解贴在温差上界、
     两者都接受处温度差 < 0.01 K——核的常数不对（包括误用了别的波长的缓存）时自检不过，任务退回逐像元求解。"""
     import sys

@@ -104,6 +104,8 @@ def initialize_history(temperature, sunlit_fraction=-1, *, full_history=False, b
     if bottom_temperature is None:
         records = jnp.broadcast_to(temperature[..., None], temperature.shape + (n,))
     else:
+        # 2026-12-08 公式统一（规范 §1.17）：方法 2 土柱为统一网格的 18 个层界面节点（零通量底），底温只用于初始剖面
+        n = len(soil.column_edges())
         bottom = jnp.broadcast_to(bottom_temperature, temperature.shape[:-1])[..., None, None]
         records = temperature[..., None] + (bottom - temperature[..., None]) * jnp.linspace(0.0, 1.0, n)
     memory = (jnp.zeros(temperature.shape + (s["param.soil.memory_modes"],), dtype=temperature.dtype)
@@ -122,7 +124,7 @@ def _transfer_records(transfer, values):
 def prepare_history(state, sunlit_fraction, dt, *, material, soil_method=0, specific_heat=None, density=None,
                     conductivity=None, bottom_temperature=None, moisture=None, saturated_moisture=None,
                     reference_moisture=None, water_volumetric_heat_capacity=None, water_mixing_depth=None,
-                    variant="ve", settings=None) -> PreparedVoxelHistory:
+                    johansen=None, variant="ve", settings=None) -> PreparedVoxelHistory:
     """Evaluate a homogeneous group of voxels over the same material branch.
 
     Select ``vegetation``, ``soil``, ``building`` or ``water`` as a static
@@ -130,6 +132,7 @@ def prepare_history(state, sunlit_fraction, dt, *, material, soil_method=0, spec
     dimensions preceding the sunlit/shaded axis. Soil methods 1 and 2 require
     specific heat, density and conductivity, and method 2 needs a bottom
     temperature in K. Its moisture defaults to the material's reference value.
+    ``johansen`` (soil, methods 1/2) evaluates λ and c·ρ by Johansen at the local moisture (thermalMethod johansen).
     """
     s = resolve(variant, settings, ("ve",), "prepare_history")
     if material not in ("vegetation", "soil", "building", "water"):
@@ -143,6 +146,23 @@ def prepare_history(state, sunlit_fraction, dt, *, material, soil_method=0, spec
     shape = state.temperature.shape[:-1]
     fraction = jnp.broadcast_to(jnp.clip(sunlit_fraction, 0.0, 1.0), shape)
     timestep = jnp.broadcast_to(dt, shape)
+    if johansen is not None and material == "soil" and soil_method in (1, 2):
+        # 2026-12-08 公式统一收尾（规范 §1.16）：土壤热物性按局部含水量求 Johansen（fluid_coupling.glsl localSoilThermal）：
+        # λ = k(θs, θ)、cs·ρ = C(θs, θ)，参考含水量取局部 θ（C 已含孔隙水，不再叠加 4.186e6·(θ − θref)）
+        use = jnp.asarray(johansen, dtype=bool)
+        theta_s = 0.45 if saturated_moisture is None else jnp.asarray(saturated_moisture)
+        theta_s = jnp.clip(jnp.where(theta_s > 1.0, theta_s * 0.01, theta_s), 0.05, 1.0)
+        local = reference_moisture if moisture is None else moisture
+        local = jnp.asarray(0.0 if local is None else local)
+        local = jnp.where(local > 1.0, local * 0.01, local)
+        k, c = soil.thermal_props(theta_s, local, variant=variant, settings=s)
+        cs = jnp.maximum(specific_heat, 1.0)
+        conductivity = jnp.where(use, k, conductivity)
+        density = jnp.where(use, c / cs, density)
+        specific_heat = jnp.where(use, cs, specific_heat)
+        reference_moisture = jnp.where(use, local, 0.0 if reference_moisture is None else reference_moisture)
+        moisture = local
+        saturated_moisture = jnp.where(use, theta_s, 1.0 if saturated_moisture is None else saturated_moisture)
     reference = state.records[..., 0]
     flux = slope = newton_slope = jnp.zeros_like(reference)
     modes = column_material = None

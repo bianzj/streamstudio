@@ -14,7 +14,7 @@ from scipy.linalg import lstsq
 
 from streamcore.radiometry import inv_planck, planck
 
-WL = 10.8
+WL = 10.5  # 2026-12-08 参数统一：LST 代表波长 10.8 → 10.5 µm（streamcore.unified_params.LST_WAVELENGTH_UM）
 WINDOW_RADIUS = 2
 MIN_WINDOW_PAIRS = 3
 MAX_WINDOW_CONDITION = 30.0

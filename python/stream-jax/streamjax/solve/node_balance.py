@@ -30,7 +30,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from streamjax.aero.resistance import _free_convection_fe, forced_object
+from streamjax.aero.resistance import forced_object, water_conductance
 from streamjax.core.settings import resolve
 from streamjax.flux.photovoltaic import photovoltaic
 from streamjax.flux.water_evap import water_evap
@@ -87,11 +87,15 @@ def physiology(leaf: LeafParams, env: LeafEnv, t, r, method, ci_mode="engine", *
 
 
 def _physiology_fe(leaf, env, t, r, method, ci_mode, s):
-    vapor, sat = _vapor_at_leaf_surface(env, t, r, s)
+    # 2026-12-08 公式统一（规范 §1.13）：叶面湿度/CO2 由统一 Ball–Berry 自洽求解，gb = 1/ra_leaf（摩尔），
+    # 不再在外部按 ea + (es − ea)·ra/(ra + rs) 估叶面水汽压；r 只为兼容保留
     if method == 0:
-        return _collatz_fe(leaf, t, env.state_par, vapor, env.air_pressure, env.rel_depth, env.co2, env.air_density, ci_mode, s)
-    return _farquhar(leaf, t, env.state_par, jnp.clip(vapor / sat, 0.0, 1.0), env.air_pressure, env.rel_depth, env.co2,
-                     env.air_density, "fe", s)[3]
+        return _collatz_fe(leaf, t, env.state_par, env.vapor_pressure, env.air_pressure, env.rel_depth, env.co2,
+                           env.air_density, ci_mode, s, env.leaf_aero_resistance)
+    sat = _saturation(t, s)
+    return _farquhar(leaf, t, env.state_par, jnp.clip(env.vapor_pressure / sat, 0.0, 1.0), env.air_pressure,
+                     env.rel_depth, env.co2, env.air_density, "fe", s, None, env.vapor_pressure,
+                     env.leaf_aero_resistance)[3]
 
 
 def thermal_residual(trial, resistance, env: LeafEnv, *, variant="fe", settings=None):
@@ -204,11 +208,19 @@ class ObjectEnv(NamedTuple):
     previous_temperature: jnp.ndarray
     radiation: SideRadiation
     air: Air
-    wind: jnp.ndarray = 0.0
+    wind: jnp.ndarray = 0.0              # V at the face centre (log profile, 规范 §1.7)
     convective_scale: jnp.ndarray = 1.0
     radiation_scale: jnp.ndarray = 1.0
     sensible_override: jnp.ndarray = 0.0
     pv: PhotovoltaicSpec = PhotovoltaicSpec()
+    cos_tilt: jnp.ndarray = 0.0          # DOE-2/TARP: roof up 1, wall 0, facing down −1
+    # 2026-12-08 公式统一（规范 §1.7、§1.19）：DOE-2 粗糙度系数 R_f（MediumRough 1.52；玻璃 1.00，金属 1.11），
+    # 水面对数律的参考高度（z − d = max(z_ref, 2) m，facetrtcore.cpp 同）
+    roughness: jnp.ndarray = 1.52
+    reference_height: jnp.ndarray = 2.0
+    # 2026-12-08 公式统一收尾（规范 §1.19）：所在柱的 1/L（m⁻¹，水面对数律的 ψ 用；facetrtcore.cpp columnInverseL）。
+    # 有柱边界时由 facet_coupling 按柱填入；``wind`` 同时由柱廓线换到面心高度（水面为参考有效风 U_eff）。
+    inverse_l: jnp.ndarray = 0.0
 
 
 class ShellEnv(NamedTuple):
@@ -344,20 +356,16 @@ def _ground_fe(env, relax, mode, s):
 def _ground_flux_fe(t, env, s):
     rn = _side_net(t, env.radiation, s)
     rho_cp = env.air.density * s["const.cp_air"]
-    excess = t - env.air.reference_temperature
-    rb, extra = lax.cond(
-        env.stability_correction,
-        lambda: _free_convection_fe(env.aero_resistance, excess, True, s),
-        lambda: _free_convection_fe(env.aero_resistance, excess, False, s),
-    )
+    # 2026-12-08 公式统一（规范 §1.3、§1.14）：Kondo–Ishida 自由对流已删除（低风/对流增强改由 aero 的 U_eff = hypot(U, w*)
+    # 计入 ra）；干土截断（θ < 0.03 时 LE = 0）已删除，``env.dry`` 只为兼容保留、不再生效（Sellers rss 自然给出大阻抗）。
+    rb = env.aero_resistance
     override = env.sensible_override > 0.0
     conductance = jnp.where(override, env.sensible_override, rho_cp / rb)
     h, slope_h = _sensible_fe(t, env.air.reference_temperature, conductance)
-    slope_h = slope_h + jnp.where(override, 0.0, rho_cp * jnp.maximum(0.0, extra))
     rb = jnp.where(override, rho_cp / conductance, rb)
     args = (t, env.air.density, env.air.pressure, env.air.vapor_pressure, rb, env.surface_resistance, s)
-    le = jnp.where(env.dry, 0.0, _latent_fe(*args))
-    slope_le = jnp.where(env.dry, 0.0, _latent_slope_engine_fe(*args))
+    le = _latent_fe(*args)
+    slope_le = _latent_slope_engine_fe(*args)
     soil_g, soil_slope = ratio(rn, settings=s)
     affine = env.soil_method != 0
     g = jnp.where(affine, env.storage_slope * t + env.storage_offset, soil_g)
@@ -408,7 +416,16 @@ def _object_flux_fe(t, body, s, *, wall, outdoor_side, storage_slope, storage_of
     radiation = jax.tree.map(_as_sides, body.radiation)
     rn = object_net(*_side_net(t, radiation, s), wall, outdoor_side, body.radiation_scale, settings=s)
     faces = jnp.where(wall | water, 1.0, s["param.aero.forced_convection_default_faces"])
-    forced = forced_object(body.wind, body.convective_scale, faces, settings=s)
+    # 2026-12-08 公式统一（规范 §1.7）：DOE-2（原 (5.8 + 4.1√U)·scale），ΔT = 当前面温 − 参考气温，R_f 按材料
+    forced = forced_object(body.wind, body.convective_scale, faces, delta_t=t - body.air.reference_temperature,
+                           cos_tilt=body.cos_tilt, roughness=body.roughness, settings=s)
+    # 2026-12-08 公式统一（规范 §1.19）：水面 = scale·ρcp/ra_water，ra 为对数律 + Charnock z0m + Brutsaert 光滑面 kB⁻¹
+    # （引擎 facetrtcore.cpp updateObjectExchange；水面的 body.wind 为参考有效风 U_eff，ψ 用所在柱的 1/L）
+    water_h = body.convective_scale * water_conductance(body.wind, body.reference_height,
+                                                        body.air.density * s["const.cp_air"],
+                                                        body.air.reference_temperature, body.air.pressure,
+                                                        body.inverse_l)
+    forced = jnp.where(water, water_h, forced)
     conductance = jnp.where(body.sensible_override > 0.0, body.sensible_override, forced)
     h, hs = _sensible_fe(t, body.air.reference_temperature, conductance)
     g = storage_slope * (t - body.previous_temperature) + storage_offset

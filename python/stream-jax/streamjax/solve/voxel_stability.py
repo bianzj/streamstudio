@@ -7,6 +7,7 @@ import jax.numpy as jnp
 
 from streamjax.aero.stability import inverse_obukhov
 from streamjax.core.settings import resolve
+from streamjax.physics import unified_exchange as ue
 
 
 class VoxelStabilityStep(NamedTuple):
@@ -18,6 +19,8 @@ class VoxelStabilityStep(NamedTuple):
     change: jnp.ndarray
     converged: jnp.ndarray
     available: jnp.ndarray
+    # 2026-12-08 公式统一（规范 §1.3）：域平均显热（未经 MOST 可用性屏蔽）的 Deardorff w*，m s⁻¹
+    convective_velocity: jnp.ndarray = 0.0
 
 
 class _SceneAero(NamedTuple):
@@ -83,6 +86,7 @@ def _stability_step_ve(inverse_l, sensible, sunlit_fraction, lad, is_leaf, scale
     available = reported & jnp.asarray(enabled, dtype=bool)
     current = jnp.where(available, inverse_l, 0.0)
     heat = _scene_heat(sensible, sunlit_fraction, lad, is_leaf, scale, domain_columns, mode, s)
+    wstar = ue.convective_velocity(heat, rho, temperature, xp=jnp)
     heat = jnp.where(available, heat, 0.0)
     target = inverse_obukhov(heat, rho, temperature, scene, variant="ve", settings=s)
     target = jnp.where(available, target, 0.0)
@@ -95,4 +99,4 @@ def _stability_step_ve(inverse_l, sensible, sunlit_fraction, lad, is_leaf, scale
     proposed = current + s["control.stability_relaxation"] * (target - current)
     inverse = jnp.where(can_advance, proposed, current)
     return VoxelStabilityStep(inverse, target, heat, scene.friction_velocity, scene.effective_height,
-                              change, converged, available)
+                              change, converged, available, wstar)

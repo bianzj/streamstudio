@@ -71,22 +71,29 @@ const float InvPI = 0.318309886183790671538;
 #define EPSION_3 0.001
 
 #define EPSION 0.00000001
-// HSPOT：Kuusk 热点模型的热点参数缺省值（待核对）。下方原注释说明消光所用叶片投影 G 的来源。
+// HSPOT：Kuusk 热点模型的热点参数缺省值（射线尚未穿过任何冠层体元时的初值，命中冠层后取该冠层 hspot）。
+// 2026-12-08 参数统一：0.5 → 0.2（与 JSON hspot 回退、classes.json“不知道地类时”的 0.2 一致）。
+// 下方原注释说明消光所用叶片投影 G 的来源。
 // Hotspot_Kuusk takes the leaf projections G of the sun/view directions used
 // for extinction (CanopyG); there is no fixed leaf G constant any more.
-#define HSPOT 0.5
+#define HSPOT 0.2
 
 // 计算着色器线程组尺寸：2D 分组 8×8，1D 分组 64，3D 分组 8³（待核对各自使用处）。
 #define GROUP_SIZEXY 8
 #define GROUP_SIZEX 64
 #define GROUP_SIZEXYZ 8
 
-// PID2 ≈ 89.26°（略小于 π/2 的角度上限，用来避免天顶角余弦为 0；待核对）。
+// PID2：π/2。2026-12-08 参数统一：原值 1.557963（≈89.26°，首版遗留，曾用于 VoxelEB ψm 中性/不稳定分支）
+//   改为精确 π/2；aeresist.comp 现直接用 M_PI_2，本宏仅为兼容保留。
 // TLASTNUM：土壤温度“上一时刻”节点数；BANDNUM 的含义待核对。
 // （2026-11-25 删除了未被任何编译中着色器引用的 MAXSTEP 宏；步数上限取 setting.maxStep。）
 // BANDNUM=2162 与下方 NBAND=2002 两者用途不同（待核对）。
-#define PID2 1.557963
+#define PID2 1.5707963267948966
 #define TLASTNUM 8
+// 2026-12-08 公式统一（规范 §1.17）：土壤方法 2 土柱 17 层（1 cm×1.3 到 3 m，零通量）；每体元温度槽数 TLAST_STRIDE。
+// 与 structs.h 一致；方法 1 历史与船体钢板只用前 TLASTNUM 个槽。
+#define SOIL_COLUMN_LAYERS 17
+#define TLAST_STRIDE 17
 // Sum-of-exponentials modes of the soil method-1 history beyond TLASTNUM nodes
 // (SoilSet.inertiaHistory = 1); keep equal to structs.h.
 #define SOIL_MEMORY_MODES 12

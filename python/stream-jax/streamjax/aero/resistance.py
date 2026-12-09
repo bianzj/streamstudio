@@ -1,33 +1,31 @@
-"""Aerodynamic resistances (``aero.resistance.canopy``, ``aero.resistance.bulk``, ``aero.resistance.free_convection``), JAX.
+"""Aerodynamic resistances (``aero.resistance.canopy``, ``aero.resistance.bulk``, ``aero.resistance.forced_object``), JAX.
 
-Entry functions:
+2026-12-08 公式统一（规范 §1.1–1.10、§1.23；scratch/param-audit/formula-spec.md）：fe / ve / st 的冠层与裸地交换一律
+调用共用公式库 :mod:`streamjax.physics.unified_exchange`（``ue``），variant 只保留几何差异：
 
-* :func:`canopy`  ``aero.resistance.canopy@fe`` (+ the bare-ground ``aero.resistance.bulk@fe`` regime): leaf and soil
-  aerodynamic resistances, friction velocity and effective height of a ground column (``facetphysics::aerodynamics``).
-  Former ``diffinv.aero.aerodynamics``. Three regimes (bare ground / sparse foliage 0 < LAI <= sparse_lai / canopy),
-  selected with ``jnp.where`` on *safe* inputs so unused branches never put a NaN into a gradient.
-  G1 = U_h/u* follows ``param.aero.g1_form``: ``"inverse_sqrt"`` (default since the 2026-11-28 engine unification, Raupach
-  1994 as SCOPE / TiRT / STREAM) is max(g1_min, (cssoil + cr·LAI/2)^(-1/2)); ``"sqrt"`` is the former stream-engine
-  max(g1_min, sqrt(cssoil + cd·LAI/2)). ``cd`` is still the drag coefficient of the in-canopy wind decay n = cd·LAI/(2κ²).
-* :func:`free_convection`  ``aero.resistance.free_convection@fe``: effective ground resistance and extra sensible-heat
-  slope with Kondo & Ishida free convection (``facetphysics::groundExchange``). Former
-  ``diffinv.aero.ground_exchange``. Helpers :func:`free_conductance`, :func:`free_conductance_extra_slope`.
-* :func:`forced_object`  ``aero.resistance.forced_object@fe``: forced-convection conductance of non-leaf objects
-  (``H:shader/faceteb/energy.comp:136``).
+* 稳定度：``ue.psim/psih``，ζ ∈ [−5, 1]（§1.1）；粗糙子层 rar 与冠顶 Kh 用 st 形式（Garratt φ*，§1.2）。原 fe/ve 的
+  φH 中点积分（``control.roughness_sublayer_points``）已删除。
+* 阵风：U_eff = hypot(max(U, 0.05), w*)，w* = Deardorff (zi = 1000 m)（§1.3），三个引擎都接受 ``gust_speed``。
+  fe/ve 的 Kondo–Ishida 地面自由对流（原 ``free_convection`` / ``free_conductance``）已删除。
+* 裸地 kB⁻¹：Yang et al. 2008（§1.4），``heat_roughness_kb > 0`` 为显式覆盖（energy.heatRoughnessKb / 地类表）；
+  整体阻抗 ``ue.bulk_resistance``（§1.5）。fe/ve 原来 z0h = z0。
+* 阻抗网络（§1.10）：地面面积串联网络，土壤 r = above + rws + rbs；叶片 st（地面面积）above + 70/LAI·√(w/u)，
+  fe（每片叶面积）LAI·above + 70√(w/u)，ve 每面 = 2×(LAI·above + 70√(w/u))。删除 SCOPE 的 (LAI+1) 放大。
+* 非叶固体（§1.7、§1.8）：DOE-2（TARP 自然对流 + 强迫项，R_f 缺省 1.52），枝干 Churchill–Bernstein 圆柱。
 
-STREAM adds a separate canopy implementation, bare-ground bulk resistance, and convective gust speed. Settings: ``const.von_karman``, ``param.aero.*`` (cd, g1_form, wind and height thresholds),
-``param.raupach.*`` (cd1, cr, cssoil, psicor, g1_min, roughness sublayer, leaf / soil boundary terms, bare roughness),
-``limit.*`` floors, ``control.roughness_sublayer_points``, ``param.free_convection.*``, ``method.stability_correction``.
+几何差异（保留）：fe 参考高度 z = max(zref, h + max(2, h/2))、裸地 z = max(2, zref) − 0.01、LAI ≤ 0.01 稀疏切换；
+st z = max(zref, h + 0.1)、LAI < 0.5 smoothstep 过渡、每段阻抗上限 400；ve 见 :mod:`streamjax.aero.voxel`。
 """
 from __future__ import annotations
 
 from typing import NamedTuple
 
-from jax import lax
 import jax.numpy as jnp
 
-from streamjax.aero.stability import _most_st, _phi_h_fe, _psi_h_fe, _psi_m_fe, _stable_inverse_st
 from streamjax.core.settings import resolve
+from streamjax.physics import unified_exchange as ue
+
+X = jnp
 
 
 class Aero(NamedTuple):
@@ -55,183 +53,255 @@ class StreamAero(NamedTuple):
     stability_limited: jnp.ndarray
 
 
+class ExchangeAir(NamedTuple):
+    """Air state for kB⁻¹ (Yang 2008): sensible heat H (W m⁻², the same mean as for 1/L), density (kg m⁻³),
+    temperature (K) and pressure (hPa)."""
+    sensible_heat: jnp.ndarray = 0.0
+    density: jnp.ndarray | None = None
+    temperature: jnp.ndarray = 288.15
+    pressure: jnp.ndarray = 1013.25
+
+
+def _air_terms(air: ExchangeAir | None, s):
+    air = ExchangeAir() if air is None else air
+    t = jnp.asarray(air.temperature)
+    p = jnp.asarray(air.pressure)
+    rho = p * 100.0 / (s["const.gas_constant_dry_air"] * t) if air.density is None else jnp.asarray(air.density)
+    nu = ue.air_kinematic_viscosity(t, p * 100.0, xp=X)
+    return jnp.asarray(air.sensible_heat), rho, nu
+
+
+def bare_heat_roughness_kb(z0m, ustar, air: ExchangeAir | None = None, override=None, *, scheme=ue.KB_YANG2008,
+                           settings=None, variant="st"):
+    """kB⁻¹ of a bare / impervious / water surface (规范 §1.4). ``override > 0`` is an explicit override."""
+    s = resolve(variant, settings, ("fe", "ve", "st"), "bare_heat_roughness_kb")
+    h, rho, nu = _air_terms(air, s)
+    if isinstance(scheme, int):
+        if scheme == ue.KB_KANDA2007:
+            kb = ue.kb_kanda2007(z0m, ustar, nu, xp=X)
+        elif scheme == ue.KB_BRUTSAERT_SMOOTH:
+            kb = ue.kb_brutsaert_smooth(z0m, ustar, nu, xp=X)
+        else:
+            kb = ue.kb_yang2008(z0m, ustar, h, rho, nu, xp=X)
+    else:   # traced / per-pixel scheme code (StreamSurface.heat_roughness_scheme)
+        code = jnp.asarray(scheme)
+        kb = jnp.where(code == ue.KB_KANDA2007, ue.kb_kanda2007(z0m, ustar, nu, xp=X),
+                       jnp.where(code == ue.KB_BRUTSAERT_SMOOTH, ue.kb_brutsaert_smooth(z0m, ustar, nu, xp=X),
+                                 ue.kb_yang2008(z0m, ustar, h, rho, nu, xp=X)))
+    if override is None:
+        return kb
+    override = jnp.asarray(override)
+    return jnp.where(override > 0.0, override, kb)
+
+
+# ----------------------------------------------------------------------------------------------- shared canopy core
+class CanopyCore(NamedTuple):
+    """Vegetated-column pieces shared by fe, ve and st (ground-area network, 规范 §1.2, §1.10)."""
+    displacement: jnp.ndarray
+    roughness: jnp.ndarray
+    sublayer_top: jnp.ndarray
+    friction_velocity: jnp.ndarray
+    above: jnp.ndarray          # rai + rar + rac (s m⁻¹)
+    soil_profile: jnp.ndarray   # rws (s m⁻¹)
+    leaf_wind: jnp.ndarray      # u at z0 + d (m s⁻¹)
+    canopy_wind: jnp.ndarray    # u at h (m s⁻¹)
+    diffusivity: jnp.ndarray    # Kh at canopy top (m² s⁻¹)
+
+
+def raupach(height, lai, s):
+    """Raupach (1994) displacement and momentum roughness (m)."""
+    kappa = ue.C.karman
+    sq = jnp.sqrt(jnp.maximum(s["param.raupach.cd1"] * lai / 2.0, 1.0e-8))
+    g1 = jnp.maximum(jnp.maximum(s["param.raupach.cssoil"] + s["param.raupach.cr"] * lai / 2.0, 1.0e-8) ** -0.5,
+                     s["param.raupach.g1_min"])
+    d = height * (1.0 + jnp.expm1(-sq) / sq)
+    z0 = jnp.maximum((height - d) * jnp.exp(-kappa * g1 + s["param.raupach.psicor"]), ue.C.bulk_z0_min)
+    return d, z0
+
+
+def _log_tanh(value):
+    """log(tanh(v/2)) = log((e^v − 1)/(e^v + 1)) with its large-argument tail (st energy.cpp)."""
+    arg = jnp.maximum(value, 1.0e-8)
+    large = arg > 50.0
+    e = jnp.exp(jnp.minimum(arg, 50.0))
+    return jnp.where(large, jnp.log1p(-2.0 * jnp.exp(-jnp.where(large, arg, 50.0))), jnp.log((e - 1.0) / (e + 1.0)))
+
+
+def canopy_core(z, wind, height, lai, inverse_l, s) -> CanopyCore:
+    """Canopy exchange pieces at reference height ``z`` (m, above ground) and effective wind (m s⁻¹)."""
+    kappa = ue.C.karman
+    h = height
+    d, z0 = raupach(h, lai, s)
+    zr = s["param.raupach.roughness_sublayer_factor"] * h
+    ustar = ue.friction_velocity(wind, z - d, z0, inverse_l, xp=X)
+    above_sublayer = z > zr
+    zr_s = jnp.where(above_sublayer, zr, z - 0.5 * (z - d))
+    psih = lambda zz: ue.psih(ue.zeta(zz, inverse_l, xp=X), xp=X)
+    rai = (jnp.log(jnp.maximum((z - d) / jnp.maximum(zr_s - d, 1.0e-6), 1.0)) - psih(z - d) + psih(zr_s - d)) / (kappa * ustar)
+    rai = jnp.where(above_sublayer, rai, 0.0)
+    rar = ue.roughness_sublayer_resistance(ustar, zr, h, d, inverse_l, xp=X)
+    kh = ue.canopy_top_kh(ustar, zr, h, d, inverse_l, xp=X)
+    uh = jnp.maximum(ue.wind_at_height(wind, z - d, h - d, z0, inverse_l, xp=X), ue.C.wind_floor)
+    n = s["param.aero.cd"] * lai / (2.0 * kappa * kappa)
+    decaying = n > 1.0e-12
+    decay = jnp.where(decaying, n, 1.0)
+    scale = h * jnp.sinh(decay) / (decay * kh)
+    at_roughness = _log_tanh(decay * (z0 + d) / h)
+    rac = jnp.where(decaying, scale * (_log_tanh(decay) - at_roughness), 0.0)
+    rws = jnp.where(decaying, scale * (at_roughness - _log_tanh(decay * s["param.raupach.bare_roughness"] / h)), 0.0)
+    uz0 = jnp.maximum(uh * jnp.exp(n * ((z0 + d) / h - 1.0)), ue.C.wind_floor)
+    return CanopyCore(d, z0, zr, ustar, rai + rar + rac, rws, uz0, uh, kh)
+
+
+# ----------------------------------------------------------------------------------------------- canopy entry
 def canopy(reference_height, wind, height, lai, leaf_width, inverse_l=0.0, *,
-           variant="fe", settings=None, gust_speed=None, heat_roughness_kb=None,
-           freeze_stability_profile=False, voxel_options=None, most=None, scene_enabled=None):
+           variant="fe", settings=None, gust_speed=None, heat_roughness_kb=None, air=None,
+           freeze_stability_profile=False, voxel_options=None, most=None, scene_enabled=None,
+           heat_roughness_scheme=ue.KB_YANG2008):
     """Leaf/soil resistances (s m-1), u* (m s-1), and reference geometry (m).
 
-    FacetEB selects the bare branch at the vegetation height and zero-LAI
-    thresholds. At the sparse-LAI threshold, only the leaf path uses foliage.
-    The neutral stability tangent is the stable-side derivative. The roughness
-    sublayer transition, geometry and resistance floors, and MOST clips can
-    have different slopes on either side.
-
-    STREAM takes an optional convective gust speed and a bare-soil kB^-1
-    override. Its canopy resistances follow the engine's ground-area convention
-    and its effective_height is the undisplaced reference height z.
-    VoxelEB accepts resolved column options and returns leaf resistance per face.
+    ``gust_speed`` is the Deardorff w* (m s⁻¹, :func:`gust`) of the scene-mean H of the previous iteration (all
+    variants). ``heat_roughness_kb > 0`` overrides the Yang (2008) bare-soil kB⁻¹; ``air`` (:class:`ExchangeAir`)
+    supplies H, ρ, T, p for Yang. ``heat_roughness_scheme`` (STREAM; may be a per-pixel array) selects the bare-surface
+    kB⁻¹ by class surface: Yang (soil/snow/ice), Kanda (impervious), Brutsaert (water) (规范 §1.4). FacetEB returns leaf resistance per one-sided leaf area, STREAM per ground area
+    (effective_height = undisplaced z), VoxelEB per leaf face.
     """
     s = resolve(variant, settings, ("fe", "st", "ve"), "canopy")
     if variant == "ve":
         from streamjax.aero.voxel import voxel_aerodynamics
 
-        if gust_speed is not None or heat_roughness_kb is not None or freeze_stability_profile:
-            raise TypeError("canopy: gust_speed and heat_roughness_kb are supported for STREAM")
+        if freeze_stability_profile:
+            raise TypeError("canopy: freeze_stability_profile is supported for STREAM")
         return voxel_aerodynamics(reference_height, wind, height, lai, leaf_width, inverse_l,
-                                   options=voxel_options, most=most, scene_enabled=scene_enabled, settings=s)
+                                   options=voxel_options, most=most, scene_enabled=scene_enabled, settings=s,
+                                   gust_speed=gust_speed, heat_roughness_kb=heat_roughness_kb, air=air)
     if voxel_options is not None or most is not None or scene_enabled is not None:
         raise TypeError("canopy: voxel_options, most and scene_enabled are supported for VoxelEB")
-    if variant == "fe":
-        if gust_speed is not None or heat_roughness_kb is not None or freeze_stability_profile:
-            raise TypeError("canopy: gust_speed and heat_roughness_kb are supported for STREAM")
-        return _canopy_fe(reference_height, wind, height, lai, leaf_width, inverse_l, s)
     gust_speed = 0.0 if gust_speed is None else gust_speed
-    kb = s["param.aero.heat_roughness_kb"] if heat_roughness_kb is None else heat_roughness_kb
-    return _canopy_st(reference_height, wind, height, lai, leaf_width, inverse_l, gust_speed, kb, s, freeze_stability_profile)
+    if variant == "fe":
+        if freeze_stability_profile:
+            raise TypeError("canopy: freeze_stability_profile is supported for STREAM")
+        return _canopy_fe(reference_height, wind, height, lai, leaf_width, inverse_l, gust_speed, heat_roughness_kb,
+                          air, s)
+    return _canopy_st(reference_height, wind, height, lai, leaf_width, inverse_l, gust_speed, heat_roughness_kb, air,
+                      s, freeze_stability_profile, heat_roughness_scheme)
 
 
-def _canopy_fe(reference_height, wind, height, lai, leaf_width, inverse_l, s) -> Aero:
-    """Evaluate the bare, sparse and closed-canopy FacetEB profiles by column."""
-    psi_m = lambda z: _psi_m_fe(z, s)
-    psi_h = lambda z: _psi_h_fe(z, s)
-    phi_h = lambda z: _phi_h_fe(z, s)
-    kappa, cd = s["const.von_karman"], s["param.aero.cd"]
-    cd1, cssoil, psicor, g1_min = (s["param.raupach." + k] for k in ("cd1", "cssoil", "psicor", "g1_min"))
-    cr, g1_form = s["param.raupach.cr"], s["param.aero.g1_form"]
-    sublayer, leaf_coef = s["param.raupach.roughness_sublayer_factor"], s["param.raupach.leaf_boundary_coefficient"]
-    soil_boundary, z0_bare = s["param.raupach.soil_boundary_resistance"], s["param.raupach.bare_roughness"]
-    ustar_min, log_min = s["limit.friction_velocity_min"], s["limit.profile_log_min"]
-    r_min, uh_min, width_min = s["limit.aero_resistance_min"], s["limit.canopy_wind_min"], s["limit.leaf_width_min"]
+def _canopy_fe(reference_height, wind, height, lai, leaf_width, inverse_l, gust_speed, kb_override, air, s) -> Aero:
+    """FacetEB columns (energyphysics.h aerodynamics): bare ground (z = max(2, zref), d = 0, z0 = 0.01, Yang kB⁻¹),
+    canopy on the unified network, smoothstep(LAI/sparse_lai) transition of soil path, u* and effective height."""
+    r_min, width_min = s["limit.aero_resistance_min"], s["limit.leaf_width_min"]
     h_veg, sparse_lai = s["param.aero.vegetation_height_min"], s["param.aero.sparse_lai"]
     margin_min, margin_factor = s["param.aero.reference_height_margin_min"], s["param.aero.reference_height_margin_factor"]
-    points = s["control.roughness_sublayer_points"]
+    z0_bare = s["param.raupach.bare_roughness"]
 
-    # Arrays, never Python scalars: ``~`` on a Python bool is bitwise (``~True == -2``, truthy) and silently selected the
-    # bare-ground regime for every scalar call.
+    # Arrays, never Python scalars (``~`` on a Python bool is bitwise).
     reference_height, wind, height, lai, leaf_width, inverse_l = (
         jnp.asarray(v, dtype=jnp.result_type(float)) for v in (reference_height, wind, height, lai, leaf_width, inverse_l))
-    u = jnp.maximum(s["param.aero.wind_min"], wind)
+    u = ue.effective_wind(jnp.maximum(s["param.aero.wind_min"], wind), gust_speed, xp=X)
 
-    # ---- bare ground: log profile with stability correction (also the result for 0 < LAI <= sparse_lai except the leaf term)
-    zb = jnp.maximum(s["param.aero.bare_reference_height_min"], reference_height) - z0_bare
-    z0b = z0_bare
-    momentum = jnp.log(zb / z0b) - psi_m(zb * inverse_l) + psi_m(z0b * inverse_l)
-    heat = jnp.log(zb / z0b) - psi_h(zb * inverse_l) + psi_h(z0b * inverse_l)
-    ustar_b = jnp.maximum(ustar_min, kappa * u / jnp.maximum(log_min, momentum))
-    raa_b = jnp.maximum(r_min, heat / (kappa * ustar_b))
+    # ---- bare ground: bulk log profile with Yang kB⁻¹ (2026-12-08：z = max(2, zref)，原 max(2, zref) − 0.01、z0h = z0)
+    zb = jnp.maximum(s["param.aero.bare_reference_height_min"], reference_height)
+    ustar_b = ue.friction_velocity(u, zb, z0_bare, inverse_l, xp=X)
+    kb = bare_heat_roughness_kb(z0_bare, ustar_b, air, kb_override, settings=s, variant="fe")
+    raa_b = jnp.maximum(r_min, ue.bulk_resistance(zb, z0_bare, kb, u, inverse_l, xp=X))
 
     # ---- vegetated column (safe stand-ins keep the formulas finite when the column is bare)
     veg = (height > h_veg) & (lai > 0.0)
     h = jnp.where(veg, height, 1.0)
     area = jnp.where(veg, lai, 1.0)
     z = jnp.maximum(reference_height, h + jnp.maximum(margin_min, margin_factor * h))
-    sq = jnp.sqrt(cd1 * area / 2.0)
-    if g1_form == "inverse_sqrt":                           # Raupach 1994, energyphysics.h:359 (2026-11-28 unification B1.8)
-        g1 = jnp.maximum(g1_min, jnp.power(cssoil + cr * area / 2.0, -0.5))
-    elif g1_form == "sqrt":                                 # the pre-2026-11-28 stream-engine form
-        g1 = jnp.maximum(g1_min, jnp.sqrt(cssoil + cd * area / 2.0))
-    else:
-        raise ValueError(f"param.aero.g1_form must be 'inverse_sqrt' or 'sqrt', got {g1_form!r}")
-    d = h * (1.0 + jnp.expm1(-sq) / sq)
-    z0 = (h - d) * jnp.exp(-kappa * g1 + psicor)
-    zr = sublayer * h
-    n = cd * area / (2.0 * kappa * kappa)
-    ustar = jnp.maximum(ustar_min, kappa * u / jnp.maximum(
-        log_min, jnp.log((z - d) / z0) - psi_m((z - d) * inverse_l) + psi_m(z0 * inverse_l)))
-    above = z > zr
-    zr_s = jnp.where(above, zr, z + 1.0)                    # keeps log((z-d)/(zr-d)) finite when z <= zr
-    rai = jnp.where(above, (jnp.log((z - d) / (zr_s - d)) - psi_h((z - d) * inverse_l) + psi_h((zr_s - d) * inverse_l))
-                    / (kappa * ustar), 0.0)
-    top = jnp.minimum(z, zr)
-    rough = 0.0
-    for k in range(points):                                 # midpoint rule over the roughness sublayer
-        rough = rough + phi_h((h + (top - h) * (k + 0.5) / points - d) * inverse_l) / points
-    rar = (top - h) / (zr - d) * rough / (kappa * ustar)
-    kh = kappa * ustar * (zr - d) / phi_h((h - d) * inverse_l)
-    uh = jnp.maximum(uh_min, ustar / kappa * (jnp.log((h - d) / z0) - psi_m((h - d) * inverse_l) + psi_m(z0 * inverse_l)))
-    uz0 = uh * jnp.exp(n * ((z0 + d) / h - 1.0))
-    profile = lambda y: jnp.log(jnp.tanh(n * y / (2.0 * h)))
-    scale = h * jnp.sinh(n) / (n * kh)
-    rac = scale * (profile(h) - profile(z0 + d))
-    rws = scale * (profile(z0 + d) - profile(z0_bare))
-    leaf_boundary = leaf_coef * jnp.sqrt(jnp.maximum(width_min, leaf_width) / uz0)
-    raa = rai + rar + rac
-    leaf_v = jnp.maximum(r_min, (area + 1.0) * raa + leaf_boundary)
-    soil_v = jnp.maximum(r_min, (area + 1.0) * (raa + rws + soil_boundary))
+    core = canopy_core(z, u, h, area, inverse_l, s)
+    width = jnp.maximum(width_min, leaf_width)
+    leaf_v = jnp.maximum(r_min, ue.leaf_path_resistance_per_leaf(core.above, area, width, core.leaf_wind, xp=X))
+    soil_v = jnp.maximum(r_min, ue.soil_path_resistance(core.above, core.soil_profile,
+                                                        s["param.raupach.soil_boundary_resistance"], xp=X))
 
-    sparse = lai <= sparse_lai                              # regimes: bare (height<=h_veg or lai<=0), sparse, canopy
-    bare_like = jnp.logical_or(jnp.logical_not(veg), sparse)
-    leaf_r = jnp.where(veg, leaf_v, raa_b)                  # sparse foliage: leaf term from the canopy formulas
-    soil_r = jnp.where(bare_like, raa_b, soil_v)
-    ustar_o = jnp.where(bare_like, ustar_b, ustar)
-    eff_h = jnp.where(bare_like, zb, z - d)
+    # 2026-12-08 公式统一（规范 §1.4）：稀疏植被 smoothstep(LAI/0.5) 过渡（叶阻抗不混合；原 LAI ≤ 0.01 硬切换）
+    x = jnp.clip(area / sparse_lai, 0.0, 1.0)
+    weight = jnp.where(veg, x * x * (3.0 - 2.0 * x), 0.0)
+    leaf_r = jnp.where(veg, leaf_v, raa_b)
+    soil_r = weight * soil_v + (1.0 - weight) * raa_b
+    ustar_o = weight * core.friction_velocity + (1.0 - weight) * ustar_b
+    eff_h = weight * (z - core.displacement) + (1.0 - weight) * zb
     return Aero(leaf_r, soil_r, ustar_o, eff_h)
+
+
+class FacetColumnProfile(NamedTuple):
+    """FacetEB column log-profile geometry (m): z − d, displacement d and momentum roughness z0 (energyphysics.h
+    ``Aerodynamics.effectiveHeight / displacement / roughness``)."""
+    effective_height: jnp.ndarray
+    displacement: jnp.ndarray
+    roughness: jnp.ndarray
+
+
+def facet_column_profile(reference_height, height, lai, *, variant="fe", settings=None) -> FacetColumnProfile:
+    """Profile geometry of FacetEB columns, the same blend as :func:`_canopy_fe` (smoothstep(LAI/0.5) between the
+    Raupach canopy and bare ground d = 0, z0 = 0.01 m; ln z0 blended). Wind- and 1/L-independent."""
+    s = resolve(variant, settings, ("fe",), "facet_column_profile")
+    h_veg, sparse_lai = s["param.aero.vegetation_height_min"], s["param.aero.sparse_lai"]
+    margin_min, margin_factor = s["param.aero.reference_height_margin_min"], s["param.aero.reference_height_margin_factor"]
+    z0_bare = s["param.raupach.bare_roughness"]
+    reference_height, height, lai = (jnp.asarray(v, dtype=jnp.result_type(float)) for v in (reference_height, height, lai))
+    zb = jnp.maximum(s["param.aero.bare_reference_height_min"], reference_height)
+    veg = (height > h_veg) & (lai > 0.0)
+    h = jnp.where(veg, height, 1.0)
+    area = jnp.where(veg, lai, 1.0)
+    z = jnp.maximum(reference_height, h + jnp.maximum(margin_min, margin_factor * h))
+    d, z0 = raupach(h, area, s)
+    x = jnp.clip(area / sparse_lai, 0.0, 1.0)
+    weight = jnp.where(veg, x * x * (3.0 - 2.0 * x), 0.0)
+    roughness = jnp.exp(weight * jnp.log(jnp.maximum(z0, ue.C.bulk_z0_min)) + (1.0 - weight) * jnp.log(z0_bare))
+    return FacetColumnProfile(weight * (z - d) + (1.0 - weight) * zb, weight * d, roughness)
+
+
+def object_wind(wind, gust_speed, profile: FacetColumnProfile, height_above_ground, inverse_l=0.0, *,
+                variant="fe", settings=None):
+    """2026-12-08 公式统一（规范 §1.7）：非叶物体面元的局地风 V（m s⁻¹）= 参考有效风 U_eff = hypot(max(U, 0.05), w*)
+    按所在柱的 d、z0 与 1/L 的对数廓线换到面心离地高度（``ue.wind_at_height``，≥ 0.05），同 facetrtcore.cpp
+    updateObjectExchange。``height_above_ground`` = 面心高度 − 柱地面高度（m）。"""
+    resolve(variant, settings, ("fe",), "object_wind")
+    u = ue.effective_wind(wind, gust_speed, xp=X)
+    v = ue.wind_at_height(u, profile.effective_height, jnp.asarray(height_above_ground) - profile.displacement,
+                          profile.roughness, inverse_l, xp=X)
+    return jnp.maximum(v, ue.C.min_wind)
 
 
 def bulk(reference_height, roughness, wind, inverse_l=0.0, *,
          profile_reference_height=None, heat_roughness_kb=None, voxel_options=None, most=None,
-         scene_enabled=None, variant="st", settings=None):
-    """Return bare-ground bulk heat resistance in s m⁻¹ for STREAM or VoxelEB.
+         scene_enabled=None, air=None, scheme=ue.KB_YANG2008, variant="st", settings=None):
+    """Bare-ground bulk heat resistance (s m⁻¹), ``ue.bulk_resistance`` (规范 §1.5) for STREAM or VoxelEB.
 
-    Set profile_reference_height to the height used for MOST if it differs
-    from the measurement height. Supply wind including gustiness if applicable.
-    The STREAM canopy wrapper applies its resistance segment cap after this
-    calculation. VoxelEB accepts resolved urban and legacy-stability options.
+    Supply wind including the gust. ``heat_roughness_kb > 0`` overrides the kB⁻¹ ``scheme`` (Yang 2008 by default,
+    ``ue.KB_KANDA2007`` for impervious, ``ue.KB_BRUTSAERT_SMOOTH`` for water). ``profile_reference_height`` is kept
+    for the call signature (the unified ζ clip replaces the former stable bound).
     """
     s = resolve(variant, settings, ("st", "ve"), "bulk")
     if variant == "ve":
         from streamjax.aero.voxel import voxel_bulk
 
-        if profile_reference_height is not None or heat_roughness_kb is not None:
-            raise TypeError("bulk: profile_reference_height and heat_roughness_kb are supported for STREAM")
         return voxel_bulk(reference_height, wind, inverse_l, roughness=roughness, options=voxel_options,
-                          most=most, scene_enabled=scene_enabled, settings=s).resistance
+                          most=most, scene_enabled=scene_enabled, settings=s, heat_roughness_kb=heat_roughness_kb,
+                          air=air).resistance
     if voxel_options is not None or most is not None or scene_enabled is not None:
         raise TypeError("bulk: voxel_options, most and scene_enabled are supported for VoxelEB")
-    profile_height = reference_height if profile_reference_height is None else profile_reference_height
-    kb = s["param.aero.heat_roughness_kb"] if heat_roughness_kb is None else heat_roughness_kb
-    return _bulk_st(reference_height, roughness, wind, inverse_l, profile_height, kb, s)
+    return _bulk_st(reference_height, roughness, wind, inverse_l, heat_roughness_kb, air, scheme, s)
 
 
-def _bulk_st(reference_height, roughness, wind, inverse_l, profile_height, kb, s):
-    """Use heat and momentum roughness separately in the STREAM bulk profile."""
-    z = jnp.maximum(reference_height, s["param.aero.bulk_reference_height_min"])
-    z0 = jnp.clip(roughness, s["limit.aero_roughness_min"], z / 2.0)
-    z0h = jnp.maximum(z0 * jnp.exp(-kb), s["limit.aero_heat_roughness_min"])
-    wind = jnp.maximum(wind, s["param.aero.bulk_wind_min"])
-    ref = _most_st(z, inverse_l, profile_height, profile_height, 0.0, s)
-    rough = _most_st(z0, inverse_l, profile_height, profile_height, 0.0, s)
-    heat_rough = _most_st(z0h, inverse_l, profile_height, profile_height, 0.0, s)
-    momentum = jnp.log(z / z0) - ref.psi_m + rough.psi_m
-    heat = jnp.log(z / z0h) - ref.psi_h + heat_rough.psi_h
-    resistance = momentum * heat / (s["const.von_karman"] ** 2 * wind)
-    return jnp.maximum(resistance, s["limit.aero_resistance_min"])
+def _bulk_st(reference_height, roughness, wind, inverse_l, kb_override, air, scheme, s):
+    u = jnp.maximum(wind, ue.C.min_wind)
+    ustar = ue.friction_velocity(u, reference_height, roughness, inverse_l, xp=X)
+    kb = bare_heat_roughness_kb(roughness, ustar, air, kb_override, scheme=scheme, settings=s)
+    return ue.bulk_resistance(reference_height, roughness, kb, u, inverse_l, xp=X)
 
 
-def _canopy_log_ratio_st(value, s):
-    # The original expression and its large-argument limit from energy.cpp.
-    arg = jnp.maximum(value, s["limit.canopy_log_argument_min"])
-    asymptote = s["limit.canopy_log_argument_asymptote"]
-    large = arg > asymptote
-    exponential = jnp.exp(jnp.minimum(arg, asymptote))
-    exact = jnp.log((exponential - 1.0) / (exponential + 1.0))
-    tail = jnp.log1p(-2.0 * jnp.exp(-jnp.where(large, arg, asymptote)))
-    return jnp.where(large, tail, exact)
-
-
-def _canopy_st(reference_height, wind, height, lai, leaf_width, inverse_l, gust_speed, kb, s, freeze_stability_profile=False) -> StreamAero:
-    """Assemble the STREAM resistance paths and blend the sparse ground profile."""
-    kappa = s["const.von_karman"]
+def _canopy_st(reference_height, wind, height, lai, leaf_width, inverse_l, gust_speed, kb_override, air, s,
+               freeze_stability_profile=False, scheme=ue.KB_YANG2008) -> StreamAero:
+    """STREAM: unified ground-area network with the smoothstep blend to bare soil for LAI < sparse_lai."""
     cap = s["param.aero.max_segment_resistance"]
     if cap <= 0.0:
         cap = jnp.inf
-    log_min = s["limit.profile_log_min"]
-    ratio_min = s["limit.profile_log_ratio_min"]
-    ustar_floor = s["limit.friction_velocity_min"]
-    height_floor = s["limit.aero_height_difference_min"]
     resistance_floor = s["limit.aero_resistance_min"]
-    wind_floor = s["limit.canopy_wind_min"]
-    raupach_floor = s["limit.raupach_input_min"]
     bare_z0 = s["param.raupach.bare_roughness"]
 
     has_leaves = jnp.asarray(lai) > 0.0
@@ -240,171 +310,95 @@ def _canopy_st(reference_height, wind, height, lai, leaf_width, inverse_l, gust_
     h = jnp.maximum(height, s["param.aero.canopy_height_min"])
     z = jnp.maximum(reference_height, h + s["param.aero.reference_height_margin_min"])
     zr = s["param.raupach.roughness_sublayer_factor"] * h
-    u_wind = jnp.maximum(wind, max(s["param.aero.wind_min"], s["limit.forcing_wind_min"]))
-    u_wind = jnp.hypot(u_wind, gust_speed)
+    u_wind = ue.effective_wind(jnp.maximum(wind, max(s["param.aero.wind_min"], s["limit.forcing_wind_min"])),
+                               gust_speed, xp=X)
     sparse = jnp.clip(lai / s["param.aero.sparse_lai"], 0.0, 1.0)
     weight = sparse * sparse * (3.0 - 2.0 * sparse)
     profile_height = z + weight * (jnp.maximum(z, zr) - z)
-    limited = (inverse_l > 0.0) & (profile_height * inverse_l > 1.0)
+    limited = (inverse_l > 0.0) & (profile_height * inverse_l > ue.C.zeta_max)   # ζ clipped at the profile top
 
-    most_reference = lax.stop_gradient(profile_height) if freeze_stability_profile else profile_height
+    bare_ustar = ue.friction_velocity(u_wind, z, bare_z0, inverse_l, xp=X)
+    kb = bare_heat_roughness_kb(bare_z0, bare_ustar, air, kb_override, scheme=scheme, settings=s)
+    bare_resistance = jnp.minimum(ue.bulk_resistance(z, bare_z0, kb, u_wind, inverse_l, xp=X), cap)
 
-    def similarity(height, displacement=0.0):
-        """Evaluate similarity with the canopy's fixed reference and sublayer heights."""
-        return _most_st(height, inverse_l, most_reference, zr, displacement, s)
-
-    bare_ratio = z / bare_z0
-    bare_ratio = jnp.where(has_leaves, jnp.maximum(bare_ratio, ratio_min), bare_ratio)
-    bare_log = jnp.log(bare_ratio) - similarity(z).psi_m + similarity(bare_z0).psi_m
-    bare_ustar = jnp.maximum(ustar_floor, kappa * u_wind / jnp.maximum(bare_log, log_min))
-    bare_resistance = jnp.minimum(_bulk_st(z, bare_z0, u_wind, inverse_l, most_reference, kb, s), cap)
-
-    sq = jnp.sqrt(jnp.maximum(s["param.raupach.cd1"] * area / 2.0, raupach_floor))
-    drag = s["param.raupach.cssoil"] + s["param.raupach.cr"] * area / 2.0
-    g1 = jnp.maximum(jnp.maximum(drag, raupach_floor) ** -0.5, s["param.raupach.g1_min"])
-    d = h * (1.0 - (1.0 - jnp.exp(-sq)) / sq)
-    z0 = jnp.maximum((h - d) * jnp.exp(-kappa * g1 + s["param.raupach.psicor"]), s["limit.aero_roughness_min"])
-    momentum = jnp.log(jnp.maximum((z - d) / z0, ratio_min)) - similarity(z - d).psi_m + similarity(z0).psi_m
-    ustar = jnp.maximum(ustar_floor, kappa * u_wind / jnp.maximum(momentum, log_min))
-
-    kh_neutral = kappa * ustar * jnp.maximum(zr - d, height_floor)
-    correction = 1.0 - s["param.aero.unstable_coeff"] * (h - d) * jnp.minimum(inverse_l, 0.0)
-    kh_unstable = kh_neutral * jnp.sqrt(jnp.maximum(correction, s["limit.aero_unstable_diffusivity_inner_min"]))
-    stable = _stable_inverse_st(jnp.maximum(inverse_l, 0.0), profile_height, s)
-    kh_stable = kh_neutral / (1.0 + s["param.aero.stable_coeff"] * (h - d) * stable)
-    kh = jnp.maximum(jnp.where(inverse_l < 0.0, kh_unstable, kh_stable), s["limit.aero_diffusivity_min"])
-
-    canopy_wind = ustar / kappa * (jnp.log(jnp.maximum((h - d) / z0, ratio_min)) - similarity(h - d).psi_m)
-    canopy_wind = jnp.maximum(canopy_wind, wind_floor)
-    rai = (jnp.log(jnp.maximum((z - d) / jnp.maximum(zr - d, height_floor), ratio_min))
-           - similarity(z - d).psi_h + similarity(zr - d).psi_h) / (kappa * ustar)
-    rai = jnp.where(z > zr, rai, 0.0)
-    rar = ((zr - h) / jnp.maximum(zr - d, height_floor)
-           - similarity(zr, d).phstar + similarity(h, d).phstar) / (kappa * ustar)
-
-    n = s["param.aero.cd"] * area / (2.0 * kappa * kappa)
-    decaying = n > s["limit.canopy_decay_min"]
-    decay = jnp.where(decaying, n, 1.0)
-    profile_scale = h * jnp.sinh(decay) / (decay * kh)
-    ratio_at_roughness = _canopy_log_ratio_st(decay * (z0 + d) / h, s)
-    canopy_path = profile_scale * (_canopy_log_ratio_st(decay, s) - ratio_at_roughness)
-    canopy_path = jnp.where(decaying, canopy_path, 0.0)
-    soil_path = profile_scale * (ratio_at_roughness - _canopy_log_ratio_st(decay * bare_z0 / h, s))
-    soil_path = jnp.where(decaying, soil_path, 0.0)
-
-    leaf_wind = jnp.maximum(canopy_wind * jnp.exp(n * ((z0 + d) / h - 1.0)), wind_floor)
-    boundary = s["param.raupach.leaf_boundary_coefficient"] / area
-    boundary *= jnp.sqrt(jnp.maximum(leaf_width / leaf_wind, s["limit.leaf_width_wind_ratio_min"]))
-    above = jnp.minimum(rai + rar + canopy_path, cap)
-    soil_boundary = s["param.raupach.soil_boundary_resistance"]
+    core = canopy_core(z, u_wind, h, area, inverse_l, s)
+    boundary = ue.canopy_leaf_boundary_resistance(leaf_width, core.leaf_wind, area, xp=X)
+    above = jnp.minimum(core.above, cap)
     leaf = jnp.maximum(above + jnp.minimum(boundary, cap), resistance_floor)
-    soil = jnp.maximum(above + jnp.minimum(soil_path + soil_boundary, cap), resistance_floor)
+    soil = jnp.maximum(above + jnp.minimum(core.soil_profile + s["param.raupach.soil_boundary_resistance"], cap),
+                       resistance_floor)
 
     # Only the ground path and diagnostics blend toward bare soil for sparse foliage.
     soil = weight * soil + (1.0 - weight) * bare_resistance
-    ustar = weight * ustar + (1.0 - weight) * bare_ustar
+    ustar = weight * core.friction_velocity + (1.0 - weight) * bare_ustar
+    z0 = core.roughness
     z0_blend = jnp.exp(weight * jnp.log(z0) + (1.0 - weight) * jnp.log(bare_z0))
     z0 = jnp.where(weight == 1.0, z0, z0_blend)
-    return StreamAero(jnp.where(has_leaves, leaf, 0.0), soil, ustar, z, weight * d,
+    return StreamAero(jnp.where(has_leaves, leaf, 0.0), soil, ustar, z, weight * core.displacement,
                       jnp.where(has_leaves, z0, bare_z0), weight, limited)
 
 
 def gust(sensible_heat, rho, temperature, *, variant="st", settings=None):
-    """Convective gust speed w* (m s-1) from scene sensible heat (W m-2).
-
-    Zero or negative sensible heat gives no gust. Combine w* with the reference wind
-    using hypot, as the STREAM canopy implementation does.
-    """
-    s = resolve(variant, settings, ("st",), "gust")
-    positive = sensible_heat > 0.0
-    heat = jnp.where(positive, sensible_heat, 1.0)
-    scale = s["const.gravity"] * s["param.aero.gust_boundary_layer_height"]
-    buoyancy = scale * heat / (rho * s["const.cp_air"] * temperature)
-    return jnp.where(positive, jnp.cbrt(buoyancy), 0.0)
+    """Deardorff convective velocity w* (m s-1) from the scene-mean sensible heat (W m-2), ``ue.convective_velocity``
+    (规范 §1.3, zi = ``[common.param.unified] boundary_layer_height``). H ≤ 0 gives 0; all variants."""
+    resolve(variant, settings, ("fe", "ve", "st"), "gust")
+    return ue.convective_velocity(sensible_heat, rho, temperature, xp=X)
 
 
-def free_conductance(excess, *, variant="fe", settings=None):
-    """Kondo & Ishida free-convection conductance of a ground surface warmer than the air, m s-1 (excess = Ts - Ta in K)."""
-    return _free_conductance_fe(excess, resolve(variant, settings, ("fe", "ve"), "free_conductance"))
+# ----------------------------------------------------------------------------------------------- non-leaf solids
+def forced_object(wind, scale=1.0, faces=None, *, delta_t=0.0, cos_tilt=0.0, roughness=None,
+                  exposure=ue.EXPOSURE_AVERAGE, variant="fe", branch=False, canopy_wind=None, diameter=None,
+                  viscosity=None, settings=None):
+    """Sensible conductance (W m-2 K-1) of a non-leaf solid (规范 §1.7, §1.8).
 
-
-def _free_conductance_fe(excess, s):
-    """Evaluate the free-convection term on the clipped positive temperature excess."""
-    coefficient, excess_max = s["param.free_convection.coefficient"], s["param.free_convection.excess_max"]
-    x = jnp.clip(excess, 0.0, excess_max)
-    return coefficient * x * jnp.power(x * x + 1.0, -1.0 / 3.0)
-
-
-def free_conductance_extra_slope(excess, *, variant="fe", settings=None):
-    """The engine's analytic d(g_free * excess)/d(excess) - g_free (m s-1). Compare ``grad(g * excess) - g``."""
-    return _free_conductance_extra_slope_fe(excess, resolve(variant, settings, ("fe", "ve"), "free_conductance_extra_slope"))
-
-
-def _free_conductance_extra_slope_fe(excess, s):
-    """Use the analytic extra slope inside the native open temperature interval."""
-    coefficient, excess_max = s["param.free_convection.coefficient"], s["param.free_convection.excess_max"]
-    x = excess
-    q = x * x + 1.0
-    dg = coefficient * (jnp.power(q, -1.0 / 3.0) - (2.0 / 3.0) * x * x * jnp.power(q, -4.0 / 3.0))
-    return jnp.where((excess > 0.0) & (excess < excess_max), x * dg, 0.0)
-
-
-def free_convection(resistance, excess, stability_correction=None, *, variant="fe", applies=True, settings=None):
-    """Effective ground resistance (s m-1) and the extra sensible-heat slope (m s-1), as ``facetphysics::groundExchange``.
-
-    With stability correction the larger conductance is used. Otherwise the
-    conductances are added in parallel. FacetEB takes a static boolean.
-    VoxelEB accepts array-valued ``stability_correction`` and ``applies`` masks
-    and applies its resistance floor before selecting a branch.
-    FacetEB uses the forced-only tangent at zero excess or equal MOST conductance.
-    At the upper excess clip the effective resistance has a clip tangent and
-    the engine's analytic extra slope switches to zero.
-    """
-    s = resolve(variant, settings, ("fe", "ve"), "free_convection")
-    if stability_correction is None:
-        stability_correction = s["method.stability_correction"]
-    if variant == "ve":
-        base = jnp.maximum(resistance, s["param.aero.raa_min"])
-        most, neutral = (_free_convection_fe(base, excess, branch, s) for branch in (True, False))
-        effective = jnp.where(stability_correction, most[0], neutral[0])
-        slope = jnp.where(stability_correction, most[1], neutral[1])
-        return jnp.where(applies, effective, base), jnp.where(applies, slope, 0.0)
-    return _free_convection_fe(resistance, excess, stability_correction, s)
-
-
-def _free_convection_fe(resistance, excess, stability_correction, s):
-    """Combine the forced and free paths and carry the active extra slope."""
-    free = _free_conductance_fe(excess, s)
-    slope = _free_conductance_extra_slope_fe(excess, s)
-    has_free = free > 0.0
-    if stability_correction:
-        use_free = has_free & (free > 1.0 / resistance)
-        return jnp.where(use_free, 1.0 / jnp.where(use_free, free, 1.0), resistance), jnp.where(use_free, slope, 0.0)
-    return (jnp.where(has_free, 1.0 / (1.0 / resistance + free), resistance), jnp.where(has_free, slope, 0.0))
-
-
-def forced_object(wind, scale=1.0, faces=None, *, variant="fe", branch=False, canopy_wind=None, settings=None):
-    """Sensible conductance (W m-2 K-1) of a non-leaf object by forced convection, ``aero.resistance.forced_object@fe``
-    (``H:shader/faceteb/energy.comp:136``): ``faces * (a + b sqrt(max(wind_min, U))) * scale``.
-
-    ``faces`` is 1 for a water surface or a wall slab (``P[28]`` in (0.5, 1.5) or > 1.5; one exchanging face) and 2 for a thin shell. ``scale`` is the facet's
-    convective scale (``P[3]``). ``a``, ``b``, ``wind_min`` are ``param.aero.forced_convection_a`` / ``_b`` / ``_wind_min``; only the
-    ``"sqrt"`` form applies to FacetEB. VoxelEB uses resolved local wind and either a plane or woody branch.
+    DOE-2 (EnergyPlus default): h = h_n + R_f(√(h_n² + (aV^b)²) − h_n), TARP h_n from ``delta_t`` = T_surf − T_air
+    (K) and ``cos_tilt`` (roof up 1, wall 0, facing down −1); R_f = ``roughness`` (default MediumRough 1.52; glass
+    1.00, metal 1.11); exposure Average (no wind direction). ``wind`` V is the local wind at the face (fe: log profile
+    to the face-centre height; ve: the flow cell next to the face). FacetEB multiplies by the exchanging ``faces``
+    (2 for a thin shell, 1 for wall slabs and water) and the facet's convective ``scale``. VoxelEB ``branch=True``
+    uses Churchill–Bernstein for a cylinder of ``diameter`` (default 0.1 m) times ``max(scale, 0.1)``.
     """
     s = resolve(variant, settings, ("fe", "ve"), "forced_object")
     if variant == "ve":
         from streamjax.aero.voxel import _forced_conductance_ve
 
-        return _forced_conductance_ve(wind, scale, 1.0 if faces is None else faces, branch,
-                                      wind if canopy_wind is None else canopy_wind, s)
+        return _forced_conductance_ve(wind, scale, 1.0 if faces is None else faces, branch, canopy_wind, s,
+                                      delta_t=delta_t, cos_tilt=cos_tilt, roughness=roughness, diameter=diameter,
+                                      viscosity=viscosity)
     if faces is None:
         faces = s["param.aero.forced_convection_default_faces"]
-    return _forced_object_fe(wind, scale, faces, s)
+    return faces * doe2(delta_t, cos_tilt, wind, roughness, exposure) * scale
 
 
-def _forced_object_fe(wind, scale, faces, s):
-    """Apply the FacetEB square-root wind law to the exchanging faces."""
-    if s["param.aero.forced_convection_form"] != "sqrt":
-        raise NotImplementedError("forced_object: only the 'sqrt' form (FacetEB) is implemented")
-    a, b, wmin = (s["param.aero.forced_convection_" + k] for k in ("a", "b", "wind_min"))
-    return faces * (a + b * jnp.sqrt(jnp.maximum(wmin, wind))) * scale
+def doe2(delta_t, cos_tilt, wind, roughness=None, exposure=ue.EXPOSURE_AVERAGE):
+    """``ue.doe2_convection`` that also accepts a per-facet (traced) R_f array (the library takes a scalar R_f)."""
+    if roughness is None or isinstance(roughness, (int, float)):
+        return ue.doe2_convection(delta_t, cos_tilt, wind, roughness, exposure, xp=X)
+    rf = jnp.asarray(roughness)
+    rf = jnp.where(jnp.isfinite(rf) & (rf > 0.0), rf, ue.C.roughness_medium_rough)
+    hn = ue.tarp_natural_convection(delta_t, cos_tilt, xp=X)
+
+    def one(side):
+        forced = ue.doe2_forced_term(wind, side, xp=X)
+        return hn + rf * (jnp.sqrt(hn * hn + forced * forced) - hn)
+
+    if exposure in (ue.EXPOSURE_WINDWARD, ue.EXPOSURE_LEEWARD):
+        return one(exposure)
+    return 0.5 * (one(ue.EXPOSURE_WINDWARD) + one(ue.EXPOSURE_LEEWARD))
+
+
+def water_resistance(wind, reference_height, inverse_l=0.0, temperature=288.15, pressure=1013.25):
+    """Open-water aerodynamic resistance ra (s m⁻¹), 规范 §1.19 (fe and ve): z − d = max(z_ref, 2) m, Charnock z0m
+    (``ue.charnock_solve``), Brutsaert smooth-surface kB⁻¹ (may be negative, z0h ≤ ``water_z0h_max``),
+    ``ue.bulk_resistance``. ``wind`` is the effective reference wind (m s⁻¹), pressure in hPa."""
+    nu = ue.air_kinematic_viscosity(jnp.asarray(temperature), jnp.asarray(pressure) * 100.0, xp=X)
+    z = jnp.maximum(jnp.asarray(reference_height), 2.0)
+    u = jnp.maximum(jnp.asarray(wind), ue.C.min_wind)
+    ustar, z0 = ue.charnock_solve(u, z, inverse_l, nu, xp=X)
+    kb = ue.kb_brutsaert_smooth(z0, ustar, nu, xp=X)
+    return ue.bulk_resistance(z, z0, kb, u, inverse_l, xp=X)
+
+
+def water_conductance(wind, reference_height, rho_cp, temperature=288.15, pressure=1013.25, inverse_l=0.0):
+    """ρcp/ra_water (W m⁻² K⁻¹) of an open-water facet (FacetEB, 规范 §1.19)."""
+    return rho_cp / water_resistance(wind, reference_height, inverse_l, temperature, pressure)

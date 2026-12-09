@@ -32,6 +32,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+# 2026-12-08 参数统一：整景 CO2 缺省原 415，改为 classes.json atmosphere.co2（380）
+from .atmosphere import ATMOSPHERE_CO2_PPM
+
 BRANCH_CODES = {"none": 0, "crop": 1, "orchard": 2, "forest": 3, "grass": 4}
 FIELDS = ("lai", "lai_senescent", "canopy_height", "cover", "soil_moisture", "water_stress", "cab", "vcmax25", "cdm", "cw", "stage")
 DEFAULT_IGBP = {
@@ -133,7 +136,7 @@ def _soil(arrays, idx, default):
     return (np.where(bad, default["SMW"], smw), np.where(bad, default["SMFCF"], smfc), np.where(bad, default["SM0"], sm0), int(bad.sum()))
 
 
-def run_scene(daily, codes, out_dates, *, latitude, elevation=50.0, co2=415.0, rules=None, soil=None, cells=None, forest_init=None,
+def run_scene(daily, codes, out_dates, *, latitude, elevation=50.0, co2=ATMOSPHERE_CO2_PPM, rules=None, soil=None, cells=None, forest_init=None,
               notes=None, progress=None):
     """整景计算。codes：每个像元的土地覆盖代码（n）；out_dates：输出日期（须在气象时段内）。
     soil：缺省土壤常数 {SMW, SMFCF, SM0}；cells：逐像元数组 {smw, smfc, sm0, rue_scale}（NaN 用缺省）；

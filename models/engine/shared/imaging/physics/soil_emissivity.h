@@ -51,6 +51,8 @@ constexpr double kSoilMaxEmissivity = 0.995;     // an opaque surface cannot emi
 inline double soilWetWeight(double moisture)
 {
     if (!std::isfinite(moisture)) return 0.0;
+    // 2026-12-08 参数统一：含水量大于 1 按百分数（÷100），与用户土壤水栅格、FacetEB soil_tir_emissivity.h 同一规则（原来钳到 1）。
+    if (moisture > 1.0) moisture *= 0.01;
     const double above = std::max(std::clamp(moisture, 0.0, 1.0) - kSoilDryWaterContent, 0.0);
     return 1.0 - std::exp(-above / kSoilWaterContentScale);
 }
@@ -88,7 +90,8 @@ template <class T>
 T soilWetWeightT(const T& moisture)
 {
     if (!ad::isfinite(moisture)) return T(0.0);
-    const T above = ad::max(ad::clamp(moisture, 0.0, 1.0) - kSoilDryWaterContent, 0.0);
+    const T m = ad::value(moisture) > 1.0 ? moisture * 0.01 : moisture;  // 2026-12-08：大于 1 按百分数，与 double 版相同
+    const T above = ad::max(ad::clamp(m, 0.0, 1.0) - kSoilDryWaterContent, 0.0);
     return T(1.0) - ad::exp(-above / kSoilWaterContentScale);
 }
 

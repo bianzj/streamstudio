@@ -31,6 +31,8 @@
 #include "../shared/histream/vkcheck.h"
 #include "../shared/geometry/voxelflags.h"
 #include "../shared/geometry/voxellimits.h"
+#include "../shared/physics/unified_exchange.h"   // 2026-12-08 公式统一：Deardorff w*、ν(T, p)
+#include "../shared/physics/urban_aerodynamics.h"
 #include <cstdlib>
 #include <stdexcept>
 #include <algorithm>
@@ -42,6 +44,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 // 模块 A：文件内部辅助函数（匿名命名空间）。多数函数各自新建临时 nvvk::CommandPool，
@@ -234,6 +237,27 @@ double desiredInverseObukhov(double sensibleHeat, double ustar, double airTemper
     const double raw = -kappa * gravity * sensibleHeat / (rho * cp * airTemperatureK * u * u * u);
     const double z = std::max(height, 0.1);
     return std::clamp(raw * z, -5.0, 1.0) / z;
+}
+
+// 2026-12-08 公式统一后的收敛控制（不改物理公式，与 STREAM pixeleb/energy.cpp 同一思路）：目标 1/L = −κgH/(ρcpTa u*³)
+// 由场景显热 H 给出，而 H 本身只收敛到显热容差 ΔH，所以 1/L 的要求不应严于 |∂(1/L)/∂H|·ΔH = κgΔH/(ρcpTa u*³)。
+// 返回未限幅目标与当前 1/L 之差换算成的显热差 |H − H(1/L)|（W m-2），H(1/L) = −ρcpTa u*³(1/L)/(κg)。
+// 低风（u* ~ 0.01–0.03 m s-1）、H ≈ 0 时 1/L 对 0.1 W m-2 的显热都敏感（每 W m-2 约 1–5 m-1），原 ζ 判据不可达。
+double stabilitySensibleMismatch(double sensibleHeat, double inverseL, double ustar, double airTemperatureK, double rho)
+{
+    constexpr double cp = 1004.0, kappa = 0.4, gravity = 9.80665;   // 与 desiredInverseObukhov 相同
+    const double u = std::max(ustar, 0.001);
+    return std::abs(sensibleHeat + rho * cp * airTemperatureK * u * u * u * inverseL / (kappa * gravity));
+}
+
+// 2026-12-08 收敛控制：场景 w* 对应的显热（共用库 convectiveVelocity 的反函数，w* ≤ 0 → 0），W m-2。
+// w* ∝ max(H, 0)^⅓ 在 H → 0 处斜率无穷：H 在 ±0.1 W m-2 之间变动就使 w* 在 0 与约 0.15 m s-1 之间跳，
+// |Δw*| ≤ 0.05 m s-1 的判据在 H ≈ 0 时不可达；改在显热空间比较 |max(H, 0) − H(w*)|（与 STREAM 阵风显热残差同一口径）。
+double convectiveSensibleHeat(double velocity, double rho, double airTemperatureK)
+{
+    namespace ue = stream::unified;
+    if (!(velocity > 0.0)) return 0.0;
+    return velocity * velocity * velocity * rho * ue::kCpAir * airTemperatureK / (ue::kGravity * ue::kBoundaryLayerHeight);
 }
 
 // 作用：清零统计缓冲中前 4 条 ScatteringOrderStats（天空未散射 + 3 个散射阶），
@@ -684,17 +708,45 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     const int domainColumns = std::max(1, modelio->setting.voxelSize.x * modelio->setting.voxelSize.z);
     const double airTemperatureK = modelio->meteo.Ta + 273.15;
     const bool urbanCanyon = static_cast<bool>(modelio->urbanCanyon);
-    urban::Exchange urbanExchange;
-    if (urbanCanyon) {
-        urbanExchange = urban::neutralExchange(modelio->urbanCanyon, modelio->meteo.z,
-                                               modelio->meteo.u, nodeAirDensity(modelio->meteo) * 1004.0);
-        modelio->fluidParameters.urbanExchange = {
-            1.0f, static_cast<float>(urbanExchange.surface),
-            static_cast<float>(urbanExchange.roof), static_cast<float>(airTemperatureK)};
-        if (!stability) uploadExchangeParameters(modelio);
-        modelio->urbanConvectiveVelocity = 0.0;   // each node starts from the neutral coefficient
-    }
     double inverseL = 0.0; // each node starts neutral (reproducible per node)
+    // 2026-12-08 公式统一（规范 §1.3、§1.4、§1.6、§1.7）：
+    //   - 场景 Deardorff w* 与场景平均显热（Yang kB⁻¹ 用）每个节点从 0 开始，随能量平衡迭代以 0.5 欠松弛更新，
+    //     经 fluidParameters.unifiedExchange.x/y 传给着色器（U_eff = hypot(U, w*)，所有组分）；
+    //   - λp、λf（Macdonald）取工程 urbanAerodynamics.planAreaIndex / frontalAreaIndex，缺省 λp = 0.3、λf = λp；
+    //   - 城市街谷：Macdonald d/z0 + Masson U_can（urban::macdonaldExchange，与 FacetEB 同一函数），路面系数 =
+    //     ρcp/ra_road（对数律 + Kanda），墙/屋面 DOE-2 的 V = U_can / 屋顶风（urbanWinds.x/y）；原 Masson 中性
+    //     交换（Rowley 11.8 + 4.2U、屋面 Masson 系数、街谷局地 w*）删除。
+    const double rhoCpAir = nodeAirDensity(modelio->meteo) * 1004.0;
+    const double airViscosity = stream::unified::airKinematicViscosity(airTemperatureK, double(modelio->meteo.p) * 100.0);
+    modelio->sceneConvectiveVelocity = 0.0;
+    modelio->sceneSensibleHeat = 0.0;
+    {
+        const double planArea = modelio->urbanCanyon.planAreaIndex > 0.0 ? modelio->urbanCanyon.planAreaIndex
+                                                                        : urban::kFallbackPlanAreaIndex;
+        const double frontalArea = modelio->urbanCanyon.frontalAreaIndex > 0.0 ? modelio->urbanCanyon.frontalAreaIndex
+                                                                              : planArea;
+        modelio->fluidParameters.unifiedExchange = {0.0f, 0.0f, static_cast<float>(planArea), static_cast<float>(frontalArea)};
+        modelio->fluidParameters.urbanWinds = {0.0f, 0.0f, 0.0f, modelio->heatRoughnessKb};
+    }
+    urban::Exchange urbanExchange;
+    const auto updateUrbanExchange = [&]() {
+        if (!urbanCanyon) return;
+        const double wind = stream::unified::effectiveWind(double(modelio->meteo.u), modelio->sceneConvectiveVelocity);
+        urbanExchange = urban::macdonaldExchange(modelio->urbanCanyon, -1.0, -1.0, modelio->meteo.z, wind, rhoCpAir,
+                                                 stability ? inverseL : 0.0, airViscosity);
+        modelio->fluidParameters.urbanExchange.x = 1.0f;
+        modelio->fluidParameters.urbanExchange.y = static_cast<float>(urbanExchange.road);
+        modelio->fluidParameters.urbanExchange.z = 0.0f;
+        modelio->fluidParameters.urbanWinds.x = static_cast<float>(urbanExchange.canyonWind);
+        modelio->fluidParameters.urbanWinds.y = static_cast<float>(urbanExchange.roofWind);
+        modelio->fluidParameters.urbanWinds.z = static_cast<float>(urbanExchange.outlet);
+    };
+    if (urbanCanyon) {
+        modelio->fluidParameters.urbanExchange.w = static_cast<float>(airTemperatureK);
+        updateUrbanExchange();
+        modelio->urbanConvectiveVelocity = 0.0;
+    }
+    uploadExchangeParameters(modelio);
     modelio->stabilityAvailable = false;
     modelio->stabilityAeroUpdates = 0;
     modelio->stabilityChange = 0.0;
@@ -744,11 +796,28 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     // 稳定度收敛容差：|Δ(z/L)| ≤ 0.02 + 0.02·|z/L|（经验阈值，来源待核对）。
     // |delta(z/L)| below which 1/L counts as converged.
     const auto stabilityTolerance = [](double zeta) { return 0.02 + 0.02 * std::abs(zeta); };
-    // 步骤 7：能量平衡主迭代，最多 50 次。每次：diffuseTIR（长波入射）→ bio（前 25 次）→ evapo
+    // 2026-12-08 收敛控制（不改物理公式）：1/L 的显热容差 ΔH（W m-2，与 STREAM 的阵风显热容差 kGustTolerance 相同），
+    // 以及 1/L 的自适应欠松弛（与 STREAM 相同：误差变号时系数减半、下限 0.02，同号时每步 ×1.1、上限 0.5）。
+    constexpr double kStabilitySensibleTolerance = 1.0;
+    constexpr double kStabilityRelax = 0.5, kStabilityRelaxMin = 0.02, kStabilityRelaxShrink = 0.5, kStabilityRelaxGrow = 1.1;
+    double stabilityRelax = kStabilityRelax, previousStabilityError = 0.0;
+    // 2026-12-08 收敛控制：1/L 括号法回退（与 STREAM pixeleb/energy.cpp 的 bracketFallback 同一做法）。开 MOST 且 50 次
+    // 普通迭代内没有闭合的节点继续迭代至多 kBracketBudget×50 次：先在冻结的 1/L 下闭合温度与 w*（w*、场景 H 欠松弛 0.25），
+    // 再按 target(1/L) − 1/L 的符号扩展 + 二分移动 1/L。普通迭代内闭合的节点不进入回退，结果逐位不变；关 MOST 的节点从不进入。
+    constexpr int kNormalIterations = 50;
+    constexpr int kBracketBudget = 8;           // × kNormalIterations（STREAM 同值）
+    constexpr double kBracketDamping = 0.25;    // 回退中 w* 与场景 H 的欠松弛（STREAM 同值）
+    constexpr int kBracketInnerLimit = 40;      // 冻结 1/L 下最多迭代次数；到限仍未闭合时按当前显热移动 1/L
+    bool bracketMode = false;
+    double bracketLow = std::numeric_limits<double>::quiet_NaN(), bracketHigh = bracketLow;
+    int bracketExpansions = 0, bracketInner = 0;
+    int iterationLimit = kNormalIterations;
+    modelio->stabilityBracketIterations = 0;
+    // 步骤 7：能量平衡主迭代，最多 50 次（开 MOST 且未闭合时再加括号法回退，见上）。每次：diffuseTIR（长波入射）→ bio（前 25 次）→ evapo
     // （H/LE/G 通量）→ 清零 EBState → budget（牛顿更新温度，并原子统计未收敛状态数）→ 可选的
     // 船体水温更新 / MOST 稳定度更新 → 收敛判断。收敛条件：迭代 ≥ 3 次（kiter ≥ 2）且
     // 未收敛状态数为 0（MOST 开启时还要求 1/L 收敛）。
-    for(int kiter = 0;kiter < 50; kiter++) {
+    for(int kiter = 0;kiter < iterationLimit; kiter++) {
         // Also read by budget.comp for its damping schedule; the biochemical
         // pass only runs (and reads it) while kiter < physiologyIterations.
         setting.energyIteration = kiter;
@@ -783,39 +852,48 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
         modelio->energyIterations = kiter + 1;
         EBState state{};
         const bool updateMost = stability && modelio->stabilityAvailable;
-        const bool needsExchangeState = urbanCanyon || modelio->shipWaterline || updateMost;
-        const uint32_t outside = (needsExchangeState || kiter >= 2)
-            ? readEnergyState(modelio, stateReadback, needsExchangeState ? &state : nullptr) : 0U;
+        // 2026-12-08 公式统一：场景显热（w*、Yang kB⁻¹）每轮都要，所以每轮都读回 EBState。
+        const uint32_t outside = readEnergyState(modelio, stateReadback, &state);
+        int64_t sensibleSum = 0;
+        for (int bin = 0; bin < kEnergyStateBins; ++bin) sensibleSum += state.sensible[bin];
+        // Fluxes of this pass (evapo at the pre-update temperatures), per ground area.
+        const double sceneSensible = 0.1 * double(sensibleSum) / domainColumns;
+        // 7.4b 2026-12-08 公式统一（规范 §1.3）：场景 Deardorff w* = (g·zi·max(H, 0)/(ρ cp T))^⅓（zi = 1000 m，
+        // 共用库 convectiveVelocity），0.5 欠松弛；|Δw*| ≤ 0.05 m/s 且 |ΔH| ≤ 5 W m-2 视为收敛。
+        // 2026-12-08 收敛控制：|Δw*| 判据也可在显热空间满足——|max(H, 0) − H(w*)| ≤ ΔH（见 convectiveSensibleHeat）。
+        // 只在开 MOST 时启用：关 MOST 的节点按原判据收敛，结果逐位不变。
+        const double wTarget = stream::unified::convectiveVelocity(sceneSensible, nodeAirDensity(modelio->meteo), airTemperatureK);
+        // 括号法回退阶段（见 kBracketBudget）按 2 倍容差判断 w* 与 1/L（与 STREAM 的验收容差相同）。
+        const double exchangeFactor = stability && bracketMode ? 2.0 : 1.0;
+        const bool exchangeConverged = (std::abs(wTarget - modelio->sceneConvectiveVelocity) <= 0.05 * exchangeFactor ||
+                (stability && std::abs(std::max(sceneSensible, 0.0) - convectiveSensibleHeat(modelio->sceneConvectiveVelocity,
+                    nodeAirDensity(modelio->meteo), airTemperatureK)) <= kStabilitySensibleTolerance * exchangeFactor)) &&
+            std::abs(sceneSensible - modelio->sceneSensibleHeat) <= 5.0 * exchangeFactor;
+        const double exchangeRelax = bracketMode ? kBracketDamping : 0.5;
+        modelio->sceneConvectiveVelocity += exchangeRelax * (wTarget - modelio->sceneConvectiveVelocity);
+        modelio->sceneSensibleHeat += exchangeRelax * (sceneSensible - modelio->sceneSensibleHeat);
+        modelio->urbanConvectiveVelocity = modelio->sceneConvectiveVelocity;
+        modelio->fluidParameters.unifiedExchange.x = static_cast<float>(modelio->sceneConvectiveVelocity);
+        modelio->fluidParameters.unifiedExchange.y = static_cast<float>(modelio->sceneSensibleHeat);
         bool canyonConverged = true;
         if (urbanCanyon) {
-            int64_t road = 0, walls = 0, temperature = 0, heat = 0;
+            int64_t road = 0, conductanceOffset = 0, conductance = 0;
             for (int bin = 0; bin < kEnergyStateBins; ++bin) {
                 road += state.urbanRoad[bin];
-                walls += state.urbanWall[bin];
-                temperature += state.urbanTemperature[bin];
-                heat += state.urbanHeat[bin];
+                conductanceOffset += state.urbanTemperature[bin];
+                conductance += state.urbanHeat[bin];
             }
-            const double area = double(road + walls); // common voxel face area cancels
-            // Live wall/road coefficient (it carries the convective velocity of the previous pass).
-            urban::Exchange live = urbanExchange;
-            live.surface = modelio->fluidParameters.urbanExchange.y;
-            const float next = static_cast<float>(urban::canyonAirTemperature(
-                live, airTemperatureK, double(road), area,
-                area * airTemperatureK + 0.01 * double(temperature)));
-            // Canyon heat flux per street plan area Q0 (kinematic, K m s-1) -> w* -> wall/road coefficient
-            // (SURFEX eq. 3.23), relaxed by 0.5 like the canyon air temperature closure above.
-            const double kinematicHeat = road > 0 ? 0.1 * double(heat) / double(road) / (nodeAirDensity(modelio->meteo) * 1004.0) : 0.0;
-            const double wStar = urban::convectiveVelocity(kinematicHeat, next, modelio->urbanCanyon.buildingHeight);
-            const double previousSurface = modelio->fluidParameters.urbanExchange.y;
-            const double nextSurface = previousSurface +
-                0.5 * (urban::surfaceCoefficient(urbanExchange, wStar) - previousSurface);
-            canyonConverged = std::abs(next - modelio->fluidParameters.urbanExchange.w) <= 0.02f &&
-                std::abs(nextSurface - previousSurface) <= 0.002 * std::max(1.0, nextSurface);
+            // 2026-12-08 公式统一（规范 §1.7）：街谷气温由各面自己的系数闭合（路面 ρcp/ra_road，墙 DOE-2）：
+            // Σ g_i (T_i − T_can) = A_road·outlet·(T_can − T_a)；budget 给 Σ g_i(T_i − T_a)（0.1）与 Σ g_i（0.01）。
+            const double sumG = 0.01 * double(conductance);
+            const double sumGOffset = 0.1 * double(conductanceOffset);
+            const float next = static_cast<float>(urban::canyonAirTemperature(urbanExchange.outlet,
+                airTemperatureK, double(road), sumG, sumG * airTemperatureK + sumGOffset));
+            canyonConverged = std::abs(next - modelio->fluidParameters.urbanExchange.w) <= 0.02f;
             modelio->fluidParameters.urbanExchange.w = next;
-            modelio->fluidParameters.urbanExchange.y = static_cast<float>(nextSurface);
-            modelio->urbanConvectiveVelocity = wStar;
-            uploadExchangeParameters(modelio);
+            updateUrbanExchange();
         }
+        uploadExchangeParameters(modelio);
         // 7.5 船体水线：budget 把水体体元数与水温偏差（0.01 K 定点数）累计进 EBState，
         // 这里取均值累加到场景水温 shipWaterK，并上传给下一次迭代（语义见 budget.comp 文件头）。
         if (modelio->shipWaterline) {
@@ -826,32 +904,80 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
                 uploadShipWaterTemperature(modelio, modelio->shipWaterK);
             }
         }
-        // 7.6 MOST 稳定度更新：由本次 pass 的场景显热（EBState.sensible 以 0.1 W m-2 定点累加，
-        // 除以水平格数得单位面积显热）与 u* 求目标 1/L；以 |Δ(z/L)| 判断是否收敛，
-        // 未收敛则 1/L 按 0.5 欠松弛逼近目标并重新评估气动阻抗（FacetEB 用同一系数）。
+        // 7.6 MOST 稳定度更新：由本次 pass 的场景显热与 u* 求目标 1/L；判据见下，未收敛则 1/L 自适应欠松弛逼近目标
+        // （2026-12-08 起与 STREAM、FacetEB 相同；原为固定 0.5）。1/L、w* 或场景 H 改变时重新评估气动阻抗。
+        bool stabilityConverged = true;
+        double desiredInverseL = inverseL;
         if (updateMost) {
-            // Fluxes of this pass (evapo at the pre-update temperatures).
-            int64_t sensibleSum = 0;
-            for (int bin = 0; bin < kEnergyStateBins; ++bin) sensibleSum += state.sensible[bin];
-            const double sensible = 0.1 * double(sensibleSum) / domainColumns;
-            const double desired = desiredInverseObukhov(sensible, modelio->frictionVelocity,
+            const double desired = desiredInverseObukhov(sceneSensible, modelio->frictionVelocity,
                                                          airTemperatureK, modelio->stabilityHeight,
                                                          nodeAirDensity(modelio->meteo));
+            desiredInverseL = desired;
             const double height = modelio->stabilityHeight;
-            modelio->stabilitySensibleHeat = sensible;
+            modelio->stabilitySensibleHeat = sceneSensible;
             modelio->stabilityChange = std::abs(desired - inverseL) * height;
-            const bool stabilityConverged =
-                modelio->stabilityChange <= stabilityTolerance(desired * height);
-            if (kiter >= 2 && outside == 0U && stabilityConverged && canyonConverged) break;
-            if (!stabilityConverged) {
-                // Under-relaxed fixed point (FacetEB uses the same 0.5).
-                inverseL += 0.5 * (desired - inverseL);
+            // 收敛：原 ζ 判据（对限幅后的目标），或未限幅目标与当前 1/L 相差的显热不超过 ΔH（见 stabilitySensibleMismatch）。
+            // 后者还要求 1/L 与 H 不矛盾：H·(1/L) ≤ 0（不动点上 1/L 与 −H 同号；允许 ΔH/4 的显热噪声），或近中性
+            // |ζ| ≤ 0.1（ψ ≈ 0，符号无关）。否则 u* 很小时 H(1/L) ≈ 0，任何稳定的 1/L 都会“满足”显热判据，
+            // 迭代可能停在错误的稳定支（实测 001-maize 示例早晨低风节点：H = +0.75 W m-2 却 ζ = +0.5）。
+            const double signedSensible = inverseL >= 0.0 ? sceneSensible : -sceneSensible;
+            const bool stabilitySignConsistent = signedSensible <= 0.25 * kStabilitySensibleTolerance * exchangeFactor ||
+                std::abs(inverseL * height) <= 0.1;
+            stabilityConverged = modelio->stabilityChange <= stabilityTolerance(desired * height) * exchangeFactor ||
+                (stabilitySignConsistent &&
+                 stabilitySensibleMismatch(sceneSensible, inverseL, modelio->frictionVelocity, airTemperatureK,
+                                           nodeAirDensity(modelio->meteo)) <= kStabilitySensibleTolerance * exchangeFactor);
+            if (!stabilityConverged && !bracketMode) {
+                // 欠松弛不动点；误差变号（在稳定 / 不稳定两支之间来回）时减小松弛系数（与 STREAM 相同）。
+                const double error = desired - inverseL;
+                stabilityRelax = previousStabilityError * error < 0.0
+                    ? std::max(kStabilityRelaxMin, stabilityRelax * kStabilityRelaxShrink)
+                    : std::min(kStabilityRelax, stabilityRelax * kStabilityRelaxGrow);
+                previousStabilityError = error;
+                inverseL += stabilityRelax * error;
                 modelio->inverseObukhov = inverseL;
+            }
+        }
+        if (kiter >= 2 && outside == 0U && stabilityConverged && canyonConverged && exchangeConverged) break;
+        if (bracketMode) {
+            // 括号法回退：冻结 1/L 直到温度、w*、街谷闭合（或冻结迭代达到上限），再按误差符号移动 1/L。
+            ++modelio->stabilityBracketIterations;
+            ++bracketInner;
+            const bool innerClosed = (outside == 0U && exchangeConverged && canyonConverged) ||
+                bracketInner >= kBracketInnerLimit;
+            if (innerClosed && !stabilityConverged) {
+                const double height = std::max(modelio->stabilityHeight, 0.1);
+                const double error = desiredInverseL - inverseL;
+                if (error > 0.0) bracketLow = inverseL; else bracketHigh = inverseL;
+                double next;
+                if (std::isfinite(bracketLow) && std::isfinite(bracketHigh)) next = 0.5 * (bracketLow + bracketHigh);
+                else {
+                    const double step = std::max(std::abs(error), 0.05 / height) *
+                        static_cast<double>(1 << std::min(bracketExpansions++, 6));
+                    next = std::clamp(inverseL + (error > 0.0 ? step : -step), -5.0 / height, 1.0 / height);
+                }
+                if (next == inverseL) break;   // 已在 ζ 限幅处仍指向外侧：区间内无根
+                inverseL = next;
+                modelio->inverseObukhov = inverseL;
+                bracketInner = 0;
+                if (urbanCanyon) updateUrbanExchange();
+                evaluateAerodynamics();
+            } else if (!exchangeConverged || !canyonConverged) {
+                if (urbanCanyon) updateUrbanExchange();
                 evaluateAerodynamics();
             }
-        // 中性（或无地面列）情形：迭代 ≥ 3 次且无未收敛状态即收敛退出。
-        } else if(kiter >= 2 && outside == 0U && canyonConverged) {
-            break;
+            continue;
+        }
+        if (!stabilityConverged || !exchangeConverged) {
+            if (urbanCanyon) updateUrbanExchange();
+            if (!stability) uploadExchangeParameters(modelio);
+            evaluateAerodynamics();
+        }
+        if (updateMost && kiter + 1 == kNormalIterations) {
+            // 普通迭代预算用完仍未闭合：进入括号法回退（见上）。
+            bracketMode = true;
+            iterationLimit = kNormalIterations * (1 + kBracketBudget);
+            bracketInner = 0;
         }
 
 

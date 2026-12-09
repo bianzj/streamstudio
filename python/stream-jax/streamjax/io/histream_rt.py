@@ -165,7 +165,7 @@ def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
                 not 0.0 < air_space <= 0.5 or not 1.0 <= thickness <= 10.0):
             raise ValueError("invalid stream-engine LIBERTY needle parameters")
     elif kind == "bsm":
-        names = (("BSMBrightness", 0.5), ("BSMlat", 25), ("BSMlon", 45), ("SMC", 25))
+        names = (("BSMBrightness", 0.25), ("BSMlat", 25), ("BSMlon", 45), ("SMC", 25))  # 2026-12-08 参数统一：BSMBrightness 回退 0.5 → 0.25
         parameters = [_value(params, name, default) for name, default in names]
     elif kind == "imported":
         name = record.get("fileName")
@@ -191,7 +191,8 @@ def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
     return kind, HiStreamMaterial(
         wavelengths_nm=jnp.asarray(source), reflectance=jnp.asarray(reflectance), transmittance=jnp.asarray(transmittance),
         parameters=None if parameters is None else jnp.asarray(parameters),
-        tir_reflectance=_value(record, "refTir", 0.05), tir_transmittance=_value(record, "tauTir", 0),
+        # 2026-12-08 参数统一：refTir 回退 0.05 → 0.025（叶片热红外发射率 0.975，镜像 fileio_json.cpp / facetrtcore.cpp）
+        tir_reflectance=_value(record, "refTir", 0.025), tir_transmittance=_value(record, "tauTir", 0),
         wet_tir_reflectance=_value(record, "refTirWet", -1),
         specular_enabled=specular_enabled and bool(specular.get("enabled")),
         specular_fraction=np.clip(_value(specular, "fraction", 0.5), 0.0, 1.0),

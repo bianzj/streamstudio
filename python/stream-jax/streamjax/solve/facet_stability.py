@@ -7,8 +7,14 @@ from jax import ops, tree
 import jax.numpy as jnp
 
 from streamjax.aero.resistance import Aero, canopy
+from streamjax.aero.resistance import gust as _gust
 from streamjax.aero.stability import inverse_obukhov
 from streamjax.core.settings import resolve
+
+
+def convective_velocity(sensible_heat, rho, temperature):
+    """Deardorff w* of the scene-mean sensible heat (``ue.convective_velocity``, 规范 §1.3)."""
+    return _gust(sensible_heat, rho, temperature, variant="fe")
 
 
 class FacetColumns(NamedTuple):
@@ -29,6 +35,9 @@ class FacetStabilityStep(NamedTuple):
     column_sensible: jnp.ndarray
     stability_change: jnp.ndarray
     maximum_stability_change: jnp.ndarray
+    # 2026-12-08 公式统一（规范 §1.3）：Deardorff w*（m s⁻¹）由本次场景平均显热（各柱按占地面积平均）给出，
+    # 下一次求值的 aero 用 U_eff = hypot(max(U, 0.05), w*)（引擎 facetrtcore.cpp sceneConvectiveVelocity）
+    convective_velocity: jnp.ndarray = 0.0
 
 
 def _by_column(reduce, values, facet_column, num_columns):
@@ -89,34 +98,52 @@ def column_sensible(sensible, sunlit_fraction, facet_area, facet_column, column_
 
 
 def stability_step(inverse_l, sensible, sunlit_fraction, facet_area, facet_column, columns, reference_height,
-                   wind, rho, air_temperature, *, current_aero=None, enabled=None, advance=True, variant="fe",
-                   settings=None) -> FacetStabilityStep:
+                   wind, rho, air_temperature, *, current_aero=None, enabled=None, advance=True, gust_speed=0.0,
+                   variant="fe", settings=None) -> FacetStabilityStep:
     """Diagnose or apply a FacetEB column stability step.
 
     Column coordinates use the trailing axis. Meteorology is a scalar per scene
     or one scalar per leading batch. Sensible flux is (..., facet, sun/shade)
     after selecting the one representative face. Optional current_aero is the
     resistance and geometry evaluated at inverse_l and this node's wind.
+    ``gust_speed`` is the w* used for this evaluation; the returned ``convective_velocity`` is the w* target (diagnosis)
+    or, when advancing, the under-relaxed next w* (factor ``control.stability_relaxation``, engine 0.5).
     """
     s = resolve(variant, settings, ("fe",), "stability_step")
     current = jnp.asarray(inverse_l)
     zref, speed, density, ta = (jnp.asarray(v)[..., None] for v in (reference_height, wind, rho, air_temperature))
+    gust = jnp.asarray(gust_speed)
     if current_aero is None:
-        current_aero = canopy(zref, speed, columns.height, columns.lai, columns.leaf_width, current, settings=s)
+        current_aero = canopy(zref, speed, columns.height, columns.lai, columns.leaf_width, current,
+                              gust_speed=gust[..., None], settings=s)
     enabled = s["method.stability_correction"] if enabled is None else enabled
     heating = column_sensible(sensible, sunlit_fraction, facet_area, facet_column, columns.area,
                               num_columns=current.shape[-1])
+    area = jnp.asarray(columns.area)
+    scene_heat = jnp.sum(heating * area, axis=-1) / jnp.maximum(jnp.sum(area, axis=-1), 1.0e-12)
+    wstar = convective_velocity(scene_heat, density[..., 0], ta[..., 0])
+    gust_change = jnp.abs(wstar - gust)     # engine: counted in maximumStabilityChange
     active = jnp.asarray(enabled, dtype=bool)[..., None]
     heating = jnp.where(active, heating, 0.0)
     target = inverse_obukhov(heating, density, ta, current_aero, settings=s)
     target = jnp.where(active, target, current)
     change = jnp.abs(target - current) * current_aero.effective_height
-    if advance is False or enabled is False:
-        return FacetStabilityStep(current, current_aero, target, heating, change, jnp.max(change, axis=-1))
+    maximum = jnp.maximum(jnp.max(change, axis=-1), gust_change)
+    if advance is False:
+        return FacetStabilityStep(current, current_aero, target, heating, change, maximum, wstar)
+    # w* 欠松弛 0.5（facetrtcore.cpp：sceneConvectiveVelocity += 0.5·(target − w*)，不论 MOST 开关）
+    advancing = jnp.asarray(advance, dtype=bool)
+    next_gust = jnp.where(advancing, gust + s["control.stability_relaxation"] * (wstar - gust), gust)
+    if enabled is False:
+        next_aero = canopy(zref, speed, columns.height, columns.lai, columns.leaf_width, current,
+                           gust_speed=next_gust[..., None], settings=s)
+        next_aero = tree.map(lambda new, old: jnp.where(advancing, new, old), next_aero, current_aero)
+        return FacetStabilityStep(current, next_aero, target, heating, change, maximum, next_gust)
 
-    update = active & jnp.asarray(advance, dtype=bool)[..., None]
+    update = active & advancing[..., None]
     next_inverse = jnp.where(update, current + s["control.stability_relaxation"] * (target - current), current)
-    next_aero = canopy(zref, speed, columns.height, columns.lai, columns.leaf_width, next_inverse, settings=s)
-    next_aero = tree.map(lambda new, old: jnp.where(update, new, old), next_aero, current_aero)
-    return FacetStabilityStep(next_inverse, next_aero, target, heating, change, jnp.max(change, axis=-1))
+    next_aero = canopy(zref, speed, columns.height, columns.lai, columns.leaf_width, next_inverse,
+                       gust_speed=next_gust[..., None], settings=s)
+    next_aero = tree.map(lambda new, old: jnp.where(advancing[..., None], new, old), next_aero, current_aero)
+    return FacetStabilityStep(next_inverse, next_aero, target, heating, change, maximum, next_gust)
 

@@ -3,7 +3,7 @@
 // 功能：热红外观测算子的实现（声明见 thermal_view.h）。正向成像、同化和 LST/LSCT 反演共用，
 //       保证三者使用相同的四组分权重与反射天空项
 // 主要模块：
-//   1. solarPosition：NREL SPA 几何太阳位置（不含大气折射）
+//   1. solarPosition：NREL SPA 太阳位置（2026-12-08 起含大气折射，ΔT 用 Espenak–Meeus）
 //   2. thermalWeightsT：四组分有效发射率权重（TiRT 比例 × 发射率 + hom3 多次散射），
 //      夜间（太阳在地平线以下）把光照组分并入阴影组分
 //   3. thermalSceneAt / setThermalMaterial：按地形模式与地类构造 ThermalScene 的几何与材料部分
@@ -24,26 +24,31 @@
 #include "physics/canopy.h"
 #include "physics/constants.h"
 #include "physics/spa.h"
+#include "../physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §1.11）
 
 #include <cmath>
 
 namespace stream {
 
-// 模块：太阳位置。输入 Unix 秒（取整到秒）、纬度/经度（度）、海拔（m，非有限时取 0）；
+// 模块：太阳位置。输入 Unix 秒（取整到秒）、纬度/经度（度）、海拔（m，非有限时取 0）、气压（hPa）与气温（°C）；
 // 输出天顶角与方位角（度，方位自北起顺时针）；SPA 计算失败时 ok=false。
-// 说明：气压置 0 表示不做大气折射修正，得到几何位置；delta_t 取固定值 69 s。
-Sun solarPosition(double unixSeconds, double latitude, double longitude, double elevation)
+// 2026-12-08 公式统一（规范 §1.20）：做大气折射（原 pressure = 0 不折射），p、T 取气象（调用方传入；无气象或非有限时
+// 1013.25 hPa、15 °C）；ΔT 用 Espenak–Meeus（spaDeltaT，与 FacetEB / VoxelEB 同一定义；原固定 69 s）；海拔取 DEM。
+Sun solarPosition(double unixSeconds, double latitude, double longitude, double elevation, double pressureHPa,
+                  double temperatureC)
 {
     const UtcTime time = utcFromSeconds(std::round(unixSeconds));
     spa_data sun{};
     sun.year = time.year; sun.month = time.month; sun.day = time.day;
     sun.hour = time.hour; sun.minute = time.minute; sun.second = static_cast<int>(std::lround(time.second)) % 60;
     sun.timezone = 0;
-    sun.delta_t = 69;
+    sun.delta_t = spaDeltaT(time.year, time.month);
     sun.latitude = latitude; sun.longitude = longitude;
     sun.elevation = std::isfinite(elevation) ? elevation : 0;
-    sun.pressure = 0;  // geometric position, no refraction
-    sun.temperature = 15;
+    // SPA 的有效范围：气压 0–5000 mbar、气温 −273–6000 °C；越界 / 非有限时取标准大气（健壮优先，不让单位问题中止）。
+    sun.pressure = std::isfinite(pressureHPa) && pressureHPa > 0.0 && pressureHPa <= 5000.0 ? pressureHPa : kSpaStandardPressure;
+    sun.temperature = std::isfinite(temperatureC) && temperatureC > -90.0 && temperatureC < 70.0 ? temperatureC : kSpaStandardTemperature;
+    sun.atmos_refract = kSpaAtmosphericRefraction;
     sun.function = SPA_ZA;
     Sun result;
     if (SPACalc{}.spa_calculate(&sun) != 0) return result;
@@ -308,11 +313,11 @@ bool thermalPixel(const ThermalScene& scene, const std::array<T, 4>& temperature
 }
 
 // 作用：宽带下行长波 L↓ (W m-2) → 等效黑体天空温度 (L↓/σ)^(1/4) (K)；L↓ 非正或非有限时返回 NaN。
+// 2026-12-08 公式统一（规范 §1.11）：调用共用库 ue::skyTemperature（库回退值 0 在这里转成 NaN，调用方按“无天空项”处理）。
 // 说明：宽带折算会略高估大气窗区天空辐亮度（见 README“热红外观测算子”）。
 double skyTemperatureFromLongwave(double longwave)
 {
-    constexpr double kSigma = kStefanBoltzmann;
-    return std::isfinite(longwave) && longwave > 0.0 ? std::pow(longwave / kSigma, 0.25) : std::nan("");
+    return std::isfinite(longwave) && longwave > 0.0 ? stream::unified::skyTemperature(longwave) : std::nan("");
 }
 
 // 模块：thermalPixel 的线性形式。输出四组分权重 w、固定地类土壤发射率下的权重 fixed
@@ -341,9 +346,10 @@ bool thermalSceneWeights(const ThermalScene& scene, double lai, double moisture,
     return true;
 }
 // 作用：Swinbank 晴空下行长波 5.31e-13 · Ta^6 (W m-2)；Ta ≤ 150 K 或非有限时返回 NaN。
+// 2026-12-08 公式统一（规范 §1.11）：保留为 RT 模式“没有水汽压”时的回退，经共用库 ue::swinbankLongwave。
 double swinbankLongwave(double airTemperatureK)
 {
-    return std::isfinite(airTemperatureK) && airTemperatureK > 150.0 ? 5.31e-13 * std::pow(airTemperatureK, 6.0) : std::nan("");
+    return std::isfinite(airTemperatureK) && airTemperatureK > 150.0 ? stream::unified::swinbankLongwave(airTemperatureK) : std::nan("");
 }
 
 // 2026-12-06（T3）：垄行 / 树冠在地形上的光学方向反射率。坡面（单坡、面元）按 structuredSlopeReflectance

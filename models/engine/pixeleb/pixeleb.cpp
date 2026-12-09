@@ -226,7 +226,8 @@ EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double le
     surface.height = std::isfinite(height) && height > 0.0 ? height : entry.canopy.height;  // 2026-12-08：逐像元冠层高度
     surface.leafWidth = entry.canopy.leafWidth;
     surface.hotspot = entry.canopy.hotspot;
-    surface.leafEmissivity = config.leafEmissivity;
+    // 2026-12-08 参数统一：叶片发射率取地类值（与热红外成像同一个值；energy.leafEmissivity 写了时 image.cpp 已改写地类表）。
+    surface.leafEmissivity = std::clamp(1.0 - entry.leaf.reflTir - entry.leaf.transTir, 0.01, 1.0);
     surface.soilMoisture = moisture;
     // 冰雪（15）：273.15 K 上限与融化通量已实现（2026-11-24 iceMelt，见下两行；超出部分能量记为融化通量）。
     // DEFERRED[低] 物理：饱和水汽压对冰面仍用水面 Tetens（energy.cpp），未改用冰面公式。
@@ -238,10 +239,13 @@ EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double le
         // pixel water content between the dry value and saturation. The dry value is the class
         // ground.emissivity (shared with the imaging; overridden by energy.soilEmissivity when given).
         surface.ground.emissivity = soilEmissivityAtMoisture(entry.ground.emissivity, config.soilEmissivityWet, surface.soilMoisture);
-        surface.ground.conductivity = config.soilConductivity;
-        surface.ground.volumetricCapacity = config.soilVolumetricCapacity;
-        surface.ground.moistureResistance = config.soilResistanceFromMoisture;
-        surface.ground.fixedResistance = config.soilResistance;  // FIX(2026-11-21 B-S1): range-checked in config.cpp (0, 1e5]
+        // 2026-12-08：导热率、体积热容、表面阻抗及其方法缺省取地类表（classes.json soil.* / classTable，已在 entry.ground），
+        // 只有运行配置写了 temperature.energy 的对应键才覆盖（此前总用配置缺省值，地类表与 classTable 的这几项不生效）。
+        if (config.soilConductivitySet) surface.ground.conductivity = config.soilConductivity;
+        if (config.soilVolumetricCapacitySet) surface.ground.volumetricCapacity = config.soilVolumetricCapacity;
+        if (config.soilResistanceMethodSet) surface.ground.moistureResistance = config.soilResistanceFromMoisture;
+        if (config.soilResistanceValueSet)
+            surface.ground.fixedResistance = config.soilResistance;  // FIX(2026-11-21 B-S1): range-checked in config.cpp (0, 1e5]
         if (config.soilThermalFromMoisture)
             johansenSoilThermal<double>(surface.ground.saturatedMoisture, surface.soilMoisture,
                                         surface.ground.conductivity, surface.ground.volumetricCapacity);
@@ -256,7 +260,8 @@ EnergySurface PixelEbSolve::buildSurface(const ClassParameters& entry, double le
     surface.aero.minWindSpeed = config.minWindSpeed;
     surface.aero.maxResistance = config.maxAerodynamicResistance;
     if (config.heatRoughnessKb > 0.0) surface.ground.heatRoughnessKb = config.heatRoughnessKb;
-    surface.referenceHeight = config.referenceHeight;
+    // 2026-12-08：参考高度缺省取地类表 atmosphere.referenceHeight（内置 15 m），配置写了 energy.referenceHeight 才覆盖。
+    surface.referenceHeight = config.referenceHeightSet ? config.referenceHeight : classes.referenceHeight;
     surface.co2 = classes.co2;
     surface.o2 = classes.o2;
     surface.stomatalG0 = config.stomatalG0;
@@ -347,14 +352,15 @@ bool PixelEbSolve::solveNode(size_t pixel, size_t node, const EnergySurface& sur
     const auto& solarBins = inputs_.spectra.solar;
     const double leafArea = surface.lai;
     const double time = nodes[node];
-    const Sun sun = solarPosition(time, latitude[pixel], longitude[pixel], dem[pixel]);
+    // 2026-12-08 公式统一（规范 §1.20）：SPA 做大气折射，气压与气温取本时次气象（无效时 solarPosition 内部取标准大气）。
+    Forcing meteo = forcing.at(time);
+    const Sun sun = solarPosition(time, latitude[pixel], longitude[pixel], dem[pixel], meteo.p, meteo.ta - 273.15);
     if (!sun.ok) return false;
     // FIX(2026-11-24 L4): each node uses its own day of year (E0 in Erbs / the clear-sky DNI limit); with a spin-up
     // that crosses 00 UTC the earlier nodes used to take the overpass day. The overpass node itself is unchanged.
     const UtcTime nodeTime = utcFromSeconds(time);
     const int dayOfYear = static_cast<int>(daysFromCivil(nodeTime.year, nodeTime.month, nodeTime.day) -
                                            daysFromCivil(nodeTime.year, 1, 1)) + 1;
-    Forcing meteo = forcing.at(time);
     if (!validForcing(meteo)) return false;
     // Receiving-surface shortwave (2026-11-20). Terrain: split the horizontal flux (DNI limit at the true
     // SZA), tilt direct by cos i and diffuse by the sky view, then solve with that fixed share and the local
@@ -414,7 +420,8 @@ bool PixelEbSolve::solveNode(size_t pixel, size_t node, const EnergySurface& sur
             run.lit = lit;
             run.dt = dt;
         }
-        run.result = solveEnergyNode(coneSurface, meteo, shortwave, sun.zenith, lit, dt, state, node + 1 == nodes.size());
+        // 2026-12-08：1/L 括号法回退对所有时次启用（原只对过境节点），起转节点低风时同样需要它。
+        run.result = solveEnergyNode(coneSurface, meteo, shortwave, sun.zenith, lit, dt, state, true);
         return true;
     }
     double beamZenith = sun.zenith;
@@ -488,8 +495,9 @@ bool PixelEbSolve::solveNode(size_t pixel, size_t node, const EnergySurface& sur
         run.lit = beamLit;
         run.dt = dt;
     }
-    // 最后一个参数 bracketFallback：仅过境节点启用 1/L 括号法回退，起转节点不用（见 energy.h）。
-    run.result = solveEnergyNode(*used, meteo, shortwave, beamZenith, beamLit, dt, state, node + 1 == nodes.size());
+    // 最后一个参数 bracketFallback：2026-12-08 起所有时次都启用 1/L 括号法回退（原仅过境节点）。公式统一后低风时次（u* ~ 0.03–0.05 m s-1、
+    // H ≈ 0）在起转节点的普通迭代里常在稳定 / 中性两支之间振荡；括号法只对 maxIterations 内未闭合的节点启用，已闭合节点逐位不变。
+    run.result = solveEnergyNode(*used, meteo, shortwave, beamZenith, beamLit, dt, state, true);
     return true;
 }
 
@@ -503,12 +511,13 @@ bool PixelEbSolve::solveUrbanNode(size_t pixel, size_t node, const EnergySurface
     const auto& nodes = inputs_.forcing.nodes;
     const auto& solar = inputs_.spectra.solar;
     const double time = nodes[node];
-    const Sun sun = solarPosition(time, inputs_.scene.latitude[pixel], inputs_.scene.longitude[pixel], inputs_.dem[pixel]);
+    Forcing meteo = forcing.at(time);  // 2026-12-08 公式统一（规范 §1.20）：SPA 折射用本时次 p、T
+    const Sun sun = solarPosition(time, inputs_.scene.latitude[pixel], inputs_.scene.longitude[pixel], inputs_.dem[pixel], meteo.p,
+                                  meteo.ta - 273.15);
     if (!sun.ok) return false;
     const UtcTime nodeTime = utcFromSeconds(time);
     const int dayOfYear = static_cast<int>(daysFromCivil(nodeTime.year, nodeTime.month, nodeTime.day) -
                                            daysFromCivil(nodeTime.year, 1, 1)) + 1;
-    Forcing meteo = forcing.at(time);
     if (!validForcing(meteo)) return false;
     meteo.shortwave = forcing.surfaceShortwave(time, sun.zenith, dayOfYear, config.enforceSolarLimit, sun.azimuth).horizontal;
     const bool lit = sun.zenith < 90.0;
@@ -743,7 +752,8 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                         const Forcing atOverpass = forcing.at(overpass);
                         if (!validForcing(atOverpass)) { ++ebNoForcing; continue; }
                         double overpassShortwave = atOverpass.shortwave;
-                        if (const Sun sun = solarPosition(overpass, latitude[pixel], longitude[pixel], dem[pixel]); sun.ok)
+                        if (const Sun sun = solarPosition(overpass, latitude[pixel], longitude[pixel], dem[pixel], atOverpass.p,
+                                                          atOverpass.ta - 273.15); sun.ok)
                             overpassShortwave = forcing.surfaceShortwave(overpass, sun.zenith, dayOfYear, config.enforceSolarLimit,
                                                                         sun.azimuth).horizontal;
                         const double values[7] = {atOverpass.ta, atOverpass.ea, atOverpass.p, atOverpass.wind,
@@ -811,6 +821,10 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                         setup.wallEmissivity = urbanSpec->wallEmissivity;
                         setup.streetEmissivity = urbanSpec->streetEmissivity > 0.0 ? urbanSpec->streetEmissivity : surface.ground.emissivity;
                         setup.leafEmissivity = surface.leafEmissivity;
+                        // 2026-12-08 公式统一（规范 §4、§1.7）：路面 kB⁻¹ 按 Kanda 公式，只有显式覆盖（classTable 写了
+                        // ground.heatRoughnessKb，或运行配置 energy.heatRoughnessKb > 0，已在 surface.ground）时用覆盖值；
+                        // 屋面 / 墙面用 DOE-2，不再加 rbs。
+                        setup.heatRoughnessKb = surface.ground.heatRoughnessKb;
                         setup.roofConductivity = urbanSpec->roofConductivity;
                         setup.roofCapacity = urbanSpec->roofCapacity;
                         setup.roofThickness = urbanSpec->roofThickness;
@@ -818,6 +832,7 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                         setup.wallCapacity = urbanSpec->wallCapacity;
                         setup.wallThickness = urbanSpec->wallThickness;
                         setup.indoorTemperature = urbanSpec->indoorTemperature;
+                        setup.indoorConvection = urbanSpec->indoorConvection;  // 2026-12-08 公式统一（规范 §1.18）
                         if (inputs_.urbanExchange) setup.exchange = inputs_.urbanExchange(pixel, code, setup.building);
                         else setup.exchange = urbanWallExchange(setup.building, 0.0);
                         auto& urbanState = urbanStates[marchPixel];

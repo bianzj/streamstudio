@@ -34,6 +34,7 @@ import { appStorage } from '../storage.js'
 import { createForcingPanel } from './forcing-panel.js'
 import { rasterGridOffset } from './raster-grid.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from '../energy-convergence.js'
+import { DEFAULT_HOTSPOT, LSCT_DEFAULTS } from '../param-defaults.js'
 import { applyStreamShared, readStreamShared } from '../shared-sync.js'
 
 const STORAGE_KEY = 'streamStudioImage'
@@ -311,8 +312,9 @@ function normalizeScene(saved) {
   const thermalObservations = scene.inversion?.observations
   form.inversion.observations = Array.isArray(thermalObservations) && thermalObservations.length
     ? thermalObservations.slice(0, 32).map(normalizeLsctObservation) : [normalizeLsctObservation(), normalizeLsctObservation()]
-  form.inversion.prior = { sd: 5, correlation: 0.25, ...scene.inversion?.prior }
-  form.inversion.window = scene.inversion?.window ?? 3
+  // 2026-12-08 参数统一：反演缺省取 param-defaults.js（服务端 config.mjs 同源）。
+  form.inversion.prior = { sd: LSCT_DEFAULTS.priorSdK, correlation: LSCT_DEFAULTS.priorCorrelation, ...scene.inversion?.prior }
+  form.inversion.window = scene.inversion?.window ?? LSCT_DEFAULTS.window
   form.inversion.reflectance = String(scene.inversion?.reflectance ?? '')
   form.inversion.coefficients = String(scene.inversion?.coefficients ?? '')
   form.inversion.emissivitySource = scene.inversion?.emissivitySource ??
@@ -324,13 +326,15 @@ function normalizeScene(saved) {
 
 function normalizeLsctObservation(value = {}) {
   value ??= {}
+  const kind = value.kind === 'brightness' ? 'brightness' : 'lst'
   return {
-    kind: value.kind === 'brightness' ? 'brightness' : 'lst',
+    kind,
     value: normalizeField(value.value, 'file'),
     vza: normalizeField(value.vza, 'value'),
     vaa: normalizeField(value.vaa, 'value'),
-    wavelength: value.wavelength ?? 10.5,
-    sigma: value.sigma ?? 1
+    wavelength: value.wavelength ?? LSCT_DEFAULTS.lstWavelengthUm,
+    // 2026-12-08 参数统一：σ 缺省按观测类型（lst 1 K / 亮温 0.5 K），与服务端、同化一致。
+    sigma: value.sigma ?? (kind === 'lst' ? LSCT_DEFAULTS.sigmaLstK : LSCT_DEFAULTS.sigmaBrightnessK)
   }
 }
 
@@ -1127,7 +1131,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
               <button type="button" data-split-source="tirt"${tirt ? ' class="active"' : ''}>TiRT 均匀冠层</button>
             </div>
             ${splitEmissivityFields().map(fieldRow).join('')}
-            ${tirt ? `<label class="sw-row"><span>热点参数</span><input class="input" data-path="inversion.tirt.hotspot" data-number type="number" step="any" min="0" max="1" value="${escapeHtml(form.inversion.tirt.hotspot ?? '')}" placeholder="默认 0.1"></label>` : ''}`)
+            ${tirt ? `<label class="sw-row"><span>热点参数</span><input class="input" data-path="inversion.tirt.hotspot" data-number type="number" step="any" min="0" max="1" value="${escapeHtml(form.inversion.tirt.hotspot ?? '')}" placeholder="默认 ${DEFAULT_HOTSPOT}"></label>` : ''}`)
         ].join('')
       }
       $('#swParams').innerHTML = `<div class="sw-analysis-bar"><button class="button ghost sw-back-simulation" type="button" data-action="simulate">返回直接模拟</button></div>
@@ -1597,7 +1601,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         if (item.vaa.mode === 'value' && !range(item.vaa.value, -360, 360))
           flag('[data-field="inversion.observations.' + i + '.vaa"]', '观测方位角须在 −360–360°')
         if (!range(item.wavelength, 3, 20)) flag(prefix + '.wavelength"]', '等效波长须在 3–20 μm')
-        if (!range(item.sigma, 0.01, 10)) flag(prefix + '.sigma"]', '观测误差须在 0.01–10 K')
+        if (!range(item.sigma, LSCT_DEFAULTS.sigmaMinK, 10)) flag(prefix + '.sigma"]', `观测误差须在 ${LSCT_DEFAULTS.sigmaMinK}–10 K（缺省 地表温度 ${LSCT_DEFAULTS.sigmaLstK} K / 亮温 ${LSCT_DEFAULTS.sigmaBrightnessK} K）`)
       }
       if (!range(form.inversion.prior.sd, 0.1, 100)) flag('[data-path="inversion.prior.sd"]', '背景误差须在 0.1–100 K')
       if (!range(form.inversion.prior.correlation, 0, 0.95)) flag('[data-path="inversion.prior.correlation"]', '背景相关系数须在 0–0.95')

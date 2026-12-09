@@ -8,12 +8,16 @@
 // 数据流：WaterSet（refractiveIndex、slopeVariance、diffuseFraction、brdfModel）+ 入/出射方向 + 法线
 //   → 无量纲权重/反射率。brdfModel!=1 时退化为朗伯反射率。
 // 注意：依赖 surfaceHemisphereDirection、waterSets、PI（由包含本文件前的头文件提供）；
-//   waterCoxMunkWeight 在斜率方差为 0 时用固定中等风速值 0.01324（不随气象风速变化），
-//   与 surface_brdf.glsl 的风速公式不同。
+//   2026-12-08 参数统一：waterCoxMunkWeight 在斜率方差 ≤0 时改用与 surface_brdf.glsl 相同的风速公式
+//   0.003 + 0.00512·U（U 限幅 0–30 m/s）。本文件的使用者 VoxelRT 没有气象风速，取 U = 2 m/s
+//   （WATER_RT_WIND_SPEED），数值上等于原固定值 0.01324，结果不变。
 // ==========================================================================
 
 #ifndef WATER_BRDF_GLSL
 #define WATER_BRDF_GLSL
+
+// VoxelRT（无气象强迫）水面 Cox–Munk 用的风速，m s-1。
+#define WATER_RT_WIND_SPEED 2.0
 
 // 作用：空气→水的非偏振菲涅耳反射率（s、p 偏振平均），全反射时为 1。
 float waterDielectricFresnel(float cosIncident, float refractiveIndex)
@@ -43,8 +47,10 @@ float waterCoxMunkWeight(uint bioId, float reflectance,
     float mu = max(dot(n, wo), 1e-4);
     vec3 halfVector = normalize(wi + wo);
     float muHalf = max(dot(n, halfVector), 1e-4);
-    // A zero value selects a stable moderate-wind surface for RT-only runs.
-    float variance = water.slopeVariance > 0.0 ? water.slopeVariance : 0.01324;
+    // ≤0 时由风速推导（与 surface_brdf.glsl coxMunkReflectanceWeight 同式）；VoxelRT 无气象，取 2 m/s。
+    float variance = water.slopeVariance > 0.0
+        ? water.slopeVariance
+        : 0.003 + 0.00512 * clamp(WATER_RT_WIND_SPEED, 0.0, 30.0);
     variance = max(variance, 1e-4);
     float tanHalf2 = max(1.0 - muHalf * muHalf, 0.0) / (muHalf * muHalf);
     float distribution = exp(-tanHalf2 / variance)

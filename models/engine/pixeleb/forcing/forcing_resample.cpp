@@ -8,7 +8,7 @@
 //   4. distributeFlux：把时段平均通量分配到逐小时（短波按太阳天顶角余弦，长波按中点线性），
 //      保证每个时段的能量守恒
 //   5. standardiseQuantities：由各小时通道合成标准量 t2m d2m sp u10 v10 ssrd strd skt swvl1 z
-//      （湿度换算、气压估算、风分量、高度订正、Brutsaert 长波回退）
+//      （湿度换算、气压估算、风分量、高度订正、晴空长波回退：2026-12-08 起 Prata 1996）
 //   6. forcingChannelKeys / checkRecordsCover / recordsCover：标准量所需通道推导与记录覆盖检查（站点源与网格源共用）
 // 数据流：原始记录（时刻 + 数值）→ fluxRecordsFrom → distributeFlux / resampleInstant → 逐小时通道 →
 //   standardiseQuantities → 标准量（float）供 pixel_forcing 使用
@@ -187,7 +187,7 @@ void distributeFlux(const std::vector<FluxRecord>& records, FluxShape shape, dou
 // 要点：t2m 加上气温高度订正平移 temperatureShiftK；气压按 pressureType 取地面气压、由海平面气压
 // 折算或由海拔按标准大气估算；d2m 按 humidityType 先换为水汽压再反解露点；
 // 风按 components / speed / speedDirection 得到 u、v 再乘 windFactor；
-// 无长波数据时按 Brutsaert 晴空参数化并警告；换算过的量写入 report.derived。
+// 无长波数据时按晴空参数化（Prata 1996，2026-12-08 公式统一）并警告；换算过的量写入 report.derived。
 void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::string, std::vector<double>>& hourly,
                            const std::map<std::string, std::vector<double>>& constant, size_t hours, size_t cells,
                            const std::vector<std::string>& variables, ForcingReport& report, std::map<std::string, std::vector<float>>& data)
@@ -262,11 +262,13 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
         else if (name == "strd") {
             if (!!hourly.count("lw")) store(name, [&](size_t h, size_t c) { return value("lw", h, c); });
             else {
-                report.warn("没有向下长波，按 Brutsaert 晴空参数化（不含云，阴天偏低）");
-                report.derived.push_back("strd 由 Brutsaert 晴空参数化估算");
+                // 2026-12-08 公式统一（规范 §1.11）：晴空回退由 Brutsaert 改为 Prata 1996（共用库）。
+                report.warn("没有向下长波，按晴空参数化（Prata 1996）估算（不含云，阴天偏低）");
+                report.derived.push_back("strd 由 Prata 晴空参数化估算");
                 store(name, [&](size_t h, size_t c) {
                     const double ta = temperature(h, c), td = dewpoint(h, c);
-                    return std::isfinite(ta) && std::isfinite(td) ? forcingBrutsaertLongwave(ta, forcingSaturationVapourPressure(td - 273.15)) : kNotANumber;
+                    return std::isfinite(ta) && std::isfinite(td) ? forcingClearSkyLongwave(ta, forcingSaturationVapourPressure(td - 273.15))
+                         : std::isfinite(ta) ? forcingClearSkyLongwave(ta, kNotANumber) : kNotANumber;
                 });
             }
         } else if (name == "skt") store(name, [&](size_t h, size_t c) { return value("skt", h, c); });

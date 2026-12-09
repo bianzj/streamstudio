@@ -65,9 +65,15 @@ from scipy.optimize import least_squares
 # C1、C2 为 Planck 常数（波长 μm、辐亮度 W m-2 sr-1 μm-1，C1 = 1.19104297e8，C2 = 14387.7688 μm K）；
 # EULER 为 Euler–Mascheroni 常数（E1 级数用）；DEG 为度转弧度。
 G = 0.5
-SIGMA = 5.67e-8
-C1 = 11910.4297239718841 * 1.0e4
-C2 = 14387.768775039338
+# 2026-12-08 参数统一：σ 原为 5.67e-8，改为引用统一定义（CODATA 2018 5.670374419e-8）；C1、C2 同样引用 streamcore.radiometry。
+# demo 可脱离仓库单独运行：找不到 streamcore 时用同值常数。
+try:
+    from streamcore.radiometry import C1_UM as C1, C2_UM_K as C2
+    from streamcore.unified_params import STEFAN_BOLTZMANN as SIGMA
+except ImportError:
+    SIGMA = 5.670374419e-8
+    C1 = 1.19104297239718841e8
+    C2 = 14387.768775039338
 PI = math.pi
 EULER = 0.57721566490153286
 DEG = math.pi / 180.0
@@ -332,7 +338,7 @@ def invert(config, observations, sigma_bt, sigma_gap, prior, prior_sd, initial):
 
 # ----------------------------------------------------------------------------- demo
 # demo 的观测配置：太阳天顶 35°、方位 150°；三个视角 (VZA, VAA)；三个热红外波段（μm）；
-# hotspot=0.2；叶片发射率 0.985，土壤发射率 0.955。
+# hotspot=0.2；叶片发射率 0.975（2026-12-08 参数统一，原 0.985），土壤发射率 0.955。
 def demo_config():
     return {
         "sza": 35.0,
@@ -340,7 +346,7 @@ def demo_config():
         "views": [[0.0, 0.0], [35.0, 90.0], [55.0, 180.0]],
         "bands": [10.5, 11.5, 12.0],
         "hotspot": 0.2,
-        "leaf_emissivity": 0.985,
+        "leaf_emissivity": 0.975,
         "soil_emissivity": 0.955,
     }
 

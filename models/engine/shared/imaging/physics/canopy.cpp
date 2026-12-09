@@ -27,7 +27,7 @@ namespace stream {
 namespace {
 
 // 常数：叶面积投影函数 G（球面叶倾角分布时与方向无关，取 0.5），消光系数 k = G / cos(天顶角)。
-constexpr double kG = 0.5;
+constexpr double kG = kLeafProjection;  // 2026-12-08: single definition in physics/constants.h
 
 // 工具：天顶角限幅到 89.999°，避免 tan/cos 在地平线处发散；cosine 为限幅后的余弦。
 double zenith(double angle) { return std::min(std::abs(angle), 89.999); }

@@ -31,6 +31,9 @@ from pathlib import Path
 
 import numpy as np
 
+# 2026-12-08 参数统一：3-PG 的大气 CO2 缺省原 400，改为 classes.json atmosphere.co2（380）
+from .atmosphere import ATMOSPHERE_CO2_PPM
+
 DATA = Path(__file__).with_name("data") / "threepg_species.json"
 SOIL_CLASSES = {  # 3-PG 的土壤类别 → (SWconst, SWpower)
     "sand": (0.7, 9.0), "sandy-loam": (0.6, 7.0), "clay-loam": (0.5, 5.0), "clay": (0.4, 3.0),
@@ -92,7 +95,7 @@ class Site:
     asw_max: float = 150.0
     asw_min: float = 0.0
     asw_initial: float | None = None
-    co2: float = 400.0
+    co2: float = ATMOSPHERE_CO2_PPM
     water_limited: bool = True
 
 
@@ -103,12 +106,18 @@ class ForestResult:
 
 
 def _svp(t):
-    return 6.1078 * math.exp(17.269 * t / (237.3 + t))
+    # 2026-12-08 公式统一（规范 §1.21）：与引擎同式的 Tetens（atmosphere.saturation_vapour_pressure_hpa）
+    from .atmosphere import saturation_vapour_pressure_hpa
+
+    return float(saturation_vapour_pressure_hpa(t))
 
 
 def day_length_seconds(latitude: float, month: int) -> float:
     s_lat, c_lat = math.sin(math.radians(latitude)), math.cos(math.radians(latitude))
-    sin_dec = 0.4 * math.sin(0.0172 * (_MID_MONTH[month - 1] - 80))
+    # 2026-12-08 公式统一（规范 §1.21）：赤纬用 NOAA 级数（与 st 引擎同式；原 3-PG 的 sinδ = 0.4·sin(0.0172(doy − 80))）
+    from .atmosphere import solar_declination
+
+    sin_dec = math.sin(float(solar_declination(_MID_MONTH[month - 1])))
     cos_h0 = -sin_dec * s_lat / (c_lat * math.sqrt(1 - sin_dec ** 2))
     if cos_h0 > 1:
         fraction = 0.0
@@ -228,7 +237,7 @@ def _arr(value, n, default=None):
 
 
 def simulate(monthly, p: dict, *, n: int, latitude: float, age, stems, foliage, root, stem, fertility=0.5, asw_max=150.0,
-             asw_min=0.0, asw_initial=None, soil_class="clay-loam", co2=400.0, water_limited=True, record_months=None, fields=None):
+             asw_min=0.0, asw_initial=None, soil_class="clay-loam", co2=ATMOSPHERE_CO2_PPM, water_limited=True, record_months=None, fields=None):
     """逐像元运行 3-PG（n 个林分共用同一份逐月气象与树种参数）。
 
     record_months：要记录的月份下标（None 为每个月都记录）；fields：只记录这些字段（缺省 ALL_FIELDS）。

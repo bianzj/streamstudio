@@ -7,12 +7,13 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from streamjax.aero.voxel import VoxelAeroOptions, voxel_aerodynamics, voxel_object_resistance
+from streamjax.aero.voxel import VoxelAeroOptions, solid_roughness, voxel_aerodynamics, voxel_object_resistance
 from streamjax.core.settings import resolve
 from streamjax.solve.voxel_node import (
     VoxelForcing, VoxelIteration, VoxelRadiation, VoxelSolution, VoxelSurface, energy_pass, initial_iteration,
 )
-from streamjax.solve.voxel_stability import VoxelStabilityStep, stability_step
+from streamjax.solve.voxel_stability import VoxelStabilityStep, _scene_heat, stability_step
+from streamjax.physics import unified_exchange as ue
 from streamjax.storage.voxel_history import VoxelHistory, commit_history, initialize_history, prepare_history
 
 
@@ -33,6 +34,8 @@ class VoxelGroup(NamedTuple):
     water_mixing_depth: jnp.ndarray | None = None
     lad: jnp.ndarray = 0.0
     ground_mask: jnp.ndarray = True
+    # 2026-12-08 公式统一收尾（规范 §1.16）：土壤 thermalMethod = johansen 时 λ、c·ρ 按局部含水量求（localSoilThermal）
+    johansen: jnp.ndarray = False
 
 
 def _flatten_group(group):
@@ -59,6 +62,10 @@ class VoxelAeroInput(NamedTuple):
     options: VoxelAeroOptions | None = None
     branch: jnp.ndarray = False
     convective_scale: jnp.ndarray = 1.0
+    # 2026-12-08 公式统一收尾（规范 §1.7）：固体 thermalClass（2 = 船体，R_f 1.11；其余 1.52）与换热面 cosΣ
+    # （faceId 1–4 立面 0、5 顶面 1，其余面元法线 y；未知取 1）
+    thermal_class: jnp.ndarray = 0
+    cos_tilt: jnp.ndarray = 1.0
 
 
 class VoxelNode(NamedTuple):
@@ -124,6 +131,7 @@ class _Iteration(NamedTuple):
     boundary: _Boundary
     iterations: jnp.ndarray
     done: jnp.ndarray
+    gust: jnp.ndarray = 0.0   # 2026-12-08 公式统一（规范 §1.3）：域平均显热的 Deardorff w*（上一次诊断）
 
 
 def initial_voxel_state(temperature, groups, *, variant="ve", settings=None) -> VoxelTimeState:
@@ -134,7 +142,12 @@ def initial_voxel_state(temperature, groups, *, variant="ve", settings=None) -> 
         values = jnp.asarray(values, dtype=jnp.result_type(float))
         if values.ndim != 2 or values.shape[-1] != 2:
             raise ValueError("one VoxelEB group needs [voxel, 2] initial temperatures")
-        bottom = group.bottom_temperature if group.material == "soil" and group.soil_method == 2 else None
+        # 2026-12-08 公式统一（规范 §1.17）：方法 2 土柱（土壤与建筑都可选）有 18 个节点，不再与 8 个历史节点同数，
+        # 所以建筑的方法 2 也要按土柱初始化（原来只看 soil，旧 8 节点土柱与历史节点数恰好相同）
+        column = group.material in ("soil", "building") and group.soil_method == 2
+        bottom = None
+        if column:
+            bottom = group.bottom_temperature if group.bottom_temperature is not None else values[..., 0]
         histories.append(initialize_history(values, full_history=group.full_history, bottom_temperature=bottom,
                                             variant=variant, settings=s))
         resistances.append(jnp.full_like(values, s["param.leaf.rs_start"]))
@@ -149,11 +162,11 @@ def _prepare_storage(history, group, forcing, dt, s):
         specific_heat=group.specific_heat, density=group.density, conductivity=group.conductivity,
         bottom_temperature=group.bottom_temperature, moisture=moisture, saturated_moisture=group.saturated_moisture,
         reference_moisture=surface.soil_reference_moisture, water_volumetric_heat_capacity=group.water_volumetric_heat_capacity,
-        water_mixing_depth=group.water_mixing_depth, settings=s,
+        water_mixing_depth=group.water_mixing_depth, johansen=group.johansen, settings=s,
     )
 
 
-def _aero_boundary(groups, node, histories, inverse_l, most, s):
+def _aero_boundary(groups, node, histories, inverse_l, most, s, gust=0.0):
     profiles = (None,) * len(groups) if node.aerodynamics is None else node.aerodynamics
     forcing, friction, height, masks = [], [], [], []
     for group, case, inputs, history in zip(groups, node.forcing, profiles, histories, strict=True):
@@ -166,7 +179,7 @@ def _aero_boundary(groups, node, histories, inverse_l, most, s):
             continue
         profile = voxel_aerodynamics(inputs.reference_height, inputs.wind, inputs.height, inputs.lai,
                                      inputs.leaf_width, inverse_l, options=inputs.options, most=most,
-                                     scene_enabled=most, settings=s)
+                                     scene_enabled=most, gust_speed=gust, settings=s)
         if group.material == "vegetation":
             resistance, reports = profile.leaf_resistance, False
         elif group.material == "soil":
@@ -175,10 +188,22 @@ def _aero_boundary(groups, node, histories, inverse_l, most, s):
             resistance, reports = profile.water_resistance, profile.water_reports
         else:
             wind = inputs.wind if inputs.options is None or inputs.options.local_wind is None else inputs.options.local_wind
+            if profile.solid_wind is not None:
+                wind = profile.solid_wind       # 面心局地风（aeresist.comp solidLocalWind / 城市分支）
             density = case.density if node.scene_density is None else node.scene_density
+            rough = solid_roughness(inputs.thermal_class)
             resistance = voxel_object_resistance(profile, wind, density, branch=inputs.branch,
-                                                 scale=inputs.convective_scale, settings=s)
+                                                 scale=inputs.convective_scale, cos_tilt=inputs.cos_tilt,
+                                                 roughness=rough, settings=s)
             reports = False
+            if profile.solid_wind is not None and group.material == "building":
+                # DOE-2 逐状态 ΔT（枝干为圆柱式常数，不走 DOE-2）
+                plane = ~jnp.broadcast_to(jnp.asarray(inputs.branch, dtype=bool), shape)
+                case = case._replace(solid_wind=jnp.where(plane, jnp.broadcast_to(wind, shape), 0.0),
+                                     cos_tilt=jnp.broadcast_to(jnp.asarray(inputs.cos_tilt, dtype=float), shape),
+                                     roughness=jnp.broadcast_to(rough, shape),
+                                     convective_scale=jnp.broadcast_to(jnp.asarray(inputs.convective_scale,
+                                                                                   dtype=float), shape))
         resistance = jnp.broadcast_to(resistance, shape)
         forcing.append(case._replace(aero_resistance=resistance, most=jnp.asarray(most)))
         friction.append(jnp.broadcast_to(profile.friction_velocity, shape).astype(history.temperature.dtype))
@@ -187,15 +212,15 @@ def _aero_boundary(groups, node, histories, inverse_l, most, s):
     return _Boundary(tuple(forcing), _SceneAero(jnp.concatenate(friction), jnp.concatenate(height)), jnp.concatenate(masks))
 
 
-def _boundary(groups, node, histories, inverse_l, enabled, s):
-    candidate = _aero_boundary(groups, node, histories, inverse_l, enabled, s)
+def _boundary(groups, node, histories, inverse_l, enabled, s, gust=0.0):
+    candidate = _aero_boundary(groups, node, histories, inverse_l, enabled, s, gust)
     if not enabled:
         return candidate
     ground = candidate.ground_aero
     available = jnp.any(candidate.ground_mask & jnp.isfinite(ground.friction_velocity) &
                         jnp.isfinite(ground.effective_height))
     return lax.cond(available, lambda: candidate,
-                    lambda: _aero_boundary(groups, node, histories, jnp.zeros_like(inverse_l), False, s))
+                    lambda: _aero_boundary(groups, node, histories, jnp.zeros_like(inverse_l), False, s, gust))
 
 
 def _energy_passes(states, groups, forcing, radiation, storage, iteration, mode, advance, update_physiology, s):
@@ -252,10 +277,14 @@ def advance_voxel_node(state, groups, node, *, voxel_scale=None, domain_columns=
                    for old, case, resistance in zip(histories, node.forcing, state.resistance, strict=True))
     inverse_l = jnp.zeros((), dtype=histories[0].temperature.dtype)
     boundary = _boundary(groups, node, histories, inverse_l, enabled, s)
-    initial = _Iteration(states, inverse_l, boundary, jnp.int32(0), jnp.asarray(False))
+    initial = _Iteration(states, inverse_l, boundary, jnp.int32(0), jnp.asarray(False), jnp.zeros_like(inverse_l))
     physiology_iterations = s["control.physiology_update_iterations"]
 
-    if enabled:
+    # 2026-12-08 公式统一（规范 §1.3）：w* 不论 MOST 开关，每轮按域平均显热更新（0.5 欠松弛，|Δw*| ≤ 0.05 m/s 视为收敛），
+    # 同 command.cpp；需要剖面输入、场景气象、体素尺度与列数，缺任何一个时 w* = 0
+    gust_ready = not any(value is None for value in (node.aerodynamics, node.scene_temperature, node.scene_density,
+                                                     voxel_scale, domain_columns))
+    if enabled or gust_ready:
         light = jnp.concatenate(tuple(jnp.broadcast_to(case.sunlit_fraction, old.temperature.shape[:-1])
                                       for case, old in zip(node.forcing, histories, strict=True)))
         lad = jnp.concatenate(tuple(jnp.broadcast_to(group.lad, old.temperature.shape[:-1])
@@ -263,6 +292,12 @@ def advance_voxel_node(state, groups, node, *, voxel_scale=None, domain_columns=
         vegetation = jnp.concatenate(tuple(jnp.full(old.temperature.shape[:-1], group.material == "vegetation")
                                             for group, old in zip(groups, histories, strict=True)))
 
+        def gust_target(fluxes):
+            sensible = jnp.concatenate(tuple(flux.sensible for flux in fluxes), axis=0)
+            heat = _scene_heat(sensible, light, lad, vegetation, voxel_scale, domain_columns, mode, s)
+            return ue.convective_velocity(heat, node.scene_density, node.scene_temperature, xp=jnp)
+
+    if enabled:
         def diagnose_stability(estimate, flow, fluxes, advance):
             sensible = jnp.concatenate(tuple(flux.sensible for flux in fluxes), axis=0)
             return stability_step(estimate, sensible, light, lad, vegetation, voxel_scale, domain_columns,
@@ -281,16 +316,22 @@ def advance_voxel_node(state, groups, node, *, voxel_scale=None, domain_columns=
     def iterate(index, current):
         def active_pass():
             updated, fluxes = evaluate(current, index, True)
-            inverse, flow, stable = current.inverse_l, current.boundary, jnp.asarray(True)
+            inverse, flow, stable, gust = current.inverse_l, current.boundary, jnp.asarray(True), current.gust
             if enabled:
                 diagnosis = diagnose_stability(inverse, flow, fluxes, True)
                 inverse, stable = diagnosis.inverse_l.astype(inverse.dtype), diagnosis.converged
-                flow = lax.cond(inverse != current.inverse_l,
-                                lambda: _boundary(groups, node, histories, inverse, enabled, s),
+            if gust_ready:
+                # 2026-12-08 公式统一（规范 §1.3）：aero 用域平均 H 的 w*（U_eff = hypot(U, w*)），与 1/L 同步更新
+                target = jnp.asarray(gust_target(fluxes), dtype=inverse.dtype)
+                stable = stable & (jnp.abs(target - current.gust) <= 0.05)
+                gust = current.gust + s["control.stability_relaxation"] * (target - current.gust)
+            if enabled or gust_ready:
+                flow = lax.cond((inverse != current.inverse_l) | (gust != current.gust),
+                                lambda: _boundary(groups, node, histories, inverse, enabled, s, gust),
                                 lambda: flow)
             complete = (index + 1 >= s["control.min_iterations"]) & (
                 _unconverged(fluxes, s) <= s["tol.unconverged_states"]) & stable
-            return _Iteration(updated, inverse, flow, jnp.int32(index + 1), complete)
+            return _Iteration(updated, inverse, flow, jnp.int32(index + 1), complete, gust)
 
         if mode == "exact":
             return active_pass()

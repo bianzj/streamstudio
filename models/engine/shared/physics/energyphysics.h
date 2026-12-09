@@ -19,6 +19,8 @@
 
 #pragma once
 #include "physical_constants.h"
+// 2026-12-08 公式统一（规范 §0）：稳定度、粗糙子层、阵风、kB⁻¹、整体阻抗、阻抗网络、DOE-2 等统一调用共用库。
+#include "unified_exchange.h"
 
 #include <algorithm>
 #include <array>
@@ -66,11 +68,21 @@ inline bool facetEnergyConvergedQuantile(uint32_t failingFacets, uint32_t equiva
         facetEnergyConverged(equivalentFailingFacets, totalFacets);
 }
 
-// 模块：土壤一维热传导（FacetEB 土壤方法 2 的土柱）。13 个层界给出 12 个单元，
-// 单元中心离散；上边界是待求的表面温度，下边界为固定温度（Dirichlet）。
-// Cell-centred finite volumes, metres below the surface. The lower Dirichlet
-// boundary stays at the configured initial soil temperature, at 3 m depth.
-inline constexpr std::array<double, 13> soilEdges{0, .01, .025, .05, .1, .2, .35, .55, .8, 1.1, 1.5, 2, 3};
+// 模块：土壤一维热传导（FacetEB 土壤方法 2 的土柱）。
+// 2026-12-08 公式统一（规范 §1.17）：网格改为共用库 soilColumnLayers()：顶层 1 cm，逐层 ×1.3，到 3 m
+// （17 个单元，最后一层并入余量 0.8153 m），下边界改为零通量（原 12 层到 3 m、底部 Dirichlet 固定初始土温）。
+// 单元中心离散；上边界是待求的表面温度。
+inline constexpr std::array<double, 18> makeSoilEdges() {
+    std::array<double, 18> edges{};
+    double thickness = stream::unified::kColumnTopLayer;
+    for (size_t i = 1; i + 1 < edges.size(); ++i) {
+        edges[i] = edges[i - 1] + thickness;
+        thickness *= stream::unified::kColumnGrowth;
+    }
+    edges.back() = stream::unified::kColumnDepth;
+    return edges;
+}
+inline constexpr std::array<double, 18> soilEdges = makeSoilEdges();
 inline constexpr size_t soilLayers = soilEdges.size() - 1;
 using SoilProfile = std::array<double, soilLayers>;
 // 土壤对表面温度的线性响应：消去内部单元后，新时刻各层温度 T_i = offset_i + slope_i * Ts，
@@ -122,11 +134,12 @@ inline void applySunlitStateTransfer(const SunlitStateTransfer& t, T& sunlit, T&
 // 用追赶法（Thomas）的前向消元与回代，同时携带“对表面温度的系数”（boundary）以得到 slope。
 // Backward Euler: C_i (T_i-new - T_i-old)/dt = q_upper - q_lower.
 // Eliminate the tridiagonal interior once per node, not once per EB iteration.
-inline SoilResponse soilResponse(const SoilProfile& previous, double bottomTemperature,
+// 2026-12-08 公式统一（规范 §1.17）：下边界零通量；bottomTemperature 参数保留（接口兼容），不再参与计算。
+inline SoilResponse soilResponse(const SoilProfile& previous, double /*bottomTemperature*/,
                                  double conductivity, double volumetricCapacity, double dt) {
     // 步骤 1：参数必须为正且有限，否则直接抛错，避免静默产生 NaN。
     if (!(conductivity > 0 && volumetricCapacity > 0 && dt > 0) ||
-        !std::isfinite(conductivity + volumetricCapacity + dt + bottomTemperature))
+        !std::isfinite(conductivity + volumetricCapacity + dt))
         throw std::runtime_error("Invalid FacetEB soil thermal parameters");
     // 步骤 2：逐层组装三对角方程并前向消元；第 0 层的上邻是表面（取半个单元距离），
     // boundary[i] 记录 Ts 对该层方程右端的贡献系数。
@@ -136,12 +149,12 @@ inline SoilResponse soilResponse(const SoilProfile& previous, double bottomTempe
         const double width = soilEdges[i + 1] - soilEdges[i];
         // up/down：与上/下相邻节点的导度；两单元中心间距为两侧半宽之和，首/末单元到边界取半宽。
         const double up = conductivity / (i ? .5 * (soilEdges[i + 1] - soilEdges[i - 1]) : .5 * width);
-        const double down = conductivity / (i + 1 < soilLayers ? .5 * (soilEdges[i + 2] - soilEdges[i]) : .5 * width);
+        // 最深单元下边界零通量（规范 §1.17），down = 0。
+        const double down = i + 1 < soilLayers ? conductivity / (.5 * (soilEdges[i + 2] - soilEdges[i])) : 0.0;
         const double storage = volumetricCapacity * width / dt;
         diagonal[i] = storage + up + down;
         upper[i] = i + 1 < soilLayers ? -down : 0;
-        // 最深单元把固定的底边界温度作为已知项移到右端。
-        rhs[i] = storage * previous[i] + (i + 1 == soilLayers ? down * bottomTemperature : 0);
+        rhs[i] = storage * previous[i];
         boundary[i] = i == 0 ? up : 0;
         if (i) {
             const double factor = -up / diagonal[i - 1];
@@ -177,9 +190,11 @@ inline constexpr size_t maxWallLayers = 6;
 inline constexpr size_t maxWallCells = wallCellsPerLayer * maxWallLayers;
 using WallProfile = std::array<double, maxWallCells>;
 // 墙体单层参数：thickness（m）、conductivity（W m-1 K-1）、volumetricCapacity（J m-3 K-1）；
-// 缺省值对应原来的单层均质板。
+// 缺省值对应单层均质板。2026-12-08 参数统一：缺省改为城市 T5（urban_spec.h）同一套墙体
+// 0.5 m / 1.5 / 1.0e6（原 0.2 m / 1.4 / 2.024e6），室内 297.15 K（原 295.15 K）。
+// 2026-12-08 公式统一（规范 §1.18）：h_in 8 → 7.69 W m-2 K-1（ISO 6946 Rsi = 0.13 m2 K W-1，共用库 kIndoorConvection）。
 struct WallLayer {
-    double thickness{.2}, conductivity{1.4}, volumetricCapacity{2.024e6};
+    double thickness{.5}, conductivity{1.5}, volumetricCapacity{1.0e6};
 };
 // 多层墙体/屋面：layers[0] 为最外层。每层固定分 wallCellsPerLayer 个单元，
 // 单元 i 属于第 i / wallCellsPerLayer 层。indoorK 为室内空气温度（K），
@@ -187,7 +202,7 @@ struct WallLayer {
 struct WallSlab {
     std::array<WallLayer, maxWallLayers> layers{};
     size_t layerCount{1};
-    double indoorK{295.15}, indoorCoefficient{8};
+    double indoorK{stream::unified::kIndoorTemperature}, indoorCoefficient{stream::unified::kIndoorConvection};
     // 参数校验：层数 1–6，单层厚度 ≤ 5 m 且总厚 ≤ 5 m，各物性为正有限数，
     // 室内温度在 (200, 400) K 内；不合格抛 std::runtime_error。
     void validate() const {
@@ -310,157 +325,127 @@ inline WallResponse wallResponse(const WallProfile& previous, const WallSlab& sl
     return response;
 }
 
-// Paulson unstable / linear stable MOST functions, with explicit applicability
-// bounds -5 <= z/L <= 1. These are similarity parameterizations, not CFD.
-inline double psiM(double zeta) {
-    zeta = std::clamp(zeta, -5.0, 1.0);
-    if (zeta >= 0) return -5 * zeta;
-    const double x = std::pow(1 - 16 * zeta, .25);
-    return 2 * std::log((1 + x) / 2) + std::log((1 + x * x) / 2) - 2 * std::atan(x) + 1.5707963267948966;
-}
-inline double psiH(double zeta) {
-    zeta = std::clamp(zeta, -5.0, 1.0);
-    return zeta >= 0 ? -5 * zeta : 2 * std::log((1 + std::sqrt(1 - 16 * zeta)) / 2);
-}
-// 热量的无量纲梯度函数 φ_H：稳定 1 + 5ζ，不稳定 (1 - 16ζ)^(-1/2)；用于粗糙子层积分。
-inline double phiH(double zeta) {
-    zeta = std::clamp(zeta, -5.0, 1.0);
-    return zeta >= 0 ? 1 + 5 * zeta : 1 / std::sqrt(1 - 16 * zeta);
-}
+// 2026-12-08 公式统一（规范 §1.1）：ψm/ψh/φh 改为共用库 stream::unified::psim/psih/phih（Paulson/Dyer，ζ 夹到 [−5, 1]），
+// 这里只保留旧名的薄包装。
+inline double psiM(double zeta) { return stream::unified::psim(zeta); }
+inline double psiH(double zeta) { return stream::unified::psih(zeta); }
+inline double phiH(double zeta) { return stream::unified::phih(zeta); }
 // 空气动力学结果：叶片/土壤的显热-水汽交换阻抗（s m-1）、摩擦速度 u*（m s-1）、
-// 有效高度 effectiveHeight（= 参考高度 - 位移高度 d，m，用于把 1/L 换算成 ζ）。
+// 有效高度 effectiveHeight（= 参考高度 - 位移高度 d，m，用于把 1/L 换算成 ζ）、
+// 位移高度 displacement 与动量粗糙度 roughness（m，供物体面元把参考风换算到面心高度，规范 §1.7）。
 struct Aerodynamics {
     float leafResistance{}, soilResistance{};
     double frictionVelocity{}, effectiveHeight{};
+    double displacement{}, roughness{.01};
+};
+// 裸地整体阻抗的 kB⁻¹ 输入（规范 §1.4）：sensible 为柱平均显热（W m-2，Yang 2008 的 T* 用），
+// density 空气密度，viscosity 空气运动黏度 ν（m2 s-1，≤0 取 15 °C 值），kbOverride > 0 为显式覆盖。
+struct BareSoilExchange {
+    double sensible{0}, density{1.2}, viscosity{-1}, kbOverride{0};
 };
 // 模块：单个地面柱的冠层空气动力学阻抗。
-// 输入：参考高度（m）、风速（m s-1）、冠层高度 height（m）、LAI、叶宽 leafWidth（m）、
-// 1/L（m-1，缺省 0 即中性）；输出：Aerodynamics。
-// 说明：无植被/极稀疏时用对数廓线（z0 = 0.01 m）；有植被时分解为冠层上方 rai、粗糙子层 rar、
-// 冠层内 rac 与土壤侧 rws，叶/土阻抗再乘（LAI+1）修正（公式来源（待核对））。
+// 输入：参考高度（m）、有效风速（m s-1，调用方已并入 Deardorff w*，规范 §1.3）、冠层高度 height（m）、LAI、
+// 叶宽 leafWidth（m）、1/L（m-1，缺省 0 即中性）、裸地 kB⁻¹ 输入；输出：Aerodynamics。
+// 2026-12-08 公式统一：
+//   §1.4/§1.5 裸地：z0m = 0.01 m、d = 0，z0h = z0m·e^{−kB⁻¹}（Yang 2008），ra = bulkResistance（共用库）；
+//             原为 z0h = z0m、z = max(2, zref) − 0.01。
+//   §1.2 粗糙子层 rar 与冠顶 Kh 改为 st 的 Garratt φ* 形式（roughnessSublayerResistance、canopyTopKh），替换 8 点 φH 积分。
+//   §1.10 删除 SCOPE 的 (LAI+1) 放大：叶（按单片叶面积）= LAI·above + 70√(w/u)，土壤 = above + rws + rbs（rbs = 10）。
+//   §1.4 LAI 过渡统一为 st 的 smoothstep(LAI/0.5)：土壤阻抗、u*、d、ln z0 按权重在冠层与裸地之间混合（叶阻抗不混合）；
+//        原为 LAI ≤ 0.01 硬切换。
 inline Aerodynamics aerodynamics(double referenceHeight, double wind, double height,
-                                 double lai, double leafWidth, double inverseL = 0) {
-    // kappa 为 von Karman 常数；cd 为冠层拖曳系数（2026-11-28 由 0.3 统一为 SCOPE / TiRT / STREAM 的 0.2；冠内风速衰减系数 n = cd·LAI/(2κ²)）；
-    // cr、cssoil 为 Raupach (1994) 的粗糙元/基底拖曳系数，U_h/u* = max(3.3, (cssoil + cr·LAI/2)^(-1/2))。
-    // 2026-11-28：G1 由 max(3.3, sqrt(0.01 + cd·LAI/2)) 改为 Raupach / SCOPE / TiRT / STREAM 的原式
-    // （旧式缺 -1/2 次方且用了 cd，LAI < 72 时恒为 3.3），只影响 LAI < 约 0.47 的稀疏冠层。
+                                 double lai, double leafWidth, double inverseL = 0,
+                                 const BareSoilExchange& bareInput = {}) {
+    namespace ue = stream::unified;
+    // cd 冠层拖曳系数 0.2；cr、cssoil 为 Raupach (1994) 的粗糙元/基底拖曳系数。
     constexpr double kappa = physconst::kVonKarman, cd = .2, cr = .35, cssoil = .01;
-    // 风速下限 0.05 m s-1，避免静风时除零。
-    const double u = std::max(.05, wind);
-    Aerodynamics bare{};
-    // 步骤 1：裸地或 LAI ≤ 0.01：按对数廓线（含稳定度修正）算 r_aa，叶/土取同一值（下限 1 s m-1）。
-    if (height <= .01 || lai <= .01) {
-        const double z = std::max(2.0, referenceHeight) - .01, z0 = .01;
-        const double momentum = std::log(z / z0) - psiM(z * inverseL) + psiM(z0 * inverseL);
-        const double heat = std::log(z / z0) - psiH(z * inverseL) + psiH(z0 * inverseL);
-        const double ustar = std::max(.001, kappa * u / std::max(.1, momentum));
-        const float raa = static_cast<float>(std::max(1.0, heat / (kappa * ustar)));
-        bare = {raa, raa, ustar, z};
-        // A positive amount of foliage still needs leaf exchange. The old
-        // LAI=0.01 soil cutoff must not switch leaves to bare-ground resistance.
-        if (height <= .01 || lai <= 0) return bare;
-    }
+    const double u = std::max(ue::kMinWind, std::isfinite(wind) ? wind : 0.0);
+    // 步骤 1：裸地整体阻抗（d = 0，z0m = 0.01 m），kB⁻¹ 用 Yang 2008（或显式覆盖）。
+    const double zBare = std::max(2.0, referenceHeight), z0Bare = .01;
+    const double ustarBare = ue::frictionVelocity(u, zBare, z0Bare, inverseL);
+    const double viscosity = bareInput.viscosity > 0 ? bareInput.viscosity : ue::airKinematicViscosity(-1.0, -1.0);
+    const double kb = ue::heatRoughnessKb(ue::kKbYang2008, z0Bare, ustarBare, bareInput.sensible,
+                                          bareInput.density, viscosity, bareInput.kbOverride);
+    const double rBare = std::max(1.0, ue::bulkResistance(zBare, z0Bare, kb, u, inverseL));
+    const Aerodynamics bare{static_cast<float>(rBare), static_cast<float>(rBare), ustarBare, zBare, 0.0, z0Bare};
+    if (!(height > .01) || !(lai > 0)) return bare;
     // 步骤 2：有植被冠层。参考高度至少高出冠层顶 max(2 m, 0.5h)。
     const double h = height, area = lai;
     const double z = std::max(referenceHeight, h + std::max(2.0, .5 * h));
-    // 步骤 3：位移高度 d、粗糙度 z0 与摩擦速度 u*（经验式，常数 20.6、3.3 来源（待核对））。
+    // 步骤 3：Raupach 位移高度 d、粗糙度 z0 与摩擦速度 u*。
     const double sq = std::sqrt(20.6 * area / 2);
     const double g1 = std::max(3.3, std::pow(cssoil + cr * area / 2, -0.5));
     const double d = h * (1 + std::expm1(-sq) / sq);
     const double z0 = (h - d) * std::exp(-kappa * g1 + .2);
     const double zr = 2.5 * h, n = cd * area / (2 * kappa * kappa);
-    const double ustar = std::max(.001, kappa * u /
-        std::max(.1, std::log((z - d) / z0) - psiM((z - d) * inverseL) + psiM(z0 * inverseL)));
-    // 步骤 4：粗糙子层顶 zr = 2.5h 以上到参考高度的阻抗 rai；参考高度不高于 zr 时为 0。
-    const double rai = z > zr ? (std::log((z - d) / (zr - d)) -
-        psiH((z - d) * inverseL) + psiH((zr - d) * inverseL)) / (kappa * ustar) : 0;
-    // 步骤 5：粗糙子层（冠层顶 h 到 min(z, zr)）的热量修正 φ_H，用 8 点中点法积分得到 rar。
-    // Integrate the roughness-sublayer heat correction; exact neutral limit.
-    double roughnessPhi = 0;
-    const double top = std::min(z, zr);
-    for (int k = 0; k < 8; ++k)
-        roughnessPhi += phiH((h + (top - h) * (k + .5) / 8 - d) * inverseL) / 8;
-    const double rar = (top - h) / (zr - d) * roughnessPhi / (kappa * ustar);
-    // 步骤 6：冠层内部涡扩散系数 kh 与冠层顶风速 uh、z0+d 处风速 uz0（指数衰减，系数 n）。
-    const double kh = kappa * ustar * (zr - d) / phiH((h - d) * inverseL);
+    const double ustar = ue::frictionVelocity(u, z - d, z0, inverseL);
+    // 步骤 4：惯性子层 rai（参考高度高于 zr 时）与粗糙子层 rar（Garratt φ*，共用库）。
+    const double rai = z > zr ? (std::log((z - d) / (zr - d)) - ue::psih(ue::zeta(z - d, inverseL)) +
+        ue::psih(ue::zeta(zr - d, inverseL))) / (kappa * ustar) : 0;
+    const double rar = ue::roughnessSublayerResistance(ustar, zr, h, d, inverseL);
+    // 步骤 5：冠顶 Kh（st 形式的稳定度修正）、冠顶风速 uh、z0+d 处风速 uz0。
+    const double kh = ue::canopyTopKh(ustar, zr, h, d, inverseL);
     const double uh = std::max(.01, ustar / kappa *
-        (std::log((h - d) / z0) - psiM((h - d) * inverseL) + psiM(z0 * inverseL)));
+        (std::log((h - d) / z0) - ue::psim(ue::zeta(h - d, inverseL)) + ue::psim(ue::zeta(z0, inverseL))));
     const double uz0 = uh * std::exp(n * ((z0 + d) / h - 1));
-    // 步骤 7：冠层内 rac（冠层顶到 z0+d）与 rws（z0+d 到土面 0.01 m），按 tanh 型扩散系数
-    // 廓线对高度积分的解析形式（公式来源（待核对））。
-    const auto profile = [&](double y) {
-        return std::log(std::tanh(n * y / (2 * h)));
-    };
+    // 步骤 6：冠层内 rac（冠层顶到 z0+d）与 rws（z0+d 到土面 0.01 m）。
+    const auto profile = [&](double y) { return std::log(std::tanh(n * y / (2 * h))); };
     const double scale = h * std::sinh(n) / (n * kh);
     const double rac = scale * (profile(h) - profile(z0 + d));
     const double rws = scale * (profile(z0 + d) - profile(.01));
-    // 70/LAI*sqrt(w/u) is a canopy boundary resistance per ground area.
-    // Facet H/LE are per one-sided leaf area: multiply it by LAI, cancelling
-    // the dilution factor. Soil does not share the leaf boundary layer.
-    const double leafBoundary = 70 * std::sqrt(std::max(.0001, leafWidth) / uz0);
-    // 步骤 8：汇总各段阻抗，叶片与土壤分别加上自己的边界层项。
-    const double raa = rai + rar + rac;
-    // Retain the existing equivalent common-air-path approximation; apply
-    // (LAI+1) only to that common path, not to the leaf boundary branch.
-    const double leaf = std::max(1.0, (area + 1) * raa + leafBoundary);
-    // 土壤：共同路径 + 冠层内到土面 rws + 土壤边界层阻抗（固定 10 s m-1），同样乘（LAI+1）。
-    const double soil = std::max(1.0, (area + 1) * (raa + rws + 10));
-    if (!std::isfinite(leaf + soil)) throw std::runtime_error("Nonfinite FacetEB aerodynamic resistance");
-    // 步骤 9：0 < LAI ≤ 0.01 的极稀疏植被：只替换叶片阻抗，土壤阻抗与 u*、有效高度沿用裸地结果。
-    if (lai <= .01) {
-        bare.leafResistance = static_cast<float>(leaf);
-        return bare; // Preserve soil resistance and its stability parameters.
-    }
-    return {static_cast<float>(leaf), static_cast<float>(soil), ustar, z - d};
+    // 步骤 7：阻抗网络（规范 §1.10）：共同路径 above；叶按单片叶面积，土壤按地面面积。
+    const double above = rai + rar + rac;
+    const double leaf = std::max(1.0, ue::leafPathResistancePerLeaf(above, area, leafWidth, uz0));
+    const double soilCanopy = std::max(1.0, ue::soilPathResistance(above, rws, 10.0));
+    if (!std::isfinite(leaf + soilCanopy)) throw std::runtime_error("Nonfinite FacetEB aerodynamic resistance");
+    // 步骤 8：稀疏植被过渡（st smoothstep(LAI/0.5)）。
+    const double x = std::clamp(area / 0.5, 0.0, 1.0), weight = x * x * (3.0 - 2.0 * x);
+    Aerodynamics result;
+    result.leafResistance = static_cast<float>(leaf);
+    result.soilResistance = static_cast<float>(weight * soilCanopy + (1.0 - weight) * rBare);
+    result.frictionVelocity = weight * ustar + (1.0 - weight) * ustarBare;
+    result.displacement = weight * d;
+    result.roughness = std::exp(weight * std::log(std::max(z0, 1.0e-5)) + (1.0 - weight) * std::log(z0Bare));
+    result.effectiveHeight = weight * (z - d) + (1.0 - weight) * zBare;
+    return result;
 }
-// Free convection of ground facets (soil, roads: every non-object facet), the
-// same term as VoxelEB (shader/voxeleb/fluid_coupling.glsl). The bare-ground
-// branch above is a log profile from z0 = 0.01 m to the reference height; at
-// noon in light wind (u 0.43 m/s at 15 m, Ts - Ta 12 K, bulk Richardson
-// number ~30) it gives r_a ~ 770 s/m, i.e. 1.3 W m-2 K-1, outside the range
-// of any neutral or MOST (zeta >= -5) formula. When the surface is warmer than
-// the air the windless conductance of Kondo & Ishida (1997), as used in TSEB
-// (Kustas & Norman 1999), g_free ~ 0.0025 (Ts - Ta)^(1/3) m/s, is added in
-// parallel; 0.0025 x (x^2 + 1)^(-1/3) keeps the asymptote with a finite slope
-// at x = 0. With the MOST correction the larger of the two conductances is
-// used (buoyancy is then already in 1/r_a). Stable/neutral sides keep r_a.
-// groundFreeConductance：excess = Ts - Ta（K），限幅到 [0, 60]；返回自由对流导度 g_free（m s-1）。
-inline float groundFreeConductance(float excess) {
-    const float x = std::clamp(excess, 0.0f, 60.0f);
-    return 0.0025f * x * std::pow(x * x + 1.0f, -1.0f / 3.0f);
-}
-// d(g_free * excess)/d(excess) - g_free: extra sensible-heat slope.
-inline float groundFreeConductanceExtraSlope(float excess) {
-    if (!(excess > 0.0f) || excess >= 60.0f) return 0.0f;
-    const float x = excess, s = x * x + 1.0f;
-    const float dg = 0.0025f * (std::pow(s, -1.0f / 3.0f) - (2.0f / 3.0f) * x * x * std::pow(s, -4.0f / 3.0f));
-    return x * dg;
-}
-struct GroundExchange { float resistance, extraSlope; };
-// Effective ground resistance [s/m] and the extra slope [m/s] of the free
-// convection branch in use. An unchanged resistance is returned bit for bit.
-inline GroundExchange groundExchange(float resistance, float excess, bool stabilityCorrection) {
-    const float free = groundFreeConductance(excess);
-    if (!(free > 0.0f)) return {resistance, 0.0f};
-    // 开启 MOST 稳定度修正时浮力已部分计入 1/r_a，故取两种导度中较大者；
-    // 未开启时（中性）把自由对流导度与 1/r_a 并联相加。
-    if (stabilityCorrection) {
-        if (!(free > 1.0f / resistance)) return {resistance, 0.0f};
-        return {1.0f / free, groundFreeConductanceExtraSlope(excess)};
-    }
-    return {1.0f / (1.0f / resistance + free), groundFreeConductanceExtraSlope(excess)};
-}
+// 2026-12-08 公式统一（规范 §1.3）：删除 Kondo & Ishida (1997) 地面自由对流（groundFreeConductance /
+// groundExchange）。低风与对流时的交换增强改为所有组分统一的 Deardorff w* 有效风速 U_eff = hypot(U, w*)
+// （stream::unified::convectiveVelocity / effectiveWind，由调用方用场景平均显热计算后作为 wind 传入）。
 
-// 模块：逆 Obukhov 长度 1/L = -κ g H / (ρ cp T u*^3)（m-1）。
-// 输入：柱平均显热 H（W m-2）、空气密度 rho（kg m-3）、气温（K）、aerodynamics() 结果。
-// 说明：ζ = (z-d)/L 先限幅到 [-5, 1]（MOST 适用范围）再换算回 1/L；κ、g、cp 取 physical_constants.h
-// （2026-11-28 起 g = 9.80665、cp = 1004，原为 9.81、1005）。
+// 模块：逆 Obukhov 长度 1/L = -κ g H / (ρ cp T u*^3)（m-1）；ζ = (z-d)/L 先限幅到 [-5, 1] 再换算回 1/L。
+// 2026-12-08 公式统一（规范 §1.1）：改为调用共用库 stream::unified::inverseObukhov（同式）。
 inline double inverseObukhov(double sensibleHeat, double rho, double temperature, const Aerodynamics& a) {
-    const double raw = -physconst::kVonKarman * physconst::kGravity * sensibleHeat /
-        (rho * physconst::kAirHeatCapacity * temperature * std::pow(a.frictionVelocity, 3));
-    return std::clamp(raw * a.effectiveHeight, -5.0, 1.0) / a.effectiveHeight;
+    return stream::unified::inverseObukhov(sensibleHeat, rho, temperature, a.frictionVelocity, a.effectiveHeight);
 }
 
+// 模块：DOE-2 外表面对流换热（规范 §1.7）。faces = 1：单个换热面（墙板外侧、水面以外的一面物体），
+// cosTilt 为该面法向与竖直向上夹角的余弦；faces = 2：薄壳两面（法向余弦 ±cosTilt）之和。
+// deltaT = T_surf − T_air；wind 为面心高度的局地风（≥ 0.05）；roughness 为 R_f；exposure 风向未知时取平均。
+// 返回总导热 h（W m-2 K-1）与显热对温度的斜率 d(h·ΔT)/dT = h + ΔT·dh/dΔT（TARP h_n ∝ |ΔT|^⅓）。
+struct ConvectionExchange { double coefficient, slope; };
+inline ConvectionExchange doe2Exchange(double deltaT, double cosTilt, double wind, double roughness, int faces,
+                                       int exposure = stream::unified::kExposureAverage) {
+    namespace ue = stream::unified;
+    ConvectionExchange out{0.0, 0.0};
+    for (int face = 0; face < std::max(1, std::min(faces, 2)); ++face) {
+        const double c = face == 0 ? cosTilt : -cosTilt;
+        const double h = ue::doe2Convection(deltaT, c, wind, roughness, exposure);
+        // dh/dΔT·ΔT = dh/dh_n · h_n/3（h_n ∝ |ΔT|^⅓；平均暴露按两种强迫项分别求导后平均）。
+        const double hn = ue::tarpNaturalConvection(deltaT, c);
+        double dhdhn = 0.0;
+        const auto partial = [&](int e) {
+            const double f = ue::doe2ForcedTerm(wind, e);
+            const double root = std::sqrt(hn * hn + f * f);
+            return 1.0 + roughness * ((root > 0 ? hn / root : 0.0) - 1.0);
+        };
+        if (exposure == ue::kExposureAverage) dhdhn = 0.5 * (partial(ue::kExposureWindward) + partial(ue::kExposureLeeward));
+        else dhdhn = partial(exposure);
+        out.coefficient += h;
+        out.slope += h + dhdhn * hn / 3.0;
+    }
+    return out;
+}
 // 模块：叶片求根的未收敛诊断计数（进程内全局，原子计数，可在多线程求解中安全累加）。
 // 只统计、不改变任何求解结果：temperatureRoot / coupledLeaf 在未满足收敛条件而退出时各加 1，
 // 由 facetrtcore.cpp 在每次运行开始时清零、结束时写入日志与 faceteb_run.json 的 solverDiagnostics。

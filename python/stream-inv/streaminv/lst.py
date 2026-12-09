@@ -11,6 +11,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from streamcore.quality import QualityFlag, new_flags, set_flag
+# 2026-12-08 参数统一：多次散射因子 0.75 → 0.05；产品有效域 (220, 365) → (200, 380)
+from streamcore.unified_params import PRODUCT_TEMPERATURE_RANGE_K, SCATTERING_FACTOR
 
 
 @dataclass(frozen=True)
@@ -24,7 +26,7 @@ class SplitWindowModel:
     view_zenith_nodes_deg: np.ndarray
     water_vapour_edges: np.ndarray
     coefficients: np.ndarray
-    valid_temperature_range_k: tuple[float, float] = (220.0, 365.0)
+    valid_temperature_range_k: tuple[float, float] = tuple(PRODUCT_TEMPERATURE_RANGE_K)
 
     def __post_init__(self) -> None:
         vza = np.asarray(self.view_zenith_nodes_deg, dtype=np.float64)
@@ -147,7 +149,7 @@ def effective_emissivity(
     vegetation_emissivity: np.ndarray | float,
     vegetation_fraction: np.ndarray | float,
     *,
-    scattering_factor: float = 0.75,
+    scattering_factor: float = SCATTERING_FACTOR,
     maximum: float = 0.995,
 ) -> np.ndarray:
     """Calculate mixed-pixel emissivity used by the split-window model."""
@@ -190,7 +192,7 @@ def retrieve_dual_channel_lst(
     observation: DualChannelObservation,
     model: SplitWindowModel,
     *,
-    scattering_factor: float = 0.75,
+    scattering_factor: float = SCATTERING_FACTOR,
 ) -> SplitWindowResult:
     """Run the common split-window physics without owning file traversal."""
 

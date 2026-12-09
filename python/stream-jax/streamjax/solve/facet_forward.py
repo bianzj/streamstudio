@@ -10,7 +10,7 @@ import numpy as np
 
 from streamjax.core.settings import resolve
 from streamjax.forcing.air_state import air_state
-from streamjax.forcing.sky_longwave import sky_longwave
+from streamjax.forcing.sky_longwave import sky_longwave, sky_temperature
 from streamjax.forcing.spectral_bins import facet_window_irradiance, spectral_bins
 from streamjax.geometry.triangle_rays import TriangleBVH, build_triangle_bvh, triangle_geometry
 from streamjax.optics.window_average import facet_window_optics
@@ -166,13 +166,14 @@ def prepare_facet_scene(vertices, *, is_ground=None, graph=None, bvh=None, perio
     return FacetForwardScene(vertices, graph, graph_ground, geometry.normal, upward, bvh, occlusion, occlusion_bvh)
 
 
-def prepare_facet_canyon(scene, canyon, roles, reference_height, wind, air_density, air_temperature, *, heat_side=None):
+def prepare_facet_canyon(scene, canyon, roles, reference_height, wind, air_density, air_temperature, *, heat_side=None,
+                         air_pressure=None):
     """Prepare a canyon from per-facet urban roles and the same scene geometry."""
     if heat_side is None:
         heat_side = jnp.where(scene.is_ground, scene.ground_upward_side, 0)
     geometry = triangle_geometry(scene.vertices)
     return FacetUrbanBoundary(canyon, jnp.asarray(roles), geometry.area, jnp.asarray(heat_side),
-                              reference_height, wind, air_density, air_temperature)
+                              reference_height, wind, air_density, air_temperature, air_pressure=air_pressure)
 
 
 def _spectrum(values, fraction, count):
@@ -233,6 +234,9 @@ def _fit(value, previous):
 
 
 def _attach_boundary(scene, batch, air, wind):
+    """Attach the node air and the reference wind. With a column boundary that carries
+    ``facet_height_above_ground`` the coupling replaces an object's wind by the column-profile V at its face centre
+    (water: U_eff and the column 1/L; urban walls / roofs: U_can / roof wind) on every stability update (规范 §1.7)."""
     ids = batch.indices
     back = scene.ground_upward_side[ids] ^ 1
 
@@ -297,10 +301,18 @@ def _prepare_node(scene, node, material, width, samples_per_axis, shortwave_mode
                 wind=canyon.wind if wind is None else _fit(wind, canyon.wind),
                 air_density=_fit(air.density, canyon.air_density),
                 air_temperature=_fit(air.reference_temperature, canyon.air_temperature),
+                air_pressure=air.pressure,
             )
     batches = tuple(_attach_boundary(scene, batch, air, wind) for batch in node.batches)
     batches = apply_shortwave(batches, shortwave)
-    sky = sky_longwave(node.longwave_down, node.sky_temperature, variant="fe", settings=s)
+    # 2026-12-08 公式统一（规范 §1.11）：缺测 L↓ 时用户 skyTemperature（RT）或 Prata/Swinbank 晴空回退（原固定 250 K）
+    if node.sky_temperature is not None or node.air is None:
+        sky = sky_longwave(node.longwave_down,
+                           s["param.facet_rt.sky_temperature"] if node.sky_temperature is None else node.sky_temperature,
+                           variant="fe", settings=s)
+    else:
+        sky = sky_longwave(node.longwave_down, vapor_pressure=node.air.vapor_pressure,
+                           air_temperature=node.air.temperature, variant="fe", settings=s)
     return FacetNode(batches, fraction, sky, node.dt, boundary, node.storage), raw, shortwave, solar, canyon
 
 
@@ -317,7 +329,7 @@ def _image_light(wavelength, solar, sky_temperature, s):
         sun_direction=solar.direction,
         beam_normal=direct_horizontal * solar.to_normal,
         sky_diffuse=diffuse,
-        sky_temperature=s["param.radiation.sky_temperature"] if sky_temperature is None else sky_temperature,
+        sky_temperature=s["param.facet_rt.sky_temperature"] if sky_temperature is None else sky_temperature,
         shortwave_irradiance=solar.shortwave,
         mwir_beam=mwir_direct * solar.to_normal / jnp.pi,
         mwir_sky=(mwir_diffuse + mwir_direct * solar.lost) / jnp.pi,
@@ -357,7 +369,9 @@ def _sensor_output(scene, node, forcing, raw, solar, temperatures, material, sen
         temperature_sunlit=temperatures[0],
         temperature_shaded=temperatures[1],
     )
-    light = _image_light(wavelength, solar, node.sky_temperature, s)
+    # 2026-12-08 公式统一（规范 §1.11）：反射天空 T_sky = (L↓/σ)^¼，L↓ 与能量平衡同一值（原固定 250 K）
+    sky_t = node.sky_temperature if node.sky_temperature is not None else sky_temperature(forcing.sky)
+    light = _image_light(wavelength, solar, sky_t, s)
     spectrum = solve_spectrum(
         scene.graph, scene.vertices, wavelength, image_material, light, is_ground=scene.is_ground,
         sunlit=raw, thermal_sunlit=forcing.sunlit_fraction, iterations=iterations, mode=mode, settings=s,

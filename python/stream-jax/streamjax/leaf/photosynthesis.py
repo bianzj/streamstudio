@@ -11,12 +11,18 @@ Entry functions:
   whenever the net assimilation is not positive). Replaces ``resistance_model="facet" / "voxeleb"``.
 * :class:`LeafParams` (C3/C4 static, ``facetbio::LeafBiochemistry`` defaults).
 
+2026-12-08 公式统一（规范 §1.13，scratch/param-audit/formula-spec.md）：st、fe、ve 的 Collatz（方法 0）与 Farquhar
+（方法 1）都用同一个自洽 Ball–Berry（:func:`ball_berry` → ``ue.ball_berry_solve``）：叶面水汽压
+e_s = (gb·ea + gs·ei)/(gb + gs)、RH_s = e_s/es(T_leaf)，叶面 CO2 Cs = Ca − 1.37A/gb，gs = g0 + m·A·RH_s/Cs，对 Ci 二分
+（共用库缺省 40 次、Ci 容差 1e-6 ppm，``[common.param.unified]``，与 C++/GLSL 同值），JAX 下收敛点按隐函数定理传导数。原 st 的 RH = ea/es、Cs = Ca 显式 Ci 与 gs 下限、ve 的显式 Ci
+与 g0 并联、fe 的叶面湿度外部迭代都已删除。gb 由调用方给的叶片整条空气动力阻抗换成摩尔（``boundary_resistance``）。
+Farquhar：slope = m·stress，Ci 下限 C3 为 Γ*、C4 为 9.9 ppm（MD12 原值），g0 = ``ball_berry0``（fe、ve 相同）。
+
 Conventions: temperatures K, pressures hPa, PAR in the engine's units, resistances s m-1, CO2 ppm. ``max`` / ``min`` /
 ``clip`` are kept as the engine has them (one-sided subgradients at kinks). Requires ``jax_enable_x64``.
 
-The Ci solve of the Collatz model: with g0 > 0 the engine bisects Ci (``control.collatz_ci_max_iterations`` steps, stop at
-``tol.collatz_ci_ppm``). ``ci_mode="engine"`` repeats that; ``"exact"`` uses ``tol.collatz_ci_ppm_exact`` /
-``control.collatz_ci_max_iterations_exact``. The derivative is the implicit one of the converged equation in both cases.
+The Ci solve: ``ci_mode="engine"`` uses the shared-library bisection controls (``ball_berry_max_iterations`` /
+``ball_berry_tolerance``); ``"exact"`` uses ``tol.collatz_ci_ppm_exact`` / ``control.collatz_ci_max_iterations_exact``. The derivative is the implicit one of the converged equation in both cases.
 
 Settings read: ``param.collatz.*``, ``param.leaf.o2_permil``, ``param.leaf.rs_min`` / ``rs_max``, ``const.molar_mass_air``
 (molar ↔ velocity conductance with n_air = air_density/M_air; the air density is an argument), ``const.kelvin`` and the
@@ -37,6 +43,7 @@ from jax import lax
 from streamjax.core.settings import default_settings, resolve
 from streamjax.flux.vapor import _saturation, _saturation_st
 from streamjax.leaf.depth_decline import _depth_decline
+from streamjax.physics import unified_exchange as ue
 
 _F = ("vcmax25", "ball_berry_slope", "ball_berry0", "rd_param", "kv", "stress", "temp_corr", "tparam",
       "annual_temperature", "beta", "qls", "sustained_npq")
@@ -162,12 +169,13 @@ class _Collatz:
         kd = jnp.maximum(k("kd_floor"), k("kd_slope") * (T - s["const.kelvin"]) + k("kd_offset"))
         je = 0.5 * k("kp") / (k("kf") + kd + k("kp")) * jnp.maximum(0.0, par)
         gamma_star = 0.5 * o / specificity
-        rh = jnp.clip(vapor_pressure / _saturation(T, s), 0.0, 1.0)
-        self.product = leaf.ball_berry_slope * rh
+        # 2026-12-08 公式统一（规范 §1.13）：湿度与叶面 CO2 在 ball_berry() 中自洽处理，这里只给 A(Ci)
+        self.slope = leaf.ball_berry_slope
         self.co2 = co2
-        self.min_ci = (k("min_ci_c4") if c4 else k("min_ci_c3")) * co2
+        self.min_ci_fraction = k("min_ci_c4") if c4 else k("min_ci_c3")
+        self.min_ci = self.min_ci_fraction * co2
         self.intercept = jnp.maximum(0.0, leaf.ball_berry0)
-        dark = (par <= 0.0) | (self.product <= 0.0) | (leaf.stress <= 0.0)
+        dark = (par <= 0.0) | (self.slope <= 0.0) | (leaf.stress <= 0.0)
         ppm2bar = self.ppm2bar
         theta_cv, theta_vs = k("theta_cv"), k("theta_vs")
 
@@ -189,60 +197,56 @@ class _Collatz:
         self.gross = gross
         self.assimilation = lambda ci_ppm: gross(ci_ppm) - self.rd
 
-    def target(self, ci):
-        """Return the Ball–Berry fixed-point estimate of intercellular CO₂ in ppm."""
-        a = self.assimilation(ci)
-        gs = jnp.maximum(self.intercept, self.intercept + self.product * a / self.co2)
-        return jnp.maximum(self.min_ci, self.co2 - 1.6 * a / gs)
-
-    def analytic_ci(self):
-        """Estimate Ci directly from humidity and Ball–Berry slope, in ppm."""
-        pos = self.product > 0.0
-        return jnp.where(pos, jnp.maximum(self.min_ci, self.co2 * (1.0 - 1.6 / jnp.where(pos, self.product, 1.0))), self.min_ci)
 
 
-def _bisect_ci(model: _Collatz, tol, n_iter):
-    """The engine's Ci bisection: lower = min_ci, upper = co2, <= n_iter midpoints, stop when |ci - target| <= tol or the
-    bracket is <= tol. Returns the last midpoint (not a refined value), exactly like the engine."""
-    def body(_, st):
-        """Update the Ci bracket and preserve the first midpoint that met tolerance."""
-        lower, upper, ci, done = st
-        mid = 0.5 * (lower + upper)
-        tgt = model.target(mid)
-        brk = (jnp.abs(mid - tgt) <= tol) | (upper - lower <= tol)
-        go_hi = mid > tgt
-        keep = done | brk
-        return (jnp.where(keep, lower, jnp.where(go_hi, lower, mid)), jnp.where(keep, upper, jnp.where(go_hi, mid, upper)),
-                jnp.where(done, ci, mid), keep)
-
-    return lax.fori_loop(0, n_iter, body, (model.min_ci, model.co2, model.min_ci, jnp.zeros((), bool)))[2]
+def _boundary_molar(boundary_resistance, air_density):
+    """gb (mol m-2 s-1) from the whole leaf aerodynamic resistance (s m-1, per one-sided leaf area); ``None`` means
+    gb -> infinity (leaf surface = ambient air)."""
+    if boundary_resistance is None:
+        return 1.0e6
+    r = jnp.maximum(jnp.asarray(boundary_resistance), 1.0e-6)
+    return ue.velocity_to_molar(1.0 / r, air_density, xp=jnp)
 
 
-def collatz(leaf: LeafParams | StreamLeafParams, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, ci_mode="engine", *,
-            oxygen=None, variant="fe", settings=None):
-    """Return stomatal resistance in s m⁻¹ using Collatz C3/C4 and Ball–Berry.
+def ball_berry(assimilation, co2, boundary_resistance, vapor_pressure, temperature, g0, slope, ci_min_fraction,
+               air_density, *, tolerance=None, max_iterations=None):
+    """Self-consistent Ball-Berry (规范 §1.13, ``ue.ball_berry_solve``; one solver for st, fe and ve).
 
-    Temperature is in K, PAR in µmol photons m⁻² s⁻¹, pressures in hPa and
-    CO₂ in ppm. Use the formulation-specific resistance convention when
-    converting the returned value to an exchange path.
+    ``assimilation(ci_ppm)`` is the net assimilation (umol m-2 s-1); ``vapor_pressure`` the ambient ea (hPa);
+    ei = es(T_leaf) by the unified Tetens. Returns the ue result dict (ci, cs, gs [mol m-2 s-1], a, es, rhs, ...).
+    """
+    ei = ue.saturation_vapour_pressure(temperature, xp=jnp)
+    gb = _boundary_molar(boundary_resistance, air_density)
+    return ue.ball_berry_solve(assimilation, co2, gb, vapor_pressure, ei, g0, slope, ci_min_fraction,
+                               max_iterations=max_iterations, tolerance=tolerance, xp=jnp)
 
-    ``air_density`` (kg m-3) is the node's moist-air density: the molar conductance is converted with the molar concentration
-    of air n_air = ρ/M_air, ``conductance = molar * (M_air*1e-3) / air_density`` (facetrtcore.cpp leafStomatalResistance,
-    2026-11-28 unification B2.2; before it was R·T/p).
 
-    FacetEB uses the native Ci bisection controls for ``ci_mode="engine"`` and
-    the tighter configured controls otherwise. With positive residual
-    conductance it supplies an implicit Ci tangent at the returned midpoint.
+def _molar_resistance(gs, air_density, rs_min, rs_max):
+    """rs = 1/(gs M_air / rho) clipped to [rs_min, rs_max]; gs <= 0 gives rs_max."""
+    conductance = ue.molar_to_velocity(gs, air_density, xp=jnp)
+    positive = conductance > 0.0
+    return jnp.where(positive, jnp.clip(1.0 / jnp.where(positive, conductance, 1.0), rs_min, rs_max), rs_max)
 
-    STREAM and VoxelEB compute Ci explicitly. STREAM takes StreamLeafParams and
-    does not use rel_depth. VoxelEB uses an optional node oxygen value in per mille.
+
+def collatz(leaf: LeafParams | StreamLeafParams, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density,
+            ci_mode="engine", *, oxygen=None, boundary_resistance=None, variant="fe", settings=None):
+    """Return stomatal resistance in s m-1 from Collatz C3/C4 and the self-consistent Ball-Berry (规范 §1.13).
+
+    Temperature in K, PAR in umol photons m-2 s-1, pressures in hPa, CO2 in ppm. ``vapor_pressure`` is the ambient
+    (local-air) vapour pressure and ``boundary_resistance`` the whole leaf aerodynamic resistance per one-sided leaf area
+    (s m-1; fe: canopy().leaf_resistance; st: LAI x ground-area leaf resistance; ve: half the per-face resistance);
+    ``None`` means gb -> infinity. ``ci_mode="exact"`` (fe) uses the ``*_exact`` bisection controls. STREAM takes
+    StreamLeafParams and ignores rel_depth; VoxelEB takes the node oxygen (per mille).
     """
     s = resolve(variant, settings, ("fe", "ve", "st"), "collatz")
     if variant == "st":
-        return _collatz_st(leaf, temperature, par, vapor_pressure, pressure, co2, air_density, s)
+        return _collatz_st(leaf, temperature, par, vapor_pressure, pressure, co2, air_density, s, boundary_resistance,
+                           ci_mode)
     if variant == "ve":
-        return _collatz_ve(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, oxygen, s).resistance
-    return _collatz_fe(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, ci_mode, s)
+        return _collatz_ve(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, oxygen, s,
+                           boundary_resistance).resistance
+    return _collatz_fe(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, ci_mode, s,
+                       boundary_resistance)
 
 
 class VoxelPhotosynthesis(NamedTuple):
@@ -258,29 +262,24 @@ class VoxelPhotosynthesis(NamedTuple):
 
 
 def voxel_collatz(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, *,
-                  oxygen=None, settings=None) -> VoxelPhotosynthesis:
+                  oxygen=None, boundary_resistance=None, settings=None) -> VoxelPhotosynthesis:
     """Return VoxelEB method-0 assimilation, resistance and elementwise validity."""
     s = resolve("ve", settings, ("ve",), "voxel_collatz")
-    return _collatz_ve(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, oxygen, s)
+    return _collatz_ve(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, oxygen, s,
+                       boundary_resistance)
 
 
-def _collatz_ve(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, oxygen, s):
-    """Evaluate method 0 using explicit Ci and return a per-element validity mask."""
+def _collatz_ve(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, oxygen, s,
+                boundary_resistance=None):
+    """Method 0 with the unified Ball-Berry; Ca is the local CO2 (规范 §1.13); per-element validity mask."""
     m = _Collatz(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, s, oxygen)
-    ci = m.analytic_ci()
+    r = ball_berry(m.assimilation, co2, boundary_resistance, vapor_pressure, temperature, m.intercept, m.slope,
+                   m.min_ci_fraction, air_density)
+    ci = r["ci"]
     gross = jnp.where(co2 == 0.0, 0.0, m.gross(ci))
     net = gross - m.rd
-    rs_max = s["param.leaf.rs_max"]
-    rs_min = s["param.leaf.rs_min"]
+    resistance = _molar_resistance(r["gs"], air_density, s["param.leaf.rs_min"], s["param.leaf.rs_max"])
     density = air_density / (s["const.molar_mass_air"] * 1.0e-3)
-    gain = s["param.leaf.co2_resistance_ratio"]
-    positive = net > 0.0
-    raw = gain * jnp.maximum(co2 - ci, 0.0) * density / jnp.where(positive, net, 1.0)
-    closed = jnp.where(positive, raw, rs_max)
-    opened = jnp.where(positive & (closed < rs_max), 1.0 / jnp.maximum(closed, rs_min), 0.0)
-    conductance = opened + m.intercept / density
-    active = conductance > 0.0
-    resistance = jnp.where(active, jnp.minimum(1.0 / jnp.where(active, conductance, 1.0), rs_max), closed)
     valid = (jnp.isfinite(gross) & jnp.isfinite(net) & jnp.isfinite(ci) & (ci >= 0.0)
              & jnp.isfinite(resistance) & (resistance >= 0.0) & (temperature > 0.0)
              & jnp.isfinite(pressure) & (pressure > 0.0) & jnp.isfinite(density) & (density > 0.0)
@@ -300,7 +299,8 @@ def _smaller_root_st(a, b, c):
     return (-b - root) / (2.0 * a)
 
 
-def _collatz_st(leaf, temperature, par, vapor_pressure, pressure, co2, density, s):
+def _collatz_st(leaf, temperature, par, vapor_pressure, pressure, co2, density, s, boundary_resistance=None,
+                ci_mode="engine"):
     """Compute STREAM C3/C4 resistance from the class parameters and node air."""
     k = s.section("param.collatz")
     c4 = leaf.pathway == 4
@@ -335,56 +335,49 @@ def _collatz_st(leaf, temperature, par, vapor_pressure, pressure, co2, density, 
     je = 0.5 * po * par
     gamma = 0.5 * oxygen / specificity
 
-    es = _saturation_st(temperature, s)
-    rh = jnp.minimum(1.0, vapor_pressure / jnp.maximum(es, s["limit.collatz_vapor_pressure_min"]))
-    humidity = leaf.ball_berry_slope * rh
-    min_ci = jnp.where(c4, k["min_ci_c4"], k["min_ci_c3"]) * cs
-    bb = k["ball_berry_co2_diffusivity"]
-    safe_humidity = jnp.where(humidity != 0.0, humidity, 1.0)
-    ci = jnp.where(humidity != 0.0, jnp.maximum(min_ci, cs * (1.0 - bb / safe_humidity)), min_ci)
-    vc = jnp.where(c4, vcmax, vcmax * (ci - gamma) / (michaelis + ci))
-    vs = jnp.where(c4, kpep * ci, export_c3)
-    ci_denominator = jnp.where(c4, 1.0, ci + 2.0 * gamma)
-    ve_c3 = je * (ci - gamma) / ci_denominator * k["quantum_efficiency_c3"]
-    ve = jnp.where(c4, je * k["quantum_efficiency_c4"], ve_c3)
-    v = _smaller_root_st(k["theta_cv"], -(vc + ve), vc * ve)
-    ag = _smaller_root_st(k["theta_vs"], -(v + vs), v * vs)
-    assimilation = ag - rd
-    co2_gradient = jnp.maximum(cs - ci, s["limit.collatz_co2_gradient_min"])
-    gs = bb * assimilation * ppm_to_bar / co2_gradient
-    gs = jnp.maximum(jnp.where(jnp.isfinite(gs), gs, 0.0), leaf.g0_mol)
+    min_fraction = jnp.where(c4, k["min_ci_c4"], k["min_ci_c3"])
+
+    def assimilation(ci_ppm):
+        """Net assimilation (umol m-2 s-1) at Ci in ppm (STREAM Collatz, energy.cpp)."""
+        ci = ci_ppm * ppm_to_bar
+        vc = jnp.where(c4, vcmax, vcmax * (ci - gamma) / (michaelis + ci))
+        vs = jnp.where(c4, kpep * ci, export_c3)
+        ci_denominator = jnp.where(c4, 1.0, ci + 2.0 * gamma)
+        ve_c3 = je * (ci - gamma) / ci_denominator * k["quantum_efficiency_c3"]
+        ve = jnp.where(c4, je * k["quantum_efficiency_c4"], ve_c3)
+        v = _smaller_root_st(k["theta_cv"], -(vc + ve), vc * ve)
+        return _smaller_root_st(k["theta_vs"], -(v + vs), v * vs) - rd
+
+    # 2026-12-08 公式统一（规范 §1.13）：原 RH = ea/es(Tl)、Cs = Ca 的显式 Ci 与 gs = max(1.6A/(Cs − Ci), g0) 改为统一自洽解
+    # ci_mode="exact"（STREAM JAX 精确节点）收紧二分，使有限差分与隐函数导数一致；engine 用库缺省（40 次、1e-6 ppm）
+    tol, n_iter = ((s["tol.collatz_ci_ppm_exact"], s["control.collatz_ci_max_iterations_exact"])
+                   if ci_mode == "exact" else (None, None))
+    result = ball_berry(assimilation, co2, boundary_resistance, vapor_pressure, temperature, leaf.g0_mol,
+                        leaf.ball_berry_slope, min_fraction, density, tolerance=tol, max_iterations=n_iter)
+    gs = result["gs"]
     molar_density = density / (s["const.molar_mass_air"] * 1e-3)
-    return jnp.where(active, molar_density / gs, s["param.leaf.rs_no_photosynthesis"])
+    usable = active & (gs > 0.0)
+    return jnp.where(usable, molar_density / jnp.where(gs > 0.0, gs, 1.0), s["param.leaf.rs_no_photosynthesis"])
 
 
-def _collatz_fe(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, ci_mode, s):
-    """Use analytic Ci or the native bisection value with an implicit tangent."""
-    args = (leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2)
-    m = _Collatz(*args, s)
+def _collatz_fe(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, air_density, ci_mode, s,
+                boundary_resistance=None):
+    """Collatz A(Ci) with the unified Ball-Berry; ``ci_mode="exact"`` tightens the bisection."""
+    m = _Collatz(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, s)
     if ci_mode == "engine":
-        tol, n_iter = s["tol.collatz_ci_ppm"], s["control.collatz_ci_max_iterations"]
+        # 2026-12-08 公式统一（规范 §1.13）：二分控制用共用库缺省（[common.param.unified] ball_berry_max_iterations /
+        # ball_berry_tolerance，40 次 / 1e-6 ppm，与 C++/GLSL 同值；原 fe 键 tol.collatz_ci_ppm / control.collatz_ci_max_iterations 已删）
+        tol, n_iter = None, None
     else:
         tol, n_iter = s["tol.collatz_ci_ppm_exact"], s["control.collatz_ci_max_iterations_exact"]
-    # the iteration itself runs on detached arguments: only the implicit-function correction below carries derivatives
-    ci_it = sg(_bisect_ci(_Collatz(*jax.tree_util.tree_map(sg, args), s), tol, n_iter))
-    dF = sg(jax.grad(lambda c: c - m.target(c))(ci_it))
-    g = ci_it - (ci_it - m.target(ci_it)) / dF                 # = ci* - F(ci*, theta) / (dF/dci)
-    ci_bb = jnp.where(m.intercept > 0.0, ci_it + (g - sg(g)), m.analytic_ci())
-
-    a = m.assimilation(ci_bb)
-    molar = jnp.maximum(m.intercept, m.intercept + m.product * a / co2)
-    molar = jnp.maximum(molar, 1.6 * a / (co2 - m.min_ci))
-    active = (co2 > 0.0) & (m.assimilation(co2) > 0.0)
-    molar = jnp.where(active, molar, m.intercept)
-    rs_min, rs_max = s["param.leaf.rs_min"], s["param.leaf.rs_max"]
-    conductance = molar * (s["const.molar_mass_air"] * 1.0e-3) / air_density     # facetrtcore.cpp:1671
-    safe_g = jnp.where(conductance > 0.0, conductance, 1.0)
-    return jnp.where(conductance > 0.0, jnp.clip(1.0 / safe_g, rs_min, rs_max), rs_max)
+    r = ball_berry(m.assimilation, co2, boundary_resistance, vapor_pressure, temperature, m.intercept, m.slope,
+                   m.min_ci_fraction, air_density, tolerance=tol, max_iterations=n_iter)
+    return _molar_resistance(r["gs"], air_density, s["param.leaf.rs_min"], s["param.leaf.rs_max"])
 
 
 # ------------------------------------------------------------------------------------------------ Farquhar (method != 0)
 def farquhar(leaf: LeafParams, temperature, par, relative_humidity, pressure, rel_depth, co2, air_density, *, oxygen=None,
-             variant="fe", settings=None):
+             vapor_pressure=None, boundary_resistance=None, variant="fe", settings=None):
     """Farquhar C3 / von Caemmerer C4 + Ball-Berry. Returns ``(gross, net, ci_ppm, resistance)``.
 
     Temperature is in K, pressure in hPa, CO₂ in ppm, oxygen in per mille
@@ -407,10 +400,12 @@ def farquhar(leaf: LeafParams, temperature, par, relative_humidity, pressure, re
     R·T/p and the assimilation term with the constant 1.2047/28.96).
     """
     s = resolve(variant, settings, ("fe", "ve"), "farquhar")
-    return _farquhar(leaf, temperature, par, relative_humidity, pressure, rel_depth, co2, air_density, variant, s, oxygen)
+    return _farquhar(leaf, temperature, par, relative_humidity, pressure, rel_depth, co2, air_density, variant, s, oxygen,
+                     vapor_pressure, boundary_resistance)
 
 
-def _farquhar(leaf, temperature, par, relative_humidity, pressure, rel_depth, co2, air_density, variant, s, oxygen=None):
+def _farquhar(leaf, temperature, par, relative_humidity, pressure, rel_depth, co2, air_density, variant, s, oxygen=None,
+              vapor_pressure=None, boundary_resistance=None):
     """Evaluate shared assimilation, then use the engine's resistance formula."""
     c4 = leaf.c4
     T = temperature
@@ -448,63 +443,57 @@ def _farquhar(leaf, temperature, par, relative_humidity, pressure, rel_depth, co
 
     gamma = 0.5 * oxygen / specificity
     lower_ci = 9.9 * ppm2bar if c4 else gamma
-    product = leaf.ball_berry_slope * relative_humidity * leaf.stress
-    prod_pos = product > 0.0
-    ci = jnp.where(prod_pos, jnp.maximum(lower_ci, cs * (1.0 - 1.6 / jnp.where(prod_pos, product, 1.0))), lower_ci)
+    slope = leaf.ball_berry_slope * leaf.stress
+    active = (par > 0.0) & (electron > 0.0) & (slope > 0.0) & (cs > 0.0)
 
-    active = (par > 0.0) & (electron > 0.0) & prod_pos & (cs > 0.0)
-    if not c4:
-        # Dark C3 leaves can have zero Ci and gamma. Use a safe Ci in the
-        # inactive rate calculation so its divisions cannot leak NaN tangents.
-        ci_for_rates = jnp.where(active, ci, 1.0)
-        rubisco = vcmax * ci_for_rates / (ci_for_rates + kc * (1.0 + oxygen / ko))
-        light = electron * ci_for_rates / (4.5 * ci_for_rates + 10.5 * gamma)
-        gross = (1.0 - gamma / ci_for_rates) * jnp.minimum(rubisco, light)
-    else:
-        vpmax = vcmo * 2.33 * peaked(70.37, 117.93, 0.376)
-        kp = 82.0 * jnp.power(2.1, qt) * ppm2bar
-        vp = jnp.minimum(vpmax * ci / (ci + kp), 80.0)
-        gbs = (0.0207 * vcmo + 0.4806) * 1000.0
-        gam = 0.5 / specificity
-        supply = vp - 0.5 * rd + gbs * ci
-        carboxylation = vcmax - rd
-        michaelis = gbs * kc * (1.0 + oxygen / ko)
-        light_supply = 0.2 * electron - 0.5 * rd + gbs * ci
-        light_capacity = 0.2 * electron
+    def gross_of(ci):
+        """Gross assimilation (umol m-2 s-1) at Ci in bar."""
+        if not c4:
+            ci_for_rates = jnp.where(active, jnp.maximum(ci, 1.0e-12), 1.0)
+            rubisco = vcmax * ci_for_rates / (ci_for_rates + kc * (1.0 + oxygen / ko))
+            light = electron * ci_for_rates / (4.5 * ci_for_rates + 10.5 * gamma)
+            gross = (1.0 - gamma / ci_for_rates) * jnp.minimum(rubisco, light)
+        else:
+            vpmax = vcmo * 2.33 * peaked(70.37, 117.93, 0.376)
+            kp = 82.0 * jnp.power(2.1, qt) * ppm2bar
+            vp = jnp.minimum(vpmax * ci / (ci + kp), 80.0)
+            gbs = (0.0207 * vcmo + 0.4806) * 1000.0
+            gam = 0.5 / specificity
+            supply = vp - 0.5 * rd + gbs * ci
+            carboxylation = vcmax - rd
+            michaelis = gbs * kc * (1.0 + oxygen / ko)
+            light_supply = 0.2 * electron - 0.5 * rd + gbs * ci
+            light_capacity = 0.2 * electron
 
-        def smaller_root(b, c):
-            """Compute the smaller C4 quadratic root with cancellation protection."""
-            d = b * b - 4.0 * c
-            bad = d < -1.0e-12 * (b * b + jnp.abs(4.0 * c))
-            r = jnp.where(d > 0.0, jnp.sqrt(jnp.where(d > 0.0, d, 1.0)), 0.0)
-            neg = b < 0.0
-            den = jnp.where(neg, -b + r, 1.0)
-            val = jnp.where(neg, jnp.where(b == r, 0.0, 2.0 * c / den), (-b - r) / 2.0)
-            return jnp.where(bad, jnp.nan, val)
+            def smaller_root(b, c):
+                """Compute the smaller C4 quadratic root with cancellation protection."""
+                d = b * b - 4.0 * c
+                bad = d < -1.0e-12 * (b * b + jnp.abs(4.0 * c))
+                r = jnp.where(d > 0.0, jnp.sqrt(jnp.where(d > 0.0, d, 1.0)), 0.0)
+                neg = b < 0.0
+                den = jnp.where(neg, -b + r, 1.0)
+                val = jnp.where(neg, jnp.where(b == r, 0.0, 2.0 * c / den), (-b - r) / 2.0)
+                return jnp.where(bad, jnp.nan, val)
 
-        ac = smaller_root(-(supply + carboxylation + michaelis), carboxylation * supply - gam * vcmax * gbs * oxygen + rd * michaelis)
-        aj = smaller_root(-(light_supply + light_capacity - rd + gbs * gam * oxygen * 7.0 / 3.0),
-                          light_supply * (light_capacity - rd) - gbs * gam * oxygen * (light_capacity + rd * 7.0 / 3.0))
-        gross = jnp.minimum(ac, aj) + rd
-    gross = jnp.where(active, gross, 0.0)
+            ac = smaller_root(-(supply + carboxylation + michaelis),
+                              carboxylation * supply - gam * vcmax * gbs * oxygen + rd * michaelis)
+            aj = smaller_root(-(light_supply + light_capacity - rd + gbs * gam * oxygen * 7.0 / 3.0),
+                              light_supply * (light_capacity - rd) - gbs * gam * oxygen * (light_capacity + rd * 7.0 / 3.0))
+            gross = jnp.minimum(ac, aj) + rd
+        return jnp.where(active, gross, 0.0)
 
+    # 2026-12-08 公式统一（规范 §1.13）：Ci 由统一自洽 Ball–Berry 求得（原 Ci = Cs(1 − 1.6/(m·RH)) 闭式；
+    # 原 ve 无 g0、fe g0 并联，现两者都用 ball_berry0 作 g0）
+    if vapor_pressure is None:
+        vapor_pressure = jnp.clip(relative_humidity, 0.0, 1.0) * ue.saturation_vapour_pressure(T, xp=jnp)
+    ca = jnp.where(cs > 0.0, co2, 1.0)
+    ci_min_fraction = (lower_ci / ppm2bar) / ca
+    g0 = jnp.maximum(0.0, leaf.ball_berry0)
+    result = ball_berry(lambda ci_ppm: gross_of(ci_ppm * ppm2bar) - rd, ca, boundary_resistance, vapor_pressure, T,
+                        g0, slope, ci_min_fraction, air_density)
+    ci = result["ci"] * ppm2bar
+    gross = gross_of(ci)
     net = gross - rd
-    molar_air = s["const.molar_mass_air"]
-    rs_max = s["param.leaf.rs_max"]
-    if variant == "ve":
-        # shader/functions.glsl biochemicalResistance(cs, Ci, A, rhoa, Mair, p) with rhoa = RHOA (moist air, from ubom.meteo):
-        # no residual (Ball-Berry intercept) conductance, A <= 0 -> closed stomata
-        drive = net > 0.0
-        net_s = jnp.where(drive, net, 1.0)
-        res = 0.625 * jnp.maximum(cs - ci, 0.0) / net_s * air_density / molar_air * 1.0e3 * 1.0e6 / p_pa * 1.0e5
-        return jnp.maximum(0.0, gross), net, ci / ppm2bar, jnp.where(drive, res, rs_max)
-    # leafbiochemistry.h:176-181
-    molar_air_density = air_density / (molar_air * 1.0e-3)                       # mol m-3
-    conductance = leaf.ball_berry0 / molar_air_density
-    drive = (net > 0.0) & (cs > ci)
-    net_s = jnp.where(drive, net, 1.0)
-    resistance_co2 = 0.625 * jnp.where(drive, cs - ci, 1.0) / net_s * air_density / molar_air * 1.0e3 * 1.0e6 / p_pa * 1.0e5
-    conductance = conductance + jnp.where(drive, 1.0 / resistance_co2, 0.0)
-    safe_g = jnp.where(conductance > 0.0, conductance, 1.0)
-    resistance = jnp.where(conductance > 0.0, jnp.clip(1.0 / safe_g, s["param.leaf.rs_min"], rs_max), rs_max)
+    resistance = _molar_resistance(jnp.where(active, result["gs"], g0), air_density,
+                                   s["param.leaf.rs_min"], s["param.leaf.rs_max"])
     return jnp.maximum(0.0, gross), net, ci / ppm2bar, resistance

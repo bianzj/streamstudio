@@ -26,6 +26,8 @@ from streamjax.leaf.photosynthesis import LeafParams
 from streamjax.obs.atmosphere import load_atmosphere_lut
 from streamjax.obs.band_response import incident_shortwave_coefficients
 from streamjax.obs.rt_image import SensorAtmosphere
+from streamjax.physics import unified_exchange as ue
+from streamjax.storage.soil import thermal_props
 from streamjax.radiation.facet_rt import mwir_solar_shape
 from streamjax.radiation.voxel_eb import VoxelEBLight, VoxelEBOptics
 from streamjax.radiation.voxel_rt import VoxelIllumination, VoxelOptics
@@ -60,10 +62,28 @@ class _GroupProfile(NamedTuple):
     convective_scale: float
     soil_moisture: object
     co2_excess: object
+    # 2026-12-08 公式统一收尾（规范 §1.7、§1.10）：体元中心离地高度（m）与固体换热面 cosΣ
+    height_above_ground: object = None
+    cos_tilt: object = 1.0
 
 
 def _soil_fraction(value):
     return np.clip(value / 100.0 if value > 1.0 else value, 0.0, 1.0)
+
+
+def _cos_tilt(scene, bindings, rows, ids):
+    """cosΣ of the exchanging face of each state row (fluid_coupling.glsl voxelSurfaceCosTilt): faces 1–4 are
+    facades (0), face 5 the top (1); a centre voxel (face 0) has no stored mesh normal here and takes the
+    engine's fallback 1 (horizontal, facing up). Generated face rows follow the regular cells, five per parent."""
+    rows = np.asarray(rows)
+    regular = rows < ids.size
+    if scene.face_id is not None:
+        face = np.broadcast_to(np.asarray(scene.face_id), ids.shape).ravel()[np.minimum(rows, ids.size - 1)]
+    else:
+        slot = np.maximum(ids.ravel()[np.minimum(rows, ids.size - 1)], 0)
+        face = np.where(np.asarray(bindings.ground)[slot], 5, 0)
+    face = np.where(regular, face, (rows - ids.size) % 5 + 1)
+    return np.where((face >= 1) & (face <= 4), 0.0, 1.0)
 
 
 def _material_kind(binding_kind, model, name, record, canopy):
@@ -95,10 +115,11 @@ def _leaf(params):
     defaults = (0.2, 0.3, 288.0, 313.0, 328.0)
     values = tuple(_numbers(params.get("Tparam")))[:5]
     tparam = values + defaults[len(values):]
-    return LeafParams(pathway == 4, vcmax25=_value(params, "Vcmax", 80.0),
-                      ball_berry_slope=_value(params, "m", 9.0), ball_berry0=_value(params, "BallBerry", 0.01),
+    # 2026-12-08 参数统一：缺字段回退 Vcmax 80 → 60、m 9 → 8、Tcor 0 → 1（镜像 fileio_json.cpp 新回退值，与 FacetEB、classes.json 一致）
+    return LeafParams(pathway == 4, vcmax25=_value(params, "Vcmax", 60.0),
+                      ball_berry_slope=_value(params, "m", 8.0), ball_berry0=_value(params, "BallBerry", 0.01),
                       rd_param=_value(params, "Rdparam", 0.015), kv=_value(params, "kV", 0.6396),
-                      stress=_value(params, "stressfactor", 1.0), temp_corr=_value(params, "Tcor", 0.0),
+                      stress=_value(params, "stressfactor", 1.0), temp_corr=_value(params, "Tcor", 1.0),
                       tparam=tparam, annual_temperature=_value(params, "Tyear", 25.0), beta=_value(params, "beta", 0.507),
                       qls=_value(params, "qLs", 1.0), sustained_npq=_value(params, "kNPQs", 0.0))
 
@@ -279,18 +300,35 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
                 soil_moisture = profile.soil_moisture
             deep_c = _value(params, "Tsoil", 25.0)
             deep = deep_c + s["const.kelvin"] if kind == "soil" and -100.0 < deep_c < 100.0 else seed
-            surface = surface._replace(surface_resistance=_value(params, "rss", 1.0e9 if wood else 2000.0),
-                                       soil_reference_moisture=reference_moisture)
+            # 2026-12-08 参数统一：土壤缺字段回退 rss 2000 → 200、rhos 1800 → 1100（cs×rhos = 1.298e6），镜像 fileio_json.cpp
+            # 2026-12-08 公式统一（规范 §1.14、§1.16）：同 fileio_json.cpp / fluid_coupling.glsl：材质 rssMethod 缺省
+            # "sellers"（rss = Sellers(θ, θs)，θs = Satwater 夹 [0.05, 1]），"constant" 用材质 rss；土壤 thermalMethod
+            # 缺省 "johansen"（λ = Johansen k，cs 保持、rhos = C/cs）。2026-12-08 公式统一收尾：Johansen 在时间推进中按
+            # 局部含水量求（VoxelGroup.johansen → voxel_history.prepare_history，同 localSoilThermal）；这里的参考含水量值
+            # 只作初值 / 缺测回退。
+            constant_rss = str(params.get("rssMethod", "sellers")).strip().lower() == "constant"
+            theta_s = float(np.clip(saturation, 0.05, 1.0))
+            specific_heat = _value(params, "cs", _value(params, "specificHeat", 1700.0 if wood else 1180.0))
+            density = _value(params, "rhos", _value(params, "density", 600.0 if wood else 1100.0))
+            conductivity = _value(params, "lambdas", _value(params, "thermalConductivity", 0.15 if wood else 1.55))
+            use_johansen = kind == "soil" and str(params.get("thermalMethod", "johansen")).strip().lower() != "constant"
+            if use_johansen:
+                johansen = thermal_props(theta_s, reference_moisture, variant="ve", settings=s)
+                conductivity = float(johansen.conductivity)
+                density = float(johansen.volumetric_capacity) / max(specific_heat, 1.0)
+            surface = surface._replace(surface_resistance=_value(params, "rss", 1.0e9 if wood else 200.0),
+                                       soil_reference_moisture=reference_moisture,
+                                       saturated_moisture=theta_s,
+                                       sellers=bool(kind == "soil" and not constant_rss))
             group = group._replace(surface=surface, soil_method=method,
                                    full_history=not wood and method == 1 and controls.get("soilInertiaHistory") == "full",
-                                   specific_heat=_value(params, "cs", _value(params, "specificHeat", 1700.0 if wood else 1180.0)),
-                                   density=_value(params, "rhos", _value(params, "density", 600.0 if wood else 1800.0)),
-                                   conductivity=_value(params, "lambdas", _value(params, "thermalConductivity", 0.15 if wood else 1.55)),
-                                   bottom_temperature=deep, saturated_moisture=saturation)
+                                   specific_heat=specific_heat, density=density, conductivity=conductivity,
+                                   bottom_temperature=deep, saturated_moisture=saturation, johansen=use_johansen)
         scale = max(0.1, _value(params, "convectiveScale", 1.5 if name == "tree_branch_wood" else 1.2)) if wood else 1.0
         groups.append(group)
         indices.append(jnp.asarray(selected))
-        profiles.append(_GroupProfile(*aerodynamics, wood, scale, soil_moisture, co2))
+        profiles.append(_GroupProfile(*aerodynamics, wood, scale, soil_moisture, co2,
+                                      np.maximum(height_m, 0.01), _cos_tilt(scene, b, selected, ids)))
     if not groups:
         raise ValueError("VoxelEB needs at least one exposed energy cell")
     temp = state_temperature[:ids.size].reshape(shape)
@@ -420,8 +458,12 @@ def _sky_flux(row, light, s):
     """
     if row.longwave_down is not None:
         return row.longwave_down
-    sky = _value(light, "skyTemperature", s["param.voxel_rt.sky_temperature"])
-    return s["const.stefan_boltzmann"] * sky**4
+    # 2026-12-08 公式统一（规范 §1.11）：没有 Rli 时不报错也不用固定 250 K：用户 skyTemperature（RT）即 σT⁴，
+    # 否则 Prata（有水汽压）/ Swinbank 晴空回退
+    if "skyTemperature" in (light or {}):
+        return s["const.stefan_boltzmann"] * _value(light, "skyTemperature", 0.0) ** 4
+    vapor = getattr(row, "vapor_pressure", None)
+    return float(ue.clear_sky_longwave(-1.0 if vapor is None else vapor, row.air_temperature))
 
 
 def _nodes(rows, profiles, groups, spectral_direct, spectral_diffuse, terrain, fluid_domain, fluid_steps,
@@ -449,8 +491,10 @@ def _nodes(rows, profiles, groups, spectral_direct, spectral_diffuse, terrain, f
             width = np.maximum(profile.leaf_width, 0.0001)
             aero.append(VoxelAeroInput(row.reference_height, row.wind, profile.height, profile.lai, width,
                                        VoxelAeroOptions(local_exchange=local,
-                                                        vertical_spacing=radiative_spacing if fluid_domain is None else fluid_domain.spacing),
-                                       branch=profile.branch, convective_scale=profile.convective_scale))
+                                                        vertical_spacing=radiative_spacing if fluid_domain is None else fluid_domain.spacing,
+                                                        height_above_ground=profile.height_above_ground),
+                                       branch=profile.branch, convective_scale=profile.convective_scale,
+                                       thermal_class=1 if profile.branch else 0, cos_tilt=profile.cos_tilt))
         weather = None
         if fluid_domain is not None:
             angle = np.deg2rad(row.wind_direction)

@@ -19,6 +19,16 @@ import importlib
 import math
 from dataclasses import dataclass, field
 
+# 2026-12-08 参数统一：任务参数缺省值引用统一定义（streamcore.unified_params，纯常数模块，无第三方依赖）
+from streamcore.unified_params import (
+    LEAF_EMISSIVITY as _LEAF_EMISSIVITY,
+    LST_WAVELENGTH_UM as _LST_WAVELENGTH_UM,
+    PRODUCT_TEMPERATURE_RANGE_K as _PRODUCT_RANGE_K,
+    SCATTERING_FACTOR as _SCATTERING_FACTOR,
+    SOIL_EMISSIVITY as _SOIL_EMISSIVITY,
+)
+from streamcore.unified_params import ATMOSPHERE_CO2_PPM as _CO2_PPM  # 生长任务 co2 缺省 415 / 400 → 380（classes.json atmosphere.co2）
+
 
 @dataclass(frozen=True)
 class Param:
@@ -189,11 +199,12 @@ SPLIT_WINDOW = TaskSpec(
     },
     parameters={
         "coefficients": Param("path", None, "系数文件：LS4T .npz、引擎 JSON（viewZenithNodesDeg/waterVapourEdgesCm/coefficients）或旧版 SLSTR 66×15 文本", required=True),
-        "scatteringFactor": Param("number", 0.75, "LS4T 混合发射率的多次散射因子"),
+        # 2026-12-08 参数统一：scatteringFactor 0.75 → 0.05；validRangeK [220, 365] → 产品有效域 [200, 380]
+        "scatteringFactor": Param("number", _SCATTERING_FACTOR, "LS4T 混合发射率的多次散射因子"),
         "defaultWaterVapourCm": Param("number", 2.0, "缺少水汽输入时使用的常数（cm）", minimum=0),
         "defaultEmissivityShort": Param("number", 0.97, "既无有效发射率也无土壤/叶片发射率时使用的常数", minimum=0.5, maximum=1),
         "defaultEmissivityLong": Param("number", 0.975, "同上，长波段", minimum=0.5, maximum=1),
-        "validRangeK": Param("number-list", [220.0, 365.0], "有效地表温度范围 K"),
+        "validRangeK": Param("number-list", list(_PRODUCT_RANGE_K), "有效地表温度范围 K"),
     },
     engine_fallback="stream-engine 分裂窗（runSplitWindow），只支持直接给有效发射率的写法",
 )
@@ -222,11 +233,12 @@ _DUAL_VIEW_INPUTS = {
     "nadirLongitude": Input("条带给法：近天底原生网格的经度 度"),
 }
 _DUAL_VIEW_PARAMETERS = {
-    "wavelengthUm": Param("number", 10.8, "反演波长 μm（辐射换算口径）", minimum=3, maximum=20),
+    # 2026-12-08 参数统一：wavelengthUm 10.8 → 10.5；defaultEmissivitySoil 0.96 → 0.955；defaultEmissivityLeaf 0.98 → 0.975
+    "wavelengthUm": Param("number", _LST_WAVELENGTH_UM, "反演波长 μm（辐射换算口径）", minimum=3, maximum=20),
     "observationType": Param("string", "lst", "输入温度的含义：lst（各视角已做大气与发射率校正的方向地表温度）或 "
                              "brightness_temperature（地表出射亮温）", choices=("lst", "brightness_temperature")),
-    "defaultEmissivitySoil": Param("number", 0.96, "缺少土壤发射率时的常数", minimum=0.5, maximum=1),
-    "defaultEmissivityLeaf": Param("number", 0.98, "缺少叶片发射率时的常数", minimum=0.5, maximum=1),
+    "defaultEmissivitySoil": Param("number", _SOIL_EMISSIVITY, "缺少土壤发射率时的常数", minimum=0.5, maximum=1),
+    "defaultEmissivityLeaf": Param("number", _LEAF_EMISSIVITY, "缺少叶片发射率时的常数", minimum=0.5, maximum=1),
     "maxMatchDistanceKm": Param("number", 2.0, "双视角配准的距离上限 km（草案的待审起始值）", minimum=1e-3, maximum=100),
 }
 
@@ -261,7 +273,8 @@ LSCT3 = TaskSpec(
             "solarAzimuth": Input(_view_doc("太阳方位角 度"))},
     parameters={**_DUAL_VIEW_PARAMETERS,
                 "inputMinimumK": Param("number", 285.0, "两个视角输入温度的下限 K（草案第七节的白天筛选，适用区域待审）", minimum=200, maximum=360),
-                "validRangeK": Param("number-list", [285.0, 400.0], "四项终解（三个组分与混合土壤）的共同有效范围 K")},
+                # 2026-12-08 参数统一：validRangeK [285, 400] → 产品有效域 [200, 380]（inputMinimumK 285 是白天输入筛选，另一个变量，不改）
+                "validRangeK": Param("number-list", list(_PRODUCT_RANGE_K), "四项终解（三个组分与混合土壤）的共同有效范围 K")},
     notes="输出 components.tif（阳照土壤、阴影土壤、植被）、mixed_soil.tif（派生的混合土壤）、quality.tif、diagnostics.tif。"
           "条带边缘两个像元宽的范围不反演。整景计算需要 numba（summary.result.executionPath 给出实际执行方式）。",
 )
@@ -428,7 +441,8 @@ SENSOR_READ = TaskSpec(
         "view": Param("string", None, "SLSTR / AATSR 原始产品的视角 nadir 或 oblique"),
         "auxiliary": Param("path", None, "LST 辅助文件（发射率、LAI、水汽），可选"),
         "coefficients": Param("path", None, "分裂窗系数（LS4T .npz、引擎 JSON 或旧版 SLSTR 文本），可选；只对双通道传感器"),
-        "validRangeK": Param("number-list", [220.0, 365.0], "有效地表温度范围 K"),
+        # 2026-12-08 参数统一：分裂窗 LST 有效域 [220, 365] → 产品有效域 [200, 380]
+        "validRangeK": Param("number-list", list(_PRODUCT_RANGE_K), "有效地表温度范围 K"),
     },
 )
 
@@ -489,7 +503,7 @@ CROP_GROWTH = TaskSpec(
         "rootingDepthCm": Param("number", 120.0, "土壤可扎根深度 cm", minimum=10, maximum=300),
         "initialWaterFraction": Param("number", 0.8, "初始根区可用水占田间可用水的比例", minimum=0, maximum=1),
         "rueScale": Param("number", 1.0, "管理 / 肥力系数（乘在光能利用率上）", minimum=0, maximum=3),
-        "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+        "co2": Param("number", _CO2_PPM, "大气 CO2 ppm", minimum=150, maximum=2000),
         "tsum1": Param("number", None, "覆盖出苗-开花积温 TSUM1 °C·d（按当地物候标定用）", minimum=50, maximum=4000),
         "tsum2": Param("number", None, "覆盖开花-成熟积温 TSUM2 °C·d", minimum=50, maximum=4000),
         "maxCanopyHeightM": Param("number", None, "覆盖最大株高 HMAX m", minimum=0.05, maximum=6),
@@ -543,7 +557,7 @@ ORCHARD_GROWTH = TaskSpec(
         "rootingDepthCm": Param("number", 200.0, "可扎根深度 cm（果树取作物参数 RDMCR 与它的小者）", minimum=20, maximum=400),
         "initialWaterFraction": Param("number", 0.8, "初始根区可用水比例", minimum=0, maximum=1),
         "rueScale": Param("number", 1.0, "管理 / 肥力系数", minimum=0, maximum=3),
-        "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+        "co2": Param("number", _CO2_PPM, "大气 CO2 ppm", minimum=150, maximum=2000),
         "orchardParameterOverrides": Param("path", None, "覆盖果树参数的 JSON 文件 {\"参数名\": 值}（参数名见 streamgrowth/data/orchard_parameters.json）"),
         "orchardLibrary": Param("path", None, "新增果树的参数文件 {\"orchards\": {键: {...}}}"),
         "outputDates": Param("string-list", None, "栅格模式的输出日期；缺省按 outputIntervalDays 间隔覆盖整个气象时段"),
@@ -600,7 +614,7 @@ FOREST_GROWTH = TaskSpec(
         "aswMaxMm": Param("number", 150.0, "最大土壤可用水 mm", minimum=1, maximum=2000),
         "aswMinMm": Param("number", 0.0, "最小土壤可用水 mm", minimum=0, maximum=2000),
         "aswInitialMm": Param("number", None, "初始土壤可用水 mm；缺省为最大值", minimum=0, maximum=2000),
-        "co2": Param("number", 400.0, "大气 CO2 ppm（逐月气象里有 co2 列时用该列）", minimum=150, maximum=2000),
+        "co2": Param("number", _CO2_PPM, "大气 CO2 ppm（逐月气象里有 co2 列时用该列）", minimum=150, maximum=2000),
         "waterLimited": Param("boolean", True, "考虑土壤水分限制（false 时 fSW = 1）"),
         "startYear": Param("integer", None, "只用这一年起的气象（起始林分对应该年 1 月）", minimum=1800, maximum=2300),
         "endYear": Param("integer", None, "只用到这一年的气象（如一个轮伐期结束）", minimum=1800, maximum=2300),
@@ -644,7 +658,7 @@ GRASS_GROWTH = TaskSpec(
         "rootingDepthCm": Param("number", 100.0, "可扎根深度 cm（取类型参数 RDMCR 与它的小者）", minimum=10, maximum=400),
         "initialWaterFraction": Param("number", 0.8, "初始根区可用水比例", minimum=0, maximum=1),
         "rueScale": Param("number", 1.0, "管理 / 肥力系数", minimum=0, maximum=3),
-        "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+        "co2": Param("number", _CO2_PPM, "大气 CO2 ppm", minimum=150, maximum=2000),
         "grassParameterOverrides": Param("path", None, "覆盖草地参数的 JSON 文件（参数名见 streamgrowth/data/grass_parameters.json）"),
     },
     notes="参数按典型物候与地上生物量量级标定，未与样地实测对比。",
@@ -658,7 +672,7 @@ _SCENE_PARAMETERS = {
     "wiltingPoint": Param("number", None, "凋萎点体积含水量（全景缺省）", minimum=0.01, maximum=0.6),
     "fieldCapacity": Param("number", None, "田间持水量体积含水量（全景缺省）", minimum=0.05, maximum=0.7),
     "saturation": Param("number", None, "饱和体积含水量（全景缺省）", minimum=0.1, maximum=0.9),
-    "co2": Param("number", 415.0, "大气 CO2 ppm", minimum=150, maximum=2000),
+    "co2": Param("number", _CO2_PPM, "大气 CO2 ppm", minimum=150, maximum=2000),
 }
 _SCENE_INPUTS = {
     "wiltingPoint": Input(_raster_doc("凋萎点体积含水量")),

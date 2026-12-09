@@ -42,13 +42,19 @@ import numpy as np
 from scipy.optimize import LinearConstraint, NonlinearConstraint, minimize
 
 from streamcore.radiometry import inv_planck, planck
+from streamcore.unified_params import HOTSPOT as _UNIFIED_HOTSPOT
+from streamcore.unified_params import LST_WAVELENGTH_UM as _UNIFIED_WAVELENGTH_UM
+from streamcore.unified_params import PRODUCT_TEMPERATURE_RANGE_K as _UNIFIED_PRODUCT_RANGE_K
 from streaminv.rt.gap import gap_probability_hom_analytical
 from streaminv.rt.hom import component_emissivities
 from streaminv.rt.proportion import proportion_bidirectional_hom_one
 
 METHOD = "SLSTR3.2"
-DEFAULT_WAVELENGTH_UM = 10.8
-HOTSPOT = 0.25                      # solve_lsct3.build_view 的均质冠层热点参数
+# 2026-12-08 参数统一（streamcore.unified_params）：代表波长 10.8 → 10.5 µm；热点参数 0.25 → 0.2（不知道地类时的回退值）；
+# 终解有效域 (285, 400) → 产品有效域 (200, 380)；单视角输入 LST 基本有效范围 (200, 360) → (200, 380)。
+# 与 EVO 案例脚本逐位对照时须显式传入原值（wavelength_um=10.8、hotspot=0.25、output_range_k=(285, 400)）。
+DEFAULT_WAVELENGTH_UM = _UNIFIED_WAVELENGTH_UM
+HOTSPOT = _UNIFIED_HOTSPOT          # 均质冠层热点参数（solve_lsct3.build_view 原为 0.25）
 WINDOW_RADIUS = 2                   # 5×5 窗口，含中心
 MIN_SAMPLES_VIEW = 8                # 去重后每个视角的独立有效样本下限（lsct3_model.MIN_SAMPLES_VIEW）
 MIXED_GAP_K = (-4.0, 15.0)          # 混合土壤 − 植被
@@ -60,8 +66,8 @@ BOUND_MARGIN_K = 0.001              # 开区间的数值内缩量
 TOUCH_TOLERANCE_K = 0.002           # 终解温差距端点不超过此值记为“触边”
 NUMERICAL_TEMPERATURE_RANGE_K = (120.0, 550.0)  # 优化变量的数值范围，不是质量门槛
 INPUT_LST_MIN_K = 285.0             # 两个视角的输入 LST 下限（草案第七节：EVO 白天，适用区域待审）
-OUTPUT_RANGE_K = (285.0, 400.0)     # 四项终解的共同有效范围
-INPUT_RANGE_K = (200.0, 360.0)      # 单视角输入温度的基本有效范围（build_view）
+OUTPUT_RANGE_K = tuple(_UNIFIED_PRODUCT_RANGE_K)   # 四项终解的共同有效范围（产品有效域；原 (285, 400)）
+INPUT_RANGE_K = tuple(_UNIFIED_PRODUCT_RANGE_K)    # 单视角输入温度的基本有效范围（build_view；原 (200, 360)）
 LAI_RANGE = (0.05, 10.0)            # (下限, 上限]，下限不含
 
 POOLED = np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])   # 阶段一：阴影土壤与植被合并

@@ -15,7 +15,8 @@ from streamjax.flux.latent import latent_slope_engine as latent_heat_flux_deriva
 from streamjax.flux.vapor import saturation as sat_vapor_pressure  # noqa: F401
 from streamjax.flux.vapor import saturation_slope_engine as sat_vapor_pressure_slope_engine  # noqa: F401
 from streamjax.leaf import photosynthesis as _photosynthesis
-from streamjax.leaf.photosynthesis import CLOSED, LeafParams, _F, _bisect_ci, _Collatz, _quadratic_root  # noqa: F401
+from streamjax.leaf.photosynthesis import CLOSED, LeafParams, _F, _Collatz, _quadratic_root, ball_berry  # noqa: F401
+# 2026-12-08 公式统一（规范 §1.13）：_bisect_ci 已删除，Ci 由统一自洽 Ball–Berry（ball_berry）求解
 from streamjax.leaf.photosynthesis import collatz as collatz_resistance  # noqa: F401
 
 sg = lax.stop_gradient

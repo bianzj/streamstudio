@@ -27,6 +27,7 @@
 #include "compo.h"
 
 #include "../optics/leaf_optics.h"
+#include "../optics/bsm_soil.h"
 
 #include "../physics/soil_tir_emissivity.h"
 #include "../shader/histream/lidf_common.h"
@@ -211,7 +212,8 @@ bool Compo::createCompOptical(std::shared_ptr<FileIO> &fileio, std::shared_ptr<R
     }
     // DEFERRED[低] Bug: 仅在非温度传感器时追加 "None" 占位热属性；温度传感器且未配置任何 thermal 时 thermals 为空，后续按固定描述符绑定上传空缓冲，VoxelRT 版本则完全没有占位；理由：需与 VoxelRT 描述符/上传侧一并修改，且新增默认温度属物理常量，不属本轮允许项。
     if (!fileio->m_pRaytracingXml->sensorxml.isTemperature) {
-        meshio->thermals.push_back(Thermal{300.0f, 300.0f});
+        // 2026-12-08 参数统一：占位热状态 300/300 → 305/295 K（工程 JSON thermal 缺省）。
+        meshio->thermals.push_back(Thermal{305.0f, 295.0f});
         meshio->thermalNames["None"] = thermalId;
     }
     return true;
@@ -318,7 +320,7 @@ std::vector<Spectral> Compo::resolveSpectrals(const SpectralXml& material,
     resolved.reserve(outputWavelengths.size());
     for (float wavelength : outputWavelengths) {
         // 热红外（>2.5 μm）不做光谱插值，用材质的平坦热红外反射率/透射率；
-        // BSM 土壤的反射率随含水量变化（tirReflectance），其余材质用 refl_tir（缺省 0.05）。
+        // BSM 土壤的反射率随含水量变化（tirReflectance），其余材质用 refl_tir（非法值回退 0.025，2026-12-08 参数统一，原 0.05）。
         if (wavelengthMicrometres(wavelength) > 2.5f) {
             // Soil TIR optics follow the material water content: the reflectance
             // falls and the emissivity rises as the soil gets wetter. Only the
@@ -327,7 +329,7 @@ std::vector<Spectral> Compo::resolveSpectrals(const SpectralXml& material,
             const float reflectance = material.type == spectralType::BSM
                 ? soiloptics::tirReflectance(material.refl_tir, material.tau_tir,
                                              material.refl_tir_wet, material.bsm.SMC)
-                : bounded(material.refl_tir, 0.05f);
+                : bounded(material.refl_tir, 0.025f);
             resolved.push_back(Spectral{reflectance,
                 std::min(bounded(material.tau_tir, 0.0f), 1.0f - reflectance)});
             continue;
@@ -366,9 +368,9 @@ bool Compo::createCompProperty(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
         });
         meshio->thermalNames.insert({thermalxml.thermalName, thermalId++});
     }
-    // 步骤 1：热属性；没有任何热属性时放一个 300 K 的占位。
+    // 步骤 1：热属性；没有任何热属性时放一个 305/295 K 的占位（2026-12-08 参数统一，原 300/300 K）。
     if (meshio->thermals.empty()) {
-        meshio->thermals.push_back(Thermal{300.0f, 300.0f});
+        meshio->thermals.push_back(Thermal{305.0f, 295.0f});
         meshio->thermalNames.insert({"__default_thermal", 0});
     }
 
@@ -441,8 +443,9 @@ bool Compo::createCompProperty(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
     }
 
     // Descriptor bindings are fixed; keep compatibility with scenes that have no water.
+    // 2026-12-08 参数统一：占位水体混合层 1.0 → 2 m（与 JSON 回退、新建工程一致；无水体时不参与计算）。
     if (meshio->watersets.empty()) {
-        meshio->watersets.push_back(WaterSet{0.0f, 4.186e6f, 1.0f, 1.0f});
+        meshio->watersets.push_back(WaterSet{0.0f, 4.186e6f, 2.0f, 1.0f});
         meshio->watersetNames.insert({"water", 0});
     }
 
@@ -470,12 +473,11 @@ void Compo::bsm(const OptCoeff& bsmCoeff,BSMParam bsm,std::vector<Spectral>& spe
     float B = bsm.BSMBrightness;
     float lat = bsm.BSMlat;
     float lon = bsm.BSMlon;
-    // Accept both percentage input (25) and fractional input (0.25).
-    // 步骤 1：SMC 同时接受百分数与小数，统一成 [0,1] 小数。
-    float SMC = bsm.SMC > 1.0f ? bsm.SMC / 100.0f : bsm.SMC;
-    SMC = std::clamp(SMC, 0.0f, 1.0f);
-    float SMCp = 0.25;
-    float film = 0.015;
+    // 2026-12-08 公式统一（规范 §1.12）：湿土反射率改为调用与 st（shared/imaging/physics/optics.cpp）共用的
+    // SCOPE soilwat 单波长内核 leafoptics::soilwatReflectance（shared/optics/bsm_soil.h）：k = 1..6 层水膜 Poisson 混合、
+    // 双程水膜透过率，SMC 先经 normalizeSoilMoisture（>1 按百分数，夹到 [0.05, 0.55]）。
+    // 旧闭式 rdry·e^−μ + Rw(1−e^−μ) + Radd(e^{twμ}−1)e^−μ（单程 tw、Radd 不含 tw、不截断）删除，
+    // 它在 SWIR 偏高 7–28 %（formula-inventory A8）。
     float rd = 3.1415926/180.0;
 
     // 步骤 2：由 (B, lat, lon) 得到三个 GSV 权重 f1/f2/f3，再逐波长合成干土反射率 rdry。
@@ -485,35 +487,10 @@ void Compo::bsm(const OptCoeff& bsmCoeff,BSMParam bsm,std::vector<Spectral>& spe
 
     const std::size_t count = std::min({gsv1_.size(), gsv2_.size(), gsv3_.size(),
                                         kw_.size(), nw_.size()});
-    std::vector<float> rdry_,rwet_;
-    for(std::size_t k =0;k<count;k++){
-        rdry_.push_back(gsv1_[k]*f1+gsv2_[k]*f2+gsv3_[k]*f3);
-    }
-
+    spectrals.reserve(count);
     for(std::size_t k =0;k<count;k++) {
-        float rdry = rdry_[k];
-        // 步骤 3：逐波长求湿土反射率：tw 为水膜透过率，rbac/p/Rw/Radd 为水–土壤界面多次反射项，
-        //         mu 为含水量相对 SMCp(=0.25) 的归一化量，fdry/fmul 为干/湿混合权重。
-        float tw = exp(-kw_[k] * film);
-        float rbac = 1 - (1-rdry_[k]) * (rdry_[k] * leafoptics::interfaceTransmittance(90,2.0/nw_[k]) / leafoptics::interfaceTransmittance(90,2.0) + 1-rdry_[k]);
-        float p = 1-leafoptics::interfaceTransmittance(90,nw_[k])/nw_[k]/nw_[k];
-        float Rw = 1-leafoptics::interfaceTransmittance(40,nw_[k]);
-        float   Radd   = (1-Rw) * (1-p) * rbac /(1 - p * rbac);
-        // SCOPE BSM: mu <= 0 (soil moisture at or below 5 %) keeps the dry spectrum, rwet = rdry.
-        // Without this, mu < 0 gives fdry = exp(-mu) > 1 and 1 - fdry < 0, so the "wet" soil was
-        // extrapolated brighter than dry soil (2026-11-27; STREAM clamps the same way, optics.cpp).
-        // 含水量 ≤ 5% 时取干土光谱（与 SCOPE BSM、STREAM 一致）；否则按下式混合。
-        float     mu  = (SMC - 0.05)/ SMCp;
-        if (mu <= 0.0f) {
-            spectrals.push_back(Spectral{rdry, 0});
-            continue;
-        }
-        float fdry = exp(-mu);
-        float  fmul = (exp(tw * mu) - 1) * fdry;
-        float rwet = rdry * fdry + Rw * (1 - fdry) + Radd * fmul;
-     //   rwet_.push_back(rwet);
-         Spectral spectral{rwet,0};
-         spectrals.push_back(spectral);
+        const float rdry = gsv1_[k]*f1+gsv2_[k]*f2+gsv3_[k]*f3;
+        // 步骤 3：逐波长湿土反射率（共用 soilwat）。
+        spectrals.push_back(Spectral{leafoptics::soilwatReflectance(rdry, kw_[k], nw_[k], bsm.SMC), 0});
     }
-
 }

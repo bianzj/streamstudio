@@ -6,6 +6,7 @@
 // 健壮优先：服务端失败只在面板里显示原因，不影响三维视口与其他功能；轮询失败静默重试。
 // ==========================================================================
 import { post, request } from './http.js'
+import { FACET_INVERSION_PRIOR } from './param-defaults.js'
 
 const PARAMETERS = [
   ['vcmax', '叶片 Vcmax', true], ['ballBerrySlope', 'Ball-Berry 斜率', false],
@@ -30,7 +31,7 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
         ${PARAMETERS.map(([id, label, on]) => `<label class="fi-check"><input type="checkbox" name="fiParam" value="${id}" ${on ? 'checked' : ''}> ${escapeHtml(t(label))}</label>`).join('')}
       </fieldset>
       <div class="fi-row">
-        <label>${escapeHtml(t('先验倍数'))}<input class="input" id="fiPrior" type="number" min="1.1" max="10" step="0.1" value="2"></label>
+        <label title="${escapeHtml(t('先验倍数') + ` ${FACET_INVERSION_PRIOR.min}–${FACET_INVERSION_PRIOR.max}，缺省 ${FACET_INVERSION_PRIOR.default}`)}">${escapeHtml(t('先验倍数'))}<input class="input" id="fiPrior" type="number" min="${FACET_INVERSION_PRIOR.min}" max="${FACET_INVERSION_PRIOR.max}" step="0.05" value="${FACET_INVERSION_PRIOR.default}"></label>
         <label>${escapeHtml(t('最多引擎运行'))}<input class="input" id="fiMaxRuns" type="number" min="2" max="60" step="1" value="10"></label>
       </div>
       <label class="fi-obs">${escapeHtml(t('观测（CSV）'))}
@@ -59,7 +60,7 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
     const inputPath = getInputPath()
     if (!inputPath) { toast(t('请先打开三维工程'), '', 'error'); return }
     if (!parameters().length) { toast(t('至少选择一个反演参数'), '', 'error'); return }
-    const payload = { inputPath, parameters: parameters(), priorFactor: Number($('#fiPrior').value) || 2, maxRuns: Number($('#fiMaxRuns').value) || 10 }
+    const payload = { inputPath, parameters: parameters(), priorFactor: Number($('#fiPrior').value) || FACET_INVERSION_PRIOR.default, maxRuns: Number($('#fiMaxRuns').value) || 10 }
     if (kind === 'invert') {
       const text = $('#fiObs').value.trim()
       if (!text) { toast(t('请填写或读取观测 CSV'), t('也可以先运行“OSSE 自检”，它会生成可直接使用的 observations.csv'), 'error'); return }

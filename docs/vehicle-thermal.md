@@ -66,7 +66,7 @@ C_i (T_i - T_i⁰)/Δt = f_abs Q_trans - Gi (T_i - T_a)
 
 ## 4. 行驶与发动机
 
-- `speed`（m/s）与 `heading`/`windDirection`（度）沿用船舶约定：外表面强迫对流系数 `5.8 + 4.1 √u_rel`，`u_rel² = u² + v² + 2 u v cos(heading − windDirection)`，未给方向时 `u² + v²`；按**实例**对车身、玻璃、底盘面元统一取同一速度。
+- `speed`（m/s）与 `heading`/`windDirection`（度）沿用船舶约定：外表面强迫对流系数 `5.8 + 4.1 √u_rel`（2026-12-08 公式统一起改为 DOE-2：`h = h_n + R_f·(√(h_n² + (a·u_rel^b)²) − h_n)`，R_f 车身/底盘/引擎盖 1.11、玻璃 1.00，可用材质 `roughnessMultiplier` 覆盖；u_rel 作为面元局地风直接输入，不再折算为对流倍率），`u_rel² = u² + v² + 2 u v cos(heading − windDirection)`，未给方向时 `u² + v²`；按**实例**对车身、玻璃、底盘面元统一取同一速度。
 - 发动机：`engineOn` 时热量 `enginePower × engineShare`（默认 15 kW × 0.3，进入罩下的份额；典型值，待核对）均分到 `underbody` 面元（薄壳源项，与船舶 `internalHeatPower` 同一机制）；缺省关闭。排气/轮胎/刹车摩擦热、停车后余热衰减不做。
 - 空调：行驶默认可开（`acOn`），停放不开。
 

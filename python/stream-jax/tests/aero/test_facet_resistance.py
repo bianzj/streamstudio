@@ -1,4 +1,8 @@
-"""FacetEB resistances against the native header and centered differences."""
+"""FacetEB resistances against the native header and centered differences.
+
+2026-12-08 公式统一（规范 §1.2–1.5、§1.10）：energyphysics.h aerodynamics 已改为共用库（Garratt φ*、Yang kB⁻¹、
+地面面积网络、smoothstep(LAI/0.5) 过渡），对照仍是编译原生头文件；Kondo–Ishida groundExchange 已删除，相应测试删除。
+"""
 
 import os
 from pathlib import Path
@@ -9,7 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from streamjax.aero.resistance import canopy, free_conductance, free_conductance_extra_slope, free_convection
+from streamjax.aero.resistance import canopy
 
 
 NATIVE_PHYSICS = Path(__file__).resolve().parents[4] / "models" / "engine" / "shared" / "physics"
@@ -28,15 +32,6 @@ int main(int argc, char** argv) {
             const auto a = facetphysics::aerodynamics(reference, wind, height, lai, width, inverse);
             std::cout << a.leafResistance << ' ' << a.soilResistance << ' '
                       << a.frictionVelocity << ' ' << a.effectiveHeight << '\\n';
-        }
-    } else if (std::string_view(argv[1]) == "ground") {
-        float resistance, excess;
-        int most;
-        while (std::cin >> resistance >> excess >> most) {
-            const auto g = facetphysics::groundExchange(resistance, excess, most != 0);
-            std::cout << g.resistance << ' ' << g.extraSlope << ' '
-                      << facetphysics::groundFreeConductance(excess) << ' '
-                      << facetphysics::groundFreeConductanceExtraSlope(excess) << '\\n';
         }
     } else {
         return 2;
@@ -67,17 +62,6 @@ CANOPY_EDGES = [
     [1e5, 0.01, 0.0, -0.1, 0.06, 5.0],    # friction velocity floor (synthetic)
     [2.0, 500.0, 0.0, 0.0, 0.06, 0.0],    # bulk resistance floor
 ]
-GROUND_INTERIORS = {
-    "cold-parallel": (100.0, -6.0, False),
-    "warm-parallel": (100.0, 12.0, False),
-    "capped-parallel": (100.0, 65.0, False),
-    "cold-most": (800.0, -6.0, True),
-    "forced-most": (100.0, 12.0, True),
-    "free-most": (800.0, 12.0, True),
-    "capped-most": (800.0, 65.0, True),
-}
-
-
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
@@ -110,12 +94,6 @@ def _canopy(point):
     return jnp.stack(canopy(*point, variant="fe"))
 
 
-def _ground(point, most):
-    resistance, excess = point
-    effective, extra = free_convection(resistance, excess, most, variant="fe")
-    return jnp.stack((effective, extra, free_conductance(excess), free_conductance_extra_slope(excess)))
-
-
 def _centered(fun, point, scales):
     steps = 1e-5 * np.maximum(np.abs(point), scales)
     offsets = np.diag(steps)
@@ -144,25 +122,24 @@ def test_facet_canopy_and_bulk_interior_jacobians(case):
     _check_gradient(_canopy, point, (1.0, 0.1, 0.1, 0.02, 0.01, 0.01), atol=1e-7)
 
 
-def test_facet_sparse_cutoff_uses_bare_soil_tangent():
+def test_facet_sparse_transition_is_continuous():
+    # 2026-12-08 公式统一（规范 §1.4）：0 < LAI < 0.5 的土壤阻抗、u*、有效高度按 smoothstep(LAI/0.5) 连续过渡（原 LAI ≤ 0.01 硬切换）
     point = np.array([10.0, 2.0, 2.0, 0.01, 0.06, -0.12])
-    step = np.array([0.0, 0.0, 0.0, 1e-6, 0.0, 0.0])
-    # Soil, u* and effective height have a jump to the canopy branch.
-    np.testing.assert_array_equal(_canopy(point - step)[1:], _canopy(point)[1:])
-    assert np.all(np.abs(_canopy(point + step)[1:] - _canopy(point)[1:]) > 1e-3)
-    for transform in (jax.jacfwd, jax.jacrev):
-        np.testing.assert_array_equal(transform(_canopy)(point)[1:, 3], np.zeros(3))
+    step = np.array([0.0, 0.0, 0.0, 1e-7, 0.0, 0.0])
+    np.testing.assert_allclose(_canopy(point + step)[1:], _canopy(point - step)[1:], rtol=1e-5)
 
-
-def test_facet_neutral_inverse_length_uses_stable_side_tangent():
+def test_facet_neutral_inverse_length_tangent_is_finite_and_one_sided_nearby():
+    # 2026-12-08 公式统一：ψ、φ*、Kh 来自共用库，各自在 ζ = 0 取不同侧的分支，恰在中性处的 AD 切线是各项单侧导数的
+    # 组合（不再整体等于稳定侧）；只要求有限，并在中性两侧附近与单侧差分一致。
     point = np.array([15.0, 2.0, 4.0, 3.0, 0.06, 0.0])
-    step = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1e-6])
-    at = _canopy(point)
-    stable_slope = (-3 * at + 4 * _canopy(point + step) - _canopy(point + 2 * step)) / (2 * step[-1])
-    unstable_slope = (3 * at - 4 * _canopy(point - step) + _canopy(point - 2 * step)) / (2 * step[-1])
-    assert not np.allclose(stable_slope, unstable_slope)
     for transform in (jax.jacfwd, jax.jacrev):
-        np.testing.assert_allclose(transform(_canopy)(point)[:, -1], stable_slope, rtol=1e-5, atol=1e-8)
+        assert np.all(np.isfinite(transform(_canopy)(point)))
+    step = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1e-7])
+    for offset in (1e-4, -1e-4):
+        near = point + np.array([0.0, 0.0, 0.0, 0.0, 0.0, offset])
+        centered = (_canopy(near + step) - _canopy(near - step)) / (2 * step[-1])
+        for transform in (jax.jacfwd, jax.jacrev):
+            np.testing.assert_allclose(transform(_canopy)(near)[:, -1], centered, rtol=1e-5, atol=1e-6)
 
 
 def test_facet_bare_column_jacobian_ignores_inactive_canopy_lai():
@@ -175,52 +152,3 @@ def test_facet_bare_column_jacobian_ignores_inactive_canopy_lai():
         for transform in (jax.jacfwd, jax.jacrev):
             derivative = transform(jax.jit(_canopy))
             np.testing.assert_allclose(derivative(point), derivative(bare), rtol=0, atol=0, equal_nan=False)
-
-
-def test_facet_ground_exchange_matches_native_values(native):
-    for most in (False, True):
-        points = [row[:2] for row in GROUND_INTERIORS.values() if row[2] == most]
-        points.extend(((800.0, 0.0), (800.0, 60.0), (800.0, 0.4), (800.0, 0.7)))
-        expected = native("ground", [(*point, most) for point in points])
-        actual = jax.jit(jax.vmap(lambda point: _ground(point, most)))(np.array(points))
-        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=0)
-
-
-@pytest.mark.parametrize("case", GROUND_INTERIORS)
-def test_facet_ground_exchange_interior_jacobians(case):
-    resistance, excess, most = GROUND_INTERIORS[case]
-    _check_gradient(lambda point: _ground(point, most), np.array([resistance, excess]), (1.0, 1.0), atol=1e-9)
-
-
-def test_facet_ground_exchange_uses_inactive_branch_at_zero_excess_and_most_tie():
-    # Parallel at zero excess and MOST at equal conductance both return the
-    # forced resistance and zero extra slope. The inactive-branch tangent is
-    # defined even though the positive-side tangent is different.
-    excess = 3.0
-    tie = 1.0 / float(free_conductance(excess))
-    for point, most in ((np.array([800.0, 0.0]), False), (np.array([tie, excess]), True)):
-        def exchange(p):
-            return _ground(p, most)[:2]
-
-        np.testing.assert_array_equal(exchange(point), [point[0], 0.0])
-        assert exchange(point + [0.0, 1e-5])[0] < point[0]
-        for transform in (jax.jacfwd, jax.jacrev):
-            np.testing.assert_array_equal(transform(exchange)(point), [[1.0, 0.0], [0.0, 0.0]])
-
-
-def test_facet_ground_exchange_at_excess_cap_excludes_analytic_extra_slope():
-    point = np.array([800.0, 60.0])
-    step = np.array([0.0, 1e-5])
-
-    def exchange(p):
-        return _ground(p, False)[:2]
-
-    assert exchange(point - step)[1] > 0.0
-    assert exchange(point)[1] == exchange(point + step)[1] == 0.0
-    # Resistance is continuous at the clamp. JAX's clip derivative is the
-    # midpoint of its one-sided slopes. The extra slope is discontinuous.
-    midpoint = (exchange(point + step)[0] - exchange(point - step)[0]) / (2 * step[-1])
-    for transform in (jax.jacfwd, jax.jacrev):
-        derivative = transform(exchange)(point)
-        np.testing.assert_allclose(derivative[0, 1], midpoint, rtol=1e-5, atol=0)
-        np.testing.assert_array_equal(derivative[1], [0.0, 0.0])

@@ -22,6 +22,8 @@
 
 import { normalizeSpecular, meshSpecular } from './material-specular.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, NORMAL_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from './energy-convergence.js'
+// 2026-12-08 参数统一：新建工程 / 缺字段回退值取同一定义（与 classes.json、引擎 fileio_json.cpp 相同）。
+import { SCENE_FALLBACKS as FB, SKY_TEMPERATURE, FORMULA_DEFAULTS as FD, tirReflectanceFallback } from './param-defaults.js'
 
 // 作用：未收敛可疑阈值的容错规整（2026-12-05）。它只决定“结果是否标为可疑”（2.2.0 起不再中止），
 //   所以不合规的写法一律修正而不是让工程打不开：字符串数字转数值；1–100 视为百分数；
@@ -527,8 +529,8 @@ function porousList(reflectance, transmittance, openness) {
 export function effectivePorousSpectrum(spectrum, { readSpectrumFile, writeSpectrumFile } = {}) {
   const openness = surfaceOpenness(spectrum)
   if (!(openness > 0)) return spectrum
-  // 热红外：refTir 缺省 0.05、tauTir 缺省 0。
-  const tir = porousOptics(spectrum.refTir ?? 0.05, spectrum.tauTir ?? 0, openness)
+  // 热红外：refTir 缺省 BSM 0.045 / 其余 0.025、tauTir 缺省 0（2026-12-08 参数统一：与引擎缺键回退相同，此前一律 0.05）。
+  const tir = porousOptics(spectrum.refTir ?? tirReflectanceFallback(spectrum.model), spectrum.tauTir ?? FB.tirTransmittance, openness)
   const round = (value) => Number(value.toFixed(6))
   const result = { ...spectrum, ...porousList(spectrum.reflectance, spectrum.transmittance, openness), refTir: round(tir.reflectance), tauTir: round(tir.transmittance) }
   delete result.openness
@@ -773,7 +775,9 @@ export function createMaterialPresets() {
   return {
     spectra: [
       { name: 'pv_opaque', label: '太阳能板光谱', model: 'custom', reflectance: '0.08', transmittance: '0', refTir: 0.1, tauTir: 0, previewTexture: { enabled: true, preset: 'solar-panel', repeatSize: 0.18 } },
-      { name: 'soil', label: '典型土壤', model: 'BSM', reflectance: '0.20', transmittance: '0.0', refTir: 0.05, tauTir: 0, params: { SMC: 25, BSMBrightness: 0.5, BSMlat: 25, BSMlon: 45 } },
+      // 2026-12-08 参数统一：“典型土壤”是新工程背景的缺省土壤光谱，BSM brightness 取统一值 0.25（此前 0.5，
+      //   与 classes.json soil.optics.brightness 及引擎缺键回退相同）；干端 TIR 反射率取 0.045（干端发射率 0.955，此前 0.05）。
+      { name: 'soil', label: '典型土壤', model: 'BSM', reflectance: '0.20', transmittance: '0.0', refTir: 0.045, tauTir: 0, params: { SMC: FB.soilMoisturePercent, BSMBrightness: FB.soilBrightness, BSMlat: FB.soilLatitude, BSMlon: FB.soilLongitude } },
       { name: 'green_leaf', label: '健康绿叶', model: 'Prospect', reflectance: '0.08', transmittance: '0.04', refTir: 0.03, tauTir: 0, params: { Cab: 40, Cw: 0.01, Cdm: 0.01, Cs: 0, N: 1.5 } },
       { name: 'dry_leaf', label: '干燥叶片', model: 'Prospect', reflectance: '0.16', transmittance: '0.08', refTir: 0.05, tauTir: 0, params: { Cab: 15, Cw: 0.003, Cdm: 0.02, Cs: 0, N: 1.8 } },
       { name: 'maize_leaf', label: '玉米健康叶片', model: 'Prospect', reflectance: '0.07', transmittance: '0.04', refTir: 0.025, tauTir: 0, params: { Cab: 48, Cw: 0.015, Cdm: 0.009, Cs: 0, N: 1.45 } },
@@ -830,22 +834,24 @@ export function createMaterialPresets() {
     //   wallMode 为 wall 的条目按 layers（由外到内）逐层求解导热，厚度 m、λ W m-1 K-1、ρ kg m-3、cp J kg-1 K-1。
     materials: [
       // Representative dry concrete surface; users can edit these thermal properties.
+      // 2026-12-08 公式统一（规范 §1.18）：建筑墙体/屋顶与船体钢板的室内换热系数 8 → 7.69（FB.wallIndoorHeatTransferCoefficient，
+      //   ISO 6946）；载具各部件的 h_in 是按部件取的具体值（docs/vehicle-thermal.md），不改。
       // wallMode 'wall': FacetEB solves the layered wall (params.layers, outer to inner) with a 22 °C
       // interior ('shell' = thin two-sided facet). New-project construction, typical values of
       // GB 50176-2016 Appendix B / ISO 10456: 0.10 m reinforced concrete (λ 1.74, ρ 2500, cp 920),
       // 0.08 m EPS insulation (λ 0.04, ρ 20, cp 1380), 0.02 m lime-cement plaster (λ 0.87, ρ 1700,
       // cp 1050); U ≈ 0.44 W m⁻² K⁻¹. cs/rhos/lambdas stay the VoxelEB (semi-infinite solid) values.
-      { name: 'building_surface', label: '建筑表面', type: 'Building', params: { method: 2, rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.2, indoorTemperature: 22, indoorHeatTransferCoefficient: 8,
+      { name: 'building_surface', label: '建筑表面', type: 'Building', params: { method: 2, rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.2, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient,
         layers: [{ thickness: 0.1, lambda: 1.74, rho: 2500, cp: 920 }, { thickness: 0.08, lambda: 0.04, rho: 20, cp: 1380 }, { thickness: 0.02, lambda: 0.87, rho: 1700, cp: 1050 }] } },
       // Flat roof: 0.05 m fine-aggregate concrete protection over the membrane (λ 1.51, ρ 2300, cp 920),
       // 0.10 m XPS (λ 0.030, ρ 35, cp 1380), 0.15 m reinforced concrete slab (λ 1.74, ρ 2500, cp 920);
       // U ≈ 0.28 W m⁻² K⁻¹ (GB 50176-2016 Appendix B typical values).
-      { name: 'building_roof', label: '建筑屋顶', type: 'Building', params: { method: 2, rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.3, indoorTemperature: 22, indoorHeatTransferCoefficient: 8,
+      { name: 'building_roof', label: '建筑屋顶', type: 'Building', params: { method: 2, rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.3, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient,
         layers: [{ thickness: 0.05, lambda: 1.51, rho: 2300, cp: 920 }, { thickness: 0.1, lambda: 0.03, rho: 35, cp: 1380 }, { thickness: 0.15, lambda: 1.74, rho: 2500, cp: 920 }] } },
       // External thermal insulation composite system (ETICS, JGJ 144): 5 mm polymer render (λ 0.93,
       // ρ 1800, cp 1050), 0.08 m EPS, 0.20 m reinforced concrete, 0.02 m plaster; U ≈ 0.43 W m⁻² K⁻¹.
       // The light render over insulation gives the largest outer-surface daily range.
-      { name: 'building_wall_etics', label: '建筑外墙（外保温薄抹灰）', type: 'Building', params: { method: 2, rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.305, indoorTemperature: 22, indoorHeatTransferCoefficient: 8,
+      { name: 'building_wall_etics', label: '建筑外墙（外保温薄抹灰）', type: 'Building', params: { method: 2, rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.305, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient,
         layers: [{ thickness: 0.005, lambda: 0.93, rho: 1800, cp: 1050 }, { thickness: 0.08, lambda: 0.04, rho: 20, cp: 1380 }, { thickness: 0.2, lambda: 1.74, rho: 2500, cp: 920 }, { thickness: 0.02, lambda: 0.87, rho: 1700, cp: 1050 }] } },
       { name: 'pv_panel', label: '通用太阳能板（FacetEB）', type: 'Building', energyModel: 'photovoltaic', params: { eta25: 0.21, gamma: -0.0035, bifaciality: 0, heatCapacityPerArea: 12000, convectiveScale: 1 } },
       { name: 'pv_panel_mono', label: '单晶硅太阳能板（FacetEB）', type: 'Building', energyModel: 'photovoltaic', params: { eta25: 0.22, gamma: -0.0034, bifaciality: 0, heatCapacityPerArea: 12000, convectiveScale: 1 } },
@@ -854,13 +860,15 @@ export function createMaterialPresets() {
       // Areal heat capacity = areal density x specific heat (PVC-coated canvas ~0.6 kg m-2 x 1300 J kg-1 K-1).
       { name: 'tarp_fabric', label: '篷布织物薄膜（FacetEB）', type: 'Building', energyModel: 'membrane', params: { heatCapacityPerArea: 800, convectiveScale: 1 } },
       { name: 'shade_net_fabric', label: '遮阳网薄膜（FacetEB）', type: 'Building', energyModel: 'membrane', params: { heatCapacityPerArea: 250, convectiveScale: 1 } },
+      // C3 / C4 预设是两种光合途径的具体材料（Vcmax/m 按途径取，不是缺字段回退值，保留）；温度修正 Tcor 与
+      //   classes.json 所有 C3/C4 地类及引擎缺键回退一致取 1（2026-12-08 参数统一，此前 0）。
       {
         name: 'leaf_c3', label: 'C3 植被', type: 'Vegetation',
-        params: { Vcmax: 80, m: 9, BallBerry: 0.01, Type: 3, kV: 0.6396, Rdparam: 0.015, Tparam: '0.2,0.3,288,313,328', Tyear: 25, beta: 0.507, kNPQs: 0, qLs: 1, stressfactor: 1, Tcor: 0 }
+        params: { Vcmax: 80, m: 9, BallBerry: 0.01, Type: 3, kV: 0.6396, Rdparam: 0.015, Tparam: '0.2,0.3,288,313,328', Tyear: 25, beta: 0.507, kNPQs: 0, qLs: 1, stressfactor: 1, Tcor: FB.tcor }
       },
       {
         name: 'leaf_c4', label: 'C4 植被', type: 'Vegetation',
-        params: { Vcmax: 60, m: 4, BallBerry: 0.01, Type: 4, kV: 0.7, Rdparam: 0.012, Tparam: '0.2,0.3,288,313,328', Tyear: 25, beta: 0.507, kNPQs: 0, qLs: 1, stressfactor: 1, Tcor: 0 }
+        params: { Vcmax: 60, m: 4, BallBerry: 0.01, Type: 4, kV: 0.7, Rdparam: 0.012, Tparam: '0.2,0.3,288,313,328', Tyear: 25, beta: 0.507, kNPQs: 0, qLs: 1, stressfactor: 1, Tcor: FB.tcor }
       },
       {
         name: 'tree_branch_wood', label: '树枝木质部', type: 'Vegetation', energyModel: 'wood',
@@ -870,14 +878,15 @@ export function createMaterialPresets() {
         name: 'tree_trunk_wood', label: '树干木质部', type: 'Vegetation', energyModel: 'wood',
         params: { method: 1, rss: 1000000000, cs: 1700, rhos: 650, lambdas: 0.16, Tsoil: 25, SMC: 0, Satwater: 0, convectiveScale: 1.2 }
       },
-      // Moist loam at SMC 25 %: cs/rhos are the bulk values at that moisture (dry bulk density
-      // 1350 kg m⁻³ + 250 kg m⁻³ water, C = 2.08e6 J m⁻³ K⁻¹ = 1.1e6 dry + 1.05e6 water) and
-      // λ 1.0 W m⁻¹ K⁻¹ (Johansen 1975 / Campbell & Norman 1998 loam at θ 0.25); thermal inertia
-      // √(λC) ≈ 1440 J m⁻² K⁻¹ s⁻½ (Murray & Verhoef 2007 ≈ 1380). The former SCOPE values
-      // (1180, 1800, 1.55 → 1814) remain the engine fallback for missing fields.
-      { name: 'soilset', label: '典型壤土', type: 'Soil', params: { method: 2, rss: 2000, cs: 1300, rhos: 1600, lambdas: 1.0, Tsoil: 25, SMC: 25, Satwater: 0.45 } },
-      { name: 'soil_dry', label: '干燥土壤', type: 'Soil', params: { method: 2, rss: 4000, cs: 1000, rhos: 1600, lambdas: 0.8, Tsoil: 30, SMC: 10, Satwater: 0.38 } },
-      { name: 'soil_wet', label: '湿润土壤', type: 'Soil', params: { method: 2, rss: 800, cs: 1400, rhos: 1900, lambdas: 2.0, Tsoil: 22, SMC: 35, Satwater: 0.50 } },
+      // 2026-12-08 参数统一：“典型壤土”是新工程背景的缺省土壤（scene.background.materialName），属于土壤参数的缺省用途，
+      //   取统一值：rss 200 s m⁻¹、λ 1.55 W m⁻¹ K⁻¹、cs 1180 × rhos 1100 = 1.298e6 J m⁻³ K⁻¹（热惯量 1418.4），饱和含水量 0.45，
+      //   与 classes.json 土壤参数及引擎缺键回退相同（此前 rss 2000、λ 1.0、cs 1300 / rhos 1600 的湿壤土值及其注释已删除）。
+      //   干燥 / 湿润土壤是另外两种具体材料，保留各自的值。
+      // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤材质显式写 rssMethod 'sellers'（rss = exp(8.206 − 4.255·SMC/Satwater)）与
+      //   thermalMethod 'johansen'（λ、C 随含水量）；rss、lambdas、cs·rhos 只在对应方法为 'constant' 时使用。
+      { name: 'soilset', label: '典型壤土', type: 'Soil', params: { method: 2, rss: FB.soilResistance, cs: FB.soilSpecificHeat, rhos: FB.soilDensity, lambdas: FB.soilConductivity, Tsoil: 25, SMC: FB.soilMoisturePercent, Satwater: FB.saturatedMoisture, rssMethod: FD.rssMethod, thermalMethod: FD.thermalMethod } },
+      { name: 'soil_dry', label: '干燥土壤', type: 'Soil', params: { method: 2, rss: 4000, cs: 1000, rhos: 1600, lambdas: 0.8, Tsoil: 30, SMC: 10, Satwater: 0.38, rssMethod: FD.rssMethod, thermalMethod: FD.thermalMethod } },
+      { name: 'soil_wet', label: '湿润土壤', type: 'Soil', params: { method: 2, rss: 800, cs: 1400, rhos: 1900, lambdas: 2.0, Tsoil: 22, SMC: 35, Satwater: 0.50, rssMethod: FD.rssMethod, thermalMethod: FD.thermalMethod } },
       // FacetEB vehicle (docs/vehicle-thermal.md): the body is a 1 mm steel sheet + 6 mm trim/insulation wall whose indoor
       // temperature is the lumped cabin air; glass is a 4.8 mm pane (tau_sol from its spectrum); underbody/tyres/lights
       // are thin shells. cabin.enabled switches the cabin node on; VoxelEB/RT modes ignore these fields. Old projects keep
@@ -916,9 +925,9 @@ export function createMaterialPresets() {
       // indoor side and internalHeatFlux; VoxelEB also reads speed, heading/windDirection and the
       // fixed waterlineHeight + waterHeatTransferCoefficient (hull voxels below it, scene water temperature).
       { name: 'ship_material', label: '船舶表面物化', type: 'Ship', params: { method: 1, rss: 4000, cs: 900, rhos: 2700, lambdas: 10, Tsoil: 30, SMC: 0, Satwater: 0,
-        wallMode: 'wall', thickness: 0.012, indoorTemperature: 22, indoorHeatTransferCoefficient: 8, layers: [{ thickness: 0.012, lambda: 50, rho: 7850, cp: 460 }], voxelWall: true, speed: 0 } },
+        wallMode: 'wall', thickness: 0.012, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient, layers: [{ thickness: 0.012, lambda: 50, rho: 7850, cp: 460 }], voxelWall: true, speed: 0 } },
       // mixingDepth 2 m and a start temperature at the mean air temperature of the first 24 h:
-      // new-project defaults (engine fallbacks for absent fields stay 0.5 m / first-node air).
+      // new-project defaults (2026-12-08 参数统一：引擎缺键回退也改为 2 m；起始温度缺省仍为首节点气温).
       { name: 'water_set', label: '水体物化参数', type: 'Water', params: { rss: 0, heatCapacity: 4186000, mixingDepth: 2, evaporationCoefficient: 1, brdfModel: 1, refractiveIndex: 1.333, slopeVariance: 0, diffuseFraction: 0.02, initialTemperatureMode: 'dailyMeanAir' } }
     ]
   }
@@ -973,7 +982,7 @@ export function createDefaultProject(options = {}) {
       },
       // diffuseFractionMode：VoxelEB/FacetEB 气象短波的直散拆分。新工程默认 'erbs'（逐节点按实测直射/散射列或
       // Erbs 晴空指数模型）；旧工程缺字段在 normalizeProject 中按 'fixed'（全时段直射比例）处理，结果不变。
-      light: { zenith: 30, azimuth: 135, direct: 0.8, diffuse: 0.2, skyTemperature: 250, shortwaveIrradiance: 0, diffuseFractionMode: 'erbs' },
+      light: { zenith: 30, azimuth: 135, direct: FB.directFraction, diffuse: FB.diffuseFraction, skyTemperature: SKY_TEMPERATURE.default, shortwaveIrradiance: 0, diffuseFractionMode: 'erbs' },
       // 传感器节：x/y 为影像尺寸（像元数，待核对）；bands 为空格分隔的波段中心波长（nm）；
       //   continuousBands 开启时按 bandStart/bandEnd/bandStep 生成连续波段；
       //   positionX/Y/height 为传感器位置（m）；cruise* 为巡航路线参数（见 sensorCruisePositions）。
@@ -1042,9 +1051,9 @@ export function createDefaultProject(options = {}) {
         // 1.0 is faster still but takes multi-kelvin steps on dense canopies.
         couplingIterations: options.mode === 'eFacetEB' ? 60 : 20, temperatureTolerance: 0.05, temperatureRelaxation: 0.8,
         maxUnconvergedFraction: DEFAULT_MAX_UNCONVERGED_FRACTION,
-        // 新建 VoxelEB 工程默认开启 Monin–Obukhov 稳定度迭代（回归：收敛稳定、耗时 +0–10%）；
-        // FacetEB 仍默认中性。旧工程缺字段按 false（中性）处理，见 normalizeProject。
-        stabilityCorrection: options.mode === 'eVoxelEB',
+        // 2026-12-08 公式统一（规范 §1.23）：三个引擎缺省都开 Monin–Obukhov 稳定度修正（原仅 VoxelEB 新工程开、
+        // FacetEB 缺省中性）。旧工程缺字段同样按开（与引擎缺键行为一致），见 normalizeProject；显式 false 仍为中性。
+        stabilityCorrection: FD.stabilityCorrection,
         soilTemperatureMethod: 2,
         // 土壤方法 1 热历史：新建工程 'full'（8 个显式节点 + 指数模态远期历史）；
         // 旧工程缺字段按 'truncated'（原 8 节点截断，逐字节不变），见 normalizeProject。
@@ -1077,7 +1086,8 @@ export function createDefaultProject(options = {}) {
       //   latitude/longitude 为站点经纬度（°），year/timezone 供太阳几何使用（气象文件按当地时间存日序）。
       meteo: {
         path: BUILTIN_METEO_PATH, start: 1, end: 48,
-        z: 15, Tsold: 300, SatWater: 0.45, dTime: 1800, Ca: 380,
+        // 2026-12-08 参数统一：参考高度 15 m、饱和含水量 0.45、CO₂ 380 ppm 与 classes.json / 引擎缺键回退同源（param-defaults.js）。
+        z: FB.referenceHeight, Tsold: FB.initialSoilTemperature, SatWater: FB.saturatedMoisture, dTime: 1800, Ca: FB.co2,
         latitude: 40, longitude: 116,
         // Meteo files store day-of-year in local time; solar geometry needs both.
         year: 2019, timezone: 8
@@ -1226,8 +1236,8 @@ export function normalizeProject(value = {}) {
       physicalTexture,
       params: {
         ...params,
-        SMC: number(params.SMC, 25),
-        BSMBrightness: number(params.BSMBrightness, 0.5),
+        SMC: number(params.SMC, FB.soilMoisturePercent),
+        BSMBrightness: number(params.BSMBrightness, FB.soilBrightness),  // 2026-12-08 参数统一：缺字段回退 0.25（此前 0.5）
         BSMlat: latitude,
         BSMlon: longitude
       }
@@ -1349,7 +1359,11 @@ export function normalizeProject(value = {}) {
       },
       // shortwaveIrradiance: horizontal global shortwave (W m-2) scaling the
       // 2.5-6 um solar term of RayTracing/VoxelRT/FacetRT; 0 = model default.
+      // 2026-12-08 参数统一：天空等效温度有效范围 100–400 K（与界面和引擎截断一致），缺失或非正数取缺省 250 K。
       light: { ...defaults.configuration.light, ...sourceLight, direct: directFraction, diffuse: 1 - directFraction,
+        skyTemperature: number(sourceLight.skyTemperature, 0) > 0
+          ? Math.max(SKY_TEMPERATURE.min, Math.min(SKY_TEMPERATURE.max, number(sourceLight.skyTemperature, SKY_TEMPERATURE.default)))
+          : SKY_TEMPERATURE.default,
         shortwaveIrradiance: Math.max(0, Math.min(2000, number(sourceLight.shortwaveIrradiance, 0))),
         diffuseFractionMode: sourceLight.diffuseFractionMode === 'erbs' ? 'erbs' : 'fixed' },
       // 传感器节：缺少巡航目标时按航向与步长×(点数-1) 推算；矩形巡航宽高缺省为场景尺寸的 1/4（≤500 m）；
@@ -1442,7 +1456,9 @@ export function normalizeProject(value = {}) {
         radiationMaxSteps: Math.max(1, Math.min(4096, Math.round(number(
           configuration.control?.radiationMaxSteps, 64
         )))),
-        stabilityCorrection: configuration.control?.stabilityCorrection === true,
+        // 2026-12-08 公式统一（规范 §1.23）：缺字段按开（原缺字段 = 中性），只有显式 false 为中性。
+        stabilityCorrection: configuration.control?.stabilityCorrection === undefined || configuration.control?.stabilityCorrection === null
+          ? FD.stabilityCorrection : configuration.control.stabilityCorrection === true,
         ...(configuration.control?.urbanAerodynamics != null ? {
           urbanAerodynamics: { ...configuration.control.urbanAerodynamics }
         } : {}),
@@ -1528,7 +1544,8 @@ export function normalizeProject(value = {}) {
       thermals: canonicalPresetItems(Array.isArray(configuration.thermals) && configuration.thermals.length ? configuration.thermals : defaults.configuration.thermals)
         .map(withoutSmokeLabel),
       materials: canonicalPresetItems(Array.isArray(configuration.materials) && configuration.materials.length ? configuration.materials : defaults.configuration.materials).map(normalizeMaterialItem),
-      // 气象节：start/end 取整且 end > start；Tsold 初始土温（K，限幅 150–400）；SatWater 0–1；
+      // 气象节：start/end 取整且 end > start；Tsold 初始土温（K，限幅 175–380，2026-12-08 参数统一：与能量平衡组分温度括号
+      //   及引擎 Tsold 校验相同，此前 150–400）；SatWater 0–1；
       //   dTime 为时间步长（s，≥ 1）；Ca 为大气 CO2 浓度（限幅 100–2000，单位待核对）；
       //   latitude/longitude 为 ° ；timezone 为小时。
       meteo: {
@@ -1538,8 +1555,8 @@ export function normalizeProject(value = {}) {
         start: meteoStart,
         end: meteoEnd,
         z: Math.max(0, number(sourceMeteo.z, defaults.configuration.meteo.z)),
-        // DEFERRED[中] 数据一致性: Tsold 以 K 计，但材质 params.Tsoil 用 ℃（25），用户按 ℃ 填写 27 时被静默夹到 150 K，初始土温差约 150 K 且无提示；未修复：℃/K 单位约定与温度区间属禁止修改项，需产品确认
-        Tsold: Math.max(150, Math.min(400, number(sourceMeteo.Tsold, defaults.configuration.meteo.Tsold))),
+        // DEFERRED[中] 数据一致性: Tsold 以 K 计，但材质 params.Tsoil 用 ℃（25），用户按 ℃ 填写 27 时被静默夹到 175 K，初始土温差约 150 K 且无提示；未修复：℃/K 单位约定需产品确认
+        Tsold: Math.max(FB.soilTemperatureMin, Math.min(FB.soilTemperatureMax, number(sourceMeteo.Tsold, defaults.configuration.meteo.Tsold))),
         SatWater: Math.max(0, Math.min(1, number(sourceMeteo.SatWater, defaults.configuration.meteo.SatWater))),
         dTime: Math.max(1, number(sourceMeteo.dTime, defaults.configuration.meteo.dTime)),
         Ca: Math.max(100, Math.min(2000, number(sourceMeteo.Ca, defaults.configuration.meteo.Ca))),
@@ -1641,12 +1658,23 @@ export function validateProject(value) {
   const membraneUsed = c.objects.items.some(o => (o.meshes?.length ? o.meshes : [o]).some(m => membraneNames.has(m.materialName || o.materialName)))
   // VoxelEB treats every non-leaf solid as semi-infinite, so a thin sheet would be wrong there.
   if (membraneUsed && project.mode === 'eVoxelEB') errors.push('篷布/薄膜热平衡请选择 eFacetEB 模式')
+  // 2026-12-08 公式统一（规范 §1.7、§1.14、§1.16）：土壤方法键只接受 sellers|constant、johansen|constant；
+  //   DOE-2 粗糙度系数 roughnessMultiplier 须 ≥ 0（0 = 按材质类别），附加对流倍率 convectiveScale 须 > 0。
+  for (const m of c.materials) {
+    const p = m.params || {}
+    if (p.rssMethod !== undefined && !FD.rssMethods.includes(p.rssMethod)) materialError(m, `土壤阻抗方法 rssMethod 须为 ${FD.rssMethods.join(' / ')}：`)
+    if (p.thermalMethod !== undefined && !FD.thermalMethods.includes(p.thermalMethod)) materialError(m, `土壤热物性方法 thermalMethod 须为 ${FD.thermalMethods.join(' / ')}：`)
+    if (p.roughnessMultiplier !== undefined && p.roughnessMultiplier !== '' && !(Number(p.roughnessMultiplier) >= 0 && Number(p.roughnessMultiplier) <= 5)) materialError(m, 'DOE-2 粗糙度系数 R_f 须在 0–5 之间（0 = 按材质类别）：')
+    if (p.convectiveScale !== undefined && p.convectiveScale !== '' && !(Number(p.convectiveScale) > 0)) materialError(m, '对流换热倍率须大于 0：')
+  }
   // 步骤 4：多层墙体（wallMode = 'wall'）检查：厚度 ≤ 5 m、室内温度/换热系数合法，
   //   layers 为 1–6 层且总厚度 ≤ 5 m、每层 λ/ρ/cp 大于 0。
   for (const m of c.materials.filter((item) => item.params?.wallMode === 'wall' && !item.energyModel && item.type !== 'Water' && item.type !== 'Vegetation')) {
     const p = m.params
-    const thickness = Number(p.thickness ?? 0.2), indoor = Number(p.indoorTemperature ?? 22), h = Number(p.indoorHeatTransferCoefficient ?? 8)
-    if (!(thickness > 0 && thickness <= 5) || !(indoor > -70 && indoor < 120) || !(h > 0) || !(Number(p.lambdas ?? 1.4) > 0) || !(Number(p.rhos ?? 2300) > 0) || !(Number(p.cs ?? 880) > 0))
+    // 2026-12-08 参数统一：缺键回退与 XML / 引擎墙体回退相同（0.5 m、24 ℃、λ 1.5、ρ 1000、cp 1000）。
+    // 2026-12-08 公式统一（规范 §1.18）：室内换热系数缺键回退 8 → 7.69（与引擎相同）。
+    const thickness = Number(p.thickness ?? FB.wallThickness), indoor = Number(p.indoorTemperature ?? FB.wallIndoorTemperature), h = Number(p.indoorHeatTransferCoefficient ?? FB.wallIndoorHeatTransferCoefficient)
+    if (!(thickness > 0 && thickness <= 5) || !(indoor > -70 && indoor < 120) || !(h > 0) || !(Number(p.lambdas ?? FB.wallConductivity) > 0) || !(Number(p.rhos ?? FB.wallDensity) > 0) || !(Number(p.cs ?? FB.wallSpecificHeat) > 0))
       materialError(m, '墙体模式参数无效（0 < 厚度 ≤ 5 m，室内换热系数、导热率、密度、比热容大于 0）：')
     if (p.layers !== undefined) {
       const layers = Array.isArray(p.layers) ? p.layers : []
@@ -1808,14 +1836,14 @@ function spectrumXml(item, index, resolvePath = (value) => value) {
   const specular = normalizeSpecular(item.specular)
   const textureFile = texture.fileName ? resolvePath(texture.fileName) : ''
   const optical = (value, fallback) => (value === null || value === undefined || (typeof value === 'string' && value.trim() === '') ? fallback : value)
-  const common = `<specularEnabled>${specular.enabled ? 1 : 0}</specularEnabled><specularFraction>${specular.fraction}</specularFraction><specularRoughness>${specular.roughness}</specularRoughness><reflectance>${xmlEscape(optical(item.reflectance, '0.20'))}</reflectance><transmittance>${xmlEscape(optical(item.transmittance, '0.0'))}</transmittance>\n        <tau_TIR>${number(item.tauTir, 0)}</tau_TIR><ref_TIR>${number(item.refTir, 0.05)}</ref_TIR>${item.refTirWet === null || item.refTirWet === undefined || item.refTirWet === '' ? '' : `<ref_TIR_wet>${number(item.refTirWet, -1)}</ref_TIR_wet>`}\n        <physicalTextureEnabled>${texture.enabled ? 1 : 0}</physicalTextureEnabled><physicalTextureFile>${xmlEscape(textureFile)}</physicalTextureFile><physicalTextureStrength>${Math.max(0, Math.min(1, number(texture.strength, 0.2)))}</physicalTextureStrength><physicalTextureRepeatSize>${Math.max(0.01, number(texture.repeatSize, 2))}</physicalTextureRepeatSize>`
+  const common = `<specularEnabled>${specular.enabled ? 1 : 0}</specularEnabled><specularFraction>${specular.fraction}</specularFraction><specularRoughness>${specular.roughness}</specularRoughness><reflectance>${xmlEscape(optical(item.reflectance, '0.20'))}</reflectance><transmittance>${xmlEscape(optical(item.transmittance, '0.0'))}</transmittance>\n        <tau_TIR>${number(item.tauTir, FB.tirTransmittance)}</tau_TIR><ref_TIR>${number(item.refTir, tirReflectanceFallback(model))}</ref_TIR>${item.refTirWet === null || item.refTirWet === undefined || item.refTirWet === '' ? '' : `<ref_TIR_wet>${number(item.refTirWet, -1)}</ref_TIR_wet>`}\n        <physicalTextureEnabled>${texture.enabled ? 1 : 0}</physicalTextureEnabled><physicalTextureFile>${xmlEscape(textureFile)}</physicalTextureFile><physicalTextureStrength>${Math.max(0, Math.min(1, number(texture.strength, 0.2)))}</physicalTextureStrength><physicalTextureRepeatSize>${Math.max(0.01, number(texture.repeatSize, 2))}</physicalTextureRepeatSize>`
   const params = item.params || {}
   if (model === 'Prospect') return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="Prospect">\n        ${common}\n        <Cab>${number(params.Cab, 40)}</Cab><Cw>${number(params.Cw, 0.01)}</Cw><Cdm>${number(params.Cdm, 0.01)}</Cdm><Cs>${number(params.Cs, 0)}</Cs><N>${number(params.N, 1.5)}</N>\n      </spectral>`
   if (model === 'Liberty') {
     const fields = LIBERTY_FIELDS.map(({ key, value }) => `<${key}>${number(params[key] ?? value, value)}</${key}>`).join('')
     return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="Liberty">\n        ${common}\n        ${fields}\n      </spectral>`
   }
-  if (model === 'BSM') return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="BSM">\n        ${common}\n        <SMC>${number(params.SMC, 25)}</SMC><BSMBrightness>${number(params.BSMBrightness, 0.5)}</BSMBrightness><BSMlat>${number(params.BSMlat, 25)}</BSMlat><BSMlon>${number(params.BSMlon, 45)}</BSMlon>\n      </spectral>`
+  if (model === 'BSM') return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="BSM">\n        ${common}\n        <SMC>${number(params.SMC, FB.soilMoisturePercent)}</SMC><BSMBrightness>${number(params.BSMBrightness, FB.soilBrightness)}</BSMBrightness><BSMlat>${number(params.BSMlat, FB.soilLatitude)}</BSMlat><BSMlon>${number(params.BSMlon, FB.soilLongitude)}</BSMlon>\n      </spectral>`
   if (model === 'file') return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="file">\n        ${common}<spectral_file>${xmlEscape(resolvePath(item.fileName || ''))}</spectral_file>\n      </spectral>`
   return `<spectral id="${index + 1}" name="${xmlEscape(item.name)}" type="custom">\n        ${common}<spectral_file>${xmlEscape(resolvePath(item.fileName || ''))}</spectral_file>\n      </spectral>`
 }
@@ -1856,14 +1884,16 @@ function materialXml(item) {
   const name = xmlEscape(item.name)
   // DEFERRED[低] 数据一致性: energyModel 为 wood（type 已被归一化为 Vegetation）的材质在此走 leafBio 分支，导出为叶片参数（cs/rhos/lambdas 不出现在 XML）；membrane 落到 soilSet 分支。FacetEB 引擎从 project.json 自行生成 surfaceEnergy（facetrtcore.cpp:2469 已区分 wood），但凡直接读取本 XML 的路径（如 VoxelEB 的 fileio.cpp 的 leafBio 解析）会把木质部当成叶片；未修复：需先确认 VoxelEB 是否消费此 XML，属跨引擎数据源决策
   if (item.energyModel === 'photovoltaic') return '<property><surfaceEnergy name="'+name+'"><photovoltaic>1</photovoltaic><vegetation>0</vegetation>'+Object.entries(params).filter(([k])=>typeof k === 'string' && /^[A-Za-z_][\w.-]*$/.test(k)).map(([k,v])=>'<'+k+'>'+xmlEscape(v)+'</'+k+'>').join('')+'</surfaceEnergy></property>'
-  if (item.type === 'Vegetation') return `<property><leafBio name="${name}"><Vcmax>${number(params.Vcmax, 80)}</Vcmax><m>${number(params.m, 9)}</m><BallBerry>${number(params.BallBerry, 0.01)}</BallBerry><Type>${number(params.Type, 3)}</Type><kV>${number(params.kV, 0.6396)}</kV><Rdparam>${number(params.Rdparam, 0.015)}</Rdparam><Tparam>${xmlEscape(params.Tparam || '0.2,0.3,288,313,328')}</Tparam><Tyear>${number(params.Tyear, 25)}</Tyear><beta>${number(params.beta, 0.507)}</beta><kNPQs>${number(params.kNPQs, 0)}</kNPQs><qLs>${number(params.qLs, 1)}</qLs><stressfactor>${number(params.stressfactor, 1)}</stressfactor><Tcor>${number(params.Tcor, 0)}</Tcor></leafBio></property>`
-  if (item.type === 'Water') return `<property><waterSet name="${name}"><rss>${number(params.rss, 0)}</rss><heatCapacity>${number(params.heatCapacity, 4186000)}</heatCapacity><mixingDepth>${number(params.mixingDepth, 0.5)}</mixingDepth><evaporationCoefficient>${number(params.evaporationCoefficient, 1)}</evaporationCoefficient><brdfModel>${number(params.brdfModel, 1) ? 'CoxMunk' : 'Lambert'}</brdfModel><refractiveIndex>${number(params.refractiveIndex, 1.333)}</refractiveIndex><slopeVariance>${Math.max(0, number(params.slopeVariance, 0))}</slopeVariance><diffuseFraction>${Math.max(0, Math.min(1, number(params.diffuseFraction, 0.02)))}</diffuseFraction>${waterInitialXml(params)}</waterSet></property>`
+  if (item.type === 'Vegetation') return `<property><leafBio name="${name}"><Vcmax>${number(params.Vcmax, FB.vcmax25)}</Vcmax><m>${number(params.m, FB.ballBerryM)}</m><BallBerry>${number(params.BallBerry, 0.01)}</BallBerry><Type>${number(params.Type, 3)}</Type><kV>${number(params.kV, 0.6396)}</kV><Rdparam>${number(params.Rdparam, FB.darkRespiration)}</Rdparam><Tparam>${xmlEscape(params.Tparam || '0.2,0.3,288,313,328')}</Tparam><Tyear>${number(params.Tyear, 25)}</Tyear><beta>${number(params.beta, 0.507)}</beta><kNPQs>${number(params.kNPQs, 0)}</kNPQs><qLs>${number(params.qLs, 1)}</qLs><stressfactor>${number(params.stressfactor, 1)}</stressfactor><Tcor>${number(params.Tcor, FB.tcor)}</Tcor></leafBio></property>`
+  if (item.type === 'Water') return `<property><waterSet name="${name}"><rss>${number(params.rss, 0)}</rss><heatCapacity>${number(params.heatCapacity, 4186000)}</heatCapacity><mixingDepth>${number(params.mixingDepth, FB.waterMixingDepth)}</mixingDepth><evaporationCoefficient>${number(params.evaporationCoefficient, 1)}</evaporationCoefficient><brdfModel>${number(params.brdfModel, 1) ? 'CoxMunk' : 'Lambert'}</brdfModel><refractiveIndex>${number(params.refractiveIndex, 1.333)}</refractiveIndex><slopeVariance>${Math.max(0, number(params.slopeVariance, 0))}</slopeVariance><diffuseFraction>${Math.max(0, Math.min(1, number(params.diffuseFraction, 0.02)))}</diffuseFraction>${waterInitialXml(params)}</waterSet></property>`
   // soilSet 分支：下面先组装可选的墙体（wall）、船舶（ship）、车辆（vehicle）片段，最后拼成 soilSet。
   // Tsoil 缺省 25 ℃，与预设材质及引擎 fileio_json.cpp（Tsoil 缺省 25）一致；此前误写为 0.25（2026-11-25 修正，
   // 仅影响缺 Tsoil 字段时导出的 XML，预设与新工程总带有该字段）。
   // FacetEB wall/roof slab (wallMode 'wall'); absent = thin shell, so old XML stays unchanged.
+  // 2026-12-08 参数统一：缺键回退厚度 0.5 m、室内 24 ℃（297.15 K），与 urban_spec.h / 引擎 FacetEB 墙体回退相同（此前 0.2 m / 22 ℃）。
+  // 2026-12-08 公式统一（规范 §1.18）：室内换热系数缺键回退 8 → 7.69。
   const wall = params.wallMode === 'wall' && !item.energyModel
-    ? `<wallMode>wall</wallMode><thickness>${number(params.thickness, 0.2)}</thickness><indoorTemperature>${number(params.indoorTemperature, 22)}</indoorTemperature><indoorHeatTransferCoefficient>${number(params.indoorHeatTransferCoefficient, 8)}</indoorHeatTransferCoefficient>${wallLayersXml(params.layers)}`
+    ? `<wallMode>wall</wallMode><thickness>${number(params.thickness, FB.wallThickness)}</thickness><indoorTemperature>${number(params.indoorTemperature, FB.wallIndoorTemperature)}</indoorTemperature><indoorHeatTransferCoefficient>${number(params.indoorHeatTransferCoefficient, FB.wallIndoorHeatTransferCoefficient)}</indoorHeatTransferCoefficient>${wallLayersXml(params.layers)}`
     : ''
   // FacetEB ship hull: relative wind (speed > 0) and waterline contact; absent = off.
   const hasNumber = (value) => value !== undefined && value !== null && value !== '' && Number.isFinite(Number(value))
@@ -1902,9 +1932,15 @@ function materialXml(item) {
     : ''
   // 土壤方法 1 远期热历史（control.soilInertiaHistory = 'full'）；缺省不写，旧 XML 不变。
   const inertia = params.inertiaHistory === 'full' ? '<inertiaHistory>full</inertiaHistory>' : ''
-  // soilSet 缺省值 cs 1180、rhos 1800、lambdas 1.55 为引擎回退值（见 soilset 预设处说明）；
+  // 2026-12-08 参数统一：soilSet 缺键回退 rss 200、cs 1180、rhos 1100（cs×rhos = 1.298e6）、lambdas 1.55、SMC 25、Satwater 0.45，
+  //   与 classes.json 及引擎 fileio_json.cpp 缺键回退相同（此前 rss 2000、rhos 1800）；
   //   Soil 材质的 method/inertiaHistory 由 projectToXml 按 control 覆盖。
-  return `<property><soilSet name="${name}"><method>${number(params.method, 1)}</method><rss>${number(params.rss, 2000)}</rss><cs>${number(params.cs, 1180)}</cs><rhos>${number(params.rhos, 1800)}</rhos><lambdas>${number(params.lambdas, 1.55)}</lambdas><Tsoil>${number(params.Tsoil, 25)}</Tsoil><SMC>${number(params.SMC, 25)}</SMC><Satwater>${number(params.Satwater, 0.45)}</Satwater>${inertia}${wall}${ship}${vehicle}</soilSet></property>`
+  // 2026-12-08 公式统一（规范 §1.14、§1.16）：Soil 材质写 rssMethod（sellers|constant）与 thermalMethod（johansen|constant），
+  //   缺键按 sellers / johansen（与引擎 facetrtcore.cpp projectToXml、fileio_json.cpp 相同）。
+  const soilMethods = item.type === 'Soil'
+    ? `<rssMethod>${params.rssMethod === 'constant' ? 'constant' : FD.rssMethod}</rssMethod><thermalMethod>${params.thermalMethod === 'constant' ? 'constant' : FD.thermalMethod}</thermalMethod>`
+    : ''
+  return `<property><soilSet name="${name}"><method>${number(params.method, 1)}</method><rss>${number(params.rss, FB.soilResistance)}</rss><cs>${number(params.cs, FB.soilSpecificHeat)}</cs><rhos>${number(params.rhos, FB.soilDensity)}</rhos><lambdas>${number(params.lambdas, FB.soilConductivity)}</lambdas><Tsoil>${number(params.Tsoil, 25)}</Tsoil><SMC>${number(params.SMC, FB.soilMoisturePercent)}</SMC><Satwater>${number(params.Satwater, FB.saturatedMoisture)}</Satwater>${soilMethods}${inertia}${wall}${ship}${vehicle}</soilSet></property>`
 }
 
 // 作用：把工程转换为 stream-engine 的三维场景 XML 文本。
@@ -1985,8 +2021,8 @@ export function projectToXml(value, paths = {}) {
     <couplingIterations>${number(c.control.couplingIterations, project.mode === 'eFacetEB' ? 60 : 20)}</couplingIterations>
     <temperatureTolerance>${number(c.control.temperatureTolerance, 0.05)}</temperatureTolerance>
     <maxUnconvergedFraction>${number(c.control.maxUnconvergedFraction, DEFAULT_MAX_UNCONVERGED_FRACTION)}</maxUnconvergedFraction>
-    <stabilityCorrection>${c.control.stabilityCorrection === true ? 1 : 0}</stabilityCorrection>
-    ${c.control.urbanAerodynamics ? `<urbanBuildingHeight>${number(c.control.urbanAerodynamics.buildingHeight, 0)}</urbanBuildingHeight><urbanStreetWidth>${number(c.control.urbanAerodynamics.streetWidth, 0)}</urbanStreetWidth>` : ''}
+    <stabilityCorrection>${c.control.stabilityCorrection === false ? 0 : 1}</stabilityCorrection>
+    ${c.control.urbanAerodynamics ? `<urbanBuildingHeight>${number(c.control.urbanAerodynamics.buildingHeight, 0)}</urbanBuildingHeight><urbanStreetWidth>${number(c.control.urbanAerodynamics.streetWidth, 0)}</urbanStreetWidth>${Number(c.control.urbanAerodynamics.planAreaIndex) > 0 ? `<urbanPlanAreaIndex>${number(c.control.urbanAerodynamics.planAreaIndex, -1)}</urbanPlanAreaIndex>` : ''}${Number(c.control.urbanAerodynamics.frontalAreaIndex) > 0 ? `<urbanFrontalAreaIndex>${number(c.control.urbanAerodynamics.frontalAreaIndex, -1)}</urbanFrontalAreaIndex>` : ''}` : ''}
     <temperatureRelaxation>${number(c.control.temperatureRelaxation, 0.8)}</temperatureRelaxation>
     <soilTemperatureMethod>${Math.max(0, Math.min(2, Math.round(number(c.control.soilTemperatureMethod, 2))))}</soilTemperatureMethod>${c.control.soilInertiaHistory === 'full' ? '\n    <soilInertiaHistory>1</soilInertiaHistory>' : ''}
     <shortwaveScatteringOrders>${c.control.shortwaveScatteringOrders}</shortwaveScatteringOrders>
@@ -2008,8 +2044,8 @@ export function projectToXml(value, paths = {}) {
     <Light>
       <light name="Solar">
         <lightAngle><lightAngle>${number(c.light.zenith, 30)},${number(c.light.azimuth, 135)}</lightAngle></lightAngle>
-        <skyTemperature>${number(c.light.skyTemperature, 250)}</skyTemperature>
-        <directScatteringRatio>${number(c.light.direct, 0.8)}</directScatteringRatio>
+        <skyTemperature>${number(c.light.skyTemperature, SKY_TEMPERATURE.default)}</skyTemperature>
+        <directScatteringRatio>${number(c.light.direct, FB.directFraction)}</directScatteringRatio>
         <shortwaveIrradiance>${Math.max(0, number(c.light.shortwaveIrradiance, 0))}</shortwaveIrradiance>
         <diffuseFractionMode>${c.light.diffuseFractionMode === 'erbs' ? 'erbs' : 'fixed'}</diffuseFractionMode>
         <esunFileName>${xmlEscape(definedFile('Esun_.dat'))}</esunFileName>
@@ -2070,7 +2106,7 @@ ${objects}
   </Attribute>
   <Meteorology>
     <startTimeNode>${number(c.meteo.start, 1)}</startTimeNode><endTimeNode>${number(c.meteo.end, 48)}</endTimeNode>
-    <z>${number(c.meteo.z, 15)}</z><Tsold>${number(c.meteo.Tsold, 300)}</Tsold><SatWater>${number(c.meteo.SatWater, 0.45)}</SatWater><dTime>${number(c.meteo.dTime, 1800)}</dTime>
+    <z>${number(c.meteo.z, FB.referenceHeight)}</z><Tsold>${number(c.meteo.Tsold, FB.initialSoilTemperature)}</Tsold><SatWater>${number(c.meteo.SatWater, FB.saturatedMoisture)}</SatWater><dTime>${number(c.meteo.dTime, 1800)}</dTime>
     <filePath>${xmlEscape(paths.meteoPath || definedFile('meteo.txt'))}</filePath>
     <Latitude>${number(c.meteo.latitude, 40)}</Latitude><Longitude>${number(c.meteo.longitude, 116)}</Longitude>
     <Year>${Math.round(number(c.meteo.year, 2019))}</Year><TimeZone>${number(c.meteo.timezone, 8)}</TimeZone>

@@ -17,6 +17,7 @@
 #include "shortwave.h"
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/radiosity.h"
+#include "../shared/physics/shortwave_split.h"  // 2026-12-08：Spencer 日地距离唯一实现
 
 #include <algorithm>
 #include <cmath>
@@ -28,7 +29,7 @@ namespace {
 // 常数：叶片投影系数 G（球面叶片分布）；太阳常数、日地距离与低太阳角规则见下方（2026-11-28 与 stream-engine 统一）。
 // kPhotons：把波长 λ(nm) 乘它即得 μmol J-1（即 1e-3/(N_A·h·c)），用于 PAR 光量子换算。
 // 2026-11-28：N_A·h·c 改用 CODATA 2018 精确值（constants.h kPhotonDivisor，与 stream-engine 相同；原为 N_A 6.02214e23、h 6.6262e-34）。
-constexpr double kG = 0.5;
+constexpr double kG = kLeafProjection;  // 2026-12-08: single definition in physics/constants.h
 // 2026-11-28 stream-engine / STREAM 统一：Erbs 晴空指数与 Meinel DNI 都用 1367 W m-2（Erbs et al. 1982、Duffie & Beckman 的
 // 取法，与 stream-engine shortwave_split.h 相同；原 Erbs 用 1361），日地距离订正用 Spencer (1971) 级数（与 stream-engine 相同；
 // 原为 1 + 0.033·cos(2π·doy/365)，两者相差最多约 0.1 %），太阳高度角低于 1° 时 Erbs 全部按漫射（与 stream-engine 相同，
@@ -39,11 +40,11 @@ constexpr double kLowSunCosine = 0.0175;       // cos(SZA) below which (elevatio
 constexpr double kPhotons = 1.0 / kPhotonDivisor;
 
 // 日地距离订正 (r0/r)² = Spencer (1971)，doy 取 1..366；dayOfYear <= 0（无日期）取 doy = 3（近日点附近）。
+// 2026-12-08 公式统一（规范 §1.20 赤纬 / 日地距离共用一个函数）：调用 shared/physics/shortwave_split.h 的
+// eccentricityFactor（FacetEB / VoxelEB 用的同一份 Spencer 级数），结果逐位不变。
 double orbitalFactor(int dayOfYear)
 {
-    const double gamma = 2.0 * kPi * (dayOfYear > 0 ? std::min(dayOfYear, 366) - 1 : 2) / 365.0;
-    return 1.000110 + 0.034221 * std::cos(gamma) + 0.001280 * std::sin(gamma) +
-        0.000719 * std::cos(2.0 * gamma) + 0.000077 * std::sin(2.0 * gamma);
+    return shortwave_split::eccentricityFactor(dayOfYear > 0 ? std::min(dayOfYear, 366) : 3);
 }
 
 // 作用：晴空直射法向辐照上限（W m-2）= 1367·E0·0.7^(AM^0.678)（Meinel），AM 用 Kasten–Young 大气质量。

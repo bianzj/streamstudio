@@ -1,7 +1,7 @@
 {
   "kind": "stream-classes",
   "schemaVersion": 1,
-  "description": "STREAM 遥感影像模拟的 IGBP 地类参数。光合参数（Vcmax、Ball-Berry 斜率、暗呼吸比例、温度参数）多数地类与 StreamEarth defined.cpp 逐项相同（2026-11-21 已核对），冠层与叶片光学参数以同一文件为来源（未逐项核对）；以下各项与 StreamEarth 不同，为本表的调整（2026-11-21 B-S3 如实说明，此前写作“沿用”）：草地（10）Vcmax 100（Earth 35）；农田（12）、农田与自然植被镶嵌（14）为 C4（Earth 为 C3）；城市（13）绿地为 C3、Vcmax 60（Earth 无光合）；裸地（16）、未分类（0）无光合（Earth 裸地 Vcmax 20）。土壤与空气动力学参数对齐 TiRT/TIRTEB 默认值（2026-10 版本）；城市（13）、冰雪（15）地面与光合途径的调整见 models/engine/docs/stream-porting.md。 2026-10-28：新增 ground.heatRoughnessKb（kB⁻¹=ln(z0/z0h)），裸土/城市 5、稀疏灌丛 3、短植被 2、森林 1.5、冰雪 2；只作用于裸土整体阻抗（LAI=0 全部、0<LAI<0.5 按 1−smoothstep 权重混合），LAI≥0.5 的植被像元由冠层阻抗网络决定、该参数不起作用（与 TiRT aerodynamic.py 的 z0h=0.1·z0 只用于裸土/城市整体阻抗一致；2026-11-21 B4 更正了此前“直接影响日较差”的笼统说法）。 2026-11-20：未分类（0）与裸地（16）按 PORTING 改为无光合（pathway none，无气孔）；裸地叶片结构参数 N 由 0.5 改为 1.5（PROSPECT 要求 N≥1）；水体（17）地面标为 water（发射率不随土壤水分、无 Hapke 角度项）。 2026-11-21（B3）：所有 C3/C4 地类开启 photosynthesis.temperatureCorrection（Vcmax/Rd/Kc/Ko 的 Q10 与高低温抑制，TiRT tcor=1、StreamEarth Tcor=1 的缺省做法；此前只有草地开启），省略该字段时缺省也为 true。",
+  "description": "STREAM 遥感影像模拟的 IGBP 地类参数。光合参数（Vcmax、Ball-Berry 斜率、暗呼吸比例、温度参数）多数地类与 StreamEarth defined.cpp 逐项相同（2026-11-21 已核对），冠层与叶片光学参数以同一文件为来源（未逐项核对）；以下各项与 StreamEarth 不同，为本表的调整（2026-11-21 B-S3 如实说明，此前写作“沿用”）：草地（10）Vcmax 100（Earth 35）；农田（12）、农田与自然植被镶嵌（14）为 C4（Earth 为 C3）；城市（13）绿地为 C3、Vcmax 60（Earth 无光合）；裸地（16）、未分类（0）无光合（Earth 裸地 Vcmax 20）。土壤与空气动力学参数对齐 TiRT/TIRTEB 默认值（2026-10 版本）；城市（13）、冰雪（15）地面与光合途径的调整见 models/engine/docs/stream-porting.md。 2026-12-08（公式统一，规范 §4）：各地类的 ground.heatRoughnessKb 已删除，kB⁻¹=ln(z0/z0h) 改由公式按地面类型计算——自然土壤/冰雪 Yang et al. 2008、不透水面（城市路面）Kanda et al. 2007、水面 Brutsaert 光滑面（共用库 shared/physics/unified_exchange.h）；用户 classTable 写了 ground.heatRoughnessKb（>0）时作为该地类的显式覆盖，运行配置 energy.heatRoughnessKb>0 仍全局覆盖。（历史：2026-10-28 曾按地类给常数 裸土/城市 5、稀疏灌丛 3、短植被 2、森林 1.5、冰雪 2。）kB⁻¹ 只作用于裸土整体阻抗（LAI=0 全部、0<LAI<0.5 按 1−smoothstep 权重混合），LAI≥0.5 的植被像元由冠层阻抗网络决定、该参数不起作用（与 TiRT aerodynamic.py 的 z0h=0.1·z0 只用于裸土/城市整体阻抗一致；2026-11-21 B4 更正了此前“直接影响日较差”的笼统说法）。 2026-11-20：未分类（0）与裸地（16）按 PORTING 改为无光合（pathway none，无气孔）；裸地叶片结构参数 N 由 0.5 改为 1.5（PROSPECT 要求 N≥1）；水体（17）地面标为 water（发射率不随土壤水分、无 Hapke 角度项）。 2026-11-21（B3）：所有 C3/C4 地类开启 photosynthesis.temperatureCorrection（Vcmax/Rd/Kc/Ko 的 Q10 与高低温抑制，TiRT tcor=1、StreamEarth Tcor=1 的缺省做法；此前只有草地开启），省略该字段时缺省也为 true。 2026-12-08：土壤的 conductivity、thermalInertia（换算 C=I²/λ≈1.29797e6，与运行配置旧缺省 1.298e6 相差 2e-5，只在 soilThermal=constant 时起作用；缺省 moisture 由 Johansen 按含水量计算）、surfaceResistance、resistance（原写 constant，从未生效；改为引擎实际缺省 sellers）和 atmosphere.referenceHeight 现在由能量平衡真正读取——此前 PixelEB 总用运行配置的缺省值覆盖它们；运行配置写了 temperature.energy 的对应键时仍以配置为准。canopy.leafProjection：TiRT 标准闭合按球面叶倾角 G=0.5 推导，写其他值时引擎警告并仍按 0.5 计算。 2026-12-08（参数统一）：叶片宽带热红外发射率 = 1 − reflTir − transTir（本表 0.975），能量平衡与热红外成像 / 反演 / 同化共用这一个值（此前能量平衡用 0.985）。",
   "soil": {
     "optics": {
       "brightness": 0.25,
@@ -14,7 +14,7 @@
     "conductivity": 1.55,
     "thermalInertia": 1418.4,
     "surfaceResistance": 200,
-    "resistance": "constant"
+    "resistance": "sellers"
   },
   "atmosphere": {
     "co2": 380,
@@ -53,8 +53,7 @@
         "pathway": "none"
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 2.0
+        "surface": "soil"
       }
     },
     {
@@ -91,8 +90,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 1.5
+        "surface": "soil"
       }
     },
     {
@@ -129,8 +127,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 1.5
+        "surface": "soil"
       }
     },
     {
@@ -167,8 +164,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 1.5
+        "surface": "soil"
       }
     },
     {
@@ -205,8 +201,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 1.5
+        "surface": "soil"
       }
     },
     {
@@ -243,8 +238,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 1.5
+        "surface": "soil"
       }
     },
     {
@@ -281,8 +275,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 2.0
+        "surface": "soil"
       }
     },
     {
@@ -319,8 +312,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 3.0
+        "surface": "soil"
       }
     },
     {
@@ -357,8 +349,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 3.0
+        "surface": "soil"
       }
     },
     {
@@ -395,8 +386,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 3.0
+        "surface": "soil"
       }
     },
     {
@@ -433,8 +423,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 2.0
+        "surface": "soil"
       }
     },
     {
@@ -471,8 +460,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 2.0
+        "surface": "soil"
       }
     },
     {
@@ -509,8 +497,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 2.0
+        "surface": "soil"
       }
     },
     {
@@ -552,8 +539,7 @@
         "emissivity": 0.95,
         "surfaceResistance": 3662.86,
         "conductivity": 1.5,
-        "thermalInertia": 2000,
-        "heatRoughnessKb": 5.0
+        "thermalInertia": 2000
       }
     },
     {
@@ -590,8 +576,7 @@
         "temperatureCorrection": true
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 2.5
+        "surface": "soil"
       }
     },
     {
@@ -622,8 +607,7 @@
         "emissivity": 0.985,
         "surfaceResistance": 100,
         "conductivity": 0.5,
-        "thermalInertia": 600,
-        "heatRoughnessKb": 2.0
+        "thermalInertia": 600
       }
     },
     {
@@ -649,8 +633,7 @@
         "pathway": "none"
       },
       "ground": {
-        "surface": "soil",
-        "heatRoughnessKb": 5.0
+        "surface": "soil"
       }
     },
     {
@@ -677,8 +660,7 @@
       },
       "ground": {
         "surface": "water",
-        "emissivity": 0.99,
-        "heatRoughnessKb": 2.0
+        "emissivity": 0.99
       }
     },
     {

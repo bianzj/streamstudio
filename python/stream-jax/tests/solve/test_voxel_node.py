@@ -58,14 +58,14 @@ def test_voxel_net_radiation_uses_shader_emission():
     temperature = jnp.array([275., 303., 357.])
     for leaf in (False, True):
         faces = 2 if leaf else 1
-        expected = 180. + 288. - faces * .96 * 5.6704 * (np.asarray(temperature) / 100.) ** 4
+        expected = 180. + 288. - faces * .96 * 5.670374419 * (np.asarray(temperature) / 100.) ** 4
 
         actual = net(180., 288., temperature, emissivity=.96, is_leaf=leaf, variant="ve")
         np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-9)
         reflectance = jnp.array([.03, .72, -.1])
         transmittance = jnp.array([.01, .4, .02])
         bounded_emissivity = np.array([.96, 0., 1.])
-        bounded = 468. - faces * bounded_emissivity * 5.6704 * (np.asarray(temperature) / 100.) ** 4
+        bounded = 468. - faces * bounded_emissivity * 5.670374419 * (np.asarray(temperature) / 100.) ** 4
         np.testing.assert_allclose(net(180., 288., temperature, reflectance, transmittance,
                                        is_leaf=leaf, variant="ve"), bounded, atol=1e-9, rtol=1e-10)
 
@@ -131,10 +131,11 @@ def native_water_evap(temperature, density, pressure, vapor, aero, surface, coef
     c = temperature - 273.15
     latent_heat = (2.501 - .002361 * c) * 1e6
     saturated = 6.107 * 10 ** (7.5 * c / (237.3 + c))
-    vapor_slope = saturated * 2.3026 * 7.5 * 237.3 / (237.3 + c) ** 2
+    vapor_slope = saturated * np.log(10.) * 7.5 * 237.3 / (237.3 + c) ** 2  # 2026-12-08 参数统一：精确 ln10（原 2.3026）
     coefficient = np.clip(coefficient, 0., 1.)
     e_to_q = (18. / 28.96) / pressure
-    le = density / (aero + surface) * latent_heat * (saturated * e_to_q - vapor * e_to_q) * coefficient
+    path = np.where(vapor >= saturated, aero, aero + surface)   # 2026-12-08 公式统一（规范 §1.15）：凝露绕过 rss
+    le = density / path * latent_heat * (saturated * e_to_q - vapor * e_to_q) * coefficient
     slope = density * latent_heat * e_to_q * vapor_slope / np.maximum(aero + surface, 1.) * coefficient
     return le, slope
 
@@ -145,17 +146,15 @@ def native_pass(case, material, iteration):
     # budget.comp:123-124,188-194 and functions.glsl:432-435
     incoming = case.diffuse_shortwave + case.diffuse_longwave
     absorbed = incoming + np.array([case.direct_shortwave + case.direct_longwave, 0.])
-    rn = absorbed - case.emissivity * 5.6704 * (t / 100.) ** 4
+    rn = absorbed - case.emissivity * 5.670374419 * (t / 100.) ** 4
     # global.glsl:133-134, fluid_coupling.glsl:303-318,379-386,
     # evapo.comp:169-186 and budget.comp:289-303
     density = 100. * case.pressure * (1. - .378 * case.vapor_pressure / case.pressure) / (
         287.05 * case.air_temperature)
+    # 2026-12-08 公式统一（规范 §1.3）：Kondo–Ishida 自由对流删除，只剩 1/ra
     excess = t - case.air_temperature
-    x = np.clip(excess, 0., 60.)
-    free = .0025 * x * (x * x + 1.) ** (-1. / 3.)
-    conductance = 1. / max(1., case.resistance) + free
-    free_slope = .0025 * x * ((x * x + 1.) ** (-1. / 3.) - (2. / 3.) * x * x * (x * x + 1.) ** (-4. / 3.))
-    h_slope = density * 1004. * (conductance + np.where((excess > 0.) & (excess < 60.), free_slope, 0.))
+    conductance = 1. / max(1., case.resistance)
+    h_slope = density * 1004. * conductance + np.zeros_like(excess)
     h = density * 1004. * conductance * excess
     radiation_slope = 4. * case.emissivity * 5.670374419e-8 * t ** 3
     if material == "water":
@@ -173,10 +172,15 @@ def native_pass(case, material, iteration):
         start = np.repeat(mixed_temperature, 2)
     else:
         # budget.comp:205-213,317-324,346-349,432-450 and evapo.comp:198-205
-        le = np.zeros_like(t)
+        # 2026-12-08 公式统一（规范 §1.14、§1.15）：土壤不再有 θ < 0.03 的 LE = 0 截断（此例 θ = 0.02），
+        # 材质常数 rss = 116（rssMethod = constant），凝露时绕过 rss；建筑仍无潜热
+        if material == "soil":
+            le, le_slope = native_water_evap(t, density, case.pressure, case.vapor_pressure, 1. / conductance, 116., 1.)
+        else:
+            le, le_slope = np.zeros_like(t), np.zeros_like(t)
         g = .35 * rn
         residual = rn - (h + le + g) + (case.source if material == "building" else 0.)
-        response = .65 * radiation_slope + h_slope
+        response = .65 * radiation_slope + h_slope + le_slope
         start = t
     updated = engine_temperature(start, residual, response, engine_damping(iteration, False))
     return np.stack((updated, rn, h, le, g, residual, response))

@@ -12,6 +12,7 @@
 // ==========================================================================
 
 #include "optics.h"
+#include "../../optics/bsm_soil.h"
 #include "../../optics/leaf_optics.h"
 #include "constants.h"
 
@@ -63,13 +64,13 @@ OptCoeff readOptCoeff(const std::filesystem::path& file)
 
 // 模块：BSM（Brightness-Shape-Moisture）土壤反射率（SCOPE soilopt）。
 // 输入：SoilOptics（brightness 亮度 B；latitude/longitude 是 BSM 光谱形状参数，
-//       不是地理经纬度）与体积含水量 moisture（内部限幅到 0.05-0.55）。
+//       不是地理经纬度）与体积含水量 moisture（>1 按百分数，再限幅到 0.05-0.55）。
 // 输出：reflectance（与系数表等长，即 kSpectralCount 个值）。
+// 2026-12-08 公式统一（规范 §1.12）：湿土逐波长计算（SCOPE soilwat）移到共用的 shared/optics/bsm_soil.h
+// （leafoptics::soilwatReflectance，FacetEB/VoxelEB 的 compo.cpp 调用同一函数），这里只合成干土反射率并逐波长调用；结果逐位不变。
 void bsm(const OptCoeff& coeff, const SoilOptics& soil, float moisture, std::vector<float>& reflectance)
 {
     const float B = soil.brightness;
-    const float SMCp = 0.25f;
-    const float film = 0.015f;
     const float rd = static_cast<float>(3.1415926 / 180.0);
     const float f1 = B * std::sin(soil.latitude * rd);
     const float f2 = B * std::cos(soil.latitude * rd) * std::sin(soil.longitude * rd);
@@ -77,32 +78,9 @@ void bsm(const OptCoeff& coeff, const SoilOptics& soil, float moisture, std::vec
     const size_t count = coeff.gsv1.size();
     reflectance.assign(count, 0.0f);
     for (size_t k = 0; k < count; k++) {
-        // 步骤 1：干土反射率 rdry = 三条 GSV 基函数的加权和（权重来自 B 与 latitude/longitude）。
-        // 步骤 2：由 rdry 与水的折射率 nw 得到水膜背面反射 rbac、水膜内界面反射 p 与水面反射 Rw。
+        // 干土反射率 rdry = 三条 GSV 基函数的加权和（权重来自 B 与 latitude/longitude）；湿土由共用内核给出。
         const float rdry = coeff.gsv1[k] * f1 + coeff.gsv2[k] * f2 + coeff.gsv3[k] * f3;
-        const float rbac = 1 - (1 - rdry) * (rdry * leafoptics::interfaceTransmittance(90, static_cast<float>(2.0 / coeff.nw[k])) / leafoptics::interfaceTransmittance(90, 2.0f) + 1 - rdry);
-        const float p = 1 - leafoptics::interfaceTransmittance(90, coeff.nw[k]) / coeff.nw[k] / coeff.nw[k];
-        const float Rw = 1 - leafoptics::interfaceTransmittance(40, coeff.nw[k]);
-        // 步骤 3：含水量限幅到 [0.05, 0.55]，归一化 mu = (water - 0.05) / SMCp（SMCp = 0.25）。
-        const float water = std::clamp(moisture, 0.05f, 0.55f);
-        const float mu = static_cast<float>((water - 0.05) / SMCp);
-        // SCOPE BSM: soil moisture at or below 5 % leaves the dry spectrum unchanged.
-        if (mu <= 0) {
-            reflectance[k] = rdry;
-            continue;
-        }
-        // SCOPE soilwat (2026-11-20, as TiRT base/soilopt.py _soilwat): Poisson mixture of k = 0..6 water films,
-        // tw = exp(-2 kw film k) is the two-way film transmittance and enters numerator and denominator of
-        // Rwet_k. The former closed form (single-pass tw, tw missing in Radd, no 6-film truncation) gave SWIR
-        // reflectances 10-20 % too high for wet soil.
-        double total = static_cast<double>(rdry) * std::exp(-static_cast<double>(mu));
-        for (int films = 1; films <= 6; ++films) {
-            const double weight = std::exp(-static_cast<double>(mu) + films * std::log(static_cast<double>(mu)) - std::lgamma(films + 1.0));
-            const double tw = std::exp(-2.0 * coeff.kw[k] * film * films);
-            const double wet = Rw + (1.0 - Rw) * (1.0 - p) * tw * rbac / (1.0 - p * tw * rbac);
-            total += weight * wet;
-        }
-        reflectance[k] = static_cast<float>(total);
+        reflectance[k] = leafoptics::soilwatReflectance(rdry, coeff.kw[k], coeff.nw[k], moisture);
     }
 }
 

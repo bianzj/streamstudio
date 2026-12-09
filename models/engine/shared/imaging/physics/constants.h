@@ -20,7 +20,13 @@ namespace stream {
 //       逐位一致而保留，不要改成精确值（与 π/180 = 0.0174532925 的相对差约 1.4e-8，对角度换算无实际影响）。
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRad = 0.01745329;          // degrees to radians, same rounding as the original kernels
-constexpr float kDefaultLeafProjection = 0.5f;
+// 叶片投影系数 G：TiRT 标准闭合（节点容量 4τ = 2G·LAI）按球面叶倾角推导，G = 0.5。2026-12-08 起所有辐射内核
+// （canopy / radiosity / structured_canopy / pixeleb shortwave / cone_energy / urban_energy）只用这一处定义；
+// 地类表 canopy.leafProjection 写其他值时 image.cpp 警告并仍按 0.5 计算。
+constexpr double kLeafProjection = 0.5;
+constexpr float kDefaultLeafProjection = static_cast<float>(kLeafProjection);
+// 2026-12-08 参数统一：不知道地类时的热点参数回退值（与 types.h、classes.cpp 回退、Python 一致）；知道地类时用地类值。
+constexpr double kDefaultHotspot = 0.2;
 
 // 模块：空气/水物性与基本物理常数（固定值，单位见行尾）。
 constexpr double kAirDensity = 1.2047;       // kg m-3

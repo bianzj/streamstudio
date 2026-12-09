@@ -173,10 +173,10 @@ def balance_reference(native, x, c4, method, exact):
         exchange = x[8] * lam * 18./28.96/x[7] / (x[9] + 2.*resistance)
         latent = exchange * (ei - x[6])
         sensible = x[8]*1004.*(t-x[5])/x[9]
-        rn = x[3] + np.array([x[4], 0.]) - 2.*x[10]*5.6704*(t/100.)**4
+        rn = x[3] + np.array([x[4], 0.]) - 2.*x[10]*5.670374419*(t/100.)**4
         residual = rn - 2.*(sensible+latent)
         slope = (8.*x[10]*5.670374419e-8*t**3 + 2.*(x[8]*1004./x[9]
-                 + exchange * ei*2.3026*7.5*237.3/(237.3+tc)**2))
+                 + exchange * ei*np.log(10.)*7.5*237.3/(237.3+tc)**2))  # 2026-12-08 参数统一：精确 ln10（原 2.3026）
         share = x[9]/(x[9]+2.*resistance)
         next_vapor = x[6]+(ei-x[6])*share
         next_co2 = x[12]+(rates[2]-x[12])*share

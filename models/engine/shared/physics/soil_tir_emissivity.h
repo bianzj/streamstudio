@@ -74,8 +74,9 @@ inline float wetWeight(float smc)
 // 实现：反射率 = dry + (wet - dry) * wetWeight(smc)。
 inline float tirReflectance(float dryReflectance, float transmittance, float wetReflectance, float smc)
 {
-    // 步骤 1：规整干反射率（缺失时取 0.05，限幅到 0..1）与透射率（限幅使 dry + tau <= 1，发射率不为负）。
-    const float dry = std::clamp(std::isfinite(dryReflectance) ? dryReflectance : 0.05f, 0.0f, 1.0f);
+    // 步骤 1：规整干反射率（缺失时取 0.045，即土壤干端发射率 0.955，2026-12-08 参数统一，原 0.05；限幅到 0..1）
+    //         与透射率（限幅使 dry + tau <= 1，发射率不为负）。
+    const float dry = std::clamp(std::isfinite(dryReflectance) ? dryReflectance : 0.045f, 0.0f, 1.0f);
     const float tau = std::clamp(std::isfinite(transmittance) ? transmittance : 0.0f, 0.0f, 1.0f - dry);
     const float dryEmissivity = 1.0f - dry - tau;
     // 步骤 2：确定饱和（湿）反射率；未给出（非有限或为负）时由“干发射率 + 0.03”

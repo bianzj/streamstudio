@@ -1,12 +1,16 @@
 // ==========================================================================
 // 文件：urban_energy.cpp
-// 功能：城市能量平衡（声明与约定见 urban_energy.h）。辐射收支、阻抗与围护结构热传导与 TiRT 逐句对应
-//       （urban_energy.py、aerodynamic.py 城市分支、heat_conduction.implicit_profile、evapo.urban_evapotranspiration、
-//       eb.rebalance_urban），迭代控制沿用引擎四组分能量平衡的做法（温度、阵风与 1/L 联合松弛迭代）。
+// 功能：城市能量平衡（声明与约定见 urban_energy.h）。辐射收支与 TiRT 逐句对应
+//       （urban_energy.py、tirteb_radiation）；空气动力阻抗与围护结构室内边界 2026-12-08 起按统一公式规范
+//       （scratch/param-audit/formula-spec.md §1.3、§1.6、§1.7、§1.18，共用库 shared/physics/unified_exchange.h）计算，
+//       有意偏离 TiRT（aerodynamic.py 城市分支、heat_conduction.implicit_profile 的 Dirichlet 室内边界）；
+//       evapo.urban_evapotranspiration、eb.rebalance_urban 的迭代控制沿用（温度、阵风与 1/L 联合松弛迭代）。
 // ==========================================================================
 
 #include "urban_energy.h"
+#include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/radiosity.h"
+#include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §0）
 
 #include <algorithm>
 #include <cmath>
@@ -14,15 +18,18 @@
 #include <memory>
 
 namespace stream {
+namespace ue = stream::unified;
 namespace {
 
 constexpr double kDeg = kPi / 180.0;
-constexpr double kG = 0.5;
+constexpr double kG = kLeafProjection;  // 2026-12-08: single definition in physics/constants.h
 constexpr double kCP = 1004.0;
 constexpr double kMAir = 28.96, kMH2O = 18.0;
 constexpr double kKappa = 0.4;
 constexpr double kNewtonRelax = 0.8;     // eb.WC
 constexpr double kMaxStep = 5.0;         // eb.MAX_TEMPERATURE_STEP
+// 2026-12-08 公式统一（规范 §1.7）：路面动量粗糙度 z0 = 0.05 m（TEB，Masson 2000 的 z0_road）。
+constexpr double kRoadRoughness = 0.05;
 
 double obstructionDepth(const UrbanBuilding& b, double zenith, double azimuth, double origin = 0.0)
 {
@@ -208,69 +215,40 @@ void exchangeOf(const UrbanEnergySetup& s, double factors[5][5], double sky[5])
     }
 }
 
-// aerodynamic._stability_functions。
-struct Stability {
-    double length = std::numeric_limits<double>::infinity(), stableInverse = 0.0;
-    Stability(double inverseObukhov, double reference)
-    {
-        length = inverseObukhov != 0.0 ? 1.0 / inverseObukhov : std::numeric_limits<double>::infinity();
-        stableInverse = length > 0.0 ? 1.0 / length : 0.0;
-        stableInverse = std::min(stableInverse, 1.0 / std::max(reference, 1e-6));
-    }
-    double psim(double value) const
-    {
-        if (length < 0.0) {
-            const double x = std::pow(std::max(1.0 - 16.0 * value / length, 1e-8), 0.25);
-            return 2.0 * std::log((1.0 + x) / 2.0) + std::log((1.0 + x * x) / 2.0) - 2.0 * std::atan(x) + kPi / 2.0;
-        }
-        if (length > 0.0 && std::isfinite(length)) return -5.0 * std::max(value, 0.0) * stableInverse;
-        return 0.0;
-    }
-    double psih(double value) const
-    {
-        if (length < 0.0) {
-            const double x = std::pow(std::max(1.0 - 16.0 * value / length, 1e-8), 0.25);
-            return 2.0 * std::log((1.0 + x * x) / 2.0);
-        }
-        if (length > 0.0 && std::isfinite(length)) return -5.0 * std::max(value, 0.0) * stableInverse;
-        return 0.0;
-    }
-};
+// 2026-12-08 公式统一（规范 §1.1、§1.5）：原来这里自带的 Stability（aerodynamic._stability_functions 副本）与
+// bulkResistance（energy.cpp 同式的独立副本）已删除，阻抗与稳定度全部调用 shared/physics/unified_exchange.h。
 
-double bulkResistance(double reference, double roughness, double wind, const Stability& st)
+// heat_conduction.implicit_profile 的内部节点后向 Euler；表面为 Dirichlet（给定表面温度）。
+// 2026-12-08 公式统一（规范 §1.18）：室内边界由 Dirichlet（最后一个节点 = 室内温度）改为 Robin：最后一个节点是
+// 内表面温度（半个控制体储热），q_in = h_in·(T_n − T_indoor)，h_in = 7.69 W m-2 K-1（ISO 6946 Rsi = 0.13）。
+std::vector<double> implicitProfile(const std::vector<double>& old, double surface, double indoor, double conductivity,
+                                    double capacity, double dz, double dt, double indoorConvection)
 {
-    reference = std::max(reference, 1.01);
-    roughness = std::min(std::max(roughness, 1.0e-4), reference / 2.0);
-    wind = std::max(wind, 0.05);
-    const double heatRoughness = std::max(roughness * 0.1, 1.0e-5);
-    const double momentumLog = std::log(reference / roughness) - st.psim(reference) + st.psim(roughness);
-    const double heatLog = std::log(reference / heatRoughness) - st.psih(reference) + st.psih(heatRoughness);
-    return std::max(momentumLog * heatLog / (kKappa * kKappa * wind), 1.0e-3);
-}
-
-// heat_conduction.implicit_profile：内部节点的后向 Euler，表面与底边界为 Dirichlet。
-std::vector<double> implicitProfile(const std::vector<double>& old, double surface, double bottom, double conductivity,
-                                    double capacity, double dz, double dt)
-{
-    const int count = static_cast<int>(old.size()) - 2;
-    if (count <= 0) return {surface, bottom};
+    const int count = static_cast<int>(old.size()) - 1;  // unknown nodes 1..count (count = inner surface)
+    if (count <= 0) return {surface};
     const double ratio = conductivity * dt / (capacity * dz * dz);
-    std::vector<double> diagonal(count, 1.0 + 2.0 * ratio), rhs(old.begin() + 1, old.end() - 1);
+    const double robin = 2.0 * std::max(indoorConvection, 0.0) * dt / (capacity * dz);
+    std::vector<double> lower(count, -ratio), diagonal(count, 1.0 + 2.0 * ratio), upper(count, -ratio), rhs(old.begin() + 1, old.end());
     rhs[0] += ratio * surface;
-    rhs[count - 1] += ratio * bottom;
+    lower[0] = 0.0;
+    // inner surface (half cell): (1 + 2r + b) T_n − 2r T_{n−1} = T_n^old + b T_indoor
+    diagonal[count - 1] = 1.0 + 2.0 * ratio + robin;
+    if (count >= 2) lower[count - 1] = -2.0 * ratio;
+    else rhs[0] += ratio * surface;  // single node: its link to the given surface is 2r as well
+    upper[count - 1] = 0.0;
+    rhs[count - 1] += robin * indoor;
     for (int i = 1; i < count; ++i) {
-        const double multiplier = -ratio / diagonal[i - 1];
-        diagonal[i] += multiplier * ratio;
+        const double multiplier = lower[i] / diagonal[i - 1];
+        diagonal[i] -= multiplier * upper[i - 1];
         rhs[i] -= multiplier * rhs[i - 1];
     }
     std::vector<double> result(count);
     result[count - 1] = rhs[count - 1] / diagonal[count - 1];
-    for (int i = count - 2; i >= 0; --i) result[i] = (rhs[i] + ratio * result[i + 1]) / diagonal[i];
+    for (int i = count - 2; i >= 0; --i) result[i] = (rhs[i] - upper[i] * result[i + 1]) / diagonal[i];
     std::vector<double> profile;
-    profile.reserve(count + 2);
+    profile.reserve(count + 1);
     profile.push_back(surface);
     profile.insert(profile.end(), result.begin(), result.end());
-    profile.push_back(bottom);
     return profile;
 }
 
@@ -473,57 +451,50 @@ std::array<double, 8> urbanLongwave(const UrbanEnergySetup& s, double skyIrradia
 
 UrbanResistances urbanResistances(const UrbanEnergySetup& s, double referenceHeight, double canopyHeight, double leafWidth,
                                   double minWind, double maxResistance, double windSpeed, double airTemperature, double density,
-                                  double inverseObukhov, double sceneSensible)
+                                  double inverseObukhov, double sceneSensible, double pressureHPa)
 {
     UrbanResistances out;
     const auto& b = s.building;
     const double cap = maxResistance > 0.0 ? maxResistance : std::numeric_limits<double>::infinity();
-    double wind = std::max({windSpeed, minWind, 0.01});
-    const double buoyancy = std::max(sceneSensible, 0.0);
-    const double wstar = buoyancy > 0.0 ? std::cbrt(9.81 * buoyancy * 1000.0 / (density * kCP * airTemperature)) : 0.0;
-    wind = std::hypot(wind, wstar);
+    // 2026-12-08 公式统一（规范 §1.3）：Deardorff w*（场景平均 H）与有效风速调用共用库（街谷不再另用 Masson 局地 w*）。
+    const double wstar = ue::convectiveVelocity(sceneSensible, density, airTemperature);
+    const double wind = ue::effectiveWind(std::max({windSpeed, minWind, 0.01}), wstar);
     const double hc = std::max(b.height, 0.1);
-    const double width = std::max(b.width, 0.1), length = std::max(b.length, 0.1);
+    const double width = std::max(b.width, 0.1);
     const double sceneHeight = std::max(hc, canopyHeight);
     const double z = std::max(referenceHeight, sceneHeight + 0.1);
-    const Stability st(inverseObukhov, z);
-    const double lambdaP = std::clamp(std::max(b.density * 1e6, 1e-6) * length * width / 1e6, 0.0, 0.99);
-    const double displacement = (1.0 + std::pow(4.0, -lambdaP) * (lambdaP - 1.0)) * hc;
-    const double roughness = std::max(0.1 * hc, 0.01);
-    const double numerator = std::log(std::max((z - displacement) / roughness, 1.01)) - st.psim(z - displacement) + st.psim(roughness);
-    const double ustar0 = std::max(0.001, kKappa * wind / std::max(numerator, 1e-6));
-    const double uh = std::max(ustar0 / kKappa * (std::log(std::max((hc - displacement) / roughness, 1.01)) - st.psim(hc - displacement) +
-                                                  st.psim(roughness)), 0.01);
-    const double townZ0 = std::min(5.0, hc * 0.1);
-    const double k = 0.35, ratio = 0.74;
-    double psi1 = 0.0, psi2 = 0.0;
-    const double L = inverseObukhov != 0.0 ? 1.0 / inverseObukhov : std::numeric_limits<double>::infinity();
-    if (L > 0.0 && std::isfinite(L)) {
-        psi1 = -4.7 * z / L;
-        psi2 = -4.7 * townZ0 / L / ratio;
-    } else if (L < 0.0) {
-        const double x = std::pow(std::max(1.0 - 15.0 * z / L, 1e-8), 0.25);
-        psi1 = std::log(((1.0 + x) / 2.0) * ((1.0 + x) / 2.0) * (1.0 + x * x) / 2.0) - 2.0 * std::atan(x) + kPi / 2.0;
-        const double y = std::sqrt(std::max(1.0 - 9.0 * townZ0 / L, 1e-8));
-        psi2 = std::log(((1.0 + y) / 2.0) * ((1.0 + y) / 2.0));
-    }
-    (void)k; (void)psi1; (void)psi2;  // urban drag coefficient (aerodynamic.py cd, w_can) is computed by TiRT but not used
-    const double expTerm = std::exp(-0.25 * hc / width);
-    const double logTerm = std::log(std::max(hc / 3.0 / townZ0, 1.01));
-    const double uCan = (2.0 / kPi) * expTerm * logTerm / std::max(logTerm, 1e-6) * std::abs(uh);
-    out.ustar = std::max(0.001, kKappa * wind / std::max(std::log(std::max((z - displacement) / roughness, 1.01)) -
-                                                         st.psim(z - displacement) + st.psim(roughness), 1e-6));
-    const double rbs = 10.0;
-    const double roofBulk = std::min(bulkResistance(std::max(z - displacement, 1.01), roughness, wind, st), cap);
-    out.roof = roofBulk + rbs;
-    const double canyonScale = std::max(0.05 * std::sqrt(width * length), 0.05);
-    const double canyonBulk = std::min(bulkResistance(std::max(2.0 * canyonScale, 1.01), canyonScale, uCan, st), cap);
-    out.canyon = std::max(canyonBulk + rbs, out.roof * 1.05);
+    // 2026-12-08 公式统一（规范 §1.6）：Macdonald et al. (1998) 交错阵列 d、z0；λp = 建筑覆盖率，
+    // λf = 密度·高·(长 + 宽)/2（风向未知，两组立面平均）。原 d 用 4^(−λp)、z0 = 0.1h。
+    const double lambdaP = std::clamp(b.footprint(), 0.0, 0.99);
+    const double lambdaF = ue::frontalAreaIndex(b.density, b.width, b.length, hc);
+    const double displacement = ue::macdonaldDisplacement(hc, lambdaP);
+    const double roughness = ue::macdonaldRoughness(hc, lambdaP, lambdaF);
+    out.ustar = ue::frictionVelocity(wind, z - displacement, roughness, inverseObukhov);
+    // 屋顶风：参考风（含 w* 的有效风）按对数廓线（含 ψm）换到屋顶高度；街谷风：Masson U_can = (2/π)·exp(−h/4W)·U_top
+    // （U_top 取不含 w* 的参考风廓线，W 取建筑宽，TiRT 原样），再与场景 w* 合成 √(U_can² + w*²)——即 Masson 街谷的
+    // √(U_can² + w*²)，只是 w* 改用场景平均 H 的 Deardorff 值（规范 §1.3）。
+    out.roofWind = ue::roofWind(wind, z, hc, displacement, roughness, inverseObukhov);
+    const double uCan = ue::effectiveWind(
+        ue::massonCanyonWind(std::max({windSpeed, minWind, 0.01}), z, hc, width, displacement, roughness, inverseObukhov), wstar);
+    // 2026-12-08 公式统一（规范 §1.7）：路面不用 DOE-2，按 TEB 2002 走对数律 + Kanda kB⁻¹：从路面（z0 = 0.05 m，TEB 路面
+    // 粗糙度）到街谷风代表高度 h/2，风速 U_can；kB⁻¹ = Kanda 2007（显式覆盖 heatRoughnessKb > 0 时用覆盖值）。
+    const double canyonHeight = std::max(0.5 * hc, 1.01);
+    const double roadUstar = ue::frictionVelocity(uCan, canyonHeight, kRoadRoughness, inverseObukhov);
+    const double viscosity = ue::airKinematicViscosity(airTemperature, pressureHPa * 100.0);
+    const double roadKb = ue::heatRoughnessKb(ue::kKbKanda2007, kRoadRoughness, roadUstar, sceneSensible, density, viscosity,
+                                              s.heatRoughnessKb);
+    out.street = std::min(ue::bulkResistance(canyonHeight, kRoadRoughness, roadKb, uCan, inverseObukhov), cap);
+    // 屋面 / 墙面：DOE-2 h_c 依赖表面温度，由 surfaceResistance() 逐组分计算；这里给 ΔT = 0（纯强迫对流）的参考值供诊断。
+    out.roof = surfaceResistance(0.0, 1.0, out.roofWind, density, cap, ue::kExposureWindward);
+    out.wall = surfaceResistance(0.0, 0.0, uCan, density, cap, ue::kExposureAverage);
     const double lai = std::max(s.canopy.lai, 0.0);
     if (lai > 0.0) {
+        // 街道树：叶片路径（地面面积制，规范 §1.10）= 街谷湍流段（对数律、kB⁻¹ = 0：叶片的附加阻抗由边界层项给出）
+        // + 70/LAI·√(w/u)（规范 §1.9），叶处风速 U_can·e^(−0.5 LAI)（TiRT 原样）。
         const double leafWind = std::max(uCan * std::exp(-0.5 * lai), 0.05);
-        const double boundary = std::min(70.0 / lai * std::sqrt(std::max(leafWidth / leafWind, 1.0e-8)), cap);
-        out.leaf = out.canyon + boundary;
+        const double above = std::min(ue::bulkResistance(canyonHeight, kRoadRoughness, 0.0, uCan, inverseObukhov), cap);
+        const double boundary = ue::canopyLeafBoundaryResistance(leafWidth, leafWind, lai);
+        out.leaf = boundary <= cap ? ue::leafPathResistanceGround(above, lai, leafWidth, leafWind) : ue::soilPathResistance(above, cap, 0.0);
     }
     out.displacement = displacement;
     out.roughness = roughness;
@@ -531,14 +502,26 @@ UrbanResistances urbanResistances(const UrbanEnergySetup& s, double referenceHei
     return out;
 }
 
+// 2026-12-08 公式统一（规范 §1.7）：屋面 / 墙面的空气动力阻抗 ra = ρ cp / h_c，h_c = DOE-2（EnergyPlus 缺省）
+// h_n + R_f(√(h_n² + (aV^b)²) − h_n)，R_f = 1.52（MediumRough）；ΔT = T_surf − T_air，cosΣ：屋面 1、立面 0。
+// 上限取阻抗上限 maxResistance（缺省 400 s m-1，即 h_c ≥ ρcp/400），下限 1 s m-1。
+double surfaceResistance(double deltaT, double cosTilt, double wind, double density, double cap, int exposure)
+{
+    const double h = ue::doe2Convection(deltaT, cosTilt, wind, ue::kRoughnessMediumRough, exposure);
+    const double ra = h > 0.0 && std::isfinite(h) ? density * kCP / h : cap;
+    return std::clamp(std::min(ra, cap), 1.0, std::max(cap, 1.0));
+}
+
 double envelopeFlux(double surfaceTemperature, const std::vector<double>& profile, double dt, double conductivity,
-                    double capacity, double thickness, double indoor, int layers, std::vector<double>* next)
+                    double capacity, double thickness, double indoor, int layers, std::vector<double>* next,
+                    double indoorConvection)
 {
     layers = std::max(layers, 1);
     const double dz = std::max(thickness, 1.0e-3) / layers;
     std::vector<double> old(profile.begin(), profile.end());
     old.resize(layers + 1, indoor);
-    const std::vector<double> nodes = implicitProfile(old, surfaceTemperature, indoor, conductivity, capacity, dz, std::max(dt, 1.0));
+    const std::vector<double> nodes =
+        implicitProfile(old, surfaceTemperature, indoor, conductivity, capacity, dz, std::max(dt, 1.0), indoorConvection);
     if (next) *next = nodes;
     return conductivity * (nodes[0] - nodes[1]) / dz;
 }
@@ -548,7 +531,8 @@ void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup
     state.temperatures.fill(initial);
     state.inverseObukhov = 0.0;
     state.sceneSensible = 0.0;
-    // TiRT pipeline：屋顶剖面初值全部取地表初温，墙面剖面全部取室内温度（底边界始终为室内温度）。
+    // TiRT pipeline：屋顶剖面初值全部取地表初温，墙面剖面全部取室内温度。2026-12-08 公式统一（规范 §1.18）：
+    // 最后一个节点是内表面温度（Robin 边界，h_in = indoorConvection），不再固定为室内温度。
     for (int k = 0; k < 4; ++k)
         state.envelope[k].assign(setup.envelopeLayers + 1, k < 2 ? initial : setup.indoorTemperature);
     state.streetSun = SoilThermalState{};
@@ -591,22 +575,32 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
     const auto evaluate = [&](const std::array<double, 8>& t, double inverseObukhov, double sceneSensible, Flux& f) {
         const auto lw = urbanLongwave(s, forcing.longwave, t, sza, saa, litSurface, sigma);
         aero = urbanResistances(s, surface.referenceHeight, surface.height, surface.leafWidth, surface.aero.minWindSpeed,
-                                surface.aero.maxResistance, forcing.wind, ta, density, inverseObukhov, sceneSensible);
+                                surface.aero.maxResistance, forcing.wind, ta, density, inverseObukhov, sceneSensible, forcing.p);
+        const double cap = surface.aero.maxResistance > 0.0 ? surface.aero.maxResistance : std::numeric_limits<double>::infinity();
         f.sceneH = 0.0;
         for (int k = 0; k < 8; ++k) {
             const bool leaf = k >= 6;
             if (leaf && !leaves) { f.net[k] = f.sensible[k] = f.latent[k] = f.ground[k] = f.residual[k] = 0.0; continue; }
             const double incoming = sw.direct[k] + sw.diffuse[k] + lw[k];
-            const double ra = std::max(k < 2 ? aero.roof : leaf ? aero.leaf : aero.canyon, 1.0);
+            // 2026-12-08 公式统一（规范 §1.7）：屋面（V = 屋顶高度风，水平面按迎风）与墙面（V = U_can，风向未知取迎 / 背风平均）
+            // 用 DOE-2 h_c，随组分温度变化；路面对数律 + Kanda kB⁻¹；街道树叶片走地面面积制网络。
+            double raValue;
+            if (k < 2) raValue = surfaceResistance(t[k] - ta, 1.0, aero.roofWind, density, cap, ue::kExposureWindward);
+            else if (k < 4) raValue = surfaceResistance(t[k] - ta, 0.0, aero.canyonWind, density, cap, ue::kExposureAverage);
+            else raValue = leaf ? aero.leaf : aero.street;
+            const double ra = std::max(raValue, 1.0);
             f.ra[k] = ra;
             f.sensible[k] = density * kCP / ra * (t[k] - ta);
             if (leaf) {
                 const double par = k == 6 ? sw.parDirect + sw.parSun : sw.parShade;
-                const double rs = leafStomatalResistance(surface, t[k], par, forcing, surface.soilMoisture) / lai;
+                // 2026-12-08 公式统一（规范 §1.13）：Ball–Berry 自洽求解需要每单位叶面积的叶片水汽阻抗 LAI × ra。
+                const double rs = leafStomatalResistance(surface, t[k], par, forcing, surface.soilMoisture, ra * lai) / lai;
                 f.rs[k] = rs;
-                const double qi = saturationVapourPressure(t[k] - 273.15) * eToQ;
+                const double es = saturationVapourPressure(t[k] - 273.15);
+                const double qi = es * eToQ;
                 const double lambda = (2.501 - 0.002361 * (t[k] - 273.15)) * 1.0e6;
-                f.latent[k] = density / (ra + std::max(rs, 0.0)) * lambda * (qi - qa);
+                // 2026-12-08 公式统一（规范 §1.15）：凝露时绕过气孔阻抗。
+                f.latent[k] = density / ue::vapourResistance(ra, std::max(rs, 0.0), forcing.ea, es) * lambda * (qi - qa);
                 f.net[k] = lai * incoming - emissivity[k] * sigma * std::pow(t[k], 4.0) * 2.0 * lai;
                 f.ground[k] = 0.0;
             } else {
@@ -614,7 +608,7 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
                 f.net[k] = incoming - emissivity[k] * sigma * std::pow(t[k], 4.0);
                 if (k < 4) {
                     f.ground[k] = envelopeFlux(t[k], state.envelope[k], dt, conductivity[k], capacity[k], thickness[k],
-                                               s.indoorTemperature, s.envelopeLayers);
+                                               s.indoorTemperature, s.envelopeLayers, nullptr, s.indoorConvection);
                 } else {
                     const SoilThermalState& history = k == 4 ? state.streetSun : state.streetShade;
                     switch (surface.soilHeatMethod) {
@@ -641,7 +635,7 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
     double sceneSensible = state.sceneSensible;
     std::array<double, 8> best = t;
     double bestInverse = inverse, bestSensible = sceneSensible, bestScore = std::numeric_limits<double>::infinity();
-    const double buoyancy = -kKappa * 9.81 / (density * kCP * ta);
+    const double buoyancy = -kKappa * kGravity / (density * kCP * ta);
     const int maxIterations = std::max(surface.maxIterations, 1) * 2;
     Flux f;
     int iteration = 0;
@@ -660,12 +654,13 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
         for (int k = 0; k < 8; ++k) {
             if (k >= 6 && !leaves) continue;
             const double faces = k >= 6 ? 2.0 * lai : 1.0;
-            const double tt = std::clamp(t[k], 180.0, 380.0);
+            const double tt = std::clamp(t[k], kComponentTemperatureMin, kComponentTemperatureMax);  // 2026-12-08 参数统一：下限 180 → 175 K，与四组分牛顿括号相同
             double denominator = density * kCP / f.ra[k] + 4.0 * faces * emissivity[k] * sigma * tt * tt * tt + std::max(groundDerivative(k), 0.0);
             if (k >= 6) {
                 const double es = saturationVapourPressure(tt - 273.15);
-                const double slope = es * 2.3026 * 7.5 * 237.3 / std::pow(237.3 + tt - 273.15, 2.0);
-                denominator += density * (2.501 - 0.002361 * (tt - 273.15)) * 1.0e6 * eToQ * slope / (f.ra[k] + std::max(f.rs[k], 0.0));
+                const double slope = es * std::log(10.0) * 7.5 * 237.3 / std::pow(237.3 + tt - 273.15, 2.0);  // 2026-12-08: exact ln 10 (was 2.3026)
+                const double vapourPath = ue::vapourResistance(f.ra[k], std::max(f.rs[k], 0.0), forcing.ea, es);  // §1.15 凝露旁路
+                denominator += density * (2.501 - 0.002361 * (tt - 273.15)) * 1.0e6 * eToQ * slope / vapourPath;
             }
             if (!std::isfinite(f.residual[k]) || !std::isfinite(denominator) || !(denominator > 0.0)) continue;
             const double step = std::clamp(kNewtonRelax * f.residual[k] / denominator, -kMaxStep, kMaxStep);
@@ -712,7 +707,8 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
     state.sceneSensible = f.sceneH;
     for (int k = 0; k < 4; ++k) {
         std::vector<double> next;
-        envelopeFlux(t[k], state.envelope[k], dt, conductivity[k], capacity[k], thickness[k], s.indoorTemperature, s.envelopeLayers, &next);
+        envelopeFlux(t[k], state.envelope[k], dt, conductivity[k], capacity[k], thickness[k], s.indoorTemperature, s.envelopeLayers, &next,
+                     s.indoorConvection);
         state.envelope[k] = next;
     }
     advanceThermalState(t[4], state.streetSun, dt, street, surface.soilHeatMethod == SoilHeatMethod::Depth);

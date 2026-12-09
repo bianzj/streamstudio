@@ -729,7 +729,7 @@ double Pack::stepOf(const std::string& key) const
 
 // 作用：由需要的标准量（t2m、d2m 等）推出必须读取的通道键集合，只保留数据包里存在的通道。
 // 说明：d2m 依湿度类型可能还需要 ta 与气压；气压为海平面或无气压时需要地形 z；
-// strd 没有长波数据时退回 ta + 湿度（Brutsaert 参数化的输入）。
+// strd 没有长波数据时退回 ta + 湿度（晴空长波参数化的输入，2026-12-08 起 Prata）。
 std::vector<std::string> Pack::channelsFor(const std::vector<std::string>& variables) const
 {
     // 映射规则与站点源共用 forcingChannelKeys（forcing_resample.cpp）；这里只定义“通道存在”= 能解析到原始变量名。

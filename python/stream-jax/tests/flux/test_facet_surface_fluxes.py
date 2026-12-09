@@ -58,7 +58,7 @@ def shader_latent(arguments):
     bounded_c = np.clip(c, f(175.0) - f(273.15), f(380.0) - f(273.15))
     denominator = f(237.3) + bounded_c
     saturation = f(6.107) * np.power(f(10.), f(7.5) * bounded_c / denominator)
-    saturation_slope = saturation * f(2.3026) * f(7.5) * f(237.3) / np.power(denominator, f(2.))
+    saturation_slope = saturation * f(2.302585092994046) * f(7.5) * f(237.3) / np.power(denominator, f(2.))  # 2026-12-08 参数统一：精确 ln10（原 2.3026）
     heat = (f(2.501) - f(.002361) * c) * f(1e6)
     ratio = f(.6215469613259669)
     pressure = max(f(100.), pressure)
@@ -144,8 +144,8 @@ def test_facet_latent_gradients_within_branches(values):
     exact_temperature = derivative[0, 0]
     engine_slope = float(facet_latent(jnp.asarray(values))[1])
     if values == LE_INTERIOR:
-        # The native 2.3026 approximation is slightly above ln(10).
-        assert 0. < engine_slope - exact_temperature < 1e-3
+        # 2026-12-08 参数统一：引擎改用精确 ln10（原 2.3026 略大于 ln10），Newton 斜率与精确导数一致到差分误差。
+        np.testing.assert_allclose(engine_slope, exact_temperature, rtol=1e-6)
     elif values == LE_HUMID:
         np.testing.assert_array_equal(derivative[0], 0.)
         assert engine_slope > 0.

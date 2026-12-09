@@ -57,7 +57,7 @@ double forcingMaxGap(double maxGapHours, double stepHours);
 
 // Builds the standard quantities (t2m d2m sp u10 v10 ssrd strd skt swvl1 z) from the hourly channels of any source. `hourly`: channel key
 // (ta hum p u v speed dir sw lw skt swvl z) -> [hour][cell] SI values (fluxes in W m-2 of the hour); `constant`: [cell] values of time-invariant
-// channels. Humidity, pressure, wind and the Brutsaert longwave fallback follow docs/forcing-metadata.md 4.2-4.6; the wind factor and the air
+// channels. Humidity, pressure, wind and the clear-sky (Prata 1996, 2026-12-08) longwave fallback follow docs/forcing-metadata.md 4.2-4.6; the wind factor and the air
 // temperature shift of the height correction are applied. Output: name -> [hour][cell] floats ("z": [cell]).
 void standardiseQuantities(const ForcingMetadata& meta, const std::map<std::string, std::vector<double>>& hourly,
                            const std::map<std::string, std::vector<double>>& constant, size_t hours, size_t cells,

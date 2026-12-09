@@ -11,5 +11,7 @@ from streamjax.storage.lumped_body import lumped_body as lumped_core  # noqa: F4
 from streamjax.storage.soil import SoilResponse  # noqa: F401
 from streamjax.storage.soil import column as soil_response  # noqa: F401
 
-SOIL_EDGES = tuple(default_settings("fe")["param.soil.column_edges"])
+from streamjax.storage.soil import column_edges as _column_edges  # noqa: E402
+
+SOIL_EDGES = _column_edges()   # 2026-12-08 公式统一（规范 §1.17）：统一土柱（1 cm × 1.3 到 3 m，零通量）
 SOIL_LAYERS = len(SOIL_EDGES) - 1

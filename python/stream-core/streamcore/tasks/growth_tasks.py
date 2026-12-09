@@ -1192,7 +1192,11 @@ def stream_task(ctx):
         lai_path = write_single(f"lai_{tag}.tif", np.nan_to_num(out["lai"][i], nan=0.0), f"植被生长模块 LAI {d}")
         sm = out["soil_moisture"][i]
         sm = np.where(np.isfinite(sm), sm, float(np.nanmean(sm)) if np.isfinite(sm).any() else 0.25)
-        sm_path = write_single(f"soil_moisture_{tag}.tif", np.clip(sm, 0.01, 0.6), f"植被生长模块根区土壤水分 {d}")
+        # 2026-12-08 参数统一：写给 STREAM 的土壤水分截断 0.01–0.6 → 0.05–0.55（streamcore.unified_params.SOIL_MOISTURE_RANGE）；
+        # 大于 1 的值按百分数（÷100），与 STREAM 用户栅格同一规则
+        from streamcore.unified_params import SOIL_MOISTURE_RANGE
+        sm = np.where(np.isfinite(sm) & (sm > 1.0), sm / 100.0, sm)
+        sm_path = write_single(f"soil_moisture_{tag}.tif", np.clip(sm, *SOIL_MOISTURE_RANGE), f"植被生长模块根区土壤水分 {d}")
         # 植被参数栅格：不模拟的像元（branch 0）与无叶像元为 NaN，引擎对 NaN 按地类参数。
         simulated = branch > 0
         vegetation_paths = {}

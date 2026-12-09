@@ -89,9 +89,10 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
 //    }
 
     // 步骤 2：热参数缓冲（meshio->thermals）。即使工程没有热属性也必须创建
-    // 一个 300 K 占位元素：着色器静态声明并读取 thermalMaterials 绑定，空描述符
+    // 一个占位元素（305/295 K，2026-12-08 参数统一，原 300/300 K，与工程 JSON thermal 缺省一致）：
+    // 着色器静态声明并读取 thermalMaterials 绑定，空描述符
     // 是未定义行为。mappedId 未命中时返回 0，正好落在占位元素上。
-    const std::vector<Thermal> thermalFallback{ Thermal{ 300.0f, 300.0f } };
+    const std::vector<Thermal> thermalFallback{ Thermal{ 305.0f, 295.0f } };
     const auto& thermals = meshio->thermals.empty() ? thermalFallback : meshio->thermals;
     {
         VkCommandBuffer cmdBufSpectral = cmdGen.createCommandBuffer();

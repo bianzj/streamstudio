@@ -23,6 +23,8 @@ GAP_MIN = v22.TEMPERATURE_GAP_K[0] + v22.BOUND_MARGIN_K
 GAP_MAX = v22.TEMPERATURE_GAP_K[1] - v22.BOUND_MARGIN_K
 C1 = planck_c1 * 10000.0 / v20.WL**5
 C2 = planck_c2 / v20.WL
+# 2026-12-08 参数统一：Planck 常数改为 CODATA 2018、v20.WL 改为 10.5 µm。numba 把 C1、C2 冻结进 cache=True 的磁盘缓存，
+# 缓存按本文件的修改时间失效——本注释即用于让旧缓存（TiRT 常数、10.8 µm）失效。
 
 
 @njit(cache=True)

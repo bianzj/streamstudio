@@ -7,7 +7,7 @@
 //   3. ForcingMetadata：整份元数据（时间、网格、站点、变量、高度订正、空间插值）
 //   4. 预设：era5、era5-land、gldas-noah-*、station-csv（forcingPresetNames / forcingPresetJson）
 //   5. 解析与校验：parseForcingMetadata、resolveForcingMetadata、checkForcingAgainstNames
-//   6. 换算函数：单位表、水汽压/露点、气压/海拔、Brutsaert 晴空长波
+//   6. 换算函数：单位表、水汽压/露点、气压/海拔、晴空长波回退（Prata / Swinbank）
 // 数据流：预设名/JSON 文件/内联 JSON → ForcingMetadata → era5.cpp 与 station_source.cpp 按其读取并
 //   标准化为 t2m d2m sp u10 v10 ssrd strd（可选 skt swvl1 z）→ pixel_forcing → EB
 // 约定：标准量采用 ERA5 命名与 SI 单位；水汽压 hPa，气压 Pa，气温 K；
@@ -106,7 +106,7 @@ struct ForcingMetadata {
     std::string windConvention = "from";          // from | to
     double windHeight_m = 10.0;
     bool windHeightDeclared = false;
-    std::string longwaveFallback = "none";        // none | brutsaert
+    std::string longwaveFallback = "none";        // none | brutsaert（键名沿用；2026-12-08 起公式为 Prata 1996）
     // height correction
     std::string windMode = "log", temperatureMode = "none";
     double windTargetHeight_m = 10.0, temperatureTargetHeight_m = 2.0, roughness_m = 0.03, lapseRatePerM = 0.0065;
@@ -158,7 +158,8 @@ double forcingVapourPressureFromSpecific(double q, double pressurePa);   // hPa
 double forcingVapourPressureFromMixingRatio(double r, double pressurePa);  // hPa
 double forcingPressureFromAltitude(double altitudeM);    // Pa, standard atmosphere
 double forcingPressureFromSeaLevel(double seaLevelPa, double altitudeM, double airTemperatureK);  // Pa
-double forcingBrutsaertLongwave(double airTemperatureK, double vapourPressureHPa);  // W m-2
+// 2026-12-08 公式统一（规范 §1.11）：晴空长波回退 Prata 1996（有水汽压）/ Swinbank（水汽压非有限），原 Brutsaert 1975。
+double forcingClearSkyLongwave(double airTemperatureK, double vapourPressureHPa);  // W m-2
 // Channel of a standard quantity name (t2m, d2m, sp, u10, v10, ssrd, strd, skt, swvl1, z) as used by readers.
 bool forcingStandardQuantity(const std::string& name);
 

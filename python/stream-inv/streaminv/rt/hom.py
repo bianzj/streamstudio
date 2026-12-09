@@ -45,7 +45,8 @@ class Hom():
 
     ### optical and thermal variables
     number_band = 1
-    emissivity_leaf = np.asarray([0.985])
+    # 2026-12-08 参数统一：缺省叶片发射率 0.985 → 0.975（classes.json 1 − reflTir；streamcore.unified_params.LEAF_EMISSIVITY）
+    emissivity_leaf = np.asarray([0.975])
     emissivity_soil = np.asarray([0.955])
 
     temperature_leaf_sunlit = np.asarray([303])

@@ -32,13 +32,12 @@ def normalise_smc(smc, *, variant="fe", settings=None):
 def bsm(params, tab, *, variant="fe", settings=None):
     """BSM soil reflectance. ``params = [B, lat, lon, SMC]`` -> reflectance (nλ,).
 
-    ``SMC`` is a volumetric fraction. At or below ``param.bsm.dry_threshold`` (5 %) both engines keep the dry spectrum.
-    STREAM applies a truncated water-film mixture and caps the moisture at its wet threshold (55 % by default).
+    ``SMC`` is a volumetric fraction (values above 1 are percent). All engines use the SCOPE soilwat water-film
+    mixture (k = 1..6 Poisson films, two-way film transmittance) with SMC clipped to [0.05, 0.55] (规范 §1.12).
     """
     s = resolve(variant, settings, VARIANTS, "bsm")
-    if variant == "st":
-        return _bsm_st(params, tab, s)
-    return _bsm_hs(params, tab, s["const.pi_engine"], s["param.bsm.dry_threshold"], s["param.bsm.smc_peak"])
+    # 2026-12-08 公式统一（规范 §1.12）：SCOPE soilwat（st optics.cpp）为唯一实现，fe/ve 不再用旧闭式（单程 tw、Radd 不含 tw）
+    return _bsm_st(params, tab, s)
 
 
 def _dry_spectrum(params, tab, pi_engine):
@@ -52,6 +51,8 @@ def _dry_spectrum(params, tab, pi_engine):
 
 
 def _bsm_hs(params, tab, pi_engine, dry_threshold, smc_peak):
+    """Former stream-engine closed form (one-way tw, Radd without tw). 2026-12-08 公式统一（规范 §1.12）后不再被
+    :func:`bsm` 调用，只保留作旧结果对照。"""
     """Mix dry and wetted soil reflectance on the native stream-engine spectral grid."""
     rdry = _dry_spectrum(params, tab, pi_engine)
     smc = jnp.clip(params[3], 0.0, 1.0)
@@ -71,7 +72,8 @@ def _bsm_st(params, tab, s):
     """Sum STREAM's truncated film mixture over the shared solar grid."""
     dry = _dry_spectrum(params, tab, s["const.pi_engine"])
     dry_threshold = s["param.bsm.dry_threshold"]
-    moisture = jnp.clip(params[3], dry_threshold, s["param.bsm.wet_threshold"])
+    smc = jnp.where(params[3] > 1.0, params[3] / 100.0, params[3])
+    moisture = jnp.clip(smc, dry_threshold, s["param.bsm.wet_threshold"])
     mu = (moisture - dry_threshold) / s["param.bsm.smc_peak"]
     back = 1.0 - (1.0 - dry) * (dry * tab.ratio_tav + 1.0 - dry)
 

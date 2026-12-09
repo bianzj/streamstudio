@@ -7,11 +7,12 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from streamjax.aero.resistance import free_convection
 from streamjax.core.settings import resolve
+from streamjax.aero.voxel import voxel_doe2_exchange
 from streamjax.flux.latent import _latent_slope_engine_ve, _latent_ve
 from streamjax.flux.sensible import _sensible_fe
 from streamjax.flux.soil_resistance import histream_soil_surface
+from streamjax.physics import unified_exchange as ue
 from streamjax.flux.surface_state import SurfaceState, surface_state
 from streamjax.flux.vapor import _saturation_st
 from streamjax.flux.water_evap import water_evap
@@ -31,6 +32,9 @@ class VoxelSurface(NamedTuple):
     rel_depth: jnp.ndarray = 0.0
     evaporation_coefficient: jnp.ndarray = 1.0
     heat_source: jnp.ndarray = 0.0
+    # 2026-12-08 公式统一（规范 §1.14）：土壤 rss 用 Sellers(θ, θs)（材质 rssMethod 缺省 "sellers"）；False = 材质常数 rss
+    sellers: jnp.ndarray = False
+    saturated_moisture: jnp.ndarray = 0.45
 
 
 class VoxelForcing(NamedTuple):
@@ -47,8 +51,15 @@ class VoxelForcing(NamedTuple):
     reference_temperature: jnp.ndarray | None = None
     sensible_conductance: jnp.ndarray | None = None
     exchange_resistance: jnp.ndarray | None = None
-    free_convection: jnp.ndarray = True
+    free_convection: jnp.ndarray = True  # 2026-12-08 公式统一（规范 §1.3）：Kondo–Ishida 已删除，此字段只为兼容保留、不再生效
     most: jnp.ndarray = False
+    # 2026-12-08 公式统一收尾（规范 §1.7）：固体（building，非枝干）的 DOE-2 按每个受光/阴影状态的 ΔT 求 h 与斜率
+    # （fluid_coupling.glsl surfaceExchangeRaa / voxelDoe2Coefficient）：solid_wind = 面心局地风 V（m s⁻¹，None = 用
+    # aero_resistance），cos_tilt = cosΣ，roughness = R_f，convective_scale = 材质 convectiveScale
+    solid_wind: jnp.ndarray | None = None
+    cos_tilt: jnp.ndarray = 1.0
+    roughness: jnp.ndarray = 1.52
+    convective_scale: jnp.ndarray = 1.0
 
 
 class VoxelRadiation(NamedTuple):
@@ -119,14 +130,15 @@ def _leaf_state(state, surface, f, r, method, iteration, mode, s):
     leaf = surface.leaf
     temperature = state.temperature
     if method == 0:
-        co2, es = state.gas.co2_ppm, state.gas.vapor_pressure
-        shaded_vapor = jnp.where(jnp.isfinite(es[..., 1]) & (es[..., 1] > 0.0), es[..., 1], f.vapor_pressure)
-        shaded = _collatz_ve(leaf, temperature[..., 1], r.diffuse_par, shaded_vapor, f.pressure, surface.rel_depth,
-                             co2[..., 1], f.density, f.oxygen, s)
+        # 2026-12-08 公式统一（规范 §1.13）：统一自洽 Ball–Berry，环境量用局地空气 ea、局地 CO2（Ca），
+        # gb = 每片叶整条阻抗（每面阻抗 / 2）；不再用外部迭代的叶面 es/cs
+        boundary = 0.5 * jnp.maximum(f.aero_resistance, s["param.aero.raa_min"])
+        shaded = _collatz_ve(leaf, temperature[..., 1], r.diffuse_par, f.vapor_pressure, f.pressure, surface.rel_depth,
+                             f.co2_ppm, f.density, f.oxygen, s, boundary)
         sunlit = _sunlit_classes_ve(leaf, temperature[..., 0], r.diffuse_par, r.direct_par,
                                    r.diffuse_shortwave + r.diffuse_longwave, r.direct_shortwave + r.direct_longwave,
                                    f.temperature, f.vapor_pressure, f.pressure, f.density, f.aero_resistance,
-                                   surface.emissivity, surface.rel_depth, co2[..., 0], state.resistance[..., 0],
+                                   surface.emissivity, surface.rel_depth, f.co2_ppm, state.resistance[..., 0],
                                    f.oxygen, s)
         photosynthesis = jax.tree.map(lambda sun, shade: jnp.stack((sun, shade), axis=-1), sunlit, shaded)
         resistance = photosynthesis.resistance
@@ -134,11 +146,13 @@ def _leaf_state(state, surface, f, r, method, iteration, mode, s):
             resistance = voxel_stomatal_relaxation(resistance, state.resistance, iteration, settings=s)
     else:
         par = jnp.broadcast_arrays(r.diffuse_par + r.direct_par, r.diffuse_par)
-        rh = jnp.clip(state.gas.vapor_pressure / _saturation_st(temperature, s), 0.0, 1.0)
+        rh = jnp.clip(_state_axis(f.vapor_pressure) / _saturation_st(temperature, s), 0.0, 1.0)
         oxygen = None if f.oxygen is None else _state_axis(f.oxygen)
         gross, net, ci, resistance = farquhar(
             jax.tree.map(_state_axis, leaf), temperature, jnp.stack(par, axis=-1), rh, _state_axis(f.pressure),
-            _state_axis(surface.rel_depth), state.gas.co2_ppm, _state_axis(f.density), oxygen=oxygen,
+            _state_axis(surface.rel_depth), _state_axis(f.co2_ppm), _state_axis(f.density), oxygen=oxygen,
+            vapor_pressure=_state_axis(f.vapor_pressure),
+            boundary_resistance=_state_axis(0.5 * jnp.maximum(f.aero_resistance, s["param.aero.raa_min"])),
             variant="ve", settings=s)
         valid = jnp.isfinite(gross) & jnp.isfinite(net) & jnp.isfinite(ci) & jnp.isfinite(resistance)
         photosynthesis = VoxelPhotosynthesis(gross, net, ci, resistance, valid)
@@ -152,8 +166,10 @@ def _leaf_state(state, surface, f, r, method, iteration, mode, s):
 def _nonleaf_state(temperature, surface, forcing, material, s):
     resistance, dry = surface.surface_resistance, False
     if material in ("soil", "building"):
-        top = histream_soil_surface(forcing.soil_moisture, surface.soil_reference_moisture, resistance, settings=s)
-        resistance, dry = top.resistance, top.dry
+        top = histream_soil_surface(forcing.soil_moisture, surface.soil_reference_moisture, resistance,
+                                    method="constant", settings=s)
+        sellers = ue.sellers_soil_resistance(top.moisture, surface.saturated_moisture, xp=jnp)
+        resistance, dry = jnp.where(jnp.asarray(surface.sellers, dtype=bool), sellers, top.resistance), top.dry
     elif material == "water":
         resistance = jnp.maximum(0.0, resistance)
     zero = jnp.zeros_like(temperature)
@@ -167,9 +183,9 @@ def _fluxes(temperature, surface, f, radiation, storage, photosynthesis, dry, ma
     reference = f.temperature
     if f.reference_temperature is not None:
         reference = jnp.where(jnp.isfinite(f.reference_temperature), f.reference_temperature, reference)
-    aero, extra = free_convection(_state_axis(f.aero_resistance), temperature - _state_axis(reference),
-                                  _state_axis(f.most), variant="ve",
-                                  applies=_state_axis(f.free_convection) & (not is_leaf), settings=s)
+    # 2026-12-08 公式统一（规范 §1.3）：Kondo–Ishida 自由对流已删除；对流增强由 aero 的 U_eff = hypot(U, w*) 计入
+    aero = jnp.broadcast_to(jnp.maximum(_state_axis(f.aero_resistance), s["param.aero.raa_min"]), temperature.shape)
+    extra = jnp.zeros_like(aero)
     if f.exchange_resistance is not None:
         resistance = _state_axis(f.exchange_resistance)
         override = jnp.isfinite(resistance) & (resistance > 0.0)
@@ -178,6 +194,16 @@ def _fluxes(temperature, surface, f, radiation, storage, photosynthesis, dry, ma
     rho_cp = density * s["const.cp_air"]
     conductance = rho_cp / aero
     h_slope = conductance + rho_cp * extra
+    if material == "building" and f.solid_wind is not None:
+        h_doe2, slope_doe2 = voxel_doe2_exchange(temperature - _state_axis(reference), _state_axis(f.cos_tilt),
+                                                 _state_axis(f.solid_wind), _state_axis(f.roughness),
+                                                 _state_axis(f.convective_scale), settings=s)
+        doe2_on = jnp.broadcast_to(_state_axis(jnp.asarray(f.solid_wind) > 0.0), temperature.shape)
+        no_override = True if f.exchange_resistance is None else ~override
+        doe2_on = doe2_on & no_override
+        conductance = jnp.where(doe2_on, h_doe2, conductance)
+        h_slope = jnp.where(doe2_on, slope_doe2, h_slope)
+        aero = jnp.where(doe2_on, jnp.maximum(rho_cp / h_doe2, s["param.aero.raa_min"]), aero)
     if f.sensible_conductance is not None:
         explicit = _state_axis(f.sensible_conductance)
         override = jnp.isfinite(explicit) & (explicit > 0.0)
@@ -192,7 +218,7 @@ def _fluxes(temperature, surface, f, radiation, storage, photosynthesis, dry, ma
     else:
         latent = _latent_ve(temperature, density, pressure, vapor, aero, rs_face, s)
         le_slope = _latent_slope_engine_ve(temperature, density, pressure, aero, rs_face, s)
-        active = ~_state_axis(dry) & (material != "building")
+        active = jnp.broadcast_to(material != "building", latent.shape)   # 干土截断已删除（规范 §1.14）
         latent, le_slope = jnp.where(active, latent, 0.0), jnp.where(active, le_slope, 0.0)
 
     def paired_radiation(diffuse, direct):

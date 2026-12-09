@@ -90,13 +90,12 @@ float proceduralSkyReflectance(float wavelength, vec3 direction)
   return clamp(mix(clearSky, 0.82, cloud), 0.0, 0.95);
 }
 
-// 作用：程序化天空的热红外亮温（K）：晴空温度 + 地平线增温（最多 8 K）+ 云（+22 K）。
+// 作用：天空像元的热红外亮温（K）。
+// 2026-12-08 公式统一（规范 §1.11）：删除程序化角度项（地平线增温 8(1−cosθ) 与云 +22·云量），改为各向同性 T_sky。
+//   调用方传入的 T_sky：VoxelEB 有气象时为 (L↓/σ)^¼（与能量平衡同一 Rli），RT 模式为工程 skyTemperature。
 float proceduralSkyTemperature(vec3 direction, float clearSkyTemperature)
 {
-  vec3 d = normalize(direction);
-  float cloud = proceduralSkyCloudAmount(d);
-  float horizonWarmth = 8.0 * (1.0 - clamp(d.y, 0.0, 1.0));
-  return clearSkyTemperature + horizonWarmth + cloud * 22.0;
+  return clearSkyTemperature;
 }
 
 
@@ -187,18 +186,22 @@ float hitAabb(const AllAabb aabb, const Ray r)
 //--------------------------------------------------------------------------------------------
 // 作用：Tetens 公式求饱和水汽压 es = 6.107·10^(7.5T/(237.3+T))，单位 hPa。
 // 说明：T 为摄氏温度（上方原注释的“300K”只是示例标题，待核对）。
+// 2026-12-08 参数统一：温度先限幅到统一的 175–380 K（−98.15–106.85 °C），与 FacetEB energy_math.glsl、
+//   facetrtcore.cpp、fluid_coupling.glsl 的饱和水汽压限幅一致（原不限幅）。
 float es_fun(float T)
 {
     float a = 7.5;
     float b = 237.3;
+    T = clamp(T, 175.0 - 273.15, 380.0 - 273.15);
     float temp = a*T/(b+T);
     return 6.107*pow(10,temp);
 }
 // 作用：饱和水汽压对温度的斜率 des/dT = es·ln10·7.5·237.3/(237.3+T)²（hPa K-1，T 为 °C）。
+// 2026-12-08 参数统一：ln10 由近似 2.3026 改为精确值。
 //slope of the saturated pressure function
 float s_fun(float es, float T)
 {
-    return es*2.3026*7.5*237.3/((237.3+T)*(237.3+T));
+    return es*2.302585093*7.5*237.3/((237.3+T)*(237.3+T));
 }
 
 
@@ -426,18 +429,20 @@ float Emissivity_Hapke(float cosTheta, float w, float K)
 
 
 //--------------------------------------------------------------------------------------------
-// 模块：Stefan-Boltzmann 及其反函数。σT⁴ 写成 (T/100)⁴·ε·5.6704，避免 T⁴ 在 float 中过大；
+// 模块：Stefan-Boltzmann 及其反函数。σT⁴ 写成 (T/100)⁴·ε·σ·1e8，避免 T⁴ 在 float 中过大；
 //       输出 W m-2，反函数 Inv_Stefen_Boltzmann 由辐射 rad 与发射率反求温度 K（函数名拼写保持原样）。
+//       2026-12-08 参数统一：σ 由 5.6704e-8 改为 CODATA 2018 的 5.670374419e-8（与 global.glsl SIGMASB、
+//       physical_constants.h kStefanBoltzmann 同值；此前发射项与牛顿导数里的 SIGMASB 不一致）。
 //  From temperature to radiance T i.e. 300 K
 //--------------------------------------------------------------------------------------------
 float Stefen_Boltzmann(float T,float emis)
 {
-    return T/100*T/100*T/100*T/100*emis*5.6704;
+    return T/100*T/100*T/100*T/100*emis*5.670374419;
 }
 
 float Inv_Stefen_Boltzmann(float rad, float emis)
 {
-    return pow(rad / emis /5.6704 , 0.25) * 100;
+    return pow(rad / emis /5.670374419 , 0.25) * 100;
 }
 
 //-------------------------------------------------------------------------------------------------
@@ -1793,99 +1798,66 @@ vec2 sunlitStateTransfer(vec2 values, float pOld, float pNew)
     return values;
 }
 
-// 模块：Soilheatflux —— 土壤一维隐式热传导（有限体积，8 个节点深度 0–1 m），输出地表土壤热通量 G。
-// 输入：上一时刻温度 Tprofile、含水量 Mprofile、地表温度 Tsi、下边界温度、步长 dtime、土壤热参数；
-// 输出：G（向下为正，W m-2）与新时刻温度 T[]。温度用摄氏度。
-// Implicit, conservative finite-volume conduction on a nonuniform nodal grid.
-// Temperatures are Celsius; G is positive downward [W m-2].  cs [J kg-1 K-1]
-// and rhos [kg m-3] give the bulk volumetric capacity of the soil at the
-// material's own moisture SMC (referenceMoisture), as in FacetEB, VoxelEB
-// method 1 and SCOPE (GAM = sqrt(cs rhos lambdas)); only a local moisture that
-// differs from SMC (terrain soil water) adds/removes pore-water capacity, the
-// same reference convention as the local rss scaling.  Until 2026-11-23 the
-// whole SMC was added on top of cs*rhos, double counting the water (built-in
-// loam: C 2.12e6 -> 3.17e6 J m-3 K-1).
-void Soilheatflux(in float Tprofile[TLASTNUM], in float Mprofile[TLASTNUM], float Tsi,
-                  float lowerBoundaryTemperature, inout float G,
-                  inout float T[TLASTNUM], float dtime,
+// 模块：Soilheatflux —— 土壤方法 2 的一维隐式热传导，输出地表土壤热通量 G（向下为正，W m-2）与新土柱温度。
+// 2026-12-08 公式统一（规范 §1.17）：网格改为与 STREAM depth、FacetEB 方法 2 相同的共用土柱
+//   （stream::unified::soilColumnLayers：顶层 1 cm，逐层 ×1.3，到 3 m，共 SOIL_COLUMN_LAYERS = 17 个单元，
+//   最后一层并入余量），单元中心有限体积，上边界为地表温度 Tsi（到首单元中心半层距离），下边界零通量
+//   （与 FacetEB energyphysics.h soilResponse 同一离散）。原为 8 个节点 0–1 m、底部 Dirichlet（Tsoil）、地表半格储热。
+//   Tprofile/T 为 17 个单元中心温度（°C）；G = k/(½Δz₀)·(Tsi − T₀_new)。
+// 容量：cs·rhos（Johansen 时调用方已换成随含水量的 C，并令 referenceMoisture = 局部含水量）
+//   + 4.186e6·(局部含水量 − 参考含水量)（constant 方法下偏离材质 SMC 的孔隙水；2026-12-08 公式统一 §1.16：
+//   水的体积热容 4.195e6 → 4.186e6）。
+float soilColumnThickness(int i)
+{
+    if (i < SOIL_COLUMN_LAYERS - 1) return 0.01 * pow(1.3, float(i));
+    float total = 0.0;
+    for (int k = 0; k < SOIL_COLUMN_LAYERS - 1; ++k) total += 0.01 * pow(1.3, float(k));
+    return 3.0 - total;
+}
+
+void Soilheatflux(in float Tprofile[SOIL_COLUMN_LAYERS], float moisture, float Tsi,
+                  inout float G, inout float T[SOIL_COLUMN_LAYERS], float dtime,
                   float cs, float rhos, float lambdas, float saturatedWater,
                   float referenceMoisture)
 {
-    // 步骤 1：节点深度（m，共 TLASTNUM=8 个，需与 TLASTNUM 一致）；时间步至少 1 s；
-    //         各节点容量 = 干土体积热容 + 4.195e6·(局部含水量 - 参考含水量)，下限 1，
-    //         只有偏离材料自身 SMC 的那部分水会增减热容（避免重复计水，见上方原注释）。
-    float depth[] = {0.0, 0.02, 0.04, 0.10, 0.20, 0.40, 0.60, 1.0};
     float timestep = max(dtime, 1.0);
-    float conductivity = max(lambdas, 0.0);
-    float bulkCapacity = max(cs, 0.0) * max(rhos, 0.0);
-    float referenceWater = soilMoistureFraction(referenceMoisture, saturatedWater);
-    float capacity[TLASTNUM];
-    float TA[TLASTNUM], TB[TLASTNUM], TC[TLASTNUM], TD[TLASTNUM];
-    for(int i = 0; i < TLASTNUM; ++i)
+    float conductivity = max(lambdas, 1.0e-6);
+    float capacity = max(max(cs, 0.0) * max(rhos, 0.0) + 4.186e6 *
+        (soilMoistureFraction(moisture, saturatedWater) - soilMoistureFraction(referenceMoisture, saturatedWater)), 1.0);
+    float dz[SOIL_COLUMN_LAYERS];
+    for (int i = 0; i < SOIL_COLUMN_LAYERS; ++i) dz[i] = soilColumnThickness(i);
+    // 三对角：diag·T_i − up_i·T_{i−1} − down_i·T_{i+1} = storage·Told_i（+ 首单元的 up·Tsi）。
+    float P[SOIL_COLUMN_LAYERS], Q[SOIL_COLUMN_LAYERS];
+    float topConductance = conductivity / (0.5 * dz[0]);
+    for (int i = 0; i < SOIL_COLUMN_LAYERS; ++i)
     {
-        capacity[i] = max(bulkCapacity + 4.195e6 *
-            (soilMoistureFraction(Mprofile[i], saturatedWater) - referenceWater), 1.0);
-    }
-    // 步骤 2：组装三对角方程：首节点（地表）与末节点（1 m）为 Dirichlet 边界（Tsi、下边界温度），
-    //         内部节点为后向欧拉：storage·(T-Told) = TB·(T+ - T) - TC·(T - T-)。
-    for(int k = 0; k < TLASTNUM; ++k)
-    {
-        if(k == 0 || k == TLASTNUM - 1)
-        {
-            TA[k] = 1.0;
-            TB[k] = 0.0;
-            TC[k] = 0.0;
-            TD[k] = k == 0 ? Tsi : lowerBoundaryTemperature;
+        float up = i == 0 ? topConductance : conductivity / (0.5 * (dz[i - 1] + dz[i]));
+        float down = i + 1 < SOIL_COLUMN_LAYERS ? conductivity / (0.5 * (dz[i] + dz[i + 1])) : 0.0;
+        float storage = capacity * dz[i] / timestep;
+        float rhs = storage * Tprofile[i] + (i == 0 ? up * Tsi : 0.0);
+        float diagonal = storage + up + down;
+        if (i > 0) {
+            diagonal -= up * P[i - 1];
+            rhs += up * Q[i - 1];
         }
-        else
-        {
-            float volumeWidth = 0.5 * (depth[k + 1] - depth[k - 1]);
-            float storageRate = capacity[k] * volumeWidth / timestep;
-            TB[k] = conductivity / (depth[k + 1] - depth[k]);
-            TC[k] = conductivity / (depth[k] - depth[k - 1]);
-            TA[k] = storageRate + TB[k] + TC[k];
-            TD[k] = storageRate * Tprofile[k];
-        }
+        P[i] = down / diagonal;
+        Q[i] = rhs / diagonal;
     }
-
-    // 步骤 3：Thomas 算法（追赶法）：向前消元得 P、Q，再向后回代求各节点新温度。
-    float P[TLASTNUM], Q[TLASTNUM];
-    P[0] = TB[0] / TA[0];
-    Q[0] = TD[0] / TA[0];
-    for(int i = 1; i < TLASTNUM; ++i)
-    {
-        float denominator = TA[i] - TC[i] * P[i - 1];
-        P[i] = TB[i] / denominator;
-        Q[i] = (TD[i] + TC[i] * Q[i - 1]) / denominator;
-    }
-    T[TLASTNUM - 1] = Q[TLASTNUM - 1];
-    for(int i = TLASTNUM - 2; i >= 0; --i)
-    {
-        T[i] = P[i] * T[i + 1] + Q[i];
-    }
-
-    // 步骤 4：G = 表层半格的储热变化率 + 向第一内部节点的传导通量（向下为正）。
-    // Surface half-cell storage plus conduction into the first interior cell.
-    // Telescoping the interior balances gives the identical quantity as total
-    // column storage plus conduction through the prescribed 1 m boundary.
-    float surfaceStorage = capacity[0] * 0.5 * (depth[1] - depth[0]) *
-        (T[0] - Tprofile[0]) / timestep;
-    G = surfaceStorage + conductivity * (T[0] - T[1]) /
-        (depth[1] - depth[0]);
+    T[SOIL_COLUMN_LAYERS - 1] = Q[SOIL_COLUMN_LAYERS - 1];
+    for (int i = SOIL_COLUMN_LAYERS - 2; i >= 0; --i) T[i] = P[i] * T[i + 1] + Q[i];
+    G = topConductance * (Tsi - T[0]);
 }
 
-// 作用：dG/dTsurf —— 因系统对地表温度线性，用“上一时刻温度为 0、地表温度为 1”的单位响应得到，
+// 作用：dG/dTsurf —— 系统对地表温度线性，用“上一时刻温度为 0、地表温度为 1”的单位响应得到，
 //       与 Soilheatflux 使用完全相同的容量、网格与时间步（供牛顿迭代的斜率）。
-// The conduction system is linear in surface temperature.  A unit response
-// uses exactly the same capacities, grid and timestep as the flux evaluation.
-float soilHeatFluxSurfaceDerivative(in float Mprofile[TLASTNUM], float dtime,
+float soilHeatFluxSurfaceDerivative(float moisture, float dtime,
                                    float cs, float rhos, float lambdas,
                                    float saturatedWater, float referenceMoisture)
 {
-    float previous[TLASTNUM], response[TLASTNUM];
-    for(int i = 0; i < TLASTNUM; ++i) previous[i] = 0.0;
+    float previous[SOIL_COLUMN_LAYERS], response[SOIL_COLUMN_LAYERS];
+    for(int i = 0; i < SOIL_COLUMN_LAYERS; ++i) previous[i] = 0.0;
     float derivative = 0.0;
-    Soilheatflux(previous, Mprofile, 1.0, 0.0, derivative, response, dtime,
+    Soilheatflux(previous, moisture, 1.0, derivative, response, dtime,
                  cs, rhos, lambdas, saturatedWater, referenceMoisture);
     return derivative;
 }

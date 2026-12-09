@@ -2,7 +2,7 @@
 // 文件：heat_conduction.h
 // 功能：土壤热状态结构与地表热通量接口的声明（实现见 heat_conduction.cpp）
 // 主要内容：
-//   1. SoilThermalState：7 h 表面温度历史与 2 m 土柱剖面（以及 G(T) 线性化缓存）
+//   1. SoilThermalState：7 h 表面温度历史与 3 m 土柱剖面（2026-12-08 公式统一，规范 §17；以及 G(T) 线性化缓存）
 //   2. ThermalMaterial：导热率、体积热容与热惰性
 //   3. surfaceHeatFlux(T)：历史卷积法（surface）；depthHeatFlux：土柱法（depth）
 //   4. initializeColumn / advanceThermalState：初始化与逐步推进
@@ -17,7 +17,7 @@
 
 namespace stream {
 
-// Thermal state of one soil surface: 7 h surface-temperature memory and the 2 m soil column.
+// Thermal state of one soil surface: 7 h surface-temperature memory and the 3 m soil column.
 struct SoilThermalState {
     std::vector<double> history;    // newest first, previous steps only
     std::vector<double> intervals;  // newest first durations between history entries
@@ -45,7 +45,7 @@ T surfaceHeatFluxT(const T& temperature, const SoilThermalState& state, double d
 // Finite-volume soil column flux: top-layer conduction plus half-layer storage [W m-2].
 double depthHeatFlux(double temperature, const SoilThermalState& state, double dtSeconds, const ThermalMaterial& material);
 
-// Initialise the 2 m column from ERA5 soil temperatures: surface skin, level 1 (0-7 cm) at 3.5 cm and
+// Initialise the 3 m column from ERA5 soil temperatures: surface skin, level 1 (0-7 cm) at 3.5 cm and
 // level 2 (7-28 cm) at 17.5 cm, held constant below. Linear in depth between those anchors.
 void initializeColumn(std::vector<double>& profile, double surface, double level1, double level2);
 

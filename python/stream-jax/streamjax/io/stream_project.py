@@ -224,9 +224,19 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
         settings["param.leaf.o2_permil"] = float(atmosphere["o2"])
     if eb:
         # 2026-12-03 (engine 2.2.0): sellers / moisture by default; a value without a method keeps "constant" (config.cpp).
+        # 2026-12-08: without energy.soilResistance the method comes from the class table (soil.resistance, default
+        # sellers; a class ground block with surfaceResistance is constant), as the engine now does (pixeleb.cpp).
         given = energy.get("soilResistance") or {}
-        default_method = "constant" if ("value" in given and "method" not in given) else "sellers"
-        resistance = given.get("method", default_method) if soil else "constant"
+        own_ground = item.get("ground") or {}
+        class_method = ("constant" if "surfaceResistance" in own_ground or soils.get("resistance", "sellers") == "constant"
+                        else "sellers")
+        if "method" in given:
+            default_method = given["method"]
+        elif "value" in given:
+            default_method = "constant"
+        else:
+            default_method = class_method
+        resistance = default_method if soil else "constant"
         settings.update({"method.soil_resistance": resistance, "method.soil_heat": energy.get("soilHeatMethod", "surface"),
                          "method.soil_thermal": energy.get("soilThermal", "moisture") if soil else "constant",
                          "method.temperature_method": energy.get("temperatureMethod", "robust")})
@@ -243,7 +253,10 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
     s = _settings(s, settings)
     pathway = {"C3": 3, "C4": 4}.get(photo.get("pathway"), 0)
     defaults = stream_leaf_params(pathway=pathway, settings=s)
-    leaf = defaults._replace(vcmax25=float(photo.get("vcmax", 0.0)), ball_berry_slope=float(photo.get("ballBerrySlope", defaults.ball_berry_slope)),
+    # 2026-12-08 参数统一：地类缺 photosynthesis.vcmax 时，C3 / C4 回退 class_defaults.vcmax25（60），光合途径 none 仍为 0（无气孔），
+    # 与引擎 classes.cpp 一致（原一律回退 0）。
+    vcmax_fallback = defaults.vcmax25 if pathway in (3, 4) else 0.0
+    leaf = defaults._replace(vcmax25=float(photo.get("vcmax", vcmax_fallback)), ball_berry_slope=float(photo.get("ballBerrySlope", defaults.ball_berry_slope)),
                              g0_mol=float(energy.get("stomatalG0", defaults.g0_mol)),
                              respiration_ratio=float(photo.get("respiration", defaults.respiration_ratio)),
                              stress=float(photo.get("stress", defaults.stress)),
@@ -251,28 +264,46 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
                              temperature_params=tuple(photo.get("temperature", defaults.temperature_params)))
     dry = float(energy.get("soilEmissivity", ground.get("emissivity", c["soil_emissivity"])) if soil else
                 ground.get("emissivity", c["soil_emissivity"]))
-    conduct = float(ground.get("conductivity", c["soil_conductivity"]))
-    capacity = float(ground.get("volumetricCapacity", c["soil_volumetric_capacity"]))
-    if "thermalInertia" in ground:
-        capacity = float(ground["thermalInertia"]) ** 2 / conduct
+    # Class ground: the class block over the soil block, volumetricCapacity before thermalInertia (classes.cpp readGround).
+    def capacity_of(obj, conductivity, fallback):
+        if "volumetricCapacity" in obj:
+            return float(obj["volumetricCapacity"])
+        if float(obj.get("thermalInertia", 0.0)) > 0.0:
+            return float(obj["thermalInertia"]) ** 2 / max(conductivity, 1e-6)
+        return fallback
+    own = item.get("ground") or {}
+    soil_conduct = float(soils.get("conductivity", c["soil_conductivity"]))
+    soil_capacity = capacity_of(soils, soil_conduct, c["soil_volumetric_capacity"])
+    conduct = float(own.get("conductivity", soil_conduct))
+    capacity = capacity_of(own, conduct, soil_capacity)
     if eb and soil:
-        conduct = float(energy.get("soilConductivity", c["soil_conductivity"]))
-        capacity = float(energy.get("soilVolumetricCapacity", c["soil_volumetric_capacity"]))
+        # 2026-12-08: the run configuration overrides the class values only when it gives them (pixeleb.cpp).
+        conduct = float(energy.get("soilConductivity", conduct))
+        capacity = float(energy.get("soilVolumetricCapacity", capacity))
     default_kb = ground.get("heatRoughnessKb", s["param.aero.heat_roughness_kb"])
     kb = float(energy.get("heatRoughnessKb", default_kb))
+    # 2026-12-08 参数统一：叶片宽带热红外发射率取地类 1 − reflTir − transTir（回退 reflTir 0.025、transTir 0 → 0.975），
+    # EB 原先用 toml emissivity_broadband 0.985；energy.leafEmissivity 写了才覆盖，并同时作用于 EB 与热红外成像 / 反演发射率（与引擎一致）。
+    emissivity = float(np.clip(1.0 - float(optics.get("reflTir", 0.025)) - float(optics.get("transTir", 0.0)),
+                               s["limit.emissivity_min"], s["limit.emissivity_max"]))
+    if energy.get("leafEmissivity") is not None:
+        emissivity = float(np.clip(float(energy["leafEmissivity"]), s["limit.emissivity_min"], s["limit.emissivity_max"]))
     surface = stream_surface(settings=s)._replace(
         height=float(canopy.get("height", c["canopy_height"])), leaf_width=float(canopy.get("leafWidth", c["leaf_width"])),
-        leaf_emissivity=float(energy.get("leafEmissivity", s["param.leaf.emissivity_broadband"])), soil_emissivity=dry,
+        leaf_emissivity=emissivity, soil_emissivity=dry,
         saturated_moisture=float(ground.get("saturatedMoisture", c["saturated_moisture"])), leaf=leaf,
         temperature_cap=s["limit.ice_temperature_cap"] if ground_surface in ("snow", "ice", "glacier") and energy.get("iceMelt", True) else 0.0,
-        reference_height=float(energy.get("referenceHeight", c["reference_height"])), co2=float(atmosphere.get("co2", s["param.leaf.co2_ppm"])),
-        heat_roughness_kb=kb if kb > 0.0 else float(default_kb), conductivity=conduct, volumetric_capacity=capacity,
-        fixed_soil_resistance=float((energy.get("soilResistance") or {}).get("value", s["param.soil.fixed_resistance"]) if soil else
-                                    ground.get("surfaceResistance", s["param.soil.fixed_resistance"])), is_soil=soil)
+        reference_height=float(energy.get("referenceHeight", atmosphere.get("referenceHeight", c["reference_height"]))),
+        co2=float(atmosphere.get("co2", s["param.leaf.co2_ppm"])),
+        # 2026-12-08 公式统一（规范 §1.4）：kB⁻¹ ≤ 0 表示用 Yang (2008) 公式；energy.heatRoughnessKb 或地类表
+        # ground.heatRoughnessKb > 0 为显式覆盖（内置地类不再给 kB）
+        heat_roughness_kb=kb if kb > 0.0 else 0.0, conductivity=conduct, volumetric_capacity=capacity,
+        heat_roughness_scheme=(0 if ground.get("surface", "soil") in ("soil", "snow", "ice", "glacier") else
+                               2 if ground.get("surface") == "water" else 1),   # classes.cpp readGround
+        fixed_soil_resistance=float((energy.get("soilResistance") or {}).get("value", ground.get("surfaceResistance", s["param.soil.fixed_resistance"]))
+                                    if soil else ground.get("surfaceResistance", s["param.soil.fixed_resistance"])), is_soil=soil)
     leaf_optics = jnp.asarray([float(optics.get(key, value)) for key, value in zip(
         ("n", "cab", "cw", "cdm", "cs"), (1.5, 40.0, 0.015, 0.005, 0.0), strict=True)])
-    emissivity = np.clip(1.0 - float(optics.get("reflTir", 0.025)) - float(optics.get("transTir", 0.0)),
-                         s["limit.emissivity_min"], s["limit.emissivity_max"])
     return (surface, leaf_optics, emissivity, float(canopy.get("hotspot", c["hotspot"])),
             float(ground.get("reflectance", c["flat_ground_reflectance"])), s)
 
@@ -329,7 +360,8 @@ def _components(project, required):
         hour_band = min(23, int(hour + 0.5)) + 1
         values = np.stack(tuple(read_field(field, project.grid, project.path.parent, key, hour_band=hour_band)
                                 for key, field in zip(_COMPONENT_KEYS, fields, strict=True)), axis=-1)
-    return np.where((values >= 100.0) & (values <= 400.0), values, np.nan)
+    # 2026-12-08 参数统一：组分温度输入合理性检查 150–400 K（原 100–400）
+    return np.where((values >= 150.0) & (values <= 400.0), values, np.nan)
 
 
 def _layout(project, read, solar_angles):
@@ -379,9 +411,13 @@ def _layout(project, read, solar_angles):
     return geometry, (slope, aspect, coverage), terrain_mode, float(terrain.get("endFraction", 0.0)), location
 
 
-def _user_moisture(values):
+def _user_moisture(values, s=None):
+    """土壤体积含水量输入规则（用户栅格与强迫 swvl1 路径共用，与引擎 config.h kSoilMoistureMin/Max 一致）：
+    大于 1 按百分数 ÷100，再截到 st.limit.soil_moisture_min/max（0.05–0.55）；非有限值保持 NaN。"""
+    s = s if s is not None else resolve("st", None, ("st",), "_user_moisture")
+    values = np.asarray(values, dtype=float)
     fraction = np.where(values > 1.0, values / 100.0, values)
-    return np.where(np.isfinite(values), np.clip(fraction, 0.05, 0.55), np.nan)
+    return np.where(np.isfinite(values), np.clip(fraction, s["limit.soil_moisture_min"], s["limit.soil_moisture_max"]), np.nan)
 
 
 def _weather(prepared, grid, overpass):
@@ -417,17 +453,21 @@ def _weather(prepared, grid, overpass):
     return forcing + light, air, hourly, skin, horizontal
 
 
-def _inversion_config(scene, geometry, read):
+def _inversion_config(scene, geometry, read, s=None):
     config = scene.get("inversion") or {}
     target = config.get("target", "none")
     if target == "none":
         return target, config, None
     if target not in ("lst", "lsct"):
         raise ValueError("STREAM inversion target must be none, lst or lsct")
-    if index(config.get("window", 1)) not in (1, 3, 5, 7, 9):
+    # 2026-12-08 参数统一：缺省 window 3、prior sd 5 / correlation 0.25、观测 σ 按类型（lst 1 K、brightness 0.5 K），
+    # 都取 defaults.toml [st.param.inversion]（原写死 window 1、correlation 0、σ 0.5）。
+    p = (s if s is not None else resolve("st", None, ("st",), "_inversion_config")).section("param.inversion")
+    if index(config.get("window", p["window"])) not in (1, 3, 5, 7, 9):
         raise ValueError("STREAM inversion window must be odd, between 1 and 9")
     prior = config.get("prior") or {}
-    if not 0.1 <= float(prior.get("sd", 5.0)) <= 100 or not 0 <= float(prior.get("correlation", 0.0)) <= 0.95:
+    if (not 0.1 <= float(prior.get("sd", p["prior_sd"])) <= 100
+            or not 0 <= float(prior.get("correlation", p["prior_correlation"])) <= 0.95):
         raise ValueError("STREAM inversion prior needs sd in [0.1, 100] K and correlation in [0, 0.95]")
     if not 0 <= float(config.get("emissivitySd", 0.01)) <= 0.1 or not 1 <= index(config.get("maxIterations", 20)) <= 100:
         raise ValueError("STREAM inversion needs emissivitySd in [0, 0.1] and maxIterations in [1, 100]")
@@ -448,7 +488,9 @@ def _inversion_config(scene, geometry, read):
                              for item in observations), axis=-1)
     cloudy = np.isfinite(mask_map) & (mask_map != 0.0)
     valid = (~cloudy[...,None]) & np.isfinite(zenith) & (zenith >= 0.0) & (zenith < 90.0) & np.isfinite(azimuth)
-    sigma = np.asarray([float(item.get("sigma", 0.5)) for item in observations])
+    sigma = np.asarray([float(item["sigma"]) if item.get("sigma") is not None
+                        else float(p["sigma_lst"] if kind_ == "lst" else p["sigma_brightness"])
+                        for item, kind_ in zip(observations, kind, strict=True)])
     if not np.all((sigma > 0) & (sigma <= 10)):
         raise ValueError("STREAM thermal observation sigma must be in (0,10] K")
     instrument = (jnp.asarray(wavelength), jnp.asarray([item == "lst" for item in kind]),
@@ -513,7 +555,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     geometry, terrain, terrain_mode, end_fraction, location = _layout(project, read, solar_angles)
     optical_names, wave_optical, optical_width = _band_spec(scene, "optical")
     thermal_names, wave_thermal, _ = _band_spec(scene, "thermal")
-    inversion, inversion_options, inverse_inputs = _inversion_config(scene, geometry, read)
+    inversion, inversion_options, inverse_inputs = _inversion_config(scene, geometry, read, s)
     prior_sd = inversion_options.get("prior") or {}
     analysis_fields = None if assimilation_kind == "none" else read_assimilation(project, assimilation, len(thermal_names), len(optical_names), geometry)
     adopt_reject_bits = int(assimilation.get("adoptRejectBits", DEFAULT_ADOPT_REJECT_BITS)) if analysis_fields is not None else DEFAULT_ADOPT_REJECT_BITS
@@ -588,9 +630,10 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         if original_moisture == "era5":
             if prepared_forcing.soil_moisture is None:
                 raise ValueError("prepared STREAM forcing must supply overpass soil moisture for the project’s ERA5 source")
-            raw_moisture = _pixel_values(prepared_forcing.soil_moisture, grid)
+            # 2026-12-08 参数统一：强迫 swvl1 路径与用户栅格同一规则（>1 按百分数，截断 0.05–0.55），与引擎一致（原未截断）
+            raw_moisture = _user_moisture(_pixel_values(prepared_forcing.soil_moisture, grid), s)
         elif original_moisture == "user":
-            raw_moisture = _user_moisture(read(fields.get("soilMoisture"), "soil moisture", default=moisture_default))
+            raw_moisture = _user_moisture(read(fields.get("soilMoisture"), "soil moisture", default=moisture_default), s)
         else:
             raise ValueError("STREAM soil moisture source must be era5 or user")
         initial = np.broadcast_to(np.where(valid_weather[..., -1], skin, np.nan)[..., None], grid.shape + (4,))
@@ -606,7 +649,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         flux_output = allocate("eb_fluxes", FLUX_NAMES + (("ice melt heat flux",) if has_ice else ()),
                                FLUX_UNITS + (("W m-2",) if has_ice else ()))
     else:
-        raw_moisture = _user_moisture(read(fields.get("soilMoisture"), "soil moisture", default=moisture_default))
+        raw_moisture = _user_moisture(read(fields.get("soilMoisture"), "soil moisture", default=moisture_default), s)
         initial = _components(project, bool(thermal_names or inversion == "lsct" or analysis_fields is not None))
         if analysis_output:
             # Native RT analysis rasters start as complete copies of the supplied background.
@@ -715,7 +758,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                 return rows, values, mask & in_range & rows.valid
             fields_for_rows = (lai, raw_moisture, sun_z, sun_a, *terrain, sky, *inverse_inputs[1])
             chunks = _take_chunks(selected, prepare_rows, tuple(_flat(v,grid) for v in fields_for_rows), batch_size)
-            window = inversion_options.get("window",1) if inversion == "lsct" else 1
+            window = inversion_options.get("window", s["param.inversion.window"]) if inversion == "lsct" else 1
             gather = window_samples(selected, raw_class, window, chunks)
 
         def solve(leaf_area, moisture, sza, saa, vza, vaa, slope, aspect, density, down, fd, initial_t, *extra):
@@ -786,7 +829,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
             analysis_bands = ()
             if analyze:
                 base_waves = (wave_thermal if assimilation_kind == "brightness" else
-                              jnp.asarray([assimilation.get("lstWavelengthUm", 10.5)*1000.]))
+                              jnp.asarray([assimilation.get("lstWavelengthUm", s["param.assimilation.lst_wavelength_nm"] / 1000.0)*1000.]))
                 thermal_count = obs_y.size - (len(optical_names) if optical_analysis else 0)
                 thermal_quantities = tuple(Quantity(f"{assimilation_kind}[{i}]", "K") for i in range(thermal_count))
                 optical_quantities = tuple(Quantity(f"reflectance[{i}]", "1") for i in range(len(optical_names))) if optical_analysis else ()

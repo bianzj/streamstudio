@@ -10,7 +10,7 @@
 //      forcingMetadataForProduct（旧工程 era5.pack 的隐含元数据）
 //   5. 数据侧校验 checkForcingAgainstNames、era5Layout（判断是否恒等 ERA5 布局）、
 //      运行摘要 forcingMetadataSummaryJson
-//   6. 物理换算：饱和水汽压、露点、比湿/混合比 → 水汽压、海拔/海平面气压、Brutsaert 长波
+//   6. 物理换算：饱和水汽压、露点、比湿/混合比 → 水汽压、海拔/海平面气压、晴空长波回退（Prata / Swinbank，2026-12-08）
 // 数据流：预设名/JSON → resolvePreset（继承合并）→ Parser → ForcingMetadata →
 //   era5.cpp / station_source.cpp 据此读取与标准化；摘要写入 scene_summary.json
 // 约定：SI 值 = (原始值 × scale + offset) × unitFactor + unitOffset；水汽压 hPa、气压 Pa、气温 K；
@@ -23,6 +23,7 @@
 
 #include "../../shared/imaging/physics/constants.h"
 #include "../../shared/io/raster.h"
+#include "../../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §1.11）：晴空长波回退
 
 #include <cpl_json.h>
 
@@ -754,12 +755,14 @@ double forcingPressureFromSeaLevel(double seaLevelPa, double altitudeM, double a
 {
     return seaLevelPa * std::exp(-kForcingStandardGravity * altitudeM / (287.05 * airTemperatureK));
 }
-// 作用：Brutsaert（1975）晴空向下长波（W m-2）：LW = ε σ Ta^4，ε = 1.24 (ea/Ta)^(1/7)，
-// ea 单位 hPa、Ta 单位 K；ea 下限取 0.01 hPa 防止出现 0 或负值。不含云，阴天会偏低。
-double forcingBrutsaertLongwave(double airTemperatureK, double vapourPressureHPa)
+// 作用：晴空向下长波回退（W m-2）。2026-12-08 公式统一（规范 §1.11）：原 Brutsaert（1975）ε = 1.24 (ea/Ta)^(1/7)
+// 改为共用库 ue::clearSkyLongwave——有水汽压时 Prata（1996）ε = 1 − (1 + ξ)exp(−√(1.2 + 3ξ))，ξ = 46.5·ea/Ta
+// （ea hPa、Ta K）；水汽压缺测（非有限）时 Swinbank 5.31e-13·Ta⁶。不含云，阴天会偏低。
+// 配置键 variables.longwaveDown.fallback 的取值仍叫 "brutsaert"（兼容旧元数据），含义是“晴空参数化”。
+double forcingClearSkyLongwave(double airTemperatureK, double vapourPressureHPa)
 {
-    const double emissivity = 1.24 * std::pow(std::max(vapourPressureHPa, 0.01) / airTemperatureK, 1.0 / 7.0);
-    return emissivity * kStefanBoltzmann * std::pow(airTemperatureK, 4);
+    const double vapour = std::isfinite(vapourPressureHPa) ? std::max(vapourPressureHPa, 0.0) : -1.0;  // < 0: missing → Swinbank
+    return stream::unified::clearSkyLongwave(vapour, airTemperatureK);
 }
 
 // 作用：name 是否为引擎内部标准量名（ERA5 短名）。

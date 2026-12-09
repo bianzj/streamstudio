@@ -642,7 +642,7 @@ stream-engine 旧工程与统一工程的字段映射（`unifiedToHistreamProjec
 
 #### 2.2.3 light、sensor、meteo、atmosphere、fluid 节
 
-light：缺省 zenith 30°、azimuth 135°、direct 0.8、diffuse 0.2、skyTemperature 250 K、shortwaveIrradiance 0、diffuseFractionMode `erbs`（新工程）（`src/renderer/src/project-schema.js:934`）。规范化：`direct` 夹到 0–1 且 `diffuse = 1 − direct`；`shortwaveIrradiance` 夹到 0–2000 W m-2（0 = 模型缺省）；`diffuseFractionMode` 仅 `erbs` 保留，否则 `fixed`——旧工程缺字段按 `fixed` 保持旧结果（`src/renderer/src/project-schema.js:1080`、`src/renderer/src/project-schema.js:1257-1259`）。zenith/azimuth 不校验（`src/renderer/src/project-schema.js:1232`）。
+light：缺省 zenith 30°、azimuth 135°、direct 0.8、diffuse 0.2、skyTemperature 250 K、shortwaveIrradiance 0、diffuseFractionMode `erbs`（新工程）（`src/renderer/src/project-schema.js:934`）。规范化：`direct` 夹到 0–1 且 `diffuse = 1 − direct`；`shortwaveIrradiance` 夹到 0–2000 W m-2（0 = 模型缺省）；`diffuseFractionMode` 仅 `erbs` 保留，否则 `fixed`——旧工程缺字段按 `fixed` 保持旧结果（`src/renderer/src/project-schema.js:1080`、`src/renderer/src/project-schema.js:1257-1259`）。zenith/azimuth 不校验（`src/renderer/src/project-schema.js:1232`）。2026-12-08 公式统一：`skyTemperature` 只用于无气象的 RT 模式（L↓ = σT_sky⁴）；EB 模式的天空温度由气象 L↓ 推出 T_sky = (L↓/σ)^¼，L↓ 缺测时按晴空 Prata 1996 / Swinbank 回退。
 
 sensor（`src/renderer/src/project-schema.js:938-959`、`src/renderer/src/project-schema.js:1262-1287`）：
 
@@ -692,7 +692,7 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 | `radiationMaxSteps` | 按场景对角线体元数×1.5，取 16 的倍数，限 64–4096（旧工程 64） | 夹 1–4096（`src/renderer/src/project-schema.js:103-107`） |
 | `couplingIterations` | eFacetEB 60，其余 20 | 规范化不夹；引擎夹 1–100（`models/engine/shared/physics/facetrtcore.cpp:5970-5972`） |
 | `temperatureTolerance` / `temperatureRelaxation` | 0.05 K / 0.8 | 引擎夹 0.001–10 / 0.05–1（`models/engine/shared/physics/facetrtcore.cpp:5973-5976`）；容差仅记录，收敛按能量残差判据（`models/engine/shared/physics/facetrtcore.cpp:5984-5986`） |
-| `stabilityCorrection` | 仅 eVoxelEB 为 true | 旧工程缺字段按 false（`src/renderer/src/project-schema.js:1004`、`src/renderer/src/project-schema.js:1350`） |
+| `stabilityCorrection` | true（2026-12-08 公式统一，原仅 eVoxelEB 为 true） | 缺字段按 true（与引擎缺键一致，原按 false），只有显式 false 为中性；XML 导出缺字段写 1（`src/renderer/src/project-schema.js` `createDefaultProject`、`normalizeProject`；缺省值取 `param-defaults.js` `FORMULA_DEFAULTS`） |
 | `soilTemperatureMethod` | 2 | 夹 0–2 |
 | `soilInertiaHistory` | `full` | 仅 `full` 保留，否则 `truncated`（旧工程） |
 | `vegetationTemperatureMethod` | 0 | 夹 0–1 |
@@ -733,7 +733,8 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 | 场景/传感器 | 2.2.2、2.2.3 所列条件 |
 | 光伏（`energyModel=photovoltaic`） | eta25∈[0,0.5]、gamma∈[−0.02,0]、bifaciality∈[0,1]、heatCapacityPerArea≥0、convectiveScale>0；不能作背景地面；被使用时 `project.mode` 不得为 eVoxelEB（`src/renderer/src/project-schema.js:1512-1520`） |
 | 薄膜（`membrane`） | 面热容、对流倍率>0；不能作背景；被使用时不得为 eVoxelEB（`src/renderer/src/project-schema.js:1522-1531`） |
-| 墙体（`wallMode=wall`） | 0<厚度≤5 m；室内温度∈(−70,120)；换热系数、λ、ρ、cp>0；`layers` 为 1–6 层且总厚度≤5 m（`src/renderer/src/project-schema.js:1534-1545`） |
+| 墙体（`wallMode=wall`） | 0<厚度≤5 m；室内温度∈(−70,120)；换热系数、λ、ρ、cp>0；`layers` 为 1–6 层且总厚度≤5 m（`src/renderer/src/project-schema.js:1534-1545`）；室内换热系数缺键回退 7.69（2026-12-08 公式统一，原 8） |
+| 公式方法键（2026-12-08 公式统一） | 任一材质写了 `rssMethod` 须为 `sellers`/`constant`，`thermalMethod` 须为 `johansen`/`constant`，`roughnessMultiplier` 须在 0–5（0 = 按类别），`convectiveScale` 须 > 0；被引用的材质报错、未引用的只告警（`validateProject`，位于薄膜检查之后） |
 | 车辆/船舶/水体 | 部件取值、座舱/内饰/发动机份额之和=1 及各范围；船舶航速 0–100 m/s、水线与水温（−20…60 ℃）、航向/风向 0–360°；水体初始温度模式（`src/renderer/src/project-schema.js:1547-1612`） |
 | 光谱 | 开孔率/开孔率纹理不支持 Prospect/BSM；分类纹理需 PNG、至少一个类别光谱、引用存在且不可嵌套（`src/renderer/src/project-schema.js:1614-1632`） |
 
@@ -1183,7 +1184,7 @@ Voxel 系与 RayTracing 的 GPU 序号 `voxelIndex`：对满足必需扩展的�
 - **分辨率** `sensor.x/y` 缺省 512，下限 1（:328-331）；**传感器位置** `positionX/Y` 缺省为场景水平中心，高度 `height` 缺省 3000 m、下限 0.01（:332-336）；视场 `fov` 缺省 60°，夹到 0.1–120°（:337）。
 - **波段** `sensorBands()`：解析 `sensor.bands`（分隔符为空白/逗号/分号，只保留 >0 的有限数）；`continuousBands` 为真时按 `bandStart/bandEnd/bandStep`（缺省 400/2500/10）生成连续波段，个数 `floor((end-start)/step+1e-9)+1`，步长不能整除时追加 `end`；所有值取 6 位小数去重、升序，**总数上限 800**（超出截断并 stderr 报告，连续段为自定义波段预留名额）；结果为空时回退单波段 10500（models/engine/shared/io/projectjson.cpp:326-437）。此规则须与前端 `project-schema.js` 的 `sensorBandValues()` 逐条一致（models/engine/shared/io/projectjson.cpp:315-324）。波长大于 50 视为 nm，否则视为 μm；>2.5 μm 为热红外（models/engine/raytracing/raytracing.cpp:190）。
 - **观测角** `viewAngles()`：VZA 夹到 [0, 89.999]，VAA 归一化到 [0,360)，以 1e-4° 量化去重，天顶（VZA≈0）与方位无关合并为一项；透视投影只取单个 `vza/vaa`；平行投影下 `principalPlane` 生成主平面与垂直主平面各 VZA −75…75 步长 5（负角度对应 VAA+180°），`hemisphere` 生成 128 个方向（cosVZA 在 [cos75°,1] 等分，方位按黄金角递增，即 VZA 0–75°球冠）；两者都关时取单个 `vza/vaa`（models/engine/shared/io/projectjson.cpp:445-484）。结果为空时回退天底 {0,0} 并警告，因此 `n_angle≥1` 恒成立（models/engine/shared/io/fileio_json.cpp:360-363）。
-- **光源**：`zenith` 缺省 30°、`azimuth` 缺省 135°；`direct` 夹到 [0,1]，`diffuse=1−direct`；天空温度缺省 250 K，太阳温度固定 6000 K；`shortwaveIrradiance` 夹到 [0,2000] W m⁻²（RayTracing/VoxelRT 的 2.5–6 μm 绝对太阳项，≤0 用晴空缺省）（models/engine/shared/io/fileio_json.cpp:381-393，models/engine/shared/histream/structs.h:329-331）。
+- **光源**：`zenith` 缺省 30°、`azimuth` 缺省 135°；`direct` 夹到 [0,1]，`diffuse=1−direct`；天空温度缺省 250 K（2026-12-08 公式统一：仅无气象的 RT 模式使用；VoxelEB/FacetEB 的天空像元与反射天空由 (Rli/σ)^¼ 给出，且为各向同性，原程序化角度项 +8(1−cosθ)+22·云量已删除），太阳温度固定 6000 K；`shortwaveIrradiance` 夹到 [0,2000] W m⁻²（RayTracing/VoxelRT 的 2.5–6 μm 绝对太阳项，≤0 用晴空缺省）（models/engine/shared/io/fileio_json.cpp:381-393，models/engine/shared/histream/structs.h:329-331）。
 - **大气**：`model` 只认 tropical/midlatitude-summer/midlatitude-winter，否则取 midlatitude-summer；`waterVapor` 夹到 [0.5,5]；`aerosol` 只认 rural/urban；`visibility` 夹到 [10,50]；`lutFile` 缺省 `assets/atmosphere/simple_modtran_lut.csv`（models/engine/shared/io/fileio_json.cpp:228-242）。启用与否由 `atmosphere.enabled`（缺省 false）决定，输出 TIFF 的文件名后缀随之变化（见 3.9.5、3.10.4）。
 
 #### 3.2.5 UAV 巡航航线
@@ -1241,7 +1242,7 @@ RayTracing 实例平移 = (x − sceneX/2,  z,  y − sceneY/2)          // scen
 `Compo::createCompOptical` 对每个 `spectra` 条目调用 `resolveSpectrals`，把光谱统一重采样到传感器波段，数组按“材质主序、波段次序”扁平存放（每材质占 `waves.size()` 个元素）（models/engine/shared/histream/compo.cpp:190-217、222-252）：
 
 - 光谱来源 `model`：`Prospect`（叶片 PROSPECT/Fluspect，参数 Cab/Cw/Cdm/Cs/N，缺省 40/0.01/0.01/0/1.5，N<1 或负参数抛错）、`BSM`（土壤，参数 SMC/Brightness/lat/lon 缺省 25/0.5/25/45）、`file`（导入文本：第 1 行波长、第 2 行反射率、可选第 3 行透射率，波长须唯一）、其余按 `custom`（直接给反射率/透射率）（models/engine/shared/io/fileio_json.cpp:653-673；models/engine/shared/histream/compo.cpp:119-150、295-322）。系数表来自 `defined/optipar.txt`，列固定 2001 点（400–2400 nm 每 1 nm，`N1=2001`），读失败不报错（models/engine/shared/io/fileio.cpp:1959-1997，models/engine/shared/histream/structs.h:67）。
-- 缺省值：反射率 0.20、透射率 0、热红外反射 `refTir` 0.05、热红外透射 `tauTir` 0（models/engine/shared/io/fileio_json.cpp:654-657）。输出时反射率夹到 [0,1]，透射率夹到 [0,1−反射率]；目标波长超出源光谱范围取端点值，不外推（models/engine/shared/histream/compo.cpp:155-181、479-483）。
+- 缺省值：反射率 0.20、透射率 0、热红外反射 `refTir` 0.025（BSM 土壤 0.045，即干端发射率 0.955；2026-12-08 参数统一，原一律 0.05）、热红外透射 `tauTir` 0；BSM `BSMBrightness` 0.25（原 0.5）、`BSMlat`/`BSMlon` 25/45（models/engine/shared/io/fileio_json.cpp:654-657）。输出时反射率夹到 [0,1]，透射率夹到 [0,1−反射率]；目标波长超出源光谱范围取端点值，不外推（models/engine/shared/histream/compo.cpp:155-181、479-483）。
 - **>2.5 μm 的波段不做光谱插值**，取平坦的热红外反射/透射（BSM 土壤的热红外反射随含水量变化）（models/engine/shared/histream/compo.cpp:463-477）。
 - 镜面：`control.specularEnabled`（缺省 true）与材质 `specular.enabled` 同时为真才启用；`fraction` 缺省 0.5（0–1）、`roughness` 缺省 0.25（0.05–1）（models/engine/shared/io/fileio_json.cpp:660-668）。RayTracing 中网格/背景的局部镜面开关通过复制私有光谱（名称 `__mesh_specular_<n>_<i>`、`__background_specular`）实现，不改共享材质；找不到原光谱抛 “Surface spectrum not found”（models/engine/shared/io/fileio_json.cpp:440-462）。
 - 物理纹理：启用且给出文件才生效；`strength` 夹到 [0,1]、`relativeStd` 夹到 [0,0.5]、`repeatSize` 下限 0.01（models/engine/shared/io/fileio_json.cpp:677-685）。
@@ -1535,7 +1536,8 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 | `couplingIterations` | 60 | RT–EB 外层耦合最大次数，限幅 [1,100] | core.cpp:3822,5970-5972 |
 | `temperatureTolerance` | 0.05 K | 限幅 [0.001,10]；**只写入记录，不参与收敛判断** | core.cpp:5973-5974,5984-5986 |
 | `temperatureRelaxation` | 0.8 | 非叶面元的温度松弛因子，限幅 [0.05,1] | core.cpp:5975-5976 |
-| `stabilityCorrection` | false | Monin–Obukhov（MOST）稳定度修正开关 | core.cpp:5969 |
+| `stabilityCorrection` | true（2026-12-08 公式统一，原 false；显式 false/0 关闭） | Monin–Obukhov（MOST）稳定度修正开关 | core.cpp:6060 |
+| `heatRoughnessKb` | 0 | 2026-12-08 公式统一新增：>0（≤25）时全局覆盖裸土 kB⁻¹，0 = 按公式（Yang 2008 / Kanda 2007 / Brutsaert），FacetEB 与 VoxelEB 同键 | core.cpp:3908 |
 | `spectralAccelerationWidth` | 100（nm） | 短波窗口宽度，限幅 [1,1000] | core.cpp:6005-6008；fileio_json.cpp:282-283 |
 | `vegetationTemperatureMethod` | 0 | 0 = Ball–Berry/Collatz 经验法；1 = Farquhar/von Caemmerer 机制法；限幅 [0,1] | core.cpp:6009-6011 |
 | `soilTemperatureMethod` | 材质 `params.method`，缺省 1 | 土壤热方法 0/1/2（见 4.3.7） | core.cpp:3931,4559-4560 |
@@ -1628,7 +1630,7 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 3. **热启动**：仅当 `radiationSolver = accelerated`、非首波段且与上一波段同为光学或同为热红外时，用上一波段的物理辐射度作初值（`warm = acceleratedSolver && band>0 && previousThermal==thermal`，core.cpp:3158）；否则清零（facetrt_vulkan.cpp:3344-3351）。`facetrt.json` 的 `timing.bandSolves[].warmStart` 记录是否热启动。
 4. 光学波段输出表观反射率：除以参考辐照 = 波段法向直射×cosθs + 天空漫射；热红外波段输出光谱辐亮度 W m⁻² sr⁻¹ µm⁻¹，scale 取 1（core.cpp:3162-3168）。热红外天空项 = Planck(`skyTemperature`) + 2.5–6 µm 的反射太阳天空部分（core.cpp:3169-3171）。
 5. 第 0 个光学波段额外做一次“仅漫射”求解，用于 `lightEnhancement`（直射增强量）（core.cpp:3231-3235）。
-6. 光照：JSON 工程取 `light.direct`（`directScatteringRatio`，缺省 0.8）与 `Esun_.dat/Esky_.dat` 的光谱形状，水平总量取 700·cosθs+50 W m⁻²；太阳高度过低或超过 1400 W m⁻² 上限而丢弃的直射并入天空漫射（core.cpp:4802-4846；docs/facetrt-gpu-spectral.md:40-48）。OBJ 或缺少光照设置时保持 700/50 W m⁻²。
+6. 光照：JSON 工程取 `light.direct`（`directScatteringRatio`，缺省 0.8）与 `Esun_.dat/Esky_.dat` 的光谱形状，水平总量取 Haurwitz 晴空值 1098·cosθs·exp(−0.057/cosθs) W m⁻²（2026-12-08 参数统一，原 700·cosθs+50；太阳在地平线下时保留下述宽带缺省）；太阳高度过低或超过 1400 W m⁻² 上限而丢弃的直射并入天空漫射（core.cpp:4802-4846；docs/facetrt-gpu-spectral.md:40-48）。OBJ 或缺少光照设置时直散拆分保持 700/50 W m⁻²。
 
 环境变量：`STREAM_ENGINE_FACET_SPECTRAL_BACKEND=cpu` 让光学组装在 CPU 完成、辐射仍在 GPU；`STREAM_ENGINE_FACET_VALIDATE_SPECTRAL=1` 逐波段对照并把结果写入 `spectralVerification`（core.cpp:3149,3323-3326）。
 
@@ -1669,7 +1671,7 @@ Facet 引擎读取 `.json` 时先把它转成内存中的 XML 视图（`facetInp
 
 - 文件（`meteo` 的气象文件路径，XML 标签 `filePath`）：**首行为表头（读取后丢弃，内容任意）**，之后每行 7 列：儒略时、气温（°C）、水汽压、气压、风速、短波下行、长波下行；可选第 8、9 列为水平面实测直射/散射（W m⁻²，非负才采用）。列不足、非有限值、文件无数据行都抛异常；`endNode` 超过行数抛 “FacetEB time range exceeds meteorology rows”（core.cpp:6038-6097）。水汽压与气压单位在源码注释中标为“待核对”（core.cpp:5912-5913），从使用处看水汽压与气压按 hPa（core.cpp:7259-7261，energy_math.glsl:67-77）。
 - 无气象文件：按 `dTime` 合成时间轴（儒略日从 1 起），其余量取缺省（25 °C、15、839、1 m/s、短波 0、长波 320 W m⁻²）（core.cpp:5914-5926,6087-6094）。
-- 太阳位置：每节点用 NREL SPA 按年、日序、秒（四舍五入到整秒并封顶 86399）、时区、经纬度、气压（下限 100）、气温计算天顶角与方位角，海拔固定 100 m（core.cpp:6120-6155）。
+- 太阳位置：每节点用 NREL SPA 按年、日序、秒（四舍五入到整秒并封顶 86399）、时区、经纬度、气压（下限 100）、气温计算天顶角与方位角，做大气折射；海拔取工程 `meteo.elevation`（−500…9000 m，XML `<Elevation>`），未给出时 0 m（2026-12-08 公式统一，原固定 100 m；海拔只进视差，天顶角差 < 1e-5°）（core.cpp:4273-4276,6253-6300）。
 
 #### 4.3.3 一次性准备（节点循环之前）
 
@@ -1709,7 +1711,7 @@ for node in [startNode, endNode):                                  (core.cpp:684
 
 **热启动（warm start）在 FacetEB 中的三层含义**：(a) 跨节点：节点 k 的温度、土壤/墙板剖面与历史直接继承节点 k−1 的终态，而不是重新初始化（初始化只在 `node == startNode`，core.cpp:6861-6903）；(b) 节点内：GPU `evaluateEnergy` 对长波 Jacobi 在同一节点的后续耦合迭代中沿用上次辐射度，扫描数从 64（冷启动）降为 16（热启动），且仅当自上次 `evaluateEnergy` 以来没有其他求解触动 ping-pong 缓冲（`m_solveGeneration` 未变）时才热启动，因此每个节点的首次评估总是冷启动（facetrt_vulkan.cpp:2961-2988）；(c) 短波窗口求解 `solveAccelerated` 在 FacetEB 中不使用初值（`nullptr`，core.cpp:6244）。
 
-**初始温度**：首节点所有面侧（含两态）取首节点气温 +273.15 K，限幅 [220,340]；地面侧若 `initialSoilTemperature`（`meteo.Tsold`，XML 转换时仅在 > 0 才写出，core.cpp:4158-4159）落在 [150,400] K 则改用该值；水体材质可按 `initialTemperatureMode`（`dailyMeanAir` 取自首节点起 24 h 内气温均值，或 `fixed`）指定；浸没船体面元取水温（core.cpp:6861-6903）。运行索引 `initialSoilTemperature.source` 记录采用的来源（core.cpp:6353-6355）。
+**初始温度**：首节点所有面侧（含两态）取首节点气温 +273.15 K，限幅 [220,340]；地面侧若 `initialSoilTemperature`（`meteo.Tsold`，XML 转换时仅在 > 0 才写出，core.cpp:4158-4159）落在 [175,380] K（2026-12-08 参数统一，原 [150,400]）则改用该值；水体材质可按 `initialTemperatureMode`（`dailyMeanAir` 取自首节点起 24 h 内气温均值，或 `fixed`）指定；浸没船体面元取水温（core.cpp:6861-6903）。运行索引 `initialSoilTemperature.source` 记录采用的来源（core.cpp:6353-6355）。
 
 **受光/阴影状态转移**：节点之间受光比例 p 变化时，改变状态的那部分面积携带自己的热历史，按面积加权并入接收态，使 Σ p·C·T 守恒（`sunlitStateTransfer`，energyphysics.h:81-102；应用于表面温度、方法 1 历史、方法 2 剖面、墙板剖面，core.cpp:6930-6994）。环境变量 `STREAM_ENGINE_THERMAL_HISTORY` 取 `remap`（缺省）/`legacy`（旧行为，热量不守恒）/`mixed`（诊断用），其他值抛错（core.cpp:6453-6458）。
 
@@ -1727,7 +1729,7 @@ for node in [startNode, endNode):                                  (core.cpp:684
 
 #### 4.3.6 RT–EB 耦合迭代（步骤 ③，GPU 路径）
 
-准备（每节点一次，core.cpp:7783-7910）：组装参数 P（每面元 32 float）、输入 I（每“态×侧”12 float）、温度 T（每“态×侧”1 float），调用 `beginEnergyNode(push, P, I, T)` 一次性上传。`EnergyPush`（48 B）含面元数、对象面元数、气孔方法、phase、气温（K）、空气密度（ρ = P/(287.05·T)）、气压、水汽压、`dTime`、CO₂、松弛因子、风速（core.cpp:7898-7909；facetrt_vulkan.h:218-222）。空气动力导度 = 5.8 + 4.1·√max(0.1, u)（W m⁻² K⁻¹）；天空长波 = 气象长波，≤0 时用 σ·T_sky⁴（`skyTemperature` 缺省 250 K，限幅 [150,350]）（core.cpp:7252-7263,6019-6020）。
+准备（每节点一次，core.cpp:7783-7910）：组装参数 P（每面元 32 float）、输入 I（每“态×侧”12 float）、温度 T（每“态×侧”1 float），调用 `beginEnergyNode(push, P, I, T)` 一次性上传。`EnergyPush`（48 B）含面元数、对象面元数、气孔方法、phase、气温（K）、空气密度（ρ = P/(287.05·T)）、气压、水汽压、`dTime`、CO₂、松弛因子、风速（core.cpp:7898-7909；facetrt_vulkan.h:218-222）。2026-12-08 公式统一：非叶物体的对流换热改为 DOE-2（见 4.3.7，原经验式 5.8 + 4.1·√max(0.1, u)）；所有组分的参考风为 Deardorff 有效风速 U_eff = hypot(max(U, 0.05), w*)；天空长波 = 气象长波，缺测（≤0）时按晴空参数化回退（有水汽压用 Prata 1996，否则 Swinbank 5.31×10⁻¹³ Ta⁶；共用库 `clearSkyLongwave`），不再用固定 `skyTemperature`（原 σ·250⁴ ≈ 221 W m⁻²）；`skyTemperature` 只用于无气象的 FacetRT 模式（core.cpp:7554-7583）。
 
 `energy.comp` 按 `push.phase` 分三种调度（shader/faceteb/energy.comp:1-26；facetrt_vulkan.cpp:2927-3001）：
 
@@ -1762,9 +1764,9 @@ for coupling in 0 .. couplingIterations-1:
 **表面能量平衡**（逐“态×侧”，受光态直射短波 = 直射量/受光比例，阴影态仅漫射，core.cpp:7406-7415）：
 
 - 净辐射 = 吸收短波 + ε·长波入射 − ε·σ·T⁴（T 限幅 [1,1000] K）（energy.comp:100-106）；
-- 显热 H = 导度×(T − 气温)。叶片导度 = ρ·cp·convectiveScale/叶阻抗 r_b（cp=1005）；薄壳 = 2×(5.8+4.1√u)×convectiveScale；水面/墙板外侧 = 1×；浸没船体用总导度与水温（energy.comp:122-131）；
-- 潜热 LE = ρ·λ·0.622·max(0, e_s(T)−e)/p /(r_a + r_s)，λ = (2.501−0.002361·T_C)×10⁶，e_s 取 Tetens 式（energy_math.glsl:66-83；core.cpp:1502-1561）。水面乘 `evaporationCoefficient`；干土（体积含水量 < 0.03）LE=0；
-- 地面显热阻力：`groundExchange(土壤阻抗, T−T_air, 模式)`：地表比空气暖时附加自由对流导度 g_free = 0.0025·x·(x²+1)^(−1/3) m/s（x=ΔT 限幅 [0,60]），中性模式并联叠加，MOST 模式取两者较大值（energyphysics.h:397-433；energy_math.glsl:248-263）；
+- 显热 H = 导度×(T − 气温)。叶片导度 = ρ·cp·convectiveScale/叶阻抗 r_b（cp=1005）。2026-12-08 公式统一（规范 §1.7）：非叶物体（墙、屋面、一般物体、车辆、船体）用 DOE-2（EnergyPlus 缺省）h_c = h_n + R_f·(√(h_n² + (aV^b)²) − h_n)，迎风 a=3.26、b=0.89，背风 a=3.55、b=0.617，FacetEB 无风向取两者平均；h_n 为 TARP 自然对流（立面 1.31|ΔT|^⅓，倾斜不稳定 9.482|ΔT|^⅓/(7.238−|cosΣ|)，稳定 1.810|ΔT|^⅓/(1.382+|cosΣ|)）；V 为面心高度局地风（U_eff 按所在柱 d、z0、1/L 的对数廓线换到面心高度；船/车为相对风；城市墙 U_can、屋面屋顶风），下限 0.05 m/s；R_f 由材质 `roughnessMultiplier` 给出，0 = 按类别（一般/混凝土 1.52、玻璃/光伏 1.00、金属/车辆/船体 1.11）；`convectiveScale` 为附加乘数；薄壳两面求和，墙板/水面一面（`facetphysics::doe2Exchange`；core.cpp:7599-7660；energy.comp `doe2Exchange`）。原经验式 2×(5.8+4.1√u) 已删除。水面面元（规范 §1.19）用对数律 ρcp/ra：z0m 取 Charnock 0.011u*²/g + 0.11ν/u*，kB⁻¹ 取 Brutsaert 光滑面（z0h = 30ν/u*·e^(−13.6κPr^⅔)，≤ 0.01 m），z−d = max(参考高度, 2 m)。浸没船体用总导度与水温（energy.comp:122-131）；
+- 潜热 LE = ρ·λ·0.622·(e_s(T)−e)/p /r，λ = (2.501−0.002361·T_C)×10⁶，e_s 取 Tetens 式（energy_math.glsl:66-83；core.cpp:1560-1606）。2026-12-08 公式统一（规范 §1.15）：允许凝露（负潜热），e ≥ e_s(T) 时 r 只用空气动力/边界层阻抗（绕过气孔阻抗与 rss），否则 r = r_a + r_s；水面乘 `evaporationCoefficient`；原“干土（体积含水量 < 0.03）LE=0”截断已删除（规范 §1.14，由 Sellers rss 自然给出大阻抗）。土壤表面阻抗缺省 Sellers 1992：rss = exp(8.206 − 4.255·θ/θs)（θs 为材质 `Satwater`，缺省 0.45），材质 `rssMethod: "constant"` 时用材质常数 `rss`（core.cpp:4687-4710）；
+- 地面显热阻抗（2026-12-08 公式统一，规范 §1.3–§1.5、§1.10）：裸地柱 r_a = bulkResistance(z−d, z0m=0.01, kB⁻¹, U_eff, 1/L)，z = max(参考高度, 2 m)、d = 0，kB⁻¹ 按 Yang et al. 2008（z0h = (70ν/u*)·exp(−7.2·u*^½·|T*|^¼)，T* = −H/(ρcp u*)，H 为柱平均显热），`control.heatRoughnessKb` > 0 时全局覆盖；有叶片的柱地面为 above + r_ws + r_bs（按地面面积的串联网络，原 SCOPE 的 (LAI+1) 放大已删除），LAI < 0.5 时按 smoothstep(LAI/0.5) 与裸地混合。原 Kondo–Ishida 自由对流 `groundExchange`（g_free = 0.0025·x·(x²+1)^(−1/3)）已删除，静风暖面的交换改由 Deardorff 阵风 w* 提供（`facetphysics::aerodynamics`，energyphysics.h:350-421）；
 - 光伏：η = η₂₅(1+γ(T−298.15))，功率限幅在 [0, 吸收短波]，入射 = 正面 + 双面系数×背面（energy.comp:133-138）。
 
 **土壤热方法**（`soilTemperatureMethod`，0/1/2，缺省 1）：
@@ -1773,13 +1775,15 @@ for coupling in 0 .. couplingIterations-1:
 |---|---|---|
 | 0 | G = 0.35×净辐射（经验比例，斜率不含储热项）（core.cpp:7673-7675；energy.comp:195；GST=0.35，shader/global.glsl:28） | 无历史 |
 | 1 | 半无限固体热惯量 Duhamel 卷积：G = 斜率×[(T−h₀) + Σ(h_{k−1}−h_k)(√(k+1)−√k)]，斜率 = 2√(c·ρ·λ)/√(π·dt)；保留最近 8 个节点的表面温度历史（受光/阴影各一套）；`soilInertiaHistory=full` 时再用 12 个指数记忆模态补充更早历史（core.cpp:1669-1707,6702-6722,7676-7691） | 每节点更新历史；GPU 上斜率与偏移作为 I[7]、I[8] 每节点上传一次 |
-| 2 | 12 层（0、0.01、0.025、0.05、0.1、0.2、0.35、0.55、0.8、1.1、1.5、2、3 m 层界）有限体积后向欧拉，下边界在 3 m 固定为初始温度；每节点把内部消元为 T_i = offset_i + slope_i·Ts，GPU 输入 I[7]=通量斜率、I[8]=flux(0)（energyphysics.h:57-146；core.cpp:7024-7036,7878-7883） | 节点结束时 `profile(Ts)` 推进剖面；闭合残差写诊断 |
+| 2 | 2026-12-08 公式统一（规范 §1.17）：17 层有限体积后向欧拉（顶层 1 cm，逐层 ×1.3 加厚到 3 m，18 个层界，与 STREAM `depth`、VoxelEB 方法 2 同一网格），下边界零通量（原 12 层、3 m 处固定为初始温度）；每节点把内部消元为 T_i = offset_i + slope_i·Ts，GPU 输入 I[7]=通量斜率、I[8]=flux(0)（energyphysics.h:57-170；core.cpp:7024-7036,7878-7883,8956） | 节点结束时 `profile(Ts)` 推进剖面；闭合残差写诊断 |
 
-**植被气孔与光合**：`vegetationTemperatureMethod=0` 用 Collatz C3/C4 光合 + Ball–Berry 气孔（`collatz`，energy_math.glsl:103-156），`=1` 用 Farquhar/von Caemmerer 光合 + Ball–Berry（`farquhar`，energy_math.glsl:173-214）。叶温与气孔阻抗联立：对 ln r_s ∈ [0, ln 625000] 二分，最多 24 次，每个试探 r_s 先由 `thermal` 求叶温（牛顿 + 括号 [220,360] K，≤32 步，修正量 ≤ 0.01 K 即收敛），再由 `physiology` 求目标 r_s，|ln r_s − ln r_target| ≤ 0.01 即停；24 次用完取区间中点（energy.comp:148-173；energyphysics.h:462-523）。目标无效（NaN 或 ≤0）置错误标志，运行报错。CPU 与 GPU 路径对未收敛的叶温/气孔求根次数分别计数，结束时写入 `solverDiagnostics` 与 stdout `FACET_SOLVER_DIAG`（core.cpp:9353-9365）。
+土壤热物性（方法 1 的 Γ = √(cρλ) 与方法 2 的 λ、C）：2026-12-08 公式统一（规范 §1.16）缺省按 Johansen 由材质 θs（`Satwater`）与含水量 SMC 求得（孔隙水体积热容 4.186×10⁶ J m⁻³ K⁻¹，与 STREAM 同一共用库函数 `johansenSoilThermal`）；材质 `thermalMethod: "constant"` 时用材质常数 `lambdas`、`cs·rhos`（core.cpp:4687-4710）。
+
+**植被气孔与光合**：`vegetationTemperatureMethod=0` 用 Collatz C3/C4 光合 + Ball–Berry 气孔（`collatz`，energy_math.glsl:103-156），`=1` 用 Farquhar/von Caemmerer 光合 + Ball–Berry（`farquhar`，energy_math.glsl:173-214）。叶温与气孔阻抗联立：对 ln r_s ∈ [0, ln 625000] 二分，最多 24 次，每个试探 r_s 先由 `thermal` 求叶温（牛顿 + 括号 [220,360] K，≤32 步，修正量 ≤ 0.01 K 即收敛），再由 `physiology` 求目标 r_s，|ln r_s − ln r_target| ≤ 0.01 即停；24 次用完取区间中点（energy.comp:148-173；energyphysics.h:462-523）。2026-12-08 公式统一（规范 §1.13）：`physiology` 内的 Ball–Berry 改为共用库 `ballBerrySolve`——叶面水汽压 e_s = (g_b·e_a + g_s·e_i)/(g_b + g_s)、叶面 CO₂ C_s = C_a − 1.37A/g_b 与 g_s = g0 + m·A·RH_s/C_s 自洽，对 Ci 二分（最多 40 次、1e-6 ppm，STREAM/FacetEB/VoxelEB 同一数值控制；原 RH = e_a/e_s(T_l)、C_s = C_a）；Collatz 与 MD12 两种方法都用它（core.cpp:1625-1690；energy_math.glsl `UE_BB_MAX_ITERATIONS`）。目标无效（NaN 或 ≤0）置错误标志，运行报错。CPU 与 GPU 路径对未收敛的叶温/气孔求根次数分别计数，结束时写入 `solverDiagnostics` 与 stdout `FACET_SOLVER_DIAG`（core.cpp:9353-9365）。
 
 #### 4.3.8 稳定度修正（MOST）
 
-`stabilityCorrection=true` 时（core.cpp:7720-7742）：每个冠层柱的 1/L = −κ·g·H/(ρ·cp·T·u*³)，并把 (z−d)/L 限幅到 [−5,1]（energyphysics.h:438-442）；每次更新按 `1/L ← 1/L + 0.5·(desired − 1/L)` 欠松弛，随后重算该柱叶/土空气动力阻抗，GPU 路径再把新阻抗写回 I[4]、I[5]（core.cpp:7736-7740,8122-8135）。地面模式 P[28] 取 2（MOST，取较大导度）否则 1（core.cpp:7832）。每次更新需读回 GPU 状态做柱汇总，CPU 参与，docs/faceteb-gpu-energy.md:9 已说明。**稳定度变化量只作诊断（`maximumStabilityChange`），不进入 `energyConverged()`**（core.cpp:7374-7379,8237）。
+`stabilityCorrection=true`（2026-12-08 起缺省）时（core.cpp:8142-8177）：每个冠层柱的 1/L = −κ·g·H/(ρ·cp·T·u*³)，并把 (z−d)/L 限幅到 [−5,1]，ψm/ψh 为 Paulson/Dyer（共用库 `unified_exchange.h`）；每次更新按 `1/L ← 1/L + 0.5·(desired − 1/L)` 欠松弛，随后重算该柱叶/土空气动力阻抗（冠层上方粗糙子层用 Garratt φ* 与 st 形式的冠顶 Kh），GPU 路径再把新阻抗写回 I[4]、I[5]。2026-12-08 公式统一（规范 §1.3）：不论是否开 MOST，每次耦合迭代都由场景平均显热更新 Deardorff 对流速度 w* = (g·z_i·max(H,0)/(ρcpT))^⅓（z_i = 1000 m，0.5 欠松弛），并重算柱气动参数、城市街谷与物体面元局地风；原地面模式 P[28]（Kondo–Ishida 中性并联/MOST 取大）已删除。每次更新需读回 GPU 状态做柱汇总，CPU 参与，docs/faceteb-gpu-energy.md:9 已说明。**稳定度变化量（各柱 |Δζ| 与 |Δw*| 的较大者）只作诊断（`maximumStabilityChange`），不进入 `energyConverged()`**（core.cpp:7374-7379,8237）。
 
 #### 4.3.9 收敛判据、退出码与结果保留
 
@@ -1811,7 +1815,7 @@ for coupling in 0 .. couplingIterations-1:
 
 #### 4.3.11 成像波段（步骤 ⑥）
 
-能量平衡使用宽带短波/长波，传感器产品是独立计算：对 `controlBand` 的每个波段分别求解，不是相邻波段插值（core.cpp:8866-8880）。光学波段的直射/漫射 = 总短波×光谱表在该波长的值×0.001（换算因子含义源码标“待核对”，core.cpp:8883-8891），并计入丢弃的直射份额；热红外波段 < 6 µm 时叠加 2.5–6 µm 反射太阳项（`mwirSolarShape`，core.cpp:219-230,8899-8909）。每波段调 `makeStateSpectralOptics` 生成含两态发射的光学量，再用 `solveShortwaveWindow` 求解，经 `appendSurfaceStates` 得每侧（受光,阴影）两个值（core.cpp:8914-8949）。热红外图像的天空辐射使用固定 `skyTemperature` 的 Planck 辐射而不是气象长波，源码对此有“DEFERRED[低]”标注（core.cpp:8923）。
+能量平衡使用宽带短波/长波，传感器产品是独立计算：对 `controlBand` 的每个波段分别求解，不是相邻波段插值（core.cpp:8866-8880）。光学波段的直射/漫射 = 总短波×光谱表在该波长的值×0.001（换算因子含义源码标“待核对”，core.cpp:8883-8891），并计入丢弃的直射份额；热红外波段 < 6 µm 时叠加 2.5–6 µm 反射太阳项（`mwirSolarShape`，core.cpp:219-230,8899-8909）。每波段调 `makeStateSpectralOptics` 生成含两态发射的光学量，再用 `solveShortwaveWindow` 求解，经 `appendSurfaceStates` 得每侧（受光,阴影）两个值（core.cpp:8914-8949）。热红外图像的天空辐射原为固定 `skyTemperature` 的 Planck 辐射（源码曾标“DEFERRED[低]”）；2026-12-08 公式统一（规范 §1.11）起改为与能量平衡同一个 L↓ 推出的各向同性 T_sky = (L↓/σ)^¼（core.cpp:9599-9605）。
 
 #### 4.3.12 输出文件与字段
 
@@ -1878,11 +1882,11 @@ stdout 协议行：`PROGRESS`（10%→96% 随节点线性推进，最后 100）�
 
 `Engine::input` 经 `FileIO::readJson` 把工程转为 VoxelEB 内部配置（fileio_json.cpp:871-919），随后 `Voxeleb::setup`（取 Vulkan 设备/队列、分配器、SBT 与加速结构构建器，voxeleb.cpp:100-144）与 `upload`（顺序：defined 参数 → 成分属性 → 设置 → 场景 → 几何 → 气象 → 气溶胶，voxeleb.cpp:151-170）。`create` 依次建缓冲、描述符、管线、命令对象并同步推送常量（voxeleb.cpp:409-420）。
 
-**气象文件格式（与 FacetEB 不同）**：首行为一个整数“节点数”，其后每行 7 列 `t Ta ea p u Rin Rli`（儒略日、气温 °C、水汽压、气压、风速、水平面入射短波、天空长波），可选第 8、9 列为水平面实测直射/散射；p>0，ea、u、Rin、Rli ≥0 否则抛错；实际行数少于首行声明时抛错，多于声明时全部使用（fileio.cpp:2006-2098）。`meteo.dTime` 为全程固定步长（秒，必须 > 0，缺省 1800）（fileio_json.cpp:884-886）；VoxelEB 没有 `timeStepSeconds` 逐节点变步长。
+**气象文件格式（与 FacetEB 不同）**：首行为一个整数“节点数”，其后每行 7 列 `t Ta ea p u Rin Rli`（儒略日、气温 °C、水汽压、气压、风速、水平面入射短波、天空长波），可选第 8、9 列为水平面实测直射/散射；2026-12-05 起格式与数值问题“修补并告警”（坏行沿用上一有效行、负值置 0 等，stderr 汇总）。2026-12-08 公式统一（规范 §1.11）：天空长波 Rli 缺测（非有限、≤0）时不再报错或置 0，按晴空参数化补（有水汽压 ea 时 Prata 1996，否则 Swinbank 5.31×10⁻¹³ Ta⁶；共用库 `clearSkyLongwave`，与 FacetEB、STREAM 同一函数），stderr 汇总告警行数（fileio.cpp:2026-2175）。`meteo.dTime` 为全程固定步长（秒，必须 > 0，缺省 1800）（fileio_json.cpp:884-886）；VoxelEB 没有 `timeStepSeconds` 逐节点变步长。
 
-**初始温度**：所有体元取 `start` 节点的气温 + 273.15 K（气温有限且在 (−100,100) °C 内，否则 298.15 K）；土壤体元若 `meteo.Tsold` 落在 [150,400] K 则取该值；参与介质（冠层结构类型 2/3，火/雾）且 `fixedTemperature>0` 的体元固定为该温度（voxeleb/buffer.cpp:126-205；voxeleb.cpp:262-266）。`Tsold` 缺省为 **300 K**（fileio_json.cpp:882），因此 VoxelEB 在工程未给 `Tsold` 时土壤从 300 K 起算，而 FacetEB 此时取首节点气温——两者初值约定不同（`Tsold` 为 null 时的处理待核实）。温度历史 TLAST（8 层，°C）从表面温度向深层温度线性过渡初始化（buffer.cpp:872-917）。
+**初始温度**：所有体元取 `start` 节点的气温 + 273.15 K（气温有限且在 (−100,100) °C 内，否则 298.15 K）；土壤体元若 `meteo.Tsold` 落在 [175,380] K（2026-12-08 参数统一，GPU 原 [150,400]、CPU 原 [220,373]）则取该值；参与介质（冠层结构类型 2/3，火/雾）且 `fixedTemperature>0` 的体元固定为该温度（voxeleb/buffer.cpp:126-205；voxeleb.cpp:262-266）。`Tsold` 缺省为 **300 K**（fileio_json.cpp:882），因此 VoxelEB 在工程未给 `Tsold` 时土壤从 300 K 起算，而 FacetEB 此时取首节点气温——两者初值约定不同（`Tsold` 为 null 时的处理待核实）。温度历史 TLAST（°C）从表面温度向深层温度线性过渡初始化（buffer.cpp:872-917）；2026-12-08 公式统一（规范 §1.17）起每体元 `TLAST_STRIDE = 17` 槽（方法 1 历史与船体钢板仍只用前 8 槽），方法 2 土柱按单元中心深度/3 m 由表面线性过渡到 `Tsoil`（buffer.cpp:131,939-990）。
 
-**体元数规模检查**（`buffer.cpp:68-83`，`voxellimits.h`）：每个逐体元缓冲（`VoxelLink` 48 B、`VoxelDir`、`VoxelTempe` 12 B、`VoxelNetRad`、`VoxelPnet`、`VoxelRaa`、`VoxelRss`、`VoxelAir` 36 B、`VoxelHeatflux` 40 B、`TLAST` 8×8 B）必须不超过 `maxStorageBufferRange`；1D 派发组数 ceil(N/64) 必须不超过 `maxComputeWorkGroupCount[0]`；超限抛出带体元数与上限的明确错误，由 `create` 阶段上报为退出码 3。运行时另外要求 N×64 ≤ 2³²−1（约 6710 万体元），否则 `runEB` 抛错（command.cpp:565-569）。docs/voxel-adaptive-and-direction.md:135-136 给出的 VoxelEB 约 6700 万体元上限与此一致；代理面 BLAS 另受 `maxMemoryAllocationSize` 约束，约 4000 万个面（docs/voxel-proxy-geometry.md:44）。
+**体元数规模检查**（`buffer.cpp:68-83`，`voxellimits.h`）：每个逐体元缓冲（`VoxelLink` 48 B、`VoxelDir`、`VoxelTempe` 12 B、`VoxelNetRad`、`VoxelPnet`、`VoxelRaa`、`VoxelRss`、`VoxelAir` 36 B、`VoxelHeatflux` 40 B、`TLAST` 17×8 B（2026-12-08 公式统一起，原 8×8 B））必须不超过 `maxStorageBufferRange`；1D 派发组数 ceil(N/64) 必须不超过 `maxComputeWorkGroupCount[0]`；超限抛出带体元数与上限的明确错误，由 `create` 阶段上报为退出码 3。运行时另外要求 N×64 ≤ 2³²−1（约 6710 万体元），否则 `runEB` 抛错（command.cpp:565-569）。docs/voxel-adaptive-and-direction.md:135-136 给出的 VoxelEB 约 6700 万体元上限与此一致；代理面 BLAS 另受 `maxMemoryAllocationSize` 约束，约 4000 万个面（docs/voxel-proxy-geometry.md:44）。
 
 **阶段枚举与着色器**（`VoxelEBStage`，structs.h:84-101；`pipeline.cpp:88-105`）：
 
@@ -1966,22 +1970,26 @@ for kiter in 0..49:
   elif kiter ≥ 2 && EBState.count == 0: break
 ```
 
+2026-12-08 公式统一（规范 §1.3）：每轮还由 `EBState` 的场景平均显热更新 Deardorff 对流速度 w*（不论是否开 MOST，0.5 欠松弛），所有组分的参考风为 U_eff = hypot(max(U, 0.05), w*)；收敛还要求 |Δw*| ≤ 0.05 m s⁻¹ 且 |ΔH| ≤ 5 W m⁻²，未收敛前重算一次 `aero`（command.cpp:690-735,814-878）。诊断 `energy_balance_node=*.json` 新增 `sceneConvectiveVelocity_m_s`、`sceneMeanSensibleHeat_W_m2`、`urbanCanyonWind_m_s`、`urbanRoofWind_m_s`（voxeleb.cpp:1247-1256）。
+
 - **收敛判据**：至少 3 次迭代（kiter≥2），且所有体元的“受光/阴影条件状态”残差均 ≤ `RAD_THRESHOLD = 2 W m⁻²`（残差为 NaN/Inf 也算未收敛）；MOST 开启且可用时还要求 1/L 收敛（command.cpp:786,794；shader/global.glsl:172；budget.comp:427-430）。`EBState.count` 统计的是状态数（每体元最多 2 个），不是体元数。
-- **阻尼**（`budget.comp:263-266`）：植被 wc = 0.5（前 8 次）→ 0.3（第 9–20 次）→ 0.2；非植被 0.9 → 0.5 → 0.25。这与理论手册 §7.5 一致；VoxelEB 不读取工程的 `temperatureRelaxation`。温度限幅 [220,373] K（`TMIN/TMAX_THRESHOLD`，global.glsl:173-174）；上一轮温度为 NaN 或越界时回退为气温 +2 K（阳）/+1 K（阴）（budget.comp:127-136）。
+- **阻尼**（`budget.comp:263-266`）：植被 wc = 0.5（前 8 次）→ 0.3（第 9–20 次）→ 0.2；非植被 0.9 → 0.5 → 0.25。这与理论手册 §7.5 一致；VoxelEB 不读取工程的 `temperatureRelaxation`。温度限幅 [175,380] K（`TMIN/TMAX_THRESHOLD`，global.glsl，2026-11-28 起；此前 [220,373]）；上一轮温度为 NaN 或越界时回退为气温 +2 K（阳）/+1 K（阴）（budget.comp:127-136）。
 - **水体**：受光/阴影两态按 `solar` 混合为单一水温，残差含混合层储热 ρc·h/dt（budget.comp:378-403）。
 - **参与介质**（火/雾）不做能量平衡：温度固定为 `fixedTemperature`（>0）否则取气温，通量置 0（budget.comp:94-106）。
 - **非收敛的处理**：50 次后无论是否满足判据都继续收尾（步骤 8）并 `updateTp` 提交历史，`runEB` 固定返回 true；未收敛信息只写入 `energyFinalUnconvergedStateCount`（最终状态残差 > 2 W m⁻² 的状态数）、`diagnostics/energy_balance_node=*.json` 的 `budgetStatesOutsideTolerance` 与 `budgetResidualWithinTolerance`、`process/*.json` 的 `energyState`、以及 stdout `ENERGY_BALANCE ... statesOutsideTolerance=N`（voxeleb.cpp:1156-1186,1210-1226）。**VoxelEB 没有退出码 2**：未收敛时进程仍以 0 退出，使用者必须检查上述诊断字段（源码 command.cpp:723 的 DEFERRED 注释也指出这一点）。
 - 与 FacetEB 的差别：VoxelEB 的迭代是“逐体元独立牛顿 + 长波场重追踪”，没有单独的 `temperatureTolerance`/`couplingIterations` 参数，上限固定 50（生理固定前 25 次）。
 
-**土壤热方法**（`soilSets.method`，0/1/2，缺省 1，`control.soilTemperatureMethod` 覆盖，fileio_json.cpp:779）：方法 0：G = 0.35×Rn，由 `budget.comp` 在能量平衡内写回（`evapo.comp` 对其输出 0），牛顿分母的辐射项乘 (1−0.35)；方法 1：热惯量 Γ = √(c·ρ·λ)，G = 2Γ/√π·ΣΔT_k/Δt·(√t_k − √(t_k−Δt))，历史为 `TLASTNUM = 8` 个节点，受光比例相对存储变化时用 `sunlitStateTransfer` 先做阳/阴转移，`inertiaHistory=1` 时再加 12 个指数记忆模态，斜率 2Γ/√(π·dt)；方法 2：多层 `Soilheatflux`（深度 0、0.02、0.04、0.10、0.20、0.40、0.60、1.00 m 共 8 层，下边界取材质 `Tsoil` 在 1 m 处），斜率由 `soilHeatFluxSurfaceDerivative` 给出（evapo.comp:215-348；budget.comp:305-342；voxeleb.cpp:1409-1417；`updateTp.comp` 文件头）。水体 Qw = 体积热容×max(混合层深度,0.01)×ΔT/Δt（evapo.comp:218-228）。船体钢板（建筑且 `plateThickness>0`）G 由隐式板模型给出。建筑与干土（含水量 < 0.03）LE=0，水体 LE 乘蒸发系数 ∈[0,1]。
+**土壤热方法**（`soilSets.method`，0/1/2，缺省 1，`control.soilTemperatureMethod` 覆盖，fileio_json.cpp:779）：方法 0：G = 0.35×Rn，由 `budget.comp` 在能量平衡内写回（`evapo.comp` 对其输出 0），牛顿分母的辐射项乘 (1−0.35)；方法 1：热惯量 Γ = √(c·ρ·λ)，G = 2Γ/√π·ΣΔT_k/Δt·(√t_k − √(t_k−Δt))，历史为 `TLASTNUM = 8` 个节点，受光比例相对存储变化时用 `sunlitStateTransfer` 先做阳/阴转移，`inertiaHistory=1` 时再加 12 个指数记忆模态，斜率 2Γ/√(π·dt)；方法 2：多层 `Soilheatflux`——2026-12-08 公式统一（规范 §1.17）起为 17 个单元（顶层 1 cm，逐层 ×1.3 加厚到 3 m，`SOIL_COLUMN_LAYERS = 17`，与 FacetEB 方法 2、STREAM `depth` 同一网格）的单元中心有限体积，上边界 Ts（半层距离），**下边界零通量**，G = k/(½Δz₀)·(Ts − T₀)（原为深度 0、0.02、0.04、0.10、0.20、0.40、0.60、1.00 m 共 8 节点、下边界取材质 `Tsoil` 在 1 m 处），斜率由 `soilHeatFluxSurfaceDerivative` 给出（functions.glsl:1801-1860；evapo.comp:336-350；updateTp.comp:216-248）。土壤热物性缺省 Johansen（k、C 随局部含水量 θ，孔隙水热容 4.186×10⁶ J m⁻³ K⁻¹），材质 `thermalMethod: "constant"` 时用材质常数（`localSoilThermal`，fluid_coupling.glsl:84-104）。水体 Qw = 体积热容×max(混合层深度,0.01)×ΔT/Δt（evapo.comp:218-228）。船体钢板（建筑且 `plateThickness>0`）G 由隐式板模型给出（室内换热系数缺省 7.69，2026-12-08 公式统一，原 8）。建筑 LE=0，水体 LE 乘蒸发系数 ∈[0,1]。土壤表面阻抗缺省 Sellers rss = exp(8.206 − 4.255·θ/θs)（θs = 材质 `Satwater`），`rssMethod: "constant"` 时为材质常数 `rss`（不再按参考含水量/局部含水量缩放）；原“干土（含水量 < 0.03）LE=0”截断已删除；凝露（e_a ≥ e_s(T)）时绕过 rss，只用 ra（`localSoilResistance`，fluid_coupling.glsl:56-82；规范 §1.14、§1.15）。
 
-**与 FacetEB 对照**：FacetEB 的方法 2 是 12 层（至 3 m）、下边界固定为初始温度；VoxelEB 的方法 2 是 8 层（至 1 m）、下边界取材质 `Tsoil`。
+**与 FacetEB 对照**：2026-12-08 公式统一后，两者的方法 2 是同一网格（17 层至 3 m）与同一边界（下边界零通量）。
 
-**植被**：`vegetationTemperatureMethod`（0/1）选择 `biochemical.comp`（Farquhar–Collatz C3/C4 + Ball–Berry，对应 SCOPE biochemical.m，输入温度 < 100 按 °C 处理）或 `biochemical_m12.comp`（Farquhar/von Caemmerer + Ball–Berry）；阳叶按叶倾角分 `SUNLIT_CLASSES` 类各做叶片温度牛顿步再合成，阴叶单状态；`setting.energyIteration==0` 时用环境空气值而非上轮叶面值（pipeline.cpp:99-102；biochemical.comp 文件头）。气孔阻抗上限 625000 s m⁻¹；能量迭代中对新旧阻抗做几何平均阻尼（biochemical.comp 文件头）。
+**植被**：`vegetationTemperatureMethod`（0/1）选择 `biochemical.comp`（Farquhar–Collatz C3/C4 + Ball–Berry，对应 SCOPE biochemical.m，输入温度 < 100 按 °C 处理）或 `biochemical_m12.comp`（Farquhar/von Caemmerer + Ball–Berry）；阳叶按叶倾角分 `SUNLIT_CLASSES` 类各做叶片温度牛顿步再合成，阴叶单状态；`setting.energyIteration==0` 时用环境空气值而非上轮叶面值（pipeline.cpp:99-102；biochemical.comp 文件头）。气孔阻抗上限 625000 s m⁻¹；能量迭代中对新旧阻抗做几何平均阻尼（biochemical.comp 文件头）。2026-12-08 公式统一（规范 §1.13）：两种方法的 Ball–Berry 都改为叶面湿度/叶面 CO₂ 自洽求解（`ballBerryLeaf`，Ci 二分最多 40 次，`ue_bbCiTarget/ue_bbBisectUpdate`），C_a 取局地 CO₂ 场，g_b 由每面叶阻抗换算；原 RH = 叶面水汽压/e_s、Ci = Cs(1 − 1.6/(m·RH)) 闭式已删除，MD12 首次计入 g0。
+
+**气动阻抗（2026-12-08 公式统一）**：裸地 d = 0、z0m = 0.01、z = max(参考高度, 2)，kB⁻¹ 按 Yang 2008（`control.heatRoughnessKb` > 0 覆盖），`ue_bulkResistance`；冠下土壤 above + r_ws + r_bs，叶片每面 2·(LAI·above + 70√(w/u))（原 (LAI+1) 放大已删除），LAI < 0.5 时按 smoothstep(LAI/0.5) 与裸地混合；粗糙子层 Garratt φ*；建筑/物体/船体表面用 DOE-2（V 为贴面局地风，R_f 船体 1.11、其余 1.52，乘材质 `convectiveScale`），枝干 Churchill–Bernstein 圆柱（D = 0.1 m）；水体 Charnock z0m + Brutsaert 光滑面 kB⁻¹；城市 d、z0 用 Macdonald 1998（λp、λf 取工程 `urbanAerodynamics.planAreaIndex/frontalAreaIndex`，缺省 0.3/λp），街谷墙 V = U_can、屋面 V = 屋顶风，路面对数律 + Kanda kB⁻¹；原 Kondo–Ishida 地面自由对流、8.3 + 4.1U、Rowley 11.8 + 4.2U 与 d = 2h/3 已删除（aeresist.comp、fluid_coupling.glsl、command.cpp）。
 
 #### 4.4.5 稳定度修正与流体耦合
 
-- `stabilityCorrection=true`：选用带 `_most` 后缀的 `budget/evapo/aeresist` 着色器（同一源码 `-DVOXELEB_MOST=1` 编译，pipeline.cpp:79-81）；开关与场景 1/L 经 `FluidParameters.localExchange.y/z` 传给着色器（command.cpp:180-196）；`EBState` 用定点整数累加显热（0.1 W m⁻²）、u*（10⁻⁴ m s⁻¹）、有效高度（0.01 m）（structs_cg.h:501-517）；每个节点从 1/L=0 开始，保证逐节点可重复（command.cpp:669）。若 `fluid.localExchange=true`（局部风交换闭合）则稳定度修正被禁用并打印 `STABILITY_CORRECTION disabled`（voxeleb.cpp:213-217）；若场景无土壤/水体地面列（`groundCount=0`）则该节点按中性重算（command.cpp:696-703）。
+- `stabilityCorrection=true`（2026-12-08 公式统一起缺省开，`structs.h`；显式关掉时 legacy 管线只保留“1/L 取 XML L”这一兼容点，ψ 也走共用库、ζ 夹到 [−5, 1]）：选用带 `_most` 后缀的 `budget/evapo/aeresist` 着色器（同一源码 `-DVOXELEB_MOST=1` 编译，pipeline.cpp:79-81）；开关与场景 1/L 经 `FluidParameters.localExchange.y/z` 传给着色器（command.cpp:180-196）；`EBState` 用定点整数累加显热（0.1 W m⁻²）、u*（10⁻⁴ m s⁻¹）、有效高度（0.01 m）（structs_cg.h:501-517）；每个节点从 1/L=0 开始，保证逐节点可重复（command.cpp:669）。若 `fluid.localExchange=true`（局部风交换闭合）则稳定度修正被禁用并打印 `STABILITY_CORRECTION disabled`（voxeleb.cpp:213-217）；若场景无土壤/水体地面列（`groundCount=0`）则该节点按中性重算（command.cpp:696-703）。
 - 流体（`fluid.enabled`，缺省关）：每节点在 `runEB` 之前先 `runFluid`（LBM 步进 `fluidLbm`+`fluidCommit`，每 32 步合并一次提交以避开 Windows GPU 看门狗，command.cpp:866-908），使用上一节点的表面温度推进风场，再用得到的风/气温做本节点能量平衡，更新后的表面温度进入下一节点（“显式交错耦合”，voxeleb.cpp:502-507）。子步数 = max(ceil(间隔/fluid.timeStep), 风穿越一个计算域所需步数（上限 4096）)（voxeleb.cpp:293-308）。
 
 #### 4.4.6 成像与输出文件
@@ -2005,7 +2013,7 @@ for kiter in 0..49:
 | `voxel_scene_links.bin`（仅首节点） | 每体元 6 个 int32：`instanceId`、`meshId`、`spectralId`、`canopyId`、`type`、`faceId` |
 | `material_sensor_spectra.csv`（仅首节点） | `spectral_id,wavelength_nm,reflectance,transmittance` |
 | `voxelrt_T=<token>.bin/.json`（radiation） | 位置 xyz（m，体元中心 = (voxelId+0.5)×体元边长）+ 短波、长波、净辐射（W m⁻²，漫射 + 向阳比例×直射）+ 组分编码 + 温度 K；`recordFloats = 8` |
-| `voxeleb_T=<token>.bin/.json`（energy） | 位置 3 + LE、H、G、GPP、NPP（按向阳比例加权，GPP/NPP 单位 µmol CO₂ m⁻² 叶面积 s⁻¹）+ [土壤剖面 8 层温度，仅存在方法 2/船体钢板体元时] + 组分编码 + 温度；`recordFloats = 10`（无剖面）或 18 |
+| `voxeleb_T=<token>.bin/.json`（energy） | 位置 3 + LE、H、G、GPP、NPP（按向阳比例加权，GPP/NPP 单位 µmol CO₂ m⁻² 叶面积 s⁻¹）+ [土壤剖面温度，仅存在方法 2/船体钢板体元时；2026-12-08 公式统一起为 17 层（原 8 层），层数与深度由元数据 `layerCount/depths/offsets` 给出] + 组分编码 + 温度；`recordFloats = 10`（无剖面）或 10 + 剖面层数 |
 | `voxelfluid_T=<token>.bin/.json` | 流体启用且能量过程开启时：每格 8 个（`airEnabled` 时 10 个）float：位置、风速三分量、空气温度 K、烟雾浓度、[水汽压 hPa、相对湿度 %] |
 | `fluid_wind_H=*m_T=*.tif`、`fluid_air_temperature_H=*m_T=*.tif` | 流体切片 GeoTIFF（`fluid.outputWind/outputAirTemperature`） |
 
@@ -2030,7 +2038,7 @@ for kiter in 0..49:
 
 - VoxelEB `meteo.Tsold` 为 JSON `null` 时的处理：`ProjectJson::number` 对 null 的行为未读，fileio_json.cpp:882 的缺省 300 K 是否在 null 时也生效，待核实。
 - FacetEB 气象文件中水汽压、气压的单位：源码注释标“待核对”，本章按 hPa 使用，依据来自公式使用处。
-- FacetEB 成像波段光谱换算因子 `0.001`（core.cpp:8883-8891）、太阳位置海拔固定 100 m 的依据，源码标“待核对”。
+- FacetEB 成像波段光谱换算因子 `0.001`（core.cpp:8883-8891）的依据，源码标“待核对”。（太阳位置海拔原固定 100 m，2026-12-08 公式统一起取工程海拔，无则 0 m。）
 - VoxelEB 旧阶段 `updateL` 只创建管线、不被 `runEB` 调用的结论来自 command.cpp 的调用点检索，未逐文件核对其他调用方。
 - `server.mjs` 中 FacetEB 握手的超时/暂停逻辑只读取了匹配行，细节待核实（属服务端章节）。
 - VoxelEB `gap` 阶段 `voxelDirs.solar` 的“向阳比例”语义以 `voxelrad_solar.comp` 文件头为准，未逐行核对其步数上限与 `SolarStepLimit` 的取值。
@@ -2168,20 +2176,20 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 | 键 | 引擎缺省 | 范围 / 取值 | 依据 |
 | --- | --- | --- | --- |
 | `scheme` | `tirt` | 仅 `tirt`；旧名 `tirt-analytic` 按 `tirt` 计算并写 warning（2026-12-06）；服务端固定写 `tirt` | `config.cpp:412-413` |
-| `soilHeatMethod` | `surface` | `surface` / `depth` / `direct` | `config.cpp:414-418` |
+| `soilHeatMethod` | `surface` | `surface` / `depth` / `direct`；`depth` 的土柱 2026-12-08 公式统一起为 17 层到 3 m、下边界零通量（原 2 m、16 层），与 FacetEB/VoxelEB 方法 2 同一网格 | `config.cpp:414-418`；`heat_conduction.cpp:33` |
 | `temperatureMethod` | `robust` | `robust` / `direct` | `config.cpp:419-422` |
 | `diffuseFraction` | 0.2 | [0,1]（缺省 0.2）或 −1（Erbs） | `config.cpp:423-426` |
 | `enforceSolarLimit` | true | 布尔 | `config.cpp:427` |
-| `soilResistance.method / value` | `sellers` / 200 s m⁻¹（2.2.0 起缺省 `sellers`；只给 value 不给 method 时按 `constant`） | `sellers`/`constant`；value ∈ (0, 10⁵] | `config.cpp:428-444` |
+| `soilResistance.method / value` | 不写时取地类表 `soil.resistance` / `surfaceResistance`（内置 `sellers` / 200 s m⁻¹，2026-12-08 起）；只给 value 不给 method 时按 `constant` | `sellers`/`constant`；value ∈ (0, 10⁵] | `config.cpp:428-444` |
 | `stomatalG0` | 0.01 | >0 | `config.cpp:449`，`:476` |
 | `minWindSpeed` | 0.05 m s⁻¹ | ≥0 | `config.cpp:450`，`:476` |
 | `maxAerodynamicResistance` | 400 s m⁻¹ | ≤0 表示不限幅 | `config.cpp:451`，`:457-458` |
-| `referenceHeight` | 15 m | >0 | `config.cpp:452` |
-| `heatRoughnessKb` | −1（≤0 按地类） | ≤20 | `config.cpp:453-455` |
+| `referenceHeight` | 不写时取地类表 `atmosphere.referenceHeight`（内置 15 m，2026-12-08 起） | >0 | `config.cpp:452` |
+| `heatRoughnessKb` | −1（≤0 按公式：2026-12-08 公式统一起，裸土/冰雪 Yang 2008、城市/不透水面 Kanda 2007、水面 Brutsaert，按地类 `ground.surface` 选；>0 为全局显式覆盖；用户 classTable 写了 `ground.heatRoughnessKb` > 0 时为该地类覆盖；内置 classes.json 已删除各地类常数，原 ≤0 按地类常数） | ≤20 | `config.cpp:767-777`；`classes.cpp:57-68` |
 | `soilEmissivity` / `soilEmissivityWet` | 0.955 / −1（内置 +0.03，上限 0.995） | (0,1]；Wet 须不小于干端 | `config.cpp:459-460`，`:508`，`:519-524`；`config.h:155-157` |
-| `leafEmissivity` | 0.985 | (0,1]；只作用于 EB 的能量平衡 | `config.cpp:461`，`:476` |
-| `soilConductivity` / `soilVolumetricCapacity` | 1.55 / 1.298×10⁶ | >0 | `config.cpp:462-463` |
-| `soilThermal` | `moisture`（2.2.0 起） | `moisture`（Johansen）/`constant` | `config.cpp:464-466` |
+| `leafEmissivity` | 地类 1 − reflTir − transTir（内置 0.975，2026-12-08 起） | (0,1]；写了时替换所有植被地类的叶片发射率，能量平衡与成像共用 | `config.cpp:461`，`:476` |
+| `soilConductivity` / `soilVolumetricCapacity` | 不写时取地类表 `soil.conductivity` / 热容（内置 1.55 / ≈1.298×10⁶，2026-12-08 起） | >0 | `config.cpp:462-463` |
+| `soilThermal` | `moisture`（2.2.0 起） | `moisture`（Johansen；2026-12-08 公式统一起调用共用库 `johansenSoilThermal`，孔隙水热容 4.18×10⁶ → 4.186×10⁶）/`constant` | `config.cpp:464-466` |
 | `soilHeatFraction` | 0.35（2026-11-28 由 0.25 统一） | [0,1]，仅 `direct` 方法使用 | `config.cpp:467-469` |
 | `spectralBinNm` | 50 | 1–100 的整数（nm） | `config.cpp:470-471` |
 | `maxIterations` | 50 | ≥1（服务端要求 1–10000 整数） | `config.cpp:472`；`config.mjs:60-64` |
@@ -2235,7 +2243,7 @@ EB 的物理核心只用六个量：近地面气温、水汽压、气压、风�
 
 （`models/stream/forcing/forcing_metadata.cpp:57-126`，`:688-692`；服务端预设名清单 `server/stream/forcing.mjs:28`）
 
-预设可被覆盖：`{"preset": "...", "variables": {...}}` 对象逐键递归合并、数组与标量整体替换（`docs/forcing-metadata.md:27`，`models/stream/forcing/forcing_metadata.cpp:51-53`）。元数据主要段落：`time`（`variable`/`column`/`format`/`stepHours`/`utcOffsetHours`(±14 h)/`maxGapHours`）、`grid`（经纬度变量别名）、`station`、`variables`（各通道的 `source/unit/scale/offset/kind/stamp/height_m/missing/range`）、`heightCorrection`（风对数律、气温递减率）、`spatial`（`bilinear`；站点 `nearest`/`idw`、`maxStations` 1–4、`lapseRateKPerKm` 0–20，缺省 6.5）（`models/stream/forcing/forcing_metadata.cpp:423-438`，`:512-529`，`:607-662`）。向下短波必需，缺则报错；向下长波缺失时可写 `fallback: "brutsaert"`（晴空参数化，强制警告“不含云，阴天偏低”）。高度缺失时风缺省 10 m、气温/湿度缺省 2 m，给警告且不订正（`models/stream/forcing/forcing_metadata.cpp:523-529`，`:557-560`）。时间重采样、站点插值、单位表的细节见 `docs/forcing-metadata.md` 第 3–6 节；`forcing_resample.cpp`、`station_source.cpp` 的实现细节本章未逐行核对（**待核实**）。
+预设可被覆盖：`{"preset": "...", "variables": {...}}` 对象逐键递归合并、数组与标量整体替换（`docs/forcing-metadata.md:27`，`models/stream/forcing/forcing_metadata.cpp:51-53`）。元数据主要段落：`time`（`variable`/`column`/`format`/`stepHours`/`utcOffsetHours`(±14 h)/`maxGapHours`）、`grid`（经纬度变量别名）、`station`、`variables`（各通道的 `source/unit/scale/offset/kind/stamp/height_m/missing/range`）、`heightCorrection`（风对数律、气温递减率）、`spatial`（`bilinear`；站点 `nearest`/`idw`、`maxStations` 1–4、`lapseRateKPerKm` 0–20，缺省 6.5）（`models/stream/forcing/forcing_metadata.cpp:423-438`，`:512-529`，`:607-662`）。向下短波必需，缺则报错；向下长波缺失时可写 `fallback: "brutsaert"`（晴空参数化，强制警告“不含云，阴天偏低”；值名沿用，2026-12-08 公式统一起按 Prata 1996 计算，无湿度时 Swinbank，`forcingClearSkyLongwave`）。高度缺失时风缺省 10 m、气温/湿度缺省 2 m，给警告且不订正（`models/stream/forcing/forcing_metadata.cpp:523-529`，`:557-560`）。时间重采样、站点插值、单位表的细节见 `docs/forcing-metadata.md` 第 3–6 节；`forcing_resample.cpp`、`station_source.cpp` 的实现细节本章未逐行核对（**待核实**）。
 
 #### 5.5.2 数据包登记与索引
 
@@ -2261,7 +2269,7 @@ EB 的物理核心只用六个量：近地面气温、水汽压、气压、风�
 
 #### 5.5.4 校验与登记任务
 
-`forcing-check` 分两步：元数据（结构、枚举、单位、kind/unit 匹配）→ 数据（变量/列是否存在，时间解析，站点位置）；必需量缺失报错，可选量（`skt`、`swvl1`、`z`，及有 Brutsaert 回退的长波）仅警告（`models/stream/forcing/forcing_metadata.cpp:860-883`）。服务端 `POST /api/stream/forcing/check` 把元数据（预设名/对象/路径）、数据包与站点文件交给引擎，限时 60 s，退出码 0 或 3 都解析为报告，其余视为异常（`server/stream/index.mjs:547-570`）。
+`forcing-check` 分两步：元数据（结构、枚举、单位、kind/unit 匹配）→ 数据（变量/列是否存在，时间解析，站点位置）；必需量缺失报错，可选量（`skt`、`swvl1`、`z`，及有晴空回退（`fallback: "brutsaert"`，2026-12-08 公式统一起按 Prata 1996）的长波）仅警告（`models/stream/forcing/forcing_metadata.cpp:860-883`）。服务端 `POST /api/stream/forcing/check` 把元数据（预设名/对象/路径）、数据包与站点文件交给引擎，限时 60 s，退出码 0 或 3 都解析为报告，其余视为异常（`server/stream/index.mjs:547-570`）。
 
 登记在服务端是一个入队任务（kind = `era5`）：1–4096 个文件且必须存在；`metadata`（缺省取 `product`）不是 `era5/era5-land/auto` 即走 `forcing-register`，内联对象先存成 `<era5-packs>/metadata/pack-<时间戳>.metadata.json`；`station-csv` 与站点形态一律拒绝登记；命令行过长（>30000 字符）时改写 `pack-<时间戳>.files.txt` 并用 `--files-from`；任务**成功退出码只有 0**，因此 `era5-register` 返回 3（必需变量不连续）在服务端等同失败，半成品索引与元数据副本被删除；成功后若给了 `label` 则写回索引（`server/stream/index.mjs:427-486`）。索引目录默认 `~/Documents/Stream Studio/era5-packs/`（`server/stream/index.mjs:84-86`）。
 
@@ -2319,7 +2327,9 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 2. 记录过境时刻的 7 个强迫量到 `eb_forcing.tif`。
 3. **水体**不求能量平衡，四组分取过境时刻 `skt`（无 `skt` 时取 2 m 气温）。
 4. 其余地类：用 `buildSurface` 组装地表（土壤发射率按含水量在干端与饱和端间插值；冰雪类设上限 273.15 K，多余能量记融化热汇），`initialState` 取起点 2 m 气温 `t2m` 作全部初温（无效时依次退回起点后第一个有效 `t2m`、首个模拟日平均气温，并只告警一次）。
-5. 沿 `nodes` 逐节点：SPA 太阳位置 → 该节点自己的日序数 → 像元强迫（空间双线性、时间线性；有 DEM 与 `z` 时按高度差订正气温与气压）→ 水平/坡面短波与吸收 → `solveEnergyNode`；节点 0 的 `dt` 固定 3600 s，其余为与上一节点的间隔；**1/L 括号法回退只用于过境节点**。
+5. 沿 `nodes` 逐节点：SPA 太阳位置（2026-12-08 公式统一：ΔT 用 Espenak–Meeus 多项式 `spaDeltaT`，按本节点气象 p、T 做大气折射，海拔取 DEM）→ 该节点自己的日序数 → 像元强迫（空间双线性、时间线性；有 DEM 与 `z` 时按高度差订正气温与气压）→ 水平/坡面短波与吸收 → `solveEnergyNode`；节点 0 的 `dt` 固定 3600 s，其余为与上一节点的间隔；**1/L 括号法回退 2026-12-08 起对所有节点启用**（原只用于过境节点；只有 maxIterations 内未闭合的节点进入括号法，预算 8×maxIterations）。
+
+STREAM EB 物理（2026-12-08 公式统一，详见 `models/engine/docs/stream.md`“公式统一（2026-12-08）”一节与《理论手册》）：ψ 走共用库、ζ 一律夹到 [−5, 1]；裸土 kB⁻¹ 按地类选 Yang/Kanda/Brutsaert；Ball–Berry 叶面湿度/叶面 CO₂ 自洽（40 次、1e-6 ppm），凝露时潜热分母只用 ra；城市 d、z0 用 Macdonald 1998，屋面/墙面 DOE-2（R_f 1.52），路面对数律（z0 0.05 m）+ Kanda kB⁻¹，墙体内表面 Robin 边界 h_in = 7.69（城市参数 `indoorConvection`）；长波回退 Prata/Swinbank。
 6. 写组分温度、18 个通量/诊断波段（含冰雪时加第 19 波段）；无叶（LAI=0）时 Tcs、Tch 置 NaN。统计未收敛、温度被钳在限值（175–380 K）上的像元数。
 
 （`image.cpp:719-920`，`:1056-1136`；`models/stream/physics/energy.h:50-51`）
@@ -2353,7 +2363,7 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 
 #### 5.7.2 反演（inversion）
 
-观测项：`name`、`kind`（`brightness` 缺省 / `lst`）、`value`（K，栅格或常数，必填）、`wavelength`（3–20 μm，必填）、`sigma`（缺省 0.5 K）、可选 `vza/vaa`（缺省沿用场景几何）。公共参数：`prior.sd`（缺省 5 K，0.1–100）、`prior.correlation`（缺省 0，0–0.95，仅 LSCT）、`emissivitySd`（缺省 0.01，0–0.1，仅 LST）、`window`（缺省 1，奇数 1–9，仅 LSCT）、`maxIterations`（缺省 20，1–100）、`mask`（栅格，非零 = 云/无效，必须是文件）；收敛阈值 `tolerance = 1e-3 K`（`server/stream/config.mjs:317-352`，`models/stream/app/config.cpp:195-240`，`models/stream/app/config.h:57-68`）。
+观测项：`name`、`kind`（`brightness` 缺省 / `lst`）、`value`（K，栅格或常数，必填）、`wavelength`（3–20 μm，必填）、`sigma`（缺省按类型：LST 1 K、亮温 0.5 K，2026-12-08 起）、可选 `vza/vaa`（缺省沿用场景几何）。公共参数：`prior.sd`（缺省 5 K，0.1–100）、`prior.correlation`（缺省 0.25，0–0.95，仅 LSCT）、`emissivitySd`（缺省 0.01，0–0.1，仅 LST）、`window`（缺省 3，奇数 1–9，仅 LSCT）、`maxIterations`（缺省 20，1–100）、`mask`（栅格，非零 = 云/无效，必须是文件）；收敛阈值 `tolerance = 1e-3 K`（`server/stream/config.mjs:317-352`，`models/stream/app/config.cpp:195-240`，`models/stream/app/config.h:57-68`）。
 
 - **LST**：每像元一个辐射温度（四组分取同一温度），1/σ² 加权 Gauss–Newton，发射率误差并入观测方差；初值为有效观测均值，温度搜索域 150–400 K；解在 200–380 K 外时不输出，只写 QA 位 2。**不需要**组分温度或 `thermal.enabled`。产品：`lst.tif`、`lst_uncertainty.tif`、`lst_qa.tif`（4 波段：QA、残差 RMS、使用观测数、有效发射率）（`models/stream/app/inversion.cpp:289-392`）。
 - **LSCT**：以本次运行的组分温度（RT 输入或 EB 解）为背景的 MAP Gauss–Newton，B = σ²[(1−r)I + r11ᵀ]，可共享 s×s 同地类窗口；只处理有观测权重的组分，缺背景则失败。产品：`lsct.tif`（4 波段后验温度）、`lsct_uncertainty.tif`、`lsct_qa.tif`（7 波段：QA、残差、DFS、观测数、迭代、J_b、J_a）、`lsct_fractions.tif`、`lsct_radiance_fractions.tif`。后验温度**替换**背景用于本次成像；EB 时 `components.tif` 仍保存 EB 解，`posteriorComponents` 统计后验（`models/stream/app/inversion.cpp:393-642`，`models/stream/app/image.cpp:1274-1277`，`:1499-1511`）。LSCT 与同化在 RT 下即使不启用热红外也要求组分温度作背景（`server/stream/config.mjs:576-578`）。
@@ -2362,7 +2372,7 @@ nodes      = start, start+1h, … 直到 < overpass−300 s，再加上 overpass
 
 配置只需 `observation` 与 `data`；其余为引擎内置默认。可选项：`optical`（光学反射率观测，波段数 = 光学波段数，给出时 LAI 加入控制量）、`uncertainty`（1σ，与 `covariance` N×N 行主序波段 K² 二选一）、`qa`（uint16 位掩码栅格）、`opticalUncertainty/opticalQa`、`sigmaBrightnessK`（0.5）、`sigmaLstK`（1.0）、`sigmaComponentK`（2.0）、`sigmaReflectance`（0.02）、`lstWavelengthUm`（10.5，3–25）、`rejectQaBits`（895）、`observationLevel`（亮温须为 `canopy`，其余 `surface`，暂无 TOA 算子）、`sourceIds/priorSourceIds`（不得重叠，否则“不能假设误差独立”）、`views[]`（附加视角，**仅亮温**，≤16 个，需 `data` 与 `vza/vaa`，同一亮温文件不得重复）（`server/stream/config.mjs:369-419`，`models/stream/app/config.cpp:246-346`，`models/stream/app/config.h:84-98`）。数据波段数：亮温 = 热红外波段数、LST = 1、组分温度 = 4；亮温同化须启用热红外，光学观测须启用光学（`models/stream/app/assimilation.cpp:206-210`，`config.cpp:340-343`）。
 
-内置默认（`models/stream/app/assimilation.cpp:55-65`）：背景误差——组分温度 5 K（相互相关 0.5）、土壤水分 0.10（范围 0.02–0.60）、Vcmax25 相对 0.3（下限 10，范围 5–250）、LAI 相对 0.3（下限 0.5，上限 10）；温度搜索域 150–400 K；分析温度合理范围 200–380 K；最大迭代 RT 20、EB 10；收敛判据为各控制量步长 < 背景 σ 的 1e-3；`DFS < 0.2` 置低支持位。
+内置默认（`models/stream/app/assimilation.cpp:55-65`）：背景误差——组分温度 5 K（相互相关 0.25）、土壤水分 0.10（范围 0.05–0.55）、Vcmax25 相对 0.3（下限 10，范围 5–250）、LAI 相对 0.3（下限 0.5，上限 10）；温度搜索域 150–400 K；分析温度合理范围 200–380 K；最大迭代 RT 20、EB 10；收敛判据为各控制量步长 < 背景 σ 的 1e-3；`DFS < 0.2` 置低支持位。
 
 控制量：**RT** 为背景有效的组分温度；**EB** 为土壤水分（外加 C3/C4 且 LAI>0 时的 Vcmax25），温度由过境节点能量平衡的隐式导数 dT/dx = −(∂R/∂T)⁻¹∂R/∂x 给出（`EbSolver`，Dual 数前向微分）；有光学观测时再加 LAI。只分析 `vegetation` 类像元；每像元的观测须满足 150–400 K、误差有限正、QA 被接受，光学观测还须太阳在地平线上且反射率 ∈ [0,1]；`covariance` 只覆盖主视角热红外观测（`models/stream/app/assimilation.cpp:283-424`，`models/stream/app/image.cpp:930-1036`）。每个高斯–牛顿步在候选点求值并仅当 MAP 代价下降才接受，依次回溯 1、1/2、1/4（物理与数学推导见《理论手册》15.6 节）。**分析场整体替换背景组分温度**（及作为控制量的 LAI、土壤水分），本次所有光学/热红外产品是分析场的正向图像；背景单独保存（`models/stream/app/image.cpp:1291-1306`）。
 
@@ -2884,7 +2894,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 2. **FacetEB 的 non_converged 不是失败，也不是通过**：结果被保留，但必须读 `facetrt.json`/`faceteb.json` 的收敛诊断，统计未达容差的节点数，再决定能否使用。
 3. **VoxelEB 的收敛看诊断，不只看退出码**：VoxelEB 原生 CPU 与带收敛诊断的 Vulkan 运行会返回 2（non_converged）；没有诊断信息的旧运行仍以 0 退出，必须检查 `statesOutsideTolerance`、`budgetStatesOutsideTolerance` 以及能量闭合残差。
 4. **不要把编译通过或单元测试通过当作数值正确的证明**：几何取整、观测角、占位热属性等修改会改变数值，发布前必须用 `tests/` 下的编号工程做新旧引擎对比，核对 G/Rn、反射率、亮温、迭代次数与耗时（第 6 章 6.3）。
-5. **热红外结果必须确认温度来源**：VoxelRT/RayTracing 没有热属性时使用 300 K 占位（无提示）；STREAM 组分温度必须以 K 给出（150–400 K），误填 ℃ 在栅格输入时只表现为 `thermalFailedPixels` 增多。
+5. **热红外结果必须确认温度来源**：VoxelRT/RayTracing 没有热属性时使用 305/295 K 占位（2026-12-08 起与工程 JSON 缺省一致，原 300 K；无提示）；STREAM 组分温度必须以 K 给出（150–400 K），误填 ℃ 在栅格输入时只表现为 `thermalFailedPixels` 增多。
 6. **输入路径使用全英文可写路径**：引擎侧经窄字符接口读取，中文或代码页外字符可能打开失败；STREAM 读取 ERA5 NetCDF 时还依赖 8.3 短文件名。
 7. **运行目录不可复用，也不可手工修改**：每次运行的工程、气象会冻结在 `input/` 下；外部资源中，工程内或用户自己的文件复制到 `input/assets/` 并记录哈希，安装包/仓库库路径（`assets/…`，如大气 LUT、纹理库、光谱库、内置示例输入）原地引用、只记文件身份。运行期间改动“被复制的文件”不会影响本轮；改动“库文件”会在出图前被发现并拒绝出图。
 8. **同一时刻只运行一个引擎进程**：stream-engine 与 STREAM 各自串行；STREAM 的反演与同化互斥（第 5 章）。
@@ -2936,7 +2946,7 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 | 1 | `HISTREAM_ROOT` 在源码中无读取点，实际作用未知；打包安装版中后台线程能否启动未实测；`STREAM_STUDIO_DATA_ROOT` 回退目录是否被 `userOpenPathAllowed` 放行；服务进程崩溃重启后界面是否自动恢复工程 |
 | 2 | `mode` 与 `project.mode` 是否总一致；`taskkill` 终止后 `close` 的 `code` 取值；spawn 失败是否同时触发 `close`；`.stream-transient-*.json` 在失败路径是否被清理；Voxel/RayTracing 各模式的 ENVI 文件名与 `process/`、`diagnostics/` 清单；`sensor.x/y` 与 `Tsold/Tsoil` 单位约定 |
 | 3 | 总内存/显存预算缺失时的行为；VoxelRT 除 gap 阶段外着色器缺失时的失败路径；设备排序细节（`facetrt_vulkan.h`） |
-| 4 | VoxelEB `Tsold` 为 null 时的取值；FacetEB 气象文件中水汽压与气压单位（按 hPa 使用）；成像波段 0.001 换算因子与太阳位置海拔固定 100 m 的依据；VoxelEB `updateL` 是否有其他调用方；`SolarStepLimit` 取值 |
+| 4 | VoxelEB `Tsold` 为 null 时的取值；FacetEB 气象文件中水汽压与气压单位（按 hPa 使用）；成像波段 0.001 换算因子的依据（太阳位置海拔 2026-12-08 已改为工程海拔/0 m）；VoxelEB `updateL` 是否有其他调用方；`SolarStepLimit` 取值 |
 | 5 | GLDAS 预设的变量与参考高度；强迫重采样与站点插值的细节；工作台是否把 `scene.outputRoot` 设为工程目录下的 output；`readTiff` 的 nodata 与 scale 处理；`/api/stream/raster` 后台线程实现 |
 | 6 | `thermalSurfaceStretch` 间隙阈值单位；引擎写入 `zeroVisibilitySamples` 的位置；前端 VoxelEB“x/50 迭代”的 50 与引擎常量是否一致；耦合迭代、温度容差/松弛、天空温度是否有服务端校验；build-manifest 运行期与源码的比对；tools 下 STREAM、pytest、C++ 测试是否纳入发布流程 |
 

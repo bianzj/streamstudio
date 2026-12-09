@@ -1,4 +1,9 @@
-"""VoxelEB H and LE against pinned GLSL formulas and centered differences."""
+"""VoxelEB H and LE against pinned GLSL formulas and centered differences.
+
+2026-12-08 公式统一（规范 §1.3、§1.14、§1.15）：参考式改为新式——凝露（e_a ≥ es）时 LE 只用 ra（绕过表面/气孔阻抗；
+Newton 斜率仍按 ra + rs，只影响引擎模式收敛路径）；Kondo–Ishida 自由对流删除；θ < 0.03 干土截断删除；
+土壤常数 rss 不再按 θref/θ 缩放（rssMethod = constant）。着色器哈希待 unify-hs2 完成后重钉。
+"""
 
 from hashlib import sha256
 from pathlib import Path
@@ -51,7 +56,7 @@ def shader_vapor(temperature):
     # functions.glsl:190-202
     celsius = temperature - 273.15
     vapor = 6.107 * np.power(10., 7.5 * celsius / (237.3 + celsius))
-    slope = vapor * 2.3026 * 7.5 * 237.3 / np.square(237.3 + celsius)
+    slope = vapor * np.log(10.) * 7.5 * 237.3 / np.square(237.3 + celsius)  # 2026-12-08 参数统一：精确 ln10（原 2.3026）
     return vapor, slope
 
 
@@ -60,7 +65,8 @@ def shader_latent(temperature, density, pressure, local_vapor, aero, surface):
     vapor, vapor_slope = shader_vapor(temperature)
     e_to_q = 18. / 28.96 / pressure
     latent_heat = (2.501 - .002361 * (temperature - 273.15)) * 1e6
-    flux = density / (aero + surface) * latent_heat * (vapor * e_to_q - local_vapor * e_to_q)
+    path = np.where(local_vapor >= vapor, aero, aero + surface)       # 凝露绕过 rs（规范 §1.15）
+    flux = density / path * latent_heat * (vapor * e_to_q - local_vapor * e_to_q)
     slope = density * latent_heat * e_to_q * np.maximum(vapor_slope, 0.) / np.maximum(aero + np.maximum(surface, 0.), 1.)
     return np.stack((flux, slope))
 
@@ -153,22 +159,17 @@ def test_state_fluxes_and_material_factors(material, moisture, coefficient):
     _, flux = energy_pass(state, surface, forcing, radiation, material=material, leaf_method=1,
                           advance=False, update_physiology=False)
 
-    # fluid_coupling.glsl:298-318 and budget.comp:249-253,289-303. This uses the non-MOST branch.
+    # 2026-12-08 公式统一（规范 §1.3）：Kondo–Ishida 自由对流删除，只剩强迫导度 1/ra
     excess = temperature - local_temperature
-    x = np.clip(excess, 0., 60.)
-    q = x * x + 1.
-    free = 0. if leaf else .0025 * x * q ** (-1. / 3.)
-    extra = 0. if leaf else .0025 * x * (q ** (-1. / 3.) - (2. / 3.) * x * x * q ** (-4. / 3.))
-    conductance = 1. / 54. + free
+    conductance = 1. / 54.
     expected_h = density * 1004. * conductance * excess
-    expected_h_slope = density * 1004. * (conductance + extra)
+    expected_h_slope = density * 1004. * conductance
     # evapo.comp:141-156,191-205, budget.comp:260-266,317-331,384-424 and fluid_coupling.glsl:63-73.
     surface_resistance = 12.
     if leaf:
         surface_resistance = 2. * whole_rs
-    elif material == "soil":
-        surface_resistance = surface_resistance * .15 / moisture
-    factor = 0. if material == "building" or (material == "soil" and moisture < .03) else coefficient
+    # 2026-12-08 公式统一（规范 §1.14）：VoxelSurface.sellers 缺省 False = 材质常数 rss（不缩放），干土截断删除
+    factor = 0. if material == "building" else coefficient
     expected_le, expected_le_slope = factor * shader_latent(temperature, density, node_pressure, local_vapor,
                                                            1. / conductance, surface_resistance)
     faces = 2 if leaf else 1

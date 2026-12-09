@@ -45,8 +45,8 @@ namespace fs = std::filesystem;
 // 常量：组分数；迭代的温度搜索域 150–400 K；产品有效范围 200–380 K（与 LS4T LSCT 一致）；
 // kAbsentWeight：窗口内某组分权重和低于此值时视为未被观测，不参与 LSCT 控制量。
 constexpr int kComponents = 4;
-constexpr double kMinTemperature = 150.0, kMaxTemperature = 400.0;    // search domain (K)
-constexpr double kValidLow = 200.0, kValidHigh = 380.0;               // product range (K), as LS4T LSCT
+constexpr double kMinTemperature = kComponentInputLowK, kMaxTemperature = kComponentInputHighK;  // search domain (K)
+constexpr double kValidLow = kProductValidLowK, kValidHigh = kProductValidHighK;                  // product range (K), as LS4T LSCT
 constexpr double kAbsentWeight = 1e-4;                                // summed weight below which a component is unobserved
 
 using Matrix = std::array<std::array<double, kComponents>, kComponents>;
@@ -891,7 +891,8 @@ int runSplitWindow(const ImageConfig& config, const std::string& overpass)
                 continue;
             }
             const double temperature = splitWindowTemperature(table, shortBt[k], longBt[k], shortE[k], longE[k], vza[k], water[k]);
-            if (!(temperature >= 220 && temperature <= 365)) {
+            // 2026-12-08 参数统一：产品有效域与 LST/LSCT/同化相同（原 220–365 K）。
+            if (!(temperature >= kValidLow && temperature <= kValidHigh)) {
                 qa[k] = kQaOutOfRange;
                 ++outOfRange;
                 continue;

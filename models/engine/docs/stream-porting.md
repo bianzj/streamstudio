@@ -8,19 +8,19 @@
 
 | 本目录 | 参考来源 | 处理 | 对照 |
 | --- | --- | --- | --- |
-| `shared/imaging/physics/optics.*` | `base/leafopt.py` fluspect、`base/soilopt.py` BSM、`scifuns.cpp` calctav | 数值逐项保留；BSM 湿土于 2026-11-20 改为 SCOPE soilwat（k = 0..6 水膜 Poisson 混合、双程 tw），与 `soilopt._soilwat` 相差 < 2×10⁻⁶ | — |
+| `shared/imaging/physics/optics.*` | `base/leafopt.py` fluspect、`base/soilopt.py` BSM、`scifuns.cpp` calctav | 数值逐项保留；BSM 湿土于 2026-11-20 改为 SCOPE soilwat（k = 0..6 水膜 Poisson 混合、双程 tw），与 `soilopt._soilwat` 相差 < 2×10⁻⁶；2026-12-08 公式统一：soilwat 逐波长内核移到 `shared/optics/bsm_soil.h`（FacetEB / VoxelEB 共用），逐位不变 | — |
 | `shared/imaging/physics/radiosity.*` | `base/node_radiosity.py` 的 `hom3` 调度、`base/canopy_closure.py` | 均匀冠层两层的 5 状态节点系统：交换因子、全阶短波/长波、有效发射率、方向多次散射 | T1 |
 | `shared/imaging/physics/canopy.*` | `base/canopy_closure.py` fractions/reflectance、`base/hotspot.py`、`base/row_closure.py`、`base/vnir.py` | 均匀冠层标准闭合：双尺度热点、两层光照叶近似、球面叶片一次散射系数（标量模板，可自动微分，平地均质像元与反演 / 同化用） | T1 |
 | `shared/imaging/physics/structured_canopy.*` | `base/gap.py`、`base/row_closure.py`、`base/crown_parametric.py`、`base/hotspot.py`、`base/canopy_closure.py`、`base/node_radiosity.py` | 垄行（row3）、离散树冠（crown2）的四组分比例、有效发射率、方向反射率（2026-12-06，T1；坡面局地坐标 T3），只有 double 版本 | T1、T3 |
 | `pixeleb/shortwave.*` | `base/tirteb_radiation.py` `_plane_prepare_shortwave`、`base/radiation.py` 直散分配 | 默认 50 nm 分组（约 41 个波段）节点辐射度吸收，`spectralBinNm` 可设 1 做 1 nm 全谱；0.8/0.2 直散分配、晴空 DNI 限幅、PAR | T2（经 structured_shortwave） |
 | `pixeleb/structured_shortwave.*` | `base/tirteb_radiation.py` 的 row3 / crown2 节点表 | 垄行、树冠能量平衡的场景权重、短波与长波收支（2026-12-06，T2） | T2 |
 | `pixeleb/energy.*` | `base/pipeline.py`、`base/aerodynamic.py`、`base/eb.py`、`base/biochemical.py`、`base/evapo.py`、`base/energy_solver.py` | TIRTEB 组件能量平衡、气动/气孔阻抗、温度修正、1/L 松弛求解、联合求解后备（有界 LM） | 无（四组分能量平衡核心没有 TiRT 参考值） |
-| `pixeleb/heat_conduction.*` | `base/heat_conduction.py` | `surface` 7 h 温度历史卷积（与 TIRTEB `HISTORY_SECONDS` 相同）、`depth` 2 m 土柱（16 节点，向后欧拉） | 城市围护结构部分 T5 |
+| `pixeleb/heat_conduction.*` | `base/heat_conduction.py` | `surface` 7 h 温度历史卷积（与 TIRTEB `HISTORY_SECONDS` 相同）、`depth` 土柱（2026-12-08 公式统一：3 m、17 层，顶层 1 cm ×1.3，零通量；原 2 m 16 层），向后欧拉 | 城市围护结构部分 T5 |
 | `shared/imaging/physics/brightness.h` | `base/brightness.py` / TiRT c1、c2 | Planck 辐亮度与反演亮温 | — |
 | `pixeleb/forcing/*` | 无（TiRT 读 CSV 气象） | 气象强迫元数据驱动：ERA5 / ERA5-Land（原路径）、GLDAS 风格 3 h 网格、气象站 CSV，统一标准化为 ERA5 命名的 SI 标准量（`docs/forcing-metadata.md`） | — |
 | `shared/imaging/physics/terrain_cones.*`、`pixeleb/cone_energy.*` | `base/terrain_exchange.py`、`base/terrain_forest.py`、`base/optical_terrain_standard.py`、`base/terrain_energy.py` | 统计锥复合地形（2026-12-06，T3b）：成像与能量平衡逐句移植，standard 闭合，只有 double 版本 | T3b |
 | `shared/imaging/physics/urban.*`、`shared/imaging/urban_scene.*`、`shared/imaging/urban_spec.h` | `base/optical_urban.py`、`base/urban_veg.py`、`base/urban_radiosity.py`、`base/optical_urban_layer.py` | 城市 8 组分（屋顶、墙面、街道、街道植被）的有效发射率与方向反射率（2026-12-06，T4） | T4 |
-| `pixeleb/urban_energy.*` | `base/urban_energy.py`、`base/aerodynamic.py` 城市分支、`base/heat_conduction.py` `implicit_profile`、`base/evapo.py` `urban_evapotranspiration`、`base/eb.py` `rebalance_urban` | 城市能量平衡：辐射收支、城市阻抗、围护结构热传导（2026-12-06，T5） | T5 |
+| `pixeleb/urban_energy.*` | `base/urban_energy.py`、`base/aerodynamic.py` 城市分支、`base/heat_conduction.py` `implicit_profile`、`base/evapo.py` `urban_evapotranspiration`、`base/eb.py` `rebalance_urban` | 城市能量平衡：辐射收支、城市阻抗、围护结构热传导（2026-12-06，T5）；2026-12-08 公式统一后阻抗（Macdonald / DOE-2 / 路面对数律 + Kanda）与围护结构室内边界（Robin h_in = 7.69）有意偏离 TiRT | T5（辐射部分；阻抗与围护结构只报告差值） |
 | `shared/imaging/classes.*`、`resources/stream/classes.json` | `base/io.py` `read_defined`、`defined.txt` | IGBP 参数表，带单位说明；地类条目的冠层结构键（`structure`、`rows`、`crown`、旧三元组）解析成 `CanopyStructure` | — |
 | `shared/imaging/image.cpp`、`shared/imaging/thermal_view.*`、`pixeleb/pixeleb.*`、`pixelrt/pixelrtio.*` | 成像链路 | 逐像元 EB 时序与方向成像 | — |
 
@@ -30,13 +30,13 @@
 
 - **短波**：`shortwave_diffuse_fraction=0.2`；`-1` 时按 Erbs 反算（晴空指数含日地距离因子 E0，与 TiRT `radiation.py` 一致，2026-11-21 FIX C7；太阳在地平线以下时散射比取 1）。启用 `shortwave_enforce_solar_limit`：晴空 DNI（Meinel，Kasten–Young 大气质量、年内日地修正）为直射上限，超出的直射功率转为漫射，总短波保持不变。受光面不被照亮（SPA 天顶角 ≥ 90° 或坡面背光）时全部短波按漫射分配，不再丢弃直射部分；节点短波与冠层直射几何使用同一 SPA 太阳位置（2026-11-21 FIX C10）。
 - **气孔温度修正**（2026-11-21 FIX B3）：所有 C3/C4 地类开启 Vcmax/Rd/Kc/Ko 温度修正（TiRT `tcor=1`、StreamEarth `Tcor=1`），`classes.json` 省略 `temperatureCorrection` 时缺省为 true。此前只有草地开启，且 PORTING 未将其列为有意差异。
-- **kB⁻¹**（2026-11-21 FIX B4 说明）：`heatRoughnessKb` 只作用于裸土整体阻抗（LAI=0 全部、LAI<0.5 按 1−smoothstep 权重），LAI≥0.5 时由冠层阻抗网络决定，与 TiRT `_bulk_resistance`（z0h=0.1·z0 只用于裸土/城市）相同。
+- **kB⁻¹**（2026-11-21 FIX B4 说明）：kB⁻¹ 只作用于裸土整体阻抗（LAI=0 全部、LAI<0.5 按 1−smoothstep 权重），LAI≥0.5 时由冠层阻抗网络决定。2026-12-08 公式统一（规范 §4）：不再用 TiRT 的 z0h=0.1·z0 或地类常数，改为公式（土壤 / 冰雪 Yang 2008，不透水面 Kanda 2007，水面 Brutsaert），`heatRoughnessKb>0`（配置或用户 classTable）为显式覆盖；与 TiRT 有意不同。
 - **长波**：`hom3` 节点辐射度全阶，土壤—冠层互易；节点发射按光照/阴影温度四次方与面积份额混合。
-- **气动**：Raupach `d`、`z0`（`G1=max(3.3,(Cs+Cr·LAI/2)^-1/2)`），冠层上方/叶边界/冠层内到土壤分段阻抗，每段上限 400 s m⁻¹；有效风速 `sqrt(u²+wstar²)`，`wstar` 由场景显热；LAI<0.5 时按 smoothstep 混合到裸土；稳定层结全廓线统一 `xeff=min(1/L,1/zref)`。
-- **气孔**：Farquhar/Ball-Berry，净光合 ≤0 时不再取 625000 s m⁻¹，而是 `stomatal_g0=0.01 mol m⁻² s⁻¹` 下限；阻抗换算用 `rho_air/M_air`。
-- **温度修正**：默认 `temperature_method=robust`（0.8 阻尼、单步上限 5 K，最多 50 次迭代），可设 `direct`（含潜热导数的近似导数）；温度保护范围 175–380 K（2026-11-24 起；原下限 240 K 会把极寒像元钳死且不收敛）。过境节点在 `maxIterations` 内未闭合时，继续最多 4 × `maxIterations` 次迭代的 1/L 括号法回退（先在冻结的 1/L 下用 0.25 欠松弛的温度/阵风更新闭合残差，再对 1/L 扩展 + 二分；不比原终点更好则保留原终点）；移植时该回退只作用于过境节点，起转节点不用。LAI 有效范围 0–20（nodata、负值、>20 视为无效输入）。同化的 EB 雅可比对 LAI 包含气动阻抗、位移高度、粗糙度、u*、rac 与叶边界层的偏导（`aerodynamicResistances` 对标量类型模板化），1/L 与阵风仍冻结。
-- **稳定度**：`1/L` 松弛更新，限制在 ±5 m⁻¹（2026-11-24：松弛系数自适应，初值 0.5，1/L 误差变号时减半、下限 0.02，同号时每步增长 10%、上限 0.5。固定 0.5 对强不稳定冠层——u* 约 0.05–0.2 m s⁻¹、LAI 2–3、目标映射斜率远小于 −1——会进入 6 周期极限环，50 次迭代不收敛），目标仅使用 H（`-κgH/(ρcpTa u*³)`）。迭代中要求组分最大能量残差 ≤0.5 W m⁻²、阵风显热残差 ≤1 W m⁻²、稳定度残差 ≤`1e-4+0.02|target|` m⁻¹。返回前重新计算，最终验收分别使用 2 W m⁻²（2026-11-28 起与 stream-engine 统一，原为 5 W m⁻²）、2 W m⁻²及两倍上述稳定度容差；最终 QA 与迭代提前退出条件不同。
-- **土壤热**：默认 `surface`（7 h 温度历史卷积，保存真实时间间隔）；`depth` 为 2 m 土柱，表层通量含半格储热；`direct` 为 `G = f·Rn`。
+- **气动**：Raupach `d`、`z0`（`G1=max(3.3,(Cs+Cr·LAI/2)^-1/2)`），冠层上方/叶边界/冠层内到土壤分段阻抗，每段上限 400 s m⁻¹；有效风速 `sqrt(u²+wstar²)`，`wstar` 由场景显热；LAI<0.5 时按 smoothstep 混合到裸土；稳定层结全廓线统一 `xeff=min(1/L,1/zref)`（2026-12-08 公式统一后改为 ζ 一律夹到 [−5, 1]，ψ、φ*、u*、Kh、rar、整体阻抗与阻抗网络调用 `shared/physics/unified_exchange.h`，有意偏离 TiRT）。
+- **气孔**：Farquhar/Ball-Berry，净光合 ≤0 时不再取 625000 s m⁻¹，而是 `stomatal_g0=0.01 mol m⁻² s⁻¹` 下限；阻抗换算用 `rho_air/M_air`。2026-12-08 公式统一（规范 §13）：TiRT 的 RH = ea/es(Tl)、Cs = Ca 闭式解改为叶面湿度与叶面 CO₂ 自洽求解（`ue::ballBerrySolve`，与 FacetEB / VoxelEB 同一函数），阻抗限幅 [1, 625000] s m⁻¹；凝露时绕过气孔 / 土壤表面阻抗（规范 §15）。有意偏离 TiRT。
+- **温度修正**：默认 `temperature_method=robust`（0.8 阻尼、单步上限 5 K，最多 50 次迭代），可设 `direct`（含潜热导数的近似导数）；温度保护范围 175–380 K（2026-11-24 起；原下限 240 K 会把极寒像元钳死且不收敛）。节点在 `maxIterations` 内未闭合时，继续最多 8 × `maxIterations` 次迭代的 1/L 括号法回退（先在冻结的 1/L 下用 0.25 欠松弛的温度/阵风更新闭合残差，再对 1/L 扩展 + 二分；不比原终点更好则保留原终点）。移植时该回退只作用于过境节点；2026-12-08 起对所有时次启用、预算由 4 × 改为 8 × `maxIterations`（公式统一后低风起转节点 u* ~ 0.03–0.05 m s⁻¹、H ≈ 0 时普通迭代在稳定 / 中性两支间振荡；在 maxIterations 内闭合的节点不受影响）。LAI 有效范围 0–20（nodata、负值、>20 视为无效输入）。同化的 EB 雅可比对 LAI 包含气动阻抗、位移高度、粗糙度、u*、rac 与叶边界层的偏导（`aerodynamicResistances` 对标量类型模板化），1/L 与阵风仍冻结。
+- **稳定度**：`1/L` 松弛更新，限制在 ±5 m⁻¹（2026-11-24：松弛系数自适应，初值 0.5，1/L 误差变号时减半、下限 0.02，同号时每步增长 10%、上限 0.5。固定 0.5 对强不稳定冠层——u* 约 0.05–0.2 m s⁻¹、LAI 2–3、目标映射斜率远小于 −1——会进入 6 周期极限环，50 次迭代不收敛），目标仅使用 H（`-κgH/(ρcpTa u*³)`）。迭代中要求组分最大能量残差 ≤0.5 W m⁻²、阵风显热残差 ≤1 W m⁻²、稳定度残差 ≤ max(`1e-4+0.02|target|`, `|κg/(ρcpTa)|·ΔH/u*³`) m⁻¹，ΔH 为阵风显热容差（迭代 1、验收 2 W m⁻²；第二项 2026-12-08 加入：目标 1/L 由 H 给出，H 只收敛到 ΔH，1/L 的要求不应严于它，等价于联合后备 LM 的稳定度残差以 W m⁻² 计 ≤ ΔH；u* 大时第二项可忽略，结果不变）。返回前重新计算，最终验收分别使用 2 W m⁻²（2026-11-28 起与 stream-engine 统一，原为 5 W m⁻²）、2 W m⁻²及两倍上述稳定度容差；最终 QA 与迭代提前退出条件不同。
+- **土壤热**：默认 `surface`（7 h 温度历史卷积，保存真实时间间隔）；`depth` 为 3 m 土柱（2026-12-08 公式统一，原 2 m），表层通量含半格储热；`direct` 为 `G = f·Rn`。
 - **初值与起转**（2026-11-21 FIX B9/B10 更正）：能量平衡从过境前第 `temperature.spinupHours` 个整点时次（**缺省 7，2026-11-24 由 24 h 改为 7 个时次**；起点相对过境往前数，不是固定的 00 UTC 或 24 h；向前取整到整点：最后一个早于“过境前 5 min”的整点往前数 N 个）开始逐时推进。改 7 的理由：2 m 气温已对结果约束很强，不需要起转太久；7 与 TIRTEB 表面热历史保留的 7 h 对应；相对过境计数，与经度无关。ERA5 数据包不覆盖该起点时退回数据包连续覆盖的最早时次并给出警告，`scene_summary.json` 的 `temperature.notes` 写“起转不足”，`spinupNodesRequested`/`spinupNodesUsed`/`spinupHoursUsed`/`marchStart` 记录实际起转。**初值（2026-11-24 改为全部用空气温度）**：土壤（光照/阴影）、叶片、土壤热历史（半无限方法 `history`）与 `depth` 土柱各层（同温）的初温都取起转起点时刻的 2 m 气温 `t2m`；起点 `t2m` 无效时退回起点后第一个有效 `t2m`，再退回首个模拟日（起点起至多 24 h）平均气温并在日志警告。理由：土壤温度并不确切已知（用户决定：EB 所有初值都用空气温度，不用 ERA5 `skt`/`stl1`/`stl2` 初始化土壤）；起转只有 7 个左右的节点，起点气温比“当天平均气温”更接近起点的实际状态。**旧做法**：土壤取起转起点的 `skt`（无效时退回首日平均气温），`depth` 土柱按 `stl1`/`stl2` 初始化，叶片取起点起至多 24 h 平均气温。`inverseObukhov`、`sceneSensible` 等其他初值不变。此前文档写“土壤与叶片取首日平均气温”与代码（`image.cpp` initialState）不符；此前起点固定为过境当天 00 UTC，东亚上午过境只积分约 2.5 h；2026-11-21 改为过境前 24 h，2026-11-24 改为过境前 7 个整点时次。
 - **水体（17）**：不求能量平衡，四组分取过境时刻插值的 ERA5 `skt`（`skt` 现为可选变量；数据包没有 `skt` 时水体改取过境时刻 2 m 气温并警告，`scene_summary.json` 的 `temperature.notes` 记“水体降级”）。
 
@@ -70,7 +70,7 @@
 
 数值来自 TiRT/TIRTEB 的 `read_defined` 默认值与 StreamEarth 地类表，以下为有意调整：
 
-- 土壤：`emissivity=0.955`（干端值，实际发射率按像元含水量升到饱和端）、`conductivity=1.55`、热惯量 1418.4（`volumetricCapacity` 由 `I²/λ` 换算为 1.298e6）、`surfaceResistance=200`、`resistance: "constant"`。注意（2026-12-06 更正）：能量平衡对土壤地类一律用运行配置的 `energy.soilResistance`（缺省 sellers，常数缺省 200）、`energy.soilConductivity`、`energy.soilVolumetricCapacity`（及 `soilThermal`）覆盖地类表的这几项（`pixeleb/pixeleb.cpp` buildSurface），表里土壤的 `resistance` / `surfaceResistance` / `conductivity` / `thermalInertia` 对土壤 EB 不起作用；此前写“`surfaceResistance=200` 常数模式”容易误解为实际生效。
+- 土壤：`emissivity=0.955`（干端值，实际发射率按像元含水量升到饱和端）、`conductivity=1.55`、热惯量 1418.4（`volumetricCapacity` 由 `I²/λ` 换算为 1.298e6）、`surfaceResistance=200`、`resistance: "sellers"`（2026-12-08 由从未生效的 `"constant"` 改为引擎实际缺省）。2026-12-08 起能量平衡对土壤地类读取地类表的这几项（`pixeleb/pixeleb.cpp` buildSurface），只有运行配置写了 `energy.soilResistance`（method / value）、`energy.soilConductivity`、`energy.soilVolumetricCapacity` 才覆盖；`soilThermal: "moisture"`（缺省）时导热率与热容仍由 Johansen 按含水量计算。（2026-12-06 曾记录：此前配置缺省值总是覆盖地类表，表里这几项对土壤 EB 不起作用。）
 - 城市（13）：不透水地面（反射率 0.15、发射率 0.95、表面阻抗 3662.86 s m⁻¹、热惯量 2000、导热率 1.5）+ 输入 LAI 的城市绿地（C3，Vcmax 60）。
 - 冰雪（15）：地面反射率 0.75、发射率 0.985、表面阻抗 100 s m⁻¹、导热率 0.5、热惯量 600；不进行光合作用。
 
