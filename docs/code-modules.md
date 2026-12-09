@@ -3239,7 +3239,7 @@ LS4T（`C:\work\ls4t`）的卫星产品算法由 `tools/sync-ls4t.py` 按映射�
 
 2026-12-06 起不再同步 LS4T 的测试，原 `python/tests-ls4t`、`python/stream-core/tests` 已删除（测试只保留 `tests/` 下的编号工程，见 8.6.1）。
 
-同步过来的文件除映射表 `intentionalFixes` 列出的有意修改（LS4T 缺陷修正）和 `singleReferenceEdits`（去掉两组分批处理命令行的版本选择）外不手改；不同步的并列变体与仍保留的变体代码及原因写在映射表 `excludedVariants`、`retainedVariantCode`；随包 Python 运行时由 `tools/build-python-runtime.mjs` 与 `tools/stage-package-assets.mjs` 整理到 `.packaging/python`（不含 numba；Python 库今后不随安装包带，安装流程待定）。`server/python-bridge.mjs` 给 Python 子进程设 `NUMBA_CACHE_DIR`（用户数据根下的 `numba-cache`）。
+同步过来的文件除映射表 `intentionalFixes` 列出的有意修改（LS4T 缺陷修正）和 `singleReferenceEdits`（去掉两组分批处理命令行的版本选择）外不手改；不同步的并列变体与仍保留的变体代码及原因写在映射表 `excludedVariants`、`retainedVariantCode`；随包 Python 运行时由 `tools/build-python-runtime.mjs` 与 `tools/stage-package-assets.mjs --python-only` 整理到 `.packaging/python`（只供开发者自用；2026-12-09 起安装包不打包 Python，不带解释器也不带 StreamStudio 的 Python 包）。`server/python-bridge.mjs` 给 Python 子进程设 `NUMBA_CACHE_DIR`（用户数据根下的 `numba-cache`）。
 
 ### 8.6 测试
 

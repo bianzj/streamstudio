@@ -57,16 +57,16 @@ export function pythonCandidates({ repoRoot, resourceRoot, env = process.env } =
 }
 
 // 作用：Python 包目录。开发机优先用仓库 python/stream-*（改代码立即生效）；否则用运行时旁的 stream-packages/*。
-// 2026-12-09：安装包不带 Python 解释器（用户自装，经 STREAM_PYTHON 指定）时，包目录取 <resources>/python/stream-packages。
-export function packagePaths({ repoRoot, resourceRoot, executable } = {}) {
+// 2026-12-09 起安装包不打包 Python：用户自装的 Python 需自行安装 StreamStudio 的 python/stream-* 包（pip install），
+// 这时这里返回空表，按解释器自己的 site-packages 导入。
+export function packagePaths({ repoRoot, executable } = {}) {
   const directories = []
   const scan = (root) => {
     if (!isDirectory(root)) return
     for (const name of readdirSync(root).sort()) if (/^stream-/.test(name) && isDirectory(join(root, name))) directories.push(join(root, name))
   }
   if (repoRoot && isDirectory(join(repoRoot, 'python', 'stream-core'))) scan(join(repoRoot, 'python'))
-  else if (executable && isDirectory(join(dirname(executable), 'stream-packages'))) scan(join(dirname(executable), 'stream-packages'))
-  else if (resourceRoot) scan(join(resourceRoot, 'python', 'stream-packages'))
+  else if (executable) scan(join(dirname(executable), 'stream-packages'))
   return directories
 }
 
@@ -179,7 +179,7 @@ export function createPythonBridge({ repoRoot, resourceRoot, env = process.env, 
     const tried = []
     for (const candidate of pythonCandidates({ repoRoot, resourceRoot, env })) {
       if (!isFile(candidate.executable)) { tried.push({ ...candidate, ok: false, reason: '文件不存在' }); continue }
-      const packages = packagePaths({ repoRoot, resourceRoot, executable: candidate.executable })
+      const packages = packagePaths({ repoRoot, executable: candidate.executable })
       const childEnv = pythonEnvironment(candidate.executable, { packages, baseEnv: env })
       const probe = run(candidate.executable, ['-X', 'utf8', '-B', '-c', 'import numpy, streamcore; print(numpy.__version__)'],
         { env: childEnv, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, windowsHide: true })
@@ -239,7 +239,7 @@ export function createPythonBridge({ repoRoot, resourceRoot, env = process.env, 
     const executable = env.STREAM_JAX_PYTHON ? resolve(String(env.STREAM_JAX_PYTHON).replace(/^"|"$/g, '')) : ''
     if (!executable || env.STREAM_STUDIO_PYTHON_DISABLED === '1') { jaxResolved = { executable: null, at: now(), reason: '未设置 STREAM_JAX_PYTHON' }; return jaxResolved }
     if (!isFile(executable)) { jaxResolved = { executable: null, at: now(), reason: `STREAM_JAX_PYTHON 指向的文件不存在：${executable}` }; return jaxResolved }
-    const packages = packagePaths({ repoRoot, resourceRoot, executable })
+    const packages = packagePaths({ repoRoot, executable })
     const childEnv = pythonEnvironment(executable, { packages, baseEnv: env })
     const probe = run(executable, ['-X', 'utf8', '-B', '-c', 'import jax, streamcore, streamjax; print(jax.__version__)'],
       { env: childEnv, encoding: 'utf8', timeout: PROBE_TIMEOUT_MS * 2, windowsHide: true })

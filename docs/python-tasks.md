@@ -601,9 +601,9 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 ## 5. 运行时查找（server/python-bridge.mjs）
 
-依次试：仓库里整理好的随包运行时 `.packaging/python/python.exe` → 安装后的 `<resources>/python/python.exe` → 环境变量 `STREAM_PYTHON` → 开发机 `C:\work\miniconda\python.exe`，取第一个能 `import numpy, streamcore` 的。启动前把解释器目录、`Library\bin`、`Scripts` 放到 `PATH` 最前（conda 环境未激活时 numpy、GDAL 会直接崩溃，退出码 0xc06d007f），设置 `GDAL_DATA`、`PROJ_LIB`/`PROJ_DATA`、`PYTHONPATH`（开发机为 `python/stream-*`，安装后为 `<resources>/python/stream-packages/*`）、`PYTHONUTF8=1`、`PYTHONNOUSERSITE=1`、`NUMBA_CACHE_DIR`（用户数据根下的 `numba-cache`，见 3.5.1）。`STREAM_STUDIO_PYTHON_DISABLED=1` 可强制不用 Python（排障用）；`STREAM_STUDIO_PYTHON_DISABLED_MODULES=numba` 让指定的可选库按缺失处理（对必需库只让 `--list-tasks` / `--status` 把它报成不可用、任务不就绪，并不阻止代码真正导入它；要模拟“没装”须另加导入拦截）。需要 JAX 的任务另外可用 `STREAM_JAX_PYTHON` 指定的单独解释器（见 3.4）。
+依次试：仓库里整理好的随包运行时 `.packaging/python/python.exe` → 安装后的 `<resources>/python/python.exe` → 环境变量 `STREAM_PYTHON` → 开发机 `C:\work\miniconda\python.exe`，取第一个能 `import numpy, streamcore` 的。启动前把解释器目录、`Library\bin`、`Scripts` 放到 `PATH` 最前（conda 环境未激活时 numpy、GDAL 会直接崩溃，退出码 0xc06d007f），设置 `GDAL_DATA`、`PROJ_LIB`/`PROJ_DATA`、`PYTHONPATH`（开发机为 `python/stream-*`；安装后不带包，用解释器自己 site-packages 里 pip 安装的 StreamStudio 包）、`PYTHONUTF8=1`、`PYTHONNOUSERSITE=1`、`NUMBA_CACHE_DIR`（用户数据根下的 `numba-cache`，见 3.5.1）。`STREAM_STUDIO_PYTHON_DISABLED=1` 可强制不用 Python（排障用）；`STREAM_STUDIO_PYTHON_DISABLED_MODULES=numba` 让指定的可选库按缺失处理（对必需库只让 `--list-tasks` / `--status` 把它报成不可用、任务不就绪，并不阻止代码真正导入它；要模拟“没装”须另加导入拦截）。需要 JAX 的任务另外可用 `STREAM_JAX_PYTHON` 指定的单独解释器（见 3.4）。
 
-过渡说明（2026-12-06）：用户已定 Python 库以后不随安装包带，由用户按环境清单自己安装，应用只检查并报告缺什么（第 3 节的 `modules` / `missingModules`）。上面的查找顺序和第 6 节的随包运行时是现行做法，在那件事做完之前保持不变；届时查找顺序、`electron-builder.yml` 与 `.packaging/python` 一并调整。
+过渡说明（2026-12-06，2026-12-09 执行）：Python 不随安装包带，由用户按环境清单自己安装（含用 pip 安装 `python/stream-*` 各包），应用只检查并报告缺什么（第 3 节的 `modules` / `missingModules`）。2026-12-09 起 `electron-builder.yml` 不再带 `.packaging/python`，`stage:package` 不再整理 Python；安装后用户的解释器经 `STREAM_PYTHON` 指定，StreamStudio 包从该解释器自己的 site-packages 导入。下面第 6 节的随包运行时整理（`stage-package-assets.mjs --python-only`）只留作开发者自用。
 
 ## 6. 随包运行时
 
@@ -616,7 +616,7 @@ npm run stage:package                      :: 或 node tools\stage-package-asset
 - `tools/python-runtime.json` 定义内容：Python 3.12、numpy、scipy、GDAL、h5py、netCDF4、scikit-learn（openblas，不要 MKL）；不加 pandas、matplotlib；JAX 不进默认安装包；numba 也不在其中（2026-12-06 定：Python 库今后不随安装包带，不再往随包运行时里加新库），所以用这个运行时跑组分温度任务走的是逐像元 / 逐窗口回退。
 - `tools/build-python-runtime.mjs` 用 conda 建干净环境（缺省 `%LOCALAPPDATA%\stream-studio-build\python312`）。离线或下载失败时退出码 2；此时可设 `STREAM_PYTHON_RUNTIME=C:\work\miniconda` 降级整理（版本 3.11、体积更大，`runtime-manifest.json` 标 `fallback-dev-miniconda`）。
 - `tools/stage-package-assets.mjs` 不整目录复制 `Library\bin`：取解释器、DLLs、标准库（去掉 test、idlelib、tkinter 等）、白名单与 conda 依赖闭包里的 site-packages，再从全部 `.pyd/.dll` 的导入表（含延迟导入）补齐依赖 DLL；导入表看不到、运行时才加载的 DLL（openblas 等）按 `dynamicDlls` 带上。另带 `Library\share\gdal`、`proj` 和 `python/stream-*` 各包（放在 `stream-packages/`）。最后在只含运行时目录与 `System32` 的 `PATH` 下做导入与 GDAL 读写自检，结果写进 `.packaging/python/runtime-manifest.json`。
-- `electron-builder.yml` 把 `.packaging/python` 带到 `<resources>/python`。
+- `electron-builder.yml` 曾把 `.packaging/python` 带到 `<resources>/python`；2026-12-09 起不再打包。
 
 2026-12-06 实测（conda-forge 镜像，Python 3.12.16、numpy 2.5.5、scipy 1.18.1、GDAL 3.13.3、h5py 3.16.0、netCDF4 1.7.5、scikit-learn 1.9.1）：整理后 4432 个文件、279 MB，7z 压缩约 57 MB；同一工作树分别带与不带 Python 构建安装包，为 246.7 MB 与 179.8 MB，增量 66.9 MB。用安装包解包目录 `win-unpacked\resources\python`、`PATH` 只含 `System32` 时，六个 P1 合成算例全部完成，结果与开发机一致。没有在真正未装 Python 的另一台机器上安装验证。P4 的五个合成算例在 `.packaging\python`（`PATH` 只含运行时目录与 `System32`，包用仓库里的 `python/stream-*`）下同样全部完成；`.packaging/python/stream-packages` 是整理时的快照，改了 `python/stream-*` 之后打包前要重新运行 `stage:package`。
 

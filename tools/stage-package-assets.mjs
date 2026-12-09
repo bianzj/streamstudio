@@ -13,9 +13,11 @@
 //   6. stageEngineRuntime：读 models/bin_x64/Release 中每个 exe/dll 的导入表，把引擎依赖但不随引擎、
 //      也非 Windows 自带的 DLL（VC++ 运行库、vulkan-1.dll）复制到 .packaging/engine-runtime/，
 //      打包时并入 <resources>/engine；找不到来源即中止（2026-12-05，见 docs/release-next-draft.md）
-//   7. stagePythonRuntime（2026-12-06）：把 tools/build-python-runtime.mjs 建的干净 Python 3.12 环境按白名单、
+//   7. stagePythonRuntime（2026-12-06）：只在 --python-only 时运行（开发者自用）。2026-12-09 起安装包不打包 Python
+//      （不带解释器，也不带 python/stream-* 包），主流程只删除旧的 .packaging/python。
+//      该函数把 tools/build-python-runtime.mjs 建的干净 Python 3.12 环境按白名单、
 //      conda 依赖闭包与导入表挑到 .packaging/python（另带 python/stream-* 各包到 stream-packages/），并做一次自检；
-//      没有干净环境时降级用 C:\work\miniconda 并在 runtime-manifest.json 标 fallback。--python-only 只做这一步。
+//      没有干净环境时降级用 C:\work\miniconda 并在 runtime-manifest.json 标 fallback。
 //   8. 打印统计（文件数、体积、各类排除项数量、随包运行库）
 // 排除规则：超大 OBJ；crop 目录下不在白名单的 OBJ（只带 4 个作物模型）；log_nvprosample.txt；
 //       _*_source 目录；含超大模型的 RAMI 场景目录。
@@ -477,7 +479,9 @@ await rewriteObjCatalog()
 await rewriteRamiCatalog()
 await stageExamples()
 const engineRuntime = await stageEngineRuntime()
-const pythonRuntime = await stagePythonRuntime()
+// 2026-12-09：安装包不打包 Python（不带解释器，也不带 StreamStudio 的 Python 包），Python 由用户自行安装。
+// 只清掉旧的 .packaging/python，避免残留进包；stagePythonRuntime 只在显式 --python-only 时运行（开发者自用）。
+await rm(pythonTarget, { recursive: true, force: true })
 
 const excludedModels = [...oversizedObjects.entries()]
   .map(([path, size]) => `${relative(sourceRoot, path)} (${(size / 1024 / 1024).toFixed(2)} MiB)`)
@@ -490,4 +494,4 @@ for (const model of excludedModels) console.log(`  - ${model}`)
 console.log(`Excluded incomplete RAMI scenes: ${excludedSceneDirectories.size}`)
 console.log(`Engine runtime DLLs (.packaging/engine-runtime): ${engineRuntime.length}`)
 for (const item of engineRuntime) console.log(`  - ${item.name}  <- ${item.source}`)
-console.log(`Python runtime (.packaging/python): ${pythonRuntime.mode}, ${pythonRuntime.files} files, ${(pythonRuntime.bytes / 1024 / 1024).toFixed(1)} MiB, smoke test ${pythonRuntime.smoke}`)
+console.log('Python: not packaged (users install Python themselves; set STREAM_PYTHON)')

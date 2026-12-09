@@ -70,14 +70,8 @@ extraResources:
   # 由 tools/stage-package-assets.mjs 按导入表整理，打包前必须先运行 npm run stage:package。
   - from: .packaging/engine-runtime
     to: engine
-  # 随包 Python 3.12 运行时与 StreamStudio 的 Python 包（LS4T 并入，2026-12-06）。由 tools/build-python-runtime.mjs
-  # 建干净环境、tools/stage-package-assets.mjs 按导入表整理；服务端经 server/python-bridge.mjs 在 <resources>/python 找解释器。
-  - from: .packaging/python
-    to: python
-    filter:
-      - "**/*"
-      - "!**/__pycache__{,/**/*}"
-      - "!**/*.pdb"
+  # 2026-12-09 起安装包不打包 Python（不带解释器，也不带 StreamStudio 的 Python 包）；Python 由用户自行安装，
+  # 服务端经 server/python-bridge.mjs 按 STREAM_PYTHON 等找解释器，找不到时有引擎实现的任务改由引擎执行。
   - from: docs
     to: docs
     filter:
