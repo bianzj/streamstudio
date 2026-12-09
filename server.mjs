@@ -1237,34 +1237,41 @@ function findMaxNumericKey(value, key, depth = 0) {
   }
   return best
 }
+// 2026-12-09：引擎补采样（completeMissingVisibility）之后另写 unresolvedVisibilitySamples（补采样后仍没有样本的占比）；
+// 有它就用它（zeroVisibilitySamples 是补采样前的值，森林等大场景会误报），旧引擎没有时退回 zeroVisibilitySamples。
 function readZeroVisibilitySamples(outputDir, resultJsonPath) {
-  let best
-  const take = (value) => { if (Number.isFinite(value) && (best === undefined || value > best)) best = value }
-  try {
-    take(findMaxNumericKey(JSON.parse(readFileSync(join(outputDir, 'faceteb_run.json'), 'utf8')), 'zeroVisibilitySamples'))
-  } catch {}
-  if (resultJsonPath && existsSync(resultJsonPath)) {
-    let fd
+  const read = (key) => {
+    let best
+    const take = (value) => { if (Number.isFinite(value) && (best === undefined || value > best)) best = value }
     try {
-      fd = openSync(resultJsonPath, 'r')
-      const size = fstatSizeOf(fd)
-      const chunk = 256 * 1024
-      const windows = size <= 2 * chunk ? [[0, size]] : [[0, chunk], [size - chunk, chunk]]
-      for (const [offset, length] of windows) {
-        const buffer = Buffer.alloc(length)
-        const read = readSync(fd, buffer, 0, length, offset)
-        for (const match of buffer.toString('utf8', 0, read).matchAll(/"zeroVisibilitySamples"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)) take(Number(match[1]))
-      }
-    } catch {} finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+      take(findMaxNumericKey(JSON.parse(readFileSync(join(outputDir, 'faceteb_run.json'), 'utf8')), key))
+    } catch {}
+    if (resultJsonPath && existsSync(resultJsonPath)) {
+      let fd
+      try {
+        fd = openSync(resultJsonPath, 'r')
+        const size = fstatSizeOf(fd)
+        const chunk = 256 * 1024
+        const windows = size <= 2 * chunk ? [[0, size]] : [[0, chunk], [size - chunk, chunk]]
+        const pattern = new RegExp(`"${key}"\\s*:\\s*(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)`, 'g')
+        for (const [offset, length] of windows) {
+          const buffer = Buffer.alloc(length)
+          const count = readSync(fd, buffer, 0, length, offset)
+          for (const match of buffer.toString('utf8', 0, count).matchAll(pattern)) take(Number(match[1]))
+        }
+      } catch {} finally { if (fd !== undefined) try { closeSync(fd) } catch {} }
+    }
+    return best
   }
-  return best
+  const unresolved = read('unresolvedVisibilitySamples')
+  return unresolved !== undefined ? unresolved : read('zeroVisibilitySamples')
 }
 const fstatSizeOf = (fd) => fstatSync(fd).size
 // 作用：把 zeroVisibilitySamples 转成给用户的提示（> 5 % 才提示）；没有该字段返回空数组。
 function facetResultWarnings(outputDir, resultJsonPath) {
   const fraction = readZeroVisibilitySamples(outputDir, resultJsonPath)
   if (!(fraction > ZERO_VISIBILITY_WARN_FRACTION)) return []
-  return [`约 ${(fraction * 100).toFixed(1)} % 的接收面没有得到任何可见性样本（zeroVisibilitySamples），这些面被当作开阔天空，结果可能偏差；` +
+  return [`约 ${(fraction * 100).toFixed(1)} % 的接收面（含补采样之后）没有得到任何可见性样本，这些面被当作开阔天空，结果可能偏差；` +
     '建议提高可见性栅格边长（raster size），或改用体元（Voxel）模式']
 }
 

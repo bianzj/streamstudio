@@ -3626,7 +3626,11 @@ ProjectJson::Json facetVisibilityQuality(const facetvk::GraphDiagnostics& graph)
         {"resampledVisibilitySides", graph.resampledSides},
         {"resampleRaysPerSide", graph.resampleRaysPerSide}, {"resampleSkippedSides", graph.resampleSkippedSides},
         {"zeroVisibilitySampleSides", graph.zeroSampleSides}, {"zeroVisibilitySamples", graph.receivingSides != 0U
-            ? static_cast<double>(graph.zeroSampleSides) / graph.receivingSides : 0.0}};
+            ? static_cast<double>(graph.zeroSampleSides) / graph.receivingSides : 0.0},
+        // 2026-12-09：补采样之后仍没有样本的接收侧占比（服务端据此提示）。
+        {"unresolvedVisibilitySamples", graph.receivingSides != 0U
+            ? static_cast<double>(graph.zeroSampleSides - (std::min)(graph.zeroSampleSides, graph.resampledSides))
+                / graph.receivingSides : 0.0}};
 }
 
 void printFacetStages(const char* solver, Backend requested, const ProjectJson::Json& execution,
@@ -3678,6 +3682,12 @@ void writeWebResult(const std::string& fileName,
            << ",\"zeroVisibilitySamples\":"
            << (result.graph.receivingSides != 0U
                    ? static_cast<double>(result.graph.zeroSampleSides) / result.graph.receivingSides : 0.0)
+           // 2026-12-09：补采样之后仍没有样本的接收侧占比（服务端据此提示；zeroVisibilitySamples 是补采样前的值）。
+           << ",\"unresolvedVisibilitySamples\":"
+           << (result.graph.receivingSides != 0U
+                   ? static_cast<double>(result.graph.zeroSampleSides
+                         - (std::min)(result.graph.zeroSampleSides, result.graph.resampledSides)) / result.graph.receivingSides
+                   : 0.0)
            << "},\n"
            << "  \"spectralVerification\": {\"enabled\":" << (result.spectralBandsChecked > 0 ? "true" : "false")
            << ",\"bandsChecked\":" << result.spectralBandsChecked

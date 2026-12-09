@@ -18,4 +18,8 @@
   - 森林 FacetRT（1 节点、6 波段）：引擎直接运行 71 s 完成（补算 2591 万侧 × 24 条射线 53 s，补充 3.10 亿条边，试算估计 3.26 亿含 5% 余量；GPU 谱段求解）；经服务端完整流程 81 s，`completed`、4 个产品。修复前 HEAD 与 2.2.0 引擎均卡在补算（单线程，采样调用栈落在 CPU BVH 遍历 `Bounds::entry`/`nextafter`）。
   - crop_gpp_npp FacetRT、urban_block FacetEB 与修复前引擎相比 `facetrt.bin`、`faceteb.bin`、`faceteb.json`、光伏 CSV 逐位相同，JSON 除时间戳与新增的两个诊断字段外相同；作物补算从单线程变为多线程，FacetRT 整次 2.4 s → 0.7 s。
   - `stream_facet_missing_visibility_test`（新增容量受限情形：射线数、截断、闭合、已测量行不变、容量充足时与不限容量逐位相同）、`histream_cpu_executor_test`、`histream_cpu_voxel_fluid_test`、`histream_cpu_ray_bvh_test`、`histream_facet_backend_test`、`stream_voxel_placement_check` 通过。
-  - 遗留：服务端对 `zeroVisibilitySamples` > 5% 的提示仍写“这些面被当作开阔天空”，补算之后已不准确（`server.mjs:1263-1267`），未在本次修改。
+  - 服务端提示（同日补）：`zeroVisibilitySamples` 是补采样前的占比，森林为 82%，会误报“这些面被当作开阔天空”。引擎在 `quality` 里另写 `unresolvedVisibilitySamples`（补采样之后仍没有样本的占比，森林为 0），服务端有它就用它、旧引擎退回 `zeroVisibilitySamples`；提示文字改为“（含补采样之后）”。
+
+### 安装包不打包 Python（2026-12-09，打包）
+
+- 不带解释器，也不带 StreamStudio 的 Python 包（`stream-packages`）。`electron-builder.yml` 不再引用 `.packaging/python`；`npm run stage:package` 只删除旧的 `.packaging/python`（`--python-only` 仍可单独整理，供开发者自用）。需要 Python 任务时用户自行安装 Python 与 `python/stream-*` 各包，并设 `STREAM_PYTHON`；没有 Python 时有引擎实现的任务改由引擎执行。
