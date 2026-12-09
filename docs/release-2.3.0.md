@@ -1,6 +1,6 @@
 # Stream Studio 2.3.0 发布说明
 
-状态：2026-12-09 起草。版本由 2.2.0 升到 2.3.0：地表交换公式统一、方法选项与缺省值有用户可见的变化，旧工程重算结果会变。用户交付目录 D:/releases/streamstudio/2.3.0。**本说明起草时安装包尚未构建，干净机器上的安装与升级未实测**（见“验证范围”）。2.2.0 之后、2.3.0 之前的逐条开发记录见文末“变更内容”。
+状态：2026-12-09 发布。版本由 2.2.0 升到 2.3.0：地表交换公式统一、方法选项与缺省值有用户可见的变化，旧工程重算结果会变。用户交付目录 D:/releases/streamstudio/2.3.0；安装包 `Stream-Studio-Setup-2.3.0-x64-slim.exe` 已做桌面冒烟与包内服务端运行检查（见“验证范围”），**干净机器上的安装与升级未实测**。2.2.0 之后、2.3.0 之前的逐条开发记录见文末“变更内容”。
 
 ## 概要
 
@@ -77,6 +77,8 @@
 - `tests/007-beijing-multisensor/run_all.mjs` 的缺省热物性仍为 constant（保持 reference 不变），与服务端新工程缺省 johansen 不同。
 - 2.2.0 及以前记录的限制仍在：像元引擎大影像未分块；复合地形同化与反演能力已取消；三维参数反演只支持 FacetEB；LBM 松弛时间限幅只标注不改计算；三维反演未用真实引擎端到端复测。
 - 手册 PDF 未重写（仍为旧版内容）。
+- 内置森林示例（002-rainforest/forest，约 1640 万面元）改用 FacetRT 时，在 GPU 图构建（约 1027 万条有向边）之后长时间没有输出，两次都在单次运行上限 15 分钟时被终止、没有产品；同一示例用推荐的 VoxelEB 正常。文档记录的该组合以前约 100–140 s，是否为回退尚未定位（疑在 CPU 补采样阶段）。大场景用 FacetRT 前请先用少量节点试算。
+- 小问题：EB 进度文字仍显示“温度方法：土壤按材质 0/1/2”的内部编号；VoxelRT 运行会误报 `unknown soil property name 'soilset'`（结果正常）；内置 005 MODIS ERA5 示例缺省就带“ERA5 包无海拔、跳过高程订正”和“起转只有 3 个时次”两条警告。
 
 ## 验证范围
 
@@ -87,15 +89,16 @@
 - 三维（001-maize crop_gpp_npp VoxelEB、003-urban urban_block VoxelEB / FacetEB）：旧工程原样与改前逐位相同（49/49、17/17、7/7 个输出文件）；新键写旧值逐位相同；缺省配置只因三处缺省变化而变且全部收敛；各新选项都能跑（例外见已知限制）；`tests/histream` 7 个 CPU 测试通过。开 MOST 收敛修复：crop 47/47 收敛，关 MOST 的 crop / urban_block 输出逐位不变，FacetEB GPU 与 CPU 能量路径一致闭合。
 - StreamJAX（Python）：新增 `tests/test_method_options.py` 9 项通过（新键与旧键别名、无效值回退、kB⁻¹ constant、三种晴空长波、长波补齐与 none 报错、angular 半球积分等于 L↓、体素相机天空因子）；各目录 pytest 的失败 / 错误名单与改前逐条相同（多为缺原生可执行文件或旧黄金数据）；两个 io 测试因缺省改变显式写回旧取值（`soilEmissivityModel: constant`、`diffuseSplit: fixed`）。
 - 界面与服务端：`npm run build:gui` 通过；4 个自检脚本通过（新工程缺省、旧工程别名、隐藏值保留、无效值回退、幂等、XML 导出、STREAM 别名、内置示例转换与保存往返、Electron 隐藏窗口检查各面板下拉）。
+- 2.3.0 安装包冒烟（2026-12-09，用 electron-builder 解包目录 `release/win-unpacked`，未静默安装）：桌面程序 `--smoke-test` 退出码 0；包内服务端（node 模式，需设 `STREAM_STUDIO_RESOURCE_ROOT=<安装目录>\resources`）`/api/defaults` 返回 2.3.0；按界面接口顺序运行：内置 urban_block VoxelRT、crop_gpp_npp VoxelEB（47/47 节点收敛）/ FacetEB / FacetRT 均 completed，forest VoxelEB 为 non_converged（节点 38 有 3.8% 单元未收敛，结果保留，属设计行为）；影像 MODIS-LSCT、Landsat-LSCT（2.2.0 外部案例）与内置 005 MODIS ERA5 EB 整景（17240/17241 像元收敛）完成；含旧键的工程打开时转成新键，旧键原样提交也能跑；2.2.0 外部三维案例 Grassland-Pine（VoxelEB）、Beijing-Urban（VoxelRT）打开并跑完。包内引擎与构建产物 SHA256 相同（`d0b3229e…`）。
 - 12-05 / 12-06 两批修复的验证见“变更内容”（当时与 2.2.0 引擎的回归对比，`tools/regression` 指定算例通过）。
 
 没做：
 
+- 2.3.0 安装包的真实（静默）安装、覆盖 2.2.0 升级与卸载。
 - 干净环境（无显卡驱动、无 VC++ 运行库的虚拟机）安装与 2.2.0 → 2.3.0 升级。
-- 2.3.0 安装包构建后的安装冒烟（起草时尚未构建）。
 - 12-08 / 12-09 之后的全量回归（`tools/regression` 全部算例）与全部测试入口；回归基线需按新物理重生成。
 - SCOPE 对比、科学精度验证。
-- VoxelRT / FacetRT 单独示例运行（VoxelRT 天空项与 VoxelEB 同一着色器，只做了编译）；ERA5 `stl4` 路径；城市街谷 + 开 MOST 的括号法分支；VoxelEB 局地闭合模式。
+- VoxelRT / FacetRT 的天空角度选项单独运行（VoxelRT 天空项与 VoxelEB 同一着色器，只做了编译）；RayTracing 求解器打包后运行；真实安装 / 卸载与界面点击；ERA5 `stl4` 路径；城市街谷 + 开 MOST 的括号法分支；VoxelEB 局地闭合模式。
 - JAX 分支的共用库新函数与 StreamJAX 方法选项未在 JAX 环境实测（本机无 JAX，只跑了 numpy 路径与 pytest 的非 JAX 部分）。
 
 ## 变更内容

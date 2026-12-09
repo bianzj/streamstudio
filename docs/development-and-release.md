@@ -15,3 +15,5 @@ Stream Studio 开发入口：C:/work/streamstudio。用户交付入口：D:/rele
 详见 [案例验收记录](testing/user-release-cases-20261101.md)。
 
 服务端开发约定（2026-11-23 起）：HTTP 服务线程只做请求调度与小文件读写。会整读大文件、解析大 JSON、解码/编码 TIFF/ENVI、整读 OBJ 或遍历结果目录的新接口，应作为任务加入 `server.mjs` 的 `HEAVY_TASKS`，经 `heavyTasks.run(...)`（常驻线程池，`server/task-pool.mjs`）或 `runPostprocessTask`（一次性线程，用于运行结束后的出图/转换）执行；返回 JSON 的任务在线程内序列化成 `bytes`，以 Transferable ArrayBuffer 传回，由 `json()` 原样发送。线程入口是 `server.mjs` 本身（按 `workerData.kind` 分支，与 FacetEB 出图线程相同），打包时无需额外文件；线程无法启动时自动退回服务线程同步执行。`STREAM_STUDIO_TASK_WORKERS=0` 可整体关闭，用于对比排查。服务端改动的响应一致性与并发延迟可用临时脚本对比（不进仓库）。
+
+打包后检查（2026-12-09 起）：用 node 模式检查打包后的服务端时（`ELECTRON_RUN_AS_NODE=1`，`<安装目录>\StreamStudio.exe <安装目录>\resources\app.asar\server.mjs`，两个路径写绝对路径），还要设 `STREAM_STUDIO_RESOURCE_ROOT=<安装目录>\resources`（桌面壳会自动传）；否则资源根落在 app.asar 内部，示例列表为空、找不到引擎。服务端运行期 import 的前端模块必须同时列在 `electron-builder.yml` 的 `files` 里（2.3.0 漏了 `method-options.js`，打包前补上）。2.3.0 起安装包不带 Python 解释器：`npm run stage:package` 之后删去 `.packaging/python` 中除 `stream-packages` 以外的内容，再运行 electron-builder（见 release-2.3.0.md 的已知限制）。
