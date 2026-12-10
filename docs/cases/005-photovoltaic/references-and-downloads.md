@@ -34,8 +34,8 @@ v2.0.1：Windows安装程序、手册与发布资料
 
 与v2.0.1发布对应的源码包
 
-[百度网盘](https://pan.baidu.com/s/1iYGVT5aC67xQ9T5A00A_YA?pwd=uvx2)
+[百度网盘](https://pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg?pwd=j2pn)
 
-程序与资料分享入口；提取码：uvx2
+程序与资料分享入口（网盘内「STREAM 分享」）；提取码：j2pn
 
-核对日期：2026-11-07。文献为背景参考，不是本案例独立验证。
+核对日期：2026-12-10（网盘链接由 uvx2 更新为 j2pn）。文献为背景参考，不是本案例独立验证。

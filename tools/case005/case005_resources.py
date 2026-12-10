@@ -30,7 +30,7 @@ LINKS=[
  dict(name='GitHub 源代码',url='https://github.com/bianzj/streamstudio',detail='StreamStudio 软件源码仓库'),
  dict(name='GitHub 程序发布',url='https://github.com/bianzj/streamstudio/releases/tag/v2.0.1',detail='v2.0.1：Windows安装程序、手册与发布资料'),
  dict(name='发布版源码 ZIP',url='https://github.com/bianzj/streamstudio/releases/download/v2.0.1/StreamStudio-2.0.1-source.zip',detail='与v2.0.1发布对应的源码包'),
- dict(name='百度网盘',url='https://pan.baidu.com/s/1iYGVT5aC67xQ9T5A00A_YA?pwd=uvx2',detail='程序与资料分享入口；提取码：uvx2')]
+ dict(name='百度网盘',url='https://pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg?pwd=j2pn',detail='程序与资料分享入口（「STREAM 分享」）；提取码：j2pn')]
 # 作用：生成网页"参考文献"一节的 HTML（有序列表，作者/标题/期刊经 html.escape，DOI 链接指向 doi.org）。
 def reference_html():
     refs=[]
@@ -40,7 +40,7 @@ def reference_html():
 # 作用：生成网页"代码与程序"一节的 HTML：每个入口一张链接卡片（名称、说明、URL）。
 def software_html():
     entries=''.join(f'<a href="{html.escape(l["url"],quote=True)}" target="_blank" rel="noopener"><strong>{l["name"]}</strong><span>{l["detail"]}</span><small>{html.escape(l["url"])}</small></a>' for l in LINKS)
-    return '<section id="software" class="software-links-section"><div class="wrap section"><div class="section-heading"><div><p class="sub">代码与程序</p><h2>获取 StreamStudio</h2></div><p>现有公开源码与程序发布入口。<br>百度网盘提取码：<b>uvx2</b></p></div><div class="software-links">'+entries+'</div><p class="figure-caption">本案例复现脚本位于本地 reproduce/；软件公开下载包内容以对应发布页或网盘为准。</p></div></section>'
+    return '<section id="software" class="software-links-section"><div class="wrap section"><div class="section-heading"><div><p class="sub">代码与程序</p><h2>获取 StreamStudio</h2></div><p>现有公开源码与程序发布入口。<br>百度网盘提取码：<b>j2pn</b></p></div><div class="software-links">'+entries+'</div><p class="figure-caption">本案例复现脚本位于本地 reproduce/；软件公开下载包内容以对应发布页或网盘为准。</p></div></section>'
 # 作用：向 PDF 追加第 10 页（参考文献）与第 11 页（软件入口）。c 为调用方的画布对象（本函数未直接使用），
 #   header(页码, 标题, 副标题)、para(文本, x, y, 宽, 字号[, 颜色]) 返回占用高度、label(文本, x, y, 字号[, 颜色, 粗体])、
 #   end() 结束当前页；坐标为页面点（左下为原点，待核对）。参考文献页纵向写不下时用 assert 报错。
@@ -62,12 +62,12 @@ def add_pdf_pages(c,header,para,label,end):
         para(f'<link href="{html.escape(l["url"],quote=True)}" color="#245e8a">{html.escape(l["url"])}</link>',48,y-43,850,10,'#245e8a')
         y-=105
     para('本案例复现脚本位于本地 reproduce/。以上是软件现有公开入口，公开下载包是否包含本次新增案例以对应发布页或网盘内容为准。',48,103,850,10)
-    label('百度网盘提取码：uvx2   |   链接核对日期：2026-11-07',48,51,11,'#267861');end()
+    label('百度网盘提取码：j2pn   |   链接核对日期：2026-12-10',48,51,11,'#267861');end()
 # 作用：写出资源文件：provenance JSON（含核对日期与下载核验说明）、参考文献与下载.md，
 #   并给 README.md、打开案例.md 追加一次"参考文献与代码程序下载"小节（以标题作标记防重复）。
 def save_resources():
-    dump(ROOT/'provenance/references-and-downloads.json',dict(checked_date='2026-11-07',references=REFERENCES,software=LINKS,download_verification={'github_repository':'public page opened','github_release':'v2.0.1 public page and asset names checked through GitHub API','baidu':'share opened; STREAMSTUDIO folder visible, extraction code uvx2; binaries not downloaded'},scientific_boundary='references supply background only; native modeled numbers are not independent field validation'))
-    (ROOT/'参考文献与下载.md').write_text('# 参考文献与软件下载\n\n'+'\n\n'.join(f'[{r["id"]}] {r["authors"]} ({r["year"]}). {r["title"]}. {r["journal"]}. https://doi.org/{r["doi"]}\n\n{r["note"]}' for r in REFERENCES)+'\n\n## 代码与程序\n\n'+'\n\n'.join(f'[{l["name"]}]({l["url"]})\n\n{l["detail"]}' for l in LINKS)+'\n\n核对日期：2026-11-07。文献为背景参考，不是本案例独立验证。\n',encoding='utf8')
+    dump(ROOT/'provenance/references-and-downloads.json',dict(checked_date='2026-12-10',references=REFERENCES,software=LINKS,download_verification={'github_repository':'public page opened','github_release':'v2.0.1 public page and asset names checked through GitHub API','baidu':'share link updated to the STREAM share (pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg, extraction code j2pn) on 2026-12-10; binaries not downloaded'},scientific_boundary='references supply background only; native modeled numbers are not independent field validation'))
+    (ROOT/'参考文献与下载.md').write_text('# 参考文献与软件下载\n\n'+'\n\n'.join(f'[{r["id"]}] {r["authors"]} ({r["year"]}). {r["title"]}. {r["journal"]}. https://doi.org/{r["doi"]}\n\n{r["note"]}' for r in REFERENCES)+'\n\n## 代码与程序\n\n'+'\n\n'.join(f'[{l["name"]}]({l["url"]})\n\n{l["detail"]}' for l in LINKS)+'\n\n核对日期：2026-12-10。文献为背景参考，不是本案例独立验证。\n',encoding='utf8')
     for name in ['README.md','打开案例.md']:
         p=ROOT/name;text=p.read_text(encoding='utf8');marker='## 参考文献与代码程序下载'
         if marker not in text:

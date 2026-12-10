@@ -22,6 +22,11 @@ Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分�
 
 GitHub 下载：[2.0.1 Windows 安装程序、手册与案例包](https://github.com/bianzj/streamstudio/releases/tag/v2.0.1)。
 
+百度网盘（网盘内「STREAM 分享」，安装包、手册与案例包）：
+
+- 链接：https://pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg?pwd=j2pn
+- 提取码：`j2pn`
+
 桌面程序为 `StreamStudio.exe`，应用标识为 `cn.stream.studio`。用户数据位于 `%APPDATA%\Stream Studio`，桌面数据目录为 `%LOCALAPPDATA%\StreamStudio`，默认输出与示例目录为 `文档\Stream Studio`。
 
 ## 安装与案例入口

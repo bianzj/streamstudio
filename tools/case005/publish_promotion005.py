@@ -95,7 +95,7 @@ def main():
 - [GitHub源代码](https://github.com/bianzj/streamstudio)
 - [GitHub程序发布 v2.0.1](https://github.com/bianzj/streamstudio/releases/tag/v2.0.1)
 - [v2.0.1发布版源码ZIP](https://github.com/bianzj/streamstudio/releases/download/v2.0.1/StreamStudio-2.0.1-source.zip)
-- [百度网盘](https://pan.baidu.com/s/1iYGVT5aC67xQ9T5A00A_YA?pwd=uvx2)，提取码 **uvx2**。
+- [百度网盘](https://pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg?pwd=j2pn)，提取码 **j2pn**。
 
 以上是软件现有公开入口，下载包内容以对应发布页或网盘为准。
 

@@ -103,7 +103,7 @@ def cards():
         box(65,1325,950,1,'#dce5ea')
         if n==CARD_COUNT:
             text('代码与程序：github.com/bianzj/streamstudio',65,1341,15,MUTED)
-            text('百度网盘：pan.baidu.com/s/1iYGVT5aC67xQ9T5A00A_YA?pwd=uvx2   提取码：uvx2',65,1366,15,MUTED)
+            text('百度网盘：pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg?pwd=j2pn   提取码：j2pn',65,1366,15,MUTED)
             c.linkURL(LINKS[0]['url'],(65,1440-1362,1015,1440-1340));c.linkURL(LINKS[3]['url'],(65,1440-1388,1015,1440-1366))
         text('理想化数值案例 · 未完成独立实测验证',65,1400,14,MUTED);text(f'{n}/{CARD_COUNT}',970,1400,14,MUTED)
         c.showPage()

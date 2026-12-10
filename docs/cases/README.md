@@ -12,6 +12,6 @@
 
 [工程与输入目录](../../tests) · [程序下载](https://github.com/bianzj/streamstudio/releases/tag/v2.0.1)
 
-百度网盘：https://pan.baidu.com/s/1iYGVT5aC67xQ9T5A00A_YA?pwd=uvx2 ，提取码：uvx2。
+百度网盘（网盘内「STREAM 分享」）：https://pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg?pwd=j2pn ，提取码：j2pn。（2026-12-10 更新，原 uvx2 分享已替换。）
 
 这些是功能与研究情景示例，均未完成独立观测验证。各例说明保留气象来源、失败时刻、混合体元和风场敏感性等适用范围。本次同步未重新计算，不升级软件版本或修改安装器。
