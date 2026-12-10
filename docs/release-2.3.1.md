@@ -1,6 +1,6 @@
 # Stream Studio 2.3.1 发布说明
 
-状态：2026-12-10 发布。修订版（2.3.0 → 2.3.1）：修复内置森林示例用 FacetRT 卡死，安装包不再打包 Python。物理公式、方法选项与缺省值与 2.3.0 相同。用户交付目录 D:/releases/streamstudio/2.3.1；**干净机器上的安装与升级未实测**（见“验证范围”）。
+状态：2026-12-10 发布。修订版（2.3.0 → 2.3.1）：修复内置森林示例用 FacetRT 卡死，安装包不再打包 Python。物理公式、方法选项与缺省值与 2.3.0 相同。用户交付目录 D:/releases/streamstudio/2.3.1；安装包 `Stream-Studio-Setup-2.3.1-x64-slim.exe`（188,889,099 字节，SHA256 `28c7eeb6…`，未签名）已做桌面冒烟与包内服务端运行检查，**干净机器上的安装与升级未实测**（见“验证范围”）。
 
 ## 概要
 
@@ -39,4 +39,18 @@
 
 ## 验证范围
 
-见文末“2.3.1 安装包冒烟”（发布时补写）。
+已做（2026-12-10，安装包 `Stream-Studio-Setup-2.3.1-x64-slim.exe`，用 electron-builder 解包目录 `release/win-unpacked`，未静默安装）：
+
+- 构建：GUI 与引擎在提交 6106a24 上重建，构建清单 `dirty=false`，48 个着色器 0 过期；包内引擎与构建产物 SHA256 相同（`abd8a42a…`）；包内没有 `python` 目录。
+- 桌面程序 `--smoke-test` 退出码 0。
+- 包内服务端（node 模式，设 `STREAM_STUDIO_RESOURCE_ROOT=<安装目录>\resources`）`/api/defaults` 返回 2.3.1，列出 6 个内置示例。按界面接口顺序运行：
+  - **内置森林示例 FacetRT**（2.3.0 两次在 15 分钟上限超时）：completed，4 个产品，88.8 s；补采样按边表容量用每侧 24 条射线并打印 warning（设计行为）。
+  - 内置 crop_gpp_npp VoxelEB / FacetEB / FacetRT、urban_block VoxelRT：均 completed。
+  - 2.2.0 外部三维案例 Grassland-Pine（VoxelEB）、Beijing-Urban（VoxelRT）：completed。
+  - 影像 MODIS-LSCT、Landsat-LSCT（2.2.0 外部案例）与内置 005 MODIS ERA5 EB 整景（17240/17241 像元收敛）：completed。
+
+没做：
+
+- 2.3.1 安装包的真实（静默）安装、覆盖 2.3.0 升级与卸载；干净环境（无显卡驱动、无 VC++ 运行库）安装。
+- 全量回归（`tools/regression` 全部算例）、SCOPE 对比与科学精度验证。
+- 没有 Python 时 Python 任务的提示与引擎替代路径未单独检查。
