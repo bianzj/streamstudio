@@ -33,11 +33,75 @@
 #include <limits>
 #include <stdexcept>
 #include "raytracing.h"
+#include "raytracing_microwave.h"
 #include "../shared/physics/atmosphere_lut.h"
 #include "../shared/histream/reflectance_texture.h"
 
 // 匿名命名空间：只在本文件内使用的辅助函数。
 namespace {
+
+// 作用：正射重采样（光学/热红外影像与微波影像共用同一映射）。对输出栅格 (i 列, j 行)，按 Geometry::orthcorrect
+//       拟合的映射 源坐标 = a·c[0] + b·c[1] + a·b·c[2] + c[3]（a = 输出列、b = 输出行）在原始渲染图中取 4 邻点双线性插值，
+//       采样足迹限制在完全被场景覆盖的原始像元内；覆盖区之外的输出像元不回调（保持调用方的初值）。
+// finish(band, destIndex, valueSum)：valueSum 为该波段的双线性插值和（double）。
+template <class Finish>
+void forEachOrthSample(const Eigen::VectorXd& cx, const Eigen::VectorXd& cy, int width, int height, int bands,
+                       const float* source, Finish&& finish)
+{
+    for (int i = 0; i < width; i++)
+    {
+        for (int j = 0; j < height; j++)
+        {
+            const long long old = (long long)j * width + i;
+            // The fitted mapping yields raster-edge coordinates (pixel k spans
+            // [k, k+1]); shift to sample-centre indices before interpolating.
+            const auto mapped = [&](const Eigen::VectorXd& c, double a, double b) {
+                return a * c[0] + b * c[1] + a * b * c[2] + c[3];
+            };
+            double sourceX = mapped(cx, i, j) - 0.5;
+            double sourceY = mapped(cy, i, j) - 0.5;
+            // The output raster edges map onto the scene border. Raw pixels
+            // straddling that border are only partly covered, so keep the
+            // bilinear footprint inside fully covered raw pixels.
+            const double coveredX0 = std::ceil(mapped(cx, -0.5, j) - 1.0e-6);
+            const double coveredX1 = std::floor(mapped(cx, width - 0.5, j) + 1.0e-6) - 1.0;
+            const double coveredY0 = std::ceil(mapped(cy, i, -0.5) - 1.0e-6);
+            const double coveredY1 = std::floor(mapped(cy, i, height - 0.5) + 1.0e-6) - 1.0;
+            if (sourceX < -0.5 || sourceX > width - 0.5 ||
+                sourceY < -0.5 || sourceY > height - 0.5 ||
+                coveredX1 < coveredX0 || coveredY1 < coveredY0)
+            {
+                continue;
+            }
+            sourceX = std::clamp(sourceX, std::max(0.0, coveredX0), std::min(width - 1.0, coveredX1));
+            sourceY = std::clamp(sourceY, std::max(0.0, coveredY0), std::min(height - 1.0, coveredY1));
+            const int x0 = static_cast<int>(std::floor(sourceX));
+            const int y0 = static_cast<int>(std::floor(sourceY));
+            const int x1 = std::min(x0 + 1, width - 1);
+            const int y1 = std::min(y0 + 1, height - 1);
+            const double fx = sourceX - x0;
+            const double fy = sourceY - y0;
+            const int sampleX[4] = {x0, x1, x0, x1};
+            const int sampleY[4] = {y0, y0, y1, y1};
+            const double sampleWeight[4] = {
+                (1.0 - fx) * (1.0 - fy), fx * (1.0 - fy),
+                (1.0 - fx) * fy, fx * fy};
+            for (int k = 0; k < bands; k++)
+            {
+                const long long band_offset = (long long)k * width * height;
+                double valueSum = 0.0;
+                for (int sample = 0; sample < 4; ++sample)
+                {
+                    const long long src = band_offset
+                        + static_cast<long long>(sampleY[sample]) * width
+                        + sampleX[sample];
+                    valueSum += sampleWeight[sample] * source[src];
+                }
+                finish(k, band_offset + old, valueSum);
+            }
+        }
+    }
+}
 
 // 模块：物理纹理因子 buildPhysicalTextureFactors（与 FacetRT 的做法一致）。
 // 输入：fileio 里的光谱材质（纹理路径/强度/相对标准差/重复尺寸）、io 里的网格与实例；
@@ -564,6 +628,9 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
     }
     std::cout << "PROGRESS\t5\t加载光线追踪场景与观测参数" << std::endl;
 
+    // A8-2：outputFailures 提前声明，使步骤 1 的清空失败也能计入（原先只打印，退出码仍为 0）。
+    int outputFailures = 0;
+
     // 步骤 1：若要输出 albedo，先清空旧的 albedo.txt（outputAlbedo 之后以追加方式写）。
     /// 清除txt文件信息
     if (raytracingio->isAlbedo)
@@ -572,7 +639,10 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
         std::ofstream file(raytracingio->projectDir + "\\albedo.txt", std::ios::trunc);
         // 检查是否成功打开
         if (!file.is_open()) {
-            std::cerr << "Error: Could not clear file " << raytracingio->projectDir + "\\albedo.txt" << std::endl;
+            // A8-2：清空失败时旧内容可能残留并与本次追加结果混在一起，计为输出失败（继续计算其余产品）。
+            ++outputFailures;
+            std::cerr << "RayTracing: warning: could not clear " << raytracingio->projectDir + "\\albedo.txt"
+                      << "; albedo.txt may contain stale rows" << std::endl;
         }
         // 文件内容已被清空，无需额外操作
         file.close(); // 显式关闭（可选）
@@ -581,7 +651,6 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
 
     // 步骤 2：按观测方式循环；进度条 10%~95% 之间按航点/观测角均分。
     // 2026-12-05 健壮优先：某个视角/航点的影像写盘失败只警告并继续其余视角，结束时返回 false（退出码 1）。
-    int outputFailures = 0;
     const auto guardedOutput = [&](const auto& step) {
         try { step(); }
         catch (const std::exception& error) {
@@ -602,6 +671,7 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
             trace(raytracingio);
             if (raytracingio->isImage || raytracingio->isOrth)
                 guardedOutput([&] { output(raytracingio, fileio, 0, kpos); });
+            if (raytracingio->isImage || raytracingio->isOrth) outputMicrowave(raytracingio, fileio, 0, kpos);
             std::cout << "PROGRESS\t" << 10 + 85 * (kpos + 1) / std::max(1, raytracingio->n_pos)
                       << "\t中心投影巡航 " << (kpos + 1) << "/" << raytracingio->n_pos << std::endl;
         }
@@ -623,6 +693,7 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
                     else
                         outputOrth(raytracingio, fileio, kangle);
                 });
+                outputMicrowave(raytracingio, fileio, kangle);
             }
             if (raytracingio->isAlbedo) guardedOutput([&] { outputAlbedo(raytracingio,fileio,kangle); });
 
@@ -633,6 +704,10 @@ bool Raytracing::run(std::shared_ptr<RaytracingIO> &raytracingio, std::shared_pt
                       << (kangle + 1) << "/" << raytracingio->n_angle << std::endl;
         }
     }
+
+    // 配置级三维激光雷达：与观测角无关，全部视角完成后运行一次（未启用时直接返回；失败只写 warning）。
+    outputLidar(raytracingio, fileio, 95);
+    outputMmwave(raytracingio, fileio, 97);
 
     if (outputFailures) {
         std::cout << "PROGRESS\t100\t简单光线追踪计算完成，但有 " << outputFailures << " 项输出未写出" << std::endl;
@@ -710,77 +785,15 @@ void Raytracing::writeOrthImage(std::shared_ptr<RaytracingIO>& modelio, std::sha
     // 分配结果内存
     std::vector<float> pData_orth(total_elements);
 
-    // 步骤 3：遍历输出栅格 (i 列, j 行)，按映射在原始渲染图中取 4 邻点做双线性插值。
-    // --- 正射校正循环 (已优化健壮性) ---
-    for(int i = 0; i < width; i++)
-    {
-        for(int j = 0; j < height; j++)
-        {
-            // 目标图像索引 (使用 long long 防止溢出)
-            long long old = (long long)j * width + i;
-
-            // 映射形式：源坐标 = a·c[0] + b·c[1] + a·b·c[2] + c[3]（cx 给源列，cy 给源行；
-            // a=输出列、b=输出行，系数由 Geometry::orthcorrect 拟合）。
-            // The fitted mapping yields raster-edge coordinates (pixel k spans
-            // [k, k+1]); shift to sample-centre indices before interpolating.
-            const auto mapped = [&](const Eigen::VectorXd& c, double a, double b) {
-                return a * c[0] + b * c[1] + a * b * c[2] + c[3];
-            };
-            double sourceX = mapped(cx, i, j) - 0.5;
-            double sourceY = mapped(cy, i, j) - 0.5;
-            // The output raster edges map onto the scene border. Raw pixels
-            // straddling that border are only partly covered, so keep the
-            // bilinear footprint inside fully covered raw pixels.
-            const double coveredX0 = std::ceil(mapped(cx, -0.5, j) - 1.0e-6);
-            const double coveredX1 = std::floor(mapped(cx, width - 0.5, j) + 1.0e-6) - 1.0;
-            const double coveredY0 = std::ceil(mapped(cy, i, -0.5) - 1.0e-6);
-            const double coveredY1 = std::floor(mapped(cy, i, height - 0.5) + 1.0e-6) - 1.0;
-            if (sourceX < -0.5 || sourceX > width - 0.5 ||
-                sourceY < -0.5 || sourceY > height - 0.5 ||
-                coveredX1 < coveredX0 || coveredY1 < coveredY0)
-            {
-                continue;
-            }
-            // 把采样位置限制在完全被场景覆盖的原始像元范围内，避免边缘像元与背景混合。
-            sourceX = std::clamp(sourceX, std::max(0.0, coveredX0), std::min(width - 1.0, coveredX1));
-            sourceY = std::clamp(sourceY, std::max(0.0, coveredY0), std::min(height - 1.0, coveredY1));
-            const int x0 = static_cast<int>(std::floor(sourceX));
-            const int y0 = static_cast<int>(std::floor(sourceY));
-            const int x1 = std::min(x0 + 1, width - 1);
-            const int y1 = std::min(y0 + 1, height - 1);
-            const double fx = sourceX - x0;
-            const double fy = sourceY - y0;
-            const int sampleX[4] = {x0, x1, x0, x1};
-            const int sampleY[4] = {y0, y0, y1, y1};
-            const double sampleWeight[4] = {
-                (1.0 - fx) * (1.0 - fy), fx * (1.0 - fy),
-                (1.0 - fx) * fy, fx * fy};
-
-            for(int k = 0; k < n_wave; k++)
-            {
-                // 【修正5】使用 long long 计算波段偏移，防止计算溢出
-                long long band_offset = (long long)k * width * height;
-                long long oldd = band_offset + old;
-                // Zero is valid data (shadow, black surface); the footprint clamp
-                // above already keeps samples inside the covered raster.
-                double valueSum = 0.0;
-                for (int sample = 0; sample < 4; ++sample)
-                {
-                    const long long source = band_offset
-                        + static_cast<long long>(sampleY[sample]) * width
-                        + sampleX[sample];
-                    valueSum += sampleWeight[sample] * pCpuData[source];
-                }
-                // 步骤 4：对插值结果做大气校正（传感器高度取 sensorxml.position.z，观测天顶角 vza）。
-                pData_orth[oldd] = atmosphereCorrectOutputValue(
-                    static_cast<float>(valueSum),
-                    fileio->m_pRaytracingXml->atmospherexml,
-                    waves[k], fileio->m_pRaytracingXml->sensorxml.position.z,
-                    angle.vza, modelio->isTemperature);
-
-            }
-        }
-    }
+    // 步骤 3–4：正射重采样（forEachOrthSample，与微波影像同一映射）；对插值结果做大气校正
+    //           （传感器高度取 sensorxml.position.z，观测天顶角 vza）。覆盖区之外保持 0。
+    forEachOrthSample(cx, cy, width, height, n_wave, pCpuData, [&](int k, long long oldd, double valueSum) {
+        pData_orth[oldd] = atmosphereCorrectOutputValue(
+            static_cast<float>(valueSum),
+            fileio->m_pRaytracingXml->atmospherexml,
+            waves[k], fileio->m_pRaytracingXml->sensorxml.position.z,
+            angle.vza, modelio->isTemperature);
+    });
 
 
     // 步骤 5：写多波段 TIFF；启用大气校正时模型后缀为 "_a"，波段名见 raytracingBandNames。
@@ -898,6 +911,59 @@ void Raytracing::writePerspectiveImage(std::shared_ptr<RaytracingIO>& modelio, s
     // pCpuData 由 cpuDataStorage 持有，函数结束时自动释放。
 }
 
+// 模块：outputMicrowave——三维被动/主动微波（配置级，不在界面显式展示）。按与光学影像相同的视角/航点在 CPU 上
+//       射线行进（raytracing_microwave.cpp），正射视角用 forEachOrthSample 重采样（覆盖区外为 NaN），透视/航点直接写原始栅格。
+// 输出：被动 *_mw.tif（大气启用时 *_mw_a.tif，每波段 H/V 亮温 K）；主动 *_sar.tif（*_sar_a.tif，每波段 VV/VH/HH dB）。
+// 健壮优先：任何异常只写 warning，不影响光学/热红外产品与退出码。
+void Raytracing::outputMicrowave(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio, int kangle, int kpos)
+{
+    if (!modelio || !fileio || !fileio->m_pRaytracingXml) return;
+    const auto& xml = *fileio->m_pRaytracingXml;
+    const bool passive = xml.microwavexml.enabled && !xml.microwavexml.bands.empty();
+    const bool radar = xml.radarxml.enabled && !xml.radarxml.bands.empty();
+    if (!passive && !radar) return;
+    try {
+        if (kangle < 0 || kangle >= static_cast<int>(modelio->angles.size())) return;
+        if (!m_pMicrowave)
+            m_pMicrowave = std::make_shared<histream::raytracing::MicrowaveRenderer>(*modelio, xml.microwavexml, xml.radarxml);
+        const auto view = m_pGeometry->hostView(*modelio, kangle, kpos);
+        Angle angle = modelio->angles[kangle];
+        if (kpos >= 0 && kpos < static_cast<int>(modelio->uavViewAzimuths.size()))
+            angle.vaa = modelio->uavViewAzimuths[static_cast<size_t>(kpos)];
+        const bool perspective = kpos >= 0 || xml.sensorxml.projection == Projection::PERSPECTIVE;
+        int threads = 0;
+        if (const char* value = stream_engine::environment("STREAM_ENGINE_CPU_THREADS"); value && *value)
+            threads = std::max(0, std::atoi(value));
+        const int width = modelio->imageSize.x, height = modelio->imageSize.y;
+        Eigen::VectorXd cx, cy;
+        if (!perspective) m_pGeometry->orthcorrect(modelio, angle.vza, angle.vaa, cx, cy);
+        const auto write = [&](const std::vector<float>& raw, int bands, const char* suffix, const std::vector<std::string>& names) {
+            std::vector<float> resampled;
+            const float* data = raw.data();
+            if (!perspective) {
+                resampled.assign(raw.size(), std::numeric_limits<float>::quiet_NaN());
+                forEachOrthSample(cx, cy, width, height, bands, raw.data(),
+                                  [&](int, long long index, double valueSum) { resampled[index] = static_cast<float>(valueSum); });
+                data = resampled.data();
+            }
+            if (!fileio->writeTIFData(modelio->projectDir, data, width, height, bands, angle, -1.0f, suffix, kpos, false, names))
+                std::cerr << "RayTracing: warning: microwave GeoTIFF " << suffix << " could not be written; continuing\n";
+        };
+        if (passive) {
+            const auto raw = m_pMicrowave->renderPassive(view.first, view.second, threads);
+            write(raw, static_cast<int>(xml.microwavexml.bands.size() * 2U),
+                  xml.microwavexml.atmosphere.enabled ? "_mw_a" : "_mw", histream::mw3d::bandNames(xml.microwavexml.bands));
+        }
+        if (radar) {
+            const auto raw = m_pMicrowave->renderRadar(view.first, threads);
+            write(raw, static_cast<int>(xml.radarxml.bands.size() * 3U),
+                  xml.radarxml.atmosphere.enabled ? "_sar_a" : "_sar", histream::mw3d::radarBandNames(xml.radarxml.bands));
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "RayTracing: warning: microwave/radar output failed (" << error.what() << "); continuing\n";
+    }
+}
+
 // 模块：outputAlbedo——把每个波段的平均反射率追加写入工程目录下的 albedo.txt。
 // 输入：modelio（GPU 存储缓冲）、kangle；每个波段一行：
 //       波长 sza saa vza vaa 平均值（角度单位为度；run 开始时已清空该文件）。
@@ -952,9 +1018,10 @@ void Raytracing::outputAlbedo(std::shared_ptr<RaytracingIO>& modelio, std::share
     std::ofstream outfile(modelio->projectDir + "\\albedo.txt", std::ios::app);  // 如果文件不存在会自动创建
 
     // 2. 检查文件是否成功打开
+    // A8-2：打不开/写失败改为抛异常，由 run() 的 guardedOutput 计入 outputFailures
+    //       （原先只 cerr 后 return，产品缺失但退出码仍为 0）。
     if (!outfile.is_open()) {
-        std::cerr << "Error: Could not open file " << modelio->projectDir + "\\albedo.txt" << std::endl;
-        return;
+        throw std::runtime_error("RayTracing: could not open " + modelio->projectDir + "\\albedo.txt");
     }
 
     // 3. 写入数据（每行一个数）
@@ -964,6 +1031,9 @@ void Raytracing::outputAlbedo(std::shared_ptr<RaytracingIO>& modelio, std::share
 
     // 4. 关闭文件（析构函数会自动调用，但显式关闭更安全）
     outfile.close();
+    if (outfile.fail()) {  // A8-2：磁盘满等写入/刷新失败同样计为输出失败
+        throw std::runtime_error("RayTracing: failed to write " + modelio->projectDir + "\\albedo.txt");
+    }
 
 
 }

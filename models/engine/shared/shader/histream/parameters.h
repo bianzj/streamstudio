@@ -301,6 +301,17 @@ struct VoxelAir
     float heightM;
     float soilMoisture;
     float co2ExcessPpm;
+    // 2026-12-15：逐体元土壤水柱（与 structs_cg.h 同一布局，48 字节）。waterLimit：土壤蒸发 / 叶片蒸腾上限
+    // （kg m-2 s-1，每单面，<0 不限）；rootStress：叶片根系水分胁迫（<0 未启用）；soilSpectrum：>0 时本体元光谱行
+    // 为 soilSpectrum - 1（逐列 BSM 土壤光谱变体），0 用网格 spectralId（见 bindingLayout.h voxelSpectralId）。
+    float waterLimit;
+    float rootStress;
+    int soilSpectrum;
+    // 2026-12-15：积水与湿叶（与 structs_cg.h 同一布局，共 64 字节）。wetFraction：土壤有积水为 1（rss = 0），叶片为 fwet；
+    // <0 未启用。wetLimit：叶片湿叶部分供水上限（kg m-2 s-1，每单面）。wetLatent：本轮 LE 中湿叶部分（[0] 背阴、[1] 向阳）。
+    float wetFraction;
+    float wetLimit;
+    float wetLatent[2];
 };
 
 struct VoxelRaa

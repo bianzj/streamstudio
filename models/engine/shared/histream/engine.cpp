@@ -22,7 +22,9 @@
 
 #include "../io/engine_environment.h"
 #include "../io/projectjson.h"
+#include "../physics/engine_protocol_generated.h"  // 2026-12-15：模式名归一化（canonicalSolverMode）
 #include "engine.h"
+#include "vkcheck.h"
 #include "../compute/cpu_executor.h"
 #include "../../raytracing/cpu_raytracing.h"
 #include "../compute/native_threads.h"
@@ -42,6 +44,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#include "active_sensors.h"
 #endif
 
 namespace {
@@ -101,7 +104,17 @@ void Engine::init(Mode mode)
     }
     if (const char* environment = stream_engine::environment("STREAM_ENGINE_COMPUTE_BACKEND"); environment && *environment)
         backend = environment;
-    appSetting.init(gpuIndex, parseComputeBackend(backend));
+    const auto selected = parseComputeBackend(backend);
+    if ((mode == Mode::eVoxelRT || mode == Mode::eVoxelEB) && selected != ComputeBackend::Cpu) {
+        m_voxelRequest = selected == ComputeBackend::Auto ? "auto" : "gpu";
+        appSetting.preferNativeVoxel = !m_inputPath.empty() && m_outputPath.empty();
+        if (const char* fail = stream_engine::environment("STREAM_ENGINE_VOXEL_GPU_FAIL"); fail && std::string(fail) == "init")
+            throw VulkanExecutionError("injected voxel GPU initialization failure");
+    }
+    // A8-3：记录 RayTracing 的 auto/gpu 请求，供入口在 GPU 初始化/建资源失败时改用 vk-cpu 重试（并写回退原因）。
+    if (mode == Mode::eRaytracing && selected != ComputeBackend::Cpu)
+        m_raytracingRequest = selected == ComputeBackend::Auto ? "auto" : "gpu";
+    appSetting.init(gpuIndex, selected);
 
     if(mode == Mode::eRaytracing) {
         m_pRaytracing = std::make_shared<Raytracing>();
@@ -123,22 +136,19 @@ void Engine::input(std::string path, std::string V, std::string outputPath, int 
                    std::optional<stream_engine::Backend> backendOverride){
 
     // 步骤 1：模式字符串 → Mode 枚举。
-    std::string_view projectMode;
-    if (V == "eRaytracing") {
+    // 2026-12-15：模式名由协议 canonicalSolverMode 归一化（legacy eVoxelEB、voxeleb、voxel-eb 等均可，大小写不敏感），
+    // 只保留 id → Mode 的对应，不再手写 legacy 名表。
+    const std::string_view projectMode = stream_engine::protocol::canonicalSolverMode(V);
+    if (projectMode == "raytracing") {
         m_mode = Mode::eRaytracing;
-        projectMode = "raytracing";
-    } else if (V == "eVoxelEB") {
+    } else if (projectMode == "voxeleb") {
         m_mode = Mode::eVoxelEB;
-        projectMode = "voxeleb";
-    } else if (V == "eVoxelRT") {
+    } else if (projectMode == "voxelrt") {
         m_mode = Mode::eVoxelRT;
-        projectMode = "voxelrt";
-    } else if (V == "eFacetRT") {
+    } else if (projectMode == "facetrt") {
         m_mode = Mode::eFacetRT;
-        projectMode = "facetrt";
-    } else if (V == "eFacetEB") {
+    } else if (projectMode == "faceteb") {
         m_mode = Mode::eFacetEB;
-        projectMode = "faceteb";
     } else {
         throw std::runtime_error("Unknown mode: " + V);
     }
@@ -193,7 +203,7 @@ void Engine::input(std::string path, std::string V, std::string outputPath, int 
         setenv("STREAM_ENGINE_CPU_THREADS", value.c_str(), 1);
         setenv("LP_NUM_THREADS", value.c_str(), 1);
 #endif
-        if (threadOverride > 0) {
+        if (threadOverride > 0 || m_nativeCpu) {
             histream::cpu::applyThreadCount(cpuThreads);
             std::cout << "stream-engine CPU thread budget: " << cpuThreads << std::endl;
         }
@@ -232,6 +242,7 @@ void Engine::input(std::string path, std::string V, std::string outputPath, int 
             histream::voxelrt::validateCpuInput(*m_pFileio, experimentalOpaqueObjects);
             m_pVoxelrtio = std::make_shared<VoxelrtIO>();
             histream::voxelrt::prepareHostScene(m_pFileio, m_pVoxelrtio, *m_nativeCpuGeometry);
+            histream::voxelrt::validateCpuMaterials(*m_pVoxelrtio);
         } else {
             m_pVoxelebio = std::make_shared<VoxelebIO>();
             histream::voxeleb::prepareCpuSoilScene(m_pFileio, m_pVoxelebio, *m_nativeCpuGeometry);
@@ -242,20 +253,27 @@ void Engine::input(std::string path, std::string V, std::string outputPath, int 
 
     if(m_mode == Mode::eRaytracing) {
         m_pRaytracing->setup(appSetting, m_pRaytracingio);
+        // A8-3：upload 是纯 CPU 的场景/工程读入，其失败与设备无关，不触发 vk-cpu 重试。
+        m_preparingHost = true;
         m_pRaytracing->upload(m_pFileio, m_pRaytracingio);
+        m_preparingHost = false;
 
         m_pRaytracingio->definedDir = m_pFileio->m_pRaytracingXml->definedDir;
         m_pRaytracingio->projectDir = m_pFileio->m_pRaytracingXml->projectDir;
     }else if(m_mode == Mode::eVoxelEB){
 
         m_pVoxeleb->setup(appSetting, m_pVoxelebio);
+        m_preparingHost = true;
         m_pVoxeleb->upload(m_pFileio, m_pVoxelebio);
+        m_preparingHost = false;
 
         m_pVoxelebio->definedDir = m_pFileio->m_pVoxelebXml->definedDir;
         m_pVoxelebio->projectDir = m_pFileio->m_pVoxelebXml->projectDir;
     }else if(m_mode == Mode::eVoxelRT){
         m_pVoxelrt->setup(appSetting, m_pVoxelrtio);
+        m_preparingHost = true;
         histream::voxelrt::prepareHostScene(m_pFileio, m_pVoxelrtio, *m_pVoxelrt->m_pGeometry);
+        m_preparingHost = false;
     }
     
 }
@@ -292,6 +310,10 @@ bool Engine::create() {
         return m_pFaceteb->create(m_pFacetebio);
     }
 #endif
+    if (voxelCanRetry()) {
+        const char* fail = stream_engine::environment("STREAM_ENGINE_VOXEL_GPU_FAIL");
+        if (fail && std::string(fail) == "create") throw VulkanExecutionError("injected voxel GPU resource failure");
+    }
     if(m_mode == Mode::eRaytracing) {
         return m_pRaytracing->create(m_pRaytracingio);
     }else if(m_mode == Mode::eVoxelEB){
@@ -338,16 +360,44 @@ int Engine::run() {
         if (m_mode == Mode::eRaytracing) stages["intersection"] = "cpu";
         if (m_mode == Mode::eVoxelEB) {
             stages["energyBalance"] = "cpu";
+            if (!m_pFileio->m_pVoxelebXml->scenexml.primEntities.empty()) {
+                stages["shortwaveScattering"] = "cpu";
+                stages["leafBiochemistry"] = "cpu";
+            }
             if (m_pFileio->m_pVoxelebXml->fluidxml.enabled) stages["fluid"] = "cpu";
         }
         const ProjectJson::Json execution{{"schemaVersion", 1}, {"solver", solver}, {"backend", "cpu"},
             {"threads", m_nativeCpuThreads}, {"stages", stages}};
+        if (m_mode == Mode::eVoxelRT || m_mode == Mode::eVoxelEB) {
+            const ProjectJson::Json report{{"requested", appSetting.retryRequested.empty() ? "cpu" : appSetting.retryRequested},
+                {"kind", "cpu"}, {"implementation", "native-cpu"}, {"device", "C++ OpenMP"},
+                {"threads", m_nativeCpuThreads}, {"fallback", appSetting.retryReason}};
+            std::cout << "STREAM_ENGINE_BACKEND\t" << report.dump(-1, ' ', false, ProjectJson::Json::error_handler_t::replace) << std::endl;
+        }
         std::cout << "NATIVE_STAGE_BACKENDS\t" << execution.dump() << std::endl;
         if (m_mode == Mode::eRaytracing)
             return histream::raytracing::runCpuScene(m_pFileio, m_pRaytracingio, *m_pRaytracing, m_nativeCpuThreads);
-        if (m_mode == Mode::eVoxelEB)
-            return histream::voxeleb::runCpuSoilScene(m_pFileio, m_pVoxelebio, *m_nativeCpuGeometry, m_nativeCpuThreads);
+        // 配置级激光雷达 / 毫米波雷达：体元模式全部节点之后运行一次。
+        // 2026-12-15：原生 CPU VoxelEB 也把最后节点的逐体元温度（能量平衡结果）交给主动传感器，与 GPU 分支口径一致；
+        //   启用逐体元水柱（configuration.scene.soilWater）时同样交出最后节点求解时刻的逐体元表层含水量（与 GPU
+        //   voxelAirs.soilMoisture 同义）；未启用时为空，毫米波土壤水分取材质/BSM 值（两后端相同，不再写 warning）。
+        //   主求解失败（返回 1）时跳过主动传感器并写 warning。
+        if (m_mode == Mode::eVoxelEB) {
+            const bool active = m_pFileio->m_pVoxelebXml->lidarxml.enabled || m_pFileio->m_pVoxelebXml->mmwavexml.enabled;
+            std::vector<histream::mw3d::VoxelTempState> temps;
+            std::vector<float> soilMoisture;
+            const int code = histream::voxeleb::runCpuSoilScene(m_pFileio, m_pVoxelebio, *m_nativeCpuGeometry, m_nativeCpuThreads,
+                                                                active ? &temps : nullptr, active ? &soilMoisture : nullptr);
+            if (active && code == 1)
+                std::cerr << "voxeleb: warning: VoxelEB solve failed; LiDAR/mmWave were not simulated\n";
+            else if (active) {
+                histream::active::runVoxelActiveSensorsForEngine(*m_pFileio, nullptr, m_pVoxelebio.get(),
+                    temps.empty() ? nullptr : &temps, soilMoisture.empty() ? nullptr : &soilMoisture, m_nativeCpuThreads);
+            }
+            return code;
+        }
         histream::voxelrt::runCpuScene(m_pFileio, m_pVoxelrtio, *m_nativeCpuGeometry, m_nativeCpuThreads);
+        histream::active::runVoxelActiveSensorsForEngine(*m_pFileio, m_pVoxelrtio.get(), nullptr, nullptr, /* 2026-12-15：三维栅格参数的逐体元土壤含水量 */ m_pVoxelrtio->voxelSoilMoisture.empty() ? nullptr : &m_pVoxelrtio->voxelSoilMoisture, m_nativeCpuThreads);
         return 0;
     }
     if (!(
@@ -377,10 +427,35 @@ int Engine::run() {
         return m_pRaytracing && m_pRaytracing->run(m_pRaytracingio, m_pFileio) ? 0 : 1;
     }
     if (m_mode == Mode::eVoxelEB) {
-        return m_pVoxeleb ? m_pVoxeleb->run(m_pVoxelebio, m_pFileio) : 1;
+        if (!m_pVoxeleb) return 1;
+        const int code = m_pVoxeleb->run(m_pVoxelebio, m_pFileio);
+        // 配置级激光雷达 / 毫米波雷达：全部节点之后运行一次，毫米波用能量平衡后的体元温度与土壤水分。
+        // 2026-12-15：主求解失败（返回 1）时跳过主动传感器并写 warning（原先仍用失败状态运行）。
+        const bool activeSensors = m_pFileio->m_pVoxelebXml->lidarxml.enabled || m_pFileio->m_pVoxelebXml->mmwavexml.enabled;
+        if (activeSensors && code == 1)
+            std::cerr << "voxeleb: warning: VoxelEB solve failed; LiDAR/mmWave were not simulated\n";
+        else if (activeSensors) {
+            std::vector<histream::mw3d::VoxelTempState> temps;
+            std::vector<float> soilMoisture;
+            try { m_pVoxeleb->downloadVoxelState(m_pVoxelebio, temps, soilMoisture); }
+            catch (const std::exception& error) {
+                std::cerr << "voxeleb: warning: voxel temperatures could not be read back for LiDAR/mmWave (" << error.what() << ")\n";
+                temps.clear();
+                soilMoisture.clear();
+            }
+            histream::active::runVoxelActiveSensorsForEngine(*m_pFileio, nullptr, m_pVoxelebio.get(),
+                temps.empty() ? nullptr : &temps, soilMoisture.empty() ? nullptr : &soilMoisture, 0);
+        }
+        return code;
     }
     if (m_mode == Mode::eVoxelRT) {
-        return m_pVoxelrt && m_pVoxelrt->run(m_pVoxelrtio, m_pFileio) ? 0 : 1;
+        const bool ok = m_pVoxelrt && m_pVoxelrt->run(m_pVoxelrtio, m_pFileio);
+        // 2026-12-15：主求解失败时跳过主动传感器并写 warning。
+        if (m_pVoxelrt && ok)
+            histream::active::runVoxelActiveSensorsForEngine(*m_pFileio, m_pVoxelrtio.get(), nullptr, nullptr, /* 2026-12-15：三维栅格参数的逐体元土壤含水量 */ m_pVoxelrtio->voxelSoilMoisture.empty() ? nullptr : &m_pVoxelrtio->voxelSoilMoisture, 0);
+        else if (m_pFileio->m_pVoxelrtXml && (m_pFileio->m_pVoxelrtXml->lidarxml.enabled || m_pFileio->m_pVoxelrtXml->mmwavexml.enabled))
+            std::cerr << "voxelrt: warning: VoxelRT solve failed; LiDAR/mmWave were not simulated\n";
+        return ok ? 0 : 1;
     }
     return 1;
 }

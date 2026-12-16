@@ -1144,10 +1144,9 @@ void ObjLoader::interpolateZValues(nvmath::vec3f sceneSize, float* tempx, float*
         return;
     }
 
-    // 1. 安全检查
+    // 1. 安全检查（A5-15：无高程图时保留用户离地高度，不再把 tempz 全部清零）
     if (m_heightmap.empty()) {
-        std::cerr << "Error: Heightmap not initialized." << std::endl;
-        for(int i=0; i<num_points; ++i) tempz[i] = 0.0f;
+        std::cerr << "stream-engine: warning: Heightmap not initialized; keeping user object elevations." << std::endl;
         return;
     }
 

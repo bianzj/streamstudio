@@ -239,7 +239,8 @@ struct SolveResult
 
 // GPU 能量平衡的 push constant（56 字节，与 faceteb/energy.comp 一致）：
 // facets 面元数；objects 物体面元数（其余为地面）；method 气孔模型（0 Collatz，其他 Farquhar）；
-// phase 阶段（0 通量/残差，1 温度更新，2 长波光学参数）；air 气温（K）；rho 空气密度；
+// phase 阶段（0 通量/残差，1 温度更新，2 长波光学参数，3 带交换输入的 2，4 带显热输出的 1）；
+// air 气温（K）；rho 空气密度；
 // pressure 气压（hPa）；vapor 水汽压（hPa）；dt 时间步（s）；co2（ppm）；
 // relaxation 温度松弛因子；wind 风速（m/s，对应 shader 的 reserved 字段）；
 // canyonAir 城市街谷空气温度（K）、canyonSurface 街谷墙/路面换热系数（W m-2 K-1），二者随耦合迭代更新
@@ -283,6 +284,28 @@ struct SpectralAudit
     std::vector<SurfaceOptics> optics;
     std::vector<std::array<float, 2>> emission;
     std::vector<float> raw, output, states;
+};
+
+// 面元传感器成像（facet_image.glsl，2026-12-11）的 GPU 输入。表格布局见 shared/physics/facet_image.h
+// RenderInput：states [band][facet*4]；facetSurface/facetTexture 每面元一个（没有方向性表面时可空）；
+// materials 每方向性表面槽 materialStride 个 float；bands 每波段 4 个；sideTemperature [facet*4]（可空）；
+// params 为相机与太阳（facet_image.glsl loadCamera 布局）。
+struct FacetImageGpuInput
+{
+    uint32_t width{}, height{}, bandCount{};
+    bool temperatureOutput{false};
+    bool sunUp{false};
+    const float* states{nullptr};
+    const int32_t* facetSurface{nullptr};
+    const float* facetTexture{nullptr};
+    const float* materials{nullptr};
+    uint32_t surfaceSlots{0}, materialStride{0};
+    const float* hapkeTable{nullptr};   // Hapke 反照率表（有 Hapke 背景时）
+    uint32_t hapkeTableCount{0};
+    const float* bands{nullptr};
+    const float* sideTemperature{nullptr};
+    const float* params{nullptr};
+    uint32_t paramCount{0};
 };
 
 // 可用 GPU 候选：物理设备、图形+计算队列族、排序得分（独显优先）。
@@ -370,7 +393,21 @@ class FacetrtVulkan
     void setEnergyCanyon(float air, float surfaceCoefficient);
     EnergyStatistics evaluateEnergy(float skyRadiosity);
     float updateEnergyTemperature();
+    // After evaluateEnergy: same temperature step, but read back only F[1] for each state/side
+    // and optionally the updated temperatures (canyon air or shadow audit).
+    float updateEnergyCoupling(std::vector<float> &sunlitSensible, std::vector<float> &shadedSensible,
+                               std::array<std::vector<float>, 2> *temperatures = nullptr);
+    // Stage one [I4,I5] pair per facet, shared by both states and sides. The next evaluateEnergy
+    // applies it before computing fluxes; a full input upload supersedes any staged pairs.
+    void updateEnergyExchange(const std::vector<float> &exchange);
     EnergySnapshot readEnergyState(bool includeRadiation = false);
+
+    // 面元传感器成像：光线查询（中心瓦片）求每个输出像元的最近面元与受光/阴影，按单源核取值，返回
+    // [band][pixel]（无命中为 NaN）。设备不支持光线查询、着色器缺失、缓冲超限或任一 Vulkan 调用失败都抛异常，
+    // 调用方回退 CPU 渲染器（shared/physics/facet_image.cpp）。
+    // 测试钩子：STREAM_ENGINE_FACET_IMAGE_GPU_FAIL=<k> 让第 k 次调用（从 1 起）抛异常，用于验证中途回退。
+    [[nodiscard]] bool supportsImaging() const;
+    std::vector<float> renderFacetImage(const FacetImageGpuInput &input);
 
     void destroy();
 
@@ -453,6 +490,7 @@ class FacetrtVulkan
     void recordSpectral(VkCommandBuffer commandBuffer, const SpectralPush &push);
     void destroySpectralResources();
     EnergyStatistics readEnergyStatistics();
+    bool prepareEnergyCoupling();
 
     void destroyVisibilityResources();
     void destroySolveResources();
@@ -471,6 +509,13 @@ class FacetrtVulkan
 
     [[nodiscard]] Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
                                       VkMemoryPropertyFlags properties) const;
+    [[nodiscard]] Buffer createReadbackBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool &coherent) const;
+    // copyBuffer 同步等待完成，同一执行器的上传与回读可共用一块映射区。
+    mutable Buffer m_transferScratch;
+    mutable void* m_transferMapped{};
+    mutable bool m_transferUnavailable{};
+    bool prepareTransferScratch(VkDeviceSize size) const;
+    void releaseTransferScratch() const;
     void uploadBuffer(Buffer &destination, const void *data, VkDeviceSize size) const;
     void downloadBuffer(const Buffer &source, void *data, VkDeviceSize size) const;
     void copyBuffer(VkBuffer source, VkBuffer destination, VkDeviceSize size) const;
@@ -626,6 +671,13 @@ class FacetrtVulkan
     Buffer m_incident;
     VkPipeline m_incidentPipeline{VK_NULL_HANDLE};
     Buffer m_energyParameters, m_energyInputs, m_energyTemperatures, m_energyFluxes, m_energyStats;
+    // Binding 7 is reused in opposite directions on successive synchronous dispatches.
+    Buffer m_energyCoupling, m_energyStaging, m_energyStatsReadback;
+    void *m_energyStatsMapped{}, *m_energyCouplingMapped{};
+    bool m_energyCouplingCoherent{true};
+    bool m_energyCouplingChecked{false};
+    bool m_energyCouplingSupported{false};
+    bool m_energyExchangePending{false};
     VkDescriptorSetLayout m_energySetLayout{VK_NULL_HANDLE};
     VkDescriptorPool m_energyDescriptorPool{VK_NULL_HANDLE};
     VkDescriptorSet m_energyDescriptorSet{VK_NULL_HANDLE};
@@ -652,6 +704,13 @@ class FacetrtVulkan
     VkPipelineLayout m_spectralLayout{VK_NULL_HANDLE};
     VkPipeline m_spectralPipeline{VK_NULL_HANDLE};
     SpectralPush m_spectralPush{};
+    // 面元成像管线（image.comp）：首次 renderFacetImage 时创建，destroy() 时释放。
+    VkDescriptorSetLayout m_imageSetLayout{VK_NULL_HANDLE};
+    VkPipelineLayout m_imageLayout{VK_NULL_HANDLE};
+    VkPipeline m_imagePipeline{VK_NULL_HANDLE};
+    uint32_t m_imageCalls{0};
+    void createImagePipeline();
+    void destroyImagePipeline();
 };
 
 } // namespace facetvk

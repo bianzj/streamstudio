@@ -75,6 +75,10 @@ public:
     virtual const ForcingReport& report() const = 0;
     // Air temperature lapse rate (K m-1) of the DEM elevation correction.
     virtual double lapseRate() const { return 0.0065; }
+    // 2026-12-12（GPU 气象前置）：格点（站点）个数与权重的规则。cellCount() = 0 表示不支持按格点取值（GPU 改在 CPU 上准备强迫）；
+    // 逐格点取值用 at / hourlyFlux 加单位权重（index 全为该格点、weight = {1, 0, 0, 0}）。
+    virtual size_t cellCount() const { return 0; }
+    virtual bool stationWeights() const { return false; }
 };
 
 }  // namespace stream

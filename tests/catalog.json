@@ -3,41 +3,115 @@
   "examples": [
     {
       "id": "crop_gpp_npp",
-      "label": "垄行玉米-农业",
+      "label": "垄行玉米-体元能量平衡与碳通量",
       "project": "tests/001-maize/crop_gpp_npp/project.json",
-      "recommendedMode": "eVoxelEB",
+      "solver": "voxeleb",
+      "recommendedMode": "VoxelEB",
       "focus": [
-        "作物冠层温度",
-        "GPP",
-        "NPP",
+        "体元能量平衡",
+        "GPP/NPP",
+        "分层土壤水",
         "日变化"
       ],
       "category": "vegetation",
       "tier": "featured",
-      "note": "参考碳通量结果较旧，发布验收状态见案例说明",
+      "note": "含 water.json 分层土壤水分配置；参考碳通量结果较旧，详见案例说明",
+      "categoryLabel": "农业与生态"
+    },
+    {
+      "id": "maize_faceteb",
+      "label": "玉米冠层-面元能量平衡",
+      "project": "tests/001-maize/maize_faceteb/project.json",
+      "solver": "faceteb",
+      "recommendedMode": "FacetEB",
+      "focus": [
+        "面元能量平衡",
+        "叶片生理",
+        "热红外成像",
+        "日变化"
+      ],
+      "category": "vegetation",
+      "tier": "featured",
+      "note": "内置轻量 FacetEB 示例；完整生育期与 Vcmax 对照见外部发布案例 Maize-Light-Thermal",
       "categoryLabel": "农业与生态"
     },
     {
       "id": "forest_gpp_npp",
       "label": "混交森林-生态",
       "project": "tests/002-rainforest/forest/project.json",
-      "recommendedMode": "eVoxelEB",
+      "solver": "voxeleb",
+      "recommendedMode": "VoxelEB",
       "focus": [
+        "多树种枝叶OBJ",
         "冠层温度",
-        "GPP",
-        "NPP",
+        "GPP/NPP",
         "日变化"
       ],
       "category": "vegetation",
       "tier": "featured",
-      "note": "森林EB示例，科学边界见案例说明",
+      "note": "森林 EB 示例，高模多波段研究案例见外部发布 Rainforest-Layered",
+      "categoryLabel": "农业与生态"
+    },
+    {
+      "id": "lidar_forest_airborne",
+      "hidden": true,
+      "label": "森林激光雷达-无人机点云",
+      "project": "tests/011-lidar-forest/airborne/project.json",
+      "solver": "raytracing",
+      "recommendedMode": "RayTracing",
+      "focus": [
+        "LiDAR点云",
+        "摆镜线扫",
+        "多次回波",
+        "LAS输出"
+      ],
+      "category": "vegetation",
+      "tier": "featured",
+      "note": "配置级 configuration.lidar（界面不显示参数）；同目录另有地基（terrestrial）与星载全波形（spaceborne）变体",
+      "categoryLabel": "农业与生态"
+    },
+    {
+      "id": "lidar_forest_terrestrial",
+      "hidden": true,
+      "label": "森林激光雷达-地基全景点云",
+      "project": "tests/011-lidar-forest/terrestrial/project.json",
+      "solver": "raytracing",
+      "recommendedMode": "RayTracing",
+      "focus": [
+        "LiDAR点云",
+        "地基站点扫描",
+        "1550 nm",
+        "LAS输出"
+      ],
+      "category": "vegetation",
+      "tier": "featured",
+      "note": "林下单站 0.25° 全景扫描；配置级 configuration.lidar",
+      "categoryLabel": "农业与生态"
+    },
+    {
+      "id": "lidar_forest_spaceborne",
+      "hidden": true,
+      "label": "森林激光雷达-星载全波形",
+      "project": "tests/011-lidar-forest/spaceborne/project.json",
+      "solver": "raytracing",
+      "recommendedMode": "RayTracing",
+      "focus": [
+        "全波形",
+        "大光斑",
+        "RH指标",
+        "LAS输出"
+      ],
+      "category": "vegetation",
+      "tier": "featured",
+      "note": "GEDI 类 25 m 光斑，输出波形与 RH25–RH100；配置级 configuration.lidar",
       "categoryLabel": "农业与生态"
     },
     {
       "id": "urban_block",
-      "label": "城市-热环境",
+      "label": "城市街区-体元辐射传输",
       "project": "tests/003-urban/urban_block/project.json",
-      "recommendedMode": "eVoxelRT",
+      "solver": "voxelrt",
+      "recommendedMode": "VoxelRT",
       "focus": [
         "建筑阴影",
         "街区反射率",
@@ -46,59 +120,165 @@
       ],
       "category": "urban",
       "tier": "featured",
-      "note": "当前为辐射传输示例，不代表能量平衡温度预测",
+      "note": "体元辐射传输示例；绿化与浅色屋顶对照见外部发布案例 Urban-Block-Thermal",
       "categoryLabel": "城市与建筑"
     },
     {
-      "id": "landsat_beijing_eb",
-      "label": "北京市 Landsat 300 m · ERA5能量平衡",
-      "project": "tests/006-landsat-beijing-eb/project.json",
-      "folder": "landsat_beijing_eb",
-      "recommendedMode": "STREAM EB",
+      "id": "mountain_wind",
+      "label": "山地地形与风场-DEM与流体",
+      "project": "tests/004-mountain-wind/project.json",
+      "solver": "voxeleb",
+      "recommendedMode": "VoxelEB",
       "focus": [
-        "ERA5驱动",
-        "光学反射率",
-        "热红外亮温",
-        "组分温度"
+        "DEM地形",
+        "LBM三维风场",
+        "LIBERTY针叶光谱",
+        "地形气象修正"
       ],
-      "category": "remote-sensing",
+      "category": "terrain",
       "tier": "featured",
-      "note": "参考综合收敛率99.95%；异常像元已标记",
-      "categoryLabel": "区域遥感影像"
+      "note": "引用通用库 65x65 山丘 DEM 与松树模型，输出风场与气温切片；大场景见外部案例 Yanqing-Mountain-Wind",
+      "categoryLabel": "山地与复杂地形"
+    },
+    {
+      "id": "tilted_pv",
+      "label": "倾斜光伏板-面元辐射传输",
+      "project": "tests/008-tilted-pv/project.json",
+      "solver": "facetrt",
+      "recommendedMode": "FacetRT",
+      "focus": [
+        "面元辐射传输",
+        "镜面高光BRDF",
+        "主平面多角度",
+        "光伏阵列"
+      ],
+      "category": "energy",
+      "tier": "featured",
+      "note": "覆盖 FacetRT、镜面 BRDF 与太阳主平面多角度观测",
+      "categoryLabel": "光伏与新能源"
+    },
+    {
+      "id": "ship_sea",
+      "label": "船舶与海面-路径追踪与大气",
+      "project": "tests/009-ship-sea/project.json",
+      "solver": "raytracing",
+      "recommendedMode": "RayTracing",
+      "focus": [
+        "路径追踪",
+        "海面Cox-Munk",
+        "半球多角度",
+        "大气MODTRAN LUT"
+      ],
+      "category": "targets",
+      "tier": "featured",
+      "note": "覆盖 RayTracing、海面 BRDF、大气查找表校正与半球观测，复用通用库船体模型",
+      "categoryLabel": "海面与目标"
+    },
+    {
+      "id": "uav_target",
+      "label": "无人机透视-物理纹理与参与介质",
+      "project": "tests/010-uav-target/project.json",
+      "solver": "voxelrt",
+      "recommendedMode": "VoxelRT",
+      "focus": [
+        "UAV中心透视投影",
+        "物理纹理",
+        "火焰/雾参与介质",
+        "中波与热红外"
+      ],
+      "category": "targets",
+      "tier": "featured",
+      "note": "覆盖中心透视投影（perspective）、路面/车身物理纹理与局部火焰/雾参与介质",
+      "categoryLabel": "海面与目标"
+    },
+    {
+      "id": "mmwave_road_vehicle",
+      "hidden": true,
+      "label": "街道毫米波雷达-车载点云",
+      "project": "tests/012-mmwave-road/vehicle/project.json",
+      "solver": "raytracing",
+      "recommendedMode": "RayTracing",
+      "focus": [
+        "77 GHz毫米波雷达",
+        "CA-CFAR检测",
+        "RCS与径向速度",
+        "多帧点云"
+      ],
+      "category": "targets",
+      "tier": "featured",
+      "note": "配置级 configuration.mmwave（界面不显示参数）；同目录另有路侧固定雷达（station）变体",
+      "categoryLabel": "海面与目标"
+    },
+    {
+      "id": "mmwave_road_station",
+      "hidden": true,
+      "label": "街道毫米波雷达-路侧固定站",
+      "project": "tests/012-mmwave-road/station/project.json",
+      "solver": "raytracing",
+      "recommendedMode": "RayTracing",
+      "focus": [
+        "77 GHz毫米波雷达",
+        "路侧监测",
+        "二面角多径",
+        "距离-方位图"
+      ],
+      "category": "targets",
+      "tier": "featured",
+      "note": "离地 5 m 单帧；配置级 configuration.mmwave",
+      "categoryLabel": "海面与目标"
     },
     {
       "id": "modis_beijing_eb",
       "label": "北京市 MODIS 1 km · ERA5能量平衡",
       "project": "tests/005-modis-beijing-eb/project.json",
       "folder": "modis_beijing_eb",
-      "recommendedMode": "STREAM EB",
+      "solver": "pixeleb",
+      "recommendedMode": "PixelEB",
+      "focus": [
+        "ERA5网格强迫",
+        "像元能量平衡",
+        "光学反射率",
+        "热红外亮温"
+      ],
       "category": "remote-sensing",
       "tier": "featured",
+      "note": "1 km 轻量全北京场景（约 1 秒跑完）；300 m Landsat 完整参考见外部案例 Beijing-Landsat-Multisensor",
+      "categoryLabel": "区域遥感影像"
+    },
+    {
+      "id": "modis_beijing_assimilation",
+      "label": "北京市 MODIS 1 km · 热红外同化与反演",
+      "project": "tests/006-modis-assimilation/project.json",
+      "folder": "modis_beijing_assimilation",
+      "solver": "pixelrt",
+      "recommendedMode": "PixelRT · 同化/反演",
       "focus": [
-        "ERA5驱动",
-        "光学反射率",
-        "热红外亮温",
-        "组分温度"
+        "变分同化",
+        "组分温度反演LSCT",
+        "亮温观测融合",
+        "QA与DFS诊断"
       ],
-      "note": "参考综合收敛率98.82%；异常像元已标记",
+      "category": "remote-sensing",
+      "tier": "featured",
+      "note": "project.json 演示热红外亮温同化，同目录 project-lsct.json 演示四组分温度反演（LSCT）",
       "categoryLabel": "区域遥感影像"
     },
     {
       "id": "beijing_multisensor",
-      "label": "北京市 · 光学与热红外多传感器观测模拟",
+      "label": "北京市 · 多传感器与多角度观测模拟",
       "project": "tests/007-beijing-multisensor/project.json",
       "folder": "beijing_multisensor",
-      "recommendedMode": "STREAM EB",
-      "category": "remote-sensing",
-      "tier": "featured",
+      "solver": "pixelrt",
+      "recommendedMode": "PixelRT / PixelEB",
       "focus": [
-        "多传感器波段",
-        "光学反射率",
-        "热红外亮温",
-        "观测角",
+        "像元RT正演",
+        "7传感器波段",
+        "16观测角热点",
         "300 m→1 km聚合"
       ],
-      "note": "母工程EB求组分温度，variants/复用并成像；run_all.mjs一键运行；各波段的数据依据与出处见sensors.json",
+      "category": "remote-sensing",
+      "tier": "featured",
+      "note": "含母工程组分温度与 23 个传感器/观测角变体；完整旧传感器参考图见外部案例 Beijing-Landsat-Multisensor",
       "categoryLabel": "区域遥感影像"
     }
   ],
@@ -120,17 +300,12 @@
       "label": "山地与复杂地形"
     },
     {
-      "id": "remote-sensing",
-      "label": "区域遥感影像"
-    },
-    {
       "id": "targets",
       "label": "海面与目标"
     },
     {
-      "id": "reference",
-      "label": "对比与历史资料"
+      "id": "remote-sensing",
+      "label": "区域遥感影像"
     }
-  ],
-  "library": "builtin"
+  ]
 }

@@ -83,23 +83,30 @@ Spectrum prospect(const ProspectCoefficients& coeff, const ProspectParameters& l
     const float N = leaf.n;
     if (!std::isfinite(N) || N < 1.0f || !std::isfinite(leaf.cab) || leaf.cab < 0.0f ||
         !std::isfinite(leaf.cw) || leaf.cw < 0.0f || !std::isfinite(leaf.cdm) || leaf.cdm < 0.0f ||
-        !std::isfinite(leaf.cs) || leaf.cs < 0.0f) {
+        !std::isfinite(leaf.cs) || leaf.cs < 0.0f || !std::isfinite(leaf.car) || leaf.car < 0.0f ||
+        !std::isfinite(leaf.anth) || leaf.anth < 0.0f) {
         throw std::runtime_error("Invalid PROSPECT parameters: N=" + std::to_string(N)
             + ", Cab=" + std::to_string(leaf.cab) + ", Cw=" + std::to_string(leaf.cw)
-            + ", Cdm=" + std::to_string(leaf.cdm) + ", Cs=" + std::to_string(leaf.cs));
+            + ", Cdm=" + std::to_string(leaf.cdm) + ", Cs=" + std::to_string(leaf.cs)
+            + ", Car=" + std::to_string(leaf.car) + ", Anth=" + std::to_string(leaf.anth));
     }
-    if (coeff.nr.size() < prospectSampleCount || coeff.kab.size() < prospectSampleCount ||
-        coeff.kw.size() < prospectSampleCount || coeff.kdm.size() < prospectSampleCount ||
-        coeff.ks.size() < prospectSampleCount) {
+    const size_t count = coeff.nr.size();
+    if (count < static_cast<size_t>(prospectSampleCount) || coeff.kab.size() < count ||
+        coeff.kw.size() < count || coeff.kdm.size() < count || coeff.ks.size() < count) {
         throw std::runtime_error("Incomplete PROSPECT coefficients");
     }
+    const bool useCar = leaf.car > 0.0f && coeff.kca && coeff.kca->size() >= count;
+    const bool useAnth = leaf.anth > 0.0f && coeff.kcant && coeff.kcant->size() >= count;
 
-    Spectrum result{std::vector<float>(prospectSampleCount), std::vector<float>(prospectSampleCount)};
-    for (int i = 0; i < prospectSampleCount; ++i) {
+    Spectrum result{std::vector<float>(count), std::vector<float>(count)};
+    for (size_t i = 0; i < count; ++i) {
         const float nr = coeff.nr[i];
         // 步骤 1：各成分吸收之和除以层数 N 得单层吸收 Kall，再得单层透过率 tau（含 E1 项）；
-        //         Kall = 0 时无吸收，tau = 1。
-        const float Kall = (leaf.cab * coeff.kab[i] + leaf.cdm * coeff.kdm[i] + leaf.cw * coeff.kw[i] + leaf.cs * coeff.ks[i]) / N;
+        //         Kall = 0 时无吸收，tau = 1。car / anth 为 0 时不参与运算，与原 5 参数版本逐位相同。
+        float absorb = leaf.cab * coeff.kab[i] + leaf.cdm * coeff.kdm[i] + leaf.cw * coeff.kw[i] + leaf.cs * coeff.ks[i];
+        if (useCar) absorb += leaf.car * (*coeff.kca)[i];
+        if (useAnth) absorb += leaf.anth * (*coeff.kcant)[i];
+        const float Kall = absorb / N;
 
         const float tau = Kall > 0 ? (1 - Kall) * std::exp(-Kall) + Kall * Kall * expint(Kall) : 1.0f;
 
@@ -167,6 +174,110 @@ Spectrum needleSpectrum(const liberty::Parameters& leaf)
         result.transmittance[i] = static_cast<float>(left.transmittance + fraction * (right.transmittance - left.transmittance));
     }
     return result;
+}
+
+void ProspectBandEvaluator::build(const ProspectCoefficients& coeff,
+                                  const std::vector<std::vector<std::pair<int, double>>>& bandWeights)
+{
+    wavelengths.clear();
+    weights.clear();
+    bandCount = static_cast<int>(bandWeights.size());
+    const size_t count = coeff.nr.size();
+    hasCar = coeff.kca && coeff.kca->size() >= count;
+    hasAnth = coeff.kcant && coeff.kcant->size() >= count;
+    if (count == 0 || bandCount == 0) return;
+
+    std::vector<std::vector<BandWeight>> byWl(count);
+    for (int b = 0; b < bandCount; ++b) {
+        for (const auto& [idx, w] : bandWeights[static_cast<size_t>(b)]) {
+            if (idx >= 0 && static_cast<size_t>(idx) < count && w != 0.0)
+                byWl[static_cast<size_t>(idx)].push_back({b, w});
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (byWl[i].empty()) continue;
+        const float nr = coeff.nr[i];
+        const float talf = interfaceTransmittance(59, nr);
+        const float t12 = interfaceTransmittance(90, nr);
+        const float t21 = t12 / (nr * nr);
+        WavelengthEntry entry{};
+        entry.kab = coeff.kab[i];
+        entry.kw = coeff.kw[i];
+        entry.kdm = coeff.kdm[i];
+        entry.ks = coeff.ks[i];
+        entry.kca = hasCar ? (*coeff.kca)[i] : 0.0f;
+        entry.kcant = hasAnth ? (*coeff.kcant)[i] : 0.0f;
+        entry.talf = talf;
+        entry.ralf = 1.0f - talf;
+        entry.t12 = t12;
+        entry.r12 = 1.0f - t12;
+        entry.t21 = t21;
+        entry.r21 = 1.0f - t21;
+        entry.weightStart = static_cast<int>(weights.size());
+        entry.weightCount = static_cast<int>(byWl[i].size());
+        for (const auto& bw : byWl[i]) weights.push_back(bw);
+        wavelengths.push_back(entry);
+    }
+}
+
+void ProspectBandEvaluator::evaluate(const ProspectParameters& leaf, double* bandReflectance, double* bandTransmittance) const
+{
+    for (int b = 0; b < bandCount; ++b) {
+        bandReflectance[b] = 0.0;
+        bandTransmittance[b] = 0.0;
+    }
+    const float N = std::max(1.0f, leaf.n);
+    const float cab = std::max(0.0f, leaf.cab);
+    const float cw = std::max(0.0f, leaf.cw);
+    const float cdm = std::max(0.0f, leaf.cdm);
+    const float cs = std::max(0.0f, leaf.cs);
+    const float car = hasCar ? std::max(0.0f, leaf.car) : 0.0f;
+    const float anth = hasAnth ? std::max(0.0f, leaf.anth) : 0.0f;
+    for (const auto& e : wavelengths) {
+        float absorb = cab * e.kab + cdm * e.kdm + cw * e.kw + cs * e.ks;
+        if (car > 0.0f) absorb += car * e.kca;
+        if (anth > 0.0f) absorb += anth * e.kcant;
+        const float Kall = absorb / N;
+        const float tau = Kall > 0.0f ? (1.0f - Kall) * std::exp(-Kall) + Kall * Kall * expint(Kall) : 1.0f;
+        float denom = 1.0f - e.r21 * e.r21 * tau * tau;
+        const float Ta = e.talf * tau * e.t21 / denom;
+        const float Ra = e.ralf + e.r21 * tau * Ta;
+        const float tt = e.t12 * tau * e.t21 / denom;
+        const float r = e.r12 + e.r21 * tau * tt;
+        float refl = Ra, tran = Ta;
+        if (N != 1.0f && tt != 0.0f) {
+            float Rsub, Tsub;
+            if (r + tt >= 1.0f) {
+                Tsub = tt / (tt + (1.0f - tt) * (N - 1.0f));
+                Rsub = 1.0f - Tsub;
+            } else {
+                const float D = std::sqrt((1.0f + r + tt) * (1.0f + r - tt) * (1.0f - r + tt) * (1.0f - r - tt));
+                const float rq = r * r;
+                const float tq = tt * tt;
+                const float a = (1.0f + rq - tq + D) / (2.0f * r);
+                const float b = (1.0f - rq + tq + D) / (2.0f * tt);
+                const float bNm1 = std::pow(b, N - 1.0f);
+                const float bN2 = bNm1 * bNm1;
+                const float a2 = a * a;
+                denom = a2 * bN2 - 1.0f;
+                Rsub = a * (bN2 - 1.0f) / denom;
+                Tsub = bNm1 * (a2 - 1.0f) / denom;
+            }
+            denom = 1.0f - Rsub * r;
+            tran = Ta * Tsub / denom;
+            refl = Ra + Ta * Rsub * tt / denom;
+        }
+        const int end = e.weightStart + e.weightCount;
+        for (int k = e.weightStart; k < end; ++k) {
+            const auto& bw = weights[static_cast<size_t>(k)];
+            bandReflectance[bw.band] += static_cast<double>(refl) * bw.weight;
+            bandTransmittance[bw.band] += static_cast<double>(tran) * bw.weight;
+        }
+    }
+    for (int b = 0; b < bandCount; ++b) {
+        bandReflectance[b] = std::clamp(bandReflectance[b], 0.0, 1.0);
+        bandTransmittance[b] = std::clamp(bandTransmittance[b], 0.0, 1.0);
+    }
 }
 
 } // namespace leafoptics

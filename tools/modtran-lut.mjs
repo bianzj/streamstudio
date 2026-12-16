@@ -1,8 +1,9 @@
 // ==========================================================================
 // 文件：modtran-lut.mjs
-// 功能：调用本机 MODTRAN 5.2.1 命令行程序，批量计算稀疏大气查找表（LUT）CSV，
-//       默认输出 assets/atmosphere/simple_modtran_lut.csv（工程 atmosphere.lutFile 的缺省文件）
-// 用法：node tools/modtran-lut.mjs [--root <MODTRAN目录>] [--output <csv>]；
+// 功能：调用本机 MODTRAN 5.2.1 命令行程序，批量计算稀疏大气查找表（LUT），
+//       默认输出 assets/atmosphere/simple_modtran_lut.bin（二进制，工程 atmosphere.lutFile 的缺省文件；
+//       2026-12-15 更正：原注释写 .csv）；--output 给 .csv 时直接写 CSV
+// 用法：node tools/modtran-lut.mjs [--root <MODTRAN目录>] [--output <bin|csv>]；
 //       MODTRAN 目录缺省取环境变量 MODTRAN_ROOT，否则 D:\\work\\MODTRAN5.2.1
 // 主要步骤：
 //   1. 定义采样轴：大气模式 × 气溶胶 × 水汽 × 能见度 × 传感器高度 × 观测天顶角（3×2×3×3×3×3 = 486 次）
@@ -16,10 +17,12 @@
 
 import { execFileSync } from 'node:child_process'
 import {
-  existsSync, mkdirSync, readFileSync, rmSync, writeFileSync
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { convertAtmosphereLutCsvToBin } from './convert-atmosphere-lut.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const argument = (name, fallback) => {
@@ -30,7 +33,7 @@ const argument = (name, fallback) => {
 const modtranRoot = resolve(argument('root', process.env.MODTRAN_ROOT || 'D:\\work\\MODTRAN5.2.1'))
 const executable = join(modtranRoot, 'Mod5.2.1cons.exe')
 const rootFile = join(modtranRoot, 'mod5root.in')
-const outputFile = resolve(argument('output', join(repoRoot, 'assets', 'atmosphere', 'simple_modtran_lut.csv')))
+const outputFile = resolve(argument('output', join(repoRoot, 'assets', 'atmosphere', 'simple_modtran_lut.bin')))
 const workDirectory = join(modtranRoot, 'LUT_STREAM_STUDIO')
 // 采样轴。code 为 MODTRAN 卡片中的模式编号：大气 1 热带 / 2 中纬夏季 / 3 中纬冬季，
 // 气溶胶 2 乡村 / 5 城市（编号含义取自代码命名，待核对 MODTRAN 手册）。
@@ -182,8 +185,22 @@ try {
       }
     }
   }
-  writeFileSync(outputFile, `${lines.join('\n')}\n`, 'utf8')
-  console.log(`LUT written: ${outputFile}`)
+  // 2026-12-15：输出 .bin 时，中间 CSV 写到系统临时目录下带随机后缀的独立目录（此前写到同名 .csv 再 rmSync，
+  //   会删掉输出目录里用户已有的同名 CSV）；用完整目录删除。
+  const binaryOutput = /\.bin$/i.test(outputFile)
+  const csvTempDir = binaryOutput ? mkdtempSync(join(tmpdir(), 'modtran-lut-')) : ''
+  const csvTarget = binaryOutput ? join(csvTempDir, 'lut.csv') : outputFile
+  try {
+    writeFileSync(csvTarget, `${lines.join('\n')}\n`, 'utf8')
+    if (binaryOutput) {
+      const info = convertAtmosphereLutCsvToBin(csvTarget, outputFile)
+      console.log(`Binary LUT written: ${outputFile} (${(info.bytes / 1048576).toFixed(2)} MB)`)
+    } else {
+      console.log(`LUT written: ${outputFile}`)
+    }
+  } finally {
+    if (csvTempDir) rmSync(csvTempDir, { recursive: true, force: true })
+  }
 // 无论成功与否都恢复 mod5root.in，避免破坏用户原有的 MODTRAN 配置。
 } finally {
   if (originalRootFile == null) rmSync(rootFile, { force: true })

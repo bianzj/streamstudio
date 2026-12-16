@@ -16,6 +16,7 @@
 #include "shortwave.h"
 #include "../shared/imaging/physics/radiosity.h"
 #include "../shared/imaging/physics/terrain_cones.h"
+#include "../shared/imaging/physics/pixel_kernels.h"
 
 #include <array>
 #include <optional>
@@ -23,26 +24,19 @@
 
 namespace stream {
 
-struct ConePatch {
-    CanopyStructure structure;          // local row azimuth, scaled crown density
-    double lai = 0.0;
-    const CanopyNodes* nodes = nullptr; // structured canopies
-    const HomCanopy* hom = nullptr;     // homogeneous canopies
-    double zenith = 0.0, azimuth = 0.0, visibility = 0.0;
-    double full[4]{}, dark[4]{};
-    StructuredLayout litLayout, darkLayout;
-};
-
+// 一个像元时次的锥群辐射几何（2026-12-12 起由单源核 pixel_shortwave.h 求：pxs_conePatches；短波 pxs_coneShortwave，
+// 长波 pxs_coneLongwave）：锥形表（与太阳无关，按锥形缓存）、冠层结构与平地 / 锥面节点、面元群（局地太阳、受光、平面通量权重）。
 struct ConeRadiation {
-    ConeEnergyGeometry geometry;
-    std::vector<ConePatch> patches;
-    double weights[4]{};
-    // owned canopy nodes (plane and facet)
-    CanopyNodes planeNodes, facetNodes;
-    std::optional<HomCanopy> planeHom, facetHom;
+    std::vector<double> table;             // 锥形表（PXS_SHAPE_*，coneShapeTable）
+    pxd::PxStructure structure{};
+    pxd::PxNodes planeNodes{}, facetNodes{};
+    pxd::PxsCone cone{};
+    double weights[4]{};                   // 场景组分权重（= cone.weights）
 };
 
-// 不能移动或复制（patches 指向本对象的节点）。
+// 锥形表：与太阳无关的面元群面积、坡度、坡向、天空视角、交换因子（布局见 pixel_shortwave.h PXS_SHAPE_*；每线程按锥形缓存）。
+const std::vector<double>& coneShapeTable(const ConeShape& shape);
+
 void buildConeRadiation(ConeRadiation& out, const ConeShape& shape, const CanopyStructure& structure, double lai,
                         const RowHemisphere* rowTable, double sza, double saa);
 
@@ -61,10 +55,13 @@ std::array<double, 4> coneLongwave(const ConeRadiation& radiation, double leafEm
 class ConeLongwaveLinear final : public SurfaceLongwave {
 public:
     explicit ConeLongwaveLinear(const ConeRadiation& radiation) : radiation_(&radiation) {}
+    ConeLongwaveLinear(const ConeLongwaveLinear&) = delete;
     std::array<double, 4> absorbed(double leafEmissivity, double soilEmissivity, double sky, double tss, double tsh, double tls,
                                    double tlh) const override;
+    void linearOperator(double leafEmissivity, double soilEmissivity, double out[4][5]) const override;
 
 private:
+    void build(double leafEmissivity, double soilEmissivity) const;
     const ConeRadiation* radiation_;
     mutable bool built_ = false;
     mutable double leaf_ = 0.0, soil_ = 0.0;

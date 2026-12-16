@@ -522,6 +522,18 @@ void Geometry::updateHostAngle(RaytracingIO& scene, int view)
     scene.light = light;
 }
 
+std::pair<SensorMatrix, LightSet> Geometry::hostView(const RaytracingIO& scene, int view, int kpos)
+{
+    if (kpos >= 0 && kpos < static_cast<int>(scene.uavposes.size()) && !scene.angles.empty()) {
+        // 与 updateSensorPos 同一取法：航点透视传感器；视方位角取该航点航向（有时），光源取第 0 个角度的太阳。
+        Angle angle = scene.angles.front();
+        if (kpos < static_cast<int>(scene.uavViewAzimuths.size())) angle.vaa = scene.uavViewAzimuths[kpos];
+        return {createPerspectiveSensor(sensorWorldToXzy(scene.uavposes[kpos]), angle.vza, angle.vaa),
+                rayView(scene, 0).second};
+    }
+    return rayView(scene, view);
+}
+
 // 作用：UAV 飞行模式下切换到第 kpos 个位姿，用透视传感器更新 GPU 缓冲。
 // 说明：越界或无角度表时直接返回；若给出每位姿的视方位角则覆盖第 0 个角度的 vaa。
 void Geometry::updateSensorPos(std::shared_ptr<RaytracingIO> &modelio, int kpos) {

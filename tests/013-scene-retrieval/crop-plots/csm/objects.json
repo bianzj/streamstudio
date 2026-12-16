@@ -1,0 +1,74 @@
+[
+ {
+  "id": 1,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-1"
+ },
+ {
+  "id": 2,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-2"
+ },
+ {
+  "id": 3,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-3"
+ },
+ {
+  "id": 4,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-4"
+ },
+ {
+  "id": 5,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-5"
+ },
+ {
+  "id": 6,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-6"
+ },
+ {
+  "id": 7,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-7"
+ },
+ {
+  "id": 8,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-8"
+ },
+ {
+  "id": 9,
+  "class": 1,
+  "height": 1.5,
+  "confidence": 1,
+  "segmentation": "ok",
+  "name": "plot-9"
+ }
+]

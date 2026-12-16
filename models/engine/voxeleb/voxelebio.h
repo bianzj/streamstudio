@@ -22,6 +22,7 @@
 #define FIELD_VOXELEBIO_H
 
 #include <vulkan/vulkan.hpp>
+#include <functional>
 #include <limits>
 #include <nvvk/resourceallocator_vk.hpp>
 #include <nvvk/context_vk.hpp>
@@ -42,6 +43,7 @@
 #include "../shared/histream/queue.h"
 #include "../shared/histream/appsetting.h"
 #include "../shared/histream/defined.h"
+#include "../shared/geometry/surface_raster.h"  // 2026-12-15：三维栅格参数
 
 // #define ALLOC_DMA  <--- This is in the CMakeLists.txt
 #include "nvvk/resourceallocator_vk.hpp"
@@ -213,6 +215,17 @@ VoxelebIO(){
     double sceneConvectiveVelocity{0.0};
     double sceneSensibleHeat{0.0};
     float heatRoughnessKb{0.0f};
+    // 2026-12-15：逐列土壤光谱（soilWater.soilSpectrum = per-column）：逐体元光谱行号（-1 或空 = 用网格的 spectralId）。
+    //   主机端（CPU 辐射/成像、能量收支诊断）读这里；GPU 着色器读 VoxelAir.soilSpectrum（行号 + 1），两者每节点同时写。
+    std::vector<int> voxelSpectralRows;
+    // 2026-12-15：三维栅格参数（土壤含水量、LAI、冠层高度；shared/geometry/surface_raster.h）。未配置时为空（原行为）。
+    std::shared_ptr<histream::surface_raster::SceneRasters> surfaceRasters;
+    // 2026-12-16：control.voxelSensitivity（热启动切线敏感度，voxel_sensitivity.h）。beforeHistoryCommit：runEB 在提交
+    //   温度历史（updateTp）之前调用（未配置时为空）；m_pVcmaxScaleBuffer：逐体元 Vcmax 倍数（binding 42，着色器
+    //   voxel_leaf_bio.h；未配置时为单个 1 的占位，> 0 且 ≠ 1 才生效）；sensitivityConfigured：配置了敏感度组时建满长 n_voxel 的倍数缓冲。
+    std::function<void()> beforeHistoryCommit;
+    std::shared_ptr<nvvk::Buffer> m_pVcmaxScaleBuffer;
+    bool sensitivityConfigured{false};
 
     // 模块 5：子 IO 结构、推送常量设置与 GPU 缓冲句柄。
     std::shared_ptr<MeshIO> m_meshio;

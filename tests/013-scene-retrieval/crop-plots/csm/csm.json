@@ -1,0 +1,35 @@
+{
+ "version": 1,
+ "grid": {
+  "resolution": 0.5
+ },
+ "rasters": {
+  "chm": "chm.tif",
+  "class": "class.tif",
+  "instance": "instance_id.tif"
+ },
+ "classMap": {
+  "0": {
+   "crownRatio": 0,
+   "laiPrior": 0,
+   "laiPriorSigmaLn": 0,
+   "laiObjectTauLn": 0,
+   "name": "soil",
+   "kind": "soil"
+  },
+  "1": {
+   "crownRatio": 1,
+   "laiPrior": 2.5,
+   "laiPriorSigmaLn": 0.6,
+   "laiObjectTauLn": 0.3,
+   "name": "crop",
+   "kind": "crop",
+   "spectralName": "maize_leaf",
+   "canopyName": "maize_crop_canopy"
+  }
+ },
+ "objects": "objects.json",
+ "background": {
+  "patch": 5
+ }
+}

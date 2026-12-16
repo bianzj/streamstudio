@@ -27,8 +27,11 @@
 #define FIELD_ATMOSPHERE_LUT_H
 
 #include "../histream/structs.h"
+#include "atmosphere_lut_core.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -39,238 +42,22 @@
 #include <utility>
 #include <vector>
 
-// 模块：单个波长/几何下的大气校正结果。
-// transmittance：路径透过率（无量纲，缺省 1 = 不衰减）；pathRadiance：程辐射（缺省 0）。
-struct AtmosphereCorrection
-{
-    float transmittance{1.0f};
-    float pathRadiance{0.0f};
-};
-
-// 模块：LUT 内部实现细节（解析、缓存、插值辅助），不应被外部直接调用。
-namespace atmosphere_lut_detail {
-
-// 一条光谱：同一 (model, aerosol, 水汽, 能见度, 高度, 天顶角) 组合下，
-// 按波长（nm）排列的透过率与程辐射三个等长数组。
-struct Spectrum
-{
-    std::vector<float> wavelength;
-    std::vector<float> transmittance;
-    std::vector<float> pathRadiance;
-};
-
-// 整张 LUT：四个插值轴的取值集合（升序去重）+ 以整数键（物理量×1000 取整）索引的光谱表。
-// valid=false 表示文件缺失或内容不完整，调用方应跳过校正。
-struct Table
-{
-    bool valid{false};
-    std::vector<float> waterVapor;
-    std::vector<float> visibility;
-    std::vector<float> altitude;
-    std::vector<float> zenith;
-    std::map<std::tuple<std::string, std::string, int, int, int, int>, Spectrum> spectra;
-};
-
-// 作用：把轴取值排序并去重，供 bracket 的 upper_bound 使用。
-inline void uniqueSort(std::vector<float>& values)
-{
-    std::sort(values.begin(), values.end());
-    values.erase(std::unique(values.begin(), values.end()), values.end());
-}
-
-// Load 结束后按波长把同一个 Spectrum 的三个数组一起排序，保证 spectralSample 的
-// upper_bound 前提成立（波长升序）。
-inline void sortSpectrum(Spectrum& spectrum)
-{
-    const std::size_t count = std::min(spectrum.wavelength.size(),
-        std::min(spectrum.transmittance.size(), spectrum.pathRadiance.size()));
-    if (count < 2U) return;
-    std::vector<std::size_t> order(count);
-    for (std::size_t index = 0; index < count; ++index) order[index] = index;
-    std::stable_sort(order.begin(), order.end(), [&spectrum](std::size_t lhs, std::size_t rhs) {
-        return spectrum.wavelength[lhs] < spectrum.wavelength[rhs];
-    });
-    std::vector<float> wavelength(count), transmittance(count), pathRadiance(count);
-    for (std::size_t index = 0; index < count; ++index) {
-        wavelength[index] = spectrum.wavelength[order[index]];
-        transmittance[index] = spectrum.transmittance[order[index]];
-        pathRadiance[index] = spectrum.pathRadiance[order[index]];
-    }
-    spectrum.wavelength.swap(wavelength);
-    spectrum.transmittance.swap(transmittance);
-    spectrum.pathRadiance.swap(pathRadiance);
-}
-
-// 作用：读取并解析 LUT 文本文件，返回 Table。
-// 输入：LUT 文件路径；输出：Table（打不开时 valid=false 并向 stderr 报警告）。
-// 说明：遇到以 atmosphere_model 开头的表头行后按 v2 格式解析，否则按 v1；解析失败的行直接跳过。
-//       浮点参数以 ×1000 取整作为 map 键，避免浮点相等比较。
-inline Table load(const std::string& path)
-{
-    Table table;
-    std::ifstream file(path);
-    if (!file) {
-        std::cerr << "WARNING: atmosphere LUT could not be opened: \"" << path
-                  << "\"; atmosphere correction will be skipped and radiance left uncorrected" << std::endl;
-        return table;
-    }
-    std::string line;
-    bool version2 = false;
-    while (std::getline(file, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        if (line.rfind("atmosphere_model", 0) == 0) {
-            version2 = true;
-            continue;
-        }
-        // v1 格式的列名行（以 visibility_km 开头）直接跳过。
-        if (line.rfind("visibility_km", 0) == 0) continue;
-        // 统一把逗号分隔视作空白分隔，之后用 istringstream 按列读取。
-        std::replace(line.begin(), line.end(), ',', ' ');
-        std::istringstream row(line);
-        std::string model{"midlatitude-summer"}, aerosol{"rural"};
-        float waterVapor = 2.0f, visibility = 0.0f, altitude = 0.0f, zenith = 0.0f;
-        float wavelength = 0.0f, transmittance = 1.0f, pathRadiance = 0.0f;
-        if (version2) {
-            if (!(row >> model >> aerosol >> waterVapor >> visibility >> altitude >> zenith
-                >> wavelength >> transmittance >> pathRadiance)) continue;
-        } else if (!(row >> visibility >> altitude >> zenith >> wavelength >> transmittance >> pathRadiance)) continue;
-        table.waterVapor.push_back(waterVapor);
-        // DEFERRED[低] 数值: 各轴取值集合是跨所有 model/aerosol 合并的；若不同模型的网格不同，bracket 选出的格点在当前 model/aerosol 下可能不存在，被跳过后权重重新归一化，插值退化为单侧外推且无提示；请求的 model/aerosol 完全不存在时则静默返回无校正；理由：需按 (model, aerosol) 分别建立轴并改 Table 结构/查找逻辑，属结构性改动，不属本轮允许项。
-        table.visibility.push_back(visibility);
-        table.altitude.push_back(altitude);
-        table.zenith.push_back(zenith);
-        auto& spectrum = table.spectra[{
-            model,
-            aerosol,
-            static_cast<int>(std::lround(waterVapor * 1000.0f)),
-            static_cast<int>(std::lround(visibility * 1000.0f)),
-            static_cast<int>(std::lround(altitude * 1000.0f)),
-            static_cast<int>(std::lround(zenith * 1000.0f))}];
-        spectrum.wavelength.push_back(wavelength);
-        // 数据清洗：透过率限幅到 [0,1]，程辐射不允许为负。
-        spectrum.transmittance.push_back(std::clamp(transmittance, 0.0f, 1.0f));
-        spectrum.pathRadiance.push_back(std::max(0.0f, pathRadiance));
-    }
-    // 读完后：每条光谱按波长排序，各轴取值排序去重，并判定整张表是否可用。
-    for (auto& entry : table.spectra)
-        sortSpectrum(entry.second);
-    uniqueSort(table.waterVapor);
-    uniqueSort(table.visibility);
-    uniqueSort(table.altitude);
-    uniqueSort(table.zenith);
-    table.valid = !table.spectra.empty() && !table.waterVapor.empty() && !table.visibility.empty()
-        && !table.altitude.empty() && !table.zenith.empty();
-    return table;
-}
-
-// 作用：按文件路径缓存已解析的 LUT（进程内单例，互斥锁保护，线程安全）。
-// 说明：缓存永不失效；同一路径文件在运行期被改写不会重新读取。
-inline const Table& cached(const std::string& path)
-{
-    static std::mutex cacheMutex;
-    static std::map<std::string, Table> cache;
-    const std::lock_guard<std::mutex> lock(cacheMutex);
-    auto found = cache.find(path);
-    if (found == cache.end()) found = cache.emplace(path, load(path)).first;
-    return found->second;
-}
-
-// 作用：在升序轴上找到包住 value 的相邻两个格点 {low, high}。
-// 边界：value 不超出轴范围内返回相邻格点；越界（<=首/>=尾）时两端取同一格点（等价于最近邻外推）。
-// 前提：axis 非空且升序（由 uniqueSort 保证；调用前需 table.valid）。
-inline std::pair<float, float> bracket(const std::vector<float>& axis, float value)
-{
-    if (value <= axis.front()) return {axis.front(), axis.front()};
-    if (value >= axis.back()) return {axis.back(), axis.back()};
-    const auto upper = std::upper_bound(axis.begin(), axis.end(), value);
-    return {*(upper - 1), *upper};
-}
-
-// 作用：在一条光谱上按波长（nm）线性插值透过率与程辐射。
-// 边界：波长超出光谱范围时取端点值（不外推）；光谱为空返回缺省（T=1, L_path=0）。
-inline AtmosphereCorrection spectralSample(const Spectrum& spectrum, float wavelength)
-{
-    if (spectrum.wavelength.empty()) return {};
-    if (wavelength <= spectrum.wavelength.front())
-        return {spectrum.transmittance.front(), spectrum.pathRadiance.front()};
-    if (wavelength >= spectrum.wavelength.back())
-        return {spectrum.transmittance.back(), spectrum.pathRadiance.back()};
-    const auto upper = std::upper_bound(spectrum.wavelength.begin(), spectrum.wavelength.end(), wavelength);
-    const size_t right = static_cast<size_t>(upper - spectrum.wavelength.begin());
-    const size_t left = right - 1;
-    const float span = spectrum.wavelength[right] - spectrum.wavelength[left];
-    const float weight = span > 0.0f ? (wavelength - spectrum.wavelength[left]) / span : 0.0f;
-    return {
-        spectrum.transmittance[left] + (spectrum.transmittance[right] - spectrum.transmittance[left]) * weight,
-        spectrum.pathRadiance[left] + (spectrum.pathRadiance[right] - spectrum.pathRadiance[left]) * weight
-    };
-}
-
-// 作用：线性插值的单轴权重；upper=true 取上端格点权重 = 位置分数，否则为 1-分数。
-// 说明：high<=low（轴越界或只有一个格点）时全部权重给下端格点。
-inline float axisWeight(float value, float low, float high, bool upper)
-{
-    if (high <= low) return upper ? 0.0f : 1.0f;
-    const float fraction = std::clamp((value - low) / (high - low), 0.0f, 1.0f);
-    return upper ? fraction : 1.0f - fraction;
-}
-
-} // namespace atmosphere_lut_detail
+// 2026-12-15：LUT 读取、缓存与插值（AtmosphereCorrection、atmosphere_lut_detail::*）只在 atmosphere_lut_core.h
+// 一份，像元引擎（imaging/pixel_atmosphere.h）调用同一实现。轴外处理（低于 1 km 归向无大气、天顶角 > 60° 按大气质量外推）见该文件。
 
 // 作用：从 LUT 取指定波长/传感器高度/视天顶角下的大气透过率与程辐射。
-// 输入：settings（启用开关、model、aerosol、水汽、能见度、LUT 路径）；波长 nm；
-//       传感器高度 km；视天顶角度（取绝对值）。
-// 输出：T 限幅到 [0,1]、L_path>=0；未启用/波长不在 350–14000 nm/LUT 不可用/无有效权重时
+// 输入：settings（启用开关、model、aerosol、水汽、能见度、LUT 路径）；波长 nm；传感器高度 km；视天顶角度（取绝对值）。
+// 输出：T ∈ [0,1]、L_path ≥ 0；未启用 / 波长不在 350–14000 nm / LUT 不可用 / model 或 aerosol 不在表中时
 //       返回缺省（T=1, L_path=0）。
-// 方法：水汽、能见度、高度、天顶角四轴各取两个包围格点，共 16 个角点做多线性插值；
-//       角点在当前 model/aerosol 下查不到光谱则跳过，其余权重按累计权重重新归一化。
 inline AtmosphereCorrection sampleAtmosphereLut(const AtmosphereXml& settings,
                                                 float wavelengthNanometers,
                                                 float sensorAltitudeKilometers,
                                                 float viewZenithDegrees)
 {
-    if (!settings.enabled || settings.lutFile.empty()
-        || wavelengthNanometers < 350.0f || wavelengthNanometers > 14000.0f) return {};
+    if (!settings.enabled || settings.lutFile.empty()) return {};
     const auto& table = atmosphere_lut_detail::cached(settings.lutFile);
-    if (!table.valid) return {};
-    const auto waterVapor = atmosphere_lut_detail::bracket(table.waterVapor, settings.waterVapor);
-    const auto visibility = atmosphere_lut_detail::bracket(table.visibility, settings.visibility);
-    const auto altitude = atmosphere_lut_detail::bracket(table.altitude, sensorAltitudeKilometers);
-    const auto zenith = atmosphere_lut_detail::bracket(table.zenith, std::abs(viewZenithDegrees));
-    // 步骤 1：对 16 个角点累加加权光谱；累加初值为 0（不是缺省 T=1），最后需除以累计权重。
-    AtmosphereCorrection result{0.0f, 0.0f};
-    float accumulatedWeight = 0.0f;
-    for (int iw = 0; iw < 2; ++iw) for (int iv = 0; iv < 2; ++iv)
-        for (int ia = 0; ia < 2; ++ia) for (int iz = 0; iz < 2; ++iz) {
-        const float w = iw ? waterVapor.second : waterVapor.first;
-        const float v = iv ? visibility.second : visibility.first;
-        const float a = ia ? altitude.second : altitude.first;
-        const float z = iz ? zenith.second : zenith.first;
-        const float weight = atmosphere_lut_detail::axisWeight(settings.waterVapor, waterVapor.first, waterVapor.second, iw != 0)
-            * atmosphere_lut_detail::axisWeight(settings.visibility, visibility.first, visibility.second, iv != 0)
-            * atmosphere_lut_detail::axisWeight(sensorAltitudeKilometers, altitude.first, altitude.second, ia != 0)
-            * atmosphere_lut_detail::axisWeight(std::abs(viewZenithDegrees), zenith.first, zenith.second, iz != 0);
-        if (weight <= 0.0f) continue;
-        const auto found = table.spectra.find({
-            settings.model,
-            settings.aerosol,
-            static_cast<int>(std::lround(w * 1000.0f)),
-            static_cast<int>(std::lround(v * 1000.0f)),
-            static_cast<int>(std::lround(a * 1000.0f)),
-            static_cast<int>(std::lround(z * 1000.0f))});
-        if (found == table.spectra.end()) continue;
-        const auto sample = atmosphere_lut_detail::spectralSample(found->second, wavelengthNanometers);
-        result.transmittance += weight * sample.transmittance;
-        result.pathRadiance += weight * sample.pathRadiance;
-        accumulatedWeight += weight;
-    }
-    // 步骤 2：归一化并限幅；一个角点都没命中则回退为“无校正”。
-    if (accumulatedWeight <= 0.0f) return {};
-    result.transmittance /= accumulatedWeight;
-    result.pathRadiance /= accumulatedWeight;
-    result.transmittance = std::clamp(result.transmittance, 0.0f, 1.0f);
-    result.pathRadiance = std::max(0.0f, result.pathRadiance);
-    return result;
+    return atmosphere_lut_detail::sample(table, settings.model, settings.aerosol, settings.waterVapor, settings.visibility,
+                                         sensorAltitudeKilometers, viewZenithDegrees, wavelengthNanometers);
 }
 
 // 作用：对一个辐亮度值做大气校正：value * T + L_path。
@@ -437,8 +224,30 @@ inline float atmosphereSkyOutputValue(const AtmosphereXml& settings,
         ? atmosphereInversePlanckTemperature(wavelength, radiance) : radiance;
 }
 
+// 作用：用已取好的校正量 correction（同一波长、几何）对输出值做大气校正，三种情形同下面的
+//   atmosphereCorrectOutputValue（短波只乘 T；热红外辐亮度 value*T + L_path；亮温先转辐亮度再反演）。
+//   value 为 0 或非有限值时原样返回。逐像元调用时先 sampleAtmosphereLut 一次再调本函数，避免每像元查表
+//   （2026-12-11，面元成像迁入引擎；atmosphereCorrectOutputValue 也改为调用本函数，公式只有一份）。
+inline float atmosphereApplyCorrection(float value, const AtmosphereCorrection& correction,
+                                       float wavelengthNanometers, bool temperatureOutput)
+{
+    if (value == 0.0f || !std::isfinite(value)) return value;
+    const float normalizedWavelength = wavelengthNanometers > 0.0f && wavelengthNanometers <= 50.0f
+        ? wavelengthNanometers * 1000.0f : wavelengthNanometers;
+    // Shortwave outputs are dimensionless reflection factors. The current
+    // relative illumination model provides no absolute spectral irradiance
+    // with which to normalize LUT path radiance (W m^-2 sr^-1 um^-1).
+    // Apply path attenuation only; never add radiance to a reflection factor.
+    if (normalizedWavelength <= 2500.0f) return value * correction.transmittance;
+    if (!temperatureOutput) return value * correction.transmittance + correction.pathRadiance;
+    const float radiance = atmospherePlanckRadiance(normalizedWavelength, value);
+    if (radiance == 0.0f || !std::isfinite(radiance)) return atmosphereInversePlanckTemperature(normalizedWavelength, radiance);
+    return atmosphereInversePlanckTemperature(normalizedWavelength,
+        radiance * correction.transmittance + correction.pathRadiance);
+}
+
 // 作用：对输出图像值做大气校正（按输出类型分三种情形）。
-//   - 短波（<=2500 nm）：反射因子只乘 T，不加程辐射（见下方说明）；
+//   - 短波（<=2500 nm）：反射因子只乘 T，不加程辐射（见 atmosphereApplyCorrection）；
 //   - 热红外辐亮度：value*T + L_path；
 //   - 热红外亮温：先 Planck 转辐亮度，校正后再反演回亮温。
 // 未启用或 value 为 0/非有限值时原样返回。
@@ -451,23 +260,9 @@ inline float atmosphereCorrectOutputValue(float value, const AtmosphereXml& sett
     if (!settings.enabled || value == 0.0f || !std::isfinite(value)) return value;
     const float normalizedWavelength = wavelengthNanometers > 0.0f && wavelengthNanometers <= 50.0f
         ? wavelengthNanometers * 1000.0f : wavelengthNanometers;
-    if (normalizedWavelength <= 2500.0f) {
-        // Shortwave outputs are dimensionless reflection factors. The current
-        // relative illumination model provides no absolute spectral irradiance
-        // with which to normalize LUT path radiance (W m^-2 sr^-1 um^-1).
-        // Apply path attenuation only; never add radiance to a reflection factor.
-        const auto correction = sampleAtmosphereLut(settings, normalizedWavelength,
-            std::max(0.0f, sensorAltitudeMeters) / 1000.0f, viewZenithDegrees);
-        return value * correction.transmittance;
-    }
-    if (!temperatureOutput) {
-        return atmosphereCorrectRadiance(value, settings, normalizedWavelength,
-            sensorAltitudeMeters, viewZenithDegrees);
-    }
-    const float radiance = atmospherePlanckRadiance(normalizedWavelength, value);
-    const float corrected = atmosphereCorrectRadiance(radiance, settings, normalizedWavelength,
-        sensorAltitudeMeters, viewZenithDegrees);
-    return atmosphereInversePlanckTemperature(normalizedWavelength, corrected);
+    const auto correction = sampleAtmosphereLut(settings, normalizedWavelength,
+        std::max(0.0f, sensorAltitudeMeters) / 1000.0f, viewZenithDegrees);
+    return atmosphereApplyCorrection(value, correction, normalizedWavelength, temperatureOutput);
 }
 
 #endif // FIELD_ATMOSPHERE_LUT_H

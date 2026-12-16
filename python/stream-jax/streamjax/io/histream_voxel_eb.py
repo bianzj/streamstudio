@@ -26,7 +26,7 @@ from streamjax.io.histream_voxels import PreparedVoxels
 from streamjax.io.histream_weather import load_histream_solar_spectra, load_histream_weather
 from streamjax.leaf.depth_decline import voxel_relative_depth
 from streamjax.leaf.photosynthesis import LeafParams
-from streamjax.obs.atmosphere import load_atmosphere_lut
+from streamjax.obs.atmosphere import atmosphere_state, load_atmosphere_lut
 from streamjax.obs.band_response import incident_shortwave_coefficients
 from streamjax.obs.rt_image import SensorAtmosphere
 from streamjax.physics import unified_exchange as ue
@@ -559,14 +559,13 @@ def _observation(config, project_path, assets_root, geometry, shapes, density_sh
                                      sky_temperature=sky_temperature)
     atmo = config.get("atmosphere") or {}
     if sensor_atmosphere is None and atmo.get("enabled"):
-        path = atmo.get("lutFile") or "assets/atmosphere/simple_modtran_lut.csv"
+        path = atmo.get("lutFile") or "assets/atmosphere/simple_modtran_lut.bin"
         lut = load_atmosphere_lut(asset_path(path, project_path.parent, assets_root), model=atmo.get("model"),
                                   aerosol=atmo.get("aerosol"), settings=s)
         if lut is None:
             raise ValueError("the enabled stream-engine atmosphere LUT or model pair is unavailable")
-        sensor_atmosphere = SensorAtmosphere(_value(sensor, "height", 3000.0), lut,
-                                             _value(atmo, "waterVapor", s["param.atmosphere.water_vapor_default"]),
-                                             _value(atmo, "visibility", s["param.atmosphere.visibility_default"]))
+        # 2026-12-15：水汽 / 能见度与其他入口同一范围（0–20 g cm⁻²、0.5–200 km，原先未限幅），见 atmosphere_state
+        sensor_atmosphere = SensorAtmosphere(_value(sensor, "height", 3000.0), lut, *atmosphere_state(atmo, settings=s))
     return VoxelForwardObservation(waves, optic, illumination, rays, sensor_atmosphere)
 
 

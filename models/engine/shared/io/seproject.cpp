@@ -1,9 +1,13 @@
 #include "seproject.h"
+#include "../physics/engine_protocol_generated.h"
 
 #include <algorithm>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -48,19 +52,45 @@ std::string readSeProjectExecutionMode(const std::filesystem::path& inputPath)
 {
     const auto mode = readSeProject(inputPath).GetObj("mode");
     const auto name = mode.GetType() == CPLJSONObject::Type::String ? mode.ToString() : std::string{};
-    constexpr std::string_view supported[] = {"pixelrt", "pixeleb", "voxelrt", "voxeleb", "facetrt", "faceteb", "raytracing"};
-    if (std::find(std::begin(supported), std::end(supported), name) == std::end(supported))
+    const auto canonical = protocol::canonicalSolverMode(name);
+    if (canonical.empty())
         throw std::invalid_argument("seproject.json requires a top-level mode: pixelrt, pixeleb, voxelrt, voxeleb, facetrt, faceteb or raytracing");
-    return name;
+    return std::string(canonical);
 }
 
 CPLJSONObject readSeProjectMode(const std::filesystem::path& inputPath, std::string_view mode)
 {
     if (mode.empty())
         throw std::invalid_argument("Run seproject.json directly or specify a solver mode");
-    const auto selected = readSeProject(inputPath).GetObj("modes").GetObj(std::string(mode));
-    if (selected.GetType() != CPLJSONObject::Type::Object)
-        throw std::invalid_argument("seproject.json requires an object at modes." + std::string(mode));
+    const auto canonical = protocol::canonicalSolverMode(mode);
+    const std::string key = canonical.empty() ? std::string(mode) : std::string(canonical);
+    const auto modes = readSeProject(inputPath).GetObj("modes");
+    // 2026-12-15：遍历 modes 的子键，按协议 canonicalSolverMode 归一化后匹配（protocol 允许的别名 pixel-rt、FacetRT、
+    // epixelrt 等都认，大小写不敏感）；原来只精确查 modes.<标准小写> 与 modes.<legacy>。多个键归一化到同一模式时
+    // 报告冲突（warning）并取文档中的第一个对象。（本文件已按 /utf-8 编译，见 models/engine/CMakeLists.txt。）
+    CPLJSONObject selected;
+    std::string selectedName;
+    std::vector<std::string> duplicates;
+    for (const auto& child : modes.GetChildren()) {
+        const std::string name = child.GetName();
+        const auto childCanonical = protocol::canonicalSolverMode(name);
+        const bool matches = canonical.empty() ? name == key : childCanonical == canonical;
+        if (!matches) continue;
+        if (selectedName.empty() && child.GetType() == CPLJSONObject::Type::Object) {
+            selected = child;
+            selectedName = name;
+        } else {
+            duplicates.push_back(name);
+        }
+    }
+    if (!selectedName.empty() && !duplicates.empty()) {
+        std::string list;
+        for (const auto& name : duplicates) list += (list.empty() ? "" : ", ") + ("modes." + name);
+        std::cerr << "stream-engine: warning: seproject.json has several keys for mode " << key << " (" << list
+                  << "); using modes." << selectedName << '\n';
+    }
+    if (selectedName.empty() || selected.GetType() != CPLJSONObject::Type::Object)
+        throw std::invalid_argument("seproject.json requires an object at modes." + key);
     return selected;
 }
 

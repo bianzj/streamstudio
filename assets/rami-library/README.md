@@ -1,13 +1,10 @@
-# RAMI 基准场景
+# RAMI 基准场景（已移至加强数据库）
 
-`HET07_JPS_SUM/` 是 RAMI-V 的 Järvselja Pine Stand 夏季真实森林场景，来源于 DART 团队公开提供的 Wavefront OBJ 转写包。
+`HET07_JPS_SUM/`（RAMI-V Järvselja 夏季真实松林，105.9 m × 106.1 m × 18.6 m，1120 株实例，约 71.4 MB）不随通用安装包打包，已移入外部发布目录的**加强数据库**：
 
-- 场景范围：105.932 m × 106.118 m × 18.56 m
-- 实例数量：1120
-- OBJ 已从 RAMI 的 Z-up 转为 Stream Studio 的 Y-up
-- `positions/*.txt` 使用 `X Y Z scale rotation`，可直接作为对象分布文件导入
-- `metadata/` 保留官方场景、光谱和照明说明
+- 本地发布目录：`D:/releases/streamstudio/databases/Enhanced-Assets/`（压缩包 `StreamStudio-加强数据库-Enhanced-Assets.zip`）
+- 启用方式：将加强数据库中的 `assets/` 合并复制到安装目录的 `resources/assets/`（或仓库 `assets/`）即可恢复完整 RAMI-V 场景库与 `catalog.json`。
+
+原始数据来源于 RAMI-V / DART Team（非 CC0，发表结果时请注明来源）：
 - 官方场景：https://rami-benchmark.jrc.ec.europa.eu/
 - DART OBJ 下载：https://dart.omp.eu/index.php#/doc
-
-该数据不是 CC0；使用和发表结果时应注明 RAMI-V 与 DART Team 来源。

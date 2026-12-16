@@ -63,7 +63,7 @@ void main()
     // Initialization for the position and SSBO index
     //------------------------------------------------------------
     // get bufferId, voxelId, instanceId and typeId
-    uint bufferId = uint(gl_GlobalInvocationID.x);
+    uint bufferId = uint(VOXEL_LINEAR_ID);
     if(bufferId >= uint(setting.voxelCount)) return;
     if(voxelLinks[bufferId].isValid==0) return;
     //voxelRes: voxel number in 3 dimentions
@@ -194,6 +194,29 @@ void main()
         else if (typeId == TYPE_BUILDING)
         {
             LE = 0;
+        }
+        // 2026-12-15：逐体元土壤水柱的供水上限（voxelAirs.waterLimit，kg m-2 s-1，每单面；<0 不限），与 CPU
+        // canopy_balance::budget 的 massLimit 同一规则：只限正的蒸发/蒸腾，不限凝露。未启用水量平衡时恒为 -1（逐位不变）。
+        // 2026-12-15：湿叶/干叶（soilWater.wetCanopy = deardorff，Deardorff 1978）：叶片 wetFraction = fwet > 0 时
+        //   LE = min(fwet·LE(rs = 0), wetLimit·λ) + min((1 − fwet)·LE(rs), waterLimit·λ)，湿叶部分只有边界层阻抗；
+        //   湿叶部分写入 voxelAirs.wetLatent（主机节点末从截留库扣除）。与 CPU canopy_balance::budget 同一公式。
+        float wetFraction = voxelAirs[bufferId].wetFraction;
+        if (typeId == TYPE_VEGETATION && wetFraction > 0.0)
+        {
+            float f = min(wetFraction, 1.0);
+            float wetLE = f * RHOA / max(ue_vapourResistance(raa, 0.0, ea, ei), 1.0) * lambda * (qi - qa);
+            float dryLE = (1.0 - f) * LE;
+            float wetLimit = voxelAirs[bufferId].wetLimit;
+            float dryLimit = voxelAirs[bufferId].waterLimit;
+            if (wetLimit >= 0.0 && wetLE > wetLimit * lambda) wetLE = wetLimit * lambda;
+            if (dryLimit >= 0.0 && dryLE > dryLimit * lambda) dryLE = dryLimit * lambda;
+            LE = wetLE + dryLE;
+            voxelAirs[bufferId].wetLatent[issunlit] = wetLE;
+        }
+        else if ((typeId == TYPE_SOIL || typeId == TYPE_VEGETATION) && voxelAirs[bufferId].waterLimit >= 0.0
+            && LE > voxelAirs[bufferId].waterLimit * lambda)
+        {
+            LE = voxelAirs[bufferId].waterLimit * lambda;
         }
 
 

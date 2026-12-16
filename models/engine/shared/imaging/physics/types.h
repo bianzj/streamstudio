@@ -30,10 +30,11 @@ struct Canopy {
     int type = 0;                 // IGBP code
 };
 
-// 结构体 LeafOptics：PROSPECT 叶片参数（cab 叶绿素、cw 等效水厚、cdm 干物质、cs 棕色素、n 结构参数；
-// 单位按 PROSPECT 习惯，待核对）与热红外叶片反射 reflTir / 透射 transTir（发射率 = 1 - 二者之和）。
+// 结构体 LeafOptics：PROSPECT-D 叶片参数（cab 叶绿素 μg cm⁻²、cw 等效水厚 cm、cdm 干物质 g cm⁻²、
+// cs 棕色素、n 结构参数、car 类胡萝卜素 μg cm⁻²、anth 花青素 μg cm⁻²）与热红外叶片反射 reflTir / 透射 transTir。
 struct LeafOptics {
     float cab = 40.0f, cw = 0.015f, cdm = 0.005f, cs = 0.0f, n = 1.5f;
+    float car = 0.0f, anth = 0.0f;
     float reflTir = 0.025f, transTir = 0.0f;
 };
 

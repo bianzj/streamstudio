@@ -16,12 +16,14 @@
 
 #include "shortwave.h"
 #include "../shared/imaging/physics/constants.h"
+#include "../shared/imaging/physics/pixel_kernels.h"
 #include "../shared/imaging/physics/radiosity.h"
 #include "../shared/physics/shortwave_split.h"  // 2026-12-08：Spencer 日地距离唯一实现
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace stream {
 namespace {
@@ -42,20 +44,13 @@ constexpr double kPhotons = 1.0 / kPhotonDivisor;
 // 日地距离订正 (r0/r)² = Spencer (1971)，doy 取 1..366；dayOfYear <= 0（无日期）取 doy = 3（近日点附近）。
 // 2026-12-08 公式统一（规范 §1.20 赤纬 / 日地距离共用一个函数）：调用 shared/physics/shortwave_split.h 的
 // eccentricityFactor（FacetEB / VoxelEB 用的同一份 Spencer 级数），结果逐位不变。
-double orbitalFactor(int dayOfYear)
-{
-    return shortwave_split::eccentricityFactor(dayOfYear > 0 ? std::min(dayOfYear, 366) : 3);
-}
+// 2026-12-12：日地距离、晴空 DNI 上限、请求 / 允许的漫射份额的实现在单源核 shared/shader/stream/pixel_meteo.h
+// （GPU 气象前置核同一份源码），这里调用 pxd 实例化；结果逐位不变（pixel_shortwave_check 的指纹）。
+double orbitalFactor(int dayOfYear) { return pxd::pxm_orbitalFactor(dayOfYear); }
 
 // 作用：晴空直射法向辐照上限（W m-2）= 1367·E0·0.7^(AM^0.678)（Meinel），AM 用 Kasten–Young 大气质量。
 // 输入：太阳天顶角（度）；天顶角 >= 90° 返回 0。用于把超出晴空上限的直射转为漫射（enforceSolarLimit）。
-double solarDirectNormalLimit(double szaDeg, int dayOfYear)
-{
-    if (szaDeg >= 90.0) return 0.0;
-    const double airMass = 1.0 / (std::cos(szaDeg * kPi / 180.0) +
-                                  0.50572 * std::pow(96.07995 - szaDeg, -1.6364));
-    return kMeanSolarConstant * orbitalFactor(dayOfYear) * std::pow(0.7, std::pow(airMass, 0.678));
-}
+double solarDirectNormalLimit(double szaDeg, int dayOfYear) { return pxd::pxm_directNormalLimit(szaDeg, dayOfYear); }
 
 }  // namespace
 
@@ -109,6 +104,22 @@ std::vector<float> binSpectrum(const SolarBins& bins, const std::vector<float>& 
     return result;
 }
 
+// 2026-12-15：分档光谱的太阳加权宽带值（城市屋顶 / 墙面 / 街道宽带短波反照率，与光学同一条光谱）。
+double solarWeightedBroadband(const SolarBins& bins, const std::vector<float>& binned)
+{
+    if (binned.empty()) return 0.0;
+    double weighted = 0.0, total = 0.0, plain = 0.0;
+    for (const float value : binned) plain += value;
+    plain /= static_cast<double>(binned.size());
+    if (binned.size() != bins.size()) return plain;
+    for (size_t bin = 0; bin < bins.size(); ++bin) {
+        const double w = bins.direct[bin] + bins.diffuse[bin];
+        weighted += w * binned[bin];
+        total += w;
+    }
+    return total > 0.0 ? weighted / total : plain;
+}
+
 // 作用：无日期的三参数版本（兼容旧调用），等价于近日点 E0 = 1.033，见下方四参数版本。
 double requestedDiffuseFraction(double globalShortwave, double szaDeg, double configured)
 {
@@ -122,22 +133,7 @@ double requestedDiffuseFraction(double globalShortwave, double szaDeg, double co
 //       分段 kt<=0.22、0.22–0.80（四次多项式）、>0.80 取 0.165。
 double requestedDiffuseFraction(double globalShortwave, double szaDeg, double configured, int dayOfYear)
 {
-    if (configured >= 0.0 && configured <= 1.0) return configured;
-    // FIX(2026-11-21 C10): sun at / below the horizon: no beam. (cos was floored at 1e-6, so kt hit 1.2 and the
-    // Erbs fraction became 0.165, i.e. 83 % "direct" with the sun down.)
-    if (!(szaDeg < 90.0)) return 1.0;
-    const double cosine = std::max(std::cos(szaDeg * kPi / 180.0), 1e-6);
-    if (cosine < kLowSunCosine) return 1.0;  // 2026-11-28 统一：太阳高度角 < 1° 全部漫射（stream-engine shortwave_split.h 同）
-    // FIX(2026-11-21 C7): extraterrestrial horizontal irradiance includes E0 (TiRT radiation.py:218-221; it was
-    // already used by the clearnessIndex diagnostic below, so kt and its diagnostic disagreed by up to ±3.3 %).
-    const double clearness = std::clamp(globalShortwave / (kSolarConstant * orbitalFactor(dayOfYear) * cosine), 0.0, 1.2);
-    double fraction;
-    if (clearness <= 0.22) fraction = 1.0 - 0.09 * clearness;
-    else if (clearness <= 0.80)
-        fraction = 0.9511 - 0.1604 * clearness + 4.388 * clearness * clearness -
-                   16.638 * clearness * clearness * clearness + 12.336 * std::pow(clearness, 4.0);
-    else fraction = 0.165;
-    return std::clamp(fraction, 0.0, 1.0);
+    return pxd::pxm_requestedDiffuse(globalShortwave, szaDeg, configured, dayOfYear);
 }
 
 // 作用：在请求漫射份额基础上施加晴空 DNI 上限：直射水平分量不得超过 DNI_limit·cos θs，
@@ -146,16 +142,10 @@ double requestedDiffuseFraction(double globalShortwave, double szaDeg, double co
 double admissibleDiffuseFraction(double globalShortwave, double szaDeg, int dayOfYear, double configured,
                                  bool enforceLimit, double* limit)
 {
-    const double requested = requestedDiffuseFraction(globalShortwave, szaDeg, configured, dayOfYear);  // FIX(2026-11-21 C7): E0 of the day
-    const double normalLimit = solarDirectNormalLimit(szaDeg, dayOfYear);
+    double normalLimit = 0.0;
+    const double fraction = pxd::pxm_admissibleDiffuse(globalShortwave, szaDeg, dayOfYear, configured, enforceLimit, normalLimit);
     if (limit) *limit = normalLimit;
-    // FIX(2026-11-21 C10): no beam below the horizon, also when the DNI limit is not enforced.
-    if (!(szaDeg < 90.0) && globalShortwave > 0.0) return 1.0;
-    if (!enforceLimit) return requested;
-    const double total = std::max(globalShortwave, 0.0);
-    if (total <= 0.0) return requested;
-    const double horizontalLimit = normalLimit * std::max(std::cos(szaDeg * kPi / 180.0), 0.0);
-    return std::max(requested, 1.0 - std::min(horizontalLimit / total, 1.0));
+    return fraction;
 }
 
 // 作用：double 版短波吸收入口，计算诊断量并调用 shortwaveComponents<double> 取组分吸收。
@@ -209,162 +199,54 @@ ShortwaveAbsorption absorbShortwave(const SolarBins& sun, const OpticalSpectra& 
     return result;
 }
 
+// 作用：给定漫射份额，逐波段用 hom3 节点辐射度求各组分吸收（同化时 T = Ad 对 LAI 与土壤光谱求导）。
+// 2026-12-12（像元引擎完整 GPU 版本）：实现在单源核 shared/shader/stream/pixel_shortwave.h（pxs_homComponents；GPU 前置核用同一份
+// 源码），这里按 T 选 double（pxd）或 Ad（pxad）实例化。原模板体已删除；tests/stream/pixel_shortwave_check 按删除前记录的
+// 指纹核对 double 与 Ad（值与导数）逐位不变。
 namespace {
-template <class S> double soilValue(const S& value) { return static_cast<double>(value); }
-template <int N> Dual<N> soilValue(const Dual<N>& value) { return value; }
+template <class R, class C>
+ShortwaveComponentsT<R> fromKernel(const C& c)
+{
+    ShortwaveComponentsT<R> out;
+    out.soilDirect = c.soilDirect;
+    out.leafDirect = c.leafDirect;
+    out.soilDiffuseSun = c.soilDiffuseSun;
+    out.soilDiffuseShade = c.soilDiffuseShade;
+    out.leafDiffuseSun = c.leafDiffuseSun;
+    out.leafDiffuseShade = c.leafDiffuseShade;
+    out.soilMean = c.soilMean;
+    out.leafMean = c.leafMean;
+    out.parLeafDirect = c.parLeafDirect;
+    out.parLeafDiffuse = c.parLeafDiffuse;
+    out.parLeafDiffuseSun = c.parLeafDiffuseSun;
+    out.parLeafDiffuseShade = c.parLeafDiffuseShade;
+    out.soilSunlitFraction = c.soilSunlitFraction;
+    out.laiSunlit = c.laiSunlit;
+    out.absorbed = c.absorbed;
+    out.incident = c.incident;
+    return out;
+}
 }  // namespace
 
-// 作用：给定漫射份额，逐波段用 hom3 节点辐射度求各组分吸收（同化时 T = Ad 对 LAI 与土壤光谱求导）。
-// 输入：太阳分组、叶片 ρ/τ 与土壤反射率（按组）、LAI、全球短波（W m-2）、diffuseFraction、天顶角、sunlit。
-// 输出：ShortwaveComponentsT：直射/漫射分量对光照/阴影组分的吸收（每单位组分面积）、PAR（μmol m-2 s-1）、
-//       光照土壤面积份额、光照叶面积（LAI 中受光部分）、总吸收 absorbed 与入射 incident。
-// 步骤：1) 判受光并决定直射/漫射标度；2) LAI = 0 走裸土；3) 构造节点与到达向量；
-//       4) 求各节点光照面积；5) 逐波段 homAbsorbedPair 求解并累加；6) 汇总平均吸收与 PAR。
 template <class T, class SoilSpectrum>
 ShortwaveComponentsT<T> shortwaveComponents(const SolarBins& sun, const std::vector<float>& leafReflectance,
                                             const std::vector<float>& leafTransmittance, const SoilSpectrum& soilSpectrum,
                                             const T& lai, double globalShortwave, double diffuseFraction,
                                             double szaDeg, bool sunlit)
 {
-    ShortwaveComponentsT<T> out;
-    if (!(globalShortwave > 0.0) || sun.size() == 0 || !(sun.directTotal > 0.0) || !(sun.diffuseTotal > 0.0)) return out;
-    // 步骤 1：受光判定（太阳在地平线以上且受光面朝向太阳）；不受光时全部短波转为漫射。
-    //         extinction = G/cos θs（天顶角限幅 85°，cos 下限 1e-6，避免低太阳高度时消光发散）。
-    //         directScale/diffuseScale：把太阳分组权重（直射/漫射谱形状）归一到当前全球短波。
-    const bool lit = sunlit && szaDeg < 90.0;
-    // FIX(2026-11-21 C10): without a sunlit surface the direct part (1 - fd) SW was dropped (esun = 0 below), losing
-    // up to 83 % of the shortwave near sunrise/sunset; route it to the diffuse sky term so absorbed + reflected = SW.
-    if (!lit) diffuseFraction = 1.0;
-    const double extinction = kG / std::max(std::cos(std::min(szaDeg, 85.0) * kPi / 180.0), 1e-6);
-    const double directScale = globalShortwave * (1.0 - diffuseFraction) / sun.directTotal;
-    const double diffuseScale = globalShortwave * diffuseFraction / sun.diffuseTotal;
-
-    // 步骤 2：LAI = 0（裸地）：只有土壤吸收，逐波段 (1 - 土壤反射率) × 入射；土壤反射率限幅 [0,1]。
-    if (!(lai > 0.0)) {
-        T directSoil(0.0), diffuseSoil(0.0), absorbed(0.0);
-        double incident = 0.0;
-        for (size_t bin = 0; bin < sun.size(); ++bin) {
-            const double esun = lit ? directScale * sun.direct[bin] : 0.0;
-            const double esky = diffuseScale * sun.diffuse[bin];
-            const T soil = ad::clamp(T(soilValue(soilSpectrum[bin])), 0.0, 1.0);
-            const T direct = esun * (T(1.0) - soil);
-            const T diffuse = esky * (T(1.0) - soil);
-            directSoil += direct;
-            diffuseSoil += diffuse;
-            absorbed += direct + diffuse;
-            incident += esun + esky;
-        }
-        out.soilDirect = directSoil;
-        out.soilDiffuseSun = out.soilDiffuseShade = out.soilMean = diffuseSoil;
-        out.soilSunlitFraction = T(lit ? 1.0 : 0.0);
-        out.absorbed = absorbed;
-        out.incident = T(incident);
-        return out;
+    if constexpr (std::is_same_v<T, double>) {
+        const pxd::PxsSpectra spectra{sun.direct.data(), sun.diffuse.data(), sun.photon.data(), leafReflectance.data(),
+                                      leafTransmittance.data(), soilSpectrum.data()};
+        const pxd::PxsSun bins{static_cast<int>(sun.size()), sun.directTotal, sun.diffuseTotal};
+        return fromKernel<double>(pxd::pxs_homComponents(spectra, bins, lai, globalShortwave, diffuseFraction, szaDeg, sunlit));
+    } else {
+        pxad::PxsSpectra spectra{sun.direct.data(), sun.diffuse.data(), sun.photon.data(), leafReflectance.data(),
+                                 leafTransmittance.data(), nullptr, nullptr};
+        if constexpr (std::is_same_v<typename SoilSpectrum::value_type, Ad>) spectra.soilAd = soilSpectrum.data();
+        else spectra.soil = soilSpectrum.data();
+        const pxad::PxsSun bins{static_cast<int>(sun.size()), sun.directTotal, sun.diffuseTotal};
+        return fromKernel<Ad>(pxad::pxs_homComponents(spectra, bins, lai, globalShortwave, diffuseFraction, szaDeg, sunlit));
     }
-
-    // 步骤 3：构造 hom3 节点（土壤 + 上下两层冠层）；beam = 光束到达各节点的份额，
-    //         天空辐照按各节点 escape × capacity 权重分配（归一后作为“从上方到达”）。
-    const HomCanopyT<T> nodes(ad::max(lai, 0.0));
-    T beam[kHomNodes]{}, sky[kHomNodes]{};
-    if (lit) nodes.split(szaDeg, beam);
-    T skySum(0.0);
-    for (int node = 0; node < kHomNodes; ++node) {
-        sky[node] = nodes.escape[node] * nodes.capacity[node];
-        skySum += sky[node];
-    }
-    T beamArrivals[2 * kHomNodes]{}, skyArrivals[2 * kHomNodes]{};
-    for (int node = 0; node < kHomNodes; ++node) {
-        beamArrivals[2 * node + 1] = beam[node];
-        if (skySum > 0.0) skyArrivals[2 * node + 1] = sky[node] / skySum;
-    }
-    // 步骤 4：各节点面积与光照面积：土壤取 capacity（=1），叶片每层 LAI/2（capacity/(4G)）；
-    //         光照叶面积 = 截获的光束份额 / 消光系数，光照土壤 = 穿透冠层的光束份额，均不超过该节点面积。
-    T soilArea[kHomNodes]{}, leafArea[kHomNodes]{}, sunlitArea[kHomNodes]{};
-    for (int node = 0; node < kHomNodes; ++node) {
-        if (nodes.soil[node]) {
-            soilArea[node] = nodes.capacity[node];
-            sunlitArea[node] = lit ? ad::min(beam[node], soilArea[node]) : T(0.0);
-        } else {
-            leafArea[node] = nodes.capacity[node] / (4.0 * kG);
-            sunlitArea[node] = lit ? ad::min(beam[node] / extinction, leafArea[node]) : T(0.0);
-        }
-    }
-    T soilSunlit(0.0), laiSunlit(0.0), soilAreaTotal(0.0), leafAreaTotal(0.0);
-    for (int node = 0; node < kHomNodes; ++node) {
-        if (nodes.soil[node]) { soilSunlit += sunlitArea[node]; soilAreaTotal += soilArea[node]; }
-        else { laiSunlit += sunlitArea[node]; leafAreaTotal += leafArea[node]; }
-    }
-    out.soilSunlitFraction = soilSunlit;
-    out.laiSunlit = laiSunlit;
-
-    // 辅助：把各节点的吸收功率除以节点面积后，按光照面积（或阴影面积）加权，得到“光照/阴影”组分的平均吸收；
-    //       光照或阴影权重总和过小（< 1e-12）时退化为按节点总面积加权。
-    const auto mean = [&](const T* values, bool soilMask, bool sunlitPart) {
-        const T* area = soilMask ? soilArea : leafArea;
-        T weightSum(0.0);
-        for (int node = 0; node < kHomNodes; ++node) {
-            if (nodes.soil[node] != soilMask || !(area[node] > 0.0)) continue;
-            weightSum += sunlitPart ? sunlitArea[node] : (area[node] - sunlitArea[node]);
-        }
-        const bool fallback = !(weightSum > 1e-12);
-        T total(0.0);
-        for (int node = 0; node < kHomNodes; ++node) {
-            if (nodes.soil[node] != soilMask || !(area[node] > 0.0)) continue;
-            const T weight = fallback ? area[node] : (sunlitPart ? sunlitArea[node] : (area[node] - sunlitArea[node]));
-            total += values[node] / area[node] * weight;
-        }
-        const T normalizer = fallback ? (soilMask ? soilAreaTotal : leafAreaTotal) : weightSum;
-        return normalizer > 0.0 ? total / normalizer : T(0.0);
-    };
-
-    // 步骤 5：逐光谱组循环：叶片 ρ/τ 限幅到 [0,1] 且 ρ+τ <= 1；解“光束+天空”两组到达；
-    //         直射项 = 光束未散射吸收（按光照面积平均），漫射项 = 光束散射部分 + 天空全阶吸收；
-    //         PAR 组再乘 photon（μmol J-1）累加到各 PAR 量。
-    double incident = 0.0;
-    for (size_t bin = 0; bin < sun.size(); ++bin) {
-        const double esun = lit ? directScale * sun.direct[bin] : 0.0;
-        const double esky = diffuseScale * sun.diffuse[bin];
-        const double rho = std::clamp(static_cast<double>(leafReflectance[bin]), 0.0, 1.0);
-        const double tau = std::min(std::clamp(static_cast<double>(leafTransmittance[bin]), 0.0, 1.0), 1.0 - rho);
-        const T soil = ad::clamp(T(soilValue(soilSpectrum[bin])), 0.0, 1.0);
-        T beamFirst[kHomNodes], beamTotal[kHomNodes], skyFirst[kHomNodes], skyTotal[kHomNodes];
-        homAbsorbedPair<T>(nodes, soil, rho, tau, beamArrivals, skyArrivals, beamFirst, beamTotal, skyFirst, skyTotal);
-        T direct[kHomNodes], diffuse[kHomNodes];
-        T directSoilBand(0.0), directLeafBand(0.0);
-        for (int node = 0; node < kHomNodes; ++node) {
-            direct[node] = esun * beamFirst[node];
-            diffuse[node] = esun * beamTotal[node] + esky * (skyFirst[node] + skyTotal[node]);
-            out.absorbed += direct[node] + diffuse[node];
-            if (nodes.soil[node]) directSoilBand += direct[node];
-            else directLeafBand += direct[node];
-        }
-        incident += esun + esky;
-        out.soilDirect += soilSunlit > 1e-12 ? directSoilBand / soilSunlit : T(0.0);
-        out.leafDirect += laiSunlit > 1e-12 ? directLeafBand / laiSunlit : T(0.0);
-        const T soilSunBand = mean(diffuse, true, true);
-        const T soilShadeBand = mean(diffuse, true, false);
-        const T leafSunBand = mean(diffuse, false, true);
-        const T leafShadeBand = mean(diffuse, false, false);
-        out.soilDiffuseSun += soilSunBand;
-        out.soilDiffuseShade += soilShadeBand;
-        out.leafDiffuseSun += leafSunBand;
-        out.leafDiffuseShade += leafShadeBand;
-        T soilSum(0.0), leafSum(0.0);
-        for (int node = 0; node < kHomNodes; ++node) (nodes.soil[node] ? soilSum : leafSum) += diffuse[node];
-        const T soilMeanBand = soilAreaTotal > 0.0 ? soilSum / soilAreaTotal : T(0.0);
-        const T leafMeanBand = leafAreaTotal > 0.0 ? leafSum / leafAreaTotal : T(0.0);
-        out.soilMean += soilMeanBand;
-        out.leafMean += leafMeanBand;
-        const double photons = sun.photon[bin];
-        if (photons > 0.0) {
-            out.parLeafDirect += (laiSunlit > 1e-12 ? directLeafBand / laiSunlit : T(0.0)) * photons;
-            out.parLeafDiffuse += leafMeanBand * photons;
-            out.parLeafDiffuseSun += leafSunBand * photons;
-            out.parLeafDiffuseShade += leafShadeBand * photons;
-        }
-    }
-    out.incident = T(incident);
-    return out;
 }
 
 // 显式实例化：double（正向）、Ad + Ad 土壤谱（对 LAI 与土壤光谱求导）、Ad + float 土壤谱（只对 LAI 求导）。

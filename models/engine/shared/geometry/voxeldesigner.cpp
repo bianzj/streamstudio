@@ -1138,21 +1138,33 @@ std::vector<glm::ivec3> VoxelDesigner::createBackground(float sceneLength, float
 /// \return a mesh with XYZ coordinate;
 PrimMesh VoxelDesigner::createTriBackground(float sceneLength, float sceneWidth, float stepSize)
 {
+    if (!(stepSize > 0.0f) || !(sceneLength > 0.0f) || !(sceneWidth > 0.0f) ||
+        !std::isfinite(stepSize) || !std::isfinite(sceneLength) || !std::isfinite(sceneWidth)) {
+        PrimMesh mesh;
+        mesh.meshId = 0;
+        mesh.nVertices = 0;
+        mesh.nIndices = 0;
+        return mesh;
+    }
+    return createTriBackgroundGrid(static_cast<int>(sceneLength / stepSize),
+                                   static_cast<int>(sceneWidth / stepSize));
+}
+
+// A5-2：按精确整数格数生成平面背景网格，保证体元坐标严格落在 [0, cellsX) × [0, cellsY)。
+PrimMesh VoxelDesigner::createTriBackgroundGrid(int cellsX, int cellsY)
+{
     PrimMesh mesh;
     mesh.meshId = 0;
     mesh.nVertices = 0;
     mesh.nIndices = 0;
     float bgZ = -1;
-    if (!(stepSize > 0.0f) || !(sceneLength > 0.0f) || !(sceneWidth > 0.0f) ||
-        !std::isfinite(stepSize) || !std::isfinite(sceneLength) || !std::isfinite(sceneWidth)) {
+    if (cellsX <= 0 || cellsY <= 0) {
         return mesh;
     }
-    // float bgZ = 0;
 
-
-    for (int i = 0; i < sceneLength/stepSize; i++)
+    for (int i = 0; i < cellsX; i++)
     {
-        for (int j = 0; j < sceneWidth/stepSize; j++)
+        for (int j = 0; j < cellsY; j++)
         {
             glm::vec3 points[4];
             points[0].x = i ;
@@ -1408,12 +1420,28 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif(std::string heightPath, float s
     const std::size_t nPixelCount = static_cast<std::size_t>(nImgSizeX) *
                                     static_cast<std::size_t>(nImgSizeY);
     std::vector<FLOAT> heightScanline(nPixelCount, 0.0f);
-    const CPLErr readErr = heightDataset->GetRasterBand(1)->RasterIO(
+    GDALRasterBand* heightBand = heightDataset->GetRasterBand(1);
+    const CPLErr readErr = heightBand->RasterIO(
         GF_Read, 0, 0, nImgSizeX, nImgSizeY, heightScanline.data(),
         nImgSizeX, nImgSizeY, GDT_Float32, 0, 0);
     if (readErr != CE_None) {
         GDALClose(heightDataset);
         return voxelTriModel;
+    }
+    int hasNoData = 0;
+    const double noDataValue = heightBand->GetNoDataValue(&hasNoData);
+    std::size_t sanitizedPixels = 0;
+    for (float& value : heightScanline) {
+        const bool isNoData = hasNoData && std::isfinite(value) &&
+            std::abs(static_cast<double>(value) - noDataValue) <= 1e-3 * std::max(1.0, std::abs(noDataValue));
+        if (!std::isfinite(value) || isNoData || value < 0.0f || value > 10000.0f) {
+            value = 0.0f;
+            ++sanitizedPixels;
+        }
+    }
+    if (sanitizedPixels > 0) {
+        std::cerr << "stream-engine: warning: building height raster " << heightPath << " had "
+                  << sanitizedPixels << " nodata/invalid pixel(s); treated as 0 m\n";
     }
 
 
@@ -1665,6 +1693,14 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif_roof(std::string heightPath, gl
 //    heightDataset->RasterIO(GF_Read, 0, 0, nImgSizeX, nImgSizeY, heightScanline, nImgSizeX, nImgSizeY, GDT_Float32, bandcount, 0, 0, 0, 0);
 
     // 步骤 1：用 Utils::readImageinout1 读高度图；失败或尺寸不符时返回空网格。
+    if (!(stepSize > 0.0f) || !std::isfinite(stepSize)) {
+        return voxelTriModel;
+    }
+    int nImgSizeX = static_cast<int>(targetSize.x);
+    int nImgSizeY = static_cast<int>(targetSize.z);
+    if (nImgSizeX <= 0 || nImgSizeY <= 0) {
+        return voxelTriModel;
+    }
     std::vector<float> heightScanline0;
     int width,height, nband;
     if (!Utils::readImageinout1(heightPath,heightScanline0,width,height,nband) ||
@@ -1673,13 +1709,23 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif_roof(std::string heightPath, gl
         std::cout << "fail in reading height file: " << heightPath << std::endl;
         return voxelTriModel;
     }
+    // 清理 nodata / 负值 / 非有限值 / 异常超大值，避免 cv::resize 污染邻格或导致循环溢出/OOM。
+    std::size_t sanitizedPixels = 0;
+    for (float& value : heightScanline0) {
+        if (!std::isfinite(value) || value < 0.0f || value > 10000.0f) {
+            value = 0.0f;
+            ++sanitizedPixels;
+        }
+    }
+    if (sanitizedPixels > 0) {
+        std::cerr << "stream-engine: warning: building roof height raster " << heightPath << " had "
+                  << sanitizedPixels << " nodata/invalid pixel(s); treated as 0 m\n";
+    }
     cv::Mat heightScanline0_cv = Utils::convertVector2Mat<float>(heightScanline0,1,height);
     cv::Mat heightScanline_cv;
 
     // 步骤 2：把高度图 cv::resize 到 targetSize.x × targetSize.z（线性插值，边缘可能插出中间高度，
     // 见上方 DEFERRED），再转回 vector<float> 供后续按行主序读取。
-    int nImgSizeX = targetSize.x;
-    int nImgSizeY = targetSize.z;
     cv::resize(heightScanline0_cv,heightScanline_cv,cv::Size(nImgSizeX,nImgSizeY));
     std::vector<float> heightScanline;
     heightScanline = Utils::convertMat2Vector<float>(heightScanline_cv);
@@ -1843,6 +1889,14 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif_wall(std::string heightPath, gl
 
 
      // 步骤 1：读高度图并 cv::resize 到 targetSize.x × targetSize.z（同 roof）。
+     if (!(stepSize > 0.0f) || !std::isfinite(stepSize)) {
+         return voxelTriModel;
+     }
+     int nImgSizeX = static_cast<int>(targetSize.x);
+     int nImgSizeY = static_cast<int>(targetSize.z);
+     if (nImgSizeX <= 0 || nImgSizeY <= 0) {
+         return voxelTriModel;
+     }
      std::vector<float> heightScanline0;
      int width,height, nband;
      if (!Utils::readImageinout1(heightPath,heightScanline0,width,height,nband) ||
@@ -1851,11 +1905,20 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif_wall(std::string heightPath, gl
          std::cout << "fail in reading height file: " << heightPath << std::endl;
          return voxelTriModel;
      }
+     std::size_t sanitizedPixels = 0;
+     for (float& value : heightScanline0) {
+         if (!std::isfinite(value) || value < 0.0f || value > 10000.0f) {
+             value = 0.0f;
+             ++sanitizedPixels;
+         }
+     }
+     if (sanitizedPixels > 0) {
+         std::cerr << "stream-engine: warning: building wall height raster " << heightPath << " had "
+                   << sanitizedPixels << " nodata/invalid pixel(s); treated as 0 m\n";
+     }
      cv::Mat heightScanline0_cv = Utils::convertVector2Mat<float>(heightScanline0,1,height);
     cv::Mat heightScanline_cv;
 
-    int nImgSizeX = targetSize.x;
-    int nImgSizeY = targetSize.z;
     cv::resize(heightScanline0_cv,heightScanline_cv,cv::Size(nImgSizeX,nImgSizeY));
     std::vector<float> heightScanline;
     heightScanline = Utils::convertMat2Vector<float>(heightScanline_cv);

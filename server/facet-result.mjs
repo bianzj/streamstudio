@@ -5,7 +5,7 @@
 //       规范见 docs/facet-binary-output.md）。两种格式返回完全相同的结果形状。
 // 导出：readFacetResult（完整类型化数组）、sampleFacetResult（三维显示抽样）、isFacetResultFile、
 //       facetResultFormat、facetResultCount、facetSidecarFiles / facetResultBytes / copyFacetSidecars /
-//       removeFacetResult（旁路文件管理）、readLargeFileSync（仅为兼容保留）、MAX_RESULT_BYTES、
+//       removeFacetResult（旁路文件管理）、MAX_RESULT_BYTES、
 //       facetReadChunkBytes / parseFacetNumberBytes（流式读取的块大小与数值解析）、
 //       assertResultFileSize、RecordFileReader / loadVisibleSurfaceRecords / readFloat32LEFile（定长记录文件的分片读取，供 server.mjs 使用）。
 // 说明：JSON 格式的读取为流式（按块读盘、增量解析，不再把整个文件读进内存），解析结果与改前逐位一致；
@@ -42,7 +42,7 @@ export function facetReadChunkBytes(override) {
 const bytesLabel = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
   : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`)
 
-// 文件超过 MAX_RESULT_BYTES 时拒绝（与改前 readLargeFileSync 的提示相同）；返回文件字节数。
+// 文件超过 MAX_RESULT_BYTES 时拒绝（与改前整文件读入时的提示相同）；返回文件字节数。
 // 读取已改为流式 / 分片，内存不再随文件大小增长；这里保留上限是为了保持“单个结果文件上限”这一对外行为不变。
 export function assertResultFileSize(path) {
   const { size } = statSync(path)
@@ -52,26 +52,7 @@ export function assertResultFileSize(path) {
   return size
 }
 
-// 整文件读入一个 Buffer（仅为兼容保留；面元结果与过程数据的读取已改为流式 / 分片，不再调用它）。
-// readFileSync 对超过 2 GiB 的文件会抛 ERR_FS_FILE_TOO_LARGE（与 Buffer 上限无关），因此分块读入自行分配的 Buffer。
-export function readLargeFileSync(path) {
-  const size = statSync(path).size
-  if (!(size > 0)) return Buffer.alloc(0)
-  assertResultFileSize(path)
-  const buffer = Buffer.allocUnsafe(size)
-  const descriptor = openSync(path, 'r')
-  let offset = 0
-  try {
-    while (offset < size) {
-      const read = readSync(descriptor, buffer, offset, Math.min(size - offset, 1 << 30), offset)
-      if (read <= 0) break
-      offset += read
-    }
-  } finally {
-    closeSync(descriptor)
-  }
-  return offset === size ? buffer : buffer.subarray(0, offset)
-}
+// 2026-12-15：删除无调用者的 readLargeFileSync（整文件读入 Buffer；读取早已改为流式 / 分片）。
 
 // --------------------------------------------------------------------------
 // 数值解析：与 Number(文本) 逐位一致，同时容忍引擎 JSON 写出端可能出现的非有限值。

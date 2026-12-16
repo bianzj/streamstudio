@@ -5,7 +5,7 @@
 //   1. 头部：扩展、宏与 include（绑定布局、BSDF、NanoVDB 体元索引、traceray_comp、solar_steps）
 //   2. SolarVisibilityFromOrigin：从给定起点沿太阳方向逐步追踪，累乘冠层透过率，遇土壤/建筑/水体则为 0
 //   3. TraversalDirection：按体元类型（建筑面/普通面元）选择射线起点，取可见度并写入 solar
-//   4. main：每个线程处理一个体元（gl_GlobalInvocationID.x = voxelLinks 缓冲下标）
+//   4. main：每个线程处理一个体元（VOXEL_LINEAR_ID = voxelLinks 缓冲下标）
 // 数据流：voxelLinks/instanceLinks/meshLinks（体元→实例→网格类型）+ lightSet.direction（太阳方向）
 //         → 本着色器 → voxelDirs[].solar（0~1），后续漫射/成像着色器读取。
 // 与其他文件：与 VoxelEB 的直射逻辑一致（solar_steps.glsl 的步数上限、SOLAR_TRANSMITTANCE_CUTOFF）；
@@ -145,7 +145,7 @@ float SolarVisibilityFromOrigin(vec3 origin, vec3 lightDirection,
 // 说明：建筑体元（faceId==0）与其他体元的射线起点选择不同，见下面三种情形。
 bool TraversalDirection(vec3 lightDirection)
 {
-    uint bufferId0 = uint(gl_GlobalInvocationID.x);
+    uint bufferId0 = uint(VOXEL_LINEAR_ID);
     ivec3 voxelId0 = voxelLinks[bufferId0].voxelId;
     uint instanceId0 = voxelLinks[bufferId0].instanceId;
     uint meshId0 = instanceLinks[instanceId0].meshId;
@@ -213,7 +213,7 @@ void main()
 {
   // solar direction
   vec3 directions = normalize(lightSet.direction);
-  uint bufferId0 = uint(gl_GlobalInvocationID.x);
+  uint bufferId0 = uint(VOXEL_LINEAR_ID);
   if(bufferId0 >= uint(setting.voxelCount)) return;
   if(voxelLinks[bufferId0].isValid==0) return;
   if(directions.y < 0.01) {

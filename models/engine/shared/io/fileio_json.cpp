@@ -21,6 +21,7 @@
 #include "projectjson.h"
 #include "fileio.h"
 #include "../physics/shortwave_split.h"
+#include "../physics/atmosphere_lut_core.h"  // 2026-12-15：atmosphere_range（水汽 / 能见度范围唯一定义）
 #include "method_options.h"  // 2026-12-09 方法选项：新键 + 旧键别名（共用库 parseOption）
 
 #include <algorithm>
@@ -235,11 +236,12 @@ AtmosphereXml readAtmosphere(const ProjectJson& project) {
     value.model = ProjectJson::string(source, "model", "midlatitude-summer");
     if (value.model != "tropical" && value.model != "midlatitude-summer" && value.model != "midlatitude-winter")
         value.model = "midlatitude-summer";
-    value.waterVapor = std::clamp(ProjectJson::number(source, "waterVapor", 2.0f), 0.5f, 5.0f);
+    // 2026-12-15：水汽 / 能见度范围取 atmosphere_range（全引擎同一组值 [0, 20] g cm-2、[0.5, 200] km；原 [0.5, 5]、[10, 50]）。
+    value.waterVapor = static_cast<float>(atmosphere_range::clampWaterVapor(ProjectJson::number(source, "waterVapor", 2.0f)));
     value.aerosol = ProjectJson::string(source, "aerosol", "rural");
     if (value.aerosol != "rural" && value.aerosol != "urban") value.aerosol = "rural";
-    value.visibility = std::clamp(ProjectJson::number(source, "visibility", 23.0f), 10.0f, 50.0f);
-    const std::string lut = ProjectJson::string(source, "lutFile", "assets/atmosphere/simple_modtran_lut.csv");
+    value.visibility = static_cast<float>(atmosphere_range::clampVisibility(ProjectJson::number(source, "visibility", 23.0f)));
+    const std::string lut = ProjectJson::string(source, "lutFile", "assets/atmosphere/simple_modtran_lut.bin");
     value.lutFile = project.resolve(lut).string();
     return value;
 }
@@ -267,6 +269,74 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         if (!limit.is_number() || !stream_engine::validMaxUnconvergedFraction(limit.get<double>()))
             throw std::invalid_argument("control.maxUnconvergedFraction must be between 0.01 and 1");
         settings.maxUnconvergedFraction = limit.get<double>();
+    }
+    // 2026-12-16：control.voxelSensitivity（VoxelEB 热启动切线敏感度，voxeleb/voxel_sensitivity.h）：
+    //   {iterations = 24, step = 0.05, groups: [{name, parameter, mask?: {file, band} | "file", step?}]}。键写错只 warning。
+    if (control.contains("voxelSensitivity") && !control.at("voxelSensitivity").is_null()) {
+        const Json& item = control.at("voxelSensitivity");
+        auto& warnings = settings.voxelSensitivityWarnings;
+        if (mode != Mode::eVoxelEB) {
+            std::cerr << "warning: control.voxelSensitivity is used by VoxelEB only; ignored" << std::endl;
+        } else if (!item.is_object()) {
+            warnings.push_back("control.voxelSensitivity 须为对象 {iterations, step, groups}，已忽略");
+        } else {
+            const auto resolveMask = [&](const std::string& value) {
+                auto path = project.resolve(value);
+                std::error_code error;
+                const auto directory = project.projectDirectory();
+                if (!std::filesystem::exists(path, error) && !std::filesystem::u8path(value).is_absolute() &&
+                    directory.filename().string().rfind(".stream-runtime-", 0) == 0) {
+                    const auto parent = (directory.parent_path() / std::filesystem::u8path(value)).lexically_normal();
+                    if (std::filesystem::exists(parent, error)) path = parent;
+                }
+                const auto text = path.u8string();
+                return std::string(text.begin(), text.end());
+            };
+            settings.voxelSensitivityIterations = std::clamp(ProjectJson::integer(item, "iterations", 24), 1, 400);
+            const double step = item.contains("step") && item.at("step").is_number() ? item.at("step").get<double>() : 0.05;
+            const Json groups = item.contains("groups") ? item.at("groups") : Json::array();
+            if (!groups.is_array() || groups.empty()) warnings.push_back("control.voxelSensitivity.groups 为空，未计算敏感度");
+            int index = 0;
+            for (const auto& group : groups.is_array() ? groups : Json::array()) {
+                ++index;
+                if (!group.is_object()) { warnings.push_back("voxelSensitivity 第 " + std::to_string(index) + " 组须为对象，已跳过"); continue; }
+                SettingXml::VoxelSensitivityGroup g;
+                g.name = group.contains("name") && group.at("name").is_string() ? group.at("name").get<std::string>()
+                                                                                  : "g" + std::to_string(index);
+                const std::string parameter = group.contains("parameter") && group.at("parameter").is_string()
+                    ? group.at("parameter").get<std::string>() : "";
+                if (parameter == "soilMoisture") g.parameter = 0;
+                else if (parameter == "vcmax") g.parameter = 1;
+                else if (parameter == "airTemperature") g.parameter = 2;
+                else if (parameter == "windScale") g.parameter = 3;
+                else {
+                    warnings.push_back("voxelSensitivity 组 " + g.name + " 的 parameter \"" + parameter +
+                                       "\" 不是 soilMoisture / vcmax / airTemperature / windScale，已跳过");
+                    continue;
+                }
+                g.step = group.contains("step") && group.at("step").is_number() ? group.at("step").get<double>() : step;
+                const bool relative = g.parameter != 2;
+                if (!(g.step > 0.0) || !std::isfinite(g.step) || (relative && g.step >= 0.5) || (!relative && g.step > 20.0)) {
+                    warnings.push_back("voxelSensitivity 组 " + g.name + " 的 step 无效（相对参数须在 (0, 0.5)，气温在 (0, 20] K），按 " +
+                                       std::string(relative ? "0.05" : "0.5 K"));
+                    g.step = relative ? 0.05 : 0.5;
+                }
+                if (group.contains("mask") && !group.at("mask").is_null()) {
+                    const Json& mask = group.at("mask");
+                    if (mask.is_string()) g.maskFile = mask.get<std::string>();
+                    else if (mask.is_object() && mask.contains("file") && mask.at("file").is_string()) {
+                        g.maskFile = mask.at("file").get<std::string>();
+                        if (mask.contains("band") && mask.at("band").is_number_integer()) g.maskBand = std::max(1, mask.at("band").get<int>());
+                    } else warnings.push_back("voxelSensitivity 组 " + g.name + " 的 mask 须为 {file, band} 或文件路径，按全场");
+                    if (!g.maskFile.empty()) g.maskFile = resolveMask(g.maskFile);
+                    if (!g.maskFile.empty() && (g.parameter == 2 || g.parameter == 3)) {
+                        warnings.push_back("voxelSensitivity 组 " + g.name + "：airTemperature / windScale 作用于全场，mask 已忽略");
+                        g.maskFile.clear();
+                    }
+                }
+                settings.voxelSensitivityGroups.push_back(g);
+            }
+        }
     }
     settings.n_sample = std::clamp(ProjectJson::integer(control, "samples", 32), 1, 1024);
     settings.heterogeneousVoxel = ProjectJson::boolean(control, "heterogeneousVoxel", false);
@@ -423,8 +493,13 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
     // 2026-12-09 方法选项（决定 #12）：light.diffuseSplit（erbs | fixed），旧 light.diffuseFractionMode 作别名；
     //   缺字段 = erbs（原缺字段 = fixed，有意的默认变化）。fixed 的比例仍为 light.direct。
     lightData.diffuseFractionMode = ue::optionCode(method_options::diffuseSplit(light));
-    // 步骤 4：大气配置与输出目录 / 工程定义目录（definedDir 为运行时定义目录的上一级）。
+    // 步骤 4：大气配置、三维被动/主动微波配置与输出目录 / 工程定义目录（definedDir 为运行时定义目录的上一级）。
     const AtmosphereXml atmosphere = readAtmosphere(project);
+    const histream::mw3d::Config microwave = project.microwaveConfig();
+    const histream::mw3d::RadarConfig radar = project.radarConfig();
+    // 配置级激光雷达 / 毫米波雷达：RayTracing、VoxelRT、VoxelEB 都读（面元模式在 facetrtcore.cpp 读）。
+    const histream::lidar::Config lidar = project.lidarConfig();
+    const histream::mmwave::Config mmwave = project.mmwaveConfig();
 
     const std::string output = project.outputDirectory().string();
     // DEFERRED[中] 安全: ProjectJson::resolve 特意用 u8path 保留 UTF-8 路径，但这里及 readScene/readJson 中各处 .string() 又在 Windows 上按 ANSI 代码页转回窄字符串；路径含代码页外字符时 MSVC 抛 std::system_error，代码页内字符则依赖后续所有 fopen/GDALOpen 也用 ANSI；建议：结构体中路径统一存 std::filesystem::path（或 u8string），打开文件时用宽字符 API。
@@ -445,6 +520,10 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         io.m_pRaytracingXml->sensorxml = sensorData;
         io.m_pRaytracingXml->lightxml = lightData;
         io.m_pRaytracingXml->atmospherexml = atmosphere;
+        io.m_pRaytracingXml->microwavexml = microwave;
+        io.m_pRaytracingXml->radarxml = radar;
+        io.m_pRaytracingXml->lidarxml = lidar;
+        io.m_pRaytracingXml->mmwavexml = mmwave;
     } else if (mode == Mode::eVoxelRT) {
         io.m_pVoxelrtXml->projectDir = output;
         io.m_pVoxelrtXml->definedDir = defined;
@@ -452,6 +531,10 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         io.m_pVoxelrtXml->sensorxml = sensorData;
         io.m_pVoxelrtXml->lightxml = lightData;
         io.m_pVoxelrtXml->atmospherexml = atmosphere;
+        io.m_pVoxelrtXml->microwavexml = microwave;
+        io.m_pVoxelrtXml->radarxml = radar;
+        io.m_pVoxelrtXml->lidarxml = lidar;
+        io.m_pVoxelrtXml->mmwavexml = mmwave;
     } else if (mode == Mode::eVoxelEB) {
         io.m_pVoxelebXml->projectDir = output;
         io.m_pVoxelebXml->definedDir = defined;
@@ -459,8 +542,17 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         io.m_pVoxelebXml->sensorxml = sensorData;
         io.m_pVoxelebXml->lightxml = lightData;
         io.m_pVoxelebXml->atmospherexml = atmosphere;
+        io.m_pVoxelebXml->microwavexml = microwave;
+        io.m_pVoxelebXml->radarxml = radar;
+        io.m_pVoxelebXml->lidarxml = lidar;
+        io.m_pVoxelebXml->mmwavexml = mmwave;
         io.m_pVoxelebXml->atomcondxml.rinfile = (project.runtimeDefinedDirectory() / "Esun_.dat").string();
         io.m_pVoxelebXml->atomcondxml.rlifile = (project.runtimeDefinedDirectory() / "Esky_.dat").string();
+    }
+    // 体元与 RayTracing 模式：三维被动/主动微波配置的回退与跳过说明写到 stderr（面元模式由 facetimage::readSettings 写出）。
+    if (mode == Mode::eVoxelRT || mode == Mode::eVoxelEB || mode == Mode::eRaytracing) {
+        for (const auto& w : microwave.warnings) std::cerr << "stream-engine: warning: " << w << '\n';
+        for (const auto& w : radar.warnings) std::cerr << "stream-engine: warning: " << w << '\n';
     }
 }
 
@@ -528,6 +620,67 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
         if ((e.airEnabled || e.soilEnabled || e.co2ValleyExcess != 0) && mode != Mode::eVoxelEB)
             throw std::runtime_error("TerrainEnvironment currently requires eVoxelEB");
     }
+    // 2026-12-15：逐体元土壤水柱 scene.soilWater（对象，内容同 water.json）。原样保存为 JSON 文本，由体元能量平衡
+    //   （CPU、GPU）解析；不是对象时提示并忽略（健壮优先，不中止）。
+    if (source.contains("soilWater") && !source["soilWater"].is_null()) {
+        if (source["soilWater"].is_object()) {
+            if (mode == Mode::eVoxelEB) scene.soilWaterJson = source["soilWater"].dump();
+        } else {
+            std::cerr << "warning: scene.soilWater must be an object; soil water balance disabled" << std::endl;
+        }
+    }
+    // 2026-12-15：三维栅格参数（土壤含水量、LAI、冠层高度；surface_raster.h）。键与取值结构同 PixelEB 的 surface.*：
+    //   scene.soilMoisture / lai / vegetationHeight / vegetationBase = {source, value, file, band, times, resample}；
+    //   scene.ladFile（或 scene.background.ladFile）为旧 LAD 栅格的兼容入口。文件路径在这里解析为绝对路径后原样保存为
+    //   JSON 文本，由体元引擎（VoxelRT、VoxelEB 的 GPU 与原生 CPU）统一解析；其它模式忽略并提示。
+    {
+        const auto resolveRaster = [&](const std::string& value) {
+            auto path = project.resolve(value);
+            std::error_code error;
+            const auto directory = project.projectDirectory();
+            // 工作台运行时工程位于 <工程>/.stream-runtime-<token>/，相对路径不在那里时回到原工程目录。
+            if (!std::filesystem::exists(path, error) && !std::filesystem::u8path(value).is_absolute() &&
+                directory.filename().string().rfind(".stream-runtime-", 0) == 0) {
+                const auto parent = (directory.parent_path() / std::filesystem::u8path(value)).lexically_normal();
+                if (std::filesystem::exists(parent, error)) path = parent;
+            }
+            const auto text = path.u8string();
+            return std::string(text.begin(), text.end());
+        };
+        Json rasters = Json::object();
+        // 2026-12-16：加逐列叶片 PROSPECT-D 参数 cab / car(cca) / anth(cant) / cw / cdm / leafN（键名同 PixelEB surface.*，只 VoxelRT 使用）。
+        for (const char* key : {"soilMoisture", "lai", "vegetationHeight", "vegetationBase", "ladFile",
+                                "cab", "car", "cca", "anth", "cant", "cw", "cdm", "leafN"}) {
+            Json item = source.contains(key) ? source[key] : Json();
+            if (item.is_null() && std::string(key) == "ladFile" && source.contains("background") && source["background"].is_object()) {
+                const Json& bg = source["background"];
+                item = bg.contains("ladFile") ? bg["ladFile"] : bg.contains("ladfile") ? bg["ladfile"] : Json();
+            }
+            if (item.is_null()) continue;
+            if (item.is_string() && !item.get<std::string>().empty()) item = resolveRaster(item.get<std::string>());
+            else if (item.is_object() && item.contains("file") && item["file"].is_string() && !item["file"].get<std::string>().empty())
+                item["file"] = resolveRaster(item["file"].get<std::string>());
+            rasters[key] = item;
+        }
+        // 2026-12-16：逐列组分温度 componentTemperatures.{soilSunlit, soilShaded, leafSunlit, leafShaded}（只 VoxelRT）：
+        //   嵌套对象，子键的 file 同样解析为绝对路径。
+        if (source.contains("componentTemperatures") && !source["componentTemperatures"].is_null()) {
+            Json group = source["componentTemperatures"];
+            if (group.is_object()) {
+                for (auto it = group.begin(); it != group.end(); ++it) {
+                    Json& item = it.value();
+                    if (item.is_string() && !item.get<std::string>().empty()) item = resolveRaster(item.get<std::string>());
+                    else if (item.is_object() && item.contains("file") && item["file"].is_string() && !item["file"].get<std::string>().empty())
+                        item["file"] = resolveRaster(item["file"].get<std::string>());
+                }
+            }
+            rasters["componentTemperatures"] = group;
+        }
+        if (!rasters.empty()) {
+            if (mode == Mode::eVoxelEB || mode == Mode::eVoxelRT) scene.surfaceRastersJson = rasters.dump();
+            else std::cerr << "warning: scene.soilMoisture / lai / vegetationHeight / cab / car / anth / cw / cdm / leafN / componentTemperatures are used by VoxelRT and VoxelEB only; ignored" << std::endl;
+        }
+    }
     // 步骤 2：场景尺寸 x/y/高度（米，缺省 60×60×15）；体元步长（水平与垂直相同）缺省 1 m；
     //       voxelFillThreshold 缺省 0.05（体元被判为填充的占比阈值，含义待核对）。
     scene.background.sceneSize = {
@@ -551,7 +704,8 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
     scene.background.bgPropName = ProjectJson::string(background, "materialName", "soilset");
     scene.background.type = objectType(ProjectJson::string(background, "materialType", "Soil"));
     // 2026-12-09 方法选项（决定 #13）：scene.background.soilEmissivityModel（hapke | constant，缺字段 hapke；旧
-    //   heterogeneityEnabled 作别名）。hapke 时强度 angularEffectStrength（隐藏，缺省 0.5），constant 时 0。
+    //   heterogeneityEnabled 作别名）。hapke 时强度 angularEffectStrength（隐藏，2026-12-10 起缺省 1.0，与 STREAM 一致），
+    //   constant 时 0。
     scene.background.angularEffectStrength = method_options::angularEffectStrength(background);
     scene.background.isDEM = ProjectJson::boolean(source, "terrain", false) && !ProjectJson::string(source, "demFile").empty();
     if (scene.background.isDEM) scene.background.DEMFile = project.resolve(ProjectJson::string(source, "demFile")).string();
@@ -587,6 +741,33 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
             && ProjectJson::string(item["medium"], "coordinateOrder", "") == "XYZ";
         const std::string model = medium ? std::string{} : project.resolve(ProjectJson::string(item, "fileName")).string();
         const std::string positions = project.resolve(ProjectJson::string(item, "positionFile")).string();
+        // 2026-12-15 配置级三维微波 / 主动传感器：每网格的表面类别（RayTracing、FacetRT/FacetEB、体元同一规则：
+        // Ship/Vehicle 或金属名 → 金属，木质 energyModel/材质或木质名 → 木质，Fire/Fog → -1 透明）。不影响光学/热红外。
+        std::vector<int> microwaveKinds;
+        for (size_t i = 0; i < meshNames.size(); ++i) {
+            const Json& mesh = item.contains("meshes") && item["meshes"].is_array() && i < item["meshes"].size()
+                ? item["meshes"][i] : item;
+            const std::string materialName = ProjectJson::string(mesh, "materialName", defaultProperty);
+            const std::string spectralName = i < spectra.size() ? spectra[i] : spectra.back();
+            using histream::mw3d::SurfaceKind;
+            using histream::mw3d::looksLikeMetalName;
+            using histream::mw3d::looksLikeWoodName;
+            if (medium) { microwaveKinds.push_back(-1); continue; }
+            SurfaceKind kind = SurfaceKind::Other;
+            const Type type = objectType(rawType);
+            const bool wood = ProjectJson::string(mesh, "energyModel") == "wood" || isWoodMaterial(project, materialName) ||
+                              looksLikeWoodName(meshNames[i]) || looksLikeWoodName(materialName);
+            const bool metal = rawType == "Ship" || rawType == "ship" || rawType == "Vehicle" || rawType == "vehicle" ||
+                               looksLikeMetalName(meshNames[i]) || looksLikeMetalName(materialName) ||
+                               looksLikeMetalName(spectralName);
+            if (type == Type::WATER) kind = SurfaceKind::Water;
+            else if (type == Type::SOIL) kind = SurfaceKind::Soil;
+            else if (wood) kind = SurfaceKind::Wood;
+            else if (type == Type::VEGETATION) kind = SurfaceKind::Vegetation;
+            else if (metal) kind = SurfaceKind::Metal;
+            else if (type == Type::BUILDING) kind = SurfaceKind::Building;
+            microwaveKinds.push_back(static_cast<int>(kind));
+        }
 
         if (mode == Mode::eRaytracing) {
             // RayTracing：对象为网格文件实体 ObjEntity。镜面覆盖按网格生成私有光谱副本，
@@ -608,6 +789,7 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
             entity.types = types;
             entity.isFromFile = !positions.empty();
             entity.file = positions;
+            entity.microwaveKinds = microwaveKinds;
             scene.objEntities.push_back(std::move(entity));
             continue;
         }
@@ -635,6 +817,7 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
         entity.voxelFillThreshold = scene.background.voxelFillThreshold;
         entity.leafDensityFromGeometry =
             ProjectJson::string(item, "leafDensitySource", "parameter") == "geometry";
+        entity.microwaveKinds = microwaveKinds;
         scene.primEntities.push_back(std::move(entity));
     }
     return scene;

@@ -45,6 +45,10 @@ struct Sun { double zenith = 0, azimuth = 0; bool ok = false; };
 // ΔT = spaDeltaT（Espenak–Meeus）；elevation 取 DEM（非有限时 0 m）。
 Sun solarPosition(double unixSeconds, double latitude, double longitude, double elevation, double pressureHPa = 1013.25,
                   double temperatureC = 15.0);
+// 2026-12-12（GPU 能量平衡前置核）：solarPosition 的“按时刻”部分——同一时刻（取整到秒、ΔT 同上）的地心量
+// nu（视恒星时）、alpha（地心赤经）、delta（赤纬，度）、r（日地距离，AU）；站心部分在 GPU 上（pixel_solar.h pxsun_topocentric）。
+struct SunGeocentric { double nu = 0, alpha = 0, delta = 0, r = 1; bool ok = false; };
+SunGeocentric solarGeocentric(double unixSeconds);
 
 // 模块：随含水量变化的土壤方向发射率（干端与饱和端两张 Hapke 表按含水量权重混合）。
 // atT 为模板版本，可对含水量求导（同化用）。
@@ -180,14 +184,20 @@ void setThermalMaterial(ThermalScene& scene, const ImageConfig& config, const Cl
 
 // 2026-12-06（T3）：垄行 / 树冠像元在地形上的光学方向反射率（scene 需设置 structure 与 structureNodes）。
 // 单一坡 / 面元：坡面闭合（structuredSlopeReflectance，以水平面总辐照为参照）；平地：平面闭合。
-// 观测方向在坡面之下时返回 NaN。
+// 观测方向在坡面之下时返回 NaN。2026-12-16 新增模板版本供同化（Ad，对 LAI 与 soilReflectance 链式求导）。
 double structuredTerrainReflectance(const ThermalScene& scene, double lai, double leafReflectance, double leafTransmittance,
                                     double soilReflectance, double diffuseFraction, bool sunlit);
+template <class T>
+T structuredTerrainReflectanceT(const ThermalScene& scene, const T& lai, double leafReflectance, double leafTransmittance,
+                                const T& soilReflectance, double diffuseFraction, bool sunlit);
 
 // 2026-12-06（T3b）：统计锥复合地形像元（scene.cones 非空）的光学方向反射率（optical_terrain_standard，以水平面辐照为
-// 参照）与四组分有效发射率权重（terrain_forest；太阳在地平线以下时光照并入阴影）。
+// 参照）与四组分有效发射率权重（terrain_forest；太阳在地平线以下时光照并入阴影）。2026-12-16 新增模板版本供同化（Ad）。
 double coneSceneReflectance(const ThermalScene& scene, double lai, double leafReflectance, double leafTransmittance,
                             double soilReflectance, double diffuseFraction, bool sunlit);
+template <class T>
+T coneSceneReflectanceT(const ThermalScene& scene, const T& lai, double leafReflectance, double leafTransmittance,
+                        const T& soilReflectance, double diffuseFraction, bool sunlit);
 std::array<double, 4> coneSceneWeights(const ThermalScene& scene, double lai, double soilEmissivity);
 
 }  // namespace stream

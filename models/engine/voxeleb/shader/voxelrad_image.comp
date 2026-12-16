@@ -158,17 +158,12 @@ float referenceIrradiance(float wavelength)
 //       天空漫射份额取 MWIR_SKY_SOLAR_RATIO。
 float thermalSolarDirect(float wavelength)
 {
-    if(!solarBeamActive()) return 0.0;
-    return max(ubom.meteo.Rin, 0.0) * clamp(lightSet.direct, 0.0, 1.0)
-        * mwirSolarShape(wavelength);
+    return voxelEbThermalSolar(wavelength, ubom.meteo.Rin, lightSet.direct, solarBeamActive()).x;
 }
 
 float thermalSolarDiffuse(float wavelength)
 {
-    float directFraction = clamp(lightSet.direct, 0.0, 1.0);
-    float share = (1.0 - directFraction) * MWIR_SKY_SOLAR_RATIO
-        + (solarBeamActive() ? 0.0 : directFraction);
-    return max(ubom.meteo.Rin, 0.0) * share * mwirSolarShape(wavelength);
+    return voxelEbThermalSolar(wavelength, ubom.meteo.Rin, lightSet.direct, solarBeamActive()).y;
 }
 
 // Multiple scattering: the collided (scattered at least once) incident
@@ -339,7 +334,7 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 
 			typeId = meshLinks[meshId].type;
 			canopyId = meshLinks[meshId].canopyId;
-			spectralId = meshLinks[meshId].spectralId;
+			spectralId = voxelSpectralId(uint(bufferId), meshId);  // 2026-12-15：逐列土壤光谱变体
 			thermalId = meshLinks[meshId].thermalId;
 
 			canopy = canopies[canopyId];
@@ -605,7 +600,7 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
             meshId = instanceLinks[instanceId].meshId;
             typeId = meshLinks[meshId].type;
             canopyId = meshLinks[meshId].canopyId;
-            spectralId = meshLinks[meshId].spectralId;
+            spectralId = voxelSpectralId(uint(alignBufferId), meshId);  // 2026-12-15：逐列土壤光谱变体
             thermalId = meshLinks[meshId].thermalId;
             uint bioId = meshLinks[meshId].bioId;
             uint spectralBase = spectralId * setting.n_wave;
@@ -723,9 +718,10 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                             typeId, meshLinks[meshId].bioId, refl,
                             solarDirection, viewDirection, sstate.normal,
                             angularStrength);
-                        float diffuseWeight = surfaceReflectanceWeight(
+                        // 天空漫射与环境多次散射按各向同性入射取权重（水面不再在天底造假耀斑）。
+                        float diffuseWeight = surfaceDiffuseReflectanceWeight(
                             typeId, meshLinks[meshId].bioId, refl,
-                            sstate.normal, viewDirection, sstate.normal,
+                            viewDirection, sstate.normal,
                             angularStrength);
                         Radiance[kwave] += alpha_toSensor
                             * diffuseWeight * diffuseIrradiance;
@@ -742,10 +738,13 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                         float thermalRadiance = alpha_toSensor * mix(
                             Planck(wavelength, shadedTemperature),
                             Planck(wavelength, sunlitTemperature), sunlitFraction);
-                        float emissivity = surfaceThermalEmissivity(
+                        // 水体：1 − 菲涅耳方向反射率 − 透射率（与 VoxelRT 同）；其余：Hapke 方向发射率。
+                        float emissivity = surfaceThermalEmissivityByType(
+                            typeId, meshLinks[meshId].bioId,
                             refl, trans, viewDirection, sstate.normal,
                             angularStrength);
-                        float thermalReflectance = surfaceThermalReflectance(
+                        float thermalReflectance = surfaceThermalReflectanceByType(
+                            typeId, meshLinks[meshId].bioId,
                             refl, trans, viewDirection, sstate.normal,
                             angularStrength);
                         Radiance[kwave] += thermalRadiance * emissivity;
@@ -760,9 +759,9 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                                 typeId, meshLinks[meshId].bioId, refl,
                                 solarDirection, viewDirection, sstate.normal,
                                 angularStrength);
-                            float diffuseWeight = surfaceReflectanceWeight(
+                            float diffuseWeight = surfaceDiffuseReflectanceWeight(
                                 typeId, meshLinks[meshId].bioId, refl,
-                                sstate.normal, viewDirection, sstate.normal,
+                                viewDirection, sstate.normal,
                                 angularStrength);
                             Radiance[kwave] += (alpha_toSensor * diffuseWeight
                                 * solarDiffuse * voxelDirs[alignBufferId].skyDiffuse

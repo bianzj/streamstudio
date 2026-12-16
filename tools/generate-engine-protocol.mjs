@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：tools/generate-engine-protocol.mjs
 // 功能：由 protocol/engine.json 生成两处常量：C++ 头（引擎）与 JS 模块（服务端/前端），
-//       使退出码与能量平衡阈值只有一个真相，避免 JS 与 C++ 各写一份后静默漂移。
+//       使退出码、能量平衡阈值与 7 大求解器命名/别名只有一个真相，避免 JS 与 C++ 静默漂移。
 // 用法：node tools/generate-engine-protocol.mjs           # 写入生成文件
 //       node tools/generate-engine-protocol.mjs --check   # 只校验是否最新（测试用）
 // 输出：
@@ -20,12 +20,14 @@ export const HEADER_PATH = join(PROJECT_ROOT, 'models', 'engine', 'shared', 'phy
 export const MODULE_PATH = join(PROJECT_ROOT, 'src', 'renderer', 'src', 'engine-protocol.generated.js')
 
 const number = (value) => (Object.is(value, -0) ? '0' : String(value))
+const cppStr = (value) => JSON.stringify(String(value))
 
 // 读取并做最小校验：缺字段或类型不对直接失败，避免生成半截常量。
 export function readProtocol() {
   const protocol = JSON.parse(readFileSync(PROTOCOL_PATH, 'utf8'))
   const exits = protocol.exitCodes || {}
   const energy = protocol.energyConvergence || {}
+  const solvers = protocol.solvers
   const requiredExits = ['ok', 'failed', 'nonConverged', 'resources', 'initialization', 'deviceQuery', 'convergenceAborted', 'usage']
   for (const key of requiredExits) {
     if (!Number.isInteger(exits[key]) || exits[key] < 0) throw new Error(`protocol.exitCodes.${key} 必须是非负整数`)
@@ -40,18 +42,55 @@ export function readProtocol() {
   if (energy.normalUnconvergedFraction > energy.defaultMaxUnconvergedFraction) {
     throw new Error('protocol: normalUnconvergedFraction 不能大于 defaultMaxUnconvergedFraction')
   }
+  if (!Array.isArray(solvers) || solvers.length === 0) {
+    throw new Error('protocol.solvers 必须是非空数组')
+  }
+  const seenIds = new Set()
+  const seenAliases = new Set()
+  for (const solver of solvers) {
+    for (const key of ['id', 'family', 'physics', 'domain', 'label', 'legacy', 'ui']) {
+      if (typeof solver?.[key] !== 'string' || !solver[key].trim()) {
+        throw new Error(`protocol.solvers 项缺少字符串字段 ${key}`)
+      }
+    }
+    if (!['scene', 'pixel'].includes(solver.domain)) {
+      throw new Error(`protocol.solvers.${solver.id}.domain 须为 scene 或 pixel`)
+    }
+    if (seenIds.has(solver.id)) throw new Error(`protocol.solvers 重复 id: ${solver.id}`)
+    seenIds.add(solver.id)
+    const aliases = Array.isArray(solver.aliases) ? solver.aliases : [solver.id]
+    for (const alias of aliases) {
+      const lowered = String(alias).trim().toLowerCase()
+      if (!lowered) continue
+      if (seenAliases.has(lowered)) throw new Error(`protocol.solvers 重复别名: ${lowered}`)
+      seenAliases.add(lowered)
+    }
+  }
   return protocol
 }
 
-// C++ 头：常量放在 stream_engine::protocol，供 energy_convergence.h 等别名引用。
+// C++ 头：常量与 7 大求解器统一查找表放在 stream_engine::protocol，供引擎 CLI、seproject 与核心共用。
 export function renderHeader(protocol) {
   const exits = protocol.exitCodes
   const energy = protocol.energyConvergence
+  const solvers = protocol.solvers
+  const solverRows = solvers.map((s) =>
+    `  {${cppStr(s.id)}, ${cppStr(s.family)}, ${cppStr(s.physics)}, ${cppStr(s.domain)}, ${cppStr(s.label)}, ${cppStr(s.legacy)}},`
+  )
+  const idRows = solvers.map((s) => cppStr(s.id)).join(', ')
+  const aliasPairs = []
+  for (const s of solvers) {
+    const all = new Set([s.id, s.legacy, s.label, s.ui, ...(s.aliases || [])].map((v) => String(v).trim().toLowerCase()))
+    for (const alias of all) aliasPairs.push(`  {${cppStr(alias)}, ${cppStr(s.id)}},`)
+  }
   const lines = [
     '// AUTO-GENERATED FILE. DO NOT EDIT.',
     '// Source: protocol/engine.json',
     '// Regenerate: node tools/generate-engine-protocol.mjs',
     '#pragma once',
+    '',
+    '#include <array>',
+    '#include <string_view>',
     '',
     'namespace stream_engine {',
     'namespace protocol {',
@@ -70,6 +109,71 @@ export function renderHeader(protocol) {
     `inline constexpr int kConvergenceWarningExit = ${number(energy.warningExitCode)};`,
     `inline constexpr int kConvergenceAbortExit = ${number(energy.abortExitCode)};`,
     '',
+    'struct SolverDescriptor {',
+    '  std::string_view id;',
+    '  std::string_view family;',
+    '  std::string_view physics;',
+    '  std::string_view domain;',
+    '  std::string_view label;',
+    '  std::string_view legacy;',
+    '};',
+    '',
+    `inline constexpr std::array<SolverDescriptor, ${solvers.length}> kSolvers = {{`,
+    ...solverRows,
+    '}};',
+    '',
+    `inline constexpr std::array<std::string_view, ${solvers.length}> kSolverIds = {${idRows}};`,
+    '',
+    'struct SolverAlias {',
+    '  std::string_view alias;',
+    '  std::string_view id;',
+    '};',
+    '',
+    `inline constexpr std::array<SolverAlias, ${aliasPairs.length}> kSolverAliases = {{`,
+    ...aliasPairs,
+    '}};',
+    '',
+    'inline bool asciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {',
+    '  if (a.size() != b.size()) return false;',
+    '  for (std::size_t i = 0; i < a.size(); ++i) {',
+    "    const char ca = (a[i] >= 'A' && a[i] <= 'Z') ? static_cast<char>(a[i] + ('a' - 'A')) : a[i];",
+    "    const char cb = (b[i] >= 'A' && b[i] <= 'Z') ? static_cast<char>(b[i] + ('a' - 'A')) : b[i];",
+    '    if (ca != cb) return false;',
+    '  }',
+    '  return true;',
+    '}',
+    '',
+    'inline const SolverDescriptor* findSolver(std::string_view raw) noexcept {',
+    '  for (const auto& pair : kSolverAliases) {',
+    '    if (asciiEqualsIgnoreCase(raw, pair.alias)) {',
+    '      for (const auto& solver : kSolvers) {',
+    '        if (solver.id == pair.id) return &solver;',
+    '      }',
+    '    }',
+    '  }',
+    '  return nullptr;',
+    '}',
+    '',
+    'inline std::string_view canonicalSolverMode(std::string_view raw) noexcept {',
+    '  const auto* solver = findSolver(raw);',
+    '  return solver ? solver->id : std::string_view{};',
+    '}',
+    '',
+    'inline std::string_view legacySolverMode(std::string_view raw) noexcept {',
+    '  const auto* solver = findSolver(raw);',
+    '  return solver ? solver->legacy : std::string_view{};',
+    '}',
+    '',
+    'inline bool isPixelSolver(std::string_view raw) noexcept {',
+    '  const auto* solver = findSolver(raw);',
+    '  return solver != nullptr && solver->domain == "pixel";',
+    '}',
+    '',
+    'inline bool isSceneSolver(std::string_view raw) noexcept {',
+    '  const auto* solver = findSolver(raw);',
+    '  return solver != nullptr && solver->domain == "scene";',
+    '}',
+    '',
     '} // namespace protocol',
     '} // namespace stream_engine',
     ''
@@ -81,6 +185,7 @@ export function renderHeader(protocol) {
 export function renderModule(protocol) {
   const exits = protocol.exitCodes
   const energy = protocol.energyConvergence
+  const solvers = protocol.solvers
   const exitObject = Object.entries(exits).map(([key, value]) => `  ${key}: ${number(value)}`).join(',\n')
   const energyObject = [
     `  normalUnconvergedFraction: ${number(energy.normalUnconvergedFraction)}`,
@@ -88,6 +193,11 @@ export function renderModule(protocol) {
     `  warningExitCode: ${number(energy.warningExitCode)}`,
     `  abortExitCode: ${number(energy.abortExitCode)}`
   ].join(',\n')
+  const solverLines = solvers.map((s) => {
+    const aliases = [...new Set([s.id, s.legacy, s.label, s.ui, ...(s.aliases || [])].map((v) => String(v).trim().toLowerCase()))]
+    return `  Object.freeze({ id: ${JSON.stringify(s.id)}, family: ${JSON.stringify(s.family)}, physics: ${JSON.stringify(s.physics)}, domain: ${JSON.stringify(s.domain)}, label: ${JSON.stringify(s.label)}, legacy: ${JSON.stringify(s.legacy)}, ui: ${JSON.stringify(s.ui)}, aliases: Object.freeze(${JSON.stringify(aliases)}) })`
+  }).join(',\n')
+  const idList = solvers.map((s) => JSON.stringify(s.id)).join(', ')
   return [
     '// AUTO-GENERATED FILE. DO NOT EDIT.',
     '// Source: protocol/engine.json',
@@ -102,6 +212,42 @@ export function renderModule(protocol) {
     'export const ENERGY_CONVERGENCE = Object.freeze({',
     energyObject,
     '})',
+    '',
+    '/** 统一的 7 大正向求解器元数据（Facet / Voxel / Pixel × RT / EB + RayTracing）。 */',
+    'export const ENGINE_SOLVERS = Object.freeze([',
+    solverLines,
+    '])',
+    '',
+    `export const SOLVER_IDS = Object.freeze([${idList}])`,
+    '',
+    'const SOLVER_BY_ALIAS = new Map()',
+    'for (const solver of ENGINE_SOLVERS) {',
+    '  for (const alias of solver.aliases) SOLVER_BY_ALIAS.set(alias, solver)',
+    '}',
+    '',
+    'export function solverDescriptor(mode) {',
+    "  return SOLVER_BY_ALIAS.get(String(mode ?? '').trim().toLowerCase()) || null",
+    '}',
+    '',
+    'export function normalizeSolverMode(mode) {',
+    "  return solverDescriptor(mode)?.id || ''",
+    '}',
+    '',
+    'export function legacySolverMode(mode) {',
+    "  return solverDescriptor(mode)?.legacy || ''",
+    '}',
+    '',
+    'export function solverLabel(mode) {',
+    "  return solverDescriptor(mode)?.label || String(mode ?? '')",
+    '}',
+    '',
+    'export function isPixelSolver(mode) {',
+    "  return solverDescriptor(mode)?.domain === 'pixel'",
+    '}',
+    '',
+    'export function isSceneSolver(mode) {',
+    "  return solverDescriptor(mode)?.domain === 'scene'",
+    '}',
     ''
   ].join('\n')
 }

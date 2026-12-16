@@ -1,0 +1,13 @@
+{
+  "scene": "crop",
+  "sceneOptions": { "plotsX": 3, "plotsY": 3, "plotSize": 20, "gap": 2, "resolution": 0.5 },
+  "baseProject": "../../001-maize/crop_gpp_npp/project.json",
+  "truth": { "laiSpreadLn": 0.35, "soilMoisture": 0.18 },
+  "observation": { "pixelSize": 10, "relativeSigma": 0.02 },
+  "collisionOrders": 3,
+  "maxIterations": 6,
+  "maxRuns": 80,
+  "backend": "gpu",
+  "seed": 3,
+  "outputDir": "output"
+}

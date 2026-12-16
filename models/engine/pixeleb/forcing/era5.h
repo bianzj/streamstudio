@@ -53,6 +53,7 @@ public:
     // False for the identity ERA5 / ERA5-Land layout, which is read exactly as before the metadata layer existed.
     bool standardised() const override { return generic_; }
     double lapseRate() const override { return meta_.lapseRateKPerKm / 1000.0; }
+    size_t cellCount() const override { return static_cast<size_t>(rows_) * static_cast<size_t>(columns_); }
     int year() const override { return year_; }
     // Every required variable has all hours of year().
     bool fullYear() const override { return fullYear_; }

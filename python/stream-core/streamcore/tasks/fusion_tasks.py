@@ -41,7 +41,7 @@ def _stacks(ctx, *, label: str):
             t = ctx.reader.read(f"temperature[{i}]", item)
             u = ctx.reader.read(f"uncertainty[{i}]", uncertainties[i]) if uncertainties else None
             q = ctx.reader.read(f"quality[{i}]", qualities[i]) if qualities else None
-        except InputError as exc:
+        except (InputError, ValueError, OSError, RuntimeError) as exc:
             skipped.append({"index": i, "name": names[i], "reason": str(exc)})
             ctx.warn(f"跳过第 {i + 1} 个输入（{names[i]}）：{exc}")
             continue
@@ -182,7 +182,7 @@ def monthly(ctx):
                 raise InputError(f"{pair['lsct'].name} 须至少有 2 个波段（土壤、植被组分温度）")
             if lst_grid.shape != lsct_grid.shape or (grid is not None and lst_grid.shape != grid.shape):
                 raise InputError(f"{pair['stamp']} 的 LST 与 LSCT2 网格不一致 {lst_grid.shape} / {lsct_grid.shape}")
-        except InputError as exc:
+        except (InputError, ValueError, OSError, RuntimeError) as exc:
             skipped.append({"stamp": pair["stamp"], "reason": str(exc)})
             ctx.warn(f"跳过 {pair['stamp']}：{exc}")
             continue

@@ -3,7 +3,7 @@
 // 功能：hom3 均匀冠层节点辐射度的接口声明（实现与算法说明见 radiosity.cpp）。
 // 主要模块：
 //   1. 常量 kHomNodes / kHomStates 与 HomCanopyT（由 LAI 生成的节点几何：容量、交换因子、到达矩阵）
-//   2. homAbsorbed / homAbsorbedPair：短波（也可含发射源）全阶吸收
+//   2. homAbsorbed：短波（也可含发射源）全阶吸收（光束 + 天空两列的版本在单源核 pixel_shortwave.h）
 //   3. homThermalScatter：热红外多次散射对有效发射率的贡献
 //   4. homBeamMultiple / homSkyMultiple：可见/近红外方向多次散射反射
 //   5. homLongwave：长波全阶吸收（天空下行 + 各节点发射）
@@ -63,12 +63,6 @@ template <class T>
 void homAbsorbed(const HomCanopyT<T>& nodes, const SameAs<T>& soilAlbedo, const SameAs<T>& leafRho,
                  const SameAs<T>& leafTau, const T arrivals[2 * kHomNodes], const T* sources,
                  T first[kHomNodes], T total[kHomNodes]);
-
-// Two arrival sets sharing one band's system matrix (beam and sky), solved together.
-template <class T>
-void homAbsorbedPair(const HomCanopyT<T>& nodes, const SameAs<T>& soilAlbedo, double leafRho, double leafTau,
-                     const T arrivalsA[2 * kHomNodes], const T arrivalsB[2 * kHomNodes],
-                     T firstA[kHomNodes], T totalA[kHomNodes], T firstB[kHomNodes], T totalB[kHomNodes]);
 
 // 热红外多次散射贡献（对应四个组分的有效发射率增量，TiRT 比例之外的部分）。
 // Multiple-scattering effective emissivity contributions [soil sun, soil shade, leaf sun, leaf shade].

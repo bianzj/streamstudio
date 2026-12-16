@@ -220,6 +220,9 @@ void writeTiff(const std::filesystem::path& path, const Grid& grid, const std::v
     partial += ".partial";
     char** options = CSLSetNameValue(nullptr, "COMPRESS", "DEFLATE");
     options = CSLSetNameValue(options, "BIGTIFF", "IF_SAFER");
+    // 2026-12-15：波段多（高光谱，最多 512）时按波段存储（PlanarConfiguration=2）：读一个波段只需解压该波段的条带，
+    // 像素交错时取 1 个波段也要解压全部波段（512 波段下单波段预览要多读 512 倍）。波段少的产品保持原布局（逐字节不变）。
+    if (bands.size() > 24) options = CSLSetNameValue(options, "INTERLEAVE", "BAND");
     GDALDatasetUniquePtr dataset(driver->Create(utf8FromPath(partial).c_str(), grid.width, grid.height, static_cast<int>(bands.size()), GDT_Float32, options));
     CSLDestroy(options);
     if (!dataset) throw std::runtime_error("无法创建结果文件：" + utf8FromPath(path));

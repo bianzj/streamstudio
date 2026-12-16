@@ -202,7 +202,7 @@ float columnCanopy(NanoVDBLink nanoVDBLink, ivec3 voxelId0, bool trackBuildings,
 void main()
 {
     // 步骤 1：取体元缓冲下标与体元网格坐标；无效体元直接返回。
-    uint bufferId0 = gl_GlobalInvocationID.x;
+    uint bufferId0 = VOXEL_LINEAR_ID;
     if(bufferId0 >= uint(setting.voxelCount)) return;
     if(voxelLinks[bufferId0].isValid==0) return;
     ivec3 voxelRes = ivec3(setting.voxelSize);

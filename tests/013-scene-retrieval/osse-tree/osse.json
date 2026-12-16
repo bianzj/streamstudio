@@ -1,0 +1,13 @@
+{
+  "scene": "tree",
+  "sceneOptions": { "size": 60, "count": 24, "resolution": 0.5, "seed": 7 },
+  "baseProject": "../../002-rainforest/forest/project.json",
+  "truth": { "laiSpreadLn": 0.35, "soilMoisture": 0.18 },
+  "observation": { "pixelSize": 2, "relativeSigma": 0.02 },
+  "collisionOrders": 3,
+  "maxIterations": 6,
+  "maxRuns": 120,
+  "backend": "gpu",
+  "seed": 5,
+  "outputDir": "output"
+}

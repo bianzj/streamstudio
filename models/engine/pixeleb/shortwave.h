@@ -34,6 +34,9 @@ struct SolarBins {
 // 构造分组（binWidthNm = 1 为 1 nm 全谱，缺省配置 50 nm）；binSpectrum 把 1 nm 光谱按同分组取组内平均。
 SolarBins makeSolarBins(const std::vector<float>& fesun, const std::vector<float>& fesky, int binWidthNm);
 std::vector<float> binSpectrum(const SolarBins& bins, const std::vector<float>& spectrum);
+// 2026-12-15：分档光谱的太阳加权宽带值 Σ(direct+diffuse)·ρ_b / Σ(direct+diffuse)（城市屋顶/墙面/街道宽带反照率）；
+// 分档数与 bins 不符或权重为 0 时退回算术平均（空谱返回 0）。
+double solarWeightedBroadband(const SolarBins& bins, const std::vector<float>& binned);
 
 // Per-bin leaf and soil spectra (same bins as the solar shapes).
 struct OpticalSpectra {

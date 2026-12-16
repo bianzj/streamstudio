@@ -66,7 +66,7 @@ ShadowHitPayload shadow_payload;
 
 #include "../traceray_comp.glsl"
 
-// 一维工作组：每个线程负责一个体元（gl_GlobalInvocationID.x = voxelLinks 下标）。
+// 一维工作组：每个线程负责一个体元（VOXEL_LINEAR_ID = voxelLinks 下标）。
 // GammaR/GammaT：本线程的“方向 i → 方向 j”叶片散射相函数反射/透射表（DIFFUSE_ANGLE_NUM²）。
 layout(local_size_x = GROUP_SIZEX) in;
 
@@ -298,7 +298,7 @@ void Scattering_phase_function_diffuse(float azimuthOffset)
 // 每个漫射方向的入射辐射不再写进 voxelRads（旧版用 64 个方向暂存槽 + 本线程独占的 atomicAdd），而是在该方向追踪结束时
 // 立刻按求积权重并入本组的 Kahan 和（方向升序，与旧版“先全部写完再按 iangle 升序求和”的顺序完全相同）。
 // 要点：被加数必须先舍入成 float 再相加，才与旧版逐位相同。普通 `+=` 会让编译器把 radiance 里最后一个乘法与这次
-// 加法融合成 fma（相差约 1 ulp）；roundBarrier 经一个编译器不可见的零（1D 派发时工作组 y 号恒为 0）绕一圈，
+// 加法融合成 fma（相差约 1 ulp）；roundBarrier 经一个编译器不可见的零（X/Z 派发时工作组 y 号恒为 0）绕一圈，
 // 使 radiance 先被物化为舍入后的 float。
 float roundBarrier(float value)
 {
@@ -457,7 +457,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
           meshLink = meshLinks[meshId];
           canopyId = meshLink.canopyId;
           typeId = meshLink.type;
-          spectralId = meshLink.spectralId;
+          spectralId = voxelSpectralId(uint(bufferId), meshId);  // 2026-12-16：逐列叶片 PROSPECT 变体（未配置时同 meshLink）
           thermalId = meshLink.thermalId;
           canopy = canopies[canopyId];
           uint spectralIdBase = spectralId*n_wave;
@@ -487,8 +487,10 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
               gammart = CanopyPhase(canopy, directions, directioni);
               gammaCanopyId = canopyId;
             }
-            sunlitTemperature = thermalMaterials[thermalId].sunlitTemperature;
-            shadedTemperature = thermalMaterials[thermalId].shadedTemperature;
+            // 2026-12-16：逐体元组分温度（componentTemperatures；未配置时同 thermalMaterials）。
+            vec2 leafTemperature = voxelTemperature(uint(bufferId), thermalId);
+            sunlitTemperature = leafTemperature.x;
+            shadedTemperature = leafTemperature.y;
             /////////////////////////////////////////////////////
             /// Iteration in BAND
             /////////////////////////////////////////////////////
@@ -582,6 +584,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
         instanceId = voxelLinks[alignBufferId].instanceId;
         meshId = instanceLinks[instanceId].meshId;
         meshLink = meshLinks[meshId];
+        meshLink.spectralId = int(voxelSpectralId(uint(alignBufferId), meshId));  // 2026-12-15：逐列土壤光谱变体
         typeId = meshLink.type;
         canopyId = meshLink.canopyId;
         spectralId = meshLink.spectralId;
@@ -597,8 +600,10 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
         // inSameSides：出射方向 wo 与太阳方向 wi 是否在表面同侧；只有同侧时才有太阳直射的反射贡献。
         bool inSameSides = IsSameSide(wo,wi,ffnormal);
         // THERMAL
-        sunlitTemperature = thermalMaterials[thermalId].sunlitTemperature;
-        shadedTemperature = thermalMaterials[thermalId].shadedTemperature;
+        // 2026-12-16：逐体元组分温度（componentTemperatures；未配置时同 thermalMaterials）。
+        vec2 surfaceTemperature = voxelTemperature(uint(alignBufferId), thermalId);
+        sunlitTemperature = surfaceTemperature.x;
+        shadedTemperature = surfaceTemperature.y;
         float radiance=0;
           wavelength = wave[kwave];
           // SPECTRAL
@@ -628,7 +633,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
           if(inSameSides)
           {
             float surfaceWeight = typeId == TYPE_WATER
-                ? waterCoxMunkWeight(meshLink.bioId, refl, wi, wo, ffnormal)
+                ? waterCoxMunkWeight(meshLink.bioId, refl, wi, wo, ffnormal, WATER_RT_WIND_SPEED)
                 : backgroundReflectanceWeight(
                     refl, wi, wo, ffnormal, angularStrength);
             // Beam irradiance on the facet, as in the image pass.
@@ -780,7 +785,7 @@ void voxel_raytracing_diffuse_packet(
         MeshLink meshLink = meshLinks[meshId];
         uint canopyId = meshLink.canopyId;
         uint typeId = meshLink.type;
-        uint spectralId = meshLink.spectralId;
+        uint spectralId = voxelSpectralId(uint(bufferId), meshId);  // 2026-12-16：逐列叶片 PROSPECT 变体（未配置时同 meshLink）
         uint thermalId = meshLink.thermalId;
         Canopy canopy = canopies[canopyId];
 
@@ -805,10 +810,10 @@ void voxel_raytracing_diffuse_packet(
           }
           float gammaR = gammaCanopy.x;
           float gammaT = gammaCanopy.y;
-          float sunlitTemperature =
-              thermalMaterials[thermalId].sunlitTemperature;
-          float shadedTemperature =
-              thermalMaterials[thermalId].shadedTemperature;
+          // 2026-12-16：逐体元组分温度（componentTemperatures；未配置时同 thermalMaterials）。
+          vec2 leafTemperature = voxelTemperature(uint(bufferId), thermalId);
+          float sunlitTemperature = leafTemperature.x;
+          float shadedTemperature = leafTemperature.y;
 
           for(int bandOffset = 0; bandOffset < bandCount; ++bandOffset)
           {
@@ -872,11 +877,16 @@ void voxel_raytracing_diffuse_packet(
         uint instanceId = voxelLinks[alignBufferId].instanceId;
         uint meshId = instanceLinks[instanceId].meshId;
         MeshLink surface = meshLinks[meshId];
+        surface.spectralId = int(voxelSpectralId(uint(alignBufferId), meshId));  // 2026-12-15：逐列土壤光谱变体
         uint typeId = surface.type;
         uint spectralId = surface.spectralId;
         // 实体表面（对齐体元为建筑/土壤/水体，且不是接收体自身格）：逐波段累加热发射 + 太阳反射，随后终止该方向。
         // 背向太阳的面太阳可见度取 0；仅当出射方向与太阳在表面同侧才有太阳反射项。
         ThermalMaterial thermal = thermalMaterials[surface.thermalId];
+        // 2026-12-16：逐体元组分温度（componentTemperatures；未配置时同 thermalMaterials）。
+        vec2 surfaceTemperature = voxelTemperature(uint(alignBufferId), uint(surface.thermalId));
+        thermal.sunlitTemperature = surfaceTemperature.x;
+        thermal.shadedTemperature = surfaceTemperature.y;
 
         float alphaToSolar = dot(sstate.normal, lightSet.direction) > 0.0
             ? voxelDirs[alignBufferId].solar : 0.0;
@@ -898,7 +908,7 @@ void voxel_raytracing_diffuse_packet(
                 alphaToVoxel);
             if(inSameSides) {
               float surfaceWeight = typeId == TYPE_WATER
-                  ? waterCoxMunkWeight(surface.bioId, refl, wi, wo, faceNormal)
+                  ? waterCoxMunkWeight(surface.bioId, refl, wi, wo, faceNormal, WATER_RT_WIND_SPEED)
                   : backgroundReflectanceWeight(
                       refl, wi, wo, faceNormal, angularStrength);
               radiance += surfaceWeight * abs(dot(normalize(faceNormal), normalize(wi)))
@@ -993,9 +1003,12 @@ void voxel_collision_order_packet(
 
       if(bufferId >= 0)
       {
-        MeshLink meshLink = meshLinks[instanceLinks[voxelLinks[bufferId].instanceId].meshId];
+        uint vegetationMeshId = instanceLinks[voxelLinks[bufferId].instanceId].meshId;
+        MeshLink meshLink = meshLinks[vegetationMeshId];
         if(meshLink.type == TYPE_VEGETATION)
         {
+          // 2026-12-16：逐列叶片 PROSPECT 变体（未配置时同 meshLink.spectralId）。
+          uint vegetationSpectralId = voxelSpectralId(uint(bufferId), vegetationMeshId);
           Canopy canopy = canopies[meshLink.canopyId];
           bool medium = isParticipatingMedium(canopy);
           float density = medium ? canopy.density
@@ -1010,7 +1023,7 @@ void voxel_collision_order_packet(
           for(int bandOffset = 0; bandOffset < bandCount; ++bandOffset)
           {
             int kwave = firstBand + bandOffset;
-            uint materialIndex = meshLink.spectralId * uint(setting.n_wave) + uint(kwave);
+            uint materialIndex = vegetationSpectralId * uint(setting.n_wave) + uint(kwave);
             float w = medium ? clamp(canopy.scatteringAlbedo, 0.0, 1.0)
                 : clamp(spectralMaterials[materialIndex].reflectance
                     + spectralMaterials[materialIndex].transmittance, 0.0, 0.999);
@@ -1031,7 +1044,9 @@ void voxel_collision_order_packet(
           && !isOwnSolidCell(surfaceReceiver, bufferId0, alignBufferId))
       {
         alignBufferId = ResolveVoxelSurfaceState(alignBufferId, sstate.normal);
-        MeshLink surface = meshLinks[instanceLinks[voxelLinks[alignBufferId].instanceId].meshId];
+        uint surfaceMeshId = instanceLinks[voxelLinks[alignBufferId].instanceId].meshId;
+        MeshLink surface = meshLinks[surfaceMeshId];
+        surface.spectralId = int(voxelSpectralId(uint(alignBufferId), surfaceMeshId));  // 2026-12-15：逐列土壤光谱变体
         vec3 outgoing = -direction;
         for(int bandOffset = 0; bandOffset < bandCount; ++bandOffset)
         {
@@ -1051,8 +1066,9 @@ void voxel_collision_order_packet(
           } else {
             // The surface's stored field is its (cosine-weighted) irradiance,
             // so reflected pi*L = weight * E, as in the image pass (no 0.5).
+            // 水体：已碰撞环境按各向同性入射，用方向反射率（2026-12-11，与成像着色器、VoxelEB 一致）。
             weight = surface.type == TYPE_WATER
-                ? waterCoxMunkWeight(surface.bioId, refl, sstate.normal, outgoing, sstate.normal)
+                ? waterDirectionalReflectance(surface.bioId, refl, outgoing, sstate.normal)
                 : backgroundReflectanceWeight(refl, sstate.normal, outgoing,
                     sstate.normal, surface.angularEffectStrength);
           }
@@ -1123,7 +1139,7 @@ void main()
   // Initialization for the position and SSBO index
   //------------------------------------------------------------
   // get bufferId, voxelId, instanceId and typeId
-  uint bufferId0 = uint(gl_GlobalInvocationID.x);
+  uint bufferId0 = uint(VOXEL_LINEAR_ID);
   if(bufferId0 >= uint(setting.voxelCount)) return;
   ivec3 voxelId0 = voxelLinks[bufferId0].voxelId;
   if(voxelLinks[bufferId0].isValid==0) return;
@@ -1133,7 +1149,7 @@ void main()
   uint instanceId = voxelLinks[bufferId0].instanceId;
   uint meshId = instanceLinks[instanceId].meshId;
   uint typeId0 = meshLinks[meshId].type;
-  uint spectralId = meshLinks[meshId].spectralId;
+  uint spectralId = voxelSpectralId(bufferId0, meshId);  // 2026-12-15：逐列土壤光谱变体（未启用时同 meshLinks）
   uint n_wave = setting.n_wave;
   uint spectralIdBase = spectralId * n_wave;
   // kwave：本次派发处理的起始波段下标（由主机逐批设置 n_jump，待核对）。

@@ -65,6 +65,10 @@ public:
 	void destroy();
 	// JSON list of usable GPUs (with their per-backend indices) and the CPU driver.
 	static std::string describeDevices();
+    bool softwareDevice = false;
+    bool preferNativeVoxel = false;
+    // 只有从另一后端重试时填写；实际执行者由 Vulkan 设备类型决定。
+    std::string retryRequested, retryReason;
 
 	nvvk::Context   m_context{};
 	std::vector<nvvk::Queue> m_queues{};

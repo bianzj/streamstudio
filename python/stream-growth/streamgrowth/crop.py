@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import cropgrow
+from . import checkpoint, cropgrow
 from .atmosphere import ATMOSPHERE_CO2_PPM
 from .soils import SOIL_TEXTURES
 
@@ -54,6 +54,8 @@ class CropConfig:
     co2: float = ATMOSPHERE_CO2_PPM  # 2026-12-08 参数统一：原 415，改为 classes.json atmosphere.co2（380）
     overrides: dict = field(default_factory=dict)
     library_extra: str | dict | None = None
+    canopy_capacity: float | None = None
+    root_observations: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -64,6 +66,8 @@ class CropResult:
     summary: dict
     notes: list = field(default_factory=list)  # [(code, message)]
     info: dict = field(default_factory=dict)
+    resumed_from: dt.date | None = None
+    checkpoint: dict | None = None
 
 
 def _finite(value):
@@ -81,7 +85,7 @@ def prepare(daily, cfg: CropConfig, notes: list):
     start_type = cfg.start_type or params.get("START_TYPE", "sowing")
     if cfg.start_date < daily.dates[0]:
         raise ValueError(f"气象数据从 {daily.dates[0]} 开始，晚于{('播种' if start_type == 'sowing' else '出苗 / 移栽')}日期 {cfg.start_date}")
-    if cfg.start_date >= daily.dates[-1]:
+    if cfg.start_date > daily.dates[-1] or (cfg.start_date == daily.dates[-1] and cfg.canopy_capacity is None):
         raise ValueError(f"气象数据（{daily.dates[0]}–{daily.dates[-1]}）不覆盖{('播种' if start_type == 'sowing' else '出苗 / 移栽')}日期 {cfg.start_date} 之后的时段")
     texture = SOIL_TEXTURES.get(cfg.soil_texture)
     if texture is None:
@@ -102,6 +106,8 @@ def prepare(daily, cfg: CropConfig, notes: list):
         notes.append(("no-rain-irrigated", "气象里没有降水，按无降水计算，水分全靠自动灌溉补充"))
     events = {}
     for day, mm in (cfg.irrigation_events or {}).items():
+        if cfg.canopy_capacity is not None and day > daily.dates[-1]:
+            continue  # 滚动推进时未来管理事件留给预测段
         if day in daily.dates:
             events[daily.dates.index(day)] = events.get(daily.dates.index(day), 0.0) + float(mm)
         else:
@@ -110,12 +116,14 @@ def prepare(daily, cfg: CropConfig, notes: list):
         notes.append(("irrigation-ignored", f"水分管理为 {regime}，定时灌溉不起作用"))
     harvest_index = None
     if cfg.harvest_date:
-        if cfg.harvest_date in daily.dates:
+        if cfg.canopy_capacity is not None and cfg.harvest_date > daily.dates[-1]:
+            harvest_index = (cfg.harvest_date - daily.dates[0]).days
+        elif cfg.harvest_date in daily.dates:
             harvest_index = daily.dates.index(cfg.harvest_date)
         else:
             notes.append(("harvest-outside", f"收获日期 {cfg.harvest_date} 不在气象时段内，按成熟后 {cfg.harvest_delay} 天收获"))
     available = (daily.dates[-1] - cfg.start_date).days
-    if available < cfg.max_duration:
+    if available < cfg.max_duration and cfg.canopy_capacity is None:
         notes.append(("weather-short", f"气象数据只到 {daily.dates[-1]}；生长季若未结束，结果是截至该日的状态"))
     kwargs = dict(params=params, start_type=start_type, harvest_index=harvest_index, harvest_delay=cfg.harvest_delay,
                   max_duration=cfg.max_duration, latitude=cfg.latitude, elevation=cfg.elevation, co2=cfg.co2, water_regime=regime,
@@ -141,11 +149,64 @@ def _dates(daily, index):
     return daily.dates[index] if index >= 0 else None
 
 
-def run_point(daily, cfg: CropConfig) -> CropResult:
+_POINT_MODEL = "growth.crop.point.v1"
+
+
+def _inputs_hash(forcing, cfg, key, kwargs, first, last):
+    # 只冻结已发生的气象与灌溉；未来驱动可替换，也可从同一断点分叉。
+    inputs = dict(kwargs, crop=key, longitude=cfg.longitude, startDate=cfg.start_date.isoformat())
+    harvest = inputs.pop("harvest_index")
+    inputs["harvestDate"] = None if harvest is None else cfg.harvest_date.isoformat()
+    if "root_observations" in inputs:
+        inputs["root_observations"] = {day.isoformat(): value for day, value in kwargs["root_observations"].items()
+                                       if cfg.start_date <= day <= forcing.dates[last]}
+    inputs["irrigation_events"] = {forcing.dates[i].isoformat(): mm for i, mm in kwargs["irrigation_events"].items() if first <= i <= last}
+    inputs["weather"] = {k: None if v is None else v[first:last + 1].tolist()
+                         for k, v in vars(forcing).items() if k != "dates"}
+    return checkpoint.digest(inputs)
+
+
+def run_point(daily, cfg: CropConfig, *, stop_date=None, checkpoint_in=None) -> CropResult:
+    """stop_date 含当天；恢复时只输出新日期，摘要仍按整季累计。气象需覆盖播种日起的历史。"""
     notes = list(daily.notes)
     key, params, forcing, kwargs, soil = prepare(daily, cfg, notes)
+    model = _POINT_MODEL
+    if cfg.canopy_capacity is not None:
+        model = "twin.crop.point.v1"
+        accepted = {d: v for d, v in cfg.root_observations.items() if 0 <= v <= soil["SM0"]}
+        if len(accepted) != len(cfg.root_observations):
+            notes.append(("soil-observation-range", "根区含水量超出 0 至饱和范围，已跳过相应观测"))
+        kwargs.update(canopy_capacity=cfg.canopy_capacity, root_observations=accepted)
     start_index = daily.dates.index(cfg.start_date)
-    result, regime = simulate_robust(forcing, kwargs, 1, np.array([start_index]), notes, record_all=True)
+    if stop_date is not None and stop_date < cfg.start_date:
+        raise ValueError("stopDate 不能早于 startDate")
+    if stop_date is not None and stop_date > daily.dates[-1]:
+        notes.append(("stop-after-weather", f"气象只到 {daily.dates[-1]}，按可用日期推进"))
+    stop = daily.dates.index(stop_date) if stop_date is not None and stop_date <= daily.dates[-1] else None
+    options = dict(record_all=True, stop_index=stop, capture=stop_date is not None or checkpoint_in is not None)
+    start = np.array([start_index])
+    resumed_from = None
+    result = None
+    if checkpoint_in is not None:
+        try:
+            if isinstance(checkpoint_in, dict):  # 来自同进程已校验的历史或刚算出的实况，预测不依赖写盘成功
+                if checkpoint_in.get("model") != model:
+                    raise checkpoint.CheckpointError("模型不匹配")
+                day, signature, state = checkpoint_in["day"], checkpoint_in["inputs_hash"], checkpoint_in["state"]
+            else:
+                day, signature, state = checkpoint.load(checkpoint_in, model=model)
+            last = daily.dates.index(day)
+            if day < cfg.start_date or signature != _inputs_hash(forcing, cfg, key, kwargs, start_index, last):
+                raise checkpoint.CheckpointError("作物、配置或断点前的气象与灌溉不一致")
+            setup = cropgrow.CropSetup(n=1, start_index=start, **kwargs)
+            result = cropgrow.simulate(forcing, setup, restart=(last, state), **options)
+            resumed_from = day
+            regime = setup.water_regime
+        except (OSError, ValueError, KeyError, TypeError, RecursionError, ArithmeticError) as exc:
+            notes.append(("checkpoint-recomputed", f"断点不可用（{exc}），已从播种或出苗日重新计算"))
+    if result is None:
+        # 丢弃所有恢复状态再走原降级路径，避免混合两种水分管理的累计量。
+        result, regime = simulate_robust(forcing, kwargs, 1, start, notes, **options)
     rec = result["records"]
     rows = []
     harvest = int(result["events"]["harvest"][0])
@@ -158,6 +219,9 @@ def run_point(daily, cfg: CropConfig) -> CropResult:
         row = {"date": daily.dates[t], "stage": skey, "stage_name": sname}
         for rk, col in _RECORD_TO_COLUMN.items():
             row[col] = _finite(rec[rk][i][0])
+        if result["canopy_rows"]:
+            row.update({k: _finite(v) for k, v in result["canopy_rows"][i].items()})
+            row["observed_root_moisture"] = kwargs["root_observations"].get(row["date"])
         rows.append(row)
         if harvest >= 0 and t >= harvest:
             break
@@ -167,7 +231,7 @@ def run_point(daily, cfg: CropConfig) -> CropResult:
     if result["failed"][0]:
         notes.append(("cell-failed", "计算中出现非有限值，作物在该日之后的状态无效"))
     yield_dm = _finite(result["yield"][0])
-    tagp = max((r["above_ground_kg_ha"] or 0.0) for r in rows)
+    tagp = float(result["tagp_max"][0])
     moisture = float(params.get("YIELD_MOISTURE", 0.13))
     summary = {
         "key_dates": {"emergence": ev["emergence"], "anthesis": ev["anthesis"], "maturity": ev["maturity"], "harvest": ev["harvest"]},
@@ -182,7 +246,15 @@ def run_point(daily, cfg: CropConfig) -> CropResult:
     }
     info = {"cropKey": key, "cropTitle": params.get("title", key), "pathway": params.get("PATHWAY"), "waterRegime": regime,
             "startType": kwargs["start_type"], "soil": soil, "co2Factor": result["fco2"], "parameters": params}
-    return CropResult("STREAM", "STREAM 植被生长模块 · 作物分支（光能利用率 + WOFOST 物候与分配 + LINTUL 衰老）", rows, summary, notes, info)
+    saved = None
+    if result["checkpoint"] is not None:
+        try:
+            signature = _inputs_hash(forcing, cfg, key, dict(kwargs, water_regime=regime), start_index, result["record_index"][-1])
+            saved = dict(model=model, day=rows[-1]["date"], inputs_hash=signature, state=result["checkpoint"])
+        except (TypeError, ValueError) as exc:
+            notes.append(("checkpoint-skipped", f"无法计算断点输入指纹（{exc}），仅保留逐日结果"))
+    return CropResult("STREAM", "STREAM 植被生长模块 · 作物分支（光能利用率 + WOFOST 物候与分配 + LINTUL 衰老）",
+                      rows, summary, notes, info, resumed_from, saved)
 
 
 def run_cells(daily, cfg: CropConfig, n: int, *, start_offset=None, smw=None, smfc=None, sm0=None, rooting_depth=None,

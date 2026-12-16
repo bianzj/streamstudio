@@ -1,6 +1,6 @@
 {
-  "schemaVersion": 1,
-  "comment": "Single source for engine exit codes and energy-convergence thresholds. After editing, run: node tools/generate-engine-protocol.mjs",
+  "schemaVersion": 2,
+  "comment": "Single source for engine exit codes, energy-convergence thresholds, and the 7 unified solver modes. After editing, run: node tools/generate-engine-protocol.mjs",
   "exitCodes": {
     "ok": 0,
     "failed": 1,
@@ -16,5 +16,77 @@
     "defaultMaxUnconvergedFraction": 0.5,
     "warningExitCode": 2,
     "abortExitCode": 6
-  }
+  },
+  "solvers": [
+    {
+      "id": "facetrt",
+      "family": "facet",
+      "physics": "rt",
+      "domain": "scene",
+      "label": "FacetRT",
+      "legacy": "eFacetRT",
+      "ui": "eFacetRT",
+      "aliases": ["facetrt", "efacetrt", "facet-rt"]
+    },
+    {
+      "id": "faceteb",
+      "family": "facet",
+      "physics": "eb",
+      "domain": "scene",
+      "label": "FacetEB",
+      "legacy": "eFacetEB",
+      "ui": "eFacetEB",
+      "aliases": ["faceteb", "efaceteb", "facet-eb"]
+    },
+    {
+      "id": "voxelrt",
+      "family": "voxel",
+      "physics": "rt",
+      "domain": "scene",
+      "label": "VoxelRT",
+      "legacy": "eVoxelRT",
+      "ui": "eVoxelRT",
+      "aliases": ["voxelrt", "evoxelrt", "voxel-rt"]
+    },
+    {
+      "id": "voxeleb",
+      "family": "voxel",
+      "physics": "eb",
+      "domain": "scene",
+      "label": "VoxelEB",
+      "legacy": "eVoxelEB",
+      "ui": "eVoxelEB",
+      "aliases": ["voxeleb", "evoxeleb", "voxel-eb"]
+    },
+    {
+      "id": "pixelrt",
+      "family": "pixel",
+      "physics": "rt",
+      "domain": "pixel",
+      "label": "PixelRT",
+      "legacy": "ePixelRT",
+      "ui": "pixel-rt",
+      "aliases": ["pixelrt", "epixelrt", "pixel-rt"]
+    },
+    {
+      "id": "pixeleb",
+      "family": "pixel",
+      "physics": "eb",
+      "domain": "pixel",
+      "label": "PixelEB",
+      "legacy": "ePixelEB",
+      "ui": "pixel-eb",
+      "aliases": ["pixeleb", "epixeleb", "pixel-eb"]
+    },
+    {
+      "id": "raytracing",
+      "family": "ray",
+      "physics": "rt",
+      "domain": "scene",
+      "label": "RayTracing",
+      "legacy": "eRaytracing",
+      "ui": "eRaytracing",
+      "aliases": ["raytracing", "eraytracing", "ray-tracing"]
+    }
+  ]
 }

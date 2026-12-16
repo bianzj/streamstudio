@@ -21,7 +21,7 @@ from streamjax.io.histream_geometry import ProjectMesh, asset_path, load_project
 from streamjax.io.histream_rt import _aggregate_facets, _bands, _camera, _numbers, _project_config, _spectra, _value
 from streamjax.io.histream_weather import load_histream_solar_spectra, load_histream_weather
 from streamjax.leaf.photosynthesis import LeafParams
-from streamjax.obs.atmosphere import load_atmosphere_lut
+from streamjax.obs.atmosphere import atmosphere_state, load_atmosphere_lut
 from streamjax.obs.rt_image import SensorAtmosphere, at_sensor
 from streamjax.physics import unified_exchange as ue
 from streamjax.radiation.facet_graph import INACTIVE_SIDE
@@ -463,16 +463,16 @@ def _camera_atmosphere(config, sensor, project_path, assets_root):
     atmosphere = config.get("atmosphere") or {}
     if not atmosphere.get("enabled"):
         return None
-    source = atmosphere.get("lutFile") or "assets/atmosphere/simple_modtran_lut.csv"
+    source = atmosphere.get("lutFile") or "assets/atmosphere/simple_modtran_lut.bin"
     lut = load_atmosphere_lut(
         asset_path(source, project_path.parent, assets_root),
         model=atmosphere.get("model") or "midlatitude-summer", aerosol=atmosphere.get("aerosol") or "rural",
     )
     if lut is None:
         raise ValueError("the enabled stream-engine atmosphere LUT or model pair is unavailable")
-    return SensorAtmosphere(_value(sensor, "height", 3000.0), lut,
-                            np.clip(_value(atmosphere, "waterVapor", 2.0), 0.5, 5.0),
-                            np.clip(_value(atmosphere, "visibility", 23.0), 10.0, 50.0))
+    # 2026-12-15：水汽 / 能见度范围全项目统一（0–20 g cm⁻²、0.5–200 km，原 0.5–5、10–50），定义在 defaults.toml
+    # [common.param.atmosphere]，由 obs.atmosphere.atmosphere_state 截断并告警
+    return SensorAtmosphere(_value(sensor, "height", 3000.0), lut, *atmosphere_state(atmosphere))
 
 
 def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=None, assets_root=None,

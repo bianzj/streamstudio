@@ -116,6 +116,10 @@ public:
     // Scene info
     int n_modelmesh = 0;
     int n_instance = 0;
+    // 2026-12-15 配置级三维微波：按 meshId 记录微波表面类别（mw3d::SurfaceKind 取值，-1 = 对微波透明）
+    // 与土壤含水量（m³ m⁻³ 或百分数，BSM 光谱的 SMC；非 BSM 为 -1 = 用缺省），由 Scene::createObjScene 填写。
+    std::vector<int> microwaveKindByMesh;
+    std::vector<float> microwaveSoilMoistureByMesh;
     glm::vec3 sceneSize{1.0f, 1.0f, 1.0f};
     glm::vec3 sceneOrigin{0.0f, 0.0f, 0.0f};
     // voxelSize / voxelOrigin：场景水平范围与原点，由 base/scene.cpp 建场景时写入，

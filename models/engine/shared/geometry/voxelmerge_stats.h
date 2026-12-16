@@ -97,7 +97,8 @@ void report(const std::shared_ptr<Model>& modelio, const char* modelName)
         } else if (cls == 1) {
             cell.d = canopy->extinction;
         } else {
-            cell.d = link.leafDensity > 0.0f ? link.leafDensity : (canopy ? canopy->density : 0.0f);
+            // 2026-12-15：leafDensity < 0 为三维栅格参数标记的无叶体元（surface_raster.h resolvedLeafDensity）。
+            cell.d = link.leafDensity > 0.0f ? link.leafDensity : link.leafDensity < 0.0f ? 0.0f : (canopy ? canopy->density : 0.0f);
         }
     }
 

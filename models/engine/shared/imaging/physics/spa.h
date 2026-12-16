@@ -143,6 +143,9 @@ class SPACalc {
 
   public:
     int spa_calculate(spa_data *spa);
+    // 2026-12-12：只算“按时刻”的部分（儒略日与地心量 nu、alpha、delta、r，写进 spa），不做站心部分。返回 validate_inputs 的错误码。
+    // GPU 能量平衡前置核：每个时次 CPU 调一次，站心部分在 GPU 上按像元做（shared/shader/stream/pixel_solar.h）。
+    int spa_geocentric(spa_data *spa);
 };
 
 // 2026-12-08 公式统一（规范 §1.20）：ΔT = TT − UT（s）的唯一定义——Espenak & Meeus 多项式（NASA “Polynomial Expressions

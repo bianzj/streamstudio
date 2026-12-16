@@ -1,16 +1,132 @@
 #include "../../voxeleb/cpu_soil_energy.h"
+#include "../../voxeleb/cpu_leaf_bio.h"
+#include "../../voxeleb/cpu_voxeleb.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+void checkLeafBio()
+{
+    using namespace histream::voxeleb;
+    // 001 leaf_c4 and leaf_c3, without a dependency on renderer/Vulkan headers.
+    struct Bio {
+        float Vcmax = 60, m = 4, BallBerry = 0.01f, Type = 4, kV = 0.7f, Rdparam = 0.012f;
+        float Tparam[5]{0.2f, 0.3f, 288, 313, 328};
+        float Tyear = 25, beta = 0.507f, kNPQs = 0, qLs = 1, stressfactor = 1;
+        int Tcor = 0;
+    } bio;
+    for (int type : {4, 3}) {
+        if (type == 3) { bio.Type = 3; bio.Vcmax = 80; bio.m = 9; bio.kV = 0.6396f; bio.Rdparam = 0.015f; }
+        for (int method : {0, 1}) {
+            LeafBioInput in{method, true, 0, 1.8f, 2, 300, 25, 18, 410, 209, 1013, 80, 120, 900, 800, 320, 0.98f, 0};
+            const auto sun = solveLeafBio(bio, in);
+            in.sunlit = false;
+            const auto shade = solveLeafBio(bio, in);
+            require(sun.valid && shade.valid && sun.gross > shade.gross && shade.gross >= 0 &&
+                sun.rcw > 0 && shade.rcw > 0 && sun.net <= sun.gross && sun.ciPpm > 0, "invalid leaf response");
+            in.raa = std::numeric_limits<float>::quiet_NaN();
+            const auto bad = solveLeafBio(bio, in);
+            require(!bad.valid && std::isnan(bad.net), "invalid air resistance must not become zero photosynthesis");
+            std::cout << "leaf C" << type << " method=" << method << " GPP sun/shade=" << sun.gross << '/' << shade.gross << '\n';
+        }
+    }
+}
+
+void checkSampling()
+{
+    checkLeafBio();
+    using histream::voxeleb::detail::sampleSoilPixel;
+    std::vector<int> hits, repeat;
+    int calls = 0;
+    const auto trace = [&](float u, float v) {
+        ++calls;
+        require(u >= 0 && u < 1 && v >= 0 && v < 1, "jitter outside source pixel");
+        return int(u * 1000) + 1000 * int(v * 1000);
+    };
+    sampleSoilPixel(17, 12, false, trace, hits);
+    require(calls == 12 && hits.size() == 12 && hits.front() == 500500 && hits.back() != hits.front(),
+        "multisampling must start at the center then jitter");
+    sampleSoilPixel(17, 12, false, trace, repeat);
+    require(repeat == hits, "sample stream must be deterministic per source pixel");
+    sampleSoilPixel(18, 12, false, trace, repeat);
+    require(repeat != hits, "different source pixels need different jitter");
+    calls = 0;
+    sampleSoilPixel(17, 12, true, trace, hits);
+    require(calls == 1 && hits.size() == 1, "uniform fully covered pixels should take the fast path");
+    calls = 0;
+    sampleSoilPixel(17, 1, false, [&](float u, float v) {
+        ++calls;
+        return u < 0.25f ? int(v * 4) : -1;
+    }, hits);
+    require(calls == 17 && hits == std::vector<int>({0, 1, 2, 3}), "edge fallback must keep every covered stratum");
+    sampleSoilPixel(17, 3, false, [](float, float) { return -1; }, hits);
+    require(hits.empty(), "uncovered pixels must stay empty");
+}
+
+// Independent reference: explicitly integrate every actual surface change.
+// The truncated case drops ages >= 8; full approximates just those terms.
+void checkInertia(histream::voxeleb::SoilMaterial material, const histream::voxeleb::SoilWeather& day,
+                  const histream::voxeleb::SoilWeather& night, bool full)
+{
+    using namespace histream::voxeleb;
+    material.method = 1;
+    material.fullHistory = full;
+    auto state = initialSoilState(298.15f, 10.0f);
+    const auto initialProfile = state.profileC;
+    const double slope = 2.0 * std::sqrt(double(material.heatCapacity) * material.density * material.conductivity /
+                                          (3.141592653589793 * day.stepSeconds));
+    std::vector<double> temperatures{state.sunlitK};
+    bool testedTail = false;
+    for (int n = 0; n < 32; ++n) {
+        const auto& forcing = n < 12 || n >= 24 ? day : night;
+        const auto node = solveSoilNode(forcing, material, state, 80.0f);
+        require(node.converged && !node.retainedPreviousState && node.state.profileC == initialProfile,
+            "method 1 must close without advancing the depth column");
+        const int side = forcing.sunlit ? 0 : 1;
+        const auto& history = node.state.history[side];
+        const float surface = forcing.sunlit ? node.state.sunlitK : node.state.shadedK;
+        const float flux = forcing.sunlit ? node.sunlit.storage : node.shaded.storage;
+        require(history.recentC.front() == surface - 273.15f && history.recentC[1] == float(temperatures.back()) - 273.15f,
+            "actual surface history must follow the ground through day/night transitions");
+        temperatures.push_back(surface);
+        double recent = 0, tail = 0, absoluteTail = 0;
+        for (int age = 0; age <= n; ++age) {
+            const double dT = temperatures[n + 1 - age] - temperatures[n - age];
+            const double contribution = slope * dT * (std::sqrt(age + 1.0) - std::sqrt(double(age)));
+            if (age < 8) recent += contribution;
+            else {
+                tail += contribution;
+                absoluteTail += std::abs(contribution);
+            }
+        }
+        testedTail = testedTail || std::abs(tail) > 5.0;
+        require(std::abs(flux - recent - (full ? tail : 0.0)) <= 0.002 + (full ? 0.01 * absoluteTail : 0.0),
+            "incorrect method-1 flux, history age, or exponential tail");
+        if (!full) require(std::all_of(history.modes.begin(), history.modes.end(), [](float value) { return value == 0; }),
+            "truncated history must not accumulate a tail");
+        state = node.state;
+    }
+    require(testedTail, "history test must exercise a nonzero tail");
+    auto invalid = night;
+    invalid.downwellingLongwave = std::numeric_limits<float>::infinity();
+    const auto rejected = solveSoilNode(invalid, material, state, 80.0f);
+    require(rejected.retainedPreviousState && rejected.state.previousSunlit == state.previousSunlit,
+        "invalid method-1 candidate must not commit lighting transfer");
+    for (int side = 0; side < 2; ++side)
+        require(rejected.state.history[side].recentC == state.history[side].recentC &&
+                rejected.state.history[side].modes == state.history[side].modes,
+            "invalid method-1 candidate must retain both histories");
 }
 
 } // namespace
@@ -47,6 +163,17 @@ int main()
         const auto dewNode = solveSoilNode(dew, material, initialSoilState(293.15f, 20.0f));
         std::cout << "dew: shaded " << dewNode.state.shadedK << " K, LE " << dewNode.shaded.latent << '\n';
         require(dewNode.shaded.latent < 0.0f, "condensation must give a negative latent heat flux");
+
+        checkSampling();
+        checkInertia(material, day, night, false);
+        checkInertia(material, day, night, true);
+        material.method = 1;
+        const auto inertial = solveSoilNode(day, material, initial);
+        require(inertial.converged && inertial.sunlit.storage > 0.0f && inertial.state.sunlitK > inertial.state.shadedK,
+            "method 1 must solve both temperatures with the default atmospheric exchange");
+        const auto steadySurface = solveSoilNode(night, material, initialSoilState(293.15f, 8.0f));
+        require(steadySurface.converged && std::abs(steadySurface.shaded.storage) < 0.002f,
+            "method 1 must start from uniform Tsold, not the deep temperature");
 
         material.method = 2;
         const auto conduction = solveSoilNode(day, material, initial);

@@ -1,0 +1,150 @@
+// ==========================================================================
+// 文件：pixel_urban_energy.comp（像元 EB 城市能量平衡的 GPU 核，2026-12-12，单精度）
+// 功能：每个调用求一个城市像元的一个时次：读地表参数（叶片生理，PxeSurface 记录）、CPU 准备好的时次记录（短波吸收、
+//   长波 8×7 算子、热通量线性化、权重、粗糙度）与进入时的状态，调用单源核 pxe_solveUrbanNode（pixel_energy.h，
+//   与 C++ 实例化同一份源码），写回本时次温度、1/L、阵风显热与诊断。热状态提交在 CPU（pixeleb/energy_kernels.h）。
+// 绑定：0 地表 [n][48]；1 时次 [n][PXU_NODE_FLOATS]；2 状态 [n][10]（读写）；3 结果 [n][12]。布局见 pixeleb/energy_gpu.cpp。
+// ==========================================================================
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "pixel_canopy.h"
+#include "pixel_energy.h"
+
+#define PXE_SURFACE_FLOATS 48
+#define PXU_NODE_FLOATS 122
+#define PXU_STATE_FLOATS 10
+#define PXU_RESULT_FLOATS 12
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Surfaces { float surfaces[]; };
+layout(std430, binding = 1) readonly buffer Nodes { float nodes[]; };
+layout(std430, binding = 2) buffer States { float states[]; };
+layout(std430, binding = 3) writeonly buffer Results { float results[]; };
+layout(push_constant) uniform Push { uint count; } pc;
+
+PxeSurface loadSurface(uint i)
+{
+    uint b = i * uint(PXE_SURFACE_FLOATS);
+    PxeSurface s;
+    s.lai = surfaces[b + 0u];
+    s.height = surfaces[b + 1u];
+    s.leafWidth = surfaces[b + 2u];
+    s.leafEmissivity = surfaces[b + 3u];
+    s.soilMoisture = surfaces[b + 4u];
+    s.moistureResistance = surfaces[b + 5u] != 0.0;
+    s.fixedResistance = surfaces[b + 6u];
+    s.saturatedMoisture = surfaces[b + 7u];
+    s.soilEmissivity = surfaces[b + 8u];
+    s.conductivity = surfaces[b + 9u];
+    s.volumetricCapacity = surfaces[b + 10u];
+    s.heatRoughnessKb = surfaces[b + 11u];
+    s.heatRoughnessScheme = int(surfaces[b + 12u]);
+    s.fixedBottom = surfaces[b + 13u] != 0.0;
+    s.bottomTemperature = surfaces[b + 14u];
+    s.pathway = int(surfaces[b + 15u]);
+    s.vcmax = surfaces[b + 16u];
+    s.ballBerrySlope = surfaces[b + 17u];
+    s.respiration = surfaces[b + 18u];
+    s.stress = surfaces[b + 19u];
+    s.moistureStress = surfaces[b + 20u] != 0.0;
+    s.stressWilting = surfaces[b + 21u];
+    s.stressCritical = surfaces[b + 22u];
+    s.temperatureCorrection = surfaces[b + 23u] != 0.0;
+    for (int k = 0; k < 5; ++k) s.leafTemperature[k] = surfaces[b + 24u + uint(k)];
+    s.cd = surfaces[b + 29u];
+    s.cd1 = surfaces[b + 30u];
+    s.cr = surfaces[b + 31u];
+    s.psicor = surfaces[b + 32u];
+    s.cssoil = surfaces[b + 33u];
+    s.soilBoundary = surfaces[b + 34u];
+    s.minWindSpeed = surfaces[b + 35u];
+    s.maxResistance = surfaces[b + 36u];
+    s.referenceHeight = surfaces[b + 37u];
+    s.co2 = surfaces[b + 38u];
+    s.o2 = surfaces[b + 39u];
+    s.stomatalG0 = surfaces[b + 40u];
+    s.soilHeatMethod = int(surfaces[b + 41u]);
+    s.robustTemperature = surfaces[b + 42u] != 0.0;
+    s.soilHeatFraction = surfaces[b + 43u];
+    s.maxIterations = int(surfaces[b + 44u]);
+    s.temperatureCap = surfaces[b + 45u];
+    s.stabilityCorrection = surfaces[b + 46u] != 0.0;
+    s.canopyNetwork = int(surfaces[b + 47u]);
+    s.longwaveMode = 0;
+    return s;
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    PxeSurface s = loadSurface(i);
+    uint n = i * uint(PXU_NODE_FLOATS);
+    PxeUrbanNode u;
+    u.forcing.ta = nodes[n + 0u];
+    u.forcing.ea = nodes[n + 1u];
+    u.forcing.p = nodes[n + 2u];
+    u.forcing.wind = nodes[n + 3u];
+    u.forcing.shortwave = nodes[n + 4u];
+    u.forcing.longwave = nodes[n + 5u];
+    u.density = nodes[n + 6u];
+    uint at = n + 7u;
+    for (int k = 0; k < 8; ++k) u.absorbed[k] = nodes[at + uint(k)];
+    at += 8u;
+    u.parSun = nodes[at];
+    u.parShade = nodes[at + 1u];
+    at += 2u;
+    for (int k = 0; k < 8; ++k)
+        for (int j = 0; j < 7; ++j) u.longwave[k][j] = nodes[at + uint(k * 7 + j)];
+    at += 56u;
+    for (int k = 0; k < 6; ++k) {
+        u.groundA[k] = nodes[at + uint(k)];
+        u.groundB[k] = nodes[at + 6u + uint(k)];
+        u.groundSlope[k] = nodes[at + 12u + uint(k)];
+    }
+    at += 18u;
+    for (int k = 0; k < 8; ++k) {
+        u.weights[k] = nodes[at + uint(k)];
+        u.emissivity[k] = nodes[at + 8u + uint(k)];
+    }
+    at += 16u;
+    u.hc = nodes[at + 0u];
+    u.width = nodes[at + 1u];
+    u.z = nodes[at + 2u];
+    u.displacement = nodes[at + 3u];
+    u.roughness = nodes[at + 4u];
+    u.heatRoughnessKb = nodes[at + 5u];
+    u.lai = nodes[at + 6u];
+    u.leafWidth = nodes[at + 7u];
+    u.minWind = nodes[at + 8u];
+    u.maxResistance = nodes[at + 9u];
+    u.soilHeatFraction = nodes[at + 10u];
+    at += 11u;
+    u.leaves = nodes[at + 0u] != 0.0;
+    u.neutral = nodes[at + 1u] != 0.0;
+    u.streetDirect = nodes[at + 2u] != 0.0;
+    u.maxIterations = int(nodes[at + 3u]);
+    uint b = i * uint(PXU_STATE_FLOATS);
+    PxeUrbanState state;
+    for (int k = 0; k < 8; ++k) state.t[k] = states[b + uint(k)];
+    state.inverseObukhov = states[b + 8u];
+    state.sceneSensible = states[b + 9u];
+    PxeUrbanResult r = pxe_solveUrbanNode(s, u, state);
+    for (int k = 0; k < 8; ++k) states[b + uint(k)] = state.t[k];
+    states[b + 8u] = state.inverseObukhov;
+    states[b + 9u] = state.sceneSensible;
+    uint o = i * uint(PXU_RESULT_FLOATS);
+    results[o + 0u] = r.netRadiation;
+    results[o + 1u] = r.sensible;
+    results[o + 2u] = r.latent;
+    results[o + 3u] = r.ground;
+    results[o + 4u] = r.residual;
+    results[o + 5u] = r.ustar;
+    results[o + 6u] = r.obukhovLength;
+    results[o + 7u] = r.airDensity;
+    results[o + 8u] = r.gustResidual;
+    results[o + 9u] = r.stabilityResidual;
+    results[o + 10u] = float(r.iterations);
+    results[o + 11u] = float((r.converged ? 1u : 0u) | (r.valid ? 2u : 0u));
+}

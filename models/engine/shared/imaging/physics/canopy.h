@@ -41,4 +41,16 @@ T canopyReflectanceT(const T& lai, double hotspot, double sunZenithDeg, double s
                      double viewAzimuthDeg, double leafReflectance, double leafTransmittance, const T& soilReflectance,
                      double diffuseFraction, bool sunlit);
 
+// 2026-12-16：坡面均质冠层方向反射率（单坡 / DEM 面元，局地几何 + cos i / cos θs 与天空视角因子，与正向单源核同源）。
+// 背向传感器（!facing）时返回 NaN；对 LAI 与 soilReflectance 可微（供同化光学算子使用）。
+double canopySlopeReflectance(double lai, double hotspot, double sunZenithDeg, double sunAzimuthDeg,
+                              double viewZenithDeg, double viewAzimuthDeg, double slopeDeg, double aspectDeg,
+                              double leafReflectance, double leafTransmittance, double soilReflectance,
+                              double diffuseFraction, bool sunlit);
+template <class T>
+T canopySlopeReflectanceT(const T& lai, double hotspot, double sunZenithDeg, double sunAzimuthDeg,
+                          double viewZenithDeg, double viewAzimuthDeg, double slopeDeg, double aspectDeg,
+                          double leafReflectance, double leafTransmittance, const T& soilReflectance,
+                          double diffuseFraction, bool sunlit);
+
 }  // namespace stream

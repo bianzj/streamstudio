@@ -33,7 +33,7 @@ r_needle, t_needle = jax.jit(liberty)(needle, needle_tables)
 dr_dparams = jax.jacfwd(lambda p: liberty(p, needle_tables)[0])(needle)
 ```
 
-PROSPECT 返回 400–2400 nm 的 1 nm 光谱。LIBERTY 返回 400–2500 nm 的 5 nm 光谱，`liberty_resampled` 支持指定波长网格。LIBERTY 厚度梯度按当前层区间定义，层数在整数厚度切换。
+PROSPECT 返回 400–2400 nm 的 1 nm 光谱；`make_tables(..., optical_grid=True)`（2026-12-15）按 C++ `extendOptCoeffToOpticalGrid` 把系数外延到 400–2500 nm，供像元多光谱 / 高光谱成像（光学波段 ≤ 512 个，可带外部实测 `srf`）。像元 PROSPECT 也接受 PROSPECT-D 的 7 参数 `N, Cab, Cw, Cdm, Cs, Car, Anth`。LIBERTY 返回 400–2500 nm 的 5 nm 光谱，`liberty_resampled` 支持指定波长网格。LIBERTY 厚度梯度按当前层区间定义，层数在整数厚度切换。
 
 像元工程可在 `surface.needleLeafModel` 选择 `Prospect`（默认）或 `Liberty`。PixelRT 和 PixelEB 的 JAX 工程入口只对 IGBP 1、3 的植被像元启用 LIBERTY。
 

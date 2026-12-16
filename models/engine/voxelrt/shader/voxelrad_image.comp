@@ -124,7 +124,8 @@ float filteredSurfaceEnvironmentRadiance(NanoVDBLink nanoVDBLink,
     float weightSum = 0.0;
     uint centerInstanceId = voxelLinks[centerBufferId].instanceId;
     uint centerMeshId = instanceLinks[centerInstanceId].meshId;
-    uint centerSpectralId = meshLinks[centerMeshId].spectralId;
+    // 2026-12-15：比较逐体元光谱行（逐列土壤光谱变体不同的列不互相平滑；未启用时同 meshLinks）。
+    uint centerSpectralId = voxelSpectralId(centerBufferId, centerMeshId);
     float centerSolarVisibility = voxelDirs[centerBufferId].solar;
     const int radius = 2;
     for(int dz = -radius; dz <= radius; ++dz)
@@ -138,7 +139,7 @@ float filteredSurfaceEnvironmentRadiance(NanoVDBLink nanoVDBLink,
             uint neighborInstanceId = voxelLinks[neighborBufferId].instanceId;
             uint neighborMeshId = instanceLinks[neighborInstanceId].meshId;
             if(meshLinks[neighborMeshId].type != surfaceType) continue;
-            if(meshLinks[neighborMeshId].spectralId != centerSpectralId) continue;
+            if(voxelSpectralId(uint(neighborBufferId), neighborMeshId) != centerSpectralId) continue;
             if(abs(voxelDirs[neighborBufferId].solar - centerSolarVisibility) > 0.05)
                 continue;
 
@@ -265,7 +266,8 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
             meshId = instanceLinks[instanceId].meshId;
 			typeId = meshLinks[meshId].type;
 			canopyId = meshLinks[meshId].canopyId;
-			spectralId = meshLinks[meshId].spectralId;
+			// 2026-12-16：逐体元光谱行（逐列叶片 PROSPECT 变体；未配置时同 meshLinks）。本分支只有湍流叶片用到 spectralBase。
+			spectralId = voxelSpectralId(uint(bufferId), meshId);
 			thermalId = meshLinks[meshId].thermalId;
 			canopy = canopies[canopyId];
 
@@ -390,8 +392,10 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 
                 // get sunlit and shaded fraction and mixed them for an average result.
                 // 按 fhotspot 混合光照/阴影叶温的 Planck 发射，再按各波段叶片光学性质加反射与透射项。
-                float sunlitTemperature = thermalMaterials[thermalId].sunlitTemperature;
-                float shadedTemperature = thermalMaterials[thermalId].shadedTemperature;
+                // 2026-12-16：逐体元组分温度（三维栅格参数 componentTemperatures；未配置时同 thermalMaterials）。
+                vec2 leafTemperature = voxelTemperature(uint(bufferId), thermalId);
+                float sunlitTemperature = leafTemperature.x;
+                float shadedTemperature = leafTemperature.y;
                 for(int kwave=0;kwave<n_wave;kwave++){
                     float wavelength = wave[kwave];
                     uint environmentIndex = voxelBandRadiationIndex(
@@ -474,7 +478,7 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
             meshId = instanceLinks[instanceId].meshId;
 			typeId = meshLinks[meshId].type;
 			canopyId = meshLinks[meshId].canopyId;
-			spectralId = meshLinks[meshId].spectralId;
+			spectralId = voxelSpectralId(uint(alignBufferId), meshId);  // 2026-12-15：逐列土壤光谱变体（未启用时同 meshLinks）
 			thermalId = meshLinks[meshId].thermalId;
 			canopy = canopies[canopyId];
 
@@ -529,8 +533,10 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                  // get sunlit and shaded fraction and mixed them for an average result.
                 // 表面（土壤/建筑/水体）：太阳可见度来自对齐体元；背阳面强制为阴影；
                 // 再用 Kuusk 热点联合间隙概率 hotspot 作为“被光照且可见”的权重，混合光照/阴影表面温度的热发射。
-                float sunlitTemperature = thermalMaterials[thermalId].sunlitTemperature;
-                float shadedTemperature = thermalMaterials[thermalId].shadedTemperature;
+                // 2026-12-16：逐体元组分温度（背景土壤可由 componentTemperatures 覆盖；未配置时同 thermalMaterials）。
+                vec2 surfaceTemperature = voxelTemperature(uint(alignBufferId), thermalId);
+                float sunlitTemperature = surfaceTemperature.x;
+                float shadedTemperature = surfaceTemperature.y;
                 for(int kwave=0;kwave<setting.n_wave;kwave++){
                     float wavelength = wave[kwave];
                     float environmentRadiance = filteredSurfaceEnvironmentRadiance(
@@ -567,18 +573,21 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                         // 光学波段：环境（漫射）反射 + 直射反射。
                         //   - 环境项：环境辐射存的是外半球余弦加权入射 π·L 的均值（即辐照度），故 反射 = 权重 × E（不再乘 0.5）；
                         //   - 直射项：lightSet.direct × cosθ × BRDF 权重 × hotspot（太阳可见且被看到的联合概率）；
-                        //   - 水体用 Cox–Munk 权重，其余用 backgroundReflectanceWeight。
+                        //   - 水体：直射用 Cox–Munk 权重（风速 WATER_RT_WIND_SPEED，无气象），环境漫射用方向反射率
+                        //     （各向同性入射，2026-12-11；原以法线方向入射的 Cox–Munk 近似会在天底造出假耀斑）；
+                        //     其余用 backgroundReflectanceWeight。与 VoxelEB（surface_brdf.glsl）同一套公式。
                         float cosIncidence = max(dot(normalize(sstate.normal),
                             normalize(lightSet.direction)), 0.0);
                         float directWeight = typeId == TYPE_WATER
                             ? waterCoxMunkWeight(meshLinks[meshId].bioId, refl,
-                                lightSet.direction, -ray.direction, sstate.normal)
+                                lightSet.direction, -ray.direction, sstate.normal,
+                                WATER_RT_WIND_SPEED)
                             : backgroundReflectanceWeight(
                                 refl, lightSet.direction, -ray.direction,
                                 sstate.normal, angularStrength);
                         float diffuseWeight = typeId == TYPE_WATER
-                            ? waterCoxMunkWeight(meshLinks[meshId].bioId, refl,
-                                sstate.normal, -ray.direction, sstate.normal)
+                            ? waterDirectionalReflectance(meshLinks[meshId].bioId, refl,
+                                -ray.direction, sstate.normal)
                             : backgroundReflectanceWeight(
                                 refl, sstate.normal, -ray.direction,
                                 sstate.normal, angularStrength);
@@ -611,7 +620,8 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
                                 normalize(lightSet.direction)), 0.0);
                             float directWeight = typeId == TYPE_WATER
                                 ? waterCoxMunkWeight(meshLinks[meshId].bioId, refl,
-                                    lightSet.direction, -ray.direction, sstate.normal)
+                                    lightSet.direction, -ray.direction, sstate.normal,
+                                    WATER_RT_WIND_SPEED)
                                 : backgroundReflectanceWeight(
                                     refl, lightSet.direction, -ray.direction,
                                     sstate.normal, angularStrength);

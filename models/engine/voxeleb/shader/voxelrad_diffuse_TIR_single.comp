@@ -263,7 +263,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
           InstanceLink instanceLink = instanceLinks[instanceId];
           meshId = instanceLink.meshId;
           MeshLink meshLink = meshLinks[meshId];
-          spectralId = meshLink.spectralId;
+          spectralId = voxelSpectralId(uint(bufferId), uint(meshId));  // 2026-12-15：逐列土壤光谱变体
           canopyId = meshLink.canopyId;
           bioId = meshLink.bioId;
           typeId = meshLink.type;
@@ -368,7 +368,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
           meshId = instanceLinks[instanceId].meshId;
           typeId = meshLinks[meshId].type;
           canopyId = meshLinks[meshId].canopyId;
-          spectralId = meshLinks[meshId].spectralId;
+          spectralId = voxelSpectralId(uint(alignBufferId), uint(meshId));  // 2026-12-15：逐列土壤光谱变体
           thermalId = meshLinks[meshId].thermalId;
           uint bioId = meshLinks[meshId].bioId;
           uint spectralIdBase = spectralId*NBAND;
@@ -391,12 +391,12 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
           // SPECTRAL
           trans = spectralMaterials[spectralId*NBAND+kband].transmittance;
           refl = spectralMaterials[spectralId*NBAND+kband].reflectance;
-          // 考虑方向效应（angularEffectStrength）修正后的热发射率与反射率。
-          emis = surfaceThermalEmissivity(
-              refl, trans, -directioni, ffnormal,
+          // 考虑方向效应（angularEffectStrength）修正后的热发射率与反射率；水体走菲涅耳（2026-12-11）。
+          emis = surfaceThermalEmissivityByType(
+              typeId, bioId, refl, trans, -directioni, ffnormal,
               meshLinks[meshId].angularEffectStrength);
-          refl = surfaceThermalReflectance(
-              refl, trans, -directioni, ffnormal,
+          refl = surfaceThermalReflectanceByType(
+              typeId, bioId, refl, trans, -directioni, ffnormal,
               meshLinks[meshId].angularEffectStrength);
           // //////////////////////////////
           // /// Multiple case
@@ -460,7 +460,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
 }
 
 
-// 模块：主入口。每个线程负责一个体元（bufferId0 = gl_GlobalInvocationID.x）。
+// 模块：主入口。每个线程负责一个体元（bufferId0 = VOXEL_LINEAR_ID）。
 // 输入：Rli（天空向下长波，W m-2）；输出：voxelNetRads[bufferId0].diffuseTrad（W m-2，
 //       已乘该体元 TIR 吸收率的入射漫射长波）。
 // 步骤：1 取体元/网格属性与中心位置；2 追踪漫射方向并把 induced 复制为 cumulated；
@@ -472,7 +472,7 @@ void main()
     //------------------------------------------------------------
     // get bufferId, voxelId, instanceId and typeId
     // 步骤 1：线程越界或体元无效（isValid==0）直接返回。
-    uint bufferId0 = (gl_GlobalInvocationID.x);
+    uint bufferId0 = (VOXEL_LINEAR_ID);
     if(bufferId0 >= uint(setting.voxelCount)) return;
     ivec3 voxelId0 = voxelLinks[bufferId0].voxelId;
       if(voxelLinks[bufferId0].isValid==0) return;
@@ -483,7 +483,7 @@ void main()
     InstanceLink instanceLink0 = instanceLinks[instanceId0];
     MeshLink meshLink0 = meshLinks[meshId0];
     uint typeId0 = meshLink0.type;
-    uint spectralId0 = meshLink0.spectralId;
+    uint spectralId0 = voxelSpectralId(bufferId0, meshId0);  // 2026-12-15：逐列土壤光谱变体
     uint spectralBase0 = spectralId0 * NBAND;
     vec3 ffnormal0 = typeId0 == TYPE_VEGETATION
         ? vec3(0.0, 1.0, 0.0) : solidSurfaceNormal(int(bufferId0));

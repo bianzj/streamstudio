@@ -29,11 +29,15 @@ from streamjax.io.stream_energy_products import FLUX_NAMES, FLUX_UNITS, FORCING_
 from streamjax.io.stream_inversion import lsct_products, lst_products, window_samples
 from streamjax.io.stream_raster import StreamGrid, dem_orientation, geographic_coordinates, input_path, read_bands, read_field, reference_grid, write_raster
 from streamjax.leaf.photosynthesis import stream_leaf_params
+from streamjax.obs.atmosphere import (atmosphere_state, load_atmosphere_lut, pixel_atmosphere_tables, pixel_optical_toa,
+                                      pixel_thermal_toa)
+from streamjax.obs.band_response import (band_response, band_support_end_nm, optical_band_weights,
+                                         optical_reference_irradiance, parse_srf, read_solar_column)
 from streamjax.obs.terrain_view import terrain_view
 from streamjax.obs.thermal import thermal
 from streamjax.optics.hapke import build_hapke_table
 from streamjax.optics.liberty import liberty_default_parameters, make_liberty_tables
-from streamjax.optics.material import resolve_material
+from streamjax.optics.material import optical_material, resolve_material
 from streamjax.optics.soil import tir
 from streamjax.optics.tables import make_tables
 from streamjax.solve.stream_forward import StreamLight, StreamObservation, _optical_brf, stream_forward
@@ -117,6 +121,8 @@ def _unified_scene(project):
         surface[key] = raster_or_constant(surface.get(key), location.get(key))
     for key in ("vza", "vaa"):
         view[key] = raster_or_constant(view.get(key), observation.get(key, 0.0))
+    # 2026-12-15：engines.stream 的全部字段（含未知字段）原样带入；像元大气只取 engines.stream.atmosphere，
+    # 不回退 shared.atmosphere（三维 configuration.atmosphere，字段含义与范围不同，见 project-unified.js）。
     return {**engine, "name": engine.get("name") or project.get("name"), "surface": surface, "view": view,
             "locationSource": engine.get("locationSource", "georef"),
             "overpass": time.get("overpass") or engine.get("overpass"),
@@ -124,7 +130,7 @@ def _unified_scene(project):
 
 
 def prepare_stream_project(path, *, data_dir=None, classes_path=None, output_dir=None, region=None):
-    """Open a native seproject.json, STREAM v2 config/project or unified Studio v1 project."""
+    """Open a native seproject.json, STREAM v2 config/project or unified Studio v1/v2 project."""
     path = Path(path).resolve()
     if path.is_dir():
         path = next((path / name for name in ("seproject.json", "stream-project.json", "project.json") if (path / name).is_file()),
@@ -146,12 +152,19 @@ def prepare_stream_project(path, *, data_dir=None, classes_path=None, output_dir
             raise ValueError(f"temperature.mode conflicts with modes.{mode}")
         scene = {**selected, "temperature": {**temperature, "mode": temperature_mode},
                  "outputDir": selected.get("outputDir", f"output/{mode}")}
-    elif document.get("format") == "stream-studio-project" and document.get("schemaVersion") == 1:
+    elif document.get("format") == "stream-studio-project" and document.get("schemaVersion") in (1, 2):
+        # 2026-12-15：Studio 现行 UNIFIED_SCHEMA_VERSION = 2（src/renderer/src/project-unified.js）。v1 → v2 的 shared /
+        # engines.stream 结构不变（normalizeUnified 对两者同样规范化），v2 起 engines.stream 原样保留未知字段
+        # （atmosphere、microwave、radar、classTable、skyLongwave …），像元段的大气在 engines.stream.atmosphere，
+        # shared.atmosphere 是三维大气、不用于像元。两版本都经 _unified_scene 读取（engines.stream 全部字段保留）。
         scene = _unified_scene(document)
+    elif document.get("format") == "stream-studio-project" and isinstance(document.get("schemaVersion"), int) \
+            and document["schemaVersion"] > 2:
+        raise ValueError(f"StreamStudio unified project version {document['schemaVersion']} is newer than the supported 2")
     elif document.get("schemaVersion") == 2 and kind in ("stream-image-project", "stream-image-config"):
         scene = document["scene"] if kind == "stream-image-project" else document
     else:
-        raise ValueError("expected a native pixel seproject, STREAM v2 or enabled StreamStudio unified v1 project")
+        raise ValueError("expected a native pixel seproject, STREAM v2 or enabled StreamStudio unified v1/v2 project")
     timestamp = scene.get("overpass")
     if not isinstance(timestamp, str) or not timestamp.endswith("Z"):
         raise ValueError("STREAM overpass must be a UTC timestamp ending in Z")
@@ -184,23 +197,172 @@ def geometric_solar_angles(overpass, latitude, longitude, elevation=None):
                        69.0, 0.0, 15.0, 0.0, xp=np)
 
 
-def _band_spec(scene, key):
+def _band_spec(scene, key, s=None):
     """Return band names, centres and FWHM in nm. STREAM config uses µm for thermal bands and nm for
     optical bands.
     """
+    s = s if s is not None else resolve("st", None, ("st",), "_band_spec")
     record = scene.get(key) or {}
     if not record.get("enabled", False):
         return (), None, None
     bands = tuple(record.get("bands", ()))
-    scale, low, high = (1000.0, 3.0, 20.0) if key == "thermal" else (1.0, 400.0, 2400.0)
-    if not bands or len(bands) > 64 or any(not low <= float(item["center"]) <= high for item in bands):
-        raise ValueError(f"invalid STREAM {key} band centers")
+    # 2026-12-15：光学中心波长 400–2500 nm、≤ 512 个波段，热红外 ≤ 64 个（C++ constants.h kLastOpticalWavelength /
+    # kMaxOpticalBands / kMaxThermalBands，config.cpp readBands）；原先光学 400–2400 nm、两者都 ≤ 64
+    if key == "thermal":
+        scale, low, high, limit = 1000.0, 3.0, 20.0, s["param.spectral.thermal_max_bands"]
+    else:
+        scale, low, high = 1.0, float(s["param.spectral.first_nm"]), float(s["param.spectral.optical_last_nm"])
+        limit = s["param.spectral.optical_max_bands"]
+    if not bands or len(bands) > limit or any(not low <= float(item["center"]) <= high for item in bands):
+        raise ValueError(f"invalid STREAM {key} band centers (1–{limit} bands with centres in {low:g}–{high:g})")
     width = np.asarray([float(item.get("fwhm", 0.0)) for item in bands])
     if not np.all(np.isfinite(width) & (width >= 0.0)):
         raise ValueError(f"invalid STREAM {key} bandwidth")
     names = tuple(str(item.get("name") or f"B{i}") for i, item in enumerate(bands, 1))
     return names, jnp.asarray([scale * float(item["center"]) for item in bands]), jnp.asarray(
         scale * width)
+
+
+def _optical_band_records(scene, names):
+    """2026-12-15：光学波段的中心、FWHM 与可选外部实测 srf（C++ config.cpp:93-116 同一读法）。"""
+    records = []
+    for name, item in zip(names, (scene.get("optical") or {}).get("bands", ()), strict=True):
+        given = item.get("srf") is not None
+        records.append({"name": name, "center": float(item["center"]), "fwhm": float(item.get("fwhm", 0.0)),
+                        "srf_given": given, "srf_pairs": parse_srf(item.get("srf")) if given else []})
+    return records
+
+
+def _optical_weights(records, data_dir, prepared_light, s):
+    """2026-12-15：按 C++ opticalWeights 在宿主上算光学波段权重（外部 srf、或波段伸到 2401–2500 nm 时）。
+
+    参考辐照度与 C++ 一样取数据目录的 Esun_.dat + Esky_.dat（2401–2500 nm 线性到文件的 2500 nm 样本）；EB 工程的数据目录
+    没有这两个文件时用已准备强迫的 1 nm 光谱并告警（尾段保持 2400 nm 值）。网格只在需要时扩到 2101 点。
+    Returns ``(weights [band, wavelength] or None, extended)``; None keeps the original Gaussian path (bit-identical).
+    """
+    last = s["param.spectral.last_nm"]
+    extended = any(band_support_end_nm(band, settings=s) > last for band in records)
+    measured = any(band["srf_given"] for band in records)
+    if not (extended or measured):
+        return None, False
+    try:
+        (sun, sun2500), (sky, sky2500) = (read_solar_column(data_dir / name, settings=s) for name in ("Esun_.dat", "Esky_.dat"))
+    except (OSError, ValueError) as error:
+        if prepared_light is None:
+            raise
+        warnings.warn(f"reference solar spectra for optical band weights are not readable ({error}); the prepared forcing "
+                      "spectra are used and the 2401–2500 nm irradiance stays at its 2400 nm value", UserWarning, stacklevel=3)
+        sun, sky = (np.asarray(value, dtype=np.float32) for value in prepared_light)
+        sun2500 = sky2500 = None
+    irradiance = optical_reference_irradiance(sun, sky, sun2500, sky2500, settings=s)
+    if not extended:
+        irradiance = irradiance[:last - s["param.spectral.first_nm"] + 1]
+    weights, notes = optical_band_weights(records, irradiance, settings=s)
+    for note in notes:
+        warnings.warn(note, UserWarning, stacklevel=3)
+    return weights, extended
+
+
+# 2026-12-15：PROSPECT-D 叶片参数（地类表 leaf.n / cab / cw / cdm / cs / car / anth，car / anth 的别名 cca / cant），
+# 顺序 [N, Cab, Cw, Cdm, Cs, Car, Anth]；缺省同 C++ LeafOptics（car、anth 为 0）。
+_LEAF_DEFAULTS = (1.5, 40.0, 0.015, 0.005, 0.0, 0.0, 0.0)
+
+
+def _class_leaf(optics, code=None):
+    """Class PROSPECT parameters [N, Cab, Cw, Cdm, Cs, Car, Anth] as C++ classes.cpp:425-439 (car > cca > 0)."""
+    values = [float(optics.get(key, value)) for key, value in zip(("n", "cab", "cw", "cdm", "cs"), _LEAF_DEFAULTS)]
+    for key, alias in (("car", "cca"), ("anth", "cant")):
+        raw = optics.get(key) if optics.get(key) is not None else optics.get(alias, 0.0)
+        try:
+            value = float(0.0 if raw is None else raw)
+        except (TypeError, ValueError):
+            value = float("nan")
+        if not (np.isfinite(value) and value >= 0.0):
+            # C++ 对负值报错；这里健壮优先：按 0 计并告警
+            warnings.warn(f"class {code} leaf.{key} = {raw!r} must be a non-negative number; 0 is used", UserWarning, stacklevel=3)
+            value = 0.0
+        values.append(value)
+    return values
+
+
+# 2026-12-15：逐像元叶片参数（C++ image.cpp:834-906）：取值范围与量化步长（Cab、Cw、Cdm、N、Car、Anth 的顺序）。
+_PIXEL_LEAF_FIELDS = (("cab", None, 1, 0.0, 150.0, 0.5), ("cw", None, 2, 1e-5, 0.1, 2e-4), ("cdm", None, 3, 1e-5, 0.1, 1e-4),
+                      ("leafN", None, 0, 1.0, 4.0, 0.02), ("car", "cca", 5, 0.0, 60.0, 0.25), ("anth", "cant", 6, 0.0, 30.0, 0.1))
+_MAX_LEAF_VARIANTS = 60000
+
+
+def _field_present(field):
+    """C++ InputField::present(): a raster file or a constant value."""
+    if not isinstance(field, dict):
+        return False
+    return bool(field.get("file")) and field.get("mode") != "value" or field.get("value") is not None
+
+
+def _pixel_leaf_parameters(fields, read, code, classes, liberty_codes):
+    """Per-pixel PROSPECT-D parameters by class, quantized as C++ image.cpp:834-906.
+
+    Returns ``{class code: (pixels, 7) array}`` for classes with at least one overridden pixel. Pixels without a
+    finite override keep the class parameters; overridden ones are clamped to the valid range and quantized with
+    the native steps (doubled while the window has more than 60000 distinct combinations).
+    """
+    rasters = {}
+    for key, alias, column, low, high, _ in _PIXEL_LEAF_FIELDS:
+        field = fields.get(key) if _field_present(fields.get(key)) else (fields.get(alias) if alias else None)
+        if _field_present(field):
+            rasters[column] = np.asarray(read(field, f"per-pixel leaf {key}"), dtype=np.float64).ravel()
+    if not rasters:
+        return {}
+    flat_code = np.asarray(code).ravel()
+    vegetation = {int(item["code"]): _class_leaf(item.get("leaf") or {}, item["code"]) for item in classes
+                  if item.get("surface", "vegetation") == "vegetation" and int(item["code"]) not in liberty_codes}
+    pixels = np.flatnonzero(np.isin(flat_code, list(vegetation)))
+    base = np.asarray([vegetation[int(c)] for c in flat_code[pixels]], dtype=np.float64).reshape(-1, 7)
+    values = base.astype(np.float32)
+    overridden = np.zeros(pixels.size, dtype=bool)
+    clamped = 0
+    f32 = np.float32
+    for key, _, column, low, high, _ in _PIXEL_LEAF_FIELDS:
+        if column not in rasters:
+            continue
+        raw = rasters[column][pixels]
+        given = np.isfinite(raw)
+        value = raw.astype(f32)
+        outside = given & ((value < f32(low)) | (value > f32(high)))
+        clamped += int(np.count_nonzero(outside))
+        values[given, column] = np.clip(value[given], f32(low), f32(high))
+        overridden |= given
+    if not np.any(overridden):
+        return {}
+    columns = [item[2] for item in _PIXEL_LEAF_FIELDS]
+    bounds = np.asarray([(item[3], item[4]) for item in _PIXEL_LEAF_FIELDS])
+    steps = np.asarray([item[5] for item in _PIXEL_LEAF_FIELDS])
+    chosen = values[overridden][:, columns].astype(np.float64)
+    for _ in range(10):
+        keys = np.floor(chosen / steps + 0.5)                       # std::llround（非负值）
+        count = len(np.unique(np.column_stack((flat_code[pixels][overridden], keys)), axis=0))
+        last_steps = steps.copy()
+        if count <= _MAX_LEAF_VARIANTS:
+            break
+        steps = steps * 2.0
+    quantized = np.clip(keys * last_steps, bounds[:, 0], bounds[:, 1]).astype(f32)
+    result = base.copy()
+    rows = np.flatnonzero(overridden)
+    for k, column in enumerate(columns):
+        result[rows, column] = quantized[:, k].astype(np.float64)
+    if clamped:
+        warnings.warn(f"{clamped} per-pixel leaf parameter value(s) outside Cab 0–150, Car 0–60, Anth 0–30, Cw / Cdm 1e-5–0.1, "
+                      "N 1–4 were clamped", UserWarning, stacklevel=3)
+    if steps[0] > 0.5:
+        warnings.warn(f"too many per-pixel leaf parameter combinations; quantization widened to Cab {steps[0]:.2f}, "
+                      f"Cw {steps[1]:.5f}, Cdm {steps[2]:.5f}, N {steps[3]:.3f}, Car {steps[4]:.2f}, Anth {steps[5]:.2f}",
+                      UserWarning, stacklevel=3)
+    output = {}
+    for igbp in np.unique(flat_code[pixels][overridden]):
+        members = flat_code[pixels] == igbp
+        table = np.tile(np.asarray(vegetation[int(igbp)], dtype=np.float64), (flat_code.size, 1))
+        table[pixels[members]] = result[members]
+        output[int(igbp)] = table
+    return output
 
 
 def _deep_soil_temperature(energy, s):
@@ -349,8 +511,10 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
         fixed_soil_resistance=float((energy.get("soilResistance") or {}).get("value", ground.get("surfaceResistance", s["param.soil.fixed_resistance"]))
                                     if soil else ground.get("surfaceResistance", s["param.soil.fixed_resistance"])), is_soil=soil,
         deep_soil_temperature=_deep_soil_temperature(energy, s) if eb else float("nan"))
-    leaf_optics = jnp.asarray([float(optics.get(key, value)) for key, value in zip(
-        ("n", "cab", "cw", "cdm", "cs"), (1.5, 40.0, 0.015, 0.005, 0.0), strict=True)])
+    # 2026-12-15：PROSPECT-D Car / Anth（地类表 leaf.car / anth，别名 cca / cant）；两者为 0 时仍传 5 参数（与原结果逐位一致，
+    # C++ leaf_optics 在 car = anth = 0 时也不参与运算）
+    leaf_values = _class_leaf(optics, item.get("code"))
+    leaf_optics = jnp.asarray(leaf_values if leaf_values[5] > 0.0 or leaf_values[6] > 0.0 else leaf_values[:5])
     return (surface, leaf_optics, emissivity, float(canopy.get("hotspot", c["hotspot"])),
             float(ground.get("reflectance", c["flat_ground_reflectance"])), s)
 
@@ -434,12 +598,13 @@ def _layout(project, read, solar_angles):
     terrain = surface.get("terrain") or {}
     terrain_mode = terrain.get("mode", "none")
     # 2026-12-08: the engine accepts per-pixel vegetation parameters (surface.cab / cw / cdm / leafN / vcmax /
-    # vegetationHeight) and a user class table (scene.classTable). StreamJAX keeps the built-in class parameters; the
-    # engine's own inversion and assimilation operators do the same, so only say so.
-    ignored = [key for key in ("cab", "cw", "cdm", "leafN", "vcmax", "vegetationHeight") if surface.get(key)]
+    # vegetationHeight) and a user class table (scene.classTable).
+    # 2026-12-15：逐像元叶片参数 cab / cw / cdm / leafN / car / anth（别名 cca / cant）已接入（_pixel_leaf_parameters，
+    # 同 C++ image.cpp 的范围与量化）；vcmax、vegetationHeight 与 classTable 仍未用，只告警。
+    ignored = [key for key in ("vcmax", "vegetationHeight") if surface.get(key)]
     if ignored or scene.get("classTable"):
         warnings.warn("per-pixel vegetation parameters (" + ", ".join(ignored or ["-"]) + ") and scene.classTable are not "
-                      "used by StreamJAX; the built-in class parameters are used, as in the engine's inversion and assimilation",
+                      "used by StreamJAX; the built-in class parameters are used for them",
                       stacklevel=2)
     if terrain_mode in ("facet", "composite"):
         slope, aspect = dem_orientation(surface.get("dem"), grid, project.path.parent, lat)
@@ -622,8 +787,8 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     code = np.where(code_ok, np.floor(np.where(code_ok, code, 0.0) + 0.5), -1).astype(np.int16)
     lai = read(fields.get("lai"), "LAI")
     geometry, terrain, terrain_mode, end_fraction, location = _layout(project, read, solar_angles)
-    optical_names, wave_optical, optical_width = _band_spec(scene, "optical")
-    thermal_names, wave_thermal, _ = _band_spec(scene, "thermal")
+    optical_names, wave_optical, optical_width = _band_spec(scene, "optical", s)
+    thermal_names, wave_thermal, _ = _band_spec(scene, "thermal", s)
     inversion, inversion_options, inverse_inputs = _inversion_config(scene, geometry, read, s)
     prior_sd = inversion_options.get("prior") or {}
     analysis_fields = None if assimilation_kind == "none" else read_assimilation(project, assimilation, len(thermal_names), len(optical_names), geometry)
@@ -679,6 +844,22 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
             raise ValueError("STREAM solar spectra need one value per native 1 nm sample")
     else:
         tables = spectra = None
+    # 2026-12-15：光学波段的外部实测 srf 与 400–2500 nm 成像网格。只有 srf 或波段伸到 2400 nm 以外时才改用宿主预算的权重
+    # （C++ opticalWeights）与外延系数表；其余情况沿用原高斯路径，400–2400 nm 结果逐位不变。
+    optical_records = _optical_band_records(scene, optical_names) if optical_names else []
+    optical_weights, extended_grid = (_optical_weights(optical_records, project.data_dir,
+                                                       prepared_forcing.light[2:] if eb else None, s)
+                                      if optical_records else (None, False))
+    optical_tables = (make_tables(project.data_dir / "optipar_new.csv", variant="st", settings=s, optical_grid=True)
+                      if extended_grid else None)
+    imaging_weights = None if optical_weights is None else jnp.asarray(optical_weights)
+
+    def imaging_material(leaf, soil_params, moisture, cls, liberty_tables, ground_kind, ground_r):
+        """2026-12-15：成像用叶片 / 地面光谱：2401–2500 nm 波段用外延表，否则原 2001 点光谱。"""
+        build = resolve_material if optical_tables is None else optical_material
+        return build(leaf, soil_params, tables if optical_tables is None else optical_tables, ground_kind=ground_kind,
+                     ground_reflectance=ground_r, soil_moisture=moisture, width=1, mode=mode, settings=cls,
+                     liberty_tables=liberty_tables)
     if eb:
         weather, air, hourly, skin, horizontal = _weather(prepared_forcing, grid, project.overpass)
         weather = _fill_longwave(weather, s)
@@ -774,6 +955,16 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                     & np.isfinite(view_a) & (np.abs(view_a) <= 360.0))
     eligible_lai = np.isfinite(lai) & (lai >= 0.0) & (lai <= s["param.class_defaults.lai_max"])
     needle_defaults = needle_tables = None
+    # 2026-12-15：逐像元 PROSPECT-D 叶片参数（surface.cab / cw / cdm / leafN / car / anth，别名 cca / cant），按 C++ 同一范围与
+    # 量化生成每个植被地类的逐像元参数表；只用于正向成像与能量平衡（含 EB 同化背景与重解），反演与 RT 同化的观测算子按地类参数。
+    pixel_leaf_tables = {}
+    if tables is not None:
+        pixel_leaf_tables = _pixel_leaf_parameters(fields, read, code, classes["classes"],
+                                                   (1, 3) if needle_leaf_model == "Liberty" else ())
+        if pixel_leaf_tables and (inversion != "none" or (analysis_fields is not None and not eb)):
+            warnings.warn("per-pixel leaf parameters are used for forward imaging and the energy balance (including the EB "
+                          "assimilation background and re-solve); retrievals and RT assimilation operators keep the class "
+                          "parameters", UserWarning, stacklevel=2)
     for item in classes["classes"]:
         kind = item.get("surface", "vegetation")
         igbp = int(item["code"])
@@ -805,7 +996,10 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         use_table = surface.is_soil and use_hapke and bool(thermal_names or inverse_inputs is not None or assimilation_kind != "none")
         hapke = build_hapke_table(surface.soil_emissivity, roughness=roughness, wet_emissivity=wet, settings=cls) if use_table else None
         local_eb = eb and not water
-        leaves = common + ((*weather, air, hourly, partition_limited) if local_eb else ())
+        pixel_leaf = pixel_leaf_tables.get(igbp) if kind == "vegetation" and liberty_tables is None else None
+        class_leaf = leaf_optics
+        leaves = common + ((pixel_leaf.reshape(grid.shape + (7,)),) if pixel_leaf is not None else ()) + (
+            (*weather, air, hourly, partition_limited) if local_eb else ())
         if inverse_inputs is not None:
             leaves += (inverse_inputs[2],)
         analyze = analysis_fields is not None and kind == "vegetation"
@@ -842,6 +1036,11 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
 
         def solve(leaf_area, moisture, sza, saa, vza, vaa, slope, aspect, density, down, fd, initial_t, *extra):
             down, down_air = down[0], down[1]   # 2026-12-09 方法选项（决定 #5）：(L↓, 过境气温)
+            # 2026-12-15：有逐像元叶片参数时取该像元的 [N, Cab, Cw, Cdm, Cs, Car, Anth]，否则地类常数（原路径）
+            if pixel_leaf is not None:
+                leaf_params, extra = extra[0], extra[1:]
+            else:
+                leaf_params = class_leaf
             if analyze:
                 obs_y, obs_sigma, obs_qa, obs_cov, obs_z, obs_a = extra[-6:]
                 extra = extra[:-6]
@@ -851,7 +1050,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
             m = jnp.where(jnp.isfinite(moisture), jnp.clip(moisture, 0.0, 1.0), moisture_default)
             imaging = StreamObservation(sza, saa, view_z, view_a, optical_centers_nm=wave_optical,
                                         optical_fwhm_nm=0.0 if optical_width is None else optical_width,
-                                        optical_diffuse_fraction=fd, hotspot=hotspot)
+                                        optical_diffuse_fraction=fd, hotspot=hotspot, optical_weights=imaging_weights)
             empty = jnp.empty((0,))
             background_fluxes = node_converged = empty
             reflectance = empty
@@ -860,11 +1059,11 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                 forcing = StreamForcing(*extra[:7], dt=0.0)
                 light = StreamLight(extra[7], extra[8], *spectra)
                 candidate = surface._replace(lai=leaf_area, soil_moisture=m)
-                result = stream_forward(prepared_forcing.schedule, candidate, forcing, light, tables, leaf_optics, imaging,
+                result = stream_forward(prepared_forcing.schedule, candidate, forcing, light, tables, leaf_params, imaging,
                                         soil_optics=soil_optics, ground_kind=ground_kind, ground_reflectance=ground_r,
                                         wet_soil_emissivity=wet, hourly_temperatures=extra[10],
                                         initial_air_temperature=extra[9], bin_width=bin_width, mode=mode, settings=cls,
-                                        liberty_tables=liberty_tables)
+                                        liberty_tables=liberty_tables, optical_tables=optical_tables)
                 initial_t = result.temperature
                 initial_t = initial_t.at[2:].set(jnp.where(leaf_area > 0., initial_t[2:], jnp.nan))
                 diagnostic = result.nodes.diagnostics
@@ -876,12 +1075,13 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
             elif optical_names:
                 reflectance = jnp.full(wave_optical.shape, jnp.nan)
                 if not water:
-                    material = resolve_material(leaf_optics, soil_optics, tables, ground_kind=ground_kind,
-                                                ground_reflectance=ground_r, soil_moisture=m, width=1, mode=mode,
-                                                settings=cls, liberty_tables=liberty_tables)
+                    material = imaging_material(leaf_params, soil_optics, m, cls, liberty_tables, ground_kind, ground_r)
                     reflectance = _optical_brf(imaging, leaf_area, material, spectra[0] + spectra[1], fd, cls)
                     if surface.is_soil:
                         reflectance = jnp.where(jnp.isfinite(moisture), reflectance, jnp.nan)
+                    # 2026-12-15：RT 同化的观测算子按地类叶片参数（C++ 同）；没有逐像元参数时与成像光谱相同
+                    operator_material = material if pixel_leaf is None else imaging_material(
+                        class_leaf, soil_optics, m, cls, liberty_tables, ground_kind, ground_r)
             soil_emissivity = (tir(m, dry_emissivity=surface.soil_emissivity, wet_emissivity=wet, variant="st", settings=cls)
                                if surface.is_soil and hapke is None else surface.soil_emissivity)
             physical_soil = None if hapke is not None else soil_emissivity
@@ -945,12 +1145,13 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
 
                 state = None
                 if local_eb:
-                    base = energy_operator(prepared_forcing.schedule, candidate, forcing, light, tables, leaf_optics,
+                    base = energy_operator(prepared_forcing.schedule, candidate, forcing, light, tables, leaf_params,
                                            imaging, history="trajectory", linearization="native_frozen",
                                            channels=("components","reflectance") if optical_analysis else ("components",),
                                            soil_optics=soil_optics, ground_kind=ground_kind, ground_reflectance=ground_r,
                                            wet_soil_emissivity=wet, initial_air_temperature=extra[9], hourly_temperatures=extra[10],
-                                           bin_width=bin_width, settings=cls, liberty_tables=liberty_tables)
+                                           bin_width=bin_width, settings=cls, liberty_tables=liberty_tables,
+                                           optical_tables=optical_tables)
                     def predict(control):
                         solved = base.predict_state(control)
                         yhat = thermal_prediction(solved.temperature, control[2], control[0])
@@ -968,7 +1169,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                         area = control[4] if optical_analysis else prior_lai
                         yhat = thermal_prediction(control[:4], area, prior_m)
                         if optical_analysis:
-                            optical = _optical_brf(imaging, area, material, spectra[0]+spectra[1], fd, cls)
+                            optical = _optical_brf(imaging, area, operator_material, spectra[0]+spectra[1], fd, cls)
                             yhat = jnp.concatenate((yhat, optical))
                         return yhat
                     parameters = COMPONENTS + (ENERGY_CONTROLS[-1],) if optical_analysis else COMPONENTS
@@ -987,9 +1188,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                 if optical_analysis:
                     leaf_area = jnp.where(accepted, analysis.fit.analysis[-1], prior_lai)
                 if optical_names and (optical_analysis or local_eb):
-                    analyzed_material = resolve_material(leaf_optics, soil_optics, tables, ground_kind=ground_kind,
-                                                         ground_reflectance=ground_r, soil_moisture=m, width=1,
-                                                         mode=mode, settings=cls, liberty_tables=liberty_tables)
+                    analyzed_material = imaging_material(leaf_params, soil_optics, m, cls, liberty_tables, ground_kind, ground_r)
                     revised = _optical_brf(imaging, leaf_area, analyzed_material, spectra[0]+spectra[1], fd, cls)
                     reflectance = jnp.where(accepted, revised, reflectance)
             bt, direct_lst = empty, empty
@@ -1038,8 +1237,82 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
             metadata["exceeded_nodes"] = ",".join(str(int(item)) for item in exceeded)
         metadata["convergence_status"] = "warning" if exceeded.size or np.any(failures >= 0.01) else "passed"
         metadata["max_node_unconverged_fraction"] = str(float(failures.max()))
+    # 2026-12-15：atmosphere.enabled 时在 TOC 产品之外输出像元 TOA（C++ image.cpp “大气 TOA”段，用户认可的近似口径）
+    toa_weights = None
+    if optical_names and _pixel_atmosphere_enabled(scene):
+        toa_weights = optical_weights if optical_weights is not None else np.asarray(
+            band_response(wave_optical, optical_width, spectra[0] + spectra[1], settings=s))
+    _pixel_toa(project, scene, s, allocate, metadata, optical_names, toa_weights, brf, thermal_names, wave_thermal,
+               brightness, solar_output[:, 0], np.ravel(geometry[2]))
     shaped = {name: item._replace(values=item.values.reshape(grid.shape + (len(item.bands),))) for name, item in products.items()}
     return StreamRasterProducts(project, shaped, metadata)
+
+
+def _pixel_atmosphere_enabled(scene):
+    config = scene.get("atmosphere")
+    return isinstance(config, dict) and bool(config.get("enabled", False))
+
+
+def _atmosphere_lut_path(config, project):
+    """LUT file: atmosphere.lutFile (relative to the project) or the C++ search list (image.cpp:2656-2668)."""
+    if config.get("lutFile"):
+        return input_path(config["lutFile"], project.path.parent)
+    repository = Path(__file__).resolve().parents[4]
+    candidates = (project.data_dir / "simple_modtran_lut.bin",
+                  project.data_dir.parent / "assets" / "atmosphere" / "simple_modtran_lut.bin",
+                  repository / "assets" / "atmosphere" / "simple_modtran_lut.bin")
+    return next((item for item in candidates if item.is_file()), None)
+
+
+def _pixel_toa(project, scene, s, allocate, metadata, optical_names, optical_weights, toc_reflectance, thermal_names,
+               thermal_wavelength_nm, toc_brightness, sun_zenith, view_zenith):
+    """2026-12-15：像元 TOA 产品（optical_toa_reflectance、tir_toa_brightness_temperature），C++ image.cpp:2652-2806。
+
+    光学 TOA = TOC · T_down(SZA，表的最高高度格点 = 整层) · T_up(VZA，传感器高度)，透过率按波段权重平均；热红外 TOA 亮温 =
+    invPlanck(B(T_toc)·T_up + L_path)；中心波长超出 350–14000 nm 的热红外波段记 NaN 并告警。LUT 不可用或 model / aerosol
+    不在表中时整体跳过（只保留 TOC）并告警。
+    """
+    metadata["atmosphere"] = "none (top-of-canopy)"
+    if not _pixel_atmosphere_enabled(scene) or not (optical_names or thermal_names):
+        return
+    config = scene["atmosphere"]
+    p = s.section("param.atmosphere")
+    model, aerosol = config.get("model") or p["model_default"], config.get("aerosol") or p["aerosol_default"]
+    water_vapor, visibility = atmosphere_state(config, settings=s)
+    try:
+        altitude = max(0.0, float(config.get("sensorAltitude", p["sensor_altitude_default_m"])))
+    except (TypeError, ValueError):
+        warnings.warn(f"atmosphere.sensorAltitude = {config.get('sensorAltitude')!r} is not a number; "
+                      f"{p['sensor_altitude_default_m']:g} m is used", UserWarning, stacklevel=3)
+        altitude = float(p["sensor_altitude_default_m"])
+    path = _atmosphere_lut_path(config, project)
+    lut = None if path is None else load_atmosphere_lut(path, model=model, aerosol=aerosol, settings=s)
+    if lut is None:
+        warnings.warn(f"atmosphere LUT {path or '(not found)'} is unavailable or has no model {model!r} / aerosol {aerosol!r}; "
+                      "TOA products are skipped and the top-of-canopy products are kept", UserWarning, stacklevel=3)
+        return
+    thermal = np.asarray(thermal_wavelength_nm if thermal_names else (), dtype=float)
+    tables = pixel_atmosphere_tables(lut, optical_weights if optical_names else None, thermal, sensor_altitude_m=altitude,
+                                     water_vapor_cm=water_vapor, visibility_km=visibility, settings=s)
+    if altitude / 1000.0 > float(np.asarray(lut.altitude_km)[-1]) + 1e-9:
+        metadata["atmosphere_note"] = (f"sensor altitude {altitude / 1000.0:.1f} km is above the LUT top "
+                                       f"{tables.upward_top_km:.1f} km; the upward path uses the top node")
+    if optical_names:
+        allocate("optical_toa_reflectance", optical_names, "1")[:] = np.asarray(
+            pixel_optical_toa(toc_reflectance, sun_zenith, view_zenith, tables), dtype=np.float32)
+    if thermal_names:
+        uncovered = [name for name, ok in zip(thermal_names, tables.thermal_covered) if not ok]
+        if uncovered:
+            warnings.warn("thermal band(s) " + ", ".join(uncovered) + " lie outside the atmosphere LUT range (350–14000 nm); "
+                          "their TOA brightness temperatures are NaN", UserWarning, stacklevel=3)
+        allocate("tir_toa_brightness_temperature", thermal_names, "K")[:] = np.asarray(
+            pixel_thermal_toa(toc_brightness, view_zenith, thermal, tables, settings=s), dtype=np.float32)
+    metadata.update({"atmosphere": "modtran-lut (TOC + TOA)", "atmosphere_model": model, "atmosphere_aerosol": aerosol,
+                     "atmosphere_water_vapor": f"{water_vapor:g}", "atmosphere_visibility": f"{visibility:g}",
+                     "atmosphere_sensor_altitude": f"{altitude:g}", "atmosphere_lut": str(path),
+                     "atmosphere_optical_model": "modtran-lut-two-way-transmittance (approximate: no path reflectance / "
+                                                 "spherical albedo)",
+                     "atmosphere_thermal_model": "modtran-lut-transmittance-and-path-radiance"})
 
 
 def write_stream_geotiffs(result: StreamRasterProducts, output_dir=None, *, crop=False, overwrite=False):

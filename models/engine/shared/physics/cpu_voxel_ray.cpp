@@ -21,10 +21,9 @@ std::int64_t blockStart(int coordinate, std::int64_t dimension)
     return coordinate - remainder - (remainder < 0 ? dimension : 0);
 }
 
-} // namespace
-
-std::optional<OccupiedVoxelHit> traceOccupiedVoxel(const nanovdb::Int32Grid& grid, const IndexRay& ray,
-                                                  int ignoredIndex)
+template<bool firstHit>
+std::optional<OccupiedVoxelHit> walk(const nanovdb::Int32Grid& grid, const IndexRay& ray,
+                                     int ignoredIndex, void* context, SegmentVisitor visit)
 {
     const auto& bounds = grid.indexBBox();
     if (bounds.empty() || !std::isfinite(ray.minTime) || !(ray.minTime < ray.maxTime)) return std::nullopt;
@@ -68,12 +67,14 @@ std::optional<OccupiedVoxelHit> traceOccupiedVoxel(const nanovdb::Int32Grid& gri
     auto access = grid.getAccessor();
     while (time < limit) {
         const int index = access.getValue(coordinate);
-        if (index >= 0 && index != ignoredIndex) {
-            const int normalSign = entryAxis < 0 ? 0 : ray.direction[entryAxis] > 0 ? -1 : 1;
-            return OccupiedVoxelHit{index, coordinate, time, entryAxis, normalSign};
+        const int normalSign = entryAxis < 0 ? 0 : ray.direction[entryAxis] > 0 ? -1 : 1;
+        if constexpr (firstHit) {
+            if (index >= 0 && index != ignoredIndex)
+                return OccupiedVoxelHit{index, coordinate, time, entryAxis, normalSign};
         }
-
-        const auto dimension = static_cast<std::int64_t>(access.getDim(coordinate, ray));
+        const int entered = entryAxis;
+        // Even a uniform occupied NanoVDB tile must be integrated cell by cell.
+        const auto dimension = !firstHit && index >= 0 ? std::int64_t{1} : static_cast<std::int64_t>(access.getDim(coordinate, ray));
         std::array<std::int64_t, 3> planes{};
         std::array<double, 3> crossings{};
         crossings.fill(infinity);
@@ -88,6 +89,10 @@ std::optional<OccupiedVoxelHit> traceOccupiedVoxel(const nanovdb::Int32Grid& gri
                 next = crossings[axis];
                 entryAxis = axis;
             }
+        }
+        if constexpr (!firstHit) {
+            if (index >= 0 && next > time && !visit(context, {index, coordinate, time, entered, normalSign}, next))
+                return std::nullopt;
         }
         if (entryAxis < 0) break;
 
@@ -107,6 +112,20 @@ std::optional<OccupiedVoxelHit> traceOccupiedVoxel(const nanovdb::Int32Grid& gri
         }
     }
     return std::nullopt;
+}
+
+} // namespace
+
+std::optional<OccupiedVoxelHit> traceOccupiedVoxel(const nanovdb::Int32Grid& grid, const IndexRay& ray,
+                                                  int ignoredIndex)
+{
+    return walk<true>(grid, ray, ignoredIndex, nullptr, nullptr);
+}
+
+void visitVoxelSegments(const nanovdb::Int32Grid& grid, const IndexRay& ray,
+                        void* context, SegmentVisitor visit)
+{
+    if (visit) walk<false>(grid, ray, -1, context, visit);
 }
 
 } // namespace histream::voxelrt

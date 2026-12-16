@@ -22,6 +22,7 @@
 #include "command.h"
 #include "../shared/histream/vkcheck.h"
 #include "../shared/geometry/voxelflags.h"
+#include "../shared/geometry/voxellimits.h"
 
 #include <algorithm>
 #include <array>
@@ -72,7 +73,7 @@ bool Command::create(std::shared_ptr<VoxelrtIO> &modelio){
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     vkCheck(vkCreateFence(modelio->m_device, &fci, nullptr, &modelio->m_fence), "vkCreateFence");
     // vkWaitForFences(modelio->m_device, 1, &(modelio->m_fence), VK_TRUE, UINT64_MAX);
-    vkResetFences(modelio->m_device, 1,  &(modelio->m_fence));
+    vkCheck(vkResetFences(modelio->m_device, 1, &modelio->m_fence), "voxelrt vkResetFences");
 
     // Here 4 means number of pipelines + 1
     modelio->m_semaphores.resize(modelio->n_pipeline+1);
@@ -99,8 +100,8 @@ bool Command::runRT(std::shared_ptr<VoxelrtIO> &modelio, bool reuseTransport){
 
     glm::ivec3 voxelSize2D = glm::ivec3((modelio->setting.imageSize.x + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY,
                                         (modelio->setting.imageSize.y + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY, 1);
-    glm::ivec3 voxelSize1D = glm::ivec3((modelio->n_voxel + (GROUP_SIZEX - 1)) / GROUP_SIZEX, 1, 1);
-    // DEFERRED[中] GPU同步: 1D 派发组数 = n_voxel/64，超过 maxComputeWorkGroupCount[0]（规范最小值 65535，部分 AMD/Intel 驱动即为 65535）时 vkCmdDispatch 属未定义行为，即 >4.19M 体元的场景在这些 GPU 上失败；建议：查询限制并拆成 2D 派发或分批 + 偏移推送常量（runRTAccelerated 同理）。
+    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
+    const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
     auto & descSet = modelio->m_descSet;
     auto & setting = modelio->setting;
 
@@ -160,8 +161,8 @@ bool Command::runRTAccelerated(std::shared_ptr<VoxelrtIO>& modelio,
         (modelio->setting.imageSize.x + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY,
         (modelio->setting.imageSize.y + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY,
         1);
-    const glm::ivec3 voxelSize1D(
-        (modelio->n_voxel + (GROUP_SIZEX - 1)) / GROUP_SIZEX, 1, 1);
+    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
+    const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
 
     // 步骤 1：复用上次的传输结果，只做成像。
     if (reuseTransport) {
@@ -198,7 +199,7 @@ bool Command::runRTAccelerated(std::shared_ptr<VoxelrtIO>& modelio,
         vkCmdDispatch(commandBuffer, voxelSize1D.x,
                       voxelSize1D.y, voxelSize1D.z);
 
-        vkEndCommandBuffer(commandBuffer);
+        vkCheck(vkEndCommandBuffer(commandBuffer), "VoxelRT accelerated vkEndCommandBuffer");
         VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &commandBuffer;
@@ -259,7 +260,7 @@ void Command::submit(std::shared_ptr<VoxelrtIO> &modelio, VoxelRTStage stage, gl
     // submitInfoCompute.pSignalSemaphores = outSemaphore.has_value() ? &outSemaphore.value() : & semaphores[m_currentSemaphore];
 
 
-    vkEndCommandBuffer(cmdBuf);
+    vkCheck(vkEndCommandBuffer(cmdBuf), "voxelrt vkEndCommandBuffer");
     vkCheck(vkQueueSubmit( modelio->m_queue, 1, &submitInfoCompute,  modelio->m_fence), "VoxelRT vkQueueSubmit");
     m_currentSemaphore++;
 }
@@ -291,7 +292,7 @@ void Command::waitFence(std::shared_ptr<VoxelrtIO> &modelio)
 {
     vkCheck(vkWaitForFences(modelio->m_device, 1, &(modelio->m_fence), VK_TRUE, UINT64_MAX), "VoxelRT GPU execution");
     endRtPass();
-    vkResetFences(modelio->m_device, 1,  &(modelio->m_fence));
+    vkCheck(vkResetFences(modelio->m_device, 1, &modelio->m_fence), "voxelrt vkResetFences");
     modelio->m_genCmdBuf.destroy(m_inFlight);
     m_inFlight.clear();
 }

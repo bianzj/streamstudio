@@ -197,7 +197,7 @@ def unpack_archive(archive: str | Path, output_directory: str | Path) -> Path:
     return products[0] if products else destination
 
 
-def _read_netcdf(path: Path, variable_name: str) -> np.ndarray:
+def _read_netcdf(path: Path, variable_name: str, *, fill_value: float | int | None = None) -> np.ndarray:
     try:
         from netCDF4 import Dataset
     except ModuleNotFoundError as error:
@@ -211,7 +211,11 @@ def _read_netcdf(path: Path, variable_name: str) -> np.ndarray:
             raise KeyError(f"{variable_name!r} is missing from {path.name}")
         value = dataset.variables[variable_name][:]
     if np.ma.isMaskedArray(value):
-        return np.asarray(value.filled(np.nan))
+        if fill_value is None:
+            if np.issubdtype(value.dtype, np.floating):
+                return np.asarray(value.filled(np.nan))
+            return np.asarray(value.filled(0))
+        return np.asarray(value.filled(fill_value))
     return np.asarray(value)
 
 
@@ -267,7 +271,7 @@ def extract_native_product(
         product / f"geometry_{tie_suffix}.nc", f"sat_zenith_{tie_suffix}"
     ).astype(float)
     cloud_flags = _read_netcdf(
-        product / f"flags_{image_suffix}.nc", f"cloud_{image_suffix}"
+        product / f"flags_{image_suffix}.nc", f"cloud_{image_suffix}", fill_value=1
     )
     start_time, end_time = _coverage_from_name(product.name)
     result = SlstrExtractedProduct(
@@ -286,11 +290,31 @@ def extract_native_product(
     return result
 
 
+def _crop_tie_grid_for_view(tie: np.ndarray, view: str) -> np.ndarray:
+    from .slstr_grid import (
+        adjust_xmax_n_g,
+        adjust_xmax_o_g,
+        adjust_xmin_n_g,
+        adjust_xmin_o_g,
+    )
+
+    array = np.asarray(tie, dtype=float)
+    # 原生 SLSTR 切点网格固定为 130 列，而 1 km 天底 / 倾斜影像仅覆盖其中的子列范围
+    # （slstr_grid: 天底 0–95，倾斜 36–94）；未裁剪直接拉伸会导致幅宽 VZA 错位。
+    if array.ndim == 2 and array.shape[1] == 130:
+        if view == "nadir":
+            return array[:, adjust_xmin_n_g:adjust_xmax_n_g]
+        if view == "oblique":
+            return array[:, adjust_xmin_o_g:adjust_xmax_o_g]
+    return array
+
+
 def reconstruct_product(item: SlstrExtractedProduct) -> SlstrDataProduct:
     """Align geolocation, cloud and tie-point geometry to the thermal grid."""
 
     item.validate()
     shape = np.asarray(item.bt8_k).shape
+    tie_vza = _crop_tie_grid_for_view(item.view_zenith_tie_deg, item.view)
     result = SlstrDataProduct(
         source_product=item.source_product,
         view=item.view,
@@ -298,7 +322,7 @@ def reconstruct_product(item: SlstrExtractedProduct) -> SlstrDataProduct:
         end_time=item.end_time,
         bt8_k=np.asarray(item.bt8_k, dtype=float),
         bt9_k=np.asarray(item.bt9_k, dtype=float),
-        view_zenith_deg=_resize_nearest(item.view_zenith_tie_deg, shape).astype(float),
+        view_zenith_deg=_resize_nearest(tie_vza, shape).astype(float),
         latitude_deg=_resize_nearest(item.latitude_native_deg, shape).astype(float),
         longitude_deg=_resize_nearest(item.longitude_native_deg, shape).astype(float),
         cloud_mask=_resize_nearest(item.cloud_native, shape) != 0,

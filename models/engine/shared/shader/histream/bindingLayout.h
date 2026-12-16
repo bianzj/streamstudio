@@ -121,6 +121,8 @@ layout(push_constant) uniform _RtxState
 // Soil method-1 sum-of-exponentials history: SOIL_MEMORY_MODES (sunlit, shaded)
 // pairs per voxel; a single element unless some soil set uses it.
 #define B_SOILMEMORY 41
+// 2026-12-16：逐体元 Vcmax 倍数（control.voxelSensitivity 的 vcmax 组；未配置时为单个 1 占位，> 0 且 ≠ 1 才生效）。
+#define B_VCMAXSCALE 42
 
 // binding 0-4（2026-11-25 按当前 #define 更正分组注释，下同）
 layout(binding = B_SPECTRAL) buffer _bufferOPTICAL { SpectralMaterial specMaterials[]; }; // --
@@ -178,6 +180,7 @@ layout(binding = B_FLUID_PARAMETERS) uniform FLUIDPARAMS{FluidParameters fluidPa
 // VoxelHex 体元数据缓冲（具体含义待核对）。
 layout(binding = B_HEX) buffer _bufferHex { VoxelHex voxelHexs[]; };
 layout(binding = B_SOILMEMORY) buffer _bufferSoilMemory { vec2 soilMemories[]; };
+layout(binding = B_VCMAXSCALE) buffer _bufferVcmaxScale { float voxelVcmaxScales[]; };  // 2026-12-16
 
 layout(buffer_reference, scalar) buffer Vertices { VertexAttribute v[]; };
 layout(buffer_reference, scalar) buffer Indices { uvec3 i[]; };
@@ -189,8 +192,16 @@ layout(push_constant) uniform _RtxState
   VoxellstSetting setting;
 };
 
-#endif
+// 2026-12-15：体元的光谱行号。逐列土壤光谱（soilWater.soilSpectrum = per-column）时主机端把土壤体元的 BSM
+//   变体行号 + 1 写入 voxelAirs.soilSpectrum（voxel_water_field.cpp），否则为 0，取网格的 spectralId（原行为）。
+//   与原生 CPU 的 VoxelebIO::voxelSpectralRows 同一份变体表（cpu_water_optics.h SoilSpectrumVariants）。
+uint voxelSpectralId(uint bufferId, uint meshId)
+{
+  int row = voxelAirs[bufferId].soilSpectrum;
+  return row > 0 ? uint(row - 1) : uint(meshLinks[meshId].spectralId);
+}
 
+#endif
 
 
 
@@ -216,6 +227,11 @@ layout(push_constant) uniform _RtxState
 #define B_LAD 15  
 #define B_HEX 16
 #define B_WATERSET 17
+// 2026-12-15：逐体元光谱行（行号 + 1，0 = 网格光谱），三维栅格参数的逐列 BSM 土壤光谱变体；未配置时为单个 0。
+#define B_VOXELSPECTRAL 18
+// 2026-12-16：逐体元组分温度覆盖（每体元 vec2：向阳、背阴，K；≤ 0 或 NaN = 用材质 thermals），三维栅格参数
+//   componentTemperatures；未配置时为单个 (-1, -1) 占位。
+#define B_VOXELTEMPERATURE 19
 
 
 // binding 0-4
@@ -241,6 +257,31 @@ layout(binding = B_STORAGE) buffer _bufferstorage { float outImage[]; };
 layout(binding = B_LAD) buffer  _LAD{float lads[];};
 layout(binding = B_HEX) buffer _bufferHex { VoxelHex voxelHexs[]; };
 layout(binding = B_WATERSET) buffer _bufferWater { WaterSet waterSets[]; };
+layout(binding = B_VOXELSPECTRAL) buffer _bufferVoxelSpectral { int voxelSpectralRows[]; };  // 2026-12-15
+
+// 2026-12-15：体元的光谱行号（与 VOXELLST 段同名函数同一约定）。三维栅格参数给背景 BSM 土壤体元指定逐列含水量的
+//   光谱变体行（voxelSpectralRows = 行号 + 1）；缓冲只有占位元素或为 0 时用网格的 spectralId（原行为）。
+uint voxelSpectralId(uint bufferId, uint meshId)
+{
+  int row = bufferId < uint(voxelSpectralRows.length()) ? voxelSpectralRows[bufferId] : 0;
+  return row > 0 ? uint(row - 1) : uint(meshLinks[meshId].spectralId);
+}
+
+layout(binding = B_VOXELTEMPERATURE) buffer _bufferVoxelTemperature { vec2 voxelTemperatureOverrides[]; };  // 2026-12-16
+
+// 2026-12-16：体元的（向阳、背阴）温度 K。三维栅格参数 componentTemperatures 给背景土壤与湍流植被体元写逐列覆盖值，
+//   分量 > 0 时取覆盖值，否则（含 NaN、占位 -1、越界下标）取材质 thermalMaterials[thermalId]（原行为）。
+//   原生 CPU（cpu_voxelrt.cpp materialOf）与体元导出（voxelrt.cpp）同一规则。
+vec2 voxelTemperature(uint bufferId, uint thermalId)
+{
+  vec2 t = vec2(thermalMaterials[thermalId].sunlitTemperature, thermalMaterials[thermalId].shadedTemperature);
+  if(bufferId < uint(voxelTemperatureOverrides.length())) {
+    vec2 o = voxelTemperatureOverrides[bufferId];
+    if(o.x > 0.0) t.x = o.x;
+    if(o.y > 0.0) t.y = o.y;
+  }
+  return t;
+}
 
 layout(buffer_reference, scalar) buffer Vertices { VertexAttribute v[]; };
 layout(buffer_reference, scalar) buffer Indices { uvec3 i[]; };

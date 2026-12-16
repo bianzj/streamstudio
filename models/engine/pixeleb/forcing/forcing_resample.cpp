@@ -206,7 +206,15 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
     const auto pressure = [&](size_t hour, size_t cell) -> double {
         if (meta_.pressureType == "surface") return value("p", hour, cell);
         const double height = altitude(hour, cell);
-        if (meta_.pressureType == "seaLevel") return std::isfinite(height) ? forcingPressureFromSeaLevel(value("p", hour, cell), height, temperature(hour, cell)) : kNotANumber;
+        if (meta_.pressureType == "seaLevel") {
+            const double seaLevelP = value("p", hour, cell);
+            if (std::isfinite(height)) return forcingPressureFromSeaLevel(seaLevelP, height, temperature(hour, cell));
+            if (!pressureWarned) {
+                pressureWarned = true;
+                report.warn("气压类型为海平面气压但缺少站点/格点海拔，直接按海平面气压近似地面气压（缺失时取 1013.25 hPa）");
+            }
+            return std::isfinite(seaLevelP) ? seaLevelP : 101325.0;
+        }
         if (std::isfinite(height)) return forcingPressureFromAltitude(height);
         if (!pressureWarned) { pressureWarned = true; report.warn("没有气压且没有站点/格点海拔，地面气压取 1013.25 hPa"); }
         return 101325.0;

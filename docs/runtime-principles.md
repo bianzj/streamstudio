@@ -761,14 +761,14 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 | 10 | `soilHeatMethod` | control | `surface` \| `depth` \| `direct` | depth 备选；direct 隐藏 | `control.soilTemperatureMethod` 与材质 `params.method`：1 = surface、2 = depth、0 = direct |
 | 11 | `photosynthesisModel` | control | `collatz` \| `md12` | md12 备选 | `control.vegetationTemperatureMethod` 0/1。STREAM 没有 md12，回退 collatz 并警告 |
 | 12 | `diffuseSplit` | light | `erbs` \| `fixed` | fixed 备选 | `light.diffuseFractionMode`；STREAM `diffuseFraction = -1` → erbs、0–1 → fixed。固定比例：三维 `light.direct/diffuse`，STREAM `diffuseFraction`（缺省 0.2）。有实测直散时优先实测 |
-| 13 | `soilEmissivityModel` | scene.background | `hapke` \| `constant` | constant 备选 | `heterogeneityEnabled`（true/false）、`backgroundHeterogeneity`（Hapke/None/Lambert）。三维强度 `angularEffectStrength` 隐藏，缺省 0.5 |
+| 13 | `soilEmissivityModel` | scene.background | `hapke` \| `constant` | constant 备选 | `heterogeneityEnabled`（true/false）、`backgroundHeterogeneity`（Hapke/None/Lambert）。三维强度 `angularEffectStrength` 隐藏，缺省 1.0（2026-12-10 起；CPU 与 GPU 同一 Hapke 半球锚定） |
 | 14 | `indoorHeatTransferCoefficient` | 材质 params | 数值 7.69 W m⁻² K⁻¹ | 隐藏 | STREAM 城市 `indoorConvection` |
 
 解析规则：与规范名完全相同为正常；大小写不同或命中旧别名照常使用，引擎写 note（STREAM 写日志，三维写 stderr `stream-engine: note:`），界面与服务端打开时转换为新键、保存后旧键不再出现；空值视为没写，取推荐值；其他值（含未知整数编码）取推荐值并写 warning，不报错退出。界面与服务端只写新键。引擎把实际使用的方法写进诊断：STREAM `scene_summary.json` 的 `temperature.methodOptions`，VoxelEB 能量平衡诊断 JSON 与 FacetEB 运行摘要的 `methodOptions`。
 
 缺省变化（2026-12-09，旧工程未写这些键时结果会变）：三维新工程 `soilHeatMethod` 由 depth（2）改为 surface；`diffuseSplit` 缺字段由 fixed 改为 erbs（三维与 STREAM）；三维 `soilEmissivityModel` 缺字段由关（constant）改为 hapke。写回旧值即恢复：`"soilHeatMethod": "depth"`、`"diffuseSplit": "fixed"`、`"soilEmissivityModel": "constant"`。
 
-已知差异（不做的新功能）：STREAM 水体温度只取强迫，FacetEB / VoxelEB 只有水体能量平衡；叶片水分胁迫 `leafWaterStress` 只有 STREAM 有；STREAM 没有 MD12；FacetEB / VoxelEB 的 Hapke 按天底归一并以强度 0.5 与朗伯值混合，STREAM 按半球归一、不混合，两者不等价；FacetEB / FacetRT 的面元图像没有天空像元，`skyAngularModel = angular` 不起作用（警告）。
+已知差异（不做的新功能）：STREAM 水体温度只取强迫，FacetEB / VoxelEB 只有水体能量平衡；叶片水分胁迫 `leafWaterStress` 只有 STREAM 有；STREAM 没有 MD12；FacetEB / FacetRT 的面元图像没有天空像元，`skyAngularModel = angular` 不起作用（警告）。Hapke 土壤方向发射率自 2026-12-10 起三引擎同一算法（半球锚定，见《理论手册》9.2），不再是不等价实现。
 
 ### 2.4 运行前预检 POST /api/run/preflight
 
@@ -899,6 +899,8 @@ spawn 成功后：manifest 写 `status:'running'`、`pid`、`command`；`child.h
 前端丢弃以 `cube`、`OBJ placement` 开头的行（`src/renderer/src/main.js:6479`）。字段顺序依赖引擎输出，变更会使解析失败（`src/renderer/src/main.js:6510`）。
 
 ### 2.7 FacetEB 的 stdin 节点握手
+
+> **2026-12-11 起服务端不再使用本节的握手。** FacetEB/FacetRT 的传感器影像改由引擎在每个节点求解后自己写出（GPU 光线查询成像，失败回退原生 CPU，见 `models/engine/shared/physics/facet_image.cpp`），服务端以 `STREAM_ENGINE_FACET_STEP_SYNC=0` 启动引擎，从 stdout 的 `FACET_IMAGE\t<文件名>` 行登记影像；引擎没写出影像时才用服务端旧出图兜底（保留一个版本）。FacetEB 也不再逐节点写 `.facet_steps/energy_T=*.bin`（只在握手或该节点没出成图时写）。下面的握手协议仍保留在引擎里，供工具脚本（如 `tools/export-faceteb-frames.mjs`）使用。
 
 仅 eFacetEB 启用（`STREAM_ENGINE_FACET_STEP_SYNC=1`，stdin 为 pipe）。引擎端：每个节点计算完成后输出 `FACET_STEP …` 并**阻塞读取 stdin 一行**，必须恰为 `FACET_ACK\t<node>`；EOF 或内容不符则抛 `FacetEB time-step output was interrupted or failed` 终止（`models/engine/shared/physics/facetrtcore.cpp:9204-9217`）。握手模式下引擎先把几何占位写入结果文件，供逐节点出图读取（`models/engine/shared/physics/facetrtcore.cpp:6782-6799`）。
 
@@ -1055,7 +1057,7 @@ TIFF 命名 `outputTiffName`：能量平衡模式 `T=<DOYddd_hh-mm>_VZA=<v>_VAA=
 模式之间共用的约束：同一时刻只允许一个引擎子进程（`child` 单例），预检与运行都以当前内存工程副本为准而不读取前端未保存的修改（前端在运行前自动保存，`src/renderer/src/main.js:6320`）；运行期间不能更换工程或删除结果（`server.mjs:4645`、`server.mjs:5367`）；运行目录一经创建便不再被本服务自动清理，旧结果保留供历史耗时估计与结果浏览使用（`server.mjs:1253-1267`）。
 
 
-**保留策略（2026-12-01）。** 每次新运行开始时，服务端在后台按 `server/run-retention.mjs` 清理旧运行：默认保留最新 30 次、总大小 ≤ 50 GB，任一超出就从最旧的开始删，但至少保留最新的一次。环境变量 `STREAM_STUDIO_RUNS_KEEP`（整数，0 = 不按数量）、`STREAM_STUDIO_RUNS_MAX_GB`（数字，0 = 不按容量），两者都为 0 即关闭。只处理 `runs/` 的直接子目录里带本程序运行清单（`kind` 为 `stream-3d-run`/`stream-image-run`/`stream-scene-run`）的目录；跳过当前运行、状态非终态的运行（超过 48 小时没更新的视为崩溃遗留）、清单 `pinned: true` 的运行、符号链接/junction 目录。`POST /api/project/runs/pin` 固定/取消固定一次运行。
+**保留策略（2026-12-01）。** 每次新运行开始时，服务端在后台按 `server/run-retention.mjs` 清理旧运行：默认保留最新 30 次、总大小 ≤ 50 GB，任一超出就从最旧的开始删，但至少保留最新的一次。环境变量 `STREAM_STUDIO_RUNS_KEEP`（整数，0 = 不按数量）、`STREAM_STUDIO_RUNS_MAX_GB`（数字，0 = 不按容量），两者都为 0 即关闭。只处理 `runs/` 的直接子目录里带本程序运行清单（`kind` 为 `stream-3d-run`/`stream-image-run`/`stream-scene-run`）的目录；跳过当前运行、状态非终态的运行（超过 48 小时没更新的视为崩溃遗留）、清单 `pinned: true` 的运行、符号链接/junction 目录。`POST /api/project/runs/pin` 固定/取消固定一次运行。**2026-12-14 起**：自动清理只对三维运行（`stream-3d-run`，及旧 `histream-run`）默认生效，且三维清理只处理三维运行类型；影像运行（`stream-image-run`/`stream-scene-run`，输出根由用户选定、即最终产品）默认不清理，设 `STREAM_STUDIO_IMAGE_RUNS_PRUNE=1` 才按同一上限清理。
 
 **非 ASCII 路径（2026-12-01）。** 三维引擎内部按本地代码页读写路径；含非 ASCII 字符的目录由 `server/ascii-path.mjs` 在运行期间映射成纯 ASCII 的 junction 别名（`run-manifest.json` 的 `asciiAlias` 记录对应关系，运行结束后删除；`STREAM_STUDIO_ALIAS_ROOT` 指定位置，`STREAM_STUDIO_ASCII_ALIAS=0` 关闭）。影像链路本来就是 UTF-8，不需要。
 ### 2.11 本章依据的边界与待核对项
@@ -2393,6 +2395,29 @@ STREAM EB 物理（2026-12-08 公式统一，详见 `models/engine/docs/stream.m
 - **热红外**：填充类不成像；`thermalSceneAt`（地形几何）+ `setThermalMaterial` + `thermalPixel`，与反演、同化共用同一观测算子，输出各波段亮温与发射率归一化表面温度；组分温度缺失或面元背向传感器计入 `thermalFailedPixels`（`image.cpp:1376-1405`）。
 
 步骤 12 在输出目录写出产品与 `scene_summary.json`（`kind = stream-image-result`，`schemaVersion = 2`），其主要字段：`reflectedSky`、`overpass`、`grid`（含区域范围）、`counts`（10 项计数）、`temperature`（`mode`、EB 的 `era5`/`forcing`/`nodes`/起转与收敛统计/`notes`、`posterior`）、`solarGeometry`、`optical`/`thermal`/`components`/`fluxes` 的波段统计（有效像元数、最小、均值、最大）、`inversion` 或 `assimilation` 块、`runMode`（`simulation`/`assimilation`）、`canopyStructure`、`products`、`elapsedSeconds`。2026-12-06 起平地像元的成像可按垄行、离散树冠计算（`physics/structured_canopy.*`，见 `models/engine/docs/stream.md`“冠层结构”）；能量平衡、反演与同化仍按均质冠层，`canopyStructure` 块记录实际使用的结构与降级情况（行号 `image.cpp:1415-1649`、`:164-165` 为改动前的位置）。
+
+#### 5.6.7 像元模式的 GPU 版本（2026-12-12）
+
+“计算设备”（工程的 `computeBackend`：`auto` 自动 / `gpu` / `cpu`）决定成像与能量平衡在哪里算。物理只有一份单源代码（见《代码模块说明》7.10），
+GPU 用单精度，CPU 回退用双精度且与改动前逐位相同。
+
+- **成像**：GPU 核每像元一个调用，CPU 只准备查找表（Hapke 表、垄行半球表、锥地形缓存、城市视角因子）；`execution.gpuPixels` 为 GPU 成像的像元数。
+- **能量平衡**：每个时次 CPU 上传逐格点的强迫帧与按时刻的天文量（SPA 地心量、NOAA 时刻量），GPU 依次运行气象前置核、短波前置核、
+  能量平衡核（两遍）与城市核；状态常驻 GPU，CPU 在过境时次读回温度与诊断写产品。`auto` 在 CPU 预估耗时 > 1.5 s（按线程数折算）时用 GPU。
+  同化开启时能量平衡用 CPU（同化要在 CPU 上用自动微分重解同一像元）。强迫步长短于约 18 min 时（7 h 土壤热历史超过 GPU 状态的 24 个）用 CPU。
+- **回退（健壮优先）**：设备不可用、初始化失败、运行中失败都改用 CPU 并标注——成像为本分块及其后改用 CPU，能量平衡为整次 CPU 重算；
+  `gpu` 显式请求时写 warning，`auto` 写日志；`scene_summary.json` 的 `execution` 记录 `energyBalance`（gpu / gpu+cpu / cpu）、
+  `energyBalanceGpuPixels`、`energyBalanceDevice`、`energyBalanceGpuFallback`、`gpuFallback`。成像中 GPU 不支持的个别像元（地类锥形超过 4 种、
+  平地锥群等）只把这些像元交 CPU。
+- **精度**：成像亮温与 CPU 差约 1e-3 K（垄行条带分段边界处个别像元到约 4e-3 K）、反射率 ≤ 4e-5；能量平衡单精度与双精度在约 50% 像元走括号法的时次有长尾（|ΔT| p99.9 约 0.1–0.3 K），
+  CPU 双精度自身对 1 个单精度舍入的扰动在同一时次有同样的长尾——是求解器在收敛容差内的不同落点，不是 GPU 的错误。
+- **影子校验** `STREAM_PIXELEB_VALIDATE=1`：每个时次抽样（缺省 2 万个，`STREAM_PIXELEB_VALIDATE_SAMPLES`）把 GPU 的同一份输入在 CPU 上用
+  双精度单源核重解，比较组分温度、显热、潜热与收敛标志，并给出 CPU 自身对 1 ulp 扰动的参照；`=2` 再用 CPU 完整重算一遍比较过境时刻温度。
+  结果写日志与 `execution.energyBalanceGpuValidation`，超出验收线（收敛标志一致率 ≥ 99.5%，两侧收敛像元超 0.05 K / 1 W m⁻² 的 ≤ 1%）写 warning，不改结果。
+- **故障注入**（测试用）：`STREAM_ENGINE_PIXEL_GPU_FAIL=<k>`（成像第 k 次 render 抛出）、`STREAM_ENGINE_PIXEL_EB_GPU_FAIL=<k>`
+  （能量平衡第 k 次求解抛出）；回归算例 `pixelrt-gpu-fault`、`modis-gpu-fault` 检查回退与标注。其他调试变量：`STREAM_ENGINE_PIXEL_GPU_PROFILE`
+  （各阶段耗时）、`STREAM_ENGINE_PIXEL_EB_GPU_CHUNK`（强制分块）、`STREAM_ENGINE_PIXEL_EB_GPU_DEFER` / `_BATCH` / `_SINGLE_PASS`。
+- **性能**（RTX PRO 6000 对 128 线程）：007 北京场景 18 万像元、4 个时次的能量平衡均质 1.33 s → 0.27 s，城市 1.35 → 0.38 s，统计锥 2.22 → 0.56 s；1000 万像元的单个时次 4.2 s → 0.76 s（约 5.5 倍）。GPU 反复读写的数据（状态、时次记录、作业、气象表）放显存里可映射的部分（ReBAR）；GPU 写主机缓存内存、CPU 逐项读显存都很慢，CPU 只读诊断（主机缓存内存，含求解后的温度）与过境时次的整块拷贝。
 
 ### 5.7 反演与同化
 

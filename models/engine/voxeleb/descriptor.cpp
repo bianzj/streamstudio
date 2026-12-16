@@ -95,6 +95,7 @@ bool Descriptor::createDescriptor(std::shared_ptr<VoxelebIO> &modelio){
     bindings.addBinding(VoxelebbindingInd::fluidParameters, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, flags);
     bindings.addBinding(VoxelebbindingInd::hex, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);
     bindings.addBinding(VoxelebbindingInd::soilMemory, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);
+    bindings.addBinding(VoxelebbindingInd::vcmaxScale, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);  // 2026-12-16
 
 
     // 步骤 2：创建布局、池（只容纳 1 个描述符集）并分配描述符集。
@@ -258,6 +259,9 @@ bool Descriptor::createDescriptor(std::shared_ptr<VoxelebIO> &modelio){
     updates.emplace_back(bindings.makeWrite(m_descSet, VoxelebbindingInd::hex, &dbiHex));
     VkDescriptorBufferInfo dbiSoilMemory{voxelio->m_pSoilMemoryBuffer->buffer, 0, VK_WHOLE_SIZE};
     updates.emplace_back(bindings.makeWrite(m_descSet, VoxelebbindingInd::soilMemory, &dbiSoilMemory));
+    // 2026-12-16：逐体元 Vcmax 倍数（control.voxelSensitivity；未配置时为单个 1 占位）。
+    VkDescriptorBufferInfo dbiVcmaxScale{modelio->m_pVcmaxScaleBuffer->buffer, 0, VK_WHOLE_SIZE};
+    updates.emplace_back(bindings.makeWrite(m_descSet, VoxelebbindingInd::vcmaxScale, &dbiVcmaxScale));
 
     // 步骤 4：一次性提交全部描述符写入。
     vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(updates.size()), updates.data(), 0, nullptr);

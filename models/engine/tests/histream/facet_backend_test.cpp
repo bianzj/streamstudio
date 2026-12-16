@@ -28,13 +28,22 @@ int main()
         calls.clear();
         require(runBackend(Backend::Auto, cpu, failGpu, fallback) == 1 && calls == "gpu:cpu", "auto did not retry on CPU");
         calls.clear();
-        bool failed = false;
+        require(runBackend(Backend::Gpu, cpu, failGpu, fallback) == 1 && calls == "gpu:cpu", "explicit GPU did not retry on CPU");
+        calls.clear();
+        const auto failCpu = [&]() -> int { calls += "cpu"; throw std::runtime_error("CPU failed"); };
         try {
-            runBackend(Backend::Gpu, cpu, failGpu, fallback);
-        } catch (const std::runtime_error&) {
-            failed = true;
+            runBackend(Backend::Gpu, failCpu, failGpu, fallback);
+            require(false, "CPU failure swallowed");
+        } catch (const std::runtime_error& error) {
+            require(std::string(error.what()) == "CPU failed" && calls == "gpu:cpu", "retried or masked CPU failure");
         }
-        require(failed && calls == "gpu", "explicit GPU failure fell back to CPU");
+        calls.clear();
+        try {
+            runBackend(Backend::Auto, cpu, []() -> int { throw AuditMismatch("spectral audit"); }, fallback);
+            require(false, "audit mismatch swallowed");
+        } catch (const AuditMismatch&) {
+            require(calls.empty(), "audit mismatch treated as device failure");
+        }
         for (const float temperature : {225.0f, 300.0f, 365.0f}) {
             require(facetphysics::facetRadiativeResponse(2.0f, 0.962f, temperature) ==
                 2.0f * 0.962f * 5.670374419e-8f * std::pow(temperature, 3.0f),

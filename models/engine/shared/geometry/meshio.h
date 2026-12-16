@@ -66,6 +66,8 @@ public:
     std::vector<PrimMesh>     primMeshes;
     //std::vector<MeshBuffer>   meshBuffers;
     std::vector<MeshLink>     meshLinks;
+    // 体元模式：与 meshLinks 对齐的微波/主动传感器表面类别（mw3d::SurfaceKind 编码，-1 透明，-2 未指定 = 按 MeshLink 推断）。
+    std::vector<int> microwaveKinds;
   //  std::vector<Type>  types;  type for each meshes;
 
 

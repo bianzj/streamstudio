@@ -109,6 +109,42 @@ float backgroundReflectanceWeight(float reflectance, vec3 incomingDirection,
                clamp(backgroundStrength, 0.0, 1.0));
 }
 
+// 模块：Hapke 半球发射率的闭式积分（与 CPU shared/imaging/physics/hapke.h 同一公式）。
+// 输入：base = b = √(1−w)（单次散射反照率对应的基数）、K（Hapke 粗糙参数）。
+// 输出：余弦加权半球平均发射率 E(b) = (2/(a²b²))·[u²/2 + (b−1)u + (1−b)·ln(1+u)]，a = 2/K，u = a·b。
+// 说明：2026-12-10 起 CPU 与 GPU 共用这一锚定；b=1（w=0）时 E=1，b→0 时 E→0，E 随 b 单调上升。
+float HapkeHemisphericalEmissivityFromBase(float K, float base)
+{
+    float b = clamp(base, 1e-4, 1.0);
+    float a = 2.0 / max(K, 1e-4);
+    float u = a * b;
+    float value = (2.0 / (a * a * b * b)) * (0.5 * u * u + (b - 1.0) * u + (1.0 - b) * log(1.0 + u));
+    return clamp(value, 0.0, 1.0);
+}
+
+// 模块：由方向基数 b 与观测余弦 μ 求方向发射率（与 functions.glsl 的 Emissivity_Hapke 同式，
+//       但直接接收 b，避免由 w=1−b² 再开方带来的抵消误差）。
+float HapkeDirectionalFromBase(float cosTheta, float base, float K)
+{
+    float k = max(K, 1e-4);
+    float b = clamp(base, 1e-4, 1.0);
+    return clamp(b * (1.0 + 2.0 * cosTheta / k) / (1.0 + 2.0 * cosTheta * b / k), 0.0, 1.0);
+}
+
+// 模块：反求使半球平均发射率等于 target 的方向基数 b（二分 20 次；单调，无需导数）。
+// 说明：CPU 侧 hapkeAlbedoForHemispherical 解的是同一个 b（double，60 次），两侧结果到 float 精度一致。
+float HapkeBaseForHemisphericalEmissivity(float target, float K)
+{
+    float goal = clamp(target, 0.0, 1.0);
+    float low = 1e-4, high = 1.0;
+    for (int iteration = 0; iteration < 20; ++iteration) {
+        float mid = 0.5 * (low + high);
+        if (HapkeHemisphericalEmissivityFromBase(K, mid) < goal) low = mid;
+        else high = mid;
+    }
+    return 0.5 * (low + high);
+}
+
 // 模块：热红外方向发射率。基础发射率 = 1 - 反射率 - 透射率（基尔霍夫定律，限幅 0~1）。
 // 输出：发射率（0~1）；backgroundStrength 为 0 或基础发射率为 0 时直接返回基础值。
 float surfaceThermalEmissivity(float reflectance, float transmittance,
@@ -123,18 +159,12 @@ float surfaceThermalEmissivity(float reflectance, float transmittance,
     vec3 n = normalize(surfaceNormal);
     vec3 wo = surfaceHemisphereDirection(outgoingDirection, n);
     float mu = max(dot(n, wo), 1e-4);
-    // 说明：用 w = 1-ε² 由基础发射率反推单次散射反照率（即 γ=√(1-w)=ε，与上面 r↔w 的关系同类，
-    //       2026-11-25 核实公式自洽），
-    //       再用 Emissivity_Hapke（functions.glsl）算方向发射率并以天底值归一，
-    //       使天底方向仍保持基础发射率，仅在斜视方向产生变化。
-    float singleScatteringAlbedo = clamp(
-        1.0 - baseEmissivity * baseEmissivity, 1e-5, 0.999);
-    // 2026-12-08 公式统一（规范 §1.22）：Hapke 热红外 K 1.5 → 1.0（与 st、FacetEB CPU 相同）。
-    float directional = Emissivity_Hapke(mu, singleScatteringAlbedo, 1.0);
-    float reference = Emissivity_Hapke(1.0, singleScatteringAlbedo, 1.0);
-    float hapkeEmissivity = clamp(
-        baseEmissivity * directional / max(reference, 1e-6), 0.0, 1.0);
-    return mix(baseEmissivity, hapkeEmissivity, strength);
+    // 2026-12-10 统一（用户决定：Hapke 土壤发射率 CPU 与 GPU 做成一个）：
+    //   由基础（半球锚定）发射率反求 b，再按同一公式取方向发射率；不再用 w=1−ε² + 天底归一，
+    //   因此天底方向略高于基础发射率，与 CPU hapke.h / STREAM 成像完全一致。
+    float base = HapkeBaseForHemisphericalEmissivity(baseEmissivity, 1.0);
+    float directional = HapkeDirectionalFromBase(mu, base, 1.0);
+    return mix(baseEmissivity, directional, strength);
 }
 
 // 模块：热红外反射率 = 1 - 透射率 - 方向发射率（保持能量守恒，限幅 0~1）。

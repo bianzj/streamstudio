@@ -26,7 +26,7 @@
 | src/renderer/ | 前端：三维工作台、STREAM 工作台、工程模型、接口层、本地化 | 第 3 章 |
 | models/engine/ | 三维模式 三维模式、STREAM 像元模式与共用模块（C++ / Vulkan / GLSL） | 第 4、5、6、7 章 |
 | models/nvpro_core/ | 第三方 Vulkan 辅助库（构建依赖，非本项目代码） | 第 4 章 |
-| models/bin_x64/Release/ | 构建产物与运行时文件（`stream-engine.exe`、`stream-engine.exe`、SPV 着色器、`build-manifest.json`） | 第 8 章 |
+| models/bin_x64/Release/ | 构建产物与运行时文件（`stream-engine.exe`、SPV 着色器、`build-manifest.json`） | 第 8 章 |
 | tools/ | 构建、资产生成、运行时辅助、检查、测试、文档生成脚本 | 第 8 章 |
 | statistic/ | 统计与场景示例报告脚本 | 第 8 章 |
 | assets/ | 内置资源库：示例工程、OBJ、DEM、光谱、纹理、大气查找表、RAMI | 第 8 章 |
@@ -34,7 +34,7 @@
 | gui/、build/、release/ | 前端构建输出、C++ 构建中间文件、发布暂存（均为生成物） | 第 8 章 |
 | .packaging/、design/、review/、.test/、tests/ | 打包暂存、设计记录、审阅记录、测试运行目录 | 第 8 章 |
 
-仓库根的 `package.json` 声明包名 `stream-studio`、版本 2.0.1、`type: module`、入口 `desktop/main.mjs`。关键脚本：
+仓库根的 `package.json` 声明包名 `stream-studio`、版本 2.3.1、`type: module`、入口 `desktop/main.mjs`。关键脚本：
 
 | 脚本 | 命令 | 作用 |
 | --- | --- | --- |
@@ -334,7 +334,7 @@ USD 同步：每次保存都把工程镜像为同目录 `project.usd`。`usd/syn
 
 #### 2.3.7 面元结果出图与 ENVI 转换
 
-- `writeRadiosityTiffForAngle`（server.mjs:1628-2357，约 730 行）：纯 CPU 光栅化，把面元结果投影到传感器像面并写多波段 float32 TIFF，附带统计 CSV 与过程量文件。头部注释给出五个步骤：读取结果与工程、建立相机与大气函数、三角形光栅化、沿太阳方向的阴影光栅、取值叠加与写盘（server.mjs:1616-1627）。该函数内部细节本次只核对了头部与收尾部分，其余逐行逻辑待核实。
+- `writeRadiosityTiffForAngle`（server.mjs:1628-2357，约 730 行）：纯 CPU 光栅化，把面元结果投影到传感器像面并写多波段 float32 TIFF，附带统计 CSV 与过程量文件。**2026-12-11 起面元影像由引擎写出（`shared/physics/facet_image.cpp`），本函数只在引擎没写出影像时兜底，保留一个版本后删除。** 头部注释给出五个步骤：读取结果与工程、建立相机与大气函数、三角形光栅化、沿太阳方向的阴影光栅、取值叠加与写盘（server.mjs:1616-1627）。该函数内部细节本次只核对了头部与收尾部分，其余逐行逻辑待核实。
 - `writeRadiosityTiff`（server.mjs:2362-2387）：遍历所有观测视角（透视投影只有一个），只有第一个视角写过程量，最后一个视角后清理逐步文件；逐步导出（`step` 非空）时同一节点的各视角共享几何与太阳阴影光栅，全部视角成功后才删除 `.facet_steps/energy_T=*.bin`。
 - 节点出图 worker：面元数不超过 `FACET_STEP_RESIDENT_FACETS`（缺省 300 万）时使用常驻的 `facet-step-service` 线程，几何只解析一次；更大时每节点新建一次性 `facet-step` 线程，等其退出后才让引擎继续（server.mjs:2396-2459,5613-5635）。
 - 运行结束后的出图/转换用 `runPostprocessTask` 开一次性线程（任务 `facet-tiff`、`envi-convert`），`running.facetWorker` 保存线程句柄，供“停止”终止（server.mjs:169-181）。
@@ -533,7 +533,7 @@ POST /api/stream/era5/register 或 forcing/register → registerPack (427) → e
 - `createProjectStore({ normalizeHostPath, windowsPath, forcingDirectories })` 返回 `{ readProjectFile, saveProjectFile, buildEngineConfig, sceneWarnings }`（server/stream/config.mjs:189,646）。
 - 工程文件：`stream-project.json`，`kind:'stream-image-project'`、`schemaVersion:2`、`name`、`description`、`scene`；旧版 `stream-scene-project`（v1）经 `migrateScene` 迁移，统一工程（`project.json`）不作为 STREAM 工程打开（server/stream/config.mjs:201-222,251）。保存时 `mapStreamScenePaths` 把工程目录内路径改相对、目录外保持绝对；覆盖已有文件前必须确认它本身是 STREAM 工程；先写 `.<pid>.tmp` 再 `rename`（server/stream/config.mjs:228-262）。
 - `mapStreamScenePaths(scene, convert)`（server/stream/config.mjs:161）是路径改写的唯一入口，覆盖栅格字段、组分文件、ERA5/强迫数据包、站点文件、元数据路径、同化数据与各视角文件，以及 `outputRoot`（第二参数为 `'output'`）；`server.mjs` 的另存为与结果删除范围也依赖它（server.mjs:2898,3001,3438）。
-- `buildEngineConfig(scene, { outputDir, dataDir })`（server/stream/config.mjs:425-637）：先校验过境时刻（严格 UTC，年份 1900-2200，`validUtcParts` 拒绝 2019-02-30 与 T24:00），再依次处理模拟类型与波段（光学 400-2400 nm、热红外 3-20 μm，≤ 64 个）、地表输入、地形模式、观测几何、温度来源（EB 或 RT）、反演、同化、天空长波、区域，输出 `kind:'stream-image-config'`、`schemaVersion:2`。EB 分支调用 `forcingRules.buildForcing`；RT 分支要求四组分温度（150-400 K 常数检查，防止把摄氏度当开尔文）。校验范围需与 `models/stream/app/config.cpp` 保持一致，且全部在提交期完成，使错误不在出队、建目录之后才暴露（server/stream/config.mjs:11-12）。
+- `buildEngineConfig(scene, { outputDir, dataDir })`（server/stream/config.mjs:425-637）：先校验过境时刻（严格 UTC，年份 1900-2200，`validUtcParts` 拒绝 2019-02-30 与 T24:00），再依次处理模拟类型与波段（光学 400-2500 nm、≤ 512 个；热红外 3-20 μm、≤ 64 个）、地表输入、地形模式、观测几何、温度来源（EB 或 RT）、反演、同化、天空长波、区域，输出 `kind:'stream-image-config'`、`schemaVersion:2`。EB 分支调用 `forcingRules.buildForcing`；RT 分支要求四组分温度（150-400 K 常数检查，防止把摄氏度当开尔文）。校验范围需与 `models/stream/app/config.cpp` 保持一致，且全部在提交期完成，使错误不在出队、建目录之后才暴露（server/stream/config.mjs:11-12）。
 - `validateEnergy` 只拒绝引擎本身会拒绝的取值；`ENERGY_KEYS` 之外的 `temperature.energy` 字段不报错，只在 `sceneWarnings` 中提示（server/stream/config.mjs:71-109,639-644）。2026-12-09：`ENERGY_KEYS` 加入 14 个方法键；`migrateMethodKeys`（readProjectFile / saveProjectFile 调用）与 `sanitizeScene` 把旧键（`soilThermal`、`soilResistance.method`、`diffuseFraction = -1`、正数 `heatRoughnessKb`、城市 `indoorConvection`）转换为新键，引擎配置只写新键；kB⁻¹ 上限 25、`deepSoilTemperature` 200–350 K。`server.mjs` 汇总开 MOST 的回退节点到运行清单 `diagnostics.stabilityFallbackNodes`（FacetEB `stabilityFrozenPhase`/`iterationLimit`/`stabilityUnconvergedColumns`，VoxelEB `bracketFallbackIterations`）。
 
 #### 2.6.3 forcing.mjs 与 rasters.mjs
@@ -1548,7 +1548,7 @@ orthcorrect(...)           求正射输出的像素到场景坐标双线性系�
 | `shade_state.glsl` / `shade_state_voxel.glsl` | 94 / 176 | 把命中负载还原成 `ShadeState`（面元与体元两种） | 前者依赖 `bindinglayout.h` |
 | `traceray_comp.glsl` | 312 | 计算着色器中 `rayQuery` 封装 | `ClosestHit`、`AnyHit` |
 | `compress.glsl`、`random.glsl`、`sampling.glsl`、`bsdf.glsl` | 221、136、295、106 | 八面体压缩、随机数、采样、朗伯 BSDF | `compress_unit_vec`、`tea/pcg` |
-| `surface_brdf.glsl`、`background_hapke.glsl`、`water_brdf.glsl`、`specular_brdf.glsl` | 100、150、72、37 | 地表 Hapke、水面 Cox-Munk、镜面 | `surfaceReflectanceWeight` |
+| `surface_brdf.glsl`、`background_hapke.glsl`、`water_brdf.glsl`、`specular_brdf.glsl` | 100、150、72、37 | 地表 Hapke、水面 Cox-Munk、镜面；水面公式的唯一实现是单源核 `facet_view_optics.h`（2026-12-11，GLSL/C++ 共用，面元成像也用它），`water_brdf.glsl` 只按 WaterSet 调用它 | `surfaceReflectanceWeight`（水体先判）、`surfaceDiffuseReflectanceWeight`、`surfaceThermalEmissivityByType`、`waterCoxMunkWeight`、`waterDirectionalReflectance` |
 | `mwir_solar.glsl`、`solar_steps.glsl`、`nanovdb_info.glsl`、`PNanoVDB.h` | 131、55、78、2503 | 中波红外太阳源项、太阳可见度步数预算、NanoVDB 读取封装 | `thermalSolarGlobal`、`SolarStepLimit` |
 | `shadersCompile.py` | 57 | 开发期手工编译脚本，不参与正式构建，面向 Windows | 待核实是否仍被使用 |
 
@@ -1697,6 +1697,14 @@ CMake 与 pipeline.cpp 都使用小写目录 `shader/raytracing`（CMakeLists.tx
 | raytracing.cpp | 973 | 主流程实现；物理纹理因子；自适应采样；读回与写 TIFF | buildPhysicalTextureFactors、raytracingBandNames、sceneTopHeight（匿名命名空间） |
 | raytracingio.h | 238 | IO 容器，含全部 Vulkan 句柄与设置 | RaytracingIO、kNoTextureOffset、Allocator 类型别名 |
 | raytracingio.cpp | 54 | 占位，旧函数均已注释 | 无 |
+| raytracing_lidar.cpp | 120 | 配置级三维激光雷达适配（2026-12-15）：RaytracingIO 网格/实例 → `lidar::SceneInput`，按激光波长重解材质光谱，全部视角后调用一次 | Raytracing::outputLidar |
+| raytracing_mmwave.cpp、raytracing_host_scene.h | 65、45 | 配置级三维主动毫米波雷达适配（2026-12-15）；`hostRayScene` 把 RaytracingIO 转为共用射线场景（激光雷达与毫米波共用） | Raytracing::outputMmwave、hostRayScene |
+| ../shared/physics/mmwave_config.h、mmwave_radar.h、mmwave_radar.cpp | 95、40、755 | 毫米波雷达核心：位姿/轨迹、射线散射（复用 mw3d 主动微波算子）、雷达方程、数据立方体、CA-CFAR、LAS/CSV/TIFF/摘要；解析在 `ProjectJson::mmwaveConfig`（表面参数经 `radarConfigFrom`） | mmwave::Config、mmwave::simulate |
+| ../shared/physics/ray_scene.h/.cpp、pointcloud_io.h/.cpp | 85、100、75、195 | 主动传感器共用：CPU 射线场景（BVH、地面高程、法向、坐标换算、可复现随机数）与 LAS 1.2 / float TIFF / JSON 写出、ASPRS 分类 | rayscene::Scene、pointcloud::LasWriter、writeFloatTiff、asprsClass |
+| ../shared/physics/facetrtcore.cpp（runFacetActiveSensors、facetSurfaceKind、facetLaserOptics、facetRayScene） | 约 170 | 面元模式接入激光雷达与毫米波雷达（2026-12-16）：面元按属性分组成射线场景，FacetRT 成像后、FacetEB 全部节点后各运行一次；`facetSurfaceKind` 同时供面元微波材质表使用 | runFacetActiveSensors |
+| ../shared/physics/voxel_active.h/.cpp | 45、330 | 体元模式激光雷达/毫米波场景模型：浑浊介质植被沿射线逐格积分、不透明体元面法向；与微波共用 `mw3d::voxelscene` 体元解析 | runVoxelActiveSensors |
+| ../shared/histream/active_sensors.h/.cpp | 45、125 | 引擎侧装配：`laserSpectra`（激光波长材质光谱，RayTracing 与体元共用）、`runVoxelActiveSensorsForEngine`（`Engine::run` 在体元模式全部节点后调用） | laserSpectra、runVoxelActiveSensorsForEngine |
+| ../shared/physics/lidar_config.h、lidar.h、lidar.cpp | 75、50、830 | 激光雷达核心（与模式无关，CPU `TriangleBvh`）：机载/地基/星载扫描、高斯光斑子射线、全波形与离散回波、LAS 1.2/波形/RH/摘要写出；配置解析在 `ProjectJson::lidarConfig` | lidar::Config、lidar::simulate |
 | buffer.h、buffer.cpp | 34、229 | 上传材质、网格、实例链接、纹理因子、传感器、光源、输出缓冲，并构建加速结构 | Buffer::createBuffer、destroy |
 | descriptor.h、descriptor.cpp | 50、120 | 11 个绑定的布局、池与描述符集 | Descriptor::RaytracingbindingInd、createDescriptor、destroy |
 | pipeline.h、pipeline.cpp | 46、343 | 光追管线、SBT、特化常量 | Pipeline::createPipeline、createShaderBindingTable、destroy |
@@ -2613,6 +2621,7 @@ sampleFacetResult -> sampleBinaryFacetResult (FR:593) | sampleJsonFacetResult (F
 7. 改变可见性方向数或栅格尺寸：方向数 40 来自 `kSkyDirectionCount`（FC:195），GPU 计数器是 uint32，`FV:1212-1216` 对 `像素数 × 2 × 40` 做溢出保护；放大栅格需复核该保护与 `maxStorageBufferRange`。
 8. 调整 A-buffer 层数策略：GPU 在 `growRasterLayers`（FV:841），CPU 在 `growCpuRasterLayers`（FC:441，上限 128 层且 12 B/片元不超过 2 GiB）；两者上限不同（256 与 128），着色器上限 256。
 9. 增加结果数组：在写入端用 `writeArray`（FC:3674，FC:9279）并确认形状；在 `server/facet-result.mjs` 的 `metricKeys`/`metricDefinitions`（FR:145，FR:160）与 `readBinaryFacetResult` 的键表（FR:528）补充；JSON 读取器要求键顺序，新数组必须写在已有数组之后；同步 `tools/facet_result.py` 的 `_PER_SIDE` 和 `docs/facet-binary-output.md`。
+10. 传感器成像（2026-12-11 起在引擎内）：`shared/physics/facet_image.h/.cpp`（配置读取、相机、CPU 渲染器、逐视角调度与写 TIFF）、`facetrt_vulkan.cpp` 的 `renderFacetImage`（GPU，`image.comp` → `shared/shader/histream/facet_image.glsl`）、单源核 `shared/shader/histream/facet_view_optics.h`（相机、被观测侧、水面换算、背景 Hapke（`fvoHapke*`，`facetrtcore.cpp` 的 `facetHapkeH`/`facetHapkeKernel`/`hapkeClampedFactor`/`infraredHapkeShape` 转发到这里）与观测方向换算、Planck；C++ 经 `facet_view_optics_cpp.h`）。FacetRT 在 `writeWebResult` 之后、FacetEB 在每个节点的成像波段之后调用 `facetimage::writeImages`；GPU 失败在其中回退 CPU。改相机或逐像元公式只改 `facet_view_optics.h`；改 GPU 绑定要同时改 `facet_image.glsl` 与 `renderFacetImage`。服务端旧出图 `writeRadiosityTiffForAngle` 只在引擎没写出影像时兜底，保留一个版本。
 10. 增加 `FacetRT` 的新退出状态：`Command::runRT` 只返回布尔（command.cpp:31-38），需仿照 `FacetebIO::exitCode` 增加字段，并同步 `Engine::run`（engine.cpp:290-298）、`main.cpp` 与 `server.mjs` 的 `HISTREAM_EXIT` 映射。
 11. 新增 Facet 目录壳层文件：`CMakeLists.txt` 用 `file(GLOB src/facetrt/*.cpp src/faceteb/*.cpp)`，需重新配置 CMake 才会被收录（models/engine/CMakeLists.txt:132-137）。
 12. 修改多波段输出语义：光学波段为表观反射率、热红外波段为辐亮度，`quantity/units` 由是否含热红外波段决定（FC:3433-3442），前端标签依赖 `quantity == "spectral radiance"`（FR:159，FR:257）。
@@ -3008,6 +3017,49 @@ OpenMP 并行区内抛出的异常会触发 `std::terminate`。本引擎的统�
 13. （已过时，2026-12-06）原“接入 `effective_lai`”一条：垄行、树冠已由 `structured_canopy` 实现，`effective_lai.*` 已删除。
 14. 新增源文件：加入 `CMakeLists.txt` 的 `add_executable(stream …)`；若属于梯度测试链路，也要加入 `stream_jacobian_check` 的列表（CMakeLists.txt:11-34、48-54）。源文件按 UTF-8 保存，MSVC 已加 `/utf-8`，源码内中文日志与错误信息依赖于此。
 15. 易错点汇总：RT 模式组分温度不在 100–400 K 会被静默置 NaN（image.cpp:1174-1178），常见原因是误给了摄氏度；用户土壤水分被截断到 0.05–0.55，而 ERA5 路径截断到 0–1，且“大于 1 视为百分数”（image.cpp:453-460）；`ClassTable::referenceHeight` 是参考高度缺省来源（2026-12-08 起，见 7.4）；`config.cpp` 的 `region` 终点不包含（image.cpp:263-269）；面元地形需要 8 邻域，栅格最外一圈坡度恒为 0（image.cpp:693-700）。
+
+### 7.10 像元引擎的 GPU 版本与单源核（2026-12-12）
+
+像元模式（PixelRT 成像、PixelEB 能量平衡）的逐像元物理写成 GLSL / C++ **单源头文件**（`models/engine/shared/shader/stream/`），
+GPU 计算着色器与 C++ CPU 回退、同化的自动微分编译同一份源码，不再有成像、能量平衡、同化三份写法。原 C++ 实现（canopy、radiosity、
+structured_canopy、urban、terrain_cones、shortwave、structured_shortwave、energy、cone_energy、urban_energy、SPA 站心、强迫插值）
+都改成单源核的薄包装，CPU 结果与改动前逐位相同。
+
+| 头文件 | 内容 | C++ 实例化 |
+| --- | --- | --- |
+| `pixel_canopy.h` | 均质四组分比例、一次散射系数、hom3 节点辐射度（吸收、热红外散射、方向多次散射、长波）、热红外权重、冠层反射率、观测合成 | `pxd`（double）、`pxad`（Ad，同化） |
+| `pixel_structured.h` | 垄行 / 树冠：间隙率、四组分比例、半球间隙、row3 / crown2 节点、多次散射、权重、反射率、坡面局地坐标、节点吸收 | `pxd` |
+| `pixel_urban.h` | 城市：视角因子、几何光学一次项、街道—墙面辐射度、冠层逃逸反照率、8 组分发射率、反射率 | `pxd` |
+| `pixel_cones.h` | 统计锥复合地形的热红外权重与反射率（锥群表布局 `PX_CONE_*_FOR(m)`：GPU 每类 4 种锥形，C++ 16 种） | `pxd` |
+| `pixel_energy.h` | 四组分能量平衡（交换关系、Ball–Berry / Farquhar、土壤热、联合迭代 + 1/L 括号法 + LM 后备、状态推进）与城市 8 组分迭代 | `pxd`、`pxad`（只到 `pxe_fluxes`，同化残差） |
+| `pixel_shortwave.h` | 能量平衡的短波组分吸收（hom3 / row3 / crown2 / 统计锥 13 面元群）、节点布局、锥群长波与 4×5 线性算子 | `pxd`、`pxad`（均质分支） |
+| `pixel_solar.h` | NREL SPA 的站心部分（时角、视差、高度角、折射、天顶角 / 方位角） | `spa.cpp` 局部实例化 |
+| `pixel_meteo.h` | 气象前置：Spencer 日地距离、DNI 上限、请求 / 允许漫射份额、NOAA 近似的按像元部分、强迫时间插值与订正、水平短波、接收面短波、缺测感知的 4 点加权 | `pxd`；`shortwave_split.h` 局部实例化 |
+
+C++ 侧的入口是 `shared/imaging/physics/pixel_kernels.h`（宏映射到 `ad::` 数学函数，double 时与 `std::` 相同；GPU 用 float）。
+GPU 端只在 `#ifdef __cplusplus` 之外的部分，C++ 专用的钩子（row3 / crown2 长波回调、城市逐次直接求长波与热通量、同化给定的热惯量、
+括号法开关）都在 `#ifdef __cplusplus` 里，GPU 代码不受影响。
+
+GPU 着色器与执行器：
+
+| 文件 | 作用 |
+| --- | --- |
+| `shared/shader/stream/pixel_imaging.comp`、`shared/imaging/pixel_vulkan.*` | 成像：均质 / 单坡 / 面元 / 垄行 / 树冠 / 统计锥 / 城市的热红外与光学（每像元一个调用，按路径压缩 dispatch） |
+| `pixel_energy_meteo.comp` | 能量平衡的气象前置（强迫加权与插值、SPA 站心、直散分配、坡面短波，写时次记录与短波作业） |
+| `pixel_energy_prep.comp` | 逐光谱组的短波组分吸收、统计锥与垄行 / 树冠的 4×5 长波算子 |
+| `pixel_energy.comp` | 四组分能量平衡（两遍：第一遍 20 次迭代后推迟长尾像元，第二遍按下标表求解） |
+| `pixel_urban_energy.comp` | 城市 8 组分迭代（围护结构 / 街道热状态在 CPU 提交） |
+| `pixeleb/energy_gpu.*` | 执行器：按块存放像元（每块不超过一个存储缓冲上限），时次记录、作业、气象表放显存可映射部分（`VulkanCompute::deviceBuffer`），状态与诊断放主机缓存内存 |
+| `pixeleb/energy_validate.*` | 影子校验 `STREAM_PIXELEB_VALIDATE` |
+
+核对程序（`models/engine/tests/stream/`，均不进默认构建）：`stream_pixel_kernel_check`、`stream_pixel_energy_check`、
+`stream_pixel_shortwave_check`（单源核与原实现逐位对照；原实现删除后按 `tests/stream/data/*.reference` 的输出指纹核对，
+`STREAM_CHECK_REFERENCE=record|verify`，见 `reference_record.h`），`stream_pixel_gpu_check`、`stream_pixel_energy_gpu_check`
+（GPU 与 CPU 的容差对照），`stream_jacobian_check`（同化梯度），`stream_tirt_parity_check`（与 TiRT 参考值）。
+
+修改规则：改物理只改单源头文件；改前先在原代码上 `STREAM_CHECK_REFERENCE=record` 记录指纹，改后 `verify`，不一致即说明 CPU 结果变了，
+须列为预期差异请确认。GLSL 保留字（`out`、`layout`、`active`、`shared`、`half`、`length` 等）不能作变量名；重函数在 GPU 核里只留一个调用点
+（驱动把重函数内联到每个调用点，调用点多会让管线编译超过几分钟）。
 
 ## 8. 工具、测试、构建与发布脚本
 

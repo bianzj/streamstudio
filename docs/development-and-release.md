@@ -5,7 +5,9 @@
 - 日常开发：代码、测试代码、最小验证材料和开发文档保留在 C 盘项目，通过 GitHub 提交与推送更新。小修改完成相应测试级别检查即可，不自动增加版本号、构建安装包或创建 GitHub Release。
 - 用户发布：安装包、可实际运行的案例、必要用户说明和文件清单放在 D:/releases/<项目>/<版本>。同一项目的安装包与案例在一个发布目录内。用户明确要求发布、或明确安排发布版本时再执行发布流程。
 - 研究数据、历史运行、SCOPE 对比、维护记录与开发归档保留在相应研究/归档目录，不自动混入用户包。
-- 开发文档在 C 盘维护；供用户阅读的手册可以随发布包提供副本。测试脚本、验收摘要在 C 盘项目；原始测试日志和输出在项目忽略目录 .test/，不随用户包分发。项目内全部可复现案例工程在 `tests/`（随仓库提交；2026-11-27 起 `assets/examples` 与 `tests/research-cases` 已并入，不区分回归、示例或研究案例，正向与反演同在一个案例目录，见 `tests/README.md`），与忽略目录 `.test/` 不是同一位置。
+- 开发文档在 C 盘维护；供用户阅读的手册可以随发布包提供副本。测试脚本、验收摘要在 C 盘项目；原始测试日志和输出在项目忽略目录 .test/，不随用户包分发。**2026-12-14 分层整理**：
+  - 仓库 `tests/` 只放**一定会随安装包一起打包进程序的全功能轻量小案例**（当前 11 个注册示例 + 1 个并列反演工程，共约 5.8 MB，全部登记在 `tests/catalog.json`，覆盖全部 7 大模式与核心物理方法，不依赖已移除的 `tests/inputs/`；见 `tests/README.md`）。大体积研究案例（001–004 研究变体）、Python 生长/孪生案例（008-growth）与北京 300 m 完整参考图均已自包含迁出到外部发布目录 `D:/releases/streamstudio/cases/`。
+  - 仓库 `assets/` 只放**随安装包打包的通用数据库**（约 87.6 MB：3.31 MB 紧凑二进制大气 LUT `simple_modtran_lut.bin`、光谱库、DEM 库、纹理库、48 个通用 OBJ 模型）。大体积精细植被模型（5 棵 >15 MB 真实树）、8 个作物多生育期 OBJ 以及 RAMI-V 森林基准场景库（`HET07_JPS_SUM`，71.4 MB）归入**加强数据库**，单独放在 `D:/releases/streamstudio/databases/Enhanced-Assets/`；原始可读大气 CSV 备份在 `D:/releases/streamstudio/databases/Atmosphere-LUT-CSV/`；案例重型报告图件与非随包开发文档 PDF 放 `D:/releases/streamstudio/cases/` 与 `D:/releases/streamstudio/docs/`。
 - 可行案例必须具备完整输入、相对路径、操作说明和明确的运行核验范围。文件齐全或哈希相同只能证明文件完整性，不能替代运行检查或科学精度验证。
 - 公开发布的网盘分享链接记在仓库首页 README 的“百度网盘”一节、[在线图文案例库](cases/README.md)与 [开发更新与用户发布](development-and-release.md) 里；更换分享链接时三处同步更新，旧链接注明被替换，避免同一入口出现两个有效链接。当前链接（2026-12-10 起，网盘内「STREAM 分享」）：https://pan.baidu.com/s/1mfdpK94ORjf75R8xSZTJqg?pwd=j2pn ，提取码 `j2pn`。
 

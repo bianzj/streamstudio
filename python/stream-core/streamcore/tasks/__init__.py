@@ -24,7 +24,6 @@ from streamcore.unified_params import (
     LEAF_EMISSIVITY as _LEAF_EMISSIVITY,
     LST_WAVELENGTH_UM as _LST_WAVELENGTH_UM,
     PRODUCT_TEMPERATURE_RANGE_K as _PRODUCT_RANGE_K,
-    SCATTERING_FACTOR as _SCATTERING_FACTOR,
     SOIL_EMISSIVITY as _SOIL_EMISSIVITY,
 )
 from streamcore.unified_params import ATMOSPHERE_CO2_PPM as _CO2_PPM  # 生长任务 co2 缺省 415 / 400 → 380（classes.json atmosphere.co2）
@@ -65,7 +64,11 @@ class TaskSpec:
 
     def parameter_values(self, supplied: dict) -> dict:
         values = {key: param.default for key, param in self.parameters.items()}
-        values.update({key: value for key, value in supplied.items()})
+        for key, value in supplied.items():
+            # E1-2：显式传入 null 时不覆盖非 None 缺省值，避免后续 float(None) 导致任务崩溃（exit 3）。
+            if value is None and key in self.parameters and self.parameters[key].default is not None:
+                continue
+            values[key] = value
         return values
 
     def function(self):
@@ -156,7 +159,9 @@ def validate_request(request) -> tuple[list[str], list[str]]:
         if name not in spec.inputs:
             warnings.append(f"任务 {spec.name} 不使用输入 {name}，已忽略")
     for name, param in spec.parameters.items():
-        problem = _check_type(name, param, parameters.get(name, param.default if param.default is not None else None))
+        raw = parameters.get(name)
+        effective = param.default if raw is None else raw
+        problem = _check_type(name, param, effective)
         if problem:
             errors.append(problem)
     for name in parameters:
@@ -178,32 +183,42 @@ MODULE_PACKAGES = {"numpy": "numpy", "scipy": "scipy", "h5py": "h5py", "osgeo": 
                    "numba": "numba", "jax": "jax", "pcse": "pcse"}
 
 
+SPLIT_WINDOW_EMISSIVITY_PARAMETERS = {
+    # 2026-12-10：混合像元发射率改用引擎同一套 TiRT 四组分；原 LS4T scatteringFactor 不再使用。
+    # 2026-12-14：inv.split_window 与 sensors.read 的顺带 LST 共用这组参数和同一实现（inversion.split_window_emissivity）。
+    "hotspot": Param("number", 0.2, "热点参数（与引擎 inversion.tirt.hotspot 缺省相同）", minimum=0, maximum=1),
+    "defaultEmissivityShort": Param("number", 0.97, "既无有效发射率也无土壤/叶片发射率（或缺太阳几何）时使用的常数", minimum=0.5, maximum=1),
+    "defaultEmissivityLong": Param("number", 0.975, "同上，长波段", minimum=0.5, maximum=1),
+}
+
 SPLIT_WINDOW = TaskSpec(
     name="inv.split_window", title="分裂窗地表温度",
     description="LS4T 广义分裂窗（8 项特征、视角插值、水汽分箱）。发射率可直接给两个波段的有效发射率，"
-                "也可给土壤/叶片发射率与 LAI 由 LS4T 混合像元公式计算。与引擎 runSplitWindow 公式相同。",
+                "也可给土壤/叶片发射率、LAI 与太阳/观测几何（sza、saa、vaa），按引擎同一套 TiRT 四组分热权重"
+                "（streaminv.rt.hom.component_emissivities）计算；缺太阳几何时按常数发射率并标注降级。"
+                "直接给有效发射率时与引擎 runSplitWindow 结果口径相同。",
     entry="streamcore.tasks.inversion:split_window", modules=("numpy", "osgeo"), packages=("streamcore", "streaminv"),
     inputs={
         "btShort": Input(_field_doc("短波段（约 11 μm）大气顶亮温 K"), required=True),
         "btLong": Input(_field_doc("长波段（约 12 μm）大气顶亮温 K"), required=True),
         "emissivityShort": Input(_field_doc("短波段有效发射率")),
         "emissivityLong": Input(_field_doc("长波段有效发射率")),
-        "soilEmissivityShort": Input(_field_doc("短波段土壤发射率（与 LAI 一起用，替代有效发射率）")),
+        "soilEmissivityShort": Input(_field_doc("短波段土壤发射率（与 LAI、太阳几何一起用，替代有效发射率）")),
         "soilEmissivityLong": Input(_field_doc("长波段土壤发射率")),
         "leafEmissivityShort": Input(_field_doc("短波段叶片发射率")),
         "leafEmissivityLong": Input(_field_doc("长波段叶片发射率")),
         "lai": Input(_field_doc("叶面积指数")),
+        "sza": Input(_field_doc("太阳天顶角 度；与 saa、vaa 一起用于四组分发射率")),
+        "saa": Input(_field_doc("太阳方位角 度（自北起顺时针）")),
+        "vaa": Input(_field_doc("观测方位角 度（自北起顺时针）")),
         "waterVapour": Input(_field_doc("柱水汽 cm；缺失时用参数 defaultWaterVapourCm 并标注降级")),
         "vza": Input(_field_doc("观测天顶角 度；缺失时按 0° 并标注降级")),
         "mask": Input(_field_doc("云/无效掩膜，非 0 为云")),
     },
     parameters={
         "coefficients": Param("path", None, "系数文件：LS4T .npz、引擎 JSON（viewZenithNodesDeg/waterVapourEdgesCm/coefficients）或旧版 SLSTR 66×15 文本", required=True),
-        # 2026-12-08 参数统一：scatteringFactor 0.75 → 0.05；validRangeK [220, 365] → 产品有效域 [200, 380]
-        "scatteringFactor": Param("number", _SCATTERING_FACTOR, "LS4T 混合发射率的多次散射因子"),
         "defaultWaterVapourCm": Param("number", 2.0, "缺少水汽输入时使用的常数（cm）", minimum=0),
-        "defaultEmissivityShort": Param("number", 0.97, "既无有效发射率也无土壤/叶片发射率时使用的常数", minimum=0.5, maximum=1),
-        "defaultEmissivityLong": Param("number", 0.975, "同上，长波段", minimum=0.5, maximum=1),
+        **SPLIT_WINDOW_EMISSIVITY_PARAMETERS,
         "validRangeK": Param("number-list", list(_PRODUCT_RANGE_K), "有效地表温度范围 K"),
     },
     engine_fallback="stream-engine 分裂窗（runSplitWindow），只支持直接给有效发射率的写法",
@@ -439,8 +454,17 @@ SENSOR_READ = TaskSpec(
         "file": Param("path", None, "数据文件或目录（SLSTR 原始产品为 .SEN3 目录）", required=True),
         "format": Param("string", "auto", "auto（先按 LS4T-DATA 读，再按原始输入读）、data 或 native", choices=("auto", "data", "native")),
         "view": Param("string", None, "SLSTR / AATSR 原始产品的视角 nadir 或 oblique"),
-        "auxiliary": Param("path", None, "LST 辅助文件（发射率、LAI、水汽），可选"),
+        "auxiliary": Param("path", None, "LST 辅助文件（发射率、LAI、水汽；可另含太阳天顶角/太阳方位角/观测方位角波段 "
+                                         "solar_zenith_deg、solar_azimuth_deg、view_azimuth_deg 或 sza、saa、vaa），可选"),
+        "cloudMask": Param("path", None, "逐时次云掩膜栅格（如 MSG CLM 转成的 GeoTIFF：clm 波段按 EUMETSAT 编码 2=云、3=未处理，"
+                                         "其他波段名非 0 为云），可选；只对提供逐时次云掩膜入口的读取器（MSG 原始输入）"),
+        # 2026-12-15：MSG 原始输入（.nat）必需的静态几何 GeoTIFF（latitude_deg、longitude_deg、view_zenith_deg，可选 cloud_mask）；
+        # 原先任务没有这个参数，读取器的 static_file 恒为空，MSG 原始输入必然失败
+        "staticFile": Param("path", None, "MSG 原始输入的静态几何 GeoTIFF（含 latitude_deg、longitude_deg、view_zenith_deg 波段），"
+                                          "读 MSG 原始 .nat 时必需；其他传感器不用"),
         "coefficients": Param("path", None, "分裂窗系数（LS4T .npz、引擎 JSON 或旧版 SLSTR 文本），可选；只对双通道传感器"),
+        # 2026-12-14：顺带 LST 的发射率与 inv.split_window 同一实现、同一组参数（TiRT 四组分；缺太阳几何时按常数并标注降级）
+        **SPLIT_WINDOW_EMISSIVITY_PARAMETERS,
         # 2026-12-08 参数统一：分裂窗 LST 有效域 [220, 365] → 产品有效域 [200, 380]
         "validRangeK": Param("number-list", list(_PRODUCT_RANGE_K), "有效地表温度范围 K"),
     },
@@ -486,6 +510,8 @@ CROP_GROWTH = TaskSpec(
                                          "soybean 春大豆（东北）、soybean-summer 夏大豆（黄淮海）、cotton 棉花（新疆膜下滴灌）；generic-c3 / generic-c4 "
                                          "或其他名称用通用参数并标注（高粱、谷子、甘蔗按 C4）"),
         "startDate": Param("string", None, "播种日期 YYYY-MM-DD（水稻为移栽日）", required=True),
+        "stopDate": Param("string", None, "仅点模式：推进至该日结束 YYYY-MM-DD；未收获时自动写出可续算的断点"),
+        "checkpointIn": Param("path", None, "仅点模式：从日末断点次日续算；保留原 startDate 及历史气象，校验失败时标注并重算"),
         "startType": Param("string", None, "startDate 是播种（sowing）还是出苗 / 移栽（emergence）；缺省按作物（水稻为 emergence）",
                            choices=("sowing", "emergence")),
         "harvestDate": Param("string", None, "收获日期 YYYY-MM-DD；缺省为成熟后 harvestDelayDays 天"),
@@ -694,7 +720,7 @@ SCENE_GROWTH = TaskSpec(
     description="STREAM 植被生长模块的整景入口：按土地覆盖栅格把每个像元分派到作物 / 果园 / 森林 / 草地分支（逐像元向量化），"
                 "在输出日期写统一字段的多波段 GeoTIFF：LAI、枯叶 LAI、冠层高、覆盖度、根区土壤水分、水分胁迫、Cab、Vcmax25、状态码，"
                 "另有 branch.tif、各地类规则与平均值表。" + _SCENE_DESCRIPTION,
-    entry="streamcore.tasks.growth_tasks:scene_task", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    entry="streamcore.tasks.growth_tasks:scene_task", modules=("numpy", "osgeo"), packages=("streamcore", "streamgrowth"),
     inputs={"landCover": Input(_raster_doc("土地覆盖（IGBP 或 classMap 里的编码）；定义网格"), required=True), **_SCENE_INPUTS},
     parameters={
         "weather": Param("path", None, _WEATHER_DOC + "；要覆盖第一个输出日期之前至少一年（森林、草地、果园起转，冬小麦跨年）", required=True),
@@ -713,7 +739,7 @@ STREAM_COUPLING = TaskSpec(
                 "并生成新的影像工程 project_YYYYMMDD.json：LAI、土壤水分与逐像元植被参数（Cab、Cw、Cdm、Vcmax25、植被高度）换成植被生长的结果，"
                 "EB 的土壤水分来源改为用户栅格，其余设置不变，"
                 "可在影像工作台打开或用 stream-engine 直接运行。" + _SCENE_DESCRIPTION,
-    entry="streamcore.tasks.growth_tasks:stream_task", modules=("numpy",), packages=("streamcore", "streamgrowth"),
+    entry="streamcore.tasks.growth_tasks:stream_task", modules=("numpy", "osgeo"), packages=("streamcore", "streamgrowth"),
     inputs=_SCENE_INPUTS,
     parameters={
         "project": Param("path", None, "STREAM 影像模拟工程（stream-project.json / project.json 或其目录）", required=True),
@@ -728,10 +754,38 @@ STREAM_COUPLING = TaskSpec(
     notes="叶片结构参数 N 与其他参数仍按地类（classes.json，可用 classTable 改）；不模拟的像元、无叶像元的植被参数为 NaN，由引擎按地类参数。",
 )
 
+CROP_TWIN = TaskSpec(
+    name="twin.crop", title="作物地块数字孪生（逐日）",
+    description="日初根区实测更新、冠层截留与作物生长双向反馈、实况续算、独立气象预测；玉米可输出逐日三维工程。",
+    entry="streamcore.tasks.twin_tasks:crop_twin", packages=CROP_GROWTH.packages,
+    parameters={
+        **{k: v for k, v in CROP_GROWTH.parameters.items() if k not in ('stopDate', 'outputDates', 'outputIntervalDays', 'checkpointIn')},
+        "crop": Param("string", "maize", CROP_GROWTH.parameters["crop"].description),
+        "asOf": Param("string", None, "实况截止日 YYYY-MM-DD（含当天）", required=True),
+        "fieldId": Param("string", None, "稳定地块标识，隔离对象与历史；缺省按位置、作物和播种日确定"),
+        "eventsFile": Param("path", None, "全季管理事件 JSON 数组，支持灌溉和按对象移除 / 恢复"),
+        "utcOffsetHours": Param("number", None, "气象日相对 UTC 的固定时差（小时）。事件时间带时区时需指定", minimum=-12, maximum=14),
+        "inputNote": Param("string", None, "输入来源与适用限制，随时间轴和三维工程保留"),
+        "observations": Param("path", None, "日初根区观测 CSV：date,root_moisture,qa（体积比，0 合格）"),
+        "checkpointIn": Param("path", None, "上一期实况 history.json；缺省在同一输出目录自动找较早的实况"),
+        "canopyCapacityMmPerLai": Param("number", 0.2, "日冠层水库每单位绿叶 LAI 的最大蓄水 mm，0 关闭截留", minimum=0, maximum=5),
+        "forecastWeather": Param("path", None, "预报逐日气象 CSV，未覆盖日采用无雨持续情景"),
+        "forecastDays": Param("integer", 0, "从最后实况日次日算起的预测天数", minimum=0, maximum=90),
+        "sceneTemplate": Param("path", None, "001-maize/stage-01 三维工程；不填则仅计算逐日序列"),
+        "sceneModel": Param("string", "voxelrt", "三维快照模型；voxelEB 缺少对应日期气象时退回 VoxelRT",
+                            choices=("voxelrt", "voxeleb", "facetrt")),
+        "voxelMeteo": Param("path", None, "VoxelEB 逐节点气象表；可在路径中写 {date} 代表 YYYY-MM-DD，日序须匹配"),
+        "voxelSizeM": Param("number", None, "体元边长（米）；默认沿用模板", minimum=0.01, maximum=100),
+        "survey": Param("path", None, "玉米单株调查或归一化点云 CSV；未提供时用模板示例位置"),
+        "surveyDate": Param("string", None, "测量日期 YYYY-MM-DD（提供调查表时必填）"),
+        "sceneDates": Param("string-list", None, "输出三维工程的日期列表；缺省实况末日及预测末日"),
+    },
+)
+
 TASKS: dict[str, TaskSpec] = {spec.name: spec for spec in (SPLIT_WINDOW, LSCT2, LSCT3, ANGLE, TIME, TVDI, STREAM_PROJECT,
                                                             DOWNSCALE, FUSION, TEMPORAL, MONTHLY, SENSOR_READ,
                                                             CROP_GROWTH, ORCHARD_GROWTH, FOREST_GROWTH, GRASS_GROWTH, SCENE_GROWTH,
-                                                            STREAM_COUPLING)}
+                                                            STREAM_COUPLING, CROP_TWIN)}
 
 
 def register(spec: TaskSpec) -> None:

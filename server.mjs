@@ -30,7 +30,7 @@
 import { createServer } from 'node:http'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
-import { createInterface } from 'node:readline'
+// 2026-12-15：node:readline 只用于已删除的 FacetEB 逐节点握手，导入一并删除。
 import { closeSync, copyFileSync, cpSync, createReadStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { copyFile as copyFileAsync, cp as cpAsync } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
@@ -46,7 +46,7 @@ import {
 } from './server/facet-result.mjs'
 import { BUILTIN_METEO_PATH, createDefaultProject, DEFAULT_SCENE_MODEL, normalizeMeteoPath, normalizeProject, normalizeRunTimeoutMinutes, PROJECT_MODES, PROJECT_SCHEMA_VERSION, sensorBandValues, sensorViewAngles, stringifyProject, validateProject } from './src/renderer/src/project-schema.js'
 import { applySceneToUnified, sceneProjectToUnified, isUnifiedProject, normalizeUnified, stringifyUnifiedProject, unifiedToSceneProject, validateUnifiedVersion } from './src/renderer/src/project-unified.js'
-import { prepareRuntimeSceneProject, RUNTIME_SCENE_PREFIX } from './tools/runtime-scene.mjs'
+import { prepareRuntimeSceneProject, RUNTIME_SCENE_PREFIX, sceneRasterRefs } from './tools/runtime-scene.mjs'
 import { generateTarpCover } from './tools/tarp-cover.mjs'
 import { exportProjectUsd } from './tools/usd-export.mjs'
 import { buildProjectFromUsd } from './tools/usd-import.mjs'
@@ -54,16 +54,21 @@ import { nativeEngineCandidates, resolveNativeEngine } from './server/native-eng
 import { SEPROJECT_FILE, isEngineProject, stringifyEngineProject } from './server/engine-project.mjs'
 import { prepareAsciiRun, sweepAsciiAliases } from './server/ascii-path.mjs'
 import { DEFAULT_OSSE_OBSERVATIONS, INVERSION_PARAMETERS, OBSERVATION_FIELDS, runFacetInversion, runFacetOsse, stopFacetInversionEngines } from './server/facet-inversion.mjs'
+import { runSceneRetrieval, runSceneRetrievalOsse, stopSceneRetrievalEngines } from './server/scene-retrieval/index.mjs'
 import { createStreamService } from './server/stream/index.mjs'
 import { listProjectRuns, ownedRun, projectHistoryScope, projectRunProducts, sceneHistoryConfig } from './server/run-history.mjs'
-import { pruneRunsInBackground, publishRunManifest, RUN_KINDS, SCENE_RUN_KIND, setRunPinned } from './server/run-retention.mjs'
+import { pruneRunsInBackground, publishRunManifest, RUN_KINDS, SCENE_RUN_KIND, SCENE_RUN_KINDS, setRunPinned } from './server/run-retention.mjs'
 import { renameSyncRetry } from './server/fs-retry.mjs'
 import { backendFallbackWarning, createBackendTracker } from './server/engine-backend.mjs'
 import { mapStreamScenePaths } from './server/stream/config.mjs'
 import { BINARY_RESULT_TYPE, ByteLru, encodeBinaryResult, fileStamp, resultCacheBudgets } from './server/result-cache.mjs'
 import { createRasterTools } from './server/stream/rasters.mjs'
+// 2026-12-15：TIFF/BigTIFF 按需读取与 IFD 解析（readTiff 与 rasters.mjs readTiffHeader 共用）。
+import { openFileReader, readTiffDirectory } from './server/tiff-ifd.mjs'
 import { createTaskPool, ownedBytes, receivedBytes, runTaskOnce, serveTaskOnce, serveTasks } from './server/task-pool.mjs'
-import { ENGINE_EXIT } from './src/renderer/src/engine-protocol.generated.js'
+import { ENGINE_EXIT, isSceneSolver, legacySolverMode, normalizeSolverMode, solverLabel } from './src/renderer/src/engine-protocol.generated.js'
+// 2026-12-15：大气参数范围共用一处定义（三维 / 像元同值）。
+import { clampAtmosphereValue } from './src/renderer/src/param-defaults.js'
 
 // 模块 1：路径根、版本号与运行模式开关。
 // PROJECT_ROOT 为源码根；RESOURCE_ROOT 为打包后的资源根（可由环境变量覆盖），GUI 输出目录在其下。
@@ -83,6 +88,7 @@ const GUI_OUTPUT_DIR = join(RESOURCE_ROOT, 'gui')
 // --api-only：只提供 /api，不托管前端静态文件。
 const apiOnly = process.argv.includes('--api-only')
 const modes = new Set(PROJECT_MODES)
+const resolveSceneMode = (value) => (isSceneSolver(value) ? legacySolverMode(value) : value)
 const MODEL_ROOT = join(PROJECT_ROOT, 'models')
 // 共享只读资源根（安装包 resources/ 或开发树 assets/、tests/）：大气 LUT、纹理库、内置示例输入等。
 // 这些文件每次运行不复制，只在 run-manifest 记录文件身份；工程内或用户自己的外部文件才复制到 input/assets/。
@@ -247,7 +253,8 @@ function runPostprocessTask(running, task, args) {
 }
 // STREAM remote-sensing image simulation: an independent module with its own API, queue and events.
 // STREAM 遥感影像模拟服务：独立模块，把本文件的 json/body/readTiff 等工具函数注入，避免循环依赖。
-const streamService = createStreamService({ resourceRoot: RESOURCE_ROOT, modelRoot: MODEL_ROOT, json, body, readTiff, normalizeHostPath, windowsPath,
+// 2026-12-15：另注入 readTiffBands（轻量多波段取值）与 projectAssetPath（资源路径解析，只此一份实现）。
+const streamService = createStreamService({ resourceRoot: RESOURCE_ROOT, modelRoot: MODEL_ROOT, json, body, readTiff, readTiffBands, normalizeHostPath, windowsPath, projectAssetPath,
   runTask: (task, args, options) => heavyTasks.run(task, args, options).then(toJsonBytes) })
 
 // 返回第一个存在的引擎候选；都不存在时返回首选路径（供后续报“找不到引擎”）。
@@ -390,6 +397,44 @@ function runProductPaths(directory) {
     }
   }
   return files.map(path => relative(directory, path).replaceAll('\\', '/')).sort()
+}
+
+// 2026-12-15：LiDAR / 毫米波点云产物识别（引擎 lidar.cpp / mmwave_radar.cpp 在运行目录以 <fileName> 为前缀写出
+//   <p>.las、<p>_waveforms.bin、<p>_footprints.csv、<p>_points.csv、<p>_summary.json、<p>_ra_fNNN.tif；
+//   前缀取 configuration.lidar/mmwave.fileName，缺省 lidar / mmwave）。这些产物暂不在界面展示（listResults 过滤），
+//   但由 runProductPaths 登记进 run-manifest，计入 hasResults，删除三维结果时一并删除。
+const POINT_CLOUD_SENSORS = { lidar: 'lidar', mmwave: 'mmwave' }
+const POINT_CLOUD_SUFFIX = /^(?:\.las|_waveforms\.bin|_footprints\.csv|_points\.csv|_summary\.json|_ra_f\d+\.tiff?)$/
+
+// 作用：从一个工程/快照文档里收集 lidar/mmwave 的 fileName（configuration.*、根级 *、modes.*.configuration.* 均可）。
+function pointCloudPrefixesFromDocument(document, found = { lidar: new Set(), mmwave: new Set() }, depth = 0) {
+  if (!document || typeof document !== 'object' || Array.isArray(document) || depth > 4) return found
+  for (const [key, value] of Object.entries(document)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    if (key in POINT_CLOUD_SENSORS) {
+      const name = typeof value.fileName === 'string' ? basename(normalizeHostPath(value.fileName.trim())) : ''
+      if (name) found[key].add(name)
+    } else pointCloudPrefixesFromDocument(value, found, depth + 1)
+  }
+  return found
+}
+
+// 作用：求某运行目录的点云产物前缀（读运行快照；读不到或未配置时用缺省前缀）。
+function pointCloudPrefixes(directory) {
+  const found = { lidar: new Set(), mmwave: new Set() }
+  for (const snapshot of [join(directory, 'input', 'project.json'), join(directory, 'input', SEPROJECT_FILE), join(directory, 'source-project.json')]) {
+    try { pointCloudPrefixesFromDocument(JSON.parse(readFileSync(snapshot, 'utf8').replace(/^\uFEFF/, '')), found) } catch {}
+  }
+  return Object.entries(found).flatMap(([sensor, names]) => names.size ? [...names] : [POINT_CLOUD_SENSORS[sensor]])
+}
+
+// 作用：判断文件名是否为点云产物（前缀 + 已知后缀，不区分大小写）。
+function isPointCloudProductName(name, prefixes) {
+  const lower = basename(String(name || '')).toLowerCase()
+  return prefixes.some(prefix => {
+    const head = String(prefix || '').toLowerCase()
+    return head && lower.startsWith(head) && POINT_CLOUD_SUFFIX.test(lower.slice(head.length))
+  })
 }
 
 // 作用：为一次运行创建隔离输出目录 <outDir>/runs/<runId>，冻结输入并写出初始 manifest。
@@ -987,6 +1032,10 @@ function normalizeStoredProjectPaths(project, baseDir) {
   if (configuration.outDir) configuration.outDir = projectStoredPath(configuration.outDir, baseDir)
   if (configuration.meteo?.path) configuration.meteo.path = projectStoredPath(configuration.meteo.path, baseDir)
   if (configuration.scene?.demFile) configuration.scene.demFile = projectStoredPath(configuration.scene.demFile, baseDir)
+  // 2026-12-15：大气查找表与 mapSceneInputPaths 一致，也按工程相对路径保存。
+  if (configuration.atmosphere?.lutFile) configuration.atmosphere.lutFile = projectStoredPath(configuration.atmosphere.lutFile, baseDir)
+  // 2026-12-15：三维栅格参数（土壤含水量、LAI、冠层高度、旧 ladFile）的文件；键表只在 runtime-scene.mjs sceneRasterRefs 一处。
+  for (const ref of sceneRasterRefs(configuration.scene)) ref.set(projectStoredPath(ref.value, baseDir))
   for (const item of configuration.objects?.items || []) {
     if (item.fileName) item.fileName = projectStoredPath(item.fileName, baseDir)
     if (item.positionFile) item.positionFile = projectStoredPath(item.positionFile, baseDir)
@@ -1009,6 +1058,7 @@ function mapSceneInputPaths(configuration, convert) {
   if (normalizeMeteoPath(configuration.meteo?.path) !== BUILTIN_METEO_PATH) map(configuration.meteo, 'path')
   map(configuration.scene, 'demFile')
   map(configuration.atmosphere, 'lutFile')
+  for (const ref of sceneRasterRefs(configuration.scene)) ref.set(convert(ref.value))
   for (const item of configuration.objects?.items || []) {
     map(item, 'fileName')
     map(item, 'positionFile')
@@ -1052,7 +1102,12 @@ function projectFromSource(source, mode) {
   try { parsed = source && typeof source === 'object' ? source : JSON.parse(String(source || '').replace(/^\uFEFF/, '')) }
   catch (error) { throw new Error(`project.json 格式错误：${error.message}`) }
   if (isEngineProject(parsed)) {
-    const section = parsed.modes?.[mode.slice(1).toLowerCase()]
+    // 2026-12-15：按统一协议归一后在 modes 的各个键（归一后比较）里查找，不再手工 slice(1).toLowerCase()。
+    const wanted = normalizeSolverMode(mode)
+    const key = parsed.modes && typeof parsed.modes === 'object'
+      ? (wanted in parsed.modes ? wanted : Object.keys(parsed.modes).find((name) => normalizeSolverMode(name) === wanted))
+      : undefined
+    const section = wanted && key ? parsed.modes[key] : undefined
     if (!section?.configuration) throw new Error(`运行工程缺少 ${mode} 配置`)
     parsed = section
   }
@@ -1070,10 +1125,25 @@ const objMedianAreaCache = new Map()
 function projectAssetPath(value, baseDir) {
   const hostPath = normalizeHostPath(value)
   if (!hostPath) return ''
-  if (isAbsolute(hostPath)) return resolve(hostPath)
+  if (isAbsolute(hostPath)) {
+    const abs = resolve(hostPath)
+    if (!existsSync(abs) && /\.csv$/i.test(abs)) {
+      const bin = abs.replace(/\.csv$/i, '.bin')
+      if (existsSync(bin)) return bin
+    }
+    return abs
+  }
   const localPath = resolve(baseDir, hostPath)
   const sharedPath = /^assets[\\/]/i.test(hostPath) ? resolve(RESOURCE_ROOT, hostPath) : ''
   if (sharedPath && existsSync(sharedPath)) return sharedPath
+  if (sharedPath && /\.csv$/i.test(sharedPath)) {
+    const sharedBin = sharedPath.replace(/\.csv$/i, '.bin')
+    if (existsSync(sharedBin)) return sharedBin
+  }
+  if (!existsSync(localPath) && /\.csv$/i.test(localPath)) {
+    const localBin = localPath.replace(/\.csv$/i, '.bin')
+    if (existsSync(localBin)) return localBin
+  }
   return localPath
 }
 
@@ -1393,20 +1463,86 @@ function runPreflight(input, project, mode) {
   return result
 }
 
-// 作用：读取大气查找表 CSV 并按 (模式, 气溶胶, 水汽, 能见度, 海拔, 天顶角) 组织为光谱曲线。
-// 格式：v2 以 atmosphere_model 表头开头，列为 模式,气溶胶,水汽,能见度,海拔,天顶角,波长,透过率,程辐射；
-//       v1 无前两列和水汽列，按 midlatitude-summer / rural / 水汽=2 补齐。
-// 说明：透过率限幅到 [0,1]，程辐射限幅为非负；列数不足或含非数值的行被跳过；单位待核对。
-// 输出：{ spectra, waterVapor[], visibility[], altitude[], zenith[] }（各轴升序），按 (size, mtime) 缓存。
+function parseBinaryAtmosphereLut(buffer) {
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+  let offset = 8
+  const nModels = view.getUint32(offset, true); offset += 4
+  const nAerosols = view.getUint32(offset, true); offset += 4
+  const nWater = view.getUint32(offset, true); offset += 4
+  const nVis = view.getUint32(offset, true); offset += 4
+  const nAlt = view.getUint32(offset, true); offset += 4
+  const nZen = view.getUint32(offset, true); offset += 4
+  const nWave = view.getUint32(offset, true); offset += 4
+  const flags = view.getUint32(offset, true); offset += 4
+  if (flags !== 0) throw new Error(`不支持的二进制大气查找表标志：${flags}`)
+  const readStrings = (count) => {
+    const list = []
+    for (let i = 0; i < count; i += 1) {
+      const len = view.getUint16(offset, true); offset += 2
+      list.push(buffer.subarray(offset, offset + len).toString('utf8'))
+      offset += len
+    }
+    return list
+  }
+  const readFloats = (count) => {
+    const arr = new Float32Array(count)
+    for (let i = 0; i < count; i += 1) { arr[i] = view.getFloat32(offset, true); offset += 4 }
+    return arr
+  }
+  const models = readStrings(nModels)
+  const aerosols = readStrings(nAerosols)
+  const waterVapor = Array.from(readFloats(nWater))
+  const visibility = Array.from(readFloats(nVis))
+  const altitude = Array.from(readFloats(nAlt))
+  const zenith = Array.from(readFloats(nZen))
+  const wavelength = readFloats(nWave)
+  const totalGrid = nModels * nAerosols * nWater * nVis * nAlt * nZen
+  const transAll = readFloats(totalGrid * nWave)
+  const pathAll = readFloats(totalGrid * nWave)
+  const spectra = new Map()
+  let gridIdx = 0
+  for (const model of models) {
+    for (const aerosol of aerosols) {
+      for (const w of waterVapor) {
+        for (const v of visibility) {
+          for (const a of altitude) {
+            for (const z of zenith) {
+              const base = gridIdx * nWave
+              spectra.set(`${model}|${aerosol}|${w}|${v}|${a}|${z}`, {
+                wavelength,
+                transmittance: transAll.subarray(base, base + nWave),
+                pathRadiance: pathAll.subarray(base, base + nWave)
+              })
+              gridIdx += 1
+            }
+          }
+        }
+      }
+    }
+  }
+  return { spectra, waterVapor, visibility, altitude, zenith }
+}
+
+// 作用：读取大气查找表（支持 SMLUT001 紧凑二进制或 v1/v2 CSV；.csv 不存在时自动回退同名 .bin）。
 function loadAtmosphereLut(path) {
-  const normalized = resolve(normalizeHostPath(path))
+  let normalized = resolve(normalizeHostPath(path))
+  if (!existsSync(normalized) && /\.csv$/i.test(normalized)) {
+    const binFallback = normalized.replace(/\.csv$/i, '.bin')
+    if (existsSync(binFallback)) normalized = binFallback
+  }
   if (!existsSync(normalized)) throw new Error(`找不到大气查找表：${normalized}`)
   const stat = statSync(normalized)
   const cached = atmosphereLutCache.get(normalized)
   if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.table
+  const raw = readFileSync(normalized)
+  if (raw.length >= 40 && raw.subarray(0, 8).toString('ascii') === 'SMLUT001') {
+    const table = parseBinaryAtmosphereLut(raw)
+    atmosphereLutCache.set(normalized, { size: stat.size, mtimeMs: stat.mtimeMs, table })
+    return table
+  }
   const spectra = new Map(), waterVapor = new Set(), visibility = new Set(), altitude = new Set(), zenith = new Set()
   let version2 = false
-  for (const line of readFileSync(normalized, 'utf8').split(/\r?\n/)) {
+  for (const line of raw.toString('utf8').split(/\r?\n/)) {
     if (!line || line.startsWith('#')) continue
     if (line.startsWith('atmosphere_model')) { version2 = true; continue }
     if (line.startsWith('visibility_km')) continue
@@ -1859,14 +1995,19 @@ function writeRadiosityTiffForAngle(jsonPath, inputPath, mode, viewAngleOverride
   const rawAtmosphereModel = String(atmosphere.model || '')
   const atmosphereModel = ['tropical', 'midlatitude-summer', 'midlatitude-winter'].includes(rawAtmosphereModel)
     ? rawAtmosphereModel : 'midlatitude-summer'
-  const atmosphereWaterVapor = Math.max(0.5, Math.min(5, Number(atmosphere.waterVapor) || 2))
+  // 2026-12-15：水汽 / 能见度按共用 ATMOSPHERE_RANGES 规整（0–20 g cm⁻²、0.5–200 km，与像元侧同值；0 水汽不再被 `|| 2` 改掉）；
+  //   超出 LUT 节点时 atmosphereAxisWeight 夹到端点节点。
+  const atmosphereWaterVapor = clampAtmosphereValue('waterVapor', atmosphere.waterVapor)
   const rawAtmosphereAerosol = String(atmosphere.aerosol || '')
   const atmosphereAerosol = ['rural', 'urban'].includes(rawAtmosphereAerosol) ? rawAtmosphereAerosol : 'rural'
-  const atmosphereVisibility = Math.max(10, Math.min(50, Number(atmosphere.visibility) || 23))
+  const atmosphereVisibility = clampAtmosphereValue('visibility', atmosphere.visibility)
   const configuredAtmospherePath = String(atmosphere.lutFile || '')
-  const atmospherePath = configuredAtmospherePath && configuredAtmospherePath !== 'assets/atmosphere/simple_modtran_lut.csv'
-    ? (isAbsolute(configuredAtmospherePath) ? configuredAtmospherePath : resolve(dirname(inputPath), configuredAtmospherePath))
-    : join(RESOURCE_ROOT, 'assets', 'atmosphere', 'simple_modtran_lut.csv')
+  const isBuiltinAtmosphereLut = !configuredAtmospherePath
+    || configuredAtmospherePath === 'assets/atmosphere/simple_modtran_lut.bin'
+    || configuredAtmospherePath === 'assets/atmosphere/simple_modtran_lut.csv'
+  const atmospherePath = isBuiltinAtmosphereLut
+    ? join(RESOURCE_ROOT, 'assets', 'atmosphere', 'simple_modtran_lut.bin')
+    : (isAbsolute(configuredAtmospherePath) ? configuredAtmospherePath : resolve(dirname(inputPath), configuredAtmospherePath))
   const atmosphereTable = atmosphereEnabled ? loadAtmosphereLut(atmospherePath) : null
   const atmosphereAltitude = Math.max(0, Number(sensorWorld[2]) || 0) / 1000
   // 温度输出用的热红外波长（取第一个非光学波段，缺省 10500 nm）；天空等效温度下限 120 K，缺省 250 K。
@@ -2609,7 +2750,7 @@ function writeUnifiedProject(path, unified) {
   const temporaryPath = path + '.tmp'
   try {
     writeFileSync(temporaryPath, stringifyUnifiedProject(unified), 'utf8')
-    renameSync(realpathSync(temporaryPath), join(realpathSync(dirname(path)), basename(path)))
+    renameSyncRetry(realpathSync(temporaryPath), join(realpathSync(dirname(path)), basename(path)))
   } catch (error) {
     try { if (existsSync(temporaryPath)) unlinkSync(temporaryPath) } catch {}
     throw error
@@ -2700,7 +2841,13 @@ function migrateProject(inputPath, project) {
     spectra: (project.configuration?.spectra || []).map((item) => [item.fileName, item.physicalTexture?.fileName, item.classTexture?.fileName, item.opennessTexture?.fileName])
   })
   if (!sceneMigrated && !meteoPathRepaired && originalPaths === normalizedPaths) return project
-  return writeProject(inputPath, project)
+  try {
+    return writeProject(inputPath, project)
+  } catch (error) {
+    // 健壮优先：只读目录或文件被占用导致迁移回写失败时，保留内存中的迁移结果继续打开工程，不阻断查看/另存为。
+    console.warn(`STREAM STUDIO: 打开工程时未能回写迁移结果（以内存副本打开）：${error.message}`)
+    return project
+  }
 }
 
 // 作用：打开工程：解析路径 → 读取 → 迁移 → 记为当前工程（projectFile/projectDir）。
@@ -2741,6 +2888,9 @@ function runProjectFileChoice() {
   if (process.platform !== 'win32' && !existsSync('/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe')) throw new Error('找不到 Windows 文件选择器')
   return new Promise((resolveChoice, reject) => {
     const script = [
+      // B1-3：Windows PowerShell 5.1 默认按系统 ANSI 代码页输出，Node 按 UTF-8 读会把中文路径读成乱码；
+      //   先把控制台输出编码设为 UTF-8（execFile 仍用 encoding:'utf8'）。
+      "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
       "$ErrorActionPreference = 'Stop'",
       "Add-Type -AssemblyName System.Windows.Forms",
       "$dialog = New-Object System.Windows.Forms.OpenFileDialog",
@@ -2943,7 +3093,8 @@ function createProject(data) {
   if (!directory) throw new Error('请输入工程保存目录')
   if (!isAbsolute(directory)) throw new Error('工程保存目录必须是绝对路径')
   if (!name || name === '.' || name === '..' || /[<>:"/\\|?*\x00-\x1f]/.test(name)) throw new Error('工程名称包含无效字符')
-  if (!modes.has(data.mode)) throw new Error('不支持的计算模式')
+  const mode = resolveSceneMode(data.mode)
+  if (!modes.has(mode)) throw new Error('不支持的计算模式')
 
   const target = join(resolve(directory), name)
   if (existsSync(target) && readdirSync(target).length) throw new Error(`工程目录已存在且不为空：${target}`)
@@ -2952,7 +3103,7 @@ function createProject(data) {
 
   const project = createDefaultProject({
     name,
-    mode: data.mode,
+    mode,
     sceneX: data.sceneX,
     sceneY: data.sceneY,
     sceneHeight: data.sceneHeight,
@@ -2969,7 +3120,7 @@ function createProject(data) {
 // 作用：另存为。把当前工程连同输入资源复制到新目录，并重写其中的路径。
 // 步骤 1：校验目录/名称，新目录不得位于当前工程目录内部（避免递归复制）。
 // 步骤 2：校验并规范化 data.project，清空输出目录设置为相对的 output，重置创建/更新时间。
-// 步骤 3：复制 models/positions/spectral/meteorology/terrain/images（不复制 output）。
+// 步骤 3：复制 models/positions/spectral/meteorology/terrain/images/textures（不复制 output）。
 // 步骤 4：rebasePath 重写路径：位于被复制目录内的改为相对路径，其余（含 ../ 外部输入）
 //         保持指向原文件的绝对路径；同时处理 STREAM 场景路径与共享 DEM 路径。
 // 步骤 5：以原统一工程文档为 previous 写出新工程，使 STREAM 部分也一起保留。
@@ -3004,7 +3155,9 @@ function saveProjectAs(data) {
   project.configuration.outDir = 'output'
 
   mkdirSync(target, { recursive: true })
-  const copiedFolders = ['models', 'positions', 'spectral', 'meteorology', 'terrain', 'images']
+  // B1-4：纹理导入到 <工程>/textures（见 /api/project/import-texture），另存为也要复制，否则 rebasePath 会把纹理
+  //   引用改写成指向旧工程的绝对路径（与运行隔离目录 inputDirectories 的列表保持一致）。
+  const copiedFolders = ['models', 'positions', 'spectral', 'meteorology', 'terrain', 'images', 'textures']
   for (const folder of copiedFolders) {
     const source = join(sourceDirectory, folder)
     const destination = join(target, folder)
@@ -3054,9 +3207,10 @@ function listExamples() {
   if (!existsSync(catalogPath)) return []
   const catalog = JSON.parse(readFileSync(catalogPath, 'utf8').replace(/^\uFEFF/, ''))
   return (catalog.examples || [])
-    .filter((entry) => exampleSourceFile(entry))
-    .map(({ id, label, recommendedMode, focus, category, categoryLabel, tier, note }) => ({
-      id, label, recommendedMode: recommendedMode || '', focus: focus || [], category: category || 'other',
+    // 2026-12-15：hidden 条目（LiDAR、毫米波示例，暂不在界面显示）不列给前端，仍保留在 tests/ 供回归与命令行使用。
+    .filter((entry) => !entry.hidden && exampleSourceFile(entry))
+    .map(({ id, label, solver, recommendedMode, focus, category, categoryLabel, tier, note }) => ({
+      id, label, solver: solver || '', recommendedMode: recommendedMode || '', focus: focus || [], category: category || 'other',
       categoryLabel: categoryLabel || '其他案例', tier: tier || 'featured', note: note || ''
     }))
 }
@@ -3099,7 +3253,7 @@ function openExample(data) {
   const temporaryProject = join(target, `.example-${randomUUID()}.tmp`)
   try {
     copyFileSync(sourceFile, temporaryProject)
-    renameSync(realpathSync(temporaryProject), join(realpathSync(target), basename(copiedProject)))
+    renameSyncRetry(realpathSync(temporaryProject), join(realpathSync(target), basename(copiedProject)))
   } finally { rmSync(temporaryProject, { force: true }) }
   const streamProject = streamService.openProjectFile(copiedProject)
   const opened = streamProject ? { path: streamProject.path, streamProject } : openProject(copiedProject)
@@ -3201,8 +3355,9 @@ function csvCell(value) {
   return `"${String(value ?? '').replaceAll('"', '""')}"`
 }
 
-// 统计 CSV 中的模式标签：引擎模式枚举 → 文件名/列值使用的短名。
-const STATISTICS_MODE_LABELS = { eFacetRT: 'FacetRT', eFacetEB: 'FacetEB', eVoxelRT: 'VoxelRT', eVoxelEB: 'VoxelEB', eRaytracing: 'Raytracing' }
+// 统计 CSV 中的模式标签：2026-12-15 起改用统一协议的 solverLabel（RayTracing 等大小写与协议一致；
+//   文件名仍取其小写 result_statistics_raytracing.csv，与引擎相同），不再手写映射表。
+const statisticsModeLabel = (engineMode) => (isSceneSolver(engineMode) ? solverLabel(engineMode) : '')
 
 // 模块：为刚导出的 TIFF 逐波段计算统计量，并写入同目录 result_statistics_<mode>.csv。
 // 输入：values 为波段顺序（BSQ）排列的数组，下标 = band * width * height + pixel；
@@ -3218,8 +3373,8 @@ function writeRasterStatistics(path, width, height, bands, values, bandNames = [
   // Atmosphere-corrected products end in _f_a / _v_a.
   // 无 engineMode 时的兜底：文件名以 _f / _v（或带大气校正的 _f_a / _v_a）结尾判断面元/体元。
   const geometry = /_(f|v)(?:_a)?\./i.exec(name)?.[1]?.toLowerCase()
-  const mode = STATISTICS_MODE_LABELS[engineMode] || (geometry === 'f' ? (isTimeSeries ? 'FacetEB' : 'FacetRT')
-    : geometry === 'v' ? (isTimeSeries ? 'VoxelEB' : 'VoxelRT') : 'Raytracing')
+  const mode = statisticsModeLabel(engineMode) || solverLabel(geometry === 'f' ? (isTimeSeries ? 'faceteb' : 'facetrt')
+    : geometry === 'v' ? (isTimeSeries ? 'voxeleb' : 'voxelrt') : 'raytracing')
   const statisticsPath = join(dirname(path), `result_statistics_${mode.toLowerCase()}.csv`)
   const solarCell = (value) => Number.isFinite(value) ? value : ''
   const pixelCount = width * height
@@ -3666,6 +3821,13 @@ function deleteThreeDimensionalResults(value) {
       if (extname(dataPath).toLowerCase() === '.json') addSidecars(dataPath)
     }
   }
+  // 2026-12-15：LiDAR / 毫米波点云产物（仅限运行清单登记、已通过输入保护的 products）随三维结果一并删除。
+  const prefixesByDirectory = new Map()
+  for (const path of products) {
+    const owner = dirname(path)
+    if (!prefixesByDirectory.has(owner)) prefixesByDirectory.set(owner, pointCloudPrefixes(owner))
+    if (isPointCloudProductName(path, prefixesByDirectory.get(owner)) && !paths.includes(path)) paths.push(path)
+  }
   for (const path of paths) unlinkSync(path)
   return { directory: windowsPath(directory), deleted: paths.length }
 }
@@ -3722,9 +3884,13 @@ function listResults(value) {
     } catch {}
   }
   // 步骤 2：逐文件分类并生成列表条目。
+  // 2026-12-15：LiDAR / 毫米波点云产物（.las、_waveforms.bin、_summary.json、_points.csv、_footprints.csv、
+  //   _ra_fNNN.tif）暂不在界面展示，按前缀过滤；文件仍登记在 run-manifest 中，可随三维结果删除。
+  const pointCloudNames = pointCloudPrefixes(directory)
   const files = directories.flatMap((currentDirectory) => readdirSync(currentDirectory, { withFileTypes: true })
     .filter((entry) => entry.isFile())
     .filter((entry) => ['.tif', '.tiff', '.json', '.csv'].includes(extname(entry.name).toLowerCase()))
+    .filter((entry) => !isPointCloudProductName(entry.name, pointCloudNames))
     .filter((entry) => !nativeFiles || nativeFiles.has(relative(directory, join(currentDirectory, entry.name)).replaceAll('\\', '/')))
     .map((entry) => {
       const path = join(currentDirectory, entry.name)
@@ -3821,10 +3987,7 @@ function enviTypeSize(type) {
   return ({ 1: 1, 2: 2, 3: 4, 4: 4, 5: 8, 12: 2, 13: 4 })[type] || 0
 }
 
-// TIFF 字段类型 → 每个值的字节数（1 BYTE、2 ASCII、3 SHORT、4 LONG、5 RATIONAL … 12 DOUBLE）。
-function tiffTypeSize(type) {
-  return ({ 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8 })[type] || 0
-}
+// 2026-12-15：TIFF 字段类型表与 IFD 解析移到 server/tiff-ifd.mjs（与 rasters.mjs readTiffHeader 共用，含 BigTIFF）。
 
 // 模块：TIFF LZW 解压（MSB 优先位序，码长 9–12 位，256 = Clear，257 = EOI）。
 // 输入：压缩条带/分块字节；输出：解压后的 Buffer。字典无效时抛错。
@@ -4006,217 +4169,281 @@ function cachedResultSource(path) {
   return source
 }
 
+// 2026-12-15：TIFF 按需读取的缓存条目：只缓存解析好的 IFD（directory）与已解码的“分块 × 波段”数值，
+//   不再把整个文件 readFileSync 进内存（数 GB 的高光谱影像会 OOM）。以 fileStamp 为键，文件改写后自动失效。
+function cachedTiffSource(path) {
+  const before = fileStamp(path)
+  const key = before ? 'tiff:' + before.key : ''
+  const cached = key ? resultCache.get(key) : undefined
+  if (cached) return cached
+  const source = { key, size: before?.size ?? -1, mtimeMs: before?.mtimeMs ?? -1, directory: null, chunks: new Map(), bytes: 4096 }
+  if (!before || !resultCache.set(key, source, source.bytes, [before])) source.key = ''
+  return source
+}
+
+// 2026-12-15：TIFF 解码器（readTiff 与 readTiffBands 共用，只此一份解码实现）。
+// 输入：path；输出：几何/波段/地理参数与 valueAt(x, y, band)（输出坐标，已按 Orientation 换算并屏蔽 NoData）、
+//   preloadBands(bands)（像元交错文件一次解压同时抽取多个波段）、close()（关闭文件句柄，调用方必须调用）。
+// 支持：经典 TIFF 与 BigTIFF（IFD 由 server/tiff-ifd.mjs 解析）、条带或瓦片、压缩 1/5(LZW)/8/32946(Deflate)/32773(PackBits)、
+//       predictor 2/3、planar 1/2（像元交错与按波段存储）、位深 1/8/16/32/64、Orientation 1–8。
+// 内存：按需读取所需条带/瓦片（openSync + readSync）；像元交错（PlanarConfiguration=1）的分块解压后立即只抽取
+//   所需波段的数值缓存，整块缓冲随即释放，避免 512 波段影像取 1 个波段时缓存全部波段。
+function openTiffDecoder(path) {
+  let cachedSource = cachedTiffSource(path)
+  const reader = openFileReader(path)
+  try {
+    // 打开文件与取文件身份之间文件被改写：本次不用缓存。
+    if (reader.size !== cachedSource.size || reader.mtimeMs !== cachedSource.mtimeMs) {
+      cachedSource = { key: '', size: reader.size, mtimeMs: reader.mtimeMs, directory: null, chunks: new Map(), bytes: 4096 }
+    }
+    const account = (bytes) => {
+      cachedSource.bytes += bytes
+      if (cachedSource.key) resultCache.resize(cachedSource.key, cachedSource.bytes)
+    }
+    if (!cachedSource.directory) {
+      cachedSource.directory = readTiffDirectory(reader)
+      let entries = 0
+      for (const value of cachedSource.directory.tags.values()) entries += typeof value === 'string' ? value.length / 8 : value.length
+      account(Math.ceil(entries * 16))
+    }
+    const { littleEndian, tags } = cachedSource.directory
+    // 步骤 2：按 TIFF/GeoTIFF 标签取参数，缺省值遵循规范（压缩 1、光度 1、每像素样本 1 等）。
+    //   273/279 条带偏移与字节数，322–325 瓦片，274 Orientation，317 Predictor，
+    //   33550 ModelPixelScale，33922 ModelTiepoint，34735/34737 GeoKey 目录与 ASCII，42113 GDAL_NODATA。
+    const tagValue = (tag, fallback) => tags.has(tag) ? tags.get(tag) : fallback
+    const width = Number(tagValue(256, [0])[0])
+    const height = Number(tagValue(257, [0])[0])
+    const bitsPerSample = tagValue(258, [8]).map(Number)
+    const compression = Number(tagValue(259, [1])[0])
+    const photometric = Number(tagValue(262, [1])[0])
+    const samples = Math.max(1, Number(tagValue(277, [1])[0]))
+    const planar = Number(tagValue(284, [1])[0])
+    const sampleFormats = tagValue(339, [1]).map(Number)
+    const orientation = Number(tagValue(274, [1])[0])
+    const predictor = Number(tagValue(317, [1])[0])
+    const noDataText = String(tagValue(42113, '') || '').trim()
+    const noData = noDataText && Number.isFinite(Number(noDataText)) ? Number(noDataText) : null
+    // FIX(2026-11-24 S11): a float32 raster stores the nodata value as float32; the tag text (e.g. -3.4028235e+38) is a double that
+    // is not the same number as the float32 pixel value, so compare through Math.fround or the fill value would not be masked.
+    const noDataCompare = noData != null && Number(bitsPerSample[0]) === 32 && Number(sampleFormats[0]) === 3 ? Math.fround(noData) : noData
+    const pixelScale = tagValue(33550, []).map(Number)
+    const tiePoint = tagValue(33922, []).map(Number)
+    const geoKeys = tagValue(34735, []).map(Number)
+    const geoAscii = String(tagValue(34737, '') || '').replace(/\|+$/, '').trim()
+    // GeoKeyDirectory 每 4 个 short 为一项 [键, 位置, 个数, 值]；只取位置为 0（值内联）的项。
+    const geoKey = (key) => {
+      for (let index = 4; index + 3 < geoKeys.length; index += 4) {
+        if (geoKeys[index] === key && geoKeys[index + 1] === 0) return geoKeys[index + 3]
+      }
+      return null
+    }
+    const modelType = geoKey(1024)
+    const projectedCode = geoKey(3072)
+    const linearUnit = geoKey(3076)
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) throw new Error('TIFF 缺少有效的宽度或高度')
+    if (![1, 2].includes(planar)) throw new Error(`暂不支持 TIFF planar configuration ${planar}`)
+    if (![1, 5, 8, 32773, 32946].includes(compression)) throw new Error(`暂不支持 TIFF compression ${compression}`)
+    // 瓦片与条带统一成“分块”处理：条带宽度 = 影像宽度，高度取 RowsPerStrip。
+    const tiled = tags.has(322) && tags.has(323) && tags.has(324) && tags.has(325)
+    const tileWidth = tiled ? Number(tagValue(322, [width])[0]) : width
+    const tileHeight = tiled ? Number(tagValue(323, [height])[0]) : Math.min(height, Number(tagValue(278, [height])[0]))
+    const offsets = (tiled ? tagValue(324, []) : tagValue(273, [])).map(Number)
+    const byteCounts = (tiled ? tagValue(325, []) : tagValue(279, [])).map(Number)
+    if (!offsets.length || offsets.length !== byteCounts.length) throw new Error('TIFF 缺少有效的图像数据分块')
+    if (!Number.isInteger(tileWidth) || tileWidth < 1 || !Number.isInteger(tileHeight) || tileHeight < 1) {
+      throw new Error(`TIFF 分块尺寸无效：${tileWidth} × ${tileHeight}`)
+    }
+    if (!Number.isInteger(samples) || samples < 1 || samples > 1024) throw new Error(`TIFF 每像素样本数无效：${samples}`)
+    if (!bitsPerSample.length || !bitsPerSample.every((bits) => Number.isInteger(bits) && bits > 0)) throw new Error('TIFF 缺少有效的 bits per sample')
+    if (!bitsPerSample.every((bits) => [1, 8, 16, 32, 64].includes(bits))) throw new Error(`暂不支持 TIFF bits per sample ${bitsPerSample.join(',')}`)
+    if (!sampleFormats.every((format) => [1, 2, 3].includes(format))) throw new Error(`暂不支持 TIFF sample format ${sampleFormats.join(',')}`)
+
+    // 步骤 3：分块几何。planar=2（每波段独立平面）时，分块序号 = 波段号 × 每平面分块数 + 平面内序号。
+    const chunksPerRow = tiled ? Math.ceil(width / tileWidth) : 1
+    const chunksPerColumn = Math.ceil(height / tileHeight)
+    const chunksPerPlane = chunksPerRow * chunksPerColumn
+    const bytesPerSample = Math.max(1, Math.ceil(Math.max(...bitsPerSample) / 8))
+    const pixelSamples = planar === 2 ? 1 : samples
+    const chunkWidth = tiled ? tileWidth : width
+    const chunkPixels = chunkWidth * tileHeight
+    const maxChunkBytes = Math.trunc(chunkPixels * pixelSamples * bytesPerSample)
+    const decodedChunks = cachedSource.chunks
+    // 读出并解压一个分块（返回临时缓冲，不缓存）：按压缩方式解压（Deflate/LZW/PackBits 限制最大输出长度防止解压炸弹），
+    // 再还原 predictor。
+    const decodeChunk = (index) => {
+      if (!Number.isInteger(offsets[index]) || !Number.isInteger(byteCounts[index]) || offsets[index] < 0 || byteCounts[index] < 0 || offsets[index] + byteCounts[index] > reader.size) throw new Error('TIFF 图像数据分块越界')
+      const source = reader.read(offsets[index], byteCounts[index])
+      let decoded = source
+      if (compression === 5) decoded = unpackTiffLzw(source, Number.isSafeInteger(maxChunkBytes) && maxChunkBytes > 0 ? maxChunkBytes : Infinity)
+      if (compression === 8 || compression === 32946) decoded = Number.isSafeInteger(maxChunkBytes) && maxChunkBytes > 0 ? inflateSync(source, { maxOutputLength: maxChunkBytes }) : inflateSync(source)
+      if (compression === 32773) {
+        const output = []
+        const limit = Number.isSafeInteger(maxChunkBytes) && maxChunkBytes > 0 ? maxChunkBytes : Infinity
+        for (let offset = 0; offset < source.length;) {
+          const control = source[offset++]
+          if (control <= 127) for (let count = 0; count < control + 1 && offset < source.length; count += 1) output.push(source[offset++])
+          else if (control >= 129 && offset < source.length) { const value = source[offset++]; for (let count = 0; count < 257 - control; count += 1) output.push(value) }
+          if (output.length > limit) throw new Error('TIFF PackBits 解压结果超过分块上限')
+        }
+        decoded = Buffer.from(output)
+      }
+      if (predictor !== 1) {
+        const chunkBand = planar === 2 ? Math.floor(index / chunksPerPlane) : 0
+        const bits = Number(bitsPerSample[chunkBand] ?? bitsPerSample[0])
+        const format = Number(sampleFormats[chunkBand] ?? sampleFormats[0] ?? 1)
+        if (planar !== 2 && bitsPerSample.some((value) => value !== bits)) throw new Error('TIFF predictor 要求各波段位深一致')
+        decoded = undoTiffPredictor(decoded, {
+          predictor, bits, format, stride: pixelSamples, littleEndian,
+          rowSamples: chunkWidth * pixelSamples
+        })
+      }
+      return decoded
+    }
+    // 从分块按位偏移读取一个样本；format：1 无符号、2 有符号、3 浮点；越界或不支持的组合返回 NaN。
+    const readSample = (chunk, bitOffset, bits, format) => {
+      if (bits === 1) return (chunk[Math.floor(bitOffset / 8)] >> (7 - (bitOffset % 8))) & 1
+      const offset = Math.floor(bitOffset / 8)
+      if (offset + bits / 8 > chunk.length) return Number.NaN
+      if (bits === 8) return format === 2 ? chunk.readInt8(offset) : chunk[offset]
+      if (bits === 16) return format === 2 ? (littleEndian ? chunk.readInt16LE(offset) : chunk.readInt16BE(offset)) : (littleEndian ? chunk.readUInt16LE(offset) : chunk.readUInt16BE(offset))
+      if (bits === 32) return format === 3 ? (littleEndian ? chunk.readFloatLE(offset) : chunk.readFloatBE(offset)) : format === 2 ? (littleEndian ? chunk.readInt32LE(offset) : chunk.readInt32BE(offset)) : (littleEndian ? chunk.readUInt32LE(offset) : chunk.readUInt32BE(offset))
+      return format === 3 ? (littleEndian ? chunk.readDoubleLE(offset) : chunk.readDoubleBE(offset)) : Number.NaN
+    }
+    // 2026-12-15：分块缓存按“分块 × 波段”存放数值数组（Float32 能精确表示时用 Float32，否则 Float64）。
+    //   planar=2 的分块本身只含一个波段；planar=1 的分块解压一次，按 bands 抽取所需波段后丢弃整块缓冲。
+    const chunkKey = (chunkInPlane, band) => chunkInPlane * 1024 + band
+    const chunkIndexOf = (chunkInPlane, band) => planar === 2 ? band * chunksPerPlane + chunkInPlane : chunkInPlane
+    const extract = (decoded, band) => {
+      const bits = Number(bitsPerSample[band] || bitsPerSample[0])
+      const format = Number(sampleFormats[band] || sampleFormats[0] || 1)
+      const exactInFloat32 = bits <= 16 || (bits === 32 && format === 3)
+      const values = exactInFloat32 ? new Float32Array(chunkPixels) : new Float64Array(chunkPixels)
+      const sampleOffset = planar === 2 ? 0 : band
+      for (let pixel = 0; pixel < chunkPixels; pixel += 1) values[pixel] = readSample(decoded, (pixel * pixelSamples + sampleOffset) * bits, bits, format)
+      return values
+    }
+    const loadChunkBands = (chunkInPlane, bands) => {
+      const missing = bands.filter((band) => !decodedChunks.has(chunkKey(chunkInPlane, band)))
+      if (!missing.length) return
+      if (planar === 2) {
+        for (const band of missing) {
+          const values = extract(decodeChunk(chunkIndexOf(chunkInPlane, band)), band)
+          decodedChunks.set(chunkKey(chunkInPlane, band), values)
+          account(values.byteLength)
+        }
+        return
+      }
+      const decoded = decodeChunk(chunkInPlane)
+      for (const band of missing) {
+        const values = extract(decoded, band)
+        decodedChunks.set(chunkKey(chunkInPlane, band), values)
+        account(values.byteLength)
+      }
+    }
+    let lastKey = -1, lastValues = null
+    const sourceValueAt = (x, y, band) => {
+      const chunkColumn = tiled ? Math.floor(x / tileWidth) : 0
+      const chunkRow = Math.floor(y / tileHeight)
+      const chunkInPlane = chunkRow * chunksPerRow + chunkColumn
+      const key = chunkKey(chunkInPlane, band)
+      if (key !== lastKey) {
+        let values = decodedChunks.get(key)
+        if (!values) { loadChunkBands(chunkInPlane, [band]); values = decodedChunks.get(key) }
+        lastKey = key; lastValues = values
+      }
+      const localX = tiled ? x % tileWidth : x
+      const localY = y % tileHeight
+      return lastValues[localY * chunkWidth + localX]
+    }
+    // 步骤 4：Orientation 5–8 含转置，输出宽高互换；sourceCoordinates 把输出坐标换算回存储坐标。
+    const rotated = [5, 6, 7, 8].includes(orientation)
+    const outputWidth = rotated ? height : width
+    const outputHeight = rotated ? width : height
+    const sourceCoordinates = (x, y) => {
+      if (orientation === 2) return [width - 1 - x, y]
+      if (orientation === 3) return [width - 1 - x, height - 1 - y]
+      if (orientation === 4) return [x, height - 1 - y]
+      if (orientation === 5) return [y, x]
+      if (orientation === 6) return [y, height - 1 - x]
+      if (orientation === 7) return [width - 1 - y, height - 1 - x]
+      if (orientation === 8) return [width - 1 - y, x]
+      return [x, y]
+    }
+    // NoData 比较：float32 影像用 Math.fround 后的 NoData（见上方 FIX 说明），命中则视为缺测 NaN。
+    const valueAt = (x, y, band) => {
+      const [sourceX, sourceY] = sourceCoordinates(x, y)
+      const value = sourceValueAt(sourceX, sourceY, band)
+      return noDataCompare != null && value === noDataCompare ? Number.NaN : value
+    }
+    // 像元交错文件取多个波段时，先逐分块一次解压同时抽取全部所需波段。
+    const preloadBands = (bands) => {
+      if (planar === 2 || bands.length < 2) return
+      for (let chunk = 0; chunk < chunksPerPlane; chunk += 1) loadChunkBands(chunk, bands)
+    }
+    return {
+      width, height, outputWidth, outputHeight, samples, photometric, bitsPerSample, sampleFormats, noData,
+      pixelScale, tiePoint, geoAscii, modelType, projectedCode, linearUnit, tagValue,
+      valueAt, preloadBands, close: () => reader.close()
+    }
+  } catch (error) {
+    reader.close()
+    throw error
+  }
+}
+
+// 2026-12-15：轻量多波段取值（只返回数值，不做预览、分位数、热点与地形网格），供分地类统计等批量计算使用。
+// 输入：path、bands（0 起的波段号数组；越界的忽略）；输出：{ width, height, bands: 总波段数, bandNames, values: Map<波段, Float32Array> }。
+// 像元交错文件一次解压抽取全部所需波段，按波段存储（planar=2）的文件只读所需波段的分块。
+function readTiffBands(path, bands = [0]) {
+  const decoder = openTiffDecoder(path)
+  try {
+    const { outputWidth, outputHeight, samples, photometric, tagValue } = decoder
+    const wanted = [...new Set((Array.isArray(bands) ? bands : [bands]).map(Number).filter((band) => Number.isInteger(band) && band >= 0 && band < samples))]
+    decoder.preloadBands(wanted)
+    const values = new Map()
+    for (const band of wanted) {
+      const output = new Float32Array(outputWidth * outputHeight)
+      for (let y = 0; y < outputHeight; y += 1) for (let x = 0; x < outputWidth; x += 1) output[y * outputWidth + x] = decoder.valueAt(x, y, band)
+      values.set(band, output)
+    }
+    return { width: outputWidth, height: outputHeight, bands: samples, bandNames: tiffBandNames(tagValue, samples, photometric), values }
+  } finally { decoder.close() }
+}
+
+// 波段名来源：ImageDescription 中的 `band names/image bands/metrics: {…}` 列表（writeFloatTiff 写入），
+// 否则 3 波段 RGB 用红/绿/蓝，其余用“波段 n”。
+function tiffBandNames(tagValue, samples, photometric) {
+  const description = typeof tagValue(270, '') === 'string' ? tagValue(270, '') : ''
+  const describedBands = description.match(/(?:band names|image bands|metrics)\s*[:=]\s*\{?([^}\r\n]+)\}?/i)?.[1]
+  return describedBands ? describedBands.split(',').map((value) => value.trim()).filter(Boolean) : samples === 3 && photometric === 2 ? ['红色', '绿色', '蓝色'] : Array.from({ length: samples }, (_, index) => `波段 ${index + 1}`)
+}
+
 // 模块：TIFF 读取与预览（前端“结果/地形”查看的核心）。
 // 输入：path；requestedBand（0 起的波段号，越界时夹到有效范围）；includeValues（是否返回整幅数值）。
 // 输出：{ width, height, bands, bandNames, minimum, maximum, 拉伸范围, pixels(base64 灰度预览),
 //       地理参考(pixelSize/origin/crs/unit), 热点叠加, terrainValues(<=96 像素的粗网格), values? }。
-// 支持：经典 TIFF（II/MM 字节序）、条带或瓦片、压缩 1/5(LZW)/8/32946(Deflate)/32773(PackBits)、
-//       predictor 2/3、planar 1/2、位深 1/8/16/32/64、Orientation 1–8；不支持 BigTIFF。
-// 步骤 1：解析头与 IFD，读出所有标签；步骤 2：取出尺寸、位深、地理标签等并校验；
-// 步骤 3：建立分块解码器（getChunk，解码结果缓存在 cachedSource 中）与取样函数；
-// 步骤 4：按 Orientation 统一坐标；遍历全图得到 min/max/均值；
-// 步骤 5：降采样（最长边 768）生成灰度预览，按 2–98% 或热红外策略拉伸；
+// 解码见 openTiffDecoder（2026-12-15 起支持 BigTIFF、按需读取分块）。
+// 步骤 4：遍历全图得到 min/max/均值；步骤 5：降采样（最长边 768）生成灰度预览，按 2–98% 或热红外策略拉伸；
 // 步骤 6：热红外波段计算高温热点叠加；步骤 7：整理元数据并降采样（最长边 96）得到地形网格。
 function readTiff(path, requestedBand = 0, includeValues = false) {
-  const cachedSource = cachedResultSource(path)
-  const data = cachedSource.data
-  if (data.length < 8) throw new Error('TIFF 文件头不完整')
-  const littleEndian = data.toString('ascii', 0, 2) === 'II'
-  const bigEndian = data.toString('ascii', 0, 2) === 'MM'
-  if (!littleEndian && !bigEndian) throw new Error('不是有效的 TIFF 文件')
-  const u16 = (offset) => littleEndian ? data.readUInt16LE(offset) : data.readUInt16BE(offset)
-  const u32 = (offset) => littleEndian ? data.readUInt32LE(offset) : data.readUInt32BE(offset)
-  if (u16(2) !== 42) throw new Error('暂不支持 BigTIFF 格式，请导出标准 TIFF')
-  const ifdOffset = u32(4)
-  if (ifdOffset + 2 > data.length) throw new Error('TIFF IFD 偏移无效')
-  const entryCount = u16(ifdOffset)
-  const tags = new Map()
-  // 读取一个 IFD 条目的值：总字节数 <= 4 时值内联在条目里，否则条目给出数据偏移；
-  // ASCII 返回字符串，其余返回数值数组（RATIONAL 以 分子/分母 求值，分母 0 时按 1）。
-  const readValue = (entryOffset, type, count) => {
-    const size = tiffTypeSize(type)
-    const total = size * count
-    if (!size || !Number.isSafeInteger(total)) throw new Error(`不支持 TIFF 字段类型 ${type}`)
-    const valueOffset = total <= 4 ? entryOffset + 8 : (entryOffset + 12 > data.length ? -1 : u32(entryOffset + 8))
-    if (valueOffset < 0 || valueOffset + total > data.length) throw new Error('TIFF 字段数据越界')
-    const readNumber = (offset) => {
-      if (type === 1 || type === 7 || type === 2) return data[offset]
-      if (type === 3) return u16(offset)
-      if (type === 4) return u32(offset)
-      if (type === 5) return u32(offset) / (u32(offset + 4) || 1)
-      if (type === 6) return data.readInt8(offset)
-      if (type === 8) return littleEndian ? data.readInt16LE(offset) : data.readInt16BE(offset)
-      if (type === 9) return littleEndian ? data.readInt32LE(offset) : data.readInt32BE(offset)
-      if (type === 10) {
-        const denominator = littleEndian ? data.readInt32LE(offset + 4) : data.readInt32BE(offset + 4)
-        return (littleEndian ? data.readInt32LE(offset) : data.readInt32BE(offset)) / (denominator || 1)
-      }
-      if (type === 11) return littleEndian ? data.readFloatLE(offset) : data.readFloatBE(offset)
-      if (type === 12) return littleEndian ? data.readDoubleLE(offset) : data.readDoubleBE(offset)
-      throw new Error(`不支持 TIFF 字段类型 ${type}`)
-    }
-    if (type === 2) return data.subarray(valueOffset, valueOffset + total).toString('utf8').replace(/\0+$/, '')
-    return Array.from({ length: count }, (_, index) => readNumber(valueOffset + index * size))
-  }
-  for (let index = 0; index < entryCount; index += 1) {
-    const offset = ifdOffset + 2 + index * 12
-    if (offset + 12 > data.length) throw new Error('TIFF IFD 不完整')
-    tags.set(u16(offset), readValue(offset, u16(offset + 2), u32(offset + 4)))
-  }
-  // 步骤 2：按 TIFF/GeoTIFF 标签取参数，缺省值遵循规范（压缩 1、光度 1、每像素样本 1 等）。
-  //   273/279 条带偏移与字节数，322–325 瓦片，274 Orientation，317 Predictor，
-  //   33550 ModelPixelScale，33922 ModelTiepoint，34735/34737 GeoKey 目录与 ASCII，42113 GDAL_NODATA。
-  const tagValue = (tag, fallback) => tags.has(tag) ? tags.get(tag) : fallback
-  const width = Number(tagValue(256, [0])[0])
-  const height = Number(tagValue(257, [0])[0])
-  const bitsPerSample = tagValue(258, [8]).map(Number)
-  const compression = Number(tagValue(259, [1])[0])
-  const photometric = Number(tagValue(262, [1])[0])
-  const samples = Math.max(1, Number(tagValue(277, [1])[0]))
-  const planar = Number(tagValue(284, [1])[0])
-  const sampleFormats = tagValue(339, [1]).map(Number)
-  const orientation = Number(tagValue(274, [1])[0])
-  const predictor = Number(tagValue(317, [1])[0])
-  const noDataText = String(tagValue(42113, '') || '').trim()
-  const noData = noDataText && Number.isFinite(Number(noDataText)) ? Number(noDataText) : null
-  // FIX(2026-11-24 S11): a float32 raster stores the nodata value as float32; the tag text (e.g. -3.4028235e+38) is a double that
-  // is not the same number as the float32 pixel value, so compare through Math.fround or the fill value would not be masked.
-  const noDataCompare = noData != null && Number(bitsPerSample[0]) === 32 && Number(sampleFormats[0]) === 3 ? Math.fround(noData) : noData
-  const pixelScale = tagValue(33550, []).map(Number)
-  const tiePoint = tagValue(33922, []).map(Number)
-  const geoKeys = tagValue(34735, []).map(Number)
-  const geoAscii = String(tagValue(34737, '') || '').replace(/\|+$/, '').trim()
-  // GeoKeyDirectory 每 4 个 short 为一项 [键, 位置, 个数, 值]；只取位置为 0（值内联）的项。
-  const geoKey = (key) => {
-    for (let index = 4; index + 3 < geoKeys.length; index += 4) {
-      if (geoKeys[index] === key && geoKeys[index + 1] === 0) return geoKeys[index + 3]
-    }
-    return null
-  }
-  const modelType = geoKey(1024)
-  const projectedCode = geoKey(3072)
-  const linearUnit = geoKey(3076)
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) throw new Error('TIFF 缺少有效的宽度或高度')
-  if (![1, 2].includes(planar)) throw new Error(`暂不支持 TIFF planar configuration ${planar}`)
-  if (![1, 5, 8, 32773, 32946].includes(compression)) throw new Error(`暂不支持 TIFF compression ${compression}`)
-  // 瓦片与条带统一成“分块”处理：条带宽度 = 影像宽度，高度取 RowsPerStrip。
-  const tiled = tags.has(322) && tags.has(323) && tags.has(324) && tags.has(325)
-  const tileWidth = tiled ? Number(tagValue(322, [width])[0]) : width
-  const tileHeight = tiled ? Number(tagValue(323, [height])[0]) : Number(tagValue(278, [height])[0])
-  const offsets = (tiled ? tagValue(324, []) : tagValue(273, [])).map(Number)
-  const byteCounts = (tiled ? tagValue(325, []) : tagValue(279, [])).map(Number)
-  if (!offsets.length || offsets.length !== byteCounts.length) throw new Error('TIFF 缺少有效的图像数据分块')
-  if (!Number.isInteger(tileWidth) || tileWidth < 1 || !Number.isInteger(tileHeight) || tileHeight < 1) {
-    throw new Error(`TIFF 分块尺寸无效：${tileWidth} × ${tileHeight}`)
-  }
-  if (!Number.isInteger(samples) || samples < 1 || samples > 1024) throw new Error(`TIFF 每像素样本数无效：${samples}`)
-  if (!bitsPerSample.length || !bitsPerSample.every((bits) => Number.isInteger(bits) && bits > 0)) throw new Error('TIFF 缺少有效的 bits per sample')
-  if (!bitsPerSample.every((bits) => [1, 8, 16, 32, 64].includes(bits))) throw new Error(`暂不支持 TIFF bits per sample ${bitsPerSample.join(',')}`)
-  if (!sampleFormats.every((format) => [1, 2, 3].includes(format))) throw new Error(`暂不支持 TIFF sample format ${sampleFormats.join(',')}`)
+  const decoder = openTiffDecoder(path)
+  try { return readTiffWithDecoder(path, decoder, requestedBand, includeValues) } finally { decoder.close() }
+}
 
-  // 步骤 3：分块几何。planar=2（每波段独立平面）时，分块序号 = 波段号 × 每平面分块数 + 平面内序号。
-  const chunksPerRow = tiled ? Math.ceil(width / tileWidth) : 1
-  const chunksPerColumn = Math.ceil(height / tileHeight)
-  const chunksPerPlane = chunksPerRow * chunksPerColumn
-  const bytesPerSample = Math.max(1, Math.ceil(Math.max(...bitsPerSample) / 8))
-  const maxChunkBytes = Math.trunc(tileWidth * tileHeight * samples * bytesPerSample)
-  const decodedChunks = cachedSource.chunks
-  // 解码并缓存一个分块：先校验偏移越界，再按压缩方式解压（Deflate 限制最大输出长度防止解压炸弹），
-  // 再还原 predictor；缓存增长后同步调整 resultCache 里该文件的占用大小。
-  const getChunk = (index) => {
-    if (decodedChunks.has(index)) return decodedChunks.get(index)
-    if (!Number.isInteger(offsets[index]) || !Number.isInteger(byteCounts[index]) || offsets[index] < 0 || byteCounts[index] < 0 || offsets[index] + byteCounts[index] > data.length) throw new Error('TIFF 图像数据分块越界')
-    const source = data.subarray(offsets[index], offsets[index] + byteCounts[index])
-    let decoded = source
-    if (compression === 5) decoded = unpackTiffLzw(source, Number.isSafeInteger(maxChunkBytes) && maxChunkBytes > 0 ? maxChunkBytes : Infinity)
-    if (compression === 8 || compression === 32946) decoded = Number.isSafeInteger(maxChunkBytes) && maxChunkBytes > 0 ? inflateSync(source, { maxOutputLength: maxChunkBytes }) : inflateSync(source)
-    if (compression === 32773) {
-      const output = []
-      const limit = Number.isSafeInteger(maxChunkBytes) && maxChunkBytes > 0 ? maxChunkBytes : Infinity
-      for (let offset = 0; offset < source.length;) {
-        const control = source[offset++]
-        if (control <= 127) for (let count = 0; count < control + 1 && offset < source.length; count += 1) output.push(source[offset++])
-        else if (control >= 129 && offset < source.length) { const value = source[offset++]; for (let count = 0; count < 257 - control; count += 1) output.push(value) }
-        if (output.length > limit) throw new Error('TIFF PackBits 解压结果超过分块上限')
-      }
-      decoded = Buffer.from(output)
-    }
-    if (predictor !== 1) {
-      const chunkBand = planar === 2 ? Math.floor(index / chunksPerPlane) : 0
-      const bits = Number(bitsPerSample[chunkBand] ?? bitsPerSample[0])
-      const format = Number(sampleFormats[chunkBand] ?? sampleFormats[0] ?? 1)
-      if (planar !== 2 && bitsPerSample.some((value) => value !== bits)) throw new Error('TIFF predictor 要求各波段位深一致')
-      const stride = planar === 2 ? 1 : samples
-      if (decoded === source) decoded = Buffer.from(source)
-      decoded = undoTiffPredictor(decoded, {
-        predictor, bits, format, stride, littleEndian,
-        rowSamples: (tiled ? tileWidth : width) * stride
-      })
-    }
-    decodedChunks.set(index, decoded)
-    if (decoded !== source && cachedSource.key) {
-      cachedSource.decodedBytes += decoded.length
-      resultCache.resize(cachedSource.key, data.length + cachedSource.decodedBytes)
-    }
-    return decoded
-  }
-  // 从分块按位偏移读取一个样本；format：1 无符号、2 有符号、3 浮点；越界或不支持的组合返回 NaN。
-  const readSample = (chunk, bitOffset, bits, format) => {
-    if (bits === 1) return (chunk[Math.floor(bitOffset / 8)] >> (7 - (bitOffset % 8))) & 1
-    const offset = Math.floor(bitOffset / 8)
-    if (offset + bits / 8 > chunk.length) return Number.NaN
-    if (bits === 8) return format === 2 ? chunk.readInt8(offset) : chunk[offset]
-    if (bits === 16) return format === 2 ? (littleEndian ? chunk.readInt16LE(offset) : chunk.readInt16BE(offset)) : (littleEndian ? chunk.readUInt16LE(offset) : chunk.readUInt16BE(offset))
-    if (bits === 32) return format === 3 ? (littleEndian ? chunk.readFloatLE(offset) : chunk.readFloatBE(offset)) : format === 2 ? (littleEndian ? chunk.readInt32LE(offset) : chunk.readInt32BE(offset)) : (littleEndian ? chunk.readUInt32LE(offset) : chunk.readUInt32BE(offset))
-    return format === 3 ? (littleEndian ? chunk.readDoubleLE(offset) : chunk.readDoubleBE(offset)) : Number.NaN
-  }
-  const sourceValueAt = (x, y, band) => {
-    const bits = Number(bitsPerSample[band] || bitsPerSample[0])
-    const format = Number(sampleFormats[band] || sampleFormats[0] || 1)
-    const chunkColumn = tiled ? Math.floor(x / tileWidth) : 0
-    const chunkRow = Math.floor(y / tileHeight)
-    const chunkInPlane = chunkRow * chunksPerRow + chunkColumn
-    const chunkIndex = planar === 2 ? band * chunksPerPlane + chunkInPlane : chunkInPlane
-    const chunk = getChunk(chunkIndex)
-    const localX = tiled ? x % tileWidth : x
-    const localY = y % tileHeight
-    const pixelSamples = planar === 2 ? 1 : samples
-    const sampleIndex = (localY * (tiled ? tileWidth : width) + localX) * pixelSamples + (planar === 2 ? 0 : band)
-    return readSample(chunk, sampleIndex * bits, bits, format)
-  }
-  // 步骤 4：Orientation 5–8 含转置，输出宽高互换；sourceCoordinates 把输出坐标换算回存储坐标。
-  const rotated = [5, 6, 7, 8].includes(orientation)
-  const outputWidth = rotated ? height : width
-  const outputHeight = rotated ? width : height
-  const sourceCoordinates = (x, y) => {
-    if (orientation === 2) return [width - 1 - x, y]
-    if (orientation === 3) return [width - 1 - x, height - 1 - y]
-    if (orientation === 4) return [x, height - 1 - y]
-    if (orientation === 5) return [y, x]
-    if (orientation === 6) return [y, height - 1 - x]
-    if (orientation === 7) return [width - 1 - y, height - 1 - x]
-    if (orientation === 8) return [width - 1 - y, x]
-    return [x, y]
-  }
+function readTiffWithDecoder(path, decoder, requestedBand, includeValues) {
+  const { outputWidth, outputHeight, samples, photometric, bitsPerSample, sampleFormats, noData,
+    pixelScale, tiePoint, geoAscii, modelType, projectedCode, linearUnit, tagValue } = decoder
   const band = Math.max(0, Math.min(samples - 1, Number(requestedBand) || 0))
-  // 波段名来源：ImageDescription 中的 `band names/image bands/metrics: {…}` 列表（writeFloatTiff 写入），
-  // 否则 3 波段 RGB 用红/绿/蓝，其余用“波段 n”。
   // 热红外判定：波段名含 temperature/热红外/thermal，或名称中 @ 波长 >= 3000 nm。
-  const description = typeof tagValue(270, '') === 'string' ? tagValue(270, '') : ''
-  const describedBands = description.match(/(?:band names|image bands|metrics)\s*[:=]\s*\{?([^}\r\n]+)\}?/i)?.[1]
-  const bandNames = describedBands ? describedBands.split(',').map((value) => value.trim()).filter(Boolean) : samples === 3 && photometric === 2 ? ['红色', '绿色', '蓝色'] : Array.from({ length: samples }, (_, index) => `波段 ${index + 1}`)
+  const bandNames = tiffBandNames(tagValue, samples, photometric)
   const activeBandName = String(bandNames[band] || '')
   const wavelengthNanometres = Number(activeBandName.match(/@\s*([0-9.]+)\s*nm/i)?.[1])
   const thermalBand = /temperature|热红外|thermal/i.test(activeBandName) || (Number.isFinite(wavelengthNanometres) && wavelengthNanometres >= 3000)
   // 统计整幅有效值（NaN 与 NoData 排除）；elevationSum/Count 用于均值（地形高程影像常用）。
   let minimum = Infinity, maximum = -Infinity, elevationSum = 0, elevationCount = 0
   const values = includeValues ? new Float64Array(outputWidth * outputHeight) : null
-  // NoData 比较：float32 影像用 Math.fround 后的 NoData（见上方 FIX 说明），命中则视为缺测 NaN。
-  const valueAt = (x, y) => {
-    const [sourceX, sourceY] = sourceCoordinates(x, y)
-    const value = sourceValueAt(sourceX, sourceY, band)
-    return noDataCompare != null && value === noDataCompare ? Number.NaN : value
-  }
+  // 取值（输出坐标，已屏蔽 NoData）见 openTiffDecoder。
+  const valueAt = (x, y) => decoder.valueAt(x, y, band)
   for (let y = 0; y < outputHeight; y += 1) for (let x = 0; x < outputWidth; x += 1) {
     const value = valueAt(x, y)
     if (values) values[y * outputWidth + x] = value
@@ -5121,6 +5348,7 @@ async function api(request, response, url) {
   if (request.method === 'POST' && url.pathname === '/api/run/preflight') {
     try {
       const data = await body(request)
+      data.mode = resolveSceneMode(data.mode)
       if (!modes.has(data.mode)) throw new Error('不支持的计算模式')
       const input = resolveProjectFile(data.inputPath || projectFile)
       const stored = readProject(input)
@@ -5142,11 +5370,16 @@ async function api(request, response, url) {
   // 步骤 3：createIsolatedRun 建立隔离运行目录与 run-manifest，冻结输入与气象文件。
   // 步骤 4：后台线程生成运行时场景（实例边界筛选、预裁切、DEM 落地），复制到运行目录 input/。
   // 步骤 5：面元模式做规模预检；组装引擎命令行；spawn 引擎并建立超时、stdout/stderr 转发。
-  // 步骤 6：FacetEB 逐节点出图握手（FACET_STEP/FACET_ACK）；引擎退出后 completeSceneRun 做
-  //         结果后处理（面元 JSON → TIFF 或 ENVI → TIFF）、写最终状态并发 closed 事件。
+  // 步骤 6：引擎退出后 completeSceneRun 做结果后处理（面元影像由引擎写出，缺的节点由服务端兜底出图；
+  //         ENVI → TIFF）、写最终状态并发 closed 事件。
+  //         2026-12-15：删除不可达的 FacetEB 逐节点握手（FACET_STEP/FACET_ACK，streamFacetSteps 恒为 false）。
   // 失败：任何一步抛错都会清理运行时场景、终止已启动的进程，并把清单标为 failed。
   if (url.pathname.startsWith('/api/inversion3d/')) {
     const handled = await handleFacetInversion(request, response, url)
+    if (handled !== false) return handled
+  }
+  if (url.pathname.startsWith('/api/retrieval/')) {
+    const handled = await handleSceneRetrieval(request, response, url)
     if (handled !== false) return handled
   }
   if (request.method === 'POST' && url.pathname === '/api/run') {
@@ -5161,6 +5394,7 @@ async function api(request, response, url) {
       if (resettingProcesses) throw new Error('模拟环境正在重置，请稍后再运行')
       if (child) throw new Error('已有模拟任务正在运行')
       if (facetInversionActive()) throw new Error('三维反演正在运行，请等待完成或先停止')
+      if (sceneRetrievalActive()) throw new Error('三维场景反演正在运行，请等待完成或先停止')
       // 准备阶段含异步哈希/复制，期间第二个 /api/run 不能穿过上面的 child 检查。
       if (runPreparing) throw new Error('已有模拟任务正在准备')
       runPreparationCanceled = false
@@ -5171,6 +5405,7 @@ async function api(request, response, url) {
       const assertPreparationActive = () => {
         if (runPreparationCanceled) throw new Error('模拟准备已取消')
       }
+      data.mode = resolveSceneMode(data.mode)
       if (!modes.has(data.mode)) throw new Error('不支持的计算模式')
       const input = resolveProjectFile(data.inputPath || projectFile)
       const runProjectDir = dirname(input)
@@ -5186,7 +5421,8 @@ async function api(request, response, url) {
       // 步骤 2：引擎路径只允许白名单内的 histream 可执行文件。
       const engine = allowedEngine(data.executable)
       if (!existsSync(engine)) throw new Error(`找不到 stream-engine：${windowsPath(engine)}`)
-      const mode = data.mode.slice(1).toLowerCase()
+      // 2026-12-15：引擎段名（facetrt 等）用统一协议 normalizeSolverMode 求得，不再手工 slice(1).toLowerCase()。
+      const mode = normalizeSolverMode(data.mode)
       const facetMode = data.mode === 'eFacetRT' || data.mode === 'eFacetEB'
       const referencedMaterials = new Set([
         project.configuration.scene?.background?.materialName,
@@ -5203,9 +5439,9 @@ async function api(request, response, url) {
       run = await createIsolatedRun(input, project, data.mode, engine)
       assertPreparationActive()
       // 清理超出保留策略的旧运行（默认保留最新 30 次、总量 ≤ 50 GB，见 server/run-retention.mjs）。
-      // 在后台进行、失败只记日志；本次运行受保护，不会被清理。
+      // 在后台进行、失败只记日志；本次运行受保护，不会被清理。B2-1：只清理三维运行，不碰同目录下的影像运行。
       void pruneRunsInBackground({ runsDirectory: dirname(run.outputDir), protect: [run.runId, basename(run.outputDir)],
-        notify: (text) => emit({ type: 'stdout', text }) })
+        kinds: SCENE_RUN_KINDS, notify: (text) => emit({ type: 'stdout', text }) })
       const runProject = structuredClone(project)
       runProject.mode = data.mode
       runProject.configuration.outDir = run.outputDir
@@ -5284,18 +5520,19 @@ async function api(request, response, url) {
       // during preparation only flips runPreparationCanceled; no child PID is
       // available to kill yet.
       assertPreparationActive()
-      // 启动引擎。FacetEB 使用管道 stdin 与引擎握手（HISTREAM_FACET_STEP_SYNC=1，引擎每个节点后等待 ACK），
-      // 其他模式不需要 stdin。running.sceneRun 保存运行标识，供 /api/events 状态与停止/重置使用。
+      // 启动引擎。三维引擎不需要 stdin；running.sceneRun 保存运行标识，供 /api/events 状态与停止/重置使用。
       const workingDirectory = facetMode ? dirname(engine) : runProjectDir
-      const streamFacetSteps = data.mode === 'eFacetEB'
+      // 2026-12-11 起 FacetEB 的传感器影像由引擎逐节点自己写出（GPU，失败回退 CPU）。
+      // 2026-12-15：逐节点握手（streamFacetSteps 恒为 false）已删除；某节点引擎没出成图时引擎写 .facet_steps/energy_T=<token>.bin，
+      //   由收尾步骤 2 逐节点用 JS 兜底出图。环境变量仍显式写 0，防止外部设置的 STREAM_ENGINE_FACET_STEP_SYNC=1 让引擎等待 ACK。
       // 三维引擎在 Windows 上按本地代码页读路径：工程/输出/引擎目录含非 ASCII 字符时，给引擎一个纯 ASCII 的 junction 别名
       // （server/ascii-path.mjs；STREAM_STUDIO_ASCII_ALIAS=0 关闭）。路径全是 ASCII 时 asciiRun.engine/args/cwd 就是原值，
       // 什么都不会创建或改写；创建失败则沿用原路径并在运行日志给一条警告。服务端自己始终使用真实路径。
       asciiRun = prepareAsciiRun({ mode: data.mode, engine, args, cwd: workingDirectory, runDir: run.outputDir, runInput,
         sharedRoots: SHARED_ASSET_ROOTS, identify: fileIdentity, warn: (text) => emit({ type: 'stdout', text }) })
       child = spawn(asciiRun.engine, asciiRun.args, { cwd: asciiRun.cwd, windowsHide: true,
-        env: { ...process.env, STREAM_ENGINE_FACET_STEP_SYNC: streamFacetSteps ? '1' : '0' },
-        stdio: [streamFacetSteps ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+        env: { ...process.env, STREAM_ENGINE_FACET_STEP_SYNC: '0' },
+        stdio: ['ignore', 'pipe', 'pipe'] })
       childExecutable = engine
       const running = child
       running.sceneRun = { runId: run.runId, outputDir: windowsPath(run.outputDir), startedAt, mode: data.mode }
@@ -5308,11 +5545,9 @@ async function api(request, response, url) {
       // 运行期间冻结工程里是别名路径，runtimeInput 暂记其哈希（frozenRunInputProblems 按磁盘文件复核），结束后恢复。
       writeRunManifest(run, { status: 'running', pid: running.pid, command: [engine, ...args], computeBackend,
         ...(asciiRun.runtimeInput ? { runtimeInput: asciiRun.runtimeInput } : {}), ...(asciiRun.record ? { asciiAlias: asciiRun.record } : {}) })
-      // 超时计时器：runTimeRemaining 记录剩余毫秒；pauseRunTimer/resumeRunTimer 在“节点出图”期间暂停计时，
-      // 使超时只统计引擎自身执行时间。到点用 taskkill /T /F 终止整棵进程树。
+      // 超时计时器：runTimeRemaining 记录剩余毫秒；引擎结束后 pauseRunTimer 停止计时，
+      // 使超时只统计引擎自身执行时间（结果后处理不计入，与用户手册一致）。到点用 taskkill /T /F 终止整棵进程树。
       // 单次运行硬超时：到点终止整棵进程树，并按超时结束（结果不完整）。
-      // 只计引擎执行时间：FacetEB 逐节点出图期间引擎阻塞等待 FACET_ACK，
-      // 这段结果后处理时间暂停计时（与用户手册“结果后处理不计入”一致）。
       const runTimeoutMs = projectRunTimeoutMs(project)
       let runTimer = null, runTimerStartedAt = 0, runTimeRemaining = runTimeoutMs
       const killRunningEngine = () => {
@@ -5357,13 +5592,22 @@ async function api(request, response, url) {
       // （没有别名时映射器是恒等的，输出与原来逐块一致；有别名时按行缓冲，避免路径被拆在两个数据块里）。
       const mapEngineStdout = asciiRun.mapper(), mapEngineStderr = asciiRun.mapper()
       const backendTracker = createBackendTracker() // 引擎报告的实际计算后端（STREAM_ENGINE_BACKEND 行）
-      running.stdout.on('data', (chunk) => { const text = mapEngineStdout.push(chunk.toString()); backendTracker.push(text); if (text) emit({ type: 'stdout', text, engine: true }) })
+      // 引擎写出的面元传感器影像（FACET_IMAGE<TAB>文件名，相对结果目录；2026-12-11 起由引擎出图）。
+      const engineImages = []
+      let engineImageBuffer = ''
+      const collectEngineImages = (text, flush = false) => {
+        engineImageBuffer += text || ''
+        const lines = engineImageBuffer.split(/\r?\n/)
+        engineImageBuffer = flush ? '' : lines.pop()
+        for (const line of lines) if (line.startsWith('FACET_IMAGE\t')) engineImages.push(line.slice('FACET_IMAGE\t'.length).trim())
+      }
+      running.stdout.on('data', (chunk) => { const text = mapEngineStdout.push(chunk.toString()); backendTracker.push(text); if (facetMode) collectEngineImages(text); if (text) emit({ type: 'stdout', text, engine: true }) })
       running.stderr.on('data', (chunk) => { const text = mapEngineStderr.push(chunk.toString()); if (text) emit({ type: 'stderr', text }) })
-      running.stdout.once('end', () => { const text = mapEngineStdout.flush(); backendTracker.push(text); backendTracker.flush(); if (text) emit({ type: 'stdout', text, engine: true }) })
+      running.stdout.once('end', () => { const text = mapEngineStdout.flush(); backendTracker.push(text); backendTracker.flush(); if (facetMode) collectEngineImages(text, true); if (text) emit({ type: 'stdout', text, engine: true }) })
       running.stderr.once('end', () => { const text = mapEngineStderr.flush(); if (text) emit({ type: 'stderr', text }) })
-      // FacetEB 逐节点出图状态：已处理节点数、致命错误（协议异常或出图超时）、是否有节点正在处理（不允许并发）、出图失败的节点数。
-      let streamedSteps = 0, stepOutputError = null, stepPending = false, failedStepExports = 0
-      const nodeDiagnostics = new Map()
+      // 2026-12-15：stepOutputError 为致命错误（参数用法错误、出图被停止等）；failedStepExports 为兜底出图失败的节点数
+      //   （逐节点握手已删除，见收尾步骤 2）。
+      let stepOutputError = null, failedStepExports = 0
       // 收尾/出图过程中的非致命问题（健壮优先，2026-12-05）：
       //   imageWarnings 某个节点/视角没出成图（数据保留）→ closed.warnings；
       //   bookkeepingWarnings 清单、统计表、冻结输入复核等附带步骤的问题 → closed.runWarnings。
@@ -5373,95 +5617,32 @@ async function api(request, response, url) {
         list.push(text)
         emit({ type: 'stdout', text: `警告：${text}` })
       }
-      // FacetEB 握手协议（逐行读 stdout）：
-      //   FACET_CONVERGENCE<TAB>节点<TAB>是否收敛<TAB>迭代数<TAB>温度变化<TAB>能量残差<TAB>等效温度残差
-      //   FACET_STEP<TAB>节点<TAB>时间标记(DOYddd_hh-mm)<TAB>儒略时间[<TAB>太阳天顶角<TAB>太阳方位角]
-      // 收到 FACET_STEP 后：暂停超时计时 → 复核冻结输入（只警告）→ exportFacetStep 逐方向写 TIFF →
-      // 更新清单 → 恢复计时 → 向 stdin 写 FACET_ACK<TAB>节点 让引擎继续。
-      // 2026-12-05 起只有“协议异常”和“出图超时”才写 FACET_ERROR 让引擎中止；某个节点出图失败、
-      // 清单/统计表写不进去等只记警告并照常放行，该节点的 energy_T=*.bin 保留在 .facet_steps，后续节点继续计算。
-      if (streamFacetSteps) {
-        // readline handles split/coalesced stdout chunks and CRLF safely.
-        const lines = createInterface({ input: running.stdout, crlfDelay: Infinity })
-        running.stdin.on('error', () => { /* Engine may be stopped during output. */ })
-        const abortSteps = (error) => {
-          if (running.sceneReset || running.sceneStopped || running.sceneFinished) return
-          stepOutputError = error
-          emit({ type: 'error', text: `节点影像生成失败（已保留节点文件）：${error.message}` })
-          if (error.code === 'POSTPROCESS_TIMEOUT') {
-            // Give the engine a short window to shut down through the handshake.
-            runTimer = setTimeout(killRunningEngine, 5000)
-            runTimer.unref()
-          } else resumeRunTimer()
-          running.stdin.end('FACET_ERROR\n')
-        }
-        lines.on('line', async (engineLine) => {
-          const line = asciiRun.mapText(engineLine) // 解析协议行之前先把别名路径映射回真实路径
-          if (line.startsWith('FACET_CONVERGENCE\t')) {
-            const [, node, converged, iterations, temperatureDelta, energyResidual, energyResidualTemperatureEquivalent] = line.split('\t')
-            nodeDiagnostics.set(Number(node), { node: Number(node), converged: converged === '1', iterations: Number(iterations),
-              temperatureDelta: Number(temperatureDelta), energyResidual: Number(energyResidual), energyResidualTemperatureEquivalent: Number(energyResidualTemperatureEquivalent) })
-            return
-          }
-          if (!line.startsWith('FACET_STEP\t') || running.sceneReset || running.sceneStopped) return
-          // The engine now blocks until FACET_ACK: pause the run timeout while
-          // this node is post-processed and resume it once the engine continues.
-          pauseRunTimer()
-          try {
-            const match = /^FACET_STEP\t(\d+)\t(DOY\d+_\d{2}-\d{2})\t([\d.eE+-]+)(?:\t([\d.eE+-]+)\t([\d.eE+-]+))?$/.exec(line)
-            if (!match || stepPending) throw new Error('面元节点输出协议异常')
-            const step = { node: Number(match[1]), token: match[2], julianTime: Number(match[3]) }
-            if (match[4] !== undefined) Object.assign(step, { solarZenith: Number(match[4]), solarAzimuth: Number(match[5]) })
-            if (!Number.isFinite(step.julianTime)) throw new Error('面元节点时间无效')
-            stepPending = true
-            emit({ type: 'stdout', text: `节点 ${step.node + 1} 已计算，正在逐方向保存图像：${step.token}` })
-            for (const problem of frozenRunInputProblems(run.manifest, runInput)) warnOnce(bookkeepingWarnings, problem)
-            const exportStartedAt = Date.now()
-            let result = null, exportError = null
-            try {
-              result = await watchPostprocess(running, exportFacetStep(running, radiosityJsonPath, runInput, step),
-                'facet-step', `节点 ${step.node + 1} 出图`, step.node)
-            } catch (error) {
-              // 出图超时说明出图线程卡住：仍按原协议中止，避免后续节点越积越多。
-              if (error.code === 'POSTPROCESS_TIMEOUT') throw error
-              exportError = error
-            }
-            if (running.sceneReset || running.sceneStopped || running.exitCode !== null) return
-            streamedSteps += 1
-            stepPending = false
-            run.manifest.completed.nodes.push({ ...step, ...nodeDiagnostics.get(step.node), ...(exportError ? { imageError: exportError.message } : {}) })
-            run.manifest.completed.nodeCount = run.manifest.completed.nodes.length
-            try {
-              writeRunManifest(run, { completed: { ...run.manifest.completed, products: runProductPaths(run.outputDir) } })
-            } catch (error) {
-              warnOnce(bookkeepingWarnings, `运行清单暂未更新（运行结束时会再写一次）：${error.message}`)
-            }
-            if (exportError) {
-              failedStepExports += 1
-              warnOnce(imageWarnings, `节点 ${step.node + 1}（${step.token}）出图失败，该节点数据已保留在 .facet_steps\\energy_T=${step.token}.bin，后续节点照常计算：${exportError.message}`)
-            } else {
-              emit({ type: 'stdout', text: `节点 ${step.node + 1} 已保存 ${result.tifPaths.length} 个 TIFF（出图 ${((Date.now() - exportStartedAt) / 1000).toFixed(2)} s），输出缓存已释放：${step.token}` })
-            }
-            resumeRunTimer()
-            running.stdin.write(`FACET_ACK\t${step.node}\n`)
-          } catch (error) {
-            abortSteps(error)
-          }
-        })
-      }
       running.on('error', (error) => {
+        running.sceneSpawnError = error
+        pauseRunTimer()
         runtimeScene?.cleanup()
         try { writeRunManifest(run, { status: 'failed', finishedAt: new Date().toISOString(), error: error.message }) } catch {}
-        if (!running.sceneReset) emit({ type: 'error', text: error.message })
+        if (!running.sceneReset) {
+          emit({ type: 'error', text: error.message })
+          emit({ type: 'closed', code: ENGINE_EXIT.failed, signal: null, status: 'failed', runId: run.runId, outputDir: windowsPath(run.outputDir), elapsed: Date.now() - startedAt, error: error.message })
+        }
         if (!running.pid && child === running) { child = null; childExecutable = '' }
       })
       // 引擎退出后的收尾流程（close 事件触发，异步执行；期间 child 仍指向本次运行，界面保持“运行中”）：
       // 步骤 1：被“重置”终止则只写 stopped 并清理。
-      // 步骤 2：面元模式且无逐节点出图时，在一次性后台线程把面元 JSON 转成 TIFF；
+      // 步骤 2：面元模式：引擎已写出影像时，只对引擎没出成图的节点逐节点兜底出图（2026-12-15）；
+      //         引擎完全没写出影像时，在一次性后台线程把面元 JSON 转成 TIFF（sensor.image = false 时跳过）；
       // 步骤 3：其他模式把 ENVI 结果转成 TIFF（逐文件报告失败，全部失败才算失败）；
       // 步骤 4：汇总节点完成情况和审计记录，确定最终状态，
       //         写入清单并发 closed 事件，最后清理运行时场景。
       const completeSceneRun = async (code, signal) => {
+        if (running.sceneSpawnError && !running.pid) {
+          running.sceneFinished = true
+          pauseRunTimer()
+          runtimeScene?.cleanup()
+          if (child === running) { child = null; childExecutable = '' }
+          return
+        }
         running.sceneFinished = true
         pauseRunTimer()
         if (running.facetWorker) void running.facetWorker.terminate()
@@ -5472,7 +5653,10 @@ async function api(request, response, url) {
           if (!child) childExecutable = ''
         }
         if (running.sceneReset) return finishReset()
-        const nativeCpu = computeBackend === 'native-cpu'
+        // 设备故障后体元引擎可能已从 GPU 切到原生 CPU；按最终执行者处理 GeoTIFF 与节点状态。
+        backendTracker.flush()
+        const computeDevice = backendTracker.result()
+        const nativeCpu = computeDevice?.implementation === 'native-cpu' || computeBackend === 'native-cpu'
         const nativeVoxelEb = nativeCpu && data.mode === 'eVoxelEB'
         const voxelNodes = data.mode === 'eVoxelEB' ? voxelEbNodeDiagnostics(run.outputDir, run.manifest.requested.nodes) : null
         let nativeRun = null
@@ -5506,10 +5690,79 @@ async function api(request, response, url) {
           : !auditMismatch || existsSync(radiosityJsonPath)
         // 出图失败或被停止时保留面元结果（JSON + 旁路 .bin），不再删除引擎刚算完的结果（2026-12-05）。
         let retainedFacetResult = ''
-        if (postprocess && radiosityJsonPath && !streamedSteps && facetMayHaveResults) {
+        const removeTransientFacetResult = () => {
+          if (keepThreeDimensionalResults || !existsSync(radiosityJsonPath)) return
+          try { removeFacetResult(radiosityJsonPath) } catch (error) {
+            warnOnce(bookkeepingWarnings, `临时面元结果未能删除（不影响结果）：${error.message}`)
+          }
+        }
+        // 2026-12-15：sensor.image === false 时不启动 facet-tiff 兜底任务（它会整读可能数 GB 的面元结果却不出任何图；
+        //   FacetEB 过程量由引擎自己写出）。读不到运行工程时按“要出图”处理（健壮优先）。
+        let sensorImageEnabled = true
+        if (radiosityJsonPath) {
+          try { sensorImageEnabled = projectFromSource(readFileSync(runInput, 'utf8'), data.mode).configuration.sensor.image !== false } catch {}
+        }
+        // 2026-12-11 起引擎自己写出面元影像（FACET_IMAGE 记录）。
+        // 2026-12-15：引擎只给没出成图的节点写 .facet_steps/energy_T=<token>.bin（facetrtcore.cpp writeNodeRecords）。
+        //   这些剩余节点逐个走旧 JS 兜底出图（复用常驻出图线程，几何只解析一次）；全部节点都有影像时才直接删除面元几何，
+        //   仍有节点没出成图时保留几何（离开它 energy_T=*.bin 无法再出图）。
+        if (postprocess && radiosityJsonPath && engineImages.length) {
+          const timing = isEnergyBalanceMode(data.mode) ? ' 个逐时间 TIFF' : ' 个 TIFF'
+          emit({ type: 'stdout', text: '引擎已生成 ' + engineImages.length + timing })
+          const stepDirectory = join(dirname(radiosityJsonPath), '.facet_steps')
+          let stepFiles = []
+          try { stepFiles = readdirSync(stepDirectory).filter((name) => /^energy_T=.+\.bin$/i.test(name)) } catch {}
+          const nodeRecords = Array.isArray(nativeRun?.completed) ? nativeRun.completed : []
+          const leftovers = []
+          for (const record of nodeRecords) {
+            if (!Number.isInteger(record?.node) || typeof record.token !== 'string' || !Number.isFinite(Number(record.julianTime))) continue
+            if (!stepFiles.includes(`energy_T=${record.token}.bin`)) continue
+            leftovers.push({ node: record.node, token: record.token, julianTime: Number(record.julianTime),
+              ...(Number.isFinite(Number(record.solarZenith)) && Number.isFinite(Number(record.solarAzimuth))
+                ? { solarZenith: Number(record.solarZenith), solarAzimuth: Number(record.solarAzimuth) } : {}) })
+          }
+          // 运行索引里找不到对应节点记录的节点文件无法出图（缺时间与太阳角），计为未出图。
+          const orphanSteps = stepFiles.length - leftovers.length
+          let unrendered = orphanSteps
+          if (orphanSteps > 0) warnOnce(imageWarnings, `${orphanSteps} 个节点文件在运行索引中没有对应记录，无法由服务端补出影像，已保留在 .facet_steps`)
+          if (leftovers.length && sensorImageEnabled) {
+            emit({ type: 'stdout', text: `提示：${leftovers.length} 个节点引擎没有写出传感器影像，改由服务端逐节点出图（旧方式）` })
+            for (const problem of frozenRunInputProblems(run.manifest, runInput)) warnOnce(bookkeepingWarnings, problem)
+            for (let index = 0; index < leftovers.length; index += 1) {
+              const step = leftovers[index]
+              if (running.sceneReset || running.sceneStopped) { unrendered += leftovers.length - index; break }
+              const exportStartedAt = Date.now()
+              try {
+                const result = await watchPostprocess(running, exportFacetStep(running, radiosityJsonPath, runInput, step),
+                  'facet-step', `节点 ${step.node + 1} 出图`, step.node)
+                emit({ type: 'stdout', text: `节点 ${step.node + 1} 已由服务端保存 ${result.tifPaths.length} 个 TIFF（出图 ${((Date.now() - exportStartedAt) / 1000).toFixed(2)} s）：${step.token}` })
+              } catch (error) {
+                unrendered += 1
+                failedStepExports += 1
+                warnOnce(imageWarnings, `节点 ${step.node + 1}（${step.token}）出图失败，该节点数据已保留在 .facet_steps\\energy_T=${step.token}.bin：${error.message}`)
+                // 出图超时说明出图线程卡住：其余节点不再尝试，全部保留。
+                if (error.code === 'POSTPROCESS_TIMEOUT') { unrendered += leftovers.length - index - 1; break }
+              }
+            }
+            // 关闭本次运行的常驻出图线程（退出事件会把 service 标为 dead）。
+            const service = running.facetStepService
+            if (service && !service.dead) void service.worker.terminate().catch(() => {})
+            if (running.sceneReset) return finishReset()
+          } else if (leftovers.length) unrendered += leftovers.length
+          if (unrendered > 0 && existsSync(radiosityJsonPath) && isRadiosityResultFile(radiosityJsonPath)) retainedFacetResult = radiosityJsonPath
+          else if (unrendered === 0) removeTransientFacetResult()
+        }
+        if (postprocess && radiosityJsonPath && facetMayHaveResults && !engineImages.length && !sensorImageEnabled) {
+          // 2026-12-15：不出图：跳过兜底任务，只按需删除临时面元结果。
+          emit({ type: 'stdout', text: '提示：传感器影像输出已关闭（sensor.image = false），不生成面元影像' })
+          removeTransientFacetResult()
+        }
+        if (postprocess && radiosityJsonPath && facetMayHaveResults && !engineImages.length && sensorImageEnabled) {
           let imagesWritten = false
           try {
             for (const problem of frozenRunInputProblems(run.manifest, runInput)) warnOnce(bookkeepingWarnings, problem)
+            // 兜底：引擎没写出影像（旧引擎、成像初始化失败等）时由服务端按旧方式出图（保留一个版本）。
+            emit({ type: 'stdout', text: '提示：引擎没有写出传感器影像，改由服务端出图（旧方式）' })
             // 读面元 JSON 与出图在一次性后台线程中执行，期间其他请求照常响应；“停止”会终止该线程。
             const tif = await runPostprocessTask(running, 'facet-tiff', { jsonPath: radiosityJsonPath, inputPath: runInput, mode: data.mode })
             imagesWritten = true
@@ -5533,22 +5786,10 @@ async function api(request, response, url) {
               if (!running.sceneReset) emit({ type: 'error', text: `结果影像生成失败：${error.message}` })
             }
           } finally {
-            if (imagesWritten && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
-              try { removeFacetResult(radiosityJsonPath) } catch (error) {
-                warnOnce(bookkeepingWarnings, `临时面元结果未能删除（不影响结果）：${error.message}`)
-              }
-            } else if (!imagesWritten && existsSync(radiosityJsonPath) && isRadiosityResultFile(radiosityJsonPath)) retainedFacetResult = radiosityJsonPath
+            if (imagesWritten) removeTransientFacetResult()
+            else if (existsSync(radiosityJsonPath) && isRadiosityResultFile(radiosityJsonPath)) retainedFacetResult = radiosityJsonPath
           }
           if (running.sceneReset) return finishReset()
-        }
-        if (streamedSteps && postprocess && !keepThreeDimensionalResults && existsSync(radiosityJsonPath)) {
-          // 有节点没出成图时保留面元几何：保留的 .facet_steps/energy_T=*.bin 离开它就无法再出图。
-          if (failedStepExports) retainedFacetResult = radiosityJsonPath
-          else {
-            try { removeFacetResult(radiosityJsonPath) } catch (error) {
-              warnOnce(bookkeepingWarnings, `临时面元结果未能删除（不影响结果）：${error.message}`)
-            }
-          }
         }
         // 步骤 3：转换 ENVI 结果。原生 CPU 后端直接写出 TIFF。
         let conversionWarnings = []
@@ -5576,7 +5817,7 @@ async function api(request, response, url) {
         if (facetNodes) run.manifest.computedNodes = facetNodes
         if (nativeVoxelEb || voxelNodes?.completed.length || voxelNodes?.failed.length) run.manifest.completed.nodes = voxelNodes.completed
         else if (facetNodes && (postprocess || engineFailed) && !stepOutputError) run.manifest.completed.nodes = facetNodes
-        else if (!facetNodes && finalCode === ENGINE_EXIT.ok && postprocess && !streamFacetSteps) {
+        else if (!facetNodes && finalCode === ENGINE_EXIT.ok && postprocess) {
           run.manifest.completed.nodes = run.manifest.requested.nodes.map(node => ({ node, completionSource: 'engine-exit' }))
         }
         const completedNodeCount = run.manifest.completed.nodes.length || (finalCode === ENGINE_EXIT.ok && !isEnergyBalanceMode(data.mode) ? 1 : 0)
@@ -5586,9 +5827,15 @@ async function api(request, response, url) {
           : finalCode === ENGINE_EXIT.ok ? 'completed' : 'failed'
         let products = []
         try { products = runProductPaths(run.outputDir) } catch (error) { warnOnce(bookkeepingWarnings, `结果文件列表读取失败：${error.message}`) }
-        const hasImages = products.some(path => /\.tiff?$/i.test(path))
+        // 2026-12-15：LiDAR / 毫米波点云产物（.las 等）也算作结果（界面暂不展示，但不能判为“无结果”）；
+        //   mmwave_ra_fNNN.tif 属于点云产物，不计入 hasImages（界面不会列出它）。
+        let pointCloudNames = []
+        try { pointCloudNames = pointCloudPrefixes(run.outputDir) } catch {}
+        const isPointCloudProduct = (path) => !path.includes('/') && isPointCloudProductName(path, pointCloudNames)
+        const hasImages = products.some(path => /\.tiff?$/i.test(path) && !isPointCloudProduct(path))
         const hasGeometry = Boolean(radiosityJsonPath && (keepThreeDimensionalResults || retainedFacetResult) && isRadiosityResultFile(radiosityJsonPath))
-        const hasResults = hasImages || hasGeometry
+        const hasPointCloud = products.some(isPointCloudProduct)
+        const hasResults = hasImages || hasGeometry || hasPointCloud
         const convergenceStatus = isEnergyBalanceMode(data.mode)
           ? convergenceAborted ? 'aborted' : nonConverged ? 'warning' : finalCode === ENGINE_EXIT.ok ? 'passed' : undefined
           : undefined
@@ -5609,10 +5856,9 @@ async function api(request, response, url) {
           const voxelBracket = stabilityFallbackNodes.filter(node => node.bracketFallbackIterations > 0)
           emit({ type: 'stdout', text: `稳定度收敛：${facetFrozen.length ? `${facetFrozen.length} 个节点超出耦合迭代预算后冻结 1/L 继续闭合温度（节点 ${facetFrozen.map(node => node.node + 1).join('、')}）` : ''}${facetFrozen.length && voxelBracket.length ? '；' : ''}${voxelBracket.length ? `${voxelBracket.length} 个节点用了 1/L 括号法回退（节点 ${voxelBracket.map(node => node.node + 1).join('、')}，最多 ${Math.max(...voxelBracket.map(node => node.bracketFallbackIterations))} 轮）` : ''}；是否收敛以各节点的收敛判据为准` })
         }
-        backendTracker.flush()
-        const computeDevice = backendTracker.result()
         const diagnostics = {
-          computeBackend,
+          computeBackend: nativeCpu ? 'native-cpu' : computeBackend,
+          ...(computeDevice?.fallback ? { requestedComputeBackend: computeBackend } : {}),
           ...(computeDevice ? { computeDevice } : {}),
           ...(convergenceStatus ? { convergenceStatus } : {}),
           ...(engineFailed && hasResults ? { partialResults: true } : {}),
@@ -5733,6 +5979,7 @@ async function api(request, response, url) {
       }
       // 重置也结束三维反演/OSSE 的引擎（2026-12-05）。
       if (facetInversionActive()) { try { facetInversion.controller.abort() } catch {} ; stopFacetInversionEngines() }
+      if (sceneRetrievalActive()) { try { sceneRetrieval.controller.abort() } catch {} ; stopSceneRetrievalEngines() }
       return json(response, 200, await resetSimulationProcesses())
     } catch (error) {
       return json(response, 500, { error: error.message })
@@ -5852,7 +6099,7 @@ function toJsonBytes(value) {
 }
 
 let workerRasterTools = null
-const rasterTools = () => (workerRasterTools ||= createRasterTools({ readTiff, normalizeHostPath, windowsPath }))
+const rasterTools = () => (workerRasterTools ||= createRasterTools({ readTiff, readTiffBands, normalizeHostPath, windowsPath }))
 
 // 模块：后台任务表。key 是 heavyTasks.run(名称, 参数) 的任务名，值是在线程池（task-service）或
 // 一次性线程（task-once）里执行的函数；线程不可用时 runHeavyTaskInline 在服务线程内同步执行。
@@ -5863,7 +6110,8 @@ const HEAVY_TASKS = {
   'project-run-history': ({ data, products }) => {
     const scope = projectHistoryScope(data, { normalizeHostPath,
       readScene: path => readProject(resolveProjectFile(path)).project, readPixel: streamService.openProjectFile })
-    const deps = { normalizeHostPath, windowsPath, readManifest: resultRunManifest, resultFilePathAllowed, tiffObservation }
+    // 2026-12-15：pointCloudPrefixes / isPointCloudProductName 供运行历史过滤暂不展示的点云产物（含 mmwave_ra_fNNN.tif）。
+    const deps = { normalizeHostPath, windowsPath, readManifest: resultRunManifest, resultFilePathAllowed, tiffObservation, pointCloudPrefixes, isPointCloudProductName }
     return jsonPayload(products ? { products: projectRunProducts(scope, data.outputDir, deps) } : { runs: listProjectRuns(scope, deps) })
   },
   'parse-json': ({ bytes }) => JSON.parse(receivedBytes(bytes).toString('utf8') || '{}'),
@@ -5883,7 +6131,8 @@ const HEAVY_TASKS = {
   'facet-tiff': ({ jsonPath, inputPath, mode }) => writeRadiosityTiff(jsonPath, inputPath, mode),
   'envi-convert': ({ directory, mode }) => convertEnviResults(directory, mode),
   'stream-raster': ({ path, band }) => jsonPayload(rasterTools().rasterBand(path, band)),
-  'stream-class-stats': ({ outputDir, typeFile, typeBand }) => jsonPayload(rasterTools().classStatistics(outputDir, typeFile, typeBand)),
+  // 2026-12-15：bands = 前端当前显示的波段（高光谱产品分地类统计只算代表波段与这些波段）。
+  'stream-class-stats': ({ outputDir, typeFile, typeBand, bands }) => jsonPayload(rasterTools().classStatistics(outputDir, typeFile, typeBand, bands)),
   'run-preflight': ({ input, project, mode }) => jsonPayload(runPreflight(input, project, mode)),
   'results-list': ({ path }) => jsonPayload(listResults(path)),
   'runtime-scene': ({ input, project, baseDir, engineMode, resultFile }) => {
@@ -5951,7 +6200,7 @@ function facetInversionSummary(job = facetInversion) {
     result: job.result || null }
 }
 async function startFacetInversion(data, kind) {
-  if (child || runPreparing || facetInversionActive()) throw new Error('已有模拟或反演任务正在运行')
+  if (child || runPreparing || facetInversionActive() || sceneRetrievalActive()) throw new Error('已有模拟或反演任务正在运行')
   const input = resolveProjectFile(data.inputPath || projectFile)
   const baseDir = dirname(input)
   const stored = readProject(input)
@@ -6028,8 +6277,22 @@ async function startFacetInversion(data, kind) {
           for (const estimate of job.result.parameters) {
             const spec = INVERSION_PARAMETERS[estimate.parameter]
             for (const touched of estimate.materials || []) {
-              const material = c.materials.find((item) => item.name === touched.material)
-              if (material?.params) material.params[spec.key] = Number(touched.value.toPrecision(6))
+              if (touched.spectrum) {
+                const spectrum = (c.spectra || []).find((item) => item.name === touched.spectrum)
+                if (spectrum?.params) spectrum.params[spec.key] = Number(touched.value.toPrecision(6))
+                continue
+              }
+              const material = (c.materials || []).find((item) => item.name === touched.material)
+              if (!material?.params) continue
+              material.params[spec.key] = Number(touched.value.toPrecision(6))
+              // 2026-12-16：原材质使用 Sellers/Johansen 时同步写入 constant 与等效热容参数，保证打开分析工程可复现估计结果。
+              if (touched.methodOverrides) {
+                for (const [key, value] of Object.entries(touched.methodOverrides)) {
+                  material.params[key] = typeof value === 'number' ? Number(value.toPrecision(6)) : value
+                }
+                if (touched.methodOverrides.soilResistanceMethod) delete material.params.rssMethod
+                if (touched.methodOverrides.soilThermalMethod) delete material.params.thermalMethod
+              }
             }
           }
           analysis.name = `${analysis.name || 'project'} · 反演 ${id}`
@@ -6067,6 +6330,77 @@ async function handleFacetInversion(request, response, url) {
     const data = await body(request)
     if (url.pathname === '/api/inversion3d/start') return json(response, 200, await startFacetInversion(data, 'invert'))
     if (url.pathname === '/api/inversion3d/osse') return json(response, 200, await startFacetInversion(data, 'osse'))
+    return false
+  } catch (error) {
+    return json(response, 400, { error: error.message })
+  }
+}
+
+// ---------- 三维场景驱动多尺度反演（2026-12-16，server/scene-retrieval，VoxelRT 主线；界面暂不显示） ----------
+// POST /api/retrieval/start { config（对象）| configPath（retrieval 配置 JSON，见 docs/scene-retrieval.md）, outputDir? }
+// POST /api/retrieval/osse  { config | configPath, outputDir? }
+// GET  /api/retrieval/status；POST /api/retrieval/stop。
+// 与 /api/run、/api/inversion3d 互斥。相对路径相对配置文件目录（直接给 config 对象时相对当前工程目录）。
+let sceneRetrieval = null
+const sceneRetrievalActive = () => Boolean(sceneRetrieval && sceneRetrieval.status === 'running')
+function sceneRetrievalSummary(job = sceneRetrieval) {
+  if (!job) return { status: 'idle' }
+  return { id: job.id, kind: job.kind, status: job.status, outputDir: windowsPath(job.outputDir), startedAt: job.startedAt,
+    finishedAt: job.finishedAt || null, progress: job.progress || null, log: job.log.slice(-200), error: job.error || null, result: job.result || null }
+}
+function startSceneRetrieval(data, kind) {
+  if (child || runPreparing || facetInversionActive() || sceneRetrievalActive()) throw new Error('已有模拟或反演任务正在运行')
+  let config
+  if (data.configPath) {
+    const file = resolve(normalizeHostPath(String(data.configPath)))
+    if (!existsSync(file)) throw new Error('找不到反演配置：' + windowsPath(file))
+    config = { ...JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')), configDir: dirname(file) }
+  } else if (data.config && typeof data.config === 'object') {
+    config = { ...data.config, configDir: dirname(resolveProjectFile(data.inputPath || projectFile)) }
+  } else throw new Error('请提供 config 或 configPath')
+  const id = `${kind === 'osse' ? 'osse' : 'ret'}-${new Date().toISOString().replace(/[:.]/g, '-')}`
+  const outputDir = data.outputDir ? resolve(normalizeHostPath(String(data.outputDir)))
+    : resolve(config.configDir, normalizeHostPath(String(config.outputDir || 'retrievals')), id)
+  config.outputDir = outputDir
+  config.engine = allowedEngine(data.executable)
+  if (!existsSync(config.engine)) throw new Error(`找不到 stream-engine：${windowsPath(config.engine)}`)
+  config.resolveAsset = (value, baseDir) => projectAssetPath(value, baseDir)
+  const job = { id, kind, status: 'running', outputDir, startedAt: new Date().toISOString(), log: [], controller: new AbortController() }
+  sceneRetrieval = job
+  const log = (text) => { job.log.push(text); emit({ type: 'stdout', text }) }
+  const progress = (state) => { job.progress = state; emit({ type: 'retrieval', ...sceneRetrievalSummary(job), log: undefined }) }
+  void (async () => {
+    try {
+      const options = { log, progress, signal: job.controller.signal }
+      job.result = kind === 'osse' ? await runSceneRetrievalOsse(config, options) : (await runSceneRetrieval(config, options)).summary
+      job.status = job.controller.signal.aborted ? 'stopped'
+        : kind === 'osse' ? (job.result.passed ? 'completed' : 'failed')
+          : job.result.status === 'converged' ? 'completed' : job.result.status
+      job.error = job.result.error || null
+    } catch (error) {
+      job.status = job.controller.signal.aborted ? 'stopped' : 'failed'
+      job.error = error.message
+      emit({ type: 'error', text: `三维场景反演失败：${error.message}` })
+    } finally {
+      job.finishedAt = new Date().toISOString()
+      emit({ type: 'retrieval', ...sceneRetrievalSummary(job), log: undefined })
+    }
+  })()
+  return sceneRetrievalSummary(job)
+}
+async function handleSceneRetrieval(request, response, url) {
+  try {
+    if (request.method === 'GET' && url.pathname === '/api/retrieval/status') return json(response, 200, sceneRetrievalSummary())
+    if (request.method !== 'POST') return false
+    if (url.pathname === '/api/retrieval/stop') {
+      if (!sceneRetrievalActive()) return json(response, 200, { stopped: false })
+      sceneRetrieval.controller.abort()
+      stopSceneRetrievalEngines()
+      return json(response, 200, { stopped: true })
+    }
+    const data = await body(request)
+    if (url.pathname === '/api/retrieval/start') return json(response, 200, startSceneRetrieval(data, 'run'))
+    if (url.pathname === '/api/retrieval/osse') return json(response, 200, startSceneRetrieval(data, 'osse'))
     return false
   } catch (error) {
     return json(response, 400, { error: error.message })
@@ -6197,6 +6531,8 @@ else if (workerData?.kind === 'task-once') {
 export { server, stopEngines, installProcessGuards }
 // 可直接调用的纯函数：ENVI 头解析/转换与输出文件名标记。
 export { convertEnviToTiff, enviMetadata, outputAngleToken, outputTimeToken, outputTiffName }
+// 2026-12-15：TIFF 解码与点云产物识别供单元检查使用（不改变服务行为）。
+export { readTiff, readTiffBands, isPointCloudProductName, pointCloudPrefixes }
 
 // 作用：停止所有后台工作：面元出图线程、后台线程池、正在运行的 histream 子进程（Windows 用 taskkill
 // 终止整棵进程树，同步等待）以及 STREAM 服务；已经退出只剩后处理的运行不再杀进程。
@@ -6213,6 +6549,8 @@ function stopEngines() {
   // 三维反演/OSSE 的引擎子进程（2026-12-05 起纳入；原先关程序后会成为孤儿进程继续占 GPU）。
   try { facetInversion?.controller?.abort() } catch {}
   stopFacetInversionEngines()
+  try { sceneRetrieval?.controller?.abort() } catch {}
+  stopSceneRetrievalEngines()
 }
 
 // 独立运行时对 SIGINT/SIGTERM 的处理：停止引擎，关闭服务器后退出进程。

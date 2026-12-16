@@ -44,6 +44,7 @@
 #include "../shared/histream/queue.h"
 #include "../shared/histream/appsetting.h"
 #include "../shared/histream/defined.h"
+#include "../shared/geometry/surface_raster.h"  // 2026-12-15：三维栅格参数
 
 // #define ALLOC_DMA  <--- This is in the CMakeLists.txt
 #include "nvvk/resourceallocator_vk.hpp"
@@ -153,6 +154,17 @@ int voxelFlags{0};
     // 2026-12-09 方法选项（决定 #5）：control.skyAngularModel（0 isotropic / 1 angular），图像管线特化常量 2。
     int skyAngularModel{0};
 
+    // 2026-12-15：三维栅格参数（surface_raster.h）：未配置时为空（原行为）。voxelSoilMoisture：逐体元土壤含水量（-1 = 材质 /
+    //   BSM 值），交给被动 / 主动微波；voxelSpectralRows：逐体元光谱行（-1 或空 = 网格光谱，逐列 BSM 土壤光谱变体），
+    //   GPU 用 m_pVoxelSpectralBuffer（行号 + 1，0 = 网格光谱，着色器 voxelSpectralId）。
+    std::shared_ptr<histream::surface_raster::SceneRasters> surfaceRasters;
+    std::vector<float> voxelSoilMoisture;
+    std::vector<int> voxelSpectralRows;
+    std::shared_ptr<nvvk::Buffer> m_pVoxelSpectralBuffer;
+    // 2026-12-16：逐体元组分温度覆盖（三维栅格参数 componentTemperatures）：空 = 全部用材质 thermals；否则每体元 2 个值
+    //   （向阳、背阴 K，下标 2i、2i+1），≤ 0 或 NaN 的分量用材质值。GPU 用 m_pVoxelTemperatureBuffer（着色器 voxelTemperature）。
+    std::vector<float> voxelTemperatures;
+    std::shared_ptr<nvvk::Buffer> m_pVoxelTemperatureBuffer;
 
     std::shared_ptr<MeshIO> m_meshio;
     std::shared_ptr<InstanceIO> m_instanceio;

@@ -71,6 +71,9 @@ public:
     void build(const CanopyStructure& structure);
     bool ready() const { return !covered_.empty(); }
     void at(double lai, double& covered, double& opened) const;
+    // 2026-12-11：GPU 成像上传整张表（pixel_imaging.comp 按同一 Catmull-Rom 规则插值）。
+    const std::vector<double>& coveredTable() const { return covered_; }
+    const std::vector<double>& openedTable() const { return opened_; }
 
 private:
     std::vector<double> covered_, opened_;
@@ -137,12 +140,6 @@ StructuredLayout structuredLayout(const CanopyStructure& structure, const Canopy
 // 单位各向同性天空辐照的到达（按逃逸 × 容量分配到“从上方到达”通道，node_radiosity.sky_arrivals）。
 void structuredSkyArrivals(const CanopyNodes& nodes, double arrivals[2 * kStructuredNodes]);
 
-// 两组到达（如光束与天空）共用一个波段系统矩阵的全阶吸收（node_radiosity.absorbed）：
-// first = 外部到达的直接吸收，total = 散射场的吸收（全阶 = first + total），单位为每单位地面。
-void structuredAbsorbedPair(const CanopyNodes& nodes, double soilAlbedo, double leafRho, double leafTau,
-                            const double arrivalsA[2 * kStructuredNodes], const double arrivalsB[2 * kStructuredNodes],
-                            double firstA[kStructuredNodes], double totalA[kStructuredNodes],
-                            double firstB[kStructuredNodes], double totalB[kStructuredNodes]);
 
 // 各节点的吸收功率换成光照 / 阴影组分的单位面积平均（tirteb_radiation._means）；soil 选土壤节点或叶片节点。
 void structuredComponentMeans(const CanopyNodes& nodes, const StructuredLayout& layout, const double perNode[kStructuredNodes],

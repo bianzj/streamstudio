@@ -103,7 +103,11 @@ def run_request(path: Path) -> int:
     ctx = TaskContext(request, spec, path)
     for text in warnings:
         ctx.warn(text)
-    ctx.output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ctx.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        emit(f"错误：无法创建输出目录 {ctx.output_dir}：{exc}")
+        return EXIT_FAILED
     ctx.progress(0, f"{spec.title}：开始")
     code = EXIT_OK
     try:
@@ -118,7 +122,11 @@ def run_request(path: Path) -> int:
         emit("错误：" + failure_text(exc))
         emit(traceback_tail(exc))
         status_text, code = "failed", EXIT_FAILED
-    summary_path = ctx.write_summary(status_text)
+    try:
+        summary_path = ctx.write_summary(status_text)
+    except OSError as exc:
+        emit(f"错误：无法写入结果摘要：{exc}")
+        return EXIT_FAILED
     ctx.progress(100, f"{spec.title}：{'完成' if code == EXIT_OK else '失败'}")
     emit(f"结果摘要：{summary_path}")
     return code

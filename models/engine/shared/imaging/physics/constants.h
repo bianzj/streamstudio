@@ -50,8 +50,15 @@ constexpr double kPhotonDivisor = 119.626565638697;
 constexpr double kMaxLai = 20.0;
 inline bool validLai(double lai) { return std::isfinite(lai) && lai >= 0.0 && lai <= kMaxLai; }
 
-// 模块：光学光谱网格（PROSPECT/BSM/太阳谱共用）：400-2400 nm，1 nm 间隔，共 2001 点。
-constexpr int kSpectralCount = 2001;  // 400-2400 nm at 1 nm
+// 模块：光学光谱网格。
+//   - kSpectralCount = 2001：optipar_new.csv 与 EB 短波积分网格（400–2400 nm，1 nm 间隔）；
+//   - kOpticalSpectralCount = 2101：多光谱 / 高光谱光学成像网格（400–2500 nm，1 nm 间隔）；
+//   - kMaxOpticalBands = 512：高光谱波段数上限（覆盖 EnMAP 224、PRISMA 239、GF-5 330 等）。
+constexpr int kSpectralCount = 2001;         // 400-2400 nm at 1 nm (optipar_new.csv / EB shortwave)
+constexpr int kOpticalSpectralCount = 2101;  // 400-2500 nm at 1 nm (multispectral / hyperspectral imaging)
 constexpr int kFirstWavelength = 400;
+constexpr int kLastOpticalWavelength = 2500;
+constexpr int kMaxOpticalBands = 512;
+constexpr int kMaxThermalBands = 64;
 
 }  // namespace stream

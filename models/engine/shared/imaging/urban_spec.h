@@ -5,7 +5,8 @@
 // 参数（JSON 键）：
 //   length、width、height（m）、density（栋 m⁻²）、azimuth（度，长边法向方位，自北顺时针）——单一建筑类；
 //   roofReflectance、wallReflectance、streetReflectance：可见–短波红外反射率，数或与光学波段一一对应的数组；
-//     街道缺省取地类的 ground.reflectance（平地面）或 0.15；屋顶缺省 0.20、墙面 0.25；
+//     街道缺省取地类的 ground.reflectance（平地面）或 0.15；屋顶、墙面缺省用内置物理光谱 UrbanRoof / UrbanWall
+//     （2026-12-15；原缺省 0.20 / 0.25 常数）；
 //   roofEmissivity、wallEmissivity、streetEmissivity：热红外发射率；缺省屋顶 0.95、墙面 0.92（TiRT rebalance_urban
 //     的缺省值）、街道取地类的 ground.emissivity；
 //   能量平衡（T5）：roofConductivity、wallConductivity（W m-1 K-1）、roofCapacity、wallCapacity（J m-3 K-1）、
@@ -27,7 +28,9 @@ namespace stream {
 struct UrbanSpec {
     bool enabled = false;
     UrbanBuilding building;
-    std::vector<double> roofReflectance{0.20}, wallReflectance{0.25}, streetReflectance;  // empty: class ground value
+    // 2026-12-15：屋顶 / 墙面缺省改为空（= 未手填），光学用内置物理光谱 UrbanRoof / UrbanWall 的波段值，
+    // EB 用同一光谱的太阳加权宽带值（image.cpp）；手填的数或数组照旧。原缺省 {0.20} / {0.25} 全波段常数。
+    std::vector<double> roofReflectance, wallReflectance, streetReflectance;  // empty: builtin spectrum (roof/wall) / class ground value (street)
     double roofEmissivity = 0.95, wallEmissivity = 0.92, streetEmissivity = -1.0;          // < 0: class ground value
     // 能量平衡（T5）的建筑热学参数（TiRT heat_conduction / evapo 的缺省值：urban_lambda 1.5、urban_cs 1e6、
     // urban_wall_thickness 0.5、3 层、室内 24 °C；TiRT 的屋顶与墙面共用一套参数，这里可以分开给）。
@@ -44,6 +47,20 @@ struct UrbanSpec {
     {
         if (values.empty()) return fallback;
         return values.size() == bands && band < values.size() ? values[band] : values.front();
+    }
+    // 2026-12-15：同上，但未手填（values 为空）时取内置物理光谱的波段值 builtin[band]，光谱也不可用时才取 fallback。
+    static double at(const std::vector<double>& values, size_t band, size_t bands, const std::vector<double>& builtin, double fallback)
+    {
+        if (values.empty()) return band < builtin.size() ? builtin[band] : fallback;
+        return at(values, band, bands, fallback);
+    }
+    // 2026-12-15：EB 宽带反照率：手填时取各值算术平均（与原写法相同），未手填取内置光谱的太阳加权宽带值 builtinBroadband。
+    static double broadband(const std::vector<double>& values, double builtinBroadband)
+    {
+        if (values.empty()) return builtinBroadband;
+        double sum = 0.0;
+        for (const double v : values) sum += v;
+        return sum / static_cast<double>(values.size());
     }
 };
 

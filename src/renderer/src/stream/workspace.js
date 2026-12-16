@@ -32,9 +32,10 @@
 import { streamApi } from './api.js'
 import { appStorage } from '../storage.js'
 import { createForcingPanel } from './forcing-panel.js'
-import { rasterGridOffset } from './raster-grid.js'
+import { MANY_BANDS, rasterGridOffset } from './raster-grid.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from '../energy-convergence.js'
-import { DEFAULT_HOTSPOT, FORMULA_DEFAULTS, LSCT_DEFAULTS, SCENE_FALLBACKS, methodDefault } from '../param-defaults.js'
+// 2026-12-15：大气水汽 / 能见度输入范围取共用 ATMOSPHERE_RANGES（与三维工作台、服务端同值）。
+import { ATMOSPHERE_RANGES, DEFAULT_HOTSPOT, FORMULA_DEFAULTS, LSCT_DEFAULTS, SCENE_FALLBACKS, methodDefault } from '../param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#14）：能量平衡方法下拉与 temperature.energy 旧键别名转换（与服务端 config.mjs 同源）。
 import { isHiddenMethod, methodFromOption, methodOptionsHtml, streamEnergyMethods, streamUrbanMethods } from '../method-options.js'
 import { applyStreamShared, readStreamShared } from '../shared-sync.js'
@@ -43,13 +44,34 @@ const STORAGE_KEY = 'streamStudioImage'
 const LEGACY_STORAGE_KEYS = ['streamStudioScene', 'histreamStreamScene']
 const PROJECT_KEY = 'streamStudioImageProject'
 
-// 模块：传感器波段预设。光学条目为 [波段名, 中心波长 nm, 半高宽 nm]；
-// 热红外条目为 [波段名, 中心波长 μm, 半高宽 μm]。用户选“自定义”时不使用这些预设。
+// 模块：传感器波段预设（多光谱与高光谱第一要务，热红外第二要务）。
+// 光学条目为 [波段名, 中心波长 nm, 半高宽 nm]（400–2500 nm，最多 512 波段）；
+// 热红外条目为 [波段名, 中心波长 μm, 半高宽 μm]（3–20 μm，最多 64 波段）。
+const MAX_OPTICAL_BANDS = 512
+const MAX_THERMAL_BANDS = 64
+function uniformBands(start, end, step, fwhm, prefix = 'H') {
+  const list = []
+  for (let wl = start, idx = 1; wl <= end + 1e-6 && list.length < MAX_OPTICAL_BANDS; wl += step, idx += 1) {
+    list.push([`${prefix}${String(idx).padStart(3, '0')}`, Number(wl.toFixed(2)), fwhm])
+  }
+  return list
+}
+function spacedBands(start, end, count, fwhm, prefix = 'H') {
+  const step = count > 1 ? (end - start) / (count - 1) : 0
+  return Array.from({ length: Math.min(count, MAX_OPTICAL_BANDS) }, (_, i) => [
+    `${prefix}${String(i + 1).padStart(3, '0')}`, Number((start + i * step).toFixed(2)), fwhm
+  ])
+}
 const OPTICAL_PRESETS = {
-  sentinel2: { label: 'Sentinel-2 MSI', bands: [['B02', 490, 65], ['B03', 560, 35], ['B04', 665, 30], ['B05', 705, 15], ['B06', 740, 15], ['B07', 783, 20], ['B08', 842, 115], ['B8A', 865, 20], ['B11', 1610, 90], ['B12', 2190, 180]] },
-  landsat: { label: 'Landsat 8/9 OLI', bands: [['B1', 443, 16], ['B2', 482, 60], ['B3', 561, 57], ['B4', 655, 37], ['B5', 865, 28], ['B6', 1609, 85], ['B7', 2201, 187]] },
-  modis: { label: 'MODIS 1–7', bands: [['B1', 645, 50], ['B2', 858.5, 35], ['B3', 469, 20], ['B4', 555, 20], ['B5', 1240, 20], ['B6', 1640, 24], ['B7', 2130, 50]] },
-  rgbnir: { label: '红绿蓝 + 近红外', bands: [['Blue', 490, 60], ['Green', 560, 40], ['Red', 665, 30], ['NIR', 842, 100]] }
+  sentinel2: { label: '多光谱 · Sentinel-2 MSI（10 波段）', bands: [['B02', 490, 65], ['B03', 560, 35], ['B04', 665, 30], ['B05', 705, 15], ['B06', 740, 15], ['B07', 783, 20], ['B08', 842, 115], ['B8A', 865, 20], ['B11', 1610, 90], ['B12', 2190, 180]] },
+  landsat: { label: '多光谱 · Landsat 8/9 OLI（7 波段）', bands: [['B1', 443, 16], ['B2', 482, 60], ['B3', 561, 57], ['B4', 655, 37], ['B5', 865, 28], ['B6', 1609, 85], ['B7', 2201, 187]] },
+  modis: { label: '多光谱 · MODIS 1–7（7 波段）', bands: [['B1', 645, 50], ['B2', 858.5, 35], ['B3', 469, 20], ['B4', 555, 20], ['B5', 1240, 20], ['B6', 1640, 24], ['B7', 2130, 50]] },
+  rgbnir: { label: '多光谱 · 红绿蓝 + 近红外（4 波段）', bands: [['Blue', 490, 60], ['Green', 560, 40], ['Red', 665, 30], ['NIR', 842, 100]] },
+  hyper10nm: { label: '高光谱 · 400–2500 nm / 10 nm（211 波段）', bands: uniformBands(400, 2500, 10, 10, 'H') },
+  hyper20nm: { label: '高光谱 · 400–2500 nm / 20 nm（106 波段）', bands: uniformBands(400, 2500, 20, 20, 'H') },
+  gf5_ahsi: { label: '高光谱 · 高分五号 AHSI 典型（150 波段）', bands: [...spacedBands(400, 1000, 60, 5, 'V'), ...spacedBands(1010, 2500, 90, 10, 'S')] },
+  enmap: { label: '高光谱 · EnMAP 典型（224 波段）', bands: spacedBands(420, 2450, 224, 8.5, 'E') },
+  prisma: { label: '高光谱 · PRISMA 典型（239 波段）', bands: spacedBands(400, 2500, 239, 10, 'P') }
 }
 const THERMAL_PRESETS = {
   landsat: { label: 'Landsat 8/9 TIRS', bands: [['B10', 10.9, 0.6], ['B11', 12.0, 1.0]] },
@@ -72,13 +94,17 @@ const IGBP = {
   8: '木本稀树草原', 9: '稀树草原', 10: '草地', 11: '永久湿地', 12: '农田', 13: '城市与建成区', 14: '农田与自然植被镶嵌',
   15: '冰雪', 16: '裸地', 17: '水体', 18: '填充值', 255: '填充值'
 }
+// 2026-12-15：波段数超过此值的结果，运行完成后不自动做分地类统计（与服务端同值，见 raster-grid.js MANY_BANDS）。
+const CLASS_STATS_AUTO_BANDS = MANY_BANDS
 // 模块：引擎输出文件（GeoTIFF）的显示元数据。键为输出文件名；
 // label 为界面显示名，kind 为产品类别（光学/热红外/通量/不确定度等），
 // unit 为单位，digits 为读数小数位，colormap 为该产品的缺省色带。
 const PRODUCTS = {
   'analysis_joint.tif': { label: '协同同化 · 分析结果', kind: 'joint', unit: '', digits: 3, colormap: 'viridis' },
-  'optical_reflectance.tif': { label: '光学反射率', kind: 'optical', unit: '', digits: 4, colormap: 'gray' },
-  'tir_brightness_temperature.tif': { label: '热红外亮温', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
+  'optical_reflectance.tif': { label: '光学地表反射率（TOC）', kind: 'optical', unit: '', digits: 4, colormap: 'gray' },
+  'optical_toa_reflectance.tif': { label: '光学大气顶反射率（TOA）', kind: 'optical', unit: '', digits: 4, colormap: 'gray' },
+  'tir_brightness_temperature.tif': { label: '热红外亮温（TOC）', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
+  'tir_toa_brightness_temperature.tif': { label: '热红外大气顶亮温（TOA）', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
   'tir_surface_temperature.tif': { label: '热红外方向温度', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
   'components.tif': { label: '组分温度', kind: 'thermal', unit: 'K', digits: 2, colormap: 'inferno' },
   'eb_fluxes.tif': { label: '能量平衡通量', kind: 'flux', unit: 'W m⁻²', digits: 1, colormap: 'rdylbu' },
@@ -266,16 +292,20 @@ function migrateLegacy(scene) {
 
 // 作用：生成表单的缺省值。缺省过境时刻为当天 03:00 UTC，显示时区 UTC+8；
 // 缺省组分温度（K）：光照土壤 315、阴影土壤 303、光照叶片 305、阴影叶片 300。
+// 像元引擎的计算设备（2026-12-12，完整 GPU 版本）。
+const COMPUTE_BACKENDS = { auto: '自动（大场景 GPU）', gpu: 'GPU', cpu: 'CPU' }
+
 function defaults() {
   const today = new Date().toISOString().slice(0, 10)
   return {
-    name: 'image01', outputRoot: '', overpass: `${today}T03:00:00Z`, displayTimezone: 8, threads: 0,
+    name: 'image01', outputRoot: '', overpass: `${today}T03:00:00Z`, displayTimezone: 8, threads: 0, computeBackend: 'auto',
     assimilation: defaultAssimilation(),
     surface: { type: {}, lai: {}, soilMoisture: {}, dem: {}, latitude: {}, longitude: {}, needleLeafModel: 'Prospect' },
     locationSource: 'georef',
     view: { vza: { value: 0 }, vaa: { value: 0 } },
     region: { enabled: false, startRow: 0, endRow: 1, startColumn: 0, endColumn: 1 },
-    optical: { enabled: true, preset: 'landsat', bands: presetBands(OPTICAL_PRESETS.landsat) },
+    optical: { enabled: true, preset: 'sentinel2', nonVegetationSpectra: true, terrainSlope: true, bands: presetBands(OPTICAL_PRESETS.sentinel2) },
+    atmosphere: { enabled: false, model: 'midlatitude-summer', aerosol: 'rural', waterVapor: 2.0, visibility: 23.0, sensorAltitude: 705000, lutFile: '' },
     thermal: { enabled: false, preset: 'landsat', bands: presetBands(THERMAL_PRESETS.landsat) },
     temperature: {
       mode: 'rt',
@@ -297,7 +327,8 @@ function normalizeScene(saved) {
   const form = { ...base, ...scene,
     inversion: { ...scene.inversion, tirt: { ...scene.inversion?.tirt } },
     surface: { ...base.surface, ...scene.surface }, view: { ...base.view, ...scene.view },
-    region: { ...base.region, ...scene.region }, optical: { ...base.optical, ...scene.optical }, thermal: { ...base.thermal, ...scene.thermal },
+    region: { ...base.region, ...scene.region }, optical: { ...base.optical, ...scene.optical },
+    atmosphere: { ...base.atmosphere, ...scene.atmosphere }, thermal: { ...base.thermal, ...scene.thermal },
     temperature: { ...base.temperature, ...temperature, components: { ...base.temperature.components, ...temperature.components },
       era5: { ...base.temperature.era5, ...temperature.era5 }, soilMoisture: { ...base.temperature.soilMoisture, ...temperature.soilMoisture } } }
   if (!form.temperature.componentsPackage?.file && temperature.components?.file) form.temperature.componentsPackage = { file: temperature.components.file }
@@ -311,6 +342,8 @@ function normalizeScene(saved) {
   else if (/T\d{2}:\d{2}Z$/.test(form.overpass)) form.overpass = form.overpass.replace(/Z$/, ':00Z')
   for (const field of ALL_FIELDS) setPath(form, field.path, normalizeField(getPath(form, field.path), field.mode))
   form.surface.needleLeafModel = form.surface.needleLeafModel === 'Liberty' ? 'Liberty' : 'Prospect'
+  // 2026-12-12 像元引擎完整 GPU 版本：计算设备（auto | gpu | cpu），服务端作为 --backend 传给引擎。
+  form.computeBackend = Object.hasOwn(COMPUTE_BACKENDS, scene.computeBackend) ? scene.computeBackend : 'auto'
   form.optical.bands = (form.optical.bands || []).map((band) => ({ ...band }))
   form.thermal.bands = (form.thermal.bands || []).map((band) => ({ ...band }))
   form.assimilation = normalizeAssimilation(scene.assimilation, scene.inversion)
@@ -632,6 +665,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   let previousShellState = ''
   let preflightHtml = null
   let classStats = null
+  // 2026-12-15：已展开显示全部波段的波段表（'optical' / 'thermal'）。
+  const expandedBandTables = new Set()
   let logCount = 0
   const diagnostics = new Map()
   // 栅格缓存：键 = 路径 + 波段 +（可选）文件身份，值为 { promise, bytes }。
@@ -657,12 +692,12 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         <div class="sw-actions">
           <span class="sw-engine" id="swEngine"><i></i><span>正在检测引擎</span></span>
           <button class="button ghost sw-only-2d" type="button" data-action="era5" title="登记与管理逐时气象强迫数据"><svg><use href="#i-layers"/></svg>气象强迫数据</button>
-          <button class="button primary" type="button" data-action="run" id="swRun" title="F5"><svg><use href="#i-play"/></svg><span id="swRunLabel">运行模拟</span></button>
-          <button class="button danger" type="button" data-action="stop" id="swStop" disabled><svg><use href="#i-stop"/></svg>停止</button>
+          <button class="button primary sw-only-2d" type="button" data-action="run" id="swRun" title="F5"><svg><use href="#i-play"/></svg><span id="swRunLabel">运行模拟</span></button>
+          <button class="button danger sw-only-2d" type="button" data-action="stop" id="swStop" disabled><svg><use href="#i-stop"/></svg>停止</button>
         </div>
       </header>
       <div class="sw-body">
-        <aside class="sw-params" id="swParams" aria-label="模拟参数"></aside>
+        <aside class="sw-params sw-only-2d" id="swParams" aria-label="模拟参数"></aside>
         <section class="sw-stage" id="swStage">
           <div class="sw-stage3d" id="swStage3d" hidden></div>
           <div class="sw-toolbar">
@@ -700,6 +735,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
             <p class="sw-note" id="swScene3dText"></p>
             <div id="swScene3dPanel"></div>
             <div class="sw-card-actions">
+              <button class="button primary" type="button" id="swSwitchFacetEb" hidden>切换为面元能量平衡（FacetEB）</button>
               <button class="button ghost" type="button" data-action="operation-simulate">返回模拟</button>
               <button class="button ghost" type="button" data-action="scene-kind-2d">在二维影像中进行</button>
             </div>
@@ -765,13 +801,22 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   }
 
   // 作用：生成光学（nm）或热红外（μm）波段表：名称、中心波长、半高宽，可逐行删除。
+  // 高光谱（> 24 波段）自动折叠为紧凑摘要表（首 8 + 尾 4 波段），避免数百行 DOM 卡顿，完整波段原样提交给引擎。
   function bandTable(kind) {
     const unit = kind === 'optical' ? 'nm' : 'μm'
+    const list = form[kind].bands || []
+    // 2026-12-15：阈值与 raster-grid.js MANY_BANDS 同值；用户展开（或校验定位到隐藏行）后显示全部波段。
+    const compact = kind === 'optical' && list.length > MANY_BANDS && !expandedBandTables.has(kind)
+    const rows = compact
+      ? [...list.slice(0, 8).map((band, index) => ({ band, index })), null, ...list.slice(-4).map((band, i) => ({ band, index: list.length - 4 + i }))]
+      : list.map((band, index) => ({ band, index }))
     return `<table class="sw-bands"><thead><tr><th>波段</th><th>中心 ${unit}</th><th>半高宽 ${unit}</th><th></th></tr></thead>
-      <tbody data-bands="${kind}">${form[kind].bands.map((band, index) => `<tr data-index="${index}">
-        <td><input class="input" data-band="name" value="${escapeHtml(band.name)}" maxlength="40"></td>
-        <td><input class="input" data-band="center" type="number" step="any" value="${escapeHtml(band.center)}"></td>
-        <td><input class="input" data-band="fwhm" type="number" min="0" step="any" value="${escapeHtml(band.fwhm)}"></td>
+      <tbody data-bands="${kind}">${rows.map((entry) => entry === null
+        ? `<tr class="sw-bands-ellipsis"><td colspan="4" style="text-align:center;opacity:0.75">… 共 ${list.length} 个高光谱波段（${list[0]?.center ?? ''}–${list.at(-1)?.center ?? ''} ${unit}，全部参与计算）… <button class="text-button" type="button" data-expand-bands="${kind}">展开全部</button></td></tr>`
+        : `<tr data-index="${entry.index}">
+        <td><input class="input" data-band="name" value="${escapeHtml(entry.band.name)}" maxlength="40"></td>
+        <td><input class="input" data-band="center" type="number" step="any" value="${escapeHtml(entry.band.center)}"></td>
+        <td><input class="input" data-band="fwhm" type="number" min="0" step="any" value="${escapeHtml(entry.band.fwhm)}"></td>
         <td><button class="icon-button" type="button" data-remove-band title="删除波段">×</button></td></tr>`).join('')}</tbody></table>`
   }
 
@@ -1013,10 +1058,10 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // EB 模式（气象强迫元数据、数据包、土壤水分来源、DEM 订正、起转节点数）。
   // 2026-12-09 方法选项：“能量平衡方法”折叠区是否展开（默认收起）。
   let energyMethodsOpen = false
-  function temperatureGroup() {
+  function temperatureGroup({ open = true } = {}) {
     const t = form.temperature
     const segment = (attribute, value, label, current) => `<button type="button" data-${attribute}="${value}"${current === value ? ' class="active"' : ''}>${label}</button>`
-    return group('temperature', '温度来源', `
+    return group('temperature', '温度与能量平衡', `
       <div id="swRt"${t.mode === 'rt' ? '' : ' hidden'}>
         <div class="segmented sw-block-seg">
           ${segment('components-source', 'fields', '分别输入四组分', t.components.source)}
@@ -1045,7 +1090,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         <p class="sw-hint">每个时次按有效像元统计。低于 1% 按通过记录；超过该阈值的时次标注为结果可疑，仍然保留结果并继续运行。</p>
         ${energyMethodRows(t)}
       </div>
-      ${emissionMethodRows(t)}`)
+      ${emissionMethodRows(t)}`, { open })
   }
 
   // 2026-12-09 方法选项（决定 #1–#13，C:\work\streamsim\scratch\param-audit\method-options-decisions.md）：
@@ -1124,13 +1169,31 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     // skipLai：叶面积指数反演里 LAI 是待反演量，不在输入里出现。
     const surfaceGroup = (skipLai = false) => group('surface', '地表输入', SURFACE_FIELDS.filter(item => !(skipLai && item.path === 'surface.lai')).map(fieldRow).join('') +
         `<label class="sw-row"><span>针叶林光谱（IGBP 1、3）</span><select class="select" data-path="surface.needleLeafModel">
-          <option value="Prospect"${form.surface.needleLeafModel === 'Prospect' ? ' selected' : ''}>PROSPECT</option>
+          <option value="Prospect"${form.surface.needleLeafModel === 'Prospect' ? ' selected' : ''}>PROSPECT-D</option>
           <option value="Liberty"${form.surface.needleLeafModel === 'Liberty' ? ' selected' : ''}>LIBERTY</option>
-        </select></label>` + '<p class="sw-hint">地表类型栅格决定模拟网格与坐标系，其余栅格须与之同网格。17 水体与 18/255 填充值不参与光学计算；城市（13）按不透水地面 + 绿地冠层的四组分处理。</p><p class="sw-hint sw-shared-note">高程 DEM 只用于本影像模拟工程。</p>')
+        </select></label>` + '<p class="sw-hint">地表类型栅格决定模拟网格与坐标系，其余栅格须与之同网格。支持全地类 400–2500 nm 光学光谱（含水体、冰雪、城市不透水面及 PROSPECT-D 色素）。</p><p class="sw-hint sw-shared-note">高程 DEM 只用于本影像模拟工程。</p>')
     const opticalBody = `
-        <label class="sw-row"><span>传感器</span>${presetSelect('optical')}</label>
+        <label class="sw-row"><span>传感器 / 光谱预设</span>${presetSelect('optical')}</label>
         ${bandTable('optical')}
-        <button class="button ghost sw-add" type="button" data-add-band="optical"><svg><use href="#i-plus"/></svg>添加波段</button>`
+        <button class="button ghost sw-add" type="button" data-add-band="optical"><svg><use href="#i-plus"/></svg>添加波段</button>
+        <label class="sw-check"><input type="checkbox" data-path="optical.nonVegetationSpectra"${form.optical.nonVegetationSpectra !== false ? ' checked' : ''}> 启用水体 / 冰雪 / 不透水面全谱光学</label>
+        <label class="sw-check"><input type="checkbox" data-path="optical.terrainSlope"${form.optical.terrainSlope !== false ? ' checked' : ''}> 均质冠层同步应用 DEM 坡面光学</label>`
+    const atmosphereGroup = () => group('atmosphere', '大气传输（可选 TOA）', `
+        <label class="sw-row"><span>大气模式</span><select class="select" data-path="atmosphere.model">
+          <option value="midlatitude-summer"${form.atmosphere.model === 'midlatitude-summer' ? ' selected' : ''}>中纬度夏季</option>
+          <option value="midlatitude-winter"${form.atmosphere.model === 'midlatitude-winter' ? ' selected' : ''}>中纬度冬季</option>
+          <option value="tropical"${form.atmosphere.model === 'tropical' ? ' selected' : ''}>热带</option>
+        </select></label>
+        <label class="sw-row"><span>气溶胶</span><select class="select" data-path="atmosphere.aerosol">
+          <option value="rural"${form.atmosphere.aerosol === 'rural' ? ' selected' : ''}>乡村（Rural）</option>
+          <option value="urban"${form.atmosphere.aerosol === 'urban' ? ' selected' : ''}>城市（Urban）</option>
+        </select></label>
+        <div class="sw-row-3">
+          <label><span>水汽 g/cm²</span><input class="input" data-path="atmosphere.waterVapor" data-number type="number" min="${ATMOSPHERE_RANGES.waterVapor.min}" max="${ATMOSPHERE_RANGES.waterVapor.max}" step="0.1" value="${escapeHtml(form.atmosphere.waterVapor)}"></label>
+          <label><span>能见度 km</span><input class="input" data-path="atmosphere.visibility" data-number type="number" min="${ATMOSPHERE_RANGES.visibility.min}" max="${ATMOSPHERE_RANGES.visibility.max}" step="1" value="${escapeHtml(form.atmosphere.visibility)}"></label>
+          <label><span>传感器高度 m</span><input class="input" data-path="atmosphere.sensorAltitude" data-number type="number" min="0" step="100" value="${escapeHtml(form.atmosphere.sensorAltitude)}"></label>
+        </div>
+        <p class="sw-hint">启用后保留冠层顶（TOC）结果，并基于 MODTRAN 查找表额外输出 TOA 表观反射率（及热红外 TOA 亮温）。</p>`, { toggle: 'atmosphere.enabled', open: Boolean(form.atmosphere.enabled) })
     const inputLabel = '<div class="sw-group-label"><span>影像模拟输入</span><small>二维影像</small></div>'
 
     if (retrievalActive()) {
@@ -1138,7 +1201,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       const shared = [locationGroup(true)]
       if (lsctActive()) shared.push(surfaceGroup())
       else if (opticalRetrievalActive()) shared.push(geometryGroup(), surfaceGroup(!cabActive()),
-        group('optical', '光学波段', opticalBody + '<p class="sw-hint">400–2400 nm，按高斯光谱响应与参考太阳光谱加权平均。</p>'))
+        group('optical', '光学波段', opticalBody + '<p class="sw-hint">400–2500 nm，按高斯光谱响应或外部 SRF 与参考太阳光谱加权平均。</p>'))
       let specific = ''
       if (lsctActive()) {
         specific = [
@@ -1187,16 +1250,16 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
 
     // 直接模拟 / 同化：左栏是完整的正向模拟输入；同化时，观测设置紧接在“运行方式”下面。
     // 二维影像自己的工程文件：除纬度、经度、时区、常数观测角（切换场景类型时按 shared-sync.js 的规则同步）外，输入只属于本工程。
-    const modeCards = `<div class="sw-mode-label">模拟模式<small>决定组分温度来源</small></div>
+    const modeCards = `<div class="sw-mode-label">像元求解器<small>多光谱/高光谱优先，热红外与能量平衡按需耦合</small></div>
       <div class="sw-mode-cards">
         <button type="button" class="mode-card${form.temperature.mode === 'rt' ? ' active' : ''}" data-temperature-mode="rt">
-          <svg><use href="#i-camera"/></svg><span>RT · 已知组分温度</span><small>直接给定 Tss / Tsh / Tls / Tlh</small>
+          <svg><use href="#i-camera"/></svg><span>PixelRT · 光学 / 辐射正向</span><small>多/高光谱主力；热红外可选给定组分温度</small>
         </button>
         <button type="button" class="mode-card${form.temperature.mode === 'eb' ? ' active' : ''}" data-temperature-mode="eb">
-          <svg><use href="#i-sun"/></svg><span>EB · 气象强迫能量平衡</span><small>逐时次求解四组分温度</small>
+          <svg><use href="#i-sun"/></svg><span>PixelEB · 光学 + 能量平衡</span><small>耦合气象土壤水、直散比与热红外通量</small>
         </button>
       </div>`
-    // 同化时：背景模型选择并入“同化设置”，顶部的“模拟模式”卡片不再单独出现；“背景场”紧跟其后，其余是共用的正向输入。
+    // 同化时：背景模型选择并入“同化设置”；直接模拟时按“多光谱/高光谱第一、热红外第二”排列分组。
     const analysing = assimilating()
     $('#swParams').innerHTML = [
       analysing ? '<div class="sw-analysis-bar"><button class="button ghost sw-back-simulation" type="button" data-action="simulate">返回直接模拟</button></div>' : modeCards,
@@ -1206,20 +1269,24 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       locationGroup(),
       geometryGroup(),
       surfaceGroup(),
-      analysing ? '' : temperatureGroup(),
-      group('optical', '光学波段', opticalBody + '<p class="sw-hint">400–2400 nm，按高斯光谱响应与参考太阳光谱加权平均。</p>', { toggle: 'optical.enabled' }),
-      group('thermal', '热红外波段', `
+      group('optical', '多光谱 / 高光谱波段', opticalBody + '<p class="sw-hint">400–2500 nm，最多 512 波段；按高斯 FWHM 或外部 SRF 与参考太阳光谱加权平均。</p>', { toggle: 'optical.enabled', open: true }),
+      analysing ? '' : atmosphereGroup(),
+      group('thermal', '热红外波段（可选）', `
         <label class="sw-row"><span>传感器</span>${presetSelect('thermal')}</label>
         ${bandTable('thermal')}
         <button class="button ghost sw-add" type="button" data-add-band="thermal"><svg><use href="#i-plus"/></svg>添加波段</button>
-        <p class="sw-hint">由“温度来源”提供的组分温度合成亮温与方向温度。</p>`, { toggle: 'thermal.enabled' }),
+        <p class="sw-hint">第二通道：启用后由下方“温度与能量平衡”合成热红外亮温与方向温度。</p>`, { toggle: 'thermal.enabled', open: Boolean(form.thermal.enabled) }),
+      analysing ? '' : temperatureGroup({ open: form.temperature.mode === 'eb' || Boolean(form.thermal.enabled) }),
       group('region', '计算范围', `
         <label class="sw-check"><input type="checkbox" data-path="region.enabled"${form.region.enabled ? ' checked' : ''}> 只计算部分行列</label>
         <div class="sw-row-4" id="swRegion"${form.region.enabled ? '' : ' hidden'}>
           ${[['startRow', '起始行'], ['endRow', '结束行'], ['startColumn', '起始列'], ['endColumn', '结束列']].map(([key, label]) => `<label><span>${label}</span><input class="input" data-path="region.${key}" data-number type="number" min="0" step="1" value="${escapeHtml(form.region[key])}"></label>`).join('')}
         </div>
+        <label class="sw-row"><span>计算设备</span><select class="select" data-path="computeBackend">${Object.entries(COMPUTE_BACKENDS).map(([key, label]) => `<option value="${key}"${key === form.computeBackend ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
         <label class="sw-row"><span>线程数</span><input class="input" data-path="threads" data-number type="number" min="0" max="256" step="1" value="${escapeHtml(form.threads)}" placeholder="0 = 全部"></label>
-        <p class="sw-hint">行列号从 0 开始，终点不包含；范围外输出空值。线程数为 0 时使用全部 CPU；与三维模拟同时运行时可适当减少。</p>`, { open: form.region.enabled })
+        <p class="sw-hint">行列号从 0 开始，终点不包含；范围外输出空值。线程数为 0 时使用全部 CPU；与三维模拟同时运行时可适当减少。
+          计算设备：自动时大场景用 GPU（逐像元成像与能量平衡，单精度），小场景与 GPU 不可用时用 CPU；选 GPU 时不可用会回退 CPU 并在日志里警告。
+          开启同化时能量平衡在 CPU 上算。</p>`, { open: form.region.enabled })
     ].join('')
     syncGroups()
     renderInspections()
@@ -1234,6 +1301,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     for (const kind of ['optical', 'thermal']) {
       $(`[data-group="${kind}"]`)?.classList.toggle('disabled', !form[kind].enabled && !(kind === 'optical' && opticalRetrievalActive()))
     }
+    $('[data-group="atmosphere"]')?.classList.toggle('disabled', !form.atmosphere?.enabled)
     const t = form.temperature
     const moistureRow = $('[data-field="surface.soilMoisture"]')
     if (moistureRow) moistureRow.hidden = t.mode === 'eb' && t.soilMoisture.source === 'era5'
@@ -1268,6 +1336,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       geometry: `${form.view.vza.mode === 'value' ? `${form.view.vza.value || 0}°` : '栅格'} / ${form.view.vaa.mode === 'value' ? `${form.view.vaa.value || 0}°` : '栅格'}`,
       temperature: t.mode === 'eb' ? `EB · ${forcing.isStation() ? '站点 CSV' : pack ? pack.label : '未选气象数据包'}` : `RT · ${t.components.source === 'package' ? '组分温度文件' : '四组分'}`,
       optical: form.optical.enabled ? `${form.optical.bands.length} 个波段` : '未启用',
+      atmosphere: form.atmosphere?.enabled ? `TOA · ${form.atmosphere.model}` : '仅冠层顶（TOC）',
       thermal: form.thermal.enabled ? `${form.thermal.bands.length} 个波段` : '未启用',
       region: form.region.enabled ? `${form.region.startRow}–${form.region.endRow} 行` : '整景'
     }
@@ -1527,6 +1596,12 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       form[kind].preset = 'custom'
       rerenderBands(kind)
       markDirty()
+      return
+    }
+    // 2026-12-15：折叠的高光谱波段表可展开（校验定位到隐藏行时也会自动展开，见 focusCheck）。
+    if (button.dataset.expandBands) {
+      expandedBandTables.add(button.dataset.expandBands)
+      rerenderBands(button.dataset.expandBands)
     }
   }
 
@@ -1680,12 +1755,12 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         }
       })
     }
-    for (const [kind, label, low, high] of [['optical', '光学', 400, 2400], ['thermal', '热红外', 3, 20]]) {
+    for (const [kind, label, low, high, maxCount] of [['optical', '光学', 400, 2500, MAX_OPTICAL_BANDS], ['thermal', '热红外', 3, 20, MAX_THERMAL_BANDS]]) {
       if (opticalRetrievalActive() ? kind !== 'optical' : !form[kind].enabled) continue
       const table = '[data-bands="' + kind + '"]'
       const bands = form[kind].bands
       if (!bands.length) flag('[data-add-band="' + kind + '"]', '请至少添加一个' + label + '波段')
-      if (bands.length > 64) flag('[data-group="' + kind + '"] .sw-group-toggle', label + '波段不能超过 64 个')
+      if (bands.length > maxCount) flag('[data-group="' + kind + '"] .sw-group-toggle', label + '波段不能超过 ' + maxCount + ' 个')
       bands.forEach((band, index) => {
         const row = table + ' [data-index="' + index + '"] '
         if (band.center === '' || !(band.center >= low && band.center <= high))
@@ -1725,7 +1800,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       ? (form.assimilation.joint ? '协同同化' : ASSIMILATION_OBSERVATIONS[form.assimilation.observation] + '同化')
       : '直接模拟'
     const threads = Number(form.threads) > 0 ? form.threads + ' 线程' : '全部线程'
-    $('#swCheckMode').textContent = [name, method, 'CPU · ' + threads].join('　')
+    const device = form.computeBackend === 'cpu' ? 'CPU · ' + threads : COMPUTE_BACKENDS[form.computeBackend] + '（CPU 回退 ' + threads + '）'
+    $('#swCheckMode').textContent = [name, method, device].join('　')
     const files = [...new Set(activeRasters().map((item) => item.path))]
     const pending = files.filter((path) => !inspections.has(path)).length
     const parts = [issues.length ? issues.length + ' 项输入待处理' : '已检查表单必填项']
@@ -1740,7 +1816,14 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   }
 
   function focusCheck(selector) {
-    const target = $(selector)
+    let target = $(selector)
+    // 2026-12-15：错误定位到折叠波段表中未渲染的行时，先展开该波段表再定位（否则点击无响应）。
+    const bandKind = !target && String(selector).match(/\[data-bands="(\w+)"\]/)?.[1]
+    if (bandKind && form[bandKind]) {
+      expandedBandTables.add(bandKind)
+      rerenderBands(bandKind)
+      target = $(selector)
+    }
     if (!target) return
     const group = target.closest('.sw-group')
     group?.classList.add('open')
@@ -2119,7 +2202,21 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       [when, run.elapsed ? `耗时 ${(run.elapsed / 1000).toFixed(1)} s` : '', convergenceDetail].filter(Boolean).join('，'))
     renderCounts(run.summary)
     renderProducts(run.products || [])
-    if (completed) void loadClassStats(run.outputDir)
+    // 2026-12-15：波段数多（高光谱 > 24）时运行完成后不自动做分地类统计（解码代价大），改为用户点按。
+    if (completed && runBandCount(run) > CLASS_STATS_AUTO_BANDS) showClassStatsPrompt()
+    else if (completed) void loadClassStats(run.outputDir)
+  }
+
+  // 2026-12-15：本次运行产品的最大波段数（取自运行摘要的光学 / TOA 统计行数）。
+  function runBandCount(current) {
+    const summary = current?.summary || {}
+    return Math.max(0, ...['optical', 'opticalToa', 'thermal', 'thermalToa'].map((key) => Array.isArray(summary[key]) ? summary[key].length : 0))
+  }
+
+  // 2026-12-15：显示“点按开始分地类统计”的提示按钮。
+  function showClassStatsPrompt(text = `本次结果波段较多（${runBandCount(run)} 个），分地类统计不自动计算。`) {
+    const note = $('#swClassNote')
+    note.innerHTML = `${escapeHtml(text)} <button type="button" class="text-button" data-action="class-stats">统计当前显示波段</button>`
   }
 
   // 作用：把运行摘要 summary 渲染成“像元”卡片的键值表（过境时刻、温度来源、EB/反演/同化统计、网格、各类像元数）。
@@ -2550,6 +2647,9 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     if (!summary) return []
     const file = fileName(view.product)
     if (file === 'optical_reflectance.tif') return summary.optical || []
+    // 2026-12-15：大气层顶产品（scene_summary.json 的 opticalToa / thermalToa，见 image.cpp）。
+    if (file === 'optical_toa_reflectance.tif') return summary.opticalToa || []
+    if (file === 'tir_toa_brightness_temperature.tif') return summary.thermalToa || []
     if (file === 'tir_brightness_temperature.tif') return (summary.thermal || []).filter((item) => /brightness/i.test(item.name))
     if (file === 'tir_surface_temperature.tif') return (summary.thermal || []).filter((item) => /surface/i.test(item.name))
     if (file === 'solar_geometry.tif') return summary.solarGeometry || []
@@ -2583,11 +2683,11 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   }
 
   // 作用：向服务端请求按 IGBP 地类的统计；返回时若已切换到其他运行结果则丢弃。
-  async function loadClassStats(outputDir) {
+  async function loadClassStats(outputDir, bands = []) {
     const owner = run
     $('#swClassNote').textContent = '正在按地类统计…'
     try {
-      const result = await api.classStats(outputDir)
+      const result = await api.classStats(outputDir, bands)
       if (run !== owner || run?.outputDir !== outputDir) return
       classStats = result
       renderClassStats()
@@ -2602,6 +2702,12 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     const table = $('#swClassStats')
     const note = $('#swClassNote')
     const product = classStats?.products?.[fileName(view.product)]
+    // 2026-12-15：高光谱且尚未统计时保留“点按统计”提示，不覆盖为“当前结果不提供”。
+    if (!classStats && run && ['completed', 'non_converged'].includes(run.status) && runBandCount(run) > CLASS_STATS_AUTO_BANDS) {
+      table.innerHTML = ''
+      if (!note.querySelector('[data-action="class-stats"]') && note.textContent !== '正在按地类统计…') showClassStatsPrompt()
+      return
+    }
     if (!classStats || !product || !view.layers.length) {
       table.innerHTML = ''
       if (classStats && view.product) note.textContent = classStats.unmatched?.includes(fileName(view.product))
@@ -2609,6 +2715,12 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       return
     }
     const bands = view.layers.map((layer) => layer.band)
+    // 2026-12-15：服务端只算了部分波段（高光谱）且当前显示波段不在其中：提示点按补算。
+    if (product.partial && bands.some((band) => !product.bands[band])) {
+      table.innerHTML = ''
+      showClassStatsPrompt(`该产品共 ${product.totalBands} 个波段，分地类统计只计算了 ${product.computedBands?.length || 0} 个代表波段，当前显示波段未统计。`)
+      return
+    }
     const info = productInfo()
     const area = classStats.pixelAreaKm2
     const rows = classStats.classes
@@ -2747,6 +2859,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       }
       else if (action === 'actual' && view.image) { const [width, height] = canvasSize(); zoomAt(1 / view.scale, width / 2, height / 2) }
       else if (action === 'open-output' && run?.outputDir) void api.openPath(run.outputDir)
+      // 2026-12-15：高光谱结果的分地类统计由用户点按触发（只算代表波段与当前显示波段）。
+      else if (action === 'class-stats' && run?.outputDir) void loadClassStats(run.outputDir, view.layers.map((layer) => layer.band))
       else if (action === 'clear-log') clearLog()
     })
     const params = $('#swParams')

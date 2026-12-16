@@ -183,7 +183,7 @@ float SolarVisibilityFromOrigin(vec3 origin, vec3 lightDirection,
 // faces the sun, rather than five independently stored facade states.
 bool TraversalDirection(vec3 lightDirection)
 {
-    uint bufferId0 = uint(gl_GlobalInvocationID.x);
+    uint bufferId0 = uint(VOXEL_LINEAR_ID);
     ivec3 voxelId0 = voxelLinks[bufferId0].voxelId;
     uint instanceId0 = voxelLinks[bufferId0].instanceId;
     uint meshId0 = instanceLinks[instanceId0].meshId;
@@ -248,7 +248,7 @@ bool TraversalDirection(vec3 lightDirection)
 void main()
 {
     vec3 directions = normalize(lightSet.direction);
-    uint bufferId0 = uint(gl_GlobalInvocationID.x);
+    uint bufferId0 = uint(VOXEL_LINEAR_ID);
     if(bufferId0 >= uint(setting.voxelCount)) return;
     if(voxelLinks[bufferId0].isValid==0) return;
 

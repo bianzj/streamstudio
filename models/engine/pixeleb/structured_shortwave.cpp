@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：structured_shortwave.cpp
 // 功能：垄行与离散树冠的能量平衡短波吸收（声明与约定见 structured_shortwave.h）。
-// 步骤（与 TiRT tirteb_radiation._plane_prepare_shortwave 逐句对应）：
+// 步骤（与 TiRT tirteb_radiation._plane_prepare_shortwave 逐句对应；2026-12-12 起实现在单源核 pixel_shortwave.h）：
 //   1. 节点布局 structuredLayout：单位光束首先到达各节点的份额、光照土壤面积、光照叶面积；
 //   2. 光束到达 = 从上方到达各节点的 beam；天空到达按逃逸 × 容量分配；
 //   3. 逐光谱组：叶片 ρ/τ、土壤反射率，两组到达共用一个系统矩阵求全阶吸收；
@@ -10,6 +10,7 @@
 // ==========================================================================
 
 #include "structured_shortwave.h"
+#include "../shared/imaging/physics/pixel_kernels.h"
 
 #include <algorithm>
 #include <cmath>
@@ -23,66 +24,30 @@ ShortwaveComponentsT<double> structuredShortwaveComponents(const SolarBins& sun,
                                                            double lai, double globalShortwave, double diffuseFraction,
                                                            double szaDeg, double saaDeg, bool sunlit)
 {
+    // 2026-12-12：实现在单源核 pixel_shortwave.h（pxs_components 的垄行 / 树冠分支；LAI = 0 或节点不足时与均质相同），
+    // GPU 前置核用同一份源码。原实现已删除，pixel_shortwave_check 按删除前的指纹核对逐位不变。
+    const pxd::PxsSpectra spectra{sun.direct.data(), sun.diffuse.data(), sun.photon.data(), leafReflectance.data(),
+                                  leafTransmittance.data(), soilReflectance.data()};
+    const pxd::PxsSun bins{static_cast<int>(sun.size()), sun.directTotal, sun.diffuseTotal};
+    const pxd::PxsComponents c = pxd::pxs_components(spectra, bins, true, pixelStructure(structure), pixelNodes(nodes), lai, globalShortwave,
+                                                     diffuseFraction, szaDeg, saaDeg, sunlit);
     ShortwaveComponentsT<double> out;
-    if (!(globalShortwave > 0.0) || sun.size() == 0 || !(sun.directTotal > 0.0) || !(sun.diffuseTotal > 0.0)) return out;
-    // 裸地（LAI = 0）没有节点：与均质冠层完全相同，直接用原实现。
-    if (!(lai > 0.0) || nodes.count < 2)
-        return shortwaveComponents<double, std::vector<float>>(sun, leafReflectance, leafTransmittance, soilReflectance, lai,
-                                                               globalShortwave, diffuseFraction, szaDeg, sunlit);
-    const bool lit = sunlit && szaDeg < 90.0;
-    if (!lit) diffuseFraction = 1.0;
-    const double directScale = globalShortwave * (1.0 - diffuseFraction) / sun.directTotal;
-    const double diffuseScale = globalShortwave * diffuseFraction / sun.diffuseTotal;
-
-    const StructuredLayout layout = structuredLayout(structure, nodes, lai, szaDeg, saaDeg, lit);
-    double beamArrivals[2 * kStructuredNodes]{}, skyArrivals[2 * kStructuredNodes]{};
-    for (int node = 0; node < nodes.count; ++node) beamArrivals[2 * node + 1] = layout.beam[node];
-    structuredSkyArrivals(nodes, skyArrivals);
-    out.soilSunlitFraction = layout.soilSunlit;
-    out.laiSunlit = layout.laiSunlit;
-
-    double incident = 0.0;
-    for (size_t bin = 0; bin < sun.size(); ++bin) {
-        const double esun = lit ? directScale * sun.direct[bin] : 0.0;
-        const double esky = diffuseScale * sun.diffuse[bin];
-        const double rho = std::clamp(static_cast<double>(leafReflectance[bin]), 0.0, 1.0);
-        const double tau = std::min(std::clamp(static_cast<double>(leafTransmittance[bin]), 0.0, 1.0), 1.0 - rho);
-        const double soil = std::clamp(static_cast<double>(soilReflectance[bin]), 0.0, 1.0);
-        double beamFirst[kStructuredNodes]{}, beamTotal[kStructuredNodes]{}, skyFirst[kStructuredNodes]{}, skyTotal[kStructuredNodes]{};
-        structuredAbsorbedPair(nodes, soil, rho, tau, beamArrivals, skyArrivals, beamFirst, beamTotal, skyFirst, skyTotal);
-        double diffuse[kStructuredNodes]{};
-        double directSoil = 0.0, directLeaf = 0.0, soilSum = 0.0, leafSum = 0.0;
-        for (int node = 0; node < nodes.count; ++node) {
-            const double direct = esun * beamFirst[node];
-            diffuse[node] = esun * beamTotal[node] + esky * (skyFirst[node] + skyTotal[node]);
-            out.absorbed += direct + diffuse[node];
-            if (nodes.soil[node]) { directSoil += direct; soilSum += diffuse[node]; }
-            else { directLeaf += direct; leafSum += diffuse[node]; }
-        }
-        incident += esun + esky;
-        const double leafDirectBand = layout.laiSunlit > 1e-12 ? directLeaf / layout.laiSunlit : 0.0;
-        out.soilDirect += layout.soilSunlit > 1e-12 ? directSoil / layout.soilSunlit : 0.0;
-        out.leafDirect += leafDirectBand;
-        double soilSun, soilShade, leafSun, leafShade;
-        structuredComponentMeans(nodes, layout, diffuse, true, soilSun, soilShade);
-        structuredComponentMeans(nodes, layout, diffuse, false, leafSun, leafShade);
-        out.soilDiffuseSun += soilSun;
-        out.soilDiffuseShade += soilShade;
-        out.leafDiffuseSun += leafSun;
-        out.leafDiffuseShade += leafShade;
-        const double soilMean = layout.soilTotal > 0.0 ? soilSum / layout.soilTotal : 0.0;
-        const double leafMean = layout.leafTotal > 0.0 ? leafSum / layout.leafTotal : 0.0;
-        out.soilMean += soilMean;
-        out.leafMean += leafMean;
-        const double photons = sun.photon[bin];
-        if (photons > 0.0) {
-            out.parLeafDirect += leafDirectBand * photons;
-            out.parLeafDiffuse += leafMean * photons;
-            out.parLeafDiffuseSun += leafSun * photons;
-            out.parLeafDiffuseShade += leafShade * photons;
-        }
-    }
-    out.incident = incident;
+    out.soilDirect = c.soilDirect;
+    out.leafDirect = c.leafDirect;
+    out.soilDiffuseSun = c.soilDiffuseSun;
+    out.soilDiffuseShade = c.soilDiffuseShade;
+    out.leafDiffuseSun = c.leafDiffuseSun;
+    out.leafDiffuseShade = c.leafDiffuseShade;
+    out.soilMean = c.soilMean;
+    out.leafMean = c.leafMean;
+    out.parLeafDirect = c.parLeafDirect;
+    out.parLeafDiffuse = c.parLeafDiffuse;
+    out.parLeafDiffuseSun = c.parLeafDiffuseSun;
+    out.parLeafDiffuseShade = c.parLeafDiffuseShade;
+    out.soilSunlitFraction = c.soilSunlitFraction;
+    out.laiSunlit = c.laiSunlit;
+    out.absorbed = c.absorbed;
+    out.incident = c.incident;
     return out;
 }
 

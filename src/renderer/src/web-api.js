@@ -45,7 +45,7 @@ function decodeBinaryResult(buffer) {
 // 失败时抛出带中文提示的 Error（服务端 error 字段优先），实现见 http.js。
 const BINARY = { type: BINARY_RESULT_TYPE, decode: decodeBinaryResult }
 const request = (path, options) => httpRequest(path, options, BINARY)
-const post = (path, value = {}) => httpPost(path, value, BINARY)
+const post = (path, value = {}, extraOptions) => httpPost(path, value, BINARY, extraOptions)
 
 // 作用：弹出浏览器文件选择框，返回 { path: 文件名, content: 文本 }；取消或读取失败返回 null。
 // 注意：浏览器拿不到真实路径，path 只是文件名。
@@ -96,19 +96,19 @@ export const webApi = {
     return path
   },
   chooseXml: async (mode) => {
-    const result = await post('/api/project/pick', { mode })
+    const result = await post('/api/project/pick', { mode }, { timeoutMs: 0 })
     if (!result?.path || result.cancelled) return null
     return result
   },
   createProject: (project) => post('/api/project/create', project),
   chooseObj: () => chooseFile('.obj,text/plain'),
-  importObj: ({ name, content }) => post('/api/project/import-obj', withProject({ name, content })),
-  generateTarpCover: ({ fileName, name }) => post('/api/project/tarp-cover', withProject({ fileName, name })),
+  importObj: ({ name, content }) => post('/api/project/import-obj', withProject({ name, content }), { timeoutMs: 300_000 }),
+  generateTarpCover: ({ fileName, name }) => post('/api/project/tarp-cover', withProject({ fileName, name }), { timeoutMs: 300_000 }),
   importMeteo: ({ name, content }) => post('/api/project/import-meteo', withProject({ name, content })),
-  importDem: ({ name, contentBase64, projectPath }) => post('/api/project/import-dem', { name, contentBase64, projectPath: projectPath || projectContext }),
+  importDem: ({ name, contentBase64, projectPath }) => post('/api/project/import-dem', { name, contentBase64, projectPath: projectPath || projectContext }, { timeoutMs: 300_000 }),
   inspectDem: ({ path, projectPath }) => post('/api/project/dem-info', { path, projectPath: projectPath || projectContext }),
   importSpectrum: ({ name, content }) => post('/api/project/import-spectrum', withProject({ name, content })),
-  importTexture: ({ name, contentBase64 }) => post('/api/project/import-texture', withProject({ name, contentBase64 })),
+  importTexture: ({ name, contentBase64 }) => post('/api/project/import-texture', withProject({ name, contentBase64 }), { timeoutMs: 300_000 }),
   saveDistribution: (data) => post("/api/project/distribution", withProject(data)),
   readText: (path) => post('/api/project/read', withProject({ path })),
   // 工程内图像预览地址（带当前工程，服务端据此解析相对路径）。
@@ -122,13 +122,14 @@ export const webApi = {
   readResult: (path, band = 0) => request('/api/results/read', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: `${BINARY_RESULT_TYPE}, application/json` },
-    body: JSON.stringify({ path, band })
+    body: JSON.stringify({ path, band }),
+    timeoutMs: 300_000
   }),
-  compareResults: (firstPath, secondPath, band = 0, maxScatterPoints = 4000) => post('/api/results/change', { firstPath, secondPath, band, maxScatterPoints }),
+  compareResults: (firstPath, secondPath, band = 0, maxScatterPoints = 4000) => post('/api/results/change', { firstPath, secondPath, band, maxScatterPoints }, { timeoutMs: 300_000 }),
   sceneProxyInfo: () => request('/api/scene-proxy/info'),
-  runSceneProxy: (data) => post('/api/scene-proxy/run', data),
-  run: (data) => post('/api/run', data),
-  preflight: (data) => post('/api/run/preflight', data),
+  runSceneProxy: (data) => post('/api/scene-proxy/run', data, { timeoutMs: 300_000 }),
+  run: (data) => post('/api/run', data, { timeoutMs: 300_000 }),
+  preflight: (data) => post('/api/run/preflight', data, { timeoutMs: 300_000 }),
   stop: () => post('/api/stop'),
   reset: () => post('/api/reset'),
   // 说明：订阅仿真事件流（SSE），忽略无法解析的消息；返回关闭连接的函数。

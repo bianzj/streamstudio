@@ -14,7 +14,7 @@ from streamjax.obs.terrain_view import TerrainViews, terrain_view
 from streamjax.obs.thermal import ThermalObservation, thermal
 from streamjax.optics.hapke import build_hapke_table
 from streamjax.optics.liberty import LibertyTables
-from streamjax.optics.material import MaterialSpectra, resolve_material
+from streamjax.optics.material import MaterialSpectra, optical_material, resolve_material
 from streamjax.optics.soil import tir
 from streamjax.optics.tables import OpticsTables
 from streamjax.radiation.hom3 import shortwave_components
@@ -55,6 +55,9 @@ class StreamObservation(NamedTuple):
     thermal_leaf_emissivity: float | None = None
     sky_longwave: float | None = None
     hotspot: float | None = None
+    # 2026-12-15：预先算好的光学波段权重 [波段, 波长]（外部实测 srf 或 400–2500 nm 成像网格，见
+    # obs.band_response.optical_band_weights）。None 时按中心 / FWHM 在 2001 点网格上用高斯（原行为，逐位不变）。
+    optical_weights: jnp.ndarray | None = None
 
 
 class StreamPrediction(NamedTuple):
@@ -78,7 +81,8 @@ def stream_forward(schedule: SpinupSchedule, surface: StreamSurface, forcing: St
                    wet_soil_emissivity=None, use_hapke=True, hapke_roughness=None, reference_surface_temperature=True,
                    hourly_temperatures=(), initial_air_temperature=None, initial_state: StreamState | None = None,
                    bin_width=None, mode="exact", frozen=False,
-                   settings=None, liberty_tables: LibertyTables | None = None) -> StreamPrediction:
+                   settings=None, liberty_tables: LibertyTables | None = None,
+                   optical_tables: OpticsTables | None = None) -> StreamPrediction:
     """Return component temperatures [K] and optional overpass BT [K] and BRF.
 
     Forcing follows the schedule, with air temperature and the solar zenith
@@ -93,6 +97,8 @@ def stream_forward(schedule: SpinupSchedule, surface: StreamSurface, forcing: St
     soil reflectance at continuous moisture and uses the implicit energy solve.
     A supplied initial state resumes with its existing soil history and the
     requested schedule intervals. Otherwise the schedule initializes the soil.
+    ``optical_tables`` (2026-12-15) is the 400–2500 nm table from ``make_tables(..., optical_grid=True)``;
+    it is required when ``observation.optical_weights`` spans that imaging grid.
     """
     s = resolve("st", settings, ("st",), "stream_forward")
     temperatures = jnp.asarray(forcing.temperature)
@@ -164,14 +170,31 @@ def stream_forward(schedule: SpinupSchedule, surface: StreamSurface, forcing: St
                                  hapke_table=hapke_table, soil_moisture=moisture, settings=s)
 
     if observation is not None and observation.optical_centers_nm is not None:
-        brf = _optical_brf(observation, surface.lai, spectra, direct + diffuse, diffuse_fraction[-1], s)
+        optical_spectra = spectra
+        weights = observation.optical_weights
+        if weights is not None and jnp.shape(weights)[-1] != spectra[0].shape[-1]:
+            # 2026-12-15：波段落在 2401–2500 nm（或 srf 伸到那里）时，叶片 / 土壤光谱改在 400–2500 nm 成像网格上算
+            if optical_tables is None or optical_tables.nr.shape[-1] != jnp.shape(weights)[-1]:
+                raise ValueError("optical weights on the 400–2500 nm grid need optical_tables from "
+                                 "make_tables(..., optical_grid=True)")
+            optical_spectra = optical_material(leaf_optics, soil_optics, optical_tables, ground_kind=ground_kind,
+                                               ground_reflectance=ground_reflectance, soil_moisture=moisture,
+                                               mode=mode, settings=s, liberty_tables=liberty_tables)
+        brf = _optical_brf(observation, surface.lai, optical_spectra, direct + diffuse, diffuse_fraction[-1], s)
 
     return StreamPrediction(state, nodes, thermal_result, brf)
 
 
 def _optical_brf(observation, lai, spectra, irradiance, overpass_diffuse, s):
-    weights = band_response(jnp.atleast_1d(observation.optical_centers_nm), jnp.asarray(observation.optical_fwhm_nm),
-                            irradiance, settings=s)
+    weights = observation.optical_weights
+    if weights is None:
+        weights = band_response(jnp.atleast_1d(observation.optical_centers_nm), jnp.asarray(observation.optical_fwhm_nm),
+                                irradiance, settings=s)
+    else:
+        # 2026-12-15：外部 srf / 400–2500 nm 网格的权重由调用方按 C++ opticalWeights 预先算好
+        weights = jnp.asarray(weights)
+        if weights.shape[-1] != spectra[0].shape[-1]:
+            raise ValueError("optical band weights and material spectra need the same wavelength grid")
     rho, tau, ground = (jnp.clip(weights @ values, 0.0, 1.0) for values in spectra[:3])
     fraction = overpass_diffuse if observation.optical_diffuse_fraction is None else observation.optical_diffuse_fraction
     sun_up = observation.sun_zenith_deg < s["param.geometry.horizon_deg"]

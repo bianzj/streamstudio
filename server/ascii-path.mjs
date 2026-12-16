@@ -29,9 +29,11 @@ import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, parse, resolve } from 'node:path'
+import { ENGINE_SOLVERS, isSceneSolver } from '../src/renderer/src/engine-protocol.generated.js'
 
-// 需要别名的运行模式：三维引擎（与 project-schema.js 的 PROJECT_MODES 一致）。
-export const THREE_DIMENSIONAL_MODES = Object.freeze(['eFacetRT', 'eFacetEB', 'eVoxelRT', 'eVoxelEB', 'eRaytracing'])
+// 需要别名的运行模式：三维引擎。
+// 2026-12-15：改由统一协议推导（domain = scene 的求解器，e* 形式），判定用 isSceneSolver，标准小写名与别名都识别。
+export const THREE_DIMENSIONAL_MODES = Object.freeze(ENGINE_SOLVERS.filter((solver) => solver.domain === 'scene').map((solver) => solver.legacy))
 // 别名名称格式与过期时间（清理时只认这个格式的链接）。
 export const ALIAS_NAME_PATTERN = /^r[0-9a-f]{8}$/
 export const ALIAS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
@@ -371,7 +373,8 @@ export function prepareAsciiRun(options) {
     active: false, engine, args, cwd, record: null, runtimeInput: undefined, runtimeInputOriginal: undefined, aliasMap: [],
     mapper: () => IDENTITY_MAPPER, mapText: (text) => text, attach() {}, abandon() {}, dispose() {}
   }
-  if (platform !== 'win32' || !asciiAliasEnabled(env) || !THREE_DIMENSIONAL_MODES.includes(mode)) return inactive
+  // 2026-12-15：模式判定走统一协议 isSceneSolver（facetrt / eFacetRT / facet-rt 等都识别）。
+  if (platform !== 'win32' || !asciiAliasEnabled(env) || !isSceneSolver(mode)) return inactive
 
   const aliases = [] // { role, real, handle }
   const failures = [] // { role, target, reason }

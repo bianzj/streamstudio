@@ -24,7 +24,7 @@
 //      FacetrtVulkan），并在 CPU/GPU 间做谱带一致性自检；writeWebResult 输出 facetrt.json。
 //   9. 项目输入解析（第二个匿名命名空间）：XML/JSON 文本读取、标签/属性提取、材质与光学系数、
 //      土壤与光源（太阳/天空光谱）、OBJ 几何与 DEM 地面、放置变换、loadProjectScene。
-//  10. runFacetRTCore：读场景 → 选后端（cpu/gpu/auto，auto 时 GPU 失败回退 CPU）→ 求解 → 写结果。
+//  10. runFacetRTCore：读场景 → 选后端（cpu/gpu/auto，GPU 失败回退 CPU）→ 求解 → 写结果。
 //  11. runFacetEBCore（文件最后的巨型函数）：读气象与控制参数 → 建共享可见性图 →
 //      选择 GPU/CPU 能量后端 → 初始化冠层柱/土壤/墙体/水体/船体/车辆状态 →
 //      逐时间节点循环：太阳位置与受光比例 → 阳光/阴影状态迁移 → 短波窗口辐射求解 →
@@ -55,6 +55,10 @@
 #include "../io/method_options.h"  // 2026-12-09 方法选项：新键 + 旧键别名（共用库 parseOption）
 #include "../io/seproject.h"
 #include "facetrt_vulkan.h"
+#include "facet_image.h"
+#include "lidar.h"
+#include "mmwave_radar.h"
+#include "../io/fileio.h"
 #include "leafbiochemistry.h"
 #include "lumpedthermal.h"
 #include "energyphysics.h"
@@ -90,7 +94,9 @@
 #include <string>
 #include <thread>
 #include <map>
+#include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -141,6 +147,61 @@ std::string utcTimestamp() {
     return text.str();
 }
 
+// A1-1（2026-12-14）：严格 UTF-8 校验（与 nlohmann::json dump 的校验同样严格：拒绝过长编码、代理区与
+// > U+10FFFF），供 jsonUtf8 判断字符串是否需要转码。
+bool isValidUtf8(const std::string& text)
+{
+    const size_t size = text.size();
+    for (size_t i = 0; i < size;) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        if (lead < 0x80U) { ++i; continue; }
+        size_t length = 0;
+        unsigned char low = 0x80U, high = 0xBFU;  // 第二个字节的允许范围
+        if (lead >= 0xC2U && lead <= 0xDFU) length = 2;
+        else if (lead >= 0xE0U && lead <= 0xEFU) {
+            length = 3;
+            if (lead == 0xE0U) low = 0xA0U; else if (lead == 0xEDU) high = 0x9FU;
+        } else if (lead >= 0xF0U && lead <= 0xF4U) {
+            length = 4;
+            if (lead == 0xF0U) low = 0x90U; else if (lead == 0xF4U) high = 0x8FU;
+        } else return false;
+        if (size - i < length) return false;
+        for (size_t k = 1; k < length; ++k) {
+            const unsigned char next = static_cast<unsigned char>(text[i + k]);
+            if (next < (k == 1 ? low : 0x80U) || next > (k == 1 ? high : 0xBFU)) return false;
+        }
+        i += length;
+    }
+    return true;
+}
+
+// A1-1（2026-12-14）：三维模式的命令参数在 engine_main.cpp 里被转成本地代码页（CP_ACP），由它派生的
+// 路径与异常文字（含 GDAL/文件错误里的路径）原样写进 nlohmann JSON 时，路径含中文就会让 dump 抛
+// type_error.316、整次运行失败。写 JSON 前统一经此转成 UTF-8：已是合法 UTF-8（含纯 ASCII）则原样返回；
+// Windows 上否则按本地代码页解码再编码为 UTF-8。这里借 std::filesystem::path 完成转换——MSVC 对窄字符
+// path 用的正是 CP_ACP（文件 API 代码页）做 MultiByteToWideChar，u8string() 再做 WideCharToMultiByte(CP_UTF8)，
+// 与引擎打开这些路径时的解释一致，且无需在本文件引入 <windows.h>（其宏易与本文件标识符冲突）。
+// 转换失败时返回原文，由 jsonDump 的 replace 兜底，不再抛错。
+std::string jsonUtf8(const std::string& text)
+{
+    if (isValidUtf8(text)) return text;
+#ifdef _WIN32
+    try {
+        const auto utf8 = std::filesystem::path(text).u8string();  // C++17: std::string；C++20: std::u8string
+        std::string converted(utf8.begin(), utf8.end());
+        if (isValidUtf8(converted)) return converted;
+    } catch (...) {}
+#endif
+    return text;
+}
+
+// A1-1：可能含外部文字（路径、异常信息）的 JSON 一律经此输出；遇非法 UTF-8 时替换为 U+FFFD，
+// 不再因编码抛 type_error.316 让整次运行失败（jsonUtf8 是首选，这里只是兜底）。
+std::string jsonDump(const ProjectJson::Json& value, int indent = -1)
+{
+    return value.dump(indent, ' ', false, ProjectJson::Json::error_handler_t::replace);
+}
+
 // This index references only the current invocation. A stopped CLI run may
 // leave older node files beside it; consumers must not infer completion from
 // the directory's contents.
@@ -152,7 +213,7 @@ struct FacetRunIndex {
         const std::filesystem::path temporary = path.string() + ".tmp";
         {
             std::ofstream stream(temporary, std::ios::trunc);
-            stream << value.dump(2) << '\n';
+            stream << jsonDump(value, 2) << '\n';  // A1-1：编码兜底，见 jsonDump
             stream.close();
             if (!stream) throw std::runtime_error("FacetEB cannot write run index");
         }
@@ -317,6 +378,15 @@ struct SurfaceParameters {
     // temperature of the first 24 h from the start node, 2 waterInitialK.
     int waterInitialMode{0};
     float waterInitialK{293.15f};
+    // Water surface optics (2026-12-11, same parameters as the voxel WaterSet):
+    // brdfModel 1 = Fresnel/Cox-Munk, 0 = Lambert; slope variance <= 0 = from
+    // the wind. FacetRT/FacetEB solve with the Lambert albedo; the server adds
+    // the view-dependent glint and Fresnel emissivity when it draws the image
+    // (server/water-optics.mjs, the same formulas as water_brdf.glsl).
+    int waterBrdfModel{0};
+    float waterRefractiveIndex{1.333f};
+    float waterSlopeVariance{0.0f};
+    float waterDiffuseFraction{0.02f};
     // Building wall/roof slab (wallMode "wall"); false keeps the thin shell.
     bool wall{false};
     facetphysics::WallSlab wallSlab;
@@ -372,6 +442,7 @@ struct SurfaceParameters {
     float leafWidth{0.1f};
     LeafBiochemistry leaf;
     uint8_t outputComponent{0}; // 0 unknown, 1 soil/background, 2 vegetation, 3 building, 4 PV, 5 water
+    bool microwaveMetal{false}; // Ship / Vehicle / 金属材质标记（配置级三维被动微波介电分类用）
 
 };
 
@@ -482,17 +553,24 @@ bool isCpuRasterOverflow(const std::exception& error)
 
 bool growCpuRasterLayers(Scene& scene)
 {
-    const uint32_t current = std::max(kRasterLayers, scene.visibilityRasterLayers);
+    const uint32_t current = std::max(1U, scene.visibilityRasterLayers);
     if (current >= kMaximumCpuRasterLayers) {
         return false;
     }
-    const uint32_t next = std::min(kMaximumCpuRasterLayers, current * 2U);
     const uint64_t pixels = uint64_t(scene.visibilityRasterSize) *
                             uint64_t(scene.visibilityRasterSize);
-    // Fragment is 12 bytes on the CPU rasterizer.
-    if (pixels * uint64_t(next) * 12ULL > kMaximumCpuFragmentBytes) {
+    if (pixels == 0) {
         return false;
     }
+    // Fragment is 12 bytes on the CPU rasterizer.
+    // 优先翻倍扩层；若翻倍超出 2 GB 上限，则按内存预算取最大可行层数（只要大于 current），
+    // 避免 2048² 等大栅格从 64 直接跳 128 超限后提前放弃。
+    const uint64_t maxLayersByBudget = kMaximumCpuFragmentBytes / (pixels * 12ULL);
+    const uint32_t cap = static_cast<uint32_t>(std::min<uint64_t>(kMaximumCpuRasterLayers, maxLayersByBudget));
+    if (cap <= current) {
+        return false;
+    }
+    const uint32_t next = std::min(cap, current * 2U);
     scene.visibilityRasterLayers = next;
     std::cout << "facetrt: CPU A-buffer overflow at " << current
               << " layers; reserving " << next << " layers per pixel" << std::endl;
@@ -578,6 +656,9 @@ struct RunResult {
     float spectralOpticsError{}, spectralRawError{}, spectralStatesError{}, spectralOutputError{};
     uint32_t spectralIterationError{};
     std::vector<uint32_t> spectralIterations;
+    // GPU 后端保留的 Vulkan 模型（2026-12-11）：求解完成后传感器成像（renderFacetImage）还要用同一设备、
+    // 几何与加速结构；CPU 后端为空。
+    std::shared_ptr<facetvk::FacetrtVulkan> gpuModel;
 };
 
 // 小型 Vec3（float[3]）向量工具：add / subtract / multiply / dot / cross（右手系）/ normalized。
@@ -1012,55 +1093,37 @@ float windowBandValue(const std::vector<float>& values, size_t firstSample,
 // facetHapkeKernel：w/(4π)·μ0/(μ0+μ)·[1 + B(g) + H(μ0)H(μ) - 1]，相函数取各向同性，
 // B(g) 为反向散射（opposition）峰，幅度 1、宽度 0.1，g 为相位角（rad）；μ0、μ 分别为
 // 入射与出射方向与法向夹角的余弦。
+// 2026-12-11：公式本体在单源核 shared/shader/histream/facet_view_optics.h（fvoHapke*），影像的观测方向换算也用它；
+// 这里只是 C++ 名字的转发。
 float facetHapkeH(float mu, float singleScatteringAlbedo)
 {
-    const float gamma = std::sqrt(std::max(1.0f - singleScatteringAlbedo, 1.0e-6f));
-    return (1.0f + 2.0f * mu) / (1.0f + 2.0f * mu * gamma);
+    return fvo::fvoHapkeH(mu, singleScatteringAlbedo);
 }
 
 float facetHapkeKernel(float mu0, float mu, float phaseAngle,
                        float singleScatteringAlbedo)
 {
-    constexpr float oppositionAmplitude = 1.0f;
-    constexpr float oppositionWidth = 0.1f;
-    const float opposition = oppositionAmplitude /
-        (1.0f + std::tan(0.5f * phaseAngle) / oppositionWidth);
-    const float multiple = facetHapkeH(mu0, singleScatteringAlbedo) *
-        facetHapkeH(mu, singleScatteringAlbedo) - 1.0f;
-    return singleScatteringAlbedo / (4.0f * kPi) *
-        mu0 / std::max(mu0 + mu, 1.0e-5f) * (1.0f + opposition + multiple);
+    return fvo::fvoHapkeKernel(mu0, mu, phaseAngle, singleScatteringAlbedo);
 }
 
 // Full-strength (strength 1) Hapke reflectance factor of the heterogeneous
 // background, clamped to [0,1]; `base` is the already clamped Lambert value.
+// 由 Lambert 基准反射率 base 反解单次散射反照率：base 取作半无限介质的法向反射率
+// r0 = (1-γ)/(1+γ)，即 w = 4·base/(1+base)²。Hapke's r is per beam irradiance normal to the
+// beam; direct irradiance is already projected onto the facet, so use the BRF r/mu0.
 float hapkeClampedFactor(float base, float mu0, float mu, float phaseAngle)
 {
-    // 由 Lambert 基准反射率 base 反解单次散射反照率：base 取作半无限介质的法向反射率
-    // r0 = (1-γ)/(1+γ)，即 w = 4·base/(1+base)²；限幅避免 γ 趋于 0 或 1 时的奇异。
-    const float singleScatteringAlbedo = std::clamp(
-        4.0f * base / std::pow(1.0f + base, 2.0f), 1.0e-5f, 0.999f);
-    const float directional = facetHapkeKernel(
-        mu0, mu, phaseAngle, singleScatteringAlbedo);
-    const float referenceH = facetHapkeH(1.0f, singleScatteringAlbedo);
-    const float reference = singleScatteringAlbedo / (8.0f * kPi) *
-        referenceH * referenceH;
-    // Hapke's r is per beam irradiance normal to the beam; direct irradiance
-    // is already projected onto the facet, so use the BRF r/mu0.
-    return std::clamp(
-        base * directional / mu0 / std::max(reference, 1.0e-6f), 0.0f, 1.0f);
+    return fvo::fvoHapkeClampedFactor(base, mu0, mu, phaseAngle);
 }
 
 // Raw (unclamped, unnormalized) Hapke directional emission shape of the
 // thermal background, emission angle cosine mu; see Emissivity_Hapke.
 // 2026-12-08 公式统一（规范 §1.22）：Hapke 热红外粗糙度/孔隙参数 K 统一为 st 的 1.0（原 1.5）。
 constexpr float kHapkeThermalK = 1.0f;
+static_assert(kHapkeThermalK == float(FVO_HAPKE_THERMAL_K), "Hapke thermal K must match facet_view_optics.h");
 float infraredHapkeShape(float base, float mu)
 {
-    const float singleScatteringAlbedo = std::clamp(
-        1.0f - base * base, 1.0e-5f, 0.999f);
-    const float root = std::sqrt(1.0f - singleScatteringAlbedo);
-    return root * (1.0f + 2.0f * mu / kHapkeThermalK) /  // 2026-12-08 公式统一（规范 §1.22）：K 1.5 → 1.0
-        (1.0f + 2.0f * mu / kHapkeThermalK * root);
+    return fvo::fvoInfraredHapkeShape(base, mu);
 }
 
 // Former image factor, normalized at nadir. Its hemispherical albedo exceeds
@@ -1130,6 +1193,8 @@ struct HapkeAlbedoTable {
     static constexpr int kBaseCount = 101;
     static constexpr int kMuCount = 65;
     static constexpr int kAzimuthCount = 32;
+    static_assert(kBaseCount == FVO_HAPKE_BASES && kMuCount == FVO_HAPKE_MUS,
+                  "Hapke table size must match facet_view_optics.h");
     std::vector<float> directional;
     std::vector<float> bihemispherical;
     // Thermal: hemispherical mean 2 Int shape(e, mu) mu dmu of the directional
@@ -1267,16 +1332,9 @@ float backgroundHapkeEnergyReflectance(float reflectance, float mu0,
 // 与下面 infraredHapkeImageEmissivity 的“半球均值归一”新约定不同。
 float infraredHapkeDirectionalFactor(float base, float cosine)
 {
-    const float singleScatteringAlbedo = std::clamp(
-        1.0f - base * base, 1.0e-5f, 0.999f);
-    const auto directional = [singleScatteringAlbedo](float mu) {
-        const float root = std::sqrt(1.0f - singleScatteringAlbedo);
-        return root * (1.0f + 2.0f * mu / kHapkeThermalK) /  // 2026-12-08 公式统一（规范 §1.22）：K 1.5 → 1.0
-            (1.0f + 2.0f * mu / kHapkeThermalK * root);
-    };
     return std::clamp(
-        base * directional(std::clamp(cosine, 1.0e-4f, 1.0f)) /
-            std::max(directional(1.0f), 1.0e-6f),
+        base * infraredHapkeShape(base, std::clamp(cosine, 1.0e-4f, 1.0f)) /
+            std::max(infraredHapkeShape(base, 1.0f), 1.0e-6f),
         0.0f, 1.0f);
 }
 
@@ -2889,7 +2947,7 @@ void fillUnsampledSunlit(const Scene& scene, std::vector<float>& sunlit)
 // 输入：graph、每侧光学量 optics（emission/reflectance/transmittance/directIrradiance）、
 //       skyRadiosity（天空入射）、maximumIterations、relaxation（欠松弛系数）。
 // 输出：radiosity（每个 side）、迭代次数、最后一次迭代的最大变化 maxDelta、等效地面辐射度。
-// 说明：固定迭代次数，不做收敛提前退出；用 Jacobi 式（double buffer）更新，便于并行。
+// 说明：Jacobi 双缓冲。仅在两轮逐位相同时跳过余下的恒等更新，不使用近似阈值。
 facetvk::SolveResult solveCpu(const CpuGraph& graph,
                               const std::vector<facetvk::SurfaceOptics>& optics,
                               const Progress& progress,
@@ -2954,6 +3012,11 @@ facetvk::SolveResult solveCpu(const CpuGraph& graph,
         maxDelta = chunkDelta.empty() ? 0.0f
             : *std::max_element(chunkDelta.begin(), chunkDelta.end());
         current.swap(next);
+        // 不能仅凭 maxDelta 判断（NaN、±0）。等效地面由 current 确定，逐位不变后下一轮的输入完全相同。
+        if (maxDelta == 0.0f && surfaceCount && std::memcmp(current.data(), next.data(), current.size() * sizeof(float)) == 0) {
+            maximumIterations = iteration + 1U;
+            break;
+        }
         // 每 8 轮报告一次进度（80–100%）。
         if ((iteration & 7U) == 7U) {
             progress(80 + static_cast<int>(20U * (iteration + 1U) / maximumIterations),
@@ -3047,10 +3110,40 @@ std::vector<float> lightEnhancement(
     return enhancement;
 }
 
-// 模块：CPU 光栅路径的完整宽波段（单波段）求解流程，用于无 GPU 或对照验证。
-// 输入：场景 scene、进度回调；输出：RunResult（图诊断、sunlit、辐射度解、直射增强、耗时）。
+// 作用：FacetRT 第 band 个波段的光源与输出缩放（runCpu 光谱、runGpuSpectral、runGpu 分支 c 与传感器成像共用）。
+// thermal：非光学波段；beam：图像状态里的法向直射（光学为分谱直射，热红外为 2.5–6 um 反射太阳的辐亮度，
+// 6 um 以上为 0）；sky：天空项（光学为漫射辐照，热红外为 Planck(天空温度) + 太阳天空份额）；
+// scale：光学波段 1/(beam·cosθs + 漫射)（输出表观反射率），热红外或参考辐照过小时为 1。
+struct FacetRtBandLight {
+    bool thermal{false};
+    float beam{0.0f};
+    float sky{0.0f};
+    float reference{0.0f};  // beam·cosθs + 漫射（光学波段表观反射率的分母）
+    float scale{1.0f};
+};
+FacetRtBandLight facetRtBandLight(const Scene& scene, const FacetRTParameters& parameters, size_t band)
+{
+    const float wavelength = parameters.wavelengths[band];
+    FacetRtBandLight light;
+    light.thermal = !isOpticalWavelength(wavelength);
+    const std::array<float, 2> thermalSolar = light.thermal
+        ? facetRtThermalSolar(scene, wavelength) : std::array<float, 2>{0.0f, 0.0f};
+    light.beam = light.thermal ? thermalSolar[0] : bandBeamIrradiance(scene, parameters, band);
+    const float cosineSolarZenith = std::max(0.0f, sunDirection(scene).y);
+    light.reference = light.beam * cosineSolarZenith + bandSkyIrradiance(scene, parameters, band);
+    light.scale = light.thermal || light.reference <= 1e-8f ? 1.0f : 1.0f / light.reference;
+    light.sky = light.thermal
+        ? planckRadiance(wavelength, parameters.skyTemperature) + thermalSolar[1]
+        : bandSkyIrradiance(scene, parameters, band);
+    return light;
+}
+
+// 模块：CPU 光栅路径的完整求解流程（无 GPU、GPU 失败回退或对照验证）。
+// 输入：场景 scene、进度回调、光谱参数（JSON 工程时非空：逐波段求解并给出表面状态）；
+// 输出：RunResult（图诊断、sunlit、辐射度解、直射增强、逐波段结果、耗时）。
 // 步骤：可见性图 → 受光比例 → 光学量 + 辐射度求解 → 无直射基线求解并取差。
-RunResult runCpu(const Scene& scene, const Progress& progress)
+RunResult runCpu(const Scene& scene, const Progress& progress,
+                 const FacetRTParameters* spectralParameters = nullptr)
 {
     RunResult result;
     result.backend = "CPU raster";
@@ -3086,6 +3179,58 @@ RunResult runCpu(const Scene& scene, const Progress& progress)
     result.sunlightMs = milliseconds(sunlightBegin, sunlightEnd);
 
     // 步骤 3：由受光比例生成每侧光学量，并求含直射的辐射度解。
+    // 2026-12-11：有光谱参数（JSON 工程的传感器波段）时，CPU 也逐波段求解并给出受光/阴影表面状态，
+    // 与 GPU 光谱路径（runGpuSpectral、runGpu 分支 c）同一套光学量、光源与缩放；原来 CPU 后端只有宽波段
+    // 辐射度，GPU 不可用时每个波段的影像都是同一个宽波段值（W m-2）却标成反射率。
+    if (spectralParameters != nullptr && !spectralParameters->wavelengths.empty()) {
+        progress(80, "CPU spectral radiosity");
+        const auto solveBegin = Clock::now();
+        result.wavelengths = spectralParameters->wavelengths;
+        const size_t surfaceCount = static_cast<size_t>(scene.facetCount()) * 2U;
+        const bool multiBand = spectralParameters->wavelengths.size() > 1U;
+        result.lightEnhancement.assign(surfaceCount, 0.0f);
+        bool allThermal = true, anyThermal = false;
+        for (size_t band = 0; band < spectralParameters->wavelengths.size(); ++band) {
+            const FacetRtBandLight light = facetRtBandLight(scene, *spectralParameters, band);
+            allThermal = allThermal && light.thermal;
+            anyThermal = anyThermal || light.thermal;
+            progress(80 + static_cast<int>(18U * band / spectralParameters->wavelengths.size()),
+                     "CPU spectral solve " + std::to_string(band + 1U) + "/" +
+                         std::to_string(spectralParameters->wavelengths.size()));
+            std::vector<std::array<float, 2>> stateEmission;
+            std::vector<ImageReflection> image;
+            const std::vector<facetvk::SurfaceOptics> optics =
+                makeSpectralOptics(scene, result.sunlit, *spectralParameters, band, &stateEmission, &image);
+            facetvk::SolveResult bandSolution =
+                solveCpu(graph, optics, [](int, const std::string&) {}, light.sky, kIterations, 1.0f);
+            appendSurfaceStates(scene, optics, stateEmission, bandSolution.radiosity, light.beam, light.scale,
+                                !light.thermal, result.bandStates, &image);
+            if (!light.thermal && light.reference > 1.0e-8f)
+                for (float& value : bandSolution.radiosity) value = std::max(value / light.reference, 0.0f);
+            if (multiBand)
+                result.bandRadiosity.insert(result.bandRadiosity.end(), bandSolution.radiosity.begin(),
+                                            bandSolution.radiosity.end());
+            result.spectralIterations.push_back(bandSolution.iterations);
+            if (band == 0U) {
+                result.solution = bandSolution;
+                if (!light.thermal) {
+                    facetvk::SolveResult diffuseSolution = solveCpu(graph, withoutOpticalDirectLight(optics),
+                        [](int, const std::string&) {}, light.sky, kIterations, 1.0f);
+                    if (light.reference > 1.0e-8f)
+                        for (float& value : diffuseSolution.radiosity) value = std::max(value / light.reference, 0.0f);
+                    result.lightEnhancement = lightEnhancement(bandSolution.radiosity, diffuseSolution.radiosity);
+                }
+            }
+        }
+        if (allThermal) { result.quantity = "spectral radiance"; result.units = "W m-2 sr-1 um-1"; }
+        else if (!anyThermal) { result.quantity = "reflectance"; result.units = "1"; }
+        else { result.quantity = "reflectance and spectral radiance"; result.units = "band-dependent"; }
+        const auto solveEnd = Clock::now();
+        result.solveMs = milliseconds(solveBegin, solveEnd);
+        result.totalMs = milliseconds(totalBegin, solveEnd);
+        progress(100, "CPU complete");
+        return result;
+    }
     const std::vector<facetvk::SurfaceOptics> optics = makeOptics(scene, result.sunlit);
     progress(80, "CPU radiosity solve");
     const auto solveBegin = Clock::now();
@@ -3180,6 +3325,170 @@ void reportHapkeEnergyClosure(const Scene& scene, const FacetRTParameters& param
     }
 }
 
+
+
+// 辐射传输模式（FacetRT，无气象）水面 Cox–Munk 用的风速，m s-1；与 water_brdf.glsl 的
+// WATER_RT_WIND_SPEED（VoxelRT）同值。能量平衡模式（FacetEB、VoxelEB）用逐节点气象风速。
+constexpr float kWaterRtWindSpeed = 2.0f;
+
+// 旧版水面出图旁路文件名（2026-12-11 临时方案，成像迁入引擎后不再写；运行开始时删除残留）。
+std::filesystem::path facetWaterOpticsPath(const std::string& resultFile)
+{
+    std::filesystem::path path(resultFile);
+    path.replace_extension(".water.json");
+    return path;
+}
+
+// ---------------------------------------------------------------------------
+// 传感器成像（2026-12-11，从服务端 JS 出图迁入引擎，见 facet_image.h）。
+
+// 作用：成像用的场景数据：几何、每面元水面槽（只看对象面元，地面永远不是水面）、水面材质逐波段 ρ/τ
+//   （取法与 makeSpectralOptics / makeStateSpectralOptics 相同：stateModel=false 为 FacetRT，热红外判定
+//   λ > 2500 nm；true 为 FacetEB，isOpticalWavelength）、水面面元的反射率纹理因子、工程场景尺寸。
+// 作用：面元的微波/主动传感器表面类别（mw3d::SurfaceKind）：地面面元按水体/土壤；物体面元按水体、植被、
+//   土壤组分、金属（船体/水线/金属名/组分 4）、木质（组分 2 且非植被）、建筑（组分 3），其余为其他。
+//   三维被动/主动微波、激光雷达与毫米波雷达共用同一分类。
+histream::mw3d::SurfaceKind facetSurfaceKind(const Scene& scene, uint32_t facet)
+{
+    const SurfaceParameters& s = surfaceForFacet(scene, facet);
+    if (facet >= scene.leafFacetCount)
+        return s.water ? histream::mw3d::SurfaceKind::Water : histream::mw3d::SurfaceKind::Soil;
+    if (s.water) return histream::mw3d::SurfaceKind::Water;
+    if (s.vegetation) return histream::mw3d::SurfaceKind::Vegetation;
+    if (s.outputComponent == 1) return histream::mw3d::SurfaceKind::Soil;
+    if (s.microwaveMetal || s.waterline || s.outputComponent == 4 || histream::mw3d::looksLikeMetalName(s.meshName))
+        return histream::mw3d::SurfaceKind::Metal;
+    // outputComponent == 2 且 vegetation == false：由木质标记（*wood*）分离出的树干/枝条面元
+    if (s.outputComponent == 2) return histream::mw3d::SurfaceKind::Wood;
+    if (s.outputComponent == 3) return histream::mw3d::SurfaceKind::Building;
+    return histream::mw3d::SurfaceKind::Other;
+}
+
+facetimage::SceneData facetImageScene(const Scene& scene, const FacetRTParameters& parameters, bool stateModel,
+                                      const ProjectJson& project)
+{
+    facetimage::SceneData data;
+    data.vertices = &scene.vertices;
+    data.facetCount = scene.facetCount();
+    data.sceneWidth = std::max(1e-6f, ProjectJson::number(project.scene(), "x", 1.0f));
+    data.sceneDepth = std::max(1e-6f, ProjectJson::number(project.scene(), "y", 1.0f));
+    data.textureFactor.assign(data.facetCount, 1.0f);
+    std::vector<int32_t> slotOfMaterial(scene.materials.size(), -1);
+    for (uint32_t facet = 0; facet < scene.leafFacetCount; ++facet) {
+        const uint32_t index = facet < scene.materialIndices.size()
+            ? scene.materialIndices[facet] : std::numeric_limits<uint32_t>::max();
+        if (index >= scene.materials.size() || !scene.materials[index].water) continue;
+        if (data.surfaceSlot.empty()) data.surfaceSlot.assign(data.facetCount, -1);
+        if (slotOfMaterial[index] < 0) {
+            const SurfaceParameters& surface = scene.materials[index];
+            facetimage::SurfaceModel water;
+            water.kind = 1;
+            water.brdfModel = surface.waterBrdfModel;
+            water.refractiveIndex = surface.waterRefractiveIndex;
+            water.slopeVariance = surface.waterSlopeVariance;
+            water.diffuseFraction = surface.waterDiffuseFraction;
+            for (size_t band = 0; band < parameters.wavelengths.size(); ++band) {
+                const float wavelength = parameters.wavelengths[band];
+                const bool thermal = stateModel ? !isOpticalWavelength(wavelength) : wavelength > 2500.0f;
+                water.reflectance.push_back(thermal ? surface.tirReflectance : bandValue(surface.reflectance, band, 0.10f));
+                water.transmittance.push_back(thermal ? surface.tirTransmittance : bandValue(surface.transmittance, band, 0.05f));
+            }
+            slotOfMaterial[index] = static_cast<int32_t>(data.surfaces.size());
+            data.surfaces.push_back(std::move(water));
+        }
+        data.surfaceSlot[facet] = slotOfMaterial[index];
+        data.textureFactor[facet] = reflectanceTextureFactor(scene, facet);
+    }
+    // 背景土壤 Hapke（2026-12-11 起影像按真实观测方向）：地面面元（leafFacetCount 之后）一律是背景，
+    // ρ/τ 取法同 makeSpectralOptics / makeStateSpectralOptics（地面回退 0.20 / 0）。
+    if (scene.backgroundAngularStrength > 0.0f && scene.leafFacetCount < scene.facetCount()) {
+        if (data.surfaceSlot.empty()) data.surfaceSlot.assign(data.facetCount, -1);
+        std::unordered_map<const SurfaceParameters*, int32_t> slotOfGround;
+        for (uint32_t facet = scene.leafFacetCount; facet < scene.facetCount(); ++facet) {
+            const SurfaceParameters& surface = surfaceForFacet(scene, facet);
+            auto found = slotOfGround.find(&surface);
+            if (found == slotOfGround.end()) {
+                facetimage::SurfaceModel hapke;
+                hapke.kind = 2;
+                hapke.strength = scene.backgroundAngularStrength;
+                for (size_t band = 0; band < parameters.wavelengths.size(); ++band) {
+                    const float wavelength = parameters.wavelengths[band];
+                    const bool thermal = stateModel ? !isOpticalWavelength(wavelength) : wavelength > 2500.0f;
+                    hapke.reflectance.push_back(thermal ? surface.tirReflectance : bandValue(surface.reflectance, band, 0.20f));
+                    hapke.transmittance.push_back(thermal ? surface.tirTransmittance : bandValue(surface.transmittance, band, 0.0f));
+                }
+                found = slotOfGround.emplace(&surface, static_cast<int32_t>(data.surfaces.size())).first;
+                data.surfaces.push_back(std::move(hapke));
+            }
+            data.surfaceSlot[facet] = found->second;
+            data.textureFactor[facet] = reflectanceTextureFactor(scene, facet);
+        }
+        hapkeAlbedoTable().append(data.hapkeTable);
+    }
+    // 2026-12-15（全波段优先，配置级三维被动/主动微波，不在界面显式展示）：仅在 microwave.enabled 或 radar.enabled 时填充面元材质表。
+    if (project.microwaveConfig().enabled || project.radarConfig().enabled) {
+        data.microwaveSlot.assign(data.facetCount, 0);
+        std::unordered_map<uint64_t, int32_t> slotMap;
+        const auto addMat = [&](histream::mw3d::SurfaceKind kind, float smc) -> int32_t {
+            const uint32_t smBits = static_cast<uint32_t>(std::lround(std::clamp(smc, 0.0f, 1.0f) * 10000.0f));
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint8_t>(kind)) << 32U) | smBits;
+            auto it = slotMap.find(key);
+            if (it != slotMap.end()) return it->second;
+            const int32_t slot = static_cast<int32_t>(data.microwaveMaterials.size());
+            data.microwaveMaterials.push_back({kind, smc});
+            slotMap.emplace(key, slot);
+            return slot;
+        };
+        for (uint32_t facet = 0; facet < scene.facetCount(); ++facet)
+            data.microwaveSlot[facet] = addMat(facetSurfaceKind(scene, facet), surfaceForFacet(scene, facet).soilMoisture);
+    }
+    facetimage::finalizeScene(data);
+    return data;
+}
+
+// 作用：GPU 渲染回调（facetimage::writeImages 用）。model 为空、设备不支持光线查询或任一调用失败时抛异常，
+//   由 writeImages 回退 CPU 并写 warning。CPU 后端运行时传 nullptr（直接走 CPU，不算回退）。
+facetimage::GpuRenderer facetImageGpu(facetvk::FacetrtVulkan* model, const facetimage::SceneData& scene)
+{
+    if (model == nullptr) return {};
+    return [model, &scene](const facetimage::RenderInput& input) {
+        if (!model->supportsImaging())
+            throw std::runtime_error("the GPU lacks hardware ray query or image.comp.spv is missing");
+        facetvk::FacetImageGpuInput gpu;
+        gpu.width = static_cast<uint32_t>(input.camera.width);
+        gpu.height = static_cast<uint32_t>(input.camera.height);
+        gpu.bandCount = static_cast<uint32_t>(input.request->bandCount);
+        gpu.temperatureOutput = input.temperatureOutput;
+        gpu.sunUp = input.sunUp;
+        gpu.states = input.request->states;
+        const bool special = input.materialStride > 0U && !scene.surfaceSlot.empty();
+        gpu.facetSurface = special ? scene.surfaceSlot.data() : nullptr;
+        gpu.facetTexture = special ? scene.textureFactor.data() : nullptr;
+        gpu.materials = special ? input.materialTable.data() : nullptr;
+        gpu.surfaceSlots = special ? static_cast<uint32_t>(scene.surfaces.size()) : 0U;
+        gpu.materialStride = input.materialStride;
+        gpu.bands = input.bandTable.data();
+        // 着色器对方向性表面的热红外波段读每侧温度：没有温度表时不能交 GPU（越界读），抛异常走 CPU。
+        if (special && input.request->sideTemperature.size() < size_t(scene.facetCount) * 4U)
+            throw std::runtime_error("directional surfaces need per-side temperatures for GPU imaging");
+        gpu.sideTemperature = special ? input.request->sideTemperature.data() : nullptr;
+        gpu.hapkeTable = special && !scene.hapkeTable.empty() ? scene.hapkeTable.data() : nullptr;
+        gpu.hapkeTableCount = special ? static_cast<uint32_t>(scene.hapkeTable.size()) : 0U;
+        gpu.params = input.params.data();
+        gpu.paramCount = static_cast<uint32_t>(input.params.size());
+        return model->renderFacetImage(gpu);
+    };
+}
+
+// 作用：把成像结果的 warning 与实际后端写进运行索引/结果说明，并打印 FACET_IMAGE 行（服务端据此登记产品）。
+void reportFacetImages(const facetimage::Result& images, const char* model)
+{
+    for (const std::string& file : images.files)
+        std::cout << "FACET_IMAGE\t" << file << std::endl;
+    if (!images.backend.empty())
+        std::cout << model << ": sensor images: " << images.files.size() << " file(s), backend " << images.backend << std::endl;
+}
+
 // 模块：GPU 常驻的多波段（光谱）求解。逐波段调用 solveSpectralBand，光学量/状态在 GPU 上生成。
 // 输入：已加载几何与可见性图的 model、scene、parameters（波长列表、求解器类型、天空温度等）。
 // 输出：写入 result：sunlit、各波段迭代数、solution（取第 0 波段）、bandRadiosity、
@@ -3199,25 +3508,18 @@ void runGpuSpectral(facetvk::FacetrtVulkan& model, const Scene& scene, const Fac
     const bool auditEnabled = auditFlag && std::string(auditFlag) == "1";
     std::vector<float> previousAuditRaw;
     bool previousThermal = false, allThermal = true, anyThermal = false;
-    const float cosineSolarZenith = std::max(0.0f, sunDirection(scene).y);
     for (size_t band = 0; band < parameters.wavelengths.size(); ++band) {
-        const float wavelength = parameters.wavelengths[band];
-        const bool thermal = !isOpticalWavelength(wavelength);
+        // Per-band light from the project settings (configureFacetRTLight);
+        // thermal bands below 6 um: the absolute solar beam and sky (radiance).
+        // 光学波段 scale = 1/参考辐照（把输出归一为表观反射率）；热红外或参考辐照过小时不缩放（facetRtBandLight）。
+        const FacetRtBandLight light = facetRtBandLight(scene, parameters, band);
+        const bool thermal = light.thermal;
         // 加速求解器时，上一波段与本波段同为光学/同为热红外则用上一波段的解作初值（热启动）。
         const bool warm = parameters.acceleratedSolver && band > 0 && previousThermal == thermal;
         allThermal = allThermal && thermal; anyThermal = anyThermal || thermal;
-        // Per-band light from the project settings (configureFacetRTLight);
-        // thermal bands below 6 um: the absolute solar beam and sky (radiance).
-        const std::array<float, 2> thermalSolar = thermal
-            ? facetRtThermalSolar(scene, wavelength) : std::array<float, 2>{0.0f, 0.0f};
-        const float beam = thermal ? thermalSolar[0] : bandBeamIrradiance(scene, parameters, band);
-        const float reference = beam * cosineSolarZenith + bandSkyIrradiance(scene, parameters, band);
-        // 光学波段 scale = 1/参考辐照（把输出归一为表观反射率）；热红外或参考辐照过小时不缩放。
-        // 热红外波段的天空项为天空温度的黑体辐亮度 + thermalSolar[1]（6 um 以下的太阳天空部分）。
-        const float scale = thermal || reference <= 1e-8f ? 1.0f : 1.0f / reference;
-        const float sky = thermal
-            ? planckRadiance(wavelength, parameters.skyTemperature) + thermalSolar[1]
-            : bandSkyIrradiance(scene, parameters, band);
+        const float beam = light.beam;
+        const float scale = light.scale;
+        const float sky = light.sky;
         progress(82 + static_cast<int>(15U * band / parameters.wavelengths.size()),
                  "GPU resident spectral solve " + std::to_string(band + 1U) + "/" + std::to_string(parameters.wavelengths.size()));
         const auto bandBegin = Clock::now();
@@ -3241,7 +3543,7 @@ void runGpuSpectral(facetvk::FacetrtVulkan& model, const Scene& scene, const Fac
                 const float error = std::abs(gpu - cpu);
                 maximum = std::max(maximum, error);
                 if (!std::isfinite(gpu) || error > 5.0e-5f + 5.0e-6f * std::abs(cpu))
-                    throw std::runtime_error("FacetRT GPU spectral shadow mismatch");
+                    throw histream::facet::AuditMismatch("FacetRT GPU spectral shadow mismatch");
             };
             for (size_t side = 0; side < optics.size(); ++side) {
                 const auto& a = audit.optics[side]; const auto& b = optics[side];
@@ -3265,8 +3567,10 @@ void runGpuSpectral(facetvk::FacetrtVulkan& model, const Scene& scene, const Fac
                                 beam, scale, !thermal, states, &image);
             for (size_t side = 0; side < optics.size(); ++side) {
                 check(audit.raw[side], referenceSolve.radiosity[side], result.spectralRawError);
+                // A1-4：期望值与 spectral.comp 的 finish() 及 appendSurfaceStates 一致，只截去负值、不设上限
+                // （向阳面表观反射率可 >1）。原来 clamp 到 [0,1]，表观反射率 >1 时误报 mismatch 并中止 GPU。
                 const float value = thermal ? referenceSolve.radiosity[side]
-                    : std::clamp(referenceSolve.radiosity[side] * scale, 0.0f, 1.0f);
+                    : std::max(0.0f, referenceSolve.radiosity[side] * scale);
                 check(audit.output[side], value, result.spectralOutputError);
             }
             for (size_t k = 0; k < states.size(); ++k) check(audit.states[k], states[k], result.spectralStatesError);
@@ -3309,13 +3613,14 @@ void runGpuSpectral(facetvk::FacetrtVulkan& model, const Scene& scene, const Fac
 RunResult runGpu(const Scene& scene,
                  const std::string& shaderDirectory,
                  const Progress& progress,
-                 const FacetRTParameters* spectralParameters = nullptr)
+                 const FacetRTParameters* spectralParameters = nullptr,
+                 uint32_t gpuIndex = 0U)
 {
     RunResult result;
     result.backend = "Vulkan GPU";
     const auto totalBegin = Clock::now();
     progress(3, "Creating Vulkan device and GPU buffers");
-    // 步骤 1：用场景的光栅尺寸、每像素最大片元层数、周期邻块数与周期尺寸配置 GPU 模型。
+    // 步骤 1：用场景的光栅尺寸、每像素最大片元层数、周期邻块数、周期尺寸与设备序号配置 GPU 模型。
     facetvk::Config config{};
     config.rasterWidth = scene.visibilityRasterSize;
     config.rasterHeight = scene.visibilityRasterSize;
@@ -3325,19 +3630,21 @@ RunResult runGpu(const Scene& scene,
     config.periodicSizeX = scene.periodicSizeX;
     config.periodicSizeZ = scene.periodicSizeZ;
     config.visibilityBackend = scene.visibilityBackend;
+    // A1-3：FacetRT 与 FacetEB 一致，尊重工程 <GPU>（control.gpu）指定的设备序号。
+    config.gpuIndex = gpuIndex;
 
     const auto gpuInitBegin = Clock::now();
-    facetvk::FacetrtVulkan model;
-    model.initialize(config, shaderDirectory);
-    model.setGeometry(scene.vertices);
-    model.setGroundFacets(scene.leafFacetCount);
+    auto model = std::make_shared<facetvk::FacetrtVulkan>();
+    model->initialize(config, shaderDirectory);
+    model->setGeometry(scene.vertices);
+    model->setGroundFacets(scene.leafFacetCount);
     result.gpuInitMs = milliseconds(gpuInitBegin, Clock::now());
     progress(10, "GPU visibility graph: 40 directions at " +
                      std::to_string(scene.visibilityRasterSize) + " x " +
                      std::to_string(scene.visibilityRasterSize));
     const auto visibilityBegin = Clock::now();
-    result.graph = model.buildVisibilityGraph(makeHemisphereDirections());
-    if (const char* dump = stream_engine::environment("STREAM_ENGINE_FACET_DUMP_GRAPH"); dump && *dump) model.dumpGraph(dump);
+    result.graph = model->buildVisibilityGraph(makeHemisphereDirections());
+    if (const char* dump = stream_engine::environment("STREAM_ENGINE_FACET_DUMP_GRAPH"); dump && *dump) model->dumpGraph(dump);
     const auto visibilityEnd = Clock::now();
     progress(70, groundEscapeLog(result.graph));
     result.visibilityMs = milliseconds(visibilityBegin, visibilityEnd);
@@ -3345,9 +3652,9 @@ RunResult runGpu(const Scene& scene,
     // 步骤 3：太阳方向的受光比例，缺样本的 side 用邻近值补全（与 CPU 路径相同）。
     progress(72, "GPU sunlight visibility raster");
     const auto sunlightBegin = Clock::now();
-    result.sunlit = model.computeSunlitFraction(sunDirection(scene));
+    result.sunlit = model->computeSunlitFraction(sunDirection(scene));
     fillUnsampledSunlit(scene, result.sunlit);
-    result.graph = model.lastVisibilityGraph();
+    result.graph = model->lastVisibilityGraph();
     const auto sunlightEnd = Clock::now();
     result.sunlightMs = milliseconds(sunlightBegin, sunlightEnd);
 
@@ -3361,17 +3668,17 @@ RunResult runGpu(const Scene& scene,
         const std::vector<facetvk::SurfaceOptics> optics =
             makeOptics(scene, result.sunlit);
         result.solution =
-            model.solve(optics, scene.skyDiffuseIrradiance, kIterations, 1.0f);
+            model->solve(optics, scene.skyDiffuseIrradiance, kIterations, 1.0f);
         progress(98, "GPU diffuse baseline and direct-light enhancement");
         const facetvk::SolveResult diffuseSolution =
-            model.solve(withoutDirectLight(optics), scene.skyDiffuseIrradiance,
+            model->solve(withoutDirectLight(optics), scene.skyDiffuseIrradiance,
                         kIterations, 1.0f);
         result.lightEnhancement =
             lightEnhancement(result.solution.radiosity,
                              diffuseSolution.radiosity);
     } else if (const char* selected = stream_engine::environment("STREAM_ENGINE_FACET_SPECTRAL_BACKEND");
                selected == nullptr || std::string(selected) != "cpu") {
-        runGpuSpectral(model, scene, *spectralParameters, progress, result);
+        runGpuSpectral(*model, scene, *spectralParameters, progress, result);
     } else {
         result.wavelengths = spectralParameters->wavelengths;
         const size_t surfaceCount = static_cast<size_t>(scene.facetCount()) * 2U;
@@ -3386,21 +3693,14 @@ RunResult runGpu(const Scene& scene,
         bool previousBandWasThermal = false;
         bool hasPreviousBand = false;
         std::vector<float> previousRawRadiosity;
-        const float cosineSolarZenith =
-            std::max(0.0f, sunDirection(scene).y);
         // 分支 c 的逐波段循环：生成光学量 → 求解（加速求解器可用上一波段解作初值）→
         // 收集表面状态 → 光学波段除以参考辐照转为表观反射率 → 第 0 波段额外求漫射基线。
         for (size_t band = 0; band < spectralParameters->wavelengths.size(); ++band) {
-            const float wavelength = spectralParameters->wavelengths[band];
-            const bool thermal = !isOpticalWavelength(wavelength);
-            // Per-band light, identical to runGpuSpectral.
-            const std::array<float, 2> thermalSolar = thermal
-                ? facetRtThermalSolar(scene, wavelength)
-                : std::array<float, 2>{0.0f, 0.0f};
-            const float bandBeam = thermal ? thermalSolar[0]
-                : bandBeamIrradiance(scene, *spectralParameters, band);
-            const float opticalReferenceIrradiance = bandBeam * cosineSolarZenith +
-                bandSkyIrradiance(scene, *spectralParameters, band);
+            // Per-band light, identical to runGpuSpectral (facetRtBandLight).
+            const FacetRtBandLight light = facetRtBandLight(scene, *spectralParameters, band);
+            const bool thermal = light.thermal;
+            const float bandBeam = light.beam;
+            const float opticalReferenceIrradiance = light.reference;
             allThermal = allThermal && thermal;
             anyThermal = anyThermal || thermal;
             progress(82 + static_cast<int>(
@@ -3415,20 +3715,17 @@ RunResult runGpu(const Scene& scene,
             const std::vector<facetvk::SurfaceOptics> optics =
                 makeSpectralOptics(scene, result.sunlit,
                                    *spectralParameters, band, &stateEmission, &image);
-            const float skyRadiance = thermal
-                ? planckRadiance(wavelength,
-                                 spectralParameters->skyTemperature) + thermalSolar[1]
-                : bandSkyIrradiance(scene, *spectralParameters, band);
+            const float skyRadiance = light.sky;
             const std::vector<float>* initialRadiosity =
                 spectralParameters->acceleratedSolver && hasPreviousBand &&
                 previousBandWasThermal == thermal
                     ? &previousRawRadiosity : nullptr;
             facetvk::SolveResult bandSolution =
                 spectralParameters->acceleratedSolver
-                    ? model.solveAccelerated(
+                    ? model->solveAccelerated(
                           optics, skyRadiance, initialRadiosity,
                           kIterations, 8U, 1.0e-4f, 1.0f)
-                    : model.solve(
+                    : model->solve(
                           optics, skyRadiance, kIterations, 1.0f);
             if (spectralParameters->acceleratedSolver) {
                 // Preserve physical radiosity as the next-band initial state.
@@ -3462,10 +3759,10 @@ RunResult runGpu(const Scene& scene,
                 if (!thermal) {
                     facetvk::SolveResult diffuseSolution =
                         spectralParameters->acceleratedSolver
-                            ? model.solveAccelerated(
+                            ? model->solveAccelerated(
                                   withoutOpticalDirectLight(optics), skyRadiance,
                                   nullptr, kIterations, 8U, 1.0e-4f, 1.0f)
-                            : model.solve(
+                            : model->solve(
                                   withoutOpticalDirectLight(optics), skyRadiance,
                                   kIterations, 1.0f);
                     if (opticalReferenceIrradiance > 1.0e-8f) {
@@ -3493,6 +3790,7 @@ RunResult runGpu(const Scene& scene,
     const auto solveEnd = Clock::now();
     result.solveMs = milliseconds(solveBegin, solveEnd);
     result.totalMs = milliseconds(totalBegin, solveEnd);
+    result.gpuModel = model;
     progress(100, "Vulkan GPU complete");
     return result;
 }
@@ -3639,7 +3937,7 @@ void printFacetStages(const char* solver, Backend requested, const ProjectJson::
     ProjectJson::Json stages{{"schemaVersion", 1}, {"solver", solver},
         {"requestedBackend", histream::facet::backendName(requested)}, {"stages", execution}};
     if (!visibilityHistory.is_null()) stages["visibilityHistory"] = visibilityHistory;
-    std::cout << "FACET_STAGE_BACKENDS\t" << stages.dump() << std::endl;
+    std::cout << "FACET_STAGE_BACKENDS\t" << jsonDump(stages) << std::endl;  // A1-1：stages 含 fallback 文字
 }
 
 // 作用：把 RunResult 写成 Web 前端读取的 JSON 文件（UTF-8 文本，浮点保留 9 位有效数字）。
@@ -3671,7 +3969,7 @@ void writeWebResult(const std::string& fileName,
     output << "  \"backend\": \"" << result.backend << "\",\n"
            << "  \"quantity\": \"" << result.quantity << "\",\n"
            << "  \"units\": \"" << result.units << "\",\n"
-           << "  \"execution\": " << execution.dump() << ",\n"
+           << "  \"execution\": " << jsonDump(execution) << ",\n"  // A1-1：execution 含 fallback 文字
            << "  \"quality\": {\"visibilityBackend\":\""
            << (result.backend == "Vulkan GPU" ? result.graph.visibilityBackend : std::string("cpu-raster"))
            << "\",\"receivingSides\":" << result.graph.receivingSides
@@ -3760,14 +4058,24 @@ void writeWebResult(const std::string& fileName,
 
     // 写一个浮点数组字段：用 to_chars 批量序列化到 64 KiB 缓冲再写出（避免逐值的 ostream 开销）；
     // 二进制模式下长数组写旁路文件。
-    const auto writeArray = [&output, &sidecar](const char* name,
-                                                const std::vector<float>& values,
-                                                bool trailingComma,
-                                                std::vector<size_t> shape = {}) {
+    // A1-8（健壮优先）：与 FacetEB 一致，个别非有限值不再抛异常丢掉整次结果；
+    // JSON 模式写 null，二进制模式原样写 float，累计计数并在结束时告警。
+    uint64_t nonFiniteCount = 0;
+    std::vector<std::string> nonFiniteFields;
+    const auto writeArray = [&output, &sidecar, &nonFiniteCount, &nonFiniteFields](
+                                const char* name,
+                                const std::vector<float>& values,
+                                bool trailingComma,
+                                std::vector<size_t> shape = {}) {
+        uint64_t fieldNonFinite = 0;
         output << "  \"" << name << "\": ";
         if (sidecar.takes(values.size())) {
             for (float value : values)
-                if (!std::isfinite(value)) throw std::runtime_error("Non-finite FacetRT output field: " + std::string(name));
+                if (!std::isfinite(value)) ++fieldNonFinite;
+            if (fieldNonFinite > 0) {
+                nonFiniteCount += fieldNonFinite;
+                nonFiniteFields.push_back(std::string(name) + "(" + std::to_string(fieldNonFinite) + ")");
+            }
             output << sidecar.write(values.data(), values.size(), std::move(shape)) << (trailingComma ? "," : "") << '\n';
             return;
         }
@@ -3781,14 +4089,23 @@ void writeWebResult(const std::string& fileName,
             cursor = buffer.data();
         };
         for (size_t i = 0; i < values.size(); ++i) {
-            if (!std::isfinite(values[i])) throw std::runtime_error("Non-finite FacetRT output field: " + std::string(name));
             if (buffer.data() + buffer.size() - cursor < 64) flush();
             if (i != 0U) *cursor++ = ',';
+            if (!std::isfinite(values[i])) {
+                ++fieldNonFinite;
+                std::memcpy(cursor, "null", 4);
+                cursor += 4;
+                continue;
+            }
             const auto written = std::to_chars(cursor, buffer.data() + buffer.size(), values[i], std::chars_format::general, 9);
             if (written.ec != std::errc{}) throw std::runtime_error("Cannot serialize FacetRT output field");
             cursor = written.ptr;
         }
         flush();
+        if (fieldNonFinite > 0) {
+            nonFiniteCount += fieldNonFinite;
+            nonFiniteFields.push_back(std::string(name) + "(" + std::to_string(fieldNonFinite) + ")");
+        }
         output << ']' << (trailingComma ? "," : "") << '\n';
     };
     const size_t sides = size_t(scene.facetCount()) * 2U;
@@ -3804,6 +4121,16 @@ void writeWebResult(const std::string& fileName,
     if (!result.bandStates.empty()) {
         writeArray("bandStates", result.bandStates, false, {bands, sides, 2U});
     }
+    if (nonFiniteCount > 0) {
+        std::string fieldSummary;
+        for (size_t i = 0; i < nonFiniteFields.size(); ++i) {
+            if (i > 0) fieldSummary += ", ";
+            fieldSummary += nonFiniteFields[i];
+        }
+        std::cerr << "facetrt: warning: " << nonFiniteCount
+                  << " non-finite output value(s) written as " << (binary ? "NaN/Inf (binary)" : "null")
+                  << " in " << fieldSummary << '\n';
+    }
     output << "}\n";
     sidecar.close();
     const double writeMs = milliseconds(writeBegin, Clock::now());
@@ -3813,6 +4140,184 @@ void writeWebResult(const std::string& fileName,
     output.close();
     if (!output) throw std::runtime_error("Cannot finish web result: " + fileName);
     result.outputWriteMs = writeMs;
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// 模块：配置级三维主动传感器（激光雷达 configuration.lidar、毫米波雷达 configuration.mmwave；2026-12-16 接入面元）。
+// 与 RayTracing 同一核心（shared/physics/lidar.cpp、mmwave_radar.cpp）；几何为面元世界坐标三角形（地面面元 = 背景），
+// 按光学/表面属性把面元分组成若干网格（单位实例）。激光雷达的激光波长光学取材质 400–2400 nm 1 nm 宽谱
+// （energyReflectance/energyTransmittance，与成像波段同一 Compo::resolveSpectrals）；毫米波雷达表面类别与微波同一分类
+// （facetSurfaceKind），水体温度：FacetRT 取材质受光/阴影温度，FacetEB 取最后一个已完成节点的正面受光/阴影温度。
+// 全部节点之后运行一次；未启用时零开销；任何失败只写 warning，不影响面元结果与退出码。
+std::array<double, 2> facetLaserOptics(const SurfaceParameters& surface, double wavelengthNm)
+{
+    const auto& r = surface.energyReflectance;
+    const auto& t = surface.energyTransmittance;
+    if (!r.empty()) {
+        const double position = std::clamp(wavelengthNm - 400.0, 0.0, static_cast<double>(r.size() - 1U));
+        const size_t lo = static_cast<size_t>(std::floor(position));
+        const size_t hi = std::min(lo + 1U, r.size() - 1U);
+        const double f = position - static_cast<double>(lo);
+        const auto at = [&](const std::vector<float>& v, double fallback) {
+            if (v.size() != r.size()) return fallback;
+            return static_cast<double>(v[lo]) * (1.0 - f) + static_cast<double>(v[hi]) * f;
+        };
+        return {at(r, 0.2), at(t, 0.0)};
+    }
+    return {surface.reflectance.empty() ? 0.2 : surface.reflectance.front(),
+            surface.transmittance.empty() ? 0.0 : surface.transmittance.front()};
+}
+
+// 作用：按分组键把面元拆成若干网格（世界坐标三角形、单位实例）；groupOf(facet) 返回组号，-1 = 跳过。
+histream::rayscene::Input facetRayScene(const Scene& scene, float sizeNorth, float sizeEast,
+                                        const std::vector<int32_t>& groupOf, size_t groups,
+                                        const std::vector<char>& groundOfGroup)
+{
+    histream::rayscene::Input input;
+    input.sizeNorth = sizeNorth;
+    input.sizeEast = sizeEast;
+    input.meshes.resize(groups);
+    input.ground = groundOfGroup;
+    for (uint32_t facet = 0; facet < scene.facetCount(); ++facet) {
+        const int32_t g = groupOf[facet];
+        if (g < 0) continue;
+        histream::raytracing::Triangle triangle;
+        for (size_t k = 0; k < 3U; ++k) {
+            const auto& v = scene.vertices[size_t(facet) * 3U + k];
+            triangle.vertices[k] = {v.position[0], v.position[1], v.position[2]};
+        }
+        input.meshes[size_t(g)].push_back(triangle);
+    }
+    for (size_t g = 0; g < groups; ++g)
+        if (!input.meshes[g].empty()) input.instances.push_back({g, {}, {}});
+    return input;
+}
+
+// 返回实际写成功的产品文件（相对 outputDirectory 的 UTF-8 路径；2026-12-15：供 faceteb_run.json products 登记）。
+std::vector<std::string> runFacetActiveSensors(const ProjectJson& project, const Scene& scene,
+                           const std::array<std::vector<float>, 2>* stateTemperature,
+                           const std::filesystem::path& outputDirectory, const char* tag)
+{
+    std::vector<std::string> products;
+    // 2026-12-15：lidar::Result / mmwave::Result::files 为 UTF-8 绝对路径，换成相对输出目录的产品名。
+    const auto addProducts = [&](const std::vector<std::string>& files) {
+        for (const auto& file : files) {
+            const auto path = std::filesystem::u8path(file);
+            auto relative = path.lexically_relative(outputDirectory);
+            if (relative.empty() || relative.native().empty() || *relative.begin() == "..") relative = path.filename();
+            const auto u8 = relative.generic_u8string();
+            products.emplace_back(u8.begin(), u8.end());
+        }
+    };
+    histream::lidar::Config lidar;
+    histream::mmwave::Config mmwave;
+    try {
+        lidar = project.lidarConfig();
+        mmwave = project.mmwaveConfig();
+    } catch (const std::exception& error) {
+        std::cerr << tag << ": warning: LiDAR/mmWave configuration could not be read (" << error.what() << ")\n";
+        return products;
+    }
+    if (!lidar.enabled && !mmwave.enabled) return products;
+    const float sizeNorth = std::max(1e-6f, ProjectJson::number(project.scene(), "x", 1.0f));
+    const float sizeEast = std::max(1e-6f, ProjectJson::number(project.scene(), "y", 1.0f));
+    int threads = 0;
+    if (const char* value = stream_engine::environment("STREAM_ENGINE_CPU_THREADS"); value && *value)
+        threads = std::max(0, std::atoi(value));
+    const uint32_t facets = scene.facetCount();
+    const auto quantise = [](double value, double step) { return static_cast<int64_t>(std::llround(value / step)); };
+
+    if (lidar.enabled) try {
+        std::cout << "LIDAR\t开始激光雷达点云模拟（面元，平台 " << histream::lidar::platformName(lidar.platform)
+                  << "，波长 " << lidar.wavelengthNm << " nm）" << std::endl;
+        if (lidar.wavelengthNm > 2400.0)
+            lidar.warnings.push_back("面元材质宽谱只到 2400 nm，激光波长处取 2400 nm 的值");
+        std::map<std::tuple<int, int, int64_t, int64_t>, int32_t> groupKey;
+        std::vector<int32_t> groupOf(facets, -1);
+        std::vector<histream::lidar::MeshOptics> optics;
+        std::vector<char> ground;
+        for (uint32_t facet = 0; facet < facets; ++facet) {
+            const bool isGround = facet >= scene.leafFacetCount;
+            const int kind = static_cast<int>(facetSurfaceKind(scene, facet));
+            auto rt = facetLaserOptics(surfaceForFacet(scene, facet), lidar.wavelengthNm);
+            // 只有植被叶片按透射率穿透；其余固体视为不透明（与 RayTracing 激光雷达同一约定）。
+            if (kind != static_cast<int>(histream::mw3d::SurfaceKind::Vegetation)) rt[1] = 0.0;
+            const auto key = std::make_tuple(kind, isGround ? 1 : 0, quantise(rt[0], 1e-4), quantise(rt[1], 1e-4));
+            auto found = groupKey.find(key);
+            if (found == groupKey.end()) {
+                found = groupKey.emplace(key, static_cast<int32_t>(optics.size())).first;
+                histream::lidar::MeshOptics o;
+                o.reflectance = rt[0];
+                o.transmittance = rt[1];
+                o.kind = kind;
+                o.ground = isGround;
+                optics.push_back(o);
+                ground.push_back(isGround ? 1 : 0);
+            }
+            groupOf[facet] = found->second;
+        }
+        auto geometry = facetRayScene(scene, sizeNorth, sizeEast, groupOf, optics.size(), ground);
+        histream::lidar::SceneInput input;
+        input.sizeNorth = geometry.sizeNorth;
+        input.sizeEast = geometry.sizeEast;
+        input.meshes = std::move(geometry.meshes);
+        input.instances = std::move(geometry.instances);
+        input.optics = std::move(optics);
+        const auto result = histream::lidar::simulate(lidar, std::move(input), outputDirectory.string(), threads);
+        std::cout << "LIDAR\t完成：脉冲 " << result.pulses << "，有回波 " << result.pulsesWithReturn << "，点数 " << result.points << std::endl;
+        for (const auto& file : result.files) std::cout << "LIDAR\t输出 " << file << std::endl;
+        addProducts(result.files);  // 2026-12-15
+        for (const auto& warning : result.warnings) std::cerr << tag << ": warning: LiDAR: " << warning << '\n';
+    } catch (const std::exception& error) {
+        std::cerr << tag << ": warning: LiDAR simulation failed (" << error.what() << "); continuing\n";
+    }
+
+    if (mmwave.enabled) try {
+        if (mmwave.surface.bands.empty()) throw std::runtime_error("surface band is invalid");
+        std::cout << "MMWAVE\t开始毫米波雷达点云模拟（面元，平台 " << histream::mmwave::platformName(mmwave.platform) << "，"
+                  << mmwave.frequencyGHz << " GHz）" << std::endl;
+        std::map<std::tuple<int, int, int64_t, int64_t>, int32_t> groupKey;
+        std::vector<int32_t> groupOf(facets, -1);
+        std::vector<histream::mmwave::MeshProps> props;
+        std::vector<char> ground;
+        for (uint32_t facet = 0; facet < facets; ++facet) {
+            const SurfaceParameters& surface = surfaceForFacet(scene, facet);
+            const bool isGround = facet >= scene.leafFacetCount;
+            const int kind = static_cast<int>(facetSurfaceKind(scene, facet));
+            double temperature = 293.15;
+            if (kind == static_cast<int>(histream::mw3d::SurfaceKind::Water)) {
+                const size_t side = size_t(facet) * 2U;  // 正面
+                if (stateTemperature && side < (*stateTemperature)[0].size() && side < (*stateTemperature)[1].size())
+                    temperature = histream::mw3d::radarSurfaceTemperatureK((*stateTemperature)[0][side], (*stateTemperature)[1][side]);
+                else
+                    temperature = histream::mw3d::radarSurfaceTemperatureK(surface.sunlitTemperature, surface.shadedTemperature);
+            }
+            const auto key = std::make_tuple(kind, isGround ? 1 : 0, quantise(surface.soilMoisture, 1e-4), quantise(temperature, 0.1));
+            auto found = groupKey.find(key);
+            if (found == groupKey.end()) {
+                found = groupKey.emplace(key, static_cast<int32_t>(props.size())).first;
+                histream::mmwave::MeshProps p;
+                p.kind = kind;
+                p.soilMoisture = surface.soilMoisture;
+                p.temperatureK = temperature;
+                props.push_back(p);
+                ground.push_back(isGround ? 1 : 0);
+            }
+            groupOf[facet] = found->second;
+        }
+        histream::mmwave::SceneInput input;
+        input.geometry = facetRayScene(scene, sizeNorth, sizeEast, groupOf, props.size(), ground);
+        input.props = std::move(props);
+        const auto result = histream::mmwave::simulate(mmwave, std::move(input), outputDirectory.string(), threads);
+        std::cout << "MMWAVE\t完成：" << result.frames << " 帧，每帧射线 " << result.raysPerFrame << "，检测点 " << result.detections << std::endl;
+        for (const auto& file : result.files) std::cout << "MMWAVE\t输出 " << file << std::endl;
+        addProducts(result.files);  // 2026-12-15
+        for (const auto& warning : result.warnings) std::cerr << tag << ": warning: mmWave: " << warning << '\n';
+    } catch (const std::exception& error) {
+        std::cerr << tag << ": warning: mmWave radar simulation failed (" << error.what() << "); continuing\n";
+    }
+    return products;
 }
 
 } // namespace
@@ -4108,7 +4613,14 @@ std::string facetInputView(const ProjectJson& project)
         if (water)
             xml << "<water>1</water><waterRss>" << std::max(0.0f,ProjectJson::number(p,"rss",0)) << "</waterRss>"
                 << "<evaporationCoefficient>" << std::clamp(ProjectJson::number(p,"evaporationCoefficient",1),0.0f,1.0f)
-                << "</evaporationCoefficient>";
+                << "</evaporationCoefficient>"
+                // 水面光学（2026-12-11，与 VoxelEB/VoxelRT 的 waterSet 同键同缺省：fileio_json.cpp）：
+                // brdfModel 仅 1 有效（缺省 1 = 菲涅耳/Cox–Munk），折射率下限 1、缺省 1.333，
+                // slopeVariance 非负（0 = 按风速），diffuseFraction 限幅 [0,1]、缺省 0.02。
+                << "<brdfModel>" << (ProjectJson::integer(p,"brdfModel",1) == 1 ? 1 : 0) << "</brdfModel>"
+                << "<refractiveIndex>" << std::max(1.0f,ProjectJson::number(p,"refractiveIndex",1.333f)) << "</refractiveIndex>"
+                << "<slopeVariance>" << std::max(0.0f,ProjectJson::number(p,"slopeVariance",0.0f)) << "</slopeVariance>"
+                << "<diffuseFraction>" << std::clamp(ProjectJson::number(p,"diffuseFraction",0.02f),0.0f,1.0f) << "</diffuseFraction>";
         // Optional water start temperature; absent = first-node air temperature.
         if (water && ProjectJson::string(p,"initialTemperatureMode")=="dailyMeanAir")
             xml << "<waterInitialMode>dailyMeanAir</waterInitialMode>";
@@ -5415,6 +5927,18 @@ void readWaterInitial(const std::string& block, SurfaceParameters& material)
         throw std::runtime_error("waterInitialMode must be firstAir, dailyMeanAir or fixed");
 }
 
+// 作用：读取水面光学参数（waterSet 或 surfaceEnergy 块），规则与 VoxelEB 的 XML 读入（fileio.cpp）相同：
+// brdfModel 为 CoxMunk / coxMunk / cox-munk / 1 时取 1（菲涅耳/Cox–Munk），缺标签或其他为 0（朗伯，旧 XML 行为）；
+// refractiveIndex 下限 1、缺省 1.333；slopeVariance 非负（0 = 按风速）；diffuseFraction 限幅 [0,1]、缺省 0.02。
+void readWaterOptics(const std::string& block, SurfaceParameters& material)
+{
+    const std::string model = trim(firstXmlTag(block, "brdfModel"));
+    material.waterBrdfModel = (model == "1" || model == "CoxMunk" || model == "coxMunk" || model == "cox-munk") ? 1 : 0;
+    material.waterRefractiveIndex = std::max(1.0f, xmlFloat(block, "refractiveIndex", 1.333f));
+    material.waterSlopeVariance = std::max(0.0f, xmlFloat(block, "slopeVariance", 0.0f));
+    material.waterDiffuseFraction = std::clamp(xmlFloat(block, "diffuseFraction", 0.02f), 0.0f, 1.0f);
+}
+
 // 模块：工程/XML 场景加载（FacetRT 与 FacetEB 共用）
 // 输入：工程 XML 文本；输出：Scene（域大小、周期邻域、太阳角、对象与地面三角形、材质表等）。
 Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string& xml)
@@ -5514,6 +6038,9 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                                   radiativeParameters.wavelengths,
                                   opticalCoefficients, inputPath, material);
             const auto physicalName=physicalNames.empty()?std::string{}:physicalNames[std::min(index,physicalNames.size()-1U)];
+            material.microwaveMetal = (componentType == "Ship" || componentType == "Vehicle" ||
+                                       histream::mw3d::looksLikeMetalName(physicalName) ||
+                                       histream::mw3d::looksLikeMetalName(spectralName));
             // An empty name would match the first surfaceEnergy block of any material.
             const auto physical=physicalName.empty()?std::string{}:namedXmlBlock(xml,"surfaceEnergy",physicalName);
             // 无 surfaceEnergy 块时的兼容分支：按对象类型推断植被/水体（直接 XML 输入或对象材质缺失）。
@@ -5549,6 +6076,7 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                     material.surfaceResistance = std::max(0.0f, xmlFloat(waterBlock, "rss", 0.0f));
                     material.evaporationCoefficient = std::clamp(xmlFloat(waterBlock, "evaporationCoefficient", 1.0f), 0.0f, 1.0f);
                     readWaterInitial(waterBlock, material);
+                    readWaterOptics(waterBlock, material);
                 }
             }
             // 有 surfaceEnergy 块时：读取光伏、植被、水体、集总热质量及叶片生化参数。
@@ -5567,6 +6095,7 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                     material.surfaceResistance=std::max(0.0f,xmlFloat(physical,"waterRss",0));
                     material.evaporationCoefficient=std::clamp(xmlFloat(physical,"evaporationCoefficient",1),0.0f,1.0f);
                     readWaterInitial(physical, material);
+                    readWaterOptics(physical, material);
                 }
                 material.lumpedGroup=trim(firstXmlTag(physical,"lumpedThermalGroup"));
                 if(!material.lumpedGroup.empty()) {
@@ -5910,7 +6439,15 @@ std::string outputFileFromInput(const std::filesystem::path& inputPath,
 }
 
 // 作用：选择 FacetRT 后端：环境变量 STREAM_ENGINE_FACET_BACKEND 优先，其次 facetBackend 标签；
-// 取值 cpu / auto，其他（含缺省）均为 gpu。auto = 先试 GPU，失败回退 CPU 光栅。
+// 未指定时 auto；auto 和 gpu 都优先 GPU，失败时标注并转 CPU。
+// 故障注入只在 GPU 调用边界触发。序号从 1 开始，按实际运行的时次计数。
+void checkFacetGpuFault(const char* stage, int ordinal = 1)
+{
+    const char* requested = stream_engine::environment("STREAM_ENGINE_FACET_GPU_FAIL");
+    if (requested && *requested && std::string(stage) + ":" + std::to_string(ordinal) == requested)
+        throw std::runtime_error(std::string("injected GPU failure: ") + requested);
+}
+
 Backend facetBackendFromInput(const std::string& xml)
 {
     const char* environment = stream_engine::environment("STREAM_ENGINE_FACET_BACKEND");
@@ -5983,7 +6520,7 @@ try {
     const auto runCpuWithLayerRetry = [&]() {
         for (;;) {
             try {
-                return runCpu(scene, progress);
+                return runCpu(scene, progress, xml.empty() ? nullptr : &parameters);
             } catch (const std::exception& error) {
                 if (!isCpuRasterOverflow(error) || !growCpuRasterLayers(scene)) throw;
             }
@@ -5991,22 +6528,28 @@ try {
     };
     if (requestedBackend == Backend::Cpu)
         std::cout << "facetrt: using retained CPU raster backend, " << cpuThreadCount() << " threads" << std::endl;
+    // A1-3：从工程配置读取 GPU 设备序号（与 FacetEB 6753 行一致）。
+    const uint32_t gpuIndex = xml.empty() ? 0U : static_cast<uint32_t>(std::max(
+        0, static_cast<int>(std::lround(xmlFloat(xml, "GPU", 0.0f)))));
     std::string backendFallback;
     auto result = histream::facet::runBackend(requestedBackend, runCpuWithLayerRetry, [&]() {
-            return runGpu(scene, shaderDirectory, progress, xml.empty() ? nullptr : &parameters);
+            checkFacetGpuFault("rt");
+            return runGpu(scene, shaderDirectory, progress, xml.empty() ? nullptr : &parameters, gpuIndex);
         }, [&](const std::exception& gpuError) {
-            std::cerr << "facetrt: GPU backend unavailable (" << gpuError.what()
+            std::cerr << "facetrt: warning: GPU backend unavailable (" << gpuError.what()
                       << "); falling back to retained CPU raster backend\n";
-            backendFallback = std::string("GPU backend unavailable (") + gpuError.what() + "); using the CPU raster backend";
+            // A1-1：异常文字可能含本地代码页路径，进 JSON 前转 UTF-8。
+            backendFallback = "GPU backend unavailable (" + jsonUtf8(gpuError.what()) + "); using the CPU raster backend";
         });
-    // 机器可读的实际后端（2026-12-05）：服务端写进运行清单，auto 回退时提示用户。
-    std::cout << "STREAM_ENGINE_BACKEND\t" << ProjectJson::Json{
+    // 机器可读的实际后端：服务端写进运行清单，回退时提示用户。
+    std::cout << "STREAM_ENGINE_BACKEND\t" << jsonDump(ProjectJson::Json{
         {"requested", histream::facet::backendName(requestedBackend)},
         {"kind", requestedBackend == Backend::Cpu || !backendFallback.empty() ? "cpu" : "gpu"},
-        {"fallback", backendFallback}}.dump() << std::endl;
+        {"fallback", backendFallback}}) << std::endl;
     std::filesystem::create_directories(std::filesystem::path(resultFile).parent_path());
     result.setupMs = setupMs;
     auto execution = facetRtExecution(result, binaryOutput);
+    if (!backendFallback.empty()) execution["fallback"] = backendFallback;
     const bool spectral = !result.wavelengths.empty();
     execution["radiationProduct"] = spectral ? "spectral" : "broadband";
     if (!spectral) {
@@ -6014,6 +6557,91 @@ try {
             execution[field] = "not-run";
     }
     writeWebResult(resultFile, scene, result, binaryOutput, execution);
+    // 传感器成像（2026-12-11，从服务端 JS 迁入引擎）：逐视角渲染 GPU → 失败回退 CPU，写 GeoTIFF 与
+    // result_statistics_facetrt.csv 到结果目录。需要逐波段表面状态（光谱结果）与 JSON 工程（成像配置）。
+    // 成像失败只写 warning，不影响已写出的面元结果（健壮优先）。
+    {
+        std::error_code staleWater;
+        std::filesystem::remove(facetWaterOpticsPath(resultFile), staleWater);  // 旧版出图旁路，已不再使用
+    }
+    std::string inputExtension = input.extension().string();
+    std::transform(inputExtension.begin(), inputExtension.end(), inputExtension.begin(),
+                   [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    if (inputExtension == ".json" && !parameters.wavelengths.empty()) {
+        try {
+            const ProjectJson project = ProjectJson::load(input.string(), "facetrt");
+            const facetimage::Settings settings = facetimage::readSettings(project, false, parameters.wavelengths);
+            if (settings.enabled) {
+                facetimage::SceneData imageScene = facetImageScene(scene, parameters, false, project);
+                const size_t bandCount = parameters.wavelengths.size();
+                const size_t sides = size_t(scene.facetCount()) * 2U;
+                // 表面状态：光谱结果直接用逐波段受光/阴影状态；原生 CPU 后端（runCpu）只有宽波段辐射度，
+                // 与原 JS 出图相同，每个波段取 bandRadiosity 对应切片（没有时取宽波段辐射度），受光与阴影同值。
+                std::vector<float> staticStates;
+                const float* states = result.bandStates.data();
+                if (result.bandStates.size() < sides * 2U * bandCount) {
+                    const bool perBand = result.bandRadiosity.size() == sides * bandCount;
+                    const std::vector<float>& values = perBand ? result.bandRadiosity : result.solution.radiosity;
+                    if (values.size() < sides) throw std::runtime_error("no surface values to image");
+                    staticStates.resize(sides * 2U * bandCount);
+                    for (size_t band = 0; band < bandCount; ++band)
+                        for (size_t side = 0; side < sides; ++side) {
+                            const float value = values[(perBand ? band * sides : 0U) + side];
+                            staticStates[band * sides * 2U + side * 2U] = value;
+                            staticStates[band * sides * 2U + side * 2U + 1U] = value;
+                        }
+                    states = staticStates.data();
+                    // 宽波段值不是朗伯分谱状态，不做方向换算（水面、Hapke 背景）。
+                    imageScene.surfaces.clear();
+                    imageScene.surfaceSlot.clear();
+                    imageScene.hapkeTable.clear();
+                }
+                facetimage::Request request;
+                request.states = states;
+                request.bandCount = bandCount;
+                for (size_t band = 0; band < parameters.wavelengths.size(); ++band) {
+                    const FacetRtBandLight light = facetRtBandLight(scene, parameters, band);
+                    request.bandThermal.push_back(light.thermal ? 1U : 0U);
+                    request.beam.push_back(light.beam * light.scale);
+                }
+                if (!imageScene.surfaces.empty() || !imageScene.microwaveMaterials.empty()) {
+                    // FacetRT 的图像状态用材质的受光/阴影温度（makeSpectralOptics）。
+                    request.sideTemperature.resize(size_t(scene.facetCount()) * 4U);
+                    for (uint32_t facet = 0; facet < scene.facetCount(); ++facet) {
+                        const SurfaceParameters& surface = surfaceForFacet(scene, facet);
+                        for (uint32_t side = 0; side < 2U; ++side) {
+                            request.sideTemperature[size_t(facet) * 4U + side * 2U] = surface.sunlitTemperature;
+                            request.sideTemperature[size_t(facet) * 4U + side * 2U + 1U] = surface.shadedTemperature;
+                        }
+                    }
+                }
+                request.windSpeed = kWaterRtWindSpeed;
+                request.sunZenith = scene.sunZenith;
+                request.sunAzimuth = scene.sunAzimuth;
+                request.time = -1.0f;
+                request.skyTemperature = parameters.skyTemperature;
+                FileIO io;
+                facetimage::State state;
+                const facetimage::Result images = facetimage::writeImages(
+                    settings, imageScene, request, std::filesystem::path(resultFile).parent_path().string(), io,
+                    facetImageGpu(result.gpuModel.get(), imageScene), state);
+                reportFacetImages(images, "facetrt");
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "facetrt: warning: sensor images were not written (" << error.what() << ")\n";
+        }
+    }
+    // 配置级激光雷达 / 毫米波雷达（与 sensor.image 无关；未启用时直接返回）。
+    if (inputExtension == ".json") {
+        try {
+            const ProjectJson project = ProjectJson::load(input.string(), "facetrt");
+            // FacetRT 没有 run index（products 清单），产品文件仅在标准输出逐个报告；返回值不登记。
+            (void)runFacetActiveSensors(project, scene, nullptr, std::filesystem::path(resultFile).parent_path(), "facetrt");
+        } catch (const std::exception& error) {
+            std::cerr << "facetrt: warning: LiDAR/mmWave were not simulated (" << error.what() << ")\n";
+        }
+    }
+    result.gpuModel.reset();
     printFacetStages("facetrt", requestedBackend, execution);
     std::cout << "RESULT\t" << resultFile << std::endl;
     return 0;
@@ -6157,7 +6785,7 @@ try {
     };
     FacetRunIndex runIndex{outputDirectory / "faceteb_run.json", {
         {"kind", "faceteb-run"}, {"schemaVersion", 1}, {"status", "running"},
-        {"startedAt", utcTimestamp()}, {"input", inputPath},
+        {"startedAt", utcTimestamp()}, {"input", jsonUtf8(inputPath)},  // A1-1：inputPath 是本地代码页
         {"maxUnconvergedFraction", maxUnconvergedFraction},
         {"requested", {{"startNode", startNode}, {"endNodeExclusive", endNode}}},
         {"convergence", {{"temperatureTolerance_K", temperatureTolerance},
@@ -6209,10 +6837,20 @@ try {
         facetRTParametersFromInput(xml, input);
     const ShortwaveSpectrum configuredShortwaveSpectrum = loadShortwaveSpectrum(
         xml, input, directShortwaveFraction);
-    // light.diffuseFractionMode: fixed keeps the spectrum above for every
-    // node; erbs rescales fraction-1 shapes per node (shortwave_split.h).
-    const int diffuseFractionMode = shortwave_split::parseMode(
-        trim(firstXmlTag(xml, "diffuseFractionMode")));
+    // A2-1：与 VoxelEB（fileio.cpp:1335-1347）统一：先查新标签 diffuseSplit，再查旧标签
+    // diffuseFractionMode；都没有时默认 erbs，未知取值写 warning 并回退 erbs。
+    int diffuseFractionMode = stream::unified::optionCode(stream::unified::DiffuseSplit::erbs);
+    for (const char* tag : {"diffuseSplit", "diffuseFractionMode"}) {
+        const std::string raw = trim(firstXmlTag(xml, tag));
+        if (raw.empty()) continue;
+        const auto parsed = stream::unified::parseOption<stream::unified::DiffuseSplit>(raw);
+        if (parsed.fellBack) {
+            std::cerr << "faceteb: warning: <" << tag << "> = \"" << raw
+                      << "\" is not erbs or fixed; using erbs\n";
+        }
+        diffuseFractionMode = stream::unified::optionCode(parsed.value);
+        break;
+    }
     ShortwaveSpectrum unitDirectSpectrum, unitDiffuseSpectrum;
     if (diffuseFractionMode == shortwave_split::kModeErbs) {
         unitDirectSpectrum = loadShortwaveSpectrum(xml, input, 1.0f);
@@ -6398,7 +7036,7 @@ try {
               << std::endl;
     const Backend requestedBackend = facetBackendFromInput(xml);
     // 步骤 4：构建面元之间的可见性图（半球方向离散）：后端为 cpu 直接用 CPU 光栅；
-    // 否则先用 GPU，auto 时 GPU 失败回退到 CPU。可见性图在所有时间节点间共用（几何不变）。
+    // 否则先用 GPU，失败时回退到 CPU。可见性图在所有时间节点间共用（几何不变）。
     facetvk::FacetrtVulkan model;
     CpuGraph cpuGraph;
     bool useCpuBackend = false;
@@ -6419,15 +7057,12 @@ try {
         }
     };
     ebSetupMs = milliseconds(ebProcessBegin, Clock::now());
-    std::string backendFallback; // 非空：auto 后端回退的原因，见下方 STREAM_ENGINE_BACKEND 行
+    std::string backendFallback;
     histream::facet::runBackend(requestedBackend, [&] {
-        if (requestedBackend == Backend::Auto) {
-            buildCpuBackend();
-            return;
-        }
         const StageTimer visibilityTimer(ebVisibilityMs);
         buildCpuBackend();
     }, [&] {
+        checkFacetGpuFault("eb-init");
         const auto gpuInitBegin = Clock::now();
         model.initialize(config, shaderDirectory);
         model.setGeometry(scene.vertices);
@@ -6437,66 +7072,13 @@ try {
         const StageTimer visibilityTimer(ebVisibilityMs);
         graph = model.buildVisibilityGraph(makeHemisphereDirections());
     }, [&](const std::exception& gpuError) {
-        std::cerr << "faceteb: GPU backend unavailable (" << gpuError.what()
+        std::cerr << "faceteb: warning: GPU backend unavailable (" << gpuError.what()
                   << "); falling back to retained CPU raster backend\n";
-        backendFallback = std::string("GPU backend unavailable (") + gpuError.what() + "); using the CPU raster backend";
+        // A1-1：异常文字可能含本地代码页路径，进 JSON 前转 UTF-8。
+        backendFallback = "GPU backend unavailable (" + jsonUtf8(gpuError.what()) + "); using the CPU raster backend";
     });
     std::cout << "PROGRESS\t10\t" << groundEscapeLog(graph) << std::endl;
-    // 以下几个 lambda 统一封装 CPU / GPU 两种后端：solveRadiation 迭代求解面元间多次散射
-    // （返回各面元两侧的辐射量），incidentRadiation 由解求入射辐照，computeSunlit 求受晒面积比例
-    // （CPU 栅格溢出时加深层数重试）。
-    const auto solveRadiation = [&](const std::vector<facetvk::SurfaceOptics>& optics,
-                                    float skyRadiosity,
-                                    uint32_t iterations,
-                                    float relaxation) {
-        const StageTimer timer(ebRadiationMs); ++ebRadiationCalls;
-        return useCpuBackend
-            ? solveCpu(cpuGraph, optics, [](int, const std::string&) {},
-                       skyRadiosity, iterations, relaxation)
-            : model.solve(optics, skyRadiosity, iterations, relaxation);
-    };
-    // Shortwave energy windows: visible windows (r+t ~ 0.1-0.2) converge in a
-    // handful of Jacobi sweeps, NIR windows need many more. On the GPU stop
-    // once the last sweep changes no side by more than 1e-5 of the window
-    // irradiance (error <= delta * w / (1 - w), i.e. <= 1e-4 relative for
-    // w = 0.9), checked every 8 sweeps, instead of always running 64.
-    const auto solveShortwaveWindow = [&](const std::vector<facetvk::SurfaceOptics>& optics,
-                                          float skyRadiosity,
-                                          float referenceIrradiance) {
-        if (useCpuBackend)
-            return solveRadiation(optics, skyRadiosity, kIterations, 1.0f);
-        const StageTimer timer(ebRadiationMs); ++ebRadiationCalls;
-        const float tolerance = std::max(1.0e-6f, 1.0e-5f * referenceIrradiance);
-        return model.solveAccelerated(optics, skyRadiosity, nullptr,
-                                      kIterations, 8U, tolerance, 1.0f);
-    };
-    const auto incidentRadiation = [&](const facetvk::SolveResult& solution,
-                                       const std::vector<facetvk::SurfaceOptics>& optics,
-                                       float skyRadiosity) {
-        const StageTimer timer(ebRadiationMs);
-        return useCpuBackend
-            ? incidentIrradianceCpu(cpuGraph, solution, optics, skyRadiosity)
-            : model.incidentIrradiance(solution, optics, skyRadiosity);
-    };
-    const auto computeSunlit = [&]() {
-        const StageTimer timer(ebSunlitMs); ++ebSunlitCalls;
-        for (;;) {
-            try {
-                std::vector<float> sunlit = useCpuBackend
-                    ? computeCpuSunlit(scene)
-                    : model.computeSunlitFraction(sunDirection(scene));
-                fillUnsampledSunlit(scene, sunlit);
-                return sunlit;
-            } catch (const std::exception& error) {
-                // Only the retained CPU rasterizer throws here; the GPU grows
-                // its own A-buffer and rebuilds the visibility graph.
-                if (!useCpuBackend || !isCpuRasterOverflow(error) ||
-                    !growCpuRasterLayers(scene)) throw;
-            }
-        }
-    };
-
-    // 步骤 5：选择能量平衡后端。STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu、含集总热质量，或 auto 且设备
+    // 步骤 5：选择能量平衡后端。STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu、含集总热质量，或设备
     // 不支持 GPU 能量内核时走 CPU 能量平衡（辐射仍可用 GPU）；否则用 GPU 能量内核。
     // STREAM_ENGINE_FACET_VALIDATE_ENERGY=1/2 在 GPU 能量下并行跑 CPU 影子计算做逐项对比（审计/普查）。
     const char* energyBackend = stream_engine::environment("STREAM_ENGINE_FACET_ENERGY_BACKEND");
@@ -6504,28 +7086,25 @@ try {
         [](const SurfaceParameters& s){return !s.lumpedGroup.empty();});
     if(hasLumpedThermal && startNode!=0)throw std::runtime_error("Lumped thermal runs must restore history from node zero");
     const bool cpuEnergyRequested = (energyBackend && std::string(energyBackend) == "cpu") || hasLumpedThermal;
-    // "auto" must not fail on a device without shaderFloat64 (or without
-    // energy.comp.spv): keep GPU radiation and run the CPU energy path, which
-    // STREAM_ENGINE_FACET_ENERGY_BACKEND=cpu already uses with GPU radiation.
-    const bool autoCpuEnergy = requestedBackend == Backend::Auto && !useCpuBackend &&
-        !cpuEnergyRequested && !model.supportsGpuEnergy();
-    if (autoCpuEnergy) {
-        std::cerr << "faceteb: GPU energy kernel unavailable (requires shaderFloat64 and energy.comp.spv); "
-                     "auto backend keeps GPU radiation and uses the CPU energy balance\n";
-        backendFallback = "GPU energy kernel unavailable; GPU radiation with the CPU energy balance";
+    // 只有能量核不可用时保留 GPU 辐射；集总热质量需要跨面元的体温求解。
+    const bool missingEnergy = !useCpuBackend && !cpuEnergyRequested && !model.supportsGpuEnergy();
+    if (missingEnergy || (!useCpuBackend && hasLumpedThermal)) {
+        backendFallback = std::string(missingEnergy ? "GPU energy kernel unavailable (requires shaderFloat64 and energy.comp.spv)"
+                                                    : "Lumped thermal requires CPU energy") +
+                          "; GPU radiation with the CPU energy balance";
+        std::cerr << "faceteb: warning: " << backendFallback << '\n';
     }
-    const bool cpuEnergy = cpuEnergyRequested || autoCpuEnergy;
-    const bool gpuEnergy = !useCpuBackend && !cpuEnergy && model.supportsGpuEnergy();
+    bool gpuEnergy = !useCpuBackend && !cpuEnergyRequested && !missingEnergy;
     const char* verifyEnergy = stream_engine::environment("STREAM_ENGINE_FACET_VALIDATE_ENERGY");
     // "1": strict audit, stops at the first CPU/GPU mismatch; "2": survey, runs to the
     // end and reports every mismatching (surface class, field) pair in the run index.
     const std::string verifyMode = verifyEnergy ? std::string(verifyEnergy) : std::string();
-    const bool shadowEnergy = gpuEnergy && (verifyMode == "1" || verifyMode == "2");
-    const bool shadowSurvey = shadowEnergy && verifyMode == "2";
+    const bool auditRequested = gpuEnergy && (verifyMode == "1" || verifyMode == "2");
+    const bool shadowSurvey = auditRequested && verifyMode == "2";
     // 收敛点切线敏感度（2026-11-27）：control.facetSensitivity（逗号分隔的参数名，环境变量
     // STREAM_ENGINE_FACET_SENSITIVITY 优先）。每个节点收敛后，从收敛态热启动，把参数乘以 (1 ± h) 各做
     // facetSensitivityIterations 次耦合迭代（两侧次数相同，基态残余漂移在中心差分中一阶抵消），
-    // 得到逐面侧 dY/d ln θ。只用 GPU 能量路径；不重建可见性图、不重算短波；节点间热历史冻结
+    // 得到逐面侧 dY/d ln θ。CPU 和 GPU 使用相同的扰动和输出布局；不重建可见性图、不重算短波；节点间热历史冻结
     // （上一节点状态取未扰动值）；稳定度修正开启时 1/L 冻结。参数槽见 energy.comp 的 P[]。
     // 参数槽见 energy.comp 的 P[]；ground.thermalConductivity 不在 P[] 里，而是按 λ(1 ± h) 重算地面侧的土壤
     // 柱响应，替换输入槽 I[7]、I[8]（方法 2：soilResponse 的斜率与截距；方法 1：储热系数 ∝ √λ）。
@@ -6561,10 +7140,6 @@ try {
     };
     std::map<std::string, ShadowMismatch> shadowMismatches;
     std::map<std::string, uint64_t> shadowClassFacets; // facets audited per surface class
-    if (!useCpuBackend && !cpuEnergy && !gpuEnergy)
-        throw std::runtime_error("GPU FacetEB energy requires shaderFloat64 and energy.comp.spv; select the CPU or auto backend");
-    if (!sensitivityParameters.empty() && !gpuEnergy)
-        throw std::runtime_error("control.facetSensitivity requires the GPU FacetEB energy path");
     if (!sensitivityParameters.empty()) {
         ProjectJson::Json names = ProjectJson::Json::array();
         for (const auto& parameter : sensitivityParameters) names.push_back(parameter.name);
@@ -6578,21 +7153,101 @@ try {
                                                  "netRadiation", "sunlitTemperature", "shadedTemperature"})},
             {"layout", "[parameter][surface side][field], float32 little endian"}};
     }
-    auto execution = facetRadiationStages(!useCpuBackend, graph.visibilityBackend, graph.graphBuild);
-    execution.update(ProjectJson::Json{
-        {"incidentIrradiance", !useCpuBackend && model.supportsGpuIncident() ? "gpu" : "cpu"},
-        {"leafPhysiology", gpuEnergy ? "gpu" : "cpu"},
-        {"energyBalance", gpuEnergy ? "gpu" : "cpu"},
-        {"temperatureUpdate", gpuEnergy ? "gpu" : "cpu"},
-        {"iterativeStateDeviceResident", gpuEnergy},
-        {"soilColumnPreparation", "cpu once per node"}, {"stabilityAggregation", "cpu when enabled"}});
-    runIndex.value["execution"] = execution;
-    // 机器可读的实际后端（2026-12-05）：服务端写进运行清单，auto 回退时提示用户。
-    std::cout << "STREAM_ENGINE_BACKEND\t" << ProjectJson::Json{
-        {"requested", histream::facet::backendName(requestedBackend)},
-        {"kind", useCpuBackend ? "cpu" : "gpu"},
-        {"radiation", useCpuBackend ? "cpu" : "gpu"}, {"energy", gpuEnergy ? "gpu" : "cpu"},
-        {"fallback", backendFallback}}.dump() << std::endl;
+    // 记录每次切换；服务端的后端跟踪器取最后一条，历史保留在运行索引。
+    const auto reportBackend = [&] {
+        auto& execution = runIndex.value["execution"];
+        execution.update(facetRadiationStages(!useCpuBackend, graph.visibilityBackend, graph.graphBuild));
+        execution.update(ProjectJson::Json{
+            {"incidentIrradiance", !useCpuBackend && model.supportsGpuIncident() ? "gpu" : "cpu"},
+            {"leafPhysiology", gpuEnergy ? "gpu" : "cpu"}, {"energyBalance", gpuEnergy ? "gpu" : "cpu"},
+            {"temperatureUpdate", gpuEnergy ? "gpu" : "cpu"}, {"iterativeStateDeviceResident", gpuEnergy},
+            {"soilColumnPreparation", "cpu once per node"}, {"stabilityAggregation", "cpu when enabled"}});
+        if (hasLumpedThermal)
+            execution["lumpedThermal"] = useCpuBackend
+                ? "CPU implicit internal nodes + surface EB; CPU coupled radiation"
+                : "CPU implicit internal nodes + surface EB; GPU coupled radiation";
+        if (!backendFallback.empty()) execution["fallback"] = backendFallback;
+        std::cout << "STREAM_ENGINE_BACKEND\t" << jsonDump(ProjectJson::Json{
+            {"requested", histream::facet::backendName(requestedBackend)}, {"kind", useCpuBackend ? "cpu" : "gpu"},
+            {"radiation", useCpuBackend ? "cpu" : "gpu"}, {"energy", gpuEnergy ? "gpu" : "cpu"},
+            {"fallback", backendFallback}}) << std::endl;  // A1-1：编码兜底
+    };
+    reportBackend();
+    int activeNode = -1;
+    const auto switchToCpu = [&](const char* stage, const std::exception& failure) {
+        const auto previous = runIndex.value["execution"];
+        // A1-1：异常文字可能含本地代码页路径，进 JSON（backendFallback / backendHistory）前转 UTF-8。
+        const std::string failureText = jsonUtf8(failure.what());
+        const std::string reason = std::string(stage) + " GPU failure at node " + std::to_string(activeNode) +
+                                   " (" + failureText + "); using CPU for this and subsequent stages";
+        std::cerr << "faceteb: warning: " << reason << '\n';
+        const StageTimer timer(ebVisibilityMs);
+        buildCpuBackend();
+        gpuEnergy = false;
+        if (!backendFallback.empty()) backendFallback += "; ";
+        backendFallback += reason;
+        runIndex.value["backendHistory"].push_back({{"node", activeNode}, {"stage", stage}, {"reason", failureText}, {"before", previous}});
+        runIndex.value["quality"] = facetVisibilityQuality(graph);
+        reportBackend();
+        runIndex.writeOrWarn();
+    };
+    // 以下几个 lambda 统一封装 CPU / GPU 两种后端：solveRadiation 迭代求解面元间多次散射
+    // （返回各面元两侧的辐射量），incidentRadiation 由解求入射辐照，computeSunlit 求受晒面积比例
+    // （CPU 栅格溢出时加深层数重试）。
+    const auto solveRadiation = [&](const std::vector<facetvk::SurfaceOptics>& optics,
+                                    float skyRadiosity,
+                                    uint32_t iterations,
+                                    float relaxation) {
+        const StageTimer timer(ebRadiationMs); ++ebRadiationCalls;
+        if (!useCpuBackend) try {
+            return model.solve(optics, skyRadiosity, iterations, relaxation);
+        } catch (const std::exception& error) { switchToCpu("radiation", error); }
+        return solveCpu(cpuGraph, optics, [](int, const std::string&) {}, skyRadiosity, iterations, relaxation);
+    };
+    // Shortwave energy windows: visible windows (r+t ~ 0.1-0.2) converge in a
+    // handful of Jacobi sweeps, NIR windows need many more. On the GPU stop
+    // once the last sweep changes no side by more than 1e-5 of the window
+    // irradiance (error <= delta * w / (1 - w), i.e. <= 1e-4 relative for
+    // w = 0.9), checked every 8 sweeps, instead of always running 64.
+    const auto solveShortwaveWindow = [&](const std::vector<facetvk::SurfaceOptics>& optics,
+                                          float skyRadiosity,
+                                          float referenceIrradiance) {
+        if (useCpuBackend)
+            return solveRadiation(optics, skyRadiosity, kIterations, 1.0f);
+        const StageTimer timer(ebRadiationMs); ++ebRadiationCalls;
+        const float tolerance = std::max(1.0e-6f, 1.0e-5f * referenceIrradiance);
+        try {
+            checkFacetGpuFault("eb-shortwave", activeNode - startNode + 1);
+            return model.solveAccelerated(optics, skyRadiosity, nullptr, kIterations, 8U, tolerance, 1.0f);
+        } catch (const std::exception& error) { switchToCpu("shortwave", error); }
+        return solveCpu(cpuGraph, optics, [](int, const std::string&) {}, skyRadiosity, kIterations, 1.0f);
+    };
+    const auto incidentRadiation = [&](const facetvk::SolveResult& solution,
+                                       const std::vector<facetvk::SurfaceOptics>& optics,
+                                       float skyRadiosity) {
+        const StageTimer timer(ebRadiationMs);
+        if (!useCpuBackend) try {
+            return model.incidentIrradiance(solution, optics, skyRadiosity);
+        } catch (const std::exception& error) { switchToCpu("incident", error); }
+        return incidentIrradianceCpu(cpuGraph, solution, optics, skyRadiosity);
+    };
+    const auto computeSunlit = [&]() {
+        const StageTimer timer(ebSunlitMs); ++ebSunlitCalls;
+        for (;;) {
+            try {
+                if (!useCpuBackend) checkFacetGpuFault("eb-sunlit", activeNode - startNode + 1);
+                std::vector<float> sunlit = useCpuBackend
+                    ? computeCpuSunlit(scene)
+                    : model.computeSunlitFraction(sunDirection(scene));
+                fillUnsampledSunlit(scene, sunlit);
+                return sunlit;
+            } catch (const std::exception& error) {
+                if (!useCpuBackend) switchToCpu("sunlit", error);
+                else if (!isCpuRasterOverflow(error) || !growCpuRasterLayers(scene)) throw;
+            }
+        }
+    };
+
     // Small quality summary for the server warning: receiving sides without a visibility sample are
     // treated as open sky (sub-pixel facets).
     runIndex.value["quality"] = facetVisibilityQuality(graph);
@@ -6723,11 +7378,6 @@ try {
     for(uint32_t f=0;f<scene.facetCount();++f)if(lumpedFacet[f]>=0) {
         const auto& b=lumpedBodies[size_t(lumpedFacet[f])];
         lumpedConductanceDensity[f]=b.p.conductanceWPerK*surfaceForFacet(scene,f).lumpedWeight/b.weightedArea;
-    }
-    if (hasLumpedThermal) {
-        runIndex.value["execution"]["lumpedThermal"] = useCpuBackend
-            ? "CPU implicit internal nodes + surface EB; CPU coupled radiation"
-            : "CPU implicit internal nodes + surface EB; GPU coupled radiation";
     }
     // Sunlit/shaded thermal history across nodes. "remap" (default) moves the
     // area whose state changed together with its stored heat; "legacy" keeps
@@ -7125,6 +7775,40 @@ try {
     // 先写 components.bin：每个面元一字节的输出分量编号（地面固定为 1，对象面元取材质 outputComponent）。
     const std::filesystem::path stepDirectory = outputDirectory / ".facet_steps";
     std::filesystem::create_directories(stepDirectory);
+    // 传感器成像（2026-12-11，从服务端 JS 迁入引擎）：每个节点在引擎内逐视角渲染（GPU → 失败回退 CPU）并写
+    // T=<时间>_VZA=…_f.tif 与 result_statistics_faceteb.csv。配置只读一次；GPU 一旦失败，后续节点都用 CPU。
+    // 成像失败只写 warning，节点结果照常提交（健壮优先）。
+    {
+        std::error_code staleWater;
+        std::filesystem::remove(facetWaterOpticsPath(resultFile), staleWater);  // 旧版出图旁路，已不再使用
+    }
+    std::unique_ptr<facetimage::Settings> imageSettings;
+    std::unique_ptr<facetimage::SceneData> imageScene;
+    facetimage::State imageState;
+    FileIO imageIo;
+    std::vector<std::string> imageWarnings;
+    std::string imageBackends;
+    size_t imageFiles = 0;
+    bool imagesDisabled = false;  // 工程 sensor.image = false：不出图，也不需要给服务端留节点文件
+    try {
+        std::string inputExtension = input.extension().string();
+        std::transform(inputExtension.begin(), inputExtension.end(), inputExtension.begin(),
+                       [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+        if (inputExtension == ".json") {
+            const ProjectJson project = ProjectJson::load(input.string(), "faceteb");
+            auto settings = std::make_unique<facetimage::Settings>(
+                facetimage::readSettings(project, true, radiativeParameters.wavelengths));
+            imagesDisabled = !settings->enabled;
+            if (settings->enabled) {
+                imageScene = std::make_unique<facetimage::SceneData>(
+                    facetImageScene(scene, radiativeParameters, true, project));
+                imageSettings = std::move(settings);
+            }
+        }
+    } catch (const std::exception& error) {
+        imageWarnings.push_back("sensor images are disabled: " + jsonUtf8(error.what()));  // A1-1：转 UTF-8 后进 JSON
+        std::cerr << "faceteb: warning: " << imageWarnings.back() << '\n';
+    }
     // Shared classification, in exactly the same order as geometry and node records.
     {
         std::ofstream components(stepDirectory / "components.bin", std::ios::binary | std::ios::trunc);
@@ -7214,7 +7898,17 @@ try {
     std::string nodeLoopError;
     int failedNode = -1;
     ProjectJson::Json sensitivityFailures = ProjectJson::Json::array();
+    // A1-5（2026-12-14）：已用过的时间标签。timeToken 只精确到分钟，子分钟步长或气象时间重复时
+    // energy_T=<token>.bin 等节点产品会互相覆盖；重复时追加 "_n<节点号>"（首次出现的格式不变）。
+    std::unordered_set<std::string> usedTimeTokens;
+    // A2-3（2026-12-14）：CPU 能量平衡中叶片叶温/气孔求根抛异常的次数（面元×状态×求值，原子累加，
+    // 并行区内捕获）与本节点出过错的叶片面元标记（每个面元只由处理它的那个工作线程写，无竞争）。
+    std::atomic<std::uint64_t> leafSolveFailures{0};
+    std::uint64_t leafSolveFailuresReported = 0;   // 已在前面节点汇总过的次数
+    std::uint64_t leafSolveFailedFacetTotal = 0;   // 各节点失败面元数之和（运行摘要）
+    std::vector<std::uint8_t> leafSolveFailedFacet(scene.facetCount(), std::uint8_t{0});
     for (int node = startNode; node < endNode; ++node) try {
+        activeNode = node;
         const auto nodeBegin = Clock::now();
         auto shortwaveDone = nodeBegin;
         auto couplingDone = nodeBegin;
@@ -7225,7 +7919,16 @@ try {
         for(const auto& b:lumpedBodies)previousLumpedK.push_back(b.temperatureK);
         const MeteoStep& meteo = meteorology[static_cast<size_t>(node)];
         updateSolarPosition(meteo);
-        const std::string token = timeToken(meteo.julianTime);
+        std::string token = timeToken(meteo.julianTime);
+        // A1-5：标签与前面节点重复（子分钟步长或气象时间重复）时追加节点号，避免节点产品互相覆盖、products 重名。
+        if (!usedTimeTokens.insert(token).second) {
+            const std::string repeated = token;
+            token += "_n" + std::to_string(node);
+            usedTimeTokens.insert(token);
+            std::cerr << "faceteb: warning: node " << node << " time label " << repeated
+                      << " repeats an earlier node (sub-minute step or repeated meteorology time); its products use "
+                      << token << '\n';
+        }
         {
         // All per-node output/solver scratch arrays die before image export.
         std::vector<float> sunlit = computeSunlit();
@@ -7241,6 +7944,17 @@ try {
             }
             graph = activeGraph;
             runIndex.value["quality"] = facetVisibilityQuality(graph);
+            // 受光计算可能因光栅溢出而重建可见性图；其附带的能量资源不一定能再次分配。
+            if (gpuEnergy && !model.supportsGpuEnergy()) {
+                gpuEnergy = false;
+                backendFallback = "GPU energy unavailable after visibility rebuild at node " + std::to_string(node) +
+                                  "; keeping GPU radiation with CPU energy";
+                std::cerr << "faceteb: warning: " << backendFallback << '\n';
+                runIndex.value["backendHistory"].push_back({{"node", node}, {"stage", "visibility"},
+                    {"reason", backendFallback}, {"before", runIndex.value["execution"]}});
+                reportBackend();
+                runIndex.writeOrWarn();
+            }
         }
 
         if (node == startNode) {
@@ -7406,7 +8120,8 @@ try {
         // 步骤 10：土壤方法 2（多层剖面）：首节点用上一状态表面温度均匀初始化剖面与底边界温度；
         // 每节点按剖面、底边界温度、热导率、体积热容（比热×密度）和 dTime 求各状态的土壤响应 soilResponse，
         // 供后面的表面能量平衡使用。
-        std::array<std::vector<facetphysics::SoilResponse>, 2> soilResponses{
+        using SoilResponses = std::array<std::vector<facetphysics::SoilResponse>, 2>;
+        SoilResponses soilResponses{
             std::vector<facetphysics::SoilResponse>(groundSides), std::vector<facetphysics::SoilResponse>(groundSides)};
         for (size_t g = 0; g < groundSides; ++g) {
             const size_t side = firstGroundSide + g;
@@ -7927,20 +8642,25 @@ try {
         // 显热、潜热、储热、光伏发电及其对温度的斜率，写入 stateFlux，并混合成输出通量。
         // 输入：longwaveOptics（每侧 ρ/τ）、longwaveIncident（每侧入射长波，W m-2）。
         // 步骤：1 集总体温度 → 2 每侧辐射净通量 → 3 并行逐面元通量（物体/地面两类）→ 4 受光比例混合。
-        const auto evaluateEnergyFluxes =
+        struct Perturbation {
+            float vcmax = 1, ballBerry = 1, resistance = 1, thermal = 1;
+        };
+        const auto evaluateFluxState =
             [&](const std::vector<facetvk::SurfaceOptics>& longwaveOptics,
-                const std::vector<float>& longwaveIncident) {
+                const std::vector<float>& longwaveIncident, const decltype(stateTemperature)& temperatures,
+                decltype(stateFlux)& fluxes, decltype(lumpedBodies)& bodies, const SoilResponses& responses,
+                const Perturbation* change) {
                 // 步骤 1：集总体（lumpedBodies，如车辆舱体/船体热容）：用其面元的面积×权重加权表面温度，
                 // 解集总体核心温度（solveLumpedCore），其结果在步骤 3 以内部传热项耦合回面元。
-                if(!lumpedBodies.empty()) {
-                    std::vector<double> weighted(lumpedBodies.size(),0);
+                if(!bodies.empty()) {
+                    std::vector<double> weighted(bodies.size(),0);
                     for(uint32_t f=0;f<scene.facetCount();++f)if(lumpedFacet[f]>=0) {
                         const size_t side=size_t(f)*2;const double sun=sunlitPart[side];
-                        const double skin=sun*stateTemperature[0][side]+(1-sun)*stateTemperature[1][side];
+                        const double skin=sun*temperatures[0][side]+(1-sun)*temperatures[1][side];
                         weighted[size_t(lumpedFacet[f])]+=facetAreas[f]*surfaceForFacet(scene,f).lumpedWeight*skin;
                     }
-                    for(size_t i=0;i<lumpedBodies.size();++i) {
-                        auto& b=lumpedBodies[i];
+                    for(size_t i=0;i<bodies.size();++i) {
+                        auto& b=bodies[i];
                         b.step=facetphysics::solveLumpedCore(b.p,previousLumpedK[i],weighted[i]/b.weightedArea,
                             airTemperature,dTime,lumpedPreviousSeconds);
                         b.temperatureK=b.step.temperatureK;
@@ -7950,9 +8670,9 @@ try {
                 // T 限幅在 [1, 1000] K；受光态的直射短波按受光比例放大（见 stateValue）。
                 std::vector<float> radiativeNet(surfaceCount);
                 for (int state = 0; state < 2; ++state) {
-                    const std::vector<float>& T = stateTemperature[state];
+                    const std::vector<float>& T = temperatures[state];
                     const std::vector<float>& previousT = previousStateTemperature[state];
-                    StateFluxes& flux = stateFlux[state];
+                    StateFluxes& flux = fluxes[state];
                     parallelRanges(surfaceCount, 4096U, [&](size_t begin, size_t end) {
                     for (size_t side = begin; side < end; ++side) {
                         const float emissivity = std::clamp(
@@ -8082,13 +8802,18 @@ try {
                                 };
                                 // 2026-12-08 公式统一（规范 §1.13）：叶面湿度与叶面 CO2 在 Ball–Berry 求解内部自洽（共用库
                                 // ballBerrySolve，gb = 叶片整条交换阻抗的倒数），目标阻抗只依赖叶温；外层 ln r_s 二分与叶温根不变。
+                                auto leaf = surface.leaf;
+                                if (change) {
+                                    leaf.vcmax25 *= change->vcmax;
+                                    leaf.ballBerrySlope *= change->ballBerry;
+                                }
                                 const auto physiology = [&](double t, double /*resistance*/) {
                                     const float saturation = saturationVaporPressure(static_cast<float>(t));
                                     return vegetationTemperatureMethod == 0
-                                        ? leafStomatalResistance(surface.leaf, static_cast<float>(t), statePar,
+                                        ? leafStomatalResistance(leaf, static_cast<float>(t), statePar,
                                             meteo.vaporPressure, saturation, airPressure, relativeDepth, carbonDioxide, airDensity,
                                             aerodynamics.leafResistance)
-                                        : facetbio::farquhar(surface.leaf, t, statePar, std::max(0.0f, meteo.vaporPressure), saturation,
+                                        : facetbio::farquhar(leaf, t, statePar, std::max(0.0f, meteo.vaporPressure), saturation,
                                             airPressure, relativeDepth, carbonDioxide, airDensity, aerodynamics.leafResistance).resistance;
                                 };
                                 const auto thermal = [&](double resistance) {
@@ -8110,9 +8835,26 @@ try {
                                 // CPU/GPU 审计时可强加气孔阻抗（只解叶温）；正常情况联立求解 (T, rs)。
                                 const float imposedResistance = auditLeafResistance
                                     ? (*auditLeafResistance)[size_t(state) * surfaceCount + side0] : 0.0f;
-                                const auto coupled = imposedResistance > 0.0f
-                                    ? facetphysics::LeafState{thermal(imposedResistance), double(imposedResistance)}
-                                    : facetphysics::coupledLeaf(thermal, physiology);
+                                // A2-3（2026-12-14）：叶温/气孔求根（temperatureRoot、coupledLeaf、stomatalRoot、farquhar）
+                                // 遇非有限值会抛异常；原来异常穿出并行区让整次运行中止。现在在本面元处捕获（必须在并行
+                                // 区内捕获）并降级：气孔阻抗取上一轮迭代本面元的值（无有效值则闭气孔 625000 s m-1，即
+                                // coupledLeaf 的上界；审计强加阻抗时取强加值），叶温保持当前值（温度步长 0），潜热按该阻抗
+                                // 在当前叶温下计算。失败次数原子计数、标记面元，节点末汇总 warning 并记入运行索引。
+                                // 求根成功的面元走与原来完全相同的表达式，结果逐位不变。
+                                bool leafSolved = true;
+                                facetphysics::LeafState coupled{double(T[side0]), 625000.0};
+                                try {
+                                    coupled = imposedResistance > 0.0f
+                                        ? facetphysics::LeafState{thermal(imposedResistance), double(imposedResistance)}
+                                        : facetphysics::coupledLeaf(thermal, physiology);
+                                } catch (const std::exception&) {
+                                    leafSolved = false;
+                                    const float previousResistance = flux.leafResistance[side0];
+                                    coupled.temperature = double(T[side0]);
+                                    coupled.resistance = imposedResistance > 0.0f ? double(imposedResistance)
+                                        : previousResistance >= 1.0f && previousResistance <= 625000.0f ? double(previousResistance)
+                                        : 625000.0;
+                                }
                                 flux.leafResistance[side0] = static_cast<float>(coupled.resistance);
                                 // All unknowns are re-solved at every outer radiation step. Relax
                                 // temperature towards the joint root, never freeze the physiology.
@@ -8121,8 +8863,22 @@ try {
                                 facetLatentHeat = latent(T[side0], coupled.resistance);
                                 facetLatentHeatSlope = latentHeatFluxDerivative(T[side0], airDensity, airPressure,
                                     meteo.vaporPressure, aerodynamics.leafResistance, static_cast<float>(coupled.resistance));
-                                flux.stomatalMismatch[side0] = static_cast<float>(std::abs(std::log(
-                                    coupled.resistance / physiology(T[side0], coupled.resistance))));
+                                if (!leafSolved && !(std::isfinite(facetLatentHeat) && std::isfinite(facetLatentHeatSlope))) {
+                                    facetLatentHeat = 0.0f;       // A2-3：降级时潜热也非有限（输入本身坏了）则不计潜热
+                                    facetLatentHeatSlope = 0.0f;
+                                }
+                                // 失配只是诊断量（stomatalMismatchDiagnosticOnly）：生理模型在此再抛异常时记 0 并按失败计数。
+                                try {
+                                    flux.stomatalMismatch[side0] = static_cast<float>(std::abs(std::log(
+                                        coupled.resistance / physiology(T[side0], coupled.resistance))));
+                                } catch (const std::exception&) {
+                                    leafSolved = false;
+                                    flux.stomatalMismatch[side0] = 0.0f;
+                                }
+                                if (!leafSolved) {
+                                    leafSolveFailures.fetch_add(1, std::memory_order_relaxed);
+                                    leafSolveFailedFacet[facet] = std::uint8_t{1};  // 本面元只由当前线程处理，无数据竞争
+                                }
                             }
                             // 把本面元的通量写入两侧（两侧相同）；有集总体时叠加内部传热 G·(T_body - T) 与斜率 G。
                             for (uint32_t localSide = 0;
@@ -8138,7 +8894,7 @@ try {
                                 flux.storage[side] = facetStorageHeat;
                                 flux.storageSlope[side] = facetStorageSlope;
                                 if(lumpedFacet[facet]>=0) {
-                                    const auto& b=lumpedBodies[size_t(lumpedFacet[facet])];
+                                    const auto& b=bodies[size_t(lumpedFacet[facet])];
                                     flux.internal[side]=float(lumpedConductanceDensity[facet]*(b.temperatureK-T[side]));
                                     flux.internalSlope[side]=float(lumpedConductanceDensity[facet]);
                                 }
@@ -8176,18 +8932,19 @@ try {
                                 flux.net[side] = radiativeNet[side];
                                 flux.sensible[side] = groundConductance * (T[side] - groundReference);
                                 flux.sensibleSlope[side] = groundConductance;
+                                const float resistance = change ? surface.surfaceResistance * change->resistance : surface.surfaceResistance;
                                 flux.latent[side] =
                                     latentHeatFlux(
                                         T[side], airDensity,
                                         airPressure, meteo.vaporPressure,
                                         groundResistance,
-                                        surface.surfaceResistance);
+                                         resistance);
                                 flux.latentSlope[side] =
                                     latentHeatFluxDerivative(
                                         T[side], airDensity,
                                         airPressure, meteo.vaporPressure,
                                         groundResistance,
-                                        surface.surfaceResistance);
+                                         resistance);
                                 if (surface.soilTemperatureMethod == 0) {
                                     flux.storageSlope[side] = 0.0f;
                                     flux.storage[side] = 0.35f * radiativeNet[side];
@@ -8198,6 +8955,7 @@ try {
                                     // Sunlit and shaded soil keep separate histories (SCOPE).
                                     const float* history = soilHistory[state].data() + side * kSoilHistory;
                                     flux.storageSlope[side] = soilStorageCoefficient(surface, dTime);
+                                    if (change) flux.storageSlope[side] *= std::sqrt(change->thermal);
                                     double weightedChange = T[side] - history[0];
                                     for (size_t step = 1; step < kSoilHistory; ++step) {
                                         weightedChange += (history[step - 1] - history[step]) *
@@ -8208,7 +8966,7 @@ try {
                                     flux.storage[side] = flux.storageSlope[side] *
                                         static_cast<float>(weightedChange);
                                 } else {
-                                    const auto& soil = soilResponses[state][side - firstGroundSide];
+                                    const auto& soil = responses[state][side - firstGroundSide];
                                     flux.storageSlope[side] = static_cast<float>(soil.fluxSlope());
                                     flux.storage[side] = static_cast<float>(soil.flux(T[side]));
                                 }
@@ -8217,6 +8975,9 @@ try {
                     }
                     });
                 }
+            };
+        const auto evaluateEnergyFluxes = [&](const auto& optics, const auto& incident) {
+                evaluateFluxState(optics, incident, stateTemperature, stateFlux, lumpedBodies, soilResponses, nullptr);
                 // 步骤 4：按受光比例 sunlitPart 把受光/阴影两态的通量混合成每侧的输出通量。
                 parallelRanges(surfaceCount, 4096U, [&](size_t begin, size_t end) {
                 for (size_t side = begin; side < end; ++side) {
@@ -8342,13 +9103,154 @@ try {
             failingEnergyFacets = countFailingEnergyFacets();
         };
 
+        const auto advanceTemperature = [&](decltype(stateTemperature)& temperatures, const decltype(stateFlux)& fluxes,
+                                            const std::vector<facetvk::SurfaceOptics>& longwaveOptics) {
+            const float stepRelaxation = temperatureRelaxation;
+
+            float deltaMax = 0.0f;
+            for (int state = 0; state < 2; ++state)
+            {
+                std::vector<float> &T = temperatures[state];
+                const StateFluxes &flux = fluxes[state];
+                for (uint32_t facet = 0; facet < scene.facetCount(); ++facet)
+                {
+                    const size_t side0 = static_cast<size_t>(facet) * 2U;
+                    const bool object = facet < scene.leafFacetCount;
+                    for (size_t side = side0; side < side0 + (object ? 1U : 2U); ++side)
+                    {
+                        const float emissivity =
+                            std::clamp(1.0f - longwaveOptics[side].reflectance - longwaveOptics[side].transmittance,
+                                       0.0f, 1.0f);
+                        const float residual = flux.net[side] + flux.internal[side] + flux.source[side] - flux.sensible[side] - flux.latent[side] -
+                                               flux.storage[side] - (object ? flux.photovoltaic[side] : 0.0f);
+                        const float derivative =
+                            facetphysics::facetRadiativeResponse(radiatingFaces(facet), emissivity, T[side]) +
+                            flux.sensibleSlope[side] + flux.latentSlope[side] + flux.storageSlope[side] + flux.internalSlope[side] +
+                            (object ? flux.photovoltaicSlope[side] : 0.0f);
+                        // 阻尼牛顿更新：ΔT = 残差 / max(1, 斜率)，单步限幅 ±5 K；候选温度限幅在 [175 K, 上限]，
+                        // 上限默认 380 K（2026-11-28 前为 [220, 360] K），集总体表面用其 lumpedMaxSurfaceK。叶片直接采用联立求解的 temperatureStep，
+                        // 其余按 temperatureRelaxation 松弛。物体面元两侧同温；地面朝下一侧复制朝上一侧。
+                        const float maximumSurfaceK=lumpedFacet[facet]>=0
+                            ? float(surfaceForFacet(scene,facet).lumpedMaxSurfaceK) : kSurfaceTemperatureMax;
+                        const float candidate =
+                            std::clamp(T[side] + std::clamp(residual / std::max(1.0f, derivative), -5.0f, 5.0f),
+                                       kSurfaceTemperatureMin, maximumSurfaceK);
+                        const float updated = T[side] + (object && surfaceForFacet(scene, facet).vegetation
+                                                             ? flux.temperatureStep[side]
+                                                             : stepRelaxation * (candidate - T[side]));
+                        deltaMax = std::max(deltaMax, std::abs(updated - T[side]));
+                        T[side] = updated;
+                        if (object)
+                            T[side0 + 1U] = updated;
+                    }
+                    if (!object) {
+                        const size_t down = side0 + groundDownSide(facet);
+                        T[down] = T[down ^ 1U];
+                    }
+                }
+            }
+            return deltaMax;
+        };
+        const auto matchesSensitivity = [&](const SensitivityParameter& parameter, uint32_t facet) {
+            if (parameter.leaf) return facet < scene.leafFacetCount && surfaceForFacet(scene, facet).vegetation;
+            if (facet < scene.leafFacetCount) return false;
+            const int method = surfaceForFacet(scene, facet).soilTemperatureMethod;
+            return !parameter.soilConductivity || method == 1 || method == 2;
+        };
+        const auto perturbedSoil = [&](int state, size_t g, const SurfaceParameters& soil, float factor) {
+            return facetphysics::soilResponse(soilProfiles[state][g], soilBottomTemperature[g], soil.thermalConductivity * factor,
+                                              soil.specificHeat * soil.density, dTime, soilBottomFixed);
+        };
+        // 两条路径共享差分、面积加权、产品格式及故障隔离。每次正负扰动从同一收敛态开始。
+        const auto writeSensitivity = [&](const char* backend, auto&& evaluate) {
+            if (sensitivityParameters.empty() || nodeConvergence() == stream_engine::EnergyConvergence::Aborted) return;
+            try {
+                const auto sensitivityStart = Clock::now();
+                const size_t records = sensitivityParameters.size() * surfaceCount * 7U;
+                std::vector<float> derivative(records, 0.0f);
+                // 与过程文件 faceteb_T=*.bin 同一记录：潜热、显热、表面热通量、温度、净辐射、受光/阴影部分温度。
+                const auto record = [&](const facetvk::EnergySnapshot& state, size_t side, float* out) {
+                    const float w = sunlitPart[side];
+                    const size_t sunlitIndex = side * 12U, shadedIndex = (surfaceCount + side) * 12U;
+                    const auto mix = [&](size_t field) {
+                        return w * state.fluxes[sunlitIndex + field] + (1.0f - w) * state.fluxes[shadedIndex + field];
+                    };
+                    const float t0 = state.temperatures[side], t1 = state.temperatures[surfaceCount + side];
+                    out[0] = mix(3); out[1] = mix(1); out[2] = mix(5);
+                    out[3] = w * t0 + (1.0f - w) * t1; out[4] = mix(0); out[5] = t0; out[6] = t1;
+                };
+                ProjectJson::Json perParameter = ProjectJson::Json::array();
+                for (size_t p = 0; p < sensitivityParameters.size(); ++p) {
+                    const auto& parameter = sensitivityParameters[p];
+                    std::array<facetvk::EnergySnapshot, 2> solved;
+                    uint32_t touched = 0;
+                    for (uint32_t facet = 0; facet < scene.facetCount(); ++facet)
+                        if (matchesSensitivity(parameter, facet)) ++touched;
+                    float lastStep = 0.0f;
+                    for (int k = 0; k < 2; ++k) {
+                        const float factor = k == 0 ? 1.0f + sensitivityStep : 1.0f - sensitivityStep;
+                        solved[k] = evaluate(parameter, factor, lastStep);
+                    }
+                    float plus[7], minus[7];
+                    double leafArea = 0, groundArea = 0;
+                    std::array<double, 7> leafMean{}, groundMean{};
+                    for (size_t side = 0; side < surfaceCount; ++side) {
+                        record(solved[0], side, plus);
+                        record(solved[1], side, minus);
+                        float* out = derivative.data() + (p * surfaceCount + side) * 7U;
+                        for (int field = 0; field < 7; ++field)
+                            out[field] = (plus[field] - minus[field]) / (2.0f * sensitivityStep);
+                        if (side % 2U != 0U) continue;   // 类别均值取几何法向侧（与过程文件读取约定一致）
+                        const uint32_t facet = static_cast<uint32_t>(side / 2U);
+                        const double area = facetAreas[facet];
+                        auto& mean = facet < scene.leafFacetCount ? leafMean : groundMean;
+                        (facet < scene.leafFacetCount ? leafArea : groundArea) += area;
+                        for (int field = 0; field < 7; ++field) mean[field] += area * out[field];
+                    }
+                    const std::array<const char*, 7> fieldNames{"latentHeat", "sensibleHeat", "surfaceHeatFlux",
+                        "temperature", "netRadiation", "sunlitTemperature", "shadedTemperature"};
+                    ProjectJson::Json leafJson, groundJson;
+                    for (int field = 0; field < 7; ++field) {
+                        if (leafArea > 0) leafJson[fieldNames[field]] = leafMean[field] / leafArea;
+                        if (groundArea > 0) groundJson[fieldNames[field]] = groundMean[field] / groundArea;
+                    }
+                    perParameter.push_back({{"parameter", parameter.name}, {"perturbedFacets", touched},
+                        {"lastTemperatureStep_K", lastStep}, {"objectMean", leafJson}, {"groundMean", groundJson}});
+                }
+                const std::string stem = "facetsens_T=" + token;
+                const std::filesystem::path directory = outputDirectory / "process";
+                std::filesystem::create_directories(directory);
+                std::ofstream sensitivityBinary(directory / (stem + ".bin"), std::ios::binary | std::ios::trunc);
+                if (!sensitivityBinary) throw std::runtime_error("FacetEB cannot create sensitivity file " + stem);
+                sensitivityBinary.write(reinterpret_cast<const char*>(derivative.data()),
+                                        std::streamsize(derivative.size() * sizeof(float)));
+                sensitivityBinary.close();
+                if (!sensitivityBinary) throw std::runtime_error("FacetEB cannot finish sensitivity file " + stem);
+                runIndex.value["products"].push_back("process/" + stem + ".bin");
+                nodeSensitivity = {{"backend", backend}, {"file", "process/" + stem + ".bin"}, {"parameters", perParameter},
+                    {"units", "per unit relative change of the parameter (d/d ln theta)"},
+                    {"classMeans", "area-weighted over the geometric-normal side; objects = facets below leafFacetCount"},
+                    {"wallSeconds", std::chrono::duration<double>(Clock::now() - sensitivityStart).count()}};
+            } catch (const std::exception& error) {
+                nodeSensitivity = nullptr;
+                sensitivityFailures.push_back({{"node", node}, {"error", jsonUtf8(error.what())}});  // A1-1
+                std::cerr << "faceteb: warning: node " << node << " sensitivity skipped (" << error.what()
+                          << "); the node's other products are kept\n";
+            }
+        };
         std::vector<facetvk::SurfaceOptics> finalLongwaveOptics;
         facetvk::SolveResult finalLongwaveSolution;
         std::vector<float> finalLongwaveIncident;
-        if (gpuEnergy)
-        {
-            // Static scene and per-node forcing are uploaded once. Inner RT/EB
-            // iterations exchange only seven reduction scalars with the host.
+        // 仅包装设备操作：输入错误、影子审计不一致和写出失败不应伪装成 GPU 故障。
+        struct EnergyDeviceError : std::runtime_error { using std::runtime_error::runtime_error; };
+        const auto energyCall = [](auto&& operation) {
+            try { return operation(); }
+            catch (const std::invalid_argument&) { throw; }
+            catch (const std::exception& error) { throw EnergyDeviceError(error.what()); }
+        };
+        const auto solveGpuEnergy = [&] {
+            const bool shadowEnergy = auditRequested;
+            // 逐面元参数和时次强迫只上传一次；迭代中仅交换显热、交换系数和街谷需要的温度。
             // 2026-12-08 公式统一（规范 §1.7、§1.19）：I[4]、I[5] 的含义按面元类别：叶片/地面为柱的叶片/土壤阻抗；
             // 非叶物体 I[4] = 面心局地风 V（水面为 ρcp/ra_water），I[5] = 换热面倾角余弦 cosΣ（DOE-2 用）。
             const auto fillExchangeInputs = [&](float* data, size_t side) {
@@ -8356,11 +9258,11 @@ try {
                 const auto& aero = columnAerodynamics[facetColumn[facet]];
                 const auto& mat = surfaceForFacet(scene, facet);
                 if (facet < scene.leafFacetCount && !mat.vegetation) {
-                    data[4] = mat.water ? objectWaterConductance[facet] : objectWind[facet];
-                    data[5] = objectCosine[facet];
+                    data[0] = mat.water ? objectWaterConductance[facet] : objectWind[facet];
+                    data[1] = objectCosine[facet];
                 } else {
-                    data[4] = aero.leafResistance;
-                    data[5] = aero.soilResistance;
+                    data[0] = aero.leafResistance;
+                    data[1] = aero.soilResistance;
                 }
             };
             std::vector<float> gpuParameters(size_t(scene.facetCount()) * 32U, 0.0f);
@@ -8460,7 +9362,7 @@ try {
                     data[1] = stateValue(absorbedShortwave, absorbedDirect, state, side);
                     data[2] = stateValue(absorbedParPhotons, absorbedParDirect, state, side);
                     data[3] = stateValue(incidentShortwave, incidentDirect, state, side);
-                    fillExchangeInputs(data, side);
+                    fillExchangeInputs(data + 4, side);
                     data[6] = column.height > 0.0f ? -(column.top - facetHeight[facet]) / column.height : 0.0f;
                     if (facet >= scene.leafFacetCount && mat.soilTemperatureMethod == 1)
                     {
@@ -8506,7 +9408,8 @@ try {
                                            meteo.windSpeed,
                                            canyonAir,
                                            static_cast<float>(canyonSurfaceH)};
-            model.beginEnergyNode(push, gpuParameters, gpuInputs, gpuTemperatures);
+            energyCall([&] { model.beginEnergyNode(push, gpuParameters, gpuInputs, gpuTemperatures); });
+            std::vector<float> exchange(surfaceCount);
             // 作用：把 GPU 读回的快照导入主机：每态每侧的温度和 12 个通量槽（槽 0–10 依次为 fields
             // 的各项，槽 11 为叶片气孔阻抗 r_s，仅供审计），再更新平均温度并按受光比例混合输出通量。
             const auto importGpuState = [&](const facetvk::EnergySnapshot &snapshot) {
@@ -8593,11 +9496,11 @@ try {
             // stochastic coplanar raster ties cannot change their forcing.
             const auto verifyGpuEvaluation = [&]() {
                 if (!shadowEnergy) return;
-                const auto audit = model.readEnergyState(true);
+                const auto audit = energyCall([&] { return model.readEnergyState(true); });
                 importGpuState(audit);
                 auto cpuRadiation = audit.radiation;
                 cpuRadiation.incident.clear();
-                const auto cpuIncident = model.incidentIrradiance(cpuRadiation, audit.optics, skyLongwave);
+                const auto cpuIncident = energyCall([&] { return model.incidentIrradiance(cpuRadiation, audit.optics, skyLongwave); });
                 for (size_t side = 0; side < surfaceCount; ++side) {
                     const float difference = std::abs(cpuIncident[side] - audit.radiation.incident[side]);
                     shadowIncidentMaximum = std::max(shadowIncidentMaximum, difference);
@@ -8689,23 +9592,23 @@ try {
             // 步骤 E（GPU 路径）：能量-辐射耦合迭代，最多 maximumCouplingIterations 轮。每轮：
             // GPU 评估能量（含长波辐射度）→ 导入统计 → 可选审计 → 稳定度修正时检查稳定度变化 →
             // 收敛则退出 → GPU 更新温度 → 稳定度修正时更新 1/L 并把新的叶片/土壤阻抗回传 GPU（I[4]、I[5]）。
-            // 主机与 GPU 每轮只交换少量归约标量。2026-12-08：开 MOST 时上限为 couplingLimit，超出 maximumCouplingIterations
+            // 收敛判据只需归约量与街谷温差，完整状态留给审计和最终输出。2026-12-08：开 MOST 时上限为 couplingLimit，超出 maximumCouplingIterations
             // 的轮次冻结各柱 1/L。
             for (uint32_t coupling = 0; coupling < couplingLimit; ++coupling)
             {
                 stabilityFrozen = coupling >= maximumCouplingIterations;
-                importGpuStatistics(model.evaluateEnergy(skyLongwave));
+                importGpuStatistics(energyCall([&] { return model.evaluateEnergy(skyLongwave); }));
                 verifyGpuEvaluation();
-                // 2026-12-08 公式统一（规范 §1.3）：w* 不论是否开 MOST 都随场景显热更新，所以每轮都读回状态。
-                importGpuState(model.readEnergyState());
-                updateStability(false);
-                if (energyConverged())
-                    break;
-                maximumTemperatureDelta = model.updateEnergyTemperature();
+                if (energyConverged()) break;
+                maximumTemperatureDelta = energyCall([&] {
+                    const auto delta = model.updateEnergyCoupling(stateFlux[0].sensible, stateFlux[1].sensible,
+                        (urbanCanyon || shadowEnergy) ? &stateTemperature : nullptr);
+                    if (coupling == 0) checkFacetGpuFault("eb-energy", node - startNode + 1);
+                    return delta;
+                });
                 if (shadowEnergy) {
-                    const auto updated = model.readEnergyState();
                     for (size_t side = 0; side < shadowNextTemperature.size(); ++side) {
-                        const float difference = std::abs(updated.temperatures[side] - shadowNextTemperature[side]);
+                        const float difference = std::abs(stateTemperature[side / surfaceCount][side % surfaceCount] - shadowNextTemperature[side]);
                         const uint32_t updatedFacet = static_cast<uint32_t>((side % surfaceCount) / 2U);
                         // A leaf temperature is the root of the coupled leaf equation, which both
                         // solvers stop once a Newton correction is below 0.01 K (leafThermalToleranceK):
@@ -8714,31 +9617,25 @@ try {
                             surfaceForFacet(scene, updatedFacet).vegetation ? 0.001f : 0.0002f;
                         if (!std::isfinite(difference) || difference > updateTolerance)
                             shadowMismatch(updatedFacet, int(side / surfaceCount),
-                                "temperatureUpdate(K)", difference, shadowNextTemperature[side], updated.temperatures[side]);
+                                "temperatureUpdate(K)", difference, shadowNextTemperature[side], stateTemperature[side / surfaceCount][side % surfaceCount]);
                         if (std::isfinite(difference)) shadowUpdateMaximum = std::max(shadowUpdateMaximum, difference);
                     }
                     ++shadowUpdates;
                 }
-                {
-                    importGpuState(model.readEnergyState());
-                    updateStability();
-                    if (urbanCanyon) {
-                        // Canyon air and road coefficient travel as push constants (no buffer upload).
-                        updateUrbanAir();
-                        model.setEnergyCanyon(canyonAir, static_cast<float>(canyonSurfaceH));
-                    }
-                    // 新的柱阻抗、物体面元 V / 水面导热（w*、1/L 改变后）回传 GPU 的 I[4]、I[5]。
-                    for (int state = 0; state < 2; ++state)
-                        for (size_t side = 0; side < surfaceCount; ++side)
-                            fillExchangeInputs(gpuInputs.data() + (size_t(state) * surfaceCount + side) * 12U, side);
-                    model.updateEnergyInputs(gpuInputs);
+                updateStability();
+                if (urbanCanyon) {
+                    updateUrbanAir();
+                    energyCall([&] { model.setEnergyCanyon(canyonAir, static_cast<float>(canyonSurfaceH)); });
                 }
+                for (size_t side = 0; side < surfaceCount; side += 2)
+                    fillExchangeInputs(exchange.data() + side, side);
+                energyCall([&] { model.updateEnergyExchange(exchange); });
                 couplingIterations = coupling + 1;
             }
             // 退出迭代后再评估一次，使最终报告的通量/温度/统计对应同一状态。
-            importGpuStatistics(model.evaluateEnergy(skyLongwave));
+            importGpuStatistics(energyCall([&] { return model.evaluateEnergy(skyLongwave); }));
             verifyGpuEvaluation();
-            auto snapshot = model.readEnergyState(true);
+            auto snapshot = energyCall([&] { return model.readEnergyState(true); });
             importGpuState(snapshot);
             // Verify the GPU reduction from the already downloaded final fluxes.
             // The GPU sums the residual in double, the host recount in float, so a facet
@@ -8767,136 +9664,84 @@ try {
                               << "); results kept\n";
                 }
             }
-            // 收敛点切线敏感度（见 sensitivityParameters 的说明）。只读 GPU 状态、不改主机端状态，
-            // 因此本节点的产品与下一节点的初值都不受影响；下一节点 beginEnergyNode 重新上传全部状态。
-            // 2026-12-05：它是可选产品，任何失败（扰动求解出错、写盘失败、内存不足）只记警告并丢弃本节点的敏感度，
-            // 不再让整轮运行中止（原先在本节点产品写出之前抛出，本节点和之后的节点都会丢失）。
-            if (!sensitivityParameters.empty() && nodeConvergence() != stream_engine::EnergyConvergence::Aborted) try {
-                const auto sensitivityStart = Clock::now();
+            if (!sensitivityParameters.empty()) {
                 // The canyon (urban air temperature and wall/road coefficient) stays frozen at its converged
                 // state in the perturbed solves: beginEnergyNode takes the push constants as they are.
+                // 敏感度使用末态阻抗，而非节点入口的参数。
+                for (int state = 0; state < 2; ++state)
+                    for (size_t side = 0; side < surfaceCount; ++side)
+                        fillExchangeInputs(gpuInputs.data() + (size_t(state) * surfaceCount + side) * 12U + 4U, side);
                 auto sensitivityPush = push;
                 sensitivityPush.canyonAir = canyonAir;
                 sensitivityPush.canyonSurface = static_cast<float>(canyonSurfaceH);
-                const std::vector<float> baseTemperatures = snapshot.temperatures;
-                const size_t records = sensitivityParameters.size() * surfaceCount * 7U;
-                std::vector<float> derivative(records, 0.0f);
-                // 与过程文件 faceteb_T=*.bin 同一记录：潜热、显热、表面热通量、温度、净辐射、受光/阴影部分温度。
-                const auto record = [&](const facetvk::EnergySnapshot& state, size_t side, float* out) {
-                    const float w = sunlitPart[side];
-                    const size_t sunlitIndex = side * 12U, shadedIndex = (surfaceCount + side) * 12U;
-                    const auto mix = [&](size_t field) {
-                        return w * state.fluxes[sunlitIndex + field] + (1.0f - w) * state.fluxes[shadedIndex + field];
-                    };
-                    const float t0 = state.temperatures[side], t1 = state.temperatures[surfaceCount + side];
-                    out[0] = mix(3); out[1] = mix(1); out[2] = mix(5);
-                    out[3] = w * t0 + (1.0f - w) * t1; out[4] = mix(0); out[5] = t0; out[6] = t1;
-                };
-                ProjectJson::Json perParameter = ProjectJson::Json::array();
-                for (size_t p = 0; p < sensitivityParameters.size(); ++p) {
-                    const auto& parameter = sensitivityParameters[p];
-                    std::array<facetvk::EnergySnapshot, 2> solved;
-                    uint32_t touched = 0;
-                    float lastStep = 0.0f;
-                    for (int k = 0; k < 2; ++k) {
-                        const float factor = k == 0 ? 1.0f + sensitivityStep : 1.0f - sensitivityStep;
-                        std::vector<float> perturbed = gpuParameters;
-                        std::vector<float> perturbedInputs = gpuInputs;
-                        touched = 0;
-                        if (parameter.soilConductivity) {
-                            // 与 gpuInputs 的组装相同的条件与槽位（见上方步骤“节点输入”）。
-                            for (uint32_t facet = scene.leafFacetCount; facet < scene.facetCount(); ++facet) {
-                                const auto& soil = surfaceForFacet(scene, facet);
-                                if (soil.soilTemperatureMethod != 1 && soil.soilTemperatureMethod != 2) continue;
-                                ++touched;
-                                for (int state = 0; state < 2; ++state)
-                                    for (size_t side = size_t(facet) * 2U; side < size_t(facet) * 2U + 2U; ++side) {
-                                        float* data = perturbedInputs.data() + (size_t(state) * surfaceCount + side) * 12U;
-                                        if (soil.soilTemperatureMethod == 2) {
-                                            const size_t g = side - firstGroundSide;
-                                            const auto response = facetphysics::soilResponse(soilProfiles[state][g],
-                                                soilBottomTemperature[g], soil.thermalConductivity * factor,
-                                                soil.specificHeat * soil.density, dTime, soilBottomFixed);
-                                            data[7] = static_cast<float>(response.fluxSlope());
-                                            data[8] = static_cast<float>(response.flux(0));
-                                        } else {
-                                            const float scale = std::sqrt(factor);
-                                            data[7] *= scale;
-                                            data[8] *= scale;
-                                        }
+                const auto& baseTemperatures = snapshot.temperatures;
+                writeSensitivity("gpu", [&](const SensitivityParameter& parameter, float factor, float& lastStep) {
+                    std::vector<float> perturbed = gpuParameters;
+                    std::vector<float> perturbedInputs = gpuInputs;
+                    if (parameter.soilConductivity) {
+                        // 与 gpuInputs 的组装相同的条件与槽位（见上方步骤“节点输入”）。
+                        for (uint32_t facet = scene.leafFacetCount; facet < scene.facetCount(); ++facet) {
+                            const auto& soil = surfaceForFacet(scene, facet);
+                            if (!matchesSensitivity(parameter, facet)) continue;
+                            for (int state = 0; state < 2; ++state)
+                                for (size_t side = size_t(facet) * 2U; side < size_t(facet) * 2U + 2U; ++side) {
+                                    float* data = perturbedInputs.data() + (size_t(state) * surfaceCount + side) * 12U;
+                                    if (soil.soilTemperatureMethod == 2) {
+                                        const size_t g = side - firstGroundSide;
+                                        const auto response = perturbedSoil(state, g, soil, factor);
+                                        data[7] = static_cast<float>(response.fluxSlope());
+                                        data[8] = static_cast<float>(response.flux(0));
+                                    } else {
+                                        const float scale = std::sqrt(factor);
+                                        data[7] *= scale;
+                                        data[8] *= scale;
                                     }
-                            }
-                        } else {
-                            for (uint32_t facet = 0; facet < scene.facetCount(); ++facet) {
-                                const bool match = parameter.leaf
-                                    ? facet < scene.leafFacetCount && surfaceForFacet(scene, facet).vegetation
-                                    : facet >= scene.leafFacetCount;
-                                if (!match) continue;
-                                perturbed[size_t(facet) * 32U + parameter.slot] *= factor;
-                                ++touched;
-                            }
+                                }
                         }
-                        model.beginEnergyNode(sensitivityPush, perturbed, perturbedInputs, baseTemperatures);
-                        for (uint32_t iteration = 0; iteration < sensitivityIterations; ++iteration) {
-                            (void)model.evaluateEnergy(skyLongwave);
-                            lastStep = model.updateEnergyTemperature();
+                    } else {
+                        for (uint32_t facet = 0; facet < scene.facetCount(); ++facet) {
+                            if (!matchesSensitivity(parameter, facet)) continue;
+                            perturbed[size_t(facet) * 32U + parameter.slot] *= factor;
                         }
+                    }
+                    model.beginEnergyNode(sensitivityPush, perturbed, perturbedInputs, baseTemperatures);
+                    for (uint32_t iteration = 0; iteration < sensitivityIterations; ++iteration) {
                         (void)model.evaluateEnergy(skyLongwave);
-                        solved[k] = model.readEnergyState();
+                        lastStep = model.updateEnergyTemperature();
                     }
-                    float plus[7], minus[7];
-                    double leafArea = 0, groundArea = 0;
-                    std::array<double, 7> leafMean{}, groundMean{};
-                    for (size_t side = 0; side < surfaceCount; ++side) {
-                        record(solved[0], side, plus);
-                        record(solved[1], side, minus);
-                        float* out = derivative.data() + (p * surfaceCount + side) * 7U;
-                        for (int field = 0; field < 7; ++field)
-                            out[field] = (plus[field] - minus[field]) / (2.0f * sensitivityStep);
-                        if (side % 2U != 0U) continue;   // 类别均值取几何法向侧（与过程文件读取约定一致）
-                        const uint32_t facet = static_cast<uint32_t>(side / 2U);
-                        const double area = facetAreas[facet];
-                        auto& mean = facet < scene.leafFacetCount ? leafMean : groundMean;
-                        (facet < scene.leafFacetCount ? leafArea : groundArea) += area;
-                        for (int field = 0; field < 7; ++field) mean[field] += area * out[field];
-                    }
-                    const std::array<const char*, 7> fieldNames{"latentHeat", "sensibleHeat", "surfaceHeatFlux",
-                        "temperature", "netRadiation", "sunlitTemperature", "shadedTemperature"};
-                    ProjectJson::Json leafJson, groundJson;
-                    for (int field = 0; field < 7; ++field) {
-                        if (leafArea > 0) leafJson[fieldNames[field]] = leafMean[field] / leafArea;
-                        if (groundArea > 0) groundJson[fieldNames[field]] = groundMean[field] / groundArea;
-                    }
-                    perParameter.push_back({{"parameter", parameter.name}, {"perturbedFacets", touched},
-                        {"lastTemperatureStep_K", lastStep}, {"objectMean", leafJson}, {"groundMean", groundJson}});
-                }
-                const std::string stem = "facetsens_T=" + token;
-                const std::filesystem::path directory = outputDirectory / "process";
-                std::filesystem::create_directories(directory);
-                std::ofstream sensitivityBinary(directory / (stem + ".bin"), std::ios::binary | std::ios::trunc);
-                if (!sensitivityBinary) throw std::runtime_error("FacetEB cannot create sensitivity file " + stem);
-                sensitivityBinary.write(reinterpret_cast<const char*>(derivative.data()),
-                                        std::streamsize(derivative.size() * sizeof(float)));
-                sensitivityBinary.close();
-                if (!sensitivityBinary) throw std::runtime_error("FacetEB cannot finish sensitivity file " + stem);
-                runIndex.value["products"].push_back("process/" + stem + ".bin");
-                nodeSensitivity = {{"file", "process/" + stem + ".bin"}, {"parameters", perParameter},
-                    {"units", "per unit relative change of the parameter (d/d ln theta)"},
-                    {"classMeans", "area-weighted over the geometric-normal side; objects = facets below leafFacetCount"},
-                    {"wallSeconds", std::chrono::duration<double>(Clock::now() - sensitivityStart).count()}};
-            } catch (const std::exception& error) {
-                nodeSensitivity = nullptr;
-                sensitivityFailures.push_back({{"node", node}, {"error", error.what()}});
-                std::cerr << "faceteb: warning: node " << node << " sensitivity skipped (" << error.what()
-                          << "); the node's other products are kept\n";
+                    (void)model.evaluateEnergy(skyLongwave);
+                    return model.readEnergyState();
+                });
             }
             finalLongwaveOptics = std::move(snapshot.optics);
             finalLongwaveSolution = std::move(snapshot.radiation);
             finalLongwaveIncident = finalLongwaveSolution.incident;
             updateStability(false);
+        };
+        if (gpuEnergy) {
+            // 热历史只在进入节点时推进一次。保留柱状态，设备故障时从本节点耦合入口重算，不回放产品或 ACK。
+            const auto initialL = columnInverseL, initialHeat = columnSensible;
+            const double initialVelocity = sceneConvectiveVelocity;
+            try { solveGpuEnergy(); }
+            catch (const EnergyDeviceError& error) {
+                switchToCpu("energy", error);
+                stateTemperature = previousStateTemperature;
+                updateMeanTemperature();
+                columnInverseL = initialL;
+                columnSensible = initialHeat;
+                sceneConvectiveVelocity = initialVelocity;
+                std::fill(columnStabilityRelax.begin(), columnStabilityRelax.end(), 0.5);
+                std::fill(columnStabilityError.begin(), columnStabilityError.end(), 0.0);
+                stabilityUnconvergedColumns = couplingIterations = 0;
+                maximumTemperatureDelta = 0.0f;
+                for (size_t i = 0; i < columns.size(); ++i) updateColumnAerodynamics(i);
+                updateUrbanExchange();
+                updateObjectExchange();
+                canyonAir = airTemperature;
+                if (urbanCanyon) updateUrbanAir();
+            }
         }
-        else
-        {
+        if (!gpuEnergy) {
             // 步骤 E（CPU 路径）：同样的耦合迭代。每轮：按当前温度重解长波辐射度 → 入射 →
             // evaluateEnergyFluxes → 残差诊断 → 收敛则退出 → 逐面侧阻尼牛顿更新温度 →
             // 更新平均温度与稳定度（1/L）。2026-12-08：上限 couplingLimit，同 GPU 路径。
@@ -8916,50 +9761,7 @@ try {
                 // cannot certify temperatures/resistances changed later in the step.
                 if (energyConverged())
                     break;
-                const float stepRelaxation = temperatureRelaxation;
-
-                maximumTemperatureDelta = 0.0f;
-                for (int state = 0; state < 2; ++state)
-                {
-                    std::vector<float> &T = stateTemperature[state];
-                    const StateFluxes &flux = stateFlux[state];
-                    for (uint32_t facet = 0; facet < scene.facetCount(); ++facet)
-                    {
-                        const size_t side0 = static_cast<size_t>(facet) * 2U;
-                        const bool object = facet < scene.leafFacetCount;
-                        for (size_t side = side0; side < side0 + (object ? 1U : 2U); ++side)
-                        {
-                            const float emissivity =
-                                std::clamp(1.0f - longwaveOptics[side].reflectance - longwaveOptics[side].transmittance,
-                                           0.0f, 1.0f);
-                            const float residual = flux.net[side] + flux.internal[side] + flux.source[side] - flux.sensible[side] - flux.latent[side] -
-                                                   flux.storage[side] - (object ? flux.photovoltaic[side] : 0.0f);
-                            const float derivative =
-                                facetphysics::facetRadiativeResponse(radiatingFaces(facet), emissivity, T[side]) +
-                                flux.sensibleSlope[side] + flux.latentSlope[side] + flux.storageSlope[side] + flux.internalSlope[side] +
-                                (object ? flux.photovoltaicSlope[side] : 0.0f);
-                            // 阻尼牛顿更新：ΔT = 残差 / max(1, 斜率)，单步限幅 ±5 K；候选温度限幅在 [175 K, 上限]，
-                            // 上限默认 380 K（2026-11-28 前为 [220, 360] K），集总体表面用其 lumpedMaxSurfaceK。叶片直接采用联立求解的 temperatureStep，
-                            // 其余按 temperatureRelaxation 松弛。物体面元两侧同温；地面朝下一侧复制朝上一侧。
-                            const float maximumSurfaceK=lumpedFacet[facet]>=0
-                                ? float(surfaceForFacet(scene,facet).lumpedMaxSurfaceK) : kSurfaceTemperatureMax;
-                            const float candidate =
-                                std::clamp(T[side] + std::clamp(residual / std::max(1.0f, derivative), -5.0f, 5.0f),
-                                           kSurfaceTemperatureMin, maximumSurfaceK);
-                            const float updated = T[side] + (object && surfaceForFacet(scene, facet).vegetation
-                                                                 ? flux.temperatureStep[side]
-                                                                 : stepRelaxation * (candidate - T[side]));
-                            maximumTemperatureDelta = std::max(maximumTemperatureDelta, std::abs(updated - T[side]));
-                            T[side] = updated;
-                            if (object)
-                                T[side0 + 1U] = updated;
-                        }
-                        if (!object) {
-                            const size_t down = side0 + groundDownSide(facet);
-                            T[down] = T[down ^ 1U];
-                        }
-                    }
-                }
+                maximumTemperatureDelta = advanceTemperature(stateTemperature, stateFlux, longwaveOptics);
                 updateMeanTemperature();
                 if (urbanCanyon) updateUrbanAir();
                 updateStability();
@@ -8972,6 +9774,49 @@ try {
             evaluateEnergyFluxes(finalLongwaveOptics, finalLongwaveIncident);
             measureEnergyResidual(finalLongwaveOptics);
             updateStability(false);
+            // CPU 敏感度：只修改局部温度、通量、集总热体和受扰动的土壤响应。保持短波、交换阻抗、街谷和热历史不变。
+            writeSensitivity("cpu", [&](const SensitivityParameter& parameter, float factor, float& lastStep) {
+                auto trial = stateTemperature;
+                auto fluxes = stateFlux;
+                auto bodies = lumpedBodies;
+                Perturbation change;
+                SoilResponses perturbedResponses;
+                if (parameter.soilConductivity) {
+                    change.thermal = factor;
+                    perturbedResponses = soilResponses;
+                    for (size_t g = 0; g < groundSides; ++g) {
+                        const auto& soil = surfaceForFacet(scene, static_cast<uint32_t>((firstGroundSide + g) / 2));
+                        if (soil.soilTemperatureMethod == 2)
+                            for (int state = 0; state < 2; ++state)
+                                perturbedResponses[state][g] = perturbedSoil(state, g, soil, factor);
+                    }
+                } else if (parameter.slot == 10U) change.vcmax = factor;
+                else if (parameter.slot == 11U) change.ballBerry = factor;
+                else change.resistance = factor;
+                for (uint32_t i = 0; i <= sensitivityIterations; ++i) {
+                    const auto optics = makeEnergyLongwaveOptics(scene, trial, sunlitPart);
+                    const auto solution = solveRadiation(optics, skyLongwave, kIterations, 1.0f);
+                    const auto incident = incidentRadiation(solution, optics, skyLongwave);
+                    evaluateFluxState(optics, incident, trial, fluxes, bodies,
+                                      parameter.soilConductivity ? perturbedResponses : soilResponses, &change);
+                    if (i < sensitivityIterations) lastStep = advanceTemperature(trial, fluxes, optics);
+                }
+                // 仅填公共写出器使用的槽位。
+                facetvk::EnergySnapshot result;
+                result.temperatures.reserve(2 * surfaceCount);
+                result.fluxes.resize(2 * surfaceCount * 12);
+                for (size_t state = 0; state < 2; ++state) {
+                    result.temperatures.insert(result.temperatures.end(), trial[state].begin(), trial[state].end());
+                    for (size_t side = 0; side < surfaceCount; ++side) {
+                        auto* v = result.fluxes.data() + (state * surfaceCount + side) * 12;
+                        v[0] = fluxes[state].net[side];
+                        v[1] = fluxes[state].sensible[side];
+                        v[3] = fluxes[state].latent[side];
+                        v[5] = fluxes[state].storage[side];
+                    }
+                }
+                return result;
+            });
         }
         const auto convergence = nodeConvergence();
         const bool converged = convergence == stream_engine::EnergyConvergence::Passed;
@@ -9004,6 +9849,10 @@ try {
             nodeRecord["stabilityFrozenPhase"] = couplingIterations >= maximumCouplingIterations;
             nodeRecord["stabilityUnconvergedColumns"] = stabilityUnconvergedColumns;
         }
+        if (!backendFallback.empty()) {
+            nodeRecord["energyBackend"] = gpuEnergy ? "gpu" : "cpu";
+            nodeRecord["radiationBackend"] = useCpuBackend ? "cpu" : "gpu";
+        }
         if (gpuEnergy) {
             nodeRecord["energyFailingFacetsHostRecount"] = failingCountCheck.host;
             nodeRecord["energyFailingFacetCountDifference"] = failingCountCheck.difference;
@@ -9027,7 +9876,7 @@ try {
                 const auto path = outputDirectory / diagnosticFile;
                 std::filesystem::create_directories(path.parent_path());
                 std::ofstream stream(path);
-                stream << diagnostic.dump(2) << '\n';
+                stream << jsonDump(diagnostic, 2) << '\n';  // A1-1：编码兜底
                 stream.close();
                 if (!stream) throw std::runtime_error("cannot write " + diagnosticFile);
             } catch (const std::exception& error) {
@@ -9042,7 +9891,7 @@ try {
                       << (exceeded ? "; above the maximum - results are suspect, kept and flagged, the run continues" : "")
                       << "\n";
         }
-        if (shadowEnergy) {
+        if (gpuEnergy && auditRequested) {
             ProjectJson::Json mismatches = ProjectJson::Json::array();
             for (const auto& [label, entry] : shadowMismatches)
                 mismatches.push_back({{"class_field", label}, {"count", entry.count},
@@ -9697,6 +10546,8 @@ try {
         // (per facet: front lit, front shaded, back lit, back shaded).
         const size_t bandCount = radiativeParameters.wavelengths.size();
         std::vector<std::vector<float>> spectralStates(bandCount);
+        // 水面出图旁路：各波段图像状态里的法向直射 × 输出缩放（与下面 appendSurfaceStates 的两个参数之积相同）。
+        ProjectJson::Json waterBeam = ProjectJson::Json::array();
         // Energy balance above uses integrated broadband shortwave/longwave
         // fluxes. Sensor products are a separate calculation: solve every
         // requested wavelength independently so a selected band is never an
@@ -9762,24 +10613,86 @@ try {
                 const float referenceIrradiance =
                     directNormalSpectralIrradiance * std::max(cosineSolarZenith, 0.0f) +
                     diffuseSpectralIrradiance;
+                const float stateScale = referenceIrradiance > 1.0e-8f ? 1.0f / referenceIrradiance : 0.0f;
+                waterBeam.push_back(directNormalSpectralIrradiance * stateScale);
                 appendSurfaceStates(
                     scene, spectralOptics, stateEmission, spectralSolution.radiosity,
                     directNormalSpectralIrradiance,
-                    referenceIrradiance > 1.0e-8f ? 1.0f / referenceIrradiance : 0.0f,
+                    stateScale,
                     true, spectralStates[band], &spectralImage);
             } else {
+                waterBeam.push_back(directNormalSpectralIrradiance);
                 appendSurfaceStates(
                     scene, spectralOptics, stateEmission, spectralSolution.radiosity,
                     directNormalSpectralIrradiance, 1.0f, false, spectralStates[band], &spectralImage);
+            }
+        }
+        bool nodeImagesWritten = false;
+        if (imageSettings && imageScene) {
+            // 本节点传感器成像：状态布局 [band][facet*4]（面侧 side=facet*2+面，每侧 受光、阴影），与
+            // spectralStates[band][side*2+阴影] 相同；温度输出时用受光/阴影两态温度。
+            try {
+                const size_t sides = surfaceCount;
+                const bool temperatureImage = imageSettings->temperatureOutput;
+                const size_t imageBands = temperatureImage ? 1U : bandCount;
+                std::vector<float> nodeStates(imageBands * sides * 2U);
+                if (temperatureImage) {
+                    for (size_t side = 0; side < sides; ++side) {
+                        nodeStates[side * 2U] = stateTemperature[0][side];
+                        nodeStates[side * 2U + 1U] = stateTemperature[1][side];
+                    }
+                } else {
+                    for (size_t band = 0; band < bandCount; ++band)
+                        std::copy_n(spectralStates[band].begin(), std::min(spectralStates[band].size(), sides * 2U),
+                                    nodeStates.begin() + std::ptrdiff_t(band * sides * 2U));
+                }
+                facetimage::Request request;
+                request.states = nodeStates.data();
+                request.bandCount = imageBands;
+                for (size_t band = 0; band < bandCount && !temperatureImage; ++band) {
+                    request.bandThermal.push_back(isOpticalWavelength(radiativeParameters.wavelengths[band]) ? 0U : 1U);
+                    request.beam.push_back(waterBeam[band].get<float>());
+                }
+                if ((!temperatureImage && !imageScene->surfaces.empty()) || !imageScene->microwaveMaterials.empty()) {
+                    request.sideTemperature.resize(sides * 2U);
+                    for (size_t side = 0; side < sides; ++side) {
+                        request.sideTemperature[side * 2U] = stateTemperature[0][side];
+                        request.sideTemperature[side * 2U + 1U] = stateTemperature[1][side];
+                    }
+                }
+                request.windSpeed = meteo.windSpeed;
+                request.sunZenith = scene.sunZenith;
+                request.sunAzimuth = scene.sunAzimuth;
+                request.time = static_cast<float>(meteo.julianTime);
+                request.skyTemperature = static_cast<float>(stream::unified::skyTemperature(skyLongwave));
+                request.airTemperature = airTemperature;
+                const facetimage::Result images = facetimage::writeImages(
+                    *imageSettings, *imageScene, request, outputDirectory.string(), imageIo,
+                    facetImageGpu(useCpuBackend ? nullptr : &model, *imageScene), imageState);
+                reportFacetImages(images, "faceteb");
+                imageFiles += images.files.size();
+                nodeImagesWritten = !images.files.empty();
+                for (const std::string& file : images.files) runIndex.value["products"].push_back(file);
+                for (const std::string& warning : images.warnings) imageWarnings.push_back(jsonUtf8(warning));  // A1-1
+                if (!images.backend.empty() && imageBackends.find(images.backend) == std::string::npos)
+                    imageBackends += (imageBackends.empty() ? "" : ",") + images.backend;
+            } catch (const std::exception& error) {
+                imageWarnings.push_back("node " + std::to_string(node) + " sensor images were not written: " + jsonUtf8(error.what()));  // A1-1
+                std::cerr << "faceteb: warning: " << imageWarnings.back() << '\n';
             }
         }
 
         // 步骤 N：写节点二进制 .facet_steps/energy_T=<token>.bin。按面侧交错，每侧 11 个 float：
         // 平均温度、总/短波/长波辐射度、净辐射、显热、潜热、储热、受光比例、受光点温度、阴影点温度，
         // 其后依次接各成像波段的（受光点, 阴影点）两个值。
+        // 2026-12-11 起影像由引擎写出，节点文件只在服务端可能还要出图时才写：逐节点握手（工具/旧流程）、
+        // 或本节点引擎没能出图（服务端旧 JS 出图作为兜底，保留一个版本）。sensor.image = false 时不写。
+        const bool writeNodeRecords = synchronizeStepOutput || (!imagesDisabled && !nodeImagesWritten);
+        std::ofstream binary;
+        if (writeNodeRecords) {
         const std::filesystem::path binaryPath =
             stepDirectory / ("energy_T=" + token + ".bin");
-        std::ofstream binary(binaryPath, std::ios::binary | std::ios::trunc);
+        binary.open(binaryPath, std::ios::binary | std::ios::trunc);
         if (!binary) {
             throw std::runtime_error(
                 "FacetEB cannot write time-step energy file");
@@ -9804,6 +10717,7 @@ try {
                     reinterpret_cast<const char*>(bandStates.data() + side * 2U),
                     2U * sizeof(float));
             }
+        }
         }
 
         // 作用：写过程产品 process/<model>_T=<token>.bin 与 .json 并登记到 runIndex。type：
@@ -9940,13 +10854,13 @@ try {
         if (saveEnergyProcess) writeProcessMetadata("energy");
         if (pa > 0) writeProcessMetadata("photovoltaic");
 
-        binary.close();
+        if (writeNodeRecords) binary.close();
         pvCsv.close();
         pvSummary.flush();
-        if (!binary || !pvCsv || !pvSummary) {
+        if ((writeNodeRecords && !binary) || !pvCsv || !pvSummary) {
             throw std::runtime_error("FacetEB cannot finish time-step output");
         }
-        runIndex.value["products"].push_back(".facet_steps/energy_T=" + token + ".bin");
+        if (writeNodeRecords) runIndex.value["products"].push_back(".facet_steps/energy_T=" + token + ".bin");
         runIndex.value["products"].push_back("photovoltaic_node_" + std::to_string(node) + ".csv");
         // 登记本节点完成记录（收敛、迭代数、残差等）并写 run index；中断的运行可能留有旧节点文件，
         // 是否完成以此处记录为准。
@@ -9964,6 +10878,21 @@ try {
             nodeRecord["urbanRoofWind_m_s"] = urbanExchange.roofWind;
         }
         if (!nodeSensitivity.is_null()) nodeRecord["sensitivity"] = nodeSensitivity;
+        // A2-3：本节点叶片求根失败（已降级）的汇总：一条 warning + 节点记录 leafSolveFailures。
+        {
+            const std::uint64_t failures = leafSolveFailures.load() - leafSolveFailuresReported;
+            if (failures > 0) {
+                const auto facets = static_cast<std::uint64_t>(
+                    std::count(leafSolveFailedFacet.begin(), leafSolveFailedFacet.end(), std::uint8_t{1}));
+                leafSolveFailuresReported += failures;
+                leafSolveFailedFacetTotal += facets;
+                std::fill(leafSolveFailedFacet.begin(), leafSolveFailedFacet.end(), std::uint8_t{0});
+                nodeRecord["leafSolveFailures"] = {{"facets", facets}, {"evaluations", failures}};
+                std::cerr << "faceteb: warning: node " << node << ": leaf temperature/stomatal solve failed for "
+                          << facets << " leaf facet(s) (" << failures << " evaluation(s)); degraded to the previous "
+                          << "stomatal resistance (closed stomata if none) and the current leaf temperature\n";
+            }
+        }
         runIndex.value["products"].push_back(diagnosticFile);
         runIndex.value["completed"].push_back(std::move(nodeRecord));
         runIndex.value.update(convergenceMetadata(worstFailingFacets, runConvergence));
@@ -9972,6 +10901,7 @@ try {
         runIndex.writeOrWarn();
 
         latestNode = node;
+        if (useCpuBackend) latest.backend = "CPU raster Facet RT-EB coupled";
         latest.graph = graph;
         latest.sunlit = std::move(sunlit);
         latest.solution = std::move(radiativeSolution);
@@ -10040,7 +10970,7 @@ try {
             }
         }
     } catch (const std::exception& error) {
-        nodeLoopError = error.what();
+        nodeLoopError = jsonUtf8(error.what());  // A1-1：写进 faceteb_run.json 的 error/stopped.reason
         failedNode = node;
         std::cerr << "faceteb: node " << node << " failed: " << error.what()
                   << "; stopping and keeping the " << (latestNode - startNode + 1) << " committed node(s)\n";
@@ -10058,6 +10988,19 @@ try {
     const auto lastCompletedNode = latestNode >= startNode ? ProjectJson::Json(latestNode) : ProjectJson::Json(nullptr);
     latest.totalMs = milliseconds(totalBegin, Clock::now());
     latest.solveMs = latest.totalMs;
+
+    // 配置级激光雷达 / 毫米波雷达：全部节点之后运行一次，水体温度取最后一个已完成节点（未启用时直接返回）。
+    if (input.extension() == ".json" || input.extension() == ".JSON") {
+        try {
+            const ProjectJson project = ProjectJson::load(input.string(), "faceteb");
+            // 2026-12-15：主动传感器实际写出的文件（LAS、波形、光斑、摘要、毫米波点表、距离–方位图）登记到 products。
+            const auto activeProducts = runFacetActiveSensors(project, scene, latestNode >= startNode ? &latestStateTemperature : nullptr,
+                                                              outputDirectory, "faceteb");
+            for (const auto& product : activeProducts) runIndex.value["products"].push_back(product);
+        } catch (const std::exception& error) {
+            std::cerr << "faceteb: warning: LiDAR/mmWave were not simulated (" << error.what() << ")\n";
+        }
+    }
 
     const auto ebWriteBegin = Clock::now();
     const bool binaryOutput = binaryOutputFromInput(xml);
@@ -10211,6 +11154,12 @@ try {
         runIndex.value["solverDiagnostics"] = {
             {"temperatureRootCalls", rootCalls}, {"temperatureRootUnconverged", rootUnconverged},
             {"coupledLeafCalls", leafCalls}, {"coupledLeafUnconverged", leafUnconverged}};
+        // A2-3：叶片求根抛异常而降级的次数与面元数（各节点之和）；只在发生时写，正常运行的索引不变。
+        // FACET_SOLVER_DIAG 行格式保持不变（服务端按列解析）。
+        if (leafSolveFailures.load() > 0) {
+            runIndex.value["solverDiagnostics"]["leafSolveFailures"] = leafSolveFailures.load();
+            runIndex.value["solverDiagnostics"]["leafSolveFailedFacets"] = leafSolveFailedFacetTotal;
+        }
         std::cout << "FACET_SOLVER_DIAG\t" << rootCalls << '\t' << rootUnconverged
                   << '\t' << leafCalls << '\t' << leafUnconverged << std::endl;
     }
@@ -10236,8 +11185,11 @@ try {
     if (soilBottomFallbackSides > 0)
         std::cerr << "stream-engine: warning: soilBottomBoundary = fixedTemperature: " << soilBottomFallbackSides
                   << " ground side(s) without a valid soilSet Tsoil (175-380 K) use the initial surface temperature\n";
+    // 传感器成像摘要（2026-12-11 起由引擎出图）：写出的影像数、实际后端（gpu / cpu / gpu+cpu）与 warning。
+    runIndex.value["sensorImages"] = {{"files", imageFiles}, {"backend", imageBackends},
+                                      {"warnings", imageWarnings}};
     runIndex.write();
-    if (shadowEnergy) {
+    if (auditRequested && shadowEvaluations > 0) {
         std::cerr << "faceteb: audited facets by class:";
         for (const auto& [label, count] : shadowClassFacets) std::cerr << " " << label << "=" << count;
         std::cerr << "\n";

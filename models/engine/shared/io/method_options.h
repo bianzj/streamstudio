@@ -197,9 +197,10 @@ inline ue::DiffuseSplit diffuseSplit(const Json& light)
 }
 
 // 决定 #13：scene.background.soilEmissivityModel（旧 heterogeneityEnabled：true → hapke，false → constant），缺字段 = hapke。
-// 返回 Hapke 角度效应强度（hapke：angularEffectStrength，隐藏参数，缺省 0.5，夹到 [0, 1]；constant：0）。
-// 缺省强度保留 0.5：st 的 Hapke（shared/imaging/physics/hapke.h）不等价于 fe/ve 强度 1.0，见 options-hs-report.md。
-inline constexpr float kDefaultAngularEffectStrength = 0.5f;
+// 返回 Hapke 角度效应强度（hapke：angularEffectStrength，隐藏参数，缺省 1.0，夹到 [0, 1]；constant：0）。
+// 2026-12-10（用户决定）：Hapke 土壤发射率 CPU 与 GPU 做成一个——GPU 改用 CPU 的半球锚定后，
+// 缺省强度 1.0 与 STREAM 成像完全一致（原 0.5 是为弥补两侧公式不等价）。
+inline constexpr float kDefaultAngularEffectStrength = 1.0f;
 inline ue::SoilEmissivityModel soilEmissivity(const Json& background)
 {
     const auto model = resolve<ue::SoilEmissivityModel>({{&background, "soilEmissivityModel", "scene.background.soilEmissivityModel", false}});

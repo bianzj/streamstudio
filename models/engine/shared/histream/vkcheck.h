@@ -14,11 +14,14 @@
 #include <stdexcept>
 #include <string>
 
+// 只有设备操作失败触发体元重算。输入、数值诊断和写盘失败不应伪装成设备故障。
+struct VulkanExecutionError : std::runtime_error { using std::runtime_error::runtime_error; };
+
 // 作用：检查 Vulkan 调用返回值，非 VK_SUCCESS 时抛出异常。
 // 输入：result 为 Vulkan 返回码，operation 为用于报错的操作名；无返回值。
 // Device loss (e.g. a Windows TDR) must fail the run instead of producing zero images.
 inline void vkCheck(VkResult result, const char* operation)
 {
     if (result != VK_SUCCESS)
-        throw std::runtime_error(std::string(operation) + " failed: VkResult " + std::to_string(static_cast<int>(result)));
+        throw VulkanExecutionError(std::string(operation) + " failed: VkResult " + std::to_string(static_cast<int>(result)));
 }

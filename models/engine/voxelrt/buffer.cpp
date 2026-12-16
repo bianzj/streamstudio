@@ -362,6 +362,32 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     surfio->m_pBufferLad = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLad, surfio->lads, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxelrt/buffer.cpp:360"));
     cmdGen.submitAndWait(cmdBufLad);
 
+    // 2026-12-15：逐体元光谱行（行号 + 1，0 = 网格光谱）：三维栅格参数的逐列 BSM 土壤光谱变体（surface_raster.h）。
+    //   未配置时只放单个 0（着色器 voxelSpectralId 越界即用网格光谱），结果逐位不变。
+    {
+        std::vector<int32_t> rows(1, 0);
+        const auto& source = voxellstio->voxelSpectralRows;
+        if (!source.empty()) {
+            rows.assign(source.size(), 0);
+            for (std::size_t i = 0; i < source.size(); ++i) rows[i] = source[i] >= 0 ? source[i] + 1 : 0;
+        }
+        VkCommandBuffer cmdBufRows = cmdGen.createCommandBuffer();
+        voxellstio->m_pVoxelSpectralBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufRows, rows,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:voxelSpectral"));
+        cmdGen.submitAndWait(cmdBufRows);
+    }
+    // 2026-12-16：逐体元组分温度覆盖（向阳、背阴 K；≤ 0 / NaN = 材质 thermals）：三维栅格参数 componentTemperatures。
+    //   未配置时只放单个 (-1, -1)（着色器 voxelTemperature 越界即用材质温度），结果逐位不变。
+    {
+        std::vector<float> temperatures(2, -1.0f);
+        const auto& source = voxellstio->voxelTemperatures;
+        if (!source.empty()) temperatures = source;
+        VkCommandBuffer cmdBufTemperature = cmdGen.createCommandBuffer();
+        voxellstio->m_pVoxelTemperatureBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufTemperature,
+            temperatures, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:voxelTemperature"));
+        cmdGen.submitAndWait(cmdBufTemperature);
+    }
+
 
     m_pAlloc->finalizeAndReleaseStaging();
 
@@ -396,10 +422,8 @@ void Buffer::destroy(std::shared_ptr<VoxelrtIO> &voxellstio){
 //    m_pAlloc->destroy(*(voxelio->m_pSurfLBuffer));
 
 
-    if (meshio->thermals.size() > 0) // no utilise the isTemperature
-    {
-        if (meshio->m_pBufferThermal) m_pAlloc->destroy(*(meshio->m_pBufferThermal));
-    }
+    // A10-2：thermals 为空时也会创建 1 元素占位缓冲（见上方 createBuffer），按指针判空销毁避免显存泄漏。
+    if (meshio->m_pBufferThermal) m_pAlloc->destroy(*(meshio->m_pBufferThermal));
     if (voxelio->m_pTempeBuffer) m_pAlloc->destroy(*(voxelio->m_pTempeBuffer));
 
     // 占位缓冲在 canopies 为空时也会创建，按指针判空销毁（原先按 size 判断会漏掉占位缓冲）。
@@ -413,6 +437,8 @@ void Buffer::destroy(std::shared_ptr<VoxelrtIO> &voxellstio){
     if (voxelio->m_pVoxelHexBuffer) m_pAlloc->destroy(*(voxelio->m_pVoxelHexBuffer));
 
     if (surfio->m_pBufferLad) m_pAlloc->destroy(*(surfio->m_pBufferLad));
+    if (voxellstio->m_pVoxelSpectralBuffer) m_pAlloc->destroy(*(voxellstio->m_pVoxelSpectralBuffer));  // 2026-12-15
+    if (voxellstio->m_pVoxelTemperatureBuffer) m_pAlloc->destroy(*(voxellstio->m_pVoxelTemperatureBuffer));  // 2026-12-16
 
     if (voxellstio->m_pBufferSensor) m_pAlloc->destroy(*(voxellstio->m_pBufferSensor));
     if (voxellstio->m_pBufferWave) m_pAlloc->destroy(*(voxellstio->m_pBufferWave));

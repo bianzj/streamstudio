@@ -1,3 +1,7 @@
+// 2026-12-15：高光谱阈值（波段数超过它即按“多波段”处理）：服务端分地类统计只算代表波段、前端不自动统计、
+//   波段表折叠，三处同值（与引擎 writeTiff 改按波段存储的阈值 24 一致）。
+export const MANY_BANDS = 24
+
 // Integer offset of a source pixel in the reference raster. Equal CRS and
 // affine axes are required because class codes must never be interpolated.
 export function rasterGridOffset(reference, source) {

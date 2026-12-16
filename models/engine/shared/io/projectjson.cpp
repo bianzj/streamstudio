@@ -22,6 +22,8 @@
 #include "projectjson.h"
 #include "method_options.h"  // 2026-12-09 方法选项（决定 #3）
 #include "seproject.h"
+#include "../imaging/physics/microwave_presets.h"
+#include "../physics/atmosphere_lut_core.h"  // 2026-12-15：atmosphere_range（水汽 / 能见度范围唯一定义）
 
 #include <algorithm>
 #include <cctype>
@@ -154,6 +156,564 @@ const ProjectJson::Json& ProjectJson::materials() const { return arrayMember(m_c
 const ProjectJson::Json& ProjectJson::meteorology() const { return objectMember(m_configuration, "meteo"); }
 const ProjectJson::Json& ProjectJson::atmosphere() const { return objectMember(m_configuration, "atmosphere"); }
 const ProjectJson::Json& ProjectJson::fluid() const { return objectMember(m_configuration, "fluid"); }
+const ProjectJson::Json& ProjectJson::microwave() const {
+    const auto& cfg = objectMember(m_configuration, "microwave");
+    if (!cfg.empty()) return cfg;
+    return objectMember(m_root, "microwave");
+}
+
+// 作用：三维微波大气（被动/主动共用）：随 configuration.atmosphere.enabled，与光学同一 model / waterVapor
+// （同 readAtmosphere 的取值与限幅），传感器高度取 sensor.height（与光学大气校正同一取值），
+// 微波专有键 surfaceTemperatureK / surfacePressureHpa / surfaceAltitudeM / cloudLiquidWater / cloudBaseKm / cloudTopKm 可选。
+// 2026-12-15：model / waterVapor 等取值不再依赖 enabled（原先 enabled=false 直接返回缺省，毫米波雷达因此忽略
+//   atmosphere.model / waterVapor）。enabled 只表示光学/热红外与被动/主动微波整层大气校正开关：被动与主动三维微波经
+//   buildMicrowaveAtmosphere 仍按 cfg.enabled 判断是否启用，行为不变；毫米波雷达的水平路径气温/水汽始终读取这些值。
+stream::MicrowaveAtmosphereConfig ProjectJson::microwaveAtmosphereConfig(std::vector<std::string>* warnings) const {
+    stream::MicrowaveAtmosphereConfig cfg;
+    const auto& atm = atmosphere();
+    cfg.enabled = boolean(atm, "enabled", false);
+    cfg.model = string(atm, "model", "midlatitude-summer");
+    bool known = true;
+    stream::microwaveStandardAtmosphere(cfg.model, &known);
+    if (!known) {
+        if (warnings) warnings->push_back("微波大气：未知的 atmosphere.model=\"" + cfg.model + "\"，按 midlatitude-summer 剖面计算");
+        cfg.model = "midlatitude-summer";
+    }
+    // 2026-12-15：水汽范围取 atmosphere_range（全引擎同一组值 [0, 20] g cm-2；原 [0.5, 5]）。
+    cfg.waterVapor = atmosphere_range::clampWaterVapor(static_cast<double>(number(atm, "waterVapor", 2.0f)));
+    cfg.sensorAltitudeM = std::max(0.01, static_cast<double>(number(sensor(), "height", 3000.0f)));
+    const auto opt = [&](const char* key, double fallback, double lo, double hi) {
+        const float v = number(atm, key, std::numeric_limits<float>::quiet_NaN());
+        return std::isfinite(v) ? std::clamp(static_cast<double>(v), lo, hi) : fallback;
+    };
+    cfg.surfaceTemperatureK = opt("surfaceTemperatureK", cfg.surfaceTemperatureK, 180.0, 340.0);
+    cfg.surfacePressureHpa = opt("surfacePressureHpa", cfg.surfacePressureHpa, 300.0, 1100.0);
+    cfg.surfaceAltitudeM = opt("surfaceAltitudeM", cfg.surfaceAltitudeM, -500.0, 8000.0);
+    cfg.cloudLiquidWater = opt("cloudLiquidWater", cfg.cloudLiquidWater, 0.0, 10.0);
+    cfg.cloudBaseKm = opt("cloudBaseKm", cfg.cloudBaseKm, 0.0, 15.0);
+    cfg.cloudTopKm = opt("cloudTopKm", cfg.cloudTopKm, 0.0, 16.0);
+    if (cfg.cloudTopKm <= cfg.cloudBaseKm) {
+        if (warnings) warnings->push_back("微波大气：cloudTopKm 不高于 cloudBaseKm，云顶按云底 + 1 km 计算");
+        cfg.cloudTopKm = cfg.cloudBaseKm + 1.0;
+    }
+    return cfg;
+}
+
+histream::mw3d::Config ProjectJson::microwaveConfig() const {
+    histream::mw3d::Config cfg;
+    const auto& mw = microwave();
+    if (mw.empty() || !boolean(mw, "enabled", false)) return cfg;
+
+    const auto numOf = [&](const Json& obj, const char* primary, const char* alias, double fallback, bool* given = nullptr) {
+        if (given) *given = false;
+        const auto readKey = [&](const char* key) -> std::pair<bool, double> {
+            if (!key || !obj.is_object()) return {false, fallback};
+            const auto it = obj.find(key);
+            if (it == obj.end() || it->is_null()) return {false, fallback};
+            if (it->is_number()) {
+                const double v = it->get<double>();
+                if (std::isfinite(v)) return {true, v};
+            }
+            return {false, fallback};
+        };
+        if (const auto [ok, v] = readKey(primary); ok) { if (given) *given = true; return v; }
+        if (const auto [ok, v] = readKey(alias); ok) { if (given) *given = true; return v; }
+        return fallback;
+    };
+    const auto pairOf = [&](const Json& obj, const char* key, std::array<double, 2> fallback) {
+        if (!obj.is_object()) return fallback;
+        const auto it = obj.find(key);
+        if (it == obj.end() || !it->is_array() || it->size() < 2) return fallback;
+        if ((*it)[0].is_number() && (*it)[1].is_number()) {
+            const double r = (*it)[0].get<double>(), im = (*it)[1].get<double>();
+            if (std::isfinite(r) && std::isfinite(im) && r >= 1.0 && im >= 0.0) return std::array<double, 2>{r, im};
+        }
+        return fallback;
+    };
+
+    const double baseClay = std::clamp(numOf(mw, "clayFraction", "clay_fraction", stream::kDefaultMicrowaveClay), 0.0, 1.0);
+    const double baseRms = std::clamp(numOf(mw, "roughnessRmsMm", "roughness_rms_mm", stream::kDefaultMicrowaveRmsMm), 0.0, 10000.0);
+    const double baseCorr = std::clamp(numOf(mw, "correlationLengthMm", "correlation_length_mm", stream::kDefaultMicrowaveCorrMm), 0.001, 1000000.0);
+    const double baseOmega = std::clamp(numOf(mw, "omega", nullptr, stream::kDefaultMicrowaveOmega), 0.0, 1.0);
+    const double baseB = std::clamp(numOf(mw, "bFactor", "b_factor", stream::kDefaultMicrowaveB), 0.0, 100.0);
+    const double baseVwc = std::clamp(numOf(mw, "vwcPerLai", "vwc_per_lai", stream::kDefaultMicrowaveVwcPerLai), 0.0, 100.0);
+    const double baseMaxVwc = std::clamp(numOf(mw, "maxVwc", "max_vwc", stream::kDefaultMicrowaveMaxVwc), 0.0, 1000.0);
+    const double baseQ = numOf(mw, "q", nullptr, -1.0);
+
+    bool smGiven = false;
+    double smVal = numOf(mw, "soilMoisture", "soil_moisture", -1.0, &smGiven);
+    if (smGiven) {
+        if (smVal > 1.0 && smVal <= 80.0) smVal *= 0.01;
+        if (smVal >= 0.0 && smVal <= 0.8) cfg.soilMoistureOverride = smVal;
+    }
+    cfg.skyBrightnessK = std::clamp(numOf(mw, "skyBrightnessK", "sky_brightness_k", 0.0), 0.0, 350.0);
+    cfg.buildingPermittivity = pairOf(mw, "buildingPermittivity", cfg.buildingPermittivity);
+    cfg.woodPermittivity = pairOf(mw, "woodPermittivity", cfg.woodPermittivity);
+    cfg.metalPermittivity = pairOf(mw, "metalPermittivity", cfg.metalPermittivity);
+    cfg.otherPermittivity = pairOf(mw, "otherPermittivity", cfg.otherPermittivity);
+    cfg.solidRoughnessRmsMm = std::clamp(numOf(mw, "solidRoughnessRmsMm", nullptr, cfg.solidRoughnessRmsMm), 0.0, 10000.0);
+    cfg.solidCorrelationLengthMm = std::clamp(numOf(mw, "solidCorrelationLengthMm", nullptr, cfg.solidCorrelationLengthMm), 0.001, 1000000.0);
+    cfg.samples = std::clamp(integer(mw, "samples", cfg.samples), 1, 64);
+    cfg.maxLeafHits = std::clamp(integer(mw, "maxLeafHits", cfg.maxLeafHits), 1, 256);
+    cfg.waterWindMs = std::clamp(numOf(mw, "waterWindMs", "water_wind_ms", stream::kDefaultWaterWindMs), 0.0, 60.0);
+    cfg.waterSalinityPsu = std::clamp(numOf(mw, "waterSalinityPsu", "water_salinity_psu", stream::kDefaultWaterSalinityPsu), 0.0, 45.0);
+    cfg.atmosphere = microwaveAtmosphereConfig(&cfg.warnings);
+
+    const auto& bands = arrayMember(mw, "bands");
+    for (size_t i = 0; i < bands.size() && cfg.bands.size() < static_cast<size_t>(stream::kMaxMicrowaveBands); ++i) {
+        const auto& item = bands[i];
+        if (!item.is_object()) continue;
+        stream::MicrowaveBand b;
+        b.name = string(item, "name", "MW" + std::to_string(i + 1));
+        for (char& c : b.name) if (c == ',' || c == '{' || c == '}' || c == '\r' || c == '\n') c = ' ';
+        double freq = numOf(item, "frequencyGHz", "center_frequency_ghz", std::numeric_limits<double>::quiet_NaN());
+        if (!std::isfinite(freq)) freq = numOf(item, "center", "frequency", std::numeric_limits<double>::quiet_NaN());
+        if (!std::isfinite(freq) || freq < stream::kMicrowaveFreqMinGHz || freq > stream::kMicrowaveFreqMaxGHz) {
+            cfg.warnings.push_back("微波波段 " + b.name + " 频率无效（须在 0.5–100 GHz），已跳过");
+            continue;
+        }
+        b.frequencyGHz = freq;
+        b.clayFraction = std::clamp(numOf(item, "clayFraction", "clay_fraction", baseClay, &b.clayOverride), 0.0, 1.0);
+        b.roughnessRmsMm = std::clamp(numOf(item, "roughnessRmsMm", "roughness_rms_mm", baseRms, &b.rmsOverride), 0.0, 10000.0);
+        b.correlationLengthMm = std::clamp(numOf(item, "correlationLengthMm", "correlation_length_mm", baseCorr, &b.corrOverride), 0.001, 1000000.0);
+        b.omega = std::clamp(numOf(item, "omega", nullptr, baseOmega), 0.0, 1.0);
+        b.bFactor = std::clamp(numOf(item, "bFactor", "b_factor", baseB), 0.0, 100.0);
+        b.vwcPerLai = std::clamp(numOf(item, "vwcPerLai", "vwc_per_lai", baseVwc), 0.0, 100.0);
+        b.maxVwc = std::clamp(numOf(item, "maxVwc", "max_vwc", baseMaxVwc), 0.0, 1000.0);
+        bool qGiven = false;
+        const double qVal = numOf(item, "q", nullptr, baseQ, &qGiven);
+        b.qOverride = (qGiven || baseQ >= 0.0) ? std::clamp(qVal, 0.0, 0.5) : -1.0;
+        bool interpolated = false;
+        stream::microwaveQhnQ(b.frequencyGHz, b.qOverride, &interpolated);
+        if (interpolated) {
+            std::ostringstream msg;
+            msg << "微波波段 " << b.name << "(" << std::fixed << std::setprecision(2) << b.frequencyGHz
+                << " GHz) 不在 L/C/X 三锚点窗口内，Q 按三锚点插值/钳位计算";
+            cfg.warnings.push_back(msg.str());
+        }
+        cfg.bands.push_back(std::move(b));
+    }
+    // 没有有效 bands 时按 microwave.preset 展开（缺省或未知预设回退 STREAM 三锚点并写 warning；与像元版同一预设表）。
+    if (cfg.bands.empty()) {
+        const std::string presetKey = string(mw, "preset", "");
+        const auto& table = stream::passiveMicrowavePresets();
+        const stream::MicrowaveSensorPreset* preset = presetKey.empty() ? nullptr : stream::findMicrowavePreset(table, presetKey);
+        if (!preset) {
+            preset = &table.front();
+            cfg.warnings.push_back(presetKey.empty()
+                ? "microwave.enabled=true 但没有有效的 bands 和 preset，按 STREAM 三锚点（1.41 / 6.925 / 10.65 GHz）模拟"
+                : "未知的被动微波预设 microwave.preset=\"" + presetKey + "\"，已回退 STREAM 三锚点；可用：" + stream::microwavePresetKeyList(table));
+        }
+        for (const auto& ch : preset->channels) {
+            stream::MicrowaveBand b;
+            b.name = ch.name;
+            b.frequencyGHz = ch.frequencyGHz;
+            b.clayFraction = baseClay;
+            b.roughnessRmsMm = baseRms;
+            b.correlationLengthMm = baseCorr;
+            b.omega = baseOmega;
+            b.bFactor = baseB;
+            b.vwcPerLai = baseVwc;
+            b.maxVwc = baseMaxVwc;
+            b.qOverride = baseQ >= 0.0 ? std::clamp(baseQ, 0.0, 0.5) : -1.0;
+            cfg.bands.push_back(std::move(b));
+        }
+    }
+    cfg.enabled = true;
+    return cfg;
+}
+
+const ProjectJson::Json& ProjectJson::radar() const {
+    const auto& cfg = objectMember(m_configuration, "radar");
+    if (!cfg.empty()) return cfg;
+    return objectMember(m_root, "radar");
+}
+
+histream::mw3d::RadarConfig ProjectJson::radarConfig() const {
+    const auto& rd = radar();
+    if (rd.empty() || !boolean(rd, "enabled", false)) return {};
+    return radarConfigFrom(rd);
+}
+
+// 作用：按 configuration.radar 的键名解析一个主动微波配置对象（不检查 enabled）；毫米波雷达（mmwaveConfig）
+//   用同一函数解析表面散射参数，保证两者键名、缺省与限幅一致。
+histream::mw3d::RadarConfig ProjectJson::radarConfigFrom(const Json& rd) const {
+    histream::mw3d::RadarConfig cfg;
+
+    const auto numOf = [&](const Json& obj, const char* primary, const char* alias, double fallback, bool* given = nullptr) {
+        if (given) *given = false;
+        const auto readKey = [&](const char* key) -> std::pair<bool, double> {
+            if (!key || !obj.is_object()) return {false, fallback};
+            const auto it = obj.find(key);
+            if (it == obj.end() || it->is_null()) return {false, fallback};
+            if (it->is_number()) {
+                const double v = it->get<double>();
+                if (std::isfinite(v)) return {true, v};
+            }
+            return {false, fallback};
+        };
+        if (const auto [ok, v] = readKey(primary); ok) { if (given) *given = true; return v; }
+        if (const auto [ok, v] = readKey(alias); ok) { if (given) *given = true; return v; }
+        return fallback;
+    };
+    const auto pairOf = [&](const Json& obj, const char* key, std::array<double, 2> fallback) {
+        if (!obj.is_object()) return fallback;
+        const auto it = obj.find(key);
+        if (it == obj.end() || !it->is_array() || it->size() < 2) return fallback;
+        if ((*it)[0].is_number() && (*it)[1].is_number()) {
+            const double r = (*it)[0].get<double>(), im = (*it)[1].get<double>();
+            if (std::isfinite(r) && std::isfinite(im) && r >= 1.0 && im >= 0.0) return std::array<double, 2>{r, im};
+        }
+        return fallback;
+    };
+
+    const double defRms = std::clamp(numOf(rd, "roughnessRmsMm", "roughness_rms_mm", stream::kDefaultRadarRmsMm), 0.0, 10000.0);
+    const double defACo = std::clamp(numOf(rd, "wcmACo", "wcm_a_co", stream::kDefaultRadarWcmACo), 0.0, 10.0);
+    const double defACross = std::clamp(numOf(rd, "wcmACross", "wcm_a_cross", stream::kDefaultRadarWcmACross), 0.0, 10.0);
+    const double defB = std::clamp(numOf(rd, "wcmB", "wcm_b", stream::kDefaultRadarWcmB), 0.0, 100.0);
+    const double defVwcPerLai = std::clamp(numOf(rd, "vwcPerLai", "vwc_per_lai", stream::kDefaultRadarVwcPerLai), 0.0, 100.0);
+    const double defMaxVwc = std::clamp(numOf(rd, "maxVwc", "max_vwc", stream::kDefaultRadarMaxVwc), 0.0, 1000.0);
+    const double defWind = std::clamp(numOf(rd, "waterWindMs", "water_wind_ms", stream::kDefaultRadarWaterWindMs), 0.5, 60.0);
+
+    bool smGiven = false;
+    const double smOv = numOf(rd, "soilMoisture", "soil_moisture", -1.0, &smGiven);
+    if (smGiven && smOv >= 0.0) cfg.soilMoistureOverride = smOv > 1.0 && smOv <= 80.0 ? smOv * 0.01 : std::clamp(smOv, 0.0, 0.8);
+
+    cfg.buildingPermittivity = pairOf(rd, "buildingPermittivity", cfg.buildingPermittivity);
+    cfg.woodPermittivity = pairOf(rd, "woodPermittivity", cfg.woodPermittivity);
+    cfg.metalPermittivity = pairOf(rd, "metalPermittivity", cfg.metalPermittivity);
+    cfg.otherPermittivity = pairOf(rd, "otherPermittivity", cfg.otherPermittivity);
+    cfg.solidRoughnessRmsMm = std::clamp(numOf(rd, "solidRoughnessRmsMm", nullptr, cfg.solidRoughnessRmsMm), 0.0, 1000.0);
+    cfg.dihedralGain = std::clamp(numOf(rd, "dihedralGain", "dihedral_gain", cfg.dihedralGain), 0.0, 100.0);
+    cfg.dihedralSigma = std::clamp(numOf(rd, "dihedralSigma", "dihedral_sigma", cfg.dihedralSigma), 0.005, 1.0);
+    cfg.looks = std::clamp(integer(rd, "looks", cfg.looks), 0, 64);
+    cfg.samples = std::clamp(integer(rd, "samples", cfg.samples), 1, 64);
+    cfg.maxLeafHits = std::clamp(integer(rd, "maxLeafHits", cfg.maxLeafHits), 1, 256);
+    cfg.waterSalinityPsu = std::clamp(numOf(rd, "waterSalinityPsu", "water_salinity_psu", stream::kDefaultWaterSalinityPsu), 0.0, 45.0);
+    cfg.atmosphere = microwaveAtmosphereConfig(&cfg.warnings);
+
+    const auto& bands = arrayMember(rd, "bands");
+    for (size_t i = 0; i < bands.size() && cfg.bands.size() < static_cast<size_t>(stream::kMaxRadarBands); ++i) {
+        const auto& item = bands[i];
+        if (!item.is_object()) continue;
+        double freq = numOf(item, "frequencyGHz", "center_frequency_ghz", -1.0);
+        if (freq < 0.0) freq = numOf(item, "center", "frequency", -1.0);
+        if (!std::isfinite(freq) || freq < stream::kRadarFreqMinGHz || freq > stream::kRadarFreqMaxGHz) {
+            std::ostringstream msg;
+            msg << "主动微波波段 #" << (i + 1) << " 频率超出 " << stream::kRadarFreqMinGHz << "–" << stream::kRadarFreqMaxGHz << " GHz，已跳过";
+            cfg.warnings.push_back(msg.str());
+            continue;
+        }
+        if (freq > stream::kRadarCalibratedMaxGHz) {
+            std::ostringstream msg;
+            msg << "主动微波波段 #" << (i + 1) << "（" << freq << " GHz）高于 " << stream::kRadarCalibratedMaxGHz
+                << " GHz：土壤 Oh/Mironov 与 Water Cloud 缺省系数为外推";
+            cfg.warnings.push_back(msg.str());
+        }
+        stream::RadarBand b;
+        b.name = string(item, "name", "SAR" + std::to_string(i + 1));
+        for (auto& c : b.name) if (c == ',' || c == '{' || c == '}' || c == '\r' || c == '\n') c = ' ';
+        b.frequencyGHz = freq;
+        b.roughnessRmsMm = std::clamp(numOf(item, "roughnessRmsMm", "roughness_rms_mm", defRms, &b.rmsOverride), 0.0, 10000.0);
+        b.wcmACo = std::clamp(numOf(item, "wcmACo", "wcm_a_co", defACo), 0.0, 10.0);
+        b.wcmACross = std::clamp(numOf(item, "wcmACross", "wcm_a_cross", defACross), 0.0, 10.0);
+        b.wcmB = std::clamp(numOf(item, "wcmB", "wcm_b", defB), 0.0, 100.0);
+        b.vwcPerLai = std::clamp(numOf(item, "vwcPerLai", "vwc_per_lai", defVwcPerLai), 0.0, 100.0);
+        b.maxVwc = std::clamp(numOf(item, "maxVwc", "max_vwc", defMaxVwc), 0.0, 1000.0);
+        b.waterWindMs = std::clamp(numOf(item, "waterWindMs", "water_wind_ms", defWind), 0.5, 60.0);
+        cfg.bands.push_back(std::move(b));
+    }
+    // 没有有效 bands 时按 radar.preset 展开（缺省或未知预设回退 Sentinel-1 并写 warning；与像元版同一预设表）。
+    if (cfg.bands.empty()) {
+        const std::string presetKey = string(rd, "preset", "");
+        const auto& table = stream::radarPresets();
+        const stream::MicrowaveSensorPreset* preset = presetKey.empty() ? nullptr : stream::findMicrowavePreset(table, presetKey);
+        if (!preset) {
+            preset = &table.front();
+            cfg.warnings.push_back(presetKey.empty()
+                ? "radar.enabled=true 但没有有效的 bands 和 preset，按 Sentinel-1 C 波段（5.405 GHz）模拟"
+                : "未知的主动微波预设 radar.preset=\"" + presetKey + "\"，已回退 Sentinel-1；可用：" + stream::microwavePresetKeyList(table));
+        }
+        for (const auto& ch : preset->channels) {
+            stream::RadarBand b;
+            b.name = ch.name;
+            b.frequencyGHz = ch.frequencyGHz;
+            b.roughnessRmsMm = defRms;
+            b.wcmACo = defACo;
+            b.wcmACross = defACross;
+            b.wcmB = defB;
+            b.vwcPerLai = defVwcPerLai;
+            b.maxVwc = defMaxVwc;
+            b.waterWindMs = defWind;
+            cfg.bands.push_back(std::move(b));
+        }
+    }
+    cfg.enabled = true;
+    return cfg;
+}
+
+const ProjectJson::Json& ProjectJson::lidar() const {
+    const auto& cfg = objectMember(m_configuration, "lidar");
+    if (!cfg.empty()) return cfg;
+    return objectMember(m_root, "lidar");
+}
+
+namespace {
+// 作用：激光雷达/毫米波雷达配置共用的有界数值读取：缺失或 null 返回 fallback；非数值/非有限值回退并记 warning；
+//   越界限幅并记 warning（warning 前缀为节名，如 "lidar."）。
+double boundedNumber(const ProjectJson::Json& obj, const char* section, const char* key, double fallback, double lo, double hi,
+                     std::vector<std::string>& warnings) {
+    if (!obj.is_object()) return fallback;
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_null()) return fallback;
+    if (!it->is_number() || !std::isfinite(it->get<double>())) {
+        warnings.push_back(std::string(section) + key + " 不是有效数值，已用缺省值");
+        return fallback;
+    }
+    const double value = it->get<double>();
+    if (value < lo || value > hi) {
+        std::ostringstream msg;
+        msg << section << key << "=" << value << " 超出范围 [" << lo << ", " << hi << "]，已限幅";
+        warnings.push_back(msg.str());
+        return std::clamp(value, lo, hi);
+    }
+    return value;
+}
+
+std::string lowerText(std::string text) {
+    for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+// 两个数构成的平面点（[north, east] 或 {north, east}）。
+bool northEastPoint(const ProjectJson::Json& value, std::array<double, 2>& out) {
+    if (value.is_array() && value.size() >= 2 && value[0].is_number() && value[1].is_number()) {
+        out = {value[0].get<double>(), value[1].get<double>()};
+    } else if (value.is_object() && value.contains("north") && value.contains("east") &&
+               value["north"].is_number() && value["east"].is_number()) {
+        out = {value["north"].get<double>(), value["east"].get<double>()};
+    } else return false;
+    return std::isfinite(out[0]) && std::isfinite(out[1]);
+}
+}  // namespace
+
+// 作用：解析 configuration.lidar（三维激光雷达点云/全波形模拟）。缺失或 enabled=false 时返回关闭的缺省配置。
+// 约定：数值一律按 double 读取（地理原点坐标需要双精度）；非有限值回退缺省；越界值限幅并记 warning；
+//   平台/扫描方式的未知取值回退缺省并记 warning（健壮优先，不抛异常）。键名与取值见 physics/lidar_config.h。
+histream::lidar::Config ProjectJson::lidarConfig() const {
+    histream::lidar::Config cfg;
+    const auto& ld = lidar();
+    if (ld.empty() || !boolean(ld, "enabled", false)) return cfg;
+    auto& warnings = cfg.warnings;
+    const auto num = [&](const Json& obj, const char* key, double fallback, double lo, double hi) {
+        return boundedNumber(obj, "lidar.", key, fallback, lo, hi, warnings);
+    };
+    const auto lower = [](std::string text) { return lowerText(std::move(text)); };
+    const double big = 1.0e12;
+    const std::string platform = lower(string(ld, "platform", "airborne"));
+    if (platform == "airborne" || platform == "als" || platform == "uav" || platform == "uls") cfg.platform = histream::lidar::Platform::Airborne;
+    else if (platform == "terrestrial" || platform == "tls" || platform == "ground") cfg.platform = histream::lidar::Platform::Terrestrial;
+    else if (platform == "spaceborne" || platform == "satellite" || platform == "gedi") cfg.platform = histream::lidar::Platform::Spaceborne;
+    else warnings.push_back("未知的 lidar.platform=\"" + platform + "\"，按 airborne 模拟（可用 airborne / terrestrial / spaceborne）");
+    cfg.wavelengthNm = num(ld, "wavelengthNm", cfg.wavelengthNm, 400.0, 2500.0);
+    cfg.beamDivergenceMrad = num(ld, "beamDivergenceMrad", cfg.beamDivergenceMrad, -1.0, 100.0);
+    cfg.pulseWidthNs = num(ld, "pulseWidthNs", cfg.pulseWidthNs, -1.0, 100.0);
+    cfg.footprintSamples = static_cast<int>(num(ld, "footprintSamples", cfg.footprintSamples, -1.0, 4096.0));
+    cfg.maxReturns = static_cast<int>(num(ld, "maxReturns", cfg.maxReturns, 1.0, 7.0));
+    cfg.detectionThreshold = num(ld, "detectionThreshold", cfg.detectionThreshold, -1.0, 10.0);
+    cfg.referenceRangeM = num(ld, "referenceRangeM", cfg.referenceRangeM, -1.0, 1.0e7);
+    cfg.maxRangeM = num(ld, "maxRangeM", cfg.maxRangeM, -1.0, 1.0e7);
+    // 2026-12-15：≤0 为“按平台缺省”的哨兵，但极小正数会被当作有效值（发散角≈0 使光斑子射线退化为一条、
+    //   参考距离≈0 使回波振幅 (R_ref/R)² 全部低于门限、量程≈0 没有回波）。正数低于物理下限时夹到下限并记 warning。
+    const auto sentinelFloor = [&](double& value, const char* key, double minimum) {
+        if (value > 0.0 && value < minimum) {
+            std::ostringstream msg;
+            msg << "lidar." << key << "=" << value << " 低于下限 " << minimum << "，按 " << minimum << " 计算（≤0 表示按平台缺省）";
+            warnings.push_back(msg.str());
+            value = minimum;
+        }
+    };
+    sentinelFloor(cfg.beamDivergenceMrad, "beamDivergenceMrad", 0.01);
+    sentinelFloor(cfg.pulseWidthNs, "pulseWidthNs", 0.1);
+    sentinelFloor(cfg.detectionThreshold, "detectionThreshold", 1.0e-6);
+    sentinelFloor(cfg.referenceRangeM, "referenceRangeM", 1.0);
+    sentinelFloor(cfg.maxRangeM, "maxRangeM", 1.0);
+    cfg.rangeNoiseM = num(ld, "rangeNoiseM", cfg.rangeNoiseM, 0.0, 10.0);
+    cfg.binNs = num(ld, "binNs", cfg.binNs, 0.05, 20.0);
+    cfg.atmosphereTransmittance = num(ld, "atmosphereTransmittance", cfg.atmosphereTransmittance, 0.0, 1.0);
+    cfg.leafTransmission = boolean(ld, "leafTransmission", cfg.leafTransmission);
+    cfg.maxInteractions = static_cast<int>(num(ld, "maxInteractions", cfg.maxInteractions, 1.0, 1024.0));
+    cfg.seed = static_cast<uint32_t>(num(ld, "seed", cfg.seed, 0.0, 4294967295.0));
+    if (const auto it = ld.find("waveform"); it != ld.end() && it->is_boolean()) cfg.waveform = it->get<bool>() ? 1 : 0;
+    cfg.maxPulses = static_cast<long long>(num(ld, "maxPulses", static_cast<double>(cfg.maxPulses), 1.0, 2.0e9));
+    cfg.originEast = num(ld, "originEast", 0.0, -big, big);
+    cfg.originNorth = num(ld, "originNorth", 0.0, -big, big);
+    cfg.originHeight = num(ld, "originHeight", 0.0, -1.0e6, 1.0e6);
+    cfg.epsg = static_cast<int>(num(ld, "epsg", 0.0, 0.0, 65535.0));
+    cfg.fileName = string(ld, "fileName", cfg.fileName);
+    if (cfg.fileName.empty()) cfg.fileName = "lidar";
+
+    // 两个数构成的点（[north, east] 或 {north, east}）。
+    const auto pointOf = [](const Json& value, std::array<double, 2>& out) { return northEastPoint(value, out); };
+
+    const auto& air = objectMember(ld, "airborne");
+    auto& a = cfg.airborne;
+    a.altitudeM = num(air, "altitudeM", a.altitudeM, 1.0, 100000.0);
+    a.speedMs = num(air, "speedMs", a.speedMs, 0.1, 1000.0);
+    a.pulseRateHz = num(air, "pulseRateHz", a.pulseRateHz, 1.0, 1.0e7);
+    a.scanRateHz = num(air, "scanRateHz", a.scanRateHz, 0.01, 10000.0);
+    a.scanAngleDeg = num(air, "scanAngleDeg", a.scanAngleDeg, 0.0, 75.0);
+    a.headingDeg = num(air, "headingDeg", a.headingDeg, -360.0, 720.0);
+    a.overlap = num(air, "overlap", a.overlap, 0.0, 0.9);
+    const std::string pattern = lower(string(air, "pattern", string(air, "scanPattern", "oscillating")));
+    if (pattern == "oscillating" || pattern == "zigzag") a.pattern = histream::lidar::ScanPattern::Oscillating;
+    else if (pattern == "line" || pattern == "rotating" || pattern == "polygon") a.pattern = histream::lidar::ScanPattern::Line;
+    else if (pattern == "conic" || pattern == "palmer") a.pattern = histream::lidar::ScanPattern::Conic;
+    else warnings.push_back("未知的 lidar.airborne.pattern=\"" + pattern + "\"，按 oscillating（摆镜往复）扫描");
+    for (const auto& line : arrayMember(air, "lines")) {
+        std::array<double, 2> p0{}, p1{};
+        bool ok = false;
+        if (line.is_array() && line.size() >= 4) {
+            ok = true;
+            for (int k = 0; k < 4; ++k) ok = ok && line[k].is_number() && std::isfinite(line[k].get<double>());
+            if (ok) { p0 = {line[0].get<double>(), line[1].get<double>()}; p1 = {line[2].get<double>(), line[3].get<double>()}; }
+        } else if (line.is_object()) {
+            ok = pointOf(line.value("start", Json()), p0) && pointOf(line.value("end", Json()), p1);
+        }
+        if (ok) a.lines.push_back({p0[0], p0[1], p1[0], p1[1]});
+        else warnings.push_back("lidar.airborne.lines 中有无法识别的航线（应为 [north0, east0, north1, east1] 或 {start, end}），已忽略");
+    }
+
+    const auto& tls = objectMember(ld, "terrestrial");
+    auto& t = cfg.terrestrial;
+    for (const auto& station : arrayMember(tls, "stations")) {
+        std::array<double, 2> p{};
+        double height = 1.5;
+        if (station.is_array() && station.size() >= 3 && station[2].is_number()) height = station[2].get<double>();
+        else if (station.is_object() && station.contains("height") && station["height"].is_number()) height = station["height"].get<double>();
+        if (pointOf(station, p) && std::isfinite(height)) t.stations.push_back({p[0], p[1], std::clamp(height, 0.0, 1000.0)});
+        else warnings.push_back("lidar.terrestrial.stations 中有无法识别的站点（应为 [north, east, 离地高度]），已忽略");
+    }
+    t.azimuthStartDeg = num(tls, "azimuthStartDeg", t.azimuthStartDeg, -360.0, 720.0);
+    t.azimuthEndDeg = num(tls, "azimuthEndDeg", t.azimuthEndDeg, -360.0, 720.0);
+    t.elevationMinDeg = num(tls, "elevationMinDeg", t.elevationMinDeg, -90.0, 90.0);
+    t.elevationMaxDeg = num(tls, "elevationMaxDeg", t.elevationMaxDeg, -90.0, 90.0);
+    t.angularStepDeg = num(tls, "angularStepDeg", t.angularStepDeg, 0.001, 10.0);
+    t.pulseRateHz = num(tls, "pulseRateHz", t.pulseRateHz, 1.0, 1.0e7);
+
+    const auto& sp = objectMember(ld, "spaceborne");
+    auto& s = cfg.spaceborne;
+    s.altitudeM = num(sp, "altitudeM", s.altitudeM, 1000.0, 2.0e6);
+    s.footprintDiameterM = num(sp, "footprintDiameterM", s.footprintDiameterM, 0.1, 1000.0);
+    s.alongTrackSpacingM = num(sp, "alongTrackSpacingM", s.alongTrackSpacingM, 1.0, 1.0e5);
+    s.crossTrackSpacingM = num(sp, "crossTrackSpacingM", s.crossTrackSpacingM, 1.0, 1.0e5);
+    s.headingDeg = num(sp, "headingDeg", s.headingDeg, -360.0, 720.0);
+    s.offNadirDeg = num(sp, "offNadirDeg", s.offNadirDeg, -30.0, 30.0);
+    cfg.enabled = true;
+    return cfg;
+}
+
+const ProjectJson::Json& ProjectJson::mmwave() const {
+    const auto& cfg = objectMember(m_configuration, "mmwave");
+    if (!cfg.empty()) return cfg;
+    return objectMember(m_root, "mmwave");
+}
+
+// 作用：解析 configuration.mmwave（三维主动毫米波雷达点云）。缺失或 enabled=false 时返回关闭的缺省配置。
+// 约定：同 lidarConfig（有界数值、未知取值回退并记 warning）。表面散射参数（土壤水分、介电常数、粗糙度、Water Cloud、
+//   二面角、水面风速/盐度等）用 radar 节同一键名写在 mmwave 节内，由 radarConfigFrom 解析为单波段（frequencyGHz）。
+histream::mmwave::Config ProjectJson::mmwaveConfig() const {
+    histream::mmwave::Config cfg;
+    const auto& mw = mmwave();
+    if (mw.empty() || !boolean(mw, "enabled", false)) return cfg;
+    auto& warnings = cfg.warnings;
+    const auto num = [&](const char* key, double fallback, double lo, double hi) {
+        return boundedNumber(mw, "mmwave.", key, fallback, lo, hi, warnings);
+    };
+    const std::string platform = lowerText(string(mw, "platform", "vehicle"));
+    if (platform == "vehicle" || platform == "car" || platform == "automotive") cfg.platform = histream::mmwave::Platform::Vehicle;
+    else if (platform == "station" || platform == "roadside" || platform == "fixed") cfg.platform = histream::mmwave::Platform::Station;
+    else if (platform == "uav" || platform == "drone" || platform == "airborne") cfg.platform = histream::mmwave::Platform::Uav;
+    else warnings.push_back("未知的 mmwave.platform=\"" + platform + "\"，按 vehicle 模拟（可用 vehicle / station / uav）");
+    cfg.frequencyGHz = num("frequencyGHz", cfg.frequencyGHz, stream::kRadarFreqMinGHz, stream::kRadarFreqMaxGHz);
+    if (cfg.frequencyGHz < 30.0)
+        warnings.push_back("mmwave.frequencyGHz 低于 30 GHz（不属毫米波），按同一雷达方程与表面算子照常模拟");
+    cfg.bandwidthGHz = num("bandwidthGHz", cfg.bandwidthGHz, 0.01, 10.0);
+    const std::string pol = lowerText(string(mw, "polarization", "VV"));
+    if (pol == "vv") cfg.polarization = histream::mmwave::Polarization::VV;
+    else if (pol == "hh") cfg.polarization = histream::mmwave::Polarization::HH;
+    else if (pol == "vh" || pol == "hv") cfg.polarization = histream::mmwave::Polarization::VH;
+    else warnings.push_back("未知的 mmwave.polarization=\"" + pol + "\"，按 VV");
+    cfg.maxRangeM = num("maxRangeM", cfg.maxRangeM, 1.0, 5000.0);
+    cfg.fovAzimuthDeg = num("fovAzimuthDeg", cfg.fovAzimuthDeg, 0.1, 89.0);
+    cfg.fovElevationDeg = num("fovElevationDeg", cfg.fovElevationDeg, 0.0, 89.0);
+    cfg.azimuthResolutionDeg = num("azimuthResolutionDeg", cfg.azimuthResolutionDeg, 0.05, 60.0);
+    cfg.elevationResolutionDeg = num("elevationResolutionDeg", cfg.elevationResolutionDeg, 0.05, 60.0);
+    cfg.beamwidthAzimuthDeg = num("beamwidthAzimuthDeg", cfg.beamwidthAzimuthDeg, -1.0, 180.0);
+    cfg.beamwidthElevationDeg = num("beamwidthElevationDeg", cfg.beamwidthElevationDeg, -1.0, 180.0);
+    // 2026-12-15：波束宽度 ≤0 为“按视场缺省”的哨兵；极小正数使视场边缘方向图增益下溢为 0，RCS 反演写出 inf。
+    //   正数低于 0.5° 时夹到 0.5° 并记 warning。
+    for (auto [value, key] : {std::pair<double*, const char*>{&cfg.beamwidthAzimuthDeg, "beamwidthAzimuthDeg"},
+                              std::pair<double*, const char*>{&cfg.beamwidthElevationDeg, "beamwidthElevationDeg"}}) {
+        constexpr double kMinBeamwidthDeg = 0.5;
+        if (*value > 0.0 && *value < kMinBeamwidthDeg) {
+            std::ostringstream msg;
+            msg << "mmwave." << key << "=" << *value << "° 低于下限 " << kMinBeamwidthDeg << "°，按 " << kMinBeamwidthDeg << "° 计算";
+            warnings.push_back(msg.str());
+            *value = kMinBeamwidthDeg;
+        }
+    }
+    cfg.raySpacingDeg = num("raySpacingDeg", cfg.raySpacingDeg, -1.0, 10.0);
+    cfg.transmitPowerDbm = num("transmitPowerDbm", cfg.transmitPowerDbm, -30.0, 80.0);
+    cfg.antennaGainDbi = num("antennaGainDbi", cfg.antennaGainDbi, -10.0, 60.0);
+    cfg.noiseFigureDb = num("noiseFigureDb", cfg.noiseFigureDb, 0.0, 40.0);
+    cfg.integrationTimeMs = num("integrationTimeMs", cfg.integrationTimeMs, 0.01, 10000.0);
+    cfg.systemLossDb = num("systemLossDb", cfg.systemLossDb, 0.0, 40.0);
+    cfg.pfa = num("pfa", cfg.pfa, 1.0e-12, 0.1);
+    cfg.minSnrDb = num("minSnrDb", cfg.minSnrDb, -10.0, 60.0);
+    cfg.cfarGuardCells = static_cast<int>(num("cfarGuardCells", cfg.cfarGuardCells, 0.0, 64.0));
+    cfg.cfarTrainingCells = static_cast<int>(num("cfarTrainingCells", cfg.cfarTrainingCells, 1.0, 256.0));
+    cfg.maxDetections = static_cast<int>(num("maxDetections", cfg.maxDetections, 1.0, 1.0e6));
+    cfg.coherent = boolean(mw, "coherent", cfg.coherent);
+    cfg.thermalNoise = boolean(mw, "thermalNoise", cfg.thermalNoise);
+    cfg.multipath = boolean(mw, "multipath", cfg.multipath);
+    cfg.maxLeafHits = static_cast<int>(num("maxLeafHits", cfg.maxLeafHits, 1.0, 256.0));
+    cfg.airTemperatureK = num("airTemperatureK", cfg.airTemperatureK, 200.0, 340.0);
+    cfg.airPressureHpa = num("airPressureHpa", cfg.airPressureHpa, 300.0, 1100.0);
+    cfg.waterVaporDensityGm3 = num("waterVaporDensityGm3", cfg.waterVaporDensityGm3, 0.0, 60.0);
+    cfg.fogLiquidWaterGm3 = num("fogLiquidWaterGm3", cfg.fogLiquidWaterGm3, 0.0, 5.0);
+    for (const auto& point : arrayMember(mw, "path")) {
+        std::array<double, 2> p{};
+        if (northEastPoint(point, p)) cfg.path.push_back(p);
+        else warnings.push_back("mmwave.path 中有无法识别的点（应为 [north, east] 或 {north, east}），已忽略");
+    }
+    cfg.heightM = num("heightM", cfg.heightM, -1.0, 10000.0);
+    cfg.speedMs = num("speedMs", cfg.speedMs, -1.0, 300.0);
+    cfg.frameRateHz = num("frameRateHz", cfg.frameRateHz, 0.1, 1000.0);
+    cfg.maxFrames = static_cast<int>(num("maxFrames", cfg.maxFrames, 1.0, 10000.0));
+    cfg.boresightAzimuthDeg = num("boresightAzimuthDeg", cfg.boresightAzimuthDeg, -360.0, 720.0);
+    cfg.mountAzimuthDeg = num("mountAzimuthDeg", cfg.mountAzimuthDeg, -360.0, 360.0);
+    cfg.tiltDeg = num("tiltDeg", cfg.tiltDeg, -90.0, 90.0);
+    cfg.seed = static_cast<uint32_t>(num("seed", cfg.seed, 0.0, 4294967295.0));
+    cfg.rangeAzimuthMap = boolean(mw, "rangeAzimuthMap", cfg.rangeAzimuthMap);
+    const double big = 1.0e12;
+    cfg.originEast = num("originEast", 0.0, -big, big);
+    cfg.originNorth = num("originNorth", 0.0, -big, big);
+    cfg.originHeight = num("originHeight", 0.0, -1.0e6, 1.0e6);
+    cfg.epsg = static_cast<int>(num("epsg", 0.0, 0.0, 65535.0));
+    cfg.fileName = string(mw, "fileName", cfg.fileName);
+    if (cfg.fileName.empty()) cfg.fileName = "mmwave";
+    // 表面散射：mmwave 节当作 radar 节解析，波段只有一个（frequencyGHz）；radar 节自身的 bands/preset 不参与。
+    Json surface = mw;
+    surface.erase("preset");
+    surface["bands"] = Json::array({Json{{"name", "mmWave"}, {"frequencyGHz", cfg.frequencyGHz}}});
+    cfg.surface = radarConfigFrom(surface);
+    for (auto& w : cfg.surface.warnings) warnings.push_back("mmwave: " + w);
+    cfg.surface.warnings.clear();
+    if (cfg.surface.bands.empty()) warnings.push_back("mmwave 表面散射波段无效，毫米波模拟将跳过");
+    cfg.enabled = true;
+    return cfg;
+}
 
 // 作用：把工程内的路径字符串解析为绝对/规范化路径。
 // 规则：绝对路径原样规范化；相对路径先相对工程目录；若不存在且以 assets 开头，

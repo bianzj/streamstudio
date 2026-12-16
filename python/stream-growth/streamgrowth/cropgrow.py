@@ -27,7 +27,8 @@ from pathlib import Path
 import numpy as np
 
 from .atmosphere import ATMOSPHERE_CO2_PPM, day_length, et0_fao56
-from .soilwater import WATER_REGIMES, Bucket  # noqa: F401  （WATER_REGIMES 供 crop.py 用）
+from .checkpoint import CheckpointError
+from .soilwater import WATER_REGIMES, Bucket, CanopyWater  # noqa: F401  （WATER_REGIMES 供 crop.py 用）
 
 DATA = Path(__file__).with_name("data") / "crop_parameters.json"
 
@@ -135,6 +136,8 @@ class CropSetup:
     irrigation_events: dict = field(default_factory=dict)  # 气象下标 -> mm
     auto_irrigation_threshold: float = 0.65  # 自动灌溉：根区可用水比例低于它时灌到田间持水量
     infiltration_loss: float = 0.0  # 不入渗的降水比例
+    canopy_capacity: float | None = None  # 仅孪生点模式，mm / 单位绿叶 LAI
+    root_observations: dict = field(default_factory=dict)  # 日期 -> 日初根区体积含水量
 
 
 RECORD_FIELDS = (
@@ -143,7 +146,34 @@ RECORD_FIELDS = (
 )
 
 
-def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_all: bool = False, fields=None):
+def _restore_point(state, arrays, events, start, last):
+    """按日末状态恢复，物候事件保存为播种日起的相对天数，气象文件前缀可变。"""
+    if state.keys() != arrays.keys() | {"events"} or not isinstance(state["events"], dict) or state["events"].keys() != events.keys():
+        raise CheckpointError("作物断点字段不匹配")
+    if state["stage"] not in (SOWN, GROWING, MATURE):
+        raise CheckpointError("该生长季已结束或状态无效")
+    for name, target in arrays.items():
+        value = state[name]
+        if name == "dvs" and value is None and state["stage"] == SOWN:
+            value = np.nan
+        elif target.dtype.kind == "b":
+            if type(value) is not bool:
+                raise CheckpointError(f"断点 {name} 不是布尔值")
+        elif type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise CheckpointError(f"断点 {name} 数值无效")
+        elif target.dtype.kind == "i" and (type(value) is not int or value > np.iinfo(target.dtype).max):
+            raise CheckpointError(f"断点 {name} 不是有效整数")
+        target[0] = value
+    if state["rd"] <= 0 or state["dslr"] < 1 or state["days_grown"] > last - start + 1:
+        raise CheckpointError("断点根深、湿润天数或生长天数无效")
+    for name, offset in state["events"].items():
+        if type(offset) is not int or not -1 <= offset <= last - start or (name == "harvest" and offset != -1):
+            raise CheckpointError(f"断点物候日期 {name} 无效")
+        events[name][0] = start + offset if offset >= 0 else -1
+
+
+def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_all: bool = False, fields=None,
+             *, stop_index=None, restart=None, capture=False):
     """运行作物分支。
 
     record_days：要输出状态的气象下标列表（栅格模式）；record_all=True 时从最早的播种日起每天输出（点模式，n 通常为 1）。
@@ -203,6 +233,30 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
     t_last = min(ndays - 1, int(start.max()) + int(setup.max_duration) + 1 + max(0, int(setup.harvest_delay)))
     if harvest is not None:
         t_last = max(t_last, min(ndays - 1, int(harvest.max())))
+    # 只有逐日单点任务使用断点；栅格任务仍按原窗口计算，包括指定的收获后输出日。
+    point = record_all and n == 1
+    if (capture or restart is not None or stop_index is not None) and not point:
+        raise ValueError("作物断点只适用于逐日点模式")
+    tagp_max = np.zeros(1) if point else None
+    canopy = CanopyWater(setup.canopy_capacity) if point and water.on and setup.canopy_capacity is not None else None
+
+    def point_arrays():
+        # 部分积分变量每天重新绑定数组，保存时必须重新取引用。
+        return dict(stage=stage, tsume=tsume, dvs=dvs, vern=vern, vernalised=vernalised,
+                    lai=lai, lai_dead=lai_dead, lai_max=lai_max, wlvg=wlvg, wlvd=wlvd,
+                    wst=wst, wso=wso, wrt=wrt, wst_anth=wst_anth, height=height,
+                    days_grown=days_grown, tagp_max=tagp_max, rd=water.rd, w_root=water.w_root,
+                    w_low=water.w_low, dslr=water.dslr, **water.totals,
+                    **({"canopy_water_mm": canopy.store} if canopy else {}))
+
+    if stop_index is not None:
+        t_last = min(t_last, stop_index)
+    if restart is not None:
+        last, state = restart
+        if not t_first <= last < t_last:
+            raise CheckpointError("断点之后没有可推进的日期")
+        _restore_point(state, point_arrays(), events, t_first, last)
+        t_first = last + 1
     record_set = None if record_all else {int(i) for i in (record_days or []) if 0 <= int(i) < ndays}
     fields = tuple(fields) if fields else RECORD_FIELDS
     rec_index, records = [], {k: [] for k in fields}
@@ -270,6 +324,8 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
         in_season = (stage == SOWN) | g
 
         # ---------- 灌溉（用当天开始时的含水量判断） ----------
+        if canopy:
+            canopy.begin(water, setup.root_observations.get(forcing.dates[t]))
         irr = water.irrigate(in_season, setup.auto_irrigation_threshold, setup.irrigation_events.get(t, 0.0))
 
         # ---------- 冠层与水分 ----------
@@ -280,7 +336,10 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
         ekl = np.exp(-kglob * gai)
         tramx = np.where(g, float(p["CFET"]) * et0 * (1.0 - ekl), 0.0)
         evsmx = et0 * ekl
-        tra, evs = water.fluxes(et0, tramx, evsmx, float(p["DEPNR"]), rain_all[t], irr)
+        through = rain_all[t]
+        if canopy:
+            through, tramx = canopy.partition(through, np.where(g, lai, 0.0), tramx)
+        tra, evs = water.fluxes(et0, tramx, evsmx, float(p["DEPNR"]), through, irr)
         tranrf = np.where(tramx > 0, tra / np.maximum(tramx, 1e-12), 1.0)
 
         # ---------- 生长速率 ----------
@@ -350,7 +409,9 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
         days_grown += g
         # 根
         drd = np.where(g & (d < float(p["DVSROOT"])), np.minimum(float(p["RRI"]), np.maximum(rdm - water.rd, 0.0)), 0.0)
-        water.update(rain_all[t], tra, evs, irr, drd)
+        water.update(through, tra, evs, irr, drd)
+        if canopy:
+            canopy.finish(water, rain_all[t], irr, tra, evs)
 
         # 成熟、收获、超出最长生长期
         matured = cross2
@@ -380,6 +441,20 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
         elif record_set is not None and t in record_set:
             snapshot(t, tranrf, tra, evs, irr, gtotal)
 
+        if point:
+            # 与逐日记录相同的 float32 口径；续算最后一段可能只含收获日。
+            if "tagp" in records and not failed[0]:
+                tagp_max[0] = max(tagp_max[0], records["tagp"][-1][0])
+            if stage[0] == HARVESTED:
+                break  # 水量累计、物候和逐日表都截止到收获当日
+
+    checkpoint = None
+    if capture and rec_index and stage[0] in (SOWN, GROWING, MATURE):
+        checkpoint = {k: v[0].item() for k, v in point_arrays().items()}
+        if stage[0] == SOWN:
+            checkpoint["dvs"] = None  # 出苗前内部 DVS 为 NaN，出苗进度由 tsume 决定
+        checkpoint["events"] = {k: int(v[0] - start[0]) if v[0] >= 0 else -1 for k, v in events.items()}
+
     # 在模拟窗口之外但要求输出的日子（如播种前）：补上空记录
     if record_set is not None:
         for t in sorted(record_set - set(rec_index)):
@@ -393,6 +468,8 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
     return {
         "records": {k: np.array(v) for k, v in records.items()},
         "record_index": rec_index,
+        "checkpoint": checkpoint, "tagp_max": tagp_max,
+        "canopy_rows": canopy.rows if canopy else None,
         "events": events,
         "totals": water.totals,
         "yield": yield_dm,

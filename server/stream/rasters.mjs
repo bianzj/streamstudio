@@ -17,60 +17,26 @@
 // ==========================================================================
 
 // Raster inspection, display sampling and per-class statistics for the STREAM image workspace.
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { extname, isAbsolute, join, resolve } from 'node:path'
-import { rasterGridOffset } from '../../src/renderer/src/stream/raster-grid.js'
+import { MANY_BANDS, rasterGridOffset } from '../../src/renderer/src/stream/raster-grid.js'
+import { openFileReader, readTiffDirectory } from '../tiff-ifd.mjs'
 
-// TIFF 字段类型编号 → 单个值的字节数（1–12 依次为 BYTE/ASCII/SHORT/LONG/RATIONAL/
-// SBYTE/UNDEFINED/SSHORT/SLONG/SRATIONAL/FLOAT/DOUBLE）；未知类型返回 0。
-const tiffTypeSize = (type) => ({ 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8 })[type] || 0
+// 2026-12-15：头部检查只解析下列标签（其余标签不读数据）；字段类型与 BigTIFF 由 tiff-ifd.mjs 处理。
+const HEADER_TAGS = new Set([256, 257, 258, 274, 277, 339, 33550, 33922, 34264, 34735, 34736, 34737, 42113, 270])
 
-// 说明：只支持经典 TIFF（魔数 42），不支持 BigTIFF；只读取下面白名单中的标签：
+// 说明：支持经典 TIFF（魔数 42）与 BigTIFF（魔数 43，2026-12-15）；只读取 HEADER_TAGS 中的标签：
 // 256 宽、257 高、258 位深、277 每像元样本数（波段数）、339 样本格式、
 // 33550 像元大小、33922 控制点、34735 GeoKey 目录、34737 GeoASCII、42113 NoData、270 描述。
 // 原点 = 控制点坐标 − 控制点像元号 × 像元大小；CRS 取 ProjectedCSType(3072) 或
 // GeographicType(2048)，32767（用户自定义）视为未知。
 // Header-only GeoTIFF probe: grid size, bands and CRS without decoding pixels.
 export function readTiffHeader(path, includeRegistration = false) {
-  const fd = openSync(path, 'r')
+  // 2026-12-15：IFD 解析改用 server/tiff-ifd.mjs（与 server.mjs readTiff 同一份实现）：支持 BigTIFF，
+  //   SSHORT/SLONG/RATIONAL 等类型按规范解析（修正原先按单字节读取的问题）。
+  const reader = openFileReader(path)
   try {
-    const size = statSync(path).size
-    const read = (offset, length) => {
-      if (offset < 0 || offset + length > size) throw new Error('TIFF 字段数据越界')
-      const buffer = Buffer.alloc(length)
-      readSync(fd, buffer, 0, length, offset)
-      return buffer
-    }
-    const head = read(0, 8)
-    const order = head.toString('ascii', 0, 2)
-    if (order !== 'II' && order !== 'MM') throw new Error('不是 TIFF 文件')
-    const little = order === 'II'
-    const u16 = (buffer, offset) => little ? buffer.readUInt16LE(offset) : buffer.readUInt16BE(offset)
-    const u32 = (buffer, offset) => little ? buffer.readUInt32LE(offset) : buffer.readUInt32BE(offset)
-    if (u16(head, 2) !== 42) throw new Error('暂不支持 BigTIFF')
-    const ifd = u32(head, 4)
-    const count = u16(read(ifd, 2), 0)
-    const entries = read(ifd + 2, count * 12)
-    const tags = new Map()
-    for (let index = 0; index < count; index += 1) {
-      const at = index * 12
-      const tag = u16(entries, at), type = u16(entries, at + 2), number = u32(entries, at + 4)
-      const width = tiffTypeSize(type)
-      if (!width || ![256, 257, 258, 274, 277, 339, 33550, 33922, 34264, 34735, 34736, 34737, 42113, 270].includes(tag)) continue
-      const total = width * number
-      if (total > 1024 * 1024) throw new Error('TIFF 元数据字段过大')
-      const data = total <= 4 ? entries.subarray(at + 8, at + 8 + total) : read(u32(entries, at + 8), total)
-      if (type === 2) { tags.set(tag, data.toString('utf8').replace(/\0+$/, '')); continue }
-      // DEFERRED[低] Bug: 除 3/4/11/12 以外的类型都按单字节 data[offset] 读取，SSHORT/SLONG(8/9)、RATIONAL(5/10) 字段会解析错误；与 server.mjs 中 readTiff 的解析逻辑重复且结果不一致；建议：复用 readTiff 的 readNumber 实现（抽成只读头部的共享函数）
-      const values = []
-      for (let item = 0; item < number; item += 1) {
-        const offset = item * width
-        values.push(type === 3 ? u16(data, offset) : type === 4 ? u32(data, offset)
-          : type === 12 ? (little ? data.readDoubleLE(offset) : data.readDoubleBE(offset))
-          : type === 11 ? (little ? data.readFloatLE(offset) : data.readFloatBE(offset)) : data[offset])
-      }
-      tags.set(tag, values)
-    }
+    const { tags } = readTiffDirectory(reader, { tags: HEADER_TAGS, maxFieldBytes: 1024 * 1024 })
     // GeoKey 目录：前 4 个值是头，之后每 4 个值为一项 [键, 位置, 个数, 值]；
     // 这里只取位置为 0（值直接存在项内）的键。
     const geoKeys = tags.get(34735) || []
@@ -113,13 +79,23 @@ export function readTiffHeader(path, includeRegistration = false) {
       noData: tags.has(42113) ? String(tags.get(42113)).trim() : null,
       bandNames: names ? names.split(',').map((value) => value.trim()) : null
     }
-  } finally { closeSync(fd) }
+  } finally { reader.close() }
 }
 
 // 模块：栅格工具工厂。readTiff(path, band, includeValues) 返回完整解码结果
 // （width/height/bands/values/crs/unit/pixelSize/origin…）；normalizeHostPath 与 windowsPath
 // 负责主机路径与 Windows 路径互换。
-export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) {
+// 2026-12-15：readTiffBands(path, bands) 为 server.mjs 注入的轻量多波段取值（一次解码，只返回数值）；
+//   未注入时分地类统计退回逐波段 readTiff。
+// 分地类统计全算的波段数上限；超过时只算代表波段与前端请求的波段。
+export const CLASS_STATS_FULL_BANDS = MANY_BANDS
+// 作用：在 0…count-1 中等间距取 8 个代表波段（含首尾）。
+export function representativeBands(count, samples = 8) {
+  if (count <= samples) return Array.from({ length: count }, (_, band) => band)
+  return [...new Set(Array.from({ length: samples }, (_, index) => Math.round(index * (count - 1) / (samples - 1))))]
+}
+
+export function createRasterTools({ readTiff, readTiffBands = null, normalizeHostPath, windowsPath }) {
   // 作用：逐个检查路径对应的文件（最多 32 个），不抛异常，把问题写进每项的 error。
   // 输出：{ path, exists, bytes, format, … }；.tif/.tiff 额外带 readTiffHeader 的头信息。
   function inspectRasters(paths) {
@@ -209,7 +185,7 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
   // 输入：输出目录、类型栅格路径与波段（1 起）；输出：{ pixelAreaKm2, classes, products }。
   // 只统计同 CRS、同像元轴线及步长且网格对齐的重叠区域；类型码非有限值的像元不计。
   // Per-IGBP-class mean and standard deviation of every band of the run's products.
-  function classStatistics(outputDir, typeFile, typeBand = 1) {
+  function classStatistics(outputDir, typeFile, typeBand = 1, requestedBands = []) {
     typeFile = typeFile && normalizeHostPath(typeFile)
     if (!typeFile || !existsSync(typeFile)) throw new Error('找不到本次运行的地表类型栅格')
     if (!Number.isInteger(typeBand) || typeBand < 1) throw new Error('本次运行的地表类型波段无效')
@@ -233,9 +209,14 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
         * Math.abs(Math.cos((originY + (row + 0.5) * yy) * radians)))
       : null
     // 遍历运行输出里可能存在的产品文件；不存在的跳过。
+    // 2026-12-15：加入大气层顶产品 optical_toa_reflectance.tif / tir_toa_brightness_temperature.tif；
+    //   每个产品只解码一次（readTiffBands 一次取全部所需波段），不再逐波段调用 readTiff（512 次重复解析/预览/排序）；
+    //   波段数 > CLASS_STATS_FULL_BANDS 时只算代表波段与 requestedBands（前端当前显示的波段），并在响应里注明。
     const products = {}
     const unmatched = []
-    for (const file of ['optical_reflectance.tif', 'tir_brightness_temperature.tif', 'tir_surface_temperature.tif', 'components.tif', 'eb_forcing.tif', 'eb_fluxes.tif', 'lst.tif', 'lsct.tif', 'lai.tif', 'cab.tif']) {
+    const notes = []
+    const requested = (Array.isArray(requestedBands) ? requestedBands : []).map(Number).filter((band) => Number.isInteger(band) && band >= 0)
+    for (const file of ['optical_reflectance.tif', 'optical_toa_reflectance.tif', 'tir_brightness_temperature.tif', 'tir_toa_brightness_temperature.tif', 'tir_surface_temperature.tif', 'components.tif', 'eb_forcing.tif', 'eb_fluxes.tif', 'lst.tif', 'lsct.tif', 'lai.tif', 'cab.tif']) {
       const path = join(outputDir, file)
       if (!existsSync(path)) continue
       const first = readTiffHeader(path, true)
@@ -244,12 +225,23 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
       const left = Math.max(0, -offset.column), right = Math.min(first.width, type.width - offset.column)
       const top = Math.max(0, -offset.row), bottom = Math.min(first.height, type.height - offset.row)
       if (left >= right || top >= bottom) { unmatched.push(file); continue }
-      const bands = []
-      let bandNames = first.bandNames
-      for (let band = 0; band < first.bands; band += 1) {
-        const raster = readTiff(path, band, true)
-        bandNames ||= raster.bandNames
-        const { values } = raster
+      const partial = first.bands > CLASS_STATS_FULL_BANDS
+      const selected = partial
+        ? [...new Set([...representativeBands(first.bands), ...requested.filter((band) => band < first.bands)])].sort((a, b) => a - b)
+        : Array.from({ length: first.bands }, (_, band) => band)
+      if (partial) notes.push(`${file} 共 ${first.bands} 个波段，分地类统计只计算了 ${selected.length} 个波段（代表波段与当前显示波段）`)
+      // 有 readTiffBands 时一次解码取全部所需波段；否则（旧注入）退回逐波段 readTiff。
+      const loaded = readTiffBands ? readTiffBands(path, selected) : null
+      const bands = new Array(first.bands).fill(null)
+      let bandNames = first.bandNames || loaded?.bandNames || null
+      for (const band of selected) {
+        let values = loaded?.values.get(band)
+        if (!values) {
+          if (loaded) continue
+          const raster = readTiff(path, band, true)
+          bandNames ||= raster.bandNames
+          values = raster.values
+        }
         // 以每类首个有效值为原点累计，避免温度偏置造成方差相消。
         const accumulator = new Map()
         for (let row = top; row < bottom; row += 1) {
@@ -265,18 +257,19 @@ export function createRasterTools({ readTiff, normalizeHostPath, windowsPath }) 
             accumulator.set(code, entry)
           }
         }
-        bands.push(Object.fromEntries([...accumulator].map(([code, entry]) => {
+        bands[band] = Object.fromEntries([...accumulator].map(([code, entry]) => {
           const centeredMean = entry.sum / entry.count
           return [code, { count: entry.count, mean: entry.first + centeredMean,
             std: Math.sqrt(Math.max(0, entry.squares / entry.count - centeredMean ** 2)), ...(rowArea ? { areaKm2: entry.areaKm2 } : {}) }]
-        })))
+        }))
       }
-      products[file] = { bandNames, bands }
+      products[file] = { bandNames, bands, ...(partial ? { partial: true, computedBands: selected, totalBands: first.bands } : {}) }
     }
     const classes = new Map()
     for (const code of type.values) if (Number.isFinite(code)) classes.set(code, (classes.get(code) || 0) + 1)
     return { outputDir: windowsPath(outputDir), pixelAreaKm2: area || null,
-      classes: [...classes].sort((a, b) => a[0] - b[0]).map(([code, pixels]) => ({ code, pixels })), products, unmatched }
+      classes: [...classes].sort((a, b) => a[0] - b[0]).map(([code, pixels]) => ({ code, pixels })), products, unmatched,
+      ...(notes.length ? { notes } : {}) }
   }
 
   // 对外接口。

@@ -7,6 +7,43 @@
 
 STREAM 源码位于原生引擎的 [Pixel 模式和共用模块](../README.md)。物理基准与模块对照见 [移植说明](stream-porting.md)。
 
+## 三维栅格参数（土壤含水量、LAI、冠层高度、逐列叶片参数、组分温度）
+
+2026-12-15：体元引擎（VoxelRT、VoxelEB；GPU 与原生 CPU）可用一张俯视栅格给每个地面列 (x, z) 赋值。只有三个量（2026-12-16 另加 VoxelRT 的逐列叶片 PROSPECT 参数，见表与下文），没有逐高度层的三维输入，界面不显示。共用实现 `shared/geometry/surface_raster.*`（重采样、nodata 回落、时间插值、LAI → 逐体元 LAD 只此一份）。
+
+| 键（`configuration.scene.*`） | 含义 | 有效范围 |
+| --- | --- | --- |
+| `soilMoisture` | 土壤体积含水量（m³/m³），作用于背景土壤体元 | 0–1（再夹到材质饱和含水量） |
+| `lai` | 叶面积指数（m²/m²），作用于湍流植被体元 | 0–20 |
+| `vegetationHeight` | 冠层顶高度（m，地面以上） | 0–1000 |
+| `vegetationBase` | 冠层底高度（m，地面以上，缺省 0） | 0–1000 |
+| `ladFile` | 兼容入口：逐列 LAD 栅格（m²/m³，整列同一密度；旧 `background.ladfile`） | 0–100 |
+| `cab` | 叶绿素（μg cm⁻²），逐列叶片 PROSPECT-D，只 VoxelRT（2026-12-16） | 0–150 |
+| `car`（别名 `cca`） | 类胡萝卜素（μg cm⁻²），同上 | 0–60 |
+| `anth`（别名 `cant`） | 花青素（μg cm⁻²），同上 | 0–30 |
+| `cw` | 等效水厚（cm），同上 | 1e-5–0.1 |
+| `cdm` | 干物质（g cm⁻²），同上 | 1e-5–0.1 |
+| `leafN` | 叶结构参数 N，同上 | 1–4 |
+| `componentTemperatures.{soilSunlit, soilShaded, leafSunlit, leafShaded}` | 组分温度（K），只 VoxelRT（2026-12-16）；组分名同 PixelEB `temperature.components` | 150–400 |
+
+每个键的取值结构与 PixelEB 的 `surface.*` 相同：`{"file": "…", "band": n}` 或 `{"value": x}`，另可写 `source: "constant" | "raster"` 显式选择；可选 `times`（每个波段的时刻，与气象节点 t 同一格式：年积日小数；第 band … band+n−1 波段依次对应，按节点时刻线性插值，区间外取端值；不给只用 `band`）与 `resample`（`bilinear` 缺省 / `nearest`，只用于按地理参考重采样）。相对路径相对工程目录。
+
+- **栅格与地面列的对应**：栅格与场景 DEM 都带地理参考时，列中心按 DEM 在场景中的实际摆放（`demHeightAboveMinimum`）换到 DEM 地图坐标，再按栅格自身的地理参考取值（坐标系不同时转换），与地形逐列对齐；其余情形整幅覆盖场景、俯视北上（影像列 = x，影像第 0 行 = 最大 z，与 `soil_water_T=*.tif`、`surface_rasters.tif` 同一方向），尺寸与列网格相同时一一对应，不同时按比例最近邻并写 warning。
+- **回落**：文件读不了、波段不存在、值超出有效范围、nodata / 非有限值、列在栅格范围外 → 该列保留原值（土壤：地形经验场或材质 smc / BSM SMC；植被：冠层参数 density），写 `SURFACE_RASTER warning`，不中止。
+- **土壤含水量的优先级**：`soilWater` 开启时以水量平衡为准，栅格只作水柱表层初值（深层按 soilWater 现有初值规则缩放）；否则 栅格 > `terrainEnvironment` 经验场 > 材质 smc。作用：VoxelEB 的土壤阻抗（Sellers）与热性质（Johansen）、热红外发射率（GPU `voxelAirs.soilMoisture`；原生 CPU 逐体元材质，与 soilWater 同一函数 `soilAtMoisture`）；BSM 土壤光谱按列含水量取变体行（与 soilWater per-column 同一变体表，步长 0.01；背景不是 BSM 时不变并提示）；被动 / 主动微波与毫米波的逐体元含水量。VoxelRT 只用于 BSM 光谱与微波（没有能量平衡）；VoxelRT 没有气象时刻，取第一层（或 `band`）。
+- **LAI 与冠层高度**：列内 LAD = LAI / (vegetationHeight − vegetationBase)，体元按与 [base, height] 的重叠比例取值（列 LAI 与体元厚度无关），范围外的体元标为无叶（`VoxelLink.leafDensity < 0` → 密度 0）；未给高度时取该列已有植被体元的高度范围。只作用于已存在的湍流植被体元（Vegetation、冠层 structureType = canopy、无 HEX 介质）：栅格不新建体元，列中没有植被体元或体元不覆盖 [base, height] 时写 warning；场景没有这类体元时 warning 说明 LAI 栅格未使用。LAI 的时间维只取运行起始节点。
+- **LAI 垂直分配 `lai.profile`（2026-12-16）**：`uniform`（缺省，上面的均匀分配）；`scale`（保留体元已有叶面积密度分布——`leafDensity > 0` 或冠层 density——整列乘同一因子到目标 LAI，原列 LAI 为 0 的列退回 uniform 并 warning）；`beta`（`profileA` / `profileB` > 0，缺省 2 / 2：相对高度 t = (z − base)/(top − base) 上按 Beta(a, b) 分配，体元权重 = 体元区间的 Beta CDF 之差，列 LAI 守恒）。作用对象同上（OBJ 体元化的树叶在内，HEX 体元不改并计数）。非 uniform 时诊断另写原有列 LAI 与 LAD 重心高度（前 / 后）。
+- **输出**：`surface_rasters.tif`（俯视北上：土壤输入 / 作用值，LAI 输入 / 作用值（Σ LAD × 层厚）、冠层高度、底高）与 `diagnostics/surface_rasters.json`（来源、统计、warning）。未配置任何键时不写，结果逐位不变。
+- **逐列叶片参数（2026-12-16，只 VoxelRT）**：`cab` / `car` / `anth` / `cw` / `cdm` / `leafN`（键名、单位、范围同 PixelEB `surface.*`）作用于湍流植被体元（判据同 LAI）中网格光谱为 Prospect 的体元：给出的参数按步长量化（Cab 0.5、Car 0.25、Anth 0.05、Cw 0.0005、Cdm 0.0002、N 0.01），没给或 nodata 的取网格光谱自己的参数（Car / Anth 为 0），量化后与网格光谱相同则用网格光谱；不同组合去重后各算一次 PROSPECT-D（`Compo::resolveSpectrals`），变体行追加到 `spectrals`，逐体元行号写 `voxelSpectralRows`（GPU binding 18，与 BSM 土壤变体共用；着色器 `voxelSpectralId`，湍流叶片的反射 / 透射在 `voxelrad_image.comp`、`voxelrad_diffuse_single.comp` 中都经它取，原生 CPU 经 `materialOf`）。实现 `voxelrt/host_scene.cpp` `assignLeafRows`；日志 `SURFACE_RASTER leafSpectrum`，诊断加各参数输入波段与 json `leaf`。VoxelEB 暂不支持：给了只 warning 并忽略（结果逐位不变）。时间维只取第一层。
+- **逐列组分温度（2026-12-16，只 VoxelRT）**：`componentTemperatures` 为嵌套对象，四个子键取值结构同上。背景土壤体元（meshId 0 且 Soil）的向阳 / 背阴温度取 `soilSunlit` / `soilShaded`，湍流植被体元（判据同 LAI）取 `leafSunlit` / `leafShaded`，替代材质 thermals，按向阳比例混合的规则不变；缺失 / nodata / 越界的组分用材质值并 warning，其它体元不变。逐体元覆盖 `VoxelrtIO::voxelTemperatures`（每体元 2 个 float，≤ 0 = 材质值）→ GPU binding 19（着色器 `voxelTemperature`）/ 原生 CPU `materialOf` / `voxelrt.bin` 导出，未配置时只有占位、逐位不变。日志 `SURFACE_RASTER componentTemperature`，诊断加各组分输入波段与 json `componentTemperatures`。VoxelEB 不支持（温度来自能量平衡），给了只 warning 并忽略。
+- **限制**：工作台运行时工程（`.stream-runtime-*`）不会改写这些键的路径，引擎在运行时目录里找不到相对路径时回到原工程目录。
+
+## VoxelEB 热启动切线敏感度（control.voxelSensitivity）
+
+2026-12-16：`control.voxelSensitivity = {iterations = 24, step = 0.05, groups: [{name, parameter, mask?, step?}]}`，只 VoxelEB（GPU 与原生 CPU 冠层路径；平坦土壤 CPU 路径跳过并 warning）。`parameter`：`soilMoisture`（相对；mask 列的背景土壤体元含水量，阻抗 / 热性质 / 热红外发射率随之变化，逐列 BSM 光谱变体可用时同时重取光谱行并重算短波）、`vcmax`（相对；mask 列的植被体元，GPU binding 42 逐体元倍数 / CPU 材质副本）、`airTemperature`（绝对 K，全场）、`windScale`（相对，全场）。`mask` 与三维栅格参数同格式（逐列 ≥ 0.5 选中，最近邻），省略为全场。
+
+只在最后一个节点：原流程收敛、写完全部原产品（逐位不变）后，每组从收敛态热启动（温度历史取上一节点），两侧各做固定 K 次耦合迭代 + 收尾，不按收敛判据退出，各成像一次；写 `sensitivity/<组名>_<原影像名>`（(Y₊ − Y₋)/(2h)，相对参数 dY/d ln θ、气温 dY/dK，与原影像同尺寸同波段）与 `sensitivity/index.json`。冻结：节点间热历史、场景 1/L、Deardorff w*、场景显热、街谷气温与船体水温（气动阻抗按扰动后的气象重算一次）。结束时恢复快照并重新提交历史，运行末状态与未配置相同。实现：`voxeleb/voxel_sensitivity.h`（共用）、`Voxeleb::runSensitivity`、`Command::runShortwave / runEnergyFixed / commitHistory`、`cpu_canopy_run.h`。与外部重跑差分的对比见 `docs/release-next-draft.md` 同日一节（土壤组 GPU 相差 3%；冻结稳定度使气温 / Vcmax 偏 10–40%，风速组不宜直接用于反演）。
+
 ## 目录
 
 | 目录 | 内容 |
@@ -73,7 +110,11 @@ stream-engine forcing-check <预设|元数据.json> [--data 数据包.json|站�
 
 L = Σ w_k B(T_k) + (1 − Σ w_k) · B(T_sky)，T_sky = (L↓/σ)^¼
 
-像元模式的 Vulkan 加速按波段分流：`--backend gpu`（或 `auto`）时，配置里 3–20 µm 的波段在 GPU 上合成，支持平地、单坡和 DEM 面元；其余波段、PixelEB 能量求解、反演与同化都在 CPU 上执行。加速默认编译进引擎（`tools/build-engine.ps1 -DisableStreamVulkan` 才关闭）；设备不可用、没有这类波段、地形模式或反演/同化不支持时自动回退 CPU 并在日志与 `scene_summary.json` 的 `warnings` 里写明原因（`--backend gpu` 写警告，`auto` 只写日志），不会因此失败。引擎 `--capabilities` 的 `pixelVulkan` 与 `pixelVulkanRequirements` 描述这一能力。服务端目前不传 `--backend`，影像运行仍走 CPU。
+像元模式的 GPU 版本（2026-12-11 起，逐像元物理在 GPU 上算，GLSL/C++ 单源核 `shared/shader/stream/pixel_canopy.h`、`pixel_structured.h`、`pixel_urban.h`、`pixel_cones.h`、`pixel_energy.h`）：`--backend gpu`（或 `auto`）时，
+  - 成像：均质冠层、垄行 / 树冠（平地、单坡、DEM 面元）、城市、统计锥像元的光学与热红外都在 GPU 上成像（平地锥群、锥类超过 4 类时那几类像元留 CPU）；
+  - PixelEB 能量平衡（2026-12-12，单精度）：四组分（含垄行 / 树冠与统计锥，长波按 4×5 线性算子）与城市 8 组分的迭代在 GPU 上求解，状态跨时次留在 GPU；强迫插值、SPA、短波准备与城市热状态提交在 CPU。单精度结果与 CPU double 的差：组分温度 p99.9 约 0.02 K，约十万分之五的长尾像元差 > 1 K；
+  - 反演与同化在 CPU（同化开启时能量平衡也走 CPU）。
+  `auto` 在场景小到 CPU 更快时直接用 CPU（成像：CPU 预估 < 0.25 s；能量平衡：CPU 预估 < 1.5 s）。加速默认编译进引擎（`tools/build-engine.ps1 -DisableStreamVulkan` 才关闭）；设备不可用、没有这类波段、地形模式或反演/同化不支持时自动回退 CPU 并在日志与 `scene_summary.json` 的 `warnings` 里写明原因（`--backend gpu` 写警告，`auto` 只写日志），不会因此失败。引擎 `--capabilities` 的 `pixelVulkan` 与 `pixelVulkanRequirements` 描述这一能力。服务端按工程 `computeBackend`（缺省 `auto`）传 `--backend`。
 
 第二项是各向同性天空长波的反射（Kirchhoff：方向—半球反射率 = 1 − 方向有效发射率，2026-11-20 起加入）。`tir_surface_temperature.tif`（LST 产品约定）仍为 Σ w_k B(T_k) / ε，不含反射天空。L↓ 来源由 `skyLongwave` 决定：
 
@@ -289,7 +330,7 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 
 - 成像：热红外四组分有效发射率按 `terrain_forest`（直接项 + 冠层散射 + 地形一次交换，能量预算截断），光学方向反射率按 `optical_terrain_standard`（以水平面总辐照为参照：一次散射 + 各部分的冠层节点辐射度 + 地形一次交换），用全部锥类；锥面上的 LAI 与树冠密度乘 cos β（按面元面积折算，与 TiRT 相同）；standard 闭合。实现在 `shared/imaging/physics/terrain_cones.*`。
 - 能量平衡：按 TiRT `terrain_energy` 的复合分支，13 个面元群（平地 + 12 个锥面方位），每个面元群用局地太阳方向、局地垄行走向和平面闭合（hom3 / row3 / crown2）求短波吸收与长波，再加面元群之间的互易漫射交换；场景通量的土壤项按土壤表面积 / 水平面积加权。TiRT 的能量平衡只支持一类锥，给了多类锥时用每个地类的第一类锥（警告）。实现在 `pixeleb/cone_energy.*`；长波每个时次建一次线性算子（`ConeLongwaveLinear`）。
-- 降级（健壮优先，都写进 `warnings`，不中止）：参数缺失 / 非正 / 锥底覆盖 ≥ 1 的地类按平地；水体按平地；城市地类按平地（TiRT 城市模型只有平地）；密度全为 0 的地类即平地；反演与同化的观测算子按平地（警告）；热红外不走 Vulkan（CPU）。
+- 降级（健壮优先，都写进 `warnings`，不中止）：参数缺失 / 非正 / 锥底覆盖 ≥ 1 的地类按平地；水体按平地；城市地类按平地（TiRT 城市模型只有平地）；密度全为 0 的地类即平地；反演与同化的观测算子按平地（警告）。GPU 成像与能量平衡支持统计锥（2026-12-12；平地锥群像元的成像留 CPU）。
 - `scene_summary.json` 的 `terrainCones` 块：`pixels`（按锥地形成像的像元）、`energyBalancePixels`、`classes`（地类、来源、锥底覆盖、锥形）、`flatClasses`（按平地的地类及原因）、`problems`（配置里不可用的条目）；由旧 `hill` / `ridge` 换算来的运行另有 `legacy`（原模式、坡度与覆盖度、来源 `constant` / `raster-mean`、是否截断、有效像元数）。
 - 服务端（`server/stream/config.mjs`）原样转发上述键（数字字符串转成数，其他值转 null 由引擎判断）；界面暂无入口。
 - 对照：`tests/stream/data/tirt_parity_t3b.txt`（`tools/tirt-parity/generate_t3b.py`，221 个算例：均质 / 垄行 / 树冠 × 单类、两类锥的有效发射率权重与方向反射率；能量平衡几何——面积、直射分配、天空视角、13×13 交换因子；能量平衡的场景权重、各组分短波吸收与反照率、长波吸收及其线性形式），容差 1e-9，实测最大差 1.6e-13（长波，相对差）。
@@ -372,7 +413,7 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 **当前范围**（未覆盖的情形降级并标注，不中止）：
 - 城市像元不考虑地形（TiRT 的城市模型只有平地），给了地形时按平地成像并警告。
 - 反演与同化的观测算子仍是均质冠层 4 组分。
-- 热红外的 Vulkan 加速不处理城市像元：场景有城市地类时热红外改在 CPU 合成（写日志）。
+- GPU 成像：平地锥群、锥类超过 4 类时那几类像元留在 CPU（其余像元仍在 GPU，写日志）；能量平衡的 GPU 求解在运行中失败时整次改用 CPU 重算。
 - 参数不可用的条目（如屋顶覆盖 ≥ 1）、逐像元建筑参数无效的像元按原模型（冠层 + 不透水地面）成像，`warnings` 与 `scene_summary.json` 的 `urban` 块（`pixels`、`invalidBuildingPixels`、各地类参数、映射说明、8 组分统计）里写明。
 
 **与 TiRT 的对照**：`tests/stream/data/tirt_parity_t4.txt`（`tools/tirt-parity/generate_t4.py`，120 个算例：无植被、均质（LAI 1.5、0.4）、垄行、树冠 × 4 种建筑（含密度 0 的空建筑）× 6 组几何（含天底与热点））。8 组分有效发射率由 TiRT `run._surface_result(surface="urban")` 端到端反求（全部组分 250 K 为基准，逐个升到 330 K），方向反射率取 `brightness.urban_directional_reflectance`；容差 1e-9，实测最大差 3e-16。
@@ -424,12 +465,214 @@ PixelRT 使用地类叶片光谱、BSM 土壤光谱和均匀冠层反射率算�
 
 LST（分裂窗）与 LSCT（组分温度）反演的算法、产品字段、数据契约与已知缺口见 [地表温度与组分温度反演：方法与接口](../../../docs/lst-lsct-inversion.md)。
 
+## 被动微波正演（配置级全波段能力，不在界面显式展示）
+
+2026-12-15 起，PixelRT / PixelEB 在光学（400–2500 nm）与热红外（3–20 μm）之外支持被动微波 τ–ω 正演（`shared/imaging/physics/microwave.h`，MWRTM/MIT 许可，与 `stream_core.hpp` / `microwave.py` 及 `streamjax.obs.microwave` 公式同源）：
+
+- 物理链路：Mironov (2009) 土壤复介电模型 → Fresnel 功率反射率（H/V）→ Q/H/N 粗糙度（$h = 1.3972(s/l)^{0.5879}$，$Q$ 在 1.41/6.925/10.65 GHz ±0.5 GHz 窗口与 `stream_core` 逐位一致，其余频段在三锚点间插值/钳位并写 warning，也支持波段内显式 `q`）→ τ–ω 植被传输（$\text{VWC}=\min(\text{LAI}\cdot\text{vwcPerLai},\text{maxVwc})$）。开阔水体在有有效温度时按纯水 Debye 介电 + 光滑 Fresnel 计算。
+- 仅在配置（`stream-image-config v2` 或 `stream-project.json`）中通过 `microwave` 节启用，不在桌面工作台界面显式展示；`microwave.enabled` 缺省为 `false`。
+- 配置示例：
+
+```jsonc
+"microwave": {
+  "enabled": true,
+  "clayFraction": 0.30,         // 可选：常数或栅格 {file, band}
+  "roughnessRmsMm": 20.0,       // 可选：常数或栅格
+  "correlationLengthMm": 200.0, // 可选：常数或栅格
+  "omega": 0.05, "bFactor": 0.10, "vwcPerLai": 0.50, "maxVwc": 5.0,
+  "bands": [
+    { "name": "L-1.41", "frequencyGHz": 1.41 },
+    { "name": "C-6.925", "frequencyGHz": 6.925 },
+    { "name": "X-10.65", "frequencyGHz": 10.65 }
+  ]
+}
+```
+
+- 有效入射角为 0–70°；超界像元微波记为 NaN 并写 warning，不中止整景运行。可单独启用（仅跑微波）或与光学、热红外同景全波段并行运行。
+- **三维体元 / 面元被动微波**（`VoxelRT` / `VoxelEB` / `FacetRT` / `FacetEB`，同样仅配置级启用、不在界面显式展示）：在三维工程 JSON 的 `configuration.microwave` 中配置与上文同源的 `enabled` 与 `bands`（另可选 `soilMoisture`、`skyBrightnessK`、`buildingPermittivity`、`woodPermittivity`、`metalPermittivity`、`samples`、`maxLeafHits`）。体元沿 NanoVDB DDA 逐格积分植被 $\tau\text{–}\omega$ 与表面 Fresnel 极化反射，输出 `*_v_mw.tif`；面元将叶片按半透明 $\tau\text{–}\omega$（按 $1/|\mathbf{n}\cdot\mathbf{d}|$ 保持任意叶倾角分布光深守恒）穿透积分、大尺度土壤/水体/建筑/金属面元按局部 Fresnel + 极化基旋转 + 一次镜面反射计算，输出 `*_f_mw.tif`。均质平地场景下精确退化为与像元版一致的 $\tau\text{–}\omega$ 结果。
+- **RayTracing 被动 / 主动微波**（2026-12-15，同样仅配置级）：在 RayTracing 工程的 `configuration.microwave` / `configuration.radar` 中配置（键与三维面元相同）。在光学同一三角网场景（CPU `TriangleBvh`）上做确定性射线行进，算法与面元版相同（叶片半透明片、不透明面 Fresnel/Oh/Bragg + 极化基旋转 + 一次镜面二次射线 / 二面角），物理全部调用共享算子；正射视角用与光学影像同一正射重采样，透视与 UAV 航点直接输出原始栅格（每航点 `_P=k`）。输出 `*_mw.tif`、`*_sar.tif`（无 `_v`/`_f` 模式后缀，与 RayTracing 光学命名一致；启用大气为 `*_mw_a.tif`、`*_sar_a.tif`）。GPU 与原生 CPU 后端结果相同。微波类别按对象类别推断：`Ship`/`Vehicle` 或金属名 → 金属，木质 energyModel/材质 → 木质，`Fire`/`Fog` → 对微波透明，背景按 `materialType`（`Water` → 水面）；土壤含水量取 BSM 光谱的 `SMC`，其他取 0.25。未启用微波时光学/热红外输出逐位不变。
+
+### 传感器波段预设（被动 / 主动共用，配置级）
+
+`microwave` 与 `radar` 节（像元配置与三维 `configuration.*`）在没有显式 `bands` 时可写 `"preset"`，引擎按 `shared/imaging/physics/microwave_presets.h`（唯一定义处）展开波段，并沿用节内的全局物理参数；显式 `bands` 优先。键名忽略大小写与 `-`、`_`、空格（如 `"Sentinel-1"` = `"sentinel1"`）。没有 `bands` 也没有 `preset`，或预设名未知时不中止：被动回退 `stream`（1.41 / 6.925 / 10.65 GHz），主动回退 `sentinel1`，并写 warning。
+
+| 类别 | 预设键 |
+| --- | --- |
+| 被动微波（H/V 亮温） | `stream`、`smap`、`smos`、`amsr2`（7 频）、`amsre`、`fy3mwri`、`gmi`、`ssmis`、`windsat`、`cimr`（> 100 GHz 的通道不收录） |
+| 主动微波 SAR（VV/VH/HH） | `sentinel1`、`gf3`、`radarsat2`、`rcm`、`alos2`、`lutan1`、`nisar`（L + S）、`terrasarx`、`cosmoskymed`、`iceye`、`biomass`（P）、`smapradar`、`multiband`（P/L/S/C/X/Ku/Ka） |
+
+## 主动微波 SAR 后向散射正演（配置级全波段能力，不在界面显式展示）
+
+2026-12-15 起，像元（PixelRT / PixelEB）与三维（VoxelRT / VoxelEB / FacetRT / FacetEB / RayTracing）支持非相干功率域后向散射系数 $\sigma^0$（VV / VH / HH，dB）正演，物理核为 `shared/imaging/physics/radar.h`，与 `streamjax.obs.radar`（可微）逐项一致，并与被动微波共用 Mironov 土壤介电、Klein & Swift 水体介电、Fresnel、非土壤固体复介电常数与 VWC 参数（`vwcPerLai`、`maxVwc`、土壤 RMS 缺省 20 mm 均与被动微波同值）：
+
+- 裸土：Oh (2004) 半经验极化模型；植被：Water Cloud Model，$\sigma^0_p = A_p\cos\theta(1-\tau^2) + \tau^2\sigma^0_{\text{soil},p}$，$\tau^2 = \exp(-2B\,\text{VWC}/\cos\theta)$；开阔水体：一阶 Bragg（SPM）+ 低入射角 Cox–Munk 准镜面；城市像元：混凝土粗糙面 + 街谷二面角经验抬升（HH > VV），有绿化 LAI 时叠加 WCM 冠层。
+- 像元版按 DEM 坡度/坡向求局地入射角；背向雷达（雷达阴影）或局地入射角 > 75° 的像元记为 NaN 并写 warning，不中止。水温与被动微波同一取法（土壤受光/阴影组分均值）；RT 只开 SAR 时也尝试读取组分温度，读不到时水体按 293.15 K 并写 warning。
+- 三维版：体元沿雷达视线 DDA 累积植被双向衰减与体散射，命中不透明表面后按局地法向求 $\sigma^0$ 并经极化基旋转（保持 Span = HH + VV + 2VH 守恒）；沿镜面方向追二次射线，命中第二面且再反射回雷达方向时计入二面角（树干/墙面/船体–地面/水面）强回波。面元版用同一套表面算子与二面角权重，叶片按半透明 WCM 片穿透（与被动微波同一 $1/|\mathbf{n}\cdot\mathbf{d}|$ 投影）。输出 `*_v_sar.tif`、`*_f_sar.tif`；RayTracing 用与面元版相同的算法，输出 `*_sar.tif`。
+- 可选多视相干斑 `looks`（Gamma(L, 1/L)，缺省 0 = 关闭，确定性物理 $\sigma^0$）。
+- 频率范围 0.3–100 GHz（2026-12-15 由 40 GHz 放宽，与被动微波上限一致，服务端 `config.mjs` 与 `streamjax.obs.radar` 同步）。高于 40 GHz 时土壤 Oh/Mironov 与 Water Cloud 缺省系数均为外推，解析时写 warning。
+```jsonc
+"radar": {
+  "enabled": true,
+  "preset": "sentinel1",          // 或给出 bands（显式优先）
+  "roughnessRmsMm": 20.0,         // 像元版可为常数或栅格 {file, band}
+  "wcmACo": 0.25, "wcmACross": 0.055, "wcmB": 0.12,
+  "vwcPerLai": 0.50, "maxVwc": 5.0, "waterWindMs": 4.0, "looks": 0,
+  // 仅三维：soilMoisture、buildingPermittivity、woodPermittivity、metalPermittivity、otherPermittivity、
+  //         solidRoughnessRmsMm、dihedralGain（缺省 6）、dihedralSigma（缺省 0.04）、samples、maxLeafHits
+  "bands": [ { "name": "S1-C", "frequencyGHz": 5.405 }, { "name": "L", "frequencyGHz": 1.26 } ]
+}
+```
+
+## 海面与微波大气（被动 / 主动共用，配置级能力，不在界面显式展示）
+
+2026-12-15 起补齐微波的海面（风浪、盐度）与大气传输，物理核为 `shared/imaging/physics/microwave.h`（海面）与 `microwave_atmosphere.h`（大气），像元与三维、被动与主动共用同一份实现。
+
+**海面 / 水面**
+
+- 介电：Stogryn (1971) 盐水 Debye 模型（Ulaby & Long 2014），盐度 0 时与原纯水模型逐位一致；`streamjax.obs.radar.water_dielectric` 同式。
+- 被动发射率 `microwaveSeaSurface`：大尺度波浪几何光学（各向同性 Gaussian 斜率，总均方斜率 = Cox–Munk $0.003 + 5.12\times10^{-3}U$ × Wilheit (1979) 频率因子 $\min(1, 0.3+0.02f)$，10×10 Gauss–Hermite 积分，逐面元 Fresnel + 极化基旋转）+ 白冠（Monahan 覆盖率 $2.95\times10^{-6}U^{3.52}$ × Stogryn (1972) 泡沫发射率）。$U = 0$ 精确退化为光滑 Fresnel。未计入风向方位调制与两尺度 Bragg 修正。
+- 主动：Bragg + Cox–Munk 准镜面，准镜面项为各向同性 Kirchhoff 形式 $\sigma^0 = R(0)\,e^{-\tan^2\theta/s^2}/(s^2\cos^4\theta)$（$s^2$ 为总均方斜率，与被动同一斜率分布；Ku 天底 6 m/s 约 12.6 dB）。2026-12-15 修正了此前误用 $2s^2$ 导致中等入射角海面 $\sigma^0$ 偏高、对风速过敏的问题。Bragg 量级仍为经验常数，C 波段 35° 的绝对值低于 CMOD 类经验模型约数 dB。
+- 配置键（`microwave` 与 `radar` 节同键名、同缺省；三维在 `configuration.microwave` / `configuration.radar`）：`waterWindMs`（缺省 4 m/s；像元 PixelEB 未显式给出时逐像元取过境 ERA5 风速）、`waterSalinityPsu`（缺省 0 = 内陆淡水，海洋场景请设 35）。缺省风速由 0 改为 4 m/s 后，被动水体亮温较旧版高约 0.3–0.8 K（H 极化），陆地像元不变。
+
+**微波大气**
+
+- 随 `atmosphere.enabled` 启用，与光学 TOA 共用 `model`（midlatitude-summer / midlatitude-winter / tropical，未知回退 midlatitude-summer 并写 warning）、`waterVapor`（g/cm²）与传感器高度（像元 `atmosphere.sensorAltitude`；三维 `sensor.height`，与三维光学大气校正同一取值）。
+- 吸收：水汽 22.235 GHz 线 + 连续吸收、氧气 60 GHz 单线近似、云液水 Rayleigh（Ulaby, Moore & Fung 1981）；不含降雨散射。50–70 GHz 波段写 warning（单线近似吸收偏低）。L 波段天顶光学厚度约 0.008 Np，天底天空亮温约 4.8 K（含 2.725 K 宇宙背景）。
+- 剖面：模式大气地面气温 + 递减率 + 对流层顶 + 平流层；静力学气压；水汽按 2 km 标高；可选云层。像元版地面海拔缺省取场景平均 DEM，PixelEB 的近地面气温/气压缺省取过境 ERA5 场景均值。
+- 微波专有可选键（写在 `atmosphere` 节，界面不提供）：`surfaceTemperatureK`、`surfacePressureHpa`、`surfaceAltitudeM`、`cloudLiquidWater`（kg/m²）、`cloudBaseKm`、`cloudTopKm`（距地面，缺省 1 / 2 km）。
+- 被动 TOA：$T_{B,\text{toa}} = T_{\text{up}} + \Gamma\,[T_{B,\text{toc}} + \gamma^2(1-e_p)\,T_{\text{dn}}]$；主动 TOA：$\sigma^0_{\text{toa}} = \Gamma^2\sigma^0$。像元版保留 TOC 产品不变，另写 `mw_toa_brightness_temperature.tif`、`sar_toa_backscatter_db.tif`（`scene_summary.json` 增加 `microwaveToa`、`radarToa`）。三维版与三维光学同一约定，启用大气时只写 `*_mw_a.tif` / `*_sar_a.tif`：二次反射射线朝上时的天空项取方向相关的 $T_{\text{dn}}$（未启用时仍为 `skyBrightnessK`，缺省 0 K）。
+
+## 三维激光雷达点云与全波形模拟（配置级，不在界面显式展示）
+
+2026-12-15 起，RayTracing（`eRaytracing`）工程可在 `configuration.lidar` 中启用激光雷达模拟。核心在 `shared/physics/lidar.{h,cpp}`（与求解模式无关，只依赖 CPU `TriangleBvh`），配置结构在 `shared/physics/lidar_config.h`，解析在 `ProjectJson::lidarConfig`，RayTracing 适配在 `raytracing/raytracing_lidar.cpp`。GPU 与原生 CPU 后端都在全部观测角完成后运行一次（与观测角、太阳角无关）；未启用时零开销，失败只写 warning，不影响光学/热红外/微波产品与退出码。2026-12-16 起 FacetRT / FacetEB 与 VoxelRT / VoxelEB 也接入（同一核心，见下文“面元模式”“体元模式”）；像元模式启用时只提示一次、不计算。
+
+**物理**（单次散射激光雷达方程）
+
+- 光斑：高斯光束，1/e² 全角发散角 $\gamma$，角分布 $\sigma_\theta=\gamma/4$；每个脉冲取 $N$ 条等权子射线（Vogel 螺旋，径向按高斯分位数 $\sigma_\theta\sqrt{-2\ln(1-q_i)}$，每脉冲随机旋转）。
+- 命中：沿子射线逐次命中（最多 `maxInteractions` 次），贡献 $c=\frac1N\,(\prod\tau)^2\,\rho\,|\cos\theta|\;T_{\text{atm}}^2\,(R_{\text{ref}}/R)^2$；$\rho,\tau$ 为激光波长处的材质反射率/透射率（`Compo::resolveSpectrals`，与光学波段同一套 PROSPECT/LIBERTY/BSM/导入光谱/面板数值规则；面板数值只给到传感器波段时取最近波段值并写 warning）。只有植被叶片按 $\tau$ 继续前进（`leafTransmission`），其余固体不透明；火焰/雾等参与介质对激光透明。表面类别沿用 RayTracing 的 `microwaveKindByMesh`，背景网格为地面。
+- 波形：全部命中与高斯脉冲（半高全宽 `pulseWidthNs`）在距离域卷积，采样间隔 `binNs`。振幅以“参考距离处、法向入射、充满光斑的 100% 朗伯目标”为 1。
+- 离散回波：超过 `detectionThreshold` 的局部峰（抛物线细化），按时间顺序最多 `maxReturns` 个（≤7）；两目标距离小于约一个脉宽时合并为一个回波（死区）。点位 = 发射点 + 光轴方向 × (峰值距离 + 高斯测距噪声 `rangeNoiseM`)。
+- 不含：多次散射、镜面（水面）回波、强度饱和与接收机噪声、大气散射回波。
+
+**平台与扫描**
+
+| `platform` | 几何 | 主要键（`airborne` / `terrestrial` / `spaceborne` 子节） | 缺省 |
+| --- | --- | --- | --- |
+| `airborne`（别名 `uav`/`als`） | 沿航线匀速飞行，`pattern` = `oscillating`（摆镜往复，缺省）/ `line`（多面镜单向）/ `conic`（圆锥） | `altitudeM`（相对场景中心地面）、`speedMs`、`pulseRateHz`、`scanRateHz`（扫描线/秒，圆锥为圈/秒）、`scanAngleDeg`（±半视场，圆锥为离天底角）、`headingDeg`、`overlap`、`lines`（`[[north0,east0,north1,east1],…]`，省略时按场景自动布平行航带、蛇形往返） | 60 m、8 m/s、50 kHz、40 线/s、±30°、重叠 0.3 |
+| `terrestrial`（别名 `tls`） | 站点全景，方位 × 高度角栅格 | `stations`（`[[north,east,离地高度],…]`）、`azimuthStartDeg/EndDeg`、`elevationMinDeg/MaxDeg`、`angularStepDeg`、`pulseRateHz`（只用于 GPS 时间） | 场景中心 1.5 m、0–360°、−60–90°、0.2° |
+| `spaceborne`（别名 `gedi`） | 天底（可跨轨侧摆）大光斑网格，光斑中心落在场景内、以场景中心对称 | `altitudeM`、`footprintDiameterM`（1/e² 直径，发散角由它换算）、`alongTrackSpacingM`、`crossTrackSpacingM`、`headingDeg`、`offNadirDeg` | 500 km、25 m、60 m × 60 m |
+
+公共键：`enabled`、`wavelengthNm`（缺省 1064）、`beamDivergenceMrad`（缺省机载 0.5、地基 0.35）、`pulseWidthNs`（机载/地基 4、星载 14）、`footprintSamples`（机载 16、地基 4、星载 400）、`maxReturns`（5）、`detectionThreshold`（机载/地基 0.02、星载 0.005）、`referenceRangeM`（机载航高、地基 100 m、星载轨道高度）、`maxRangeM`、`rangeNoiseM`（0.02）、`binNs`（0.5）、`atmosphereTransmittance`（单程，1）、`leafTransmission`（true）、`maxInteractions`（32）、`seed`（1）、`waveform`（星载缺省写、其余不写）、`maxPulses`（2000 万；超过时按比例降低脉冲频率/放宽角分辨率/放大光斑间距并写 warning）、`originEast`/`originNorth`/`originHeight`、`epsg`、`fileName`（缺省 `lidar`）。非法值限幅或回退缺省并写入摘要的 `warnings`。
+
+示例：
+
+```json
+"lidar": {
+  "enabled": true, "platform": "airborne", "wavelengthNm": 905,
+  "airborne": { "altitudeM": 60, "speedMs": 8, "pulseRateHz": 30000, "scanRateHz": 40, "scanAngleDeg": 30, "pattern": "oscillating" }
+}
+```
+
+**输出**（写在运行输出目录）
+
+| 文件 | 内容 |
+| --- | --- |
+| `<fileName>.las` | LAS 1.2、点格式 1：X = 东、Y = 北、Z = 高（m，场景西南角为原点，加 `origin*`；`epsg` > 0 时写 GeoKey，须为米制投影坐标系）；强度 = 距离与大气归一化后的表观反射率 × 65535；分类 2 地面、3/4/5 低/中/高植被（离地 <0.5 / <2 / ≥2 m）、6 建筑、9 水体、1 其他；user data = 表面类别；点源 ID = 航线/站点/轨道序号；GPS 时间为自扫描开始的秒数 |
+| `<fileName>_summary.json` | 实际采用的参数、脉冲/点数、按回波号与分类计数、点密度、范围、航线/站点/轨道、文件列表、warnings |
+| `<fileName>_waveforms.bin` | 全波形（`waveform` 为真时）：小端二进制，布局写在摘要的 `waveformLayout` |
+| `<fileName>_footprints.csv` | 星载写波形时的光斑指标：地面高程、RH25/50/75/95/98（自波形远端累计能量）、RH100（信号起点）、模态数 |
+
+内置案例 `tests/011-lidar-forest/`：同一森林场景的无人机、地基、星载三个变体。
+
+## 三维主动毫米波雷达点云（配置级，不在界面显式展示）
+
+2026-12-15 起，RayTracing（`eRaytracing`）工程可在 `configuration.mmwave` 中启用 FMCW 成像雷达（缺省 77 GHz 车载前向雷达）的点云模拟。核心在 `shared/physics/mmwave_radar.{h,cpp}`，配置结构 `mmwave_config.h`，解析 `ProjectJson::mmwaveConfig`，RayTracing 适配 `raytracing/raytracing_mmwave.cpp`。与激光雷达共用 CPU 射线场景（`shared/physics/ray_scene.*`）与产品写出（`pointcloud_io.*`：LAS、float TIFF）。全部观测角之后运行一次；未启用时零开销，失败只写 warning。FacetRT / FacetEB 与 VoxelRT / VoxelEB 同样支持（见下文“面元模式”“体元模式”）；像元模式启用时只提示一次。
+
+**物理**
+
+- 射线：在 ±`fovAzimuthDeg` × ±`fovElevationDeg` 视场内按 `raySpacingDeg`（缺省 min(角分辨率)/8）分层随机抖动布射线，每条射线代表立体角 $d\Omega=\Delta\alpha\,\Delta\varepsilon\cos\varepsilon$。
+- 散射：与三维主动微波（`radar` 节）同一套算子和键名。不透明面按局地入射角取 $\sigma^0$（土壤 Oh、水面 Bragg + Cox–Munk、建筑/木质/金属/其他复介电粗糙面），经极化基旋转后取 `polarization`（VV/VH/HH）；RCS 贡献 $\sigma=\sigma^0R^2d\Omega/\cos\theta$。植被叶片按 Water Cloud 计体散射 $\tau^2(1-e^{-2Bm/\mu})A\,R^2d\Omega$ 并双程衰减。`multipath` 开启时沿镜面方向追二次射线，回到雷达方向的二面角回波（`dihedralGain`、`dihedralSigma`）按半程长度定位（地面参与时可能出现在地下的多径虚像，CSV 的 `multipath` 列为 1）。
+- 雷达方程：$P=C\,g^2\sigma T/R^4$，$C=P_tG^2\lambda^2/((4\pi)^3L)$；$g$ 为单程高斯方向图（半功率半宽 `beamwidth*Deg`，缺省 = 视场半角）；$T=\exp(-\kappa\cdot\text{路径长})$，$\kappa$ 为水平路径的氧气 + 水汽 + 雾液水 Rayleigh 吸收（与微波大气同一组算子；地面气温/水汽缺省取 `atmosphere.model` 与 `atmosphere.waterVapor`/2 km 标高，77 GHz 约 1.2 dB/km 双程）。噪声 $N=kT_0F/T_{\text{int}}$。
+- 成像：斜入射面元的距离向脚印 $R\,\Delta\theta\tan\theta$ 拆成多个随机相位散射点（地面杂波连续）；按距离分辨率 $c/2B$、方位/俯仰角分辨率以高斯点扩散（功率半高宽 = 1 个单元）写入距离 × 方位 × 俯仰数据立方体；`coherent`（缺省开）时按相位 $2\pi\cdot$路径长$/\lambda$ 复数叠加，形成相干斑与目标闪烁；`thermalNoise`（缺省开）加复高斯热噪声。
+- 检测：沿距离向 CA-CFAR（`cfarGuardCells` 2、`cfarTrainingCells` 8、`pfa` 1e-6）+ 绝对门限 `minSnrDb`（10 dB）+ 3×3×3 局部极大，抛物线细化距离/角度；RCS 由雷达方程反算（扣除噪声）；径向速度 = $-\mathbf v_{\text{平台}}\cdot\hat{\mathbf d}$（场景静止）。每帧最多 `maxDetections` 点。
+- 不含：多普勒维分辨、旁瓣与栅瓣、MIMO 通道误差、降雨与沙尘衰减、三次及以上多径、动目标。表面算子在 40 GHz 以上为外推。
+
+**平台**（`platform`）：`vehicle`（缺省；离地 0.8 m、10 m/s）、`station`（固定站，每个路径点一帧，离地 1.5 m，视轴缺省正北）、`uav`（离地 30 m、8 m/s、俯仰 −45°）。`path` 为 `[[north, east], …]`；车载/无人机沿折线按 `speedMs`/`frameRateHz` 等距取帧，超过 `maxFrames`（20）时放大帧间距并写 warning。视轴方位 = `boresightAzimuthDeg`（缺省沿行进方向）+ `mountAzimuthDeg`，俯仰 `tiltDeg`。
+
+**雷达参数缺省**：`frequencyGHz` 77、`bandwidthGHz` 1（15 cm）、`maxRangeM` 150、视场 ±60° × ±15°、角分辨率 1.5° × 3°、`transmitPowerDbm` 12、`antennaGainDbi` 20、`noiseFigureDb` 12、`integrationTimeMs` 20、`systemLossDb` 3（100 m 处最小可检测 RCS 约 −23 dBsm）。传播：`airTemperatureK`、`airPressureHpa`（1013.25）、`waterVaporDensityGm3`、`fogLiquidWaterGm3`（0）。表面参数键与 `radar` 节相同（`soilMoisture`、`roughnessRmsMm`、各 `*Permittivity`、`solidRoughnessRmsMm`、`wcmACo/wcmACross/wcmB`、`vwcPerLai`、`maxVwc`、`waterWindMs`、`waterSalinityPsu`、`dihedralGain`、`dihedralSigma`）。其余：`seed`、`rangeAzimuthMap`（true）、`origin*`、`epsg`、`fileName`（`mmwave`）。
+
+```json
+"mmwave": {
+  "enabled": true, "platform": "vehicle", "frequencyGHz": 77, "bandwidthGHz": 1,
+  "maxRangeM": 100, "path": [[5, 21.75], [55, 21.75]], "heightM": 0.8, "speedMs": 10, "frameRateHz": 10, "maxFrames": 11
+}
+```
+
+**输出**
+
+| 文件 | 内容 |
+| --- | --- |
+| `<fileName>.las` | 全部帧的检测点（LAS 1.2 点格式 1）：强度 = RCS（−40…+40 dBsm → 0…65535）；分类同激光雷达，热噪声虚警为 7；user data = 表面类别；点源 ID = 帧号 + 1；GPS 时间 = 帧时间 |
+| `<fileName>_points.csv` | 逐点：帧、时间、XYZ、距离、方位、俯仰、径向速度、RCS（dBsm）、SNR（dB）、表面类别、分类、多径标记、传感器位置 |
+| `<fileName>_ra_fNNN.tif` | 逐帧距离–方位 SNR 图（dB，俯仰取最大；第 0 行为最远距离） |
+| `<fileName>_summary.json` | 实际参数、数据立方体尺寸、噪声底、最小可检测 RCS、比衰减、逐帧位姿与点数、warnings |
+
+内置案例 `tests/012-mmwave-road/`：街道场景（轿车、SUV、公交车、两侧房屋与灌木）的车载前向雷达与路侧固定雷达两个变体。
+
+### 面元模式（FacetRT / FacetEB）中的激光雷达与毫米波雷达
+
+2026-12-16 起，`configuration.lidar` 与 `configuration.mmwave` 在 FacetRT / FacetEB 中同样生效，键名、缺省与输出与 RayTracing 完全相同（同一核心 `lidar.cpp`、`mmwave_radar.cpp`），实现为 `facetrtcore.cpp` 的 `runFacetActiveSensors`：
+
+- 几何：面元世界坐标三角形（与面元求解、成像同一份顶点，含预裁切与 DEM 背景）；地面面元（`leafFacetCount` 之后）为地面。面元按光学/表面属性分组成若干网格。
+- 激光波长光学：取材质 400–2400 nm、1 nm 间隔的宽谱反射/透射（`energyReflectance` / `energyTransmittance`，与成像波段同一 `Compo::resolveSpectrals`），线性插值；高于 2400 nm 取 2400 nm 并写 warning。只有植被面元按透射率穿透。
+- 表面类别：与面元被动/主动微波同一分类（`facetSurfaceKind`：水体、植被、土壤、金属、木质、建筑、其他）；土壤水分取材质 `soilMoisture`。
+- 毫米波水体温度：FacetRT 取材质受光/阴影温度；**FacetEB 取最后一个已完成节点的正面受光/阴影温度**（能量平衡求解结果）。
+- 时机：FacetRT 在成像之后、FacetEB 在全部节点之后各运行一次；与 `sensor.image` 无关。失败只写 warning，面元结果与退出码不受影响。
+- 与 RayTracing 的一致性（012 街道，同一工程切换模式）：激光雷达点数 35.6 万 / 35.8 万、毫米波检测点 1149 / 1146；单车 RCS 相差约 1–3 dB（面元网格经预裁切/落地，三角形与 RayTracing 不完全相同，相干叠加对此敏感）。
+
+### 体元模式（VoxelRT / VoxelEB）中的激光雷达与毫米波雷达
+
+2026-12-16 起，两节在 VoxelRT / VoxelEB（GPU 与原生 CPU 后端）中同样生效，键名、缺省与输出与 RayTracing 相同。扫描、波形、回波检测、雷达方程、成像与 CFAR 全部复用同一核心；体元只替换“射线行进”（`shared/physics/voxel_active.cpp`，NanoVDB 逐格 DDA，与体元被动/主动微波同一套体元解析 `mw3d::voxelscene`）：
+
+- **植被为浑浊介质**（体元里没有单片叶子）。激光雷达：每段按光深 $G(\mu)\,\text{LAD}\,\Delta s$ 分子步（每步 ≤ 0.05），子步截获比例 $p=1-e^{-G\,\text{LAD}\,ds}$，回波 $=w\,T^2\rho\,\kappa(\mu)\,p$，$\kappa$ 为截获叶片平均 $|\cos|$（常数 G/球形分布 2/3；SAIL 分布按 13 类精确求 $E[\cos^2]/G$），与三角面元叶片 $\rho|\cos|$ 的期望一致；透过 $=e^{-G\,\text{LAD}\,ds}+p\,\tau$。毫米波：沿射线叶面积 = LAD × 段长（与体元 SAR 同一折算），距离向展宽 = 段长。
+- **不透明体元**（土壤、水体、建筑、刚体木质、金属）：按体元面法向取 $\rho|\cos|$（激光）或局地入射角的 $\sigma^0$（毫米波），火焰/雾透明。
+- **表面类别**：对象的每网格类别（`Ship`/`Vehicle` 或金属名 → 金属、木质 → 木质、Fire/Fog → 透明）现在也写入体元网格（`MeshIO::microwaveKinds`），与 RayTracing、面元同一规则；体元被动/主动微波随之受益（此前体元里车辆不按金属处理）。
+- **温度与土壤水分**：VoxelEB（GPU 与原生 CPU 同一口径，2026-12-15）在全部节点后交出最后节点的能量平衡体元温度；启用逐体元土壤水柱（工程键 `configuration.scene.soilWater`，内容同 `water.json`，见 `docs/crop-twin.md`；兼容环境变量 `STREAM_ENGINE_VOXEL_WATER`）时同时交出最后节点求解时刻的逐体元表层含水量（每个地面土壤体元柱一根三层水柱，叶片归下方柱；2026-12-15 起缺省有列间侧向汇流与冠层截留，见下方“VoxelEB 逐体元土壤水”），供毫米波水体介电与土壤介电使用；未启用时土壤水分取材质/BSM 值（GPU 有地形经验场时取经验场）。VoxelRT 取材质值。毫米波摘要的 `sceneDiagnostics.soilMoisture`（体元模式）写明土壤含水量来源（`per-voxel soil water columns` / `material / BSM SMC`）、土壤体元数与 min/max/mean。
+- **时机**：全部节点/观测之后运行一次（`Engine::run`）；失败只写 warning。
+- **一致性**：011 森林无人机（VoxelRT，0.5 m 体元）点数 120 万 vs RayTracing 100 万，多次回波比例更高（浑浊介质内连续截获）、冠层顶高度一致；1550 nm 地基 75 万 vs 45 万点。012 街道毫米波 958 vs 1146 点；车辆体元为轴对齐方块，掠射时 RCS 低于网格模型、远处车辆可能被前车体元遮挡。001 玉米 VoxelEB 地基激光雷达在原生 CPU 与 GPU 后端结果相同（25.0 万点）。
+
+### VoxelEB 逐体元土壤水（`configuration.scene.soilWater`，2026-12-15）
+
+每个地面土壤体元柱 (x,z) 一根三层水柱（物理只在 `voxeleb/cpu_water_column.h`），逐柱模块 `voxeleb/voxel_water_field.*` 由原生 CPU 与 GPU 后端共用（水量平衡、侧向汇流、截留都在主机端，两后端同一份实现）。参数与诊断字段详见 `docs/crop-twin.md`“体元三层水分”。方法选项（同一键名、取值、缺省；取值无效时 warning 并用缺省）：
+
+| 键 | 取值（缺省） | 说明 |
+| --- | --- | --- |
+| `lateralFlow` | `none` / `routing`（缺省） | 列间侧向汇流：列高程 = 最高土壤体元顶面（`voxel_ground_height.h`，与地形经验场同一函数）；8 邻域多方向流（Quinn et al. 1991，tanβ·L 加权，只流向更低柱）。地表径流在 begin 内按高程从高到低作为下游柱本节点来水（台面沿等高柱流向最近出口；无出口时 `ponding: none` 计为边界出流，缺省 fill-spill 时在洼地蓄积）；浅层壤中流在 finish 后按 Darcy 运动波近似 q = Ks·tanβ·(W/(θs−θfc))·L/Δx（TOPMODEL / Sloan & Moore 1984），只移动超过田间持水量的水，三层各自流向下游同层，显式子步。平地两项为 0，与 `none` 逐位相同。原生 CPU 只支持平坦土壤，地形汇流只在 GPU 起作用。 |
+| `lateralConductivityMmDay` | 缺省 = 土壤 Ks（`percolation: capped` 时 = `drainageMmDay`） | 壤中流饱和侧向导水率（mm/d，各向同性；2026-12-15 第四批起与 Green–Ampt、Campbell 下渗同一个 Ks）。 |
+| `interception` | `none` / `bucket`（缺省） | 冠层截留：容量 = `interceptionPerLai`（缺省 0.2 mm，Noilhan & Planton 1989）× 该列 LAI；降雨先充满截留库；`wetCanopy: none` 时叶片潜热先由截留水供给（湿叶蒸发）、余为蒸腾，缺省 `deardorff` 时由能量平衡分出湿叶部分；叶面凝露先进截留库。`irrigationAboveCanopy`（缺省 false）为 true 时灌溉也经截留。 |
+| `soilSpectrum` | `field-mean` / `per-column`（缺省） | BSM 土壤光谱随该列表层含水量（量化步长 `soilSpectrumStep`，缺省 0.01 m³/m³）：`SoilSpectrumVariants`（`cpu_water_optics.h`）在建 GPU 缓冲 / CPU 辐射缓存前于 `spectrals` 与 `fixedSpectrals` 末尾预留变体行，按需解析；CPU 用 `VoxelebIO::voxelSpectralRows`，GPU 用 `VoxelAir.soilSpectrum`（行号 + 1，0 = 网格光谱，着色器 `voxelSpectralId`）。非 BSM 背景时保持固定光谱。积水深 > `pondSpectrumMm`（缺省 1 mm）的列按饱和含水量取变体（2026-12-15 第三批）。 |
+| `ponding` | `fill-spill`（缺省）/ `none` | 2026-12-15 第三批。地表积水 `pondMm`（逐柱状态）：入渗剩余先留作微地形蓄水（`depressionStorageMm` 缺省 2 mm，SWMM / HEC-HMS 常用 1.3–5 mm），超出部分有下游时交下游柱（同节点入渗），边缘出口流出，无出口柱在节点内按水面高程蓄积：Priority-Flood（Barnes et al. 2014）从洼地按邻柱水面高程从低到高淹没、湖面持平，低于湖面的邻柱为溢出口、余水顺下游，同高两湖合并（Fill-Spill-Merge，Barnes et al. 2020）。有积水（≥ 0.01 mm）的列 rss = 0、蒸发上限 = 积水 + 表层可蒸发水、先耗积水（CPU `soilAtMoisture`，GPU `localSoilResistance` 读 `VoxelAir.wetFraction`）。`none` = 原行为（无出口径流计为边界出流）。 |
+| `boundary` | `open`（缺省）/ `closed` | fill-spill 的场景边界：`open` 时柱范围边缘、无更低邻柱的柱为出口（外侧视为同高，只有超过微地形蓄水的积水流出）；`closed` 不出流。 |
+| `infiltration` | `green-ampt`（缺省）/ `constant` | Green–Ampt（Green & Ampt 1911；Mein & Larson 1973）f = Ks(1 + ψΔθ/F)，Δθ = θs − θ0，F 为事件累计入渗（逐柱状态，无供水节点后清零）；节点内 150 s 子步、积水条件用精确积分式求 F，入渗再与储水能力取小。`saturatedConductivityMmDay` 缺省 = `infiltrationMmDay`，`wettingFrontSuctionMm` 缺省 110 mm（Rawls et al. 1983：砂壤土 110.1 mm、壤土 88.9 mm）。`constant` = 原行为（`infiltrationMmDay` × 节点天数）。 |
+| `wetCanopy` | `deardorff`（缺省）/ `none` | 湿叶/干叶（需 `bucket` 截留）：fwet = (S/Smax)^(2/3)（Deardorff 1978）；LE = min(fwet·LE(rs = 0), 截留量上限) + min((1 − fwet)·LE(rs), 根区供水上限)，斜率按未受限部分求和。CPU `cpu_canopy_balance.h` budget，GPU `evapo.comp` / `budget.comp`（`VoxelAir.wetFraction`、`wetLimit`、`wetLatent[2]`），同一公式；节点末湿叶部分从截留库扣。`none` = 原行为（潜热先由截留水供给，不改能量平衡）。 |
+| `overlandFlow` | `kinematic`（缺省）/ `instant` | 2026-12-15 第四批。地表漫流（只在 `routing` + `fill-spill` 时起作用），状态仍是逐柱 `pondMm`。节点内显式子步：Courant 条件 Δt ≤ Δx/c（c = 5/3·v）且 ≤ 150 s；超过 `depressionStorageMm` 的水深 d 按 Manning 单宽流量 q = (1/n)·d^(5/3)·S^(1/2) 流出（S 为水面坡度、取最陡方向，出流宽度 Δx，Quinn 权重 S·L 分给水面更低的 8 邻柱；每子步 ≤ 可动水，按两柱水面高差的 1/16 限幅防平地振荡），坡面上即运动波、平地上为零惯性形式，不设坡度下限；随后本子步降雨/灌溉到达并按 Green–Ampt 子步公式（`greenAmptPotentialMm`，与 `greenAmptInfiltrationMm` 同一份）入渗，上游来水在下游柱同一子步开始入渗。`open` 边界：边缘出口柱向场景外按同一 Manning 公式出流（外侧同高、无积水，S = d/距离）；`closed` 不出流。洼地：水按水面坡度流入，升到溢出口后按 Manning 流出（fill-spill 的过程形式）。子步 > 20000 时本节点降级为 `instant` 并标注（`overlandDegraded`）。无积水滞留、无列间交换的柱与 `instant` 逐位相同。`instant` = 第三批的节点内瞬时汇流（逐位复现）。 |
+| `manningN` | 0.1 | Manning 糙率（s m⁻¹ᐟ³）。Engman (1986) 坡面漫流：休耕地 0.05、传统耕作 0.06–0.22、天然草场 0.13、短草 0.15；取农田/稀疏草地 0.1，全场一个值。 |
+| `percolation` | `campbell`（缺省）/ `capped` | 2026-12-15 第四批。层间重力下渗：`campbell` 时各层排水 = 非饱和导水率 K(θ) = Ks·(θ/θs)^(2b+3)（Campbell 1974），单位梯度，节点内按 dθ/dt = −K/d 的解析解积分，只排田间持水量以上的水；Ks 与 Green–Ampt 同一个 `saturatedConductivityMmDay`（未给时取 `infiltrationMmDay`）；储水能力按各层从饱和开始的排水量自下而上计算，来水后不会超过饱和。`capped` = 原行为（每个界面每节点 ≤ `drainageMmDay` × 天数，逐位复现）；`campbell` 时给了不同的 `drainageMmDay` 会提示它只用于 `capped`。 |
+| `campbellB` | 5.39 | Campbell / Clapp–Hornberger b（Clapp & Hornberger 1978：砂土 4.05、砂壤土 4.90、壤土 5.39、粉壤土 5.30、黏壤土 8.52），缺省壤土。 |
+
+`VoxelAir` 自 2026-12-15 第三批起 64 字节（加 `wetFraction`、`wetLimit`、`wetLatent[2]`，未启用时 −1 / 0，逐位不变；`structs_cg.h` 与 `parameters.h` 同步）。四个新选项都取原方法（`infiltration: "constant"`、`ponding: "none"`、`wetCanopy: "none"`）时与上一批结果逐位相同。
+
+全场闭合 `balanceResidualMm`：土壤 + 截留 + 待入流地表水 + 积水的储量变化 = 降雨 + 灌溉 + 凝结 − 土面蒸发 − 积水蒸发 − 蒸腾 − 湿叶蒸发 − 深层排水 − 边界出流。原生 CPU 断点水量格式 v6（2026-12-15 第四批；记录同 v5：每柱 θ×3、截留量、待入流地表水、积水深（kinematic 时即漫流中的地表水）、Green–Ampt 累计入渗），旧 v2–v5 冷启动并提示。逐柱产品第 11 波段为节点末积水深。原生 CPU 只支持平坦土壤，地形积水与汇流只在 GPU 起作用。第四批诊断新增 `overlandFlowMethod` / `overlandFlowEffective`、`manningN`、`percolationMethod`、`campbellB`、`percolationConductivityMmDay`、`overlandDegraded`，kinematic 节点另有 `overland`（`substeps`、`minStepSeconds`、`maxVelocityMs`、`maxCourant`、`boundaryOutflowMm`，以及每 150 s 的 `boundaryOutflowSeriesMm`、`pondSeriesMm`、`infiltrationSeriesMm`，全场平均 mm）。
+
 ## 输出
 
 | 文件 | 内容 |
 | --- | --- |
 | `optical_reflectance.tif` | 各光学波段冠层顶方向反射率 |
 | `tir_brightness_temperature.tif`、`tir_surface_temperature.tif` | 各热红外波段亮温、发射率归一化方向温度（K） |
+| `mw_brightness_temperature.tif`、`mw_surface_emissivity.tif` | 各被动微波波段 H/V 极化亮温（K）与地表有效发射率（仅配置启用 `microwave.enabled=true` 时写出） |
+| `sar_backscatter_db.tif` | 各主动微波波段 VV / VH / HH 后向散射系数（dB）（仅配置启用 `radar.enabled=true` 时写出） |
+| `mw_toa_brightness_temperature.tif`、`sar_toa_backscatter_db.tif` | 微波大气顶亮温 / 双程大气衰减后的后向散射（同时启用 `atmosphere.enabled` 时写出） |
 | `solar_geometry.tif` | 过境时刻太阳天顶角、方位角 |
 | `components.tif` + `components.json` | EB：过境时刻 Tss、Tsh、Tcs、Tch（K），可直接作为 RT 的组分温度文件 |
 | `eb_forcing.tif` | EB：过境时刻气温、水汽压、气压、风速、下行短波（水平面）、下行长波、土壤水分 |

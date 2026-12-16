@@ -1,0 +1,211 @@
+// ==========================================================================
+// 文件：pixel_energy_meteo.comp（像元 EB 的气象前置 GPU 核，2026-12-12，单精度，方案步 6）
+// 功能：每个调用求一个 GPU 像元一个时次的气象前置（与 pixeleb.cpp prepareNode 的 GPU 像元分支同一流程，物理全部来自单源核）：
+//   强迫的空间加权平均（pxm_sample4，网格 / 站点规则）与时间插值、递减率 / 气压订正、水汽压封顶、风速、长波；NOAA 近似的
+//   小时中心 μ 与水平短波（晴空指数插值）；SPA 站心（pxsun_topocentric，地心量由 CPU 按时刻给出）；有效性；接收面短波
+//   （pxm_surfaceShortwave）、直散分配（pxm_admissibleDiffuse）、坡面垄行的局地方位（px_slopeDirection）。
+//   写能量平衡时次记录（强迫 0–5、射束天顶角 16、受光 17、求解标志 39）、短波前置作业 [8] 与输出 [4]（是否求解、水平漫射份额、
+//   分配受 DNI 上限、仍在行进）。
+// 绑定：0 像元静态 [n][PXM_STATIC]；1 强迫帧 [7 变量][2][格点]（t2m d2m sp u10 v10 为整点 h、h+1；ssrd strd 为小时中心 k、k+1
+//   的逐格点小时通量）；2 本时次共用量；3 能量平衡时次记录 [n][41]；4 作业 [n][8]；5 输出 [n][4]（只写，CPU 读：是否求解、水平漫射
+//   份额、DNI 上限、仍在行进）；6 仍在行进 [n]（GPU 读写，跨时次保留）。
+// ==========================================================================
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "pixel_canopy.h"
+#include "pixel_structured.h"
+#include "pixel_energy.h"
+#include "pixel_solar.h"
+#include "pixel_meteo.h"
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer MeteoStatic { float meteoStatic[]; };
+layout(std430, binding = 1) readonly buffer Frames { float frames[]; };
+layout(std430, binding = 2) readonly buffer Shared { float shared_[]; };
+layout(std430, binding = 3) buffer EnergyNodes { float energyNodes[]; };
+layout(std430, binding = 4) buffer Jobs { float jobs[]; };
+layout(std430, binding = 5) writeonly buffer Outputs { float outputs[]; };
+layout(std430, binding = 6) buffer Marching { float marchingState[]; };
+layout(push_constant) uniform Push { uint offset; uint count; } pc;
+
+#define PXM_STATIC 24
+#define PXM_ENERGY_NODE_FLOATS 41
+#define PXM_JOB_FLOATS 8
+#define PXM_OUTPUT_FLOATS 4
+// 像元静态标志（第 16 项，位）
+#define PXM_FLAG_CONE 1
+#define PXM_FLAG_STRUCTURED 2
+#define PXM_FLAG_SPECTRA 4
+#define PXM_FLAG_TILT 8
+#define PXM_FLAG_SKIP 16
+
+float sampleVariable(int variable, int frame, uint s)
+{
+    uint cells = uint(shared_[21]);
+    uint base = uint(variable * 2 + frame) * cells;
+    float values[4];
+    float weights[4];
+    for (int k = 0; k < 4; ++k) {
+        values[k] = frames[base + uint(meteoStatic[s + uint(k)])];
+        weights[k] = meteoStatic[s + 4u + uint(k)];
+    }
+    return pxm_sample4(values, weights, shared_[20] != 0.0);
+}
+
+PxmNoaaTime noaaTime(int at)
+{
+    PxmNoaaTime t;
+    t.declination = shared_[at];
+    t.equation = shared_[at + 1];
+    t.minutes = shared_[at + 2];
+    return t;
+}
+
+// absorbShortwave 的诊断部分：漫射份额（无短波或无太阳分组时 0）与是否受 DNI 上限抬高。
+void diffuseDiagnostics(float global, float sza, int doy, float configured, bool enforce, bool lit, out float diffuse, out bool limited)
+{
+    diffuse = 0.0;
+    limited = false;
+    if (global <= 0.0 || shared_[23] == 0.0) return;
+    float unusedLimit;
+    diffuse = pxm_admissibleDiffuse(global, sza, doy, configured, enforce, unusedLimit);
+    if (!(lit && sza < 90.0)) diffuse = 1.0;
+    limited = diffuse > pxm_requestedDiffuse(global, sza, configured, doy) + 1e-12;
+}
+
+void main()
+{
+    if (gl_GlobalInvocationID.x >= pc.count) return;
+    uint i = pc.offset + gl_GlobalInvocationID.x;
+    uint s = i * uint(PXM_STATIC);
+    uint e = i * uint(PXM_ENERGY_NODE_FLOATS);
+    uint j = i * uint(PXM_JOB_FLOATS);
+    uint o = i * uint(PXM_OUTPUT_FLOATS);
+    int flags = int(meteoStatic[s + 16u]);
+    bool marching = marchingState[i] != 0.0;
+    bool finalNode = shared_[22] != 0.0;
+    float latitude = meteoStatic[s + 8u];
+    float longitude = meteoStatic[s + 9u];
+    float elevation = meteoStatic[s + 10u];
+    float shift = meteoStatic[s + 11u];
+    // 强迫（PixelForcing::at）
+    float fraction = shared_[0];
+    float f = shared_[1];
+    float t2m = pxm_instant(sampleVariable(0, 0, s), sampleVariable(0, 1, s), fraction);
+    float d2m = pxm_instant(sampleVariable(1, 0, s), sampleVariable(1, 1, s), fraction);
+    float sp = pxm_instant(sampleVariable(2, 0, s), sampleVariable(2, 1, s), fraction);
+    float u10 = pxm_instant(sampleVariable(3, 0, s), sampleVariable(3, 1, s), fraction);
+    float v10 = pxm_instant(sampleVariable(4, 0, s), sampleVariable(4, 1, s), fraction);
+    PxmAir air = pxm_air(t2m, d2m, sp, u10, v10, shared_[19], shift);
+    float fluxA = sampleVariable(5, 0, s);
+    float fluxB = sampleVariable(5, 1, s);
+    float muA = pxm_noaaSun(noaaTime(5), latitude, longitude).cosZenith;
+    float muB = pxm_noaaSun(noaaTime(8), latitude, longitude).cosZenith;
+    PxmNoaaSun noaaNow = pxm_noaaSun(noaaTime(2), latitude, longitude);
+    float shortwaveNoaa = pxm_shortwave(noaaNow.cosZenith, fluxA, fluxB, muA, muB, f);
+    float longwave = pxm_centred(sampleVariable(6, 0, s), sampleVariable(6, 1, s), f);
+    // SPA 站心（solarPosition：气压 / 气温超出有效范围时取标准大气；地心量与输入检查见 shared_[11..15]）
+    PxSunGeo geo;
+    geo.nu = shared_[11];
+    geo.alpha = shared_[12];
+    geo.delta = shared_[13];
+    geo.r = shared_[14];
+    float pressure = px_isfinite(air.p) && air.p > 0.0 && air.p <= 5000.0 ? air.p : 1013.25;
+    float celsius = air.ta - 273.15;
+    float temperature = px_isfinite(celsius) && celsius > -90.0 && celsius < 70.0 ? celsius : 15.0;
+    PxSunTopo sun = pxsun_topocentric(geo, latitude, longitude, elevation, pressure, temperature, 0.5667);
+    bool sunOk = shared_[15] != 0.0 && abs(latitude) <= 90.0 && abs(longitude) <= 180.0 && elevation >= -6500000.0;
+    bool forcingOk = px_isfinite(air.ta) && px_isfinite(air.ea) && px_isfinite(air.p) && px_isfinite(air.wind) && px_isfinite(shortwaveNoaa) &&
+                     px_isfinite(longwave);
+    bool prepared = marching && (flags & PXM_FLAG_SKIP) == 0 && sunOk && forcingOk;
+    outputs[o + 0u] = prepared ? 1.0 : 0.0;
+    if (!prepared) {
+        energyNodes[e + 39u] = 0.0;
+        jobs[j + 0u] = 0.0;
+        // 起转时次准备失败：像元退出行进（与 CPU 的 slot.active = false 相同）；过境时次由 CPU 计入失败。
+        // A11-1（2026-12-14）：仍在行进的像元在起转时次只因太阳位置 / 强迫无效而准备失败时不再退出行进：记录标 2 = 保持
+        // （pixel_energy.comp 不求解、组分温度不变、土壤热记忆持平推进，诊断标 512），与 CPU 的 holdEnergyNode 相同。
+        if (!finalNode && (flags & PXM_FLAG_SKIP) == 0) {
+            if (marching) energyNodes[e + 39u] = 2.0;
+            else marchingState[i] = 0.0;
+        }
+        outputs[o + 1u] = 0.0;
+        outputs[o + 2u] = 0.0;
+        outputs[o + 3u] = marchingState[i];
+        return;
+    }
+    int doy = int(shared_[16]);
+    float configured = shared_[17];
+    bool enforce = shared_[18] != 0.0;
+    float sza = sun.zenith;
+    float saa = sun.azimuth;
+    // 接收面短波（surfaceShortwave 的 SPA 入口：天顶角或方位角非有限时退回 NOAA 太阳）
+    float mu;
+    float azimuthRad;
+    if (!px_isfinite(saa) || !px_isfinite(sza)) {
+        mu = noaaNow.cosZenith;
+        azimuthRad = pxm_noaaAzimuth(noaaNow);
+    } else {
+        mu = cos(sza * 3.14159265358979323846 / 180.0);
+        azimuthRad = saa * 3.14159265358979323846 / 180.0;
+    }
+    float horizontal = pxm_shortwave(mu, fluxA, fluxB, muA, muB, f);
+    PxmSurfaceShortwave surface = pxm_surfaceShortwave(horizontal, sza, doy, enforce, mu, azimuthRad, meteoStatic[s + 12u], meteoStatic[s + 13u],
+                                                       configured);
+    float global = surface.horizontal;
+    float beamZenith = sza;
+    bool beamLit = sza < 90.0;
+    float localSaa = saa;
+    float rowAzimuth = meteoStatic[s + 17u];
+    float diffuse;
+    bool limited;
+    float horizontalDiffuse;
+    int mode = 1;
+    if ((flags & PXM_FLAG_CONE) != 0) {
+        bool lit = sza < 90.0;
+        diffuseDiagnostics(global, sza, doy, configured, enforce, lit, diffuse, limited);
+        horizontalDiffuse = diffuse;
+        float share = global > 0.0 ? diffuse : 1.0;
+        mode = 2;
+        jobs[j + 1u] = (flags & PXM_FLAG_SPECTRA) != 0 ? global : 0.0;
+        jobs[j + 2u] = share;
+        rowAzimuth = meteoStatic[s + 19u];
+    } else {
+        if ((flags & PXM_FLAG_STRUCTURED) != 0 && surface.tilted && (flags & PXM_FLAG_TILT) != 0) {
+            localSaa = px_slopeDirection(sza, saa, meteoStatic[s + 14u], meteoStatic[s + 15u]).azimuth;
+            rowAzimuth = meteoStatic[s + 18u];
+        }
+        if (surface.tilted) {
+            global = surface.global;
+            beamLit = beamLit && surface.cosIncidence > 1e-6;
+            beamZenith = beamLit ? acos(clamp(surface.cosIncidence, 0.0, 1.0)) * 180.0 / 3.14159265358979323846 : sza;
+            bool unusedLimited;
+            diffuseDiagnostics(global, beamZenith, doy, clamp(surface.diffuseShare, 0.0, 1.0), false, beamLit, diffuse, unusedLimited);
+            limited = surface.limited;
+            horizontalDiffuse = surface.horizontalDiffuseFraction;
+        } else {
+            diffuseDiagnostics(global, sza, doy, configured, enforce, sza < 90.0, diffuse, limited);
+            horizontalDiffuse = diffuse;
+        }
+        jobs[j + 1u] = global;
+        jobs[j + 2u] = diffuse;
+    }
+    jobs[j + 0u] = float(mode);
+    jobs[j + 3u] = mode == 2 ? sza : beamZenith;
+    jobs[j + 4u] = mode == 2 ? saa : localSaa;
+    jobs[j + 5u] = (mode == 2 ? sza < 90.0 : beamLit) ? 1.0 : 0.0;
+    jobs[j + 6u] = rowAzimuth;
+    energyNodes[e + 0u] = air.ta;
+    energyNodes[e + 1u] = air.ea;
+    energyNodes[e + 2u] = air.p;
+    energyNodes[e + 3u] = air.wind;
+    energyNodes[e + 4u] = global;
+    energyNodes[e + 5u] = longwave;
+    energyNodes[e + 16u] = mode == 2 ? sza : beamZenith;
+    energyNodes[e + 17u] = (mode == 2 ? sza < 90.0 : beamLit) ? 1.0 : 0.0;
+    energyNodes[e + 39u] = 1.0;
+    outputs[o + 1u] = horizontalDiffuse;
+    outputs[o + 2u] = limited ? 1.0 : 0.0;
+    outputs[o + 3u] = 1.0;
+}

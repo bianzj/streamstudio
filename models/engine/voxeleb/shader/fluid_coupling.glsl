@@ -75,6 +75,9 @@ float localSaturatedMoisture(uint bioId)
 // 缩放删除，含水量依赖统一由 Sellers 给出）。
 float localSoilResistance(uint sparseIndex, uint bioId)
 {
+    // 2026-12-15：逐体元土壤水柱的地表积水（soilWater.ponding = fill-spill）：voxelAirs.wetFraction > 0 的土壤体元按自由水面
+    // 蒸发，rss = 0（两种 rss 方法相同），与 CPU soilAtMoisture(ponded) 同一规则；未启用时 wetFraction = -1，逐位不变。
+    if (voxelAirs[sparseIndex].wetFraction > 0.0) return 0.0;
     if (soilSets[bioId].rssMethod != 0)
         return ue_sellersSoilResistance(localSoilMoisture(sparseIndex, bioId), localSaturatedMoisture(bioId));
     return soilSets[bioId].rss;

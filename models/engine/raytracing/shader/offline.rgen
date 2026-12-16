@@ -566,7 +566,9 @@ bool PathTrace(Ray r)
           if(wavelength <= 2.5) {
             Radiance[kBand] += proceduralSkyReflectance(
               wavelength, r.direction) * referenceIrradiance / M_PI;
-          } else if(setting.isTemperature == 1) {
+          } else {
+            // A8-1：热红外波段始终累加天空热辐亮度（与二次逃逸分支一致），输出开关仅在末尾决定
+            // 输出辐亮度还是逆普朗克亮温，不再因 isTemperature==0 把天空样本热辐亮度清零。
             Radiance[kBand] += Emission_diff(wavelength,
               proceduralSkyTemperature(r.direction, lightSet.skyTemperature));
           }

@@ -32,6 +32,8 @@
 #include "command.h"
 #include "../shared/histream/utils.h"
 
+namespace histream::raytracing { class MicrowaveRenderer; }
+
 // 类：Raytracing——RayTracing 模式的总控。调用顺序：setup（设备）→ upload（读场景）→
 // create（GPU 资源）→ run（逐观测角追踪并输出）→ destroy。
 class Raytracing {
@@ -65,6 +67,16 @@ public:
                                float* image, int kangle, int kpos = -1);
    // bool recordCommandBuffer();
     void outputAlbedo(std::shared_ptr<RaytracingIO> &modelio, std::shared_ptr<FileIO> &fileio, int kangle);
+    // 2026-12-15 配置级三维被动/主动微波（不在界面显式展示）：在光学/热红外影像之后，按同一视角或 UAV 航点
+    // 写出 *_mw(_a).tif 与 *_sar(_a).tif。未启用时直接返回；失败只写 warning，不影响光学产品与退出码。
+    void outputMicrowave(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio, int kangle, int kpos = -1);
+    // 2026-12-15 配置级三维激光雷达（configuration.lidar，实现见 raytracing_lidar.cpp）：全部观测完成后运行一次，
+    // 写出 <fileName>.las、<fileName>_summary.json（可选全波形与星载光斑指标）。未启用时直接返回；
+    // 失败只写 warning，不影响光学产品与退出码。progressBase ≥ 0 时按 progressBase..99 打印 PROGRESS 行。
+    void outputLidar(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio, int progressBase = -1);
+    // 2026-12-15 配置级三维主动毫米波雷达点云（configuration.mmwave，实现见 raytracing_mmwave.cpp）：全部观测完成后运行一次，
+    // 写出 <fileName>.las、_points.csv、_ra_fNNN.tif、_summary.json。未启用时直接返回；失败只写 warning。
+    void outputMmwave(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio, int progressBase = -1);
 
 
 
@@ -86,6 +98,8 @@ public:
     std::shared_ptr<Buffer>  m_pBuffer;
     std::shared_ptr<Descriptor> m_pDescriptor;
     std::shared_ptr<Command> m_pCommand;
+    // 微波渲染器（首次需要时按场景构建 CPU BVH 与大气查找表，跨视角复用）。
+    std::shared_ptr<histream::raytracing::MicrowaveRenderer> m_pMicrowave;
 };
 
 

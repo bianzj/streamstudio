@@ -34,7 +34,7 @@
 //
 // 本模块是纯函数，既被浏览器（gui）引用，也被 server.mjs / server/stream 引用，不要引入 fs 或 DOM。
 
-import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, normalizeMeteoPath, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
+import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, normalizeProjectMode, normalizeMeteoPath, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
 import { METHOD_OPTIONS, SCENE_FALLBACKS, SKY_TEMPERATURE, methodDefault } from './param-defaults.js'
 
 // 统一工程格式常量：UNIFIED_FORMAT 为 format 字段取值，IMAGE_FOLDER 为 STREAM 影像子目录名。
@@ -138,8 +138,8 @@ export function defaultStreamScene(options = {}) {
 // ---------------------------------------------------------------------------
 // 作用：由 三维场景 新工程缺省生成 engines.scene 的缺省段。
 // 说明：地理/观测/计算设备/气象站位置等字段属共享层，这里从引擎段中删除（见 normalizeUnified 的 shared）。
-function defaultSceneEngine() {
-  const configuration = createDefaultProject().configuration
+function defaultSceneEngine(mode) {
+  const configuration = createDefaultProject(mode ? { mode } : {}).configuration
   const scene = { ...configuration.scene }
   delete scene.demFile
   delete scene.demInfo
@@ -190,9 +190,9 @@ export function normalizeUnified(value = {}) {
   const compute = object(shared.compute)
   const dem = object(location.dem)
 
-  // 步骤 1：生成两个引擎的缺省，作为合并的底。
-  const sceneDefaults = defaultSceneEngine()
+  // 步骤 1：生成两个引擎的缺省，作为合并的底（按 sourceScene.mode 取缺省，防止旧统一 FacetEB 工程缺 couplingIterations 时被写成 20）。
   const sourceScene = object(engines.scene ?? engines.histream)
+  const sceneDefaults = defaultSceneEngine(sourceScene.mode)
   const streamDefaults = defaultStreamScene({ name: text(source.name, defaults.name) })
   const sourceStream = object(engines.stream)
 
@@ -258,7 +258,8 @@ function mergeSceneEngine(base, source) {
   const input = clone(object(source))
   const next = { ...base, ...input }
   next.enabled = input.enabled === undefined ? base.enabled : Boolean(input.enabled)
-  next.mode = ['eVoxelEB', 'eFacetEB', 'eFacetRT', 'eVoxelRT', 'eRaytracing'].includes(input.mode) ? input.mode : base.mode
+  // 2026-12-15：协议标准名 / 别名先归一为 e* 形式再判断（normalizeProjectMode，只此一份实现），不再静默回落。
+  next.mode = normalizeProjectMode(input.mode) || base.mode
   next.scene = { ...base.scene, ...object(input.scene) }
   next.sensor = { ...base.sensor, ...object(input.sensor) }
   // 2026-12-09 方法选项：缺省底里的方法键（soilHeatMethod 等）不参与合并——否则旧工程的旧键（soilTemperatureMethod = 2 等）
@@ -507,9 +508,17 @@ export function streamSceneToEngine(scene) {
   if (!hasValue(surface.dem) || hasFile(surface.dem)) delete surface.dem
   if (!hasFile(surface.latitude)) delete surface.latitude
   if (!hasFile(surface.longitude)) delete surface.longitude
-  const view = {}
+  // 2026-12-15：view 里 vza/vaa 以外的键也原样保留（只有常数 vza/vaa 提升到共享层）。
+  const { vza: _vza, vaa: _vaa, ...viewRest } = object(source.view)
+  const view = clone(viewRest)
   for (const key of ['vza', 'vaa']) if (hasFile(source.view[key])) view[key] = clone(source.view[key])
+  // 2026-12-15：由白名单改为“未知字段原样保留”：atmosphere、microwave、radar、classTable、skyLongwave 等
+  //   以及今后新增的像元场景字段都随 engines.stream 往返；只去掉已提升到共享层的过境时刻、显示时区，
+  //   以及运行时附带的 projectPath。像元段 atmosphere（stream-image-config 的大气，取值范围与三维不同）
+  //   存在 engines.stream.atmosphere，不写入 shared.atmosphere（那是三维 configuration.atmosphere），两者互不覆盖。
+  const { overpass: _overpass, displayTimezone: _timezone, projectPath: _projectPath, ...rest } = source
   return {
+    ...clone(rest),
     enabled: true,
     name: source.name,
     outputRoot: source.outputRoot,
@@ -587,6 +596,8 @@ function sharedFromStream(scene, previous, suppliedDem) {
       overpass: text(scene.overpass, object(previousShared.time).overpass || '')
     },
     sky: object(previousShared.sky),
+    // 2026-12-15：shared.atmosphere 是三维 configuration.atmosphere；像元场景的 scene.atmosphere 字段含义/范围不同，
+    //   存在 engines.stream.atmosphere（见 streamSceneToEngine），这里刻意不用它覆盖三维大气。
     atmosphere: object(previousShared.atmosphere),
     observation: {
       ...object(previousShared.observation),
@@ -656,7 +667,9 @@ export function unifiedToStreamScene(unified) {
       longitude: surfaceField(object(engine.surface.longitude), { value: shared.location.longitude })
     },
     locationSource: engine.locationSource,
+    // 2026-12-15：engines.stream.view 中 vza/vaa 以外的键原样恢复（与 streamSceneToEngine 对称）。
     view: {
+      ...object(engine.view),
       vza: surfaceField(object(engine.view.vza), { value: shared.observation.vza }),
       vaa: surfaceField(object(engine.view.vaa), { value: shared.observation.vaa })
     },

@@ -35,6 +35,13 @@ public:
     stream_engine::EnergyConvergence runEB(std::shared_ptr<VoxelebIO> &modelio, double maximum);
     bool runRT(std::shared_ptr<VoxelebIO> &modelio);
     bool runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations);
+    // 2026-12-16：control.voxelSensitivity（热启动切线敏感度）。runShortwave：本节点短波（太阳可见度、直射、多次散射），
+    //   runEB 的第一段就是它（diagnostics = false 时不写散射诊断、不改节点统计文件）；runEnergyFixed：从当前 GPU 状态
+    //   （收敛态）出发，冻结 1/L、w*、场景显热与街谷气温，做固定 iterations 次耦合迭代 + 一次收尾，不按收敛判据退出、
+    //   不提交温度历史；commitHistory：只派发 updateTp（与 runEB 第 9 步相同）。
+    void runShortwave(std::shared_ptr<VoxelebIO> &modelio, bool diagnostics);
+    void runEnergyFixed(std::shared_ptr<VoxelebIO> &modelio, int iterations);
+    void commitHistory(std::shared_ptr<VoxelebIO> &modelio);
 
 //    void submit(std::shared_ptr<VoxelebIO> &VoxelebIO,glm::ivec3 dispatchSize,
 //                VkDescriptorSet descSet, VkPipelineLayout pipelineLayout,
@@ -43,7 +50,8 @@ public:
 
     // 录制并提交一个阶段的计算派发（semaphore 参数当前未使用，同步靠 fence 与内存屏障）。
     void submit(std::shared_ptr<VoxelebIO> &VoxellstIO, VoxelEBStage stage, glm::ivec3 dispatchSize,
-                const std::optional<std::vector<VkSemaphore>> &inSemaphore, const std::optional<VkSemaphore> &outSemaphore);
+                const std::optional<std::vector<VkSemaphore>> &inSemaphore, const std::optional<VkSemaphore> &outSemaphore,
+                VkBuffer stateReadback = VK_NULL_HANDLE, VkCommandBuffer batch = VK_NULL_HANDLE);
 
 
 //    void submit(std::shared_ptr<VoxelebIO> &VoxelebIO,glm::ivec3 dispatchSize,

@@ -464,8 +464,11 @@ struct VoxelRss
     float shaded;   // surface resistance at shaded surface in this voxel
 };
 
-// 模块：叶面空气状态（VoxelAir，36 字节）。数组下标 0 背阴、1 向阳；
+// 模块：叶面空气状态（VoxelAir，64 字节；2026-12-15 加 soilSpectrum（48 字节）与 wetFraction / wetLimit / wetLatent，原 44 字节）。数组下标 0 背阴、1 向阳；
 // heightM、soilMoisture、co2ExcessPpm 来自 TerrainEnvironment（见 terrain_environment.h）。
+// 2026-12-15：启用逐体元土壤水柱（configuration.scene.soilWater）时，每节点开始前主机写入 soilMoisture（土壤体元：本柱
+//   表层含水量）、waterLimit（土壤：蒸发上限；叶片：蒸腾上限，kg m-2 s-1，每单面，<0 不限）、rootStress（叶片：本柱根系
+//   胁迫，<0 未启用）。与 CPU SoilMaterial.evaporationLimit / transpirationLimit / rootStress 同一含义（voxel_water_field.h）。
 // Leaf-surface state per conditional component: [0] shaded, [1] sunlit.
 struct VoxelAir
 {
@@ -475,11 +478,29 @@ struct VoxelAir
     float heightM{0.0f}; // air sampling height above scene datum
     float soilMoisture{-1.0f}; // prescribed local m3/m3, -1 uses material SMC
     float co2ExcessPpm{0.0f}; // prescribed ambient excess, no transport
+    float waterLimit{-1.0f};  // 2026-12-15: per-face water supply limit (kg m-2 s-1), <0 unlimited
+    float rootStress{-1.0f};  // 2026-12-15: leaf root-water stress multiplier, <0 off
+    // 2026-12-15：逐列土壤光谱（soilWater.soilSpectrum = per-column）：> 0 时本体元的光谱行号为 soilSpectrum - 1
+    //   （指向 SoilSpectrumVariants 追加的 BSM 变体行），0 用网格的 spectralId（未启用时恒为 0，结果逐位不变）。
+    int32_t soilSpectrum{0};
+    // 2026-12-15（64 字节，原 48）：积水与湿叶（soilWater.ponding / wetCanopy）。wetFraction：土壤体元有积水为 1（着色器
+    //   localSoilResistance 令 rss = 0），叶片为 fwet = (S/Smax)^(2/3)；<0 未启用（逐位不变）。wetLimit：叶片湿叶部分供水上限
+    //   （kg m-2 s-1，每单面，<0 不限）。wetLatent：evapo.comp 写出的 LE 中湿叶部分（每单面 W m-2，[0] 背阴、[1] 向阳），
+    //   主机节点末读回、从截留库扣除。与 CPU SoilMaterial.wetFraction / wetLimit、CanopyState.wetSun/wetShade 同一含义。
+    float wetFraction{-1.0f};
+    float wetLimit{-1.0f};
+    float wetLatent[2]{0.0f, 0.0f};
 };
-static_assert(sizeof(VoxelAir) == 36);
+static_assert(sizeof(VoxelAir) == 64);
 static_assert(offsetof(VoxelAir, heightM) == 24);
 static_assert(offsetof(VoxelAir, soilMoisture) == 28);
 static_assert(offsetof(VoxelAir, co2ExcessPpm) == 32);
+static_assert(offsetof(VoxelAir, waterLimit) == 36);
+static_assert(offsetof(VoxelAir, rootStress) == 40);
+static_assert(offsetof(VoxelAir, soilSpectrum) == 44);
+static_assert(offsetof(VoxelAir, wetFraction) == 48);
+static_assert(offsetof(VoxelAir, wetLimit) == 52);
+static_assert(offsetof(VoxelAir, wetLatent) == 56);
 
 // 模块：向阳/背阴组分的能量平衡通量（H 显热、LE 潜热、G 储热）及叶片光合 GPP/NPP。
 // Rn - H - LE - G = 0

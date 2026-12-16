@@ -28,6 +28,44 @@ import { effectivePorousSpectrum, groundedPlacementHeight, isGroundedObject, nor
 import { applySurfaceTextures } from './surface-textures.mjs'
 import { SEPROJECT_FILE, stringifyEngineProject } from '../server/engine-project.mjs'
 
+// 2026-12-15：三维栅格参数里引用文件的位置（与引擎 fileio_json.cpp 读取的键一致）：
+//   scene.soilMoisture / lai / vegetationHeight / vegetationBase / ladFile 的文件（字符串或 {file}），
+//   以及 ladFile 的旧位置 scene.background.ladFile / ladfile；2026-12-16 起加 cab… 与 componentTemperatures.<子键>。
+// 2026-12-16：control.voxelSensitivity.groups[].mask 的文件（字符串或 {file}，与三维栅格参数同一格式），与引擎 fileio_json.cpp 一致。
+export function controlRasterRefs(control) {
+  const refs = []
+  for (const group of Array.isArray(control?.voxelSensitivity?.groups) ? control.voxelSensitivity.groups : []) {
+    if (!group || typeof group !== 'object') continue
+    const mask = group.mask
+    if (typeof mask === 'string' && mask.trim()) refs.push({ value: mask, set: (v) => { group.mask = v } })
+    else if (mask && typeof mask === 'object' && typeof mask.file === 'string' && mask.file.trim())
+      refs.push({ value: mask.file, set: (v) => { mask.file = v } })
+  }
+  return refs
+}
+
+export function sceneRasterRefs(scene) {
+  const refs = []
+  if (!scene || typeof scene !== 'object') return refs
+  const add = (owner, key) => {
+    const item = owner?.[key]
+    if (typeof item === 'string' && item.trim()) refs.push({ value: item, set: (v) => { owner[key] = v } })
+    else if (item && typeof item === 'object' && typeof item.file === 'string' && item.file.trim())
+      refs.push({ value: item.file, set: (v) => { item.file = v } })
+  }
+  // 2026-12-16：逐列叶片 PROSPECT 参数（cab、car、anth、cw、cdm、leafN，与像元引擎 surface.* 同名）同样是三维栅格参数。
+  //   引擎另认 car / anth 的别名 cca / cant。
+  for (const key of ['soilMoisture', 'lai', 'vegetationHeight', 'vegetationBase', 'ladFile', 'cab', 'car', 'cca', 'anth', 'cant', 'cw', 'cdm', 'leafN']) add(scene, key)
+  // 2026-12-16：逐列组分温度（嵌套）scene.componentTemperatures.{soilSunlit, soilShaded, leafSunlit, leafShaded}。
+  const components = scene.componentTemperatures
+  if (components && typeof components === 'object' && !Array.isArray(components))
+    for (const key of ['soilSunlit', 'soilShaded', 'leafSunlit', 'leafShaded']) add(components, key)
+  if (scene.ladFile == null && scene.background && typeof scene.background === 'object') {
+    add(scene.background, 'ladFile')
+    add(scene.background, 'ladfile')
+  }
+  return refs
+}
 export const RUNTIME_SCENE_PREFIX = '.stream-runtime-'
 
 // 作用：解析位置文件文本，返回 { records, invalid }。支持 # 和 // 注释、逗号/空白分隔、UTF-8 BOM。
@@ -61,15 +99,30 @@ function runtimeNumber(value) {
 
 // 缺省资源路径解析：绝对路径原样；相对路径优先工程目录；`assets/…` 视为安装包/仓库资源库，
 // 库文件存在时优先用库（与典型地物光谱库同一规则）。server 会通过 options.resolveAssetPath 覆盖。
-const ASSET_LIBRARY_ROOT = resolve(dirname(dirname(fileURLToPath(import.meta.url))), 'assets')
+const ASSET_LIBRARY_ROOT = dirname(dirname(fileURLToPath(import.meta.url))) // source 自带 assets/ 前缀
 function defaultAssetPath(value, baseDir) {
   const source = String(value || '').trim()
   if (!source) return resolve(baseDir, source)
-  if (isAbsolute(source)) return resolve(source)
+  if (isAbsolute(source)) {
+    const abs = resolve(source)
+    if (!existsSync(abs) && /\.csv$/i.test(abs)) {
+      const bin = abs.replace(/\.csv$/i, '.bin')
+      if (existsSync(bin)) return bin
+    }
+    return abs
+  }
   const local = resolve(baseDir, source)
   if (/^assets[\\/]/i.test(source)) {
     const shared = resolve(ASSET_LIBRARY_ROOT, source)
     if (existsSync(shared)) return shared
+    if (/\.csv$/i.test(shared)) {
+      const sharedBin = shared.replace(/\.csv$/i, '.bin')
+      if (existsSync(sharedBin)) return sharedBin
+    }
+  }
+  if (!existsSync(local) && /\.csv$/i.test(local)) {
+    const localBin = local.replace(/\.csv$/i, '.bin')
+    if (existsSync(localBin)) return localBin
   }
   return local
 }
@@ -356,6 +409,9 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
     if (configuration.atmosphere?.lutFile) {
       configuration.atmosphere.lutFile = absoluteAsset(configuration.atmosphere.lutFile)
     }
+    // 2026-12-15：三维栅格参数（土壤含水量、LAI、冠层高度/底高，旧 ladFile）的文件同样绝对化（运行时工程在临时目录）。
+    for (const item of sceneRasterRefs(configuration.scene)) item.set(absoluteAsset(item.value))
+    for (const item of controlRasterRefs(configuration.control)) item.set(absoluteAsset(item.value))  // 2026-12-16
     for (const spectrum of configuration.spectra || []) {
       if (spectrum.fileName) spectrum.fileName = absoluteAsset(spectrum.fileName)
       for (const texture of [spectrum.physicalTexture, spectrum.classTexture, spectrum.opennessTexture]) {
@@ -541,6 +597,8 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
       }
       if (configuration.scene?.terrain) freeze(configuration.scene.demFile, (value) => { configuration.scene.demFile = value })
       if (configuration.atmosphere?.enabled) freeze(configuration.atmosphere.lutFile, (value) => { configuration.atmosphere.lutFile = value })
+      for (const item of sceneRasterRefs(configuration.scene)) freeze(item.value, item.set)
+      for (const item of controlRasterRefs(configuration.control)) freeze(item.value, item.set)  // 2026-12-16
       for (const spectrum of configuration.spectra || []) {
         freeze(spectrum.fileName, (value) => { spectrum.fileName = value })
         for (const texture of [spectrum.physicalTexture, spectrum.classTexture, spectrum.opennessTexture]) {

@@ -19,10 +19,10 @@
 //
 // Created by admin on 2024/1/26.
 //
-#include <io.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include "pipeline.h"
 
 
@@ -66,7 +66,11 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelrtIO> &modelio)
     pipelineLayoutCreateInfo.pPushConstantRanges = &pushConstant;
     pipelineLayoutCreateInfo.setLayoutCount = static_cast<uint32_t>(1);
     pipelineLayoutCreateInfo.pSetLayouts = &m_descSetLayout;
-    vkCreatePipelineLayout(m_device, &pipelineLayoutCreateInfo, nullptr, &m_pipelineLayout);
+    const VkResult layoutResult = vkCreatePipelineLayout(m_device, &pipelineLayoutCreateInfo, nullptr, &m_pipelineLayout);
+    if (layoutResult != VK_SUCCESS) {
+        LOGE("Failed to create VoxelRT pipeline layout (%d)\n", static_cast<int>(layoutResult));
+        return false;
+    }
 
     // 步骤 2：按阶段登记 SPIR-V 路径：gap = 太阳直射/可见性预处理，diffuse = 单次散射
     //         漫射传输，out = 输出到图像（阶段含义依据 shader 文件名推断，待核对）。
@@ -75,14 +79,6 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelrtIO> &modelio)
             {VoxelRTStage::gap,         baseDirectory + "/shader/voxelrt/voxelrad_solar.comp.spv"},
             {VoxelRTStage::diffuse,  baseDirectory + "/shader/voxelrt/voxelrad_diffuse_single.comp.spv"},
             {VoxelRTStage::out,         baseDirectory + "/shader/voxelrt/voxelrad_image.comp.spv"}};
-
-
-    // 只检查 gap 一个文件是否存在，仅记录日志、不中断；缺失时下面 loadFile 会失败。
-    if (_access(VoxelrtPaths[VoxelRTStage::gap].c_str(), 0) == -1)
-    {
-        std::string error = "Error: no shader file (.spv) found in " + baseDirectory + "\n";
-        LOGI(error.c_str());
-    }
 
     // 步骤 3：准备周期边界的特化常量。periodicNeighborCount 限幅到 [0, 20]，
     //         0 表示不启用周期边界。
@@ -103,15 +99,22 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelrtIO> &modelio)
         {2, offsetof(PeriodicSpecData, skyAngularModel), sizeof(int32_t)}};
     const VkSpecializationInfo periodicSpecialization{3, periodicEntries, sizeof(PeriodicSpecData), &periodicData};
 
-    // 步骤 4：逐阶段加载 SPIR-V、绑定特化常量并创建计算管线。
-    //         着色器模块创建管线后即可销毁（成功与失败路径都销毁）。
+    // 步骤 4：逐阶段加载并校验 SPIR-V（非空、4 字节对齐、魔数 0x07230203）、绑定特化常量并创建计算管线。
+    //         A10-1：避免缺失或损坏的 .spv 以 codeSize=0 送进 vkCreateShaderModule 触发驱动崩溃。
     for (const auto &stage : magic_enum::enum_values<VoxelRTStage>())
     {
-        //int stageInt = (int)stage;
+        const std::string spv = nvh::loadFile(VoxelrtPaths[stage], true);
+        uint32_t magic = 0;
+        if (spv.size() >= sizeof(uint32_t)) std::memcpy(&magic, spv.data(), sizeof(uint32_t));
+        if (spv.empty() || (spv.size() % 4) != 0 || magic != 0x07230203U) {
+            LOGE("Missing or invalid VoxelRT SPIR-V shader (%zu bytes, magic=0x%08x): %s\n",
+                 spv.size(), magic, VoxelrtPaths[stage].c_str());
+            return false;
+        }
         VkComputePipelineCreateInfo computePipelineCreateInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         computePipelineCreateInfo.layout = m_pipelineLayout;
         computePipelineCreateInfo.stage =
-                nvvk::createShaderStageInfo(m_device, nvh::loadFile(VoxelrtPaths[stage], true), VK_SHADER_STAGE_COMPUTE_BIT);
+                nvvk::createShaderStageInfo(m_device, spv, VK_SHADER_STAGE_COMPUTE_BIT);
         computePipelineCreateInfo.stage.pSpecializationInfo = &periodicSpecialization;
 
         const VkResult result = vkCreateComputePipelines(

@@ -40,13 +40,22 @@
 // 模块：MWIR 太阳光谱形状表。索引 i 对应波长 2.5 + 0.1·i µm（i=0..35，即 2.5–6.0 µm）。
 // 数值来自 Esun_.dat（已含 2.7、4.3 µm 大气吸收带，6.3 µm 水汽带为 0）。
 const int MWIR_SOLAR_COUNT = 36;
-const float MWIR_SOLAR_SHAPE[MWIR_SOLAR_COUNT] = float[MWIR_SOLAR_COUNT](
+#ifdef __cplusplus
+#define MWIR_OPEN {
+#define MWIR_CLOSE }
+#else
+#define MWIR_OPEN float[MWIR_SOLAR_COUNT](
+#define MWIR_CLOSE )
+#endif
+const float MWIR_SOLAR_SHAPE[MWIR_SOLAR_COUNT] = MWIR_OPEN
     1.7800e-02, 1.3376e-03, 6.2215e-09, 3.8114e-04, 2.7788e-03, 4.6614e-03,
     6.4018e-03, 6.2056e-03, 7.0701e-03, 1.1103e-02, 1.3684e-02, 1.3498e-02,
     1.2362e-02, 1.1301e-02, 1.0473e-02, 9.0935e-03, 6.4206e-03, 3.2183e-03,
     1.2786e-04, 1.4780e-04, 1.0580e-03, 2.4357e-03, 3.0036e-03, 2.3447e-03,
     1.7338e-03, 1.3681e-03, 7.3824e-04, 2.0866e-04, 6.5639e-05, 1.2040e-05,
-    1.1073e-06, 3.5406e-08, 9.0807e-14, 0.0, 0.0, 0.0);
+    1.1073e-06, 3.5406e-08, 9.0807e-14, 0.0, 0.0, 0.0 MWIR_CLOSE;
+#undef MWIR_OPEN
+#undef MWIR_CLOSE
 
 // 模块：天空散射太阳光相对于直射的比值缺省常数（用 2300–2400 nm 的 Esky_/Esun_ 比值，
 //       实际天空散射随波长继续下降，所以这是上限；见下方原注释）。
@@ -71,6 +80,16 @@ float mwirSolarShape(float wavelength)
     int index = clamp(int(floor(x)), 0, MWIR_SOLAR_COUNT - 2);
     float t = clamp(x - float(index), 0.0, 1.0);
     return max(mix(MWIR_SOLAR_SHAPE[index], MWIR_SOLAR_SHAPE[index + 1], t), 0.0);
+}
+
+// VoxelEB 的气象强迫给水平面总短波和直射份额，返回直、散光谱辐照度。
+vec2 voxelEbThermalSolar(float wavelength, float globalFlux, float directFraction, bool beamActive)
+{
+    float direct = clamp(directFraction, 0.0, 1.0);
+    float sky = (1.0 - direct) * MWIR_SKY_SOLAR_RATIO + (beamActive ? 0.0 : direct);
+    float total = max(globalFlux, 0.0);
+    float shape = mwirSolarShape(wavelength);
+    return vec2(beamActive ? total * direct * shape : 0.0, total * sky * shape);
 }
 
 // 作用：Haurwitz 晴空模型 G = 1098·cosZ·exp(-0.057/cosZ)，输入太阳天顶角余弦，

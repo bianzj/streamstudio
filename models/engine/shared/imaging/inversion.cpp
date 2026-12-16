@@ -236,6 +236,26 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
             // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时每个观测按自己的观测天顶角取反射天空的等效温度（与成像同一函数）。
             const bool angularSky = config.skyAngularModel == stream::unified::SkyAngularModel::angular && std::isfinite(skyTemperature);
             const double skyAir = in.skyAirTemperature ? static_cast<double>(in.skyAirTemperature->at(pixel)) : -1.0;
+            // 2026-12-16：垄行/树冠与统计锥复合地形权重与正向成像共用 thermalSceneWeights（每像元只建一次节点几何）。
+            const bool isVeg = entry->surface == SurfaceKind::Vegetation;
+            const CanopyStructure* structure = isVeg && leafArea > 0.0f && in.canopyStructures &&
+                    code >= 0 && code < 256 && (*in.canopyStructures)[code].structured()
+                ? &(*in.canopyStructures)[code] : nullptr;
+            const RowHemisphere* rowTable = nullptr;
+            if (structure && structure->kind == CanopyKind::Row && in.rowTables) {
+                const auto found = in.rowTables->find(code);
+                if (found != in.rowTables->end()) rowTable = &found->second;
+            }
+            CanopyNodes structureNodes;
+            if (structure) structureNodes = structuredNodes(*structure, leafArea, rowTable);
+            const ConeTerrain* cone = isVeg && in.coneTerrains && code >= 0 && code < 256 ? (*in.coneTerrains)[code] : nullptr;
+            const CanopyStructure* coneStructure = cone && in.canopyStructures && (*in.canopyStructures)[code].structured()
+                ? &(*in.canopyStructures)[code] : nullptr;
+            const RowHemisphere* coneTable = nullptr;
+            if (coneStructure && coneStructure->kind == CanopyKind::Row && in.rowTables) {
+                const auto found = in.rowTables->find(code);
+                if (found != in.rowTables->end()) coneTable = &found->second;
+            }
             int valid = 0;
             for (size_t j = 0; j < observations; ++j) {
                 Sample& sample = samples[local * observations + j];
@@ -246,13 +266,21 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
                 if (!std::isfinite(value)) continue;
                 if (value < kMinTemperature || value > kMaxTemperature) { ++outOfRangeValues; continue; }
                 if (!std::isfinite(zenith) || zenith < 0 || zenith >= 90 || !std::isfinite(azimuth)) continue;
-                // FIX(2026-11-21 S-1): weights of the imaging operator (thermal_view.cpp) for this view, terrain included
-                // (single slope / facet: local zenith and azimuth; cone terrain is treated as flat). They used to be the
-                // horizontal thermalWeights, so retrieval and imaging disagreed in terrain mode.
+                // Weights of the imaging operator (thermal_view.cpp) for this view: terrain (single slope / facet / cones)
+                // and structured canopies (rows / crowns) included so retrieval and forward imaging stay closed.
                 ThermalScene scene;
                 const TerrainFields flat;
                 if (!thermalSceneAt(in.terrain ? *in.terrain : flat, pixel, sun.zenith, sun.azimuth, zenith, azimuth, scene)) continue;
                 setThermalMaterial(scene, config, *entry, in.soilEmissivity, code);
+                if (cone) {
+                    scene.cones = cone;
+                    scene.structure = coneStructure;
+                    scene.rowTable = coneTable;
+                } else if (structure) {
+                    scene.structure = structure;
+                    scene.structureNodes = &structureNodes;
+                    scene.rowTable = rowTable;
+                }
                 std::array<double, kComponents> weights{}, fixed{};
                 double reflectivity = 0.0;
                 if (!thermalSceneWeights(scene, leafArea, moisture, weights, fixed, reflectivity)) continue;
@@ -942,6 +970,14 @@ int runSplitWindow(const ImageConfig& config, const std::string& overpass)
     products.Add("lst.tif");
     products.Add("lst_qa.tif");
     summary.Add("products", products);
+    // A3-4：分裂窗早返回路径同样写出 warnings 与 degraded，与主路径 scene_summary.json 口径一致。
+    {
+        const auto warningList = runWarnings();
+        CPLJSONArray warningArray;
+        for (const auto& text : warningList) warningArray.Add(text);
+        summary.Add("warnings", warningArray);
+        summary.Add("degraded", !warningList.empty());
+    }
     CPLJSONDocument output;
     output.SetRoot(summary);
     if (!output.Save(utf8FromPath(config.outputDir / "scene_summary.json")))

@@ -183,7 +183,8 @@ export function createTaskPool({ createWorker, runInline, size = 2, idleMs = 5 *
         ? fallback(error, task, args, options, resolveTask, rejectTask)
         : rejectTask(crashError(error))
     })
-    const transfer = options.transfer ? transferList(args) : []
+    // 仅在线程已 ready 时转移缓冲所有权；否则启动期失败触发 fallback 重试/内联执行时会拿到已分离的 0 字节缓冲。
+    const transfer = options.transfer && slot.ready ? transferList(args) : []
     try { slot.worker.postMessage({ id, task, args }, transfer) } catch (error) {
       slot.pending.delete(id)
       rejectTask(taskError(error?.message))

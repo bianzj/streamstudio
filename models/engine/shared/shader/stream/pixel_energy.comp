@@ -1,0 +1,202 @@
+// ==========================================================================
+// 文件：pixel_energy.comp（像元 EB 的 GPU 单节点求解核，2026-12-11 像元引擎完整 GPU 版本）
+// 功能（单精度）：每个调用求一个像元的一个时次：读地表参数、本时次输入（强迫、短波吸收、太阳天顶角、长波算子）与进入时的状态，
+//   调用单源核 pxe_solveEnergyNode（pixel_energy.h，与 CPU 回退同一份源码），写回推进后的状态与诊断量。
+// 绑定：0 地表参数 [n][PXE_SURFACE_FLOATS]；1 时次输入 [n][PXE_NODE_FLOATS]；2 状态 [n][PXE_STATE_FLOATS]（读写）；
+//   3 诊断 [n][PXE_DIAG_FLOATS]；4 场景共用 [dt, 间隔个数, 间隔 × PXE_HISTORY]。布局见 pixeleb/energy_gpu.cpp（主机端打包）。
+// ==========================================================================
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// 单精度（2026-12-12 用户决定）：单源核以 GLSL float 实例化。
+#include "pixel_canopy.h"
+#include "pixel_energy.h"
+
+#define PXE_SURFACE_FLOATS 48
+#define PXE_NODE_FLOATS 41
+#define PXE_STATE_FLOATS 94
+#define PXE_DIAG_FLOATS 24
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Surfaces { float surfaces[]; };
+layout(std430, binding = 1) readonly buffer Nodes { float nodes[]; };
+layout(std430, binding = 2) buffer States { float states[]; };
+layout(std430, binding = 3) writeonly buffer Diagnostics { float diagnostics[]; };
+layout(std430, binding = 4) readonly buffer Shared { float shared_[]; };
+layout(std430, binding = 5) readonly buffer Indices { uint indices[]; };  // 第二遍：长尾像元的下标
+// mode 0：第一遍（i = offset + 线程号，长尾像元推迟）；1：第二遍（i = indices[offset + 线程号]，求解到底）；2：单遍（不推迟）。
+layout(push_constant) uniform Push { uint offset; uint count; uint mode; uint deferAfter; } pc;
+
+PxeSurface loadSurface(uint i)
+{
+    uint b = i * uint(PXE_SURFACE_FLOATS);
+    PxeSurface s;
+    s.lai = surfaces[b + 0u];
+    s.height = surfaces[b + 1u];
+    s.leafWidth = surfaces[b + 2u];
+    s.leafEmissivity = surfaces[b + 3u];
+    s.soilMoisture = surfaces[b + 4u];
+    s.moistureResistance = surfaces[b + 5u] != 0.0;
+    s.fixedResistance = surfaces[b + 6u];
+    s.saturatedMoisture = surfaces[b + 7u];
+    s.soilEmissivity = surfaces[b + 8u];
+    s.conductivity = surfaces[b + 9u];
+    s.volumetricCapacity = surfaces[b + 10u];
+    s.heatRoughnessKb = surfaces[b + 11u];
+    s.heatRoughnessScheme = int(surfaces[b + 12u]);
+    s.fixedBottom = surfaces[b + 13u] != 0.0;
+    s.bottomTemperature = surfaces[b + 14u];
+    s.pathway = int(surfaces[b + 15u]);
+    s.vcmax = surfaces[b + 16u];
+    s.ballBerrySlope = surfaces[b + 17u];
+    s.respiration = surfaces[b + 18u];
+    s.stress = surfaces[b + 19u];
+    s.moistureStress = surfaces[b + 20u] != 0.0;
+    s.stressWilting = surfaces[b + 21u];
+    s.stressCritical = surfaces[b + 22u];
+    s.temperatureCorrection = surfaces[b + 23u] != 0.0;
+    for (int k = 0; k < 5; ++k) s.leafTemperature[k] = surfaces[b + 24u + uint(k)];
+    s.cd = surfaces[b + 29u];
+    s.cd1 = surfaces[b + 30u];
+    s.cr = surfaces[b + 31u];
+    s.psicor = surfaces[b + 32u];
+    s.cssoil = surfaces[b + 33u];
+    s.soilBoundary = surfaces[b + 34u];
+    s.minWindSpeed = surfaces[b + 35u];
+    s.maxResistance = surfaces[b + 36u];
+    s.referenceHeight = surfaces[b + 37u];
+    s.co2 = surfaces[b + 38u];
+    s.o2 = surfaces[b + 39u];
+    s.stomatalG0 = surfaces[b + 40u];
+    s.soilHeatMethod = int(surfaces[b + 41u]);
+    s.robustTemperature = surfaces[b + 42u] != 0.0;
+    s.soilHeatFraction = surfaces[b + 43u];
+    s.maxIterations = int(surfaces[b + 44u]);
+    s.temperatureCap = surfaces[b + 45u];
+    s.stabilityCorrection = surfaces[b + 46u] != 0.0;
+    s.canopyNetwork = int(surfaces[b + 47u]);
+    s.longwaveMode = 0;   // 由时次记录给出（见 main）
+    return s;
+}
+
+void loadSoil(uint b, out PxeSoil soil)
+{
+    for (int k = 0; k < PXE_HISTORY; ++k) soil.history[k] = states[b + uint(k)];
+    soil.historyCount = int(states[b + uint(PXE_HISTORY)]);
+    for (int k = 0; k < PXE_COLUMN; ++k) soil.profile[k] = states[b + uint(PXE_HISTORY) + 1u + uint(k)];
+    soil.profileCount = int(states[b + uint(PXE_HISTORY) + 1u + uint(PXE_COLUMN)]);
+}
+
+void storeSoil(uint b, PxeSoil soil)
+{
+    for (int k = 0; k < PXE_HISTORY; ++k) states[b + uint(k)] = soil.history[k];
+    states[b + uint(PXE_HISTORY)] = float(soil.historyCount);
+    for (int k = 0; k < PXE_COLUMN; ++k) states[b + uint(PXE_HISTORY) + 1u + uint(k)] = soil.profile[k];
+    states[b + uint(PXE_HISTORY) + 1u + uint(PXE_COLUMN)] = float(soil.profileCount);
+}
+
+void main()
+{
+    if (gl_GlobalInvocationID.x >= pc.count) return;
+    uint i = pc.mode == 1u ? indices[pc.offset + gl_GlobalInvocationID.x] : pc.offset + gl_GlobalInvocationID.x;
+    PxeSurface s = loadSurface(i);
+    PxeNode node;
+    uint n = i * uint(PXE_NODE_FLOATS);
+    node.forcing.ta = nodes[n + 0u];
+    node.forcing.ea = nodes[n + 1u];
+    node.forcing.p = nodes[n + 2u];
+    node.forcing.wind = nodes[n + 3u];
+    node.forcing.shortwave = nodes[n + 4u];
+    node.forcing.longwave = nodes[n + 5u];
+    node.shortwave.soilDirect = nodes[n + 6u];
+    node.shortwave.soilDiffuseSun = nodes[n + 7u];
+    node.shortwave.soilDiffuseShade = nodes[n + 8u];
+    node.shortwave.leafDirect = nodes[n + 9u];
+    node.shortwave.leafDiffuseSun = nodes[n + 10u];
+    node.shortwave.leafDiffuseShade = nodes[n + 11u];
+    node.shortwave.parSun = nodes[n + 12u];
+    node.shortwave.parShade = nodes[n + 13u];
+    node.shortwave.soilSunlitFraction = nodes[n + 14u];
+    node.shortwave.laiSunlit = nodes[n + 15u];
+    node.szaDeg = nodes[n + 16u];
+    node.sunlit = nodes[n + 17u] != 0.0;
+    for (int c = 0; c < 4; ++c)
+        for (int k = 0; k < 5; ++k) node.operatorMatrix[c][k] = nodes[n + 18u + uint(c * 5 + k)];
+    node.soilArea = nodes[n + 38u];
+    s.longwaveMode = int(nodes[n + 40u]);
+    node.dtSeconds = shared_[0];
+    node.intervals.count = int(shared_[1]);
+    for (int k = 0; k < PXE_HISTORY; ++k) node.intervals.values[k] = shared_[2 + k];
+    PxeState state;
+    uint b = i * uint(PXE_STATE_FLOATS);
+    state.soilSunlit = states[b + 0u];
+    state.soilShaded = states[b + 1u];
+    state.leafSunlit = states[b + 2u];
+    state.leafShaded = states[b + 3u];
+    state.inverseObukhov = states[b + 4u];
+    state.sceneSensible = states[b + 5u];
+    loadSoil(b + 6u, state.sun);
+    loadSoil(b + 6u + 44u, state.shade);
+    node.deferAfter = pc.mode == 0u ? int(pc.deferAfter) : 0;
+    if (nodes[n + 39u] == 0.0) {   // 本时次不在 GPU 上求解（输入无效等）：状态不变，诊断标 256
+        uint skip = i * uint(PXE_DIAG_FLOATS);
+        for (uint k = 0u; k < uint(PXE_DIAG_FLOATS); ++k) diagnostics[skip + k] = 0.0;
+        diagnostics[skip + 17u] = 256.0;
+        return;
+    }
+    if (nodes[n + 39u] == 2.0) {
+        // A11-1（2026-12-14）：起转时次输入无效、像元继续行进（主机 / 气象前置核标 2）：不求解，组分温度不变，土壤热记忆按当前土壤温度
+        // 推进一步（与 pxe_solveEnergyNode 求解无效时的提交、CPU 的 holdEnergyNode 同一写法）；诊断标 512（不算求解，主机计入跳过）。
+        bool depthMethod = s.soilHeatMethod == 2;
+        pxe_advanceSoil(state.soilSunlit, state.sun, node.intervals, node.dtSeconds, s, depthMethod);
+        pxe_advanceSoil(state.soilShaded, state.shade, node.intervals, node.dtSeconds, s, depthMethod);
+        storeSoil(b + 6u, state.sun);
+        storeSoil(b + 6u + 44u, state.shade);
+        uint held = i * uint(PXE_DIAG_FLOATS);
+        for (uint k = 0u; k < uint(PXE_DIAG_FLOATS); ++k) diagnostics[held + k] = 0.0;
+        diagnostics[held + 17u] = 512.0;
+        return;
+    }
+    pxe_prepareNode(s, state, node);
+    PxeDiagnostics d = pxe_solveEnergyNode(s, node, state);
+    uint o = i * uint(PXE_DIAG_FLOATS);
+    if (d.deferred) {   // 状态不写（原样留给第二遍）
+        for (uint k = 0u; k < uint(PXE_DIAG_FLOATS); ++k) diagnostics[o + k] = 0.0;
+        diagnostics[o + 17u] = 128.0;
+        return;
+    }
+    states[b + 0u] = state.soilSunlit;
+    states[b + 1u] = state.soilShaded;
+    states[b + 2u] = state.leafSunlit;
+    states[b + 3u] = state.leafShaded;
+    states[b + 4u] = state.inverseObukhov;
+    states[b + 5u] = state.sceneSensible;
+    storeSoil(b + 6u, state.sun);
+    storeSoil(b + 6u + 44u, state.shade);
+    diagnostics[o + 0u] = d.netRadiation;
+    diagnostics[o + 1u] = d.sensible;
+    diagnostics[o + 2u] = d.latent;
+    diagnostics[o + 3u] = d.ground;
+    diagnostics[o + 4u] = d.residual;
+    diagnostics[o + 5u] = d.stabilityResidual;
+    diagnostics[o + 6u] = d.gustResidual;
+    diagnostics[o + 7u] = d.soilSunlitFraction;
+    diagnostics[o + 8u] = d.laiSunlit;
+    diagnostics[o + 9u] = d.airDensity;
+    diagnostics[o + 10u] = d.ustar;
+    diagnostics[o + 11u] = d.displacement;
+    diagnostics[o + 12u] = d.roughness;
+    diagnostics[o + 13u] = d.canopyWeight;
+    diagnostics[o + 14u] = d.obukhovLength;
+    diagnostics[o + 15u] = d.meltFlux;
+    diagnostics[o + 16u] = float(d.iterations);
+    uint flags = (d.meltLimited ? 1u : 0u) | (d.valid ? 2u : 0u) | (d.converged ? 4u : 0u) | (d.stabilityConverged ? 8u : 0u) |
+                 (d.stabilityLimited ? 16u : 0u) | (d.fallbackUsed ? 32u : 0u) | (d.jointUsed ? 64u : 0u);
+    diagnostics[o + 17u] = float(flags);
+    // 18–21：求解后的四组分温度（状态在显存里，CPU 不回读状态缓冲，过境产品与校验取这里）。
+    diagnostics[o + 18u] = state.soilSunlit;
+    diagnostics[o + 19u] = state.soilShaded;
+    diagnostics[o + 20u] = state.leafSunlit;
+    diagnostics[o + 21u] = state.leafShaded;
+    for (uint k = 22u; k < uint(PXE_DIAG_FLOATS); ++k) diagnostics[o + k] = 0.0;
+}

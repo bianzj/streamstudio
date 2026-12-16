@@ -251,6 +251,26 @@ bool Compo::createCompOptical(std::shared_ptr<FileIO> &fileio, std::shared_ptr<V
         meshio->canopies.push_back(withLeafAngles(canopyxml.canopy, canopyxml.canopyName));
         meshio->canopyNames[canopyxml.canopyName] = canopyId++;
     }
+
+    // 水体光学参数（2026-12-11）：VoxelRT 的水面 Cox–Munk/菲涅耳（water_brdf.glsl）读 waterSets 的
+    // brdfModel、折射率、斜率方差、漫反射份额。此前这里不建 waterSets，缓冲只有一个缺省占位项（brdfModel 0），
+    // 水体按朗伯渲染、没有耀斑，并告警“unknown water property name”。现在与 VoxelEB（createCompProperty）
+    // 一样按材质表建立；没有水体材质时仍由 voxelrt/buffer.cpp 补一个占位项。
+    meshio->watersets.clear();
+    meshio->watersetNames.clear();
+    // 与 VoxelEB 同一土壤映射，避免真实存在的背景材质在 VoxelRT 建场时回退到索引 0。
+    meshio->soilsets.clear();
+    meshio->soilsetNames.clear();
+    int waterId = 0;
+    for (const auto &propxml : fileio->m_pVoxelrtXml->propxmls) {
+        if (propxml.type == Type::SOIL || propxml.type == Type::BUILDING) {
+            meshio->soilsetNames.emplace(propxml.name, int(meshio->soilsets.size()));
+            meshio->soilsets.push_back(propxml.soilset);
+        }
+        if (propxml.type != Type::WATER) continue;
+        meshio->watersets.push_back(propxml.waterset);
+        meshio->watersetNames[propxml.name] = waterId++;
+    }
     return true;
 }
 
@@ -279,9 +299,11 @@ std::vector<Spectral> Compo::resolveSpectrals(const SpectralXml& material,
                 throw std::runtime_error("PROSPECT coefficients are unavailable for material: " + material.spectralName);
             }
             const auto& leaf = material.fp;
+            // 2026-12-16：Car / Anth（缺省 0 时 prospect 不用 kca / kcant，与原 5 参数逐位相同）。
             modeled = leafoptics::prospect(
-                {coefficients.nr_, coefficients.kab_, coefficients.kw_, coefficients.kdm_, coefficients.ks_},
-                {leaf.Cab, leaf.Cw, leaf.Cdm, leaf.Cs, leaf.N});
+                {coefficients.nr_, coefficients.kab_, coefficients.kw_, coefficients.kdm_, coefficients.ks_,
+                 &coefficients.kca_, &coefficients.kcant_},
+                {leaf.Cab, leaf.Cw, leaf.Cdm, leaf.Cs, leaf.N, leaf.Car, leaf.Anth});
             sourceWavelengths.reserve(modeled.reflectance.size());
             for (std::size_t i = 0; i < modeled.reflectance.size(); ++i)
                 sourceWavelengths.push_back(wavelengthNanometres(coefficients.wl_[i]));

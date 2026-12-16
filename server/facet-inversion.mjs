@@ -49,19 +49,23 @@ function writeJsonAtomic(path, value) {
   }
 }
 
-// 可反演参数：引擎敏感度名、材料类型、材料参数键。
+// 可反演参数：引擎敏感度名（null 表示无引擎内切线，自动用有限差分补列，形成混合雅可比）、材料类型、材料参数键。
 export const INVERSION_PARAMETERS = {
   vcmax: { engine: 'leaf.vcmax', label: '叶片 Vcmax', unit: 'µmol m⁻² s⁻¹', materialType: 'Vegetation', key: 'Vcmax' },
   ballBerrySlope: { engine: 'leaf.ballBerrySlope', label: 'Ball-Berry 斜率', unit: '-', materialType: 'Vegetation', key: 'm' },
   surfaceResistance: { engine: 'ground.surfaceResistance', label: '土壤表面阻抗', unit: 's m⁻¹', materialType: 'Soil', key: 'rss' },
-  thermalConductivity: { engine: 'ground.thermalConductivity', label: '土壤导热率', unit: 'W m⁻¹ K⁻¹', materialType: 'Soil', key: 'lambdas' }
+  thermalConductivity: { engine: 'ground.thermalConductivity', label: '土壤导热率', unit: 'W m⁻¹ K⁻¹', materialType: 'Soil', key: 'lambdas' },
+  // 2026-12-16：土壤含水量联动缩放（Soil 材质 SMC + BSM 光谱 SMC，同时驱动 Sellers 阻抗、Johansen 热物性与 BSM 光学/热红外发射率）。
+  soilMoisture: { engine: null, label: '土壤含水量 SMC', unit: 'm³ m⁻³', materialType: 'Soil', key: 'SMC', affectsBsm: true }
 }
 // process/faceteb_T=*.bin 每侧 7 个 float32 的顺序（与 faceteb_T=*.json 的 fields 一致）。
 const RECORD_OFFSET = { latentHeat: 0, sensibleHeat: 1, surfaceHeatFlux: 2, temperature: 3, netRadiation: 4, sunlitTemperature: 5, shadedTemperature: 6 }
 export const OBSERVATION_FIELDS = Object.keys(RECORD_OFFSET)
 const FIELD_ALIASES = { t: 'temperature', tsun: 'sunlitTemperature', tsh: 'shadedTemperature', le: 'latentHeat', h: 'sensibleHeat',
   rn: 'netRadiation', g: 'surfaceHeatFlux' }
-const CLASS_ALIASES = { leaf: 'leaf', leaves: 'leaf', object: 'leaf', objects: 'leaf', canopy: 'leaf', ground: 'ground', soil: 'ground' }
+// 2026-12-16：新增 scene（全场景面积加权均值，兼容通量塔/大视场辐射计观测；别名 all/total/tower）。
+const CLASS_ALIASES = { leaf: 'leaf', leaves: 'leaf', object: 'leaf', objects: 'leaf', canopy: 'leaf',
+  ground: 'ground', soil: 'ground', scene: 'scene', all: 'scene', total: 'scene', tower: 'scene' }
 const isTemperature = (field) => /temperature/i.test(field)
 const LN_BOUND = Math.log(10)
 
@@ -73,7 +77,10 @@ export function parseObservations(input) {
   let rows = input
   if (typeof input === 'string') {
     const lines = input.split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith('#'))
-    const header = lines.length && /[a-z]/i.test(lines[0].split(/[,\t;]/)[3] || '') ? lines.shift().split(/[,\t;]/).map((x) => x.trim().toLowerCase()) : ['node', 'class', 'field', 'value', 'sigma']
+    // 仅当第 4 列不是数值/科学计数法/NaN/Inf 时才视为表头行，避免 3.0e+02 或 nan 被误判为表头导致全部观测错位。
+    const firstValue = (lines[0]?.split(/[,\t;]/)[3] || '').trim()
+    const isHeaderRow = Boolean(lines.length && firstValue !== '' && !/^([+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?|nan|[+-]?inf(inity)?)$/i.test(firstValue))
+    const header = isHeaderRow ? lines.shift().split(/[,\t;]/).map((x) => x.trim().toLowerCase()) : ['node', 'class', 'field', 'value', 'sigma']
     rows = lines.map((line) => Object.fromEntries(line.split(/[,\t;]/).map((cell, i) => [header[i] || `c${i}`, cell.trim()])))
   }
   if (!Array.isArray(rows)) return { observations: [], warnings: ['观测须为数组或 CSV 文本'] }
@@ -86,7 +93,7 @@ export function parseObservations(input) {
     const value = Number(row?.value)
     const node = row?.node === undefined || row?.node === null || String(row.node).trim() === '' ? null
       : /^-?\d+$/.test(String(row.node).trim()) ? Number(row.node) : String(row.node).trim()
-    if (!cls) { warnings.push(`${where}：class 须为 leaf 或 ground，已跳过`); return }
+    if (!cls) { warnings.push(`${where}：class 须为 leaf、ground 或 scene，已跳过`); return }
     if (!field) { warnings.push(`${where}：field 须为 ${OBSERVATION_FIELDS.join('、')} 之一，已跳过`); return }
     if (!Number.isFinite(value)) { warnings.push(`${where}：value 不是数值，已跳过`); return }
     if (node === null) { warnings.push(`${where}：缺少 node，已跳过`); return }
@@ -98,26 +105,116 @@ export function parseObservations(input) {
 }
 
 // ---------- 工程缩放 ----------
-// 作用：返回乘过缩放系数的 seproject 副本；同时报告每个参数实际改到了哪些材料（原值 → 新值）。
+// 与 models/engine/shared/physics/unified_exchange.h（§1.14、§1.16）与 facetrtcore.cpp loadSoilParameters 同一公式：
+// 2.3.0 起 Soil 材质缺省启用 Sellers 土壤表面阻抗与 Johansen 土壤热物性，引擎会用含水量算出的有效值覆盖 params.rss / params.lambdas。
+// 反演缩放土壤参数时，必须以该有效值为基准并显式切为 constant（且保持 Johansen 的体积热容 cs·rhos 不变），否则试探步缩放会被引擎覆盖失效。
+export function sellersSoilResistance(moisture, saturatedMoisture) {
+  const sat = Number.isFinite(saturatedMoisture) ? Math.max(saturatedMoisture, 1e-6) : 1e-6
+  const theta = Number.isFinite(moisture) ? moisture : 0
+  const sr = Math.max(0, Math.min(1, theta / sat))
+  return Math.exp(8.206 - 4.255 * sr)
+}
+export function johansenSoilThermal(saturatedMoisture, moisture) {
+  const n = Math.max(0.2, Math.min(0.7, Number.isFinite(saturatedMoisture) ? saturatedMoisture : 0.45))
+  const theta = Number.isFinite(moisture) ? Math.max(0, Math.min(n, moisture)) : 0
+  const rhoB = (1 - n) * 2700
+  const lambdaDry = (0.135 * rhoB + 64.7) / (2700 - 0.947 * rhoB)
+  const lambdaSat = Math.pow(3, 1 - n) * Math.pow(0.57, n)
+  const sr = theta / n
+  const ke = sr > 0.05 ? Math.max(0, Math.min(1, 0.7 * Math.log10(sr) + 1)) : 0
+  return {
+    conductivity: lambdaDry + ke * (lambdaSat - lambdaDry),
+    volumetricCapacity: (1 - n) * 2e6 + theta * 4.186e6
+  }
+}
+function soilMoistureFraction(params) {
+  const raw = Number(params?.SMC)
+  const m = Number.isFinite(raw) ? raw : 25
+  return Math.max(0, Math.min(1, m > 1 ? m * 0.01 : m))
+}
+function soilSaturatedFraction(params) {
+  const raw = Number(params?.Satwater)
+  const s = Number.isFinite(raw) ? raw : 0.45
+  return Math.max(0.05, Math.min(1, s > 1 ? s * 0.01 : s))
+}
+function soilMethodIsConstant(params, canonicalKey, legacyKey) {
+  const raw = String(params?.[canonicalKey] ?? params?.[legacyKey] ?? '').trim().toLowerCase()
+  return raw === 'constant'
+}
+
+// 作用：返回乘过缩放系数的 seproject 副本；同时报告每个参数实际改到了哪些材料/光谱（原值 → 新值，及为使缩放生效写入的方法覆盖）。
 export function scaleProject(seproject, parameters, x) {
   const project = structuredClone(seproject)
   const configuration = project.modes?.faceteb?.configuration
   if (!configuration) throw new Error('冻结工程里没有 faceteb 配置')
   const touched = {}
-  parameters.forEach((name, i) => {
+  // 先处理 soilMoisture，确保若同时反演 soilMoisture 与 surfaceResistance/thermalConductivity，后者在缩放后的含水量上计算 Sellers/Johansen 基准。
+  const order = parameters.map((name, i) => ({ name, i })).sort((a, b) => (a.name === 'soilMoisture' ? -1 : b.name === 'soilMoisture' ? 1 : a.i - b.i))
+  for (const { name, i } of order) {
     const spec = INVERSION_PARAMETERS[name]
     const scale = Math.exp(x[i])
     touched[name] = []
+    if (name === 'soilMoisture') {
+      const scaleSmc = (rawValue) => {
+        const raw = Number(rawValue)
+        const isPercent = !Number.isFinite(raw) || raw > 1
+        const originalFrac = soilMoistureFraction({ SMC: rawValue })
+        const scaledFrac = Math.max(0.01, Math.min(0.7, originalFrac * scale))
+        return {
+          original: isPercent ? originalFrac * 100 : originalFrac,
+          value: isPercent ? scaledFrac * 100 : scaledFrac
+        }
+      }
+      for (const material of configuration.materials || []) {
+        if (material.type !== 'Soil' || !material.params) continue
+        const { original, value } = scaleSmc(material.params.SMC)
+        material.params.SMC = value
+        touched[name].push({ material: material.name, original, value })
+      }
+      for (const spectrum of configuration.spectra || []) {
+        if (String(spectrum?.model || '').toUpperCase() !== 'BSM' || !spectrum.params) continue
+        const { original, value } = scaleSmc(spectrum.params.SMC)
+        spectrum.params.SMC = value
+        touched[name].push({ spectrum: spectrum.name, original, value })
+      }
+      continue
+    }
     for (const material of configuration.materials || []) {
       if (material.type !== spec.materialType || !material.params) continue
-      const original = Number(material.params[spec.key])
-      if (!Number.isFinite(original) || !(original > 0)) continue
-      // 木质（energyModel=wood）与屏蔽用的极大阻抗不参与：引擎敏感度对叶片/地面面元以外的材料不起作用。
+      // 木质（energyModel=wood）不参与：引擎敏感度对叶片/地面面元以外的材料不起作用。
       if (material.energyModel && material.energyModel !== '' && spec.materialType === 'Vegetation') continue
-      material.params[spec.key] = original * scale
-      touched[name].push({ material: material.name, original, value: original * scale })
+      const params = material.params
+      let original = Number(params[spec.key])
+      let methodOverrides = null
+      let sourceMethod = null
+      if (name === 'surfaceResistance' && !soilMethodIsConstant(params, 'soilResistanceMethod', 'rssMethod')) {
+        original = sellersSoilResistance(soilMoistureFraction(params), soilSaturatedFraction(params))
+        params.soilResistanceMethod = 'constant'
+        delete params.rssMethod
+        methodOverrides = { soilResistanceMethod: 'constant' }
+        sourceMethod = 'sellers'
+      } else if (name === 'thermalConductivity' && !soilMethodIsConstant(params, 'soilThermalMethod', 'thermalMethod')) {
+        const thermal = johansenSoilThermal(soilSaturatedFraction(params), soilMoistureFraction(params))
+        original = thermal.conductivity
+        const csRaw = Number(params.cs)
+        const cs = Number.isFinite(csRaw) && csRaw >= 1 ? csRaw : 1180
+        const rhos = thermal.volumetricCapacity / cs
+        params.soilThermalMethod = 'constant'
+        delete params.thermalMethod
+        params.cs = cs
+        params.rhos = rhos
+        methodOverrides = { soilThermalMethod: 'constant', cs, rhos }
+        sourceMethod = 'johansen'
+      }
+      if (!Number.isFinite(original) || !(original > 0)) continue
+      params[spec.key] = original * scale
+      touched[name].push({
+        material: material.name, original, value: original * scale,
+        ...(sourceMethod ? { sourceMethod } : {}),
+        ...(methodOverrides ? { methodOverrides } : {})
+      })
     }
-  })
+  }
   return { project, touched }
 }
 
@@ -157,15 +254,19 @@ export function facetGeometry(outDir) {
   return { count, leafCount, area }
 }
 
-// 作用：逐节点类别均值（叶片/地面，几何法向侧，面积加权）及引擎给出的 d/d ln θ 类别均值。
+// 作用：逐节点类别均值（叶片/地面/全场景，几何法向侧，面积加权）及引擎给出的 d/d ln θ 类别均值。
 export function readRun(outDir, parameters, geometry = facetGeometry(outDir)) {
   const index = JSON.parse(readFileSync(join(outDir, 'faceteb_run.json'), 'utf8'))
   const { count, leafCount, area } = geometry
+  let totalLeafArea = 0, totalGroundArea = 0
+  for (let f = 0; f < leafCount; f++) totalLeafArea += area[f]
+  for (let f = leafCount; f < count; f++) totalGroundArea += area[f]
+  const totalSceneArea = totalLeafArea + totalGroundArea
   const nodes = []
   for (const completed of index.completed || []) {
     const data = readFloat32(join(outDir, 'process', `faceteb_T=${completed.token}.bin`), 0, count * 14)
-    const means = { leaf: {}, ground: {} }
-    for (const [cls, from, to] of [['leaf', 0, leafCount], ['ground', leafCount, count]]) {
+    const means = { leaf: {}, ground: {}, scene: {} }
+    for (const [cls, from, to] of [['leaf', 0, leafCount], ['ground', leafCount, count], ['scene', 0, count]]) {
       for (const [field, offset] of Object.entries(RECORD_OFFSET)) {
         let sum = 0, weight = 0
         for (let f = from; f < to; f++) {
@@ -178,8 +279,22 @@ export function readRun(outDir, parameters, geometry = facetGeometry(outDir)) {
     let sensitivity = null
     if (completed.sensitivity?.parameters && parameters) {
       sensitivity = parameters.map((name) => {
-        const entry = completed.sensitivity.parameters.find((p) => p.parameter === INVERSION_PARAMETERS[name].engine)
-        return entry ? { leaf: entry.objectMean, ground: entry.groundMean } : null
+        const engineName = INVERSION_PARAMETERS[name]?.engine
+        if (!engineName) return null
+        const entry = completed.sensitivity.parameters.find((p) => p.parameter === engineName)
+        if (!entry) return null
+        const sceneMean = {}
+        if (totalSceneArea > 0) {
+          for (const field of OBSERVATION_FIELDS) {
+            const lv = Number(entry.objectMean?.[field])
+            const gv = Number(entry.groundMean?.[field])
+            const lOk = totalLeafArea > 0 && Number.isFinite(lv)
+            const gOk = totalGroundArea > 0 && Number.isFinite(gv)
+            const w = (lOk ? totalLeafArea : 0) + (gOk ? totalGroundArea : 0)
+            if (w > 0) sceneMean[field] = ((lOk ? totalLeafArea * lv : 0) + (gOk ? totalGroundArea * gv : 0)) / w
+          }
+        }
+        return { leaf: entry.objectMean, ground: entry.groundMean, scene: sceneMean }
       })
     }
     nodes.push({ node: completed.node, token: completed.token, converged: completed.converged !== false,
@@ -273,8 +388,9 @@ export async function runFacetForward({ engine, inputDir, seproject, originalTex
   cfg.meteo.path = join(inputDir, 'meteo.txt')
   cfg.control.facetOutputFormat = 'binary'
   cfg.control.couplingIterations = couplingIterations
-  if (sensitivity) {
-    cfg.control.facetSensitivity = parameters.map((name) => INVERSION_PARAMETERS[name].engine).join(',')
+  const engineSensitivityParams = parameters.map((name) => INVERSION_PARAMETERS[name]?.engine).filter(Boolean)
+  if (sensitivity && engineSensitivityParams.length) {
+    cfg.control.facetSensitivity = engineSensitivityParams.join(',')
     cfg.control.facetSensitivityIterations = Math.round(Number(sensitivityIterations) || 24)
     cfg.control.facetSensitivityStep = 0.05
   } else delete cfg.control.facetSensitivity
@@ -348,19 +464,32 @@ export async function runFacetInversion(options) {
     return r
   }
 
-  // 观测与运行结果对应：返回 y、J（若有）、未匹配的观测。
+  // 观测与运行结果对应：返回 y、逐列雅可比 J（缺列时记录 missingCols 供混合有限差分补列）及匹配观测。
   const assemble = (run) => {
-    const y = [], J = [], used = []
+    const y = [], used = []
+    const rows = []
     for (const obs of parsed.observations) {
       const node = run.nodes.find((item) => item.node === obs.node || item.token === obs.node)
       if (!node) continue
-      const value = node.means[obs.class][obs.field]
+      const value = node.means[obs.class]?.[obs.field]
       if (!Number.isFinite(value)) continue
       used.push(obs)
       y.push(value)
-      J.push(node.sensitivity ? node.sensitivity.map((s) => Number(s?.[obs.class]?.[obs.field]) || 0) : null)
+      rows.push(node.sensitivity)
     }
-    return { y, J: J.every(Boolean) ? J : null, used }
+    const missingCols = []
+    const J = used.map(() => new Array(n).fill(0))
+    for (let p = 0; p < n; p++) {
+      let colOk = rows.length > 0
+      for (let i = 0; i < rows.length; i++) {
+        const entry = rows[i]?.[p]
+        const raw = entry?.[used[i].class]?.[used[i].field]
+        if (!entry || !Number.isFinite(Number(raw))) { colOk = false; break }
+        J[i][p] = Number(raw)
+      }
+      if (!colOk) missingCols.push(p)
+    }
+    return { y, J, missingCols, hasEngineCols: missingCols.length < n, used }
   }
   const costOf = (x, y, used) => {
     let co = 0, cb = 0
@@ -368,11 +497,12 @@ export async function runFacetInversion(options) {
     x.forEach((v) => { cb += (v / priorSigma) ** 2 })
     return { total: co + cb, observation: co, background: cb }
   }
-  // 有限差分雅可比（GPU 敏感度不可用时）：每个参数多跑一次（前向差分，步长 0.05）。
-  const finiteJacobian = async (x, base, used, tag) => {
+  // 有限差分雅可比（全部列，或混合雅可比时仅补 missingCols；步长 0.05）。
+  const finiteJacobian = async (x, base, used, tag, cols = null, seed = null) => {
     const h = 0.05
-    const J = used.map(() => new Array(n).fill(0))
-    for (let p = 0; p < n; p++) {
+    const J = seed ? seed.map((row) => [...row]) : used.map(() => new Array(n).fill(0))
+    const targets = cols ? cols : Array.from({ length: n }, (_, p) => p)
+    for (const p of targets) {
       const xp = [...x]; xp[p] += h
       const r = await evaluate(xp, `${tag}-fd${p}`, { sensitivity: false })
       if (r.ok) removeQuietly(r.dir)
@@ -384,6 +514,18 @@ export async function runFacetInversion(options) {
       })
     }
     return J
+  }
+  const hasNativeSensitivity = parameters.some((name) => Boolean(INVERSION_PARAMETERS[name]?.engine))
+  const hasFdOnlyParam = parameters.some((name) => !INVERSION_PARAMETERS[name]?.engine)
+  let usedFullFdRefresh = false
+  const resolveJacobian = async (assembledRun, xCur, yCur, usedObs, tag) => {
+    if (!assembledRun.missingCols.length) return assembledRun.J
+    return finiteJacobian(xCur, yCur, usedObs, tag, assembledRun.missingCols, assembledRun.J)
+  }
+  const jacobianLabel = () => {
+    if (!useSensitivity || !hasNativeSensitivity) return 'finite-difference'
+    if (hasFdOnlyParam || usedFullFdRefresh) return 'hybrid'
+    return 'engine-tangent'
   }
 
   // 背景运行（x = 0）。敏感度失败时退回有限差分重试一次。
@@ -403,7 +545,7 @@ export async function runFacetInversion(options) {
   if (!assembled.used.length) throw new Error('观测与模拟节点都对不上（检查 node 是否为引擎节点号或时间标记）')
   const used = assembled.used
   const background = { y: assembled.y, cost: costOf(x, assembled.y, used) }
-  let J = assembled.J || await finiteJacobian(x, assembled.y, used, 'iter-00')
+  let J = await resolveJacobian(assembled, x, assembled.y, used, 'iter-00')
   let y = assembled.y
   let cost = background.cost
   const nonConverged = (run) => run.nodes.filter((node) => !node.converged).map((node) => node.node)
@@ -418,7 +560,7 @@ export async function runFacetInversion(options) {
     try {
       writeJsonAtomic(join(outputDir, 'inversion.json'), {
         kind: 'stream-facet-inversion', schemaVersion: 1, partial: true, stage, runs: runCount,
-        jacobian: useSensitivity ? 'engine-tangent' : 'finite-difference',
+        jacobian: jacobianLabel(),
         parameters: parameters.map((name, i) => ({ parameter: name, label: INVERSION_PARAMETERS[name].label, scale: Math.exp(x[i]), lnScale: x[i] })),
         cost: { background: background.cost, analysis: cost }, history, warnings,
         note: '中间结果：反演尚未结束（或未正常结束）；这是最后一次被接受的估计，没有后验协方差'
@@ -434,6 +576,8 @@ export async function runFacetInversion(options) {
 
   let lambda = 1e-2
   let stop = 'max-runs'
+  let consecutiveRejects = 0
+  let fdRefreshedAtCurrent = false
   const W = used.map((obs) => 1 / obs.sigma ** 2)
   const normal = (Jm) => {
     const H = Array.from({ length: n }, () => new Array(n).fill(0))
@@ -482,14 +626,35 @@ export async function runFacetInversion(options) {
       flagNodes(trial.run, `第 ${runCount} 次运行`)
       const relative = (cost.total - trialCost.total) / Math.max(cost.total, 1e-12)
       x = proposal; y = a.y; cost = trialCost
-      J = a.J || await finiteJacobian(x, y, used, tag)
+      J = await resolveJacobian(a, x, y, used, tag)
       lambda = Math.max(1e-6, lambda * (rho > 0.75 ? 1 / 3 : rho > 0.25 ? 1 : 2))
+      consecutiveRejects = 0
+      fdRefreshedAtCurrent = false
       removeQuietly(trial.dir)
       progress({ phase: 'iterating', runs: runCount, cost: cost.total, scales: x.map(Math.exp) })
       savePartial(`run ${runCount}`)
       if (relative < 1e-3) { stop = 'converged'; break }
     } else {
       removeQuietly(trial.dir)
+      consecutiveRejects += 1
+      const plateauDelta = Math.abs(trialCost.total - cost.total) / Math.max(cost.total, 1e-12)
+      // 2026-12-16：连续两次拒绝且代价值处于平缓极小值（相对变化 < 5e-4）时直接判收敛，避免冻结热历史切线导致的无效空转。
+      if (consecutiveRejects >= 2 && plateauDelta < 5e-4) {
+        stop = 'converged'
+        log(`连续 ${consecutiveRejects} 步代价变化 < 0.05%（平缓极小值），停止迭代`)
+        break
+      }
+      // 多节点强热历史耦合下若引擎切线连续两步指向非下降方向，且预算允许，做一次完整轨迹有限差分刷新雅可比。
+      if (consecutiveRejects === 2 && useSensitivity && hasNativeSensitivity && !fdRefreshedAtCurrent &&
+          step >= 5e-3 && runCount + n < maxRuns) {
+        log('连续两步试探被拒，用完整轨迹有限差分刷新雅可比（计入跨节点土壤热历史耦合）')
+        J = await finiteJacobian(x, y, used, `${tag}-refresh`)
+        usedFullFdRefresh = true
+        fdRefreshedAtCurrent = true
+        consecutiveRejects = 0
+        lambda = 1e-2
+        continue
+      }
       lambda *= 4
       if (lambda > 1e6) { stop = 'stalled'; break }
     }
@@ -498,15 +663,20 @@ export async function runFacetInversion(options) {
   // Laplace 后验：P = (Jᵀ R⁻¹ J + B⁻¹)⁻¹（雅可比取最后接受点的）。
   let posterior = null
   try { posterior = inverse(normal(J)) } catch (error) { warnings.push(`后验协方差不可用：${error.message}`) }
+  const finalTouched = scaleProject(seproject, parameters, x).touched
+  const convertedMethods = new Set()
   const estimates = parameters.map((name, i) => {
     const sigma = posterior ? Math.sqrt(Math.max(posterior[i][i], 0)) : null
     const scale = Math.exp(x[i])
     const atBound = Math.abs(x[i]) > LN_BOUND - 1e-6
     if (atBound) warnings.push(`${INVERSION_PARAMETERS[name].label} 的缩放到达边界（×${scale.toFixed(2)}），结果可疑`)
+    const materials = finalTouched[name] || []
+    if (!materials.length) warnings.push(`${INVERSION_PARAMETERS[name].label} 未匹配到可缩放的工程材质，该参数未生效`)
+    for (const item of materials) if (item.sourceMethod) convertedMethods.add(item.sourceMethod)
     return { parameter: name, label: INVERSION_PARAMETERS[name].label, unit: INVERSION_PARAMETERS[name].unit, scale,
       lnScale: x[i], posteriorSigmaLn: sigma, scaleRange: sigma === null ? null : [Math.exp(x[i] - sigma), Math.exp(x[i] + sigma)],
       priorSigmaLn: priorSigma, uncertaintyReduction: sigma === null ? null : 1 - sigma / priorSigma, atBound,
-      materials: scaleProject(seproject, parameters, x).touched[name] }
+      materials }
   })
   const fit = used.map((obs, i) => ({ ...obs, background: background.y[i], analysis: y[i], residual: y[i] - obs.value }))
   const chi2 = (values) => used.reduce((s, obs, i) => s + ((values[i] - obs.value) / obs.sigma) ** 2, 0) / used.length
@@ -518,15 +688,20 @@ export async function runFacetInversion(options) {
     if (final.ok) analysisDir = join(final.dir, 'out')
     else warnings.push(`分析场正向运行失败（${final.reason}），估计值仍有效`)
   }
+  const notes = [
+    '缩放系数作用于场景内全部叶片（Vegetation 材料的 Vcmax、m）或全部土壤（Soil 材料的 rss、lambdas、SMC；SMC 同步作用于 BSM 土壤光谱）',
+    '雅可比为节点收敛点的切线（节点间热历史冻结；不含引擎切线的参数或停滞刷新时由完整轨迹有限差分补列）；后验为 Laplace 近似，只计观测误差与先验，不含模型结构误差'
+  ]
+  if (convertedMethods.size) {
+    notes.push(`原土壤材质采用 ${[...convertedMethods].join(' / ')} 方法：已按原含水量对应的有效值为基准缩放，并在分析工程中写入 constant 与等效热容参数以复现估计结果`)
+  }
   const result = {
     kind: 'stream-facet-inversion', schemaVersion: 1, status: stop === 'converged' ? 'converged' : stop === 'stopped' ? 'stopped' : 'completed',
-    stop, degraded: warnings.length > 0, runs: runCount, jacobian: useSensitivity ? 'engine-tangent' : 'finite-difference',
+    stop, degraded: warnings.length > 0, runs: runCount, jacobian: jacobianLabel(),
     parameters: estimates, prior: { factor: Math.exp(priorSigma), sigmaLn: priorSigma },
     cost: { background: background.cost, analysis: cost }, chi2PerObservation: { background: chi2(background.y), analysis: chi2(y) },
     observations: { given: parsed.observations.length, used: used.length }, fit, history, warnings,
-    posteriorCovarianceLn: posterior, analysisDir, couplingIterations,
-    notes: ['缩放系数作用于场景内全部叶片（Vegetation 材料的 Vcmax、m）或全部土壤（Soil 材料的 rss、lambdas）',
-      '雅可比为节点收敛点的切线（节点间热历史冻结）；后验为 Laplace 近似，只计观测误差与先验，不含模型结构误差']
+    posteriorCovarianceLn: posterior, analysisDir, couplingIterations, notes
   }
   try { writeJsonAtomic(join(outputDir, 'inversion.json'), result) } catch (error) {
     warnings.push(`inversion.json 未能写入（结果见运行日志与状态接口）：${error.message}`)

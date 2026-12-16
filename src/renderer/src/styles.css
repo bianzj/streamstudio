@@ -1090,6 +1090,9 @@ body { font-size: 14px; font-weight: 500; }
 .sw-stage.is-3d { grid-template-rows:minmax(0,1fr) 150px; }
 .sw-stage.is-3d > .sw-toolbar, .sw-stage.is-3d > .sw-map, .sw-stage.is-3d > .sw-readout { display:none; }
 .scene-workspace.is-center-3d .sw-only-2d { display:none; }
+.scene-workspace.is-center-3d .sw-body { grid-template-columns:minmax(0,1fr) 380px; }
+@media (max-width:1280px) { .scene-workspace.is-center-3d .sw-body { grid-template-columns:minmax(0,1fr) 330px; } }
+@media (max-width:980px) { .scene-workspace.is-center-3d .sw-body { grid-template-columns:1fr; } }
 .sw-card-3d { border-color:rgba(213,138,28,.45); background:#fff8ec; }
 .sw-card-3d h3 { color:#8a5a12; }
 /* 三维 FacetEB 参数反演面板（facet-inversion-panel.js） */

@@ -119,3 +119,33 @@ export const methodDefault = (key) => METHOD_OPTIONS[key].values[0]
 // 光谱缺 refTir 时的回退：BSM（土壤）0.045，其余 0.025（与引擎 fileio_json.cpp / facetrtcore.cpp / fileio.cpp 相同）。
 export const tirReflectanceFallback = (model) =>
   model === 'BSM' ? SCENE_FALLBACKS.soilTirReflectance : SCENE_FALLBACKS.tirReflectance
+
+// 2026-12-15：大气参数取值范围统一（三维与像元同值；此前三维 waterVapor 0.5–5、visibility 10–50，像元 0–20、0.5–200）。
+//   waterVapor：柱状水汽 g cm⁻²（≈ cm 可降水），visibility：能见度 km；default 为缺省值。
+//   C++ / Python 侧由各自模块改为同值；超出 MODTRAN LUT 节点范围时由 LUT 插值端夹到边界节点。
+export const ATMOSPHERE_RANGES = Object.freeze({
+  waterVapor: Object.freeze({ min: 0, max: 20, default: 2 }),
+  visibility: Object.freeze({ min: 0.5, max: 200, default: 23 })
+})
+
+// 2026-12-15：按 ATMOSPHERE_RANGES 规整大气参数：null / 空串 / 非数字取缺省（0 是有效水汽，不再被 `|| 2` 改掉），再夹到范围内。
+export function clampAtmosphereValue(key, value) {
+  const range = ATMOSPHERE_RANGES[key]
+  const missing = value === null || value === undefined || (typeof value === 'string' && value.trim() === '')
+  const parsed = missing ? NaN : Number(value)
+  const finite = Number.isFinite(parsed) ? parsed : range.default
+  return Math.max(range.min, Math.min(range.max, finite))
+}
+
+// 2026-12-16：Planck 常数（CODATA 2018，与引擎 models/engine/shared/imaging/physics/brightness.h 相同；W m⁻² sr⁻¹ µm⁻¹，λ 用 µm）。
+//   server.mjs 与 tools/run-multiscale-rt.mjs 里各有一份同值字面量，新代码从这里取。
+export const PLANCK_C1 = 1.19104297239718841e8
+export const PLANCK_C2 = 14387.768775039338
+export function planckRadiance(temperatureK, wavelengthUm) {
+  if (!(temperatureK > 0) || !(wavelengthUm > 0)) return NaN
+  return PLANCK_C1 / (wavelengthUm ** 5 * Math.expm1(PLANCK_C2 / (wavelengthUm * temperatureK)))
+}
+export function brightnessTemperature(radiance, wavelengthUm) {
+  if (!(radiance > 0) || !(wavelengthUm > 0)) return NaN
+  return PLANCK_C2 / (wavelengthUm * Math.log1p(PLANCK_C1 / (radiance * wavelengthUm ** 5)))
+}

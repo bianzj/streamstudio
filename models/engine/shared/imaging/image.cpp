@@ -33,16 +33,21 @@
 #include "config.h"
 #include "inversion.h"
 #include "thermal_view.h"
-#include "thermal_vulkan.h"
+#include "pixel_atmosphere.h"
+#include "pixel_vulkan.h"
 #include "../../pixeleb/pixeleb.h"
 #include "../../pixeleb/pixelebio.h"
 #include "../../pixelrt/pixelrtio.h"
+#include "../io/seproject.h"
 #include "../io/utc.h"
 #include "physics/brightness.h"
 #include "physics/canopy.h"
 #include "physics/constants.h"
 #include "physics/hapke.h"
+#include "physics/microwave.h"
 #include "physics/optics.h"
+#include "physics/radar.h"
+#include "physics/pixel_kernels.h"
 #include "../optics/leaf_optics.h"
 #include "physics/radiosity.h"
 #include "../../pixeleb/shortwave.h"
@@ -113,9 +118,8 @@ using image::log;
 using image::moistureStep;
 using image::progress;
 
-// 作用：读取单列数值文本（参考太阳光谱 Esun_.dat / Esky_.dat，每行一个值），至少 minimumCount 个，
-// 多余的截断；文件缺失或行数不足时抛出错误。
-std::vector<float> readColumn(const fs::path& file, size_t minimumCount)
+// 作用：读取参考太阳光谱（Esun_.dat / Esky_.dat）；至少 minimumCount 个，保留可选的 2500 nm 样本（索引 2001）供 400–2500 nm 插值。
+std::vector<float> readSolarColumn(const fs::path& file, size_t minimumCount, float& at2500)
 {
     std::ifstream input(file);
     if (!input) throw std::runtime_error("找不到太阳光谱：" + utf8FromPath(file));
@@ -123,33 +127,74 @@ std::vector<float> readColumn(const fs::path& file, size_t minimumCount)
     double value;
     while (input >> value) values.push_back(static_cast<float>(value));
     if (values.size() < minimumCount) throw std::runtime_error("太阳光谱行数不足：" + utf8FromPath(file));
+    at2500 = values.size() > minimumCount ? values[minimumCount] : values[minimumCount - 1];
     values.resize(minimumCount);
     return values;
 }
 
-// 作用：光学波段 → 光谱采样点权重。输入波段（中心波长 nm、半高宽 FWHM）与参考辐照度；
-// 输出每个波段一组（光谱索引, 归一化权重）：FWHM < 1 nm 视为单波长；否则取高斯响应
-// σ = FWHM / (2√(2 ln 2))，只取 ±3.5σ 内、再乘参考太阳辐照度并归一化。
-// Gaussian spectral response weighted by the reference solar irradiance (direct + diffuse).
+// 作用：光学波段 → 光谱采样点权重（400–2500 nm，kOpticalSpectralCount = 2101 点）。
+// 优先使用外部实测 SRF（band.srf）；否则 FWHM < 1 nm 视为单波长，否则取高斯响应 ±3.5σ × 参考太阳辐照度并归一化。
+// 健壮优先：高光谱波段落在水汽强吸收带（参考辐照度全为 0）时回退纯 SRF / 纯高斯权重，不中止整景高光谱计算。
 std::vector<std::vector<std::pair<int, double>>> opticalWeights(const std::vector<SpectralBand>& bands, const std::vector<float>& irradiance)
 {
+    const int nSpec = static_cast<int>(irradiance.size());
     std::vector<std::vector<std::pair<int, double>>> result;
+    result.reserve(bands.size());
     for (const auto& band : bands) {
         std::vector<std::pair<int, double>> weights;
-        if (band.fwhm < 1) {
-            const int index = std::clamp(static_cast<int>(std::lround(band.center)) - kFirstWavelength, 0, kSpectralCount - 1);
-            weights.push_back({index, 1.0});
-        } else {
-            const double sigma = band.fwhm / (2 * std::sqrt(2 * std::log(2.0)));
-            double sum = 0;
-            for (int index = 0; index < kSpectralCount; ++index) {
-                const double distance = (kFirstWavelength + index - band.center) / sigma;
-                if (std::abs(distance) > 3.5) continue;
-                const double weight = std::exp(-0.5 * distance * distance) * std::max(0.0f, irradiance[index]);
-                if (weight > 0) { weights.push_back({index, weight}); sum += weight; }
+        if (band.srf.size() >= 2) {
+            auto pts = band.srf;
+            std::sort(pts.begin(), pts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<std::pair<int, double>> raw;
+            double sum = 0.0, rawSum = 0.0;
+            size_t cursor = 0;
+            for (int index = 0; index < nSpec; ++index) {
+                const double wl = static_cast<double>(kFirstWavelength + index);
+                if (wl < pts.front().first || wl > pts.back().first) continue;
+                while (cursor + 1 < pts.size() && pts[cursor + 1].first < wl) ++cursor;
+                const double x0 = pts[cursor].first, x1 = pts[cursor + 1].first;
+                const double y0 = pts[cursor].second, y1 = pts[cursor + 1].second;
+                const double resp = x1 > x0 ? y0 + (y1 - y0) * (wl - x0) / (x1 - x0) : y0;
+                if (!(resp > 0.0)) continue;
+                raw.push_back({index, resp});
+                rawSum += resp;
+                const double w = resp * std::max(0.0f, irradiance[static_cast<size_t>(index)]);
+                if (w > 0.0) { weights.push_back({index, w}); sum += w; }
             }
-            if (!(sum > 0)) throw std::runtime_error("光学波段 " + band.name + " 落在参考太阳光谱为零的区间");
-            for (auto& item : weights) item.second /= sum;
+            if (sum > 0.0) {
+                for (auto& item : weights) item.second /= sum;
+            } else if (rawSum > 0.0) {
+                weights = std::move(raw);
+                for (auto& item : weights) item.second /= rawSum;
+            }
+        }
+        if (weights.empty()) {
+            if (band.fwhm < 1) {
+                const int index = std::clamp(static_cast<int>(std::lround(band.center)) - kFirstWavelength, 0, nSpec - 1);
+                weights.push_back({index, 1.0});
+            } else {
+                const double sigma = band.fwhm / (2 * std::sqrt(2 * std::log(2.0)));
+                double sum = 0.0, rawSum = 0.0;
+                std::vector<std::pair<int, double>> raw;
+                for (int index = 0; index < nSpec; ++index) {
+                    const double distance = (kFirstWavelength + index - band.center) / sigma;
+                    if (std::abs(distance) > 3.5) continue;
+                    const double g = std::exp(-0.5 * distance * distance);
+                    raw.push_back({index, g});
+                    rawSum += g;
+                    const double weight = g * std::max(0.0f, irradiance[static_cast<size_t>(index)]);
+                    if (weight > 0.0) { weights.push_back({index, weight}); sum += weight; }
+                }
+                if (sum > 0.0) {
+                    for (auto& item : weights) item.second /= sum;
+                } else if (rawSum > 0.0) {
+                    weights = std::move(raw);
+                    for (auto& item : weights) item.second /= rawSum;
+                } else {
+                    const int index = std::clamp(static_cast<int>(std::lround(band.center)) - kFirstWavelength, 0, nSpec - 1);
+                    weights.push_back({index, 1.0});
+                }
+            }
         }
         result.push_back(std::move(weights));
     }
@@ -184,32 +229,16 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     // 2026-12-09 方法选项：不可用 / 未实现的方法取值（已回退到推荐值）写 warning；旧键名、旧取值按别名读取只写日志。
     for (const auto& text : config.optionWarnings) addRunWarning("方法选项：" + text);
     for (const auto& text : config.optionNotes) log("方法选项：" + text);
-    // Vulkan 加速按波段分流，不区分“光学/热红外”这类产品概念：配置里 3–20 µm 的波段交给 GPU 合成，
-    // 其余波段、能量平衡、反演与同化都在 CPU 上计算。--backend gpu / auto 请求它；条件不满足（没有这类波段、
-    // 地形模式或反演/同化不支持、设备不可用、构建时关闭）时回退 CPU 并标注原因，绝不因此失败（健壮优先）。
+    // GPU 成像（2026-12-11 像元引擎完整 GPU 版本）：逐像元物理（均质冠层，平地 / 单坡 / DEM 面元的热红外与光学）在 GPU 上算
+    // （shared/shader/stream/pixel_imaging.comp，单源核 pixel_canopy.h，与 CPU 回退同一份源码）；尚未移植的像元路径（垄行 / 树冠、
+    // 统计锥、城市）逐像元留在 CPU。--backend gpu / auto 请求它；设备不可用、构建时关闭、反演/同化运行（观测算子须与 CPU 重解一致）
+    // 时回退 CPU 并标注原因，运行中途 GPU 失败时当前分块与其后全部改用 CPU，绝不因此失败（健壮优先）。
     // gpu 是显式请求，回退写进 warnings；auto 只写日志。
-    std::unique_ptr<ThermalVulkan> gpuThermal;
-    if (options.backend == stream_engine::Backend::Gpu || options.backend == stream_engine::Backend::Auto) {
-        std::string reason;
-        const auto terrain = config.terrainRadiation;
-        if (!config.thermalEnabled || config.thermalBands.empty()) reason = "没有 3–20 µm 的波段需要加速";
-        else if (terrain != TerrainRadiation::None && terrain != TerrainRadiation::Single && terrain != TerrainRadiation::Facet)
-            reason = "当前地形模式不支持（只支持平地、单坡与 DEM 面元）";
-        else if (config.inversion.enabled() || config.assimilation.enabled()) reason = "反演或同化运行不使用";
-        else {
-            try {
-                gpuThermal = std::make_unique<ThermalVulkan>();
-                log("Vulkan 加速设备：" + gpuThermal->deviceName() + "（3–20 µm 波段在 GPU 合成，其余波段在 CPU）");
-            } catch (const std::exception& error) {
-                reason = error.what();
-            }
-        }
-        if (!gpuThermal) {
-            const std::string message = "Vulkan 加速不可用（" + reason + "），改用 CPU 计算";
-            if (options.backend == stream_engine::Backend::Gpu) addRunWarning(message);   // 同时写 stdout
-            else log(message);
-        }
-    }
+    std::unique_ptr<PixelVulkan> gpuImaging;
+    std::string gpuFallback;  // 非空：运行中途 GPU 失败的原因（写进 summary 的 execution）
+    double gpuInitSeconds = 0.0, gpuRenderSeconds = 0.0;  // GPU 设备初始化、成像核（上传 + 计算 + 读回）耗时
+    // 设备在逐像元成像前才创建（auto 要先知道场景规模，见步骤 11 前）。
+    const bool gpuRequested = options.backend == stream_engine::Backend::Gpu || options.backend == stream_engine::Backend::Auto;
 #ifdef _OPENMP
     const int threads = options.threads > 0 ? stream_engine::boundThreadCount(options.threads) : config.threads;
     if (threads > 0) omp_set_num_threads(threads);
@@ -291,6 +320,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         return field.present() ? fieldRaster(field, grid, label, std::nan(""), false) : std::vector<float>{};
     };
     const auto cabRaster = optionalRaster(config.cab, "叶绿素 Cab");
+    const auto carRaster = optionalRaster(config.car, "类胡萝卜素 Car");
+    const auto anthRaster = optionalRaster(config.anth, "花青素 Anth");
     const auto cwRaster = optionalRaster(config.cw, "等效水厚 Cw");
     const auto cdmRaster = optionalRaster(config.cdm, "干物质 Cdm");
     const auto leafNRaster = optionalRaster(config.leafN, "叶片结构参数 N");
@@ -311,10 +342,12 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     clampRaster(heightRaster, 0.01f, 100.0f, heightClamped);
     if (vcmaxClamped) addRunWarning(std::to_string(vcmaxClamped) + " 个植被像元的 Vcmax25 超出 0–300，已截断");
     if (heightClamped) addRunWarning(std::to_string(heightClamped) + " 个植被像元的植被高度超出 0.01–100 m，已截断");
-    const bool pixelLeafParameters = !cabRaster.empty() || !cwRaster.empty() || !cdmRaster.empty() || !leafNRaster.empty();
+    const bool pixelLeafParameters = !cabRaster.empty() || !carRaster.empty() || !anthRaster.empty() ||
+        !cwRaster.empty() || !cdmRaster.empty() || !leafNRaster.empty();
     {
         CPLJSONArray given;
-        for (const auto& [name, raster] : {std::pair<const char*, const std::vector<float>*>{"cab", &cabRaster}, {"cw", &cwRaster},
+        for (const auto& [name, raster] : {std::pair<const char*, const std::vector<float>*>{"cab", &cabRaster},
+                                           {"car", &carRaster}, {"anth", &anthRaster}, {"cw", &cwRaster},
                                            {"cdm", &cdmRaster}, {"leafN", &leafNRaster}, {"vcmax", &vcmaxRaster},
                                            {"vegetationHeight", &heightRaster}})
             if (!raster->empty()) given.Add(name);
@@ -322,9 +355,10 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         vegetationSummary.Add("vcmaxClampedPixels", static_cast<GInt64>(vcmaxClamped));
         vegetationSummary.Add("heightClampedPixels", static_cast<GInt64>(heightClamped));
     }
+    // A3-3：EB 同化的背景初值与 EB 重解已使用逐像元 Vcmax / 叶片参数 / 冠层高度；只有 RT 同化或反演的观测算子仍按地类。
     if ((pixelLeafParameters || !vcmaxRaster.empty() || !heightRaster.empty()) &&
-        (config.inversion.enabled() || config.assimilation.enabled()))
-        addRunWarning("逐像元植被参数只用于正向成像与能量平衡；反演与同化的观测算子仍按地类参数");
+        (config.inversion.enabled() || (config.assimilation.enabled() && !eb)))
+        addRunWarning("逐像元植被参数只用于正向成像与能量平衡（含 EB 同化背景与重解）；反演及 RT 同化的观测算子仍按地类参数");
     std::vector<float> latitude, longitude;
     if (config.latitude.present() || config.longitude.present()) {
         latitude = fieldRaster(config.latitude, grid, "纬度", 0, true);
@@ -486,9 +520,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         }
     }
     if (!structuredClasses.empty()) {
-        if (eb) log("垄行/树冠地类的能量平衡按 row3 / crown2 节点求短波吸收与长波交换（TiRT 移植 T2），成像按垄行/树冠几何");
-        if (config.inversion.enabled() || config.assimilation.observation != AssimilationObservation::None)
-            addRunWarning("反演与同化的观测算子（含同化时的能量平衡重解）仍按均质冠层，垄行/树冠地类的正向影像与它不一致");
+        if (eb) log("垄行/树冠地类的能量平衡按 row3 / crown2 节点求短波吸收与长波交换（TiRT 移植 T2），成像、反演与同化按垄行/树冠几何");
     }
     // 2026-12-06（TiRT 移植 T4）：城市地类（建筑、街道、墙面、屋顶）。地类表的 "urban" 与运行配置 surface.urban（覆盖前者）
     // 启用后，该地类的光学与热红外按 physics/urban（TiRT standard 闭合）成像；城市 8 组分温度写进 urban_components.tif，
@@ -551,10 +583,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         if (config.inversion.enabled() || config.assimilation.enabled())
             addRunWarning("反演与同化的观测算子仍按均质冠层（4 组分），城市地类的正向影像与它不一致");
         if (eb) log("城市地类的能量平衡按 8 组分城市能量平衡求解（TiRT 移植 T5：屋顶、墙面、街道、叶片），结果写 urban_components.tif");
-        if (gpuThermal) {
-            log("场景含城市地类：热红外改在 CPU 合成（城市 8 组分不走 Vulkan）");
-            gpuThermal.reset();
-        }
+
     }
     // 2026-12-06（TiRT 移植 T3b）：统计锥复合地形（surface.terrain.mode = "cones"）。全局锥群作用于全部非城市、非水体地类，
     // classes 覆盖按地类给出（enabled = false 按平地）。参数不可用（尺寸非正、锥底覆盖 Σ density·π·radius² ≥ 1）的地类按平地
@@ -714,11 +743,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         if (coneClasses.empty() && (config.legacyTerrainMode.empty() || legacyTerrain.used))
             addRunWarning("统计锥复合地形没有可用的地类（全部按平地处理）");
         else {
-            log("地形辐射：统计锥复合地形（TiRT terrain_type 2：Poisson 锥群 + 平地背景；成像按 terrain_forest / optical_terrain_standard，"
+            log("地形辐射：统计锥复合地形（TiRT terrain_type 2：Poisson 锥群 + 平地背景；成像、反演与同化按 terrain_forest / optical_terrain_standard，"
                 "能量平衡按 13 个面元群的 terrain_energy），" + std::to_string(coneClasses.size()) + " 个地类");
-            if (config.inversion.enabled() || config.assimilation.enabled())
-                addRunWarning("反演与同化的观测算子（含同化时的能量平衡重解）按平地计算，统计锥复合地形的正向影像与它不一致");
-            if (gpuThermal) gpuThermal.reset();  // not reachable (the Vulkan path is refused for this terrain mode), kept for safety
         }
     }
     // RT 模式的城市 8 组分温度输入（temperature.urban）：8 波段文件或逐个字段；没有时由 4 组分映射。
@@ -734,6 +760,22 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         for (int k = 0; k < kUrbanComponents; ++k)
             if (urbanTemperatureInput[k].empty() && config.urbanTemperatures[k].present())
                 urbanTemperatureInput[k] = fieldRaster(config.urbanTemperatures[k], grid, "城市组分温度", std::nan(""), false);
+        // 城市 8 组分输入温度与常规 4 组分同口径：-90…90 视为 ℃ 自动转 K，超出 150–400 K 置 NaN 并告警（退回 4 组分映射）。
+        long long urbanCelsius = 0, urbanRejected = 0, urbanFinite = 0;
+        for (auto& band : urbanTemperatureInput) {
+            for (auto& value : band) {
+                if (!std::isfinite(value)) continue;
+                ++urbanFinite;
+                if (value >= -90.0f && value <= 90.0f) { value += 273.15f; ++urbanCelsius; }
+                if (!(value >= kComponentInputLowK && value <= kComponentInputHighK)) { value = kNaN; ++urbanRejected; }
+            }
+        }
+        if (urbanCelsius)
+            addRunWarning("城市组分温度中 " + std::to_string(urbanCelsius) + " / " + std::to_string(urbanFinite) +
+                          " 个值在 -90…90 之间，按 ℃ 换算为 K；城市组分温度应以 K 给出");
+        if (urbanRejected)
+            addRunWarning("城市组分温度中 " + std::to_string(urbanRejected) + " / " + std::to_string(urbanFinite) +
+                          " 个值不在 150–400 K 内，已忽略并退回 4 组分映射");
     }
     const bool needSpectra = config.opticalEnabled || eb;
     std::map<int, std::vector<float>> leafReflectance, leafTransmittance, leafRhoBins, leafTauBins, flatGroundBins;
@@ -750,15 +792,30 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     };
     std::vector<std::vector<double>> soilBandReflectance(kMoistureSteps + 1);
     std::vector<std::vector<float>> soilBins(kMoistureSteps + 1);
+    // 2026-12-14（多光谱/高光谱第一要务）：非土壤地类（水体/冰雪/不透水面/自定义 ground.spectrum）的各波段反射率表。
+    std::array<std::vector<double>, 256> classGroundBandReflectance;
+    // 2026-12-15：城市屋顶 / 墙面内置物理光谱（UrbanRoof / UrbanWall）的光学波段值与 EB 太阳加权宽带反照率
+    // （未手填 roofReflectance / wallReflectance 时用；缺省值 0.2 / 0.25 只在光谱不可用时兜底）。
+    std::vector<double> urbanRoofBands, urbanWallBands;
+    double urbanRoofAlbedo = 0.2, urbanWallAlbedo = 0.25;
     std::vector<std::vector<std::pair<int, double>>> weights;
     SolarBins solarBins;
     if (needSpectra) {
-        progress(5, "计算叶片光谱");
+        progress(5, "计算叶片与地表光谱");
         const auto coeff = readOptCoeff(config.dataDir / "optipar_new.csv");
-        const auto esun = readColumn(config.dataDir / "Esun_.dat", kSpectralCount);
-        const auto esky = readColumn(config.dataDir / "Esky_.dat", kSpectralCount);
-        std::vector<float> irradiance(kSpectralCount);
-        for (int index = 0; index < kSpectralCount; ++index) irradiance[index] = esun[index] + esky[index];
+        const auto opticalCoeff = extendOptCoeffToOpticalGrid(coeff);
+        float esun2500 = 0.0f, esky2500 = 0.0f;
+        const auto esun = readSolarColumn(config.dataDir / "Esun_.dat", kSpectralCount, esun2500);
+        const auto esky = readSolarColumn(config.dataDir / "Esky_.dat", kSpectralCount, esky2500);
+        std::vector<float> irradiance(static_cast<size_t>(kOpticalSpectralCount), 0.0f);
+        for (int index = 0; index < kSpectralCount; ++index) irradiance[static_cast<size_t>(index)] = esun[static_cast<size_t>(index)] + esky[static_cast<size_t>(index)];
+        const float irr2400 = irradiance[static_cast<size_t>(kSpectralCount - 1)];
+        const float irr2500 = std::max(0.0f, esun2500 + esky2500);
+        const int extraSpec = kOpticalSpectralCount - kSpectralCount;
+        for (int step = 1; step <= extraSpec; ++step) {
+            const float u = static_cast<float>(step) / static_cast<float>(extraSpec);
+            irradiance[static_cast<size_t>(kSpectralCount - 1 + step)] = irr2400 + (irr2500 - irr2400) * u;
+        }
         if (config.opticalEnabled) weights = opticalWeights(config.opticalBands, irradiance);
         solarBins = makeSolarBins(esun, esky, config.solarBinWidth);
 
@@ -774,15 +831,17 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             // IGBP 1 and 3 are evergreen and deciduous needleleaf forest.
             return config.libertyForNeedleleaf && (code == 1 || code == 3);
         };
-        // 2026-12-08：逐像元叶片参数（Cab、Cw、Cdm、N；NaN 的分量取地类值）。按步长量化去重，每个组合算一次 PROSPECT；
-        // 组合超过 kMaxLeafVariants 时步长加倍重来。越界值截断到 PROSPECT 的有效范围并计数。LIBERTY 针叶地类不用。
+        // 2026-12-08：逐像元叶片参数（Cab、Cw、Cdm、N；2026-12-14 扩展 Car、Anth；NaN 的分量取地类值）。
+        // 按步长量化去重，每个组合算一次 PROSPECT-D；组合超过 kMaxLeafVariants 时步长加倍重来。
         std::vector<LeafOptics> leafVariants;
         if (pixelLeafParameters) {
             constexpr size_t kMaxLeafVariants = 60000;  // 约 60000 次 PROSPECT，单线程几秒
-            double steps[4] = {0.5, 2e-4, 1e-4, 0.02};
+            double steps[6] = {0.5, 2e-4, 1e-4, 0.02, 0.25, 0.1};
             long long clamped = 0, overridden = 0;
             for (int attempt = 0; attempt < 10; ++attempt) {
-                std::map<std::array<long long, 4>, int> index;
+                // 2026-12-15：键加地类代码——量化光谱以首个像元的地类叶片（含 cs 棕色素等未逐像元给出的参数）为底，
+                // 不同地类 6 个量化值相同时原先会错用首个地类的 cs。
+                std::map<std::array<long long, 7>, int> index;
                 leafKey.assign(grid.size(), -1);
                 leafVariants.clear();
                 clamped = overridden = 0;
@@ -805,17 +864,25 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         take(cwRaster, leaf.cw, 1e-5f, 0.1f);
                         take(cdmRaster, leaf.cdm, 1e-5f, 0.1f);
                         take(leafNRaster, leaf.n, 1.0f, 4.0f);
+                        take(carRaster, leaf.car, 0.0f, 60.0f);
+                        take(anthRaster, leaf.anth, 0.0f, 30.0f);
                         if (!any) continue;
                         ++overridden;
-                        const std::array<long long, 4> key{std::llround(leaf.cab / steps[0]), std::llround(leaf.cw / steps[1]),
-                                                           std::llround(leaf.cdm / steps[2]), std::llround(leaf.n / steps[3])};
+                        const std::array<long long, 7> key{
+                            code, std::llround(leaf.cab / steps[0]), std::llround(leaf.cw / steps[1]),
+                            std::llround(leaf.cdm / steps[2]), std::llround(leaf.n / steps[3]),
+                            std::llround(leaf.car / steps[4]), std::llround(leaf.anth / steps[5])
+                        };
                         auto [found, inserted] = index.try_emplace(key, static_cast<int>(leafVariants.size()));
                         if (inserted) {
                             LeafOptics quantized = leaf;
-                            quantized.cab = static_cast<float>(key[0] * steps[0]);
-                            quantized.cw = static_cast<float>(std::max<double>(key[1] * steps[1], 1e-5));
-                            quantized.cdm = static_cast<float>(std::max<double>(key[2] * steps[2], 1e-5));
-                            quantized.n = static_cast<float>(std::max<double>(key[3] * steps[3], 1.0));
+                            // 2026-12-15：量化值同样夹到有效范围（步长放宽后四舍五入可能越过上限，如 N > 4）。
+                            quantized.cab = static_cast<float>(std::clamp<double>(key[1] * steps[0], 0.0, 150.0));
+                            quantized.cw = static_cast<float>(std::clamp<double>(key[2] * steps[1], 1e-5, 0.1));
+                            quantized.cdm = static_cast<float>(std::clamp<double>(key[3] * steps[2], 1e-5, 0.1));
+                            quantized.n = static_cast<float>(std::clamp<double>(key[4] * steps[3], 1.0, 4.0));
+                            quantized.car = static_cast<float>(std::clamp<double>(key[5] * steps[4], 0.0, 60.0));
+                            quantized.anth = static_cast<float>(std::clamp<double>(key[6] * steps[5], 0.0, 30.0));
                             leafVariants.push_back(quantized);
                         }
                         leafKey[pixel] = kLeafVariantBase + found->second;
@@ -823,10 +890,12 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 if (leafVariants.size() <= kMaxLeafVariants) break;
                 for (double& step : steps) step *= 2.0;
             }
-            if (clamped) addRunWarning(std::to_string(clamped) + " 个像元的叶片参数（Cab 0–150、Cw / Cdm 1e-5–0.1、N 1–4）超出范围，已截断");
+            if (clamped) addRunWarning(std::to_string(clamped) + " 个像元的叶片参数（Cab 0–150、Car 0–60、Anth 0–30、Cw / Cdm 1e-5–0.1、N 1–4）超出范围，已截断");
             if (steps[0] > 0.5)
                 addRunWarning("逐像元叶片参数的组合太多，量化步长放宽到 Cab " + format(steps[0], 2) + " μg cm⁻²、Cw " + format(steps[1], 5) +
-                              " cm、Cdm " + format(steps[2], 5) + " g cm⁻²、N " + format(steps[3], 3) + "（叶片光谱按量化后的值计算）");
+                              " cm、Cdm " + format(steps[2], 5) + " g cm⁻²、N " + format(steps[3], 3) + "、Car " + format(steps[4], 2) +
+                              " μg cm⁻²、Anth " + format(steps[5], 2) + " μg cm⁻²（叶片光谱按量化后的值计算）" +
+                              (leafVariants.size() > kMaxLeafVariants ? "；组合数仍超过上限，GPU 可能放不下而改用 CPU" : ""));
             vegetationSummary.Add("leafPixels", static_cast<GInt64>(overridden));
             vegetationSummary.Add("leafSpectra", static_cast<GInt64>(leafVariants.size()));
             vegetationSummary.Add("leafClampedPixels", static_cast<GInt64>(clamped));
@@ -842,7 +911,10 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             leafReflectance[key];
             leafTransmittance[key];
         }
-        const leafoptics::ProspectCoefficients leafCoefficients{coeff.nr, coeff.kab, coeff.kw, coeff.kdm, coeff.ks};
+        const leafoptics::ProspectCoefficients leafCoefficients{
+            opticalCoeff.nr, opticalCoeff.kab, opticalCoeff.kw, opticalCoeff.kdm, opticalCoeff.ks,
+            &opticalCoeff.kca, &opticalCoeff.kcant
+        };
         static_assert(kFirstWavelength == leafoptics::firstWavelength);
         static_assert(kSpectralCount == leafoptics::prospectSampleCount);
         ParallelError errorsLeafSpectra;
@@ -854,7 +926,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 const bool variant = code >= kLeafVariantBase;
                 const auto& leaf = variant ? leafVariants[static_cast<size_t>(code - kLeafVariantBase)] : classes.classes[code].leaf;
                 auto spectrum = !variant && useLiberty(code) ? leafoptics::needleSpectrum({})
-                    : leafoptics::prospect(leafCoefficients, {leaf.cab, leaf.cw, leaf.cdm, leaf.cs, leaf.n});
+                    : leafoptics::prospect(leafCoefficients, {leaf.cab, leaf.cw, leaf.cdm, leaf.cs, leaf.n, leaf.car, leaf.anth});
                 leafReflectance.at(code) = std::move(spectrum.reflectance);
                 leafTransmittance.at(code) = std::move(spectrum.transmittance);
                 if (config.retrieveCab && !variant) {
@@ -862,7 +934,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                     lut.reserve(cabSamples * weights.size());
                     for (int sample = 0; sample < cabSamples; ++sample) {
                         const auto trial = leafoptics::prospect(leafCoefficients,
-                            {static_cast<float>(sample * cabStep), leaf.cw, leaf.cdm, leaf.cs, leaf.n});
+                            {static_cast<float>(sample * cabStep), leaf.cw, leaf.cdm, leaf.cs, leaf.n, leaf.car, leaf.anth});
                         for (const auto& bandWeights : weights)
                             lut.push_back({std::clamp(bandAverage(trial.reflectance, bandWeights), 0.0, 1.0),
                                            std::clamp(bandAverage(trial.transmittance, bandWeights), 0.0, 1.0)});
@@ -886,10 +958,10 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             }
         }
         const auto libertyCount = std::count_if(leafTypes.begin(), leafTypes.end(), useLiberty);
-        log("叶片光谱：PROSPECT " + std::to_string(leafTypes.size() - libertyCount) +
-            " 个地类，LIBERTY " + std::to_string(libertyCount) + " 个地类");
+        log("叶片光谱：PROSPECT-D " + std::to_string(leafTypes.size() - libertyCount) +
+            " 个地类，LIBERTY " + std::to_string(libertyCount) + " 个地类（400–2500 nm）");
 
-        progress(eb ? 7 : 20, "计算 BSM 土壤光谱");
+        progress(eb ? 7 : 20, "计算 BSM 土壤与非植被地表光谱");
         std::vector<char> moistureUsed(kMoistureSteps + 1, 0);
         for (int row = startRow; row < endRow; ++row)
             for (int column = startColumn; column < endColumn; ++column) {
@@ -908,7 +980,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             try {
             if (!moistureUsed[step]) continue;
             std::vector<float> spectrum;
-            bsm(coeff, classes.soilOptics, static_cast<float>(step) / kMoistureSteps, spectrum);
+            bsm(opticalCoeff, classes.soilOptics, static_cast<float>(step) / kMoistureSteps, spectrum);
             if (config.opticalEnabled) {
                 std::vector<double> reflectance;
                 for (const auto& bandWeights : weights) reflectance.push_back(std::clamp(bandAverage(spectrum, bandWeights), 0.0, 1.0));
@@ -918,17 +990,160 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             } catch (...) { errorsBsm.capture(); }
         }
         errorsBsm.rethrow("BSM 土壤光谱");
-        // 平地面地类：把常数地面反射率铺成分档光谱（EB 短波用）。此循环遍历的是场景中出现的植被地类 leafTypes；
-        // 只有植被地类会走到 groundBins()（水体在其之前直接取表皮温度，Fill/未定义地类被跳过），所以后面用 flatGroundBins.at(code) 读取不会缺项。
-        for (const int code : leafTypes)
-            if (classes.classes[code].groundKind == GroundKind::Flat)
+
+        // 2026-12-14：非土壤地类（水体、冰雪、城市不透水面与自定义 ground.spectrum）的逐波段光学反射率。
+        // 2026-12-15：口径统一——每个地类只建一条 400–2500 nm 地面光谱 classGroundSpectrum（自定义 ground.spectrum 优先，
+        // 否则内置 SurfaceSpectrumKind，ground.reflectance 按参考值缩放），统一限幅 [0, 1]；光学波段卷积与 EB 太阳分箱
+        // （flatGroundBins）都由这一条光谱求出，缩放后 > 1 的部分两边同样截断。原来只在光学开启时建表，EB 按标量平铺。
+        std::array<std::vector<float>, 256> classGroundSpectrum;
+        {
+            for (int code = 0; code < 256; ++code) {
+                if (!typeUsed[code]) continue;
+                const auto& entry = classes.classes[code];
+                if (entry.surface == SurfaceKind::Fill) continue;
+                std::vector<float> fullSpectrum;
+                if (!entry.groundSpectrumFile.empty()) {
+                    try {
+                        fullSpectrum = readReflectanceSpectrumFile(entry.groundSpectrumFile);
+                    } catch (const std::exception& error) {
+                        addRunWarning("地类 " + std::to_string(code) + " 的自定义地面光谱不可用（" + error.what() + "），回退内置光谱");
+                    }
+                } else if (entry.groundSpectrumPoints.size() >= 2) {
+                    try {
+                        fullSpectrum = resampleSpectrumToOpticalGrid(entry.groundSpectrumPoints);
+                    } catch (const std::exception& error) {
+                        addRunWarning("地类 " + std::to_string(code) + " 的自定义地面光谱点不可用（" + error.what() + "），回退内置光谱");
+                    }
+                }
+                if (fullSpectrum.empty() && config.nonVegetationSpectra && entry.groundKind == GroundKind::Flat) {
+                    if (entry.groundSurfaceKind == GroundSurfaceKind::Water || entry.surface == SurfaceKind::Water) {
+                        fullSpectrum = builtinSurfaceSpectrum(SurfaceSpectrumKind::Water, 1.0f);
+                    } else if (entry.groundSurfaceKind == GroundSurfaceKind::Snow) {
+                        fullSpectrum = builtinSurfaceSpectrum(SurfaceSpectrumKind::Snow, entry.groundReflectance / 0.75f);
+                    } else if (entry.groundSurfaceKind == GroundSurfaceKind::Impervious) {
+                        fullSpectrum = builtinSurfaceSpectrum(SurfaceSpectrumKind::Impervious, entry.groundReflectance / 0.15f);
+                    }
+                }
+                if (fullSpectrum.empty()) continue;
+                // 2026-12-15：自定义光谱也在 1 nm 网格上限幅一次，光学与 EB 共用限幅后的同一条光谱。
+                for (float& value : fullSpectrum) value = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+                if (config.opticalEnabled) {
+                    auto& target = classGroundBandReflectance[code];
+                    target.reserve(weights.size());
+                    for (const auto& bandWeights : weights)
+                        target.push_back(std::clamp(bandAverage(fullSpectrum, bandWeights), 0.0, 1.0));
+                }
+                classGroundSpectrum[code] = std::move(fullSpectrum);
+            }
+        }
+        // EB 短波的地面分档光谱：有地类地面光谱（平地面或自定义 ground.spectrum 的土壤地类）时由同一条光谱分箱，
+        // 否则平地面按常数地面反射率平铺（与光学回退到标量 groundReflectance 相同）。
+        // 2026-12-15：原来平地面一律按标量平铺，与光学的水体/冰雪/不透水面光谱不一致。
+        for (const int code : leafTypes) {
+            if (!classGroundSpectrum[code].empty())
+                flatGroundBins[code] = binSpectrum(solarBins, classGroundSpectrum[code]);
+            else if (classes.classes[code].groundKind == GroundKind::Flat)
                 flatGroundBins[code] = std::vector<float>(solarBins.size(), classes.classes[code].groundReflectance);
+        }
+        // 2026-12-15：城市屋顶 / 墙面未手填反射率时用内置物理光谱 UrbanRoof / UrbanWall：光学按波段卷积，
+        // EB 用同一光谱分箱后的太阳加权宽带值（solarWeightedBroadband）。
+        if (!urbanClasses.empty()) {
+            const auto roof = builtinSurfaceSpectrum(SurfaceSpectrumKind::UrbanRoof);
+            const auto wall = builtinSurfaceSpectrum(SurfaceSpectrumKind::UrbanWall);
+            if (config.opticalEnabled)
+                for (const auto& bandWeights : weights) {
+                    urbanRoofBands.push_back(std::clamp(bandAverage(roof, bandWeights), 0.0, 1.0));
+                    urbanWallBands.push_back(std::clamp(bandAverage(wall, bandWeights), 0.0, 1.0));
+                }
+            if (solarBins.size()) {
+                urbanRoofAlbedo = solarWeightedBroadband(solarBins, binSpectrum(solarBins, roof));
+                urbanWallAlbedo = solarWeightedBroadband(solarBins, binSpectrum(solarBins, wall));
+            }
+        }
     }
+
+    // 步骤 5b（2026-12-16 前移）：地形辐射坡度/坡向场。Single：常数或栅格的单一坡；Facet：由 DEM 的 3×3 Sobel 算子求逐像元坡度与坡向。
+    // 前移到光学 LAI/Cab 反演之前，使光学反演、LST/LSCT 反演、同化与正向成像共用同一份 TerrainFields。
+    std::vector<float> terrainSlope, terrainAspect;
+    if (config.terrainRadiation != TerrainRadiation::None && config.terrainRadiation != TerrainRadiation::Cones) {
+        terrainSlope.assign(grid.size(), 0.0f);
+        terrainAspect.assign(grid.size(), 0.0f);
+        if (config.terrainRadiation == TerrainRadiation::Single) {
+            terrainSlope.assign(grid.size(), static_cast<float>(config.terrainSlope));
+            terrainAspect.assign(grid.size(), static_cast<float>(config.terrainAspect));
+            if (config.terrainSlopeField.fromFile())
+                terrainSlope = fieldRaster(config.terrainSlopeField, grid, "单一坡坡度", 0, false);
+            if (config.terrainAspectField.fromFile())
+                terrainAspect = fieldRaster(config.terrainAspectField, grid, "单一坡坡向", 0, false);
+            long long invalid = 0;
+            for (size_t p = 0; p < grid.size(); ++p) {
+                if (!std::isfinite(terrainSlope[p]) || terrainSlope[p] < 0.0f || terrainSlope[p] > 90.0f ||
+                    !std::isfinite(terrainAspect[p])) {
+                    terrainSlope[p] = 0.0f;
+                    terrainAspect[p] = 0.0f;
+                    ++invalid;
+                    continue;
+                }
+                while (terrainAspect[p] < 0.0f) terrainAspect[p] += 360.0f;
+                while (terrainAspect[p] >= 360.0f) terrainAspect[p] -= 360.0f;
+            }
+            log("地形辐射：单一坡（逐像元一个坡度/坡向），常数或栅格" + (invalid ? "，无效像元 " + std::to_string(invalid) : ""));
+        } else {
+            if (!grid.hasTransform) throw std::runtime_error("面元法需要带地理参考的 DEM 与地表类型栅格");
+            const double dx = grid.transform[1];
+            const double dy = -grid.transform[5];
+            if (!(dx > 0.0) || !(dy > 0.0)) throw std::runtime_error("面元法的 DEM 像元尺寸无效");
+            const bool geographicGrid = gridIsGeographic(grid);
+            if (geographicGrid) log("地形辐射：DEM 为经纬度坐标，像元尺寸按纬度换算为米");
+            long long invalid = 0;
+            for (int row = 1; row < grid.height - 1; ++row) {
+                for (int column = 1; column < grid.width - 1; ++column) {
+                    const size_t p = static_cast<size_t>(row) * grid.width + column;
+                    double dxMetres = dx, dyMetres = dy;
+                    if (geographicGrid) {
+                        const double lat = latitude[p];
+                        if (!std::isfinite(lat) || std::abs(lat) >= 89.9) { ++invalid; continue; }
+                        dxMetres = dx * 111320.0 * std::cos(lat * kPi / 180.0);
+                        dyMetres = dy * 110540.0;
+                    }
+                    const double z1 = dem[p - grid.width - 1], z2 = dem[p - grid.width], z3 = dem[p - grid.width + 1];
+                    const double z4 = dem[p - 1], z6 = dem[p + 1];
+                    const double z7 = dem[p + grid.width - 1], z8 = dem[p + grid.width], z9 = dem[p + grid.width + 1];
+                    if (!(std::isfinite(z1) && std::isfinite(z2) && std::isfinite(z3) && std::isfinite(z4) &&
+                          std::isfinite(z6) && std::isfinite(z7) && std::isfinite(z8) && std::isfinite(z9))) {
+                        ++invalid;
+                        continue;
+                    }
+                    const double dzdx = ((z3 + 2 * z6 + z9) - (z1 + 2 * z4 + z7)) / (8.0 * dxMetres);
+                    const double dzds = ((z7 + 2 * z8 + z9) - (z1 + 2 * z2 + z3)) / (8.0 * dyMetres);
+                    terrainSlope[p] = static_cast<float>(std::atan(std::hypot(dzdx, dzds)) * 180.0 / kPi);
+                    double aspect = std::atan2(-dzdx, dzds) * 180.0 / kPi;
+                    if (aspect < 0.0) aspect += 360.0;
+                    terrainAspect[p] = static_cast<float>(aspect);
+                }
+            }
+            log("地形辐射：面元法，逐像元坡度/坡向（DEM）" + (invalid ? "，无效像元 " + std::to_string(invalid) : ""));
+            long long ring = 0;
+            for (int row = startRow; row < endRow; ++row)
+                for (int column = startColumn; column < endColumn; ++column)
+                    if (row == 0 || column == 0 || row == grid.height - 1 || column == grid.width - 1) ++ring;
+            if (ring) log("警告：面元法需要 8 邻域，栅格最外一圈的坡度保持 0（按平地处理），处理区域内有 " + std::to_string(ring) +
+                          " 个这样的像元；如需地形，请让 DEM 比研究区大一圈");
+        }
+    }
+    TerrainFields terrainFields;
+    terrainFields.mode = config.terrainRadiation;
+    terrainFields.slope = &terrainSlope;
+    terrainFields.aspect = &terrainAspect;
 
     if (!config.opticalInversionReflectance.empty()) {
         const bool cab = config.retrieveCab;
         const std::string target = cab ? "cab" : "lai";
         const std::string label = cab ? "叶绿素反演" : "叶面积指数反演";
+        if (config.atmosphere.enabled)
+            addRunWarning(label + "按冠层顶（TOC）地表反射率口径计算，输入反射率须已完成大气校正（atmosphere.enabled 不作用于反演输入）");
+        if (!urbanClasses.empty())
+            addRunWarning(label + "按植被冠层模型计算，城市地类像元未采用城市几何模型");
         progress(24, label);
         const auto observations = openRaster(config.opticalInversionReflectance, "地表反射率");
         const int bands = static_cast<int>(config.opticalBands.size());
@@ -940,13 +1155,15 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         std::vector<float> retrieved(grid.size(), kNaN), qa(grid.size(), kNaN),
             residual(grid.size(), kNaN), used(grid.size(), kNaN);
         long long good = 0, invalid = 0, clouds = 0;
+        const double opticalDiffuse = config.diffuseFraction >= 0.0 ? config.diffuseFraction : config.diffuseFractionFixed;
+        const bool slopeMode = terrainFields.mode == TerrainRadiation::Single || terrainFields.mode == TerrainRadiation::Facet;
+        // A3-5（健壮优先）：光学 LAI/Cab 反演改像元级容错（tolerate），单个像元抛异常仅标记 kQaRetrievalFailed 并继续。
         ParallelError errors;
         #pragma omp parallel for schedule(dynamic, 4) reduction(+:good,invalid,clouds)
         for (int row = startRow; row < endRow; ++row) {
-            if (errors.failed()) continue;
-            try {
-                for (int column = startColumn; column < endColumn; ++column) {
-                    const size_t p = static_cast<size_t>(row) * grid.width + column;
+            for (int column = startColumn; column < endColumn; ++column) {
+                const size_t p = static_cast<size_t>(row) * grid.width + column;
+                try {
                     if (!mask.empty() && std::isfinite(mask[p]) && mask[p] != 0) {
                         qa[p] = kQaCloud;
                         ++clouds;
@@ -968,9 +1185,13 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         continue;
                     }
                     const int code = static_cast<int>(std::lround(type[p]));
-                    const auto& rho = leafBandReflectance.at(code);
-                    const auto& tau = leafBandTransmittance.at(code);
-                    std::array<int, 64> active{};
+                    // 2026-12-16：LAI 反演使用逐像元叶片光谱键（含 Cab/Car/Anth/Cw/Cdm/N），与正向成像一致；
+                    // Cab 反演自身遍历 Cab，仍取地类 Cab 查找表。
+                    const int leafCode = cab ? code : leafSpectrumKey(p, code);
+                    const auto& rho = leafBandReflectance.at(leafCode);
+                    const auto& tau = leafBandTransmittance.at(leafCode);
+                    // 2026-12-15：与光学波段上限 kMaxOpticalBands（512）一致，原固定 64 在高光谱下越界写栈。
+                    std::array<int, kMaxOpticalBands> active{};
                     int count = 0;
                     bool hasCabBand = false;
                     for (int b = 0; b < bands; ++b) {
@@ -985,17 +1206,75 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         ++invalid;
                         continue;
                     }
+                    // 2026-12-16：光学反演接入与正向一致的地形坡面（single/facet）、垄行/树冠与统计锥算子。
+                    const ConeTerrain* cone = coneTerrains[code];
+                    const CanopyStructure* structure = canopyStructures[code].structured() ? &canopyStructures[code] : nullptr;
+                    const RowHemisphere* rowTable = nullptr;
+                    if (structure && structure->kind == CanopyKind::Row) {
+                        const auto found = rowTables.find(code);
+                        if (found != rowTables.end()) rowTable = &found->second;
+                    }
+                    const bool homSlopeOptical = !cone && !structure && config.opticalTerrainSlope && slopeMode &&
+                        !terrainSlope.empty() && !terrainAspect.empty();
+                    ThermalScene opticalScene;
+                    if (cone) {
+                        opticalScene.sza = sun.zenith;
+                        opticalScene.saa = sun.azimuth;
+                        opticalScene.vza = vza[p];
+                        opticalScene.vaa = vaa[p];
+                        opticalScene.hotspot = entry->canopy.hotspot;
+                        opticalScene.cones = cone;
+                        opticalScene.structure = structure;
+                        opticalScene.rowTable = rowTable;
+                    } else if (structure && slopeMode) {
+                        if (!thermalSceneAt(terrainFields, p, sun.zenith, sun.azimuth, vza[p], vaa[p], opticalScene)) {
+                            qa[p] = kQaInputInvalid;
+                            ++invalid;
+                            continue;
+                        }
+                        opticalScene.hotspot = entry->canopy.hotspot;
+                        opticalScene.structure = structure;
+                        opticalScene.rowTable = rowTable;
+                    } else if (homSlopeOptical) {
+                        const auto checkPre = pxd::px_opticalPrepareSlope(0.0, entry->canopy.hotspot, sun.zenith, sun.azimuth,
+                            vza[p], vaa[p], terrainSlope[p], terrainAspect[p], opticalDiffuse, true);
+                        if (!checkPre.facing) {
+                            qa[p] = kQaInputInvalid;
+                            ++invalid;
+                            continue;
+                        }
+                    }
                     const auto* cabLut = cab ? &leafCabBands.at(code) : nullptr;
+                    const auto& classGround = classGroundBandReflectance[code];
+                    const bool hasClassGround = classGround.size() == static_cast<size_t>(bands);
+                    const int soilStep = entry->groundKind == GroundKind::Soil ? moistureStep(soilMoisture[p]) : 0;
                     const auto objective = [&](double candidate) {
                         const double leafArea = cab ? lai[p] : candidate;
                         const double sample = candidate / cabStep;
                         const int lower = std::min(static_cast<int>(sample), cabSamples - 2);
                         const double fraction = sample - lower;
+                        const bool useStructured = !cone && structure && leafArea > 0.0;
+                        CanopyNodes nodes;
+                        ThermalScene sceneLocal = opticalScene;
+                        if (useStructured) {
+                            nodes = structuredNodes(*structure, leafArea, rowTable);
+                            sceneLocal.structureNodes = &nodes;
+                        }
+                        pxd::PxOpticalPre homPre{};
+                        if (!cone && !useStructured) {
+                            homPre = homSlopeOptical
+                                ? pxd::px_opticalPrepareSlope(leafArea, entry->canopy.hotspot, sun.zenith, sun.azimuth,
+                                                              vza[p], vaa[p], terrainSlope[p], terrainAspect[p], opticalDiffuse, true)
+                                : pxd::px_opticalPrepare(leafArea, entry->canopy.hotspot, sun.zenith, sun.azimuth,
+                                                         std::min<double>(vza[p], 89.9), vaa[p], opticalDiffuse, true);
+                            if (!homPre.facing) return std::numeric_limits<double>::quiet_NaN();
+                        }
                         double squared = 0;
                         for (int j = 0; j < count; ++j) {
                             const int b = active[j];
-                            const double soil = entry->groundKind == GroundKind::Flat ? entry->groundReflectance :
-                                soilBandReflectance[moistureStep(soilMoisture[p])][b];
+                            const double soil = hasClassGround ? classGround[b]
+                                : entry->groundKind == GroundKind::Flat ? entry->groundReflectance
+                                : soilBandReflectance[soilStep][b];
                             double lr = rho[b], lt = tau[b];
                             if (cabLut) {
                                 const auto& low = (*cabLut)[lower * bands + b];
@@ -1003,10 +1282,16 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                 lr = low[0] + fraction * (high[0] - low[0]);
                                 lt = low[1] + fraction * (high[1] - low[1]);
                             }
-                            const double prediction = canopyReflectance(leafArea, entry->canopy.hotspot, sun.zenith,
-                                sun.azimuth, vza[p], vaa[p], lr, std::min(lt, 1 - lr), soil,
-                                // 2026-12-09 方法选项（决定 #12）：这里没有短波输入，erbs（缺省）时用固定比例 diffuseFractionFixed（0.2）。
-                                config.diffuseFraction >= 0.0 ? config.diffuseFraction : config.diffuseFractionFixed, true);
+                            const double ltClamped = std::min(lt, 1.0 - lr);
+                            const double prediction = cone
+                                ? coneSceneReflectance(sceneLocal, leafArea, lr, ltClamped, soil, opticalDiffuse, true)
+                                : useStructured
+                                ? (slopeMode
+                                    ? structuredTerrainReflectance(sceneLocal, leafArea, lr, ltClamped, soil, opticalDiffuse, true)
+                                    : structuredReflectance(*structure, nodes, leafArea, entry->canopy.hotspot, lr, ltClamped,
+                                                            soil, std::min<double>(vza[p], 89.9), vaa[p], sun.zenith, sun.azimuth,
+                                                            opticalDiffuse, true))
+                                : pxd::px_opticalBand(homPre, lr, ltClamped, soil);
                             const double difference = prediction - observed[b][p];
                             squared += difference * difference;
                         }
@@ -1039,10 +1324,16 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                     residual[p] = static_cast<float>(std::sqrt(bestCost / count));
                     qa[p] = 0;
                     ++good;
+                } catch (...) {
+                    errors.tolerate();
+                    retrieved[p] = kNaN;
+                    residual[p] = kNaN;
+                    qa[p] = static_cast<float>(kQaRetrievalFailed);
+                    ++invalid;
                 }
-            } catch (...) { errors.capture(); }
+            }
         }
-        errors.rethrow(label);
+        errors.report(label);
         progress(92, "写出反演结果与质量标记");
         const std::string bandName = cab ? "Cab (ug/cm2)" : "LAI (m2/m2)";
         const auto stats = bandStatistics(bandName, retrieved);
@@ -1069,6 +1360,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         products.Add(target + ".tif");
         products.Add(target + "_qa.tif");
         summary.Add("products", products);
+        // A3-4：早返回路径同样写出 warnings 与 degraded，与主路径 scene_summary.json 口径一致。
+        {
+            const auto warningList = runWarnings();
+            CPLJSONArray warningArray;
+            for (const auto& text : warningList) warningArray.Add(text);
+            summary.Add("warnings", warningArray);
+            summary.Add("degraded", !warningList.empty());
+        }
         CPLJSONDocument document;
         document.SetRoot(summary);
         if (!document.Save(utf8FromPath(config.outputDir / "scene_summary.json")))
@@ -1088,99 +1387,17 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     // LSCT inversion uses the run's component temperatures (RT input or EB solution) as its background.
     const bool lsctInversion = config.inversion.target == InversionTarget::Lsct;
     const bool assimilate = config.assimilation.enabled();
-    const bool needComponents = config.thermalEnabled || eb || lsctInversion || assimilate;
+    const bool needComponents = config.thermalEnabled || config.microwaveEnabled || eb || lsctInversion || assimilate;
     const UtcTime overpassTime = utcFromSeconds(overpass);
     // 过境日在年内的序号（1 起）。
     const int dayOfYear = static_cast<int>(daysFromCivil(overpassTime.year, overpassTime.month, overpassTime.day) -
                                            daysFromCivil(overpassTime.year, 1, 1)) + 1;
-    // 步骤 6a：地形辐射输入（可选）。Single：常数或栅格的单一坡；Facet：由 DEM 的 3×3 Sobel 算子求逐像元坡度与坡向
-    //          （坡向 = 下坡方向的方位角，自北起顺时针，度，0 = 朝北、90 = 朝东。栅格按
-    //          经纬度坐标的 DEM 先按纬度把像元尺寸换算成米；栅格最外一圈无 8 邻域，坡度保持 0。
-    //          统计锥复合地形（Cones，含由旧 hill / ridge 换算来的）没有逐像元坡度场，锥参数按地类（见上面的 coneTerrains）。
-    // Optional receiving-surface orientation for the shortwave forcing: one plane or a per-pixel DEM
-    // slope/aspect field. Elevation correction is independent.
-    std::vector<float> terrainSlope, terrainAspect;
-    if (config.terrainRadiation != TerrainRadiation::None && config.terrainRadiation != TerrainRadiation::Cones) {
-        terrainSlope.assign(grid.size(), 0.0f);
-        terrainAspect.assign(grid.size(), 0.0f);
-        if (config.terrainRadiation == TerrainRadiation::Single) {
-            terrainSlope.assign(grid.size(), static_cast<float>(config.terrainSlope));
-            terrainAspect.assign(grid.size(), static_cast<float>(config.terrainAspect));
-            if (config.terrainSlopeField.fromFile())
-                terrainSlope = fieldRaster(config.terrainSlopeField, grid, "单一坡坡度", 0, false);
-            if (config.terrainAspectField.fromFile())
-                terrainAspect = fieldRaster(config.terrainAspectField, grid, "单一坡坡向", 0, false);
-            long long invalid = 0;
-            for (size_t p = 0; p < grid.size(); ++p) {
-                if (!std::isfinite(terrainSlope[p]) || terrainSlope[p] < 0.0f || terrainSlope[p] > 90.0f ||
-                    !std::isfinite(terrainAspect[p])) {
-                    terrainSlope[p] = 0.0f;
-                    terrainAspect[p] = 0.0f;
-                    ++invalid;
-                    continue;
-                }
-                while (terrainAspect[p] < 0.0f) terrainAspect[p] += 360.0f;
-                while (terrainAspect[p] >= 360.0f) terrainAspect[p] -= 360.0f;
-            }
-            log("地形辐射：单一坡（逐像元一个坡度/坡向），常数或栅格" + (invalid ? "，无效像元 " + std::to_string(invalid) : ""));
-        } else {
-            if (!grid.hasTransform) throw std::runtime_error("面元法需要带地理参考的 DEM 与地表类型栅格");
-            const double dx = grid.transform[1];
-            const double dy = -grid.transform[5];
-            if (!(dx > 0.0) || !(dy > 0.0)) throw std::runtime_error("面元法的 DEM 像元尺寸无效");
-            // Geographic grids store pixel sizes in degrees; convert to metres with the local latitude so
-            // dz/dx is not inflated by ~1e5 (which would make every slope ~90 degrees).
-            const bool geographicGrid = gridIsGeographic(grid);
-            if (geographicGrid) log("地形辐射：DEM 为经纬度坐标，像元尺寸按纬度换算为米");
-            long long invalid = 0;
-            for (int row = 1; row < grid.height - 1; ++row) {
-                for (int column = 1; column < grid.width - 1; ++column) {
-                    const size_t p = static_cast<size_t>(row) * grid.width + column;
-                    double dxMetres = dx, dyMetres = dy;
-                    if (geographicGrid) {
-                        const double lat = latitude[p];
-                        if (!std::isfinite(lat) || std::abs(lat) >= 89.9) { ++invalid; continue; }
-                        dxMetres = dx * 111320.0 * std::cos(lat * kPi / 180.0);
-                        dyMetres = dy * 110540.0;
-                    }
-                    const double z1 = dem[p - grid.width - 1], z2 = dem[p - grid.width], z3 = dem[p - grid.width + 1];
-                    const double z4 = dem[p - 1], z6 = dem[p + 1];
-                    const double z7 = dem[p + grid.width - 1], z8 = dem[p + grid.width], z9 = dem[p + grid.width + 1];
-                    if (!(std::isfinite(z1) && std::isfinite(z2) && std::isfinite(z3) && std::isfinite(z4) &&
-                          std::isfinite(z6) && std::isfinite(z7) && std::isfinite(z8) && std::isfinite(z9))) {
-                        ++invalid;
-                        continue;
-                    }
-                    const double dzdx = ((z3 + 2 * z6 + z9) - (z1 + 2 * z4 + z7)) / (8.0 * dxMetres);
-                    const double dzds = ((z7 + 2 * z8 + z9) - (z1 + 2 * z2 + z3)) / (8.0 * dyMetres);
-                    terrainSlope[p] = static_cast<float>(std::atan(std::hypot(dzdx, dzds)) * 180.0 / kPi);
-                    double aspect = std::atan2(-dzdx, dzds) * 180.0 / kPi;
-                    if (aspect < 0.0) aspect += 360.0;
-                    terrainAspect[p] = static_cast<float>(aspect);
-                }
-            }
-            log("地形辐射：面元法，逐像元坡度/坡向（DEM）" + (invalid ? "，无效像元 " + std::to_string(invalid) : ""));
-            // FIX(2026-11-24 L5): the 3 x 3 Sobel stencil needs eight neighbours, so the outermost ring of the grid keeps
-            // slope 0 (flat). It used to be silent; it is now counted and reported.
-            long long ring = 0;   // ring pixels inside the processed region
-            for (int row = startRow; row < endRow; ++row)
-                for (int column = startColumn; column < endColumn; ++column)
-                    if (row == 0 || column == 0 || row == grid.height - 1 || column == grid.width - 1) ++ring;
-            if (ring) log("警告：面元法需要 8 邻域，栅格最外一圈的坡度保持 0（按平地处理），处理区域内有 " + std::to_string(ring) +
-                          " 个这样的像元；如需地形，请让 DEM 比研究区大一圈");
-        }
-    }
-
-    // Terrain of the thermal observation operator, shared by the imaging loop, the inversion and the assimilation.
-    // FIX(2026-11-21 S-1): built before the inversion (was after it) so the retrieval uses the same terrain operator.
-    TerrainFields terrainFields;
-    terrainFields.mode = config.terrainRadiation;
-    terrainFields.slope = &terrainSlope;
-    terrainFields.aspect = &terrainAspect;
+    // （terrainSlope / terrainAspect / terrainFields 已在步骤 5b 构造，供光学反演、EB、热红外反演、同化与成像共用。）
 
     PixelEbProducts ebProducts;
     if (eb) {
-        const PixelEbSpectra spectra{solarBins, leafRhoBins, leafTauBins, flatGroundBins, soilBins};
+        // 2026-12-15：附城市屋顶 / 墙面内置光谱的太阳加权宽带反照率（与光学同一光谱）。
+        const PixelEbSpectra spectra{solarBins, leafRhoBins, leafTauBins, flatGroundBins, soilBins, urbanRoofAlbedo, urbanWallAlbedo};
         // 城市能量平衡（T5）：像元的建筑参数（地类值，或运行配置给的逐像元栅格）与缓存的视角因子。
         const auto urbanBuildingAt = [&](size_t pixel, int code) {
             UrbanBuilding building = urbanSpecs[code] ? urbanSpecs[code]->building : UrbanBuilding{};
@@ -1200,17 +1417,30 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                  &canopyStructures, &rowTables, urbanClasses.empty() ? nullptr : &urbanSpecs,
                                  urbanBuildingAt, urbanExchangeAt, coneClasses.empty() ? nullptr : &coneEnergyShapes,
                                 leafKey.empty() ? nullptr : &leafKey, vcmaxRaster.empty() ? nullptr : &vcmaxRaster,
-                                heightRaster.empty() ? nullptr : &heightRaster}, components);
+                                heightRaster.empty() ? nullptr : &heightRaster,
+                                 // 2026-12-12 像元 EB 的 GPU 版本：同化或生态碳水通量输出开启时 EB 走 CPU（保持同化重解与 GPP/NPP/ET 完整输出）。
+                                 (config.assimilation.enabled() || config.outputEcoFluxes) ? 0
+                                     : options.backend == stream_engine::Backend::Gpu ? 2
+                                     : options.backend == stream_engine::Backend::Auto ? 1 : 0}, components);
         if (ebProducts.convergenceStatus == stream_engine::EnergyConvergence::Aborted) {
             writePixelEbAbortedReport(config, ebProducts);
             return stream_engine::kEnergyConvergenceAbortExit;
         }
     } else if (needComponents) {
         components = readPixelRtTemperatures(config, grid);
+    } else if (config.radarEnabled) {
+        // 主动微波只在开阔水体（Klein & Swift 介电）用到水温：RT 给了组分温度就读取，保证与是否同时开热红外无关；
+        // 读不到时不中止，水体按 293.15 K 计算并写 warning（健壮优先）。
+        try {
+            components = readPixelRtTemperatures(config, grid);
+        } catch (const std::exception& error) {
+            for (auto& band : components) band.clear();
+            addRunWarning(std::string("主动微波：未能读取组分温度（") + error.what() + "），开阔水体按 293.15 K 计算后向散射");
+        }
     }
     // 组分温度有效性：须为 K。2026-12-05 健壮优先：-90…90 之间的值几乎必然是 ℃（地表不可能是几十 K），
     // 换算为 K 并计数告警；其余不在 150–400 K 内（2026-12-08 参数统一，原 100–400，与服务端、反演搜索域相同）的值置为 NaN 并计数告警（原先静默置 NaN，产品为空也报“完成”）。
-    if (needComponents) {
+    if (needComponents || !components[0].empty()) {
         long long celsius = 0, rejected = 0, finite = 0;
         for (auto& band : components)
             for (auto& value : band) {
@@ -1284,6 +1514,78 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     std::vector<std::vector<float>> optical(config.opticalBands.size(), std::vector<float>(config.opticalEnabled ? pixels : 0, kNaN));
     std::vector<std::vector<float>> brightness(config.thermalBands.size(), std::vector<float>(config.thermalEnabled ? pixels : 0, kNaN));
     std::vector<std::vector<float>> surfaceTemperature(config.thermalBands.size(), std::vector<float>(config.thermalEnabled ? pixels : 0, kNaN));
+    std::vector<std::vector<float>> mwBrightness(config.microwaveEnabled ? 2 * config.microwaveBands.size() : 0,
+                                                 std::vector<float>(config.microwaveEnabled ? pixels : 0, kNaN));
+    std::vector<std::vector<float>> mwEmissivity(config.microwaveEnabled ? 2 * config.microwaveBands.size() : 0,
+                                                 std::vector<float>(config.microwaveEnabled ? pixels : 0, kNaN));
+    std::vector<float> mwClayRaster, mwRmsRaster, mwCorrRaster;
+    if (config.microwaveEnabled) {
+        if (config.microwaveClay.fromFile()) mwClayRaster = fieldRaster(config.microwaveClay, grid, "微波土壤黏粒比例", 0, false);
+        if (config.microwaveRms.fromFile()) mwRmsRaster = fieldRaster(config.microwaveRms, grid, "微波表面均方根高度", 0, false);
+        if (config.microwaveCorr.fromFile()) mwCorrRaster = fieldRaster(config.microwaveCorr, grid, "微波相关长度", 0, false);
+        std::string interpList;
+        for (const auto& band : config.microwaveBands) {
+            bool interpolated = false;
+            microwaveQhnQ(band.frequencyGHz, band.qOverride, &interpolated);
+            if (interpolated)
+                interpList += (interpList.empty() ? "" : "、") + band.name + "(" + format(band.frequencyGHz, 2) + " GHz)";
+        }
+        if (!interpList.empty())
+            addRunWarning("微波波段 " + interpList + " 不在 L/C/X 三锚点（1.41/6.925/10.65 GHz ±0.5 GHz）窗口内，Q/H/N 极化混合系数按三锚点插值/钳位计算");
+    }
+    std::vector<std::vector<float>> sarBackscatterDb(config.radarEnabled ? 3 * config.radarBands.size() : 0,
+                                                     std::vector<float>(config.radarEnabled ? pixels : 0, kNaN));
+    std::vector<float> radarRmsRaster;
+    if (config.radarEnabled && config.radarRms.fromFile())
+        radarRmsRaster = fieldRaster(config.radarRms, grid, "主动微波表面均方根高度", 0, false);
+    // 2026-12-15 微波大气（随 atmosphere.enabled，与光学同一 model / waterVapor / sensorAltitude）：
+    // 未显式给出时，地面海拔取场景平均 DEM，EB 的近地面气温/气压取过境 ERA5 场景均值；每波段按天顶角预制查找表。
+    std::vector<MicrowaveAtmosphereBand> mwAtmosphere, sarAtmosphere;
+    std::vector<std::vector<float>> mwToa, sarToaDb;
+    if ((config.microwaveEnabled || config.radarEnabled) && config.microwaveAtmosphere.enabled) {
+        MicrowaveAtmosphereConfig mwa = config.microwaveAtmosphere;
+        const auto sceneMean = [](const std::vector<float>& values, double lo, double hi) {
+            double sum = 0.0; long long n = 0;
+            for (float v : values) if (std::isfinite(v) && v >= lo && v <= hi) { sum += v; ++n; }
+            return n ? sum / static_cast<double>(n) : std::numeric_limits<double>::quiet_NaN();
+        };
+        if (!config.microwaveAtmosphereAltitudeGiven) {
+            const double meanDem = sceneMean(dem, -500.0, 8000.0);
+            if (std::isfinite(meanDem)) mwa.surfaceAltitudeM = meanDem;
+        }
+        if (eb) {
+            if (!config.microwaveAtmosphereTemperatureGiven && kPixelEbAirTemperatureBand < ebProducts.forcing.size())
+                mwa.surfaceTemperatureK = sceneMean(ebProducts.forcing[kPixelEbAirTemperatureBand], 180.0, 340.0);
+            if (!config.microwaveAtmospherePressureGiven && kPixelEbPressureBand < ebProducts.forcing.size())
+                mwa.surfacePressureHpa = sceneMean(ebProducts.forcing[kPixelEbPressureBand], 300.0, 1100.0);
+        }
+        if (config.microwaveEnabled) {
+            std::vector<double> freqs;
+            for (const auto& b : config.microwaveBands) freqs.push_back(b.frequencyGHz);
+            mwAtmosphere = buildMicrowaveAtmosphere(mwa, freqs);
+            mwToa.assign(2 * config.microwaveBands.size(), std::vector<float>(pixels, kNaN));
+            std::string opaque;
+            for (size_t b = 0; b < mwAtmosphere.size(); ++b) {
+                const double f = config.microwaveBands[b].frequencyGHz;
+                if (mwAtmosphere[b].zenithOpticalDepth() > 3.0 || (f >= 50.0 && f <= 70.0))
+                    opaque += (opaque.empty() ? "" : "、") + config.microwaveBands[b].name;
+            }
+            if (!opaque.empty())
+                addRunWarning("微波大气：波段 " + opaque + " 位于 50–70 GHz 氧气吸收带或天顶光学厚度 > 3，"
+                              "氧气 60 GHz 复合线按单线近似（吸收偏低），TOA 亮温仅作近似参考");
+        }
+        if (config.radarEnabled) {
+            std::vector<double> freqs;
+            for (const auto& b : config.radarBands) freqs.push_back(b.frequencyGHz);
+            sarAtmosphere = buildMicrowaveAtmosphere(mwa, freqs);
+            sarToaDb.assign(3 * config.radarBands.size(), std::vector<float>(pixels, kNaN));
+        }
+        log("微波大气：模式 " + mwa.model + "，水汽 " + format(mwa.waterVapor, 2) + " g/cm²，云液水 " +
+            format(mwa.cloudLiquidWater, 2) + " kg/m²，地面海拔 " + format(mwa.surfaceAltitudeM, 0) + " m，近地面气温 " +
+            (std::isfinite(mwa.surfaceTemperatureK) ? format(mwa.surfaceTemperatureK, 1) + " K" : std::string("模式缺省")) +
+            "，地面气压 " + (std::isfinite(mwa.surfacePressureHpa) ? format(mwa.surfacePressureHpa, 1) + " hPa" : std::string("按海拔")) +
+            "，传感器高度 " + format(mwa.sensorAltitudeM, 0) + " m");
+    }
     std::vector<std::vector<float>> solar(2, std::vector<float>(pixels, kNaN));
     // One Hapke directional-emissivity table pair per soil class: dry anchor and saturation anchor.
     std::map<int, MoistureSoilEmissivity> soilEmissivityTables;
@@ -1316,12 +1618,17 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     bool inversionRan = false;
     std::array<std::vector<float>, 4> ebComponents;  // EB solution kept for components.tif when LSCT replaces it
     if (config.inversion.enabled()) {
+        if (config.atmosphere.enabled)
+            addRunWarning("LST/LSCT 反演观测算子为冠层顶（TOC）口径，输入热红外观测须已完成大气校正（atmosphere.enabled 仅作用于正向 TOA 输出）");
         const InversionInputs inputs{config, classes, grid, type, lai, vza, vaa, latitude, longitude, dem, soilMoisture,
                                      soilEmissivityTables, startRow, endRow, startColumn, endColumn, overpass,
                                      inversionStart, inversionSpan, skyLongwave.empty() ? nullptr : &skyLongwave,
                                      skyFromObservations && config.skySource == ImageConfig::SkySource::Auto,
                                      &terrainFields,  // FIX(2026-11-21 S-1)
-                                     skyAirTemperature.empty() ? nullptr : &skyAirTemperature};  // 2026-12-09 决定 #5
+                                     skyAirTemperature.empty() ? nullptr : &skyAirTemperature,  // 2026-12-09 决定 #5
+                                     structuredClasses.empty() ? nullptr : &canopyStructures,
+                                     rowTables.empty() ? nullptr : &rowTables,
+                                     coneClasses.empty() ? nullptr : &coneTerrains};
         // 2026-12-01 健壮优先：反演整段失败（观测读不到、波段数不符等）不中止整次运行，按“未反演”继续输出背景/正向结果，
         // 并在 warnings 与 inversion.skipped 里标注。
         // Robust-first: a failing retrieval stage is skipped (background / forward products are still written) and flagged.
@@ -1355,6 +1662,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     std::vector<double> thermalWavelengths;
     for (const auto& band : config.thermalBands) thermalWavelengths.push_back(band.center);
     if (assimilate) {
+        if (config.atmosphere.enabled)
+            addRunWarning("同化观测算子为冠层顶（TOC）口径，输入观测须已完成大气校正（atmosphere.enabled 仅作用于正向 TOA 输出）");
         const AssimilationInputs inputs{config, classes, grid, type, lai, vza, vaa, latitude, longitude, dem, soilMoisture,
                                         eb ? &ebProducts.diffuseFraction : nullptr,
                                         eb ? &ebProducts.forcing[kPixelEbShortwaveBand] : nullptr,
@@ -1362,7 +1671,13 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                         soilBandReflectance, startRow, endRow, startColumn, endColumn, overpass, eb,
                                         ebProducts.solver, assimilationStart, assimilationSpan,
                                         skyLongwave.empty() ? nullptr : &skyLongwave,
-                                        skyAirTemperature.empty() ? nullptr : &skyAirTemperature};  // 2026-12-09 决定 #5
+                                        skyAirTemperature.empty() ? nullptr : &skyAirTemperature,  // 2026-12-09 决定 #5
+                                        vcmaxRaster.empty() ? nullptr : &vcmaxRaster,  // A3-3：逐像元 Vcmax 传给 EB 同化
+                                        &classGroundBandReflectance,  // 2026-12-15：光学观测算子与正向同一地面光谱
+                                        leafKey.empty() ? nullptr : &leafKey,  // 2026-12-16：逐像元叶片光谱键
+                                        structuredClasses.empty() ? nullptr : &canopyStructures,
+                                        rowTables.empty() ? nullptr : &rowTables,
+                                        coneClasses.empty() ? nullptr : &coneTerrains};
         // 2026-12-01 健壮优先：同化整段失败（观测文件缺失/波段数不符/协方差栅格有误等）不中止整次运行，
         // 退回背景场正向模拟并输出，在 warnings 与 assimilation.skipped 里标注；runMode 记为 simulation。
         // Robust-first: a failing assimilation stage falls back to the background simulation, flagged as skipped.
@@ -1391,6 +1706,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     // 步骤 11：逐像元成像（按行并行）。进度区间 [imageStart, 90]。每个像元：检查输入 → 太阳位置 →
     //          光学方向反射率（canopyReflectance）→ 热红外亮温与表面温度（thermalPixel）。
     long long invalidInput = 0, invalidType = 0, waterPixels = 0, nightPixels = 0, opticalPixels = 0, thermalPixels = 0, thermalFailed = 0, solarFailed = 0;
+    long long microwavePixels = 0, microwaveFailed = 0, microwaveAngleExceed = 0;
+    long long radarPixels = 0, radarFailed = 0, radarAngleExceed = 0;
     long long structuredPixels = 0;  // 按垄行 / 树冠成像的像元数（2026-12-06）
     long long urbanPixels = 0, urbanInvalid = 0;  // 按城市模型成像的像元、逐像元建筑参数无效的像元（T4）
     std::vector<std::vector<float>> urbanBands(urbanClasses.empty() ? 0 : kUrbanComponents,
@@ -1403,20 +1720,232 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     progress(imageStart, "逐像元成像");
     ParallelError errorsImaging;
     const int columnCount = endColumn - startColumn;
-    constexpr int maxTilePixels = 65536;
-    const int columnsPerTile = gpuThermal ? std::max(1, std::min(columnCount, maxTilePixels)) : std::max(1, columnCount);
-    const int rowsPerTile = gpuThermal ? maxTilePixels / columnsPerTile : std::max(1, rowCount);
+    // GPU 成像设备（2026-12-11）：gpu 显式请求总是尝试；auto 在场景小到 CPU 预计很快时直接用 CPU（GPU 设备初始化约 0.2 s
+    // 抵消不了收益）。估计：均质像元单线程约 18 µs（光学 4 波段 + 热红外 1 波段，survey-pixelrt 实测），按 OpenMP 线程数折算。
+    if (gpuRequested) {
+        std::string reason;
+#ifdef _OPENMP
+        const double cpuThreads = std::max(1, omp_get_max_threads());
+#else
+        const double cpuThreads = 1.0;
+#endif
+        const double regionPixels = static_cast<double>(rowCount) * std::max(0, columnCount);
+        // 2026-12-15：18 µs 是 4 个光学波段的实测；高光谱时按 max(1, 光学波段数 / 4) 加权（把整像元耗时按波段线性放大，
+        // 是保守上界——几何前置每像元只算一次；高光谱单像元耗时未单独实测），避免把大波段数的小场景误判为“CPU 很快”。
+        const double bandFactor = config.opticalEnabled
+            ? std::max(1.0, static_cast<double>(config.opticalBands.size()) / 4.0) : 1.0;
+        const double cpuEstimate = regionPixels * 18e-6 * bandFactor / cpuThreads;
+        if (!config.thermalEnabled && !config.opticalEnabled) reason = "没有光学或热红外波段需要成像";
+        else if (config.inversion.enabled() || config.assimilation.enabled()) reason = "反演或同化运行不使用（观测算子须与 CPU 重解一致）";
+        else if (options.backend == stream_engine::Backend::Auto && cpuEstimate < 0.25)
+            reason = "场景较小（CPU 预计 " + format(cpuEstimate, 2) + " s），auto 直接用 CPU";
+        else {
+            try {
+                const auto gpuInitStart = std::chrono::steady_clock::now();
+                gpuImaging = std::make_unique<PixelVulkan>();
+                gpuInitSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - gpuInitStart).count();
+                log("GPU 成像设备：" + gpuImaging->deviceName() + "（逐像元物理在 GPU 上算：均质、垄行 / 树冠、城市、统计锥）");
+            } catch (const std::exception& error) {
+                reason = error.what();
+            }
+        }
+        if (!gpuImaging) {
+            const std::string message = "GPU 成像不用（" + reason + "），改用 CPU 计算";
+            if (options.backend == stream_engine::Backend::Gpu) addRunWarning(message);   // 同时写 stdout
+            else log(message);
+        }
+    }    // GPU 成像的查找表（每次运行一次）：256 个地类参数、Hapke 表（干/湿）、叶片与土壤/非植被地表波段光谱（键 → 稠密槽）。
+    std::vector<int> leafSlotOf, soilSlotOf(kMoistureSteps + 1, -1);
+    std::array<int, 256> classGroundSlotOf;
+    classGroundSlotOf.fill(-1);
+    std::array<int, 256> urbanExchangeSlot;
+    urbanExchangeSlot.fill(-1);
+    std::array<int, 256> coneSlotOf;  // 统计锥群表槽；−1 = 该地类的锥像元留在 CPU（没有锥、锥类超过 4 个或没有 GPU）
+    coneSlotOf.fill(-1);
+    bool coneOnCpu = false;
+    // 各像元路径的 GPU 管线是否可用（编译失败或超时的路径交 CPU，其余仍在 GPU）。
+    bool gpuStructuredOk = false, gpuUrbanOk = false, partialCpu = false;
+    if (gpuImaging) {
+        try {
+            PixelGpuTables tables;
+            tables.opticalBands = static_cast<std::uint32_t>(config.opticalBands.size());
+            tables.classes.resize(256);
+            std::map<int, int> hapkeSlot;
+            for (const auto& [code, table] : soilEmissivityTables) {
+                hapkeSlot[code] = static_cast<int>(hapkeSlot.size());
+                for (const auto* half : {&table.dry, &table.wet})
+                    for (const double value : half->values()) tables.hapke.push_back(static_cast<float>(value));
+            }
+            for (int code = 0; code < 256; ++code) {
+                const auto& entry = classes.classes[code];
+                PixelGpuClass& k = tables.classes[code];
+                // 与 setThermalMaterial 相同的取值规则（thermal_view.cpp）。
+                k.hotspot = static_cast<float>(entry.canopy.hotspot);
+                k.leafEmissivity = static_cast<float>(std::clamp(1.0 - entry.leaf.reflTir - entry.leaf.transTir, 0.01, 1.0));
+                k.soilFixed = static_cast<float>(std::clamp(static_cast<double>(entry.ground.emissivity), 0.01, 1.0));
+                k.soilWet = static_cast<float>(config.soilEmissivityWet);
+                k.groundReflectance = static_cast<float>(entry.groundReflectance);
+                k.soil = entry.groundKind == GroundKind::Soil ? 1 : 0;
+                const auto slot = hapkeSlot.find(code);
+                k.hapkeSlot = config.hapkeSoilEmissivity && k.soil && slot != hapkeSlot.end() ? slot->second : -1;
+                k.groundFlat = entry.groundKind == GroundKind::Flat ? 1 : 0;
+                k.reference = config.referenceSurfaceTemperature ? 1 : 0;
+            }
+            int maxKey = 0;
+            for (const auto& item : leafBandReflectance) maxKey = std::max(maxKey, item.first);
+            leafSlotOf.assign(static_cast<size_t>(maxKey) + 1, -1);
+            for (const auto& [key, values] : leafBandReflectance) {
+                const auto transmittance = leafBandTransmittance.find(key);
+                if (transmittance == leafBandTransmittance.end() || values.size() != config.opticalBands.size()) continue;
+                leafSlotOf[key] = static_cast<int>(tables.leafReflectance.size() / std::max<size_t>(1, config.opticalBands.size()));
+                for (size_t band = 0; band < values.size(); ++band) {
+                    tables.leafReflectance.push_back(static_cast<float>(values[band]));
+                    tables.leafTransmittance.push_back(static_cast<float>(transmittance->second[band]));
+                }
+            }
+            for (int step = 0; step <= kMoistureSteps; ++step) {
+                if (soilBandReflectance[step].size() != config.opticalBands.size() || config.opticalBands.empty()) continue;
+                soilSlotOf[step] = static_cast<int>(tables.soilBands.size() / config.opticalBands.size());
+                for (const double value : soilBandReflectance[step]) tables.soilBands.push_back(static_cast<float>(value));
+            }
+            for (int code = 0; code < 256; ++code) {
+                if (classGroundBandReflectance[code].size() != config.opticalBands.size() || config.opticalBands.empty()) continue;
+                classGroundSlotOf[code] = static_cast<int>(tables.soilBands.size() / config.opticalBands.size());
+                for (const double value : classGroundBandReflectance[code]) tables.soilBands.push_back(static_cast<float>(value));
+            }
+            for (const double wavelength : thermalWavelengths) tables.thermalWavelengths.push_back(static_cast<float>(wavelength));
+            // 垄行 / 树冠：每个地类的冠层结构；垄行的半球间隙表（RowHemisphere，与 CPU 同一张）。
+            tables.structures.resize(256);
+            for (int code = 0; code < 256; ++code) {
+                const pxd::PxStructure s = pixelStructure(canopyStructures[code]);
+                PixelGpuStructure& g = tables.structures[code];
+                g.kind = s.kind;
+                g.rowWidth = static_cast<float>(s.rowWidth);
+                g.rowBlank = static_cast<float>(s.rowBlank);
+                g.rowHeight = static_cast<float>(s.rowHeight);
+                g.rowAzimuth = static_cast<float>(s.rowAzimuth);
+                g.crownDensity = static_cast<float>(s.crownDensity);
+                g.crownVertical = static_cast<float>(s.crownVertical);
+                g.crownHorizontal = static_cast<float>(s.crownHorizontal);
+                g.crownBase = static_cast<float>(s.crownBase);
+                const auto table = rowTables.find(code);
+                if (table != rowTables.end() && table->second.ready()) {
+                    g.rowTableSlot = static_cast<int>(tables.rowTables.size() / (2 * 401));
+                    for (const auto* values : {&table->second.coveredTable(), &table->second.openedTable()})
+                        for (const double value : *values) tables.rowTables.push_back(static_cast<float>(value));
+                }
+            }
+            // 城市：每个地类的墙 / 屋顶 / 街道发射率与各光学波段反射率（街道缺省 NaN = 像元地面值），按地类缓存的视角因子。
+            const size_t bandsN = config.opticalBands.size();
+            tables.urbanClasses.assign(256 * (4 + 3 * bandsN), std::numeric_limits<float>::quiet_NaN());
+            for (const int code : urbanClasses) {
+                const UrbanSpec& spec = *urbanSpecs[code];
+                const auto& entry = classes.classes[code];
+                float* u = tables.urbanClasses.data() + static_cast<size_t>(code) * (4 + 3 * bandsN);
+                u[0] = static_cast<float>(spec.wallEmissivity);
+                u[1] = static_cast<float>(spec.roofEmissivity);
+                u[2] = static_cast<float>(spec.streetEmissivity > 0.0 ? spec.streetEmissivity
+                                                                      : std::clamp(static_cast<double>(entry.ground.emissivity), 0.01, 1.0));
+                u[3] = 0.0f;
+                for (size_t band = 0; band < bandsN; ++band) {
+                    // 2026-12-15：未手填时取内置物理光谱 UrbanRoof / UrbanWall 的波段值（与 CPU 同一张表）。
+                    u[4 + band] = static_cast<float>(UrbanSpec::at(spec.roofReflectance, band, bandsN, urbanRoofBands, 0.2));
+                    u[4 + bandsN + band] = static_cast<float>(UrbanSpec::at(spec.wallReflectance, band, bandsN, urbanWallBands, 0.25));
+                    u[4 + 2 * bandsN + band] = spec.streetReflectance.empty() ? std::numeric_limits<float>::quiet_NaN()
+                        : static_cast<float>(UrbanSpec::at(spec.streetReflectance, band, bandsN, 0.0));
+                }
+            }
+            for (const auto& [code, exchange] : urbanExchanges) {
+                urbanExchangeSlot[code] = static_cast<int>(tables.urbanExchanges.size() / 35);
+                for (int i = 0; i < 5; ++i)
+                    for (int j = 0; j < 5; ++j) tables.urbanExchanges.push_back(static_cast<float>(exchange.matrix[i][j]));
+                for (int i = 0; i < 5; ++i) tables.urbanExchanges.push_back(static_cast<float>(exchange.sky[i]));
+                for (int k = 0; k < 4; ++k) tables.urbanExchanges.push_back(static_cast<float>(exchange.wallAreas[k]));
+                tables.urbanExchanges.push_back(exchange.ok ? 1.0f : 0.0f);
+            }
+            // 统计锥：每个不同的锥群打包一次（同一锥群可被多个地类共用）；锥类超过 4 个的地类留在 CPU。
+            {
+                std::map<const ConeTerrain*, int> packedCones;
+                std::vector<double> packed;
+                for (int code = 0; code < 256; ++code) {
+                    const ConeTerrain* terrain = coneTerrains[code];
+                    if (!terrain || !typeUsed[code]) continue;
+                    auto found = packedCones.find(terrain);
+                    if (found == packedCones.end()) {
+                        int slot = -1;
+                        if (packConeTerrain(*terrain, packed)) {
+                            slot = static_cast<int>(tables.coneData.size() / PX_CONE_STRIDE_FOR(kGpuConeShapes));
+                            for (const double value : packed) tables.coneData.push_back(static_cast<float>(value));
+                        }
+                        found = packedCones.emplace(terrain, slot).first;
+                    }
+                    coneSlotOf[code] = found->second;
+                    tables.structures[code].coneSlot = found->second;
+                    if (found->second >= 0) tables.kernelMask |= 8u;
+                    else coneOnCpu = true;
+                }
+                if (coneOnCpu) log("统计锥：锥类超过 4 个的地类在 CPU 上成像（GPU 核的锥群表最多 4 类锥）");
+            }
+            for (int code = 0; code < 256; ++code)
+                if (typeUsed[code] && canopyStructures[code].structured()) tables.kernelMask |= 2u;
+            if (!urbanClasses.empty()) tables.kernelMask |= 4u;
+            gpuImaging->setTables(tables);
+            gpuStructuredOk = gpuImaging->kernelAvailable(1);
+            gpuUrbanOk = gpuImaging->kernelAvailable(2);
+            const char* pathNames[4] = {"均质冠层", "垄行 / 树冠", "城市", "统计锥"};
+            for (int kernel = 1; kernel < 4; ++kernel) {
+                if (!(tables.kernelMask & (1u << kernel)) || gpuImaging->kernelAvailable(kernel)) continue;
+                partialCpu = true;
+                const std::string message = std::string(pathNames[kernel]) + "像元的 GPU 管线不可用（" + gpuImaging->kernelFailure(kernel) +
+                                            "），这些像元改在 CPU 上成像，其余像元仍在 GPU";
+                if (options.backend == stream_engine::Backend::Gpu) addRunWarning(message);
+                else log(message);
+            }
+            if (!gpuImaging->kernelAvailable(3) && (tables.kernelMask & 8u)) {
+                coneSlotOf.fill(-1);
+                coneOnCpu = true;
+            }
+        } catch (const std::exception& error) {
+            const std::string message = std::string("GPU 成像查找表上传失败（") + error.what() + "），改用 CPU 计算";
+            if (options.backend == stream_engine::Backend::Gpu) addRunWarning(message);
+            else log(message);
+            gpuFallback = error.what();
+            gpuImaging.reset();
+        }
+    }
+    long long gpuPixels = 0;  // 在 GPU 上成像的像元（光学或热红外任一）
+    // 一个分块的计数（GPU 中途失败时该分块整体用 CPU 重做，计数只在分块成功后并入）。
+    struct TileCounts {
+        long long invalidInput = 0, invalidType = 0, waterPixels = 0, nightPixels = 0, opticalPixels = 0, thermalPixels = 0,
+                  thermalFailed = 0, microwavePixels = 0, microwaveFailed = 0, microwaveAngleExceed = 0,
+                  radarPixels = 0, radarFailed = 0, radarAngleExceed = 0,
+                  solarFailed = 0, structuredPixels = 0, urbanPixels = 0, urbanInvalid = 0, conePixels = 0,
+                  gpuPixels = 0;
+    };
+    struct GpuTileFailure : std::runtime_error { using std::runtime_error::runtime_error; };
+    // 2026-12-14：高光谱（最多 512 波段）按波段数自适应分块，单块 GPU 读回缓冲控制在 ~64 MB 以内，避免大场景 OOM。
+    const size_t bandBudget = std::max<size_t>(1, std::max(config.opticalBands.size(), config.thermalBands.size()));
+    const int maxTilePixels = gpuImaging
+        ? std::clamp(static_cast<int>((16u << 20) / bandBudget), 4096, 1 << 20)
+        : 65536;
+    const int columnsPerTile = gpuImaging ? std::max(1, std::min(columnCount, maxTilePixels)) : std::max(1, columnCount);
+    const int rowsPerTile = gpuImaging ? std::max(1, maxTilePixels / columnsPerTile) : std::max(1, rowCount);
     const int tileRows = rowCount > 0 ? 1 + (rowCount - 1) / rowsPerTile : 0;
     const int tileColumns = columnCount > 0 ? 1 + (columnCount - 1) / columnsPerTile : 0;
     const long long tileCount = static_cast<long long>(tileRows) * tileColumns;
-    for (long long tile = 0; tile < tileCount; ++tile) {
+    const auto processTile = [&](long long tile, bool useGpu) -> TileCounts {
+        long long invalidInput = 0, invalidType = 0, waterPixels = 0, nightPixels = 0, opticalPixels = 0, thermalPixels = 0,
+                  thermalFailed = 0, microwavePixels = 0, microwaveFailed = 0, microwaveAngleExceed = 0,
+                  radarPixels = 0, radarFailed = 0, radarAngleExceed = 0,
+                  solarFailed = 0, structuredPixels = 0, urbanPixels = 0, urbanInvalid = 0, conePixels = 0;
         const int rowStart = startRow + static_cast<int>(tile / tileColumns) * rowsPerTile;
         const int columnStart = startColumn + static_cast<int>(tile % tileColumns) * columnsPerTile;
         const int rowEnd = rowStart + std::min(rowsPerTile, endRow - rowStart);
         const int columnEnd = columnStart + std::min(columnsPerTile, endColumn - columnStart);
         const std::size_t tileWidth = columnEnd - columnStart;
-        std::vector<ThermalVulkanSample> thermalSamples(gpuThermal ? tileWidth * (rowEnd - rowStart) : 0);
-        #pragma omp parallel for schedule(dynamic, 4) reduction(+:invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed, solarFailed, structuredPixels, urbanPixels, urbanInvalid, conePixels)
+        std::vector<PixelGpuRecord> gpuRecords(useGpu ? tileWidth * (rowEnd - rowStart) : 0);
+        std::vector<PixelGpuUrbanRecord> gpuUrban(useGpu && !urbanClasses.empty() ? gpuRecords.size() : 0);
+        #pragma omp parallel for schedule(dynamic, 4) reduction(+:invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed, microwavePixels, microwaveFailed, microwaveAngleExceed, radarPixels, radarFailed, radarAngleExceed, solarFailed, structuredPixels, urbanPixels, urbanInvalid, conePixels)
         for (int row = rowStart; row < rowEnd; ++row) {
             if (errorsImaging.failed()) continue;
             try {
@@ -1429,6 +1958,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 float leafArea = imagingLai[pixel];  // analysed LAI when the assimilation controls it
                 // FIX(2026-11-24 M1): water / fill pixels do not use LAI, so an invalid value there is no input error.
                 if (entry->surface != SurfaceKind::Vegetation && !validLai(leafArea)) leafArea = 0.0f;
+                // 2026-12-15：水体不带冠层。常数 LAI 或岸线混合 LAI 在水体上为正时，CPU 光学直接取水体光谱、GPU 却在水面上
+                // 叠一层叶片反射/透射为 0 的冠层（差一个量级）；在这里统一置 0，光学、热红外的 CPU/GPU 路径都按无冠层水面。
+                if (entry->surface == SurfaceKind::Water) leafArea = 0.0f;
                 if (!image::validPixelLocation(latitude[pixel], longitude[pixel]) || !std::isfinite(viewZenith) || viewZenith < 0 || viewZenith >= 90 || !std::isfinite(viewAzimuth) ||
                     viewAzimuth < -360 || viewAzimuth > 360 || !validLai(leafArea)) { ++invalidInput; continue; }
                 // 2026-12-08 公式统一（规范 §1.20）：SPA 折射；EB 时 p、T 取过境时刻的气象强迫（与 EB 过境节点同一太阳），
@@ -1439,6 +1971,12 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 };
                 const Sun sun = solarPosition(overpass, latitude[pixel], longitude[pixel], dem[pixel], ebForcingAt(kPixelEbPressureBand),
                                               ebForcingAt(kPixelEbAirTemperatureBand) - 273.15);
+                // 2026-12-15 微波海面风速：显式给出 waterWindMs 时用配置值；否则 EB 取过境 ERA5 风速，RT 取缺省 4 m s⁻¹。
+                const auto waterWindAt = [&](bool explicitWind, double configured) {
+                    if (explicitWind) return configured;
+                    const double w = ebForcingAt(kPixelEbWindBand);
+                    return std::isfinite(w) && w >= 0.0 && w <= 60.0 ? w : configured;
+                };
                 if (!sun.ok) { ++solarFailed; continue; }
                 const double sza = sun.zenith, saa = sun.azimuth;
                 solar[0][pixel] = static_cast<float>(sza);
@@ -1490,7 +2028,11 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         if (cached != urbanExchanges.end()) urbanExchange = &cached->second;
                         else if (!building.empty()) { pixelExchange = urbanWallExchange(building, 0.0); urbanExchange = &pixelExchange; }
                         // 8 组分温度：temperature.urban 给出的值优先，其余由 4 组分映射。
-                        const std::array<double, 4> four{components[0][pixel], components[1][pixel], components[2][pixel], components[3][pixel]};
+                        // 只开光学（needComponents 为假）时 components 为空，按 NaN 兜底避免越界崩溃。
+                        const auto componentAt = [&](int k) -> double {
+                            return components[k].size() == pixels ? static_cast<double>(components[k][pixel]) : kNaN;
+                        };
+                        const std::array<double, 4> four{componentAt(0), componentAt(1), componentAt(2), componentAt(3)};
                         urbanTemperatures = urbanFromFour(four);
                         for (int k = 0; k < kUrbanComponents; ++k)
                             if (!urbanTemperatureInput[k].empty() && std::isfinite(urbanTemperatureInput[k][pixel]))
@@ -1510,6 +2052,37 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 if (coneStructure && coneStructure->kind == CanopyKind::Row)
                     if (const auto table = rowTables.find(code); table != rowTables.end()) coneTable = &table->second;
                 if (cone) ++conePixels;
+                // GPU 成像（均质冠层像元）：本像元的输入写进记录，物理在分块末尾一次 dispatch；其余路径照常在 CPU 上算。
+                const size_t recordIndex = static_cast<size_t>(row - rowStart) * tileWidth + (column - columnStart);
+                // 每类像元交给对应的管线；该管线不可用（编译失败或超时）时留在 CPU。
+                const bool gpuPath = cone ? coneSlotOf[code] >= 0 : urban ? gpuUrbanOk : (!structure || gpuStructuredOk);
+                PixelGpuRecord* record = useGpu && gpuPath ? &gpuRecords[recordIndex] : nullptr;
+                if (record) {
+                    // bit3：垄行 / 树冠（GPU 上按结构化闭合，垄行半球间隙查同一张表）；bit4：城市（附加数据在 gpuUrban 同下标）；
+                    // bit5：统计锥（锥群表槽在地类结构的 coneSlot）。
+                    record->flags = (structure ? 8u : 0u) | (urban ? 16u : 0u) | (cone ? 32u : 0u);
+                    if (urban) {
+                        PixelGpuUrbanRecord& u = gpuUrban[recordIndex];
+                        u.length = static_cast<float>(building.length);
+                        u.width = static_cast<float>(building.width);
+                        u.height = static_cast<float>(building.height);
+                        u.density = static_cast<float>(building.density);
+                        u.azimuth = static_cast<float>(building.azimuth);
+                        u.exchangeSlot = urbanExchange && urbanExchange != &pixelExchange ? urbanExchangeSlot[code] : -1;
+                        for (int k = 0; k < kUrbanComponents; ++k) u.temperatures[k] = static_cast<float>(urbanTemperatures[k]);
+                    }
+                    record->classSlot = code;
+                    record->lai = leafArea;
+                    record->sza = static_cast<float>(sza);
+                    record->saa = static_cast<float>(saa);
+                    record->vza = viewZenith;
+                    record->vaa = viewAzimuth;
+                    // 局地坡面（单坡 / DEM 面元；平地或统计锥为 NaN）：热红外的局地几何与垄行 / 树冠光学的坡面闭合共用。
+                    const bool tilted = (terrainFields.mode == TerrainRadiation::Facet || terrainFields.mode == TerrainRadiation::Single) &&
+                        terrainFields.slope && !terrainFields.slope->empty() && terrainFields.aspect && !terrainFields.aspect->empty();
+                    record->slope = tilted ? (*terrainFields.slope)[pixel] : std::numeric_limits<float>::quiet_NaN();
+                    record->aspect = tilted ? (*terrainFields.aspect)[pixel] : std::numeric_limits<float>::quiet_NaN();
+                }
 
                 if (config.opticalEnabled) {
                     const float moisture = soilMoisture[pixel];
@@ -1536,31 +2109,68 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         opticalScene.structure = structure;
                         opticalScene.structureNodes = &structureNodes;
                     }
-                    // 光学：水体/填充类不成像（只计数）；太阳在地平线以下的像元光学记为空值；土壤像元须有有效含水量。
-                    if (waterOrFill) ++waterPixels;
+                    // 光学：填充类跳过；水体在 nonVegetationSpectra 开启时按水体物理光谱成像（否则跳过）；
+                    // 太阳在地平线以下的像元光学记为空值；土壤像元须有有效含水量。
+                    const bool isFill = entry->surface == SurfaceKind::Fill;
+                    const bool isWater = entry->surface == SurfaceKind::Water;
+                    const bool skipOpticalWater = isWater && !config.nonVegetationSpectra && classGroundBandReflectance[code].empty();
+                    if (isFill || skipOpticalWater) ++waterPixels;
                     else if (sza >= 90) ++nightPixels;
-                    else if (entry->groundKind == GroundKind::Flat || std::isfinite(moisture)) {
-                        const int leafCode = leafSpectrumKey(pixel, code);  // 2026-12-08：逐像元叶片参数的变体
-                        const auto& leafR = leafBandReflectance.at(leafCode);
-                        const auto& leafT = leafBandTransmittance.at(leafCode);
+                    else if (isWater || entry->groundKind == GroundKind::Flat || std::isfinite(moisture)) {
+                        const bool hasClassSpectrum = !classGroundBandReflectance[code].empty();
+                        const int leafCode = isWater ? -1 : leafSpectrumKey(pixel, code);
+                        const int leafSlot = record && leafCode >= 0 && leafCode < static_cast<int>(leafSlotOf.size()) ? leafSlotOf[leafCode] : -1;
+                        const int soilSlot = hasClassSpectrum ? classGroundSlotOf[code]
+                            : (entry->groundKind == GroundKind::Flat ? -1 : soilSlotOf[moistureStep(moisture)]);
+                        const bool homSlopeOptical = !isWater && !urban && !cone && !structure && config.opticalTerrainSlope &&
+                            (terrainFields.mode == TerrainRadiation::Single || terrainFields.mode == TerrainRadiation::Facet) &&
+                            terrainFields.slope && !terrainFields.slope->empty() &&
+                            terrainFields.aspect && !terrainFields.aspect->empty();
+                        // 直/散分配比例：与波段无关，每像元算一次。
+                        double diffuse = eb && std::isfinite(ebProducts.diffuseFraction[pixel])
+                            ? ebProducts.diffuseFraction[pixel] : config.diffuseFraction;
+                        if (!(diffuse >= 0.0 && diffuse <= 1.0))
+                            diffuse = requestedDiffuseFraction(
+                                eb && std::isfinite(ebProducts.forcing[kPixelEbShortwaveBand][pixel])
+                                    ? ebProducts.forcing[kPixelEbShortwaveBand][pixel] : 0.0,
+                                sza, config.diffuseFraction, dayOfYear);
+                        const bool gpuReady = record && (isWater || leafSlot >= 0) &&
+                            (entry->groundKind == GroundKind::Flat || isWater || soilSlot >= 0);
+                        if (gpuReady) {
+                            record->flags |= 1u;
+                            if (homSlopeOptical) record->flags |= 64u;
+                            record->leafSlot = leafSlot;
+                            record->soilSlot = soilSlot;
+                            record->diffuse = static_cast<float>(diffuse);
+                            ++opticalPixels;
+                        } else
                         try {
+                            const auto* leafRPtr = isWater ? nullptr : &leafBandReflectance.at(leafCode);
+                            const auto* leafTPtr = isWater ? nullptr : &leafBandTransmittance.at(leafCode);
+                            // 均质冠层（平地或坡面）：与波段无关的几何与散射系数每像元只算一次（高光谱 10–20× 提速，与 GPU 单源同构）。
+                            const bool useHomPre = !isWater && !urban && !terrainOptical && !structure;
+                            pxd::PxOpticalPre homPre{};
+                            if (useHomPre) {
+                                homPre = homSlopeOptical
+                                    ? pxd::px_opticalPrepareSlope(leafArea, entry->canopy.hotspot, sza, saa, viewZenith, viewAzimuth,
+                                                                  (*terrainFields.slope)[pixel], (*terrainFields.aspect)[pixel], diffuse, sza < 90.0)
+                                    : pxd::px_opticalPrepare(leafArea, entry->canopy.hotspot, sza, saa, view, viewAzimuth, diffuse, sza < 90.0);
+                            }
                             for (size_t band = 0; band < config.opticalBands.size(); ++band) {
-                                const double ground = entry->groundKind == GroundKind::Flat ? entry->groundReflectance : soilBandReflectance[moistureStep(moisture)][band];
+                                const double ground = hasClassSpectrum ? classGroundBandReflectance[code][band]
+                                    : (entry->groundKind == GroundKind::Flat ? static_cast<double>(entry->groundReflectance)
+                                                                             : soilBandReflectance[moistureStep(moisture)][band]);
+                                if (isWater) {
+                                    optical[band][pixel] = static_cast<float>(ground);
+                                    continue;
+                                }
                                 // 叶片透射率上限取 1 − 反射率，保证叶片吸收率非负。
-                                const double lr = leafR[band], lt = std::min(leafT[band], 1.0 - leafR[band]);
-                                // 直/散分配比例：EB 取求解时记录的水平面比例，否则取配置值；配置为 −1（Erbs 反算）等越界值时，
-                                // 由 requestedDiffuseFraction 按过境时刻水平面短波和太阳天顶角反算。
-                                double diffuse = eb && std::isfinite(ebProducts.diffuseFraction[pixel])
-                                    ? ebProducts.diffuseFraction[pixel] : config.diffuseFraction;
-                                if (!(diffuse >= 0.0 && diffuse <= 1.0))
-                                    diffuse = requestedDiffuseFraction(
-                                        eb && std::isfinite(ebProducts.forcing[kPixelEbShortwaveBand][pixel])
-                                            ? ebProducts.forcing[kPixelEbShortwaveBand][pixel] : 0.0,
-                                        sza, config.diffuseFraction, dayOfYear);  // FIX(2026-11-21 C7): E0 of the overpass day
+                                const double lr = (*leafRPtr)[band], lt = std::min((*leafTPtr)[band], 1.0 - lr);
                                 optical[band][pixel] = static_cast<float>(urban
                                     ? urbanReflectance(building, urbanCanopy,
-                                                       UrbanSpec::at(urban->roofReflectance, band, config.opticalBands.size(), 0.2),
-                                                       UrbanSpec::at(urban->wallReflectance, band, config.opticalBands.size(), 0.25),
+                                                       // 2026-12-15：屋顶 / 墙面未手填时取内置物理光谱的波段值。
+                                                       UrbanSpec::at(urban->roofReflectance, band, config.opticalBands.size(), urbanRoofBands, 0.2),
+                                                       UrbanSpec::at(urban->wallReflectance, band, config.opticalBands.size(), urbanWallBands, 0.25),
                                                        UrbanSpec::at(urban->streetReflectance, band, config.opticalBands.size(), ground),
                                                        lr, lt, view, viewAzimuth, sza, saa, diffuse, sza < 90.0, urbanExchange)
                                     : terrainOptical
@@ -1570,18 +2180,188 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                     : structure
                                     ? structuredReflectance(*structure, structureNodes, leafArea, entry->canopy.hotspot, lr, lt,
                                                             ground, view, viewAzimuth, sza, saa, diffuse, sza < 90.0)
-                                    : canopyReflectance(
-                                    leafArea, entry->canopy.hotspot, sza, saa, view, viewAzimuth, lr, lt, ground,
-                                    diffuse, sza < 90.0));
+                                    : (!homPre.facing ? std::numeric_limits<double>::quiet_NaN()
+                                                      : pxd::px_opticalBand(homPre, lr, lt, ground)));
                             }
-                            ++opticalPixels;
+                            // 2026-12-15：坡面背向传感器（!facing）或地形不可见的像元光学为 NaN，不计入有效光学像元。
+                            if (config.opticalBands.empty() || std::isfinite(optical[0][pixel])) ++opticalPixels;
                         } catch (const std::exception&) { for (auto& band : optical) band[pixel] = kNaN; ++invalidInput; }
                     } else ++invalidInput;
+                }
+
+                // 被动微波：Mironov 介电 → Fresnel → Q/H/N 粗糙度 → τ–ω 植被辐射传输（全波段模型能力，独立于光学/热红外 GPU 路径）。
+                // 放在热红外之前，避免热红外 GPU / 城市分支的 continue 跳过微波计算。
+                if (config.microwaveEnabled && entry->surface != SurfaceKind::Fill) {
+                    const auto meanTemp = [](double a, double b) -> double {
+                        const bool fa = std::isfinite(a), fb = std::isfinite(b);
+                        if (fa && fb) return 0.5 * (a + b);
+                        return fa ? a : (fb ? b : std::numeric_limits<double>::quiet_NaN());
+                    };
+                    const double ts = meanTemp(components[0][pixel], components[1][pixel]);
+                    const double tc = meanTemp(components[2][pixel], components[3][pixel]);
+                    if (viewZenith > kMicrowaveMaxIncidenceDeg) {
+                        ++microwaveAngleExceed;
+                        ++microwaveFailed;
+                    } else if (entry->surface == SurfaceKind::Water) {
+                        // 开阔水面/海面：有有效温度时按盐水 Debye + 风浪几何光学粗糙面 + 白冠计算，无温度（如 PixelEB）时记为空值跳过。
+                        if (std::isfinite(ts)) {
+                            const double wind = waterWindAt(config.microwaveWaterWindGiven, config.microwaveWaterWindMs);
+                            const auto atmSample = [&](size_t b) { return mwAtmosphere[b].at(viewZenith); };
+                            bool okAll = true;
+                            for (size_t b = 0; b < config.microwaveBands.size(); ++b) {
+                                const auto r = microwaveWaterForward(ts, viewZenith, config.microwaveBands[b].frequencyGHz,
+                                                                     wind, config.microwaveWaterSalinityPsu);
+                                if (r.ok) {
+                                    mwBrightness[2 * b][pixel] = static_cast<float>(r.tbH);
+                                    mwBrightness[2 * b + 1][pixel] = static_cast<float>(r.tbV);
+                                    mwEmissivity[2 * b][pixel] = static_cast<float>(r.emissivityH);
+                                    mwEmissivity[2 * b + 1][pixel] = static_cast<float>(r.emissivityV);
+                                    if (!mwAtmosphere.empty()) {
+                                        const auto s = atmSample(b);
+                                        mwToa[2 * b][pixel] = static_cast<float>(microwaveToaBrightness(r.tbH, r.emissivityH, 1.0, s));
+                                        mwToa[2 * b + 1][pixel] = static_cast<float>(microwaveToaBrightness(r.tbV, r.emissivityV, 1.0, s));
+                                    }
+                                } else {
+                                    mwBrightness[2 * b][pixel] = mwBrightness[2 * b + 1][pixel] = kNaN;
+                                    mwEmissivity[2 * b][pixel] = mwEmissivity[2 * b + 1][pixel] = kNaN;
+                                    okAll = false;
+                                }
+                            }
+                            if (okAll) ++microwavePixels; else ++microwaveFailed;
+                        }
+                    } else {
+                        const double pixelMoisture = std::isfinite(soilMoisture[pixel])
+                            ? static_cast<double>(soilMoisture[pixel])
+                            : static_cast<double>(classes.defaultSoilMoisture);
+                        const double pixelClay = !mwClayRaster.empty() && std::isfinite(mwClayRaster[pixel])
+                            ? static_cast<double>(mwClayRaster[pixel]) : std::numeric_limits<double>::quiet_NaN();
+                        const double pixelRms = !mwRmsRaster.empty() && std::isfinite(mwRmsRaster[pixel])
+                            ? static_cast<double>(mwRmsRaster[pixel]) : std::numeric_limits<double>::quiet_NaN();
+                        const double pixelCorr = !mwCorrRaster.empty() && std::isfinite(mwCorrRaster[pixel])
+                            ? static_cast<double>(mwCorrRaster[pixel]) : std::numeric_limits<double>::quiet_NaN();
+                        bool okAll = true;
+                        for (size_t b = 0; b < config.microwaveBands.size(); ++b) {
+                            const auto& mb = config.microwaveBands[b];
+                            const double clay = mb.clayOverride ? mb.clayFraction : (std::isfinite(pixelClay) ? pixelClay : mb.clayFraction);
+                            const double rms = mb.rmsOverride ? mb.roughnessRmsMm : (std::isfinite(pixelRms) ? pixelRms : mb.roughnessRmsMm);
+                            const double corr = mb.corrOverride ? mb.correlationLengthMm : (std::isfinite(pixelCorr) ? pixelCorr : mb.correlationLengthMm);
+                            const auto r = microwaveForward(pixelMoisture, ts, tc, static_cast<double>(leafArea), viewZenith,
+                                                            mb.frequencyGHz, clay, rms, corr, mb.omega, mb.bFactor, mb.vwcPerLai, mb.maxVwc, mb.qOverride);
+                            if (r.ok) {
+                                mwBrightness[2 * b][pixel] = static_cast<float>(r.tbH);
+                                mwBrightness[2 * b + 1][pixel] = static_cast<float>(r.tbV);
+                                mwEmissivity[2 * b][pixel] = static_cast<float>(r.emissivityH);
+                                mwEmissivity[2 * b + 1][pixel] = static_cast<float>(r.emissivityV);
+                                if (!mwAtmosphere.empty()) {
+                                    const auto s = mwAtmosphere[b].at(viewZenith);
+                                    mwToa[2 * b][pixel] = static_cast<float>(
+                                        microwaveToaBrightness(r.tbH, r.emissivityH, r.canopyTransmissivity, s));
+                                    mwToa[2 * b + 1][pixel] = static_cast<float>(
+                                        microwaveToaBrightness(r.tbV, r.emissivityV, r.canopyTransmissivity, s));
+                                }
+                            } else {
+                                mwBrightness[2 * b][pixel] = mwBrightness[2 * b + 1][pixel] = kNaN;
+                                mwEmissivity[2 * b][pixel] = mwEmissivity[2 * b + 1][pixel] = kNaN;
+                                okAll = false;
+                            }
+                        }
+                        if (okAll) ++microwavePixels; else ++microwaveFailed;
+                    }
+                }
+
+                // 主动微波 SAR：Oh (2004) 裸土 + Water Cloud 植被 + Bragg 水体（配置级全波段能力，独立于 GPU 路径）。
+                if (config.radarEnabled && entry->surface != SurfaceKind::Fill) {
+                    double localIncDeg = viewZenith;
+                    bool radarShadow = false;
+                    if (terrainFields.slope && !terrainFields.slope->empty() &&
+                        terrainFields.aspect && !terrainFields.aspect->empty()) {
+                        const float slp = (*terrainFields.slope)[pixel];
+                        const float asp = (*terrainFields.aspect)[pixel];
+                        if (std::isfinite(slp) && std::isfinite(asp) && slp > 0.0f) {
+                            const double aRad = static_cast<double>(slp) * (kPi / 180.0);
+                            const double vRad = viewZenith * (kPi / 180.0);
+                            const double dPhi = (viewAzimuth - static_cast<double>(asp)) * (kPi / 180.0);
+                            const double cosLoc = std::cos(vRad) * std::cos(aRad) +
+                                                  std::sin(vRad) * std::sin(aRad) * std::cos(dPhi);
+                            if (cosLoc <= 0.0) radarShadow = true;
+                            else localIncDeg = std::acos(std::clamp(cosLoc, -1.0, 1.0)) * (180.0 / kPi);
+                        }
+                    }
+                    if (radarShadow || localIncDeg > kRadarMaxIncidenceDeg) {
+                        ++radarAngleExceed;
+                        ++radarFailed;
+                    } else {
+                        const double pixelMoisture = std::isfinite(soilMoisture[pixel])
+                            ? static_cast<double>(soilMoisture[pixel])
+                            : static_cast<double>(classes.defaultSoilMoisture);
+                        const double pixelRms = !radarRmsRaster.empty() && std::isfinite(radarRmsRaster[pixel])
+                            ? static_cast<double>(radarRmsRaster[pixel]) : std::numeric_limits<double>::quiet_NaN();
+                        // 水温与被动微波同一取法：土壤（水面）受光/阴影组分均值；无效时 293.15 K。
+                        double waterTempK = 293.15;
+                        if (components.size() >= 2 && components[0].size() > pixel && components[1].size() > pixel) {
+                            const float a = components[0][pixel], c = components[1][pixel];
+                            const bool fa = std::isfinite(a), fc = std::isfinite(c);
+                            const double t = fa && fc ? 0.5 * (static_cast<double>(a) + c) : (fa ? a : (fc ? c : kNaN));
+                            if (std::isfinite(t) && t >= 250.0 && t <= 350.0) waterTempK = t;
+                        }
+                        bool okAll = true;
+                        for (size_t b = 0; b < config.radarBands.size(); ++b) {
+                            const auto& rb = config.radarBands[b];
+                            const double rms = rb.rmsOverride ? rb.roughnessRmsMm
+                                : (std::isfinite(pixelRms) ? pixelRms : rb.roughnessRmsMm);
+                            RadarSigma r;
+                            if (entry->surface == SurfaceKind::Water) {
+                                r = radarWaterSurface(rb.frequencyGHz, waterTempK, localIncDeg,
+                                                      waterWindAt(rb.windOverride, rb.waterWindMs), false,
+                                                      config.radarWaterSalinityPsu);
+                            } else if (urban) {
+                                // 城市/不透水面：混凝土复介电表面 + 街谷二面角增强，如有绿化 LAI 则叠加上层 WCM 冠层。
+                                r = radarUrbanForward(static_cast<double>(leafArea), localIncDeg, rb.frequencyGHz, rms,
+                                                      rb.wcmACo, rb.wcmACross, rb.wcmB, rb.vwcPerLai, rb.maxVwc);
+                            } else {
+                                r = radarLandForward(pixelMoisture, static_cast<double>(leafArea), localIncDeg,
+                                                     rb.frequencyGHz, rms, rb.wcmACo, rb.wcmACross, rb.wcmB,
+                                                     rb.vwcPerLai, rb.maxVwc);
+                            }
+                            if (r.ok) {
+                                double vv = r.vv, vh = r.vh, hh = r.hh;
+                                if (config.radarLooks > 0) {
+                                    const std::uint64_t baseSeed = (static_cast<std::uint64_t>(pixel) << 16U) ^
+                                                                   (static_cast<std::uint64_t>(b) * 0x9e3779b97f4a7c15ULL);
+                                    vv *= radarSpeckleFactor(config.radarLooks, baseSeed + 1ULL);
+                                    vh *= radarSpeckleFactor(config.radarLooks, baseSeed + 2ULL);
+                                    hh *= radarSpeckleFactor(config.radarLooks, baseSeed + 3ULL);
+                                }
+                                sarBackscatterDb[3 * b][pixel] = static_cast<float>(radarLinearToDb(vv));
+                                sarBackscatterDb[3 * b + 1][pixel] = static_cast<float>(radarLinearToDb(vh));
+                                sarBackscatterDb[3 * b + 2][pixel] = static_cast<float>(radarLinearToDb(hh));
+                                if (!sarAtmosphere.empty()) {
+                                    // 双程大气衰减：σ⁰_toa = Γ²·σ⁰（沿视线，Γ 取观测天顶角）。
+                                    const double t2 = std::pow(sarAtmosphere[b].at(viewZenith).transmittance, 2.0);
+                                    sarToaDb[3 * b][pixel] = static_cast<float>(radarLinearToDb(vv * t2));
+                                    sarToaDb[3 * b + 1][pixel] = static_cast<float>(radarLinearToDb(vh * t2));
+                                    sarToaDb[3 * b + 2][pixel] = static_cast<float>(radarLinearToDb(hh * t2));
+                                }
+                            } else {
+                                sarBackscatterDb[3 * b][pixel] = kNaN;
+                                sarBackscatterDb[3 * b + 1][pixel] = kNaN;
+                                sarBackscatterDb[3 * b + 2][pixel] = kNaN;
+                                okAll = false;
+                            }
+                        }
+                        if (okAll) ++radarPixels; else ++radarFailed;
+                    }
                 }
 
                 // 热红外：用与反演、同化共用的观测算子合成各波段亮温与发射率归一化表面温度；填充类不成像；
                 // 地形面元背向传感器或求值失败（如组分温度缺失）计入 thermalFailed。
                 if (config.thermalEnabled && entry->surface != SurfaceKind::Fill) {
+                    if (urban && record) {
+                        // GPU：城市 8 组分有效发射率与观测合成在 pixel_imaging.comp（pixel_urban.h，与 CPU 同一份源码）。
+                        record->flags |= 2u;
+                        record->skyT = static_cast<float>(skyTemperatureAt(pixel, viewZenith));
+                        continue;
+                    }
                     if (urban) {
                         // 城市（T4）：8 组分有效发射率（physics/urban）+ 反射天空，CPU 合成；太阳在地平线以下时光照并入阴影。
                         const double leafE = std::clamp(1.0 - entry->leaf.reflTir - entry->leaf.transTir, 0.01, 1.0);
@@ -1609,6 +2389,20 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                     // Shared observation operator (app/thermal_view.cpp): the assimilation evaluates exactly this code on
                     // dual numbers, so a simulated image and the analysis operator can never drift apart. Facet slope
                     // geometry is handled inside thermalSceneAt / thermalPixel; cone terrain through scene.cones.
+                    // Physical value: wetter soil emits more, so the radiance synthesis uses the water-content value.
+                    const double pixelMoisture = std::isfinite(soilMoisture[pixel])
+                        ? static_cast<double>(soilMoisture[pixel])
+                        : static_cast<double>(classes.defaultSoilMoisture);
+                    const std::array<double, 4> temperatures{components[0][pixel], components[1][pixel],
+                                                             components[2][pixel], components[3][pixel]};
+                    if (record) {
+                        // GPU：局地几何（thermalSceneAt）、材料（setThermalMaterial）、权重与观测合成都在 pixel_imaging.comp。
+                        record->flags |= 2u;
+                        record->moisture = static_cast<float>(pixelMoisture);
+                        record->skyT = static_cast<float>(skyTemperatureAt(pixel, viewZenith));
+                        for (int k = 0; k < 4; ++k) record->t[k] = static_cast<float>(temperatures[k]);
+                        continue;
+                    }
                     ThermalScene scene;
                     if (!thermalSceneAt(terrainFields, pixel, sza, saa, viewZenith, viewAzimuth, scene)) { ++thermalFailed; continue; }
                     setThermalMaterial(scene, config, *entry, soilEmissivityTables, code);
@@ -1623,37 +2417,6 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         scene.rowTable = coneTable;
                     }
                     scene.skyTemperature = skyTemperatureAt(pixel, viewZenith);  // 2026-12-09 决定 #5（isotropic 时与原来逐位相同）
-                    // Physical value: wetter soil emits more, so the radiance synthesis uses the water-content value.
-                    const double pixelMoisture = std::isfinite(soilMoisture[pixel])
-                        ? static_cast<double>(soilMoisture[pixel])
-                        : static_cast<double>(classes.defaultSoilMoisture);
-                    const std::array<double, 4> temperatures{components[0][pixel], components[1][pixel],
-                                                             components[2][pixel], components[3][pixel]};
-                    if (gpuThermal) {
-                        std::array<double, 4> weights, fixed;
-                        double reflectivity;
-                        if (!thermalSceneWeights(scene, leafArea, pixelMoisture, weights, fixed, reflectivity)) {
-                            ++thermalFailed;
-                            continue;
-                        }
-                        ThermalVulkanSample sample;
-                        bool valid = true;
-                        double normalizer = 0.0;
-                        for (std::size_t k = 0; k < weights.size(); ++k) {
-                            if (!std::isfinite(temperatures[k]) && (weights[k] > 0.0 || fixed[k] > 0.0)) valid = false;
-                            sample.weights[k] = static_cast<float>(weights[k]);
-                            sample.temperaturesK[k] = std::isfinite(temperatures[k]) ? static_cast<float>(temperatures[k]) : 0.0f;
-                            if (fixed[k] > 0.0) normalizer += fixed[k];
-                        }
-                        if (!valid) {
-                            ++thermalFailed;
-                            continue;
-                        }
-                        sample.observation = {static_cast<float>(std::clamp(normalizer, 1e-6, 1.0)), static_cast<float>(reflectivity),
-                            std::isfinite(scene.skyTemperature) ? static_cast<float>(scene.skyTemperature) : 0.0f, 1.0f};
-                        thermalSamples[(row - rowStart) * tileWidth + (column - columnStart)] = sample;
-                        continue;
-                    }
                     std::vector<double> bandBrightness, bandSurface;
                     if (thermalPixel<double>(scene, temperatures, static_cast<double>(leafArea), pixelMoisture, thermalWavelengths,
                                              bandBrightness, bandSurface)) {
@@ -1672,36 +2435,90 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                     // Robust-first: a throwing pixel is blanked, the others are still imaged.
                     errorsImaging.tolerate();
                     const size_t bad = static_cast<size_t>(row) * grid.width + column;
+                    if (useGpu) gpuRecords[static_cast<size_t>(row - rowStart) * tileWidth + (column - columnStart)].flags = 0u;
                     for (auto& band : optical) if (!band.empty()) band[bad] = kNaN;
                     for (auto& band : brightness) if (!band.empty()) band[bad] = kNaN;
                     for (auto& band : surfaceTemperature) if (!band.empty()) band[bad] = kNaN;
+                    for (auto& band : mwBrightness) if (!band.empty()) band[bad] = kNaN;
+                    for (auto& band : mwEmissivity) if (!band.empty()) band[bad] = kNaN;
+                    for (auto& band : sarBackscatterDb) if (!band.empty()) band[bad] = kNaN;
+                    for (auto& band : mwToa) if (!band.empty()) band[bad] = kNaN;
+                    for (auto& band : sarToaDb) if (!band.empty()) band[bad] = kNaN;
                     ++invalidInput;
                 }
             }
             if (columnEnd == endColumn) {
-                const int done = ++rowsDone;
+                const int done = std::min(++rowsDone, rowCount);
                 if (isMainThread() && done >= progressMark + std::max(1, rowCount / 40) && (progressMark = done, true)) progress(imageStart + imageSpan * done / rowCount, "逐像元成像");
             }
             } catch (...) { errorsImaging.capture(); }
         }
         errorsImaging.rethrow("逐像元成像");
-        if (!gpuThermal) continue;
-        const auto offset = static_cast<std::size_t>(rowStart) * grid.width + columnStart;
-        gpuThermal->render(thermalSamples, thermalWavelengths, offset, grid.width, tileWidth, brightness, surfaceTemperature);
-        for (std::size_t i = 0; i < thermalSamples.size(); ++i) {
-            if (thermalSamples[i].observation[3] == 0.0f) continue;
-            const auto pixel = offset + (i / tileWidth) * grid.width + i % tileWidth;
-            bool valid = true;
-            for (std::size_t band = 0; band < thermalWavelengths.size(); ++band)
-                valid = valid && std::isfinite(brightness[band][pixel]) && std::isfinite(surfaceTemperature[band][pixel]);
-            if (valid) ++thermalPixels;
-            else {
-                for (std::size_t band = 0; band < thermalWavelengths.size(); ++band)
-                    brightness[band][pixel] = surfaceTemperature[band][pixel] = kNaN;
-                ++thermalFailed;
+        TileCounts counts{invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed,
+                          microwavePixels, microwaveFailed, microwaveAngleExceed,
+                          radarPixels, radarFailed, radarAngleExceed,
+                          solarFailed, structuredPixels, urbanPixels, urbanInvalid, conePixels, 0};
+        if (!useGpu) return counts;
+        // GPU：一次 dispatch 算完本分块的全部记录，再按状态写回影像并计数。失败抛 GpuTileFailure（调用方用 CPU 重做本分块）。
+        PixelGpuOutput result;
+        try {
+            const auto renderStart = std::chrono::steady_clock::now();
+            gpuImaging->render(gpuRecords, gpuUrban, result);
+            gpuRenderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - renderStart).count();
+        } catch (const std::exception& error) {
+            throw GpuTileFailure(error.what());
+        }
+        const size_t records = gpuRecords.size();
+        for (size_t i = 0; i < records; ++i) {
+            const std::uint32_t flags = gpuRecords[i].flags & 3u;  // bit3（结构化冠层）只是 GPU 内部的分支标志
+            if (!flags) continue;
+            ++counts.gpuPixels;
+            const size_t pixel = static_cast<size_t>(rowStart + i / tileWidth) * grid.width + columnStart + i % tileWidth;
+            if (flags & 1u) {
+                for (size_t band = 0; band < optical.size(); ++band) optical[band][pixel] = result.optical[band * records + i];
+                // 2026-12-15：记录时已计入 opticalPixels；坡面背向传感器（!facing）的像元 GPU 结果为 NaN，事后扣除（与 CPU 口径一致）。
+                if (!optical.empty() && !std::isfinite(optical[0][pixel]) && counts.opticalPixels > 0) --counts.opticalPixels;
+            }
+            if (flags & 2u) {
+                if (result.status[i] & 2u) {
+                    for (size_t band = 0; band < brightness.size(); ++band) {
+                        brightness[band][pixel] = result.brightness[band * records + i];
+                        surfaceTemperature[band][pixel] = result.surface[band * records + i];
+                    }
+                    ++counts.thermalPixels;
+                } else {
+                    for (size_t band = 0; band < brightness.size(); ++band) brightness[band][pixel] = surfaceTemperature[band][pixel] = kNaN;
+                    ++counts.thermalFailed;
+                }
             }
         }
+        return counts;
+    };
+    const auto imagingStart = std::chrono::steady_clock::now();
+    for (long long tile = 0; tile < tileCount; ++tile) {
+        TileCounts counts;
+        try {
+            counts = processTile(tile, gpuImaging != nullptr);
+        } catch (const GpuTileFailure& error) {
+            // 健壮优先：GPU 运行中途失败——本分块与其后全部分块改用 CPU；gpu 显式请求写 warning，auto 写日志。
+            const std::string message = std::string("GPU 成像在运行中失败（") + error.what() + "），本分块及其后改用 CPU 计算";
+            if (options.backend == stream_engine::Backend::Gpu) addRunWarning(message);
+            else log(message);
+            gpuFallback = error.what();
+            gpuImaging.reset();
+            counts = processTile(tile, false);
+        }
+        invalidInput += counts.invalidInput; invalidType += counts.invalidType; waterPixels += counts.waterPixels;
+        nightPixels += counts.nightPixels; opticalPixels += counts.opticalPixels; thermalPixels += counts.thermalPixels;
+        thermalFailed += counts.thermalFailed; microwavePixels += counts.microwavePixels;
+        microwaveFailed += counts.microwaveFailed; microwaveAngleExceed += counts.microwaveAngleExceed;
+        radarPixels += counts.radarPixels; radarFailed += counts.radarFailed; radarAngleExceed += counts.radarAngleExceed;
+        solarFailed += counts.solarFailed; structuredPixels += counts.structuredPixels;
+        urbanPixels += counts.urbanPixels; urbanInvalid += counts.urbanInvalid; conePixels += counts.conePixels;
+        gpuPixels += counts.gpuPixels;
     }
+    const double imagingSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - imagingStart).count();
+    log("逐像元成像耗时 " + format(imagingSeconds, 3) + " s（" + (gpuPixels > 0 ? "GPU" : "CPU") + "）");
 
     errorsImaging.report("逐像元成像");  // 2026-12-01: one warning for all tiles
 
@@ -1716,27 +2533,51 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     summary.Add("model", "STREAM image simulation: PROSPECT + BSM; TiRT standard four-component closure (hom3 node radiosity, hotspot); TIRTEB energy balance; NREL SPA");
     summary.Add("closure", "tirt-standard");
     CPLJSONObject execution;
+    // 2026-12-11：GPU 成像覆盖逐像元物理（均质冠层的光学与热红外）；尚未移植的像元路径在 CPU。各阶段写实际后端：
+    // gpu（全部在 GPU）、cpu、gpu+cpu（部分像元在 CPU）。gpuPixels / imagedPixels 给出覆盖比例；运行中途 GPU 失败写 gpuFallback。
+    const std::string imagingBackend = gpuPixels == 0 ? "cpu" : ((coneOnCpu && conePixels > 0) || partialCpu || !gpuFallback.empty())
+        ? "gpu+cpu" : "gpu";
     if (config.thermalEnabled) {
-        execution.Add("thermalObservation", gpuThermal ? "vulkan" : "cpu");
-        execution.Add("thermalWeights", "cpu");
+        execution.Add("thermalObservation", imagingBackend);
+        execution.Add("thermalWeights", imagingBackend);
     }
-    if (config.opticalEnabled) execution.Add("optical", "cpu");
-    if (eb) execution.Add("energyBalance", "cpu");
-    if (gpuThermal) {
-        execution.Add("device", gpuThermal->deviceName());
+    if (config.opticalEnabled) execution.Add("optical", imagingBackend);
+    if (config.microwaveEnabled) execution.Add("microwave", "cpu");
+    if (config.radarEnabled) execution.Add("radar", "cpu");
+    if (eb) {
+        // 2026-12-12：能量平衡的后端（gpu = 全部像元在 GPU；gpu+cpu = 部分像元在 CPU；cpu）。
+        const auto& d = ebProducts.diagnostics;
+        const bool cpuPixels = d.gpuPixels < d.solvedPixels + d.failedPixels;  // 城市像元的迭代也在 GPU（2026-12-12）
+        execution.Add("energyBalance", d.gpuPixels == 0 ? "cpu" : (cpuPixels ? "gpu+cpu" : "gpu"));
+        if (d.gpuPixels > 0) {
+            execution.Add("energyBalanceGpuPixels", static_cast<GInt64>(d.gpuPixels));
+            execution.Add("energyBalanceDevice", d.gpuDevice);
+        }
+        if (!d.gpuFallback.empty()) execution.Add("energyBalanceGpuFallback", d.gpuFallback);
+        if (!d.gpuValidation.empty()) execution.Add("energyBalanceGpuValidation", d.gpuValidation);
+    }
+    execution.Add("gpuPixels", static_cast<GInt64>(gpuPixels));
+    if (gpuPixels > 0) {
+        execution.Add("gpuInitSeconds", gpuInitSeconds);
+        execution.Add("gpuRenderSeconds", gpuRenderSeconds);
+        log("GPU 成像：" + std::to_string(gpuPixels) + " 个像元，设备初始化 " + format(gpuInitSeconds, 2) + " s，成像核 " +
+            format(gpuRenderSeconds, 3) + " s");
+    }
+    if (!gpuFallback.empty()) execution.Add("gpuFallback", gpuFallback);
+    if (gpuImaging || gpuPixels > 0 || !gpuFallback.empty()) {
+        if (gpuImaging) execution.Add("device", gpuImaging->deviceName());
         summary.Add("execution", execution);
     }
     CPLJSONObject stageReport;
     stageReport.Add("schemaVersion", 1);
     stageReport.Add("solver", eb ? "pixeleb" : "pixelrt");
-    stageReport.Add("backend", gpuThermal ? "gpu" : "cpu");
+    stageReport.Add("backend", gpuPixels > 0 ? "gpu" : "cpu");
     stageReport.Add("stages", execution);
-    if (gpuThermal) stageReport.Add("device", gpuThermal->deviceName());
+    if (gpuImaging) stageReport.Add("device", gpuImaging->deviceName());
 #ifdef _OPENMP
     stageReport.Add("threads", omp_get_max_threads());
 #endif
     std::cout << "STREAM_STAGE_BACKENDS\t" << stageReport.Format(CPLJSONObject::PrettyFormat::Plain) << std::endl;
-    summary.Add("atmosphere", "none (top-of-canopy)");
     // Reflected sky term of the thermal brightness temperature: source of L↓ ("none" = not applied).
     summary.Add("reflectedSky", skySource);
     summary.Add("overpass", formatUtc(overpass));
@@ -1748,6 +2589,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     CPLJSONObject counts;
     counts.Add("opticalPixels", static_cast<GInt64>(opticalPixels));
     counts.Add("thermalPixels", static_cast<GInt64>(thermalPixels));
+    if (config.microwaveEnabled) {
+        counts.Add("microwavePixels", static_cast<GInt64>(microwavePixels));
+        counts.Add("microwaveFailedPixels", static_cast<GInt64>(microwaveFailed));
+    }
+    if (config.radarEnabled) {
+        counts.Add("radarPixels", static_cast<GInt64>(radarPixels));
+        counts.Add("radarFailedPixels", static_cast<GInt64>(radarFailed));
+    }
     counts.Add("invalidInputPixels", static_cast<GInt64>(invalidInput));
     counts.Add("laiOutOfRangePixels", static_cast<GInt64>(laiOutOfRange));  // vegetation, LAI outside [0, 20]
     counts.Add("laiNoDataPixels", static_cast<GInt64>(laiNoData));
@@ -1847,6 +2696,229 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             products.Add("tir_surface_temperature.tif");
         summary.Add("thermal", stats);
     }
+    if (config.microwaveEnabled) {
+        std::vector<std::string> tbNames, emNames;
+        CPLJSONArray stats;
+        for (size_t index = 0; index < config.microwaveBands.size(); ++index) {
+            const auto& mb = config.microwaveBands[index];
+            const auto suffix = " @ " + format(mb.frequencyGHz, 3) + " GHz";
+            tbNames.push_back(mb.name + " H brightness temperature (K)" + suffix);
+            tbNames.push_back(mb.name + " V brightness temperature (K)" + suffix);
+            emNames.push_back(mb.name + " H surface emissivity" + suffix);
+            emNames.push_back(mb.name + " V surface emissivity" + suffix);
+            stats.Add(bandStatistics(tbNames[2 * index], mwBrightness[2 * index]));
+            stats.Add(bandStatistics(tbNames[2 * index + 1], mwBrightness[2 * index + 1]));
+            stats.Add(bandStatistics(emNames[2 * index], mwEmissivity[2 * index]));
+            stats.Add(bandStatistics(emNames[2 * index + 1], mwEmissivity[2 * index + 1]));
+        }
+        if (writeProduct("mw_brightness_temperature.tif", [&] { writeTiff(outputDir / "mw_brightness_temperature.tif", grid, mwBrightness, tbNames); }))
+            products.Add("mw_brightness_temperature.tif");
+        if (writeProduct("mw_surface_emissivity.tif", [&] { writeTiff(outputDir / "mw_surface_emissivity.tif", grid, mwEmissivity, emNames); }))
+            products.Add("mw_surface_emissivity.tif");
+        summary.Add("microwave", stats);
+        if (!mwToa.empty()) {
+            std::vector<std::string> toaNames;
+            CPLJSONArray toaStats;
+            for (size_t index = 0; index < config.microwaveBands.size(); ++index) {
+                const auto& mb = config.microwaveBands[index];
+                const auto suffix = " @ " + format(mb.frequencyGHz, 3) + " GHz";
+                toaNames.push_back(mb.name + " H TOA brightness temperature (K)" + suffix);
+                toaNames.push_back(mb.name + " V TOA brightness temperature (K)" + suffix);
+                toaStats.Add(bandStatistics(toaNames[2 * index], mwToa[2 * index]));
+                toaStats.Add(bandStatistics(toaNames[2 * index + 1], mwToa[2 * index + 1]));
+            }
+            if (writeProduct("mw_toa_brightness_temperature.tif", [&] { writeTiff(outputDir / "mw_toa_brightness_temperature.tif", grid, mwToa, toaNames); }))
+                products.Add("mw_toa_brightness_temperature.tif");
+            summary.Add("microwaveToa", toaStats);
+        }
+    }
+    if (config.radarEnabled) {
+        std::vector<std::string> sarNames;
+        CPLJSONArray stats;
+        for (size_t index = 0; index < config.radarBands.size(); ++index) {
+            const auto& rb = config.radarBands[index];
+            const auto suffix = " @ " + format(rb.frequencyGHz, 3) + " GHz";
+            sarNames.push_back(rb.name + " VV backscatter (dB)" + suffix);
+            sarNames.push_back(rb.name + " VH backscatter (dB)" + suffix);
+            sarNames.push_back(rb.name + " HH backscatter (dB)" + suffix);
+            stats.Add(bandStatistics(sarNames[3 * index], sarBackscatterDb[3 * index]));
+            stats.Add(bandStatistics(sarNames[3 * index + 1], sarBackscatterDb[3 * index + 1]));
+            stats.Add(bandStatistics(sarNames[3 * index + 2], sarBackscatterDb[3 * index + 2]));
+        }
+        if (writeProduct("sar_backscatter_db.tif", [&] { writeTiff(outputDir / "sar_backscatter_db.tif", grid, sarBackscatterDb, sarNames); }))
+            products.Add("sar_backscatter_db.tif");
+        summary.Add("radar", stats);
+        if (!sarToaDb.empty()) {
+            std::vector<std::string> toaNames;
+            CPLJSONArray toaStats;
+            for (size_t index = 0; index < config.radarBands.size(); ++index) {
+                const auto& rb = config.radarBands[index];
+                const auto suffix = " @ " + format(rb.frequencyGHz, 3) + " GHz";
+                toaNames.push_back(rb.name + " VV TOA backscatter (dB)" + suffix);
+                toaNames.push_back(rb.name + " VH TOA backscatter (dB)" + suffix);
+                toaNames.push_back(rb.name + " HH TOA backscatter (dB)" + suffix);
+                for (size_t k = 0; k < 3; ++k) toaStats.Add(bandStatistics(toaNames[3 * index + k], sarToaDb[3 * index + k]));
+            }
+            if (writeProduct("sar_toa_backscatter_db.tif", [&] { writeTiff(outputDir / "sar_toa_backscatter_db.tif", grid, sarToaDb, toaNames); }))
+                products.Add("sar_toa_backscatter_db.tif");
+            summary.Add("radarToa", toaStats);
+        }
+    }
+    // 2026-12-14（多光谱/高光谱第一要务）：可选大气传输 TOA 正演（复用三维引擎的 SMLUT001 MODTRAN LUT）。
+    // 始终保留 TOC 产品，成功加载 LUT 时额外写出 optical_toa_reflectance.tif / tir_toa_brightness_temperature.tif。
+    bool atmosphereToaApplied = false;
+    if (config.atmosphere.enabled && (config.opticalEnabled || config.thermalEnabled)) {
+        fs::path lutPath = config.atmosphere.lutFile;
+        if (lutPath.empty()) {
+            const fs::path rtDir = stream_engine::runtimeDirectory();
+            const std::array<fs::path, 5> candidates{
+                config.dataDir / "simple_modtran_lut.bin",
+                config.dataDir.parent_path() / "assets" / "atmosphere" / "simple_modtran_lut.bin",
+                rtDir / "assets" / "atmosphere" / "simple_modtran_lut.bin",
+                rtDir.parent_path() / "assets" / "atmosphere" / "simple_modtran_lut.bin",
+                rtDir.parent_path().parent_path().parent_path() / "assets" / "atmosphere" / "simple_modtran_lut.bin"
+            };
+            for (const auto& candidate : candidates) {
+                if (fs::is_regular_file(candidate)) { lutPath = candidate; break; }
+            }
+        }
+        PixelAtmosphereLut lut;
+        if (lutPath.empty() || !lut.load(lutPath)) {
+            addRunWarning("大气查找表（MODTRAN LUT）不可用" + (lutPath.empty() ? std::string{} : "：" + utf8FromPath(lutPath)) +
+                          "，已跳过 TOA 大气校正并保留冠层顶（TOC）产品");
+        } else if (!lut.hasModel(config.atmosphere.model, config.atmosphere.aerosol)) {
+            // 2026-12-15：model / aerosol 拼写不在表中时，原先 16 角点全不命中、静默返回 T=1、L=0，写出与 TOC 相同的“TOA”。
+            addRunWarning("大气查找表中没有大气模式 \"" + config.atmosphere.model + "\" 或气溶胶类型 \"" + config.atmosphere.aerosol +
+                          "\"，已跳过 TOA 大气校正并保留冠层顶（TOC）产品");
+        } else {
+            const auto& atm = config.atmosphere;
+            const double altKm = std::max(0.0, atm.sensorAltitude) / 1000.0;
+            // 2026-12-15：下行太阳路径贯穿整层大气，与传感器高度无关——按表的最高高度格点取 T_down(sza)；
+            // 上行按传感器高度取 T_up(vza)（低于表的最低格点时共用实现按路径长度归向无大气）。
+            const double topKm = lut.topAltitudeKm();
+            // 卫星（缺省 705 km）总是高于内置表的最高格点（10 km）：记日志与 atmosphereDetails.upwardPathTopKm，不作为警告。
+            if (altKm > topKm + 1e-9)
+                log("传感器高度 " + format(altKm, 1) + " km 高于大气查找表最高格点 " + format(topKm, 1) +
+                    " km，上行路径按 " + format(topKm, 1) + " km 计（其上平流层吸收未计）");
+            const auto interpZenith = [](const std::array<double, 91>& table, double zenDeg) -> double {
+                const double z = std::clamp(std::abs(zenDeg), 0.0, 90.0);
+                const int lo = std::min(static_cast<int>(z), 89);
+                const double f = z - lo;
+                return table[static_cast<size_t>(lo)] * (1.0 - f) + table[static_cast<size_t>(lo + 1)] * f;
+            };
+            if (config.opticalEnabled) {
+                const size_t nBands = config.opticalBands.size();
+                std::vector<std::array<double, 91>> bandTrans(nBands), bandTransDown(nBands);
+                for (size_t b = 0; b < nBands; ++b) {
+                    for (int z = 0; z <= 90; ++z) {
+                        double tSum = 0.0, tDownSum = 0.0;
+                        for (const auto& [idx, w] : weights[b]) {
+                            const double wlNm = static_cast<double>(kFirstWavelength + idx);
+                            tSum += w * static_cast<double>(lut.sample(atm.model, atm.aerosol, atm.waterVapor, atm.visibility, altKm, z, wlNm).transmittance);
+                            tDownSum += w * static_cast<double>(lut.sample(atm.model, atm.aerosol, atm.waterVapor, atm.visibility, topKm, z, wlNm).transmittance);
+                        }
+                        bandTrans[b][static_cast<size_t>(z)] = std::clamp(tSum, 0.0, 1.0);
+                        bandTransDown[b][static_cast<size_t>(z)] = std::clamp(tDownSum, 0.0, 1.0);
+                    }
+                }
+                // 2026-12-15：内置 LUT 只有直射路径透过率（MODTRAN 热发射模式），不含太阳散射程辐射与球面反照率；
+                // 光学 TOA 是“只计气体吸收与消光衰减”的近似，暗目标（水体、浓密植被）的蓝绿波段明显偏低。明确告知用户。
+                // 2026-12-15：该近似为用户认可的口径，不再每次运行发 warning，只写日志（atmosphereDetails.opticalModel 保留说明）。
+                log("光学 TOA 反射率为近似：只计大气透过率（T_down·T_up），未含瑞利/气溶胶程辐射与球面反照率，"
+                    "暗目标蓝绿波段偏低；定量使用请以 TOC 产品为准");
+                std::vector<std::vector<float>> opticalToa(nBands, std::vector<float>(grid.size(), kNaN));
+                #pragma omp parallel for schedule(dynamic, 4)
+                for (int row = startRow; row < endRow; ++row) {
+                    for (int col = startColumn; col < endColumn; ++col) {
+                        const size_t p = static_cast<size_t>(row) * grid.width + col;
+                        const float szaVal = solar[0][p];
+                        const float vzaVal = vza[p];
+                        if (!std::isfinite(szaVal) || !std::isfinite(vzaVal)) continue;
+                        for (size_t b = 0; b < nBands; ++b) {
+                            const float toc = optical[b][p];
+                            if (!std::isfinite(toc)) continue;
+                            const double tDown = interpZenith(bandTransDown[b], szaVal);
+                            const double tUp = interpZenith(bandTrans[b], vzaVal);
+                            opticalToa[b][p] = static_cast<float>(toc * tDown * tUp);
+                        }
+                    }
+                }
+                std::vector<std::string> toaNames;
+                CPLJSONArray toaStats;
+                for (size_t b = 0; b < nBands; ++b) {
+                    toaNames.push_back(config.opticalBands[b].name + " TOA reflectance @ " + format(config.opticalBands[b].center, 0) + " nm");
+                    toaStats.Add(bandStatistics(toaNames.back(), opticalToa[b]));
+                }
+                if (writeProduct("optical_toa_reflectance.tif", [&] { writeTiff(outputDir / "optical_toa_reflectance.tif", grid, opticalToa, toaNames); }))
+                    products.Add("optical_toa_reflectance.tif");
+                summary.Add("opticalToa", toaStats);
+            }
+            if (config.thermalEnabled) {
+                const size_t nTir = config.thermalBands.size();
+                std::vector<std::array<double, 91>> tirTrans(nTir), tirPath(nTir);
+                // 2026-12-15：中心波长超出 LUT 范围（350–14000 nm）的热红外波段不做 TOA（写 NaN 并告警），
+                // 原先取 14 μm 端点值代入 15–20 μm 波段，结果物理上不对。
+                std::vector<char> tirCovered(nTir, 1);
+                std::string uncovered;
+                for (size_t b = 0; b < nTir; ++b) {
+                    const double wlNm = config.thermalBands[b].center * 1000.0;
+                    for (int z = 0; z <= 90; ++z) {
+                        const auto s = lut.sample(atm.model, atm.aerosol, atm.waterVapor, atm.visibility, altKm, z, wlNm);
+                        if (!s.ok) tirCovered[b] = 0;
+                        tirTrans[b][static_cast<size_t>(z)] = s.transmittance;
+                        tirPath[b][static_cast<size_t>(z)] = s.pathRadiance;
+                    }
+                    if (!tirCovered[b]) uncovered += (uncovered.empty() ? "" : "、") + config.thermalBands[b].name;
+                }
+                if (!uncovered.empty())
+                    addRunWarning("热红外波段 " + uncovered + " 超出大气查找表波长范围（350–14000 nm），这些波段的 TOA 亮温记为空值");
+                std::vector<std::vector<float>> thermalToa(nTir, std::vector<float>(grid.size(), kNaN));
+                #pragma omp parallel for schedule(dynamic, 4)
+                for (int row = startRow; row < endRow; ++row) {
+                    for (int col = startColumn; col < endColumn; ++col) {
+                        const size_t p = static_cast<size_t>(row) * grid.width + col;
+                        const float vzaVal = vza[p];
+                        if (!std::isfinite(vzaVal)) continue;
+                        for (size_t b = 0; b < nTir; ++b) {
+                            if (!tirCovered[b]) continue;
+                            const float bt = brightness[b][p];
+                            if (!std::isfinite(bt) || !(bt > 0.0f)) continue;
+                            const double wlUm = config.thermalBands[b].center;
+                            const double lToc = planck(bt, wlUm);
+                            const double tUp = interpZenith(tirTrans[b], vzaVal);
+                            const double lPath = interpZenith(tirPath[b], vzaVal);
+                            const double btToa = inversePlanck(lToc * tUp + lPath, wlUm);
+                            if (std::isfinite(btToa)) thermalToa[b][p] = static_cast<float>(btToa);
+                        }
+                    }
+                }
+                std::vector<std::string> toaTirNames;
+                CPLJSONArray toaTirStats;
+                for (size_t b = 0; b < nTir; ++b) {
+                    toaTirNames.push_back(config.thermalBands[b].name + " TOA brightness temperature (K) @ " + format(config.thermalBands[b].center * 1000, 0) + " nm");
+                    toaTirStats.Add(bandStatistics(toaTirNames.back(), thermalToa[b]));
+                }
+                if (writeProduct("tir_toa_brightness_temperature.tif", [&] { writeTiff(outputDir / "tir_toa_brightness_temperature.tif", grid, thermalToa, toaTirNames); }))
+                    products.Add("tir_toa_brightness_temperature.tif");
+                summary.Add("thermalToa", toaTirStats);
+            }
+            CPLJSONObject atmInfo;
+            atmInfo.Add("model", atm.model);
+            atmInfo.Add("aerosol", atm.aerosol);
+            atmInfo.Add("waterVapor", atm.waterVapor);
+            atmInfo.Add("visibility", atm.visibility);
+            atmInfo.Add("sensorAltitude", atm.sensorAltitude);
+            atmInfo.Add("upwardPathTopKm", std::min(altKm, topKm));
+            atmInfo.Add("lutFile", utf8FromPath(fs::path(lut.openedPath())));
+            atmInfo.Add("opticalModel", "modtran-lut-two-way-transmittance (approximate: no path reflectance / spherical albedo)");
+            atmInfo.Add("thermalModel", "modtran-lut-transmittance-and-path-radiance");
+            summary.Add("atmosphereDetails", atmInfo);
+            atmosphereToaApplied = true;
+            log("大气 TOA 正演完成（" + atm.model + " / " + atm.aerosol + "，水汽 " + format(atm.waterVapor, 2) +
+                " g cm⁻²，能见度 " + format(atm.visibility, 1) + " km，高度 " + format(altKm, 1) + " km）");
+        }
+    }
+    summary.Add("atmosphere", atmosphereToaApplied ? "modtran-lut (TOC + TOA)" : "none (top-of-canopy)");
     if (eb) {
         const bool hasPosterior = !ebComponents[0].empty();
         writeProduct("能量平衡产品（components / eb_fluxes / eb_qa）", [&] {
@@ -1903,11 +2975,16 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         coneInfo.Add("model", "tirt-statistical-cones");
         coneInfo.Add("pixels", static_cast<GInt64>(conePixels));
         if (eb) coneInfo.Add("energyBalancePixels", static_cast<GInt64>(ebProducts.diagnostics.conePixels));
-        coneInfo.Add("note", "Poisson cone populations over a flat background (TiRT terrain_type 2). Imaging: terrain_forest "
-                             "(effective emissivity weights) and optical_terrain_standard (reflectance per horizontal irradiance), every "
-                             "cone class. Energy balance: terrain_energy (13 facet populations, reciprocal exchange), first cone class; "
-                             "facet LAI and crown density = horizontal value * cos(slope); standard closure. Retrievals and the "
-                             "assimilation treat these pixels as flat.");
+        coneInfo.Add("note", (config.inversion.enabled() || config.assimilation.enabled())
+                             ? "Poisson cone populations over a flat background (TiRT terrain_type 2). Imaging, retrievals and assimilation: terrain_forest "
+                               "(effective emissivity weights) and optical_terrain_standard (reflectance per horizontal irradiance), every "
+                               "cone class. Energy balance (and EB assimilation): terrain_energy (13 facet populations, reciprocal exchange), first cone class; "
+                               "facet LAI and crown density = horizontal value * cos(slope); standard closure."
+                             : "Poisson cone populations over a flat background (TiRT terrain_type 2). Imaging: terrain_forest "
+                               "(effective emissivity weights) and optical_terrain_standard (reflectance per horizontal irradiance), every "
+                               "cone class. Energy balance: terrain_energy (13 facet populations, reciprocal exchange), first cone class; "
+                               "facet LAI and crown density = horizontal value * cos(slope); standard closure. Retrievals and the "
+                               "assimilation treat these pixels as flat.");
         CPLJSONArray used, flatList, problems;
         for (const int code : coneClasses) {
             CPLJSONObject item;
@@ -2031,6 +3108,16 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         if (config.thermalEnabled && thermalPixels == 0)
             addRunWarning("热红外产品没有任何有效像元（输入无效 " + std::to_string(invalidInput) + "、未知地类 " + std::to_string(invalidType) +
                           "）；请核对组分温度（须为 K）、LAI 与观测角");
+        if (config.microwaveEnabled && microwaveAngleExceed > 0)
+            addRunWarning("被动微波：有 " + std::to_string(microwaveAngleExceed) + " 个像元观测天顶角大于 70°（超出 τ–ω 有效入射角），对应微波产品记为空值");
+        if (config.microwaveEnabled && microwavePixels == 0)
+            addRunWarning("微波产品没有任何有效像元（输入无效 " + std::to_string(invalidInput) + "、未知地类 " + std::to_string(invalidType) +
+                          "、微波失败 " + std::to_string(microwaveFailed) + "）；请核对组分温度（须为 K）、土壤水分、LAI 与观测角（0–70°）");
+        if (config.radarEnabled && radarAngleExceed > 0)
+            addRunWarning("主动微波：有 " + std::to_string(radarAngleExceed) + " 个像元处于雷达阴影或局地入射角大于 75°，对应 SAR 产品记为空值");
+        if (config.radarEnabled && radarPixels == 0)
+            addRunWarning("主动微波产品没有任何有效像元（输入无效 " + std::to_string(invalidInput) + "、未知地类 " + std::to_string(invalidType) +
+                          "、雷达失败 " + std::to_string(radarFailed) + "）；请核对土壤水分、LAI 与观测角（0–75°）");
         const auto warningList = runWarnings();
         CPLJSONArray warningArray;
         for (const auto& text : warningList) warningArray.Add(text);
@@ -2043,7 +3130,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     output.SetRoot(summary);
     if (!output.Save(utf8FromPath(outputDir / "scene_summary.json"))) throw std::runtime_error("无法写出 scene_summary.json");
 
-    log("光学有效像元 " + std::to_string(opticalPixels) + "，热红外有效像元 " + std::to_string(thermalPixels) + "，输入无效 " +
+    log("光学有效像元 " + std::to_string(opticalPixels) + "，热红外有效像元 " + std::to_string(thermalPixels) +
+        (config.microwaveEnabled ? "，微波有效像元 " + std::to_string(microwavePixels) : "") +
+        (config.radarEnabled ? "，主动雷达有效像元 " + std::to_string(radarPixels) : "") + "，输入无效 " +
         std::to_string(invalidInput) + "，未知地类 " + std::to_string(invalidType) +
         (config.opticalEnabled ? "，水体/填充值 " + std::to_string(waterPixels) + "，夜间 " + std::to_string(nightPixels) : ""));
     if (config.opticalEnabled && nightPixels) log("警告：部分像元太阳在地平线以下，光学反射率记为空值");

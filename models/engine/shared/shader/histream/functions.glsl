@@ -32,18 +32,7 @@
 #include "lidf_common.h"
 #include "periodic_walk.glsl"
 
-// 模块：冠层叶片投影 G。输入：Canopy（含 lidf 频率与常数 G）、方向（无需归一化）。
-// 输出：G；lidfValid==0 时回退为用户常数 G，否则用 LIDF 按天顶角余弦 mu=|dir.y| 计算。
-// Leaf projection function G(Omega) of a turbid canopy (Ross): from the SAIL
-// leaf inclination classes when the host derived them from LIDFa/LIDFb,
-// otherwise the constant user G. direction need not be normalized.
-float CanopyProjection(Canopy canopy, vec3 direction)
-{
-    if (canopy.lidfValid == 0) return canopy.G;
-    float length2 = dot(direction, direction);
-    float mu = length2 > 1.0e-24 ? abs(direction.y) * inversesqrt(length2) : 1.0;
-    return lidfProjection(canopy.lidf, mu);
-}
+#include "voxel_leaf_shared.h"
 
 // 模块：漫射求积方向的 G。因互为反向的两方向 |y| 相同，宿主端只存 32 个值，下标取 angle>>1。
 // G of the diffuse quadrature direction DIFFUSE_DIRECTIONS[angle], also after
@@ -673,7 +662,10 @@ float ResolveTurbidDensity(int bufferId, uint canopyId, ivec3 voxelId, ivec3 vox
     if (mediumId >= 0) return max(voxelHexs[mediumId].rho, 0.0);
     if (setting.islad >= 1) return max(lads[SurfFlatten(voxelId, voxelRes)], 0.0);
     // Objects with geometry-derived leaf density carry it per voxel.
+    // 2026-12-15：三维栅格参数（LAI + 冠层高度，surface_raster.h）把逐体元 LAD 写在 leafDensity；< 0 表示冠层高度范围之外、
+    //   明确无叶（密度 0），与主机端 surface_raster::resolvedLeafDensity 同一规则。未用栅格时 leafDensity ≥ 0，逐位不变。
     float leafDensity = voxelLinks[bufferId].leafDensity;
+    if (leafDensity < 0.0) return 0.0;
     return leafDensity > 0.0 ? leafDensity : max(canopies[canopyId].density, 0.0);
 }
 
@@ -709,12 +701,22 @@ float HexHotspotDensity(int bufferId, vec3 direction, float density, float G)
                           voxelHexs[mediumId].ay,
                           voxelHexs[mediumId].az)) / max(G, 1.0e-6);
     }
+    // A7-3：HEX LOD 根节点（model == 5）的 (ax, ay, az) 已是绝对轴向消光系数（1/m），
+    // 等效热点密度为 (权重·a) / G（使 密度·G = 绝对消光，不再多乘 rho）。
+    if (mediumId >= 0 && voxelHexs[mediumId].model == 5) {
+        vec3 weights = abs(direction) /
+            max(dot(abs(direction), vec3(1.0)), 1.0e-12);
+        return max(dot(weights, vec3(voxelHexs[mediumId].ax,
+                                     voxelHexs[mediumId].ay,
+                                     voxelHexs[mediumId].az)), 0.0) / max(G, 1.0e-6);
+    }
     return density * ResolveClumpingIndex(bufferId, direction);
 }
 
 // 作用：沿一段路径 pathLength（场景单位，乘 sceneScale 换成米）的透过率与拦截率。
 // 输出：vec2(透过率 exp(-τ), 拦截率 1-exp(-τ))；τ = 密度·G·CI·长度；model==10 的 HEX 介质
-//       用方向消光系数 rho·(权重·(ax,ay,az)) 代替 density·G·CI。负输入一律截为 0。
+//       用方向消光系数 rho·(权重·(ax,ay,az)) 代替 density·G·CI；model==5（LOD 根节点）
+//       的 (ax,ay,az) 本身已是绝对轴向消光系数（1/m），直接取权重·a。负输入一律截为 0。
 // x 为透过率，y 为拦截率，二者使用相同的 rho*G*CI(direction)。
 vec2 ResolveTurbidInteraction(int bufferId, float density, float G,
                               vec3 direction, float pathLength, float sceneScale)
@@ -724,6 +726,19 @@ vec2 ResolveTurbidInteraction(int bufferId, float density, float G,
         vec3 weights = abs(direction) /
             max(dot(abs(direction), vec3(1.0)), 1.0e-12);
         float extinction = voxelHexs[mediumId].rho * dot(
+            weights, vec3(voxelHexs[mediumId].ax,
+                          voxelHexs[mediumId].ay,
+                          voxelHexs[mediumId].az));
+        float transmission = exp(-max(extinction, 0.0) *
+                                  max(pathLength, 0.0) *
+                                  max(sceneScale, 0.0));
+        return vec2(transmission, 1.0 - transmission);
+    }
+    // A7-3：HEX LOD 根节点（model == 5）直接用绝对轴向消光系数，与 HierarchyTransmission 一致。
+    if (mediumId >= 0 && voxelHexs[mediumId].model == 5) {
+        vec3 weights = abs(direction) /
+            max(dot(abs(direction), vec3(1.0)), 1.0e-12);
+        float extinction = dot(
             weights, vec3(voxelHexs[mediumId].ax,
                           voxelHexs[mediumId].ay,
                           voxelHexs[mediumId].az));
@@ -1028,6 +1043,13 @@ float TurbidCellExtinction(int bufferId, ivec3 cell, vec3 direction)
         return max(voxelHexs[mediumId].rho * dot(weights, vec3(voxelHexs[mediumId].ax,
             voxelHexs[mediumId].ay, voxelHexs[mediumId].az)), 0.0) * setting.scale;
     }
+    // A7-3：HEX LOD 根节点（model == 5）的 (ax, ay, az) 已是绝对轴向消光系数（1/m），
+    // 直接与方向权重作点积，与 HierarchyTransmission（functions.glsl:851）一致，不再多乘 rho·G。
+    if (mediumId >= 0 && voxelHexs[mediumId].model == 5) {
+        vec3 weights = abs(direction) / max(dot(abs(direction), vec3(1.0)), 1.0e-12);
+        return max(dot(weights, vec3(voxelHexs[mediumId].ax,
+            voxelHexs[mediumId].ay, voxelHexs[mediumId].az)), 0.0) * setting.scale;
+    }
     float density = ResolveTurbidDensity(bufferId, canopyId, cell, ivec3(setting.voxelSize));
     return density * max(CanopyG(canopyId, direction), 0.0)
         * ResolveClumpingIndex(bufferId, direction) * setting.scale;
@@ -1084,7 +1106,9 @@ float TurbidBoxSegmentOpticalDepth(vec3 start, vec3 end)
     }
     float t = t0;
     float tau = 0.0;
-    for (int i = 0; i < 1024 && t < t1; ++i) {
+    // A7-2：按计算域曼哈顿格数（nx+ny+nz+3）放宽 DDA 步数上限（下限保留 1024），大网格或掠射方向不再静默截断。
+    int maxSteps = max(1024, int(setting.voxelSize.x + setting.voxelSize.y + setting.voxelSize.z) + 3);
+    for (int i = 0; i < maxSteps && t < t1; ++i) {
         float next = min(min(tMax.x, tMax.y), tMax.z);
         float segmentEnd = min(next, t1);
         int bufferId;
@@ -1193,7 +1217,9 @@ bool TurbidPeriodicBegin(vec3 start, vec3 direction, out TurbidPeriodicWalk w)
     w.period = max(ivec2(setting.voxelSize.x, setting.voxelSize.z), ivec2(1));
     w.startTile = TurbidPeriodicTile(w.cell, w.period);
     w.limit = TurbidPeriodicLimit();
-    w.remaining = 1024 * (1 + w.limit);
+    // A7-2：周期遍历每块步数上限同样随网格尺寸缩放（下限 1024），避免大网格掠射截断。
+    int stepsPerTile = max(1024, int(setting.voxelSize.x + setting.voxelSize.y + setting.voxelSize.z) + 3);
+    w.remaining = stepsPerTile * (1 + w.limit);
     w.origin = a;
     w.direction = dir;
     return true;
@@ -1627,112 +1653,6 @@ vec2 scattering_phase_function_direct_XZY(vec3 directioni,vec3 directionj)
     return Gamma;
 }
 /////--------------------------------------------
-// 模块：Ross (1981) 双朗伯球形叶散射相函数（论文形式）。输出 x = GammaR/(ρ+τ) 的系数形式
-//       (sin a - a cos a)/(3π)，y = cos a/3（带符号，使后向散射只含 ρ/3，见下方原注释）。
-//       其中 a 为入射与散射传播方向的夹角（a=π 为后向散射）。
-//-- leaf scattering phase function
-///----------------------------------------------
-vec2 scattering_phase_function_direct_XZY_paper(vec3 directioni,vec3 directionj)
-{
-    // vec2 Gamma;
-    // float thetai = acos(directioni.y);
-    // float thetaj = acos(directionj.y);
-    // float alphai = 0,alphaj = 0;
-    // alphai = atan2(directioni.z,directioni.x);
-    // alphaj = atan2(directionj.z,directionj.x);
-    // //入射方向与出射方向的夹角余弦值; Cosine value of scattering angle between incident direction and exit direction
-    // float cosa = directioni.y * directionj.y + sin(thetai) * sin(thetaj)*cos(alphai-alphaj);
-    // //scattering angle 
-    // float a = acos(cosa);
-    // float sina = sin(a);
-    // Gamma.x = (sina - a * cosa) / 3 * PI;
-    // Gamma.y = cosa / 3;
-    // return Gamma;
-
-     vec2 Gamma;
-    //入射方向与出射方向的夹角余弦值; Cosine value of scattering angle between incident direction and exit direction
-    // 2026-12-05：原先由 acos(y)、atan2 重建球面坐标再用球面三角公式求 cosa，浮点舍入会让 |cosa| 略大于 1，
-    // 观测方向与太阳方向重合或相反（热点/逆热点）时 acos(cosa) 得 NaN 并污染像元。
-    // 改为单位向量点积并钳位到 [-1, 1]；对单位向量与原公式在舍入误差内相同。
-    float cosa = clamp(dot(normalize(directioni), normalize(directionj)), -1.0, 1.0);
-    //scattering angle 
-    float a = acos(cosa);
-    float sina = sqrt(max(1.0 - cosa * cosa, 0.0));
-    // Ross (1981) bi-Lambertian spherical leaves; a is the angle between the
-    // incident and scattered propagation directions (a = pi: backscatter):
-    //   Gamma = (rho+tau)/(3 pi) (sin a - a cos a) + tau/3 cos a
-    // Gamma.y is signed so that backscatter carries rho/3 only.
-    Gamma.x = (sina - a * cosa) / (3 * PI);
-    Gamma.y = cosa / 3.0;
-    return Gamma;
-}
-
-// 模块：CanopyPhase —— 冠层面积散射相函数，输出 vec2(GammaR, GammaT-GammaR)。
-//       有 LIDF 时精确积分 SAIL 各类（lidf_common.h）；否则用球形形状乘 G/0.5 缩放，保证能量守恒。
-// Area scattering phase function of a canopy with the arguments of
-// scattering_phase_function_direct_XZY_paper: towardSource points to the
-// source, rayDirection from the observer into the scene (the scattered light
-// propagates along -rayDirection). Returns x = GammaR, y = GammaT - GammaR, so
-// Gamma = x (rho + tau) + y tau, normalized as (1/pi) int Gamma = (rho+tau) G.
-// With a LIDF the SAIL classes are integrated exactly (lidf_common.h);
-// otherwise the spherical shape is scaled to the constant G (G/0.5), so that
-// Gamma/G stays energy conserving for any G.
-vec2 CanopyPhase(Canopy canopy, vec3 towardSource, vec3 rayDirection)
-{
-    if (canopy.lidfValid == 0)
-        return scattering_phase_function_direct_XZY_paper(towardSource, rayDirection)
-            * (max(canopy.G, 0.0) / 0.5);
-    vec3 s = normalize(towardSource);
-    vec3 o = -normalize(rayDirection);
-    float gammaR = 0.0;
-    float gammaT = 0.0;
-    lidfGamma(canopy.lidf, s.x, s.y, s.z, o.x, o.y, o.z, gammaR, gammaT);
-    return vec2(gammaR, gammaT - gammaR);
-}
-
-
-// 模块：Hotspot_Kuusk —— 太阳路径与观测路径的双向空隙概率 P（含热点相关项），公式见下方原注释。
-// 输入：directioni/directionj（均指向场景外，y 向上）、pl_from/pl_to（两路径长度）、density、
-//       hs（叶片尺寸，m）、gFrom/gTo（两方向叶片投影 G）；输出：P（无相关时等于 Ts·Tv）。
-// 步骤 1：求太阳/观测天顶角正切 tans/tanv（cos 下限 1e-3 防止掠射发散）与相对方位 cosphi，
-//         得到 dso；水平投影过短时视为同方位（cosphi=1）。
-// 步骤 2：a = ks = dso·z/hs（z 为竖直深度）；(1-e^-a)/a 在 a≤0.1 时用一阶展开避免舍入。
-// 步骤 3：组装指数项 xx，G 相等时用原先的化简式（保持旧结果），输出 exp(xx·density)。
-// Kuusk (1991, 1995) bidirectional gap probability of the sun and view paths
-// from a scattering point, both directions pointing away from the scene:
-//   P = exp(-rho (Gs ls + Gv lv) + rho sqrt(Gs Gv ls lv) (1 - exp(-a)) / a)
-// with a = z * dso / hs, z the vertical depth, hs the leaf size in metres and
-//   dso = sqrt(tan^2 ts + tan^2 tv - 2 tan ts tan tv cos(phi_s - phi_v)),
-// so a vanishes in the exact backscatter direction (full correlation).
-// gFrom/gTo are the leaf projections G of the sun and view directions, the
-// same ones used for the extinction that defined pl_from/pl_to (SAIL uses
-// sqrt(ks ko) for the correlated term); without correlation P = Ts * Tv.
-float Hotspot_Kuusk(vec3 directioni,vec3 directionj, float pl_from, float pl_to, float density, float hs,
-                    float gFrom, float gTo)
-{
-    float mus = max(directioni.y, 1.0e-3);
-    float muv = max(directionj.y, 1.0e-3);
-    float tans = sqrt(max(1.0 - mus * mus, 0.0)) / mus;
-    float tanv = sqrt(max(1.0 - muv * muv, 0.0)) / muv;
-    vec2 sunAzimuth = directioni.xz;
-    vec2 viewAzimuth = directionj.xz;
-    float cosphi = (dot(sunAzimuth, sunAzimuth) > 1.0e-12 && dot(viewAzimuth, viewAzimuth) > 1.0e-12)
-        ? dot(normalize(sunAzimuth), normalize(viewAzimuth)) : 1.0;
-    float dso = sqrt(max(tans * tans + tanv * tanv - 2.0 * tans * tanv * cosphi, 0.0));
-    float depth = sqrt(max(pl_from * mus, 0.0) * max(pl_to * muv, 0.0));
-    float ks = dso * depth / max(hs, 1.0e-6);
-    float xtemp = ks <= 0.1 ? 1.0 - ks * 0.5 : (1.0 - exp(-ks)) / ks;
-    float chs = sqrt(max(pl_from * pl_to, 0.0)) * xtemp;
-    float gs = max(gFrom, 0.0);
-    float gv = max(gTo, 0.0);
-    float xx = gs == gv ? (chs - pl_from - pl_to) * gs // constant G: the former expression
-        : sqrt(gs * gv) * chs - gs * pl_from - gv * pl_to;
-    float hotspot = exp(xx * density);
-    return hotspot;
-}
-
-
-
 // 作用：两方向各分量差均小于 EPSION_2（0.01）时视为同一方向（非归一化的逐分量比较）。
 bool checkSameDirection(vec3 directioni, vec3 directionj)
 {
@@ -1753,13 +1673,7 @@ bool checkSameDirection(vec3 directioni, vec3 directionj)
 }
 
 
-// 作用：经验关系 0.88·(1-exp(-0.7·LAI^0.75))，由叶面积指数 lai 得到一个 0~0.88 的修正系数
-//       （名称提示为“再校正”，具体含义与来源待核对）。
-float calReCor(float lai)
-{
-    float reCor = 0.88 * (1 - exp(-0.7 * pow(lai, 0.75)));
-    return reCor;
-}
+
 
 
 // 作用：把土壤含水量统一成体积分数：>1 视为百分数（×0.01），并限制到 [0, 饱和含水量]。
@@ -1892,22 +1806,7 @@ float soilBottomTemperatureC(float tsoil)
 // interval integrals of 1/2 tau^-1/2 dtau).  Relative error of the interval
 // weights <= 0.5 % up to 30 days back, 1 % up to 120 days (FacetEB
 // soilMemoryModes uses the same formula in double precision).
-void soilMemoryMode(int j, float dtime, out float weight, out float decay)
-{
-    float dt = max(dtime, 1.0);
-    // 说明：速率 s 在 1/(10 年)（3.15e8 s）到 30/(TLASTNUM·dt) 之间按对数等间隔取 SOIL_MEMORY_MODES 个；
-    //       梯形求积端点半权重，j=0 额外加 2.0 以并入低于 s_min 的尾部；x 很小时 1-e^-x 用泰勒展开避免舍入。
-    float logMin = -log(3.15e8);
-    float logMax = log(30.0 / (float(TLASTNUM) * dt));
-    float h = (logMax - logMin) / float(SOIL_MEMORY_MODES - 1);
-    float s = exp(logMin + h * float(j));
-    float coefficient = j == 0 ? 0.5 * h + 2.0
-                      : (j == SOIL_MEMORY_MODES - 1 ? 0.5 * h : h);
-    float x = s * dt;
-    float oneMinusDecay = x < 1.0e-3 ? x * (1.0 - x * (0.5 - x / 6.0)) : 1.0 - exp(-x);
-    decay = exp(-x);
-    weight = coefficient * 0.5 / sqrt(PI * s) * oneMinusDecay * exp(-float(TLASTNUM) * x);
-}
+#include "voxel_soil_memory.h"
 
 
 

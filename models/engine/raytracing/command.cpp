@@ -199,6 +199,20 @@ void Command::recordCommandBuffer(const VkCommandBuffer& cmdBuf, std::shared_ptr
         ? static_cast<uint32_t>(raytracingio->dispatchRowCount)
         : static_cast<uint32_t>(raytracingio->imageSize.y);
 
+    // A8-5：每次追踪首块（imageOffsetY == 0）清零末尾 4 字节非有限样本计数器，避免跨视角或自适应侦察遍累加误导告警。
+    if (raytracingio->setting.imageOffsetY == 0 && raytracingio->m_virtualio && raytracingio->m_virtualio->m_pBufferStorage) {
+        const VkDeviceSize counterOffset =
+            static_cast<VkDeviceSize>(raytracingio->imageSize.x) * raytracingio->imageSize.y *
+            raytracingio->n_wave * sizeof(float);
+        vkCmdFillBuffer(cmdBuf, raytracingio->m_virtualio->m_pBufferStorage->buffer, counterOffset, sizeof(float), 0U);
+        VkMemoryBarrier clearBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        clearBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        clearBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                             0, 1, &clearBarrier, 0, nullptr, 0, nullptr);
+    }
+
     vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_pipeline);
     vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_pipelineLayout, 0,
                             static_cast<uint32_t>(1), &m_descSet, 0, nullptr);

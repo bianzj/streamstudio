@@ -3,6 +3,10 @@
 
 组分温度任务（inv.lsct2、inv.lsct3）在 component_tasks.py。
 
+发射率：直接给两个波段的有效发射率时照用；给土壤/叶片发射率 + LAI 时，按引擎同一套
+TiRT 四组分热权重（streaminv.rt.hom.component_emissivities）计算，需要 sza/saa/vaa；
+缺太阳几何时按常数缺省并写进 degraded（2026-12-10，用户决定统一到引擎四分量）。
+
 健壮性约定（用户的“工业级”定义：中间出错也要有结果）：
 - 可选输入缺失时用参数里的常数并写进 degraded；
 - 按行块计算，某块出错时逐行重试，单行仍失败只置 RETRIEVAL_FAILED，其余照常输出；
@@ -22,10 +26,27 @@ SLSTR_VIEW_ZENITH_NODES_DEG = [0, 3, 14.9, 38.6, 44.5, 51.2, 58, 65, 70, 75, 80]
 SLSTR_WATER_VAPOUR_EDGES_CM = [0, 1.25, 2.25, 3.25, 4.25, 5.25, 100]
 
 
+def _validate_valid_range(valid_range) -> tuple[float, float]:
+    try:
+        items = list(valid_range)
+    except TypeError:
+        raise InputError(f"validRangeK 须为两个有限数值 [minK, maxK]，实际为：{valid_range!r}") from None
+    if len(items) != 2:
+        raise InputError(f"validRangeK 须为两个有限数值 [minK, maxK]，实际为：{valid_range!r}")
+    try:
+        low, high = float(items[0]), float(items[1])
+    except (TypeError, ValueError):
+        raise InputError(f"validRangeK 须为两个有限数值 [minK, maxK]，实际为：{valid_range!r}") from None
+    if not (np.isfinite(low) and np.isfinite(high) and low < high):
+        raise InputError(f"validRangeK 须满足有限且下界 < 上界，实际为：[{low}, {high}]")
+    return (low, high)
+
+
 def load_split_window_coefficients(ctx, value, valid_range):
     from streaminv.calibration import legacy_split_window_model, load_split_window_model
     from streaminv.lst import SplitWindowModel
 
+    checked_range = _validate_valid_range(valid_range)
     path = Path(str(value))
     if not path.is_absolute():
         path = (ctx.base_dir / path).resolve()
@@ -40,21 +61,51 @@ def load_split_window_coefficients(ctx, value, valid_range):
         document = json.loads(text)
         try:
             model = SplitWindowModel(np.asarray(document["viewZenithNodesDeg"], float), np.asarray(document["waterVapourEdgesCm"], float),
-                                     np.asarray(document["coefficients"], float), tuple(valid_range))
+                                     np.asarray(document["coefficients"], float), checked_range)
         except KeyError as exc:
             raise InputError(f"分裂窗系数 JSON 缺少 {exc}；须有 viewZenithNodesDeg、waterVapourEdgesCm、coefficients") from None
         ctx.result["coefficientFormat"] = "engine-json"
         return model
     table = np.loadtxt(path, comments="#")
     model = legacy_split_window_model(table, np.asarray(SLSTR_VIEW_ZENITH_NODES_DEG, float), np.asarray(SLSTR_WATER_VAPOUR_EDGES_CM, float),
-                                      coefficient_columns=slice(2, 10), valid_temperature_range_k=tuple(valid_range))
+                                      coefficient_columns=slice(2, 10), valid_temperature_range_k=checked_range)
     ctx.result["coefficientFormat"] = "legacy-slstr-table"
     return model
 
 
+GEOMETRY_KEYS = ("sza", "saa", "vaa")
+
+
+def split_window_emissivity(ctx, soil, leaf, lai, vza, geometry, shape):
+    """分裂窗两个波段的混合像元有效发射率（inv.split_window 与 sensors.read 共用的唯一实现）。
+
+    soil、leaf：(短波段, 长波段) 的土壤 / 叶片发射率；lai、vza：同网格数组；geometry：{"sza", "saa", "vaa"} → 数组或 None（度）；
+    参数取 ctx.parameters 的 hotspot、defaultEmissivityShort、defaultEmissivityLong。返回 (e1, e2)。
+
+    2026-12-10（用户决定）：用引擎同一套 TiRT 四组分热权重（streaminv.rt.hom.component_emissivities，
+    顺序 soilSun / soilShade / leafSun / leafShade，四项和即方向有效发射率），不再用 LS4T 的 exp(−G·LAI/cosθ) 近似
+    （streaminv.lst.effective_emissivity）——那会形成第二套发射率关系。缺太阳几何时四组分无法计算，按常数发射率并写
+    degraded: emissivity-geometry-default（不静默换用第二套公式）。
+    """
+    p = ctx.parameters
+    missing = [key for key in GEOMETRY_KEYS if geometry.get(key) is None]
+    if not missing:
+        from streaminv.rt.hom import component_emissivities
+        hotspot = float(p["hotspot"])
+        relative_azimuth = np.asarray(geometry["vaa"], float) - np.asarray(geometry["saa"], float)
+        e1, e2 = (np.broadcast_to(np.sum(component_emissivities(lai, hotspot, s, l, vza, geometry["sza"], relative_azimuth), axis=0),
+                                  shape).copy() for s, l in zip(soil, leaf))
+        ctx.result["emissivitySource"] = "TiRT four-component thermal weights (same model as the engine)"
+        ctx.result["emissivityHotspot"] = hotspot
+        return e1, e2
+    ctx.degrade("emissivity-geometry-default",
+                f"缺少太阳/观测方位角输入（{'、'.join(missing)}），四组分发射率无法计算，按常数 {p['defaultEmissivityShort']}/{p['defaultEmissivityLong']} 计算")
+    ctx.result["emissivitySource"] = "constant default (missing solar geometry)"
+    return np.full(shape, float(p["defaultEmissivityShort"])), np.full(shape, float(p["defaultEmissivityLong"]))
+
+
 def split_window(ctx):
     from streamcore.quality import QualityFlag
-    from streaminv.lst import effective_emissivity, vegetation_fraction_from_lai
 
     p = ctx.parameters
     ctx.progress(2, "读取分裂窗系数")
@@ -87,10 +138,8 @@ def split_window(ctx):
         leaf2 = ctx.array(ctx.field("leafEmissivityLong", default=LEAF_EMISSIVITY))
         if not (ctx.has("leafEmissivityShort") and ctx.has("leafEmissivityLong")):
             ctx.degrade("leaf-emissivity-default", f"缺少叶片发射率，按 {LEAF_EMISSIVITY} 计算")
-        fraction = vegetation_fraction_from_lai(ctx.array(ctx.field("lai")), vza)
-        e1 = effective_emissivity(soil1, leaf1, fraction, scattering_factor=float(p["scatteringFactor"]))
-        e2 = effective_emissivity(soil2, leaf2, fraction, scattering_factor=float(p["scatteringFactor"]))
-        ctx.result["emissivitySource"] = "LS4T mixed-pixel emissivity from soil/leaf emissivity and LAI"
+        geometry = {key: ctx.array(ctx.field(key)) if ctx.has(key) else None for key in GEOMETRY_KEYS}
+        e1, e2 = split_window_emissivity(ctx, (soil1, soil2), (leaf1, leaf2), ctx.array(ctx.field("lai")), vza, geometry, ctx.grid.shape)
     else:
         e1 = np.full(ctx.grid.shape, float(p["defaultEmissivityShort"]))
         e2 = np.full(ctx.grid.shape, float(p["defaultEmissivityLong"]))

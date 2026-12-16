@@ -59,6 +59,8 @@ bool Descriptor::createDescriptor(std::shared_ptr<VoxelrtIO> &modelio){
     bindings.addBinding(VoxelrtbindingInd::lad, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);
     bindings.addBinding(VoxelrtbindingInd::hex, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);
     bindings.addBinding(VoxelrtbindingInd::waterSet, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);
+    bindings.addBinding(VoxelrtbindingInd::voxelSpectral, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);  // 2026-12-15
+    bindings.addBinding(VoxelrtbindingInd::voxelTemperature, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, flags);  // 2026-12-16
 
 
     // 步骤 2：创建布局、池与描述符集（池容量为 1 个集）。
@@ -139,6 +141,12 @@ bool Descriptor::createDescriptor(std::shared_ptr<VoxelrtIO> &modelio){
     updates.emplace_back(bindings.makeWrite(m_descSet, VoxelrtbindingInd::hex, &dbiHex));
     VkDescriptorBufferInfo dbiWaterSet{meshio->m_pWaterSetBuffer->buffer, 0, VK_WHOLE_SIZE};
     updates.emplace_back(bindings.makeWrite(m_descSet, VoxelrtbindingInd::waterSet, &dbiWaterSet));
+    // 2026-12-15：逐体元光谱行（三维栅格参数；未配置时为单个 0 占位）。
+    VkDescriptorBufferInfo dbiVoxelSpectral{modelio->m_pVoxelSpectralBuffer->buffer, 0, VK_WHOLE_SIZE};
+    updates.emplace_back(bindings.makeWrite(m_descSet, VoxelrtbindingInd::voxelSpectral, &dbiVoxelSpectral));
+    // 2026-12-16：逐体元组分温度覆盖（三维栅格参数；未配置时为单个 (-1, -1) 占位）。
+    VkDescriptorBufferInfo dbiVoxelTemperature{modelio->m_pVoxelTemperatureBuffer->buffer, 0, VK_WHOLE_SIZE};
+    updates.emplace_back(bindings.makeWrite(m_descSet, VoxelrtbindingInd::voxelTemperature, &dbiVoxelTemperature));
 
     vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(updates.size()), updates.data(), 0, nullptr);
     return true;

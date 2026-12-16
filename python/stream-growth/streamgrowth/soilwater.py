@@ -24,6 +24,70 @@ def critical_soil_moisture(et0, depnr, smw, smfc):
     return (1.0 - sweaf) * (smfc - smw) + smw
 
 
+class CanopyWater:
+    """逐日单点冠层水库（mm）。雨先经过冠层；灌溉仍直接入根区。"""
+
+    FIELDS = ("canopy_water_mm", "throughfall_mm", "wet_evaporation_mm", "observation_delta_mm",
+              "drainage_mm", "runoff_mm", "water_balance_error_mm")
+
+    def __init__(self, capacity_per_lai):
+        self.capacity_per_lai = capacity_per_lai
+        self.store = np.zeros(1)
+        self.rows = []
+
+    def begin(self, water, observed, *, obs_weight: float = 1.0, obs_depth_cm: float | None = None):
+        # 根区观测代表日初剖面均值。支持置信权重与探头深度折减；外部改变量单列，不当作降雨或灌溉。
+        self.previous = (water.w_root + water.w_low) * 10 + self.store
+        self.drainage = water.totals["drainage"].copy()
+        self.runoff = water.totals["runoff"].copy()
+        self.delta = np.zeros(1)
+        self.voxel_delta = np.zeros(1)
+        if observed is not None:
+            w = max(0.0, min(1.0, float(obs_weight)))
+            if obs_depth_cm is not None and obs_depth_cm > 0:
+                w *= min(1.0, float(obs_depth_cm) / max(float(water.rd[0]), 1e-6))
+            if w > 0.0:
+                if w >= 1.0:
+                    corrected = observed * water.rd
+                else:
+                    sm_now = water.w_root / water.rd
+                    corrected = (sm_now + w * (observed - sm_now)) * water.rd
+                self.delta = (corrected - water.w_root) * 10
+                water.w_root[:] = corrected
+
+    def apply_voxel_moisture(self, water, target_sm: float | None, *, weight: float = 1.0):
+        """日末吸收 3D VoxelEB 根区含水量反馈，改变量单独记入 voxel_delta 保持水量账闭合。"""
+        if target_sm is None or not water.on:
+            return
+        w = max(0.0, min(1.0, float(weight)))
+        if w <= 0.0:
+            return
+        sm_now = water.w_root / water.rd
+        corrected = (sm_now + w * (float(target_sm) - sm_now)) * water.rd
+        self.voxel_delta = (corrected - water.w_root) * 10
+        water.w_root[:] = corrected
+
+    def partition(self, rain, lai, potential):
+        # 日初绿叶面积约束蓄水；叶面积减少时超额水随穿透雨返回地面。
+        incoming = self.store + rain
+        retained = np.minimum(incoming, self.capacity_per_lai * lai)
+        self.through = incoming - retained
+        # 湿冠层蒸发优先占用冠层潜在蒸散，不叠加第二份能量预算。
+        self.evap = np.minimum(retained, potential)
+        self.store[:] = retained - self.evap
+        return self.through, potential - self.evap
+
+    def finish(self, water, rain, irr, tra, evs):
+        # Bucket 内部 drainage 是 cm，runoff 已是 mm。累计降雨仍按冠层上方记录。
+        water.totals["rain"] += rain - self.through
+        drain = (water.totals["drainage"] - self.drainage) * 10
+        runoff = water.totals["runoff"] - self.runoff
+        current = (water.w_root + water.w_low) * 10 + self.store
+        error = self.previous + rain + irr + self.delta + self.voxel_delta - current - drain - runoff - tra - evs - self.evap
+        self.rows.append({key: float(value[0]) for key, value in zip(self.FIELDS, (
+            self.store, self.through, self.evap, self.delta, drain, runoff, error))})
+
+
 class Bucket:
     def __init__(self, n, *, smw, smfc, sm0, rd, rdm, initial_fraction, regime, sope=10.0, infiltration_loss=0.0):
         self.n = n

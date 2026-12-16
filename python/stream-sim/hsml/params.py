@@ -113,6 +113,11 @@ def apply_to_project(project: dict, theta: dict[str, float]) -> None:
     leaf["Vcmax"] = float(theta["vcmax"])
     leaf["m"] = float(theta["ball_berry_m"])
     soil = _material(project, "soilset")["params"]
+    # 2026-12-16：2.3.0 起 Soil 缺省启用 Sellers/Johansen 会覆盖 rss/lambdas；显式设为 constant 才按采样值运行。
+    soil["soilThermalMethod"] = "constant"
+    soil["soilResistanceMethod"] = "constant"
+    soil.pop("thermalMethod", None)
+    soil.pop("rssMethod", None)
     soil["lambdas"] = float(theta["soil_lambda"])
     soil["rss"] = float(theta["soil_rss"])
     if "bsm_smc" in theta:

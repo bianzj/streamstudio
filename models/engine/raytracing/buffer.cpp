@@ -171,7 +171,8 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
     const size_t adaptiveExtra = raytracingio->rtAdaptive
         ? 16 + 2 * static_cast<size_t>(raytracingio->imageSize.x) * raytracingio->imageSize.y : 0;
     std::vector<float> outputImage(outputSize + 1 + adaptiveExtra, 0.0);
-    virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufStorage, outputImage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "raytracing/buffer.cpp:173"));
+    // A8-5：显式附加 VK_BUFFER_USAGE_TRANSFER_DST_BIT，供每次追踪前 vkCmdFillBuffer 清零末尾非有限样本计数器。
+    virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufStorage, outputImage, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "raytracing/buffer.cpp:173"));
     cmdGen.submitAndWait(cmdBufStorage);
 
 

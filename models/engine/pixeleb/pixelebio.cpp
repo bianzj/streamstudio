@@ -141,6 +141,8 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
     // (Was: 00 UTC of the overpass day; 2026-11-21: floor(overpass - 24 h).)
     const int64_t lastNodeHour = static_cast<int64_t>(std::ceil((overpass - 300.0) / 3600.0)) - 1;
     const int requestedNodes = config.spinupHours;
+    // A11-5（2026-12-14）：实际使用的起转节点数（过境前没有可用整点时降级为 0，见下）；requestedNodes 保留用户请求值用于提示。
+    int spinupNodes = requestedNodes;
     const int64_t desiredStartHour = requestedNodes > 0 ? lastNodeHour - (requestedNodes - 1) : overpassHour;
     int64_t startHour = std::min(desiredStartHour, overpassHour);
     const bool yearEdgePack = pack.fullYear() && pack.year() == when.year;
@@ -149,11 +151,23 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
         // ERA5-Land de-accumulation also reads the hour before the start, so that hour must be covered too.
         const int64_t landLead = pack.leadHours();
         while (startHour < overpassHour && !pack.covers(variables, startHour - landLead, lastHour, coverageGap)) ++startHour;
-        const int64_t usableNodes = requestedNodes > 0 ? std::max<int64_t>(0, lastNodeHour - startHour + 1) : 0;
-        if (requestedNodes > 0 && usableNodes == 0 && !yearEdgePack)
-            throw std::runtime_error("气象数据包在过境时刻 " + formatUtc(overpass) + " 之前没有可用的整点时次，无法起转（temperature.spinupHours = " +
-                                     std::to_string(requestedNodes) + "）。请补充过境前的逐小时数据，或把起转节点数设为 0");
-        if (requestedNodes > 0 && usableNodes < requestedNodes) {
+        // A11-5：循环停在 overpassHour 并不表示该时次已被覆盖。原来仍按它算出 ≥ 1 个“可用”节点，警告写“改从该时次起转”，
+        // 随后在下面的覆盖检查处中止，信息误导。这里复核一次：未覆盖时可用节点为 0（整年数据包按年边界规则视为覆盖，行为不变）。
+        const bool startCovered = yearEdgePack || pack.covers(variables, startHour - landLead, lastHour, coverageGap);
+        const int64_t usableNodes = requestedNodes > 0 && startCovered ? std::max<int64_t>(0, lastNodeHour - startHour + 1) : 0;
+        if (requestedNodes > 0 && usableNodes == 0 && !yearEdgePack) {
+            // A11-5：原来在这里 throw 中止整次运行。改为降级为 0 个起转节点（与 temperature.spinupHours = 0 相同：只解过境节点，
+            // 初值取过境时刻 2 m 气温）继续运行并写 warning。过境时刻本身也没有数据时（startCovered 为假），由下面的覆盖检查报出准确的错误。
+            spinupNodes = 0;
+            startHour = overpassHour;
+            if (startCovered) {
+                const std::string text = "气象数据包在过境时刻 " + formatUtc(overpass) + " 之前没有可用的整点时次（过境前 5 min 内的整点由过境节点代替），"
+                    "无法按 temperature.spinupHours = " + std::to_string(requestedNodes) + " 起转；本次降级为 0 个起转节点：只求解过境时刻，"
+                    "组分温度与土壤热历史的初值取过境时刻 2 m 气温，结果可信度较低。请补充过境前的逐小时数据";
+                addRunWarning(text);
+                forcing.spinupNotes.push_back("起转降级：" + text);
+            }
+        } else if (requestedNodes > 0 && usableNodes < requestedNodes) {
             const std::string text = "气象数据包不覆盖要求的起转起点 " + formatUtc(static_cast<double>(desiredStartHour) * 3600.0) +
                 "（temperature.spinupHours = " + std::to_string(requestedNodes) + " 个时次），能量平衡改从数据包可用的最早时次 " +
                 formatUtc(static_cast<double>(startHour) * 3600.0) + " 起转，实际 " + std::to_string(usableNodes) + " 个时次；结果的土壤热历史偏短，请补充更早的逐小时数据";
@@ -163,7 +177,7 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
         forcing.spinupNodesUsed = static_cast<int>(usableNodes);
     }
     forcing.marchStartHour = startHour;
-    forcing.marchStart = requestedNodes > 0 ? static_cast<double>(startHour) * 3600.0 : overpass;
+    forcing.marchStart = spinupNodes > 0 ? static_cast<double>(startHour) * 3600.0 : overpass;  // A11-5：降级后按 0 个节点
     forcing.spinupUsedHours = (overpass - forcing.marchStart) / 3600.0;
     // 步骤 3d：检查数据包对 [firstHour, lastHour] 的覆盖（整年数据包允许年边界外沿用最近一小时），
     //          然后只载入所需范围与变量，并生成节点序列 nodes = 整点起转节点 + 过境节点。
@@ -196,7 +210,7 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
     for (size_t index = warningsBeforeLoad; index < pack.report().warnings.size(); ++index) log("警告：" + pack.report().warnings[index]);
     for (const auto& note : pack.notes()) log("气象强迫：" + note);
     // Whole-hour nodes from the march start, stopping 5 min before the overpass, then the overpass node itself.
-    if (requestedNodes > 0)
+    if (spinupNodes > 0)  // A11-5：降级为 0 个起转节点时只有过境节点
         for (double node = forcing.marchStart; node < overpass - 300.0; node += 3600.0) forcing.nodes.push_back(node);
     forcing.nodes.push_back(overpass);
     forcing.spinupNodesUsed = static_cast<int>(forcing.nodes.size()) - 1;
@@ -400,6 +414,18 @@ void writePixelEbProducts(const ImageConfig& config, const Grid& grid,
     // 摘要只统计 Rn、H、LE、G、u*、能量残差 六个通量波段（序号见上面 fluxNames）。
     for (const size_t index : {0, 1, 2, 3, 7, 9}) fluxStats.Add(bandStatistics(fluxNames[index], ebProducts.fluxes[index]));
     summary.Add("fluxes", fluxStats);
+    if (!ebProducts.ecoFluxes.empty()) {
+        const std::vector<std::string> ecoNames{
+            "evapotranspiration ET (mm h-1)", "canopy transpiration Ec (mm h-1)",
+            "soil evaporation Es (mm h-1)", "GPP (umol CO2 m-2 s-1)",
+            "NPP leaf net assimilation (umol CO2 m-2 s-1)"};
+        writeTiff(outputDir / "eb_eco_fluxes.tif", grid, ebProducts.ecoFluxes, ecoNames);
+        products.Add("eb_eco_fluxes.tif");
+        CPLJSONArray ecoStats;
+        for (size_t index = 0; index < ecoNames.size(); ++index)
+            ecoStats.Add(bandStatistics(ecoNames[index], ebProducts.ecoFluxes[index]));
+        summary.Add("ecoFluxes", ecoStats);
+    }
 
     // components.json：登记 components.tif 的来源与波段名，供 RT 模式引用。
     CPLJSONObject componentsInfo;

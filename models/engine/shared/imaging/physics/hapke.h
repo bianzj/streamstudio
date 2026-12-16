@@ -3,8 +3,8 @@
 // 功能：粗糙土壤的方向发射率（Hapke 形式，TiRT soilopt.hapke_emissivity）及其查表
 // 主要模块：
 //   1. hapkeEmissivity：给定观测天顶角、粗糙参数 K 与单次散射反照率 w 的方向发射率
-//   2. hapkeHemisphericalEmissivity：余弦加权半球平均（中点法 180 段）
-//   3. hapkeAlbedoForHemispherical：二分法反求使半球发射率等于地类给定值的 w
+//   2. hapkeHemisphericalEmissivity：余弦加权半球平均（闭式积分，2026-12-10 起；原为 180 段中点法）
+//   3. hapkeAlbedoForHemispherical：二分法反求使半球发射率等于地类给定值的 b（再换算 w）
 //   4. hapkeDirectionalEmissivity：由半球发射率直接得到方向发射率
 //   5. SoilEmissivityTable：按观测天顶角（0.1° 间隔）的发射率查找表
 // 数据流：地类/配置给出土壤半球发射率（含水量插值后，见 soil_emissivity.h）→ 反求 w →
@@ -37,33 +37,42 @@ inline double hapkeEmissivity(double viewZenithDeg, double K, double albedo)
     return std::clamp(base * (1.0 + term) / (1.0 + term * base), 0.0, 1.0);
 }
 
-// 说明：半球平均 = ∫ e(z)·2μ dμ（μ = cos z），中点法，各段权重 2μ/段数。
-// Cosine-weighted hemispherical mean by a midpoint rule in mu = cos(zenith) (180 bands, error < 1e-5).
-inline double hapkeHemisphericalEmissivity(double K, double albedo)
+// 说明：半球平均 = ∫ e(z)·2μ dμ（μ = cos z）。该积分对 e(μ)=b(1+2μ/K)/(1+2μb/K) 可解析求出
+//   （b = √(1−w)，u = 2b/K）：
+//     E(b) = (2/(a²b²)) · [u²/2 + (b−1)u + (1−b)·ln(1+u)]，a = 2/K
+//   2026-12-10：由 180 段中点法改为闭式（与原积分差 < 1e-5，但精确且更快），着色器
+//   background_hapke.glsl 使用同一闭式与同一反求（同一个锚定），CPU 与 GPU 发射率一致。
+inline double hapkeHemisphericalEmissivityFromBase(double K, double base)
 {
-    constexpr int kBands = 180;
-    double total = 0.0;
-    for (int band = 0; band < kBands; ++band) {
-        const double mu = (band + 0.5) / kBands;
-        const double zenith = std::acos(std::min(mu, 1.0)) * 180.0 / kPi;
-        total += 2.0 * mu * hapkeEmissivity(zenith, K, albedo) / kBands;
-    }
-    return std::clamp(total, 0.0, 1.0);
+    const double k = std::max(K, 1e-6);
+    const double b = std::clamp(base, 1e-6, 1.0);
+    const double a = 2.0 / k;
+    const double u = a * b;
+    const double value = (2.0 / (a * a * b * b)) * (0.5 * u * u + (b - 1.0) * u + (1.0 - b) * std::log1p(u));
+    return std::clamp(value, 0.0, 1.0);
 }
 
-// 说明：target 不小于 w = 0 时的半球发射率（即无法达到）时返回 0；否则二分 60 次，
-//       利用半球发射率随 w 单调下降的性质。
-// Single-scattering albedo whose hemispherical emissivity equals `target` (bisection; monotone decreasing).
+inline double hapkeHemisphericalEmissivity(double K, double albedo)
+{
+    const double w = std::clamp(albedo, 0.0, 0.999999);
+    return hapkeHemisphericalEmissivityFromBase(K, std::sqrt(std::max(1.0 - w, 0.0)));
+}
+
+// 说明：target 不小于 1（b = 1 时的半球发射率）时返回 0；否则二分 60 次，利用半球发射率随 b
+//       单调上升的性质，直接解出 b 再换算 w = 1 − b²。
+// Single-scattering albedo whose hemispherical emissivity equals `target` (bisection in b; monotone increasing).
 inline double hapkeAlbedoForHemispherical(double K, double target)
 {
-    if (!(target < hapkeHemisphericalEmissivity(K, 0.0))) return 0.0;
-    double low = 0.0, high = 0.999999;
+    if (!(target < 1.0)) return 0.0;
+    const double goal = std::clamp(target, 0.0, 1.0);
+    double low = 1e-6, high = 1.0;
     for (int iteration = 0; iteration < 60; ++iteration) {
         const double mid = 0.5 * (low + high);
-        if (hapkeHemisphericalEmissivity(K, mid) > target) low = mid;
+        if (hapkeHemisphericalEmissivityFromBase(K, mid) < goal) low = mid;
         else high = mid;
     }
-    return 0.5 * (low + high);
+    const double b = 0.5 * (low + high);
+    return std::clamp(1.0 - b * b, 0.0, 0.999999);
 }
 
 // 作用：由半球发射率与 K 直接求某观测天顶角的方向发射率（每次都重新二分，批量调用请用下面的查表）。
@@ -93,6 +102,9 @@ public:
         return values_[index] * (1.0 - fraction) + values_[index + 1] * fraction;
     }
     double albedo() const { return albedo_; }
+    // 2026-12-11：GPU 成像上传整张表（pixel_imaging.comp hapkeAt 按同一规则插值）。
+    static constexpr int steps() { return kSteps; }
+    const std::array<double, 901>& values() const { return values_; }
 
 private:
     static constexpr int kSteps = 900;  // 0.1 deg

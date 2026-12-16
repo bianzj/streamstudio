@@ -23,9 +23,11 @@
 import { normalizeSpecular, meshSpecular } from './material-specular.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, NORMAL_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from './energy-convergence.js'
 // 2026-12-08 参数统一：新建工程 / 缺字段回退值取同一定义（与 classes.json、引擎 fileio_json.cpp 相同）。
-import { SCENE_FALLBACKS as FB, SKY_TEMPERATURE, FORMULA_DEFAULTS as FD, METHOD_OPTIONS, methodDefault, tirReflectanceFallback } from './param-defaults.js'
+import { SCENE_FALLBACKS as FB, SKY_TEMPERATURE, FORMULA_DEFAULTS as FD, METHOD_OPTIONS, methodDefault, tirReflectanceFallback, clampAtmosphereValue } from './param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#13）：旧键 / 旧取值的别名转换（读旧工程时转换，写出只用新键）。
 import { sceneMaterialMethods, sceneMethodSettings } from './method-options.js'
+// 2026-12-15：求解器模式统一协议（生成文件，勿手改）。
+import { ENGINE_SOLVERS, legacySolverMode } from './engine-protocol.generated.js'
 
 // 作用：未收敛可疑阈值的容错规整（2026-12-05）。它只决定“结果是否标为可疑”（2.2.0 起不再中止），
 //   所以不合规的写法一律修正而不是让工程打不开：字符串数字转数值；1–100 视为百分数；
@@ -71,7 +73,14 @@ export const isProjectFormat = (format) => format === PROJECT_FORMAT || LEGACY_P
 export const BUILTIN_METEO_PATH = 'defined/meteo.txt'
 export const normalizeMeteoPath = (path) => path === 'HiStream 内置气象数据' ? BUILTIN_METEO_PATH : path
 
-export const PROJECT_MODES = ['eVoxelEB', 'eFacetEB', 'eFacetRT', 'eVoxelRT', 'eRaytracing']
+// 2026-12-15：工程模式由统一协议推导（domain = scene 的求解器，取 e* 形式）；判定与归一化只此一份实现。
+export const PROJECT_MODES = Object.freeze(ENGINE_SOLVERS.filter((solver) => solver.domain === 'scene').map((solver) => solver.legacy))
+// 2026-12-15：工程 mode 归一化：协议标准名或任一别名（facetrt、FacetRT、voxel-rt、eVoxelEB …）→ 工程内部的 e* 形式；
+//   不是三维求解器（含 pixelrt 等像元求解器）返回 ''。写回磁盘仍是 e* 形式。
+export function normalizeProjectMode(mode) {
+  const legacy = legacySolverMode(mode)
+  return PROJECT_MODES.includes(legacy) ? legacy : ''
+}
 export const DEFAULT_SCENE_MODEL = 'models/default_building.obj'
 export const DEFAULT_SENSOR_BANDS = [475, 560, 668, 717, 842, 10500]
 
@@ -646,17 +655,41 @@ export function splitVehicleObj(content, { glassRule = VEHICLE_BINDING_RULES.fin
   const vertices = []
   const groups = []                       // { name, lines: [] }; faces keep order
   let head = [], current = null
+  let vCount = 0, vtCount = 0, vnCount = 0
+  // 将 OBJ 面行里的负索引（相对于当前已定义的 v/vt/vn 数量）转换为 1-based 正索引，
+  // 避免把顶点行整体提到文件头 head 后负索引指向错误顶点（如玻璃面引用到车身顶点）。
+  const resolveObjIndex = (token, count) => {
+    if (!token) return ''
+    const index = parseInt(token, 10)
+    if (!Number.isFinite(index) || index >= 0) return token
+    const resolved = count + index + 1
+    return resolved >= 1 ? String(resolved) : token
+  }
+  const normalizeFaceLine = (line) => {
+    if (!line.startsWith('f ') || !line.includes('-')) return line
+    const tokens = line.slice(2).trim().split(/\s+/).map((token) => {
+      const parts = token.split('/')
+      if (parts[0]) parts[0] = resolveObjIndex(parts[0], vCount)
+      if (parts[1]) parts[1] = resolveObjIndex(parts[1], vtCount)
+      if (parts[2]) parts[2] = resolveObjIndex(parts[2], vnCount)
+      return parts.join('/')
+    })
+    return 'f ' + tokens.join(' ')
+  }
   for (const line of lines) {
-    if (line.startsWith('v ')) vertices.push(line.slice(2).trim().split(/\s+/).slice(0, 3).map(Number))
-    // Vertex data may be interleaved with the faces: hoist it (indices are absolute, order per type is kept).
+    if (line.startsWith('v ')) { vertices.push(line.slice(2).trim().split(/\s+/).slice(0, 3).map(Number)); vCount += 1 }
+    else if (line.startsWith('vt ')) vtCount += 1
+    else if (line.startsWith('vn ')) vnCount += 1
+    // Vertex data may be interleaved with the faces: hoist it (negative face indices are resolved above).
     if (/^(v|vn|vt|vp)\s/.test(line)) { head.push(line); continue }
     if (/^[go]\s/.test(line)) { current = { name: line.slice(2).trim(), header: line, lines: [] }; groups.push(current); continue }
-    if (current) current.lines.push(line); else head.push(line)
+    const normalizedLine = normalizeFaceLine(line)
+    if (current) current.lines.push(normalizedLine); else head.push(normalizedLine)
   }
   const faceOf = (line) => line.slice(2).trim().split(/\s+/).map((token) => {
     const index = parseInt(token.split('/')[0], 10)
     return vertices[index < 0 ? vertices.length + index : index - 1]
-  })
+  }).filter(Boolean)
   const centroid = (points) => points.reduce((sum, p) => [sum[0] + p[0] / points.length, sum[1] + p[1] / points.length, sum[2] + p[2] / points.length], [0, 0, 0])
   const normalOf = (points) => {       // Newell
     let n = [0, 0, 0]
@@ -942,7 +975,8 @@ export function createMaterialPresets() {
 //   以保证旧工程结果不变（见下方 stabilityCorrection 等字段说明）。2026-12-09 方法选项：方法键的旧键 / 旧取值
 //   在 normalizeProject 中按别名转换（method-options.js），缺字段一律按推荐值（决定文档）。
 export function createDefaultProject(options = {}) {
-  const mode = PROJECT_MODES.includes(options.mode) ? options.mode : 'eVoxelEB'
+  // 2026-12-15：先把协议标准名 / 别名归一为 e* 形式再判断，不再把 facetrt 等静默回落成 eVoxelEB。
+  const mode = normalizeProjectMode(options.mode) || 'eVoxelEB'
   const now = new Date().toISOString()
   const presets = createMaterialPresets()
   return {
@@ -1115,7 +1149,7 @@ export function createDefaultProject(options = {}) {
         waterVapor: 2,
         aerosol: 'rural',
         visibility: 23,
-        lutFile: 'assets/atmosphere/simple_modtran_lut.csv'
+        lutFile: 'assets/atmosphere/simple_modtran_lut.bin'
       }
     }
   }
@@ -1184,6 +1218,13 @@ export function normalizeProject(value = {}) {
   const input = cloned && typeof cloned === 'object' && !Array.isArray(cloned) ? cloned : {}
   if (input !== cloned) lastNormalizationWarnings = ['工程内容不是对象，已用默认工程']
   sanitizeProjectCollections(input)
+  // 2026-12-15：mode 先按统一协议归一为 e* 形式（facetrt / FacetRT / voxel-rt 等别名都识别），后续判断都用归一后的值；
+  //   确实无法识别时登记提示后再用缺省模式（不再静默回落）。
+  if (input.mode !== undefined) {
+    const normalizedMode = normalizeProjectMode(input.mode)
+    if (normalizedMode) input.mode = normalizedMode
+    else lastNormalizationWarnings.push(`运行模式“${input.mode}”无效，按缺省模式打开`)
+  }
   const defaults = createDefaultProject(input)
   const { inputFile: _legacyInputFile, ...source } = input
   // 步骤 2：取出各节输入，并预先算出传感器位置、巡航参数、直射比例、气象起止节点等派生量。
@@ -1345,7 +1386,8 @@ export function normalizeProject(value = {}) {
     ...source,
     format: PROJECT_FORMAT,
     schemaVersion: PROJECT_SCHEMA_VERSION,
-    mode: PROJECT_MODES.includes(input.mode) ? input.mode : defaults.mode,
+    // 2026-12-15：input.mode 已在上方归一为 e* 形式。
+    mode: normalizeProjectMode(input.mode) || defaults.mode,
     folders: { ...defaults.folders, ...(input.folders || {}) },
     configuration: {
       ...defaults.configuration,
@@ -1517,23 +1559,23 @@ export function normalizeProject(value = {}) {
           : defaults.configuration.fluid.outputHeight
       },
       // 大气节：model 仅允许 tropical/midlatitude-summer/midlatitude-winter，aerosol 仅 rural/urban；
-      //   waterVapor 限幅 0.5–5，visibility 限幅 10–50（单位待核对）。
+      //   2026-12-15：waterVapor / visibility 按共用 ATMOSPHERE_RANGES 限幅（0–20 g cm⁻²、0.5–200 km，与像元侧同值）。
       atmosphere: {
         ...defaults.configuration.atmosphere,
         ...(configuration.atmosphere || {}),
         enabled: Boolean(configuration.atmosphere?.enabled),
         model: ['tropical', 'midlatitude-summer', 'midlatitude-winter'].includes(configuration.atmosphere?.model)
           ? configuration.atmosphere.model : defaults.configuration.atmosphere.model,
-        waterVapor: Math.max(0.5, Math.min(5, number(
+        waterVapor: clampAtmosphereValue('waterVapor', number(
           configuration.atmosphere?.waterVapor,
           defaults.configuration.atmosphere.waterVapor
-        ))),
+        )),
         aerosol: ['rural', 'urban'].includes(configuration.atmosphere?.aerosol)
           ? configuration.atmosphere.aerosol : defaults.configuration.atmosphere.aerosol,
-        visibility: Math.max(10, Math.min(50, number(
+        visibility: clampAtmosphereValue('visibility', number(
           configuration.atmosphere?.visibility,
           defaults.configuration.atmosphere.visibility
-        )))
+        ))
       },
       // 对象节：用规范化后的 objectItems 覆盖 items，并同步 count 与 names。
       objects: {
@@ -1611,6 +1653,14 @@ export function stringifyProject(value) {
   return `${JSON.stringify(normalizeProject(value), null, 2)}\n`
 }
 
+// C1-9：中心投影（perspective）时传感器高度必须是大于 0 的有限数；返回问题文本，无问题返回 ''。
+//   平行投影不使用该高度，不检查。validateProject（warning）与界面运行前检查（阻断）共用。
+export function perspectiveSensorHeightError(sensor) {
+  if (sensor?.projection !== 'perspective') return ''
+  const height = Number(sensor.height)
+  return Number.isFinite(height) && height > 0 ? '' : `中心投影传感器高度必须大于 0 m（当前 ${sensor.height ?? '缺失'}）`
+}
+
 // 作用：校验工程并返回 { valid, errors, warnings, project }，project 为规范化后的工程。
 // 步骤：1) 根节点/format/schemaVersion/mode 检查；2) 规范化后检查场景、传感器、地形环境；
 //   3) 光伏与薄膜材质的模式限制；4) 墙体、车辆、船舶、水体材质参数范围；5) 光谱的开孔率与纹理。
@@ -1630,7 +1680,8 @@ export function validateProject(value) {
   if (!Number.isInteger(sourceVersion) || sourceVersion < 1 || sourceVersion > PROJECT_SCHEMA_VERSION) {
     errors.push(`schemaVersion 仅支持 1-${PROJECT_SCHEMA_VERSION}`)
   }
-  if (!PROJECT_MODES.includes(value.mode)) warnings.push(`运行模式${value.mode === undefined ? '缺失' : `“${value.mode}”无效`}，按缺省模式打开`)
+  // 2026-12-15：协议标准名 / 别名不再报无效；无法识别的模式由 normalizeProject 登记提示（经 projectNormalizationWarnings 汇入），这里只报缺失。
+  if (value.mode === undefined) warnings.push('运行模式缺失，按缺省模式打开')
   if (!value.configuration || typeof value.configuration !== 'object' || Array.isArray(value.configuration)) {
     errors.push('configuration 必须是对象')
   }
@@ -1657,6 +1708,10 @@ export function validateProject(value) {
     ((environment.airEnabled || environment.soilEnabled) ? errors : warnings)
       .push('地形水热参数要求尺度高度大于 0，且 0 ≤ 干端含水量 ≤ 沟谷含水量 ≤ 1' + ((environment.airEnabled || environment.soilEnabled) ? '' : '（地形水热场未启用，不影响本次计算）'))
   if (!(Number(c.sensor.x) > 0) || !(Number(c.sensor.y) > 0)) errors.push('传感器分辨率无效')
+  // C1-9：中心投影传感器高度须 > 0。这里只记 warning：validateProject 的 errors 会阻断服务端打开/保存
+  //   （resolveProjectFile、/api/project/save），旧工程不能因此打不开；运行前由界面 checkRunInputs 阻断。
+  const sensorHeightIssue = perspectiveSensorHeightError(c.sensor)
+  if (sensorHeightIssue) warnings.push(sensorHeightIssue)
   if (!sensorBandValues(c.sensor).length) errors.push('至少需要一个有效波段')
   if (!sensorViewAngles(c.sensor, c.light.azimuth).length) errors.push('至少需要一个有效观测角')
   if (!Array.isArray(c.objects.items)) errors.push('objects.items 必须是数组')
@@ -2025,7 +2080,8 @@ export function projectToXml(value, paths = {}) {
     ? `\n        <uavPositions enabled="1" route="${xmlEscape(c.sensor.cruiseRoute || 'line')}" heading="${normalizedAzimuth(number(c.sensor.cruiseHeading, 90))}" step="${number(c.sensor.cruiseStep, 25)}" count="${cruisePositions.length}" targetX="${number(c.sensor.cruiseTargetX, c.sensor.positionX)}" targetY="${number(c.sensor.cruiseTargetY, c.sensor.positionY)}" targetZ="${number(c.sensor.cruiseTargetZ, c.sensor.height)}">${cruisePositions.map((position) => `<position heading="${number(position.heading, 0)}">${position.x},${position.y},${position.z}</position>`).join('')}</uavPositions>`
     : ''
   const atmosphere = c.atmosphere || {}
-  const atmosphereLut = paths.atmosphereLutPath || atmosphere.lutFile || 'assets/atmosphere/simple_modtran_lut.csv'
+  // 2026-12-15：XML 中 waterVapor / visibility 按共用 ATMOSPHERE_RANGES 限幅（clampAtmosphereValue）。
+  const atmosphereLut = paths.atmosphereLutPath || atmosphere.lutFile || 'assets/atmosphere/simple_modtran_lut.bin'
   // 步骤 6：拼接 XML。Control 为运行控制（含各 is* 输出开关），Geometry 含光照与传感器，
   //   Atmosphere 为大气，Scene 为场景尺寸、背景与对象，之后为 Attribute（光谱/冠层/热/物化）。
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -2100,9 +2156,9 @@ export function projectToXml(value, paths = {}) {
   <Atmosphere>
     <enabled>${atmosphere.enabled ? 1 : 0}</enabled>
     <model>${xmlEscape(atmosphere.model || 'midlatitude-summer')}</model>
-    <waterVapor>${Math.max(0.5, Math.min(5, number(atmosphere.waterVapor, 2)))}</waterVapor>
+    <waterVapor>${clampAtmosphereValue('waterVapor', atmosphere.waterVapor)}</waterVapor>
     <aerosol>${xmlEscape(atmosphere.aerosol || 'rural')}</aerosol>
-    <visibility>${Math.max(10, Math.min(50, number(atmosphere.visibility, 23)))}</visibility>
+    <visibility>${clampAtmosphereValue('visibility', atmosphere.visibility)}</visibility>
     <lutFile>${xmlEscape(atmosphereLut)}</lutFile>
   </Atmosphere>
   <Scene>

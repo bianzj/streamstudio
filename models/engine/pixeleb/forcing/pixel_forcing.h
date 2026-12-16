@@ -27,6 +27,10 @@ double approximateCosZenith(double latitudeDeg, double longitudeDeg, double unix
 
 // Solar azimuth (radians clockwise from north) from the same NOAA approximation.
 double approximateSunAzimuth(double latitudeDeg, double longitudeDeg, double unixSeconds);
+// 2026-12-12：NOAA 近似的按时刻部分（赤纬 rad、时差 min、UTC 当日分钟），按像元部分在单源核 pixel_meteo.h（pxm_noaaSun），
+// GPU 气象前置核每个时次由 CPU 给出小时中心的这三个量。
+struct NoaaTime { double declination = 0.0, equation = 0.0, minutes = 0.0; };
+NoaaTime approximateSunTime(double unixSeconds);
 
 // Shortwave on the receiving surface (2026-11-20). The horizontal ERA5 flux is split into direct/diffuse first
 // (configured or Erbs fraction, clear-sky DNI limit at the true solar zenith), then the direct part is projected
@@ -57,6 +61,11 @@ public:
     double temperature(const std::string& variable, double unixSeconds) const;
     double state(const std::string& variable, double unixSeconds) const;
     bool tilted() const { return slope_ > 1e-6; }
+    // GPU 气象前置的像元静态量：插值权重、高程差、接收面坡度 / 坡向（弧度）。
+    const ForcingWeights& weights() const { return weights_; }
+    double elevationShift() const { return shift_; }
+    double slopeRadians() const { return slope_; }
+    double aspectRadians() const { return aspect_; }
     SurfaceShortwave surfaceShortwave(double unixSeconds, double szaDeg, int dayOfYear, bool enforceLimit) const;
     // FIX(2026-11-21 C10): same, with the solar position of the caller (NREL SPA zenith / azimuth, degrees) instead of
     // the NOAA approximation for the instantaneous cos(z), the tilt and the sign test, so "sun above the horizon"

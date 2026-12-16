@@ -57,6 +57,8 @@ public:
 	std::vector<glm::ivec3> createBackground(float sceneLength, float sceneWidth, float stepSize);
 
 	PrimMesh createTriBackground(float sceneLength, float sceneWidth, float stepSize);
+    // A5-2：按精确整数格数（与 modelio->voxelSize_XZY 一致）生成平面背景，避免浮点截断与 ceil 错位越域。
+    PrimMesh createTriBackgroundGrid(int cellsX, int cellsY);
     PrimMesh createTriEntity(Shape shape, float stepSize);
     PrimMesh createTriVoxels(const std::vector<glm::ivec3>& voxelIds, bool solidBoundary = false);
 

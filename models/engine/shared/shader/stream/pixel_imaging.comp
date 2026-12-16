@@ -1,0 +1,479 @@
+// ==========================================================================
+// 文件：pixel_imaging.comp（像元引擎 GPU 成像核，2026-12-11 像元引擎完整 GPU 版本）
+// 功能：每个调用处理一个像元记录（PixelRT / PixelEB 的成像阶段）：
+//   热红外：局地观测几何（平地 / 单坡 / DEM 面元）→ 土壤方向发射率（含水量插值 + Hapke 表）→ 四组分比例 → hom3 多次散射
+//          → 有效发射率权重 w、wf → 各波段亮温与发射率归一化表面温度；
+//   光学：每像元一次的几何（四组分、一次散射系数、hom3 节点）→ 各波段方向反射率。
+//   垄行 / 树冠像元（flags bit3）：结构化闭合（pixel_structured.h：row3 / crown2 节点、坡面局地坐标），垄行半球间隙查表。
+//   城市像元（flags bit4）：pixel_urban.h（8 组分有效发射率、街道—墙面辐射度、街道植被），视角因子按地类缓存或逐像元重算。
+//   统计锥复合地形像元（flags bit5）：pixel_cones.h（锥群直接项 + 冠层散射 + 地形一次交换），锥群缓存按锥类打包在 coneData。
+//   四类像元各一个管线（PX_KERNEL 0 均质、1 垄行 / 树冠、2 城市、3 统计锥）：同一份源码用 -D 编译，预处理器只留本管线的分支。
+//   物理全部来自单源核 pixel_canopy.h（CPU 回退与同化编译同一份源码）；本文件只做数据读写。
+// 绑定：见下方 layout；主机端结构与布局见 shared/imaging/pixel_vulkan.h（static_assert 守住）。
+// 状态字：bit0 光学已写；bit1 热红外有效；bit2 热红外失败（背向传感器 / 组分温度缺失 / 辐亮度非正）。
+// ==========================================================================
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "pixel_canopy.h"
+#include "pixel_structured.h"
+#define PX_EXCHANGE_EPS 1e-7
+#include "pixel_urban.h"
+
+#ifndef PX_KERNEL
+#define PX_KERNEL 0
+#endif
+
+layout(local_size_x = 64) in;
+
+struct PxRecord {
+    uint flags;        // bit0 光学，bit1 热红外
+    int classSlot;     // 地类码 0–255
+    int leafSlot;      // 叶片波段光谱槽（光学）
+    int soilSlot;      // 土壤波段光谱槽（光学）；−1 = 平坦地面（用地类反射率）
+    float lai;
+    float sza;
+    float saa;
+    float vza;
+    float vaa;
+    float slope;       // 度；非有限 = 平地
+    float aspect;      // 度
+    float moisture;    // 热红外用的含水量（m3 m-3）
+    float diffuse;     // 光学直/散分配的漫射份额
+    float skyT;        // 反射天空等效温度 K；非有限 = 无天空项
+    float t0;
+    float t1;
+    float t2;
+    float t3;
+    int extra;         // 保留（城市数据与记录同下标，见 UrbanRecords）
+    float reserved;
+};
+
+struct PxClass {
+    float hotspot;
+    float leafEmissivity;
+    float soilFixed;
+    float soilWet;
+    float groundReflectance;
+    int soil;          // 1 = 土壤地面（发射率随含水量）
+    int hapkeSlot;     // Hapke 表槽；−1 = 不用
+    int groundFlat;    // 1 = 平坦地面（光学用 groundReflectance）
+    int reference;     // 1 = LST 产品按地类固定土壤发射率归一化
+};
+
+layout(std430, binding = 0) readonly buffer Records { PxRecord records[]; };
+layout(std430, binding = 1) readonly buffer Classes { PxClass classes[]; };
+layout(std430, binding = 2) readonly buffer Hapke { float hapke[]; };            // [槽][干/湿][901]
+layout(std430, binding = 3) readonly buffer LeafR { float leafR[]; };            // [槽][光学波段]
+layout(std430, binding = 4) readonly buffer LeafT { float leafT[]; };
+layout(std430, binding = 5) readonly buffer SoilBands { float soilBands[]; };    // [槽][光学波段]
+layout(std430, binding = 6) readonly buffer Thermal { float thermalWavelength[]; };
+layout(std430, binding = 7) writeonly buffer OpticalOut { float opticalOut[]; };   // [波段][记录]
+layout(std430, binding = 8) writeonly buffer BrightOut { float brightOut[]; };
+layout(std430, binding = 9) writeonly buffer SurfaceOut { float surfaceOut[]; };
+layout(std430, binding = 10) writeonly buffer Status { uint status[]; };
+
+struct PxGpuStructure {
+    int kind;
+    int rowTableSlot;
+    float rowWidth;
+    float rowBlank;
+    float rowHeight;
+    float rowAzimuth;
+    float crownDensity;
+    float crownVertical;
+    float crownHorizontal;
+    float crownBase;
+    int coneSlot;      // 统计锥群表槽（coneData 里的段号）；−1 = 没有锥
+    int reserved;
+};
+layout(std430, binding = 11) readonly buffer Structures { PxGpuStructure structures[]; };  // 256 个，按地类码
+layout(std430, binding = 12) readonly buffer RowTables { float rowTables[]; };             // [槽][覆盖/开阔][401]
+
+// 城市像元（flags bit4）：建筑参数（地类值或逐像元栅格）、视角因子缓存槽（−1 = 本像元重算）与产品顺序的 8 个组分温度。
+struct PxUrbanRecord {
+    float lengthSide;
+    float width;
+    float height;
+    float density;
+    float azimuth;
+    int exchangeSlot;
+    float u0;
+    float u1;
+    float u2;
+    float u3;
+    float u4;
+    float u5;
+    float u6;
+    float u7;
+    float pad0;
+    float pad1;
+};
+layout(std430, binding = 13) readonly buffer UrbanRecords { PxUrbanRecord urbanRecords[]; };  // 与记录同下标
+layout(std430, binding = 14) readonly buffer UrbanClasses { float urbanClasses[]; };  // [地类][4 + 3·光学波段]：墙/屋顶/街道发射率、保留、屋顶/墙/街道反射率（NaN = 地面值）
+layout(std430, binding = 15) readonly buffer UrbanExchanges { float urbanExchanges[]; };  // [槽][35]：矩阵 25、天空 5、墙面积 4、ok
+
+PxExchange loadExchange(int slot, out bool have)
+{
+    PxExchange e;
+    have = slot >= 0;
+    int base = max(slot, 0) * 35;
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j < 5; ++j) e.matrix[i][j] = have ? urbanExchanges[base + i * 5 + j] : 0.0;
+        e.sky[i] = have ? urbanExchanges[base + 25 + i] : 0.0;
+    }
+    for (int k = 0; k < 4; ++k) e.wallAreas[k] = have ? urbanExchanges[base + 30 + k] : 0.0;
+    e.ok = have && urbanExchanges[base + 34] > 0.5;
+    return e;
+}
+
+// 垄行半球间隙表（RowHemisphere::at：LAI 0–20、步长 0.05，Catmull-Rom，两端外侧点线性外推，结果限幅 0..1）。
+float rowTableAt(int slot, int which, float lai)
+{
+    int base = (slot * 2 + which) * 401;
+    float position = clamp(lai / 0.05, 0.0, 400.0);
+    int lower = min(int(position), 399);
+    float t = position - float(lower);
+    float p1 = rowTables[base + lower];
+    float p2 = rowTables[base + lower + 1];
+    float p0 = lower > 0 ? rowTables[base + lower - 1] : 2.0 * p1 - p2;
+    float p3 = lower + 2 < 401 ? rowTables[base + lower + 2] : 2.0 * p2 - p1;
+    return px_clamp(px_catmullRom(p0, p1, p2, p3, t), 0.0, 1.0);
+}
+
+PxStructure loadStructure(int code)
+{
+    PxGpuStructure g = structures[code];
+    PxStructure s;
+    s.kind = g.kind;
+    s.rowWidth = g.rowWidth;
+    s.rowBlank = g.rowBlank;
+    s.rowHeight = g.rowHeight;
+    s.rowAzimuth = g.rowAzimuth;
+    s.crownDensity = g.crownDensity;
+    s.crownVertical = g.crownVertical;
+    s.crownHorizontal = g.crownHorizontal;
+    s.crownBase = g.crownBase;
+    return s;
+}
+
+// 结构化冠层的节点（image.cpp：structuredNodes(structure, lai, rowTable)）：垄行有表时查表，否则精确计算。
+PxNodes structuredNodesFor(PxStructure s, int tableSlot, float lai)
+{
+    float covered = 1.0;
+    float opened = 1.0;
+    float open = px_openFraction(s);
+    if (s.kind == 1 && open > 0.0 && open < 1.0) {
+        if (tableSlot >= 0) { covered = rowTableAt(tableSlot, 0, lai); opened = rowTableAt(tableSlot, 1, lai); }
+        else px_soilGaps(s, lai, open, covered, opened);
+    }
+    return px_structuredNodes(s, lai, covered, opened);
+}
+
+// （旧）结构化冠层的热红外权重：保留给对照；管线 1 用 px_structuredThermalSetup + 几何。
+PxFour structuredSceneWeights(PxStructure s, PxNodes nodes, PxRecord r, PxClass c, PxLocalView local, float soil)
+{
+    if (local.facetSlope > 0.0)
+        return px_structuredSlopeThermalWeights(s, nodes, r.lai, c.hotspot, c.leafEmissivity, soil, soil, r.vza, r.vaa,
+                                                r.sza, r.saa, local.facetSlope, local.facetAspect);
+    PxFour w = px_structuredThermalWeights(s, nodes, r.lai, c.hotspot, c.leafEmissivity, soil, soil, local.view, r.vaa, r.sza, r.saa);
+    w.soilSun = max(0.0, w.soilSun);
+    w.soilShade = max(0.0, w.soilShade);
+    w.leafSun = max(0.0, w.leafSun);
+    w.leafShade = max(0.0, w.leafShade);
+    if (!(r.sza < 90.0)) {
+        w.soilShade += w.soilSun;
+        w.leafShade += w.leafSun;
+        w.soilSun = 0.0;
+        w.leafSun = 0.0;
+    }
+    return w;
+}
+
+layout(push_constant) uniform Dispatch {
+    uint count;
+    uint opticalBands;
+    uint thermalBands;
+    uint reserved;
+} pc;
+
+// Hapke 方向发射率表（hapke.h SoilEmissivityTable::at，0–90°、0.1° 步长线性插值；非有限视角取天底）。
+float hapkeAt(int slot, int wet, float viewZenith)
+{
+    int base = (slot * 2 + wet) * 901;
+    if (!px_isfinite(viewZenith)) return hapke[base];
+    float position = px_clamp(viewZenith, 0.0, 90.0) / 90.0 * 900.0;
+    int index = min(int(position), 899);
+    float fraction = position - float(index);
+    return hapke[base + index] * (1.0 - fraction) + hapke[base + index + 1] * fraction;
+}
+
+// 干端与饱和端两张表按含水量权重混合（thermal_view.h MoistureSoilEmissivity::at）。
+float moistureHapke(int slot, float viewZenith, float moisture)
+{
+    float weight = px_soilWetWeight(moisture);
+    if (!(weight > 0.0)) return hapkeAt(slot, 0, viewZenith);
+    return hapkeAt(slot, 0, viewZenith) * (1.0 - weight) + hapkeAt(slot, 1, viewZenith) * weight;
+}
+
+layout(std430, binding = 16) readonly buffer ConeData { float coneData[]; };  // [槽][PX_CONE_STRIDE]（pixel_cones.h 布局）
+#define PX_CONE_PARAM int cone
+#define PX_CONE_AT(i) coneData[cone + (i)]
+#define PX_CONE_NODES(s, slot, lai) structuredNodesFor(s, slot, lai)
+#if PX_KERNEL == 3
+#include "pixel_cones.h"
+#endif
+
+// 热红外观测合成（四组分权重 w、wf → 各波段亮温与表面温度），返回是否有效。
+bool writeThermal(uint i, PxRecord r, PxFour w, PxFour wf)
+{
+    PxFour t;
+    t.soilSun = r.t0;
+    t.soilShade = r.t1;
+    t.leafSun = r.t2;
+    t.leafShade = r.t3;
+    PxThermalPrep prep = px_thermalPrepare(w, wf, t);
+    bool ok = prep.ok;
+    bool sky = px_isfinite(r.skyT) && r.skyT > 0.0;
+    for (uint band = 0u; band < pc.thermalBands; ++band) {
+        float bt = PX_NAN;
+        float st = PX_NAN;
+        if (ok) {
+            float wavelength = thermalWavelength[band];
+            float skyRadiance = sky ? px_planck(r.skyT, wavelength) : 0.0;
+            ok = px_thermalBand(w, t, prep, wavelength, skyRadiance, bt, st) && px_isfinite(bt) && px_isfinite(st);
+        }
+        brightOut[band * pc.count + i] = bt;
+        surfaceOut[band * pc.count + i] = st;
+    }
+    return ok;
+}
+
+float soilEmissivityOf(PxRecord r, PxClass c, float view)
+{
+    float soilMoist = c.soil != 0 ? px_soilEmissivityAtMoisture(c.soilFixed, c.soilWet, r.moisture) : c.soilFixed;
+    return c.hapkeSlot >= 0 ? moistureHapke(c.hapkeSlot, view, r.moisture) : soilMoist;
+}
+
+
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    PxRecord r = records[i];
+    uint result = 0u;
+    // 按像元路径分到四个管线（各写自己的下标，dispatch 之间不需要屏障）；不在 GPU 上算的记录（flags & 3 == 0）由管线 0 写状态 0。
+    int path = (r.flags & 32u) != 0u ? 3 : ((r.flags & 16u) != 0u ? 2 : (((r.flags & 8u) != 0u && r.lai > 0.0) ? 1 : 0));
+    if ((r.flags & 3u) == 0u) {
+#if PX_KERNEL == 0
+        status[i] = 0u;
+#endif
+        return;
+    }
+    if (path != PX_KERNEL) return;
+    PxClass c = classes[r.classSlot];
+
+#if PX_KERNEL == 0
+    // ---- 均质冠层（平地 / 单坡 / DEM 面元）
+    if ((r.flags & 1u) != 0u) {
+        bool useSlope = (r.flags & 64u) != 0u;
+        PxOpticalPre pre = useSlope
+            ? px_opticalPrepareSlope(r.lai, c.hotspot, r.sza, r.saa, r.vza, r.vaa, r.slope, r.aspect, r.diffuse, r.sza < 90.0)
+            : px_opticalPrepare(r.lai, c.hotspot, r.sza, r.saa, min(r.vza, 89.9), r.vaa, r.diffuse, r.sza < 90.0);
+        for (uint band = 0u; band < pc.opticalBands; ++band) {
+            if (!pre.facing) {
+                opticalOut[band * pc.count + i] = PX_NAN;
+                continue;
+            }
+            float ground = r.soilSlot < 0 ? c.groundReflectance : soilBands[uint(r.soilSlot) * pc.opticalBands + band];
+            float lr = r.leafSlot >= 0 ? leafR[uint(r.leafSlot) * pc.opticalBands + band] : 0.0;
+            float lt = r.leafSlot >= 0 ? min(leafT[uint(r.leafSlot) * pc.opticalBands + band], 1.0 - lr) : 0.0;
+            opticalOut[band * pc.count + i] = px_opticalBand(pre, lr, lt, ground);
+        }
+        result |= 1u;
+    }
+    if ((r.flags & 2u) != 0u) {
+        bool ok = false;
+        PxLocalView local;
+        if (px_localView(r.slope, r.aspect, r.sza, r.saa, r.vza, r.vaa, local)) {
+            float soilView = soilEmissivityOf(r, c, local.view);
+            PxHom nodes = px_homBuild(r.lai);
+            PxFour parts = px_canopyFractions(r.lai, c.hotspot, local.sza, local.view, abs(local.relative));
+            PxFour w = px_thermalWeightsFromParts(parts, nodes, r.lai, local.sza, local.view, c.leafEmissivity, soilView);
+            PxFour wf = w;
+            if (c.reference != 0) wf = px_thermalWeightsFromParts(parts, nodes, r.lai, local.sza, local.view, c.leafEmissivity, c.soilFixed);
+            ok = writeThermal(i, r, w, wf);
+        }
+        result |= ok ? 2u : 4u;
+    }
+#elif PX_KERNEL == 1
+    // ---- 垄行 / 树冠（平地 / 单坡 / DEM 面元）：几何每像元一次，各波段 / 各发射率只做散射矩阵与消元。
+    PxStructure st = loadStructure(r.classSlot);
+    PxNodes sn = structuredNodesFor(st, structures[r.classSlot].rowTableSlot, r.lai);
+    PxLocalView local;
+    bool visible = px_localView(r.slope, r.aspect, r.sza, r.saa, r.vza, r.vaa, local);
+    if ((r.flags & 1u) != 0u) {
+        // thermal_view.cpp structuredTerrainReflectance（坡面，背向传感器为 NaN）/ image.cpp structuredReflectance（平地，vza ≤ 89.9）。
+        PxStructSetup s = px_structuredOpticalSetup(st, local.facetSlope, local.facetAspect,
+                                                    local.facetSlope > 0.0 ? r.vza : min(r.vza, 89.9), r.vaa, r.sza, r.saa, r.diffuse,
+                                                    r.sza < 90.0);
+        if (local.facetSlope > 0.0 && !visible) s.facing = false;
+        PxStructGeom g = px_structuredGeometry(s.structure, sn, r.lai, c.hotspot, s.viewZenith, s.viewAzimuth, s.sunZenith, s.sunAzimuth, true);
+        for (uint band = 0u; band < pc.opticalBands; ++band) {
+            float ground = r.soilSlot < 0 ? c.groundReflectance : soilBands[uint(r.soilSlot) * pc.opticalBands + band];
+            float lr = leafR[uint(r.leafSlot) * pc.opticalBands + band];
+            float lt = min(leafT[uint(r.leafSlot) * pc.opticalBands + band], 1.0 - lr);
+            float value = px_structuredOpticalValue(s, g, sn, lr, lt, ground);
+            opticalOut[band * pc.count + i] = px_isfinite(value) ? value : PX_NAN;
+        }
+        result |= 1u;
+    }
+    if ((r.flags & 2u) != 0u) {
+        bool ok = false;
+        if (visible) {
+            // thermal_view.cpp structuredSceneWeights：w 用方向土壤发射率，wf（LST 归一化）用地类固定值；一个调用点、两遍。
+            float soilView = soilEmissivityOf(r, c, local.view);
+            PxStructSetup s = px_structuredThermalSetup(st, local.facetSlope, local.facetAspect, local.view, r.vza, r.vaa, r.sza, r.saa);
+            PxStructGeom g = px_structuredGeometry(s.structure, sn, r.lai, c.hotspot, s.viewZenith, s.viewAzimuth, s.sunZenith, s.sunAzimuth,
+                                                   false);
+            PxFour weights[2];
+            int passes = c.reference != 0 ? 2 : 1;
+            for (int pass = 0; pass < passes; ++pass) {
+                float soil = pass == 0 ? soilView : c.soilFixed;
+                weights[pass] = px_structuredThermalFinish(px_structuredThermalWeightsGeom(g, sn, c.leafEmissivity, soil, soil), s.facing, r.sza);
+            }
+            if (passes == 1) weights[1] = weights[0];
+            ok = writeThermal(i, r, weights[0], weights[1]);
+        }
+        result |= ok ? 2u : 4u;
+    }
+#elif PX_KERNEL == 2
+    // ---- 城市（建筑 + 街道 + 墙面 + 屋顶，可带街道植被；只有平地）
+    bool structured = (r.flags & 8u) != 0u && r.lai > 0.0;
+    PxUrbanCanopy urbanCanopy;
+    urbanCanopy.lai = r.lai;
+    urbanCanopy.hotspot = c.hotspot;
+    urbanCanopy.hasStructure = structured;
+    urbanCanopy.structure = loadStructure(r.classSlot);
+    urbanCanopy.nodes.count = 0;
+    if (structured) urbanCanopy.nodes = structuredNodesFor(urbanCanopy.structure, structures[r.classSlot].rowTableSlot, r.lai);
+    PxUrbanRecord u = urbanRecords[i];
+    PxBuilding building;
+    building.lengthSide = u.lengthSide;
+    building.width = u.width;
+    building.height = u.height;
+    building.density = u.density;
+    building.azimuth = u.azimuth;
+    bool haveExchange;
+    PxExchange exchange = loadExchange(u.exchangeSlot, haveExchange);
+    uint ub = uint(r.classSlot) * (4u + 3u * pc.opticalBands);
+    if ((r.flags & 1u) != 0u) {
+        for (uint band = 0u; band < pc.opticalBands; ++band) {
+            float ground = r.soilSlot < 0 ? c.groundReflectance : soilBands[uint(r.soilSlot) * pc.opticalBands + band];
+            float lr = leafR[uint(r.leafSlot) * pc.opticalBands + band];
+            float lt = min(leafT[uint(r.leafSlot) * pc.opticalBands + band], 1.0 - lr);
+            float street = urbanClasses[ub + 4u + 2u * pc.opticalBands + band];
+            if (!px_isfinite(street)) street = ground;
+            opticalOut[band * pc.count + i] = px_urbanReflectance(building, urbanCanopy, urbanClasses[ub + 4u + band],
+                urbanClasses[ub + 4u + pc.opticalBands + band], street, lr, lt, min(r.vza, 89.9), r.vaa, r.sza, r.saa, r.diffuse,
+                r.sza < 90.0, exchange, haveExchange);
+        }
+        result |= 1u;
+    }
+    if ((r.flags & 2u) != 0u) {
+        // 8 组分有效发射率 + 反射天空；太阳在地平线以下时光照并入阴影。
+        float w[8];
+        px_urbanThermalWeights(building, urbanCanopy, c.leafEmissivity, urbanClasses[ub + 2u], urbanClasses[ub], urbanClasses[ub + 1u],
+                               r.vza, r.vaa, min(r.sza, 89.0), r.saa, exchange, haveExchange, w);
+        if (!(r.sza < 90.0))
+            for (int k = 0; k < 8; k += 2) { w[k + 1] += w[k]; w[k] = 0.0; }
+        float temps[8];
+        temps[0] = u.u0;
+        temps[1] = u.u1;
+        temps[2] = u.u2;
+        temps[3] = u.u3;
+        temps[4] = u.u4;
+        temps[5] = u.u5;
+        temps[6] = u.u6;
+        temps[7] = u.u7;
+        float emissivity;
+        bool ok = px_urbanPrepare(w, temps, emissivity);
+        for (uint band = 0u; band < pc.thermalBands; ++band) {
+            float bt = PX_NAN;
+            float stemp = PX_NAN;
+            if (ok) ok = px_urbanBand(w, temps, emissivity, thermalWavelength[band], r.skyT, bt, stemp) && px_isfinite(bt) && px_isfinite(stemp);
+            brightOut[band * pc.count + i] = bt;
+            surfaceOut[band * pc.count + i] = stemp;
+        }
+        if (!ok)
+            for (uint band = 0u; band < pc.thermalBands; ++band) { brightOut[band * pc.count + i] = PX_NAN; surfaceOut[band * pc.count + i] = PX_NAN; }
+        result |= ok ? 2u : 4u;
+    }
+#elif PX_KERNEL == 3
+    // ---- 统计锥复合地形（thermal_view.cpp coneSceneWeights / coneSceneReflectance；平地锥群由主机留在 CPU）。
+    // 一次几何遍历（px_coneDirect）同时给热红外 w、wf 两组发射率的直接项与光学的部分列表；地形交换项、两种冠层每像元一次。
+    int cone = structures[r.classSlot].coneSlot * PX_CONE_STRIDE;
+    PxConeCanopy canopy;
+    canopy.structure = loadStructure(r.classSlot);
+    canopy.lai = max(r.lai, 0.0);
+    canopy.hotspot = c.hotspot;
+    canopy.rowSlot = canopy.structure.kind == 1 ? structures[r.classSlot].rowTableSlot : -1;
+    canopy.homogeneous = false;
+    canopy.nodes.count = 0;
+    float vzc = min(r.vza, 89.9);
+    float szc = min(r.sza, 89.0);
+    float view = min(max(abs(vzc), 1.0e-3), 89.999);
+    float viewAzimuth = abs(vzc) <= 1.0e-8 ? r.saa : r.vaa;
+    bool thermal = (r.flags & 2u) != 0u;
+    PxLocalView local;
+    bool visible = px_localView(r.slope, r.aspect, r.sza, r.saa, r.vza, r.vaa, local);
+    float Es[2];
+    float Em[2];
+    Es[0] = thermal ? soilEmissivityOf(r, c, local.view) : 1.0;
+    Es[1] = c.soilFixed;
+    Em[0] = c.leafEmissivity;
+    Em[1] = c.leafEmissivity;
+    int passes = thermal && visible ? (c.reference != 0 ? 2 : 1) : 0;
+    PxConePair pair = px_coneCanopyPair(cone, canopy);
+    PxConeDirect direct = px_coneDirect(cone, canopy, pair.plane, passes, Es, Em, view, viewAzimuth, szc, r.saa, (r.flags & 1u) != 0u);
+    PxConeTerms terms = px_coneScatterTerms(cone, view, viewAzimuth, szc, r.saa);
+    if ((r.flags & 1u) != 0u) {
+        bool lit = r.sza < 90.0;
+        PxConeOptics o = px_conePrepareOptics(pair, terms, szc, r.saa, lit ? r.diffuse : 1.0, lit);
+        for (uint band = 0u; band < pc.opticalBands; ++band) {
+            float ground = r.soilSlot < 0 ? c.groundReflectance : soilBands[uint(r.soilSlot) * pc.opticalBands + band];
+            float lr = leafR[uint(r.leafSlot) * pc.opticalBands + band];
+            float lt = min(leafT[uint(r.leafSlot) * pc.opticalBands + band], 1.0 - lr);
+            float value = px_coneOpticalBand(o, pair, direct, terms, canopy.structure.rowAzimuth, lr, lt, ground);
+            opticalOut[band * pc.count + i] = px_isfinite(value) ? value : PX_NAN;
+        }
+        result |= 1u;
+    }
+    if (thermal) {
+        bool ok = false;
+        if (visible) {
+            PxConeHemi h = px_coneHemispherical(pair, canopy, szc, r.saa);
+            PxFour weights[2];
+            for (int k = 0; k < passes; ++k) {
+                PxFour w = px_coneThermalFinish(direct, k, terms, h, Em[k], Es[k]);
+                w.soilSun = px_isfinite(w.soilSun) ? max(0.0, w.soilSun) : 0.0;
+                w.soilShade = px_isfinite(w.soilShade) ? max(0.0, w.soilShade) : 0.0;
+                w.leafSun = px_isfinite(w.leafSun) ? max(0.0, w.leafSun) : 0.0;
+                w.leafShade = px_isfinite(w.leafShade) ? max(0.0, w.leafShade) : 0.0;
+                if (!(r.sza < 90.0)) {
+                    w.soilShade += w.soilSun;
+                    w.leafShade += w.leafSun;
+                    w.soilSun = 0.0;
+                    w.leafSun = 0.0;
+                }
+                weights[k] = w;
+            }
+            if (passes == 1) weights[1] = weights[0];
+            ok = writeThermal(i, r, weights[0], weights[1]);
+        }
+        result |= ok ? 2u : 4u;
+    }
+#endif
+    status[i] = result;
+}

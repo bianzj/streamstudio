@@ -29,16 +29,17 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { convergencePercent } from '../../src/renderer/src/energy-convergence.js'
-import { ENGINE_EXIT } from '../../src/renderer/src/engine-protocol.generated.js'
+import { ENGINE_EXIT, normalizeSolverMode } from '../../src/renderer/src/engine-protocol.generated.js'
 import { nativeEngineCandidates, resolveNativeEngine } from '../native-engine.mjs'
 import { SEPROJECT_FILE, isEngineProject, stringifyEngineProject } from '../engine-project.mjs'
 import { createProjectStore, mapStreamScenePaths } from './config.mjs'
 import { pixelHistoryConfig, projectHistoryScope, runDirectories, stableValue } from '../run-history.mjs'
-import { pruneRunsInBackground, publishRunManifest } from '../run-retention.mjs'
+import { IMAGE_RUN_KINDS, imageRunPruneEnabled, pruneRunsInBackground, publishRunManifest } from '../run-retention.mjs'
 import { FORCING_METADATA_FILE, FORCING_PRESETS, createForcingRules, isPlainObject, isPresetName } from './forcing.mjs'
 import { createRasterTools } from './rasters.mjs'
 // 2026-12-06：Python 任务（LS4T 并入）经同一个串行队列运行，见 server/python-bridge.mjs、docs/python-tasks.md。
 import { createPythonBridge, ENGINE_FALLBACK_TASKS } from '../python-bridge.mjs'
+import { killProcessTree } from '../process-tree.mjs'  // 2026-12-15：进程树结束共用实现
 const ENGINE_FALLBACK_TASK = (task) => Object.hasOwn(ENGINE_FALLBACK_TASKS, task)
 
 // 常量：PROGRESS 匹配引擎 stdout 的进度行 "STREAM<TAB>progress<TAB>百分比<TAB>阶段"；
@@ -70,10 +71,23 @@ export function unreachableNonAsciiPackFile(packPath, { shortName = windowsShort
   let index
   try { index = JSON.parse(readFileSync(packPath, 'utf8')) } catch { return '' }  // the engine reports unreadable indexes itself
   const folder = dirname(packPath)
+  // 按目录缓存 8.3 短路径：同一中文目录下若各文件名本身为纯 ASCII，只需查询一次目录短名，
+  // 避免全年 365+ 气象文件同步拉起数百次 cmd.exe 阻塞 HTTP 线程。
+  const dirShortCache = new Map()
   for (const item of Array.isArray(index?.files) ? index.files : []) {
     if (typeof item?.path !== 'string') continue
     const file = isAbsolute(item.path) ? item.path : join(folder, item.path)
     if (!/[^\x00-\x7f]/.test(file) || !existsSync(file)) continue
+    const base = basename(file)
+    if (!/[^\x00-\x7f]/.test(base)) {
+      const parent = dirname(file)
+      let shortDir = dirShortCache.get(parent)
+      if (shortDir === undefined) {
+        shortDir = shortName(parent) || ''
+        dirShortCache.set(parent, shortDir)
+      }
+      if (shortDir && !/[^\x00-\x7f]/.test(shortDir)) continue
+    }
     const short = shortName(file)
     if (!short || /[^\x00-\x7f]/.test(short)) return file
   }
@@ -93,15 +107,16 @@ function windowsShortName(file) {
 // 输入：resourceRoot/modelRoot（定位原生引擎）、json/body（请求读写辅助）、readTiff、
 // 路径换算、runTask（后台线程执行器，待核对）、documentsRoot（缺省 ~/Documents/Stream Studio）。
 // 内部状态：clients（SSE 连接）、queue（排队任务）、active（当前任务，同一时刻最多一个）。
-export function createStreamService({ resourceRoot, modelRoot, json, body, readTiff, normalizeHostPath, windowsPath, runTask = null, documentsRoot = null }) {
+// 2026-12-15：projectAssetPath（server.mjs 的资源路径解析）注入给 createProjectStore，供 atmosphere.lutFile 解析。
+export function createStreamService({ resourceRoot, modelRoot, json, body, readTiff, readTiffBands = null, normalizeHostPath, windowsPath, runTask = null, documentsRoot = null, projectAssetPath = null }) {
   // 引擎可执行文件候选位置，按顺序取第一个存在者：安装包 engine/、开发构建 Release、Debug。
   const candidates = nativeEngineCandidates(resourceRoot, modelRoot)
   const documents = documentsRoot || join(homedir(), 'Documents', 'Stream Studio')
   const era5Directory = () => join(documents, 'era5-packs')
   const forcingMetadataDirectory = () => join(documents, 'forcing-metadata')
-  const projects = createProjectStore({ normalizeHostPath, windowsPath, forcingDirectories: () => [forcingMetadataDirectory(), era5Directory()] })
+  const projects = createProjectStore({ normalizeHostPath, windowsPath, forcingDirectories: () => [forcingMetadataDirectory(), era5Directory()], projectAssetPath })
   const forcingRules = createForcingRules({ normalizeHostPath, windowsPath })
-  const rasters = createRasterTools({ readTiff, normalizeHostPath, windowsPath })
+  const rasters = createRasterTools({ readTiff, readTiffBands, normalizeHostPath, windowsPath })
   const clients = new Set()
   const queue = []
   let active = null
@@ -121,16 +136,8 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   }
 
   // 结束影像任务的引擎进程树；taskkill 失败时退回 child.kill。
-  function killChildTree(child) {
-    if (!child || child.exitCode !== null) return
-    if (process.platform === 'win32') {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
-        .on('error', () => { try { child.kill() } catch {} })
-        .on('close', (code) => { if (code !== 0) { try { child.kill() } catch {} } })
-    } else {
-      try { child.kill('SIGTERM') } catch {}
-    }
-  }
+  // 2026-12-15：实现移到 server/process-tree.mjs（与 Python 桥接共用）。
+  const killChildTree = killProcessTree
 
   // 任务摘要：只暴露界面需要的字段（id、类型、状态、进度、阶段、输出目录、进程号、开始时间）。
   const summary = (job) => job && ({ id: job.id, kind: job.kind, label: job.label, status: job.status, progress: job.progress, stage: job.stage,
@@ -233,21 +240,25 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       ...(job.command?.env ? { env: job.command.env } : {}), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     job.child = child
     // A stuck engine (network share, dead loop) would otherwise block the
-    // serial queue forever.  Kill the process tree and let the close handler
-    // finalize the job as failed.
+    // serial queue forever. Reset the watchdog whenever stdout produces output
+    // so long healthy PixelEB / forcing jobs are not killed mid-progress (B2-7).
     let watchdog = null
-    if (JOB_TIMEOUT_MS > 0) {
+    const stopWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null } }
+    const armWatchdog = () => {
+      if (!(JOB_TIMEOUT_MS > 0) || job.finished || job.stopped) return
+      stopWatchdog()
       watchdog = setTimeout(() => {
         if (job.finished || job.stopped) return
         job.timedOut = true
-        emit({ type: 'job-log', job: summary(job), level: 'error', text: `STREAM 运行超过 ${Math.round(JOB_TIMEOUT_MS / 60000)} 分钟，已终止` })
+        emit({ type: 'job-log', job: summary(job), level: 'error', text: `STREAM 连续 ${Math.round(JOB_TIMEOUT_MS / 60000)} 分钟无输出进度，已终止` })
         killChildTree(child)
       }, JOB_TIMEOUT_MS)
       watchdog.unref?.()
     }
-    const stopWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null } }
+    armWatchdog()
     emit({ type: 'job-started', job: summary(job) })
     createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+      armWatchdog()
       if (job.manifest?.mode === 'eb' && line.startsWith(ENERGY_CONVERGENCE_PREFIX)) {
         try {
           const report = JSON.parse(line.slice(ENERGY_CONVERGENCE_PREFIX.length))
@@ -283,7 +294,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     })
     child.on('close', (code) => {
       stopWatchdog()
-      if (job.timedOut) return finish(job, 'failed', code, `运行超过 ${Math.round(JOB_TIMEOUT_MS / 60000)} 分钟，已终止`)
+      if (job.timedOut) return finish(job, 'failed', code, `连续 ${Math.round(JOB_TIMEOUT_MS / 60000)} 分钟无输出进度，已终止`)
       const convergence = job.convergenceNodes
       const thresholdStopped = code === ENGINE_EXIT.convergenceAborted && convergence?.some(node => node.convergenceStatus === 'aborted')
       const convergenceWarning = code === ENGINE_EXIT.nonConverged && convergence?.some(node => node.convergenceStatus === 'warning')
@@ -370,16 +381,23 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         const mode = `pixel${config.temperature.mode}`
         const configPath = join(job.outputDir, SEPROJECT_FILE)
         writeFileSync(configPath, stringifyEngineProject(mode, { [mode]: config }), 'utf8')
+        // 2026-12-11 像元引擎 GPU 版本：计算后端 scene.computeBackend（cpu | gpu | auto，缺省 auto）；环境变量
+        // STREAM_ENGINE_COMPUTE_BACKEND 优先。auto：引擎优先 GPU，场景小到 CPU 更快时用 CPU；gpu 不可用时回退 CPU 并写 warning。
+        const requestedBackend = String(process.env.STREAM_ENGINE_COMPUTE_BACKEND || scene.computeBackend || 'auto').trim().toLowerCase()
+        const backend = ['cpu', 'gpu', 'auto'].includes(requestedBackend) ? requestedBackend : 'auto'
         job.manifest = { kind: 'stream-image-run', schemaVersion: 2, runId, name, outputDir: windowsPath(job.outputDir), status: 'running',
           mode: config.temperature.mode, overpass: config.overpass, startedAt: new Date().toISOString(), engine: windowsPath(engine()),
           ...(sourceInput ? { sourceInput, projectPath: windowsPath(scope.project) } : {}),
-          computeBackend: 'native-cpu', ...pixelHistoryConfig(config) }
+          computeBackend: backend, ...pixelHistoryConfig(config) }
         writeManifest(job, {})
         for (const text of warnings) emit({ type: 'job-log', job: summary(job), level: 'warning', text: '警告：' + text })
-        // 清理超出保留策略的旧运行（默认保留最新 30 次、总量 ≤ 50 GB，见 server/run-retention.mjs）；后台进行，本次运行受保护。
-        void pruneRunsInBackground({ runsDirectory: root, protect: [runId, basename(job.outputDir)],
-          notify: (text) => emit({ type: 'job-log', job: summary(job), text }) })
-        launch(job, [configPath])
+        // B2-1（2026-12-14）：影像运行目录就是用户的最终产品（输出根由用户选定，没有副本），默认不再自动清理；
+        // 只有显式设置 STREAM_STUDIO_IMAGE_RUNS_PRUNE=1 时才按保留策略（默认 30 次 / 50 GB）清理影像运行，本次运行受保护。
+        if (imageRunPruneEnabled()) {
+          void pruneRunsInBackground({ runsDirectory: root, protect: [runId, basename(job.outputDir)], kinds: IMAGE_RUN_KINDS,
+            notify: (text) => emit({ type: 'job-log', job: summary(job), text }) })
+        }
+        launch(job, [configPath, '--backend', backend])
       },
       collect(status) {
         let result = null
@@ -410,7 +428,14 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     try { result = JSON.parse(readFileSync(join(outputDir, 'scene_summary.json'), 'utf8')) } catch {}
     try {
       const project = JSON.parse(readFileSync(join(outputDir, SEPROJECT_FILE), 'utf8').replace(/^\uFEFF/, ''))
-      if (isEngineProject(project)) config = project.modes?.[`pixel${manifest.mode || 'rt'}`] ?? null
+      // 2026-12-15：manifest.mode 可能是 rt / eb，也可能已是 pixelrt / ePixelRT 等协议名（此前拼成 pixelpixelrt 取不到）；
+      //   先按统一协议归一，再在 modes 的各个键（归一后比较）里查找。
+      const rawMode = String(manifest.mode || 'rt')
+      const wanted = normalizeSolverMode(rawMode) || normalizeSolverMode(`pixel${rawMode}`)
+      if (isEngineProject(project) && wanted) {
+        const key = Object.keys(project.modes || {}).find((name) => normalizeSolverMode(name) === wanted)
+        config = key ? project.modes[key] ?? null : null
+      }
     } catch {}
     for (const file of ['run-config.json', 'scene-config.json']) {
       if (config) break
@@ -764,14 +789,20 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     })
   }
 
-  function submitPython(data) {
+  async function submitPython(data) {
     const request = structuredClone(data && data.request && typeof data.request === 'object' ? data.request : data)
     if (request && typeof request === 'object' && !request.outputDir) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
       request.outputDir = windowsPath(join(pythonOutputRoot(), `${String(request.task || 'task').replace(/[^\w.-]+/g, '_')}_${stamp}`))
     }
-    if (request && typeof request.outputDir === 'string') request.outputDir = windowsPath(resolve(normalizeHostPath(request.outputDir)))
-    const planned = python.plan(request, { preferEngine: data?.executor === 'engine', reason: data?.executor === 'engine' ? '请求指定由引擎执行' : '' })
+    // 2026-12-15：outputDir 须为本机绝对路径，拒绝 UNC 网络路径（与 server.mjs /api/open 的检查一致），再 mkdirSync。
+    if (request && request.outputDir !== undefined) {
+      const raw = normalizeHostPath(String(request.outputDir ?? '').trim().replace(/^"|"$/g, ''))
+      if (typeof request.outputDir !== 'string' || !raw || !isAbsolute(raw)) throw new Error('Python 任务的 outputDir 须为绝对路径')
+      if (/^[\\/]{2}/.test(raw) || /^[\\/]{2}/.test(resolve(raw))) throw new Error('Python 任务的 outputDir 不支持网络（UNC）路径')
+      request.outputDir = windowsPath(resolve(raw))
+    }
+    const planned = await python.plan(request, { preferEngine: data?.executor === 'engine', reason: data?.executor === 'engine' ? '请求指定由引擎执行' : '' })
     const outputDir = resolve(normalizeHostPath(request.outputDir))
     if (planned.mode === 'engine') {
       const summary = submitEngineFallback(request, outputDir, planned)
@@ -797,7 +828,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         let fallback = null
         if (status === 'failed' && ENGINE_FALLBACK_TASK(request.task)) {
           try {
-            const again = python.plan(request, { preferEngine: true, reason: `Python 运行失败：${summary?.errors?.[0] || '退出码非 0'}` })
+            const again = python.planEngineFallback(request, `Python 运行失败：${summary?.errors?.[0] || '退出码非 0'}`)
             fallback = submitEngineFallback(request, outputDir, again)
             emit({ type: 'job-log', job: { id: job.id, kind: job.kind, label }, level: 'warning', text: `警告：Python 任务失败，已改由引擎执行（任务 ${fallback.id}）` })
           } catch (error) {
@@ -827,9 +858,11 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     'POST /api/stream/class-stats': (data) => {
       const run = readRun(data.outputDir)
       const outputDir = resolve(normalizeHostPath(run.outputDir))
+      // 2026-12-15：bands 为前端当前显示的波段（高光谱产品只算代表波段与这些波段）。
+      const bands = Array.isArray(data.bands) ? data.bands.map(Number).filter((band) => Number.isInteger(band) && band >= 0 && band < 1024).slice(0, 16) : []
       return runTask
-        ? runTask('stream-class-stats', { outputDir, typeFile: run.typeFile, typeBand: run.typeBand }, { key: String(run.typeFile || '') })
-        : rasters.classStatistics(outputDir, run.typeFile, run.typeBand)
+        ? runTask('stream-class-stats', { outputDir, typeFile: run.typeFile, typeBand: run.typeBand, bands }, { key: String(run.typeFile || '') })
+        : rasters.classStatistics(outputDir, run.typeFile, run.typeBand, bands)
     },
     'POST /api/stream/project/open': (data) => {
       const project = projects.readProjectFile(data.path)

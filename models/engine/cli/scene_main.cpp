@@ -40,6 +40,7 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
 
 #include "../shared/histream/engine.h"
+#include "../shared/histream/vkcheck.h"
 #include "../shared/histream/extension.h"
 #include "engine_commands.h"
 #include "../shared/compute/run_options.h"
@@ -60,11 +61,8 @@ constexpr int kExitUsage = stream_engine::protocol::kExitUsage;
 
 std::string canonicalMode(std::string mode)
 {
-    if (mode == "voxelrt") return "eVoxelRT";
-    if (mode == "voxeleb") return "eVoxelEB";
-    if (mode == "facetrt") return "eFacetRT";
-    if (mode == "faceteb") return "eFacetEB";
-    if (mode == "raytracing") return "eRaytracing";
+    const auto legacy = stream_engine::protocol::legacySolverMode(mode);
+    if (!legacy.empty()) return std::string(legacy);
     return mode;
 }
 
@@ -75,7 +73,7 @@ void applyBackend(stream_engine::Backend backend, bool facetMode)
     const char* name = facetMode ? "STREAM_ENGINE_FACET_BACKEND" : "STREAM_ENGINE_COMPUTE_BACKEND";
     const char* value = "gpu";
     if (backend == Backend::Cpu || backend == Backend::VulkanCpu) value = "cpu";
-    if (backend == Backend::Auto && facetMode) value = "auto";
+    if (backend == Backend::Auto) value = "auto";
 #ifdef _WIN32
     const int status = _putenv_s(name, value);
 #else
@@ -96,21 +94,32 @@ void printUsage(const histream::ExtensionRegistry& extensions) {
 }
 }
 
+// 2026-12-15：三维模式列表由协议 kSolvers（domain = scene）推导，不再手写；未编译面元时去掉 facet 族。
 const char* stream_engine::sceneModes()
 {
-#if STREAM_ENGINE_ENABLE_FACET
-    return R"json("voxelrt","voxeleb","facetrt","faceteb","raytracing")json";
-#else
-    return R"json("voxelrt","voxeleb","raytracing")json";
+    static const std::string modes = [] {
+        std::string text;
+        for (const auto& solver : stream_engine::protocol::kSolvers) {
+            if (solver.domain != "scene") continue;
+#if !STREAM_ENGINE_ENABLE_FACET
+            if (solver.family == "facet") continue;
 #endif
+            if (!text.empty()) text += ',';
+            text += '"';
+            text += solver.id;
+            text += '"';
+        }
+        return text;
+    }();
+    return modes.c_str();
 }
 
 void stream_engine::writeSceneCapabilities(std::ostream& output)
 {
     output << R"json(,"nativeCpuSolvers":["voxelrt","voxeleb","raytracing"],)json"
             R"json("raytracingCpu":{"projection":["parallel","perspective"],"material":"opaque Lambertian meshes on a flat background","sampling":["sobol","legacy"],"adaptiveSampling":false,"spectrum":"400-2500 nm and ≥6 μm","output":"GeoTIFF","radiationSolver":"traditional"},)json"
-            R"json("voxelrtCpu":{"viewCount":1,"samples":1,"projection":"parallel","material":"opaque Lambertian flat soil","experimentalObjectOption":"configuration.control.voxelCpuExperimentalOpaqueObjects","spectrum":"optical and thermal at or above 6 micrometres","output":"GeoTIFF","radiationSolver":"traditional"},)json"
-            R"json("voxelebCpu":{"viewCount":1,"samples":1,"projection":"parallel","material":"opaque Lambertian flat soil","soilTemperatureMethods":[0,2],"atmosphericExchange":"neutral","fluid":{"model":"D3Q19 BGK","domain":"flat bare soil","resolvedAirTemperature":true,"localWindResistance":"optional with fluid.enabled","output":["wind GeoTIFF","air-temperature GeoTIFF"]},"spectrum":"400-2400 nm and ≥6 μm","output":"GeoTIFF and soil balance diagnostics","radiationSolver":"traditional"})json";
+            R"json("voxelrtCpu":{"multipleViews":true,"multipleSamples":true,"projection":"parallel","material":"flat soil (Lambertian or Hapke) and turbid vegetation","canopyTransport":["LIDF","Kuusk","multiple scattering"],"atmosphereLut":true,"experimentalObjectOption":"configuration.control.voxelCpuExperimentalOpaqueObjects","spectrum":"optical, reflected solar MWIR and thermal","output":"GeoTIFF","radiationSolver":"traditional"},)json"
+            R"json("voxelebCpu":{"multipleViews":true,"multipleSamples":true,"projection":"parallel","material":"flat soil (Lambertian or Hapke) and turbid vegetation","photosynthesisModel":["collatz","md12"],"canopyProcessOutput":true,"soilTemperatureMethods":[0,1,2],"soilInertiaHistory":["truncated","full"],"atmosphereLut":true,"atmosphericExchange":"neutral or MOST","fluid":{"model":"D3Q19 BGK","domain":"flat bare soil","resolvedAirTemperature":true,"localWindResistance":"optional with fluid.enabled","output":["wind GeoTIFF","air-temperature GeoTIFF"]},"spectrum":"optical from 400 nm, reflected solar MWIR and thermal","output":"GeoTIFF and soil balance diagnostics","radiationSolver":"traditional"})json";
 }
 // 函数：main。输入：argv[1]=模式，argv[2]=工程 JSON 路径，argv[3]=可选输出路径。
 // 返回：见文件头的退出码约定。
@@ -167,7 +176,7 @@ int stream_engine::runScene(int argc, char **argv) {
             return 0;
         } catch (const std::exception& error) {
             std::cerr << "stream-engine device query failed: " << error.what() << '\n';
-            return 5;
+            return stream_engine::protocol::kExitDeviceQuery;  // 2026-12-15：协议常量（原硬编码 5）
         }
     }
     // 路径与代码页（2026-12-01 更新）：统一入口 engine_main.cpp 用 wmain 取宽字符参数，再把参数转成本地代码页后传到这里
@@ -177,12 +186,13 @@ int stream_engine::runScene(int argc, char **argv) {
     // 步骤 3：内置模式的参数校验——模式名、工程路径与 --builtin-example。
     mode = canonicalMode(std::move(mode));
     std::string inputPath = argc > 2 ? argv[2] : "";
-    if (mode != "eVoxelEB" && mode != "eFacetEB" && mode != "eFacetRT"
-        && mode != "eVoxelRT" && mode != "eRaytracing") {
+    // 2026-12-15：合法三维模式由协议推导（isSceneSolver 接受 legacy 名 eVoxelEB 等，大小写不敏感），不再手写列表。
+    if (!stream_engine::protocol::isSceneSolver(mode)) {
         printUsage(extensions);
         return kExitUsage;
     }
-    const bool facetMode = mode == "eFacetRT" || mode == "eFacetEB";
+    const auto* solver = stream_engine::protocol::findSolver(mode);
+    const bool facetMode = solver && solver->family == "facet";
     std::string outputPath;
     int optionIndex = argc < 3 ? argc : 3;
     if (optionIndex < argc && std::string_view(argv[optionIndex]).rfind("--", 0) != 0)
@@ -223,43 +233,66 @@ int stream_engine::runScene(int argc, char **argv) {
     // 步骤 4：创建并驱动引擎。先设置 GDAL 文件名按本地代码页解释，与引擎内路径字符串一致。
     CPLSetConfigOption("GDAL_FILENAME_IS_UTF8", "NO");
 
-    Engine engine;
-    try {
-        // 4a 读取工程并解析（失败 → 退出码 4）。
-        if (options.backend) applyBackend(*options.backend, facetMode);
-        engine.input(inputPath, mode, outputPath, options.threads, options.backend);
-    } catch (const std::exception& error) {
-        std::cerr << "stream-engine initialization failed: " << error.what() << '\n';
-        return 4;
-    }
-
-    try {
-        // 4b 创建 GPU 资源（失败 → 退出码 3）。
-        if (!engine.create()) {
-            // 2026-12-05：不再调用 destroy()——部分创建的对象里有空句柄/空指针，destroy() 会解引用它们，
-            // 退出码 3（资源不足）变成访问违规崩溃。与下面的异常分支一样留给进程退出时回收。
-            std::cerr << "Failed to create engine resources for " << mode << '\n';
-            return 3;
+    // 不跨后端搬运半完成的 GPU 温度、LBM 状态或统计。重试从首个请求时次开始，
+    // 每次都由独立的 Engine/FileIO 重读输入并重写同名产品。严格 CPU 请求不偷偷运行 Mesa。
+    std::string requested, reason;
+    auto backend = options.backend;
+    for (;;) {
+        Engine engine;
+        engine.setRetry(requested.empty() && backend == Backend::VulkanCpu ? "vk-cpu" : requested, reason);
+        bool created = false, running = false;
+        int code = 4;
+        std::string failure;
+        bool canRetry = false;
+        bool raytracingRetry = false;  // A8-3：RayTracing GPU 初始化/建资源失败 → 改用 vk-cpu 重试
+        try {
+            if (backend) applyBackend(*backend, facetMode);
+            engine.input(inputPath, mode, outputPath, options.threads, backend);
+            code = 3;
+            if (!engine.create()) throw std::runtime_error("resource creation returned false for " + mode);
+            created = true;
+            running = true;
+            code = 1;
+            code = engine.run();
+        } catch (const VulkanExecutionError& error) {
+            failure = error.what();
+            canRetry = engine.voxelCanRetry();
+            raytracingRetry = !running && engine.raytracingCanRetry();
+        } catch (const std::exception& error) {
+            failure = error.what();
+            // Vulkan 初始化和资源创建还可能抛出普通异常。运行期只接受设备类异常。
+            canRetry = !running && engine.voxelCanRetry();
+            // A8-3：RayTracing 只在运行前（设备初始化/资源创建）重试，运行期失败不重跑，避免重复写产品。
+            raytracingRetry = !running && engine.raytracingCanRetry();
         }
-    } catch (const std::exception& error) {
-        // Partially created GPU resources are left to process teardown.
-        std::cerr << "stream-engine resource creation failed: " << error.what() << '\n';
-        return 3;
+        // 部分创建的 Vulkan 资源不能调用完整 destroy；成功创建的设备先释放再重试。
+        if (created) try { engine.destroy(); }
+        catch (const std::exception& error) {
+            std::cerr << "stream-engine: warning: cleanup failed (" << error.what() << "); results are kept\n";
+        }
+        if (failure.empty()) return code;
+        const char* phase = running ? "run" : code == 3 ? "resource creation" : "initialization";
+        if (canRetry && requested.empty() && !inputPath.empty() && outputPath.empty()) {
+            requested = engine.voxelRequest();
+            reason = std::string("GPU ") + phase + " failed: " + failure + "; restarting on native C++ OpenMP";
+            backend = Backend::Cpu;
+        } else if (!requested.empty() && backend == Backend::Cpu && !running) {
+            // 原生尚未覆盖的体元类型不能删物体或改材质；改用软件 Vulkan 执行原着色器。
+            reason += "; native CPU unavailable: " + failure + "; retrying with software Vulkan (vk-cpu)";
+            backend = Backend::VulkanCpu;
+        } else if (raytracingRetry && requested.empty()) {
+            // A8-3：RayTracing 没有体元那样的原生重试链；auto/gpu 请求下 GPU 设备创建或资源创建失败时，
+            //       改用只加载 Mesa lavapipe 的软件 Vulkan 执行同一着色器（结果口径不变，仅变慢），
+            //       回退原因经 setRetry 写入 STREAM_ENGINE_BACKEND 行的 fallback，并在下方打印 warning。
+            //       requested 非空保证只重试一次；lavapipe 不可用时第二次失败按原退出码报告。
+            requested = engine.raytracingRequest();
+            reason = std::string("GPU ") + phase + " failed: " + failure
+                + "; retrying with software Vulkan on the CPU (Mesa lavapipe, vk-cpu)";
+            backend = Backend::VulkanCpu;
+        } else {
+            std::cerr << "stream-engine " << phase << " failed: " << failure << '\n';
+            return code;
+        }
+        std::cerr << "stream-engine: warning: " << reason << std::endl;
     }
-
-    // 4c 运行计算（run 的返回值即退出码，异常按 1 处理），随后释放资源。
-    //     2026-12-05：结果在 run() 里已经写盘，清理（释放 GPU 资源）失败只告警，不再把成功的运行改判为失败。
-    int runCode = 1;
-    try {
-        runCode = engine.run();
-    } catch (const std::exception& error) {
-        std::cerr << "stream-engine run failed: " << error.what() << '\n';
-        runCode = 1;
-    }
-    try {
-        engine.destroy();
-    } catch (const std::exception& error) {
-        std::cerr << "stream-engine: warning: cleanup failed (" << error.what() << "); results are kept\n";
-    }
-    return runCode;
 }

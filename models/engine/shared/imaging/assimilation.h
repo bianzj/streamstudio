@@ -56,6 +56,7 @@ struct EbOutcome {
     std::array<double, 4> temperatures{};                  // Tss, Tsh, Tcs, Tch at the overpass
     std::array<std::array<double, 3>, 4> gradient{};       // dT_k / d[soil moisture, Vcmax, LAI]
     std::array<double, 4> fluxes{};                        // Rn, H, LE, G at the overpass
+    std::array<double, 5> ecoFluxes{};                     // ET, Ec, Es (mm h-1), GPP, NPP (umol CO2 m-2 s-1)
 };
 // Re-solves the energy balance of one pixel at the given controls and linearises it; false if it fails.
 using EbSolver = std::function<bool(size_t pixel, const EbControls& controls, EbOutcome& outcome)>;
@@ -94,6 +95,17 @@ struct AssimilationInputs {
     const std::vector<float>* skyLongwave = nullptr;
     // 2026-12-09 方法选项（决定 #5）：skyAngularModel = angular 时的屏蔽高度气温（K）；null = 未知（参考 ε_h）。
     const std::vector<float>* skyAirTemperature = nullptr;
+    // A3-3：逐像元 Vcmax25 栅格（μmol m-2 s-1）；非空且像元为有限正值时作为 EB 同化背景初值，与 EB 背景场一致。
+    const std::vector<float>* vcmax = nullptr;
+    // 2026-12-15：各地类的地面光谱波段值（image.cpp classGroundBandReflectance，水体/冰雪/不透水面/自定义 ground.spectrum）；
+    // 非空且该地类有表时光学观测算子取它（与正向成像优先级相同），否则平地面取标量、土壤取 BSM 表。
+    const std::array<std::vector<double>, 256>* classGroundBandReflectance = nullptr;
+    // 2026-12-16：逐像元叶片光谱键（image.cpp leafKey，-1 表示按地类码）；与正向成像共用，使逐像元 Cab/Car/Anth/Cw/Cdm/N 在同化光学算子中生效。
+    const std::vector<int>* leafKey = nullptr;
+    // 2026-12-16：非均质冠层（垄行/树冠）与统计锥复合地形，与正向成像共用可微热红外与光学算子；null = 均质平地。
+    const std::array<CanopyStructure, 256>* canopyStructures = nullptr;
+    const std::map<int, RowHemisphere>* rowTables = nullptr;
+    const std::array<const ConeTerrain*, 256>* coneTerrains = nullptr;
 };
 
 // 模块：同化输出。未被分析的像元：components 保持背景值，其余分析量为 NaN。

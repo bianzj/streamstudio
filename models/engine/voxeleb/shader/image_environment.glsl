@@ -42,25 +42,7 @@
 // Spectral invariants: the collided field of a leaf medium scales with
 // w/(1 - p w) (first collision w, each further one p w). Same cap as the
 // energy-balance tail (voxelrad_scattering_VNIR.comp).
-float leafSpectralInvariant(float albedo, float recollision)
-{
-    float w = clamp(albedo, 0.0, 1.0);
-    return w / (1.0 - min(recollision * w, 0.9));
-}
-
-// 模块：波长换算。入参 wavelength 同时兼容 µm（<=2.5 则乘 1000 视为 nm）与 nm；
-// <=2500 nm 的光学波段取 round(nm-400) 并限制在 [0,2000]；2.5–6 µm 用最后一组；其它返回 -1。
-// Shortwave band (0..2000 = 400..2400 nm) whose spectral group carries the
-// environment of a sensor band, or -1. Bands between 2.5 and 6 um that get a
-// solar term (mwir_solar.glsl) use the last group (up to 2400 nm). The optical
-// test and band index follow isOpticalBand/atmosphereBand of the image.
-int imageEnvironmentBand(float wavelength)
-{
-    float nm = wavelength <= 2.5 ? wavelength * 1000.0 : wavelength;
-    if(nm <= 2500.0) return clamp(int(round(nm - 400.0)), 0, 2000);
-    float um = wavelength > 50.0 ? wavelength * 0.001 : wavelength;
-    return (um > 2.5 && um < 6.0) ? 2000 : -1;
-}
+#include "../voxel_eb_spectrum.h"
 
 // 系数在 voxelRads 中的位置：位于前面 N×64 方向场与 N×64 天空缝隙透过率（每条目两个，
 // 合 N×32）之后，即偏移 N×(DIFFUSE_ANGLE_NUM×3/2)（假定 DIFFUSE_ANGLE_NUM=64，待核对），

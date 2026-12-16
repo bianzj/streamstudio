@@ -1,0 +1,1309 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-15T10:35:48.332Z",
+  "engine": {
+    "sha256": "b6df7c9c0d4ba02aeb617bbdd09c7a33b6d89a34f7bc10a5fabfecefbf35f444",
+    "bytes": 9010688,
+    "builtAt": "2026-12-15T09:51:47.096Z"
+  },
+  "cases": {
+    "crop": {
+      "name": "crop",
+      "mode": "eVoxelEB",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 17.7,
+      "backend": "",
+      "products": [
+        {
+          "name": "result_statistics_voxeleb.csv",
+          "bytes": 49948,
+          "sha256": "762123b3c31183cf5adf17c2798765bcda7bf87478435c6235e912cbc49b7a2a"
+        },
+        {
+          "name": "result_statistics.txt",
+          "bytes": 11273,
+          "sha256": "3b06e39e2ec09e4ac8566eac7c5495ceb7b65aca48f9dedea676bcb87129e08c"
+        },
+        {
+          "name": "T=DOY214_00-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "9818a79e3ed0b4a94daeb535d05163e959991b433f9e85e0e8e694348f8a7db5"
+        },
+        {
+          "name": "T=DOY214_01-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "63985871905239bddd1e2e4704f6e5c94c75dca7a9b3bd24b8f19a2ed0f3034f"
+        },
+        {
+          "name": "T=DOY214_01-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "772515c6ce296421dbf6a13673323331ad9b48deb3cc77c6d385912a896a6962"
+        },
+        {
+          "name": "T=DOY214_02-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "9825e1f9b42d46e61b261598b51d682a39f601e703bc23f9d9749e4e9c88c0ef"
+        },
+        {
+          "name": "T=DOY214_02-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "9da442826dd44c06606493336e8f9aef1ad869cdbccea6ae1d052ff5195f294c"
+        },
+        {
+          "name": "T=DOY214_03-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "cee471e8169c54c8012261deef895d388caf555f4a5dcab22407a18192702c07"
+        },
+        {
+          "name": "T=DOY214_03-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "70df984898354a763a0864f53949032d63242e7cba726e5cf796b3e102b391db"
+        },
+        {
+          "name": "T=DOY214_04-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "8079013b086d572998f174142b00ca3b2b62dfbfdfa7b106fe5cbb93e7fed828"
+        },
+        {
+          "name": "T=DOY214_04-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "68dd1450f9804f949dad3cee07164fe193301ae8e1edff8a1c971d8be4899ee7"
+        },
+        {
+          "name": "T=DOY214_05-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "97ed24d258fbf6ece08da5c30295a1594c40acdd2d4cebf3d9078d5098897594"
+        },
+        {
+          "name": "T=DOY214_05-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "e9f6a6e21ea07400e98d964cfe4fccc79c05eec8554903836260a735c7131ed4"
+        },
+        {
+          "name": "T=DOY214_06-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "97e643e5479dec9d1202a12335b3f5dcb1376d34aa95627c80bc0bfdedfe0852"
+        },
+        {
+          "name": "T=DOY214_06-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "493ade5d45cd57b25710d35d26c38f76e9782f12f6838407f644c0f1138d7f90"
+        },
+        {
+          "name": "T=DOY214_07-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "c7c7a5ce36f03503f182b68b31251e3aa13c0fdcdce8374a8bbcebdf26cf6bf7"
+        },
+        {
+          "name": "T=DOY214_07-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "598934bbdba4c4b1b45d9d24aeb2317a53a8275a0231c0e32ebc77b270e8c43f"
+        },
+        {
+          "name": "T=DOY214_08-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "db5a6387ad51b1d18920810a346271facfd5cc4c5f8d20a177f8d12698dfc27a"
+        },
+        {
+          "name": "T=DOY214_08-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "4c36a252be08006e088b65230b0c43a29d2bcbfa7275f6ee4ab5aa16967a7b36"
+        },
+        {
+          "name": "T=DOY214_09-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "7d8d57b8e8fee4e25c539677d8355abdedfcd6ea5cc30cad81178f17f2d9dc3e"
+        },
+        {
+          "name": "T=DOY214_09-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "48cd68f8cbbe723bdec160618b0ff8b65bd17e2002bd39028933a3de37db8d62"
+        },
+        {
+          "name": "T=DOY214_10-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "365216d15d3c3dc077a36a3f30cb9fe4e9577659fcd78dbadcf2c92b76a1bb63"
+        },
+        {
+          "name": "T=DOY214_10-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "2b79b06ef1cd66931501e51163a3817c54765fb1e35789784fbedbf5a092a1c8"
+        },
+        {
+          "name": "T=DOY214_11-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "0284c12f4e165a464796a06329f6c37a723ac8e0a3e725b4829997e823cf53ab"
+        },
+        {
+          "name": "T=DOY214_11-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "3bd5b69dcc1aad92f7d710c423aa22a1b4ed232fd6be30e122e14a3fc30fe11d"
+        },
+        {
+          "name": "T=DOY214_12-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "8328be82d024a34104ee705b73d2cd3124eabf274d7bab7570a33c4e0a712d42"
+        },
+        {
+          "name": "T=DOY214_12-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "1c3ad811ac538f90cd22f217d7cc73114b2b44a5a7f217729429857b80f9f17e"
+        },
+        {
+          "name": "T=DOY214_13-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "03244583963ad6427cefb1a92abb93737d896cde1190802d7844492c9671b2c5"
+        },
+        {
+          "name": "T=DOY214_13-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "29a00819a381d857d26307e2892d1ff7e08c9d8f1264a0b56b82d4abfeebcf58"
+        },
+        {
+          "name": "T=DOY214_14-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "f10f5269c350454af90ae52601ffa5d1feadcf5d97894883ec68bf3e6b95d0f6"
+        },
+        {
+          "name": "T=DOY214_14-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "f55dac3e48ba3558ded085943818323d78c59339bda69e06413fa93747d51053"
+        },
+        {
+          "name": "T=DOY214_15-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "08921dfb2b2c6d572efc6120841f5e751f5ee7d005bbb06342dc5e39ed499c27"
+        },
+        {
+          "name": "T=DOY214_15-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "7483076ad0c04f57d3c2bc7ea75f52e8d8408d0d9ad90726abd84c8002d8a61e"
+        },
+        {
+          "name": "T=DOY214_16-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "7a826eafaf6a65d37bdea94485637ef7047b8797c62f8189f900ea70d15c926f"
+        },
+        {
+          "name": "T=DOY214_16-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "254aae9ecac30930fb169b063362c2869f446aca6b70ec82b010335a349cf41d"
+        },
+        {
+          "name": "T=DOY214_17-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "9828d16f4504c54628542779f62e831a56f4c54f35ec066505e40f7454d30184"
+        },
+        {
+          "name": "T=DOY214_17-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "f0005186eb28d869a9d898fe702742213bb8c8c98de25c546e4d0322fcb55a2a"
+        },
+        {
+          "name": "T=DOY214_18-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "ec48a54e0b6643447ef4c6565f99cbb9b95ebf25ae99f5f67251d4bab07926e0"
+        },
+        {
+          "name": "T=DOY214_18-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "5089984693f4bec26b4466883e26c773b6e629f3a17ffe60749334dbfdd224c7"
+        },
+        {
+          "name": "T=DOY214_19-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "1e11112793f7f83d0785f15838c1a3dbeff357706044585f0dbb832941f93362"
+        },
+        {
+          "name": "T=DOY214_19-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "77d5572d50b41a573c437e05af6f1586fd2b64900850b079fb15f0e2d9558c38"
+        },
+        {
+          "name": "T=DOY214_20-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "4aa94b43100f450ec7d4b3a021de5ff71b69962578b6c4f2d6f0074fbcaa173f"
+        },
+        {
+          "name": "T=DOY214_20-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "97d5053996cced482e120304bf785aa1954a781c2429a54e3dde40b78b8fc661"
+        },
+        {
+          "name": "T=DOY214_21-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "ac40cffa9c5a7a5e8623798f2e33c6d0d96f0e0c6e0802d48db268309412682b"
+        },
+        {
+          "name": "T=DOY214_21-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "926f6e01554e60f4005f2a9dd58cd77e6d255add78fd2014d7a5f0aaaa4bcfb4"
+        },
+        {
+          "name": "T=DOY214_22-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "02e9e8cad706e28b4ccbec04f614745a0c0256aafe7d9cad895522f232b4067e"
+        },
+        {
+          "name": "T=DOY214_22-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "c8cc546dee8045670b37af1c740f2ca0eb14165cc48d2b1e86608a75d75f4840"
+        },
+        {
+          "name": "T=DOY214_23-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "28613d94835ccfb7b1a6136b37eb515cca02dce2c59f0bbb6946c3d9c71941bb"
+        },
+        {
+          "name": "T=DOY214_23-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "752097c5daf3fafa2ac9439516ccfac5bdf475fea6cd797565dafe47cbb95be9"
+        }
+      ],
+      "summary": {},
+      "logTail": "PROCESS\tC:\\work\\streamstudio\\.test\\regression\\crop\\output\\process\\voxeleb_T=DOY214_23-50.json\r | OBSERVATION\t    vza_0.000000    vaa_0.000000    sza_121.797356    saa_350.964264\r | Statistics output: C:\\work\\streamstudio\\.test\\regression\\crop\\output\\result_statistics_voxeleb.csv\r | GeoTIFF output: C:\\work\\streamstudio\\.test\\regression\\crop\\output/T=DOY214_23-50_VZA=0.00_VAA=0.00_v.tif\r | ENERGY_CONVERGENCE\tnode=47\tfailedUnits=0\ttotalUnits=3476\tconvergenceStatus=passed\texceedsMax=0\tdiagnostics=C:\\work\\streamstudio\\.test\\regression\\crop\\output\\diagnostics\\energy_balance_node=47.json\r | PROGRESS\t100\t体元能量平衡计算完成"
+    },
+    "urban": {
+      "name": "urban",
+      "mode": "eVoxelRT",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 1.4,
+      "backend": "",
+      "products": [
+        {
+          "name": "result_statistics_voxelrt.csv",
+          "bytes": 584,
+          "sha256": "d2474426edfcbdea789e4b812099828a55de5561e221d8d188bd71a548603e7a"
+        },
+        {
+          "name": "SZA=30.00_SAA=135.00_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 3151987,
+          "sha256": "66fec64f8f3d694f80ba664107be6a4ddf8c1422426793f84fa51df49ddf1a5d"
+        },
+        {
+          "name": "voxelrt.bin",
+          "bytes": 1838592,
+          "sha256": "8c470a73495c3b8f4f0857babb174a17ecbe4d4dd35c25ac14a761e1cabd4155"
+        },
+        {
+          "name": "voxelrt.json",
+          "bytes": 1706,
+          "sha256": "98f00fd5c2fba4bc8dcfb168bf7af9b5b714593b4102b45fec9d9963ee0f3f74"
+        }
+      ],
+      "summary": {},
+      "logTail": "OBSERVATION\t    vza_0.000000    vaa_0.000000    sza_30.000000    saa_135.000000\r | Statistics output: C:\\work\\streamstudio\\.test\\regression\\urban\\output\\result_statistics_voxelrt.csv\r | GeoTIFF output: C:\\work\\streamstudio\\.test\\regression\\urban\\output/SZA=30.00_SAA=135.00_VZA=0.00_VAA=0.00_v.tif\r | PROCESS\tC:\\work\\streamstudio\\.test\\regression\\urban\\output\\voxelrt.json\r | PROGRESS\t95\t辐射传输观测 1/1\r | PROGRESS\t100\t体元辐射传输计算完成"
+    },
+    "modis": {
+      "name": "modis",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 0.6,
+      "backend": "",
+      "products": [
+        {
+          "name": "components.json",
+          "bytes": 306,
+          "sha256": "f117b67bdb6532e95e0ec65bd9c17834559db7b8d74f04cdac04387b9e28b2f1"
+        },
+        {
+          "name": "components.tif",
+          "bytes": 222929,
+          "sha256": "54fc0bb8f293e5fced0d83928cc1504ea2475e397cf12b51714faf12d24db74c"
+        },
+        {
+          "name": "eb_fluxes.tif",
+          "bytes": 882720,
+          "sha256": "bbeae508e4e65fef2a38d7494dde28e4cfcd8045f8a15ce0138748a21cfaf2ed"
+        },
+        {
+          "name": "eb_forcing.tif",
+          "bytes": 450564,
+          "sha256": "30b4aa8a3fc0750ae1b58d0555c491e571a0b26f9bde1ab8582590694bbd9f9d"
+        },
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 449001,
+          "sha256": "bebffa60a71949d5fc079563baea3cf7095ca0142fdb4b573c4d012e25bcf579"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 11372,
+          "sha256": "9d3507790aaa216f671e636c95ef2d8d175d7dcae6a4d757e719aea1a6395251"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 111381,
+          "sha256": "56c06541420d1a29fe612d0bcb476379a197d0f861d4f291a14d4fa564d789b9"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 102389,
+          "sha256": "9e7b8b014c37a1cec3f953e7cf9c02e5cb1634474de4d75139abccdac71d2571"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 98992,
+          "sha256": "c04eb2c39d6bffd41dc3cf5a11b1e6e03cdb2cccbd9b76da78bd191ab07dd2c6"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 17352,
+        "counts.thermalPixels": 17352,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 19198,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2,
+        "temperature.era5.year": 2019,
+        "temperature.forcing.metadata.stepHours": 1,
+        "temperature.maxUnconvergedFraction": 0.5,
+        "temperature.spinupNodesRequested": 7,
+        "temperature.spinupNodesUsed": 3,
+        "temperature.spinupHoursUsed": 2.5,
+        "temperature.ebNodeCount": 4,
+        "temperature.solvedPixels": 17241,
+        "temperature.convergedPixels": 17240,
+        "temperature.nonConvergedPixels": 1,
+        "temperature.temperatureLimitedPixels": 0,
+        "temperature.stabilityConvergedPixels": 17240,
+        "temperature.bracketFallbackPixels": 1772,
+        "temperature.jointSolverPixels": 1068,
+        "temperature.jointSolverNodes": 1102,
+        "temperature.waterPixels": 111,
+        "temperature.failedPixels": 0,
+        "temperature.noForcingPixels": 0,
+        "temperature.moistureFallbackPixels": 0
+      },
+      "logTail": "[STREAM] 逐像元成像耗时 0.010 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.5 秒，输出 C:/work/streamstudio/.test/regression/modis/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "crop-hapke": {
+      "name": "crop-hapke",
+      "mode": "eVoxelEB",
+      "exitCode": 2,
+      "timedOut": false,
+      "seconds": 19.9,
+      "backend": "",
+      "products": [
+        {
+          "name": "result_statistics_voxeleb.csv",
+          "bytes": 49824,
+          "sha256": "9b9d92a54c9f292c9ed38d4029c83db857eb22060771544f29ff33c2b37ab98b"
+        },
+        {
+          "name": "result_statistics.txt",
+          "bytes": 11219,
+          "sha256": "1718f397832dc9378e49bcee4be37b1ebd482fd58df99eb079077a367ed9c902"
+        },
+        {
+          "name": "T=DOY214_00-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "66a2a753932e3d6f6f273e6cedaaca99b5e7e5e69e60ff749622ad03667bad72"
+        },
+        {
+          "name": "T=DOY214_01-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "c735e249a82c673e8867bbea0328f423e6f0d95c4cb395f1e88bf09cc9421d0b"
+        },
+        {
+          "name": "T=DOY214_01-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "d140b9716fae9bdc460fbe8a19e5db92a95a8997168eb1872f9f7f5f903fa936"
+        },
+        {
+          "name": "T=DOY214_02-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "63c5f3188ab06fbe4ee03b042fa3483e65795f536d5389c9410a0faca22b516a"
+        },
+        {
+          "name": "T=DOY214_02-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "aa1ca03d3381c9e7c633cd699013e1f5b80e7e58e984c693418e87d700ea8f51"
+        },
+        {
+          "name": "T=DOY214_03-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "89fbf964944f1df33437cfc2f1200955c6e5926d7e32b0c1b184b400815dc77e"
+        },
+        {
+          "name": "T=DOY214_03-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "a0df3467c8c66f3e34b7167ecbfa863a288efd583d5d6110ff7cc6eb736c3bdc"
+        },
+        {
+          "name": "T=DOY214_04-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "755098ccb8d0f5e7a1de47e74213f59d411158969d39542394492b5e6d4d8a0c"
+        },
+        {
+          "name": "T=DOY214_04-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "7307a37de242b851ef12398b011f178fe745cbc1373f031750e2fac0d919b659"
+        },
+        {
+          "name": "T=DOY214_05-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "87a18d6f77f6de215b4115de6dd4ddc369e5d129d6318756ee07c8ca7ceccb7f"
+        },
+        {
+          "name": "T=DOY214_05-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "5a20121ca7abed151c6f61f8bf45b088e97c571a0c4bd784a2179543fb4874c6"
+        },
+        {
+          "name": "T=DOY214_06-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "90d7ab48e25745734fe22ee40d7aa6c2f4520ac99b910e30a0dd84e68b0333a0"
+        },
+        {
+          "name": "T=DOY214_06-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "ed39574a844cb7d3d5b5fed01f4ad0e40d0d9d8dd30f719267c17e86a90391e4"
+        },
+        {
+          "name": "T=DOY214_07-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "1829484fe015dac3240276395a143531d241ea4171ec61837fc62e23a931e3a3"
+        },
+        {
+          "name": "T=DOY214_07-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "a415306afcd139c928ec506babe7bfbd042a95e569bb318bc72bfff4d2670daa"
+        },
+        {
+          "name": "T=DOY214_08-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "369fd5e2bb24916d365c87ccb1a6caa7e01cd624fbb8ef7dda66b38889696aea"
+        },
+        {
+          "name": "T=DOY214_08-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577285,
+          "sha256": "669e735121249a9b0905f08344b647670d441140e68e7c9ea259930950f6828a"
+        },
+        {
+          "name": "T=DOY214_09-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "a2813f3e618a0fa82bcf8848aec2e75fc847357a4d1dbb4feccc155793ca8bc7"
+        },
+        {
+          "name": "T=DOY214_09-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "ab115dd488c0392314a639cdaebb0d72222c570408d0ca87c8c73de7fd03adbb"
+        },
+        {
+          "name": "T=DOY214_10-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "2c6d80498bc794166c1628ba3d1b1feb898e0d98c54c6225626b3827c31dd348"
+        },
+        {
+          "name": "T=DOY214_10-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "8ea59eb6e0c34c3178427509b996a5db5f5d61a26bf48b144065ef4906e0857f"
+        },
+        {
+          "name": "T=DOY214_11-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "0ca8321830b2978ffcfb70d1b31109261f745457a6e58c6bedd1c0ea3c4a6641"
+        },
+        {
+          "name": "T=DOY214_11-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "97b138050a55d0c463d42e0ea6871b002a7cb0f63ec66fcdea59fafa3dd4e4b3"
+        },
+        {
+          "name": "T=DOY214_12-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "d47ec4f36c24e79f1483f4d90673196779ce2ddddd9196aa77b86f7cb1b9d0e1"
+        },
+        {
+          "name": "T=DOY214_12-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "0917944ce2876412cb2d7f28f257fb25ff7c46d8d9764be8d588df9f76c28744"
+        },
+        {
+          "name": "T=DOY214_13-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "6424bc83be71a1791050162fa1b499a62a0da950f07ac651b2880674b419de53"
+        },
+        {
+          "name": "T=DOY214_13-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "52c7f5109a0d69dc20111177b0e94810e16a91311a4cea1e14381136730f194f"
+        },
+        {
+          "name": "T=DOY214_14-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "c372342a5f8a2baa014d71016f3178d9ef59c003d466679bc207152531c0168b"
+        },
+        {
+          "name": "T=DOY214_14-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "1d737b5ac9773f01f9c8d31b2531cc5ccdfdc308fa14b21242e7e7fe19f2e696"
+        },
+        {
+          "name": "T=DOY214_15-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "cca5033544c2307d26f93d77e35d4f92a5bf92a6f11d04c1f25e9312d3fa4c16"
+        },
+        {
+          "name": "T=DOY214_15-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "8ea5952895d0d55ee6da3d6fab86b4f11af42b0e2e76ec6642a4b3e5836d8eed"
+        },
+        {
+          "name": "T=DOY214_16-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "b2787f6be9c2812c93db4a8356f691dfb23924da7ae5940a1d6cdf8901e48e48"
+        },
+        {
+          "name": "T=DOY214_16-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "21e711dbfcaed3a9d589771f8b86ee8c2686a0860afd6a0a74529b57cbc6db3e"
+        },
+        {
+          "name": "T=DOY214_17-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "9a8e459cee3274c59fbdfaf1bbe59a99bbac5aa3f8893283c33faf074a30f0b4"
+        },
+        {
+          "name": "T=DOY214_17-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "4017a6fa41891d02f076831e2f54d2f6d6a1782b7c7eb7f3a796e97b10f41bd3"
+        },
+        {
+          "name": "T=DOY214_18-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "6f2b9070c1999bc9e67ba357443f3a5c92217cd5046fbd6ad41bfc5891b41306"
+        },
+        {
+          "name": "T=DOY214_18-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "b366a99c8e324889e3a8635066267f649ef9b860d49c07f452a2e907db2739a4"
+        },
+        {
+          "name": "T=DOY214_19-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "110fecbbadd84b29663eacb54cbba01e6a5bd0a5b79af62a489a3d35af5eccd9"
+        },
+        {
+          "name": "T=DOY214_19-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "96980467e21312fd61c83252c66696759cebed8ccce5bd076f7fd211733db797"
+        },
+        {
+          "name": "T=DOY214_20-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577286,
+          "sha256": "463f263d8a8bb1ccd6a728e2f526f8215b9d5a1af9ab682d9097f97115aad64f"
+        },
+        {
+          "name": "T=DOY214_20-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "fc80b830b7eba32f93d95360aa97e9f384605e59809b351f25a2690047aeeb84"
+        },
+        {
+          "name": "T=DOY214_21-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "f1939c08c0e13c2ff1e1227a827c2c1b3417039e53142b4d50e9439bbba17d6c"
+        },
+        {
+          "name": "T=DOY214_21-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "d1ef72d4c4345a6333bf0e1a8b28ddd9e0c6020e61940952e9d7a41d8c13b6c5"
+        },
+        {
+          "name": "T=DOY214_22-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "86069845fe5c552c79ebbca26d1f5f09333b6775db646158c4b243a575d73818"
+        },
+        {
+          "name": "T=DOY214_22-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "878bedce48a9ecd2daecf3d36e4a03c5825c7e826775553028c83923657cde2d"
+        },
+        {
+          "name": "T=DOY214_23-20_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "3303f49071594179490d6a113f6e5f249d86e42dcfe3c537feb59ba5edcf4f80"
+        },
+        {
+          "name": "T=DOY214_23-50_VZA=0.00_VAA=0.00_v.tif",
+          "bytes": 1577289,
+          "sha256": "e50c905bafe46679f515466737527525f6f4c78afb252627ec535fa560fd8bb6"
+        }
+      ],
+      "summary": {},
+      "logTail": "PROCESS\tC:\\work\\streamstudio\\.test\\regression\\crop-hapke\\output\\process\\voxeleb_T=DOY214_23-50.json\r | OBSERVATION\t    vza_0.000000    vaa_0.000000    sza_121.797356    saa_350.964264\r | Statistics output: C:\\work\\streamstudio\\.test\\regression\\crop-hapke\\output\\result_statistics_voxeleb.csv\r | GeoTIFF output: C:\\work\\streamstudio\\.test\\regression\\crop-hapke\\output/T=DOY214_23-50_VZA=0.00_VAA=0.00_v.tif\r | ENERGY_CONVERGENCE\tnode=47\tfailedUnits=0\ttotalUnits=3476\tconvergenceStatus=passed\texceedsMax=0\tdiagnostics=C:\\work\\streamstudio\\.test\\regression\\crop-hapke\\output\\diagnostics\\energy_balance_node=47.json\r | PROGRESS\t100\t体元能量平衡计算完成"
+    },
+    "facetrt": {
+      "name": "facetrt",
+      "mode": "eFacetRT",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 0.8,
+      "backend": "",
+      "products": [
+        {
+          "name": "facetrt.bin",
+          "bytes": 22019712,
+          "sha256": "44652f6c10dbcaea20bb8e404d759cb4ece9f89813976e33887040b781aabbaf"
+        },
+        {
+          "name": "facetrt.json",
+          "bytes": 3100,
+          "sha256": "9520af3a67991f6127501deeac80c1d78e6d33d37113d94526e336eac03f12e0"
+        },
+        {
+          "name": "result_statistics_facetrt.csv",
+          "bytes": 792,
+          "sha256": "b6da067df3124fb67d17645347e0927920f22e664361ff424e9f9e939d519287"
+        },
+        {
+          "name": "SZA=30.00_SAA=135.00_VZA=30.00_VAA=90.00_f.tif",
+          "bytes": 264430,
+          "sha256": "5a92b0b62084783aedc6c90632f4decd36bdcd6e5eb520d15481cf7faa656165"
+        }
+      ],
+      "summary": {},
+      "logTail": "Statistics output: C:\\work\\streamstudio\\.test\\regression\\facetrt\\output\\result_statistics_facetrt.csv\r | GeoTIFF output: C:\\work\\streamstudio\\.test\\regression\\facetrt\\output/SZA=30.00_SAA=135.00_VZA=30.00_VAA=90.00_f.tif\r | FACET_IMAGE\tSZA=30.00_SAA=135.00_VZA=30.00_VAA=90.00_f.tif\r | facetrt: sensor images: 1 file(s), backend gpu\r | FACET_STAGE_BACKENDS\t{\"requestedBackend\":\"auto\",\"schemaVersion\":1,\"solver\":\"facetrt\",\"stages\":{\"bandNormalization\":\"gpu\",\"graphBuild\":\"gpu\",\"outputFormat\":\"binary\",\"radiation\":\"gpu\",\"radiationProduct\":\"spectral\",\"resultWriting\":\"cpu\",\"spectralConvergence\":\"gpu\",\"spectralOptics\":\"gpu\",\"spectralStateDeviceResident\":true,\"spectralTables\":\"cpu once per material and band\",\"surfaceStates\":\"gpu\",\"visibility\":\"ray-query\"}}\r | RESULT\tC:\\work\\streamstudio\\.test\\regression\\facetrt\\output\\facetrt.json"
+    },
+    "faceteb": {
+      "name": "faceteb",
+      "mode": "eFacetEB",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 3.2,
+      "backend": "",
+      "products": [
+        {
+          "name": "faceteb_run.json",
+          "bytes": 9910,
+          "sha256": "3dc2dc22d08cdfd869e64b656f2d6641c85bc9839df72ee78d862f0c924eccfc"
+        },
+        {
+          "name": "faceteb.bin",
+          "bytes": 8615520,
+          "sha256": "a3186f6a9f28889ea085ab25b7afbd075fb0addec70b5633d5aca0be9c002ca0"
+        },
+        {
+          "name": "faceteb.json",
+          "bytes": 2627,
+          "sha256": "1ca990467ad7933ee924a77313e8295df3374a783cff4555285126ea36f7b91b"
+        },
+        {
+          "name": "photovoltaic_node_12.csv",
+          "bytes": 163,
+          "sha256": "145b23ad65c73968ab0c98d3114988c3271ea466110317afb903561578858438"
+        },
+        {
+          "name": "photovoltaic_node_13.csv",
+          "bytes": 163,
+          "sha256": "145b23ad65c73968ab0c98d3114988c3271ea466110317afb903561578858438"
+        },
+        {
+          "name": "photovoltaic_node_14.csv",
+          "bytes": 163,
+          "sha256": "145b23ad65c73968ab0c98d3114988c3271ea466110317afb903561578858438"
+        },
+        {
+          "name": "photovoltaic_summary.csv",
+          "bytes": 131,
+          "sha256": "32fd031b5ed8b88746c1220ed568a80540081200e5f9a623e70f9cd7e539ef2d"
+        },
+        {
+          "name": "result_statistics_faceteb.csv",
+          "bytes": 2542,
+          "sha256": "a7f1fc753cfc00bd7a05d4ff15c5860a546546ad400be4dc17c266e11bcc5a52"
+        },
+        {
+          "name": "T=DOY214_06-20_VZA=30.00_VAA=90.00_f.tif",
+          "bytes": 133165,
+          "sha256": "cee2b3263ffdf0daa28beaa19d9008a97a3701a24578ef6c4fe698c2763596bf"
+        },
+        {
+          "name": "T=DOY214_06-50_VZA=30.00_VAA=90.00_f.tif",
+          "bytes": 133165,
+          "sha256": "48320a1692eebfcffe3d1989e9196e514d65b2c478ae010908a7914e1ae85f43"
+        },
+        {
+          "name": "T=DOY214_07-20_VZA=30.00_VAA=90.00_f.tif",
+          "bytes": 133165,
+          "sha256": "478d0c8a371440328fbf4db7ebd87e36f432c7ca964a2835235bddd09ca9f963"
+        }
+      ],
+      "summary": {},
+      "logTail": "FACET_CONVERGENCE\t14\t1\t21\t0.0267653\t2.01389\t0.0946089\r | FACET_TIMING\t14\t0.491941\t0.635279\t0.0729887\r | FACET_SOLVER_DIAG\t0\t0\t0\t0\r | PROGRESS\t100\t面元辐射传输与能量平衡计算完成\r | FACET_STAGE_BACKENDS\t{\"requestedBackend\":\"auto\",\"schemaVersion\":1,\"solver\":\"faceteb\",\"stages\":{\"energyBalance\":\"gpu\",\"graphBuild\":\"gpu\",\"incidentIrradiance\":\"gpu\",\"iterativeStateDeviceResident\":true,\"leafPhysiology\":\"gpu\",\"outputFormat\":\"binary\",\"radiation\":\"gpu\",\"soilColumnPreparation\":\"cpu once per node\",\"stabilityAggregation\":\"cpu when enabled\",\"temperatureUpdate\":\"gpu\",\"visibility\":\"ray-query\"}}\r | RESULT\tC:\\work\\streamstudio\\.test\\regression\\faceteb\\output\\faceteb.json"
+    },
+    "pixelrt": {
+      "name": "pixelrt",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 0.4,
+      "backend": "",
+      "products": [
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 2609074,
+          "sha256": "0d05da015918d786d1c4908231dc885c388a8729e35f651e2958ad3bd450c3ce"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 3349,
+          "sha256": "c9c3e4ad6099843c130a95d269a25e98ae53c07ab619003691993ce258182efc"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 1229083,
+          "sha256": "e3e0ef006c3b49f81f192a086b73ccffd9d3c1652ba3c28250ce7a842c80bc7e"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 551444,
+          "sha256": "ac25fd3ab491090092962d912f4d96f2db30a8480fea9b6c1f2fcf5784fea720"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 555460,
+          "sha256": "92d2675644c2ecdf6b2854292c489c6f4d7aab919d406d230ee17307c5e43216"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 182182,
+        "counts.thermalPixels": 182182,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 171834,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2
+      },
+      "logTail": "[STREAM] 逐像元成像耗时 0.034 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.3 秒，输出 C:/work/streamstudio/.test/regression/pixelrt/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "pixelrt-rows": {
+      "name": "pixelrt-rows",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 0.5,
+      "backend": "",
+      "products": [
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 2641433,
+          "sha256": "efcc7a2b726e23a08fe08571f2067bd838926c14e5e56a5d118f1727f1e650a9"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 5330,
+          "sha256": "c45fa4689821bfbadfd6b8ab4dc31385f5ec93e7fa30f3069e8f5434421c3870"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 1229083,
+          "sha256": "e3e0ef006c3b49f81f192a086b73ccffd9d3c1652ba3c28250ce7a842c80bc7e"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 553572,
+          "sha256": "4be82d2015bd00322703263325c7cb07d6b2da9a4079e88cf17d20db39ac3702"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 557059,
+          "sha256": "92de638203c82eaddef62607095ae1c3c34ee2c8744a8ef6d53c711184a48943"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 182182,
+        "counts.thermalPixels": 182182,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 171834,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2
+      },
+      "logTail": "[STREAM] 逐像元成像耗时 0.110 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-rows/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "pixelrt-urban": {
+      "name": "pixelrt-urban",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 0.5,
+      "backend": "",
+      "products": [
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 2604480,
+          "sha256": "c190f3782fc95e9f3b4eba3023dd0242ad3d732785997b1b35c8b68f72484f48"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 5852,
+          "sha256": "2c721681fe8e9c1bb36f415067841f945f9930e6c7eb812b65f045aebd389da2"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 1229083,
+          "sha256": "e3e0ef006c3b49f81f192a086b73ccffd9d3c1652ba3c28250ce7a842c80bc7e"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 543700,
+          "sha256": "d1b733d6c3152e4abcf75a09453b2bbdd65581da6dcdb20495caa7faa4ce931e"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 547840,
+          "sha256": "5bc8e58230bfedf7b660c9312edf0fb0a50cb0f9058dc6bd32b7aaa540f2aac6"
+        },
+        {
+          "name": "urban_components.tif",
+          "bytes": 491725,
+          "sha256": "9641d16e28262cbc50b37d9e1694507931917fd9d4eb9f09909ab14edf052a18"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 182182,
+        "counts.thermalPixels": 182182,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 171834,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2
+      },
+      "logTail": "[STREAM] 逐像元成像耗时 0.072 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-urban/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "pixelrt-cones": {
+      "name": "pixelrt-cones",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 1.5,
+      "backend": "",
+      "products": [
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 2622724,
+          "sha256": "64e002b2cccd2a5c1d73f61036b378be11d55dca12df53f7a0c393053031a280"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 8073,
+          "sha256": "48046be1cba3eb0b96fa6f49de29203a2469db273985b8fcde741987be019271"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 1229083,
+          "sha256": "e3e0ef006c3b49f81f192a086b73ccffd9d3c1652ba3c28250ce7a842c80bc7e"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 527158,
+          "sha256": "044d9c9a38f3398b376654e99336026e33c6b5963f188db97053d4d20805ba43"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 530393,
+          "sha256": "2480d8013b25ca370c33605266d4c99955670ec8ad3c46546e14bb0a677d2893"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 182182,
+        "counts.thermalPixels": 182182,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 171834,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2
+      },
+      "logTail": "[STREAM] 逐像元成像耗时 1.141 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 1.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-cones/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "modis-urban": {
+      "name": "modis-urban",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 0.6,
+      "backend": "",
+      "products": [
+        {
+          "name": "components.json",
+          "bytes": 306,
+          "sha256": "f117b67bdb6532e95e0ec65bd9c17834559db7b8d74f04cdac04387b9e28b2f1"
+        },
+        {
+          "name": "components.tif",
+          "bytes": 224128,
+          "sha256": "c5093fbd062d286b64f8c05153229ffda2d3ae5d4ecb7ed044d74e2f83d3e207"
+        },
+        {
+          "name": "eb_fluxes.tif",
+          "bytes": 853515,
+          "sha256": "40db16e878025a6b4b2cd18202e3afa8b8a3d374058850096ade25b49e2fb372"
+        },
+        {
+          "name": "eb_forcing.tif",
+          "bytes": 450564,
+          "sha256": "30b4aa8a3fc0750ae1b58d0555c491e571a0b26f9bde1ab8582590694bbd9f9d"
+        },
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 449266,
+          "sha256": "a35f61c17cc04ae9f3966cae0f09914a05496aad4fd83dab6e11b867f772e226"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 13923,
+          "sha256": "0b08e090ab88e1f6ebe31bf8ce49fbf77ad93334e04c553f555cd5287b590abb"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 111381,
+          "sha256": "56c06541420d1a29fe612d0bcb476379a197d0f861d4f291a14d4fa564d789b9"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 102827,
+          "sha256": "ed0d5731350bd726d591c55370bca99c8cd65c047684def915ac763e1a994e1b"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 99658,
+          "sha256": "894f4a052d1fa9b23cc7613c66bd0a39fc087cf009662a7ffa6d12d4e03d973d"
+        },
+        {
+          "name": "urban_components.tif",
+          "bytes": 109300,
+          "sha256": "7f0b0b7b4596a417710615c873451c23792194973be6355145466dfc34ff322c"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 17352,
+        "counts.thermalPixels": 17352,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 19198,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2,
+        "temperature.era5.year": 2019,
+        "temperature.forcing.metadata.stepHours": 1,
+        "temperature.maxUnconvergedFraction": 0.5,
+        "temperature.spinupNodesRequested": 7,
+        "temperature.spinupNodesUsed": 3,
+        "temperature.spinupHoursUsed": 2.5,
+        "temperature.ebNodeCount": 4,
+        "temperature.solvedPixels": 17241,
+        "temperature.convergedPixels": 17240,
+        "temperature.nonConvergedPixels": 1,
+        "temperature.temperatureLimitedPixels": 0,
+        "temperature.stabilityConvergedPixels": 13431,
+        "temperature.bracketFallbackPixels": 1772,
+        "temperature.jointSolverPixels": 1068,
+        "temperature.jointSolverNodes": 1102,
+        "temperature.waterPixels": 111,
+        "temperature.failedPixels": 0,
+        "temperature.noForcingPixels": 0,
+        "temperature.moistureFallbackPixels": 0
+      },
+      "logTail": "[STREAM] 逐像元成像耗时 0.039 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.6 秒，输出 C:/work/streamstudio/.test/regression/modis-urban/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "modis-cones": {
+      "name": "modis-cones",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 1.2,
+      "backend": "",
+      "products": [
+        {
+          "name": "components.json",
+          "bytes": 306,
+          "sha256": "f117b67bdb6532e95e0ec65bd9c17834559db7b8d74f04cdac04387b9e28b2f1"
+        },
+        {
+          "name": "components.tif",
+          "bytes": 222064,
+          "sha256": "66a6213d0200a63ff6f9d608bf79bc9b8935373d2960241692490ff8d24f90ab"
+        },
+        {
+          "name": "eb_fluxes.tif",
+          "bytes": 877981,
+          "sha256": "ba210e308a7d940873186fed532b337a000d757c561655b58a5d100d23b97705"
+        },
+        {
+          "name": "eb_forcing.tif",
+          "bytes": 450564,
+          "sha256": "30b4aa8a3fc0750ae1b58d0555c491e571a0b26f9bde1ab8582590694bbd9f9d"
+        },
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 446008,
+          "sha256": "f759bdd4d173f021c4835913772586bb2c658c6324d097fa13b5b43499764fb6"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 17009,
+          "sha256": "06895030e8192e8b43bd887029bf34b984e6559ecdcb86d8d9faf8fdcbabf5ea"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 111381,
+          "sha256": "56c06541420d1a29fe612d0bcb476379a197d0f861d4f291a14d4fa564d789b9"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 104695,
+          "sha256": "97f4ad49206c630db6d380cc35782657f63a774168017b05c735a12cfc3b0de3"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 104736,
+          "sha256": "6a42d43880ce8f86811d1aad0565d30858583277a6415f2bf540ed0acb557536"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 17352,
+        "counts.thermalPixels": 17352,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 19198,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2,
+        "temperature.era5.year": 2019,
+        "temperature.forcing.metadata.stepHours": 1,
+        "temperature.maxUnconvergedFraction": 0.5,
+        "temperature.spinupNodesRequested": 7,
+        "temperature.spinupNodesUsed": 3,
+        "temperature.spinupHoursUsed": 2.5,
+        "temperature.ebNodeCount": 4,
+        "temperature.solvedPixels": 17241,
+        "temperature.convergedPixels": 17241,
+        "temperature.nonConvergedPixels": 0,
+        "temperature.temperatureLimitedPixels": 0,
+        "temperature.stabilityConvergedPixels": 17241,
+        "temperature.bracketFallbackPixels": 797,
+        "temperature.jointSolverPixels": 705,
+        "temperature.jointSolverNodes": 707,
+        "temperature.waterPixels": 111,
+        "temperature.failedPixels": 0,
+        "temperature.noForcingPixels": 0,
+        "temperature.moistureFallbackPixels": 0
+      },
+      "logTail": "[STREAM] 逐像元成像耗时 0.519 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 1.2 秒，输出 C:/work/streamstudio/.test/regression/modis-cones/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "pixelrt-hyper-toa": {
+      "name": "pixelrt-hyper-toa",
+      "mode": "stream-image",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 1.7,
+      "backend": "",
+      "products": [
+        {
+          "name": "optical_reflectance.tif",
+          "bytes": 25090088,
+          "sha256": "349971682b2aa2dabbc2efb31e8b57851928b6feb160c928adbdb7f0e1d33166"
+        },
+        {
+          "name": "optical_toa_reflectance.tif",
+          "bytes": 25496456,
+          "sha256": "2e51ec9d1d23c7e4bb9b4eb8f6640cc0690da52685ce697b9fb434bdca157580"
+        },
+        {
+          "name": "scene_summary.json",
+          "bytes": 18922,
+          "sha256": "71f64bad489c164aa453fca25246a1707afb9d2cfc606ea103a629466237140e"
+        },
+        {
+          "name": "solar_geometry.tif",
+          "bytes": 1229083,
+          "sha256": "e3e0ef006c3b49f81f192a086b73ccffd9d3c1652ba3c28250ce7a842c80bc7e"
+        },
+        {
+          "name": "tir_brightness_temperature.tif",
+          "bytes": 551444,
+          "sha256": "ac25fd3ab491090092962d912f4d96f2db30a8480fea9b6c1f2fcf5784fea720"
+        },
+        {
+          "name": "tir_surface_temperature.tif",
+          "bytes": 555460,
+          "sha256": "92d2675644c2ecdf6b2854292c489c6f4d7aab919d406d230ee17307c5e43216"
+        },
+        {
+          "name": "tir_toa_brightness_temperature.tif",
+          "bytes": 541492,
+          "sha256": "9eb1efaa2bec85849816db9c2ec9fe76df928756c27818793506d7f25c4da68c"
+        }
+      ],
+      "summary": {
+        "counts.opticalPixels": 182182,
+        "counts.thermalPixels": 182182,
+        "counts.invalidInputPixels": 0,
+        "counts.laiOutOfRangePixels": 0,
+        "counts.laiNoDataPixels": 0,
+        "counts.unknownTypePixels": 171834,
+        "counts.waterOrFillPixels": 0,
+        "counts.nightPixels": 0,
+        "counts.solarFailedPixels": 0,
+        "counts.thermalFailedPixels": 0,
+        "temperature.methodOptions.diffuseFraction": 0.2
+      },
+      "logTail": "[STREAM] 传感器高度 705.0 km 高于大气查找表最高格点 10.0 km，上行路径按 10.0 km 计（其上平流层吸收未计）\r | [STREAM] 光学 TOA 反射率为近似：只计大气透过率（T_down·T_up），未含瑞利/气溶胶程辐射与球面反照率，暗目标蓝绿波段偏低；定量使用请以 TOC 产品为准\r | [STREAM] 大气 TOA 正演完成（midlatitude-summer / rural，水汽 2.00 g cm⁻²，能见度 23.0 km，高度 705.0 km）\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 1.6 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-hyper-toa/output\r | STREAM\tprogress\t100.0\t完成"
+    },
+    "lidar-airborne": {
+      "name": "lidar-airborne",
+      "mode": "eRaytracing",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 5,
+      "backend": "",
+      "products": [
+        {
+          "name": "lidar_summary.json",
+          "bytes": 2050,
+          "sha256": "1111a3e9900694328534c606a4a252ca7ca05445e05cd1de7743f6dd53c23412"
+        },
+        {
+          "name": "lidar.las",
+          "bytes": 28137427,
+          "sha256": "3ce00d94f3f41380a0c500ec58fed561a00e1db7e9fc3efaa8cd61fd45e11b5b"
+        },
+        {
+          "name": "result_statistics_raytracing.csv",
+          "bytes": 577,
+          "sha256": "ebe6d6c61e43f40774e140cb3b48b56919c2ac94f08e4a719b8ef2c08d32a81d"
+        },
+        {
+          "name": "SZA=30.00_SAA=135.00_VZA=0.00_VAA=0.00.tif",
+          "bytes": 198506,
+          "sha256": "bab42212a22ac93b64cf0d644de220038bbacbeda6c94e1cddb1d521cc0eeb59"
+        }
+      ],
+      "summary": {},
+      "logTail": "LIDAR\t完成：脉冲 1125003，有回波 780626，点数 1004900\r | LIDAR\t输出 C:\\work\\streamstudio\\.test\\regression\\lidar-airborne\\output\\lidar.las\r | LIDAR\t输出 C:\\work\\streamstudio\\.test\\regression\\lidar-airborne\\output\\lidar_summary.json\r | PROGRESS\t100\t简单光线追踪计算完成\r |  | RayTracing: warning: LiDAR: 材质 tree_wood 为面板数值光谱，只给到传感器波段，激光波长处取最近波段的值"
+    },
+    "mmwave-vehicle": {
+      "name": "mmwave-vehicle",
+      "mode": "eRaytracing",
+      "exitCode": 0,
+      "timedOut": false,
+      "seconds": 4.1,
+      "backend": "",
+      "products": [
+        {
+          "name": "mmwave_points.csv",
+          "bytes": 125592,
+          "sha256": "7441ccd593e5a2ef69924a1986f0fa52e7fc9254712eada31b1a71c0d4dde082"
+        },
+        {
+          "name": "mmwave_ra_f000.tif",
+          "bytes": 213906,
+          "sha256": "e2e040ff7f96ca6dc533927cc64cb748be0ee80c7d2bd87c952a0c48c0305fe8"
+        },
+        {
+          "name": "mmwave_ra_f001.tif",
+          "bytes": 213906,
+          "sha256": "313fd8c3d84493f87c977ead9b52b1eafb95d05121fc5332a9491ed1d6329ec3"
+        },
+        {
+          "name": "mmwave_ra_f002.tif",
+          "bytes": 213906,
+          "sha256": "486c63f23661fe02a8810603215268ce1ca2da94376e39789b984f70ce3bed19"
+        },
+        {
+          "name": "mmwave_ra_f003.tif",
+          "bytes": 213906,
+          "sha256": "2a47b4d0df8094be71eebb436c3197e8bfc222041b44f32f29bf24db17d842eb"
+        },
+        {
+          "name": "mmwave_ra_f004.tif",
+          "bytes": 213906,
+          "sha256": "795be5dada7564911cea3edfa11cfb4cf2855f42f8461b4fe3b5e65ae40d0513"
+        },
+        {
+          "name": "mmwave_ra_f005.tif",
+          "bytes": 213906,
+          "sha256": "4542683ffbb9773ce7771fe1bf1a13284c153a7359d3d38733aa541008ce672d"
+        },
+        {
+          "name": "mmwave_ra_f006.tif",
+          "bytes": 213906,
+          "sha256": "8b9dd2352235c20d959d6320b95b29196143459ae23217e4110f3d2106e6efbf"
+        },
+        {
+          "name": "mmwave_ra_f007.tif",
+          "bytes": 213906,
+          "sha256": "6c150870bfb8e4286b862b575adfc5a37f903e7dd30775ceb957a321a4ad3260"
+        },
+        {
+          "name": "mmwave_ra_f008.tif",
+          "bytes": 213906,
+          "sha256": "75a0859f7ccc2895d2ad302835def15cf077042c42d4540a987b4a628c5e9f77"
+        },
+        {
+          "name": "mmwave_ra_f009.tif",
+          "bytes": 213906,
+          "sha256": "f967600fb432f90c1b075c167abbb7871dfb108753e0a375c6a3754d8a0d44e7"
+        },
+        {
+          "name": "mmwave_ra_f010.tif",
+          "bytes": 213906,
+          "sha256": "b203b78e14037ca047147e99f8a711fe7d7d86d5d21bea33641f102c4a40716e"
+        },
+        {
+          "name": "mmwave_summary.json",
+          "bytes": 5576,
+          "sha256": "1431ab3030de466c743c507d0875981249ad31dabb016749594ae16313a19174"
+        },
+        {
+          "name": "mmwave.las",
+          "bytes": 32259,
+          "sha256": "73d8732b0c1d1c687b847f8b61ca2f055c957d0fa0fb05d8f7559070ae2c484c"
+        },
+        {
+          "name": "result_statistics_raytracing.csv",
+          "bytes": 532,
+          "sha256": "f3d9007aa51e51983cfc53b3b4804cfe7a4326582afde0bb823da321794fe4ca"
+        },
+        {
+          "name": "SZA=30.00_SAA=135.00_VZA=0.00_VAA=0.00.tif",
+          "bytes": 59318,
+          "sha256": "1271a4353c80b6e1776c5cb668e8c25a1c147a198f4bc310a284bf001dde8cc2"
+        }
+      ],
+      "summary": {},
+      "logTail": "Mesh 'suv' not found in C:\\work\\streamstudio\\assets\\obj-library\\vehicle\\typical\\modern_suv.obj, using the whole OBJ\r | Mesh 'bus' not found in C:\\work\\streamstudio\\assets\\obj-library\\vehicle\\typical\\modern_city_bus.obj, using the whole OBJ\r | Mesh 'house_a' not found in C:\\work\\streamstudio\\assets\\obj-library\\building\\house_a.obj, using the whole OBJ\r | Mesh 'house_b' not found in C:\\work\\streamstudio\\assets\\obj-library\\building\\house_b.obj, using the whole OBJ\r | RayTracing: warning: mmWave: mmwave: 主动微波波段 #1（77 GHz）高于 40 GHz：土壤 Oh/Mironov 与 Water Cloud 缺省系数为外推\r | RayTracing: warning: mmWave: 路径共需 51 帧，超过 maxFrames=11，帧间距由 1 m 放大为 5 m（时间仍按速度换算）"
+    }
+  }
+}

@@ -30,6 +30,8 @@ struct SurfaceLongwave {
     virtual ~SurfaceLongwave() = default;
     virtual std::array<double, 4> absorbed(double leafEmissivity, double soilEmissivity, double sky, double tss, double tsh,
                                            double tls, double tlh) const = 0;
+    // 吸收 = A · [max(L↓, 0), σTss⁴, σTsh⁴, σTls⁴, σTlh⁴] 的 4×5 矩阵 A（absorbed 按它计算；单源核的 longwaveMode 1 直接用它）。
+    virtual void linearOperator(double leafEmissivity, double soilEmissivity, double out[4][5]) const = 0;
 };
 
 // Farquhar photosynthesis with Ball-Berry stomatal closure (TiRT base/biochemical.py).
@@ -170,6 +172,9 @@ struct EnergyDiagnostics {
     double airDensity = 0, ustar = 0, displacement = 0, roughness = 0, canopyWeight = 0;
     double obukhovLength = 0;
     double meltFlux = 0;            // W m-2 scene-weighted melt heat sink of temperature-capped (snow / ice) components
+    // 2026-12-16：生态碳水通量（与 VoxelEB 同口径）：GPP/NPP（叶片净同化近似，μmol CO2 m-2 s-1），ET/Ec/Es（mm h-1）。
+    double gpp = 0, npp = 0;
+    double etMmH = 0, transpirationMmH = 0, soilEvaporationMmH = 0;
     int iterations = 0;
     int stabilityIterations = 0;     // always equal to iterations: temperature and 1/L share one joint iteration (README); kept for the output layout
     bool meltLimited = false;       // at least one component sat on the temperature cap with a surplus of energy
@@ -183,6 +188,8 @@ struct EnergyDiagnostics {
 EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& forcing,
                                   const ShortwaveAbsorption& shortwave, double szaDeg, bool sunlit,
                                   double dtSeconds, EnergyState& state, bool bracketFallback = false);
+// A11-1（2026-12-14）：起转时次输入无效时保持该时次（不求解；组分温度不变，土壤热记忆按当前土壤温度持平推进 dtSeconds）。
+void holdEnergyNode(const EnergySurface& surface, double dtSeconds, EnergyState& state);
 // bracketFallback: a node that has not closed after maxIterations continues with a bracketing / bisection search of 1/L
 // (FIX 2026-11-24, see energy.cpp). Until 2026-12-08 only the overpass node used it; since then PixelEB enables it for every
 // node, because low-wind spin-up nodes (u* ~ 0.03-0.05 m s-1, H ~ 0) otherwise cycle between the stable and neutral branches.

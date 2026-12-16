@@ -56,7 +56,7 @@ void main()
     // Initialization for the position and SSBO index
     //------------------------------------------------------------
     // get bufferId, voxelId, instanceId and typeId
-    uint bufferId = uint(gl_GlobalInvocationID.x);
+    uint bufferId = uint(VOXEL_LINEAR_ID);
     if(bufferId >= uint(setting.voxelCount)) return;
     if(voxelLinks[bufferId].isValid==0) return;
     if(voxelTempes[bufferId].retainedPreviousState != 0u) return;

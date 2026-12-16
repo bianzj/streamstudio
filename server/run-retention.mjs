@@ -3,6 +3,8 @@
 // 功能：运行目录（runs/）的保留策略。每次运行都会把整份场景复制进 runs/<runId>/input/ 并写出产物，
 //   几十次之后就是几十 GB；这里在新运行开始时按“数量 + 容量”从最旧的开始清理，且只动明确是本程序产生的运行目录。
 // 默认：保留最新 30 次运行，且总大小不超过 50 GB；任一超出就从最旧的开始删，直到都满足（但至少保留最新的一次）。
+//   2026-12-14（B2-1）：只对三维运行默认生效；影像运行（输出根由用户选定、即最终产品）默认不清理，
+//   需显式设置 STREAM_STUDIO_IMAGE_RUNS_PRUNE=1 才按同一策略清理。
 //   环境变量：STREAM_STUDIO_RUNS_KEEP（整数，0 = 不按数量清理）、STREAM_STUDIO_RUNS_MAX_GB（数字，0 = 不按容量清理）；
 //   两者都为 0 即完全关闭。取值非法时回退默认并给出提示。
 // 安全规则（这是会删用户数据的功能）：
@@ -26,6 +28,12 @@ export const SCENE_RUN_KIND = 'stream-3d-run'
 const LEGACY_SCENE_RUN_KIND = 'histream-run'
 export const isSceneRunKind = (kind) => kind === SCENE_RUN_KIND || kind === LEGACY_SCENE_RUN_KIND
 export const RUN_KINDS = [SCENE_RUN_KIND, LEGACY_SCENE_RUN_KIND, 'stream-image-run', 'stream-scene-run']
+// B2-1（2026-12-14）：三维运行的自动清理只处理三维运行类型。影像运行目录就是用户的最终产品（没有副本），
+// 默认不再自动清理；即便影像输出根与三维 runs 目录重合，三维清理也不会碰影像运行。
+export const SCENE_RUN_KINDS = [SCENE_RUN_KIND, LEGACY_SCENE_RUN_KIND]
+export const IMAGE_RUN_KINDS = ['stream-image-run', 'stream-scene-run']
+// 影像运行只有显式设置 STREAM_STUDIO_IMAGE_RUNS_PRUNE=1 时才按保留策略清理。
+export const imageRunPruneEnabled = (env = process.env) => String(env.STREAM_STUDIO_IMAGE_RUNS_PRUNE || '').trim() === '1'
 export const DEFAULT_KEEP_COUNT = 30
 export const DEFAULT_MAX_GB = 50
 // 清单状态不是终态（仍可能在写）的运行不清理；但超过这个时间没有任何更新的“运行中”清单必然是崩溃遗留。
@@ -87,7 +95,7 @@ function inUse(manifest, manifestMtimeMs, now) {
 }
 
 // 作用：列出 root（已 realpath）下可识别的运行，按开始时间从新到旧排序。
-async function listRuns(root, now) {
+async function listRuns(root, now, kinds = RUN_KINDS) {
   let entries
   try { entries = await readdir(root, { withFileTypes: true }) } catch { return [] }
   const runs = []
@@ -98,7 +106,7 @@ async function listRuns(root, now) {
     try { info = await lstat(dir) } catch { continue }
     if (info.isSymbolicLink() || !info.isDirectory()) continue
     const manifest = await readManifest(dir)
-    if (!manifest || !RUN_KINDS.includes(manifest.kind) || !manifest.runId) continue
+    if (!manifest || !kinds.includes(manifest.kind) || !manifest.runId) continue
     let manifestMtime = 0
     try { manifestMtime = (await lstat(join(dir, 'run-manifest.json'))).mtimeMs } catch {}
     const started = Date.parse(manifest.startedAt)
@@ -136,13 +144,14 @@ async function directoryBytes(directory) {
 //       remove 只供测试注入（默认 fs.rm）。
 // 输出：{ removed:[{dir,bytes}], freedBytes, kept, skipped:[{dir,reason}] }。
 const removingRuns = new Set()
-export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, protect = [], log = () => {}, now = Date.now(), remove = rm }) {
+export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, protect = [], log = () => {}, now = Date.now(), remove = rm,
+  kinds = RUN_KINDS }) {
   const report = { removed: [], freedBytes: 0, kept: 0, skipped: [] }
   try {
     if (!(keepCount > 0) && !(maxBytes > 0)) return report
     let root
     try { root = await realpath(resolve(runsDirectory)) } catch { return report }
-    const runs = await listRuns(root, now)
+    const runs = await listRuns(root, now, kinds)
     report.kept = runs.length
     const protectedKeys = new Set(protect.map(String))
     const reasonToKeep = (run) => protectedKeys.has(run.name) || protectedKeys.has(run.runId) ? '当前运行'
@@ -175,7 +184,7 @@ export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, pr
         const path = join(run.dir, 'run-manifest.json')
         const info = lstatSync(path, { throwIfNoEntry: false })
         const manifest = info?.isFile() ? readRunManifestSync(path) : null
-        if (!manifest || !RUN_KINDS.includes(manifest.kind)) throw new Error('清单已消失或类型不符')
+        if (!manifest || !kinds.includes(manifest.kind)) throw new Error('清单已消失或类型不符')
         if (manifest.pinned === true || inUse(manifest, info.mtimeMs, now)) throw new Error('清单显示它已被固定或正在使用')
         if (removingRuns.has(run.dir)) throw new Error('正在清理该运行目录')
         removingRuns.add(run.dir)
@@ -197,14 +206,15 @@ export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, pr
 
 const pruning = new Set()
 // 作用：在后台清理（不阻塞调用方）。同一个 runs 目录同一时刻只清理一次。notify(text) 收到面向用户的一行提示。
-export function pruneRunsInBackground({ runsDirectory, protect = [], notify = () => {}, env = process.env }) {
+export function pruneRunsInBackground({ runsDirectory, protect = [], notify = () => {}, env = process.env, kinds = RUN_KINDS }) {
   const limits = retentionLimits(env)
   for (const warning of limits.warnings) notify(`提示：${warning}`)
   if (!(limits.keepCount > 0) && !(limits.maxBytes > 0)) return Promise.resolve(null)
   const key = resolve(runsDirectory)
   if (pruning.has(key)) return Promise.resolve(null)
   pruning.add(key)
-  return pruneRuns({ runsDirectory, keepCount: limits.keepCount, maxBytes: limits.maxBytes, protect, log: (text) => notify(`提示：${text}`) })
+  return pruneRuns({ runsDirectory, keepCount: limits.keepCount, maxBytes: limits.maxBytes, protect, kinds,
+    log: (text) => notify(`提示：${text}`) })
     .then((report) => {
       if (report.removed.length) {
         const names = report.removed.map(item => item.dir.split(/[\\/]/).pop())

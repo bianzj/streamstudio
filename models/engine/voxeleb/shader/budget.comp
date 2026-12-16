@@ -75,7 +75,7 @@ void main()
     //------------------------------------------------------------
     // Initialization for the position and SSBO index
     //------------------------------------------------------------
-    uint bufferId = uint(gl_GlobalInvocationID.x);
+    uint bufferId = uint(VOXEL_LINEAR_ID);
     if(bufferId >= uint(setting.voxelCount)) return;
     if(voxelLinks[bufferId].isValid == 0) return;
     //voxelRes: voxel number in 3 dimentions
@@ -92,7 +92,7 @@ void main()
     InstanceLink instanceLink = instanceLinks[instanceId];
     MeshLink meshLink = meshLinks[instanceLink.meshId];
     uint spectralId,canopyId,bioId,typeId;
-    spectralId = meshLink.spectralId;
+    spectralId = voxelSpectralId(bufferId, uint(instanceLink.meshId));  // 2026-12-15：逐列土壤光谱变体（发射率）
     canopyId = meshLink.canopyId;
     bioId = meshLink.bioId;
     typeId = meshLink.type;
@@ -311,6 +311,37 @@ void main()
             waterSets[bioId].evaporationCoefficient, 0.0, 1.0);
         latentDerivativeSunlit *= evaporationCoefficient;
         latentDerivativeShaded *= evaporationCoefficient;
+    }
+    // 2026-12-15：逐体元土壤水柱的供水上限生效（evapo.comp 已把 LE 削到 waterLimit·λ）时潜热斜率为 0，
+    // 与 CPU canopy_balance::budget 中 limited 时 dle = 0 同一规则。未启用时 waterLimit = -1，不进入此分支。
+    // 2026-12-15：湿叶/干叶（wetFraction > 0 的叶片）：斜率 = ρλ·e_to_q·s·[fwet/r(rs=0)（湿叶未受限）+ (1−fwet)/r(rs)（干叶
+    //   未受限）]，受限与否按 evapo.comp 写出的湿叶部分 wetLatent 判断；与 CPU budget 同一公式。
+    float wetFraction = voxelAirs[bufferId].wetFraction;
+    if(typeId == TYPE_VEGETATION && wetFraction > 0.0)
+    {
+        float f = min(wetFraction, 1.0);
+        float wetLimit = voxelAirs[bufferId].wetLimit;
+        float dryLimit = voxelAirs[bufferId].waterLimit;
+        float wetSunlit = voxelAirs[bufferId].wetLatent[1];
+        float wetShaded = voxelAirs[bufferId].wetLatent[0];
+        bool wetLimitedSunlit = wetLimit >= 0.0 && wetSunlit >= 0.999999 * wetLimit * lambdas_sunlit;
+        bool wetLimitedShaded = wetLimit >= 0.0 && wetShaded >= 0.999999 * wetLimit * lambdas_shaded;
+        bool dryLimitedSunlit = dryLimit >= 0.0 && voxelHeatFlux[bufferId].LEsunlit - wetSunlit >= 0.999999 * dryLimit * lambdas_sunlit;
+        bool dryLimitedShaded = dryLimit >= 0.0 && voxelHeatFlux[bufferId].LEshaded - wetShaded >= 0.999999 * dryLimit * lambdas_shaded;
+        float wetDerivativeSunlit = RHOA * lambdas_sunlit * e_to_q *
+            max(s_sunlit, 0.0) / max(ue_vapourResistance(raaSunlit, 0.0, eaLocal, ei_sunlit), 1.0);
+        float wetDerivativeShaded = RHOA * lambdas_shaded * e_to_q *
+            max(s_shaded, 0.0) / max(ue_vapourResistance(raaShaded, 0.0, eaLocal, ei_shaded), 1.0);
+        latentDerivativeSunlit = (wetLimitedSunlit ? 0.0 : f * wetDerivativeSunlit)
+                               + (dryLimitedSunlit ? 0.0 : (1.0 - f) * latentDerivativeSunlit);
+        latentDerivativeShaded = (wetLimitedShaded ? 0.0 : f * wetDerivativeShaded)
+                               + (dryLimitedShaded ? 0.0 : (1.0 - f) * latentDerivativeShaded);
+    }
+    else if((typeId == TYPE_SOIL || typeId == TYPE_VEGETATION) && voxelAirs[bufferId].waterLimit >= 0.0)
+    {
+        float waterLimit = voxelAirs[bufferId].waterLimit;
+        if(voxelHeatFlux[bufferId].LEsunlit >= 0.999999 * waterLimit * lambdas_sunlit) latentDerivativeSunlit = 0.0;
+        if(voxelHeatFlux[bufferId].LEshaded >= 0.999999 * waterLimit * lambdas_shaded) latentDerivativeShaded = 0.0;
     }
     // 步骤 10：土壤/建筑的储热斜率与辐射项缩放，按 soilSets.method 区分：
     //   船体钢板：由隐式板模型给出表面斜率；method 0：G = GST·Rn，辐射项乘 (1-GST)；

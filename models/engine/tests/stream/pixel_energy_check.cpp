@@ -1,0 +1,396 @@
+// ==========================================================================
+// 文件：pixel_energy_check.cpp（目标 stream_pixel_energy_check）
+// 功能：单源核 pixel_energy.h 的 C++ double 实例化（pxd::pxe_solveEnergyNode）与原实现 stream::solveEnergyNode 逐位对照：
+//   随机地表 / 强迫 / 短波，三种土壤热方法、冰雪上限、中性 / 稳定度修正、ground / scope 网络、kB⁻¹ 三种方案、
+//   光合 C3 / C4 / 无、水分胁迫、无叶，以及 4×5 线性长波算子（统计锥的 SurfaceLongwave）；每个样本连续推进多个节点，
+//   比较诊断量与状态（温度、1/L、阵风显热、土壤历史、土柱剖面）。用法：stream_pixel_energy_check [样本数]；退出码 = 不一致项数。
+// ==========================================================================
+#include "pixeleb/energy_kernels.h"
+#include "shared/imaging/physics/radiosity.h"
+#include "shared/imaging/physics/soil_emissivity.h"
+#include "shared/imaging/physics/structured_canopy.h"
+#include "tests/stream/reference_record.h"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+
+using namespace stream;
+
+namespace {
+
+int failures = 0;
+long long compared = 0;
+stream_check::Reference reference("pixel_energy_check");
+
+bool sameBits(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0 || (std::isnan(a) && std::isnan(b)); }
+
+// observeOnly：只记指纹不逐位对照（单源核尚不覆盖的路径，如 row3 / crown2 长波）。
+bool observeOnly = false;
+
+void check(const char* what, double expected, double actual, int sample, int node)
+{
+    ++compared;
+    reference.observe(what, expected);
+    if (observeOnly || sameBits(expected, actual)) return;
+    if (failures < 25)
+        std::printf("mismatch %s sample %d node %d: %.17g vs %.17g\n", what, sample, node, expected, actual);
+    ++failures;
+}
+
+// 统计锥的线性长波钩子：矩阵 × [L↓, σT⁴...]（与 ConeLongwaveLinear::absorbed 的应用部分同式）。
+struct MatrixLongwave final : SurfaceLongwave {
+    double matrix[4][5]{};
+    std::array<double, 4> absorbed(double, double, double sky, double tss, double tsh, double tls, double tlh) const override
+    {
+        const double x[5] = {std::max(sky, 0.0), kStefanBoltzmann * std::pow(tss, 4.0), kStefanBoltzmann * std::pow(tsh, 4.0),
+                             kStefanBoltzmann * std::pow(tls, 4.0), kStefanBoltzmann * std::pow(tlh, 4.0)};
+        std::array<double, 4> out{};
+        for (int c = 0; c < 4; ++c)
+            for (int k = 0; k < 5; ++k) out[c] += matrix[c][k] * x[k];
+        return out;
+    }
+    void linearOperator(double, double, double out[4][5]) const override
+    {
+        for (int c = 0; c < 4; ++c)
+            for (int k = 0; k < 5; ++k) out[c][k] = matrix[c][k];
+    }
+};
+
+}  // namespace
+
+int main(int argc, char** argv)
+{
+    const int samples = reference.samples(argc > 1 ? std::atoi(argv[1]) : 3000);
+    std::mt19937_64 random(20261212);
+    const auto pick = [&](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(random); };
+    const auto chance = [&](double p) { return pick(0.0, 1.0) < p; };
+    int nodesTotal = 0;
+    for (int sample = 0; sample < samples; ++sample) {
+        EnergySurface surface;
+        surface.lai = chance(0.15) ? 0.0 : (chance(0.1) ? pick(0.01, 0.5) : pick(0.3, 7.0));
+        surface.height = pick(0.1, 30.0);
+        surface.leafWidth = pick(0.01, 0.2);
+        surface.leafEmissivity = pick(0.94, 0.995);
+        surface.soilMoisture = chance(0.05) ? std::nan("") : pick(0.02, 0.45);
+        surface.ground.moistureResistance = chance(0.5);
+        surface.ground.fixedResistance = pick(0.0, 800.0);
+        surface.ground.saturatedMoisture = pick(0.3, 0.55);
+        surface.ground.emissivity = pick(0.9, 0.99);
+        surface.ground.conductivity = pick(0.3, 2.5);
+        surface.ground.volumetricCapacity = pick(1.0e6, 3.0e6);
+        surface.ground.heatRoughnessKb = chance(0.2) ? pick(0.5, 10.0) : 0.0;
+        surface.ground.heatRoughnessScheme = static_cast<int>(random() % 3);
+        const int method = static_cast<int>(random() % 3);
+        surface.soilHeatMethod = method == 0 ? SoilHeatMethod::Direct : method == 1 ? SoilHeatMethod::Surface : SoilHeatMethod::Depth;
+        surface.ground.fixedBottom = method == 2 && chance(0.4);
+        surface.ground.bottomTemperature = chance(0.5) ? pick(270.0, 300.0) : std::nan("");
+        const int pathway = static_cast<int>(random() % 5);
+        surface.leaf.pathway = pathway == 4 ? 0 : (pathway == 3 ? 4 : 3);
+        surface.leaf.vcmax = static_cast<float>(pick(10.0, 120.0));
+        surface.leaf.ballBerrySlope = static_cast<float>(pick(4.0, 12.0));
+        surface.leaf.moistureStress = chance(0.4);
+        surface.leaf.temperatureCorrection = chance(0.8);
+        surface.aero.minWindSpeed = pick(0.05, 0.5);
+        surface.aero.maxResistance = chance(0.1) ? 0.0 : pick(100.0, 600.0);
+        surface.referenceHeight = pick(2.0, 20.0);
+        surface.stomatalG0 = pick(0.0, 0.05);
+        surface.robustTemperature = chance(0.85);
+        surface.soilHeatFraction = pick(0.1, 0.5);
+        surface.maxIterations = chance(0.1) ? static_cast<int>(random() % 10 + 1) : 50;
+        surface.temperatureCap = chance(0.1) ? kKelvin : 0.0;
+        surface.stabilityCorrection = !chance(0.15);
+        surface.canopyNetwork = chance(0.25) ? stream::unified::CanopyResistanceNetwork::scope : stream::unified::CanopyResistanceNetwork::ground;
+        MatrixLongwave longwave;
+        const bool linear = chance(0.2);
+        if (linear) {
+            for (int c = 0; c < 4; ++c)
+                for (int k = 0; k < 5; ++k) longwave.matrix[c][k] = (k == 0 ? pick(0.6, 1.0) : -pick(0.0, 1.2)) * (c == k - 1 ? 1.0 : 0.3);
+            surface.longwave = &longwave;
+            surface.soilArea = pick(1.0, 1.4);
+        }
+        // 垄行 / 树冠（row3 / crown2 长波，2026-12-12 起记指纹）：每个节点按太阳位置重建节点布局。
+        const bool structuredSample = !linear && surface.lai > 0.0 && chance(0.25);
+        CanopyStructure canopyStructure;
+        canopyStructure.kind = chance(0.5) ? CanopyKind::Row : CanopyKind::Crown;
+        canopyStructure.rowWidth = pick(0.3, 1.2);
+        canopyStructure.rowBlank = pick(0.2, 1.2);
+        canopyStructure.rowHeight = pick(0.5, 2.5);
+        canopyStructure.rowAzimuth = pick(0.0, 180.0);
+        canopyStructure.crownDensity = pick(0.005, 0.05);
+        StructuredRadiation structuredRadiation;
+        if (structuredSample) {
+            structuredRadiation.nodes = structuredNodes(canopyStructure, surface.lai);
+            surface.structured = &structuredRadiation;
+        }
+        observeOnly = structuredSample;
+        const pxd::PxeSurface packed = pixelEnergySurface(surface, linear ? 1 : 0);
+
+        // 初始状态（PixelEB initialState：全部取起点气温；depth 方法用 initializeColumn）。
+        const double start = pick(245.0, 310.0);
+        EnergyState cpu;
+        cpu.soilSunlit = cpu.soilShaded = cpu.leafSunlit = cpu.leafShaded = start;
+        cpu.soilSunState.history = {start};
+        cpu.soilShadeState.history = {start};
+        if (surface.soilHeatMethod == SoilHeatMethod::Depth) {
+            initializeColumn(cpu.soilSunState.profile, start, start, start,
+                             surface.ground.fixedBottom ? surface.ground.bottomTemperature : std::nan(""));
+            cpu.soilShadeState.profile = cpu.soilSunState.profile;
+        }
+        pxd::PxeState gpuState = pixelEnergyState(cpu);
+        const int nodes = 2 + static_cast<int>(random() % 7);
+        for (int node = 0; node < nodes; ++node) {
+            Forcing forcing;
+            forcing.ta = start + pick(-8.0, 12.0);
+            forcing.ea = chance(0.05) ? pick(20.0, 60.0) : pick(0.5, 25.0);
+            forcing.p = pick(600.0, 1040.0);
+            forcing.wind = chance(0.1) ? pick(0.0, 0.3) : pick(0.3, 15.0);
+            forcing.shortwave = pick(0.0, 1000.0);
+            forcing.longwave = pick(150.0, 450.0);
+            const double sza = chance(0.2) ? pick(90.0, 110.0) : pick(0.0, 89.0);
+            const bool sunlit = sza < 90.0 && chance(0.9);
+            ShortwaveAbsorption shortwave;
+            shortwave.soilDirect = sunlit ? pick(0.0, 600.0) : 0.0;
+            shortwave.soilDiffuseSun = pick(0.0, 120.0);
+            shortwave.soilDiffuseShade = pick(0.0, 120.0);
+            shortwave.leafDirect = sunlit ? pick(0.0, 500.0) : 0.0;
+            shortwave.leafDiffuseSun = pick(0.0, 100.0);
+            shortwave.leafDiffuseShade = pick(0.0, 100.0);
+            shortwave.parLeafDirect = sunlit ? pick(0.0, 1500.0) : 0.0;
+            shortwave.parLeafDiffuseSun = pick(0.0, 300.0);
+            shortwave.parLeafDiffuseShade = pick(0.0, 300.0);
+            shortwave.soilSunlitFraction = pick(-0.1, 1.1);
+            shortwave.laiSunlit = pick(-0.2, surface.lai + 0.5);
+            const double dt = node + 1 == nodes ? pick(300.0, 3600.0) : 3600.0;
+            // 单源核：每节点不变量、间隔表取进入本节点时的状态。
+            pxd::PxeNode packedNode{};
+            packedNode.forcing = pixelEnergyForcing(forcing);
+            packedNode.shortwave = pixelEnergyShortwave(shortwave);
+            packedNode.szaDeg = sza;
+            packedNode.sunlit = sunlit;
+            packedNode.dtSeconds = dt;
+            packedNode.intervals = pixelEnergyIntervals(cpu.soilSunState.intervals);
+            packedNode.soilArea = surface.soilArea;
+            for (int c = 0; c < 4; ++c)
+                for (int k = 0; k < 5; ++k) packedNode.operatorMatrix[c][k] = longwave.matrix[c][k];
+            pxd::pxe_prepareNode(packed, gpuState, packedNode);
+            const double saa = pick(0.0, 360.0);
+            if (structuredSample)
+                structuredRadiation.layout = structuredLayout(canopyStructure, structuredRadiation.nodes, surface.lai, sza, saa, sunlit);
+            const EnergyState before = cpu;
+            const EnergyDiagnostics expected = solveEnergyNode(surface, forcing, shortwave, sza, sunlit, dt, cpu, true);
+            const EnergyDiagnostics actual = pixelEnergyDiagnostics(pxd::pxe_solveEnergyNode(packed, packedNode, gpuState));
+            ++nodesTotal;
+            check("valid", expected.valid, actual.valid, sample, node);
+            check("converged", expected.converged, actual.converged, sample, node);
+            check("stabilityConverged", expected.stabilityConverged, actual.stabilityConverged, sample, node);
+            check("fallbackUsed", expected.fallbackUsed, actual.fallbackUsed, sample, node);
+            check("jointUsed", expected.jointUsed, actual.jointUsed, sample, node);
+            check("iterations", expected.iterations, actual.iterations, sample, node);
+            check("netRadiation", expected.netRadiation, actual.netRadiation, sample, node);
+            check("sensible", expected.sensible, actual.sensible, sample, node);
+            check("latent", expected.latent, actual.latent, sample, node);
+            check("ground", expected.ground, actual.ground, sample, node);
+            check("residual", expected.residual, actual.residual, sample, node);
+            check("stabilityResidual", expected.stabilityResidual, actual.stabilityResidual, sample, node);
+            check("gustResidual", expected.gustResidual, actual.gustResidual, sample, node);
+            check("ustar", expected.ustar, actual.ustar, sample, node);
+            check("roughness", expected.roughness, actual.roughness, sample, node);
+            check("displacement", expected.displacement, actual.displacement, sample, node);
+            check("canopyWeight", expected.canopyWeight, actual.canopyWeight, sample, node);
+            check("obukhovLength", expected.obukhovLength, actual.obukhovLength, sample, node);
+            check("meltFlux", expected.meltFlux, actual.meltFlux, sample, node);
+            check("meltLimited", expected.meltLimited, actual.meltLimited, sample, node);
+            check("stabilityLimited", expected.stabilityLimited, actual.stabilityLimited, sample, node);
+            check("airDensity", expected.airDensity, actual.airDensity, sample, node);
+            check("state.soilSunlit", cpu.soilSunlit, gpuState.soilSunlit, sample, node);
+            check("state.soilShaded", cpu.soilShaded, gpuState.soilShaded, sample, node);
+            check("state.leafSunlit", cpu.leafSunlit, gpuState.leafSunlit, sample, node);
+            check("state.leafShaded", cpu.leafShaded, gpuState.leafShaded, sample, node);
+            check("state.inverseObukhov", cpu.inverseObukhov, gpuState.inverseObukhov, sample, node);
+            check("state.sceneSensible", cpu.sceneSensible, gpuState.sceneSensible, sample, node);
+            check("state.historyCount", static_cast<double>(cpu.soilSunState.history.size()), gpuState.sun.historyCount, sample, node);
+            for (std::size_t k = 0; k < cpu.soilSunState.history.size() && k < PXE_HISTORY; ++k) {
+                check("state.sun.history", cpu.soilSunState.history[k], gpuState.sun.history[k], sample, node);
+                check("state.shade.history", cpu.soilShadeState.history[k], gpuState.shade.history[k], sample, node);
+            }
+            for (std::size_t k = 0; k < cpu.soilSunState.profile.size() && k < PXE_COLUMN; ++k) {
+                check("state.sun.profile", cpu.soilSunState.profile[k], gpuState.sun.profile[k], sample, node);
+                check("state.shade.profile", cpu.soilShadeState.profile[k], gpuState.shade.profile[k], sample, node);
+            }
+            // 只进指纹（2026-12-12）：同化的残差（energyResiduals，double 与 Ad；Ad 的种子与 pixeleb.cpp 相同：组分温度 0–3、
+            // 土壤水分 4、Vcmax 5、LAI 6；土壤发射率、热惯量与短波分量随控制量变化）。
+            {
+                const EnergyInputsT<double> base = energyInputs(surface, shortwave, cpu);
+                const auto r = energyResiduals<double>(surface, base, forcing, sza, sunlit, dt, before, cpu.inverseObukhov, cpu.sceneSensible);
+                for (int k = 0; k < 4; ++k) reference.observe("residual.double", r[k]);
+                EnergyInputsT<Ad> x;
+                x.soilSunlit = Ad::seed(base.soilSunlit, 0);
+                x.soilShaded = Ad::seed(base.soilShaded, 1);
+                x.leafSunlit = Ad::seed(base.leafSunlit, 2);
+                x.leafShaded = Ad::seed(base.leafShaded, 3);
+                const double moisture = std::isfinite(surface.soilMoisture) ? surface.soilMoisture : 0.2;
+                x.soilMoisture = Ad::seed(moisture, 4);
+                x.vcmax = Ad::seed(base.vcmax, 5);
+                x.lai = Ad::seed(base.lai, 6);
+                const bool moistSoil = sample % 2 == 0;
+                x.soilEmissivity = moistSoil ? soilEmissivityAtMoistureT<Ad>(surface.ground.emissivity, 0.985, x.soilMoisture)
+                                             : Ad(base.soilEmissivity);
+                if (moistSoil) {
+                    Ad conductivity, capacity;
+                    johansenSoilThermal<Ad>(surface.ground.saturatedMoisture, x.soilMoisture, conductivity, capacity);
+                    x.soilInertia = ad::sqrt(conductivity * capacity);
+                } else x.soilInertia = Ad(base.soilInertia);
+                const auto vary = [&](double value, double a, double b) { return Ad(value) + a * (x.lai - base.lai) + b * (x.soilMoisture - moisture); };
+                x.soilDirect = vary(base.soilDirect, -20.0, 3.0);
+                x.soilDiffuseSun = vary(base.soilDiffuseSun, -5.0, 1.0);
+                x.soilDiffuseShade = vary(base.soilDiffuseShade, -4.0, 0.5);
+                x.leafDirect = vary(base.leafDirect, 10.0, 0.0);
+                x.leafDiffuseSun = vary(base.leafDiffuseSun, 3.0, 0.0);
+                x.leafDiffuseShade = vary(base.leafDiffuseShade, 2.0, 0.0);
+                x.parSun = vary(base.parSun, 30.0, 0.0);
+                x.parShade = vary(base.parShade, 10.0, 0.0);
+                x.soilSunlitFraction = vary(base.soilSunlitFraction, -0.1, 0.0);
+                x.laiSunlit = vary(base.laiSunlit, 0.4, 0.0);
+                const auto ra = energyResiduals<Ad>(surface, x, forcing, sza, sunlit, dt, before, cpu.inverseObukhov, cpu.sceneSensible);
+                for (int k = 0; k < 4; ++k) {
+                    reference.observe("residual.ad", ra[k].v);
+                    for (int d = 0; d < kAdSize; ++d) reference.observe("residual.ad.d", ra[k].d[d]);
+                }
+            }
+            // 间隔表推进与原式相同。
+            pxd::PxeIntervals next{};
+            pxd::pxe_advanceIntervals(packedNode.intervals, dt, next);
+            check("intervals.count", static_cast<double>(cpu.soilSunState.intervals.size()), next.count, sample, node);
+            for (int k = 0; k < next.count && k < static_cast<int>(cpu.soilSunState.intervals.size()); ++k)
+                check("intervals", cpu.soilSunState.intervals[k], next.values[k], sample, node);
+            if (failures > 200) break;
+        }
+        if (failures > 200) break;
+    }
+    std::printf("pixel energy check: %d samples, %d nodes, %lld comparisons, %d mismatches\n", samples, nodesTotal, compared, failures);
+    // ---- 均质 hom3 的长波与吸收（double 与 Ad，2026-12-12）：只进指纹（原实现改调单源核前后逐位不变，含导数）。
+    for (int sample = 0; sample < samples; ++sample) {
+        const double laiValue = sample % 13 == 0 ? 0.0 : pick(0.01, 7.0);
+        const double le = pick(0.9, 0.995), se = pick(0.85, 0.99), sky = pick(150.0, 450.0), sza = pick(0.0, 100.0);
+        const bool lit = sample % 7 != 0;
+        const double t[4] = {pick(250.0, 330.0), pick(250.0, 320.0), pick(250.0, 320.0), pick(250.0, 315.0)};
+        const HomCanopy nodes(laiValue);
+        const auto lw = homLongwave<double>(nodes, le, se, sky, t[0], t[1], t[2], t[3], sza, lit);
+        reference.observe("homLongwave.double", lw.soilSun);
+        reference.observe("homLongwave.double", lw.soilShade);
+        reference.observe("homLongwave.double", lw.leafSun);
+        reference.observe("homLongwave.double", lw.leafShade);
+        const Ad laiAd = Ad::seed(laiValue, 0);
+        const HomCanopyT<Ad> nodesAd(laiAd);
+        const Ad leAd = Ad::seed(le, 1), seAd = Ad::seed(se, 2);
+        const Ad tAd[4] = {Ad::seed(t[0], 3), Ad::seed(t[1], 4), Ad::seed(t[2], 5), Ad::seed(t[3], 6)};
+        const auto lwAd = homLongwave<Ad>(nodesAd, leAd, seAd, sky, tAd[0], tAd[1], tAd[2], tAd[3], sza, lit);
+        for (const Ad* value : {&lwAd.soilSun, &lwAd.soilShade, &lwAd.leafSun, &lwAd.leafShade}) {
+            reference.observe("homLongwave.ad", value->v);
+            for (int k = 0; k < kAdSize; ++k) reference.observe("homLongwave.ad.d", value->d[k]);
+        }
+        // homAbsorbed：光束到达 + 可选发射源（urban_energy 的街道植被用法）。
+        const double rho = pick(0.0, 0.6), tau = pick(0.0, 0.6 - rho), soil = pick(0.0, 0.5);
+        double arrivals[2 * kHomNodes]{}, sources[kHomStates]{}, first[kHomNodes], total[kHomNodes];
+        for (int k = 0; k < kHomNodes; ++k) arrivals[2 * k + 1] = pick(0.0, 1.0);
+        for (int k = 0; k < kHomStates; ++k) sources[k] = pick(0.0, 100.0);
+        homAbsorbed<double>(nodes, soil, rho, tau, arrivals, sample % 2 ? sources : nullptr, first, total);
+        for (int k = 0; k < kHomNodes; ++k) { reference.observe("homAbsorbed.double", first[k]); reference.observe("homAbsorbed.double", total[k]); }
+        Ad arrivalsAd[2 * kHomNodes], sourcesAd[kHomStates], firstAd[kHomNodes], totalAd[kHomNodes];
+        for (int k = 0; k < 2 * kHomNodes; ++k) arrivalsAd[k] = Ad(arrivals[k]);
+        for (int k = 0; k < kHomStates; ++k) sourcesAd[k] = Ad::seed(sources[k], 7);
+        homAbsorbed<Ad>(nodesAd, Ad::seed(soil, 2), Ad(rho), Ad(tau), arrivalsAd, sample % 2 ? sourcesAd : nullptr, firstAd, totalAd);
+        for (int k = 0; k < kHomNodes; ++k)
+            for (const Ad* value : {&firstAd[k], &totalAd[k]}) {
+                reference.observe("homAbsorbed.ad", value->v);
+                for (int d = 0; d < kAdSize; ++d) reference.observe("homAbsorbed.ad.d", value->d[d]);
+            }
+    }
+    // ---- 城市（2026-12-12）：单源核 pxe_solveUrbanNode + CPU 准备 / 提交 与 solveUrbanEnergyNode 对照。长波算子与热通量线性化
+    // 只差舍入，判据为容差：组分温度 ≤ 1e-6 K、通量 ≤ 1e-6 W m-2 + 1e-9 相对（迭代分支在阈值附近可能翻转，单列统计）。
+    int urbanOver = 0, urbanBranch = 0, urbanNodes = 0;
+    double urbanWorstT = 0.0, urbanWorstFlux = 0.0;
+    for (int sample = 0; sample < samples / 4; ++sample) {
+        UrbanEnergySetup setup;
+        setup.building = UrbanBuilding{pick(5.0, 60.0), pick(5.0, 40.0), pick(3.0, 80.0), pick(0.0002, 0.003), pick(0.0, 180.0)};
+        if (!setup.building.valid() || setup.building.footprint() > 0.9) continue;
+        setup.exchange = urbanWallExchange(setup.building, 0.0);
+        setup.canopy.lai = chance(0.4) ? 0.0 : pick(0.2, 4.0);
+        setup.roofEmissivity = pick(0.85, 0.97);
+        setup.wallEmissivity = pick(0.85, 0.97);
+        setup.streetEmissivity = pick(0.9, 0.97);
+        setup.envelopeLayers = 1 + static_cast<int>(random() % 5);
+        setup.heatRoughnessKb = chance(0.2) ? pick(1.0, 8.0) : 0.0;
+        EnergySurface surface;
+        surface.lai = setup.canopy.lai;
+        surface.height = pick(0.5, 15.0);
+        const int method = static_cast<int>(random() % 3);
+        surface.soilHeatMethod = method == 0 ? SoilHeatMethod::Direct : method == 1 ? SoilHeatMethod::Surface : SoilHeatMethod::Depth;
+        surface.stabilityCorrection = !chance(0.15);
+        surface.referenceHeight = pick(2.0, 100.0);
+        const double start = pick(265.0, 305.0);
+        UrbanEnergyState cpu;
+        initializeUrbanState(cpu, setup, start, surface.soilHeatMethod);
+        UrbanEnergyState gpuSide = cpu;
+        const int nodes = 2 + static_cast<int>(random() % 5);
+        for (int node = 0; node < nodes; ++node) {
+            Forcing forcing;
+            forcing.ta = start + pick(-6.0, 10.0);
+            forcing.ea = pick(1.0, 25.0);
+            forcing.p = pick(850.0, 1035.0);
+            forcing.wind = pick(0.2, 12.0);
+            forcing.longwave = pick(200.0, 450.0);
+            const double sza = pick(0.0, 100.0), saa = pick(0.0, 360.0);
+            const bool lit = sza < 90.0;
+            UrbanShortwave sw;
+            for (int k = 0; k < 8; ++k) { sw.direct[k] = lit ? pick(0.0, 500.0) : 0.0; sw.diffuse[k] = pick(0.0, 150.0); }
+            sw.parDirect = lit ? pick(0.0, 1200.0) : 0.0;
+            sw.parSun = pick(0.0, 300.0);
+            sw.parShade = pick(0.0, 300.0);
+            sw.soilSunlitFraction = pick(0.0, 1.0);
+            sw.laiSunlit = pick(0.0, setup.canopy.lai);
+            const double dt = 3600.0;
+            const pxd::PxeUrbanNode packed = packUrbanNode(setup, surface, forcing, sw, sza, saa, lit, dt, gpuSide);
+            pxd::PxeUrbanState state = pixelUrbanState(gpuSide);
+            const UrbanEnergyResult expected = solveUrbanEnergyNode(setup, surface, forcing, sw, sza, saa, lit, dt, cpu);
+            const UrbanEnergyResult actual = pixelUrbanResult(pxd::pxe_solveUrbanNode(pixelEnergySurface(surface, 0), packed, state), packed);
+            commitUrbanState(setup, surface, dt, state, gpuSide);
+            ++urbanNodes;
+            for (int k = 0; k < 8; ++k) reference.observe("urban.temperature", cpu.temperatures[k]);
+            reference.observe("urban.netRadiation", expected.netRadiation);
+            reference.observe("urban.sensible", expected.sensible);
+            reference.observe("urban.latent", expected.latent);
+            reference.observe("urban.ground", expected.ground);
+            reference.observe("urban.iterations", expected.iterations);
+            if (expected.iterations != actual.iterations || expected.converged != actual.converged || expected.valid != actual.valid) {
+                ++urbanBranch;
+                gpuSide = cpu;  // 分支不同后重新同步，后续节点继续逐节点比较
+                continue;
+            }
+            double dT = 0.0;
+            for (int k = 0; k < 8; ++k) dT = std::max(dT, std::abs(cpu.temperatures[k] - gpuSide.temperatures[k]));
+            const double flux[4][2] = {{expected.netRadiation, actual.netRadiation}, {expected.sensible, actual.sensible},
+                                       {expected.latent, actual.latent}, {expected.ground, actual.ground}};
+            double dF = 0.0;
+            for (const auto& pair : flux) dF = std::max(dF, std::abs(pair[0] - pair[1]) / (1e-6 + 1e-9 * std::abs(pair[0])));
+            urbanWorstT = std::max(urbanWorstT, dT);
+            urbanWorstFlux = std::max(urbanWorstFlux, dF);
+            if (dT > 1e-6 || dF > 1.0) {
+                if (urbanOver < 10)
+                    std::printf("urban over: sample %d node %d dT %.3g K, flux %.3g x tolerance (iterations %d)\n", sample, node, dT, dF,
+                                expected.iterations);
+                ++urbanOver;
+            }
+            gpuSide = cpu;
+        }
+    }
+    std::printf("urban energy check: %d nodes, branch differences %d, over tolerance %d, worst dT %.3g K, worst flux %.3g x tolerance\n",
+                urbanNodes, urbanBranch, urbanOver, urbanWorstT, urbanWorstFlux);
+    failures += urbanOver + (urbanBranch * 100 > urbanNodes ? urbanBranch : 0);
+    failures += reference.finish();
+    return failures;
+}

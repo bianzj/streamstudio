@@ -26,12 +26,16 @@ class CPLJSONObject;
 namespace stream {
 
 // SurfaceKind：Missing = 表中未定义；Vegetation = 植被/裸地/城市等需要求能量平衡的类；
-// Water = 水体（不求能量平衡）；Fill = 填充值。GroundKind：Soil = 土壤（含 Hapke 与含水量发射率）；Flat = 平面地面。
+// Water = 水体（不求能量平衡，光学按水体光谱成像）；Fill = 填充值。
+// GroundKind：Soil = 土壤（含 BSM 光谱、Hapke 与含水量发射率）；Flat = 非土壤地面。
+// GroundSurfaceKind：细化非土壤地表的光学光谱类型（Water/Snow/Impervious/Flat），供多/高光谱全谱建模。
 enum class SurfaceKind { Missing, Vegetation, Water, Fill };
 enum class GroundKind { Soil, Flat };
+enum class GroundSurfaceKind { Soil, Water, Snow, Impervious, Flat };
 
-// 结构体：单个地类的全部参数（冠层、叶片 PROSPECT、光合、地面、气孔/阻抗等），由 loadClassTable 填充。
-// groundReflectance 为非土壤地面的平坦光谱反射率；ice = true 时该类组分温度上限为 273.15 K（融化热汇）。
+// 结构体：单个地类的全部参数（冠层、叶片 PROSPECT-D、光合、地面、气孔/阻抗等），由 loadClassTable 填充。
+// groundReflectance 为非土壤地面的宽带/回退反射率；groundSpectrum 为可选自定义 (波长 nm/μm, 反射率) 控制点；
+// ice = true 时该类组分温度上限为 273.15 K（融化热汇）。
 struct ClassParameters {
     SurfaceKind surface = SurfaceKind::Missing;
     std::string name;
@@ -39,7 +43,10 @@ struct ClassParameters {
     LeafOptics leaf;
     Photosynthesis photosynthesis;
     GroundKind groundKind = GroundKind::Soil;
-    float groundReflectance = 0.15f;  // flat spectral reflectance of a non-soil ground
+    GroundSurfaceKind groundSurfaceKind = GroundSurfaceKind::Soil;
+    float groundReflectance = 0.15f;  // flat / reference spectral reflectance of a non-soil ground
+    std::filesystem::path groundSpectrumFile;
+    std::vector<std::pair<double, double>> groundSpectrumPoints;
     Ground ground;
     bool ice = false;  // ground.surface is snow / ice / glacier: component temperatures are capped at 273.15 K (energy.iceMelt)
     // 2026-12-06（TiRT 移植 T1）：冠层结构——均质（缺省）、垄行或离散树冠。平地像元的光学与热红外成像按该结构计算

@@ -50,6 +50,8 @@ public:
     const ForcingReport& report() const override { return report_; }
     double lapseRate() const override { return meta_.lapseRateKPerKm / 1000.0; }
     size_t stationCount() const { return stations_.size(); }
+    size_t cellCount() const override { return stations_.size(); }
+    bool stationWeights() const override { return true; }
 
     // 注：返回 CSV 表头的列名列表（不加载数据）。
     // The station a header list of a CSV would need: used by forcing-check to validate files without running.

@@ -259,7 +259,9 @@ def simulate(forcing: DailyForcing, setup: OrchardSetup, record_days=None, recor
             expand_factor = np.where(expanding, expand_factor * (0.98 + 0.02 * tranrf), expand_factor)
             target = laimax * np.clip(gdd_leaf / float(p["GDD_LEAF"]), 0.0, 1.0) * expand_factor
             lai = np.where(expanding, np.maximum(lai, target), lai)
-            trigger = (lai > 0) & ~falling & (doy[t] >= (244 if not south else 60)) & (
+            # 落叶窗：北半球 9 月起（doy ≥ 244），南半球 3–6 月（60 ≤ doy < 182，与草地/森林一致，避免南半球春季展叶后立刻落叶）
+            autumn = (60 <= doy[t] < 182) if south else (doy[t] >= 244)
+            trigger = (lai > 0) & ~falling & autumn & (
                 (daylen[t] < float(p["DL_FALL"])) | (forcing.tmin[t] < float(p["T_FROST"])))
             falling |= trigger
             current["leaffall"][trigger] = t

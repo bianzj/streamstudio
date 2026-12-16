@@ -1,9 +1,7 @@
 import { post } from './http.js'
+import { solverLabel } from './engine-protocol.generated.js'
 
-const SOLVER_NAMES = {
-  facetrt: 'FacetRT', faceteb: 'FacetEB', voxelrt: 'VoxelRT', voxeleb: 'VoxelEB',
-  raytracing: 'RayTracing', pixelrt: 'PixelRT', pixeleb: 'PixelEB', rt: 'PixelRT', eb: 'PixelEB'
-}
+const LEGACY_PIXEL_SHORTHAND = { rt: 'PixelRT', eb: 'PixelEB' }
 const STATUS_LABELS = {
   preparing: '正在准备', queued: '排队中', running: '运行中', completed: '已完成',
   non_converged: '有未收敛单元', convergence_aborted: '超过阈值中止',
@@ -16,7 +14,7 @@ const CONFIG_LABELS = {
   overpass: '过境 UTC', view: '观测角', region: '计算范围',
   opticalBands: '光学波段', thermalBands: '热红外波段', soilResistance: '土壤表面阻力'
 }
-const solverName = (mode) => SOLVER_NAMES[String(mode).toLowerCase().replace(/^e(?=facet|voxel|ray)/, '')] || mode
+const solverName = (mode) => LEGACY_PIXEL_SHORTHAND[String(mode).toLowerCase()] || solverLabel(mode)
 const statusLabel = (status) => STATUS_LABELS[status] || status || '未知'
 
 export function sameRunHistoryProject(first, second) {

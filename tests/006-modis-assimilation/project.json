@@ -1,0 +1,73 @@
+{
+  "kind": "stream-image-project",
+  "schemaVersion": 2,
+  "name": "北京市 MODIS 1 km · 热红外亮温变分同化",
+  "description": "内置 STREAM 像元同化示例：以 1 km 四组分温度为背景场，同化 MODIS B31/B32 亮温观测更新组分温度与分析场；同目录另附 project-lsct.json 演示组分温度反演。",
+  "scene": {
+    "name": "stream_beijing_1km_assimilation",
+    "locationSource": "georef",
+    "overpass": "2019-08-15T02:30:00Z",
+    "displayTimezone": 8,
+    "threads": 0,
+    "region": {
+      "enabled": false,
+      "startRow": 0,
+      "endRow": 1,
+      "startColumn": 0,
+      "endColumn": 1
+    },
+    "surface": {
+      "type": {
+        "file": "inputs/type.tif"
+      },
+      "lai": {
+        "file": "inputs/lai.tif"
+      },
+      "dem": {
+        "file": "inputs/dem.tif"
+      }
+    },
+    "view": {
+      "vza": {
+        "value": 0
+      },
+      "vaa": {
+        "value": 0
+      }
+    },
+    "optical": {
+      "enabled": false,
+      "bands": []
+    },
+    "thermal": {
+      "enabled": true,
+      "preset": "modis",
+      "bands": [
+        {
+          "name": "B31",
+          "center": 11.03,
+          "fwhm": 0.5
+        },
+        {
+          "name": "B32",
+          "center": 12.02,
+          "fwhm": 0.5
+        }
+      ]
+    },
+    "temperature": {
+      "mode": "rt",
+      "components": {
+        "source": "package",
+        "file": "inputs/background_components.tif"
+      }
+    },
+    "assimilation": {
+      "mode": "assimilate",
+      "observation": "brightness",
+      "data": "observations/modis_bt_b31_b32.tif",
+      "sigmaBrightnessK": 0.5
+    },
+    "outputRoot": "output"
+  }
+}

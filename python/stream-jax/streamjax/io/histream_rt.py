@@ -22,7 +22,7 @@ from streamjax.io.histream_geometry import PreparedTriangles, asset_path as _ass
 from streamjax.io.histream_hex import load_hex_lod
 from streamjax.io.histream_views import HiStreamView, project_views
 from streamjax.io.histream_voxels import PreparedVoxels, prepare_voxels
-from streamjax.obs.atmosphere import load_atmosphere_lut
+from streamjax.obs.atmosphere import atmosphere_state, load_atmosphere_lut
 from streamjax.obs.planck import inverse_planck, planck
 from streamjax.obs.rt_image import SensorAtmosphere, at_sensor
 from streamjax.optics.liberty import LIBERTY_PARAMETER_NAMES, liberty_default_parameters, make_liberty_tables
@@ -509,7 +509,7 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
                         mwir_sky=None if spectral_dhi is None else spectral_dhi / jnp.pi)
     atmosphere = config.get("atmosphere") or {}
     if sensor_atmosphere is None and atmosphere.get("enabled"):
-        path = atmosphere.get("lutFile") or "assets/atmosphere/simple_modtran_lut.csv"
+        path = atmosphere.get("lutFile") or "assets/atmosphere/simple_modtran_lut.bin"
         lut = None if cache is None else cache.get("atmosphere")
         if lut is None:
             lut = load_atmosphere_lut(_asset(path, project_path.parent, assets_root),
@@ -519,9 +519,8 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
             raise ValueError("the enabled stream-engine atmosphere LUT or model pair is unavailable")
         if cache is not None:
             cache["atmosphere"] = lut
-        sensor_atmosphere = SensorAtmosphere(_value(sensor, "height", 3000.0), lut,
-                                             np.clip(_value(atmosphere, "waterVapor", 2.0), 0.5, 5.0),
-                                             np.clip(_value(atmosphere, "visibility", 23.0), 10.0, 50.0))
+        # 2026-12-15：水汽 / 能见度范围全项目统一（0–20 g cm⁻²、0.5–200 km，原 0.5–5、10–50），见 obs.atmosphere.atmosphere_state
+        sensor_atmosphere = SensorAtmosphere(_value(sensor, "height", 3000.0), lut, *atmosphere_state(atmosphere))
 
     if isinstance(geometry, PreparedVoxels) and geometry.optics is not None:
         voxel_optics = geometry.optics

@@ -20,8 +20,12 @@
 #include "../physics/energy_convergence.h"
 #include "../physics/unified_exchange.h"  // 2026-12-09 方法选项：取值编码（stream::unified 枚举）
 #include "../io/raster.h"
+#include "physics/microwave.h"
+#include "physics/microwave_atmosphere.h"
+#include "physics/radar.h"
 #include "physics/structured_canopy.h"
 #include "physics/terrain_cones.h"
+#include "pixel_atmosphere.h"
 #include "urban_spec.h"
 
 #include <array>
@@ -33,10 +37,11 @@
 
 namespace stream {
 
-// 模块：一个光谱波段（名称、中心波长 center、半高全宽 fwhm）。
+// 模块：一个光谱波段（名称、中心波长 center、半高全宽 fwhm、可选实测光谱响应曲线 srf [(wl_nm, weight), ...]）。
 struct SpectralBand {
     std::string name;
     double center = 0, fwhm = 0;
+    std::vector<std::pair<double, double>> srf;
 };
 
 // 温度来源：Rt = 由配置提供四个组分温度（辐射传输成像）；Eb = 由能量平衡求解。
@@ -50,6 +55,8 @@ constexpr double kDefaultTemperaturePriorSd = 5.0;
 constexpr double kDefaultTemperatureCorrelation = 0.25;
 constexpr int kDefaultInversionWindow = 3;
 constexpr double kDefaultLstWavelengthUm = 10.5;
+// A3-10：热红外波段、反演观测与同化 LST 代表波长统一合法范围（μm，3.0–20.0）。
+constexpr double kThermalWavelengthMinUm = 3.0, kThermalWavelengthMaxUm = 20.0;
 // 温度有效域（2026-12-08 参数统一，引擎、服务端、Python 同值）：
 //   地表温度产品有效域 200–380 K（LST / LSCT / 同化 / 分裂窗 QA）；组分温度输入合理性检查 150–400 K（也是反演搜索域）。
 constexpr double kProductValidLowK = 200.0, kProductValidHighK = 380.0;
@@ -153,10 +160,9 @@ struct ImageConfig {
     std::filesystem::path outputDir, dataDir;
     double overpass = 0;  // seconds since 1970-01-01 UTC
     Field type, lai, soilMoisture, dem, latitude, longitude, vza, vaa;
-    // 2026-12-08：逐像元植被参数（常数或栅格；NaN / 缺省的像元用地类参数）。叶片 PROSPECT 的 Cab（μg cm⁻²）、
-    // Cw（cm）、Cdm（g cm⁻²）、结构参数 N，光合 Vcmax25（μmol m⁻² s⁻¹）与植被高度（m，surface.vegetationHeight）。叶片参数用于光学成像与
-    // 能量平衡的短波，Vcmax 与冠层高度用于能量平衡；反演与同化的观测算子仍按地类参数。
-    Field cab, cw, cdm, leafN, vcmax, canopyHeight;
+    // 2026-12-08：逐像元植被参数（常数或栅格；NaN / 缺省的像元用地类参数）。叶片 PROSPECT-D 的 Cab（μg cm⁻²）、
+    // Car/Cca（μg cm⁻²）、Anth/Cant（μg cm⁻²）、Cw（cm）、Cdm（g cm⁻²）、结构参数 N，光合 Vcmax25（μmol m⁻² s⁻¹）与植被高度（m）。
+    Field cab, car, anth, cw, cdm, leafN, vcmax, canopyHeight;
     // 2026-12-08：用户地类参数（classTable.file / classTable.entries），按地类码深度合并到内置 classes.json。
     std::filesystem::path classTableFile;
     std::string classTableEntries;
@@ -166,8 +172,37 @@ struct ImageConfig {
     double soilBrightness = -1.0;
     bool region = false;
     int startRow = 0, endRow = 0, startColumn = 0, endColumn = 0;
-    bool opticalEnabled = false, thermalEnabled = false;
+    bool opticalEnabled = false, thermalEnabled = false, microwaveEnabled = false, radarEnabled = false;
+    // 2026-12-14（多光谱/高光谱第一要务）：
+    //   - nonVegetationSpectra（缺省 true）：水体（IGBP 17）、冰雪（IGBP 15）、不透水面（IGBP 13）使用 400–2500 nm 物理光谱；
+    //     设为 false 恢复旧版水体跳过/非土壤平坦常数行为；
+    //   - opticalTerrainSlope（缺省 true）：均质冠层在 single/facet 地形下同步启用坡面局地光学几何与辐照投影；
+    //   - atmosphere：可选 MODTRAN LUT 大气传输（复用 assets/atmosphere/simple_modtran_lut.bin），额外写出 TOA 产品。
+    // 2026-12-15（全波段优先，模型/配置级能力，不在界面显式展示）：
+    //   - microwaveEnabled / microwaveBands：被动微波 τ–ω（Mironov → Fresnel → Q/H/N → τ–ω）正演通道；
+    //   - microwaveClay / microwaveRms / microwaveCorr：可选的场景级土壤黏粒比例、均方根高度（mm）、相关长度（mm）常数或栅格；
+    //   - radarEnabled / radarBands：主动微波 SAR 后向散射 σ⁰（Oh 2004 + Water Cloud + Bragg，VV/VH/HH dB）正演通道。
+    //   - microwaveAtmosphere：微波大气（被动 TOA 亮温 / 主动双程衰减），随 atmosphere.enabled 启用，与光学共用
+    //     model / waterVapor / sensorAltitude；另可选 surfaceTemperatureK、surfacePressureHpa、cloudLiquidWater、
+    //     cloudBaseKm、cloudTopKm、surfaceAltitudeM（缺省取场景平均 DEM；EB 时气温/气压缺省取过境 ERA5 场景均值）；
+    //   - waterWindMs / waterSalinityPsu：海面风速与盐度（被动粗糙海面发射率、主动 Bragg/准镜面共用缺省 4 m s⁻¹ / 0 psu；
+    //     未显式给出风速且为 EB 时逐像元取过境 ERA5 风速）。
+    bool nonVegetationSpectra = true;
+    bool opticalTerrainSlope = true;
+    PixelAtmosphereConfig atmosphere;
+    MicrowaveAtmosphereConfig microwaveAtmosphere;
+    bool microwaveAtmosphereTemperatureGiven = false, microwaveAtmospherePressureGiven = false,
+         microwaveAtmosphereAltitudeGiven = false;
     std::vector<SpectralBand> opticalBands, thermalBands;
+    std::vector<MicrowaveBand> microwaveBands;
+    Field microwaveClay, microwaveRms, microwaveCorr;
+    double microwaveWaterWindMs = kDefaultWaterWindMs, microwaveWaterSalinityPsu = kDefaultWaterSalinityPsu;
+    bool microwaveWaterWindGiven = false;
+    std::vector<RadarBand> radarBands;
+    Field radarRms;
+    int radarLooks = 0;
+    double radarWaterSalinityPsu = kDefaultWaterSalinityPsu;
+    bool radarWaterWindGiven = false;
     TemperatureMode mode = TemperatureMode::Rt;
     // RT: a 4-band components.tif (Tss, Tsh, Tcs, Tch) or one field per component.
     std::string componentsFile;
@@ -310,6 +345,12 @@ struct ImageConfig {
     std::string opticalInversionReflectance;
     Field opticalInversionMask;
     bool retrieveCab = false;
+    // 2026-12-16：多参数生理生化 + LAI 光学联合反演（inversion.target = "biochem"）。
+    bool retrieveBiochem = false;
+    std::vector<std::string> biochemParameters;   // 空时取默认 {lai, cab, cw, cdm}
+    double biochemSigmaReflectance = 0.015;
+    // 2026-12-16：EB 额外写出生态碳水通量栅格 eb_eco_fluxes.tif（ET, Ec, Es, GPP, NPP）；缺省 false 保持旧基线逐位不变。
+    bool outputEcoFluxes = false;
     AssimilationConfig assimilation;
     int threads = 0;
     // 忽略的冠层/行结构键：配置中给出但无法用于计算的键（2026-12-06 起可用的结构进入 canopyStructures）；

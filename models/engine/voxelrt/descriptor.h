@@ -43,6 +43,8 @@ public:
         lad,
         hex,
         waterSet,
+        voxelSpectral,  // 2026-12-15：逐体元光谱行（行号 + 1，0 = 网格光谱；三维栅格参数的逐列土壤光谱）
+        voxelTemperature,  // 2026-12-16：逐体元组分温度覆盖（向阳、背阴 K；≤ 0 = 材质 thermals；三维栅格参数 componentTemperatures）
     };
 
 

@@ -160,3 +160,35 @@ def resolve_material(leaf_params, soil_params, table, *, ground_kind="soil", gro
     spectrum = bsm(jnp.stack((*soil_params, moisture)), table, variant=variant, settings=s)
     ground = bin_spectrum(spectrum, width=width, variant=variant, settings=s)
     return MaterialSpectra(rho, tau, ground, windows)
+
+
+def optical_material(leaf_params, soil_params, optical_table, *, ground_kind="soil", ground_reflectance=None,
+                     soil_moisture=None, width=None, mode="exact", variant="st", settings=None, liberty_tables=None):
+    """2026-12-15：像元光学成像网格（400–2500 nm，1 nm）上的叶片与地面光谱，供多光谱 / 高光谱波段权重使用。
+
+    与 :func:`resolve_material` 同样的叶片（PROSPECT 5 / 7 参数或 LIBERTY）、BSM 土壤（engine 模式按原生含水量档）
+    与平地面规则，只是不分档、不截到 2400 nm：``optical_table`` 是 ``make_tables(..., optical_grid=True)`` 的外延表
+    （C++ image.cpp 用 extendOptCoeffToOpticalGrid 后的系数）。``width`` 只为与 :func:`resolve_material` 同签名，不使用。
+    """
+    s = resolve(variant, settings, ("st",), "optical_material")
+    if mode not in ("engine", "exact"):
+        raise ValueError("Material mode must be 'engine' or 'exact'")
+    first_nm = s["param.spectral.first_nm"]
+    length = optical_table.nr.shape[-1]
+    if liberty_tables is None:
+        rho, tau = prospect(jnp.asarray(leaf_params), optical_table, variant=variant, settings=s)
+    else:
+        rho, tau = liberty_resampled(leaf_params, liberty_tables, first_nm + jnp.arange(length))
+    if ground_kind == "flat":
+        flat = s["param.class_defaults.flat_ground_reflectance"] if ground_reflectance is None else ground_reflectance
+        return MaterialSpectra(rho, tau, jnp.full_like(rho, flat), None)
+    if ground_kind != "soil" or soil_params is None:
+        raise ValueError("Ground kind must be 'flat' or 'soil' with soil parameters")
+    default = s["param.class_defaults.default_soil_moisture"]
+    moisture = default if soil_moisture is None else jnp.where(jnp.isfinite(soil_moisture), soil_moisture, default)
+    if mode == "engine":
+        steps = s["param.spectral.soil_moisture_steps"]
+        scaled = jnp.clip(jnp.asarray(moisture, dtype=jnp.float32), 0.0, 1.0) * steps
+        moisture = jnp.floor(scaled.astype(optical_table.nr.dtype) + 0.5).astype(jnp.float32) / steps
+    ground = bsm(jnp.stack((*soil_params, moisture)), optical_table, variant=variant, settings=s)
+    return MaterialSpectra(rho, tau, ground, None)

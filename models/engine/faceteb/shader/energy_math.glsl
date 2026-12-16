@@ -278,14 +278,16 @@ double thermal(float initial,double rs,float rb,float net,double eps,float condu
 //   deltaT = T − 参考气温，cosTilt 为换热面（faces = 2 时为第 0 面）的倾角余弦，wind = 面心局地风 V，rf = R_f；
 //   风向未知（fe 气象无风向）取迎/背风平均。返回 h，slope 输出 d(h·ΔT)/dT = h + dh/dh_n·h_n/3。
 float doe2Exchange(float deltaT,float cosTilt,float wind,float rf,int faces,out float slope) {
+    // A2-5：与 ue_doe2Convection 用同一规则清洗 R_f，避免非法 R_f 时 h 与斜率不一致。
+    float rfc = (ue_finite(rf) && rf > 0.0) ? rf : UE_ROUGHNESS_MEDIUM_ROUGH;
     float h=0.0; slope=0.0;
     for(int face=0;face<faces;++face) {
         float c=face==0?cosTilt:-cosTilt;
-        float hc=ue_doe2Convection(deltaT,c,wind,rf,UE_EXPOSURE_AVERAGE);
+        float hc=ue_doe2Convection(deltaT,c,wind,rfc,UE_EXPOSURE_AVERAGE);
         float hn=ue_tarpNaturalConvection(deltaT,c);
         float fw=ue_doe2ForcedTerm(wind,UE_EXPOSURE_WINDWARD), fl=ue_doe2ForcedTerm(wind,UE_EXPOSURE_LEEWARD);
         float rw=sqrt(hn*hn+fw*fw), rl=sqrt(hn*hn+fl*fl);
-        float pw=1.0+rf*((rw>0.0?hn/rw:0.0)-1.0), pl=1.0+rf*((rl>0.0?hn/rl:0.0)-1.0);
+        float pw=1.0+rfc*((rw>0.0?hn/rw:0.0)-1.0), pl=1.0+rfc*((rl>0.0?hn/rl:0.0)-1.0);
         h+=hc; slope+=hc+0.5*(pw+pl)*hn/3.0;
     }
     return h;

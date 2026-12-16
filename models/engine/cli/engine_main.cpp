@@ -1,8 +1,10 @@
 #include "engine_commands.h"
 #include "../shared/io/seproject.h"
+#include "../shared/physics/engine_protocol_generated.h"
 
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 #ifdef _WIN32
@@ -14,11 +16,23 @@
 
 namespace {
 
+// 2026-12-15：像元模式列表由协议 kSolvers（domain = pixel）推导，不再手写 "pixelrt","pixeleb"。
+void writeSolverIds(std::ostream& output, std::string_view domain)
+{
+    bool first = true;
+    for (const auto& solver : stream_engine::protocol::kSolvers) {
+        if (solver.domain != domain) continue;
+        if (!first) output << ',';
+        output << '"' << solver.id << '"';
+        first = false;
+    }
+}
+
 void printCapabilities()
 {
     std::cout << R"json({"runOptions":["--backend","--threads"],"threadsOverride":true,"modes":[)json";
 #if STREAM_ENGINE_PIXEL
-    std::cout << R"json("pixelrt","pixeleb")json";
+    writeSolverIds(std::cout, "pixel");
 #endif
 #if STREAM_ENGINE_SCENE
 #if STREAM_ENGINE_PIXEL
@@ -38,7 +52,14 @@ void printCapabilities()
 
 void printUsage(std::ostream& output)
 {
+    // 2026-12-15：模式列表由协议 kSolverIds 推导。
+    std::string modes;
+    for (const auto id : stream_engine::protocol::kSolverIds) {
+        if (!modes.empty()) modes += '|';
+        modes += id;
+    }
     output << "Usage: stream-engine seproject.json [--backend cpu|gpu|auto|vk-cpu] [--threads N]\n"
+              "       stream-engine <" << modes << "> seproject.json [--backend ...] [--threads N]\n"
               "       stream-engine --capabilities | --list-devices\n"
               "       stream-engine usd read <scene.usd|usda|usdc|usdz> <output-directory>\n";
 }
@@ -72,11 +93,14 @@ int dispatch(std::vector<std::string>& args)
 {
     if (args.size() < 2 || args[1] == "--help") {
         printUsage(args.size() < 2 ? std::cerr : std::cout);
-        return args.size() < 2 ? 64 : 0;
+        return args.size() < 2 ? stream_engine::protocol::kExitUsage : 0;  // 2026-12-15：用协议常量（原硬编码 64）
     }
     const auto input = std::filesystem::u8path(args[1]);
     if (stream_engine::isSeProject(input)) {
         args.insert(args.begin() + 1, stream_engine::readSeProjectExecutionMode(input));
+    }
+    if (const auto canonical = stream_engine::protocol::canonicalSolverMode(args[1]); !canonical.empty()) {
+        args[1] = std::string(canonical);
     }
     const std::string_view command = args[1];
     if (args.size() == 2 && command == "--capabilities") {
@@ -88,17 +112,17 @@ int dispatch(std::vector<std::string>& args)
         return stream_engine::runUsd({args.begin() + 2, args.end()}, stream_engine::runtimeDirectory(args.front()));
 #else
         std::cerr << "This stream-engine build does not include OpenUSD support\n";
-        return 2;
+        return stream_engine::protocol::kExitUsage;  // 2026-12-15：原硬编码 2，与协议 nonConverged = 2 冲突
 #endif
     }
-    if (command == "pixelrt" || command == "pixeleb" || command == "run" ||
+    if (stream_engine::protocol::isPixelSolver(command) || command == "run" ||
         command == "forcing-check" || command == "forcing-preset" ||
         command == "forcing-register" || command == "era5-register") {
 #if STREAM_ENGINE_PIXEL
         return stream_engine::runPixel({args.begin() + 1, args.end()});
 #else
         std::cerr << "This stream-engine build does not include Pixel modes\n";
-        return 2;
+        return stream_engine::protocol::kExitUsage;  // 2026-12-15：原硬编码 2，与协议 nonConverged = 2 冲突
 #endif
     }
 #if STREAM_ENGINE_SCENE
@@ -114,7 +138,7 @@ int dispatch(std::vector<std::string>& args)
     return stream_engine::runScene(static_cast<int>(args.size()), argv.data());
 #else
     std::cerr << "Unknown command or unavailable 3D mode: " << command << '\n';
-    return 64;
+    return stream_engine::protocol::kExitUsage;  // 2026-12-15：用协议常量（原硬编码 64）
 #endif
 }
 

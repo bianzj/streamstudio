@@ -7,7 +7,8 @@
 //   3. dispatch：run / forcing-preset / forcing-check / forcing-register / era5-register
 //   4. wmain/main：初始化 GDAL，捕获异常并以退出码返回
 // 数据流：命令行 → args（UTF-8）→ image.cpp 的 runImage（run）或 forcing/ 下的登记与校验函数
-// 退出码：0 成功；1 运行时异常；2 用法错误；3 校验失败或登记失败
+// 退出码：0 成功；1 运行时异常；2 存在未收敛像元（协议 nonConverged）；3 校验失败或登记失败；
+//         64 用法错误（2026-12-15：协议 kExitUsage，原用法错误为 2）
 // 约定：全程路径与字符串为 UTF-8；进度输出由 image.cpp 写 stdout，日志行以 [STREAM] 开头
 // ==========================================================================
 
@@ -20,6 +21,7 @@
 #include "../shared/imaging/config.h"
 #include "../shared/imaging/image.h"
 #include "../shared/physics/energy_convergence.h"
+#include "../shared/physics/engine_protocol_generated.h"
 #include "../pixeleb/forcing/era5.h"
 #include "../pixeleb/forcing/forcing_metadata.h"
 #include "../pixeleb/forcing/station_source.h"
@@ -152,7 +154,8 @@ int forcingCheck(const std::vector<std::string>& args)
     return issues.ok() ? 0 : 3;
 }
 
-// 作用：打印命令行用法到 stderr，返回 2（用法错误）。
+// 作用：打印命令行用法到 stderr，返回协议用法错误码 kExitUsage（64）。
+// 2026-12-15：原硬编码 2，与协议 nonConverged = 2 冲突；改用生成的协议常量（与 scene_main.cpp 一致）。
 int usage()
 {
     std::cerr << "usage: stream-engine <pixelrt|pixeleb> seproject.json [--backend cpu|gpu|auto] [--threads N]\n"
@@ -162,7 +165,7 @@ int usage()
                  "       stream-engine forcing-preset [name]\n"
                  "       stream-engine forcing-check <preset|metadata.json> [--data pack.json|station.csv ...] [--json]\n"
                  "       stream-engine --capabilities\n";
-    return 2;
+    return stream_engine::protocol::kExitUsage;
 }
 
 // 模块：子命令分发。args 不含程序名。
@@ -172,7 +175,9 @@ int usage()
 // 其他参数组合返回 usage()。
 int dispatch(const std::vector<std::string>& args)
 {
-    if (args.size() >= 2 && (args[0] == "run" || args[0] == "pixelrt" || args[0] == "pixeleb")) {
+    const auto canonicalCmd = !args.empty() ? stream_engine::protocol::canonicalSolverMode(args[0]) : std::string_view{};
+    const std::string_view modeCmd = canonicalCmd.empty() ? (args.empty() ? std::string_view{} : std::string_view(args[0])) : canonicalCmd;
+    if (args.size() >= 2 && (modeCmd == "run" || stream_engine::protocol::isPixelSolver(modeCmd))) {
         using stream_engine::Backend;
         stream_engine::RunOptions options;
         try {
@@ -182,15 +187,15 @@ int dispatch(const std::vector<std::string>& args)
                 throw std::invalid_argument("--backend vk-cpu is only available for VoxelRT, VoxelEB and RayTracing");
         } catch (const std::invalid_argument& error) {
             std::cerr << "stream: " << error.what() << '\n';
-            return 2;
+            return stream_engine::protocol::kExitUsage;  // 2026-12-15：原硬编码 2（与 nonConverged 冲突）
         }
         std::optional<stream::TemperatureMode> expectedMode;
-        if (args[0] == "pixelrt") expectedMode = stream::TemperatureMode::Rt;
-        if (args[0] == "pixeleb") expectedMode = stream::TemperatureMode::Eb;
+        if (modeCmd == "pixelrt") expectedMode = stream::TemperatureMode::Rt;
+        if (modeCmd == "pixeleb") expectedMode = stream::TemperatureMode::Eb;
         const int code = stream::runImage(args[1], options, expectedMode);
         // Legacy batch scripts use `run <config>` and treat any non-zero exit as failure.
         // Keep exit 0 for them, but never drop the warning silently: scripts and logs still see it.
-        if (args[0] == "run" && code == stream_engine::kEnergyConvergenceWarningExit) {
+        if (modeCmd == "run" && code == stream_engine::kEnergyConvergenceWarningExit) {
             std::cerr << "[STREAM] 警告：存在未收敛像元，结果已保留；"
                          "兼容旧 run 子命令，退出码按 0 返回（新入口 seproject.json 会返回 2）。\n";
             return 0;

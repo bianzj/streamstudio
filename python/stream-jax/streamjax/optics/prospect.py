@@ -181,13 +181,16 @@ def prospect(params, tab, *, variant="fe", settings=None):
 
     Parameter order is [N, Cab, Cw, Cdm, Cs], with optional carotenoid and
     anthocyanin contents for PROSPECT-D. Pass a single parameter vector.
-    The pixel variant accepts the five
-    native parameters. All variants use the shared, full-domain E1 integral.
+    The pixel variant accepts the five native parameters or, since 2026-12-15, the seven PROSPECT-D
+    parameters [N, Cab, Cw, Cdm, Cs, Car, Anth] (C++ leaf_optics.cpp adds Car·kca then Anth·kcant to the
+    same absorption sum; Car = Anth = 0 gives the five-parameter spectrum).
+    All variants use the shared, full-domain E1 integral.
     The variant-specific interface terms and precision are set in the tables.
     """
     check_variant(variant, VARIANTS, "prospect")
-    if variant == "st" and params.shape[-1] != 5:
-        raise ValueError("STREAM PROSPECT expects five parameters: N, Cab, Cw, Cdm, Cs")
+    # 2026-12-15：像元引擎 leaf_optics 已接入 kca / kcant（PROSPECT-D Car、Anth），st 也接受 7 参数
+    if variant == "st" and params.shape[-1] not in (5, 7):
+        raise ValueError("STREAM PROSPECT expects N, Cab, Cw, Cdm, Cs and optionally Car, Anth")
     refl, trans, _ = _prospect_hs(params, tab)
     return refl, trans
 

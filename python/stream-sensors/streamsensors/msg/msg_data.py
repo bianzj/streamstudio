@@ -110,8 +110,42 @@ def _time_from_name(name: str) -> str:
     return parsed.isoformat().replace("+00:00", "Z")
 
 
-def read_native_product(input_path: str | Path, static_file=None) -> MsgDataProduct:
-    """使用 Satpy 读取一个 SEVIRI native 文件。"""
+# StreamStudio 2026-12-14 有意修改 ls4t-fix-5-msg-cloud（E2-6）：原先静态文件里没有 cloud_mask 时全图当晴空、不告警，
+# 云顶温度会被当成地表温度。改为：给了逐时次云掩膜（cloud_mask_file，如 EUMETSAT CLM）就用；没有时用亮温粗云检验
+# 剔除明显的冷云并发出 CloudMaskFallbackWarning（sensors.read 记为降级 cloud-mask-threshold）。
+# 粗云检验：BT10.8 < 250 K 判为云——Saunders & Kriebel (1988, IJRS 9:123) 的 gross temperature test、
+# MODIS 云掩膜 MOD35（Ackerman et al. 1998, JGR 103:32141）的 BT11 粗判同类做法；250 K 取保守值，
+# 只去掉中高层冷云，暖低云与薄卷云检不出；极寒的晴空地表（冬季高纬）可能被误判为云。
+CLOUD_GROSS_BT108_K = 250.0
+CLOUD_MASK_FIELDS = ("clm", "cloud_mask", "cloud")
+
+
+class CloudMaskFallbackWarning(UserWarning):
+    """没有逐时次云掩膜，云掩膜由亮温阈值粗判（StreamStudio 有意修改 ls4t-fix-5-msg-cloud）。"""
+
+    degrade_code = "cloud-mask-threshold"
+
+
+def read_slot_cloud_mask(cloud_mask_file, shape) -> np.ndarray:
+    """读逐时次云掩膜栅格：clm 波段按 EUMETSAT CLM 编码（0 晴空水体、1 晴空陆地、2 云、3 未处理），2、3 记为云；
+    其他波段名（cloud_mask、cloud，或只有一个波段）非 0 为云。非有限值记为云。"""
+    fields, _ = read_raster(cloud_mask_file)
+    lowered = {str(name).lower(): value for name, value in fields.items()}
+    name = next((key for key in CLOUD_MASK_FIELDS if key in lowered), None)
+    if name is None:
+        if len(lowered) != 1:
+            raise KeyError(f"cloud mask raster has no {'/'.join(CLOUD_MASK_FIELDS)} band: {cloud_mask_file}")
+        name = next(iter(lowered))
+    values = np.asarray(lowered[name], dtype=float)
+    if values.shape != tuple(shape):
+        raise ValueError(f"cloud mask {values.shape} does not match the MSG grid {tuple(shape)}")
+    finite = np.isfinite(values)
+    cloud = (values == 2) | (values == 3) if name == "clm" else (values != 0)
+    return cloud | ~finite
+
+
+def read_native_product(input_path: str | Path, static_file=None, cloud_mask_file=None) -> MsgDataProduct:
+    """使用 Satpy 读取一个 SEVIRI native 文件。cloud_mask_file：可选的逐时次云掩膜（见 read_slot_cloud_mask）。"""
 
     if static_file is None:
         static_file = MSG_STATIC_FILE
@@ -138,7 +172,20 @@ def read_native_product(input_path: str | Path, static_file=None) -> MsgDataProd
     latitude = np.asarray(canonical_static["latitude_deg"], dtype=float)
     longitude = np.asarray(canonical_static["longitude_deg"], dtype=float)
     view_zenith = np.asarray(canonical_static["view_zenith_deg"], dtype=float)
-    cloud = np.asarray(canonical_static.get("cloud_mask", np.zeros(bt8.shape)), dtype=bool)
+    static_cloud = canonical_static.get("cloud_mask")
+    static_cloud = None if static_cloud is None else np.asarray(static_cloud, dtype=bool)  # 静态文件的掩膜不随时次变化，只作附加剔除
+    if cloud_mask_file is not None:
+        cloud = read_slot_cloud_mask(cloud_mask_file, bt8.shape)
+    else:
+        with np.errstate(invalid="ignore"):
+            cloud = np.isfinite(bt8) & (bt8 < CLOUD_GROSS_BT108_K)
+        import warnings
+        warnings.warn(CloudMaskFallbackWarning(
+            f"MSG 没有逐时次云掩膜（CLM），按 BT10.8 < {CLOUD_GROSS_BT108_K:g} K 粗判冷云（{int(cloud.sum())} 个像元记为云）"
+            + ("，并合并静态文件里的 cloud_mask" if static_cloud is not None else "")
+            + "；暖低云与薄卷云检不出，LST 可能受云污染"), stacklevel=2)
+    if static_cloud is not None:
+        cloud = cloud | static_cloud
     stamp = _time_from_name(Path(input_path).name)
     item = MsgDataProduct(
         str(input_path), stamp, stamp, bt8, bt9, view_zenith, latitude, longitude, cloud

@@ -432,17 +432,19 @@ struct ConvectionExchange { double coefficient, slope; };
 inline ConvectionExchange doe2Exchange(double deltaT, double cosTilt, double wind, double roughness, int faces,
                                        int exposure = stream::unified::kExposureAverage) {
     namespace ue = stream::unified;
+    // A2-5：与 ue::doe2Convection 用同一规则清洗 R_f，避免非法 R_f 时 h 与斜率 dh/dT 不一致。
+    const double rf = std::isfinite(roughness) && roughness > 0.0 ? roughness : ue::kRoughnessMediumRough;
     ConvectionExchange out{0.0, 0.0};
     for (int face = 0; face < std::max(1, std::min(faces, 2)); ++face) {
         const double c = face == 0 ? cosTilt : -cosTilt;
-        const double h = ue::doe2Convection(deltaT, c, wind, roughness, exposure);
+        const double h = ue::doe2Convection(deltaT, c, wind, rf, exposure);
         // dh/dΔT·ΔT = dh/dh_n · h_n/3（h_n ∝ |ΔT|^⅓；平均暴露按两种强迫项分别求导后平均）。
         const double hn = ue::tarpNaturalConvection(deltaT, c);
         double dhdhn = 0.0;
         const auto partial = [&](int e) {
             const double f = ue::doe2ForcedTerm(wind, e);
             const double root = std::sqrt(hn * hn + f * f);
-            return 1.0 + roughness * ((root > 0 ? hn / root : 0.0) - 1.0);
+            return 1.0 + rf * ((root > 0 ? hn / root : 0.0) - 1.0);
         };
         if (exposure == ue::kExposureAverage) dhdhn = 0.5 * (partial(ue::kExposureWindward) + partial(ue::kExposureLeeward));
         else dhdhn = partial(exposure);

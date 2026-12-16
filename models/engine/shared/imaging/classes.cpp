@@ -420,17 +420,23 @@ ClassTable parseClassTable(const CPLJSONObject& root)
             readClassStructure(item, canopy, entry);
             // （2026-12-06 审计 A6：原来这里还把三元组另存进 Canopy::treeStand/canopyHeight/crownShape，只供已删除的
             //  effective_lai.cpp 使用，已去掉；三元组由上面的 readClassStructure 解析成树冠结构。）
-            // 叶片 PROSPECT 参数与热红外反/透射率；缺省取 LeafOptics 的内置值。
+            // 叶片 PROSPECT-D 参数与热红外反/透射率；缺省取 LeafOptics 的内置值（car/anth 缺省 0）。
             const auto leaf = item.GetObj("leaf");
             entry.leaf.cab = static_cast<float>(number(leaf, "cab", entry.leaf.cab, context));
             entry.leaf.cw = static_cast<float>(number(leaf, "cw", entry.leaf.cw, context));
             entry.leaf.cdm = static_cast<float>(number(leaf, "cdm", entry.leaf.cdm, context));
             entry.leaf.cs = static_cast<float>(number(leaf, "cs", entry.leaf.cs, context));
             entry.leaf.n = static_cast<float>(number(leaf, "n", entry.leaf.n, context));
+            const double carFallback = number(leaf, "cca", entry.leaf.car, context);
+            const double anthFallback = number(leaf, "cant", entry.leaf.anth, context);
+            entry.leaf.car = static_cast<float>(number(leaf, "car", carFallback, context));
+            entry.leaf.anth = static_cast<float>(number(leaf, "anth", anthFallback, context));
             entry.leaf.reflTir = static_cast<float>(number(leaf, "reflTir", entry.leaf.reflTir, context));
             entry.leaf.transTir = static_cast<float>(number(leaf, "transTir", entry.leaf.transTir, context));
             // PROSPECT is defined for N >= 1 (one compact layer at least); N < 1 gives non-physical R/T.
             if (!(entry.leaf.n >= 1)) throw std::runtime_error("地类参数 " + context + ".leaf.n 须不小于 1（PROSPECT 结构参数）");
+            if (!(entry.leaf.car >= 0.0f && entry.leaf.anth >= 0.0f))
+                throw std::runtime_error("地类参数 " + context + ".leaf.car / anth 须非负");
             // 光合：pathway C3 → 3，C4 → 4，其他（含 none）→ 0（无气孔光合，叶片阻抗取 625000 s m-1 的无气孔处理，见 docs/stream-porting.md）。
             // 缺字段回退（2026-12-08 参数统一，与 FacetEB / VoxelEB / Python 同值）：vcmax C3/C4 为 60、none 为 0；Ball-Berry 斜率 8；
             // 暗呼吸/Vcmax 0.015、胁迫 1；temperature 数组需恰好 5 个数才覆盖缺省 [0.2, 0.3, 288, 313, 328]（energy.h）。
@@ -458,9 +464,31 @@ ClassTable parseClassTable(const CPLJSONObject& root)
                 entry.ice = groundSurface == "snow" || groundSurface == "ice" || groundSurface == "glacier";
                 if (groundSurface != "soil") {
                     entry.groundKind = GroundKind::Flat;
+                    if (groundSurface == "water") entry.groundSurfaceKind = GroundSurfaceKind::Water;
+                    else if (entry.ice) entry.groundSurfaceKind = GroundSurfaceKind::Snow;
+                    else if (groundSurface == "impervious" || groundSurface == "urban" || groundSurface == "road" ||
+                             groundSurface == "asphalt" || groundSurface == "concrete")
+                        entry.groundSurfaceKind = GroundSurfaceKind::Impervious;
+                    else entry.groundSurfaceKind = GroundSurfaceKind::Flat;
                     entry.groundReflectance = static_cast<float>(number(ground, "reflectance", 0.15, context + ".ground"));
                     if (!(entry.groundReflectance >= 0 && entry.groundReflectance <= 1))
                         throw std::runtime_error("地类参数 " + context + ".ground.reflectance 须在 0–1 之间");
+                }
+                // 可选自定义地表光谱 ground.spectrum（文件路径或 [[wl, refl], ...] 控制点数组）。
+                const auto spectrum = ground.GetObj("spectrum");
+                if (spectrum.IsValid() && spectrum.GetType() == CPLJSONObject::Type::String) {
+                    const std::string text = spectrum.ToString();
+                    if (!text.empty()) entry.groundSpectrumFile = pathFromUtf8(text);
+                } else if (spectrum.IsValid() && spectrum.GetType() == CPLJSONObject::Type::Array) {
+                    const auto points = spectrum.ToArray();
+                    for (int k = 0; k < points.Size(); ++k) {
+                        const auto pt = points[k];
+                        if (pt.GetType() == CPLJSONObject::Type::Array) {
+                            const auto pair = pt.ToArray();
+                            if (pair.Size() >= 2)
+                                entry.groundSpectrumPoints.emplace_back(pair[0].ToDouble(), pair[1].ToDouble());
+                        }
+                    }
                 }
             }
             // 2026-12-06（TiRT 移植 T4）：城市参数（建筑、屋顶 / 墙面 / 街道）。不可用时只记原因，image.cpp 警告并按原模型处理。

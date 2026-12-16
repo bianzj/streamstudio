@@ -36,6 +36,8 @@ target_compile_features(engine_project PRIVATE cxx_std_17)
 target_link_libraries(engine_project PUBLIC GDAL::GDAL)
 if (MSVC)
     target_compile_options(engine_solar PRIVATE /utf-8)
+    # 2026-12-15：seproject.cpp 也按 UTF-8 编译（原按代码页 936，中文注释行尾会吞掉换行，致下一行声明丢失）。
+    target_compile_options(engine_project PRIVATE /utf-8)
 endif ()
 
 add_custom_target(engine_runtime_dependencies)

@@ -8,6 +8,8 @@
   "main": "desktop/main.mjs",
   "scripts": {
     "dev": "node dev.mjs",
+    "test": "node tools/regression/run.mjs",
+    "test:static": "node tools/regression/run.mjs --static-only",
     "build": "vite build",
     "build:gui": "vite build",
     "build:engine": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-engine.ps1",

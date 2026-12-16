@@ -37,9 +37,9 @@ std::optional<TriangleIntersection> intersectTriangle(const Triangle& triangle, 
     Vector3 a{}, b{}, t{};
     for (int k = 0; k < 3; ++k) {
         const auto& vertex = triangle.vertices[k];
-        const double depth = vertex[major] - ray.origin[major];
-        a[k] = vertex[x] - ray.origin[x] - shearX * depth;
-        b[k] = vertex[y] - ray.origin[y] - shearY * depth;
+        const double depth = ray.relative(vertex[major], major);
+        a[k] = ray.relative(vertex[x], x) - shearX * depth;
+        b[k] = ray.relative(vertex[y], y) - shearY * depth;
         t[k] = depth / ray.direction[major];
     }
     const double weight0 = a[1] * b[2] - b[1] * a[2];
@@ -102,8 +102,8 @@ std::optional<double> TriangleBvh::Bounds::entry(const Ray& ray, double limit) c
             if (ray.origin[axis] < low || ray.origin[axis] > high) return std::nullopt;
             continue;
         }
-        double a = (low - ray.origin[axis]) / ray.direction[axis];
-        double b = (high - ray.origin[axis]) / ray.direction[axis];
+        double a = ray.relative(low, axis) / ray.direction[axis];
+        double b = ray.relative(high, axis) / ray.direction[axis];
         if (a > b) std::swap(a, b);
         enter = (std::max)(enter, a);
         exit = (std::min)(exit, b);
@@ -216,7 +216,7 @@ std::optional<TriangleHit> TriangleBvh::trace(const Ray& ray, bool stopAtFirstHi
     std::optional<TriangleHit> closest;
     m_instanceTree.walk(ray, limit, [&](std::size_t instanceIndex) {
         const auto& instance = m_instances[instanceIndex];
-        const Ray local{instance.worldToLocal.point(ray.origin), instance.worldToLocal.vector(ray.direction), ray.minimum, ray.maximum};
+        const Ray local{instance.worldToLocal.point(ray.origin), instance.worldToLocal.vector(ray.direction), ray.minimum, ray.maximum, ray.voxelCoordinates};
         if (!finite(local.origin) || !finite(local.direction)) return false;
         return m_meshTrees[instance.mesh].walk(local, limit, [&](std::size_t triangleIndex) {
             const auto hit = intersectTriangle(m_meshes[instance.mesh][triangleIndex], local, limit);

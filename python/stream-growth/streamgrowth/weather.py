@@ -107,12 +107,18 @@ def _parse_date(text: str) -> dt.date:
     raise WeatherError(f"无法识别的日期：{text!r}")
 
 
-def _number(text):
+def _number(text, key: str | None = None):
     try:
         value = float(str(text).strip())
     except (TypeError, ValueError):
         return math.nan
-    return value if math.isfinite(value) and -900 < value < 9000 else math.nan  # -999、-9999、9999 等缺测值
+    if not math.isfinite(value) or value <= -900:  # -999、-9999 等负缺测值
+        return math.nan
+    # 辐射列可为 J m⁻² d⁻¹（最高 ~4.5e7，如 ERA5 ssrd）或 kJ m⁻² d⁻¹，不能在单位换算前被 < 9000 截掉，
+    # 由 PLAUSIBLE["radiation"] = (0, 4.5e7) 校验。其余气象量合理上限均远低于 9000，保留 9999 缺测拦截。
+    if key != "radiation" and value >= 9000:
+        return math.nan
+    return value
 
 
 def _read_table(path: Path):
@@ -154,7 +160,8 @@ def saturation_vapour_pressure_hpa(t_c):
     return _tetens(t_c)
 
 
-def read_daily(path, latitude: float) -> DailyWeather:
+def read_daily(path, latitude: float, *, since=None, until=None, min_days=10) -> DailyWeather:
+    """时间窗在补缺与单位判别前应用，避免未来天气泄漏到实况。"""
     path = Path(path)
     header, columns, rows = _read_table(path)
     by_doy = "date" not in columns and "year" in columns and "doy" in columns
@@ -171,9 +178,11 @@ def read_daily(path, latitude: float) -> DailyWeather:
                 day = _parse_date(row[columns["date"]])
         except (ValueError, IndexError):
             continue
-        records[day] = {key: _number(row[i]) if i < len(row) else math.nan for key, i in columns.items()
+        if (since is not None and day < since) or (until is not None and day > until):
+            continue
+        records[day] = {key: _number(row[i], key) if i < len(row) else math.nan for key, i in columns.items()
                         if key not in ("date", "year", "month", "doy")}
-    if len(records) < 10:
+    if len(records) < max(1, min_days):
         raise WeatherError(f"逐日气象文件有效行太少（{len(records)} 行）：{path}")
     first, last = min(records), max(records)
     dates = [first + dt.timedelta(days=i) for i in range((last - first).days + 1)]
@@ -208,7 +217,7 @@ def read_daily(path, latitude: float) -> DailyWeather:
     if radiation is None and "radiation_wm2" in columns:
         radiation = column("radiation_wm2") * 0.0864
     radiation = _fill(radiation, "辐射", notes) if radiation is not None else None
-    if radiation is not None and np.nanmedian(radiation) > 1e4:  # J m-2 d-1
+    if radiation is not None and np.nanmedian(radiation) > 1e5:  # J m-2 d-1（kJ 上限约 4.5e4，用 1e5 区分 J 与 kJ）
         radiation = radiation / 1e6
     elif radiation is not None and np.nanmedian(radiation) > 60:  # kJ m-2 d-1
         radiation = radiation / 1e3
@@ -270,7 +279,7 @@ def read_monthly(path) -> MonthlyWeather:
             key = (int(float(row[columns["year"]])), int(float(row[columns["month"]])))
         except (ValueError, IndexError):
             continue
-        data[key] = {k: _number(row[i]) if i < len(row) else math.nan for k, i in columns.items() if k not in ("year", "month")}
+        data[key] = {k: _number(row[i], k) if i < len(row) else math.nan for k, i in columns.items() if k not in ("year", "month")}
     if not data:
         raise WeatherError(f"逐月气象文件没有有效行：{path}")
     (y0, m0), (y1, m1) = min(data), max(data)
@@ -297,6 +306,10 @@ def read_monthly(path) -> MonthlyWeather:
         tmin, tmax = tmean - 5.0, tmean + 5.0
         notes.append(("weather-no-tminmax", "没有月均最低/最高气温，按月均温 ±5 °C 拆分"))
     radiation = _fill(column("radiation"), "辐射", notes) if "radiation" in columns else None
+    if radiation is not None and np.nanmedian(radiation) > 1e5:  # J m-2 d-1
+        radiation = radiation / 1e6
+    elif radiation is not None and np.nanmedian(radiation) > 60:  # kJ m-2 d-1
+        radiation = radiation / 1e3
     years = np.array([k[0] for k in keys])
     months = np.array([k[1] for k in keys])
     if radiation is None:

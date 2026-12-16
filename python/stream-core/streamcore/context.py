@@ -48,8 +48,14 @@ def _json_safe(value):
     return value
 
 
+_DIST_NAMES = {
+    "sklearn": ("scikit-learn", "sklearn"),
+    "gdal": ("GDAL", "gdal"),
+}
+
+
 def _installed_version(name: str):
-    """不导入库就查版本（numba 导入要零点几秒，不为写摘要去导入它）；未安装或已被停用时为 None。"""
+    """不导入库就查版本（避免仅为写摘要去导入 jax / scipy / sklearn / numba）；未安装或已被停用时为 None。"""
     if optional.disabled(name):
         return None
     module = sys.modules.get(name)
@@ -57,25 +63,25 @@ def _installed_version(name: str):
         return None if isinstance(module, optional.MissingModule) else getattr(module, "__version__", None)
     try:
         from importlib import metadata
-        return metadata.version(name)
+        for dist_name in _DIST_NAMES.get(name, (name,)):
+            try:
+                return metadata.version(dist_name)
+            except metadata.PackageNotFoundError:
+                continue
+        return None
     except Exception:  # noqa: BLE001
         return None
 
 
 def library_versions() -> dict:
     versions = {"python": platform.python_version()}
-    for name in ("numpy", "scipy", "sklearn", "h5py", "netCDF4", "jax"):
-        try:
-            module = __import__(name)
-            versions[name] = getattr(module, "__version__", "?")
-        except Exception:  # noqa: BLE001
-            versions[name] = None
-    versions["numba"] = _installed_version("numba")
-    try:
-        from osgeo import gdal
-        versions["gdal"] = gdal.__version__
-    except Exception:  # noqa: BLE001
-        versions["gdal"] = None
+    for name in ("numpy", "scipy", "sklearn", "h5py", "netCDF4", "jax", "numba"):
+        versions[name] = _installed_version(name)
+    gdal_mod = sys.modules.get("osgeo.gdal")
+    if gdal_mod is not None:
+        versions["gdal"] = getattr(gdal_mod, "__version__", None)
+    else:
+        versions["gdal"] = _installed_version("gdal")
     return versions
 
 
@@ -212,6 +218,9 @@ class TaskContext:
         }
 
     def summary(self, status: str) -> dict:
+        # E1-3：把共用栅格读取器的告警（如地理变换不一致、未知字段）合并到任务告警，避免静默丢失。
+        for text in self.reader.warnings:
+            self.warn(text)
         return _json_safe({
             "kind": "stream-python-result",
             "schemaVersion": 1,

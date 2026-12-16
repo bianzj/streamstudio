@@ -170,7 +170,9 @@ async function stageExamples() {
   await rm(examplesTarget, { recursive: true, force: true })
   await mkdir(examplesTarget, { recursive: true })
   await copyFile(catalogPath, join(examplesTarget, 'catalog.json'))
-  const skip = (name) => name.toLowerCase() === 'output' || name === '__pycache__' || name.toLowerCase().endsWith('.log')
+  // 2026-12-15：.stream-runtime-*（服务端运行时暂存）也不带。
+  const skip = (name) => name.toLowerCase() === 'output' || name === '__pycache__' || name.toLowerCase().endsWith('.log') ||
+    name.startsWith('.stream-runtime-')
   const copyExample = async (source, target) => {
     await mkdir(target, { recursive: true })
     for (const entry of await readdir(source, { withFileTypes: true })) {
@@ -186,6 +188,36 @@ async function stageExamples() {
       }
     }
   }
+  // 2026-12-15：变体工程（如 011-lidar-forest/airborne）用 ../positions、../meteorology 引用案例级共享输入；
+  // 只复制工程目录会漏掉它们，安装后示例必败。这里把工程 JSON 里所有落在工程目录之外、tests/ 之内的相对引用一并复制
+  // （文件按原相对布局复制；引用的是目录时整目录复制）。
+  const copied = new Set()
+  const copySharedReferences = async (projectFile) => {
+    const projectDir = dirname(projectFile)
+    let project
+    try { project = JSON.parse((await readFile(projectFile, 'utf8')).replace(/^\uFEFF/, '')) } catch { return }
+    const references = []
+    const walk = (value) => {
+      if (typeof value === 'string') { if (/^\.\.[\\/]/.test(value)) references.push(value) }
+      else if (Array.isArray(value)) value.forEach(walk)
+      else if (value && typeof value === 'object') Object.values(value).forEach(walk)
+    }
+    walk(project)
+    for (const reference of references) {
+      const source = resolve(projectDir, reference)
+      if (!isInside(source, testsRoot) || isInside(source, projectDir) || copied.has(source) || !existsSync(source)) continue
+      copied.add(source)
+      const target = join(examplesTarget, relative(testsRoot, source))
+      const info = await stat(source)
+      if (info.isDirectory()) await copyExample(source, target)
+      else if (info.isFile()) {
+        await mkdir(dirname(target), { recursive: true })
+        await copyFile(source, target)
+        copiedFiles += 1
+        copiedBytes += info.size
+      }
+    }
+  }
   for (const example of catalog.examples || []) {
     if (!example.project) continue
     const projectFile = resolve(projectRoot, example.project)
@@ -193,6 +225,7 @@ async function stageExamples() {
     await stat(projectFile).catch(() => { throw new Error(`示例 ${example.id} 的工程文件不存在：${example.project}`) })
     const sourceDirectory = dirname(projectFile)
     await copyExample(sourceDirectory, join(examplesTarget, relative(testsRoot, sourceDirectory)))
+    await copySharedReferences(projectFile)
     exampleCount += 1
   }
 }

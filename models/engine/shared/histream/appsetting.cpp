@@ -422,6 +422,11 @@ int AppSetting::initVulkan()
 	//       否则按 gpuDeviceIndex 取 GPU（gpu 后端越界抛错并给出有效范围；auto 后端越界时改用 GPU 0 并标注）。
 	uint32_t selectedDevice = 0;
 	std::string fallback; // 非空：实际设备与请求不同的原因（写进 STREAM_ENGINE_BACKEND 行，服务端据此提示）
+    // 体元首选原生 OpenMP；只有原生不支持该工程才由入口显式重试软件 Vulkan。
+    if (preferNativeVoxel && computeBackend == ComputeBackend::Auto && gpuCandidates.empty()) {
+        destroy();
+        throw std::runtime_error(rejectedDevices.empty() ? "No compatible Vulkan GPU" : "No compatible Vulkan GPU: " + rejectedDevices);
+    }
 	if (computeBackend == ComputeBackend::Cpu
 		|| (computeBackend == ComputeBackend::Auto && gpuCandidates.empty() && !cpuDevices.empty())) {
 		if (cpuDevices.empty())
@@ -480,9 +485,13 @@ int AppSetting::initVulkan()
 		}
 		std::cout << std::endl;
 		// 机器可读的实际后端（2026-12-05）：服务端写进运行清单，auto 回退时提示用户。
-		std::cout << "STREAM_ENGINE_BACKEND\t{\"requested\":\"" << backendName(computeBackend)
-			<< "\",\"kind\":\"" << (cpu ? "cpu" : "gpu") << "\",\"device\":" << jsonString(properties.deviceName)
-			<< ",\"fallback\":" << jsonString(fallback.c_str()) << "}" << std::endl;
+        softwareDevice = cpu;
+        if (!retryReason.empty()) fallback = retryReason;
+        std::cout << "STREAM_ENGINE_BACKEND\t{\"requested\":"
+            << jsonString(retryRequested.empty() ? backendName(computeBackend) : retryRequested.c_str())
+            << ",\"kind\":\"" << (cpu ? "cpu" : "gpu") << "\",\"device\":" << jsonString(properties.deviceName)
+            << ",\"implementation\":\"" << (cpu ? "vk-cpu" : "vulkan")
+            << "\",\"fallback\":" << jsonString(fallback.c_str()) << "}" << std::endl;
 	}
 	// （屏蔽校验层中编号 1303270965 的“general layout”性能警告，原作者认为是误报。）
 	m_context.ignoreDebugMessage(1303270965);  // Bogus "general layout" perf warning.

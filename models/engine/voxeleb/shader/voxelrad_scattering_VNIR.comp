@@ -98,9 +98,10 @@ void initializeLeafKernel() {
 }
 #endif
 
-// 作用：取网格 meshId 在某波段的叶片 (反射率, 透射率)，截为非负并保证两者之和不超过 1。
-vec2 boundedLeafOptics(uint meshId, int band) {
-    SpectralMaterial material = spectralMaterials[meshLinks[meshId].spectralId*NBAND + band];
+// 作用：取光谱行 spectralId 在某波段的 (反射率, 透射率)，截为非负并保证两者之和不超过 1。
+// 2026-12-15：参数由网格 meshId 改为光谱行号（调用方用 voxelSpectralId，逐列土壤光谱变体；未启用时同 meshLinks）。
+vec2 boundedLeafOptics(uint spectralId, int band) {
+    SpectralMaterial material = spectralMaterials[spectralId*NBAND + band];
     vec2 optics = max(vec2(material.reflectance, material.transmittance), vec2(0.0));
     return optics / max(optics.x + optics.y, 1.0);
 }
@@ -111,14 +112,14 @@ vec2 boundedLeafOptics(uint meshId, int band) {
 // Illumination-weighted optics of the current spectral group, so the group
 // absorbs what its bands absorb (a centre sample misses e.g. the red edge).
 // x = reflectance, y = transmittance, z = absorption-weighted wavelength (nm).
-vec3 groupOptics(uint meshId) {
+vec3 groupOptics(uint spectralId) {
     float weightSum = 0.0;
     vec2 optics = vec2(0.0);
     float absorbedSum = 0.0;
     float absorbedWavelength = 0.0;
     for(int band = setting.scatteringBandStart; band < setting.scatteringBandEnd; ++band) {
         float weight = max(atomConds[band].direct + atomConds[band].diffuse, 0.0);
-        vec2 bandOptics = boundedLeafOptics(meshId, band);
+        vec2 bandOptics = boundedLeafOptics(spectralId, band);
         weightSum += weight;
         optics += weight * bandOptics;
         float absorbed = weight * max(1.0 - bandOptics.x - bandOptics.y, 0.0);
@@ -127,7 +128,7 @@ vec3 groupOptics(uint meshId) {
     }
     int centre = (setting.scatteringBandStart + setting.scatteringBandEnd - 1) / 2;
     if(weightSum <= 0.0)
-        return vec3(boundedLeafOptics(meshId, centre), atomConds[centre].wavelength);
+        return vec3(boundedLeafOptics(spectralId, centre), atomConds[centre].wavelength);
     return vec3(optics / weightSum, absorbedSum > 0.0
         ? absorbedWavelength / absorbedSum : atomConds[centre].wavelength);
 }
@@ -171,7 +172,7 @@ void buildSource(uint voxel, uint mesh) {
     // 步骤 2：植被体元（叶片或参与介质）的预处理。
     Canopy canopy = canopies[meshLinks[mesh].canopyId];
     bool medium = isParticipatingMedium(canopy);
-    vec2 optics = groupOptics(mesh).xy;
+    vec2 optics = groupOptics(voxelSpectralId(voxel, mesh)).xy;  // 2026-12-15
     float incident[DIFFUSE_ANGLE_NUM];
     float phaseNormalization[DIFFUSE_ANGLE_NUM];
     // LIDF foliage: a beam from Omega' is intercepted in proportion to
@@ -281,7 +282,7 @@ void buildSource(uint voxel, uint mesh) {
 float surfaceSource(uint voxel, uint mesh, vec3 outgoing, vec3 normal) {
     vec3 n = normalize(normal);
     if(dot(n, outgoing) < 0.0) n = -n;
-    float reflectance = groupOptics(mesh).x;
+    float reflectance = groupOptics(voxelSpectralId(voxel, mesh)).x;  // 2026-12-15：逐列土壤光谱变体
     uint type = meshLinks[mesh].type;
     uint bio = meshLinks[mesh].bioId;
     float result = 0.0;
@@ -599,7 +600,7 @@ void accumulateAbsorption(uint voxel, uint mesh) {
     }
     // 步骤 3：吸收率。参与介质用其自身吸收；叶片在最后一阶按光谱不变量几何级数补偿高阶散射：
     // q = p·(ρ+τ)（上限 0.9），吸收与入射均除以 (1-q)（tailGain）。
-    vec3 optics = groupOptics(mesh);
+    vec3 optics = groupOptics(voxelSpectralId(voxel, mesh));  // 2026-12-15
     float absorption = 1.0 - optics.x - optics.y;
     float tailGain = 1.0;
     if(vegetation) {
@@ -664,7 +665,7 @@ void main() {
     // All workgroup lanes must participate before invalid/tail lanes return.
     if(setting.scatteringStage == 2) initializeLeafKernel();
 #endif
-    uint voxel = gl_GlobalInvocationID.x;
+    uint voxel = VOXEL_LINEAR_ID;
     if(voxel >= uint(setting.voxelCount) || voxelLinks[voxel].isValid == 0) return;
     // stage 0：清零本体元的漫射短波吸收与 PAR 累加量，下面各阶段在此基础上累加。
     if(setting.scatteringStage == 0) {

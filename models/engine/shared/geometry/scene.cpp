@@ -2017,8 +2017,21 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             const std::vector<float>& leafDensities = propertyLeafDensities[meshIndex];
             const auto& lookup = localVoxelLookup[meshIndex];
             if (lookup.empty()) continue;
-            const ReprojectedMesh* reprojection = mixAccumulator && placementTransform.needsReprojection()
-                ? &projectMesh(meshIndex, placementTransform) : nullptr;
+            const ReprojectedMesh* reprojection = nullptr;
+            if (mixAccumulator && placementTransform.needsReprojection()) {
+                try {
+                    reprojection = &projectMesh(meshIndex, placementTransform);
+                } catch (const std::exception& error) {
+                    static thread_local std::string lastWarnedObj;
+                    if (lastWarnedObj != entity.objFile) {
+                        lastWarnedObj = entity.objFile;
+                        std::cerr << "stream-engine: warning: heterogeneous voxel reprojection failed for "
+                                  << entity.objFile << " (" << error.what()
+                                  << "); falling back to homogeneous inverse-mapped voxels\n";
+                    }
+                    reprojection = nullptr;
+                }
+            }
             std::vector<std::pair<glm::ivec3, size_t>> picks;
             if (reprojection) {
                 picks.reserve(reprojection->cells.size());
@@ -2359,6 +2372,28 @@ bool Scene::createObjScene(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Rayt
     bgMeshLink.angularEffectStrength =
         fileio->m_pRaytracingXml->scenexml.background.angularEffectStrength;
     meshio->meshLinks.emplace_back(bgMeshLink);
+    // 2026-12-15 配置级三维微波：按 meshId 记录微波表面类别与土壤含水量（仅供 CPU 微波渲染，不进 GPU 缓冲）。
+    // 背景的 MeshLink.type 固定为 SOIL（光学着色器约定不变），微波类别按背景 materialType 取（Water → 水面）。
+    const auto bsmMoisture = [&](const std::string& spectralName) -> float {
+        for (const auto& spectrum : fileio->m_pRaytracingXml->spectralxmls)
+            if (spectrum.spectralName == spectralName)
+                return spectrum.type == spectralType::BSM ? spectrum.bsm.SMC : -1.0f;
+        return -1.0f;
+    };
+    const auto kindForType = [](int type) -> int {
+        switch (static_cast<Type>(type)) {
+        case Type::SOIL: return static_cast<int>(histream::mw3d::SurfaceKind::Soil);
+        case Type::VEGETATION: return static_cast<int>(histream::mw3d::SurfaceKind::Vegetation);
+        case Type::WATER: return static_cast<int>(histream::mw3d::SurfaceKind::Water);
+        case Type::BUILDING: return static_cast<int>(histream::mw3d::SurfaceKind::Building);
+        default: return static_cast<int>(histream::mw3d::SurfaceKind::Other);
+        }
+    };
+    raytracingio->microwaveKindByMesh.clear();
+    raytracingio->microwaveSoilMoistureByMesh.clear();
+    raytracingio->microwaveKindByMesh.push_back(scenexml.background.type == Type::WATER
+        ? static_cast<int>(histream::mw3d::SurfaceKind::Water) : static_cast<int>(histream::mw3d::SurfaceKind::Soil));
+    raytracingio->microwaveSoilMoistureByMesh.push_back(bsmMoisture(bgSpectralName));
     //-------------------------
     //-- Background Instance
     //-------------------------
@@ -2474,20 +2509,20 @@ bool Scene::createObjScene(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Rayt
             ///-------------------------------------
 
             int spectralIndex = requiredId(meshio->spectralNames, spectralName, "spectral");
-            int thermalIndex = 0;
-            // DEFERRED[低] 错误处理: 热属性名找不到时静默落到 0 号，与体元路径的 mappedId（会告警）不一致；建议：统一使用 mappedId。
-            if (kmesh < static_cast<int>(objEntity.thermalNames.size())) {
-                thermalName = objEntity.thermalNames[kmesh];
-                const auto thermalIt = meshio->thermalNames.find(thermalName);
-                if (thermalIt != meshio->thermalNames.end())
-                    thermalIndex = thermalIt->second;
-            }
+            // A5-5：热属性与类型绑定与光谱和体元路径（mappedId）统一：列表短于网格数时沿用最后一项，未知热属性名告警并回退 0。
+            int thermalIndex = mappedId(meshio->thermalNames, objEntity.thermalNames,
+                                        static_cast<size_t>(kmesh), "thermal");
             MeshLink meshLink{};
-            meshLink.type = int(kmesh < static_cast<int>(objEntity.types.size())
-                ? objEntity.types[kmesh] : Type{});
+            meshLink.type = int(objEntity.types.empty()
+                ? Type{}
+                : objEntity.types[std::min(static_cast<size_t>(kmesh), objEntity.types.size() - 1)]);
             meshLink.spectralId = spectralIndex;
             meshLink.thermalId = thermalIndex;
             meshio->meshLinks.emplace_back(meshLink);
+            raytracingio->microwaveKindByMesh.push_back(objEntity.microwaveKinds.empty()
+                ? kindForType(meshLink.type)
+                : objEntity.microwaveKinds[std::min(static_cast<size_t>(kmesh), objEntity.microwaveKinds.size() - 1)]);
+            raytracingio->microwaveSoilMoistureByMesh.push_back(bsmMoisture(spectralName));
 
             int n_instancet = objEntity.objDistributions.size();
             objEntity.scales.resize(objEntity.objDistributions.size(), 1.0f);
@@ -2576,6 +2611,17 @@ bool Scene::createPrimObjScene(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
     {
         // 步骤 2：逐基元实体建体元；voxelizeFromObj 的实体走 OBJ 三角网体素化路径，其余按类型处理。
         auto &voxelEntity = scenexml.primEntities[kVoxelModel];
+        // 本实体新增网格的微波/主动传感器表面类别（按网格顺序；多出的网格取最后一个）。
+        const std::size_t firstMeshLink = voxellstio->m_meshio->meshLinks.size();
+        struct KindRecorder {
+            const PrimEntity& entity; MeshIO& meshio; std::size_t first;
+            ~KindRecorder() {
+                meshio.microwaveKinds.resize(first, -2);
+                for (std::size_t m = first; m < meshio.meshLinks.size(); ++m)
+                    meshio.microwaveKinds.push_back(entity.microwaveKinds.empty() ? -2
+                        : entity.microwaveKinds[std::min(m - first, entity.microwaveKinds.size() - 1)]);
+            }
+        } recordKinds{voxelEntity, *voxellstio->m_meshio, firstMeshLink};
 
         if (voxelEntity.voxelizeFromObj) {
             createObjFilledVoxels(this, voxelEntity, nanoBuilder, voxellstio,
@@ -2642,8 +2688,20 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
 
 
     // 步骤 1：生成形状网格并转为 XZY 轴序，登记为新的 primMesh（meshId = 当前 n_modelmesh）。
+    // A5-6：不支持的形状类型或零尺寸生成的空网格不注册进 primMeshes（避免空 BLAS 崩溃），告警后跳过该实体。
+    if (shape.shapetype != ShapeType::CUBE && shape.shapetype != ShapeType::ELLIPSOID) {
+        std::cerr << "stream-engine: warning: primitive crown \"" << modelName
+                  << "\" uses unsupported shape type " << static_cast<int>(shape.shapetype)
+                  << " (only 0=CUBE, 1=ELLIPSOID supported); skipped\n";
+        return true;
+    }
     PrimMesh currentVoxelModelXYZ1;
     currentVoxelModelXYZ1 = loader.createTriEntity(shape, modelio->stepsize_surface);
+    if (currentVoxelModelXYZ1.vertices.empty() || currentVoxelModelXYZ1.indices.empty()) {
+        std::cerr << "stream-engine: warning: primitive crown \"" << modelName
+                  << "\" produced an empty mesh (check non-positive dimensions); skipped\n";
+        return true;
+    }
     PrimMesh currentVoxelModel1 = XYZ2XZY(currentVoxelModelXYZ1, 0); // (1,1,0) => (1,0,1) with  height = 0
 
     // bool a = loader.outputPrimMesh("D:/data/field_data/Sim_homo_LAI_0.0_timeSeries/crown.obj", currentVoxelModel1);
@@ -2844,19 +2902,27 @@ bool Scene::createPrimObj_Crowns(PrimEntity & voxelEntity,nanovdb::GridBuilder<i
     }
 
     // 步骤 2：逐行建形状：校验字段 → 生成网格 → 登记 MeshLink → 放置实例并写体元。
+    // A5-6（健壮优先）：非法形状类型（仅 0/1 支持）或非正尺寸/空网格的行跳过并计数告警，不再整次中止或注册空 BLAS。
+    size_t skippedInvalidShapes = 0;
     for (size_t k = 0; k < shapeRows.size(); k++) {
         const auto& row = shapeRows[k];
 
-        if (!std::isfinite(row[0]) || row[0] < 0.0f || row[0] > 2.0f)
-            throw std::runtime_error("Crown shape type must be 0, 1 or 2: " + voxelEntity.shapefile);
-        if (!(row[1] >= 0.0f) || !(row[2] >= 0.0f) || !(row[3] >= 0.0f) ||
-            !std::isfinite(row[1]) || !std::isfinite(row[2]) || !std::isfinite(row[3]))
-            throw std::runtime_error("Crown shape height/width/length must be finite and non-negative: " + voxelEntity.shapefile);
-        Shape shape = Shape{ShapeType(static_cast<int>(row[0])), row[1], row[2], row[3], {row[4], row[5], row[6]}};
+        const int shapeTypeInt = std::isfinite(row[0]) ? static_cast<int>(row[0]) : -1;
+        if (!std::isfinite(row[0]) || (shapeTypeInt != 0 && shapeTypeInt != 1) ||
+            !(row[1] > 0.0f) || !(row[2] > 0.0f) || !(row[3] > 0.0f) ||
+            !std::isfinite(row[1]) || !std::isfinite(row[2]) || !std::isfinite(row[3])) {
+            ++skippedInvalidShapes;
+            continue;
+        }
+        Shape shape = Shape{ShapeType(shapeTypeInt), row[1], row[2], row[3], {row[4], row[5], row[6]}};
 
 
         PrimMesh currentVoxelModelXYZ1;
         currentVoxelModelXYZ1 = loader.createTriEntity(shape, modelio->stepsize_surface);
+        if (currentVoxelModelXYZ1.vertices.empty() || currentVoxelModelXYZ1.indices.empty()) {
+            ++skippedInvalidShapes;
+            continue;
+        }
         // mark = 1：轴序转换时同时保留逐体元的 isValids / faceIds（单形状版本用 mark = 0）。
         PrimMesh currentVoxelModel1 = XYZ2XZY(currentVoxelModelXYZ1, 1); // (1,1,0) => (1,0,1) with  height = 0
         currentVoxelModel1.meshId = n_modelmesh;
@@ -2962,6 +3028,11 @@ bool Scene::createPrimObj_Crowns(PrimEntity & voxelEntity,nanovdb::GridBuilder<i
             // float tt = acc.getValue(nanovdb::Coord(24, 0, 24));
         }
         n_modelmesh++;
+    }
+    if (skippedInvalidShapes > 0) {
+        std::cerr << "stream-engine: warning: skipped " << skippedInvalidShapes
+                  << " crown shape row(s) with unsupported type or non-positive/empty geometry in "
+                  << voxelEntity.shapefile << '\n';
     }
     return true;
 }
@@ -3240,12 +3311,20 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     ///-------------------------------------
 
     VoxelDesigner loader;
-    // 步骤 2：生成背景网格：有 DEM 文件时按 DEM 建高程体元面，否则建平面背景；再转为 XZY 轴序。
+    // 步骤 2：生成背景网格：有 DEM 文件时按 DEM 建高程体元面，否则按与 voxelSize_XZY 一致的整数格数建平面背景；再转为 XZY 轴序。
     PrimMesh bgModelXYZ;
     if ((background.isDEM == true) && (background.DEMFile != "")) {
         bgModelXYZ = createVoxelDemBackground(background, modelio->stepsize_surface);
     } else {
-        bgModelXYZ = loader.createTriBackground(modelio->sceneSize_XYZ.x, modelio->sceneSize_XYZ.y, background.stepsize_surface);
+        // A5-2：使用与 voxelSize_XZY 相同的整数格数，避免非整除或浮点误差多出一圈越域地面体元。
+        if (std::abs(modelio->sceneSize_XYZ.x - modelio->voxelSize_XZY.x * background.stepsize_surface) > 1.0e-4f ||
+            std::abs(modelio->sceneSize_XYZ.y - modelio->voxelSize_XZY.z * background.stepsize_surface) > 1.0e-4f) {
+            std::cerr << "stream-engine: warning: scene size (" << modelio->sceneSize_XYZ.x << " x "
+                      << modelio->sceneSize_XYZ.y << " m) is not an exact multiple of stepsize "
+                      << background.stepsize_surface << " m; truncated to "
+                      << modelio->voxelSize_XZY.x << " x " << modelio->voxelSize_XZY.z << " cells\n";
+        }
+        bgModelXYZ = loader.createTriBackgroundGrid(modelio->voxelSize_XZY.x, modelio->voxelSize_XZY.z);
     }
 
 
@@ -3317,9 +3396,14 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     //--------------------------------------------
     // background voxelLink
     //--------------------------------------------
-    // 步骤 4：背景体元写入 NanoVDB（仅写尚未占用的格）；每格一个 VoxelLink，faceId = 5。
+    // 步骤 4：背景体元写入 NanoVDB（仅写尚未占用且水平坐标在 [0, voxelSize_XZY) 内的格）；每格一个 VoxelLink，faceId = 5。
     for (int kvoxel = 0; kvoxel < bgModel.voxelIds.size(); kvoxel++) {
         glm::ivec3 voxelId = glm::ivec3(bgModel.voxelIds[kvoxel]);// + nvmath::vec3i(bgShift);
+        // A5-2 兜底：拒绝水平越域背景体元进入 NanoVDB（平面背景 y=-1 合法，仅校验水平 x/z）。
+        if (voxelId.x < 0 || voxelId.x >= modelio->voxelSize_XZY.x ||
+            voxelId.z < 0 || voxelId.z >= modelio->voxelSize_XZY.z) {
+            continue;
+        }
         int test = acc.getValue(nanovdb::Coord(voxelId.x, voxelId.y, voxelId.z)); //(1,0,1)
 
         if (test < 0) {
@@ -3340,16 +3424,10 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     n_modelmesh++;
 
 
-    // 步骤 5：读取地表叶面积密度 LAD 栅格（读失败或为空则抛异常）；未启用时放入单个 0 占位。
-    if(background.isLad==true){
-        // read lad tif
-        int width = 0,height = 0, nband = 1;
-        if (Utils::readImageinout1(background.ladfile,surfio->lads,width, height,nband) == 0 ||
-            surfio->lads.empty())
-            throw std::runtime_error("Cannot read LAD image: " + background.ladfile);
-    }else{
-        surfio->lads.emplace_back(0);
-    }
+    // 步骤 5：2026-12-15：LAD 栅格（background.isLad / ladfile）改由三维栅格参数统一处理（surface_raster.h：重采样、
+    //   nodata 回落，写逐体元 leafDensity，GPU 与原生 CPU 同一路径），这里不再读入（原路径从未接通，读失败会中止）；
+    //   着色器的 lads 缓冲只放单个 0 占位（setting.islad 恒为 0）。
+    surfio->lads.emplace_back(0);
 
     /// ------------------------------------
     ///  Divided  Background, Need to be provided
@@ -3398,6 +3476,17 @@ bool Scene::createPrimObjScene(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
     {
         // 步骤 2：逐基元实体建体元；voxelizeFromObj 的实体走 OBJ 三角网体素化路径，其余按类型处理。
         auto &voxelEntity = scenexml.primEntities[kVoxelModel];
+        // 本实体新增网格的微波/主动传感器表面类别（按网格顺序；多出的网格取最后一个）。
+        const std::size_t firstMeshLink = voxellstio->m_meshio->meshLinks.size();
+        struct KindRecorder {
+            const PrimEntity& entity; MeshIO& meshio; std::size_t first;
+            ~KindRecorder() {
+                meshio.microwaveKinds.resize(first, -2);
+                for (std::size_t m = first; m < meshio.meshLinks.size(); ++m)
+                    meshio.microwaveKinds.push_back(entity.microwaveKinds.empty() ? -2
+                        : entity.microwaveKinds[std::min(m - first, entity.microwaveKinds.size() - 1)]);
+            }
+        } recordKinds{voxelEntity, *voxellstio->m_meshio, firstMeshLink};
 
         if (voxelEntity.voxelizeFromObj) {
             createObjFilledVoxels(this, voxelEntity, nanoBuilder, voxellstio,
@@ -3458,8 +3547,20 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
 
 
     // 步骤 1：生成形状网格并转为 XZY 轴序，登记为新的 primMesh 与 MeshLink（绑定缺失的规则同 VoxelEB）。
+    // A5-6：不支持的形状类型或零尺寸生成的空网格不注册进 primMeshes（避免空 BLAS 崩溃），告警后跳过该实体。
+    if (shape.shapetype != ShapeType::CUBE && shape.shapetype != ShapeType::ELLIPSOID) {
+        std::cerr << "stream-engine: warning: primitive crown \"" << modelName
+                  << "\" uses unsupported shape type " << static_cast<int>(shape.shapetype)
+                  << " (only 0=CUBE, 1=ELLIPSOID supported); skipped\n";
+        return true;
+    }
     PrimMesh currentVoxelModelXYZ1;
     currentVoxelModelXYZ1 = loader.createTriEntity(shape, modelio->stepsize_surface);
+    if (currentVoxelModelXYZ1.vertices.empty() || currentVoxelModelXYZ1.indices.empty()) {
+        std::cerr << "stream-engine: warning: primitive crown \"" << modelName
+                  << "\" produced an empty mesh (check non-positive dimensions); skipped\n";
+        return true;
+    }
     PrimMesh currentVoxelModel1 = XYZ2XZY(currentVoxelModelXYZ1, 0); // (1,1,0) => (1,0,1) with  height = 0
     currentVoxelModel1.meshId = n_modelmesh;
     meshio->primMeshes.emplace_back(currentVoxelModel1); //xzy
@@ -3648,19 +3749,27 @@ bool Scene::createPrimObj_Crowns(PrimEntity & voxelEntity,nanovdb::GridBuilder<i
     }
 
     // 步骤 2：逐行建形状：校验字段 → 生成网格 → 登记 MeshLink → 放置实例并写体元。
+    // A5-6（健壮优先）：非法形状类型（仅 0/1 支持）或非正尺寸/空网格的行跳过并计数告警，不再整次中止或注册空 BLAS。
+    size_t skippedInvalidShapes = 0;
     for (size_t k = 0; k < shapeRows.size(); k++) {
         const auto& row = shapeRows[k];
 
-        if (!std::isfinite(row[0]) || row[0] < 0.0f || row[0] > 2.0f)
-            throw std::runtime_error("Crown shape type must be 0, 1 or 2: " + voxelEntity.shapefile);
-        if (!(row[1] >= 0.0f) || !(row[2] >= 0.0f) || !(row[3] >= 0.0f) ||
-            !std::isfinite(row[1]) || !std::isfinite(row[2]) || !std::isfinite(row[3]))
-            throw std::runtime_error("Crown shape height/width/length must be finite and non-negative: " + voxelEntity.shapefile);
-        Shape shape = Shape{ShapeType(static_cast<int>(row[0])), row[1], row[2], row[3], {row[4], row[5], row[6]}};
+        const int shapeTypeInt = std::isfinite(row[0]) ? static_cast<int>(row[0]) : -1;
+        if (!std::isfinite(row[0]) || (shapeTypeInt != 0 && shapeTypeInt != 1) ||
+            !(row[1] > 0.0f) || !(row[2] > 0.0f) || !(row[3] > 0.0f) ||
+            !std::isfinite(row[1]) || !std::isfinite(row[2]) || !std::isfinite(row[3])) {
+            ++skippedInvalidShapes;
+            continue;
+        }
+        Shape shape = Shape{ShapeType(shapeTypeInt), row[1], row[2], row[3], {row[4], row[5], row[6]}};
 
 
         PrimMesh currentVoxelModelXYZ1;
         currentVoxelModelXYZ1 = loader.createTriEntity(shape, modelio->stepsize_surface);
+        if (currentVoxelModelXYZ1.vertices.empty() || currentVoxelModelXYZ1.indices.empty()) {
+            ++skippedInvalidShapes;
+            continue;
+        }
         PrimMesh currentVoxelModel1 = XYZ2XZY(currentVoxelModelXYZ1, 1); // (1,1,0) => (1,0,1) with  height = 0
         currentVoxelModel1.meshId = n_modelmesh;
         meshio->primMeshes.emplace_back(currentVoxelModel1); //xzy
@@ -3767,6 +3876,11 @@ bool Scene::createPrimObj_Crowns(PrimEntity & voxelEntity,nanovdb::GridBuilder<i
             // float tt = acc.getValue(nanovdb::Coord(24, 0, 24));
         }
         n_modelmesh++;
+    }
+    if (skippedInvalidShapes > 0) {
+        std::cerr << "stream-engine: warning: skipped " << skippedInvalidShapes
+                  << " crown shape row(s) with unsupported type or non-positive/empty geometry in "
+                  << voxelEntity.shapefile << '\n';
     }
     return true;
 }
@@ -4024,12 +4138,20 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     ///-------------------------------------
 
     VoxelDesigner loader;
-    // 步骤 2：生成背景网格：有 DEM 文件时按 DEM 建高程体元面，否则建平面背景；再转为 XZY 轴序。
+    // 步骤 2：生成背景网格：有 DEM 文件时按 DEM 建高程体元面，否则按与 voxelSize_XZY 一致的整数格数建平面背景；再转为 XZY 轴序。
     PrimMesh bgModelXYZ;
     if ((background.isDEM == true) && (background.DEMFile != "")) {
         bgModelXYZ = createVoxelDemBackground(background, modelio->stepsize_surface);
     } else {
-        bgModelXYZ = loader.createTriBackground(modelio->sceneSize_XYZ.x, modelio->sceneSize_XYZ.y, background.stepsize_surface);
+        // A5-2：使用与 voxelSize_XZY 相同的整数格数，避免非整除或浮点误差多出一圈越域地面体元。
+        if (std::abs(modelio->sceneSize_XYZ.x - modelio->voxelSize_XZY.x * background.stepsize_surface) > 1.0e-4f ||
+            std::abs(modelio->sceneSize_XYZ.y - modelio->voxelSize_XZY.z * background.stepsize_surface) > 1.0e-4f) {
+            std::cerr << "stream-engine: warning: scene size (" << modelio->sceneSize_XYZ.x << " x "
+                      << modelio->sceneSize_XYZ.y << " m) is not an exact multiple of stepsize "
+                      << background.stepsize_surface << " m; truncated to "
+                      << modelio->voxelSize_XZY.x << " x " << modelio->voxelSize_XZY.z << " cells\n";
+        }
+        bgModelXYZ = loader.createTriBackgroundGrid(modelio->voxelSize_XZY.x, modelio->voxelSize_XZY.z);
     }
 
 
@@ -4100,9 +4222,14 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     //--------------------------------------------
     // background voxelLink
     //--------------------------------------------
-    // 步骤 4：背景体元写入 NanoVDB（仅写尚未占用的格）；每格一个 VoxelLink，faceId = 5。
+    // 步骤 4：背景体元写入 NanoVDB（仅写尚未占用且水平坐标在 [0, voxelSize_XZY) 内的格）；每格一个 VoxelLink，faceId = 5。
     for (int kvoxel = 0; kvoxel < bgModel.voxelIds.size(); kvoxel++) {
         glm::ivec3 voxelId = glm::ivec3(bgModel.voxelIds[kvoxel]);// + nvmath::vec3i(bgShift);
+        // A5-2 兜底：拒绝水平越域背景体元进入 NanoVDB（平面背景 y=-1 合法，仅校验水平 x/z）。
+        if (voxelId.x < 0 || voxelId.x >= modelio->voxelSize_XZY.x ||
+            voxelId.z < 0 || voxelId.z >= modelio->voxelSize_XZY.z) {
+            continue;
+        }
         int test = acc.getValue(nanovdb::Coord(voxelId.x, voxelId.y, voxelId.z)); //(1,0,1)
 
         if (test < 0) {
@@ -4123,16 +4250,10 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     n_modelmesh++;
 
 
-    // 步骤 5：读取地表叶面积密度 LAD 栅格（读失败或为空则抛异常）；未启用时放入单个 0 占位。
-    if(background.isLad==true){
-        // read lad tif
-        int width = 0,height = 0, nband = 1;
-        if (Utils::readImageinout1(background.ladfile,surfio->lads,width, height,nband) == 0 ||
-            surfio->lads.empty())
-            throw std::runtime_error("Cannot read LAD image: " + background.ladfile);
-    }else{
-        surfio->lads.emplace_back(0);
-    }
+    // 步骤 5：2026-12-15：LAD 栅格（background.isLad / ladfile）改由三维栅格参数统一处理（surface_raster.h：重采样、
+    //   nodata 回落，写逐体元 leafDensity，GPU 与原生 CPU 同一路径），这里不再读入（原路径从未接通，读失败会中止）；
+    //   着色器的 lads 缓冲只放单个 0 占位（setting.islad 恒为 0）。
+    surfio->lads.emplace_back(0);
 
     /// ------------------------------------
     ///  Divided  Background, Need to be provided

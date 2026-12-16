@@ -26,7 +26,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isUnifiedProject } from '../../src/renderer/src/project-unified.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from '../../src/renderer/src/energy-convergence.js'
-import { LSCT_DEFAULTS, METHOD_OPTIONS } from '../../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：反演缺省与界面同源
+import { LSCT_DEFAULTS, METHOD_OPTIONS, clampAtmosphereValue } from '../../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：反演缺省与界面同源；2026-12-15 大气范围同源
 // 2026-12-09 方法选项（决定 #1–#14）：temperature.energy / surface.urban[] 旧键与旧取值的别名转换（与界面同源）。
 import { streamEnergyMethods, streamUrbanMethods } from '../../src/renderer/src/method-options.js'
 import { createForcingRules, looksLikeMetadataPath } from './forcing.mjs'
@@ -34,9 +34,14 @@ import { createForcingRules, looksLikeMetadataPath } from './forcing.mjs'
 // STREAM 工程文件名；COMPONENT_KEYS/LABELS 为四组分温度（光照/阴影土壤、光照/阴影叶片）
 // 的键名与界面显示名；OVERPASS 为过境时刻的严格 ISO UTC 格式（秒可省略，必须以 Z 结尾）。
 export const PROJECT_FILE = 'stream-project.json'
-// 2026-12-08：逐像元植被参数（surface 下的栅格或常数字段），缺省按地类参数。
-export const VEGETATION_FIELDS = [['cab', '叶绿素 Cab（μg cm⁻²）'], ['cw', '等效水厚 Cw（cm）'], ['cdm', '干物质 Cdm（g cm⁻²）'],
-  ['leafN', '叶片结构参数 N'], ['vcmax', 'Vcmax25（μmol m⁻² s⁻¹）'], ['vegetationHeight', '植被（冠层）高度（m）']]
+// 2026-12-08：逐像元植被参数（surface 下的栅格或常数字段），缺省按地类参数；2026-12-14 补齐 PROSPECT-D car/anth。
+export const MAX_OPTICAL_BANDS = 512
+export const MAX_THERMAL_BANDS = 64
+export const MAX_MICROWAVE_BANDS = 64
+export const MAX_RADAR_BANDS = 64
+export const VEGETATION_FIELDS = [['cab', '叶绿素 Cab（μg cm⁻²）'], ['car', '类胡萝卜素 Car（μg cm⁻²）'], ['anth', '花青素 Anth（μg cm⁻²）'],
+  ['cw', '等效水厚 Cw（cm）'], ['cdm', '干物质 Cdm（g cm⁻²）'], ['leafN', '叶片结构参数 N'],
+  ['vcmax', 'Vcmax25（μmol m⁻² s⁻¹）'], ['vegetationHeight', '植被（冠层）高度（m）']]
 const SPLIT_WINDOW_FIELDS = [
   ['btShort', '短波段亮温', false], ['btLong', '长波段亮温', false],
   ['waterVapour', '柱水汽', true], ['vza', '观测天顶角', true], ['mask', '云/无效掩膜', false]
@@ -235,10 +240,14 @@ function filePaths(scene) {
     .flatMap((item) => [item?.value, item?.vza, item?.vaa])
   const viewFields = (Array.isArray(scene.assimilation?.views) ? scene.assimilation.views : []).flatMap((item) => [item?.vza, item?.vaa])
   const terrain = scene.surface?.terrain
+  const mw = scene.microwave
+  const mwFields = mw && typeof mw === 'object' ? [mw.clayFraction, mw.clay_fraction, mw.roughnessRmsMm, mw.roughness_rms_mm, mw.correlationLengthMm, mw.correlation_length_mm] : []
+  const rd = scene.radar
+  const rdFields = rd && typeof rd === 'object' ? [rd.roughnessRmsMm, rd.roughness_rms_mm] : []
   const fields = [...Object.values(scene.surface || {}), terrain?.slope, terrain?.aspect, terrain?.density, ...Object.values(scene.view || {}),
     ...COMPONENT_KEYS.map((key) => scene.temperature?.components?.[key]), ...observationFields, inversion.mask, ...viewFields,
     ...[...SPLIT_WINDOW_FIELDS, ...SPLIT_WINDOW_EMISSIVITY].filter(([key]) => key !== 'mask').map(([key]) => inversion[key]),
-    ...SPLIT_WINDOW_TIRT.map(([key]) => inversion.tirt?.[key]), inversion.laiMask, scene.skyLongwave]
+    ...SPLIT_WINDOW_TIRT.map(([key]) => inversion.tirt?.[key]), inversion.laiMask, scene.skyLongwave, ...mwFields, ...rdFields]
   return fields.filter((field) => field && typeof field === 'object' && String(field.file || '').trim())
 }
 
@@ -273,6 +282,8 @@ export function mapStreamScenePaths(scene, convert) {
   if (typeof scene.classTable === 'string' && scene.classTable.trim()) scene.classTable = convert(scene.classTable)
   else if (scene.classTable && typeof scene.classTable === 'object' && String(scene.classTable.file || '').trim())
     scene.classTable.file = convert(scene.classTable.file)
+  if (scene.atmosphere && typeof scene.atmosphere === 'object' && String(scene.atmosphere.lutFile || '').trim())
+    scene.atmosphere.lutFile = convert(scene.atmosphere.lutFile)
   if (String(scene.outputRoot || '').trim()) scene.outputRoot = convert(scene.outputRoot, 'output')
   return scene
 }
@@ -280,7 +291,8 @@ export function mapStreamScenePaths(scene, convert) {
 // 模块：STREAM 工程存取与引擎配置生成的工厂。注入主机路径换算 normalizeHostPath 和
 // Windows 路径显示 windowsPath；内部包含工程读写（readProjectFile/saveProjectFile）、
 // 各输入块校验与组装（inputField/bands/buildInversion 等）以及运行配置生成。
-export function createProjectStore({ normalizeHostPath, windowsPath, forcingDirectories = () => [] }) {
+// 2026-12-15：projectAssetPath 由 server.mjs 注入（资源路径解析规则只此一份）。
+export function createProjectStore({ normalizeHostPath, windowsPath, forcingDirectories = () => [], projectAssetPath = null }) {
   const forcingRules = createForcingRules({ normalizeHostPath, windowsPath })
   const readDocument = (path) => {
     try { return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) } catch { return null }
@@ -400,12 +412,11 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     return Object.keys(result).length ? result : undefined
   }
 
-  // 作用：校验并规整波段列表（最多 64 个）。center 须在 [low, high]，fwhm 在 [0, high−low]。
-  // 名称中的逗号、花括号、换行替换为空格（避免破坏下游文本参数），截断到 40 字符。
-  // 热红外额外要求 fwhm ≤ 2·(center − 0.1)（μm），即波段下沿不低于 0.1 μm（待核对来源）。
-  function bands(list, label, low, high) {
+  // 作用：校验并规整波段列表（光学最多 512 个、400–2500 nm；热红外最多 64 个、3–20 μm）。
+  // 光学波段支持可选实测光谱响应曲线 srf（[[wl_nm, weight], ...] 或 {wavelengths, weights}）。
+  function bands(list, label, low, high, maxCount = MAX_THERMAL_BANDS) {
     if (!Array.isArray(list)) return []
-    if (list.length > 64) throw new Error(`${label}波段不能超过 64 个`)
+    if (list.length > maxCount) throw new Error(`${label}波段不能超过 ${maxCount} 个`)
     return list.map((item, index) => {
       const name = String(item?.name || `B${index + 1}`).replace(/[,{}\r\n]/g, ' ').trim().slice(0, 40) || `B${index + 1}`
       const blank = (value) => typeof value === 'string' && value.trim() === ''
@@ -414,8 +425,35 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       if (!Number.isFinite(center) || center < low || center > high) throw new Error(`${label}波段 ${name} 的中心波长须在 ${low}–${high} 之间`)
       if (!Number.isFinite(fwhm) || fwhm < 0 || fwhm > (high - low)) throw new Error(`${label}波段 ${name} 的带宽无效`)
       if (label === '热红外' && fwhm > 2 * (center - 0.1)) throw new Error(`${label}波段 ${name} 的带宽不能超过 ${Number((2 * (center - 0.1)).toFixed(3))} μm`)
-      return { name, center, fwhm }
+      const out = { name, center, fwhm }
+      // 2026-12-15：srf 结构校验（[[波长nm, 权重], ...] 或 {wavelengths, weights}；有限数、至少 2 点、权重非负且不全为 0），
+      //   不合格时报校验错误给前端，而不是原样透传给引擎。
+      if (label === '光学' && item?.srf) out.srf = validSrf(item.srf, name)
+      return out
     })
+  }
+
+  // 作用：校验光学波段的光谱响应曲线 srf，返回原样结构（数值转为 Number）。
+  function validSrf(srf, name) {
+    const problem = (text) => new Error(`光学波段 ${name} 的光谱响应曲线 srf ${text}`)
+    let pairs
+    if (Array.isArray(srf)) {
+      pairs = srf.map((point) => {
+        if (!Array.isArray(point) || point.length < 2) throw problem('每项须为 [波长nm, 权重]')
+        return [point[0], point[1]]
+      })
+    } else if (srf && typeof srf === 'object' && Array.isArray(srf.wavelengths) && Array.isArray(srf.weights)) {
+      if (srf.wavelengths.length !== srf.weights.length) throw problem('的 wavelengths 与 weights 长度须相同')
+      pairs = srf.wavelengths.map((wavelength, index) => [wavelength, srf.weights[index]])
+    } else throw problem('须为 [[波长nm, 权重], ...] 或 {wavelengths, weights}')
+    const numeric = (value) => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value))
+    if (pairs.length < 2) throw problem('至少需要 2 个点')
+    if (!pairs.every(([wavelength, weight]) => numeric(wavelength) && numeric(weight))) throw problem('含非数值或非有限值')
+    const values = pairs.map(([wavelength, weight]) => [Number(wavelength), Number(weight)])
+    if (values.some(([wavelength]) => wavelength <= 0)) throw problem('的波长须为正数（nm）')
+    if (values.some(([, weight]) => weight < 0)) throw problem('的权重不能为负')
+    if (!values.some(([, weight]) => weight > 0)) throw problem('的权重不能全为 0')
+    return Array.isArray(srf) ? values : { ...srf, wavelengths: values.map(([wavelength]) => wavelength), weights: values.map(([, weight]) => weight) }
   }
 
   // 作用：要求 value 是已存在文件的绝对路径，返回 Windows 形式路径，否则抛出带 label 的错误。
@@ -611,11 +649,24 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       scene.temperature.energy = streamEnergyMethods(scene.temperature.energy, warn)
     const energy = scene.temperature?.energy
     if (energy && typeof energy === 'object' && !Array.isArray(energy)) {
+      const stressPairKeys = ['stressWiltingWetness', 'stressCriticalWetness']
       for (const key of ENERGY_KEYS) {
-        if (!(key in energy)) continue
+        if (!(key in energy) || stressPairKeys.includes(key)) continue
         try { validateEnergy({ [key]: energy[key] }) } catch (error) {
           warn(`temperature.energy.${error.message}，已忽略并使用缺省值`)
           delete energy[key]
+        }
+      }
+      // stressWiltingWetness 与 stressCriticalWetness 互为上下界约束，必须成对校验；
+      // 否则合法组合（如 0.7 / 0.9）在单键校验时会与另一方缺省（0.6 / 0.2）比较而被误删。
+      if ('stressWiltingWetness' in energy || 'stressCriticalWetness' in energy) {
+        const pair = {}
+        if ('stressWiltingWetness' in energy) pair.stressWiltingWetness = energy.stressWiltingWetness
+        if ('stressCriticalWetness' in energy) pair.stressCriticalWetness = energy.stressCriticalWetness
+        try { validateEnergy(pair) } catch (error) {
+          warn(`temperature.energy.${error.message}，已忽略并使用缺省值`)
+          delete energy.stressWiltingWetness
+          delete energy.stressCriticalWetness
         }
       }
       if (scene.temperature?.mode === 'rt' && hasNumber(energy.diffuseFraction) && !(Number(energy.diffuseFraction) >= 0 && Number(energy.diffuseFraction) <= 1)) {
@@ -775,6 +826,32 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       if (typeof classTable === 'string') delete scene.classTable
       else delete classTable.file
     }
+    // 2026-12-15：PROSPECT-D 色素别名 surface.cca / surface.cant（引擎也接受）归一化为 car / anth 再转发；
+    //   两者都给时以 car / anth 为准并提示。
+    if (scene.surface && typeof scene.surface === 'object') {
+      for (const [alias, key] of [['cca', 'car'], ['cant', 'anth']]) {
+        if (!(alias in scene.surface)) continue
+        if (scene.surface[key] === undefined || scene.surface[key] === null || scene.surface[key] === '') scene.surface[key] = scene.surface[alias]
+        else warn(`surface.${alias} 与 surface.${key} 同时给出，已按 surface.${key} 计算（${alias} 是 ${key} 的别名）`)
+        delete scene.surface[alias]
+      }
+    }
+    // 2026-12-15：大气查找表 lutFile 相对路径按工程目录解析，再回落资源根 assets，.csv 不存在时回落同名 .bin
+    //   （与 server.mjs projectAssetPath 同一规则，注入复用）；仍找不到时忽略并写 warning（引擎用内置大气）。
+    const atmosphere = scene.atmosphere
+    if (atmosphere && typeof atmosphere === 'object' && atmosphere.enabled && !blank(atmosphere.lutFile)) {
+      const raw = String(atmosphere.lutFile).trim().replace(/^"|"$/g, '')
+      const baseDir = blank(scene.projectPath) ? '' : dirname(resolve(normalizeHostPath(String(scene.projectPath).trim())))
+      let resolved = ''
+      try {
+        resolved = projectAssetPath ? projectAssetPath(raw, baseDir || process.cwd()) : (isAbsolute(normalizeHostPath(raw)) ? resolve(normalizeHostPath(raw)) : '')
+      } catch { resolved = '' }
+      if (resolved && usable(resolved)) atmosphere.lutFile = windowsPath(resolve(resolved))
+      else {
+        warn(`大气查找表 atmosphere.lutFile 找不到（${raw}${baseDir ? `，按工程目录 ${windowsPath(baseDir)} 与资源库 assets 查找` : ''}），已忽略，使用内置大气参数`)
+        delete atmosphere.lutFile
+      }
+    }
     return { scene, warnings }
   }
 
@@ -803,14 +880,97 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     const opticalRetrieval = laiRetrieval || target === 'cab'
     const opticalEnabled = opticalRetrieval || Boolean(scene.optical?.enabled)
     const thermalEnabled = !opticalRetrieval && Boolean(scene.thermal?.enabled)
+    const microwaveEnabled = !opticalRetrieval && Boolean(scene.microwave?.enabled)
+    const radarEnabled = !opticalRetrieval && Boolean(scene.radar?.enabled)
     const assimilation = assimilationKind(scene)
     if (opticalRetrieval && assimilation !== 'none') throw new Error('光学反演和同化请分开运行')
     // The standalone LST / LSCT retrieval stays engine-accessible but is not combined with assimilation.
     // 2026-12-01: sanitizeScene already dropped the retrieval (with a warning) when both were requested.
     const inversionTarget = assimilation === 'none' && ['lst', 'lsct'].includes(scene.inversion?.target) ? scene.inversion.target : 'none'
-    if (!opticalEnabled && !thermalEnabled && inversionTarget === 'none' && assimilation === 'none') throw new Error('请至少启用光学、热红外模拟或同化')
-    const opticalBands = opticalEnabled ? bands(scene.optical?.bands, '光学', 400, 2400) : []
-    const thermalBands = thermalEnabled ? bands(scene.thermal?.bands, '热红外', 3, 20) : []
+    if (!opticalEnabled && !thermalEnabled && !microwaveEnabled && !radarEnabled && inversionTarget === 'none' && assimilation === 'none') throw new Error('请至少启用光学、热红外模拟或同化')
+    const opticalBands = opticalEnabled ? bands(scene.optical?.bands, '光学', 400, 2500, MAX_OPTICAL_BANDS) : []
+    const thermalBands = thermalEnabled ? bands(scene.thermal?.bands, '热红外', 3, 20, MAX_THERMAL_BANDS) : []
+    const microwaveSection = (() => {
+      if (!microwaveEnabled) return null
+      const mw = scene.microwave || {}
+      const list = Array.isArray(mw.bands) ? mw.bands : []
+      // 没有显式 bands 时透传传感器预设 preset（预设表在引擎 microwave_presets.h 唯一定义；缺省/未知由引擎回退并写 warning）。
+      if (list.length > MAX_MICROWAVE_BANDS) throw new Error(`微波波段不能超过 ${MAX_MICROWAVE_BANDS} 个`)
+      const out = { enabled: true }
+      if (!list.length && typeof mw.preset === 'string' && mw.preset.trim()) out.preset = mw.preset.trim()
+      for (const [key, alias, label] of [
+        ['clayFraction', 'clay_fraction', '微波土壤黏粒比例'],
+        ['roughnessRmsMm', 'roughness_rms_mm', '微波粗糙度 RMS（mm）'],
+        ['correlationLengthMm', 'correlation_length_mm', '微波相关长度（mm）']
+      ]) {
+        const raw = mw[key] ?? mw[alias]
+        if (raw === undefined || raw === null || raw === '') continue
+        if (typeof raw === 'object') {
+          const field = inputField(raw, label)
+          if (field) out[key] = field
+        } else if (hasNumber(raw)) out[key] = Number(raw)
+      }
+      for (const [key, alias] of [['omega', null], ['bFactor', 'b_factor'], ['vwcPerLai', 'vwc_per_lai'], ['maxVwc', 'max_vwc'],
+        ['waterWindMs', 'water_wind_ms'], ['waterSalinityPsu', 'water_salinity_psu']]) {
+        const raw = mw[key] ?? (alias ? mw[alias] : undefined)
+        if (hasNumber(raw)) out[key] = Number(raw)
+      }
+      out.bands = list.map((item, index) => {
+        const name = String(item?.name || `MW${index + 1}`).trim() || `MW${index + 1}`
+        const freq = Number(item?.frequencyGHz ?? item?.center_frequency_ghz ?? item?.center ?? item?.frequency)
+        if (!Number.isFinite(freq) || freq < 0.5 || freq > 100) throw new Error(`微波波段 ${name} 的中心频率须在 0.5–100 GHz`)
+        const entry = { name, frequencyGHz: freq }
+        for (const [key, alias] of [
+          ['clayFraction', 'clay_fraction'], ['roughnessRmsMm', 'roughness_rms_mm'],
+          ['correlationLengthMm', 'correlation_length_mm'], ['omega', null],
+          ['bFactor', 'b_factor'], ['vwcPerLai', 'vwc_per_lai'], ['maxVwc', 'max_vwc'], ['q', null]
+        ]) {
+          const raw = item?.[key] ?? (alias ? item?.[alias] : undefined)
+          if (hasNumber(raw)) entry[key] = Number(raw)
+        }
+        return entry
+      })
+      return out
+    })()
+    const radarSection = (() => {
+      if (!radarEnabled) return null
+      const rd = scene.radar || {}
+      const list = Array.isArray(rd.bands) ? rd.bands : []
+      if (list.length > MAX_RADAR_BANDS) throw new Error(`主动微波波段不能超过 ${MAX_RADAR_BANDS} 个`)
+      const out = { enabled: true }
+      if (!list.length && typeof rd.preset === 'string' && rd.preset.trim()) out.preset = rd.preset.trim()
+      const rawRms = rd.roughnessRmsMm ?? rd.roughness_rms_mm
+      if (rawRms !== undefined && rawRms !== null && rawRms !== '') {
+        if (typeof rawRms === 'object') {
+          const field = inputField(rawRms, '主动微波粗糙度 RMS（mm）')
+          if (field) out.roughnessRmsMm = field
+        } else if (hasNumber(rawRms)) out.roughnessRmsMm = Number(rawRms)
+      }
+      for (const [key, alias] of [
+        ['wcmACo', 'wcm_a_co'], ['wcmACross', 'wcm_a_cross'], ['wcmB', 'wcm_b'],
+        ['vwcPerLai', 'vwc_per_lai'], ['maxVwc', 'max_vwc'], ['waterWindMs', 'water_wind_ms'],
+        ['waterSalinityPsu', 'water_salinity_psu'], ['looks', null]
+      ]) {
+        const raw = rd[key] ?? (alias ? rd[alias] : undefined)
+        if (hasNumber(raw)) out[key] = Number(raw)
+      }
+      out.bands = list.map((item, index) => {
+        const name = String(item?.name || `SAR${index + 1}`).trim() || `SAR${index + 1}`
+        const freq = Number(item?.frequencyGHz ?? item?.center_frequency_ghz ?? item?.center ?? item?.frequency)
+        // 2026-12-15：上限 40 → 100 GHz，与引擎 radar.h kRadarFreqMaxGHz 一致（>40 GHz 为外推，引擎写 warning）。
+        if (!Number.isFinite(freq) || freq < 0.3 || freq > 100) throw new Error(`主动微波波段 ${name} 的中心频率须在 0.3–100 GHz`)
+        const entry = { name, frequencyGHz: freq }
+        for (const [key, alias] of [
+          ['roughnessRmsMm', 'roughness_rms_mm'], ['wcmACo', 'wcm_a_co'], ['wcmACross', 'wcm_a_cross'],
+          ['wcmB', 'wcm_b'], ['vwcPerLai', 'vwc_per_lai'], ['maxVwc', 'max_vwc'], ['waterWindMs', 'water_wind_ms']
+        ]) {
+          const raw = item?.[key] ?? (alias ? item?.[alias] : undefined)
+          if (hasNumber(raw)) entry[key] = Number(raw)
+        }
+        return entry
+      })
+      return out
+    })()
     if (opticalRetrieval && opticalBands.length < 2) throw new Error('反演至少需要两个光学波段')
     if (target === 'cab' && !opticalBands.some(band => band.center >= 500 && band.center <= 750))
       throw new Error('叶绿素反演至少需要一个 500–750 nm 光学波段')
@@ -1057,8 +1217,8 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       // RT：组分温度（K）。source 为 'package' 时用 4 波段 components.tif，否则四个组分逐项给出
       // （常数或栅格）。不需要热红外成像、反演或同化时不要求组分温度。
       const components = {}
-      // LSCT inversion and the RT assimilation need the component temperatures as background even without thermal imaging.
-      if (thermalEnabled || inversionTarget === 'lsct' || assimilation !== 'none') {
+      // LSCT inversion, microwave forward and the RT assimilation need the component temperatures even without thermal imaging.
+      if (thermalEnabled || microwaveEnabled || inversionTarget === 'lsct' || assimilation !== 'none') {
         const input = temperatureInput.components || {}
         // 组分温度常数按 K 校验（150–400 K）；见下列循环。
         if (input.source === 'package') components.file = existingFile(input.file, '组分温度文件（components.tif）')
@@ -1095,15 +1255,43 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
 
     // 步骤 6：汇总配置。threads 限制在 0–256 的整数（0 的含义由引擎决定，待核对）；
     // overpass 无秒时补 ':00'，保证引擎收到统一格式。
+    const opticalSection = {
+      enabled: opticalEnabled,
+      bands: opticalBands,
+      ...(typeof scene.optical?.nonVegetationSpectra === 'boolean' ? { nonVegetationSpectra: scene.optical.nonVegetationSpectra } : {}),
+      ...(typeof scene.optical?.terrainSlope === 'boolean' ? { terrainSlope: scene.optical.terrainSlope } : {})
+    }
     const config = {
       kind: 'stream-image-config', schemaVersion: 2,
       outputDir: windowsPath(outputDir), dataDir: windowsPath(dataDir),
       overpass: match[6] ? overpass : overpass.replace(/Z$/, ':00Z'),
       surface, view,
-      optical: { enabled: opticalEnabled, bands: opticalBands },
+      optical: opticalSection,
       thermal: { enabled: thermalEnabled, bands: thermalBands },
+      ...(microwaveSection ? { microwave: microwaveSection } : {}),
+      ...(radarSection ? { radar: radarSection } : {}),
       temperature,
       threads: Math.max(0, Math.min(256, Math.trunc(Number(scene.threads) || 0)))
+    }
+    if (scene.atmosphere && typeof scene.atmosphere === 'object' && scene.atmosphere.enabled) {
+      const atm = {
+        enabled: true,
+        model: String(scene.atmosphere.model || 'midlatitude-summer'),
+        aerosol: String(scene.atmosphere.aerosol || 'rural'),
+        // 2026-12-15：范围与缺省取共用 ATMOSPHERE_RANGES（clampAtmosphereValue，三维 / 像元同值）。
+        waterVapor: clampAtmosphereValue('waterVapor', scene.atmosphere.waterVapor),
+        visibility: clampAtmosphereValue('visibility', scene.atmosphere.visibility),
+        sensorAltitude: hasNumber(scene.atmosphere.sensorAltitude) ? Math.max(0, Number(scene.atmosphere.sensorAltitude)) : 705000
+      }
+      // 微波大气专有键（被动 TOA 亮温 / 主动双程衰减；不在界面体现）：只在配置里给出时原样透传，范围由引擎校验。
+      for (const key of ['surfaceTemperatureK', 'surfacePressureHpa', 'surfaceAltitudeM', 'cloudLiquidWater', 'cloudBaseKm', 'cloudTopKm']) {
+        if (hasNumber(scene.atmosphere[key])) atm[key] = Number(scene.atmosphere[key])
+      }
+      if (String(scene.atmosphere.lutFile || '').trim()) {
+        const lut = normalizeHostPath(String(scene.atmosphere.lutFile).trim().replace(/^"|"$/g, ''))
+        if (isAbsolute(lut) && existsSync(resolve(lut))) atm.lutFile = windowsPath(resolve(lut))
+      }
+      config.atmosphere = atm
     }
     // 2026-12-08：用户地类参数（写在引擎外：按地类码深度合并到内置 classes.json；不可用的条目由引擎跳过并标注）。
     const classTable = buildClassTable(scene.classTable)

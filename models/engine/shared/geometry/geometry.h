@@ -50,6 +50,9 @@ public:
     bool createGeometry(std::shared_ptr<FileIO> &fileio, std::shared_ptr<RaytracingIO> &modelio);
     void updateAngle(std::shared_ptr<RaytracingIO> &modelio, int kangle);
     void updateHostAngle(RaytracingIO& scene, int view);
+    // 作用：第 view 个观测角（kpos ≥ 0 时为第 kpos 个 UAV 航点）的主机端传感器与光源，不写 GPU 缓冲、不改 scene
+    //       （GPU 路径下 scene.sensor / scene.light 不随视角更新；供 CPU 微波渲染使用）。
+    std::pair<SensorMatrix, LightSet> hostView(const RaytracingIO& scene, int view, int kpos);
     void updateSensorPos(std::shared_ptr<RaytracingIO> &modelio, int kPos);
     void updateSensor(std::shared_ptr<RaytracingIO> &modelio, SensorMatrix &sensor);
     void updateLight(std::shared_ptr<RaytracingIO> &modelio, LightSet &light);

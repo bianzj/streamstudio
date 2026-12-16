@@ -15,6 +15,13 @@ struct Ray {
     Vector3 direction;
     double minimum = 0.0;
     double maximum = std::numeric_limits<double>::infinity();
+    // Voxel proxies use Vulkan's float relative coordinates, notably at shared
+    // edges. Other users retain the original double-precision intersection.
+    bool voxelCoordinates = false;
+    double relative(double coordinate, int axis) const {
+        const double delta = coordinate - origin[axis];
+        return voxelCoordinates ? static_cast<double>(static_cast<float>(delta)) : delta;
+    }
 };
 
 struct Triangle {

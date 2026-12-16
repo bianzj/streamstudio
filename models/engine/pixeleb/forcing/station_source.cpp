@@ -20,6 +20,7 @@
 // ==========================================================================
 
 #include "station_source.h"
+#include "../../shared/imaging/physics/pixel_kernels.h"
 
 #include "forcing_resample.h"
 #include "../../shared/io/utc.h"
@@ -324,7 +325,11 @@ StationSource::StationSource(const ForcingMetadata& metadata, const std::vector<
     double firstTime = std::numeric_limits<double>::infinity();
     for (const auto& station : stations_) for (const auto& item : station.channels) if (!item.second.times.empty()) firstTime = std::min(firstTime, item.second.times.front());
     if (std::isfinite(firstTime)) { int y; unsigned mo, d; civilFromDays(static_cast<int64_t>(std::floor(firstTime / 24.0)), y, mo, d); year_ = y; }
-    if (!anyElevation_ && meta_.pressureType != "surface")
+    // A11-2 残留（2026-12-14）：原来对 seaLevel 与 none 统一写“地面气压取 1013.25 hPa”，seaLevel 时不准确（实际按海平面气压近似
+    // 地面气压，只有海平面气压缺测时才取 1013.25 hPa）。措辞与标准化层 forcing_resample.cpp 的同一回退保持一致。
+    if (!anyElevation_ && meta_.pressureType == "seaLevel")
+        report_.warn("气压类型为海平面气压但缺少站点/格点海拔，直接按海平面气压近似地面气压（缺失时取 1013.25 hPa）");
+    else if (!anyElevation_ && meta_.pressureType == "none")
         report_.warn("没有气压且没有站点/格点海拔，地面气压取 1013.25 hPa");
     // declared step against the data
     if (meta_.stepHours > 0)
@@ -524,15 +529,11 @@ float StationSource::at(const std::string& variable, int64_t hour, const Forcing
     if (found == data_.end()) return std::numeric_limits<float>::quiet_NaN();
     const size_t count = stations_.size();
     const size_t offset = variable == "z" ? 0 : static_cast<size_t>(std::clamp(hour, firstHour_, lastHour_) - firstHour_) * count;
-    double sum = 0, total = 0;
-    for (int k = 0; k < 4; ++k) {
-        if (!(weights.weight[k] > 0)) continue;
-        const float value = found->second[offset + static_cast<size_t>(weights.index[k])];
-        if (!std::isfinite(value)) continue;
-        sum += weights.weight[k] * value;
-        total += weights.weight[k];
-    }
-    return total > 1e-9 ? static_cast<float>(sum / total) : std::numeric_limits<float>::quiet_NaN();
+    // 2026-12-12：规则在单源核 pixel_meteo.h（pxm_sample4 的站点分支，GPU 气象前置核同一份源码）；权重为 0 的槽不读。
+    float values[4];
+    for (int k = 0; k < 4; ++k)
+        values[k] = weights.weight[k] > 0 ? found->second[offset + static_cast<size_t>(weights.index[k])] : 0.0f;
+    return stream::pxd::pxm_sample4(values, weights.weight, true);
 }
 
 // 作用：截至整点 hour 的前一小时平均向下通量（W m-2）；负值取 0，缺测返回 NaN。

@@ -1,0 +1,32 @@
+{
+    "csm":  "csm/csm.json",
+    "baseProject":  "../../001-maize/crop_gpp_npp/project.json",
+    "observations":  [
+                         {
+                             "name":  "ms10m",
+                             "image":  "observation.tif",
+                             "bands":  [
+                                           490,
+                                           560,
+                                           665,
+                                           705,
+                                           740,
+                                           783,
+                                           842,
+                                           865,
+                                           1610
+                                       ],
+                             "relativeSigma":  0.02,
+                             "view":  {
+                                          "vza":  0,
+                                          "vaa":  0
+                                      }
+                         }
+                     ],
+    "collisionOrders":  3,
+    "maxIterations":  6,
+    "maxRuns":  140,
+    "cab":  true,
+    "outputDir":  "output",
+    "backend":  "gpu"
+}

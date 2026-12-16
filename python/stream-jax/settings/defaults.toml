@@ -59,9 +59,32 @@ virtual_temperature_coefficient = 0.378 # H:src/facetrt/facetrtcore.cpp:7396-739
 
 [common.param.spectral]
 first_nm = 400                           # 1 nm 网格 400–2400 nm，2001 点；S:physics/constants.h:44-45；H:optipar.txt
-last_nm = 2400
+last_nm = 2400                           # optipar_new.csv 与 EB 短波积分网格（kSpectralCount = 2001），保持不变
 par_first_nm = 400                       # PAR 窗口；H:src/facetrt/facetrtcore.cpp:7272-7273；S:physics/shortwave.h:29
 par_last_nm = 700
+# 2026-12-15：像元多光谱 / 高光谱光学成像网格扩到 400–2500 nm（2101 点）、光学波段 ≤ 512 个，热红外 ≤ 64 个
+# （C++ imaging/physics/constants.h kOpticalSpectralCount / kLastOpticalWavelength / kMaxOpticalBands / kMaxThermalBands）。
+# 2401–2500 nm 的系数按 optics.cpp extendOptCoeffToOpticalGrid 外延（streamjax.optics.tables.extend_optipar）。
+optical_last_nm = 2500
+optical_max_bands = 512
+thermal_max_bands = 64
+
+[common.param.atmosphere]
+# 2026-12-15：大气查找表（SMLUT001 / CSV）共用参数（原在 hs.param.atmosphere，像元 TOA 也要用，移到 common）。
+# C++ 唯一实现 models/engine/shared/physics/atmosphere_lut_core.h；像元配置 imaging/config.cpp:842-844。
+lut_wavelength_min_nm = 350.0            # atmosphere_lut_core.h kMinWavelengthNm
+lut_wavelength_max_nm = 14000.0          # atmosphere_lut_core.h kMaxWavelengthNm
+model_default = "midlatitude-summer"     # H:src/base/structs.h:342–346
+aerosol_default = "rural"
+water_vapor_default = 2.0                # g cm-2
+visibility_default = 23.0                # km
+# 2026-12-15：全项目统一取值范围（C++ config.cpp std::clamp、JS 同值）；超出时截断并告警（obs.atmosphere.atmosphere_state）。
+water_vapor_min = 0.0                    # g cm-2
+water_vapor_max = 20.0
+visibility_min = 0.5                     # km
+visibility_max = 200.0
+sensor_altitude_default_m = 705000.0     # 像元引擎缺省卫星高度；imaging/pixel_atmosphere.h:30
+zenith_extrapolation_max_deg = 85.0      # 天顶角超出表最大格点时按大气质量外推的上限；atmosphere_lut_core.h:352-360
 
 [common.param.soil_tir]                  # 土壤热红外随含水量：w = 1 − exp(−max(SMC − dry, 0)/scale)
 dry_threshold = 0.05                     # H:src/base/soil_tir_emissivity.h:46；S:physics/soil_emissivity.h
@@ -347,12 +370,7 @@ material_specular_roughness_default = 0.25
 shortwave_coefficient_scale = 1000.0     # H:src/base/radiation_spectrum.h:30–43
 
 [hs.param.atmosphere]                    # H:src/base/atmosphere_lut.h:232
-lut_wavelength_min_nm = 350.0
-lut_wavelength_max_nm = 14000.0
-model_default = "midlatitude-summer"     # H:src/base/structs.h:342–346
-aerosol_default = "rural"
-water_vapor_default = 2.0
-visibility_default = 23.0
+# 2026-12-15：lut_wavelength_*、model / aerosol / 水汽 / 能见度缺省移到 [common.param.atmosphere]（像元 TOA 共用）。
 sky_temperature_default = 250.0          # H:src/base/atmosphere_lut.h:381–440
 sky_view_zenith_max = 89.5
 sky_shortwave_cosine_min = 0.12

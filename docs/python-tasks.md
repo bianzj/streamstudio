@@ -178,7 +178,7 @@ GDAL 的处理：栅格任务的常规输入是 GeoTIFF，读入要 GDAL，所�
 
 | 任务 | 标题 | 算法（来源） | 引擎对应实现 |
 |---|---|---|---|
-| `inv.split_window` | 分裂窗地表温度 | `streaminv.lst`（LS4T 广义分裂窗）；系数可为 LS4T `.npz`、引擎 JSON 或旧版 SLSTR 66×15 文本 | `runSplitWindow`（可回退） |
+| `inv.split_window` | 分裂窗地表温度 | `streaminv.lst`（LS4T 广义分裂窗）；系数可为 LS4T `.npz`、引擎 JSON 或旧版 SLSTR 66×15 文本。发射率：直接给有效发射率，或由土壤/叶片发射率、LAI 与 sza/saa/vaa 按引擎同一套 TiRT 四组分热权重（`streaminv.rt.hom.component_emissivities`，2026-12-10 起）计算；缺太阳几何时按常数并标注降级 | `runSplitWindow`（可回退；引擎回退只支持直接给有效发射率） |
 | `inv.lsct2` | 两组分温度（土壤、植被） | SLSTR2.2（LS4T 同步代码）：整景交给 numba 批处理核 `streamsensors.slstr.slstr_lsct2_batch`；没有 numba 时逐像元调用 `slstr_lsct2_v2_2.fit_swath`，见 3.5 | 无 |
 | `inv.lsct3` | 三组分温度（阳照土壤、阴影土壤、植被） | SLSTR3.2：`streaminv.lsct3_staged`（自有模块，取自 LS4T 的 EVO 案例脚本），整景由 numba 编译核 `streaminv.lsct3_scene_kernel` 计算；没有 numba 时逐窗口求解，见 3.5 | 无 |
 | `normal.angle` | 角度归一化 | `streamnormal.angle.normalize_directional` | 无 |
@@ -189,7 +189,8 @@ GDAL 的处理：栅格任务的常规输入是 GeoTIFF，读入要 GDAL，所�
 | `fusion.multisensor` | 多传感器融合 | `streamfusion.fusion.fuse_l3n`（逆方差加权 + 新息检验） | 无 |
 | `fusion.temporal` | 时间合成 | `streamfusion.composite.temporal.temporal_composite` | 无 |
 | `fusion.monthly` | LST / 组分温度配对月合成 | `streamfusion.composite.monthly_paired` 的同一算术（GDAL 读写，不需要 rasterio；配对用 LS4T `collect_month`） | 无 |
-| `sensors.read` | 传感器数据读取 | `streamsensors.<传感器>` 的 `read_data_product` / `read_native_product`、`add_lst_auxiliary`；双通道传感器可顺带分裂窗 LST | 无 |
+| `sensors.read` | 传感器数据读取 | `streamsensors.<传感器>` 的 `read_data_product` / `read_native_product`、`add_lst_auxiliary`；双通道传感器可顺带分裂窗 LST（发射率与 `inv.split_window` 同一实现；出错只降级 `lst-failed`）；MSG 原始输入须给静态几何 `staticFile`（含 latitude_deg、longitude_deg、view_zenith_deg 波段），可给逐时次云掩膜 `cloudMask`，缺时按 BT10.8 < 250 K 粗判冷云并降级 `cloud-mask-threshold` | 无 |
+| `twin.crop` | 作物地块数字孪生 | [实况续算、气象推演、玉米三维工程](crop-twin.md) | 无 |
 | `growth.crop` | 作物生长（STREAM 植被生长模块） | `streamgrowth.cropgrow`（作物分支，自有）；点模式或栅格（逐像元）模式；见 3.6 | 无 |
 | `growth.orchard` | 果园生长（STREAM 植被生长模块） | `streamgrowth.orchard`（果园分支，自有）；点模式或栅格模式；见 3.6.2 | 无 |
 | `growth.forest` | 森林生长（STREAM 植被生长模块 · 3-PG） | `streamgrowth.threepg`（森林分支，自有实现，逐像元向量化，与 r3PG 对照一致）；点模式或栅格模式；见 3.6.3 | 无 |
@@ -405,6 +406,16 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 | 产品 | `crop_daily.csv`（逐日，见 `streamgrowth.crop.STATE_COLUMNS`）；`stream_states.json`（schemaVersion 3：3.6.5 的共用字段，另有 `dvs`、`stemAreaIndex`、`earAreaIndex` 与 `keyDates`） | 按输出日期（`outputDates`，缺省从播种起每 `outputIntervalDays` = 10 天，去掉全部收获之后的日子）的多波段 GeoTIFF：`lai`、`lai_senescent`、`green_area_index`、`cover`、`canopy_height`、`soil_moisture`、`dvs`、`cab`、`vcmax25`、`stage`；`key_dates.tif`（出苗、开花、成熟、收获距 `startDate` 的天数）、`yield.tif`（干重、标准含水率产量、地上生物量、最大 LAI；棉花另有皮棉）、`status.tif`（0 成熟、1 未成熟、2 失败、255 掩膜外）、`scene_mean.csv` |
 | `summary.json` 的 `result` | 关键日期、产量（干重与标准含水率）、产品（皮棉）、地上生物量、收获指数、最大 LAI、蒸腾 / 土壤蒸发 / 灌溉 / 降水总量、水分管理、所用参数 | 像元数、成熟 / 失败像元数、产量的均值与范围 |
 
+**作物点模式：日末断点与情景分支（2026-12-13）。** `growth.crop` 可按日期分段推进。断点保存未舍入的积分状态（积温、春化、物候事件、器官干重、开花时茎储备、叶面积、根深、两层水量、距湿润天数及累计量等）。`stream_states.json` 是供成像使用的逐日产品，不是断点。栅格和其他生长分支未接入；这不是任务意外退出时的自动存档。
+
+例：以 `tests/008-growth/request-maize.json` 为模板，在同目录准备两个请求，保留原有作物、播种日、土壤、气象和灌溉设置。分别用 `python -m streamcore.run <请求路径>` 执行：
+
+1. 第一个请求把 `outputDir` 设为 `output/maize-a`，在 `parameters` 增加 `"stopDate": "2022-07-31"`。计算包含该日，实际停在收获日、可用气象末日或请求截止日中较早的一天。未收获且状态有效时，写出 `crop_checkpoint_2022-07-31.json`。
+2. 第二个请求把 `outputDir` 设为 `output/maize-b`，移除 `stopDate`，在 `parameters` 增加 `"checkpointIn": "output/maize-a/crop_checkpoint_2022-07-31.json"`。成功恢复后从 8 月 1 日推进到收获；要再次分段可设置更晚的 `stopDate`。每段使用不同输出目录，避免覆盖前段的逐日表。
+3. 要做灌溉对照，再复制第二个请求到独立输出目录，将 `irrigationEvents` 设为 `["2022-06-16:60", "2022-08-01:20"]`。断点之后的灌溉计划和天气可以变化，无须重新积分早期日期。
+
+续算仍需气象覆盖原 `startDate` 起的历史，用于检查实际驱动和模型配置。断点缺失、损坏、版本不兼容、历史气象或历史灌溉改变、没有可推进日期时，标注 `checkpoint-recomputed` 并从原起始日重算；断点写失败标注 `checkpoint-write`，保留逐日产品。读取 `summary.json` 的 `result.resumedFrom` 判断是否真正恢复（未恢复为 null），`checkpointOut` 为本次断点文件名（收获后为 null）。`days`、`simulatedPeriod` 和逐日产品仅对应本次实际计算的日期；`cumulativePeriod`、关键日期、最大值、产量和水量累计覆盖从原起始日到本段末日。点模式水量统计现与逐日表一起截止到收获日，不再累计收获后的降雨和土壤蒸发。
+
 #### 3.6.2 果园分支
 
 多年生果树（`orchard.py` 文件头有逐项说明）：木质结构（树高、冠幅、树冠投影覆盖度、枝干面积指数）按经营水平给定、年内不变；冠层与果实逐年循环，可连续跑多年。
@@ -527,7 +538,7 @@ python -m streamjax.inv <工程.json> [--output <目录>] [--data-dir <引擎 st
 
 **`growth.stream`（对接影像模拟）**：给影像工程（`stream-image-project`，工程文件或目录）和逐日气象（要覆盖过境日之前至少一年，否则写 `weather-spinup-short`）。任务读工程的地表类型栅格（纬度缺省取栅格中心），在工程的过境日（或 `overpassDates` 给的多个日期，沿用工程的 UTC 时分）运行整景植被生长，写出同网格的 `lai_YYYYMMDD.tif`、`soil_moisture_YYYYMMDD.tif`、`canopy_height`、`cab`、`cw`、`cdm`、`vcmax25`（不模拟与无叶的像元为 NaN）与 `cover`，并生成新的影像工程 `project_YYYYMMDD.json`：LAI、土壤水分与逐像元植被参数（`surface.cab` / `cw` / `cdm` / `vcmax` / `vegetationHeight`；`vegetationParameters = false` 时只换 LAI 与土壤水分）换成植被生长的结果，给了 `classTable` 时一并写进工程，EB 的土壤水分来源改为用户栅格，相对路径换成绝对路径，输出目录放在任务输出下，其余设置不变，可在影像工作台打开或直接运行。原工程有 LAI 时另写 `lai_vs_project.csv`（各地类两者的平均）。工程的 EB 气象数据包不覆盖某个日期时照常写工程，并写 `forcing-outside-YYYYMMDD`（运行前要换数据包或改用 RT）。
 
-叶片结构参数 N、叶宽、热点、Ball-Berry 斜率等仍按地类（可用 `classTable` 改）；反演与同化的观测算子仍按地类参数（业务层级另行考虑）。三维场景（器官级植株、树冠）与生长状态的对接还没有做。
+叶片结构参数 N、叶宽、热点、Ball-Berry 斜率等仍按地类（可用 `classTable` 改）；反演与同化的观测算子仍按地类参数（业务层级另行考虑）。逐日玉米三维工程、实况续算、根区观测和独立预报使用单独的 `twin.crop` 任务，见[作物地块数字孪生](crop-twin.md)。`growth.stream` 本身仍只生成影像工程。
 
 #### 3.6.7 验证（2026-12-08）
 

@@ -169,16 +169,21 @@ def crop(ctx):
         raise InputError(str(exc)) from None
     cfg = _crop_config(ctx)
     if any(ctx.has(name) for name in _CROP_RASTER_INPUTS):
+        if p.get("stopDate") or p.get("checkpointIn"):
+            raise InputError("stopDate 和 checkpointIn 仅适用于 growth.crop 点模式，不能用于栅格输入")
         return _crop_raster(ctx, daily, cfg, weather_path)
     return _crop_point(ctx, daily, cfg, weather_path)
 
 
 def _crop_point(ctx, daily, cfg, weather_path):
+    from streamgrowth import checkpoint
     from streamgrowth.crop import STATE_COLUMNS, run_point
 
+    stop_date = _date(ctx.parameters.get("stopDate"), "stopDate")
+    checkpoint_in = _path(ctx, "checkpointIn")
     ctx.progress(20, f"运行作物分支（{cfg.crop}）")
     try:
-        result = run_point(daily, cfg)
+        result = run_point(daily, cfg, stop_date=stop_date, checkpoint_in=checkpoint_in)
     except ValueError as exc:
         raise InputError(str(exc)) from None
     _note_all(ctx, result.notes)
@@ -208,7 +213,21 @@ def _crop_point(ctx, daily, cfg, weather_path):
         "pathway": result.info["pathway"], "parameters": result.info["parameters"],
         "notes": "株高、茎 / 穗面积、Cab、Vcmax25、Cw、PROSPECT N 是按发育期的经验关系；参数按华北 / 长江中下游的典型农时与产量量级标定，未与田间实测对比。",
     })
-    if dates["maturity"] is None:
+    if stop_date is not None or checkpoint_in is not None:
+        ctx.result.update({"resumedFrom": result.resumed_from, "checkpointOut": None,
+                           "cumulativePeriod": [cfg.start_date, rows[-1]["date"]]})
+        if result.checkpoint is not None:
+            name = f"crop_checkpoint_{rows[-1]['date']}.json"
+            target = ctx.output_dir / name
+            try:
+                if checkpoint_in is not None and checkpoint_in.resolve() == target.resolve():
+                    raise ValueError("输出与输入断点同名，请换输出目录")
+                checkpoint.save(target, **result.checkpoint)
+                ctx.products.append({"file": name, "description": "作物日末物理状态（供 checkpointIn 续算）"})
+                ctx.result["checkpointOut"] = name
+            except (OSError, TypeError, ValueError) as exc:
+                ctx.degrade("checkpoint-write", f"断点写入失败（{exc}），已保留逐日结果")
+    if dates["maturity"] is None and stop_date is None:
         ctx.warn("模拟期内作物没有到成熟（DVS < 2）：结果是截至最后一天的状态")
 
 

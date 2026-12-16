@@ -1,12 +1,13 @@
 #include "cpu_soil_energy.h"
 
+#include "../shared/physics/energyphysics.h"
 #include "../shared/physics/physical_constants.h"
 #include "../shared/physics/unified_exchange.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
-#include <vector>
 
 // 2026-12-08 公式统一（规范 §1.1–1.5、§1.11、§1.14–1.17）：VoxelEB 平坦土壤 CPU 回退与 GPU 管线同一套公式：
 //   - 裸土整体阻抗：d = 0、z0m = 0.01 m、z = max(zref, 2)，z0h = z0m·e^{−kB⁻¹}（Yang 2008，显热取本节点的地表显热；
@@ -39,61 +40,73 @@ float moistAirDensity(const SoilWeather& weather)
     const float density = 100.0f * pressure * (1.0f - 0.378f * vapour / pressure) / (287.05f * (weather.airTemperatureC + kelvinOffset));
     return std::isfinite(density) && density > 0.0f ? density : 1.2047f;
 }
-using SoilProfile = decltype(SoilState::profileC);
+static_assert(kCpuSoilColumnLayers == facetphysics::soilLayers);
+constexpr double pi = 2.0 * physconst::kHalfPi;
 
-const std::vector<double>& columnLayers()
-{
-    static const std::vector<double> layers = ue::soilColumnLayers();
-    return layers;
-}
+#include "../shared/shader/histream/voxel_soil_memory.h"
 
-double layerThickness(std::size_t k)
-{
-    const auto& layers = columnLayers();
-    return k < layers.size() ? layers[k] : layers.back();
-}
-
-struct ColumnResult {
-    SoilProfile profile;
-    float flux;
+// Same logarithmic quadrature as functions.glsl::soilMemoryMode. The explicit
+// weights and tail are expressed relative to the newest interval's sqrt(dt).
+struct InertiaKernel {
+    double step{};
+    std::array<double, kCpuSoilHistoryNodes> recent{};
+    std::array<double, kCpuSoilMemoryModes> weight{}, decay{};
 };
 
-// 方法 2 土柱：单元中心后向 Euler，上边界为地表温度（到首单元中心半层），下边界零通量。G = k/(½Δz₀)·(Ts − T₀_new)。
-ColumnResult advanceColumn(const SoilProfile& prior, const SoilMaterial& material, float surfaceC, float stepSeconds)
+const InertiaKernel& inertiaKernel(double step)
 {
-    const double capacity = (std::max)(double(material.heatCapacity) * double(material.density), 1.0);
-    const double timestep = (std::max)(double(stepSeconds), 1.0);
-    const double conductivity = (std::max)(double(material.conductivity), 1.0e-6);
-    constexpr std::size_t n = SoilProfile{}.size();
-    std::array<double, n> p{}, q{};
-    const double top = conductivity / (0.5 * layerThickness(0));
-    for (std::size_t i = 0; i < n; ++i) {
-        const double up = i == 0 ? top : conductivity / (0.5 * (layerThickness(i - 1) + layerThickness(i)));
-        const double down = i + 1 < n ? conductivity / (0.5 * (layerThickness(i) + layerThickness(i + 1))) : 0.0;
-        const double storage = capacity * layerThickness(i) / timestep;
-        double diagonal = storage + up + down;
-        double rhs = storage * prior[i] + (i == 0 ? up * surfaceC : 0.0);
-        // 2026-12-09 方法选项（决定 #7）：fixedTemperature 时最深单元经半层距离连到固定底温（GPU Soilheatflux 同式）。
-        if (material.fixedBottom && i + 1 == n) {
-            const double bottom = conductivity / (0.5 * layerThickness(i));
-            diagonal += bottom;
-            rhs += bottom * double(material.deepTemperatureC);
-        }
-        if (i > 0) {
-            diagonal -= up * p[i - 1];
-            rhs += up * q[i - 1];
-        }
-        p[i] = down / diagonal;
-        q[i] = rhs / diagonal;
+    // All local-airflow cells use the same step. Avoid 12 exponentials per cell.
+    thread_local InertiaKernel kernel;
+    if (kernel.step == step) return kernel;
+    kernel.step = step;
+    for (int k = 1; k < kCpuSoilHistoryNodes; ++k)
+        kernel.recent[k] = std::sqrt(k + 1.0) - std::sqrt(double(k));
+    for (int j = 0; j < kCpuSoilMemoryModes; ++j) {
+        soilMemoryMode(j, step, kernel.weight[j], kernel.decay[j]);
+        kernel.weight[j] /= std::sqrt(step);
     }
-    SoilProfile profile{};
-    double next = q[n - 1];
-    profile[n - 1] = static_cast<float>(next);
-    for (std::size_t i = n - 1; i-- > 0;) {
-        next = p[i] * next + q[i];
-        profile[i] = static_cast<float>(next);
+    return kernel;
+}
+
+// Move both histories before evaluating G, but only on the candidate state:
+// a rejected node must not advance time. A canopy casts fractional shadows.
+void transferHistory(SoilState& state, float solar)
+{
+    if (state.previousSunlit >= 0.0f && state.previousSunlit != solar) {
+        const auto transfer = facetphysics::sunlitStateTransfer(state.previousSunlit, solar);
+        auto& sun = state.history[0];
+        auto& shade = state.history[1];
+        for (int k = 0; k < kCpuSoilHistoryNodes; ++k)
+            facetphysics::applySunlitStateTransfer(transfer, sun.recentC[k], shade.recentC[k]);
+        for (int j = 0; j < kCpuSoilMemoryModes; ++j)
+            facetphysics::applySunlitStateTransfer(transfer, sun.modes[j], shade.modes[j]);
     }
-    return {profile, static_cast<float>(top * (surfaceC - double(profile[0])))};
+    state.previousSunlit = solar;
+}
+
+double historyOffset(const SoilSurfaceHistory& history, const InertiaKernel& kernel, bool full)
+{
+    const auto& t = history.recentC;
+    double offset = -t.front();
+    for (int k = 1; k < kCpuSoilHistoryNodes; ++k) offset += (t[k - 1] - t[k]) * kernel.recent[k];
+    if (full)
+        for (int j = 0; j < kCpuSoilMemoryModes; ++j) offset += history.modes[j] * kernel.weight[j];
+    return offset;
+}
+
+bool advanceHistory(SoilSurfaceHistory& history, float surfaceK, const InertiaKernel& kernel, bool full)
+{
+    auto& t = history.recentC;
+    if (full) {
+        const float leaving = t[t.size() - 2] - t.back();
+        for (int j = 0; j < kCpuSoilMemoryModes; ++j) {
+            history.modes[j] = static_cast<float>(kernel.decay[j] * history.modes[j] + leaving);
+            if (!std::isfinite(history.modes[j])) return false;
+        }
+    }
+    std::copy_backward(t.begin(), t.end() - 1, t.end());
+    t.front() = surfaceK - kelvinOffset;
+    return true;
 }
 
 // 裸土整体阻抗（s m-1）：sensible 为地表显热（W m-2，Yang kB⁻¹ 与 w*），inverseL 为 1/L（中性 0）。
@@ -119,7 +132,7 @@ struct Evaluation {
 };
 
 Evaluation evaluate(float temperature, float shortwave, float resistance, float storageSlope,
-                    const SoilProfile& prior, const SoilWeather& weather, const SoilMaterial& material)
+                    float conductiveFlux, const SoilWeather& weather, const SoilMaterial& material)
 {
     const float temperatureC = temperature - kelvinOffset;
     const float excess = temperatureC - weather.airTemperatureC;
@@ -136,16 +149,17 @@ Evaluation evaluate(float temperature, float shortwave, float resistance, float 
     // 2026-12-08 参数统一：ln10 由近似 2.3026 改为精确值。
     const float saturationSlope = saturation * static_cast<float>(physconst::kLn10) * 7.5f * 237.3f / (kelvinDenominator * kelvinDenominator);
     const float pressureToHumidity = 18.0f / 28.96f / weather.pressureHpa;
-    const float vaporization = (2.501f - 0.002361f * temperatureC) * 1.0e6f;
+    const float vaporization = latentHeatJkg(temperatureC);
     const float vapourResistance = static_cast<float>(ue::vapourResistance(
         double(resistance), double(material.vaporResistance), double(weather.vaporPressureHpa), double(saturation)));
     const float scale = airDensity * vaporization * pressureToHumidity / (std::max)(vapourResistance, 1.0f);
-    const float latent = scale * (saturation - weather.vaporPressureHpa);
-    const float latentSlope = (std::max)(0.0f, scale * saturationSlope);
+    const float demand = scale * (saturation - weather.vaporPressureHpa);
+    const bool limited = material.evaporationLimit >= 0 && demand > material.evaporationLimit * vaporization;
+    const float latent = limited ? material.evaporationLimit * vaporization : demand;
+    const float latentSlope = limited ? 0.f : (std::max)(0.0f, scale * saturationSlope);
 
     const bool proportional = material.method == 0;
-    const float storage = proportional ? soilRadiationFraction * net :
-        advanceColumn(prior, material, temperatureC, weather.stepSeconds).flux;
+    const float storage = proportional ? soilRadiationFraction * net : conductiveFlux;
     const float radiativeScale = proportional ? 1.0f - soilRadiationFraction : 1.0f;
     const float slope = radiativeScale * 4.0f * material.longwaveEmissivity * sigma * temperature * temperature * temperature +
         airHeatCapacity / resistance + latentSlope + storageSlope;
@@ -163,22 +177,66 @@ SoilState initialSoilState(float surfaceK, float deepC)
 {
     SoilState state{surfaceK, surfaceK, {}};
     const float surfaceC = surfaceK - kelvinOffset;
-    double top = 0.0;
+    for (auto& history : state.history) history.recentC.fill(surfaceC);
+    const auto& edges = facetphysics::soilEdges;
     for (std::size_t k = 0; k < state.profileC.size(); ++k) {
-        const double thickness = layerThickness(k);
-        const float fraction = static_cast<float>(std::clamp((top + 0.5 * thickness) / ue::kColumnDepth, 0.0, 1.0));
-        top += thickness;
+        const float fraction = static_cast<float>(0.5 * (edges[k] + edges[k + 1]) / ue::kColumnDepth);
         state.profileC[k] = surfaceC + fraction * (deepC - surfaceC);
     }
     return state;
 }
 
+SoilStorageResponse prepareSoilStorage(SoilState& candidate, const SoilMaterial& material,
+                                       float solar, float stepSeconds, facetphysics::SoilResponse& column)
+{
+    SoilStorageResponse response;
+    const double capacity = double(material.heatCapacity) * material.density;
+    if (material.method == 1) {
+        transferHistory(candidate, solar);
+        const auto& kernel = inertiaKernel(stepSeconds);
+        response.slope = 2.0 * std::sqrt(capacity * material.conductivity / (pi * stepSeconds));
+        for (int side = 0; side < 2; ++side)
+            response.offsetC[side] = historyOffset(candidate.history[side], kernel, material.fullHistory);
+    } else if (material.method == 2) {
+        facetphysics::SoilProfile profile;
+        std::copy(candidate.profileC.begin(), candidate.profileC.end(), profile.begin());
+        if (std::all_of(profile.begin(), profile.end(), [](double t) { return std::isfinite(t); }) &&
+            std::isfinite(capacity) && std::isfinite(material.conductivity) &&
+            (!material.fixedBottom || std::isfinite(material.deepTemperatureC))) {
+            column = facetphysics::soilResponse(profile, material.deepTemperatureC,
+                (std::max)(double(material.conductivity), 1.0e-6), (std::max)(capacity, 1.0),
+                (std::max)(double(stepSeconds), 1.0), material.fixedBottom);
+            response.slope = column.fluxSlope();
+        } else {
+            column.conductance = std::numeric_limits<double>::quiet_NaN(); // retain the old state below
+        }
+    }
+    return response;
+}
+
+bool commitSoilStorage(SoilState& candidate, const SoilMaterial& material, float solar,
+                       float stepSeconds, const facetphysics::SoilResponse& column)
+{
+    if (material.method == 1) {
+        const auto& kernel = inertiaKernel(stepSeconds);
+        return advanceHistory(candidate.history[0], candidate.sunlitK, kernel, material.fullHistory) &&
+               advanceHistory(candidate.history[1], candidate.shadedK, kernel, material.fullHistory);
+    }
+    if (material.method == 2) {
+        const float actualSurface = (1.0f - solar) * candidate.shadedK + solar * candidate.sunlitK;
+        const auto profile = column.profile(actualSurface - kelvinOffset);
+        std::transform(profile.begin(), profile.end(), candidate.profileC.begin(), [](double t) { return static_cast<float>(t); });
+        return std::all_of(candidate.profileC.begin(), candidate.profileC.end(), [](float value) { return std::isfinite(value); });
+    }
+    return true;
+}
+
 SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& material, const SoilState& previous,
                              float localResistance)
 {
-    if ((material.method != 0 && material.method != 2) || !std::isfinite(weather.pressureHpa) ||
-        !(weather.pressureHpa > 0.0f && weather.stepSeconds > 0.0f)) {
-        throw std::invalid_argument("CPU soil energy requires a positive pressure and time step and soil method 0 or 2");
+    if (material.method < 0 || material.method > 2 || !std::isfinite(weather.pressureHpa) ||
+        !std::isfinite(weather.stepSeconds) || !(weather.pressureHpa > 0.0f && weather.stepSeconds > 0.0f)) {
+        throw std::invalid_argument("CPU soil energy requires a positive pressure and time step and soil method 0, 1 or 2");
     }
 
     const auto startingTemperature = [&](float value, float offset) {
@@ -197,10 +255,18 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
         return local ? localResistance : bareSoilResistance(weather, sceneSensible, inverseL).resistance;
     };
     float resistance = resistanceNow();
-    const float storageSlope = material.method == 0 ? 0.0f : advanceColumn({}, material, 1.0f, weather.stepSeconds).flux;
+    // Both conduction laws are affine in surface temperature. Form the two
+    // Duhamel offsets or eliminate the shared column just once per node.
+    facetphysics::SoilResponse column;
+    const float solar = weather.sunlit ? 1.0f : 0.0f;
+    const auto response = prepareSoilStorage(state, material, solar, weather.stepSeconds, column);
+    const double storageSlope = response.slope;
+    const auto& offset = response.offsetC;
     const auto evaluateState = [&](float temperature, bool sunlit) {
         const float shortwave = weather.absorbedDiffuseShortwave + (sunlit && weather.sunlit ? weather.absorbedDirectShortwave : 0.0f);
-        return evaluate(temperature, shortwave, resistance, storageSlope, previous.profileC, weather, material);
+        const float surfaceC = temperature - kelvinOffset;
+        const double storage = material.method == 2 ? column.flux(surfaceC) : storageSlope * (surfaceC + offset[sunlit ? 0 : 1]);
+        return evaluate(temperature, shortwave, resistance, static_cast<float>(storageSlope), static_cast<float>(storage), weather, material);
     };
 
     int iterations = 0;
@@ -258,12 +324,8 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
 
     const auto sunlit = evaluateState(state.sunlitK, true).flux;
     const auto shaded = evaluateState(state.shadedK, false).flux;
-    bool valid = std::isfinite(sunlit.residual) && std::isfinite(shaded.residual);
-    if (material.method == 2 && valid) {
-        const float actualSurface = weather.sunlit ? state.sunlitK : state.shadedK;
-        state.profileC = advanceColumn(previous.profileC, material, actualSurface - kelvinOffset, weather.stepSeconds).profile;
-        valid = std::all_of(state.profileC.begin(), state.profileC.end(), [](float value) { return std::isfinite(value); });
-    }
+    const bool valid = std::isfinite(sunlit.residual) && std::isfinite(shaded.residual) &&
+        commitSoilStorage(state, material, solar, weather.stepSeconds, column);
     if (!valid) {
         return {prior, evaluateState(prior.sunlitK, true).flux, evaluateState(prior.shadedK, false).flux,
             iterations, false, true};

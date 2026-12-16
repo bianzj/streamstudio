@@ -1,0 +1,2383 @@
+{
+  "schemaVersion": 6,
+  "format": "stream-engine-project",
+  "name": "012 道路 路侧 77 GHz 固定雷达",
+  "mode": "eRaytracing",
+  "createdAt": "2026-12-14T08:22:17.959Z",
+  "updatedAt": "2026-12-14T08:22:17.959Z",
+  "folders": {
+    "models": "models",
+    "positions": "positions",
+    "spectral": "spectral",
+    "meteorology": "meteorology",
+    "terrain": "terrain",
+    "output": "output"
+  },
+  "configuration": {
+    "outDir": "output",
+    "scene": {
+      "x": 120,
+      "y": 40,
+      "height": 20,
+      "offsetX": 0,
+      "offsetY": 0,
+      "offsetZ": 0,
+      "voxel": 0.5,
+      "voxelFillThreshold": 0.05,
+      "terrain": false,
+      "demFile": "",
+      "demInfo": null,
+      "terrainEnvironment": {
+        "airEnabled": false,
+        "soilEnabled": false,
+        "referenceHeight": 2,
+        "temperatureLapseRate": 0.0065,
+        "vaporScaleHeight": 2000,
+        "drainageHeight": 0,
+        "soilDry": 0.08,
+        "soilValley": 0.35,
+        "soilScaleHeight": 30
+      },
+      "background": {
+        "spectralName": "asphalt",
+        "thermalName": "building_temperature",
+        "materialType": "Soil",
+        "materialName": "soilset",
+        "specularEnabled": false,
+        "soilEmissivityModel": "constant"
+      }
+    },
+    "light": {
+      "zenith": 30,
+      "azimuth": 135,
+      "direct": 0.8,
+      "diffuse": 0.19999999999999996,
+      "skyTemperature": 250,
+      "shortwaveIrradiance": 0,
+      "diffuseSplit": "erbs"
+    },
+    "sensor": {
+      "x": 120,
+      "y": 40,
+      "bands": "560 668 842",
+      "projection": "parallel",
+      "vza": 0,
+      "vaa": 0,
+      "continuousBands": false,
+      "bandStart": 400,
+      "bandEnd": 2500,
+      "bandStep": 10,
+      "principalPlane": false,
+      "hemisphere": false,
+      "positionX": 16,
+      "positionY": 4,
+      "height": 18,
+      "fov": 55,
+      "cruiseEnabled": false,
+      "cruiseHeading": 90,
+      "cruiseRoute": "line",
+      "cruiseTargetX": 45,
+      "cruiseTargetY": 30,
+      "cruiseTargetZ": 3000,
+      "cruiseRectangleWidth": 25,
+      "cruiseRectangleHeight": 25,
+      "cruiseRandomSeed": 1,
+      "cruiseStep": 25,
+      "cruiseCount": 20,
+      "image": true,
+      "process": false,
+      "radiationProcess": false,
+      "energyProcess": false,
+      "temperature": false,
+      "albedo": false
+    },
+    "control": {
+      "depth": 4,
+      "raytracingDepth": 6,
+      "samples": 4,
+      "gpu": 0,
+      "specularEnabled": true,
+      "sampler": "sobol",
+      "seed": 0,
+      "facetVisibility": "auto",
+      "facetOutputFormat": "binary",
+      "voxelEmptySkip": true,
+      "voxelDirectionRotation": "legacy",
+      "voxelDirectionRotationBlock": 1,
+      "voxelProxyGeometry": "positionNoIndex",
+      "adaptiveSampling": false,
+      "facetBackend": "auto",
+      "computeBackend": "auto",
+      "cpuThreads": 32,
+      "heterogeneousVoxel": false,
+      "periodicTraversalCount": 0,
+      "skyboxEnabled": false,
+      "radiationSolver": "accelerated",
+      "spectralAccelerationWidth": 100,
+      "qualityPreset": "standard",
+      "runTimeoutMinutes": 0,
+      "shortwaveScatteringOrders": 2,
+      "voxelCollisionOrders": 3,
+      "radiationMaxSteps": 272,
+      "couplingIterations": 20,
+      "temperatureTolerance": 0.05,
+      "temperatureRelaxation": 0.8,
+      "maxUnconvergedFraction": 0.5,
+      "stabilityCorrection": true,
+      "heatRoughnessMethod": "formula",
+      "urbanRoughnessMethod": "macdonald",
+      "longwaveFallback": "prata",
+      "skyAngularModel": "isotropic",
+      "canopyResistanceNetwork": "ground",
+      "soilBottomBoundary": "zeroFlux",
+      "soilHeatMethod": "surface",
+      "soilInertiaHistory": "full",
+      "photosynthesisModel": "collatz"
+    },
+    "fluid": {
+      "enabled": false,
+      "voxelSize": 0.5,
+      "timeStep": 5,
+      "pressureIterations": 20,
+      "windDirection": 0,
+      "buoyancy": 0.033,
+      "dragCoefficient": 0.3,
+      "thermalCoupling": 1,
+      "diffusivity": 0.1,
+      "smokeEmission": 0.02,
+      "maxVelocity": 30,
+      "outputWind": false,
+      "outputAirTemperature": false,
+      "outputHeight": 2
+    },
+    "objects": {
+      "count": 6,
+      "names": [
+        "sedan",
+        "suv",
+        "bus",
+        "house_a",
+        "house_b",
+        "searsia"
+      ],
+      "items": [
+        {
+          "name": "sedan",
+          "type": "Vehicle",
+          "fileName": "assets/obj-library/vehicle/typical/modern_sedan.obj",
+          "positionFile": "../positions/sedans.txt",
+          "spectralName": "vehicle_paint_silver",
+          "thermalName": "vehicle_temperature",
+          "materialName": "vehicle_body",
+          "canopyName": "rigid_body",
+          "meshes": [
+            {
+              "name": "sedan",
+              "spectralName": "vehicle_paint_silver",
+              "thermalName": "vehicle_temperature",
+              "materialName": "vehicle_body",
+              "canopyName": "rigid_body",
+              "specularEnabled": false
+            }
+          ],
+          "instanceCount": 3
+        },
+        {
+          "name": "suv",
+          "type": "Vehicle",
+          "fileName": "assets/obj-library/vehicle/typical/modern_suv.obj",
+          "positionFile": "../positions/suv.txt",
+          "spectralName": "vehicle_paint_white",
+          "thermalName": "vehicle_temperature",
+          "materialName": "vehicle_body",
+          "canopyName": "rigid_body",
+          "meshes": [
+            {
+              "name": "suv",
+              "spectralName": "vehicle_paint_white",
+              "thermalName": "vehicle_temperature",
+              "materialName": "vehicle_body",
+              "canopyName": "rigid_body",
+              "specularEnabled": false
+            }
+          ],
+          "instanceCount": 1
+        },
+        {
+          "name": "bus",
+          "type": "Vehicle",
+          "fileName": "assets/obj-library/vehicle/typical/modern_city_bus.obj",
+          "positionFile": "../positions/bus.txt",
+          "spectralName": "vehicle_paint_white",
+          "thermalName": "vehicle_temperature",
+          "materialName": "vehicle_body",
+          "canopyName": "rigid_body",
+          "meshes": [
+            {
+              "name": "bus",
+              "spectralName": "vehicle_paint_white",
+              "thermalName": "vehicle_temperature",
+              "materialName": "vehicle_body",
+              "canopyName": "rigid_body",
+              "specularEnabled": false
+            }
+          ],
+          "instanceCount": 1
+        },
+        {
+          "name": "house_a",
+          "type": "Building",
+          "fileName": "assets/obj-library/building/house_a.obj",
+          "positionFile": "../positions/house_a.txt",
+          "spectralName": "concrete",
+          "thermalName": "building_temperature",
+          "materialName": "building_surface",
+          "canopyName": "rigid_body",
+          "meshes": [
+            {
+              "name": "house_a",
+              "spectralName": "concrete",
+              "thermalName": "building_temperature",
+              "materialName": "building_surface",
+              "canopyName": "rigid_body",
+              "specularEnabled": false
+            }
+          ],
+          "instanceCount": 2
+        },
+        {
+          "name": "house_b",
+          "type": "Building",
+          "fileName": "assets/obj-library/building/house_b.obj",
+          "positionFile": "../positions/house_b.txt",
+          "spectralName": "red_brick",
+          "thermalName": "building_temperature",
+          "materialName": "building_surface",
+          "canopyName": "rigid_body",
+          "meshes": [
+            {
+              "name": "house_b",
+              "spectralName": "red_brick",
+              "thermalName": "building_temperature",
+              "materialName": "building_surface",
+              "canopyName": "rigid_body",
+              "specularEnabled": false
+            }
+          ],
+          "instanceCount": 2
+        },
+        {
+          "name": "searsia",
+          "label": "漆树灌木 Searsia（真实模型）",
+          "type": "Vegetation",
+          "materialName": "leaf_c3",
+          "canopyName": "tree_leaf_canopy",
+          "fileName": "assets/obj-library/vegetation/realistic/searsia_tree_realistic.obj",
+          "positionFile": "../positions/shrubs.txt",
+          "shape": "cube",
+          "dimensions": [
+            4.7773,
+            2.3389,
+            2.838
+          ],
+          "meshes": [
+            {
+              "name": "part_1__searsia_lucida",
+              "spectralName": "green_leaf",
+              "thermalName": "vegetation_temperature",
+              "materialName": "leaf_c3",
+              "canopyName": "tree_leaf_canopy"
+            },
+            {
+              "name": "part_2__searsia_lucida_leaves",
+              "spectralName": "green_leaf",
+              "thermalName": "vegetation_temperature",
+              "materialName": "leaf_c3",
+              "canopyName": "tree_leaf_canopy"
+            },
+            {
+              "name": "part_3__searsia_lucida_twigs",
+              "spectralName": "tree_wood",
+              "thermalName": "tree_wood_temperature",
+              "materialName": "tree_branch_wood",
+              "canopyName": "tree_branch_rigid",
+              "energyModel": "wood"
+            }
+          ],
+          "instanceCount": 5
+        }
+      ]
+    },
+    "spectra": [
+      {
+        "name": "pv_opaque",
+        "label": "太阳能板光谱",
+        "model": "custom",
+        "reflectance": "0.08",
+        "transmittance": "0",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "solar-panel",
+          "repeatSize": 0.18
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "soil",
+        "label": "典型土壤",
+        "model": "BSM",
+        "reflectance": "0.20",
+        "transmittance": "0.0",
+        "refTir": 0.045,
+        "tauTir": 0,
+        "params": {
+          "SMC": 25,
+          "BSMBrightness": 0.25,
+          "BSMlat": 25,
+          "BSMlon": 45
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "green_leaf",
+        "label": "健康绿叶",
+        "model": "Prospect",
+        "reflectance": "0.08",
+        "transmittance": "0.04",
+        "refTir": 0.03,
+        "tauTir": 0,
+        "params": {
+          "Cab": 40,
+          "Cw": 0.01,
+          "Cdm": 0.01,
+          "Cs": 0,
+          "N": 1.5
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "dry_leaf",
+        "label": "干燥叶片",
+        "model": "Prospect",
+        "reflectance": "0.16",
+        "transmittance": "0.08",
+        "refTir": 0.05,
+        "tauTir": 0,
+        "params": {
+          "Cab": 15,
+          "Cw": 0.003,
+          "Cdm": 0.02,
+          "Cs": 0,
+          "N": 1.8
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "maize_leaf",
+        "label": "玉米健康叶片",
+        "model": "Prospect",
+        "reflectance": "0.07",
+        "transmittance": "0.04",
+        "refTir": 0.025,
+        "tauTir": 0,
+        "params": {
+          "Cab": 48,
+          "Cw": 0.015,
+          "Cdm": 0.009,
+          "Cs": 0,
+          "N": 1.45
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "wheat_leaf",
+        "label": "小麦健康叶片",
+        "model": "Prospect",
+        "reflectance": "0.08",
+        "transmittance": "0.045",
+        "refTir": 0.03,
+        "tauTir": 0,
+        "params": {
+          "Cab": 42,
+          "Cw": 0.012,
+          "Cdm": 0.01,
+          "Cs": 0,
+          "N": 1.5
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "rice_leaf",
+        "label": "水稻健康叶片",
+        "model": "Prospect",
+        "reflectance": "0.075",
+        "transmittance": "0.045",
+        "refTir": 0.025,
+        "tauTir": 0,
+        "params": {
+          "Cab": 45,
+          "Cw": 0.014,
+          "Cdm": 0.009,
+          "Cs": 0,
+          "N": 1.5
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "senescent_crop_leaf",
+        "label": "衰老作物叶片",
+        "model": "Prospect",
+        "reflectance": "0.18",
+        "transmittance": "0.09",
+        "refTir": 0.045,
+        "tauTir": 0,
+        "params": {
+          "Cab": 8,
+          "Cw": 0.004,
+          "Cdm": 0.02,
+          "Cs": 0.2,
+          "N": 1.8
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "broadleaf_tree_leaf",
+        "label": "阔叶树叶片",
+        "model": "Prospect",
+        "reflectance": "0.07",
+        "transmittance": "0.04",
+        "refTir": 0.025,
+        "tauTir": 0,
+        "params": {
+          "Cab": 52,
+          "Cw": 0.016,
+          "Cdm": 0.012,
+          "Cs": 0,
+          "N": 1.55
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "conifer_needle",
+        "label": "针叶树针叶",
+        "model": "Prospect",
+        "reflectance": "0.09",
+        "transmittance": "0.025",
+        "refTir": 0.035,
+        "tauTir": 0,
+        "params": {
+          "Cab": 38,
+          "Cw": 0.011,
+          "Cdm": 0.016,
+          "Cs": 0,
+          "N": 1.75
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "pine_needle_liberty",
+        "label": "松针（LIBERTY）",
+        "model": "Liberty",
+        "refTir": 0.035,
+        "tauTir": 0,
+        "params": {
+          "cellDiameter": 40,
+          "airSpace": 0.045,
+          "needleThickness": 1.6,
+          "baselineAbsorption": 0.0006,
+          "albinoAbsorption": 2,
+          "chlorophyll": 200,
+          "water": 100,
+          "ligninCellulose": 40,
+          "nitrogen": 1
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "tree_wood",
+        "label": "树干与树枝木质部",
+        "model": "custom",
+        "reflectance": "0.18",
+        "transmittance": "0.0",
+        "refTir": 0.06,
+        "tauTir": 0,
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "soil_dry_spectral",
+        "label": "干燥壤土光谱",
+        "model": "BSM",
+        "reflectance": "0.28",
+        "transmittance": "0.0",
+        "refTir": 0.07,
+        "tauTir": 0,
+        "params": {
+          "SMC": 8,
+          "BSMBrightness": 0.68,
+          "BSMlat": 25,
+          "BSMlon": 45
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "soil_wet_spectral",
+        "label": "湿润壤土光谱",
+        "model": "BSM",
+        "reflectance": "0.12",
+        "transmittance": "0.0",
+        "refTir": 0.035,
+        "tauTir": 0,
+        "params": {
+          "SMC": 38,
+          "BSMBrightness": 0.35,
+          "BSMlat": 25,
+          "BSMlon": 45
+        },
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "concrete",
+        "label": "混凝土",
+        "model": "custom",
+        "reflectance": "0.35",
+        "transmittance": "0.0",
+        "refTir": 0.08,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "assets/texture-library/concrete_variance.jpg",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "asphalt",
+        "label": "沥青路面",
+        "model": "custom",
+        "reflectance": "0.12",
+        "transmittance": "0.0",
+        "refTir": 0.05,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "gravel",
+          "repeatSize": 3
+        },
+        "physicalTexture": {
+          "enabled": true,
+          "fileName": "assets/texture-library/asphalt_variance.jpg",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 3
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "red_brick",
+        "label": "红砖墙面",
+        "model": "custom",
+        "reflectance": "0.28",
+        "transmittance": "0.0",
+        "refTir": 0.07,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "red-brick",
+          "repeatSize": 1.2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "assets/texture-library/brick_variance.jpg",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "human_surface",
+        "label": "人员典型光谱",
+        "model": "custom",
+        "reflectance": "0.30",
+        "transmittance": "0.0",
+        "refTir": 0.02,
+        "tauTir": 0,
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "vehicle_surface",
+        "label": "载具典型光谱",
+        "model": "custom",
+        "reflectance": "0.20",
+        "transmittance": "0.0",
+        "refTir": 0.08,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": true,
+          "fileName": "assets/texture-library/metal_variance.jpg",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_glass",
+        "label": "车窗玻璃（τ_sol≈0.65）",
+        "model": "custom",
+        "reflectance": "0.08",
+        "transmittance": "0.65",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 1
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_paint_white",
+        "label": "车漆·白（ρ_sol≈0.65，ε≈0.88）",
+        "model": "custom",
+        "reflectance": "0.65",
+        "transmittance": "0",
+        "refTir": 0.12,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_paint_silver",
+        "label": "车漆·银（ρ_sol≈0.45，ε≈0.88）",
+        "model": "custom",
+        "reflectance": "0.45",
+        "transmittance": "0",
+        "refTir": 0.12,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_paint_black",
+        "label": "车漆·黑（ρ_sol≈0.06，ε≈0.88）",
+        "model": "custom",
+        "reflectance": "0.06",
+        "transmittance": "0",
+        "refTir": 0.12,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_paint_red",
+        "label": "车漆·红（ρ_sol≈0.3，ε≈0.88）",
+        "model": "custom",
+        "reflectance": "0.3",
+        "transmittance": "0",
+        "refTir": 0.12,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_paint_blue",
+        "label": "车漆·蓝（ρ_sol≈0.22，ε≈0.88）",
+        "model": "custom",
+        "reflectance": "0.22",
+        "transmittance": "0",
+        "refTir": 0.12,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_paint_grey",
+        "label": "车漆·灰（ρ_sol≈0.3，ε≈0.88）",
+        "model": "custom",
+        "reflectance": "0.3",
+        "transmittance": "0",
+        "refTir": 0.12,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_paint_black_cool",
+        "label": "车漆·黑（近红外冷漆）（ρ_sol≈0.25，ε≈0.88）",
+        "model": "custom",
+        "reflectance": "0.25",
+        "transmittance": "0",
+        "refTir": 0.12,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_glass_front",
+        "label": "前挡风夹层玻璃（τ_sol 0.60，吸收≈0.15，ε 0.9）",
+        "model": "custom",
+        "reflectance": "0.25",
+        "transmittance": "0.6",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": false,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_glass_side",
+        "label": "侧窗钢化玻璃（τ_sol 0.70，ε 0.9）",
+        "model": "custom",
+        "reflectance": "0.08",
+        "transmittance": "0.7",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": false,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_glass_rear",
+        "label": "后窗钢化玻璃（τ_sol 0.65，ε 0.9）",
+        "model": "custom",
+        "reflectance": "0.1",
+        "transmittance": "0.65",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": false,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_glass_front_film",
+        "label": "前挡风隔热膜/Low-E（τ_sol 0.45）",
+        "model": "custom",
+        "reflectance": "0.3",
+        "transmittance": "0.45",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": false,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_glass_side_film",
+        "label": "侧/后窗隔热膜（τ_sol 0.38）",
+        "model": "custom",
+        "reflectance": "0.32",
+        "transmittance": "0.38",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": false,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_lamp_glass",
+        "label": "灯具玻璃/透镜（不透入座舱，ε 0.9）",
+        "model": "custom",
+        "reflectance": "0.08",
+        "transmittance": "0",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": false,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_tyre_rubber",
+        "label": "轮胎橡胶（ρ_sol 0.05，ε 0.9）",
+        "model": "custom",
+        "reflectance": "0.05",
+        "transmittance": "0",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_trim_grey",
+        "label": "塑料饰件·灰（ρ_sol 0.20，ε 0.9）",
+        "model": "custom",
+        "reflectance": "0.2",
+        "transmittance": "0",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "vehicle_metal_bare",
+        "label": "裸露金属（ρ_sol 0.55，ε 0.2；排气/底盘金属件可选）",
+        "model": "custom",
+        "reflectance": "0.55",
+        "transmittance": "0",
+        "refTir": 0.8,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "metal",
+          "repeatSize": 1.5
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 1.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "ship_surface",
+        "label": "船舶典型光谱",
+        "model": "custom",
+        "reflectance": "0.22",
+        "transmittance": "0.0",
+        "refTir": 0.06,
+        "tauTir": 0,
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "water_surface",
+        "label": "水体光谱",
+        "model": "custom",
+        "reflectance": "0.04",
+        "transmittance": "0.0",
+        "refTir": 0.02,
+        "tauTir": 0,
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "tarp_olive_canvas",
+        "label": "篷布（军绿帆布）",
+        "model": "file",
+        "fileName": "assets/spectral-library/tarp_olive_canvas.txt",
+        "reflectance": "0.12",
+        "transmittance": "0.02",
+        "refTir": 0.1,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "canvas",
+          "repeatSize": 0.6
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "assets/texture-library/canvas_weave_variance.jpg",
+          "strength": 0.15,
+          "relativeStd": 0,
+          "repeatSize": 0.5
+        },
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        }
+      },
+      {
+        "name": "shade_net_black",
+        "label": "遮阳网（黑色 HDPE，开孔 30%）",
+        "model": "custom",
+        "reflectance": "0.05",
+        "transmittance": "0.02",
+        "refTir": 0.06,
+        "tauTir": 0,
+        "previewTexture": {
+          "enabled": true,
+          "preset": "shade-net",
+          "repeatSize": 0.3
+        },
+        "params": {},
+        "openness": 0.3,
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "fire_medium",
+        "label": "火焰介质",
+        "model": "custom",
+        "reflectance": "0.0",
+        "transmittance": "0.0",
+        "refTir": 0,
+        "tauTir": 0,
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      },
+      {
+        "name": "fog_medium",
+        "label": "雾介质",
+        "model": "custom",
+        "reflectance": "0.0",
+        "transmittance": "0.0",
+        "refTir": 0,
+        "tauTir": 0,
+        "params": {},
+        "specular": {
+          "enabled": false,
+          "fraction": 0.5,
+          "roughness": 0.25
+        },
+        "previewTexture": {
+          "enabled": false,
+          "preset": "concrete",
+          "repeatSize": 2
+        },
+        "physicalTexture": {
+          "enabled": false,
+          "fileName": "",
+          "strength": 0.2,
+          "relativeStd": 0,
+          "repeatSize": 2
+        }
+      }
+    ],
+    "canopies": [
+      {
+        "name": "canopy_default",
+        "label": "混沌介质（多孔透射）",
+        "structureType": "canopy",
+        "lai": 3,
+        "density": 1,
+        "hc": 2,
+        "G": 0.5,
+        "LIDFa": -0.35,
+        "LIDFb": -0.15,
+        "hspot": 0.2,
+        "leafwidth": 0.1,
+        "extinction": 0,
+        "scatteringAlbedo": 0,
+        "asymmetry": 0,
+        "emissionScale": 0,
+        "fixedTemperature": 0
+      },
+      {
+        "name": "tree_leaf_canopy",
+        "label": "树叶（多孔透射）",
+        "structureType": "canopy",
+        "lai": 3,
+        "density": 1,
+        "hc": 2,
+        "G": 0.5,
+        "LIDFa": -0.35,
+        "LIDFb": -0.15,
+        "hspot": 0.2,
+        "leafwidth": 0.08,
+        "extinction": 0,
+        "scatteringAlbedo": 0,
+        "asymmetry": 0,
+        "emissionScale": 0,
+        "fixedTemperature": 0
+      },
+      {
+        "name": "tree_branch_rigid",
+        "label": "树枝（刚性木质）",
+        "structureType": "rigid",
+        "lai": 0,
+        "density": 1,
+        "hc": 2,
+        "G": 0.5,
+        "LIDFa": 0,
+        "LIDFb": 0,
+        "hspot": 0,
+        "leafwidth": 0,
+        "extinction": 0,
+        "scatteringAlbedo": 0,
+        "asymmetry": 0,
+        "emissionScale": 0,
+        "fixedTemperature": 0
+      },
+      {
+        "name": "tree_trunk_rigid",
+        "label": "树干（刚性木质）",
+        "structureType": "rigid",
+        "lai": 0,
+        "density": 1,
+        "hc": 2,
+        "G": 0.5,
+        "LIDFa": 0,
+        "LIDFb": 0,
+        "hspot": 0,
+        "leafwidth": 0,
+        "extinction": 0,
+        "scatteringAlbedo": 0,
+        "asymmetry": 0,
+        "emissionScale": 0,
+        "fixedTemperature": 0
+      },
+      {
+        "name": "rigid_body",
+        "label": "刚体（仅轮廓不透光）",
+        "structureType": "rigid",
+        "lai": 0,
+        "density": 0,
+        "hc": 2,
+        "G": 0.5,
+        "LIDFa": -0.35,
+        "LIDFb": -0.15,
+        "hspot": 0,
+        "leafwidth": 0.1,
+        "extinction": 0,
+        "scatteringAlbedo": 0,
+        "asymmetry": 0,
+        "emissionScale": 0,
+        "fixedTemperature": 0
+      },
+      {
+        "name": "fire_medium",
+        "label": "火焰（参与介质）",
+        "structureType": "fire",
+        "lai": 0,
+        "density": 0,
+        "hc": 3,
+        "G": 0,
+        "LIDFa": 0,
+        "LIDFb": 0,
+        "hspot": 0,
+        "leafwidth": 0,
+        "extinction": 1.2,
+        "scatteringAlbedo": 0.72,
+        "asymmetry": 0.55,
+        "emissionScale": 1,
+        "fixedTemperature": 1100
+      },
+      {
+        "name": "fog_medium",
+        "label": "雾（参与介质）",
+        "structureType": "fog",
+        "lai": 0,
+        "density": 0,
+        "hc": 10,
+        "G": 0,
+        "LIDFa": 0,
+        "LIDFb": 0,
+        "hspot": 0,
+        "leafwidth": 0,
+        "extinction": 0.08,
+        "scatteringAlbedo": 0.95,
+        "asymmetry": 0.85,
+        "emissionScale": 1,
+        "fixedTemperature": 288
+      }
+    ],
+    "thermals": [
+      {
+        "name": "soil_temperature",
+        "label": "土壤温度",
+        "sunlitTemperature": 305,
+        "shadedTemperature": 295
+      },
+      {
+        "name": "vegetation_temperature",
+        "label": "植被温度",
+        "sunlitTemperature": 300,
+        "shadedTemperature": 296
+      },
+      {
+        "name": "tree_wood_temperature",
+        "label": "树干与树枝温度",
+        "sunlitTemperature": 303,
+        "shadedTemperature": 297
+      },
+      {
+        "name": "building_temperature",
+        "label": "建筑表面温度",
+        "sunlitTemperature": 310,
+        "shadedTemperature": 300
+      },
+      {
+        "name": "human_temperature",
+        "label": "人员表面温度",
+        "sunlitTemperature": 310,
+        "shadedTemperature": 307
+      },
+      {
+        "name": "vehicle_temperature",
+        "label": "载具表面温度",
+        "sunlitTemperature": 315,
+        "shadedTemperature": 305
+      },
+      {
+        "name": "ship_temperature",
+        "label": "船舶表面温度",
+        "sunlitTemperature": 313,
+        "shadedTemperature": 303
+      },
+      {
+        "name": "pv_temperature",
+        "label": "太阳能板初始温度",
+        "sunlitTemperature": 318,
+        "shadedTemperature": 303
+      },
+      {
+        "name": "water_temperature",
+        "label": "水体初始温度",
+        "sunlitTemperature": 295,
+        "shadedTemperature": 295
+      },
+      {
+        "name": "tarp_temperature",
+        "label": "篷布初始温度",
+        "sunlitTemperature": 318,
+        "shadedTemperature": 303
+      },
+      {
+        "name": "fire_temperature",
+        "label": "火焰固定温度",
+        "sunlitTemperature": 1100,
+        "shadedTemperature": 1100
+      },
+      {
+        "name": "fog_temperature",
+        "label": "雾介质温度",
+        "sunlitTemperature": 288,
+        "shadedTemperature": 288
+      }
+    ],
+    "materials": [
+      {
+        "name": "building_surface",
+        "label": "建筑表面",
+        "type": "Building",
+        "params": {
+          "rss": 1000000000,
+          "cs": 880,
+          "rhos": 2300,
+          "lambdas": 1.4,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.2,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 7.69,
+          "layers": [
+            {
+              "thickness": 0.1,
+              "lambda": 1.74,
+              "rho": 2500,
+              "cp": 920
+            },
+            {
+              "thickness": 0.08,
+              "lambda": 0.04,
+              "rho": 20,
+              "cp": 1380
+            },
+            {
+              "thickness": 0.02,
+              "lambda": 0.87,
+              "rho": 1700,
+              "cp": 1050
+            }
+          ]
+        }
+      },
+      {
+        "name": "building_roof",
+        "label": "建筑屋顶",
+        "type": "Building",
+        "params": {
+          "rss": 1000000000,
+          "cs": 880,
+          "rhos": 2300,
+          "lambdas": 1.4,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.3,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 7.69,
+          "layers": [
+            {
+              "thickness": 0.05,
+              "lambda": 1.51,
+              "rho": 2300,
+              "cp": 920
+            },
+            {
+              "thickness": 0.1,
+              "lambda": 0.03,
+              "rho": 35,
+              "cp": 1380
+            },
+            {
+              "thickness": 0.15,
+              "lambda": 1.74,
+              "rho": 2500,
+              "cp": 920
+            }
+          ]
+        }
+      },
+      {
+        "name": "building_wall_etics",
+        "label": "建筑外墙（外保温薄抹灰）",
+        "type": "Building",
+        "params": {
+          "rss": 1000000000,
+          "cs": 880,
+          "rhos": 2300,
+          "lambdas": 1.4,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.305,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 7.69,
+          "layers": [
+            {
+              "thickness": 0.005,
+              "lambda": 0.93,
+              "rho": 1800,
+              "cp": 1050
+            },
+            {
+              "thickness": 0.08,
+              "lambda": 0.04,
+              "rho": 20,
+              "cp": 1380
+            },
+            {
+              "thickness": 0.2,
+              "lambda": 1.74,
+              "rho": 2500,
+              "cp": 920
+            },
+            {
+              "thickness": 0.02,
+              "lambda": 0.87,
+              "rho": 1700,
+              "cp": 1050
+            }
+          ]
+        }
+      },
+      {
+        "name": "pv_panel",
+        "label": "通用太阳能板（FacetEB）",
+        "type": "Building",
+        "energyModel": "photovoltaic",
+        "params": {
+          "eta25": 0.21,
+          "gamma": -0.0035,
+          "bifaciality": 0,
+          "heatCapacityPerArea": 12000,
+          "convectiveScale": 1
+        }
+      },
+      {
+        "name": "pv_panel_mono",
+        "label": "单晶硅太阳能板（FacetEB）",
+        "type": "Building",
+        "energyModel": "photovoltaic",
+        "params": {
+          "eta25": 0.22,
+          "gamma": -0.0034,
+          "bifaciality": 0,
+          "heatCapacityPerArea": 12000,
+          "convectiveScale": 1
+        }
+      },
+      {
+        "name": "pv_panel_poly",
+        "label": "多晶硅太阳能板（FacetEB）",
+        "type": "Building",
+        "energyModel": "photovoltaic",
+        "params": {
+          "eta25": 0.19,
+          "gamma": -0.0038,
+          "bifaciality": 0,
+          "heatCapacityPerArea": 12500,
+          "convectiveScale": 1
+        }
+      },
+      {
+        "name": "pv_panel_bifacial",
+        "label": "双面太阳能板（FacetEB）",
+        "type": "Building",
+        "energyModel": "photovoltaic",
+        "params": {
+          "eta25": 0.215,
+          "gamma": -0.0034,
+          "bifaciality": 0.75,
+          "heatCapacityPerArea": 12500,
+          "convectiveScale": 1.1
+        }
+      },
+      {
+        "name": "tarp_fabric",
+        "label": "篷布织物薄膜（FacetEB）",
+        "type": "Building",
+        "energyModel": "membrane",
+        "params": {
+          "heatCapacityPerArea": 800,
+          "convectiveScale": 1
+        }
+      },
+      {
+        "name": "shade_net_fabric",
+        "label": "遮阳网薄膜（FacetEB）",
+        "type": "Building",
+        "energyModel": "membrane",
+        "params": {
+          "heatCapacityPerArea": 250,
+          "convectiveScale": 1
+        }
+      },
+      {
+        "name": "leaf_c3",
+        "label": "C3 植被",
+        "type": "Vegetation",
+        "params": {
+          "Vcmax": 80,
+          "m": 9,
+          "BallBerry": 0.01,
+          "Type": 3,
+          "kV": 0.6396,
+          "Rdparam": 0.015,
+          "Tparam": "0.2,0.3,288,313,328",
+          "Tyear": 25,
+          "beta": 0.507,
+          "kNPQs": 0,
+          "qLs": 1,
+          "stressfactor": 1,
+          "Tcor": 1
+        }
+      },
+      {
+        "name": "leaf_c4",
+        "label": "C4 植被",
+        "type": "Vegetation",
+        "params": {
+          "Vcmax": 60,
+          "m": 4,
+          "BallBerry": 0.01,
+          "Type": 4,
+          "kV": 0.7,
+          "Rdparam": 0.012,
+          "Tparam": "0.2,0.3,288,313,328",
+          "Tyear": 25,
+          "beta": 0.507,
+          "kNPQs": 0,
+          "qLs": 1,
+          "stressfactor": 1,
+          "Tcor": 1
+        }
+      },
+      {
+        "name": "tree_branch_wood",
+        "label": "树枝木质部",
+        "type": "Vegetation",
+        "energyModel": "wood",
+        "params": {
+          "rss": 1000000000,
+          "cs": 1700,
+          "rhos": 550,
+          "lambdas": 0.14,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "convectiveScale": 1.5
+        }
+      },
+      {
+        "name": "tree_trunk_wood",
+        "label": "树干木质部",
+        "type": "Vegetation",
+        "energyModel": "wood",
+        "params": {
+          "rss": 1000000000,
+          "cs": 1700,
+          "rhos": 650,
+          "lambdas": 0.16,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "convectiveScale": 1.2
+        }
+      },
+      {
+        "name": "soilset",
+        "label": "典型壤土",
+        "type": "Soil",
+        "params": {
+          "rss": 200,
+          "cs": 1180,
+          "rhos": 1100,
+          "lambdas": 1.55,
+          "Tsoil": 25,
+          "SMC": 25,
+          "Satwater": 0.45,
+          "soilResistanceMethod": "sellers",
+          "soilThermalMethod": "johansen"
+        }
+      },
+      {
+        "name": "soil_dry",
+        "label": "干燥土壤",
+        "type": "Soil",
+        "params": {
+          "rss": 4000,
+          "cs": 1000,
+          "rhos": 1600,
+          "lambdas": 0.8,
+          "Tsoil": 30,
+          "SMC": 10,
+          "Satwater": 0.38,
+          "soilResistanceMethod": "sellers",
+          "soilThermalMethod": "johansen"
+        }
+      },
+      {
+        "name": "soil_wet",
+        "label": "湿润土壤",
+        "type": "Soil",
+        "params": {
+          "rss": 800,
+          "cs": 1400,
+          "rhos": 1900,
+          "lambdas": 2,
+          "Tsoil": 22,
+          "SMC": 35,
+          "Satwater": 0.5,
+          "soilResistanceMethod": "sellers",
+          "soilThermalMethod": "johansen"
+        }
+      },
+      {
+        "name": "vehicle_material",
+        "label": "载具车身物化",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 900,
+          "rhos": 2700,
+          "lambdas": 10,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.007,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 7,
+          "vehiclePart": "body",
+          "layers": [
+            {
+              "thickness": 0.001,
+              "lambda": 50,
+              "rho": 7850,
+              "cp": 460
+            },
+            {
+              "thickness": 0.006,
+              "lambda": 0.04,
+              "rho": 60,
+              "cp": 1400
+            }
+          ],
+          "cabin": {
+            "enabled": true,
+            "occupants": 0,
+            "metabolicW": 100,
+            "speed": 0,
+            "ventilationACH": 0.5,
+            "windowCracked": false,
+            "crackedACH": 10,
+            "acOn": false,
+            "acPower": 3500,
+            "acSetpoint": 24,
+            "engineOn": false,
+            "enginePower": 15000,
+            "engineShare": 0.3,
+            "volume": 2.8,
+            "interiorCapacity": 80000,
+            "interiorArea": 8,
+            "interiorH": 8,
+            "absorbedFraction": 0.8,
+            "interior": {
+              "enabled": true,
+              "seatType": "fabric",
+              "shellRadFraction": 0.45,
+              "seatEffusivity": 200,
+              "dashboard": {
+                "share": 0.3,
+                "capacity": 10000,
+                "hcA": 8,
+                "radArea": 1
+              },
+              "seat": {
+                "share": 0.35,
+                "capacity": 35000,
+                "hcA": 24,
+                "radArea": 3
+              },
+              "wheel": {
+                "share": 0.05,
+                "capacity": 2000,
+                "hcA": 2,
+                "radArea": 0.25
+              },
+              "lining": {
+                "share": 0.3,
+                "capacity": 60000,
+                "hcA": 40,
+                "radArea": 8
+              }
+            },
+            "engine": {
+              "enabled": true,
+              "warm": false,
+              "warmTemperature": 90,
+              "blockCapacity": 70000,
+              "bayCapacity": 15000,
+              "blockToBay": 40,
+              "bayVent0": 0.04,
+              "bayVentK": 0.004,
+              "radiatorShare": 0.5,
+              "blockShare": 0.3,
+              "exhaustShare": 0.2,
+              "firewallG": 2
+            }
+          }
+        }
+      },
+      {
+        "name": "vehicle_glass_laminated",
+        "label": "载具前挡风夹层玻璃",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 840,
+          "rhos": 2500,
+          "lambdas": 1,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.00496,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 8,
+          "vehiclePart": "glass",
+          "layers": [
+            {
+              "thickness": 0.0021,
+              "lambda": 1,
+              "rho": 2500,
+              "cp": 840
+            },
+            {
+              "thickness": 0.00076,
+              "lambda": 0.2,
+              "rho": 1070,
+              "cp": 2000
+            },
+            {
+              "thickness": 0.0021,
+              "lambda": 1,
+              "rho": 2500,
+              "cp": 840
+            }
+          ]
+        }
+      },
+      {
+        "name": "vehicle_hood",
+        "label": "载具引擎盖（内侧=发动机舱空气）",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 900,
+          "rhos": 2700,
+          "lambdas": 10,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.0108,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 10,
+          "vehiclePart": "hood",
+          "layers": [
+            {
+              "thickness": 0.0008,
+              "lambda": 50,
+              "rho": 7850,
+              "cp": 460
+            },
+            {
+              "thickness": 0.01,
+              "lambda": 0.04,
+              "rho": 60,
+              "cp": 1400
+            }
+          ]
+        }
+      },
+      {
+        "name": "vehicle_tyre",
+        "label": "载具轮胎薄壳",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 900,
+          "rhos": 2700,
+          "lambdas": 10,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "vehiclePart": "underbody",
+          "heatCapacityPerArea": 12000
+        }
+      },
+      {
+        "name": "vehicle_trim",
+        "label": "载具塑料饰件薄壳",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 900,
+          "rhos": 2700,
+          "lambdas": 10,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "vehiclePart": "underbody",
+          "heatCapacityPerArea": 3750
+        }
+      },
+      {
+        "name": "vehicle_lamp",
+        "label": "载具灯具薄壳",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 900,
+          "rhos": 2700,
+          "lambdas": 10,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "vehiclePart": "underbody",
+          "heatCapacityPerArea": 5400
+        }
+      },
+      {
+        "name": "vehicle_glass",
+        "label": "载具玻璃",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 840,
+          "rhos": 2500,
+          "lambdas": 1,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.0048,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 8,
+          "vehiclePart": "glass",
+          "layers": [
+            {
+              "thickness": 0.0048,
+              "lambda": 1,
+              "rho": 2500,
+              "cp": 840
+            }
+          ]
+        }
+      },
+      {
+        "name": "vehicle_underbody",
+        "label": "载具内饰/底盘薄壳",
+        "type": "Vehicle",
+        "params": {
+          "rss": 1000000000,
+          "cs": 900,
+          "rhos": 2700,
+          "lambdas": 10,
+          "Tsoil": 25,
+          "SMC": 0,
+          "Satwater": 0,
+          "vehiclePart": "underbody",
+          "heatCapacityPerArea": 6000
+        }
+      },
+      {
+        "name": "ship_material",
+        "label": "船舶表面物化",
+        "type": "Ship",
+        "params": {
+          "rss": 4000,
+          "cs": 900,
+          "rhos": 2700,
+          "lambdas": 10,
+          "Tsoil": 30,
+          "SMC": 0,
+          "Satwater": 0,
+          "wallMode": "wall",
+          "thickness": 0.012,
+          "indoorTemperature": 22,
+          "indoorHeatTransferCoefficient": 7.69,
+          "layers": [
+            {
+              "thickness": 0.012,
+              "lambda": 50,
+              "rho": 7850,
+              "cp": 460
+            }
+          ],
+          "voxelWall": true,
+          "speed": 0
+        }
+      },
+      {
+        "name": "water_set",
+        "label": "水体物化参数",
+        "type": "Water",
+        "params": {
+          "rss": 0,
+          "heatCapacity": 4186000,
+          "mixingDepth": 2,
+          "evaporationCoefficient": 1,
+          "brdfModel": 1,
+          "refractiveIndex": 1.333,
+          "slopeVariance": 0,
+          "diffuseFraction": 0.02,
+          "initialTemperatureMode": "dailyMeanAir"
+        }
+      }
+    ],
+    "meteo": {
+      "path": "",
+      "start": 1,
+      "end": 48,
+      "z": 15,
+      "Tsold": 300,
+      "SatWater": 0.45,
+      "dTime": 1800,
+      "Ca": 380,
+      "latitude": 40,
+      "longitude": 116,
+      "year": 2019,
+      "timezone": 8
+    },
+    "atmosphere": {
+      "enabled": false,
+      "model": "midlatitude-summer",
+      "waterVapor": 2,
+      "aerosol": "rural",
+      "visibility": 23,
+      "lutFile": "assets/atmosphere/simple_modtran_lut.bin"
+    },
+    "mmwave": {
+      "enabled": true,
+      "platform": "station",
+      "frequencyGHz": 77,
+      "bandwidthGHz": 1,
+      "polarization": "VV",
+      "maxRangeM": 100,
+      "fovAzimuthDeg": 60,
+      "fovElevationDeg": 15,
+      "azimuthResolutionDeg": 1.5,
+      "elevationResolutionDeg": 3,
+      "path": [
+        [
+          15,
+          13
+        ]
+      ],
+      "heightM": 5,
+      "boresightAzimuthDeg": 10,
+      "tiltDeg": -3
+    }
+  }
+}

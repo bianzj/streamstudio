@@ -8,6 +8,7 @@
 #include "raytracing.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -148,7 +149,8 @@ public:
     }
 
     void render(std::size_t pixel, std::vector<float>& image, std::vector<float>& total,
-                std::vector<float>& radiance, std::vector<float>& throughput) const
+                std::vector<float>& radiance, std::vector<float>& throughput,
+                std::atomic<std::uint64_t>& nonFiniteValues, std::atomic<std::uint64_t>& nonFiniteSamples) const
     {
         const int width = m_scene.imageSize.x, height = m_scene.imageSize.y;
         const auto bands = m_scene.waves.size();
@@ -163,6 +165,15 @@ public:
             sampler.uniform();
             sampler.uniform();
             if (!path(ray, sampler, radiance, throughput)) return;
+            // A8-4：与 GPU（offline.rgen finiteSample）一致，任一波段非有限的样本整条丢弃、不计入 covered，
+            //       避免一个 NaN 样本把整个像元的该波段均值变成 NaN 再被置 0；只统计丢弃数（逐视角 warning）。
+            //       采样器序列已在 path 内推进，丢弃不改变后续样本；全为有限值时逐位不变。
+            for (std::size_t band = 0; band < bands; ++band) {
+                if (!std::isfinite(radiance[band])) {
+                    nonFiniteSamples.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
             ++covered;
             for (std::size_t band = 0; band < bands; ++band) total[band] += radiance[band];
         };
@@ -181,7 +192,10 @@ public:
             float value = total[band] / covered;
             if (!m_thermal[band]) value = m_reference > epsilon ? (std::max)(pi * value / m_reference, 0.0f) : 0.0f;
             else if (m_scene.isTemperature) value = value > epsilon ? atmosphereInversePlanckTemperature(m_scene.waves[band], value) : 0.0f;
-            require(std::isfinite(value), "non-finite sensor value");
+            if (!std::isfinite(value)) {
+                nonFiniteValues.fetch_add(1, std::memory_order_relaxed);
+                value = 0.0f;
+            }
             image[band * stride + pixel] = value;
         }
     }
@@ -334,17 +348,33 @@ int runCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<RaytracingIO>& s
         solver.m_pGeometry->updateHostAngle(*scene, view);
         std::fill(image.begin(), image.end(), 0.0f);
         const RasterPaths paths(*scene, tree);
+        std::atomic<std::uint64_t> nonFiniteValues{0};
+        std::atomic<std::uint64_t> nonFiniteSamples{0};  // A8-4：被丢弃的非有限路径样本数
         cpu::parallelRanges(pixels, 32, threads, [&](std::size_t begin, std::size_t end) {
             std::vector<float> total(bands), radiance(bands), throughput(bands);
-            for (auto pixel = begin; pixel < end; ++pixel) paths.render(pixel, image, total, radiance, throughput);
+            for (auto pixel = begin; pixel < end; ++pixel)
+                paths.render(pixel, image, total, radiance, throughput, nonFiniteValues, nonFiniteSamples);
         });
+        if (const std::uint64_t discarded = nonFiniteSamples.load(std::memory_order_relaxed); discarded > 0) {
+            std::cerr << "stream-engine: warning: RayTracing CPU view " << view + 1 << " discarded "
+                      << discarded << " non-finite path sample(s) from pixel averages\n";
+        }
+        const std::uint64_t dropped = nonFiniteValues.load(std::memory_order_relaxed);
+        if (dropped > 0) {
+            std::cerr << "stream-engine: warning: RayTracing CPU view " << view + 1 << " replaced "
+                      << dropped << " non-finite sensor value(s) with 0\n";
+        }
         if (input->m_pRaytracingXml->sensorxml.projection == Projection::PERSPECTIVE)
             solver.writePerspectiveImage(scene, input, image.data(), view);
         else
             solver.writeOrthImage(scene, input, image.data(), view);
+        solver.outputMicrowave(scene, input, view);
         std::cout << "PROGRESS\t" << (static_cast<long long>(view + 1) * 100 / scene->angles.size())
                   << "\tRayTracing CPU view " << view + 1 << '/' << scene->angles.size() << std::endl;
     }
+    // 配置级三维激光雷达：全部视角之后运行一次（未启用时直接返回；失败只写 warning）。
+    solver.outputLidar(scene, input);
+    solver.outputMmwave(scene, input);
     return 0;
 }
 

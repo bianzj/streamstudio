@@ -186,7 +186,7 @@ vec4 advectScalar(ivec3 cell, vec3 physicalVelocity, FluidCellMeta meta)
 // 模块：LBM 单步更新入口（见文件头的步骤 1–6）。
 void main()
 {
-    uint index = gl_GlobalInvocationID.x;
+    uint index = VOXEL_LINEAR_ID;
     uint count = uint(fluidParameters.grid.x * fluidParameters.grid.y
                       * fluidParameters.grid.z);
     if (index >= count || fluidParameters.grid.w == 0) return;

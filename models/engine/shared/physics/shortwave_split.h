@@ -7,8 +7,9 @@
 //   2. eccentricityFactor：Spencer (1971) 日地距离修正，用于大气顶水平辐照
 //   3. erbsDiffuseFraction：Erbs et al. (1982) 逐时散射比 kd(kt) 分段多项式
 //   4. split：按模式返回直射比例、晴空指数 kt 及来源（fixed / measured / erbs）
-// 数据流：fileio.cpp / fileio_json.cpp 调 parseMode 得 diffuseFractionMode
-//         → voxeleb.cpp、facetrtcore.cpp 逐气象节点调 split → 得到该节点的直射比例
+// 数据流：fileio.cpp / fileio_json.cpp / facetrtcore.cpp 统一经 stream::unified::parseOption<DiffuseSplit>
+//         解析 diffuseSplit（diffuseFractionMode 作别名，缺省 erbs）→ voxeleb.cpp、facetrtcore.cpp
+//         逐气象节点调 split → 得到该节点的直射比例
 // 约定：Rin、实测直射/散射为水平面 W m-2；太阳天顶角单位为度；directFraction 为 0..1
 // 注意：模式 fixed 完全保持旧工程行为（直接用配置的 directScatteringRatio）
 // ==========================================================================
@@ -53,13 +54,35 @@ inline int parseMode(std::string text)
 }
 
 // Spencer (1971) eccentricity correction (r0/r)^2 for day of year 1..366.
-// 实现：gamma = 2π(doy-1)/365 的傅里叶级数；doy 限幅到 1..366。
-inline double eccentricityFactor(int dayOfYear)
-{
-    const double gamma = 2.0 * 3.14159265358979323846 * (std::clamp(dayOfYear, 1, 366) - 1) / 365.0;
-    return 1.000110 + 0.034221 * std::cos(gamma) + 0.001280 * std::sin(gamma) +
-        0.000719 * std::cos(2.0 * gamma) + 0.000077 * std::sin(2.0 * gamma);
-}
+// 实现：gamma = 2π(doy-1)/365 的傅里叶级数；doy 限幅到 1..366。2026-12-12 起实现在单源核
+// shared/shader/stream/pixel_meteo.h（pxm_eccentricity，GPU 气象前置核同一份源码）；本头文件也在 C++17 的引擎里包含，
+// 故这里只给出该函数用到的宏局部实例化。
+namespace detail {
+#pragma push_macro("PX_FN")
+#pragma push_macro("PX_D")
+#pragma push_macro("PX_DSIN")
+#pragma push_macro("PX_DCOS")
+#pragma push_macro("PIXEL_METEO_H")
+#undef PX_FN
+#undef PX_D
+#undef PX_DSIN
+#undef PX_DCOS
+#undef PIXEL_METEO_H
+#define PX_FN inline
+#define PX_D double
+#define PX_DSIN(x) std::sin(x)
+#define PX_DCOS(x) std::cos(x)
+#define PXM_ECCENTRICITY_ONLY 1
+#include "../shader/stream/pixel_meteo.h"
+#undef PXM_ECCENTRICITY_ONLY
+#undef PIXEL_METEO_H
+#pragma pop_macro("PX_FN")
+#pragma pop_macro("PX_D")
+#pragma pop_macro("PX_DSIN")
+#pragma pop_macro("PX_DCOS")
+#pragma pop_macro("PIXEL_METEO_H")
+}  // namespace detail
+inline double eccentricityFactor(int dayOfYear) { return detail::pxm_eccentricity(dayOfYear); }
 
 // Erbs et al. (1982) hourly diffuse fraction kd(kt).
 inline double erbsDiffuseFraction(double kt)

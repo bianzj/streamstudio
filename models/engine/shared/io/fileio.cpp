@@ -35,6 +35,8 @@
 #include "../physics/radiation_spectrum.h"
 #include "../physics/shortwave_split.h"
 #include "../physics/unified_exchange.h"  // 2026-12-08 公式统一：晴空长波回退
+#include "../physics/engine_protocol_generated.h"  // 2026-12-15：统计 CSV 的模式标签取协议 label
+#include "../physics/atmosphere_lut_core.h"  // 2026-12-15：atmosphere_range（水汽 / 能见度范围唯一定义）
 #pragma once
 //#include "tinyxml.h"
 #include "../histream/structs.h"
@@ -189,7 +191,8 @@ bool FileIO::readXml(std::string Path, Mode mode) {
 // 模块：解析 <Atmosphere> 节点（大气订正选项）。
 // 输入：node 可为空（缺省返回默认值，enabled=false）。
 // 输出：AtmosphereXml；model/aerosol 非法时回退到 midlatitude-summer / rural，
-// waterVapor 限幅到 [0.5, 5.0]（单位待核对，疑为 g cm-2），visibility 限幅到 [10, 50] km。
+// waterVapor（g cm-2）、visibility（km）按 atmosphere_range 夹逼（2026-12-15：全引擎同一组值 [0, 20]、[0.5, 200]；
+// 原为 [0.5, 5.0]、[10, 50]）。
 AtmosphereXml FileIO::readAtmosphereXML(TiXmlNode* node) {
     AtmosphereXml atmosphere;
     if (node == nullptr || node->ToElement() == nullptr) return atmosphere;
@@ -206,7 +209,7 @@ AtmosphereXml FileIO::readAtmosphereXML(TiXmlNode* node) {
         && atmosphere.model != "midlatitude-winter") atmosphere.model = "midlatitude-summer";
     if (sonExists("waterVapor", element)) {
         const char* value = element->FirstChildElement("waterVapor")->GetText();
-        if (value != nullptr) atmosphere.waterVapor = std::clamp(std::stof(value), 0.5f, 5.0f);
+        if (value != nullptr) atmosphere.waterVapor = static_cast<float>(atmosphere_range::clampWaterVapor(std::stof(value)));
     }
     if (sonExists("aerosol", element)) {
         const char* value = element->FirstChildElement("aerosol")->GetText();
@@ -215,7 +218,7 @@ AtmosphereXml FileIO::readAtmosphereXML(TiXmlNode* node) {
     if (atmosphere.aerosol != "rural" && atmosphere.aerosol != "urban") atmosphere.aerosol = "rural";
     if (sonExists("visibility", element)) {
         const char* value = element->FirstChildElement("visibility")->GetText();
-        if (value != nullptr) atmosphere.visibility = std::clamp(std::stof(value), 10.0f, 50.0f);
+        if (value != nullptr) atmosphere.visibility = static_cast<float>(atmosphere_range::clampVisibility(std::stof(value)));
     }
     if (sonExists("lutFile", element)) {
         const char* value = element->FirstChildElement("lutFile")->GetText();
@@ -2202,8 +2205,21 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
             std::cerr << "stream-engine: warning: " << longwaveSwinbank
                       << " of them without humidity; Swinbank (1963) used instead\n";
     }
-    // 节点数取实际读到的行数。
+    // 节点数取实际读到的行数；把气象起止节点收拢到 [0, n_node] 并保证 end > start，避免短气象文件触发越界崩溃。
     n_node = static_cast<int>(meteos.size());
+    if (m_pVoxelebXml) {
+        const int origStart = m_pVoxelebXml->meteoxml.startTimeNode;
+        const int origEnd = m_pVoxelebXml->meteoxml.endTimeNode;
+        const int clampedStart = std::clamp(origStart, 0, std::max(0, n_node - 1));
+        const int clampedEnd = std::clamp(origEnd, clampedStart + 1, n_node);
+        if (clampedStart != origStart || clampedEnd != origEnd) {
+            std::cerr << "stream-engine: warning: meteorology node range [" << origStart << ", " << origEnd
+                      << ") exceeds available " << n_node << " row(s) in " << meteofile
+                      << "; clamped to [" << clampedStart << ", " << clampedEnd << ")\n";
+            m_pVoxelebXml->meteoxml.startTimeNode = clampedStart;
+            m_pVoxelebXml->meteoxml.endTimeNode = clampedEnd;
+        }
+    }
 
     ///-----------------------------------------------------------------------------
     ///   WaveLength and atmospheric condition
@@ -2592,11 +2608,14 @@ bool FileIO::writeTIFData(const std::string& projectDir, const float* pData, int
             return false;
         }
     }
-    // 步骤 5：追加统计 CSV。文件名由模式决定：_v* 后缀且有时间为 voxeleb，无时间为 voxelrt，其余为 raytracing；
+    // 步骤 5：追加统计 CSV。文件名由模式决定：_v* 后缀且有时间为 voxeleb，无时间为 voxelrt；
+    // _f* 后缀（面元引擎成像，2026-12-11 起由引擎写出）有时间为 faceteb，无时间为 facetrt；其余为 raytracing；
     // 同一 FileIO 实例内首次写某个 CSV 时覆盖旧文件并写表头，之后追加。
     const bool voxelOutput = modelSuffix.rfind("_v", 0) == 0;
+    const bool facetOutput = modelSuffix.rfind("_f", 0) == 0;
     const std::string statisticsSuffix = voxelOutput
         ? (t >= 0.0f ? "voxeleb" : "voxelrt")
+        : facetOutput ? (t >= 0.0f ? "faceteb" : "facetrt")
         : "raytracing";
     const std::filesystem::path statisticsPath =
         std::filesystem::path(projectDir)
@@ -2612,8 +2631,9 @@ bool FileIO::writeTIFData(const std::string& projectDir, const float* pData, int
             statistics << "file,mode,time,vza,vaa,sza,saa,band_index,band_name,count,min,max,mean,stddev\n";
         }
         const std::string fileName = std::filesystem::path(outputPath).filename().string();
-        const std::string modeName = voxelOutput
-            ? (t >= 0.0f ? "VoxelEB" : "VoxelRT") : "Raytracing";
+        // 2026-12-15：模式标签取协议 kSolvers 的 label（原手写 'Raytracing'，协议为 'RayTracing'）。
+        const auto* solverInfo = stream_engine::protocol::findSolver(statisticsSuffix);
+        const std::string modeName = solverInfo ? std::string(solverInfo->label) : statisticsSuffix;
         // 辅助 lambda：CSV 字段加双引号并把内部的双引号转义为两个双引号。
         auto csv = [](const std::string& value) {
             std::string escaped;

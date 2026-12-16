@@ -2,6 +2,16 @@
 
 # FacetEB GPU 能量与生理计算
 
+## 当前执行方式（2026-12-12）
+
+- FacetRT 和 FacetEB 的 `auto`、`gpu` 都优先 GPU。FacetRT 主求解失败后整段改由 CPU 计算。FacetEB 初始化失败走 CPU；只有能量核不可用时，保留 GPU 辐射并用 CPU 解能量平衡。传感器成像失败单独切换，不覆盖主求解后端。
+- FacetEB 在时次内遇到设备异常时，重建 CPU 可见性图，重试出错阶段并在后续阶段沿用 CPU。耦合迭代失败则恢复本节点入口的表面温度、柱显热、1/L 和对流速度，重新闭合当前节点，不重复推进热历史或写出已提交的节点。已经完成的短波计算保留，因此结果不保证等于从头运行 CPU。`faceteb_run.json` 的 `execution` 是最终后端，`backendHistory` 记录中途切换及原因；设备初始化失败只写 `execution.fallback`。
+- 能量计算仍需 `shaderFloat64`。显热在 CPU 端按原顺序汇总，以更新阵风和可选的稳定度订正。每次常规更新从 GPU 回传每面元四个显热值，上传一对交换参数；街谷和审计还回读温度。完整状态在最终输出或审计时取回。集总热质量仍用 CPU 能量路径，土柱预计算、稳定度汇总也在 CPU。
+- `control.facetSensitivity` 的四种参数均可在 CPU 或 GPU 能量后端运行。正、负扰动从同一份基态出发，固定短波、交换参数、街谷状态和前一节点热历史。`completed[].sensitivity.backend` 标明实际求导后端。可选产品失败记录到 `sensitivityFailures`，不丢弃主产品。
+- 面元专项检查：`node tools/regression/run.mjs --facet-checks`（只用内置 001 场景，需支持双精度的 GPU，不更新基线）。测试钩子 `STREAM_ENGINE_FACET_GPU_FAIL` 支持 `rt:1`、`eb-init:1`、`eb-kernel:1`、`eb-sunlit:N`、`eb-shortwave:N`、`eb-energy:N`，N 从实际运行的第一个节点起按 1 计数。成像另用 `STREAM_ENGINE_FACET_IMAGE_GPU_FAIL`。正常运行不要设置这些变量。
+
+## 以下为早期实现与测试记录
+
 FacetEB 的 Vulkan 路径将入射辐射汇总、Collatz / Farquhar C3/C4 叶片生理耦合、面元能量通量、温度更新和收敛最大值归约放到 GPU。温度、通量及长波光学状态在耦合迭代期间驻留显存；每轮仅回传收敛标量。最终数组在时间节点完成后读取，输出格式不变。
 
 原有 24 次气孔阻力二分、最多 32 次温度根求解、固定 64 次辐射迭代、外层耦合预算和所有收敛阈值保持原样。根求解使用 FP64；着色器自行实现双精度 exp/log，避免 GLSL 单精度超越函数降低根求解精度。浮点舍入允许产生微小差异，不要求逐位相同。

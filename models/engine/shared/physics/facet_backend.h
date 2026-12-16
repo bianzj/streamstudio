@@ -1,6 +1,7 @@
 #pragma once
 
 #include <exception>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -8,7 +9,10 @@ namespace histream::facet {
 
 enum class Backend { Cpu, Gpu, Auto };
 
-// 缺省（空串）为 auto（2026-12-05 起，原为 gpu）：先试 GPU，失败回退 CPU 并标注；显式 "gpu" 仍不回退。
+// 显式要求的数值核对失败，不能用 CPU 重跑掩盖不一致。
+struct AuditMismatch : std::runtime_error { using std::runtime_error::runtime_error; };
+
+// 缺省为 auto。auto 和显式 gpu 均先试 GPU，失败时报告原因并回退原生 CPU。
 inline Backend requestedBackend(std::string_view name)
 {
     if (name == "cpu") return Backend::Cpu;
@@ -24,15 +28,16 @@ inline const char* backendName(Backend backend)
 }
 
 // Each mode supplies the portion safe to retry. FacetRT can restart its full
-// radiation pass, while FacetEB switches only before stepping its history.
+// radiation pass. FacetEB uses this for device setup; later retries are stage-local.
 template<class Cpu, class Gpu, class OnFallback>
 decltype(auto) runBackend(Backend backend, Cpu&& cpu, Gpu&& gpu, OnFallback&& fallback)
 {
     if (backend == Backend::Cpu) return std::forward<Cpu>(cpu)();
     try {
         return std::forward<Gpu>(gpu)();
+    } catch (const AuditMismatch&) {
+        throw;
     } catch (const std::exception& error) {
-        if (backend != Backend::Auto) throw;
         std::forward<OnFallback>(fallback)(error);
     }
     return std::forward<Cpu>(cpu)();

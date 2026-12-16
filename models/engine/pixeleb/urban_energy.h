@@ -32,6 +32,7 @@ namespace stream {
 struct UrbanEnergySetup {
     UrbanBuilding building;
     UrbanCanopy canopy;  // street vegetation (lai = 0: bare street)
+    // 2026-12-15：调用方（pixeleb.cpp）未手填时传入内置物理光谱 UrbanRoof / UrbanWall 的太阳加权宽带值；这里的数只是兜底缺省。
     double roofReflectance = 0.2, wallReflectance = 0.25, streetReflectance = 0.15;  // broadband shortwave
     double roofEmissivity = 0.95, wallEmissivity = 0.92, streetEmissivity = 0.955, leafEmissivity = 0.975;
     double roofConductivity = 1.5, roofCapacity = 1.0e6, roofThickness = 0.5;

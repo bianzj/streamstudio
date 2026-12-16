@@ -11,6 +11,8 @@
 //      直射分配、天空视角、互易交换因子），能量平衡的短波 / 长波按面元合成（实现在 pixeleb/cone_energy.*）
 // 约定：角度为度；冠层参数沿用 CanopyStructure（standard 闭合）；锥面上的冠层按面元面积折算
 //       （LAI 与树冠密度乘 cos β）；只有 double 版本。参考值见 tests/stream/data/tirt_parity_t3b.txt。
+//       2026-12-12 起热红外权重、反射率与地形交换项的实现在单源核 shader/stream/pixel_cones.h（GPU 同一份），
+//       锥类上限 16（超过时 ConeTerrain 无效并给出原因，调用方按平地降级）。
 // ==========================================================================
 
 #pragma once
@@ -53,14 +55,18 @@ public:
         std::vector<std::vector<double>> facetWeight;  // [shape][direction]
     };
     const Share& share() const { return share_; }
+    // 单源核的锥群表（pixel_kernels.h packConeTerrain，C++ 布局）：构造时打包一次，各线程只读。
+    const std::vector<double>& kernelTable() const { return kernel_; }
 
 private:
+    void packKernel();
     std::vector<ConeShape> shapes_;
     bool valid_ = false, flat_ = false;
     std::string problem_;
     double occupied_ = 0.0;
     Hemisphere hemisphere_;
     Share share_;
+    std::vector<double> kernel_;
 };
 
 struct ConeScatterTerms {

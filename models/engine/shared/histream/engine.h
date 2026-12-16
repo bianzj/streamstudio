@@ -61,6 +61,17 @@ public:
     int run();
     // 释放所选后端与 AppSetting 资源。
     void destroy();
+    // 仅在已选择真实 GPU 的体元设备阶段允许重试。项目解析失败不在此范围内。
+    bool voxelCanRetry() const { return !m_preparingHost && !m_voxelRequest.empty() && !appSetting.softwareDevice; }
+    const std::string& voxelRequest() const { return m_voxelRequest; }
+    // A8-3：RayTracing 在 auto/gpu 请求下、设备初始化或资源创建阶段失败时，允许入口改用软件 Vulkan（vk-cpu）重试一次。
+    //       工程解析/场景读入（m_preparingHost）失败、或已在软件设备上失败时不重试。
+    bool raytracingCanRetry() const { return !m_preparingHost && !m_raytracingRequest.empty() && !appSetting.softwareDevice; }
+    const std::string& raytracingRequest() const { return m_raytracingRequest; }
+    void setRetry(const std::string& requested, const std::string& reason) {
+        appSetting.retryRequested = requested;
+        appSetting.retryReason = reason;
+    }
 
 private:
     // 按优先级查找 Facet 着色器目录：可执行文件旁 shader/<name>，当前目录 shader/<name>，
@@ -81,6 +92,9 @@ private:
     std::shared_ptr<VoxelebIO>  m_pVoxelebio;
     std::shared_ptr<Voxelrt>    m_pVoxelrt;
     std::shared_ptr<VoxelrtIO>  m_pVoxelrtio;
+    std::string m_voxelRequest;
+    std::string m_raytracingRequest;  // A8-3：非空 = RayTracing 请求了 auto/gpu 后端（见 raytracingCanRetry）
+    bool m_preparingHost = false;
     bool m_nativeCpu = false;
     int m_nativeCpuThreads = 1;
     std::unique_ptr<Geometry> m_nativeCpuGeometry;

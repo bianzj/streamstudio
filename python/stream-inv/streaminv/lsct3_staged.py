@@ -137,7 +137,8 @@ def build_view(temperature, view_zenith, view_azimuth, solar_zenith, solar_azimu
     """由一个视角的输入算三组分权重、表观辐射和阳照土壤份额。所有输入是同形状的二维数组（角度为度）。
 
     observation："lst" 表示输入是该视角的方向地表温度（已做大气与发射率校正），表观辐射 = B(LST)·ε_eff，
-    ε_eff 为土壤/叶片发射率按半球覆盖度混合并加 5% 多次散射项、上限 0.995（与 LS4T 两组分流程相同的口径）；
+    ε_eff 为同一组 TiRT 四组分热权重之和（方向有效发射率；2026-12-14 起，原为 LS4T 半球覆盖度混合 + 5% 散射、上限 0.995），
+    因此等温像元的反演温度等于输入温度；
     "brightness_temperature" 表示输入是地表出射亮温，表观辐射 = B(T_b)。
     clear：可用掩膜（True 为可用，等价于 LS4T 的“无云且土地覆盖有效”），缺省全部可用。
     storage_dtype：LS4T 的 build_view 把权重、辐射、份额存成 float32；与案例脚本逐位对照时传 np.float32，
@@ -172,9 +173,10 @@ def build_view(temperature, view_zenith, view_azimuth, solar_zenith, solar_azimu
         eff = component_emissivities(lai, hotspot, es, ev, vza, sza, relative)
         weight = np.column_stack((eff[0], eff[1], eff[2] + eff[3]))
         if observation == "lst":
-            fvc = 1 - np.exp(-.825 * lai * .5)
-            emis = np.minimum(es * (1 - fvc) + ev * fvc + (1 - es) * ev * .05 * (1 - fvc), .995)
-            radiance = planck(wavelength_um, tlst) * emis
+            # 2026-12-14（E1-1）：方向有效发射率取同一组 TiRT 四组分权重之和（与引擎、inv.split_window 同一口径），
+            # 不再用 LS4T 的半球覆盖度近似 fvc = 1 − exp(−0.825·LAI·0.5) + 5% 散射、上限 0.995——
+            # 那是第二套发射率关系，与上面的权重不自洽，等温像元会反演偏冷约 1–1.5 K。
+            radiance = planck(wavelength_um, tlst) * weight.sum(axis=1)
         else:
             radiance = planck(wavelength_um, tlst)
         usable = np.isfinite(weight).all(1) & (weight >= -1e-6).all(1) & np.isfinite(radiance)

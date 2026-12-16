@@ -161,7 +161,9 @@ def read_native_product(input_path: str | Path, view: str = "nadir") -> AatsrDat
         view_zenith_deg=90.0 - elevation,
         latitude_deg=latitude,
         longitude_deg=longitude,
-        cloud_mask=np.asarray(cloud != 0, dtype=bool),
+        # ESA ENVISAT AATSR L1B cloud_flags：bit 0 (0x0001) 为 LAND，bit 1 (0x0002) 为 CLOUDY 汇总位；
+        # 不能用 cloud != 0，否则晴空陆地像元（bit 0 = 1）会被全部当成云掩膜掉。
+        cloud_mask=(np.asarray(cloud, dtype=np.uint16) & 0x0002) != 0,
     )
     item.validate()
     return item

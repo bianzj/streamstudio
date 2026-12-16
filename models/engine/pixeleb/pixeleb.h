@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <string>
 #include <vector>
 
 namespace stream {
@@ -33,6 +34,8 @@ struct PixelEbSpectra {
     const std::map<int, std::vector<float>>& leafTransmittance;
     const std::map<int, std::vector<float>>& flatGround;
     const std::vector<std::vector<float>>& soil;
+    // 2026-12-15：城市屋顶 / 墙面内置物理光谱（UrbanRoof / UrbanWall）的太阳加权宽带反照率（未手填反射率时用）。
+    double urbanRoofAlbedo = 0.2, urbanWallAlbedo = 0.25;
 };
 
 struct PixelEbInputs {
@@ -62,6 +65,9 @@ struct PixelEbInputs {
     const std::vector<int>* leafKeys = nullptr;
     const std::vector<float>* vcmax = nullptr;
     const std::vector<float>* canopyHeight = nullptr;
+    // 2026-12-12 像元 EB 的 GPU 版本：0 = CPU，1 = auto（场景够大时 GPU），2 = gpu（显式；不可用时回退 CPU 并写 warning）。
+    // 同化开启时调用方传 0（观测算子须与 CPU 重解一致）。
+    int energyBackend = 0;
 };
 
 struct PixelEbDiagnostics {
@@ -82,11 +88,16 @@ struct PixelEbDiagnostics {
     long long jointSolverPixels = 0; // 任一时次用过联合求解后备的像元（T6）
     long long jointSolverNodes = 0;  // 用过联合求解后备的像元时次（T6）
     long long conePixels = 0;        // 过境时刻按统计锥复合地形求解的像元（T3b）
+    long long gpuPixels = 0;         // 2026-12-12：在 GPU 上求解的像元（0 = 全部 CPU）
+    std::string gpuDevice;           // GPU 名称（gpuPixels > 0 时）
+    std::string gpuFallback;         // 非空：请求了 GPU 但改用 CPU 的原因
+    std::string gpuValidation;       // 影子校验（STREAM_PIXELEB_VALIDATE）的摘要；空 = 没有校验
 };
 
 // Zero-based indices in the forcing raster, also consumed by the imaging operators.
 constexpr size_t kPixelEbAirTemperatureBand = 0;  // 2026-12-08（规范 §1.20）：成像的过境太阳位置折射用 Ta、p
 constexpr size_t kPixelEbPressureBand = 2;
+constexpr size_t kPixelEbWindBand = 3;            // 2026-12-15：微波海面风速（未显式给出 waterWindMs 时）
 constexpr size_t kPixelEbShortwaveBand = 4;
 constexpr size_t kPixelEbLongwaveBand = 5;
 
@@ -99,6 +110,7 @@ struct PixelEbNodeConvergence {
 
 struct PixelEbProducts {
     std::vector<std::vector<float>> forcing, fluxes;
+    std::vector<std::vector<float>> ecoFluxes;        // 2026-12-16：可选 5 波段 [ET, Ec, Es, GPP, NPP]（outputEcoFluxes=true 时填充）
     std::vector<std::vector<float>> urbanComponents;  // T5: 8 bands (urban_scene.h order), empty without urban classes
     std::vector<float> diffuseFraction;
     PixelEbDiagnostics diagnostics;

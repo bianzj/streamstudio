@@ -38,6 +38,9 @@
 
 #include "nvvk/resourceallocator_vk.hpp"
 #include "structs_cg.h"
+#include "../physics/microwave_3d.h"
+#include "../physics/lidar_config.h"
+#include "../physics/mmwave_config.h"
 #include "../physics/terrain_environment.h"
 #include "../geometry/voxelflags.h"
 #include "../../thirdparty/histream/src/magic_enum.hpp"
@@ -235,6 +238,10 @@ struct FluspectParam
     float Cdm{0.0f};
     float Cs{0.0f};
     float N{0.0f};
+    // 2026-12-16：PROSPECT-D 扩展色素（μg cm⁻²，与像元引擎 surface.car / anth 同义）。工程光谱参数不读这两项（缺省 0，
+    //   与原 5 参数逐位相同）；只有 VoxelRT 逐列叶片参数（surface_raster.h）的光谱变体会设置。
+    float Car{0.0f};
+    float Anth{0.0f};
 };
 
 // 结构：BSM 土壤光谱模型参数：SMC 土壤含水量（缺省 25，按百分数写法；soil_tir_emissivity.h 同时兼容百分数与体积分数）、
@@ -424,6 +431,19 @@ struct SettingXml
     // Voxel proxy-mesh vertex format (control.voxelProxyGeometry: "full" = 0, "position" = 1,
     // "positionNoIndex" = 2; STREAM_ENGINE_VOXEL_PROXY overrides).
     int voxelProxyGeometry{voxelflags::kDefaultProxyGeometry};
+    // 2026-12-16：VoxelEB 热启动切线敏感度 control.voxelSensitivity（voxeleb/voxel_sensitivity.h）。groups 为空 = 未配置。
+    //   parameter：0 soilMoisture（相对）| 1 vcmax（相对）| 2 airTemperature（绝对 K）| 3 windScale（相对）；
+    //   maskFile 为空 = 全场（airTemperature / windScale 忽略 mask）。
+    struct VoxelSensitivityGroup {
+        std::string name;
+        int parameter{0};
+        double step{0.05};
+        std::string maskFile;
+        int maskBand{1};
+    };
+    int voxelSensitivityIterations{24};
+    std::vector<VoxelSensitivityGroup> voxelSensitivityGroups;
+    std::vector<std::string> voxelSensitivityWarnings;
 
 
 
@@ -555,6 +575,10 @@ struct ObjEntity
     bool isFromFile{false};
     std::string file;
 
+    // 2026-12-15 配置级三维微波：每个网格的微波表面类别（SurfaceKind 取值；-1 = 火焰/雾等对微波透明的介质，射线穿过）。
+    // 由工程读取时按对象类别（Ship/Vehicle → 金属）、材质 energyModel=wood（木质）与名称推断。
+    std::vector<int> microwaveKinds;
+
 };
 
 // 结构：基元形状：类型、高/宽/长（m）和位置 pos（m）。
@@ -608,6 +632,8 @@ struct PrimEntity
     // true: turbid voxels take their leaf area density from the OBJ facet
     // area inside each voxel instead of the canopy density parameter.
     bool leafDensityFromGeometry{false};
+    // 每网格的微波/主动传感器表面类别（mw3d::SurfaceKind 编码，-1 透明；与 ObjEntity::microwaveKinds 同一规则）。
+    std::vector<int> microwaveKinds;
     // A vegetation OBJ may contain both foliage and woody meshes.
     std::vector<Type> types;
 };
@@ -649,7 +675,12 @@ struct SceneXml
     std::vector<ObjEntity> objEntities;
     std::vector<PrimEntity> primEntities;
 
-
+    // 2026-12-15：configuration.scene.soilWater（逐体元土壤水柱，内容同 water.json）的 JSON 文本；空表示未配置。
+    // 由 voxeleb/cpu_water_input.h 统一解析（CPU、GPU 后端同一入口），仅 eVoxelEB 使用。
+    std::string soilWaterJson;
+    // 2026-12-15：三维栅格参数（configuration.scene.soilMoisture / lai / vegetationHeight / vegetationBase / ladFile）的
+    // JSON 文本（文件路径已为绝对路径）；空表示未配置（原行为）。由 shared/geometry/surface_raster.h 统一解析，VoxelRT、VoxelEB 使用。
+    std::string surfaceRastersJson;
 
     //glm::vec2 demResolution;   // to DEM resolution if(-1) change nothing;
 };
@@ -704,6 +735,13 @@ struct RaytracingXml
     // component materials
     std::vector<SpectralXml> spectralxmls;
     std::vector<ThermalXml> thermalxmls;
+    // 2026-12-15 配置级三维被动/主动微波（不在界面显式展示，缺省关闭）。
+    histream::mw3d::Config microwavexml;
+    histream::mw3d::RadarConfig radarxml;
+    // 2026-12-15 配置级三维激光雷达点云/全波形模拟（configuration.lidar，缺省关闭；见 physics/lidar_config.h）。
+    histream::lidar::Config lidarxml;
+    // 2026-12-15 配置级三维主动毫米波雷达点云（configuration.mmwave，缺省关闭；见 physics/mmwave_config.h）。
+    histream::mmwave::Config mmwavexml;
 
 };
 
@@ -750,6 +788,11 @@ struct  VoxelEBXml
     LightXml lightxml;  // for solar angle
     SensorXml sensorxml; // for viewing angle
     AtmosphereXml atmospherexml;
+    histream::mw3d::Config microwavexml;
+    histream::mw3d::RadarConfig radarxml;
+    // 2026-12-16 配置级激光雷达 / 毫米波雷达点云（体元浑浊介质版本，见 physics/voxel_active.h）。
+    histream::lidar::Config lidarxml;
+    histream::mmwave::Config mmwavexml;
 
 
     // Scene structural, i.e., background and its result;
@@ -783,6 +826,11 @@ struct  VoxelRTXml
     LightXml lightxml;  // for solar angle
     SensorXml sensorxml; // for viewing angle
     AtmosphereXml atmospherexml;
+    histream::mw3d::Config microwavexml;
+    histream::mw3d::RadarConfig radarxml;
+    // 2026-12-16 配置级激光雷达 / 毫米波雷达点云（体元浑浊介质版本，见 physics/voxel_active.h）。
+    histream::lidar::Config lidarxml;
+    histream::mmwave::Config mmwavexml;
 
 
     // Scene structural, i.e., background and its result;

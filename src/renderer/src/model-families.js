@@ -1,41 +1,42 @@
 // Solver IDs are persisted by each workbench. Family preferences are UI-only,
 // so opening a project never needs to alter its format or its saved configuration.
-export const MODEL_FAMILIES = {
-  facet: { radiation: 'eFacetRT', energy: 'eFacetEB' },
-  voxel: { radiation: 'eVoxelRT', energy: 'eVoxelEB' },
-  pixel: { radiation: 'pixel-rt', energy: 'pixel-eb' },
-  ray: { radiation: 'eRaytracing' }
-}
+// Canonical solver metadata comes from protocol/engine.json (engine-protocol.generated.js).
+import { ENGINE_SOLVERS, normalizeSolverMode, solverDescriptor, solverLabel } from './engine-protocol.generated.js'
+
+// 2026-12-15：由统一协议推导（不再手写求解器列表）：family → { radiation: RT 求解器的 ui 名, energy: EB 求解器的 ui 名 }，
+//   结果与原手写表相同（facet/voxel 用 e* 名、pixel 用 pixel-rt/pixel-eb、ray 只有 radiation）。
+export const MODEL_FAMILIES = Object.freeze(ENGINE_SOLVERS.reduce((families, solver) => {
+  const slot = solver.physics === 'eb' ? 'energy' : 'radiation'
+  families[solver.family] = { ...(families[solver.family] || {}), [slot]: solver.ui }
+  return families
+}, {}))
 
 export function familyOf(mode) {
-  return Object.keys(MODEL_FAMILIES).find((key) => {
-    const model = MODEL_FAMILIES[key]
-    return model.radiation === mode || (model.energy && model.energy === mode)
-  })
+  return solverDescriptor(mode)?.family
 }
 
 export function solverName(mode) {
-  if (mode === 'pixel-eb') return 'PixelEB'
-  if (mode === 'pixel-rt') return 'PixelRT'
-  if (mode === 'eRaytracing') return 'RayTracing'
-  return mode.replace(/^e/, '')
+  return solverLabel(mode)
 }
 
 export function temperatureSource(mode) {
-  if (mode === 'eRaytracing') return '不求解能量平衡'
-  if (mode === MODEL_FAMILIES[familyOf(mode)]?.energy) return '气象驱动求解温度'
-  return mode === 'pixel-rt' ? '给定组分温度' : '材质预设温度'
+  const solver = solverDescriptor(mode)
+  if (!solver) return '材质预设温度'
+  if (solver.id === 'raytracing') return '不求解能量平衡'
+  if (solver.physics === 'eb') return '气象驱动求解温度'
+  return solver.domain === 'pixel' ? '给定组分温度' : '材质预设温度'
 }
 
 export function createModelSelection(initialMode) {
   const remembered = new Map()
   function remember(mode) {
-    const family = familyOf(mode)
-    if (family) remembered.set(family, mode)
+    const solver = solverDescriptor(mode)
+    if (solver) remembered.set(solver.family, solver.ui)
   }
   remember(initialMode)
   return {
     remember,
+    canonicalOf(mode) { return normalizeSolverMode(mode) },
     modeFor(family) { return remembered.get(family) || MODEL_FAMILIES[family]?.radiation }
   }
 }

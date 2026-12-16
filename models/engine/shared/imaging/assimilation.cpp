@@ -228,6 +228,7 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
     std::vector<unsigned char> jointAccepted(as.joint ? pixels : 0, 0);
     std::vector<std::vector<float>> backgroundControls(3, std::vector<float>(pixels, kNaN));
     std::vector<std::vector<float>> fluxes(eb ? 4 : 0, std::vector<float>(pixels, kNaN));
+    std::vector<std::vector<float>> ecoFluxes(eb ? 5 : 0, std::vector<float>(pixels, kNaN));
 
     // 各类计数与按行部分和：并行区内用 reduction 累加；O−B/O−A/DFS 按行累加后再按行序求和，
     // 使最后一位小数确定（见下方 E3 注释）。
@@ -275,7 +276,11 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
             if (!sun.ok) { finish(kQaInputInvalid); continue; }
             const int code = static_cast<int>(std::lround(in.type[pixel]));
             const double moistureB = std::isfinite(in.soilMoisture[pixel]) ? in.soilMoisture[pixel] : in.classes.defaultSoilMoisture;
-            const double vcmaxB = entry->photosynthesis.vcmax;
+            // A3-3：EB 同化背景 Vcmax 优先使用逐像元栅格（有限正值），与 EB 背景场求解一致，否则回退地类值。
+            const double vcmaxB = (in.vcmax && in.vcmax->size() == pixels &&
+                                   std::isfinite((*in.vcmax)[pixel]) && (*in.vcmax)[pixel] > 0.0f)
+                                  ? static_cast<double>((*in.vcmax)[pixel])
+                                  : entry->photosynthesis.vcmax;
 
             // 步骤 3c：构建热红外场景（含地形/坡面几何）与观测列表 obs。
             //         每个观测须：温度在 [kTemperatureLow, kTemperatureHigh]、误差为有限正数、QA 被接受；
@@ -285,6 +290,27 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
             ThermalScene scene;
             const bool sceneOk = thermalSceneAt(in.terrain, pixel, sun.zenith, sun.azimuth, vz, va, scene);
             setThermalMaterial(scene, config, *entry, in.soilEmissivity, code);
+            // 2026-12-16：垄行/树冠与统计锥复合地形接入同化热红外与光学观测算子（与正向成像闭合）。
+            const ConeTerrain* cone = in.coneTerrains && code >= 0 && code < 256 ? (*in.coneTerrains)[code] : nullptr;
+            const CanopyStructure* structure = in.canopyStructures && code >= 0 && code < 256 &&
+                    (*in.canopyStructures)[code].structured()
+                ? &(*in.canopyStructures)[code] : nullptr;
+            const RowHemisphere* rowTable = nullptr;
+            if (structure && structure->kind == CanopyKind::Row && in.rowTables) {
+                const auto found = in.rowTables->find(code);
+                if (found != in.rowTables->end()) rowTable = &found->second;
+            }
+            const auto attachGeometry = [&](ThermalScene& target) {
+                if (cone) {
+                    target.cones = cone;
+                    target.structure = structure;
+                    target.rowTable = rowTable;
+                } else if (structure) {
+                    target.structure = structure;
+                    target.rowTable = rowTable;
+                }
+            };
+            attachGeometry(scene);
             // 2026-12-09 方法选项（决定 #5）：反射天空的等效温度随观测天顶角（skyAngularModel = angular；isotropic 时与原来逐位相同）。
             const double skyAir = in.skyAirTemperature ? static_cast<double>((*in.skyAirTemperature)[pixel]) : -1.0;
             const double skyLw = in.skyLongwave ? static_cast<double>((*in.skyLongwave)[pixel]) : NAN;
@@ -297,6 +323,7 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                 if (!(z >= 0 && z < 90) || !(a >= -360 && a <= 360)) continue;
                 viewOk[v] = thermalSceneAt(in.terrain, pixel, sun.zenith, sun.azimuth, z, a, viewScenes[v]) ? 1 : 0;
                 setThermalMaterial(viewScenes[v], config, *entry, in.soilEmissivity, code);
+                attachGeometry(viewScenes[v]);
                 viewScenes[v].skyTemperature = in.skyLongwave ? skyTemperatureForView(skyLw, z, config.skyAngularModel, skyAir) : NAN;
             }
             std::vector<Observation> obs;
@@ -324,8 +351,15 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                     addThermal(Source::Component, k, -1, data[k][pixel], errors, qa);
             }
             const bool thermalPixelObserved = !obs.empty();
+            const int leafCode = (in.leafKey && in.leafKey->size() == pixels && (*in.leafKey)[pixel] >= 0)
+                ? (*in.leafKey)[pixel] : code;
+            const bool homSlopeOptical = !cone && !structure && config.opticalTerrainSlope &&
+                (in.terrain.mode == TerrainRadiation::Single || in.terrain.mode == TerrainRadiation::Facet) &&
+                in.terrain.slope && !in.terrain.slope->empty() &&
+                in.terrain.aspect && !in.terrain.aspect->empty();
+            const bool needsOpticalFacing = homSlopeOptical || (!cone && structure != nullptr);
             bool opticalPixel = false;
-            if (withOptical && sun.zenith < 90.0 && in.leafBandReflectance.count(code) > 0)
+            if (withOptical && sun.zenith < 90.0 && (!needsOpticalFacing || sceneOk) && in.leafBandReflectance.count(leafCode) > 0)
                 for (size_t b = 0; b < config.opticalBands.size(); ++b) {
                     const float y = reflectance[b][pixel];
                     const double sigma = sigmaAt(opticalErrors, static_cast<int>(b), pixel, as.sigmaReflectance);
@@ -481,10 +515,15 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                                         eb && in.shortwave && std::isfinite((*in.shortwave)[pixel]) ? (*in.shortwave)[pixel] : 0.0,
                                         sun.zenith, config.diffuseFraction, dayOfYear);  // FIX(2026-11-21 C7): E0 of the overpass day
                             }
-                            const auto& leafR = in.leafBandReflectance.at(code);
-                            const auto& leafT = in.leafBandTransmittance.at(code);
+                            const auto& leafR = in.leafBandReflectance.at(leafCode);
+                            const auto& leafT = in.leafBandTransmittance.at(leafCode);
                             Ad soil(entry->groundReflectance);
-                            if (entry->groundKind == GroundKind::Soil) {
+                            // 2026-12-15：与正向成像同一地面口径：该地类有地面光谱表时取其波段值（不随含水量变）。
+                            const std::vector<double>* classGround = in.classGroundBandReflectance && code >= 0 && code < 256
+                                ? &(*in.classGroundBandReflectance)[static_cast<size_t>(code)] : nullptr;
+                            if (classGround && classGround->size() > static_cast<size_t>(o.band)) {
+                                soil = Ad((*classGround)[o.band]);
+                            } else if (entry->groundKind == GroundKind::Soil) {
                                 const double m = std::clamp(moistureAd.v, 0.0, 1.0);
                                 const int step = static_cast<int>(std::lround(m * kMoistureSteps));
                                 const auto& table = in.soilBandReflectance;
@@ -496,8 +535,19 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                                 soil = Ad(table[step][o.band]) + slope * (moistureAd - static_cast<double>(step) / kMoistureSteps);
                             }
                             const double lr = leafR[o.band], lt = std::min(leafT[o.band], 1.0 - leafR[o.band]);
-                            h[i] = canopyReflectanceT<Ad>(laiAd, entry->canopy.hotspot, sun.zenith, sun.azimuth, std::min<double>(vz, 89.9),
-                                                          va, lr, lt, soil, diffuse, sun.zenith < 90.0);
+                            // 2026-12-16：统计锥 / 垄行树冠 / 单坡面元与正向成像共用同一可微光学算子（Ad）。
+                            if (cone) {
+                                h[i] = coneSceneReflectanceT<Ad>(scene, laiAd, lr, lt, soil, diffuse, sun.zenith < 90.0);
+                            } else if (structure) {
+                                h[i] = structuredTerrainReflectanceT<Ad>(scene, laiAd, lr, lt, soil, diffuse, sun.zenith < 90.0);
+                            } else if (homSlopeOptical) {
+                                h[i] = canopySlopeReflectanceT<Ad>(laiAd, entry->canopy.hotspot, sun.zenith, sun.azimuth, vz, va,
+                                                                   (*in.terrain.slope)[pixel], (*in.terrain.aspect)[pixel],
+                                                                   lr, lt, soil, diffuse, sun.zenith < 90.0);
+                            } else {
+                                h[i] = canopyReflectanceT<Ad>(laiAd, entry->canopy.hotspot, sun.zenith, sun.azimuth, std::min<double>(vz, 89.9),
+                                                              va, lr, lt, soil, diffuse, sun.zenith < 90.0);
+                            }
                             break;
                         }
                     }
@@ -690,7 +740,10 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
             if (index[kMoisture] >= 0) result.soilMoisture[pixel] = static_cast<float>(x[index[kMoisture]]);
             if (index[kVcmax] >= 0) result.vcmax[pixel] = static_cast<float>(x[index[kVcmax]]);
             if (index[kLai] >= 0) result.lai[pixel] = static_cast<float>(x[index[kLai]]);
-            if (eb) for (int f = 0; f < 4; ++f) fluxes[f][pixel] = static_cast<float>(outcome.fluxes[f]);
+            if (eb) {
+                for (int f = 0; f < 4; ++f) fluxes[f][pixel] = static_cast<float>(outcome.fluxes[f]);
+                for (int f = 0; f < 5; ++f) ecoFluxes[f][pixel] = static_cast<float>(outcome.ecoFluxes[f]);
+            }
             if (as.joint && (converged || acceptedSteps > 0) &&
                 std::all_of(analysisT.begin(), analysisT.end(), [](double t) { return std::isfinite(t); }))
                 jointAccepted[pixel] = 1;
@@ -743,7 +796,10 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                 result.soilMoisture[pixel] = backgroundControls[0][pixel];
                 result.vcmax[pixel] = backgroundControls[1][pixel];
                 result.lai[pixel] = backgroundControls[2][pixel];
-                if (eb) for (int f = 0; f < 4; ++f) fluxes[f][pixel] = kNaN;
+                if (eb) {
+                    for (int f = 0; f < 4; ++f) fluxes[f][pixel] = kNaN;
+                    for (int f = 0; f < 5; ++f) ecoFluxes[f][pixel] = kNaN;
+                }
                 if (as.joint) jointAccepted[pixel] = 0;
             }
             finish(flags);
@@ -767,6 +823,15 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                 qaBands[11][bad] = 0.0f;
                 result.analysed[bad] = 0;
                 for (int k = 0; k < 4; ++k) result.components[k][bad] = background[k][bad];
+                // A3-12：异常回退时同步清理控制量（及通量/协同标志），保持与未分析像元的 NaN 初始化约定一致，避免 analysis_controls.tif 与 qaBands 矛盾。
+                result.lai[bad] = kNaN;
+                result.soilMoisture[bad] = kNaN;
+                result.vcmax[bad] = kNaN;
+                if (eb) {
+                    for (int f = 0; f < 4; ++f) fluxes[f][bad] = kNaN;
+                    for (int f = 0; f < 5; ++f) ecoFluxes[f][bad] = kNaN;
+                }
+                if (as.joint) jointAccepted[bad] = 0;
                 ++failed;
             }
         }
@@ -844,11 +909,19 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
         result.products.push_back("analysis_controls.tif");
         result.products.push_back("background_controls.tif");
     }
+    CPLJSONArray ecoStats;
     if (eb) {
         writeTiff(dir / "analysis_fluxes.tif", grid, fluxes,
                   {"analysis net radiation (W m-2)", "analysis sensible heat (W m-2)", "analysis latent heat (W m-2)",
                    "analysis ground heat (W m-2)"});
         result.products.push_back("analysis_fluxes.tif");
+        const std::vector<std::string> ecoNames{
+            "analysis evapotranspiration ET (mm h-1)", "analysis canopy transpiration Ec (mm h-1)",
+            "analysis soil evaporation Es (mm h-1)", "analysis GPP (umol CO2 m-2 s-1)",
+            "analysis NPP leaf net assimilation (umol CO2 m-2 s-1)"};
+        writeTiff(dir / "analysis_eco_fluxes.tif", grid, ecoFluxes, ecoNames);
+        result.products.push_back("analysis_eco_fluxes.tif");
+        for (size_t b = 0; b < ecoNames.size(); ++b) ecoStats.Add(bandStatistics(ecoNames[b], ecoFluxes[b]));
     }
 
     // 步骤 6：汇总统计 summary（JSON）：方法说明、使用的观测与默认误差、控制量列表、
@@ -945,6 +1018,7 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
     stats.Add(bandStatistics("mean O-B thermal (K)", qaBands[1]));
     stats.Add(bandStatistics("mean O-A thermal (K)", qaBands[2]));
     summary.Add("statistics", stats);
+    if (eb) summary.Add("ecoFluxes", ecoStats);
     result.summary = summary;
 
     // 步骤 7：向日志输出一行汇总（分析/无观测/失败/未收敛像元数、平均 O−B、O−A、DFS）。

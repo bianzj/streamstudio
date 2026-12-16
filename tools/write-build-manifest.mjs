@@ -65,7 +65,8 @@ const sources = [...new Set(sourceFiles)]
 // separately as staleShaderBinaries so "manifest matches" means "built from
 // the current sources" and nothing else.
 const facetShaders = ['visibility.vert', 'visibility.frag', 'visibility_resolve.comp', 'direct_resolve.comp',
-  'visibility_rayquery.comp', 'direct_rayquery.comp', 'graph_build.comp', 'radiosity.comp', 'ground_mean.comp', 'incident.comp']
+  'visibility_rayquery.comp', 'direct_rayquery.comp', 'graph_build.comp', 'radiosity.comp', 'ground_mean.comp', 'incident.comp',
+  'image.comp']
 const builtShaderModules = new Set([
   ...['offline.rgen', 'closestHit.rchit', 'rmiss.rmiss', 'shadow.rmiss'].map(file => `raytracing/${file}.spv`),
   ...[...facetShaders, 'spectral.comp'].map(file => `facetrt/${file}.spv`),

@@ -340,6 +340,13 @@ project-name/
 
 适用范围：结果不含大气，是冠层顶结果。光学与热红外使用 TiRT 标准四组分闭合（`hom3` 节点辐射度、热点、全阶散射）：光学方向反射率 = 一次散射 + 多次散射；热红外 = 四组分有效发射率（含多次散射）与 Planck 辐亮度合成。EB 为单日、均匀冠层的四组分能量平衡，与 TIRTEB 现行公式和默认值一致：短波 0.8/0.2 直散分配并做晴空 DNI 限幅，Raupach 气动阻抗含对流阵风与分段 400 s m⁻¹ 限幅，Farquhar 气孔含 g0 下限，1/L 用区间割线与联合闭合判据，土壤热采用 7 h 表面温度历史（`surface`）或 2 m 土柱（`depth`）。城市像元仍按不透水地面 + 绿地冠层的四组分简化，不与 TIRTEB 的城市多组分逐像元一致。初温、土壤热与成像闭合已改用上述口径，旧版 EB 参考结果会相应变化。需要建筑、树冠等精细三维结构时，应改用 stream-engine 三维模式。模型来源与改动见 `models/engine/docs/stream-porting.md`。
 
+**计算设备（2026-12-12 起像元模式完整 GPU 版本）。** 影像工作台“计算范围”里的“计算设备”：“自动（大场景 GPU）”（缺省）、“GPU”、“CPU”。
+成像与能量平衡（含强迫插值、太阳位置、短波吸收、城市 8 组分）都可以在 GPU 上算；GPU 用单精度，与 CPU 的差别：亮温约 0.001 K（垄行冠层个别像元到 0.004 K）、反射率
+≤ 4×10⁻⁵，能量平衡组分温度绝大多数像元 < 0.01 K（少数长尾像元到 0.1–1 K，CPU 自身对极小扰动也有同样的长尾）。“自动”在场景较小（CPU 预计
+1.5 s 以内）时直接用 CPU。同化开启、强迫步长短于约 18 分钟时能量平衡用 CPU。GPU 不可用或运行中出错时自动改用 CPU 重算，结果照常输出：
+选“GPU”时写警告，选“自动”时写日志；`scene_summary.json` 的 `execution` 记录实际后端（`energyBalance`：gpu / gpu+cpu / cpu）与回退原因。
+需要核对 GPU 结果时，运行前设环境变量 `STREAM_PIXELEB_VALIDATE=1`（抽样在 CPU 上重算对照，结果写进日志和 `execution.energyBalanceGpuValidation`）。
+
 **热红外反射天空与发射率设置（2026-11-20 起）。** 亮温 = 四组分发射辐亮度 + (1 − 有效发射率) × 天空辐亮度 B(T_sky)，T_sky = (L↓/σ)^¼；`tir_surface_temperature.tif` 仍只含发射项。L↓ 由引擎配置的 `skyLongwave` 指定：
 
 | 写法 | L↓ |
@@ -935,8 +942,11 @@ FacetRT 没有受档位管理的参数。步数中的“对角线体元数”= �
 - VoxelEB：耗时主要随短波散射阶数增加（每增加一阶约 +50%），1 阶时植被吸收偏高约 4%、叶温偏高约 0.5 K，2 阶降到 1% 与 0.1 K。步数上限在本算例 64–864 之间结果逐位相同、耗时差 < 0.5 s（射线只在占用体元上计步，提前离开场景即停止），因此标准档按场景对角线自动放宽，代价可以忽略。像元采样数 8→128 只增加约 0.3 s，而 16 次采样时影像边角少数像元可能全部落在计算域外而输出 0（本算例 2 个、8 次采样时 33 个），所以快速档的 VoxelEB 采样也取 32。
 - FacetEB：耦合迭代只是上限，收敛即停止；标定算例在 16–19 次（松弛 0.5）或约 11 次（新工程默认松弛 0.8）收敛，三档结果与耗时相同。只有难收敛的场景才会用满上限：快速档 20 次可能把这类节点标为未收敛（`feb_urban` 限 12 次时未收敛，最大温度等效残差 14 K），以“运行质量”提示为准。
 
-- 计算设备（左侧“计算模型”下方）：列出引擎检测到的 GPU（`stream-engine --list-devices`），以及 CPU 和“自动”。GPU 编号即工程中的 `control.gpu`；不满足当前模式要求的 GPU 显示为不可选。FacetRT/FacetEB 的 CPU 版为原生 OpenMP 多线程软件栅格可见性、Jacobi 辐射度迭代与能量平衡；VoxelRT/VoxelEB/Raytracing 的 CPU 版通过随引擎发布的 Mesa lavapipe 软件 Vulkan 驱动（`engine/lavapipe/`）多线程运行同一套着色器与光线追踪。自动模式在 GPU 不可用时回退到 CPU；FacetEB 在 GPU 可用但不支持 shaderFloat64 时，自动模式保留 GPU 辐射求解、能量平衡改走 CPU 路径（显式选 GPU 则报错）。CPU 版明显慢于 GPU，建议先降低采样数和分辨率试算；也可用环境变量 `STREAM_ENGINE_COMPUTE_BACKEND=cpu|gpu|auto` 覆盖体元/光线追踪模式的设置；
-- CPU 线程（选择 CPU 或自动时显示）：`control.cpuThreads`，默认 32，本机逻辑处理器少于 32 时按本机数量；可调范围 1 至本机逻辑处理器数。FacetRT/FacetEB 按设定值运行；VoxelRT/VoxelEB/Raytracing 受随附 Mesa lavapipe 的内置上限（当前 32 线程）限制，超出部分界面会提示；
+- 计算设备（左侧“计算模型”下方）：列出引擎检测到的 GPU（`stream-engine --list-devices`），以及 CPU 和“自动”。GPU 编号即工程中的 `control.gpu`；不满足当前模式要求的 GPU 显示为不可选。FacetRT/FacetEB 的 CPU 版为原生 OpenMP 多线程软件栅格可见性、Jacobi 辐射度迭代与能量平衡；VoxelRT/VoxelEB 有两种 CPU 选项。**原生求解器**直接运行 C++ / OpenMP，不需要创建 Vulkan 设备；**Mesa lavapipe** 是用 CPU 执行 Vulkan 着色器的兼容路径，不等于原生求解器。RayTracing 的 Mesa 选项同样使用软件 Vulkan。自动模式在 GPU 不可用时回退到 CPU。FacetRT / FacetEB 显式选择 GPU 时也会回退：设备不可用则改用原生 CPU；只有能量核不可用（如缺少 shaderFloat64）或使用集总热质量时，FacetEB 保留 GPU 辐射、能量平衡改用 CPU。中途发生可恢复的 GPU 故障，FacetEB 保留已完成时次，从当前阶段切到 CPU，原因和切换位置见运行日志与 `faceteb_run.json` 的 `execution`、`backendHistory`。切换后可见性算法可能不同；整次需要统一后端时请选 CPU。CPU 版明显慢于 GPU，建议先降低采样数和分辨率试算；也可用环境变量 `STREAM_ENGINE_COMPUTE_BACKEND=cpu|gpu|auto` 覆盖体元/光线追踪模式的设置；
+- 体元后端选择：工程 `control.computeBackend` 的 `native-cpu` 对应命令行 `--backend cpu`，工程 `cpu` 对应命令行 `--backend vk-cpu`（兼容旧工程），`auto`、`gpu` 两边同名。选择原生时不自动替换物理模型。选择自动或 GPU 的工程运行中，GPU 初始化、资源创建或可识别的 Vulkan 执行异常会触发从头重算：先试原生，准备阶段无法支持该工程时再试软件 Vulkan。日志 `STREAM_ENGINE_BACKEND` 的最后一条给出实际 `implementation`（`vulkan`、`native-cpu`、`vk-cpu`）与 `fallback` 原因。进程崩溃、写盘失败或不收敛不按设备异常重试。
+- 原生体元路径支持平坦土壤（朗伯或 Hapke）、普通植被冠层、传统辐射求解、平行多视角与多采样、大气 LUT、光学及热红外（含中波太阳反射）。VoxelRT 支持按叶倾角分布计算消光、热点和多阶散射；不透明建筑及其与植被的混合场景需启用实验选项 `control.voxelCpuExperimentalOpaqueObjects`。VoxelEB 支持比例法、表面热历史（截断 / 完整）、多层土柱、Collatz 和 MD12 叶片生理、阳叶与阴叶能量平衡。冠层场景可随影像导出辐射及能量过程；原生流场仅适用于裸土。
+- 复杂地形、独立 LAD 栅格、异质体元、周期边界、火烟雾、水体、透视航线、VoxelEB 建筑或植被流场耦合仍应选择 GPU 或 Mesa。VoxelEB 原生 CPU 默认最多保留 512 MiB 的冠层射线路径。可用 `STREAM_ENGINE_VOXEL_PATH_CACHE_MB` 设置缓存上限，设为 `0` 禁用；未缓存的路径将重新追踪，计算较慢但不减少散射方向或阶数。该上限不含几何、方向场及图像等其他内存，高密度场景建议先小范围试算。
+- CPU 线程（选择 CPU 或自动时显示）：`control.cpuThreads`，默认 32，本机逻辑处理器少于 32 时按本机数量；可调范围 1 至本机逻辑处理器数。原生 CPU 并行使用此预算，实际并行度取决于工作量；仅随附 Mesa lavapipe 受内置上限（当前 32 线程）限制。
 - 异质性体元：仅 VoxelRT/VoxelEB；默认关闭；
 - 辐射求解方法（FacetRT、VoxelRT）：传统稳健方法或加速方法；新工程默认加速方法，已有工程显式保存的传统方法保持不变。
 
@@ -1107,7 +1117,7 @@ OBJ 中没有可用三角面，或文件只是引用外部几何。应在建模�
 
 ### 16.10a FacetEB 逐节点输出与内存
 
-网页服务启动新版 FacetEB 时，每个气象节点计算完成后先保存节点数据，释放求解临时数组，再由出图线程依次生成该节点各观测方向的 TIFF。全部方向成功后删除该节点的临时 `.facet_steps/energy_T=*.bin`，随后继续下一节点；正式 TIFF、CSV 和已选过程数据不删除。出图线程每次运行只启动一个、几何只解析一次；面元超过 300 万时改为每个节点单独启动并在出图后销毁，以便及时释放内存（阈值可用环境变量 `STREAM_STUDIO_FACET_STEP_RESIDENT_FACETS` 调整）。日志逐节点显示出图耗时。未开启图像时同样逐节点完成保存和临时文件释放。
+FacetRT 与 FacetEB 的传感器影像由引擎直接写出：FacetEB 每个气象节点计算完成后，引擎立即生成该节点各观测方向的 TIFF 并更新 `result_statistics_faceteb.csv`，随后继续下一节点。成像优先用 GPU（需要支持硬件光线查询的显卡），GPU 不可用或中途出错时自动改用 CPU 继续出图，并在运行日志与 `faceteb_run.json` 的 `sensorImages` 中注明。不再生成每节点的临时 `.facet_steps/energy_T=*.bin`（只有某个节点引擎没能出图时才保留，供服务端按旧方式补出图）。
 
 跨节点保留的是上一节点温度、累计发电量，以及共享的几何、材质和可见性图；不会保留上一节点整套光谱和能量输出数组。TIFF 采用分块写入，避免额外复制整幅图像。出图失败时停止后续计算并保留失败节点的二进制文件，便于排查。直接运行命令行引擎仍保留原有批量输出流程。
 

@@ -19,14 +19,19 @@
 // ==========================================================================
 
 #include "thermal_view.h"
+#include "physics/pixel_kernels.h"
 #include "../io/utc.h"
 #include "physics/brightness.h"
 #include "physics/canopy.h"
 #include "physics/constants.h"
 #include "physics/spa.h"
 #include "../physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §1.11）
+#include "parallel_error.h"  // A4-1（2026-12-14）：统计锥权重非有限时登记 run warning
 
+#include <atomic>
 #include <cmath>
+#include <string>
+#include <type_traits>
 
 namespace stream {
 
@@ -58,6 +63,28 @@ Sun solarPosition(double unixSeconds, double latitude, double longitude, double 
     return result;
 }
 
+SunGeocentric solarGeocentric(double unixSeconds)
+{
+    const UtcTime time = utcFromSeconds(std::round(unixSeconds));
+    spa_data sun{};
+    sun.year = time.year; sun.month = time.month; sun.day = time.day;
+    sun.hour = time.hour; sun.minute = time.minute; sun.second = static_cast<int>(std::lround(time.second)) % 60;
+    sun.timezone = 0;
+    sun.delta_t = spaDeltaT(time.year, time.month);
+    sun.pressure = kSpaStandardPressure;
+    sun.temperature = kSpaStandardTemperature;
+    sun.atmos_refract = kSpaAtmosphericRefraction;
+    sun.function = SPA_ZA;
+    SunGeocentric result;
+    if (SPACalc{}.spa_geocentric(&sun) != 0) return result;
+    result.nu = sun.nu;
+    result.alpha = sun.alpha;
+    result.delta = sun.delta;
+    result.r = sun.r;
+    result.ok = true;
+    return result;
+}
+
 // 模块：四组分有效发射率权重 w = [土壤光照, 土壤阴影, 叶片光照, 叶片阴影]（模板：double 或 Ad）。
 // 有叶（lai > 0）时 = 四组分比例 × 发射率 + hom3 热红外多次散射贡献，无叶时只有土壤两项；
 // 各项下限 0；Σw 为方向有效发射率。可对 LAI 与土壤发射率求导（同化用）。
@@ -66,28 +93,17 @@ std::array<T, 4> thermalWeightsT(const HomCanopyT<T>& nodes, const T& lai, doubl
                                  double viewZenithDeg, double relativeAzimuthDeg, double leafEmissivity,
                                  const T& soilEmissivity)
 {
-    const FourFractionsT<T> parts = canopyFractionsT<T>(lai, hotspot, sunZenithDeg, viewZenithDeg, std::abs(relativeAzimuthDeg));
-    std::array<T, 4> w;
-    if (lai > 0.0) {
-        const ThermalScatterT<T> scatter = homThermalScatter<T>(nodes, T(leafEmissivity), soilEmissivity, viewZenithDeg, sunZenithDeg);
-        w = {ad::max(0.0, parts.soilSun * soilEmissivity + scatter.soilSun),
-             ad::max(0.0, parts.soilShade * soilEmissivity + scatter.soilShade),
-             ad::max(0.0, parts.leafSun * leafEmissivity + scatter.leafSun),
-             ad::max(0.0, parts.leafShade * leafEmissivity + scatter.leafShade)};
-    } else {
-        w = {ad::max(0.0, parts.soilSun * soilEmissivity), ad::max(0.0, parts.soilShade * soilEmissivity), T(0.0), T(0.0)};
-    }
-    // 步骤：太阳在（局地）地平线以下时无光照组分，把光照权重并入对应阴影组分，Σw 不变。
-    // 2026-11-20: with the sun at or below the (local) horizon nothing is sunlit. The canopy kernels clamp the
-    // zenith to 89.999°, which left ~15 % "sunlit leaf" weight at night; merge the sunlit shares into the shaded
-    // components as the optical path does (canopy.cpp). Σw (the effective emissivity) is unchanged.
-    if (!(sunZenithDeg < 90.0)) {
-        w[1] = w[1] + w[0];
-        w[3] = w[3] + w[2];
-        w[0] = T(0.0);
-        w[2] = T(0.0);
-    }
-    return w;
+    // 2026-12-12：实现在单源核 pixel_canopy.h（px_thermalWeights：四组分比例 × 发射率 + hom3 热红外多次散射，太阳在局地地平线
+    // 以下时光照权重并入阴影组分），GPU 成像核用同一份源码。
+    const auto w = [&] {
+        if constexpr (std::is_same_v<T, double>)
+            return pxd::px_thermalWeights(pixelHom(nodes), lai, hotspot, sunZenithDeg, viewZenithDeg, relativeAzimuthDeg, leafEmissivity,
+                                          soilEmissivity);
+        else
+            return pxad::px_thermalWeights(pixelHom(nodes), lai, hotspot, sunZenithDeg, viewZenithDeg, relativeAzimuthDeg, leafEmissivity,
+                                           soilEmissivity);
+    }();
+    return {w.soilSun, w.soilShade, w.leafSun, w.leafShade};
 }
 
 std::array<double, 4> thermalWeights(const HomCanopy& nodes, double lai, double hotspot, double sunZenithDeg,
@@ -218,6 +234,88 @@ std::array<double, 4> structuredSceneWeights(const ThermalScene& scene, double l
     return w;
 }
 
+// 2026-12-16：同化（Ad）用的双变量（LAI、土壤光学/发射率）链式差分辅助。
+// double 实例化完全不走此分支，保持正向成像零额外开销且逐位不变。
+inline bool hasDerivative(double) { return false; }
+template <int N>
+bool hasDerivative(const Dual<N>& x)
+{
+    for (int i = 0; i < N; ++i)
+        if (x.d[i] != 0.0) return true;
+    return false;
+}
+
+template <class Eval>
+std::array<Ad, 4> differentiateWeights2D(const Ad& lai, const Ad& soil, double minLai, double minSoil, double maxSoil, Eval&& eval)
+{
+    const double l0 = ad::value(lai);
+    const double s0 = ad::value(soil);
+    const std::array<double, 4> w0 = eval(l0, s0);
+    std::array<double, 4> dLai{}, dSoil{};
+    if (hasDerivative(lai) && l0 >= 0.0) {
+        const double dl = std::max(1e-4, 1e-4 * l0);
+        const double lo = std::max(minLai, l0 - dl);
+        const double hi = l0 + dl;
+        if (hi > lo) {
+            const auto wHi = eval(hi, s0);
+            const auto wLo = (lo == l0) ? w0 : eval(lo, s0);
+            const double inv = 1.0 / (hi - lo);
+            for (int k = 0; k < 4; ++k) dLai[k] = (wHi[k] - wLo[k]) * inv;
+        }
+    }
+    if (hasDerivative(soil)) {
+        const double ds = 1e-4;
+        const double lo = std::max(minSoil, s0 - ds);
+        const double hi = std::min(maxSoil, s0 + ds);
+        if (hi > lo) {
+            const auto wHi = eval(l0, hi);
+            const auto wLo = eval(l0, lo);
+            const double inv = 1.0 / (hi - lo);
+            for (int k = 0; k < 4; ++k) dSoil[k] = (wHi[k] - wLo[k]) * inv;
+        }
+    }
+    std::array<Ad, 4> out{};
+    for (int k = 0; k < 4; ++k) {
+        Ad value(w0[k]);
+        for (int i = 0; i < kAdSize; ++i) value.d[i] = dLai[k] * lai.d[i] + dSoil[k] * soil.d[i];
+        out[k] = value;
+    }
+    return out;
+}
+
+template <class Eval>
+Ad differentiateScalar2D(const Ad& lai, const Ad& soil, double minLai, double minSoil, double maxSoil, Eval&& eval)
+{
+    const double l0 = ad::value(lai);
+    const double s0 = ad::value(soil);
+    const double v0 = eval(l0, s0);
+    if (!std::isfinite(v0)) return Ad(std::nan(""));
+    double dLai = 0.0, dSoil = 0.0;
+    if (hasDerivative(lai) && l0 >= 0.0) {
+        const double dl = std::max(1e-4, 1e-4 * l0);
+        const double lo = std::max(minLai, l0 - dl);
+        const double hi = l0 + dl;
+        if (hi > lo) {
+            const double vHi = eval(hi, s0);
+            const double vLo = (lo == l0) ? v0 : eval(lo, s0);
+            if (std::isfinite(vHi) && std::isfinite(vLo)) dLai = (vHi - vLo) / (hi - lo);
+        }
+    }
+    if (hasDerivative(soil)) {
+        const double ds = 1e-4;
+        const double lo = std::max(minSoil, s0 - ds);
+        const double hi = std::min(maxSoil, s0 + ds);
+        if (hi > lo) {
+            const double vHi = eval(l0, hi);
+            const double vLo = eval(l0, lo);
+            if (std::isfinite(vHi) && std::isfinite(vLo)) dSoil = (vHi - vLo) / (hi - lo);
+        }
+    }
+    Ad result(v0);
+    for (int i = 0; i < kAdSize; ++i) result.d[i] = dLai * lai.d[i] + dSoil * soil.d[i];
+    return result;
+}
+
 }  // namespace
 
 // 模块：单像元热红外观测算子。输入四组分温度（K）、LAI、土壤含水量、波长（μm）；
@@ -242,29 +340,40 @@ bool thermalPixel(const ThermalScene& scene, const std::array<T, 4>& temperature
         if (!scene.hapke) return soilMoist;
         return scene.hapke->atT(view, moisture);
     };
-    const bool structured = structuredScene(scene, ad::value(lai));
+    const bool structured = std::is_same_v<T, double>
+        ? structuredScene(scene, ad::value(lai))
+        : (scene.structure && scene.structure->structured() && ad::value(lai) > 0.0);
     const auto weightsAt = [&](double localSza, double localView, double relative, std::array<T, 4>& w,
                                std::array<T, 4>& wf, double facetSlope, double facetAspect) {
         if (scene.cones) {
-            // 统计锥复合地形（T3b）：权重按 terrain_cones，不带导数（同化不走这条路径）。
-            const auto set = [&](double soil, std::array<T, 4>& out) {
-                const auto values = coneSceneWeights(scene, ad::value(lai), soil);
-                for (int k = 0; k < 4; ++k) out[k] = T(values[k]);
-            };
-            set(ad::value(soilAt(localView)), w);
-            if (scene.reference) set(scene.soilFixed, wf);
-            else wf = w;
+            if constexpr (std::is_same_v<T, double>) {
+                // 统计锥复合地形（T3b）：double 路径零额外开销，与原正向逐位相同。
+                w = coneSceneWeights(scene, lai, soilAt(localView));
+                wf = scene.reference ? coneSceneWeights(scene, lai, scene.soilFixed) : w;
+            } else {
+                // 2026-12-16：同化（Ad）经链式差分传递 LAI 与土壤含水量（土壤发射率）导数。
+                const auto evalCone = [&](double l, double s) { return coneSceneWeights(scene, l, s); };
+                w = differentiateWeights2D(lai, soilAt(localView), 0.0, 0.01, 1.0, evalCone);
+                wf = scene.reference ? differentiateWeights2D(lai, Ad(scene.soilFixed), 0.0, 0.01, 1.0, evalCone) : w;
+            }
             return;
         }
         if (structured) {
-            // 垄行 / 树冠：权重按结构计算（坡面在局地坐标中），不带导数（同化不走这条路径）。
-            const auto set = [&](double soil, std::array<T, 4>& out) {
-                const auto values = structuredSceneWeights(scene, ad::value(lai), soil, facetSlope, facetAspect);
-                for (int k = 0; k < 4; ++k) out[k] = T(values[k]);
-            };
-            set(ad::value(soilAt(localView)), w);
-            if (scene.reference) set(scene.soilFixed, wf);
-            else wf = w;
+            if constexpr (std::is_same_v<T, double>) {
+                // 垄行 / 树冠：double 路径复用已建好的 structureNodes，逐位不变。
+                w = structuredSceneWeights(scene, lai, soilAt(localView), facetSlope, facetAspect);
+                wf = scene.reference ? structuredSceneWeights(scene, lai, scene.soilFixed, facetSlope, facetAspect) : w;
+            } else {
+                // 2026-12-16：同化（Ad）按当前候选 LAI 动态重建结构节点，并传递 LAI 与土壤发射率导数。
+                const auto evalStruct = [&](double l, double s) {
+                    const CanopyNodes dynNodes = structuredNodes(*scene.structure, l, scene.rowTable);
+                    ThermalScene localScene = scene;
+                    localScene.structureNodes = &dynNodes;
+                    return structuredSceneWeights(localScene, l, s, facetSlope, facetAspect);
+                };
+                w = differentiateWeights2D(lai, soilAt(localView), 1e-6, 0.01, 1.0, evalStruct);
+                wf = scene.reference ? differentiateWeights2D(lai, Ad(scene.soilFixed), 1e-6, 0.01, 1.0, evalStruct) : w;
+            }
             return;
         }
         w = thermalWeightsT<T>(nodes, lai, scene.hotspot, localSza, localView, relative, scene.leafEmissivity, soilAt(localView));
@@ -410,13 +519,72 @@ std::array<double, 4> coneSceneWeights(const ThermalScene& scene, double lai, do
     if (!scene.cones || !scene.cones->valid()) return w;
     w = coneThermalWeights(*scene.cones, coneCanopyOf(scene, lai), scene.leafEmissivity, soilEmissivity,
                            std::min(scene.vza, 89.9), scene.vaa, std::min(scene.sza, 89.0), scene.saa);
-    for (double& value : w) value = std::isfinite(value) ? std::max(0.0, value) : 0.0;
+    // A4-1（2026-12-14）：原来把非有限权重静默改成 0，亮温只剩反射天空项而无任何提示。单源核已对缓坡零分母回退
+    // （pixel_cones.h px_coneScatterTerms），这里仍保留置 0 兜底，但计数并写 run warning：首次出现即登记，之后在累计
+    // 10、100、1000… 次时各登记一次（不改调用方、并行安全、条数有界）。
+    bool nonFinite = false;
+    for (double& value : w) {
+        if (!std::isfinite(value)) nonFinite = true;
+        value = std::isfinite(value) ? std::max(0.0, value) : 0.0;
+    }
+    if (nonFinite) {
+        static std::atomic<long long> nonFiniteCount{0};
+        const long long count = nonFiniteCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        long long mark = 1;
+        while (mark < count && mark <= 100000000000000000LL) mark *= 10;
+        if (mark == count)
+            addRunWarning("统计锥复合地形的四组分热红外权重出现非有限值，已按 0 处理（该组分不计入亮温）：累计 " +
+                          std::to_string(count) + " 次（像元·视角·发射率组）");
+    }
     if (!(scene.sza < 90.0)) {
         w[1] += w[0];
         w[3] += w[2];
         w[0] = w[2] = 0.0;
     }
     return w;
+}
+
+template <class T>
+T structuredTerrainReflectanceT(const ThermalScene& scene, const T& lai, double leafReflectance, double leafTransmittance,
+                                const T& soilReflectance, double diffuseFraction, bool sunlit)
+{
+    if constexpr (std::is_same_v<T, double>) {
+        return structuredTerrainReflectance(scene, lai, leafReflectance, leafTransmittance, soilReflectance, diffuseFraction, sunlit);
+    } else {
+        if (!scene.structure || !scene.structure->structured()) return Ad(std::nan(""));
+        const double l0 = ad::value(lai);
+        const LocalView local = localViewOf(scene);
+        if (!(l0 > 0.0)) {
+            return local.facetSlope > 0.0
+                ? canopySlopeReflectanceT<Ad>(lai, scene.hotspot, scene.sza, scene.saa, scene.vza, scene.vaa,
+                                              local.facetSlope, local.facetAspect, leafReflectance, leafTransmittance,
+                                              soilReflectance, diffuseFraction, sunlit)
+                : canopyReflectanceT<Ad>(lai, scene.hotspot, scene.sza, scene.saa, std::min(scene.vza, 89.9), scene.vaa,
+                                         leafReflectance, leafTransmittance, soilReflectance, diffuseFraction, sunlit);
+        }
+        const auto eval = [&](double l, double s) {
+            const CanopyNodes dynNodes = structuredNodes(*scene.structure, l, scene.rowTable);
+            ThermalScene localScene = scene;
+            localScene.structureNodes = &dynNodes;
+            return structuredTerrainReflectance(localScene, l, leafReflectance, leafTransmittance, s, diffuseFraction, sunlit);
+        };
+        return differentiateScalar2D(lai, soilReflectance, 1e-6, 0.0, 1.0, eval);
+    }
+}
+
+template <class T>
+T coneSceneReflectanceT(const ThermalScene& scene, const T& lai, double leafReflectance, double leafTransmittance,
+                        const T& soilReflectance, double diffuseFraction, bool sunlit)
+{
+    if constexpr (std::is_same_v<T, double>) {
+        return coneSceneReflectance(scene, lai, leafReflectance, leafTransmittance, soilReflectance, diffuseFraction, sunlit);
+    } else {
+        if (!scene.cones || !scene.cones->valid()) return Ad(std::nan(""));
+        const auto eval = [&](double l, double s) {
+            return coneSceneReflectance(scene, l, leafReflectance, leafTransmittance, s, diffuseFraction, sunlit);
+        };
+        return differentiateScalar2D(lai, soilReflectance, 0.0, 0.0, 1.0, eval);
+    }
 }
 
 // 显式实例化：double（成像、反演）与 Ad（同化自动微分）。
@@ -428,5 +596,9 @@ template bool thermalPixel<double>(const ThermalScene&, const std::array<double,
                                    const std::vector<double>&, std::vector<double>&, std::vector<double>&);
 template bool thermalPixel<Ad>(const ThermalScene&, const std::array<Ad, 4>&, const Ad&, const Ad&,
                                const std::vector<double>&, std::vector<Ad>&, std::vector<Ad>&);
+template double structuredTerrainReflectanceT<double>(const ThermalScene&, const double&, double, double, const double&, double, bool);
+template Ad structuredTerrainReflectanceT<Ad>(const ThermalScene&, const Ad&, double, double, const Ad&, double, bool);
+template double coneSceneReflectanceT<double>(const ThermalScene&, const double&, double, double, const double&, double, bool);
+template Ad coneSceneReflectanceT<Ad>(const ThermalScene&, const Ad&, double, double, const Ad&, double, bool);
 
 }  // namespace stream

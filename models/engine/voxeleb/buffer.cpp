@@ -28,6 +28,7 @@
 #include "../shared/geometry/voxelflags.h"
 #include "../shared/geometry/proxymesh.h"
 #include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一：soilColumnLayers（§1.17）
+#include "voxel_ground_height.h"  // 2026-12-15：土壤顶面高度（与逐体元水柱列高程同一函数）
 
 #include <algorithm>
 #include <array>
@@ -205,8 +206,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
             if (meshId < meshio->meshLinks.size()) {
                 const auto& mesh = meshio->meshLinks[meshId];
                 if (meshId == 0 || mesh.type == static_cast<int>(Type::SOIL)) {
-                    const float groundHeight = std::max(0.0f,
-                        (link.voxelId.y + 1.0f) * voxellstio->stepsize_height);
+                    // 2026-12-15：与逐体元水柱的列高程同一函数（voxel_ground_height.h），数值不变。
+                    const float groundHeight = histream::voxeleb::voxelGroundHeightM(
+                        link.voxelId.y, voxellstio->stepsize_height);
                     // Meteorological near-surface air is sampled 2 m above soil.
                     airSamplingHeights[i] = groundHeight + (voxellstio->fluid.localExchange
                         ? 0.5f * fluidSpacing : 2.0f);
@@ -226,6 +228,15 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
                 throw std::runtime_error("TerrainEnvironment: initial air temperature outside 150..400 K");
             voxelTempes[i] = {localTemperature, localTemperature};
         }
+    }
+    // 2026-12-15：三维栅格参数的土壤含水量（surface_raster.h）优先于地形经验场，经验场优先于材质 smc；nodata 列保留原值。
+    //   开 soilWater 时这里的值作水柱表层初值（voxeleb.cpp setupSoilWater）。未配置时不进入，逐位不变。
+    if (voxellstio->surfaceRasters && voxellstio->surfaceRasters->soil()) {
+        const auto raster = voxellstio->surfaceRasters->soilMoisture(
+            histream::surface_raster::nodeTime(*voxellstio, initialNode), voxelio->voxellinks, instanceio->instanceLinks,
+            meshio->meshLinks, &meshio->soilsets);
+        for (size_t i = 0; i < raster.size() && i < prescribedSoilMoistures.size(); ++i)
+            if (raster[i] >= 0.0f) prescribedSoilMoistures[i] = raster[i];
     }
     // 覆盖规则：土壤体元用配置的初始土壤温度；冠层结构类型 2/3（对应火/雾，见流体单元类型）
     // 且 fixedTemperature > 0 的体元，温度固定为该值。
@@ -258,7 +269,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     }
     // 上传体元温度缓冲（设备本地；后续时间步在 GPU 上更新，并可作为拷贝源回读）。
     voxelio->m_pTempeBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufTempe, voxelTempes,
-                                                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:257"));
     cmdGen.submitAndWait(cmdBufTempe);
 
@@ -737,7 +748,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     VkCommandBuffer cmdBufDir = cmdGen.createCommandBuffer();
     std::vector<VoxelDir> voxelDirs(n_voxel, VoxelDir{0, 1});
     voxelio->m_pDirBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufDir, voxelDirs,
-                                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:721"));
     cmdGen.submitAndWait(cmdBufDir);
 
@@ -816,7 +827,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     VkCommandBuffer cmdBufNetRad = cmdGen.createCommandBuffer();
     std::vector<VoxelNetRad> voxelNetRads(n_voxel, VoxelNetRad{0, 0, 0, 0});
     voxelio->m_pNetRadBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufNetRad, voxelNetRads,
-                                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:800"));
     cmdGen.submitAndWait(cmdBufNetRad);
 
@@ -824,7 +835,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     VkCommandBuffer cmdBufPnet = cmdGen.createCommandBuffer();
     std::vector<VoxelPnet> voxelPnets(n_voxel, VoxelPnet{0, 0});
     voxelio->m_pPnetBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufPnet, voxelPnets,
-                                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:808"));
     cmdGen.submitAndWait(cmdBufPnet);
 
@@ -835,7 +846,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     // aero
     auto cmdBufAero = cmdGen.createCommandBuffer();
     voxellstio->m_pBufferAero = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufAero, voxellstio->aeroconds,
-                                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:819"));
     cmdGen.submitAndWait(cmdBufAero);
 
@@ -867,7 +878,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     VkCommandBuffer cmdBufRaa = cmdGen.createCommandBuffer();
     std::vector<VoxelRaa> voxelRaas(n_voxel, VoxelRaa{0});
     voxelio->m_pRaaBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufRaa, voxelRaas,
-                                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:851"));
     cmdGen.submitAndWait(cmdBufRaa);
 
@@ -911,8 +922,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     // voxelio->m_pAirBuffer = std::make_shared<nvvk::Buffer>(m_pAlloc->createBuffer(cmdBufBio, voxelair,
     //                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
     //                                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+    // 2026-12-15：加 TRANSFER_SRC（downloadVoxelState 与逐体元土壤水柱每节点读回、改写 soilMoisture/waterLimit/rootStress）。
     voxelio->m_pAirBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufBio, voxelair,
-                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:896"));
     cmdGen.submitAndWait(cmdBufBio);
 
@@ -920,7 +932,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     VkCommandBuffer cmdBufRss = cmdGen.createCommandBuffer();
     std::vector<VoxelRss> voxelRsss(n_voxel, VoxelRss{300.0f, 300.0f});
     voxelio->m_pRssBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufRss, voxelRsss,
-                                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:904"));
     cmdGen.submitAndWait(cmdBufRss);
 
@@ -994,7 +1006,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         }
     }
     voxelio->m_pTLASTBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufEvapo, tlast,
-                                                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:967"));
     cmdGen.submitAndWait(cmdBufEvapo);
 
@@ -1015,11 +1027,25 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         std::vector<glm::vec2> soilMemory(memoryElements, glm::vec2(0.0f));
         auto cmdBufSoilMemory = cmdGen.createCommandBuffer();
         voxelio->m_pSoilMemoryBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(
-            cmdBufSoilMemory, soilMemory, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:988"));
+            cmdBufSoilMemory, soilMemory,
+            // 2026-12-16：加 TRANSFER_SRC / DST（control.voxelSensitivity 节点末快照与恢复温度历史）。
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:988"));
         cmdGen.submitAndWait(cmdBufSoilMemory);
         if (soilMemoryUsed)
             std::cout << "SOIL_INERTIA_HISTORY modes=" << SOIL_MEMORY_MODES << " explicitNodes=" << TLASTNUM
                       << " bytes=" << memoryElements * sizeof(glm::vec2) << std::endl;
+    }
+    // 2026-12-16：逐体元 Vcmax 倍数（control.voxelSensitivity 的 vcmax 组）。未配置时只有一个 1（着色器只在 > 0 且 ≠ 1 时
+    //   乘上，结果逐位不变）；配置时每体元一个，初值 1。
+    {
+        std::vector<float> scales(voxellstio->sensitivityConfigured ? static_cast<size_t>(n_voxel) : 1U, 1.0f);
+        if (scales.empty()) scales.assign(1, 1.0f);
+        auto cmdBufVcmax = cmdGen.createCommandBuffer();
+        voxellstio->m_pVcmaxScaleBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(
+            cmdBufVcmax, scales, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:vcmaxScale"));
+        cmdGen.submitAndWait(cmdBufVcmax);
     }
 
     // state
@@ -1057,13 +1083,13 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     const size_t outputSize = checkedOutputImageElements(voxellstio->m_physicalDevice, voxellstio->imageSize.x, voxellstio->imageSize.y, voxellstio->n_wave);
     std::vector<float> outputImage(outputSize, 0.0);
     virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufStorage, outputImage,
-                                                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:1030"));
     cmdGen.submitAndWait(cmdBufStorage);
 
 
     VkCommandBuffer cmdBufLad = cmdGen.createCommandBuffer();
-    surfio->m_pBufferLad = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLad, surfio->lads, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:1037"));
+    surfio->m_pBufferLad = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLad, surfio->lads, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:1037"));
     cmdGen.submitAndWait(cmdBufLad);
 
 
@@ -1162,6 +1188,7 @@ void Buffer::destroy(std::shared_ptr<VoxelebIO> &voxellstio){
     m_pAlloc->destroy(*(voxelio->m_pFluxBuffer));
     m_pAlloc->destroy(*(voxelio->m_pTLASTBuffer));
     if (voxelio->m_pSoilMemoryBuffer) m_pAlloc->destroy(*(voxelio->m_pSoilMemoryBuffer));
+    if (voxellstio->m_pVcmaxScaleBuffer) m_pAlloc->destroy(*(voxellstio->m_pVcmaxScaleBuffer));  // 2026-12-16
     m_pAlloc->destroy(*(voxelio->m_pStateBuffer));
 
     m_pAlloc->destroy(*voxellstio->m_pFluidVelocityA);

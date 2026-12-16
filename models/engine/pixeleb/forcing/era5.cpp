@@ -21,6 +21,7 @@
 // ==========================================================================
 
 #include "era5.h"
+#include "../../shared/imaging/physics/pixel_kernels.h"
 #include "forcing_resample.h"
 #include "../../shared/io/utc.h"
 #include "../../shared/io/raster.h"
@@ -175,7 +176,11 @@ private:
 };
 
 // "hours since 1900-01-01 00:00:00.0" -> seconds per unit and Unix epoch offset.
-void timeUnits(const std::string& units, double& scale, double& epoch)
+// A11-3（2026-12-14）：offsetHours = 元数据 time.utcOffsetHours（本地时间 = UTC + offset，与站点源 parseTime 同一语义：
+// 时间原点无时区时按本地时间解析，再减去偏移得 UTC）。原来固定传 0，网格数据的 utcOffsetHours 被静默忽略。
+// 单位字符串自带时区（Z / UTC / GMT / ±hh[:mm]）时 parseForcingTimestamp 以显式时区为准，偏移不叠加。
+// 返回：offsetHours 非 0 且单位字符串自带时区（偏移未生效）时为 true。offsetHours = 0 时与原来逐位相同。
+bool timeUnits(const std::string& units, double& scale, double& epoch, double offsetHours = 0.0)
 {
     const auto since = units.find(" since ");
     if (since == std::string::npos) throw std::runtime_error("无法识别 ERA5 时间单位：" + units);
@@ -183,8 +188,13 @@ void timeUnits(const std::string& units, double& scale, double& epoch)
     scale = name.rfind("second", 0) == 0 ? 1.0 : name.rfind("minute", 0) == 0 ? 60.0 : name.rfind("hour", 0) == 0 ? 3600.0
           : name.rfind("day", 0) == 0 ? 86400.0 : 0.0;
     if (!scale) throw std::runtime_error("无法识别 ERA5 时间单位：" + units);
-    if (!parseForcingTimestamp(std::string_view(units).substr(since + 7), 0, true, epoch))
+    const std::string_view reference = std::string_view(units).substr(since + 7);
+    if (!parseForcingTimestamp(reference, offsetHours, true, epoch))
         throw std::runtime_error("无法识别 ERA5 时间单位：" + units);
+    if (offsetHours == 0.0) return false;
+    // 换一个缺省偏移（0）再解析：结果相同说明字符串自带时区。
+    double plain = 0.0;
+    return parseForcingTimestamp(reference, 0.0, true, plain) && plain == epoch;
 }
 
 // 模块：规则坐标轴（经度或纬度）。first 为首格点坐标（度），step 为间隔（度，纬度可为负，
@@ -216,6 +226,8 @@ struct FileScan {
     std::vector<std::string> variables;
     std::vector<std::string> allNames;  // every variable of the file (for messages)
     std::set<std::string> invariant;
+    // A11-3（2026-12-14）：utcOffsetHours 的处理：0 未用（偏移为 0 或无时间轴），1 已按偏移换算为 UTC，2 单位自带时区、偏移未叠加。
+    int offsetUse = 0;
 };
 
 // 模块说明：Names 的缺省值就是 ERA5 的命名；元数据驱动的数据包用元数据中的别名覆盖。
@@ -223,6 +235,7 @@ struct FileScan {
 struct Names {
     std::vector<std::string> time{"valid_time", "time"}, latitude{"latitude", "lat"}, longitude{"longitude", "lon"};
     std::string timeUnits;       // overrides the units attribute
+    double utcOffsetHours = 0.0;  // A11-3（2026-12-14）：元数据 time.utcOffsetHours（本地时间 = UTC + offset），见 timeUnits
     std::set<std::string> orography{"z"};
 };
 
@@ -251,7 +264,9 @@ FileScan scanFile(const NcFile& file, const Names& names, const std::vector<std:
         if (nc_inq_vardimid(file.id(), time, &timeDimension) != NC_NOERR)
             throw std::runtime_error("无法读取 ERA5 时间变量的维度：" + utf8FromPath(file.path()));
         double scale = 0, epoch = 0;
-        timeUnits(names.timeUnits.empty() ? file.textAttribute(time, "units") : names.timeUnits, scale, epoch);
+        const bool explicitZone =
+            timeUnits(names.timeUnits.empty() ? file.textAttribute(time, "units") : names.timeUnits, scale, epoch, names.utcOffsetHours);
+        if (names.utcOffsetHours != 0.0) scan.offsetUse = explicitZone ? 2 : 1;  // A11-3
         const std::string calendar = file.textAttribute(time, "calendar");
         const bool mixedCalendar = calendar.empty() || calendar == "standard" || calendar == "gregorian";
         if (!mixedCalendar && calendar != "proleptic_gregorian")
@@ -548,6 +563,7 @@ Names namesOf(const ForcingMetadata& meta)
     names.latitude = meta.latitudeNames;
     names.longitude = meta.longitudeNames;
     names.timeUnits = meta.timeUnits;
+    names.utcOffsetHours = meta.utcOffsetHours;  // A11-3（2026-12-14）：网格路径也应用时区偏移（原来只有站点源应用）
     names.orography.clear();
     for (const auto& name : meta.orography.source) names.orography.insert(name);
     return names;
@@ -637,9 +653,11 @@ void Pack::open(const fs::path& index, const ForcingMetadata* metadata, const st
     longitude360_ = std::max(longitude0_, lastLongitude) > 180.0 + 1e-6;
 
     // 步骤 3：逐文件扫描并登记。不随时间变化的变量以 int64 最小值作时刻键，便于任意小时共用。
-    const Names names = generic_ ? namesOf(meta_) : Names{};
+    Names names = generic_ ? namesOf(meta_) : Names{};
+    names.utcOffsetHours = meta_.utcOffsetHours;  // A11-3：ERA5 原布局的元数据若写了偏移也同样应用（预设为 0，逐位不变）
     const std::vector<std::string> wanted = generic_ ? wantedOf(meta_) : legacyWanted();
     std::vector<std::string> dataNames;
+    int offsetApplied = 0, offsetExplicit = 0;  // A11-3：按文件统计偏移是否生效
     const auto list = root.GetArray("files");
     for (int position = 0; position < list.Size(); ++position) {
         const auto item = list[position];
@@ -653,6 +671,8 @@ void Pack::open(const fs::path& index, const ForcingMetadata* metadata, const st
         files_.push_back(utf8FromPath(path));
         const NcFile file(path);
         const FileScan scan = scanFile(file, names, wanted);
+        if (scan.offsetUse == 1) ++offsetApplied;
+        if (scan.offsetUse == 2) ++offsetExplicit;
         for (const auto& name : scan.allNames) if (std::find(dataNames.begin(), dataNames.end(), name) == dataNames.end()) dataNames.push_back(name);
         for (const auto& name : scan.variables) {
             if (scan.invariant.count(name)) { sources_[name][std::numeric_limits<int64_t>::min()] = Source{position, 0}; continue; }
@@ -660,6 +680,15 @@ void Pack::open(const fs::path& index, const ForcingMetadata* metadata, const st
             for (size_t time = 0; time < scan.hours.size(); ++time) map.emplace(scan.hours[time], Source{position, time});
         }
     }
+    // A11-3（2026-12-14）：说明 time.utcOffsetHours 在网格数据上是否生效（站点源同一语义：本地时间 = UTC + offset）。
+    char offsetText[32];
+    std::snprintf(offsetText, sizeof offsetText, "%g", meta_.utcOffsetHours);
+    if (offsetApplied > 0)
+        report_.info("time.utcOffsetHours = " + std::string(offsetText) + " h 已应用于 " + std::to_string(offsetApplied) +
+                     " 个网格文件的 NetCDF 时间原点（按本地时间解析后减去偏移换算为 UTC）");
+    if (offsetExplicit > 0)
+        report_.warn("time.utcOffsetHours = " + std::string(offsetText) + " h 未用于 " + std::to_string(offsetExplicit) +
+                     " 个网格文件：其 NetCDF 时间单位已自带时区（以单位里的时区为准，不重复叠加）");
     // 步骤 4a：ERA5 原路径。必需变量必须全部存在；fullYear_ 由 covers() 检查全年 8760/8784 小时得到。
     if (!generic_) {
         std::string absent;
@@ -853,6 +882,14 @@ void Pack::load(const std::vector<std::string>& variables, double latitudeMin, d
     if (rows_ < 1 || columns_ < 1 || std::min(r0, r1) > latitudeCount_ + 1 || std::max(r0, r1) < -2 ||
         (!globalLongitude_ && (std::min(c0, c1) > longitudeCount_ + 1 || std::max(c0, c1) < -2)))
         throw std::runtime_error("影像范围不在气象数据包的覆盖范围内");
+    const bool latOutOfBounds = std::min(r0, r1) < -1e-6 || std::max(r0, r1) > static_cast<double>(latitudeCount_ - 1) + 1e-6;
+    const bool lonOutOfBounds = !globalLongitude_ &&
+        (std::min(c0, c1) < -1e-6 || std::max(c0, c1) > static_cast<double>(longitudeCount_ - 1) + 1e-6);
+    if (latOutOfBounds || lonOutOfBounds) {
+        const std::string warning = "影像部分范围超出气象数据包空间边界，越界像元已夹到数据包边缘格点";
+        report_.warn(warning);
+        notes_.push_back(warning);
+    }
     firstHour_ = firstHour;
     lastHour_ = lastHour;
     if (generic_) { loadGeneric(variables, firstHour, lastHour); return; }
@@ -1055,16 +1092,10 @@ Weights Pack::weights(double latitude, double longitude) const
 // 全部缺测返回 NaN。
 float Pack::sample(const std::vector<float>& values, size_t offset, const Weights& weights) const
 {
-    double sum = 0, total = 0;
-    for (int k = 0; k < 4; ++k) {
-        const float value = values[offset + weights.index[k]];
-        if (!std::isfinite(value)) continue;
-        sum += weights.weight[k] * value;
-        total += weights.weight[k];
-    }
-    if (total > 1e-6) return static_cast<float>(sum / total);
-    for (int k = 0; k < 4; ++k) if (std::isfinite(values[offset + weights.index[k]])) return values[offset + weights.index[k]];
-    return kMissing;
+    // 2026-12-12：规则在单源核 pixel_meteo.h（pxm_sample4 的网格分支，GPU 气象前置核同一份源码）。
+    const float corner[4] = {values[offset + weights.index[0]], values[offset + weights.index[1]], values[offset + weights.index[2]],
+                             values[offset + weights.index[3]]};
+    return stream::pxd::pxm_sample4(corner, weights.weight, false);
 }
 
 // 作用：取标准量 variable 在整点 hour 的插值值。hour 超出已加载范围时夹到端点；
@@ -1141,6 +1172,12 @@ bool registerForcingPack(const std::vector<std::string>& files, const fs::path& 
         if (!fs::is_regular_file(path)) throw std::runtime_error("气象强迫文件不存在：" + files[position]);
         const NcFile file(path);
         const FileScan scan = scanFile(file, names, wanted);
+        if (scan.offsetUse == 1)  // A11-3（2026-12-14）：登记时同样按 utcOffsetHours 换算公共时段
+            std::cout << "[STREAM] 气象强迫：" << files[position] << " 的时间原点按 time.utcOffsetHours = " << meta.utcOffsetHours
+                      << " h 换算为 UTC\n";
+        else if (scan.offsetUse == 2)
+            std::cout << "[STREAM] 警告：" << files[position] << " 的 NetCDF 时间单位自带时区，time.utcOffsetHours = " << meta.utcOffsetHours
+                      << " h 未叠加\n";
         if (position == 0) { latitude = scan.latitude; longitude = scan.longitude; }
         else if (!sameAxis(latitude, scan.latitude) || !sameAxis(longitude, scan.longitude))
             throw std::runtime_error("气象强迫文件的经纬度网格不一致：" + files[position]);

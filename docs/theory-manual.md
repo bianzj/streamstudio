@@ -990,7 +990,7 @@ R_used = (1 - s) R_Lambert + s R_Hapke
 E_used = (1 - s) E_isotropic + s E_Hapke
 ```
 
-`s` 为结构强度参数 `scene.background.angularEffectStrength`，范围 0–1，2026-12-09 起为隐藏参数（界面不再显示滑块，缺省 0.5，旧工程已有的值保留）。是否启用由 `scene.background.soilEmissivityModel` 决定：`hapke`（缺省）或 `constant`（等价 s = 0；旧键 `heterogeneityEnabled`）。光学波段用于调整背景方向反射权重，热红外用于调整方向发射率。内部形状参数固定，使光谱颜色主要仍由材质属性决定。此处按天底归一的 Hapke 与 STREAM 的半球归一 Hapke 不等价（见 7.2 第 20 条）。
+`s` 为结构强度参数 `scene.background.angularEffectStrength`，范围 0–1，2026-12-09 起为隐藏参数（界面不再显示滑块；2026-12-10 起缺省 1.0，旧工程已有的值保留）。是否启用由 `scene.background.soilEmissivityModel` 决定：`hapke`（缺省）或 `constant`（等价 s = 0；旧键 `heterogeneityEnabled`）。光学波段用于调整背景方向反射权重，热红外用于调整方向发射率。内部形状参数固定，使光谱颜色主要仍由材质属性决定。2026-12-10 起 CPU 与 GPU 用同一 Hapke 锚定：由地类半球发射率反求 b = √(1−w)，使余弦加权半球平均等于地类值（闭式积分），再按同一公式取方向发射率；GPU 不再用天底归一 + 0.5 折中。
 
 FacetRT/FacetEB 中，上式的 Hapke 因子在天底归一化且不含热点，其半球积分高于 Lambert 值（底值 0.2 时约 1.3–2.5 倍），不能直接用于能量收支。辐射度求解（能量平衡与光谱/影像求解相同）只用半球量，观测方向的形状只进入影像：
 
@@ -1000,7 +1000,7 @@ FacetRT/FacetEB 中，上式的 Hapke 因子在天底归一化且不含热点，
               长波/热红外取 Lambert 半球发射率
 影像（天顶）：直射 BRF  = f_Hapke(mu0, mu, g) · R_Lambert / A_bh
               漫射 HDRF = R_Lambert · A(mu) / A_bh
-              热红外    ε(mu) = ε_Lambert · e(mu) / (2∫ e(mu') mu' dmu')
+              热红外    ε(mu) = e(mu; b)，b 由 2∫ e(mu') mu' dmu' = ε_Lambert 反求
 ```
 
 即 Lambert 底值作为白空（双半球）反照率，直射只保留 Hapke 随太阳角的相对变化；A(μ0) 为截断后 Hapke 因子 f_Hapke 的方向—半球反照率，A_bh 为其双半球积分，各项再与 Lambert 值按 `s` 插值，`s = 0` 时结果不变。影像的直射 BRF 对观测半球积分等于求解中的 R_dir，漫射项对观测半球积分等于 R_Lambert（各向同性入射回到 Lambert 底值），热红外方向发射率的半球平均等于 Lambert 发射率，所以影像与求解的能量一致。光谱求解中直射与漫射反照率不同，直射多出的部分 (R_dir − R_dif)·E 作为源项加入辐射度方程；影像状态由求解得到的漫射场按 HDRF/R_dif 缩放，再加 BRF·E_b。FacetEB 能量平衡仍按每个面元的直射/天空通量把 R_dir、R_dif 加权成一个反照率（同样守恒），它也作用于场景反射光，与精确拆分的差在作物算例中 ≤ 0.08% 地面入射。

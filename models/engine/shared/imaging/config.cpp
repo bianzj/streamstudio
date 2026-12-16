@@ -17,10 +17,12 @@
 #include "config.h"
 #include "classes.h"
 #include "physics/constants.h"  // kDefaultHotspot
+#include "physics/microwave_presets.h"
 #include "../../pixeleb/forcing/forcing_metadata.h"
 #include "../io/utc.h"
 #include "../io/seproject.h"
 
+#include <iostream>
 #include <cpl_json.h>
 
 #include <cmath>
@@ -68,9 +70,10 @@ namespace {
 
 // 作用：读取 section.bands 数组为 SpectralBand 列表并校验。
 // 输入：中心波长允许范围 [low, high]、单位文字 unit（仅用于报错）、label（光学/热红外）、
-//       thermal（热红外附加带宽检查）；最多 64 个波段。
-// 说明：波段名中的逗号、花括号、换行替换为空格，避免破坏下游 CSV/JSON 输出。
-std::vector<SpectralBand> readBands(const CPLJSONObject& section, double low, double high, const std::string& unit, const std::string& label, bool thermal)
+//       thermal（热红外附加带宽检查）、maxBands（光学 512 / 热红外 64）。
+// 说明：波段名中的逗号、花括号、换行替换为空格，避免破坏下游 CSV/JSON 输出；
+//       光学波段额外支持可选实测光谱响应曲线 srf（[[wl_nm, weight], ...] 或 {wavelengths, weights}）。
+std::vector<SpectralBand> readBands(const CPLJSONObject& section, double low, double high, const std::string& unit, const std::string& label, bool thermal, size_t maxBands)
 {
     std::vector<SpectralBand> bands;
     const auto array = section.GetArray("bands");
@@ -78,7 +81,7 @@ std::vector<SpectralBand> readBands(const CPLJSONObject& section, double low, do
         const auto item = array[index];
         std::string name = item.GetString("name", "B" + std::to_string(index + 1));
         for (auto& c : name) if (c == ',' || c == '{' || c == '}' || c == '\r' || c == '\n') c = ' ';
-        SpectralBand band{name, item.GetDouble("center", NAN), item.GetDouble("fwhm", 0)};
+        SpectralBand band{name, item.GetDouble("center", NAN), item.GetDouble("fwhm", 0), {}};
         if (!std::isfinite(band.center) || band.center < low || band.center > high)
             throw std::runtime_error(label + "波段 " + band.name + " 的中心波长须在 " + std::to_string(low) + "–" + std::to_string(high) + " " + unit);
         if (!std::isfinite(band.fwhm) || band.fwhm < 0) throw std::runtime_error(label + "波段 " + band.name + " 的带宽无效");
@@ -86,9 +89,34 @@ std::vector<SpectralBand> readBands(const CPLJSONObject& section, double low, do
         // 热红外按波段中心单色计算，半高宽只记录；仍限制在物理可解释范围内。
         if (thermal && band.fwhm > 2 * (band.center - 0.1))
             throw std::runtime_error(label + "波段 " + band.name + " 的带宽不能超过 " + std::to_string(2 * (band.center - 0.1)) + " " + unit);
-        bands.push_back(band);
+        if (!thermal) {
+            const auto srf = item.GetObj("srf");
+            if (srf.IsValid() && srf.GetType() == CPLJSONObject::Type::Array) {
+                const auto pts = srf.ToArray();
+                for (int k = 0; k < pts.Size(); ++k) {
+                    if (pts[k].GetType() == CPLJSONObject::Type::Array) {
+                        const auto pair = pts[k].ToArray();
+                        if (pair.Size() >= 2) {
+                            const double wl = pair[0].ToDouble(), w = pair[1].ToDouble();
+                            if (std::isfinite(wl) && std::isfinite(w) && wl > 0.0 && w >= 0.0)
+                                band.srf.emplace_back(wl <= 20.0 ? wl * 1000.0 : wl, w);
+                        }
+                    }
+                }
+            } else if (srf.IsValid() && srf.GetType() == CPLJSONObject::Type::Object) {
+                const auto wls = srf.GetArray("wavelengths");
+                const auto ws = srf.GetArray("weights");
+                const int n = std::min(wls.IsValid() ? wls.Size() : 0, ws.IsValid() ? ws.Size() : 0);
+                for (int k = 0; k < n; ++k) {
+                    const double wl = wls[k].ToDouble(), w = ws[k].ToDouble();
+                    if (std::isfinite(wl) && std::isfinite(w) && wl > 0.0 && w >= 0.0)
+                        band.srf.emplace_back(wl <= 20.0 ? wl * 1000.0 : wl, w);
+                }
+            }
+        }
+        bands.push_back(std::move(band));
     }
-    if (bands.size() > 64) throw std::runtime_error(label + "波段不能超过 64 个");
+    if (bands.size() > maxBands) throw std::runtime_error(label + "波段不能超过 " + std::to_string(maxBands) + " 个");
     return bands;
 }
 
@@ -251,8 +279,12 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     config.type = inputField(surface, "type");
     config.lai = inputField(surface, "lai");
     config.soilMoisture = inputField(surface, "soilMoisture");
-    // 2026-12-08：逐像元植被参数（可选，常数或栅格）。
+    // 2026-12-08：逐像元植被参数（可选，常数或栅格）；2026-12-14 补齐 PROSPECT-D car/anth（别名 cca/cant）。
     config.cab = inputField(surface, "cab");
+    config.car = inputField(surface, "car");
+    if (!config.car.present()) config.car = inputField(surface, "cca");
+    config.anth = inputField(surface, "anth");
+    if (!config.anth.present()) config.anth = inputField(surface, "cant");
     config.cw = inputField(surface, "cw");
     config.cdm = inputField(surface, "cdm");
     config.leafN = inputField(surface, "leafN");
@@ -528,15 +560,327 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.endColumn = region.GetInteger("endColumn", 0);
     }
 
-    // 步骤 5：光学（中心波长 400–2400 nm）与热红外（3–20 μm）波段；启用但无波段时报错。
+    // 步骤 5：光学（中心波长 400–2500 nm，最多 512 波段）、热红外（3–20 μm，最多 64 波段）、被动微波（0.5–100 GHz）
+    //         与主动微波 SAR（0.3–100 GHz，>40 GHz 外推）；启用但无波段时报错。被动/主动微波均为配置级全波段能力，不在界面显式展示。
     const auto optical = root.GetObj("optical");
     const auto thermal = root.GetObj("thermal");
+    const auto microwave = root.GetObj("microwave");
+    const auto radar = root.GetObj("radar");
     config.opticalEnabled = optical.GetBool("enabled", false);
     config.thermalEnabled = thermal.GetBool("enabled", false);
-    if (config.opticalEnabled) config.opticalBands = readBands(optical, 400, 2400, "nm", "光学", false);
-    if (config.thermalEnabled) config.thermalBands = readBands(thermal, 3, 20, "μm", "热红外", true);
+    config.microwaveEnabled = microwave.GetBool("enabled", false);
+    config.radarEnabled = radar.GetBool("enabled", false);
+    // 激光雷达 / 毫米波雷达点云需要显式三维几何，只在 RayTracing 与 FacetRT / FacetEB 中模拟；像元模式忽略并提示。
+    for (const char* key : {"lidar", "mmwave"})
+        if (root.GetObj(key).GetBool("enabled", false))
+            std::cerr << "stream-engine: warning: " << key << ".enabled is ignored in pixel modes; point clouds are simulated in eRaytracing / eFacetRT / eFacetEB / eVoxelRT / eVoxelEB\n";
+    config.nonVegetationSpectra = optical.GetBool("nonVegetationSpectra", true);
+    config.opticalTerrainSlope = optical.GetBool("terrainSlope", true);
+    if (config.opticalEnabled) config.opticalBands = readBands(optical, kFirstWavelength, kLastOpticalWavelength, "nm", "光学", false, kMaxOpticalBands);
+    // A3-10：热红外波段、反演与同化共用 kThermalWavelengthMinUm/MaxUm（3.0–20.0 μm）。
+    if (config.thermalEnabled) config.thermalBands = readBands(thermal, kThermalWavelengthMinUm, kThermalWavelengthMaxUm, "μm", "热红外", true, kMaxThermalBands);
     if (config.opticalEnabled && config.opticalBands.empty()) throw std::runtime_error("已启用光学模拟但没有波段");
     if (config.thermalEnabled && config.thermalBands.empty()) throw std::runtime_error("已启用热红外模拟但没有波段");
+    if (config.microwaveEnabled) {
+        const auto mwNumber = [](const CPLJSONObject& parent, const char* primary, const char* alias, double fallback, const std::string& path, bool* wasGiven = nullptr) {
+            if (wasGiven) *wasGiven = false;
+            if (given(parent, primary)) {
+                if (wasGiven) *wasGiven = true;
+                return numberOr(parent, primary, fallback, path);
+            }
+            if (alias && given(parent, alias)) {
+                if (wasGiven) *wasGiven = true;
+                return numberOr(parent, alias, fallback, path);
+            }
+            return fallback;
+        };
+        const auto mwField = [&](const char* primary, const char* alias, double fallback, double lo, double hi, const std::string& label, Field& outField, double& outDefault) {
+            outDefault = fallback;
+            const char* chosen = given(microwave, primary) ? primary : (alias && given(microwave, alias) ? alias : nullptr);
+            if (!chosen) return;
+            const auto obj = microwave.GetObj(chosen);
+            const auto type = obj.GetType();
+            if (type == CPLJSONObject::Type::Object) {
+                outField = inputField(microwave, chosen);
+                if (!outField.fromFile() && std::isfinite(outField.value)) {
+                    if (outField.value < lo || outField.value > hi)
+                        throw std::runtime_error("microwave." + std::string(chosen) + "（" + label + "）须在 " + std::to_string(lo) + "–" + std::to_string(hi) + " 之间");
+                    outDefault = outField.value;
+                }
+            } else {
+                const double v = numberOr(microwave, chosen, fallback, "microwave." + std::string(chosen));
+                if (!std::isfinite(v) || v < lo || v > hi)
+                    throw std::runtime_error("microwave." + std::string(chosen) + "（" + label + "）须在 " + std::to_string(lo) + "–" + std::to_string(hi) + " 之间");
+                outDefault = v;
+                outField.value = v;
+            }
+        };
+        double defaultClay = kDefaultMicrowaveClay, defaultRms = kDefaultMicrowaveRmsMm, defaultCorr = kDefaultMicrowaveCorrMm;
+        mwField("clayFraction", "clay_fraction", kDefaultMicrowaveClay, 0.0, 1.0, "土壤黏粒比例", config.microwaveClay, defaultClay);
+        mwField("roughnessRmsMm", "roughness_rms_mm", kDefaultMicrowaveRmsMm, 0.0, 10000.0, "表面均方根高度 mm", config.microwaveRms, defaultRms);
+        mwField("correlationLengthMm", "correlation_length_mm", kDefaultMicrowaveCorrMm, 0.001, 1000000.0, "相关长度 mm", config.microwaveCorr, defaultCorr);
+        const double defaultOmega = mwNumber(microwave, "omega", nullptr, kDefaultMicrowaveOmega, "microwave.omega");
+        const double defaultB = mwNumber(microwave, "bFactor", "b_factor", kDefaultMicrowaveB, "microwave.bFactor");
+        const double defaultVwcPerLai = mwNumber(microwave, "vwcPerLai", "vwc_per_lai", kDefaultMicrowaveVwcPerLai, "microwave.vwcPerLai");
+        const double defaultMaxVwc = mwNumber(microwave, "maxVwc", "max_vwc", kDefaultMicrowaveMaxVwc, "microwave.maxVwc");
+        if (!std::isfinite(defaultOmega) || defaultOmega < 0.0 || defaultOmega > 1.0)
+            throw std::runtime_error("microwave.omega 须在 0–1 之间");
+        if (!std::isfinite(defaultB) || defaultB < 0.0 || defaultB > 100.0)
+            throw std::runtime_error("microwave.bFactor 须在 0–100 之间");
+        if (!std::isfinite(defaultVwcPerLai) || defaultVwcPerLai < 0.0 || defaultVwcPerLai > 100.0)
+            throw std::runtime_error("microwave.vwcPerLai 须在 0–100 之间");
+        if (!std::isfinite(defaultMaxVwc) || defaultMaxVwc < 0.0 || defaultMaxVwc > 1000.0)
+            throw std::runtime_error("microwave.maxVwc 须在 0–1000 之间");
+        // 海面风速与盐度（与主动微波 radar.waterWindMs / radar.waterSalinityPsu 同键名、同缺省）。
+        config.microwaveWaterWindMs = mwNumber(microwave, "waterWindMs", "water_wind_ms", kDefaultWaterWindMs,
+                                               "microwave.waterWindMs", &config.microwaveWaterWindGiven);
+        config.microwaveWaterSalinityPsu = mwNumber(microwave, "waterSalinityPsu", "water_salinity_psu",
+                                                    kDefaultWaterSalinityPsu, "microwave.waterSalinityPsu");
+        if (!std::isfinite(config.microwaveWaterWindMs) || config.microwaveWaterWindMs < 0.0 || config.microwaveWaterWindMs > 60.0)
+            throw std::runtime_error("microwave.waterWindMs 须在 0–60 m/s 之间");
+        if (!std::isfinite(config.microwaveWaterSalinityPsu) || config.microwaveWaterSalinityPsu < 0.0 || config.microwaveWaterSalinityPsu > 45.0)
+            throw std::runtime_error("microwave.waterSalinityPsu 须在 0–45 psu 之间");
+        const auto array = microwave.GetArray("bands");
+        for (int index = 0; index < array.Size(); ++index) {
+            const auto item = array[index];
+            std::string name = item.GetString("name", "MW" + std::to_string(index + 1));
+            for (auto& c : name) if (c == ',' || c == '{' || c == '}' || c == '\r' || c == '\n') c = ' ';
+            const std::string ctx = "microwave.bands[" + std::to_string(index) + "]";
+            double freq = NAN;
+            if (given(item, "frequencyGHz")) freq = numberOr(item, "frequencyGHz", NAN, ctx + ".frequencyGHz");
+            else if (given(item, "center_frequency_ghz")) freq = numberOr(item, "center_frequency_ghz", NAN, ctx + ".center_frequency_ghz");
+            else if (given(item, "center")) freq = numberOr(item, "center", NAN, ctx + ".center");
+            else if (given(item, "frequency")) freq = numberOr(item, "frequency", NAN, ctx + ".frequency");
+            if (!std::isfinite(freq) || freq < kMicrowaveFreqMinGHz || freq > kMicrowaveFreqMaxGHz)
+                throw std::runtime_error("微波波段 " + name + " 的中心频率须在 " + std::to_string(kMicrowaveFreqMinGHz) + "–" + std::to_string(kMicrowaveFreqMaxGHz) + " GHz");
+            MicrowaveBand band;
+            band.name = std::move(name);
+            band.frequencyGHz = freq;
+            band.clayFraction = mwNumber(item, "clayFraction", "clay_fraction", defaultClay, ctx + ".clayFraction", &band.clayOverride);
+            band.roughnessRmsMm = mwNumber(item, "roughnessRmsMm", "roughness_rms_mm", defaultRms, ctx + ".roughnessRmsMm", &band.rmsOverride);
+            band.correlationLengthMm = mwNumber(item, "correlationLengthMm", "correlation_length_mm", defaultCorr, ctx + ".correlationLengthMm", &band.corrOverride);
+            band.omega = mwNumber(item, "omega", nullptr, defaultOmega, ctx + ".omega");
+            band.bFactor = mwNumber(item, "bFactor", "b_factor", defaultB, ctx + ".bFactor");
+            band.vwcPerLai = mwNumber(item, "vwcPerLai", "vwc_per_lai", defaultVwcPerLai, ctx + ".vwcPerLai");
+            band.maxVwc = mwNumber(item, "maxVwc", "max_vwc", defaultMaxVwc, ctx + ".maxVwc");
+            bool qSet = false;
+            const double qVal = mwNumber(item, "q", nullptr, -1.0, ctx + ".q", &qSet);
+            if (qSet) {
+                if (!std::isfinite(qVal) || qVal < 0.0 || qVal > 0.5)
+                    throw std::runtime_error("微波波段 " + band.name + " 的极化混合系数 q 须在 0–0.5 之间");
+                band.qOverride = qVal;
+            }
+            if (!std::isfinite(band.clayFraction) || band.clayFraction < 0.0 || band.clayFraction > 1.0 ||
+                !std::isfinite(band.roughnessRmsMm) || band.roughnessRmsMm < 0.0 || band.roughnessRmsMm > 10000.0 ||
+                !std::isfinite(band.correlationLengthMm) || band.correlationLengthMm < 0.001 || band.correlationLengthMm > 1000000.0 ||
+                !std::isfinite(band.omega) || band.omega < 0.0 || band.omega > 1.0 ||
+                !std::isfinite(band.bFactor) || band.bFactor < 0.0 || band.bFactor > 100.0 ||
+                !std::isfinite(band.vwcPerLai) || band.vwcPerLai < 0.0 || band.vwcPerLai > 100.0 ||
+                !std::isfinite(band.maxVwc) || band.maxVwc < 0.0 || band.maxVwc > 1000.0)
+                throw std::runtime_error("微波波段 " + band.name + " 的物理参数超出有效范围");
+            config.microwaveBands.push_back(std::move(band));
+        }
+        // 没有显式 bands 时按传感器预设 microwave.preset 展开（缺省或未知预设回退 STREAM 三锚点并写 warning，不中止）。
+        if (config.microwaveBands.empty()) {
+            const std::string presetKey = microwave.GetString("preset", "");
+            const auto& table = passiveMicrowavePresets();
+            const MicrowaveSensorPreset* preset = presetKey.empty() ? nullptr : findMicrowavePreset(table, presetKey);
+            if (!preset) {
+                preset = &table.front();
+                config.optionWarnings.push_back(presetKey.empty()
+                    ? "微波已启用但没有 bands 和 preset，按 STREAM 三锚点（1.41 / 6.925 / 10.65 GHz）模拟"
+                    : "未知的被动微波预设 microwave.preset=\"" + presetKey + "\"，已回退 STREAM 三锚点；可用：" + microwavePresetKeyList(table));
+            }
+            for (const auto& ch : preset->channels) {
+                MicrowaveBand band;
+                band.name = ch.name;
+                band.frequencyGHz = ch.frequencyGHz;
+                band.clayFraction = defaultClay;
+                band.roughnessRmsMm = defaultRms;
+                band.correlationLengthMm = defaultCorr;
+                band.omega = defaultOmega;
+                band.bFactor = defaultB;
+                band.vwcPerLai = defaultVwcPerLai;
+                band.maxVwc = defaultMaxVwc;
+                config.microwaveBands.push_back(std::move(band));
+            }
+        }
+        if (config.microwaveBands.empty()) throw std::runtime_error("已启用微波模拟但没有波段");
+        if (config.microwaveBands.size() > static_cast<size_t>(kMaxMicrowaveBands))
+            throw std::runtime_error("微波波段不能超过 " + std::to_string(kMaxMicrowaveBands) + " 个");
+    }
+    if (config.radarEnabled) {
+        const auto rdNumber = [](const CPLJSONObject& parent, const char* primary, const char* alias, double fallback, const std::string& path, bool* wasGiven = nullptr) {
+            if (wasGiven) *wasGiven = false;
+            if (given(parent, primary)) {
+                if (wasGiven) *wasGiven = true;
+                return numberOr(parent, primary, fallback, path);
+            }
+            if (alias && given(parent, alias)) {
+                if (wasGiven) *wasGiven = true;
+                return numberOr(parent, alias, fallback, path);
+            }
+            return fallback;
+        };
+        double defaultRms = kDefaultRadarRmsMm;
+        const char* rmsKey = given(radar, "roughnessRmsMm") ? "roughnessRmsMm" : (given(radar, "roughness_rms_mm") ? "roughness_rms_mm" : nullptr);
+        if (rmsKey) {
+            const auto obj = radar.GetObj(rmsKey);
+            if (obj.GetType() == CPLJSONObject::Type::Object) {
+                config.radarRms = inputField(radar, rmsKey);
+                if (!config.radarRms.fromFile() && std::isfinite(config.radarRms.value)) {
+                    if (config.radarRms.value < 0.0 || config.radarRms.value > 10000.0)
+                        throw std::runtime_error("radar." + std::string(rmsKey) + " 须在 0–10000 mm 之间");
+                    defaultRms = config.radarRms.value;
+                }
+            } else {
+                const double v = numberOr(radar, rmsKey, kDefaultRadarRmsMm, "radar." + std::string(rmsKey));
+                if (!std::isfinite(v) || v < 0.0 || v > 10000.0)
+                    throw std::runtime_error("radar." + std::string(rmsKey) + " 须在 0–10000 mm 之间");
+                defaultRms = v;
+                config.radarRms.value = v;
+            }
+        }
+        const double defaultACo = rdNumber(radar, "wcmACo", "wcm_a_co", kDefaultRadarWcmACo, "radar.wcmACo");
+        const double defaultACross = rdNumber(radar, "wcmACross", "wcm_a_cross", kDefaultRadarWcmACross, "radar.wcmACross");
+        const double defaultB = rdNumber(radar, "wcmB", "wcm_b", kDefaultRadarWcmB, "radar.wcmB");
+        const double defaultVwcPerLai = rdNumber(radar, "vwcPerLai", "vwc_per_lai", kDefaultRadarVwcPerLai, "radar.vwcPerLai");
+        const double defaultMaxVwc = rdNumber(radar, "maxVwc", "max_vwc", kDefaultRadarMaxVwc, "radar.maxVwc");
+        const double defaultWind = rdNumber(radar, "waterWindMs", "water_wind_ms", kDefaultRadarWaterWindMs, "radar.waterWindMs",
+                                            &config.radarWaterWindGiven);
+        config.radarWaterSalinityPsu = rdNumber(radar, "waterSalinityPsu", "water_salinity_psu", kDefaultWaterSalinityPsu,
+                                                "radar.waterSalinityPsu");
+        if (!std::isfinite(config.radarWaterSalinityPsu) || config.radarWaterSalinityPsu < 0.0 || config.radarWaterSalinityPsu > 45.0)
+            throw std::runtime_error("radar.waterSalinityPsu 须在 0–45 psu 之间");
+        if (given(radar, "looks")) {
+            const double looks = numberOr(radar, "looks", 0.0, "radar.looks");
+            if (!std::isfinite(looks) || looks < 0.0 || looks > 64.0)
+                throw std::runtime_error("radar.looks 须在 0–64 之间");
+            config.radarLooks = static_cast<int>(std::lround(looks));
+        }
+        if (!std::isfinite(defaultACo) || defaultACo < 0.0 || defaultACo > 10.0 ||
+            !std::isfinite(defaultACross) || defaultACross < 0.0 || defaultACross > 10.0 ||
+            !std::isfinite(defaultB) || defaultB < 0.0 || defaultB > 100.0 ||
+            !std::isfinite(defaultVwcPerLai) || defaultVwcPerLai < 0.0 || defaultVwcPerLai > 100.0 ||
+            !std::isfinite(defaultMaxVwc) || defaultMaxVwc < 0.0 || defaultMaxVwc > 1000.0 ||
+            !std::isfinite(defaultWind) || defaultWind < 0.0 || defaultWind > 60.0)
+            throw std::runtime_error("radar 全局物理参数超出有效范围");
+        const auto array = radar.GetArray("bands");
+        for (int index = 0; index < array.Size(); ++index) {
+            const auto item = array[index];
+            std::string name = item.GetString("name", "SAR" + std::to_string(index + 1));
+            for (auto& c : name) if (c == ',' || c == '{' || c == '}' || c == '\r' || c == '\n') c = ' ';
+            const std::string ctx = "radar.bands[" + std::to_string(index) + "]";
+            double freq = NAN;
+            if (given(item, "frequencyGHz")) freq = numberOr(item, "frequencyGHz", NAN, ctx + ".frequencyGHz");
+            else if (given(item, "center_frequency_ghz")) freq = numberOr(item, "center_frequency_ghz", NAN, ctx + ".center_frequency_ghz");
+            else if (given(item, "center")) freq = numberOr(item, "center", NAN, ctx + ".center");
+            else if (given(item, "frequency")) freq = numberOr(item, "frequency", NAN, ctx + ".frequency");
+            if (!std::isfinite(freq) || freq < kRadarFreqMinGHz || freq > kRadarFreqMaxGHz)
+                throw std::runtime_error("主动微波波段 " + name + " 的中心频率须在 " + std::to_string(kRadarFreqMinGHz) + "–" + std::to_string(kRadarFreqMaxGHz) + " GHz");
+            RadarBand band;
+            band.name = std::move(name);
+            band.frequencyGHz = freq;
+            band.roughnessRmsMm = rdNumber(item, "roughnessRmsMm", "roughness_rms_mm", defaultRms, ctx + ".roughnessRmsMm", &band.rmsOverride);
+            band.wcmACo = rdNumber(item, "wcmACo", "wcm_a_co", defaultACo, ctx + ".wcmACo");
+            band.wcmACross = rdNumber(item, "wcmACross", "wcm_a_cross", defaultACross, ctx + ".wcmACross");
+            band.wcmB = rdNumber(item, "wcmB", "wcm_b", defaultB, ctx + ".wcmB");
+            band.vwcPerLai = rdNumber(item, "vwcPerLai", "vwc_per_lai", defaultVwcPerLai, ctx + ".vwcPerLai");
+            band.maxVwc = rdNumber(item, "maxVwc", "max_vwc", defaultMaxVwc, ctx + ".maxVwc");
+            band.waterWindMs = rdNumber(item, "waterWindMs", "water_wind_ms", defaultWind, ctx + ".waterWindMs", &band.windOverride);
+            band.windOverride = band.windOverride || config.radarWaterWindGiven;
+            if (!std::isfinite(band.roughnessRmsMm) || band.roughnessRmsMm < 0.0 || band.roughnessRmsMm > 10000.0 ||
+                !std::isfinite(band.wcmACo) || band.wcmACo < 0.0 || band.wcmACo > 10.0 ||
+                !std::isfinite(band.wcmACross) || band.wcmACross < 0.0 || band.wcmACross > 10.0 ||
+                !std::isfinite(band.wcmB) || band.wcmB < 0.0 || band.wcmB > 100.0 ||
+                !std::isfinite(band.vwcPerLai) || band.vwcPerLai < 0.0 || band.vwcPerLai > 100.0 ||
+                !std::isfinite(band.maxVwc) || band.maxVwc < 0.0 || band.maxVwc > 1000.0 ||
+                !std::isfinite(band.waterWindMs) || band.waterWindMs < 0.0 || band.waterWindMs > 60.0)
+                throw std::runtime_error("主动微波波段 " + band.name + " 的物理参数超出有效范围");
+            config.radarBands.push_back(std::move(band));
+        }
+        // 没有显式 bands 时按传感器预设 radar.preset 展开（缺省或未知预设回退 Sentinel-1 C 波段并写 warning，不中止）。
+        if (config.radarBands.empty()) {
+            const std::string presetKey = radar.GetString("preset", "");
+            const auto& table = radarPresets();
+            const MicrowaveSensorPreset* preset = presetKey.empty() ? nullptr : findMicrowavePreset(table, presetKey);
+            if (!preset) {
+                preset = &table.front();
+                config.optionWarnings.push_back(presetKey.empty()
+                    ? "主动微波已启用但没有 bands 和 preset，按 Sentinel-1 C 波段（5.405 GHz）模拟"
+                    : "未知的主动微波预设 radar.preset=\"" + presetKey + "\"，已回退 Sentinel-1；可用：" + microwavePresetKeyList(table));
+            }
+            for (const auto& ch : preset->channels) {
+                RadarBand band;
+                band.name = ch.name;
+                band.frequencyGHz = ch.frequencyGHz;
+                band.roughnessRmsMm = defaultRms;
+                band.wcmACo = defaultACo;
+                band.wcmACross = defaultACross;
+                band.wcmB = defaultB;
+                band.vwcPerLai = defaultVwcPerLai;
+                band.maxVwc = defaultMaxVwc;
+                band.waterWindMs = defaultWind;
+                band.windOverride = config.radarWaterWindGiven;
+                config.radarBands.push_back(std::move(band));
+            }
+        }
+        if (config.radarBands.empty()) throw std::runtime_error("已启用主动微波模拟但没有波段");
+        if (config.radarBands.size() > static_cast<size_t>(kMaxRadarBands))
+            throw std::runtime_error("主动微波波段不能超过 " + std::to_string(kMaxRadarBands) + " 个");
+    }
+
+    // 步骤 5a：可选大气传输配置 atmosphere（复用三维引擎的 SMLUT001 二进制或 CSV 查找表）。
+    const auto atmosphere = root.GetObj("atmosphere");
+    if (atmosphere.IsValid() && atmosphere.GetType() == CPLJSONObject::Type::Object) {
+        auto& atm = config.atmosphere;
+        atm.enabled = atmosphere.GetBool("enabled", false);
+        const std::string lut = atmosphere.GetString("lutFile", "");
+        if (!lut.empty()) atm.lutFile = pathFromUtf8(inputFile(lut));
+        atm.model = atmosphere.GetString("model", "midlatitude-summer");
+        atm.aerosol = atmosphere.GetString("aerosol", "rural");
+        // 2026-12-15：范围取 atmosphere_lut_core.h 的 atmosphere_range（与三维引擎、JS、Python 同一组值）。
+        atm.waterVapor = atmosphere_range::clampWaterVapor(numberOr(atmosphere, "waterVapor", 2.0, "atmosphere.waterVapor"));
+        atm.visibility = atmosphere_range::clampVisibility(numberOr(atmosphere, "visibility", 23.0, "atmosphere.visibility"));
+        atm.sensorAltitude = std::max(0.0, numberOr(atmosphere, "sensorAltitude", 705000.0, "atmosphere.sensorAltitude"));
+    }
+    // 步骤 5b：微波大气（被动 TOA 亮温 / 主动双程衰减）。与光学同一 atmosphere 节、同一 enabled / model / waterVapor /
+    //          sensorAltitude；微波专有键（云液水等）不在界面体现，只在配置里给出。仅在启用被动或主动微波时生效。
+    if (config.microwaveEnabled || config.radarEnabled) {
+        auto& mwa = config.microwaveAtmosphere;
+        mwa.enabled = config.atmosphere.enabled;
+        mwa.model = config.atmosphere.model;
+        mwa.waterVapor = config.atmosphere.waterVapor;
+        mwa.sensorAltitudeM = config.atmosphere.sensorAltitude;
+        if (mwa.enabled) {
+            bool known = true;
+            microwaveStandardAtmosphere(mwa.model, &known);
+            if (!known) config.optionWarnings.push_back("微波大气：未知的 atmosphere.model=\"" + mwa.model +
+                                                        "\"，按 midlatitude-summer 剖面计算（可用 midlatitude-summer / midlatitude-winter / tropical）");
+            const auto mwaNumber = [&](const char* key, double fallback, double lo, double hi, bool* wasGiven = nullptr) {
+                if (wasGiven) *wasGiven = false;
+                if (!given(atmosphere, key)) return fallback;
+                const double v = numberOr(atmosphere, key, fallback, std::string("atmosphere.") + key);
+                if (!std::isfinite(v) || v < lo || v > hi)
+                    throw std::runtime_error(std::string("atmosphere.") + key + " 须在 " + std::to_string(lo) + "–" + std::to_string(hi) + " 之间");
+                if (wasGiven) *wasGiven = true;
+                return v;
+            };
+            mwa.surfaceTemperatureK = mwaNumber("surfaceTemperatureK", mwa.surfaceTemperatureK, 180.0, 340.0,
+                                                &config.microwaveAtmosphereTemperatureGiven);
+            mwa.surfacePressureHpa = mwaNumber("surfacePressureHpa", mwa.surfacePressureHpa, 300.0, 1100.0,
+                                               &config.microwaveAtmospherePressureGiven);
+            mwa.surfaceAltitudeM = mwaNumber("surfaceAltitudeM", mwa.surfaceAltitudeM, -500.0, 8000.0,
+                                             &config.microwaveAtmosphereAltitudeGiven);
+            mwa.cloudLiquidWater = mwaNumber("cloudLiquidWater", mwa.cloudLiquidWater, 0.0, 10.0);
+            mwa.cloudBaseKm = mwaNumber("cloudBaseKm", mwa.cloudBaseKm, 0.0, 15.0);
+            mwa.cloudTopKm = mwaNumber("cloudTopKm", mwa.cloudTopKm, 0.0, 16.0);
+            if (mwa.cloudTopKm <= mwa.cloudBaseKm) {
+                config.optionWarnings.push_back("微波大气：cloudTopKm 不高于 cloudBaseKm，云顶按云底 + 1 km 计算");
+                mwa.cloudTopKm = mwa.cloudBaseKm + 1.0;
+            }
+        }
+    }
 
     // 步骤 6：反演设置。target = none / lst / lsct；启用时读取 1–32 个热红外观测
     //         （波长 3–20 μm，σ 0–10 K）、掩膜、先验 sd（0.1–100 K）与相关系数（0–0.95）、
@@ -546,8 +890,9 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         const auto target = inversion.GetString("target", "none");
         if (target == "lst") config.inversion.target = InversionTarget::Lst;
         else if (target == "lsct") config.inversion.target = InversionTarget::Lsct;
-        else if (target == "lai" || target == "cab") {
+        else if (target == "lai" || target == "cab" || target == "biochem") {
             config.retrieveCab = target == "cab";
+            config.retrieveBiochem = target == "biochem";
             config.opticalInversionReflectance = inputFile(inversion.GetString("reflectance"));
             config.opticalInversionMask = inputField(inversion, "laiMask");
             if (config.opticalInversionReflectance.empty()) throw std::runtime_error("光学反演缺少地表反射率栅格");
@@ -559,9 +904,25 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
                     throw std::runtime_error("叶绿素反演至少需要一个 500–750 nm 光学波段");
                 config.libertyForNeedleleaf = false;
             }
+            if (config.retrieveBiochem) {
+                config.libertyForNeedleleaf = false;
+                config.biochemSigmaReflectance = std::clamp(inversion.GetDouble("sigmaReflectance", 0.015), 1e-4, 0.5);
+                const auto paramList = inversion.GetArray("parameters");
+                if (paramList.IsValid() && paramList.Size() > 0) {
+                    for (int i = 0; i < paramList.Size(); ++i) {
+                        const std::string p = paramList[i].ToString();
+                        if (p == "lai" || p == "cab" || p == "car" || p == "anth" || p == "cw" || p == "cdm" || p == "n")
+                            config.biochemParameters.push_back(p);
+                        else
+                            throw std::runtime_error("biochem 反演不支持参数：" + p + "（可选 lai、cab、car、anth、cw、cdm、n）");
+                    }
+                }
+                if (config.biochemParameters.empty())
+                    config.biochemParameters = {"lai", "cab", "cw", "cdm"};
+            }
             if (modeName == "pixeleb" || root.GetObj("temperature").GetString("mode", "rt") != "rt")
                 throw std::runtime_error("光学反演使用 pixelrt 运行入口");
-        } else if (target != "none") throw std::runtime_error("inversion.target 须为 lst、lsct、lai、cab 或 none");
+        } else if (target != "none") throw std::runtime_error("inversion.target 须为 lst、lsct、lai、cab、biochem 或 none");
     }
     if (config.inversion.enabled()) {
         auto& inv = config.inversion;
@@ -578,8 +939,9 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             observation.value = inputField(item, "value");
             if (!observation.value.present()) throw std::runtime_error("观测 " + observation.name + " 缺少亮温栅格或常数");
             // 2026-12-08 参数统一：LST 观测缺波长时取代表波长 10.5 µm（与服务端、同化 lstWavelengthUm 相同）；亮温观测仍须给出。
+            // A3-10：波长合法范围统一取 config.h 常量（3.0–20.0 μm）。
             observation.wavelength = item.GetDouble("wavelength", observation.kind == ObservationKind::Lst ? kDefaultLstWavelengthUm : NAN);
-            if (!(observation.wavelength >= 3 && observation.wavelength <= 20))
+            if (!(observation.wavelength >= kThermalWavelengthMinUm && observation.wavelength <= kThermalWavelengthMaxUm))
                 throw std::runtime_error("观测 " + observation.name + " 的波长须在 3–20 μm");
             // 2026-12-08 参数统一：σ 缺省按观测类型取，与同化相同（LST 1 K、亮温 0.5 K）；下限 0.01 K 与服务端相同。
             observation.sigma = item.GetDouble("sigma", observation.kind == ObservationKind::Lst ? kDefaultSigmaLstK : kDefaultSigmaBrightnessK);
@@ -606,7 +968,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     }
     // 步骤 7：同化设置。observation = brightness / lst / components / none；
     //         启用时必须给 data；不确定度（uncertainty）与协方差（covariance）二选一；
-    //         各 sigma 须为有限正数；lstWavelengthUm 须在 [3, 25] μm；
+    //         各 sigma 须为有限正数；lstWavelengthUm 须在 [3, 20] μm（A3-10 与热红外/反演统一）；
     //         rejectQaBits 须为 uint16 位掩码；观测层级只支持 canopy（亮温）/ surface（其他），
     //         不支持 TOA；sourceIds / priorSourceIds 为来源标识字符串数组。
     const auto assimilation = root.GetObj("assimilation");
@@ -647,8 +1009,9 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             as.sigmaComponentK = positive("sigmaComponentK", as.sigmaComponentK);
             as.sigmaReflectance = positive("sigmaReflectance", as.sigmaReflectance);
             as.lstWavelengthUm = positive("lstWavelengthUm", as.lstWavelengthUm);
-            if (as.lstWavelengthUm < 3.0 || as.lstWavelengthUm > 25.0)
-                throw std::runtime_error("assimilation.lstWavelengthUm must be in [3, 25] um");
+            // A3-10：同化 LST 代表波长与热红外波段、反演观测统一为 [kThermalWavelengthMinUm, kThermalWavelengthMaxUm]（3.0–20.0 μm）。
+            if (as.lstWavelengthUm < kThermalWavelengthMinUm || as.lstWavelengthUm > kThermalWavelengthMaxUm)
+                throw std::runtime_error("assimilation.lstWavelengthUm must be in [3, 20] um");
             const double rejectBits = assimilation.GetDouble("rejectQaBits", as.rejectQaBits);
             if (!std::isfinite(rejectBits) || rejectBits < 0 || rejectBits > 65535 || std::floor(rejectBits) != rejectBits)
                 throw std::runtime_error("assimilation.rejectQaBits must be a uint16 bit mask");
@@ -717,9 +1080,9 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
             if (config.inversion.enabled() || !config.opticalInversionReflectance.empty()) throw std::runtime_error("同化与单独的温度反演（inversion）不能同时使用");
         }
     }
-    // 至少要有一项任务：光学模拟、热红外模拟、反演或同化。
-    if (!config.opticalEnabled && !config.thermalEnabled && !config.inversion.enabled() && !config.assimilation.enabled())
-        throw std::runtime_error("请至少启用光学、热红外模拟、反演或同化");
+    // 至少要有一项任务：光学模拟、热红外模拟、被动微波模拟、主动微波模拟、反演或同化。
+    if (!config.opticalEnabled && !config.thermalEnabled && !config.microwaveEnabled && !config.radarEnabled && !config.inversion.enabled() && !config.assimilation.enabled())
+        throw std::runtime_error("请至少启用光学、热红外、微波、主动雷达模拟、反演或同化");
 
     // 步骤 8：温度来源 temperature.mode：eb（能量平衡，读气象强迫与 energy 参数）
     //         或 rt（直接给定四个组分温度）。
@@ -917,7 +1280,8 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         if (!std::isfinite(config.maxAerodynamicResistance))
             throw std::runtime_error("maxAerodynamicResistance 须为数值（<=0 表示不限幅）");
         config.soilEmissivity = numberOr(energy, "soilEmissivity", 0.955, "temperature.energy.soilEmissivity");
-        config.soilEmissivitySet = energy.GetObj("soilEmissivity").IsValid();
+        // A3-8：soilEmissivity 为 null 时不再视为显式覆盖，与 leafEmissivitySet 同样用 given() 判定。
+        config.soilEmissivitySet = given(energy, "soilEmissivity");
         config.leafEmissivity = numberOr(energy, "leafEmissivity", 0.975, "temperature.energy.leafEmissivity");
         config.leafEmissivitySet = given(energy, "leafEmissivity");
         config.soilConductivity = numberOr(energy, "soilConductivity", 1.55, "temperature.energy.soilConductivity");
@@ -989,7 +1353,8 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         const auto energy = temperature.GetObj("energy");
         if (mode != "eb") {
             config.soilEmissivity = numberOr(energy, "soilEmissivity", 0.955, "temperature.energy.soilEmissivity");
-            config.soilEmissivitySet = energy.GetObj("soilEmissivity").IsValid();
+            // A3-8：soilEmissivity 为 null 时不再视为显式覆盖，与 leafEmissivitySet 同样用 given() 判定。
+            config.soilEmissivitySet = given(energy, "soilEmissivity");
             // 2026-12-08 参数统一：叶片发射率覆盖同样作用于 RT 成像（EB 在上面的 energy 子节读取）。
             config.leafEmissivity = numberOr(energy, "leafEmissivity", 0.975, "temperature.energy.leafEmissivity");
             config.leafEmissivitySet = given(energy, "leafEmissivity");
@@ -1032,6 +1397,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         // Wet soil cannot emit less than dry soil.
         if (config.soilEmissivityWet >= 0 && config.soilEmissivityWet < config.soilEmissivity)
             throw std::runtime_error("soilEmissivityWet 须不小于 soilEmissivity（饱和土壤发射率不能低于干土）");
+        config.outputEcoFluxes = energy.GetBool("outputEcoFluxes", false);
     }
     // 步骤 10：反射天空长波 skyLongwave：{mode: auto|none}、常数（0–700 W m-2）或栅格；
     //          结果存入 skySource / skyLongwave（语义见 config.h）。

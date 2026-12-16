@@ -1,0 +1,99 @@
+{
+  "kind": "stream-image-project",
+  "schemaVersion": 2,
+  "name": "北京市 MODIS 1 km · 组分温度反演（LSCT）",
+  "description": "内置 STREAM 像元组分温度反演（LSCT）示例：基于 1 km 先验组分温度与 MODIS B31/B32 亮温观测反演四组分温度（Tss, Tsh, Tcs, Tch）。",
+  "scene": {
+    "name": "stream_beijing_1km_lsct_inversion",
+    "locationSource": "georef",
+    "overpass": "2019-08-15T02:30:00Z",
+    "displayTimezone": 8,
+    "threads": 0,
+    "region": {
+      "enabled": false,
+      "startRow": 0,
+      "endRow": 1,
+      "startColumn": 0,
+      "endColumn": 1
+    },
+    "surface": {
+      "type": {
+        "file": "inputs/type.tif"
+      },
+      "lai": {
+        "file": "inputs/lai.tif"
+      },
+      "dem": {
+        "file": "inputs/dem.tif"
+      }
+    },
+    "view": {
+      "vza": {
+        "value": 0
+      },
+      "vaa": {
+        "value": 0
+      }
+    },
+    "optical": {
+      "enabled": false,
+      "bands": []
+    },
+    "thermal": {
+      "enabled": true,
+      "preset": "modis",
+      "bands": [
+        {
+          "name": "B31",
+          "center": 11.03,
+          "fwhm": 0.5
+        },
+        {
+          "name": "B32",
+          "center": 12.02,
+          "fwhm": 0.5
+        }
+      ]
+    },
+    "temperature": {
+      "mode": "rt",
+      "components": {
+        "source": "package",
+        "file": "inputs/background_components.tif"
+      }
+    },
+    "inversion": {
+      "target": "lsct",
+      "observations": [
+        {
+          "name": "MODIS_B31",
+          "kind": "brightness",
+          "value": {
+            "file": "observations/modis_bt_b31_b32.tif",
+            "band": 1
+          },
+          "wavelength": 11.03,
+          "sigma": 0.5
+        },
+        {
+          "name": "MODIS_B32",
+          "kind": "brightness",
+          "value": {
+            "file": "observations/modis_bt_b31_b32.tif",
+            "band": 2
+          },
+          "wavelength": 12.02,
+          "sigma": 0.5
+        }
+      ],
+      "prior": {
+        "sd": 4,
+        "correlation": 0.5
+      },
+      "emissivitySd": 0.01,
+      "window": 1,
+      "maxIterations": 15
+    },
+    "outputRoot": "output"
+  }
+}

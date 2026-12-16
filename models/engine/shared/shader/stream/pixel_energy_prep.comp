@@ -1,0 +1,164 @@
+// ==========================================================================
+// 文件：pixel_energy_prep.comp（像元 EB 前置计算的 GPU 核：逐光谱组的短波吸收，2026-12-12，单精度，方案步 6）
+// 功能：每个调用求一个 GPU 像元一个时次的组分短波吸收（单源核 pixel_shortwave.h：均质 hom3 / 垄行 row3 / 树冠 crown2 /
+//   统计锥 13 面元群），写进能量平衡时次记录（pixel_energy.comp 的 nodes 缓冲）第 6–15 项；统计锥与垄行 / 树冠还写长波 4×5 算子
+//   （18–37）与长波方式（40），统计锥另写土壤面积比（38）。CPU 只给标量（短波、散射份额、
+//   射束天顶角、局地方位、受光、局地垄行走向），光谱与节点按像元常驻 GPU。
+// 绑定：0 太阳分组 [3][组]（直射、漫射、光量子系数）；1 叶片 [键][2][组]（ρ、τ）；2 土壤 [条][组]；3 像元静态 [n][18]；
+//   4 节点表 [2·槽 + 0/1][34]；5 锥形表 [形][PXS_SHAPE_STRIDE]；6 本时次作业 [n][8]；7 能量平衡时次记录 [n][41]（写 6–15）。
+// ==========================================================================
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "pixel_canopy.h"
+#include "pixel_structured.h"
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer SunTable { float sunTable[]; };
+layout(std430, binding = 1) readonly buffer LeafTable { float leafTable[]; };
+layout(std430, binding = 2) readonly buffer SoilTable { float soilTable[]; };
+layout(std430, binding = 3) readonly buffer SlotTable { float slotTable[]; };
+layout(std430, binding = 4) readonly buffer NodeTable { float nodeTable[]; };
+layout(std430, binding = 5) readonly buffer ShapeTable { float shapeTable[]; };
+layout(std430, binding = 6) readonly buffer Jobs { float jobs[]; };
+layout(std430, binding = 7) buffer EnergyNodes { float energyNodes[]; };
+layout(push_constant) uniform Push { uint offset; uint count; int bins; float directTotal; float diffuseTotal; } pc;
+
+#define PXS_PARAM uint leafAt, uint soilAt
+#define PXS_ARG leafAt, soilAt
+#define PXS_DIRECT(b) sunTable[(b)]
+#define PXS_DIFFUSE(b) sunTable[pc.bins + (b)]
+#define PXS_PHOTON(b) sunTable[2 * pc.bins + (b)]
+#define PXS_RHO(b) leafTable[leafAt + uint(b)]
+#define PXS_TAU(b) leafTable[leafAt + uint(pc.bins) + uint(b)]
+#define PXS_SOIL(b) soilTable[soilAt + uint(b)]
+#define PXS_SHAPE_PARAM uint shapeAt
+#define PXS_SHAPE_ARG shapeAt
+#define PXS_SHAPE(i) shapeTable[shapeAt + uint(i)]
+#define PX_DASIN(x) asin(x)
+#include "pixel_shortwave.h"
+
+#define PXP_SLOT_FLOATS 18
+#define PXP_NODE_FLOATS 34
+#define PXP_JOB_FLOATS 8
+#define PXP_ENERGY_NODE_FLOATS 41
+
+PxNodes loadNodes(int index)
+{
+    PxNodes nodes;
+    nodes.count = 0;
+    nodes.states = 0;
+    nodes.split = false;
+    nodes.openFraction = 1.0;
+    for (int i = 0; i < PX_S_NODES; ++i) {
+        nodes.capacity[i] = 0.0;
+        nodes.escape[i] = 0.0;
+        for (int j = 0; j < PX_S_NODES; ++j) nodes.factors[i][j] = 0.0;
+    }
+    for (int s = 0; s < PX_S_STATES; ++s) {
+        nodes.radiance[s] = 0.0;
+        for (int a = 0; a < 2 * PX_S_NODES; ++a) nodes.arrive[s][a] = 0.0;
+    }
+    if (index < 0) return nodes;
+    uint b = uint(index) * uint(PXP_NODE_FLOATS);
+    nodes.count = int(nodeTable[b + 0u]);
+    nodes.states = int(nodeTable[b + 1u]);
+    nodes.split = nodeTable[b + 2u] != 0.0;
+    nodes.openFraction = nodeTable[b + 3u];
+    for (int i = 0; i < PX_S_NODES; ++i) {
+        nodes.capacity[i] = nodeTable[b + 4u + uint(i)];
+        nodes.escape[i] = nodeTable[b + 7u + uint(i)];
+    }
+    for (int s = 0; s < PX_S_STATES; ++s)
+        for (int a = 0; a < 2 * PX_S_NODES; ++a) nodes.arrive[s][a] = nodeTable[b + 10u + uint(s * 2 * PX_S_NODES + a)];
+    return nodes;
+}
+
+void main()
+{
+    if (gl_GlobalInvocationID.x >= pc.count) return;
+    uint i = pc.offset + gl_GlobalInvocationID.x;
+    uint j = i * uint(PXP_JOB_FLOATS);
+    int mode = int(jobs[j + 0u]);
+    if (mode == 0) return;
+    uint s = i * uint(PXP_SLOT_FLOATS);
+    uint leafAt = uint(slotTable[s + 0u]);
+    uint soilAt = uint(slotTable[s + 1u]);
+    // 节点表按槽：2i 平地、2i+1 锥面（表里只记有无，避免用 float 存大下标）。
+    PxNodes planeNodes = loadNodes(slotTable[s + 2u] != 0.0 ? int(2u * i) : -1);
+    PxNodes facetNodes = loadNodes(slotTable[s + 3u] != 0.0 ? int(2u * i + 1u) : -1);
+    uint shapeAt = uint(max(slotTable[s + 4u], 0.0));
+    float lai = slotTable[s + 5u];
+    bool structured = slotTable[s + 6u] != 0.0;
+    PxStructure structure;
+    structure.kind = int(slotTable[s + 7u]);
+    structure.rowWidth = slotTable[s + 8u];
+    structure.rowBlank = slotTable[s + 9u];
+    structure.rowHeight = slotTable[s + 10u];
+    structure.rowAzimuth = jobs[j + 6u];
+    structure.crownDensity = slotTable[s + 12u];
+    structure.crownVertical = slotTable[s + 13u];
+    structure.crownHorizontal = slotTable[s + 14u];
+    structure.crownBase = slotTable[s + 15u];
+    PxsSun sun;
+    sun.bins = pc.bins;
+    sun.directTotal = pc.directTotal;
+    sun.diffuseTotal = pc.diffuseTotal;
+    float global = jobs[j + 1u];
+    float fraction = jobs[j + 2u];
+    float zenith = jobs[j + 3u];
+    float azimuth = jobs[j + 4u];
+    bool lit = jobs[j + 5u] != 0.0;
+    float r[10];
+    if (mode == 2) {
+        structure.rowAzimuth = slotTable[s + 11u];
+        PxsCone cone = pxs_conePatches(shapeAt, structure, planeNodes, facetNodes, lai, zenith, azimuth);
+        PxsConeShortwave c = pxs_coneShortwave(leafAt, soilAt, shapeAt, sun, cone, structure, planeNodes, facetNodes, global, fraction, zenith);
+        r[0] = c.soilDirect;
+        r[1] = c.soilDiffuseSun;
+        r[2] = c.soilDiffuseShade;
+        r[3] = c.leafDirect;
+        r[4] = c.leafDiffuseSun;
+        r[5] = c.leafDiffuseShade;
+        r[6] = c.parLeafDirect + c.parLeafDiffuseSun;
+        r[7] = c.parLeafDiffuseShade;
+        r[8] = c.soilSunlitFraction;
+        r[9] = c.laiSunlit;
+        // 统计锥的长波 4×5 算子与土壤面积比也在这里求（时次记录第 18–37、38 项，长波方式 40 = 1）。
+        float op[4][5];
+        pxs_coneLongwaveOperator(shapeAt, cone, structure, planeNodes, facetNodes, slotTable[s + 16u], slotTable[s + 17u], op);
+        uint e2 = i * uint(PXP_ENERGY_NODE_FLOATS);
+        for (int a = 0; a < 4; ++a)
+            for (int b = 0; b < 5; ++b) energyNodes[e2 + 18u + uint(a * 5 + b)] = op[a][b];
+        energyNodes[e2 + 38u] = cone.weights[0] + cone.weights[1];
+        energyNodes[e2 + 40u] = 1.0;
+    } else {
+        PxsComponents c = pxs_components(leafAt, soilAt, sun, structured, structure, planeNodes, lai, global, fraction, zenith, azimuth, lit);
+        r[0] = c.soilDirect;
+        r[1] = c.soilDiffuseSun;
+        r[2] = c.soilDiffuseShade;
+        r[3] = c.leafDirect;
+        r[4] = c.leafDiffuseSun;
+        r[5] = c.leafDiffuseShade;
+        r[6] = c.parLeafDirect + c.parLeafDiffuseSun;
+        r[7] = c.parLeafDiffuseShade;
+        r[8] = c.soilSunlitFraction;
+        r[9] = c.laiSunlit;
+        // 垄行 / 树冠（有叶）：长波 4×5 算子按本时次的节点布局（射束天顶角、局地方位、局地垄行走向、受光）逐列求
+        // （structuredLongwaveOperator 同式：σ = 1、单位温度），写时次记录第 18–37 项，长波方式 40 = 1。
+        if (structured && lai > 0.0) {
+            PxsLayout nodeLayout = pxs_layout(structure, planeNodes, lai, zenith, azimuth, lit);
+            uint e1 = i * uint(PXP_ENERGY_NODE_FLOATS);
+            for (int column = 0; column < 5; ++column) {
+                float x[4];
+                for (int k = 0; k < 4; ++k) x[k] = column == k + 1 ? 1.0 : 0.0;
+                float a[4];
+                pxs_structuredLongwaveX(planeNodes, nodeLayout, slotTable[s + 16u], slotTable[s + 17u], column == 0 ? 1.0 : 0.0, x, a);
+                for (int c2 = 0; c2 < 4; ++c2) energyNodes[e1 + 18u + uint(c2 * 5 + column)] = a[c2];
+            }
+            energyNodes[e1 + 40u] = 1.0;
+        }
+    }
+    uint e = i * uint(PXP_ENERGY_NODE_FLOATS);
+    for (int k = 0; k < 10; ++k) energyNodes[e + 6u + uint(k)] = r[k];
+}

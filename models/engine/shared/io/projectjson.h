@@ -19,6 +19,9 @@
 #include <string_view>
 #include <vector>
 #include <nlohmann/json.hpp>
+#include "../physics/microwave_3d.h"
+#include "../physics/lidar_config.h"
+#include "../physics/mmwave_config.h"
 #include "../physics/urban_aerodynamics.h"
 
 // root() 为当前模式的工程设置，configuration() 为其中的配置子树。
@@ -45,6 +48,20 @@ public:
     const Json& meteorology() const;
     const Json& atmosphere() const;
     const Json& fluid() const;
+    const Json& microwave() const;
+    histream::mw3d::Config microwaveConfig() const;
+    const Json& radar() const;
+    histream::mw3d::RadarConfig radarConfig() const;
+    // 按 radar 节同一键名解析任意主动微波配置对象（不检查 enabled），供毫米波雷达复用表面参数。
+    histream::mw3d::RadarConfig radarConfigFrom(const Json& object) const;
+    // 三维主动毫米波雷达点云（configuration.mmwave 或顶层 mmwave；缺省关闭）。
+    const Json& mmwave() const;
+    histream::mmwave::Config mmwaveConfig() const;
+    // 三维激光雷达（configuration.lidar 或顶层 lidar；缺省关闭）。非法值限幅/回退并记入 Config::warnings。
+    const Json& lidar() const;
+    histream::lidar::Config lidarConfig() const;
+    // 三维微波大气（被动/主动共用；随 configuration.atmosphere.enabled）。
+    stream::MicrowaveAtmosphereConfig microwaveAtmosphereConfig(std::vector<std::string>* warnings = nullptr) const;
     // 工程中是否存在启用镜面反射的表面。
     bool hasSpecularReflection() const;
 

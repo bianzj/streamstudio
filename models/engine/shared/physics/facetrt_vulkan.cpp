@@ -768,12 +768,12 @@ void FacetrtVulkan::createContext()
     deviceInfo.pQueueCreateInfos = &queueInfo;
     deviceInfo.pEnabledFeatures = &features;
 
-    // Optional hardware ray query (VK_KHR_ray_query + acceleration structure): enabled only when
-    // a ray-query visibility backend was requested and the device supports it. Features go
+    // Optional hardware ray query (VK_KHR_ray_query + acceleration structure): enabled whenever the
+    // device supports it — the ray-query visibility backend and, since 2026-12-11, the facet sensor
+    // imaging (image.comp) use it; the raster visibility backend is unaffected. Features go
     // through VkPhysicalDeviceFeatures2; the 64-bit buffer atomics then come from the
     // Vulkan 1.2 feature struct (it must not be combined with the stand-alone atomic64 struct).
-    m_rayQuerySupported = (m_requestedBackend != VisibilityBackend::Raster || m_validateVisibility) &&
-                          probeRayQuerySupport(m_physicalDevice);
+    m_rayQuerySupported = probeRayQuerySupport(m_physicalDevice);
     VkPhysicalDeviceVulkan12Features vulkan12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationFeatures{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
@@ -934,7 +934,37 @@ void FacetrtVulkan::copyBuffer(VkBuffer source, VkBuffer destination, VkDeviceSi
     endCommands(commandBuffer);
 }
 
-// 作用：主机 → 设备上传：写入临时的 host-visible staging 缓冲，再拷贝到设备端缓冲；
+void FacetrtVulkan::releaseTransferScratch() const
+{
+    if (m_transferMapped) vkUnmapMemory(m_device, m_transferScratch.memory);
+    m_transferMapped = nullptr;
+    destroyBuffer(m_transferScratch);
+}
+
+// 逐波段/时次反复传输同一尺寸的表。只缓存小到中型缓冲，不长期占用整景光谱大块内存。
+bool FacetrtVulkan::prepareTransferScratch(VkDeviceSize size) const
+{
+    constexpr VkDeviceSize limit = 32U * 1024U * 1024U;
+    if (m_transferUnavailable || size > limit) return false;
+    if (m_transferMapped && size <= m_transferScratch.size) return true;
+    releaseTransferScratch();
+    VkDeviceSize capacity = 65536;
+    while (capacity < size) capacity *= 2;
+    try {
+        m_transferScratch = createBuffer(capacity, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* mapped = nullptr;
+        require(vkMapMemory(m_device, m_transferScratch.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "facet transfer map");
+        m_transferMapped = mapped;
+        return true;
+    } catch (const std::exception&) {
+        releaseTransferScratch();
+        m_transferUnavailable = true;  // 没有兼容内存类型或空间不足，保留原按需分配路径。
+        return false;
+    }
+}
+
+// 作用：主机 → 设备上传：写入 host-visible staging 缓冲，再拷贝到设备端缓冲；
 // size 超过目标缓冲大小时抛 out_of_range。
 void FacetrtVulkan::uploadBuffer(Buffer& destination,
                                     const void* data,
@@ -943,7 +973,12 @@ void FacetrtVulkan::uploadBuffer(Buffer& destination,
     if (size > destination.size) {
         throw std::out_of_range("Upload exceeds Vulkan buffer size");
     }
-    // DEFERRED[低] 性能: 每次上传都 vkAllocateMemory 新 staging + 新建 fence 并同步等待；updateEnergyInputs 等在 EB 迭代中被反复调用，分配次数受 maxMemoryAllocationCount(常为 4096) 约束且开销大；建议：复用一个持久映射的 staging 环形缓冲。
+    if (size == 0) return;
+    if (prepareTransferScratch(size)) {
+        std::memcpy(m_transferMapped, data, static_cast<size_t>(size));
+        copyBuffer(m_transferScratch.buffer, destination.buffer, size);
+        return;
+    }
     Buffer staging = createBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -960,6 +995,28 @@ void FacetrtVulkan::uploadBuffer(Buffer& destination,
     destroyBuffer(staging);
 }
 
+FacetrtVulkan::Buffer FacetrtVulkan::createReadbackBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                                                          bool &coherent) const
+{
+    // Prefer host-cached memory: reading GPU results from uncached (write-combined) host-visible
+    // memory runs at ~0.2 GB/s (a 2.4 GB spectral output took 12 s); cached memory reads at memcpy speed.
+    constexpr auto visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    constexpr auto cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    constexpr auto coherentBit = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    coherent = true;
+    try {
+        return createBuffer(size, usage, visible | coherentBit | cached);
+    } catch (const std::exception&) {
+        try {
+            Buffer buffer = createBuffer(size, usage, visible | cached);
+            coherent = false;
+            return buffer;
+        } catch (const std::exception&) {
+            return createBuffer(size, usage, visible | coherentBit);
+        }
+    }
+}
+
 // 作用：设备 → 主机回读：先拷到 host-visible staging 缓冲，再映射并 memcpy 到 data。
 void FacetrtVulkan::downloadBuffer(const Buffer& source,
                                       void* data,
@@ -968,24 +1025,14 @@ void FacetrtVulkan::downloadBuffer(const Buffer& source,
     if (size > source.size) {
         throw std::out_of_range("Download exceeds Vulkan buffer size");
     }
-    // Prefer host-cached memory: reading GPU results from uncached (write-combined) host-visible
-    // memory runs at ~0.2 GB/s (a 2.4 GB spectral output took 12 s); cached memory reads at memcpy speed.
-    Buffer staging{};
-    bool coherent = true;
-    try {
-        staging = createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                   VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    } catch (const std::exception&) {
-        try {
-            staging = createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-            coherent = false;
-        } catch (const std::exception&) {
-            staging = createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        }
+    if (size == 0) return;
+    if (prepareTransferScratch(size)) {
+        copyBuffer(source.buffer, m_transferScratch.buffer, size);
+        std::memcpy(data, m_transferMapped, static_cast<size_t>(size));
+        return;
     }
+    bool coherent;
+    Buffer staging = createReadbackBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, coherent);
     try {
         copyBuffer(source.buffer, staging.buffer, size);
         void* mapped = nullptr;
@@ -1033,8 +1080,13 @@ VkShaderModule FacetrtVulkan::loadShader(const std::string& fileName) const
     }
     file.seekg(0);
     std::vector<uint32_t> words(static_cast<size_t>(size) / sizeof(uint32_t));
-    // DEFERRED[低] 错误处理: file.read 的结果未检查，读取不完整时把半截 SPIR-V 交给驱动；建议：检查 file.gcount()==size，并校验首字 0x07230203 魔数。
-    file.read(reinterpret_cast<char*>(words.data()), size);
+    // 校验读取完整且首字为 SPIR-V 魔数（0x07230203），避免把截断或损坏的着色器交给驱动。
+    if (!file.read(reinterpret_cast<char*>(words.data()), size) || file.gcount() != size) {
+        throw std::runtime_error("Cannot read SPIR-V shader completely: " + path);
+    }
+    if (words[0] != 0x07230203U) {
+        throw std::runtime_error("Invalid SPIR-V magic number in shader: " + path);
+    }
 
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     info.codeSize = static_cast<size_t>(size);
@@ -1527,10 +1579,10 @@ void FacetrtVulkan::createVisibilityResources()
     requireStorageRange(VkDeviceSize(m_hashCapacity) * sizeof(uint32_t),
                         "Visibility edge-count buffer");
 
-    // Ray-query backend: the vertex buffer is also the BLAS input (device address) and is read
-    // as a storage buffer for the facet normals.
+    // Ray-query backend and facet imaging: the vertex buffer is also the BLAS input (device address)
+    // and is read as a storage buffer for the facet geometry.
     VkBufferUsageFlags vertexUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (m_wantRayQuery) {
+    if (m_rayQuerySupported) {
         vertexUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
     }
@@ -1968,9 +2020,12 @@ void FacetrtVulkan::createSolvePipeline()
                                             &m_incidentPipeline), "vkCreateComputePipelines(incident)");
         }
         // GPU 能量资源是可选加速：创建失败（显存不足等）时释放已建部分并继续，supportsGpuEnergy() 为 false；
-        // auto 后端随后改用 CPU 能量平衡（辐射仍在 GPU），gpu 后端则在 FacetEB 开始处给出明确报错（2026-12-05）。
+        // auto 和显式 gpu 均保留 GPU 辐射，能量改用 CPU。
         if (std::ifstream(m_shaderDirectory + "/energy.comp.spv").good()) {
             try {
+                if (const char* fail = stream_engine::environment("STREAM_ENGINE_FACET_GPU_FAIL");
+                    fail && std::string(fail) == "eb-kernel:1")
+                    throw std::runtime_error("injected GPU failure: eb-kernel:1");
                 createEnergyResources();
             } catch (const std::exception& error) {
                 destroyEnergyResources();
@@ -2070,13 +2125,22 @@ FacetrtVulkan::RawGraph FacetrtVulkan::buildRawGraph(
                                              0,
                                              nullptr};
 
+    // A2-4：录制期间若参数校验或 dispatchLinear64 抛异常，确保未提交的命令缓冲及时释放不泄漏。
+    struct CommandGuard {
+        VkDevice device{VK_NULL_HANDLE};
+        VkCommandPool pool{VK_NULL_HANDLE};
+        VkCommandBuffer buffer{VK_NULL_HANDLE};
+        ~CommandGuard() {
+            if (buffer != VK_NULL_HANDLE) vkFreeCommandBuffers(device, pool, 1, &buffer);
+        }
+        VkCommandBuffer release() { VkCommandBuffer out = buffer; buffer = VK_NULL_HANDLE; return out; }
+    };
+
     // 步骤 3：逐方向：清 pixelCounts → 光栅化全部面元写入 A-buffer → 计算着色器解析并累加。
     // 每个方向一个命令缓冲，同步提交。
     // DEFERRED[低] 性能: 每个可见性方向单独 beginCommands/endCommands（每次新建 fence 并阻塞 vkWaitForFences），方向数大时 CPU-GPU 往返成为瓶颈；建议：把多个方向录制进同一命令缓冲（方向间已有 resolveToNext 屏障），批量提交。
     for (const Direction& inputDirection : directions) {
-        commandBuffer = beginCommands();
-        // Vulkan bindings do not survive command-buffer boundaries.
-        vkCmdBindVertexBuffers(commandBuffer, 0, 1, &m_vertices.buffer, &vertexOffset);
+        // 先完成方向归一化与投影计算再开始录制命令缓冲，避免参数异常时白分配命令缓冲。
         const std::array<float, 3> direction =
             normalize3({inputDirection.x, inputDirection.y, inputDirection.z});
         const std::array<float, 16> projection = makeProjection(inputDirection);
@@ -2085,6 +2149,11 @@ FacetrtVulkan::RawGraph FacetrtVulkan::buildRawGraph(
         push.viewDirection[1] = direction[1];
         push.viewDirection[2] = direction[2];
         push.viewDirection[3] = 0.0f;
+
+        CommandGuard cmdGuard{m_device, m_commandPool, beginCommands()};
+        commandBuffer = cmdGuard.buffer;
+        // Vulkan bindings do not survive command-buffer boundaries.
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1, &m_vertices.buffer, &vertexOffset);
 
         if (rayQuery) {
             // 光线查询：一次计算调度替代光栅 + 解析；无 A-buffer。
@@ -2102,7 +2171,7 @@ FacetrtVulkan::RawGraph FacetrtVulkan::buildRawGraph(
             vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                                  1, &rayToNext, 0, nullptr, 0, nullptr);
-            endCommands(commandBuffer);
+            endCommands(cmdGuard.release());
             continue;
         }
 
@@ -2159,7 +2228,7 @@ FacetrtVulkan::RawGraph FacetrtVulkan::buildRawGraph(
                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &resolveToNext, 0, nullptr, 0, nullptr);
-        endCommands(commandBuffer);
+        endCommands(cmdGuard.release());
     }
 
     // 步骤 4：回读哈希表、各 side 计数与统计量。statistics[0] = A-buffer 溢出，
@@ -2850,7 +2919,18 @@ std::vector<float> FacetrtVulkan::computeSunlitFractionBackend(const Direction& 
     push.periodic[2] = static_cast<float>(m_config.periodicNeighborCount);
     push.periodic[3] = rayTieDepth();
 
-    VkCommandBuffer commandBuffer = beginCommands();
+    // A2-4：录制期间若 dispatchLinear64 抛异常，确保未提交的命令缓冲被释放。
+    struct CommandGuard {
+        VkDevice device{VK_NULL_HANDLE};
+        VkCommandPool pool{VK_NULL_HANDLE};
+        VkCommandBuffer buffer{VK_NULL_HANDLE};
+        ~CommandGuard() {
+            if (buffer != VK_NULL_HANDLE) vkFreeCommandBuffers(device, pool, 1, &buffer);
+        }
+        VkCommandBuffer release() { VkCommandBuffer out = buffer; buffer = VK_NULL_HANDLE; return out; }
+    };
+    CommandGuard cmdGuard{m_device, m_commandPool, beginCommands()};
+    VkCommandBuffer commandBuffer = cmdGuard.buffer;
     // 步骤 1：清零直射计数与统计量，16 次抖动的结果累加在同一缓冲中。
     vkCmdFillBuffer(commandBuffer, m_directTotal.buffer, 0, m_directTotal.size, 0U);
     vkCmdFillBuffer(commandBuffer, m_directVisible.buffer, 0, m_directVisible.size, 0U);
@@ -2947,7 +3027,7 @@ std::vector<float> FacetrtVulkan::computeSunlitFractionBackend(const Direction& 
     readback.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(commandBuffer,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
         0,1,&readback,0,nullptr,0,nullptr);
-    endCommands(commandBuffer);
+    endCommands(cmdGuard.release());
 
     // 步骤 3：回读计数；片元溢出（statistics[0]）则记录所需层数并抛 RasterLayerOverflow。
     std::vector<uint32_t> total(surfaceCount());
@@ -3128,7 +3208,8 @@ void FacetrtVulkan::recordIncident(VkCommandBuffer commandBuffer, uint32_t ping,
 // 模块：GPU 能量平衡（energy.comp）的资源。布局与 faceteb/energy.comp 的头注释一致：
 //   0 参数 P（每面元 32 float）、1 输入 I（每（状态,侧）12 float，状态 0=日照 1=阴影）、
 //   2 温度 T（每（状态,侧）1 float）、3 通量 F（每（状态,侧）12 float）、
-//   4 optics 与 5 incident（与求解阶段共用）、6 stats（7 个 uint32，主机可见，用于读回）。
+//   4 optics 与 5 incident（与求解阶段共用）、6 stats（8 个统计槽 + 耦合接口标记）、
+//   7 coupling（按需创建，phase 3 读每面元一对交换参数，phase 4 写逐态逐侧显热）。
 // push constant 为 EnergyPush（56 字节）。
 void FacetrtVulkan::createEnergyResources()
 {
@@ -3141,9 +3222,14 @@ void FacetrtVulkan::createEnergyResources()
     m_energyInputs = createBuffer(states * 12 * sizeof(float), usage, device);
     m_energyTemperatures = createBuffer(states * sizeof(float), usage, device);
     m_energyFluxes = createBuffer(states * 12 * sizeof(float), usage, device);
-    m_energyStats = createBuffer(8 * sizeof(uint32_t), usage,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
+    // 每个面元都向 stats 做原子归约；仅将最终的 9 个字拷给主机，避免跨 PCIe 争用。
+    m_energyStats = createBuffer(9 * sizeof(uint32_t), usage, device);
+    m_energyStatsReadback = createBuffer(m_energyStats.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    void *mapped = nullptr;
+    require(vkMapMemory(m_device, m_energyStatsReadback.memory, 0, m_energyStats.size, 0, &mapped), "energy statistics map");
+    m_energyStatsMapped = mapped;
+    std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
     for (uint32_t i = 0; i < bindings.size(); ++i)
     {
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -3152,7 +3238,7 @@ void FacetrtVulkan::createEnergyResources()
     layout.bindingCount = static_cast<uint32_t>(bindings.size());
     layout.pBindings = bindings.data();
     require(vkCreateDescriptorSetLayout(m_device, &layout, nullptr, &m_energySetLayout), "energy descriptor layout");
-    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7};
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(bindings.size())};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool.maxSets = 1;
     pool.poolSizeCount = 1;
@@ -3163,10 +3249,12 @@ void FacetrtVulkan::createEnergyResources()
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &m_energySetLayout;
     require(vkAllocateDescriptorSets(m_device, &allocation, &m_energyDescriptorSet), "energy descriptor set");
-    const std::array<Buffer *, 7> buffers{&m_energyParameters, &m_energyInputs, &m_energyTemperatures, &m_energyFluxes,
-                                          &m_optics,           &m_incident,     &m_energyStats};
-    std::array<VkDescriptorBufferInfo, 7> infos{};
-    std::array<VkWriteDescriptorSet, 7> writes{};
+    // Binding 7 needs a valid descriptor even for phases 0–2, which never access it.
+    // Defer its storage until the first compact exchange, so RT-only runs pay nothing.
+    const std::array<Buffer *, 8> buffers{&m_energyParameters, &m_energyInputs, &m_energyTemperatures, &m_energyFluxes,
+                                          &m_optics,           &m_incident,     &m_energyStats,        &m_energyStats};
+    std::array<VkDescriptorBufferInfo, 8> infos{};
+    std::array<VkWriteDescriptorSet, 8> writes{};
     for (uint32_t i = 0; i < buffers.size(); ++i)
     {
         infos[i] = {buffers[i]->buffer, 0, buffers[i]->size};
@@ -3177,7 +3265,7 @@ void FacetrtVulkan::createEnergyResources()
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &infos[i];
     }
-    vkUpdateDescriptorSets(m_device, 7, writes.data(), 0, nullptr);
+    vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(EnergyPush)};
     VkPipelineLayoutCreateInfo pipelineLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pipelineLayout.setLayoutCount = 1;
@@ -3218,7 +3306,49 @@ void FacetrtVulkan::destroyEnergyResources()
     destroyBuffer(m_energyInputs);
     destroyBuffer(m_energyTemperatures);
     destroyBuffer(m_energyFluxes);
+    if (m_energyStatsMapped) vkUnmapMemory(m_device, m_energyStatsReadback.memory);
+    destroyBuffer(m_energyStatsReadback);
+    if (m_energyCouplingMapped) vkUnmapMemory(m_device, m_energyStaging.memory);
+    m_energyStatsMapped = m_energyCouplingMapped = nullptr;
     destroyBuffer(m_energyStats);
+    destroyBuffer(m_energyCoupling);
+    destroyBuffer(m_energyStaging);
+    m_energyCouplingChecked = m_energyCouplingSupported = false;
+    m_energyExchangePending = false;
+}
+
+bool FacetrtVulkan::prepareEnergyCoupling()
+{
+    if (!m_energyCouplingSupported) return false;
+    if (m_energyCouplingMapped) return true;
+
+    // One synchronous mailbox: H for both states, then optional T. Between steps the
+    // host can reuse the front for I[4:5]. No command is in flight at a binding change.
+    try {
+        // 不让着色器随机读写主机内存。交换区常驻显存，两个方向的连续传输都并入已有提交。
+        constexpr VkBufferUsageFlags transfer = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        m_energyCoupling = createBuffer(m_energyTemperatures.size, transfer | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        m_energyStaging = createReadbackBuffer(2 * m_energyTemperatures.size, transfer, m_energyCouplingCoherent);
+        void *mapped = nullptr;
+        require(vkMapMemory(m_device, m_energyStaging.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "energy coupling map");
+        m_energyCouplingMapped = mapped;
+    } catch (const std::exception &error) {
+        destroyBuffer(m_energyCoupling);
+        destroyBuffer(m_energyStaging);
+        std::cerr << "faceteb: compact energy exchange unavailable (" << error.what() << "), using full transfers\n";
+        m_energyCouplingSupported = false;
+        return false;
+    }
+    VkDescriptorBufferInfo info{m_energyCoupling.buffer, 0, m_energyCoupling.size};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = m_energyDescriptorSet;
+    write.dstBinding = 7;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(m_device, 1, &write, 0, nullptr);
+    return true;
 }
 
 // 作用：开始一个能量平衡节点：校验并上传面元参数、输入和初始温度，保存 push constant。
@@ -3250,6 +3380,35 @@ void FacetrtVulkan::updateEnergyInputs(const std::vector<float> &inputs)
     if (inputs.size() != size_t(surfaceCount()) * 2 * 12)
         throw std::invalid_argument("GPU energy input dimensions");
     uploadBuffer(m_energyInputs, inputs.data(), inputs.size() * sizeof(float));
+    m_energyExchangePending = false;
+}
+
+void FacetrtVulkan::updateEnergyExchange(const std::vector<float> &exchange)
+{
+    if (!supportsGpuEnergy() || exchange.size() != size_t(m_facetCount) * 2)
+        throw std::invalid_argument("GPU energy exchange dimensions");
+    if (!prepareEnergyCoupling()) {
+        // Older energy.comp or no suitable host-visible storage. Preserve all other inputs.
+        std::vector<float> inputs(size_t(surfaceCount()) * 2 * 12);
+        downloadBuffer(m_energyInputs, inputs.data(), m_energyInputs.size);
+        for (size_t i = 0; i < size_t(surfaceCount()) * 2; ++i) {
+            const size_t pair = (i % surfaceCount()) & ~size_t(1);
+            inputs[i * 12 + 4] = exchange[pair];
+            inputs[i * 12 + 5] = exchange[pair + 1];
+        }
+        updateEnergyInputs(inputs);
+        return;
+    }
+    std::memcpy(m_energyCouplingMapped, exchange.data(), exchange.size() * sizeof(float));
+    if (!m_energyCouplingCoherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = m_energyStaging.memory;
+        range.size = VK_WHOLE_SIZE;
+        require(vkFlushMappedMemoryRanges(m_device, 1, &range), "energy exchange flush");
+    }
+    // Queue submission makes these host writes visible to phase 3. Its trailing
+    // computeBarrier publishes the scattered I[4:5] values to phase 0.
+    m_energyExchangePending = true;
 }
 // 作用：更新城市街谷空气温度与墙/路面换热系数（push constant 的 canyonAir、canyonSurface）。
 void FacetrtVulkan::setEnergyCanyon(float air, float surfaceCoefficient)
@@ -3260,7 +3419,8 @@ void FacetrtVulkan::setEnergyCanyon(float air, float surfaceCoefficient)
     m_energyPush.canyonSurface = surfaceCoefficient;
 }
 // 作用：录制一次 energy.comp 调度（每线程一个面元），phase 取值：
-// 0 = 计算通量与残差统计，1 = 牛顿更新温度，2 = 由当前温度更新长波光学参数。
+// 0 = 计算通量与残差统计，1 = 牛顿更新温度，2 = 由当前温度更新长波光学参数，
+// 3 = 展开 I[4:5] 并执行 2，4 = 导出显热并执行 1。
 void FacetrtVulkan::recordEnergy(VkCommandBuffer commandBuffer, uint32_t phase)
 {
     computeBarrier(commandBuffer);
@@ -3272,6 +3432,11 @@ void FacetrtVulkan::recordEnergy(VkCommandBuffer commandBuffer, uint32_t phase)
                        &m_energyPush);
     dispatchLinear64(commandBuffer, m_facetCount);
     computeBarrier(commandBuffer);
+    if (phase == 0 || phase == 1 || phase == 4) {
+        const VkBufferCopy copy{0, 0, m_energyStats.size};
+        vkCmdCopyBuffer(commandBuffer, m_energyStats.buffer, m_energyStatsReadback.buffer, 1, &copy);
+        computeBarrier(commandBuffer);
+    }
 }
 // 作用：读回 energy.comp 写入的 8 个统计量：stats[0..4] 为 EnergyStatistics::maxima
 // （最大残差、最大残差/响应、最大气孔失配、最大叶残差、最大温度步长），stats[6] 为能量不闭合
@@ -3279,11 +3444,14 @@ void FacetrtVulkan::recordEnergy(VkCommandBuffer commandBuffer, uint32_t phase)
 // stats[5] 非 0 表示出现非有限值或无效生理量，此时抛 runtime_error。
 EnergyStatistics FacetrtVulkan::readEnergyStatistics()
 {
-    void *mapped = nullptr;
-    require(vkMapMemory(m_device, m_energyStats.memory, 0, m_energyStats.size, 0, &mapped), "energy statistics map");
-    std::array<uint32_t, 8> bits{};
-    std::memcpy(bits.data(), mapped, sizeof(bits));
-    vkUnmapMemory(m_device, m_energyStats.memory);
+    std::array<uint32_t, 9> bits{};
+    std::memcpy(bits.data(), m_energyStatsMapped, sizeof(bits));
+    if (!m_energyCouplingChecked) {
+        // The fill leaves this zero on an older SPIR-V module. Never dispatch phases
+        // 3/4 there: the old shader would interpret both as a flux evaluation.
+        m_energyCouplingSupported = bits[8] == 0x45424331U;
+        m_energyCouplingChecked = true;
+    }
     if (bits[5])
         throw std::runtime_error("GPU energy calculation produced a nonfinite state or invalid physiology");
     EnergyStatistics values;
@@ -3299,7 +3467,11 @@ EnergyStatistics FacetrtVulkan::evaluateEnergy(float skyRadiosity)
 {
     VkCommandBuffer cmd = beginCommands();
     vkCmdFillBuffer(cmd, m_energyStats.buffer, 0, m_energyStats.size, 0);
-    recordEnergy(cmd, 2);
+    if (m_energyExchangePending) {
+        const VkBufferCopy copy{0, 0, VkDeviceSize(m_facetCount) * 2 * sizeof(float)};
+        vkCmdCopyBuffer(cmd, m_energyStaging.buffer, m_energyCoupling.buffer, 1, &copy);
+    }
+    recordEnergy(cmd, m_energyExchangePending ? 3U : 2U);
     // 步骤：长波辐射求解。仅当自上次 evaluateEnergy 以来没有其他求解动过 ping-pong 缓冲
     // （m_solveGeneration 未变）才热启动，否则冷启动。
     // Longwave Jacobi. The first evaluation after any other solve starts cold
@@ -3325,6 +3497,7 @@ EnergyStatistics FacetrtVulkan::evaluateEnergy(float skyRadiosity)
     m_energyWarmGeneration = m_solveGeneration;
     recordEnergy(cmd, 0);
     endCommands(cmd);
+    m_energyExchangePending = false;
     return readEnergyStatistics();
 }
 // 作用：执行 phase 1 的牛顿温度更新，返回本步最大温度步长 stats[4]（K，用于判断收敛）。
@@ -3336,6 +3509,59 @@ float FacetrtVulkan::updateEnergyTemperature()
     endCommands(cmd);
     return readEnergyStatistics().maxima[4];
 }
+
+float FacetrtVulkan::updateEnergyCoupling(std::vector<float> &sunlitSensible, std::vector<float> &shadedSensible,
+                                          std::array<std::vector<float>, 2> *temperatures)
+{
+    if (!supportsGpuEnergy() || m_energyExchangePending)
+        throw std::logic_error("evaluateEnergy() must precede updateEnergyCoupling()");
+    const size_t sides = surfaceCount();
+    sunlitSensible.resize(sides);
+    shadedSensible.resize(sides);
+    if (temperatures)
+        for (auto &state : *temperatures) state.resize(sides);
+    if (!prepareEnergyCoupling()) {
+        const float step = updateEnergyTemperature();
+        const auto snapshot = readEnergyState();
+        for (size_t i = 0; i < sides; ++i) {
+            sunlitSensible[i] = snapshot.fluxes[i * 12 + 1];
+            shadedSensible[i] = snapshot.fluxes[(sides + i) * 12 + 1];
+        }
+        if (temperatures)
+            for (size_t state = 0; state < 2; ++state)
+                std::copy_n(snapshot.temperatures.data() + state * sides, sides, (*temperatures)[state].data());
+        return step;
+    }
+
+    // Phase 4 exports the unmodified F[1] values, not a new GPU reduction. The host
+    // still mixes and accumulates in its original order and precision.
+    VkCommandBuffer cmd = beginCommands();
+    vkCmdFillBuffer(cmd, m_energyStats.buffer, 0, m_energyStats.size, 0);
+    recordEnergy(cmd, 4);
+    const VkBufferCopy heatCopy{0, 0, m_energyTemperatures.size};
+    vkCmdCopyBuffer(cmd, m_energyCoupling.buffer, m_energyStaging.buffer, 1, &heatCopy);
+    if (temperatures) {
+        const VkBufferCopy copy{0, m_energyTemperatures.size, m_energyTemperatures.size};
+        vkCmdCopyBuffer(cmd, m_energyTemperatures.buffer, m_energyStaging.buffer, 1, &copy);
+    }
+    computeBarrier(cmd); // transfer write -> host read, in the same submission
+    endCommands(cmd);
+    const float step = readEnergyStatistics().maxima[4];
+    if (!m_energyCouplingCoherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = m_energyStaging.memory;
+        range.size = VK_WHOLE_SIZE;
+        require(vkInvalidateMappedMemoryRanges(m_device, 1, &range), "energy coupling invalidate");
+    }
+    const auto *data = static_cast<const float *>(m_energyCouplingMapped);
+    std::memcpy(sunlitSensible.data(), data, sides * sizeof(float));
+    std::memcpy(shadedSensible.data(), data + sides, sides * sizeof(float));
+    if (temperatures)
+        for (size_t state = 0; state < 2; ++state)
+            std::memcpy((*temperatures)[state].data(), data + (2 + state) * sides, sides * sizeof(float));
+    return step;
+}
+
 // 作用：读回温度与通量；includeRadiation=true 时还读回 optics、末态辐射度（取最后一次
 // evaluateEnergy 所在 ping 缓冲）、入射辐照度、最大变化量、迭代次数与等效地面辐射度。
 EnergySnapshot FacetrtVulkan::readEnergyState(bool includeRadiation)
@@ -3597,7 +3823,7 @@ void FacetrtVulkan::beginSpectral(const std::vector<float>& facets, const std::v
     uploadBuffer(m_spectralMaterials, materialBands.data(), materialBands.size() * sizeof(float));
     // 步骤 4：描述符绑定：0 面元，1 材料，2 optics（与求解共用），3 发射，4/5 辐射度 A/B，
     // 6 上次物理辐射度（热启动），7 输出，8 间接调度参数，9 residual（与求解共用）。
-    std::array<VkDescriptorSetLayoutBinding, 10> bindings{};
+    std::array<VkDescriptorSetLayoutBinding, 11> bindings{};
     for (uint32_t i = 0; i < bindings.size(); ++i)
         bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -3889,6 +4115,9 @@ void FacetrtVulkan::destroy()
 {
     if (m_device != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(m_device);
+        releaseTransferScratch();
+        m_transferUnavailable = false;
+        destroyImagePipeline();
         destroySolveResources();
         destroyVisibilityResources();
         if (m_commandPool != VK_NULL_HANDLE) {
@@ -3915,6 +4144,193 @@ void FacetrtVulkan::destroy()
     m_queueFamily = 0;
     m_facetCount = 0;
     m_hashCapacity = 0;
+}
+
+// ---------------------------------------------------------------------------
+// 模块：面元传感器成像（2026-12-11，从服务端 JS 迁入引擎）。image.comp（facet_image.glsl）每个调用处理一个
+// 输出像元。绑定：0 TLAS，1 顶点，2 states，3 输出，4 每面元方向性表面槽，5 每面元纹理因子，6 表面材质，7 波段表，
+// 8 相机参数，9 每侧温度，10 Hapke 反照率表；push constant 8 个 uint32（FacetImagePush）。
+
+namespace {
+struct FacetImagePush {
+    uint32_t width, height, bandCount, facetCount, temperatureOutput, surfaceSlots, materialStride, sunUp;
+};
+} // namespace
+
+bool FacetrtVulkan::supportsImaging() const
+{
+    return initialized() && m_rayQuerySupported &&
+           std::ifstream(m_shaderDirectory + "/image.comp.spv", std::ios::binary).good();
+}
+
+void FacetrtVulkan::createImagePipeline()
+{
+    std::array<VkDescriptorSetLayoutBinding, 11> bindings{};
+    for (uint32_t index = 0; index < bindings.size(); ++index) {
+        bindings[index].binding = index;
+        bindings[index].descriptorType = index == 0U ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
+                                                     : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[index].descriptorCount = 1;
+        bindings[index].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layoutInfo.bindingCount = static_cast<uint32_t>(bindings.size());
+    layoutInfo.pBindings = bindings.data();
+    require(vkCreateDescriptorSetLayout(m_device, &layoutInfo, nullptr, &m_imageSetLayout),
+            "vkCreateDescriptorSetLayout(image)");
+    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(FacetImagePush)};
+    VkPipelineLayoutCreateInfo pipelineLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pipelineLayout.setLayoutCount = 1;
+    pipelineLayout.pSetLayouts = &m_imageSetLayout;
+    pipelineLayout.pushConstantRangeCount = 1;
+    pipelineLayout.pPushConstantRanges = &push;
+    require(vkCreatePipelineLayout(m_device, &pipelineLayout, nullptr, &m_imageLayout), "vkCreatePipelineLayout(image)");
+    VkShaderModule module = loadShader("image.comp.spv");
+    const ShaderModuleGuard guard{m_device, module};
+    VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = module;
+    info.stage.pName = "main";
+    info.layout = m_imageLayout;
+    require(vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &info, nullptr, &m_imagePipeline),
+            "vkCreateComputePipelines(image)");
+}
+
+void FacetrtVulkan::destroyImagePipeline()
+{
+    if (m_device == VK_NULL_HANDLE) return;
+    if (m_imagePipeline != VK_NULL_HANDLE) vkDestroyPipeline(m_device, m_imagePipeline, nullptr);
+    if (m_imageLayout != VK_NULL_HANDLE) vkDestroyPipelineLayout(m_device, m_imageLayout, nullptr);
+    if (m_imageSetLayout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(m_device, m_imageSetLayout, nullptr);
+    m_imagePipeline = VK_NULL_HANDLE;
+    m_imageLayout = VK_NULL_HANDLE;
+    m_imageSetLayout = VK_NULL_HANDLE;
+}
+
+std::vector<float> FacetrtVulkan::renderFacetImage(const FacetImageGpuInput& input)
+{
+    ++m_imageCalls;
+    if (const char* failAt = stream_engine::environment("STREAM_ENGINE_FACET_IMAGE_GPU_FAIL");
+        failAt != nullptr && *failAt != '\0' && std::strtoul(failAt, nullptr, 10) == m_imageCalls)
+        throw std::runtime_error("STREAM_ENGINE_FACET_IMAGE_GPU_FAIL test failure");
+    if (!initialized() || m_facetCount == 0) throw std::logic_error("facet imaging needs initialized geometry");
+    if (!m_rayQuerySupported)
+        throw std::runtime_error("the device lacks VK_KHR_ray_query/acceleration_structure");
+    if (input.states == nullptr || input.bands == nullptr || input.params == nullptr || input.width == 0 ||
+        input.height == 0 || input.bandCount == 0)
+        throw std::invalid_argument("facet imaging input is incomplete");
+    if (m_tlas == VK_NULL_HANDLE) createAccelerationStructure();
+    if (m_imagePipeline == VK_NULL_HANDLE) createImagePipeline();
+
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(m_physicalDevice, &properties);
+    const uint64_t pixels = uint64_t(input.width) * input.height;
+    const uint64_t facets = m_facetCount;
+    const auto checked = [&](uint64_t bytes, const char* name) {
+        if (bytes > properties.limits.maxStorageBufferRange)
+            throw std::runtime_error(std::string("facet imaging ") + name + " buffer exceeds maxStorageBufferRange");
+        return VkDeviceSize(std::max<uint64_t>(bytes, 4U));
+    };
+    const VkDeviceSize stateBytes = checked(uint64_t(input.bandCount) * facets * 4U * sizeof(float), "state");
+    const VkDeviceSize outputBytes = checked(uint64_t(input.bandCount) * pixels * sizeof(float), "output");
+    const bool water = input.surfaceSlots > 0 && input.facetSurface != nullptr && input.materials != nullptr;
+    const VkDeviceSize waterBytes = water ? checked(facets * sizeof(int32_t), "water") : 4U;
+    const VkDeviceSize textureBytes = water && input.facetTexture ? checked(facets * sizeof(float), "texture") : 4U;
+    const VkDeviceSize materialBytes = water ? checked(uint64_t(input.surfaceSlots) * input.materialStride * sizeof(float), "material") : 4U;
+    const VkDeviceSize hapkeBytes = water && input.hapkeTable && input.hapkeTableCount ? checked(uint64_t(input.hapkeTableCount) * sizeof(float), "Hapke") : 4U;
+    const VkDeviceSize bandBytes = VkDeviceSize(input.bandCount) * 4U * sizeof(float);
+    const VkDeviceSize paramBytes = VkDeviceSize(std::max<uint32_t>(input.paramCount, 1U)) * sizeof(float);
+    const VkDeviceSize temperatureBytes = water && input.sideTemperature ? checked(facets * 4U * sizeof(float), "temperature") : 4U;
+
+    const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    const VkMemoryPropertyFlags deviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    std::array<Buffer, 9> buffers{};
+    VkDescriptorPool pool{VK_NULL_HANDLE};
+    const auto release = [&]() {
+        for (Buffer& buffer : buffers) destroyBuffer(buffer);
+        if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(m_device, pool, nullptr);
+        pool = VK_NULL_HANDLE;
+    };
+    std::vector<float> output(size_t(input.bandCount) * size_t(pixels));
+    try {
+        // 0 states, 1 output, 2 surface slots, 3 texture, 4 materials, 5 bands, 6 params, 7 temperature, 8 Hapke table
+        const std::array<VkDeviceSize, 9> sizes{stateBytes, outputBytes, waterBytes, textureBytes, materialBytes,
+                                                bandBytes, paramBytes, temperatureBytes, hapkeBytes};
+        for (size_t index = 0; index < buffers.size(); ++index)
+            buffers[index] = createBuffer(sizes[index], storage, deviceLocal);
+        uploadBuffer(buffers[0], input.states, uint64_t(input.bandCount) * facets * 4U * sizeof(float));
+        if (water) {
+            uploadBuffer(buffers[2], input.facetSurface, facets * sizeof(int32_t));
+            if (input.facetTexture) uploadBuffer(buffers[3], input.facetTexture, facets * sizeof(float));
+            uploadBuffer(buffers[4], input.materials, uint64_t(input.surfaceSlots) * input.materialStride * sizeof(float));
+            if (input.hapkeTable && input.hapkeTableCount) uploadBuffer(buffers[8], input.hapkeTable, uint64_t(input.hapkeTableCount) * sizeof(float));
+            if (input.sideTemperature) uploadBuffer(buffers[7], input.sideTemperature, facets * 4U * sizeof(float));
+        }
+        uploadBuffer(buffers[5], input.bands, bandBytes);
+        uploadBuffer(buffers[6], input.params, VkDeviceSize(input.paramCount) * sizeof(float));
+
+        const std::array<VkDescriptorPoolSize, 2> poolSizes{{
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1U}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10U}}};
+        VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        poolInfo.maxSets = 1;
+        poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
+        poolInfo.pPoolSizes = poolSizes.data();
+        require(vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool(image)");
+        VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocation.descriptorPool = pool;
+        allocation.descriptorSetCount = 1;
+        allocation.pSetLayouts = &m_imageSetLayout;
+        VkDescriptorSet set{VK_NULL_HANDLE};
+        require(vkAllocateDescriptorSets(m_device, &allocation, &set), "vkAllocateDescriptorSets(image)");
+
+        VkWriteDescriptorSetAccelerationStructureKHR accelerationInfo{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        accelerationInfo.accelerationStructureCount = 1;
+        accelerationInfo.pAccelerationStructures = &m_tlas;
+        // 绑定 1 = 顶点；2..10 依次为 states、output、表面槽、texture、materials、bands、params、temperature、Hapke 表。
+        std::array<VkDescriptorBufferInfo, 10> infos{};
+        infos[0] = {m_vertices.buffer, 0, m_vertices.size};
+        for (size_t index = 0; index < buffers.size(); ++index) infos[index + 1U] = {buffers[index].buffer, 0, buffers[index].size};
+        std::array<VkWriteDescriptorSet, 11> writes{};
+        writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[0].pNext = &accelerationInfo;
+        writes[0].dstSet = set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        for (uint32_t index = 1; index < writes.size(); ++index) {
+            writes[index] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            writes[index].dstSet = set;
+            writes[index].dstBinding = index;
+            writes[index].descriptorCount = 1;
+            writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[index].pBufferInfo = &infos[index - 1U];
+        }
+        vkUpdateDescriptorSets(m_device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+        const FacetImagePush push{input.width, input.height, input.bandCount, m_facetCount,
+                                  input.temperatureOutput ? 1U : 0U, water ? input.surfaceSlots : 0U,
+                                  input.materialStride, input.sunUp ? 1U : 0U};
+        VkCommandBuffer commandBuffer = beginCommands();
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_imagePipeline);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_imageLayout, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(commandBuffer, m_imageLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(commandBuffer, (input.width + 7U) / 8U, (input.height + 7U) / 8U, 1U);
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
+        endCommands(commandBuffer);
+        downloadBuffer(buffers[1], output.data(), output.size() * sizeof(float));
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
+    return output;
 }
 
 } // namespace facetvk

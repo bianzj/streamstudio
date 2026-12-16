@@ -53,7 +53,10 @@ def main():
     previous = json.loads((a.previous / '案例目录.json').read_text(encoding='utf-8'))
     a.out.mkdir(parents=True)
     shutil.copy2(a.installer, a.out / a.installer.name)
-    shutil.copy2(ROOT / 'LICENSE.txt' if (ROOT / 'LICENSE.txt').exists() else a.previous / 'LICENSE.txt', a.out / 'LICENSE.txt')
+    license_source = next((p for p in (ROOT / 'LICENSE', ROOT / 'LICENSE.txt', a.previous / 'LICENSE.txt') if p.exists()), None)
+    if license_source is None:
+        raise SystemExit('LICENSE file not found in repository or previous release')
+    shutil.copy2(license_source, a.out / 'LICENSE.txt')
     shutil.copy2(ROOT / 'docs' / 'Stream_Studio_User_Manual_CN.pdf', a.out / f'StreamStudio-{a.version}-用户使用手册.pdf')
     shutil.copy2(ROOT / 'docs' / 'Stream_Studio_Theory_Manual_CN.pdf', a.out / f'StreamStudio-{a.version}-模型理论与方法.pdf')
     # 步骤 3：先整体拷贝上一版 examples，再逐个追加新案例；案例名重复则中止。

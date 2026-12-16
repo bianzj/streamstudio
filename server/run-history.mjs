@@ -185,8 +185,11 @@ export function projectRunProducts(scope, value, deps) {
   const names = scope.workspace === 'scene' ? m.completed?.products : m.products
   if (!Array.isArray(names)) return []
   const products = []
+  // 2026-12-15：LiDAR / 毫米波产物（如 mmwave_ra_fNNN.tif）暂不在界面展示。
+  const pointCloud = deps.pointCloudPrefixes && deps.isPointCloudProductName ? deps.pointCloudPrefixes(outputDir) : null
   for (const name of new Set(names)) {
     if (typeof name !== 'string' || /[\\/:]/.test(name) || !/\.tiff?$/i.test(name)) continue
+    if (pointCloud && deps.isPointCloudProductName(name, pointCloud)) continue
     const file = join(outputDir, name)
     if (!lstatSync(file, {throwIfNoEntry:false})?.isFile() || !deps.resultFilePathAllowed(file)) continue
     try {

@@ -1311,7 +1311,7 @@
       "waterVapor": 2,
       "aerosol": "rural",
       "visibility": 23,
-      "lutFile": "assets/atmosphere/simple_modtran_lut.csv"
+      "lutFile": "assets/atmosphere/simple_modtran_lut.bin"
     }
   }
 }

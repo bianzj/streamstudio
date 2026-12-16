@@ -38,17 +38,19 @@
 #extension GL_GOOGLE_include_directive : require
 // 一线程一面元（工作组 64）。
 layout(local_size_x=64) in;
-// 缓冲区：P 面元参数（只读，32 float/面元）；I 每（状态,侧）输入（只读，12 float）；
+// 缓冲区：P 面元参数（只读，32 float/面元）；I 每（状态,侧）输入（phase 3 刷新交换系数，12 float）；
 // T 温度（读写）；F 通量（读写）；optics 光学参数（读写，供辐射度求解）；
 // H 长波入射辐照度（只读）；stats 统计量（原子写）。
 layout(std430,binding=0) readonly buffer Parameters { float P[]; };
-layout(std430,binding=1) readonly buffer Inputs { float I[]; };
+layout(std430,binding=1) buffer Inputs { float I[]; };
 layout(std430,binding=2) buffer Temperatures { float T[]; };
 layout(std430,binding=3) buffer Fluxes { float F[]; };
 struct Optics { float reflectance,transmittance,emission,directIrradiance; };
 layout(std430,binding=4) buffer Optical { Optics optics[]; };
 layout(std430,binding=5) readonly buffer Incident { float H[]; };
 layout(std430,binding=6) buffer Statistics { uint stats[]; };
+// 复用同一块暂存区：phase 3 读每面元一对交换参数，phase 4 写每态每侧显热。
+layout(std430,binding=7) buffer Coupling { float coupling[]; };
 // 推送常量：facets 面元数；objects 物体（叶/墙/水等）面元数，其余为地面；method 气孔模型
 // （0 Collatz，其它 Farquhar）；phase 阶段；air 气温 K；rho 空气密度；pressure 气压 hPa；
 // vapor 水汽压 hPa；dt 时间步 s；co2 ppm；relax 温度松弛因子；reserved 实际存放风速 m/s；
@@ -74,6 +76,7 @@ void maximum(uint k,float v) { if(isnan(v)||isinf(v)) atomicOr(stats[5],1u); els
 void main() {
     uint f=(gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x);
     if(f>=pc.facets) return;
+    if(f==0u) stats[8]=0x45424331u; // EBC1: compact coupling ABI
     // 步骤 1：定位面元：s0 = 第 0 侧编号，p = P 偏移，object = 物体面元，
     //   leaf = 植被叶片（P[0]>0.5）；faces 为能量平衡中参与长波发射的面数（用于响应系数）。
     uint s0=2u*f,p=f*32u,surfaces=2u*pc.facets;
@@ -82,7 +85,14 @@ void main() {
     float faces=object?(P[p+28u]>1.5?4.0:8.0):4.0;
     // phase 2：更新长波光学参数：反射/透射取自输入，发射 = ε·σ·(日照与阴影温度四次方的加权和)，
     //   温度限幅 [1,1000] K 防止 pow 溢出；直射辐照度置 0（长波无直射项）。
-    if(pc.phase==2u) {
+    if(pc.phase==2u || pc.phase==3u) {
+        if(pc.phase==3u) {
+            for(uint k=0u;k<4u;++k) {
+                uint j=((k/2u)*surfaces+s0+(k%2u))*12u;
+                I[j+4u]=coupling[s0];
+                I[j+5u]=coupling[s0+1u];
+            }
+        }
         for(uint s=s0;s<s0+2u;++s) {
             uint b=s*12u; float e=clamp(1.0-I[b+9u]-I[b+10u],0.0,1.0),w=I[b+11u];
             optics[s]=Optics(I[b+9u],I[b+10u],e*SIGMA*(w*pow(clamp(T[s],1.0,1000.0),4.0)+(1.0-w)*pow(clamp(T[s+surfaces],1.0,1000.0),4.0)),0.0);
@@ -99,7 +109,11 @@ void main() {
         // phase 1：牛顿更新温度。残差 = 净辐射 − 显热 − 潜热 − 储热 − 光伏 (+ 非叶物体热源)，
         //   响应 = 辐射斜率 + 各通量对 T 的斜率；单步限幅 ±5 K，结果限制在 [T_SURFACE_MIN, T_SURFACE_MAX] K。
         //   叶片的步长已由 phase 0 求得（F[9]），此处直接加；物体两侧共用同一温度。
-        if(pc.phase==1u) {
+        if(pc.phase==1u || pc.phase==4u) {
+            if(pc.phase==4u) {
+                coupling[index]=F[b+1u];
+                coupling[index+1u]=F[b+13u];
+            }
             for(uint side=0u;side<(object?1u:2u);++side) {
                 uint k=index+side,j=k*12u; float temp=T[k],e=clamp(1.0-I[j+9u]-I[j+10u],0.0,1.0);
                 float residual=F[j]-F[j+1u]-F[j+3u]-F[j+5u]-(object?F[j+7u]:0.0)+(object&&!leaf?F[j+11u]:0.0);

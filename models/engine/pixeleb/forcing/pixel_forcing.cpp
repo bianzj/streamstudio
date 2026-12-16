@@ -23,25 +23,16 @@
 #include "../../shared/io/utc.h"
 #include "../../shared/imaging/physics/constants.h"
 #include "../shortwave.h"
+#include "../../shared/imaging/physics/pixel_kernels.h"
 
 #include <algorithm>
 #include <cmath>
 
 namespace stream {
 
-namespace {
-// 模块：NOAA 近似太阳位置的中间量（approximateCosZenith 与 approximateSunAzimuth 共用，避免两份复制的公式分叉）。
-struct NoaaSun {
-    double declination;  // 赤纬（rad）
-    double hourAngle;    // 时角（rad）
-    double latitude;     // 纬度（rad）
-    double cosZenith;    // 天顶角余弦
-};
-
-// 作用：NOAA 通用太阳位置公式（经纬度为度，时间为 Unix 秒 UTC），求赤纬、时角与天顶角余弦。
-// 步骤 1：由日序与分钟求分数年角 gamma；步骤 2：用傅里叶级数求时差 equation（分钟）与赤纬；
-// 步骤 3：真太阳时 = UTC 分钟 + 时差 + 4×经度，换算时角；步骤 4：cos z = sinφ sinδ + cosφ cosδ cos H。
-NoaaSun noaaSun(double latitudeDeg, double longitudeDeg, double unixSeconds)
+// 作用：NOAA 通用太阳位置公式的按时刻部分（时间为 Unix 秒 UTC）：由日序与分钟求分数年角 gamma，傅里叶级数求时差（分钟）
+// 与赤纬；按像元部分（真太阳时、时角、cos z、方位角）在单源核 pixel_meteo.h（pxm_noaaSun / pxm_noaaAzimuth）。
+NoaaTime approximateSunTime(double unixSeconds)
 {
     const double wholeDays = std::floor(unixSeconds / 86400.0);
     int year;
@@ -50,17 +41,21 @@ NoaaSun noaaSun(double latitudeDeg, double longitudeDeg, double unixSeconds)
     const double dayIndex = wholeDays - static_cast<double>(daysFromCivil(year, 1, 1));
     const double minutes = (unixSeconds - wholeDays * 86400.0) / 60.0;
     const double gamma = 2.0 * kPi / (isLeapYear(year) ? 366.0 : 365.0) * (dayIndex + (minutes / 60.0 - 12.0) / 24.0);
-    const double equation = 229.18 * (0.000075 + 0.001868 * std::cos(gamma) - 0.032077 * std::sin(gamma) - 0.014615 * std::cos(2 * gamma) -
-                                      0.040849 * std::sin(2 * gamma));
-    const double declination = 0.006918 - 0.399912 * std::cos(gamma) + 0.070257 * std::sin(gamma) - 0.006758 * std::cos(2 * gamma) +
-                               0.000907 * std::sin(2 * gamma) - 0.002697 * std::cos(3 * gamma) + 0.00148 * std::sin(3 * gamma);
-    const double solarMinutes = minutes + equation + 4.0 * longitudeDeg;
-    NoaaSun sun;
-    sun.declination = declination;
-    sun.hourAngle = (solarMinutes / 4.0 - 180.0) * kPi / 180.0;
-    sun.latitude = latitudeDeg * kPi / 180.0;
-    sun.cosZenith = std::sin(sun.latitude) * std::sin(declination) + std::cos(sun.latitude) * std::cos(declination) * std::cos(sun.hourAngle);
-    return sun;
+    NoaaTime time;
+    time.equation = 229.18 * (0.000075 + 0.001868 * std::cos(gamma) - 0.032077 * std::sin(gamma) - 0.014615 * std::cos(2 * gamma) -
+                              0.040849 * std::sin(2 * gamma));
+    time.declination = 0.006918 - 0.399912 * std::cos(gamma) + 0.070257 * std::sin(gamma) - 0.006758 * std::cos(2 * gamma) +
+                       0.000907 * std::sin(2 * gamma) - 0.002697 * std::cos(3 * gamma) + 0.00148 * std::sin(3 * gamma);
+    time.minutes = minutes;
+    return time;
+}
+
+namespace {
+pxd::PxmNoaaSun noaaSun(double latitudeDeg, double longitudeDeg, double unixSeconds)
+{
+    const NoaaTime time = approximateSunTime(unixSeconds);
+    const pxd::PxmNoaaTime t{time.declination, time.equation, time.minutes};
+    return pxd::pxm_noaaSun(t, latitudeDeg, longitudeDeg);
 }
 }  // namespace
 
@@ -76,13 +71,7 @@ double approximateCosZenith(double latitudeDeg, double longitudeDeg, double unix
 // 太阳位置的计算与 approximateCosZenith 共用 noaaSun。
 double approximateSunAzimuth(double latitudeDeg, double longitudeDeg, double unixSeconds)
 {
-    const NoaaSun sun = noaaSun(latitudeDeg, longitudeDeg, unixSeconds);
-    const double cosZenith = sun.cosZenith;
-    const double sinZenith = std::sqrt(std::max(0.0, 1.0 - cosZenith * cosZenith));
-    if (sinZenith < 1e-6) return 0.0;
-    const double sinAzimuth = -std::cos(sun.declination) * std::sin(sun.hourAngle) / sinZenith;
-    const double cosAzimuth = (std::sin(sun.declination) - std::sin(sun.latitude) * cosZenith) / (std::cos(sun.latitude) * sinZenith);
-    return std::atan2(sinAzimuth, cosAzimuth);
+    return pxd::pxm_noaaAzimuth(noaaSun(latitudeDeg, longitudeDeg, unixSeconds));
 }
 // 作用：为一个像元建立强迫视图。构造时即取好插值权重；elevationShift = 像元高程 − 数据源海拔（m）。
 // slope/aspect（度）描述接收面（0 为水平；单一坡或 DEM 面元）；diffuseFraction 为水平短波的缺省漫射份额。
@@ -104,7 +93,7 @@ double PixelForcing::instant(const std::string& variable, double unixSeconds) co
     const double a = pack_.at(variable, hour, weights_);
     if (fraction < 1e-9) return a;
     const double b = pack_.at(variable, hour + 1, weights_);
-    return (1 - fraction) * a + fraction * b;
+    return pxd::pxm_instant(a, b, fraction);
 }
 
 // 作用：温度类量的高程订正：T = T_源 − Γ × 高程差，Γ 为数据源的递减率（缺省 0.0065 K m-1）。
@@ -122,7 +111,9 @@ double PixelForcing::longwave(double unixSeconds) const
     const double centre = unixSeconds / 3600.0 + 0.5;
     const int64_t k = static_cast<int64_t>(std::floor(centre));
     const double f = centre - k;
-    return (1 - f) * pack_.hourlyFlux("strd", k, weights_) + f * pack_.hourlyFlux("strd", k + 1, weights_);
+    const double a = pack_.hourlyFlux("strd", k, weights_);
+    const double b = pack_.hourlyFlux("strd", k + 1, weights_);
+    return pxd::pxm_centred(a, b, f);
 }
 
 // 模块：水平面短波。以小时中心的“晴空指数” F/cos(z) 线性插值，再乘瞬时 cos(z)，
@@ -148,14 +139,8 @@ double PixelForcing::shortwave(double unixSeconds, double mu) const
     const double fluxA = pack_.hourlyFlux("ssrd", k, weights_), fluxB = pack_.hourlyFlux("ssrd", k + 1, weights_);
     const double muA = approximateCosZenith(latitude_, longitude_, (k - 0.5) * 3600.0);
     const double muB = approximateCosZenith(latitude_, longitude_, (k + 0.5) * 3600.0);
-    const bool validA = muA > 0.05 && std::isfinite(fluxA), validB = muB > 0.05 && std::isfinite(fluxB);
-    double value;
-    if (validA && validB) value = ((1 - f) * fluxA / muA + f * fluxB / muB) * mu;
-    else if (validA) value = fluxA / muA * mu;
-    else if (validB) value = fluxB / muB * mu;
-    else value = (1 - f) * fluxA + f * fluxB;
     // Horizontal global shortwave. Terrain tilting is done in surfaceShortwave() after the direct/diffuse split.
-    return std::clamp(value, 0.0, 1400.0 * mu);
+    return pxd::pxm_shortwave(mu, fluxA, fluxB, muA, muB, f);
 }
 
 // 作用：接收面短波的 NOAA 版本入口：太阳位置取 NOAA 近似的余弦与方位角，转交共用实现。
@@ -188,38 +173,17 @@ SurfaceShortwave PixelForcing::surfaceShortwave(double unixSeconds, double szaDe
 SurfaceShortwave PixelForcing::surfaceShortwave(double unixSeconds, double szaDeg, int dayOfYear, bool enforceLimit,
                                                 double mu, double sunAzimuth) const
 {
+    // 2026-12-12：实现在单源核 pixel_meteo.h（pxm_surfaceShortwave，GPU 气象前置核同一份源码）。
+    const pxd::PxmSurfaceShortwave s = pxd::pxm_surfaceShortwave(shortwave(unixSeconds, mu), szaDeg, dayOfYear, enforceLimit, mu, sunAzimuth,
+                                                                 slope_, aspect_, diffuse_);
     SurfaceShortwave out;
-    out.horizontal = shortwave(unixSeconds, mu);  // FIX(2026-11-21 C10): cos(z) of the selected solar position
-    out.global = out.horizontal;
-    out.cosIncidence = std::max(std::cos(szaDeg * kPi / 180.0), 0.0);
-    if (!tilted()) return out;  // horizontal surface: absorbShortwave keeps doing the split (unchanged path)
-    out.tilted = true;
-    const double requested = requestedDiffuseFraction(out.horizontal, szaDeg, diffuse_, dayOfYear);  // FIX(2026-11-21 C7)
-    out.horizontalDiffuseFraction = admissibleDiffuseFraction(out.horizontal, szaDeg, dayOfYear, diffuse_, enforceLimit);
-    out.limited = out.horizontalDiffuseFraction > requested + 1e-12;
-    // FIX(2026-11-21 C10): mu is the parameter (NOAA in the legacy overload, SPA from the EB march).
-    if (!(out.horizontal > 0.0) || !(mu > 0.0)) {
-        out.global = 0.0;
-        out.diffuseShare = 1.0;
-        out.cosIncidence = 0.0;
-        return out;
-    }
-    // Area-mean max(0, cos i) of the receiving surface (NOAA sun, as the old tilt) and its sky-view factor.
-    double meanCos = 0.0, skyTerm = 1.0;
-    const double sinZenith = std::sqrt(std::max(0.0, 1.0 - mu * mu));
-    // 单一平面（单一坡 / DEM 面元）：cos i = cosβ·mu + sinβ·sin z·cos(az − aspect)，天空视角因子 (1 + cosβ)/2。
-    // One plane: beam by the surface normal, diffuse by the sky-view factor.
-    const double azimuth = sunAzimuth;  // FIX(2026-11-21 C10): solar azimuth of the selected solar position
-    meanCos = std::max(0.0, std::cos(slope_) * mu + std::sin(slope_) * sinZenith * std::cos(azimuth - aspect_));
-    skyTerm = 0.5 * (1.0 + std::cos(slope_));
-    const double fd = out.horizontalDiffuseFraction;
-    double direct = out.horizontal * (1.0 - fd) * meanCos / mu;  // beam normal flux × mean cos i
-    double diffuse = out.horizontal * fd * skyTerm;
-    const double total = direct + diffuse;
-    if (total > 1400.0) { direct *= 1400.0 / total; diffuse *= 1400.0 / total; }
-    out.global = direct + diffuse;
-    out.diffuseShare = out.global > 0.0 ? diffuse / out.global : 1.0;
-    out.cosIncidence = direct > 0.0 ? std::clamp(meanCos, 0.0, 1.0) : 0.0;
+    out.horizontal = s.horizontal;
+    out.horizontalDiffuseFraction = s.horizontalDiffuseFraction;
+    out.limited = s.limited;
+    out.tilted = s.tilted;
+    out.global = s.global;
+    out.diffuseShare = s.diffuseShare;
+    out.cosIncidence = s.cosIncidence;
     return out;
 }
 
@@ -229,13 +193,17 @@ SurfaceShortwave PixelForcing::surfaceShortwave(double unixSeconds, double szaDe
 // shortwave 为水平面值（地形倾斜在 surfaceShortwave 中完成）；longwave 为向下长波。
 Forcing PixelForcing::at(double unixSeconds) const
 {
+    // 2026-12-12：气温订正、水汽压封顶、气压订正与风速合成在单源核 pixel_meteo.h（pxm_air）。
     Forcing forcing;
-    forcing.ta = temperature("t2m", unixSeconds);
+    const double t2m = instant("t2m", unixSeconds);
     const double dewpoint = instant("d2m", unixSeconds);
-    forcing.ea = std::min(saturationVapourPressure(dewpoint - kKelvin), saturationVapourPressure(forcing.ta - kKelvin));
-    forcing.p = instant("sp", unixSeconds) / 100.0 * std::exp(-kGravity * shift_ / (kDryAirGasConstant * forcing.ta));
+    const double sp = instant("sp", unixSeconds);
     const double u = instant("u10", unixSeconds), v = instant("v10", unixSeconds);
-    forcing.wind = std::sqrt(u * u + v * v);
+    const pxd::PxmAir air = pxd::pxm_air(t2m, dewpoint, sp, u, v, pack_.lapseRate(), shift_);
+    forcing.ta = air.ta;
+    forcing.ea = air.ea;
+    forcing.p = air.p;
+    forcing.wind = air.wind;
     forcing.shortwave = shortwave(unixSeconds);
     forcing.longwave = longwave(unixSeconds);
     return forcing;

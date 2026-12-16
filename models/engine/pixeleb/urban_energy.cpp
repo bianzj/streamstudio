@@ -8,6 +8,7 @@
 // ==========================================================================
 
 #include "urban_energy.h"
+#include "energy_kernels.h"
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/radiosity.h"
 #include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §0）
@@ -545,181 +546,60 @@ void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup
     state.streetShade = state.streetSun;
 }
 
+namespace {
+// CPU 正向的逐次钩子（单源核 pxe_urbanEvaluate 的 cpuLongwave / cpuGround）：与原 solveUrbanEnergyNode 的 evaluate 相同的调用。
+struct UrbanHooks {
+    const UrbanEnergySetup* setup;
+    const EnergySurface* surface;
+    const Forcing* forcing;
+    const UrbanEnergyState* state;
+    double sza, saa, dt;
+    bool lit;
+};
+
+void urbanLongwaveHook(const void* context, const double* t, double* out)
+{
+    const auto& h = *static_cast<const UrbanHooks*>(context);
+    std::array<double, 8> temperatures{};
+    for (int k = 0; k < 8; ++k) temperatures[k] = t[k];
+    const auto lw = urbanLongwave(*h.setup, h.forcing->longwave, temperatures, h.sza, h.saa, h.lit, kStefanBoltzmann);
+    for (int k = 0; k < 8; ++k) out[k] = lw[k];
+}
+
+double urbanGroundHook(const void* context, int k, double temperature)
+{
+    const auto& h = *static_cast<const UrbanHooks*>(context);
+    const UrbanEnergySetup& s = *h.setup;
+    if (k < 4) {
+        const bool roof = k < 2;
+        return envelopeFlux(temperature, h.state->envelope[k], h.dt, roof ? s.roofConductivity : s.wallConductivity,
+                            roof ? s.roofCapacity : s.wallCapacity, roof ? s.roofThickness : s.wallThickness, s.indoorTemperature,
+                            s.envelopeLayers, nullptr, s.indoorHeatTransferCoefficient);
+    }
+    const SoilThermalState& history = k == 4 ? h.state->streetSun : h.state->streetShade;
+    const ThermalMaterial street = h.surface->ground.material();
+    if (h.surface->soilHeatMethod == SoilHeatMethod::Surface) return surfaceHeatFlux(temperature, history, h.dt, street.inertia());
+    return depthHeatFlux(temperature, history, h.dt, street);
+}
+}  // namespace
+
+// 2026-12-12（像元引擎完整 GPU 版本）：迭代在单源核 pixel_energy.h（pxe_solveUrbanNode，GPU 同一份源码）；CPU 经钩子逐次直接求
+// 长波与热通量（GPU 用 8×7 线性算子与 G = A + B·T），热状态提交见 energy_kernels.h commitUrbanState。原实现已删除；
+// tests/stream/pixel_energy_check 按删除前记录的指纹核对温度与通量逐位不变。
 UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySurface& surface, const Forcing& forcing,
                                        const UrbanShortwave& sw, double sza, double saa, bool litSurface, double dt,
                                        UrbanEnergyState& state)
 {
-    UrbanEnergyResult result;
-    const UrbanGeometry g = urbanGeometry(s, sza, saa, litSurface);
-    const double density = moistAirDensity(forcing);
-    const double ta = forcing.ta;
-    const double eToQ = kMH2O / kMAir / std::max(forcing.p, 1e-6);
-    const double qa = forcing.ea * eToQ;
-    const double lai = std::max(s.canopy.lai, 0.0);
-    const bool leaves = s.canopy.present();
-    const double sigma = kStefanBoltzmann;
-    const ThermalMaterial street = surface.ground.material();
-    const double streetInertia = street.inertia();
-    const double emissivity[8] = {s.roofEmissivity, s.roofEmissivity, s.wallEmissivity, s.wallEmissivity,
-                                  s.streetEmissivity, s.streetEmissivity, s.leafEmissivity, s.leafEmissivity};
-    // scene_fluxes.urban_weights：每单位地面的组分面积权重（叶片为街道地面份额，通量已按 LAI 折算）。
-    const double wallArea = s.building.density * 2.0 * s.building.height * (s.building.length + s.building.width);
-    const double roofSun = g.lit ? 1.0 : 0.0, wallSun = g.wallSunlitFraction, buildingSun = g.buildingSun;
-    const double ps = sw.soilSunlitFraction * buildingSun;
-    const double leafSunShare = lai > 0.0 ? sw.laiSunlit / lai : 0.0, leafShadeShare = lai > 0.0 ? (lai - sw.laiSunlit) / lai : 0.0;
-    const double weights[8] = {g.roof * roofSun, g.roof * (1.0 - roofSun), wallArea * wallSun, wallArea * (1.0 - wallSun),
-                               g.ground * ps, g.ground * (1.0 - ps), leaves ? g.ground * leafSunShare * buildingSun : 0.0,
-                               leaves ? g.ground * (leafShadeShare + leafSunShare * (1.0 - buildingSun)) : 0.0};
-    const double conductivity[4] = {s.roofConductivity, s.roofConductivity, s.wallConductivity, s.wallConductivity};
-    const double capacity[4] = {s.roofCapacity, s.roofCapacity, s.wallCapacity, s.wallCapacity};
-    const double thickness[4] = {s.roofThickness, s.roofThickness, s.wallThickness, s.wallThickness};
-
-    struct Flux { double net[8]{}, sensible[8]{}, latent[8]{}, ground[8]{}, residual[8]{}; double ra[8]{}, rs[8]{}; double sceneH = 0; };
-    UrbanResistances aero;
-    const auto evaluate = [&](const std::array<double, 8>& t, double inverseObukhov, double sceneSensible, Flux& f) {
-        const auto lw = urbanLongwave(s, forcing.longwave, t, sza, saa, litSurface, sigma);
-        aero = urbanResistances(s, surface.referenceHeight, surface.height, surface.leafWidth, surface.aero.minWindSpeed,
-                                surface.aero.maxResistance, forcing.wind, ta, density, inverseObukhov, sceneSensible, forcing.p);
-        const double cap = surface.aero.maxResistance > 0.0 ? surface.aero.maxResistance : std::numeric_limits<double>::infinity();
-        f.sceneH = 0.0;
-        for (int k = 0; k < 8; ++k) {
-            const bool leaf = k >= 6;
-            if (leaf && !leaves) { f.net[k] = f.sensible[k] = f.latent[k] = f.ground[k] = f.residual[k] = 0.0; continue; }
-            const double incoming = sw.direct[k] + sw.diffuse[k] + lw[k];
-            // 2026-12-08 公式统一（规范 §1.7）：屋面（V = 屋顶高度风，水平面按迎风）与墙面（V = U_can，风向未知取迎 / 背风平均）
-            // 用 DOE-2 h_c，随组分温度变化；路面对数律 + Kanda kB⁻¹；街道树叶片走地面面积制网络。
-            double raValue;
-            if (k < 2) raValue = surfaceResistance(t[k] - ta, 1.0, aero.roofWind, density, cap, ue::kExposureWindward);
-            else if (k < 4) raValue = surfaceResistance(t[k] - ta, 0.0, aero.canyonWind, density, cap, ue::kExposureAverage);
-            else raValue = leaf ? aero.leaf : aero.street;
-            const double ra = std::max(raValue, 1.0);
-            f.ra[k] = ra;
-            f.sensible[k] = density * kCP / ra * (t[k] - ta);
-            if (leaf) {
-                const double par = k == 6 ? sw.parDirect + sw.parSun : sw.parShade;
-                // 2026-12-08 公式统一（规范 §1.13）：Ball–Berry 自洽求解需要每单位叶面积的叶片水汽阻抗 LAI × ra。
-                const double rs = leafStomatalResistance(surface, t[k], par, forcing, surface.soilMoisture, ra * lai) / lai;
-                f.rs[k] = rs;
-                const double es = saturationVapourPressure(t[k] - 273.15);
-                const double qi = es * eToQ;
-                const double lambda = (2.501 - 0.002361 * (t[k] - 273.15)) * 1.0e6;
-                // 2026-12-08 公式统一（规范 §1.15）：凝露时绕过气孔阻抗。
-                f.latent[k] = density / ue::vapourResistance(ra, std::max(rs, 0.0), forcing.ea, es) * lambda * (qi - qa);
-                f.net[k] = lai * incoming - emissivity[k] * sigma * std::pow(t[k], 4.0) * 2.0 * lai;
-                f.ground[k] = 0.0;
-            } else {
-                f.latent[k] = 0.0;
-                f.net[k] = incoming - emissivity[k] * sigma * std::pow(t[k], 4.0);
-                if (k < 4) {
-                    f.ground[k] = envelopeFlux(t[k], state.envelope[k], dt, conductivity[k], capacity[k], thickness[k],
-                                               s.indoorTemperature, s.envelopeLayers, nullptr, s.indoorHeatTransferCoefficient);
-                } else {
-                    const SoilThermalState& history = k == 4 ? state.streetSun : state.streetShade;
-                    switch (surface.soilHeatMethod) {
-                        case SoilHeatMethod::Direct: f.ground[k] = f.net[k] * surface.soilHeatFraction; break;
-                        case SoilHeatMethod::Surface: f.ground[k] = surfaceHeatFlux(t[k], history, dt, streetInertia); break;
-                        case SoilHeatMethod::Depth: default: f.ground[k] = depthHeatFlux(t[k], history, dt, street); break;
-                    }
-                }
-            }
-            f.residual[k] = f.net[k] - f.latent[k] - f.sensible[k] - f.ground[k];
-            f.sceneH += weights[k] * f.sensible[k];
-        }
-    };
-    const auto groundDerivative = [&](int k) {
-        if (k < 4) return conductivity[k] / (std::max(thickness[k], 1.0e-3) / std::max(s.envelopeLayers, 1));
-        if (k < 6) {
-            if (surface.soilHeatMethod == SoilHeatMethod::Surface) return 2.0 * streetInertia / std::sqrt(kPi * std::max(dt, 1.0));
-            if (surface.soilHeatMethod == SoilHeatMethod::Depth) return street.conductivity / 0.01 + street.volumetricCapacity * 0.005 / std::max(dt, 1.0);
-        }
-        return 0.0;
-    };
-    std::array<double, 8> t = state.temperatures;
-    // 2026-12-09 方法选项（决定 #1）：stabilityCorrection = false → 中性，1/L 恒为 0（目标也取 0）；缺省时与原来逐位相同。
-    const bool neutral = !surface.stabilityCorrection;
-    double inverse = neutral ? 0.0 : (std::isfinite(state.inverseObukhov) ? state.inverseObukhov : 0.0);
-    double sceneSensible = state.sceneSensible;
-    std::array<double, 8> best = t;
-    double bestInverse = inverse, bestSensible = sceneSensible, bestScore = std::numeric_limits<double>::infinity();
-    const double buoyancy = -kKappa * kGravity / (density * kCP * ta);
-    const int maxIterations = std::max(surface.maxIterations, 1) * 2;
-    Flux f;
-    int iteration = 0;
-    bool converged = false;
-    for (; iteration < maxIterations; ++iteration) {
-        evaluate(t, inverse, sceneSensible, f);
-        double worst = 0.0;
-        for (int k = 0; k < 8; ++k) if (std::isfinite(f.residual[k])) worst = std::max(worst, std::abs(f.residual[k])); else worst = 1e300;
-        const double target = neutral ? 0.0 : buoyancy * f.sceneH / std::pow(std::max(aero.ustar, 1e-3), 3.0);
-        const double stabilityError = std::abs(inverse - target);
-        const double gust = std::abs(f.sceneH - sceneSensible);
-        const double score = worst + gust;
-        if (score < bestScore) { bestScore = score; best = t; bestInverse = inverse; bestSensible = sceneSensible; }
-        if (worst < 0.5 && gust < 1.0 && stabilityError < 1e-4 + 0.02 * std::abs(target)) { converged = true; break; }
-        // eb.rebalance_urban：每个组分一次带阻尼的牛顿步（城市表面没有潜热项，叶片有）。
-        for (int k = 0; k < 8; ++k) {
-            if (k >= 6 && !leaves) continue;
-            const double faces = k >= 6 ? 2.0 * lai : 1.0;
-            const double tt = std::clamp(t[k], kComponentTemperatureMin, kComponentTemperatureMax);  // 2026-12-08 参数统一：下限 180 → 175 K，与四组分牛顿括号相同
-            double denominator = density * kCP / f.ra[k] + 4.0 * faces * emissivity[k] * sigma * tt * tt * tt + std::max(groundDerivative(k), 0.0);
-            if (k >= 6) {
-                const double es = saturationVapourPressure(tt - 273.15);
-                const double slope = es * std::log(10.0) * 7.5 * 237.3 / std::pow(237.3 + tt - 273.15, 2.0);  // 2026-12-08: exact ln 10 (was 2.3026)
-                const double vapourPath = ue::vapourResistance(f.ra[k], std::max(f.rs[k], 0.0), forcing.ea, es);  // §1.15 凝露旁路
-                denominator += density * (2.501 - 0.002361 * (tt - 273.15)) * 1.0e6 * eToQ * slope / vapourPath;
-            }
-            if (!std::isfinite(f.residual[k]) || !std::isfinite(denominator) || !(denominator > 0.0)) continue;
-            const double step = std::clamp(kNewtonRelax * f.residual[k] / denominator, -kMaxStep, kMaxStep);
-            t[k] = std::clamp(t[k] + step, kComponentTemperatureMin, kComponentTemperatureMax);
-        }
-        for (int k = 0; k < 8; ++k)
-            if (!std::isfinite(t[k])) t[k] = ta + (k < 4 ? 2.0 : 1.0);
-        sceneSensible = f.sceneH;
-        inverse = std::clamp(inverse + 0.5 * (target - inverse), -5.0, 5.0);
-        if (!std::isfinite(inverse)) inverse = 0.0;
-    }
-    if (!converged) { t = best; inverse = bestInverse; sceneSensible = bestSensible; }
-    if (!leaves) {
-        // eb.rebalance_urban：没有叶时叶片位放屋顶与墙面的平均（4 组分映射同此）。
-        t[6] = 0.5 * (t[0] + t[2]);
-        t[7] = 0.5 * (t[1] + t[3]);
-    }
-    evaluate(t, inverse, sceneSensible, f);
-    double worst = 0.0;
-    for (int k = 0; k < 8; ++k) worst = std::max(worst, std::isfinite(f.residual[k]) ? std::abs(f.residual[k]) : 1e300);
-    for (int k = 0; k < 8; ++k) {
-        result.netRadiation += weights[k] * f.net[k];
-        result.sensible += weights[k] * f.sensible[k];
-        result.latent += weights[k] * f.latent[k];
-        result.ground += weights[k] * f.ground[k];
-    }
-    result.residual = worst;
-    result.iterations = iteration + 1;
-    result.converged = converged && worst <= 2.0;
-    result.ustar = aero.ustar;
-    result.displacement = aero.displacement;
-    result.roughness = aero.roughness;
-    result.airDensity = density;
-    result.obukhovLength = inverse != 0.0 ? 1.0 / inverse : std::numeric_limits<double>::infinity();
-    result.gustResidual = std::abs(f.sceneH - sceneSensible);
-    const double target = neutral ? 0.0 : buoyancy * f.sceneH / std::pow(std::max(aero.ustar, 1e-3), 3.0);
-    result.stabilityResidual = std::abs(inverse - target);
-    bool finite = std::isfinite(result.netRadiation) && std::isfinite(result.sensible);
-    for (const double value : t) finite = finite && std::isfinite(value);
-    result.valid = finite;
-    // 提交本时次：温度、1/L、阵风显热，围护结构剖面与街道热历史推进。
-    state.temperatures = t;
-    state.inverseObukhov = inverse;
-    state.sceneSensible = f.sceneH;
-    for (int k = 0; k < 4; ++k) {
-        std::vector<double> next;
-        envelopeFlux(t[k], state.envelope[k], dt, conductivity[k], capacity[k], thickness[k], s.indoorTemperature, s.envelopeLayers, &next,
-                     s.indoorHeatTransferCoefficient);
-        state.envelope[k] = next;
-    }
-    advanceThermalState(t[4], state.streetSun, dt, street, surface.soilHeatMethod == SoilHeatMethod::Depth);
-    advanceThermalState(t[5], state.streetShade, dt, street, surface.soilHeatMethod == SoilHeatMethod::Depth);
-    return result;
+    pxd::PxeUrbanNode u = packUrbanNode(s, surface, forcing, sw, sza, saa, litSurface, dt, state, false);
+    const UrbanHooks hooks{&s, &surface, &forcing, &state, sza, saa, dt, litSurface};
+    u.cpuLongwave = &urbanLongwaveHook;
+    u.cpuGround = &urbanGroundHook;
+    u.cpuContext = &hooks;
+    const pxd::PxeSurface leaf = pixelEnergySurface(surface, 0);
+    pxd::PxeUrbanState p = pixelUrbanState(state);
+    const pxd::PxeUrbanResult r = pxd::pxe_solveUrbanNode(leaf, u, p);
+    commitUrbanState(s, surface, dt, p, state);
+    return pixelUrbanResult(r, u);
 }
 
 }  // namespace stream

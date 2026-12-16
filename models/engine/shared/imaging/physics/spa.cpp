@@ -21,6 +21,34 @@
 #include <math.h>
 #include <utility>
 
+// 2026-12-12：站心部分的单源核（shared/shader/stream/pixel_solar.h，GPU 前置核用同一份源码）。本文件也在 C++17 的
+// engine_solar 里编译，不包含 pixel_kernels.h，只给出该头文件用到的宏（double，与原式的 math.h 调用相同）。
+namespace stream::spa_kernel {
+#define PX_FN inline
+#define PX_D double
+#define PX_IN(T) const T&
+#define PX_DSIN(x) sin(x)
+#define PX_DCOS(x) cos(x)
+#define PX_DTAN(x) tan(x)
+#define PX_DATAN(x) atan(x)
+#define PX_DASIN(x) asin(x)
+#define PX_DATAN2(y, x) atan2(y, x)
+#define PX_DFLOOR(x) floor(x)
+#include "../../shader/stream/pixel_solar.h"
+#undef PX_FN
+#undef PX_D
+#undef PX_IN
+#undef PX_DSIN
+#undef PX_DCOS
+#undef PX_DTAN
+#undef PX_DATAN
+#undef PX_DASIN
+#undef PX_DATAN2
+#undef PX_DFLOOR
+}  // namespace stream::spa_kernel
+#include <math.h>
+#include <utility>
+
 // 常数：SUN_RADIUS 为太阳视半径（度），用于日出日落判定与折射阈值；*_COUNT 为各周期项表的层数与最大项数。
 #define PI         3.1415926535897932384626433832795028841971
 #define SUN_RADIUS 0.26667
@@ -769,98 +797,8 @@ double geocentric_sun_declination(double beta, double epsilon, double lamda)
                         cos(beta_rad)*sin(epsilon_rad)*sin(deg2rad(lamda))));
 }
 
-// 观测者时角 H = nu + 经度 - alpha（度，归一到 [0,360)）；太阳赤道地平视差 xi = 8.794″/(3600·R)。
-double observer_hour_angle(double nu, double longitude, double alpha_deg)
-{
-    return limit_degrees(nu + longitude - alpha_deg);
-}
-
-double sun_equatorial_horizontal_parallax(double r)
-{
-    return 8.794 / (3600.0 * r);
-}
-
-// 作用：站心修正：计算视差引起的赤经改正 delta_alpha 与站心赤纬 delta_prime（度）。
-// 说明：0.99664719 为地球极扁率因子 (1-f)；6378140 m 为地球赤道半径；elevation 为海拔（m）。
-void sun_right_ascension_parallax_and_topocentric_dec(double latitude, double elevation,
-             double xi, double h, double delta, double *delta_alpha, double *delta_prime)
-{
-    double delta_alpha_rad;
-    double lat_rad   = deg2rad(latitude);
-    double xi_rad    = deg2rad(xi);
-    double h_rad     = deg2rad(h);
-    double delta_rad = deg2rad(delta);
-    double u = atan(0.99664719 * tan(lat_rad));
-    double y = 0.99664719 * sin(u) + elevation*sin(lat_rad)/6378140.0;
-    double x =              cos(u) + elevation*cos(lat_rad)/6378140.0;
-
-    delta_alpha_rad =      atan2(                - x*sin(xi_rad) *sin(h_rad),
-                                  cos(delta_rad) - x*sin(xi_rad) *cos(h_rad));
-
-    *delta_prime = rad2deg(atan2((sin(delta_rad) - y*sin(xi_rad))*cos(delta_alpha_rad),
-                                  cos(delta_rad) - x*sin(xi_rad) *cos(h_rad)));
-
-    *delta_alpha = rad2deg(delta_alpha_rad);
-}
-
-double topocentric_sun_right_ascension(double alpha_deg, double delta_alpha)
-{
-    return alpha_deg + delta_alpha;
-}
-
-double topocentric_local_hour_angle(double h, double delta_alpha)
-{
-    return h - delta_alpha;
-}
-
-// 站心高度角（未修正折射）e0：sin e0 = sinφ·sinδ' + cosφ·cosδ'·cos H'（H' 为站心时角）。
-double topocentric_elevation_angle(double latitude, double delta_prime, double h_prime)
-{
-    double lat_rad         = deg2rad(latitude);
-    double delta_prime_rad = deg2rad(delta_prime);
-
-    return rad2deg(asin(sin(lat_rad)*sin(delta_prime_rad) +
-                        cos(lat_rad)*cos(delta_prime_rad) * cos(deg2rad(h_prime))));
-}
-
-// 作用：大气折射修正 del_e（度），随气压/气温缩放（以 1010 mbar、10 °C 为基准）；
-//       太阳低于地平线约 (SUN_RADIUS + atmos_refract) 时不修正（del_e = 0）。
-double atmospheric_refraction_correction(double pressure, double temperature, double atmos_refract, double e0)
-{
-    double del_e = 0;
-
-    if (e0 >= -1*(SUN_RADIUS + atmos_refract))
-        del_e = (pressure / 1010.0) * (283.0 / (273.0 + temperature)) *
-                 1.02 / (60.0 * tan(deg2rad(e0 + 10.3/(e0 + 5.11))));
-
-    return del_e;
-}
-
-double topocentric_elevation_angle_corrected(double e0, double delta_e)
-{
-    return e0 + delta_e;
-}
-
-// 天顶角 = 90° - 修正后高度角。
-double topocentric_zenith_angle(double e)
-{
-    return 90.0 - e;
-}
-
-// 方位角：先求从南向西为正的 azimuth180（-180..180），再 +180° 得从北顺时针的 azimuth（0..360）。
-double topocentric_azimuth_angle_neg180_180(double h_prime, double latitude, double delta_prime)
-{
-    double h_prime_rad = deg2rad(h_prime);
-    double lat_rad     = deg2rad(latitude);
-
-    return rad2deg(atan2(sin(h_prime_rad),
-                         cos(h_prime_rad)*sin(lat_rad) - tan(deg2rad(delta_prime))*cos(lat_rad)));
-}
-
-double topocentric_azimuth_angle_zero_360(double azimuth180)
-{
-    return azimuth180 + 180.0;
-}
+// 站心部分（时角、视差、站心赤纬 / 时角、高度角、折射、天顶角与方位角）：2026-12-12 起在单源核
+// shared/shader/stream/pixel_solar.h（pxsun_topocentric），spa_calculate 调用它。
 
 // 作用：太阳光线对倾斜面（坡度 slope、法线方位 azm_rotation，从南向西为正）的入射角（度）：
 //       cos I = cosθz·cosS + sinS·sinθz·cos(A - A_rot)。
@@ -1070,21 +1008,23 @@ int SPACalc::spa_calculate(spa_data *spa)
 
         calculate_geocentric_sun_right_ascension_and_declination(spa);
 
-        spa->h  = observer_hour_angle(spa->nu, spa->longitude, spa->alpha);
-        spa->xi = sun_equatorial_horizontal_parallax(spa->r);
-
-        sun_right_ascension_parallax_and_topocentric_dec(spa->latitude, spa->elevation, spa->xi, spa->h, spa->delta, &(spa->del_alpha), &(spa->delta_prime));
-
-        spa->alpha_prime = topocentric_sun_right_ascension(spa->alpha, spa->del_alpha);
-        spa->h_prime     = topocentric_local_hour_angle(spa->h, spa->del_alpha);
-
-        spa->e0      = topocentric_elevation_angle(spa->latitude, spa->delta_prime, spa->h_prime);
-        spa->del_e   = atmospheric_refraction_correction(spa->pressure, spa->temperature, spa->atmos_refract, spa->e0);
-        spa->e       = topocentric_elevation_angle_corrected(spa->e0, spa->del_e);
-
-        spa->zenith     = topocentric_zenith_angle(spa->e);
-        spa->azimuth180 = topocentric_azimuth_angle_neg180_180(spa->h_prime, spa->latitude, spa->delta_prime);
-        spa->azimuth    = topocentric_azimuth_angle_zero_360(spa->azimuth180);
+        // 2026-12-12：站心部分（时角、视差、站心赤纬 / 时角、高度角、折射、天顶角与方位角）在单源核
+        // shared/shader/stream/pixel_solar.h（GPU 能量平衡前置核用同一份源码），表达式与原函数逐句相同。
+        const stream::spa_kernel::PxSunGeo geo{spa->nu, spa->alpha, spa->delta, spa->r};
+        const stream::spa_kernel::PxSunTopo topo = stream::spa_kernel::pxsun_topocentric(geo, spa->latitude, spa->longitude, spa->elevation, spa->pressure,
+                                                                           spa->temperature, spa->atmos_refract);
+        spa->h = topo.h;
+        spa->xi = topo.xi;
+        spa->del_alpha = topo.delAlpha;
+        spa->delta_prime = topo.deltaPrime;
+        spa->alpha_prime = topo.alphaPrime;
+        spa->h_prime = topo.hPrime;
+        spa->e0 = topo.e0;
+        spa->del_e = topo.delE;
+        spa->e = topo.e;
+        spa->zenith = topo.zenith;
+        spa->azimuth180 = topo.azimuth180;
+        spa->azimuth = topo.azimuth;
 
         if ((spa->function == SPA_ZA_INC) || (spa->function == SPA_ALL))
             spa->incidence  = surface_incidence_angle(spa->zenith, spa->azimuth180, spa->azm_rotation, spa->slope);
@@ -1093,6 +1033,16 @@ int SPACalc::spa_calculate(spa_data *spa)
             calculate_eot_and_sun_rise_transit_set(spa);
     }
 
+    return spa->error;
+}
+
+int SPACalc::spa_geocentric(spa_data *spa)
+{
+    spa->error = validate_inputs(spa);
+    if (spa->error == 0) {
+        spa->jd = julian_day (spa->year, spa->month,  spa->day, spa->hour, spa->minute, spa->second, spa->timezone);
+        calculate_geocentric_sun_right_ascension_and_declination(spa);
+    }
     return spa->error;
 }
 

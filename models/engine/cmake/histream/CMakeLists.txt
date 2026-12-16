@@ -129,7 +129,13 @@ list(APPEND SOURCE_FILES
     "${ENGINE_SOURCE_DIR}/shared/io/fileio_json.cpp"
     "${ENGINE_SOURCE_DIR}/shared/io/gridio.cpp"
     "${ENGINE_SOURCE_DIR}/shared/io/projectjson.cpp"
-    "${ENGINE_SOURCE_DIR}/shared/physics/cpu_voxel_ray.cpp")
+    "${ENGINE_SOURCE_DIR}/shared/physics/cpu_voxel_ray.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/lidar.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/mmwave_radar.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/pointcloud_io.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/ray_scene.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/voxel_active.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/voxel_microwave.cpp")
 
 if (ENGINE_ENABLE_FACET)
     file(GLOB FACET_SOURCE_FILES CONFIGURE_DEPENDS
@@ -138,7 +144,8 @@ if (ENGINE_ENABLE_FACET)
         "${ENGINE_SOURCE_DIR}/facetrt/*.h" "${ENGINE_SOURCE_DIR}/faceteb/*.h")
     list(APPEND SOURCE_FILES ${FACET_SOURCE_FILES}
         "${ENGINE_SOURCE_DIR}/shared/physics/facetrtcore.cpp"
-        "${ENGINE_SOURCE_DIR}/shared/physics/facetrt_vulkan.cpp")
+        "${ENGINE_SOURCE_DIR}/shared/physics/facetrt_vulkan.cpp"
+        "${ENGINE_SOURCE_DIR}/shared/physics/facet_image.cpp")
     list(APPEND HEADER_FILES ${FACET_HEADER_FILES})
 else()
     # base/appsetting.cpp (--list-devices) ranks devices with facetvk::rankDevices,
@@ -228,7 +235,8 @@ if (ENGINE_ENABLE_FACET)
             incident.comp
             visibility_rayquery.comp
             direct_rayquery.comp
-            graph_build.comp)
+            graph_build.comp
+            image.comp)
     foreach (FACET_KIND IN ITEMS facetrt faceteb)
         set(FACET_KIND_SHADER_FILES ${HISTREAM_FACET_SHADER_FILES})
         if(FACET_KIND STREQUAL "faceteb")
@@ -412,7 +420,12 @@ target_link_libraries(${PROJNAME} ${OpenCV_LIBS})
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 set_source_files_properties("${ENGINE_SOURCE_DIR}/shared/compute/cpu_executor.cpp" "${ENGINE_SOURCE_DIR}/shared/geometry/hexvoxel.cpp" "${ENGINE_SOURCE_DIR}/shared/physics/facetrtcore.cpp"
     "${ENGINE_SOURCE_DIR}/shared/physics/facetrt_vulkan.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/facet_image.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/voxel_microwave.cpp"
     "${ENGINE_SOURCE_DIR}/voxelrt/cpu_voxelrt.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_voxeleb.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_fluid_lbm.cpp" "${ENGINE_SOURCE_DIR}/raytracing/cpu_raytracing.cpp"
+    "${ENGINE_SOURCE_DIR}/raytracing/raytracing_microwave.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/lidar.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/physics/mmwave_radar.cpp"
     PROPERTIES COMPILE_OPTIONS "${OpenMP_CXX_FLAGS}")
 target_link_libraries(${PROJNAME} ${OpenMP_CXX_LIBRARIES})
 
@@ -423,6 +436,7 @@ target_link_libraries(histream_cpu_executor_test PRIVATE OpenMP::OpenMP_CXX)
 add_executable(histream_cpu_voxel_ray_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/histream/cpu_voxel_ray_test.cpp" "${ENGINE_SOURCE_DIR}/shared/physics/cpu_voxel_ray.cpp")
 find_package(Threads REQUIRED)
 target_link_libraries(histream_cpu_voxel_ray_test PRIVATE Threads::Threads)
+target_include_directories(histream_cpu_voxel_ray_test PRIVATE "${BASE_DIRECTORY}/nvpro_core/third_party/glm" "${Vulkan_INCLUDE_DIR}")
 add_executable(histream_cpu_voxel_soil_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/histream/cpu_voxel_soil_test.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_soil_energy.cpp")
 add_executable(histream_cpu_voxel_fluid_test EXCLUDE_FROM_ALL "${ENGINE_SOURCE_DIR}/tests/histream/cpu_voxel_fluid_test.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_fluid_lbm.cpp")
 target_link_libraries(histream_cpu_voxel_fluid_test PRIVATE OpenMP::OpenMP_CXX)

@@ -34,12 +34,13 @@ import { getLocale, startLocalization, t } from './i18n.js'
 import { createDemHeightSampler, invalidateImageTextures, loadXmlScene, sceneTerrainHeight, setProjectImageUrl, updateSceneDynamics } from './scene-loader.js'
 import { createVehicleBodyMaterial, VEHICLE_PAINT_COLORS, VEHICLE_SEAT_TYPES, VEHICLE_SPECTRA, splitVehicleObj, vehicleEngineDefaults, vehicleInteriorDefaults, vehicleMeshBinding, vehiclePaintSpectrumName } from './project-schema.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from './energy-convergence.js'
-import { SCENE_FALLBACKS, SKY_TEMPERATURE, FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault, tirReflectanceFallback } from './param-defaults.js'
+// 2026-12-15：大气水汽 / 能见度范围取共用 ATMOSPHERE_RANGES（clampAtmosphereValue）。
+import { ATMOSPHERE_RANGES, clampAtmosphereValue, SCENE_FALLBACKS, SKY_TEMPERATURE, FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault, tirReflectanceFallback } from './param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#14）：方法下拉（推荐在前、隐藏项只在旧工程出现）与旧键别名转换。
 import { isHiddenMethod, methodFromOption, methodOptionsHtml, sceneMaterialMethods, sceneMethodSettings } from './method-options.js'
 import { autoRadiationMaxSteps, BUILTIN_METEO_PATH, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
 import { createStreamWorkspace } from './stream/workspace.js'
-import { validateProject } from './project-schema.js'
+import { normalizeProjectMode, perspectiveSensorHeightError, validateProject } from './project-schema.js'
 import { createModelSelection, familyOf, MODEL_FAMILIES, solverName, temperatureSource } from './model-families.js'
 import { applySceneShared, describeShared, readSceneShared, reconcile } from './shared-sync.js'
 import { createRunHistory } from './run-history.js'
@@ -131,6 +132,8 @@ const state = {
   editRevision: 0,
   projectGeneration: 0,
   xmlManualEdit: false,
+  // C1-1：JSON 抽屉有未应用的手工编辑期间，检查器又修改了 state.config（尚未写入文本）。
+  inspectorEditsPending: false,
   runPending: false,
   resetPending: false,
   lastSaveError: null,
@@ -253,7 +256,8 @@ function projectModeFromXml(content, fallback = state.mode) {
   } catch {}
   const doc = new DOMParser().parseFromString(String(content || ''), 'application/xml')
   const mode = doc.documentElement?.getAttribute('mode')
-  return ['eVoxelEB', 'eFacetEB', 'eFacetRT', 'eVoxelRT', 'eRaytracing'].includes(mode) ? mode : fallback
+  // 2026-12-15：协议标准名 / 别名先归一为 e* 形式再判断（normalizeProjectMode，只此一份实现）。
+  return normalizeProjectMode(mode) || fallback
 }
 
 // 作用：把旧 XML 的材质节点解析为工程材质 {name, type, params}。
@@ -629,16 +633,16 @@ function parseXml(content, mode = state.mode) {
       timezone: Number(xmlValue(doc, 'Meteorology TimeZone', base.meteo.timezone))
     },
     // 大气参数：模型/气溶胶不在白名单内时回到 midlatitude-summer / rural；
-    //   waterVapor 限幅 0.5..5，visibility 限幅 10..50（单位待核对）。
+    //   2026-12-15：waterVapor / visibility 按共用 ATMOSPHERE_RANGES 限幅（0–20 g cm⁻²、0.5–200 km）。
     atmosphere: {
       enabled: xmlValue(doc, 'Atmosphere enabled', '0') === '1',
       model: ['tropical', 'midlatitude-summer', 'midlatitude-winter'].includes(xmlValue(doc, 'Atmosphere model', 'midlatitude-summer'))
         ? xmlValue(doc, 'Atmosphere model', 'midlatitude-summer') : 'midlatitude-summer',
-      waterVapor: Math.max(0.5, Math.min(5, Number(xmlValue(doc, 'Atmosphere waterVapor', 2)))),
+      waterVapor: clampAtmosphereValue('waterVapor', xmlValue(doc, 'Atmosphere waterVapor', ATMOSPHERE_RANGES.waterVapor.default)),
       aerosol: ['rural', 'urban'].includes(xmlValue(doc, 'Atmosphere aerosol', 'rural'))
         ? xmlValue(doc, 'Atmosphere aerosol', 'rural') : 'rural',
-      visibility: Math.max(10, Math.min(50, Number(xmlValue(doc, 'Atmosphere visibility', 23)))),
-      lutFile: xmlValue(doc, 'Atmosphere lutFile', 'assets/atmosphere/simple_modtran_lut.csv')
+      visibility: clampAtmosphereValue('visibility', xmlValue(doc, 'Atmosphere visibility', ATMOSPHERE_RANGES.visibility.default)),
+      lutFile: xmlValue(doc, 'Atmosphere lutFile', 'assets/atmosphere/simple_modtran_lut.bin')
     }
   }
 }
@@ -705,18 +709,71 @@ function offerProjectDraft(draft) {
 
 // 作用：把当前 state.config / state.mode 写回 state.project，规范化后序列化为 project.json 文本，
 //   同步到文本编辑框并显示“有未保存的修改”。副作用：取消待执行的防抖定时器。
-function syncProjectText() {
+// C1-1：JSON 抽屉有未应用的手工编辑时（xmlManualEdit），默认不再覆盖手工文本：只保留 state.config 的修改、
+//   标记 inspectorEditsPending 并提示；保存/应用时由 resolveManualEditConflict 让用户明确以哪一边为准。
+//   overwriteManual=true 仅用于用户已选择“以检查器为准”的场合。
+function syncProjectText(overwriteManual = false) {
   if (projectTextSyncTimer) { clearTimeout(projectTextSyncTimer); projectTextSyncTimer = null }
   if (!state.project || !state.config) return
   state.project.configuration = state.config
   state.project.mode = state.mode
   state.project = normalizeProject(state.project)
+  if (state.xmlManualEdit && overwriteManual !== true) {
+    markXmlDirty()
+    $('#unsavedMark').hidden = false
+    $('#xmlStatus').textContent = '有未保存的修改（JSON 抽屉有未应用的手工编辑）'
+    if (!state.inspectorEditsPending) {
+      state.inspectorEditsPending = true
+      addLog('JSON 抽屉有未应用的手工编辑，检查器修改尚未写入文本；请先应用或放弃手工编辑（保存时会询问以哪一边为准）', 'warning')
+      toast('检查器修改尚未写入 JSON 文本', 'JSON 抽屉有未应用的手工编辑；保存时会询问以手工文本还是检查器为准', 'warning')
+    }
+    return
+  }
   state.xmlText = stringifyProject(state.project)
   markXmlDirty()
   state.xmlManualEdit = false
+  state.inspectorEditsPending = false
   $('#xmlEditor').value = state.xmlText
   $('#unsavedMark').hidden = false
   $('#xmlStatus').textContent = '有未保存的修改'
+}
+
+// C1-1：保存/另存为/应用前调用。JSON 抽屉手工编辑与检查器修改并存时让用户明确以哪一边为准：
+//   'json' 以手工文本为准（检查器上的修改丢弃）；'inspector' 以检查器为准（覆盖手工文本）。
+//   返回 false 表示用户取消，调用方应放弃本次保存。没有冲突时直接返回 true。
+async function resolveManualEditConflict(action = '保存') {
+  if (!state.xmlManualEdit || !state.inspectorEditsPending) return true
+  const choice = await chooseDialog({
+    title: 'JSON 手工编辑与检查器修改冲突',
+    message: `JSON 抽屉中有未应用的手工编辑，同时检查器里也有尚未写入 JSON 文本的修改。${action}时只能以其中一边为准：\n\n• 以 JSON 文本为准：检查器上的这些修改将被丢弃\n• 以检查器为准：JSON 抽屉中的手工编辑将被丢弃`,
+    actions: [
+      { id: 'json', label: '以 JSON 文本为准', primary: true },
+      { id: 'inspector', label: '以检查器为准' },
+      { id: 'cancel', label: '取消' }
+    ]
+  })
+  if (choice === 'cancel') return false
+  if (choice === 'inspector') {
+    syncProjectText(true)
+    addLog('已按检查器的配置覆盖 JSON 抽屉中的手工编辑', 'warning')
+  } else {
+    addLog('将以 JSON 抽屉中的手工文本为准；检查器上未写入文本的修改将被丢弃', 'warning')
+  }
+  return true
+}
+
+// C1-8：保存与另存为共用。手工编辑（或界面没有配置）时整份采用 JSON 文本（含手工改的顶层字段与 mode），
+//   否则以界面的 state.project + state.config + mode 为准。config/project 为深拷贝，调用方可放心改写。
+function projectSnapshotForSave(text, manualEdit, mode) {
+  const manualProject = manualEdit ? parseProjectJson(text) : null
+  const sourceConfig = manualProject ? ensureMaterialPresets(manualProject.configuration) : state.config
+  const config = structuredClone(sourceConfig)
+  const project = structuredClone(manualProject || state.project)
+  if (project) {
+    project.configuration = config
+    project.mode = manualProject ? manualProject.mode : mode
+  }
+  return { manualProject, sourceConfig, config, project }
 }
 
 // Re-serialising the whole project (including DEM samples) on every keystroke
@@ -2692,8 +2749,8 @@ function selectedBackend(control) {
 }
 
 const NATIVE_CPU_HINTS = {
-  eVoxelRT: '适用于平坦朗伯裸土、单幅平行观测和 1 次采样，使用传统辐射求解。',
-  eVoxelEB: '适用于平坦朗伯裸土和中性大气，使用单幅平行观测、1 次采样和传统辐射求解。',
+  eVoxelRT: 'C++ / OpenMP：平坦土壤与植被冠层，支持多阶散射、Hapke、平行多视角和多采样。建筑为实验选项。',
+  eVoxelEB: 'C++ / OpenMP：平坦土壤与植被冠层，支持 Collatz、MD12、三种土壤热方法和稳定度订正。流场仅限裸土，建筑请用 GPU 或 Mesa。',
   eRaytracing: '适用于平坦朗伯背景与不透明朗伯网格，使用固定采样和传统辐射求解。'
 }
 
@@ -2722,7 +2779,8 @@ function renderComputeDevices() {
   }
   if (NATIVE_CPU_HINTS[state.mode]) options.push({ value: 'native-cpu', label: `CPU · ${t('原生求解器')}` })
   options.push({ value: 'cpu', label: facet ? `CPU · ${t('原生多线程栅格')}` : `CPU · Mesa lavapipe${report && !report.cpu?.lavapipe ? `（${t('驱动未就绪')}）` : ''}` })
-  options.push({ value: 'auto', label: `${t('自动')} · GPU ${gpuIndex}，${t(facet ? '不可用时回退 CPU' : '不可用时回退至 Mesa lavapipe')}` })
+  const fallback = facet ? '不可用时回退 CPU' : state.mode === 'eRaytracing' ? '不可用时回退至 Mesa lavapipe' : '不可用时先试原生 CPU，再试 Mesa'
+  options.push({ value: 'auto', label: `${t('自动')} · GPU ${gpuIndex}，${t(fallback)}` })
   select.innerHTML = options.map((item) => `<option value="${item.value}"${item.disabled ? ' disabled' : ''}>${escapeHtml(item.label)}</option>`).join('')
   select.value = backend === 'gpu' ? `gpu:${gpuIndex}` : backend
   $('#cpuThreadsRow').hidden = backend === 'gpu'
@@ -2732,7 +2790,8 @@ function renderComputeDevices() {
   $('#cpuThreads').max = String(processors || 1024)
   $('#cpuThreads').value = String(threads)
   const lavapipeLimit = report?.lavapipeThreadLimit || 32
-  const used = facet || backend === 'native-cpu' ? threads : Math.min(threads, lavapipeLimit)
+  const softwareOnly = backend === 'cpu' || (backend === 'auto' && state.mode === 'eRaytracing')
+  const used = !facet && softwareOnly ? Math.min(threads, lavapipeLimit) : threads
   let hint = ''
   if (state.devicesLoading) hint = t('正在检测计算设备…')
   else if (state.devicesError) hint = `${t('设备检测失败')}：${state.devicesError}`
@@ -2919,9 +2978,10 @@ function renderInspector() {
     html = materialLibraryHtml(c)
   } else if (state.panel === 'atmosphere') {
     // 分支 atmosphere：MODTRAN 查找表（LUT）大气参数；未启用时输入项置灰。
-    const atmosphere = c.atmosphere || (c.atmosphere = { enabled: false, model: 'midlatitude-summer', waterVapor: 2, aerosol: 'rural', visibility: 23, lutFile: 'assets/atmosphere/simple_modtran_lut.csv' })
+    const atmosphere = c.atmosphere || (c.atmosphere = { enabled: false, model: 'midlatitude-summer', waterVapor: 2, aerosol: 'rural', visibility: 23, lutFile: 'assets/atmosphere/simple_modtran_lut.bin' })
     const disabled = atmosphere.enabled ? '' : 'disabled'
-    html = `<div class="property-group"><h3>大气辐射传输</h3>${switchRow('启用 MODTRAN 查找表', 'atmosphereSwitch', atmosphere.enabled)}${field('大气类型', `<select class="select" id="atmosphereModel" ${disabled}><option value="tropical" ${atmosphere.model === 'tropical' ? 'selected' : ''}>热带大气</option><option value="midlatitude-summer" ${atmosphere.model === 'midlatitude-summer' ? 'selected' : ''}>中纬度夏季</option><option value="midlatitude-winter" ${atmosphere.model === 'midlatitude-winter' ? 'selected' : ''}>中纬度冬季</option></select>`)}${field('柱状水汽量 PWV', inputUnit('atmosphereWaterVapor', atmosphere.waterVapor, 'cm', `type="number" min="0.5" max="5" step="0.1" ${disabled}`))}${field('气溶胶类型', `<select class="select" id="atmosphereAerosol" ${disabled}><option value="rural" ${atmosphere.aerosol === 'rural' ? 'selected' : ''}>乡村型</option><option value="urban" ${atmosphere.aerosol === 'urban' ? 'selected' : ''}>城市型</option></select>`)}${field('能见度', inputUnit('atmosphereVisibility', atmosphere.visibility, 'km', `type="number" min="10" max="50" step="1" ${disabled}`))}<div class="notice">传感器高度和观测角度自动读取，参数在 LUT 节点间插值，覆盖 350–14000 nm。地表短波仅计算路径透过率衰减，不包含大气散射程辐射；热红外包含透过率和程辐射。视场中的天空像元按各自半球天顶角计算；启用时使用 LUT，关闭时使用简化经验天空模型。</div></div>${builtinNotice()}`
+    // 2026-12-15：水汽 / 能见度输入框 min/max 取共用 ATMOSPHERE_RANGES。
+    html = `<div class="property-group"><h3>大气辐射传输</h3>${switchRow('启用 MODTRAN 查找表', 'atmosphereSwitch', atmosphere.enabled)}${field('大气类型', `<select class="select" id="atmosphereModel" ${disabled}><option value="tropical" ${atmosphere.model === 'tropical' ? 'selected' : ''}>热带大气</option><option value="midlatitude-summer" ${atmosphere.model === 'midlatitude-summer' ? 'selected' : ''}>中纬度夏季</option><option value="midlatitude-winter" ${atmosphere.model === 'midlatitude-winter' ? 'selected' : ''}>中纬度冬季</option></select>`)}${field('柱状水汽量 PWV', inputUnit('atmosphereWaterVapor', atmosphere.waterVapor, 'cm', `type="number" min="${ATMOSPHERE_RANGES.waterVapor.min}" max="${ATMOSPHERE_RANGES.waterVapor.max}" step="0.1" ${disabled}`))}${field('气溶胶类型', `<select class="select" id="atmosphereAerosol" ${disabled}><option value="rural" ${atmosphere.aerosol === 'rural' ? 'selected' : ''}>乡村型</option><option value="urban" ${atmosphere.aerosol === 'urban' ? 'selected' : ''}>城市型</option></select>`)}${field('能见度', inputUnit('atmosphereVisibility', atmosphere.visibility, 'km', `type="number" min="${ATMOSPHERE_RANGES.visibility.min}" max="${ATMOSPHERE_RANGES.visibility.max}" step="1" ${disabled}`))}<div class="notice">传感器高度和观测角度自动读取，参数在 LUT 节点间插值，覆盖 350–14000 nm。地表短波仅计算路径透过率衰减，不包含大气散射程辐射；热红外包含透过率和程辐射。视场中的天空像元按各自半球天顶角计算；启用时使用 LUT，关闭时使用简化经验天空模型。</div></div>${builtinNotice()}`
   } else if (state.panel === 'meteorology') {
     html = `<div class="property-group"><h3>时间设置</h3>${field('开始节点', `<input class="input" id="meteoStart" type="number" min="0" step="1" value="${escapeHtml(c.meteo.start)}">`)}${field('结束节点', `<input class="input" id="meteoEnd" type="number" min="${Number(c.meteo.start) + 1}" step="1" value="${escapeHtml(c.meteo.end)}">`)}${field('时间步长 dTime', inputUnit('meteoDTime', c.meteo.dTime, 's', 'type="number" min="1" step="1"'))}<div class="notice">气象文件中的年积日按“场景输入 → 地理与时间”的年份与时区解释；节点索引以文件首行为 0。</div></div>
       <div class="property-group"><h3>站点参数</h3>${field('观测高度 z', inputUnit('meteoHeight', c.meteo.z, 'm', 'type="number" min="0" step="0.1"'))}<div class="notice">纬度和经度在“场景输入 → 地理与时间”中设置。</div></div>
@@ -3350,7 +3410,7 @@ function bindInspector() {
   }
 
   // 大气 LUT 参数：水汽 0.5–5 cm、能见度 10–50 km 限幅；开关同时启用/禁用其余输入框。
-  const atmosphere = c.atmosphere || (c.atmosphere = { enabled: false, model: 'midlatitude-summer', waterVapor: 2, aerosol: 'rural', visibility: 23, lutFile: 'assets/atmosphere/simple_modtran_lut.csv' })
+  const atmosphere = c.atmosphere || (c.atmosphere = { enabled: false, model: 'midlatitude-summer', waterVapor: 2, aerosol: 'rural', visibility: 23, lutFile: 'assets/atmosphere/simple_modtran_lut.bin' })
   const atmosphereSwitch = $('#atmosphereSwitch')
   atmosphereSwitch?.addEventListener('click', () => {
     atmosphere.enabled = !atmosphere.enabled
@@ -3364,9 +3424,10 @@ function bindInspector() {
     refreshFromState(false)
   })
   bindValue('atmosphereModel', (value) => atmosphere.model = value, String)
-  bindValue('atmosphereWaterVapor', (value) => atmosphere.waterVapor = Math.max(0.5, Math.min(5, value)), (value) => Math.max(0.5, Math.min(5, Number(value) || 2)))
+  // 2026-12-15：水汽 / 能见度限幅取共用 clampAtmosphereValue（与服务端、像元侧同值）。
+  bindValue('atmosphereWaterVapor', (value) => atmosphere.waterVapor = clampAtmosphereValue('waterVapor', value), (value) => clampAtmosphereValue('waterVapor', value))
   bindValue('atmosphereAerosol', (value) => atmosphere.aerosol = value, String)
-  bindValue('atmosphereVisibility', (value) => atmosphere.visibility = Math.max(10, Math.min(50, value)), (value) => Math.max(10, Math.min(50, Number(value) || 23)))
+  bindValue('atmosphereVisibility', (value) => atmosphere.visibility = clampAtmosphereValue('visibility', value), (value) => clampAtmosphereValue('visibility', value))
   // 背景属性：光谱/温度/物化绑定、镜面反射开关与 Hapke 角度效应强度（0–1，关闭时写 0）。
   const background = c.scene.background || (c.scene.background = {})
   const bindBackground = (id, key) => $(`#${id}`)?.addEventListener('change', (event) => {
@@ -3456,7 +3517,13 @@ function bindInspector() {
   const bindSensorPosition = (id, key) => $(`#${id}`)?.addEventListener('change', (event) => {
     const value = finiteInputNumber(event.target)
     if (value === null) { event.target.value = String(c.sensor[key] ?? ''); return }
-    c.sensor[key] = value
+    // C1-9：传感器高度（中心投影相机/巡航高度）不能 ≤ 0；夹到与巡航目标高度相同的下限 0.01 m 并提示。
+    if (key === 'height' && !(value > 0)) {
+      addLog(`传感器高度须大于 0 m，输入 ${value} 已改为 0.01 m`, 'warning')
+      toast('传感器高度已调整', `输入 ${value} m 无效，已改为 0.01 m`, 'warning')
+      c.sensor[key] = 0.01
+      event.target.value = '0.01'
+    } else c.sensor[key] = value
     syncProjectText()
     refreshFromState(false)
     renderInspector()
@@ -3653,7 +3720,7 @@ function loadXml(result, confirm = true, { startup = false } = {}) {
     // 步骤 3：清纹理缓存，一次性替换 state 中与工程相关的字段（工程代数 +1），并切换到工程记录的模式。
     invalidateTextureCaches()
     state.projectGeneration += 1
-    Object.assign(state, { inputPath: result.path, xmlText: result.content, xmlDirty: false, xmlManualEdit: false, project, projectPath: result.projectPath || '', config, outputDir: config.outDir || result.path.replace(/[\\/][^\\/]+$/, '') , selectedObjectIndex: -1, editingObjectIndex: -1, editingAttributeIndex: -1 })
+    Object.assign(state, { inputPath: result.path, xmlText: result.content, xmlDirty: false, xmlManualEdit: false, inspectorEditsPending: false, project, projectPath: result.projectPath || '', config, outputDir: config.outDir || result.path.replace(/[\\/][^\\/]+$/, '') , selectedObjectIndex: -1, editingObjectIndex: -1, editingAttributeIndex: -1 })
     api.setProjectContext(result.path)
     clearProjectDraft()
     selectMode(projectMode)
@@ -3836,6 +3903,20 @@ async function saveXml(fromProject = false) {
   const active = document.activeElement
   if (active && active !== document.body && active.closest?.('#inspectorContent')) active.blur()
   flushProjectTextSync()
+  // C1-1：JSON 抽屉手工编辑与检查器修改并存时，先让用户明确以哪一边为准；取消则不保存。
+  if (!fromProject && !(await resolveManualEditConflict('保存'))) {
+    state.lastSaveError = new Error('已取消保存')
+    return false
+  }
+  // C1-1：fromProject 的调用方（导入、各对话框）已按界面配置修改，只能以 state.config 保存，
+  //   JSON 抽屉里未应用的手工文本会被覆盖——先确认，不再无提示丢弃；取消则本次操作不保存（调用方回滚）。
+  if (fromProject && state.xmlManualEdit) {
+    if (!window.confirm('JSON 抽屉中有未应用的手工编辑。本次操作需要按当前界面配置保存工程，这些手工编辑将被丢弃。是否继续？\n选择“取消”则本次操作不保存。')) {
+      state.lastSaveError = new Error('已取消保存：JSON 抽屉中有未应用的手工编辑，请先应用或放弃后再试')
+      return false
+    }
+    addLog('JSON 抽屉中未应用的手工编辑已被丢弃（按界面配置保存）', 'warning')
+  }
   // 步骤 2：记录 projectGeneration / editRevision 等快照，保存期间据此检测工程切换或后续编辑。
   const generation = state.projectGeneration
   const revision = state.editRevision
@@ -3849,18 +3930,16 @@ async function saveXml(fromProject = false) {
     // Inspector/dialog handlers hold a reference to state.config, so only text
     // typed into the JSON editor may replace it with a newly parsed object.
     const manualEdit = !fromProject && (state.xmlManualEdit || !state.config)
-    const sourceConfig = manualEdit ? ensureMaterialPresets(parseXml(savedText, savedMode)) : state.config
+    // 步骤 3：对配置与工程做深拷贝后提交后端，避免保存过程中被界面修改（C1-8：与另存为共用 projectSnapshotForSave）。
+    const { manualProject, sourceConfig, config, project } = projectSnapshotForSave(savedText, manualEdit, savedMode)
     const replaced = sourceConfig !== state.config
-    // 步骤 3：对配置与工程做深拷贝后提交后端，避免保存过程中被界面修改。
-    const config = structuredClone(sourceConfig)
-    const project = structuredClone(state.project)
-    if (fromProject) await ensureDemInfo(config, savedInputPath)
+    if (fromProject) {
+      try { await ensureDemInfo(config, savedInputPath) } catch (error) {
+        addLog(`DEM 元数据读取失败（不影响保存）：${error.message}`, 'warning')
+      }
+    }
     // null means superseded: callers must skip both refresh and failure rollback.
     if (!isCurrent() || state.editRevision !== revision) return null
-    if (project) {
-      project.configuration = config
-      project.mode = savedMode
-    }
     // 步骤 4：写盘；之后按快照是否仍有效，决定更新 state、保持“未保存”标记，还是只写日志。
     const result = await api.saveXml({ path: savedInputPath, content: savedText, project })
     if (!result?.path) return isCurrent() ? false : null
@@ -3881,10 +3960,12 @@ async function saveXml(fromProject = false) {
     state.inputPath = result.path
     api.setProjectContext(result.path)
     state.project = result.project || project
+    if (manualProject && state.project?.mode && state.project.mode !== state.mode) selectMode(state.project.mode)
     state.projectPath = result.projectPath || state.projectPath
     state.xmlText = result.content || state.xmlText
     state.xmlDirty = false
     state.xmlManualEdit = false
+    state.inspectorEditsPending = false
     clearProjectDraft()
     $('#xmlEditor').value = state.xmlText
     $('#unsavedMark').hidden = true; $('#xmlStatus').textContent = result.path; $('#projectName').textContent = state.project?.name || fileName(result.path)
@@ -3990,14 +4071,16 @@ function populationFromValues(countValue, densityValue, area, basis) {
 function defaultDistribution(item = {}) {
   const sceneX = Math.max(1, finiteNumber(state.config?.scene?.x, 60))
   const sceneY = Math.max(1, finiteNumber(state.config?.scene?.y, 60))
+  const sceneOffsetX = finiteNumber(state.config?.scene?.offsetX, 0)
+  const sceneOffsetZ = finiteNumber(state.config?.scene?.offsetZ, 0)
   const vegetation = item.type === 'Vegetation' || !item.type
   const density = 200
   const count = Math.max(1, Math.min(MAX_DISTRIBUTION_INSTANCES, Math.round(sceneX * sceneY * density / SQUARE_METERS_PER_HECTARE)))
   return {
     mode: 'random', basis: 'density', count, density, densityUnit: 'hectare',
     rows: 4, columns: 6,
-    minX: 0, maxX: sceneX,
-    minY: 0, maxY: sceneY,
+    minX: sceneOffsetX, maxX: sceneOffsetX + sceneX,
+    minY: sceneOffsetZ, maxY: sceneOffsetZ + sceneY,
     seed: 1, scaleMin: vegetation ? .85 : 1, scaleMax: vegetation ? 1.15 : 1,
     z: 0, offsetX: 0, offsetY: 0, offsetZ: 0, points: ''
   }
@@ -5140,8 +5223,9 @@ function setMediumDefaults(kind) {
   form.elements.geometrySizeX.value = fog ? state.config.scene.x : 25
   form.elements.geometrySizeY.value = fog ? state.config.scene.y : 25
   form.elements.geometrySizeZ.value = fog ? Math.max(5, state.config.scene.height) : 10
-  form.elements.mediumPositionX.value = state.config.scene.x / 2
-  form.elements.mediumPositionY.value = state.config.scene.y / 2
+  // C1-4：中心按场景范围 [offset, offset+尺寸] 计算（与 defaultDistribution 一致：X 加 offsetX，Y 加 offsetZ）。
+  form.elements.mediumPositionX.value = finiteNumber(state.config.scene.offsetX, 0) + state.config.scene.x / 2
+  form.elements.mediumPositionY.value = finiteNumber(state.config.scene.offsetZ, 0) + state.config.scene.y / 2
   form.elements.mediumPositionZ.value = 0
   form.elements.mediumExtinction.value = fog ? 0.08 : 1.2
   form.elements.mediumScatteringAlbedo.value = fog ? 0.95 : 0.72
@@ -5161,8 +5245,9 @@ function setWaterDefaults() {
   form.elements.geometrySizeY.value = 0.01
   form.elements.geometrySizeZ.value = Math.max(1, Number(state.config?.scene?.y) || 60)
   form.elements.geometryDetail.value = 2
-  form.elements.waterPositionX.value = Math.max(1, Number(state.config?.scene?.x) || 60) / 2
-  form.elements.waterPositionY.value = Math.max(1, Number(state.config?.scene?.y) || 60) / 2
+  // C1-4：水面中心计入场景偏移（与 defaultDistribution 一致：X 加 offsetX，Y 加 offsetZ）。
+  form.elements.waterPositionX.value = finiteNumber(state.config?.scene?.offsetX, 0) + Math.max(1, Number(state.config?.scene?.x) || 60) / 2
+  form.elements.waterPositionY.value = finiteNumber(state.config?.scene?.offsetZ, 0) + Math.max(1, Number(state.config?.scene?.y) || 60) / 2
   form.elements.waterPositionZ.value = 0.01
   form.elements.waterOffsetX.value = 0
   form.elements.waterOffsetY.value = 0
@@ -5525,41 +5610,63 @@ function upsertByName(list, value) {
 // 说明：各类型分别取对应字段并做下限/范围限幅（如薄膜面热容 ≥1、水体蒸发系数限 0–1、
 // 折射率 ≥1）；默认分支为土壤/建筑/船舶/载具的固体热参数，可附加墙体模式、船体和座舱参数；
 // 最后过滤掉非有限数值，避免缺失字段被序列化成 null。
+// 空字符串转为 NaN，配合末尾非有限过滤避免清空的数值框被 Number("") 静默写成 0（如 0 K 温度、0 热容）。
+const optionalFormNumber = (value) => {
+  const text = String(value ?? '').trim()
+  return text === '' ? NaN : Number(text)
+}
+const requiredFormNumber = (value, fallback) => {
+  const parsed = optionalFormNumber(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
 function physicalFromForm(values, type) {
   let params
+  const numOpt = optionalFormNumber
   if (type === 'Photovoltaic') {
-    params = Object.fromEntries(['eta25','gamma','bifaciality','heatCapacityPerArea','convectiveScale'].map(k=>[k,Number(values['pv_'+k])]))
+    params = Object.fromEntries(['eta25','gamma','bifaciality','heatCapacityPerArea','convectiveScale'].map(k=>[k,numOpt(values['pv_'+k])]))
   } else if (type === 'Membrane') {
     params = {
-      heatCapacityPerArea: Math.max(1, Number(values.membraneHeatCapacityPerArea) || 800),
-      convectiveScale: Math.max(0.1, Number(values.membraneConvectiveScale) || 1)
+      heatCapacityPerArea: Math.max(1, requiredFormNumber(values.membraneHeatCapacityPerArea, 800)),
+      convectiveScale: Math.max(0.1, requiredFormNumber(values.membraneConvectiveScale, 1))
     }
   } else if (type === 'Wood') {
+    const cs = numOpt(values.soilCs), rhos = numOpt(values.soilRhos), lambdas = numOpt(values.soilLambdas), conv = numOpt(values.woodConvectiveScale)
     params = {
-      rss: 1000000000, cs: Math.max(1, Number(values.soilCs)), rhos: Math.max(1, Number(values.soilRhos)),
-      lambdas: Math.max(0.001, Number(values.soilLambdas)), Tsoil: Number(values.soilTsoil), SMC: 0, Satwater: 0,
-      convectiveScale: Math.max(0.1, Number(values.woodConvectiveScale))
+      rss: 1000000000,
+      ...(Number.isFinite(cs) ? { cs: Math.max(1, cs) } : {}),
+      ...(Number.isFinite(rhos) ? { rhos: Math.max(1, rhos) } : {}),
+      ...(Number.isFinite(lambdas) ? { lambdas: Math.max(0.001, lambdas) } : {}),
+      Tsoil: numOpt(values.soilTsoil), SMC: 0, Satwater: 0,
+      ...(Number.isFinite(conv) ? { convectiveScale: Math.max(0.1, conv) } : {})
     }
   } else if (type === 'Vegetation') {
     params = {
-      Vcmax: Number(values.bioVcmax), m: Number(values.bioM), BallBerry: Number(values.bioBallBerry), Type: Number(values.bioType),
-      kV: Number(values.bioKV), Rdparam: Number(values.bioRdparam), Tparam: values.bioTparam, Tyear: Number(values.bioTyear),
-      beta: Number(values.bioBeta), kNPQs: Number(values.bioKNPQs), qLs: Number(values.bioQLs),
-      stressfactor: Number(values.bioStressfactor), Tcor: Number(values.bioTcor)
+      Vcmax: numOpt(values.bioVcmax), m: numOpt(values.bioM), BallBerry: numOpt(values.bioBallBerry), Type: numOpt(values.bioType),
+      kV: numOpt(values.bioKV), Rdparam: numOpt(values.bioRdparam), Tparam: values.bioTparam, Tyear: numOpt(values.bioTyear),
+      beta: numOpt(values.bioBeta), kNPQs: numOpt(values.bioKNPQs), qLs: numOpt(values.bioQLs),
+      stressfactor: numOpt(values.bioStressfactor), Tcor: numOpt(values.bioTcor)
     }
   } else if (type === 'Water') {
+    const rss = numOpt(values.waterRss), hc = numOpt(values.waterHeatCapacity), depth = numOpt(values.waterMixingDepth)
+    const evap = numOpt(values.waterEvaporationCoefficient), nRef = numOpt(values.waterRefractiveIndex)
+    const slope = numOpt(values.waterSlopeVariance), diff = numOpt(values.waterDiffuseFraction)
     params = {
-      rss: Math.max(0, Number(values.waterRss)), heatCapacity: Math.max(1, Number(values.waterHeatCapacity)),
-      mixingDepth: Math.max(0.01, Number(values.waterMixingDepth)), evaporationCoefficient: Math.max(0, Math.min(1, Number(values.waterEvaporationCoefficient))),
-      brdfModel: Number(values.waterBrdfModel) === 1 ? 1 : 0, refractiveIndex: Math.max(1, Number(values.waterRefractiveIndex)),
-      slopeVariance: Math.max(0, Number(values.waterSlopeVariance)), diffuseFraction: Math.max(0, Math.min(1, Number(values.waterDiffuseFraction)))
+      ...(Number.isFinite(rss) ? { rss: Math.max(0, rss) } : {}),
+      ...(Number.isFinite(hc) ? { heatCapacity: Math.max(1, hc) } : {}),
+      ...(Number.isFinite(depth) ? { mixingDepth: Math.max(0.01, depth) } : {}),
+      ...(Number.isFinite(evap) ? { evaporationCoefficient: Math.max(0, Math.min(1, evap)) } : {}),
+      brdfModel: Number(values.waterBrdfModel) === 1 ? 1 : 0,
+      ...(Number.isFinite(nRef) ? { refractiveIndex: Math.max(1, nRef) } : {}),
+      ...(Number.isFinite(slope) ? { slopeVariance: Math.max(0, slope) } : {}),
+      ...(Number.isFinite(diff) ? { diffuseFraction: Math.max(0, Math.min(1, diff)) } : {})
     }
     if (values.waterInitialMode === 'dailyMeanAir' || values.waterInitialMode === 'fixed') params.initialTemperatureMode = values.waterInitialMode
-    if (values.waterInitialMode === 'fixed') params.initialTemperature = Number(values.waterInitialTemperature)
+    if (values.waterInitialMode === 'fixed') params.initialTemperature = numOpt(values.waterInitialTemperature)
   } else {
     params = {
-      rss: Number(values.soilRss), cs: Number(values.soilCs), rhos: Number(values.soilRhos),
-      lambdas: Number(values.soilLambdas), Tsoil: Number(values.soilTsoil), SMC: Number(values.soilSMC), Satwater: Number(values.soilSatwater)
+      rss: numOpt(values.soilRss), cs: numOpt(values.soilCs), rhos: numOpt(values.soilRhos),
+      lambdas: numOpt(values.soilLambdas), Tsoil: numOpt(values.soilTsoil), SMC: numOpt(values.soilSMC), Satwater: numOpt(values.soilSatwater)
     }
     // 2026-12-08 公式统一：土壤写阻抗 / 热物性方法（sellers|constant、johansen|constant）；其余固体写 DOE-2 R_f 与附加对流倍率。
     // 2026-12-09 方法选项（决定 #8–#10）：键名 soilResistanceMethod / soilThermalMethod；不再写逐材质 method（统一为 control.soilHeatMethod）。
@@ -5570,8 +5677,8 @@ function physicalFromForm(values, type) {
     if (values.exchangeConvectiveScale !== undefined && String(values.exchangeConvectiveScale).trim() !== '')
       params.convectiveScale = Math.max(0.1, Number(values.exchangeConvectiveScale) || 1)
     if (values.wallMode === 'wall') Object.assign(params, {
-      wallMode: 'wall', thickness: Number(values.wallThickness), indoorTemperature: Number(values.indoorTemperature),
-      indoorHeatTransferCoefficient: Number(values.indoorHeatTransferCoefficient)
+      wallMode: 'wall', thickness: numOpt(values.wallThickness), indoorTemperature: numOpt(values.indoorTemperature),
+      indoorHeatTransferCoefficient: numOpt(values.indoorHeatTransferCoefficient)
     })
     else if (values.wallMode === 'shell') params.wallMode = 'shell'
     if (values.wallMode === 'wall' && String(values.wallLayers || '').trim()) params.layers = parseWallLayers(values.wallLayers)
@@ -5920,25 +6027,46 @@ function presetFromForm(values) {
     }
     return {
       list: state.config.spectra,
-      item: { name, label, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance, refTir: Number(values.refTir), refTirWet: optionalTirReflectance(values.refTirWet), tauTir: Number(values.tauTir), openness: Number(values.openness) || 0, previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, existing?.specular), ...surfaceTextures, params: spectrumParamsFromValues(values, existing?.params) }
+      item: {
+        name, label, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance,
+        refTir: requiredFormNumber(values.refTir, existing?.refTir ?? tirReflectanceFallback(values.spectralModel)),
+        refTirWet: optionalTirReflectance(values.refTirWet),
+        tauTir: requiredFormNumber(values.tauTir, existing?.tauTir ?? SCENE_FALLBACKS.tirTransmittance),
+        openness: requiredFormNumber(values.openness, existing?.openness ?? 0),
+        previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, existing?.specular), ...surfaceTextures, params: spectrumParamsFromValues(values, existing?.params)
+      }
     }
   }
   if (kind === 'thermal') {
-    return { list: state.config.thermals, item: { name, label, sunlitTemperature: Number(values.sunlitTemperature), shadedTemperature: Number(values.shadedTemperature) } }
+    return {
+      list: state.config.thermals,
+      item: {
+        name, label,
+        sunlitTemperature: requiredFormNumber(values.sunlitTemperature, existing?.sunlitTemperature ?? 305),
+        shadedTemperature: requiredFormNumber(values.shadedTemperature, existing?.shadedTemperature ?? 295)
+      }
+    }
   }
   if (kind === 'canopy') {
+    const canopyDefaults = { ...createMaterialPresets().canopies[0], ...(existing || {}) }
     return {
       list: state.config.canopies,
       item: {
         name, label,
         structureType: ['canopy', 'rigid', 'fire', 'fog'].includes(values.structureType) ? values.structureType : 'canopy',
-        lai: Number(values.lai), density: Number(values.density), hc: Number(values.hc), G: Number(values.G),
-        LIDFa: Number(values.LIDFa), LIDFb: Number(values.LIDFb), hspot: Number(values.hspot), leafwidth: Number(values.leafwidth),
-        extinction: Math.max(0, Number(values.extinction) || 0),
-        scatteringAlbedo: Math.max(0, Math.min(1, Number(values.scatteringAlbedo) || 0)),
-        asymmetry: Math.max(-0.99, Math.min(0.99, Number(values.asymmetry) || 0)),
-        emissionScale: Math.max(0, Number(values.emissionScale) || 0),
-        fixedTemperature: Math.max(0, Number(values.fixedTemperature) || 0)
+        lai: requiredFormNumber(values.lai, canopyDefaults.lai),
+        density: requiredFormNumber(values.density, canopyDefaults.density),
+        hc: requiredFormNumber(values.hc, canopyDefaults.hc),
+        G: requiredFormNumber(values.G, canopyDefaults.G),
+        LIDFa: requiredFormNumber(values.LIDFa, canopyDefaults.LIDFa),
+        LIDFb: requiredFormNumber(values.LIDFb, canopyDefaults.LIDFb),
+        hspot: requiredFormNumber(values.hspot, canopyDefaults.hspot),
+        leafwidth: requiredFormNumber(values.leafwidth, canopyDefaults.leafwidth),
+        extinction: Math.max(0, requiredFormNumber(values.extinction, canopyDefaults.extinction ?? 0)),
+        scatteringAlbedo: Math.max(0, Math.min(1, requiredFormNumber(values.scatteringAlbedo, canopyDefaults.scatteringAlbedo ?? 0))),
+        asymmetry: Math.max(-0.99, Math.min(0.99, requiredFormNumber(values.asymmetry, canopyDefaults.asymmetry ?? 0))),
+        emissionScale: Math.max(0, requiredFormNumber(values.emissionScale, canopyDefaults.emissionScale ?? 0)),
+        fixedTemperature: Math.max(0, requiredFormNumber(values.fixedTemperature, canopyDefaults.fixedTemperature ?? 0))
       }
     }
   }
@@ -6033,8 +6161,21 @@ async function saveImportedObject(event) {
     // 步骤 5：由表单构造新的光谱/热学/物理预设，并记录预设列表快照供失败回滚；
     // 只有某一行选了“新建”时才把对应预设写入工程配置（upsertByName）。
     stage = '校验 Mesh 属性映射'
-    const spectrum = { name: values.spectralName, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance, refTir: Number(values.refTir), refTirWet: optionalTirReflectance(values.refTirWet), tauTir: Number(values.tauTir), openness: Number(values.openness) || 0, previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, state.config.spectra.find(entry => entry.name === values.spectralName)?.specular), params: values.spectralModel === 'Liberty' ? spectrumParamsFromValues(values) : { Cab: values.paramCab, Cw: values.paramCw, Cdm: values.paramCdm, Cs: values.paramCs, N: values.paramN, SMC: values.paramSMC, BSMBrightness: values.paramBSMBrightness, BSMlat: values.paramBSMlat, BSMlon: values.paramBSMlon } }
-    const thermal = { name: values.thermalName, sunlitTemperature: Number(values.sunlitTemperature), shadedTemperature: Number(values.shadedTemperature) }
+    // C1-6：refTir/tauTir/温度不再用 Number()（清空的框会变成 0，温度即 0 K）；与预设对话框 presetFromForm
+    //   同样用 requiredFormNumber：空/非数值回落到同名已有预设或缺省值，并记 warning 说明采用了哪个值。
+    const existingSpectrum = state.config.spectra.find(entry => entry.name === values.spectralName)
+    const existingThermal = state.config.thermals.find(entry => entry.name === values.thermalName)
+    // 只有某行选了“新建”时新预设才写入工程，此时才提示缺省回落（避免对未使用的字段误报）。
+    const usesNewSpectrum = $$('.mesh-spectrum').some((select) => select.value === '__new__')
+    const usesNewThermal = $$('.mesh-thermal').some((select) => select.value === '__new__')
+    const formNumberOrDefault = (key, label, fallback, used) => {
+      const parsed = optionalFormNumber(values[key])
+      if (Number.isFinite(parsed)) return parsed
+      if (used) addLog(`${label}为空或无效，已按缺省值 ${fallback} 写入`, 'warning')
+      return fallback
+    }
+    const spectrum = { name: values.spectralName, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance, refTir: formNumberOrDefault('refTir', '热红外反射率', existingSpectrum?.refTir ?? tirReflectanceFallback(values.spectralModel), usesNewSpectrum), refTirWet: optionalTirReflectance(values.refTirWet), tauTir: formNumberOrDefault('tauTir', '热红外透射率', existingSpectrum?.tauTir ?? SCENE_FALLBACKS.tirTransmittance, usesNewSpectrum), openness: Number(values.openness) || 0, previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, existingSpectrum?.specular), params: values.spectralModel === 'Liberty' ? spectrumParamsFromValues(values) : { Cab: values.paramCab, Cw: values.paramCw, Cdm: values.paramCdm, Cs: values.paramCs, N: values.paramN, SMC: values.paramSMC, BSMBrightness: values.paramBSMBrightness, BSMlat: values.paramBSMlat, BSMlon: values.paramBSMlon } }
+    const thermal = { name: values.thermalName, sunlitTemperature: formNumberOrDefault('sunlitTemperature', '光照面温度', existingThermal?.sunlitTemperature ?? 305, usesNewThermal), shadedTemperature: formNumberOrDefault('shadedTemperature', '阴影面温度', existingThermal?.shadedTemperature ?? 295, usesNewThermal) }
     const spectralSelections = $$('.mesh-spectrum'), thermalSelections = $$('.mesh-thermal')
     const physicalSelections = $$('.mesh-physical'), canopySelections = $$('.mesh-canopy')
     const physicalType = physicalTypeForObject(values.objectType)
@@ -6538,10 +6679,13 @@ async function checkRunInputs() {
   const specular = meshSpecularRunError(state.mode, state.config)
   const { errors } = validateProject({ ...state.project, mode: state.mode, configuration: state.config })
   if (specular) errors.unshift(specular)
+  // C1-9：validateProject 对中心投影高度 ≤ 0 只给 warning（不阻断打开/保存）；运行前在此阻断。
+  const sensorHeightIssue = perspectiveSensorHeightError(state.config?.sensor)
+  if (sensorHeightIssue) errors.push(sensorHeightIssue)
   if (!errors.length) return true
   const issue = errors[0]
   let panel = ''
-  if (/分辨率|波段|观测角/.test(issue)) panel = 'sensor'
+  if (/分辨率|波段|观测角|传感器高度/.test(issue)) panel = 'sensor'
   else if (/地形水热/.test(issue)) panel = 'shared-dem'
   else if (/场景尺寸|场景 XYZ|体素尺寸/.test(issue)) panel = 'scene'
   else if (/未收敛/.test(issue)) panel = 'simulation'
@@ -6896,7 +7040,12 @@ function handleSimulationEvent(event) {
     const message = normalizedEngineLog(complete)
     if (message) addLog(message)
   }
-  else if (event.type === 'stderr' || event.type === 'error') addLog(event.text, 'error')
+  else if (event.type === 'stderr') {
+    const lines = String(event.text || '').split(/\r?\n/).filter((line) => line.trim())
+    const isWarningOnly = lines.length > 0 && lines.every((line) => /^\s*(?:stream-engine:\s*warning:|warning:|警告[:：]|\[warn(?:ing)?\])/i.test(line))
+    addLog(event.text, isWarningOnly ? 'warning' : 'error')
+  }
+  else if (event.type === 'error') addLog(event.text, 'error')
   else if (event.type === 'closed') {
     // 不是本界面正在跟踪的那次运行（例如刷新页面前启动、或另一个窗口启动的旧运行）：只记日志，
     // 不改输出目录、不打开结果、不改运行状态（2026-12-05；原先会把输出目录改成旧工程的）。
@@ -8961,7 +9110,10 @@ function selectMode(mode, announce = false) {
   if (announce) {
     remapGpuIndex(previousMode, mode)
     if (!state.running) setRunning(false)
-    if (state.project) { markXmlDirty(); $('#unsavedMark').hidden = false }
+    if (state.project) {
+      // C1-1：syncProjectText 自己处理 JSON 抽屉手工编辑（不覆盖文本，记为待定的检查器修改）。
+      syncProjectText()
+    }
     addLog(converted ? `面元场景已接入${solverName(mode)}，体元大小 ${Number(state.config?.scene?.voxel) || 1} m` : `计算模式切换为 ${solverName(mode)}`)
     if (converted) toast('面元 → 体元通道已启用', 'OBJ、材质和位置保持不变，运行时生成稀疏体元')
     if (state.project) followQualityPresetMode()
@@ -9108,14 +9260,31 @@ function applyLayout() {
           text: facetReady
             ? t('用逐节点的叶片/地面类别均值观测（温度、潜热、显热、净辐射、表面热通量）估计全场景的叶片与土壤参数缩放系数。每次迭代运行一次 FacetEB 并由引擎给出切线导数；结果含后验不确定度。')
             : facetInversion
-              ? t('三维场景的反演目前支持 FacetEB（面元能量平衡）：请在左栏选择面元能量平衡模型后再进行。')
-              : t('三维场景的这项操作还没有接入引擎，设置项接入后会出现在这里。左栏是这项操作的设置，与二维影像共用。现在需要的话，可以在二维影像中进行。'),
+              ? t('三维场景的参数反演当前支持 FacetEB（面元能量平衡），点击下方按钮即可切换为 FacetEB 并开始反演。')
+              : t('三维场景的这项操作尚未接入引擎；需要时可点击下方“在二维影像中进行”在遥感影像工作台中运行。'),
           subtitle: state.inputPath ? `${state.project?.name || ''}　${state.inputPath}` : t('三维场景（尚未打开工程）')
         })
+        const switchBtn = document.getElementById('swSwitchFacetEb')
+        if (switchBtn) {
+          switchBtn.hidden = !(facetInversion && !facetReady)
+          switchBtn.onclick = () => {
+            selectMode('eFacetEB', true)
+            applyLayout()
+          }
+        }
         const panel = document.getElementById('swScene3dPanel')
         if (panel) {
           panel.hidden = !facetReady
-          if (facetReady) renderFacetInversionPanel(panel, { getInputPath: () => state.inputPath, t, toast, beforeStart: saveBeforeFacetInversion })
+          if (facetReady) renderFacetInversionPanel(panel, {
+            getInputPath: () => state.inputPath, t, toast, beforeStart: saveBeforeFacetInversion,
+            openAnalysisProject: async (path) => {
+              if (!canOpenProject() || !confirmDiscardChanges('打开分析工程')) return
+              const opened = await api.openProject(path)
+              loadXml(opened, false)
+              setSceneOperation('simulate')
+              addLog(`已打开反演分析工程：${path}`, 'success')
+            }
+          })
         }
         mountViewport(host)
       } else {
@@ -9345,23 +9514,36 @@ async function saveProjectAs(event) {
   const submit = $('#saveAsForm button[type="submit"]')
   const values = Object.fromEntries(new FormData($('#saveAsForm')).entries())
   flushProjectTextSync()
+  // C1-1：与保存一致，手工编辑与检查器修改冲突时先让用户选以哪边为准；取消则不另存。
+  if (!(await resolveManualEditConflict('另存为'))) return
   const generation = state.projectGeneration
   const revision = state.editRevision
   const sourcePath = state.inputPath
   const isCurrent = () => state.projectGeneration === generation && state.inputPath === sourcePath
   try {
     submit.disabled = true
-    const config = structuredClone(state.xmlManualEdit || !state.config ? ensureMaterialPresets(parseXml(state.xmlText, state.mode)) : state.config)
-    const project = structuredClone(state.project)
-    project.configuration = config
-    project.mode = state.mode
-    await ensureDemInfo(config, sourcePath)
+    // C1-8：与 saveXml 共用 projectSnapshotForSave——手工编辑时整份采用 JSON 文本（含顶层字段与手工 mode），
+    //   不再只取 configuration 并强制 mode = state.mode。
+    const { config, project } = projectSnapshotForSave(state.xmlText, state.xmlManualEdit || !state.config, state.mode)
+    if (!project) throw new Error('当前没有可另存的工程')
+    // C1-7：DEM 元数据只是补充信息，读取失败不应让另存为失败（与 saveXml(true) 一致）。
+    try { await ensureDemInfo(config, sourcePath) } catch (error) {
+      addLog(`DEM 元数据读取失败（不影响保存）：${error.message}`, 'warning')
+    }
     if (!isCurrent()) return
     const result = await api.saveProjectAs({ ...values, sourcePath, project })
     if (!isCurrent() || state.editRevision !== revision) { addLog(`提交时的工程已另存为：${result.projectDir}；当前工程或后续修改保持不变`, 'warning'); reportUsdSave(result.usd); return }
     appStorage.setItem('streamStudioProjectDirectory', values.directory)
     hideSaveAsDialog()
-    loadXml(result)
+    // C1-3：新工程已写盘，当前内容即已保存到新位置，直接切换过去，不再弹“放弃未保存修改”确认
+    //   （此前选“取消”会留在旧工程却仍提示“工程已另存为”）。
+    loadXml(result, false)
+    if (!sameProjectPath(state.inputPath, result.path)) {
+      // 运行中等原因未能切换：新工程已在磁盘上，但界面仍是旧工程，如实提示。
+      addLog(`工程已另存为：${result.projectDir}；但界面未切换到新工程，当前仍编辑原工程`, 'warning')
+      reportUsdSave(result.usd)
+      return
+    }
     addLog(`工程已另存为：${result.projectDir}`, 'success')
     reportUsdSave(result.usd)
     toast('另存为成功', result.project.name)
@@ -9836,12 +10018,19 @@ $('#resultRefreshBtn').addEventListener('click', async () => { try { await refre
 $('#resultFolderBtn').addEventListener('click', async () => { try { await api.openPath(state.resultDirectoryOverride || state.outputDir) } catch (error) { toast('无法打开输出目录', error.message, 'error') } })
 $('#clearLogBtn').addEventListener('click', () => { $('#consoleOutput').innerHTML = ''; state.logCount = 0; $('#logCount').textContent = '0' })
 // project.json 编辑抽屉：手动编辑后标记未保存并置 xmlManualEdit 标志；点击遮罩关闭。
-$('#xmlBtn').addEventListener('click', () => { $('#xmlDrawer').hidden = false }); $('#closeXmlBtn').addEventListener('click', () => { $('#xmlDrawer').hidden = true })
-$('#xmlDrawer').addEventListener('click', (event) => { if (event.target === $('#xmlDrawer')) $('#xmlDrawer').hidden = true })
+const closeXmlDrawer = () => {
+  $('#xmlDrawer').hidden = true
+  if (state.xmlManualEdit) {
+    toast('JSON 修改尚未应用', '如需生效请点击“应用”或按 Ctrl+S 保存；之后在检查器中的修改不会覆盖未应用的 JSON 文本，保存时会询问以哪一边为准', 'warning')
+  }
+}
+$('#xmlBtn').addEventListener('click', () => { $('#xmlDrawer').hidden = false }); $('#closeXmlBtn').addEventListener('click', closeXmlDrawer)
+$('#xmlDrawer').addEventListener('click', (event) => { if (event.target === $('#xmlDrawer')) closeXmlDrawer() })
 $('#xmlEditor').addEventListener('input', () => { state.xmlText = $('#xmlEditor').value; markXmlDirty(); state.xmlManualEdit = true; $('#unsavedMark').hidden = false; $('#xmlStatus').textContent = '有未保存的修改' })
 // 应用手动编辑：解析 project.json → 替换 state.project/config → 保存成功后刷新场景与检查器；
 //   解析失败提示“JSON 格式错误”。
-$('#applyXmlBtn').addEventListener('click', async () => { try { const project = parseProjectJson(state.xmlText); const mode = project.mode; state.project = project; state.config = ensureMaterialPresets(project.configuration); state.xmlManualEdit = false; selectMode(mode); if (await saveXml()) { refreshFromState(); restoreActualScene(); renderInspector(); $('#xmlDrawer').hidden = true } } catch (error) { toast('JSON 格式错误', error.message, 'error') } })
+// C1-1：检查器另有未写入文本的修改时，“应用”会以 JSON 文本为准丢弃它们——先确认（取消则不应用）。
+$('#applyXmlBtn').addEventListener('click', async () => { try { if (state.xmlManualEdit && state.inspectorEditsPending && !window.confirm('检查器里有尚未写入 JSON 文本的修改，应用 JSON 文本将丢弃这些修改。是否继续？')) return; const project = parseProjectJson(state.xmlText); const mode = project.mode; state.project = project; state.config = ensureMaterialPresets(project.configuration); state.xmlManualEdit = false; state.inspectorEditsPending = false; selectMode(mode); if (await saveXml()) { refreshFromState(); restoreActualScene(); renderInspector(); $('#xmlDrawer').hidden = true } } catch (error) { toast('JSON 格式错误', error.message, 'error') } })
 // 全局快捷键：Ctrl/Cmd+S 保存，Ctrl/Cmd+Shift+S 另存为，F5 运行，F7 打开 STREAM 工作区；
 //   Esc 按固定优先级只关闭最上层的一个对话框/抽屉
 //   （scene-proxy → 参考图 → 参考 → 结果 → 对象属性 → 场景对象 → 材质 → 几何 → 预设 → 新建工程 → XML 抽屉）。
@@ -9865,7 +10054,7 @@ window.addEventListener('keydown', (event) => {
     event.preventDefault()
     chooseModelFamily(viewKind === '2d' ? familyOf(state.mode) : 'pixel')
   }
-  if (event.key === 'Escape') { if (!$('#sceneProxyDialog').hidden) hideSceneProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#xmlDrawer').hidden) $('#xmlDrawer').hidden = true }
+  if (event.key === 'Escape') { if (!$('#sceneProxyDialog').hidden) hideSceneProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#xmlDrawer').hidden) closeXmlDrawer() }
 })
 // 运行中每 250 ms 刷新一次进度/耗时显示。
 setInterval(() => { if (state.running) renderRunProgress() }, 250)

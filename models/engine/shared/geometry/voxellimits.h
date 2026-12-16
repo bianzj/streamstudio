@@ -1,8 +1,7 @@
 // ==========================================================================
 // 文件：voxellimits.h
 // 功能：体元模式（VoxelRT / VoxelEB）的规模上限检查。逐体元的 SSBO 经描述符绑定，单个缓冲不得超过
-//       GPU 的 maxStorageBufferRange（NVIDIA 为 4 GiB-1）；1D 派发的工作组数不得超过
-//       maxComputeWorkGroupCount[0]（规范下限 65535，即 64 体元/组时 4.19 M 体元）。
+//       GPU 的 maxStorageBufferRange；线性体元索引按设备 X/Z 工作组上限排成二维，保留 Y=1。
 //       此前超限是静默的（着色器越界访问/结果截断，或丢弃图像环境项）；现在一律抛出带体元数与上限的明确错误。
 // ==========================================================================
 #pragma once
@@ -10,6 +9,8 @@
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include "../io/engine_environment.h"
 #include <stdexcept>
 #include <string>
 
@@ -30,8 +31,10 @@ inline void requireStorageRange(VkPhysicalDevice physicalDevice, const char* mod
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(physicalDevice, &properties);
     const uint64_t limit = properties.limits.maxStorageBufferRange;
+    if (voxels <= limit / bytesPerVoxel) return;
+    if (voxels > UINT64_MAX / bytesPerVoxel)
+        throw std::runtime_error(std::string(model) + ": byte count overflow for " + bufferName);
     const uint64_t bytes = voxels * bytesPerVoxel;
-    if (bytes <= limit) return;
     throw std::runtime_error(std::string(model) + ": " + grouped(voxels) + " voxels need " + grouped(bytes)
         + " bytes for the " + bufferName + " buffer (" + std::to_string(bytesPerVoxel) + " B per voxel), above this GPU's "
         + "maxStorageBufferRange of " + grouped(limit) + " bytes (at most " + grouped(limit / bytesPerVoxel)
@@ -41,24 +44,49 @@ inline void requireStorageRange(VkPhysicalDevice physicalDevice, const char* mod
 // 32-bit element index of a per-voxel table with `entriesPerVoxel` entries (shader index arithmetic is uint).
 inline void requireIndex32(const char* model, const char* tableName, uint64_t voxels, uint64_t entriesPerVoxel)
 {
-    if (entriesPerVoxel == 0 || voxels * entriesPerVoxel <= UINT32_MAX) return;
+    if (entriesPerVoxel == 0 || voxels <= UINT32_MAX / entriesPerVoxel) return;
     throw std::runtime_error(std::string(model) + ": " + grouped(voxels) + " voxels x " + std::to_string(entriesPerVoxel)
         + " entries exceed the 32-bit index range (4,294,967,295) of the " + tableName + " table (at most "
         + grouped(UINT32_MAX / entriesPerVoxel) + " voxels). Reduce the scene size or use a larger voxel edge.");
 }
 
-// 1D dispatch of ceil(voxels / groupSize) work groups.
-inline void requireDispatch(VkPhysicalDevice physicalDevice, const char* model, uint64_t voxels, uint64_t groupSize)
+// X 方向连续、Z 方向分行。Y 固定为 1：VoxelRT 的 roundBarrier 依赖 WorkGroupID.y 恒为零。
+// 仅最后一行末尾有少量空线程，所有入口先用 voxelCount / fluidCellCount 检查下标。
+struct LinearGrid { uint32_t x, z; };
+inline LinearGrid linearGrid(uint64_t count, uint32_t width, uint32_t maxX, uint32_t maxZ)
 {
-    if (!physicalDevice) return;
+    if (!width || !maxX || !maxZ || count > UINT32_MAX)
+        throw std::runtime_error("Invalid Vulkan voxel dispatch dimensions");
+    if (!count) return {0, 1};
+    const uint64_t groups = (count + width - 1) / width;
+    const uint64_t z = (groups + maxX - 1) / maxX;
+    const uint64_t x = (groups + z - 1) / z;
+    if (z > maxZ || x * z * width > uint64_t(UINT32_MAX) + 1)
+        throw std::runtime_error("Voxel dispatch exceeds device X/Z limits or 32-bit shader indexing");
+    return {static_cast<uint32_t>(x), static_cast<uint32_t>(z)};
+}
+
+inline LinearGrid dispatchGrid(VkPhysicalDevice device, uint64_t count, uint32_t width)
+{
     VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(physicalDevice, &properties);
-    const uint64_t limit = properties.limits.maxComputeWorkGroupCount[0];
-    const uint64_t groups = (voxels + groupSize - 1) / groupSize;
-    if (groups <= limit) return;
-    throw std::runtime_error(std::string(model) + ": " + grouped(voxels) + " voxels need " + grouped(groups)
-        + " compute work groups of " + std::to_string(groupSize) + ", above this GPU's maxComputeWorkGroupCount[0] of "
-        + grouped(limit) + " (at most " + grouped(limit * groupSize) + " voxels). Reduce the scene size.");
+    if (!device) throw std::runtime_error("Missing Vulkan device for voxel dispatch");
+    vkGetPhysicalDeviceProperties(device, &properties);
+    auto maxX = properties.limits.maxComputeWorkGroupCount[0];
+    // 测试小场景跨行索引，只允许下调，不能越过设备上限。
+    if (const char* cap = stream_engine::environment("STREAM_ENGINE_VOXEL_GROUPS_X"); cap && *cap) {
+        char* end = nullptr;
+        const auto value = std::strtoull(cap, &end, 10);
+        if (!*end && value > 0 && value < maxX) maxX = static_cast<uint32_t>(value);
+    }
+    return linearGrid(count, width, maxX, properties.limits.maxComputeWorkGroupCount[2]);
+}
+inline void requireDispatch(VkPhysicalDevice device, const char* model, uint64_t count, uint32_t width)
+{
+    if (!device) return;
+    try { (void)dispatchGrid(device, count, width); }
+    catch (const std::runtime_error& e) {
+        throw std::runtime_error(std::string(model) + ": " + grouped(count) + " voxels: " + e.what());
+    }
 }
 
 // One device-memory allocation (vkAllocateMemory) must not exceed maxMemoryAllocationSize (0xffe00000 = 4,292,870,144 B

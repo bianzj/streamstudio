@@ -1,3 +1,6 @@
+#include <nlohmann/json.hpp>  // 2026-12-15：须先于定义同名宏的工程头文件（voxel_water_field.h 间接使用）
+#include "../shared/histream/vkcheck.h"
+#include "../shared/io/engine_environment.h"
 // ==========================================================================
 // 文件：voxeleb.cpp
 // 功能：VoxelEB 模式（体元能量平衡）的顶层流程实现：初始化、数据上传、逐时间节点求解与输出
@@ -36,11 +39,15 @@
 #include "voxeleb.h"
 #include "fluid_raster.h"
 #include "../shared/physics/atmosphere_lut.h"
+#include "../shared/physics/voxel_microwave.h"
 #include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一：共用公式库
 #include "../shared/histream/energy_output.h"
 #include "../shared/physics/shortwave_split.h"
 #include "../shared/geometry/voxelflags.h"
 #include "../shared/geometry/voxelmerge_stats.h"
+#include "voxel_water_field.h"  // 2026-12-15：逐体元土壤水柱（与原生 CPU 共用）
+#include "voxel_sensitivity.h"  // 2026-12-16：control.voxelSensitivity（与原生 CPU 共用）
+#include <chrono>
 
 namespace {
 
@@ -99,14 +106,14 @@ std::vector<std::string> voxelebBandNames(const std::vector<float>& waves,
 }
 
 void writeConvergenceDiagnostic(const VoxelebIO& io, const std::filesystem::path& directory,
-                                double maximum, stream_engine::EnergyConvergence convergence)
+                                double maximum, stream_engine::EnergyConvergence convergence, const char* backend = "vulkan")
 {
     using namespace stream_engine;
     const auto failed = io.energyFailedVoxelCount;
     const auto active = io.energyActiveVoxelCount;
     const auto path = directory / ("energy_balance_node=" + std::to_string(io.k_node) + ".json");
     const ProjectJson::Json summary{
-        {"schemaVersion", 1}, {"kind", "voxel-energy-balance-diagnostics"}, {"backend", "vulkan"},
+        {"schemaVersion", 1}, {"kind", "voxel-energy-balance-diagnostics"}, {"backend", backend},
         {"node", io.k_node}, {"julianTime", io.meteo.t}, {"temperatureIterations", io.energyIterations},
         {"budgetResidualToleranceWm2", 2.0}, {"budgetStatesOutsideTolerance", io.energyFinalUnconvergedStateCount},
         {"budgetResidualWithinTolerance", failed == 0}, {"failedUnits", failed}, {"totalUnits", active},
@@ -195,9 +202,47 @@ bool Voxeleb::upload(std::shared_ptr<FileIO> &fileio, std::shared_ptr<VoxelebIO>
     m_pGeometry->createGeometry(fileio,modelio);
 //    defineOPO(modelio);
     uploadMeteo(fileio,modelio);
+    // 2026-12-15：三维栅格参数（surface_raster.h，与原生 CPU 同一函数）：植被 LAI / 冠层高度写逐体元 leafDensity（建 GPU
+    //   缓冲之前）；土壤含水量在 buffer.cpp 写入 voxelAirs.soilMoisture，逐节点（有时间维时）与光谱变体在 beginSurfaceRasters。
+    modelio->surfaceRasters = histream::surface_raster::prepare(fileio->m_pVoxelebXml->scenexml.surfaceRastersJson,
+        fileio->m_pVoxelebXml->scenexml.background, *modelio,
+        histream::surface_raster::nodeTime(*modelio, modelio->startTimeNode), "VoxelEB");
     uploadAero(fileio, modelio);
+    reserveSoilSpectra(fileio, modelio);  // 2026-12-15：逐列土壤光谱变体行（须在 create 建光谱缓冲之前）
 
     return true;
+}
+
+// 2026-12-15：读一次水量配置（工程键 / 环境变量，与原生 CPU 同一入口），per-column 土壤光谱且背景为 BSM 时在
+//   spectrals / fixedSpectrals 末尾预留变体行（cpu_water_optics.h，与原生 CPU 同一函数）。失败只提示，回到 field-mean。
+void Voxeleb::reserveSoilSpectra(std::shared_ptr<FileIO>& fileio, std::shared_ptr<VoxelebIO>& modelio)
+{
+    m_soilSpectra.reset();
+    m_rasterSoilDone = false;
+    m_waterInput = std::make_shared<histream::voxeleb::CpuWaterInput>(
+        histream::voxeleb::CpuWaterInput::read(false, fileio->m_pVoxelebXml->scenexml.soilWaterJson));
+    // 2026-12-15：三维栅格参数的土壤含水量（不开 soilWater 时）同样按列取 BSM 变体行，饱和含水量取材质与栅格最大值的较大者。
+    const bool rasterSoil = !m_waterInput->enabled && modelio->surfaceRasters && modelio->surfaceRasters->soil();
+    if (rasterSoil) {
+        auto variants = std::make_shared<histream::water_optics::SoilSpectrumVariants>();
+        double saturation = modelio->surfaceRasters->soilMaximum();
+        const auto& mesh = *modelio->m_meshio;
+        if (!mesh.meshLinks.empty() && mesh.meshLinks[0].bioId >= 0 && size_t(mesh.meshLinks[0].bioId) < mesh.soilsets.size()) {
+            const float value = mesh.soilsets[mesh.meshLinks[0].bioId].SatWater;
+            saturation = std::max(saturation, double(value > 1.0f ? value * 0.01f : value));
+        }
+        if (variants->reserve(*fileio, *modelio, std::clamp(saturation, 0.05, 1.0), 0.01)) m_soilSpectra = variants;
+        else modelio->surfaceRasters->warn(std::string("土壤光谱不随栅格含水量变化（") + variants->reason() + "）");
+        return;
+    }
+    if (!m_waterInput->enabled ||
+        m_waterInput->options.soilSpectrum != histream::voxeleb::SoilSpectrumMethod::perColumn) return;
+    auto variants = std::make_shared<histream::water_optics::SoilSpectrumVariants>();
+    if (variants->reserve(*fileio, *modelio, m_waterInput->config.saturation, m_waterInput->options.soilSpectrumStep))
+        m_soilSpectra = variants;
+    else
+        std::cout << "VOXEL_WATER\tsoilSpectrum\tper-column variants not reserved (" << variants->reason()
+                  << "); field-mean" << std::endl;
 }
 
 // 模块：从工程 XML（sensor/setting/light/fluid/scene）复制运行设置到 VoxelebIO。
@@ -211,6 +256,8 @@ bool Voxeleb::uploadSetting(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Vox
     modelio->isImage = fileio->m_pVoxelebXml->sensorxml.isImage;
     modelio->isRadiationProcess = fileio->m_pVoxelebXml->sensorxml.isRadiationProcess;
     modelio->isEnergyProcess = fileio->m_pVoxelebXml->sensorxml.isEnergyProcess;
+    // 2026-12-16：control.voxelSensitivity（建 Vcmax 倍数缓冲前就要知道）。
+    modelio->sensitivityConfigured = !fileio->m_pVoxelebXml->settingxml.voxelSensitivityGroups.empty();
     // 兼容旧工程：只给出笼统的 isProcess 时按能量过程处理。
     if (!modelio->isRadiationProcess && !modelio->isEnergyProcess &&
         fileio->m_pVoxelebXml->sensorxml.isProcess) {
@@ -295,15 +342,14 @@ bool Voxeleb::updateSetting(std::shared_ptr<VoxelebIO> &modelio){
 bool  Voxeleb::uploadMeteo(std::shared_ptr<FileIO> &fileio, std::shared_ptr<VoxelebIO> &modelio){
 
 
-   // Utils::readascfileinout(meteofile,0,1,)
-   modelio->startTimeNode = fileio->m_pVoxelebXml->meteoxml.startTimeNode;
-   modelio->endTimeNode = fileio->m_pVoxelebXml->meteoxml.endTimeNode;
    const float initialSoilTemperature = fileio->m_pVoxelebXml->meteoxml.meta.Tsold;
    if (std::isfinite(initialSoilTemperature) && initialSoilTemperature >= 175.0f
        && initialSoilTemperature <= 380.0f) {
        modelio->initialSoilTemperature = initialSoilTemperature;
    }
    fileio->readMeteo(modelio->m_defined,modelio->n_node,modelio->meteos,modelio->atomconds);
+   modelio->startTimeNode = fileio->m_pVoxelebXml->meteoxml.startTimeNode;
+   modelio->endTimeNode = fileio->m_pVoxelebXml->meteoxml.endTimeNode;
    modelio->meteoMeasuredSplit = fileio->m_meteoMeasuredSplit;
    modelio->unitShortwaveShapes = fileio->m_unitShortwaveShapes;
    m_stableMeteos = modelio->meteos;
@@ -474,6 +520,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
     const auto convergenceDirectory = std::filesystem::path(modelio->projectDir) / "diagnostics";
     std::filesystem::create_directories(convergenceDirectory);
     int exitCode = 0;
+    setupSoilWater(modelio, fileio);  // 2026-12-15：逐体元土壤水柱（未配置时为空，行为不变）
 
     // 步骤 2：地形环境诊断。JSON 中的 *Solved/*Coupled 等字段（均为 false）标明这些过程未求解。
     const auto& environment = modelio->terrainEnvironment;
@@ -496,7 +543,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
             {"localExchangeClosure", modelio->fluid.localExchange},
             {"airSamplingHeightRange_m", {modelio->terrainAirHeightRange.x, modelio->terrainAirHeightRange.y}},
             {"drainageModel", "prescribed common elevation; not routed HAND"},
-            {"soilWaterBalance", false}, {"evaporationVaporSourceCoupled", false},
+            {"soilWaterBalance", m_water != nullptr}, {"evaporationVaporSourceCoupled", false},
             {"fluidEnabled", modelio->fluid.enabled}, {"siteCalibrationVerified", false}
         };
         std::ofstream stream(directory / "terrain-environment.json", std::ios::trunc);
@@ -507,13 +554,18 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
 
 
 // for(int knode = 72; knode < 75;knode = knode + 1) {
+    // A9-5：productFailures 提前声明，使步骤 3 的统计文件清空失败也计入产品失败（原先只打印，退出码可为 0）。
+    int productFailures = 0;
     // 步骤 3：重置统计文件。
     /// 清除txt文件信息
     // 以写入模式打开文件（std::ios::trunc 会清空文件）
     std::ofstream file(modelio->projectDir + "\\result_statistics.txt", std::ios::trunc);
     // 检查是否成功打开
     if (!file.is_open()) {
-        std::cerr << "Error: Could not clear file " << modelio->projectDir + "\\result_statistics.txt" << std::endl;
+        // A9-5：表头未写、旧内容可能残留，计为产品失败并继续计算（健壮优先）。
+        ++productFailures;
+        std::cerr << "voxeleb: warning: could not clear " << modelio->projectDir + "\\result_statistics.txt"
+                  << "; result_statistics.txt may be missing its header or contain stale rows\n";
     }
     file << "t SZA SAA VZA VAA wavelength "
          << (modelio->isTemperature ? "Temperature_K" : "Radiance")
@@ -533,10 +585,15 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
     // 步骤 4：时间节点循环（半开区间 [startTimeNode, endTimeNode)）。
     // 2026-12-05 健壮优先：节点状态可疑（散射统计无效值、未回退的非有限体元）只把该节点标为 warning；
     // 过程/诊断文件与单个观测影像写失败只警告、其余节点照常计算，运行结束时以退出码 1 报告“有产品未写出”。
-    int productFailures = 0;
+    // （productFailures 已在步骤 3 前声明，A9-5）
     for(int knode = modelio->startTimeNode; knode < modelio->endTimeNode;knode = knode +1) {
     // for(int knode = 0; knode < 144;knode = knode + 1) {
         modelio->k_node = knode;
+        if (const char* fail = stream_engine::environment("STREAM_ENGINE_VOXEL_GPU_FAIL");
+            fail && std::string(fail) == "eb:" + std::to_string(knode - modelio->startTimeNode + 1)) {
+            const auto* backend = stream_engine::environment("STREAM_ENGINE_COMPUTE_BACKEND");
+            if (!backend || std::string(backend) != "cpu") throw VulkanExecutionError("injected voxel GPU time step failure");
+        }
         modelio->nodeStateSuspect = false;
 
         updateMeteo(modelio, knode);
@@ -553,12 +610,22 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
         if (modelio->fluid.enabled) {
             m_pCommand->runFluid(modelio, modelio->fluidSubsteps);
         }
+        beginSurfaceRasters(modelio, fileio, knode);  // 2026-12-15：三维栅格参数（未配置时直接返回）
+        beginSoilWater(modelio, fileio, knode);  // 2026-12-15：逐体元水柱反馈写入 voxelAirs（未启用时直接返回）
 
         // 步骤 5：未收敛比例超过阈值的节点只标注（runEB 已把它降为 Warning、仍提交状态），
         //   本节点照常出图，运行继续到下一个节点；收敛诊断在节点结束时写出。
+        // 2026-12-16：control.voxelSensitivity：过境节点（最后一个节点）在提交温度历史之前快照逐体元状态。
+        const bool sensitivityNode = knode == modelio->endTimeNode - 1 &&
+            !fileio->m_pVoxelebXml->settingxml.voxelSensitivityGroups.empty();
+        if (sensitivityNode) modelio->beforeHistoryCommit = [this, &modelio]() { sensitivitySnapshot(modelio, false); };
+        const auto nodeBegin = std::chrono::steady_clock::now();
         const auto solvedConvergence = m_pCommand->runEB(modelio, maximum);
+        const double nodeSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - nodeBegin).count();
+        modelio->beforeHistoryCommit = nullptr;
         auto convergence = solvedConvergence;
         if (convergence == EnergyConvergence::Warning) exitCode = kEnergyConvergenceWarningExit;
+        finishSoilWater(modelio, fileio, knode);  // 2026-12-15：读回逐体元潜热更新水柱
 
         // 诊断（仅在设置环境变量时）：回读 VoxelTempe，按网格类型（0..5）统计向阳/背阴温度极值，
         //   输出 TEMPERATURE_RANGE 日志。
@@ -601,7 +668,13 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
         }
 
         if (modelio->fluid.enabled) {
-            outputFluidSlices(modelio);
+            try {
+                outputFluidSlices(modelio);
+            } catch (const std::exception& error) {
+                ++productFailures;
+                std::cerr << "voxeleb: warning: node " << knode << " fluid slice output failed (" << error.what()
+                          << "); continuing\n";
+            }
         }
 
         // 进度：10%–95% 按已完成节点数线性映射。
@@ -683,6 +756,14 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
             ++productFailures;
             std::cerr << "voxeleb: warning: " << error.what() << "; continuing\n";
         }
+        // 2026-12-16：control.voxelSensitivity（原产品已全部写出；失败只 warning）。
+        if (sensitivityNode) {
+            try {
+                runSensitivity(modelio, fileio, knode, nodeSeconds);
+            } catch (const std::exception& error) {
+                std::cerr << "VOXEL_SENSITIVITY\twarning\tskipped: " << error.what() << std::endl;
+            }
+        }
     }
     if (productFailures) {
         std::cerr << "voxeleb: " << productFailures << " output step(s) failed; the computed nodes were kept\n";
@@ -729,7 +810,425 @@ bool Voxeleb::destroy(std::shared_ptr<VoxelebIO> & modelio){
 // 步骤 4：逐波段取值：天空像元且无有效信号 → 大气模型填天空值；其余 → 大气订正，
 //   热红外且 isTemperature 时由辐亮度反演亮温（inversePlanckTemperature）。
 // 步骤 5：写 TIFF（大气启用时后缀 _v_a，否则 _v）。
-void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &fileio, int knode, int kangle, int kpos) {
+// 2026-12-15：设备缓冲 ↔ 主机（逐体元土壤水柱用）。读回经 VirtualScreen::bufferToBuffer；写入经暂存缓冲复制，
+//   前后加屏障：之前的着色器读写完成后才复制，复制完成后着色器才读。
+void Voxeleb::downloadDeviceBuffer(std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& source, void* destination,
+                                   VkDeviceSize bytes)
+{
+    nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
+        bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/soil_water_download");
+    m_pVirtual->bufferToBuffer(modelio, source, bytes, staging);
+    void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/soil_water_download_map");
+    std::memcpy(destination, mapped, static_cast<size_t>(bytes));
+    modelio->m_pAlloc->unmap(staging);
+    modelio->m_pAlloc->destroy(staging);
+}
+
+void Voxeleb::uploadDeviceBuffer(std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& destination, const void* source,
+                                 VkDeviceSize bytes)
+{
+    nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
+        bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/soil_water_upload");
+    void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/soil_water_upload_map");
+    std::memcpy(mapped, source, static_cast<size_t>(bytes));
+    modelio->m_pAlloc->unmap(staging);
+    nvvk::CommandPool pool(modelio->m_device, modelio->m_queueIndex);
+    vk::CommandBuffer command = pool.createCommandBuffer();
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    before.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
+    VkBufferCopy region{0, 0, bytes};
+    vkCmdCopyBuffer(command, staging.buffer, destination.buffer, 1, &region);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+    pool.submitAndWait(command);
+    modelio->m_pAlloc->destroy(staging);
+}
+
+// 2026-12-16：control.voxelSensitivity 的状态快照（restore = false 读回，true 写回）。只含会被耦合迭代、短波重算或
+//   updateTp 改写的逐体元缓冲；温度历史（TLAST、土壤记忆）是 runEB 提交前（上一节点）的值。
+void Voxeleb::sensitivitySnapshot(std::shared_ptr<VoxelebIO>& modelio, bool restore)
+{
+    auto& s = m_sensitivity;
+    auto& voxel = *modelio->m_voxelio;
+    const size_t n = static_cast<size_t>(std::max(modelio->n_voxel, 0));
+    bool memoryUsed = false;
+    for (const SoilSet& soil : modelio->m_meshio->soilsets) memoryUsed = memoryUsed || (soil.method == 1 && soil.inertiaHistory == 1);
+    const auto move = [&](auto& host, const std::shared_ptr<nvvk::Buffer>& buffer, size_t count) {
+        if (!buffer) return;
+        const VkDeviceSize bytes = count * sizeof(host.front());
+        if (restore) {
+            if (host.size() == count && count) uploadDeviceBuffer(modelio, *buffer, host.data(), bytes);
+        } else {
+            host.resize(count);
+            if (count) downloadDeviceBuffer(modelio, *buffer, host.data(), bytes);
+        }
+    };
+    if (!restore) s = SensitivitySnapshot{};
+    move(s.tempe, voxel.m_pTempeBuffer, n);
+    move(s.tlast, voxel.m_pTLASTBuffer, n * static_cast<size_t>(TLAST_STRIDE));
+    move(s.memory, voxel.m_pSoilMemoryBuffer, memoryUsed ? n * static_cast<size_t>(SOIL_MEMORY_MODES) : 1U);
+    move(s.air, voxel.m_pAirBuffer, n);
+    move(s.rss, voxel.m_pRssBuffer, n);
+    move(s.raa, voxel.m_pRaaBuffer, n);
+    move(s.flux, voxel.m_pFluxBuffer, n);
+    move(s.netRad, voxel.m_pNetRadBuffer, n);
+    move(s.pnet, voxel.m_pPnetBuffer, n);
+    move(s.dir, voxel.m_pDirBuffer, n);
+    if (restore) modelio->voxelSpectralRows = s.spectralRows;
+    else { s.spectralRows = modelio->voxelSpectralRows; s.valid = true; }
+}
+
+// 2026-12-16：control.voxelSensitivity（voxel_sensitivity.h 文件头）。每组：恢复快照 → 施加扰动（气象 / 逐体元 Vcmax 倍数 /
+//   逐体元含水量与逐列 BSM 光谱行）→（土壤且逐列光谱可用时）重算短波 → 固定 K 次热启动迭代 → 各视角成像（不写原产品）→
+//   撤销扰动；两侧完成后写 sensitivity/<组名>_<原影像名>。全部完成后恢复快照并重新提交温度历史。
+void Voxeleb::runSensitivity(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<FileIO>& fileio, int knode, double nodeSeconds)
+{
+    namespace vs = histream::voxeleb::sensitivity;
+    const auto& settings = fileio->m_pVoxelebXml->settingxml;
+    std::vector<std::string> warnings = settings.voxelSensitivityWarnings;
+    std::vector<vs::Record> records;
+    if (!m_sensitivity.valid) throw std::runtime_error("no converged-state snapshot");
+    const int iterations = settings.voxelSensitivityIterations;
+    const size_t count = static_cast<size_t>(modelio->n_voxel);
+    const auto& background = fileio->m_pVoxelebXml->scenexml.background;
+    const Meteo original = m_stableMeteos.at(static_cast<size_t>(knode));
+    const int observationCount = modelio->isUAVTrave ? 1 : modelio->n_angle;
+    const int cruisePosition = modelio->isUAVTrave && modelio->n_pos > 0
+        ? (knode - modelio->startTimeNode) % modelio->n_pos : -1;
+    const auto names = voxelebBandNames(modelio->waves, modelio->isTemperature);
+    const std::string suffix = fileio->m_pVoxelebXml->atmospherexml.enabled ? "_v_a" : "_v";
+    bool shortwaveChanged = false;
+    const auto uploadScales = [&](const std::vector<unsigned char>* selected, float value) {
+        if (!modelio->m_pVcmaxScaleBuffer || count == 0) return;
+        std::vector<float> scales(count, 1.0f);
+        if (selected) for (size_t i = 0; i < count && i < selected->size(); ++i) if ((*selected)[i]) scales[i] = value;
+        uploadDeviceBuffer(modelio, *modelio->m_pVcmaxScaleBuffer, scales.data(), count * sizeof(float));
+    };
+    const auto setMeteo = [&](const Meteo& value) {
+        m_stableMeteos[static_cast<size_t>(knode)] = value;
+        updateMeteo(modelio, knode);
+    };
+    for (const auto& group : settings.voxelSensitivityGroups) {
+        vs::Record record;
+        record.name = group.name;
+        record.parameter = vs::parameterName(group.parameter);
+        record.step = group.step;
+        const auto begin = std::chrono::steady_clock::now();
+        try {
+            const auto selected = vs::voxelSelection(group, *modelio, background, warnings);
+            if (selected.empty()) {
+                record.status = "skipped";
+                records.push_back(record);
+                continue;
+            }
+            record.voxels = static_cast<size_t>(std::count(selected.begin(), selected.end(), 1));
+            std::vector<std::vector<float>> images[2];
+            for (int side = 0; side < 2; ++side) {
+                const double sign = side == 0 ? 1.0 : -1.0;
+                sensitivitySnapshot(modelio, true);
+                Meteo perturbed = original;
+                if (group.parameter == 2) perturbed.Ta = static_cast<float>(original.Ta + sign * group.step);
+                if (group.parameter == 3) perturbed.u = static_cast<float>(original.u * (1.0 + sign * group.step));
+                if (group.parameter == 2 || group.parameter == 3) setMeteo(perturbed);
+                if (group.parameter == 1) uploadScales(&selected, static_cast<float>(1.0 + sign * group.step));
+                bool shortwave = false;
+                if (group.parameter == 0) {
+                    auto airs = m_sensitivity.air;
+                    std::vector<float> moisture(modelio->m_voxelio->voxellinks.size(), -1.0f);
+                    const float base = vs::materialMoisture(*modelio);
+                    for (size_t i = 0; i < count && i < airs.size() && i < moisture.size(); ++i) {
+                        if (!selected[i]) continue;
+                        const float theta = airs[i].soilMoisture >= 0.0f ? airs[i].soilMoisture : base;
+                        moisture[i] = std::clamp(static_cast<float>(theta * (1.0 + sign * group.step)), 0.0f, 1.0f);
+                        airs[i].soilMoisture = moisture[i];
+                    }
+                    if (m_soilSpectra && m_soilSpectra->active()) {
+                        std::vector<int> rows;
+                        const bool changed = histream::water_optics::assignSoilRows(*m_soilSpectra, *fileio, *modelio, moisture, rows);
+                        auto merged = m_sensitivity.spectralRows;
+                        merged.resize(moisture.size(), -1);
+                        for (size_t i = 0; i < count && i < rows.size(); ++i) if (selected[i]) merged[i] = rows[i];
+                        for (size_t i = 0; i < count && i < airs.size(); ++i) airs[i].soilSpectrum = merged[i] + 1;
+                        modelio->voxelSpectralRows = merged;
+                        const auto& mesh = *modelio->m_meshio;
+                        if (changed && mesh.m_pBufferSpectral && !mesh.spectrals.empty())
+                            uploadDeviceBuffer(modelio, *mesh.m_pBufferSpectral, mesh.spectrals.data(), mesh.spectrals.size() * sizeof(mesh.spectrals.front()));
+                        if (changed && mesh.m_pFixedSpectralBuffer && !mesh.fixedSpectrals.empty())
+                            uploadDeviceBuffer(modelio, *mesh.m_pFixedSpectralBuffer, mesh.fixedSpectrals.data(),
+                                               mesh.fixedSpectrals.size() * sizeof(mesh.fixedSpectrals.front()));
+                        shortwave = true;
+                        record.spectraRecomputed = true;
+                    }
+                    uploadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), airs.size() * sizeof(VoxelAir));
+                }
+                if (shortwave) {
+                    m_pCommand->runShortwave(modelio, false);
+                    shortwaveChanged = true;
+                }
+                m_pCommand->runEnergyFixed(modelio, iterations);
+                images[side].resize(static_cast<size_t>(observationCount));
+                for (int kangle = 0; kangle < observationCount; ++kangle) {
+                    modelio->k_angle = kangle;
+                    if (cruisePosition >= 0) {
+                        modelio->k_pos = cruisePosition;
+                        m_pGeometry->updateSensorPos(modelio, cruisePosition);
+                    } else {
+                        m_pGeometry->updateAngle(modelio, kangle);
+                    }
+                    m_pCommand->runRT(modelio);
+                    output(modelio, fileio, knode, kangle, cruisePosition, &images[side][static_cast<size_t>(kangle)]);
+                }
+                if (group.parameter == 2 || group.parameter == 3) setMeteo(original);
+                if (group.parameter == 1) uploadScales(nullptr, 1.0f);
+            }
+            for (int kangle = 0; kangle < observationCount; ++kangle) {
+                const auto& plus = images[0][static_cast<size_t>(kangle)];
+                const auto& minus = images[1][static_cast<size_t>(kangle)];
+                if (plus.empty() || minus.empty()) continue;
+                const auto d = vs::derivative(plus, minus, group.step);
+                record.files.push_back(vs::writeImage(*fileio, modelio->projectDir, group.name, d, modelio->imageSize.x,
+                    modelio->imageSize.y, modelio->n_wave, modelio->angles[static_cast<size_t>(kangle)], modelio->meteo.t,
+                    suffix, cruisePosition, names));
+            }
+        } catch (const std::exception& error) {
+            record.status = "failed";
+            record.message = error.what();
+            warnings.push_back("voxelSensitivity 组 " + group.name + " 失败（" + error.what() + "），已跳过");
+            try { setMeteo(original); uploadScales(nullptr, 1.0f); } catch (...) {}
+        }
+        record.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        std::cout << "VOXEL_SENSITIVITY\tgroup=" << record.name << "\tparameter=" << record.parameter << "\tstep=" << record.step
+                  << "\tvoxels=" << record.voxels << "\titerations=" << iterations << "\tseconds=" << record.seconds
+                  << "\tstatus=" << record.status << std::endl;
+        records.push_back(record);
+    }
+    // 恢复：快照（收敛态 + 上一节点历史）→（重算过短波时）按原含水量重算短波 → 重新提交温度历史。
+    sensitivitySnapshot(modelio, true);
+    if (shortwaveChanged) m_pCommand->runShortwave(modelio, false);
+    m_pCommand->commitHistory(modelio);
+    for (const auto& w : warnings) std::cerr << "VOXEL_SENSITIVITY\twarning\t" << w << std::endl;
+    histream::voxeleb::sensitivity::writeIndex(modelio->projectDir, "vulkan", knode, modelio->meteo.t, iterations, nodeSeconds,
+                                                records, warnings);
+}
+
+// 2026-12-15：GPU 逐体元土壤水柱的建立。与原生 CPU 同一入口（CpuWaterInput::read）、同一模块（VoxelWaterField）。
+//   地形经验场（terrainEnvironment.soilEnabled）由 buffer.cpp 写在 voxelAirs.soilMoisture，这里读回作表层初值。
+//   与 CPU 同一饱和含水量：CPU 的 Sellers rss / Johansen 用水柱配置的 saturation，GPU 着色器读 soilSets.SatWater，
+//   因此把土壤材质的 SatWater 设为该值后重传（只在启用水量平衡时）。
+void Voxeleb::setupSoilWater(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<FileIO>& fileio)
+{
+    m_water.reset();
+    m_waterOptical = false;
+    // 2026-12-15：配置已在 upload 末尾读过（reserveSoilSpectra），这里不再重复读取与提示。
+    const auto water = m_waterInput ? *m_waterInput
+        : histream::voxeleb::CpuWaterInput::read(false, fileio->m_pVoxelebXml->scenexml.soilWaterJson);
+    if (!water.enabled) return;
+    try {
+        if (!modelio->m_voxelio->m_pAirBuffer || modelio->n_voxel <= 0)
+            throw std::runtime_error("missing voxel air buffer");
+        const size_t count = static_cast<size_t>(modelio->n_voxel);
+        std::vector<VoxelAir> airs(count);
+        downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+        std::vector<float> prescribed(modelio->m_voxelio->voxellinks.size(), -1.0f);
+        for (size_t i = 0; i < count && i < prescribed.size(); ++i) prescribed[i] = airs[i].soilMoisture;
+        const bool terrain = modelio->terrainEnvironment.soilEnabled;
+        // 2026-12-15：三维栅格参数的土壤含水量同样由 buffer.cpp 写在 voxelAirs.soilMoisture，作表层初值（深层按现有规则缩放）。
+        const bool rasterSoil = modelio->surfaceRasters && modelio->surfaceRasters->soil();
+        auto field = std::make_shared<histream::voxeleb::VoxelWaterField>(water, *fileio, *modelio, "vulkan",
+                                                                          terrain || rasterSoil ? &prescribed : nullptr);
+        auto& soils = modelio->m_meshio->soilsets;
+        bool changed = false;
+        for (const auto& mesh : modelio->m_meshio->meshLinks) {
+            if (mesh.type != static_cast<int>(Type::SOIL) || mesh.bioId < 0 || static_cast<size_t>(mesh.bioId) >= soils.size()) continue;
+            auto& saturation = soils[mesh.bioId].SatWater;
+            if (saturation != static_cast<float>(water.config.saturation)) {
+                saturation = static_cast<float>(water.config.saturation);
+                changed = true;
+            }
+        }
+        if (changed && modelio->m_meshio->m_pSoilSetBuffer)
+            uploadDeviceBuffer(modelio, *modelio->m_meshio->m_pSoilSetBuffer, soils.data(),
+                               soils.size() * sizeof(soils.front()));
+        m_water = field;
+    } catch (const std::exception& error) {
+        std::cerr << "VOXEL_WATER\tfallback\tfixed moisture (Vulkan): " << error.what() << std::endl;
+        m_water.reset();
+    }
+}
+
+// 2026-12-15：三维栅格参数的土壤含水量（见 voxeleb.h）。失败只警告，保留已写入的含水量继续计算。
+void Voxeleb::beginSurfaceRasters(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<FileIO>& fileio, int knode)
+{
+    const auto rasters = modelio->surfaceRasters;
+    if (!rasters) return;
+    const bool soil = rasters->soil();
+    if (m_rasterSoilDone && !(soil && rasters->soilTimeVarying() && !m_water)) return;
+    try {
+        const double time = histream::surface_raster::nodeTime(*modelio, knode);
+        const auto& links = modelio->m_voxelio->voxellinks;
+        const auto& meshes = modelio->m_meshio->meshLinks;
+        std::vector<float> moisture;
+        if (soil) moisture = rasters->soilMoisture(time, links, modelio->m_instanceio->instanceLinks, meshes, &modelio->m_meshio->soilsets);
+        if (soil && !m_water && modelio->m_voxelio->m_pAirBuffer && modelio->n_voxel > 0) {
+            const size_t count = static_cast<size_t>(modelio->n_voxel);
+            std::vector<VoxelAir> airs(count);
+            downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+            for (size_t i = 0; i < count && i < moisture.size(); ++i)
+                if (moisture[i] >= 0.0f) airs[i].soilMoisture = moisture[i];
+            // 逐列 BSM 土壤光谱变体（与 soilWater per-column 同一变体表、同一函数）；新解析的行随光谱表重传。
+            if (m_soilSpectra) {
+                const bool changed = histream::water_optics::assignSoilRows(*m_soilSpectra, *fileio, *modelio, moisture,
+                                                                            modelio->voxelSpectralRows);
+                for (size_t i = 0; i < count; ++i)
+                    airs[i].soilSpectrum = i < modelio->voxelSpectralRows.size() ? modelio->voxelSpectralRows[i] + 1 : 0;
+                const auto& mesh = *modelio->m_meshio;
+                if (changed && mesh.m_pBufferSpectral && !mesh.spectrals.empty())
+                    uploadDeviceBuffer(modelio, *mesh.m_pBufferSpectral, mesh.spectrals.data(), mesh.spectrals.size() * sizeof(mesh.spectrals.front()));
+                if (changed && mesh.m_pFixedSpectralBuffer && !mesh.fixedSpectrals.empty())
+                    uploadDeviceBuffer(modelio, *mesh.m_pFixedSpectralBuffer, mesh.fixedSpectrals.data(),
+                                       mesh.fixedSpectrals.size() * sizeof(mesh.fixedSpectrals.front()));
+            }
+            uploadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+        }
+        if (!m_rasterSoilDone) {
+            float fallback = 0.25f;
+            const auto& soils = modelio->m_meshio->soilsets;
+            if (!meshes.empty() && meshes[0].bioId >= 0 && size_t(meshes[0].bioId) < soils.size())
+                fallback = soils[meshes[0].bioId].smc > 1.0f ? soils[meshes[0].bioId].smc * 0.01f : soils[meshes[0].bioId].smc;
+            rasters->writeProducts(modelio->projectDir, time, soil ? &moisture : nullptr, fallback, links,
+                                   modelio->m_instanceio->instanceLinks, meshes, m_water ? "vulkan+soilWater" : "vulkan");
+        }
+    } catch (const std::exception& error) {
+        rasters->warn(std::string("Vulkan 三维栅格参数写入失败（") + error.what() + "），保留已写入的含水量");
+    }
+    m_rasterSoilDone = true;
+}
+
+// 2026-12-15：节点开始前（EB 迭代之外）：逐柱入渗/排水 → BSM 光谱（全场平均表层含水量，重传光谱表）→
+//   逐体元写 voxelAirs.soilMoisture（土壤体元，本柱表层含水量；着色器 localSoilMoisture 自动用于 Sellers rss
+//   与 Johansen 热性质）、waterLimit（土壤蒸发 / 叶片蒸腾上限）、rootStress（叶片根系胁迫）。
+void Voxeleb::beginSoilWater(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<FileIO>& fileio, int knode)
+{
+    m_waterOptical = false;
+    if (!m_water) return;
+    try {
+        const double surface = m_water->begin(knode, modelio->meteo.dTime);
+        // 2026-12-15：土壤光谱按 soilSpectrum（per-column：逐列 BSM 变体行，新解析的行随光谱表重传；field-mean：原行为）。
+        m_waterOptical = m_water->updateOptics(*fileio, *modelio, surface, m_soilSpectra.get());
+        if (m_waterOptical) {
+            const auto& mesh = *modelio->m_meshio;
+            if (mesh.m_pBufferSpectral && !mesh.spectrals.empty())
+                uploadDeviceBuffer(modelio, *mesh.m_pBufferSpectral, mesh.spectrals.data(), mesh.spectrals.size() * sizeof(mesh.spectrals.front()));
+            if (mesh.m_pFixedSpectralBuffer && !mesh.fixedSpectrals.empty())
+                uploadDeviceBuffer(modelio, *mesh.m_pFixedSpectralBuffer, mesh.fixedSpectrals.data(),
+                                   mesh.fixedSpectrals.size() * sizeof(mesh.fixedSpectrals.front()));
+        }
+        const size_t count = static_cast<size_t>(modelio->n_voxel);
+        std::vector<VoxelAir> airs(count);
+        downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+        for (size_t i = 0; i < count; ++i) {
+            const float moisture = m_water->voxelSurface(i);
+            if (moisture >= 0.0f) airs[i].soilMoisture = moisture;
+            airs[i].waterLimit = m_water->voxelWaterLimit(i);
+            airs[i].rootStress = m_water->voxelRootStress(i);
+            airs[i].soilSpectrum = m_water->voxelSpectralRow(i) + 1;  // 2026-12-15：0 = 网格光谱
+            // 2026-12-15：积水（土壤：有积水为 1，着色器令 rss = 0）与湿叶（叶片 fwet、湿叶供水上限）；未启用为 -1。
+            airs[i].wetFraction = m_water->voxelWetFraction(i);
+            airs[i].wetLimit = m_water->voxelWetLimit(i);
+            airs[i].wetLatent[0] = airs[i].wetLatent[1] = 0.0f;
+        }
+        if (m_water->perColumnSpectra()) m_waterOptical = true;  // 诊断 bsmUpdated：逐列光谱已生效
+        uploadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+    } catch (const std::exception& error) {
+        std::cerr << "VOXEL_WATER\tfallback\tnode=" << knode << "\tVulkan soil water feedback failed (" << error.what()
+                  << "); fixed moisture from here on" << std::endl;
+        m_water.reset();
+        try {
+            const size_t count = static_cast<size_t>(modelio->n_voxel);
+            std::vector<VoxelAir> airs(count);
+            downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+            for (auto& air : airs) {  // 2026-12-15
+                air.waterLimit = air.rootStress = air.wetFraction = air.wetLimit = -1.0f;
+                air.soilSpectrum = 0;
+            }
+            modelio->voxelSpectralRows.clear();
+            uploadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+        } catch (...) {}
+    }
+}
+
+// 2026-12-15：节点末读回逐体元温度、受光比例与潜热（与 outputVoxel 同一缓冲），逐柱回扣蒸发/蒸腾/露水。
+void Voxeleb::finishSoilWater(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<FileIO>& fileio, int knode)
+{
+    if (!m_water) return;
+    try {
+        const size_t count = static_cast<size_t>(modelio->n_voxel);
+        std::vector<VoxelTempe> tempes(count);
+        std::vector<VoxelDir> dirs(count);
+        std::vector<VoxelHeatflux> flux(count);
+        downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pTempeBuffer, tempes.data(), count * sizeof(VoxelTempe));
+        downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pDirBuffer, dirs.data(), count * sizeof(VoxelDir));
+        downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pFluxBuffer, flux.data(), count * sizeof(VoxelHeatflux));
+        // 2026-12-15：湿叶部分潜热（evapo.comp 写在 voxelAirs.wetLatent，[0] 背阴、[1] 向阳）。
+        std::vector<VoxelAir> airs(count);
+        downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pAirBuffer, airs.data(), count * sizeof(VoxelAir));
+        const auto gross = [](float x) { return std::isfinite(x) && x >= 0.0f ? x : 0.0f; };  // 缺测 GPP 不计
+        m_water->finish(knode, *fileio, *modelio, modelio->meteo.dTime, [&](size_t i) {
+            histream::voxeleb::VoxelWaterSample s{};
+            if (i >= count) { s.rejected = true; return s; }
+            s = {tempes[i].sunlit, tempes[i].shaded, dirs[i].solar, flux[i].LEsunlit, flux[i].LEshaded,
+                 gross(flux[i].GPPsunlit), gross(flux[i].GPPshaded), tempes[i].retainedPreviousState != 0,
+                 airs[i].wetFraction > 0.0f ? airs[i].wetLatent[1] : 0.0f, airs[i].wetFraction > 0.0f ? airs[i].wetLatent[0] : 0.0f};
+            return s;
+        }, m_waterOptical);
+    } catch (const std::exception& error) {
+        std::cerr << "VOXEL_WATER\twarning\tnode=" << knode << "\tVulkan soil water readback failed (" << error.what()
+                  << "); columns not advanced this node" << std::endl;
+    }
+}
+
+// 作用：从 GPU 读回体元当前的受光/阴影温度、受光比例与土壤水分（体元微波与毫米波雷达用）。
+// 缓冲不存在时输出空向量；读回失败抛异常（由调用方降级为 warning）。
+void Voxeleb::downloadVoxelState(std::shared_ptr<VoxelebIO>& modelio, std::vector<histream::mw3d::VoxelTempState>& temps,
+                                 std::vector<float>& soilMoisture)
+{
+    temps.clear();
+    soilMoisture.clear();
+    if (!modelio || modelio->n_voxel <= 0 || !modelio->m_voxelio ||
+        !modelio->m_voxelio->m_pTempeBuffer || !modelio->m_voxelio->m_pDirBuffer) return;
+    const size_t voxelCount = static_cast<size_t>(modelio->n_voxel);
+    const auto downloadBuf = [&](const nvvk::Buffer& src, void* dst, VkDeviceSize bytes) {
+        nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
+            bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/mw_staging");
+        m_pVirtual->bufferToBuffer(modelio, src, bytes, staging);
+        void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/mw_map");
+        std::memcpy(dst, mapped, static_cast<size_t>(bytes));
+        modelio->m_pAlloc->unmap(staging);
+        modelio->m_pAlloc->destroy(staging);
+    };
+    std::vector<VoxelTempe> tempes(voxelCount);
+    std::vector<VoxelDir> dirs(voxelCount);
+    downloadBuf(*modelio->m_voxelio->m_pTempeBuffer, tempes.data(), voxelCount * sizeof(VoxelTempe));
+    downloadBuf(*modelio->m_voxelio->m_pDirBuffer, dirs.data(), voxelCount * sizeof(VoxelDir));
+    temps.resize(voxelCount);
+    for (size_t i = 0; i < voxelCount; ++i) temps[i] = {tempes[i].sunlit, tempes[i].shaded, dirs[i].solar};
+    if (modelio->m_voxelio->m_pAirBuffer) {
+        std::vector<VoxelAir> airs(voxelCount);
+        downloadBuf(*modelio->m_voxelio->m_pAirBuffer, airs.data(), voxelCount * sizeof(VoxelAir));
+        soilMoisture.resize(voxelCount, -1.0f);
+        for (size_t i = 0; i < voxelCount; ++i) soilMoisture[i] = airs[i].soilMoisture;
+    }
+}
+
+void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &fileio, int knode, int kangle, int kpos,
+                     std::vector<float>* capture) {
     VkBufferUsageFlags usage{VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     const int width = modelio->imageSize.x;
     const int height = modelio->imageSize.y;
@@ -821,6 +1320,10 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
             }
         }
     }
+    if (capture) {  // 2026-12-16：control.voxelSensitivity 只取影像
+        *capture = std::move(outputData);
+        return;
+    }
 
     // 观测器模式下额外保存热红外有信号的“地表命中”掩膜（每像元 1 字节）。
     if (observerCapture) {
@@ -837,6 +1340,47 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
         fileio->m_pVoxelebXml->atmospherexml.enabled ? "_v_a" : "_v", kpos, false,
         voxelebBandNames(modelio->waves, modelio->isTemperature))) {
         throw std::runtime_error("VoxelEB GeoTIFF output failed");
+    }
+    if ((fileio->m_pVoxelebXml->microwavexml.enabled || fileio->m_pVoxelebXml->radarxml.enabled) && modelio->n_voxel > 0 &&
+        modelio->m_voxelio && modelio->m_meshio && modelio->m_instanceio &&
+        modelio->m_voxelio->m_pTempeBuffer && modelio->m_voxelio->m_pDirBuffer) {
+        try {
+            std::vector<histream::mw3d::VoxelTempState> voxelTemps;
+            std::vector<float> voxelSmc;
+            downloadVoxelState(modelio, voxelTemps, voxelSmc);
+            const auto kinds = histream::mw3d::classifyVoxelMeshes(*modelio->m_meshio, fileio->m_pVoxelebXml->propxmls);
+            histream::mw3d::VoxelSceneView view;
+            view.grid = modelio->m_voxelio->nanoHandle.grid<int32_t>();
+            view.voxels = &modelio->m_voxelio->voxellinks;
+            view.meshes = &modelio->m_meshio->meshLinks;
+            view.instances = &modelio->m_instanceio->instanceLinks;
+            view.canopies = &modelio->m_meshio->canopies;
+            view.soilsets = &modelio->m_meshio->soilsets;
+            view.voxelTemps = &voxelTemps;
+            if (!voxelSmc.empty()) view.voxelSoilMoisture = &voxelSmc;
+            view.meshKindOverrides = &kinds;
+            view.bsmSmc = modelio->m_meshio->bsm.SMC;
+            view.voxelSizeXzy = modelio->voxelSize_XZY;
+            view.voxelLengthM = modelio->stepsize_surface;
+            histream::mw3d::VoxelViewRequest req;
+            req.sensor = modelio->sensor;
+            req.width = width;
+            req.height = height;
+            req.perspective = perspective;
+            if (!perspective) { req.orthCx = cx; req.orthCy = cy; }
+            req.angle = angle;
+            req.time = time;
+            req.kpos = kpos;
+            req.outputDir = modelio->projectDir;
+            if (fileio->m_pVoxelebXml->microwavexml.enabled &&
+                !histream::mw3d::renderAndWriteVoxelMicrowave(view, fileio->m_pVoxelebXml->microwavexml, req, *fileio))
+                std::cerr << "voxeleb: warning: passive microwave GeoTIFF output failed; continuing\n";
+            if (fileio->m_pVoxelebXml->radarxml.enabled &&
+                !histream::mw3d::renderAndWriteVoxelRadar(view, fileio->m_pVoxelebXml->radarxml, req, *fileio))
+                std::cerr << "voxeleb: warning: active radar GeoTIFF output failed; continuing\n";
+        } catch (const std::exception& error) {
+            std::cerr << "voxeleb: warning: microwave/radar output failed (" << error.what() << "); continuing\n";
+        }
     }
 }
 // 模块：把当前观测角度各波段的影像平均值追加到 result_statistics.txt。
@@ -871,21 +1415,25 @@ void Voxeleb::outputTxt(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<Fil
     modelio->m_pAlloc->destroy(pixelBuffer);
 
     Angle angle = modelio->angles[kangle];
+    // A9-3：透视/UAV 投影与 output() 保持一致，不做正射多项式重采样，直接 1:1 统计避免扭曲裁切。
+    const bool perspective = fileio->m_pVoxelebXml->sensorxml.projection == Projection::PERSPECTIVE;
     Eigen::VectorXd cx;
     Eigen::VectorXd cy;
-    m_pGeometry->orthcorrect(modelio, angle.vza, angle.vaa, cx, cy);
+    if (!perspective) m_pGeometry->orthcorrect(modelio, angle.vza, angle.vaa, cx, cy);
 
     std::vector<float> orthData(totalElements, 0.0f);
     for (int i = 0; i < width; ++i) {
         for (int j = 0; j < height; ++j) {
-            const int ii = static_cast<int>(i * cx[0] + j * cx[1] + i * j * cx[2] + cx[3]);
-            const int jj = static_cast<int>(i * cy[0] + j * cy[1] + i * j * cy[2] + cy[3]);
-            if (ii < 0 || ii >= width || jj < 0 || jj >= height) {
-                continue;
-            }
-
             const size_t destination = static_cast<size_t>(j) * width + i;
-            const size_t source = static_cast<size_t>(jj) * width + ii;
+            size_t source = destination;
+            if (!perspective) {
+                const int ii = static_cast<int>(i * cx[0] + j * cx[1] + i * j * cx[2] + cx[3]);
+                const int jj = static_cast<int>(i * cy[0] + j * cy[1] + i * j * cy[2] + cy[3]);
+                if (ii < 0 || ii >= width || jj < 0 || jj >= height) {
+                    continue;
+                }
+                source = static_cast<size_t>(jj) * width + ii;
+            }
             for (int band = 0; band < nWave; ++band) {
                 const size_t bandOffset = static_cast<size_t>(band) * imageElements;
                 float value = sourceData[bandOffset + source];
@@ -921,10 +1469,10 @@ void Voxeleb::outputTxt(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<Fil
 
     // 步骤 4：以追加方式写统计行；路径用 Windows 反斜杠拼接。
     std::ofstream outfile(modelio->projectDir + "\\result_statistics.txt", std::ios::app);
+    // A9-5：打不开/写失败改为抛异常，由 run() 观测循环的 try/catch 计入 productFailures
+    //       （原先只 cerr 后 return，统计行缺失但退出码可为 0）。
     if (!outfile.is_open()) {
-        std::cerr << "Error: Could not open file "
-                  << modelio->projectDir + "\\result_statistics.txt" << std::endl;
-        return;
+        throw std::runtime_error("could not open " + modelio->projectDir + "\\result_statistics.txt");
     }
 
     for (int band = 0; band < nWave; ++band) {
@@ -932,6 +1480,10 @@ void Voxeleb::outputTxt(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<Fil
                 << angle.vza << " " << angle.vaa << " " << modelio->waves[band] << " "
                 << meanValues[static_cast<size_t>(band)]
                 << "\n";
+    }
+    outfile.close();
+    if (outfile.fail()) {  // A9-5：磁盘满等写入/刷新失败同样计为产品失败
+        throw std::runtime_error("failed to write " + modelio->projectDir + "\\result_statistics.txt");
     }
 }
 // 模块：回读并校验本时间节点的体元状态，写出诊断文件（run 每节点调用，即使不导出过程数据）。
@@ -944,14 +1496,14 @@ void Voxeleb::outputTxt(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<Fil
 // 步骤 6：写 diagnostics/energy_balance_node=*.json：辐射/热通量收支、闭合残差、稳定度与
 //   太阳可见性诊断。
 // 输出的 .bin 为每体元 10 个 float32（小端）交错存放，偏移见 JSON 的 fields。
-void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &fileio) {
+void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &fileio, const VoxelHostOutput* host) {
     (void)fileio;
     if (!modelio || modelio->n_voxel <= 0) return;
-    if (!modelio->m_voxelio ||
+    if (!modelio->m_voxelio || (!host && (
         !modelio->m_voxelio->m_pDirBuffer || !modelio->m_voxelio->m_pNetRadBuffer ||
         !modelio->m_voxelio->m_pFluxBuffer ||
         !modelio->m_voxelio->m_pTempeBuffer ||
-        !modelio->m_voxelio->m_pPnetBuffer || !modelio->m_voxelio->m_pRssBuffer) {
+        !modelio->m_voxelio->m_pPnetBuffer || !modelio->m_voxelio->m_pRssBuffer))) {
         throw std::runtime_error("Missing VoxelEB buffers required for state validation");
     }
 
@@ -960,12 +1512,14 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     if (modelio->m_voxelio->voxellinks.size() < voxelCount) {
         throw std::runtime_error("VoxelEB link count does not match the GPU state");
     }
-    std::vector<VoxelDir> directions(voxelCount);
-    std::vector<VoxelNetRad> netRadiation(voxelCount);
-    std::vector<VoxelHeatflux> heatFlux(voxelCount);
-    std::vector<VoxelTempe> temperatures(voxelCount);
-    std::vector<VoxelPnet> photonFlux(voxelCount);
-    std::vector<VoxelRss> surfaceResistance(voxelCount);
+    VoxelHostOutput stagingOutput;
+    const auto& records = host ? *host : stagingOutput;
+    const auto& directions = records.directions;
+    const auto& netRadiation = records.radiation;
+    const auto& heatFlux = records.flux;
+    const auto& temperatures = records.temperatures;
+    const auto& photonFlux = records.photons;
+    const auto& surfaceResistance = records.resistance;
     const auto download = [&](const nvvk::Buffer& source, void* destination, VkDeviceSize size) {
         nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
             size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -976,12 +1530,23 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         modelio->m_pAlloc->unmap(staging);
         modelio->m_pAlloc->destroy(staging);
     };
-    download(*modelio->m_voxelio->m_pDirBuffer, directions.data(), voxelCount * sizeof(VoxelDir));
-    download(*modelio->m_voxelio->m_pNetRadBuffer, netRadiation.data(), voxelCount * sizeof(VoxelNetRad));
-    download(*modelio->m_voxelio->m_pFluxBuffer, heatFlux.data(), voxelCount * sizeof(VoxelHeatflux));
-    download(*modelio->m_voxelio->m_pTempeBuffer, temperatures.data(), voxelCount * sizeof(VoxelTempe));
-    download(*modelio->m_voxelio->m_pPnetBuffer, photonFlux.data(), voxelCount * sizeof(VoxelPnet));
-    download(*modelio->m_voxelio->m_pRssBuffer, surfaceResistance.data(), voxelCount * sizeof(VoxelRss));
+    if (!host) {
+        stagingOutput.directions.resize(voxelCount);
+        download(*modelio->m_voxelio->m_pDirBuffer, stagingOutput.directions.data(), voxelCount * sizeof(VoxelDir));
+        stagingOutput.radiation.resize(voxelCount);
+        download(*modelio->m_voxelio->m_pNetRadBuffer, stagingOutput.radiation.data(), voxelCount * sizeof(VoxelNetRad));
+        stagingOutput.flux.resize(voxelCount);
+        download(*modelio->m_voxelio->m_pFluxBuffer, stagingOutput.flux.data(), voxelCount * sizeof(VoxelHeatflux));
+        stagingOutput.temperatures.resize(voxelCount);
+        download(*modelio->m_voxelio->m_pTempeBuffer, stagingOutput.temperatures.data(), voxelCount * sizeof(VoxelTempe));
+        stagingOutput.photons.resize(voxelCount);
+        download(*modelio->m_voxelio->m_pPnetBuffer, stagingOutput.photons.data(), voxelCount * sizeof(VoxelPnet));
+        stagingOutput.resistance.resize(voxelCount);
+        download(*modelio->m_voxelio->m_pRssBuffer, stagingOutput.resistance.data(), voxelCount * sizeof(VoxelRss));
+    } else if (directions.size() != voxelCount || netRadiation.size() != voxelCount || heatFlux.size() != voxelCount ||
+               temperatures.size() != voxelCount || photonFlux.size() != voxelCount || surfaceResistance.size() != voxelCount) {
+        throw std::runtime_error("VoxelEB native process buffers do not match the grid");
+    }
 
     // 体元 → 组分编码：土壤 1、植被 2、建筑 3、水体 5，其它为 0（0 表示不参与统计）；
     //   编码 4 在此未使用（待核对）。
@@ -1046,8 +1611,11 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         const auto& mesh = modelio->m_meshio->meshLinks.at(instance.meshId);
         // budget.comp reads the fixed 2002-band material table, not the
         // sensor-specific spectra. Its final band is the 10500 nm emissivity.
-        const size_t thermalBand = static_cast<size_t>(mesh.spectralId) * (N1 + 1) + N1;
-        if (mesh.spectralId < 0 || thermalBand >= modelio->m_meshio->fixedSpectrals.size()) {
+        // 2026-12-15：逐列土壤光谱时取该体元的变体行（与 budget.comp voxelSpectralId 一致）。
+        const auto& spectralRows = modelio->voxelSpectralRows;
+        const int spectralRow = voxel < spectralRows.size() && spectralRows[voxel] >= 0 ? spectralRows[voxel] : mesh.spectralId;
+        const size_t thermalBand = static_cast<size_t>(spectralRow) * (N1 + 1) + N1;
+        if (spectralRow < 0 || thermalBand >= modelio->m_meshio->fixedSpectrals.size()) {
             throw std::runtime_error("Missing VoxelEB thermal energy spectrum");
         }
         const auto& thermal = modelio->m_meshio->fixedSpectrals[thermalBand];
@@ -1075,16 +1643,18 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     }
     // 步骤 4：仅在能量过程开启且 TLAST 缓冲存在时，才检查并下载土壤剖面温度。
     bool hasSoilProfile = false;
-    if (modelio->isEnergyProcess && modelio->m_voxelio->m_pTLASTBuffer) {
+    if (modelio->isEnergyProcess && (host || modelio->m_voxelio->m_pTLASTBuffer)) {
         for (size_t voxel = 0; voxel < voxelCount && !hasSoilProfile; ++voxel) {
             hasSoilProfile = isProfileSoilVoxel(voxel);
         }
     }
-    std::vector<TLAST> soilProfile;
-    if (hasSoilProfile) {
+    const auto& soilProfile = records.profile;
+    if (hasSoilProfile && host && soilProfile.size() != voxelCount * TLAST_STRIDE)
+        throw std::runtime_error("Missing native soil temperature profile");
+    if (hasSoilProfile && !host) {
         // 2026-12-08 公式统一（规范 §1.17）：每体元 TLAST_STRIDE 个槽，方法 2 土柱 SOIL_COLUMN_LAYERS 层。
-        soilProfile.resize(voxelCount * TLAST_STRIDE);
-        download(*modelio->m_voxelio->m_pTLASTBuffer, soilProfile.data(),
+        stagingOutput.profile.resize(voxelCount * TLAST_STRIDE);
+        download(*modelio->m_voxelio->m_pTLASTBuffer, stagingOutput.profile.data(),
                  voxelCount * TLAST_STRIDE * sizeof(TLAST));
     }
 
@@ -1209,6 +1779,12 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         std::cerr << "voxeleb: warning: node " << modelio->k_node << " has " << unhandledInvalidVoxelCount
                   << " voxels with a non-finite or invalid state; node flagged, results kept; diagnostic: "
                   << diagnosticPath.string() << '\n';
+    }
+    if (host) {
+        // Replace the prior attempt's per-node summary as well as its images.
+        const bool warning = modelio->nodeStateSuspect || modelio->energyExceededMaximum || modelio->energyRetainedPreviousStateCount;
+        writeConvergenceDiagnostic(*modelio, diagnosticDirectory, fileio->m_pVoxelebXml->settingxml.maxUnconvergedFraction,
+            warning ? stream_engine::EnergyConvergence::Warning : stream_engine::EnergyConvergence::Passed, "native-cpu");
     }
     // 步骤 6：能量收支闭合诊断（6 项：吸收短波、吸收长波、发射长波、净辐射、热通量和、残差）。
     // Keep process binary offsets unchanged and expose closure separately.

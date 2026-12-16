@@ -135,43 +135,28 @@ void clearShortwaveFields(const std::shared_ptr<VoxelebIO>& modelio)
     commandPool.submitAndWait(command);
 }
 
-// 作用：把 EBState（能量平衡的 MOST 定点累加状态与未收敛计数）整块清零，
-//       在每次 budget 派发前调用，让 GPU 原子累加从 0 开始。同步提交。
-void clearEnergyState(const std::shared_ptr<VoxelebIO>& modelio)
+// 清零、派发、拷贝统计量共用一份命令缓冲和一个 fence，避免每轮额外建两个命令池。
+void recordStateCopy(VkCommandBuffer command, const std::shared_ptr<VoxelebIO>& modelio, VkBuffer readback)
 {
-    // DEFERRED[低] 性能: 每次 EB 迭代都新建/销毁一个 nvvk::CommandPool 并 submitAndWait 一个 4 字节 fill（readEnergyState 同样），50 次迭代 × 每节点产生大量池创建与同步往返；建议：把 vkCmdFillBuffer 直接录入 budget 派发的命令缓冲（submit 中已有 TRANSFER_WRITE→SHADER 屏障）。
-    nvvk::CommandPool commandPool(modelio->m_device, modelio->m_queueIndex);
-    vk::CommandBuffer command = commandPool.createCommandBuffer();
-    vkCmdFillBuffer(command, modelio->m_voxelio->m_pStateBuffer->buffer,
-                    0, sizeof(EBState), 0);
-    commandPool.submitAndWait(command);
-}
-
-// 作用：把 GPU 上的 EBState 拷到主机可见的 readback 缓冲并读出。
-// 输入：readback（至少 sizeof(EBState) 字节的主机可见缓冲）；full 非空时拷出完整 EBState。
-// 输出：返回 EBState.count（超出能量残差阈值的状态数，runEB 据此判断收敛）。
-// 步骤：计算写 → 传输读屏障 → 拷贝 → 传输写 → 主机读屏障 → 同步等待 → map 读取。
-uint32_t readEnergyState(const std::shared_ptr<VoxelebIO>& modelio,
-                         const nvvk::Buffer& readback, EBState* full = nullptr)
-{
-    nvvk::CommandPool commandPool(modelio->m_device, modelio->m_queueIndex);
-    vk::CommandBuffer command = commandPool.createCommandBuffer();
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     VkBufferCopy copy{};
     copy.size = sizeof(EBState);
     vkCmdCopyBuffer(command, modelio->m_voxelio->m_pStateBuffer->buffer,
-                    readback.buffer, 1, &copy);
+                    readback, 1, &copy);
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
-    commandPool.submitAndWait(command);
+}
 
-    const void* mapped = checkedMap(modelio->m_pAlloc->map(readback), "voxeleb/command.cpp:170");
+// 只在 waitFence 成功后读取上一轮完整的能量统计量。
+uint32_t readEnergyState(const std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& readback, EBState* full)
+{
+    const void* mapped = checkedMap(modelio->m_pAlloc->map(readback), "VoxelEB energy readback");
     const uint32_t count = *static_cast<const uint32_t*>(mapped);
     if (full != nullptr) std::memcpy(full, mapped, sizeof(EBState));
     modelio->m_pAlloc->unmap(readback);
@@ -515,7 +500,7 @@ bool Command::create(std::shared_ptr<VoxelebIO> &modelio){
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     vkCheck(vkCreateFence(modelio->m_device, &fci, nullptr, &modelio->m_fence), "vkCreateFence");
 //    vkWaitForFences(modelio->m_device, 1, &(modelio->m_fence), VK_TRUE, UINT64_MAX);
-    vkResetFences(modelio->m_device, 1,  &(modelio->m_fence));
+    vkCheck(vkResetFences(modelio->m_device, 1, &modelio->m_fence), "voxeleb vkResetFences");
 
     // Here 4 means number of pipelines + 1
     modelio->m_semaphores.resize(modelio->n_pipeline+1);
@@ -547,9 +532,9 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
 
     modelio->m_currentSemaphore = 1;
 
-    // 步骤 1：一维派发组数 = ceil(n_voxel / GROUP_SIZEX)，每线程处理一个体元。
-    glm::ivec3 voxelSize1D = glm::ivec3((modelio->n_voxel + (GROUP_SIZEX - 1)) / GROUP_SIZEX, 1, 1);
-    // DEFERRED[中] GPU同步: 与 VoxelRT 相同，1D 派发组数 n_voxel/64 可能超过 maxComputeWorkGroupCount[0]（部分 GPU 为 65535，即 >4.19M 体元），属未定义行为；VoxelEB 面向城市场景更易触发；建议：查询限制并改为 2D 派发或分批。
+    // 步骤 1：X/Z 展开线性工作组，每线程处理一个体元。
+    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
+    const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
     auto & descSet = modelio->m_descSet;
     auto & setting = modelio->setting;
 
@@ -561,118 +546,8 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     std::vector<VkSemaphore> beginSemaph;
     beginSemaph.emplace_back(modelio->m_semaphores[0]);
 
-    // 步骤 2：判定“无短波节点”：实测入射短波 Rin 不超过 1e-3 W m-2 且太阳天顶角 ≥ 90°
-    // （无太阳角信息时按 180° 即夜间处理）。此类节点跳过 gap/直射/散射三类 pass，改为清零短波缓冲。
-    // A node with the sun below the horizon and no measured shortwave has no
-    // sunbeam and no sky VNIR source: the gap, direct and every scattering order
-    // would accumulate exactly zero. Clearing those fields and skipping the three
-    // passes is numerically identical to tracing them and removes the dominant
-    // cost of night nodes.
-    constexpr float kShortwaveFloor = 1.0e-3f;
-    const float solarZenith = modelio->angles.empty() ? 180.0f : modelio->angles.front().sza;
-    const bool noShortwaveNode = !(modelio->meteo.Rin > kShortwaveFloor) && solarZenith >= 90.0f;
-
-    // 散射阶数上限：XML/JSON 读取处（fileio.cpp、fileio_json.cpp）已限定 shortwaveScatteringOrders 为 1~3，
-    // 这里再做一次防御性检查，保证下面按阶累加的 orderMilliseconds（3 项）不会越界。
-    if (modelio->shortwaveScatteringOrders < 1 || modelio->shortwaveScatteringOrders > 3)
-        throw std::runtime_error("shortwaveScatteringOrders must be 1, 2 or 3");
-    std::array<double, 3> orderMilliseconds{};
-    std::array<ScatteringAggregate, 4> scatteringStats{};
-    modelio->solarStats = SolarVisibilityStats{};
-    modelio->solarBeamIrradiance = 0.0;
-    if (noShortwaveNode) {
-        const auto skipBegin = std::chrono::steady_clock::now();
-        clearShortwaveFields(modelio);
-        const double skipMs = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - skipBegin).count();
-        writeScatteringStats(modelio, scatteringStats, skipMs, orderMilliseconds);
-        std::cout << "SHORTWAVE_SKIPPED\tnode=" << modelio->k_node
-                  << "\trin=" << modelio->meteo.Rin
-                  << "\tsza=" << solarZenith << std::endl;
-    } else {
-    // 步骤 3.1：太阳可见度（gap 阶段）：先清零统计，派发后读回统计并换算束辐照度。
-    resetSolarStats(modelio);
-    submit(modelio, VoxelEBStage::gap, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-    modelio->solarStats = readSolarStats(modelio);
-    modelio->solarBeamIrradiance = solarBeamNormalIrradiance(modelio);
-
-    // 步骤 3.2：VNIR 直射短波吸收。
-    submit(modelio, VoxelEBStage::directVNIR, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-
-    const auto shortwaveBegin = std::chrono::steady_clock::now();
-    if (uint64_t(modelio->n_voxel) * 64 > UINT32_MAX) {
-        throw std::runtime_error("VoxelEB: " + voxellimits::grouped(uint64_t(modelio->n_voxel))
-            + " voxels exceed the 32-bit scattering diagnostic counters of one spectral group (at most "
-            + voxellimits::grouped(UINT32_MAX / 64) + " voxels). Reduce the scene size.");
-    }
-    // 步骤 3.3：多次散射。scatteringStage 取值：0 清零漫射吸收累加量；1 追踪未碰撞天空场并缓存
-    // 间隙透过率；4 复用缓存、仅按本组天空辐照缩放；2 构造第 order 阶散射源；3 追踪第 order 阶
-    // 入射场并累计吸收（定义见 voxelrad_scattering_VNIR.comp 文件头）。
-    setting.scatteringStage = 0;
-    setting.scatteringOrders = modelio->shortwaveScatteringOrders;
-    submit(modelio, VoxelEBStage::scatteringTrace, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-    // 按光谱分组循环 VNIR 波段下标 0..2000（共 2001 个，1 nm 间隔）；每组宽度为 n_jump（至少 1）。
-    // 分组在下标 301 处强制断开，使 PAR（含 700 nm）落在同一积分域。
-    // Each spectral group owns the entire directional field until all its
-    // orders finish. Reusing two fields keeps memory independent of K.
-    const int width = std::max(setting.n_jump, 1);
-    bool skyTransmittanceReady = false;
-    for (int first = 0; first < 2001;) {
-        resetScatteringStats(modelio);
-        int end = std::min(first + width, 2001);
-        // PAR includes 700 nm: indices 0..300 form one integration domain.
-        if (first < 301 && end > 301) end = 301;
-        setting.scatteringBandStart = first;
-        setting.scatteringBandEnd = end;
-        // Stage 1 traces the spectrally neutral uncollided sky field once per
-        // node and stores its gap transmittance; later groups (stage 4) only
-        // rescale it by their sky irradiance instead of retracing 64 rays.
-        setting.scatteringStage = skyTransmittanceReady ? 4 : 1;
-        setting.scatteringOrder = 0;
-        submit(modelio, VoxelEBStage::scatteringTrace, voxelSize1D, std::nullopt, std::nullopt);
-        waitFence(modelio);
-        skyTransmittanceReady = true;
-        // 逐阶散射：先 stage 2 由上一阶入射场构造源，再 stage 3 追踪本阶入射场；
-        // orderMilliseconds[order-1] 累加各阶耗时（诊断用，数组只有 3 项，对应最多 3 阶）。
-        for (int order = 1; order <= modelio->shortwaveScatteringOrders; ++order) {
-            const auto orderBegin = std::chrono::steady_clock::now();
-            setting.scatteringOrder = order;
-            setting.scatteringStage = 2;
-            submit(modelio, VoxelEBStage::scatteringVNIR, voxelSize1D, std::nullopt, std::nullopt);
-            waitFence(modelio);
-            setting.scatteringStage = 3;
-            submit(modelio, VoxelEBStage::scatteringTrace, voxelSize1D, std::nullopt, std::nullopt);
-            waitFence(modelio);
-            orderMilliseconds[order - 1] += std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - orderBegin).count();
-        }
-        // 每组读回 GPU 统计并累加到 CPU 的 uint64/double 汇总中。
-        // Reset/read per group so 2001-band jobs cannot wrap uint32 GPU
-        // counters. The inexpensive 128-byte transfer feeds uint64 totals.
-        // （计数器按光谱分组在 GPU 端清零，故每组读回一次；CPU 端用 64 位累加。）
-        const auto groupStats = readScatteringStats(modelio);
-        for (size_t index = 0; index < scatteringStats.size(); ++index) {
-            auto& total = scatteringStats[index];
-            const auto& value = groupStats[index];
-            total.maxStepTruncations += value.maxStepTruncations;
-            total.transmittanceStops += value.transmittanceStops;
-            total.tracedRays += value.tracedRays;
-            total.reserved += value.reserved;
-            total.absorbedShortwave += value.absorbedShortwave;
-            total.absorbedPar += value.absorbedPar;
-            total.transmittanceResidual += value.transmittanceResidual;
-            total.truncatedResidual += value.truncatedResidual;
-        }
-        first = end;
-    }
-    const double shortwaveMs = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - shortwaveBegin).count();
-    // 步骤 3.4：写散射诊断文件并打印摘要。
-    writeScatteringStats(modelio, scatteringStats, shortwaveMs, orderMilliseconds);
-    }
+    // 步骤 2–3：短波（太阳可见度、直射、多次散射）。2026-12-16 原样移到 runShortwave（敏感度热启动复用），逐位不变。
+    runShortwave(modelio, true);
 
     // 步骤 4：直射热红外 pass（当前着色器已禁用：清零 directTrad 后即返回，
     // 天空向下长波由后面的 diffuseTIR 一并计入，见 voxelrad_direct_TIR.comp 文件头）。
@@ -762,9 +637,9 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     const auto evaluateAerodynamics = [&]() {
         if (stability) {
             uploadStability(modelio, true, inverseL);
-            clearEnergyState(modelio);
         }
-        submit(modelio, VoxelEBStage::aero, voxelSize1D, std::nullopt, std::nullopt);
+        submit(modelio, VoxelEBStage::aero, voxelSize1D, std::nullopt, std::nullopt,
+               stability ? stateReadback.buffer : VK_NULL_HANDLE);
         waitFence(modelio);
         if (!stability) return;
         ++modelio->stabilityAeroUpdates;
@@ -822,38 +697,34 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     // （H/LE/G 通量）→ 清零 EBState → budget（牛顿更新温度，并原子统计未收敛状态数）→ 可选的
     // 船体水温更新 / MOST 稳定度更新 → 收敛判断。收敛条件：迭代 ≥ 3 次（kiter ≥ 2）且
     // 未收敛状态数为 0（MOST 开启时还要求 1/L 收敛）。
-    for(int kiter = 0;kiter < iterationLimit; kiter++) {
-        // Also read by budget.comp for its damping schedule; the biochemical
-        // pass only runs (and reads it) while kiter < physiologyIterations.
-        setting.energyIteration = kiter;
-
-        // 7.1 热红外漫射：用当前温度重算体元入射长波。
-        submit(modelio, VoxelEBStage::diffuseTIR, voxelSize1D, std::nullopt, std::nullopt);
-        waitFence(modelio);
-
-        //--------------------------------------------------
-
-        // 7.2 叶片生化/气孔（仅前 physiologyIterations 次迭代）。
-        if(kiter < physiologyIterations) {
-            setting.energyIteration = kiter;
-            submit(modelio, VoxelEBStage::bio, voxelSize1D, std::nullopt, std::nullopt);
-            waitFence(modelio);
+    // 长波、生理、蒸散、收支之间没有主机决策。小/中场景合并为一次队列提交，
+    // 各阶段之间仍有完整的 SSBO 屏障。大场景限制命令长度；逐阶段计时时保留单独提交。
+    const bool batchEnergy = modelio->n_voxel <= 262144 && !voxelflags::passTimingEnabled() &&
+        !stream_engine::environment("STREAM_ENGINE_VOXEL_SEPARATE_PASSES");
+    const auto energyPasses = [&](int iteration, bool finalize) {
+        VkCommandBuffer batch = VK_NULL_HANDLE;
+        if (batchEnergy) {
+            batch = modelio->m_genCmdBuf.createCommandBuffer();
+            m_inFlight.push_back(batch);
         }
-
-
-        //--------------------------------------------------
-
-
-        // 7.3 蒸散与显热/潜热/热储通量。
-        submit(modelio, VoxelEBStage::evapo, voxelSize1D, std::nullopt, std::nullopt);
-        waitFence(modelio);
-
-        //--------------------------------------------------
-        // 7.4 清零 EBState 后派发 budget：更新温度，并累计未收敛个数与稳定度所需的显热等。
-        clearEnergyState(modelio);
-
-        submit(modelio, VoxelEBStage::budget, voxelSize1D, std::nullopt, std::nullopt);
-        waitFence(modelio);
+        const auto pass = [&](VoxelEBStage stage) {
+            const bool budget = stage == VoxelEBStage::budget;
+            submit(modelio, stage, voxelSize1D, std::nullopt, std::nullopt,
+                   budget ? stateReadback.buffer : VK_NULL_HANDLE, batch);
+            if (!batchEnergy || budget) waitFence(modelio);
+        };
+        if (!finalize) setting.energyIteration = iteration;
+        pass(VoxelEBStage::diffuseTIR);
+        if (iteration < physiologyIterations) {
+            setting.energyIteration = iteration;
+            pass(VoxelEBStage::bio);
+        }
+        pass(VoxelEBStage::evapo);
+        setting.energyFinalize = finalize ? 1 : 0;
+        pass(VoxelEBStage::budget);
+    };
+    for(int kiter = 0;kiter < iterationLimit; kiter++) {
+        energyPasses(kiter, false);
         modelio->energyIterations = kiter + 1;
         EBState state{};
         const bool updateMost = stability && modelio->stabilityAvailable;
@@ -980,6 +851,9 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
         }
         if (updateMost && kiter + 1 == kNormalIterations) {
             // 普通迭代预算用完仍未闭合：进入括号法回退（见上）。
+            // 注（2026-12-14 实测复核 A9-1）：此处不能用 !stabilityConverged 门控——傍晚 H 过零时
+            // 50 次处 1/L 可能瞬时落入近中性满足 stabilityConverged，但仍有数千体元未闭合（crop 节点 32）；
+            // 括号法冻结 1/L 后温度场才能收敛，不可提前退出（crop-hapke 节点 36 在第 124 次闭合）。
             bracketMode = true;
             iterationLimit = kNormalIterations * (1 + kBracketBudget);
             bracketInner = 0;
@@ -997,19 +871,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     // exchange fluxes at that final temperature before advancing history.
     // The final budget dispatch checks residuals without another Newton
     // update. An invalid candidate restores its previous temperature.
-    submit(modelio, VoxelEBStage::diffuseTIR, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-    if(modelio->energyIterations < physiologyIterations) {
-        setting.energyIteration = modelio->energyIterations;
-        submit(modelio, VoxelEBStage::bio, voxelSize1D, std::nullopt, std::nullopt);
-        waitFence(modelio);
-    }
-    submit(modelio, VoxelEBStage::evapo, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-    clearEnergyState(modelio);
-    setting.energyFinalize = 1;
-    submit(modelio, VoxelEBStage::budget, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
+    energyPasses(modelio->energyIterations, true);
     EBState finalState{};
     modelio->energyFinalUnconvergedStateCount = readEnergyState(modelio, stateReadback, &finalState);
     modelio->energyActiveVoxelCount = 0;
@@ -1029,6 +891,8 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     const auto convergence = decision.status;
     modelio->energyExceededMaximum = decision.exceededMaximum;
     // 步骤 9：提交本节点的温度历史（超过阈值的节点同样提交，后面的节点沿用它的状态）。
+    // 2026-12-16：control.voxelSensitivity 在过境节点提交前快照（未配置时为空，什么都不做）。
+    if (modelio->beforeHistoryCommit) modelio->beforeHistoryCommit();
     submit(modelio, VoxelEBStage::updateTp, voxelSize1D, std::nullopt, std::nullopt);
     waitFence(modelio);
     modelio->energyStateCommitted = true;
@@ -1037,6 +901,175 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     return convergence;
 }
 
+
+// 2026-12-16：runEB 的短波段（步骤 2–3，原样移出；runEB 以 diagnostics = true 调用，结果逐位不变）。
+//   diagnostics = false（control.voxelSensitivity 重算短波）时不写散射诊断与 SHORTWAVE_SKIPPED 日志。
+void Command::runShortwave(std::shared_ptr<VoxelebIO> &modelio, bool diagnostics) {
+    using namespace stream_engine;
+    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
+    const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
+    auto & setting = modelio->setting;
+
+    // 步骤 2：判定“无短波节点”：实测入射短波 Rin 不超过 1e-3 W m-2 且太阳天顶角 ≥ 90°
+    // （无太阳角信息时按 180° 即夜间处理）。此类节点跳过 gap/直射/散射三类 pass，改为清零短波缓冲。
+    // A node with the sun below the horizon and no measured shortwave has no
+    // sunbeam and no sky VNIR source: the gap, direct and every scattering order
+    // would accumulate exactly zero. Clearing those fields and skipping the three
+    // passes is numerically identical to tracing them and removes the dominant
+    // cost of night nodes.
+    constexpr float kShortwaveFloor = 1.0e-3f;
+    const float solarZenith = modelio->angles.empty() ? 180.0f : modelio->angles.front().sza;
+    const bool noShortwaveNode = !(modelio->meteo.Rin > kShortwaveFloor) && solarZenith >= 90.0f;
+
+    // 散射阶数上限：XML/JSON 读取处（fileio.cpp、fileio_json.cpp）已限定 shortwaveScatteringOrders 为 1~3，
+    // 这里再做一次防御性检查，保证下面按阶累加的 orderMilliseconds（3 项）不会越界。
+    if (modelio->shortwaveScatteringOrders < 1 || modelio->shortwaveScatteringOrders > 3)
+        throw std::runtime_error("shortwaveScatteringOrders must be 1, 2 or 3");
+    std::array<double, 3> orderMilliseconds{};
+    std::array<ScatteringAggregate, 4> scatteringStats{};
+    modelio->solarStats = SolarVisibilityStats{};
+    modelio->solarBeamIrradiance = 0.0;
+    if (noShortwaveNode) {
+        const auto skipBegin = std::chrono::steady_clock::now();
+        clearShortwaveFields(modelio);
+        const double skipMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - skipBegin).count();
+        if (diagnostics) writeScatteringStats(modelio, scatteringStats, skipMs, orderMilliseconds);
+        if (diagnostics) std::cout << "SHORTWAVE_SKIPPED\tnode=" << modelio->k_node
+                  << "\trin=" << modelio->meteo.Rin
+                  << "\tsza=" << solarZenith << std::endl;
+    } else {
+    // 步骤 3.1：太阳可见度（gap 阶段）：先清零统计，派发后读回统计并换算束辐照度。
+    resetSolarStats(modelio);
+    submit(modelio, VoxelEBStage::gap, voxelSize1D, std::nullopt, std::nullopt);
+    waitFence(modelio);
+    modelio->solarStats = readSolarStats(modelio);
+    modelio->solarBeamIrradiance = solarBeamNormalIrradiance(modelio);
+
+    // 步骤 3.2：VNIR 直射短波吸收。
+    submit(modelio, VoxelEBStage::directVNIR, voxelSize1D, std::nullopt, std::nullopt);
+    waitFence(modelio);
+
+    const auto shortwaveBegin = std::chrono::steady_clock::now();
+    if (uint64_t(modelio->n_voxel) * 64 > UINT32_MAX) {
+        throw std::runtime_error("VoxelEB: " + voxellimits::grouped(uint64_t(modelio->n_voxel))
+            + " voxels exceed the 32-bit scattering diagnostic counters of one spectral group (at most "
+            + voxellimits::grouped(UINT32_MAX / 64) + " voxels). Reduce the scene size.");
+    }
+    // 步骤 3.3：多次散射。scatteringStage 取值：0 清零漫射吸收累加量；1 追踪未碰撞天空场并缓存
+    // 间隙透过率；4 复用缓存、仅按本组天空辐照缩放；2 构造第 order 阶散射源；3 追踪第 order 阶
+    // 入射场并累计吸收（定义见 voxelrad_scattering_VNIR.comp 文件头）。
+    setting.scatteringStage = 0;
+    setting.scatteringOrders = modelio->shortwaveScatteringOrders;
+    submit(modelio, VoxelEBStage::scatteringTrace, voxelSize1D, std::nullopt, std::nullopt);
+    waitFence(modelio);
+    // 按光谱分组循环 VNIR 波段下标 0..2000（共 2001 个，1 nm 间隔）；每组宽度为 n_jump（至少 1）。
+    // 分组在下标 301 处强制断开，使 PAR（含 700 nm）落在同一积分域。
+    // Each spectral group owns the entire directional field until all its
+    // orders finish. Reusing two fields keeps memory independent of K.
+    const int width = std::max(setting.n_jump, 1);
+    bool skyTransmittanceReady = false;
+    for (int first = 0; first < 2001;) {
+        resetScatteringStats(modelio);
+        int end = std::min(first + width, 2001);
+        // PAR includes 700 nm: indices 0..300 form one integration domain.
+        if (first < 301 && end > 301) end = 301;
+        setting.scatteringBandStart = first;
+        setting.scatteringBandEnd = end;
+        // Stage 1 traces the spectrally neutral uncollided sky field once per
+        // node and stores its gap transmittance; later groups (stage 4) only
+        // rescale it by their sky irradiance instead of retracing 64 rays.
+        setting.scatteringStage = skyTransmittanceReady ? 4 : 1;
+        setting.scatteringOrder = 0;
+        submit(modelio, VoxelEBStage::scatteringTrace, voxelSize1D, std::nullopt, std::nullopt);
+        waitFence(modelio);
+        skyTransmittanceReady = true;
+        // 逐阶散射：先 stage 2 由上一阶入射场构造源，再 stage 3 追踪本阶入射场；
+        // orderMilliseconds[order-1] 累加各阶耗时（诊断用，数组只有 3 项，对应最多 3 阶）。
+        for (int order = 1; order <= modelio->shortwaveScatteringOrders; ++order) {
+            const auto orderBegin = std::chrono::steady_clock::now();
+            setting.scatteringOrder = order;
+            setting.scatteringStage = 2;
+            submit(modelio, VoxelEBStage::scatteringVNIR, voxelSize1D, std::nullopt, std::nullopt);
+            waitFence(modelio);
+            setting.scatteringStage = 3;
+            submit(modelio, VoxelEBStage::scatteringTrace, voxelSize1D, std::nullopt, std::nullopt);
+            waitFence(modelio);
+            orderMilliseconds[order - 1] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - orderBegin).count();
+        }
+        // 每组读回 GPU 统计并累加到 CPU 的 uint64/double 汇总中。
+        // Reset/read per group so 2001-band jobs cannot wrap uint32 GPU
+        // counters. The inexpensive 128-byte transfer feeds uint64 totals.
+        // （计数器按光谱分组在 GPU 端清零，故每组读回一次；CPU 端用 64 位累加。）
+        const auto groupStats = readScatteringStats(modelio);
+        for (size_t index = 0; index < scatteringStats.size(); ++index) {
+            auto& total = scatteringStats[index];
+            const auto& value = groupStats[index];
+            total.maxStepTruncations += value.maxStepTruncations;
+            total.transmittanceStops += value.transmittanceStops;
+            total.tracedRays += value.tracedRays;
+            total.reserved += value.reserved;
+            total.absorbedShortwave += value.absorbedShortwave;
+            total.absorbedPar += value.absorbedPar;
+            total.transmittanceResidual += value.transmittanceResidual;
+            total.truncatedResidual += value.truncatedResidual;
+        }
+        first = end;
+    }
+    const double shortwaveMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - shortwaveBegin).count();
+    // 步骤 3.4：写散射诊断文件并打印摘要。
+    if (diagnostics) writeScatteringStats(modelio, scatteringStats, shortwaveMs, orderMilliseconds);
+    }
+}
+
+// 2026-12-16：control.voxelSensitivity 的热启动迭代（见 command.h）。调用前 GPU 状态应为收敛态（温度、气孔状态等），
+//   温度历史为上一节点（调用方从 runEB 提交前的快照恢复）。FluidParameters 里的 w*、场景显热、1/L、街谷气温保持
+//   runEB 结束时的值（冻结）；气动阻抗按当前气象重算一次（风速、气温扰动由此进入）。
+void Command::runEnergyFixed(std::shared_ptr<VoxelebIO> &modelio, int iterations) {
+    using namespace stream_engine;
+    modelio->m_currentSemaphore = 1;
+    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
+    const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
+    auto & setting = modelio->setting;
+    nvvk::Buffer stateReadback = checkedBuffer(modelio->m_pAlloc->createBuffer(
+        sizeof(EBState), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/command.cpp:sensitivity");
+    constexpr int physiologyIterations = 25;  // 与 runEB 相同
+    setting.energyFinalize = 0;
+    uploadExchangeParameters(modelio);
+    submit(modelio, VoxelEBStage::directTIR, voxelSize1D, std::nullopt, std::nullopt);
+    waitFence(modelio);
+    submit(modelio, VoxelEBStage::aero, voxelSize1D, std::nullopt, std::nullopt, stateReadback.buffer);
+    waitFence(modelio);
+    const auto passes = [&](int iteration, bool finalize) {
+        if (!finalize) setting.energyIteration = iteration;
+        submit(modelio, VoxelEBStage::diffuseTIR, voxelSize1D, std::nullopt, std::nullopt);
+        waitFence(modelio);
+        if (iteration < physiologyIterations) {
+            setting.energyIteration = iteration;
+            submit(modelio, VoxelEBStage::bio, voxelSize1D, std::nullopt, std::nullopt);
+            waitFence(modelio);
+        }
+        submit(modelio, VoxelEBStage::evapo, voxelSize1D, std::nullopt, std::nullopt);
+        waitFence(modelio);
+        setting.energyFinalize = finalize ? 1 : 0;
+        submit(modelio, VoxelEBStage::budget, voxelSize1D, std::nullopt, std::nullopt, stateReadback.buffer);
+        waitFence(modelio);
+    };
+    for (int kiter = 0; kiter < iterations; ++kiter) passes(kiter, false);
+    passes(iterations, true);
+    setting.energyFinalize = 0;
+    modelio->m_pAlloc->destroy(stateReadback);
+}
+
+// 2026-12-16：只提交温度历史（runEB 第 9 步）。
+void Command::commitHistory(std::shared_ptr<VoxelebIO> &modelio) {
+    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
+    submit(modelio, VoxelEBStage::updateTp, glm::ivec3(grid.x, 1, grid.z), std::nullopt, std::nullopt);
+    waitFence(modelio);
+}
 
 // 模块 D：runRT —— 传感器成像。按图像尺寸二维派发 out 阶段（voxelrad_image.comp），
 // 每线程一个像素；依赖 runEB 已得到的温度/日照/漫射场。返回 true。
@@ -1070,8 +1103,8 @@ bool Command::runRT(std::shared_ptr<VoxelebIO> &modelio){
 bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
 {
     if (!modelio->fluid.enabled || modelio->fluidCellCount == 0 || iterations <= 0) return true;
-    const glm::ivec3 dispatch(
-        static_cast<int>((modelio->fluidCellCount + GROUP_SIZEX - 1) / GROUP_SIZEX), 1, 1);
+    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->fluidCellCount, GROUP_SIZEX);
+    const glm::ivec3 dispatch(grid.x, 1, grid.z);
 
     // Keep command buffers short enough for Windows' GPU watchdog while
     // avoiding a queue submission and fence wait for every LBM pass.
@@ -1086,7 +1119,11 @@ bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
-        // DEFERRED[中] GPU同步: 与 submit() 不同，这里每批第一个 fluidLbm 派发前没有任何屏障；VoxelEB 的 recordCommandBuffer 也不含屏障，因此上一次提交（budget/updateTp 或上一批的 fluidCommit）写入的 SSBO 对本批首个派发不保证可见（fence 只保证 host 侧可见）；建议：循环前先插入一次 srcAccess=SHADER_WRITE|TRANSFER_WRITE、src 阶段 ALL_COMMANDS 的内存屏障，与 submit() 一致。
+        // 首个 LBM 派发也必须看到上一批或前一时次的流体与温度写入。
+        memoryBarrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+        memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         for (int iteration = 0; iteration < batchSize; ++iteration) {
             recordCommandBuffer(command, modelio->m_descSet, modelio->m_pipelineLayout,
                                 modelio->m_pipelines[VoxelEBStage::fluidLbm], modelio->setting);
@@ -1103,7 +1140,7 @@ bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
                                  1, &memoryBarrier, 0, nullptr, 0, nullptr);
         }
 
-        vkEndCommandBuffer(command);
+        vkCheck(vkEndCommandBuffer(command), "VoxelEB fluid vkEndCommandBuffer");
         VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &command;
@@ -1194,7 +1231,8 @@ bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
 // 说明：inSemaphores/outSemaphore 参数目前未使用（等待/信号语句已被注释掉）。
 //       环境变量 STREAM_ENGINE_GPU_DIAGNOSTICS 存在时打印每个阶段号。
 void Command::submit(std::shared_ptr<VoxelebIO> &modelio, VoxelEBStage stage, glm::ivec3 dispatchSize,
-                     const std::optional<std::vector<VkSemaphore>> &inSemaphores, const std::optional<VkSemaphore> &outSemaphore)
+                     const std::optional<std::vector<VkSemaphore>> &inSemaphores, const std::optional<VkSemaphore> &outSemaphore,
+                     VkBuffer stateReadback, VkCommandBuffer batch)
 {
 
     auto & descSet = modelio->m_descSet;
@@ -1210,16 +1248,19 @@ void Command::submit(std::shared_ptr<VoxelebIO> &modelio, VoxelEBStage stage, gl
 
 
     auto & m_currentSemaphore = modelio->m_currentSemaphore;
-    // Preparing for the compute shader
-    VkCommandBuffer cmdBuf = modelio->m_genCmdBuf.createCommandBuffer();
-    m_inFlight.push_back(cmdBuf);
-
-//    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-//    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-//    beginInfo.pNext = nullptr;
-//    beginInfo.pInheritanceInfo = nullptr;
-//    vkBeginCommandBuffer(cmdBuf, &beginInfo);
-
+    VkCommandBuffer cmdBuf = batch;
+    if (cmdBuf == VK_NULL_HANDLE) {
+        cmdBuf = modelio->m_genCmdBuf.createCommandBuffer();
+        m_inFlight.push_back(cmdBuf);
+    }
+    if (stateReadback != VK_NULL_HANDLE) {
+        VkMemoryBarrier reset{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        reset.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        reset.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &reset, 0, nullptr, 0, nullptr);
+        vkCmdFillBuffer(cmdBuf, modelio->m_voxelio->m_pStateBuffer->buffer, 0, sizeof(EBState), 0);
+    }
     // 步骤 2：派发前的全局内存屏障（上一个阶段的着色器/传输写 → 本阶段读写）。
     // Queue/fence completion alone does not make previous SSBO writes visible
     // to this dispatch. This also orders the previous scattering pass globally.
@@ -1232,6 +1273,8 @@ void Command::submit(std::shared_ptr<VoxelebIO> &modelio, VoxelEBStage stage, gl
     recordCommandBuffer(cmdBuf, descSet, pipelineLayout, pipeline, setting );
     // 步骤 3：绑定并派发；push constant 在录制时按值拷贝进命令缓冲。
     vkCmdDispatch(cmdBuf, dispatchSize.x, dispatchSize.y, dispatchSize.z);
+    if (stateReadback != VK_NULL_HANDLE) recordStateCopy(cmdBuf, modelio, stateReadback);
+    if (batch != VK_NULL_HANDLE && stage != VoxelEBStage::budget) return;
 
     auto & semaphores = modelio->m_semaphores;
     // new semaphores
@@ -1246,7 +1289,7 @@ void Command::submit(std::shared_ptr<VoxelebIO> &modelio, VoxelEBStage stage, gl
 //    submitInfoCompute.pSignalSemaphores = outSemaphore.has_value() ? &outSemaphore.value() : & semaphores[m_currentSemaphore];
 
 
-    vkEndCommandBuffer(cmdBuf);
+    vkCheck(vkEndCommandBuffer(cmdBuf), "voxeleb vkEndCommandBuffer");
     // 步骤 4：提交到队列并用 m_fence 通知完成（调用者须 waitFence）。
     vkCheck(vkQueueSubmit( modelio->m_queue, 1, &submitInfoCompute,  modelio->m_fence), "VoxelEB vkQueueSubmit");
     m_currentSemaphore++;
@@ -1324,7 +1367,7 @@ void Command::recordCommandBuffer(VkCommandBuffer cmdBuf, VkDescriptorSet descSe
 void Command::waitFence(std::shared_ptr<VoxelebIO> &modelio)
 {
     const VkResult result = vkWaitForFences(modelio->m_device, 1, &(modelio->m_fence), VK_TRUE, UINT64_MAX);
-    if (result != VK_SUCCESS) throw std::runtime_error("VoxelEB GPU execution failed: " + std::to_string(result));
+    vkCheck(result, "VoxelEB GPU execution");
     if (voxelflags::passTimingEnabled() && passTiming().pendingStage >= 0) {
         PassTiming& timing = passTiming();
         const double elapsed = std::chrono::duration<double, std::milli>(
@@ -1335,7 +1378,7 @@ void Command::waitFence(std::shared_ptr<VoxelebIO> &modelio)
         ++timing.calls[timing.pendingStage];
         timing.pendingStage = -1;
     }
-    vkResetFences(modelio->m_device, 1,  &(modelio->m_fence));
+    vkCheck(vkResetFences(modelio->m_device, 1, &modelio->m_fence), "voxeleb vkResetFences");
     modelio->m_genCmdBuf.destroy(m_inFlight);
     m_inFlight.clear();
 }

@@ -1,3 +1,5 @@
+#include "../shared/histream/vkcheck.h"
+#include "../shared/io/engine_environment.h"
 // ==========================================================================
 // 文件：voxelrt.cpp
 // 功能：VoxelRT（体元辐射）模式的顶层驱动：初始化 Vulkan 资源、读取工程设置、创建 GPU 资源、
@@ -26,6 +28,7 @@
 #include "../shared/histream/buffercheck.h"
 #include "voxelrt.h"
 #include "../shared/physics/atmosphere_lut.h"
+#include "../shared/physics/voxel_microwave.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -225,7 +228,14 @@ bool Voxelrt::run(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO> &
     // 太阳角度与上一次相同时只重跑 out 阶段（成像），省去重算漫射传输。
     bool transportValid = false;
     float transportSza = 0.0f, transportSaa = 0.0f;
+    const auto* backend = stream_engine::environment("STREAM_ENGINE_COMPUTE_BACKEND");
+    const bool voxelSoftwareRun = backend && std::string(backend) == "cpu";
+    int observationOrdinal = 0;
     const auto runTransport = [&](const Angle& sun) {
+        ++observationOrdinal;
+        if (const char* fail = stream_engine::environment("STREAM_ENGINE_VOXEL_GPU_FAIL");
+            fail && std::string(fail) == "rt:" + std::to_string(observationOrdinal) && !voxelSoftwareRun)
+            throw VulkanExecutionError("injected voxel GPU observation failure");
         const bool reuse = transportValid && sun.sza == transportSza && sun.saa == transportSaa;
         if (modelio->acceleratedRadiationSolver) {
             m_pCommand->runRTAccelerated(modelio, 4, reuse);
@@ -410,10 +420,16 @@ void Voxelrt::outputRadiationProcess(std::shared_ptr<VoxelrtIO>& modelio) {
                 const float scatteredRadiance =
                     (reflectance + transmittance) * environmentRadiance;
                 const Thermal& thermal = modelio->m_meshio->thermals[mesh->thermalId];
+                // 2026-12-16：逐体元组分温度覆盖（> 0 时取覆盖值，与着色器 voxelTemperature 同一规则）。
+                const auto& overrides = modelio->voxelTemperatures;
+                const float overrideSunlit = 2 * voxel + 1 < overrides.size() ? overrides[2 * voxel] : -1.0f;
+                const float overrideShaded = 2 * voxel + 1 < overrides.size() ? overrides[2 * voxel + 1] : -1.0f;
+                const float sunlitTemperature = overrideSunlit > 0.0f ? overrideSunlit : thermal.sunlitTemperature;
+                const float shadedTemperature = overrideShaded > 0.0f ? overrideShaded : thermal.shadedTemperature;
                 shadedRadiance = scatteredRadiance + emissivity *
-                    planckRadiance(wavelength, thermal.shadedTemperature);
+                    planckRadiance(wavelength, shadedTemperature);
                 sunlitRadiance = scatteredRadiance + emissivity *
-                    planckRadiance(wavelength, thermal.sunlitTemperature);
+                    planckRadiance(wavelength, sunlitTemperature);
             }
 
             // 按日照比例混合受光/背阴两种状态：sunlit*S + shaded*(1-S)，与 JSON 的 aggregation 字段一致。
@@ -558,6 +574,45 @@ void Voxelrt::output(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO
         voxelrtBandNames(modelio->waves, modelio->isTemperature))) {
         throw std::runtime_error("VoxelRT GeoTIFF output failed");
     }
+    if ((fileio->m_pVoxelrtXml->microwavexml.enabled || fileio->m_pVoxelrtXml->radarxml.enabled) &&
+        modelio->m_voxelio && modelio->m_meshio && modelio->m_instanceio) {
+        try {
+            const auto kinds = histream::mw3d::classifyVoxelMeshes(*modelio->m_meshio, fileio->m_pVoxelrtXml->propxmls);
+            histream::mw3d::VoxelSceneView view;
+            view.grid = modelio->m_voxelio->nanoHandle.grid<int32_t>();
+            view.voxels = &modelio->m_voxelio->voxellinks;
+            view.meshes = &modelio->m_meshio->meshLinks;
+            view.instances = &modelio->m_instanceio->instanceLinks;
+            view.canopies = &modelio->m_meshio->canopies;
+            view.soilsets = &modelio->m_meshio->soilsets;
+            view.thermals = &modelio->m_meshio->thermals;
+            view.meshKindOverrides = &kinds;
+            // 2026-12-15：三维栅格参数的逐体元土壤含水量（空 = 材质 / BSM 值，原行为）。
+            if (!modelio->voxelSoilMoisture.empty()) view.voxelSoilMoisture = &modelio->voxelSoilMoisture;
+            view.bsmSmc = modelio->m_meshio->bsm.SMC;
+            view.voxelSizeXzy = modelio->voxelSize_XZY;
+            view.voxelLengthM = modelio->stepsize_surface;
+            histream::mw3d::VoxelViewRequest req;
+            req.sensor = modelio->sensor;
+            req.width = width;
+            req.height = height;
+            req.perspective = false;
+            req.orthCx = cx;
+            req.orthCy = cy;
+            req.angle = angle;
+            req.time = time;
+            req.kpos = -1;
+            req.outputDir = modelio->projectDir;
+            if (fileio->m_pVoxelrtXml->microwavexml.enabled &&
+                !histream::mw3d::renderAndWriteVoxelMicrowave(view, fileio->m_pVoxelrtXml->microwavexml, req, *fileio))
+                std::cerr << "voxelrt: warning: passive microwave GeoTIFF output failed; continuing\n";
+            if (fileio->m_pVoxelrtXml->radarxml.enabled &&
+                !histream::mw3d::renderAndWriteVoxelRadar(view, fileio->m_pVoxelrtXml->radarxml, req, *fileio))
+                std::cerr << "voxelrt: warning: active radar GeoTIFF output failed; continuing\n";
+        } catch (const std::exception& error) {
+            std::cerr << "voxelrt: warning: microwave/radar output failed (" << error.what() << "); continuing\n";
+        }
+    }
 }
 
 // 模块：透视投影或 UAV 航点观测的 TIFF 输出（不做正射重采样，像元与传感器像面一一对应）。
@@ -635,6 +690,43 @@ void Voxelrt::outputPos(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<Fil
         angle, time, fileio->m_pVoxelrtXml->atmospherexml.enabled ? "_v_a" : "_v", kpos, false,
         voxelrtBandNames(modelio->waves, modelio->isTemperature))) {
         throw std::runtime_error("VoxelRT GeoTIFF output failed");
+    }
+    if ((fileio->m_pVoxelrtXml->microwavexml.enabled || fileio->m_pVoxelrtXml->radarxml.enabled) &&
+        modelio->m_voxelio && modelio->m_meshio && modelio->m_instanceio) {
+        try {
+            const auto kinds = histream::mw3d::classifyVoxelMeshes(*modelio->m_meshio, fileio->m_pVoxelrtXml->propxmls);
+            histream::mw3d::VoxelSceneView view;
+            view.grid = modelio->m_voxelio->nanoHandle.grid<int32_t>();
+            view.voxels = &modelio->m_voxelio->voxellinks;
+            view.meshes = &modelio->m_meshio->meshLinks;
+            view.instances = &modelio->m_instanceio->instanceLinks;
+            view.canopies = &modelio->m_meshio->canopies;
+            view.soilsets = &modelio->m_meshio->soilsets;
+            view.thermals = &modelio->m_meshio->thermals;
+            view.meshKindOverrides = &kinds;
+            // 2026-12-15：三维栅格参数的逐体元土壤含水量（空 = 材质 / BSM 值，原行为）。
+            if (!modelio->voxelSoilMoisture.empty()) view.voxelSoilMoisture = &modelio->voxelSoilMoisture;
+            view.bsmSmc = modelio->m_meshio->bsm.SMC;
+            view.voxelSizeXzy = modelio->voxelSize_XZY;
+            view.voxelLengthM = modelio->stepsize_surface;
+            histream::mw3d::VoxelViewRequest req;
+            req.sensor = modelio->sensor;
+            req.width = width;
+            req.height = height;
+            req.perspective = true;
+            req.angle = angle;
+            req.time = time;
+            req.kpos = kpos;
+            req.outputDir = modelio->projectDir;
+            if (fileio->m_pVoxelrtXml->microwavexml.enabled &&
+                !histream::mw3d::renderAndWriteVoxelMicrowave(view, fileio->m_pVoxelrtXml->microwavexml, req, *fileio))
+                std::cerr << "voxelrt: warning: passive microwave perspective GeoTIFF output failed; continuing\n";
+            if (fileio->m_pVoxelrtXml->radarxml.enabled &&
+                !histream::mw3d::renderAndWriteVoxelRadar(view, fileio->m_pVoxelrtXml->radarxml, req, *fileio))
+                std::cerr << "voxelrt: warning: active radar perspective GeoTIFF output failed; continuing\n";
+        } catch (const std::exception& error) {
+            std::cerr << "voxelrt: warning: microwave/radar perspective output failed (" << error.what() << "); continuing\n";
+        }
     }
 }
 
