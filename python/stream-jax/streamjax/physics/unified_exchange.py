@@ -986,7 +986,7 @@ def ball_berry_bisect_update(ci, target, lower, upper, tolerance=None):
 
 @_quiet
 def ball_berry_solve(assimilation: Callable, ca, gb, ea, ei, g0, slope, ci_min_fraction=0.3, max_iterations=None,
-                     tolerance=None, *, xp=None) -> dict:
+                     tolerance=None, *, xp=None, loop_unroll=0) -> dict:
     """Self-consistent Ball–Berry (st, fe, ve): bisection on Ci in [Ci_min, Ca] (40 steps, 1e-6 ppm; 2026-12-08 lead decision, was 24 / 0.01 ppm).
 
     ``assimilation(ci)`` returns A (µmol m-2 s-1) for Ci (ppm); it must accept arrays of the broadcast shape.
@@ -1014,7 +1014,9 @@ def ball_berry_solve(assimilation: Callable, ca, gb, ea, ei, g0, slope, ci_min_f
     ci = ca_v
     done = xp.zeros(shape, dtype=bool)
     iterations = xp.zeros(shape, dtype=xp.int32 if xp is not np else np.int64)
-    for _ in range(nmax):
+
+    def bisect(_, carry):
+        lower, upper, ci, done, iterations = carry
         active = ~done
         ci = xp.where(active, 0.5 * (lower + upper), ci)
         target = target_of(a_of(ci))
@@ -1024,6 +1026,19 @@ def ball_berry_solve(assimilation: Callable, ca, gb, ea, ei, g0, slope, ci_min_f
         upper = xp.where(move & (ci > target), ci, upper)
         lower = xp.where(move & ~(ci > target), ci, lower)
         done = done | (active & conv)
+        return lower, upper, ci, done, iterations
+
+    carry = lower, upper, ci, done, iterations
+    unroll = int(loop_unroll) if HAVE_JAX and xp is jnp else 0
+    # The assimilation closure can introduce extra broadcast axes. Two steps
+    # propagate them first to the bounds/done, then to Ci and the counters,
+    # before entering a loop that requires a shape- and dtype-stable carry.
+    prefix = min(2, nmax) if unroll > 0 else nmax
+    for i in range(prefix):
+        carry = bisect(i, carry)
+    if prefix < nmax:
+        carry = jax.lax.fori_loop(prefix, nmax, bisect, carry, unroll=min(unroll, nmax - prefix))
+    _, _, ci, done, iterations = carry
     if xp is not np and HAVE_JAX:  # implicit derivative, values unchanged
         sg = jax.lax.stop_gradient
         ci_v = sg(ci)

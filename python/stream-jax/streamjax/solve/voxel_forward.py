@@ -27,7 +27,8 @@ from streamjax.forcing.voxel_fluid import (
 from streamjax.geometry.camera import RayBundle
 from streamjax.obs.rt_image import SensorAtmosphere
 from streamjax.radiation.voxel_eb import (
-    VoxelEBLight, VoxelEBOptics, VoxelEBShortwave, _longwave, _prepare_radiation, _scene_temperature, _shortwave,
+    VoxelEBLight, VoxelEBOptics, VoxelEBShortwave, _longwave, _longwave_cache, _prepare_radiation, _scene_temperature,
+    _shortwave,
 )
 from streamjax.radiation.voxel_rt import FACE_NORMALS, VoxelIllumination, VoxelOptics, VoxelRTImage, VoxelScene, voxel_rt
 from streamjax.solve.voxel_node import VoxelForcing
@@ -176,6 +177,26 @@ def _sample_air(scene, shape, cells, forcing, profiles, grid, terrain, weather, 
     return tuple(cases), None if profiles is None else tuple(updated)
 
 
+def _plan_longwave(prepared, max_steps, s, receivers, need_image):
+    """Return the table, its row IDs and whether it covers the camera environment.
+
+    Build directly in canonical grid order when feasible. Equal counts alone
+    do not prove that a group index list covers every active surface.
+    """
+    if prepared.exchange_table is not None:
+        return prepared.exchange_table, prepared.exchange_receivers, True
+    if need_image and receivers is not None:
+        complete = prepared.grid.receiver_indices
+        count = prepared.grid.material_id.size if complete is None else complete.size
+        # Don't trace a much larger environment on every iteration just for one image.
+        if count <= receivers.size * 1.25:
+            table = _longwave_cache(prepared, max_steps, s, complete)
+            if table is not None:
+                return table, complete, True
+    table = _longwave_cache(prepared, max_steps, s, receivers)
+    return table, receivers, receivers is None and table is not None
+
+
 def voxel_forward(initial_state: VoxelTimeState, groups, group_cells, scene: VoxelScene, optics: VoxelEBOptics,
                   wavelength_nm, nodes, *, scattering_orders=None, diffuse_directions=None, direction_weights=None,
                   max_steps=None, spectral_packet_size=None, voxel_scale=None, domain_columns=None,
@@ -184,7 +205,7 @@ def voxel_forward(initial_state: VoxelTimeState, groups, group_cells, scene: Vox
                   fluid_domain: VoxelFluidDomain | None = None, fluid_state: VoxelFluidState | None = None,
                   fluid_physics: VoxelFluidPhysics | None = None, fluid_substeps=1,
                   observation: VoxelForwardObservation | None = None, image_options=None,
-                  settings=None) -> VoxelForwardResult | VoxelFluidForwardResult:
+                  settings=None, transport=None) -> VoxelForwardResult | VoxelFluidForwardResult:
     """March coupled VoxelEB energy balances and optionally render the final scene.
 
     Each group owns distinct states in C-flat x/y/z order, followed by
@@ -241,8 +262,18 @@ def voxel_forward(initial_state: VoxelTimeState, groups, group_cells, scene: Vox
             fluid_state = initialize_voxel_fluid(fluid_domain, nodes[0].fluid_weather, velocity_scale=scale,
                                                  physics=fluid_physics, settings=s)
 
+    # The coupled solver reads only group receivers. Keep all cells as emitters;
+    # unmodelled cells can still provide prescribed temperatures. The final
+    # camera, unlike the iteration, may require a complete environment map.
+    receiver_count = sum(cell.size for cell in cells)
+    receivers = None
+    if 0 < receiver_count < template.size // 2:
+        receivers = jnp.concatenate(tuple(cell.ravel() for cell in cells))
+    options = {} if image_options is None else dict(image_options)
+    need_environment = (observation is not None and options.get('field') is None and
+                        'thermal_environment_temperature' not in options)
     state, steps, shortwave = initial_state, [], None
-    for case, fluid_steps in zip(nodes, substeps, strict=True):
+    for node_index, (case, fluid_steps) in enumerate(zip(nodes, substeps, strict=True)):
         air_grid = case.air_grid
         terrain = case.terrain_profile
         sample_vapor = case.sample_grid_vapor
@@ -264,8 +295,13 @@ def voxel_forward(initial_state: VoxelTimeState, groups, group_cells, scene: Vox
             sample_vapor = True
         prepared = _prepare_radiation(scene, optics, case.light, wavelength_nm,
                                       diffuse_directions, direction_weights, max_steps, s,
-                                      solar_periodic_traversals=solar_periodic_traversals, solar_max_steps=solar_max_steps)
+                                      solar_periodic_traversals=solar_periodic_traversals, solar_max_steps=solar_max_steps,
+                                      transport=transport)
         shortwave = _shortwave(prepared, optics, scattering_orders, max_steps, s, spectral_packet_size)
+        # Geometry, extinction, diffuse quadrature and rotation are fixed for
+        # this call. Weather and solar visibility affect the sources, not paths.
+        if node_index == 0:
+            lw_cache, receivers, image_covered = _plan_longwave(prepared, max_steps, s, receivers, need_environment)
         radiations = tuple(jax.tree.map(lambda value: jnp.take(value.ravel(), cell, mode="fill"), shortwave.radiation)
                            for cell in cells)
         forcing = tuple(cond._replace(sunlit_fraction=jnp.take(prepared.sunlit, cell, mode="fill"))
@@ -283,7 +319,7 @@ def voxel_forward(initial_state: VoxelTimeState, groups, group_cells, scene: Vox
 
         def update_longwave(temperatures, incoming, _):
             trial = _temperature_grid(template, cells, temperatures)
-            absorbed = _longwave(prepared, trial, max_steps, s).ravel()
+            absorbed = _longwave(prepared, trial, max_steps, s, cache=lw_cache, receivers=receivers).ravel()
             return tuple(rad._replace(diffuse_longwave=jnp.take(absorbed, cell, mode="fill"))
                          for cell, rad in zip(cells, incoming, strict=True))
 
@@ -297,11 +333,11 @@ def voxel_forward(initial_state: VoxelTimeState, groups, group_cells, scene: Vox
     accepted_scene = _accepted_scene(scene, temperature)
     image = None
     if observation is not None:
-        options = {} if image_options is None else dict(image_options)
         options.setdefault("max_steps", max_steps)
         options.setdefault("sensor_atmosphere", observation.sensor_atmosphere)
-        if nodes and options.get("field") is None and "thermal_environment_temperature" not in options:
-            absorbed = _longwave(prepared, temperature, max_steps, s)
+        if nodes and need_environment:
+            absorbed = _longwave(prepared, temperature, max_steps, s, cache=lw_cache if image_covered else None,
+                                 receivers=receivers if image_covered else None)
             emissivity = prepared.emissivity.reshape(absorbed.shape)
             resolved = emissivity > 1.e-3
             incident = jnp.where(resolved, absorbed / jnp.where(resolved, emissivity, 1.), prepared.sky_longwave)

@@ -7,8 +7,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from streamjax.radiation.voxel_eb import VoxelEBLight, VoxelEBOptics, voxel_eb_longwave, voxel_eb_shortwave
-from streamjax.radiation.voxel_rt import VoxelOptics, VoxelScene
+from streamjax.core.settings import load
+from streamjax.radiation.voxel_eb import VoxelEBLight, VoxelEBOptics, voxel_eb_longwave, voxel_eb_radiation, voxel_eb_shortwave
+from streamjax.radiation.voxel_rt import VoxelIllumination, VoxelOptics, VoxelScene, voxel_radiation
+from streamjax.radiation.voxel_transport import match_transport, prepare_voxel_transport
 
 
 WAVE = np.array([400., 575., 700., 875.])
@@ -92,6 +94,99 @@ def test_solar_ray_stops_at_first_dense_leaf_or_blocker():
         for blocker,expected in [(-1,np.exp(-10.)),(1,0.),(2,0.),(3,np.exp(-10.))]:
             np.testing.assert_allclose(run(20.,blocker),expected,atol=1e-14)
         np.testing.assert_allclose(jax.grad(run)(20.,3),-.5*np.exp(-10.),atol=1e-14)
+
+
+@pytest.mark.parametrize('orders', [1, 2])
+def test_scalar_first_sweep_preserves_superposition_and_spectral_packets(orders):
+    ids = np.arange(2, dtype=np.int32).reshape(1, 2, 1)
+    d = jnp.array([[0., 1., 0.], [0., -1., 0.]])
+    optics = VoxelEBOptics(VoxelOptics(REFLECTION, TRANSMISSION), .04)
+
+    def run(lad, direct, diffuse, width):
+        scene = VoxelScene(ids, jnp.zeros(3), 1., lad, ids == 0, 300., 295., canopy_lai=2.)
+        light = VoxelEBLight(d[0], direct * jnp.asarray(BEAM), diffuse * jnp.asarray(SKY), 312.)
+        r = voxel_eb_shortwave(scene, optics, light, WAVE, diffuse_directions=d, scattering_orders=orders,
+                               scattering_closure='scalar', spectral_packet_size=width).radiation
+        return jnp.stack([r.diffuse_shortwave, r.diffuse_par])
+
+    def compare(lad):
+        return run(lad, 1., 1., 3), run(lad, 1., 0., 4) + run(lad, 0., 1., 4)
+
+    values, tangents = jax.jit(lambda x: jax.jvp(compare, (x,), (jnp.ones_like(x),)))(1.2)
+    for a, b in (values, tangents):
+        np.testing.assert_allclose(a, b, rtol=2e-5, atol=2e-5, equal_nan=False)
+
+
+def _transport_fixture():
+    ids = np.array([0, 1, -1, 1], dtype=np.int32).reshape(1, 4, 1)
+    scene = VoxelScene(ids, np.zeros(3), 1., 1., ids == 0, 302., 292., leaf_midplanes=ids == 1)
+    optics = VoxelEBOptics(VoxelOptics(REFLECTION, TRANSMISSION), .04)
+    d = np.array([[0., 1., 0.], [0., -1., 0.], [.6, .8, 0.]])
+    return scene, optics, d
+
+
+def test_transport_plan_invalidates_each_layer_and_honours_budget():
+    scene, optics, d = _transport_fixture()
+    s = load('ve')
+    def build(**kwargs):
+        return prepare_voxel_transport(scene, optics, WAVE, diffuse_directions=d, max_steps=4,
+                                       fixed_extinction=True, **kwargs)
+    plan = build()
+    assert plan.status == 'geometry+depth+longwave'
+    assert build(budget_bytes=1).status == 'over-budget'
+    assert build(budget_bytes=0).paths is None
+    assert build(solar_periodic_traversals=1).paths is None
+    geometry = prepare_voxel_transport(scene, optics, WAVE, diffuse_directions=d, max_steps=4)
+    assert build(budget_bytes=geometry.nbytes + 16).status == 'geometry'
+    def match(scn=scene, opt=optics, angles=d, steps=4):
+        return match_transport(plan, scn, opt, WAVE, angles, None, steps, s)
+    assert match(scene._replace(temperature_sunlit=310.)) is plan
+    assert match(opt=optics._replace(longwave_reflectance=.2)) is plan
+    assert match(scene._replace(lad=.5)).paths.depth is None
+    assert match(scene._replace(medium_extinction=.2)).longwave is None
+    assert match(opt=optics._replace(shortwave=optics.shortwave._replace(leaf_projection=.7))).longwave is None
+    assert match(scene._replace(spacing=2.)) is None
+    assert match(scene._replace(opaque=~scene.opaque)) is None
+    assert match(angles=d[::-1]) is None and match(steps=3) is None
+    assert match(opt=optics.shortwave) is None
+    scene.material_id[0, 2, 0] = 1
+    assert match() is None
+
+
+@pytest.mark.parametrize('closure', ['scalar', 'directional'])
+def test_transport_plan_recomputes_sources_and_extinction_gradients(closure):
+    scene, optics, d = _transport_fixture()
+    plan = prepare_voxel_transport(scene, optics, WAVE, diffuse_directions=d, fixed_extinction=True)
+    def compute(x, table, vary_lad):
+        grid = scene._replace(lad=x if vary_lad else scene.lad, temperature_sunlit=295. + x)
+        light = VoxelEBLight(jnp.array([.2*x, 1., 0.]), BEAM*x, SKY, 310.+x)
+        sw = optics.shortwave._replace(reflectance=jnp.asarray(REFLECTION)*x)
+        opt = optics._replace(shortwave=sw, longwave_reflectance=.04*x)
+        r = voxel_eb_radiation(grid, opt, light, WAVE, diffuse_directions=d, scattering_orders=1,
+                               scattering_closure=closure, transport=table)
+        return jnp.stack((r.diffuse_longwave, r.diffuse_shortwave, r.direct_shortwave))
+    for vary in (False, True):
+        def evaluate(x, table):
+            return jax.jvp(lambda v: compute(v, table, vary), (x,), (jnp.ones_like(x),))
+        f = jax.jit(evaluate)
+        for x in (.7, 1.1):
+            actual = f(x, plan)
+            expected = f(x, None)
+            np.testing.assert_allclose(actual, expected, rtol=3e-5, atol=2e-4, equal_nan=False)
+
+
+def test_rt_transport_plan_reverse_gradient_and_dynamic_topology():
+    scene, optics, d = _transport_fixture()
+    opt = optics.shortwave
+    plan = prepare_voxel_transport(scene, opt, WAVE, diffuse_directions=d, fixed_extinction=True)
+    light = VoxelIllumination(d[0], BEAM, SKY)
+    def flux(lad, table, ids=None):
+        grid = scene._replace(lad=lad, material_id=scene.material_id if ids is None else ids)
+        return voxel_radiation(grid, opt, light, WAVE, diffuse_directions=d,
+                               collision_orders=2, transport=table).diffuse_radiance.sum()
+    f = jax.jit(jax.value_and_grad(flux))
+    for ids in (None, jnp.ones_like(scene.material_id)):
+        np.testing.assert_allclose(f(.8, plan, ids), f(.8, None, ids), rtol=2e-5, atol=1e-5, equal_nan=False)
 
 
 def scattered_reference(p, orders):

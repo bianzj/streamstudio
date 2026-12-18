@@ -209,7 +209,7 @@ def _boundary_molar(boundary_resistance, air_density):
 
 
 def ball_berry(assimilation, co2, boundary_resistance, vapor_pressure, temperature, g0, slope, ci_min_fraction,
-               air_density, *, tolerance=None, max_iterations=None):
+               air_density, *, tolerance=None, max_iterations=None, loop_unroll=0):
     """Self-consistent Ball-Berry (规范 §1.13, ``ue.ball_berry_solve``; one solver for st, fe and ve).
 
     ``assimilation(ci_ppm)`` is the net assimilation (umol m-2 s-1); ``vapor_pressure`` the ambient ea (hPa);
@@ -218,7 +218,7 @@ def ball_berry(assimilation, co2, boundary_resistance, vapor_pressure, temperatu
     ei = ue.saturation_vapour_pressure(temperature, xp=jnp)
     gb = _boundary_molar(boundary_resistance, air_density)
     return ue.ball_berry_solve(assimilation, co2, gb, vapor_pressure, ei, g0, slope, ci_min_fraction,
-                               max_iterations=max_iterations, tolerance=tolerance, xp=jnp)
+                               max_iterations=max_iterations, tolerance=tolerance, xp=jnp, loop_unroll=loop_unroll)
 
 
 def _molar_resistance(gs, air_density, rs_min, rs_max):
@@ -274,7 +274,7 @@ def _collatz_ve(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2
     """Method 0 with the unified Ball-Berry; Ca is the local CO2 (规范 §1.13); per-element validity mask."""
     m = _Collatz(leaf, temperature, par, vapor_pressure, pressure, rel_depth, co2, s, oxygen)
     r = ball_berry(m.assimilation, co2, boundary_resistance, vapor_pressure, temperature, m.intercept, m.slope,
-                   m.min_ci_fraction, air_density)
+                   m.min_ci_fraction, air_density, loop_unroll=s.get("control.ci_loop_unroll", 0))
     ci = r["ci"]
     gross = jnp.where(co2 == 0.0, 0.0, m.gross(ci))
     net = gross - m.rd

@@ -569,7 +569,7 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
         if cache is not None and options.get("field") is None:
             if "voxel_field" not in cache:
                 field_options = {key: options[key] for key in ("collision_orders", "max_steps", "diffuse_directions",
-                                                               "direction_weights") if key in options}
+                                                               "direction_weights", "transport") if key in options}
                 field = voxel_radiation(geometry.scene, voxel_optics, illumination, wavelengths,
                                         settings=settings, **field_options)
                 cache["voxel_field"] = field._replace(absorbed_volume=None, absorbed_surface=None)

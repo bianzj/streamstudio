@@ -17,6 +17,7 @@ class ProxyWeights(NamedTuple):
     tail: object
     last_leaf: object
     escape: object
+    volume_support: object
 
 
 def _lookup(grid, point):
@@ -145,4 +146,4 @@ def proxy_weights(prepared, receiver, origin, direction, track, cells, depth, *,
     last = jnp.max(jnp.where(volume & ~finished, jnp.arange(volume.size), -1))
     last_leaf = jnp.where(last >= 0, behind[jnp.maximum(last, 0)], receiver)
     return ProxyWeights(behind, volume_weight, ahead, surface_weight, normal[jnp.argmax(surface_weight)],
-                        tail, last_leaf, to_boundary*jnp.exp(-tail_end[-1]))
+                        tail, last_leaf, to_boundary*jnp.exp(-tail_end[-1]), volume & ~finished)

@@ -13,9 +13,11 @@ from streamjax.geometry.voxel_directions import voxel_dir_rotation
 from streamjax.radiation.net import _blackbody_exitance_ve
 from streamjax.radiation.voxel_periodic import periodic_solar_segments
 from streamjax.radiation.voxel_proxy import proxy_weights
+from streamjax.radiation.voxel_transport import match_transport
 from streamjax.radiation.voxel_rt import (
     FACE_NORMALS, VoxelIllumination, VoxelOptics, VoxelScene, _angle_from_cosine, _angular_set, _backing_cell,
-    _leaf_phase, _medium_phase, _path,
+    _angular_sum, _batched_map, _gpu_headroom, _leaf_phase, _map_receivers, _medium_phase,
+    _path, _path_capacity, _ray_batches,
     _prepare, _projection, _receiver_weights, _recollision, _segment_weights, _solar_visibility, _sqrt_nonnegative,
     _surface_brdf, _sweep, _unit, _voxel_state_shape,
 )
@@ -70,6 +72,10 @@ class _PreparedRadiation(NamedTuple):
     leaf_midplanes: jnp.ndarray | None
     exterior_leaf_cells: jnp.ndarray | None
     periodic_traversals: int
+    # Static receiver, direction and working-set limits from param.voxel_rt.
+    batch_settings: dict | None = None
+    exchange_table: object = None
+    exchange_receivers: jnp.ndarray | None = None
 
 
 class _AngularKernels(NamedTuple):
@@ -85,7 +91,7 @@ class _AngularKernels(NamedTuple):
 
 
 def _prepare_radiation(scene, optics, light, wavelength_nm, directions, direction_weights, max_steps, s,
-                       *, solar_periodic_traversals=0, solar_max_steps=None):
+                       *, solar_periodic_traversals=0, solar_max_steps=None, transport=None, geometry_only=False):
     p = s.section("param.voxel_rt")
     wave = jnp.atleast_1d(jnp.asarray(wavelength_nm))
     sun, _ = _unit(light.sun_direction)
@@ -141,9 +147,13 @@ def _prepare_radiation(scene, optics, light, wavelength_nm, directions, directio
             # Upward rays are traced only for mu > 0.01. Bound the metric
             # path to the scene top for callers without static project angles.
             solar_max_steps = max(solar_max_steps, 145 * (grid.shape[1] + 2))
-    solar = _solar_visibility(solar_grid, mat, rt_light, solar_max_steps, s, side_origins=side, use_side=use_side,
-                              cutoff=s["param.voxel_eb_radiation.solar_transmittance_cutoff"],
-                              periodic_traversals=solar_periodic_traversals, leaf_midplanes=midplanes)
+    if geometry_only:
+        # A reusable diffuse plan has no solar direction. Actual solves always trace their own beam.
+        solar = jnp.zeros_like(grid.lad)
+    else:
+        solar = _solar_visibility(solar_grid, mat, rt_light, solar_max_steps, s, side_origins=side, use_side=use_side,
+                                  cutoff=s["param.voxel_eb_radiation.solar_transmittance_cutoff"],
+                                  periodic_traversals=solar_periodic_traversals, leaf_midplanes=midplanes)
     faces_sun = ~grid.opaque | ((grid.normal @ rt_light.sun) > 0.0)
     if grid.first_face is not None:
         # The generated face's visibility is exported independently of its
@@ -164,9 +174,15 @@ def _prepare_radiation(scene, optics, light, wavelength_nm, directions, directio
     air = light.medium_air_temperature
     if air is not None:
         air = jnp.broadcast_to(jnp.asarray(air, dtype=mat.rho.dtype), grid.shape).ravel()[physical]
+    plan = match_transport(transport, scene, optics, wavelength_nm, directions, direction_weights, max_steps, s,
+                           solar_periodic_traversals)
+    if plan is not None:
+        grid = grid._replace(diffuse_paths=plan.paths)
     return _PreparedRadiation(grid, mat, rt_light, wave, angular, solar, sunlit, jnp.maximum(sky_longwave, 0.0),
                               emissivity, transmittance, albedo, air, scene.diffuse_rotation_shift, face_id, index_origin,
-                              midplanes, scene.exterior_leaf_cells, solar_periodic_traversals)
+                              midplanes, scene.exterior_leaf_cells, solar_periodic_traversals,
+                              {key: p[key] for key in ("map_batch", "map_batch_bytes", "direction_batch") if key in p},
+                              None if plan is None else plan.longwave, None if plan is None else plan.receivers)
 
 
 def _spherical_leaf_reflection(cosine):
@@ -288,8 +304,7 @@ def _directional_source(prepared, previous, kernels, first_order, p):
 
         return lax.cond(grid.active[cell], active, lambda _: zero, None)
 
-    cells = jnp.arange(grid.material_id.size)
-    return lax.map(jax.checkpoint(scatter), (cells, previous))
+    return _map_receivers(scatter, grid, previous, prepared.batch_settings, 1, previous.shape[-1] * previous.shape[1])
 
 
 def _hit_surface_source(prepared, cell, normal, direction, incident, first_order, params):
@@ -314,12 +329,19 @@ def _hit_surface_source(prepared, cell, normal, direction, incident, first_order
                            prepared.light.sun, emissive_direction, params)[0]
     return jnp.sum(diffuse * irradiance, axis=0) + direct * beam
 
-def _transport_path(prepared, receiver, origin, direction, projection, max_steps):
+
+def _transport_steps(prepared, max_steps):
+    if prepared.periodic_traversals and max_steps is None:
+        return sum(prepared.grid.shape) * (1 + prepared.periodic_traversals)
+    return _path_capacity(prepared.grid, max_steps, prepared.periodic_traversals)
+
+
+def _transport_path(prepared, receiver, origin, direction, projection, max_steps, angle_index=None):
     """Trace one gather ray in metres, returning state indices and dimensionless segment optical depth."""
     grid = prepared.grid
     if not prepared.periodic_traversals:
-        return _path(grid, origin, direction, projection, receiver, max_steps)
-    capacity = max_steps if max_steps is not None else sum(grid.shape) * (1 + prepared.periodic_traversals)
+        return _path(grid, origin, direction, projection, receiver, max_steps, angle_index=angle_index)
+    capacity = _transport_steps(prepared, max_steps)
     track, cells, material, solid, depth = _path(grid, origin, direction, projection, -1, capacity,
                                                periodic_axes=(True, False, True))
     if not cells.size:
@@ -349,7 +371,8 @@ def _directional_transport(prepared, max_steps, sources=None, *, surface_inciden
                 angle, direction, projection, weight = ray
 
                 def incoming(_):
-                    track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection, max_steps)
+                    track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection,
+                                                                   max_steps, angle)
                     if (prepared.leaf_midplanes is not None or grid.first_face is not None) and cells.size:
                         weights = proxy_weights(prepared, receiver, origin, direction, track, cells, depth, skip_own=True)
                         if sky:
@@ -386,8 +409,13 @@ def _directional_transport(prepared, max_steps, sources=None, *, surface_inciden
 
         return lax.cond(grid.active[receiver], integrate, lambda _: (empty, zero), None)
 
-    cells = jnp.arange(grid.material_id.size)
-    return lax.map(jax.checkpoint(receive), (cells, grid.receivers))
+    steps = _transport_steps(prepared, max_steps)
+    bands = 1 if sky else sources.shape[-1]
+    scalar = grid.lad.dtype.itemsize
+    # trace is sequential over directions, with a rematerialized path. Only
+    # angular outputs/weights persist; do not charge every ray's scratch at once.
+    retained = directions.shape[0] * (bands + 1) * scalar
+    return _map_receivers(receive, grid, grid.receivers, prepared.batch_settings, steps, bands, retained_bytes=retained)
 
 
 def _directional_incident(prepared, sky_fields, orders, max_steps, kernels, gain, p):
@@ -424,16 +452,19 @@ def _shortwave_packet(prepared, effective, sky_gap, orders, max_steps, p, contro
     if orders and kernels is None:
         sky = incident
         no_sky = light._replace(sky=jnp.zeros_like(light.sky))
-        beam_scattered = _sweep(grid, mat, no_sky, prepared.sunlit, jnp.zeros_like(sky), prepared.angular,
-                                max_steps, p, s, primary=True)
+        # The primary trace adds beam sources to the reflected incident field.
+        # Seed it with uncollided sky instead of tracing identical paths twice.
+        first = _sweep(grid, mat, no_sky, prepared.sunlit, sky, prepared.angular, max_steps, p, s, primary=True)
+        incident = sky + (first * gain if orders == 1 else first)
+
         def update(i, carry):
             previous, cumulative = carry
-            scattered = _sweep(grid, mat, light, prepared.sunlit, previous, prepared.angular, max_steps, p, s,
-                               primary=False)
-            current = scattered + jnp.where(i == 0, beam_scattered, 0.0)
+            current = _sweep(grid, mat, light, prepared.sunlit, previous, prepared.angular, max_steps, p, s,
+                             primary=False)
             return current, cumulative + current * jnp.where(i == orders - 1, gain, 1.0)
 
-        incident = lax.fori_loop(0, orders, update, (sky, sky))[1]
+        if orders > 1:
+            incident = lax.fori_loop(1, orders, update, (first, incident))[1]
 
     receiver_area_factor = jnp.where(grid.opaque, jnp.pi, 2.0 * jnp.pi)
     diffuse = absorptivity * incident * receiver_area_factor[:, None]
@@ -520,13 +551,13 @@ def _shortwave(prepared, optics, scattering_orders, max_steps, s, packet_size=No
         else:
             kernels = None
 
-            def escape_to_sky(direction, track, cells, volume, surface, escape):
+            def escape_to_sky(receiver, origin, direction, track, cells, solid, depth):
+                if prepared.leaf_midplanes is not None or grid.first_face is not None:
+                    return _uncollided_proxy_sky(prepared, receiver, origin, direction, track, cells, solid, depth)
+                _, _, escape, _, _ = _segment_weights(depth, solid)
                 return _sky_escape(direction, track, escape)
 
-            geometry_sky = None
-            if prepared.leaf_midplanes is not None or grid.first_face is not None:
-                geometry_sky = lambda *ray: _uncollided_proxy_sky(prepared, *ray)
-            sky_gap = _angular_query(prepared, max_steps, escape_to_sky, proxy_source=geometry_sky)
+            sky_gap = _angular_query(prepared, max_steps, escape_to_sky)
 
         def add_packet(period, total):
             indices = period * width + jnp.arange(width)
@@ -551,61 +582,171 @@ def _shortwave(prepared, optics, scattering_orders, max_steps, s, packet_size=No
                             prepared.emissivity.reshape(state_shape))
 
 
-def _angular_query(prepared, max_steps, source, rotation_settings=None, proxy_source=None):
+def _receiver_angles(prepared, receiver, rotation_settings):
     grid = prepared.grid
-    directions, _, projections = prepared.angular
+    angular = prepared.angular
+    if rotation_settings is not None and prepared.rotation_shift is not None:
+        cell = jnp.stack(jnp.unravel_index(_backing_cell(grid, receiver), grid.shape)) + prepared.index_origin
+        rotation = voxel_dir_rotation(cell, prepared.face_id[receiver], prepared.rotation_shift, grid.lad.dtype)
+        rotated = angular[0] @ rotation.T
+        projected = jax.vmap(lambda d: _projection(prepared.materials, d, rotation_settings))(rotated)
+        angular = rotated, angular[1], projected
+    return angular[0], angular[2], _receiver_weights(grid, receiver, angular)
+
+
+def _angular_batches(prepared, max_steps, receivers, retained_bytes=0):
+    grid = prepared.grid
+    selected = grid.receiver_indices if receivers is None else receivers
+    count = grid.material_id.size if selected is None else selected.size
+    complex_geometry = (grid.hex_lod is not None or grid.hex_medium is not None or
+                        prepared.exterior_leaf_cells is not None or bool(prepared.periodic_traversals))
+    return _ray_batches(prepared.batch_settings, count, _transport_steps(prepared, max_steps), 1,
+                        grid.lad.dtype.itemsize, prepared.angular[0].shape[0], retained_bytes=retained_bytes,
+                        complex_geometry=complex_geometry)
+
+
+def _angular_query(prepared, max_steps, source, rotation_settings=None, receivers=None):
+    grid = prepared.grid
     zero = jnp.zeros((), dtype=grid.lad.dtype)
+    batch, width = _angular_batches(prepared, max_steps, receivers)
 
     def receive(sample):
         receiver, origin = sample
 
         def integrate(_):
-            angular = prepared.angular
-            if rotation_settings is not None and prepared.rotation_shift is not None:
-                cell = jnp.stack(jnp.unravel_index(_backing_cell(grid, receiver),grid.shape))+prepared.index_origin
-                rotation = voxel_dir_rotation(cell,prepared.face_id[receiver],prepared.rotation_shift,grid.lad.dtype)
-                rotated = directions @ rotation.T
-                projected = jax.vmap(lambda d: _projection(prepared.materials,d,rotation_settings))(rotated)
-                angular = rotated,angular[1],projected
-            weights = _receiver_weights(grid, receiver, angular)
+            samples = (jnp.arange(prepared.angular[0].shape[0]), *_receiver_angles(prepared, receiver, rotation_settings))
 
-            def add(total, direction_sample):
-                direction, projection, weight = direction_sample
+            def contribution(direction_sample):
+                angle, direction, projection, weight = direction_sample
 
                 def transport(_):
-                    track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection, max_steps)
-                    if proxy_source is not None:
-                        return weight * proxy_source(receiver, origin, direction, track, cells, solid, depth)
-                    volume, opaque, escape, _, _ = _segment_weights(depth, solid)
-                    return weight * source(direction, track, cells, volume, opaque, escape)
+                    track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection,
+                                                                   max_steps, angle)
+                    return weight * source(receiver, origin, direction, track, cells, solid, depth)
 
-                contribution = lax.cond(weight > 0.0, transport, lambda _: zero, None)
-                return total + contribution, None
+                return lax.cond(weight > 0.0, transport, lambda _: zero, None)
 
-            incident, _ = lax.scan(jax.checkpoint(add), zero, (angular[0], angular[2], weights))
-            return incident
+            return _angular_sum(contribution, samples, zero, width)
 
         return lax.cond(grid.active[receiver], integrate, lambda _: zero, None)
 
-    cells = jnp.arange(grid.material_id.size)
-    return lax.map(jax.checkpoint(receive), (cells, grid.receivers))
+    steps = _transport_steps(prepared, max_steps)
+    if receivers is None:
+        return _map_receivers(receive, grid, grid.receivers, prepared.batch_settings, steps, 1, batch=batch)
+    cells = jnp.clip(receivers, 0, grid.material_id.size - 1)
+    return _batched_map(jax.checkpoint(receive), (cells, grid.receivers[cells]), batch)
 
 
-def _proxy_longwave(prepared, receiver, origin, direction, track, cells, solid, depth, volume_exitance, solid_exitance):
-    """Native OBJ leaf planes attribute flight extinction to the next hit, including on exit to sky."""
+class _LongwaveRay(NamedTuple):
+    """Temperature-independent coefficients; leading axes are receiver and direction."""
+    cells: jnp.ndarray
+    volume: jnp.ndarray
+    surface: jnp.ndarray
+    sky: jnp.ndarray
+    surface_cells: jnp.ndarray | None = None
+    last_leaf: jnp.ndarray | None = None
+    tail: jnp.ndarray | None = None
+    overflow: jnp.ndarray | None = None
+
+
+def _pack_proxy_events(w, capacity):
+    """Pack in flight order, retaining zero-extinction events with nonzero derivatives."""
+    support = w.volume_support
+    rank = jnp.cumsum(support, dtype=jnp.int32)
+    slot = jnp.where(support, rank - 1, capacity)
+    indices = jnp.zeros(capacity, jnp.int32).at[slot].set(jnp.arange(slot.size, dtype=jnp.int32), mode='drop')
+    volume = jnp.where(jnp.arange(capacity) < rank[-1], w.volume[indices], 0.)
+    # proxy_weights terminates after the first surface, including internal walls.
+    first = jnp.argmax(w.surface, keepdims=True)
+    return w.volume_id[indices], volume, w.surface_id[first], w.surface[first], rank[-1] > capacity
+
+
+def _longwave_ray(prepared, receiver, origin, direction, track, cells, solid, depth, capacity=0):
     grid = prepared.grid
-    if not cells.size:
-        return jnp.where((direction[1] > 0.) & ~track.truncated, prepared.sky_longwave, 0.)
-    weights = proxy_weights(prepared, receiver, origin, direction, track, cells, depth, skip_own=False)
-    last = weights.last_leaf
+    if cells.size and (prepared.leaf_midplanes is not None or grid.first_face is not None):
+        w = proxy_weights(prepared, receiver, origin, direction, track, cells, depth, skip_own=False)
+        ids, volume, surfaces, surface, overflow = (w.volume_id, w.volume, w.surface_id, w.surface, None)
+        if capacity:
+            ids, volume, surfaces, surface, overflow = _pack_proxy_events(w, capacity)
+        return _LongwaveRay(ids, volume, surface, jnp.where(direction[1] > 0., w.escape, 0.),
+                            surfaces, w.last_leaf, jnp.sum(w.tail), overflow)
+    volume, surface, escape, _, _ = _segment_weights(depth, solid)
+    return _LongwaveRay(cells, volume, surface, _sky_escape(direction, track, escape))
+
+
+def _apply_longwave_ray(prepared, ray, volume_exitance, solid_exitance):
+    grid = prepared.grid
+    boundary = ray.sky * prepared.sky_longwave
+    if ray.surface_cells is None:
+        return jnp.sum(ray.volume * volume_exitance[ray.cells] + ray.surface * solid_exitance[ray.cells], axis=-1) + boundary
+    # OBJ planes attribute the last flight to the last leaf, not to the last DDA cell.
+    last = ray.last_leaf
     last_source = jnp.where(~grid.opaque[last] & ~grid.medium[last], volume_exitance[last], 0.)
-    sky = jnp.where(direction[1] > 0., prepared.sky_longwave, 0.)
-    return (weights.volume @ volume_exitance[weights.volume_id]
-            + weights.surface @ solid_exitance[weights.surface_id]
-            + jnp.sum(weights.tail)*last_source + weights.escape*sky)
+    return (jnp.vecdot(ray.volume, volume_exitance[ray.cells])
+            + jnp.vecdot(ray.surface, solid_exitance[ray.surface_cells]) + ray.tail * last_source + boundary)
 
-def _longwave(prepared, temperature, max_steps, s):
+
+def _longwave_budget(s):
+    budget = int(s.get('param.voxel_eb_radiation.longwave_cache_bytes', -1))
+    if budget >= 0:
+        return budget
+    headroom = _gpu_headroom()
+    return 256 << 20 if headroom is None else min(8 << 30, headroom // 8)
+
+
+def _longwave_cache(prepared, max_steps, s, receivers=None, *, budget_limit=None):
+    """Build a bounded ray table once per solve, never across changes to geometry or LAD.
+
+    Cache only transport, not sky flux, sunlit fractions or temperatures. The
+    coefficients stay in the JAX graph so extinction derivatives are retained.
+    """
+    budget = _longwave_budget(s)
+    if budget_limit is not None:
+        budget = min(budget, budget_limit)
     grid = prepared.grid
+    count = grid.material_id.size if receivers is None else receivers.size
+    angles = prepared.angular[0].shape[0]
+    steps = _transport_steps(prepared, max_steps)
+    proxy = prepared.leaf_midplanes is not None or grid.first_face is not None
+    # Four candidate events per proxy segment, plus a possible exterior hit.
+    # Allow 64-bit indices when x64 is enabled, including the last-leaf ID.
+    scalar = grid.lad.dtype.itemsize
+    integer = 8 if jax.config.x64_enabled else 4
+    per_ray = (steps * (integer + 2 * scalar) + 2 * scalar if not proxy else
+               (4 * steps + 1) * (2 * integer + 2 * scalar) + integer + 3 * scalar)
+    capacity = 0
+    if proxy and steps > 0 and s.get('param.voxel_eb_radiation.longwave_compact', True):
+        capacity = steps
+        per_ray = (capacity + 1) * (integer + scalar) + integer + 3 * scalar + 1
+    if not count or steps <= 0 or count * angles * per_ray > budget:
+        return None
+    cells = jnp.arange(count) if receivers is None else jnp.clip(receivers, 0, grid.material_id.size - 1)
+    batch, width = _angular_batches(prepared, max_steps, cells, angles * per_ray)
+
+    def receive(receiver):
+        origin = grid.receivers[receiver]
+        directions, projections, weights = _receiver_angles(prepared, receiver, s)
+
+        def trace(sample):
+            angle, direction, projection = sample
+            track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection,
+                                                           max_steps, angle)
+            return _longwave_ray(prepared, receiver, origin, direction, track, cells, solid, depth, capacity)
+
+        rays = _batched_map(jax.checkpoint(trace), (jnp.arange(angles), directions, projections), width)
+        return rays, jnp.where(grid.active[receiver], weights, 0.)
+
+    rays, weights = _batched_map(jax.checkpoint(receive), cells, batch)
+    if rays.overflow is not None:
+        # One scalar outside the temperature loop. Never use a truncated table.
+        rays = rays._replace(overflow=jnp.any(rays.overflow & (weights > 0)))
+    return rays, weights
+
+
+def _longwave(prepared, temperature, max_steps, s, *, cache=None, receivers=None):
+    grid = prepared.grid
+    if cache is None and receivers is None and prepared.exchange_table is not None:
+        cache, receivers = prepared.exchange_table, prepared.exchange_receivers
     temperature = jnp.asarray(temperature, dtype=grid.lad.dtype)
     state_shape = _voxel_state_shape(grid)
     if temperature.shape != (*state_shape, 2):
@@ -622,24 +763,38 @@ def _longwave(prepared, temperature, max_steps, s):
     volume_exitance = jnp.where(grid.medium, medium_exitance, black)
     solid_exitance = (1.0 - prepared.thermal_transmittance) * black
 
-    def grey_source(direction, track, cells, volume, surface, escape):
-        boundary = jnp.where((direction[1] > 0.0) & ~track.truncated, escape * prepared.sky_longwave, 0.0)
-        return jnp.sum(volume * volume_exitance[cells] + surface * solid_exitance[cells]) + boundary
+    def grey_source(receiver, origin, direction, track, cells, solid, depth):
+        ray = _longwave_ray(prepared, receiver, origin, direction, track, cells, solid, depth)
+        return _apply_longwave_ray(prepared, ray, volume_exitance, solid_exitance)
 
-    def proxy_source(receiver, origin, direction, track, cells, solid, depth):
-        return _proxy_longwave(prepared, receiver, origin, direction, track, cells, solid, depth,
-                               volume_exitance, solid_exitance)
+    def retrace():
+        return _angular_query(prepared, max_steps, grey_source, rotation_settings=s, receivers=receivers)
 
-    use_proxy = prepared.leaf_midplanes is not None or grid.first_face is not None
-    incident = _angular_query(prepared, max_steps, grey_source, rotation_settings=s,
-                              proxy_source=proxy_source if use_proxy else None)
+    if cache is None:
+        incident = retrace()
+    else:
+        rays, weights = cache
+
+        # Avoid saving a full ray-sized gather for every backward time step.
+        @jax.checkpoint
+        def apply(volume, solid):
+            incoming = _apply_longwave_ray(prepared, rays, volume, solid)
+            return jnp.sum(jnp.where(weights > 0., weights * incoming, 0.), axis=-1)
+
+        def cached():
+            return apply(volume_exitance, solid_exitance)
+
+        incident = cached() if rays.overflow is None else lax.cond(rays.overflow, retrace, cached)
+    if receivers is not None:
+        incident = jnp.zeros_like(grid.lad).at[receivers].set(incident, mode="drop")
     faces = jnp.where(grid.opaque, 1.0, 2.0)
     return (faces * prepared.emissivity * incident).reshape(state_shape)
 
 
 def voxel_eb_shortwave(scene: VoxelScene, optics: VoxelEBOptics, light: VoxelEBLight, wavelength_nm, *,
                        scattering_orders=None, diffuse_directions=None, direction_weights=None, max_steps=None,
-                       spectral_packet_size=None, scattering_closure=None, solar_periodic_traversals=0, settings=None) -> VoxelEBShortwave:
+                       spectral_packet_size=None, scattering_closure=None, solar_periodic_traversals=0, settings=None,
+                       transport=None) -> VoxelEBShortwave:
     """Return grid SW/PAR and visibility on the VoxelEB energy-budget area basis.
 
     Direct and diffuse input arrays contain integrated energy in each supplied
@@ -655,18 +810,18 @@ def voxel_eb_shortwave(scene: VoxelScene, optics: VoxelEBOptics, light: VoxelEBL
     """
     s = resolve("ve", settings, ("ve",), "voxel_eb_shortwave")
     prepared = _prepare_radiation(scene, optics, light, wavelength_nm, diffuse_directions, direction_weights, max_steps, s,
-                                  solar_periodic_traversals=solar_periodic_traversals)
+                                  solar_periodic_traversals=solar_periodic_traversals, transport=transport)
     return _shortwave(prepared, optics, scattering_orders, max_steps, s, spectral_packet_size,
                       scattering_closure=scattering_closure)
 
 
 def voxel_eb_longwave(scene: VoxelScene, optics: VoxelEBOptics, light: VoxelEBLight, wavelength_nm, *,
                       temperature=None, diffuse_directions=None, direction_weights=None, max_steps=None,
-                      solar_periodic_traversals=0, settings=None):
+                      solar_periodic_traversals=0, settings=None, transport=None):
     """Return absorbed broadband diffuse LW [W m⁻²] at the supplied trial temperatures."""
     s = resolve("ve", settings, ("ve",), "voxel_eb_longwave")
     prepared = _prepare_radiation(scene, optics, light, wavelength_nm, diffuse_directions, direction_weights, max_steps, s,
-                                  solar_periodic_traversals=solar_periodic_traversals)
+                                  solar_periodic_traversals=solar_periodic_traversals, transport=transport)
     temperature = _scene_temperature(scene, prepared.grid.shape) if temperature is None else temperature
     return _longwave(prepared, temperature, max_steps, s)
 
@@ -683,11 +838,11 @@ def _scene_temperature(scene, shape):
 def voxel_eb_radiation(scene: VoxelScene, optics: VoxelEBOptics, light: VoxelEBLight, wavelength_nm, *,
                        temperature=None, scattering_orders=None, diffuse_directions=None, direction_weights=None,
                        max_steps=None, spectral_packet_size=None, scattering_closure=None,
-                       solar_periodic_traversals=0, settings=None) -> VoxelRadiation:
+                       solar_periodic_traversals=0, settings=None, transport=None) -> VoxelRadiation:
     """Return six flux fields on the physical grid or packed building state axis for one snapshot."""
     s = resolve("ve", settings, ("ve",), "voxel_eb_radiation")
     prepared = _prepare_radiation(scene, optics, light, wavelength_nm, diffuse_directions, direction_weights, max_steps, s,
-                                  solar_periodic_traversals=solar_periodic_traversals)
+                                  solar_periodic_traversals=solar_periodic_traversals, transport=transport)
     shortwave = _shortwave(prepared, optics, scattering_orders, max_steps, s, spectral_packet_size,
                           scattering_closure=scattering_closure)
     if temperature is None:

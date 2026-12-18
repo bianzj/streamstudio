@@ -310,6 +310,48 @@ V5 的跨引擎差异同时是反演的模型误差先验（`docs/stream-scope.m
 | 能量平衡 | 原生 Newton 斜率服务数值迭代。对反演使用的完整算子求导时，以函数说明中的分支、收敛和状态规则为准。历史状态在接受一个节点后推进。 |
 | STREAM 观测和反演 | 在确定的分类、有效像元掩码和光谱窗口内传播连续参数的梯度。先按观测算子合成辐亮度，再计算 BT 或 LST。 |
 
+**VoxelRT / VoxelEB 修改记录（2026-12-18）**
+
+体元、像元与方向支持分批并行；VoxelEB 合并标量短波首阶遍历，压缩长波传输表并复用于温度迭代和成像。新增显式传输计划，固定场景换参时可分别复用几何和消光权重。以下设置使用 `ve` 配置，不自动切换设备。
+
+- `param.voxel_rt.map_batch = 2048`：体元或像元的批大小上限，0 表示串行。`map_batch_bytes` 默认 8 GB，用于估算批大小，不限制总显存。环境变量 `STREAMJAX_MAP_BATCH` 可覆盖批大小设置。
+- `param.voxel_rt.compact_receivers = true`：工程加载器提供 NumPy 材质索引时，预选有效接收体元，保留追加的建筑面，输出恢复原始索引。JAX 数组或动态拓扑不读回主机。批量估算使用实际射线步数上限；顺序扫描的短波方向按单方向临时量加各方向保留量计费。整批可容纳时直接 `vmap`。
+- `param.voxel_rt.direction_batch = -1`：GPU 对 RT 散射、EB 标量短波天空项、长波建表及未命中缓存的长波查询联合分批，批内方向并行、求和保留方向顺序。自动模式最多 64 个方向，按射线容量、波段包、字长及分配器预算缩小接收者批次，目标每批不超过 32768 条射线。CPU 和无显存统计的设备默认逐方向执行；0/1 强制逐方向，正数大于 1 指定方向上限。`map_batch=0` 禁用两个轴的并行。HEX、含场外叶片或周期遍历的 EB 角查询保留原方向循环；方向性短波闭合的逐方向场单独调度，不改变闭合模式。
+- `param.voxel_eb_radiation.longwave_cache_bytes = -1`：自动模式在 JAX 追踪时取默认 GPU 分配器 `(bytes_limit - bytes_in_use) / 8`，最多 8 GiB；CPU 或无法查询时取 256 MiB。正数固定表预算，0 禁用。不是物理剩余显存或峰值上限；同一编译产物不随设备负载重算。共享显卡可手动调低预算后重新编译。
+- 默认 `voxel_forward` 一次调用内复用长波路径和传输权重，仍按节点更新天空、日照比例和热源。需要最终成像且全场接收行数不超过能量组行数的 125% 时优先尝试用完整索引建表；否则仅缓存能量组，成像重新查询全场。表超出预算则逐次追踪。不裁剪辐射源，不截断 LAD 梯度。缓存和重新追踪的方向归约可能有浮点舍入差异。跨调用复用需要显式传入下述 `transport`。
+- `control.ci_loop_unroll = 4`：VoxelEB Collatz 的 Ci 二分先执行两步稳定广播形状，再分组展开 `fori_loop`；设为 0 使用原 Python 展开。迭代上限、容差和隐式求导不变。
+
+- `param.voxel_eb_radiation.longwave_compact = true`：仅压缩 OBJ 叶片代理或生成建筑面的长波表，按几何命中顺序保留事件，包括对 LAD 导数有贡献的零消光事件。容量不足时回退到逐次追踪；设为 `false` 使用未压缩表。
+
+长波表含几何、消光、方向和遮挡关系，不写盘。天况、温度和日照组分随节点重算。标量短波在同一节点内复用天空透过率，每个波段包首阶把未碰撞天空场作为入射场，与直射源合并遍历，后续阶仍按原序累加；不合并波长，不复用长波代理命中规则，不更改方向性闭合。
+
+**固定网格多次正演：显式传输计划。** 单次正演不需要建计划。对同一场景反复换参，使用 `streamjax.radiation.voxel_transport.prepare_voxel_transport(scene, optics, wavelength_nm, ...)`；`VoxelOptics` 为 RT，`VoxelEBOptics` 为 EB，两者接收点规则不同，不能混用。`voxel_rt`、`voxel_radiation`、`voxel_eb_shortwave`、`voxel_eb_longwave`、`voxel_eb_radiation`、`voxel_forward` 均接受 `transport=plan`。EB 工程例：
+
+```python
+import jax
+import jax.numpy as jnp
+from streamjax.io.histream_voxel_eb import (
+    prepare_voxel_eb_project, prepare_voxel_eb_transport, run_voxel_eb_project,
+)
+
+project = prepare_voxel_eb_project(path)
+plan = prepare_voxel_eb_transport(project, fixed_extinction=True)
+print(plan.status, plan.nbytes)
+
+@jax.jit
+def thermal(scale, transport):
+    nodes = tuple(n._replace(light=n.light._replace(sky_longwave=n.light.sky_longwave * scale))
+                  for n in project.nodes)
+    return run_voxel_eb_project(project._replace(nodes=nodes), transport=transport).march.steps[-1].temperature
+
+for x in (1., 1.02, .98):
+    temperatures = jax.block_until_ready(thermal(jnp.float32(x), plan))
+```
+
+- `fixed_extinction=False`（默认）：只保存漫射射线穿过的体元、长度、出入位置和截断标记。改变 LAD、介质消光或叶倾角时按当前输入重新计算权重，适合求导。`True` 还尝试保存光学厚度与 EB 全场灰体长波表。改变材质反射/透射光谱、热源、气象仍重算相应源项，不复用上次辐射结果。太阳直射与相机不读取漫射表；EB 末次 RT 成像可另传 `image_options={'transport': rt_plan}`。
+- `plan.status` 报告建表结果：`geometry`、`geometry+depth`、`geometry+depth+longwave`，或 `disabled`、`over-budget`、`unsupported-geometry`、`unsupported-grid`、`dynamic-input`。未命中不修改计划。`budget_bytes` 只限制常驻表，省略时沿用长波自动预算；0 关闭跨调用计划，不影响普通正演内部临时缓存。无全局引用，使用完释放调用方持有的对象即可。
+- 在 jit 外建立计划；用普通数组参数传计划，不要把数 GiB 的表捕获为闭包常量。几何键包含模式、网格、材料位置、面、遮挡、方向集、步数和精度；失配或几何为 tracer 时自动走常规追踪。光学键失配或相关参数为 tracer 时只复用几何。校验在普通调用或 JAX 追踪时执行，具体数组可能读回主机。已编译函数捕获的工程属于静态常量，换工程请重建闭包，不要原地改写闭包数组。HEX、方向旋转、EB 周期遍历保留常规求解。计划仅缓存传输，改变会影响气动剖面或能量分组的工程参数时仍须同步更新相应工程输入。
+
 手工构造 FacetEB 批次时，输入索引必须是所覆盖面元状态的排列。常用入口
 [`pack_facets`](../streamjax/solve/facet_coupling.py) 生成满足该约定的批次。
 建筑原生案例的两个节点均使用全日照面；分数日照的温度与长波混合另有解析回归，见

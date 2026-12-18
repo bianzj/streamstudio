@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from scipy.optimize import root
 
+from streamjax.core.settings import load
 from streamjax.leaf.photosynthesis import LeafParams, farquhar, voxel_collatz
 from streamjax.leaf.sunlit_classes import sunlit_classes
 from streamjax.solve.voxel_node import VoxelForcing, VoxelRadiation, VoxelSurface, node_balance
@@ -35,6 +36,18 @@ def test_farquhar_c3_zero_oxygen_has_finite_temperature_gradient(variant, par, h
     difference = (net(temperature + step) - net(temperature - step)) / (2 * step)
     assert np.isfinite(net(temperature))
     np.testing.assert_allclose(jax.grad(net)(temperature), difference, rtol=2e-3, atol=2e-5, equal_nan=False)
+
+
+def test_voxel_ci_loop_matches_unrolled_for_lit_and_dark_classes():
+    def solve(temperature, unroll):
+        settings = load("ve", overrides={"control.ci_loop_unroll": unroll})
+        result = voxel_collatz(LeafParams(), temperature, jnp.array([0., 145., 660.]), 17., 978., -.36,
+                                416., 1.17, boundary_resistance=27., settings=settings)
+        return jnp.stack((result.ci_ppm, result.net, result.resistance))
+
+    for function in (solve, jax.jacfwd(solve)):
+        evaluate = jax.jit(function, static_argnums=1)
+        np.testing.assert_allclose(evaluate(303., 4), evaluate(303., 0), rtol=2e-5, atol=1e-6, equal_nan=False)
 
 
 def _native_kernel():

@@ -753,6 +753,10 @@ fog_smoke_floor = 0.35
 solar_cosine_min = 0.01                  # voxelrad_solar.comp:220
 collision_orders = 2                    # voxelrtio.h:148
 diffuse_directions = 64                  # H:shader/global.glsl:222
+map_batch = 2048                         # 体元或像元批大小上限；0 逐个串行
+direction_batch = -1                    # -1 GPU 自适应，0/1 顺序，正数为每批方向数上限
+compact_receivers = true                 # 工程静态网格只调度有效材质体元及追加面；动态 JAX 网格保持原状
+map_batch_bytes = 8.0e9                  # 每批工作内存估算预算（字节），非显存硬上限
 golden_angle = 2.399963229728653
 thermal_solar_max_nm = 6000.0
 sky_temperature = 250.0
@@ -788,6 +792,8 @@ shortwave_scattering_orders = 1         # H:src/base/structs.h:378
 shortwave_packet_size = 100             # JAX 工作集宽度，H:src/base/structs.h:377
 shortwave_scattering_closure = "auto"
 directional_working_bytes = 134217728   # JAX 逐方向分包的工作集预算
+longwave_cache_bytes = -1               # -1 按 GPU 分配器余量估算，CPU/未知 256 MiB；0 禁用，正数固定字节
+longwave_compact = true                # 压缩代理几何长波事件；容量不足回退重新追踪，false 保留原始表
 beam_projection_cosine_min = 0.05       # H:shader/voxeleb/voxelrad_direct_VNIR.comp:118–120
 shortwave_floor = 0.001                 # H:src/voxeleb/command.cpp:527–530
 
@@ -867,6 +873,7 @@ damping_other = [[8, 0.9], [20, 0.5], [inf, 0.25]]
 physiology_update_iterations = 25        # 之后冻结生理；H:command.cpp:644
 sunlit_classes = 8                       # H:biochemical.comp:62
 leaf_temperature_steps = 6               # H:biochemical.comp:63
+ci_loop_unroll = 4                       # JAX VoxelEB Collatz 二分循环每组步数；0 恢复 Python 全展开
 rs_damping = "geometric_mean"            # 第 2 次起 rs = sqrt(rs_prev·rs_new)；H:biochemical.comp:190-197
 # 2026-12-08 公式统一：roughness_sublayer_points 已删除（粗糙子层改用 Garratt φ*，规范 §1.2）。
 stability_relaxation = 0.5              # H:src/voxeleb/command.cpp:833

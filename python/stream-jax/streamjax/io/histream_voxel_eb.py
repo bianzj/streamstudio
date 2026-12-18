@@ -664,6 +664,23 @@ def prepare_voxel_eb_project(path, *, geometry: PreparedVoxels | None = None, as
                                   observation, domain, physics, substeps, s, options)
 
 
+def prepare_voxel_eb_transport(project: PreparedVoxelEBProject, *, fixed_extinction=False, budget_bytes=None,
+                               diffuse_directions=None, direction_weights=None, max_steps=None):
+    """Build an optional reusable plan for run_voxel_eb_project(..., transport=plan).
+
+    Keep the project topology concrete, and pass the plan as an argument to
+    jit. When overriding quadrature or steps, pass the same options to run.
+    """
+    from streamjax.radiation.voxel_transport import prepare_voxel_transport
+    options = project.forward_options
+    return prepare_voxel_transport(
+        project.geometry.scene, project.optics, project.wavelength_nm, settings=project.settings,
+        diffuse_directions=diffuse_directions, direction_weights=direction_weights,
+        max_steps=options.get('max_steps') if max_steps is None else max_steps,
+        solar_periodic_traversals=options.get('solar_periodic_traversals', 0),
+        fixed_extinction=fixed_extinction, budget_bytes=budget_bytes)
+
+
 def run_voxel_eb_project(project, *, prepare_options=None, **forward_options):
     """Run a JSON path or reusable prepared project through the VoxelEB JAX solver.
 

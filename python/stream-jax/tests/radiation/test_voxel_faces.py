@@ -5,11 +5,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from streamjax.radiation.voxel_eb import VoxelEBLight, VoxelEBOptics, voxel_eb_shortwave
-from streamjax.core.settings import resolve
-from streamjax.radiation.voxel_eb import _longwave, _prepare_radiation
-from streamjax.radiation.voxel_rt import VoxelFaceStates, VoxelIllumination, VoxelOptics, VoxelScene, voxel_rt
-from streamjax.solve.voxel_forward import _accepted_scene
+from streamjax.core.settings import load, resolve
+from streamjax.radiation.voxel_eb import (
+    VoxelEBLight, VoxelEBOptics, _longwave, _longwave_cache, _prepare_radiation, voxel_eb_shortwave,
+)
+from streamjax.radiation.voxel_rt import (
+    VoxelFaceStates, VoxelIllumination, VoxelOptics, VoxelScene, voxel_radiation, voxel_rt,
+)
+from streamjax.solve.voxel_forward import _accepted_scene, _plan_longwave
 
 
 NORMALS = ((0., 0., 1.), (0., 0., -1.), (-1., 0., 0.), (1., 0., 0.), (0., 1., 0.))
@@ -79,7 +82,8 @@ def test_uncollided_sky_at_internal_wall_uses_native_surface_hits(orders):
     np.testing.assert_allclose(result.radiation.diffuse_shortwave[-4], expected, rtol=0., atol=.001)
 
 
-def test_longwave_gather_uses_fractional_source_face_sunlit_area():
+@pytest.mark.parametrize("cached", [False, True])
+def test_longwave_gather_uses_fractional_source_face_sunlit_area(cached):
     # A +X gather from the first box sees only the second box's -X wall.
     # Prescribe its lit area independently of the computed solar visibility.
     with jax.experimental.enable_x64():
@@ -95,13 +99,160 @@ def test_longwave_gather_uses_fractional_source_face_sunlit_area():
         receiver = boxes.size + 3
         source = boxes.size + 5 + 2
         temp = jnp.full((prepared.sunlit.size, 2), 295.).at[source].set(jnp.array([315., 285.]))
+        receivers = jnp.array([receiver]) if cached else None
+        cache = _longwave_cache(prepared, 4, settings, receivers) if cached else None
+        assert (cache is not None) == cached
 
         def received(lit_fraction):
             sampled = prepared._replace(sunlit=prepared.sunlit.at[source].set(lit_fraction))
-            return _longwave(sampled, temp, 4, settings)[receiver]
+            return _longwave(sampled, temp, 4, settings, cache=cache, receivers=receivers)[receiver]
 
         fraction = .25
         flux, derivative = jax.jit(jax.value_and_grad(received))(fraction)
         emitted_hot, emitted_cold = 5.670374419e-8 * np.array([315., 285.])**4
         np.testing.assert_allclose(flux, fraction * emitted_hot + (1. - fraction) * emitted_cold, rtol=1e-10)
         np.testing.assert_allclose(derivative, emitted_hot - emitted_cold, rtol=1e-10)
+
+
+def test_longwave_cache_preserves_extinction_and_temperature_gradients_and_weather():
+    material = np.zeros((1, 3, 1), np.int32)
+    directions = jnp.array([[0., 1., 0.], [0., -1., 0.]])
+    optics = VoxelEBOptics(VoxelOptics(jnp.array([[.15]]), jnp.array([[.1]])), .04)
+    light = VoxelEBLight(directions[0], 0., 0., 300.)
+    receivers = jnp.array([0, 2])
+    settings = load("ve", overrides={"param.voxel_rt.direction_batch": 2})
+    tiny = load("ve", overrides={"param.voxel_eb_radiation.longwave_cache_bytes": 1})
+
+    def flux(lad, temperature, cached):
+        scene = VoxelScene(material, jnp.zeros(3), 1., lad, False, 295., 295.)
+        p = _prepare_radiation(scene, optics, light, jnp.array([550.]), directions, None, 64, settings)
+        assert _longwave_cache(p, 64, tiny, receivers) is None
+        cache = _longwave_cache(p, 64, settings, receivers) if cached else None
+        assert (cache is not None) == cached
+        t = jnp.full((1, 3, 1, 2), 295.).at[0, 1, 0, :].set(temperature)
+
+        def node(weather, temperatures):
+            return _longwave(weather, temperatures, 64, settings, cache=cache,
+                             receivers=receivers if cached else None).ravel()[receivers].sum()
+        return node(p, t) + node(p._replace(sky_longwave=p.sky_longwave + 50.), t + 2.)
+
+    evaluate = jax.jit(jax.value_and_grad(flux, argnums=(0, 1)), static_argnums=2)
+    expected, derivatives = evaluate(.8, 305., False)
+    actual, gradients = evaluate(.8, 305., True)
+    np.testing.assert_allclose((actual, *gradients), (expected, *derivatives), rtol=2e-5, equal_nan=False)
+    assert all(abs(float(value)) > 0 for value in gradients)
+
+
+def test_compact_proxy_marks_overflow_by_geometry_not_current_weight():
+    from types import SimpleNamespace
+    from streamjax.radiation.voxel_eb import _pack_proxy_events
+
+    w = SimpleNamespace(volume_support=jnp.array([True, False, True, True]),
+                        volume_id=jnp.array([3, 4, 7, 9]), volume=jnp.array([0., 0., .2, .4]),
+                        surface_id=jnp.array([1, 2, 3, 4]), surface=jnp.array([0., 0., 0., .3]))
+    assert _pack_proxy_events(w, 2)[-1]
+    ids, volume, surfaces, surface, overflow = _pack_proxy_events(w, 3)
+    assert not overflow
+    np.testing.assert_array_equal(ids, [3, 7, 9])
+    np.testing.assert_allclose(volume, [0., .2, .4])
+    np.testing.assert_array_equal(surfaces, [4])
+    np.testing.assert_allclose(surface, [.3])
+
+
+def test_compact_proxy_keeps_zero_depth_derivative_and_supports_overflow():
+    ids = np.zeros((1, 4, 1), np.int32)
+    d = jnp.array([[0., 1., 0.], [0., -1., 0.]])
+    light = VoxelEBLight(d[0], 0., 0., 260.)
+    optics = VoxelEBOptics(VoxelOptics(jnp.array([[.1]]), jnp.array([[.1]])), .04)
+    t = jnp.full((1, 4, 1, 2), 305.)
+    compact = load('ve')
+    dense = load('ve', overrides={'param.voxel_eb_radiation.longwave_compact': False})
+
+    def flux(lad, mode):
+        scene = VoxelScene(ids, jnp.zeros(3), 1., lad, False, 300., 300., leaf_midplanes=np.ones_like(ids, bool))
+        p = _prepare_radiation(scene, optics, light, jnp.array([550.]), d, None, 4, compact)
+        cache = _longwave_cache(p, 4, dense if mode == 'dense' else compact)
+        rays, weights = cache
+        if mode == 'overflow':
+            # A partial table must never be used, even when only one ray overflowed.
+            cache = rays._replace(overflow=jnp.asarray(True)), jnp.zeros_like(weights)
+        return _longwave(p, t, 4, compact, cache=cache)[0, 0, 0]
+
+    evaluate = jax.jit(jax.value_and_grad(flux), static_argnums=1)
+    for lad in (0., .7):
+        ref = evaluate(lad, 'dense')
+        assert abs(float(ref[1])) > 0.
+        for mode in ('compact', 'overflow'):
+            np.testing.assert_allclose(evaluate(lad, mode), ref, rtol=2e-5, atol=2e-5, equal_nan=False)
+
+
+def test_auto_ray_batches_and_cache_limits(monkeypatch):
+    import importlib
+    rt = importlib.import_module('streamjax.radiation.voxel_rt')
+    eb = importlib.import_module('streamjax.radiation.voxel_eb')
+    monkeypatch.delenv('STREAMJAX_MAP_BATCH', raising=False)
+    s = load('ve')
+    p = s.section('param.voxel_rt')
+    def plan():
+        return rt._ray_batches(p, 20480, 64, 3, 4, 64)
+    for room, limit in [(None, 256 << 20), (1 << 30, 128 << 20), (80 << 30, 8 << 30)]:
+        monkeypatch.setattr(rt, '_gpu_headroom', lambda: room)
+        monkeypatch.setattr(eb, '_gpu_headroom', lambda: room)
+        assert eb._longwave_budget(s) == limit
+        rows, width = plan()
+        if room is None:
+            assert width == 0
+        elif room == 1 << 30:
+            assert 0 < rows < 512 and width == 64
+        else:
+            assert (rows, width) == (512, 64)
+    assert eb._longwave_budget(load('ve', overrides={'param.voxel_eb_radiation.longwave_cache_bytes': 0})) == 0
+    monkeypatch.setenv('STREAMJAX_MAP_BATCH', '0')
+    assert plan() == (0, 0)
+
+
+def test_camera_cache_uses_complete_index_set_or_falls_back():
+    ids = np.array([0, -1, 0, 0, 0, 0], np.int32).reshape(1, 6, 1)
+    scene = VoxelScene(ids, jnp.zeros(3), 1., .6, False, 295., 295.)
+    optics = VoxelEBOptics(VoxelOptics(jnp.array([[.15]]), jnp.array([[.1]])), .04)
+    s = load('ve', overrides={'param.voxel_rt.direction_batch': 2})
+    d = jnp.array([[0., 1., 0.], [0., -1., 0.], [.6, .8, 0.]])
+    p = _prepare_radiation(scene, optics, VoxelEBLight(d[0], 0., 0., 300.), jnp.array([550.]), d, None, 6, s)
+    t = jnp.full((1, 6, 1, 2), 298.)
+    reference = _longwave(p, t, 6, s)
+    for groups in ([5, 2, 3, 0], [5, 4, 3, 2, 0]):
+        cache, cells, covered = _plan_longwave(p, 6, s, jnp.array(groups), True)
+        assert covered and cache is not None
+        np.testing.assert_array_equal(cells, [0, 2, 3, 4, 5])
+        np.testing.assert_allclose(_longwave(p, t, 6, s, cache=cache, receivers=cells), reference, rtol=2e-6)
+    cache, cells, covered = _plan_longwave(p, 6, s, jnp.array([2]), True)
+    assert cache is not None and not covered
+    np.testing.assert_array_equal(cells, [2])
+    tiny = load('ve', overrides={'param.voxel_eb_radiation.longwave_cache_bytes': 1})
+    cache, _, covered = _plan_longwave(p, 6, tiny, jnp.array([5, 2, 3, 0]), True)
+    assert cache is None and not covered
+
+
+@pytest.mark.parametrize("solver", ["rt", "eb", "scalar"])
+def test_sparse_numpy_grid_matches_dense_with_multiple_batches(monkeypatch, solver):
+    monkeypatch.delenv("STREAMJAX_MAP_BATCH", raising=False)
+    ids = np.array([0, -1, 0, -1, 0], dtype=np.int32).reshape((1, 5, 1))
+    scene = VoxelScene(ids, jnp.zeros(3), 1., .6, False, 295., 295.)
+    optics = VoxelOptics(jnp.array([[.15]]), jnp.array([[.1]]))
+    light = VoxelIllumination(jnp.array([0., 1., 0.]), 500., 50.)
+    directions = jnp.array([[0., 1., 0.], [0., -1., 0.]])
+
+    def field(compact):
+        s = load("ve", overrides={"param.voxel_rt.compact_receivers": compact, "param.voxel_rt.map_batch": 2,
+                                  "param.voxel_rt.direction_batch": 2 if compact else 0})
+        if solver != "rt":
+            result = voxel_eb_shortwave(scene, VoxelEBOptics(optics, .04), VoxelEBLight(directions[0], 500., 50., 300.),
+                                        jnp.array([550.]), scattering_orders=1,
+                                        scattering_closure="directional" if solver == "eb" else "scalar",
+                                        diffuse_directions=directions, settings=s)
+            return (*result.radiation, result.sunlit_fraction)
+        return voxel_radiation(scene, optics, light, jnp.array([550.]), collision_orders=2,
+                               diffuse_directions=directions, settings=s)
+
+    for actual, expected in zip(field(True), field(False), strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-6, equal_nan=False)

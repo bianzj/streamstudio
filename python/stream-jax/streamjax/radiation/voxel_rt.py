@@ -1,12 +1,14 @@
 """Differentiable regular-grid VoxelRT transport and directional observations."""
 from __future__ import annotations
 
+import os
 from operator import index
 from typing import NamedTuple
 
 import jax
 from jax import lax
 import jax.numpy as jnp
+import numpy as np
 
 from streamjax.core.settings import resolve
 from streamjax.geometry.leaf_angle import voxel_projection
@@ -17,11 +19,103 @@ from streamjax.geometry.voxel_rays import voxel_paths
 from streamjax.geometry.voxel_surface import VoxelSurfaceMesh, voxel_surface_hits, voxel_surface_normals
 from streamjax.obs.planck import inverse_planck, planck
 from streamjax.radiation.voxel_periodic import periodic_solar_segments
+from streamjax.radiation.voxel_transport import DiffusePaths, match_transport
 from streamjax.obs.rt_image import SensorAtmosphere, at_sensor
 from streamjax.physics import unified_exchange as ue
 
 
 FACE_NORMALS = ((0., 0., 0.), (0., 0., 1.), (0., 0., -1.), (-1., 0., 0.), (1., 0., 0.), (0., 1., 0.))
+
+
+# Conservative scratch estimate for ray intermediates, not a hard limit on total device memory.
+_MAP_BYTES_PER_STEP_BAND = 700.0
+
+
+def _map_batch(p, count, steps, bands, itemsize=4, *, retained_bytes=0):
+    """Elements per parallel batch for a per-cell or per-pixel map; 0 keeps the sequential map."""
+    p = p or {}
+    batch = int(os.environ.get("STREAMJAX_MAP_BATCH", p.get("map_batch", 2048)))
+    if batch <= 0 or count <= 1:
+        return 0
+    budget = float(p.get("map_batch_bytes", 8.0e9))
+    per_element = _MAP_BYTES_PER_STEP_BAND * max(1, int(steps)) * (int(bands) + 8) * int(itemsize)
+    per_element += retained_bytes
+    return max(1, min(batch, int(count), int(budget // per_element)))
+
+
+def _batched_map(fn, xs, batch):
+    """``lax.map`` over the leading axis, ``batch`` elements at a time in parallel (vmap within a batch)."""
+    if batch <= 0:
+        return lax.map(fn, xs)
+    if batch == jax.tree.leaves(xs)[0].shape[0]:
+        return jax.vmap(fn)(xs)
+    return lax.map(fn, xs, batch_size=batch)
+
+
+def _gpu_headroom():
+    """Best-effort allocator headroom at trace time, not physical free VRAM."""
+    device = jax.config.jax_default_device or jax.local_devices()[0]
+    if getattr(device, 'platform', None) != 'gpu':
+        return None
+    try:
+        stats = device.memory_stats() or {}
+    except (AttributeError, NotImplementedError, RuntimeError):
+        return None
+    limit = stats.get('bytes_limit')
+    if not limit:
+        return None
+    return max(0, int(limit) - int(stats.get('bytes_in_use', 0)))
+
+
+def _ray_batches(p, count, steps, bands, itemsize, angles, *, retained_bytes=0, complex_geometry=False):
+    """Static receiver/direction tile. Keep serial directions for CPU, HEX and tiny memory budgets."""
+    p = p or {}
+    outer = _map_batch(p, count, steps, bands, itemsize, retained_bytes=retained_bytes)
+    requested = int(p.get('direction_batch', -1))
+    if requested in (0, 1) or not outer or angles < 2 or complex_geometry:
+        return outer, 0
+    headroom = _gpu_headroom()
+    if requested < 0 and headroom is None:
+        return outer, 0
+    budget = int(p.get('map_batch_bytes', 8e9))
+    if headroom is not None:
+        budget = min(budget, headroom // 8)
+    # A vectorized tile materializes one ray's intermediates, not the entire
+    # direction scan. Bound concurrent rays independently of the outer map.
+    scratch = max(1, steps) * (bands + 8) * itemsize * 64
+    width = min(angles, 64 if requested < 0 else requested, max(0, budget - retained_bytes) // scratch)
+    if width < 2:
+        return max(1, min(outer, budget // (scratch + retained_bytes))), 0
+    rows = min(outer, 32768 // width, budget // (width * scratch + retained_bytes))
+    return max(1, rows), width
+
+
+def _angular_sum(fn, samples, zero, width):
+    """Trace directions together, keeping the serial quadrature summation order."""
+    if width:
+        values = _batched_map(jax.checkpoint(fn), samples, width)
+        return lax.scan(lambda total, x: (total + x, None), zero, values)[0]
+    return lax.scan(jax.checkpoint(lambda total, x: (total + fn(x), None)), zero, samples)[0]
+
+
+def _map_receivers(fn, grid, values, settings, steps, bands, *, retained_bytes=0, batch=None):
+    """Skip statically empty receivers without changing ray or source indexing."""
+    cells = grid.receiver_indices
+    if cells is None:
+        cells = jnp.arange(grid.material_id.size)
+    else:
+        values = values[cells]
+    if batch is None:
+        batch = _map_batch(settings, cells.size, steps, bands, grid.lad.dtype.itemsize, retained_bytes=retained_bytes)
+    result = _batched_map(jax.checkpoint(fn), (cells, values), batch)
+    if grid.receiver_indices is None:
+        return result
+
+    def restore(field):
+        full = jnp.zeros((grid.material_id.size, *field.shape[1:]), dtype=field.dtype)
+        return full.at[cells].set(field, indices_are_sorted=True, unique_indices=True)
+
+    return jax.tree.map(restore, result)
 
 
 class VoxelFaceStates(NamedTuple):
@@ -154,6 +248,8 @@ class _Grid(NamedTuple):
     voxel_index_origin: jnp.ndarray | None = None
     rotation_shift: int | None = None
     face_id: jnp.ndarray | None = None
+    receiver_indices: jnp.ndarray | None = None
+    diffuse_paths: DiffusePaths | None = None
 
 
 class _Materials(NamedTuple):
@@ -352,6 +448,15 @@ def _prepare(scene, optics, illumination, wavelength_nm, s, *, thermal_emission=
             receivers=extend(receivers, face_positions), first_face=first,
             state_cells=extend(jnp.arange(ids.size, dtype=jnp.int32), child),
         )
+    # Project loaders supply NumPy IDs. Never read a device array back or use
+    # data-dependent shapes on a traced grid. Faces retain their own active mask.
+    if isinstance(scene.material_id, np.ndarray) and s.get("param.voxel_rt.compact_receivers", True):
+        host_ids = np.asarray(scene.material_id, dtype=np.int32).ravel()
+        occupied = np.flatnonzero((host_ids >= 0) & (host_ids < count))
+        if 0 < occupied.size < ids.size:
+            if faces is not None:
+                occupied = np.concatenate((occupied, np.arange(ids.size, grid.material_id.size)))
+            grid = grid._replace(receiver_indices=jnp.asarray(occupied, dtype=jnp.int32))
     return grid, mat, _Light(sun, direct, sky, direct * jnp.maximum(sun[1], 0.0) + diffuse, thermal), wave
 
 
@@ -519,12 +624,24 @@ def _hex_optical_depth(grid, track, cells, solid, origin, direction, cone):
     return final[0], depths
 
 
+def _path_capacity(grid, max_steps, periodic=False):
+    """Use the same static DDA bound for allocation and batching."""
+    bound = sum(grid.shape) - 2
+    if max_steps is None:
+        return bound
+    return index(max_steps) if periodic else min(index(max_steps), bound)
+
+
 def _path(grid, origin, direction, projection, skip, max_steps, periodic_axes=(False, False, False), t_max=None,
-          cone=None, with_sky_tail=False):
-    if not any(periodic_axes) and max_steps is not None:
-        max_steps = min(index(max_steps), sum(grid.shape) - 2)
-    track = voxel_paths(origin, direction, grid.shape, grid.origin, grid.spacing, max_steps=max_steps,
-                        periodic_axes=periodic_axes, t_max=t_max)
+          cone=None, with_sky_tail=False, angle_index=None):
+    if max_steps is not None:
+        max_steps = _path_capacity(grid, max_steps, any(periodic_axes))
+    cached_depth = None
+    if angle_index is not None and grid.diffuse_paths is not None:
+        track, cached_depth = grid.diffuse_paths.ray(skip, angle_index, grid.shape)
+    else:
+        track = voxel_paths(origin, direction, grid.shape, grid.origin, grid.spacing, max_steps=max_steps,
+                            periodic_axes=periodic_axes, t_max=t_max)
     cells = jnp.maximum(track.linear_indices, 0)
     solid = track.valid & grid.opaque[cells] & (cells != _backing_cell(grid, skip))
     if grid.hex_lod is not None:
@@ -539,6 +656,10 @@ def _path(grid, origin, direction, projection, skip, max_steps, periodic_axes=(F
         near = .01 * jnp.min(grid.spacing)
         launch_on_proxy = (skip >= grid.first_face.size) | ((skip >= 0) & (grid.first_face[cells] >= 0))
         solid &= ~launch_on_proxy | (track.entry >= near)
+    if cached_depth is not None:
+        cells = _surface_face_states(grid, track, cells, solid, origin, direction)
+        result = track, cells, grid.material_id[cells], solid, cached_depth
+        return (*result, jnp.zeros((), cached_depth.dtype)) if with_sky_tail else result
     extinction = jnp.where(grid.medium[cells], grid.medium_extinction[cells],
                            _leaf_extinction(grid, cells, direction, projection))
     depth = extinction * track.lengths
@@ -560,7 +681,6 @@ def _path(grid, origin, direction, projection, skip, max_steps, periodic_axes=(F
 def _solar_visibility(grid, mat, light, max_steps, s, *, cutoff=None, side_origins=None, use_side=None,
                       periodic_traversals=0, leaf_midplanes=None):
     projection = _projection(mat, light.sun, s)
-    identifiers = jnp.arange(grid.material_id.size)
 
     def solar(receiver):
         cell, origin = receiver
@@ -598,7 +718,8 @@ def _solar_visibility(grid, mat, light, max_steps, s, *, cutoff=None, side_origi
 
         return lax.cond(valid, sample, lambda _: jnp.asarray(0.0, dtype=grid.lad.dtype), None)
 
-    return lax.map(jax.checkpoint(solar), (identifiers, grid.receivers))
+    steps = _path_capacity(grid, max_steps, periodic_traversals)
+    return _map_receivers(solar, grid, grid.receivers, s.section("param.voxel_rt"), steps, 1)
 
 
 def _leaf_phase(mat, sun, toward_scene, s):
@@ -783,10 +904,11 @@ def _segment_weights(depth, solid):
 
 def _trace(grid, mat, light, solar, environment, origin, direction, projection, skip, max_steps, p, s, *,
            primary, background, use_hotspot=False, tail=False, periodic_axes=(False, False, False), t_max=None,
-           surface_mesh=None, surface_normals=None, hex_cone=None, attenuate_sky=False, camera_direction=None):
+           surface_mesh=None, surface_normals=None, hex_cone=None, attenuate_sky=False, camera_direction=None,
+           angle_index=None):
     track, cells, material, solid, depth, tail_depth = _path(
         grid, origin, direction, projection, skip, max_steps, periodic_axes=periodic_axes,
-        t_max=t_max, cone=hex_cone, with_sky_tail=True)
+        t_max=t_max, cone=hex_cone, with_sky_tail=True, angle_index=angle_index)
     normal = grid.normal[cells]
     if surface_mesh is not None:
         detailed, facet_hit, surface_material, surface_normal = voxel_surface_hits(
@@ -899,6 +1021,10 @@ def _receiver_weights(grid, cell, angular):
 def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, primary, tail=False,
            native_sets=False, order=1):
     zero = jnp.zeros_like(light.direct)
+    steps = _path_capacity(grid, max_steps)
+    count = grid.material_id.size if grid.receiver_indices is None else grid.receiver_indices.size
+    batch, width = _ray_batches(p, count, steps, light.direct.size, mat.rho.dtype.itemsize, angular[0].shape[0],
+                                complex_geometry=grid.hex_lod is not None or grid.hex_medium is not None)
 
     def receiver(cell_and_origin):
         cell, origin = cell_and_origin
@@ -916,21 +1042,20 @@ def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, prima
                     projections = jax.vmap(lambda direction: _projection(mat, direction, s))(directions)
             angular_weight = _receiver_weights(grid, cell, (directions, weights, projections))
 
-            def accumulate(sum_radiance, sample):
-                direction, projection, weight = sample
+            def contribution(sample):
+                angle, direction, projection, weight = sample
 
                 def transport(_):
                     background = jnp.where(direction[1] > 0.0, light.sky, zero) if primary else zero
                     result = _trace(grid, mat, light, solar, previous, origin, direction, projection, cell,
                                     max_steps, p, s, primary=primary, background=background, tail=tail,
-                                    attenuate_sky=True)
+                                    attenuate_sky=True, angle_index=angle)
                     return weight * result.radiance
 
-                contribution = lax.cond(weight > 0.0, transport, lambda _: zero, None)
-                return sum_radiance + contribution, None
+                return lax.cond(weight > 0.0, transport, lambda _: zero, None)
 
-            result, _ = lax.scan(jax.checkpoint(accumulate), zero, (directions, projections, angular_weight))
-            return result
+            samples = (jnp.arange(directions.shape[0]), directions, projections, angular_weight)
+            return _angular_sum(contribution, samples, zero, width)
 
         def gather(_):
             if native_sets:
@@ -938,8 +1063,7 @@ def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, prima
             return integrate(0)
         return lax.cond(grid.active[cell], gather, lambda _: zero, None)
 
-    cells = jnp.arange(grid.material_id.size)
-    return lax.map(jax.checkpoint(receiver), (cells, grid.receivers))
+    return _map_receivers(receiver, grid, grid.receivers, p, steps, light.direct.size, batch=batch)
 
 
 def _radiation_fields(grid, mat, light, angular, collision_orders, max_steps, p, s, *, native_sets=False):
@@ -974,7 +1098,7 @@ def _radiation_fields(grid, mat, light, angular, collision_orders, max_steps, p,
 
 def voxel_radiation(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumination, wavelength_nm, *,
                     collision_orders=None, diffuse_directions=None, direction_weights=None, max_steps=None,
-                    settings=None) -> VoxelRadiationField:
+                    settings=None, transport=None) -> VoxelRadiationField:
     """Compute the cell-centered illumination field and spectral absorption.
 
     The diffuse field is a receiver-weighted radiance. Absorption arrays are
@@ -985,6 +1109,9 @@ def voxel_radiation(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelI
     s = resolve("ve", settings, ("ve",), "voxel_radiation")
     p = s.section("param.voxel_rt")
     grid, materials, light, wave = _prepare(scene, optics, illumination, wavelength_nm, s)
+    plan = match_transport(transport, scene, optics, wavelength_nm, diffuse_directions, direction_weights, max_steps, s)
+    if plan is not None:
+        grid = grid._replace(diffuse_paths=plan.paths)
     angular = _angular_set(materials, diffuse_directions, direction_weights, p, s)
     solar, diffuse = _radiation_fields(grid, materials, light, angular, collision_orders, max_steps, p, s,
                                        native_sets=diffuse_directions is None)
@@ -1052,7 +1179,7 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
              include_sky=False, background_radiance=None, sample_axis=None, coverage_normalized=False,
              sensor_atmosphere: SensorAtmosphere | None = None, surface_mesh: VoxelSurfaceMesh | None = None,
              settings=None, camera_direction=None, thermal_environment_temperature=None,
-             initial_samples=None, sky_angular_model=None, sky_air_temperature=None) -> VoxelRTImage:
+             initial_samples=None, sky_angular_model=None, sky_air_temperature=None, transport=None) -> VoxelRTImage:
     """Trace a RayBundle or `(origins, directions)` ending in an xyz axis.
 
     Radiance is [W m⁻² sr⁻¹ µm⁻¹]; BRF is πL over horizontal spectral
@@ -1093,6 +1220,9 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
     state_shape = _voxel_state_shape(grid)
     spectral_shape = (*state_shape, wave.size)
     if field is None:
+        plan = match_transport(transport, scene, optics, wavelength_nm, diffuse_directions, direction_weights, max_steps, s)
+        if plan is not None:
+            grid = grid._replace(diffuse_paths=plan.paths)
         angular = _angular_set(materials, diffuse_directions, direction_weights, p, s)
         if thermal_environment_temperature is None:
             solar, incident = _radiation_fields(grid, materials, light, angular, collision_orders, max_steps, p, s,
@@ -1177,7 +1307,9 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
         return lax.cond(ray_valid, render, lambda _: missing, None)
 
     inputs = origins.reshape((-1, 3)), directions.reshape((-1, 3)), valid.ravel(), background
-    samples = lax.map(jax.checkpoint(camera), inputs)
+    camera_steps = _path_capacity(grid, max_steps, any(periodic_axes))
+    samples = _batched_map(jax.checkpoint(camera), inputs,
+                           _map_batch(p, inputs[0].shape[0], camera_steps, wave.size, zero.dtype.itemsize))
     radiance = samples.radiance.reshape((*pixel_shape, wave.size))
     truncated = samples.truncated.reshape(pixel_shape)
     coverage = (1.0 - samples.escape).reshape(pixel_shape)
@@ -1236,8 +1368,8 @@ def _sensor_path(image, wave, directions, atmosphere, s):
         safe_direction = jnp.where(pixel.mask, direction, jnp.asarray((0.0, -1.0, 0.0), dtype=direction.dtype))
         return at_sensor(pixel, wave, safe_direction, lookup, settings=s)
 
-    pixels = lax.map(jax.checkpoint(correct), (
+    pixels = _batched_map(jax.checkpoint(correct), (
         flat, directions.reshape((count, 3)), flatten(atmosphere.altitude_m), flatten(atmosphere.water_vapor_cm),
         flatten(atmosphere.visibility_km), flatten(atmosphere.enabled),
-    ))
+    ), _map_batch(s.section("param.voxel_rt"), count, 1, wave.size, image.radiance.dtype.itemsize))
     return jax.tree.map(lambda value, original: value.reshape(original.shape), pixels, image)
