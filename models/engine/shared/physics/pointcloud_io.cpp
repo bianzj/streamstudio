@@ -6,8 +6,10 @@
 #include "pointcloud_io.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <limits>
 #include <stdexcept>
@@ -101,7 +103,15 @@ void LasWriter::writeHeader()
     std::snprintf(system, sizeof(system), "%s", m_systemId.c_str());
     h.insert(h.end(), system, system + 32);
     h.insert(h.end(), software, software + 32);
-    const std::time_t now = std::time(nullptr);
+    // 2026-12-17：可复现构建约定 SOURCE_DATE_EPOCH（整数秒，存在且合法时取它的 UTC 日期），否则为当前日期（原行为）。
+    std::time_t now = std::time(nullptr);
+    if (const char* epoch = std::getenv("SOURCE_DATE_EPOCH"); epoch && *epoch) {
+        char* end = nullptr;
+        errno = 0;
+        const long long seconds = std::strtoll(epoch, &end, 10);
+        if (errno == 0 && end && *end == '\0' && seconds >= 0 && seconds <= 253402300799LL)  // ≤ 9999-12-31
+            now = static_cast<std::time_t>(seconds);
+    }
     std::tm utc{};
 #if defined(_WIN32)
     gmtime_s(&utc, &now);

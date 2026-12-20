@@ -1,7 +1,7 @@
 """2026-12-08 参数统一：StreamStudio Python 侧共用的缺省值（单一定义）。
 
 用户规则：同一个变量在各模块、各语言里必须用同一个参数值。数值来自统一参数表
-（scratch/param-audit/canonical.md），与 models/engine/resources/stream/classes.json、
+（docs/param-audit/canonical.md），与 models/engine/resources/stream/classes.json、
 引擎 C++ 回退值和 stream-jax settings/defaults.toml 一致。改这里的值前先改统一表。
 
 Planck 常数的单一定义在 streamcore.radiometry（C1_UM、C2_UM_K，CODATA 2018）。

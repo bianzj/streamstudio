@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：shared/optics/bsm_soil.h
 // 功能：BSM 湿土反射率的逐波长内核（SCOPE soilwat），STREAM/PixelEB 与 FacetEB/VoxelEB 共用的唯一实现。
-//       2026-12-08 公式统一（规范 §1.12；scratch/param-audit/formula-spec.md）：原实现在
+//       2026-12-08 公式统一（规范 §1.12；docs/param-audit/formula-spec.md）：原实现在
 //       shared/imaging/physics/optics.cpp（stream::bsm），原样移到这里（header-only，随 engine_leaf_optics 一起可用；
 //       interfaceTransmittance 在 leaf_optics.cpp），st 的 bsm() 与 hs 的 compo.cpp 都调用它。
 // 来源：SCOPE soilwat / TiRT base/soilopt.py _soilwat（Poisson 混合 k = 0..6 层水膜，tw = exp(−2 kw film k) 为双程水膜透过率）。

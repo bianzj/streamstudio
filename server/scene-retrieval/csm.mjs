@@ -17,7 +17,7 @@
 // ==========================================================================
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { geoTiffCrsFromEpsg, readFloatTiff, tiffBand, writeFloatTiff } from '../float-tiff.mjs'
+import { geoTiffCrsFromEpsg, noDataMatcher, readFloatTiff, tiffBand, writeFloatTiff } from '../float-tiff.mjs'
 import { CLASS_KIND_DEFAULTS } from './voxel-scene.mjs'
 
 const KINDS = new Set(['tree', 'crop', 'grass', 'soil'])
@@ -141,17 +141,23 @@ export function loadCsm(manifestPath, warnings = []) {
       if (image.width !== width || image.height !== height) throw new Error(`尺寸 ${image.width}×${image.height} 与 chm 不同`)
       if (image.bands !== 1) throw new Error('须为单波段')
       metresPerPixel(image, key)
-      if (image.epsg !== epsg) throw new Error('CRS 与 chm 不同（或有一方缺失）')
+      // 与 chm 同一规则：栅格无 CRS 时按清单 / chm 的 EPSG 解读（并 warning），有 CRS 时须与 chm 一致。
+      if (!image.crs && epsg !== null) warnings.push(`${key} 栅格未声明 CRS，按 chm / csm.json 的 EPSG:${epsg} 解读`)
+      else if (image.epsg !== epsg) throw new Error(`CRS 与 chm 不同（${image.epsg ?? '无可识别 EPSG'} 与 ${epsg ?? '未声明'}）`)
       if (Boolean(image.geoTransform) !== Boolean(geoTransform)
         || (geoTransform && geoTransform.some((v, i) => Math.abs(image.geoTransform[i] - v) > 1e-6 * resolution)))
         throw new Error('像元仿射或原点与 chm 不同')
-      const band = Float32Array.from(tiffBand(image, 0))
-      if (image.noData !== null) for (let i = 0; i < band.length; i += 1) if (band[i] === image.noData) band[i] = NaN
-      return band
+      // 先在读取精度上判 noData（float32 栅格比 Math.fround(noData)），再转 Float32Array。
+      const raw = tiffBand(image, 0)
+      const isNoData = noDataMatcher(image.noData, raw)
+      // instance 可能是 Int32/UInt32（GDAL 常见）：用 Float64Array 保留 > 2^24 的对象号，makeCsm 再转 Int32Array。
+      const Type = key === 'instance' ? Float64Array : Float32Array
+      return Type.from(raw, (v) => (isNoData(v) ? NaN : v))
     } catch (error) { warnings.push(`${key} 栅格读不了（${error.message}），已忽略`); return null }
   }
-  const chm = Float32Array.from(tiffBand(chmImage, 0))
-  if (chmImage.noData !== null) for (let i = 0; i < chm.length; i += 1) if (chm[i] === chmImage.noData) chm[i] = 0
+  const chmRaw = tiffBand(chmImage, 0)
+  const chmNoData = noDataMatcher(chmImage.noData, chmRaw)
+  const chm = Float32Array.from(chmRaw, (v) => (chmNoData(v) ? 0 : v))
   let objects = []
   if (manifest.objects) {
     const objectsPath = typeof manifest.objects === 'string' ? file(manifest.objects) : ''

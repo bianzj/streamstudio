@@ -20,7 +20,7 @@
 
 namespace stream {
 
-constexpr int kEnergySurfaceFloats = 48;
+constexpr int kEnergySurfaceFloats = 49;  // 2026-12-20：第 48 项 stressG0（leafStressTarget）
 constexpr int kEnergyNodeFloats = 41;  // 38 土壤面积比、39 本时次是否求解（0 跳过）、40 长波方式（0 hom3 / 土壤，1 线性算子）
 // GPU 状态的土壤热历史长度（pixel_energy.comp 的 PXE_HISTORY；C++ 实例化的上限更大，见 pixel_kernels.h）。
 constexpr int kGpuHistory = 24;

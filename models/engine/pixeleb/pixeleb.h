@@ -68,6 +68,8 @@ struct PixelEbInputs {
     // 2026-12-12 像元 EB 的 GPU 版本：0 = CPU，1 = auto（场景够大时 GPU），2 = gpu（显式；不可用时回退 CPU 并写 warning）。
     // 同化开启时调用方传 0（观测算子须与 CPU 重解一致）。
     int energyBackend = 0;
+    // 2026-12-20：逐像元土壤干端发射率（surface.soilEmissivity）；为空或 NaN 的像元用地类值，结果与以前逐位相同。
+    const std::vector<float>* soilEmissivity = nullptr;
 };
 
 struct PixelEbDiagnostics {

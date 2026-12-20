@@ -5,7 +5,7 @@
 // 影像约定：VoxelRT / VoxelEB 写 <outDir>/*_v.tif，波段按引擎排序、去重；光学为反射率，热红外为亮温 K；
 //   未覆盖像元为 0（与 tools/run-multiscale-rt.mjs 的 isValidPixel 同一判据，光学 0 视为无数据）。
 // ==========================================================================
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,13 +19,16 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const DEFAULT_ENGINE = join(ROOT, 'models', 'bin_x64', 'Release', 'stream-engine.exe')
 
 const active = new Set()
-// 作用：结束全部正在运行的反演引擎（服务关闭或用户停止）。
+// 作用：结束全部正在运行的反演引擎（服务关闭或用户停止）。与 server.mjs stopEngines 同一写法：Windows 用 taskkill /T /F
+//   同步等待整棵进程树结束（退出清理时异步 spawn 可能来不及执行，引擎成为孤儿进程继续占 GPU），其他平台 process.kill。
 export function stopSceneRetrievalEngines() {
   for (const child of [...active]) {
-    try {
-      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill())
-      else child.kill('SIGKILL')
-    } catch { /* gone */ }
+    if (child.pid === undefined) continue
+    if (process.platform === 'win32') {
+      try { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }) } catch { try { child.kill('SIGTERM') } catch { /* gone */ } }
+    } else {
+      try { process.kill(child.pid, 'SIGKILL') } catch { /* gone */ }
+    }
   }
 }
 

@@ -327,6 +327,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     const auto leafNRaster = optionalRaster(config.leafN, "叶片结构参数 N");
     auto vcmaxRaster = optionalRaster(config.vcmax, "Vcmax25");
     auto heightRaster = optionalRaster(config.canopyHeight, "植被高度");
+    // 2026-12-20：逐像元土壤干端发射率（surface.soilEmissivity；越界或 NaN 的像元按地类值，见 pixelSoilEmissivityAt）。
+    const auto soilEmissivityRaster = optionalRaster(config.soilEmissivityField, "土壤发射率");
+    const auto pixelSoilEmissivityAt = [&](size_t pixel) -> double {
+        if (pixel >= soilEmissivityRaster.size()) return std::nan("");
+        const double v = soilEmissivityRaster[pixel];
+        return std::isfinite(v) && v > 0.8 && v <= 1.0 ? v : std::nan("");
+    };
+    if (!soilEmissivityRaster.empty()) log("土壤（干端）发射率按逐像元输入 surface.soilEmissivity，能量平衡与热红外成像共用（无效像元用地类值）");
     // 越界值截断（Vcmax25 0–300，高度 0.01–100 m），只统计植被像元。
     long long vcmaxClamped = 0, heightClamped = 0;
     const auto clampRaster = [&](std::vector<float>& raster, float low, float high, long long& count) {
@@ -1421,7 +1429,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                  // 2026-12-12 像元 EB 的 GPU 版本：同化或生态碳水通量输出开启时 EB 走 CPU（保持同化重解与 GPP/NPP/ET 完整输出）。
                                  (config.assimilation.enabled() || config.outputEcoFluxes) ? 0
                                      : options.backend == stream_engine::Backend::Gpu ? 2
-                                     : options.backend == stream_engine::Backend::Auto ? 1 : 0}, components);
+                                     : options.backend == stream_engine::Backend::Auto ? 1 : 0,
+                                 soilEmissivityRaster.empty() ? nullptr : &soilEmissivityRaster}, components);
         if (ebProducts.convergenceStatus == stream_engine::EnergyConvergence::Aborted) {
             writePixelEbAbortedReport(config, ebProducts);
             return stream_engine::kEnergyConvergenceAbortExit;
@@ -2400,12 +2409,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         record->flags |= 2u;
                         record->moisture = static_cast<float>(pixelMoisture);
                         record->skyT = static_cast<float>(skyTemperatureAt(pixel, viewZenith));
+                        // 2026-12-20：逐像元土壤干端发射率（NaN = 地类值；pixel_imaging.comp 用 reserved 字段）。
+                        record->reserved = static_cast<float>(pixelSoilEmissivityAt(pixel));
                         for (int k = 0; k < 4; ++k) record->t[k] = static_cast<float>(temperatures[k]);
                         continue;
                     }
                     ThermalScene scene;
                     if (!thermalSceneAt(terrainFields, pixel, sza, saa, viewZenith, viewAzimuth, scene)) { ++thermalFailed; continue; }
-                    setThermalMaterial(scene, config, *entry, soilEmissivityTables, code);
+                    setThermalMaterial(scene, config, *entry, soilEmissivityTables, code, pixelSoilEmissivityAt(pixel));
                     if (structure) {
                         scene.structure = structure;
                         scene.structureNodes = &structureNodes;
@@ -2633,6 +2644,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         methods.Add("diffuseSplit", ue::optionName(config.diffuseSplit));
         if (config.diffuseSplit == ue::DiffuseSplit::fixed) methods.Add("diffuseFraction", config.diffuseFractionFixed);
         methods.Add("soilEmissivityModel", config.hapkeSoilEmissivity ? "hapke" : "constant");
+        methods.Add("leafStressTarget", config.leafStressOnG0 ? "vcmaxG0" : "vcmax");
         methods.Add("skyAngularModel", ue::optionName(config.skyAngularModel));
         temperatureInfo.Add("methodOptions", methods);
     }
@@ -3143,5 +3155,3 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
 }
 
 }  // namespace stream
-
-

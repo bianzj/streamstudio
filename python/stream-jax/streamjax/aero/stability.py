@@ -2,7 +2,7 @@
 
 Entry functions: :func:`psi_m`, :func:`psi_h`, :func:`phi_h` (``aero.stability.most``) and :func:`inverse_obukhov`.
 
-2026-12-08 公式统一（规范 §1.1、§1.2，scratch/param-audit/formula-spec.md）：三个引擎（fe / ve / st）的 ψm、ψh、φh、
+2026-12-08 公式统一（规范 §1.1、§1.2，docs/param-audit/formula-spec.md）：三个引擎（fe / ve / st）的 ψm、ψh、φh、
 1/L 与粗糙子层 φ* 一律调用共用公式库 :mod:`streamjax.physics.unified_exchange`（与 C++ ``unified_exchange.h``、
 GLSL ``unified_exchange.glsl`` 逐式相同）：Paulson (1970) 不稳定、−5ζ 稳定，ζ 先夹到 [−5, 1]。
 原 st 的 “稳定侧 −5·z·min(1/L, 1/z_ref)、不稳定侧不限幅” 与 fe/ve 的 ``param.aero.zeta_min/max`` 已删除，

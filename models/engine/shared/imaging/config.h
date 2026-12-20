@@ -163,6 +163,9 @@ struct ImageConfig {
     // 2026-12-08：逐像元植被参数（常数或栅格；NaN / 缺省的像元用地类参数）。叶片 PROSPECT-D 的 Cab（μg cm⁻²）、
     // Car/Cca（μg cm⁻²）、Anth/Cant（μg cm⁻²）、Cw（cm）、Cdm（g cm⁻²）、结构参数 N，光合 Vcmax25（μmol m⁻² s⁻¹）与植被高度（m）。
     Field cab, car, anth, cw, cdm, leafN, vcmax, canopyHeight;
+    // 2026-12-20：逐像元土壤（干端）宽带发射率 surface.soilEmissivity（常数或栅格，例如 ASTER GED 裸土发射率底图）。
+    //   NaN / 越界（≤0.8 或 >1）的像元用地类值；EB 与热红外成像共用（湿端仍按 soilEmissivityWet 规则，Hapke 角度形状按地类表缩放）。
+    Field soilEmissivityField;
     // 2026-12-08：用户地类参数（classTable.file / classTable.entries），按地类码深度合并到内置 classes.json。
     std::filesystem::path classTableFile;
     std::string classTableEntries;
@@ -269,13 +272,15 @@ struct ImageConfig {
     bool leafStressFromMoisture = true;
     double stressWiltingWetness = 0.2;
     double stressCriticalWetness = 0.6;
+    // 2026-12-20（方法选项 #15）：temperature.energy.leafStressTarget = vcmaxG0（推荐）| vcmax（原做法）。
+    bool leafStressOnG0 = true;
     double stomatalG0 = 0.01;
     double minWindSpeed = 0.05;
     double maxAerodynamicResistance = 400.0;
     double referenceHeight = 15.0;  // override only when referenceHeightSet; else classes.json atmosphere.referenceHeight
     double heatRoughnessKb = -1.0;  // >0 overrides the kB^-1 formula (2026-12-08 formula unification) and any classTable value
                                     // FIX(2026-11-21 B4): bare-soil path only (LAI < 0.5), see energy.h Ground
-    // 2026-12-09 方法选项（scratch/param-audit/method-options-decisions.md，决定 #1–#7、#11、#13）：temperature.energy 下的
+    // 2026-12-09 方法选项（docs/param-audit/method-options-decisions.md，决定 #1–#7、#11、#13）：temperature.energy 下的
     // 统一方法键（取值名、编码与 fe/ve/py 相同，见 shared/physics/unified_exchange.h 第 0b 节；缺省 = 推荐值）。
     //   stabilityCorrection：on（true，MOST）| off（false，中性 ψ = 0）；prescribedL 对 st 无意义，按 on 并警告。
     //   heatRoughnessMethod：formula | constant（值 heatRoughnessKb > 0，否则地类表 ground.heatRoughnessKbConstant；上限 25，超出夹取并警告）。
@@ -400,5 +405,3 @@ struct ImageConfig {
 ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMode> expectedMode = std::nullopt);
 
 }  // namespace stream
-
-

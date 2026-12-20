@@ -1,0 +1,25 @@
+﻿{
+    "cab":  true,
+    "voxel":  1,
+    "observation":  {
+                        "pixelSize":  2,
+                        "sigmaFloor":  0.002,
+                        "relativeSigma":  0.01
+                    },
+    "backend":  "gpu",
+    "maxRuns":  60,
+    "sceneOptions":  {
+                         "count":  12,
+                         "seed":  7,
+                         "size":  40,
+                         "resolution":  0.5
+                     },
+    "collisionOrders":  3,
+    "baseProject":  "../../002-rainforest/forest/project.json",
+    "seed":  5,
+    "truth":  {
+                  "soilMoisture":  0.18,
+                  "laiSpreadLn":  0.35
+              },
+    "scene":  "tree"
+}

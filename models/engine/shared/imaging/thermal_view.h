@@ -108,6 +108,9 @@ struct ThermalScene {
     double soilFixed = 0.955, soilWet = -1.0;  // dry class emissivity, saturated value (-1 = built-in gain)
     bool soil = true;                          // soil ground (moisture-dependent) or flat ground
     const MoistureSoilEmissivity* hapke = nullptr;
+    // 2026-12-20：逐像元干端发射率（surface.soilEmissivity）/ 地类干端值。Hapke 表与含水量插值的结果都乘这个比例
+    // （保留地类表的角度形状，幅度换成像元值）；1 = 用地类值（与以前逐位相同）。soilFixed 已是像元值。
+    double soilScale = 1.0;
     bool reference = true;  // LST product normalises by the fixed class emissivity
     // Reflected sky (2026-11-20): equivalent blackbody temperature of the isotropic downwelling sky,
     // T_sky = (L↓/σ)^(1/4), K. The brightness temperature adds (1 − Σw)·B(T_sky, λ), Σw = directional effective
@@ -180,7 +183,8 @@ bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, doub
                     ThermalScene& scene);
 // Material part (hotspot, leaf / soil emissivity, Hapke table, LST convention) from the class and the run config.
 void setThermalMaterial(ThermalScene& scene, const ImageConfig& config, const ClassParameters& entry,
-                        const std::map<int, MoistureSoilEmissivity>& tables, int code);
+                        const std::map<int, MoistureSoilEmissivity>& tables, int code,
+                        double pixelDryEmissivity = std::numeric_limits<double>::quiet_NaN());
 
 // 2026-12-06（T3）：垄行 / 树冠像元在地形上的光学方向反射率（scene 需设置 structure 与 structureNodes）。
 // 单一坡 / 面元：坡面闭合（structuredSlopeReflectance，以水平面总辐照为参照）；平地：平面闭合。

@@ -6,9 +6,11 @@
 //   pixelSize（m）, origin（观测影像左上角相对 CSM 左上角的东向/南向偏移 m，缺省 [0, 0]）, sigma（每波段 1σ）,
 //   psf：{ type: 'box' | 'gaussian', fwhm（m，仅 gaussian，缺省 = pixelSize）}, view：{ vza, vaa }, sun：{ zenith, azimuth }（可选）}。
 // 观测值为非有限数或等于 noData 的像元不参与；PSF 支撑不在场景内的观测像元也不参与并计数。
-// 非天底视角不能逐像元对齐；comparison: 'window-mean' 可显式选用 1×1 全域窗口的近似比较。
+// 非天底视角不能逐像元对齐；comparison: 'window-mean' 可显式选用 1×1 全域窗口的近似比较（带 validArea 时只平均
+//   validArea 内的细像元，足迹须与 validArea 重合；不带时足迹须等于整个正方形模拟域）。
+// overpass（可选，ISO UTC）原样保留，供阶段 0 像元引擎使用。
 // ==========================================================================
-import { readFloatTiff } from '../float-tiff.mjs'
+import { noDataMatcher, readFloatTiff } from '../float-tiff.mjs'
 import { metresPerPixel } from './csm.mjs'
 
 export const bandToNm = (value) => { const v = Number(value); return v > 0 && v <= 50 ? v * 1000 : v }
@@ -54,7 +56,9 @@ export function loadObservation(spec, csm, warnings = []) {
   }
   const values = Float32Array.from(image.data)
   const noData = spec.noData ?? image.noData
-  if (noData !== null && noData !== undefined) for (let i = 0; i < values.length; i += 1) if (values[i] === Number(noData)) values[i] = NaN
+  // values 是 float32：与 Math.fround(noData) 比较（double 的 −3.4e38 等与 float32 值 === 不成立）。
+  const isNoData = noDataMatcher(noData, values)
+  for (let i = 0; i < values.length; i += 1) if (isNoData(values[i])) values[i] = NaN
   return normalizeObservation({ ...spec, bands, values, width: image.width, height: image.height, pixelSize, origin }, warnings)
 }
 
@@ -70,13 +74,14 @@ function checkComparison(obs) {
   if (comparison === 'pixel' && Math.abs(vza) > NADIR_TOLERANCE_DEG)
     throw new Error(`${label}：|VZA| > ${NADIR_TOLERANCE_DEG}° 不能当作北上逐像元约束；仅可显式选用 comparison: 'window-mean' 近似比较`)
   if (comparison === 'window-mean'
-    && (obs.width !== 1 || obs.height !== 1 || obs.psf.type !== 'box' || obs.validArea
-      || obs.origin.some((offset) => Math.abs(offset) > WINDOW_TOLERANCE_M)))
-    throw new Error(`${label}：window-mean 须为单个 box 像元、原点为 [0, 0]，且禁止分块`)
+    && (obs.width !== 1 || obs.height !== 1 || obs.psf.type !== 'box'
+      || (!obs.validArea && obs.origin.some((offset) => Math.abs(offset) > WINDOW_TOLERANCE_M))))
+    throw new Error(`${label}：window-mean 须为单个 box 像元；无 validArea 时原点须为 [0, 0]`)
   return comparison
 }
 
-// 作用：规整观测（σ 缺省：光学 max(0.005, 2% 反射率)，热红外 0.5 K）。
+// 作用：规整观测（σ 缺省：光学 max(sigmaFloor, relativeSigma × 反射率)，sigmaFloor 缺省 0.005、relativeSigma 缺省 2%；热红外 0.5 K）。
+export const OPTICAL_SIGMA_FLOOR = 0.005
 export function normalizeObservation(obs, warnings = []) {
   const bands = obs.bands.map(bandToNm)
   if (bands.some((nm) => !Number.isFinite(nm) || nm <= 0)) throw new Error(`观测 ${obs.name || 'obs'}：bands 须为正的有限波长`)
@@ -89,14 +94,16 @@ export function normalizeObservation(obs, warnings = []) {
     return given > 0 ? given : null
   })
   const relative = Number(obs.relativeSigma) > 0 ? Number(obs.relativeSigma) : 0.02
+  const floor = Number(obs.sigmaFloor) > 0 ? Number(obs.sigmaFloor) : OPTICAL_SIGMA_FLOOR
   const psfType = obs.psf?.type === 'gaussian' ? 'gaussian' : 'box'
   const givenFwhm = Number(obs.psf?.fwhm)
   const fwhm = Number.isFinite(givenFwhm) && givenFwhm > 0 ? givenFwhm : pixelSize
   const normalized = {
     name: obs.name || 'obs', bands, values: obs.values, width: obs.width, height: obs.height, pixelSize,
-    origin, sigma, relativeSigma: relative, psf: { type: psfType, fwhm },
+    origin, sigma, relativeSigma: relative, sigmaFloor: floor, psf: { type: psfType, fwhm },
     view: { vza: Number(obs.view?.vza ?? 0), vaa: Number(obs.view?.vaa) || 0 }, sun: obs.sun || null,
-    comparison: obs.comparison ?? 'pixel', ...(obs.validArea ? { validArea: obs.validArea } : {})
+    comparison: obs.comparison ?? 'pixel', ...(obs.validArea ? { validArea: obs.validArea } : {}),
+    ...(obs.overpass ? { overpass: obs.overpass } : {})
   }
   if (checkComparison(normalized) === 'window-mean') warnings.push(`观测 ${normalized.name}：以全域窗口均值近似比较，不做逐像元配准`)
   return normalized
@@ -104,7 +111,7 @@ export function normalizeObservation(obs, warnings = []) {
 
 export function sigmaOf(obs, band, value) {
   if (obs.sigma[band] > 0) return obs.sigma[band]
-  return isThermalBandNm(obs.bands[band]) ? 0.5 : Math.max(0.005, obs.relativeSigma * Math.abs(value))
+  return isThermalBandNm(obs.bands[band]) ? 0.5 : Math.max(obs.sigmaFloor ?? OPTICAL_SIGMA_FLOOR, obs.relativeSigma * Math.abs(value))
 }
 
 // 作用：聚合算子。fine：模拟影像网格 { width, height, pixel（m）}（左上角 = CSM 左上角，北上）。
@@ -115,11 +122,36 @@ export function aggregationOperator(obs, fine) {
   const p = obs.pixelSize, q = fine.pixel
   const extentE = fine.width * q, extentS = fine.height * q
   if (comparison === 'window-mean') {
-    if (!(fine.width > 0 && fine.width === fine.height && extentE > 0 && Number.isFinite(extentE)
-      && Math.abs(p - extentE) <= WINDOW_TOLERANCE_M))
-      throw new Error(`观测 ${obs.name || 'obs'}：window-mean 的 box 足迹须等于整个正方形模拟域（${extentE}×${extentS} m）`)
-    const n = fine.width * fine.height
-    return { rows: [{ obsPixel: 0, fine: Int32Array.from({ length: n }, (_, i) => i), weight: new Float64Array(n).fill(1 / n) }], outside: 0 }
+    const va = obs.validArea
+    if (!va) {
+      if (!(fine.width > 0 && fine.width === fine.height && extentE > 0 && Number.isFinite(extentE)
+        && Math.abs(p - extentE) <= WINDOW_TOLERANCE_M))
+        throw new Error(`观测 ${obs.name || 'obs'}：window-mean 的 box 足迹须等于整个正方形模拟域（${extentE}×${extentS} m）`)
+      const n = fine.width * fine.height
+      return { rows: [{ obsPixel: 0, fine: Int32Array.from({ length: n }, (_, i) => i), weight: new Float64Array(n).fill(1 / n) }], outside: 0 }
+    }
+    // 有 validArea（补齐正方形前的原场景、或调用方给的可用区）：与无 validArea 时同一判据，只是对象换成 validArea——
+    //   左上角与观测原点重合、较长边 = 足迹边长 p（长方形场景的短边一侧只是足迹超出场景，与补齐前相同），且在模拟域内；
+    //   只平均 validArea 内的细像元（权重 = 交叠面积），补齐的裸土不进入均值。
+    const [oe, os] = obs.origin
+    const edgeTol = WINDOW_TOLERANCE_M + 8 * Number.EPSILON * Math.max(extentE, extentS)
+    if (!([va.e0, va.e1, va.s0, va.s1].every(Number.isFinite) && va.e1 > va.e0 && va.s1 > va.s0
+      && va.e0 >= -edgeTol && va.s0 >= -edgeTol && va.e1 <= extentE + edgeTol && va.s1 <= extentS + edgeTol
+      && Math.abs(va.e0 - oe) <= edgeTol && Math.abs(va.s0 - os) <= edgeTol
+      && Math.abs(Math.max(va.e1 - va.e0, va.s1 - va.s0) - p) <= edgeTol))
+      throw new Error(`观测 ${obs.name || 'obs'}：window-mean 的 box 足迹（原点 ${oe}, ${os}，边长 ${p} m）须与 validArea `
+        + `（东 ${va.e0}–${va.e1}、南 ${va.s0}–${va.s1} m）左上角重合、边长等于其较长边，且 validArea 在模拟域（${extentE}×${extentS} m）内`)
+    const index = [], weight = []
+    let total = 0
+    for (let r = Math.max(0, Math.floor(va.s0 / q)); r < Math.min(fine.height, Math.ceil(va.s1 / q)); r += 1)
+      for (let c = Math.max(0, Math.floor(va.e0 / q)); c < Math.min(fine.width, Math.ceil(va.e1 / q)); c += 1) {
+        const dx = Math.min(va.e1, (c + 1) * q) - Math.max(va.e0, c * q)
+        const dy = Math.min(va.s1, (r + 1) * q) - Math.max(va.s0, r * q)
+        if (dx <= 0 || dy <= 0) continue
+        index.push(r * fine.width + c); weight.push(dx * dy); total += dx * dy
+      }
+    if (!(total > 0)) return { rows: [], outside: 1 }
+    return { rows: [{ obsPixel: 0, fine: Int32Array.from(index), weight: Float64Array.from(weight, (w) => w / total) }], outside: 0 }
   }
   const rows = []
   const gaussian = obs.psf.type === 'gaussian'

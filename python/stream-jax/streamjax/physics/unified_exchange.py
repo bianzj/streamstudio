@@ -1,6 +1,6 @@
 """StreamStudio unified exchange formulas (module ``physics.unified_exchange``).
 
-2026-12-08 公式统一（规范 §0、§1；scratch/param-audit/formula-spec.md）：同一物理关系在 st / fe / ve 与
+2026-12-08 公式统一（规范 §0、§1；docs/param-audit/formula-spec.md）：同一物理关系在 st / fe / ve 与
 C++ / GLSL / Python 里只有一种写法。本模块与
 
 * C++  ``models/engine/shared/physics/unified_exchange.h``（``namespace stream::unified``）
@@ -70,7 +70,7 @@ EXPOSURE_LEEWARD = 1
 EXPOSURE_AVERAGE = 2
 
 # ---------------------------------------------------------------------------------------------------------------------
-# 2026-12-09 方法选项（决定 #1–#13；scratch/param-audit/method-options-decisions.md）：取值名（canonical，写工程/元数据用）、
+# 2026-12-09 方法选项（决定 #1–#13；docs/param-audit/method-options-decisions.md）：取值名（canonical，写工程/元数据用）、
 # 整数编码（= C++ unified_exchange.h 第 0b 节 enum class = GLSL #define UE_*）与旧值别名。names 按“推荐、备选、隐藏”排列，
 # names[0] 为推荐（默认）。已有 GPU 字段整数的键沿用原整数，其余推荐值 = 0。未知取值 → 推荐值 + fell_back（警告，不报错）。
 # indoorHeatTransferCoefficient（#14）只有数值（C.indoor_convection），没有取值表。

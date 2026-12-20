@@ -221,7 +221,8 @@ std::array<const Field*, 4> temperatureFields(const Settings& s)
 }
 
 // 2026-12-16：正则化不完全 Beta 函数 I_x(a, b)（lai.profile = beta 的 CDF；Lentz 连分式，Numerical Recipes betacf）。
-double betaContinuedFraction(double a, double b, double x)
+// 2026-12-17：unconverged（可空）：到 kMaxIterations 仍未达到 kEpsilon 时加 1（结果仍用最后一次近似，调用方 warning 计数）。
+double betaContinuedFraction(double a, double b, double x, std::size_t* unconverged = nullptr)
 {
     constexpr int kMaxIterations = 300;
     constexpr double kEpsilon = 1e-15, kTiny = 1e-300;
@@ -243,17 +244,18 @@ double betaContinuedFraction(double a, double b, double x)
         d = 1.0 / d;
         const double delta = d * c;
         h *= delta;
-        if (std::fabs(delta - 1.0) < kEpsilon) break;
+        if (std::fabs(delta - 1.0) < kEpsilon) return h;
     }
+    if (unconverged) ++*unconverged;
     return h;
 }
-double betaCdf(double x, double a, double b)
+double betaCdf(double x, double a, double b, std::size_t* unconverged = nullptr)
 {
     if (!(x > 0.0)) return 0.0;
     if (!(x < 1.0)) return 1.0;
     const double front = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b) + a * std::log(x) + b * std::log1p(-x));
-    if (x < (a + 1.0) / (a + b + 2.0)) return front * betaContinuedFraction(a, b, x) / a;
-    return 1.0 - front * betaContinuedFraction(b, a, 1.0 - x) / b;
+    if (x < (a + 1.0) / (a + b + 2.0)) return front * betaContinuedFraction(a, b, x, unconverged) / a;
+    return 1.0 - front * betaContinuedFraction(b, a, 1.0 - x, unconverged) / b;
 }
 
 } // namespace
@@ -682,6 +684,7 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
     m_baseUsed.assign(n, kNaN);
     m_vegetationVoxels = m_emptyVoxels = m_laiColumns = m_missingColumns = m_shortColumns = 0;
     m_hexVoxelsSkipped = m_scaledColumns = m_scaleFallbackColumns = 0;
+    m_betaUnconverged = m_hexOnlyColumns = 0;
     const int profile = m_lai.valid() ? m_settings.laiProfile : 0;
     if (profile != 0) {
         m_laiOriginal.assign(n, kNaN);
@@ -699,6 +702,7 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
     std::vector<double> ground(n, 0.0);
     std::vector<unsigned char> hasGround(n, 0);
     std::vector<std::vector<std::size_t>> columnVoxels(n);
+    std::vector<unsigned char> hexColumn(n, 0);  // 2026-12-17：本列有被跳过的 HEX 植被体元
     for (std::size_t i = 0; i < links.size(); ++i) {
         const auto& v = links[i];
         if (!m_grid.inside(v.voxelId.x, v.voxelId.z)) continue;
@@ -713,10 +717,14 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
         if (!mesh || mesh->type != int(Type::VEGETATION)) continue;
         if (mesh->canopyId < 0 || std::size_t(mesh->canopyId) >= canopies.size() || canopies[std::size_t(mesh->canopyId)].structureType != 0)
             continue;
-        if (v.hexId >= 0) { ++m_hexVoxelsSkipped; continue; }  // 2026-12-16：HEX 体元的密度来自 voxelHexs，不改
+        if (v.hexId >= 0) { ++m_hexVoxelsSkipped; hexColumn[k] = 1; continue; }  // 2026-12-16：HEX 体元的密度来自 voxelHexs，不改
         columnVoxels[k].push_back(i);
         ++m_vegetationVoxels;
     }
+    // 2026-12-17：HEX 告警不分 profile（uniform 同样跳过 HEX 体元）。
+    if (m_hexVoxelsSkipped)
+        warn(std::to_string(m_hexVoxelsSkipped) + " 个 HEX 植被体元（heterogeneousVoxel）的叶密度来自 HEX 参数，" +
+             (m_lai.valid() ? "LAI 栅格" : "ladFile 栅格") + "不改变它们");
     if (m_vegetationVoxels == 0) {
         warn(std::string(m_lai.valid() ? "LAI" : "ladFile") +
              " 栅格未使用：场景中没有可承载 LAD 的湍流植被体元（需要类型 Vegetation、冠层 structureType = canopy 的对象，"
@@ -742,7 +750,9 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
         m_laiInput[k] = lai;
         if (!std::isfinite(lai)) continue;
         if (voxels.empty()) {
-            if (lai > 0.0f) ++m_missingColumns;
+            // 2026-12-17：只有 HEX 植被体元的列不算“没有植被”（已在上面的 HEX 告警中计数）。
+            if (hexColumn[k]) { if (lai > 0.0f) ++m_hexOnlyColumns; }
+            else if (lai > 0.0f) ++m_missingColumns;
             continue;
         }
         // 2026-12-16：非 uniform 时记录本列原有的叶面积（体元已有密度，resolvedLeafDensity）与 LAD 重心高度（地面以上）。
@@ -809,8 +819,8 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
             if (profile == 2 && overlap > 0.0) {
                 // 2026-12-16：beta —— 体元权重 = Beta CDF 在相对高度 [t0, t1] 上之差，列内权重和 = 1（体元覆盖 [base, top] 时）。
                 const double t0 = (std::max(bottom, base) - base) / (top - base), t1 = (std::min(bottom + step, top) - base) / (top - base);
-                density = double(lai) * (betaCdf(t1, m_settings.profileA, m_settings.profileB) -
-                                         betaCdf(t0, m_settings.profileA, m_settings.profileB)) / step;
+                density = double(lai) * (betaCdf(t1, m_settings.profileA, m_settings.profileB, &m_betaUnconverged) -
+                                         betaCdf(t0, m_settings.profileA, m_settings.profileB, &m_betaUnconverged)) / step;
             }
             if (density > 0.0) { links[i].leafDensity = float(density); applied += density * step; }
             else { links[i].leafDensity = -1.0f; ++m_emptyVoxels; }
@@ -823,6 +833,11 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
     }
     if (m_missingColumns)
         warn(std::to_string(m_missingColumns) + " 个地面列 LAI > 0 但没有植被体元，这些列的 LAI 未使用");
+    if (m_hexOnlyColumns)
+        warn(std::to_string(m_hexOnlyColumns) + " 个地面列 LAI > 0 但只有 HEX 植被体元，这些列的 LAI 未使用");
+    if (m_betaUnconverged)
+        warn(std::to_string(m_betaUnconverged) + " 次 Beta CDF 连分式在 300 次迭代内未收敛（profileA / profileB 过大？），"
+             "这些体元的权重用最后一次近似值，可能不精确");
     if (m_shortColumns)
         warn(std::to_string(m_shortColumns) + " 个地面列的植被体元没有覆盖 [vegetationBase, vegetationHeight]，实际列 LAI 小于输入"
              "（见 surface_rasters.tif 的 LAI applied 波段）");
@@ -831,8 +846,6 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
     if (profile != 0) {
         if (m_scaleFallbackColumns)
             warn(std::to_string(m_scaleFallbackColumns) + " 个地面列原有叶面积为 0，lai.profile = scale 退回 uniform");
-        if (m_hexVoxelsSkipped)
-            warn(std::to_string(m_hexVoxelsSkipped) + " 个 HEX 植被体元（heterogeneousVoxel）的叶密度来自 HEX 参数，lai.profile 不改变它们");
         if (profile == 1 && (m_height.valid() || m_base.valid()))
             warn("lai.profile = scale 保留体元已有的垂直分布，vegetationHeight / vegetationBase 只在退回 uniform 的列使用");
         std::cout << "SURFACE_RASTER\tlaiProfile\t" << (profile == 1 ? "scale" : "beta") << "\ta=" << m_settings.profileA
@@ -943,10 +956,19 @@ void SceneRasters::writeProducts(const std::string& outputDir, double time, cons
         report["vegetation"] = {{"vegetationVoxels", m_vegetationVoxels}, {"emptyVoxels", m_emptyVoxels},
                                 {"columnsApplied", m_laiColumns}, {"columnsWithoutVegetation", m_missingColumns},
                                 {"columnsShort", m_shortColumns}, {"laiApplied", statsJson(m_laiApplied)}};
+    // 2026-12-17：HEX 计数不分 profile（只在有时写，未出现 HEX 的工程 json 不变）。
+    if (vegetation() && m_hexVoxelsSkipped) {
+        report["vegetation"]["hexVoxelsSkipped"] = m_hexVoxelsSkipped;
+        report["vegetation"]["columnsHexOnly"] = m_hexOnlyColumns;
+    }
     if (vegetation() && m_lai.valid()) {
         static constexpr const char* profileNames[] = {"uniform", "scale", "beta"};
         report["vegetation"]["profile"] = profileNames[std::clamp(m_settings.laiProfile, 0, 2)];
-        if (m_settings.laiProfile == 2) { report["vegetation"]["profileA"] = m_settings.profileA; report["vegetation"]["profileB"] = m_settings.profileB; }
+        if (m_settings.laiProfile == 2) {
+            report["vegetation"]["profileA"] = m_settings.profileA;
+            report["vegetation"]["profileB"] = m_settings.profileB;
+            report["vegetation"]["betaUnconverged"] = m_betaUnconverged;  // 2026-12-17
+        }
         if (!m_laiOriginal.empty()) {
             report["vegetation"]["scaledColumns"] = m_scaledColumns;
             report["vegetation"]["scaleFallbackColumns"] = m_scaleFallbackColumns;

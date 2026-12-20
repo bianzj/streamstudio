@@ -171,13 +171,12 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=
     soil_heat = _method("soilHeatMethod", s["method.soilHeatMethod"])
     most = _most(s)
     dt = jnp.maximum(forcing.dt, s["limit.soil_timestep_min"])
+    shared_column = None
     if soil_heat == "depth":
         coefficients = SoilThermalProps(*(lax.stop_gradient(a) for a in material)) if frozen_profile else material
-        sun_column = column(state.soil_sun.profile, surface.deep_soil_temperature, *coefficients, dt, variant="st",
-                            settings=s)
-        shade_column = column(state.soil_shade.profile, surface.deep_soil_temperature, *coefficients, dt, variant="st",
-                              settings=s)
-        ground_slope = sun_column.flux_slope()
+        shared_column = column(state.soil_sun.profile, surface.deep_soil_temperature, *coefficients, dt,
+                               variant="st", settings=s)
+        ground_slope = shared_column.flux_slope()
     else:
         ground_slope = 2.0 * gamma / jnp.sqrt(jnp.pi * dt)
 
@@ -222,8 +221,7 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=
                            inertia(temperature[1], state.soil_shade, dt=dt, thermal_inertia=gamma, variant="st", settings=s))
             g_slope = jnp.stack((ground_slope, ground_slope, 0.0, 0.0))
         elif soil_heat == "depth":
-            g = _pack_soil(sun_column.flux(temperature[0]), shade_column.flux(temperature[1]))
-            # Native updateTemperature uses the sunlit column slope for both soils.
+            g = _pack_soil(shared_column.flux(temperature[0]), shared_column.flux(temperature[1]))
             g_slope = jnp.stack((ground_slope, ground_slope, 0.0, 0.0))
         else:
             ground, slope = ratio(soil_net, temperature=temperature[:2], emissivity=surface.soil_emissivity,
@@ -239,7 +237,7 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=
         return StreamTerms(radiation, h, le, g, raw, melt.residual, melt.melt_flux,
                            target, scene_h, aero, ra, rs, g_slope)
 
-    return evaluate, weights, active, density, material
+    return evaluate, weights, active, density, shared_column
 
 
 def _weight(values, weights):
@@ -470,7 +468,7 @@ def node_balance(state, surface, forcing, shortwave, *, bracket_fallback=False, 
     diagnostics.implicit_valid reports whether that local derivative was attached.
     """
     s = resolve(variant, settings, ("st",), "node_balance")
-    evaluate, weights, active, density, material = _problem(state, surface, forcing, shortwave, s, exact=mode == "exact")
+    evaluate, weights, active, density, shared_column = _problem(state, surface, forcing, shortwave, s, exact=mode == "exact")
     inverse = jnp.where(jnp.isfinite(state.inverse_l), state.inverse_l, 0.0)
     if not _most(s):
         inverse = jnp.zeros_like(inverse)   # 2026-12-09 方法选项（决定 #1）：中性
@@ -488,13 +486,15 @@ def node_balance(state, surface, forcing, shortwave, *, bracket_fallback=False, 
         scene_sensible = x.gust_flux
     else:
         raise ValueError("STREAM node balance mode must be 'engine' or 'exact'")
-    column_material = ((*material, surface.deep_soil_temperature)
-                       if _method("soilHeatMethod", s["method.soilHeatMethod"]) == "depth" else None)
-    sun, _ = roll_soil_history(state.soil_sun, None, x.temperature[0], forcing.dt, variant="st", settings=s,
-                               column_material=column_material)
-    shade, _ = roll_soil_history(state.soil_shade, None, x.temperature[1], forcing.dt, variant="st", settings=s,
-                                 column_material=column_material)
+    sun, _ = roll_soil_history(state.soil_sun, None, x.temperature[0], forcing.dt, variant="st", settings=s)
+    shade, _ = roll_soil_history(state.soil_shade, None, x.temperature[1], forcing.dt, variant="st", settings=s)
+    if shared_column is not None:
+        # Preserve separate skin histories but advance the common profile only once, as in pxe_commitSoil.
+        boundary = weights[0] * x.temperature[0] + weights[1] * x.temperature[1]
+        if mode == "engine":
+            boundary = jnp.where(valid, boundary, state.soil_sun.profile[0])
+        profile = shared_column.profile(boundary)
+        sun, shade = sun._replace(profile=profile), shade._replace(profile=profile)
     published_temperature = jnp.where(absent, original_t, x.temperature)
     after = StreamState(published_temperature, x.inverse_l, scene_sensible, sun, shade)
     return StreamNode(after, diagnostics)
-

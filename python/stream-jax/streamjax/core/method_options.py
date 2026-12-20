@@ -1,6 +1,6 @@
 """Method options of the engines and projects (module ``core.method_options``).
 
-2026-12-09 方法选项（决定 #1–#14；scratch/param-audit/method-options-decisions.md）：三引擎与 StreamJAX 用同一组键名、
+2026-12-09 方法选项（决定 #1–#14；docs/param-audit/method-options-decisions.md）：三引擎与 StreamJAX 用同一组键名、
 取值名与默认（取值表与旧值别名只在共用库 :data:`streamjax.physics.unified_exchange.OPTIONS`，这里一律调用
 ``ue.parse_option``，不另写别名表）。本模块只做“工程/引擎配置 → canonical 取值”的读取：
 

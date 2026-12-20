@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：sky_angular.glsl（VoxelEB / VoxelRT 方向成像的天空像元）
-// 2026-12-09 方法选项（决定 #5，scratch/param-audit/method-options-decisions.md）：control.skyAngularModel。
+// 2026-12-09 方法选项（决定 #5，docs/param-audit/method-options-decisions.md）：control.skyAngularModel。
 //   isotropic（推荐）：天空辐亮度各向同性 = Planck(T_sky)，因子恒为 1（与改前逐位相同）；
 //   angular（备选）：Unsworth & Monteith (1975) 的天空发射率随天顶角变化，用共用库 ue_skyAngularRadiance
 //     （归一化使半球积分 ∫L cosθ dΩ = L↓），因子 = L(θ)/(L↓/π) 乘到 Planck(T_sky) 上，所以每个波段的半球积分都不变。

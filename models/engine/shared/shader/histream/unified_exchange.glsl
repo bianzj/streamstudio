@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：shared/shader/histream/unified_exchange.glsl（StreamStudio 统一公式库，GLSL 版）
-// 功能：2026-12-08 公式统一（规范 §0、§1；scratch/param-audit/formula-spec.md）。与 C++
+// 功能：2026-12-08 公式统一（规范 §0、§1；docs/param-audit/formula-spec.md）。与 C++
 //       shared/physics/unified_exchange.h（namespace stream::unified）逐式对应，只放着色器会用到的关系；
 //       常数与 C++ constexpr、python defaults.toml [common.param.unified] 数值相同。
 // 引用：构建时 shared/shader/histream/* 被复制到着色器暂存根目录，faceteb/、voxeleb/ 着色器在其子目录，

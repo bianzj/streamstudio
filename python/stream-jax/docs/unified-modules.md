@@ -181,7 +181,7 @@ python settings/engine_settings.py where const.cp_air
 
 ### 4.1 共用公式库与 2026-12-08 公式统一
 
-同一个物理关系在三个引擎、三种语言里只有一种做法（`scratch/param-audit/formula-spec.md`）。Python 的唯一实现是 `streamjax/physics/unified_exchange.py`（与 C++ `models/engine/shared/physics/unified_exchange.h`、GLSL `shared/shader/histream/unified_exchange.glsl` 逐式相同；常数在 `[common.param.unified]`，三处由 `models/engine/tests/unified/gen_unified_exchange_vectors.py` 核对，测试向量 `unified_exchange_vectors.txt`）。传入 jax 数组时用 `jax.numpy`，否则 numpy。各 `variant` 只保留几何与离散上真正不同的部分：
+同一个物理关系在三个引擎、三种语言里只有一种做法（`docs/param-audit/formula-spec.md`）。Python 的唯一实现是 `streamjax/physics/unified_exchange.py`（与 C++ `models/engine/shared/physics/unified_exchange.h`、GLSL `shared/shader/histream/unified_exchange.glsl` 逐式相同；常数在 `[common.param.unified]`，三处由 `models/engine/tests/unified/gen_unified_exchange_vectors.py` 核对，测试向量 `unified_exchange_vectors.txt`）。传入 jax 数组时用 `jax.numpy`，否则 numpy。各 `variant` 只保留几何与离散上真正不同的部分：
 
 | 关系（规范） | 各引擎现在的做法 | StreamJAX 位置 |
 |---|---|---|

@@ -2,7 +2,7 @@
 // 文件：urban_energy.cpp
 // 功能：城市能量平衡（声明与约定见 urban_energy.h）。辐射收支与 TiRT 逐句对应
 //       （urban_energy.py、tirteb_radiation）；空气动力阻抗与围护结构室内边界 2026-12-08 起按统一公式规范
-//       （scratch/param-audit/formula-spec.md §1.3、§1.6、§1.7、§1.18，共用库 shared/physics/unified_exchange.h）计算，
+//       （docs/param-audit/formula-spec.md §1.3、§1.6、§1.7、§1.18，共用库 shared/physics/unified_exchange.h）计算，
 //       有意偏离 TiRT（aerodynamic.py 城市分支、heat_conduction.implicit_profile 的 Dirichlet 室内边界）；
 //       evapo.urban_evapotranspiration、eb.rebalance_urban 的迭代控制沿用（温度、阵风与 1/L 联合松弛迭代）。
 // ==========================================================================

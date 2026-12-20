@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：shared/io/method_options.h
 // 功能：三维引擎（FacetEB / FacetRT / VoxelEB / VoxelRT）工程 JSON 的方法选项读取（新键 + 旧键别名）。
-// 2026-12-09 方法选项（决定 #1–#14，scratch/param-audit/method-options-decisions.md）：
+// 2026-12-09 方法选项（决定 #1–#14，docs/param-audit/method-options-decisions.md）：
 //   取值解析一律用共用库 stream::unified::parseOption / optionFromCode（unified_exchange.h 第 0b 节），
 //   这里只做“键在哪里、旧键怎么映射、出问题怎么警告”。键的位置（GUI 写出，见决定文档“补充”）：
 //     control.stabilityCorrection（true|false|"prescribedL"）、control.heatRoughnessMethod + control.heatRoughnessKb、

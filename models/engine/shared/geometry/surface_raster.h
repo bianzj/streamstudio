@@ -206,6 +206,8 @@ private:
     // 2026-12-16：lai.profile 的诊断（非 uniform 时：原有列 LAI、LAD 重心高度前 / 后）与计数。
     std::vector<float> m_laiOriginal, m_centroidBefore, m_centroidAfter;
     std::size_t m_hexVoxelsSkipped{}, m_scaledColumns{}, m_scaleFallbackColumns{};
+    // 2026-12-17：Beta CDF 连分式到迭代上限仍未收敛的次数（lai.profile = beta）；只有 HEX 植被体元的列数（不计入 missingColumns）。
+    std::size_t m_betaUnconverged{}, m_hexOnlyColumns{};
 };
 
 // 节点 node 的气象时刻（年积日小数，与 times 同一格式）；没有该节点时为 NaN（取第一层）。

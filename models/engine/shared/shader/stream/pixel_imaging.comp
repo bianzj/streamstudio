@@ -46,7 +46,7 @@ struct PxRecord {
     float t2;
     float t3;
     int extra;         // 保留（城市数据与记录同下标，见 UrbanRecords）
-    float reserved;
+    float reserved;    // 2026-12-20：逐像元土壤干端发射率（surface.soilEmissivity）；非有限 / ≤0.8 / >1 = 用地类值
 };
 
 struct PxClass {
@@ -249,10 +249,25 @@ bool writeThermal(uint i, PxRecord r, PxFour w, PxFour wf)
     return ok;
 }
 
+// 2026-12-20：像元土壤干端发射率（thermal_view.cpp setThermalMaterial 同一规则）：给了时 soilFixed 换成像元值，
+// Hapke 表按 像元值 / 地类值 缩放（保留地类表角度形状），结果上限 1。
+bool pixelSoilDry(PxRecord r, PxClass c)
+{
+    return c.soil != 0 && px_isfinite(r.reserved) && r.reserved > 0.8 && r.reserved <= 1.0;
+}
+
+float soilFixedOf(PxRecord r, PxClass c)
+{
+    return pixelSoilDry(r, c) ? r.reserved : c.soilFixed;
+}
+
 float soilEmissivityOf(PxRecord r, PxClass c, float view)
 {
-    float soilMoist = c.soil != 0 ? px_soilEmissivityAtMoisture(c.soilFixed, c.soilWet, r.moisture) : c.soilFixed;
-    return c.hapkeSlot >= 0 ? moistureHapke(c.hapkeSlot, view, r.moisture) : soilMoist;
+    float fixedValue = soilFixedOf(r, c);
+    float soilMoist = c.soil != 0 ? px_soilEmissivityAtMoisture(fixedValue, c.soilWet, r.moisture) : fixedValue;
+    if (c.hapkeSlot < 0) return soilMoist;
+    float table = moistureHapke(c.hapkeSlot, view, r.moisture);
+    return pixelSoilDry(r, c) ? min(table * (r.reserved / c.soilFixed), 1.0) : table;
 }
 
 
@@ -302,7 +317,7 @@ void main()
             PxFour parts = px_canopyFractions(r.lai, c.hotspot, local.sza, local.view, abs(local.relative));
             PxFour w = px_thermalWeightsFromParts(parts, nodes, r.lai, local.sza, local.view, c.leafEmissivity, soilView);
             PxFour wf = w;
-            if (c.reference != 0) wf = px_thermalWeightsFromParts(parts, nodes, r.lai, local.sza, local.view, c.leafEmissivity, c.soilFixed);
+            if (c.reference != 0) wf = px_thermalWeightsFromParts(parts, nodes, r.lai, local.sza, local.view, c.leafEmissivity, soilFixedOf(r, c));
             ok = writeThermal(i, r, w, wf);
         }
         result |= ok ? 2u : 4u;
@@ -340,7 +355,7 @@ void main()
             PxFour weights[2];
             int passes = c.reference != 0 ? 2 : 1;
             for (int pass = 0; pass < passes; ++pass) {
-                float soil = pass == 0 ? soilView : c.soilFixed;
+                float soil = pass == 0 ? soilView : soilFixedOf(r, c);
                 weights[pass] = px_structuredThermalFinish(px_structuredThermalWeightsGeom(g, sn, c.leafEmissivity, soil, soil), s.facing, r.sza);
             }
             if (passes == 1) weights[1] = weights[0];
@@ -431,7 +446,7 @@ void main()
     float Es[2];
     float Em[2];
     Es[0] = thermal ? soilEmissivityOf(r, c, local.view) : 1.0;
-    Es[1] = c.soilFixed;
+    Es[1] = soilFixedOf(r, c);
     Em[0] = c.leafEmissivity;
     Em[1] = c.leafEmissivity;
     int passes = thermal && visible ? (c.reference != 0 ? 2 : 1) : 0;

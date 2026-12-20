@@ -11,16 +11,59 @@ import { createDefaultProject, normalizeProject } from '../../src/renderer/src/p
 import { writeFloatTiff } from '../float-tiff.mjs'
 import { loadCsm, padCsmToSquare, syntheticCropCsm, syntheticTreeCsm, writeCsm } from './csm.mjs'
 import { defaultResolveAsset, runVoxelForward } from './engine.mjs'
-import { loadObservation, normalizeObservation, aggregationOperator, applyAggregation, bandToNm, engineBandMapping, isThermalBandNm } from './observation.mjs'
+import { loadObservation, normalizeObservation, aggregationOperator, applyAggregation, bandToNm, engineBandMapping, isThermalBandNm, sigmaOf } from './observation.mjs'
 import { runThermalRetrieval, thermalPriorOf, writeFootprint, writeThermalProducts } from './thermal.mjs'
 import { runTiled, tilingOf } from './tiles.mjs'
 import { readMeteo, runEbRetrieval, writeEbProducts, writeMeteo } from './eb.mjs'
 import { pixelInitialLai } from './pixel-initial.mjs'
 import { brightnessTemperature, planckRadiance } from '../../src/renderer/src/param-defaults.js'
-import { runOpticalRetrieval, writeOpticalProducts } from './retrieval.mjs'
+import { priorOpticalState, runOpticalRetrieval, writeOpticalProducts } from './retrieval.mjs'
 import { buildVoxelProject, columnGeometry, columnGridOf, isVegetationKind, writeColumnRasters } from './voxel-scene.mjs'
 
 export { stopSceneRetrievalEngines } from './engine.mjs'
+
+// 参数恢复判据（标准测试流程，docs/scene-retrieval.md 第 5 节）：只比较预设真值与反演结果。
+//   对每个参数：误差 = 估计 − 真值；恢复率 = 1 − |误差| / |先验 − 真值|（1 = 完全恢复，0 = 停在先验，< 0 = 比先验还差）。
+//   通过条件按参数类型：relative = 相对误差中位/最大，absolute = 绝对误差中位/最大；可辨识性不足（DFS < 0.2）的全局参数
+//   只报告、不计入通过（如风速倍率）。
+export const RECOVERY_CRITERIA = Object.freeze({
+  lai: { kind: 'relative', median: 0.10, max: 0.25 },
+  cab: { kind: 'relative', median: 0.10, max: 0.25 },
+  soil: { kind: 'absolute', median: 0.02, max: 0.04, unit: 'm3/m3' },
+  leafSunlit: { kind: 'absolute', median: 1.0, max: 2.0, unit: 'K' },
+  leafShaded: { kind: 'absolute', median: 1.0, max: 2.0, unit: 'K' },
+  leafCanopy: { kind: 'absolute', median: 1.0, max: 2.0, unit: 'K' },
+  soilSunlit: { kind: 'absolute', median: 1.0, max: 2.0, unit: 'K' },
+  soilShaded: { kind: 'absolute', median: 1.0, max: 2.0, unit: 'K' },
+  // 只有热红外：辐射地表温度（逐观测像元）与有效发射率（含几何与多次散射的方向发射率）。
+  lst: { kind: 'absolute', median: 0.5, max: 1.5, unit: 'K' },
+  emissivity: { kind: 'absolute', median: 0.005, max: 0.01, unit: '' },
+  airTemperature: { kind: 'absolute', median: 0.5, max: 0.5, unit: 'K' },
+  vcmax: { kind: 'relative', median: 0.10, max: 0.10 },
+  wind: { kind: 'relative', median: 0.15, max: 0.15 }
+})
+
+// 作用：按参数类型汇总恢复情况。rows：[{ key, type, truth, estimate, prior, dfs }]。
+export function recoverySummary(rows) {
+  const byType = {}
+  for (const row of rows) (byType[row.type] ||= []).push(row)
+  const median = (v) => { const s = [...v].sort((a, b) => a - b); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : NaN }
+  const out = {}
+  for (const [type, list] of Object.entries(byType)) {
+    const c = RECOVERY_CRITERIA[type] || { kind: 'relative', median: 0.1, max: 0.25 }
+    const errors = list.map((r) => (c.kind === 'relative' ? Math.abs(r.estimate / r.truth - 1) : Math.abs(r.estimate - r.truth)))
+    const recovery = list.map((r) => { const d = Math.abs(r.prior - r.truth); return Number.isFinite(d) && d > 1e-9 ? 1 - Math.abs(r.estimate - r.truth) / d : null }).filter((v) => v !== null)
+    // 全局参数（单个）且 DFS < 0.2：观测对它几乎没有约束，不算失败，标不可辨识。
+    const identifiable = !(list.length === 1 && Number.isFinite(list[0].dfs) && list[0].dfs < 0.2)
+    const medianError = median(errors), maxError = Math.max(...errors)
+    out[type] = { count: list.length, criterion: c, medianError, maxError, medianRecovery: median(recovery),
+      identifiable, passed: identifiable ? medianError <= c.median && maxError <= c.max : null,
+      rows: list.map((r, i) => ({ key: r.key, truth: r.truth, estimate: r.estimate, prior: r.prior, error: r.estimate - r.truth,
+        relativeError: r.truth ? r.estimate / r.truth - 1 : null, dfs: r.dfs })) }
+  }
+  const judged = Object.values(out).filter((v) => v.passed !== null)
+  return { passed: judged.length > 0 && judged.every((v) => v.passed), byType: out }
+}
 
 function writeJson(path, value) {
   mkdirSync(dirname(path), { recursive: true })
@@ -125,6 +168,7 @@ async function retrieveTiled({ config, csm, baseProject, baseDir, observations, 
     runTile: (sub, tileObs, dir) => retrieveAndWrite({ config, csm: sub, baseProject, baseDir, observations: tileObs, outputDir: dir,
       warnings: [], log, progress, signal }) })
   const usable = tiled.tiles.filter((t) => t.ok).length
+  for (const w of tiled.warnings || []) if (!warnings.includes(w)) warnings.push(w)
   const fallback = tiled.tiles.filter((t) => t.status === 'degraded-pixel-only').length
   const incomplete = tiled.tiles.length - usable
   if (incomplete) warnings.push(`${incomplete} 个已运行块没有完整体元产品；像元回退保留在各块目录（${fallback} 块），不混入体元拼图`)
@@ -138,7 +182,11 @@ async function retrieveTiled({ config, csm, baseProject, baseDir, observations, 
   return { summary, result: null, thermal: null, tiled }
 }
 
-async function retrieveAndWrite({ config, csm, baseProject, baseDir, observations, outputDir, warnings, log, progress, signal, extra = {} }) {
+async function retrieveAndWrite({ config, csm, baseProject, baseDir, observations: rawObservations, outputDir, warnings, log, progress, signal, extra = {} }) {
+  // 补成正方形的 CSM：补齐带是假裸土，只是让计算域成正方形，不能参与观测比对——观测的有效区限定在原始范围
+  //   （分块时 tiles.mjs 已给出更紧的块内有效区，保留它）。
+  const observations = csm.padded ? rawObservations.map((o) => (o.validArea ? o : { ...o, validArea: {
+    e0: 0, e1: csm.padded.width * csm.grid.resolution, s0: 0, s1: csm.padded.height * csm.grid.resolution } })) : rawObservations
   const soil = backgroundSoil(baseProject)
   if (config.soil !== false && !soil.bsm) warnings.push('背景土壤光谱不是 BSM：土壤含水量不改变反射率，土壤单元将由先验主导')
   const vegetation = vegetationOf(csm, config.vegetation)
@@ -150,11 +198,16 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
     if (value > 0) cabPriors.set(cls.code, value)
   }
   const started = Date.now()
+  // 反演范围（固定，不扩大）：光学 → LAI、土壤含水量、Cab；热红外 → 地表温度、地表发射率、组分温度；
+  //   光学 + 热红外 → LAI、土壤含水量、组分温度。只有热红外时 LAI 与土壤含水量取先验（不反演）。
+  const hasOptical = observations.some((o) => o.bands.some((nm) => !isThermalBandNm(nm)))
+  const thermalOnly = !hasOptical && observations.some((o) => o.bands.some(isThermalBandNm))
   // 阶段 0：PixelRT 像元 LAI（初值、对照与体元阶段失败时的降级产品）。config.stage0 = false 关闭。
   let stage0 = null
-  if (config.stage0 !== false && !signal?.aborted) {
+  if (hasOptical && config.stage0 !== false && !signal?.aborted) {
     try {
       stage0 = await pixelInitialLai({ csm, observations, baseProject, engine: config.engine, outputDir, backend: config.backend, signal, log, light: config.light })
+      for (const w of stage0.warnings || []) if (!warnings.includes(w)) warnings.push(w)
       if (!stage0.ok) { warnings.push(`阶段 0（PixelRT 初值）未完成（${stage0.reason}），初值取先验`); stage0 = null }
       else {
         const o = observations.find((x) => x.name === stage0.observation)
@@ -167,14 +220,18 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
   }
   let result
   try {
-    result = await runOpticalRetrieval({ csm, observations, baseProject, baseDir, outputDir, voxel: config.voxel, support: config.support,
+    result = thermalOnly ? priorOpticalState({ csm, observations, baseProject, voxel: config.voxel, support: config.support, patch: config.patch,
+      soilPatch: config.soilPatch, soilPriorMoisture: config.soilPriorMoisture ?? soil.moisture, soilSaturation: soil.saturation, light: config.light, profile: config.profile })
+      : await runOpticalRetrieval({ csm, observations, baseProject, baseDir, outputDir, voxel: config.voxel, support: config.support,
       patch: config.patch, soilPatch: config.soilPatch, soil: config.soil !== false && soil.bsm, soilPriorMoisture: config.soilPriorMoisture ?? soil.moisture,
       soilSaturation: soil.saturation, vegetation, light: config.light, collisionOrders: config.collisionOrders, maxRuns: config.maxRuns,
       maxIterations: config.maxIterations, backend: config.backend, engine: config.engine, threads: config.threads, initialLai: config.initialLai,
       // 阶段 0 默认只作对照与降级产品；stage0Initial = true 时才用作初值（像元引擎是均质冠层与地类缺省叶片参数，
       // 合成作物地块上它的冠层内 LAI 系统偏高，作初值不比类别先验好，2026-12-16 OSSE）。
       initialLaiRaster: config.stage0Initial === true ? stage0?.canopyLai : null, keepRuns: config.keepRuns, signal, log, progress, timeoutMs: config.timeoutMs, resolveAsset: config.resolveAsset, profile: config.profile,
-      cab: config.cab === true, cabPriors, crosstalkLimit: config.crosstalkLimit })
+      cab: config.cab === true, cabPriors, crosstalkLimit: config.crosstalkLimit,
+      // 反演方法：surrogate（推荐，缺省：可微神经代理 + 引擎校正）/ fd（着色有限差分 LM）。config.surrogate 覆盖代理设置。
+      method: config.method, surrogate: config.surrogate })
   } catch (error) {
     // 体元阶段整体失败：有阶段 0 时降级为像元产品（pixel/initial_lai_pixelrt.tif），不中止。
     const failure = { kind: 'stream-scene-retrieval', schemaVersion: 1,
@@ -186,18 +243,20 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
     throw error
   }
   warnings.push(...result.warnings.filter((w) => !warnings.includes(w)))
-  log(`阶段 A 结束（${result.stop}）：${result.runs} 次引擎运行，χ²/m ${result.chi2PerObservation.background.toFixed(2)} → ${result.chi2PerObservation.analysis.toFixed(2)}`)
+  if (!thermalOnly) log(`阶段 A 结束（${result.stop}）：${result.runs} 次引擎运行，χ²/m ${result.chi2PerObservation.background.toFixed(2)} → ${result.chi2PerObservation.analysis.toFixed(2)}`)
   let files = []
   let productsIncomplete = false
   try {
-    files = writeOpticalProducts(result, { csm, outputDir, baseProject, baseDir, profile: config.profile })
+    // 只有热红外时 LAI / 土壤为先验，不写光学产品（避免把先验当反演结果发布）。
+    files = thermalOnly ? [] : writeOpticalProducts(result, { csm, outputDir, baseProject, baseDir, profile: config.profile })
     if (config.profile?.type === 'beta') warnings.push('Beta 剖面保留于分析工程；当前不导出均匀分布假冒真实的体元 LAD')
     if (stage0) files.push(join(outputDir, 'pixel', 'initial_lai_pixelrt.tif'))
   } catch (error) { productsIncomplete = true; warnings.push(`部分产品未能写出：${error.message}`) }
   // 阶段 B-LSCT：有热红外波段时做；失败降级为只有光学产品（健壮优先）。
   let thermal = null
   const hasThermal = observations.some((o) => o.bands.some(isThermalBandNm))
-  const thermalMode = ['lsct', 'eb', 'both'].includes(config.thermalMode) ? config.thermalMode : 'lsct'
+  // 能量平衡阶段（eb/both）不在当前反演范围内：只在显式配置时运行，且只有热红外时不运行。
+  const thermalMode = ['lsct', 'eb', 'both'].includes(config.thermalMode) && !thermalOnly ? config.thermalMode : 'lsct'
   const wantsLsct = hasThermal && config.thermal !== false && thermalMode !== 'eb'
   const wantsEb = hasThermal && config.thermal !== false && thermalMode !== 'lsct'
   if (wantsLsct && !signal?.aborted) {
@@ -206,9 +265,11 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
         thermalPrior: config.thermalPrior, thermalComponents: config.thermalComponents,
         collisionOrders: config.collisionOrders, backend: config.backend, engine: config.engine,
         threads: config.threads, signal, log, timeoutMs: config.timeoutMs, maxRuns: config.thermalMaxRuns,
-        resolveAsset: config.resolveAsset, profile: config.profile, keepRuns: config.keepRuns })
+        resolveAsset: config.resolveAsset, profile: config.profile, keepRuns: config.keepRuns,
+        method: config.thermalMethod ?? config.method, surrogate: config.surrogate, surfaceProducts: thermalOnly })
       warnings.push(...thermal.warnings.filter((w) => !warnings.includes(w)))
       files.push(...writeThermalProducts(thermal, result, { csm, outputDir }))
+      if (thermal.surface) files.push(...writeSurfaceProducts(thermal, { csm, outputDir }))
       try { files.push(...writeFootprint(thermal, { outputDir })) } catch (error) { warnings.push(`足迹未能写出：${error.message}`) }
     } catch (error) {
       warnings.push(`阶段 B（热红外组分温度）失败，只输出光学产品：${error.message}`)
@@ -221,7 +282,8 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
     try {
       energy = await runEbRetrieval({ csm, stageA: result, observations, baseProject, baseDir, outputDir, vegetation, eb: config.eb || {},
         soilSaturation: soil.saturation, soilPriorMoisture: soil.moisture, backend: config.backend, engine: config.engine, signal, log,
-        timeoutMs: config.timeoutMs, resolveAsset: config.resolveAsset, profile: config.profile, keepRuns: config.keepRuns })
+        timeoutMs: config.timeoutMs, resolveAsset: config.resolveAsset, profile: config.profile, keepRuns: config.keepRuns,
+        threads: config.threads, method: config.eb?.method ?? config.method, surrogate: config.surrogate })
       warnings.push(...energy.warnings.filter((w) => !warnings.includes(w)))
       files.push(...writeEbProducts(energy, result, { csm, outputDir }))
     } catch (error) {
@@ -238,14 +300,18 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
       thermal ? { ...result, current: { columns: thermal.columns } } : result))
   } catch (error) { productsIncomplete = true; warnings.push(`可重跑工程未能写出：${error.message}`) }
   const approximate = observations.some((obs) => obs.comparison === 'window-mean')
-  const degraded = warnings.length > 0 || approximate || productsIncomplete || !result.posteriorAvailable
+  const degraded = warnings.filter((w) => !w.startsWith('没有光学观测')).length > 0 || approximate || productsIncomplete || (!thermalOnly && !result.posteriorAvailable)
     || (wantsLsct && (!thermal || thermal.stop !== 'converged' || !thermal.posteriorAvailable))
     || (wantsEb && (!energy || energy.stop !== 'converged' || !energy.posteriorAvailable))
   const summary = {
     kind: 'stream-scene-retrieval', schemaVersion: 1,
-    status: signal?.aborted || result.status === 'stopped' ? 'stopped' : degraded ? 'degraded' : result.status,
-    stop: result.stop, stage: ['A-optical', thermal ? 'B-lsct' : null, energy ? 'B-eb' : null].filter(Boolean).join('+'),
+    status: signal?.aborted || result.status === 'stopped' ? 'stopped' : degraded ? 'degraded' : thermalOnly ? (thermal?.stop === 'converged' ? 'converged' : 'completed') : result.status,
+    stop: thermalOnly ? thermal?.stop ?? 'unavailable' : result.stop,
+    stage: [thermalOnly ? null : 'A-optical', thermal ? 'B-lsct' : null, energy ? 'B-eb' : null].filter(Boolean).join('+'),
+    scope: thermalOnly ? 'thermal' : hasThermal ? 'optical+thermal' : 'optical',
     engine: 'voxelrt', seconds: (Date.now() - started) / 1000, runs: result.runs + (thermal?.runs || 0) + (energy?.runs || 0), iterations: result.iterations,
+    method: { optical: result.method, opticalJacobian: result.jacobianSource, ...(thermal ? { thermal: thermal.method } : {}), ...(energy ? { eb: energy.method, ebJacobian: energy.jacobian } : {}) },
+    ...(result.surrogate || thermal?.surrogate || energy?.surrogate ? { surrogate: { optical: result.surrogate || null, thermal: thermal?.surrogate || null, eb: energy?.surrogate || null } } : {}),
     grid: { columns: [result.grid.nx, result.grid.nz], voxel: result.voxel, csmResolution: csm.grid.resolution, padded: csm.padded || null },
     coloring: result.coloring, observations: result.observations.map((o) => ({ name: o.obs.name, bands: o.optical.map((b) => b.nm),
       pixelSize: o.obs.pixelSize, psf: o.obs.psf, view: o.obs.view, usedPixels: o.op.rows.length })),
@@ -256,13 +322,13 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
       chi2PerObservation: thermal.chi2PerObservation, linearityRmsK: thermal.linearityRmsK,
       coloring: thermal.coloring, summary: summarize(thermal.estimates, thermal.components),
       estimates: thermal.estimates } } : {}),
-    ...(energy ? { eb: { runs: energy.runs, jacobian: energy.jacobian, stop: energy.stop, nodes: [energy.start, energy.node],
+    ...(energy ? { eb: { runs: energy.runs, method: energy.method, jacobian: energy.jacobian, stop: energy.stop, nodes: [energy.start, energy.node],
       chi2PerObservation: energy.chi2PerObservation, estimates: energy.estimates, posteriorAvailable: energy.posteriorAvailable } } : {}),
     stages: { optical: result.stop, lsct: wantsLsct ? thermal?.stop ?? 'unavailable' : 'not-requested',
       eb: wantsEb ? energy?.stop ?? 'unavailable' : 'not-requested' },
     warnings, files, degraded, ...extra,
     notes: [
-      '阶段 A（光学）：正向模型 VoxelRT（栅格驱动湍流冠层）；状态 = 对象/斑块 LAI（可选 Cab）与土壤斑块含水量（ln 空间），层次先验；雅可比为着色有限差分',
+      `阶段 A（光学）：正向模型 VoxelRT（栅格驱动湍流冠层）；状态 = 对象/斑块 LAI（可选 Cab）与土壤斑块含水量（ln 空间），层次先验；${result.method === 'surrogate' ? '可微神经代理（代理 MAP + 引擎校正，代理自动微分雅可比经引擎核对）' : '雅可比为着色有限差分'}`,
       '阶段 B（热红外，有热红外波段时）：VoxelRT 逐列组分温度；辐亮度对 B(T) 线性，B 空间雅可比为常数，Gauss–Newton 后用引擎核对一次',
       '后验为 Laplace 近似，只计观测误差与先验，不含模型结构误差；三维 LAD / 叶温由对象/斑块状态展开，不是逐体元独立反演',
       `v1 限制：单一植被光谱与 LIDF（取第一个植被类别）；平地${config.cab === true ? '' : '；叶片 Cab 固定为基础工程光谱（cab: true 时反演）'}`
@@ -270,6 +336,31 @@ async function retrieveAndWrite({ config, csm, baseProject, baseDir, observation
   }
   writeJson(join(outputDir, 'retrieval.json'), summary)
   return { summary, result, thermal, energy }
+}
+
+// 作用：只有热红外时的地表产品：pixel/<观测>_lst_emissivity.tif（观测网格：辐射地表温度 K、有效发射率、反射天空辐亮度），
+//   逐波段各 3 个波段。LST = B⁻¹((L_obs − R)/ε)，ε、R 由组分温度全场一致的两次 VoxelRT 运行给出（含几何、LAI 与多次散射）。
+function writeSurfaceProducts(thermal, { csm, outputDir }) {
+  const files = []
+  const { geoTransform, epsg } = csm.grid
+  thermal.observations.forEach((o, s) => {
+    const W = o.obs.width, H = o.obs.height
+    const bands = o.thermal.flatMap(() => [new Float32Array(W * H).fill(NaN), new Float32Array(W * H).fill(NaN), new Float32Array(W * H).fill(NaN)])
+    thermal.rowRef.forEach((ref, i) => {
+      if (ref.s !== s) return
+      const px = o.op.rows[ref.k].obsPixel
+      bands[3 * ref.tb][px] = thermal.surface.lst[i]
+      bands[3 * ref.tb + 1][px] = thermal.surface.emissivity[i]
+      bands[3 * ref.tb + 2][px] = thermal.surface.sky[i]
+    })
+    const obsGt = geoTransform ? [geoTransform[0] + o.obs.origin[0], o.obs.pixelSize, 0, geoTransform[3] - o.obs.origin[1], 0, -o.obs.pixelSize]
+      : [o.obs.origin[0], o.obs.pixelSize, 0, -o.obs.origin[1], 0, -o.obs.pixelSize]
+    const path = join(outputDir, 'pixel', `${String(o.obs.name).replace(/[^\w.-]+/g, '_')}_lst_emissivity.tif`)
+    writeFloatTiff(path, { width: W, height: H, bands, geoTransform: obsGt, epsg, noData: -9999,
+      description: o.thermal.flatMap(({ nm }) => [`LST K @${nm} nm`, `emissivity @${nm} nm`, `reflected sky radiance @${nm} nm`]).join(', ') })
+    files.push(path)
+  })
+  return files
 }
 
 function summarize(estimates, types = ['lai', 'cab', 'soil']) {
@@ -344,8 +435,10 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   const extentS = (csm.padded?.height ?? csm.grid.height) * csm.grid.resolution
   const W = Math.max(1, Math.floor(extentE / pixelSize)), H = Math.max(1, Math.floor(extentS / pixelSize))
   const relativeSigma = Number(ob.relativeSigma) > 0 ? Number(ob.relativeSigma) : 0.02
+  // 合成噪声与反演似然用同一个 σ（sigmaOf）：σ = max(sigmaFloor, relativeSigma × 反射率)。
+  const sigmaFloor = Number(ob.sigmaFloor) > 0 ? Number(ob.sigmaFloor) : undefined
   const proto = normalizeObservation({ name: 'osse', bands, values: new Float32Array(W * H * bands.length), width: W, height: H, pixelSize,
-    origin: [0, 0], relativeSigma, psf: ob.psf, view: { vza: Number(ob.vza) || 0, vaa: Number(ob.vaa) || 0 } })
+    origin: [0, 0], relativeSigma, sigmaFloor, psf: ob.psf, view: { vza: Number(ob.vza) || 0, vaa: Number(ob.vaa) || 0 } })
   const fine = { width: grid.nz, height: grid.nx, pixel: voxel }
   const op = aggregationOperator(proto, fine)
   const agg = applyAggregation(op, truthRun.image, engineBandMapping(bands))
@@ -354,7 +447,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   op.rows.forEach((row, k) => bands.forEach((_, b) => {
     const v = agg[b][k]
     clean[b * W * H + row.obsPixel] = v
-    values[b * W * H + row.obsPixel] = v + Math.max(0.005, relativeSigma * Math.abs(v)) * gauss()
+    values[b * W * H + row.obsPixel] = v + sigmaOf(proto, b, v) * gauss()
   }))
   const obsPath = join(outputDir, 'observation.tif')
   const bandArrays = (arr) => bands.map((_, b) => arr.subarray(b * W * H, (b + 1) * W * H))
@@ -363,7 +456,10 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   const observation = normalizeObservation({ ...proto, values })
   // 热红外观测（config.observation.thermal = { bands: [10500], pixelSize, sigmaK }）：真值组分温度 = 先验 + N(0, spread²)
   //   （逐对象叶片、逐 10 m 土壤块；spread 缺省叶片 2 K、土壤 3 K），在辐亮度空间按 PSF 聚合后加亮温噪声。
-  const observationsAll = [observation]
+  // observation.optical = false：只有热红外的试验（光学真值运行照常，但不作为观测）。
+  const opticalObserved = ob.optical !== false
+  const observationsAll = opticalObserved ? [observation] : []
+  let surfaceTruth = null   // 只有热红外时：逐热红外观测像元的真值 LST 与有效发射率
   const truthTemps = new Map()   // `${component}:${objectId | soil block key}` → K
   let thermalObs = null
   const tir = ob.thermal
@@ -429,14 +525,39 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
       const npx = tirRun.image.width * tirRun.image.height
       const tirBandMap = engineBandMapping(tirBands)
       const tvalues = new Float32Array(Wt * Ht * tirBands.length).fill(NaN)
+      const cleanL = new Float64Array(Wt * Ht * tirBands.length).fill(NaN)
       opT.rows.forEach((row) => tirBands.forEach((nm, b) => {
         let s = 0, ws = 0
         for (let q = 0; q < row.fine.length; q += 1) {
           const bt = tirRun.image.data[tirBandMap[b] * npx + row.fine[q]]
           if (bt > 100) { s += planckRadiance(bt, nm / 1000) * row.weight[q]; ws += row.weight[q] }
         }
-        if (ws > 0.5) tvalues[b * Wt * Ht + row.obsPixel] = brightnessTemperature(s / ws, nm / 1000) + sigmaK * gauss()
+        if (ws > 0.5) { cleanL[b * Wt * Ht + row.obsPixel] = s / ws; tvalues[b * Wt * Ht + row.obsPixel] = brightnessTemperature(s / ws, nm / 1000) + sigmaK * gauss() }
       }))
+      // 地表温度/发射率真值（只有热红外的试验）：真值场景（真 LAI、土壤）在全场一致温度 290、310 K 下各跑一次，
+      //   得逐观测像元 ε_true、R_true，真值 LST = B⁻¹((L_clean − R_true)/ε_true)。与反演同一定义（辐射地表温度、有效发射率）。
+      if (!opticalObserved && !ebMode) {
+        const uniformRun = async (Tk, tag) => runVoxelForward({ engine: config.engine, baseProject, baseDir, csm, grid, geometry,
+          columns: { ...columns, componentTemperatures: Object.fromEntries(['leafSunlit', 'leafShaded', 'soilSunlit', 'soilShaded'].map((c) => [c, new Float32Array(N).fill(Tk)])) },
+          dir: join(outputDir, tag), mode: 'eVoxelRT', sensor: { bands: tirBands, vza: Number(tir.vza ?? ob.vza) || 0, vaa: Number(tir.vaa ?? ob.vaa) || 0, pixel: voxel },
+          light: config.light || null, control: { voxelCollisionOrders: Math.min(5, Math.max(2, Math.round(Number(config.collisionOrders) || 3))) },
+          vegetation, backend: config.backend, signal, resolveAsset: config.resolveAsset, profile: config.profile })
+        const u1 = await uniformRun(290, 'truth-surf-290'), u2 = u1.ok ? await uniformRun(310, 'truth-surf-310') : u1
+        if (u1.ok && u2.ok) {
+          const aggL = (img) => { const out = new Float64Array(Wt * Ht * tirBands.length).fill(NaN)
+            opT.rows.forEach((row) => tirBands.forEach((nm, b) => { let s = 0, ws = 0
+              for (let q = 0; q < row.fine.length; q += 1) { const bt = img.data[tirBandMap[b] * npx + row.fine[q]]; if (bt > 100) { s += planckRadiance(bt, nm / 1000) * row.weight[q]; ws += row.weight[q] } }
+              if (ws > 0.5) out[b * Wt * Ht + row.obsPixel] = s / ws }))
+            return out }
+          const L1 = aggL(u1.image), L2 = aggL(u2.image)
+          const emissivity = new Float64Array(L1.length).fill(NaN), lst = new Float64Array(L1.length).fill(NaN)
+          tirBands.forEach((nm, b) => { const um = nm / 1000
+            for (let p = 0; p < Wt * Ht; p += 1) { const i = b * Wt * Ht + p
+              const e = (L2[i] - L1[i]) / (planckRadiance(310, um) - planckRadiance(290, um)), R = L1[i] - e * planckRadiance(290, um)
+              if (Number.isFinite(e) && e > 0.5 && Number.isFinite(cleanL[i]) && cleanL[i] > R) { emissivity[i] = e; lst[i] = brightnessTemperature((cleanL[i] - R) / e, um) } } })
+          surfaceTruth = { emissivity, lst, width: Wt, height: Ht, bands: tirBands }
+        } else warnings.push(`地表温度/发射率真值运行失败（${(u1.ok ? u2 : u1).reason}），不评估 LST 与发射率`)
+      }
       writeFloatTiff(join(outputDir, 'observation_tir.tif'), { width: Wt, height: Ht, bands: tirBands.map((_, b) => tvalues.subarray(b * Wt * Ht, (b + 1) * Wt * Ht)),
         geoTransform: [0, tirPixel, 0, 0, 0, -tirPixel], noData: -9999 })
       thermalObs = normalizeObservation({ ...protoT, values: tvalues })
@@ -451,7 +572,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   try {
     writeCsm(csm, join(outputDir, 'csm'))
     writeJson(join(outputDir, 'retrieval-config.json'), { csm: 'csm/csm.json', baseProject: baseFile.replaceAll('\\', '/'),
-      observations: [{ name: 'osse', image: 'observation.tif', bands, relativeSigma, ...(ob.psf ? { psf: ob.psf } : {}),
+      observations: [{ name: 'osse', image: 'observation.tif', bands, relativeSigma, ...(sigmaFloor ? { sigmaFloor } : {}), ...(ob.psf ? { psf: ob.psf } : {}),
         view: { vza: Number(ob.vza) || 0, vaa: Number(ob.vaa) || 0 } },
         ...(thermalObs ? [{ name: 'osse-tir', image: 'observation_tir.tif', bands: thermalObs.bands, sigma: thermalObs.sigma, view: thermalObs.view }] : [])],
       ...(config.voxel ? { voxel: config.voxel } : {}), collisionOrders: config.collisionOrders ?? 3, maxIterations: config.maxIterations ?? 8,
@@ -524,14 +645,37 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
       meanDfs: list.reduce((s, e) => s + (Number.isFinite(e.dfs) ? e.dfs : 0), 0) / list.length }
   }
   const laiStats = stats('lai')
+  // 参数恢复（标准测试流程的判据）：预设真值 vs 反演结果，逐参数类型。
+  const pick = (r) => ({ key: r.key, type: r.type, truth: r.truth, estimate: r.estimate, prior: r.prior, dfs: r.dfs })
+  // 按反演范围统计：光学量（LAI、土壤、Cab，只在有光学观测时）、热红外组分温度、只有热红外时的地表温度与发射率；能量平衡单独统计。
+  const recovery = {}
+  if (opticalObserved) recovery.optical = recoverySummary(evaluation.map(pick))
+  if (thermalStats?.evaluation?.length) recovery.thermal = recoverySummary(thermalStats.evaluation.map(pick))
+  if (surfaceTruth && thermal?.surface) {
+    const rows = []
+    thermal.rowRef.forEach((ref, i) => {
+      const o = thermal.observations[ref.s]
+      const p = ref.tb * surfaceTruth.width * surfaceTruth.height + o.op.rows[ref.k].obsPixel
+      const nm = o.thermal[ref.tb].nm
+      if (Number.isFinite(surfaceTruth.lst[p]) && Number.isFinite(thermal.surface.lst[i]))
+        rows.push({ key: `lst:${nm}:${p}`, type: 'lst', truth: surfaceTruth.lst[p], estimate: thermal.surface.lst[i], prior: NaN, dfs: NaN })
+      if (Number.isFinite(surfaceTruth.emissivity[p]) && Number.isFinite(thermal.surface.emissivity[i]))
+        rows.push({ key: `emissivity:${nm}:${p}`, type: 'emissivity', truth: surfaceTruth.emissivity[p], estimate: thermal.surface.emissivity[i], prior: NaN, dfs: NaN })
+    })
+    recovery.surface = recoverySummary(rows)
+  }
+  if (ebStats) recovery.eb = recoverySummary([...ebStats.globals.map(pick),
+    ...energy.estimates.filter((e) => e.type === 'soil').map((e) => ({ key: e.key, type: 'soil', truth: truthSoil, estimate: e.value, prior: e.prior, dfs: e.dfs }))])
+  const recoveryPassed = Object.keys(recovery).length > 0 && Object.values(recovery).every((r) => r.passed)
   const opticalPassed = Boolean(laiStats) && laiStats.coverage2 >= 0.8 && laiStats.rmse < laiStats.priorRmse && result.chi2PerObservation.analysis < 4
   const testThermal = Boolean(tir) && config.thermal !== false
   const lsctPassed = Number.isFinite(thermal?.linearityRmsK) && thermal.linearityRmsK <= 0.05
     && thermal.chi2PerObservation.analysis < 4 && thermal.posteriorAvailable === true
   const ebPassed = energy?.posteriorAvailable === true && energy.chi2PerObservation.analysis < 4
   const passed = !signal?.aborted && opticalPassed && (!testThermal || (config.thermalMode === 'eb' ? ebPassed : lsctPassed))
-  const osse = { kind: 'stream-scene-retrieval-osse', schemaVersion: 1, scene: kind, passed, objects: csm.objects.length,
-    observation: { pixelSize, bands, relativeSigma, pixels: op.rows.length }, lai: laiStats, cab: stats('cab'), soil: stats('soil'),
+  const osse = { kind: 'stream-scene-retrieval-osse', schemaVersion: 1, scene: kind, passed, recoveryPassed, recovery,
+    method: summary.method, objects: csm.objects.length,
+    observation: { pixelSize, bands, relativeSigma, sigmaFloor: proto.sigmaFloor, pixels: op.rows.length }, lai: laiStats, cab: stats('cab'), soil: stats('soil'),
     ...(thermalStats ? { thermal: thermalStats } : {}),
     ...(ebStats ? { eb: ebStats } : {}),
     chi2PerObservation: result.chi2PerObservation, runs: summary.runs + 1 + (tir && !signal?.aborted ? 1 : 0), stop: result.stop,
@@ -541,6 +685,14 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
     note: '同一引擎（VoxelRT）生成真值与观测、几何与光照已知：只检验流程自洽与后验 σ 的量级，不代表真实观测下的精度' }
   writeJson(join(outputDir, 'osse.json'), osse)
   log(`OSSE ${passed ? '通过' : '未通过'}：LAI RMSE ${laiStats?.rmse.toFixed(3)}（先验 ${laiStats?.priorRmse.toFixed(3)}），2σ 覆盖 ${(100 * (laiStats?.coverage2 || 0)).toFixed(0)}%，E[z²] ${laiStats?.meanZ2.toFixed(2)}`)
+  for (const [stage, rec] of Object.entries(recovery)) {
+    for (const [type, v] of Object.entries(rec.byType)) {
+      const unit = v.criterion.kind === 'relative' ? '%' : ` ${v.criterion.unit || ''}`
+      const fmt = (e) => (v.criterion.kind === 'relative' ? (100 * e).toFixed(1) : e.toFixed(3))
+      log(`参数恢复（${stage}）${type}：${v.count} 个，误差中位 ${fmt(v.medianError)}${unit}、最大 ${fmt(v.maxError)}${unit}（判据 ${fmt(v.criterion.median)}/${fmt(v.criterion.max)}），恢复率中位 ${Number(v.medianRecovery).toFixed(2)}，${v.passed === null ? '不可辨识（DFS < 0.2，只报告）' : v.passed ? '通过' : '未通过'}`)
+    }
+  }
+  log(`参数恢复：${recoveryPassed ? '通过' : '未通过'}`)
   return osse
 }
 

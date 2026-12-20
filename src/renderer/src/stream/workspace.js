@@ -1093,7 +1093,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       ${emissionMethodRows(t)}`, { open })
   }
 
-  // 2026-12-09 方法选项（决定 #1–#13，C:\work\streamsim\scratch\param-audit\method-options-decisions.md）：
+  // 2026-12-09 方法选项（决定 #1–#13，docs/param-audit/method-options-decisions.md）：
   //   能量平衡方法下拉写 temperature.energy 的统一新键；推荐项排第一并标“（推荐）”，未改动时不写键（由引擎缺省 = 推荐值决定）。
   //   隐藏项（中性大气、SCOPE 阻抗网络、固定深层温度下边界、瞬时 G、Swinbank / 不估算长波）只在工程里已有时出现，避免丢值。
   //   光合模型 MD12 STREAM 没有实现（引擎回退 Collatz 并警告），这里不提供。

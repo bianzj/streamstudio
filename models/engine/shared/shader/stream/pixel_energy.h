@@ -106,6 +106,7 @@ struct PxeSurface {
     bool moistureStress;
     PXE_T stressWilting;
     PXE_T stressCritical;
+    bool stressG0;             // 2026-12-20 leafStressTarget = vcmaxG0：β(θ) 也乘 Ball–Berry 残余导度 g0
     bool temperatureCorrection;
     PXE_T leafTemperature[5];
     // aero
@@ -160,7 +161,7 @@ struct PxeShortwave {
     PXE_T laiSunlit;
 };
 
-// 一个土壤面（光照或阴影）的热状态：7 h 历史（最新在前、只含此前时刻）与 3 m 土柱剖面。
+// 7 h 地表历史分向阳和阴影；depth 每像元一根 3 m 土柱，sun.profile 为主，shade.profile 仅镜像以兼容状态布局。
 // 历史各段的间隔对场景内所有像元相同，单独传入（PxeIntervals）。
 struct PxeSoil {
     PXE_T history[PXE_HISTORY];
@@ -638,12 +639,16 @@ PX_FN PXE_T pxe_leafBiochemistry(PX_IN(PxeSurface) s, PXE_T leafTemperature, PXE
     f.effcon = effcon;
     PXE_T gb = (1.0 / PX_DMAX(leafAero, 1e-3)) * PX_DMAX(density, 1.0e-6) / 28.96e-3;
     PXE_T netA = 0.0;
+    // 2026-12-20（方法选项 #15 leafStressTarget）：vcmaxG0 时同一 β 也乘 g0（只有土壤水分胁迫部分；地类 stress 照旧只乘 Vcmax），
+    // 土壤干到 β = 0 时不再留 g0 × LAI 的残余蒸腾。FLUXNET 205 站 2000–2014：草地 LE RMSE 58.9 → 51.8 W/m²。vcmax 时与原式逐位相同。
+    PXE_T g0 = PX_DMAX(s.stomatalG0, 0.0);
+    if (s.moistureStress && s.stressG0 && s.stress > 0.0) g0 = g0 * PX_DCLAMP(stress / s.stress, 0.0, 1.0);
     PXE_T gs = pxe_ballBerrySolveFull(f, ca, gb, PX_DMAX(forcing.ea, 0.0), pxe_saturationK(leafTemperature),
-                                      PX_DMAX(s.stomatalG0, 0.0), s.ballBerrySlope, minCi, netA);
+                                      g0, s.ballBerrySlope, minCi, netA);
     netOut = PX_DISFINITE(netA) ? netA : 0.0;
     grossOut = PX_DISFINITE(netA + f.rd) ? PX_DMAX(netA + f.rd, 0.0) : 0.0;
     gs = PX_DISFINITE(gs) ? gs : 0.0;
-    gs = PX_DMAX(gs, s.stomatalG0);
+    gs = PX_DMAX(gs, g0);
     PXE_T resistance = (density / (PXE_MAIR * 1e-3)) / PX_DMAX(gs, 1e-12);
     return PX_DCLAMP(resistance, 1.0, 625000.0);
 }
@@ -777,10 +782,9 @@ PX_FN PxeDepthLinear pxe_depthLinear(PX_IN(PxeSoil) soil, PXE_T dtSeconds, PX_IN
     return result;
 }
 
-// 节点收敛后提交热状态（advanceThermalState）：历史前插当前温度（保留到 7 h），depth 方法再推进土柱一步。
+// 历史前插当前组分温度（保留到 7 h）。
 // 新的间隔表对场景内所有像元相同，由 pxe_advanceIntervals 单独求（GPU 主机端 / 原 C++）。
-PX_FN void pxe_advanceSoil(PXE_T temperature, PX_INOUT(PxeSoil) soil, PX_IN(PxeIntervals) intervals, PXE_T dtSeconds, PX_IN(PxeSurface) s,
-                           bool depthMethod)
+PX_FN void pxe_advanceHistory(PXE_T temperature, PX_INOUT(PxeSoil) soil, PX_IN(PxeIntervals) intervals, PXE_T dtSeconds)
 {
     PXE_T dt = PX_DMAX(dtSeconds, 1.0);
     PXE_T elapsed = 0.0;
@@ -797,14 +801,28 @@ PX_FN void pxe_advanceSoil(PXE_T temperature, PX_INOUT(PxeSoil) soil, PX_IN(PxeI
     for (int index = count - 1; index >= 1; --index) soil.history[index] = soil.history[index - 1];
     soil.history[0] = temperature;
     soil.historyCount = count;
-    if (depthMethod) {
-        PXE_T old[PXE_COLUMN];
-        pxe_columnStart(soil, temperature, old);
-        PXE_T next[PXE_COLUMN];
-        pxe_columnProfile(old, temperature, s, dt, next);
-        for (int index = 0; index < PXE_COLUMN; ++index) soil.profile[index] = next[index];
-        soil.profileCount = PXE_COLUMN;
+}
+
+// 两个地表共用上一时刻的 G(T) = a + bT，故按面积混合上边界与混合热通量等价。
+// 缺测保持时不使用本时次的短波，沿用上一时次的混合边界（profile[0]）。
+PX_FN void pxe_commitSoil(PX_INOUT(PxeState) state, PX_IN(PxeIntervals) intervals, PXE_T dtSeconds,
+                          PX_IN(PxeSurface) s, PXE_T sunFraction, bool hold)
+{
+    pxe_advanceHistory(state.soilSunlit, state.sun, intervals, dtSeconds);
+    pxe_advanceHistory(state.soilShaded, state.shade, intervals, dtSeconds);
+    if (s.soilHeatMethod != 2) return;
+    PXE_T boundary = hold && state.sun.profileCount > 0 ? state.sun.profile[0]
+        : sunFraction * state.soilSunlit + (1.0 - sunFraction) * state.soilShaded;
+    PXE_T old[PXE_COLUMN];
+    pxe_columnStart(state.sun, boundary, old);
+    PXE_T next[PXE_COLUMN];
+    pxe_columnProfile(old, boundary, s, PX_DMAX(dtSeconds, 1.0), next);
+    for (int index = 0; index < PXE_COLUMN; ++index) {
+        state.sun.profile[index] = next[index];
+        state.shade.profile[index] = next[index];
     }
+    state.sun.profileCount = PXE_COLUMN;
+    state.shade.profileCount = PXE_COLUMN;
 }
 
 PX_FN void pxe_advanceIntervals(PX_IN(PxeIntervals) intervals, PXE_T dtSeconds, PX_OUT(PxeIntervals) result)
@@ -989,8 +1007,7 @@ struct PxeNode {
     PXE_T dtSeconds;
     PXE_T density;
     PxHom hom;
-    PxeDepthLinear depthSun;
-    PxeDepthLinear depthShade;
+    PxeDepthLinear depth;
     PXE_T operatorMatrix[4][5];
     PxeIntervals intervals;
     PXE_T soilArea;         // 每单位水平面积的土壤表面积（统计锥随太阳位置变，见 cone_energy.h coneSoilArea；其余 1）
@@ -1095,8 +1112,7 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
                 else if (s.soilHeatMethod == 1)
                     flux.ground = pxe_surfaceHeatFlux(temperature, k == 0 ? state.sun : state.shade, node.intervals, node.dtSeconds, pxe_inertia(s));
                 else {
-                    PxeDepthLinear depth = k == 0 ? node.depthSun : node.depthShade;
-                    flux.ground = depth.cached ? depth.intercept + depth.slope * temperature : 0.0;
+                    flux.ground = node.depth.cached ? node.depth.intercept + node.depth.slope * temperature : 0.0;
                 }
                 flux.residual -= flux.ground;
             }
@@ -1241,19 +1257,15 @@ PX_FN PXE_T pxe_score(PX_IN(PxeSolver) w, PXE_T estimateTarget)
 }
 
 // 每个节点不变量的准备（solveEnergyNode 的入口部分）：空气密度、hom3 节点（只随 LAI 变；原式每次评估重建，值相同）、
-// 土柱线性化（depth 方法；光照 / 阴影各一份）。
+// 土柱线性化（depth 方法；光照 / 阴影共用）。
 PX_FN void pxe_prepareNode(PX_IN(PxeSurface) s, PX_IN(PxeState) state, PX_INOUT(PxeNode) node)
 {
     node.density = pxe_airDensity(node.forcing);
     node.hom = px_homBuild(PX_DMAX(s.lai, 0.0));
-    node.depthSun.cached = false;
-    node.depthSun.slope = 0.0;
-    node.depthSun.intercept = 0.0;
-    node.depthShade = node.depthSun;
-    if (s.soilHeatMethod == 2) {
-        node.depthSun = pxe_depthLinear(state.sun, node.dtSeconds, s);
-        node.depthShade = pxe_depthLinear(state.shade, node.dtSeconds, s);
-    }
+    node.depth.cached = false;
+    node.depth.slope = 0.0;
+    node.depth.intercept = 0.0;
+    if (s.soilHeatMethod == 2) node.depth = pxe_depthLinear(state.sun, node.dtSeconds, s);
 }
 
 // 求解的各阶段：原式的控制流按顺序展开成状态机，使整个求解只有一个通量评估的调用点（驱动把重函数内联到每个调用点，
@@ -1322,7 +1334,7 @@ PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) nod
     PXE_T density = node.density;
     PXE_T dt = PX_DMAX(node.dtSeconds, 1.0);
     PXE_T groundSlope = 2.0 * pxe_inertia(s) / PX_DSQRT(PXE_PI * dt);
-    if (s.soilHeatMethod == 2) groundSlope = node.depthSun.cached ? node.depthSun.slope : 0.0;
+    if (s.soilHeatMethod == 2) groundSlope = node.depth.cached ? node.depth.slope : 0.0;
     w.neutral = !s.stabilityCorrection;
     w.inverse = w.neutral ? 0.0 : (PX_DISFINITE(state.inverseObukhov) ? state.inverseObukhov : 0.0);
     w.buoyancy = -PXE_KARMAN * PXE_GRAVITY / (density * PXE_CP * node.forcing.ta);
@@ -1669,11 +1681,9 @@ PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) nod
     state.leafShaded = w.t[3];
     state.sceneSensible = w.sceneSensible;
     state.inverseObukhov = w.inverse;
-    bool depthMethod = s.soilHeatMethod == 2;
-    pxe_advanceSoil(state.soilSunlit, state.sun, node.intervals, node.dtSeconds, s, depthMethod);
-    pxe_advanceSoil(state.soilShaded, state.shade, node.intervals, node.dtSeconds, s, depthMethod);
+    PXE_T soilSunFraction = diagnostics.valid ? w.solution.soilSunlitFraction : 0.0;
+    pxe_commitSoil(state, node.intervals, node.dtSeconds, s, soilSunFraction, !diagnostics.valid);
     if (!diagnostics.valid) return diagnostics;
-    PXE_T soilSunFraction = w.solution.soilSunlitFraction;
     PXE_T laiSunlit = w.solution.laiSunlit;
     PXE_T laiShade = lai - laiSunlit;
     PXE_T leafSunWeight = lai > 0.0 ? laiSunlit / lai : 0.0;

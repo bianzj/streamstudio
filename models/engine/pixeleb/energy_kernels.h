@@ -44,6 +44,7 @@ inline P pixelEnergySurface(const EnergySurface& s, int longwaveMode)
     p.moistureStress = s.leaf.moistureStress;
     p.stressWilting = s.leaf.stressWiltingWetness;
     p.stressCritical = s.leaf.stressCriticalWetness;
+    p.stressG0 = s.leaf.stressG0;
     p.temperatureCorrection = s.leaf.temperatureCorrection;
     for (int k = 0; k < 5; ++k) p.leafTemperature[k] = s.leaf.temperature[k];
     p.cd = s.aero.cd;

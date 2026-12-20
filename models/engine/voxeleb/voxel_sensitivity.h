@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -122,7 +123,58 @@ inline float saturation(const VoxelebIO& scene)
     return std::clamp(value > 1.0f ? value * 0.01f : value, 0.05f, 1.0f);
 }
 
-// 中心差分：(plus − minus)/(2h)。任一侧非有限，或两侧都为 0（无数据像元）时写 0。
+// 2026-12-17：soilMoisture 组两侧的逐体元含水量与实际 ln 步长。
+//   阻抗（Sellers）与热性质（Johansen）用连续 θ，热红外发射率与 BSM 光谱用逐列光谱变体行（θ 按 table->step() 四舍五入量化，
+//   cpu_water_optics.h SoilSpectrumVariants::variant）。两条通路若各用各的 θ，导数分母不一致（θ = 0.15、h = 0.05、
+//   步长 0.01 时光谱通路实际 Δln θ = ln(0.16/0.14) = 0.134，而非 2h = 0.1）。因此变体表可用时把 θ(1 ± h) 先取到格点
+//   θ± = v±·step（与 variant 同一取整、同一夹值），两条通路都用这个 θ±，逐体元实际步长 Δᵢ = ln(θ₊/θ₋)；
+//   影像分母取被扰动体元 Δᵢ 的平均（逐像元无法拆到体元；Δᵢ 的范围写进 index.json）。没有变体表时 θ± 为连续值
+//   （夹到 [0, 1]），同样用实际 ln(θ₊/θ₋)。θ ≤ 0 或量化后两侧相同（Δᵢ = 0）的体元不扰动（计数 unchanged）。
+struct MoistureSteps {
+    std::vector<unsigned char> active;  // 1 = 该体元被扰动
+    std::vector<float> plus, minus;     // 两侧含水量（active 体元）
+    std::size_t perturbed{}, unchanged{};
+    double lnMean{}, lnMin{}, lnMax{}, quantum{};
+};
+template<class Table>
+inline MoistureSteps moistureSteps(const std::vector<unsigned char>& selected, const std::vector<float>& theta, double h,
+                                   const Table* table)
+{
+    MoistureSteps s;
+    const std::size_t n = std::min(selected.size(), theta.size());
+    s.active.assign(n, 0);
+    s.plus.assign(n, -1.0f);
+    s.minus.assign(n, -1.0f);
+    s.quantum = table ? table->step() : 0.0;
+    double sum = 0.0;
+    s.lnMin = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!selected[i]) continue;
+        const double t = theta[i];
+        if (!(std::isfinite(t) && t > 0.0)) { ++s.unchanged; continue; }
+        double p = std::clamp(t * (1.0 + h), 0.0, 1.0), m = std::clamp(t * (1.0 - h), 0.0, 1.0);
+        if (table) {
+            p = double(table->variant(p)) * table->step();
+            m = double(table->variant(m)) * table->step();
+        }
+        const float pf = float(p), mf = float(m);
+        if (!(mf > 0.0f) || !(pf > mf)) { ++s.unchanged; continue; }
+        const double d = std::log(double(pf) / double(mf));
+        s.active[i] = 1;
+        s.plus[i] = pf;
+        s.minus[i] = mf;
+        ++s.perturbed;
+        sum += d;
+        s.lnMin = std::min(s.lnMin, d);
+        s.lnMax = std::max(s.lnMax, d);
+    }
+    if (s.perturbed) s.lnMean = sum / double(s.perturbed);
+    else s.lnMin = 0.0;
+    return s;
+}
+
+// 中心差分：(plus − minus)/(2·step)（step 为实际半步长；soilMoisture 组为 MoistureSteps::lnMean / 2）。
+//   任一侧非有限，或两侧都为 0（无数据像元）时写 0。
 inline std::vector<float> derivative(const std::vector<float>& plus, const std::vector<float>& minus, double step)
 {
     std::vector<float> out(plus.size(), 0.0f);
@@ -165,6 +217,20 @@ struct Record {
     std::size_t voxels{};
     bool spectraRecomputed{false};
     std::vector<std::string> files;
+    // 2026-12-17：soilMoisture 组的实际步长（moistureSteps）。effectiveStep = 影像分母的一半（= 平均 ln(θ₊/θ₋) / 2）。
+    bool moisture{false};
+    double effectiveStep{}, lnMin{}, lnMax{}, quantum{};
+    std::size_t unchanged{};
+    void setMoisture(const MoistureSteps& s)
+    {
+        moisture = true;
+        effectiveStep = 0.5 * s.lnMean;
+        lnMin = s.lnMin;
+        lnMax = s.lnMax;
+        quantum = s.quantum;
+        unchanged = s.unchanged;
+        voxels = s.perturbed;
+    }
 };
 
 inline std::string jsonText(const std::string& text)
@@ -182,8 +248,11 @@ inline std::string jsonText(const std::string& text)
 }
 
 // sensitivity/index.json：组、参数、步长、迭代数、耗时、文件、局限说明。写失败只 warning。
+//   2026-12-17：restored = false 表示敏感度结束后恢复收敛态 / 重新提交温度历史失败（原产品已写出，不受影响）；
+//   soilMoisture 组另写实际步长（effectiveStep、lnThetaDelta、quantization、voxelsUnchanged）。
 inline void writeIndex(const std::string& projectDir, const std::string& backend, int node, float time, int iterations,
-                       double nodeSeconds, const std::vector<Record>& records, const std::vector<std::string>& warnings)
+                       double nodeSeconds, const std::vector<Record>& records, const std::vector<std::string>& warnings,
+                       bool restored = true)
 {
     namespace fs = std::filesystem;
     try {
@@ -194,7 +263,10 @@ inline void writeIndex(const std::string& projectDir, const std::string& backend
         out << "{\n  \"kind\": \"voxeleb-warm-start-sensitivity\",\n  \"schemaVersion\": 1,\n  \"backend\": " << jsonText(backend)
             << ",\n  \"node\": " << node << ",\n  \"time\": " << time << ",\n  \"iterations\": " << iterations
             << ",\n  \"nodeSolveSeconds\": " << nodeSeconds
+            << ",\n  \"stateRestored\": " << (restored ? "true" : "false")
             << ",\n  \"derivative\": \"(Y(+h) - Y(-h)) / (2h); relative parameters: dY/dln(theta), airTemperature: dY/dK; "
+               "soilMoisture: h = effectiveStep = mean actual ln(theta+/theta-)/2 (theta+- snapped to the BSM soil-spectrum "
+               "variant grid when per-column spectra are active, so resistance, thermal properties and spectra see the same theta); "
                "bands and pixel layout as the product image (brightness temperature K for thermal bands when sensor.temperature)\""
             << ",\n  \"frozen\": [\"temperature history of previous nodes\", \"scene Obukhov length 1/L\", "
                "\"scene convective velocity w* and sensible heat\", \"urban canyon air temperature\"]"
@@ -205,6 +277,10 @@ inline void writeIndex(const std::string& projectDir, const std::string& backend
                 << ", \"step\": " << r.step << ", \"units\": " << jsonText(r.parameter == "airTemperature" ? "per K" : "per ln(theta)")
                 << ", \"voxels\": " << r.voxels << ", \"spectraRecomputed\": " << (r.spectraRecomputed ? "true" : "false")
                 << ", \"seconds\": " << r.seconds << ", \"status\": " << jsonText(r.status);
+            if (r.moisture)
+                out << ", \"effectiveStep\": " << r.effectiveStep << ", \"lnThetaDelta\": {\"mean\": " << 2.0 * r.effectiveStep
+                    << ", \"min\": " << r.lnMin << ", \"max\": " << r.lnMax << "}, \"quantization\": " << r.quantum
+                    << ", \"voxelsUnchanged\": " << r.unchanged;
             if (!r.message.empty()) out << ", \"message\": " << jsonText(r.message);
             out << ", \"files\": [";
             for (std::size_t f = 0; f < r.files.size(); ++f) out << (f ? ", " : "") << jsonText(r.files[f]);

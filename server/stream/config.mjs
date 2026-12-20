@@ -101,7 +101,9 @@ export const ENERGY_KEYS = ['scheme', 'soilHeatMethod', 'temperatureMethod', 'di
   //   读入时由 streamEnergyMethods 转换；写给引擎只用新键）。deepSoilTemperature（K）为 soilBottomBoundary = fixedTemperature 的给定值。
   'stabilityCorrection', 'heatRoughnessMethod', 'urbanRoughnessMethod', 'longwaveFallback', 'skyAngularModel',
   'canopyResistanceNetwork', 'soilBottomBoundary', 'deepSoilTemperature', 'soilResistanceMethod', 'soilThermalMethod',
-  'photosynthesisModel', 'diffuseSplit']
+  'photosynthesisModel', 'diffuseSplit',
+  // 2026-12-20 方法选项 #15：土壤水分胁迫作用对象（vcmaxG0 推荐 | vcmax 原做法）；逐像元土壤发射率栅格走 surface.soilEmissivity。
+  'leafStressTarget']
 // 2026-12-09 方法选项（决定 #8）：土壤表面阻抗方法 soilResistanceMethod（sellers 推荐 | constant），常数值仍为 soilResistance.value。
 // 旧写法 soilResistance.method 为别名；只给 value 不给方法时按旧义视为 constant（与引擎 config.cpp 一致）。
 export function soilResistanceMethod(energy) {
@@ -143,7 +145,8 @@ export function validateEnergy(energy) {
   check('heatRoughnessKb', (v) => v <= 25, '须不大于 25（heatRoughnessMethod = constant 时的 kB⁻¹）')
   // 2026-12-09 方法选项（决定 #1–#13）：方法键只接受统一取值（旧取值在 streamEnergyMethods 中按别名转换）。
   for (const key of ['heatRoughnessMethod', 'urbanRoughnessMethod', 'longwaveFallback', 'skyAngularModel', 'canopyResistanceNetwork',
-    'soilBottomBoundary', 'soilResistanceMethod', 'soilThermalMethod', 'photosynthesisModel', 'diffuseSplit', 'soilEmissivityModel']) {
+    'soilBottomBoundary', 'soilResistanceMethod', 'soilThermalMethod', 'photosynthesisModel', 'diffuseSplit', 'soilEmissivityModel',
+    'leafStressTarget']) {
     choice(key, METHOD_OPTIONS[key].values)
   }
   if (energy.stabilityCorrection !== undefined && energy.stabilityCorrection !== null && energy.stabilityCorrection !== '' && typeof energy.stabilityCorrection !== 'boolean')

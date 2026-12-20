@@ -6342,6 +6342,7 @@ async function handleFacetInversion(request, response, url) {
 // GET  /api/retrieval/status；POST /api/retrieval/stop。
 // 与 /api/run、/api/inversion3d 互斥。相对路径相对配置文件目录（直接给 config 对象时相对当前工程目录）。
 let sceneRetrieval = null
+const SCENE_RETRIEVAL_LOG_LINES = 2000
 const sceneRetrievalActive = () => Boolean(sceneRetrieval && sceneRetrieval.status === 'running')
 function sceneRetrievalSummary(job = sceneRetrieval) {
   if (!job) return { status: 'idle' }
@@ -6359,15 +6360,22 @@ function startSceneRetrieval(data, kind) {
     config = { ...data.config, configDir: dirname(resolveProjectFile(data.inputPath || projectFile)) }
   } else throw new Error('请提供 config 或 configPath')
   const id = `${kind === 'osse' ? 'osse' : 'ret'}-${new Date().toISOString().replace(/[:.]/g, '-')}`
-  const outputDir = data.outputDir ? resolve(normalizeHostPath(String(data.outputDir)))
-    : resolve(config.configDir, normalizeHostPath(String(config.outputDir || 'retrievals')), id)
+  // 用户给的 outputDir 下也始终再加一层任务子目录（与 /api/inversion3d 的 inversions/<id> 一致）：反演会递归清理
+  //   运行目录（engine.mjs removeQuietly），不能直接把用户已有目录当作任务目录。
+  const outputDir = resolve(data.outputDir ? resolve(normalizeHostPath(String(data.outputDir)))
+    : resolve(config.configDir, normalizeHostPath(String(config.outputDir || 'retrievals'))), id)
   config.outputDir = outputDir
   config.engine = allowedEngine(data.executable)
   if (!existsSync(config.engine)) throw new Error(`找不到 stream-engine：${windowsPath(config.engine)}`)
   config.resolveAsset = (value, baseDir) => projectAssetPath(value, baseDir)
   const job = { id, kind, status: 'running', outputDir, startedAt: new Date().toISOString(), log: [], controller: new AbortController() }
   sceneRetrieval = job
-  const log = (text) => { job.log.push(text); emit({ type: 'stdout', text }) }
+  // 日志只保留最后 SCENE_RETRIEVAL_LOG_LINES 行（长时间分块反演不让内存无限增长）。
+  const log = (text) => {
+    job.log.push(text)
+    if (job.log.length > SCENE_RETRIEVAL_LOG_LINES) job.log.splice(0, job.log.length - SCENE_RETRIEVAL_LOG_LINES)
+    emit({ type: 'stdout', text })
+  }
   const progress = (state) => { job.progress = state; emit({ type: 'retrieval', ...sceneRetrievalSummary(job), log: undefined }) }
   void (async () => {
     try {

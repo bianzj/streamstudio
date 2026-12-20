@@ -136,6 +136,9 @@ public:
     bool m_rasterSoilDone = false;
     void downloadDeviceBuffer(std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& source, void* destination, VkDeviceSize bytes);
     void uploadDeviceBuffer(std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& destination, const void* source, VkDeviceSize bytes);
+    // 2026-12-17：带偏移的设备缓冲区间 ↔ 主机（敏感度快照 Rads 缓冲的成像环境区）。upload = true 写入设备。
+    void copyDeviceRange(std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& buffer, VkDeviceSize offset, void* host,
+                         VkDeviceSize bytes, bool upload);
 
     // 2026-12-16：control.voxelSensitivity（voxel_sensitivity.h）。过境节点 runEB 提交温度历史之前把会被迭代或 updateTp
     //   改写的逐体元状态读回主机（snapshot）；节点产品输出后 runSensitivity 逐组从它热启动、成像、写中心差分影像，
@@ -153,6 +156,10 @@ public:
         std::vector<VoxelPnet> pnet;
         std::vector<VoxelDir> dir;
         std::vector<int> spectralRows;
+        // 2026-12-17：Rads 缓冲的光学成像多次散射环境区（只由短波散射 stage 3 写、成像读；土壤组重算短波会改写它）。
+        //   方向场部分每次 TIR pass 重写、天空透过率缓存每次短波重算，不需要快照。m_pSurfLBuffer 未创建（buffer.cpp 已注释）。
+        std::vector<unsigned char> environment;
+        VkDeviceSize environmentOffset{0};
     };
     SensitivitySnapshot m_sensitivity;
     void sensitivitySnapshot(std::shared_ptr<VoxelebIO>& modelio, bool restore);

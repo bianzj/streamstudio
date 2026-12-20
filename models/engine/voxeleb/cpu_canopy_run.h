@@ -161,6 +161,9 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
             const bool savedFinalized = scene->energyFinalized, savedCommitted = scene->energyStateCommitted;
             const auto savedAero = scene->stabilityAeroUpdates;
             const auto savedChange = scene->stabilityChange;
+            // 2026-12-17：radiation.shortwave(work) 改写 radiation.environment（成像多次散射环境项），每侧之后恢复，
+            //   后面的组与运行结束时的状态不依赖组顺序。
+            const auto savedEnvironment = radiation.environment;
             bool opticsChanged = false;
             for (const auto& group : project.settingxml.voxelSensitivityGroups) {
                 vs::Record record;
@@ -176,6 +179,30 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
                         continue;
                     }
                     record.voxels = std::size_t(std::count(selected.begin(), selected.end(), 1));
+                    // 2026-12-17：土壤组两侧含水量（有变体表时取到光谱变体格点，阻抗 / 热性质 / 光谱同一 θ±）与实际 ln 步长。
+                    water_optics::SoilSpectrumVariants* table = nullptr;
+                    vs::MoistureSteps steps;
+                    if (group.parameter == 0) {
+                        table = rasterSoil ? rasterSoil->variants() : nullptr;
+                        if (!table && field && field->perColumnSpectra() && variants.active()) table = &variants;
+                        std::vector<float> theta(count, -1.0f);
+                        for (std::size_t i = 0; i < count; ++i)
+                            if (selected[i]) theta[i] = perVoxel ? materials[i].moistureFraction : soil.moistureFraction;
+                        steps = vs::moistureSteps(selected, theta, group.step, table);
+                        record.setMoisture(steps);
+                        if (steps.unchanged)
+                            warnings.push_back("voxelSensitivity 组 " + group.name + "：" + std::to_string(steps.unchanged) +
+                                               " 个选中土壤体元含水量 ≤ 0 或量化后两侧相同，未扰动");
+                        if (steps.perturbed == 0) {
+                            record.status = "skipped";
+                            record.message = "soil moisture identical on both sides after quantization (step " +
+                                             std::to_string(steps.quantum) + ")";
+                            warnings.push_back("voxelSensitivity 组 " + group.name + "：两侧含水量量化后相同（Δ = 0），已跳过；请增大 step");
+                            records.push_back(record);
+                            continue;
+                        }
+                    }
+                    const double denominatorStep = group.parameter == 0 ? record.effectiveStep : group.step;
                     std::vector<std::vector<float>> images[2];
                     for (int side = 0; side < 2; ++side) {
                         const double sign = side == 0 ? 1.0 : -1.0;
@@ -192,22 +219,20 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
                         if (group.parameter == 0) {
                             perturbedMaterials = perVoxel ? materials : std::vector<SoilMaterial>(count, soil);
                             std::vector<float> moisture(count, -1.0f);
-                            for (std::size_t i = 0; i < count; ++i) if (selected[i])
-                                moisture[i] = std::clamp(float(perturbedMaterials[i].moistureFraction * (1.0 + sign * group.step)), 0.0f, 1.0f);
-                            water_optics::SoilSpectrumVariants* table = rasterSoil ? rasterSoil->variants() : nullptr;
-                            if (!table && field && field->perColumnSpectra() && variants.active()) table = &variants;
+                            for (std::size_t i = 0; i < count && i < steps.active.size(); ++i) if (steps.active[i])
+                                moisture[i] = side == 0 ? steps.plus[i] : steps.minus[i];
                             if (table) {
                                 std::vector<int> rows;
                                 water_optics::assignSoilRows(*table, *input, *scene, moisture, rows);
                                 auto merged = savedRows;
                                 merged.resize(count, -1);
-                                for (std::size_t i = 0; i < count && i < rows.size(); ++i) if (selected[i]) merged[i] = rows[i];
+                                for (std::size_t i = 0; i < count && i < rows.size(); ++i) if (steps.active[i]) merged[i] = rows[i];
                                 scene->voxelSpectralRows = merged;
                                 radiation.refreshSoilOptics();
                                 opticsChanged = record.spectraRecomputed = true;
                             }
                             const auto& rowsNow = scene->voxelSpectralRows;
-                            for (std::size_t i = 0; i < count; ++i) if (selected[i]) {
+                            for (std::size_t i = 0; i < count; ++i) if (steps.active[i]) {
                                 const auto fresh = soilAtMoisture(*input, *scene, moisture[i], soilSaturation, i < rowsNow.size() ? rowsNow[i] : -1);
                                 auto& m = perturbedMaterials[i];
                                 m.vaporResistance = fresh.vaporResistance;
@@ -225,18 +250,27 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
                                       perVoxel ? &voxelMoisture : nullptr, &images[side]);
                         scene->meteo = meteo;
                         if (record.spectraRecomputed) { scene->voxelSpectralRows = savedRows; radiation.refreshSoilOptics(); }
+                        if (group.parameter == 0 && table) radiation.environment = savedEnvironment;
                     }
                     const std::string suffix = project.atmospherexml.enabled ? "_v_a" : "_v";
                     for (std::size_t view = 0; view < images[0].size() && view < images[1].size() && view < scene->angles.size(); ++view)
                         record.files.push_back(vs::writeImage(*input, scene->projectDir, group.name,
-                            vs::derivative(images[0][view], images[1][view], group.step), scene->imageSize.x, scene->imageSize.y,
+                            vs::derivative(images[0][view], images[1][view], denominatorStep), scene->imageSize.x, scene->imageSize.y,
                             scene->n_wave, scene->angles[view], meteo.t, suffix, -1, bandNames(*scene)));
                 } catch (const std::exception& e) {
                     record.status = "failed";
                     record.message = e.what();
                     warnings.push_back("voxelSensitivity 组 " + group.name + " 失败（" + e.what() + "），已跳过");
                     scene->meteo = meteo;
-                    scene->voxelSpectralRows = savedRows;
+                    // 2026-12-17：恢复光谱行后同样刷新辐射缓存的逐体元光谱行与发射率，并恢复成像环境项。
+                    try {
+                        scene->voxelSpectralRows = savedRows;
+                        radiation.refreshSoilOptics();
+                        radiation.environment = savedEnvironment;
+                    } catch (const std::exception& restoreError) {
+                        warnings.push_back(std::string("voxelSensitivity 组 ") + group.name + " 失败后恢复光谱缓存失败（" +
+                                           restoreError.what() + "）");
+                    }
                 }
                 record.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
                 std::cout << "VOXEL_SENSITIVITY\tgroup=" << record.name << "\tparameter=" << record.parameter << "\tstep=" << record.step
@@ -244,14 +278,22 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
                           << "\tstatus=" << record.status << std::endl;
                 records.push_back(record);
             }
-            if (opticsChanged) { scene->voxelSpectralRows = savedRows; radiation.refreshSoilOptics(); }
+            // 2026-12-17：恢复失败也写 index.json（stateRestored = false）。
+            bool restored = true;
+            try {
+                if (opticsChanged) { scene->voxelSpectralRows = savedRows; radiation.refreshSoilOptics(); }
+                radiation.environment = savedEnvironment;
+            } catch (const std::exception& e) {
+                restored = false;
+                warnings.push_back(std::string("voxelSensitivity：恢复光谱缓存失败（") + e.what() + "）；原产品已写出不受影响");
+            }
             scene->energyIterations = savedIterations;
             scene->energyFinalized = savedFinalized;
             scene->energyStateCommitted = savedCommitted;
             scene->stabilityAeroUpdates = savedAero;
             scene->stabilityChange = savedChange;
             for (const auto& w : warnings) std::cerr << "VOXEL_SENSITIVITY\twarning\t" << w << std::endl;
-            vs::writeIndex(scene->projectDir, "native-cpu", node, meteo.t, iterations, nodeSeconds, records, warnings);
+            vs::writeIndex(scene->projectDir, "native-cpu", node, meteo.t, iterations, nodeSeconds, records, warnings, restored);
         }
         std::cout << "PROGRESS\t" << (100 * (node + 1 - checkpoint.firstNode()) / (scene->endTimeNode - checkpoint.firstNode()))
                   << "\tVoxelEB CPU canopy node " << node << std::endl;

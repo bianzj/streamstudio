@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：shared/physics/urban_aerodynamics.h（FacetEB / VoxelEB 城市街谷交换）
-// 2026-12-08 公式统一（规范 §1.6、§1.7、§1.3；scratch/param-audit/formula-spec.md）：
+// 2026-12-08 公式统一（规范 §1.6、§1.7、§1.3；docs/param-audit/formula-spec.md）：
 //   - 城市 d、z0 由 Masson 2000 的 d = 2h/3、z0 = min(h/10, 5) 改为 Macdonald et al. (1998) 交错阵列
 //     （共用库 macdonaldDisplacement / macdonaldRoughness），λp、λf 有几何就用，否则 λf = λp，λp 推不出时 0.3；
 //   - 屋顶风按对数廓线到屋顶高度、街谷风 U_can = (2/π)·e^{−h/4W}·U_top（Masson 式，用 Macdonald d、z0）；

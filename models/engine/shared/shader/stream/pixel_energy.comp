@@ -12,7 +12,7 @@
 #include "pixel_canopy.h"
 #include "pixel_energy.h"
 
-#define PXE_SURFACE_FLOATS 48
+#define PXE_SURFACE_FLOATS 49
 #define PXE_NODE_FLOATS 41
 #define PXE_STATE_FLOATS 94
 #define PXE_DIAG_FLOATS 24
@@ -75,6 +75,7 @@ PxeSurface loadSurface(uint i)
     s.temperatureCap = surfaces[b + 45u];
     s.stabilityCorrection = surfaces[b + 46u] != 0.0;
     s.canopyNetwork = int(surfaces[b + 47u]);
+    s.stressG0 = surfaces[b + 48u] != 0.0;  // 2026-12-20 leafStressTarget = vcmaxG0
     s.longwaveMode = 0;   // 由时次记录给出（见 main）
     return s;
 }
@@ -147,9 +148,7 @@ void main()
     if (nodes[n + 39u] == 2.0) {
         // A11-1（2026-12-14）：起转时次输入无效、像元继续行进（主机 / 气象前置核标 2）：不求解，组分温度不变，土壤热记忆按当前土壤温度
         // 推进一步（与 pxe_solveEnergyNode 求解无效时的提交、CPU 的 holdEnergyNode 同一写法）；诊断标 512（不算求解，主机计入跳过）。
-        bool depthMethod = s.soilHeatMethod == 2;
-        pxe_advanceSoil(state.soilSunlit, state.sun, node.intervals, node.dtSeconds, s, depthMethod);
-        pxe_advanceSoil(state.soilShaded, state.shade, node.intervals, node.dtSeconds, s, depthMethod);
+        pxe_commitSoil(state, node.intervals, node.dtSeconds, s, 0.0, true);
         storeSoil(b + 6u, state.sun);
         storeSoil(b + 6u + 44u, state.shade);
         uint held = i * uint(PXE_DIAG_FLOATS);

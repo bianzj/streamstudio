@@ -1070,12 +1070,18 @@ function summaryNumbers(path) {
 }
 
 // 产品内容摘要：JSON 先去掉运行计时这类每次都会变的键，再算 sha256；其余文件按原字节。
+// LAS（内容以 'LASF' 开头）：头字节 90–93（文件创建年积日 uint16 + 年份 uint16）每天都会变，清零后再算（2026-12-17）。
 // 面元引擎的耗时字段统一以 Ms / Seconds 结尾（setupMs、wallMs 等），以及 bandTimings 里的 ms。
 // input：引擎运行索引里的输入路径（含每次不同的 .stream-runtime-<token> 临时目录）。
 // pack：强迫数据包绝对路径（F-3：换机器/目录路径变化不应导致 scene_summary.json 误报）。
 const VOLATILE_KEYS = /^(elapsedSeconds|elapsedMs|durationSeconds|durationMs|generatedAt|createdAt|updatedAt|finishedAt|startedAt|ms|seconds|input|pack)$|(Ms|Seconds)$/
 function stableDigest(path) {
   const raw = readFileSync(path)
+  if (raw.length >= 94 && raw.toString('latin1', 0, 4) === 'LASF') {
+    const bytes = Buffer.from(raw)
+    bytes.fill(0, 90, 94)
+    return createHash('sha256').update(bytes).digest('hex')
+  }
   if (!/\.json$/i.test(path)) return createHash('sha256').update(raw).digest('hex')
   try {
     const strip = (value) => {

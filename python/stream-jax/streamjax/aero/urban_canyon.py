@@ -1,6 +1,6 @@
 """Shared FacetEB / VoxelEB street-canyon exchange (``models/engine/shared/physics/urban_aerodynamics.h``).
 
-2026-12-08 公式统一（规范 §1.3、§1.4、§1.6、§1.7；scratch/param-audit/formula-spec.md），全部调用
+2026-12-08 公式统一（规范 §1.3、§1.4、§1.6、§1.7；docs/param-audit/formula-spec.md），全部调用
 :mod:`streamjax.physics.unified_exchange`：
 
 * 城市形态：Macdonald et al. (1998) 交错阵列 d、z0（λp = ``Canyon.plan_area_index``，缺省 0.3；λf =

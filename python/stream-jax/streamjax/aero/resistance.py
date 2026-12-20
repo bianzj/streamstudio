@@ -1,6 +1,6 @@
 """Aerodynamic resistances (``aero.resistance.canopy``, ``aero.resistance.bulk``, ``aero.resistance.forced_object``), JAX.
 
-2026-12-08 公式统一（规范 §1.1–1.10、§1.23；scratch/param-audit/formula-spec.md）：fe / ve / st 的冠层与裸地交换一律
+2026-12-08 公式统一（规范 §1.1–1.10、§1.23；docs/param-audit/formula-spec.md）：fe / ve / st 的冠层与裸地交换一律
 调用共用公式库 :mod:`streamjax.physics.unified_exchange`（``ue``），variant 只保留几何差异：
 
 * 稳定度：``ue.psim/psih``，ζ ∈ [−5, 1]（§1.1）；粗糙子层 rar 与冠顶 Kh 用 st 形式（Garratt φ*，§1.2）。原 fe/ve 的

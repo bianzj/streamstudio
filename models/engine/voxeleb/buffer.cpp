@@ -788,7 +788,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     };
     try {
         voxelio->m_pRadsBuffer = std::make_shared<nvvk::Buffer>(radianceAllocator->createBuffer(
-            radianceBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            // 2026-12-17：加 TRANSFER_SRC / DST（vkCmdFillBuffer 清零本就需要 DST；control.voxelSensitivity 快照成像环境区）。
+            radianceBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
     } catch (const std::exception& error) {
         throw radianceFailure(error.what());
@@ -1203,5 +1205,4 @@ void Buffer::destroy(std::shared_ptr<VoxelebIO> &voxellstio){
 
     //m_rtBuilder.destroy();
 }
-
 

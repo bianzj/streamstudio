@@ -7,8 +7,10 @@
 // ==========================================================================
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { readFloatTiff, writeFloatTiff } from '../float-tiff.mjs'
+import { noDataMatcher, readFloatTiff, writeFloatTiff } from '../float-tiff.mjs'
 import { makeCsm, padCsmToSquare } from './csm.mjs'
+
+const MOSAIC_PRODUCTS = ['lai.tif', 'cab.tif', 'soil_moisture.tif', 'component_temperature.tif', 'canopy_temperature.tif', 'soil_moisture_eb.tif']
 
 // 作用：切出 CSM 的一个矩形（行 r0..r0+h−1、列 c0..c0+w−1），地理变换随之平移；对象由 instance 栅格重新统计。
 export function cropCsm(csm, r0, c0, h, w) {
@@ -91,18 +93,37 @@ export async function runTiled({ csm, observations, outputDir, tiling, runTile, 
       results.push({ tile, dir, ok: false, error: error.message })
     }
   }
-  const files = mosaic({ csm, outputDir, results })
+  const { files, droppedObjects } = mosaic({ csm, outputDir, results })
+  // 块 ok 但缺少其他 ok 块有的产品（如热红外失败的块没有 component_temperature.tif）：拼图里该块核心区为 nodata，逐块记录。
+  const produced = new Set()
+  const productsOf = (r) => new Set(MOSAIC_PRODUCTS.filter((name) => {
+    const path = join(r.dir, 'pixel', name)
+    return r.summary?.files?.includes(path) && existsSync(path)
+  }))
+  const present = new Map(results.filter((r) => r.ok).map((r) => [r, productsOf(r)]))
+  for (const set of present.values()) for (const name of set) produced.add(name)
+  const warnings = []
+  for (const [r, set] of present) {
+    const missing = [...produced].filter((name) => !set.has(name))
+    if (missing.length) {
+      r.missingProducts = missing
+      warnings.push(`块 ${r.tile.index + 1} 缺少产品 ${missing.join('、')}，拼图中该块核心区为 nodata`)
+    }
+  }
+  if (droppedObjects) warnings.push(`${droppedObjects} 个对象的质心落在失败块（或不在任何可用块核心区），未写入 objects_retrieved.geojson`)
+  for (const text of warnings) log(text)
   return { tiles: results.map((r) => ({ index: r.tile.index, core: r.tile.core, window: r.tile.window, ok: r.ok, error: r.error || null,
     status: r.summary?.status, runs: r.summary?.runs, chi2PerObservation: r.summary?.chi2PerObservation, dir: r.dir,
-    warnings: r.summary?.warnings, files: r.summary?.files })), files, results }
+    warnings: r.summary?.warnings, files: r.summary?.files, ...(r.missingProducts ? { missingProducts: r.missingProducts } : {}) })),
+    files, results, droppedObjects, warnings }
 }
 
-// 作用：拼接各块核心区的逐像元产品与对象。
+// 作用：拼接各块核心区的逐像元产品与对象。返回 { files, droppedObjects（质心不在任何可用块核心区的对象数）}。
 function mosaic({ csm, outputDir, results }) {
   const { width, height, resolution, geoTransform, epsg } = csm.grid
   const valid = csm.padded || { width, height }
   const files = []
-  for (const name of ['lai.tif', 'cab.tif', 'soil_moisture.tif', 'component_temperature.tif', 'canopy_temperature.tif', 'soil_moisture_eb.tif']) {
+  for (const name of MOSAIC_PRODUCTS) {
     let bands = null
     for (const r of results) {
       if (!r.ok) continue
@@ -110,6 +131,7 @@ function mosaic({ csm, outputDir, results }) {
       if (!r.summary.files?.includes(path) || !existsSync(path)) continue
       const image = readFloatTiff(path)
       if (!bands) bands = Array.from({ length: image.bands }, () => new Float32Array(valid.width * valid.height).fill(NaN))
+      const isNoData = noDataMatcher(image.noData, image.data)
       const { core, window } = r.tile
       for (let rr = 0; rr < core.h; rr += 1) for (let cc = 0; cc < core.w; cc += 1) {
         const R = core.r0 + rr, C = core.c0 + cc
@@ -118,7 +140,7 @@ function mosaic({ csm, outputDir, results }) {
         if (lr >= image.height || lc >= image.width) continue
         for (let b = 0; b < image.bands; b += 1) {
           const v = image.data[b * image.width * image.height + lr * image.width + lc]
-          bands[b][R * valid.width + C] = v === image.noData ? NaN : v
+          bands[b][R * valid.width + C] = isNoData(v) ? NaN : v
         }
       }
     }
@@ -129,10 +151,12 @@ function mosaic({ csm, outputDir, results }) {
   }
   // 对象：按全图质心所在核心区取该块的估计。
   const owner = new Map()
+  let droppedObjects = 0
   for (const object of csm.objects) {
     const C = Math.floor(object.centroid[0] / resolution), R = Math.floor(object.centroid[1] / resolution)
     const r = results.find((x) => x.ok && R >= x.tile.core.r0 && R < x.tile.core.r0 + x.tile.core.h && C >= x.tile.core.c0 && C < x.tile.core.c0 + x.tile.core.w)
     if (r) owner.set(object.id, r)
+    else droppedObjects += 1
   }
   const features = []
   for (const r of results) {
@@ -146,5 +170,5 @@ function mosaic({ csm, outputDir, results }) {
   const geojson = join(outputDir, 'objects_retrieved.geojson')
   writeFileSync(geojson, JSON.stringify({ type: 'FeatureCollection', ...(epsg ? { crs: { type: 'name', properties: { name: `EPSG:${epsg}` } } } : {}), features }, null, 1), 'utf8')
   files.push(geojson)
-  return files
+  return { files, droppedObjects }
 }

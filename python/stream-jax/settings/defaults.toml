@@ -151,7 +151,7 @@ g1_form = "inverse_sqrt"                 # G1 = U_h/u* = max(g1_min, (cssoil + c
 heat_roughness_kb = 0.0                  # 裸地/不透水面整体阻抗的 kB⁻¹ 覆盖：≤ 0 = 公式（heatRoughnessMethod = formula）；> 0 = 常数（heatRoughnessMethod = constant，工程 heatRoughnessKb，缺省 ln 10，上限 25）。2026-12-09 方法选项（决定 #2）：原只在 st.param.aero，fe/ve 未读工程 control.heatRoughnessKb；现三引擎共用，由 io 按方法键写入
 
 [common.param.unified]
-# 2026-12-08 公式统一（规范 §0、§1，scratch/param-audit/formula-spec.md）：统一公式库的全部常数。
+# 2026-12-08 公式统一（规范 §0、§1，docs/param-audit/formula-spec.md）：统一公式库的全部常数。
 # 三处数值必须相同：C++ E:shared/physics/unified_exchange.h（constexpr）、GLSL E:shared/shader/histream/unified_exchange.glsl（UE_*）、
 # Python streamjax/physics/unified_exchange.py（读本节）。E: = models/engine。改这里必须同步改另外两处并重新生成测试向量
 # （E:tests/unified/gen_unified_exchange_vectors.py → unified_exchange_vectors.txt，C++ 检查程序比对）。
@@ -310,7 +310,7 @@ max_films = 6                            # k = 1..6 水膜 Poisson 混合；S:ph
 
 [common.method]
 air_density = "virtual_temperature"      # 节点湿空气密度 ρ = p(1 − 0.378·e/p)/(R_d·T)；H:facetrtcore.cpp:7395-7397（GPU 经 pc.rho）；H:global.glsl:133 RHOA（由 ubom.meteo 计算）；H:src/voxeleb/command.cpp:211 nodeAirDensity；S:energy.cpp:86-94（2026-11-28 统一：fe 原 "dry_ideal_gas" P/(287.05·T)，ve 原 "constant" 1.2047）
-# 2026-12-09 方法选项（决定 #1–#13，scratch/param-audit/method-options-decisions.md）：三引擎与工程同名同值同默认（键名即
+# 2026-12-09 方法选项（决定 #1–#13，docs/param-audit/method-options-decisions.md）：三引擎与工程同名同值同默认（键名即
 # 工程键名：st temperature.energy.*，fe/ve control.* / light.* / scene.background.* / Soil 材质 params.*）。取值表、整数编码与
 # 旧值别名只在 streamjax.physics.unified_exchange.OPTIONS（= C++ unified_exchange.h 第 0b 节）；工程读取见
 # streamjax.core.method_options。每个键的第一个取值为推荐（即此处缺省），其余为备选或隐藏。未实现 / 无效取值回退推荐值并警告。

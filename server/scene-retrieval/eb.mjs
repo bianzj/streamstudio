@@ -8,16 +8,20 @@
 //   雅可比：外部有限差分（每次从头运行 spin-up 节点到过境节点），土壤斑块着色同时扰动；步长取得比 VoxelEB 收敛容差引起的
 //   停止误差大得多（ln θ 0.15、ΔTa 1 K、ln 0.2）。默认土壤优先使用引擎内热启动切线，每景每色无有效切线时再外差；
 //   全局参数始终外差。LM + Laplace 后验（只用最终状态的雅可比）。观测与模拟在辐亮度空间比较。
+//   推荐（缺省，method = 'surrogate'）：可微神经代理（surrogate.mjs）——特征含可见土壤含水量、覆盖度与全局状态（ΔTa、ln 风速、
+//   ln Vcmax），代理 MAP + 引擎校正（信赖域），代理雅可比经一次引擎扰动核对；核对不过时最终状态改用上面的混合雅可比求后验；
+//   代理不可用时回退到混合雅可比 LM（method = 'fd' 直接用它）。
 // 强迫扰动通过改写气象文件副本实现（列：t Ta ea p u Rin Rli，models/engine/shared/io/fileio.cpp）。
 // ==========================================================================
 import { readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { LSCT_DEFAULTS, brightnessTemperature, planckRadiance } from '../../src/renderer/src/param-defaults.js'
-import { readFloatTiff, writeFloatTiff } from '../float-tiff.mjs'
+import { noDataMatcher, readFloatTiff, writeFloatTiff } from '../float-tiff.mjs'
 import { aggregationOperator, colorUnits, engineBandMapping, isThermalBandNm, unitInfluence } from './observation.mjs'
 import { defaultResolveAsset, removeQuietly, runVoxelForward } from './engine.mjs'
 import { cholesky, choleskySolve } from './retrieval.mjs'
 import { SOIL_MOISTURE_BOUNDS } from './retrieval.mjs'
+import { buildSupports, surrogateRetrieval } from './surrogate.mjs'
 
 const STEPS = { soil: 0.15, airTemperature: 1, wind: 0.2, vcmax: 0.2 }
 const PRIOR_SD = { airTemperature: 1.5, wind: 0.3, vcmax: Math.log(2) }
@@ -26,6 +30,9 @@ const PRIOR_SD = { airTemperature: 1.5, wind: 0.3, vcmax: Math.log(2) }
 export function readMeteo(path) {
   const lines = readFileSync(path, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)
   const rows = lines.slice(1).map((line) => line.trim()).filter(Boolean).map((line) => line.split(/\s+/).map(Number))
+  // 引擎气象格式是纯数字 7 列（t Ta ea p u Rin Rli）；有非数字或列数不足时直接报错，不写出 NaN 的气象副本。
+  const bad = rows.findIndex((r) => r.length < 7 || r.slice(0, 7).some((v) => !Number.isFinite(v)))
+  if (bad >= 0) throw new Error(`气象文件第 ${bad + 2} 行不是 7 列数字（t Ta ea p u Rin Rli）：${path}`)
   return { header: lines[0].trim(), rows }
 }
 export function writeMeteo(path, meteo, { airTemperature = 0, windScale = 1 }) {
@@ -84,9 +91,16 @@ export async function runEbRetrieval(options) {
     units.push({ type: 'airTemperature', key: 'forcing.airTemperatureOffset', label: '气温偏移 ΔTa（K）', prior: 0, priorSd: PRIOR_SD.airTemperature, linear: true })
     units.push({ type: 'wind', key: 'forcing.windScale', label: '风速倍率', prior: 0, priorSd: PRIOR_SD.wind })
   }
-  const vegMaterial = options.vegetation?.materialName
-    || (baseProject.configuration.materials || []).find((m) => m.type === 'Vegetation' && !m.energyModel)?.name
-  if (eb.vcmax !== false && vegMaterial) units.push({ type: 'vcmax', key: `material.${vegMaterial}.Vcmax`, label: `Vcmax 倍率（${vegMaterial}）`, prior: 0, priorSd: PRIOR_SD.vcmax })
+  const materials = baseProject.configuration.materials || []
+  const named = options.vegetation?.materialName ? materials.find((m) => m.name === options.vegetation.materialName) : null
+  if (options.vegetation?.materialName && !named) warnings.push(`植被材质 ${options.vegetation.materialName} 不在基础工程材质表里，改用第一个植被材质`)
+  const vegMaterial = (named || materials.find((m) => m.type === 'Vegetation' && !m.energyModel))?.name
+  const vcmaxMaterial = materials.find((m) => m.name === vegMaterial)
+  // 只有材质确实有可缩放的 Vcmax 时才加入该状态，否则它不影响正演，只会显示“先验主导”而看不出原因。
+  if (eb.vcmax !== false) {
+    if (vegMaterial && Number(vcmaxMaterial?.params?.Vcmax) > 0) units.push({ type: 'vcmax', key: `material.${vegMaterial}.Vcmax`, label: `Vcmax 倍率（${vegMaterial}）`, prior: 0, priorSd: PRIOR_SD.vcmax })
+    else warnings.push(`植被材质${vegMaterial ? ` ${vegMaterial}` : ''}没有可缩放的 Vcmax，能量平衡阶段不反演 Vcmax`)
+  }
   const n = units.length
   const soilSat = Math.min(SOIL_MOISTURE_BOUNDS.max, Number(options.soilSaturation) > 0.05 ? Number(options.soilSaturation) : SOIL_MOISTURE_BOUNDS.max)
   const bounds = (u) => ({ soil: [Math.log(SOIL_MOISTURE_BOUNDS.min), Math.log(soilSat)], airTemperature: [-8, 8], wind: [Math.log(0.25), Math.log(4)],
@@ -140,6 +154,7 @@ export async function runEbRetrieval(options) {
         columns: { ...stageA.current.columns, soilMoisture }, dir: join(outputDir, 'runs', `${tag}-s${s}`), mode: 'eVoxelEB', pick: 'last',
         sensor: { bands: o.bands, vza: o.obs.view.vza, vaa: o.obs.view.vaa, pixel: voxel },
         control: {}, vegetation: options.vegetation || {}, backend: options.backend, signal: options.signal, timeoutMs: options.timeoutMs,
+        threads: options.threads,
         maxDeviceRetries: Number.isFinite(maxRuns) ? 0 : undefined,
         resolveAsset: options.resolveAsset, profile: options.profile,
         mutateProject: (project, dir) => {
@@ -178,12 +193,13 @@ export async function runEbRetrieval(options) {
         }
       }
       const npx = r.image.width * r.image.height
+      const isNoData = noDataMatcher(r.image.noData, r.image.data)
       ;(selectedRows || rowsByScene[s]).forEach((i, j) => {
         const ref = rowRef[i], row = o.op.rows[ref.k], offset = o.bandIndex[ref.tb] * npx
         let sum = 0, ws = 0
         for (let q = 0; q < row.fine.length; q += 1) {
           const bt = r.image.data[offset + row.fine[q]]
-          if (Number.isFinite(bt) && bt > 100 && bt !== r.image.noData) { sum += planckRadiance(bt, ref.um) * row.weight[q]; ws += row.weight[q] }
+          if (Number.isFinite(bt) && bt > 100 && !isNoData(bt)) { sum += planckRadiance(bt, ref.um) * row.weight[q]; ws += row.weight[q] }
         }
         sim[selectedRows ? j : i] = ws > 0.5 ? sum / ws : NaN
       })
@@ -210,7 +226,9 @@ export async function runEbRetrieval(options) {
   // 雅可比来源（eb.jacobian）：hybrid（缺省）= 土壤斑块用引擎内热启动切线（同一次运行顺带算出），全局参数用外部有限差分；
   //   external = 全部外部有限差分。全局参数不用引擎切线：引擎冻结稳定度（1/L、w*），气温、Vcmax 偏 10–40%，风速差一个量级
   //   （2026-12-16 与外部差分对照，docs/release-next-draft.md）。
-  const engineSoil = eb.jacobian !== 'external' && soilIdx.length > 0
+  // 只用代理（method 缺省 surrogate）时不请求引擎切线，背景运行与普通正演相同。
+  const surrogateOnlyMode = !['fd', 'surrogate-fd'].includes(options.method)
+  const engineSoil = !surrogateOnlyMode && eb.jacobian !== 'external' && soilIdx.length > 0
   const soilSensGroups = engineSoil ? Array.from({ length: soilColor.colors }, (_, c) => ({ name: `soil${c}`, parameter: 'soilMoisture', step: STEPS.soil,
     maskColumns: Uint8Array.from(soilOfColumn, (bu) => { const u = soilUnitOfBase.get(bu); return u !== undefined && colorOf.get(u) === c ? 1 : 0 }) })) : null
   const jacobianGroups = Array.from({ length: soilColor.colors }, (_, c) => ({ name: `soil${c}`, members: soilIdx.filter((u) => colorOf.get(u) === c), soil: true }))
@@ -227,20 +245,32 @@ export async function runEbRetrieval(options) {
   }
   const tangentRow = (o, ref, image, tangent) => {
     const row = o.op.rows[ref.k], offset = o.bandIndex[ref.tb] * image.width * image.height
+    const imageNoData = noDataMatcher(image.noData, image.data), tangentNoData = noDataMatcher(tangent.noData, tangent.data)
     let sum = 0, ws = 0
     for (let q = 0; q < row.fine.length; q += 1) {
       const p = offset + row.fine[q], bt = image.data[p], weight = row.weight[q]
-      if (!Number.isFinite(bt) || !(bt > 100) || bt === image.noData || !(weight > 0)) continue
+      if (!Number.isFinite(bt) || !(bt > 100) || imageNoData(bt) || !(weight > 0)) continue
       const d = tangent.data[p]
       // 与正向聚合使用同一支撑；不能在缺少切线的像元上缩小支撑再归一化。有限的 0 是有效导数。
-      if (!Number.isFinite(d) || d === tangent.noData) return NaN
+      if (!Number.isFinite(d) || tangentNoData(d)) return NaN
       sum += weight * d * (planckRadiance(bt + 0.05, ref.um) - planckRadiance(bt - 0.05, ref.um)) / 0.1
       ws += weight
     }
     return ws > 0.5 ? sum / ws : NaN
   }
-  const sources = new Set(), jacobianFailed = new Set()
+  // jacobianFailed：本次雅可比里导数不可用的单元（该列取 0、QA 标 jacobian-failed）；每次求雅可比重新统计。
+  // 任一列失败时雅可比仍可用于迭代（该方向只靠先验），但标 incomplete，不用它报告后验。
+  const sources = new Set()
+  let jacobianFailed = new Set()
+  const everFailed = new Set()
+  const fdStep = (u, v) => {
+    if (units[u].type !== 'soil') return STEPS[units[u].type]
+    // 土壤含水量在引擎里按 0.01 m³ m⁻³ 取 BSM 光谱行：步长至少跨 2 个量化级，否则发射率那部分导数忽有忽无。
+    const theta = Math.exp(v)
+    return Math.max(STEPS.soil, Math.log((theta + 0.02) / theta))
+  }
   const jacobian = async (x, run, tag) => {
+    jacobianFailed = new Set()
     const J = Array.from({ length: m }, () => new Float64Array(n))
     for (const { name, members, soil } of jacobianGroups) {
       let xp
@@ -266,22 +296,23 @@ export async function runEbRetrieval(options) {
         }
         if (!xp) {
           const raw = Float64Array.from(x)
-          for (const u of members) { const step = STEPS[units[u].type]; raw[u] += x[u] + step > bounds(u)[1] ? -step : step }
+          for (const u of members) { const step = fdStep(u, x[u]); raw[u] += x[u] + step > bounds(u)[1] ? -step : step }
           xp = clamp(raw)
         }
         const r = await forward(xp, `eb-${tag}-fd${members[0]}`, null, s, indices)
         if (r.aborted || r.budget) return { stop: r.aborted ? 'stopped' : 'max-runs', reason: r.reason }
         const values = r.ok ? indices.map((i, j) => { const u = unitOf(i); return (r.y[j] - run.y[i]) / (xp[u] - x[u]) }) : []
         if (!r.ok || !values.every(Number.isFinite)) {
-          indices.forEach((i) => jacobianFailed.add(unitOf(i)))
-          warnings.push(`能量平衡 ${tag} ${label} 外部有限差分失败（${r.reason || '扰动或导数无效'}）；该组导数不可用`)
+          indices.forEach((i) => { jacobianFailed.add(unitOf(i)); everFailed.add(unitOf(i)) })
+          warnings.push(`能量平衡 ${tag} ${label} 外部有限差分失败（${r.reason || '扰动或导数无效'}）；该组导数取 0（只靠先验），雅可比标为不完整`)
           continue
         }
         indices.forEach((i, j) => { J[i][unitOf(i)] = values[j] })
         sources.add('external-fd')
       }
     }
-    return jacobianFailed.size ? { stop: 'jacobian-failed' } : { J }
+    J.complete = jacobianFailed.size === 0
+    return { J }
   }
 
   let x = clamp(priorMean)
@@ -289,8 +320,79 @@ export async function runEbRetrieval(options) {
   if (!base.ok) throw new Error(`能量平衡背景运行失败：${base.reason}`)
   let y = base.y, cost = costOf(x, y)
   const background = { y: Float64Array.from(y), cost }
-  let { J, stop = 'max-iterations', reason: jacobianStopReason } = await jacobian(x, base, '00')
-  log(`背景：χ²/m = ${(cost.observation / m).toFixed(2)}，雅可比评估后共 ${runs} 次运行`)
+  log(`背景：χ²/m = ${(cost.observation / m).toFixed(2)}，${runs} 次运行`)
+
+  // ---- 推荐（缺省）：可微神经代理（代理 MAP + 引擎校正 + 割线校正），只用代理，不跑有限差分 / 引擎切线 ----
+  //   method：surrogate（缺省，只用代理）/ surrogate-fd（代理不可用或核对不过时用混合雅可比 LM 精修，备选）/ fd（只用混合雅可比，备选）。
+  const method = ['fd', 'surrogate-fd'].includes(options.method) ? options.method : 'surrogate'
+  const surrogateOnly = method === 'surrogate'
+  const surrogateQa = new Set()
+  let surrogateInfo = null, surrogateDone = false, surrogateUsed = false, surrogateStop = null, surrogateJ = null
+  let current = base
+  if (method !== 'fd' && !options.signal?.aborted) {
+    try {
+      const columnOfFine = (f) => { const i = fineCsm[f]; return i }
+      const cellOf = (f) => {
+        const i = columnOfFine(f), bu = stageA.soilOfCsm[i], lu = stageA.laiOfCsm[i]
+        const su = soilUnitOfBase.get(bu)
+        return { lu: lu >= 0 ? lu : -1, su: su === undefined ? -1 : su, cu: -1, h: Number(csm.chm[i]) || 0 }
+      }
+      const scenes = observations.map((o) => ({ nOut: o.thermal.length, supports: buildSupports(o.op, fine, cellOf, dilate) }))
+      const stageLai = (lu) => (lu >= 0 ? stageA.estimates[lu]?.value ?? 0 : 0)
+      const globals = units.map((unit, u) => (unit.type !== 'soil' ? u : -1)).filter((u) => u >= 0)
+      const soilDefault = Number(options.soilPriorMoisture) || 0.25
+      const sur = await surrogateRetrieval({
+        n, x0: x, initial: base, m, yObs, w, rowRef: rowRef.map((ref) => ({ s: ref.s, out: ref.tb, k: ref.k })), scenes,
+        // 几何与 LAI 在本阶段固定（取阶段 A）：L 只提供覆盖度特征，没有状态下标。
+        access: { L: (lu) => [stageLai(lu), -1], T: (su, v) => (su >= 0 ? [Math.exp(v[su]), su] : [soilDefault, -1]), C: () => [0, -1], globals },
+        bounds, designSd: Float64Array.from(units, (unit) => Math.min(unit.type === 'airTemperature' ? 2 : 0.6, unit.priorSd)),
+        cost: costOf, priorGrad: (v) => Float64Array.from(v, (t, u) => (t - priorMean[u]) / priorVar[u]),
+        priorHessianAdd: (H) => { for (let u = 0; u < n; u += 1) H[u][u] += 1 / priorVar[u] },
+        checkStep: Float64Array.from(units, (unit) => (unit.type === 'soil' ? STEPS.soil : unit.type === 'airTemperature' ? 0.5 : 0.1)),
+        engine: (v, tag) => forward(v, `eb-${tag}`), canRun: (k) => runs + k * observations.length <= maxRuns,
+        onAccept: (v, run, c) => { x = v; y = run.y; cost = c; current = run },
+        observationSigma: [...sigma].sort((p, q) => p - q)[Math.floor(sigma.length / 2)],
+        config: { trustRegion: 0.3, ...(options.surrogate || {}), required: surrogateOnly }, log, warnings, signal: options.signal, label: '能量平衡代理'
+      })
+      surrogateInfo = sur.info
+      if (sur.info?.lowSkill) surrogateQa.add('surrogate-low-skill')
+      if (sur.ok) {
+        x = sur.x; y = sur.run.y; cost = sur.cost; current = sur.run; surrogateStop = sur.stop
+        if (surrogateOnly || (sur.J.complete && sur.stop !== 'stalled')) {
+          surrogateDone = true
+          // 代理雅可比（稀疏行）→ 稠密。
+          surrogateJ = Array.from({ length: m }, (_, i) => { const row = new Float64Array(n); for (const [u, d] of sur.J[i]) row[u] = d; return row })
+          surrogateJ.complete = true
+          const checked = sur.info.check?.passed === true
+          sources.add(checked ? 'neural-surrogate (autodiff + secant, engine-checked)' : 'neural-surrogate (autodiff + secant, check above limit)')
+          if (!checked) {
+            surrogateQa.add('surrogate-jacobian-unverified')
+            warnings.push(`能量平衡代理雅可比核对 ${sur.info.check?.relativeError == null ? `未完成（${sur.info.check?.reason}）` : `${(100 * sur.info.check.relativeError).toFixed(1)}%，超过上限 ${(100 * sur.info.check.limit).toFixed(0)}%`}：后验仍取代理雅可比，σ/DFS 仅供参考`)
+          }
+        } else {
+          surrogateUsed = true
+          const why = sur.stop === 'stalled' ? '代理信赖域塌缩（代理梯度与引擎不符）' : `代理雅可比核对未通过（${sur.info.check?.relativeError == null ? sur.info.check?.reason : `${(100 * sur.info.check.relativeError).toFixed(1)}%`}）`
+          log(`能量平衡：${why}，从代理解出发改用混合雅可比 LM 精修并求后验`)
+        }
+      } else {
+        warnings.push(surrogateOnly ? `能量平衡神经代理无法建立（${sur.reason}），输出代理阶段代价最低的状态，不报告后验` : `能量平衡神经代理未采用（${sur.reason}），改用混合雅可比 LM`)
+        if (sur.best && sur.best.cost.total < cost.total) { x = sur.best.x; y = sur.best.run.y; cost = sur.best.cost; current = sur.best.run }
+        if (sur.aborted) surrogateStop = 'stopped'
+        if (surrogateOnly) { surrogateDone = true; surrogateStop = sur.aborted ? 'stopped' : sur.budget ? 'max-runs' : 'surrogate-unavailable' }
+      }
+    } catch (error) {
+      warnings.push(surrogateOnly ? `能量平衡神经代理失败（${error.message}），输出背景场，不报告后验` : `能量平衡神经代理失败（${error.message}），改用混合雅可比 LM`)
+      if (surrogateOnly) { surrogateDone = true; surrogateStop = 'surrogate-unavailable' }
+    }
+  }
+  // 代理路径的最终状态若不是用带切线的运行得到的（代理的引擎运行不带 voxelSensitivity），混合雅可比的土壤列会逐景外差。
+  let J = surrogateJ, stop = surrogateDone ? surrogateStop : 'max-iterations', jacobianStopReason = null
+  if (!surrogateDone && !J && surrogateStop !== 'stopped' && !options.signal?.aborted) {
+    const first = await jacobian(x, current, surrogateUsed ? 'refine-00' : '00')
+    J = first.J || null
+    if (!J) { stop = first.stop; jacobianStopReason = first.reason }
+  }
+  if (surrogateStop === 'stopped') stop = 'stopped'
   let lambda = 1e-2, rejects = 0
   const maxIterations = Math.max(1, Math.round(Number(eb.maxIterations) || 5))
   const normal = (Jm) => {
@@ -299,7 +401,7 @@ export async function runEbRetrieval(options) {
     for (let a = 0; a < n; a += 1) H[a][a] += 1 / priorVar[a]
     return H
   }
-  for (let it = 1; J && it <= maxIterations; it += 1) {
+  for (let it = 1; !surrogateDone && J && it <= maxIterations; it += 1) {
     if (options.signal?.aborted) { stop = 'stopped'; break }
     const H = normal(J)
     const g = Float64Array.from(x, (v, u) => (v - priorMean[u]) / priorVar[u])
@@ -321,12 +423,12 @@ export async function runEbRetrieval(options) {
     if (accepted) {
       const relative = (cost.total - trialCost.total) / Math.max(cost.total, 1e-12)
       x = proposal; y = trial.y; cost = trialCost; lambda = Math.max(1e-6, lambda / 3); rejects = 0
-      // 接受新状态即失效旧雅可比。早停或求导中断时宁缺后验，也不把旧曲率当作当前曲率。
+      // 接受新状态即失效旧雅可比；先在新状态求雅可比（收敛也要，后验用它），求导中断时宁缺后验，也不把旧曲率当作当前曲率。
       J = null
-      if (relative < 1e-3) { stop = 'converged'; break }
       const nextJ = await jacobian(x, trial, String(it).padStart(2, '0'))
       if (!nextJ.J) { stop = nextJ.stop; jacobianStopReason = nextJ.reason; break }
       J = nextJ.J
+      if (relative < 1e-3) { stop = 'converged'; break }
     } else {
       rejects += 1
       if (rejects >= 2 && Math.abs(trialCost.total - cost.total) / Math.max(cost.total, 1e-12) < 5e-3) { stop = 'converged'; break }
@@ -334,7 +436,7 @@ export async function runEbRetrieval(options) {
     }
   }
   let P = null
-  if (!J) warnings.push(`能量平衡后验不可用：最终状态没有完整雅可比（${jacobianStopReason || stop}）`)
+  if (!J || J.complete === false) warnings.push(`能量平衡后验不可用：最终状态没有完整雅可比（${!J ? jacobianStopReason || stop : `${jacobianFailed.size} 个单元导数失败`}）`)
   else {
     try { const L = cholesky(normal(J)); P = Array.from({ length: n }, (_, j) => choleskySolve(L, Float64Array.from({ length: n }, (_, i) => (i === j ? 1 : 0)))) } catch (error) { warnings.push(`能量平衡后验不可用：${error.message}`) }
   }
@@ -343,8 +445,10 @@ export async function runEbRetrieval(options) {
     const linear = unit.type === 'airTemperature'
     const dfs = P ? 1 - P[u][u] / priorVar[u] : NaN
     const qa = []
-    if (jacobianFailed.has(u)) qa.push('jacobian-failed')
+    for (const note of surrogateQa) qa.push(note)
+    if (jacobianFailed.has(u) || (!P && everFailed.has(u))) qa.push('jacobian-failed')
     if (!P) qa.push('posterior-unavailable')
+    if (stop !== 'converged') qa.push('not-converged')
     if (dfs < 0.2) qa.push('prior-dominated')
     if (x[u] <= bounds(u)[0] + 1e-6 || x[u] >= bounds(u)[1] - 1e-6) qa.push('at-bound')
     return { key: unit.key, type: unit.type, label: unit.label, baseUnit: unit.baseUnit, value: linear ? x[u] : Math.exp(x[u]), lnValue: linear ? null : x[u],
@@ -352,9 +456,11 @@ export async function runEbRetrieval(options) {
   })
   const chi2 = (values) => { let s = 0; for (let i = 0; i < m; i += 1) s += w[i] * (values[i] - yObs[i]) ** 2; return s / m }
   log(`阶段 B-EB 结束（${stop}）：${runs} 次引擎运行，χ²/m ${chi2(background.y).toFixed(2)} → ${chi2(y).toFixed(2)}；${estimates.filter((e) => e.type !== 'soil').map((e) => `${e.label} ${e.value.toFixed(3)}`).join('，')}`)
-  const source = sources.size > 1 ? 'hybrid (engine warm-start tangent + external-fd)' : [...sources][0] || 'unavailable'
-  const jacobianSource = jacobianFailed.size ? `${source} (incomplete)` : source
-  return { stage: 'B-eb', jacobian: jacobianSource, stop, posteriorAvailable: Boolean(P), runs, node, start, units, estimates, x, observations, rowRef, yObs, yAnalysis: y,
+  const source = surrogateJ ? 'neural-surrogate (autodiff, engine-checked)'
+    : sources.has('engine warm-start tangent') && sources.has('external-fd') ? 'hybrid (engine warm-start tangent + external-fd)'
+      : [...sources].find((s) => !s.startsWith('neural')) || 'unavailable'
+  const jacobianSource = J && J.complete === false ? `${source} (incomplete)` : source
+  return { stage: 'B-eb', method: surrogateDone ? 'surrogate' : surrogateUsed ? 'surrogate+fd-refine' : 'fd', surrogate: surrogateInfo, jacobian: jacobianSource, stop, posteriorAvailable: Boolean(P), runs, node, start, units, estimates, x, observations, rowRef, yObs, yAnalysis: y,
     yBackground: background.y, chi2PerObservation: { background: chi2(background.y), analysis: chi2(y) }, soilUnitOfBase, warnings }
 }
 

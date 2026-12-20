@@ -10,6 +10,9 @@
 //     同时扰动；运行次数 = 颜色数 × 参数类型数，与单元数无关。每次雅可比后做一次随机符号的全体扰动核对串扰
 //     （|J·δ − Δy| / |Δy| > 10% 时打 jacobian-crosstalk 标，并把膨胀距离加倍、重新着色）。
 //   - Levenberg–Marquardt（拒绝的步只加大阻尼），Laplace 后验 P = (JᵀR⁻¹J + B⁻¹)⁻¹，逐单元 DFS = (I − P B⁻¹)_uu。
+//   - 推荐（缺省，method = 'surrogate'）：可微神经代理（surrogate.mjs）——分层设计运行训练逐像元 MLP 集成，代理自动微分给雅可比，
+//     代理 MAP + 引擎校正（信赖域）求解，结束时用一次引擎扰动核对代理雅可比；核对不过时改用着色有限差分求后验。
+//     代理留出检验不过或设计运行失败时回退到上面的着色有限差分 LM（method = 'fd' 直接用它）。
 // 健壮优先：任一次引擎运行失败只拒绝该步或该列（列取 0 并记警告）；背景运行失败才中止；每接受一步写一次 partial 结果。
 // ==========================================================================
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
@@ -17,6 +20,7 @@ import { join } from 'node:path'
 import { writeFloatTiff } from '../float-tiff.mjs'
 import { applyAggregation, aggregationOperator, colorUnits, engineBandMapping, isThermalBandNm, sigmaOf, unitInfluence } from './observation.mjs'
 import { removeQuietly, runVoxelForward } from './engine.mjs'
+import { buildSupports, surrogateRetrieval } from './surrogate.mjs'
 import { CLASS_KIND_DEFAULTS, LAI_BOUNDS, columnGeometry, columnGridOf, isVegetationKind } from './voxel-scene.mjs'
 
 export const SOIL_MOISTURE_BOUNDS = Object.freeze({ min: 0.03, max: 0.6 })
@@ -31,6 +35,15 @@ function writeJsonAtomic(path, value) {
   const tmp = `${path}.tmp`
   writeFileSync(tmp, JSON.stringify(value, null, 1), 'utf8')
   try { renameSync(tmp, path) } catch { writeFileSync(path, JSON.stringify(value, null, 1), 'utf8'); removeQuietly(tmp) }
+}
+
+// 作用：景的太阳几何覆盖工程光照；obs.sun 只给了其中一项（或给了非数）时只覆盖有效的那一项，不把 undefined 写进 light。
+export function sunLight(light = {}, sun = null) {
+  const out = { ...(light || {}) }
+  const zenith = Number(sun?.zenith), azimuth = Number(sun?.azimuth)
+  if (sun && Number.isFinite(zenith)) out.zenith = zenith
+  if (sun && Number.isFinite(azimuth)) out.azimuth = azimuth
+  return Object.keys(out).length ? out : null
 }
 
 // ---------- 支撑单元 ----------
@@ -56,9 +69,11 @@ export function buildUnits(csm, { support = 'object', patch = null, soilPatch = 
     const id = support === 'object' ? csm.instance[i] : 0
     if (id) {
       const object = csm.objects[csm.objectIndex.get(id)]
-      const objectClass = csm.classOf(object.class) || cls
+      // 对象类别（objects.json 或像元多数票）可能是非植被（如 soil，先验 σ = τ = 0 会使先验发散）：此时退回像元自己的植被类别。
+      const declared = csm.classOf(object?.class)
+      const objectClass = declared && isVegetationKind(declared.kind) ? declared : cls
       lai[i] = unitFor(`o${id}`, () => ({ type: 'lai', key: `o${id}`, objectId: id, class: objectClass.code, kind: objectClass.kind,
-        label: object.name || `object ${id}`, pixels: 0, confidence: object.confidence, segmentation: object.segmentation }))
+        label: object?.name || `object ${id}`, pixels: 0, confidence: object?.confidence ?? 1, segmentation: object?.segmentation ?? 'ok' }))
     } else {
       const pr = Math.floor((Math.floor(i / width) * resolution) / laiPatch), pc = Math.floor(((i % width) * resolution) / laiPatch)
       lai[i] = unitFor(`p${cls.code}_${pr}_${pc}`, () => ({ type: 'lai', key: `p${cls.code}_${pr}_${pc}`, objectId: null, class: cls.code,
@@ -98,7 +113,7 @@ export function buildPrior(csm, units, soilPriorMoisture, cabPriors = new Map())
     let key, tau, sigma, m
     if (unit.type === 'lai') {
       const cls = csm.classOf(unit.class) || {}
-      const defaults = CLASS_KIND_DEFAULTS[unit.kind] || CLASS_KIND_DEFAULTS.crop
+      const defaults = isVegetationKind(unit.kind) ? CLASS_KIND_DEFAULTS[unit.kind] : CLASS_KIND_DEFAULTS.crop
       m = Math.log(Math.min(LAI_BOUNDS.max, Math.max(LAI_BOUNDS.min, Number(cls.laiPrior) || defaults.laiPrior)))
       sigma = Number(cls.laiPriorSigmaLn) > 0 ? Number(cls.laiPriorSigmaLn) : defaults.laiPriorSigmaLn
       tau = Number(cls.laiObjectTauLn) > 0 ? Number(cls.laiObjectTauLn) : defaults.laiObjectTauLn
@@ -114,6 +129,8 @@ export function buildPrior(csm, units, soilPriorMoisture, cabPriors = new Map())
       sigma = 0.5; tau = 0.3; key = 'soil'
     }
     mean[u] = m
+    // 先验必须是正定的（σ、τ > 0）：否则 Sherman–Morrison 出现 0/0，代价为 NaN，反演静默退回先验。
+    if (!(tau > 0) || !(sigma > 0) || !Number.isFinite(m)) throw new Error(`单元 ${unit.key} 的先验无效（均值 ${m}，σ ${sigma}，τ ${tau}）`)
     let g = groups.get(key)
     if (!g) { g = { key, members: [], tau, sigma }; groups.set(key, g) }
     g.members.push(u)
@@ -254,9 +271,12 @@ export async function runOpticalRetrieval(options) {
   const soilOfColumn = Int32Array.from(geometry.csmIndex, (i) => soilOfCsm[i])
 
   const light = options.light || {}
-  const sza = Number(light.zenith ?? options.baseProject?.configuration?.light?.zenith ?? 30)
-  let dilate = geometry.maxTop * Math.tan(Math.min(80, sza) * Math.PI / 180) +
-    Math.max(...observations.map((o) => geometry.maxTop * Math.tan(Math.min(80, o.obs.view.vza) * Math.PI / 180))) + 2 * voxel
+  // 膨胀距离：阴影长度取各景实际用到的太阳天顶角的最大值（正演按景用 obs.sun），斜视位移取 |VZA| 的最大值。
+  const defaultSza = Number(light.zenith ?? options.baseProject?.configuration?.light?.zenith ?? 30)
+  const sza = Math.max(...observations.map((o) => Math.abs(Number(o.obs.sun?.zenith ?? defaultSza)) || 0))
+  const shadowTan = (deg) => Math.tan(Math.min(80, Math.abs(Number(deg) || 0)) * Math.PI / 180)
+  let dilate = geometry.maxTop * shadowTan(sza) +
+    Math.max(...observations.map((o) => geometry.maxTop * shadowTan(o.obs.view.vza))) + 2 * voxel
   const recolor = () => {
     const influences = observations.map((o) => {
       const all = unitInfluence(o.op, fine, laiOfFine, n, dilate)
@@ -319,7 +339,7 @@ export async function runOpticalRetrieval(options) {
       const r = await runVoxelForward({ engine: options.engine, baseProject: options.baseProject, baseDir: options.baseDir, csm, grid, geometry,
         columns, dir: join(outputDir, 'runs', `${tag}-s${s}`), mode: 'eVoxelRT',
         sensor: { bands: o.optical.map((x) => x.nm), vza: o.obs.view.vza, vaa: o.obs.view.vaa, pixel: voxel },
-        light: o.obs.sun ? { ...light, zenith: o.obs.sun.zenith, azimuth: o.obs.sun.azimuth } : (Object.keys(light).length ? light : null),
+        light: sunLight(light, o.obs.sun),
         control: { voxelCollisionOrders: Math.min(5, Math.max(2, Math.round(Number(options.collisionOrders) || 3))) },
         vegetation: options.vegetation || {}, backend: options.backend, threads: options.threads, signal: options.signal, timeoutMs: options.timeoutMs,
         // 每次正演最多启动一个进程；自动重试也不能越过此阶段的硬预算。
@@ -436,37 +456,111 @@ export async function runOpticalRetrieval(options) {
   }
   savePartial('background')
 
-  let J = await jacobian(x, y, 'iter-00')
-  let jacobianState = J ? x : null
-  let xt = J?.complete && canRun() ? await crosstalk(x, y, J, 'iter-00') : null
+  // ---- 推荐（缺省）：可微神经代理（代理 MAP + 引擎校正 + 割线校正），只用代理，不跑有限差分 ----
+  //   method = 'surrogate'：整个阶段只用代理；雅可比核对超限时仍用代理雅可比给后验并标 QA surrogate-jacobian-unverified；
+  //     代理本身无法建立（设计运行失败、预算不足）时输出代理阶段的最低代价状态，不报告后验（不回退有限差分）。
+  //   method = 'surrogate-fd'：代理不可用或核对不过时，以代理解为起点用着色有限差分 LM 精修（备选）。
+  //   method = 'fd'：只用着色有限差分 LM（备选）。
+  const method = ['fd', 'surrogate-fd'].includes(options.method) ? options.method : 'surrogate'
+  const surrogateOnly = method === 'surrogate'
+  // surrogateDone：代理求解完成且雅可比核对通过（不再迭代）；surrogateUsed：代理求解完成但核对不过——以它的解为起点，
+  //   用着色有限差分 LM 继续精修（剩余预算），代理在这里只起加速作用。
+  let surrogateInfo = null, surrogateDone = false, surrogateUsed = false, surrogateStop = null, jacobianSource = 'colored-fd'
+  let J = null, jacobianState = null, xt = null
+  let iterations = 0
   const crosstalkLimit = Number(options.crosstalkLimit) > 0 ? Number(options.crosstalkLimit) : CROSSTALK_LIMIT
-  if (xt !== null && xt > crosstalkLimit) {
-    qaNotes.add('jacobian-crosstalk')
-    const previous = coloring
-    dilate *= 2
-    coloring = recolor()
-    const rebuilt = await jacobian(x, y, 'iter-00b')
-    if (rebuilt?.complete) {
-      J = rebuilt
-      xt = canRun() ? await crosstalk(x, y, J, 'iter-00b') : null
-      warnings.push('光学雅可比串扰超限，已扩大影响区重算')
-    } else {
-      dilate /= 2
-      coloring = previous
-      J.complete = false
-      warnings.push('光学雅可比串扰超限，预算不足或重算未完成；保留原雅可比，仅用于试探步')
+  if (method !== 'fd' && !options.signal?.aborted) {
+    try {
+      const cellOf = (f) => { const i = fineCsm[f]; return { lu: laiOfCsm[i], su: soilOfCsm[i], cu: cabOfCsm[i], h: Number(csm.chm[i]) || 0 } }
+      const scenes = observations.map((o) => ({ nOut: o.optical.length, supports: buildSupports(o.op, fine, cellOf, dilate) }))
+      const priorSd = (u) => { const g = prior.groups.find((group) => group.members.includes(u)); return Math.sqrt(g.tau ** 2 + g.sigma ** 2) }
+      const lnCabDefault = Math.log(40)
+      const sur = await surrogateRetrieval({
+        n, x0: x, initial: current, m, yObs, w, rowRef: rowRef.map((ref) => ({ s: ref.s, out: ref.ob, k: ref.k })), scenes,
+        access: {
+          L: (lu, v) => (lu >= 0 ? [Math.exp(v[lu]), lu] : [0, -1]),
+          T: (su, v) => (su >= 0 ? [Math.exp(v[su]), su] : [soilPriorMoisture, -1]),
+          C: (cu, v) => (cu >= 0 ? [v[cu], cu] : [lnCabDefault, -1]),
+          globals: []
+        },
+        bounds: (u) => boundsOf(u).map(Math.log), designSd: Float64Array.from({ length: n }, (_, u) => Math.min(0.7, priorSd(u))),
+        cost: costOf, priorGrad: (v) => priorInverseApply(prior, Float64Array.from(v, (t, u) => t - prior.mean[u])),
+        priorHessianAdd: (H) => addPriorInverse(prior, H), realized: realizedLn,
+        realizeState: (v) => Float64Array.from(v, (t, u) => realizedLn(u, t)),
+        checkStep: Float64Array.from(units, (unit) => (unit.type === 'soil' ? 0.15 : FD_STEP / 2)),
+        engine: (v, tag) => forward(v, tag), canRun: (k) => canRun(k),
+        onAccept: (v, run, c) => { x = v; current = run; y = run.y; cost = c; savePartial('surrogate'); progress({ phase: 'iterating', runs: runCount, cost: c.total }) },
+        observationSigma: [...sigma].sort((p, q) => p - q)[Math.floor(sigma.length / 2)],
+        config: { ...(options.surrogate || {}), required: surrogateOnly }, log, warnings, signal: options.signal, label: '光学代理'
+      })
+      surrogateInfo = sur.info
+      if (sur.info?.lowSkill) qaNotes.add('surrogate-low-skill')
+      if (sur.ok) {
+        x = sur.x; current = sur.run; y = current.y; cost = sur.cost
+        surrogateStop = sur.stop
+        for (const h of sur.history) history.push({ runs: runCount, ...h, method: 'surrogate' })
+        if (surrogateOnly || (sur.J.complete && sur.stop !== 'stalled')) {
+          surrogateDone = true; iterations = sur.iterations
+          J = sur.J; jacobianState = x
+          const checked = sur.info.check?.passed === true
+          jacobianSource = checked ? 'neural-surrogate (autodiff + secant, engine-checked)' : 'neural-surrogate (autodiff + secant, check above limit)'
+          if (!checked) {
+            qaNotes.add('surrogate-jacobian-unverified')
+            warnings.push(`光学代理雅可比核对 ${sur.info.check?.relativeError == null ? `未完成（${sur.info.check?.reason}）` : `${(100 * sur.info.check.relativeError).toFixed(1)}%，超过上限 ${(100 * sur.info.check.limit).toFixed(0)}%`}：后验仍取代理雅可比，σ/DFS 仅供参考（QA surrogate-jacobian-unverified）`)
+          }
+          J.complete = true   // 只用代理：后验按代理雅可比计算，可信度由上面的 QA 表达
+        } else {
+          surrogateUsed = true
+          const why = sur.stop === 'stalled' ? '代理信赖域塌缩（代理梯度与引擎不符）' : `代理雅可比核对未通过（${sur.info.check?.relativeError == null ? sur.info.check?.reason : `${(100 * sur.info.check.relativeError).toFixed(1)}%`}）`
+          log(`光学：${why}，从代理解出发改用着色有限差分 LM 精修并求后验`)
+        }
+      } else {
+        warnings.push(surrogateOnly ? `光学神经代理无法建立（${sur.reason}），输出代理阶段代价最低的状态，不报告后验` : `光学神经代理未采用（${sur.reason}），改用着色有限差分 LM`)
+        if (sur.best && sur.best.cost.total < cost.total) { x = sur.best.x; current = sur.best.run; y = current.y; cost = sur.best.cost }
+        if (sur.aborted) surrogateStop = 'stopped'
+        if (surrogateOnly) { surrogateDone = true; surrogateStop = sur.aborted ? 'stopped' : sur.budget ? 'max-runs' : 'surrogate-unavailable'; J = null }
+      }
+    } catch (error) {
+      warnings.push(surrogateOnly ? `光学神经代理失败（${error.message}），输出背景场，不报告后验` : `光学神经代理失败（${error.message}），改用着色有限差分 LM`)
+      if (surrogateOnly) { surrogateDone = true; surrogateStop = 'surrogate-unavailable'; J = null }
     }
   }
-  if (J && xt !== null && xt > crosstalkLimit) J.complete = false
-  log(`雅可比：${J?.complete ? '可用' : J ? '不完整或串扰超限' : '未构建'}（${runCount} 次运行）；串扰 ${xt === null ? '未核实' : `${(100 * xt).toFixed(1)}%`}`)
+
+  // 着色有限差分雅可比（回退路径的迭代用，代理路径核对不过时只用于后验）。
+  let coloringVerified = true
+  if (!surrogateDone && !J && surrogateStop !== 'stopped' && !options.signal?.aborted) {
+    J = await jacobian(x, y, surrogateUsed ? 'refine-00' : 'iter-00')
+    jacobianState = J ? x : null
+    xt = J?.complete && canRun() ? await crosstalk(x, y, J, surrogateUsed ? 'refine-00' : 'iter-00') : null
+    if (xt !== null && xt > crosstalkLimit) {
+      qaNotes.add('jacobian-crosstalk')
+      const previous = coloring
+      dilate *= 2
+      coloring = recolor()
+      const rebuilt = await jacobian(x, y, surrogateUsed ? 'refine-00b' : 'iter-00b')
+      if (rebuilt?.complete) {
+        J = rebuilt
+        xt = canRun() ? await crosstalk(x, y, J, surrogateUsed ? 'refine-00b' : 'iter-00b') : null
+        warnings.push('光学雅可比串扰超限，已扩大影响区重算')
+      } else {
+        dilate /= 2
+        coloring = previous
+        J.complete = false
+        warnings.push('光学雅可比串扰超限，预算不足或重算未完成；保留原雅可比，仅用于试探步')
+      }
+    }
+    // 串扰超限（重算后仍超或未能重算）是着色本身的问题：之后同一着色算出的雅可比也不能当作完整雅可比报告后验。
+    if (J && xt !== null && xt > crosstalkLimit) { J.complete = false; coloringVerified = false }
+    if (J) jacobianSource = surrogateUsed ? 'colored-fd (refinement after surrogate; surrogate check failed)' : 'colored-fd'
+  }
+  log(`雅可比（${jacobianSource}）：${J?.complete ? '可用' : J ? '不完整或串扰超限' : '未构建'}（${runCount} 次运行）；串扰 ${xt === null ? '未核实' : `${(100 * xt).toFixed(1)}%`}`)
 
   let lambda = 1e-2
-  let stop = !J ? (options.signal?.aborted ? 'stopped' : 'max-runs') : 'max-iterations'
-  if (!J && stop === 'max-runs') warnings.push('光学预算不足以构建完整的雅可比，输出背景场')
+  let stop = surrogateDone ? surrogateStop : !J ? (options.signal?.aborted || surrogateStop === 'stopped' ? 'stopped' : 'max-runs') : 'max-iterations'
+  if (!J && stop === 'max-runs') warnings.push(`光学预算不足以构建完整的雅可比，${surrogateUsed ? '输出代理解、不报告后验' : '输出背景场'}`)
   const maxIterations = Math.max(1, Math.round(Number(options.maxIterations) || 8))
-  let iterations = 0
   let consecutiveRejects = 0
-  while (J && iterations < maxIterations) {
+  while (!surrogateDone && J && iterations < maxIterations) {
     if (options.signal?.aborted) { stop = 'stopped'; break }
     if (runCount + observations.length > maxRuns) { stop = 'max-runs'; break }
     const H = normalMatrix(J, w, n)
@@ -486,7 +580,8 @@ export async function runOpticalRetrieval(options) {
     for (let a = 0; a < n; a += 1) { let hd = 0; for (let b = 0; b < n; b += 1) hd += H[a][b] * d[b]; predicted -= 2 * d[a] * g[a] + d[a] * hd }
     iterations += 1
     const tag = `iter-${String(iterations).padStart(2, '0')}`
-    const trial = await forward(proposal, tag)
+    const runTag = surrogateUsed ? `refine-${String(iterations).padStart(2, '0')}` : tag
+    const trial = await forward(proposal, runTag)
     if (!trial.ok) {
       if (trial.aborted) { stop = 'stopped'; break }
       warnings.push(`第 ${iterations} 步试探运行失败（${trial.reason}），拒绝并加大阻尼`)
@@ -508,8 +603,8 @@ export async function runOpticalRetrieval(options) {
       progress({ phase: 'iterating', runs: runCount, cost: cost.total })
       if (relative < 1e-3) stop = 'converged'
       if (canRun(jacobianRuns())) {
-        const Jn = await jacobian(x, y, tag)
-        if (Jn) { J = Jn; jacobianState = x }
+        const Jn = await jacobian(x, y, runTag)
+        if (Jn) { J = Jn; jacobianState = x; if (!coloringVerified) J.complete = false }
       } else if (stop !== 'converged' && iterations < maxIterations) stop = 'max-runs'
       if (options.signal?.aborted) { stop = 'stopped'; break }
       if (stop === 'converged' || stop === 'max-runs') break
@@ -565,6 +660,7 @@ export async function runOpticalRetrieval(options) {
   const chi2 = (values) => { let s = 0; for (let i = 0; i < m; i += 1) s += w[i] * (values[i] - yObs[i]) ** 2; return s / m }
   return {
     status: stop === 'converged' ? 'converged' : stop === 'stopped' ? 'stopped' : 'completed', stop, runs: runCount, iterations,
+    method: surrogateDone ? 'surrogate' : surrogateUsed ? 'surrogate+fd-refine' : 'colored-fd', jacobianSource: J ? jacobianSource : 'unavailable', surrogate: surrogateInfo,
     grid, geometry, voxel, units, estimates, x, profile: options.profile, posteriorAvailable: Boolean(posterior),
     cost: { background: background.cost, analysis: cost }, chi2PerObservation: { background: chi2(background.y), analysis: chi2(y) },
     observationCount: m, coloring: { colors: coloring.colorsByType, dilate, crosstalk: xt },
@@ -573,10 +669,48 @@ export async function runOpticalRetrieval(options) {
 }
 
 // ---------- 产品 ----------
+// 作用：没有光学观测时（只有热红外）的阶段 A 替代：几何取 CSM，LAI / 土壤含水量 / Cab 取先验（不反演），
+//   返回与 runOpticalRetrieval 同结构的字段（grid、geometry、voxel、units、estimates、laiOfCsm、soilOfCsm、current.columns、coloring），
+//   供热红外阶段与产品写出使用。热红外阶段的反演量只有地表温度、地表发射率与组分温度。
+export function priorOpticalState(options) {
+  const warnings = []
+  const { csm } = options
+  const voxel = Math.min(2, Math.max(0.25, Number(options.voxel) || csm.grid.resolution))
+  const grid = columnGridOf(csm, voxel)
+  const geometry = columnGeometry(csm, grid, warnings)
+  if (grid.nx !== grid.nz) throw new Error('计算域须为正方形（先用 padCsmToSquare）')
+  const soilMax = Math.min(SOIL_MOISTURE_BOUNDS.max, Number(options.soilSaturation) > 0.05 ? Number(options.soilSaturation) : SOIL_MOISTURE_BOUNDS.max)
+  const soilPriorMoisture = Math.min(0.9 * soilMax, Number(options.soilPriorMoisture) > 0 ? Number(options.soilPriorMoisture) : 0.25)
+  const pixelSize = Math.max(10, ...(options.observations || []).map((o) => o.pixelSize))
+  const { units, laiOfCsm, cabOfCsm, soilOfCsm, laiCount } = buildUnits(csm, { support: options.support || 'object', patch: options.patch,
+    soilPatch: options.soilPatch ?? pixelSize, soil: true, soilPrior: soilPriorMoisture })
+  if (!units.length) throw new Error('场景里没有单元')
+  const prior = buildPrior(csm, units, soilPriorMoisture)
+  const x = Float64Array.from(prior.mean)
+  const N = grid.nx * grid.nz
+  const lai = new Float32Array(N), soilMoisture = new Float32Array(N)
+  for (let k = 0; k < N; k += 1) {
+    const i = geometry.csmIndex[k]
+    lai[k] = laiOfCsm[i] >= 0 && geometry.vegetated[k] ? Math.exp(x[laiOfCsm[i]]) : 0
+    soilMoisture[k] = Math.max(SOIL_SPECTRUM_STEP, Math.round((soilOfCsm[i] >= 0 ? Math.exp(x[soilOfCsm[i]]) : soilPriorMoisture) / SOIL_SPECTRUM_STEP) * SOIL_SPECTRUM_STEP)
+  }
+  const light = options.light || {}
+  const sza = Number(light.zenith ?? options.baseProject?.configuration?.light?.zenith ?? 30)
+  const dilate = geometry.maxTop * Math.tan(Math.min(80, Math.abs(sza)) * Math.PI / 180) + 2 * voxel
+  const estimates = units.map((unit, u) => ({ key: unit.key, type: unit.type, label: unit.label, objectId: unit.objectId, class: unit.class, kind: unit.kind,
+    pixels: unit.pixels, value: Math.exp(x[u]), lnValue: x[u], lnSd: NaN, prior: Math.exp(prior.mean[u]), dfs: NaN, qa: ['prior-only'] }))
+  warnings.push(`没有光学观测：LAI（${laiCount} 个单元）与土壤含水量取先验，不反演；热红外阶段只反演地表温度、地表发射率与组分温度`)
+  return { status: 'prior-only', stop: 'prior-only', method: 'prior', jacobianSource: 'none', runs: 0, iterations: 0, grid, geometry, voxel, units, estimates, x,
+    profile: options.profile, posteriorAvailable: false, cost: null, chi2PerObservation: { background: NaN, analysis: NaN }, observationCount: 0,
+    coloring: { colors: {}, dilate, crosstalk: null }, history: [], warnings, current: { columns: { lai, height: geometry.height, base: geometry.base, soilMoisture, cab: null } },
+    laiOfCsm, cabOfCsm, soilOfCsm, observations: [], rowRef: [], yObs: [], sigma: [], yAnalysis: [], yBackground: [] }
+}
+
 // 作用：把结果写成产品（retrieval.json、逐像元栅格、对象 GeoJSON、残差、可重跑工程）。返回写出的文件清单。
 export function writeOpticalProducts(result, { csm, outputDir, baseProject, baseDir, writeAnalysisProject, profile }) {
   const files = []
   const { width, height, resolution, geoTransform, epsg } = csm.grid
+  const linearUnit = csm.grid.crs?.linearUnit ?? null
   const n = width * height
   const gt = geoTransform || null
   const valid = csm.padded || { width, height }
@@ -586,7 +720,7 @@ export function writeOpticalProducts(result, { csm, outputDir, baseProject, base
   const cab = new Float32Array(n).fill(NaN), cabSd = new Float32Array(n).fill(NaN), cabDfs = new Float32Array(n).fill(NaN)
   const QA_BITS = { 'prior-dominated': 0, 'at-bound': 1, 'degraded-forward': 2, 'not-converged': 3, misregistration: 4, 'segmentation-low': 5,
     unseen: 6, 'model-discrepancy-high': 7, 'footprint-stale': 8, 'jacobian-crosstalk': 9, 'rows-unresolved': 10, 'tile-edge': 11,
-    'posterior-unavailable': 12 }
+    'posterior-unavailable': 12, 'surrogate-jacobian-unverified': 13, 'surrogate-low-skill': 14 }
   for (let i = 0; i < n; i += 1) {
     const r = Math.floor(i / width), c = i % width
     if (r >= valid.height || c >= valid.width) { lai[i] = laiSd[i] = laiDfs[i] = qaBits[i] = NaN; continue }
@@ -610,7 +744,7 @@ export function writeOpticalProducts(result, { csm, outputDir, baseProject, base
   const raster = (name, bands, description) => {
     const path = join(outputDir, 'pixel', name)
     writeFloatTiff(path, { width: valid.width, height: valid.height, bands: bands.map(crop), geoTransform: gt || [0, resolution, 0, 0, 0, -resolution],
-      epsg, noData: -9999, description })
+      epsg, linearUnit, noData: -9999, description })
     files.push(path)
   }
   raster('lai.tif', [lai, laiSd, laiDfs, qaBits], 'LAI mean, LAI 1-sigma, DFS, QA bits')
@@ -645,7 +779,7 @@ export function writeOpticalProducts(result, { csm, outputDir, baseProject, base
     const safe = String(o.obs.name).replace(/[^\w.-]+/g, '_')
     for (const [name, bands] of [[`pixel/${safe}_lai_effective.tif`, [eff]], [`residuals/${safe}_residual.tif`, residual], [`residuals/${safe}_analysis.tif`, analysis]]) {
       const path = join(outputDir, name)
-      writeFloatTiff(path, { width: W, height: Hh, bands, geoTransform: obsGt, epsg, noData: -9999 })
+      writeFloatTiff(path, { width: W, height: Hh, bands, geoTransform: obsGt, epsg, linearUnit, noData: -9999 })
       files.push(path)
     }
   })
@@ -678,7 +812,7 @@ export function writeOpticalProducts(result, { csm, outputDir, baseProject, base
   files.push(geojsonPath)
 
   // 三维：逐体元 LAD（与引擎 surface_raster 同一规则：列内 LAD = LAI / (顶 − 底)，按重叠比例），稀疏二进制 + 元数据。
-  if (profile?.type !== 'beta') files.push(...writeVoxelLad(result, join(outputDir, 'voxel')))
+  if (profile?.type !== 'beta') files.push(...writeVoxelLad(result, join(outputDir, 'voxel'), csm))
 
   if (writeAnalysisProject) files.push(...writeAnalysisProject(result))
   return files
@@ -695,7 +829,7 @@ function convexHull(points) {
 }
 
 // 作用：逐体元 LAD（float32 小端，每条记录 4 个数：x 下标（北）、z 下标（东）、y 下标（高）、LAD m² m⁻³），只写 LAD > 0 的体元。
-export function writeVoxelLad(result, dir) {
+export function writeVoxelLad(result, dir, csm = null) {
   // 此导出并不读取引擎使用的 LAD；仅对均匀剖面有严格等价的重建。
   if (result.profile?.type === 'beta') return []
   const { grid, geometry } = result
@@ -724,7 +858,9 @@ export function writeVoxelLad(result, dir) {
   writeFileSync(join(dir, 'lad.json'), JSON.stringify({
     kind: 'stream-voxel-lad', schemaVersion: 1, dataFile: 'lad.bin', dataType: 'float32-little-endian', recordFloats: 4,
     fields: ['xIndex (north)', 'zIndex (east)', 'yIndex (up)', 'LAD m2 m-3'], voxelSize: v, gridX: grid.nx, gridZ: grid.nz,
-    voxels: records.length / 4, sceneLai: laiSum / (grid.sceneX * grid.sceneY) * v * v,
+    // 场景 LAI 的分母取原始（未补成正方形的）场景面积：补齐带是假裸土，不计入。
+    voxels: records.length / 4,
+    sceneLai: (laiSum * v * v) / (csm?.padded ? csm.padded.width * csm.padded.height * csm.grid.resolution ** 2 : grid.sceneX * grid.sceneY),
     note: '体元值由反演出的对象/斑块 LAI 经投影算子展开（列内均匀分布于 [冠底, 冠顶]），不是逐体元独立反演；不确定度见 objects_retrieved.geojson 与 pixel/lai.tif'
   }, null, 1), 'utf8')
   return [join(dir, 'lad.bin'), join(dir, 'lad.json')]

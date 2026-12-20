@@ -112,14 +112,14 @@
 - 其他：STREAM `stabilityCorrection = false` 为纯中性；VoxelEB `false` 也为纯中性，取 XML 的 L 只在 `"prescribedL"`（JSON 工程的 L 恒为 0，示例结果不变）；STREAM `md12` 回退 collatz 并警告；STREAM RT 显式要求 erbs 改为固定比例并警告（原报错）；STREAM 1/L 判据补符号保护（与三维一致）；引擎把实际使用的方法写进诊断（STREAM `temperature.methodOptions`、VoxelEB/FacetEB `methodOptions`）。
 - 界面与服务端：只写新键；打开旧工程、统一工程、旧 XML 时转换旧键（幂等）；推荐项排第一并标“推荐”，隐藏项只在旧工程用到时显示为“旧工程设置”；新增 4 个备选下拉（晴空长波、kB⁻¹ 方法与常数框、城市 d/z0、天空角度），STREAM 工作台新增“能量平衡方法”折叠块；室内换热系数、Hapke 强度滑块、逐材质“方法”输入框移除；元数据编辑器不再写 `longwaveDown.fallback`；运行清单新增 `diagnostics.stabilityFallbackNodes`，VoxelEB 运行质量去掉硬写的“/50”。
 - 已知差异（不做的新功能）：STREAM 只有强迫水温、三维只有水体能量平衡；叶片水分胁迫 `leafWaterStress` 只有 STREAM；STREAM 无 MD12；三维 Hapke 按天底归一加强度 0.5，与 STREAM 半球归一不等价（强度缺省保留 0.5）。
-- 验证：共用库 `build-check.ps1` 534 行向量 / 43 项 Ad / 111 项选项与归一化单元检查 0 失败，GLSL 编译通过；STREAM（tests/006 Landsat 北京 8043 像元）缺省配置相对改前只有 erbs 缺省一项变化，显式写旧值只差 4 个像元（来自符号保护，去掉保护后逐位一致），旧键与新键写法逐位一致，每个新选项都能跑、数值合理，TiRT 对照 2438 例 0 失败、`stream_jacobian_check` 0 失败；三维（001-maize crop_gpp_npp、003-urban urban_block 的 VoxelEB / FacetEB）旧工程原样与改前逐位相同，新键写旧值逐位相同，各新选项都能跑，`tests/histream` 7 个 CPU 测试通过；界面 `npm run build:gui` 通过、4 个自检脚本通过。例外：缺 L↓ 用 brutsaert 时 001-maize 节点 35 用满 450 次未完全收敛（1533/3476 单元，状态可疑，输出照常写出）。未验证：ERA5 `stl4` 路径（数据包没有）、VoxelRT/FacetRT 单独运行、JAX 环境。各部分报告：`scratch/param-audit/options-{lib,st,hs,gui,py}-report.md`（仓库外）。
+- 验证：共用库 `build-check.ps1` 534 行向量 / 43 项 Ad / 111 项选项与归一化单元检查 0 失败，GLSL 编译通过；STREAM（tests/006 Landsat 北京 8043 像元）缺省配置相对改前只有 erbs 缺省一项变化，显式写旧值只差 4 个像元（来自符号保护，去掉保护后逐位一致），旧键与新键写法逐位一致，每个新选项都能跑、数值合理，TiRT 对照 2438 例 0 失败、`stream_jacobian_check` 0 失败；三维（001-maize crop_gpp_npp、003-urban urban_block 的 VoxelEB / FacetEB）旧工程原样与改前逐位相同，新键写旧值逐位相同，各新选项都能跑，`tests/histream` 7 个 CPU 测试通过；界面 `npm run build:gui` 通过、4 个自检脚本通过。例外：缺 L↓ 用 brutsaert 时 001-maize 节点 35 用满 450 次未完全收敛（1533/3476 单元，状态可疑，输出照常写出）。未验证：ERA5 `stl4` 路径（数据包没有）、VoxelRT/FacetRT 单独运行、JAX 环境。各部分报告：`docs/param-audit/options-{lib,st,hs,gui,py}-report.md`。
 
 ### 开 MOST 后的能量平衡收敛修复（2026-12-08，VoxelEB / FacetEB；只改收敛控制，关 MOST 结果逐位不变）
 
 - 问题：公式统一后开 MOST 时，001-maize crop_gpp_npp（VoxelEB）47 个节点中 6 个未收敛（4、32、33、35、37、38），003-urban urban_block FacetEB 5/5 节点未闭合。原因：低风时 1/L 在稳定 / 不稳定两支间做极限环振荡（固定 0.5 欠松弛），w* 在 H → 0 处斜率无穷形成正反馈；FacetEB 街道树柱的 1/L 每轮都在变。
 - 修改（三引擎同一思路）：1/L 用显热空间判据（|H − H(1/L)| ≤ 1 W m⁻²）加符号保护（sign(1/L)·H ≤ ΔH/4 或 |ζ| ≤ 0.1）；自适应欠松弛（变号减半、下限 0.02，同号 ×1.1、上限 0.5）；已收敛的柱/场景不再移动 1/L。VoxelEB 50 轮未闭合时括号法回退（冻结 1/L 闭合温度，再扩展 + 二分，最多再 8 × 50 轮）；FacetEB 开 MOST 时迭代上限 2 × `couplingIterations`，超出原预算冻结 1/L 只闭合温度。CPU 回退路径同判据。
 - 新诊断字段（只在开 MOST 时）：VoxelEB `stability.bracketFallbackIterations`、`stability.convergence`；FacetEB 节点 `iterationLimit`、`stabilityFrozenPhase`、`stabilityUnconvergedColumns`。迭代数可超过 50 / 60，判断预算用完看这些字段（服务端已改，见上一条）。
-- 结果：crop 开 MOST 47/47 收敛（最多 234 次迭代），原收敛节点亮温差 ≤ 0.015 K，原未收敛节点变化 0.2–1.2 K（更接近关 MOST 的结果）；urban_block FacetEB 开 MOST GPU 与 CPU 能量路径都 5/5 闭合；关 MOST 的 crop（239 个文件）、urban_block VoxelEB（44）、FacetEB GPU / CPU（各 28）逐位相同；`cpu_voxel_soil_test` 新增 153 个低风开 MOST 用例全部闭合。未覆盖：VoxelEB 局地闭合、城市街谷 + 开 MOST 的括号法分支；Python 镜像未同步。报告 `scratch/param-audit/formula-ve-conv-report.md`（仓库外）。
+- 结果：crop 开 MOST 47/47 收敛（最多 234 次迭代），原收敛节点亮温差 ≤ 0.015 K，原未收敛节点变化 0.2–1.2 K（更接近关 MOST 的结果）；urban_block FacetEB 开 MOST GPU 与 CPU 能量路径都 5/5 闭合；关 MOST 的 crop（239 个文件）、urban_block VoxelEB（44）、FacetEB GPU / CPU（各 28）逐位相同；`cpu_voxel_soil_test` 新增 153 个低风开 MOST 用例全部闭合。未覆盖：VoxelEB 局地闭合、城市街谷 + 开 MOST 的括号法分支；Python 镜像未同步。报告 `docs/param-audit/formula-ve-conv-report.md`。
 
 ### 公式统一：同一物理关系在 STREAM、FacetEB、VoxelEB 只保留一种做法（2026-12-08，引擎 + Python + 界面；**结果会变**）
 
@@ -130,7 +130,7 @@
 - 新键：三维工程土壤 `rssMethod`/`thermalMethod`、物体 `roughnessMultiplier`（DOE-2 R_f）、`urbanAerodynamics.planAreaIndex/frontalAreaIndex`、`control.heatRoughnessKb`、FacetEB `meteo.elevation`；STREAM 城市 `indoorConvection`。界面：新建工程与缺字段的旧工程都开 MOST；材质编辑增加土壤阻抗/热物性方法下拉框与 DOE-2 R_f；TEB 街谷可填 λp、λf；天空温度说明改为“仅无气象的 RT 模式使用”。
 - 结果变化提示（详见《用户手册》5.2“公式统一（2026-12-08）”）：白天叶温降 0.1–3 K；城市表面显热交换系数降 3–8 倍、白天升温数 K；静风午间裸土升温；VoxelEB 过程文件土壤剖面 17 层（记录 27 个 float），温度缓冲显存约 ×2.1。引擎重建后需重生成 StreamJAX 原生对照数据与黄金数据。
 - 验证：共用库测试向量（C++ / GLSL / Python 逐值，0 失败）；TiRT 对照 2438 例 0 失败（300 项为有意偏离、只报告）；`stream_jacobian_check` 0 失败；三维 28 个着色器 glslc 编译通过、`cpu_voxel_soil_test` / `cpu_voxel_fluid_test` 通过；Python 冒烟 44 项通过，StreamJAX pytest 与旧引擎黄金数据 / 原生结果比对的用例失败（物理改了，需重生成），另有环境类错误（缺 `c++`、源码哈希守卫）。当时各代理没有跑整景 GPU 算例，整景运行见上一条收敛修复与 12-09 方法选项的验证。
-- 各部分改动清单：`scratch/param-audit/formula-{lib,st,hs,py,docs}-report.md`（仓库外）。
+- 各部分改动清单：`docs/param-audit/formula-{lib,st,hs,py,docs}-report.md`。
 
 ### STREAM 影像引擎：植被参数可按地类写在引擎外，或按栅格逐像元给（2026-12-08，引擎 + 服务端；界面暂无入口）
 

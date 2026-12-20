@@ -1,0 +1,30 @@
+﻿{
+    "seed":  3,
+    "observation":  {
+                        "pixelSize":  10,
+                        "optical":  false,
+                        "thermal":  {
+                                        "sigmaK":  0.1,
+                                        "pixelSize":  2,
+                                        "bands":  [
+                                                      10500
+                                                  ]
+                                    }
+                    },
+    "backend":  "gpu",
+    "sceneOptions":  {
+                         "plotSize":  20,
+                         "plotsX":  3,
+                         "plotsY":  3,
+                         "gap":  2,
+                         "resolution":  0.5
+                     },
+    "collisionOrders":  3,
+    "baseProject":  "../../001-maize/crop_gpp_npp/project.json",
+    "thermalMaxRuns":  40,
+    "truth":  {
+                  "soilMoisture":  0.18,
+                  "laiSpreadLn":  0.35
+              },
+    "scene":  "crop"
+}

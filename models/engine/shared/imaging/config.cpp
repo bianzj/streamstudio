@@ -120,7 +120,7 @@ std::vector<SpectralBand> readBands(const CPLJSONObject& section, double low, do
     return bands;
 }
 
-// 2026-12-09 方法选项（scratch/param-audit/method-options-decisions.md）：方法键的读取。取值一律交给共用库
+// 2026-12-09 方法选项（docs/param-audit/method-options-decisions.md）：方法键的读取。取值一律交给共用库
 // stream::unified::parseOption（canonical 名、大小写、旧取值别名与回退规则三引擎相同）；这里只负责“新键优先、旧键别名”
 // 与提示文字。JSON 布尔与整数转成文本再解析（stabilityCorrection 的 true / false，旧整数编码）。
 namespace ue = stream::unified;
@@ -290,6 +290,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     config.leafN = inputField(surface, "leafN");
     config.vcmax = inputField(surface, "vcmax");
     config.canopyHeight = inputField(surface, "vegetationHeight");  // 不叫 canopyHeight：那是旧树冠三元组的键
+    config.soilEmissivityField = inputField(surface, "soilEmissivity");  // 2026-12-20：逐像元土壤干端发射率（如 ASTER GED 底图）
     // 2026-12-08：用户地类参数 classTable：字符串（文件路径）或 {file, entries}。文件不存在等问题不在这里报错，
     // 由 loadClassTable 写 warning 并沿用内置值（健壮优先）。
     const auto classTable = root.GetObj("classTable");
@@ -1297,6 +1298,8 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         config.leafStressFromMoisture = leafStress == "moisture";
         config.stressWiltingWetness = numberOr(energy, "stressWiltingWetness", 0.2, "temperature.energy.stressWiltingWetness");
         config.stressCriticalWetness = numberOr(energy, "stressCriticalWetness", 0.6, "temperature.energy.stressCriticalWetness");
+        // 2026-12-20（方法选项 #15）：β(θ) 作用对象。vcmaxG0（推荐，缺省）：同时乘 Vcmax 与残余导度 g0；vcmax：只乘 Vcmax（原做法）。
+        config.leafStressOnG0 = readMethodOption<ue::LeafStressTarget>(energy, config) == ue::LeafStressTarget::vcmaxG0;
         if (!(config.stressWiltingWetness >= 0.0) || !(config.stressCriticalWetness <= 1.0) ||
             !(config.stressCriticalWetness > config.stressWiltingWetness + 1e-6))
             throw std::runtime_error("须满足 0 ≤ stressWiltingWetness < stressCriticalWetness ≤ 1（相对含水量）");
@@ -1435,5 +1438,3 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
 }
 
 }  // namespace stream
-
-

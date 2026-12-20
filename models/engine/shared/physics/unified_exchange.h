@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：shared/physics/unified_exchange.h
 // 功能：StreamStudio 统一公式库（C++，header-only，namespace stream::unified）。
-//       2026-12-08 公式统一（规范 §0、§1；scratch/param-audit/formula-spec.md）：同一物理关系在
+//       2026-12-08 公式统一（规范 §0、§1；docs/param-audit/formula-spec.md）：同一物理关系在
 //       STREAM/PixelEB（st）、FacetEB（fe）、VoxelEB（ve）里只保留这一种实现。
 // 对应实现：GLSL  shared/shader/histream/unified_exchange.glsl（前缀 ue_，逐式对应）
 //           Python python/stream-jax/streamjax/physics/unified_exchange.py（常数读 defaults.toml
@@ -17,7 +17,7 @@
 // 单位：温度 K；气压 p 为 Pa（只有 ν(T,p) 用到）；水汽压 hPa；风速 m s-1；长度 m；阻抗 s m-1；
 //       换热系数 W m-2 K-1；通量 W m-2；导度（Ball–Berry）mol m-2 s-1；CO2 ppm（µmol mol-1）；
 //       同化速率 µmol m-2 s-1。
-// 2026-12-09 方法选项（scratch/param-audit/method-options-decisions.md）：新增方法选项编码（第 0b 节：enum class +
+// 2026-12-09 方法选项（docs/param-audit/method-options-decisions.md）：新增方法选项编码（第 0b 节：enum class +
 //       字符串/旧别名解析）、Brutsaert 1975 与按方法分派的晴空 L↓、城市经验比例 d/z0 与分派、天空方向辐亮度
 //       skyAngularRadiance、SCOPE (LAI+1) 冠层阻抗网络与分派、constant kB⁻¹ 缺省 2.3026 与上限 25。
 // ==========================================================================
@@ -227,7 +227,7 @@ constexpr int kKbBrutsaertSmooth = 2; // 水面
 static_assert(kKbConstantDefault == kKbFallback, "constant kB-1 default must stay ln 10 (= kKbFallback)");
 
 // ==========================================================================
-// 0b. 方法选项编码（2026-12-09 方法选项，决定 #1–#13；scratch/param-audit/method-options-decisions.md）
+// 0b. 方法选项编码（2026-12-09 方法选项，决定 #1–#13；docs/param-audit/method-options-decisions.md）
 // ==========================================================================
 // 每个键一个 enum class。取值名（canonical）是工程/元数据里写出的字符串；旧值只作别名读取（决定的用户规则 5）。
 // 整数编码：已有 GPU 缓冲/控制字段整数的键沿用原整数（soilResistanceMethod = 材质 rssMethod、soilThermalMethod =
@@ -249,6 +249,9 @@ enum class SoilHeatMethod : int { direct = 0, surface = 1, depth = 2 };         
 enum class PhotosynthesisModel : int { collatz = 0, md12 = 1 };                           // #11（= vegetationTemperatureMethod）
 enum class DiffuseSplit : int { fixed = 0, erbs = 1 };                                    // #12（= shortwave_split::kMode*）
 enum class SoilEmissivityModel : int { hapke = 0, constant = 1 };                         // #13
+// #15（2026-12-20，FLUXNET 205 站 2000–2014 验证）：土壤水分胁迫 β(θ) 作用的对象。vcmaxG0（推荐）：β 同时乘 Vcmax 与
+// Ball–Berry 残余导度 g0（土壤干到 β = 0 时不再留 g0 × LAI 的残余蒸腾）；vcmax：只乘 Vcmax（2026-12-03 起的原做法，逐位复现）。
+enum class LeafStressTarget : int { vcmaxG0 = 0, vcmax = 1 };                            // #15
 
 // 名表项；表以 {nullptr, …} 结尾。names 按“推荐、备选、隐藏”排列，names[0] 即推荐值（默认）。
 template <class E> struct OptionEntry {
@@ -354,6 +357,12 @@ template <> struct OptionTraits<SoilEmissivityModel> {
     static constexpr OptionEntry<SoilEmissivityModel> aliases[] = {
         {"None", SoilEmissivityModel::constant}, {"Lambert", SoilEmissivityModel::constant}, {nullptr, SoilEmissivityModel::hapke}};
 };
+template <> struct OptionTraits<LeafStressTarget> {
+    static constexpr const char* key = "leafStressTarget";
+    static constexpr OptionEntry<LeafStressTarget> names[] = {
+        {"vcmaxG0", LeafStressTarget::vcmaxG0}, {"vcmax", LeafStressTarget::vcmax}, {nullptr, LeafStressTarget::vcmaxG0}};
+    static constexpr OptionEntry<LeafStressTarget> aliases[] = {{nullptr, LeafStressTarget::vcmaxG0}};
+};
 
 // 解析结果：value 为取值；fellBack = 未知取值已回退到推荐值（调用方警告）；alias = 用了旧值/大小写不同的写法
 // （调用方可提示“请改用 canonical 名”）。空串视为未给出：推荐值，两个标志都为 false。
@@ -448,7 +457,7 @@ inline OptionParse parseOptionByKey(std::string_view key, std::string_view text)
            detail::parseOptionKey<SoilBottomBoundary>(key, text, out) || detail::parseOptionKey<SoilResistanceMethod>(key, text, out) ||
            detail::parseOptionKey<SoilThermalMethod>(key, text, out) || detail::parseOptionKey<SoilHeatMethod>(key, text, out) ||
            detail::parseOptionKey<PhotosynthesisModel>(key, text, out) || detail::parseOptionKey<DiffuseSplit>(key, text, out) ||
-           detail::parseOptionKey<SoilEmissivityModel>(key, text, out));
+           detail::parseOptionKey<SoilEmissivityModel>(key, text, out) || detail::parseOptionKey<LeafStressTarget>(key, text, out));
     return out;
 }
 

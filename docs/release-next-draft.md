@@ -4,6 +4,29 @@
 
 ## 变更内容
 
+### 三维场景反演：反演范围固定与热红外神经代理（2026-12-18 第二版）
+
+- 反演范围固定：光学 → LAI、土壤含水量、Cab；热红外 → 地表温度、地表发射率、组分温度；光学 + 热红外 → LAI、土壤含水量、组分温度。新增只有热红外的路径（LAI/土壤取先验、不发布光学产品，输出 `pixel/<观测>_lst_emissivity.tif`）；能量平衡阶段不在范围内（只在显式配置时运行）。
+- 热红外组分温度阶段缺省改为可微神经代理（阶段特征：可见权重加权的组分 Planck 辐亮度；`thermalMethod: fd` 为备选线性有限差分）。
+- 参数恢复测试算例改为 `optical-tree`、`optical-crop`、`thermal-crop`、`optical-thermal-crop`：光学 LAI、Cab 误差中位 0.7–1.5%（最大 ≤ 6.6%），林分通过；地表温度误差中位 0.09 K（最大 0.49 K）、发射率 0.001（最大 0.005）通过；组分温度阳照组分 0.4–0.8 K，阴影组分（阴叶 2.1 K、阴土 4.7 K）恢复不了；作物 1 个遮挡土壤斑块 0.05。判据未放宽，详见 `docs/scene-retrieval.md` 第 5 节。
+
+### 三维场景反演：只用可微神经代理（缺省）与参数恢复标准测试（2026-12-18）
+
+- 缺省 `method: "surrogate"` 改为只用代理、不跑有限差分（光学与能量平衡阶段；EB 阶段也不再请求引擎切线）。`surrogate-fd`、`fd` 为备选。代理加割线校正（梯度贴合引擎）、信赖域塌缩时本地增训、四象限邻域特征、按引擎量化状态训练；雅可比核对上限 15%，超限仍出后验并标 QA `surrogate-jacobian-unverified`。
+- 标准测试流程：`node tools/scene-retrieval-recovery.mjs`（算例 `tests/013-scene-retrieval/recovery/`），模拟数据 + 小误差（光学 max(0.002, 1%)、热红外 0.1 K），只比较预设真值与反演结果（判据 `RECOVERY_CRITERIA`，见 `docs/scene-retrieval.md` 第 5 节）；`tools/scene-retrieval.mjs osse` 退出码同样按参数恢复。观测新增 `sigmaFloor`。
+- 首次结果：`tree-small` 通过（20 次引擎运行，LAI 误差中位 0.6%、最大 3.0%，土壤取整后与真值相同）；`crop-small` LAI 1.1% / 6.6% 通过、土壤 49 个斑块中 1 个误差 0.05（遮挡斑块，DFS 0.63）未通过；`crop-eb-small` ΔTa 误差 0.11 K、Vcmax 2.8% 通过，风速倍率 −52%（DFS 0.39，单时相热红外与 ΔTa/土壤强相关）未通过。判据未放宽。
+
+### 三维场景反演改用可微神经代理（推荐、缺省）与 12-17 审阅修复（2026-12-17）
+
+- **可微神经代理反演**（`server/scene-retrieval/surrogate.mjs`，纯 JS，不依赖 Python）：光学阶段 A 与能量平衡阶段 B-EB 缺省 `method: "surrogate"`。每景一个逐观测像元 MLP 集成，输入为可微的支撑区/邻域特征（覆盖度、可见土壤含水量、覆盖加权 ln Cab、高度加权覆盖等，加 EB 的全局状态），代理自动微分 × 特征解析导数给稀疏雅可比；背景 + 6 次分层设计运行训练，留出检验；代理 MAP + 引擎校正（信赖域）；最终用一次引擎扰动核对代理雅可比（≤ 30%），通过则给 Laplace 后验，否则改用着色有限差分 / 混合雅可比求后验。代理不可用时自动回退到原有限差分路径（`method: "fd"` 可直接指定）。`retrieval.json` 新增 `method`、`surrogate`（留出 R²、核对误差、引擎次数）。
+- 验证（RTX PRO 6000，`tests/013-scene-retrieval`，同一 OSSE 与种子）：
+  - 作物 3×3 地块光学：代理 13 次引擎运行（有限差分 60 次），LAI RMSE 0.177 / 0.173（先验 0.655），土壤 θ RMSE 0.018 / 0.019，χ²/m 4.07 → 0.91（两者相同）；代理留出 R² 0.994，雅可比核对 8.4%；LAI 2σ 覆盖 89% / 100%。
+  - 作物 + Cab + VoxelEB：通过；能量平衡阶段代理 18 次运行（此前混合雅可比 24 次），土壤 θ RMSE 0.012（此前 0.016），ΔTa 0.88 K（真值 1.0），Vcmax ×1.24（×1.3），风速 ×1.04（真值 ×1.25，DFS 0.08，先验主导，与此前一样基本不可辨识）；核对 11.6%；在 10 步上限处停止（`max-iterations`）。
+- 审阅修复（文档 `b18e8619`）：补成正方形的计算域不再拿补齐带（假裸土）与观测比对（`validArea` 限定原始范围，含 `window-mean`）；对象类别为非植被时 LAI 单元退回像元植被类别，先验 σ/τ 须 > 0；串扰超限后同一着色的后续雅可比不再标为完整；EB 收敛前先求新状态雅可比（正常收敛也有后验），某列失败只取 0 并标 `jacobian-failed`、不作废整个雅可比；Vcmax 材质不存在时不加该状态；气象文件非 7 列数字时报错；热红外雅可比失败标 QA、足迹写 `complete/incompleteColumns`；TIFF 按 SampleFormat 读整数栅格、稀疏块不再报错、noData 按 float32 精度比较；class/instance 无 CRS 时按 chm/清单解读；阶段 0 清空输出目录、区分超时与停止、`overpass` 不再丢失；分块记录缺失产品与丢弃对象；`/api/retrieval` 输出目录总加任务子目录、日志限 2000 行；退出时同步结束反演引擎进程；膨胀距离按各景太阳天顶角与 |VZA|；`sceneLai` 按原始场景面积；产品 TIFF 写线性单位。
+- 回归工具：`.las` 比较时清零 LAS 头创建日期（字节 90–93），消除跨日误报；`lidar-airborne`、`mmwave-vehicle` 基线哈希按新规则更新。引擎 LAS 写出支持 `SOURCE_DATE_EPOCH` 固定头日期。
+- 引擎 VoxelEB `control.voxelSensitivity` 修复：土壤组 θ(1±h) 先取到 BSM 变体格点，阻抗/热性质与光谱/发射率两条通路用同一 θ±，分母取实际 ln(θ₊/θ₋)（index.json 新增 `effectiveStep`、`lnThetaDelta`、`quantization`、`voxelsUnchanged`）；每侧求解与恢复前回到角度 0 的太阳/传感器几何（多视角）；快照纳入成像环境项，各组结果不再依赖组顺序；恢复失败时 index.json 仍写出（`stateRestored`）；CPU 失败分支补 `refreshSoilOptics`。数值：001 玉米 θ = 0.25 时土壤组 10.5 µm 亮温导数 GPU −3.795 → −3.695、CPU −4.214 → −4.109（原分母按 2h = 0.1，实际量化后 Δln θ = 0.080）；气温、Vcmax 组不变；组顺序互换与 61 视角下逐位相同。`surface_raster`：Beta 连分式不收敛计数告警，HEX 告警统一、只含 HEX 的列计入 `columnsHexOnly`。
+- 验证：`node tools/regression/run.mjs` 54 项全部通过（基线算例逐位不变）；能量平衡代理 OSSE 在新引擎上复跑结果相同。
+
 ### 三维反演健壮性与典型作物模式（2026-12-16）
 
 - 校验 GeoTIFF CRS/仿射和 CSM 辅助层；`box` 按重叠面积积分；按波长对照引擎的排序/去重；斜视仅允许显式近似全窗口对照，禁用斜视的逐像元硬配准。

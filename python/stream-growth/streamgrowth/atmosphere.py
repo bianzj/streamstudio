@@ -5,7 +5,7 @@
 - 参考蒸散 ET0：FAO-56 Penman-Monteith（Allen et al. 1998, FAO Irrigation and Drainage Paper 56，式 6 及第 3 章各式）。
 所有函数接受标量或 numpy 数组。
 
-2026-12-08 公式统一（规范 §1.21，scratch/param-audit/formula-spec.md，A22）：
+2026-12-08 公式统一（规范 §1.21，docs/param-audit/formula-spec.md，A22）：
 - 饱和水汽压：与引擎同式的 Tetens es = 6.107·10^(7.5c/(237.3 + c)) hPa（C++ unified_exchange.h
   saturationVapourPressure、StreamJAX ue.saturation_vapour_pressure）。stream-growth 不依赖 streamjax，本模块的
   :func:`saturation_vapour_pressure_hpa` 是本包唯一实现（weather.py、threepg.py 都调它）；原 FAO 0.6108·exp(17.27c/(c+237.3))

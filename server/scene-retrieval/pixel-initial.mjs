@@ -4,9 +4,9 @@
 //   每个观测像元按 CSM 主导类别取 IGBP 地类（树 4、作物 12、草 10、裸土 16），用现有 pixelrt 光学反演入口
 //   （inversion.target = lai，models/engine/shared/imaging/config.cpp）得到像元 LAI；再除以像元植被覆盖度换成“冠层内 LAI”，
 //   写到该像元覆盖的植被 CSM 像元上（覆盖度 < 0.3 的像元不用）。
-// 健壮优先：任何失败返回 { ok: false, reason }，调用方用先验作初值。
+// 健壮优先：任何失败返回 { ok: false, reason }，调用方用先验作初值；返回 warnings（如经纬度取缺省）。
 // ==========================================================================
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { readFloatTiff, writeFloatTiff } from '../float-tiff.mjs'
 import { estimateOverpassUtc } from '../solar-overpass.mjs'
@@ -15,12 +15,19 @@ import { isThermalBandNm } from './observation.mjs'
 import { isVegetationKind } from './voxel-scene.mjs'
 
 const IGBP_OF_KIND = { tree: 4, crop: 12, grass: 10, soil: 16 }
+const PIXELRT_TIMEOUT_MS = 600000
 
 export async function pixelInitialLai({ csm, observations, baseProject, engine, outputDir, backend, signal, log = () => {}, light = null }) {
   const obs = observations.find((o) => o.bands.filter((nm) => !isThermalBandNm(nm)).length >= 2)
   if (!obs) return { ok: false, reason: '没有至少两个光学波段的观测' }
   const dir = join(outputDir, 'stage0-pixelrt')
-  mkdirSync(join(dir, 'out'), { recursive: true })
+  const warnings = []
+  // 清空本阶段自己的 out/（只删 stage0-pixelrt/out），避免读到上次运行残留的 lai.tif。
+  const outDir = join(dir, 'out')
+  try { rmSync(outDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }) } catch (error) {
+    return { ok: false, reason: `清不掉上次的 pixelrt 输出目录 ${outDir}：${error.message}`, warnings }
+  }
+  mkdirSync(outDir, { recursive: true })
   const optical = obs.bands.map((nm, b) => ({ nm, b })).filter((x) => !isThermalBandNm(x.nm))
   const W = obs.width, H = obs.height, npx = W * H
   const { width, height, resolution } = csm.grid
@@ -51,8 +58,15 @@ export async function pixelInitialLai({ csm, observations, baseProject, engine, 
   writeFloatTiff(join(dir, 'type.tif'), { width: W, height: H, bands: [type], geoTransform: gt })
   writeFloatTiff(join(dir, 'reflectance.tif'), { width: W, height: H, bands: reflectance, geoTransform: gt, noData: -9999 })
   const c = baseProject.configuration
-  const lat = Number.isFinite(Number(c.meteo?.latitude)) ? Number(c.meteo.latitude) : 40
-  const lon = Number.isFinite(Number(c.meteo?.longitude)) ? Number(c.meteo.longitude) : 116
+  const coordinate = (value) => (value === undefined || value === null || value === '' ? NaN : Number(value))
+  const givenLat = coordinate(c.meteo?.latitude), givenLon = coordinate(c.meteo?.longitude)
+  const lat = Number.isFinite(givenLat) ? givenLat : 40
+  const lon = Number.isFinite(givenLon) ? givenLon : 116
+  if (!Number.isFinite(givenLat) || !Number.isFinite(givenLon)) {
+    const text = `阶段 0：基础工程没有有效的 meteo 经纬度，按缺省 ${lat}°N、${lon}°E 估算过境时刻与太阳几何${obs.overpass ? '（过境时刻取观测 overpass）' : ''}`
+    warnings.push(text)
+    log(text)   // 调用方未合并返回的 warnings 时也能在日志里看到
+  }
   const sza = Number(obs.sun?.zenith ?? light?.zenith ?? c.light?.zenith ?? 30), saa = Number(obs.sun?.azimuth ?? light?.azimuth ?? c.light?.azimuth ?? 135)
   const config = {
     kind: 'stream-image-config', schemaVersion: 2, outputDir: join(dir, 'out').replaceAll('\\', '/'),
@@ -67,11 +81,13 @@ export async function pixelInitialLai({ csm, observations, baseProject, engine, 
   }
   const configPath = join(dir, 'config.json')
   writeFileSync(configPath, JSON.stringify(config, null, 1), 'utf8')
-  const result = await spawnEngine({ engine: engine || DEFAULT_ENGINE, argv: ['run', configPath, ...(backend ? ['--backend', backend] : [])], cwd: dir, signal, timeoutMs: 600000 })
-  if (result.code !== 0) return { ok: false, reason: `pixelrt 退出码 ${result.code}：${`${result.stderr}\n${result.stdout}`.trim().split(/\r?\n/).slice(-2).join(' | ')}` }
+  const result = await spawnEngine({ engine: engine || DEFAULT_ENGINE, argv: ['run', configPath, ...(backend ? ['--backend', backend] : [])], cwd: dir, signal, timeoutMs: PIXELRT_TIMEOUT_MS })
+  if (result.aborted || signal?.aborted) return { ok: false, aborted: true, reason: 'pixelrt 已停止', warnings }
+  if (result.timedOut) return { ok: false, timedOut: true, reason: `pixelrt 超时（${PIXELRT_TIMEOUT_MS / 1000} s）`, warnings }
+  if (result.code !== 0) return { ok: false, reason: `pixelrt 退出码 ${result.code}：${`${result.stderr}\n${result.stdout}`.trim().split(/\r?\n/).slice(-2).join(' | ')}`, warnings }
   let lai
-  try { lai = readFloatTiff(join(dir, 'out', 'lai.tif')) } catch (error) { return { ok: false, reason: `读不了 pixelrt 的 lai.tif：${error.message}` } }
-  if (lai.width !== W || lai.height !== H) return { ok: false, reason: `pixelrt LAI 尺寸 ${lai.width}×${lai.height} 与观测 ${W}×${H} 不符` }
+  try { lai = readFloatTiff(join(outDir, 'lai.tif')) } catch (error) { return { ok: false, reason: `读不了 pixelrt 的 lai.tif：${error.message}`, warnings } }
+  if (lai.width !== W || lai.height !== H) return { ok: false, reason: `pixelrt LAI 尺寸 ${lai.width}×${lai.height} 与观测 ${W}×${H} 不符`, warnings }
   // 冠层内 LAI（按像元植被覆盖度换算）写到植被 CSM 像元。
   const canopyLai = new Float32Array(width * height).fill(NaN)
   let used = 0
@@ -87,5 +103,5 @@ export async function pixelInitialLai({ csm, observations, baseProject, engine, 
     used += 1
   }
   log(`阶段 0（PixelRT 像元 LAI）：${W}×${H} 观测像元，${used} 个植被 CSM 像元得到初值`)
-  return { ok: true, pixelLai: lai.data, width: W, height: H, observation: obs.name, canopyLai, dir }
+  return { ok: true, pixelLai: lai.data, width: W, height: H, observation: obs.name, canopyLai, dir, warnings }
 }

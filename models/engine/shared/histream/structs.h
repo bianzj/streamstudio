@@ -404,7 +404,7 @@ struct SettingXml
     bool stabilityCorrection{true};  // 2026-12-08 公式统一（规范 §1.23）：缺省开 MOST（原 false）
     // 2026-12-08 公式统一（规范 §1.4）：control.heatRoughnessKb > 0 时全局覆盖裸土 kB⁻¹（缺省 0 = 按公式）。
     float heatRoughnessKb{0.0f};
-    // 2026-12-09 方法选项（决定 #1–#7，scratch/param-audit/method-options-decisions.md）：整数 = 共用库编码
+    // 2026-12-09 方法选项（决定 #1–#7，docs/param-audit/method-options-decisions.md）：整数 = 共用库编码
     // （stream::unified 的 enum class = GLSL UE_*）。stabilityPrescribedL：control.stabilityCorrection = "prescribedL"
     // （stabilityCorrection 此时为 false；VoxelEB 只在这时取 XML 的 L，false 一律纯中性）。
     bool stabilityPrescribedL{false};

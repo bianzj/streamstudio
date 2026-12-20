@@ -11,7 +11,7 @@ Entry functions:
   whenever the net assimilation is not positive). Replaces ``resistance_model="facet" / "voxeleb"``.
 * :class:`LeafParams` (C3/C4 static, ``facetbio::LeafBiochemistry`` defaults).
 
-2026-12-08 公式统一（规范 §1.13，scratch/param-audit/formula-spec.md）：st、fe、ve 的 Collatz（方法 0）与 Farquhar
+2026-12-08 公式统一（规范 §1.13，docs/param-audit/formula-spec.md）：st、fe、ve 的 Collatz（方法 0）与 Farquhar
 （方法 1）都用同一个自洽 Ball–Berry（:func:`ball_berry` → ``ue.ball_berry_solve``）：叶面水汽压
 e_s = (gb·ea + gs·ei)/(gb + gs)、RH_s = e_s/es(T_leaf)，叶面 CO2 Cs = Ca − 1.37A/gb，gs = g0 + m·A·RH_s/Cs，对 Ci 二分
 （共用库缺省 40 次、Ci 容差 1e-6 ppm，``[common.param.unified]``，与 C++/GLSL 同值），JAX 下收敛点按隐函数定理传导数。原 st 的 RH = ea/es、Cs = Ca 显式 Ci 与 gs 下限、ve 的显式 Ci

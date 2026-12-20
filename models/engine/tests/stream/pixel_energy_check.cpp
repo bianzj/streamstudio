@@ -183,6 +183,28 @@ int main(int argc, char** argv)
             const EnergyState before = cpu;
             const EnergyDiagnostics expected = solveEnergyNode(surface, forcing, shortwave, sza, sunlit, dt, cpu, true);
             const EnergyDiagnostics actual = pixelEnergyDiagnostics(pxd::pxe_solveEnergyNode(packed, packedNode, gpuState));
+            if (surface.soilHeatMethod == SoilHeatMethod::Depth) {
+                // Independent scalar solve: one physical column, not two profiles averaged at export.
+                auto column = before.soilSunState;
+                const double f = std::clamp(shortwave.soilSunlitFraction, 0.0, 1.0);
+                const double top = expected.valid ? f * cpu.soilSunlit + (1.0 - f) * cpu.soilShaded : column.profile.front();
+                const auto material = surface.ground.material();
+                const double g = surface.soilArea * depthHeatFlux(top, column, dt, material);
+                advanceThermalState(top, column, dt, material, true);
+                if (cpu.soilSunState.profile != cpu.soilShadeState.profile || cpu.soilSunState.profile.size() != column.profile.size() ||
+                    (expected.valid && !(std::abs(expected.ground - g) < 1e-6))) ++failures;
+                else for (size_t k = 0; k < column.profile.size(); ++k)
+                    if (!(std::abs(cpu.soilSunState.profile[k] - column.profile[k]) < 1e-8)) ++failures;
+                if (node == 0) {
+                    EnergyState held = cpu;
+                    holdEnergyNode(surface, dt, held);
+                    advanceThermalState(top, column, dt, material, true);
+                    if (held.soilSunlit != cpu.soilSunlit || held.soilShaded != cpu.soilShaded ||
+                        held.soilSunState.profile != held.soilShadeState.profile) ++failures;
+                    for (size_t k = 0; k < column.profile.size(); ++k)
+                        if (!(std::abs(held.soilSunState.profile[k] - column.profile[k]) < 1e-8)) ++failures;
+                }
+            }
             ++nodesTotal;
             check("valid", expected.valid, actual.valid, sample, node);
             check("converged", expected.converged, actual.converged, sample, node);

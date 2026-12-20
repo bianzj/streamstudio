@@ -132,6 +132,8 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 
 地类参数写在引擎外：内置表是运行目录 `stream-defined/classes.json`（源文件 `resources/stream/classes.json`，IGBP 0–17 的 `canopy` / `leaf` / `photosynthesis` / `ground` 与顶层 `soil` / `atmosphere` / `aerodynamics`）。运行配置根键 `classTable`（路径字符串，或 `{ "file": "...", "entries": {…} }`）给出的文件与内置表格式相同，只写要改的地类与字段：对象逐键深度合并，标量 / 数组整项替换，新的 `code` 加入；合并后不能通过校验的项跳过并写 warning，不中止。逐像元的 `surface.cab / cw / cdm / leafN / vcmax / vegetationHeight`（常数或栅格，NaN 按地类）优先于地类表。
 
+2026-12-20（FLUXNET 205 站 2000–2014 验证定版）：内置表 Vcmax25 改为 Luo 等 Vcmax25_RF 按 2014 MCD12C1 地类的面积中位数（含 C4）；Ball–Berry 斜率 C3 = 9、C4 = 4（草地保留 4）；叶片 PROSPECT 加类胡萝卜素 Car = Cab/4.5，常绿/混交/落叶阔叶林 Cdm、常绿/落叶阔叶林与草地 N、草地 Cab 调整；叶片热红外发射率（1 − reflTir）取 MODIS 地类库 `IGBP_Emi.txt`（b31/b32 平均：森林 0.990，落叶阔叶 0.973，灌丛/混交 0.9815，草地/湿地/农田 0.9865）。逐像元 `surface.soilEmissivity`（常数或栅格，例如 ASTER GED 裸土发射率底图）给出土壤干端宽带发射率：能量平衡与热红外成像（CPU / GPU）共用，NaN 或不在 (0.8, 1] 的像元用地类值；湿端仍按 `soilEmissivityWet` 规则，Hapke 方向发射率按 像元值/地类值 缩放（保留角度形状）。同化与 LST/LSCT 反演的观测算子仍按地类值；StreamJAX 尚未接入此输入（写了只告警）。
+
 2026-12-08 起，能量平衡真正读取地类表的土壤 `conductivity`、`volumetricCapacity` / `thermalInertia`、`surfaceResistance`、`resistance`（`sellers` 缺省 / `constant`）以及 `atmosphere.referenceHeight`；下表中 `energy` 的同名键只在写了时覆盖它们（此前 PixelEB 总用配置缺省值覆盖，地类表与 `classTable` 的这几项不生效）。`canopy.leafProjection` 必须为 0.5：TiRT 标准闭合按球面叶倾角推导，写其他值时引擎警告并仍按 0.5 计算。
 
 ### 能量平衡参数（`energy`）
@@ -141,7 +143,7 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
 | `scheme` | `tirt` | 只有 `tirt`。旧值 `tirt-analytic`（`tirt` 的旧名）按 `tirt` 计算并写 warning（2026-12-06 起；此前静默接受） |
-| `soilHeatMethod` | `surface` | `surface`（推荐）7 h 温度历史；`depth`（备选）3 m 土柱（顶层 1 cm、×1.3 加厚，与 FacetEB / VoxelEB 同一网格；下边界见 `soilBottomBoundary`）；`direct`（隐藏）净辐射比例。旧整数 `1`/`2`/`0` 是 surface/depth/direct 的别名 |
+| `soilHeatMethod` | `surface` | `surface`（推荐）7 h 温度历史；`depth`（备选）每像元一根 3 m 土柱（顶层 1 cm、×1.3 加厚；下边界见 `soilBottomBoundary`）。向阳、阴影土表分别求温度和热通量，共用上一时刻剖面，按当前土壤向阳面积比例加权土表温度推进一次，每个深度只有一个模拟土温。缺测保持时沿用上次混合边界。`direct`（隐藏）净辐射比例。旧整数 `1`/`2`/`0` 是 surface/depth/direct 的别名 |
 | `soilBottomBoundary` | `zeroFlux` | 只对 `depth` 有效（其他方法下写了只警告）。`zeroFlux`（推荐）零通量；`fixedTemperature`（隐藏）底层 Dirichlet，初始剖面线性过渡到底温。底温依次取 `deepSoilTemperature`（K，200–350）→ 起转起点的 ERA5 `stl4` → 都没有时保持初值并警告 |
 | `stabilityCorrection` | `true` | `true`（推荐）MOST 稳定度修正；`false`（隐藏）纯中性，ψ = 0、1/L 恒为 0。`"prescribedL"`（VoxelEB 旧工程用）在 STREAM 按 `true` 计算并警告 |
 | `temperatureMethod` | `robust` | `robust`（推荐，0.8 阻尼牛顿，单步最多 5 K）或 `direct`（隐藏，含潜热导数的近似导数） |
@@ -150,7 +152,8 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 | `soilResistanceMethod` | 地类表（内置 `sellers`） | `sellers`（推荐，rs = exp(8.206 − 4.255·θ/θs)）或 `constant`（备选，值为 `soilResistance.value`）。旧键 `soilResistance.method` 是别名；只写 `soilResistance.value` 不写方法时按 `constant`（旧工程不变）；都不写时取地类表 `soil.resistance`（可由 `classTable` 改） |
 | `soilResistance.value` | 地类表（内置 `200`） | 常数土壤阻抗 s m⁻¹（仅 `constant` 使用）；须为 (0, 100000] 的数值，否则报错（2026-11-21 FIX B-S1）。不写时取地类表 `soil.surfaceResistance` |
 | `soilThermalMethod` | `johansen` | `johansen`（推荐）：土壤导热率与体积热容按像元含水量（Johansen）；`constant`（备选）：用 `soilConductivity` / `soilVolumetricCapacity`。旧键 `soilThermal`（旧值 `moisture` = johansen）是别名 |
-| `leafWaterStress` | `moisture` | `moisture`（推荐）：叶片水分胁迫 β(θ) 乘到 Vcmax 上（再乘地类表的 `stress`）：相对含水量 θ/θs 低于 `stressWiltingWetness`（缺省 0.2）为 0，高于 `stressCriticalWetness`（缺省 0.6）为 1，中间线性；只作用于土壤地面的像元；对同化的土壤水分控制量可微。`constant`（隐藏）只用地类表的 `stress`（2026-12-03 之前的行为）。只有 STREAM 有此选项（FacetEB / VoxelEB / StreamJAX 没有） |
+| `leafWaterStress` | `moisture` | `moisture`（推荐）：叶片水分胁迫 β(θ) 乘到 Vcmax 上（再乘地类表的 `stress`）：相对含水量 θ/θs 低于 `stressWiltingWetness`（缺省 0.2）为 0，高于 `stressCriticalWetness`（缺省 0.6）为 1，中间线性；只作用于土壤地面的像元；对同化的土壤水分控制量可微。`constant`（隐藏）只用地类表的 `stress`（2026-12-03 之前的行为）。STREAM 与 StreamJAX 的 STREAM 路径有此选项（2026-12-20 起 StreamJAX 同式实现；FacetEB / VoxelEB 没有） |
+| `leafStressTarget` | `vcmaxG0` | 2026-12-20 方法选项 #15（只在 `leafWaterStress = moisture` 时起作用）：`vcmaxG0`（推荐）β(θ) 同时乘 Vcmax 与 Ball–Berry 残余导度 `stomatalG0`，土壤干到 β = 0 时不再留 g0 × LAI 的残余蒸腾（FLUXNET 205 站：草地 LE RMSE 58.9 → 51.8 W/m²，草地 LST 3.88 → 3.80 K）；`vcmax`（隐藏）只乘 Vcmax（原做法，逐位复现）。CPU、GPU、同化（Ad）与 StreamJAX STREAM 路径同式 |
 | `photosynthesisModel` | `collatz` | `collatz`（推荐）。STREAM 没有 `md12` 实现：写 `md12` 时按 collatz 计算并警告 |
 | `stomatalG0` | `0.01` | 气孔导度下限 mol m⁻² s⁻¹ |
 | `minWindSpeed` / `maxAerodynamicResistance` | `0.05` / `400` | 风与分段气动阻抗限制 |
@@ -182,7 +185,7 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 - 太阳位置：只保留一份 NREL SPA（`shared/imaging/physics/spa.cpp`，删除 `thirdparty/histream/src/spa.*`）；ΔT 用 Espenak–Meeus 多项式（`spaDeltaT`，一处定义；原固定 69 s）；做大气折射（原不做），p、T 取气象（EB 各时次与过境成像），RT 无气象时 1013.25 hPa、15 °C；海拔取 DEM。天顶角变化约 −0.005°（高太阳）到 −0.26°（天顶角 87°）。
 - 城市：见“城市 / 能量平衡”（Macdonald、DOE-2、路面对数律 + Kanda、Robin 室内边界）。
 - 求解控制（不改物理）：公式统一后低风时次（u* ~ 0.03–0.05 m s⁻¹、H ≈ 0）的普通迭代常在稳定 / 中性两支间振荡。1/L 的收敛容差加一项 |κg/(ρcpTa)|·ΔH/u*³（ΔH 为阵风显热容差，与联合后备 LM 的稳定度残差同一尺度；u* 大时可忽略）；1/L 括号法回退对所有时次启用（原只对过境节点），预算 4 × → 8 × `maxIterations`。006 示例区（91×91）02:00 起转节点未收敛比例：改前 18 %，公式统一初版 42 %，现 1.2 %；过境节点平均迭代 10.3 → 12.9。2026-12-09 起 H 空间判据再加**符号保护**（与 FacetEB / VoxelEB 一致）：用 H 判据判收敛时还要求 sign(1/L)·H ≤ ΔH/4 或 |ζ| ≤ 0.1，防止 u* 很小时停在与 H 符号矛盾的稳定支；迭代判据与最终验收（2 倍容差）都用它。006 示例 8043 个像元中 4–7 个像元因此变化（|ΔTss| ≤ 0.05 K）。城市求解只有 ζ 判据，不受影响。
-- Hapke 热红外粗糙度 K = 1.0（STREAM 原值即规范值，不变；规范 §22 要求 FacetEB / VoxelEB 同为 1.0）。逐项旧式 → 新式与影响量级见 `scratch/param-audit/formula-st-report.md`（不在仓库内）。
+- Hapke 热红外粗糙度 K = 1.0（STREAM 原值即规范值，不变；规范 §22 要求 FacetEB / VoxelEB 同为 1.0）。逐项旧式 → 新式与影响量级见 `docs/param-audit/formula-st-report.md`。
 
 
 起转节点数 `temperature.spinupHours`（与 `era5` 同级，**缺省 7**，范围 0–240，单位是逐小时气象强迫的**时次个数**，不是固定时刻或固定时长；2026-11-21 FIX B10 引入，2026-11-24 缺省由 24 h 改为 7 个时次）：能量平衡从过境前第 N 个整点时次开始逐时推进。取整规则（向前取整到整点，沿用 B10 的整点实现）：先取严格早于“过境前 5 min”的最后一个整点（过境 02:55 → 02:00；过境 03:00 → 02:00；过境 03:06 → 03:00），再往前数 N 个整点（含它自己），该整点就是起点；时次序列为起点…该整点，加上过境时刻本身，共 N+1 个时次。例：过境 02:55，N=7 → 起点前一日 20:00，共 8 个时次；起点永远相对过境往前数，不是固定的 00 UTC 或固定的 24 h。N=0 只求解过境时刻 1 个时次；非整数向上取整。数据包不覆盖起点时从数据包连续覆盖的最早时次开始并警告（ERA5-Land 起点前还需一小时），同时在 `scene_summary.json` 的 `temperature.notes` 写“起转不足”提示；过境时刻之前没有任何整点时次时（N>0）报错。`scene_summary.json` 记录 `spinupNodesRequested`/`spinupNodesUsed`（不含过境时刻的整点时次数）、`ebNodeCount`（含过境时刻）、`marchStart`、`spinupHoursUsed`（过境减起点，小时）。缺省 7 的理由：2 m 气温已对结果约束很强，不需要起转太久；7 与 TIRTEB 表面热历史保留的 7 h 对应（过境时历史恰好填满）；相对过境计数，与经度无关。兼容性：旧工程未写该字段时，缺省由 24 h 改为 7 个时次，结果会变化（见 docs/release-next-draft.md）；显式写了值的工程仍按其值，但含义由“小时”变为“时次个数”，过境不在整点时相差最多 1 个时次（例：过境 02:55、值 24，旧版 25 个整点时次，现为 24 个）；旧版的小数值现在向上取整。初值（2026-11-24 起）：土壤（光照/阴影）、叶片、土壤热历史（半无限方法的 `history`）与 `depth` 土柱各层的初温**全部取起转起点时刻的 2 m 气温 `t2m`**（土柱各层同温）；起点 `t2m` 无效时退回起点后第一个有效 `t2m`，再退回首个模拟日（起点起至多 24 h）的平均气温，并在日志警告。不再用 ERA5 `skt`/`stl1`/`stl2` 初始化土壤：土壤温度并不确切已知，初值统一用空气温度。起转只有几个节点，起点气温比“当天平均气温”更接近起点的实际状态。旧做法（2026-11-24 之前）：土壤取起点 `skt`、`depth` 土柱按 `stl1`/`stl2`、叶片取起点起至多 24 h 的平均气温。兼容性：旧工程重算结果会变化（见 docs/release-next-draft.md）；`inverseObukhov`、`sceneSensible` 等其他初值不变；水体像元仍取过境时刻的 ERA5 `skt`（数据包没有 `skt` 时水体改取过境时刻 2 m 气温并警告，`notes` 记“水体降级”）。

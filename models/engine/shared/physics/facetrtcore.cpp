@@ -4399,7 +4399,7 @@ std::string facetInputView(const ProjectJson& project)
     // 随后依次写 Light（天顶/方位角、天空温度、直射比例、短波辐照限幅 0–2000 W m-2）、
     // Sensor（波段）、Scene（场景尺寸、背景材料与 Hapke/Lambert 选择）。
     const auto canyon = project.urbanCanyon();
-    // 2026-12-09 方法选项（决定 #1–#7、#11、#12、#13；scratch/param-audit/method-options-decisions.md）：工程 JSON 的新键
+    // 2026-12-09 方法选项（决定 #1–#7、#11、#12、#13；docs/param-audit/method-options-decisions.md）：工程 JSON 的新键
     //   （旧键作别名，共用库 parseOption，见 shared/io/method_options.h）在这里一次解析，XML 只写实际生效的值。
     namespace mo = method_options;
     namespace ueo = stream::unified;

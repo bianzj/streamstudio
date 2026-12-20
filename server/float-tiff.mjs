@@ -2,11 +2,15 @@
 // 文件：server/float-tiff.mjs
 // 功能：float32 GeoTIFF 的最小读写（2026-12-16，三维场景反演 server/scene-retrieval 用；回归工具 tools/regression/tiff.mjs
 //   改为从这里转出，读取只保留这一份实现）。
-// 读取 readFloatTiff(path)：支持引擎与 GDAL 常见写法——float32、条带或分块、无压缩或 DEFLATE、无预测器、
-//   像素交错（PlanarConfiguration 1）或按波段（2），TIFF 与 BigTIFF。data 为 Float32Array，布局 [band][row][column]。
+// 读取 readFloatTiff(path)：支持引擎与 GDAL 常见写法——条带或分块、无压缩或 DEFLATE、无预测器、
+//   像素交错（PlanarConfiguration 1）或按波段（2），TIFF 与 BigTIFF。按 SampleFormat（339：1 无符号整数、2 有符号整数、
+//   3 浮点，缺省 1）与 BitsPerSample 解码：整数 8/16/32 位、浮点 32/64 位，其余组合抛出明确错误（2026-12-17：原先不看
+//   SampleFormat，GDAL 写的 Int32 instance_id.tif 被当 float 读成 0）。data 布局 [band][row][column]：float32 与 ≤ 16 位整数
+//   为 Float32Array（精确），32 位整数与 float64 为 Float64Array（精确）。
+//   字节数为 0 的稀疏块（GDAL SPARSE_OK）不解压，按 noData（没有时 0）填充。
 //   geoTransform 为像元外角的 GDAL 六元组（含 PixelIsPoint 的半像元修正，无仿射时为 null）；
 //   crs 为 GeoKey 水平 CRS（无声明时为 null），epsg 为水平 CRS 编号，rasterType 为 GeoTIFF 像元类型码（默认 1）。
-//   noData 来自 GDAL_NODATA 标签（没有时为 null）。
+//   noData 来自 GDAL_NODATA 标签（没有时为 null）；与 data 比较请用 noDataMatcher（float32 数据须与 Math.fround(noData) 比）。
 // 写出 writeFloatTiff(path, { width, height, bands, geoTransform?, epsg?, linearUnit?, noData?, description? })：bands 为每波段一个
 //   长度 width·height 的数组（行优先，第 0 行在上 = 北），按波段存储、无压缩。geoTransform 只支持北上（无旋转）。
 //   epsg 给出时写 GeoKeyDirectory（投影坐标系 ProjectedCSTypeGeoKey，4326 等地理坐标系写 GeographicTypeGeoKey）。
@@ -18,6 +22,16 @@ import { inflateSync } from 'node:zlib'
 const TYPE_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 16: 8 }
 const GEOGRAPHIC_EPSG = new Set([4258, 4267, 4269, 4326, 4490, 4610])
 const METRIC_PROJECTED_EPSG = new Set([2154, 27700, 3031, 3035, 3395, 3413, 3857, 6933])
+
+// 作用：noData 判定。values 为将要比较的数组（Float32Array 时按 float32 精度比较）；noData 为 NaN 时用 Number.isNaN；
+//   noData 为 null/undefined 或不是有限数/NaN 时永远为 false。
+export function noDataMatcher(noData, values = null) {
+  if (noData === null || noData === undefined) return () => false
+  const value = Number(noData)
+  if (Number.isNaN(value)) return (v) => Number.isNaN(v)
+  const target = values instanceof Float32Array ? Math.fround(value) : value
+  return (v) => v === target
+}
 
 // 未给投影单位 GeoKey 时，仅对明确知道单位的 EPSG 回退；不把未知 EPSG 默认为米。
 export function geoTiffCrsFromEpsg(epsg) {
@@ -134,11 +148,38 @@ export function readFloatTiff(path) {
   const compression = (tags.get(259) || [1])[0]
   const planar = (tags.get(284) || [1])[0]
   const predictor = (tags.get(317) || [1])[0]
-  if ((tags.get(258) || [32])[0] !== 32) throw new Error(`只支持 32 位样本：${path}`)
+  const samplesPerPixel = planar === 2 ? 1 : bands
+  const bitsList = tags.get(258) || [1]
+  const formatList = tags.get(339) || [1]
+  const bits = bitsList[0], format = formatList[0]
+  if (bitsList.some((b) => b !== bits) || formatList.some((f) => f !== format))
+    throw new Error(`各波段 BitsPerSample / SampleFormat 不一致，不支持：${path}`)
+  // 每种（SampleFormat, BitsPerSample）组合的读取函数与输出数组类型。
+  const readers = {
+    '1:8': [1, (b, i) => b.readUInt8(i), Float32Array],
+    '1:16': [2, (b, i) => (little ? b.readUInt16LE(i) : b.readUInt16BE(i)), Float32Array],
+    '1:32': [4, (b, i) => (little ? b.readUInt32LE(i) : b.readUInt32BE(i)), Float64Array],
+    '2:8': [1, (b, i) => b.readInt8(i), Float32Array],
+    '2:16': [2, (b, i) => (little ? b.readInt16LE(i) : b.readInt16BE(i)), Float32Array],
+    '2:32': [4, (b, i) => (little ? b.readInt32LE(i) : b.readInt32BE(i)), Float64Array],
+    '3:32': [4, (b, i) => (little ? b.readFloatLE(i) : b.readFloatBE(i)), Float32Array],
+    '3:64': [8, (b, i) => (little ? b.readDoubleLE(i) : b.readDoubleBE(i)), Float64Array]
+  }
+  const reader = readers[`${format}:${bits}`]
+  if (!reader) throw new Error(`不支持的样本类型 SampleFormat ${format}（1 无符号整数、2 有符号整数、3 浮点）× BitsPerSample ${bits}`
+    + `（整数只支持 8/16/32 位，浮点只支持 32/64 位）：${path}`)
+  const [sampleBytes, read, ArrayType] = reader
   if (predictor !== 1) throw new Error(`不支持预测器 ${predictor}：${path}`)
   const decode = (chunk) => (compression === 1 ? chunk : compression === 8 || compression === 32946 ? inflateSync(chunk) : (() => { throw new Error(`不支持压缩 ${compression}：${path}`) })())
-  const data = new Float32Array(width * height * bands)
-  const read = (bytes, i) => (little ? bytes.readFloatLE(i) : bytes.readFloatBE(i))
+  let noData = null
+  const noDataTag = tags.get(42113)
+  if (noDataTag) {
+    const text = String.fromCharCode(...noDataTag).replace(/\0+$/, '').trim()
+    const value = Number(text)
+    // GDAL 对 NaN nodata 写 "nan"；保留为 NaN（比较时用 noDataMatcher → Number.isNaN）。
+    if (text && (Number.isFinite(value) || /^[+-]?nan$/i.test(text))) noData = Number.isFinite(value) ? value : NaN
+  }
+  const data = new ArrayType(width * height * bands)
   const tiled = tags.has(322)
   const offsets = tiled ? tags.get(324) : tags.get(273)
   const counts = tiled ? tags.get(325) : tags.get(279)
@@ -147,33 +188,34 @@ export function readFloatTiff(path) {
   const across = Math.ceil(width / blockWidth), down = Math.ceil(height / blockHeight)
   const perBand = across * down
   for (let block = 0; block < offsets.length; block += 1) {
-    const raw = decode(buffer.subarray(offsets[block], offsets[block] + counts[block]))
     const band0 = planar === 2 ? Math.floor(block / perBand) : 0
     const index = planar === 2 ? block % perBand : block
     const bx = (index % across) * blockWidth, by = Math.floor(index / across) * blockHeight
-    const samples = planar === 2 ? 1 : bands
+    const samples = samplesPerPixel
+    // 稀疏块（字节数 0，GDAL SPARSE_OK）：不解压（空 DEFLATE 流会抛错），按 noData（没有时 0）填充。
+    if (!counts[block]) {
+      const fill = noData ?? 0
+      if (fill !== 0) for (let y = 0; y < blockHeight && by + y < height; y += 1)
+        for (let x = 0; x < blockWidth && bx + x < width; x += 1)
+          for (let s = 0; s < samples; s += 1) data[(planar === 2 ? band0 : s) * width * height + (by + y) * width + bx + x] = fill
+      continue
+    }
+    const raw = decode(buffer.subarray(offsets[block], offsets[block] + counts[block]))
     for (let y = 0; y < blockHeight && by + y < height; y += 1)
       for (let x = 0; x < blockWidth; x += 1) {
         if (bx + x >= width) continue
         for (let s = 0; s < samples; s += 1) {
-          const at = ((y * blockWidth + x) * samples + s) * 4
-          if (at + 4 > raw.length) continue
+          const at = ((y * blockWidth + x) * samples + s) * sampleBytes
+          if (at + sampleBytes > raw.length) continue
           const band = planar === 2 ? band0 : s
           data[band * width * height + (by + y) * width + bx + x] = read(raw, at)
         }
       }
   }
-  let noData = null
-  const noDataTag = tags.get(42113)
-  if (noDataTag) {
-    const text = String.fromCharCode(...noDataTag).replace(/\0+$/, '').trim()
-    const value = Number(text)
-    if (text && Number.isFinite(value)) noData = value
-  }
   return { width, height, bands, data, geoTransform, crs, epsg: crs?.epsg ?? null, rasterType, noData }
 }
 
-// 作用：取一个波段（Float32Array 视图，不复制）。
+// 作用：取一个波段（与 data 同类型的视图，不复制）。
 export function tiffBand(image, band) {
   const n = image.width * image.height
   return image.data.subarray(band * n, (band + 1) * n)

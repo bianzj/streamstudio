@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：src/renderer/src/param-defaults.js
 // 功能：2026-12-08 参数统一——界面与服务端共用的参数缺省（单一 JS 定义）。数值取自
-//       C:\work\streamsim\scratch\param-audit\canonical.md（用户规则：同一个变量在各模块、各语言里用同一个参数值），
+//       docs/param-audit/canonical.md（用户规则：同一个变量在各模块、各语言里用同一个参数值），
 //       并与引擎 models/engine/resources/stream/classes.json、models/engine/shared/io/fileio_json.cpp 的回退值一致。
 // 与其他文件：server/stream/config.mjs（反演缺省）、src/renderer/src/stream/workspace.js（反演缺省）、
 //       src/renderer/src/main.js / project-schema.js / project-unified.js（三维新建工程与缺字段回退）引用。
@@ -71,7 +71,7 @@ export const SCENE_FALLBACKS = Object.freeze({
   wallIndoorHeatTransferCoefficient: 7.69
 })
 
-// 2026-12-08 公式统一（scratch/param-audit/formula-spec.md）：同一物理关系在 STREAM / FacetEB / VoxelEB 只有一种做法，
+// 2026-12-08 公式统一（docs/param-audit/formula-spec.md）：同一物理关系在 STREAM / FacetEB / VoxelEB 只有一种做法，
 // 界面的新建缺省、缺字段回退与说明文字取这里的值（与引擎 shared/physics/unified_exchange.h 及各引擎读入缺省一致）。
 export const FORMULA_DEFAULTS = Object.freeze({
   // 规范 §1.23：Monin–Obukhov 稳定度修正三个引擎缺省都开；旧工程缺字段也按开（与引擎缺键行为一致），显式 false 仍为中性。
@@ -93,7 +93,7 @@ export const FORMULA_DEFAULTS = Object.freeze({
   soilColumnDepth: 3
 })
 
-// 2026-12-09 方法选项（C:\work\streamsim\scratch\param-audit\method-options-decisions.md）：三个引擎与界面共用的
+// 2026-12-09 方法选项（docs/param-audit/method-options-decisions.md）：三个引擎与界面共用的
 //   方法键、取值与默认。values 的第一个为推荐值（新工程与缺字段时的默认）；ui 为界面下拉里出现的取值（推荐 + 备选），
 //   其余取值为隐藏项（只在配置里，读旧工程时保留不丢）。各引擎的容器：STREAM temperature.energy.*，
 //   FacetEB/VoxelEB configuration.control.*（diffuseSplit 在 light，soilEmissivityModel 在 scene.background，
@@ -111,7 +111,9 @@ export const METHOD_OPTIONS = Object.freeze({
   soilHeatMethod: Object.freeze({ values: Object.freeze(['surface', 'depth', 'direct']), ui: Object.freeze(['surface', 'depth']) }),   // #10
   photosynthesisModel: Object.freeze({ values: Object.freeze(['collatz', 'md12']), ui: Object.freeze(['collatz', 'md12']) }),         // #11
   diffuseSplit: Object.freeze({ values: Object.freeze(['erbs', 'fixed']), ui: Object.freeze(['erbs', 'fixed']) }),                    // #12
-  soilEmissivityModel: Object.freeze({ values: Object.freeze(['hapke', 'constant']), ui: Object.freeze(['hapke', 'constant']) })       // #13
+  soilEmissivityModel: Object.freeze({ values: Object.freeze(['hapke', 'constant']), ui: Object.freeze(['hapke', 'constant']) }),      // #13
+  // #15（2026-12-20）：土壤水分胁迫作用对象。vcmaxG0 推荐（β 同时乘 Vcmax 与 g0）；vcmax 为原做法，隐藏（只在配置里）。
+  leafStressTarget: Object.freeze({ values: Object.freeze(['vcmaxG0', 'vcmax']), ui: Object.freeze(['vcmaxG0']) })
 })
 // 方法键的推荐（默认）值：values 的第一个。
 export const methodDefault = (key) => METHOD_OPTIONS[key].values[0]

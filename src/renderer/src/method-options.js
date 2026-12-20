@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：src/renderer/src/method-options.js
-// 功能：2026-12-09 方法选项恢复与键名统一（C:\work\streamsim\scratch\param-audit\method-options-decisions.md）。
+// 功能：2026-12-09 方法选项恢复与键名统一（docs/param-audit/method-options-decisions.md）。
 //   1. 各方法键的界面文字（推荐项排第一并标“（推荐）”；隐藏项只在旧工程用到时以“（旧工程设置）”出现，避免丢值）。
 //   2. methodOptionsHtml：生成下拉选项（界面可选值 + 当前隐藏值）。
 //   3. 旧键 / 旧取值 → 新键 / 新取值的别名转换：

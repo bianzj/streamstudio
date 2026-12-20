@@ -153,12 +153,18 @@ bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, doub
 // 土壤干端发射率（限幅 0.01–1）、饱和端值、是否土壤地面、Hapke 表（仅土壤且配置启用时）、
 // LST 归一化约定。叶片发射率取地类值而非 EB 宽带的 leafEmissivity（见 README）。
 void setThermalMaterial(ThermalScene& scene, const ImageConfig& config, const ClassParameters& entry,
-                        const std::map<int, MoistureSoilEmissivity>& tables, int code)
+                        const std::map<int, MoistureSoilEmissivity>& tables, int code, double pixelDryEmissivity)
 {
     scene.hotspot = entry.canopy.hotspot;
     scene.leafEmissivity = std::clamp(1.0 - entry.leaf.reflTir - entry.leaf.transTir, 0.01, 1.0);
     // Dry (class) value: the retrieval convention normalises by it; the radiance uses the water-content value.
     scene.soilFixed = std::clamp(static_cast<double>(entry.ground.emissivity), 0.01, 1.0);
+    scene.soilScale = 1.0;
+    // 2026-12-20：逐像元干端发射率（surface.soilEmissivity，仅土壤地面）：soilFixed 换成像元值，Hapke 表按比例缩放。
+    if (entry.groundKind == GroundKind::Soil && std::isfinite(pixelDryEmissivity) && pixelDryEmissivity > 0.8 && pixelDryEmissivity <= 1.0) {
+        scene.soilScale = pixelDryEmissivity / scene.soilFixed;
+        scene.soilFixed = pixelDryEmissivity;
+    }
     scene.soilWet = config.soilEmissivityWet;
     scene.soil = entry.groundKind == GroundKind::Soil;
     const auto table = tables.find(code);
@@ -338,7 +344,8 @@ bool thermalPixel(const ThermalScene& scene, const std::array<T, 4>& temperature
     const T soilMoist = scene.soil ? soilEmissivityAtMoistureT<T>(scene.soilFixed, scene.soilWet, moisture) : T(scene.soilFixed);
     const auto soilAt = [&](double view) -> T {
         if (!scene.hapke) return soilMoist;
-        return scene.hapke->atT(view, moisture);
+        if (scene.soilScale == 1.0) return scene.hapke->atT(view, moisture);
+        return ad::min(scene.hapke->atT(view, moisture) * scene.soilScale, 1.0);
     };
     const bool structured = std::is_same_v<T, double>
         ? structuredScene(scene, ad::value(lai))
@@ -452,7 +459,9 @@ bool thermalSceneWeights(const ThermalScene& scene, double lai, double moisture,
     const double soilMoist = scene.soil ? soilEmissivityAtMoisture(scene.soilFixed, scene.soilWet, moisture) : scene.soilFixed;
     const bool structured = structuredScene(scene, lai);
     const LocalView local = localViewOf(scene);
-    const double soil = scene.hapke ? scene.hapke->at(local.view, moisture) : soilMoist;
+    const double soil = !scene.hapke ? soilMoist
+        : scene.soilScale == 1.0 ? scene.hapke->at(local.view, moisture)
+                                 : std::min(scene.hapke->at(local.view, moisture) * scene.soilScale, 1.0);
     w = scene.cones ? coneSceneWeights(scene, lai, soil)
         : structured ? structuredSceneWeights(scene, lai, soil, local.facetSlope, local.facetAspect)
         : thermalWeights(nodes, lai, scene.hotspot, local.sza, local.view, local.relative, scene.leafEmissivity, soil);

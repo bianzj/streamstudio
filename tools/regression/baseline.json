@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-15T10:35:48.332Z",
+  "updatedAt": "2026-12-20T01:22:46.328Z",
   "engine": {
-    "sha256": "b6df7c9c0d4ba02aeb617bbdd09c7a33b6d89a34f7bc10a5fabfecefbf35f444",
-    "bytes": 9010688,
-    "builtAt": "2026-12-15T09:51:47.096Z"
+    "sha256": "3ef3ef1c0fb09fc6174a559013439e8db98b092a8a1adedc97a4cfee6b059e1e",
+    "bytes": 9405440,
+    "builtAt": "2026-12-20T01:04:35.878Z"
   },
   "cases": {
     "crop": {
@@ -301,7 +301,7 @@
       "mode": "stream-image",
       "exitCode": 0,
       "timedOut": false,
-      "seconds": 0.6,
+      "seconds": 0.4,
       "backend": "",
       "products": [
         {
@@ -311,13 +311,13 @@
         },
         {
           "name": "components.tif",
-          "bytes": 222929,
-          "sha256": "54fc0bb8f293e5fced0d83928cc1504ea2475e397cf12b51714faf12d24db74c"
+          "bytes": 222345,
+          "sha256": "ac84503aedf8cb9b07726a9e26e86db99eee33bf34a960c439238b88f1ddb53d"
         },
         {
           "name": "eb_fluxes.tif",
-          "bytes": 882720,
-          "sha256": "bbeae508e4e65fef2a38d7494dde28e4cfcd8045f8a15ce0138748a21cfaf2ed"
+          "bytes": 877410,
+          "sha256": "d0ff294932eaf27569a758cf6219aec024355059965f289ea086d14e7fd023fd"
         },
         {
           "name": "eb_forcing.tif",
@@ -326,13 +326,13 @@
         },
         {
           "name": "optical_reflectance.tif",
-          "bytes": 449001,
-          "sha256": "bebffa60a71949d5fc079563baea3cf7095ca0142fdb4b573c4d012e25bcf579"
+          "bytes": 447365,
+          "sha256": "1ec60e3527a680f51b0ef233448e25fae77b3519e8c6191e7db5ace7759a96e8"
         },
         {
           "name": "scene_summary.json",
-          "bytes": 11372,
-          "sha256": "9d3507790aaa216f671e636c95ef2d8d175d7dcae6a4d757e719aea1a6395251"
+          "bytes": 11405,
+          "sha256": "b86e7a1fdc2dc2feaa8fd7ae54373581d98cc16b6a577e7d71281163f2d8b497"
         },
         {
           "name": "solar_geometry.tif",
@@ -341,13 +341,13 @@
         },
         {
           "name": "tir_brightness_temperature.tif",
-          "bytes": 102389,
-          "sha256": "9e7b8b014c37a1cec3f953e7cf9c02e5cb1634474de4d75139abccdac71d2571"
+          "bytes": 102534,
+          "sha256": "003fee47502e59b46983be6fbd5937f429b616e154028e5f72943c046fe8e210"
         },
         {
           "name": "tir_surface_temperature.tif",
-          "bytes": 98992,
-          "sha256": "c04eb2c39d6bffd41dc3cf5a11b1e6e03cdb2cccbd9b76da78bd191ab07dd2c6"
+          "bytes": 99068,
+          "sha256": "f547bd9c6744dbcf1e6772ec528b518a572a5d642c3008102369b1b86d009ec8"
         }
       ],
       "summary": {
@@ -374,15 +374,15 @@
         "temperature.nonConvergedPixels": 1,
         "temperature.temperatureLimitedPixels": 0,
         "temperature.stabilityConvergedPixels": 17240,
-        "temperature.bracketFallbackPixels": 1772,
-        "temperature.jointSolverPixels": 1068,
-        "temperature.jointSolverNodes": 1102,
+        "temperature.bracketFallbackPixels": 193,
+        "temperature.jointSolverPixels": 175,
+        "temperature.jointSolverNodes": 179,
         "temperature.waterPixels": 111,
         "temperature.failedPixels": 0,
         "temperature.noForcingPixels": 0,
         "temperature.moistureFallbackPixels": 0
       },
-      "logTail": "[STREAM] 逐像元成像耗时 0.010 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.5 秒，输出 C:/work/streamstudio/.test/regression/modis/output\r | STREAM\tprogress\t100.0\t完成"
+      "logTail": "[STREAM] 逐像元成像耗时 0.010 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/modis/output\r | STREAM\tprogress\t100.0\t完成"
     },
     "crop-hapke": {
       "name": "crop-hapke",
@@ -750,13 +750,13 @@
       "products": [
         {
           "name": "optical_reflectance.tif",
-          "bytes": 2609074,
-          "sha256": "0d05da015918d786d1c4908231dc885c388a8729e35f651e2958ad3bd450c3ce"
+          "bytes": 2613664,
+          "sha256": "ff4ba5cd9973438dabf8c2835677e5124cf6dd4970fad038092792dca0918d4c"
         },
         {
           "name": "scene_summary.json",
-          "bytes": 3349,
-          "sha256": "c9c3e4ad6099843c130a95d269a25e98ae53c07ab619003691993ce258182efc"
+          "bytes": 3385,
+          "sha256": "e788cc30dd79bcacc8d24f3368f9513efb701eaa464472a7a495cd8a796f20cd"
         },
         {
           "name": "solar_geometry.tif",
@@ -765,13 +765,13 @@
         },
         {
           "name": "tir_brightness_temperature.tif",
-          "bytes": 551444,
-          "sha256": "ac25fd3ab491090092962d912f4d96f2db30a8480fea9b6c1f2fcf5784fea720"
+          "bytes": 551640,
+          "sha256": "9737b35fb83fc4df2d7e7ec772831ddd5f8fe2c2cb350d032541cbb427ed0268"
         },
         {
           "name": "tir_surface_temperature.tif",
-          "bytes": 555460,
-          "sha256": "92d2675644c2ecdf6b2854292c489c6f4d7aab919d406d230ee17307c5e43216"
+          "bytes": 555411,
+          "sha256": "3d7e89b63be946af9a531a5624bc465dd790cb8d1222971a446ad0ed5df9c1fa"
         }
       ],
       "summary": {
@@ -787,25 +787,25 @@
         "counts.thermalFailedPixels": 0,
         "temperature.methodOptions.diffuseFraction": 0.2
       },
-      "logTail": "[STREAM] 逐像元成像耗时 0.034 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.3 秒，输出 C:/work/streamstudio/.test/regression/pixelrt/output\r | STREAM\tprogress\t100.0\t完成"
+      "logTail": "[STREAM] 逐像元成像耗时 0.028 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.3 秒，输出 C:/work/streamstudio/.test/regression/pixelrt/output\r | STREAM\tprogress\t100.0\t完成"
     },
     "pixelrt-rows": {
       "name": "pixelrt-rows",
       "mode": "stream-image",
       "exitCode": 0,
       "timedOut": false,
-      "seconds": 0.5,
+      "seconds": 0.6,
       "backend": "",
       "products": [
         {
           "name": "optical_reflectance.tif",
-          "bytes": 2641433,
-          "sha256": "efcc7a2b726e23a08fe08571f2067bd838926c14e5e56a5d118f1727f1e650a9"
+          "bytes": 2644905,
+          "sha256": "82b16dc6b60cdc692d30d21fdaa254b4882d504de20f98cebc0b67b10ba31368"
         },
         {
           "name": "scene_summary.json",
-          "bytes": 5330,
-          "sha256": "c45fa4689821bfbadfd6b8ab4dc31385f5ec93e7fa30f3069e8f5434421c3870"
+          "bytes": 5363,
+          "sha256": "85fa1baf8f35abb7d5735f6cb9a4e7adb46f74f2f1439cc3547bb3ddfdfe9103"
         },
         {
           "name": "solar_geometry.tif",
@@ -814,13 +814,13 @@
         },
         {
           "name": "tir_brightness_temperature.tif",
-          "bytes": 553572,
-          "sha256": "4be82d2015bd00322703263325c7cb07d6b2da9a4079e88cf17d20db39ac3702"
+          "bytes": 553613,
+          "sha256": "ddff786c5ad3109ccfa36a61ac16b8413c65819af3a6d73f7c20f3163ec5cf23"
         },
         {
           "name": "tir_surface_temperature.tif",
-          "bytes": 557059,
-          "sha256": "92de638203c82eaddef62607095ae1c3c34ee2c8744a8ef6d53c711184a48943"
+          "bytes": 557046,
+          "sha256": "a04bcd2ae25c476b88b09af91264607de957584de173f11e4796850b4e436be9"
         }
       ],
       "summary": {
@@ -836,7 +836,7 @@
         "counts.thermalFailedPixels": 0,
         "temperature.methodOptions.diffuseFraction": 0.2
       },
-      "logTail": "[STREAM] 逐像元成像耗时 0.110 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-rows/output\r | STREAM\tprogress\t100.0\t完成"
+      "logTail": "[STREAM] 逐像元成像耗时 0.108 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-rows/output\r | STREAM\tprogress\t100.0\t完成"
     },
     "pixelrt-urban": {
       "name": "pixelrt-urban",
@@ -848,13 +848,13 @@
       "products": [
         {
           "name": "optical_reflectance.tif",
-          "bytes": 2604480,
-          "sha256": "c190f3782fc95e9f3b4eba3023dd0242ad3d732785997b1b35c8b68f72484f48"
+          "bytes": 2609503,
+          "sha256": "ccc4a0a50c73204350bce177cc8726777817262096f0aebe2e28db8afc3b1e51"
         },
         {
           "name": "scene_summary.json",
-          "bytes": 5852,
-          "sha256": "2c721681fe8e9c1bb36f415067841f945f9930e6c7eb812b65f045aebd389da2"
+          "bytes": 5886,
+          "sha256": "67934b9ea9c0d6915096bec296b0fd0d9b285394818760773b31c7f1e92afb07"
         },
         {
           "name": "solar_geometry.tif",
@@ -863,13 +863,13 @@
         },
         {
           "name": "tir_brightness_temperature.tif",
-          "bytes": 543700,
-          "sha256": "d1b733d6c3152e4abcf75a09453b2bbdd65581da6dcdb20495caa7faa4ce931e"
+          "bytes": 543844,
+          "sha256": "66589e27297061444107dd50d8d161df6f5f40e206618a1e590e5f0afbc00b48"
         },
         {
           "name": "tir_surface_temperature.tif",
-          "bytes": 547840,
-          "sha256": "5bc8e58230bfedf7b660c9312edf0fb0a50cb0f9058dc6bd32b7aaa540f2aac6"
+          "bytes": 547708,
+          "sha256": "d08cc17b654ac1fb28d841696c5e9402dcde04e061ee5527dc35132675782261"
         },
         {
           "name": "urban_components.tif",
@@ -890,7 +890,7 @@
         "counts.thermalFailedPixels": 0,
         "temperature.methodOptions.diffuseFraction": 0.2
       },
-      "logTail": "[STREAM] 逐像元成像耗时 0.072 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-urban/output\r | STREAM\tprogress\t100.0\t完成"
+      "logTail": "[STREAM] 逐像元成像耗时 0.073 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-urban/output\r | STREAM\tprogress\t100.0\t完成"
     },
     "pixelrt-cones": {
       "name": "pixelrt-cones",
@@ -902,13 +902,13 @@
       "products": [
         {
           "name": "optical_reflectance.tif",
-          "bytes": 2622724,
-          "sha256": "64e002b2cccd2a5c1d73f61036b378be11d55dca12df53f7a0c393053031a280"
+          "bytes": 2623342,
+          "sha256": "a510c3ae454e99d006226ecfb931280ff9bf7272a17a11b3dda22f304bd0985b"
         },
         {
           "name": "scene_summary.json",
-          "bytes": 8073,
-          "sha256": "48046be1cba3eb0b96fa6f49de29203a2469db273985b8fcde741987be019271"
+          "bytes": 8108,
+          "sha256": "79395b67ea96457c8cea8dd546519f27fd6d1d8235ed2e6fc3126d54c231d5cb"
         },
         {
           "name": "solar_geometry.tif",
@@ -917,13 +917,13 @@
         },
         {
           "name": "tir_brightness_temperature.tif",
-          "bytes": 527158,
-          "sha256": "044d9c9a38f3398b376654e99336026e33c6b5963f188db97053d4d20805ba43"
+          "bytes": 527319,
+          "sha256": "c1d380c5474330ab2196bd8d4c04a822e2cab00aeaf406b033f4dac37e677aa4"
         },
         {
           "name": "tir_surface_temperature.tif",
-          "bytes": 530393,
-          "sha256": "2480d8013b25ca370c33605266d4c99955670ec8ad3c46546e14bb0a677d2893"
+          "bytes": 530312,
+          "sha256": "eb7d8615681bf38ae02dd3636a731cf8c2851c19f85c21ce5db8d7f2ee3fed79"
         }
       ],
       "summary": {
@@ -939,14 +939,14 @@
         "counts.thermalFailedPixels": 0,
         "temperature.methodOptions.diffuseFraction": 0.2
       },
-      "logTail": "[STREAM] 逐像元成像耗时 1.141 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 1.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-cones/output\r | STREAM\tprogress\t100.0\t完成"
+      "logTail": "[STREAM] 逐像元成像耗时 1.125 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixelrt\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 182182，热红外有效像元 182182，输入无效 0，未知地类 171834，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 1.4 秒，输出 C:/work/streamstudio/.test/regression/pixelrt-cones/output\r | STREAM\tprogress\t100.0\t完成"
     },
     "modis-urban": {
       "name": "modis-urban",
       "mode": "stream-image",
       "exitCode": 0,
       "timedOut": false,
-      "seconds": 0.6,
+      "seconds": 0.5,
       "backend": "",
       "products": [
         {
@@ -956,13 +956,13 @@
         },
         {
           "name": "components.tif",
-          "bytes": 224128,
-          "sha256": "c5093fbd062d286b64f8c05153229ffda2d3ae5d4ecb7ed044d74e2f83d3e207"
+          "bytes": 223543,
+          "sha256": "367b18a1b67bdf446d2da8377f732454600241ebfad7bd17cbd648c1f4cc4ce9"
         },
         {
           "name": "eb_fluxes.tif",
-          "bytes": 853515,
-          "sha256": "40db16e878025a6b4b2cd18202e3afa8b8a3d374058850096ade25b49e2fb372"
+          "bytes": 848427,
+          "sha256": "67b4e731c65bd059bcd412c9a264cfca399dfcacf4122c7829a5105ae0080ac0"
         },
         {
           "name": "eb_forcing.tif",
@@ -971,13 +971,13 @@
         },
         {
           "name": "optical_reflectance.tif",
-          "bytes": 449266,
-          "sha256": "a35f61c17cc04ae9f3966cae0f09914a05496aad4fd83dab6e11b867f772e226"
+          "bytes": 447736,
+          "sha256": "d6704f5ec469f462327e8582afdc7bb4efde6b7c0bd7d0caaf573a3d34898b53"
         },
         {
           "name": "scene_summary.json",
-          "bytes": 13923,
-          "sha256": "0b08e090ab88e1f6ebe31bf8ce49fbf77ad93334e04c553f555cd5287b590abb"
+          "bytes": 13940,
+          "sha256": "e0590f01013bc4c79dbbc41c1821a77faae9313ec56c45f2b13237de367ee613"
         },
         {
           "name": "solar_geometry.tif",
@@ -986,18 +986,18 @@
         },
         {
           "name": "tir_brightness_temperature.tif",
-          "bytes": 102827,
-          "sha256": "ed0d5731350bd726d591c55370bca99c8cd65c047684def915ac763e1a994e1b"
+          "bytes": 103146,
+          "sha256": "4ddb46d2037e0b67aeb50d3b67b6ea04d77f5720c6dd3aa1a0670d79a4586ad5"
         },
         {
           "name": "tir_surface_temperature.tif",
-          "bytes": 99658,
-          "sha256": "894f4a052d1fa9b23cc7613c66bd0a39fc087cf009662a7ffa6d12d4e03d973d"
+          "bytes": 99869,
+          "sha256": "db93a2785fbc342c0cef47d461f673b973b921b076171eed5924d0542f113b74"
         },
         {
           "name": "urban_components.tif",
-          "bytes": 109300,
-          "sha256": "7f0b0b7b4596a417710615c873451c23792194973be6355145466dfc34ff322c"
+          "bytes": 109182,
+          "sha256": "be5f8d5d158c346b3ddeeb95647ccc0637665d95d3dbbd026bac97d2087bc325"
         }
       ],
       "summary": {
@@ -1024,22 +1024,22 @@
         "temperature.nonConvergedPixels": 1,
         "temperature.temperatureLimitedPixels": 0,
         "temperature.stabilityConvergedPixels": 13431,
-        "temperature.bracketFallbackPixels": 1772,
-        "temperature.jointSolverPixels": 1068,
-        "temperature.jointSolverNodes": 1102,
+        "temperature.bracketFallbackPixels": 193,
+        "temperature.jointSolverPixels": 175,
+        "temperature.jointSolverNodes": 179,
         "temperature.waterPixels": 111,
         "temperature.failedPixels": 0,
         "temperature.noForcingPixels": 0,
         "temperature.moistureFallbackPixels": 0
       },
-      "logTail": "[STREAM] 逐像元成像耗时 0.039 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.6 秒，输出 C:/work/streamstudio/.test/regression/modis-urban/output\r | STREAM\tprogress\t100.0\t完成"
+      "logTail": "[STREAM] 逐像元成像耗时 0.039 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 0.4 秒，输出 C:/work/streamstudio/.test/regression/modis-urban/output\r | STREAM\tprogress\t100.0\t完成"
     },
     "modis-cones": {
       "name": "modis-cones",
       "mode": "stream-image",
       "exitCode": 0,
       "timedOut": false,
-      "seconds": 1.2,
+      "seconds": 1.1,
       "backend": "",
       "products": [
         {
@@ -1049,13 +1049,13 @@
         },
         {
           "name": "components.tif",
-          "bytes": 222064,
-          "sha256": "66a6213d0200a63ff6f9d608bf79bc9b8935373d2960241692490ff8d24f90ab"
+          "bytes": 221998,
+          "sha256": "d18fc78ac654a116aaedbf556ccf2a8e5e269845827f876926110349e05e4dfe"
         },
         {
           "name": "eb_fluxes.tif",
-          "bytes": 877981,
-          "sha256": "ba210e308a7d940873186fed532b337a000d757c561655b58a5d100d23b97705"
+          "bytes": 870863,
+          "sha256": "d72e7860b67d28384d5adf8a31ba3e87a5b1d5517fa246aad236480f0b93697a"
         },
         {
           "name": "eb_forcing.tif",
@@ -1064,13 +1064,13 @@
         },
         {
           "name": "optical_reflectance.tif",
-          "bytes": 446008,
-          "sha256": "f759bdd4d173f021c4835913772586bb2c658c6324d097fa13b5b43499764fb6"
+          "bytes": 444652,
+          "sha256": "9228861406dc82419e25605aedbb02ba0ca3a7c36b418165fcc068393912625a"
         },
         {
           "name": "scene_summary.json",
-          "bytes": 17009,
-          "sha256": "06895030e8192e8b43bd887029bf34b984e6559ecdcb86d8d9faf8fdcbabf5ea"
+          "bytes": 17008,
+          "sha256": "86994ba21bce687bfeb5573ae61ea40e121676247b86b8868931f1064dee30e2"
         },
         {
           "name": "solar_geometry.tif",
@@ -1079,13 +1079,13 @@
         },
         {
           "name": "tir_brightness_temperature.tif",
-          "bytes": 104695,
-          "sha256": "97f4ad49206c630db6d380cc35782657f63a774168017b05c735a12cfc3b0de3"
+          "bytes": 104445,
+          "sha256": "dec5520ca63e00f4d1d764fddd3b188774dcc6c7c22d609eb407171571db2194"
         },
         {
           "name": "tir_surface_temperature.tif",
-          "bytes": 104736,
-          "sha256": "6a42d43880ce8f86811d1aad0565d30858583277a6415f2bf540ed0acb557536"
+          "bytes": 104813,
+          "sha256": "b075e8273637f0efb02c2d0b5a189bba5bb011ea152bb7cc047e11f3efdce0f4"
         }
       ],
       "summary": {
@@ -1112,15 +1112,15 @@
         "temperature.nonConvergedPixels": 0,
         "temperature.temperatureLimitedPixels": 0,
         "temperature.stabilityConvergedPixels": 17241,
-        "temperature.bracketFallbackPixels": 797,
-        "temperature.jointSolverPixels": 705,
-        "temperature.jointSolverNodes": 707,
+        "temperature.bracketFallbackPixels": 0,
+        "temperature.jointSolverPixels": 0,
+        "temperature.jointSolverNodes": 0,
         "temperature.waterPixels": 111,
         "temperature.failedPixels": 0,
         "temperature.noForcingPixels": 0,
         "temperature.moistureFallbackPixels": 0
       },
-      "logTail": "[STREAM] 逐像元成像耗时 0.519 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 1.2 秒，输出 C:/work/streamstudio/.test/regression/modis-cones/output\r | STREAM\tprogress\t100.0\t完成"
+      "logTail": "[STREAM] 逐像元成像耗时 0.528 s（CPU）\r | STREAM\tprogress\t92.0\t写出结果影像\r | STREAM_STAGE_BACKENDS\t{\"schemaVersion\":1,\"solver\":\"pixeleb\",\"backend\":\"cpu\",\"stages\":{\"thermalObservation\":\"cpu\",\"thermalWeights\":\"cpu\",\"optical\":\"cpu\",\"energyBalance\":\"cpu\",\"gpuPixels\":0},\"threads\":128}\r | [STREAM] 光学有效像元 17352，热红外有效像元 17352，输入无效 0，未知地类 19198，水体/填充值 0，夜间 0\r | [STREAM] 完成，耗时 1.0 秒，输出 C:/work/streamstudio/.test/regression/modis-cones/output\r | STREAM\tprogress\t100.0\t完成"
     },
     "pixelrt-hyper-toa": {
       "name": "pixelrt-hyper-toa",
@@ -1197,7 +1197,7 @@
         {
           "name": "lidar.las",
           "bytes": 28137427,
-          "sha256": "3ce00d94f3f41380a0c500ec58fed561a00e1db7e9fc3efaa8cd61fd45e11b5b"
+          "sha256": "b2646b9e7d1b28d4d5586cfdd751fededefbf5b9146ea0dd8354142285191c29"
         },
         {
           "name": "result_statistics_raytracing.csv",
@@ -1289,7 +1289,7 @@
         {
           "name": "mmwave.las",
           "bytes": 32259,
-          "sha256": "73d8732b0c1d1c687b847f8b61ca2f055c957d0fa0fb05d8f7559070ae2c484c"
+          "sha256": "6710e042410da6edaeb757ed01dc1c2c9a211b21447719eccf1193d07d2410cc"
         },
         {
           "name": "result_statistics_raytracing.csv",

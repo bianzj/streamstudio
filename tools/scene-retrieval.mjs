@@ -27,7 +27,8 @@ try {
   }
   if (command === 'osse') {
     const osse = await runSceneRetrievalOsse(config, { log, signal: controller.signal })
-    process.exitCode = osse.passed ? 0 : 1
+    // 退出码按参数恢复判据（预设真值 vs 反演结果）；旧的自洽检查（覆盖率、χ²）仍写在 osse.json 的 passed / checks。
+    process.exitCode = osse.recoveryPassed ? 0 : 1
   } else {
     const { summary } = await runSceneRetrieval(config, { log, signal: controller.signal })
     process.exitCode = ({ converged: 0, completed: 0, stopped: 130, degraded: 3, 'degraded-pixel-only': 3 })[summary.status] ?? 2

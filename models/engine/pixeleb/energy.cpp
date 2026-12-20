@@ -155,12 +155,9 @@ std::array<T, 4> energyResiduals(const EnergySurface& surface, const EnergyInput
         node.dtSeconds = dtSeconds;
         node.density = baseNode.density;
         node.hom = pxad::px_homBuild(ad::max(inputs.lai, 0.0));
-        node.depthSun.cached = baseNode.depthSun.cached;
-        node.depthSun.slope = baseNode.depthSun.slope;
-        node.depthSun.intercept = baseNode.depthSun.intercept;
-        node.depthShade.cached = baseNode.depthShade.cached;
-        node.depthShade.slope = baseNode.depthShade.slope;
-        node.depthShade.intercept = baseNode.depthShade.intercept;
+        node.depth.cached = baseNode.depth.cached;
+        node.depth.slope = baseNode.depth.slope;
+        node.depth.intercept = baseNode.depth.intercept;
         node.intervals = pixelEnergyIntervals<pxad::PxeIntervals>(history.soilSunState.intervals);
         node.soilArea = surface.soilArea;
         const pxad::PxeState state = pixelEnergyState<pxad::PxeState>(history);
@@ -241,16 +238,14 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
 }
 
 // A11-1（2026-12-14）：起转时次输入无效时“保持”该时次：不求解，组分温度、1/L、阵风显热不变；土壤热记忆以当前土壤温度
-// 推进 dt（与 pxe_solveEnergyNode 求解无效时恢复入口温度后的提交同一写法：pxe_advanceSoil + pxe_advanceIntervals），
+// 推进 dt（与 pxe_solveEnergyNode 求解无效时恢复入口温度后的提交同一写法：pxe_commitSoil + pxe_advanceIntervals），
 // 使 Surface 方法的历史长度与场景共用的间隔表（PixelMarchState）保持一致。GPU 的同义分支见 pixel_energy.comp（记录第 39 项 = 2）。
 void holdEnergyNode(const EnergySurface& surface, double dtSeconds, EnergyState& state)
 {
     const pxd::PxeSurface s = pixelEnergySurface(surface, 0);
     const pxd::PxeIntervals intervals = pixelEnergyIntervals(state.soilSunState.intervals);
     pxd::PxeState p = pixelEnergyState(state);
-    const bool depthMethod = s.soilHeatMethod == 2;
-    pxd::pxe_advanceSoil(p.soilSunlit, p.sun, intervals, dtSeconds, s, depthMethod);
-    pxd::pxe_advanceSoil(p.soilShaded, p.shade, intervals, dtSeconds, s, depthMethod);
+    pxd::pxe_commitSoil(p, intervals, dtSeconds, s, 0.0, true);
     pxd::PxeIntervals next{};
     pxd::pxe_advanceIntervals(intervals, dtSeconds, next);
     pixelEnergyStateBack(p, std::vector<double>(next.values, next.values + next.count), state);

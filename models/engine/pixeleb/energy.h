@@ -44,6 +44,8 @@ struct Photosynthesis {
     // 2026-12-03: leaf water stress beta(theta) on top of the class `stress` (soil grounds, energy.leafWaterStress).
     bool moistureStress = false;
     float stressWiltingWetness = 0.2f, stressCriticalWetness = 0.6f;
+    // 2026-12-20（方法选项 #15 leafStressTarget）：true = vcmaxG0（推荐，β 同时乘 Vcmax 与 g0），false = vcmax（原做法）。
+    bool stressG0 = true;
     bool temperatureCorrection = true;  // FIX(2026-11-21 B3): TiRT default tcor = 1 (was false)
     float temperature[5] = {0.2f, 0.3f, 288.0f, 313.0f, 328.0f};  // 2026-12-08 参数统一：281/308 → 288/313
 };
