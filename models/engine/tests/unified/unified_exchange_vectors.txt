@@ -514,10 +514,11 @@ option | soilHeatMethod noSuchValue | 1 1 0
 option | soilHeatMethod "" | 1 0 0
 option | photosynthesisModel collatz | 0 0 0
 option | photosynthesisModel md12 | 1 0 0
+option | photosynthesisModel cb6f | 2 0 0
 option | photosynthesisModel 0 | 0 0 1
 option | photosynthesisModel 1 | 1 0 1
 option | photosynthesisModel Collatz | 0 0 1
-option | photosynthesisModel MD12 | 1 0 1
+option | photosynthesisModel CB6F | 2 0 1
 option | photosynthesisModel noSuchValue | 0 1 0
 option | photosynthesisModel "" | 0 0 0
 option | diffuseSplit erbs | 1 0 0

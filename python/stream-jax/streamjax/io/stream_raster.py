@@ -202,7 +202,8 @@ def write_raster(path, grid, values, names, *, units, crop, overwrite=False, tag
                     else:
                         block_grid = replace(grid, row_start=int(block.row_off), row_stop=int(block.row_off+block.height),
                                              column_start=int(block.col_off), column_stop=int(block.col_off+block.width))
-                        block_values = np.moveaxis(background(block_grid), -1, 0)
+                        bg = np.asarray(background(block_grid), dtype=np.float32)
+                        block_values = np.moveaxis(np.where(np.isfinite(bg), bg, np.nan), -1, 0)
                     output.write(block_values, window=block)
             output.write(data, window=None if crop else grid.window)
             output.update_tags(engine="STREAM JAX", **(tags or {}))

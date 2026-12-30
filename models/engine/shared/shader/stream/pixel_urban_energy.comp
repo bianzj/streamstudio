@@ -11,7 +11,7 @@
 #include "pixel_canopy.h"
 #include "pixel_energy.h"
 
-#define PXE_SURFACE_FLOATS 49
+#define PXE_SURFACE_FLOATS 55
 #define PXU_NODE_FLOATS 122
 #define PXU_STATE_FLOATS 10
 #define PXU_RESULT_FLOATS 12
@@ -72,6 +72,12 @@ PxeSurface loadSurface(uint i)
     s.stabilityCorrection = surfaces[b + 46u] != 0.0;
     s.canopyNetwork = int(surfaces[b + 47u]);
     s.stressG0 = surfaces[b + 48u] != 0.0;  // 2026-12-20 leafStressTarget = vcmaxG0
+    s.cb6f = surfaces[b + 49u] != 0.0;
+    s.cb6fRatio = surfaces[b + 50u];
+    s.groundRoughness = surfaces[b + 51u];
+    s.boundaryKb = surfaces[b + 52u];
+    s.canopyUnstable = surfaces[b + 53u];
+    s.canopyStable = surfaces[b + 54u];
     s.longwaveMode = 0;
     return s;
 }

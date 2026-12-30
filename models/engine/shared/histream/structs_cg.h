@@ -451,7 +451,9 @@ struct VoxelRaa
 {
     float raa;  // aerodynamic resistance
     int32_t urbanSurface{}; // 0 other, 1 road, 2 wall, 3 roof
+    float urbanArea{1.0f}; // exchange area / horizontal cell area
 };
+static_assert(sizeof(VoxelRaa) == 12, "VoxelRaa must match GLSL std430 stride");
 
 
 
@@ -660,6 +662,12 @@ struct SoilSet
     // 热物性 1 = Johansen（随局部含水量，缺省）/ 0 = 材质常数 cs·rhos、lambdas。只作用于土壤（TYPE_SOIL）。
     int rssMethod{1};
     int thermalMethod{1};
+    // VoxelEB ordinary building: finite volumes outside -> inside. 0 = legacy solid.
+    // Same scalar layout in parameters.h. Only material tables carry the coefficients.
+    int wallCells{0};
+    float wallIndoorC{0}, wallIndoorG{0};
+    float wallConductance[60]{}; // W/(m² K), from the preceding cell or outdoor face
+    float wallCapacity[60]{};    // J/(m² K)
     //BSMParam bsm;
 };
 

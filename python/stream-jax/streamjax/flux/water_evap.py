@@ -27,7 +27,8 @@ def water_evap(temperature, air_density, air_pressure, vapor_pressure, sensible_
         coefficient = jnp.clip(coefficient, 0.0, 1.0)
         surface_resistance = jnp.maximum(surface_resistance, 0.0)
         le = _latent_ve(temperature, air_density, air_pressure, vapor_pressure, resistance, surface_resistance, s)
-        slope = _latent_slope_engine_ve(temperature, air_density, air_pressure, resistance, surface_resistance, s)
+        slope = _latent_slope_engine_ve(temperature, air_density, air_pressure, resistance, surface_resistance, s,
+                                        vapor_pressure=vapor_pressure)
         return coefficient * le, coefficient * slope
     resistance = air_density * s["const.cp_air"] / jnp.maximum(s["limit.conductance_min"], sensible_conductance)
     le = coefficient * _latent_fe(temperature, air_density, air_pressure, vapor_pressure, resistance, surface_resistance, s)

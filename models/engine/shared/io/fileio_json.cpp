@@ -20,6 +20,8 @@
 
 #include "projectjson.h"
 #include "fileio.h"
+#include "soil_temperature_profile.h"
+#include "../physics/energyphysics.h"
 #include "../physics/shortwave_split.h"
 #include "../physics/atmosphere_lut_core.h"  // 2026-12-15：atmosphere_range（水汽 / 能见度范围唯一定义）
 #include "method_options.h"  // 2026-12-09 方法选项：新键 + 旧键别名（共用库 parseOption）
@@ -28,12 +30,50 @@
 #include <cstdint>
 #include <cmath>
 #include <filesystem>
+#include <iostream>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ue = stream::unified;
 
 namespace {
 using Json = ProjectJson::Json;
+
+// Share FacetEB's nonuniform grid, layer contacts and inner Robin boundary.
+// Keep the ordinary building class (canyon exchange); never enable the ship model.
+void readBuildingWall(const Json& p, SoilSet& solid, const std::string& name) {
+    static_assert(facetphysics::maxWallCells == std::extent_v<decltype(solid.wallCapacity)>);
+    facetphysics::WallSlab wall;
+    const auto layers = p.find("layers");
+    if (layers != p.end() && (!layers->is_array() || layers->size() > facetphysics::maxWallLayers))
+        throw std::runtime_error("VoxelEB: expected up to 6 wall layers: " + name);
+    if (layers != p.end() && !layers->empty()) {
+        wall.layerCount = 0;
+        for (const auto& layer : *layers) {
+            const double rho = layer.value("rho", 0.), cp = layer.value("cp", 0.);
+            if (!(rho > 0 && cp > 0)) throw std::runtime_error("VoxelEB: invalid wall rho/cp: " + name);
+            wall.layers[wall.layerCount++] = {layer.value("thickness", 0.), layer.value("lambda", 0.), rho * cp};
+        }
+    } else {
+        const double rho = p.value("rhos", 1000.), cp = p.value("cs", 1000.);
+        if (!(rho > 0 && cp > 0)) throw std::runtime_error("VoxelEB: invalid wall rhos/cs: " + name);
+        wall.layers[0] = {p.value("thickness", .5), p.value("lambdas", 1.5), rho * cp};
+    }
+    wall.indoorK = p.value("indoorTemperature", wall.indoorK - 273.15) + 273.15;
+    wall.indoorCoefficient = p.value("indoorHeatTransferCoefficient", wall.indoorCoefficient);
+    try { wall.validate(); }
+    catch (const std::runtime_error&) { throw std::runtime_error("VoxelEB: invalid wall layers or indoor boundary: " + name); }
+    solid.wallCells = static_cast<int>(wall.cells());
+    solid.wallIndoorC = static_cast<float>(wall.indoorK - 273.15);
+    solid.wallIndoorG = static_cast<float>(wall.indoorConductance());
+    for (size_t i = 0; i < wall.cells(); ++i) {
+        solid.wallConductance[i] = static_cast<float>(i ? wall.innerConductance(i) : wall.surfaceConductance());
+        solid.wallCapacity[i] = static_cast<float>(wall.width(i) * wall.capacity(i));
+        if (!(solid.wallConductance[i] > 0 && solid.wallCapacity[i] > 0 && solid.wallIndoorG > 0) ||
+            !std::isfinite(solid.wallConductance[i] + solid.wallCapacity[i] + solid.wallIndoorG))
+            throw std::runtime_error("VoxelEB: wall coefficients out of range: " + name);
+    }
+}
 
 // 作用：把工程里对象的类别字符串（大小写两种写法）映射为内部 Type。
 // 说明：人、车、船都按 BUILDING（刚性不透光表面）处理；火焰、雾按 VEGETATION 处理；
@@ -804,6 +844,7 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
         entity.canopyNames = canopies;
         entity.propNames = properties;
         entity.type = objectType(rawType);
+        entity.ordinaryBuilding = rawType == "Building" || rawType == "building";
         entity.shape = {
             ProjectJson::string(item, "shape", "cube") == "ellipsoid" ? ShapeType::ELLIPSOID : ShapeType::CUBE,
             standardMediumAxes ? shape[2] : shape[1],
@@ -1023,6 +1064,9 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             // fixed waterline below which hull voxels exchange heat with the
             // scene water. Same field names as the FacetEB Ship material.
             const std::string typeName = ProjectJson::string(item, "type", "Soil");
+            if (mode == Mode::eVoxelEB && (typeName == "Building" || typeName == "building") &&
+                ProjectJson::string(params, "wallMode", "shell") == "wall")
+                readBuildingWall(params, value.soilset, value.name);
             // 船体可选参数（仅 BUILDING 且类型名为 Ship）：航速、航向与风向夹角余弦、
             //       吃水线高度及水热交换系数、内热源，以及 12 mm 钢板的等效单层壁；
             //       各项都校验范围，越界直接报错。
@@ -1118,6 +1162,19 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
         m_pVoxelebXml->meteoxml.meteofile = project.meteorologyPath().string();
         m_pVoxelebXml->meteoxml.meta.z = ProjectJson::number(meteo,"z",15);
         m_pVoxelebXml->meteoxml.meta.Tsold = ProjectJson::number(meteo,"Tsold",300);
+        static_assert(TLAST_STRIDE == facetphysics::soilLayers, "VoxelEB and FacetEB soil grids differ");
+        auto& initialProfileC = m_pVoxelebXml->meteoxml.initialSoilProfileC;
+        initialProfileC.reset();
+        if (const auto points = soil_profile::pointText(meteo); !points.empty()) {
+            if (const auto profile = soil_profile::parse(points)) {
+                auto& layers = initialProfileC.emplace();
+                std::transform(profile->layersK.begin(), profile->layersK.end(), layers.begin(),
+                               [](double kelvin) { return static_cast<float>(kelvin - 273.15); });
+            } else {
+                std::cerr << "stream-engine: warning: invalid meteo.soilTemperatureProfile (increasing depths >= 0 m, "
+                             "temperatures 175-380 K); VoxelEB GPU depth columns retain the surface-to-Tsoil initialization\n";
+            }
+        }
         m_pVoxelebXml->meteoxml.meta.SatWater = ProjectJson::number(meteo,"SatWater",.45f);
         m_pVoxelebXml->meteoxml.meta.dTime = ProjectJson::number(meteo,"dTime",1800);
         if (!(m_pVoxelebXml->meteoxml.meta.dTime > 0.0f))

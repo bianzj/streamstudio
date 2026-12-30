@@ -483,7 +483,7 @@ html, body, #app { background: var(--bg); color: var(--text); }
 .result-meta span { background: #fbfcfe; }
 .result-text { background: #f7f9fc; color: #334866; }
 .toast { background: rgba(255, 255, 255, .98); box-shadow: 0 12px 32px rgba(35, 55, 84, .18); }
-.toast span { color: var(--muted); }
+.toast span { color: var(--muted); overflow-wrap:anywhere; }
 
 /* Typography clarity aligned with the shared STREAM project UI */
 :root {
@@ -1120,3 +1120,95 @@ body { font-size: 14px; font-weight: 500; }
 .sw-control-chips { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:10px 0 4px; }
 .sw-control-title { margin-right:2px; font-size:11px; font-weight:750; color:var(--muted); }
 .sw-control-chips i { padding:2px 9px; border:1px solid rgba(36,111,211,.3); border-radius:10px; background:var(--green-bg); color:#1d5fc4; font-size:11px; font-style:normal; font-weight:650; }
+
+/* 水循环 / 碳循环面板（carbon-water-panel.js）：打开时检查器加宽，图才读得清。 */
+.app-grid.cycle-open { grid-template-columns:244px minmax(420px,1fr) 404px; }
+.cw-panel .field { grid-template-columns:136px minmax(0,1fr); }
+.cw-panel .input-with-unit .input { padding-right:88px; }
+.cw-panel .input-with-unit span { top:7px; font-size:10.5px; color:var(--muted); }
+.cw-panel .notice + .field { margin-top:9px; }
+.cw-panel .notice { margin-top:9px; line-height:1.6; }
+.cw-panel .property-group h3, .cw-section summary { text-transform:none; letter-spacing:0; font-size:12.5px; font-weight:750; color:#2b4059; }
+.cw-tabs { margin:12px 14px 0; padding:2px; border:1px solid var(--border); border-radius:7px; background:var(--panel-2); }
+.cw-tabs button { flex:1; height:28px; font-size:12px; }
+.cw-panel .segmented button.active { background:#1d5fc4; color:#fff; }
+.cw-panel button:focus-visible, .cw-panel summary:focus-visible, .cw-slider:focus-visible { outline:2px solid rgba(36,111,211,.55); outline-offset:2px; }
+.cw-wide { width:100%; justify-content:center; margin-top:9px; }
+.cw-run { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11.5px; color:var(--muted); }
+.cw-run + .notice { margin-bottom:9px; }
+.cw-scope { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:10px 0 6px; }
+.cw-scope .segmented { padding:2px; border:1px solid var(--border); border-radius:7px; }
+.cw-scope output { font-size:12px; font-weight:650; color:var(--text); font-variant-numeric:tabular-nums; }
+.cw-slider { display:block; margin:2px 0 8px; }
+.cw-slider[hidden] { display:none; }
+.cw-diagram, .cw-chart { display:block; width:100%; height:auto; stroke:none; }
+.cw-diagram { margin-top:10px; }
+.cw-chart { cursor:crosshair; touch-action:pan-y; }
+.cw-diagram text, .cw-chart text { fill:#405a73; stroke:none; font-size:10.5px; font-weight:550; }
+.cw-diagram .cw-value { fill:#10253d; font-size:13px; font-weight:750; font-variant-numeric:tabular-nums; }
+.cw-diagram .cw-soil { fill:#2c2013; }
+.cw-ground { stroke:#6d5132; stroke-width:2; }
+.cw-mark { stroke:#10253d; stroke-width:1; stroke-dasharray:3 3; opacity:.55; }
+.cw-missing { fill:rgba(255,255,255,.6); stroke:#8296a9; stroke-width:1; stroke-dasharray:4 3; }
+.cw-grid { stroke:rgba(37,60,96,.13); stroke-width:1; }
+.cw-limit { stroke:#6b7f93; stroke-width:1; stroke-dasharray:3 3; }
+.cw-cursor { stroke:#1d5fc4; stroke-width:1.2; }
+.cw-legend { display:flex; flex-wrap:wrap; align-items:center; gap:3px 12px; margin-bottom:5px; font-size:11px; color:#334d68; }
+.cw-legend i { display:inline-block; width:9px; height:9px; margin-right:5px; border-radius:2px; }
+.cw-legend i.dash { height:0; width:16px; border-top:2px dashed; border-radius:0; vertical-align:middle; }
+.cw-legend em { margin-left:auto; font-style:normal; color:var(--muted); }
+.cw-metrics { grid-template-columns:1fr 1fr 1fr; margin-top:10px; }
+.cw-metrics:has(> :nth-child(2):last-child) { grid-template-columns:1fr 1fr; margin:0 0 10px; }
+.cw-panel .metric { padding:8px; }
+.cw-panel .metric strong { font:700 14px Inter,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums; }
+.cw-panel .metric strong span { font-size:10px; font-weight:550; color:var(--muted); }
+.cw-panel .metric small { font-size:10.5px; }
+.cw-section summary { cursor:pointer; }
+.cw-section[open] summary { margin-bottom:12px; }
+.cw-triple { display:grid; grid-template-columns:78px repeat(3,minmax(0,1fr)) 42px; align-items:center; gap:6px; margin-bottom:8px; font-size:12px; font-weight:600; color:#3f5872; }
+.cw-triple em { font-size:10.5px; font-style:normal; font-weight:550; color:var(--muted); }
+.cw-triple-head b { font-weight:600; text-align:center; }
+.cw-inputs { width:100%; border-collapse:collapse; font-size:12px; }
+.cw-inputs th { padding:0 4px 5px; text-align:left; font-weight:600; color:#3f5872; }
+.cw-inputs td { padding:2px 3px; }
+.cw-inputs .text-button { white-space:nowrap; }
+/* 左栏收紧：模型卡片改为图标与文字同行，导航行高减小，常用高度下能看到更多条目。 */
+.sidebar .sidebar-section { padding:12px 14px; }
+.sidebar .mode-card { min-height:46px; display:grid; grid-template-columns:18px minmax(0,1fr); column-gap:7px; align-content:center; padding:6px 9px; }
+.sidebar .mode-card svg { grid-row:1 / 3; align-self:center; width:16px; height:16px; margin:0; }
+.sidebar .mode-card small { margin-top:1px; }
+@media (max-width:1250px) { .sidebar .mode-card { grid-template-columns:16px minmax(0,1fr); column-gap:5px; padding:6px; } .sidebar .mode-card span { font-size:11.5px; white-space:nowrap; } }
+.scene-tree { margin-top:0; gap:1px; }
+.scene-tree .tree-item { height:32px; }
+.scene-tree .tree-item em { max-width:92px; }
+.scene-tree .tree-item:focus-visible { outline:2px solid rgba(36,111,211,.55); outline-offset:-2px; }
+.scene-tree .tree-group-label { margin:7px 5px 2px; padding-top:8px; font-size:11px; letter-spacing:0; color:#435c76; }
+.scene-tree .tree-group-label small { font-size:10px; }
+.scene-tree .tree-group-label:first-child { margin-top:0; padding-top:0; border-top:0; }
+/* 动态视频：窗口加宽，画面按 16:9 占满可用空间，控件在画面下方。 */
+.result-dialog > .result-layout { grid-row:3; }.result-dialog > footer { grid-row:4; }
+.result-dialog.video-view { width:min(1680px,96vw); }
+.result-dialog.video-view .result-layout { grid-template-columns:236px minmax(0,1fr); }
+.result-dialog.video-view .result-file-icon svg { width:14px; height:14px; }
+.result-dialog.video-view .result-file strong { font-size:12px; }
+.result-dialog.video-view .result-file small { font-size:11px; }
+.video-player { width:100%; height:100%; min-height:0; display:grid; grid-template-rows:minmax(180px,1fr) auto auto auto; gap:10px; }
+.video-player:not(:has(.video-stage)) { grid-template-rows:1fr; }
+.video-stage { position:relative; min-height:0; display:flex; align-items:center; justify-content:center; }
+.video-stage canvas { display:block; max-width:100%; max-height:100%; border:1px solid var(--border); border-radius:6px; background:#fff; cursor:pointer; }
+.video-stage:fullscreen { background:#fff; }
+.video-stage:fullscreen canvas { width:100vw; height:100vh; object-fit:contain; border:0; border-radius:0; }
+.video-loading { place-self:center; font-size:13px; color:var(--muted); font-variant-numeric:tabular-nums; }
+.video-stage .video-loading { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); padding:8px 14px; border-radius:6px; border:1px solid var(--border); background:rgba(255,255,255,.94); color:#17293d; }
+.video-transport { display:flex; align-items:center; gap:10px; }
+.video-transport .button { flex:none; }
+.video-transport .video-play { min-width:84px; }
+.video-transport .video-export { min-width:104px; font-variant-numeric:tabular-nums; }
+.video-slider { flex:1; min-width:60px; }
+.video-options { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; }
+.video-options label { display:flex; align-items:center; gap:7px; font-size:12px; color:#3f5872; }
+.video-options label[hidden] { display:none; }
+.video-options .select { width:auto; min-width:92px; height:30px; font-size:12px; }
+.video-note { margin:0; font-size:11.5px; color:var(--muted); }
+.video-player.is-recording .video-options,.video-player.is-recording .video-slider { opacity:.5; pointer-events:none; }
+@media (max-width:1250px) { .app-grid.cycle-open { grid-template-columns:220px minmax(360px,1fr) 372px; } }

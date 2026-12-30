@@ -55,6 +55,14 @@ int main(int argc, char** argv)
         surface.leaf.moistureStress = chance(0.4);
         surface.referenceHeight = pick(2.0, 20.0);
         surface.temperatureCap = chance(0.05) ? kKelvin : 0.0;
+        if (surface.temperatureCap > 0.0) {
+            surface.ground.roughness = 0.0024;
+            if (i % 2 == 0) surface.ground.boundaryKb = std::log(10.0);
+            else {
+                surface.ground.canopyUnstable = 67.0;
+                surface.ground.canopyStable = 220.0;
+            }
+        } else if (i % 3 == 0) surface.aero.soilBoundary = 150.0;
         surface.stabilityCorrection = !chance(0.1);
         surfaces[i] = pixelEnergySurface(surface, 0);
         const double start = pick(250.0, 305.0);

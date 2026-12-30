@@ -46,6 +46,8 @@ struct Photosynthesis {
     float stressWiltingWetness = 0.2f, stressCriticalWetness = 0.6f;
     // 2026-12-20（方法选项 #15 leafStressTarget）：true = vcmaxG0（推荐，β 同时乘 Vcmax 与 g0），false = vcmax（原做法）。
     bool stressG0 = true;
+    bool cb6f = false;             // photosynthesisModel = cb6f
+    float cb6fRatio = 3.5f;        // Vqmax25 / Vcmax25
     bool temperatureCorrection = true;  // FIX(2026-11-21 B3): TiRT default tcor = 1 (was false)
     float temperature[5] = {0.2f, 0.3f, 288.0f, 313.0f, 328.0f};  // 2026-12-08 参数统一：281/308 → 288/313
 };
@@ -93,6 +95,10 @@ struct Ground {
     // 不透水面 Kanda 2007，水面 Brutsaert 光滑面），见 unified_exchange.h heatRoughnessKb。heatRoughnessKb > 0 是显式覆盖
     // （用户 classTable 写了 ground.heatRoughnessKb，或运行配置 energy.heatRoughnessKb > 0）；内置 classes.json 不再写它，缺省 0 = 公式。
     double heatRoughnessKb = 0.0;
+    double roughness = 0.01;             // 地面动量粗糙度 (m)，也用于冠层内廓线的下界
+    double soilBoundaryResistance = 0.0; // s/m；0 继承全表，非零覆盖该类的 rbs
+    double boundaryKb = 0.0;             // > 0：冠层下 rbs = kB⁻¹ / (κ u*)，不同于裸地 heatRoughnessKb
+    double canopyUnstable = 0.0, canopyStable = 0.0; // 整段地面到冠层空气的阻抗 (s/m)，成对给出
     int heatRoughnessScheme = kHeatRoughnessYang;  // 由 classes.cpp 按 ground.surface 设置
     // 2026-12-09 方法选项（决定 #2）：heatRoughnessMethod = constant 的地类常数 kB⁻¹（classes.json ground.heatRoughnessKbConstant，
     // 恢复 c9dd762 的地类表：裸土 / 城市 5、稀疏灌丛 / 稀树草原 3、农田镶嵌 2.5、短植被 / 冰雪 / 水体 2、森林 1.5；缺省 ln 10）。
@@ -123,7 +129,7 @@ struct EnergySurface {
     bool robustTemperature = true;
     double soilHeatFraction = 0.35;  // 2026-11-28 stream-engine / STREAM 统一：0.25 → 0.35（SCOPE 的 G = 0.35 Rn；stream-engine 两个引擎一直用 0.35）
     int maxIterations = 50;  // temperatures and 1/L share it (the former maxStabilityIterations field was removed 2026-12-06)
-    // FIX(2026-11-24 ice melt): > 0 limits the four component temperatures to this value (273.15 K for snow / ice grounds).
+    // Only ground temperatures are capped at the melting point. Leaves above snow remain unconstrained.
     // Energy that would warm a component above it is not stored: it is reported as a melt flux and the component balance
     // closes with Rn - H - LE - G - melt = 0 (0 = no limit, the previous behaviour).
     double temperatureCap = 0.0;

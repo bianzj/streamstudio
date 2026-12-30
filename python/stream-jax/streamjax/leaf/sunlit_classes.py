@@ -67,7 +67,7 @@ def _sunlit_classes_ve(leaf, temperature, diffuse_par, direct_par, diffuse_absor
         valid = leaf_result.valid & solved.valid
         resistance = jnp.where(valid, solved.resistance, leaf_result.resistance)
         le = _latent_ve(t, rho, p, ea, ra, 2.0 * resistance, s)
-        le_slope = _latent_slope_engine_ve(t, rho, p, ra, 2.0 * resistance, s)
+        le_slope = _latent_slope_engine_ve(t, rho, p, ra, 2.0 * resistance, s, vapor_pressure=ea)
         residual = _net_ve(absorbed, 0., t, e, True, s) - 2.0 * (h_slope * (t - ta) + le)
         response = 4.0 * radiant * t ** 3 + 2.0 * (h_slope + le_slope)
         limit = s["limit.sunlit_class_step_max"]

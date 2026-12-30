@@ -7,7 +7,7 @@
 //     control.stabilityCorrection（true|false|"prescribedL"）、control.heatRoughnessMethod + control.heatRoughnessKb、
 //     control.urbanRoughnessMethod、control.longwaveFallback、control.skyAngularModel、control.canopyResistanceNetwork、
 //     control.soilBottomBoundary、control.soilHeatMethod（旧 control.soilTemperatureMethod 0/1/2、材质 params.method）、
-//     control.photosynthesisModel（旧 control.vegetationTemperatureMethod 0/1）、light.diffuseSplit（旧 light.diffuseFractionMode）、
+//     control.photosynthesisModel（旧 control.vegetationTemperatureMethod 0/1；cb6f 只有 STREAM 实现，这里回退 collatz）、light.diffuseSplit（旧 light.diffuseFractionMode）、
 //     scene.background.soilEmissivityModel（旧 heterogeneityEnabled；强度 angularEffectStrength 隐藏）、
 //     Soil 材质 params.soilResistanceMethod / params.soilThermalMethod（旧 rssMethod / thermalMethod）。
 //   未知取值 → 推荐值并警告（stderr “stream-engine: warning:”，运行日志可见），不报错退出（用户规则 4）；
@@ -185,8 +185,14 @@ inline ue::SoilThermalMethod soilThermal(const Json& params)
 // 决定 #11：photosynthesisModel（旧 control.vegetationTemperatureMethod 0/1）。
 inline ue::PhotosynthesisModel photosynthesis(const Json& control)
 {
-    return resolve<ue::PhotosynthesisModel>({{&control, "photosynthesisModel", "control.photosynthesisModel", false},
+    const auto value = resolve<ue::PhotosynthesisModel>({{&control, "photosynthesisModel", "control.photosynthesisModel", false},
                                              {&control, "vegetationTemperatureMethod", "control.vegetationTemperatureMethod", true}}).value;
+    // 2026-12-27：cb6f 只在 STREAM 实现；三维引擎的整数字段只认 0/1，回退推荐值并警告。
+    if (value == ue::PhotosynthesisModel::cb6f) {
+        warn("control.photosynthesisModel = \"cb6f\" is not implemented in the 3D engines; using the recommended \"collatz\"");
+        return ue::PhotosynthesisModel::collatz;
+    }
+    return value;
 }
 
 // 决定 #12：light.diffuseSplit（旧 light.diffuseFractionMode），缺字段 = erbs（原引擎缺字段为 fixed，有意的默认变化）。

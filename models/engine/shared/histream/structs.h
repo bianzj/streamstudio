@@ -29,6 +29,8 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <array>
+#include <optional>
 #include <string>
 #include <vector>
 #include <map>
@@ -636,6 +638,8 @@ struct PrimEntity
     std::vector<int> microwaveKinds;
     // A vegetation OBJ may contain both foliage and woody meshes.
     std::vector<Type> types;
+    // Type::BUILDING also represents vehicles, ships and people.
+    bool ordinaryBuilding{false};
 };
 
 
@@ -756,6 +760,9 @@ struct PropertyXml{
 };
 
 
+// Host only: method-2 soil column in the GPU history buffer's Celsius units.
+using VoxelInitialSoilProfile = std::optional<std::array<float, TLAST_STRIDE>>;
+
 // 结构：气象输入：元数据、气象文件路径、起止时间节点。
 struct MeteoXml
 {
@@ -764,6 +771,7 @@ struct MeteoXml
     //std::vector<Meteo> meteos;
     int startTimeNode{0};
     int endTimeNode{1};
+    VoxelInitialSoilProfile initialSoilProfileC;
 };
 
 // 结构：入射光谱文件：rinfile 为太阳直射光谱 Esun、rlifile 为天空散射光谱 Esky（见 fileio.cpp）。

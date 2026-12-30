@@ -60,6 +60,7 @@ import { listProjectRuns, ownedRun, projectHistoryScope, projectRunProducts, sce
 import { pruneRunsInBackground, publishRunManifest, RUN_KINDS, SCENE_RUN_KIND, SCENE_RUN_KINDS, setRunPinned } from './server/run-retention.mjs'
 import { renameSyncRetry } from './server/fs-retry.mjs'
 import { backendFallbackWarning, createBackendTracker } from './server/engine-backend.mjs'
+import { summarizeCarbonWater } from './server/carbon-water.mjs'
 import { mapStreamScenePaths } from './server/stream/config.mjs'
 import { BINARY_RESULT_TYPE, ByteLru, encodeBinaryResult, fileStamp, resultCacheBudgets } from './server/result-cache.mjs'
 import { createRasterTools } from './server/stream/rasters.mjs'
@@ -575,7 +576,8 @@ function encodeResultPayload(result, binary) {
 }
 
 // 结果读取分发（在后台线程执行）：按 kind 选择 ENVI/风场 TIFF/TIFF/面元/过程结果读取器。
-function produceResult(kind, path, band) {
+function produceResult(kind, path, band, { bands, maximumSide } = {}) {
+  if (kind === 'frame') return readTiffFrame(path, bands, maximumSide)
   if (kind === 'envi') return readEnvi(path, band)
   if (kind === 'wind') return readWindTiff(path)
   if (kind === 'tiff') return readTiff(path, band)
@@ -4410,6 +4412,32 @@ function readTiffBands(path, bands = [0]) {
   } finally { decoder.close() }
 }
 
+// 动态视频用：读取一帧影像若干波段的原始浮点值（不拉伸），最长边超过 maximumSide 时按整数倍做面积平均（跳过 NoData）。
+// bands 为空时只返回尺寸和波段名。输出 values 与 bands 顺序一致，每个波段一个 Float32Array。
+function readTiffFrame(path, bands = [], maximumSide = 1280) {
+  const source = readTiffBands(path, bands)
+  const factor = Math.max(1, Math.ceil(Math.max(source.width, source.height) / Math.max(1, maximumSide)))
+  const width = Math.ceil(source.width / factor), height = Math.ceil(source.height / factor)
+  const values = bands.map((band) => {
+    const input = source.values.get(band)
+    if (!input) throw new Error(`影像没有第 ${band + 1} 个波段`)
+    if (factor === 1) return input
+    const output = new Float32Array(width * height)
+    for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) {
+      let sum = 0, count = 0
+      for (let sy = y * factor; sy < Math.min(source.height, (y + 1) * factor); sy += 1) {
+        for (let sx = x * factor; sx < Math.min(source.width, (x + 1) * factor); sx += 1) {
+          const value = input[sy * source.width + sx]
+          if (Number.isFinite(value)) { sum += value; count += 1 }
+        }
+      }
+      output[y * width + x] = count ? sum / count : NaN
+    }
+    return output
+  })
+  return { kind: 'frame', width, height, sourceWidth: source.width, sourceHeight: source.height, bands: source.bands, bandNames: source.bandNames, values }
+}
+
 // 波段名来源：ImageDescription 中的 `band names/image bands/metrics: {…}` 列表（writeFloatTiff 写入），
 // 否则 3 波段 RGB 用红/绿/蓝，其余用“波段 n”。
 function tiffBandNames(tagValue, samples, photometric) {
@@ -6010,6 +6038,20 @@ async function api(request, response, url) {
       return json(response, 400, { error: error.message })
     }
   }
+  // 水循环 / 碳循环面板：汇总一次运行的逐节点水量与叶片碳通量诊断（只读，见 server/carbon-water.mjs）。
+  if (request.method === 'POST' && url.pathname === '/api/results/carbon-water') {
+    try {
+      const data = await body(request)
+      const directory = resolveAsset(data.path)
+      const running = child?.sceneRun?.outputDir ? normalizeHostPath(child.sceneRun.outputDir) : ''
+      if (!running || !sameResolvedPath(directory, running)) {
+        if (!resultDirectoryAllowed(directory)) throw new Error('只能读取当前工程输出目录或已识别运行目录中的结果')
+      }
+      return json(response, 200, toJsonBytes(await heavyTasks.run('carbon-water', { path: directory, exclude: running })))
+    } catch (error) {
+      return json(response, 400, { error: error.message })
+    }
+  }
   // 读取一个结果文件，按扩展名分派：
   //   .hdr → ENVI；.tif/.tiff → TIFF（fluid_wind_ 开头的按风场读取）；
   //   面元结果 .json → facet；过程结果 .json → process（依赖多个文件）；
@@ -6049,6 +6091,21 @@ async function api(request, response, url) {
             ? { observation: resultObservationContext(path) } : {}) })
       }
       return json(response, 200, { kind: 'file', path: windowsPath(path) })
+    } catch (error) {
+      return json(response, 400, { error: error.message })
+    }
+  }
+  // 动态视频：读取一帧影像若干波段的原始数值（见 readTiffFrame），路径限制与 /api/results/read 相同。
+  if (request.method === 'POST' && url.pathname === '/api/results/frame') {
+    try {
+      const data = await body(request)
+      const path = resolveAsset(data.path)
+      if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`找不到模拟结果：${path}`)
+      if (!resultFilePathAllowed(path)) throw new Error('只能读取当前工程输出目录或已识别运行目录中的结果文件')
+      if (!['.tif', '.tiff'].includes(extname(path).toLowerCase())) throw new Error('动态视频仅支持 TIFF 图像')
+      const bands = [...new Set((Array.isArray(data.bands) ? data.bands : []).map(Number).filter((band) => Number.isInteger(band) && band >= 0))].slice(0, 8)
+      const maximumSide = Math.max(64, Math.min(2048, Math.floor(Number(data.maximumSide)) || 1280))
+      return await sendCachedResult(request, response, [path], `frame:${bands.join(',')}:${maximumSide}`, { kind: 'frame', path, bands, maximumSide })
     } catch (error) {
       return json(response, 400, { error: error.message })
     }
@@ -6115,7 +6172,7 @@ const HEAVY_TASKS = {
     return jsonPayload(products ? { products: projectRunProducts(scope, data.outputDir, deps) } : { runs: listProjectRuns(scope, deps) })
   },
   'parse-json': ({ bytes }) => JSON.parse(receivedBytes(bytes).toString('utf8') || '{}'),
-  'result-read': ({ kind, path, band, binary }) => encodeResultPayload(produceResult(kind, path, band), binary),
+  'result-read': ({ kind, path, band, binary, bands, maximumSide }) => encodeResultPayload(produceResult(kind, path, band, { bands, maximumSide }), binary),
   'result-image': ({ path, mimeType }) => jsonPayload({ kind: 'image', path: windowsPath(path), mimeType, data: readFileSync(path).toString('base64') }),
   'results-change': ({ firstPath, secondPath, band, maxScatterPoints }) => jsonPayload(compareTiffResults(firstPath, secondPath, band, maxScatterPoints)),
   'project-read': ({ path }) => jsonPayload({ path: windowsPath(path), content: readFileSync(path, 'utf8') }),
@@ -6135,6 +6192,10 @@ const HEAVY_TASKS = {
   'stream-class-stats': ({ outputDir, typeFile, typeBand, bands }) => jsonPayload(rasterTools().classStatistics(outputDir, typeFile, typeBand, bands)),
   'run-preflight': ({ input, project, mode }) => jsonPayload(runPreflight(input, project, mode)),
   'results-list': ({ path }) => jsonPayload(listResults(path)),
+  'carbon-water': ({ path, exclude }) => {
+    const summary = summarizeCarbonWater(path, { exclude })
+    return jsonPayload({ ...summary, directory: windowsPath(summary.directory) })
+  },
   'runtime-scene': ({ input, project, baseDir, engineMode, resultFile }) => {
     const { cleanup, ...prepared } = prepareRuntimeSceneProject(input, project, {
       engineMode,

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -215,7 +216,7 @@ std::vector<float> readReflectanceSpectrumFile(const std::filesystem::path& file
 {
     std::ifstream input(file);
     if (!input) throw std::runtime_error("无法读取反射率光谱文件：" + displayPath(file));
-    std::vector<std::pair<double, double>> points;
+    std::vector<std::vector<double>> rows;
     std::string line;
     while (std::getline(input, line)) {
         const auto pos = line.find_first_not_of(" \t\r\n");
@@ -224,11 +225,23 @@ std::vector<float> readReflectanceSpectrumFile(const std::filesystem::path& file
         std::replace(line.begin(), line.end(), '\t', ' ');
         std::replace(line.begin(), line.end(), ';', ' ');
         std::istringstream stream(line);
-        double wl = 0.0, refl = 0.0;
-        if (stream >> wl >> refl) {
-            if (std::isfinite(wl) && std::isfinite(refl) && wl > 0.0) points.emplace_back(wl, refl);
-        }
+        std::vector<double> values;
+        for (double value = 0.0; stream >> value;) values.push_back(value);
+        if (values.size() >= 2) rows.push_back(std::move(values));
     }
+    // 2026-12-26：波谱库（assets/spectral-library）按行存：第 1 行波长、第 2 行反射率、第 3 行可选透射率。
+    // 原来一律按两列读，这类文件每行只取前两个数，得到错误光谱且不报错。
+    const bool byRow = (rows.size() == 2 || rows.size() == 3) && rows[0].size() >= 3 && rows[1].size() == rows[0].size() &&
+        rows[0].front() > 0.0 && std::adjacent_find(rows[0].begin(), rows[0].end(), std::greater_equal<double>()) == rows[0].end();
+    std::vector<std::pair<double, double>> points;
+    const auto add = [&](double wl, double refl) {
+        if (!std::isfinite(wl) || !std::isfinite(refl) || wl <= 0.0) return;
+        // 明显超出 0–1（百分数或格式不对）时报错，由调用方警告并回退，不再静默截断成 1。
+        if (refl > 1.5) throw std::runtime_error("反射率光谱文件的反射率须为 0–1：" + displayPath(file));
+        points.emplace_back(wl, refl);
+    };
+    if (byRow) for (size_t k = 0; k < rows[0].size(); ++k) add(rows[0][k], rows[1][k]);
+    else for (const auto& row : rows) add(row[0], row[1]);
     if (points.size() < 2) throw std::runtime_error("反射率光谱文件有效点少于 2 个：" + displayPath(file));
     return interpolateAnchors(points);
 }

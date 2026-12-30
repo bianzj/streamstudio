@@ -1906,6 +1906,7 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
     // 步骤 3：为每个非空属性网格登记 PrimMesh 与 MeshLink（光谱必填；热/冠层/生化属性可选，
     // 水体不设冠层；生化属性表按类型取叶片、水或土壤）。
     std::vector<int> meshIdByProperty(propertyMeshCount, -1);
+    std::vector<bool> buildingSurface(propertyMeshCount, false);
     int addedMeshCount = 0;
     for (const size_t meshIndex : activeMeshIndices) {
         PrimMesh mesh = propertyMeshes[meshIndex];
@@ -1930,6 +1931,14 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             link.bioId = mappedId(meshio->soilsetNames, entity.propNames, meshIndex, "soil property");
         }
         link.type = static_cast<int>(meshType);
+        // BUILDING 也用于人、车、船和木质。只处理原始建筑对象的普通实体材质，
+        // 不把异质体元或未知材质回退的 0 号表项当作普通建筑。
+        buildingSurface[meshIndex] = !mixAccumulator && entity.ordinaryBuilding
+            && meshType == Type::BUILDING && propertyOpaque[meshIndex]
+            && meshIndex < entity.propNames.size()
+            && meshio->soilsetNames.count(entity.propNames[meshIndex]) != 0
+            && link.bioId >= 0 && static_cast<size_t>(link.bioId) < meshio->soilsets.size()
+            && meshio->soilsets[link.bioId].thermalClass == 0;
         meshio->meshLinks.emplace_back(link);
         ++addedMeshCount;
     }
@@ -2054,6 +2063,12 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
         size_t insertedForPlacement = 0;
         size_t overlappedForPlacement = 0;
         size_t clippedForPlacement = 0;
+        size_t roofOverWall = 0;
+        // A rim cell can store only the roof state. Keep its wall strip for the
+        // contiguous wall immediately below, independent of mesh insertion order.
+        struct RimStrip { glm::ivec3 cell; int instance; glm::vec3 normal; float area; };
+        std::vector<RimStrip> rimStrips;
+        constexpr float roofThreshold = 0.7071f;
         const size_t voxelMeshCount = legacyBuildingFaces ? 1U : propertyMeshCount;
         for (size_t meshIndex = 0; meshIndex < voxelMeshCount; ++meshIndex) {
             if (meshIdByProperty[meshIndex] < 0
@@ -2192,7 +2207,24 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             // 4d：把选中的世界格写入体元场景。越出场景范围的格计入 clipped 并跳过。
             //     leafDensity 随实例缩放 k 除以 k（面元面积 ×k²，分布到 k³ 个世界格）；
             //     格子尚无体元则新建 VoxelLink（法向仅不透明网格有，地面法向不允许朝下），
-            //     已被占用则只累加叶面积密度（先写入者的类型保持不变）。
+            //     重叠时累加叶面积密度，除同一放置点的普通建筑墙顶交界外保留首个归属。
+            const bool building = buildingSurface[meshIndex];
+            const auto& normals = propertyNormals[meshIndex];
+            auto worldNormal = [&](size_t localIndex) {
+                glm::vec3 normal(0.0f);
+                if (reprojection) normal = reprojection->normals[localIndex];
+                else if (localIndex < normals.size()) normal = glm::vec3(rotation * glm::vec4(normals[localIndex], 0.0f));
+                // Ground cannot face downward; such cells come from flipped winding.
+                return propertyGround[meshIndex] && normal.y < 0.0f ? -normal : normal;
+            };
+            // 记录最终归属表面的裁剪面积（以一个格面为单位），与植被密度开关无关。
+            // 缩放实例沿用逆映射的面积密度近似；非建筑格留 0，不改变 GPU 布局。
+            auto buildingArea = [&](size_t localIndex) {
+                return localIndex < leafDensities.size()
+                    ? leafDensities[localIndex] * modelio->stepsize_surface / std::max(scaleValue, 1.0e-6f)
+                    : 0.0f;
+            };
+            auto& areas = voxelio->buildingFaceAreas;
             for (const auto& pick : picks) {
                 const glm::ivec3 cell = pick.first;
                 const size_t localIndex = pick.second;
@@ -2238,21 +2270,40 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
                     link.isValid = 1;
                     link.leafDensity = leafDensity;
                     link.hexId = -1;
-                    const std::vector<glm::vec3>& normals = propertyNormals[meshIndex];
-                    if (propertyOpaque[meshIndex]) {
-                        if (reprojection) link.normal = reprojection->normals[localIndex];
-                        else if (localIndex < normals.size()) link.normal = glm::vec3(rotation * glm::vec4(normals[localIndex], 0.0f));
-                        // Ground cannot face downward; such cells come from flipped winding.
-                        if (propertyGround[meshIndex] && link.normal.y < 0.0f) link.normal = -link.normal;
-                    }
+                    if (propertyOpaque[meshIndex]) link.normal = worldNormal(localIndex);
                     voxelio->voxellinks.emplace_back(link);
+                    if (building) {
+                        if (areas.size() <= size_t(firstLink)) areas.resize(size_t(firstLink) + 1, 0.0f);
+                        areas[firstLink] = buildingArea(localIndex);
+                    }
                     linkIndices.push_back(voxelCount++);
                     ++insertedForPlacement;
                 } else {
                     ++overlappedForPlacement;
-                    // DEFERRED[低] 物理: 重叠格保留先写入者的 instanceId/类型，仅累加 leafDensity；若先写入的是建筑/土壤（不透明体元）而后来的是植被，叶面积被加到不透明体元上，若反之则植被体元吞掉建筑表面；不同类型重叠只计数不告警；建议：按类型优先级（不透明优先）决定归属，或在类型冲突时告警。
-                    if (existingIndex < static_cast<int>(voxelio->voxellinks.size()))
-                        voxelio->voxellinks[existingIndex].leafDensity += leafDensity;
+                    // DEFERRED[低] 物理: 不同类型（如植被和建筑）重叠时仍由先写入者决定类型，
+                    // 仅累加 leafDensity，不能表达两类表面；可另行告警或采用混合模型。
+                    if (existingIndex < static_cast<int>(voxelio->voxellinks.size())) {
+                        auto& existing = voxelio->voxellinks[existingIndex];
+                        existing.leafDensity += leafDensity;
+                        // 本放置点的实例按 activeMeshIndices 连续登记。明确的屋面优先于墙和未知法向。
+                        const int localInstance = existing.instanceId - instanceCount;
+                        if (building && localInstance >= 0 && localInstance < addedInstanceCount
+                            && buildingSurface[activeMeshIndices[localInstance]] && size_t(existingIndex) < areas.size()) {
+                            const glm::vec3 normal = worldNormal(localIndex);
+                            const bool oldRoof = std::abs(existing.normal.y) >= roofThreshold;
+                            const bool newRoof = std::abs(normal.y) >= roofThreshold;
+                            if (!oldRoof && newRoof) {
+                                if (glm::length(existing.normal) > 0.5f)
+                                    rimStrips.push_back({voxelId, existing.instanceId, existing.normal, areas[existingIndex]});
+                                existing.instanceId = instanceIdByProperty[meshIndex];
+                                existing.normal = normal;
+                                areas[existingIndex] = buildingArea(localIndex);
+                                ++roofOverWall;
+                            } else if (oldRoof && !newRoof && glm::length(normal) > 0.5f) {
+                                rimStrips.push_back({voxelId, instanceIdByProperty[meshIndex], normal, buildingArea(localIndex)});
+                            }
+                        }
+                    }
                     if (mixAccumulator) {
                         const auto found = mixAccumulator->cells.find(worldCoord);
                         if (found != mixAccumulator->cells.end()) {
@@ -2270,12 +2321,26 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             }
         }
 
+        size_t attached = 0;
+        for (const auto& strip : rimStrips) {
+            const auto& p = strip.cell;
+            if (p.y <= 0) continue;
+            const int below = accessor.getValue(nanovdb::Coord(p.x, p.y - 1, p.z));
+            if (size_t(below) >= voxelio->buildingFaceAreas.size()) continue;
+            const auto& wall = voxelio->voxellinks[below];
+            if (wall.instanceId != strip.instance || std::abs(wall.normal.y) >= roofThreshold
+                || glm::dot(wall.normal, strip.normal) < 0.95f) continue;
+            voxelio->buildingFaceAreas[below] += strip.area;
+            ++attached;
+        }
         instanceCount += addedInstanceCount;
         std::cout << "OBJ placement " << placementIndex
                   << " terrain-height=" << terrainHeight * modelio->stepsize_surface
                   << "m inserted=" << insertedForPlacement
                   << " mesh-overlap=" << overlappedForPlacement
-                  << " clipped=" << clippedForPlacement << std::endl;
+                  << " clipped=" << clippedForPlacement
+                  << " roof-over-wall=" << roofOverWall
+                  << " wall-rim-attached=" << attached << '/' << rimStrips.size() << std::endl;
     }
 
     // World-aligned proxies of the rotated/scaled placements (see above).

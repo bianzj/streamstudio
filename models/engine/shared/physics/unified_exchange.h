@@ -246,7 +246,7 @@ enum class SoilBottomBoundary : int { zeroFlux = 0, fixedTemperature = 1 };     
 enum class SoilResistanceMethod : int { constant = 0, sellers = 1 };                      // #8（= 材质 rssMethod）
 enum class SoilThermalMethod : int { constant = 0, johansen = 1 };                        // #9（= 材质 thermalMethod）
 enum class SoilHeatMethod : int { direct = 0, surface = 1, depth = 2 };                   // #10（= soilTemperatureMethod）
-enum class PhotosynthesisModel : int { collatz = 0, md12 = 1 };                           // #11（= vegetationTemperatureMethod）
+enum class PhotosynthesisModel : int { collatz = 0, md12 = 1, cb6f = 2 };                           // #11（= vegetationTemperatureMethod）
 enum class DiffuseSplit : int { fixed = 0, erbs = 1 };                                    // #12（= shortwave_split::kMode*）
 enum class SoilEmissivityModel : int { hapke = 0, constant = 1 };                         // #13
 // #15（2026-12-20，FLUXNET 205 站 2000–2014 验证）：土壤水分胁迫 β(θ) 作用的对象。vcmaxG0（推荐）：β 同时乘 Vcmax 与
@@ -337,7 +337,7 @@ template <> struct OptionTraits<SoilHeatMethod> {
 template <> struct OptionTraits<PhotosynthesisModel> {
     static constexpr const char* key = "photosynthesisModel";
     static constexpr OptionEntry<PhotosynthesisModel> names[] = {
-        {"collatz", PhotosynthesisModel::collatz}, {"md12", PhotosynthesisModel::md12}, {nullptr, PhotosynthesisModel::collatz}};
+        {"collatz", PhotosynthesisModel::collatz}, {"md12", PhotosynthesisModel::md12}, {"cb6f", PhotosynthesisModel::cb6f}, {nullptr, PhotosynthesisModel::collatz}};
     // fe/ve 旧键 vegetationTemperatureMethod：0 = collatz，1 = md12。
     static constexpr OptionEntry<PhotosynthesisModel> aliases[] = {
         {"0", PhotosynthesisModel::collatz}, {"1", PhotosynthesisModel::md12}, {nullptr, PhotosynthesisModel::collatz}};

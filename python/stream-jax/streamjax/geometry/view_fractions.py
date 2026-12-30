@@ -52,7 +52,9 @@ def _two_layer_sunlit(lai, sun_depth, view_depth, log_joint, s):
     max_depth = -jnp.log(gap_floor)
     sun_depth = jnp.minimum(sun_depth, max_depth)
     view_depth = jnp.minimum(view_depth, max_depth)
-    log_joint = jnp.maximum(log_joint, jnp.log(s["param.geometry.joint_gap_floor"]))
+    joint_floor = jnp.maximum(jnp.asarray(s["param.geometry.joint_gap_floor"], dtype=log_joint.dtype),
+                              jnp.finfo(log_joint.dtype).tiny)
+    log_joint = jnp.maximum(log_joint, jnp.log(joint_floor))
     overlap_depth = jnp.clip(log_joint + sun_depth + view_depth, 0.0, jnp.minimum(view_depth, sun_depth))
     index = s["param.geometry.two_layer_index_offset"] - s["param.geometry.two_layer_index_slope"] * lai
     index = jnp.maximum(index, s["param.geometry.two_layer_index_min"])

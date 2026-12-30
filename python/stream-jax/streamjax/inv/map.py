@@ -237,6 +237,7 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
     def local_system(control):
         prediction, jacobian, model_valid = model(control)
         hessian = background_precision + jacobian.T @ apply_precision(jacobian)
+        hessian = 0.5 * (hessian + hessian.T)
         posterior, positive = _precision(hessian, active, s)
         return prediction, jacobian, model_valid, hessian, posterior, positive
 
@@ -261,7 +262,9 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
                         candidate = jnp.clip(control + fractions[i] * change, low, high)
                         candidate_cost = objective(candidate, predict(candidate))
                         finite = jnp.isfinite(candidate_cost)
-                        allowance = s["tol.map_cost_decrease"] * (1.0 + jnp.abs(cost))
+                        tol_cost = jnp.maximum(jnp.asarray(s["tol.map_cost_decrease"], dtype=cost.dtype),
+                                               16.0 * jnp.finfo(cost.dtype).eps)
+                        allowance = tol_cost * (1.0 + jnp.abs(cost))
                         better = finite & (candidate_cost < cost - jnp.where(small, 0., allowance))
                         return (jnp.where(better, candidate, current), jnp.where(better, candidate_cost, cost),
                                 better, evaluated | finite)

@@ -318,6 +318,7 @@ struct VoxelRaa
 {
 	float raa;
 	int urbanSurface;
+	float urbanArea;
 };
 
 struct VoxelRss
@@ -477,6 +478,11 @@ struct SoilSet
     // 2026-12-08 公式统一（规范 §1.14、§1.16）：1 = Sellers rss / Johansen 热物性（缺省），0 = 材质常数（constant）。
     int rssMethod;
     int thermalMethod;
+    int wallCells;
+    float wallIndoorC;
+    float wallIndoorG;
+    float wallConductance[60];
+    float wallCapacity[60];
 
     //BSMParam bsm;
 };

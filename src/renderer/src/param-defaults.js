@@ -109,12 +109,50 @@ export const METHOD_OPTIONS = Object.freeze({
   soilResistanceMethod: Object.freeze({ values: Object.freeze(['sellers', 'constant']), ui: Object.freeze(['sellers', 'constant']) }), // #8
   soilThermalMethod: Object.freeze({ values: Object.freeze(['johansen', 'constant']), ui: Object.freeze(['johansen', 'constant']) }),  // #9
   soilHeatMethod: Object.freeze({ values: Object.freeze(['surface', 'depth', 'direct']), ui: Object.freeze(['surface', 'depth']) }),   // #10
-  photosynthesisModel: Object.freeze({ values: Object.freeze(['collatz', 'md12']), ui: Object.freeze(['collatz', 'md12']) }),         // #11
+  // #11：md12 只有三维引擎实现，cb6f（2026-12-27，Johnson & Berry 2021）只有 STREAM 实现；两边界面各列什么见 PHOTOSYNTHESIS_CHOICES。
+  photosynthesisModel: Object.freeze({ values: Object.freeze(['collatz', 'md12', 'cb6f']), ui: Object.freeze(['collatz', 'md12', 'cb6f']) }),
   diffuseSplit: Object.freeze({ values: Object.freeze(['erbs', 'fixed']), ui: Object.freeze(['erbs', 'fixed']) }),                    // #12
   soilEmissivityModel: Object.freeze({ values: Object.freeze(['hapke', 'constant']), ui: Object.freeze(['hapke', 'constant']) }),      // #13
   // #15（2026-12-20）：土壤水分胁迫作用对象。vcmaxG0 推荐（β 同时乘 Vcmax 与 g0）；vcmax 为原做法，隐藏（只在配置里）。
-  leafStressTarget: Object.freeze({ values: Object.freeze(['vcmaxG0', 'vcmax']), ui: Object.freeze(['vcmaxG0']) })
+  leafStressTarget: Object.freeze({ values: Object.freeze(['vcmaxG0', 'vcmax']), ui: Object.freeze(['vcmaxG0']) }),
+  // 2026-12-24：VoxelEB 土壤水柱（configuration.scene.soilWater）的方法，取值与 voxeleb/cpu_water_input.h 相同。
+  infiltration: Object.freeze({ values: Object.freeze(['green-ampt', 'constant']), ui: Object.freeze(['green-ampt', 'constant']) }),
+  percolation: Object.freeze({ values: Object.freeze(['campbell', 'capped']), ui: Object.freeze(['campbell', 'capped']) }),
+  lateralFlow: Object.freeze({ values: Object.freeze(['routing', 'none']), ui: Object.freeze(['routing', 'none']) }),
+  ponding: Object.freeze({ values: Object.freeze(['fill-spill', 'none']), ui: Object.freeze(['fill-spill', 'none']) }),
+  boundary: Object.freeze({ values: Object.freeze(['open', 'closed']), ui: Object.freeze(['open', 'closed']) }),
+  interception: Object.freeze({ values: Object.freeze(['bucket', 'none']), ui: Object.freeze(['bucket', 'none']) }),
+  wetCanopy: Object.freeze({ values: Object.freeze(['deardorff', 'none']), ui: Object.freeze(['deardorff', 'none']) }),
+  overlandFlow: Object.freeze({ values: Object.freeze(['kinematic', 'instant']), ui: Object.freeze(['kinematic']) }),
+  soilSpectrum: Object.freeze({ values: Object.freeze(['per-column', 'field-mean']), ui: Object.freeze(['per-column']) })
 })
+// 土壤水柱的方法键（都在 configuration.scene.soilWater 下）。
+export const SOIL_WATER_METHOD_KEYS = Object.freeze(['infiltration', 'percolation', 'lateralFlow', 'ponding', 'boundary',
+  'overlandFlow', 'interception', 'wetCanopy', 'soilSpectrum'])
+// 土壤水柱数值参数：[引擎缺省, 下限, 上限]，与 cpu_water_column.h / cpu_water_input.h 相同。工程没写的键由引擎取缺省。
+//   saturatedConductivityMmDay 与 lateralConductivityMmDay 的缺省跟随其他键，记为 null。
+export const SOIL_WATER_NUMBERS = Object.freeze({
+  rootDepthM: Object.freeze([1.0, 0.001, 100]),
+  wiltingPoint: Object.freeze([0.10, 0, 1]),
+  fieldCapacity: Object.freeze([0.32, 0, 1]),
+  saturation: Object.freeze([0.43, 0.01, 1]),
+  infiltrationMmDay: Object.freeze([100, 0, 1e6]),
+  drainageMmDay: Object.freeze([100, 0, 1e6]),
+  saturatedConductivityMmDay: Object.freeze([null, 0, 1e6]),
+  wettingFrontSuctionMm: Object.freeze([110, 0, 1e5]),
+  campbellB: Object.freeze([5.39, 1, 30]),
+  lateralConductivityMmDay: Object.freeze([null, 0, 1e6]),
+  stressCriticalWetness: Object.freeze([0.6, 0, 1]),
+  stressWiltingWetness: Object.freeze([0.2, 0, 1]),
+  interceptionPerLai: Object.freeze([0.2, 0, 10]),
+  depressionStorageMm: Object.freeze([2, 0, 1000]),
+  pondSpectrumMm: Object.freeze([1, 0, 1000]),
+  manningN: Object.freeze([0.1, 0.005, 2]),
+  soilSpectrumStep: Object.freeze([0.01, 0.001, 0.1])
+})
+export const SOIL_WATER_THICKNESS = Object.freeze([0.10, 0.90, 2.00])
+// 光合模型下拉在两类引擎里的可选值（推荐在前）。
+export const PHOTOSYNTHESIS_CHOICES = Object.freeze({ scene: Object.freeze(['collatz', 'md12']), stream: Object.freeze(['collatz', 'cb6f']) })
 // 方法键的推荐（默认）值：values 的第一个。
 export const methodDefault = (key) => METHOD_OPTIONS[key].values[0]
 

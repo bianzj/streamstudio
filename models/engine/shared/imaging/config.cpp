@@ -291,6 +291,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     config.vcmax = inputField(surface, "vcmax");
     config.canopyHeight = inputField(surface, "vegetationHeight");  // 不叫 canopyHeight：那是旧树冠三元组的键
     config.soilEmissivityField = inputField(surface, "soilEmissivity");  // 2026-12-20：逐像元土壤干端发射率（如 ASTER GED 底图）
+    config.soilAlbedoField = inputField(surface, "soilAlbedo");  // 2026-12-26：逐像元干土短波反照率（如 HR-GACD 底图）
     // 2026-12-08：用户地类参数 classTable：字符串（文件路径）或 {file, entries}。文件不存在等问题不在这里报错，
     // 由 loadClassTable 写 warning 并沿用内置值（健壮优先）。
     const auto classTable = root.GetObj("classTable");
@@ -1272,11 +1273,18 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         }
         if (config.soilBottomBoundary == ue::SoilBottomBoundary::fixedTemperature && config.soilHeatMethod != SoilHeatMethod::Depth)
             config.optionWarnings.push_back("temperature.energy.soilBottomBoundary = fixedTemperature 只对 soilHeatMethod = depth 有效，本次不起作用");
-        // 2026-12-09 方法选项（决定 #11）：photosynthesisModel = collatz（推荐）| md12。STREAM 只有 Collatz（SCOPE biochemical）实现，
-        // md12 按 collatz 计算并警告（不新增实现）。
-        if (readMethodOption<ue::PhotosynthesisModel>(energy, config) == ue::PhotosynthesisModel::md12)
+        // 2026-12-09 方法选项（决定 #11）：photosynthesisModel = collatz（推荐）| cb6f（备选，2026-12-27）| md12。
+        // cb6f：Johnson & Berry (2021)，只替换 C3 叶片的光限制速率；md12 在 STREAM 没有实现，按 collatz 计算并警告。
+        config.photosynthesisModel = readMethodOption<ue::PhotosynthesisModel>(energy, config);
+        if (config.photosynthesisModel == ue::PhotosynthesisModel::md12) {
             config.optionWarnings.push_back("temperature.energy.photosynthesisModel = md12：STREAM 没有 MD12 光合模型的实现，已按 collatz 计算");
-        config.photosynthesisModel = ue::PhotosynthesisModel::collatz;
+            config.photosynthesisModel = ue::PhotosynthesisModel::collatz;
+        }
+        config.cb6fVqmaxRatio = numberOr(energy, "cb6fVqmaxRatio", 3.5, "temperature.energy.cb6fVqmaxRatio");
+        if (!(config.cb6fVqmaxRatio > 0.1 && config.cb6fVqmaxRatio < 50.0)) {
+            config.optionWarnings.push_back("temperature.energy.cb6fVqmaxRatio 须在 0.1–50 之间，已按 3.5 计算");
+            config.cb6fVqmaxRatio = 3.5;
+        }
         // maxAerodynamicResistance <= 0 deliberately means "no cap" (energy.cpp resistanceCap).
         if (!std::isfinite(config.maxAerodynamicResistance))
             throw std::runtime_error("maxAerodynamicResistance 须为数值（<=0 表示不限幅）");

@@ -47,6 +47,8 @@
 #include "../functions.glsl"
 #include "../nanovdb_info.glsl"
 #include "fluid_coupling.glsl"
+#define WALL_SLOPE_ONLY
+#include "building_wall.glsl"
 
 // 光谱材质表中的下标约定：每种材质占 NUM_BAND(2002) 个条目，NUM_VNIR(2001) 为热红外之前
 // 最后一个条目的偏移，这里借它读取热红外波段的 reflectance/transmittance 以求发射率（待核对）。
@@ -202,10 +204,11 @@ void main()
     // internal heat source heats the plate there, or the surface balance
     // below when the hull stays a semi-infinite solid.
     const bool shipPlate = typeId == TYPE_BUILDING && shipPlateOn(bioId);
+    const bool wall = typeId == TYPE_BUILDING && soilSets[bioId].wallCells > 0;
     const float shipInternalSource = (typeId == TYPE_BUILDING && !shipPlate)
         ? soilSets[bioId].internalHeatFlux : 0.0;
     if((typeId == TYPE_SOIL || typeId == TYPE_BUILDING) &&
-       !shipPlate && soilSets[bioId].method == 0)
+       !shipPlate && !wall && soilSets[bioId].method == 0)
     {
         Gsunlit = netSunlitRad * GST;
         Gshaded = netShadedRad * GST;
@@ -350,7 +353,9 @@ void main()
     float radiativeScale = 1.0;
     if(typeId == TYPE_SOIL || typeId == TYPE_BUILDING)
     {
-        if(shipPlate)
+        if (wall)
+            storageDerivative = buildingWallResponse(bufferId, bioId, ubom.meteo.dtime).z;
+        else if(shipPlate)
         {
             float plateOld[TLASTNUM], plateE[TLASTNUM], plateH[TLASTNUM];
             for(int kdepth = 0; kdepth < TLASTNUM; kdepth++) plateOld[kdepth] = 0.0;
@@ -550,12 +555,12 @@ void main()
         else
             atomicAdd(ebState.urbanWall[bin], 1, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
         // 2026-12-08 公式统一（规范 §1.7）：各面自己的换热系数 g（路面 ρcp/ra_road，墙 DOE-2(ΔT 对街谷空气, U_can)），
-        // 主机按 Σ g(T − Ta) 与 Σ g 闭合街谷气温：urbanTemperature = Σ g·(T − Ta)，0.1 W m-2；
-        // urbanHeat = Σ g，0.01 W m-2 K-1（原为 T − Ta 的和与统一墙/路系数下的显热，Masson w* 已删除）。
+        // 仅街谷闭合按 Σ A·g(T − Ta) 与 Σ A·g 聚合。A 以水平格面为单位，路面为 1；不缩放局地通量。
         float slope;
         float g = urbanSurface == 1 ? fluidParameters.urbanExchange.y
             : voxelDoe2Coefficient(bufferId, bioId, fluidParameters.urbanWinds.x,
                                    surfaceTemperature - fluidParameters.urbanExchange.w, slope);
+        g *= voxelRaas[bufferId].urbanArea;
         float weighted = g * offset;
         if (!(isnan(weighted) || isinf(weighted) || isnan(g) || isinf(g))) {
             atomicAdd(ebState.urbanTemperature[bin], int(round(10.0 * clamp(weighted, -20000.0, 20000.0))), gl_ScopeDevice,

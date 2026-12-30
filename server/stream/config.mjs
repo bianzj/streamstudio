@@ -102,6 +102,8 @@ export const ENERGY_KEYS = ['scheme', 'soilHeatMethod', 'temperatureMethod', 'di
   'stabilityCorrection', 'heatRoughnessMethod', 'urbanRoughnessMethod', 'longwaveFallback', 'skyAngularModel',
   'canopyResistanceNetwork', 'soilBottomBoundary', 'deepSoilTemperature', 'soilResistanceMethod', 'soilThermalMethod',
   'photosynthesisModel', 'diffuseSplit',
+  // 2026-12-27：photosynthesisModel = cb6f 的 Vqmax25 / Vcmax25（缺省 3.5，界面不显示；超出 0.1–50 由引擎警告并取缺省）。
+  'cb6fVqmaxRatio',
   // 2026-12-20 方法选项 #15：土壤水分胁迫作用对象（vcmaxG0 推荐 | vcmax 原做法）；逐像元土壤发射率栅格走 surface.soilEmissivity。
   'leafStressTarget']
 // 2026-12-09 方法选项（决定 #8）：土壤表面阻抗方法 soilResistanceMethod（sellers 推荐 | constant），常数值仍为 soilResistance.value。
@@ -1149,6 +1151,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       ...(typeof energy.stabilityCorrection === 'boolean' ? { stabilityCorrection: energy.stabilityCorrection } : {}),
       ...Object.fromEntries(['urbanRoughnessMethod', 'longwaveFallback', 'canopyResistanceNetwork', 'soilBottomBoundary', 'photosynthesisModel', 'diffuseSplit']
         .filter((key) => METHOD_OPTIONS[key].values.includes(energy[key])).map((key) => [key, energy[key]])),
+      ...(energy.photosynthesisModel === 'cb6f' && hasNumber(energy.cb6fVqmaxRatio) ? { cb6fVqmaxRatio: Number(energy.cb6fVqmaxRatio) } : {}),
       ...(energy.soilBottomBoundary === 'fixedTemperature' && hasNumber(energy.deepSoilTemperature) ? { deepSoilTemperature: Number(energy.deepSoilTemperature) } : {}),
       // kB⁻¹ constant：工程给了值才写 heatRoughnessKb（上限 25）；没给值时由引擎按地类常数表（classes.json heatRoughnessKbConstant）取值。
       ...(energy.heatRoughnessMethod === 'constant'

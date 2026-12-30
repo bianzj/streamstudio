@@ -587,7 +587,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     // 2026-12-08 公式统一（规范 §1.3、§1.4、§1.6、§1.7）：
     //   - 场景 Deardorff w* 与场景平均显热（Yang kB⁻¹ 用）每个节点从 0 开始，随能量平衡迭代以 0.5 欠松弛更新，
     //     经 fluidParameters.unifiedExchange.x/y 传给着色器（U_eff = hypot(U, w*)，所有组分）；
-    //   - λp、λf（Macdonald）取工程 urbanAerodynamics.planAreaIndex / frontalAreaIndex，缺省 λp = 0.3、λf = λp；
+    //   - λp、λf（Macdonald）与 FacetEB 共用工程值、几何推导、缺省回退三级解析；
     //   - 城市街谷：Macdonald d/z0 + Masson U_can（urban::macdonaldExchange，与 FacetEB 同一函数），路面系数 =
     //     ρcp/ra_road（对数律 + Kanda），墙/屋面 DOE-2 的 V = U_can / 屋顶风（urbanWinds.x/y）；原 Masson 中性
     //     交换（Rowley 11.8 + 4.2U、屋面 Masson 系数、街谷局地 w*）删除。
@@ -596,11 +596,8 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     modelio->sceneConvectiveVelocity = 0.0;
     modelio->sceneSensibleHeat = 0.0;
     {
-        const double planArea = modelio->urbanCanyon.planAreaIndex > 0.0 ? modelio->urbanCanyon.planAreaIndex
-                                                                        : urban::kFallbackPlanAreaIndex;
-        const double frontalArea = modelio->urbanCanyon.frontalAreaIndex > 0.0 ? modelio->urbanCanyon.frontalAreaIndex
-                                                                              : planArea;
-        modelio->fluidParameters.unifiedExchange = {0.0f, 0.0f, static_cast<float>(planArea), static_cast<float>(frontalArea)};
+        modelio->fluidParameters.unifiedExchange = {0.0f, 0.0f, static_cast<float>(modelio->urbanIndices.plan),
+                                                    static_cast<float>(modelio->urbanIndices.frontal)};
         modelio->fluidParameters.urbanWinds = {0.0f, 0.0f, 0.0f, modelio->heatRoughnessKb};
         // 2026-12-09 方法选项（决定 #3、#6、#7）：x = urbanRoughnessMethod，y = canopyResistanceNetwork，
         // z = soilBottomBoundary（共用库编码 = GLSL UE_*），w 保留。
@@ -612,7 +609,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     const auto updateUrbanExchange = [&]() {
         if (!urbanCanyon) return;
         const double wind = stream::unified::effectiveWind(double(modelio->meteo.u), modelio->sceneConvectiveVelocity);
-        urbanExchange = urban::macdonaldExchange(modelio->urbanCanyon, -1.0, -1.0, modelio->meteo.z, wind, rhoCpAir,
+        urbanExchange = urban::macdonaldExchange(modelio->urbanCanyon, modelio->urbanIndices, modelio->meteo.z, wind, rhoCpAir,
                                                  stability ? inverseL : 0.0, airViscosity);
         modelio->fluidParameters.urbanExchange.x = 1.0f;
         modelio->fluidParameters.urbanExchange.y = static_cast<float>(urbanExchange.road);
@@ -760,7 +757,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
                 conductance += state.urbanHeat[bin];
             }
             // 2026-12-08 公式统一（规范 §1.7）：街谷气温由各面自己的系数闭合（路面 ρcp/ra_road，墙 DOE-2）：
-            // Σ g_i (T_i − T_can) = A_road·outlet·(T_can − T_a)；budget 给 Σ g_i(T_i − T_a)（0.1）与 Σ g_i（0.01）。
+            // A 以水平格面为单位；budget 给 Σ A_i g_i(T_i − T_a)（0.1）与 Σ A_i g_i（0.01）。
             const double sumG = 0.01 * double(conductance);
             const double sumGOffset = 0.1 * double(conductanceOffset);
             const float next = static_cast<float>(urban::canyonAirTemperature(urbanExchange.outlet,

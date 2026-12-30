@@ -219,15 +219,9 @@ void main()
     if(typeId == TYPE_NULL) return;
 
     // 城市表面分类（evapo/budget 用）：1 路面、2 街谷墙、3 屋面、4 行道树叶片与其下地面（参考气温为街谷空气）。
-    voxelRaas[bufferId0].urbanSurface = 0;
+    // Static wall/roof roles and their exchange areas come from initializeUrbanSurfaces.
+    if (typeId != TYPE_BUILDING) voxelRaas[bufferId0].urbanSurface = 0;
     bool urban = fluidParameters.urbanExchange.x > 0.5;
-    if (urban && typeId == TYPE_BUILDING && soilSets[meshLink.bioId].thermalClass == 0) {
-        VoxelLink link = voxelLinks[bufferId0];
-        bool roof = link.faceId == 5 || (link.faceId == 0 &&
-            (abs(link.normalY) >= 0.7071 ||
-             length(vec3(link.normalX, link.normalY, link.normalZ)) < 0.5));
-        voxelRaas[bufferId0].urbanSurface = roof ? 3 : 2;
-    }
 
     int aerotype = aeroConds[aeroId].type;
     float invL = sceneInverseObukhov(aeroConds[aeroId].L);

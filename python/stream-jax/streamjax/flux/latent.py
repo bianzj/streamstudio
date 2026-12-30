@@ -66,9 +66,11 @@ def latent_slope_engine(temperature, air_density, air_pressure, vapor_pressure, 
     """
     s = resolve(variant, settings, ("fe", "ve", "st"), "latent_slope_engine")
     if variant == "st":
-        return _latent_slope_engine_st(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s)
+        return _latent_slope_engine_st(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s,
+                                       vapor_pressure=vapor_pressure)
     if variant == "ve":
-        return _latent_slope_engine_ve(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s)
+        return _latent_slope_engine_ve(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s,
+                                       vapor_pressure=vapor_pressure)
     return _latent_slope_engine_fe(temperature, air_density, air_pressure, vapor_pressure, aero_resistance,
                                    surface_resistance, s)
 
@@ -96,12 +98,16 @@ def _latent_ve(temperature, air_density, air_pressure, vapor_pressure, aero_resi
     return air_density * lam * e_to_q * (es - vapor_pressure) / _path(aero_resistance, surface_resistance, vapor_pressure, es)
 
 
-def _latent_slope_engine_ve(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s):
+def _latent_slope_engine_ve(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s, *,
+                            vapor_pressure=None):
     """Use the VoxelEB Newton slope with its per-face resistance floor."""
     l0, l1 = _lambda_terms(s)
     lam = (l0 - l1 * (temperature - s["const.kelvin"])) * 1.0e6
     e_to_q = s["const.vapor_mass_ratio"] / air_pressure
-    resistance = jnp.maximum(s["param.aero.raa_min"], aero_resistance + jnp.maximum(0.0, surface_resistance))
+    rs = jnp.maximum(0.0, surface_resistance)
+    path = aero_resistance + rs if vapor_pressure is None else _path(aero_resistance, rs, vapor_pressure,
+                                                                     _saturation_st(temperature, s))
+    resistance = jnp.maximum(s["param.aero.raa_min"], path)
     return air_density * lam * e_to_q * jnp.maximum(0.0, _saturation_slope_engine_st(temperature, s)) / resistance
 
 
@@ -118,7 +124,8 @@ def _latent_st(temperature, air_density, air_pressure, vapor_pressure, aero_resi
     return air_density / _path(ra, rs, vapor_pressure, es) * lam * (q_surface - q_air)
 
 
-def _latent_slope_engine_st(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s):
+def _latent_slope_engine_st(temperature, air_density, air_pressure, aero_resistance, surface_resistance, s, *,
+                            vapor_pressure=None):
     """Evaluate the STREAM Newton slope at the bounded temperature."""
     t = jnp.clip(temperature, s["limit.temperature_min"], s["limit.temperature_max"])
     l0, l1 = _lambda_terms(s)
@@ -126,5 +133,5 @@ def _latent_slope_engine_st(temperature, air_density, air_pressure, aero_resista
     e_to_q = s["const.vapor_mass_ratio"] / jnp.maximum(air_pressure, s["limit.pressure_min"])
     ra = jnp.maximum(aero_resistance, s["limit.ra_min"])
     rs = jnp.maximum(surface_resistance, 0.0)
-    return air_density * lam * e_to_q * _saturation_slope_engine_st(t, s) / (ra + rs)
-
+    path = ra + rs if vapor_pressure is None else _path(ra, rs, vapor_pressure, _saturation_st(t, s))
+    return air_density * lam * e_to_q * _saturation_slope_engine_st(t, s) / path

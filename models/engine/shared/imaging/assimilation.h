@@ -40,6 +40,8 @@
 
 namespace stream {
 
+struct GroundAlbedoTables;  // ground_albedo.h
+
 // 模块：EB 背景下的控制量与求解结果。EbOutcome::gradient[k][c] = dT_k / d(控制量 c)，
 // c 依次为 土壤湿度、Vcmax、LAI；gradientValid 为 false 表示线性化不可用，分析应拒绝。
 struct EbControls { double moisture = 0, vcmax = 0, lai = 0; };
@@ -106,6 +108,8 @@ struct AssimilationInputs {
     const std::array<CanopyStructure, 256>* canopyStructures = nullptr;
     const std::map<int, RowHemisphere>* rowTables = nullptr;
     const std::array<const ConeTerrain*, 256>* coneTerrains = nullptr;
+    // 2026-12-26：逐像元干土反照率（surface.soilAlbedo）的分档光谱表，与正向成像、能量平衡共用；null = 没给。
+    const GroundAlbedoTables* groundAlbedo = nullptr;
 };
 
 // 模块：同化输出。未被分析的像元：components 保持背景值，其余分析量为 NaN。

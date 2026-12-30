@@ -13,6 +13,7 @@
 //   - 2026-12-15：Python 输出 JSON 提取、srf 校验、cca/cant 别名、统一工程像元段往返、BigTIFF 头部
 //   - 2026-12-15：工程模式协议归一、大气参数范围统一、三尺度热红外 / 有效像元判据
 //   - 2026-12-16：三维 FacetEB 反演 Sellers/Johansen 土壤方法缩放、无 Python 时分裂窗全路径引擎回退
+//   - 2026-12-26：内置外墙层序（外层→保温→结构层）与传热系数、分层土壤初温校验
 // ==========================================================================
 
 import assert from 'node:assert/strict'
@@ -33,7 +34,8 @@ import { normalizeUnified, streamProjectToUnified, unifiedToStreamScene } from '
 import { generate as checkProtocolFiles } from '../generate-engine-protocol.mjs'
 // 2026-12-15：协议归一、大气范围、三尺度判据的针对性检查。
 import { THREE_DIMENSIONAL_MODES } from '../../server/ascii-path.mjs'
-import { ATMOSPHERE_RANGES, clampAtmosphereValue } from '../../src/renderer/src/param-defaults.js'
+import { ATMOSPHERE_RANGES, clampAtmosphereValue, methodDefault, PHOTOSYNTHESIS_CHOICES } from '../../src/renderer/src/param-defaults.js'
+import { methodOptionsHtml, sceneMethodSettings, streamEnergyMethods } from '../../src/renderer/src/method-options.js'
 import { isThermalBand, isValidPixel } from '../run-multiscale-rt.mjs'
 
 export async function runUnitChecks() {
@@ -48,6 +50,24 @@ export async function runUnitChecks() {
     assert.equal(good.filter((w) => /stress(Wilting|Critical)Wetness/.test(w)).length, 0)
     const bad = store.sceneWarnings({ surface: {}, temperature: { mode: 'eb', energy: { stressWiltingWetness: 0.8, stressCriticalWetness: 0.5 } } })
     assert.ok(bad.some((w) => /stress(Wilting|Critical)Wetness/.test(w)))
+  })
+
+  // 2026-12-27：cb6f 是 STREAM 的备选，缺省仍为 collatz；三维引擎不提供，写了就回退并警告。
+  await run('photosynthesisModel cb6f option', () => {
+    assert.equal(methodDefault('photosynthesisModel'), 'collatz')
+    const warnings = []
+    assert.equal(sceneMethodSettings({ control: { photosynthesisModel: 'cb6f' } }, (w) => warnings.push(w)).control.photosynthesisModel, 'collatz')
+    assert.equal(warnings.length, 1)
+    assert.equal(sceneMethodSettings({ control: { photosynthesisModel: 'md12' } }).control.photosynthesisModel, 'md12')
+    assert.equal(streamEnergyMethods({ photosynthesisModel: 'cb6f', cb6fVqmaxRatio: 5 }).photosynthesisModel, 'cb6f')
+    assert.equal(streamEnergyMethods({}).photosynthesisModel, undefined)
+    const values = (html) => [...html.matchAll(/value="([^"]+)"/g)].map((m) => m[1])
+    assert.deepEqual(values(methodOptionsHtml('photosynthesisModel', 'collatz', {}, PHOTOSYNTHESIS_CHOICES.stream)), ['collatz', 'cb6f'])
+    assert.deepEqual(values(methodOptionsHtml('photosynthesisModel', 'collatz', {}, PHOTOSYNTHESIS_CHOICES.scene)), ['collatz', 'md12'])
+    assert.deepEqual(values(methodOptionsHtml('photosynthesisModel', 'md12', {}, PHOTOSYNTHESIS_CHOICES.stream)), ['collatz', 'cb6f', 'md12'])
+    const store = createProjectStore({ normalizeHostPath: (x) => x, windowsPath: (x) => x })
+    const known = store.sceneWarnings({ surface: {}, temperature: { mode: 'eb', energy: { photosynthesisModel: 'cb6f', cb6fVqmaxRatio: 3.5 } } })
+    assert.equal(known.filter((w) => /cb6f|photosynthesisModel/i.test(w)).length, 0)
   })
 
   await run('B2-3 observation CSV header', () => {
@@ -460,5 +480,32 @@ export async function runUnitChecks() {
     assert.equal(obs.observations[2].field, 'sensibleHeat')
   })
 
-  return { total: 17, failures }
+  // 2026-12-26：内置外墙由外到内为外层、保温、结构层、内抹灰；分层土壤初温无效时只警告。
+  await run('2026-12-26 wall layer order & soil temperature profile', () => {
+    const project = createDefaultProject({ mode: 'eFacetEB' })
+    const wall = (name) => project.configuration.materials.find((m) => m.name === name).params
+    const u = (p) => 1 / (0.04 + 0.13 + p.layers.reduce((sum, l) => sum + l.thickness / l.lambda, 0))
+    for (const [name, expected] of [['building_surface', 0.43], ['building_wall_etics', 0.43], ['building_wall_brick', 0.38]]) {
+      const p = wall(name)
+      assert.equal(p.layers.length, 4)
+      assert.ok(p.layers[1].lambda < 0.05 && p.layers[2].thickness >= 0.2 && p.layers[2].rho >= 1800)
+      assert.ok(Math.abs(p.layers.reduce((sum, l) => sum + l.thickness, 0) - p.thickness) < 1e-9)
+      assert.ok(Math.abs(u(p) - expected) < 0.005, `${name} U = ${u(p)}`)
+      assert.equal(p.indoorTemperature, 22)
+    }
+    const warned = (profile) => {
+      const copy = structuredClone(project)
+      if (profile !== undefined) copy.configuration.meteo.soilTemperatureProfile = profile
+      const normalized = normalizeProject(copy)
+      assert.deepEqual(normalized.configuration.meteo.soilTemperatureProfile, profile)
+      return validateProject(normalized).warnings.some((w) => w.includes('soilTemperatureProfile'))
+    }
+    assert.equal(warned(undefined), false)
+    assert.equal(warned([{ depth: 0.035, temperature: 256 }, { depth: 1.775, temperature: 279 }]), false)
+    assert.equal(warned([{ depth: 0.2, temperature: 256 }, { depth: 0.1, temperature: 279 }]), true)
+    assert.equal(warned([{ depth: 0.1, temperature: -17 }]), true)
+    assert.equal(warned('256'), true)
+  })
+
+  return { total: 18, failures }
 }

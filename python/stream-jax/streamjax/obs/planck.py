@@ -64,12 +64,19 @@ def inverse_planck(radiance, wavelength_nm, *, variant="st", settings=None):
 
 
 def _inverse_planck_st(radiance, wavelength_nm, s):
-    """Invert the STREAM Planck expression for positive radiance."""
+    """Invert the STREAM Planck expression for finite positive radiance."""
     wavelength_um = jnp.asarray(wavelength_nm) / 1000.0
     radiance = jnp.asarray(radiance)
-    valid = radiance > 0.0
+    valid = jnp.isfinite(radiance) & (radiance > 0.0) & jnp.isfinite(wavelength_um) & (wavelength_um > 0.0)
     safe_radiance = jnp.where(valid, radiance, jnp.ones_like(radiance))
-    temperature = s["const.planck_c2"] / (
-        wavelength_um * jnp.log1p(s["const.planck_c1"] / (safe_radiance * wavelength_um**5))
-    )
+    safe_wave = jnp.where(valid, wavelength_um, jnp.ones_like(wavelength_um))
+    log_wave5 = 5.0 * jnp.log(safe_wave)
+    log_ratio = jnp.log(s["const.planck_c1"]) - jnp.log(safe_radiance) - log_wave5
+    central = (jnp.abs(log_ratio) < 64.0) & (jnp.abs(log_wave5) < 64.0)
+    central_wave = jnp.where(central, safe_wave, 1.0)
+    central_radiance = jnp.where(central, safe_radiance, 1.0)
+    direct = jnp.log1p(s["const.planck_c1"] / (central_radiance * central_wave**5))
+    denominator = jnp.where(central, direct, jnp.logaddexp(0.0, log_ratio))
+    valid = valid & (denominator > 0.0)
+    temperature = s["const.planck_c2"] / (safe_wave * jnp.where(valid, denominator, 1.0))
     return jnp.where(valid, temperature, jnp.nan)

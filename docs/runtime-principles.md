@@ -759,7 +759,7 @@ fluid：缺省关闭；voxelSize 缺省沿用场景体元且≥0.1；timeStep≥
 | 8 | `soilResistanceMethod` | Soil 材质 params | `sellers` \| `constant` | constant 备选 | 材质 `rssMethod`；STREAM `soilResistance.method`，只写 `soilResistance.value` → constant |
 | 9 | `soilThermalMethod` | Soil 材质 params | `johansen` \| `constant` | constant 备选 | 材质 `thermalMethod`；STREAM `soilThermal`（`moisture` = johansen） |
 | 10 | `soilHeatMethod` | control | `surface` \| `depth` \| `direct` | depth 备选；direct 隐藏 | `control.soilTemperatureMethod` 与材质 `params.method`：1 = surface、2 = depth、0 = direct |
-| 11 | `photosynthesisModel` | control | `collatz` \| `md12` | md12 备选 | `control.vegetationTemperatureMethod` 0/1。STREAM 没有 md12，回退 collatz 并警告 |
+| 11 | `photosynthesisModel` | control | `collatz` \| `md12` \| `cb6f` | md12 备选（三维）；cb6f 备选（STREAM，三维回退 collatz 并警告） | `control.vegetationTemperatureMethod` 0/1。STREAM 没有 md12，回退 collatz 并警告 |
 | 12 | `diffuseSplit` | light | `erbs` \| `fixed` | fixed 备选 | `light.diffuseFractionMode`；STREAM `diffuseFraction = -1` → erbs、0–1 → fixed。固定比例：三维 `light.direct/diffuse`，STREAM `diffuseFraction`（缺省 0.2）。有实测直散时优先实测 |
 | 13 | `soilEmissivityModel` | scene.background | `hapke` \| `constant` | constant 备选 | `heterogeneityEnabled`（true/false）、`backgroundHeterogeneity`（Hapke/None/Lambert）。三维强度 `angularEffectStrength` 隐藏，缺省 1.0（2026-12-10 起；CPU 与 GPU 同一 Hapke 半球锚定） |
 | 14 | `indoorHeatTransferCoefficient` | 材质 params | 数值 7.69 W m⁻² K⁻¹ | 隐藏 | STREAM 城市 `indoorConvection` |
@@ -2225,7 +2225,7 @@ v1→v2 迁移：本地日期+时钟+时区（缺省 +8）换算为 ISO UTC 过�
 | `soilResistanceMethod` / `soilResistance.value` | 不写时取地类表 `soil.resistance` / `surfaceResistance`（内置 `sellers` / 200 s m⁻¹）；只给 value 不给方法时按 `constant` | `sellers`/`constant`（旧键 `soilResistance.method`）；value ∈ (0, 10⁵] | `config.cpp:831-860` |
 | `stabilityCorrection` | true | `true` / `false`（中性）；`prescribedL` 按 true 并警告 | `config.cpp:889-896` |
 | `urbanRoughnessMethod` / `canopyResistanceNetwork` | `macdonald` / `ground` | `ruleOfThumb` / `scope` | `config.cpp:897-899` |
-| `photosynthesisModel` | `collatz` | `md12` 按 collatz 并警告（STREAM 无实现） | `config.cpp:911-915` |
+| `photosynthesisModel` | `collatz` | `cb6f` 备选（只换 C3 光限制速率，`cb6fVqmaxRatio` 缺省 3.5）；`md12` 按 collatz 并警告（STREAM 无实现） | `config.cpp:911-915` |
 | `longwaveFallback` | `prata` | `prata` / `brutsaert` / `swinbank` / `none`；优先于元数据旧键 `variables.longwaveDown.fallback` | `config.cpp:754-762` |
 | `skyAngularModel` | `isotropic` | `isotropic` / `angular`（只影响方向成像的反射天空项，EB 与 RT 都读） | `config.cpp:1020-1022` |
 | `stomatalG0` | 0.01 | >0 | `config.cpp:449`，`:476` |

@@ -101,6 +101,7 @@ SOIL_HEAT_DEPTH = "depth"
 SOIL_HEAT_DIRECT = "direct"
 PHOTOSYNTHESIS_COLLATZ = "collatz"
 PHOTOSYNTHESIS_MD12 = "md12"
+PHOTOSYNTHESIS_CB6F = "cb6f"
 DIFFUSE_ERBS = "erbs"
 DIFFUSE_FIXED = "fixed"
 SOIL_EMISSIVITY_HAPKE = "hapke"
@@ -130,6 +131,7 @@ OPTIONS: dict[str, dict] = {
     "soilHeatMethod": _option(("surface", 1, "UE_SOIL_HEAT_SURFACE"), ("depth", 2, "UE_SOIL_HEAT_DEPTH"),
                               ("direct", 0, "UE_SOIL_HEAT_DIRECT"), aliases={"1": "surface", "2": "depth", "0": "direct"}),
     "photosynthesisModel": _option(("collatz", 0, "UE_PHOTOSYNTHESIS_COLLATZ"), ("md12", 1, "UE_PHOTOSYNTHESIS_MD12"),
+                                   ("cb6f", 2, "UE_PHOTOSYNTHESIS_CB6F"),
                                    aliases={"0": "collatz", "1": "md12"}),
     "diffuseSplit": _option(("erbs", 1, "UE_DIFFUSE_ERBS"), ("fixed", 0, "UE_DIFFUSE_FIXED")),
     "soilEmissivityModel": _option(("hapke", 0, "UE_SOIL_EMISSIVITY_HAPKE"), ("constant", 1, "UE_SOIL_EMISSIVITY_CONSTANT"),
@@ -382,7 +384,9 @@ def air_kinematic_viscosity(air_temperature, pressure_pa, *, xp=None):
     xp = _pick((air_temperature, pressure_pa), xp)
     t, p = _arr(xp, air_temperature), _arr(xp, pressure_pa)
     valid = _fin(xp, t, p) & (t > 0.0) & (p > 0.0)
-    out = C.nu0 * (C.nu_pressure0 / p) * xp.power(t / C.nu_temperature0, C.nu_exponent)
+    safe_t = xp.where(valid, t, C.nu_fallback_temperature)
+    safe_p = xp.where(valid, p, C.nu_pressure0)
+    out = C.nu0 * (C.nu_pressure0 / safe_p) * xp.power(safe_t / C.nu_temperature0, C.nu_exponent)
     return xp.where(valid, out, _nu_fallback())
 
 
@@ -396,10 +400,16 @@ def kb_yang2008(z0m, ustar, sensible, density, viscosity, *, xp=None):
     xp = _pick((z0m, ustar, sensible, density, viscosity), xp)
     z0, us, h, rho, nu = (_arr(xp, v) for v in (z0m, ustar, sensible, density, viscosity))
     valid = _fin(xp, z0, us, h, rho, nu) & (z0 > 0.0) & (rho > 0.0) & (nu > 0.0)
-    u = xp.maximum(us, C.ustar_min_kb)
-    tstar = -h / (rho * C.cp_air * u)
-    z0h = C.yang_reynolds * nu / u * xp.exp(-C.yang_beta * xp.sqrt(u) * xp.power(xp.maximum(xp.abs(tstar), C.yang_tstar_min), 0.25))
-    return xp.where(valid, _clamp_kb(xp, xp.log(z0 / z0h)), C.kb_fallback)
+    safe_z0 = xp.where(valid, z0, 1.0)
+    safe_u = xp.maximum(xp.where(valid, us, C.ustar_min_kb), C.ustar_min_kb)
+    safe_h = xp.where(valid, h, 0.0)
+    safe_rho = xp.where(valid, rho, 1.0)
+    safe_nu = xp.where(valid, nu, 1.0)
+    tstar = -safe_h / (safe_rho * C.cp_air * safe_u)
+    abs_tstar = xp.where(xp.abs(tstar) > C.yang_tstar_min, xp.abs(tstar), C.yang_tstar_min)
+    kb = (xp.log(safe_z0 * safe_u / (C.yang_reynolds * safe_nu))
+          + C.yang_beta * xp.sqrt(safe_u) * xp.power(abs_tstar, 0.25))
+    return xp.where(valid, _clamp_kb(xp, kb), C.kb_fallback)
 
 
 @_quiet
@@ -408,8 +418,10 @@ def kb_kanda2007(z0m, ustar, viscosity, *, xp=None):
     xp = _pick((z0m, ustar, viscosity), xp)
     z0, us, nu = (_arr(xp, v) for v in (z0m, ustar, viscosity))
     valid = _fin(xp, z0, us, nu) & (z0 > 0.0) & (nu > 0.0)
-    u = xp.maximum(us, C.ustar_min_kb)
-    reynolds = u * z0 / nu
+    safe_z0 = xp.where(valid, z0, 1.0)
+    safe_u = xp.maximum(xp.where(valid, us, C.ustar_min_kb), C.ustar_min_kb)
+    safe_nu = xp.where(valid, nu, 1.0)
+    reynolds = safe_u * safe_z0 / safe_nu
     return xp.where(valid, _clamp_kb(xp, C.kanda_a * xp.power(reynolds, 0.25) - C.kanda_b), C.kb_fallback)
 
 
@@ -423,10 +435,12 @@ def kb_brutsaert_smooth(z0m, ustar, viscosity, *, xp=None):
     xp = _pick((z0m, ustar, viscosity), xp)
     z0, us, nu = (_arr(xp, v) for v in (z0m, ustar, viscosity))
     valid = _fin(xp, z0, us, nu) & (z0 > 0.0) & (nu > 0.0)
-    u = xp.maximum(us, C.ustar_min_kb)
-    z0h = C.brutsaert_smooth_a * nu / u * math.exp(-C.brutsaert_smooth_b * C.karman * C.prandtl_air ** (2.0 / 3.0))
+    safe_z0 = xp.where(valid, z0, 1.0)
+    safe_u = xp.maximum(xp.where(valid, us, C.ustar_min_kb), C.ustar_min_kb)
+    safe_nu = xp.where(valid, nu, 1.0)
+    z0h = C.brutsaert_smooth_a * safe_nu / safe_u * math.exp(-C.brutsaert_smooth_b * C.karman * C.prandtl_air ** (2.0 / 3.0))
     z0h = xp.minimum(z0h, C.water_z0h_max)
-    kb = xp.log(z0 / z0h)
+    kb = xp.log(safe_z0 / z0h)
     kb = xp.where(xp.isfinite(kb), xp.minimum(kb, C.kb_max), C.kb_fallback)
     return xp.where(valid, kb, C.kb_fallback)
 
@@ -790,7 +804,7 @@ def prata_emissivity(vapour_pressure, air_temperature, *, xp=None):
 def prata_longwave(vapour_pressure, air_temperature, *, xp=None):
     xp = _pick((vapour_pressure, air_temperature), xp)
     t0 = _arr(xp, air_temperature)
-    t = xp.where(xp.isfinite(t0), t0, 0.0)
+    t = xp.where(xp.isfinite(t0), xp.maximum(t0, 0.0), 0.0)
     return prata_emissivity(vapour_pressure, air_temperature, xp=xp) * C.sigma * (t * t * t * t)
 
 
@@ -828,7 +842,7 @@ def brutsaert_longwave(vapour_pressure, air_temperature, *, xp=None):
     """Brutsaert clear-sky L↓ = ε σ T⁴."""
     xp = _pick((vapour_pressure, air_temperature), xp)
     t0 = _arr(xp, air_temperature)
-    t = xp.where(xp.isfinite(t0), t0, 0.0)
+    t = xp.where(xp.isfinite(t0), xp.maximum(t0, 0.0), 0.0)
     return sky_emissivity_brutsaert1975(vapour_pressure, air_temperature, xp=xp) * C.sigma * (t * t * t * t)
 
 
@@ -1106,8 +1120,9 @@ def johansen_soil_thermal(saturated_moisture, moisture, *, xp=None):
     dry = (C.johansen_dry_a * bulk + C.johansen_dry_b) / (C.soil_solid_density - C.johansen_dry_c * bulk)
     saturated = xp.power(C.soil_solid_conductivity, 1.0 - porosity) * xp.power(C.water_conductivity, porosity)
     saturation = theta / porosity
+    sat_floor = max(1.0e-300, float(xp.finfo(saturation.dtype).tiny))
     kersten = xp.where(saturation > C.kersten_threshold,
-                       xp.clip(C.kersten_slope * xp.log10(xp.maximum(saturation, 1.0e-300)) + 1.0, 0.0, 1.0), 0.0)
+                       xp.clip(C.kersten_slope * xp.log10(xp.maximum(saturation, sat_floor)) + 1.0, 0.0, 1.0), 0.0)
     conductivity = dry + kersten * (saturated - dry)
     capacity = (1.0 - porosity) * C.soil_solid_capacity + theta * C.water_capacity
     return conductivity, capacity

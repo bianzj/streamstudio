@@ -126,7 +126,13 @@ def analysis_products(operator, analysis, prior, bg_temperature, y, valid_input,
         temperature = state.temperature
         lo, hi = (settings[f"param.inversion.temperature_valid_{bound}"] for bound in ("min", "max"))
         out_of_range |= jnp.any(jnp.isfinite(state.temperature) & ((state.temperature < lo) | (state.temperature > hi)))
-        g = jax.jacrev(lambda x: operator.predict_state(x).temperature)(fit.analysis)
+        jac_dtype = jnp.result_type(temperature, fit.analysis)
+        g = jax.lax.cond(
+            valid,
+            lambda x: jax.jacrev(lambda u: operator.predict_state(u).temperature)(x).astype(jac_dtype),
+            lambda x: jnp.full((temperature.shape[0], x.size), jnp.nan, dtype=jac_dtype),
+            fit.analysis,
+        )
         sd = jnp.sqrt(jnp.maximum(jnp.einsum("ij,jk,ik->i", g, fit.covariance, g), 0.))
         control_sd = jnp.where(fit.active_controls, jnp.sqrt(variance), jnp.nan)
     else:

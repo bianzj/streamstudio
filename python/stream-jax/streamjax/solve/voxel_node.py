@@ -217,7 +217,7 @@ def _fluxes(temperature, surface, f, radiation, storage, photosynthesis, dry, ma
                                      variant="ve", settings=s)
     else:
         latent = _latent_ve(temperature, density, pressure, vapor, aero, rs_face, s)
-        le_slope = _latent_slope_engine_ve(temperature, density, pressure, aero, rs_face, s)
+        le_slope = _latent_slope_engine_ve(temperature, density, pressure, aero, rs_face, s, vapor_pressure=vapor)
         active = jnp.broadcast_to(material != "building", latent.shape)   # 干土截断已删除（规范 §1.14）
         latent, le_slope = jnp.where(active, latent, 0.0), jnp.where(active, le_slope, 0.0)
 

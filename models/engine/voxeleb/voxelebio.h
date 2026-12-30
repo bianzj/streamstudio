@@ -91,6 +91,7 @@ VoxelebIO(){
     float m_timezone = 8.0f;
     // Configured initial soil temperature Tsold [K]; NaN keeps the air temperature.
     float initialSoilTemperature = std::numeric_limits<float>::quiet_NaN();
+    VoxelInitialSoilProfile initialSoilProfileC;
     int n_modelmesh = 0;
     int n_instance = 0;
     int n_voxel = 0;
@@ -209,7 +210,11 @@ VoxelebIO(){
     uint64_t fluidCellCount{1};
     int fluidSubsteps{1};
     FluidParameters fluidParameters{};
+    size_t wallHistoryTail{0}; // additional TLAST elements, included in sensitivity snapshots
     urban::Canyon urbanCanyon{};
+    urban::AreaIndices urbanIndices{};
+    double urbanWallAreaM2{};
+    size_t urbanWallFallbackCount{};
     double urbanConvectiveVelocity{0.0}; // scene Deardorff w* of the last pass (2026-12-08: no canyon-local w*), m s-1
     // 2026-12-08 公式统一（规范 §1.3、§1.4）：场景 Deardorff w*、场景平均显热（W m-2）与 kB⁻¹ 覆盖（control.heatRoughnessKb）。
     double sceneConvectiveVelocity{0.0};

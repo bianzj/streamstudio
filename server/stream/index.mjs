@@ -216,7 +216,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         ...(job.convergenceNodes?.length ? { convergenceNodes: job.convergenceNodes } : {}), ...(error ? { error } : {}) }) } catch {}
     }
     let result = null
-    try { result = job.collect?.(status) ?? null } catch (collectError) { error = error || collectError.message }
+    try { result = job.collect?.(status, code) ?? null } catch (collectError) { error = error || collectError.message }
     try { job.cleanup?.() } catch {}
     if (error) emit({ type: 'job-log', job: summary(job), level: 'error', text: error })
     emit({ type: 'job-closed', job: summary(job), status, code, elapsed: job.startedAt ? Date.now() - job.startedAt : 0, result })
@@ -313,6 +313,9 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const queued = queue.findIndex((job) => job.id === target)
     if (queued >= 0) {
       const [job] = queue.splice(queued, 1)
+      job.finished = true
+      job.status = 'stopped'
+      try { job.notifyFinished?.('stopped', { products: [], summary: null, convergenceNodes: [] }) } catch {}
       try { job.cleanup?.() } catch {}
       emit({ type: 'job-closed', job: { ...summary(job), status: 'stopped' }, status: 'stopped', code: null, elapsed: 0 })
       return { stopped: true }
@@ -356,7 +359,13 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const dedupeKey = submissionKey(root, scene)
     const duplicate = (active && active.kind === 'image' && !active.finished && active.dedupeKey === dedupeKey ? active : null)
       || queue.find(job => job.kind === 'image' && !job.finished && job.dedupeKey === dedupeKey)
-    if (duplicate) return { ...summary(duplicate), duplicate: true }
+    if (duplicate) {
+      if (typeof options.onFinished === 'function') {
+        duplicate.onFinishedCallbacks = duplicate.onFinishedCallbacks || []
+        duplicate.onFinishedCallbacks.push(options.onFinished)
+      }
+      return { ...summary(duplicate), duplicate: true }
+    }
     // Validate now so a bad form fails at submission rather than in the queue.
     // probe 仅用于提交期校验与取数据包路径；真正使用的配置在 start() 里重新生成（输出目录不同）。
     const probe = projects.buildEngineConfig(scene, { outputDir: root, dataDir: dataDir() })
@@ -369,8 +378,17 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       if (bad) throw new Error(`气象强迫数据文件路径含非 ASCII 字符且系统没有短文件名，引擎无法打开：${windowsPath(bad)}。请把数据包移到纯英文路径下后重新登记`)
     }
     const sourceInput = scope ? { path: scope.project, sha256: createHash('sha256').update(readFileSync(scope.project)).digest('hex') } : null
+    const onFinishedCallbacks = typeof options.onFinished === 'function' ? [options.onFinished] : []
     const job = {
       kind: 'image', label: name, successCodes: [ENGINE_EXIT.ok], dedupeKey, convergenceNodes: [],
+      onFinishedCallbacks,
+      notifyFinished(status, collected) {
+        if (job.notifiedFinished) return
+        job.notifiedFinished = true
+        for (const callback of job.onFinishedCallbacks) {
+          try { callback(job.outputDir || null, status, collected) } catch {}
+        }
+      },
       start() {
         // 输出目录名 = <运行名>_<时间戳>；时间戳为 UTC ISO 串，冒号和点换成连字符。
         const runId = new Date().toISOString().replace(/[:.]/g, '-')
@@ -401,9 +419,11 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       },
       collect(status) {
         let result = null
-        try { result = JSON.parse(readFileSync(join(job.outputDir, 'scene_summary.json'), 'utf8')) } catch {}
-        const collected = { products: runProducts(job.outputDir, status), summary: result, convergenceNodes: job.convergenceNodes }
-        try { options.onFinished?.(job.outputDir, status, collected) } catch {}
+        if (job.outputDir) {
+          try { result = JSON.parse(readFileSync(join(job.outputDir, 'scene_summary.json'), 'utf8')) } catch {}
+        }
+        const collected = { products: job.outputDir ? runProducts(job.outputDir, status) : [], summary: result, convergenceNodes: job.convergenceNodes }
+        job.notifyFinished(status, collected)
         return collected
       }
     }
@@ -770,6 +790,14 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     writeFileSync(path, JSON.stringify({ kind: 'stream-python-result', schemaVersion: 1, ...summary, ...patch }, null, 2) + '\n', 'utf8')
   }
 
+  function writePythonManifest(outputDir, patch) {
+    const path = join(outputDir, 'run-manifest.json')
+    let manifest = null
+    try { manifest = JSON.parse(readFileSync(path, 'utf8')) } catch {}
+    if (!manifest || typeof manifest !== 'object') return
+    writeFileSync(path, JSON.stringify({ ...manifest, ...patch }, null, 2) + '\n', 'utf8')
+  }
+
   function submitEngineFallback(request, outputDir, planned) {
     // jax.stream_project：交给引擎的是同一个 Studio 工程（按工程自己的输出目录与相对路径运行）。
     let data
@@ -780,12 +808,27 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       data = { scene: { ...rest, projectPath: windowsPath(planned.projectFile) } }
     } else data = { scene: { ...planned.scene, outputRoot: windowsPath(outputDir) } }
     return submitRun(data, {
-      onFinished: (engineDir, status, collected) => writePythonSummary(outputDir, {
-        task: request.task, status: ['completed', 'non_converged'].includes(status) ? 'completed' : 'failed',
-        executor: 'engine', executorNote: '由引擎执行', engineOutputDir: windowsPath(engineDir), engineStatus: status,
-        degraded: planned.degraded, warnings: [], products: (collected.products || []).map((file) => ({ file: windowsPath(file) })),
-        result: collected.summary?.inversion || collected.summary || null, finishedAt: new Date().toISOString()
-      })
+      onFinished: (engineDir, status, collected) => {
+        const succeeded = ['completed', 'non_converged'].includes(status)
+        const finalStatus = succeeded ? 'completed' : (status === 'stopped' ? 'stopped' : 'failed')
+        const finishedAt = new Date().toISOString()
+        const enginePath = engineDir ? windowsPath(engineDir) : null
+        const productFiles = (collected?.products || []).map((file) => ({ file: windowsPath(file) }))
+        writePythonSummary(outputDir, {
+          task: request.task, status: finalStatus,
+          executor: 'engine', executorNote: '由引擎执行',
+          ...(enginePath ? { engineOutputDir: enginePath } : {}), engineStatus: status,
+          degraded: planned.degraded, warnings: [], ...(succeeded ? { errors: [] } : {}),
+          products: productFiles,
+          result: collected?.summary?.inversion || collected?.summary || null, finishedAt
+        })
+        writePythonManifest(outputDir, {
+          status: finalStatus, executor: 'engine', engineStatus: status,
+          ...(enginePath ? { engineOutputDir: enginePath } : {}),
+          products: (collected?.products || []).map((file) => basename(file)),
+          finishedAt, ...(succeeded ? { error: undefined } : {})
+        })
+      }
     })
   }
 
@@ -822,11 +865,12 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         writeManifest(job, {})
         launch(job, [])
       },
-      collect(status) {
+      collect(status, code) {
         let summary = null
         try { summary = JSON.parse(readFileSync(join(outputDir, 'summary.json'), 'utf8')) } catch {}
         let fallback = null
-        if (status === 'failed' && ENGINE_FALLBACK_TASK(request.task)) {
+        const invalidRequest = code === 2 || summary?.status === 'invalid'
+        if (status === 'failed' && !invalidRequest && ENGINE_FALLBACK_TASK(request.task)) {
           try {
             const again = python.planEngineFallback(request, `Python 运行失败：${summary?.errors?.[0] || '退出码非 0'}`)
             fallback = submitEngineFallback(request, outputDir, again)
@@ -911,14 +955,29 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // 作用：服务退出前的收尾：清空队列，停止当前引擎进程（Windows 结束整个进程树）。
   // 进程随后就退出，等不到 close 事件，运行清单在这里同步写成 stopped。
   function shutdown() {
-    for (const job of queue) { try { job.cleanup?.() } catch {} }
+    for (const job of queue) {
+      job.finished = true
+      job.status = 'stopped'
+      try { job.notifyFinished?.('stopped', { products: [], summary: null, convergenceNodes: [] }) } catch {}
+      try { job.cleanup?.() } catch {}
+    }
     queue.length = 0
     const job = active
-    if (!job?.child) return
+    if (!job?.child) {
+      if (job && !job.finished) {
+        job.finished = true
+        job.status = 'stopped'
+        try { job.notifyFinished?.('stopped', { products: [], summary: null, convergenceNodes: [] }) } catch {}
+      }
+      return
+    }
     job.stopped = true
+    job.finished = true
+    job.status = 'stopped'
     if (job.manifest) {
       try { writeManifest(job, { status: 'stopped', exitCode: null, finishedAt: new Date().toISOString(), products: [] }) } catch {}
     }
+    try { job.notifyFinished?.('stopped', { products: [], summary: null, convergenceNodes: [] }) } catch {}
     if (process.platform === 'win32') {
       try { spawnSync('taskkill', ['/pid', String(job.child.pid), '/T', '/F'], { windowsHide: true }) } catch { job.child.kill('SIGTERM') }
     } else job.child.kill('SIGTERM')

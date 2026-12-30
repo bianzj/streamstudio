@@ -35,7 +35,7 @@ import { createForcingPanel } from './forcing-panel.js'
 import { MANY_BANDS, rasterGridOffset } from './raster-grid.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from '../energy-convergence.js'
 // 2026-12-15：大气水汽 / 能见度输入范围取共用 ATMOSPHERE_RANGES（与三维工作台、服务端同值）。
-import { ATMOSPHERE_RANGES, DEFAULT_HOTSPOT, FORMULA_DEFAULTS, LSCT_DEFAULTS, SCENE_FALLBACKS, methodDefault } from '../param-defaults.js'
+import { ATMOSPHERE_RANGES, DEFAULT_HOTSPOT, FORMULA_DEFAULTS, LSCT_DEFAULTS, SCENE_FALLBACKS, methodDefault, PHOTOSYNTHESIS_CHOICES } from '../param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#14）：能量平衡方法下拉与 temperature.energy 旧键别名转换（与服务端 config.mjs 同源）。
 import { isHiddenMethod, methodFromOption, methodOptionsHtml, streamEnergyMethods, streamUrbanMethods } from '../method-options.js'
 import { applyStreamShared, readStreamShared } from '../shared-sync.js'
@@ -165,7 +165,7 @@ const COMPOSITES = [
   { key: 'swir', label: '短波红外合成', targets: [2200, 865, 655] }
 ]
 // 模块：色带定义。stops 为等间距的颜色节点，buildLut() 把它们插值成 256 级查找表。
-const COLORMAPS = {
+export const COLORMAPS = {
   gray: { label: '灰度', stops: ['#000000', '#ffffff'] },
   viridis: { label: 'Viridis', stops: ['#440154', '#482878', '#3e4989', '#31688e', '#26828e', '#1f9e89', '#35b779', '#6ece58', '#b5de2b', '#fde725'] },
   inferno: { label: 'Inferno', stops: ['#000004', '#1b0c41', '#4a0c6b', '#781c6d', '#a52c60', '#cf4446', '#ed6925', '#fb9b06', '#f7d13d', '#fcffa4'] },
@@ -585,7 +585,7 @@ function geographic(crs, x, y) {
 }
 
 // 作用：把等间距的颜色节点（#rrggbb）线性插值为 256 级 RGB 查找表（长度 256×3）。
-function buildLut(stops) {
+export function buildLut(stops) {
   const colors = stops.map((hex) => [1, 3, 5].map((offset) => parseInt(hex.slice(offset, offset + 2), 16)))
   const lut = new Uint8ClampedArray(256 * 3)
   for (let index = 0; index < 256; index += 1) {
@@ -1096,8 +1096,8 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // 2026-12-09 方法选项（决定 #1–#13，docs/param-audit/method-options-decisions.md）：
   //   能量平衡方法下拉写 temperature.energy 的统一新键；推荐项排第一并标“（推荐）”，未改动时不写键（由引擎缺省 = 推荐值决定）。
   //   隐藏项（中性大气、SCOPE 阻抗网络、固定深层温度下边界、瞬时 G、Swinbank / 不估算长波）只在工程里已有时出现，避免丢值。
-  //   光合模型 MD12 STREAM 没有实现（引擎回退 Collatz 并警告），这里不提供。
-  const methodSelect = (key, energy, label, labels) => `<label class="sw-row"><span>${label}</span><select class="select" data-path="temperature.energy.${key}">${methodOptionsHtml(key, energy?.[key] === undefined || energy?.[key] === '' ? methodDefault(key) : energy[key], labels)}</select></label>`
+  //   光合模型只列 STREAM 实现的 collatz 与 cb6f；MD12 没有实现（引擎回退 Collatz 并警告），只在旧工程写了时显示。
+  const methodSelect = (key, energy, label, labels, choices) => `<label class="sw-row"><span>${label}</span><select class="select" data-path="temperature.energy.${key}">${methodOptionsHtml(key, energy?.[key] === undefined || energy?.[key] === '' ? methodDefault(key) : energy[key], labels, choices)}</select></label>`
   function energyMethodRows(t) {
     const energy = t.energy || {}
     const hidden = [['stabilityCorrection', '大气稳定度'], ['canopyResistanceNetwork', '冠层阻抗网络'], ['soilBottomBoundary', '土柱下边界']]
@@ -1114,8 +1114,10 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         ${methodSelect('heatRoughnessMethod', energy, '热粗糙度 kB⁻¹')}
         <label class="sw-row"><span>kB⁻¹ 常数</span><input class="input" data-path="temperature.energy.heatRoughnessKb" data-number type="number" min="0.01" max="${FORMULA_DEFAULTS.heatRoughnessKbMax}" step="any" value="${escapeHtml(energy.heatRoughnessKb ?? '')}" placeholder="留空按地类常数表，仅常数时使用"></label>
         ${methodSelect('urbanRoughnessMethod', energy, '城市 d、z0')}
+        ${methodSelect('photosynthesisModel', energy, '光合模型', { md12: 'MD12（像元引擎未实现，按 Collatz 计算）' }, PHOTOSYNTHESIS_CHOICES.stream)}
         ${hidden}
         <p class="sw-hint">推荐项为缺省。晴空长波回退：气象缺向下长波时由气温、湿度估算（Prata 1996 或 Brutsaert 1975，不含云，阴天偏低，会给出警告）。kB⁻¹ 常数上限 ${FORMULA_DEFAULTS.heatRoughnessKbMax}。城市经验比例：d = 0.7h、z0 = 0.1h。</p>
+        <p class="sw-hint">光合模型：CB6F 只替换 C3 叶片的光限制速率（Johnson & Berry 2021），C4、呼吸与气孔不变。</p>
       </details>`
   }
   // 热红外发射与天空（EB、RT 都用）：土壤发射率模型、天空亮温角度分布。

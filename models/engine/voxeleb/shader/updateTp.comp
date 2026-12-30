@@ -45,6 +45,8 @@
 #include "../functions.glsl"
 #include "../nanovdb_info.glsl"
 #include "fluid_coupling.glsl"
+#define WALL_COMMIT
+#include "building_wall.glsl"
 
 layout(local_size_x = GROUP_SIZEX) in;
 
@@ -116,6 +118,12 @@ void main()
             voxelTempes[bufferId].shaded = waterTemperature;
             voxelTlasts[TlastId].sunlit = waterTemperature - 273.15;
             voxelTlasts[TlastId].shaded = waterTemperature - 273.15;
+            return;
+        }
+
+        if (typeId == TYPE_BUILDING && soilSets[bioId].wallCells > 0)
+        {
+            buildingWallResponse(bufferId, bioId, dtime);
             return;
         }
 

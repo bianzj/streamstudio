@@ -48,6 +48,7 @@ def test_stream_energy_new_keys_and_old_aliases():
     # st 没有 md12；无效取值 → 推荐值并警告（不抛异常）
     with pytest.warns(UserWarning):
         assert mo.stream_project_methods({"photosynthesisModel": "md12"}, s)["method.photosynthesisModel"] == "collatz"
+        assert mo.stream_project_methods({"photosynthesisModel": "cb6f"}, s)["method.photosynthesisModel"] == "collatz"
     with pytest.warns(UserWarning):
         assert mo.method("soilHeatMethod", "bogus") == "surface"
     # 旧取值名作别名

@@ -118,11 +118,18 @@ export const webApi = {
   openPath: async (path) => { await post('/api/open', { path }); return '' },
   openHelpDocument: (document) => post('/api/help/open', { document }),
   listResults: (path) => post('/api/results/list', { path }),
+  carbonWater: (path) => post('/api/results/carbon-water', { path }),
   deleteResults: (path, kind = 'image') => post('/api/results/delete-all', { path, kind }),
   readResult: (path, band = 0) => request('/api/results/read', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: `${BINARY_RESULT_TYPE}, application/json` },
     body: JSON.stringify({ path, band }),
+    timeoutMs: 300_000
+  }),
+  resultFrame: (path, bands = [], maximumSide = 1280) => request('/api/results/frame', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: `${BINARY_RESULT_TYPE}, application/json` },
+    body: JSON.stringify({ path, bands, maximumSide }),
     timeoutMs: 300_000
   }),
   compareResults: (firstPath, secondPath, band = 0, maxScatterPoints = 4000) => post('/api/results/change', { firstPath, secondPath, band, maxScatterPoints }, { timeoutMs: 300_000 }),

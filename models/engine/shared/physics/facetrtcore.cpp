@@ -62,6 +62,7 @@
 #include "leafbiochemistry.h"
 #include "lumpedthermal.h"
 #include "energyphysics.h"
+#include "../io/soil_temperature_profile.h"
 #include "energy_convergence.h"
 #include "../histream/compo.h"
 #include "soil_tir_emissivity.h"
@@ -89,6 +90,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -390,6 +392,14 @@ struct SurfaceParameters {
     // Building wall/roof slab (wallMode "wall"); false keeps the thin shell.
     bool wall{false};
     facetphysics::WallSlab wallSlab;
+    // 建筑分层室内气温（docs/building-indoor.md；材料 params.indoor，缺省关闭 = 恒温室内）。
+    // 单位：层高 m；窗墙比、太阳得热系数无量纲；U 值 W m-2 K-1；通风 h-1；内部散热 W m-2（楼面）；
+    // 蓄热 J m-2 K-1（楼面）；空气与蓄热体换热 W m-2 K-1（楼面）。
+    bool indoorFloors{false};
+    double floorHeight{3.0}, windowRatio{0.3}, windowSHGC{0.5}, windowU{2.8}, indoorAch{1.0}, indoorGain{4.0};
+    double indoorCapacity{150000.0}, indoorExchange{15.0}, floorSlabU{2.5}, groundFloorU{0.5};
+    double indoorOpenAch{0.0};   // 室外比室内凉时开窗的换气次数（h-1）；0 = 不开窗，全天用 indoorAch
+    double indoorGroundC{std::numeric_limits<double>::quiet_NaN()};   // 底层地下温度（℃）；NaN = 起始 24 h 平均气温
     // Ship hull (material type Ship): speed through the air (m/s) added to the
     // wind for forced convection, u_rel = sqrt(u^2 + speed^2); facets whose
     // centre lies below waterlineHeight (world y) exchange heat with the water
@@ -476,6 +486,15 @@ struct Scene {
     // Vehicle instance (1-based) of every facet; empty without vehicles.
     std::vector<uint32_t> facetInstance;
     std::vector<std::string> vehicleNames;
+    // 建筑分层室内区：facetZone 为逐面元的区编号（1 起，0 = 无），同一栋楼的各层在 indoorZones 中连续存放。
+    struct IndoorZone {
+        std::string building;
+        int floor{0}, floors{1};       // 层号（0 起）与总层数
+        float base{0}, height{3};      // 本层底部高度与层高（m）
+        uint32_t material{0};          // 携带 indoor 参数的材料
+    };
+    std::vector<uint32_t> facetZone;
+    std::vector<IndoorZone> indoorZones;
     Vec3 minimum{};
     Vec3 maximum{};
     float sunZenith{30.0f};
@@ -4650,6 +4669,24 @@ std::string facetInputView(const ProjectJson& project)
                 }
                 xml << "<wallLayers>" << layers.str() << "</wallLayers>";
             }
+            // 分层室内气温（params.indoor.enabled）；不启用时不写任何标签，旧工程不变。
+            if (p.contains("indoor") && p["indoor"].is_object() && ProjectJson::boolean(p["indoor"],"enabled",false)) {
+                const auto& in = p["indoor"];
+                xml << "<ifEnabled>1</ifEnabled>"
+                    << "<ifFloorHeight>" << ProjectJson::number(in,"floorHeight",3) << "</ifFloorHeight>"
+                    << "<ifWindowRatio>" << ProjectJson::number(in,"windowRatio",.3f) << "</ifWindowRatio>"
+                    << "<ifWindowSHGC>" << ProjectJson::number(in,"windowSHGC",.5f) << "</ifWindowSHGC>"
+                    << "<ifWindowU>" << ProjectJson::number(in,"windowU",2.8f) << "</ifWindowU>"
+                    << "<ifVentilationAch>" << ProjectJson::number(in,"ventilationACH",1) << "</ifVentilationAch>"
+                    << "<ifOpenAch>" << ProjectJson::number(in,"openWindowACH",0) << "</ifOpenAch>"
+                    << "<ifInternalGain>" << ProjectJson::number(in,"internalGain",4) << "</ifInternalGain>"
+                    << "<ifInteriorCapacity>" << ProjectJson::number(in,"interiorCapacity",150000) << "</ifInteriorCapacity>"
+                    << "<ifInteriorExchange>" << ProjectJson::number(in,"interiorExchange",15) << "</ifInteriorExchange>"
+                    << "<ifSlabU>" << ProjectJson::number(in,"slabU",2.5f) << "</ifSlabU>"
+                    << "<ifGroundU>" << ProjectJson::number(in,"groundU",.5f) << "</ifGroundU>";
+                if (in.contains("groundTemperature") && in["groundTemperature"].is_number())
+                    xml << "<ifGroundTemperature>" << ProjectJson::number(in,"groundTemperature",18) << "</ifGroundTemperature>";
+            }
         }
         // Ship hull: relative wind (speed > 0) and waterline contact; absent
         // fields write nothing, so other materials keep the old XML.
@@ -4823,6 +4860,10 @@ std::string facetInputView(const ProjectJson& project)
     // first meteorological air temperature (the documented default).
     if (const float tsold = ProjectJson::number(meteo, "Tsold", -1.0f); tsold > 0.0f)
         xml << "<initialSoilTemperature>" << tsold << "</initialSoilTemperature>";
+    // 2026-12-26：可选分层土壤初温 meteo.soilTemperatureProfile = [{depth(m), temperature(K)}]，写成“深度 温度”对。
+    // 结构不对时写 invalid，由运行端警告并退回均匀初温（不中止）；未给出时不写标签，结果逐位不变。
+    if (const auto points = soil_profile::pointText(meteo); !points.empty())
+        xml << "<initialSoilTemperatureProfile>" << points << "</initialSoilTemperatureProfile>";
     xml << "<carbonDioxide>" << ProjectJson::number(meteo, "Ca", 380) << "</carbonDioxide>"
         << "<startTimeNode>" << ProjectJson::integer(meteo, "start", 0) << "</startTimeNode>"
         << "<endTimeNode>" << ProjectJson::integer(meteo, "end", 1) << "</endTimeNode>"
@@ -5773,13 +5814,15 @@ struct ObjectMaterialBinding {
 // 作用：把一个 OBJ 几何按给定摆放变换后逐三角形加入场景。
 // 说明：材质按三角形所属组名与绑定的 meshName 忽略大小写匹配；无匹配时用第一条绑定的材质
 // （无绑定则为 0）。超出场景域 [±宽/2, 高, ±深/2] 的部分由 appendTriangleInsideDomain 处理。
+// 分层室内（任一绑定材料 indoorFloors）：把相连的墙体三角形识别为一栋楼，按层高切开并登记所属楼层。
 void appendGeometry(Scene& scene,
                     const ObjGeometry& geometry,
                     const Placement& placement,
                     float sceneWidth,
                     float sceneDepth,
                     float sceneHeight,
-                    const std::vector<ObjectMaterialBinding>& bindings)
+                    const std::vector<ObjectMaterialBinding>& bindings,
+                    const std::string& instanceName = {})
 {
     const Vec3 domainMinimum{-sceneWidth * 0.5f, 0.0f,
                              -sceneDepth * 0.5f};
@@ -5794,21 +5837,105 @@ void appendGeometry(Scene& scene,
         if (scene.materialIndices.capacity() < neededMaterials)
             scene.materialIndices.reserve(std::max(neededMaterials, scene.materialIndices.capacity() * 3U / 2U));
     }
+    const auto materialOf = [&](size_t triangleIndex) {
+        uint32_t materialIndex = bindings.empty() ? 0U : bindings.front().materialIndex;
+        static const std::string kNoGroup;
+        const std::string& group = triangleIndex < geometry.triangleGroups.size()
+            ? geometry.triangleGroups[triangleIndex] : kNoGroup;
+        for (const ObjectMaterialBinding& binding : bindings)
+            if (!binding.meshName.empty() && equalIgnoringCase(binding.meshName, group)) return binding.materialIndex;
+        return materialIndex;
+    };
+    // 每个三角形所属楼栋的第一个分区编号（0 起，-1 = 不分层）。
+    std::vector<int64_t> triangleBuilding;
+    int64_t indoorMaterial = -1;
+    for (const ObjectMaterialBinding& binding : bindings)
+        if (indoorMaterial < 0 && binding.materialIndex < scene.materials.size() &&
+            scene.materials[binding.materialIndex].indoorFloors) indoorMaterial = binding.materialIndex;
+    if (indoorMaterial >= 0) {
+        // 顶点按 1 cm 归并后求连通分量：墙与屋顶在 OBJ 里各有一份顶点，按位置才能连成一栋。
+        std::map<std::array<int64_t, 3>, size_t> unique;
+        std::vector<size_t> vertexNode(geometry.positions.size());
+        for (size_t i = 0; i < geometry.positions.size(); ++i) {
+            std::array<int64_t, 3> key{};
+            for (size_t axis = 0; axis < 3; ++axis)
+                key[axis] = std::llround(double(geometry.positions[i][axis]) * placement.scale * 100.0);
+            vertexNode[i] = unique.emplace(key, unique.size()).first->second;
+        }
+        std::vector<size_t> parent(unique.size());
+        for (size_t i = 0; i < parent.size(); ++i) parent[i] = i;
+        const auto root = [&](size_t i) {
+            while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+            return i;
+        };
+        const auto isWall = [&](size_t t) {
+            const uint32_t m = materialOf(t);
+            return m < scene.materials.size() && scene.materials[m].wall;
+        };
+        for (size_t t = 0; t < geometry.triangles.size(); ++t) {
+            if (!isWall(t)) continue;
+            const auto& triangle = geometry.triangles[t];
+            for (size_t corner = 1; corner < 3; ++corner)
+                parent[root(vertexNode[triangle[corner]])] = root(vertexNode[triangle[0]]);
+        }
+        struct Extent { float low{std::numeric_limits<float>::max()}, high{std::numeric_limits<float>::lowest()}; int64_t first{-1}; };
+        std::map<size_t, Extent> buildings;
+        for (size_t t = 0; t < geometry.triangles.size(); ++t) {
+            if (!isWall(t)) continue;
+            Extent& extent = buildings[root(vertexNode[geometry.triangles[t][0]])];
+            for (const auto corner : geometry.triangles[t]) {
+                const float y = geometry.positions[corner][1] * placement.scale + placement.z;
+                extent.low = std::min(extent.low, y);
+                extent.high = std::max(extent.high, y);
+            }
+        }
+        triangleBuilding.assign(geometry.triangles.size(), -1);
+        size_t buildingIndex = 0;
+        for (size_t t = 0; t < geometry.triangles.size(); ++t) {
+            if (!isWall(t)) continue;
+            Extent& extent = buildings[root(vertexNode[geometry.triangles[t][0]])];
+            if (!(extent.high - extent.low > 0.5f)) continue;   // 平板不是一栋楼
+            if (extent.first < 0) {
+                // 层数取整，层高随之微调，使各层恰好铺满楼高。
+                const float total = extent.high - extent.low;
+                const int floors = std::clamp(int(std::lround(total / scene.materials[size_t(indoorMaterial)].floorHeight)), 1, 300);
+                extent.first = int64_t(scene.indoorZones.size());
+                for (int k = 0; k < floors; ++k)
+                    scene.indoorZones.push_back({instanceName + "/b" + std::to_string(buildingIndex), k, floors,
+                        extent.low + total * k / floors, total / floors, uint32_t(indoorMaterial)});
+                ++buildingIndex;
+            }
+            triangleBuilding[t] = extent.first;
+        }
+    }
     for (size_t triangleIndex = 0;
          triangleIndex < geometry.triangles.size(); ++triangleIndex) {
         const auto& triangle = geometry.triangles[triangleIndex];
-        uint32_t materialIndex =
-            bindings.empty() ? 0U : bindings.front().materialIndex;
-        static const std::string kNoGroup;
-        const std::string& group =
-            triangleIndex < geometry.triangleGroups.size()
-            ? geometry.triangleGroups[triangleIndex] : kNoGroup;
-        for (const ObjectMaterialBinding& binding : bindings) {
-            if (!binding.meshName.empty() &&
-                equalIgnoringCase(binding.meshName, group)) {
-                materialIndex = binding.materialIndex;
-                break;
+        const uint32_t materialIndex = materialOf(triangleIndex);
+        if (!triangleBuilding.empty() && triangleBuilding[triangleIndex] >= 0) {
+            const size_t first = size_t(triangleBuilding[triangleIndex]);
+            const float base = scene.indoorZones[first].base, height = scene.indoorZones[first].height;
+            const int floors = scene.indoorZones[first].floors;
+            std::vector<Vec3> source;
+            for (size_t corner = 0; corner < 3; ++corner)
+                source.push_back(transformPosition(geometry.positions[triangle[corner]], placement, sceneWidth, sceneDepth));
+            const float low = (std::min({source[0][1], source[1][1], source[2][1]}) - base) / height;
+            const float high = (std::max({source[0][1], source[1][1], source[2][1]}) - base) / height;
+            // 水平面（屋顶）归它下面的一层；竖直面按跨越的楼层逐层裁剪。
+            const int last = std::clamp(int(std::ceil(high - 1.0e-3f)) - 1, 0, floors - 1);
+            const int from = high - low < 2.0e-3f ? last : std::clamp(int(std::floor(low + 1.0e-3f)), 0, last);
+            for (int k = from; k <= last; ++k) {
+                std::vector<Vec3> polygon = source;
+                if (k > from) polygon = clipPolygonToPlane(polygon, 1U, base + height * float(k), true);
+                if (k < last && polygon.size() >= 3U)
+                    polygon = clipPolygonToPlane(polygon, 1U, base + height * float(k + 1), false);
+                scene.facetZone.resize(scene.facetCount(), 0U);
+                for (size_t index = 1; index + 1U < polygon.size(); ++index)
+                    appendTriangleInsideDomain(scene, polygon[0], polygon[index], polygon[index + 1U],
+                                               domainMinimum, domainMaximum, materialIndex);
+                scene.facetZone.resize(scene.facetCount(), uint32_t(first + size_t(k) + 1U));
             }
+            continue;
         }
         appendTriangleInsideDomain(
             scene,
@@ -6179,6 +6306,31 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                     slab.indoorCoefficient = xmlFloat(wallBlock, "indoorHeatTransferCoefficient", 7.69f);
                     slab.validate();
                     material.wall = true;
+                    // 分层室内参数：越界或非数值时改用缺省并告警，不中止运行。
+                    if (xmlFloat(wallBlock, "ifEnabled", 0) > 0.5f) {
+                        material.indoorFloors = true;
+                        const auto bounded = [&](const char* tag, double& value, double low, double high) {
+                            const double given = xmlFloat(wallBlock, tag, float(value));
+                            if (std::isfinite(given) && given >= low && given <= high) value = given;
+                            else std::cerr << "Warning: building indoor parameter " << tag << " out of range [" << low << ", "
+                                           << high << "], default " << value << " is used: " << physicalName << std::endl;
+                        };
+                        bounded("ifFloorHeight", material.floorHeight, 1.5, 50);
+                        bounded("ifWindowRatio", material.windowRatio, 0, 0.95);
+                        bounded("ifWindowSHGC", material.windowSHGC, 0, 1);
+                        bounded("ifWindowU", material.windowU, 0, 10);
+                        bounded("ifVentilationAch", material.indoorAch, 0, 100);
+                        bounded("ifOpenAch", material.indoorOpenAch, 0, 100);
+                        bounded("ifInternalGain", material.indoorGain, 0, 1000);
+                        bounded("ifInteriorCapacity", material.indoorCapacity, 1000, 1.0e7);
+                        bounded("ifInteriorExchange", material.indoorExchange, 0.1, 200);
+                        bounded("ifSlabU", material.floorSlabU, 0, 20);
+                        bounded("ifGroundU", material.groundFloorU, 0, 20);
+                        if (!trim(firstXmlTag(wallBlock, "ifGroundTemperature")).empty()) {
+                            material.indoorGroundC = 18.0;   // 越界时的回退值
+                            bounded("ifGroundTemperature", material.indoorGroundC, -40, 50);
+                        }
+                    }
                 }
                 // 船体选项：航速（0–100 m/s）、吃水线（固定高度或取场景水体）、水侧换热、航向与风向夹角、
                 // 内热源（flux W m-2 / power W）。吃水线以下面元的处理在后续时间步积分中完成。
@@ -6350,7 +6502,8 @@ Scene loadProjectScene(const std::filesystem::path& inputPath, const std::string
                 placement.x, placement.y, sceneWidth, sceneDepth);
             const uint32_t facetsBefore = scene.facetCount();
             appendGeometry(scene, geometry, placement, sceneWidth, sceneDepth,
-                           sceneHeight, bindings);
+                           sceneHeight, bindings,
+                           xmlAttribute(objectXml.substr(0, objectXml.find('>') + 1), "objName") + "#" + std::to_string(placementIndex));
             if (vehicleObject) {
                 scene.facetInstance.resize(facetsBefore, 0U);
                 scene.vehicleNames.push_back(xmlAttribute(objectXml.substr(0, objectXml.find('>') + 1), "objName") + "#" + std::to_string(placementIndex));
@@ -7283,6 +7436,20 @@ try {
     runIndex.value["initialSoilTemperature"] = hasInitialSoilTemperature
         ? ProjectJson::Json{{"source", "configured"}, {"value_K", configuredSoilTemperature}}
         : ProjectJson::Json{{"source", "first meteorological air temperature"}};
+    // 2026-12-26：分层土壤初温，只用于土壤方法 2 的首节点剖面（地表初温仍按上面的规则）。
+    // 深度须 ≥ 0 且递增、温度 175–380 K；按层中心线性插值，超出给定深度取端点值。无效时警告并用均匀初温。
+    std::optional<facetphysics::SoilProfile> initialSoilProfile;
+    if (const std::string text = trim(firstXmlTag(xml, "initialSoilTemperatureProfile")); !text.empty()) {
+        if (const auto profile = soil_profile::parse(text)) {
+            initialSoilProfile = profile->layersK;
+            runIndex.value["initialSoilTemperature"]["profile"] = {{"source", "configured"},
+                {"depths_m", profile->depthsM}, {"values_K", profile->valuesK}, {"layers_K", profile->layersK}};
+        } else {
+            runIndex.value["initialSoilTemperature"]["profile"] = {{"source", "invalid; uniform initial temperature used"}};
+            std::cerr << "stream-engine: warning: meteo.soilTemperatureProfile is invalid (increasing depths >= 0 m, "
+                         "temperatures 175-380 K); the soil column starts from the uniform initial temperature\n";
+        }
+    }
     const float columnExtentX = std::max(1.0e-3f, scene.maximum[0] - scene.minimum[0]);
     const float columnExtentZ = std::max(1.0e-3f, scene.maximum[2] - scene.minimum[2]);
     const float columnSize = std::clamp(
@@ -7401,6 +7568,7 @@ try {
     std::vector<int32_t> wallIndex(scene.leafFacetCount, -1);
     std::vector<uint32_t> wallFacets;
     std::vector<uint8_t> wallOuter;
+    std::vector<float> wallOuterView;   // 室外侧天空视因子（≈0 = 埋在别的建筑里，不算外墙）
     {
         bool anyWall = false;
         for (uint32_t f = 0; f < scene.leafFacetCount && !anyWall; ++f) anyWall = surfaceForFacet(scene, f).wall;
@@ -7417,6 +7585,7 @@ try {
                 wallIndex[f] = static_cast<int32_t>(wallFacets.size());
                 wallFacets.push_back(f);
                 wallOuter.push_back(back > front ? 1U : 0U);
+                wallOuterView.push_back(std::max(front, back));
                 maximumIndoorView = std::max(maximumIndoorView, std::min(front, back));
                 wallArea += facetAreas[f];
             }
@@ -7613,6 +7782,59 @@ try {
         if (std::isfinite(wallIndoor[w])) slab.indoorK = wallIndoor[w];
         return slab;
     };
+    // 建筑分层室内（docs/building-indoor.md）：每层一个空气节点与一个蓄热节点，主机侧每节点求解一次。
+    struct IndoorRuntime {
+        const SurfaceParameters* p{nullptr};
+        std::vector<size_t> walls;             // 本层外墙与屋顶的墙板索引
+        double floorArea{0}, wallArea{0}, roofArea{0}, volume{0};
+        double airK{0}, massK{0}, groundK{0};
+        double maxAirK{-1}, minAirK{1.0e9}, sumAirK{0}, maxTime{0}, maxClosure{0};
+        int samples{0};
+        bool active{false};
+        // 本节点的系数与分项（W 或 W K-1）。
+        double airOld{0}, massOld{0}, airCap{0}, massCap{0}, exchange{0}, gWindow{0}, gVent{0}, qSolar{0}, qGain{0},
+            qWall0{0}, kWall{0}, slabQ{0}, groundQ{0};
+    };
+    std::vector<IndoorRuntime> indoor(scene.indoorZones.size());
+    // 竖直外墙只有 1 − 窗墙比 的面积按墙体向室内传热；屋顶全部计入。
+    const auto facetTilt = [&](uint32_t facet) { return std::abs(scene.vertices[size_t(facet) * 3U].normal[1]); };
+    const auto opaqueShare = [&](const IndoorRuntime& zone, uint32_t facet) {
+        return facetTilt(facet) < 0.5f ? 1.0 - zone.p->windowRatio : 1.0;
+    };
+    if (!indoor.empty()) {
+        for (size_t z = 0; z < indoor.size(); ++z) indoor[z].p = &scene.materials[scene.indoorZones[z].material];
+        uint32_t buried = 0;
+        for (size_t w = 0; w < wallFacets.size(); ++w) {
+            const uint32_t f = wallFacets[w];
+            const uint32_t zoneId = f < scene.facetZone.size() ? scene.facetZone[f] : 0U;
+            if (!zoneId) continue;
+            if (wallOuterView[w] < 0.002f) { ++buried; continue; }
+            const size_t z = zoneId - 1U;
+            indoor[z].walls.push_back(w);
+            if (facetTilt(f) < 0.5f) { indoor[z].wallArea += facetAreas[f]; continue; }
+            const float outwardY = scene.vertices[size_t(f) * 3U].normal[1] * (wallOuter[w] ? -1.0f : 1.0f);
+            if (outwardY <= 0) continue;
+            indoor[z].roofArea += facetAreas[f];
+            // 楼层面积 = 本层及以上所有屋顶的水平投影面积（裙房以上的塔楼面积自然变小）。
+            for (int k = 0; k <= scene.indoorZones[z].floor; ++k)
+                indoor[z - size_t(k)].floorArea += double(facetAreas[f]) * outwardY;
+        }
+        ProjectJson::Json list = ProjectJson::Json::array();
+        uint32_t inactive = 0;
+        for (size_t z = 0; z < indoor.size(); ++z) {
+            auto& zone = indoor[z];
+            const auto& info = scene.indoorZones[z];
+            zone.volume = zone.floorArea * info.height;
+            zone.active = zone.floorArea > 1.0 && zone.wallArea > 0;
+            if (!zone.active) ++inactive;
+            list.push_back({{"building", info.building}, {"floor", info.floor + 1}, {"floors", info.floors},
+                {"active", zone.active}, {"base_m", info.base}, {"height_m", info.height}, {"floorArea_m2", zone.floorArea},
+                {"wallArea_m2", zone.wallArea}, {"roofArea_m2", zone.roofArea}});
+        }
+        if (inactive) std::cerr << "Warning: " << inactive << " building floors have no roof above or no exposed wall; "
+                                   "they keep the constant indoor temperature" << std::endl;
+        runIndex.value["buildingIndoor"] = {{"zones", list}, {"inactiveZones", inactive}, {"buriedWallFacets", buried}};
+    }
     runIndex.write();
     // 地面表面（侧）的起始序号：对象面元占前 leafFacetCount×2 个表面，其后为地面；
     // 土壤剖面、土壤历史等数组按 side - firstGroundSide 紧凑存储，各设受晒(0)与阴影(1)两套状态。
@@ -7628,7 +7850,7 @@ try {
     std::vector<UrbanSurface> urbanSurfaces;
     std::vector<std::pair<size_t, double>> canyonFaces;
     double canyonRoadArea = 0, canyonSurfaceArea = 0;
-    double urbanPlanAreaIndex = -1.0, urbanFrontalAreaIndex = -1.0;  // < 0：未推出（λp 回退 0.3，λf = λp）
+    urban::AreaIndices urbanIndices;
     if (urbanCanyon) {
         urbanSurfaces.resize(scene.facetCount());
         std::vector<bool> roofAbove(columns.size());
@@ -7688,17 +7910,14 @@ try {
         // λp = 有屋顶覆盖的柱数 / 总柱数；λf = Σ 墙面积·½(|n_x| + |n_z|)·½ / 场景平面积
         // （风向未知取 x、z 两立面平均；每栋建筑迎风、背风两面各计一次，故再乘 ½）。无屋顶时 λp 回退 0.3。
         const double roofColumns = static_cast<double>(std::count(roofAbove.begin(), roofAbove.end(), true));
-        if (urbanCanyon.planAreaIndex > 0.0) urbanPlanAreaIndex = urbanCanyon.planAreaIndex;
-        else if (roofColumns > 0.0) urbanPlanAreaIndex = std::clamp(roofColumns / double(columns.size()), 0.01, 0.95);
         double frontal = 0.0;
         for (uint32_t f = 0; f < scene.leafFacetCount; ++f) {
             if (urbanSurfaces[f] != UrbanSurface::Wall) continue;
             const auto& normal = scene.vertices[size_t(f) * 3U].normal;
-            frontal += facetArea(scene, f) * 0.5 * (std::abs(normal[0]) + std::abs(normal[2])) * 0.5;
+            frontal += urban::frontalProjection(facetArea(scene, f), normal[0], normal[2]);
         }
         const double planArea = double(columnExtentX) * double(columnExtentZ);
-        if (urbanCanyon.frontalAreaIndex > 0.0) urbanFrontalAreaIndex = urbanCanyon.frontalAreaIndex;
-        else if (frontal > 0.0 && planArea > 0.0) urbanFrontalAreaIndex = frontal / planArea;
+        urbanIndices = urban::resolveAreaIndices(urbanCanyon, roofColumns, double(columns.size()), frontal, planArea);
     }
     const auto urbanSurface = [&](uint32_t f) {
         return urbanCanyon ? urbanSurfaces[f] : UrbanSurface::Other;
@@ -8140,7 +8359,10 @@ try {
                 }
             }
             for (int state = 0; state < 2; ++state) {
-                if (node == startNode) soilProfiles[state][g].fill(previousStateTemperature[state][side]);
+                if (node == startNode) {
+                    if (initialSoilProfile) soilProfiles[state][g] = *initialSoilProfile;
+                    else soilProfiles[state][g].fill(previousStateTemperature[state][side]);
+                }
                 soilResponses[state][g] = facetphysics::soilResponse(soilProfiles[state][g], soilBottomTemperature[g],
                     soil.thermalConductivity, soil.specificHeat * soil.density, dTime, soilBottomFixed);
             }
@@ -8170,6 +8392,22 @@ try {
             }
             for (size_t w : v.walls) wallIndoor[w] = v.parts ? v.boundaryK : v.airK;
             for (size_t w : v.hoodWalls) wallIndoor[w] = v.bayK;
+        }
+        // 分层室内初值：空气、蓄热体与地下温度取起始 24 h 的平均气温。
+        if (!indoor.empty() && node == startNode) {
+            double sum = 0;
+            int count = 0;
+            for (size_t n = static_cast<size_t>(startNode); n < meteorology.size() &&
+                 meteorology[n].julianTime < meteorology[static_cast<size_t>(startNode)].julianTime + 1.0f - 1e-4f; ++n) {
+                sum += meteorology[n].airTemperature;
+                ++count;
+            }
+            const double start = std::clamp((count ? sum / count : double(meteo.airTemperature)) + 273.15, 220.0, 340.0);
+            for (auto& zone : indoor) {
+                zone.airK = zone.massK = zone.groundK = start;
+                if (std::isfinite(zone.p->indoorGroundC)) zone.groundK = zone.p->indoorGroundC + 273.15;
+                if (zone.active) for (size_t w : zone.walls) wallIndoor[w] = start;
+            }
         }
         // 对每个墙/屋顶面元及受晒、阴影两个状态求墙板响应 wallResponse（含内热源 internalHeat）；
         // 首节点先以种子表面温度对应的稳态剖面初始化，并记录初始储热 previousWallHeat。
@@ -8395,7 +8633,7 @@ try {
         urban::Exchange urbanExchange{};
         const auto updateUrbanExchange = [&]() {
             if (urbanCanyon)
-                urbanExchange = urban::macdonaldExchange(urbanCanyon, urbanPlanAreaIndex, urbanFrontalAreaIndex,
+                urbanExchange = urban::macdonaldExchange(urbanCanyon, urbanIndices,
                     referenceHeight, effectiveWind(), rhoCpAir, 0.0, airViscosity);
         };
         updateUrbanExchange();
@@ -10026,6 +10264,93 @@ try {
         };
         std::vector<CabinNode> cabinNodes(vehicles.size());
         std::vector<double> wallInnerK(wallFacets.size(), 0.0), wallOuterK(wallFacets.size(), 0.0), wallIndoorQ(wallFacets.size(), 0.0);
+        // 步骤 H0：建筑分层室内。墙板对室内温度线性化（室内 +1 K 的响应差），与各层空气、蓄热体联立做向后欧拉：
+        //   Ca dTa/dt = Gi(Tm-Ta) + Q墙(Ta) + (G窗+G风)(To-Ta) + 0.5 Q内
+        //   Cm dTm/dt = Gi(Ta-Tm) + Q太阳 + 0.5 Q内 + Σ G板(Tm邻-Tm) + G地(Tg-Tm)
+        // 消去 Ta 后，Tm 在楼层方向是三对角方程组。
+        for (size_t first = 0; first < indoor.size(); first += size_t(scene.indoorZones[first].floors)) {
+            const size_t floors = size_t(scene.indoorZones[first].floors);
+            std::vector<double> airDiagonal(floors, 1.0), airRhs(floors, 0.0), diagonal(floors, 1.0), rhs(floors, 0.0), link(floors, 0.0);
+            for (size_t k = 0; k < floors; ++k) {
+                auto& zone = indoor[first + k];
+                if (!zone.active) continue;
+                const auto& p = *zone.p;
+                zone.airOld = zone.airK;
+                zone.massOld = zone.massK;
+                zone.qWall0 = zone.kWall = zone.qSolar = 0;
+                for (size_t w : zone.walls) {
+                    const uint32_t f = wallFacets[w];
+                    const size_t side = size_t(f) * 2U;
+                    const double share = opaqueShare(zone, f) * facetAreas[f];
+                    if (facetTilt(f) < 0.5f)
+                        zone.qSolar += p.windowRatio * p.windowSHGC * facetAreas[f] * incidentShortwave[side + wallOuter[w]];
+                    auto warmer = slabOf(w);
+                    const double conductance = warmer.indoorConductance();
+                    const size_t last = warmer.cells() - 1;
+                    warmer.indoorK += 1.0;
+                    for (int state = 0; state < 2; ++state) {
+                        const double weight = state == 0 ? sunlitPart[side] : 1.0 - sunlitPart[side];
+                        if (!(weight > 0)) continue;
+                        const double surface = stateTemperature[state][side];
+                        const auto& r0 = wallResponses[state][w];
+                        const double t0 = r0.offset[last] + r0.slope[last] * surface;
+                        const auto r1 = facetphysics::wallResponse(wallProfiles[state][w], warmer, dTime,
+                            internalHeat.empty() ? 0.0 : double(internalHeat[f]));
+                        const double t1 = r1.offset[last] + r1.slope[last] * surface;
+                        zone.qWall0 += weight * share * conductance * (t0 - zone.airK);
+                        zone.kWall += weight * share * conductance * (1.0 - (t1 - t0));
+                    }
+                }
+                zone.airCap = double(airDensity) * physconst::kAirHeatCapacity * zone.volume;
+                zone.massCap = p.indoorCapacity * zone.floorArea;
+                zone.exchange = p.indoorExchange * zone.floorArea;
+                zone.gWindow = p.windowRatio * p.windowU * zone.wallArea;
+                // 开窗判断用上一节点的室内气温：室外更凉才开窗，否则只有基本换气。
+                const double ach = airTemperature < zone.airOld ? std::max(p.indoorAch, p.indoorOpenAch) : p.indoorAch;
+                zone.gVent = zone.airCap * ach / 3600.0;
+                zone.qGain = p.indoorGain * zone.floorArea;
+                airDiagonal[k] = zone.airCap / dTime + zone.exchange + zone.kWall + zone.gWindow + zone.gVent;
+                airRhs[k] = zone.airCap / dTime * zone.airOld + zone.qWall0 + zone.kWall * zone.airOld +
+                    (zone.gWindow + zone.gVent) * airTemperature + 0.5 * zone.qGain;
+                diagonal[k] = zone.massCap / dTime + zone.exchange - zone.exchange * zone.exchange / airDiagonal[k];
+                rhs[k] = zone.massCap / dTime * zone.massOld + zone.qSolar + 0.5 * zone.qGain +
+                    zone.exchange * airRhs[k] / airDiagonal[k];
+                if (k == 0) {
+                    diagonal[k] += p.groundFloorU * zone.floorArea;
+                    rhs[k] += p.groundFloorU * zone.floorArea * zone.groundK;
+                }
+            }
+            for (size_t k = 0; k + 1 < floors; ++k) {
+                if (!indoor[first + k].active || !indoor[first + k + 1].active) continue;
+                link[k] = indoor[first].p->floorSlabU * std::min(indoor[first + k].floorArea, indoor[first + k + 1].floorArea);
+                diagonal[k] += link[k];
+                diagonal[k + 1] += link[k];
+            }
+            for (size_t k = 1; k < floors; ++k) {
+                const double factor = link[k - 1] / diagonal[k - 1];
+                diagonal[k] -= factor * link[k - 1];
+                rhs[k] += factor * rhs[k - 1];
+            }
+            std::vector<double> mass(floors, 0.0);
+            for (size_t k = floors; k-- > 0;)
+                mass[k] = (rhs[k] + (k + 1 < floors ? link[k] * mass[k + 1] : 0.0)) / diagonal[k];
+            for (size_t k = 0; k < floors; ++k) {
+                auto& zone = indoor[first + k];
+                if (!zone.active) continue;
+                zone.massK = mass[k];
+                zone.airK = (airRhs[k] + zone.exchange * mass[k]) / airDiagonal[k];
+                zone.slabQ = (k > 0 ? link[k - 1] * (mass[k - 1] - mass[k]) : 0.0) +
+                    (k + 1 < floors ? link[k] * (mass[k + 1] - mass[k]) : 0.0);
+                zone.groundQ = k == 0 ? zone.p->groundFloorU * zone.floorArea * (zone.groundK - mass[k]) : 0.0;
+                for (size_t w : zone.walls) {
+                    wallIndoor[w] = zone.airK;
+                    const auto slab = slabOf(w);
+                    for (int state = 0; state < 2; ++state)
+                        wallResponses[state][w] = facetphysics::wallResponse(wallProfiles[state][w], slab, dTime,
+                            internalHeat.empty() ? 0.0 : double(internalHeat[wallFacets[w]]));
+                }
+            }
+        }
         for (size_t vi = 0; vi < vehicles.size(); ++vi) {
             auto& v = vehicles[vi];
             if (v.walls.empty()) continue;
@@ -10268,6 +10593,41 @@ try {
                 {"meanIndoorFlux_W_m2", indoorSum / area},
                 {"heatClosureMean_W_m2", closureAvailable ? closureSum / area : 0.0},
                 {"heatClosureMaxAbs_W_m2", closureAvailable ? closureMax : 0.0}};
+        }
+        // 步骤 I2：分层室内输出。building_indoor.csv 每节点每层一行（分项单位 W，正值 = 本层得热），
+        // 运行索引 buildingIndoor.summary 给出各层最高、最低、平均气温与最大相对闭合残差。
+        if (!indoor.empty()) {
+            std::ofstream csv(outputDirectory / "building_indoor.csv", node == startNode ? std::ios::trunc : std::ios::app);
+            if (node == startNode)
+                csv << "node,julianTime,building,floor,outdoorC,airC,massC,wallW,windowW,solarW,ventilationW,internalW,slabW,groundW,residualW\n";
+            csv << std::setprecision(9);
+            ProjectJson::Json summary = ProjectJson::Json::array();
+            for (size_t z = 0; z < indoor.size(); ++z) {
+                auto& zone = indoor[z];
+                if (!zone.active) continue;
+                double wallQ = 0;
+                for (size_t w : zone.walls) wallQ += opaqueShare(zone, wallFacets[w]) * facetAreas[wallFacets[w]] * wallIndoorQ[w];
+                const double windowQ = zone.gWindow * (airTemperature - zone.airK), ventQ = zone.gVent * (airTemperature - zone.airK);
+                const double stored = (zone.airCap * (zone.airK - zone.airOld) + zone.massCap * (zone.massK - zone.massOld)) / dTime;
+                const double residual = stored - (wallQ + windowQ + ventQ + zone.qSolar + zone.qGain + zone.slabQ + zone.groundQ);
+                const double scale = std::max({1.0, std::abs(wallQ), std::abs(windowQ), std::abs(ventQ), zone.qSolar, zone.qGain,
+                    std::abs(zone.slabQ), std::abs(zone.groundQ), std::abs(stored)});
+                zone.maxClosure = std::max(zone.maxClosure, std::abs(residual) / scale);
+                if (zone.airK > zone.maxAirK) { zone.maxAirK = zone.airK; zone.maxTime = meteo.julianTime; }
+                zone.minAirK = std::min(zone.minAirK, zone.airK);
+                zone.sumAirK += zone.airK;
+                ++zone.samples;
+                const auto& info = scene.indoorZones[z];
+                csv << node << ',' << meteo.julianTime << ',' << info.building << ',' << info.floor + 1 << ','
+                    << airTemperature - 273.15 << ',' << zone.airK - 273.15 << ',' << zone.massK - 273.15 << ',' << wallQ << ','
+                    << windowQ << ',' << zone.qSolar << ',' << ventQ << ',' << zone.qGain << ',' << zone.slabQ << ','
+                    << zone.groundQ << ',' << residual << '\n';
+                summary.push_back({{"building", info.building}, {"floor", info.floor + 1}, {"maxAirTemperature_C", zone.maxAirK - 273.15},
+                    {"maxTime", zone.maxTime}, {"minAirTemperature_C", zone.minAirK - 273.15},
+                    {"meanAirTemperature_C", zone.sumAirK / zone.samples - 273.15}, {"maxRelativeClosure", zone.maxClosure}});
+            }
+            runIndex.value["buildingIndoor"]["summary"] = summary;
+            runIndex.writeOrWarn();
         }
         // 步骤 J：输出车辆座舱诊断。每辆车一行 JSON（温度、能量平衡分项、相对闭合残差），
         // 写入 diagnostics/vehicle_cabin_node=<n>.json 并打印 VEHICLE_PARTS / VEHICLE_CABIN 日志行；
@@ -10874,6 +11234,9 @@ try {
             nodeRecord["urbanCanyonWind_m_s"] = urbanExchange.canyonWind;
             nodeRecord["urbanPlanAreaIndex"] = urbanExchange.planAreaIndex;
             nodeRecord["urbanFrontalAreaIndex"] = urbanExchange.frontalAreaIndex;
+            nodeRecord["urbanPlanAreaIndexSource"] = urbanIndices.planSource;
+            nodeRecord["urbanFrontalAreaIndexSource"] = urbanIndices.frontalSource;
+            nodeRecord["urbanWallArea_m2"] = canyonSurfaceArea - canyonRoadArea;
             nodeRecord["urbanCanyonConvectiveVelocity_m_s"] = canyonConvectiveVelocity;
             nodeRecord["urbanRoofWind_m_s"] = urbanExchange.roofWind;
         }

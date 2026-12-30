@@ -6,6 +6,7 @@
 //   比较诊断量与状态（温度、1/L、阵风显热、土壤历史、土柱剖面）。用法：stream_pixel_energy_check [样本数]；退出码 = 不一致项数。
 // ==========================================================================
 #include "pixeleb/energy_kernels.h"
+#include "shared/imaging/classes.h"
 #include "shared/imaging/physics/radiosity.h"
 #include "shared/imaging/physics/soil_emissivity.h"
 #include "shared/imaging/physics/structured_canopy.h"
@@ -60,10 +61,84 @@ struct MatrixLongwave final : SurfaceLongwave {
     }
 };
 
+// 独立核对物理边界和守恒，不仅仅比较同一份求解核的两个入口。
+void checkGroundExchange(const char* classFile)
+{
+    auto require = [](bool ok, const char* what) {
+        if (!ok) { std::printf("ground exchange mismatch: %s\n", what); ++failures; }
+    };
+    EnergySurface surface;
+    surface.lai = 2.0;
+    surface.temperatureCap = kKelvin;
+    surface.ground.roughness = 0.0024;
+    surface.ground.canopyUnstable = 67.0;
+    surface.ground.canopyStable = 220.0;
+    surface.soilHeatMethod = SoilHeatMethod::Direct;
+    auto s = pixelEnergySurface(surface, 1);
+    require(pxd::pxe_groundPath(s, 10, 0.2, -2) == 67 && pxd::pxe_groundPath(s, 10, 0.2, 0) == 143.5 &&
+            pxd::pxe_groundPath(s, 10, 0.2, 2) == 220, "forest endpoints and midpoint");
+    pxd::PxeNode node{};
+    node.forcing = {278, 4, 1013, 2, 900, 350};
+    node.density = 1.2;
+    node.soilArea = 1.0;
+    node.shortwave.soilSunlitFraction = 0.5;
+    node.shortwave.laiSunlit = 1.0;
+    node.shortwave.soilDirect = 900;
+    node.shortwave.leafDirect = 750;
+    // 线性算子的第 0 列是下行长波。阳叶吸收天空辐射，保证融点以上仍有正能量余量。
+    node.operatorMatrix[2][0] = s.leafEmissivity;
+    double t[] = {kKelvin, kKelvin, 283, 281};
+    pxd::PxeState state{};
+    pxd::PxeSolution sol{};
+    pxd::pxe_fluxes(s, node, 0, 0, t, state, sol);
+    require(sol.component[0].melt > 0 && sol.component[2].melt == 0 && sol.component[2].residual > 0, "snow melts, warm leaf does not");
+    const double above = sol.aero.commonHeat;
+    const double air = t[0] - sol.component[0].sensible * (sol.aero.soil - above) / (node.density * 1004.0);
+    require(above > 0 && std::abs(sol.sceneSensible - node.density * 1004.0 * (air - node.forcing.ta) / above) < 1e-8,
+            "common-air heat conservation");
+    state.soilSunlit = state.soilShaded = state.leafSunlit = state.leafShaded = node.forcing.ta;
+    node.dtSeconds = 3600;
+    node.sunlit = true;
+    node.szaDeg = 30;
+    pxd::pxe_prepareNode(s, state, node);
+    const auto solved = pxd::pxe_solveEnergyNode(s, node, state);
+    require(solved.valid && solved.converged && state.soilSunlit <= kKelvin && state.soilShaded <= kKelvin &&
+            state.leafSunlit > kKelvin && solved.meltFlux > 0, "snow cap in the nonlinear solve");
+    s.canopyUnstable = s.canopyStable = 0.0;
+    s.boundaryKb = std::log(10.0);
+    require(std::abs(pxd::pxe_groundPath(s, 10, 0.2, 0) - (10 + std::log(10.0) / 0.08)) < 1e-10, "low snow kB");
+    s.lai = 0;
+    auto bare = pxd::pxe_resistances(s, node.forcing, 0, node.density, 0, 0);
+    require(bare.commonHeat == 0 && bare.roughness == 0.0024, "bare snow");
+    if (!classFile) return;
+    ClassTableOverlay overlay;
+    overlay.entries = R"([{"code":1,"ground":{"surface":"snow"}},{"code":6,"ground":{"surface":"snow"}},
+        {"code":7,"ground":{"canopyAirResistance":{"stable":200}}},{"code":12,"ground":{"soilBoundaryResistance":45}}])";
+    std::vector<std::string> warnings, applied;
+    const auto table = loadClassTable(classFile, overlay, warnings, applied);
+    const auto& c = table.classes;
+    require(warnings.size() == 1 && applied.size() == 3, "reject incomplete pair only");
+    require(c[1].ice && c[1].ground.canopyStable == 220 && c[1].ground.canopyUnstable == 67 &&
+            c[1].groundSpectrumFile == c[15].groundSpectrumFile && c[1].ground.conductivity == 0.5, "forest snow table");
+    require(c[6].ice && std::abs(c[6].ground.boundaryKb - std::log(10.0)) < 1e-12 && c[6].ground.soilBoundaryResistance == 0 &&
+            c[6].ground.roughness == 0.0024, "snow replaces dry shrub resistance");
+    require(c[7].ground.soilBoundaryResistance == 150 && c[10].ground.soilBoundaryResistance == 150 &&
+            c[12].ground.soilBoundaryResistance == 45 && table.aerodynamics.soilBoundary == 10, "dry class overrides");
+    overlay.entries = R"([{"code":10,"ground":{"surface":"snow"}},{"code":10,"ground":{"surface":"soil"}}])";
+    warnings.clear();
+    applied.clear();
+    const auto reset = loadClassTable(classFile, overlay, warnings, applied);
+    const auto& grass = reset.classes[10];
+    require(warnings.empty() && applied.size() == 2 && !grass.ice && grass.ground.soilBoundaryResistance == 150 &&
+            grass.ground.conductivity == c[10].ground.conductivity && grass.ground.moistureResistance == c[10].ground.moistureResistance &&
+            grass.groundSpectrumFile == c[10].groundSpectrumFile, "soil after seasonal snow restores grass defaults");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
 {
+    checkGroundExchange(argc > 2 ? argv[2] : nullptr);
     const int samples = reference.samples(argc > 1 ? std::atoi(argv[1]) : 3000);
     std::mt19937_64 random(20261212);
     const auto pick = [&](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(random); };

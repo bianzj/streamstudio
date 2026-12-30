@@ -194,6 +194,7 @@ const float UE_CHARNOCK_START_Z0 = 1.0e-4;
 #define UE_SOIL_HEAT_DEPTH 2
 #define UE_PHOTOSYNTHESIS_COLLATZ 0         // photosynthesisModel（= vegetationTemperatureMethod）
 #define UE_PHOTOSYNTHESIS_MD12 1
+#define UE_PHOTOSYNTHESIS_CB6F 2            // 只有 STREAM 实现
 #define UE_DIFFUSE_FIXED 0                  // diffuseSplit（= shortwave_split::kMode*）
 #define UE_DIFFUSE_ERBS 1
 #define UE_SOIL_EMISSIVITY_HAPKE 0          // soilEmissivityModel

@@ -51,6 +51,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { TransformControls } from 'three/addons/controls/TransformControls.js'
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
 import { renderFacetInversionPanel } from './facet-inversion-panel.js'
+import { createCarbonWaterPanels } from './carbon-water-panel.js'
+import { createResultVideo, findSequences } from './result-video.js'
 import './styles.css'
 
 // 模块：DOM 简写与全局句柄。$ 取单个元素，$$ 取元素数组；api 为与服务端通信的 webApi；
@@ -2629,11 +2631,18 @@ requestAnimationFrame(animate)
 
 // 属性面板
 // 属性面板：各面板 id 对应的标题；以下是生成面板 HTML 的小工具函数（返回 HTML 字符串，t() 为界面翻译）。
-const panelTitles = { scene: '场景', light: '太阳与天空', sensor: '传感器', objects: '场景对象', materials: '材质属性', atmosphere: '大气影响', meteorology: '气象驱动', fluid: '流体力学', simulation: '仿真模拟', 'shared-geo': '地理与时间', 'shared-dem': 'DEM 地形' }
+const panelTitles = { scene: '场景', light: '太阳与天空', sensor: '传感器', objects: '场景对象', materials: '材质属性', atmosphere: '大气影响', meteorology: '气象驱动', fluid: '流体力学', water: '水循环', carbon: '碳循环', simulation: '仿真模拟', 'shared-geo': '地理与时间', 'shared-dem': 'DEM 地形' }
 function inputUnit(id, value, unit, attrs = '') { return `<div class="input-with-unit"><input class="input" id="${id}" value="${escapeHtml(value)}" ${attrs}><span>${unit}</span></div>` }
 function field(label, content) { return `<div class="field"><label>${t(label)}</label>${content}</div>` }
 function switchRow(label, id, on, disabled = false) { return `<div class="switch-row"><span>${t(label)}</span><button type="button" class="switch ${on ? 'on' : ''}" id="${id}" role="switch" aria-checked="${on}" ${disabled ? 'disabled' : ''}></button></div>` }
 function builtinNotice() { return state.inputPath ? '' : '<div class="property-group"><div class="notice">请点击“打开工程”，选择工程 JSON。</div></div>' }
+
+// “水循环”“碳循环”面板（carbon-water-panel.js）。
+const cyclePanels = createCarbonWaterPanels({
+  $, api, field, inputUnit, switchRow, getState: () => state,
+  commit: () => { syncProjectText(); refreshFromState(false) }, rerender: () => renderInspector(),
+  openMaterial: (index) => showPresetDialog('physical', index), switchToVoxel: () => selectMode('eVoxelEB', true)
+})
 
 // 作用：生成材质库中一张卡片的 HTML；values 为 [名称, 值] 列表，kind/index 写入 data 属性供点击编辑，
 // 并把标题与参数拼成小写搜索串写入 data-library-search（筛选框使用）。
@@ -2846,6 +2855,7 @@ function renderInspector() {
   renderComputeDevices()
   const c = state.config || defaultConfig()
   $('#inspectorTitle').textContent = t(panelTitles[state.panel])
+  $('.app-grid').classList.toggle('cycle-open', cyclePanels.isCyclePanel(state.panel))
   const background = c.scene.background || {}
   const dem = c.scene.demInfo
   const demNumber = (value, digits = 3) => Number.isFinite(Number(value)) ? Number(value).toLocaleString(getLocale(), { maximumFractionDigits: digits }) : '—'
@@ -3016,6 +3026,8 @@ function renderInspector() {
         <div class="property-group"><h3>热力与介质耦合</h3>${field('热浮力系数', `<input class="input" id="fluidBuoyancy" type="number" min="0" step="0.001" value="${fluid.buoyancy}" ${disabled}>`)}${field('树冠阻力系数', `<input class="input" id="fluidDrag" type="number" min="0" step="0.05" value="${fluid.dragCoefficient}" ${disabled}>`)}${field('地表换热强度', `<input class="input" id="fluidThermalCoupling" type="number" min="0" step="0.1" value="${fluid.thermalCoupling}" ${disabled}>`)}${field('火焰烟雾源强', `<input class="input" id="fluidSmokeEmission" type="number" min="0" step="0.01" value="${fluid.smokeEmission}" ${disabled}>`)}<div class="notice">建筑和刚体为固体边界，树冠为多孔阻力区；火焰提供温度和烟雾浓度源项。</div></div>
         <div class="property-group"><h3>高度切片输出</h3>${field('输出高度', inputUnit('fluidOutputHeight', fluid.outputHeight, 'm', `type="number" min="0.1" step="0.1" ${disabled}`))}${switchRow('输出风速 GeoTIFF', 'fluidWindOutputSwitch', Boolean(fluid.outputWind), !fluid.enabled)}${switchRow('输出气温 GeoTIFF', 'fluidTemperatureOutputSwitch', Boolean(fluid.outputAirTemperature), !fluid.enabled)}<div class="notice">填写高度会定位到对应流体体元；当前实际输出体元中心约为 ${resolvedOutputHeight.toFixed(2)} m。两个文件均按气象时间节点输出到 output 目录。风速文件包含水平风速大小、X 分量、垂直分量和 Y 分量；气温文件单位为 ℃。建筑内部按固体处理，在风速和气温图中写为 NoData。默认均不输出。</div></div>${builtinNotice()}`
     }
+  } else if (cyclePanels.isCyclePanel(state.panel)) {
+    html = cyclePanels.html(state.panel, c)
   } else {
     // 分支 simulation（其余面板）：输出选项、计算控制（采样/深度/周期边界/求解方法）、
     // RT–EB 耦合参数与温度模拟方法；各控件只在对应模式下出现。
@@ -3097,7 +3109,7 @@ function renderInspector() {
     // 2026-12-09 方法选项（决定 #10、#11）：土壤热通量 soilHeatMethod（surface 推荐 | depth；direct 为隐藏项）、
     //   光合模型 photosynthesisModel（collatz 推荐 | md12）；表面热历史的历史长度只在 surface 时显示。
     const soilHeat = c.control.soilHeatMethod ?? methodDefault('soilHeatMethod')
-    const temperatureMethods = energyBalanceOutput ? `<div class="property-group"><h3>温度模拟方法</h3>${field('土壤热通量', `<select class="select" id="soilHeatMethod">${methodOptionsHtml('soilHeatMethod', soilHeat)}</select>`)}${soilHeat === 'surface' ? field('表面热历史', `<select class="select" id="soilInertiaHistory"><option value="full" ${c.control.soilInertiaHistory === 'full' ? 'selected' : ''}>完整历史（8 节点 + 指数模态，新建默认）</option><option value="truncated" ${c.control.soilInertiaHistory !== 'full' ? 'selected' : ''}>仅最近 8 个节点（旧工程）</option></select>`) : ''}${field('光合模型', `<select class="select" id="photosynthesisModel">${methodOptionsHtml('photosynthesisModel', c.control.photosynthesisModel ?? methodDefault('photosynthesisModel'))}</select>`)}<div class="notice">初始温度只作为求解初值；能量平衡各时刻均由所选方法动态更新。土壤热通量方法作用于全部土壤与固体物化属性。表面热历史：半无限导热 + 表面温度历史；多层土柱：0–3 m 共 ${FORMULA_DEFAULTS.soilColumnLayers} 层（顶层 1 cm，逐层 ×1.3 加厚），下边界零通量，FacetEB 与 VoxelEB 相同；VoxelEB“多层土壤温度”结果显示这 ${FORMULA_DEFAULTS.soilColumnLayers} 层。光合模型：Collatz 对应 SCOPE biochemical，MD12 对应 SCOPE biochemical_MD12（Farquhar 型）。</div></div>` : ''
+    const temperatureMethods = energyBalanceOutput ? `<div class="property-group"><h3>温度模拟方法</h3>${field('土壤热通量', `<select class="select" id="soilHeatMethod">${methodOptionsHtml('soilHeatMethod', soilHeat)}</select>`)}${soilHeat === 'surface' ? field('表面热历史', `<select class="select" id="soilInertiaHistory"><option value="full" ${c.control.soilInertiaHistory === 'full' ? 'selected' : ''}>完整历史（8 节点 + 指数模态，新建默认）</option><option value="truncated" ${c.control.soilInertiaHistory !== 'full' ? 'selected' : ''}>仅最近 8 个节点（旧工程）</option></select>`) : ''}<div class="notice">初始温度只作为求解初值；能量平衡各时刻均由所选方法动态更新。土壤热通量方法作用于全部土壤与固体物化属性。表面热历史：半无限导热 + 表面温度历史；多层土柱：0–3 m 共 ${FORMULA_DEFAULTS.soilColumnLayers} 层（顶层 1 cm，逐层 ×1.3 加厚），下边界零通量，FacetEB 与 VoxelEB 相同；VoxelEB“多层土壤温度”结果显示这 ${FORMULA_DEFAULTS.soilColumnLayers} 层。</div><div class="notice" style="margin-top:9px">光合模型在“碳循环”面板中设置。</div></div>` : ''
     const convergenceControl = energyBalanceOutput ? `${field('未收敛可疑阈值', inputUnit('maxUnconvergedPercent', c.control.maxUnconvergedFraction * 100, '%', 'type="number" min="1" max="100" step="any"'))}<div class="notice">每个时次按有效单元统计。低于 1% 按通过记录；超过 1% 带提示继续；超过该阈值的时次标注为结果可疑，仍然保留结果并继续运行。</div>` : ''
     // 拼装 simulation 面板：运行质量/时限 → 模拟产出 → 计算控制 → 温度方法 → RT–EB 耦合。
     html = `<div class="property-group"><h3>运行质量与时限</h3>${qualityPresetControl(c)}${runTimeoutControl(c)}${convergenceControl}</div><div class="property-group"><h3>模拟产出</h3>${switchRow(imageOutputLabel, 'imageSwitch', c.sensor.image)}${processOutputSwitches}${processOutputNotice}${switchRow('输出温度', 'temperatureSwitch', c.sensor.temperature)}${switchRow('输出反照率', 'albedoSwitch', c.sensor.albedo)}</div><div class="property-group"><h3>计算控制</h3>${depthControl}${samplingControl}${periodicBoundaryControl}${heterogeneousVoxelControl}${radiationSolverControl}${collisionOrdersControl}${backendNotice}</div>${temperatureMethods}${coupling}${builtinNotice()}`
@@ -3378,6 +3390,7 @@ function bindInspector() {
   bindMethod('soilHeatMethod', undefined, true)
   bindValue('soilInertiaHistory', (v) => { c.control.soilInertiaHistory = v }, (value) => value === 'full' ? 'full' : 'truncated')
   bindMethod('photosynthesisModel')
+  if (cyclePanels.isCyclePanel(state.panel)) cyclePanels.bind(state.panel, c)
   // 流体力学参数：数值各自限幅（如最大速度 0.1–200 m/s、时间步 0.1–60 s）；
   // 风向规范到 [0, 360) °。压力迭代次数（fluid.pressureIterations）在当前面板中没有输入框，已删除旧绑定；
 // 该字段仍由 project-schema 的 normalize 保留（缺省 20，范围 2–100），以兼容引擎与旧工程。
@@ -3616,6 +3629,8 @@ function renderNavBadges() {
   $('#objectBadge').textContent = c.objects.count || '0'; $('#materialBadge').textContent = `${c.spectra.length + c.thermals.length + c.canopies.length + c.materials.length}`; $('#atmosphereBadge').textContent = t(c.atmosphere?.enabled ? '已启用' : '关闭'); $('#meteoBadge').textContent = state.inputPath ? `${c.meteo.start}–${c.meteo.end}` : t('未加载'); $('#fluidBadge').textContent = t(state.mode === 'eVoxelEB' ? (c.fluid?.enabled ? '已启用' : '关闭') : '仅 VoxelEB'); $('#simulationBadge').textContent = simulationOutputs.join(' / ')
   // 场景输入：地理/DEM 的分组徽标
   $('#geoBadge').textContent = `${Number(c.meteo.latitude).toFixed(1)}° / UTC${Number(c.meteo.timezone) >= 0 ? '+' : ''}${Number(c.meteo.timezone)}`
+  const cycleBadges = cyclePanels.badges(c, state.mode)
+  $('#waterBadge').textContent = cycleBadges.water; $('#carbonBadge').textContent = cycleBadges.carbon
   $('#demBadge').textContent = t(c.scene.demFile ? (c.scene.terrain ? '已启用' : '已载入') : '关闭')
 }
 
@@ -4403,11 +4418,14 @@ function soilMethodFields(defaults = {}) {
   return `<label class="dialog-field"><span>土壤表面阻抗方法</span><select class="select" name="soilResistanceMethod">${methodOptionsHtml('soilResistanceMethod', resistance)}</select></label><label class="dialog-field"><span>土壤热物性方法</span><select class="select" name="soilThermalMethod">${methodOptionsHtml('soilThermalMethod', thermal)}</select></label><div class="notice" style="grid-column:1 / -1">表面阻力 rss 仅在阻抗方法为“常数”时使用；导热率 λ、比热容 cs、密度 rhos 仅在热物性方法为“常数”时使用。推荐按 Sellers 1992 rss = exp(8.206 − 4.255·SMC/饱和含水量) 与 Johansen 热物性随含水量计算，饱和含水量 θs 须填写（STREAM / FacetEB / VoxelEB 同一公式）。凝露时潜热绕过 rss，不再有“含水量 < 0.03 时蒸发为 0”的截断。</div>`
 }
 
-// FacetEB building wall/roof mode for solid (Building/Soil/Ship) materials on scene objects.
+// VoxelEB 普通建筑与 FacetEB 共用墙体参数；船体另用 shipFields 中的开关。
 // 2026-12-09 方法选项（决定 #14）：室内换热系数为隐藏参数，界面不显示；用隐藏字段原样带回已有值（缺省 7.69）。
-function wallModeFields(defaults = {}) {
+function wallModeFields(defaults = {}, type) {
   const wall = defaults.wallMode === 'wall'
-  return `<label class="dialog-field"><span>墙体模式（FacetEB 对象面元）</span><select class="select" name="wallMode"><option value="shell" ${wall ? '' : 'selected'}>薄壳（两面室外，旧算法）</option><option value="wall" ${wall ? 'selected' : ''}>墙体/屋顶（厚度导热 + 恒温室内）</option></select></label>${physicalInput('墙体厚度（m，无构造层时使用）', 'wallThickness', defaults.thickness ?? 0.2, 0.01)}${physicalInput('室内温度（℃）', 'indoorTemperature', defaults.indoorTemperature ?? 22, 0.1)}<input type="hidden" name="indoorHeatTransferCoefficient" value="${escapeHtml(defaults.indoorHeatTransferCoefficient ?? SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient)}"><label class="dialog-field" style="grid-column:1 / -1"><span>构造层（由外到内，每行：厚度 m, λ W·m⁻¹·K⁻¹, ρ kg·m⁻³, cp J·kg⁻¹·K⁻¹；最多 6 层；留空 = 用上面的厚度与 λ/ρ/cs 单层均质）</span><textarea class="input" name="wallLayers" rows="3">${escapeHtml(wallLayersText(defaults.layers))}</textarea></label>`
+  const voxelBuilding = state.mode === 'eVoxelEB' && type === 'Building'
+  const title = voxelBuilding ? '墙体模式（VoxelEB 建筑体元）' : '墙体模式（FacetEB 对象面元）'
+  const shell = voxelBuilding ? '普通固体（不与室内换热）' : '薄壳（两面室外，旧算法）'
+  return `<label class="dialog-field"><span>${title}</span><select class="select" name="wallMode"><option value="shell" ${wall ? '' : 'selected'}>${shell}</option><option value="wall" ${wall ? 'selected' : ''}>墙体/屋顶（厚度导热 + 恒温室内）</option></select></label>${physicalInput('墙体厚度（m，无构造层时使用）', 'wallThickness', defaults.thickness ?? 0.2, 0.01)}${physicalInput('室内温度（℃）', 'indoorTemperature', defaults.indoorTemperature ?? 22, 0.1)}<input type="hidden" name="indoorHeatTransferCoefficient" value="${escapeHtml(defaults.indoorHeatTransferCoefficient ?? SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient)}"><label class="dialog-field" style="grid-column:1 / -1"><span>构造层（由外到内，每行：厚度 m, λ W·m⁻¹·K⁻¹, ρ kg·m⁻³, cp J·kg⁻¹·K⁻¹；最多 6 层；留空 = 用上面的厚度与 λ/ρ/cs 单层均质）</span><textarea class="input" name="wallLayers" rows="3">${escapeHtml(wallLayersText(defaults.layers))}</textarea></label>`
 }
 
 // FacetEB ship hull options (Ship materials): relative wind and waterline contact.
@@ -4978,7 +4996,7 @@ function renderPhysicalParameters() {
       physicalInput(soilType ? '导热率 λ（仅常数热物性时使用）' : '导热率 λ', 'soilLambdas', defaults.lambdas, 0.01), physicalInput('初始温度', 'soilTsoil', defaults.Tsoil, 0.1),
       physicalInput('土壤含水量 SMC', 'soilSMC', defaults.SMC, 0.1), physicalInput('饱和含水量 θs（Satwater）', 'soilSatwater', defaults.Satwater, 0.01),
       soilType ? soilMethodFields(defaults) : exchangeFields(defaults),
-      wallModeFields(defaults), type === 'Ship' ? shipFields(defaults) : '', type === 'Vehicle' ? vehicleFields(defaults) : ''
+      wallModeFields(defaults, type), type === 'Ship' ? shipFields(defaults) : '', type === 'Vehicle' ? vehicleFields(defaults) : ''
     ].join('')
   }
 }
@@ -5941,7 +5959,7 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
   } else {
     // 2026-12-08 公式统一：土壤给出阻抗 / 热物性方法选项（rss、λ、cs·rhos 仅 constant 时使用）；其余固体给出 DOE-2 对流参数。
     const soilType = state.presetPhysicalType === 'Soil'
-    parameters = `${physicalInput(soilType ? '表面阻力 rss（仅常数阻抗方法时使用）' : '表面阻力 rss', 'soilRss', defaults.rss, 1)}${physicalInput(soilType ? '比热容 cs（仅常数热物性时使用）' : '比热容 cs', 'soilCs', defaults.cs, 1)}${physicalInput(soilType ? '密度 rhos（仅常数热物性时使用）' : '密度 rhos', 'soilRhos', defaults.rhos, 1)}${physicalInput(soilType ? '导热率 λ（仅常数热物性时使用）' : '导热率 λ', 'soilLambdas', defaults.lambdas, 0.01)}${physicalInput('初始温度', 'soilTsoil', defaults.Tsoil, 0.1)}${physicalInput('土壤含水量 SMC', 'soilSMC', defaults.SMC, 0.1)}${physicalInput('饱和含水量 θs（Satwater）', 'soilSatwater', defaults.Satwater, 0.01)}${soilType ? soilMethodFields(defaults) : exchangeFields(defaults)}${wallModeFields(defaults)}${state.presetPhysicalType === 'Ship' ? shipFields(defaults) : ''}${state.presetPhysicalType === 'Vehicle' ? vehicleFields(defaults) : ''}`
+    parameters = `${physicalInput(soilType ? '表面阻力 rss（仅常数阻抗方法时使用）' : '表面阻力 rss', 'soilRss', defaults.rss, 1)}${physicalInput(soilType ? '比热容 cs（仅常数热物性时使用）' : '比热容 cs', 'soilCs', defaults.cs, 1)}${physicalInput(soilType ? '密度 rhos（仅常数热物性时使用）' : '密度 rhos', 'soilRhos', defaults.rhos, 1)}${physicalInput(soilType ? '导热率 λ（仅常数热物性时使用）' : '导热率 λ', 'soilLambdas', defaults.lambdas, 0.01)}${physicalInput('初始温度', 'soilTsoil', defaults.Tsoil, 0.1)}${physicalInput('土壤含水量 SMC', 'soilSMC', defaults.SMC, 0.1)}${physicalInput('饱和含水量 θs（Satwater）', 'soilSatwater', defaults.Satwater, 0.01)}${soilType ? soilMethodFields(defaults) : exchangeFields(defaults)}${wallModeFields(defaults, state.presetPhysicalType)}${state.presetPhysicalType === 'Ship' ? shipFields(defaults) : ''}${state.presetPhysicalType === 'Vehicle' ? vehicleFields(defaults) : ''}`
   }
   // 步骤 6：写入类型下拉框与参数；切换物化类型时更新 state.presetPhysicalType 并按 custom 重绘。
   target.innerHTML = `${presetSelect('物化类型', 'presetPhysicalType', 'physicalType', typeOptions)}${parameters}`
@@ -6677,7 +6695,8 @@ function runSetupSummary() {
 
 async function checkRunInputs() {
   const specular = meshSpecularRunError(state.mode, state.config)
-  const { errors } = validateProject({ ...state.project, mode: state.mode, configuration: state.config })
+  const { errors, warnings } = validateProject({ ...state.project, mode: state.mode, configuration: state.config })
+  if (state.mode === 'eVoxelEB') for (const text of warnings.filter((item) => item.includes('不计算水量平衡'))) addLog(t(text), 'warning')
   if (specular) errors.unshift(specular)
   // C1-9：validateProject 对中心投影高度 ≤ 0 只给 warning（不阻断打开/保存）；运行前在此阻断。
   const sensorHeightIssue = perspectiveSensorHeightError(state.config?.sensor)
@@ -7117,6 +7136,7 @@ function handleSimulationEvent(event) {
     }
     setRunning(false)
     renderRunProgress(event.elapsed)
+    cyclePanels.invalidate()
     if (partial) addLog(`${event.completedNodeCount ? `${event.completedNodeCount} 个节点的` : '已写出的'}结果已保留，可在结果中查看`, 'warning')
     const qualityLines = runQualitySummary(state.runQuality)
     for (const line of qualityLines) addLog(line.text, line.kind)
@@ -7561,6 +7581,8 @@ async function drawImagePreview(result, file) {
 // 作用：释放结果三维视图（three.js）占用的几何体、材质、纹理、渲染器和 WebGL 上下文，
 //   并移除 DOM；可重复调用（无 viewer 时仅清除分析预览样式）。
 function disposeResultViewer() {
+  resultVideo?.dispose()
+  resultVideo = null
   $('#resultPreview')?.classList.remove('analysis-preview')
   if (!resultViewer) return
   resultViewer.resizeObserver?.disconnect()
@@ -8881,6 +8903,7 @@ function isStatisticsResult(file) {
 }
 
 function resultFilesForView() {
+  if (state.resultView === 'video') return findSequences(state.resultFiles).flatMap((sequence) => sequence.files)
   if (state.resultView === 'image') return state.resultFiles.filter((file) => ['tiff', 'envi', 'image'].includes(file.kind))
   if (state.analysisType === 'change') return changeResultFiles()
   if (state.analysisType === '3d') return threeDimensionalOutputEnabled() ? state.resultFiles.filter((file) => ['facet', 'process'].includes(file.kind)) : []
@@ -8898,8 +8921,11 @@ function resultFileDisplayName(file) {
 // 作用：按当前视图（图像/分析）和分析类型刷新结果对话框的标题与标签页高亮。
 function updateResultViewHeader() {
   const analysis = state.resultView === 'analysis'
-  $('#resultDialogTitle').textContent = analysis ? '分析' : '图像结果'
-  $('#resultImageTab').classList.toggle('active', !analysis)
+  const video = state.resultView === 'video'
+  $('#resultDialogTitle').textContent = analysis ? '分析' : video ? '动态视频' : '图像结果'
+  $('#resultImageTab').classList.toggle('active', !analysis && !video)
+  $('#resultVideoTab').classList.toggle('active', video)
+  $('#resultDialog .result-dialog').classList.toggle('video-view', video)
   $('#resultAnalysisTab').classList.toggle('active', analysis)
   $('#resultAnalysisTabs').hidden = !analysis
   const tabs = { angle: '#angleAnalysisTab', band: '#bandAnalysisTab', time: '#timeAnalysisTab', change: '#changeAnalysisTab', '3d': '#threeAnalysisTab' }
@@ -8913,7 +8939,7 @@ async function setResultView(view, openFirst = true) {
   state.changeAnalysisRequest += 1
   disposeResultViewer()
   state.resultRaster = null
-  state.resultView = view === 'analysis' ? 'analysis' : 'image'
+  state.resultView = ['analysis', 'video'].includes(view) ? view : 'image'
   state.selectedResult = null
   updateResultViewHeader()
   renderResultFiles()
@@ -8921,8 +8947,38 @@ async function setResultView(view, openFirst = true) {
     if (openFirst) await renderChangeAnalysis()
     return
   }
+  if (state.resultView === 'video') return
   const first = resultFilesForView()[0]
   if (openFirst && first) await openResultFile(first)
+}
+
+// 作用：“动态视频”视图：左侧列出能连成视频的影像序列，右侧播放选中的一条（缺省第一条）。
+let resultVideo = null
+let videoSequenceKey = ''
+function renderVideoSequences() {
+  const sequences = findSequences(state.resultFiles)
+  if (!sequences.length) {
+    const requirement = '需要“图像输出”，且至少两个时刻、航点或观测角度的 TIFF 影像。'
+    $('#resultFiles').innerHTML = `<div class="result-empty-list">尚无可播放的影像序列。<br>${requirement}</div>`
+    disposeResultViewer()
+    emptyResultPreview('尚无可播放的影像序列', requirement)
+    return
+  }
+  const open = (sequence) => {
+    videoSequenceKey = sequence.key
+    $$('#resultFiles .result-file').forEach((button) => button.classList.toggle('active', sequences[Number(button.dataset.index)] === sequence))
+    disposeResultViewer()
+    $('#resultStatus').textContent = ''
+    resultVideo = createResultVideo({ host: $('#resultPreview'), sequence, api, toast, escapeHtml })
+  }
+  $('#resultFiles').innerHTML = sequences.map((sequence, index) => {
+    const range = `${sequence.label(sequence.files[0])} → ${sequence.label(sequence.files.at(-1))}`
+    const height = sequence.files[0].outputHeight ? ` · H=${sequence.files[0].outputHeight}` : ''
+    const detail = `${t(sequence.kindLabel)} · ${sequence.files.length} ${t('帧')}${height}`
+    return `<button class="result-file" data-index="${index}" title="${escapeHtml(sequence.files[0].path)}"><span class="result-file-icon"><svg><use href="#i-play"/></svg></span><span><strong>${escapeHtml(sequence.product)}</strong><small>${escapeHtml(detail)}</small><small>${escapeHtml(range)}</small></span></button>`
+  }).join('')
+  $$('#resultFiles .result-file').forEach((button) => button.addEventListener('click', () => open(sequences[Number(button.dataset.index)])))
+  open(sequences.find((sequence) => sequence.key === videoSequenceKey) || sequences[0])
 }
 
 // 作用：切换分析类型（angle/band/time/change/3d，非法值回退为 angle），其余同 setResultView。
@@ -8947,6 +9003,7 @@ async function setAnalysisType(type, openFirst = true) {
 // 作用：渲染左侧结果文件列表；当前视图没有文件时显示空状态与所需前置条件。
 // 说明：变化分析中点击文件 = 设为 B（点到 A 本身时不变），并把波段重置为 0。
 function renderResultFiles() {
+  if (state.resultView === 'video') { renderVideoSequences(); return }
   const visibleFiles = resultFilesForView()
   if (!visibleFiles.length) {
     const analysis = state.resultView === 'analysis'
@@ -9007,6 +9064,7 @@ async function refreshResults(openFirst = false, chooseHistoryView = false) {
     }
   }
   renderResultFiles()
+  if (state.resultView === 'video') return
   if (state.resultView === 'analysis' && state.analysisType === 'change') {
     await renderChangeAnalysis()
     return
@@ -9057,7 +9115,7 @@ async function showResults(view = 'image', analysisType = null, historyDirectory
   $('#resultDialog').hidden = false
   if (view === '3d') { state.resultView = 'analysis'; state.analysisType = '3d' }
   else if (view === 'analysis') { state.resultView = 'analysis'; if (analysisType) state.analysisType = analysisType }
-  else state.resultView = 'image'
+  else state.resultView = view === 'video' ? 'video' : 'image'
   state.selectedResult = null
   updateResultViewHeader()
   try {
@@ -10000,11 +10058,13 @@ $('#engineBtn').addEventListener('click', chooseEngine)
 $('#openOutputBtn').addEventListener('click', () => showResults('image'))
 $('#openImageResultsTopBtn').addEventListener('click', () => showResults('image'))
 $('#open3dResultsTopBtn').addEventListener('click', () => showResults('3d'))
+$('#openVideoResultsTopBtn').addEventListener('click', () => showResults('video'))
 $('#openTimeAnalysisBtn').addEventListener('click', () => showResults('analysis', 'time'))
 $('#openAngleAnalysisBtn').addEventListener('click', () => showResults('analysis', 'angle'))
 $('#openBandAnalysisBtn').addEventListener('click', () => showResults('analysis', 'band'))
 $('#openChangeAnalysisBtn').addEventListener('click', () => showResults('analysis', 'change'))
 $('#resultImageTab').addEventListener('click', () => setResultView('image'))
+$('#resultVideoTab').addEventListener('click', () => setResultView('video'))
 $('#resultAnalysisTab').addEventListener('click', () => setResultView('analysis'))
 $('#angleAnalysisTab').addEventListener('click', () => setAnalysisType('angle'))
 $('#bandAnalysisTab').addEventListener('click', () => setAnalysisType('band'))

@@ -37,6 +37,8 @@ public:
     nanovdb::GridHandle<BufferT> nanoHandle;
 
     std::vector<VoxelLink> voxellinks;
+    // Optional CPU sidecar indexed by voxel link. OBJ area in cell-face units; zero = unknown.
+    std::vector<float> buildingFaceAreas;
     std::vector<VoxelHex> voxelHexs;
     std::vector<Spectral> spectrals;
     std::vector<Thermal> thermals;

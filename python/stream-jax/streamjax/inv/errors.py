@@ -26,8 +26,9 @@ def observation_precision(covariance, *, variant="st", settings=None):
 
 def _observation_precision_st(covariance, tolerance):
     transpose = jnp.swapaxes(covariance, -1, -2)
+    tol = jnp.maximum(jnp.asarray(tolerance, dtype=covariance.dtype), 64.0 * jnp.finfo(covariance.dtype).eps)
     scale = jnp.maximum(1.0, jnp.maximum(jnp.abs(covariance), jnp.abs(transpose)))
-    finite_and_symmetric = jnp.all(jnp.isfinite(covariance) & (jnp.abs(covariance - transpose) <= tolerance * scale),
+    finite_and_symmetric = jnp.all(jnp.isfinite(covariance) & (jnp.abs(covariance - transpose) <= tol * scale),
                                   axis=(-2, -1))
     eye = jnp.eye(covariance.shape[-1], dtype=covariance.dtype)
     # STREAM uses the accepted lower triangle for the factorization.

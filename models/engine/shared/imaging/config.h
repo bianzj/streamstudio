@@ -166,6 +166,10 @@ struct ImageConfig {
     // 2026-12-20：逐像元土壤（干端）宽带发射率 surface.soilEmissivity（常数或栅格，例如 ASTER GED 裸土发射率底图）。
     //   NaN / 越界（≤0.8 或 >1）的像元用地类值；EB 与热红外成像共用（湿端仍按 soilEmissivityWet 规则，Hapke 角度形状按地类表缩放）。
     Field soilEmissivityField;
+    // 2026-12-26：逐像元干土短波反照率 surface.soilAlbedo（常数或静态栅格，例如 HR-GACD 裸土反照率底图），只定明暗：
+    //   普通土壤反推 BSM 亮度，有给定波谱的土壤地类（沙漠 16）整体缩放波谱；NaN / 越界（<0.02 或 >0.80）的像元沿用原光谱。
+    //   能量平衡与光学共用同一张表（ground_albedo.h）。
+    Field soilAlbedoField;
     // 2026-12-08：用户地类参数（classTable.file / classTable.entries），按地类码深度合并到内置 classes.json。
     std::filesystem::path classTableFile;
     std::string classTableEntries;
@@ -292,7 +296,7 @@ struct ImageConfig {
     //   canopyResistanceNetwork：ground | scope（SCOPE (LAI+1) 放大）。
     //   soilBottomBoundary：zeroFlux | fixedTemperature（只对 soilHeatMethod = depth 有效）；fixed 的深层温度依次取
     //     deepSoilTemperature（K）、ERA5 stl4、起转初值（警告）。
-    //   photosynthesisModel：collatz | md12；st 没有 md12 实现，按 collatz 并警告（photosynthesisModel 记录实际用的值）。
+    //   photosynthesisModel：collatz | md12 | cb6f；st 没有 md12 实现，按 collatz 并警告（photosynthesisModel 记录实际用的值）。
     stream::unified::StabilityCorrection stabilityCorrection = stream::unified::StabilityCorrection::on;
     stream::unified::HeatRoughnessMethod heatRoughnessMethod = stream::unified::HeatRoughnessMethod::formula;
     bool heatRoughnessMethodSet = false;
@@ -304,6 +308,7 @@ struct ImageConfig {
     stream::unified::SoilBottomBoundary soilBottomBoundary = stream::unified::SoilBottomBoundary::zeroFlux;
     double deepSoilTemperature = std::numeric_limits<double>::quiet_NaN();  // K; NaN = not given
     stream::unified::PhotosynthesisModel photosynthesisModel = stream::unified::PhotosynthesisModel::collatz;
+    double cb6fVqmaxRatio = 3.5;  // photosynthesisModel = cb6f：Vqmax25 / Vcmax25
     // 方法键的提示：optionWarnings 进入运行 warning（scene_summary.json warnings，未实现 / 不可用的取值、夹取等）；
     // optionNotes 只写日志（旧键名 / 旧取值按别名读取，不算降级）。
     std::vector<std::string> optionWarnings, optionNotes;

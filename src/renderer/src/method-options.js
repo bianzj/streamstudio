@@ -10,7 +10,7 @@
 //   METHOD_OPTIONS 定义；未知取值回退推荐值并给出警告（健壮优先，决定文档用户规则 4），不报错。
 // ==========================================================================
 
-import { FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault } from './param-defaults.js'
+import { FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault, SOIL_WATER_METHOD_KEYS, SOIL_WATER_NUMBERS } from './param-defaults.js'
 
 // 界面文字（中文；英文在 i18n.js）。键与 METHOD_OPTIONS 一致；stabilityCorrection 的取值用字符串 'true'/'false'/'prescribedL'。
 export const METHOD_LABELS = Object.freeze({
@@ -24,9 +24,19 @@ export const METHOD_LABELS = Object.freeze({
   soilResistanceMethod: { sellers: 'Sellers 1992（随含水量，推荐）', constant: '常数（用上面的 rss）' },
   soilThermalMethod: { johansen: 'Johansen（随含水量，推荐）', constant: '常数（用上面的 λ、cs·rhos）' },
   soilHeatMethod: { surface: '表面热历史（推荐）', depth: '多层土柱 0–3 m', direct: '瞬时 G = 0.35·Rn（旧工程设置）' },
-  photosynthesisModel: { collatz: 'Collatz（推荐）', md12: 'MD12（Farquhar）' },
+  photosynthesisModel: { collatz: 'Collatz（推荐）', md12: 'MD12（Farquhar）', cb6f: 'CB6F（Johnson–Berry 2021）' },
   diffuseSplit: { erbs: '逐节点：实测列或 Erbs（推荐）', fixed: '固定比例' },
-  soilEmissivityModel: { hapke: 'Hapke 角度效应（推荐）', constant: '各向同性常数' }
+  soilEmissivityModel: { hapke: 'Hapke 角度效应（推荐）', constant: '各向同性常数' },
+  leafStressTarget: { vcmaxG0: 'Vcmax 与 g0（推荐）', vcmax: '仅 Vcmax（旧工程设置）' },
+  infiltration: { 'green-ampt': 'Green–Ampt（推荐）', constant: '固定上限' },
+  percolation: { campbell: 'Campbell（推荐）', capped: '固定上限' },
+  lateralFlow: { routing: '逐列汇流（推荐）', none: '不计算' },
+  ponding: { 'fill-spill': '洼地蓄满后溢流（推荐）', none: '不积水' },
+  boundary: { open: '可流出场景（推荐）', closed: '封闭' },
+  interception: { bucket: '水桶法（推荐）', none: '不计算' },
+  wetCanopy: { deardorff: 'Deardorff 1978（推荐）', none: '不区分干湿叶' },
+  overlandFlow: { kinematic: 'Manning 漫流（推荐）', instant: '瞬时汇流（旧工程设置）' },
+  soilSpectrum: { 'per-column': '逐列含水量（推荐）', 'field-mean': '全场平均（旧工程设置）' }
 })
 
 const escapeOption = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char])
@@ -35,11 +45,11 @@ const escapeOption = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) =
 export const isHiddenMethod = (key, value) => METHOD_OPTIONS[key].values.includes(value) && !METHOD_OPTIONS[key].ui.includes(value)
 
 // 作用：生成 <option> 列表：界面可选值（推荐在前）；当前值是隐藏项时追加一项，保证读旧工程时不丢设置。
-// labels 可覆盖个别文字（例如 STREAM 只有部分取值可用时）。
-export function methodOptionsHtml(key, current, labels = {}) {
+// labels 可覆盖个别文字，choices 可替换界面可选值（例如 STREAM 与三维引擎实现的取值不同时）。
+export function methodOptionsHtml(key, current, labels = {}, choices = METHOD_OPTIONS[key].ui) {
   const spec = METHOD_OPTIONS[key]
   const text = { ...METHOD_LABELS[key], ...labels }
-  const values = spec.ui.includes(current) || !spec.values.includes(current) ? spec.ui : [...spec.ui, current]
+  const values = choices.includes(current) || !spec.values.includes(current) ? choices : [...choices, current]
   const selected = spec.values.includes(current) ? current : spec.values[0]
   return values.map((value) => `<option value="${escapeOption(String(value))}"${value === selected ? ' selected' : ''}>${escapeOption(text[String(value)] ?? String(value))}</option>`).join('')
 }
@@ -111,6 +121,12 @@ export function heatRoughnessSettings(method, kb, warn = () => {}, where = '', f
 //   control.soilTemperatureMethod、control.vegetationTemperatureMethod、light.diffuseFractionMode、
 //   scene.background.heterogeneityEnabled（材质见 sceneMaterialMethods）。
 export function sceneMethodSettings(configuration = {}, warn = () => {}) {
+  // cb6f 只有 STREAM 实现：三维工程写了就按 collatz 并警告（与引擎 method_options.h 相同）。
+  const scenePhotosynthesis = (value) => {
+    if (value !== 'cb6f') return value
+    warn('control.photosynthesisModel = "cb6f" 只有 STREAM 像元引擎实现，三维引擎已按 collatz 处理')
+    return methodDefault('photosynthesisModel')
+  }
   const control = isObject(configuration.control) ? configuration.control : {}
   const light = isObject(configuration.light) ? configuration.light : {}
   const background = isObject(configuration.scene?.background) ? configuration.scene.background : {}
@@ -130,8 +146,8 @@ export function sceneMethodSettings(configuration = {}, warn = () => {}) {
       soilHeatMethod: chooseMethod('soilHeatMethod', control.soilHeatMethod,
         integerAlias(SOIL_HEAT_ALIASES, control.soilTemperatureMethod) ?? integerAlias(SOIL_HEAT_ALIASES, soilMaterial?.params?.method), warn, where),
       // 决定 #11：旧 control.vegetationTemperatureMethod 0/1 = collatz/md12。
-      photosynthesisModel: chooseMethod('photosynthesisModel', control.photosynthesisModel,
-        integerAlias(PHOTOSYNTHESIS_ALIASES, control.vegetationTemperatureMethod), warn, where)
+      photosynthesisModel: scenePhotosynthesis(chooseMethod('photosynthesisModel', control.photosynthesisModel,
+        integerAlias(PHOTOSYNTHESIS_ALIASES, control.vegetationTemperatureMethod), warn, where))
     },
     // 决定 #12：旧 light.diffuseFractionMode（fixed / erbs）；两者都缺 → erbs。
     light: {
@@ -167,6 +183,51 @@ export function sceneMaterialMethods(item = {}, warn = () => {}) {
   delete params.thermalMethod
   delete params.method
   return params
+}
+
+// 作用：规整 configuration.scene.soilWater（VoxelEB 土壤水柱）。没有这一节的工程返回 undefined（保持不启用）。
+//   引擎遇到类型不对的键会整体退回固定含水量，所以这里把无效键删掉（由引擎取缺省）并给出警告；不补写缺省值，不认识的键原样保留。
+export function soilWaterSettings(source, warn = () => {}) {
+  if (!isObject(source)) return undefined
+  const where = 'scene.soilWater.'
+  const next = { ...source }
+  if (next.enabled !== undefined) next.enabled = !(next.enabled === false || next.enabled === 0 || String(next.enabled).trim().toLowerCase() === 'false')
+  for (const key of SOIL_WATER_METHOD_KEYS) {
+    if (blank(next[key])) delete next[key]
+    else next[key] = chooseMethod(key, next[key], undefined, warn, where)
+  }
+  for (const [key, [, low, high]] of Object.entries(SOIL_WATER_NUMBERS)) {
+    if (blank(next[key])) { delete next[key]; continue }
+    const value = Number(next[key])
+    if (Number.isFinite(value) && value >= low && value <= high) next[key] = value
+    else { warn(`${where}${key} = ${JSON.stringify(next[key])} 超出 ${low}–${high}，已改用缺省值`); delete next[key] }
+  }
+  for (const key of ['compensate', 'irrigationAboveCanopy']) if (next[key] !== undefined && typeof next[key] !== 'boolean') delete next[key]
+  for (const [key, valid] of [['thicknessM', (v) => v > 0], ['initialTheta', (v) => v >= 0 && v <= 1]]) {
+    if (next[key] === undefined) continue
+    const values = Array.isArray(next[key]) && next[key].length === 3 && !next[key].some(blank) ? next[key].map(Number) : []
+    if (values.length === 3 && values.every((v) => Number.isFinite(v) && valid(v))) next[key] = values
+    else { warn(`${where}${key} 须为三个有效数值，已改用缺省值`); delete next[key] }
+  }
+  if (next.inputs !== undefined) {
+    const amount = (value) => { const number = Number(value); return Number.isFinite(number) && number > 0 ? Math.min(1e5, number) : 0 }
+    const rows = (Array.isArray(next.inputs) ? next.inputs : []).filter(isObject)
+    next.inputs = rows.filter((row) => !blank(row.node) && Number.isInteger(Number(row.node)) && Number(row.node) >= 0)
+      .map((row) => ({ ...row, node: Number(row.node), rainMm: amount(row.rainMm), irrigationMm: amount(row.irrigationMm) }))
+    if (next.inputs.length !== rows.length) warn(`${where}inputs 有 ${rows.length - next.inputs.length} 行节点号无效，已忽略`)
+  }
+  return next
+}
+
+// 作用：列出会让引擎放弃水量平衡、退回固定含水量的参数问题（空数组 = 可用）。界面、保存校验与运行前提示共用。
+export function soilWaterProblems(settings) {
+  if (!isObject(settings) || settings.enabled === false) return []
+  const value = (key) => settings[key] ?? SOIL_WATER_NUMBERS[key][0]
+  const problems = []
+  if (!(value('wiltingPoint') < value('fieldCapacity') && value('fieldCapacity') < value('saturation'))) problems.push('土壤水参数须满足：萎蔫点 < 田间持水量 < 饱和含水量')
+  if (!(value('stressWiltingWetness') < value('stressCriticalWetness'))) problems.push('水分胁迫阈值须满足：完全胁迫 < 开始胁迫')
+  if (settings.initialTheta?.some((theta) => theta > value('saturation'))) problems.push('初始含水量不能大于饱和含水量')
+  return problems
 }
 
 // 作用：STREAM 影像工程 temperature.energy 的别名转换（决定 #1–#13 的 STREAM 部分），返回新的 energy 对象（不改输入）。

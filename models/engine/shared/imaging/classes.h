@@ -35,7 +35,7 @@ enum class GroundSurfaceKind { Soil, Water, Snow, Impervious, Flat };
 
 // 结构体：单个地类的全部参数（冠层、叶片 PROSPECT-D、光合、地面、气孔/阻抗等），由 loadClassTable 填充。
 // groundReflectance 为非土壤地面的宽带/回退反射率；groundSpectrum 为可选自定义 (波长 nm/μm, 反射率) 控制点；
-// ice = true 时该类组分温度上限为 273.15 K（融化热汇）。
+// ice = true 时该类地面温度上限为 273.15 K（融化热汇），不限制叶温。
 struct ClassParameters {
     SurfaceKind surface = SurfaceKind::Missing;
     std::string name;
@@ -48,7 +48,13 @@ struct ClassParameters {
     std::filesystem::path groundSpectrumFile;
     std::vector<std::pair<double, double>> groundSpectrumPoints;
     Ground ground;
-    bool ice = false;  // ground.surface is snow / ice / glacier: component temperatures are capped at 273.15 K (energy.iceMelt)
+    // 2026-12-26：该地类的 ground 块自己给了热参数（conductivity / volumetricCapacity / thermalInertia）或 surfaceResistance。
+    // 土壤类地面（如沙漠 16）给了就直接用，不按含水量计算，也不被运行配置的 energy.soil* 覆盖（那些键只管其他土壤）。
+    bool groundThermalGiven = false;
+    bool groundResistanceGiven = false;
+    // 正值：未冻结湿地使用饱和含水量下限和此土壤边界层阻抗（s/m）；0：普通地面。
+    double warmWetlandBoundaryResistance = 0.0;
+    bool ice = false;  // ground.surface is snow / ice / glacier: ground temperatures are capped at 273.15 K (energy.iceMelt)
     // 2026-12-06（TiRT 移植 T1）：冠层结构——均质（缺省）、垄行或离散树冠。平地像元的光学与热红外成像按该结构计算
     // （physics/structured_canopy）；能量平衡、反演与同化仍按均质冠层。来源见 parseCanopyStructure。
     // Canopy structure of the class: homogeneous (default), rows or crowns. Used by the optical and thermal imaging of

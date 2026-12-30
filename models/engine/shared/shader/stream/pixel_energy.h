@@ -94,6 +94,10 @@ struct PxeSurface {
     PXE_T conductivity;
     PXE_T volumetricCapacity;
     PXE_T heatRoughnessKb;
+    PXE_T groundRoughness;
+    PXE_T boundaryKb;
+    PXE_T canopyUnstable;
+    PXE_T canopyStable;
     int heatRoughnessScheme;
     bool fixedBottom;
     PXE_T bottomTemperature;
@@ -109,6 +113,8 @@ struct PxeSurface {
     bool stressG0;             // 2026-12-20 leafStressTarget = vcmaxG0：β(θ) 也乘 Ball–Berry 残余导度 g0
     bool temperatureCorrection;
     PXE_T leafTemperature[5];
+    bool cb6f;                 // photosynthesisModel = cb6f（Johnson & Berry 2021，只用于 C3）
+    PXE_T cb6fRatio;           // Vqmax25 / Vcmax25
     // aero
     PXE_T cd;
     PXE_T cd1;
@@ -460,6 +466,8 @@ struct PxeFarquhar {
     PXE_T effcon;
     PXE_T rd;
     PXE_T ppm2bar;
+    bool cb6f;
+    PXE_T cyclicYield;         // cb6f：环式电子流的 ATP 产率 nc（nl = 0.75 nc）
 };
 
 PX_FN PXE_T pxe_smallerRoot(PXE_T a, PXE_T b, PXE_T c)
@@ -474,6 +482,8 @@ PX_FN PXE_T pxe_assimilation(PX_IN(PxeFarquhar) f, PXE_T ciPpm)
     PXE_T vc = f.c4 ? f.vcmax : f.vcmax * (ci - f.gamma) / (f.mm + ci);
     PXE_T vs = f.c4 ? f.kpep * ci : f.vsC3;
     PXE_T ve = f.c4 ? f.je * f.effcon : f.je * (ci - f.gamma) / (ci + 2.0 * f.gamma) * f.effcon;
+    // cb6f：je = PSI 电子流 JP700。Aj = JP700 / eta (Ci - G*) / (4 Ci + 8 G*)，eta = 1 - nl/nc + (3 + 7 G*/Ci) / ((4 + 8 G*/Ci) nc)，nl/nc = 0.75。
+    if (f.cb6f) ve = f.je * (ci - f.gamma) / (ci + 2.0 * f.gamma + (3.0 * ci + 7.0 * f.gamma) / f.cyclicYield);
     PXE_T v = pxe_smallerRoot(0.8, -(vc + ve), vc * ve);
     PXE_T ag = pxe_smallerRoot(0.98, -(v + vs), v * vs);
     return ag - f.rd;
@@ -632,6 +642,18 @@ PX_FN PXE_T pxe_leafBiochemistry(PX_IN(PxeSurface) s, PXE_T leafTemperature, PXE
     f.rd = s.respiration * vcmax25 * PX_DEXP(PX_DLOG(1.8) * qt) / (1.0 + PX_DEXP(1.3 * (leafTemperature - trdm)));
     PXE_T po0 = 4.0 / (0.05 + kd + 4.0);
     f.je = 0.5 * po0 * par;
+    f.cb6f = s.cb6f && !c4;
+    f.cyclicYield = 1.0;
+    if (f.cb6f) {
+        // JP700 = Q Vqmax / (Q + Vqmax / (a1 phi1max))；a1 = 1 - 0.52，phi1max = 14.5 / 15.1；Vqmax 活化能 43540 J/mol；
+        // 高温失活放在 nl、nc 上（Hd = 152040 J/mol，S = 495 J/mol/K）。
+        PXE_T dt = tcor * (leafTemperature - tref);
+        PXE_T tk = tref + dt;
+        PXE_T vqmax = PX_DMAX(s.cb6fRatio * vcmax25 * PX_DEXP(43540.0 / 8.314 * dt / (tref * tk)), 1.0e-6);
+        PXE_T q = PX_DMAX(par, 0.0);
+        f.je = q * vqmax / (q + vqmax / (0.48 * 14.5 / 15.1));
+        f.cyclicYield = (1.0 + PX_DEXP((495.0 * tref - 152040.0) / (8.314 * tref))) / (1.0 + PX_DEXP((495.0 * tk - 152040.0) / (8.314 * tk)));
+    }
     f.gamma = 0.5 * oxygen / specificity;
     f.ppm2bar = 1e-6 * (p * 1e-3);
     f.c4 = c4;
@@ -847,6 +869,7 @@ PX_FN void pxe_advanceIntervals(PX_IN(PxeIntervals) intervals, PXE_T dtSeconds, 
 
 // ---------------------------------------------------------------- 阻抗网络（energy.cpp aerodynamicResistances<PXE_T>）
 struct PxeResistances {
+    PXE_T commonHeat;  // 冠层空气至参考高度的共享感热路径（不从水汽阻抗扣除）
     PXE_T leaf;
     PXE_T soil;
     PXE_T ustar;
@@ -867,8 +890,8 @@ PX_FN PXE_T pxe_bareSoilResistance(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forcin
                                     PXE_T inverseObukhov, PXE_T density, PXE_T sceneSensible)
 {
     PXE_T viscosity = pxe_airKinematicViscosity(forcing.ta, forcing.p * 100.0);
-    PXE_T kb = pxe_heatRoughnessKb(s.heatRoughnessScheme, 0.01, ustar, sceneSensible, density, viscosity, s.heatRoughnessKb);
-    return pxe_bulkResistance(height, 0.01, kb, wind, inverseObukhov);
+    PXE_T kb = pxe_heatRoughnessKb(s.heatRoughnessScheme, s.groundRoughness, ustar, sceneSensible, density, viscosity, s.heatRoughnessKb);
+    return pxe_bulkResistance(height, s.groundRoughness, kb, wind, inverseObukhov);
 }
 
 PX_FN PXE_T pxe_logRatio(PXE_T argument0)
@@ -879,15 +902,28 @@ PX_FN PXE_T pxe_logRatio(PXE_T argument0)
     return PX_DLOG((e - 1.0) / (e + 1.0));
 }
 
-PX_FN PxeResistances pxe_resistances(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forcing, PXE_T inverseObukhov, PXE_T density, PXE_T sceneSensible)
+PX_FN PXE_T pxe_groundPath(PX_IN(PxeSurface) s, PXE_T soilProfile, PXE_T ustar, PXE_T airMinusGround)
+{
+    if (s.canopyUnstable > 0.0) {
+        // 林下雪面：地气温差 ±1 K 内平滑过渡，替换整段廓线和边界层，而不是再加一次。
+        PXE_T x = PX_DCLAMP(0.5 + 0.5 * airMinusGround, 0.0, 1.0);
+        return s.canopyUnstable + (s.canopyStable - s.canopyUnstable) * x * x * (3.0 - 2.0 * x);
+    }
+    PXE_T boundary = s.boundaryKb > 0.0 ? s.boundaryKb / (PXE_KARMAN * PX_DMAX(ustar, 0.01)) : s.soilBoundary;
+    return soilProfile + boundary;
+}
+
+PX_FN PxeResistances pxe_resistances(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forcing, PXE_T inverseObukhov, PXE_T density,
+                                    PXE_T sceneSensible, PXE_T airMinusGround)
 {
     PxeResistances result;
+    result.commonHeat = 0.0;
     result.leaf = 0.0;
     result.soil = 0.0;
     result.ustar = 0.001;
     result.displacement = 0.0;
     result.height = 1.0;
-    result.roughness = 0.01;
+    result.roughness = s.groundRoughness;
     result.weight = 0.0;
     result.limited = false;
     PXE_T lai = PX_DMAX(s.lai, 0.0);
@@ -901,13 +937,15 @@ PX_FN PxeResistances pxe_resistances(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forc
     PXE_T profileReference = z + weight * (PX_DMAX(z, 2.5 * hc) - z);
     PXE_T referenceZeta = profileReference * inverseObukhov;
     result.limited = referenceZeta > 1.0 || referenceZeta < -5.0;
+    // 对整条廓线使用同一个受限的 1/L，避免各高度独立截断后出现不一致的梯度。
+    if (s.canopyNetwork == 0) inverseObukhov = PX_DCLAMP(inverseObukhov, -5.0 / profileReference, 1.0 / profileReference);
     result.weight = weight;
     // 裸土整体阻抗：无叶与稀疏植被（权重 < 1）两处用同一组参数，只算一次（GPU 核的代码量；值与原式两处分别计算相同）。
     bool leafy = lai > 0.0;
     PXE_T bareUstar = 0.0;
     PXE_T bareSoil = 0.0;
     if (!leafy || weight < 1.0) {
-        bareUstar = pxe_frictionVelocity(wind0, z, 0.01, inverseObukhov);
+        bareUstar = pxe_frictionVelocity(wind0, z, s.groundRoughness, inverseObukhov);
         bareSoil = PX_DMIN(pxe_bareSoilResistance(s, forcing, z, wind0, bareUstar, inverseObukhov, density, sceneSensible), cap);
     }
     if (!leafy) {
@@ -915,10 +953,10 @@ PX_FN PxeResistances pxe_resistances(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forc
         result.soil = bareSoil;
         result.leaf = 0.0;
         result.height = z;
-        result.roughness = 0.01;
         result.weight = 0.0;
         return result;
-    }    PXE_T sq = PX_DSQRT(PX_DMAX(s.cd1 * lai / 2.0, 1e-8));
+    }
+    PXE_T sq = PX_DSQRT(PX_DMAX(s.cd1 * lai / 2.0, 1e-8));
     PXE_T g1 = PX_DMAX(PX_DPOW(PX_DMAX(s.cssoil + s.cr * lai / 2.0, 1e-8), -0.5), 3.3);
     PXE_T n = s.cd * lai / (2.0 * PXE_KARMAN * PXE_KARMAN);
     PXE_T zr = 2.5 * hc;
@@ -930,20 +968,36 @@ PX_FN PxeResistances pxe_resistances(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forc
     PXE_T rai = z > zr ? 1.0 / (PXE_KARMAN * ustar) *
         (PX_DLOG(PX_DMAX((z - displacement) / PX_DMAX(zr - displacement, 1e-6), 1.01)) -
          pxe_psih(pxe_zeta(z - displacement, inverseObukhov)) + pxe_psih(pxe_zeta(zr - displacement, inverseObukhov))) : 0.0;
-    PXE_T rar = pxe_roughnessSublayerResistance(ustar, zr, hc, displacement, inverseObukhov);
-    bool nPositive = n > 1e-12;
+    PXE_T rar;
+    if (s.canopyNetwork == 0) {
+        // 只积分到实际参考高度；phiMean 是区间内热量稳定度函数的解析平均。
+        PXE_T upper = PX_DMIN(z, zr);
+        PXE_T za = pxe_zeta(hc - displacement, inverseObukhov);
+        PXE_T zb = pxe_zeta(upper - displacement, inverseObukhov);
+        PXE_T phiMean = za < 0.0 ? 2.0 / (PX_DSQRT(1.0 - 16.0 * za) + PX_DSQRT(1.0 - 16.0 * zb)) : 1.0 + 2.5 * (za + zb);
+        rar = (upper - hc) * phiMean / (PXE_KARMAN * ustar * (zr - displacement));
+    } else {
+        rar = pxe_roughnessSublayerResistance(ustar, zr, hc, displacement, inverseObukhov);
+    }
+    bool thin = s.canopyNetwork == 0 && n >= 0.0 && n < 1e-5;
+    bool nPositive = !thin && n > 1e-12;
     PXE_T profile = nPositive ? hc * PX_DSINH(n) / (n * kh) : hc / kh;
     PXE_T rac = nPositive ? profile * (pxe_logRatio(n) - pxe_logRatio(n * (roughness + displacement) / hc)) : 0.0;
     PXE_T windLeaf = PX_DMAX(canopyWind * PX_DEXP(n * ((roughness + displacement) / hc - 1.0)), 0.01);
     PXE_T soilProfile = nPositive
-        ? profile * (pxe_logRatio(n * (roughness + displacement) / hc) - pxe_logRatio(n * 0.01 / hc))
+        ? profile * (pxe_logRatio(n * (roughness + displacement) / hc) - pxe_logRatio(n * s.groundRoughness / hc))
         : 0.0;
+    if (thin) {
+        rac = profile * PX_DLOG(hc / (roughness + displacement));
+        soilProfile = profile * PX_DLOG((roughness + displacement) / s.groundRoughness);
+    }
     PXE_T above = PX_DMIN(rai + rar + rac, cap);
+    if (s.canopyNetwork == 0) result.commonHeat = weight * above;
     PXE_T boundary = pxe_canopyLeafBoundaryResistance(s.leafWidth, windLeaf, lai);
     result.leaf = boundary <= cap ? pxe_canopyLeafResistanceGround(s.canopyNetwork, above, lai, s.leafWidth, windLeaf)
                                   : pxe_soilPathResistance(above, cap, 0.0);
-    PXE_T soilPath = soilProfile + s.soilBoundary;
-    result.soil = soilPath <= cap ? pxe_canopySoilResistance(s.canopyNetwork, above, lai, soilProfile, s.soilBoundary)
+    PXE_T soilPath = pxe_groundPath(s, soilProfile, ustar, airMinusGround);
+    result.soil = soilPath <= cap ? pxe_canopySoilResistance(s.canopyNetwork, above, lai, soilPath, 0.0)
                                   : pxe_soilPathResistance(above, cap, 0.0);
     result.ustar = ustar;
     result.displacement = displacement;
@@ -953,7 +1007,7 @@ PX_FN PxeResistances pxe_resistances(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forc
         result.ustar = weight * result.ustar + (1.0 - weight) * bareUstar;
         result.soil = weight * result.soil + (1.0 - weight) * bareSoil;
         result.displacement *= weight;
-        result.roughness = PX_DEXP(weight * PX_DLOG(result.roughness) + (1.0 - weight) * PX_DLOG(0.01));
+        result.roughness = PX_DEXP(weight * PX_DLOG(result.roughness) + (1.0 - weight) * PX_DLOG(s.groundRoughness));
     }
     return result;
 }
@@ -1029,7 +1083,9 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
     PXE_T lai = PX_DMAX(s.lai, 0.0);
     bool leaves = lai > 0.0;
     PXE_T density = node.density;
-    PxeResistances aero = pxe_resistances(s, node.forcing, inverseObukhov, density, sceneSensible);
+    PXE_T soilSunFraction = PX_DCLAMP(node.shortwave.soilSunlitFraction, 0.0, 1.0);
+    PXE_T groundTemperature = t[1] + soilSunFraction * (t[0] - t[1]);
+    PxeResistances aero = pxe_resistances(s, node.forcing, inverseObukhov, density, sceneSensible, node.forcing.ta - groundTemperature);
     solution.aero = aero;
     solution.density = density;
     PXE_T eToQ = PXE_MH2O / PXE_MAIR / PX_DMAX(node.forcing.p, 1e-6);
@@ -1066,6 +1122,19 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
     incoming[3] = sw.leafDiffuseShade + longwave[3];
     PXE_T raLeaf = PX_DMAX(aero.leaf, 1.0);
     PXE_T raSoil = PX_DMAX(aero.soil, 1.0);
+    PXE_T laiSunlit = PX_DCLAMP(sw.laiSunlit, 0.0, lai);
+    PXE_T heatAir = node.forcing.ta;
+    PXE_T heatLeaf = raLeaf;
+    PXE_T heatSoil = raSoil;
+    if (leaves && aero.commonHeat > 0.0) {
+        heatLeaf = PX_DMAX(raLeaf - aero.commonHeat, 1.0e-6);
+        heatSoil = PX_DMAX(raSoil - aero.commonHeat, 1.0e-6);
+        PXE_T leafTemperature = t[3] + (laiSunlit / lai) * (t[2] - t[3]);
+        PXE_T gl = 1.0 / heatLeaf;
+        PXE_T gs = node.soilArea / heatSoil;
+        heatAir = heatAir + (gl * (leafTemperature - heatAir) + gs * (groundTemperature - heatAir)) /
+                            (gl + gs + 1.0 / aero.commonHeat);
+    }
     solution.soilResistance = PX_DMAX(pxe_soilSurfaceResistance(s, s.soilMoisture), 0.0);
     solution.leafResistance[0] = 625000.0;
     solution.leafResistance[1] = 625000.0;
@@ -1103,7 +1172,7 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
             PXE_T qi = es * eToQ;
             PXE_T lambda = pxe_latentHeat(temperature);
             flux.latent = density / pxe_vapourResistance(resistanceAero, resistanceSurface, node.forcing.ea, es) * lambda * (qi - qa);
-            flux.sensible = density * PXE_CP / resistanceAero * (temperature - node.forcing.ta);
+            flux.sensible = density * PXE_CP / (leaf ? heatLeaf : heatSoil) * (temperature - heatAir);
             flux.net = absorbed - emissivity * PXE_SIGMA * PX_DPOW(temperature, 4.0) * factor;
             flux.residual = flux.net - flux.latent - flux.sensible;
             if (!leaf) {
@@ -1119,11 +1188,10 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
         }
         solution.component[k] = flux;
     }
-    // 冰雪温度上限：组分在上限且残差为正时，多余能量记为融化。
+    // 冰雪只限制阳、阴地面；林上叶片不融雪。
     solution.melting = false;
     if (s.temperatureCap > 0.0) {
-        for (int k = 0; k < 4; ++k) {
-            if (k >= 2 && !leaves) continue;
+        for (int k = 0; k < 2; ++k) {
             if (t[k] >= s.temperatureCap && solution.component[k].residual > 0.0) {
                 solution.component[k].melt = solution.component[k].residual;
                 solution.component[k].residual = 0.0;
@@ -1131,8 +1199,6 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
             }
         }
     }
-    PXE_T soilSunFraction = PX_DCLAMP(sw.soilSunlitFraction, 0.0, 1.0);
-    PXE_T laiSunlit = PX_DCLAMP(sw.laiSunlit, 0.0, lai);
     PXE_T laiShade = lai - laiSunlit;
     solution.soilSunlitFraction = soilSunFraction;
     solution.laiSunlit = laiSunlit;
@@ -1331,6 +1397,8 @@ PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) nod
     w.t[3] = state.leafShaded;
     w.sceneSensible = state.sceneSensible;
     w.leaves = lai > 0.0;
+    if (s.temperatureCap > 0.0)
+        for (int k = 0; k < 2; ++k) w.t[k] = PX_DMIN(w.t[k], s.temperatureCap);
     PXE_T density = node.density;
     PXE_T dt = PX_DMAX(node.dtSeconds, 1.0);
     PXE_T groundSlope = 2.0 * pxe_inertia(s) / PX_DSQRT(PXE_PI * dt);
@@ -1414,7 +1482,8 @@ PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) nod
                 }
                 for (int k = 0; k < n - 2; ++k) {
                     lower[k] = 175.0;
-                    upper[k] = s.temperatureCap > 0.0 ? s.temperatureCap : 380.0;
+                    // 联合求解向量为 [阳叶、阴叶、] 阳土、阴土、阵风、1/L。
+                    upper[k] = s.temperatureCap > 0.0 && !(w.leaves && k < 2) ? s.temperatureCap : 380.0;
                     scale[k] = 10.0;
                 }
                 lower[n - 2] = -1e6;
@@ -1580,10 +1649,15 @@ PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) nod
                     PXE_T groundDerivative = leaf ? 0.0
                         : (s.soilHeatMethod != 0 ? groundSlope
                            : -s.soilHeatFraction * 4.0 * s.soilEmissivity * PXE_SIGMA * PX_DPOW(w.t[k], 3.0));
-                    w.t[k] = pxe_updateTemperature(w.t[k], w.solution.component[k].residual, leaf ? w.solution.aero.leaf : w.solution.aero.soil,
+                    PXE_T path = leaf ? w.solution.aero.leaf : w.solution.aero.soil;
+                    if (w.solution.aero.commonHeat > 0.0) {
+                        PXE_T ra = PX_DMAX(path, 1.0);
+                        groundDerivative += density * PXE_CP * (1.0 / PX_DMAX(ra - w.solution.aero.commonHeat, 1.0e-6) - 1.0 / ra);
+                    }
+                    w.t[k] = pxe_updateTemperature(w.t[k], w.solution.component[k].residual, path,
                                                    leaf ? w.solution.leafResistance[k - 2] : w.solution.soilResistance, groundDerivative,
                                                    leaf ? s.leafEmissivity : s.soilEmissivity, leaf ? 2.0 * lai : 1.0,
-                                                   s.robustTemperature, density, node.forcing, s.temperatureCap);
+                                                   s.robustTemperature, density, node.forcing, leaf ? 0.0 : s.temperatureCap);
                 }
                 if (w.leaves) {
                     if (!PX_DISFINITE(w.t[2])) w.t[2] = node.forcing.ta + 2.0;
@@ -1592,7 +1666,7 @@ PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) nod
                 if (!PX_DISFINITE(w.t[0])) w.t[0] = node.forcing.ta + 2.0;
                 if (!PX_DISFINITE(w.t[1])) w.t[1] = node.forcing.ta + 1.0;
                 if (s.temperatureCap > 0.0)
-                    for (int k = 0; k < 4; ++k) w.t[k] = PX_DMIN(w.t[k], s.temperatureCap);
+                    for (int k = 0; k < 2; ++k) w.t[k] = PX_DMIN(w.t[k], s.temperatureCap);
                 w.sceneSensible = w.solution.sceneSensible;
                 if (bracketMode) {
                     for (int k = 0; k < 4; ++k) w.t[k] = previousTemperature[k] + 0.25 * (w.t[k] - previousTemperature[k]);

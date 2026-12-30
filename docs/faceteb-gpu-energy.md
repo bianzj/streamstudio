@@ -81,6 +81,7 @@ GPU 能量路径需要 Vulkan `shaderFloat64`。缺少能力或匹配的 `energy
 
   同时，空的 bioNames 不再误取第一个 `surfaceEnergy` 块。
 - **初始土温。** 工程 JSON 未设置 `meteo.Tsold`（缺省或 null）时，不再写出 `initialSoilTemperature`，地面初温取首个气象节点气温。运行索引 `initialSoilTemperature.source` 记录实际来源。
+- **分层土壤初温（2026-12-26，可选）。** `meteo.soilTemperatureProfile = [{depth, temperature}]`（m，K；深度 ≥ 0 且递增，温度 175–380 K）只用于土壤方法 2 的首节点剖面：按 17 层的层中心线性插值，超出给定深度取端点值；地表初温不变。未给出时逐位不变；无效时警告并退回均匀初温。运行索引 `initialSoilTemperature.profile` 记录给定点与各层初值。
 - **能量快照读取。** `readEnergyState(true)` 按最近一次能量求解实际所在的 ping-pong 缓冲读取辐射度，迭代数取实际值，不再固定为 `m_radiosityA` 和 64。
 
 ## 2026-11-27 修正与新增

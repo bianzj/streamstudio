@@ -42,6 +42,27 @@ double number(const CPLJSONObject& object, const char* key, double fallback, con
     return result;
 }
 
+// 地面到冠层空气的传热路径。整段阻抗与按摩擦速度计算边界层不能同时指定。
+void readGroundExchange(const CPLJSONObject& object, Ground& g, const std::string& context)
+{
+    g.roughness = number(object, "roughness", g.roughness, context);
+    g.soilBoundaryResistance = number(object, "soilBoundaryResistance", g.soilBoundaryResistance, context);
+    g.boundaryKb = number(object, "boundaryKb", g.boundaryKb, context);
+    const auto air = object.GetObj("canopyAirResistance");
+    if (air.IsValid()) {
+        if (air.GetType() != CPLJSONObject::Type::Object)
+            throw std::runtime_error(context + ".canopyAirResistance 须为包含 unstable、stable 的对象");
+        g.canopyUnstable = number(air, "unstable", -1, context + ".canopyAirResistance");
+        g.canopyStable = number(air, "stable", -1, context + ".canopyAirResistance");
+    }
+    if (!(g.roughness > 0 && g.roughness <= 0.1 && g.boundaryKb >= 0 && g.boundaryKb <= 25 &&
+          g.soilBoundaryResistance >= 0 && g.soilBoundaryResistance <= 1e5))
+        throw std::runtime_error(context + " 的 roughness、boundaryKb 或 soilBoundaryResistance 超出范围");
+    if (!(g.canopyUnstable == 0 && g.canopyStable == 0) &&
+        !(g.canopyUnstable > 0 && g.canopyUnstable <= 1e5 && g.canopyStable > 0 && g.canopyStable <= 1e5 && g.boundaryKb == 0))
+        throw std::runtime_error(context + ".canopyAirResistance 须成对取 (0, 100000] s/m，且不能同时启用 boundaryKb");
+}
+
 // 作用：在 ground 缺省值基础上读取地面参数（发射率、导热率、体积热容、饱和含水量、kB-1、表面阻抗）并校验。
 // 说明：只给 thermalInertia 且没给 volumetricCapacity 时，按热惯量 I = sqrt(λ·C) 换算 C = I²/λ（λ 下限 1e-6）；
 //       写了 surfaceResistance 即改用常数阻抗（关闭含水量关系）；发射率须在 (0,1]，其余须为正，否则报错。
@@ -252,7 +273,7 @@ void mergeInto(CPLJSONObject base, const CPLJSONObject& overlay)
 }
 
 // 作用：把一个地类条目合并进表（按 code 找；没有则加入）。返回 false 表示条目没有有效的 code。
-bool mergeClass(CPLJSONObject& root, const CPLJSONObject& item)
+bool mergeClass(CPLJSONObject& root, const CPLJSONObject& item, const CPLJSONObject& base)
 {
     if (item.GetType() != CPLJSONObject::Type::Object) return false;
     const auto codeValue = item.GetObj("code");
@@ -268,6 +289,45 @@ bool mergeClass(CPLJSONObject& root, const CPLJSONObject& item)
     for (int index = 0; index < list.Size(); ++index) {
         auto target = list[index];
         if (target.GetInteger("code", -1) == code) {
+            // 2026-12-26：内置表给沙漠（16）、冰雪（15）写了 ground.spectrum。用户只改 ground.reflectance 或 ground.surface、
+            // 没给 spectrum 时去掉内置波谱，否则用户的设置会被波谱盖住而不起作用。
+            const auto ground = item.GetObj("ground");
+            auto builtinGround = target.GetObj("ground");
+            // 季节性积雪保留冠层。覆雪取内置 15 类，退雪恢复原地类；不能从已覆盖的表继承另一种地面的参数。
+            const auto previous = builtinGround.GetString("surface", "soil");
+            const auto next = ground.GetString("surface", previous);
+            if (code != 15 && previous != next && (next == "snow" || previous == "snow")) {
+                const auto originals = base.GetArray("classes");
+                for (int j = 0; j < originals.Size(); ++j) {
+                    if (originals[j].GetInteger("code", -1) != (next == "snow" ? 15 : code)) continue;
+                    const auto original = originals[j].GetObj("ground");
+                    if (!original.IsValid() || original.GetString("surface", "soil") != next) break;
+                    auto defaults = original.Clone();
+                    if (ground.GetObj("reflectance").IsValid()) defaults.Delete("spectrum");
+                    target.Delete("ground");
+                    target.Add("ground", defaults);
+                    mergeInto(target, item);
+                    return true;
+                }
+                if (previous == "snow") {
+                    target.Delete("ground");
+                    mergeInto(target, item);
+                    return true;
+                }
+            }
+            if (previous != next) {
+                for (const char* key : {"roughness", "soilBoundaryResistance", "boundaryKb", "canopyAirResistance"})
+                    if (builtinGround.GetObj(key).IsValid()) builtinGround.Delete(key);
+            }
+            if (ground.IsValid() && builtinGround.IsValid() && !ground.GetObj("spectrum").IsValid() &&
+                (ground.GetObj("reflectance").IsValid() || ground.GetObj("surface").IsValid()))
+                builtinGround.Delete("spectrum");
+            // 用户改写沙漠（内置 surface = soil）的 ground.surface 时，内置的沙漠热参数与表面阻抗也一并去掉：
+            // 写 soil 即回到普通土壤（BSM、按含水量计算），写其他类型时沿用该类型原来的缺省值。
+            if (ground.IsValid() && builtinGround.IsValid() && ground.GetObj("surface").IsValid() &&
+                builtinGround.GetString("surface", "soil") == "soil")
+                for (const char* key : {"conductivity", "volumetricCapacity", "thermalInertia", "surfaceResistance"})
+                    if (builtinGround.GetObj(key).IsValid()) builtinGround.Delete(key);
             mergeInto(target, item);
             return true;
         }
@@ -311,7 +371,7 @@ ClassTable loadClassTable(const std::filesystem::path& file, const ClassTableOve
             for (int index = 0; index < list.Size(); ++index) {
                 const auto item = list[index];
                 tryApply(source + "[" + std::to_string(index) + "]：地类 " + std::to_string(item.GetInteger("code", -1)),
-                         [&](CPLJSONObject& trial) { return mergeClass(trial, item); });
+                         [&](CPLJSONObject& trial) { return mergeClass(trial, item, base); });
             }
             return;
         }
@@ -335,7 +395,7 @@ ClassTable loadClassTable(const std::filesystem::path& file, const ClassTableOve
         for (int index = 0; list.IsValid() && index < list.Size(); ++index) {
             const auto item = list[index];
             tryApply(source + ".classes[" + std::to_string(index) + "]：地类 " + std::to_string(item.GetInteger("code", -1)),
-                     [&](CPLJSONObject& trial) { return mergeClass(trial, item); });
+                     [&](CPLJSONObject& trial) { return mergeClass(trial, item, base); });
         }
     };
     if (!overlay.file.empty()) {
@@ -393,6 +453,16 @@ ClassTable parseClassTable(const CPLJSONObject& root)
     table.aerodynamics.psicor = static_cast<float>(number(aero, "psicor", 0.2, "aerodynamics"));
     table.aerodynamics.cssoil = static_cast<float>(number(aero, "cssoil", 0.01, "aerodynamics"));
     table.aerodynamics.soilBoundary = static_cast<float>(number(aero, "soilBoundaryResistance", 10, "aerodynamics"));
+    if (!(table.aerodynamics.soilBoundary >= 0 && table.aerodynamics.soilBoundary <= 1e5))
+        throw std::runtime_error("aerodynamics.soilBoundaryResistance 须在 0–100000 s/m 之间");
+    Ground forestSnow, lowSnow;
+    for (const char* key : {"forestSnow", "lowSnow"}) {
+        const auto profile = aero.GetObj(key);
+        if (!profile.IsValid()) continue;
+        if (profile.GetType() != CPLJSONObject::Type::Object)
+            throw std::runtime_error(std::string("aerodynamics.") + key + " 须为对象");
+        readGroundExchange(profile, std::string(key) == "forestSnow" ? forestSnow : lowSnow, std::string("aerodynamics.") + key);
+    }
 
     // 步骤 4：逐个地类。code 须在 0–255；surface = water / fill / 其他（植被）；填充类不读冠层与叶片；
     //         所有地类先继承土壤地面参数，再被各自的 ground 块覆盖。
@@ -454,14 +524,32 @@ ClassTable parseClassTable(const CPLJSONObject& root)
             if (temperature.IsValid() && temperature.Size() == 5)
                 for (int k = 0; k < 5; ++k) entry.photosynthesis.temperature[k] = static_cast<float>(temperature[k].ToDouble());
             // 地面：缺省继承土壤；非 soil 的地面（不透水面、冰雪、水体）按平面地面处理，用常数反射率（缺省 0.15）与常数发射率，
-            // 不用含水量相关发射率与 Hapke 土壤表；snow / ice / glacier 同时置 ice = true（组分温度上限 273.15 K）。
+            // 不用含水量相关发射率与 Hapke 土壤表；snow / ice / glacier 同时置 ice = true（地面温度上限 273.15 K）。
             const auto ground = item.GetObj("ground");
             if (ground.IsValid()) {
                 entry.ground = readGround(ground, soilGround, context + ".ground");
+                entry.groundThermalGiven = ground.GetObj("conductivity").IsValid() || ground.GetObj("volumetricCapacity").IsValid() ||
+                    ground.GetObj("thermalInertia").IsValid();
+                entry.groundResistanceGiven = ground.GetObj("surfaceResistance").IsValid();
                 // Any non-soil ground (impervious, snow, water) is a flat surface with a constant emissivity: no
                 // moisture-dependent emissivity and no Hapke soil table (water: 2026-11-20, used to default to soil).
                 const std::string groundSurface = ground.GetString("surface", "soil");
                 entry.ice = groundSurface == "snow" || groundSurface == "ice" || groundSurface == "glacier";
+                // 仅有植被的积雪地类采用雪面廓线；不把常年冰盖、城市或沙漠当成林下积雪。
+                if (entry.ice && ((code >= 1 && code <= 12) || code == 14)) {
+                    const Ground& snow = code <= 5 ? forestSnow : lowSnow;
+                    entry.ground.roughness = snow.roughness;
+                    entry.ground.soilBoundaryResistance = snow.soilBoundaryResistance;
+                    entry.ground.boundaryKb = snow.boundaryKb;
+                    entry.ground.canopyUnstable = snow.canopyUnstable;
+                    entry.ground.canopyStable = snow.canopyStable;
+                }
+                readGroundExchange(ground, entry.ground, context + ".ground");
+                if (groundSurface == "soil") {
+                    entry.warmWetlandBoundaryResistance = number(ground, "warmWetlandBoundaryResistance", 0, context + ".ground");
+                    if (!(entry.warmWetlandBoundaryResistance >= 0 && entry.warmWetlandBoundaryResistance <= 1e5))
+                        throw std::runtime_error("地类参数 " + context + ".ground.warmWetlandBoundaryResistance 须在 0–100000 s/m 之间");
+                }
                 if (groundSurface != "soil") {
                     entry.groundKind = GroundKind::Flat;
                     if (groundSurface == "water") entry.groundSurfaceKind = GroundSurfaceKind::Water;
@@ -506,4 +594,3 @@ ClassTable parseClassTable(const CPLJSONObject& root)
 }  // namespace
 
 }  // namespace stream
-

@@ -23,6 +23,7 @@
     {"id": "shade_net_black_fiber", "label": "遮阳网纤维·黑色 HDPE", "file": "shade_net_black_fiber.txt", "tirReflectance": 0.06, "tirTransmittance": 0.0},
     {"id": "shade_net_green_fiber", "label": "遮阳网纤维·绿色 HDPE", "file": "shade_net_green_fiber.txt", "tirReflectance": 0.07, "tirTransmittance": 0.0},
     {"id": "sand_desert_dune", "label": "沙漠沙丘沙（含铁石英砂）", "file": "sand_desert_dune.txt", "tirReflectance": 0.05, "tirTransmittance": 0.0},
-    {"id": "sand_desert_dark", "label": "沙漠丘间地（粗砂与砾石）", "file": "sand_desert_dark.txt", "tirReflectance": 0.06, "tirTransmittance": 0.0}
+    {"id": "sand_desert_dark", "label": "沙漠丘间地（粗砂与砾石）", "file": "sand_desert_dark.txt", "tirReflectance": 0.06, "tirTransmittance": 0.0},
+    {"id": "snow_medium_grain", "label": "积雪（中等粒径）", "file": "snow_medium_grain.txt", "tirReflectance": 0.015, "tirTransmittance": 0.0}
   ]
 }

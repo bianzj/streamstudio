@@ -20,6 +20,7 @@
 // ==========================================================================
 
 #include "assimilation.h"
+#include "ground_albedo.h"  // surface.soilAlbedo 的分档光谱表
 #include "image.h"  // image::kMoistureSteps (soil reflectance table size)
 #include "map_step.h"
 #include "parallel_error.h"
@@ -521,12 +522,17 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                             // 2026-12-15：与正向成像同一地面口径：该地类有地面光谱表时取其波段值（不随含水量变）。
                             const std::vector<double>* classGround = in.classGroundBandReflectance && code >= 0 && code < 256
                                 ? &(*in.classGroundBandReflectance)[static_cast<size_t>(code)] : nullptr;
+                            // 2026-12-26：给了 surface.soilAlbedo 的土壤像元用按反照率分档的表（与正向成像相同）。
+                            const bool albedoSoil = in.groundAlbedo && entry->groundKind == GroundKind::Soil;
+                            if (albedoSoil && classGround && !classGround->empty())
+                                if (const auto* scaled = in.groundAlbedo->classBandValues(pixel, code)) classGround = scaled;
+                            const auto* albedoTable = albedoSoil ? in.groundAlbedo->soilBandTable(pixel) : nullptr;
                             if (classGround && classGround->size() > static_cast<size_t>(o.band)) {
                                 soil = Ad((*classGround)[o.band]);
                             } else if (entry->groundKind == GroundKind::Soil) {
                                 const double m = std::clamp(moistureAd.v, 0.0, 1.0);
                                 const int step = static_cast<int>(std::lround(m * kMoistureSteps));
-                                const auto& table = in.soilBandReflectance;
+                                const auto& table = albedoTable ? *albedoTable : in.soilBandReflectance;
                                 if (table[step].empty()) return false;
                                 const int lower = std::max(step - 1, 0), upper = std::min(step + 1, kMoistureSteps);
                                 double slope = 0.0;

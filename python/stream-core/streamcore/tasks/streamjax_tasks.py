@@ -54,6 +54,10 @@ def stream_project(ctx):
         warnings.simplefilter("default")
         prepared = prepare_stream_project(project, data_dir=data_dir, output_dir=str(ctx.output_dir),
                                           region=tuple(p["region"]) if p.get("region") else None)
+        if (prepared.scene.get("temperature") or {}).get("mode", "rt") == "eb":
+            raise InputError("StreamJAX 任务（jax.stream_project）暂未实现原始气象强迫读取与插值（io.forcing），"
+                             "无法直接运行 temperature.mode='eb' 的能量平衡工程；请改由 C++ 引擎（stream-engine）执行，"
+                             "或在 Python 中准备好 PreparedStreamForcing 后调用 streamjax.io.stream_project.render_stream_project。")
         ctx.progress(15, "StreamJAX 成像 / 反演 / 同化")
         result = render_stream_project(prepared, batch_size=int(p.get("batchSize") or 128))
     for item in caught:

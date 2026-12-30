@@ -261,6 +261,13 @@ add_custom_target(stream_runtime_resources
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${ENGINE_SOURCE_DIR}/shared/optics/optipar_new.csv"
                 "${OUTPUT_PATH}/$<CONFIG>/stream-defined/optipar_new.csv"
+        # 沙漠（IGBP 16）与冰雪（15）的地面波谱取自波谱库，classes.json 的 ground.spectrum 引用 spectra/ 下的同名文件。
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${OUTPUT_PATH}/$<CONFIG>/stream-defined/spectra"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${ENGINE_SOURCE_DIR}/../../assets/spectral-library/sand_desert_dune.txt"
+                "${ENGINE_SOURCE_DIR}/../../assets/spectral-library/sand_desert_dark.txt"
+                "${ENGINE_SOURCE_DIR}/../../assets/spectral-library/snow_medium_grain.txt"
+                "${OUTPUT_PATH}/$<CONFIG>/stream-defined/spectra"
         COMMENT "Deploying STREAM coefficients and class table"
         VERBATIM)
 add_dependencies(stream_pixel stream_runtime_resources)

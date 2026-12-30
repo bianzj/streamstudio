@@ -252,6 +252,13 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                         ClassTableOverlay{config.classTableFile, config.classTableEntries},
                                         classTableWarnings, classTableApplied);
     for (const auto& text : classTableWarnings) addRunWarning(text);
+    // 2026-12-26：地类表的 ground.spectrum 写相对路径时，先在引擎数据目录（stream-defined）里找，如 spectra/sand_desert_dark.txt。
+    for (auto& entry : classes.classes) {
+        if (entry.groundSpectrumFile.empty() || entry.groundSpectrumFile.is_absolute()) continue;
+        const auto candidate = config.dataDir / entry.groundSpectrumFile;
+        std::error_code ignored;
+        if (std::filesystem::is_regular_file(candidate, ignored)) entry.groundSpectrumFile = candidate;
+    }
     // 2026-12-08：scene_summary.json 的 vegetationParameters：用户地类参数与逐像元植被参数的使用情况。
     CPLJSONObject vegetationSummary;
     {
@@ -335,6 +342,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         return std::isfinite(v) && v > 0.8 && v <= 1.0 ? v : std::nan("");
     };
     if (!soilEmissivityRaster.empty()) log("土壤（干端）发射率按逐像元输入 surface.soilEmissivity，能量平衡与热红外成像共用（无效像元用地类值）");
+    // 2026-12-26：逐像元干土短波反照率（surface.soilAlbedo，如 HR-GACD 底图）；分档光谱表在步骤 5 建（ground_albedo.h）。
+    const auto soilAlbedoRaster = optionalRaster(config.soilAlbedoField, "土壤反照率");
+    GroundAlbedoTables groundAlbedo;
     // 越界值截断（Vcmax25 0–300，高度 0.01–100 m），只统计植被像元。
     long long vcmaxClamped = 0, heightClamped = 0;
     const auto clampRaster = [&](std::vector<float>& raster, float low, float high, long long& count) {
@@ -441,11 +451,26 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     //         光学成像用波段平均的反射率；EB 用按太阳光谱分组（solarBins）的光谱。
     // ---------------- spectra ----------------
     std::vector<char> typeUsed(256, 0);
+    size_t wetlandPixels = 0;
     for (int row = startRow; row < endRow; ++row)
         for (int column = startColumn; column < endColumn; ++column) {
-            const float value = type[static_cast<size_t>(row) * grid.width + column];
-            if (classes.find(value)) typeUsed[static_cast<size_t>(std::lround(value))] = 1;
+            const size_t p = static_cast<size_t>(row) * grid.width + column;
+            const auto* entry = classes.find(type[p]);
+            if (!entry) continue;
+            typeUsed[static_cast<size_t>(std::lround(type[p]))] = 1;
+            // 先订正 EB 背景，确保 BSM、发射率和热参数共用同一含水量；同化仍可独立调整控制量。
+            if (!eb || entry->warmWetlandBoundaryResistance <= 0 || entry->surface != SurfaceKind::Vegetation ||
+                entry->groundKind != GroundKind::Soil || !image::validPixelLocation(latitude[p], longitude[p])) continue;
+            const double ta = pixelEbAirTemperature(ebScene, ebForcing, p, dem[p], overpass);
+            // 强迫以 float 存储，273.15f 略小于双精度 273.15，整点零度也要包含在内。
+            if (!std::isfinite(ta) || ta < static_cast<float>(kKelvin)) continue;
+            if (ebForcing.warmWetland.empty()) ebForcing.warmWetland.resize(type.size());
+            ebForcing.warmWetland[p] = 1;
+            const float moisture = std::isfinite(soilMoisture[p]) ? soilMoisture[p] : classes.defaultSoilMoisture;
+            soilMoisture[p] = std::max(moisture, static_cast<float>(std::min<double>(entry->ground.saturatedMoisture, kSoilMoistureMax)));
+            ++wetlandPixels;
         }
+    if (wetlandPixels) log("暖湿地：" + std::to_string(wetlandPixels) + " 个像元采用饱和含水量下限和湿地土壤边界层阻抗");
     // 2026-12-06（TiRT 移植 T1）：冠层结构。地类表给出各地类的结构（均质 / 垄行 / 离散树冠），运行配置可按地类覆盖。
     // 平地场景的光学与热红外成像按垄行、树冠计算（physics/structured_canopy，与 TiRT standard 闭合逐项对照）；
     // T2 起能量平衡、T3 起地形场景（坡面局地坐标）也按结构计算；反演与同化仍按均质冠层，并在日志与
@@ -1053,6 +1078,93 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             else if (classes.classes[code].groundKind == GroundKind::Flat)
                 flatGroundBins[code] = std::vector<float>(solarBins.size(), classes.classes[code].groundReflectance);
         }
+        // 2026-12-26：逐像元干土反照率 surface.soilAlbedo → 分档光谱表（ground_albedo.h）。普通土壤由反照率反推 BSM 亮度
+        // （干土谱与亮度成正比），连续波谱与随含水量的变化仍由 BSM 给出；有给定波谱的土壤地类整体缩放该波谱。
+        // 只建用到的（档, 含水量步）；上面 moistureUsed 全开（同化）时建所有含水量步。
+        if (!soilAlbedoRaster.empty()) {
+            groundAlbedo.level.assign(grid.size(), -1);
+            const bool allSteps = std::all_of(moistureUsed.begin(), moistureUsed.end(), [](char used) { return used != 0; });
+            std::vector<std::vector<char>> pairUsed(kGroundAlbedoLevels);
+            std::map<int, std::vector<char>> classLevelUsed;
+            long long soilPixels = 0, mappedPixels = 0;
+            for (int row = startRow; row < endRow; ++row)
+                for (int column = startColumn; column < endColumn; ++column) {
+                    const size_t pixel = static_cast<size_t>(row) * grid.width + column;
+                    const auto* entry = classes.find(type[pixel]);
+                    if (!entry || entry->surface != SurfaceKind::Vegetation || entry->groundKind != GroundKind::Soil) continue;
+                    ++soilPixels;
+                    const int level = groundAlbedoLevel(soilAlbedoRaster[pixel]);
+                    if (level < 0) continue;
+                    ++mappedPixels;
+                    groundAlbedo.level[pixel] = level;
+                    const int code = static_cast<int>(std::lround(type[pixel]));
+                    if (!classGroundSpectrum[code].empty()) {
+                        auto& used = classLevelUsed[code];
+                        used.resize(kGroundAlbedoLevels, 0);
+                        used[level] = 1;
+                        continue;
+                    }
+                    auto& used = pairUsed[level];
+                    if (used.empty()) used.assign(kMoistureSteps + 1, allSteps ? 1 : 0);
+                    used[moistureStep(std::isfinite(soilMoisture[pixel]) ? soilMoisture[pixel] : classes.defaultSoilMoisture)] = 1;
+                }
+            const auto bandValues = [&](const std::vector<float>& spectrum) {
+                std::vector<double> values;
+                values.reserve(weights.size());
+                for (const auto& bandWeights : weights) values.push_back(std::clamp(bandAverage(spectrum, bandWeights), 0.0, 1.0));
+                return values;
+            };
+            // BSM 亮度为 1 时的干土宽带反照率：亮度 = 目标反照率 / 它。
+            SoilOptics unitSoil = classes.soilOptics;
+            unitSoil.brightness = 1.0f;
+            std::vector<float> unitSpectrum;
+            bsm(opticalCoeff, unitSoil, 0.0f, unitSpectrum);
+            const double unitAlbedo = solarWeightedBroadband(solarBins, binSpectrum(solarBins, unitSpectrum));
+            groundAlbedo.soilBins.resize(kGroundAlbedoLevels);
+            groundAlbedo.soilBands.resize(kGroundAlbedoLevels);
+            std::vector<std::pair<int, int>> jobs;
+            if (unitAlbedo > 0.0)
+                for (int level = 0; level < kGroundAlbedoLevels; ++level) {
+                    if (pairUsed[level].empty()) continue;
+                    if (eb) groundAlbedo.soilBins[level].resize(kMoistureSteps + 1);
+                    if (config.opticalEnabled) groundAlbedo.soilBands[level].resize(kMoistureSteps + 1);
+                    for (int step = 0; step <= kMoistureSteps; ++step)
+                        if (pairUsed[level][step]) jobs.push_back({level, step});
+                }
+            ParallelError errorsAlbedo;
+            #pragma omp parallel for schedule(dynamic, 16)
+            for (long long j = 0; j < static_cast<long long>(jobs.size()); ++j) {
+                if (errorsAlbedo.failed()) continue;
+                try {
+                    const auto [level, step] = jobs[static_cast<size_t>(j)];
+                    SoilOptics optics = classes.soilOptics;
+                    optics.brightness = static_cast<float>(groundAlbedoOfLevel(level) / unitAlbedo);
+                    std::vector<float> spectrum;
+                    bsm(opticalCoeff, optics, static_cast<float>(step) / kMoistureSteps, spectrum);
+                    for (float& value : spectrum) value = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+                    if (eb) groundAlbedo.soilBins[level][step] = binSpectrum(solarBins, spectrum);
+                    if (config.opticalEnabled) groundAlbedo.soilBands[level][step] = bandValues(spectrum);
+                } catch (...) { errorsAlbedo.capture(); }
+            }
+            errorsAlbedo.rethrow("逐像元土壤反照率光谱");
+            for (const auto& [code, used] : classLevelUsed) {
+                const auto& base = classGroundSpectrum[code];
+                const double baseAlbedo = solarWeightedBroadband(solarBins, binSpectrum(solarBins, base));
+                if (!(baseAlbedo > 0.0)) continue;
+                if (eb) groundAlbedo.classBins[code].resize(kGroundAlbedoLevels);
+                if (config.opticalEnabled) groundAlbedo.classBands[code].resize(kGroundAlbedoLevels);
+                for (int level = 0; level < kGroundAlbedoLevels; ++level) {
+                    if (!used[level]) continue;
+                    const float factor = static_cast<float>(groundAlbedoOfLevel(level) / baseAlbedo);
+                    std::vector<float> spectrum = base;
+                    for (float& value : spectrum) value = std::clamp(value * factor, 0.0f, 1.0f);
+                    if (eb) groundAlbedo.classBins[code][level] = binSpectrum(solarBins, spectrum);
+                    if (config.opticalEnabled) groundAlbedo.classBands[code][level] = bandValues(spectrum);
+                }
+            }
+            log("土壤反照率按逐像元输入 surface.soilAlbedo（只定明暗，波谱形状与水分关系不变）：" + std::to_string(mappedPixels) + " / " +
+                std::to_string(soilPixels) + " 个土壤像元有值，其余沿用地类光谱或 BSM 亮度；BSM 单位亮度的干土反照率 " + format(unitAlbedo, 4));
+        }
         // 2026-12-15：城市屋顶 / 墙面未手填反射率时用内置物理光谱 UrbanRoof / UrbanWall：光学按波段卷积，
         // EB 用同一光谱分箱后的太阳加权宽带值（solarWeightedBroadband）。
         if (!urbanClasses.empty()) {
@@ -1256,6 +1368,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                     const auto& classGround = classGroundBandReflectance[code];
                     const bool hasClassGround = classGround.size() == static_cast<size_t>(bands);
                     const int soilStep = entry->groundKind == GroundKind::Soil ? moistureStep(soilMoisture[p]) : 0;
+                    // 2026-12-26：surface.soilAlbedo 的分档光谱（没给时为空，照旧）。
+                    const auto* albedoClass = hasClassGround && entry->groundKind == GroundKind::Soil ? groundAlbedo.classBandValues(p, code) : nullptr;
+                    const auto* albedoSoil = !hasClassGround && entry->groundKind == GroundKind::Soil ? groundAlbedo.soilBandTable(p) : nullptr;
                     const auto objective = [&](double candidate) {
                         const double leafArea = cab ? lai[p] : candidate;
                         const double sample = candidate / cabStep;
@@ -1280,7 +1395,9 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         double squared = 0;
                         for (int j = 0; j < count; ++j) {
                             const int b = active[j];
-                            const double soil = hasClassGround ? classGround[b]
+                            const double soil = albedoClass ? (*albedoClass)[b]
+                                : albedoSoil && !(*albedoSoil)[soilStep].empty() ? (*albedoSoil)[soilStep][b]
+                                : hasClassGround ? classGround[b]
                                 : entry->groundKind == GroundKind::Flat ? entry->groundReflectance
                                 : soilBandReflectance[soilStep][b];
                             double lr = rho[b], lt = tau[b];
@@ -1430,7 +1547,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                  (config.assimilation.enabled() || config.outputEcoFluxes) ? 0
                                      : options.backend == stream_engine::Backend::Gpu ? 2
                                      : options.backend == stream_engine::Backend::Auto ? 1 : 0,
-                                 soilEmissivityRaster.empty() ? nullptr : &soilEmissivityRaster}, components);
+                                 soilEmissivityRaster.empty() ? nullptr : &soilEmissivityRaster,
+                                 groundAlbedo.level.empty() ? nullptr : &groundAlbedo}, components);
         if (ebProducts.convergenceStatus == stream_engine::EnergyConvergence::Aborted) {
             writePixelEbAbortedReport(config, ebProducts);
             return stream_engine::kEnergyConvergenceAbortExit;
@@ -1686,7 +1804,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                         leafKey.empty() ? nullptr : &leafKey,  // 2026-12-16：逐像元叶片光谱键
                                         structuredClasses.empty() ? nullptr : &canopyStructures,
                                         rowTables.empty() ? nullptr : &rowTables,
-                                        coneClasses.empty() ? nullptr : &coneTerrains};
+                                        coneClasses.empty() ? nullptr : &coneTerrains,
+                                        groundAlbedo.level.empty() ? nullptr : &groundAlbedo};
         // 2026-12-01 健壮优先：同化整段失败（观测文件缺失/波段数不符/协方差栅格有误等）不中止整次运行，
         // 退回背景场正向模拟并输出，在 warnings 与 assimilation.skipped 里标注；runMode 记为 simulation。
         // Robust-first: a failing assimilation stage falls back to the background simulation, flagged as skipped.
@@ -1767,6 +1886,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     std::vector<int> leafSlotOf, soilSlotOf(kMoistureSteps + 1, -1);
     std::array<int, 256> classGroundSlotOf;
     classGroundSlotOf.fill(-1);
+    std::map<std::pair<int, int>, int> albedoSoilSlotOf, albedoClassSlotOf;  // 2026-12-26：（档, 含水量步）/（地类, 档）→ 槽
     std::array<int, 256> urbanExchangeSlot;
     urbanExchangeSlot.fill(-1);
     std::array<int, 256> coneSlotOf;  // 统计锥群表槽；−1 = 该地类的锥像元留在 CPU（没有锥、锥类超过 4 个或没有 GPU）
@@ -1822,6 +1942,17 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 classGroundSlotOf[code] = static_cast<int>(tables.soilBands.size() / config.opticalBands.size());
                 for (const double value : classGroundBandReflectance[code]) tables.soilBands.push_back(static_cast<float>(value));
             }
+            const auto addGroundSlot = [&](std::map<std::pair<int, int>, int>& slots, std::pair<int, int> key, const std::vector<double>& values) {
+                if (values.size() != config.opticalBands.size() || config.opticalBands.empty()) return;
+                slots[key] = static_cast<int>(tables.soilBands.size() / config.opticalBands.size());
+                for (const double value : values) tables.soilBands.push_back(static_cast<float>(value));
+            };
+            for (size_t level = 0; level < groundAlbedo.soilBands.size(); ++level)
+                for (size_t step = 0; step < groundAlbedo.soilBands[level].size(); ++step)
+                    addGroundSlot(albedoSoilSlotOf, {static_cast<int>(level), static_cast<int>(step)}, groundAlbedo.soilBands[level][step]);
+            for (const auto& [code, levels] : groundAlbedo.classBands)
+                for (size_t level = 0; level < levels.size(); ++level)
+                    addGroundSlot(albedoClassSlotOf, {code, static_cast<int>(level)}, levels[level]);
             for (const double wavelength : thermalWavelengths) tables.thermalWavelengths.push_back(static_cast<float>(wavelength));
             // 垄行 / 树冠：每个地类的冠层结构；垄行的半球间隙表（RowHemisphere，与 CPU 同一张）。
             tables.structures.resize(256);
@@ -2129,7 +2260,20 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         const bool hasClassSpectrum = !classGroundBandReflectance[code].empty();
                         const int leafCode = isWater ? -1 : leafSpectrumKey(pixel, code);
                         const int leafSlot = record && leafCode >= 0 && leafCode < static_cast<int>(leafSlotOf.size()) ? leafSlotOf[leafCode] : -1;
-                        const int soilSlot = hasClassSpectrum ? classGroundSlotOf[code]
+                        // 2026-12-26：surface.soilAlbedo 的分档光谱；没给或该像元无效时两个指针都为空，照旧。
+                        const bool soilGround = !isWater && entry->groundKind == GroundKind::Soil;
+                        const auto* albedoClass = soilGround && hasClassSpectrum ? groundAlbedo.classBandValues(pixel, code) : nullptr;
+                        const auto* albedoTable = soilGround && !hasClassSpectrum ? groundAlbedo.soilBandTable(pixel) : nullptr;
+                        const auto* albedoSoil = albedoTable && !(*albedoTable)[moistureStep(moisture)].empty()
+                            ? &(*albedoTable)[moistureStep(moisture)] : nullptr;
+                        const auto* albedoBands = albedoClass ? albedoClass : albedoSoil;
+                        const auto slotIn = [](const std::map<std::pair<int, int>, int>& slots, int first, int second) {
+                            const auto found = slots.find({first, second});
+                            return found != slots.end() ? found->second : -1;
+                        };
+                        const int soilSlot = albedoClass ? slotIn(albedoClassSlotOf, code, groundAlbedo.levelAt(pixel))
+                            : albedoSoil ? slotIn(albedoSoilSlotOf, groundAlbedo.levelAt(pixel), moistureStep(moisture))
+                            : hasClassSpectrum ? classGroundSlotOf[code]
                             : (entry->groundKind == GroundKind::Flat ? -1 : soilSlotOf[moistureStep(moisture)]);
                         const bool homSlopeOptical = !isWater && !urban && !cone && !structure && config.opticalTerrainSlope &&
                             (terrainFields.mode == TerrainRadiation::Single || terrainFields.mode == TerrainRadiation::Facet) &&
@@ -2166,7 +2310,8 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                     : pxd::px_opticalPrepare(leafArea, entry->canopy.hotspot, sza, saa, view, viewAzimuth, diffuse, sza < 90.0);
                             }
                             for (size_t band = 0; band < config.opticalBands.size(); ++band) {
-                                const double ground = hasClassSpectrum ? classGroundBandReflectance[code][band]
+                                const double ground = albedoBands ? (*albedoBands)[band]
+                                    : hasClassSpectrum ? classGroundBandReflectance[code][band]
                                     : (entry->groundKind == GroundKind::Flat ? static_cast<double>(entry->groundReflectance)
                                                                              : soilBandReflectance[moistureStep(moisture)][band]);
                                 if (isWater) {
@@ -2640,6 +2785,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                                     ? (config.soilResistanceFromMoisture ? "sellers" : "constant") : "classTable");
             methods.Add("soilThermalMethod", config.soilThermalFromMoisture ? "johansen" : "constant");
             methods.Add("photosynthesisModel", ue::optionName(config.photosynthesisModel));
+            if (config.photosynthesisModel == ue::PhotosynthesisModel::cb6f) methods.Add("cb6fVqmaxRatio", config.cb6fVqmaxRatio);
         }
         methods.Add("diffuseSplit", ue::optionName(config.diffuseSplit));
         if (config.diffuseSplit == ue::DiffuseSplit::fixed) methods.Add("diffuseFraction", config.diffuseFractionFixed);

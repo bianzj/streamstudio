@@ -35,6 +35,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <iostream>
 
@@ -82,6 +83,53 @@ float effectiveFluidSpacing(const std::shared_ptr<VoxelebIO>& io)
         warned = true;
     }
     return spacing;
+}
+// Classify static building links once, after clipping and ownership resolution.
+// 1..5 are explicit grid faces; 0 is a single-state surface with an OBJ normal.
+void initializeUrbanSurfaces(VoxelebIO& io, std::vector<VoxelRaa>& raa) {
+    const auto& voxels = *io.m_voxelio;
+    const auto& instances = io.m_instanceio->instanceLinks;
+    const auto& meshes = *io.m_meshio;
+    const auto grid = io.voxelSize_XZY;
+    const size_t columns = size_t(grid.x) * size_t(grid.z);
+    std::unordered_map<size_t, float> roofAbove;
+    const double dx = io.stepsize_surface;
+    const double gridWall = dx > 0.0 && io.stepsize_height > 0.0 ? io.stepsize_height / dx : 1.0;
+    double projected = 0.0, wallArea = 0.0;
+    io.urbanWallFallbackCount = 0;
+    for (size_t i = 0; i < raa.size(); ++i) {
+        const auto& v = voxels.voxellinks[i];
+        if (!v.isValid || size_t(v.instanceId) >= instances.size()) continue;
+        const auto meshId = instances[v.instanceId].meshId;
+        if (size_t(meshId) >= meshes.meshLinks.size()) continue;
+        const auto& mesh = meshes.meshLinks[meshId];
+        if (mesh.type != static_cast<int>(Type::BUILDING) || size_t(mesh.bioId) >= meshes.soilsets.size()
+            || meshes.soilsets[mesh.bioId].thermalClass != 0) continue;
+        const bool roof = v.faceId == 5 || (v.faceId == 0 &&
+            (std::abs(v.normal.y) >= 0.7071f || glm::length(v.normal) < 0.5f));
+        raa[i].urbanSurface = roof ? 3 : 2;
+        const float clipped = i < voxels.buildingFaceAreas.size() ? voxels.buildingFaceAreas[i] : 0.0f;
+        const bool measured = clipped > 0.0f && std::isfinite(clipped);
+        if (roof) {
+            // Use projected fractions, not a whole column for each roof edge.
+            // Cap at one horizontal cell even for stacked roofs.
+            if ((v.faceId == 5 || measured) && v.voxelId.x >= 0 && v.voxelId.x < grid.x
+                && v.voxelId.z >= 0 && v.voxelId.z < grid.z) {
+                auto& cover = roofAbove[size_t(v.voxelId.z) * grid.x + v.voxelId.x];
+                cover = std::min(1.0f, cover + (v.faceId == 5 ? 1.0f : clipped * std::abs(v.normal.y)));
+            }
+            continue;
+        }
+        if (v.faceId == 0 && !measured) ++io.urbanWallFallbackCount;
+        raa[i].urbanArea = measured ? clipped : float(gridWall);
+        wallArea += raa[i].urbanArea;
+        if (v.faceId != 0) projected += urban::frontalProjection(gridWall, 1.0, 0.0);
+        else if (measured) projected += urban::frontalProjection(clipped, v.normal.x, v.normal.z);
+    }
+    io.urbanWallAreaM2 = wallArea * dx * dx;
+    double roofColumns = 0.0;
+    for (const auto& column : roofAbove) roofColumns += column.second;
+    io.urbanIndices = urban::resolveAreaIndices(io.urbanCanyon, roofColumns, double(columns), projected, double(columns));
 }
 }  // namespace
 
@@ -879,6 +927,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     // raa
     VkCommandBuffer cmdBufRaa = cmdGen.createCommandBuffer();
     std::vector<VoxelRaa> voxelRaas(n_voxel, VoxelRaa{0});
+    if (voxellstio->urbanCanyon) initializeUrbanSurfaces(*voxellstio, voxelRaas);
     voxelio->m_pRaaBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufRaa, voxelRaas,
                                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:851"));
@@ -962,11 +1011,55 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         || tlastElementCount / static_cast<size_t>(TLAST_STRIDE) != static_cast<size_t>(n_voxel)) {
         throw std::overflow_error("Voxeleb: tLast element count overflow");
     }
+    // Keep the fixed soil/ship layout. Only walls with >16 cells use the appended
+    // pool. The last inline slot of a wall stores its tail index as two exact halves.
+    constexpr int inlineCells = TLAST_STRIDE - 1;
+    const auto voxelWall = [&](int i) -> const SoilSet* {
+        const int instance = voxelio->voxellinks[i].instanceId;
+        if (instance < 0 || size_t(instance) >= instanceio->instanceLinks.size()) return nullptr;
+        const int mesh = instanceio->instanceLinks[instance].meshId;
+        if (mesh < 0 || size_t(mesh) >= meshio->meshLinks.size()) return nullptr;
+        const auto& link = meshio->meshLinks[mesh];
+        if (link.type != static_cast<int>(Type::BUILDING) || size_t(link.bioId) >= meshio->soilsets.size()) return nullptr;
+        const auto& solid = meshio->soilsets[link.bioId];
+        return solid.wallCells > 0 ? &solid : nullptr;
+    };
+    const bool hasWalls = std::any_of(meshio->soilsets.begin(), meshio->soilsets.end(),
+                                     [](const SoilSet& s) { return s.wallCells > 0; });
+    size_t wallCount = 0, tail = tlastElementCount;
+    voxellstio->wallHistoryTail = 0;
+    if (hasWalls) {
+        for (int i = 0; i < n_voxel; ++i) if (const auto* wall = voxelWall(i)) {
+            ++wallCount;
+            voxellstio->wallHistoryTail += std::max(0, wall->wallCells - inlineCells);
+        }
+        const size_t total = tlastElementCount + voxellstio->wallHistoryTail;
+        if (total > std::numeric_limits<uint32_t>::max()) throw std::overflow_error("VoxelEB: wall history index overflow");
+        voxellimits::requireStorageRange(voxellstio->m_physicalDevice, "VoxelEB", "temperature and wall history", total, sizeof(TLAST));
+        std::cout << "VOXEL_BUILDING_WALL voxels=" << wallCount << " tailCells=" << voxellstio->wallHistoryTail << std::endl;
+    }
     std::vector<TLAST> tlast(
-        tlastElementCount,
+        tlastElementCount + voxellstio->wallHistoryTail,
         TLAST{initialTemperatureC, initialTemperatureC});
     const std::vector<double> columnLayers = stream::unified::soilColumnLayers();
+    const auto& initialProfileC = voxellstio->initialSoilProfileC;
+    size_t profiledColumns = 0;
     for (int i = 0; i < n_voxel; ++i) {
+        if (const auto* wall = hasWalls ? voxelWall(i) : nullptr) {
+            const size_t start = size_t(i) * TLAST_STRIDE;
+            tlast[start + inlineCells] = {float(tail & 65535U), float(tail >> 16)};
+            // Steady profile from the first outdoor air temperature to the room,
+            // including the final half-cell + 1/h. Both conditional states start equal.
+            double resistance = 1.0 / wall->wallIndoorG;
+            for (int k = 0; k < wall->wallCells; ++k) resistance += 1.0 / wall->wallConductance[k];
+            double r = 0;
+            for (int k = 0; k < wall->wallCells; ++k) {
+                r += 1.0 / wall->wallConductance[k];
+                const float t = float(initialTemperatureC + (wall->wallIndoorC - initialTemperatureC) * r / resistance);
+                tlast[k < inlineCells ? start + k : tail++] = {t, t};
+            }
+            continue;
+        }
         const float surfaceTemperatureC = hasInitialSoilTemperature && isSoilVoxel(i)
             ? voxellstio->initialSoilTemperature - 273.15f : initialTemperatureC;
         float deepSoilTemperature = surfaceTemperatureC;
@@ -991,6 +1084,15 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
                 }
             }
         }
+        if (soilColumn && initialProfileC) {
+            const size_t start = static_cast<size_t>(i) * TLAST_STRIDE;
+            for (size_t k = 0; k < initialProfileC->size(); ++k) {
+                const float t = (*initialProfileC)[k];
+                tlast[start + k] = TLAST{t, t};
+            }
+            ++profiledColumns;
+            continue;
+        }
         double top = 0.0;
         for (int k = 0; k < TLAST_STRIDE; ++k) {
             float depthFraction = 1.0f;
@@ -1007,6 +1109,9 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
                 TLAST{profileTemperature, profileTemperature};
         }
     }
+    if (initialProfileC)
+        std::cout << "VOXEL_SOIL_PROFILE source=configured depthVoxels=" << profiledColumns
+                  << (profiledColumns ? " applied" : " ignored (no depth soil voxels)") << std::endl;
     voxelio->m_pTLASTBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufEvapo, tlast,
                                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:967"));
@@ -1205,4 +1310,3 @@ void Buffer::destroy(std::shared_ptr<VoxelebIO> &voxellstio){
 
     //m_rtBuilder.destroy();
 }
-

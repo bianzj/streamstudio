@@ -1163,7 +1163,13 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                     prior = energy_background(candidate, settings=cls)
                     analysis = assimilate(op, obs_y, prior, vcmax_active=(prior_lai > 0) &
                                           ((candidate.leaf.pathway == 3) | (candidate.leaf.pathway == 4)), **opts)
-                    state = op.predict_state(analysis.fit.analysis)
+                    def _empty_state(_):
+                        spec = jax.eval_shape(op.predict_state, prior)
+                        return jax.tree_util.tree_map(
+                            lambda a: jnp.full(a.shape, jnp.nan, a.dtype) if jnp.issubdtype(a.dtype, jnp.floating) else jnp.zeros(a.shape, a.dtype),
+                            spec,
+                        )
+                    state = jax.lax.cond(analysis.fit.valid, op.predict_state, _empty_state, analysis.fit.analysis)
                 else:
                     def predict(control):
                         area = control[4] if optical_analysis else prior_lai

@@ -44,6 +44,38 @@ inline constexpr double kFallbackPlanAreaIndex = 0.3;
 // 路面（TEB）动量粗糙度。
 inline constexpr double kRoadRoughness = 0.05;
 
+struct AreaIndices {
+    double plan{kFallbackPlanAreaIndex}, frontal{kFallbackPlanAreaIndex};
+    const char* planSource{"fallback"};
+    const char* frontalSource{"planAreaIndex"};
+};
+
+// Average over x/z wind directions and count only one of each opposing pair.
+inline double frontalProjection(double area, double nx, double nz) {
+    return 0.25 * area * (std::abs(nx) + std::abs(nz));
+}
+
+// Footprint counts are unique columns. Projected and domain areas must share units.
+inline AreaIndices resolveAreaIndices(const Canyon& canyon, double roofColumns, double columns,
+                                      double projected, double domain) {
+    AreaIndices result;
+    if (canyon.planAreaIndex > 0.0) {
+        result.plan = canyon.planAreaIndex;
+        result.planSource = "project";
+    } else if (roofColumns > 0.0 && columns > 0.0) {
+        result.plan = std::clamp(roofColumns / columns, 0.01, 0.95);
+        result.planSource = "geometry";
+    }
+    if (canyon.frontalAreaIndex > 0.0) {
+        result.frontal = canyon.frontalAreaIndex;
+        result.frontalSource = "project";
+    } else if (projected > 0.0 && domain > 0.0 && std::isfinite(projected / domain)) {
+        result.frontal = projected / domain;
+        result.frontalSource = "geometry";
+    } else result.frontal = result.plan;
+    return result;
+}
+
 struct Exchange {
     double roofWind{};          // 屋顶高度风，m s-1（屋面 DOE-2 的 V）
     double canyonWind{};        // U_can，m s-1（街谷墙 DOE-2 的 V，路面对数律的风）
@@ -53,9 +85,9 @@ struct Exchange {
     double displacement{}, roughness{}, planAreaIndex{}, frontalAreaIndex{};
 };
 
-// 输入：街谷几何、λp/λf（< 0 未知：λp 用 Canyon 的值，否则回退 0.3；λf 用 Canyon 的值，否则 = λp）、参考高度 z（m）、
+// 输入：街谷几何、已统一解析的 λp/λf、参考高度 z（m）、
 // 有效风速 U_eff（m s-1，已并入 Deardorff w*）、ρcp、1/L、空气运动黏度 ν（m2 s-1）。
-inline Exchange macdonaldExchange(Canyon canyon, double planAreaIndex, double frontalAreaIndex,
+inline Exchange macdonaldExchange(Canyon canyon, const AreaIndices& indices,
                                   double referenceHeight, double wind, double rhoCp,
                                   double inverseObukhov = 0.0, double viscosity = -1.0) {
     namespace ue = stream::unified;
@@ -63,10 +95,8 @@ inline Exchange macdonaldExchange(Canyon canyon, double planAreaIndex, double fr
     if (!(referenceHeight > h))
         throw std::runtime_error("Urban aerodynamics needs meteo.z above the mean roof height");
     Exchange out;
-    out.planAreaIndex = planAreaIndex > 0.0 ? planAreaIndex
-        : canyon.planAreaIndex > 0.0 ? canyon.planAreaIndex : kFallbackPlanAreaIndex;
-    out.frontalAreaIndex = frontalAreaIndex > 0.0 ? frontalAreaIndex
-        : canyon.frontalAreaIndex > 0.0 ? canyon.frontalAreaIndex : out.planAreaIndex;
+    out.planAreaIndex = indices.plan;
+    out.frontalAreaIndex = indices.frontal;
     // 2026-12-09 方法选项（决定 #3）：d、z0 按 canyon.roughnessMethod 分派（macdonald 与原式逐位相同；ruleOfThumb =
     // Grimmond & Oke 1999 d = 0.7h、z0 = 0.1h，不用 λp、λf）。
     const auto rough = ue::urbanDisplacementRoughness(canyon.roughnessMethod, h, out.planAreaIndex, out.frontalAreaIndex);

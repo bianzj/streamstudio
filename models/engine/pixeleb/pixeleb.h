@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../shared/imaging/assimilation.h"
+#include "../shared/imaging/ground_albedo.h"
 #include "../shared/imaging/physics/structured_canopy.h"
 #include "../shared/imaging/physics/terrain_cones.h"
 #include "../shared/imaging/urban_spec.h"
@@ -70,6 +71,8 @@ struct PixelEbInputs {
     int energyBackend = 0;
     // 2026-12-20：逐像元土壤干端发射率（surface.soilEmissivity）；为空或 NaN 的像元用地类值，结果与以前逐位相同。
     const std::vector<float>* soilEmissivity = nullptr;
+    // 2026-12-26：逐像元干土短波反照率（surface.soilAlbedo）的分档光谱表；为空或 level = -1 的像元用原光谱，结果与以前逐位相同。
+    const GroundAlbedoTables* groundAlbedo = nullptr;
 };
 
 struct PixelEbDiagnostics {

@@ -65,7 +65,13 @@ void packEnergySurface(const pxd::PxeSurface& s, float* o)
     o[45] = static_cast<float>(s.temperatureCap);
     o[46] = static_cast<float>(s.stabilityCorrection ? 1.0 : 0.0);
     o[47] = static_cast<float>(s.canopyNetwork);
+    o[49] = static_cast<float>(s.cb6f ? 1.0 : 0.0);
+    o[50] = static_cast<float>(s.cb6fRatio);
     o[48] = static_cast<float>(s.stressG0 ? 1.0 : 0.0);  // 2026-12-20 leafStressTarget = vcmaxG0
+    o[51] = static_cast<float>(s.groundRoughness);
+    o[52] = static_cast<float>(s.boundaryKb);
+    o[53] = static_cast<float>(s.canopyUnstable);
+    o[54] = static_cast<float>(s.canopyStable);
 }
 
 void packEnergyNode(const pxd::PxeNode& node, float* o)
@@ -142,6 +148,12 @@ void unpackEnergySurface(const float* in, pxd::PxeSurface& s)
     s.stabilityCorrection = in[46] != 0.0f;
     s.canopyNetwork = static_cast<int>(in[47]);
     s.stressG0 = in[48] != 0.0f;
+    s.cb6f = in[49] != 0.0f;
+    s.cb6fRatio = in[50];
+    s.groundRoughness = in[51];
+    s.boundaryKb = in[52];
+    s.canopyUnstable = in[53];
+    s.canopyStable = in[54];
     s.longwaveMode = 0;
 }
 

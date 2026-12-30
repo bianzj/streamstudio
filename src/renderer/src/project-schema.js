@@ -25,7 +25,7 @@ import { DEFAULT_MAX_UNCONVERGED_FRACTION, NORMAL_UNCONVERGED_FRACTION, isMaxUnc
 // 2026-12-08 参数统一：新建工程 / 缺字段回退值取同一定义（与 classes.json、引擎 fileio_json.cpp 相同）。
 import { SCENE_FALLBACKS as FB, SKY_TEMPERATURE, FORMULA_DEFAULTS as FD, METHOD_OPTIONS, methodDefault, tirReflectanceFallback, clampAtmosphereValue } from './param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#13）：旧键 / 旧取值的别名转换（读旧工程时转换，写出只用新键）。
-import { sceneMaterialMethods, sceneMethodSettings } from './method-options.js'
+import { sceneMaterialMethods, sceneMethodSettings, soilWaterProblems, soilWaterSettings } from './method-options.js'
 // 2026-12-15：求解器模式统一协议（生成文件，勿手改）。
 import { ENGINE_SOLVERS, legacySolverMode } from './engine-protocol.generated.js'
 
@@ -873,11 +873,13 @@ export function createMaterialPresets() {
       //   ISO 6946）；载具各部件的 h_in 是按部件取的具体值（docs/vehicle-thermal.md），不改。
       // wallMode 'wall': FacetEB solves the layered wall (params.layers, outer to inner) with a 22 °C
       // interior ('shell' = thin two-sided facet). New-project construction, typical values of
-      // GB 50176-2016 Appendix B / ISO 10456: 0.10 m reinforced concrete (λ 1.74, ρ 2500, cp 920),
-      // 0.08 m EPS insulation (λ 0.04, ρ 20, cp 1380), 0.02 m lime-cement plaster (λ 0.87, ρ 1700,
-      // cp 1050); U ≈ 0.44 W m⁻² K⁻¹. cs/rhos/lambdas stay the VoxelEB (semi-infinite solid) values.
-      { name: 'building_surface', label: '建筑表面', type: 'Building', params: { rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.2, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient,
-        layers: [{ thickness: 0.1, lambda: 1.74, rho: 2500, cp: 920 }, { thickness: 0.08, lambda: 0.04, rho: 20, cp: 1380 }, { thickness: 0.02, lambda: 0.87, rho: 1700, cp: 1050 }] } },
+      // GB 50176-2016 Appendix B / ISO 10456. 2026-12-26: outer finish -> insulation -> structural layer
+      // (was 0.10 m concrete outside the insulation): 5 mm render (λ 0.93, ρ 1800, cp 1050), 0.08 m EPS
+      // (λ 0.04, ρ 20, cp 1380), 0.20 m reinforced concrete (λ 1.74, ρ 2500, cp 920), 0.02 m lime-cement
+      // plaster (λ 0.87, ρ 1700, cp 1050); U ≈ 0.43 W m⁻² K⁻¹. Same construction as building_wall_etics,
+      // whose name is kept for saved projects. cs/rhos/lambdas stay the VoxelEB (semi-infinite solid) values.
+      { name: 'building_surface', label: '建筑表面', type: 'Building', params: { rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.305, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient,
+        layers: [{ thickness: 0.005, lambda: 0.93, rho: 1800, cp: 1050 }, { thickness: 0.08, lambda: 0.04, rho: 20, cp: 1380 }, { thickness: 0.2, lambda: 1.74, rho: 2500, cp: 920 }, { thickness: 0.02, lambda: 0.87, rho: 1700, cp: 1050 }] } },
       // Flat roof: 0.05 m fine-aggregate concrete protection over the membrane (λ 1.51, ρ 2300, cp 920),
       // 0.10 m XPS (λ 0.030, ρ 35, cp 1380), 0.15 m reinforced concrete slab (λ 1.74, ρ 2500, cp 920);
       // U ≈ 0.28 W m⁻² K⁻¹ (GB 50176-2016 Appendix B typical values).
@@ -888,6 +890,10 @@ export function createMaterialPresets() {
       // The light render over insulation gives the largest outer-surface daily range.
       { name: 'building_wall_etics', label: '建筑外墙（外保温薄抹灰）', type: 'Building', params: { rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.305, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient,
         layers: [{ thickness: 0.005, lambda: 0.93, rho: 1800, cp: 1050 }, { thickness: 0.08, lambda: 0.04, rho: 20, cp: 1380 }, { thickness: 0.2, lambda: 1.74, rho: 2500, cp: 920 }, { thickness: 0.02, lambda: 0.87, rho: 1700, cp: 1050 }] } },
+      // Brick wall with external insulation: 5 mm render, 0.08 m EPS, 0.37 m solid clay brick masonry
+      // (λ 0.81, ρ 1800, cp 1050), 0.02 m plaster; U ≈ 0.38 W m⁻² K⁻¹.
+      { name: 'building_wall_brick', label: '建筑外墙（外保温砖墙）', type: 'Building', params: { rss: 1000000000, cs: 880, rhos: 2300, lambdas: 1.4, Tsoil: 25, SMC: 0, Satwater: 0, wallMode: 'wall', thickness: 0.475, indoorTemperature: 22, indoorHeatTransferCoefficient: FB.wallIndoorHeatTransferCoefficient,
+        layers: [{ thickness: 0.005, lambda: 0.93, rho: 1800, cp: 1050 }, { thickness: 0.08, lambda: 0.04, rho: 20, cp: 1380 }, { thickness: 0.37, lambda: 0.81, rho: 1800, cp: 1050 }, { thickness: 0.02, lambda: 0.87, rho: 1700, cp: 1050 }] } },
       { name: 'pv_panel', label: '通用太阳能板（FacetEB）', type: 'Building', energyModel: 'photovoltaic', params: { eta25: 0.21, gamma: -0.0035, bifaciality: 0, heatCapacityPerArea: 12000, convectiveScale: 1 } },
       { name: 'pv_panel_mono', label: '单晶硅太阳能板（FacetEB）', type: 'Building', energyModel: 'photovoltaic', params: { eta25: 0.22, gamma: -0.0034, bifaciality: 0, heatCapacityPerArea: 12000, convectiveScale: 1 } },
       { name: 'pv_panel_poly', label: '多晶硅太阳能板（FacetEB）', type: 'Building', energyModel: 'photovoltaic', params: { eta25: 0.19, gamma: -0.0038, bifaciality: 0, heatCapacityPerArea: 12500, convectiveScale: 1 } },
@@ -1398,6 +1404,8 @@ export function normalizeProject(value = {}) {
         // DEFERRED[中] 数据一致性: scene.x/y/height/voxel/voxelFillThreshold 原样展开，不做 number()/下限校验；上方算出的 normalizedSceneX/Y 只用于传感器，场景本身仍可能是 0、负数、NaN 或字符串并写回 project.json 交给引擎（light.zenith/azimuth、sensor.x/y/vza/vaa、control.depth/samples 同样未校验）；未修复：各字段的合法范围/取整规则属产品与引擎语义，未定义统一规则前不擅自夹紧
         ...(configuration.scene || {}),
         terrainEnvironment: normalizeTerrainEnvironment(configuration.scene?.terrainEnvironment),
+        // 2026-12-24：土壤水柱（VoxelEB）。没有这一节的工程保持 undefined，即不启用、不写出。
+        soilWater: soilWaterSettings(configuration.scene?.soilWater, (text) => { lastNormalizationWarnings.push(text) }),
         offsetX: number(configuration.scene?.offsetX, defaults.configuration.scene.offsetX),
         offsetY: number(configuration.scene?.offsetY, defaults.configuration.scene.offsetY),
         offsetZ: number(configuration.scene?.offsetZ, defaults.configuration.scene.offsetZ),
@@ -1707,6 +1715,14 @@ export function validateProject(value) {
       environment.soilDry < 0 || environment.soilValley < environment.soilDry || environment.soilValley > 1)
     ((environment.airEnabled || environment.soilEnabled) ? errors : warnings)
       .push('地形水热参数要求尺度高度大于 0，且 0 ≤ 干端含水量 ≤ 沟谷含水量 ≤ 1' + ((environment.airEnabled || environment.soilEnabled) ? '' : '（地形水热场未启用，不影响本次计算）'))
+  // 2026-12-24：土壤水参数不一致时引擎退回固定含水量继续算，所以只提示、不阻断。
+  for (const text of soilWaterProblems(c.scene.soilWater)) warnings.push(text + '（否则 VoxelEB 不计算水量平衡，改用固定含水量）')
+  // 2026-12-26：分层土壤初温（FacetEB，可选）。无效时引擎退回均匀初温继续算，所以只提示、不阻断。
+  const soilProfile = c.meteo.soilTemperatureProfile
+  if (soilProfile !== undefined && soilProfile !== null && !(Array.isArray(soilProfile) && soilProfile.length && soilProfile.every((point, i) =>
+    Number.isFinite(point?.depth) && point.depth >= 0 && (i === 0 || point.depth > soilProfile[i - 1]?.depth) &&
+    Number.isFinite(point.temperature) && point.temperature >= FB.soilTemperatureMin && point.temperature <= FB.soilTemperatureMax)))
+    warnings.push(`分层土壤初温 meteo.soilTemperatureProfile 无效（应为 [{depth, temperature}]，深度 m 递增，温度 ${FB.soilTemperatureMin}–${FB.soilTemperatureMax} K），FacetEB 将改用均匀初温`)
   if (!(Number(c.sensor.x) > 0) || !(Number(c.sensor.y) > 0)) errors.push('传感器分辨率无效')
   // C1-9：中心投影传感器高度须 > 0。这里只记 warning：validateProject 的 errors 会阻断服务端打开/保存
   //   （resolveProjectFile、/api/project/save），旧工程不能因此打不开；运行前由界面 checkRunInputs 阻断。

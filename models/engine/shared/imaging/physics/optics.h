@@ -41,7 +41,8 @@ std::vector<float> builtinSurfaceSpectrum(SurfaceSpectrumKind kind, float scale 
 // 将 (波长, 反射率) 控制点线性插值到 400–2500 nm（2101 点）；波长 ≤ 20 自动视为 μm 乘 1000。
 std::vector<float> resampleSpectrumToOpticalGrid(const std::vector<std::pair<double, double>>& points);
 
-// 读取两列文本光谱文件（空白/逗号分隔，支持 # 注释与表头，波长支持 nm 或 μm）并重采样到 400–2500 nm。
+// 读取文本光谱文件（空白/逗号分隔，支持 # 注释与表头，波长支持 nm 或 μm）并重采样到 400–2500 nm。两种排列都识别：
+// 两列（每行 波长 反射率），或波谱库 assets/spectral-library 的按行排列（第 1 行波长、第 2 行反射率、第 3 行可选透射率）。
 std::vector<float> readReflectanceSpectrumFile(const std::filesystem::path& file);
 
 }  // namespace stream

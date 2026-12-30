@@ -409,6 +409,7 @@ bool  Voxeleb::uploadMeteo(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Voxe
        && initialSoilTemperature <= 380.0f) {
        modelio->initialSoilTemperature = initialSoilTemperature;
    }
+   modelio->initialSoilProfileC = fileio->m_pVoxelebXml->meteoxml.initialSoilProfileC;
    fileio->readMeteo(modelio->m_defined,modelio->n_node,modelio->meteos,modelio->atomconds);
    modelio->startTimeNode = fileio->m_pVoxelebXml->meteoxml.startTimeNode;
    modelio->endTimeNode = fileio->m_pVoxelebXml->meteoxml.endTimeNode;
@@ -973,7 +974,7 @@ void Voxeleb::sensitivitySnapshot(std::shared_ptr<VoxelebIO>& modelio, bool rest
     };
     if (!restore) s = SensitivitySnapshot{};
     move(s.tempe, voxel.m_pTempeBuffer, n);
-    move(s.tlast, voxel.m_pTLASTBuffer, n * static_cast<size_t>(TLAST_STRIDE));
+    move(s.tlast, voxel.m_pTLASTBuffer, n * static_cast<size_t>(TLAST_STRIDE) + modelio->wallHistoryTail);
     move(s.memory, voxel.m_pSoilMemoryBuffer, memoryUsed ? n * static_cast<size_t>(SOIL_MEMORY_MODES) : 1U);
     move(s.air, voxel.m_pAirBuffer, n);
     move(s.rss, voxel.m_pRssBuffer, n);
@@ -2014,6 +2015,13 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         }
         if (modelio->urbanCanyon)
             balanceDiagnostic << ",\"urbanCanyonAirTemperature_K\":" << modelio->fluidParameters.urbanExchange.w
+                              << ",\"urbanPlanAreaIndex\":" << modelio->urbanIndices.plan
+                              << ",\"urbanFrontalAreaIndex\":" << modelio->urbanIndices.frontal
+                              << ",\"urbanPlanAreaIndexSource\":\"" << modelio->urbanIndices.planSource << "\""
+                              << ",\"urbanFrontalAreaIndexSource\":\"" << modelio->urbanIndices.frontalSource << "\""
+                              << ",\"urbanWallArea_m2\":" << modelio->urbanWallAreaM2
+                              << ",\"urbanWallFallbackCount\":" << modelio->urbanWallFallbackCount
+                              << ",\"urbanRoadCoefficient_W_m2_K\":" << modelio->fluidParameters.urbanExchange.y
                               << ",\"urbanCanyonSurfaceCoefficient_W_m2_K\":" << modelio->fluidParameters.urbanExchange.y
                               << ",\"urbanCanyonWind_m_s\":" << modelio->fluidParameters.urbanWinds.x
                               << ",\"urbanRoofWind_m_s\":" << modelio->fluidParameters.urbanWinds.y

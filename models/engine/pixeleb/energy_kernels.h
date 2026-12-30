@@ -33,6 +33,10 @@ inline P pixelEnergySurface(const EnergySurface& s, int longwaveMode)
     p.conductivity = s.ground.conductivity;
     p.volumetricCapacity = s.ground.volumetricCapacity;
     p.heatRoughnessKb = s.ground.heatRoughnessKb;
+    p.groundRoughness = s.ground.roughness;
+    p.boundaryKb = s.ground.boundaryKb;
+    p.canopyUnstable = s.ground.canopyUnstable;
+    p.canopyStable = s.ground.canopyStable;
     p.heatRoughnessScheme = s.ground.heatRoughnessScheme;
     p.fixedBottom = s.ground.fixedBottom;
     p.bottomTemperature = s.ground.bottomTemperature;
@@ -45,6 +49,8 @@ inline P pixelEnergySurface(const EnergySurface& s, int longwaveMode)
     p.stressWilting = s.leaf.stressWiltingWetness;
     p.stressCritical = s.leaf.stressCriticalWetness;
     p.stressG0 = s.leaf.stressG0;
+    p.cb6f = s.leaf.cb6f;
+    p.cb6fRatio = s.leaf.cb6fRatio;
     p.temperatureCorrection = s.leaf.temperatureCorrection;
     for (int k = 0; k < 5; ++k) p.leafTemperature[k] = s.leaf.temperature[k];
     p.cd = s.aero.cd;

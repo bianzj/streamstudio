@@ -209,7 +209,8 @@ def histream_project_methods(config: dict, s, *, engine: str) -> dict:
     out["method.soilHeatMethod"] = soil_heat_method(control, None, default=s["method.soilHeatMethod"])
     out["method.photosynthesisModel"] = method("photosynthesisModel", control.get("photosynthesisModel"),
                                                control.get("vegetationTemperatureMethod"),
-                                               default=s["method.photosynthesisModel"], where=where)
+                                               default=s["method.photosynthesisModel"], where=where,
+                                               implemented=(ue.PHOTOSYNTHESIS_COLLATZ, ue.PHOTOSYNTHESIS_MD12))
     out["method.diffuseSplit"] = method("diffuseSplit", light.get("diffuseSplit"), light.get("diffuseFractionMode"),
                                         default=s["method.diffuseSplit"], where="light.")
     out["method.soilEmissivityModel"] = soil_emissivity_model(scene.get("background"), scene,
@@ -236,7 +237,7 @@ def stream_project_methods(energy: dict, s) -> dict:
     soilResistanceMethod / soilThermalMethod / heatRoughnessMethod are resolved per class by stream_project).
 
     Unimplemented values in the StreamJAX STREAM mirror fall back to the recommended value with a warning:
-    photosynthesisModel = md12 (as the engine: st has no MD12). urbanRoughnessMethod is read for completeness
+    photosynthesisModel = md12 (as the engine: st has no MD12) and cb6f (engine only so far). urbanRoughnessMethod is read for completeness
     (StreamJAX has no STREAM urban energy balance).
     """
     where = "temperature.energy."

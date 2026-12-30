@@ -1,8 +1,8 @@
 """VoxelEB H and LE against pinned GLSL formulas and centered differences.
 
-2026-12-08 公式统一（规范 §1.3、§1.14、§1.15）：参考式改为新式——凝露（e_a ≥ es）时 LE 只用 ra（绕过表面/气孔阻抗；
-Newton 斜率仍按 ra + rs，只影响引擎模式收敛路径）；Kondo–Ishida 自由对流删除；θ < 0.03 干土截断删除；
-土壤常数 rss 不再按 θref/θ 缩放（rssMethod = constant）。着色器哈希待 unify-hs2 完成后重钉。
+2026-12-08 公式统一（规范 §1.3、§1.14、§1.15）：参考式改为新式——凝露（e_a ≥ es）时 LE 与 Newton 斜率均只用 ra
+（绕过表面/气孔阻抗，对齐 budget.comp / cpu_soil_energy.cpp）；Kondo–Ishida 自由对流删除；θ < 0.03 干土截断删除；
+土壤常数 rss 不再按 θref/θ 缩放（rssMethod = constant）。
 """
 
 from hashlib import sha256
@@ -24,12 +24,12 @@ from streamjax.solve.voxel_node import VoxelForcing, VoxelRadiation, VoxelSurfac
 
 ENGINE = Path(__file__).resolve().parents[4] / "models" / "engine"
 SHADERS = {
-    "shared/shader/histream/functions.glsl": "2d8f8f967b54aaa9fa9dfb9771677de5709742ffc505dd2743a2c314ab83a7ba",
-    "shared/shader/histream/global.glsl": "d94d8340df2abfedeea85376a03ffe82e0986f8c2c3023b7783f49bf29fa6bdd",
-    "voxeleb/shader/aeresist.comp": "c34ca45127f06addd56880b24863014f2c0d750088b9d9431c90c6fe98717787",
-    "voxeleb/shader/budget.comp": "cbee61e9765fbef3c2b9f36a78b2da66b3a7327b2bf2465531beeeaf665cd403",
-    "voxeleb/shader/evapo.comp": "36ae5bb31a51f69fe86ae55a9412b781d29e9d0632299f65ce95d6ed63699f17",
-    "voxeleb/shader/fluid_coupling.glsl": "c4bc34731a145cc0989c537d6422e3b5b2ad3363ea6e96ea532841cdfb37b168",
+    "shared/shader/histream/functions.glsl": "24a807f4e518e3338a398ce0dbb4a38a23cdb6fe2c29024c33f280a93717cc1b",
+    "shared/shader/histream/global.glsl": "5435c740ed7c979124b598d66a442618134f0808f10f82a428e3c54bb08e0722",
+    "voxeleb/shader/aeresist.comp": "367ea2fe00cb70fa03eb1eec2e689e85e529c41c925b413bdaec305dde187159",
+    "voxeleb/shader/budget.comp": "b99b4814004c82ae69ac3f2e1297a2dcd33c1937b64e5b65c033914d09f52476",
+    "voxeleb/shader/evapo.comp": "c53bcf10a84bd2142a3e72bb717dbafc56374c2f7344a04a228ddc85f0aa0549",
+    "voxeleb/shader/fluid_coupling.glsl": "ffcd73fef3f0d2f26e5ab55ccae343886278ccda87b1940375a7fac9da772478",
 }
 
 
@@ -67,7 +67,8 @@ def shader_latent(temperature, density, pressure, local_vapor, aero, surface):
     latent_heat = (2.501 - .002361 * (temperature - 273.15)) * 1e6
     path = np.where(local_vapor >= vapor, aero, aero + surface)       # 凝露绕过 rs（规范 §1.15）
     flux = density / path * latent_heat * (vapor * e_to_q - local_vapor * e_to_q)
-    slope = density * latent_heat * e_to_q * np.maximum(vapor_slope, 0.) / np.maximum(aero + np.maximum(surface, 0.), 1.)
+    slope_path = np.where(local_vapor >= vapor, aero, aero + np.maximum(surface, 0.))
+    slope = density * latent_heat * e_to_q * np.maximum(vapor_slope, 0.) / np.maximum(slope_path, 1.)
     return np.stack((flux, slope))
 
 
