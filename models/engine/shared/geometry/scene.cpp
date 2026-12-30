@@ -35,6 +35,7 @@
 #include "hexneighbors.h"
 #include "hexprojection.h"
 #include "voxel_placement.h"
+#include "../compute/cpu_executor.h"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +59,7 @@
 #include <vector>
 
 #include <gdal_priv.h>
+#include <omp.h>
 
 
 namespace {
@@ -330,37 +332,44 @@ struct ObjVoxelCoordHash {
     }
 };
 
+// 裁剪用的定容多边形（不分配堆内存）。每次裁剪每个输入顶点最多输出 2 个顶点，三角形经 6 个平面后不超过 3×2^6 = 192。
+struct VoxelPolygon {
+    std::array<glm::vec3, 192> points;
+    size_t count = 0;
+    void push(const glm::vec3& point) { points[count++] = point; }
+};
+
 // 作用：用轴对齐平面 point[axis]=plane 裁剪凸多边形（Sutherland–Hodgman，单平面）。
 // 输入：keepGreater 为真保留 ≥ plane 一侧，否则保留 ≤ plane 一侧（含 1e-6 容差）。
-// 输出：裁剪后的多边形顶点（可能为空）；与平面近平行（|分母|≤1e-8）的边不求交点。
-std::vector<glm::vec3> clipVoxelPolygon(const std::vector<glm::vec3>& source,
-                                        int axis, float plane, bool keepGreater)
+// 输出：result 为裁剪后的多边形顶点（可能为空）；与平面近平行（|分母|≤1e-8）的边不求交点。
+void clipVoxelPolygon(const VoxelPolygon& source, VoxelPolygon& result,
+                      int axis, float plane, bool keepGreater)
 {
-    std::vector<glm::vec3> result;
-    if (source.empty()) return result;
+    result.count = 0;
+    if (source.count == 0) return;
 
     auto inside = [axis, plane, keepGreater](const glm::vec3& point) {
         return keepGreater ? point[axis] >= plane - 1.0e-6f
                            : point[axis] <= plane + 1.0e-6f;
     };
 
-    glm::vec3 previous = source.back();
+    glm::vec3 previous = source.points[source.count - 1];
     bool previousInside = inside(previous);
-    for (const glm::vec3& current : source) {
+    for (size_t index = 0; index < source.count; ++index) {
+        const glm::vec3& current = source.points[index];
         const bool currentInside = inside(current);
         if (currentInside != previousInside) {
             const float denominator = current[axis] - previous[axis];
             if (std::abs(denominator) > 1.0e-8f) {
                 const float t = std::clamp((plane - previous[axis]) / denominator,
                                            0.0f, 1.0f);
-                result.emplace_back(previous + t * (current - previous));
+                result.push(previous + t * (current - previous));
             }
         }
-        if (currentInside) result.emplace_back(current);
+        if (currentInside) result.push(current);
         previous = current;
         previousInside = currentInside;
     }
-    return result;
 }
 
 // 作用：求三角形落在单位体元 [voxel, voxel+1]³ 内的面积（体元单位²）。
@@ -368,22 +377,27 @@ std::vector<glm::vec3> clipVoxelPolygon(const std::vector<glm::vec3>& source,
 float triangleAreaInsideVoxel(const glm::vec3& a, const glm::vec3& b,
                               const glm::vec3& c, const ObjVoxelCoord& voxel)
 {
-    std::vector<glm::vec3> polygon{a, b, c};
+    VoxelPolygon polygon, scratch;
+    polygon.push(a);
+    polygon.push(b);
+    polygon.push(c);
     const int lower[3] = {voxel.x, voxel.y, voxel.z};
-    for (int axis = 0; axis < 3 && polygon.size() >= 3; ++axis) {
-        polygon = clipVoxelPolygon(polygon, axis, static_cast<float>(lower[axis]), true);
-        polygon = clipVoxelPolygon(polygon, axis,
-                                   static_cast<float>(lower[axis] + 1), false);
+    for (int axis = 0; axis < 3 && polygon.count >= 3; ++axis) {
+        clipVoxelPolygon(polygon, scratch, axis, static_cast<float>(lower[axis]), true);
+        clipVoxelPolygon(scratch, polygon, axis, static_cast<float>(lower[axis] + 1), false);
     }
-    if (polygon.size() < 3) return 0.0f;
+    if (polygon.count < 3) return 0.0f;
 
     float area = 0.0f;
-    for (size_t index = 1; index + 1 < polygon.size(); ++index) {
+    for (size_t index = 1; index + 1 < polygon.count; ++index) {
         area += 0.5f * glm::length(glm::cross(
-            polygon[index] - polygon[0], polygon[index + 1] - polygon[0]));
+            polygon.points[index] - polygon.points[0], polygon.points[index + 1] - polygon.points[0]));
     }
     return area;
 }
+
+// 作用：场景构建的并行线程数（上限与 facetrtcore.cpp 的 cpuThreadCount 相同）。
+int sceneThreadCount() { return std::clamp(omp_get_max_threads(), 1, 32); }
 
 // Winding-independent outward orientation for building shells. OBJ assets do
 // not guarantee consistent winding (the urban_block roofs all face down, its
@@ -564,8 +578,8 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
         throw std::runtime_error("OBJ voxelization requires voxelSize > 0");
     }
 
-    std::unordered_map<ObjVoxelCoord, float, ObjVoxelCoordHash> coveredArea;
-    std::unordered_map<ObjVoxelCoord, glm::vec3, ObjVoxelCoordHash> weightedNormal;
+    struct Coverage { float area = 0.0f; glm::vec3 normal{0.0f}; };
+    std::unordered_map<ObjVoxelCoord, Coverage, ObjVoxelCoordHash> covered;
     // 步骤 1：逐三角形累计其落入各体元的面积（及面积加权法向）；坐标先换算为体元单位。
     const float inverseVoxelSize = 1.0f / voxelSize;
     const size_t triangleCount = mesh.indices.size() / 3;
@@ -574,6 +588,7 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
     // 或过细的体元会让体元化跑上几小时、直到被运行超时杀掉，期间没有任何输出；坐标过大时 floor→int 还会溢出。
     // 现在：估算量很大时打印估算与进度；明显不可能完成（> 5×10¹⁰ 次格检查）或坐标超出 int 范围时立即给出原因。
     double estimatedCells = 0.0;
+    std::vector<double> triangleCells(triangleCount, 0.0);  // 各三角形包围盒格数，用于限制并行分块的内存
     glm::vec3 extentLower(std::numeric_limits<float>::max()), extentUpper(std::numeric_limits<float>::lowest());
     for (size_t triangle = 0; triangle < triangleCount; ++triangle) {
         glm::vec3 corners[3];
@@ -593,7 +608,8 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
         extentLower = glm::min(extentLower, lower);
         extentUpper = glm::max(extentUpper, upper);
         const glm::vec3 span = glm::floor(upper) - glm::floor(lower) + glm::vec3(1.0f);
-        estimatedCells += static_cast<double>(span.x) * span.y * span.z;
+        triangleCells[triangle] = static_cast<double>(span.x) * span.y * span.z;
+        estimatedCells += triangleCells[triangle];
     }
     if (triangleCount > 0 && extentLower.x <= extentUpper.x) {
         const float largest = std::max({std::abs(extentLower.x), std::abs(extentLower.y), std::abs(extentLower.z),
@@ -613,20 +629,29 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
     double testedCells = 0.0;
     int reportedPercent = 0;
 
-    for (size_t triangle = 0; triangle < triangleCount; ++triangle) {
+    // 2026-12-30：三角形按块并行裁剪，每个三角形的命中格先记在自己的列表里；随后按三角形顺序串行累加，
+    // 浮点累加次序与逐三角形串行时相同，结果逐位不变。
+    struct TriangleCells {
+        glm::vec3 normal{0.0f};
+        double tested = 0.0;
+        std::vector<std::pair<ObjVoxelCoord, float>> cells;
+    };
+    const auto collectCells = [&](size_t triangle, TriangleCells& output) {
+        output.tested = 0.0;
+        output.cells.clear();
         const uint32_t ia = mesh.indices[triangle * 3 + 0];
         const uint32_t ib = mesh.indices[triangle * 3 + 1];
         const uint32_t ic = mesh.indices[triangle * 3 + 2];
         if (ia >= mesh.vertices.size() || ib >= mesh.vertices.size() ||
             ic >= mesh.vertices.size()) {
-            continue;
+            return;
         }
 
         glm::vec3 a = mesh.vertices[ia].pos * inverseVoxelSize;
         glm::vec3 b = mesh.vertices[ib].pos * inverseVoxelSize;
         glm::vec3 c = mesh.vertices[ic].pos * inverseVoxelSize;
         const glm::vec3 faceCross = glm::cross(b - a, c - a);
-        if (glm::length(faceCross) <= 1.0e-10f) continue;
+        if (glm::length(faceCross) <= 1.0e-10f) return;
         glm::vec3 faceNormal = glm::normalize(faceCross);
         // Orient by geometry, not winding, before area-weighting so mixed
         // winding cannot cancel or invert a cell normal.
@@ -651,24 +676,43 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
         const int maxY = static_cast<int>(std::floor(maximum.y));
         const int maxZ = static_cast<int>(std::floor(maximum.z));
 
-        // DEFERRED[中] 性能: 对每个三角形遍历其完整 3D 包围盒并对每格做 6 次多边形裁剪（每次分配 std::vector）；大而倾斜的三角形（如数百米的地面/屋顶，体元 0.1–0.5 m）包围盒体积是表面格数的 O(n) 倍，体元化可能耗时数小时；建议：先做三角形-盒 SAT 测试剔除，或按平面逐层扫描，裁剪用固定容量数组。（2026-12-05 已加估算/进度/上限护栏与坐标范围检查，见步骤 0。）
-        if (reportProgress) {
-            testedCells += static_cast<double>(maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
-            const int percent = static_cast<int>(100.0 * testedCells / estimatedCells);
-            if (percent >= reportedPercent + 10) {
-                reportedPercent = percent - percent % 10;
-                std::cerr << "stream-engine: OBJ voxelization " << reportedPercent << "%\n";
-            }
-        }
+        // DEFERRED[中] 性能: 对每个三角形遍历其完整 3D 包围盒并对每格做 6 次多边形裁剪（2026-12-30 起裁剪用固定容量数组、三角形分块并行）；大而倾斜的三角形（如数百米的地面/屋顶，体元 0.1–0.5 m）包围盒体积是表面格数的 O(n) 倍，体元化可能耗时数小时；建议：先做三角形-盒 SAT 测试剔除，或按平面逐层扫描。（2026-12-05 已加估算/进度/上限护栏与坐标范围检查，见步骤 0。）
+        output.normal = faceNormal;
+        output.tested = static_cast<double>(maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
         for (int x = minX; x <= maxX; ++x) {
             for (int y = minY; y <= maxY; ++y) {
                 for (int z = minZ; z <= maxZ; ++z) {
                     const ObjVoxelCoord key{x, y, z};
                     const float area = triangleAreaInsideVoxel(a, b, c, key);
-                    if (area > 1.0e-8f) {
-                        coveredArea[key] += area;
-                        if (surfaceNormals) weightedNormal[key] += area * faceNormal;
-                    }
+                    if (area > 1.0e-8f) output.cells.emplace_back(key, area);
+                }
+            }
+        }
+    };
+    constexpr size_t triangleBlock = 4096;
+    constexpr double blockCells = 3.2e7;  // 每块最多检查的格数（至少含 1 个三角形），暂存列表约 0.5 GB 以内
+    std::vector<TriangleCells> block(std::min(triangleBlock, triangleCount));
+    for (size_t first = 0, count = 0; first < triangleCount; first += count) {
+        double cells = triangleCells[first];
+        for (count = 1; count < triangleBlock && first + count < triangleCount
+             && cells + triangleCells[first + count] <= blockCells; ++count)
+            cells += triangleCells[first + count];
+        histream::cpu::parallelRanges(count, 16, sceneThreadCount(), [&](size_t begin, size_t end) {
+            for (size_t index = begin; index < end; ++index) collectCells(first + index, block[index]);
+        });
+        for (size_t index = 0; index < count; ++index) {
+            const TriangleCells& source = block[index];
+            for (const auto& [key, area] : source.cells) {
+                Coverage& target = covered[key];
+                target.area += area;
+                if (surfaceNormals) target.normal += area * source.normal;
+            }
+            if (reportProgress) {
+                testedCells += source.tested;
+                const int percent = static_cast<int>(100.0 * testedCells / estimatedCells);
+                if (percent >= reportedPercent + 10) {
+                    reportedPercent = percent - percent % 10;
+                    std::cerr << "stream-engine: OBJ voxelization " << reportedPercent << "%\n";
                 }
             }
         }
@@ -676,11 +720,11 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
 
     // 步骤 3：按覆盖比阈值筛选体元（容差 1e-6），统计被剔除的数量。
     std::vector<glm::ivec3> activeVoxels;
-    activeVoxels.reserve(coveredArea.size());
+    activeVoxels.reserve(covered.size());
     rejectedVoxelCount = 0;
     const float threshold = std::clamp(fillThreshold, 0.0f, 1.0f);
-    for (const auto& entry : coveredArea) {
-        const float fillRatio = std::min(1.0f, entry.second);
+    for (const auto& entry : covered) {
+        const float fillRatio = std::min(1.0f, entry.second.area);
         if (fillRatio + 1.0e-6f < threshold) {
             ++rejectedVoxelCount;
             continue;
@@ -696,12 +740,12 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
                   return left.z < right.z;
               });
     if (leafDensities) {
-        // coveredArea is in voxel-face units: area / voxelSize^2.
+        // Covered area is in voxel-face units: area / voxelSize^2.
         leafDensities->clear();
         leafDensities->reserve(activeVoxels.size());
         for (const glm::ivec3& voxel : activeVoxels) {
             leafDensities->push_back(
-                coveredArea[ObjVoxelCoord{voxel.x, voxel.y, voxel.z}] / voxelSize);
+                covered[ObjVoxelCoord{voxel.x, voxel.y, voxel.z}].area / voxelSize);
         }
     }
     if (surfaceNormals) {
@@ -710,10 +754,10 @@ std::vector<glm::ivec3> voxelizeObjSurface(const ObjMesh& mesh, float voxelSize,
         surfaceNormals->clear();
         surfaceNormals->reserve(activeVoxels.size());
         for (const glm::ivec3& voxel : activeVoxels) {
-            const ObjVoxelCoord key{voxel.x, voxel.y, voxel.z};
-            const glm::vec3 sum = weightedNormal[key];
+            const Coverage& coverage = covered[ObjVoxelCoord{voxel.x, voxel.y, voxel.z}];
+            const glm::vec3 sum = coverage.normal;
             const float length = glm::length(sum);
-            surfaceNormals->push_back(length > 0.25f * coveredArea[key]
+            surfaceNormals->push_back(length > 0.25f * coverage.area
                 ? sum / length : glm::vec3(0.0f));
         }
     }
@@ -2067,13 +2111,24 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
             // Centre test: the world cell takes the local voxel its centre
             // maps into.
             // picks：被选中的（世界格, 局部体元下标）列表。
-            for (int cellY = cellLower.y; cellY < cellUpper.y; ++cellY)
-            for (int cellZ = cellLower.z; cellZ < cellUpper.z; ++cellZ)
-            for (int cellX = cellLower.x; cellX < cellUpper.x; ++cellX) {
-                const glm::ivec3 cell(cellX, cellY, cellZ);
-                const auto found = findLocal(glm::vec3(cell) + glm::vec3(0.5f));
-                if (found != lookup.end()) picks.emplace_back(cell, found->second);
-            }
+            // 2026-12-30：按高度层并行查表，再按层序拼接，picks 的顺序与串行遍历（Y、Z、X）相同。
+            std::vector<std::vector<std::pair<glm::ivec3, size_t>>> layers(
+                static_cast<size_t>(std::max(0, cellUpper.y - cellLower.y)));
+            histream::cpu::parallelRanges(layers.size(), 1, sceneThreadCount(), [&](size_t begin, size_t end) {
+                for (size_t layer = begin; layer < end; ++layer) {
+                    const int cellY = cellLower.y + static_cast<int>(layer);
+                    for (int cellZ = cellLower.z; cellZ < cellUpper.z; ++cellZ)
+                    for (int cellX = cellLower.x; cellX < cellUpper.x; ++cellX) {
+                        const glm::ivec3 cell(cellX, cellY, cellZ);
+                        const auto found = findLocal(glm::vec3(cell) + glm::vec3(0.5f));
+                        if (found != lookup.end()) layers[layer].emplace_back(cell, found->second);
+                    }
+                }
+            });
+            size_t pickCount = 0;
+            for (const auto& layer : layers) pickCount += layer.size();
+            picks.reserve(pickCount);
+            for (const auto& layer : layers) picks.insert(picks.end(), layer.begin(), layer.end());
             // Opaque meshes (walls, roofs, wood, ground, water) of rotated or
             // scaled placements: the centre test turns a one-voxel shell into
             // a diagonal staircase whose cells touch only along an edge. A ray

@@ -24,6 +24,8 @@
 //
 
 #include "../shared/histream/buffercheck.h"
+#include "../shared/histream/readback.h"
+#include "../shared/compute/cpu_executor.h"
 #include "../shared/io/engine_environment.h"
 #include <algorithm>
 #include <cmath>
@@ -34,6 +36,7 @@
 #include <limits>
 #include <sstream>
 #include <vector>
+#include <omp.h>
 #include <gdal_priv.h>
 #include "../shared/io/projectjson.h"
 #include "voxeleb.h"
@@ -50,6 +53,59 @@
 #include <chrono>
 
 namespace {
+
+// 作用：主机端分段计时（STREAM_ENGINE_VOXEL_PASS_TIMING=1 时与 PASS_TIMING 一起打印，默认不计时、不输出）。
+//   lap(name) 记录距上一次 lap 的毫秒数，析构时打印一行 HOST_TIMING。
+class HostTiming {
+public:
+    HostTiming(const char* scope, int node) : m_enabled(voxelflags::passTimingEnabled())
+    {
+        if (!m_enabled) return;
+        m_line << "HOST_TIMING\t" << scope << "\tnode=" << node;
+        m_last = std::chrono::steady_clock::now();
+    }
+    ~HostTiming() { if (m_enabled) std::cout << m_line.str() << std::endl; }
+    HostTiming(const HostTiming&) = delete;
+    HostTiming& operator=(const HostTiming&) = delete;
+    void lap(const char* name)
+    {
+        if (!m_enabled) return;
+        const auto now = std::chrono::steady_clock::now();
+        m_line << '\t' << name << "_ms=" << std::chrono::duration<double, std::milli>(now - m_last).count();
+        m_last = now;
+    }
+private:
+    bool m_enabled;
+    std::ostringstream m_line;
+    std::chrono::steady_clock::time_point m_last;
+};
+
+// 作用：把 [0, count) 分块并行执行 body(begin, end)；body 内抛出的异常在主线程重抛。
+//   只用于各下标互不依赖的计算；与顺序有关的浮点求和不要放进来（会改变末位）。
+template <typename Body>
+void parallelVoxels(size_t count, size_t grain, Body&& body)
+{
+    const int threads = std::clamp(omp_get_max_threads(), 1, 32);  // 上限与 facetrtcore.cpp 的 cpuThreadCount 相同
+    histream::cpu::parallelRanges(count, grain, threads, std::forward<Body>(body));
+}
+
+// 作用：按体元顺序写定长 float 记录：fill(voxel, record) 并行填满一块，再整块写出。
+//   文件内容与逐体元写出相同；分块是为了限制大场景的额外内存。
+template <typename Fill>
+void writeVoxelRecords(std::ofstream& stream, size_t count, size_t recordFloats, Fill&& fill)
+{
+    constexpr size_t blockBytes = size_t{64} << 20;
+    const size_t block = std::max<size_t>(1, blockBytes / (recordFloats * sizeof(float)));
+    std::vector<float> records(std::min(count, block) * recordFloats);
+    for (size_t first = 0; first < count; first += block) {
+        const size_t rows = std::min(block, count - first);
+        parallelVoxels(rows, 4096, [&](size_t begin, size_t end) {
+            for (size_t row = begin; row < end; ++row) fill(first + row, records.data() + row * recordFloats);
+        });
+        stream.write(reinterpret_cast<const char*>(records.data()),
+                     static_cast<std::streamsize>(rows * recordFloats * sizeof(float)));
+    }
+}
 
 // 作用：判断波长是否属于光学（反射）波段。波长 ≤ 2.5 视为微米并换算为 nm，
 //   换算后 ≤ 2500 nm 即为光学波段，其余按热红外处理。
@@ -191,15 +247,20 @@ bool Voxeleb::upload(std::shared_ptr<FileIO> &fileio, std::shared_ptr<VoxelebIO>
     // auto & fileio = modelio->m_fileio;
     // auto & meshio = modelio->m_meshio;
 
+    HostTiming timing("upload", -1);
     uploadDefined(fileio,modelio);
+    timing.lap("defined");
     m_pCompo->createCompProperty(fileio, modelio);
+    timing.lap("properties");
     // Hex extraction is part of scene construction, therefore its control
     // flag must be loaded before createPrimObjScene.
     uploadSetting(fileio, modelio);
     m_pScene->createPrimObjScene(fileio, modelio);
+    timing.lap("scene");
     // STREAM_ENGINE_VOXEL_MERGE_STATS=1|only: read-only two-level (fixscale) potential table; no behaviour change.
     voxelmerge::report(modelio, "VoxelEB");
     m_pGeometry->createGeometry(fileio,modelio);
+    timing.lap("geometry");
 //    defineOPO(modelio);
     uploadMeteo(fileio,modelio);
     // 2026-12-15：三维栅格参数（surface_raster.h，与原生 CPU 同一函数）：植被 LAI / 冠层高度写逐体元 leafDensity（建 GPU
@@ -209,6 +270,7 @@ bool Voxeleb::upload(std::shared_ptr<FileIO> &fileio, std::shared_ptr<VoxelebIO>
         histream::surface_raster::nodeTime(*modelio, modelio->startTimeNode), "VoxelEB");
     uploadAero(fileio, modelio);
     reserveSoilSpectra(fileio, modelio);  // 2026-12-15：逐列土壤光谱变体行（须在 create 建光谱缓冲之前）
+    timing.lap("meteoAndRasters");
 
     return true;
 }
@@ -494,13 +556,16 @@ bool Voxeleb::uploadDefined(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Vox
 bool Voxeleb::create(std::shared_ptr<VoxelebIO> &modelio) {
 
 
+    HostTiming timing("create", -1);
     m_pBuffer->createBuffer(modelio);
+    timing.lap("buffers");
     m_pDescriptor->createDescriptor(modelio);
     if (!m_pPipeline->createPipeline(modelio)) {
         return false;
     }
     m_pCommand->create(modelio);
     updateSetting(modelio);
+    timing.lap("pipelines");
     return true;
 }
 
@@ -596,6 +661,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
         }
         modelio->nodeStateSuspect = false;
 
+        HostTiming nodeTiming("node", knode);
         updateMeteo(modelio, knode);
 
         // Energy balance must use the solar position of the current meteo node.
@@ -626,6 +692,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
         auto convergence = solvedConvergence;
         if (convergence == EnergyConvergence::Warning) exitCode = kEnergyConvergenceWarningExit;
         finishSoilWater(modelio, fileio, knode);  // 2026-12-15：读回逐体元潜热更新水柱
+        nodeTiming.lap("energySolve");
 
         // 诊断（仅在设置环境变量时）：回读 VoxelTempe，按网格类型（0..5）统计向阳/背阴温度极值，
         //   输出 TEMPERATURE_RANGE 日志。
@@ -634,15 +701,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
             const size_t count = static_cast<size_t>(modelio->n_voxel);
             std::vector<VoxelTempe> temperatures(count);
             const VkDeviceSize bytes = count * sizeof(VoxelTempe);
-            nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
-                bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:561");
-            m_pVirtual->bufferToBuffer(modelio, *modelio->m_voxelio->m_pTempeBuffer,
-                                       bytes, staging);
-            void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/voxeleb.cpp:566");
-            std::memcpy(temperatures.data(), mapped, static_cast<size_t>(bytes));
-            modelio->m_pAlloc->unmap(staging);
-            modelio->m_pAlloc->destroy(staging);
+            downloadDeviceBuffer(modelio, *modelio->m_voxelio->m_pTempeBuffer, temperatures.data(), bytes);
 
             float minima[6], maxima[6];
             size_t typeCounts[6]{};
@@ -693,6 +752,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
             std::cerr << "voxeleb: warning: node " << knode << " process/diagnostic output failed (" << error.what()
                       << "); continuing\n";
         }
+        nodeTiming.lap("outputVoxel");
         if (modelio->nodeStateSuspect && convergence == EnergyConvergence::Passed) {
             convergence = EnergyConvergence::Warning;
             exitCode = kEnergyConvergenceWarningExit;
@@ -720,6 +780,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
             ////updateSetting(modelio);
             // 步骤 7：对当前观测几何做辐射传输（Command::runRT），随后输出。
             m_pCommand->runRT(modelio);
+            nodeTiming.lap("observe");
 
     //        std::cout << "Success: " << kangle << std::endl;
 
@@ -747,6 +808,7 @@ int Voxeleb::run(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &f
                     std::cerr << "voxeleb: warning: node " << knode << " observation " << kangle
                               << " output failed (" << error.what() << "); continuing\n";
                 }
+                nodeTiming.lap("observationOutput");
             }
             // output(modelio,fileio,knode, kangle);
         }
@@ -810,19 +872,15 @@ bool Voxeleb::destroy(std::shared_ptr<VoxelebIO> & modelio){
 // 步骤 4：逐波段取值：天空像元且无有效信号 → 大气模型填天空值；其余 → 大气订正，
 //   热红外且 isTemperature 时由辐亮度反演亮温（inversePlanckTemperature）。
 // 步骤 5：写 TIFF（大气启用时后缀 _v_a，否则 _v）。
-// 2026-12-15：设备缓冲 ↔ 主机（逐体元土壤水柱用）。读回经 VirtualScreen::bufferToBuffer；写入经暂存缓冲复制，
+// 2026-12-15：设备缓冲 ↔ 主机（2026-12-30 起本文件的整段读回都走这里）。读回经 VirtualScreen::bufferToBuffer，
+//   暂存缓冲优先主机缓存内存（readback.h）；写入经暂存缓冲复制，
 //   前后加屏障：之前的着色器读写完成后才复制，复制完成后着色器才读。
 void Voxeleb::downloadDeviceBuffer(std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& source, void* destination,
                                    VkDeviceSize bytes)
 {
-    nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
-        bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/soil_water_download");
-    m_pVirtual->bufferToBuffer(modelio, source, bytes, staging);
-    void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/soil_water_download_map");
-    std::memcpy(destination, mapped, static_cast<size_t>(bytes));
-    modelio->m_pAlloc->unmap(staging);
-    modelio->m_pAlloc->destroy(staging);
+    ReadbackBuffer staging(*modelio->m_pAlloc, bytes, "voxeleb/readback");
+    m_pVirtual->bufferToBuffer(modelio, source, bytes, staging.buffer());
+    std::memcpy(destination, staging.map(), static_cast<size_t>(bytes));
 }
 
 void Voxeleb::uploadDeviceBuffer(std::shared_ptr<VoxelebIO>& modelio, const nvvk::Buffer& destination, const void* source,
@@ -1331,14 +1389,7 @@ void Voxeleb::downloadVoxelState(std::shared_ptr<VoxelebIO>& modelio, std::vecto
         !modelio->m_voxelio->m_pTempeBuffer || !modelio->m_voxelio->m_pDirBuffer) return;
     const size_t voxelCount = static_cast<size_t>(modelio->n_voxel);
     const auto downloadBuf = [&](const nvvk::Buffer& src, void* dst, VkDeviceSize bytes) {
-        nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
-            bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/mw_staging");
-        m_pVirtual->bufferToBuffer(modelio, src, bytes, staging);
-        void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/mw_map");
-        std::memcpy(dst, mapped, static_cast<size_t>(bytes));
-        modelio->m_pAlloc->unmap(staging);
-        modelio->m_pAlloc->destroy(staging);
+        downloadDeviceBuffer(modelio, src, dst, bytes);
     };
     std::vector<VoxelTempe> tempes(voxelCount);
     std::vector<VoxelDir> dirs(voxelCount);
@@ -1356,7 +1407,6 @@ void Voxeleb::downloadVoxelState(std::shared_ptr<VoxelebIO>& modelio, std::vecto
 
 void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO> &fileio, int knode, int kangle, int kpos,
                      std::vector<float>* capture) {
-    VkBufferUsageFlags usage{VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     const int width = modelio->imageSize.x;
     const int height = modelio->imageSize.y;
     const int nWave = modelio->n_wave;
@@ -1368,17 +1418,8 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
     const size_t imageElements = static_cast<size_t>(width) * height;
     const size_t totalElements = imageElements * nWave;
     const VkDeviceSize bufferSize = totalElements * sizeof(float);
-    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(
-        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:736");
-
-    m_pVirtual->bufferToBuffer(
-        modelio, *(modelio->m_virtualio->m_pBufferStorage), bufferSize, pixelBuffer);
-
-    void* mappedData = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "voxeleb/voxeleb.cpp:742");
     std::vector<float> sourceData(totalElements);
-    std::memcpy(sourceData.data(), mappedData, static_cast<size_t>(bufferSize));
-    modelio->m_pAlloc->unmap(pixelBuffer);
-    modelio->m_pAlloc->destroy(pixelBuffer);
+    downloadDeviceBuffer(modelio, *(modelio->m_virtualio->m_pBufferStorage), sourceData.data(), bufferSize);
 
     Angle angle = modelio->angles[kangle];
     const bool perspective = fileio->m_pVoxelebXml->sensorxml.projection == Projection::PERSPECTIVE;
@@ -1517,7 +1558,6 @@ void Voxeleb::output(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<FileIO
 //   “t sza saa vza vaa wavelength mean”（表头在 run 中写入）。
 void Voxeleb::outputTxt(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<FileIO>& fileio, int kangle)
 {
-    VkBufferUsageFlags usage{VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     const int width = modelio->imageSize.x;
     const int height = modelio->imageSize.y;
     const int nWave = modelio->n_wave;
@@ -1529,17 +1569,8 @@ void Voxeleb::outputTxt(std::shared_ptr<VoxelebIO>& modelio, std::shared_ptr<Fil
     const size_t imageElements = static_cast<size_t>(width) * height;
     const size_t totalElements = imageElements * nWave;
     const VkDeviceSize bufferSize = totalElements * sizeof(float);
-    nvvk::Buffer pixelBuffer = checkedBuffer(modelio->m_pAlloc->createBuffer(
-        bufferSize, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:846");
-
-    m_pVirtual->bufferToBuffer(
-        modelio, *(modelio->m_virtualio->m_pBufferStorage), bufferSize, pixelBuffer);
-
-    void* mappedData = checkedMap(modelio->m_pAlloc->map(pixelBuffer), "voxeleb/voxeleb.cpp:852");
     std::vector<float> sourceData(totalElements);
-    std::memcpy(sourceData.data(), mappedData, static_cast<size_t>(bufferSize));
-    modelio->m_pAlloc->unmap(pixelBuffer);
-    modelio->m_pAlloc->destroy(pixelBuffer);
+    downloadDeviceBuffer(modelio, *(modelio->m_virtualio->m_pBufferStorage), sourceData.data(), bufferSize);
 
     Angle angle = modelio->angles[kangle];
     // A9-3：透视/UAV 投影与 output() 保持一致，不做正射多项式重采样，直接 1:1 统计避免扭曲裁切。
@@ -1647,15 +1678,9 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     const auto& temperatures = records.temperatures;
     const auto& photonFlux = records.photons;
     const auto& surfaceResistance = records.resistance;
+    HostTiming timing("outputVoxel", modelio->k_node);
     const auto download = [&](const nvvk::Buffer& source, void* destination, VkDeviceSize size) {
-        nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
-            size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:955");
-        m_pVirtual->bufferToBuffer(modelio, source, size, staging);
-        void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/voxeleb.cpp:959");
-        std::memcpy(destination, mapped, static_cast<size_t>(size));
-        modelio->m_pAlloc->unmap(staging);
-        modelio->m_pAlloc->destroy(staging);
+        downloadDeviceBuffer(modelio, source, destination, size);
     };
     if (!host) {
         stagingOutput.directions.resize(voxelCount);
@@ -1674,6 +1699,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                temperatures.size() != voxelCount || photonFlux.size() != voxelCount || surfaceResistance.size() != voxelCount) {
         throw std::runtime_error("VoxelEB native process buffers do not match the grid");
     }
+    timing.lap("readback");
 
     // 体元 → 组分编码：土壤 1、植被 2、建筑 3、水体 5，其它为 0（0 表示不参与统计）；
     //   编码 4 在此未使用（待核对）。
@@ -1729,7 +1755,8 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     // 步骤 3：逐体元能量收支。热红外反射/透射率取固定材质谱表（见下方注释）的末波段。
     //   Exchange 类型：参与介质 prescribedMedium，叶片 twoSidedLeaf，其它 singleSurface。
     std::vector<histream::energy_output::Balance> energyBalance(voxelCount);
-    for (size_t voxel = 0; voxel < voxelCount; ++voxel) {
+    parallelVoxels(voxelCount, 4096, [&](size_t begin, size_t end) {
+    for (size_t voxel = begin; voxel < end; ++voxel) {
         using namespace histream::energy_output;
         const float component = componentForVoxel(voxel);
         if (component == 0 || !modelio->m_voxelio->voxellinks[voxel].isValid) continue;
@@ -1768,6 +1795,8 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
             : component == 2 ? Exchange::twoSidedLeaf : Exchange::singleSurface;
         energyBalance[voxel] = calculate(input);
     }
+    });
+    timing.lap("energyBalance");
     // 步骤 4：仅在能量过程开启且 TLAST 缓冲存在时，才检查并下载土壤剖面温度。
     bool hasSoilProfile = false;
     if (modelio->isEnergyProcess && (host || modelio->m_voxelio->m_pTLASTBuffer)) {
@@ -1784,6 +1813,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         download(*modelio->m_voxelio->m_pTLASTBuffer, stagingOutput.profile.data(),
                  voxelCount * TLAST_STRIDE * sizeof(TLAST));
     }
+    timing.lap("soilProfileReadback");
 
     // 时间标签：meteo.t 为 年积日 + 日内小数；换算为 DOY<d>_<HH>-<MM>，进位处理四舍五入后的 1440 分钟。
     const double julianTime = static_cast<double>(modelio->meteo.t);
@@ -1803,7 +1833,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         std::filesystem::path(modelio->projectDir) / "diagnostics";
     std::filesystem::create_directories(diagnosticDirectory);
     const std::string diagnosticStem = "physiology_node=" + std::to_string(modelio->k_node) + "_T=" + time.str();
-    constexpr size_t metricCount = 10;
+    static constexpr size_t metricCount = 10;
     const char* metricNames[metricCount] = {"directPar", "diffusePar", "rssSunlit", "rssShaded",
         "gppSunlit", "gppShaded", "netAssimilationSunlit", "netAssimilationShaded",
         "latentHeatSunlit", "latentHeatShaded"};
@@ -1816,25 +1846,34 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
     std::fill_n(minima, metricCount, std::numeric_limits<float>::max());
     std::fill_n(maxima, metricCount, std::numeric_limits<float>::lowest());
     size_t invalidVoxelCount = 0, unhandledInvalidVoxelCount = 0, vegetationCount = 0;
-    std::ofstream diagnosticBinary;
-    if (modelio->isEnergyProcess) {
-        diagnosticBinary.open(diagnosticDirectory / (diagnosticStem + ".bin"), std::ios::binary | std::ios::trunc);
-        if (!diagnosticBinary) throw std::runtime_error("Cannot write physiology diagnostic binary");
-    }
-    for (size_t voxel = 0; voxel < voxelCount; ++voxel) {
+    const auto physiologyRecord = [&](size_t voxel, bool medium, float* values) {
         const auto& flux = heatFlux[voxel];
-        float values[metricCount] = {photonFlux[voxel].directPnet, photonFlux[voxel].diffusePnet,
+        const float record[metricCount] = {photonFlux[voxel].directPnet, photonFlux[voxel].diffusePnet,
             surfaceResistance[voxel].sunlit, surfaceResistance[voxel].shaded,
             flux.GPPsunlit, flux.GPPshaded, flux.NPPsunlit, flux.NPPshaded,
             flux.LEsunlit, flux.LEshaded};
-        const bool medium = isParticipatingVoxel(voxel);
+        std::copy_n(record, metricCount, values);
         if (medium) {
             // Fire/fog have no leaf physiology and never initialize leaf rss.
             std::fill_n(values + 2, 6, std::numeric_limits<float>::quiet_NaN());
         }
-        if (diagnosticBinary.is_open()) {
-            diagnosticBinary.write(reinterpret_cast<const char*>(values), sizeof(values));
-        }
+    };
+    if (modelio->isEnergyProcess) {
+        std::ofstream diagnosticBinary(diagnosticDirectory / (diagnosticStem + ".bin"), std::ios::binary | std::ios::trunc);
+        if (!diagnosticBinary) throw std::runtime_error("Cannot write physiology diagnostic binary");
+        writeVoxelRecords(diagnosticBinary, voxelCount, metricCount, [&](size_t voxel, float* record) {
+            physiologyRecord(voxel, isParticipatingVoxel(voxel), record);
+        });
+        diagnosticBinary.close();
+        if (!diagnosticBinary) throw std::runtime_error("Cannot save physiology diagnostic binary");
+    }
+    timing.lap("physiologyFile");
+    // 统计保持按体元顺序串行累加：double 求和与顺序有关，并行分块会改变末位。
+    for (size_t voxel = 0; voxel < voxelCount; ++voxel) {
+        const auto& flux = heatFlux[voxel];
+        const bool medium = isParticipatingVoxel(voxel);
+        float values[metricCount];
+        physiologyRecord(voxel, medium, values);
         if (!modelio->m_voxelio->voxellinks[voxel].isValid || componentForVoxel(voxel) == 0) continue;
         // 体元有效性：温度、显热/储热通量、净辐射分量须为有限值，向阳比例须在 [0, 1]，
         //   适用闭合的体元其净辐射与能量残差也须有限。
@@ -1866,10 +1905,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
             if (temperatures[voxel].retainedPreviousState == 0) ++unhandledInvalidVoxelCount;
         }
     }
-    if (diagnosticBinary.is_open()) {
-        diagnosticBinary.close();
-        if (!diagnosticBinary) throw std::runtime_error("Cannot save physiology diagnostic binary");
-    }
+    timing.lap("physiologyStats");
     const auto diagnosticPath = diagnosticDirectory / (diagnosticStem + ".json");
     std::ofstream diagnostic(diagnosticPath, std::ios::trunc);
     diagnostic << std::setprecision(9)
@@ -2052,6 +2088,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         }
         std::cout << "\tdiagnostics=" << path.string() << std::endl;
     }
+    timing.lap("balanceDiagnostic");
 
     // 步骤 7：过程数据导出（仅在 isRadiationProcess / isEnergyProcess 开启时），写入 process/ 目录：
     //   voxelthermal_T=*.bin（每体元 3 个 float：向阳温度 K、背阴温度 K、向阳比例）、
@@ -2075,6 +2112,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                         static_cast<std::streamsize>(thermalState.size() * sizeof(float)));
     thermalBinary.close();
     if (!thermalBinary) throw std::runtime_error("Cannot save voxel thermal state");
+    timing.lap("thermalState");
 
     // 仅在首个时间节点写一次静态文件：体元-场景链接（每体元 6 个 int32：
     //   instanceId、meshId、spectralId、canopyId、type、faceId）与材质光谱表。
@@ -2105,6 +2143,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         spectra.close();
         if (!spectra) throw std::runtime_error("Cannot save material spectra");
     }
+    timing.lap("sceneLinks");
     // 写一类过程文件（type 为 "radiation" 或 "energy"）。每体元记录（float32 小端交错）：
     //   位置 3 个（体元中心 = (voxelId + 0.5)·stepsize_surface，m）+ 过程量 + [土壤剖面温度 TLASTNUM 个，
     //   仅 energy 且存在剖面] + 状态 2 个（组分编码、温度 K）。
@@ -2126,18 +2165,15 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         if (!binary) {
             throw std::runtime_error("Cannot write voxel process file: " + binaryPath.string());
         }
-        for (size_t voxel = 0; voxel < voxelCount; ++voxel) {
+        const size_t recordFloats = static_cast<size_t>(componentOffset) + 2;
+        writeVoxelRecords(binary, voxelCount, recordFloats, [&](size_t voxel, float* record) {
             const VoxelLink& link = modelio->m_voxelio->voxellinks[voxel];
             const float sunlit = std::clamp(directions[voxel].solar, 0.0f, 1.0f);
             const float shaded = 1.0f - sunlit;
-            const float position[3] = {
-                (static_cast<float>(link.voxelId.x) + 0.5f) * scale,
-                (static_cast<float>(link.voxelId.y) + 0.5f) * scale,
-                (static_cast<float>(link.voxelId.z) + 0.5f) * scale
-            };
-            binary.write(reinterpret_cast<const char*>(position), sizeof(position));
-            float values[5]{};
-            size_t valueCount = 3;
+            record[0] = (static_cast<float>(link.voxelId.x) + 0.5f) * scale;
+            record[1] = (static_cast<float>(link.voxelId.y) + 0.5f) * scale;
+            record[2] = (static_cast<float>(link.voxelId.z) + 0.5f) * scale;
+            float* values = record + 3;
             if (type == "radiation") {
                 values[0] = netRadiation[voxel].diffuseVrad +
                             sunlit * netRadiation[voxel].directVrad;
@@ -2145,16 +2181,14 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                             sunlit * netRadiation[voxel].directTrad;
                 values[2] = static_cast<float>(energyBalance[voxel].netRadiation);
             } else {
-                valueCount = 5;
                 values[0] = sunlit * heatFlux[voxel].LEsunlit + shaded * heatFlux[voxel].LEshaded;
                 values[1] = sunlit * heatFlux[voxel].Hsunlit + shaded * heatFlux[voxel].Hshaded;
                 values[2] = sunlit * heatFlux[voxel].Gsunlit + shaded * heatFlux[voxel].Gshaded;
                 values[3] = sunlit * heatFlux[voxel].GPPsunlit + shaded * heatFlux[voxel].GPPshaded;
                 values[4] = sunlit * heatFlux[voxel].NPPsunlit + shaded * heatFlux[voxel].NPPshaded;
             }
-            binary.write(reinterpret_cast<const char*>(values), valueCount * sizeof(float));
             if (writeSoilProfile) {
-                float layerTemperatures[SOIL_COLUMN_LAYERS];
+                float* layerTemperatures = record + 8;
                 if (isProfileSoilVoxel(voxel)) {
                     for (int layer = 0; layer < SOIL_COLUMN_LAYERS; ++layer) {
                         const TLAST& temperature = soilProfile[voxel * TLAST_STRIDE + layer];
@@ -2165,13 +2199,11 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                     std::fill_n(layerTemperatures, SOIL_COLUMN_LAYERS,
                                 std::numeric_limits<float>::quiet_NaN());
                 }
-                binary.write(reinterpret_cast<const char*>(layerTemperatures),
-                             sizeof(layerTemperatures));
             }
-            const float state[2] = { componentForVoxel(voxel),
-                sunlit * temperatures[voxel].sunlit + shaded * temperatures[voxel].shaded };
-            binary.write(reinterpret_cast<const char*>(state), sizeof(state));
-        }
+            record[componentOffset] = componentForVoxel(voxel);
+            record[componentOffset + 1] =
+                sunlit * temperatures[voxel].sunlit + shaded * temperatures[voxel].shaded;
+        });
         binary.close();
 
         std::ofstream metadata(metadataPath, std::ios::trunc);
@@ -2265,7 +2297,9 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         std::cout << "PROCESS\t" << metadataPath.string() << std::endl;
     };
     if (modelio->isRadiationProcess) writeProcess("radiation");
+    timing.lap("radiationProcess");
     if (modelio->isEnergyProcess) writeProcess("energy");
+    timing.lap("energyProcess");
     // 流体过程导出（能量过程且启用流体时）：下载速度场 A 与标量场 A，按网格顺序写出。
     //   每格记录 8 个 float（启用 airEnabled 时 10 个）：位置 xyz（m）、速度 xyz、
     //   标量 x（空气温度 K）、标量 y（烟雾浓度）、[水汽压 hPa、相对湿度 %]。
@@ -2289,7 +2323,7 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
         const int layer = nx * nz;
         const bool outputHumidity = modelio->terrainEnvironment.airEnabled;
         const size_t recordFloats = outputHumidity ? 10U : 8U;
-        for (size_t index = 0; index < cellCount; ++index) {
+        writeVoxelRecords(binary, cellCount, recordFloats, [&](size_t index, float* output) {
             const int y = static_cast<int>(index) / layer;
             const int remainder = static_cast<int>(index) - y * layer;
             const int z = remainder / nx;
@@ -2305,8 +2339,8 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                 velocity[index].x, velocity[index].y, velocity[index].z,
                 scalar[index].x, scalar[index].y, vapor, relativeHumidity
             };
-            binary.write(reinterpret_cast<const char*>(record), recordFloats * sizeof(float));
-        }
+            std::copy_n(record, recordFloats, output);
+        });
         binary.close();
 
         std::ofstream metadata(metadataPath, std::ios::trunc);
@@ -2373,14 +2407,7 @@ void Voxeleb::outputFluidSlices(std::shared_ptr<VoxelebIO>& modelio)
     if (modelio->fluid.outputAirTemperature) scalar.resize(cellCount);
 
     const auto download = [&](const nvvk::Buffer& source, void* destination, VkDeviceSize size) {
-        nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
-            size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxeleb/voxeleb.cpp:1618");
-        m_pVirtual->bufferToBuffer(modelio, source, size, staging);
-        void* mapped = checkedMap(modelio->m_pAlloc->map(staging), "voxeleb/voxeleb.cpp:1622");
-        std::memcpy(destination, mapped, static_cast<size_t>(size));
-        modelio->m_pAlloc->unmap(staging);
-        modelio->m_pAlloc->destroy(staging);
+        downloadDeviceBuffer(modelio, source, destination, size);
     };
     download(*modelio->m_pFluidMeta, meta.data(), cellCount * sizeof(FluidCellMeta));
     if (modelio->fluid.outputWind) {

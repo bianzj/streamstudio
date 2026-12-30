@@ -423,6 +423,8 @@ set_source_files_properties("${ENGINE_SOURCE_DIR}/shared/compute/cpu_executor.cp
     "${ENGINE_SOURCE_DIR}/shared/physics/facet_image.cpp"
     "${ENGINE_SOURCE_DIR}/shared/physics/voxel_microwave.cpp"
     "${ENGINE_SOURCE_DIR}/voxelrt/cpu_voxelrt.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_voxeleb.cpp" "${ENGINE_SOURCE_DIR}/voxeleb/cpu_fluid_lbm.cpp" "${ENGINE_SOURCE_DIR}/raytracing/cpu_raytracing.cpp"
+    "${ENGINE_SOURCE_DIR}/voxeleb/voxeleb.cpp"
+    "${ENGINE_SOURCE_DIR}/shared/geometry/scene.cpp"
     "${ENGINE_SOURCE_DIR}/raytracing/raytracing_microwave.cpp"
     "${ENGINE_SOURCE_DIR}/shared/physics/lidar.cpp"
     "${ENGINE_SOURCE_DIR}/shared/physics/mmwave_radar.cpp"
