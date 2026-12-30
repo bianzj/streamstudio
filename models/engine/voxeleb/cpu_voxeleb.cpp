@@ -497,6 +497,7 @@ void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<Voxeleb
     const auto& background = project.scenexml.background;
     const auto& terrain = background.terrainEnvironment;
     const bool canopy = !project.scenexml.primEntities.empty();
+    require(!project.fluidxml.enabled || !project.fluidxml.enhanced, "enhanced fluid wind requires Vulkan");
     // 2026-12-15：LAD 栅格（isLad / ladfile 及三维栅格参数）写成逐体元 leafDensity，原生 CPU 同样支持，不再拒绝。
     require(background.type == Type::SOIL && !background.isDEM &&
         unitInterval(background.angularEffectStrength), "requires flat soil without terrain");

@@ -256,7 +256,7 @@ void main()
     // A road exchanges with the canyon through its coefficient rho cp / ra_road (evapo.comp): the same
     // resistance serves sensible and latent heat.
     if (urbanSurface == 1) {
-        raaSunlit = (RHOA * CP) / max(fluidParameters.urbanExchange.y, 1.0e-3);
+        raaSunlit = enhancedFlow() ? raa : (RHOA * CP) / max(fluidParameters.urbanExchange.y, 1.0e-3);
         raaShaded = raaSunlit;
     }
     float rss_sunlit = voxelRsss[bufferId].sunlit;
@@ -557,8 +557,10 @@ void main()
         // 2026-12-08 公式统一（规范 §1.7）：各面自己的换热系数 g（路面 ρcp/ra_road，墙 DOE-2(ΔT 对街谷空气, U_can)），
         // 仅街谷闭合按 Σ A·g(T − Ta) 与 Σ A·g 聚合。A 以水平格面为单位，路面为 1；不缩放局地通量。
         float slope;
-        float g = urbanSurface == 1 ? fluidParameters.urbanExchange.y
-            : voxelDoe2Coefficient(bufferId, bioId, fluidParameters.urbanWinds.x,
+        // 流场打开时，街谷气温闭合与墙面局地通量用同一个局地风速（aeresist.comp 编码的 −V）。
+        float g = urbanSurface == 1 ? (enhancedFlow() ? (RHOA * CP) / raa : fluidParameters.urbanExchange.y)
+            : voxelDoe2Coefficient(bufferId, bioId,
+                                   fluidParameters.grid.w != 0 ? max(-raaEncoded, UE_MIN_WIND) : fluidParameters.urbanWinds.x,
                                    surfaceTemperature - fluidParameters.urbanExchange.w, slope);
         g *= voxelRaas[bufferId].urbanArea;
         float weighted = g * offset;

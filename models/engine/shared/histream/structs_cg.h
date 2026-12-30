@@ -587,8 +587,13 @@ struct alignas(16) FluidParameters
     // y = canopyResistanceNetwork（0 ground / 1 scope），z = soilBottomBoundary（0 zeroFlux / 1 fixedTemperature），w 保留。
     // 编码 = 共用库 enum = GLSL UE_*。
     glm::vec4 methodOptions{0.0f};
+    // 2026-12-30 增强流体风（fluid.model = enhanced）：x = 开关，y = 参考高度所在流体层（该层与上一层的平均风保持为气象风速），
+    // z = 壁面粗糙度（m），w 保留。
+    glm::vec4 flowModel{0.0f};
+    // 增强流体风的初始廓线：x = 建筑高度 h（m，自然地表 0），y = 零平面位移 d（m），z = 粗糙度 z0（m），w = 冠内指数衰减系数。
+    glm::vec4 flowProfile{0.0f, 0.0f, 0.1f, 0.0f};
 };
-static_assert(sizeof(FluidParameters) == 192);
+static_assert(sizeof(FluidParameters) == 224);
 static_assert(offsetof(FluidParameters, heightProfile) == 96);
 static_assert(offsetof(FluidParameters, localExchange) == 112);
 static_assert(offsetof(FluidParameters, urbanExchange) == 128);

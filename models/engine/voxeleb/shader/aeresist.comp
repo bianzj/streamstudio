@@ -123,11 +123,18 @@ float solidExchangeRaa(uint bufferId0, uint bioId, float wind, float viscosity)
     return -v;
 }
 
-// 有效风已含 w*；格点在流场打开时用解析的贴面风（不再经廓线），否则冠内指数廓线 / 冠上对数廓线换到面心高度。
+// 2026-12-30 风速选择（与 FacetEB、StreamJAX 相同）：流场打开时用解析的贴面风；否则城市的街谷墙用 U_can、屋面用屋顶风，
+// 自然地表与其他固体用统一廓线（冠内指数廓线 / 冠上对数廓线换到面心高度）。有效风已含 w*，增强流体风按 U_eff 缩放。
 float solidLocalWind(uint bufferId0, float heightAboveGround, float u, float zMinusD, float d, float z0m,
                      float hc, float uh, float n, float invL)
 {
+    if (enhancedFlow()) return max(enhancedWindRatio(bufferId0) * u, UE_MIN_WIND);
     if (fluidParameters.grid.w != 0) return max(localWindSpeed(bufferId0), UE_MIN_WIND);
+    if (fluidParameters.urbanExchange.x > 0.5) {
+        int role = voxelRaas[bufferId0].urbanSurface;
+        if (role == 2) return fluidParameters.urbanWinds.x;
+        if (role == 3) return fluidParameters.urbanWinds.y;
+    }
     if (hc > 0.01 && heightAboveGround < hc)
         return max(uh * exp(n * (max(heightAboveGround, 0.0) / hc - 1.0)), UE_MIN_WIND);
     return ue_windAtHeight(u, zMinusD, heightAboveGround - d, z0m, invL);
@@ -289,6 +296,19 @@ void main()
     float kbOverride = max(fluidParameters.urbanWinds.w, 0.0);
     float heightAboveGround = max((float(voxelId0.y) + 0.5) * setting.scale, 0.01);
     float raa, ustar;
+    // 增强流体风：贴地层与叶片边界层用局地风，参考高度取首层流体格中心（下限 1.01 m）；冠层以上的公共路径仍用场景廓线。
+    bool enhanced = enhancedFlow();
+    float uLocal = enhanced ? max(enhancedWindRatio(bufferId0) * u, UE_MIN_WIND) : u;
+    float zLocal = max(0.5 * fluidParameters.spacingTime.y, 1.01);
+    if (enhanced && voxelRaas[bufferId0].urbanSurface == 1) {
+        // 路面：对数律（z0 = 0.05 m）+ Kanda kB⁻¹，与 urban::macdonaldExchange 的路面同式，风换成局地风。
+        const float z0Road = 0.05;
+        float ustarRoad = ue_frictionVelocity(uLocal, zLocal, z0Road, 0.0);
+        reportGroundColumn(bufferId0, ustarRoad, zLocal);
+        voxelRaas[bufferId0].raa = max(ue_bulkResistance(zLocal, z0Road,
+            ue_kbKanda2007(z0Road, ustarRoad, viscosity), uLocal, 0.0), 1.0);
+        return;
+    }
 
     // 步骤 6：城市气动条目（建筑冠层）：Macdonald d、z0（§1.6）。
     if(aerotype == AEROTYPE_URBAN){
@@ -330,7 +350,7 @@ void main()
 
     // 步骤 7：水面（非城市）：对数律 + Charnock（§1.19）。
     if(typeId == TYPE_WATER) {
-        raa = waterRaa(bufferId0, u, max(ubom.meteo.z, 2.0), invL, viscosity);
+        raa = waterRaa(bufferId0, uLocal, enhanced ? zLocal : max(ubom.meteo.z, 2.0), invL, viscosity);
         aeroConds[aeroId].ustar = ue_frictionVelocity(u, max(ubom.meteo.z, 2.0), 1.0e-4, invL);
         if(isnan(raa) || isinf(raa) || raa < 1.0) raa = 50.0;
         voxelRaas[bufferId0].raa = raa;
@@ -338,10 +358,10 @@ void main()
     }
 
     // 裸地整体阻抗（d = 0、z0m = 0.01 m、Yang kB⁻¹），裸地分支与稀疏冠层过渡共用。
-    float zBare = max(ubom.meteo.z, 2.0), z0Bare = 0.01;
-    float ustarBare = ue_frictionVelocity(u, zBare, z0Bare, invL);
+    float zBare = enhanced ? zLocal : max(ubom.meteo.z, 2.0), z0Bare = 0.01;
+    float ustarBare = ue_frictionVelocity(uLocal, zBare, z0Bare, invL);
     float kbBare = ue_heatRoughnessKb(UE_KB_YANG2008, z0Bare, ustarBare, sceneSensible, RHOA, viscosity, kbOverride);
-    float raaBare = max(ue_bulkResistance(zBare, z0Bare, kbBare, u, invL), 1.0);
+    float raaBare = max(ue_bulkResistance(zBare, z0Bare, kbBare, uLocal, invL), 1.0);
 
     // 步骤 8：裸地/无冠层（冠高 ≤ 0.01 m）。
     if(hcmax <= 0.01)
@@ -349,7 +369,7 @@ void main()
         aeroConds[aeroId].ustar = ustarBare;
         if(typeId == TYPE_BUILDING) {
             voxelRaas[bufferId0].raa = solidExchangeRaa(bufferId0, bioId,
-                ue_windAtHeight(u, zBare, heightAboveGround, z0Bare, invL), viscosity);
+                solidLocalWind(bufferId0, heightAboveGround, u, zBare, 0.0, z0Bare, 0.0, 0.0, 0.0, invL), viscosity);
             return;
         }
         if(typeId == TYPE_SOIL) reportGroundColumn(bufferId0, ustarBare, zBare);
@@ -401,8 +421,9 @@ void main()
         // 叶片（按单片叶面积，§1.10）：LAI·above + 70√(w/u_z0)，每面 ×2（H、LE 按叶面计）。
         // 2026-12-09 方法选项（决定 #6）：scope 网络时公共路径系数 LAI → LAI + 1（ue_canopyLeafResistancePerLeaf）。
         float hctemp = canopy.height;
+        float uLeaf = enhanced ? uLocal : uz0;
         if(hctemp >= hcmax){
-            raa = 2.0 * ue_canopyLeafResistancePerLeaf(canopyNetwork(), above, laimax, leafwidth, uz0);
+            raa = 2.0 * ue_canopyLeafResistancePerLeaf(canopyNetwork(), above, laimax, leafwidth, uLeaf);
         } else {
             // 林下植被：共同路径再加冠内 y1 → 林下植被顶 y2 的一段。
             float laitemp = canopy.lai;
@@ -412,7 +433,7 @@ void main()
             float z0mtemp = max((hctemp - dtemp)*exp(-kappa*g1temp + PSICOR), 0.01);
             float y2 = dtemp + z0mtemp;
             float rwcs = scale * (canopyProfile(n, hcmax, y1) - canopyProfile(n, hcmax, y2));
-            raa = 2.0 * ue_canopyLeafResistancePerLeaf(canopyNetwork(), above + rwcs, laimax, canopy.leafwidth, uz0);
+            raa = 2.0 * ue_canopyLeafResistancePerLeaf(canopyNetwork(), above + rwcs, laimax, canopy.leafwidth, uLeaf);
         }
         if(isnan(raa) || isinf(raa) || raa < 1.0) raa = 50.0;
         voxelRaas[bufferId0].raa = raa;

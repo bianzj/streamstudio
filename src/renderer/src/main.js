@@ -38,7 +38,7 @@ import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from './energy-c
 import { ATMOSPHERE_RANGES, clampAtmosphereValue, SCENE_FALLBACKS, SKY_TEMPERATURE, FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault, tirReflectanceFallback } from './param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#14）：方法下拉（推荐在前、隐藏项只在旧工程出现）与旧键别名转换。
 import { isHiddenMethod, methodFromOption, methodOptionsHtml, sceneMaterialMethods, sceneMethodSettings } from './method-options.js'
-import { autoRadiationMaxSteps, BUILTIN_METEO_PATH, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
+import { autoRadiationMaxSteps, urbanCanyonMode, BUILTIN_METEO_PATH, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
 import { createStreamWorkspace } from './stream/workspace.js'
 import { normalizeProjectMode, perspectiveSensorHeightError, validateProject } from './project-schema.js'
 import { createModelSelection, familyOf, MODEL_FAMILIES, solverName, temperatureSource } from './model-families.js'
@@ -604,10 +604,12 @@ function parseXml(content, mode = state.mode) {
           'vegetationTemperatureMethod'].map((key) => [key, xmlValue(doc, `Control ${key}`, '') || undefined])),
         materials
       }).control,
-      ...(doc.querySelector('Control urbanBuildingHeight, Control urbanStreetWidth') ? {
+      ...(doc.querySelector('Control urbanBuildingHeight, Control urbanStreetWidth') || Number(xmlValue(doc, 'Control urbanCanyonAuto', '0')) > 0 ? {
         urbanAerodynamics: {
-          buildingHeight: Number(xmlValue(doc, 'Control urbanBuildingHeight', '0')),
-          streetWidth: Number(xmlValue(doc, 'Control urbanStreetWidth', '0')),
+          ...(doc.querySelector('Control urbanBuildingHeight, Control urbanStreetWidth') ? {
+            buildingHeight: Number(xmlValue(doc, 'Control urbanBuildingHeight', '0')),
+            streetWidth: Number(xmlValue(doc, 'Control urbanStreetWidth', '0'))
+          } : { auto: true }),
           // 2026-12-08 公式统一（规范 §1.6）：可选 Macdonald λp、λf（缺省不写 = 引擎回退 0.3 / λp）。
           ...(Number(xmlValue(doc, 'Control urbanPlanAreaIndex', '-1')) > 0 ? { planAreaIndex: Number(xmlValue(doc, 'Control urbanPlanAreaIndex', '-1')) } : {}),
           ...(Number(xmlValue(doc, 'Control urbanFrontalAreaIndex', '-1')) > 0 ? { frontalAreaIndex: Number(xmlValue(doc, 'Control urbanFrontalAreaIndex', '-1')) } : {})
@@ -2999,16 +3001,20 @@ function renderInspector() {
       <div class="property-group"><h3>驱动文件</h3><div class="path-input"><span title="${escapeHtml(c.meteo.path)}">${escapeHtml(c.meteo.path === BUILTIN_METEO_PATH ? t('内置气象数据') : c.meteo.path)}</span></div><label class="button ghost" for="meteoFile" style="width:100%;justify-content:center;margin-top:9px"><svg><use href="#i-import"/></svg>导入本地 meteo 文件<input id="meteoFile" type="file" accept=".txt,.meteo,.dat,.csv,text/plain" hidden></label><div class="notice">文件将复制到当前工程的 meteorology 目录，并写入 project.json。</div></div>${builtinNotice()}`
   } else if (state.panel === 'fluid') {
     // 分支 fluid：D3Q19 LBM 流体力学参数，当前仅 VoxelEB 模式可用，缺省值写入 c.fluid。
-    const fluid = c.fluid || (c.fluid = { enabled: false, voxelSize: Number(c.scene.voxel) || 1, timeStep: 5, pressureIterations: 20, windDirection: 0, buoyancy: 0.033, dragCoefficient: 0.3, thermalCoupling: 1, diffusivity: 0.1, smokeEmission: 0.02, maxVelocity: 30, outputWind: false, outputAirTemperature: false, outputHeight: 2 })
+    const fluid = c.fluid || (c.fluid = { enabled: false, model: 'basic', steps: 4000, voxelSize: Number(c.scene.voxel) || 1, timeStep: 5, pressureIterations: 20, windDirection: 0, buoyancy: 0.033, dragCoefficient: 0.3, thermalCoupling: 1, diffusivity: 0.1, smokeEmission: 0.02, maxVelocity: 30, outputWind: false, outputAirTemperature: false, outputHeight: 2 })
     if (state.mode !== 'eVoxelEB') {
       html = `<div class="property-group"><h3>流体力学</h3><div class="notice">流体力学当前只接入体元能量平衡（VoxelEB）。切换到“体元能量平衡”后，可设置风场、热浮力、树冠阻力以及地表换热。</div></div>${builtinNotice()}`
     } else {
       const disabled = fluid.enabled ? '' : 'disabled'
+      const enhanced = fluid.model === 'enhanced'
       const spacing = Math.max(0.1, Number(fluid.voxelSize) || Number(c.scene.voxel) || 1)
+      // 增强流体风的网格还要盖过气象观测高度（与引擎 fluidVerticalExtentM 相同）。
+      const referenceHeight = Math.max(2, Number(c.meteo.z) || 2)
       const fluidHeight = Math.max(
         spacing,
         Number(c.scene.height) || 0,
-        (Number(fluid.outputHeight) || 2) + spacing * 0.5
+        (Number(fluid.outputHeight) || 2) + spacing * 0.5,
+        enhanced ? Math.max(1.5 * referenceHeight, referenceHeight + 2 * spacing) : 0
       )
       // 流体网格尺寸估算：高度方向至少覆盖场景高度与输出高度 + 半个体元；
       // 显存估算按每单元 236 字节计（经验值，待核对来源）。
@@ -3020,10 +3026,10 @@ function renderInspector() {
       // 输出高度落到的流体体元层号，并换算为该层中心高度（实际输出高度）。
       const outputLayer = Math.max(0, Math.min(gridY - 1, Math.floor((Number(fluid.outputHeight) || 2) / spacing)))
       const resolvedOutputHeight = (outputLayer + 0.5) * spacing
-      html = `<div class="property-group"><h3>求解器 · D3Q19 LBM</h3>${switchRow('启用流体力学', 'fluidSwitch', fluid.enabled)}${field('流体体元大小', inputUnit('fluidVoxelSize', spacing, 'm', `type="number" min="0.1" step="0.1" ${disabled}`))}<div class="metric-grid"><div class="metric"><strong>${gridX} × ${gridY} × ${gridZ}</strong><small>空气网格 X × 高 × Y</small></div><div class="metric"><strong>${cellCount.toLocaleString('zh-CN')}</strong><small>空气单元</small></div><div class="metric"><strong>${memoryMb < 1 ? memoryMb.toFixed(2) : memoryMb.toFixed(1)} MB</strong><small>流体状态估算显存</small></div></div><div class="notice">流体采用 D3Q19 BGK 格子玻尔兹曼方法；分布函数、风速、气温和烟雾使用独立稠密网格，辐射传输与能量平衡仍使用场景体元。调大流体体元可显著降低显存占用。</div></div>
-        <div class="property-group"><h3>来流边界</h3>${field('来流风向', inputUnit('fluidWindDirection', fluid.windDirection, '°', `type="number" min="0" max="359.9" step="1" ${disabled}`))}${field('数值限速上限', inputUnit('fluidMaxVelocity', fluid.maxVelocity, 'm/s', `type="number" min="0.1" max="200" step="0.5" ${disabled}`))}<div class="notice">来流风速逐时间读取气象驱动；限速上限只用于防止数值发散，不是入射风速或色标上限。0° 沿场景正 Y 方向，90° 沿正 X 方向。</div></div>
-        <div class="property-group"><h3>数值求解</h3>${field('最大标量时间步', inputUnit('fluidTimeStep', fluid.timeStep, 's', `type="number" min="0.1" max="60" step="0.1" ${disabled}`))}${field('运动黏度/标量扩散', inputUnit('fluidDiffusivity', fluid.diffusivity, 'm²/s', `type="number" min="0" step="0.01" ${disabled}`))}<div class="notice">每个气象节点至少推进一次来流穿越计算域的 LBM 迭代；物理风速采用固定比例映射到稳定的格子速度，温度与烟雾按这里的最大时间步输运。LBM 直接由密度分布恢复压力，不再执行压力 Jacobi 迭代。</div></div>
-        <div class="property-group"><h3>热力与介质耦合</h3>${field('热浮力系数', `<input class="input" id="fluidBuoyancy" type="number" min="0" step="0.001" value="${fluid.buoyancy}" ${disabled}>`)}${field('树冠阻力系数', `<input class="input" id="fluidDrag" type="number" min="0" step="0.05" value="${fluid.dragCoefficient}" ${disabled}>`)}${field('地表换热强度', `<input class="input" id="fluidThermalCoupling" type="number" min="0" step="0.1" value="${fluid.thermalCoupling}" ${disabled}>`)}${field('火焰烟雾源强', `<input class="input" id="fluidSmokeEmission" type="number" min="0" step="0.01" value="${fluid.smokeEmission}" ${disabled}>`)}<div class="notice">建筑和刚体为固体边界，树冠为多孔阻力区；火焰提供温度和烟雾浓度源项。</div></div>
+      html = `<div class="property-group"><h3>求解器 · D3Q19 LBM</h3>${switchRow('启用流体力学', 'fluidSwitch', fluid.enabled)}${field('流体风方法', `<select class="select" id="fluidModel" ${disabled}><option value="enhanced" ${enhanced ? 'selected' : ''}>增强流体风（推荐）</option><option value="basic" ${enhanced ? '' : 'selected'}>基本流体（含气温与烟雾）</option></select>`)}${field('流体体元大小', inputUnit('fluidVoxelSize', spacing, 'm', `type="number" min="0.1" step="0.1" ${disabled}`))}<div class="metric-grid"><div class="metric"><strong>${gridX} × ${gridY} × ${gridZ}</strong><small>空气网格 X × 高 × Y</small></div><div class="metric"><strong>${cellCount.toLocaleString('zh-CN')}</strong><small>空气单元</small></div><div class="metric"><strong>${memoryMb < 1 ? memoryMb.toFixed(2) : memoryMb.toFixed(1)} MB</strong><small>流体状态估算显存</small></div></div><div class="notice">流体采用 D3Q19 BGK 格子玻尔兹曼方法；分布函数、风速、气温和烟雾使用独立稠密网格，辐射传输与能量平衡仍使用场景体元。调大流体体元可显著降低显存占用。</div></div>
+        <div class="property-group"><h3>来流边界</h3>${field('来流风向', inputUnit('fluidWindDirection', fluid.windDirection, '°', `type="number" min="0" max="359.9" step="1" ${disabled}`))}${enhanced ? '<div class="notice">水平方向为周期边界，没有入流口：气象观测高度上的平均风保持为气象风速。气象文件有第 10 列（风的来向，正北为 0°、顺时针）时逐时间使用，否则用这里的风向。0° 沿场景正 Y 方向，90° 沿正 X 方向。</div>' : `${field('数值限速上限', inputUnit('fluidMaxVelocity', fluid.maxVelocity, 'm/s', `type="number" min="0.1" max="200" step="0.5" ${disabled}`))}<div class="notice">来流风速逐时间读取气象驱动；限速上限只用于防止数值发散，不是入射风速或色标上限。0° 沿场景正 Y 方向，90° 沿正 X 方向。</div>`}</div>
+        <div class="property-group"><h3>数值求解</h3>${enhanced ? `${field('每个气象节点步数', `<input class="input" id="fluidSteps" type="number" min="100" max="100000" step="100" value="${escapeHtml(fluid.steps ?? 4000)}" ${disabled}>`)}<div class="notice">流场从上一个气象节点接着算，各表面使用运行平均后的风速。步数越多越稳定，耗时按比例增加。</div>` : `${field('最大标量时间步', inputUnit('fluidTimeStep', fluid.timeStep, 's', `type="number" min="0.1" max="60" step="0.1" ${disabled}`))}${field('运动黏度/标量扩散', inputUnit('fluidDiffusivity', fluid.diffusivity, 'm²/s', `type="number" min="0" step="0.01" ${disabled}`))}<div class="notice">每个气象节点至少推进一次来流穿越计算域的 LBM 迭代；物理风速采用固定比例映射到稳定的格子速度，温度与烟雾按这里的最大时间步输运。LBM 直接由密度分布恢复压力，不再执行压力 Jacobi 迭代。</div>`}</div>
+        <div class="property-group"><h3>热力与介质耦合</h3>${enhanced ? `${field('树冠阻力系数', `<input class="input" id="fluidDrag" type="number" min="0" step="0.05" value="${fluid.dragCoefficient}" ${disabled}>`)}<div class="notice">建筑和刚体为固体边界，树冠为多孔阻力区。增强流体风只求风场，不计算热浮力、气温和烟雾；气温仍用气象值。</div>` : `${field('热浮力系数', `<input class="input" id="fluidBuoyancy" type="number" min="0" step="0.001" value="${fluid.buoyancy}" ${disabled}>`)}${field('树冠阻力系数', `<input class="input" id="fluidDrag" type="number" min="0" step="0.05" value="${fluid.dragCoefficient}" ${disabled}>`)}${field('地表换热强度', `<input class="input" id="fluidThermalCoupling" type="number" min="0" step="0.1" value="${fluid.thermalCoupling}" ${disabled}>`)}${field('火焰烟雾源强', `<input class="input" id="fluidSmokeEmission" type="number" min="0" step="0.01" value="${fluid.smokeEmission}" ${disabled}>`)}<div class="notice">建筑和刚体为固体边界，树冠为多孔阻力区；火焰提供温度和烟雾浓度源项。</div>`}</div>
         <div class="property-group"><h3>高度切片输出</h3>${field('输出高度', inputUnit('fluidOutputHeight', fluid.outputHeight, 'm', `type="number" min="0.1" step="0.1" ${disabled}`))}${switchRow('输出风速 GeoTIFF', 'fluidWindOutputSwitch', Boolean(fluid.outputWind), !fluid.enabled)}${switchRow('输出气温 GeoTIFF', 'fluidTemperatureOutputSwitch', Boolean(fluid.outputAirTemperature), !fluid.enabled)}<div class="notice">填写高度会定位到对应流体体元；当前实际输出体元中心约为 ${resolvedOutputHeight.toFixed(2)} m。两个文件均按气象时间节点输出到 output 目录。风速文件包含水平风速大小、X 分量、垂直分量和 Y 分量；气温文件单位为 ℃。建筑内部按固体处理，在风速和气温图中写为 NoData。默认均不输出。</div></div>${builtinNotice()}`
     }
   } else if (cyclePanels.isCyclePanel(state.panel)) {
@@ -3104,8 +3110,13 @@ function renderInspector() {
     const canyon = c.control.urbanAerodynamics
     // 2026-12-09 方法选项（决定 #3）：城市 d、z0 方法 macdonald（推荐）| ruleOfThumb（Grimmond & Oke 1999：d = 0.7h、z0 = 0.1h）。
     const urbanRuleOfThumb = c.control.urbanRoughnessMethod === 'ruleOfThumb'
-    const canyonControls = canyon ? `${field('平均建筑高度', inputUnit('urbanBuildingHeight', canyon.buildingHeight, 'm', 'type="number" min="0.01" step="any"'))}${field('代表街宽', inputUnit('urbanStreetWidth', canyon.streetWidth, 'm', 'type="number" min="0.01" step="any"'))}${field('城市 d、z0 方法', `<select class="select" id="urbanRoughnessMethod">${methodOptionsHtml('urbanRoughnessMethod', c.control.urbanRoughnessMethod ?? methodDefault('urbanRoughnessMethod'))}</select>`)}${urbanRuleOfThumb ? '' : `${field('平面面积指数 λp（可选）', inputUnit('urbanPlanAreaIndex', canyon.planAreaIndex ?? '', '0–1', 'type="number" min="0" max="0.99" step="0.01" placeholder="自动"'))}${field('迎风面积指数 λf（可选）', inputUnit('urbanFrontalAreaIndex', canyon.frontalAreaIndex ?? '', '', 'type="number" min="0" step="0.01" placeholder="自动"'))}`}<div class="notice">气象风速参考高度须高于平均建筑高度。${urbanRuleOfThumb ? '零平面位移 d 与粗糙度 z0 按经验比例（Grimmond & Oke 1999）：d = 0.7h，z0 = 0.1h（z0 上限 5 m），不需要 λp、λf。' : `零平面位移 d 与粗糙度 z0 按 Macdonald et al. (1998)：d/h = 1 + 4.43^(−λp)(λp − 1)，z0 由 λp、λf 给出。缺 λp、λf 数据时可改用经验比例。`}λp 为建筑占地面积比（0–1），λf 为迎风立面面积与地面面积之比；留空或 0 = 自动（FacetEB 由场景建筑几何推算，VoxelEB 取 λp ${FORMULA_DEFAULTS.urbanPlanAreaIndex}、λf = λp）。墙、屋面按 DOE-2 对流（墙用街谷风、屋面用屋顶风），路面按对数律 + Kanda kB⁻¹。</div>` : ''
-    const coupling = couplingGeometry ? `<div class="property-group"><h3>${couplingGeometry} RT–EB 耦合</h3>${spectralAcceleration}${facetCouplingControls}${switchRow('TEB 街谷显热', 'urbanCanyonSwitch', Boolean(canyon))}${canyonControls}<div class="notice">${couplingNotice}场景几何和${couplingGeometry}辐射结构只初始化一次。${state.mode === 'eFacetEB' ? '松弛系数默认 0.8；出现振荡（运行质量中迭代用满）时再调小。' : ''}</div></div>` : ''
+    // 2026-12-30：off = 统一风；auto = 街谷风，高度与街宽由引擎按建筑几何推算（没有建筑时为统一风）；manual = 手工填写。
+    const canyonMode = urbanCanyonMode(c.control)
+    const windControl = field('地表风速', `<select class="select" id="urbanCanyonMode">${[['auto', '自动（推荐）'], ['manual', '街谷风，手工填写'], ['off', '全部统一风']].map(([value, label]) => `<option value="${value}" ${value === canyonMode ? 'selected' : ''}>${label}</option>`).join('')}</select>`)
+    const windNotice = canyonMode === 'auto' ? '<div class="notice">墙面用街谷风，屋顶用屋顶高度的风，森林、农田等自然地表用统一风廓线。平均建筑高度和街宽由场景中的建筑推算；没有建筑，或气象观测高度不高于平均建筑高度时，全部按统一风计算，运行日志会写明原因。</div>' : ''
+    const fluidWindNotice = state.mode === 'eVoxelEB' && c.fluid?.enabled ? '<div class="notice">流体力学已启用：各表面的风速改用流体结果。</div>' : ''
+    const canyonControls = canyon ? `${canyonMode === 'manual' ? `${field('平均建筑高度', inputUnit('urbanBuildingHeight', canyon.buildingHeight, 'm', 'type="number" min="0.01" step="any"'))}${field('代表街宽', inputUnit('urbanStreetWidth', canyon.streetWidth, 'm', 'type="number" min="0.01" step="any"'))}` : ''}${field('城市 d、z0 方法', `<select class="select" id="urbanRoughnessMethod">${methodOptionsHtml('urbanRoughnessMethod', c.control.urbanRoughnessMethod ?? methodDefault('urbanRoughnessMethod'))}</select>`)}${urbanRuleOfThumb ? '' : `${field('平面面积指数 λp（可选）', inputUnit('urbanPlanAreaIndex', canyon.planAreaIndex ?? '', '0–1', 'type="number" min="0" max="0.99" step="0.01" placeholder="自动"'))}${field('迎风面积指数 λf（可选）', inputUnit('urbanFrontalAreaIndex', canyon.frontalAreaIndex ?? '', '', 'type="number" min="0" step="0.01" placeholder="自动"'))}`}<div class="notice">气象风速参考高度须高于平均建筑高度。${urbanRuleOfThumb ? '零平面位移 d 与粗糙度 z0 按经验比例（Grimmond & Oke 1999）：d = 0.7h，z0 = 0.1h（z0 上限 5 m），不需要 λp、λf。' : `零平面位移 d 与粗糙度 z0 按 Macdonald et al. (1998)：d/h = 1 + 4.43^(−λp)(λp − 1)，z0 由 λp、λf 给出。缺 λp、λf 数据时可改用经验比例。`}λp 为建筑占地面积比（0–1），λf 为迎风立面面积与地面面积之比；留空或 0 = 自动（由场景建筑几何推算，推算不出时取 λp ${FORMULA_DEFAULTS.urbanPlanAreaIndex}、λf = λp）。墙、屋面按 DOE-2 对流（墙用街谷风、屋面用屋顶风），路面按对数律 + Kanda kB⁻¹。</div>` : ''
+    const coupling = couplingGeometry ? `<div class="property-group"><h3>${couplingGeometry} RT–EB 耦合</h3>${spectralAcceleration}${facetCouplingControls}${windControl}${windNotice}${fluidWindNotice}${canyonControls}<div class="notice">${couplingNotice}场景几何和${couplingGeometry}辐射结构只初始化一次。${state.mode === 'eFacetEB' ? '松弛系数默认 0.8；出现振荡（运行质量中迭代用满）时再调小。' : ''}</div></div>` : ''
     // 2026-12-09 方法选项（决定 #10、#11）：土壤热通量 soilHeatMethod（surface 推荐 | depth；direct 为隐藏项）、
     //   光合模型 photosynthesisModel（collatz 推荐 | md12）；表面热历史的历史长度只在 surface 时显示。
     const soilHeat = c.control.soilHeatMethod ?? methodDefault('soilHeatMethod')
@@ -3362,9 +3373,15 @@ function bindInspector() {
   bindMethod('longwaveFallback', undefined, true)
   bindMethod('skyAngularModel')
   bindMethod('diffuseSplit', () => c.light)
-  $('#urbanCanyonSwitch')?.addEventListener('click', () => {
-    if (c.control.urbanAerodynamics) delete c.control.urbanAerodynamics
-    else c.control.urbanAerodynamics = { buildingHeight: Math.max(0.1, (c.meteo.z || 10) * 0.6), streetWidth: 20 }
+  $('#urbanCanyonMode')?.addEventListener('change', (event) => {
+    // 切换方式时保留已填的 λp、λf；手工方式给出初始高度与街宽。
+    const { auto: _auto, buildingHeight, streetWidth, ...indices } = c.control.urbanAerodynamics || {}
+    if (event.target.value === 'off') delete c.control.urbanAerodynamics
+    else if (event.target.value === 'auto') c.control.urbanAerodynamics = { auto: true, ...indices }
+    else c.control.urbanAerodynamics = {
+      buildingHeight: buildingHeight > 0 ? buildingHeight : Math.max(0.1, (c.meteo.z || 10) * 0.6),
+      streetWidth: streetWidth > 0 ? streetWidth : 20, ...indices
+    }
     syncProjectText()
     renderInspector()
   })
@@ -3401,6 +3418,13 @@ function bindInspector() {
     refreshFromState(false)
     renderInspector()
   })
+  $('#fluidModel')?.addEventListener('change', (event) => {
+    fluid.model = event.target.value === 'enhanced' ? 'enhanced' : 'basic'
+    syncProjectText()
+    refreshFromState(false)
+    renderInspector()
+  })
+  bindValue('fluidSteps', (v) => fluid.steps = v, (value) => Math.max(100, Math.min(100000, Math.round(Number(value)) || 4000)))
   bindValue('fluidWindDirection', (v) => fluid.windDirection = ((v % 360) + 360) % 360, (value) => ((Number(value) % 360) + 360) % 360)
   bindValue('fluidVoxelSize', (v) => fluid.voxelSize = Math.max(0.1, v), (value) => Math.max(0.1, Number(value) || Number(c.scene.voxel) || 1), true)
   bindValue('fluidTimeStep', (v) => fluid.timeStep = Math.max(0.1, Math.min(60, v)), (value) => Math.max(0.1, Math.min(60, Number(value) || 5)))

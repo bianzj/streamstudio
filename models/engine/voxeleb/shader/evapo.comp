@@ -185,7 +185,8 @@ void main()
             : ((urbanSurface == 2 || urbanSurface == 4) && urbanExchange.x > 0.5 ? urbanExchange.w - 273.15 : Ta);
         // A road exchanges with the canyon through its coefficient rho cp / ra_road (log law + Kanda):
         // one resistance for sensible and latent heat.
-        if (urbanSurface == 1) raa = (RHOA * CP) / max(urbanExchange.y, 1.0e-3);
+        // 增强流体风：路面阻抗已由 aeresist.comp 按局地风给出。
+        if (urbanSurface == 1) raa = enhancedFlow() ? max(raa, 1.0) : (RHOA * CP) / max(urbanExchange.y, 1.0e-3);
         else raa = surfaceExchangeRaa(bufferId, bioId, raa, Tc, referenceC);
         H = (RHOA * CP) / raa * (Tc-273.15 - referenceC);
         LE = RHOA / max(ue_vapourResistance(raa, rss, ea, ei), 1.0) * lambda * (qi - qa);

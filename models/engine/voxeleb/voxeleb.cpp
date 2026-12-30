@@ -414,6 +414,7 @@ bool  Voxeleb::uploadMeteo(std::shared_ptr<FileIO> &fileio, std::shared_ptr<Voxe
    modelio->startTimeNode = fileio->m_pVoxelebXml->meteoxml.startTimeNode;
    modelio->endTimeNode = fileio->m_pVoxelebXml->meteoxml.endTimeNode;
    modelio->meteoMeasuredSplit = fileio->m_meteoMeasuredSplit;
+   modelio->meteoWindDirection = fileio->m_meteoWindDirection;
    modelio->unitShortwaveShapes = fileio->m_unitShortwaveShapes;
    m_stableMeteos = modelio->meteos;
    return true;
@@ -461,6 +462,37 @@ bool Voxeleb::updateMeteo(std::shared_ptr<VoxelebIO> &modelio, int knode){
         modelio->fluidParameters.ambientWind = glm::vec4(
             windSpeed * std::sin(direction), 0.0f,
             windSpeed * std::cos(direction), modelio->meteo.Ta + 273.15f);
+        // 2026-12-30 增强流体风：流场与参考风速成正比，每节点推进固定步数；参考层、初始廓线由气象高度、网格和城市参数给出。
+        if (modelio->fluid.enabled && modelio->fluid.enhanced) {
+            namespace ue = stream::unified;
+            auto& p = modelio->fluidParameters;
+            const float speed = std::max(windSpeed, static_cast<float>(ue::kMinWind));
+            p.ambientWind.x = speed * std::sin(direction);
+            p.ambientWind.z = speed * std::cos(direction);
+            // 气象表给了来向时逐节点使用（+X 为北、+Z 为东，气流去向与来向相反）；否则用工程的 fluid.windDirection。
+            const size_t node = static_cast<size_t>(knode);
+            if (node < modelio->meteoWindDirection.size() && std::isfinite(modelio->meteoWindDirection[node])) {
+                const float from = glm::radians(modelio->meteoWindDirection[node]);
+                p.ambientWind.x = -speed * std::cos(from);
+                p.ambientWind.z = -speed * std::sin(from);
+            }
+            modelio->fluidSubsteps = modelio->fluid.steps;
+            p.spacingTime.w = interval / modelio->fluidSubsteps;
+            const float spacing = std::max(p.spacingTime.y, 0.001f);
+            const float reference = std::max(modelio->meteo.z, 2.0f);
+            const int layer = std::clamp(static_cast<int>(std::floor(reference / spacing - 0.5f)),
+                                         0, std::max(0, modelio->fluidGridSize.y - 2));
+            p.flowModel = glm::vec4(1.0f, static_cast<float>(layer), std::min(0.05f, 0.05f * spacing), 0.0f);
+            p.flowProfile = glm::vec4(0.0f, 0.0f, 0.1f, 0.0f);
+            if (modelio->urbanCanyon) {
+                const auto& indices = modelio->urbanIndices;
+                const auto rough = ue::urbanDisplacementRoughness(modelio->urbanCanyon.roughnessMethod,
+                    modelio->urbanCanyon.buildingHeight, indices.plan, indices.frontal);
+                p.flowProfile = glm::vec4(static_cast<float>(modelio->urbanCanyon.buildingHeight),
+                    static_cast<float>(rough.displacement), static_cast<float>(rough.z0m),
+                    static_cast<float>(9.6 * indices.frontal));
+            }
+        }
         vkCmdUpdateBuffer(cmdBuf, modelio->m_pFluidParameters->buffer, 0,
                           sizeof(FluidParameters), &modelio->fluidParameters);
     }
@@ -2011,6 +2043,8 @@ void Voxeleb::outputVoxel(std::shared_ptr<VoxelebIO> &modelio, std::shared_ptr<F
                 << "\",\"soilBottomBoundary\":\"" << ue::optionName(static_cast<ue::SoilBottomBoundary>(modelio->soilBottomBoundary))
                 << "\",\"photosynthesisModel\":\"" << ue::optionName(static_cast<ue::PhotosynthesisModel>(s.vegetationTemperatureMethod))
                 << "\",\"diffuseSplit\":\"" << ue::optionName(static_cast<ue::DiffuseSplit>(modelio->diffuseFractionMode))
+                << "\",\"windMethod\":\"" << (modelio->fluid.enabled ? (modelio->fluid.enhanced ? "fluid-enhanced" : "fluid-basic")
+                    : modelio->urbanCanyon ? "canyon" : "uniform")
                 << "\"}";
         }
         if (modelio->urbanCanyon)

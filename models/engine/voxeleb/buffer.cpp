@@ -40,6 +40,17 @@
 #include <iostream>
 
 namespace {
+// 作用：流体网格的竖直范围（m）。增强流体风要把参考高度的平均风保持为气象风速，所以还要盖过参考高度并留出上方空间。
+double fluidVerticalExtentM(const VoxelebIO& io, double step)
+{
+    double extent = std::max<double>(io.sceneSize_XYZ.z, io.fluid.outputHeight + 0.5 * step);
+    if (io.fluid.enabled && io.fluid.enhanced && !io.meteos.empty()) {
+        const double reference = std::max(2.0, static_cast<double>(io.meteos.front().z));
+        extent = std::max({extent, 1.5 * reference, reference + 2.0 * step});
+    }
+    return extent;
+}
+
 // 作用：稠密流体网格的实际水平间距（2026-12-05 规模护栏，健壮优先）。
 // 按配置的 fluid.voxelSize 估算单元数，超过任一上限时自动加粗间距（各向同性放大）直到放得下，并在 stderr
 // 告警一次：32 位分布函数下标（19×单元 ≤ 2³²−1）、单个缓冲不超过 maxStorageBufferRange 与
@@ -67,7 +78,7 @@ float effectiveFluidSpacing(const std::shared_ptr<VoxelebIO>& io)
     }
     const auto cells = [&](float spacing) -> double {
         const double step = spacing;
-        const double vertical = std::max<double>(io->sceneSize_XYZ.z, io->fluid.outputHeight + 0.5 * step);
+        const double vertical = fluidVerticalExtentM(*io, step);
         return std::max<double>(1.0, std::ceil(io->sceneSize_XYZ.x / step)) * std::max<double>(1.0, std::ceil(vertical / step))
             * std::max<double>(1.0, std::ceil(io->sceneSize_XYZ.y / step));
     };
@@ -93,6 +104,7 @@ void initializeUrbanSurfaces(VoxelebIO& io, std::vector<VoxelRaa>& raa) {
     const auto grid = io.voxelSize_XZY;
     const size_t columns = size_t(grid.x) * size_t(grid.z);
     std::unordered_map<size_t, float> roofAbove;
+    std::unordered_map<size_t, float> roofTop;
     const double dx = io.stepsize_surface;
     const double gridWall = dx > 0.0 && io.stepsize_height > 0.0 ? io.stepsize_height / dx : 1.0;
     double projected = 0.0, wallArea = 0.0;
@@ -117,6 +129,9 @@ void initializeUrbanSurfaces(VoxelebIO& io, std::vector<VoxelRaa>& raa) {
                 && v.voxelId.z >= 0 && v.voxelId.z < grid.z) {
                 auto& cover = roofAbove[size_t(v.voxelId.z) * grid.x + v.voxelId.x];
                 cover = std::min(1.0f, cover + (v.faceId == 5 ? 1.0f : clipped * std::abs(v.normal.y)));
+                // 体元顶面朝上（faceId 5）的屋顶在格子顶边；网格面元的屋顶在格子内部，取格子中心，避免平均高度偏高半格。
+                float& top = roofTop[size_t(v.voxelId.z) * grid.x + v.voxelId.x];
+                top = std::max(top, float(v.voxelId.y) + (v.faceId == 5 ? 1.0f : 0.5f));
             }
             continue;
         }
@@ -129,6 +144,21 @@ void initializeUrbanSurfaces(VoxelebIO& io, std::vector<VoxelRaa>& raa) {
     io.urbanWallAreaM2 = wallArea * dx * dx;
     double roofColumns = 0.0;
     for (const auto& column : roofAbove) roofColumns += column.second;
+    if (io.urbanCanyon.automatic) {
+        double topSum = 0.0;
+        for (const auto& column : roofTop) topSum += column.second;
+        const double meanHeight = roofTop.empty() ? 0.0 : topSum / double(roofTop.size()) * io.stepsize_height;
+        const char* reason = nullptr;
+        io.urbanCanyon = urban::automaticCanyon(io.urbanCanyon, meanHeight, roofColumns / double(columns),
+            wallArea / double(columns), io.meteos.empty() ? 0.0 : double(io.meteos.front().z), reason);
+        if (reason) {
+            std::cout << "URBAN_CANYON\tauto\tuniform wind\treason=" << reason << std::endl;
+            for (auto& item : raa) item = VoxelRaa{0};
+        } else {
+            std::cout << "URBAN_CANYON\tauto\tbuildingHeight=" << io.urbanCanyon.buildingHeight
+                      << "\tstreetWidth=" << io.urbanCanyon.streetWidth << std::endl;
+        }
+    }
     io.urbanIndices = urban::resolveAreaIndices(io.urbanCanyon, roofColumns, double(columns), projected, double(columns));
 }
 }  // namespace
@@ -330,9 +360,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     const float radiativeVerticalSpacing = std::max(0.01f, voxellstio->stepsize_height);
     const float horizontalSpacing = fluidSpacing;
     const float verticalSpacing = horizontalSpacing;
-    const float fluidVerticalExtent = std::max(
-        voxellstio->sceneSize_XYZ.z,
-        voxellstio->fluid.outputHeight + 0.5f * verticalSpacing);
+    const float fluidVerticalExtent = static_cast<float>(fluidVerticalExtentM(*voxellstio, verticalSpacing));
     voxellstio->fluidGridSize = voxellstio->fluid.enabled
         ? glm::ivec3{
             std::max(1, static_cast<int>(std::ceil(voxellstio->sceneSize_XYZ.x / horizontalSpacing))),
@@ -644,7 +672,11 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     // 2026-12-05（审阅 C6）：LBM 松弛时间 τ = 0.5 + 3ν_lat 在着色器里被限到 [0.52, 1.95]（稳定性）。限幅生效时，
     // 实际粘度与配置的 fluid.diffusivity 不同（缺省参数下约 11 倍），原先没有任何标注。这里按着色器同式算出，
     // 生效时告警一次，并记进流体切片元数据（relaxationTime）。不改变计算。
-    if (voxellstio->fluid.enabled) {
+    // 增强流体风的松弛时间由 fluid_lbm_periodic.comp 的常数与 Smagorinsky 模型给出，不用 fluid.diffusivity。
+    voxellstio->fluidStep = 0;
+    if (voxellstio->fluid.enabled && voxellstio->fluid.enhanced) {
+        voxellstio->fluidRelaxationRequested = voxellstio->fluidRelaxationUsed = 0.503f;
+    } else if (voxellstio->fluid.enabled) {
         const float latticeViscosity = std::max(voxellstio->fluid.diffusivity, 0.0f)
             / std::max(latticeVelocityScale * horizontalSpacing, 0.001f);
         voxellstio->fluidRelaxationRequested = 0.5f + 3.0f * latticeViscosity;
@@ -927,7 +959,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     // raa
     VkCommandBuffer cmdBufRaa = cmdGen.createCommandBuffer();
     std::vector<VoxelRaa> voxelRaas(n_voxel, VoxelRaa{0});
-    if (voxellstio->urbanCanyon) initializeUrbanSurfaces(*voxellstio, voxelRaas);
+    if (voxellstio->urbanCanyon || voxellstio->urbanCanyon.automatic) initializeUrbanSurfaces(*voxellstio, voxelRaas);
     voxelio->m_pRaaBuffer = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufRaa, voxelRaas,
                                                                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "voxeleb/buffer.cpp:851"));

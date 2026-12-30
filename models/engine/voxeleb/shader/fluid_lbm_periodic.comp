@@ -1,0 +1,240 @@
+// ==========================================================================
+// 文件：fluid_lbm_periodic.comp
+// 功能：增强流体风（fluid.model = enhanced）的一个 D3Q19 LBM 时间步。只求风场，气温与水汽保持气象（或地形）背景值。
+// 做法：
+//   1. 水平周期边界、顶面自由滑移：场景视为大片同类下垫面中的一块，没有入流口。
+//   2. 均匀体力由 fluid_lbm_commit_periodic.comp 每步更新，使参考层（气象观测高度）的平均风等于气象风速与风向。
+//   3. 正则化碰撞 + Smagorinsky 亚格子黏性。
+//   4. 壁面与地面：镜面反射 + 对数律阻力（粗网格上无滑移边界会高估阻力）；植被格为 Cd·LAD·|u|·u 的体积阻力。
+//   5. 输出运行平均风速比 |u| / u_ref，供各表面换热使用（enhancedWindRatio）。
+// 约定：参考高度风速对应格子速度 LATTICE_REFERENCE，流场为中性、与风速成正比；
+//   setting.energyIteration 为步数奇偶：0 读 fluidLbmA 写 B，1 相反；
+//   fluidScalarB = (气温 K, 平均风速比, 水汽压 hPa, 0)；fluidVelocityA[0].w = 已初始化标记，[1].w、[2].w = 体力 x、z。
+// ==========================================================================
+
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#define VOXELLST
+#include "../bindingLayout.h"
+#include "../global.glsl"
+#include "fluid_common.glsl"
+#include "fluid_periodic.glsl"
+
+layout(local_size_x = GROUP_SIZEX) in;
+
+const float MEAN_STEPS = 1500.0;        // 运行平均的 e 折步数
+const float TAU_MOLECULAR = 0.503;
+const float SMAGORINSKY = 0.12;
+
+const ivec3 D3Q19_C[19] = ivec3[19](
+    ivec3(0,0,0),
+    ivec3(1,0,0), ivec3(-1,0,0),
+    ivec3(0,1,0), ivec3(0,-1,0),
+    ivec3(0,0,1), ivec3(0,0,-1),
+    ivec3(1,1,0), ivec3(-1,-1,0),
+    ivec3(1,-1,0), ivec3(-1,1,0),
+    ivec3(1,0,1), ivec3(-1,0,-1),
+    ivec3(1,0,-1), ivec3(-1,0,1),
+    ivec3(0,1,1), ivec3(0,-1,-1),
+    ivec3(0,1,-1), ivec3(0,-1,1));
+
+const int D3Q19_OPPOSITE[19] = int[19](
+    0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9,
+    12, 11, 14, 13, 16, 15, 18, 17);
+
+const float D3Q19_W[19] = float[19](
+    1.0 / 3.0,
+    1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0,
+    1.0 / 18.0, 1.0 / 18.0, 1.0 / 18.0,
+    1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
+    1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
+    1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
+    1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0);
+
+float readPopulation(uint cellIndex, int direction)
+{
+    uint i = cellIndex * 19u + uint(direction);
+    return setting.energyIteration == 0 ? fluidLbmA[i] : fluidLbmB[i];
+}
+
+void writePopulation(uint cellIndex, int direction, float value)
+{
+    uint i = cellIndex * 19u + uint(direction);
+    if (setting.energyIteration == 0) fluidLbmB[i] = value;
+    else fluidLbmA[i] = value;
+}
+
+vec3 limitedLatticeVelocity(vec3 velocity)
+{
+    float limit = clamp(fluidParameters.sources.y, 0.01, 0.18);
+    float speed = length(velocity);
+    return speed > limit ? velocity * (limit / speed) : velocity;
+}
+
+float equilibrium(int direction, float density, vec3 velocity)
+{
+    float cu = dot(vec3(D3Q19_C[direction]), velocity);
+    return D3Q19_W[direction] * density
+        * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * dot(velocity, velocity));
+}
+
+// 初始廓线：建筑高度以上为对数廓线，以下按 exp(−a(1 − z/h)) 衰减；自然地表 h = 0，全程对数廓线。
+vec3 initialLatticeVelocity(int y)
+{
+    float h = fluidParameters.flowProfile.x, d = fluidParameters.flowProfile.y;
+    float z0 = max(fluidParameters.flowProfile.z, 1.0e-4);
+    float z = (float(y) + 0.5) * fluidParameters.spacingTime.y;
+    float reference = max(ubom.meteo.z, 2.0);
+    float top = max(log(max(max(z, h) - d, z0) / z0) / log(max(reference - d, 2.0 * z0) / z0), 0.0);
+    if (z < h) top *= exp(-fluidParameters.flowProfile.w * (1.0 - z / h));
+    vec2 direction = flowDirection();
+    return limitedLatticeVelocity(LATTICE_REFERENCE * top * vec3(direction.x, 0.0, direction.y));
+}
+
+ivec3 wrapCell(ivec3 c)
+{
+    ivec3 n = fluidParameters.grid.xyz;
+    return ivec3((c.x + n.x) % n.x, c.y, (c.z + n.z) % n.z);
+}
+
+bool wallAt(ivec3 cell)
+{
+    if (cell.y < 0) return true;
+    int i = fluidLinearIndex(wrapCell(cell));
+    return i >= 0 && fluidMeta[i].kind == 1;
+}
+
+int directionIndex(ivec3 c)
+{
+    for (int i = 0; i < 19; ++i) if (D3Q19_C[i] == c) return i;
+    return 0;
+}
+
+// 壁面：只有一个方向碰壁的斜向分布做镜面反射，其余（正对壁面、角点）反弹。
+float reflectPopulation(uint index, ivec3 cell, int direction)
+{
+    ivec3 c = D3Q19_C[direction];
+    int walls = 0, axis = -1;
+    for (int a = 0; a < 3; ++a) {
+        if (c[a] == 0) continue;
+        ivec3 e = ivec3(0); e[a] = c[a];
+        if (wallAt(cell - e)) { ++walls; axis = a; }
+    }
+    if (walls == 1 && abs(c.x) + abs(c.y) + abs(c.z) == 2) {
+        ivec3 along = c; along[axis] = 0;
+        ivec3 mirrored = c; mirrored[axis] = -c[axis];
+        int from = fluidLinearIndex(wrapCell(cell - along));
+        if (from >= 0) return readPopulation(uint(from), directionIndex(mirrored));
+    }
+    return readPopulation(index, D3Q19_OPPOSITE[direction]);
+}
+
+float pullPopulation(uint index, ivec3 cell, int direction)
+{
+    ivec3 c = D3Q19_C[direction];
+    ivec3 source = cell - c;
+    if (source.y < 0) return reflectPopulation(index, cell, direction);
+    if (source.y >= fluidParameters.grid.y) {
+        int lid = fluidLinearIndex(wrapCell(ivec3(source.x, fluidParameters.grid.y - 1, source.z)));
+        if (fluidMeta[lid].kind == 1) return readPopulation(index, D3Q19_OPPOSITE[direction]);
+        return readPopulation(uint(lid), directionIndex(ivec3(c.x, -c.y, c.z)));
+    }
+    int from = fluidLinearIndex(wrapCell(source));
+    if (fluidMeta[from].kind == 1) return reflectPopulation(index, cell, direction);
+    return readPopulation(uint(from), direction);
+}
+
+void main()
+{
+    uint index = VOXEL_LINEAR_ID;
+    uint count = uint(fluidParameters.grid.x * fluidParameters.grid.y * fluidParameters.grid.z);
+    if (index >= count || fluidParameters.grid.w == 0) return;
+    ivec3 cell = fluidCellFromLinear(index);
+    FluidCellMeta meta = fluidMeta[index];
+    float height = (float(cell.y) + 0.5) * fluidParameters.spacingTime.y;
+    float airC = terrainBackgroundTemperatureC(height);
+    float vapor = terrainBackgroundVaporHpa(height, airC);
+    if (meta.kind == 1) {
+        for (int i = 0; i < 19; ++i) writePopulation(index, i, equilibrium(i, 1.0, vec3(0.0)));
+        fluidDensity[index] = 1.0;
+        fluidVelocityB[index] = vec4(0.0);
+        fluidScalarB[index] = vec4(airC + 273.15, 0.0, vapor, 0.0);
+        return;
+    }
+
+    bool fresh = fluidVelocityA[0].w < 0.5;
+    float f[19];
+    float density = 0.0;
+    vec3 momentum = vec3(0.0);
+    for (int i = 0; i < 19; ++i) {
+        f[i] = fresh ? equilibrium(i, 1.0, initialLatticeVelocity(cell.y)) : pullPopulation(index, cell, i);
+        density += f[i];
+        momentum += f[i] * vec3(D3Q19_C[i]);
+    }
+    if (isnan(density) || isinf(density) || density < 0.2 || density > 5.0) {
+        density = 1.0;
+        momentum = initialLatticeVelocity(cell.y);
+        for (int i = 0; i < 19; ++i) f[i] = equilibrium(i, 1.0, momentum);
+    }
+
+    // 格子加速度：驱动体力、壁面对数律阻力、植被阻力。
+    vec3 u = momentum / density;
+    vec3 a = fresh ? vec3(0.0) : vec3(fluidVelocityA[1].w, 0.0, fluidVelocityA[2].w);
+    float wallDrag = pow(UE_KARMAN / log(0.5 * fluidParameters.spacingTime.x / fluidParameters.flowModel.z), 2.0);
+    for (int k = 0; k < 3; ++k)
+        for (int side = -1; side <= 1; side += 2) {
+            ivec3 e = ivec3(0); e[k] = side;
+            if (!wallAt(cell + e)) continue;
+            vec3 tangent = u; tangent[k] = 0.0;
+            a -= wallDrag * length(tangent) * tangent;
+        }
+    if (meta.kind == 2) {
+        // 半隐式写法，叶面积密度很大时阻力也不会使速度反向。
+        float drag = max(fluidParameters.physics.y, 0.0) * max(meta.lad, 0.0) * fluidParameters.spacingTime.x * length(u);
+        a -= drag / (1.0 + drag) * u;
+    }
+    u = limitedLatticeVelocity(u + 0.5 * a);
+    vec3 force = density * a;
+
+    // 非平衡部分的二阶矩（含半步力修正）→ 亚格子黏性与正则化碰撞。
+    vec3 diag = vec3(0.0), off = vec3(0.0);     // xx yy zz；xy xz yz
+    for (int i = 0; i < 19; ++i) {
+        vec3 c = vec3(D3Q19_C[i]);
+        float deviation = f[i] - equilibrium(i, density, u);
+        diag += deviation * c * c;
+        off += deviation * vec3(c.x * c.y, c.x * c.z, c.y * c.z);
+    }
+    diag += u * force;
+    off += 0.5 * vec3(u.x * force.y + u.y * force.x, u.x * force.z + u.z * force.x, u.y * force.z + u.z * force.y);
+    float stress = sqrt(dot(diag, diag) + 2.0 * dot(off, off));
+    float tau = 0.5 * (TAU_MOLECULAR + sqrt(TAU_MOLECULAR * TAU_MOLECULAR
+        + 18.0 * sqrt(2.0) * SMAGORINSKY * SMAGORINSKY * stress / density));
+    float omega = 1.0 / tau;
+    for (int i = 0; i < 19; ++i) {
+        vec3 c = vec3(D3Q19_C[i]);
+        float q = dot(c * c - vec3(1.0 / 3.0), diag) + 2.0 * dot(vec3(c.x * c.y, c.x * c.z, c.y * c.z), off);
+        float forcing = D3Q19_W[i] * (1.0 - 0.5 * omega)
+            * (3.0 * dot(c - u, force) + 9.0 * dot(c, u) * dot(c, force));
+        writePopulation(index, i, equilibrium(i, density, u) + (1.0 - omega) * 4.5 * D3Q19_W[i] * q + forcing);
+    }
+
+    // 参考层动量累加（定点 1e-5），由提交着色器换成下一步的体力。
+    int layer = int(fluidParameters.flowModel.y + 0.5);
+    if (cell.y == layer || cell.y == layer + 1) {
+        uint bin = index & uint(EB_STATE_BINS - 1);
+        atomicAdd(ebState.urbanRoad[bin], 1);
+        atomicAdd(ebState.urbanTemperature[bin], int(round(1.0e5 * u.x)));
+        atomicAdd(ebState.urbanHeat[bin], int(round(1.0e5 * u.z)));
+    }
+    float ratio = length(u) / LATTICE_REFERENCE;
+    float mean = fresh ? ratio : mix(fluidScalarA[index].y, ratio, 1.0 / MEAN_STEPS);
+    fluidDensity[index] = density;
+    fluidVelocityB[index] = vec4(u * length(fluidParameters.ambientWind.xz) / LATTICE_REFERENCE, 0.0);
+    fluidScalarB[index] = vec4(airC + 273.15, max(mean, 1.0e-6), vapor, 0.0);
+}

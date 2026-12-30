@@ -182,11 +182,51 @@ float localVaporPressureHpa(uint sparseIndex)
     return count > 0.0 ? min(sum / count, terrainSaturationHpa(temperature)) : background;
 }
 
+// 2026-12-30 增强流体风（fluid.model = enhanced，fluid_lbm_periodic.comp）。
+bool enhancedFlow()
+{
+    return fluidParameters.grid.w != 0 && fluidParameters.flowModel.x > 0.5;
+}
+
+// 增强流体风：体元贴面空气格的时间平均风速与参考高度风速之比（fluidScalarA.y）。固体格先取六邻居平均，没有时在 2 格内
+// 找空气格，仍没有则为 0（封闭处无风）。
+float enhancedWindRatio(uint sparseIndex)
+{
+    ivec3 sparseCell = voxelLinks[sparseIndex].voxelId;
+    vec3 fluidSpacing = max(fluidParameters.spacingTime.xyz, vec3(0.001));
+    vec3 position = (vec3(max(sparseCell, ivec3(0))) + vec3(0.5))
+        * max(fluidParameters.couplingSpacing.xyz, vec3(0.001));
+    if (sparseCell.y < 0) position.y = 0.5 * fluidSpacing.y;
+    ivec3 cell = ivec3(floor(position / fluidSpacing));
+    int center = fluidLinearIndex(cell);
+    if (center < 0) return 1.0;
+    if (fluidMeta[center].kind != 1) return max(fluidScalarA[center].y, 0.0);
+    const ivec3 offsets[6] = ivec3[6](
+        ivec3(1,0,0), ivec3(-1,0,0), ivec3(0,1,0),
+        ivec3(0,-1,0), ivec3(0,0,1), ivec3(0,0,-1));
+    float sum = 0.0, count = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        int neighbour = fluidLinearIndex(cell + offsets[i]);
+        if (neighbour < 0 || fluidMeta[neighbour].kind == 1) continue;
+        sum += fluidScalarA[neighbour].y;
+        count += 1.0;
+    }
+    for (int r = 1; r <= 2 && count == 0.0; ++r)
+        for (int dy = 0; dy <= 1; ++dy) for (int dz = -r; dz <= r; ++dz) for (int dx = -r; dx <= r; ++dx) {
+            int neighbour = fluidLinearIndex(cell + ivec3(dx, dy, dz));
+            if (neighbour < 0 || fluidMeta[neighbour].kind == 1) continue;
+            sum += fluidScalarA[neighbour].y;
+            count += 1.0;
+        }
+    return count > 0.0 ? sum / count : 0.0;
+}
+
 // Local resolved air speed used by aerodynamic, sensible-heat and latent-heat
 // resistance calculations. Solid surfaces sample their adjacent air cells.
 float localWindSpeed(uint sparseIndex)
 {
     if (fluidParameters.grid.w == 0) return ubom.meteo.u;
+    if (enhancedFlow()) return enhancedWindRatio(sparseIndex) * ubom.meteo.u;
     ivec3 sparseCell = voxelLinks[sparseIndex].voxelId;
     vec3 radiativeSpacing = max(
         fluidParameters.couplingSpacing.xyz, vec3(0.001));

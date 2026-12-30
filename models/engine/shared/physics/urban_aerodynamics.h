@@ -26,6 +26,8 @@ struct Canyon {
     double frontalAreaIndex{-1.0};
     // 2026-12-09 方法选项（决定 #3）：control.urbanRoughnessMethod（macdonald | ruleOfThumb），城市 d、z0 的方法。
     stream::unified::UrbanRoughnessMethod roughnessMethod{stream::unified::UrbanRoughnessMethod::macdonald};
+    // 2026-12-30：urbanAerodynamics.auto = true 且未给建筑高度、街宽：由场景建筑几何推算；没有建筑时不启用街谷。
+    bool automatic{false};
 
     explicit operator bool() const { return buildingHeight > 0 && streetWidth > 0; }
 };
@@ -41,6 +43,33 @@ inline Canyon canyonGeometry(double height, double width, double planAreaIndex =
 
 // 规范 §1.6：λp 推不出来时的回退值。
 inline constexpr double kFallbackPlanAreaIndex = 0.3;
+
+// 自动街谷的初始值：高度与街宽留 0，等场景建筑几何分类后由 automaticCanyon 填写。
+inline Canyon automaticCanyonRequest(double planAreaIndex = -1.0, double frontalAreaIndex = -1.0) {
+    Canyon canyon = canyonGeometry(1.0, 1.0, planAreaIndex, frontalAreaIndex);
+    canyon.buildingHeight = canyon.streetWidth = 0.0;
+    canyon.automatic = true;
+    return canyon;
+}
+
+// 由建筑几何推算街谷：h 为屋顶平均高度，街宽按 TEB 的街谷几何 h/W = λw / (2(1 − λp))，λw 为墙面积与场景面积之比。
+// 没有建筑、几何无效或参考高度不高于 h 时返回未启用的街谷（统一风），reason 给出原因。
+inline Canyon automaticCanyon(Canyon canyon, double meanHeight, double planIndex, double wallIndex,
+                              double referenceHeight, const char*& reason) {
+    reason = nullptr;
+    canyon.buildingHeight = canyon.streetWidth = 0.0;
+    if (!(meanHeight > 0.0 && planIndex > 0.0 && wallIndex > 0.0) || !std::isfinite(meanHeight + planIndex + wallIndex)) {
+        reason = "no building walls and roofs in the scene";
+        return canyon;
+    }
+    if (!(referenceHeight > meanHeight)) {
+        reason = "meteo.z is not above the mean roof height";
+        return canyon;
+    }
+    canyon.buildingHeight = meanHeight;
+    canyon.streetWidth = 2.0 * meanHeight * (1.0 - std::clamp(planIndex, 0.01, 0.95)) / wallIndex;
+    return canyon;
+}
 // 路面（TEB）动量粗糙度。
 inline constexpr double kRoadRoughness = 0.05;
 

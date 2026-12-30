@@ -1,6 +1,7 @@
 """stream-engine FacetEB project files to prepared JAX energy and sensor inputs."""
 from __future__ import annotations
 
+import warnings
 import json
 from pathlib import Path
 from typing import NamedTuple
@@ -541,6 +542,8 @@ def prepare_facet_eb_project(path, *, mesh: ProjectMesh | None = None, graph=Non
     canyon, roles = None, None
     urban_height = _value(urban, "buildingHeight", 0.0)
     street_width = _value(urban, "streetWidth", 0.0)
+    if urban.get("auto") and not (urban_height > 0.0 and street_width > 0.0):
+        warnings.warn("urbanAerodynamics.auto is not implemented here: uniform wind is used, also for buildings", stacklevel=2)
     if urban_height > 0.0 and street_width > 0.0:
         # 2026-12-08 公式统一（规范 §1.6）：Macdonald 用 λp / λf；可选键 planAreaIndex / frontalAreaIndex，缺省 λp = 0.3、λf = λp
         canyon = canyon_geometry(urban_height, street_width, urban.get("planAreaIndex"), urban.get("frontalAreaIndex"))

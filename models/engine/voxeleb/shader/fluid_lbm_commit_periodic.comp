@@ -1,0 +1,54 @@
+// ==========================================================================
+// 文件：fluid_lbm_commit_periodic.comp
+// 功能：增强流体风每步之后的提交：速度、标量 B → A，并由 0 号格更新驱动体力，使参考层平均风等于气象风。
+// 说明：分布函数在 A/B 间交替读写，不在这里复制。fluidVelocityA 的 w 分量只由 0 号格写：
+//   [0].w = 1 表示已初始化，[1].w、[2].w = 体力的 x、z 分量（格子单位）。
+// ==========================================================================
+
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_EXT_ray_tracing : enable
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+#define VOXELLST
+#include "../bindingLayout.h"
+#include "../global.glsl"
+#include "fluid_periodic.glsl"
+
+layout(local_size_x = GROUP_SIZEX) in;
+
+const float DRIVE_GAIN = 0.01;          // 每单位格子速度误差对应的格子加速度
+const float DRIVE_LIMIT = 8.0e-4;
+
+void main()
+{
+    uint index = VOXEL_LINEAR_ID;
+    uint count = uint(fluidParameters.grid.x * fluidParameters.grid.y * fluidParameters.grid.z);
+    if (index >= count || fluidParameters.grid.w == 0) return;
+    fluidVelocityA[index].x = fluidVelocityB[index].x;
+    fluidVelocityA[index].y = fluidVelocityB[index].y;
+    fluidVelocityA[index].z = fluidVelocityB[index].z;
+    fluidScalarA[index] = fluidScalarB[index];
+    if (index != 0u) return;
+
+    float n = 0.0;
+    vec2 sum = vec2(0.0);
+    for (int b = 0; b < EB_STATE_BINS; ++b) {
+        n += float(ebState.urbanRoad[b]);
+        sum += vec2(float(ebState.urbanTemperature[b]), float(ebState.urbanHeat[b]));
+        ebState.urbanRoad[b] = 0;
+        ebState.urbanTemperature[b] = 0;
+        ebState.urbanHeat[b] = 0;
+    }
+    vec2 drive = n > 0.0 ? DRIVE_GAIN * (LATTICE_REFERENCE * flowDirection() - 1.0e-5 * sum / n) : vec2(0.0);
+    float size = length(drive);
+    if (size > DRIVE_LIMIT) drive *= DRIVE_LIMIT / size;
+    fluidVelocityA[0].w = 1.0;
+    if (count > 2u) {
+        fluidVelocityA[1].w = drive.x;
+        fluidVelocityA[2].w = drive.y;
+    }
+}

@@ -4,6 +4,16 @@
 
 ## 变更内容
 
+### FacetEB / VoxelEB：城市默认街谷风、自然地表默认统一风，VoxelEB 新增增强流体风（2026-12-30）
+
+- 新建工程写 `control.urbanAerodynamics = {"auto": true}`：有建筑时墙面用街谷风、屋顶用屋顶风，建筑高度与街宽由场景几何推算；没有建筑，或 `meteo.z` 不高于平均建筑高度时用统一风。界面“TEB 街谷显热”开关改为“地表风速”三选一。没有该字段的旧工程仍是统一风。
+- **改变数值**：VoxelEB 已开启街谷的工程，墙面和屋顶由统一风廓线改为街谷风、屋顶风（与 FacetEB 相同）。同时开基本流体的，街谷气温闭合中的墙面风速改用流体的局地风速。
+- 新增 `fluid.model = "enhanced"`（增强流体风）与 `fluid.steps`，新建工程选它，但流体开关仍默认关闭；没有该字段的旧工程按 `basic`。只支持 VoxelEB 的 GPU 后端。气象文件可选第 10 列为风的来向。
+- 运行记录：`methodOptions.windMethod`（`uniform`、`canyon`、`fluid-basic`、`fluid-enhanced`）；FacetEB 另记 `urbanBuildingHeight_m`、`urbanStreetWidth_m`。
+- 验证：森林、玉米（VoxelEB）和玉米（FacetEB）写 `auto` 后，除诊断汇总外的输出与改动前逐字节相同；山地基本流体算例同样如此。哈尔滨 5 m 场景推算出建筑高 19.7 m、街宽 44.5 m（由建筑矢量求得 20.1 m、44.6 m），`urban_block` 为 30.8–31.1 m、32.8–33.2 m（工程给定 31 m、31.5 m）。
+- 哈尔滨 2019-01-11 对 AHI（24 个时次，室温 22 ℃）全天 RMSE：统一风 2.02 K，街谷风（自动）2.54 K，增强流体风 2.81 K；夜间为 1.87、1.60、1.49 K，白天为 2.24、3.60、4.16 K。街谷风和流体风只改善夜间，白天偏暖加大，全天误差没有减小。31 个时次耗时：街谷风 58 s，增强流体风（每节点 4000 步）852 s。
+- 局限：StreamJAX 没有自动街谷和增强流体风，读到 `auto` 时警告并按统一风计算。
+
 ### 像元引擎：光合模型新增备选 CB6F，缺省仍为 Collatz（2026-12-27）
 
 - `temperature.energy.photosynthesisModel = "cb6f"`（Johnson & Berry 2021）。只替换 C3 叶片的光限制速率；Rubisco 限制、呼吸、气孔和 C4 不变。Vqmax25 = `cb6fVqmaxRatio` × Vcmax25，缺省 3.5，界面不显示。不写该键的工程仍用 `collatz`。

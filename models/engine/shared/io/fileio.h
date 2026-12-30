@@ -87,6 +87,8 @@ public:
     // and the VNIR Esun/Esky coefficients normalized to fraction 1 (direct in
     // .direct, diffuse in .diffuse) that a node's split scales.
     std::vector<std::array<float, 2>> m_meteoMeasuredSplit;
+    // 2026-12-30：气象表可选第 10 列，风的来向（度，正北起顺时针）；缺失为 NaN。只供增强流体风使用。
+    std::vector<float> m_meteoWindDirection;
     std::vector<AtomCond> m_unitShortwaveShapes;
     // 写 ENVI 影像（.img + .hdr）。t、k 缺省为 -1（文件名不带对应后缀）。
     // 说明：此前还声明过一个没有 k 参数的重载，fileio.cpp 中无定义且无调用，已删除。

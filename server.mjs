@@ -44,7 +44,7 @@ import {
   RecordFileReader, assertResultFileSize, loadVisibleSurfaceRecords, readFloat32LEFile, removeFacetResult,
   sampleFacetResult as sampleRadiosityResult
 } from './server/facet-result.mjs'
-import { BUILTIN_METEO_PATH, createDefaultProject, DEFAULT_SCENE_MODEL, normalizeMeteoPath, normalizeProject, normalizeRunTimeoutMinutes, PROJECT_MODES, PROJECT_SCHEMA_VERSION, sensorBandValues, sensorViewAngles, stringifyProject, validateProject } from './src/renderer/src/project-schema.js'
+import { applyNewProjectWind, BUILTIN_METEO_PATH, createDefaultProject, DEFAULT_SCENE_MODEL, normalizeMeteoPath, normalizeProject, normalizeRunTimeoutMinutes, PROJECT_MODES, PROJECT_SCHEMA_VERSION, sensorBandValues, sensorViewAngles, stringifyProject, validateProject } from './src/renderer/src/project-schema.js'
 import { applySceneToUnified, sceneProjectToUnified, isUnifiedProject, normalizeUnified, stringifyUnifiedProject, unifiedToSceneProject, validateUnifiedVersion } from './src/renderer/src/project-unified.js'
 import { prepareRuntimeSceneProject, RUNTIME_SCENE_PREFIX, sceneRasterRefs } from './tools/runtime-scene.mjs'
 import { generateTarpCover } from './tools/tarp-cover.mjs'
@@ -3026,7 +3026,7 @@ async function openUsdProject(value, mode) {
     if (!base) {
       const embedded = manifest.stream?.project ?? manifest.histream?.project
       try { base = embedded ? normalizeProject(JSON.parse(embedded)) : null } catch { base = null }
-      base = base || createDefaultProject({ mode, name: basename(directory) })
+      base = base || applyNewProjectWind(createDefaultProject({ mode, name: basename(directory) }))
       base.configuration.outDir = 'output'
     }
     mkdirSync(positionDirectory, { recursive: true })
@@ -3103,14 +3103,14 @@ function createProject(data) {
   mkdirSync(target, { recursive: true })
   for (const folder of ['models', 'positions', 'spectral', 'meteorology', 'terrain', 'images', 'output']) mkdirSync(join(target, folder), { recursive: true })
 
-  const project = createDefaultProject({
+  const project = applyNewProjectWind(createDefaultProject({
     name,
     mode,
     sceneX: data.sceneX,
     sceneY: data.sceneY,
     sceneHeight: data.sceneHeight,
     voxelSize: data.voxelSize
-  })
+  }))
   ensureDefaultSceneAsset(project, target)
   project.configuration.outDir = join(target, 'output')
   const jsonPath = join(target, 'project.json')

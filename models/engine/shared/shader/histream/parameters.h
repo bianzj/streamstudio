@@ -416,6 +416,10 @@ struct FluidParameters
     vec4 urbanWinds;
     // 2026-12-09 方法选项：x urbanRoughnessMethod，y canopyResistanceNetwork，z soilBottomBoundary（UE_* 编码），w 保留。
     vec4 methodOptions;
+    // 2026-12-30 增强流体风：x 开关，y 参考层，z 壁面粗糙度 [m]，w 保留（与 structs_cg.h 同步）。
+    vec4 flowModel;
+    // 增强流体风初始廓线：x 建筑高度 [m]，y 位移 d [m]，z 粗糙度 z0 [m]，w 冠内衰减系数。
+    vec4 flowProfile;
 };
 
 

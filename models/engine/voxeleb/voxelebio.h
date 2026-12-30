@@ -204,11 +204,13 @@ VoxelebIO(){
     float fixedDirectFraction{0.8f};
     float nodeDirectFraction{0.8f};
     std::vector<std::array<float, 2>> meteoMeasuredSplit;
+    std::vector<float> meteoWindDirection; // 气象表第 10 列：风的来向（度），缺失为 NaN（增强流体风）
     std::vector<AtomCond> unitShortwaveShapes;
     FluidXml fluid;
     glm::ivec3 fluidGridSize{1, 1, 1};
     uint64_t fluidCellCount{1};
     int fluidSubsteps{1};
+    uint32_t fluidStep{0}; // 增强流体风已推进的总步数；奇偶决定分布函数从 A 还是 B 读取
     FluidParameters fluidParameters{};
     size_t wallHistoryTail{0}; // additional TLAST elements, included in sensitivity snapshots
     urban::Canyon urbanCanyon{};

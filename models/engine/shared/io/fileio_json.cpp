@@ -1188,6 +1188,11 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             ProjectJson::number(fluid, "outputHeight", 2.0f);
         const float radiativeVoxelSize = std::max(
             0.01f, ProjectJson::number(project.scene(), "voxel", 1.0f));
+        // 2026-12-30：缺 fluid.model 的旧工程仍为 basic。
+        const std::string fluidModel = ProjectJson::string(fluid, "model", "basic");
+        if (fluidModel != "basic" && fluidModel != "enhanced")
+            std::cerr << "stream-engine: warning: fluid.model = \"" << fluidModel
+                      << "\" is not basic or enhanced; using basic\n";
         m_pVoxelebXml->fluidxml = {
             ProjectJson::boolean(fluid, "enabled", false),
             std::max(0.1f, ProjectJson::number(fluid, "timeStep", 5.0f)),
@@ -1203,7 +1208,9 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             ProjectJson::boolean(fluid, "outputAirTemperature", false),
             configuredFluidOutputHeight > 0.0f ? configuredFluidOutputHeight : 2.0f,
             std::max(0.1f, ProjectJson::number(fluid, "voxelSize", radiativeVoxelSize)),
-            ProjectJson::boolean(fluid, "localExchange", false)
+            ProjectJson::boolean(fluid, "localExchange", false),
+            fluidModel == "enhanced",
+            std::clamp(ProjectJson::integer(fluid, "steps", 4000), 100, 100000)
         };
         // 步骤 9c：缓存气象配置副本，并设置空气动力配置（见下方说明）。
         m_meteoXml = m_pVoxelebXml->meteoxml;

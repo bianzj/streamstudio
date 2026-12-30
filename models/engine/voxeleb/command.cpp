@@ -1107,6 +1107,10 @@ bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
     // avoiding a queue submission and fence wait for every LBM pass.
     // 每批 32 步：原注释说明这样既不超过 Windows GPU 看门狗限制，又省去每步一次提交与等待。
     constexpr int iterationsPerBatch = 32;
+    // 2026-12-30 增强流体风：分布函数在 A/B 间交替读写（push constant energyIteration 传奇偶），省去每步整体复制；
+    // 参考层动量借用 EBState 的城市累加槽，开始前清零，避免带入上一节点能量平衡的统计。
+    const bool enhanced = modelio->fluid.enhanced;
+    auto fluidSetting = modelio->setting;
     nvvk::CommandPool commandPool(modelio->m_device, modelio->m_queueIndex);
     for (int first = 0; first < iterations; first += iterationsPerBatch) {
         // 步骤：每批录入 batchSize 步 [fluidLbm → 屏障 → fluidCommit → 屏障]，结束后提交并等待。
@@ -1115,6 +1119,8 @@ bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
         VkMemoryBarrier memoryBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        if (enhanced && first == 0)
+            vkCmdFillBuffer(command, modelio->m_voxelio->m_pStateBuffer->buffer, 0, sizeof(EBState), 0);
 
         // 首个 LBM 派发也必须看到上一批或前一时次的流体与温度写入。
         memoryBarrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1122,15 +1128,16 @@ bool Command::runFluid(std::shared_ptr<VoxelebIO> &modelio, int iterations)
                              0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
         memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         for (int iteration = 0; iteration < batchSize; ++iteration) {
+            if (enhanced) fluidSetting.energyIteration = static_cast<int>(modelio->fluidStep++ & 1U);
             recordCommandBuffer(command, modelio->m_descSet, modelio->m_pipelineLayout,
-                                modelio->m_pipelines[VoxelEBStage::fluidLbm], modelio->setting);
+                                modelio->m_pipelines[VoxelEBStage::fluidLbm], fluidSetting);
             vkCmdDispatch(command, dispatch.x, dispatch.y, dispatch.z);
             vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                                  1, &memoryBarrier, 0, nullptr, 0, nullptr);
 
             recordCommandBuffer(command, modelio->m_descSet, modelio->m_pipelineLayout,
-                                modelio->m_pipelines[VoxelEBStage::fluidCommit], modelio->setting);
+                                modelio->m_pipelines[VoxelEBStage::fluidCommit], fluidSetting);
             vkCmdDispatch(command, dispatch.x, dispatch.y, dispatch.z);
             vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,

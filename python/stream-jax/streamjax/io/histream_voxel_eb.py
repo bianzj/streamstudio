@@ -1,6 +1,7 @@
 """Prepare and run the JAX VoxelEB forward path from ordinary stream-engine JSON projects."""
 from __future__ import annotations
 
+import warnings
 import json
 import os
 from pathlib import Path
@@ -214,6 +215,8 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
         raise NotImplementedError("prescribed fire and fog need the lower-level voxel_forward entry")
     if bool((controls.get("urbanAerodynamics") or {}).get("buildingHeight")):
         raise NotImplementedError("the automatic VoxelEB entry excludes the native urban-canyon air closure")
+    if (controls.get("urbanAerodynamics") or {}).get("auto"):
+        warnings.warn("urbanAerodynamics.auto is not implemented here: uniform wind is used, also for buildings", stacklevel=2)
     if site.get("terrain") and not (site.get("demFile") or site.get("dem")):
         raise ValueError("stream-engine terrain is enabled without an available DEM")
     depth = float(np.broadcast_to(scene.spacing, (3,))[1])

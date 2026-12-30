@@ -4431,11 +4431,15 @@ std::string facetInputView(const ProjectJson& project)
         mo::warn("control.skyAngularModel = \"angular\" has no effect in FacetEB/FacetRT: the facet image has no sky pixels and "
                  "its reflected sky is the Lambertian radiosity term (hemispheric L-down unchanged)");
     xml << "<HiStreamProject><Control>";
-    if (canyon)
+    // 2026-12-30：urbanAerodynamics.auto：只写标记，高度与街宽由能量平衡段按场景建筑面元推算。
+    if (canyon.automatic)
+        xml << "<urbanCanyonAuto>1</urbanCanyonAuto>";
+    else if (canyon)
         xml << "<urbanBuildingHeight>" << canyon.buildingHeight << "</urbanBuildingHeight>"
-            << "<urbanStreetWidth>" << canyon.streetWidth << "</urbanStreetWidth>"
+            << "<urbanStreetWidth>" << canyon.streetWidth << "</urbanStreetWidth>";
+    if (canyon || canyon.automatic)
             // 2026-12-08 公式统一（规范 §1.6）：可选 λp、λf（< 0 未给出）。
-            << "<urbanPlanAreaIndex>" << canyon.planAreaIndex << "</urbanPlanAreaIndex>"
+        xml << "<urbanPlanAreaIndex>" << canyon.planAreaIndex << "</urbanPlanAreaIndex>"
             << "<urbanFrontalAreaIndex>" << canyon.frontalAreaIndex << "</urbanFrontalAreaIndex>"
             << "<urbanRoughnessMethod>" << ueo::optionName(canyon.roughnessMethod) << "</urbanRoughnessMethod>";
     xml << "<heatRoughnessMethod>" << ueo::optionName(heatRoughnessOption.method) << "</heatRoughnessMethod>"
@@ -6908,9 +6912,14 @@ try {
         trim(firstXmlTag(xml, "canopyResistanceNetwork"))).value;
     const bool soilBottomFixed = ueo::parseOption<ueo::SoilBottomBoundary>(trim(firstXmlTag(xml, "soilBottomBoundary"))).value ==
         ueo::SoilBottomBoundary::fixedTemperature;
-    const auto urbanCanyon = [&]() {
-        urban::Canyon canyon = firstXmlTag(xml, "urbanBuildingHeight").empty() &&
-            firstXmlTag(xml, "urbanStreetWidth").empty() ? urban::Canyon{} : urban::canyonGeometry(
+    // automatic 时高度、街宽先为 0，在下面城市面元分类后推算；没有建筑时保持未启用（统一风）。
+    auto urbanCanyon = [&]() {
+        const bool given = !firstXmlTag(xml, "urbanBuildingHeight").empty() || !firstXmlTag(xml, "urbanStreetWidth").empty();
+        urban::Canyon canyon = !given
+            ? (xmlFloat(xml, "urbanCanyonAuto", 0.0f) > 0.5f
+                ? urban::automaticCanyonRequest(xmlFloat(xml, "urbanPlanAreaIndex", -1), xmlFloat(xml, "urbanFrontalAreaIndex", -1))
+                : urban::Canyon{})
+            : urban::canyonGeometry(
                 xmlFloat(xml, "urbanBuildingHeight", 0), xmlFloat(xml, "urbanStreetWidth", 0),
                 xmlFloat(xml, "urbanPlanAreaIndex", -1), xmlFloat(xml, "urbanFrontalAreaIndex", -1));
         canyon.roughnessMethod = ueo::parseOption<ueo::UrbanRoughnessMethod>(trim(firstXmlTag(xml, "urbanRoughnessMethod"))).value;
@@ -7851,9 +7860,11 @@ try {
     std::vector<std::pair<size_t, double>> canyonFaces;
     double canyonRoadArea = 0, canyonSurfaceArea = 0;
     urban::AreaIndices urbanIndices;
-    if (urbanCanyon) {
+    if (urbanCanyon || urbanCanyon.automatic) {
         urbanSurfaces.resize(scene.facetCount());
         std::vector<bool> roofAbove(columns.size());
+        // 各柱屋顶离地高度（柱中心处最高的屋顶面），只用于自动推算平均建筑高度。
+        std::vector<double> roofHeight(columns.size(), 0.0);
         const auto cell = [&](float v, int axis) {
             return std::clamp(int((v - scene.minimum[axis]) / columnSize), 0,
                               (axis == 0 ? columnsX : columnsZ) - 1);
@@ -7886,8 +7897,13 @@ try {
                     const double x = scene.minimum[0] + (col + 0.5) * columnSize;
                     const double z = scene.minimum[2] + (row + 0.5) * columnSize;
                     const double ab = edge(a, b, x, z), bc = edge(b, c, x, z), ca = edge(c, a, x, z);
-                    if ((ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0))
-                        roofAbove[size_t(row) * columnsX + col] = true;
+                    if ((ab >= 0 && bc >= 0 && ca >= 0) || (ab <= 0 && bc <= 0 && ca <= 0)) {
+                        const size_t index = size_t(row) * columnsX + col;
+                        roofAbove[index] = true;
+                        if (const double sum = ab + bc + ca; sum != 0.0)
+                            roofHeight[index] = std::max(roofHeight[index],
+                                (bc * a[1] + ca * b[1] + ab * c[1]) / sum - columns[index].ground);
+                    }
                 }
             }
         }
@@ -7917,6 +7933,22 @@ try {
             frontal += urban::frontalProjection(facetArea(scene, f), normal[0], normal[2]);
         }
         const double planArea = double(columnExtentX) * double(columnExtentZ);
+        if (urbanCanyon.automatic) {
+            const double meanHeight = roofColumns > 0.0
+                ? std::accumulate(roofHeight.begin(), roofHeight.end(), 0.0) / roofColumns : 0.0;
+            const char* reason = nullptr;
+            urbanCanyon = urban::automaticCanyon(urbanCanyon, meanHeight, roofColumns / double(columns.size()),
+                (canyonSurfaceArea - canyonRoadArea) / planArea, referenceHeight, reason);
+            if (reason) {
+                std::cout << "URBAN_CANYON\tauto\tuniform wind\treason=" << reason << std::endl;
+                urbanSurfaces.clear();
+                canyonFaces.clear();
+                canyonRoadArea = canyonSurfaceArea = 0.0;
+            } else {
+                std::cout << "URBAN_CANYON\tauto\tbuildingHeight=" << urbanCanyon.buildingHeight
+                          << "\tstreetWidth=" << urbanCanyon.streetWidth << std::endl;
+            }
+        }
         urbanIndices = urban::resolveAreaIndices(urbanCanyon, roofColumns, double(columns.size()), frontal, planArea);
     }
     const auto urbanSurface = [&](uint32_t f) {
@@ -11239,6 +11271,8 @@ try {
             nodeRecord["urbanWallArea_m2"] = canyonSurfaceArea - canyonRoadArea;
             nodeRecord["urbanCanyonConvectiveVelocity_m_s"] = canyonConvectiveVelocity;
             nodeRecord["urbanRoofWind_m_s"] = urbanExchange.roofWind;
+            nodeRecord["urbanBuildingHeight_m"] = urbanCanyon.buildingHeight;
+            nodeRecord["urbanStreetWidth_m"] = urbanCanyon.streetWidth;
         }
         if (!nodeSensitivity.is_null()) nodeRecord["sensitivity"] = nodeSensitivity;
         // A2-3：本节点叶片求根失败（已降级）的汇总：一条 warning + 节点记录 leafSolveFailures。
@@ -11531,6 +11565,7 @@ try {
         {"stabilityCorrection", stabilityCorrection},
         {"heatRoughnessKb", heatRoughnessKbOverride},
         {"urbanRoughnessMethod", ueo::optionName(urbanCanyon.roughnessMethod)},
+        {"windMethod", urbanCanyon ? "canyon" : "uniform"},
         {"longwaveFallback", ueo::optionName(longwaveFallbackOption)},
         {"canopyResistanceNetwork", ueo::optionName(canopyNetworkOption)},
         {"soilBottomBoundary", soilBottomFixed ? "fixedTemperature" : "zeroFlux"},

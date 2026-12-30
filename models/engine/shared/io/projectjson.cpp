@@ -141,6 +141,12 @@ urban::Canyon ProjectJson::urbanCanyon() const {
     const auto& settings = control();
     const auto it = settings.find("urbanAerodynamics");
     if (it == settings.end() || it->is_null()) return {};
+    // 2026-12-30：{ "auto": true } 且没有给建筑高度、街宽时，由引擎按场景建筑几何推算。
+    if (boolean(*it, "auto", false) && !(number(*it, "buildingHeight", 0) > 0 && number(*it, "streetWidth", 0) > 0)) {
+        urban::Canyon canyon = urban::automaticCanyonRequest(number(*it, "planAreaIndex", -1), number(*it, "frontalAreaIndex", -1));
+        canyon.roughnessMethod = method_options::controlOption<stream::unified::UrbanRoughnessMethod>(settings);
+        return canyon;
+    }
     // 2026-12-08 公式统一（规范 §1.6）：可选 planAreaIndex（λp）、frontalAreaIndex（λf），缺省 −1 = 未给出。
     urban::Canyon canyon = urban::canyonGeometry(number(*it, "buildingHeight", 0), number(*it, "streetWidth", 0),
                                                  number(*it, "planAreaIndex", -1), number(*it, "frontalAreaIndex", -1));

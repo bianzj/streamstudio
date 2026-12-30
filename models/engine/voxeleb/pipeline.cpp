@@ -82,6 +82,8 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelebIO> &modelio)
     // control.stabilityCorrection selects the Monin-Obukhov builds of the
     // exchange shaders (-DVOXELEB_MOST); the neutral modules are unchanged.
     const std::string most = modelio->stabilityCorrection ? "_most" : "";
+    // 2026-12-30：fluid.model = enhanced 换用周期边界的 LBM 及其提交着色器。
+    const std::string periodic = modelio->fluid.enabled && modelio->fluid.enhanced ? "_periodic" : "";
     std::map<VoxelEBStage, std::string> VoxellstPaths{
             // 阶段与着色器对应：gap=体元太阳可见度（voxelrad_solar）、directVNIR/directTIR=直射项、
             // scatteringVNIR / scatteringTrace=VNIR 多次散射（scatteringTrace 是同一份 voxelrad_scattering_VNIR.comp
@@ -103,8 +105,8 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelebIO> &modelio)
              {VoxelEBStage::bio,         baseDirectory + (modelio->vegetationTemperatureMethod == 0
                  ? "/shader/voxeleb/biochemical.comp.spv"
                  : "/shader/voxeleb/biochemical_m12.comp.spv")},
-            {VoxelEBStage::fluidLbm,         baseDirectory + "/shader/voxeleb/fluid_lbm.comp.spv"},
-            {VoxelEBStage::fluidCommit,      baseDirectory + "/shader/voxeleb/fluid_lbm_commit.comp.spv"},
+            {VoxelEBStage::fluidLbm,         baseDirectory + "/shader/voxeleb/fluid_lbm" + periodic + ".comp.spv"},
+            {VoxelEBStage::fluidCommit,      baseDirectory + "/shader/voxeleb/fluid_lbm_commit" + periodic + ".comp.spv"},
             {VoxelEBStage::out,         baseDirectory + "/shader/voxeleb/voxelrad_image.comp.spv"}};
 
     // Specialization constants (periodic_walk.glsl): 0 = PERIODIC_BOUNDARY_ENABLED,
@@ -436,7 +438,6 @@ void Pipeline::destroy(std::shared_ptr<VoxelebIO> &modelio) {
 
 
 }
-
 
 
 

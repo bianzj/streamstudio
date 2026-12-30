@@ -485,6 +485,10 @@ struct FluidXml
     float outputHeight{2.0f};
     float voxelSize{1.0f};
     bool localExchange{false}; // leaf/soil exchange against local resolved or prescribed air
+    // 2026-12-30：fluid.model。basic = 入流边界 LBM（烟雾、热浮力）；enhanced = 周期边界 + 体力维持参考高度风速的
+    //   LBM，各表面用时间平均的局地风速换热（fluid_lbm_periodic.comp）。steps 为 enhanced 每个气象节点的步数。
+    bool enhanced{false};
+    int steps{4000};
 };
 
 // 结构：背景（地面/水面）与场景全局配置：场景尺寸（m，XYZ 长/宽/高）与原点、水平/垂直步长、

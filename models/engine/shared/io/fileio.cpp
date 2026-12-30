@@ -1454,6 +1454,15 @@ SettingXml FileIO::readSettingXML(TiXmlNode *controlNode, Mode mode){
                 ? std::atof(controlNode->FirstChildElement("urbanPlanAreaIndex")->GetText()) : -1.0,
             controlNode->FirstChildElement("urbanFrontalAreaIndex") && controlNode->FirstChildElement("urbanFrontalAreaIndex")->GetText()
                 ? std::atof(controlNode->FirstChildElement("urbanFrontalAreaIndex")->GetText()) : -1.0);
+    // 2026-12-30：<urbanCanyonAuto>1</urbanCanyonAuto> 且没有给高度、街宽：由场景建筑几何推算（同工程 JSON 的 urbanAerodynamics.auto）。
+    else if (sonExists("urbanCanyonAuto", controlNode->ToElement())
+             && requiredChildInt(controlNode, "urbanCanyonAuto", "<Control>") != 0) {
+        const auto index = [&](const char* tag) {
+            const auto* node = controlNode->FirstChildElement(tag);
+            return node && node->GetText() ? std::atof(node->GetText()) : -1.0;
+        };
+        settingxml.urbanCanyon = urban::automaticCanyonRequest(index("urbanPlanAreaIndex"), index("urbanFrontalAreaIndex"));
+    }
     if (sonExists("vegetationTemperatureMethod", controlNode->ToElement())) {
         settingxml.vegetationTemperatureMethod = std::clamp(
             requiredChildInt(controlNode, "vegetationTemperatureMethod", "<Control>"), 0, 1);
@@ -2089,6 +2098,7 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
     meteos.clear();
     meteos.reserve(static_cast<size_t>(std::min(fileNodeCount, 1000000)));
     m_meteoMeasuredSplit.clear();
+    m_meteoWindDirection.clear();
 
     // 步骤 2：取全局元数据作为每个节点的缺省值（观测高度 z、土壤湿度 sm、CO2 Ca、O2 Oa、时间步 dTime）。
     int meteoNum = 0;
@@ -2172,6 +2182,10 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
                 measured = {measuredDirect, measuredDiffuse};
             }
             m_meteoMeasuredSplit.push_back(measured);
+            // 可选第 10 列：风的来向（度）。没有实测直射/散射时第 8、9 列写 -1 占位。
+            float windFrom = 0.0f;
+            m_meteoWindDirection.push_back(row >> windFrom && std::isfinite(windFrom)
+                ? windFrom : std::numeric_limits<float>::quiet_NaN());
         }
 
         meteos.emplace_back(mi);

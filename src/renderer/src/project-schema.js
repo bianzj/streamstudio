@@ -84,6 +84,21 @@ export function normalizeProjectMode(mode) {
 export const DEFAULT_SCENE_MODEL = 'models/default_building.obj'
 export const DEFAULT_SENSOR_BANDS = [475, 560, 668, 717, 842, 10500]
 
+// 2026-12-30 风速方法。control.urbanAerodynamics 的取值状态：'off' = 统一风；'auto' = 街谷风，高度与街宽由引擎按建筑几何推算
+//   （没有建筑时引擎自动用统一风）；'manual' = 街谷风，用工程给的高度与街宽。
+export function urbanCanyonMode(control) {
+  const canyon = control?.urbanAerodynamics
+  if (!canyon) return 'off'
+  return canyon.auto === true && !(Number(canyon.buildingHeight) > 0 && Number(canyon.streetWidth) > 0) ? 'auto' : 'manual'
+}
+// 新建工程的风速缺省：城市地表街谷风、自然地表统一风；流体打开时用增强流体风。只在真正新建时调用——
+//   createDefaultProject 还用来给旧工程补缺省值，写在那里会改变旧工程的结果。
+export function applyNewProjectWind(project) {
+  project.configuration.control.urbanAerodynamics = { auto: true }
+  project.configuration.fluid.model = 'enhanced'
+  return project
+}
+
 // null and blank strings are missing values, not 0 (Number(null) === Number('') === 0).
 const number = (value, fallback) => {
   if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) return fallback
@@ -1119,6 +1134,10 @@ export function createDefaultProject(options = {}) {
       // 流体（风场/烟羽）节：默认关闭；voxelSize 不小于 0.1 m，timeStep 单位 s（待核对）。
       fluid: {
         enabled: false,
+        // 2026-12-30：'enhanced' = 增强流体风（周期边界，只求风场）；'basic' = 原基本流体。旧工程缺字段按 basic，
+        //   新建工程由 applyNewProjectWind 改为 enhanced。steps 为增强流体风每个气象节点的步数。
+        model: 'basic',
+        steps: 4000,
         voxelSize: Math.max(0.1, number(options.voxelSize, 1)),
         timeStep: 5,
         pressureIterations: 20,
@@ -1546,6 +1565,8 @@ export function normalizeProject(value = {}) {
         ...defaults.configuration.fluid,
         ...(configuration.fluid || {}),
         enabled: Boolean(configuration.fluid?.enabled),
+        model: configuration.fluid?.model === 'enhanced' ? 'enhanced' : 'basic',
+        steps: Math.max(100, Math.min(100000, Math.round(number(configuration.fluid?.steps, defaults.configuration.fluid.steps)))),
         voxelSize: Math.max(0.1, number(
           configuration.fluid?.voxelSize,
           number(configuration.scene?.voxel, defaults.configuration.scene.voxel)
@@ -2125,7 +2146,7 @@ export function projectToXml(value, paths = {}) {
     <skyAngularModel>${xmlEscape(c.control.skyAngularModel)}</skyAngularModel>
     <canopyResistanceNetwork>${xmlEscape(c.control.canopyResistanceNetwork)}</canopyResistanceNetwork>
     <soilBottomBoundary>${xmlEscape(c.control.soilBottomBoundary)}</soilBottomBoundary>
-    ${c.control.urbanAerodynamics ? `<urbanBuildingHeight>${number(c.control.urbanAerodynamics.buildingHeight, 0)}</urbanBuildingHeight><urbanStreetWidth>${number(c.control.urbanAerodynamics.streetWidth, 0)}</urbanStreetWidth>${Number(c.control.urbanAerodynamics.planAreaIndex) > 0 ? `<urbanPlanAreaIndex>${number(c.control.urbanAerodynamics.planAreaIndex, -1)}</urbanPlanAreaIndex>` : ''}${Number(c.control.urbanAerodynamics.frontalAreaIndex) > 0 ? `<urbanFrontalAreaIndex>${number(c.control.urbanAerodynamics.frontalAreaIndex, -1)}</urbanFrontalAreaIndex>` : ''}` : ''}
+    ${c.control.urbanAerodynamics ? `${urbanCanyonMode(c.control) === 'auto' ? '<urbanCanyonAuto>1</urbanCanyonAuto>' : `<urbanBuildingHeight>${number(c.control.urbanAerodynamics.buildingHeight, 0)}</urbanBuildingHeight><urbanStreetWidth>${number(c.control.urbanAerodynamics.streetWidth, 0)}</urbanStreetWidth>`}${Number(c.control.urbanAerodynamics.planAreaIndex) > 0 ? `<urbanPlanAreaIndex>${number(c.control.urbanAerodynamics.planAreaIndex, -1)}</urbanPlanAreaIndex>` : ''}${Number(c.control.urbanAerodynamics.frontalAreaIndex) > 0 ? `<urbanFrontalAreaIndex>${number(c.control.urbanAerodynamics.frontalAreaIndex, -1)}</urbanFrontalAreaIndex>` : ''}` : ''}
     <temperatureRelaxation>${number(c.control.temperatureRelaxation, 0.8)}</temperatureRelaxation>
     <soilHeatMethod>${xmlEscape(c.control.soilHeatMethod)}</soilHeatMethod>${c.control.soilInertiaHistory === 'full' ? '\n    <soilInertiaHistory>1</soilInertiaHistory>' : ''}
     <shortwaveScatteringOrders>${c.control.shortwaveScatteringOrders}</shortwaveScatteringOrders>
