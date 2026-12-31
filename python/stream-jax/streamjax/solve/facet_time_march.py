@@ -39,6 +39,7 @@ class WallStorage(NamedTuple):
     inner_source: jnp.ndarray = 0.0
 
 
+# 记录面元与气柱映射、换热侧及参考气象边界。
 class ColumnBoundary(NamedTuple):
     columns: FacetColumns
     facet_column: jnp.ndarray
@@ -89,16 +90,19 @@ class PreparedFacetNode(NamedTuple):
     soil_columns: tuple[tuple[SoilColumnInputs, SoilColumnInputs] | None, ...]
 
 
+# 成对保存本步能量状态和稳定度结果。
 class FacetStep(NamedTuple):
     energy: CoupledFacets
     stability: FacetStabilityStep | None
 
 
+# 汇总时间推进后的状态与逐步结果。
 class FacetTimeMarch(NamedTuple):
     state: FacetState
     steps: tuple[FacetStep, ...]
 
 
+# 为各物理批次整理对应储热分组。
 def _storage_groups(batches, storage):
     groups = (None,) * len(batches) if storage is None else tuple(storage)
     if len(groups) != len(batches):
@@ -106,6 +110,7 @@ def _storage_groups(batches, storage):
     return groups
 
 
+# 将温度等边界量扩展为批量双侧布局。
 def _batched_sides(value, count):
     value = jnp.asarray(value)
     if value.shape == (count,):
@@ -127,6 +132,7 @@ def initial_facet_state(graph, node, *, storage=None, temperature=None, inverse_
     if temperature is None:
         temperature = jnp.zeros((2,) + fraction.shape, dtype=jnp.result_type(float))
         for batch in node.batches:
+            # 从各类初始算例提取两侧温度种子。
             def seed(case):
                 if isinstance(case, GroundEnv):
                     values = _batched_sides(case.temperature, batch.indices.size)
@@ -199,6 +205,7 @@ def prepare_facet_node(graph, node, state, *, storage=None, history_mode=None, s
             pair = jnp.broadcast_to(pair[..., :1], pair.shape)
         temperature = temperature.at[:, idx].set(pair)
 
+        # 按算例类别接入对应时间步的边界条件。
         def set_boundary(case, which):
             if isinstance(case, GroundEnv):
                 case = case._replace(temperature=pair[which])
@@ -253,6 +260,7 @@ def facet_time_march(graph, nodes, initial_state=None, *, storage=None, history_
             # 场景平均显热（w*）的占地面积 = 各柱面积之和（facetrtcore.cpp columnSize²·columns）
             canyon = canyon._replace(footprint_area=jnp.sum(jnp.asarray(boundary.columns.area)))
 
+        # 返回节点能量与稳定度，并传递下一步所需的逆长度。
         def evaluate(batches, temperature, inverse_l, gust=None):
             options = dict(leaf_method=leaf_method, mode=mode, iterations=iterations, relaxation=relaxation,
                            initial_temperature=temperature, settings=s)

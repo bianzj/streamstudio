@@ -36,6 +36,7 @@ _I64 = Struct("<q")
 _XYZ = Struct("<3i")
 
 
+# 描述各层节点的字节布局、子槽位和空间跨度。
 class _Layout(NamedTuple):
     node_size: int
     slots: int
@@ -52,33 +53,40 @@ _LEAF = _Layout(2144, 512, 3, 1, 96, None)
 _LAYOUTS = (_UPPER, _LOWER, _LEAF)
 
 
+# 以起止偏移表示可读取的缓冲区范围。
 class _Region(NamedTuple):
     start: int
     end: int
 
 
+# 保存根瓦片的子节点链接与常量值。
 class _RootTile(NamedTuple):
     child: int | None
     value: int
 
 
+# 在指定偏移按二进制布局读取单个字段。
 def _read(layout, buffer, offset):
     return layout.unpack_from(buffer, offset)[0]
 
 
+# 在访问缓冲区之前拒绝负长度和越界区间。
 def _span(offset, size, begin, end, label):
     if size < 0 or offset < begin or offset > end or size > end - offset:
         raise ValueError(f"NanoVDB {label} extends outside its buffer")
 
 
+# 从打包整数解出主、次和补丁版本号。
 def _version(value):
     return value >> 21, (value >> 10) & 2047, value & 1023
 
 
+# 只取高位的主版本以判断格式兼容性。
 def _major(value):
     return value >> 21
 
 
+# 校验文件标识并单独报告不支持的字节序。
 def _check_magic(buffer, start):
     magic = buffer[start:start + len(_MAGIC)]
     if magic != _MAGIC:
@@ -87,6 +95,7 @@ def _check_magic(buffer, start):
         raise ValueError("stream-engine NanoVDB 32.x expects the NanoVDB0 magic")
 
 
+# 解析原始网格的长度、序号、总数和版本。
 def _raw_grid_header(buffer, start, end):
     _span(start, _MIN_GRID, 0, end, "grid header and tree")
     _check_magic(buffer, start)
@@ -102,6 +111,7 @@ def _raw_grid_header(buffer, start, end):
     return grid_size, grid_index, grid_count, version
 
 
+# 依据首网格长度和索引字段判断是否可能为裸网格。
 def _could_be_raw(buffer):
     if len(buffer) < _MIN_GRID or _major(_read(_U32, buffer, 16)) != _MAJOR:
         return False
@@ -110,6 +120,7 @@ def _could_be_raw(buffer):
             and _read(_U32, buffer, 28) >= 1)
 
 
+# 在连续的原始网格中定位指定序号的区间。
 def _raw_grid(buffer, wanted):
     begin = 0
     chosen = None
@@ -179,6 +190,7 @@ def _file_grid(buffer, wanted):
     raise ValueError(f"NanoVDB grid index {wanted} was not found")
 
 
+# 区分封装文件与裸数据并定位所需网格。
 def _grid_span(buffer, grid_index):
     _span(0, 16, 0, len(buffer), "leading header")
     _check_magic(buffer, 0)
@@ -196,6 +208,7 @@ def _root_key(coord):
     return (x << 42) | (y << 21) | z
 
 
+# 从根瓦片键恢复有符号三轴原点。
 def _origin_from_key(key):
     block = (key >> 42, (key >> 21) & ((1 << 21) - 1), key & ((1 << 21) - 1))
     if any(axis >= 1 << 20 for axis in block):
@@ -204,6 +217,7 @@ def _origin_from_key(key):
     return tuple(axis if axis <= _INT_MAX else axis - (1 << 32) for axis in origin)
 
 
+# 校验用于树查询的整数坐标。
 def _integer_coord(values, label):
     try:
         coord = tuple(map(index, values))
@@ -214,18 +228,21 @@ def _integer_coord(values, label):
     return coord
 
 
+# 校验节点中读取的体元链接值。
 def _link(value):
     if value < -1:
         raise ValueError(f"invalid stream-engine NanoVDB link index {value}")
     return value
 
 
+# 把三个局部索引按本层位宽打包为槽号。
 def _slot(coord, layout):
     limit = (1 << layout.bits) - 1
     x, y, z = ((axis // layout.edge) & limit for axis in coord)
     return (x << (2 * layout.bits)) | (y << layout.bits) | z
 
 
+# 将子槽号解码为空间偏移并加到父节点原点。
 def _offset_coord(coords, slot, layout):
     lower_bits = (1 << layout.bits) - 1
     subdivision = slot >> (2 * layout.bits), (slot >> layout.bits) & lower_bits, slot & lower_bits
@@ -235,6 +252,7 @@ def _offset_coord(coords, slot, layout):
 class HiStreamNanoVDB:
     """Read-only view of one Int32 grid whose inactive/background value is -1."""
 
+    # 解析树结构并建立从根瓦片键到入口记录的索引。
     def __init__(self, buffer, start, end, version):
         self._buffer = buffer
         self.version = version
@@ -288,26 +306,31 @@ class HiStreamNanoVDB:
                 child, value = None, _link(_read(_I32, buffer, tile + 20))
             self._tiles[key] = _RootTile(child, value)
 
+    # 验证节点地址处于合法区域后再交给读取逻辑。
     def _checked_node(self, address, level):
         region, layout = self._regions[level], _LAYOUTS[level]
         if not region.start <= address < region.end or (address - region.start) % layout.node_size:
             raise ValueError("NanoVDB child pointer does not identify a node of the expected level")
         return address
 
+    # 只允许在缓冲区仍可用时访问底层数据。
     def _data(self):
         if self._buffer is None:
             raise ValueError("the NanoVDB grid is closed")
         return self._buffer
 
+    # 释放持有的缓冲区，文件映射需显式关闭。
     def close(self):
         buffer, self._buffer = self._buffer, None
         if isinstance(buffer, mmap.mmap):
             buffer.close()
 
+    # 将当前网格读取器交给上下文内的调用方。
     def __enter__(self):
         self._data()
         return self
 
+    # 离开上下文时关闭网格读取器。
     def __exit__(self, *exc):
         self.close()
 
@@ -364,10 +387,12 @@ class HiStreamNanoVDB:
         if allowed is not None and not allowed:
             return
 
+        # 逐轴测试节点立方体与请求窗口是否相交。
         def intersects(base, size):
             return all(start < high and start + size > low
                        for start, low, high in zip(base, origin, limit, strict=True))
 
+        # 在裁剪范围内展开常值节点，生成线性索引和链接。
         def emit(base, size, value):
             if not intersects(base, size) or (allowed is not None and value not in allowed):
                 return
@@ -376,6 +401,7 @@ class HiStreamNanoVDB:
             for x, y, z in product(*ranges):
                 yield (x * shape[1] + y) * shape[2] + z, value
 
+        # 跳过空槽，递归展开有子节点或有效链接的区域。
         def walk(base, node, level):
             layout = _LAYOUTS[level]
             if layout.child_mask is None:

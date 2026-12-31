@@ -360,7 +360,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
           /////////////////////////////
         
 
-          // 按命中点法向把实体体元解析到对应面元（朝向一致）的状态索引（待核对具体选取规则）。
+          // 按命中点法向查找实体体元对应面的状态索引。
           alignBufferId = ResolveVoxelSurfaceState(alignBufferId, sstate.normal);
 
 
@@ -507,7 +507,7 @@ void main()
     vec3 voxelPos0 = vec3(voxelId0.x-semiRange.x,
                           voxelId0.y,
                           voxelId0.z -semiRange.z); 
-    // 固体体元中的面元：把追踪起点从体元中心调整到该面元位置（待核对 getFacetIdPos 的具体偏移）。
+    // 对固体体元调用 getFacetIdPos，将追踪起点调整到相应面的位置。
     getFacetIdPos(faceId,  voxelPos0);
 
     // 注：Rli 为气象输入的天空向下长波辐射（W m-2）。（2026-11-25：删除了未使用的 Rin 变量，

@@ -1,3 +1,5 @@
+// 原生 CPU 光追：校验不透明朗伯场景，按视角并行采样，再复用正射或透视图像输出流程。
+
 #include "../shared/io/engine_environment.h"
 #include "cpu_raytracing.h"
 
@@ -30,15 +32,19 @@ constexpr float epsilon = 1.0e-8f;
 constexpr float visibilityRangeM = 10000.0f;
 constexpr float intersectionRangeM = 1.0e32f;
 
+// 对 CPU 路径无法满足的输入约束抛出带模式前缀的参数错误。
 void require(bool condition, const char* detail)
 {
     if (!condition) throw std::invalid_argument(std::string("RayTracing native CPU: ") + detail);
 }
 
+// 将 GLM 三维量按原轴序转换为 CPU 求交接口的坐标。
 Vector3 components(const glm::vec3& value) { return {value.x, value.y, value.z}; }
 
+// 经网格索引取顶点位置，两级访问都检查下标范围。
 glm::vec3 meshPosition(const ObjMesh& mesh, std::size_t index) { return mesh.vertices.at(mesh.indices.at(index)).pos; }
 
+// 将 GLM 列主序矩阵的前三行转存为 CPU 仿射变换。
 AffineTransform affine(const glm::mat4& matrix)
 {
     AffineTransform result;
@@ -47,6 +53,7 @@ AffineTransform affine(const glm::mat4& matrix)
     return result;
 }
 
+// 以局部三角形和正逆实例变换建立全场双层 BVH，供所有观测角共享。
 TriangleBvh sceneBvh(const RaytracingIO& scene)
 {
     std::vector<std::vector<Triangle>> meshes;
@@ -67,6 +74,7 @@ TriangleBvh sceneBvh(const RaytracingIO& scene)
     return TriangleBvh(std::move(meshes), std::move(instances));
 }
 
+// 沿法线微移出射点，避免下一条射线因浮点舍入再次命中同一表面。
 glm::vec3 offsetOrigin(const glm::vec3& point, const glm::vec3& normal)
 {
     glm::vec3 result;
@@ -84,6 +92,7 @@ glm::vec3 offsetOrigin(const glm::vec3& point, const glm::vec3& normal)
     return result;
 }
 
+// 将均匀二维样本映射为局部法线半球上的余弦加权方向。
 glm::vec3 cosineDirection(const std::array<float, 2>& uniform)
 {
     const float a = 2.0f * uniform[0] - 1.0f, b = 2.0f * uniform[1] - 1.0f;
@@ -103,13 +112,16 @@ struct Surface {
     std::size_t spectrum;
     const Thermal& temperature;
 
+    // 按切线、副切线和法线基底把局部散射方向转回世界空间。
     glm::vec3 world(const glm::vec3& local) const { return tangent * local.x + binormal * local.y + normal * local.z; }
+    // 根据出射方向选择偏移法线的正负侧，得到次级射线的起点。
     glm::vec3 origin(const glm::vec3& direction) const
     {
         return offsetOrigin(point, glm::dot(normal, direction) > 0.0f ? normal : -normal);
     }
 };
 
+// 由实例和三角形命中恢复世界空间着色基底及对应光谱、热材料。
 Surface shade(const RaytracingIO& scene, const TriangleHit& hit)
 {
     const auto& instance = scene.m_instanceio->instances[hit.instance];
@@ -128,15 +140,18 @@ Surface shade(const RaytracingIO& scene, const TriangleHit& hit)
             scene.m_meshio->thermals.at(link.thermalId)};
 }
 
+// 第一向量指向表面、第二向量离开表面，故法向投影异号表示位于同侧。
 bool sameSide(const glm::vec3& first, const glm::vec3& second, const glm::vec3& normal)
 {
     return glm::dot(first, normal) * glm::dot(second, normal) < 0.0f;
 }
 
+// 波长大于 50 时按 nm 输入并转换到 μm，其他值视为 μm。
 float micrometres(float wave) { return wave > 50.0f ? wave / 1000.0f : wave; }
 
 class RasterPaths {
 public:
+    // 初始化当前视角的照明参考量和各波段的热红外标志、天空辐亮度。
     RasterPaths(const RaytracingIO& scene, const TriangleBvh& bvh) : m_scene(scene), m_bvh(bvh),
         m_sun(glm::normalize(scene.light.direction)), m_reference(scene.light.direct * (std::max)(m_sun.y, 0.0f) + scene.light.diffuse * 0.5f)
     {
@@ -148,6 +163,7 @@ public:
         }
     }
 
+    // 对单像元追踪多条路径，剔除非有限样本后按波段写入传感器结果。
     void render(std::size_t pixel, std::vector<float>& image, std::vector<float>& total,
                 std::vector<float>& radiance, std::vector<float>& throughput,
                 std::atomic<std::uint64_t>& nonFiniteValues, std::atomic<std::uint64_t>& nonFiniteSamples) const
@@ -159,6 +175,7 @@ public:
         PixelSampler sampler(static_cast<std::uint32_t>(pixel), static_cast<std::uint32_t>(m_scene.rtSeed), m_scene.rtSampler != 0);
         std::fill(total.begin(), total.end(), 0.0f);
         int covered = 0;
+        // 按像元内抖动生成相机射线并追踪一次，保留与着色器一致的随机数消费顺序。
         const auto takeSample = [&](const std::array<float, 2>& jitter) {
             const auto ray = camera((column + jitter[0]) / width, (row + jitter[1]) / height);
             // Advance the two aperture draws retained in the GPU shader.
@@ -203,6 +220,7 @@ public:
 private:
     struct Beam { glm::vec3 origin; glm::vec3 direction; };
 
+    // 逆投影相机样点；正射改变起点而透视改变方向。
     Beam camera(float u, float v) const
     {
         const auto& sensor = m_scene.sensor;
@@ -215,11 +233,13 @@ private:
                 glm::vec3(sensor.viewInverse * glm::vec4(glm::normalize(glm::vec3(target)), 0))};
     }
 
+    // 从偏移后的表面发出有限距离的可见性射线，命中即判为遮挡。
     bool shadow(const Surface& surface, const glm::vec3& direction) const
     {
         return m_bvh.occluded({components(surface.origin(direction)), components(direction), 0.001, visibilityRangeM});
     }
 
+    // 沿朗伯反射路径逐波段累计照明或热发射；主射线直接落空时返回 false。
     bool path(Beam ray, PixelSampler& sampler, std::vector<float>& radiance, std::vector<float>& throughput) const
     {
         std::fill(radiance.begin(), radiance.end(), 0.0f);
@@ -279,6 +299,7 @@ private:
 
 } // namespace
 
+// 排除不支持的投影、介质及材质，装载主机场景并检查多视角输出是否重名。
 void prepareCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<RaytracingIO>& scene, Raytracing& solver)
 {
     const auto& project = *input->m_pRaytracingXml;
@@ -333,6 +354,7 @@ void prepareCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<RaytracingI
     scene->projectDir = project.projectDir;
 }
 
+// 共用场景 BVH 按视角并行成像；微波随视角输出，激光和毫米波在全部视角后执行。
 int runCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<RaytracingIO>& scene, Raytracing& solver, int threads)
 {
     const auto tree = sceneBvh(*scene);

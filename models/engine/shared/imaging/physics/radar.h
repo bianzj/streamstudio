@@ -12,7 +12,7 @@
 //   4. 固体/建筑/木质/金属（三维用）：复介电 Fresnel 粗糙面单次散射 + 镜面二次弹跳（二面角强回波）；
 //   5. 三维极化基旋转：共极化相干 + 交叉极化非相干旋量变换，严格保持总功率 Span 守恒；
 //   6. 可选多视相干斑（Gamma(L, 1/L)，默认 looks=0 关闭，保持确定性物理 σ⁰）。
-// 约定：频率 GHz（0.3–100 GHz，覆盖 P/L/S/C/X/Ku/Ka 与 W 波段毫米波；>40 GHz 为外推），土壤含水量 m³ m⁻³（>1 按百分数 ÷100），
+// 约定：频率 GHz（0.3–100 GHz，覆盖 P/L/S/C/X/Ku/Ka 与 W 波段毫米波；>40 GHz 为外推），土壤体积含水量 m³/m³（模型适用域 0–0.8），
 //   表面粗糙度 RMS 单位 mm，入射角度，输出线性 σ⁰（m² m⁻²）与分贝 dB（10·log10(max(σ⁰, 1e-6))）。
 // ==========================================================================
 
@@ -85,12 +85,14 @@ struct RadarSigma {
     bool ok = false;
 };
 
+// 为线性后向散射功率设置正下限后换算为分贝。
 inline double radarLinearToDb(double linear)
 {
     if (!std::isfinite(linear)) return std::numeric_limits<double>::quiet_NaN();
     return 10.0 * std::log10(std::max(linear, kRadarMinLinear));
 }
 
+// 按雷达频率和光速换算电磁波波数。
 inline double radarWavenumber(double frequencyGHz)
 {
     return 2.0 * kPi * (frequencyGHz * 1.0e9) / kRadarSpeedOfLightMs;
@@ -138,6 +140,7 @@ inline std::array<double, 3> radarRotateBackscatter(double vv, double vh, double
 }
 
 // 作用：裸土后向散射（Oh 2004 极化半经验模型；一维与三维土壤表面共用）。
+// soilMoisture 为 m³/m³，接受 [0, 0.8]；经验式内部适用范围 [0.01, 0.60] 另行限幅。
 // 返回线性 σ⁰ (vv, vh, hh) 与 dB；allowHighAngle=true 允许三维斜坡在 [0°, 89.5°] 连续求值。
 inline RadarSigma radarSoilSurface(double frequencyGHz, double soilMoisture, double incidenceDeg,
                                    double roughnessRmsMm = kDefaultRadarRmsMm,
@@ -147,7 +150,6 @@ inline RadarSigma radarSoilSurface(double frequencyGHz, double soilMoisture, dou
     if (!std::isfinite(frequencyGHz) || !std::isfinite(soilMoisture) ||
         !std::isfinite(incidenceDeg) || !std::isfinite(roughnessRmsMm))
         return out;
-    if (soilMoisture > 1.0 && soilMoisture <= 80.0) soilMoisture *= 0.01;
     const double maxDeg = allowHighAngle ? 89.5 : kRadarMaxIncidenceDeg;
     if (frequencyGHz < kRadarFreqMinGHz || frequencyGHz > kRadarFreqMaxGHz ||
         soilMoisture < 0.0 || soilMoisture > 0.8 ||

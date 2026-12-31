@@ -77,6 +77,7 @@ class FacetRTResult(NamedTuple):
     image: FacetRTImage
 
 
+# 将顶点坐标提升为可用于连续计算的浮点类型。
 def _vertices(vertices):
     vertices = jnp.asarray(vertices)
     if vertices.ndim != 3 or vertices.shape[1:] != (3, 3) or not len(vertices):
@@ -84,17 +85,20 @@ def _vertices(vertices):
     return vertices.astype(jnp.result_type(vertices, 1.0))
 
 
+# 准备固定几何的包围体层次结构。
 def _fixed_bvh(vertices, bvh):
     if bvh is None and not isinstance(vertices, jax.core.Tracer):
         return build_triangle_bvh(vertices)
     return bvh
 
 
+# 归一化向量，零长度时保留原值。
 def _unit(vector):
     squared = jnp.sum(vector * vector, axis=-1, keepdims=True)
     return vector / jnp.sqrt(jnp.where(squared > 0.0, squared, 1.0))
 
 
+# 将光源方向转换为单位向量。
 def _sun_direction(light, config):
     if light.sun_direction is None:
         zenith = jnp.deg2rad(config["solar_zenith_deg"])
@@ -107,6 +111,7 @@ def _sun_direction(light, config):
     return _unit(direction)
 
 
+# 在视平面上按行列偏移生成投影射线起点。
 def _projection_rays(view, center, radius, depth_center, depth_radius, pixel_ids, raster_size):
     axis = np.array([0, 0, 1] if abs(view[2]) < 0.9 else [0, 1, 0])
     right = np.cross(axis, view)
@@ -128,6 +133,7 @@ def periodic_triangles(vertices, offsets):
     return jnp.concatenate((vertices, replicas.reshape(-1, 3, 3)), axis=0)
 
 
+# 整理遮挡用三角形及其加速结构。
 def _occlusion_scene(vertices, occlusion_vertices, bvh, occlusion_bvh):
     if occlusion_vertices is None:
         return vertices, bvh
@@ -137,6 +143,7 @@ def _occlusion_scene(vertices, occlusion_vertices, bvh, occlusion_bvh):
     return obscurers, occlusion_bvh
 
 
+# 用中心和半径描述投影覆盖范围。
 def _bounds(vertices, config):
     minimum, maximum = vertices.min(axis=(0, 1)), vertices.max(axis=(0, 1))
     span = maximum - minimum
@@ -191,6 +198,7 @@ def build_visibility_graph(vertices, *, is_ground=None, raster_size=64, directio
     edges = Counter()
     obscurer_bvh = _fixed_bvh(obscurers, obscurer_bvh)
 
+    # 从当前近裁剪距离继续查找下一层遮挡。
     @jax.jit
     def layer(origins, direction, near):
         return trace_triangles(obscurers, origins, direction, t_min=near, bvh=obscurer_bvh)
@@ -296,14 +304,17 @@ def sample_sunlit(vertices, sun_direction, *, samples_per_axis=None, ray_batch_s
                       jnp.where(cosine < 0.0, fractions, 0.0)), axis=-1)
 
 
+# 沿最后一个坐标轴收缩向量分量。
 def _dot(a, b):
     return jnp.sum(a * b, axis=-1)
 
 
+# 缺省时使用备用值，否则转换成 JAX 数组。
 def _given(value, fallback):
     return fallback if value is None else jnp.asarray(value)
 
 
+# 把显式值或缺省值扩展到目标形状。
 def _defaults(shape, value, fallback):
     return jnp.broadcast_to(_given(value, fallback), shape)
 
@@ -321,6 +332,7 @@ def mwir_solar_shape(wavelength_nm, *, settings=None):
     return jnp.where(within_range, jnp.interp(wavelength, knots, shape), 0.0)
 
 
+# 区分热与光学波段，给出直射、天空和水平参考量。
 def _light_fields(wavelength, sun, light, config, settings):
     bands = wavelength.shape
     cosine = jnp.maximum(sun[1], 0.0)
@@ -345,6 +357,7 @@ def _light_fields(wavelength, sun, light, config, settings):
     return thermal, beam, jnp.where(thermal, sky_thermal, diffuse), direct * cosine + diffuse
 
 
+# 对纹理上下两行的采样值做纵向插值。
 def _texture_sample(texture, material, u, v):
     height, width = texture.shape[1:]
     x = (u - jnp.floor(u)) * width - 0.5
@@ -420,6 +433,7 @@ def reflectance_texture_factor(vertices, deviations, material_index, reflectance
     return 1.0 + jnp.maximum(scale[material], 0.0) * deviation
 
 
+# 在方向查找表相邻记录间线性插值。
 def _directional_table(base, cosine, table, p):
     table = jnp.asarray(table)
     i, x = _lookup_coordinates(base / p.solar_base_max, p.base_count)
@@ -455,6 +469,7 @@ def _background_optics(reflectance, transmittance, thermal, normal, sun, ground,
     albedo = jnp.clip(4.0 * base / (1.0 + base) ** 2, p.albedo_min, p.albedo_max)
     gamma = jnp.sqrt(jnp.maximum(1.0 - albedo, p.gamma_squared_min))
 
+    # 按方向余弦评价 Hapke 多次散射的 H 函数。
     def h(cosine):
         return (1.0 + 2.0 * cosine) / (1.0 + 2.0 * cosine * gamma)
 
@@ -477,6 +492,7 @@ def _background_optics(reflectance, transmittance, thermal, normal, sun, ground,
     return rho, beam, image_beam, diffuse_scale, image_eps
 
 
+# 将输入展开为每个面元两侧各一个数值。
 def _side_values(values, fallback, facets):
     value = _given(values, fallback)
     if jnp.ndim(value) <= 1:

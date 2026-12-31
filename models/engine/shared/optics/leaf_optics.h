@@ -1,3 +1,5 @@
+// 叶片光学接口：定义 PROSPECT-D 输入、针叶适配和可重复使用的稀疏波段求值器。
+
 #pragma once
 
 #include "liberty.h"

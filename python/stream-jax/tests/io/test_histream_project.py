@@ -11,6 +11,7 @@ import pytest
 from streamjax.io.histream_rt import _camera, _project_config, prepare_project_geometry, render_histream_rt, write_rt_geotiff
 
 
+# 构造带土壤背景的小型地面场景。
 def ground_config():
     return {
         "scene": {"x": 2, "y": 2, "height": 2, "voxel": 1,
@@ -26,12 +27,31 @@ def ground_config():
     }
 
 
+# 核对原始场景格式别名选择同一模式。
 @pytest.mark.parametrize("scene_format", ("stream-engine-project", "stream-engine-scene", "histream-project"))
 def test_raw_scene_format_aliases_select_the_same_mode(scene_format):
     config = ground_config()
-    assert _project_config({"format": scene_format, "mode": "eFacetRT", "configuration": config}) == ("eFacetRT", config)
+    mode, scene = _project_config({"format": scene_format, "mode": "eFacetRT", "configuration": config})
+    assert (mode, scene) == ("eFacetRT", dict(config, soilMoistureUnit="m3/m3"))
 
 
+# 只有未标单位的旧工程可迁移百分数，且导入不能改写原工程对象。
+def test_legacy_soil_moisture_converts_once_without_mutation():
+    config = {"materials": [{"params": {"SMC": 25, "Satwater": 45}}],
+              "spectra": [{"params": {"SMC": 23}}, {"params": {"SMC": .4}}]}
+    project = {"format": "stream-engine-project", "mode": "eFacetRT", "configuration": config}
+    with pytest.warns(UserWarning, match="Legacy"):
+        mode, scene = _project_config(project)
+    assert scene["soilMoistureUnit"] == "m3/m3"
+    assert scene["materials"][0]["params"] == {"SMC": .25, "Satwater": .45}
+    assert [row["params"]["SMC"] for row in scene["spectra"]] == [.23, .4]
+    assert config["materials"][0]["params"]["SMC"] == 25 and "soilMoistureUnit" not in config
+    assert _project_config(dict(project, configuration=scene)) == (mode, scene)
+    with pytest.raises(ValueError, match="SMC"):
+        _project_config(dict(project, configuration=dict(config, soilMoistureUnit="m3/m3")))
+
+
+# 核对统一工程的格式别名与传感器选项传递。
 @pytest.mark.parametrize(("version", "key"), ((2, "scene"), (1, "histream")))
 def test_unified_scene_format_aliases_select_the_same_mode(version, key):
     config = ground_config()
@@ -43,6 +63,7 @@ def test_unified_scene_format_aliases_select_the_same_mode(version, key):
     assert scene["sensor"]["vza"] == 12
 
 
+# 写入临时工程并返回入口路径。
 @pytest.fixture
 def project(tmp_path):
     config = ground_config()
@@ -54,6 +75,7 @@ def project(tmp_path):
     return path
 
 
+# 检查指定引擎模式对应的几何类型和空间范围。
 def test_project_geometry_selects_the_requested_engine_mode(project):
     facet = prepare_project_geometry(project)
     tracing = prepare_project_geometry(project, mode="eRaytracing")
@@ -64,6 +86,7 @@ def test_project_geometry_selects_the_requested_engine_mode(project):
     np.testing.assert_allclose(tracing.vertices.max(axis=(0, 1)), [3., -.01, 2.])
 
 
+# 确认面元工程可同时渲染热与光学波段。
 def test_current_facet_rt_project_renders_optical_and_thermal_bands(project):
     result = render_histream_rt(project, raster_size=8, directions_count=4)
     assert result.mode == "eFacetRT"
@@ -73,11 +96,13 @@ def test_current_facet_rt_project_renders_optical_and_thermal_bands(project):
     assert np.isfinite(result.image.radiance).all()
 
 
+# 验证正交相机和 Sobol 采样使用同一地面网格。
 @pytest.mark.parametrize("zenith", (0., 30.))
 def test_parallel_camera_and_sobol_samples_share_native_ground_grid(zenith):
     rays, sampler = _camera({"projection": "parallel", "x": 3, "y": 2, "vza": zenith, "vaa": 18},
                             {"x": 8, "y": 12, "offsetX": -5, "offsetY": 7}, {}, 1, jitter=True)
 
+    # 按射线参数求地面交点。
     def footprint(ray):
         distance = -ray.origins[..., 1] / ray.directions[..., 1]
         return ray.origins + distance[..., None] * ray.directions
@@ -88,6 +113,7 @@ def test_parallel_camera_and_sobol_samples_share_native_ground_grid(zenith):
     np.testing.assert_allclose(footprint(sampler(4, np.array([.5, .5]))), expected[1, 1], atol=3e-4)
 
 
+# 通过正式工程入口核对平坦土壤的原生辐射产品。
 @pytest.mark.parametrize(("native_mode", "projection", "product", "thermal"), [
     ("facetrt", "parallel", "radiance", 9.39933109),
     ("voxelrt", "parallel", "brightness_temperature", 297.36517333984375),
@@ -124,6 +150,7 @@ def test_native_flat_soil_rt_products_through_formal_project(tmp_path, native_mo
     np.testing.assert_allclose(getattr(result.image, product)[..., 1][mask], thermal, rtol=0, atol=3e-5)
 
 
+# 检查光谱轴、掩码、元数据及防覆盖行为。
 def test_geotiff_retains_spectral_axis_mask_and_metadata(project, tmp_path):
     rasterio = pytest.importorskip("rasterio")
     from rasterio.transform import from_origin
@@ -144,6 +171,7 @@ def test_geotiff_retains_spectral_axis_mask_and_metadata(project, tmp_path):
         write_rt_geotiff(path, result)
 
 
+# 检查体元 HEX 工程分派及叶片成像。
 @pytest.mark.parametrize("mixture", (False, True))
 def test_native_voxel_rt_hex_project_dispatches_and_renders_leaf(tmp_path, mixture):
     assets = Path(__file__).with_name("voxeleb_reference")

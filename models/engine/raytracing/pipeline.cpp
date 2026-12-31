@@ -13,7 +13,7 @@
 // 数据流：RaytracingIO 提供 m_device、m_descSetLayout、m_pAlloc、m_rtProperties 等；
 //         本文件写回 m_pipeline、m_pipelineLayout、m_rtSBTBuffer 及 m_*Region。
 // 关系：raytracing.cpp 调用 createPipeline；着色器组枚举（eRaygen/eMiss/eMiss2/eClosestHit/
-//       eShaderGroupCount）定义在 base/structs.h。
+//       eShaderGroupCount）定义在 shared/histream/structs.h。
 // 约定：SBT 布局依次为 raygen(1) | miss(missCount=2) | hit(hitCount=1)，无 callable 区域。
 // ==========================================================================
 
@@ -328,7 +328,7 @@ bool Pipeline::createPipeline(std::shared_ptr<RaytracingIO> &raytracingio)
 
 
 // 模块：销毁管线与管线布局，并把句柄置为空。
-// 说明：SBT 缓冲/SBTWrapper 的释放被注释掉了，未在此处销毁（待核对：是否在别处释放）。
+// Raytracing::destroy 会释放 m_sbtWrapper；本函数不释放手工创建的 m_rtSBTBuffer，未见该缓冲单独销毁的调用。
 void Pipeline::destroy(std::shared_ptr<RaytracingIO> &raytracingio) {
 
    // raytracingio->m_sbtWrapper.destroy();

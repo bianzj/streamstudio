@@ -27,8 +27,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { normalizeProject } from '../../src/renderer/src/project-schema.js'
+import { createMaterialPresets, normalizeProject } from '../../src/renderer/src/project-schema.js'
 import { createProjectStore } from '../../server/stream/config.mjs'
+import { normalizeSolverMode } from '../../server/engine-project.mjs'
 import { prepareRuntimeSceneProject } from '../runtime-scene.mjs'
 import { readFloatTiff } from './tiff.mjs'
 import { runUnitChecks } from './unit-checks.mjs'
@@ -48,19 +49,32 @@ const CASE_TIMEOUT_MS = 30 * 60 * 1000
 const PIXELRT_OPTICAL = Object.freeze({ enabled: true, bands: [
   { name: 'red', center: 655, fwhm: 30 }, { name: 'nir', center: 865, fwhm: 30 },
   { name: 'swir1', center: 1610, fwhm: 80 }, { name: 'swir2', center: 2200, fwhm: 180 }] })
+// 将像元回归场景改为垄行冠层。
 const PIXELRT_ROWS = (config) => {
   config.surface.canopyStructure = { type: 'row', classes: Array.from({ length: 17 }, (_, i) => i + 1), width: 0.5, blank: 0.5, height: 1, azimuth: 30 }
   config.surface.terrain = { mode: 'facet' }
 }
+// 为城市地类指定建筑和街道参数。
 const PIXELRT_URBAN = (config) => {
   config.surface.urban = { classes: [13], length: 20, width: 15, height: 18, density: 0.0012, azimuth: 20 }
 }
+const URBAN_SNOW = config => {
+  PIXELRT_URBAN(config)
+  config.classTable = { entries: [{ code: 13, ground: { surface: 'snow' } }] }
+  config.temperature.energy.iceMelt = true
+}
+// 使用统计锥群地形覆盖原影像配置。
 const PIXELRT_CONES = (config) => {
   config.surface.terrain = { mode: 'cones', height: 20, radius: 10, density: 0.001 }
   config.surface.canopyStructure = { type: 'crown', classes: Array.from({ length: 17 }, (_, i) => i + 1), density: 0.02, radius: 3, halfHeight: 3, baseHeight: 3 }
 }
 const PIXELRT_HYPER = Object.freeze({ enabled: true, bands: Array.from({ length: 40 }, (_, i) =>
   ({ name: `h${String(i + 1).padStart(2, '0')}`, center: 405 + 52.8 * i, fwhm: 20 })) })
+// CPU 和 GPU 变体共用相同的多光谱输入，确保只比较后端差异。
+const useOpticalBands = (scene) => { scene.optical = PIXELRT_OPTICAL }
+// 大气顶对照使用同一套高光谱波段。
+const useHyperBands = (scene) => { scene.optical = PIXELRT_HYPER }
+// 开启大气传输以验证顶层辐射输出。
 const PIXELRT_TOA = (config) => {
   config.atmosphere = { enabled: true, model: 'midlatitude-summer', aerosol: 'rural', waterVapor: 2.0, visibility: 23.0, sensorAltitude: 705000 }
 }
@@ -107,6 +121,7 @@ const SOIL_WATER_MMWAVE = (project) => {
 const LEGACY_WATER = { infiltration: 'constant', ponding: 'none', wetCanopy: 'none', overlandFlow: 'instant', percolation: 'capped' }
 // 第三批缺省（瞬时汇流 + 上限下渗）：与第三批的 mountain-storm-gpu 逐位相同的对照。
 const INSTANT_WATER = { overlandFlow: 'instant', percolation: 'capped' }
+// 基于水循环配置构造旧字段兼容用例。
 const SOIL_WATER_LEGACY = (project) => {
   SOIL_WATER(project)
   Object.assign(project.configuration.scene.soilWater, LEGACY_WATER)
@@ -137,13 +152,17 @@ const MOUNTAIN_STORM = (options = {}, end = 32) => (project) => {
 //     第 2 波段各值 +0.02），走时间插值路径；节点 22–24（11:20–12:20）。
 //   lai：覆盖全场的 2 m 草层（湍流植被立方体），LAI 沿 x 从 0 到 4 线性渐变，冠层高 1 m（常数）。
 const RASTER_NX = 40, RASTER_NZ = 40
+// 写出已知数值的浮点测试栅格，供引擎读入。
 function writeFloatTiff(path, width, height, bands, noData = null) {
   // 最小 float32 GeoTIFF：无压缩、按波段（PlanarConfiguration 2）每波段一个条带、无地理参考；noData 写 GDAL_NODATA 标签。
   const n = bands.length
   const entries = []
+  // 将短整型标签数组按小端序编码。
   const shorts = (tag, values) => { const b = Buffer.alloc(2 * values.length); values.forEach((x, i) => b.writeUInt16LE(x, 2 * i)); entries.push([tag, 3, values.length, b]) }
+  // 将长整型标签数组按小端序编码。
   const longs = (tag, values) => { const b = Buffer.alloc(4 * values.length); values.forEach((x, i) => b.writeUInt32LE(x, 4 * i)); entries.push([tag, 4, values.length, b]) }
   const ifdSize = 2 + (noData === null ? 12 : 13) * 12 + 4
+  // 计算不能内联在目录项中的额外字节数。
   const extraSize = (values, size) => (values * size > 4 ? values * size + ((values * size) % 2) : 0)
   const ascii = noData === null ? null : Buffer.from(`${noData}\0`, 'ascii')
   const extras = extraSize(n, 2) * 2 + extraSize(n, 4) * 2 + (ascii ? extraSize(ascii.length, 1) : 0)
@@ -167,9 +186,12 @@ function writeFloatTiff(path, width, height, bands, noData = null) {
   bands.forEach((band, b) => { for (let i = 0; i < width * height; i += 1) out.writeFloatLE(band[i], dataStart + b * plane + 4 * i) })
   writeFileSync(path, out)
 }
+// 从玉米案例气象表提取阶段时间。
 const meteoTimes = () => readFileSync(join(ROOT, 'tests/001-maize/crop_gpp_npp/meteorology/meteo_crop_48.txt'), 'utf8')
   .split(/\r?\n/).slice(1).map((line) => Number(line.trim().split(/\s+/)[0])).filter(Number.isFinite)
+// 在本次回归工作目录准备栅格输入。
 const rasterInputs = (name) => { const dir = join(WORK_ROOT, name, 'inputs'); mkdirSync(dir, { recursive: true }); return dir.replaceAll('\\', '/') }
+// 为栅格用例设置公共传感器和气象节点区间。
 const RASTER_BASE = (project, start = 22, end = 25) => {
   const { sensor, meteo, control } = project.configuration
   Object.assign(sensor, { bands: '668 842 10500', x: 64, y: 64, vza: 0, vaa: 0, principalPlane: false, hemisphere: false, image: true,
@@ -177,8 +199,10 @@ const RASTER_BASE = (project, start = 22, end = 25) => {
   Object.assign(meteo, { start, end })
   Object.assign(control, { samples: 4 })
 }
+// 用左右两个不同含水量构造可识别的空间对比。
 const RASTER_SOIL_VALUE = (column) => (column < RASTER_NX / 2 ? 0.35 : 0.12)
 const RASTER_NODATA_PIXEL = 5 * RASTER_NX + 30
+// 将分区土壤水分栅格注入指定测试工程。
 const RASTER_SOIL = (name) => (project) => {
   RASTER_BASE(project)
   project.configuration.objects = { count: 0, names: [], items: [] }
@@ -190,7 +214,9 @@ const RASTER_SOIL = (name) => (project) => {
   writeFloatTiff(file, RASTER_NX, RASTER_NZ, [first, second], -9999)
   project.configuration.scene.soilMoisture = { source: 'raster', file, band: 1, times: [times[22], times[24]] }
 }
+// 让 LAI 沿列方向从零线性增至四。
 const RASTER_LAI_VALUE = (column) => 4 * column / (RASTER_NX - 1)
+// 为指定用例注入 LAI 梯度栅格。
 const RASTER_LAI = (name) => (project) => {
   RASTER_BASE(project, 24, 26)
   project.configuration.control.shortwaveScatteringOrders = 3  // 近红外多次散射（1 阶时高 LAI 的近红外被截断而偏低）
@@ -224,6 +250,11 @@ const CASES = Object.freeze([
   },
   { name: 'urban', project: 'tests/003-urban/urban_block/project.json', kind: 'scene', mode: 'eVoxelRT' },
   { name: 'modis', project: 'tests/005-modis-beijing-eb/project.json', kind: 'image' },
+  ...['cpu', 'gpu'].map(backend => ({ name: `modis-urban-snow-${backend}`, backend, kind: 'image',
+    project: 'tests/005-modis-beijing-eb/project.json', config: URBAN_SNOW, urbanSnow: true,
+    env: backend === 'gpu' ? { STREAM_PIXELEB_VALIDATE: '1' } : {} })),
+  { name: 'modis-urban-snow-off', backend: 'cpu', kind: 'image', project: 'tests/005-modis-beijing-eb/project.json',
+    config(c) { URBAN_SNOW(c); c.temperature.energy.iceMelt = false }, urbanSnow: true, meltOff: true },
   // 2026-12-11 面元引擎（成像迁入引擎前补的基线；迁移后产品里会多出引擎写的 TIFF）。
   {
     name: 'facetrt',
@@ -231,6 +262,7 @@ const CASES = Object.freeze([
     kind: 'scene',
     mode: 'eFacetRT',
     forceMode: true,
+    // 固定面元 RT 的四个波段、相机与土壤发射率模型。
     override: (project) => {
       Object.assign(project.configuration.sensor, { bands: '560 842 3800 10500', x: 128, y: 128, vza: 30, vaa: 90,
         principalPlane: false, hemisphere: false, temperature: false, process: false, radiationProcess: false, energyProcess: false })
@@ -242,6 +274,7 @@ const CASES = Object.freeze([
     project: 'tests/001-maize/maize_faceteb/project.json',
     kind: 'scene',
     mode: 'eFacetEB',
+    // 用相同四个波段检查面元 EB，限制气象节点范围。
     override: (project) => {
       Object.assign(project.configuration.sensor, { bands: '560 842 3800 10500', x: 128, y: 64, vza: 30, vaa: 90,
         principalPlane: false, hemisphere: false, temperature: false, process: false, radiationProcess: false, energyProcess: false })
@@ -252,30 +285,30 @@ const CASES = Object.freeze([
   // pixelrt-gpu 不与自己的基线逐字节比（float 结果随 GPU 型号变化），而是与同一次运行里的 pixelrt（CPU）逐像元比较：
   // counts 必须相同、NaN 掩膜相同，亮温 / 表面温度差 ≤ 2e-3 K，反射率差 ≤ 5e-5 + 1e-4·ρ（见 crossBackend）。
   { name: 'pixelrt', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'cpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL } },
+    backend: 'cpu', scene: useOpticalBands },
   { name: 'pixelrt-gpu', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'gpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, crossBackend: 'pixelrt' },
+    backend: 'gpu', scene: useOpticalBands, crossBackend: 'pixelrt' },
   // 故障注入（方案步 8）：GPU 成像第 1 次 render 抛出 → 本分块及其后改用 CPU 并写 warning；结果须与 CPU 算例 pixelrt 逐像元相同。
   { name: 'pixelrt-gpu-fault', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'gpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, crossBackend: 'pixelrt',
+    backend: 'gpu', scene: useOpticalBands, crossBackend: 'pixelrt',
     env: { STREAM_ENGINE_PIXEL_GPU_FAIL: '1' }, fault: 'GPU 成像故障注入：已改用 CPU 并标注，结果与 CPU 一致',
     expectLog: [/GPU 成像在运行中失败/, /"gpuFallback"/] },
   // 垄行冠层 + DEM 面元（结构化闭合与坡面局地坐标的 GPU 路径）。float 下垄行条带情形的分段边界可让个别像元差到 ~4e-3 K，容差 1e-2 K。
   { name: 'pixelrt-rows', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'cpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, config: PIXELRT_ROWS },
+    backend: 'cpu', scene: useOpticalBands, config: PIXELRT_ROWS },
   { name: 'pixelrt-rows-gpu', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'gpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, config: PIXELRT_ROWS, crossBackend: 'pixelrt-rows',
+    backend: 'gpu', scene: useOpticalBands, config: PIXELRT_ROWS, crossBackend: 'pixelrt-rows',
     thermalTolerance: 1e-2 },
   // 城市地类（建筑 + 街道植被，8 组分）的 GPU 路径。
   { name: 'pixelrt-urban', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'cpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, config: PIXELRT_URBAN },
+    backend: 'cpu', scene: useOpticalBands, config: PIXELRT_URBAN },
   { name: 'pixelrt-urban-gpu', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'gpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, config: PIXELRT_URBAN, crossBackend: 'pixelrt-urban' },
+    backend: 'gpu', scene: useOpticalBands, config: PIXELRT_URBAN, crossBackend: 'pixelrt-urban' },
   // 统计锥复合地形 + 树冠（锥群直接项、地形交换与结构化冠层的 GPU 路径）。
   { name: 'pixelrt-cones', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'cpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, config: PIXELRT_CONES },
+    backend: 'cpu', scene: useOpticalBands, config: PIXELRT_CONES },
   { name: 'pixelrt-cones-gpu', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'gpu', scene: (scene) => { scene.optical = PIXELRT_OPTICAL }, config: PIXELRT_CONES, crossBackend: 'pixelrt-cones',
+    backend: 'gpu', scene: useOpticalBands, config: PIXELRT_CONES, crossBackend: 'pixelrt-cones',
     thermalTolerance: 1e-2 },
   // 2026-12-12 像元 EB 的 GPU 版本（单精度）：能量平衡与成像都在 GPU 上，与同次运行的 CPU 算例 modis 按统计判据比较
   // （见 crossBackendProblems 的 energyBalance 分支：float 与 double 在长尾像元上可能收敛到不同的根，不比逐像元最大差）。
@@ -296,9 +329,9 @@ const CASES = Object.freeze([
   // 2026-12-15：高光谱（40 波段 405–2465 nm，> 24 波段时按波段存储）+ 像元大气 TOA（内置 SMLUT001）在 CPU 上的基线；
   // GPU 与之逐像元比较。
   { name: 'pixelrt-hyper-toa', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'cpu', scene: (scene) => { scene.optical = PIXELRT_HYPER }, config: PIXELRT_TOA },
+    backend: 'cpu', scene: useHyperBands, config: PIXELRT_TOA },
   { name: 'pixelrt-hyper-toa-gpu', project: 'tests/007-beijing-multisensor/variants/angles_modis_b31_vza40_fwd.json', kind: 'image',
-    backend: 'gpu', scene: (scene) => { scene.optical = PIXELRT_HYPER }, config: PIXELRT_TOA, crossBackend: 'pixelrt-hyper-toa' },
+    backend: 'gpu', scene: useHyperBands, config: PIXELRT_TOA, crossBackend: 'pixelrt-hyper-toa' },
   // 2026-12-15：配置级主动传感器（界面暂不显示）：RayTracing 的激光雷达（无人机）与毫米波（车载），产品含 LAS / CSV / 摘要。
   { name: 'lidar-airborne', project: 'tests/011-lidar-forest/airborne/project.json', kind: 'scene', mode: 'eRaytracing' },
   { name: 'mmwave-vehicle', project: 'tests/012-mmwave-road/vehicle/project.json', kind: 'scene', mode: 'eRaytracing' },
@@ -308,6 +341,22 @@ const CASES = Object.freeze([
     override: SOIL_WATER, soilWater: true },
   { name: 'crop-water-gpu', project: 'tests/001-maize/crop_gpp_npp/project.json', kind: 'scene', mode: 'eVoxelEB', backend: 'gpu',
     override: SOIL_WATER, soilWater: true, soilWaterCross: 'crop-water' },
+  // θ₀=0.49 超过通用 θs=0.45。显式覆盖与继承背景土壤均须按 0.52 启用水柱，逐柱结果相同。
+  ...['explicit', 'inherited'].map(source => ({
+    name: `crop-water-${source}`, project: 'tests/001-maize/crop_gpp_npp/project.json', kind: 'scene', mode: 'eVoxelEB', backend: 'cpu',
+    soilWater: true, soilWaterNodes: 2, soilWaterSame: source === 'inherited' ? 'crop-water-explicit' : undefined,
+    override(project) {
+      SOIL_WATER(project)
+      const { materials, scene, meteo } = project.configuration
+      Object.assign(meteo, { start: 24, end: 26 })
+      scene.soilWater.initialTheta = [0.49, 0.31, 0.28]
+      if (source === 'explicit') scene.soilWater.saturation = 0.52
+      else {
+        delete scene.soilWater.saturation
+        materials.find(m => m.name === scene.background.materialName).params.Satwater = 0.52
+      }
+    }
+  })),
   // 2026-12-15：土壤水方法选项自检（不进基线，见 soilWaterExtraProblems）。
   { name: 'crop-water-none', project: 'tests/001-maize/crop_gpp_npp/project.json', kind: 'scene', mode: 'eVoxelEB', backend: 'cpu',
     override: SOIL_WATER_NONE, soilWater: true, soilWaterSame: 'crop-water' },
@@ -383,12 +432,14 @@ const caseFilter = (() => {
 
 const results = { static: [], cases: [] }
 let failures = 0
+// 记录检查分组、名称、通过状态和失败详情。
 const record = (scope, name, ok, detail = '') => {
   results[scope].push({ name, ok, detail })
   if (!ok) failures += 1
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${scope === 'static' ? '静态' : '算例'}  ${name}${detail ? `  — ${detail}` : ''}`)
 }
 
+// 递归收集满足谓词的文件用于静态检查。
 function walkFiles(directory, predicate, output = []) {
   if (!existsSync(directory)) return output
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -401,6 +452,7 @@ function walkFiles(directory, predicate, output = []) {
   return output
 }
 
+// 把平台路径转成正斜杠以匹配打包配置。
 const posix = (path) => path.split(sep).join('/')
 
 // --------------------------------------------------------------------------
@@ -431,6 +483,7 @@ function checkSyntax() {
 function packagingConfig() {
   const text = readFileSync(join(ROOT, 'electron-builder.yml'), 'utf8').replace(/\r\n/g, '\n')
   const lines = text.split('\n')
+  // 从打包清单中截取指定配置段。
   const section = (name) => {
     const start = lines.findIndex((line) => line.trim() === `${name}:`)
     if (start < 0) return []
@@ -448,6 +501,7 @@ function packagingConfig() {
   return { files: section('files'), extraResources: section('extraResources') }
 }
 
+// 检查服务端依赖的共享模块是否随安装包部署。
 function checkSharedModules() {
   const { files } = packagingConfig()
   const listed = new Set(files.filter((entry) => !entry.includes('*')))
@@ -493,6 +547,7 @@ function checkPackagingEntries() {
 // --------------------------------------------------------------------------
 const store = createProjectStore({ normalizeHostPath: (value) => value, windowsPath: (value) => value.replaceAll('\\', '/') })
 
+// 为三维用例生成运行工程和资产引用。
 function prepareSceneCase(entry, workDir) {
   const inputPath = join(ROOT, entry.project)
   if (!existsSync(inputPath)) throw new Error(`找不到工程：${entry.project}`)
@@ -518,7 +573,7 @@ function prepareSceneCase(entry, workDir) {
     }
     return resolve(baseDir, host)
   }
-  const prepared = prepareRuntimeSceneProject(inputPath, project, { engineMode: entry.mode.slice(1).toLowerCase(), freezeAssets: false, resolveAssetPath })
+  const prepared = prepareRuntimeSceneProject(inputPath, project, { engineMode: normalizeSolverMode(entry.mode), freezeAssets: false, resolveAssetPath })
   const argv = [prepared.inputPath]
   if (!entry.projectBackend) {
     argv.push('--backend', entry.backend || 'auto')
@@ -527,6 +582,7 @@ function prepareSceneCase(entry, workDir) {
   return { prepared, outputDir, cwd: dirname(prepared.inputPath), argv }
 }
 
+// 从影像工程生成本次运行的引擎配置。
 function prepareImageCase(entry, workDir) {
   const inputPath = join(ROOT, entry.project)
   if (!existsSync(inputPath)) throw new Error(`找不到工程：${entry.project}`)
@@ -610,11 +666,13 @@ function soilWaterRecords(name) {
     .map((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')))
     .sort((a, b) => a.node - b.node)
 }
+// 定位最后时次的土壤水量栅格。
 function soilWaterFinalTiff(name) {
   const dir = join(WORK_ROOT, name, 'output')
   const files = existsSync(dir) ? readdirSync(dir).filter((f) => /^soil_water_T=.*\.tif$/.test(f)).sort() : []
   return files.length ? { file: files.at(-1), count: files.length, tiff: readFloatTiff(join(dir, files.at(-1))) } : null
 }
+// 按节点检查水量平衡和案例约束。
 function soilWaterProblems(entry, nodes) {
   const problems = []
   const records = soilWaterRecords(entry.name)
@@ -688,6 +746,7 @@ function rankByElevation(columns) {
   }
   return columns.sort((a, b) => a.z - b.z || a.distance - b.distance || a.i - b.i)
 }
+// 把最终水量栅格转换为地形列统计。
 function terrainColumns(name) {
   const product = soilWaterFinalTiff(name)
   if (!product) return null
@@ -704,7 +763,9 @@ function terrainColumns(name) {
   const n = Math.max(1, Math.floor(columns.length * 0.2))
   return { foot: columns.slice(0, n), top: columns.slice(-n), all: columns }
 }
+// 对指定列集合中的字段求均值。
 const meanOf = (list, key) => list.reduce((s, c) => s + c[key], 0) / Math.max(list.length, 1)
+// 补充检查水量实验的空间差异与跨用例关系。
 function soilWaterExtraProblems(entry) {
   const problems = []
   const texts = []
@@ -752,6 +813,7 @@ function soilWaterExtraProblems(entry) {
         if (!reference) problems.push(`缺少 ${entry.terrainWater.compare} 的产品`)
         else {
           const byIndex = new Map(reference.all.map((c) => [c.i, c]))
+          // 按列配对后累计相对参照组的变化。
           const delta = (list, key) => list.reduce((s, c) => s + (c[key] - (byIndex.get(c.i)?.[key] ?? NaN)), 0) / Math.max(list.length, 1)
           const dFoot = delta(columns.foot, 'root'), dTop = delta(columns.top, 'root')
           const dFootS = delta(columns.foot, 'surface'), dTopS = delta(columns.top, 'surface')
@@ -762,6 +824,7 @@ function soilWaterExtraProblems(entry) {
     }
   }
   if (entry.mmwaveSoil) {
+    // 读取指定用例输出目录中的待比较产品。
     const read = (name) => {
       const path = join(WORK_ROOT, name, 'output', 'mmwave_summary.json')
       return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).sceneDiagnostics?.soilMoisture : null
@@ -804,6 +867,7 @@ function soilWaterSeries(name) {
   rankByElevation(columns)
   const n = Math.max(1, Math.floor(columns.length * 0.2))
   const foot = columns.slice(0, n), top = columns.slice(-n)
+  // 按列集合读取目标波段并计算均值。
   const mean = (t, list, band) => list.reduce((s, c) => s + t.data[band * plane + c.i], 0) / list.length
   return tiffs.map((t) => ({
     foot: { surface: mean(t, foot, 1), root: mean(t, foot, 2), pond: t.bands > 10 ? mean(t, foot, 10) : 0 },
@@ -811,6 +875,7 @@ function soilWaterSeries(name) {
     zFoot: foot.reduce((s, c) => s + c.z, 0) / n, zTop: top.reduce((s, c) => s + c.z, 0) / n
   }))
 }
+// 核验降雨事件的收支和坡面响应。
 function stormProblems(entry) {
   const problems = []
   const texts = []
@@ -820,6 +885,7 @@ function stormProblems(entry) {
   if (!series || series.length !== records.length) return { problems: ['逐柱产品与诊断个数不符'], text: '' }
   const lastRain = Math.max(...storm.rainNodes)
   const after = records.findIndex((r) => r.node > lastRain)
+  // 累计各节点的指定水量，缺项按零计。
   const sum = (key) => records.reduce((s, r) => s + (r[key] ?? 0), 0)
   const pond = records.map((r) => r.pondAfterMm ?? 0)
   if (storm.legacy !== true) {
@@ -852,7 +918,9 @@ function stormProblems(entry) {
     if (!(pond.at(-1) < Math.max(...pond))) problems.push(`末节点积水 ${pond.at(-1)} 未小于峰值`)
     texts.push(`洼地湖 ${lakes} 个、${lakeColumns} 柱；坡脚积水 ${series.map((s) => s.foot.pond.toFixed(2)).join(' ')} mm`)
   }
+  // 限制时次下标，取最接近的有效记录。
   const at = (k) => series[Math.min(Math.max(k, 0), series.length - 1)]
+  // 并排列出坡脚等区域的表层和根区统计。
   const fmt = (s) => `坡脚 ${s.foot.surface.toFixed(4)}/${s.foot.root.toFixed(4)}、坡顶 ${s.top.surface.toFixed(4)}/${s.top.root.toFixed(4)}` +
     `（Δ ${(s.foot.surface - s.top.surface).toFixed(4)}/${(s.foot.root - s.top.root).toFixed(4)}）`
   const end = series.at(-1)
@@ -895,6 +963,7 @@ function wetLeafDelta(wetName, dryName) {
     storeWet: w.canopyStorageAfterMm ?? 0, storeDry: dry[k]?.canopyStorageAfterMm ?? 0,
     transpWet: w.transpirationMm ?? 0, transpDry: dry[k]?.transpirationMm ?? 0 }))
 }
+// 检查叶片湿润条件下的预期响应。
 function wetLeafProblems(entry) {
   const problems = []
   const rows = wetLeafDelta(entry.wetLeaf.wet, entry.name)
@@ -937,6 +1006,7 @@ function rasterAnalysis(entry) {
   const plane = RASTER_NX * RASTER_NZ
   if (product.width !== RASTER_NX || product.height !== RASTER_NZ) out.problems.push(`诊断栅格 ${product.width}×${product.height}`)
   let worst = 0
+  // 逐像元核对波段与预期输入的对应关系。
   const check = (band, expected) => {
     for (let i = 0; i < plane; i += 1) {
       const a = product.data[band * plane + i], e = expected(i)
@@ -971,8 +1041,11 @@ function rasterAnalysis(entry) {
   out.imageName = images.at(-1)
   const { width, height } = image
   const px = width * height
+  // 按波段平面和行列坐标读取栅格。
   const at = (band, x, y) => image.data[band * px + y * width + x]
+  // 用第三个波段的取值筛选有效采样位置。
   const valid = (x, y) => Number.isFinite(at(2, x, y)) && at(2, x, y) > 0 && Number.isFinite(at(1, x, y))
+  // 仅在选定区域内对有效像元求波段均值。
   const meanOf = (band, pick) => {
     let s = 0, n = 0
     for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) if (valid(x, y) && pick(x, y)) { s += at(band, x, y); n += 1 }
@@ -980,7 +1053,9 @@ function rasterAnalysis(entry) {
   }
   if (entry.raster.kind === 'soil') {
     const splits = [
+      // 横向比较避开中间过渡带，选取左侧；右侧从宽度的 55% 处开始。
       { axis: 'x', a: (x) => x < 0.45 * width, b: (x) => x >= 0.55 * width },
+      // 纵向比较避开中间过渡带，选取上侧；下侧从高度的 55% 处开始。
       { axis: 'y', a: (x, y) => y < 0.45 * height, b: (x, y) => y >= 0.55 * height }
     ].map((s) => ({ ...s, nirA: meanOf(1, s.a), nirB: meanOf(1, s.b), tA: meanOf(2, s.a), tB: meanOf(2, s.b),
       redA: meanOf(0, s.a), redB: meanOf(0, s.b) }))
@@ -992,6 +1067,7 @@ function rasterAnalysis(entry) {
     if (!(out.image.deltaNir > 0.005)) out.problems.push(`湿 / 干半边近红外差 ${out.image.deltaNir}（湿土应更暗）`)
     if (!entry.raster.rt && !(out.image.deltaT > 0)) out.problems.push(`热红外湿半边不比干半边凉（干 − 湿 = ${out.image.deltaT} K）`)
   } else {
+    // 沿指定坐标轴分段统计空间响应。
     const segments = (axis) => {
       const size = axis === 'x' ? width : height
       return [0, 1, 2, 3].map((k) => meanOf(1, (x, y) => {
@@ -1000,6 +1076,7 @@ function rasterAnalysis(entry) {
       }))
     }
     const candidates = ['x', 'y'].map((axis) => ({ axis, means: segments(axis) }))
+    // 以极差量化分段均值的变化。
     const range = (m) => Math.max(...m) - Math.min(...m)
     const pick = candidates.sort((p, q) => range(q.means) - range(p.means))[0]
     const means = pick.means
@@ -1012,6 +1089,7 @@ function rasterAnalysis(entry) {
   return out
 }
 const rasterCache = new Map()
+// 检查栅格输入的空间响应及对照差异。
 function rasterProblems(entry) {
   const own = rasterAnalysis(entry)
   rasterCache.set(entry.name, own)
@@ -1053,11 +1131,13 @@ function rasterProblems(entry) {
   return { problems, text }
 }
 
+// 读取适合与基线比较的场景摘要数值。
 function summaryNumbers(path) {
   if (!existsSync(path)) return {}
   let document
   try { document = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) } catch { return {} }
   const flat = {}
+  // 递归提取限定深度内带路径的数值键。
   const walk = (value, prefix, depth) => {
     if (!value || typeof value !== 'object' || Array.isArray(value) || depth > 2) return
     for (const [key, item] of Object.entries(value)) {
@@ -1075,6 +1155,7 @@ function summaryNumbers(path) {
 // input：引擎运行索引里的输入路径（含每次不同的 .stream-runtime-<token> 临时目录）。
 // pack：强迫数据包绝对路径（F-3：换机器/目录路径变化不应导致 scene_summary.json 误报）。
 const VOLATILE_KEYS = /^(elapsedSeconds|elapsedMs|durationSeconds|durationMs|generatedAt|createdAt|updatedAt|finishedAt|startedAt|ms|seconds|input|pack)$|(Ms|Seconds)$/
+// 剔除不稳定信息后计算可比较的产品摘要。
 function stableDigest(path) {
   const raw = readFileSync(path)
   if (raw.length >= 94 && raw.toString('latin1', 0, 4) === 'LASF') {
@@ -1084,6 +1165,7 @@ function stableDigest(path) {
   }
   if (!/\.json$/i.test(path)) return createHash('sha256').update(raw).digest('hex')
   try {
+    // 保留数组结构，递归清理不参与比较的字段。
     const strip = (value) => {
       if (Array.isArray(value)) return value.map(strip)
       if (value && typeof value === 'object') {
@@ -1099,6 +1181,7 @@ function stableDigest(path) {
   }
 }
 
+// 枚举本次输出的产品及其文件属性。
 function productFiles(outputDir) {
   if (!existsSync(outputDir)) return []
   return readdirSync(outputDir, { withFileTypes: true })
@@ -1110,6 +1193,7 @@ function productFiles(outputDir) {
     .sort((left, right) => left.name.localeCompare(right.name))
 }
 
+// 在独立目录执行单个案例并收集检查结果。
 function runCase(entry) {
   const workDir = join(WORK_ROOT, entry.name)
   rmSync(workDir, { recursive: true, force: true })
@@ -1150,6 +1234,7 @@ function runCase(entry) {
 function compareCase(expected, actual) {
   const problems = []
   if (expected.exitCode !== actual.exitCode) problems.push(`退出码 ${expected.exitCode} → ${actual.exitCode}`)
+  // 提取产品名称以比较两组文件清单。
   const names = (list) => list.map((item) => item.name)
   const missing = names(expected.products).filter((name) => !names(actual.products).includes(name))
   const added = names(actual.products).filter((name) => !names(expected.products).includes(name))
@@ -1174,16 +1259,225 @@ function compareCase(expected, actual) {
   return problems
 }
 
+// 定向物理检查必须实际命中指定后端，不能把自动回退计为该后端通过。
+function requireSceneBackend(id, backend, facet = false) {
+  const log = readFileSync(join(WORK_ROOT, id, 'run.log'), 'utf8')
+  const report = [...log.matchAll(/^STREAM_ENGINE_BACKEND\t(.+)$/gm)].map(m => JSON.parse(m[1])).at(-1)
+  const expected = facet ? backend : backend === 'cpu' ? 'native-cpu' : 'vulkan'
+  const actual = facet ? report?.energy : report?.implementation
+  if (actual !== expected) throw new Error(`${id}：实际后端 ${actual}，应为 ${expected}`)
+}
+
+// 003 单时次街谷：固定气象、几何和中性层结，增大路面 kB⁻¹ 应使显热交换系数减小。
+// 003 原始建筑绑定干土，009 原始模式为光线追踪。只替换运行副本，显式绑定受测物性。
+function checkThermalMaterial(facet, backend, water) {
+  const name = `${facet ? 'faceteb' : 'voxeleb'}-${water ? 'water-capacity' : 'building-wall'}-${backend}`
+  if (caseFilter && !caseFilter.has(name)) return
+  try {
+    const [base, same, changed] = (water ? [4186000, -1, 418600] : [null, 22, 36]).map(value => {
+      const id = `${name}-${value ?? 'default'}`
+      const actual = runCase({ name: id, kind: 'scene', mode: facet ? 'eFacetEB' : 'eVoxelEB', forceMode: true,
+        project: water ? 'tests/009-ship-sea/project.json' : 'tests/003-urban/urban_block/project.json', backend, threads: 4,
+        override({ configuration: c }) {
+          const items = c.objects.items.filter(item => item.type === (water ? 'Water' : 'Building'))
+          c.objects = { count: items.length, names: items.map(item => item.name), items }
+          if (water) {
+            c.atmosphere.enabled = false
+            c.materials.find(m => m.name === items[0].materialName).params.heatCapacity = value
+          } else {
+            const wall = createMaterialPresets().materials.find(m => m.name === 'building_surface')
+            if (value == null) delete wall.params.indoorTemperature
+            else wall.params.indoorTemperature = value
+            c.materials = [...c.materials.filter(m => m.name !== wall.name), wall]
+            for (const item of items) {
+              item.materialName = wall.name
+              for (const mesh of item.meshes) mesh.materialName = wall.name
+            }
+          }
+          c.fluid.enabled = false
+          Object.assign(c.control, { stabilityCorrection: false, samples: 4, periodicTraversalCount: 0, radiationSolver: 'traditional' })
+          Object.assign(c.meteo, { start: 20, end: 21 })
+          Object.assign(c.sensor, { bands: '10500', x: 32, y: 32, principalPlane: false, hemisphere: false, temperature: true,
+            image: true, process: true, energyProcess: true })
+        } })
+      if (![0, 2].includes(actual.exitCode)) throw new Error(`${id}：${actual.logTail.slice(-320)}`)
+      requireSceneBackend(id, backend, facet)
+      if (water && value < 0 && !readFileSync(join(WORK_ROOT, id, 'run.log'), 'utf8').includes('heatCapacity must be finite and positive'))
+        throw new Error('未报告水体热容回退')
+      const product = actual.products.find(p => /_[fv]\.tif$/i.test(p.name))
+      if (!product) throw new Error(`${id}：缺少热影像`)
+      const { data } = readFloatTiff(join(WORK_ROOT, id, 'output', product.name))
+      const valid = data.filter(v => v >= 175 && v <= 380)
+      return valid.reduce((sum, v) => sum + v, 0) / valid.length
+    })
+    const ok = Math.abs(base - same) < 0.002 && (water ? Math.abs(changed - base) : changed - base) > 0.002
+    record('cases', name, ok, `基准/等价/改变边界亮温 ${base}/${same}/${changed} K`)
+  } catch (e) { record('cases', name, false, e.message) }
+}
+
+// 003 只保留建筑。过程产品为 X、竖直、Z；同一水平格有建筑时，地面不属于道路。
+function readVoxelRoad(dir) {
+  const folder = join(dir, 'process')
+  const meta = JSON.parse(readFileSync(join(folder, readdirSync(folder).find(f => /^voxeleb_T=.*\.json$/.test(f)))))
+  const data = readFileSync(join(folder, meta.dataFile))
+  const links = readFileSync(join(folder, meta.sceneLinks.dataFile))
+  const thermal = readFileSync(join(folder, meta.thermalState.dataFile))
+  const mesh = meta.sceneLinks.fields.indexOf('meshId')
+  const h = meta.fields.find(f => f.id === 'sensibleHeat').offset
+  const at = (i, k) => data.readFloatLE(4 * (i * meta.recordFloats + k))
+  const column = i => `${at(i, meta.positionOffsets[0])}:${at(i, meta.positionOffsets[2])}`
+  const covered = new Set()
+  for (let i = 0; i < meta.voxelCount; i++) {
+    if (links.readInt32LE(4 * (i * meta.sceneLinks.recordInts + mesh)) !== 0) covered.add(column(i))
+  }
+  const roads = []
+  for (let i = 0; i < meta.voxelCount; i++) {
+    if (covered.has(column(i))) continue
+    const offset = 4 * i * meta.thermalState.recordFloats
+    roads.push({ i, x: at(i, meta.positionOffsets[0]), y: at(i, meta.positionOffsets[1]), z: at(i, meta.positionOffsets[2]),
+      H: at(i, h), sun: thermal.readFloatLE(offset), shade: thermal.readFloatLE(offset + 4), fraction: thermal.readFloatLE(offset + 8) })
+  }
+  return { meta, roads }
+}
+
+function checkRoadSensible(dir, node) {
+  const { roads } = readVoxelRoad(dir)
+  let worst = 0
+  for (const r of roads) {
+    const temperature = r.fraction * r.sun + (1 - r.fraction) * r.shade
+    worst = Math.max(worst, Math.abs(r.H - node.urbanRoadCoefficient_W_m2_K * (temperature - node.urbanCanyonAirTemperature_K)))
+  }
+  if (!roads.length || !(worst < 0.001)) throw new Error(`道路 ${roads.length} 格，H 与 g(Troad−Tcan) 最大差 ${worst} W/m²`)
+}
+
+function checkUrbanRoad(facet, backend) {
+  const name = `${facet ? 'faceteb' : 'voxeleb'}-road-kb-${backend}`
+  if (caseFilter && !caseFilter.has(name)) return
+  try {
+    const [low, high] = [1, 25].map(kb => {
+      const id = `${name}-${kb}`
+      const actual = runCase({ name: id, kind: 'scene', mode: facet ? 'eFacetEB' : 'eVoxelEB', forceMode: true,
+        project: 'tests/003-urban/urban_block/project.json', backend, threads: 4,
+        override({ configuration: c }) {
+          const items = c.objects.items.filter(item => item.type === 'Building')
+          c.objects = { count: items.length, names: items.map(item => item.name), items }
+          c.fluid.enabled = false
+          Object.assign(c.control, { heatRoughnessMethod: 'constant', heatRoughnessKb: kb, stabilityCorrection: false,
+            samples: 4, periodicTraversalCount: 0, radiationSolver: 'traditional' })
+          Object.assign(c.meteo, { start: 20, end: 21 })
+          Object.assign(c.sensor, { bands: '10500', x: 32, y: 32, principalPlane: false, hemisphere: false,
+            image: true, process: true, energyProcess: true })
+        } })
+      if (![0, 2].includes(actual.exitCode)) throw new Error(`${id}：${actual.logTail.slice(-340)}`)
+      requireSceneBackend(id, backend, facet)
+      const dir = join(WORK_ROOT, id, 'output')
+      const diagnostic = join(dir, 'diagnostics')
+      const file = !facet && readdirSync(diagnostic).find(f => /^energy_balance_node=20_T=.*\.json$/.test(f))
+      if (!facet && !file) throw new Error(`${id}：缺少逐时能量诊断`)
+      const node = facet ? JSON.parse(readFileSync(join(dir, 'faceteb_run.json'))).completed[0]
+        : JSON.parse(readFileSync(join(diagnostic, file)))
+      if (!facet) checkRoadSensible(dir, node)
+      return node.urbanRoadCoefficient_W_m2_K
+    })
+    record('cases', name, Number.isFinite(low) && low > high && high > 0, `路面交换系数 kB⁻¹=1/25：${low}/${high} W m⁻² K⁻¹`)
+  } catch (error) { record('cases', name, false, error.message) }
+}
+
+// 003 开流体：普通流场需用实际贴面气温；增强风在街谷路径仍使用街谷气温。
+function checkUrbanRoadFlow(variant) {
+  const name = `voxeleb-road-${variant === 'enhanced' ? 'enhanced' : 'fluid'}-gpu`
+  if (caseFilter && !caseFilter.has(name)) return
+  try {
+    const actual = runCase({ name, kind: 'scene', mode: 'eVoxelEB', backend: 'gpu', threads: 4,
+      project: 'tests/003-urban/urban_block/project.json', forceMode: true,
+      override({ configuration: c }) {
+        const items = c.objects.items.filter(item => item.type === 'Building')
+        c.objects = { count: items.length, names: items.map(item => item.name), items }
+        Object.assign(c.fluid, { enabled: true, model: variant, localExchange: false })
+        Object.assign(c.control, { stabilityCorrection: false, samples: 4, periodicTraversalCount: 0, radiationSolver: 'traditional' })
+        // 夜间降低地表初温，让一部分路面位于背景气温与街谷气温之间，可直接判别显热参考。
+        Object.assign(c.meteo, variant === 'enhanced' ? { start: 0, end: 1, Tsold: 288.5 } : { start: 20, end: 21 })
+        Object.assign(c.sensor, { bands: '10500', x: 32, y: 32, principalPlane: false, hemisphere: false,
+          image: true, process: true, energyProcess: true })
+      } })
+    if (![0, 2].includes(actual.exitCode)) throw new Error(actual.logTail.slice(-380))
+    requireSceneBackend(name, 'gpu')
+    const dir = join(WORK_ROOT, name, 'output'), folder = join(dir, 'process')
+    const file = readdirSync(join(dir, 'diagnostics')).find(f => /^energy_balance_node=.*_T=.*\.json$/.test(f))
+    if (!file) throw new Error('缺少逐时能量诊断')
+    const node = JSON.parse(readFileSync(join(dir, 'diagnostics', file)))
+    if (node.methodOptions?.windMethod !== `fluid-${variant}`) throw new Error(`未执行 ${variant} 流场：${node.methodOptions?.windMethod}`)
+    const voxel = readVoxelRoad(dir)
+    const fname = readdirSync(folder).filter(f => /^voxelfluid_T=.*\.json$/.test(f)).at(-1)
+    if (!fname) throw new Error('缺少流体过程输出')
+    const fmeta = JSON.parse(readFileSync(join(folder, fname)))
+    const fluid = readFileSync(join(folder, fmeta.dataFile))
+    const [nx, , nz] = fmeta.gridSize
+    const p0 = [0, 1, 2].map(k => fluid.readFloatLE(4 * (fmeta.positionOffsets[k] || k)))
+    const [dx, dy, dz] = p0.map(x => 2 * x)
+    const rad = voxel.meta.voxelSize
+    const airOffset = fmeta.fields.find(f => f.id === 'airTemperature').offset
+    const velocityOffsets = ['windX', 'windVertical', 'windY'].map(id => fmeta.fields.find(f => f.id === id).offset)
+    const recordAt = ([x, y, z]) => fmeta.recordFloats * (x + nx * (z + nz * y))
+    const map = (x, y, z) => {
+      const fx = Math.floor((Math.max(Math.floor(x / rad), 0) + 0.5) * rad / dx)
+      const fy = y < 0 ? 0 : Math.floor((Math.max(Math.floor(y / rad), 0) + 0.5) * rad / dy)
+      const fz = Math.floor((Math.max(Math.floor(z / rad), 0) + 0.5) * rad / dz)
+      return [fx, fy, fz]
+    }
+    const atAir = cell => fluid.readFloatLE(4 * (airOffset + recordAt(cell)))
+    const isSolid = cell => velocityOffsets.every(k => fluid.readFloatLE(4 * (k + recordAt(cell))) === 0)
+    const offsets = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+    const referenceC = (cell, fallbackC) => {
+      if (!isSolid(cell)) return atAir(cell) - 273.15
+      let sum = 0, count = 0
+      for (const o of offsets) {
+        const c = cell.map((v, k) => v + o[k])
+        if (c[0] < 0 || c[0] >= nx || c[1] < 0 || c[1] >= fmeta.gridSize[1] || c[2] < 0 || c[2] >= nz || isSolid(c)) continue
+        const value = atAir(c)
+        if (Number.isFinite(value)) { sum += value; count++ }
+      }
+      return count ? sum / count - 273.15 : fallbackC
+    }
+    const tcanC = node.urbanCanyonAirTemperature_K - 273.15
+    let tested = 0, worst = 0, discriminating = 0, wrongSign = 0, maxGap = 0, fromCanyon = 0
+    for (const r of voxel.roads) {
+      const cell = map(r.x, r.y, r.z)
+      const airC = referenceC(cell, tcanC)
+      const road = r.fraction * r.sun + (1 - r.fraction) * r.shade - 273.15
+      if (![airC, road, tcanC].every(Number.isFinite)) continue
+      if (variant !== 'enhanced') {
+        worst = Math.max(worst, Math.abs(r.H - node.urbanRoadCoefficient_W_m2_K * (road - airC)))
+        tested++
+        if (Math.abs(airC - tcanC) > 0.1) fromCanyon++
+      } else if (Math.abs(airC - tcanC) > 0.05 && Math.abs(road - tcanC) > 0.03 && (road - tcanC) * (road - airC) < 0) {
+        discriminating++
+        maxGap = Math.max(maxGap, Math.abs(airC - tcanC))
+        if (r.H * (road - tcanC) <= 0) wrongSign++
+      }
+    }
+    const ok = variant === 'enhanced' ? discriminating > 0 && wrongSign === 0
+      : tested > 0 && worst < 0.002
+    record('cases', name, ok, variant === 'enhanced'
+      ? `增强风判别道路 ${discriminating}，温差最大 ${maxGap} K，错参考 ${wrongSign}`
+      : `普通流场开放道路 ${tested}（局地异于街谷 ${fromCanyon}），H 与 g(Troad−Tlocal) 最大差 ${worst} W/m²`)
+  } catch (e) { record('cases', name, false, e.message) }
+}
+
 // 复用 001 的配置和模型。单实例缩短 CPU 与敏感度测试；正常大场景仍用上面的逐产品基线。
 function facetChecks() {
+  for (const backend of ['cpu', 'gpu']) checkUrbanRoad(true, backend)
+  for (const backend of ['cpu', 'gpu']) for (const water of [false, true]) checkThermalMaterial(true, backend, water)
   const parameters = ['leaf.vcmax', 'leaf.ballBerrySlope', 'ground.surfaceResistance', 'ground.thermalConductivity']
   const hashes = new Map()
   let cpuTemperatures
+  // 对指定面元求解器验证后端、故障恢复及可选切线结果。
   const check = (solver, suffix, backend, fault = '', sensitivity = false) => {
     const name = `${solver}-${suffix}`
     if (caseFilter && !caseFilter.has(name)) return
     const base = CASES.find((item) => item.name === solver)
     const expected = fault && suffix !== 'hybrid' ? 'cpu' : backend
+    // 断言未满足时抛出当前检查的诊断信息。
     const assert = (condition, message) => { if (!condition) throw new Error(message) }
     try {
       const actual = runCase({ ...base, name, backend, env: {
@@ -1192,6 +1486,7 @@ function facetChecks() {
         STREAM_ENGINE_FACET_VALIDATE_ENERGY: solver === 'faceteb' && suffix === 'audit' ? '2' : '',
         STREAM_ENGINE_FACET_VALIDATE_SPECTRAL: solver === 'facetrt' && suffix === 'audit' ? '1' : '',
         STREAM_ENGINE_FACET_IMAGE_GPU_FAIL: suffix === 'image' ? '1' : ''
+      // 在基础场景覆盖项之后设置面元检查条件。
       }, override(project) {
         base.override(project)
         const { objects, control } = project.configuration
@@ -1261,9 +1556,184 @@ function facetChecks() {
   check('faceteb', 'gpu-sensitivity', 'gpu', '', true)
 }
 
+// 固定表温和深层边界，仅改变 depth 首节点土温剖面。裸土和有冠层是两条原生初始化路径。
+function checkSoilProfile(backend, canopy) {
+  const name = `voxeleb-profile-${canopy ? 'canopy' : 'bare'}-${backend}`
+  if (caseFilter && !caseFilter.has(name)) return
+  try {
+    const [cold, warm] = [280, 305].map(temperature => {
+      const id = `${name}-${temperature}`
+      const actual = runCase({ name: id, kind: 'scene', mode: 'eVoxelEB', backend, threads: 8,
+        project: 'tests/001-maize/crop_gpp_npp/project.json', override(project) {
+          RASTER_BASE(project, 24, 25)
+          const c = project.configuration
+          if (!canopy) c.objects = { count: 0, names: [], items: [] }
+          Object.assign(c.control, { soilHeatMethod: 'depth', radiationSolver: 'traditional', periodicTraversalCount: 0 })
+          Object.assign(c.meteo, { Tsold: 300, soilTemperatureProfile: [{ depth: 0.035, temperature }, { depth: 1.775, temperature: 295 }] })
+        } })
+      requireSceneBackend(id, backend)
+      const files = actual.products.filter(p => /\.tif$/i.test(p.name))
+      if (actual.exitCode !== 0 || files.length !== 1) throw new Error(`${id}：${actual.logTail.slice(-340)}`)
+      const { width, height, bands, data } = readFloatTiff(join(WORK_ROOT, id, 'output', files[0].name))
+      if (bands !== 3 || !width || !height) throw new Error(`${id}：三波段影像无效`)
+      const thermal = data.subarray(2 * width * height)
+      return thermal.reduce((sum, v) => sum + v, 0) / thermal.length
+    })
+    record('cases', name, cold > 175 && warm < 380 && warm - cold > 0.05, `冷/暖剖面平均亮温 ${cold}/${warm} K`)
+  } catch (error) { record('cases', name, false, error.message) }
+}
+
 // 复用 001 场景，只改运行时配置。独立于普通基线，严格检查实际后端，不能用软件 Vulkan 冒充原生 CPU。
 function voxelChecks() {
+  for (const backend of ['cpu', 'gpu']) for (const canopy of [false, true]) checkSoilProfile(backend, canopy)
+  checkUrbanRoad(false, 'gpu')
+  checkUrbanRoadFlow('basic')
+  checkUrbanRoadFlow('enhanced')
+  for (const water of [false, true]) checkThermalMaterial(false, 'gpu', water)
   const refs = new Map()
+  // 栅格初值应按水柱 θs 限幅，而不是先被较干的背景材质截断。
+  for (const backend of ['cpu', 'gpu']) {
+    const name = `voxeleb-water-saturation-${backend}`
+    if (caseFilter && !caseFilter.has(name)) continue
+    try {
+      const actual = runCase({ name, kind: 'scene', mode: 'eVoxelEB', backend, threads: 4,
+        project: 'tests/001-maize/crop_gpp_npp/project.json', override(project) {
+          SOIL_WATER(project)
+          RASTER_BASE(project, 24, 25)
+          const c = project.configuration
+          Object.assign(c.sensor, { process: true, energyProcess: true })
+          Object.assign(c.scene.soilWater, { saturation: 0.6, initialTheta: [0.25, 0.20, 0.20], inputs: [] })
+          c.scene.soilMoisture = { source: 'constant', value: 0.52 }
+          c.materials.find(m => m.name === c.scene.background.materialName).params.Satwater = 0.4
+        } })
+      if (![0, 2].includes(actual.exitCode)) throw new Error(actual.logTail.slice(-340))
+      requireSceneBackend(name, backend)
+      const records = soilWaterRecords(name)
+      const { data, width, height, bands } = readFloatTiff(join(WORK_ROOT, name, 'output', 'surface_rasters.tif'))
+      const storage = records[0]?.storageBeforeMm
+      const expected = 1000 * (0.52 * 0.1 + 0.52 * (0.20 / 0.25) * 2.9)
+      const ok = records.length === 1 && Math.abs(storage - expected) < 0.001 && width * height > 0 && bands === 2 &&
+        data.every(x => Math.abs(x - 0.52) < 1e-6)
+      record('cases', name, ok, `实用 θ=${data[width * height]}，初始储水 ${storage} / ${expected} mm`)
+    } catch (error) { record('cases', name, false, error.message) }
+  }
+  // 0.05 是 BSM 的光学限幅，不是栅格含水量的饱和下限。
+  for (const backend of ['cpu', 'gpu']) {
+    const name = `voxeleb-low-saturation-${backend}`
+    if (caseFilter && !caseFilter.has(name)) continue
+    try {
+      const actual = runCase({ name, kind: 'scene', mode: 'eVoxelEB', backend, threads: 4,
+        project: 'tests/001-maize/crop_gpp_npp/project.json',
+        override(project) {
+          RASTER_BASE(project, 22, 23)
+          const c = project.configuration
+          c.objects = { count: 0, names: [], items: [] }
+          c.scene.soilMoisture = { source: 'constant', value: 0.04 }
+          Object.assign(c.materials.find(m => m.name === c.scene.background.materialName).params, { SMC: 0.02, Satwater: 0.03 })
+        } })
+      if (![0, 2].includes(actual.exitCode)) throw new Error(actual.logTail.slice(-340))
+      requireSceneBackend(name, backend)
+      const { data, width, height, bands } = readFloatTiff(join(WORK_ROOT, name, 'output', 'surface_rasters.tif'))
+      const plane = width * height
+      const ok = bands === 2 && plane > 0 && data.every((x, i) => Math.abs(x - (i < plane ? 0.04 : 0.03)) < 1e-6)
+      record('cases', name, ok, `输入 ${data[0]}，应用 ${data[plane]}，应为 0.03`)
+    } catch (error) { record('cases', name, false, error.message) }
+  }
+  // 保持材质 stress=0，隔离根层 β 对 g0 的作用；完全干旱应接近阻抗上限而非仍按 g0=0.01 蒸腾。
+  for (const backend of ['cpu', 'gpu']) {
+    const name = `voxeleb-root-stress-${backend}`
+    if (caseFilter && !caseFilter.has(name)) continue
+    try {
+      const [dry, wet] = [0.05, 0.30].map(theta => {
+        const id = `${name}-${theta}`
+        const actual = runCase({ name: id, kind: 'scene', mode: 'eVoxelEB', backend, threads: 4,
+          project: 'tests/001-maize/crop_gpp_npp/project.json',
+          override(project) {
+            SOIL_WATER(project)
+            const c = project.configuration
+            Object.assign(c.scene.soilWater, { initialTheta: [theta, theta, theta], inputs: [] })
+            Object.assign(c.meteo, { start: 24, end: 25 })
+            Object.assign(c.control, { samples: 4, radiationSolver: 'traditional', photosynthesisModel: 'collatz' })
+            Object.assign(c.sensor, { x: 32, y: 32, process: true, energyProcess: true })
+            Object.assign(c.materials.find(m => m.name === 'leaf_c4').params, { stressfactor: 0, BallBerry: 0.01 })
+          } })
+        if (![0, 2].includes(actual.exitCode) || soilWaterRecords(id).length !== 1) throw new Error(`${id}：${actual.logTail.slice(-340)}`)
+        requireSceneBackend(id, backend)
+        const dir = join(WORK_ROOT, id, 'output', 'diagnostics')
+        const file = readdirSync(dir).find(f => /^physiology_node=24.*\.json$/.test(f))
+        if (!file) throw new Error(`${id}：缺少生理诊断`)
+        const d = JSON.parse(readFileSync(join(dir, file)))
+        const rs = d.fields.find(f => f.id === 'rssShaded')
+        if (!d.valid || !d.vegetationCount || rs?.finiteCount !== d.vegetationCount) throw new Error(`${id}：无有效气孔阻抗`)
+        return rs.mean
+      })
+      record('cases', name, dry > 5e5 && dry <= 625001 && wet > 3000 && wet < 6000, `阴叶气孔阻抗 β=0/1：${dry}/${wet} s m⁻¹`)
+    } catch (error) { record('cases', name, false, error.message) }
+  }
+  // 同一裸土的 BSM 与材质给出不同 θ：影像应随材质，缺少材质 θ 才跟随光谱。
+  for (const backend of ['cpu', 'gpu']) {
+    const name = `voxelrt-soil-binding-${backend}`
+    if (caseFilter && !caseFilter.has(name)) continue
+    try {
+      const [wet, conflict, dry, explicitDry] = [[0.35, 0.35], [0.35, 0.08], [undefined, 0.08], [0.08, 0.08]].map(([smc, bsm], index) => {
+        const id = `${name}-${index}`
+        const actual = runCase({ name: id, kind: 'scene', mode: 'eVoxelRT', forceMode: true,
+          project: 'tests/001-maize/crop_gpp_npp/project.json', backend, threads: 4,
+          override({ configuration: c }) {
+            c.objects = { count: 0, names: [], items: [] }
+            const bg = c.scene.background
+            c.materials.find(m => m.name === bg.materialName).params.SMC = smc
+            c.spectra.find(s => s.name === bg.spectralName).params.SMC = bsm
+            Object.assign(c.sensor, { bands: '560 842 1610', x: 32, y: 32, principalPlane: false, hemisphere: false,
+              image: true, process: false, radiationProcess: false, energyProcess: false })
+            Object.assign(c.control, { samples: 4, periodicTraversalCount: 0, radiationSolver: 'traditional' })
+          } })
+        const files = actual.products.filter(p => /\.tif$/i.test(p.name))
+        if (actual.exitCode !== 0 || files.length !== 1) throw new Error(`${id}：${actual.logTail.slice(-340)}`)
+        requireSceneBackend(id, backend)
+        return readFloatTiff(join(WORK_ROOT, id, 'output', files[0].name)).data
+      })
+      if (!wet.length || [conflict, dry, explicitDry].some(data => data.length !== wet.length)) throw new Error('土壤影像尺寸不一致')
+      let contrast = 0, error = 0
+      for (let i = 0; i < wet.length; ++i) {
+        contrast = Math.max(contrast, Math.abs(wet[i] - dry[i]))
+        error = Math.max(error, Math.abs(wet[i] - conflict[i]), Math.abs(dry[i] - explicitDry[i]))
+      }
+      record('cases', name, Number.isFinite(contrast) && contrast > 1e-3 && error < 1e-6, `干湿对比 ${contrast}，绑定误差 ${error}`)
+    } catch (error) { record('cases', name, false, error.message) }
+  }
+  // 固定太阳天顶角 60°，用冠层阴影区分直射和天空响应。仅比对光学波段：
+  // d=0.8 的水平面输入应等于两端影像按 80:20 线性叠加，而非按法向权重得到的 2:1。
+  for (const backend of ['cpu', 'gpu']) {
+    const name = `voxelrt-horizontal-${backend}`
+    if (caseFilter && !caseFilter.has(name)) continue
+    try {
+      const [sky, beam, mixed] = [0, 1, 0.8].map(d => {
+        const id = `${name}-${d}`
+        const actual = runCase({ name: id, kind: 'scene', mode: 'eVoxelRT', forceMode: true,
+          project: 'tests/001-maize/crop_gpp_npp/project.json', backend, threads: 4,
+          override({ configuration: { light, sensor, control } }) {
+            Object.assign(light, { zenith: 60, direct: d, diffuse: 1 - d })
+            Object.assign(sensor, { bands: '560 842', x: 64, y: 64, principalPlane: false, hemisphere: false,
+              image: true, process: false, radiationProcess: false, energyProcess: false })
+            Object.assign(control, { samples: 4, periodicTraversalCount: 0, radiationSolver: 'accelerated' })
+          } })
+        const files = actual.products.filter(p => /\.tif$/i.test(p.name))
+        if (actual.exitCode !== 0 || files.length !== 1) throw new Error(`${id}：${actual.logTail.slice(-340)}`)
+        requireSceneBackend(id, backend)
+        return readFloatTiff(join(WORK_ROOT, id, 'output', files[0].name)).data
+      })
+      if (mixed.length !== sky.length || mixed.length !== beam.length) throw new Error('直散影像尺寸不一致')
+      let contrast = 0, error = 0
+      for (let i = 0; i < mixed.length; ++i) {
+        if (![sky[i], beam[i], mixed[i]].every(Number.isFinite)) throw new Error(`非有限值：${i}`)
+        contrast = Math.max(contrast, Math.abs(beam[i] - sky[i]))
+        error = Math.max(error, Math.abs(mixed[i] - (0.8 * beam[i] + 0.2 * sky[i])))
+      }
+      record('cases', name, contrast > 0.01 && error < 1e-4, `直散对比 ${contrast}，水平面混合最大误差 ${error}`)
+    } catch (error) { record('cases', name, false, error.message) }
+  }
+  // 按模式、线程数及变体检查体元运行结果。
   const check = (mode, variant, backend, threads, { fault = '', views = false, method = 'surface', history = 'full', hapke = false, nodes = 1 } = {}) => {
     const rt = mode === 'voxelrt'
     const mixed = variant.startsWith('mixed')
@@ -1275,6 +1745,7 @@ function voxelChecks() {
     const projectBackend = variant.startsWith('project-')
     const name = `${mode}-${variant}`
     if (caseFilter && !caseFilter.has(name)) return
+    // 未满足预期时中止当前检查并报告原因。
     const assert = (condition, message) => { if (!condition) throw new Error(message) }
     try {
       const actual = runCase({ name, kind: 'scene', mode: rt ? 'eVoxelRT' : 'eVoxelEB', forceMode: true,
@@ -1284,6 +1755,7 @@ function voxelChecks() {
           STREAM_ENGINE_COMPUTE_BACKEND: '',
           STREAM_ENGINE_VOXEL_DIRROT: rotated ? 'rot' : 'legacy',
           STREAM_ENGINE_VOXEL_PATH_CACHE_MB: variant === 'canopy-no-cache' ? '0' : '512' },
+        // 将选定体元变体写入场景、气象和控制配置。
         override(project) {
           const { scene, sensor, control, meteo } = project.configuration
           if (buildings) {
@@ -1298,16 +1770,18 @@ function voxelChecks() {
           Object.assign(sensor, { bands: '560 842 3800 10500', x: 64, y: 64, principalPlane: views, hemisphere: false,
             image: true, temperature: true, process: canopy && !rt, radiationProcess: canopy && !rt, energyProcess: canopy && !rt })
           Object.assign(control, { samples: 4, soilHeatMethod: method, soilInertiaHistory: history,
-            radiationSolver: variant === 'software-retry' || variant === 'project-reject' ? 'accelerated' : 'traditional' })
+            radiationSolver: variant === 'project-accelerated' ? 'accelerated' : 'traditional' })
+          // 原生 CPU 可降级求解器，但不得悄悄丢掉周期边界，后者必须拒绝或换用软件 Vulkan。
+          if (variant === 'project-reject' || variant === 'software-retry') control.periodicTraversalCount = 1
           if (projectBackend) Object.assign(control, { computeBackend: backend === 'cpu' ? 'native-cpu' : backend, cpuThreads: threads })
           const start = canopy && !rt ? 24 : 12
           Object.assign(meteo, { start, end: start + nodes })
         } })
       const log = readFileSync(join(WORK_ROOT, name, 'run.log'), 'utf8')
       if (variant === 'project-reject') {
-        assert(actual.exitCode === 4 && /requires (the )?traditional/i.test(log) && !log.includes('STREAM_ENGINE_BACKEND\t') &&
+        assert(actual.exitCode === 4 && /periodic edges/i.test(log) && !log.includes('STREAM_ENGINE_BACKEND\t') &&
           !actual.products.some(p => /\.tif$/i.test(p.name)), `显式原生请求不应静默改后端：${actual.logTail.slice(-340)}`)
-        record('cases', name, true, '显式原生不支持的求解模式被拒绝，未替换物理或设备')
+        record('cases', name, true, '显式原生不支持周期边界，未替换物理或设备')
         return
       }
       assert([0, 2].includes(actual.exitCode), `退出码 ${actual.exitCode}，见 ${name}/run.log：${actual.logTail.slice(-340)}`)
@@ -1315,6 +1789,10 @@ function voxelChecks() {
       const native = backend === 'cpu' || (!!fault && !mesa)
       assert(report?.implementation === (native ? 'native-cpu' : mesa ? 'vk-cpu' : 'vulkan'), `后端不符：${JSON.stringify(report)}`)
       assert(report.requested === backend && (!native || report.threads === threads), '计算请求或线程预算不符')
+      if (variant === 'project-accelerated') {
+        assert(report.fallback.includes('radiationSolver accelerated -> traditional'), '未标注原生 CPU 求解器降级')
+        assert(log.includes('"radiationSolver":"traditional"'), '未记录实际执行的辐射求解器')
+      }
       if (mesa && fault) assert(report.fallback.includes('native CPU unavailable'), '未记录原生 CPU 限制')
       if (fluid && native) assert(log.includes('fluid=D3Q19'), '未实际执行流场计算')
       if (native && !rt && !canopy && method === 'surface') assert(log.includes(`method=1`) && log.includes(`soilInertiaHistory=${history}`), '未实际执行指定热历史')
@@ -1389,6 +1867,7 @@ function voxelChecks() {
     check(mode, 'parallel', 'cpu', 8)
     // Workbench/server launches the project without command-line backend or thread overrides.
     check(mode, 'project-native', 'cpu', 3)
+    check(mode, 'project-accelerated', 'cpu', 3)
     check(mode, 'project-auto', 'auto', 3, { fault: 'init' })
     check(mode, 'project-reject', 'cpu', 3)
     check(mode, 'gpu', 'gpu', 8)
@@ -1426,6 +1905,7 @@ function voxelChecks() {
       const results = ['cpu', 'gpu'].map((backend) => {
         const name = `${day}-${backend}`
         const actual = runCase({ ...CASES.find((c) => c.name === 'crop'), name, backend, threads: 16,
+          // 根据日期变体选择中性条件等覆盖参数。
           override(project) {
             if (day.endsWith('-neutral')) project.configuration.control.stabilityCorrection = false
             if (sunset) Object.assign(project.configuration.meteo, { start: 38, end: 39 })
@@ -1456,6 +1936,7 @@ function voxelChecks() {
   }
 }
 
+// 按命令行选项分派专项检查或普通动态案例。
 function dynamic() {
   if (args.has('--voxel-checks')) return voxelChecks()
   if (args.has('--facet-checks')) return facetChecks()
@@ -1492,6 +1973,43 @@ function dynamic() {
     collected[entry.name] = actual
     console.log(`     退出码 ${actual.exitCode}，${actual.seconds} s，产品 ${actual.products.length} 个${actual.backend ? `，后端 ${actual.backend}` : ''}`)
     if (staticOnly) continue
+    if (entry.urbanSnow) {
+      try {
+        const dir = join(WORK_ROOT, entry.name, 'output')
+        const urban = readFloatTiff(join(dir, 'urban_components.tif'))
+        const flux = readFloatTiff(join(dir, 'eb_fluxes.tif'))
+        const summary = JSON.parse(readFileSync(join(dir, 'scene_summary.json'), 'utf8'))
+        const n = urban.width * urban.height
+        let count = 0, melted = 0, maxStreet = 0, maxRoof = 0, bad = 0, converged = 0, worst = 0
+        for (let i = 0; i < n; i++) {
+          if (!(urban.data[i] >= 175)) continue
+          count++
+          maxRoof = Math.max(maxRoof, urban.data[i])
+          maxStreet = Math.max(maxStreet, urban.data[4 * n + i], urban.data[5 * n + i])
+          if (entry.meltOff) continue
+          const melt = flux.data[18 * n + i]
+          if (!Number.isFinite(melt) || melt < 0) bad++
+          if (melt > 0) melted++
+          if (flux.data[5 * n + i] === 1) {
+            converged++
+            const balance = flux.data[i] - flux.data[n + i] - flux.data[2 * n + i] - flux.data[3 * n + i] - melt
+            worst = Math.max(worst, Math.abs(balance))
+          }
+        }
+        if (entry.meltOff) {
+          const ok = [0, 2].includes(actual.exitCode) && urban.bands === 8 && flux.bands === 18 && count > 0 &&
+            summary.temperature.iceMelt === false && maxStreet > 273.16
+          record('cases', entry.name, ok, `关闭融雪：街道最高 ${maxStreet} K，通量 ${flux.bands} 波段`)
+          continue
+        }
+        const ok = [0, 2].includes(actual.exitCode) && urban.bands === 8 && flux.bands === 19 && count > 0 && !bad &&
+          melted > 0 && summary.temperature.iceMeltPixels >= melted && maxStreet <= 273.151 && maxRoof > 273.16 &&
+          converged / count >= 0.999 && worst <= 2 && (summary.execution?.energyBalance ?? 'cpu') === entry.backend &&
+          (entry.backend !== 'gpu' || summary.execution.energyBalanceGpuPixels >= count)
+        record('cases', entry.name, ok, `城市 ${count}，融化 ${melted}，非法融热 ${bad}，收敛 ${converged}（最大收支差 ${worst} W/m²），街道/屋顶最高 ${maxStreet}/${maxRoof} K`)
+      } catch (e) { record('cases', entry.name, false, `${e.message} ${actual.logTail.slice(-200)}`) }
+      continue
+    }
     if (entry.raster) {
       // 2026-12-15：三维栅格参数算例不进基线，按自检与跨后端统计判据判定（参照算例须在同次运行中）。
       if (entry.raster.cross && !collected[entry.raster.cross]) { record('cases', entry.name, false, `需要同时运行 ${entry.raster.cross}`); continue }
@@ -1566,7 +2084,7 @@ function dynamic() {
       return
     }
     // 2026-12-15：逐体元土壤水柱算例只做自检与跨后端比较，不写入基线。
-    for (const entry of CASES) if (entry.soilWater || entry.raster) delete collected[entry.name]  // 2026-12-15：三维栅格参数算例同样不进基线
+    for (const entry of CASES) if (entry.soilWater || entry.raster || entry.urbanSnow) delete collected[entry.name]
     const next = {
       version: 1,
       updatedAt: new Date().toISOString(),

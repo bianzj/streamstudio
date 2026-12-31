@@ -233,6 +233,7 @@ namespace {
 ClassTable parseClassTable(const CPLJSONObject& root);
 }
 
+// 从文件读取基础地类表，无法打开时报告输入错误。
 ClassTable loadClassTable(const std::filesystem::path& file)
 {
     CPLJSONDocument document;
@@ -338,6 +339,7 @@ bool mergeClass(CPLJSONObject& root, const CPLJSONObject& item, const CPLJSONObj
 
 }  // namespace
 
+// 先读取基础地类表，再按覆盖文件与内联条目合并参数。
 ClassTable loadClassTable(const std::filesystem::path& file, const ClassTableOverlay& overlay,
                           std::vector<std::string>& warnings, std::vector<std::string>& applied)
 {
@@ -419,6 +421,7 @@ ClassTable loadClassTable(const std::filesystem::path& file, const ClassTableOve
 
 namespace {
 
+// 将合并后的 JSON 转成土壤、大气和各地类的物理参数表。
 ClassTable parseClassTable(const CPLJSONObject& root)
 {
     ClassTable table;
@@ -431,7 +434,10 @@ ClassTable parseClassTable(const CPLJSONObject& root)
     table.soilOptics.brightness = static_cast<float>(number(optics, "brightness", 0.25, "soil.optics"));
     table.soilOptics.latitude = static_cast<float>(number(optics, "latitude", 25, "soil.optics"));
     table.soilOptics.longitude = static_cast<float>(number(optics, "longitude", 45, "soil.optics"));
-    table.defaultSoilMoisture = static_cast<float>(number(soil, "defaultMoisture", 0.25, "soil"));
+    const double defaultMoisture = number(soil, "defaultMoisture", table.defaultSoilMoisture, "soil");
+    if (defaultMoisture < 0.0 || defaultMoisture > 1.0)
+        throw std::runtime_error("地类参数 soil.defaultMoisture 须为 [0,1] 的体积含水量（m³/m³），例如 0.25");
+    table.defaultSoilMoisture = static_cast<float>(defaultMoisture);
     Ground soilGround;
     soilGround = readGround(soil, soilGround, "soil");
     const auto resistanceMethod = soil.GetString("resistance", "sellers");
@@ -439,7 +445,7 @@ ClassTable parseClassTable(const CPLJSONObject& root)
         throw std::runtime_error("地类参数 soil.resistance 须为 sellers（缺省）或 constant");
     soilGround.moistureResistance = resistanceMethod != "constant";
 
-    // 步骤 3：大气成分（CO2 ppm、O2 缺省 380 / 209，单位待核对）、气象参考高度缺省 15 m（2026-12-08 由 10 改为 15，
+    // 步骤 3：大气成分（CO₂ 缺省 380 ppm，O₂ 缺省 209 mmol/mol）、气象参考高度缺省 15 m（2026-12-08 由 10 改为 15，
     //         与 classes.json 和运行配置一致；PixelEB 在配置未写 energy.referenceHeight 时用它）与空气动力学系数缺省值。
     const auto atmosphere = root.GetObj("atmosphere");
     table.co2 = number(atmosphere, "co2", 380, "atmosphere");

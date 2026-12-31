@@ -23,7 +23,7 @@
 //   输出：outImage[bufferId + kBand]，bufferId = waveNum*(y*宽+x)，按像素-波段交错存放。
 // 与其他文件的关系：同族的 rmiss/shadow 为 miss 着色器，closestHit.rchit 填充命中信息；
 //   BSDF 采样、Planck、Emissivity_Hapke 在 ../bsdf.glsl 与 ../functions.glsl。
-//   归档说明：cases/ 是历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // 重要约定：
 //   - 波长单位 μm（读到 > 50 视为 nm，除以 1000）；< 7.5 μm 计太阳反射/透射，
 //     > 2.5 μm 计热发射，2.5–7.5 μm 两项叠加；
@@ -195,8 +195,8 @@ bool DirectLighting(vec3 position, vec3 woWorld, ShadeState sstate, int kDepth)
           }
           if(sstate.typeId == TYPE_SOIL || sstate.typeId == TYPE_BUILDING)
           {
-            // 注意：向阳的土壤/建筑热发射在此被替换为常数 1（调试遗留，下面两行是被注释的原公式），
-            // 而阴影侧仍用正常公式，导致向阳/阴影不一致（疑似问题，待核对）。
+            // 此示例向阳土壤和建筑直接累加常数 1，不使用温度或路径吞吐量。
+            // 阴影分支仍使用 Throughput × Emission_diff × Emissivity_Hapke，两侧公式并不相同。
             Radiance[kBand] += 1;//sstate.position.y;
             // Radiance[kBand] += Throughput[kBand] * Emission_diff(wavelength, thermalMaterials[sstate.thermalId].sunlitTemperature)
             // * Emissivity_Hapke(1, SSA, POROSITY);
@@ -274,8 +274,8 @@ bool DirectLighting(vec3 position, vec3 woWorld, ShadeState sstate, int kDepth)
       }
     }
 
-    // 第二次（scatter）采样：仅第一次采样 pdf 非零时进行。下面循环用 waveSets[kBand] 而非
-    // sensorWaveInds[kBand].value 取波长，与上面 emitter 循环不一致（疑似遗漏，待核对）。
+    // 第二次（scatter）采样：仅第一次采样 pdf 非零时进行。这里直接取 waveSets[kBand]，
+    // 不经 emitter 循环使用的 sensorWaveInds 重映射；非恒等映射时两处可能读到不同波长。
     if(emitterPr != 0.0)
     {
       SampleBSDF(prd.seed, scatterWi, scatterBsdf0, scatterPr);

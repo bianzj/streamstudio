@@ -32,12 +32,14 @@ namespace {
 using fvo::vec3;
 constexpr double kPi = 3.14159265358979323846;
 
+// 兼容微米和纳米输入，判断该波段是否走光学反射路径。
 bool isOpticalWavelength(float wavelength)
 {
     const float nanometers = wavelength <= 2.5f ? wavelength * 1000.0f : wavelength;
     return nanometers <= 2500.0f;
 }
 
+// 将 (0, 50] 范围的波长视作微米并转换为纳米。
 float nanometers(float wavelength)
 {
     return wavelength > 0.0f && wavelength <= 50.0f ? wavelength * 1000.0f : wavelength;
@@ -54,18 +56,26 @@ std::string numberText(float value)
 
 // 双精度三维向量（相机构造在主机上用双精度，与原 JS 一致，最后转 float 交给单源核）。
 struct D3 { double x, y, z; };
+// 按坐标差构造相机或几何点之间的位移。
 D3 operator-(const D3& a, const D3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+// 以标量同步缩放三维坐标。
 D3 operator*(double s, const D3& a) { return {s * a.x, s * a.y, s * a.z}; }
+// 计算两向量的内积，用于投影与长度计算。
 double dot(const D3& a, const D3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+// 以右手叉积构造相机或表面的法向。
 D3 cross(const D3& a, const D3& b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+// 从自内积求三维向量的欧氏模长。
 double length(const D3& a) { return std::sqrt(dot(a, a)); }
+// 将方向单位化，近零或非法模长时使用指定备用方向。
 D3 normalized(const D3& a, const D3& fallback)
 {
     const double l = length(a);
     return l > 1e-9 ? (1.0 / l) * a : fallback;
 }
+// 将双精度相机向量转换为共享视图核使用的单精度向量。
 vec3 toFloat(const D3& a) { return {static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z)}; }
 
+// 把以度为单位的天顶角和方位角转换为世界方向。
 D3 directionFromAngles(double zenithDegrees, double azimuthDegrees)
 {
     const double zenith = (std::isfinite(zenithDegrees) ? zenithDegrees : 0.0) * kPi / 180.0;
@@ -153,6 +163,7 @@ Settings readSettings(const ProjectJson& project, bool energyBalance, const std:
     return settings;
 }
 
+// 校验顶点数量与面元数，并补齐成像所需的场景派生数据。
 void finalizeScene(SceneData& scene)
 {
     if (!scene.vertices || scene.vertices->size() < size_t(scene.facetCount) * 3U)
@@ -177,6 +188,7 @@ namespace {
 
 // Hapke 反照率表取值（下标与权重来自单源核 fvoHapke*Coord / fvoTableIndex；GPU 版在 facet_image.glsl）。
 struct HapkeSamples { float bihemispherical, directionalView, directionalZenith, thermal; };
+// 按基准参数和方向余弦插值 Hapke 表。
 HapkeSamples sampleHapke(const std::vector<float>& table, float base, float muView, float muZenith, float emissivity)
 {
     const int bases = FVO_HAPKE_BASES, mus = FVO_HAPKE_MUS;
@@ -212,6 +224,7 @@ struct ViewCamera {
     float namingVaa{0.0f};
 };
 
+// 根据成像设置与当前视角计算相机几何和投影参数。
 ViewCamera makeCamera(const Settings& settings, const SceneData& scene, const std::array<float, 2>& viewAngle)
 {
     ViewCamera result;
@@ -308,6 +321,7 @@ struct CpuRenderer::Impl {
     std::unique_ptr<histream::raytracing::TriangleBvh> bvh;
 };
 
+// 引用场景并为 CPU 成像建立三角形求交结构，场景需比渲染器存活更久。
 CpuRenderer::CpuRenderer(const SceneData& scene) : m_impl(std::make_unique<Impl>())
 {
     m_impl->scene = &scene;
@@ -325,6 +339,7 @@ CpuRenderer::CpuRenderer(const SceneData& scene) : m_impl(std::make_unique<Impl>
 
 CpuRenderer::~CpuRenderer() = default;
 
+// 按像素发射观测射线，求光学或热红外波段的成像结果。
 std::vector<float> CpuRenderer::render(const RenderInput& input) const
 {
     const SceneData& scene = *m_impl->scene;
@@ -414,6 +429,7 @@ std::vector<float> CpuRenderer::render(const RenderInput& input) const
     return output;
 }
 
+// 沿相机射线求被动微波亮温，使用面元材质与大气信息。
 std::vector<float> CpuRenderer::renderMicrowave(const RenderInput& input, const histream::mw3d::Config& mw) const
 {
     const SceneData& scene = *m_impl->scene;
@@ -629,6 +645,7 @@ std::vector<float> CpuRenderer::renderMicrowave(const RenderInput& input, const 
     return output;
 }
 
+// 沿观测方向计算主动雷达各极化的后向散射。
 std::vector<float> CpuRenderer::renderRadar(const RenderInput& input, const histream::mw3d::RadarConfig& rd) const
 {
     const SceneData& scene = *m_impl->scene;

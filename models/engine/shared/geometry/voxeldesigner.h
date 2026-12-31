@@ -76,8 +76,8 @@ public:
 
 	bool outputPrimMesh(std::string path, PrimMesh mesh);
 
-    // minElevation：最低高程（体元单位）；scene.cpp 用它计算背景平移 bgShift，但本类现役代码
-    // 从不赋值（只在 voxeldesigner.cpp 已注释的 DEM 代码里赋值），故恒为 0（待核对）。
+    // 最低高程（体元单位），参与 scene.cpp 中背景的竖向平移。两个 createPrimObj_Background 重载
+    // 均新建 VoxelDesigner，DEM 由独立函数生成，不改此字段，因此计算 bgShift 时取默认值 0。
     float minElevation{0};
 
 private:

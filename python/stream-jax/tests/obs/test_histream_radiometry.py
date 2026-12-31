@@ -133,18 +133,21 @@ int main(int argc, char** argv)
 """
 
 
+# 在辐射量及导数对照期间启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 按匹配模式截取原生辐射公式。
 def _extract(source, pattern):
     match = re.search(pattern, source, re.M | re.S)
     assert match, pattern
     return match[0]
 
 
+# 准备可切换计算类型的原生参照程序。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     sources = {}
@@ -186,6 +189,7 @@ def native(tmp_path_factory):
                             str(source), "-o", str(binary)], capture_output=True, text=True)
     assert build.returncode == 0, build.stderr
 
+    # 运行指定辐射计算并按行读取结果。
     def calculate(mode, rows, *args):
         inputs = "".join(" ".join(format(v, ".17g") for v in row) + "\n" for row in rows)
         result = subprocess.run([str(binary), mode, *map(str, args)], input=inputs, text=True,
@@ -195,6 +199,7 @@ def native(tmp_path_factory):
     return calculate
 
 
+# 检查前后向雅可比均有限且与差分相符。
 def _assert_jacobian(forward, values, steps, *, rtol=2e-6, atol=1e-8):
     point = jnp.asarray(values, dtype=jnp.float64)
     offsets = jnp.diag(jnp.asarray(steps, dtype=jnp.float64))
@@ -206,6 +211,7 @@ def _assert_jacobian(forward, values, steps, *, rtol=2e-6, atol=1e-8):
         np.testing.assert_allclose(result, finite, rtol=rtol, atol=atol)
 
 
+# 并列求热发射率及长波发射。
 def _longwave(point):
     return jnp.stack((emissivity(point[0], point[1], variant="hs"), emission(*point, variant="hs")))
 
@@ -216,6 +222,7 @@ LONGWAVE = [
 ]
 
 
+# 检查长波发射率和辐射量的原生数值。
 def test_longwave_native_emissivity_and_emission(native):
     points = jnp.asarray(LONGWAVE + [
         [.23, .18, 333.0, 285.0, 0.0], [.06, .015, 307.0, 279.0, 1.0],
@@ -224,22 +231,26 @@ def test_longwave_native_emissivity_and_emission(native):
     np.testing.assert_allclose(jax.vmap(_longwave)(points), native("longwave", points), rtol=3e-7, atol=1e-10)
 
 
+# 核查长波公式光滑区间内的导数。
 @pytest.mark.parametrize("point", LONGWAVE)
 def test_longwave_interior_jacobian(point):
     _assert_jacobian(_longwave, point, [1e-5, 1e-5, 1e-3, 1e-3, 1e-5])
 
 
+# 并列评价普朗克辐射与逆函数亮温。
 def _planck_pair(point):
     wavelength, temperature, radiance = point
     return jnp.stack((planck(temperature, wavelength, variant="hs"),
                       inverse_planck(radiance, wavelength, variant="hs")))
 
 
+# 按参照程序的波长约定整理输入。
 def _native_planck(native, points):
     # JAX exposes nm throughout. The host uses µm for arguments <= 50.
     return native("planck", [(wave / 1000 if wave <= 50 else wave, temp, rad) for wave, temp, rad in points])
 
 
+# 核对热波段主机及着色器的普朗克结果。
 def test_planck_native_host_and_shader_in_thermal_bands(native):
     points = jnp.asarray([
         [2550.0, 289.0, .03], [3600.0, 315.0, .4], [10790.0, 298.0, 8.7],
@@ -251,6 +262,7 @@ def test_planck_native_host_and_shader_in_thermal_bands(native):
     np.testing.assert_allclose(calculated, expected[:, 2:], rtol=2e-6, atol=0)
 
 
+# 检查下限处理和无效辐亮度输入。
 @pytest.mark.parametrize(("dtype", "tolerance"), [(jnp.float64, 8e-8), (jnp.float32, 2e-6)])
 def test_planck_native_host_floors_and_invalid_radiance(native, dtype, tolerance):
     points = np.asarray([
@@ -263,6 +275,7 @@ def test_planck_native_host_floors_and_invalid_radiance(native, dtype, tolerance
     np.testing.assert_allclose(result, expected, rtol=tolerance, atol=0)
 
 
+# 对正逆普朗克公式进行分量扰动。
 @pytest.mark.parametrize("point", [
     [350.0, 275.0, .13], [10100.0, 296.0, 8.8],
     [14000.0, 330.0, -1.0], [10000000.0, .7, 14.0], [.0005, 300.0, .4],
@@ -271,6 +284,7 @@ def test_planck_interior_jacobian(point):
     _assert_jacobian(_planck_pair, point, [min(point[0] / 20, .01), 1e-3, 1e-5])
 
 
+# 核对波段中心和不同直射比例的短波系数。
 def test_band_centers_and_native_shortwave_coefficients(native):
     centers = np.asarray([430.125, 559.5625, 820.0, 2399.375, 3049.5, 10790.25])
     expected_centers = native("center", centers[:, None]).ravel()
@@ -289,6 +303,7 @@ def test_band_centers_and_native_shortwave_coefficients(native):
         np.testing.assert_allclose(result.sum(axis=0), np.asarray([fraction, 1 - fraction]) * 1000, rtol=1e-13, atol=0)
 
 
+# 验证标量光谱系数及其内部雅可比。
 def test_shortwave_scalar_coefficients_and_interior_jacobian(native):
     points = jnp.asarray([
         [1.0, 25.0, .5], [1.0, 0.0, 0.0], [2.0, 0.0, .4], [-1.0, 22.0, .4],
@@ -301,12 +316,14 @@ def test_shortwave_scalar_coefficients_and_interior_jacobian(native):
 
     direct, diffuse = jnp.linspace(.25, 2.0, 2001), jnp.linspace(1.0, .3, 2001)
 
+    # 选取直射和散射序列的边界与内部样本。
     def selected_coefficients(point):
         d, f = incident_shortwave_coefficients(direct.at[440].set(point[0]), diffuse.at[-1].set(point[1]), point[2])
         return jnp.array([d[0], d[440], d[-1], f[0], f[900], f[-1]])
 
     _assert_jacobian(selected_coefficients, [1.4, .51, .65], [1e-5, 1e-5, 1e-5])
 
+# 准备两个版本的查找表及不存在的文件路径。
 @pytest.fixture
 def atmosphere_tables(tmp_path):
     v2 = tmp_path / "v2.csv"
@@ -332,6 +349,7 @@ def atmosphere_tables(tmp_path):
     return {"v1": v1, "v2": v2, "missing": tmp_path / "absent.csv"}
 
 
+# 对同一输入收集大气修正项及传感器产品。
 def _atmosphere_columns(point, enabled, *, lut):
     wave, altitude, zenith, water, visibility, value, sky_temp = point
     settings = dict(lut=lut, enabled=enabled, water_vapor_cm=water, visibility_km=visibility)
@@ -355,6 +373,7 @@ ATMOSPHERE = [
 ]
 
 
+# 检查大气查找表启停及传感器端结果。
 @pytest.mark.parametrize(("table", "model", "aerosol"), [
     ("v2", "midlatitude-summer", "rural"), ("v2", "tropical", "urban"),
     ("v2", "absent", "rural"), ("v1", "midlatitude-summer", "rural"),
@@ -376,6 +395,7 @@ def test_atmosphere_native_lut_and_sensor_products(native, atmosphere_tables, ta
         np.testing.assert_allclose(result, expected, rtol=3e-6, atol=1e-8)
 
 
+# 核查大气插值及订正的局部导数。
 @pytest.mark.parametrize(("point", "enabled"), [
     (ATMOSPHERE[0], True), (ATMOSPHERE[1], True), (ATMOSPHERE[2], True),
     (ATMOSPHERE[3], True), (ATMOSPHERE[2], False),

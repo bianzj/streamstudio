@@ -52,9 +52,12 @@ struct PxSunTopo {
     PX_D azimuth;
 };
 
+// 将弧度转换为太阳位置产品使用的角度。
 PX_FN PX_D pxsun_rad2deg(PX_D radians) { return (PX_D(180.0) / PX_D(PXSUN_PI)) * radians; }
+// 将度数转换成站心三角运算所需的弧度。
 PX_FN PX_D pxsun_deg2rad(PX_D degrees) { return (PX_D(PXSUN_PI) / PX_D(180.0)) * degrees; }
 
+// 按 360° 周期归约方位角，负角度折返至同一周内。
 PX_FN PX_D pxsun_limitDegrees(PX_D degrees)
 {
     PX_D limited;

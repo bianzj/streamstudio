@@ -21,6 +21,7 @@
 // 辐射传输模式（无气象强迫）水面 Cox–Munk 用的风速，m s-1。
 #define WATER_RT_WIND_SPEED 2.0
 
+// 调用面元与体元共用的菲涅耳核，根据入射余弦和折射率求水面反射率。
 float waterDielectricFresnel(float cosIncident, float refractiveIndex)
 {
     return fvoWaterFresnel(cosIncident, refractiveIndex);

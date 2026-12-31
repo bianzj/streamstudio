@@ -28,6 +28,7 @@ def emissivity(rho_tir, tau_tir, *, variant="fe", settings=None):
     return _bounded_emissivity(rho_tir, tau_tir, s)
 
 
+# 由热红外反射率和透射率的余量求发射率并限幅。
 def _bounded_emissivity(rho_tir, tau_tir, s):
     return jnp.clip(1.0 - rho_tir - tau_tir, s["limit.emissivity_min"], s["limit.emissivity_max"])
 

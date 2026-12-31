@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：surface_raster.cpp
-// 功能：2026-12-15：体元引擎三维栅格参数（土壤含水量、LAI、冠层高度）的共用实现，约定见 surface_raster.h。
+// 功能：体元引擎逐列参数（土壤含水量、冠层结构、叶片光学和组分温度）的共用实现，约定见 surface_raster.h。
 // ==========================================================================
 
 #include <nlohmann/json.hpp>  // JSON 头需在 structs.h 定义 N1/N2 宏之前
@@ -107,6 +107,7 @@ struct Transform {
     std::string projection;
 };
 
+// 读取 GDAL 仿射变换并标记是否具有可用的空间参考。
 Transform transformOf(GDALDataset& dataset)
 {
     Transform t;
@@ -161,6 +162,7 @@ float sample(const std::vector<float>& values, int width, int height, double pc,
 }
 
 struct Stats { std::size_t count{}; double minimum{}, mean{}, maximum{}; };
+// 统计有效列的数量、极值和均值。
 Stats statsOf(const std::vector<float>& values)
 {
     Stats s;
@@ -177,6 +179,7 @@ Stats statsOf(const std::vector<float>& values)
     return s;
 }
 
+// 将列统计转成 JSON；没有有效列时不写数值统计。
 Json statsJson(const std::vector<float>& values)
 {
     const auto s = statsOf(values);
@@ -185,6 +188,7 @@ Json statsJson(const std::vector<float>& values)
     return out;
 }
 
+// 导出字段来源等元数据，区分未配置与已配置字段。
 Json fieldJson(const Field& field, const ColumnRaster& raster)
 {
     Json out{{"present", field.present}};
@@ -204,6 +208,7 @@ std::array<Field*, kLeafParameterCount> leafFields(Settings& s)
 {
     return {&s.cab, &s.car, &s.anth, &s.cw, &s.cdm, &s.leafN};
 }
+// 按叶片参数的固定通道顺序提供只读字段视图。
 std::array<const Field*, kLeafParameterCount> leafFields(const Settings& s)
 {
     return {&s.cab, &s.car, &s.anth, &s.cw, &s.cdm, &s.leafN};
@@ -211,10 +216,12 @@ std::array<const Field*, kLeafParameterCount> leafFields(const Settings& s)
 
 // 2026-12-16：组分温度的四个子键（soilSunlit, soilShaded, leafSunlit, leafShaded）与有效范围（K）。
 constexpr double kTemperatureMinimum = 150.0, kTemperatureMaximum = 400.0;
+// 按日照土、阴影土、日照叶、阴影叶顺序提供温度字段。
 std::array<Field*, 4> temperatureFields(Settings& s)
 {
     return {&s.soilSunlit, &s.soilShaded, &s.leafSunlit, &s.leafShaded};
 }
+// 沿用四组分顺序访问温度字段，不重排通道。
 std::array<const Field*, 4> temperatureFields(const Settings& s)
 {
     return {&s.soilSunlit, &s.soilShaded, &s.leafSunlit, &s.leafShaded};
@@ -249,6 +256,7 @@ double betaContinuedFraction(double a, double b, double x, std::size_t* unconver
     if (unconverged) ++*unconverged;
     return h;
 }
+// 求 Beta 分布累积概率，在单位区间两端直接返回边界值。
 double betaCdf(double x, double a, double b, std::size_t* unconverged = nullptr)
 {
     if (!(x > 0.0)) return 0.0;
@@ -260,6 +268,7 @@ double betaCdf(double x, double a, double b, std::size_t* unconverged = nullptr)
 
 } // namespace
 
+// 解析逐列参数配置，空输入保留默认设置并收集解析告警。
 Settings parseSettings(const std::string& json, std::vector<std::string>& warnings)
 {
     Settings settings;
@@ -326,6 +335,7 @@ Settings parseSettings(const std::string& json, std::vector<std::string>& warnin
     return settings;
 }
 
+// 根据水平尺寸和间距建立 X/Z 列网格，负尺寸按零处理。
 ColumnGrid columnGrid(const Background& background, int nx, int nz, float spacing)
 {
     ColumnGrid grid;
@@ -338,6 +348,7 @@ ColumnGrid columnGrid(const Background& background, int nx, int nz, float spacin
     return grid;
 }
 
+// 将常量或栅格输入采样到列网格，缺省字段不分配数据层。
 ColumnRaster loadField(const Field& field, const ColumnGrid& grid, const std::string& label, double minimum, double maximum,
                        std::vector<std::string>& warnings)
 {
@@ -472,6 +483,7 @@ ColumnRaster loadField(const Field& field, const ColumnGrid& grid, const std::st
     return out;
 }
 
+// 按列和时刻取得栅格值；不可用或越界时返回调用方给定的备用值。
 float columnValue(const ColumnRaster& raster, std::size_t column, double time, float fallback)
 {
     if (!raster.valid() || column >= raster.layers.front().size()) return fallback;
@@ -494,12 +506,14 @@ float columnValue(const ColumnRaster& raster, std::size_t column, double time, f
     return fallback;
 }
 
+// 保存告警并同步输出带模块标记的诊断信息。
 void SceneRasters::warn(const std::string& text)
 {
     m_warnings.push_back(text);
     std::cerr << "SURFACE_RASTER\twarning\t" << text << std::endl;
 }
 
+// 解析配置并装配逐列参数场，收集字段载入时的告警。
 std::shared_ptr<SceneRasters> SceneRasters::create(const std::string& json, const Background& background, int nx, int nz,
                                                    float spacing, const std::string& engine)
 {
@@ -598,12 +612,14 @@ std::shared_ptr<SceneRasters> SceneRasters::create(const std::string& json, cons
     return rasters;
 }
 
+// 判断四个温度通道是否至少有一个已载入。
 bool SceneRasters::temperature() const
 {
     for (const auto& raster : m_temperature) if (raster.valid()) return true;
     return false;
 }
 
+// 为每个体元生成日照与阴影温度对，缺失项用负值标记。
 std::vector<float> SceneRasters::componentTemperatures(double time, const std::vector<VoxelLink>& links,
                                                        const std::vector<InstanceLink>& instances,
                                                        const std::vector<MeshLink>& meshes, const std::vector<Canopy>& canopies)
@@ -645,18 +661,21 @@ std::vector<float> SceneRasters::componentTemperatures(double time, const std::v
     return out;
 }
 
+// 检测数组中是否存在至少一个有限样本。
 bool LeafColumn::any() const
 {
     for (const float v : values) if (std::isfinite(v)) return true;
     return false;
 }
 
+// 判断是否有可用的叶片光学栅格。
 bool SceneRasters::leaf() const
 {
     for (const auto& raster : m_leaf) if (raster.valid()) return true;
     return false;
 }
 
+// 按约定的通道顺序提取单列叶片参数。
 LeafColumn SceneRasters::leafColumn(std::size_t column, double time) const
 {
     LeafColumn out;
@@ -664,6 +683,7 @@ LeafColumn SceneRasters::leafColumn(std::size_t column, double time) const
     return out;
 }
 
+// 记录叶片参数实际应用的体元数及变体统计。
 void SceneRasters::recordLeaf(std::size_t voxels, std::size_t variantVoxels, std::size_t variants, std::size_t fallbackVoxels)
 {
     m_leafRecorded = true;
@@ -673,6 +693,7 @@ void SceneRasters::recordLeaf(std::size_t voxels, std::size_t variantVoxels, std
     m_leafFallbackVoxels = fallbackVoxels;
 }
 
+// 将逐列植被参数分配到垂直体元，并保留输入与应用结果供核查。
 void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<VoxelLink>& links,
                                    const std::vector<InstanceLink>& instances, const std::vector<MeshLink>& meshes,
                                    const std::vector<Canopy>& canopies)
@@ -854,6 +875,7 @@ void SceneRasters::applyVegetation(double time, float stepHeight, std::vector<Vo
     }
 }
 
+// 逐体元生成土壤含水量覆盖值；无覆盖时保留负值标记。
 std::vector<float> SceneRasters::soilMoisture(double time, const std::vector<VoxelLink>& links,
                                               const std::vector<InstanceLink>& instances, const std::vector<MeshLink>& meshes,
                                               const std::vector<SoilSet>* soils) const
@@ -863,7 +885,8 @@ std::vector<float> SceneRasters::soilMoisture(double time, const std::vector<Vox
     float saturation = 1.0f;
     if (soils && !meshes.empty() && meshes[0].bioId >= 0 && std::size_t(meshes[0].bioId) < soils->size()) {
         const float value = (*soils)[std::size_t(meshes[0].bioId)].SatWater;
-        saturation = std::clamp(value > 1.0f ? value * 0.01f : value, 0.05f, 1.0f);
+        // 2026-12-08 参数统一：0.05 是 BSM 的短波响应下界，不得抬高土壤的实际饱和上限。
+        saturation = std::clamp(value, 0.0f, 1.0f);
     }
     for (std::size_t i = 0; i < links.size(); ++i) {
         const auto& v = links[i];
@@ -877,6 +900,7 @@ std::vector<float> SceneRasters::soilMoisture(double time, const std::vector<Vox
     return out;
 }
 
+// 导出栅格应用结果；未指定目录或网格为空时跳过。
 void SceneRasters::writeProducts(const std::string& outputDir, double time, const std::vector<float>* voxelSoil, float fallbackSoil,
                                  const std::vector<VoxelLink>& links, const std::vector<InstanceLink>& instances,
                                  const std::vector<MeshLink>& meshes, const std::string& backend) const
@@ -899,9 +923,9 @@ void SceneRasters::writeProducts(const std::string& outputDir, double time, cons
             const float value = voxelSoil && i < voxelSoil->size() ? (*voxelSoil)[i] : -1.0f;
             applied[k] = value >= 0.0f ? value : fallbackSoil;
         }
-        layers.emplace_back("Soil moisture input (raster after resampling; NaN = nodata)", std::move(input));
+        layers.emplace_back("Soil moisture input [m3/m3] (raster after resampling; NaN = nodata)", std::move(input));
         units.push_back("m3/m3");
-        layers.emplace_back("Soil moisture applied to the ground voxel (fallback where nodata)", std::move(applied));
+        layers.emplace_back("Soil moisture applied to the ground voxel [m3/m3] (fallback where nodata)", std::move(applied));
         units.push_back("m3/m3");
     }
     if (vegetation()) {

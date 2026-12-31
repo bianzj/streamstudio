@@ -7,6 +7,7 @@ from ..geotiff import InputError
 from .growth_tasks import _crop_config, _date, _note_all, _path, _write_csv, _write_json
 
 
+# 根据模板和调查数据生成日快照；对象索引失败不影响实况物理状态。
 def _scenes(ctx, cfg, crop_key, rows, predicted, issue, events, previous):
     template = _path(ctx, 'sceneTemplate')
     survey = _path(ctx, 'survey')
@@ -90,6 +91,7 @@ def _scenes(ctx, cfg, crop_key, rows, predicted, issue, events, previous):
     return scenes
 
 
+# 分开生成实况与预测，并将逐日状态和场景索引写入任务输出。
 def crop_twin(ctx):
     from streamgrowth import twin
     from streamgrowth.twin_events import EventPlan

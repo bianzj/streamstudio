@@ -32,10 +32,12 @@ _GIT_FALLBACKS = (
 )
 
 
+# 优先使用 STREAM_TIRT_ROOT，未指定时返回约定的本地目录。
 def default_root():
     return os.environ.get("STREAM_TIRT_ROOT") or DEFAULT_TIRT
 
 
+# 解析真实路径并判断是否位于 TiRT 根目录内，无法确认时返回 None。
 def _inside(path):
     try:
         resolved = Path(path).resolve()
@@ -53,6 +55,7 @@ def _inside(path):
 _busy = False
 
 
+# 只处理文件打开事件，用重入标志避免追踪逻辑再次触发自身。
 def _hook(event, args):
     # 只记录，不抛异常、不改变被审计的操作；_busy 防止钩子内部的文件系统调用再次进入。
     global _busy
@@ -84,6 +87,7 @@ def attach(path=None):
     return _root
 
 
+# 优先从 PATH 查找 Git，再检查已知候选路径。
 def _git():
     found = shutil.which("git")
     if found:
@@ -94,6 +98,7 @@ def _git():
     return None
 
 
+# 只在 Git 命令成功时返回输出，失败时由上层记录未知状态。
 def _git_output(git, *args):
     try:
         result = subprocess.run([git, "--no-optional-locks", "-C", str(_root), *args], capture_output=True,
@@ -158,6 +163,7 @@ def dependencies():
     return sorted(found, key=lambda item: item.as_posix())
 
 
+# 生成包含版本、工作区状态及逐文件依赖摘要的参考文件头。
 def header_lines(tirt=None):
     files = dependencies()
     git = _git()

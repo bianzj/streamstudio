@@ -16,6 +16,7 @@ from pathlib import Path
 from ..geotiff import InputError
 
 
+# 按显式目录、环境变量和本地构建目录的顺序查找引擎数据。
 def _data_dir(ctx_value, project: Path):
     candidates = [ctx_value, os.environ.get("STREAM_ENGINE_DATA")]
     here = Path(__file__).resolve()
@@ -27,6 +28,7 @@ def _data_dir(ctx_value, project: Path):
     return None
 
 
+# 从工程配置启动 StreamJAX，并记录设备、元数据与产品路径。
 def stream_project(ctx):
     p = ctx.parameters
     project = Path(str(p["project"]))

@@ -32,6 +32,7 @@ class SolarBins(NamedTuple):
     windows: SpectralWindows | None = None
 
 
+# 按窗口存放直射法向量、水平散射量和参与计算的掩码。
 class FacetWindowIrradiance(NamedTuple):
     direct_normal: jnp.ndarray
     diffuse_horizontal: jnp.ndarray
@@ -62,6 +63,7 @@ def bin_spectrum(spectrum, *, width=None, variant="st", settings=None):
     return _sums(spectrum, width, first_nm, windows) / (last - first)
 
 
+# 构造像元光谱网格并返回窗口边界。
 def _grid(width, s):
     first_nm = index(s["param.spectral.first_nm"])
     last_nm = index(s["param.spectral.last_nm"])
@@ -75,6 +77,7 @@ def _grid(width, s):
     return first_nm, width, length, SpectralWindows(edges)
 
 
+# 将输入光谱整理为网格可用的数值序列。
 def _spectrum(values, length):
     values = jnp.asarray(values)
     if not values.ndim or values.shape[-1] != length:
@@ -82,6 +85,7 @@ def _spectrum(values, length):
     return values
 
 
+# 用相邻偏移量生成每个窗口的起止索引。
 def _ranges(first_nm, windows):
     offsets = jnp.asarray(windows.edges_nm) - first_nm
     return offsets[:-1], offsets[1:]
@@ -105,6 +109,7 @@ def _sums(values, width, first_nm, windows):
     return jnp.concatenate((regular[..., :group], par, remainder, regular[..., group + 1:]), axis=-1)
 
 
+# 按像元谱窗累计直散辐射、光子量及宽波段总量。
 def _spectral_bins_st(direct, diffuse, first_nm, width, length, windows, s):
     first, last = _ranges(first_nm, windows)
     wavelengths = jnp.arange(first_nm, first_nm + length)
@@ -120,6 +125,7 @@ def _spectral_bins_st(direct, diffuse, first_nm, width, length, windows, s):
     return SolarBins(first, last, direct, diffuse, photon, direct.sum(axis=-1), diffuse.sum(axis=-1), windows)
 
 
+# 面元相邻谱窗共用端点，网格长度包含末端波长。
 def _grid_fe(width, s):
     first_nm = index(s["param.spectral.first_nm"])
     last_nm = index(s["param.spectral.last_nm"])
@@ -146,6 +152,7 @@ def _trapezoidal_windows(values, first, last):
     return jnp.moveaxis(totals, 0, -1)
 
 
+# 在面元共享端点网格上汇总直散谱和光子量。
 def _spectral_bins_fe(direct, diffuse, width, s):
     first_nm, length, windows = _grid_fe(width, s)
     direct, diffuse = jnp.broadcast_arrays(_spectrum(direct, length), _spectrum(diffuse, length))

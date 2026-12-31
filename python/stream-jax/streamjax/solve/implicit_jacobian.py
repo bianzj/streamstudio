@@ -77,12 +77,14 @@ def coupled_implicit_jacobian(graph, batches, sunlit_fraction, sky, *, soil_colu
             missing |= jnp.any(jnp.asarray(batch.shaded.soil_method) == 2)
             conductivity_valid &= ~missing
 
+    # 求双状态耦合解并返回按日照份额合成的诊断。
     def solve(records, **kwargs):
         result = couple(graph, records, fraction, sky, leaf_method=leaf_method, mode=mode, settings=s, **kwargs)
         return _records(result.sunlit, result.shaded, fraction), result
 
     dtype = jnp.result_type(fraction, jnp.asarray(sky), 1.0)
     if mode == "exact":
+        # 将物理量作为求导目标，同时保留原值与收敛状态。
         def evaluate(log_scales):
             scaled = _scale_batches(batches, columns, jnp.exp(log_scales), s)
             values, result = solve(scaled, initial_temperature=initial_temperature,
@@ -98,6 +100,7 @@ def coupled_implicit_jacobian(graph, batches, sunlit_fraction, sky, *, soil_colu
         h = jnp.clip(h, s["limit.sensitivity_relative_step_min"], s["limit.sensitivity_relative_step_max"])
         steps = s["control.sensitivity_iterations"] if iterations is None else iterations
 
+        # 构造参数扰动所需的附加输入。
         def perturb(scale):
             extra, _ = solve(_scale_batches(batches, columns, scale, s),
                              initial_temperature=baseline.temperature, initial_radiosity=baseline.radiation.radiosity,
@@ -116,6 +119,7 @@ def coupled_implicit_jacobian(graph, batches, sunlit_fraction, sky, *, soil_colu
     return CoupledJacobian(values, jnp.where(valid[:, None, None, None], dlog, jnp.nan), valid, converged)
 
 
+# 按指定参数对各算例批次施加缩放。
 def _scale_batches(batches, columns, scale, s):
     result = []
     for batch, pair in zip(batches, columns):
@@ -125,6 +129,7 @@ def _scale_batches(batches, columns, scale, s):
     return tuple(result)
 
 
+# 按物理类型选取应缩放的输入，其他字段不动。
 def _scale_batch_record(case, soil, scale, s):
     if isinstance(case, LeafFacet):
         params = case.params.replace(vcmax25=case.params.vcmax25 * scale[0],
@@ -168,10 +173,12 @@ def implicit_jacobian(sunlit, shaded, sunlit_fraction, *, leaf_method=None, soil
     return _implicit_jacobian_fe(sunlit, shaded, sunlit_fraction, leaf_method, soil_method, soil_columns, s)
 
 
+# 合并灵敏度列并附上原始输出和收敛诊断。
 def _implicit_jacobian_fe(sunlit, shaded, sunlit_fraction, leaf_method, soil_method, soil_columns, s):
     is_leaf = isinstance(sunlit, LeafFacet)
     fraction = jnp.asarray(sunlit_fraction)
 
+    # 同步返回待求导量和不参与求导的诊断。
     def evaluate(log_scale):
         multiplier = jnp.exp(log_scale)
         if is_leaf:
@@ -192,7 +199,9 @@ def _implicit_jacobian_fe(sunlit, shaded, sunlit_fraction, leaf_method, soil_met
     return LocalJacobian(values, jnp.concatenate(columns, axis=0), converged)
 
 
+# 按固定顺序堆叠混合后的通量等结果。
 def _records(lit, shade, fraction):
+    # 用受光份额加权两种光照状态。
     def mix(sun_value, shade_value):
         return fraction * sun_value + (1.0 - fraction) * shade_value
 
@@ -207,12 +216,14 @@ def _records(lit, shade, fraction):
     ), axis=-1)
 
 
+# 替换叶参数后用精确模式求叶面通量。
 def _leaf_fe(facet, multiplier, method, s):
     params = facet.params.replace(vcmax25=facet.params.vcmax25 * multiplier[0],
                                  ball_berry_slope=facet.params.ball_berry_slope * multiplier[1])
     return leaf_flux(facet._replace(params=params), method=method, mode="exact", settings=s)
 
 
+# 用精确模式求当前地面算例。
 def _ground_fe(env, multiplier, method, soil, s):
     env = env._replace(surface_resistance=env.surface_resistance * multiplier[0], soil_method=method)
     if method == 1:
@@ -225,12 +236,14 @@ def _ground_fe(env, multiplier, method, soil, s):
     return ground(env, mode="exact", settings=s)
 
 
+# 并行计算各侧土柱的线性响应。
 def _column_response(soil, multiplier, s):
     previous = jnp.asarray(soil.previous)
     per_side_history = jnp.broadcast_to(previous, (2, previous.shape[-1]))
     args = (soil.bottom_temperature, soil.conductivity * multiplier, soil.volumetric_capacity, soil.dt)
     per_side_properties = tuple(jnp.broadcast_to(x, (2,)) for x in args)
 
+    # 取土柱通量斜率和零表温处的截距。
     def evaluate(history, bottom, conductivity, capacity, dt):
         soil_response = column(history, bottom, conductivity, capacity, dt, settings=s)
         return soil_response.flux_slope(), soil_response.flux(0.0)

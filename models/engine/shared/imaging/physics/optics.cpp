@@ -24,6 +24,7 @@
 namespace stream {
 namespace {
 
+// 将文件系统路径转换成诊断消息使用的字符串。
 std::string displayPath(const std::filesystem::path& path)
 {
     const auto text = path.u8string();
@@ -68,6 +69,7 @@ std::vector<float> interpolateAnchors(const std::vector<std::pair<double, double
 
 }  // namespace
 
+// 从光学系数文件读取叶片与土壤模型使用的采样表。
 OptCoeff readOptCoeff(const std::filesystem::path& file)
 {
     std::ifstream input(file);
@@ -133,6 +135,7 @@ OptCoeff extendOptCoeffToOpticalGrid(const OptCoeff& base)
     return ext;
 }
 
+// 根据土壤光谱基和水分条件计算 BSM 反射率。
 void bsm(const OptCoeff& coeff, const SoilOptics& soil, float moisture, std::vector<float>& reflectance)
 {
     const float B = soil.brightness;
@@ -148,6 +151,7 @@ void bsm(const OptCoeff& coeff, const SoilOptics& soil, float moisture, std::vec
     }
 }
 
+// 按非植被地物类型选择内置反射谱并映射到光学网格。
 std::vector<float> builtinSurfaceSpectrum(SurfaceSpectrumKind kind, float scale)
 {
     std::vector<std::pair<double, double>> anchors;
@@ -207,11 +211,13 @@ std::vector<float> builtinSurfaceSpectrum(SurfaceSpectrumKind kind, float scale)
     return spectrum;
 }
 
+// 把原始波长和反射率对重采样到统一的光学波长轴。
 std::vector<float> resampleSpectrumToOpticalGrid(const std::vector<std::pair<double, double>>& points)
 {
     return interpolateAnchors(points);
 }
 
+// 读取外部反射谱并整理成模型的波长采样序列。
 std::vector<float> readReflectanceSpectrumFile(const std::filesystem::path& file)
 {
     std::ifstream input(file);

@@ -23,6 +23,7 @@
 
 using namespace stream;
 
+// 将位级比较、差异统计和参考指纹封装在测试程序内。
 namespace {
 
 int failures = 0;
@@ -30,12 +31,14 @@ int reported = 0;
 // CPU 侧输出的指纹（原实现删除、改调单源核后，仍按删除前记录的指纹核对，见 reference_record.h）。
 stream_check::Reference reference("pixel_kernel_check");
 
+// 两个 NaN 视为相同，其余结果按双精度位型比较。
 bool same(double a, double b)
 {
     if (std::isnan(a) && std::isnan(b)) return true;
     return std::memcmp(&a, &b, sizeof(double)) == 0;
 }
 
+// 写入基准值指纹并统计差异，仅打印最早的二十项。
 void check(const char* what, double expected, double actual, int sample)
 {
     reference.observe(what, expected);
@@ -44,6 +47,7 @@ void check(const char* what, double expected, double actual, int sample)
     if (reported++ < 20) std::printf("MISMATCH %s sample %d: expected %.17g got %.17g\n", what, sample, expected, actual);
 }
 
+// 将函数值和每个导数分量分别作为独立的具名比较项。
 void checkAd(const char* what, const Ad& expected, const Ad& actual, int sample)
 {
     check(what, expected.v, actual.v, sample);
@@ -55,12 +59,14 @@ void checkAd(const char* what, const Ad& expected, const Ad& actual, int sample)
 
 }  // namespace
 
+// 按参考模式确定样本数，再用固定随机序列对照像元核及其导数。
 int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // 崩溃时也能看到已打印的内容
     const int samples = reference.samples(argc > 1 ? std::atoi(argv[1]) : 200000);
     std::mt19937_64 rng(20261211);
     std::uniform_real_distribution<double> unit(0.0, 1.0);
+    // 从给定区间抽样，沿用固定种子的生成器使两侧获得相同输入。
     const auto pick = [&](double lo, double hi) { return lo + (hi - lo) * unit(rng); };
     for (int s = 0; s < samples; ++s) {
         // 输入：含边界（LAI = 0、热点 0、太阳在地平线以下、天底观测、方位 0/180）。

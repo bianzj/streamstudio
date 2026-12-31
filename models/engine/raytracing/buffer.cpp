@@ -22,7 +22,7 @@
 
 // 作用：创建 RayTracing 所需的全部 GPU 缓冲，并构建加速结构。输入：raytracingio 中已准备好的 CPU 数据；
 // 输出：写入各 m_pBuffer* 句柄；每个缓冲用独立命令缓冲提交并等待完成。
-// 返回值：恒为 false，调用方 Raytracing::create 忽略它（返回约定待核对）。
+// 正常完成也返回 false；Raytracing::create 不据此判断失败，各缓冲的创建结果由 checkedBuffer 检查。
 bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
 
     ///--------------------------------------------------------------------
@@ -143,8 +143,8 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
     ///--------------------------------------------------------------------
     ///  geometry properties
     ///--------------------------------------------------------------------
-    // 步骤 8：传感器与光源参数（uniform buffer）。同时具备 DEVICE_LOCAL 与 HOST_COHERENT，
-    // 便于之后由主机直接更新（待核对）。
+    // 步骤 8：传感器和光源的 uniform buffer 请求 DEVICE_LOCAL 与 HOST_COHERENT 内存。
+    // 两个缓冲还带 TRANSFER_DST 用途，供共享 geometry.cpp 通过 vkCmdUpdateBuffer 更新。
     VkCommandBuffer cmdBufSensor = cmdGen.createCommandBuffer();
     raytracingio->m_pBufferSensor = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufSensor, sizeof(SensorMatrix), &raytracingio->sensor,
                                                                             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "raytracing/buffer.cpp:148"));
@@ -162,8 +162,8 @@ bool Buffer::createBuffer(std::shared_ptr<RaytracingIO> &raytracingio) {
     ///--------------------------------------------------------------------
     ///  Virtual Sceen properties
     ///--------------------------------------------------------------------
-    // 步骤 9：输出图像存储缓冲，元素数由图像宽高与波段数 n_wave 决定（checkedOutputImageElements
-    //  负责检查是否超出设备限制，待核对），初值为 0，结果由 raytracing.cpp 读回。
+    // 步骤 9：checkedOutputImageElements 校验宽、高、波段数为正，且基础图像字节数不超过 maxStorageBufferRange。
+    // 该检查不含后加的计数器和自适应辅助平面；整个缓冲以零初始化，由 raytracing.cpp 读回。
     VkCommandBuffer cmdBufStorage = cmdGen.createCommandBuffer();
     const size_t outputSize = checkedOutputImageElements(raytracingio->m_physicalDevice, raytracingio->imageSize.x, raytracingio->imageSize.y, raytracingio->n_wave);
     // 末尾多 1 个 float：offline.rgen 丢弃非有限样本的计数器（原子加；主机读回后报警），初值 0。

@@ -52,6 +52,7 @@ std::string trim(const std::string& text)
     return text.substr(a, b - a);
 }
 
+// 只在引号外拆分字段，将引号内连续两个双引号还原为一个。
 std::vector<std::string> splitLine(const std::string& line, char delimiter)
 {
     std::vector<std::string> fields;
@@ -67,6 +68,7 @@ std::vector<std::string> splitLine(const std::string& line, char delimiter)
     return fields;
 }
 
+// 按行读取站点 CSV，移除首行 UTF-8 BOM 与 Windows 行尾的回车。
 std::vector<std::string> readLines(const fs::path& file)
 {
     std::ifstream stream(file, std::ios::binary);
@@ -101,6 +103,7 @@ bool parseTime(const std::string& text, const std::string& format, double offset
     if (format == "yyyymmddhh" || format == "yyyymmddhhmm") {
         const size_t digits = format == "yyyymmddhh" ? 10 : 12;
         if (text.size() != digits || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; })) return false;
+        // 从紧凑时间戳中按固定位置和位数提取日期或时刻分量。
         const auto part = [&](size_t at, size_t n) { return std::atoi(text.substr(at, n).c_str()); };
         const UtcTime time{part(0, 4), part(4, 2), part(6, 2), part(8, 2), digits == 12 ? part(10, 2) : 0, 0};
         if (!validCivilTime(time)) return false;
@@ -207,6 +210,7 @@ StationSource::StationSource(const ForcingMetadata& metadata, const std::vector<
         }
         if (header.empty()) throw std::runtime_error("气象站 CSV 没有表头行：" + utf8FromPath(path));
         for (const auto& name : header) if (std::find(allHeaders.begin(), allHeaders.end(), name) == allHeaders.end()) allHeaders.push_back(name);
+        // 以表头名称定位列；名称为空或未找到时用 -1 标记。
         const auto column = [&](const std::string& name) -> int {
             if (name.empty()) return -1;
             const auto found = std::find(header.begin(), header.end(), name);
@@ -263,6 +267,7 @@ StationSource::StationSource(const ForcingMetadata& metadata, const std::vector<
             }
             Station& station = stations_[position->second];
             Pending& known2 = pending[id];
+            // 检查列是否存在且非空，再把站点字段解析为数值。
             const auto number = [&](int col, double& out) {
                 if (col < 0 || static_cast<int>(fields.size()) <= col || fields[col].empty()) return false;
                 char* end = nullptr;

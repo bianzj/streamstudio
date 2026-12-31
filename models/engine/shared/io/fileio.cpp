@@ -15,7 +15,7 @@
 // 与其他文件：fileio.h 声明类；structs.h / structs_cg.h 定义各 Xml 与 GPU 结构；xmlexamples.h 提供缺省工程；
 //       radiation_spectrum.h 提供入射光谱读取与归一化；shortwave_split.h 提供直射/散射模式解析；
 //       myfunction.h 提供字符串拆分工具。
-// 约定：角度均为度（VZA/VAA 观测天顶/方位角，SZA/SAA 太阳天顶/方位角）；长度 m；波长 nm（待核对）；
+// 约定：观测角 VZA/VAA 与太阳角 SZA/SAA 用度，场景长度用 m；readMeteo 的波长网格用 nm；
 //       时间 t 为儒略日（DOY）加日内小数；必填节点缺失多数会直接解引用空指针（见各函数说明）。
 // 注意：只读取 XML，不做物理合理性的完整校验；多数可选字段缺省时保持旧工程行为。
 // ==========================================================================
@@ -31,6 +31,7 @@
 #include <limits>
 #include <sstream>
 #include "fileio.h"
+#include "soil_moisture_input.h"
 #include "../compute/observation_time.h"
 #include "../physics/radiation_spectrum.h"
 #include "../physics/shortwave_split.h"
@@ -94,10 +95,43 @@ TiXmlElement* requiredChildElement(TiXmlNode* parent, const char* name, const ch
     return element;
 }
 } // namespace
+
+// 一个 XML 只在导入时校验一次。仅旧材料及光谱允许百分数，不改变文件本身。
+bool FileIO::importSoilMoistureXml(TiXmlElement& root)
+{
+    namespace sm = stream_engine::soil_input;
+    const bool legacy = sm::legacy(root.Attribute("soilMoistureUnit"));
+    bool changed = false;
+    std::vector<TiXmlElement*> pending{&root};
+    while (!pending.empty()) {
+        auto* parent = pending.back();
+        pending.pop_back();
+        const std::string type = parent->Value();
+        for (auto* child = parent->FirstChildElement(); child; child = child->NextSiblingElement()) {
+            pending.push_back(child);
+            const std::string key = child->Value();
+            const bool material = (type == "soilSet" && (key == "SMC" || key == "Satwater")) ||
+                                  (type == "spectral" && key == "SMC");
+            if (!material && !(type == "Meteorology" && key == "SatWater")) continue;
+            const std::string path = type + '.' + key;
+            const double raw = sm::parse(child->GetText() ? child->GetText() : "", path);
+            const double fraction = sm::fraction(raw, legacy && material, path);
+            if (raw == fraction) continue;
+            std::ostringstream text;
+            text.precision(std::numeric_limits<double>::max_digits10);
+            text << fraction;
+            child->FirstChild()->SetValue(text.str().c_str());
+            changed = true;
+        }
+    }
+    if (changed) root.SetAttribute("soilMoistureUnit", "m3/m3");
+    return changed;
+}
+
 // 模块：工程 XML 总入口 readXml。
 // 输入：Path 为工程 XML 路径（空串表示使用内置示例工程）；mode 为运行模式。
 // 输出：按模式填充 m_pRaytracingXml / m_pVoxelebXml / m_pVoxelrtXml，并设置 m_inputDirectory。
-// 说明：各子节点由 readXxxXML 逐个解析；FacetRT/FacetEB 等其它模式不在此函数处理（待核对）。
+// 本入口解析 RayTracing、VoxelEB 和 VoxelRT 的 XML；面元工程由 runFacetRTCore / runFacetEBCore 另行读取。
 // 返回：成功 true；根节点缺失返回 false；文件无法加载时直接 exit(1)。
 bool FileIO::readXml(std::string Path, Mode mode) {
     m_mode = mode;
@@ -134,6 +168,7 @@ bool FileIO::readXml(std::string Path, Mode mode) {
         std::cerr << "could not find root element in xml: " << Path << std::endl;
         return false;
     }
+    importSoilMoistureXml(*RootElement);
 
     // 步骤 4：按模式分别解析各一级节点（Control/Geometry/Atmosphere/Attribute/Scene/Meteorology）。
     // 各模式需要的节点不同：RayTracing 无 Canopy/Property/Meteorology；VoxelRT 无 Meteorology；
@@ -414,7 +449,7 @@ std::vector<PropertyXml> FileIO::readPropertyXML(TiXmlNode *node, Mode mode) {
 //            continue;
         }
         // 分支：土壤/地表热参数 <soilSet>（生成 Type::SOIL 的 PropertyXml）。
-        // 名称 "soil" 会被改写为 "soilset"，与场景中引用的背景/材质名称约定一致（待核对）。
+        // 此处仅将材质名 "soil" 改为 "soilset"；readSceneXML 另将背景名 "soilSet" 归一为 "soilset"。
         if (sonExists("soilSet", Node)){
             PropertyXml propertyXml2;
             TiXmlElement* soilNode = Node->FirstChildElement("soilSet");
@@ -607,13 +642,13 @@ std::vector<SpectralXml> FileIO::readSpectralXML(TiXmlNode *node, Mode mode) {
             spectralXml.transmittance = {parseCurve("transmittance")};
 //红外波段只取一个值
 
-            // BSM 土壤光谱模型参数：缺省值 SMC=25、BSMBrightness=0.25（2026-12-08 参数统一，原 0.5）、BSMlat=25、BSMlon=45。
+            // BSM 土壤光谱模型参数：缺省 SMC=0.25 m³/m³、BSMBrightness=0.25、BSMlat=25、BSMlon=45。
             const auto bsmValue = [Node](const char* name, float fallback) {
                 TiXmlElement* value = Node->FirstChildElement(name);
                 return value && value->GetText() ? stof(value->GetText()) : fallback;
             };
             spectralXml.bsm = {
-                    bsmValue("SMC", 25.0f),
+                    bsmValue("SMC", 0.25f),
                     bsmValue("BSMBrightness", 0.25f),
                     bsmValue("BSMlat", 25.0f),
                     bsmValue("BSMlon", 45.0f)
@@ -635,7 +670,7 @@ std::vector<SpectralXml> FileIO::readSpectralXML(TiXmlNode *node, Mode mode) {
 }
 
 // 模块：解析 <Attribute>/<Thermal>/<thermal>（各模式共用的表面温度）。
-// 输出：每个条目的名称与 sunlitTemperature / shadedTemperature（光照面/阴影面温度，单位待核对，疑为 K）。
+// 输出：条目名和日照、阴影表面温度（K）；数值直接解析，供后续 Planck 热发射计算使用。
 // 节点缺失时返回空数组；数值非法只打印错误。
 std::vector<ThermalXml> FileIO::readThermalXML(TiXmlNode *node, Mode mode) {
     std::vector<ThermalXml> thermalXmls;
@@ -842,7 +877,7 @@ SensorXml FileIO::readSensorXML(TiXmlNode *node, Mode mode){
     //        temp.pixelResolutionX = std::stof(pEle->FirstChildElement("pixelResolutionX")->GetText());
     //        temp.pixelResolutionY = std::stof(pEle->FirstChildElement("pixelResolutionY")->GetText());
 
-            // 多光谱波段：controlBand 为逗号分隔的波长列表（单位待核对）。
+            // controlBand 约定以 nm 给出波长；这里只按逗号拆分为浮点数，不转换单位。
             const char *controlBandText = elementText(pEle, "controlBand");
             if (controlBandText != nullptr) {
                 sensorxml.waves = myFunction::mySplitFloat(controlBandText, ",");
@@ -953,7 +988,7 @@ SensorXml FileIO::readSensorXML(TiXmlNode *node, Mode mode){
                     const int isHemisphere = readInt(subEle, "enabled", 0);
                     const int hemiAngleNum = readInt(subEle, "angleNum", 0);
                     if (isHemisphere == 1 && hemiAngleNum > 0){
-                        // 算法（待核对）：theta0 为当前环外缘天顶角，r=2sin(theta/2) 是等面积投影下的半径；
+                        // theta0 是当前环外缘天顶角（弧度），r=2sin(theta/2) 为等面积投影半径；
                         // 环宽取 r0·sqrt(pi/k0)，内环方向数 k1 按面积比 (r1/r0)^2 缩小；
                         // 每环取中间天顶角 theta、方位角在 [0,360) 内均分（起点为半个间隔），最多 10 环；
                         // k1<=0 时补一个天顶方向 (0,0) 并结束。
@@ -2019,7 +2054,7 @@ SceneXml FileIO::readSceneXML(TiXmlNode *sceneNode, Mode mode) {
 // 模块：读取 definedDir/defined/optipar.txt（PROSPECT/Fluspect 的光学常数表）。
 // 输入：当前模式的 Xml 对象中的 definedDir；输出：definedio->m_fluspectCoeff 的各列系数。
 // 说明：列顺序为 0 波长 wl、1 折射率 nr、2 kab、3 kca、4 ks、5 kw、6 kdm、7 phiI、8 phiII、
-// 9-12 类胡萝卜素相关系数（kcaV/kcaZ/kcant/kcaV2）、13 phi、14-16 gsv1-3、17 nw（待核对）。
+// 9–12 为 KcaV、KcaZ、Kant（花青素吸收，存入 kcant_）、KcaV2；13 phi、14–16 GSV1–3、17 nw。
 void FileIO::readDefined(std::shared_ptr<DefinedIO> & definedio) {
 
     if (m_mode == Mode::eRaytracing){
@@ -2308,7 +2343,7 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
         TlEsun += temp2 * step;
     }
     // 步骤 8：长波不区分份额：直射+散射积分之和除以 1000 作为归一化因子，
-    // 使长波段两项积分之和等于 1000（与短波系数同一缩放，待核对）；积分非正则抛异常。
+    // 使长波两项的梯形积分之和为 1000；短波则按直散份额分别归一化。长波归一因子非有限或非正时抛异常。
     tltot = (TlEsky + TlEsun) * 0.001;
     if (!std::isfinite(tltot) || tltot <= 0.0f) {
         throw std::runtime_error("Incident longwave spectrum has no finite positive integral");
@@ -2463,6 +2498,7 @@ void FileIO::readMeteo(std::shared_ptr<DefinedIO> &defineio,int & n_node,
 
 //}
 
+// 根据观测时刻和输出参数生成 TIFF 文件名，沿用日内分钟的进位规则。
 std::string FileIO::observationTiffName(const Angle& angle, float t, const std::string& modelSuffix, int positionIndex)
 {
     std::ostringstream vzaText;

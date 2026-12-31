@@ -81,34 +81,44 @@ std::string nativePath(const fs::path& path)
 // 所有 nc_* 返回码在此处理：打开失败抛 runtime_error（提示 GRIB 需先转换）。
 class NcFile {
 public:
+    // 以只读方式打开 NetCDF，记录原路径，便于后续错误定位。
     explicit NcFile(const fs::path& path) : path_(path)
     {
         const int status = nc_open(nativePath(path).c_str(), NC_NOWRITE, &id_);
         if (status != NC_NOERR)
             throw std::runtime_error("无法打开 ERA5 NetCDF（" + std::string(nc_strerror(status)) + "；GRIB 请先转换为 NetCDF）：" + utf8FromPath(path));
     }
+    // 只关闭成功打开的文件，避免把无效句柄交给 NetCDF。
     ~NcFile() { if (id_ >= 0) nc_close(id_); }
+    // 文件句柄独占；禁止拷贝构造以免重复关闭。
     NcFile(const NcFile&) = delete;
+    // 禁止用其他文件对象覆盖当前持有的句柄。
     NcFile& operator=(const NcFile&) = delete;
+    // 返回借用的文件编号，所有权仍在本对象。
     int id() const { return id_; }
+    // 返回打开文件时记录的路径，用于诊断消息。
     const fs::path& path() const { return path_; }
 
+    // 查找指定名称对应的变量编号，未命中时返回负值。
     int variable(const char* name) const
     {
         int varid = -1;
         return nc_inq_varid(id_, name, &varid) == NC_NOERR ? varid : -1;
     }
+    // 按候选名的给定顺序匹配变量，优先采用首个存在的别名。
     template <size_t N>
     int firstVariable(const char* const (&names)[N]) const
     {
         for (const char* name : names) if (int varid = variable(name); varid >= 0) return varid;
         return -1;
     }
+    // 按元数据中的名称顺序定位首个存在的 NetCDF 变量。
     int firstVariable(const std::vector<std::string>& names) const
     {
         for (const auto& name : names) if (int varid = variable(name.c_str()); varid >= 0) return varid;
         return -1;
     }
+    // 枚举当前文件的变量名，以检查强迫映射是否有可用数据源。
     std::vector<std::string> allVariableNames() const
     {
         std::vector<std::string> names;
@@ -121,6 +131,7 @@ public:
         }
         return names;
     }
+    // 由变量各维长度确定总元素数，将整个变量读取为连续数组。
     std::vector<double> readAll(int varid) const
     {
         int dimensions = 0;
@@ -138,10 +149,12 @@ public:
             throw std::runtime_error("读取 ERA5 坐标失败：" + utf8FromPath(path_));
         return values;
     }
+    // 读取文本属性并区分字符数组和字符串类型，供时间单位等字段解析。
     std::string textAttribute(int varid, const char* name) const
     {
         nc_type type = NC_NAT;
         size_t length = 0;
+        // 记录失败的时间属性名和文件路径，区分同一数据包中的不同来源。
         const auto attrError = [&] { return std::runtime_error("读取 NetCDF 时间属性 " + std::string(name) + " 失败：" + utf8FromPath(path_)); };
         const int status = nc_inq_att(id_, varid, name, &type, &length);
         if (status == NC_ENOTATT) return "";
@@ -159,10 +172,12 @@ public:
         while (!text.empty() && text.back() == '\0') text.pop_back();
         return text;
     }
+    // 将数值属性读入 double；返回值表示 NetCDF 调用是否成功。
     bool numberAttribute(int varid, const char* name, double& value) const
     {
         return nc_get_att_double(id_, varid, name, &value) == NC_NOERR;
     }
+    // 用维度编号取得名称，供坐标轴与变量布局匹配。
     std::string dimensionName(int dim) const
     {
         char name[NC_MAX_NAME + 1] = {};
@@ -216,6 +231,7 @@ Axis regularAxis(const std::vector<double>& values, const std::string& label, co
     return axis;
 }
 
+// 比较轴长度、起点与步长，容许坐标元数据的微小舍入误差。
 bool sameAxis(const Axis& a, const Axis& b) { return a.count == b.count && std::abs(a.first - b.first) < 1e-6 && std::abs(a.step - b.step) < 1e-6; }
 
 // 模块：单个 NetCDF 文件的扫描结果（坐标轴、时间序列、包含的目标变量）。
@@ -382,6 +398,7 @@ void readFrame(const NcFile& file, const Layout& layout, size_t timeIndex, int r
     }
 }
 
+// 将系统时钟转换成数据包索引使用的 UTC 时间文本。
 std::string isoNow()
 {
     const auto now = std::chrono::system_clock::now();
@@ -788,6 +805,7 @@ bool Pack::channelCovers(const std::string& key, int64_t firstHour, int64_t last
     const double shift = radiation && !flux ? kInstantRadiationShiftHours : 0.0;
     std::vector<double> times;
     for (const auto& item : found->second) times.push_back(static_cast<double>(item.first));
+    // 将缺测小时换回源数据的时间基准，方便用户定位缺失记录。
     const auto describe = [&](int64_t hour) { return raw + " 缺少 " + formatUtc((static_cast<double>(hour) - shift) * 3600.0) + "（原始记录需包住该时段，记录间隔 " + std::to_string(step) + " h）"; };
     const double maxGap = forcingMaxGap(meta_.maxGapHours, step);
     // 判定规则与站点源共用 checkRecordsCover；这里只负责把结果写成带原始变量名的提示。
@@ -865,6 +883,7 @@ bool Pack::available(const std::string& variable) const
 void Pack::load(const std::vector<std::string>& variables, double latitudeMin, double latitudeMax, double longitudeMin,
                 double longitudeMax, int64_t firstHour, int64_t lastHour)
 {
+    // 数据包采用 0–360° 经度时，将西经负值移入同一范围。
     const auto toPack = [this](double longitude) { return longitude360_ && longitude < 0 ? longitude + 360.0 : longitude; };
     const double r0 = (latitudeMin - latitude0_) / latitudeStep_, r1 = (latitudeMax - latitude0_) / latitudeStep_;
     row0_ = std::max(0, static_cast<int>(std::floor(std::min(r0, r1))) - 2);
@@ -898,6 +917,7 @@ void Pack::load(const std::vector<std::string>& variables, double latitudeMin, d
     // 步骤 2：ERA5 原路径。逐变量：不随时间变化者读一帧；其余按小时逐帧读入。
     const Names names;
     std::map<int, std::unique_ptr<NcFile>> opened;
+    // 按文件下标延迟打开 NetCDF，连续帧共用一个只读句柄。
     const auto file = [&](int position) -> const NcFile& {
         auto& slot = opened[position];
         if (!slot) slot = std::make_unique<NcFile>(pathFromUtf8(files_[position]));
@@ -961,11 +981,13 @@ void Pack::loadGeneric(const std::vector<std::string>& variables, int64_t firstH
     const size_t frame = static_cast<size_t>(rows_) * columns_;
     const size_t hours = static_cast<size_t>(lastHour - firstHour + 1);
     std::map<int, std::unique_ptr<NcFile>> opened;
+    // 在本次通用加载过程中跨通道复用打开的源文件。
     const auto file = [&](int position) -> const NcFile& {
         auto& slot = opened[position];
         if (!slot) slot = std::make_unique<NcFile>(pathFromUtf8(files_[position]));
         return *slot;
     };
+    // 从窗口内线性下标恢复全网格行列，再按坐标轴步长计算经纬度。
     const auto cellPosition = [&](size_t cell, double& latitude, double& longitude) {
         latitude = latitude0_ + (row0_ + static_cast<double>(cell / columns_)) * latitudeStep_;
         longitude = longitude0_ + (column0_ + static_cast<double>(cell % columns_)) * longitudeStep_;
@@ -991,6 +1013,7 @@ void Pack::loadGeneric(const std::vector<std::string>& variables, int64_t firstH
             return value * channel.unitFactor + channel.unitOffset;
         };
         std::map<int, Layout> layouts;
+        // 按源文件复用变量布局，读取目标空间窗口内的当前帧。
         const auto read = [&](const Source& source, std::vector<float>& out) {
             const NcFile& nc = file(source.file);
             auto layout = layouts.find(source.file);
@@ -1131,7 +1154,9 @@ float Pack::hourlyFlux(const std::string& variable, int64_t hour, const Weights&
     // hour the difference to the previous one. Differences need two hours read from the pack, so hours
     // next to filled-in ones (outside the pack's period) use the nearest hour that can be de-accumulated.
     const auto found = exact_.find(variable);
+    // 双重取模保证 Unix 纪元之前的 UTC 小时也落在 0–23。
     const auto hourOfDay = [](int64_t h) { return ((h % 24) + 24) % 24; };
+    // 先检查缓存时间边界，再根据可用的原始记录标记判断该小时是否可用。
     const auto usable = [&](int64_t h) {
         if (h < firstHour_ || h > lastHour_) return false;
         if (found == exact_.end()) return true;

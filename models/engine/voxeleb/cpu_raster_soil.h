@@ -26,9 +26,11 @@ public:
         if (!m_variants.reserve(input, scene, limit, 0.01))
             rasters->warn(std::string("土壤光谱不随栅格含水量变化（") + m_variants.reason() + "）");
     }
+    // 仅在栅格提供土壤水且未启用水柱求解时为真。
     bool active() const { return m_active; }
     // 2026-12-16：control.voxelSensitivity 的土壤组（扰动含水量后重取逐列光谱行）。
     water_optics::SoilSpectrumVariants* variants() { return m_active && m_variants.active() ? &m_variants : nullptr; }
+    // 返回预留光谱变体时记录的土壤饱和含水量。
     float saturation() const { return m_saturation; }
 
     // 节点开始：需要时更新 materials（逐体元，非栅格体元为 base）、voxelMoisture（逐体元，-1 = 材质值）与

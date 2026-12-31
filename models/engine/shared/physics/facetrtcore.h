@@ -7,7 +7,7 @@
 // 数据流：调用方（facetrt/command.cpp、faceteb/command.cpp）传入工程文件路径、着色器目录与
 //   输出文件路径，核心读场景、求解并写结果文件；返回值为退出码（0 成功；失败/未收敛的取值见
 //   facetrtcore.cpp 中各函数的返回语句，FacetEB 另有 2、3 等值）。
-// 注意：outputFile 缺省为空串，此时输出位置由核心按工程约定决定（待核对）。
+// outputFile 为空时写入 outDir 或输入文件所在目录，默认名为 facetrt.json / faceteb.json；统一工程可用 resultFile 改名。
 // ==========================================================================
 
 #pragma once

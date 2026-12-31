@@ -58,6 +58,7 @@ def mironov_dielectric(frequency_ghz, soil_moisture, clay_fraction=DEFAULT_CLAY_
     kd = 0.03952 - 0.04038 * clay
     transition = 0.02863 + 0.30673 * clay
 
+    # 由复介电常数实部与模长求水的折射率和消光系数。
     def _water_nk(e0, tau, sigma):
         omega = 2.0 * jnp.pi * f_hz * tau
         delta = (e0 - eps_winf) / (1.0 + omega * omega)
@@ -108,9 +109,8 @@ def microwave_forward(
     max_vwc=DEFAULT_MAX_VWC,
     q_override=None,
 ) -> MicrowaveObservation:
-    """Evaluate passive microwave H/V brightness temperature and rough emissivity."""
-    sm_raw = jnp.asarray(soil_moisture, dtype=jnp.float64)
-    sm = jnp.where((sm_raw > 1.0) & (sm_raw <= 80.0), sm_raw * 0.01, sm_raw)
+    """Evaluate passive microwave H/V brightness temperature and rough emissivity with m³/m³ moisture."""
+    sm = jnp.asarray(soil_moisture, dtype=jnp.float64)
     ts = jnp.asarray(soil_temperature_k, dtype=jnp.float64)
     lai_arr = jnp.asarray(lai, dtype=jnp.float64)
     tc = jnp.where(lai_arr == 0.0, ts, jnp.asarray(canopy_temperature_k, dtype=jnp.float64))

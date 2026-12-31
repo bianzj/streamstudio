@@ -67,6 +67,7 @@ class ExchangeAir(NamedTuple):
     pressure: jnp.ndarray = 1013.25
 
 
+# 取出显热通量并配齐空气密度和运动黏度。
 def _air_terms(air: ExchangeAir | None, s):
     air = ExchangeAir() if air is None else air
     t = jnp.asarray(air.temperature)
@@ -300,6 +301,7 @@ def bulk(reference_height, roughness, wind, inverse_l=0.0, *,
     return _bulk_st(reference_height, roughness, wind, inverse_l, heat_roughness_kb, air, scheme, s)
 
 
+# 按像元参考高度和粗糙度调用共享整体阻抗公式。
 def _bulk_st(reference_height, roughness, wind, inverse_l, kb_override, air, scheme, s):
     u = jnp.maximum(wind, ue.C.min_wind)
     ustar = ue.friction_velocity(u, reference_height, roughness, inverse_l, xp=X)
@@ -397,6 +399,7 @@ def doe2(delta_t, cos_tilt, wind, roughness=None, exposure=ue.EXPOSURE_AVERAGE):
     rf = jnp.where(jnp.isfinite(rf) & (rf > 0.0), rf, ue.C.roughness_medium_rough)
     hn = ue.tarp_natural_convection(delta_t, cos_tilt, xp=X)
 
+    # 以自然对流为基准，按粗糙度因子叠加强迫对流增量。
     def one(side):
         forced = ue.doe2_forced_term(wind, side, xp=X)
         return hn + rf * (jnp.sqrt(hn * hn + forced * forced) - hn)

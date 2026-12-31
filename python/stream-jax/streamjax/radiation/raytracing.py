@@ -70,6 +70,7 @@ class RayTracingImage(NamedTuple):
     sampling: RayTracingSampling | None = None
 
 
+# 按材料存储反透射谱、镜面权重、粗糙度和 Hapke 参数。
 class _Optics(NamedTuple):
     rho: jax.Array
     tau: jax.Array
@@ -78,6 +79,7 @@ class _Optics(NamedTuple):
     hapke: jax.Array
 
 
+# 绑定三角形、着色属性、材料索引、两种温度状态和 BVH。
 class _Mesh(NamedTuple):
     vertices: jax.Array
     normals: jax.Array
@@ -90,6 +92,7 @@ class _Mesh(NamedTuple):
     bvh: object
 
 
+# 记录波长、热波段标记及太阳和天空边界源。
 class _Illumination(NamedTuple):
     wavelength: jax.Array
     thermal: jax.Array
@@ -110,6 +113,7 @@ class _Path(NamedTuple):
     active: jax.Array
 
 
+# 跟踪样本一二阶和、有效计数及命中几何。
 class _SampleStats(NamedTuple):
     total: jax.Array
     squared: jax.Array
@@ -121,10 +125,12 @@ class _SampleStats(NamedTuple):
     direction: jax.Array
 
 
+# 沿三维分量轴求点积。
 def _dot(a, b):
     return jnp.sum(a * b, axis=-1)
 
 
+# 返回单位方向和有效标记，退化方向使用备用向量。
 def _unit(vector, fallback):
     finite = jnp.all(jnp.isfinite(vector), axis=-1)
     vector = jnp.where(finite[..., None], vector, 0.0)
@@ -135,6 +141,7 @@ def _unit(vector, fallback):
     return jnp.where(valid[..., None], scaled / length[..., None], fallback), valid
 
 
+# 把场景输入编排为追踪所需的网格、材料与光源。
 def _prepare(scene, optics, wavelengths, light, bvh, s):
     config = s.section("param.facet_rt")
     vertices = jnp.asarray(scene.vertices)
@@ -166,6 +173,7 @@ def _prepare(scene, optics, wavelengths, light, bvh, s):
         bvh = build_triangle_bvh(vertices)
     mesh = _Mesh(vertices, normals, shading, ids, temperature_sun, temperature_shade, texture, hapke, bvh)
 
+    # 将光谱属性扩展到反射率表的形状和精度。
     def spectral(values):
         return jnp.broadcast_to(jnp.asarray(values, dtype=dtype), rho.shape)
 
@@ -187,6 +195,7 @@ def _prepare(scene, optics, wavelengths, light, bvh, s):
     return mesh, material, illumination
 
 
+# 忽略出发面元，未遇其他遮挡才允许光源可见。
 def _shadow(mesh, position, normal, direction, ignore, offset):
     side = jnp.where(_dot(normal, direction) >= 0.0, 1.0, -1.0)
     point = position + side * offset * normal
@@ -194,16 +203,19 @@ def _shadow(mesh, position, normal, direction, ignore, offset):
                            t_min=offset, bvh=mesh.bvh).facet < 0
 
 
+# 在极坐标与同心圆映射间选择余弦半球采样方式。
 def _cosine_sample(normal, uniforms, quasi=False):
     pole = jnp.where(jnp.abs(normal[1]) < 0.95, jnp.asarray((0.0, 1.0, 0.0), dtype=normal.dtype),
                      jnp.asarray((0.0, 0.0, 1.0), dtype=normal.dtype))
     tangent, _ = _unit(jnp.cross(pole, normal), pole)
     bitangent = jnp.cross(normal, tangent)
+    # 从半径和方位角构造局地半球方向。
     def polar():
         radius = jnp.sqrt(uniforms[0])
         azimuth = 2.0 * jnp.pi * uniforms[1]
         return radius * (jnp.cos(azimuth) * tangent + jnp.sin(azimuth) * bitangent) + jnp.sqrt(1.0 - uniforms[0]) * normal
 
+    # 将同心圆采样坐标变换到世界空间的切线基。
     def concentric():
         x, y, z = concentric_cosine(uniforms)
         return x * tangent + y * bitangent + z * normal
@@ -211,6 +223,7 @@ def _cosine_sample(normal, uniforms, quasi=False):
     return polar() if quasi is False else lax.cond(quasi, concentric, polar)
 
 
+# 相对天底方向归一化发射率形状并按强度混合。
 def _emissivity(rho, tau, view, normal, strength, p):
     base = jnp.clip(1.0 - rho - tau, 0.0, 1.0)
     albedo = jnp.clip(1.0 - base**2, p.albedo_min, p.albedo_max)
@@ -220,11 +233,13 @@ def _emissivity(rho, tau, view, normal, strength, p):
     return base + strength * (jnp.clip(base * shape / jnp.maximum(nadir, p.normalizer_min), 0.0, 1.0) - base)
 
 
+# 非正输入直接返回零，避免在无效分支对根号求导。
 def _positive_sqrt(value):
     positive = value > 0.0
     return jnp.where(positive, jnp.sqrt(jnp.where(positive, value, 1.0)), 0.0)
 
 
+# 根据镜面项是否开启选择 Phong 或漫反射结果。
 def _reflection(rho, material, incoming, outgoing, normal, config, p):
     cosine_in = jnp.maximum(_dot(normal, incoming), p.cosine_min)
     cosine_out = jnp.maximum(_dot(normal, outgoing), p.cosine_min)
@@ -235,6 +250,7 @@ def _reflection(rho, material, incoming, outgoing, normal, config, p):
     albedo = jnp.clip(4.0 * base / (1.0 + base)**2, p.albedo_min, p.albedo_max)
     gamma = jnp.sqrt(jnp.maximum(1.0 - albedo, p.gamma_squared_min))
 
+    # 由方向余弦计算多次散射修正项。
     def h(mu):
         return (1.0 + 2.0 * mu) / (1.0 + 2.0 * mu * gamma)
 
@@ -253,12 +269,14 @@ def _reflection(rho, material, incoming, outgoing, normal, config, p):
     return jnp.where(material.specular > 0.0, phong, diffuse)
 
 
+# 按出入射半球关系选择反射或透射权重。
 def _scattering(rho, material, incoming, outgoing, normal, config, p):
     mu = _dot(normal, incoming)
     reflected = _reflection(rho, material, jnp.where(mu >= 0.0, incoming, -incoming), outgoing, normal, config, p)
     return jnp.where(mu >= 0.0, reflected, material.tau)
 
 
+# 更新路径权重和累计辐亮度，沿几何法线偏移下一起点。
 def _vertex(mesh, all_material, illumination, path, hit, uniforms, quasi, config, p, s):
     facet = hit.facet % mesh.normals.shape[0]
     original_normal = mesh.normals[facet]
@@ -316,6 +334,7 @@ def _vertex(mesh, all_material, illumination, path, hit, uniforms, quasi, config
                  path.throughput * weight, radiance, valid_material)
 
 
+# 在深度预算内跟踪单条路径并取累计辐亮度。
 def _sample_path(mesh, material, illumination, origin, direction, primary, random_key, depth, config, p, s,
                  qmc_seed=None, sample_index=0):
     dtype = illumination.wavelength.dtype
@@ -330,18 +349,22 @@ def _sample_path(mesh, material, illumination, origin, direction, primary, rando
     initial = _Path(origin, direction, jnp.int32(-1), jnp.ones_like(illumination.wavelength),
                     jnp.zeros_like(illumination.wavelength), jnp.asarray(True))
 
+    # 只对仍活动的路径执行下一跳。
     def bounce(i, state):
+        # 按生存概率决定继续追踪还是终止路径。
         def advance():
             roulette = i >= config["roulette_from_depth"]
             maximum = lax.stop_gradient(jnp.max(state.throughput))
             survive = jnp.where(roulette, jnp.clip(maximum, config["roulette_min_probability"], 1.0), 1.0)
 
+            # 根据是否命中面元选择顶点散射或逃逸处理。
             def trace():
                 current = state._replace(throughput=state.throughput / survive)
                 hit = lax.cond(i == 0, lambda: primary,
                                lambda: trace_triangles(mesh.vertices, current.origin, current.direction,
                                                        ignore_facet=current.ignore, t_min=config["ray_offset"], bvh=mesh.bvh))
 
+                # 将天空热辐射按剩余权重加入路径并终止。
                 def escape():
                     return current._replace(radiance=current.radiance + current.throughput * illumination.sky_thermal,
                                             active=jnp.asarray(False))
@@ -358,6 +381,7 @@ def _sample_path(mesh, material, illumination, origin, direction, primary, rando
     return lax.fori_loop(0, depth, bounce, initial).radiance
 
 
+# 合成样本的辐亮度、误差、覆盖率和命中元数据。
 def _aggregate(radiance, error, hit, valid, directions, facets, distance, sample_axis):
     if sample_axis is None:
         return radiance, error, hit.astype(radiance.dtype), valid, directions, facets, distance
@@ -377,6 +401,7 @@ def _aggregate(radiance, error, hit, valid, directions, facets, distance, sample
     return radiance, error, coverage, jnp.any(valid, axis=axis), directions, facet, distance
 
 
+# 从预采样统计分配自适应评分，空样本使用配置值。
 def _scout_score(stats, count, config):
     safe_count = jnp.maximum(stats.used, 1)
     mean = stats.total / safe_count[..., None]
@@ -474,6 +499,7 @@ def raytracing(scene: RayTracingScene, optics: RayTracingOptics, wavelength_nm, 
     missing = jnp.asarray(jnp.inf, dtype=dtype)
     default_direction = jnp.asarray((0.0, -1.0, 0.0), dtype=dtype)
 
+    # 按单条相机射线的预算累计采样并记录补采量。
     def sample_ray(inputs, *, scout, cap):
         pixel, origin, direction, camera_hit, covered, camera_valid, background, requested = inputs
         pass_key = jax.random.fold_in(key, 0x9E3779B9) if scout else key
@@ -481,6 +507,7 @@ def raytracing(scene: RayTracingScene, optics: RayTracingOptics, wavelength_nm, 
         qmc_seed = sobol_seed(pixel, frame, scout=scout) if use_sobol else None
         initial = _SampleStats(clear, clear, zero, zero, zero, jnp.int32(-1), missing, direction)
 
+        # 将一次路径值及其平方、计数并入样本统计。
         def draw(i, stats, forced_jitter=None):
             sample_key = jax.random.fold_in(first_key, i)
             start, ray, nearest, surface, valid_ray = origin, direction, camera_hit, covered, camera_valid
@@ -516,12 +543,15 @@ def raytracing(scene: RayTracingScene, optics: RayTracingOptics, wavelength_nm, 
                                 jnp.where(new_hit, nearest.facet, stats.facet),
                                 jnp.where(new_hit, nearest.distance, stats.distance), jnp.where(new_hit, ray, stats.direction))
 
+        # 仅当序号低于请求数量时增加样本。
         def add(i, stats):
             return lax.cond(i < requested, lambda: draw(i, stats), lambda: stats)
 
         stats = lax.fori_loop(0, cap, jax.checkpoint(add), initial)
         if not scout and grid:
+            # 在网格上补采边缘样本并报告额外开销。
             def recover():
+                # 用边缘抖动位置采样，序号接在原始请求之后。
                 def edge(i, current):
                     jitter = (jnp.asarray((i % grid, i // grid), dtype=dtype) + 0.5) / grid
                     return draw(requested + i, current, jitter)

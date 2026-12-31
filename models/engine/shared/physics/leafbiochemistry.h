@@ -28,7 +28,7 @@ namespace facetbio {
 // ballBerrySlope / ballBerry0：Ball-Berry 斜率 m 与残余导度 g0；rdParam：暗呼吸占 vcmax 的比例；
 // kV：vcmax 随冠层相对深度指数衰减的系数；stressFactor：水分胁迫因子 [0,1]；type：3 = C3，4 = C4；
 // temperatureCorrection、tparam：仅 Collatz 用的温度修正与温度响应参数；annualTemperature：年均温，
-//  用于 C3 的 Vcmax/Jmax 熵项（单位待核对）；beta：吸收光中分配给 PSII 的份额；
+//  用于计算 C3 的 Vcmax/Jmax 熵项（传给 peaked 时单位为 kJ mol⁻¹ K⁻¹）；beta：吸收光中分配给 PSII 的份额；
 // qLs：PSII 活性/开放份额 [0,1]；sustainedNPQ：持续非光化学淬灭。
 struct LeafBiochemistry {
     float vcmax25{60.0f};

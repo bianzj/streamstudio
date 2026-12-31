@@ -1,6 +1,6 @@
 # ==========================================================================
 # 文件：case005_resources.py
-# 功能：case005（光伏电站/草场场景算例，名称含义待核对）的参考文献与软件下载入口资源：
+# 功能：案例 005“光伏草场热环境”（无光伏草场与光伏草场配对比较）的参考文献与软件下载入口资源：
 #   集中保存文献条目 REFERENCES 与公开链接 LINKS，并生成网页 HTML 片段、PDF 页面内容
 #   和 provenance 记录/Markdown 文件。
 # 主要模块：
@@ -43,7 +43,7 @@ def software_html():
     return '<section id="software" class="software-links-section"><div class="wrap section"><div class="section-heading"><div><p class="sub">代码与程序</p><h2>获取 StreamStudio</h2></div><p>现有公开源码与程序发布入口。<br>百度网盘提取码：<b>j2pn</b></p></div><div class="software-links">'+entries+'</div><p class="figure-caption">本案例复现脚本位于本地 reproduce/；软件公开下载包内容以对应发布页或网盘为准。</p></div></section>'
 # 作用：向 PDF 追加第 10 页（参考文献）与第 11 页（软件入口）。c 为调用方的画布对象（本函数未直接使用），
 #   header(页码, 标题, 副标题)、para(文本, x, y, 宽, 字号[, 颜色]) 返回占用高度、label(文本, x, y, 字号[, 颜色, 粗体])、
-#   end() 结束当前页；坐标为页面点（左下为原点，待核对）。参考文献页纵向写不下时用 assert 报错。
+#   end() 提交当前页；pv_layout005.report 的画布以左下为原点，单位为点，para 的 y 为段落顶部；参考文献溢出时断言失败。
 def add_pdf_pages(c,header,para,label,end):
     header(10,'从草场微气候，到热辐射方向性','参考文献')
     y=546

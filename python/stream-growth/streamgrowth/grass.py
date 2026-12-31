@@ -35,6 +35,7 @@ STAGE_NAMES = {DORMANT: ("dormant", "休眠"), GROWING: ("green-growth", "返青
                FAILED: ("failed", "计算失败")}
 
 
+# 合并内置与外部草地类型库，同名外部条目优先。
 def load_library(extra: str | dict | None = None) -> dict:
     library = json.loads(DATA.read_text(encoding="utf-8"))
     if extra:
@@ -43,6 +44,7 @@ def load_library(extra: str | dict | None = None) -> dict:
     return library
 
 
+# 解析草地类型及参数覆盖，将无法采用的覆盖项记入提示。
 def resolve(library: dict, name: str | None, overrides: dict | None, notes: list):
     items = library["grasses"]
     key = (name or "").strip().lower().replace(" ", "-").replace("_", "-")
@@ -68,6 +70,7 @@ def resolve(library: dict, name: str | None, overrides: dict | None, notes: list
     return key, params
 
 
+# 将草地参数、站点条件和灌溉规则绑定到一批像元。
 @dataclass
 class GrassSetup:
     params: dict
@@ -105,6 +108,7 @@ def simulate(forcing: DailyForcing, setup: GrassSetup, record_days=None, record_
     rain_all = forcing.rain if forcing.rain is not None else np.zeros(ndays)
     south = setup.latitude < 0
 
+    # 用默认值补齐缺省输入并生成可独立更新的像元向量。
     def arr(v, default=None):
         if v is None:
             v = default
@@ -138,6 +142,7 @@ def simulate(forcing: DailyForcing, setup: GrassSetup, record_days=None, record_
     fields = tuple(fields) if fields else RECORD_FIELDS
     rec_index, records = [], {k: [] for k in fields}
 
+    # 新年度重置返青、衰老、休眠日期和生产量、水量等累计值。
     def new_season(year):
         return {"year": year, "greenup": np.full(n, -1), "senescence": np.full(n, -1), "dormancy": np.full(n, -1),
                 "lai_max": np.zeros(n), "agb_max": np.zeros(n), "production": np.zeros(n), "tra": np.zeros(n), "rain": np.zeros(n)}
@@ -266,10 +271,12 @@ def simulate(forcing: DailyForcing, setup: GrassSetup, record_days=None, record_
             "totals": water.totals, "failed": failed, "fco2": fco2}
 
 
+# 将阶段码映射为标识和中文名称，越界时明确标为未知。
 def stage_name(code: int) -> tuple[str, str]:
     return STAGE_NAMES.get(int(code), ("unknown", "未知"))
 
 
+# 将各生长季的事件索引转换为日期，整理季节统计。
 def season_dates(seasons, dates, i=0):
     out = []
     for s in seasons:

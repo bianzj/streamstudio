@@ -29,12 +29,14 @@ SITES = (
 )
 
 
+# 在太阳方向测试期间启用双精度。
 @pytest.fixture(scope="module", autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 构建原生 NOAA 与 SPA 对照程序。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     build = tmp_path_factory.mktemp("native-solar")
@@ -61,6 +63,7 @@ def native(tmp_path_factory):
         "-Wl,--gc-sections", "-o", str(binary),
     ], check=True)
 
+    # 执行日历样本并保留二维输出。
     def solar(samples):
         rows = "".join(f"{date.timestamp()} {lat} {lon} 100 {date.utcoffset().total_seconds() / 3600}\n"
                        for date, lat, lon in samples)
@@ -70,10 +73,12 @@ def native(tmp_path_factory):
     return solar
 
 
+# 由时区偏移和小时数构造当地日期时间。
 def _local_date(year, month, day, hour, offset):
     return datetime(year, month, day, tzinfo=timezone(timedelta(hours=offset))) + timedelta(hours=hour)
 
 
+# 把日期转为年积日、日内秒数和地理输入。
 def _solar_inputs(samples):
     return np.array([
         (date.timetuple().tm_yday, (date - date.replace(hour=0, minute=0, second=0)).total_seconds(),
@@ -82,22 +87,26 @@ def _solar_inputs(samples):
     ]).T
 
 
+# 把天顶角与方位角转成 Y 轴向上的单位方向。
 def _direction(zenith, azimuth):
     zenith, azimuth = np.deg2rad([zenith, azimuth])
     return np.stack((np.sin(zenith) * np.cos(azimuth), np.cos(zenith),
                      np.sin(zenith) * np.sin(azimuth)), axis=-1)
 
 
+# 从原生 NOAA 输出恢复三维方向。
 def _noaa_direction(reference):
     return _direction(np.rad2deg(np.arccos(reference[:, 4])), np.rad2deg(reference[:, 5]))
 
 
+# 用叉积模与点积的反正切求夹角误差，单位为度。
 def _direction_error(actual, expected):
     cross = np.linalg.norm(np.cross(actual, expected), axis=-1)
     dot = np.sum(actual * expected, axis=-1)
     return np.rad2deg(np.arctan2(cross, dot))
 
 
+# 汇总相对参考方向的角误差。
 def _report_errors(label, actual, zenith, azimuth):
     angle = _direction_error(actual, _direction(zenith, azimuth))
     north, up, east = actual.T
@@ -111,6 +120,7 @@ def _report_errors(label, actual, zenith, azimuth):
     return angle
 
 
+# 配对返回日历样本与原生预测。
 @pytest.fixture(scope="module")
 def calendar_samples(native):
     dates = [(2023, 1, 1), (2023, 3, 20), (2023, 6, 21), (2023, 9, 23), (2023, 12, 31),
@@ -122,6 +132,7 @@ def calendar_samples(native):
     return samples, native(samples)
 
 
+# 检查未跨年样本的 NOAA 重采样一致性。
 @pytest.mark.parametrize("variant", ["hs", "st"])
 def test_noaa_matches_stream_resampling_within_same_calendar_year(calendar_samples, variant):
     samples, reference = calendar_samples
@@ -138,6 +149,7 @@ def test_noaa_matches_stream_resampling_within_same_calendar_year(calendar_sampl
           f"max {_direction_error(actual[~same_year], target[~same_year]).max():.9f} deg.")
 
 
+# 检查显式提供年份时的日历换算。
 @pytest.mark.parametrize("variant", ["hs", "st"])
 def test_noaa_matches_stream_resampling_when_calendar_year_is_known(calendar_samples, variant):
     samples, reference = calendar_samples
@@ -154,6 +166,7 @@ def test_noaa_matches_stream_resampling_when_calendar_year_is_known(calendar_sam
           f"({error[rollover].max():.3e} deg at {rollover.sum()} UTC rollovers).")
 
 
+# 对比 NOAA 近似与工程 SPA 方向的原生误差。
 def test_noaa_approximation_and_project_spa_against_native(calendar_samples):
     samples, reference = calendar_samples
     year_days = np.array([365 + isleap(date.year) for date, _, _ in samples])
@@ -171,6 +184,7 @@ def test_noaa_approximation_and_project_spa_against_native(calendar_samples):
     assert _report_errors("STREAM project vs geometric SPA", project_direction, geometric_zenith, geometric_azimuth).max() < 4e-7
 
 
+# 核对 SPA 方向并以差分检查双向导数。
 def test_spa_jax_direction_matches_native_and_gradients(calendar_samples):
     from streamjax.forcing.solar_position import _histream_delta_t, solar_spa
 
@@ -186,6 +200,7 @@ def test_spa_jax_direction_matches_native_and_gradients(calendar_samples):
 
     point = jnp.array([jm[323], *position[323], 100., 980., 14., 69.])
 
+    # 将位置、气压、温度及时间参数传给 SPA。
     def direction(p):
         return solar_spa(*p[:3], elevation=p[3], pressure=p[4], temperature=p[5], delta_t=p[6], refraction=.5667)
 
@@ -197,6 +212,7 @@ def test_spa_jax_direction_matches_native_and_gradients(calendar_samples):
         np.testing.assert_allclose(transform(direction)(point), finite, atol=5e-10, rtol=1e-5)
 
 
+# 对各太阳方向变体检查双向雅可比。
 @pytest.mark.parametrize("variant", ["hs", "st"])
 def test_jax_jacobians_match_central_differences(variant):
     points = np.array([
@@ -221,6 +237,7 @@ def test_jax_jacobians_match_central_differences(variant):
           f"{np.max(np.abs(direct - finite)):.3e}/{np.max(np.abs(reverse - finite)):.3e} "
           f"({points.shape[0]} points, {points.shape[1]} inputs).")
 
+# 无效气象步长必须报告配置错误。
 @pytest.mark.parametrize("widths", (30, None, [30, 40, 50, 60], [.5, 10, 20],
                                     [10, 20, 86401], [np.nan, 10, 20], [True, 10, 20], ["10", 20, 30]))
 def test_facet_weather_rejects_invalid_project_time_steps(tmp_path, widths):
@@ -233,6 +250,7 @@ def test_facet_weather_rejects_invalid_project_time_steps(tmp_path, widths):
         load_histream_weather(config, tmp_path / "project.json", weather_path=path)
 
 
+# 检查工程步长与调用者覆盖值的优先级。
 @pytest.mark.parametrize(("override", "expected"), ((None, (1, 86400)), (7., (7, 7)),
                                                     ([7., 9.], (7, 9)), ([2., 7., 9.], (7, 9))))
 def test_facet_weather_project_and_override_time_steps(tmp_path, override, expected):
@@ -245,6 +263,7 @@ def test_facet_weather_project_and_override_time_steps(tmp_path, override, expec
     assert tuple(row.dt for row in rows) == expected
 
 
+# 核查单个气象节点使用的标称时长。
 @pytest.mark.parametrize(("meteo", "override", "expected"), [
     ({"start": 2}, None, 1800.),
     ({"dTime": -3}, None, 1.), ({"dTime": 0}, None, 1.), ({"dTime": .5}, None, 1.),
@@ -262,6 +281,7 @@ def test_facet_weather_nominal_step(tmp_path, meteo, override, expected):
     assert tuple(row.dt for row in rows) == (expected,)
 
 
+# 声明末时刻和实际末时刻均不得越出可用范围。
 @pytest.mark.parametrize("meteo", [
     {"start": 2, "end": 1, "timeStepSeconds": [3, 4, 5]},
     {"start": 2, "timeStepSeconds": [3, 4, 5]},
@@ -277,6 +297,7 @@ def test_facet_weather_declared_and_effective_end_must_fit(tmp_path, meteo):
         load_histream_weather({"meteo": meteo}, tmp_path / "project.json", weather_path=path)
 
 
+# 核实工程节点下标取整后的步长序列。
 @pytest.mark.parametrize(("start", "end"), [(0.5, "2.6"), ("0.9", 2.5)])
 def test_facet_weather_rounds_project_node_indices(tmp_path, start, end):
     from streamjax.io.histream_weather import load_histream_weather
@@ -288,6 +309,7 @@ def test_facet_weather_rounds_project_node_indices(tmp_path, start, end):
     assert tuple(row.dt for row in rows) == (20, 30)
 
 
+# 验证 UTC 跨年时仍使用正确的公历年份。
 def test_histream_weather_passes_calendar_year_at_utc_rollover(native, tmp_path):
     from streamjax.io.histream_weather import load_histream_weather
 
@@ -301,6 +323,7 @@ def test_histream_weather_passes_calendar_year_at_utc_rollover(native, tmp_path)
     np.testing.assert_allclose([nodes[0].sun_direction], expected, atol=7e-9, rtol=0)
 
 
+# 核实默认气象、原生时钟精度及两条光谱的采样数。
 def test_histream_default_weather_and_native_clock_precision(native, tmp_path):
     from streamjax.io.histream_weather import load_histream_solar_spectra, load_histream_weather
 

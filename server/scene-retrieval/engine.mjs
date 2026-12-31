@@ -13,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { prepareRuntimeSceneProject } from '../../tools/runtime-scene.mjs'
 import { sensorBandValues } from '../../src/renderer/src/project-schema.js'
 import { readFloatTiff } from '../float-tiff.mjs'
+import { canReadForwardResult, solverDescriptor } from '../engine-project.mjs'
 import { buildVoxelProject, writeColumnRasters } from './voxel-scene.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -32,6 +33,7 @@ export function stopSceneRetrievalEngines() {
   }
 }
 
+// 尽力清理单次试探目录，文件占用不应掩盖试探结果。
 export function removeQuietly(path) {
   try { rmSync(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }) } catch { /* ignore */ }
 }
@@ -50,6 +52,7 @@ export function defaultResolveAsset(value, baseDir, assetRoot = ROOT) {
   return resolve(baseDir, host)
 }
 
+// 启动原生引擎并限制日志尾部长度，支持中止及超时。
 export function spawnEngine({ engine, argv, cwd, signal, timeoutMs, env }) {
   if (signal?.aborted) return Promise.resolve({ code: null, aborted: true, stderr: '', stdout: '' })
   return new Promise((done) => {
@@ -59,12 +62,14 @@ export function spawnEngine({ engine, argv, cwd, signal, timeoutMs, env }) {
       child = spawn(engine, argv, { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...(env || {}) } })
     } catch (error) { done({ code: -1, stderr: error.message, stdout: '' }); return }
     active.add(child)
+    // 按平台结束引擎进程或 Windows 子进程树。
     const kill = () => {
       try {
         if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill())
         else child.kill('SIGKILL')
       } catch { /* gone */ }
     }
+    // 只提交一次退出结果，同时释放定时器与取消监听。
     const finish = (result) => {
       if (settled) return
       settled = true
@@ -93,6 +98,9 @@ export async function runVoxelForward(options) {
   const warnings = []
   let prepared = null
   try {
+    // 先验证模型族，再清理运行目录；场景工程用旧名，引擎段名用协议 ID。
+    const solver = solverDescriptor(options.mode || 'eVoxelRT')
+    if (solver?.family !== 'voxel') throw new Error(`体元正向不支持模式 ${options.mode}`)
     removeQuietly(dir)
     const rasterDir = join(dir, 'rasters')
     const outDir = join(dir, 'out').replaceAll('\\', '/')
@@ -103,7 +111,7 @@ export async function runVoxelForward(options) {
       cab: columns.cab || null,
       ...Object.fromEntries(Object.entries(columns.componentTemperatures || {}).map(([key, values]) => [`componentTemperatures.${key}`, values]))
     })
-    const built = buildVoxelProject({ baseProject: options.baseProject, csm, grid, geometry, mode: options.mode || 'eVoxelRT',
+    const built = buildVoxelProject({ baseProject: options.baseProject, csm, grid, geometry, mode: solver.legacy,
       rasterFiles, sensor: options.sensor, light: options.light, control: options.control || {}, vegetation: options.vegetation || {}, outDir,
       profile: options.profile || null })
     warnings.push(...built.warnings)
@@ -114,17 +122,18 @@ export async function runVoxelForward(options) {
     const resolveAsset = options.resolveAsset || ((value, base) => defaultResolveAsset(value, base))
     const projectPath = join(dir, 'project.json')
     writeFileSync(projectPath, JSON.stringify(built.project), 'utf8')
-    const solver = (options.mode || 'eVoxelRT').slice(1).toLowerCase()
     // 运行时目录建在本次运行目录里（prepare 以工程文件所在目录为根）；基础工程里的相对资源仍按基础工程目录解析。
-    prepared = prepareRuntimeSceneProject(projectPath, built.project, { engineMode: solver, freezeAssets: false,
+    prepared = prepareRuntimeSceneProject(projectPath, built.project, { engineMode: solver.id, freezeAssets: false,
+      // 绝对路径直接使用，相对资源按基础工程目录查找。
       resolveAssetPath: (value) => (isAbsolute(String(value || '')) ? resolve(String(value)) : resolveAsset(value, baseDir)) })
     const argv = [prepared.inputPath, '--backend', options.backend || 'auto']
     if (options.threads > 0) argv.push('--threads', String(options.threads))
+    // 复用同一工程和启动参数执行单次尝试。
     const runOnce = () => spawnEngine({ engine: options.engine || DEFAULT_ENGINE, argv, cwd: dirname(prepared.inputPath),
       signal: options.signal, timeoutMs: options.timeoutMs || 0, env: options.env })
     let result = await runOnce()
     // GPU 设备丢失（Windows TDR 重置，2026-12-16 黑河 1.26 km × 1 m 体元场景反复出现）是暂时的：等待后重试，最多 2 次。
-    for (let retry = 1; retry <= (options.maxDeviceRetries ?? 2) && result.code !== 0 && result.code !== 2 && !result.timedOut && !options.signal?.aborted; retry += 1) {
+    for (let retry = 1; retry <= (options.maxDeviceRetries ?? 2) && !canReadForwardResult(result.code) && !result.timedOut && !options.signal?.aborted; retry += 1) {
       if (!/VK_ERROR_DEVICE_LOST|VkResult\s*=\s*-4\b/i.test(`${result.stderr}\n${result.stdout}`)) break
       warnings.push(`GPU 设备丢失，${10 * retry} s 后第 ${retry} 次重试`)
       try { await delay(10000 * retry, undefined, { signal: options.signal }) } catch (error) {
@@ -139,7 +148,7 @@ export async function runVoxelForward(options) {
     }
     const seconds = (Date.now() - started) / 1000
     if (options.signal?.aborted || result.aborted) return { ok: false, reason: '已停止', aborted: true, seconds, dir }
-    if (result.code !== 0 && result.code !== 2) {
+    if (!canReadForwardResult(result.code)) {
       const stderr = result.stderr.trim().split(/\r?\n/).slice(-3).join(' | ')
       const stdout = result.stdout.trim().split(/\r?\n/).slice(-3).join(' | ')
       return { ok: false, reason: result.timedOut ? '超时' : `引擎退出码 ${result.code}：${[stderr, stdout].filter(Boolean).join(' | ')}`, seconds, dir }

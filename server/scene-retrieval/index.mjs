@@ -16,7 +16,7 @@ import { runThermalRetrieval, thermalPriorOf, writeFootprint, writeThermalProduc
 import { runTiled, tilingOf } from './tiles.mjs'
 import { readMeteo, runEbRetrieval, writeEbProducts, writeMeteo } from './eb.mjs'
 import { pixelInitialLai } from './pixel-initial.mjs'
-import { brightnessTemperature, planckRadiance } from '../../src/renderer/src/param-defaults.js'
+import { brightnessTemperature, planckRadiance, SCENE_FALLBACKS, soilVolumeFraction } from '../../src/renderer/src/param-defaults.js'
 import { priorOpticalState, runOpticalRetrieval, writeOpticalProducts } from './retrieval.mjs'
 import { buildVoxelProject, columnGeometry, columnGridOf, isVegetationKind, writeColumnRasters } from './voxel-scene.mjs'
 
@@ -47,6 +47,7 @@ export const RECOVERY_CRITERIA = Object.freeze({
 export function recoverySummary(rows) {
   const byType = {}
   for (const row of rows) (byType[row.type] ||= []).push(row)
+  // 对副本排序求中位统计量，不改动输入。
   const median = (v) => { const s = [...v].sort((a, b) => a - b); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : NaN }
   const out = {}
   for (const [type, list] of Object.entries(byType)) {
@@ -65,6 +66,7 @@ export function recoverySummary(rows) {
   return { passed: judged.length > 0 && judged.every((v) => v.passed), byType: out }
 }
 
+// 先创建父目录再保存 JSON 结果。
 function writeJson(path, value) {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, JSON.stringify(value, null, 1), 'utf8')
@@ -82,8 +84,9 @@ function backgroundSoil(project) {
   const c = project.configuration
   const spectrum = (c.spectra || []).find((s) => s.name === c.scene?.background?.spectralName)
   const material = (c.materials || []).find((s) => s.name === c.scene?.background?.materialName)
-  const frac = (raw, fallback) => { const v = Number(raw); return Number.isFinite(v) ? (v > 1 ? v / 100 : v) : fallback }
-  return { moisture: frac(spectrum?.params?.SMC ?? material?.params?.SMC, 0.25), saturation: frac(material?.params?.Satwater, 0.45),
+  // loadBaseProject 已完成旧工程迁移，之后只接受体积分数。
+  return { moisture: soilVolumeFraction(spectrum?.params?.SMC ?? material?.params?.SMC, SCENE_FALLBACKS.soilMoistureFraction),
+    saturation: soilVolumeFraction(material?.params?.Satwater, SCENE_FALLBACKS.saturatedMoisture, 'Satwater'),
     bsm: String(spectrum?.model || '').toUpperCase() === 'BSM' }
 }
 
@@ -109,6 +112,7 @@ function analysisProjectWriter({ outputDir, csm, baseProject, baseDir, vegetatio
       mode: 'eVoxelRT', rasterFiles, sensor: { bands: [...new Set([...(first ? first.bands.filter((nm) => !isThermalBandNm(nm)) : [475, 560, 668, 842]), ...thermalBands])], vza: first?.view.vza || 0, vaa: first?.view.vaa || 0,
         pixel: result.voxel }, profile, light: first?.sun ? { ...(light || {}), zenith: first.sun.zenith, azimuth: first.sun.azimuth } : light,
       vegetation, control, outDir: 'output' })
+    // 把输出路径转换为基于当前目录的斜杠路径。
     const relative = (path) => String(path).replaceAll('\\', '/').replace(`${dir.replaceAll('\\', '/')}/`, '')
     for (const key of ['lai', 'vegetationHeight', 'vegetationBase', 'soilMoisture', 'cab']) {
       if (built.project.configuration.scene[key]?.file) built.project.configuration.scene[key].file = relative(built.project.configuration.scene[key].file)
@@ -122,9 +126,11 @@ function analysisProjectWriter({ outputDir, csm, baseProject, baseDir, vegetatio
   }
 }
 
+// 在改变运行目录前将工程资产引用转为绝对路径。
 function absolutizeAssets(project, baseDir, resolveAsset = defaultResolveAsset) {
   const p = normalizeProject(structuredClone(project))
   const c = p.configuration
+  // 保留空引用，其他路径经资源解析器处理。
   const abs = (value) => (value ? String(isAbsolute(value) ? value : resolveAsset(value, baseDir)).replaceAll('\\', '/') : value)
   if (c.meteo?.path && c.meteo.path !== 'defined/meteo.txt') c.meteo.path = abs(c.meteo.path)
   if (c.atmosphere?.lutFile) c.atmosphere.lutFile = abs(c.atmosphere.lutFile)
@@ -139,6 +145,7 @@ function absolutizeAssets(project, baseDir, resolveAsset = defaultResolveAsset) 
 export async function runSceneRetrieval(config, { log = () => {}, progress = () => {}, signal } = {}) {
   const warnings = []
   const configDir = config.configDir || process.cwd()
+  // 相对文件名以反演配置目录为基准。
   const file = (value) => (value ? (isAbsolute(value) ? value : resolve(configDir, value)) : '')
   const outputDir = file(config.outputDir || 'retrieval-output')
   mkdirSync(outputDir, { recursive: true })
@@ -165,6 +172,7 @@ export async function runSceneRetrieval(config, { log = () => {}, progress = () 
 async function retrieveTiled({ config, csm, baseProject, baseDir, observations, outputDir, warnings, log, progress, signal, tiling }) {
   const started = Date.now()
   const tiled = await runTiled({ csm, observations, outputDir, tiling, log, signal,
+    // 把单块几何、观测和独立目录传入统一反演流程。
     runTile: (sub, tileObs, dir) => retrieveAndWrite({ config, csm: sub, baseProject, baseDir, observations: tileObs, outputDir: dir,
       warnings: [], log, progress, signal }) })
   const usable = tiled.tiles.filter((t) => t.ok).length
@@ -182,6 +190,7 @@ async function retrieveTiled({ config, csm, baseProject, baseDir, observations, 
   return { summary, result: null, thermal: null, tiled }
 }
 
+// 依次处理光学与可选热红外反演，写出当前块的产品。
 async function retrieveAndWrite({ config, csm, baseProject, baseDir, observations: rawObservations, outputDir, warnings, log, progress, signal, extra = {} }) {
   // 补成正方形的 CSM：补齐带是假裸土，只是让计算域成正方形，不能参与观测比对——观测的有效区限定在原始范围
   //   （分块时 tiles.mjs 已给出更紧的块内有效区，保留它）。
@@ -363,11 +372,13 @@ function writeSurfaceProducts(thermal, { csm, outputDir }) {
   return files
 }
 
+// 按状态类型分别汇总估计结果。
 function summarize(estimates, types = ['lai', 'cab', 'soil']) {
   const out = {}
   for (const type of types) {
     const list = estimates.filter((e) => e.type === type)
     if (!list.length) continue
+    // 计算当前分组内所选指标的均值。
     const mean = (f) => list.reduce((s, e) => s + f(e), 0) / list.length
     out[type] = { units: list.length, meanValue: mean((e) => e.value), meanDfs: mean((e) => (Number.isFinite(e.dfs) ? e.dfs : 0)),
       priorDominated: list.filter((e) => e.qa.includes('prior-dominated')).length }
@@ -389,7 +400,9 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   const baseFile = config.baseProject ? (isAbsolute(config.baseProject) ? config.baseProject : resolve(configDir, config.baseProject)) : ''
   const { project: baseProject, baseDir } = loadBaseProject(baseFile)
   let state = (Number(config.seed) || 1) >>> 0
+  // 推进有种子的均匀序列，便于复现实验。
   const uniform = () => { state = (state * 1664525 + 1013904223) >>> 0; return (state + 0.5) / 4294967296 }
+  // 通过 Box–Muller 变换为合成观测生成正态噪声。
   const gauss = () => Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform())
   // 真值：对象 LAI = 类别先验 × exp(N(0, spread²))，夹到 [0.3, 7]；土壤含水量全场一个值。
   const spread = Number(config.truth?.laiSpreadLn) > 0 ? Number(config.truth.laiSpreadLn) : 0.35
@@ -450,6 +463,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
     values[b * W * H + row.obsPixel] = v + sigmaOf(proto, b, v) * gauss()
   }))
   const obsPath = join(outputDir, 'observation.tif')
+  // 按波段返回平面视图，不复制像元缓冲区。
   const bandArrays = (arr) => bands.map((_, b) => arr.subarray(b * W * H, (b + 1) * W * H))
   writeFloatTiff(obsPath, { width: W, height: H, bands: bandArrays(values), geoTransform: [0, pixelSize, 0, 0, 0, -pixelSize], noData: -9999 })
   writeFloatTiff(join(outputDir, 'observation_clean.tif'), { width: W, height: H, bands: bandArrays(clean), geoTransform: [0, pixelSize, 0, 0, 0, -pixelSize], noData: -9999 })
@@ -500,6 +514,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
       const node = Math.round(Number(config.eb?.node) || Number(meteoCfg.end) || meteo.rows.length)
       const start = Math.max(1, node - Math.max(0, Math.round(Number(config.eb?.spinupNodes ?? 4))))
       const vegMaterial = vegetation.materialName || (baseProject.configuration.materials || []).find((mm) => mm.type === 'Vegetation' && !mm.energyModel)?.name
+      // 把合成真值的气象及生理扰动写入能量工程。
       ebMutate = (project, dir) => {
         const file = join(dir, 'meteo.txt').replaceAll('\\', '/')
         writeMeteo(file, meteo, ebTruth)
@@ -537,6 +552,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
       // 地表温度/发射率真值（只有热红外的试验）：真值场景（真 LAI、土壤）在全场一致温度 290、310 K 下各跑一次，
       //   得逐观测像元 ε_true、R_true，真值 LST = B⁻¹((L_clean − R_true)/ε_true)。与反演同一定义（辐射地表温度、有效发射率）。
       if (!opticalObserved && !ebMode) {
+        // 按统一组分温度运行体元模型以确定热辐射响应。
         const uniformRun = async (Tk, tag) => runVoxelForward({ engine: config.engine, baseProject, baseDir, csm, grid, geometry,
           columns: { ...columns, componentTemperatures: Object.fromEntries(['leafSunlit', 'leafShaded', 'soilSunlit', 'soilShaded'].map((c) => [c, new Float32Array(N).fill(Tk)])) },
           dir: join(outputDir, tag), mode: 'eVoxelRT', sensor: { bands: tirBands, vza: Number(tir.vza ?? ob.vza) || 0, vaa: Number(tir.vaa ?? ob.vaa) || 0, pixel: voxel },
@@ -544,6 +560,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
           vegetation, backend: config.backend, signal, resolveAsset: config.resolveAsset, profile: config.profile })
         const u1 = await uniformRun(290, 'truth-surf-290'), u2 = u1.ok ? await uniformRun(310, 'truth-surf-310') : u1
         if (u1.ok && u2.ok) {
+          // 按观测足迹把细尺度亮温转换并聚合到辐亮度空间。
           const aggL = (img) => { const out = new Float64Array(Wt * Ht * tirBands.length).fill(NaN)
             opT.rows.forEach((row) => tirBands.forEach((nm, b) => { let s = 0, ws = 0
               for (let q = 0; q < row.fine.length; q += 1) { const bt = img.data[tirBandMap[b] * npx + row.fine[q]]; if (bt > 100) { s += planckRadiance(bt, nm / 1000) * row.weight[q]; ws += row.weight[q] } }
@@ -614,6 +631,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   let ebStats = null
   if (energy) {
     const truth = truthTemps.get('eb') || {}
+    // 根据状态类型找到对应的合成实验真值。
     const truthOf = (e) => (e.type === 'airTemperature' ? truth.airTemperature : e.type === 'wind' ? truth.windScale : e.type === 'vcmax' ? truth.vcmaxScale : truthSoil)
     const rows = energy.estimates.map((e) => {
       const t = truthOf(e)
@@ -634,6 +652,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
     return { key: e.key, type: e.type, truth, estimate: e.value, prior: e.prior, relativeError: e.value / truth - 1, z, dfs: e.dfs,
       within1Sigma: z !== null && Math.abs(z) <= 1, within2Sigma: z !== null && Math.abs(z) <= 2 }
   }).filter(Boolean)
+  // 分类型统计估计值相对真值的偏差。
   const stats = (type) => {
     const list = evaluation.filter((e) => e.type === type)
     if (!list.length) return null
@@ -688,6 +707,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   for (const [stage, rec] of Object.entries(recovery)) {
     for (const [type, v] of Object.entries(rec.byType)) {
       const unit = v.criterion.kind === 'relative' ? '%' : ` ${v.criterion.unit || ''}`
+      // 按验收口径选择百分比或绝对误差显示。
       const fmt = (e) => (v.criterion.kind === 'relative' ? (100 * e).toFixed(1) : e.toFixed(3))
       log(`参数恢复（${stage}）${type}：${v.count} 个，误差中位 ${fmt(v.medianError)}${unit}、最大 ${fmt(v.maxError)}${unit}（判据 ${fmt(v.criterion.median)}/${fmt(v.criterion.max)}），恢复率中位 ${Number(v.medianRecovery).toFixed(2)}，${v.passed === null ? '不可辨识（DFS < 0.2，只报告）' : v.passed ? '通过' : '未通过'}`)
     }
@@ -696,6 +716,7 @@ export async function runSceneRetrievalOsse(config, { log = () => {}, progress =
   return osse
 }
 
+// 加载反演 JSON 并建立相对路径解析基准。
 export function readRetrievalConfig(path) {
   const config = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))
   return { ...config, configDir: dirname(resolve(path)) }

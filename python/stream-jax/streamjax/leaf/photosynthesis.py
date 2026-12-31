@@ -59,6 +59,7 @@ class LeafParams:
     its five Collatz temperature-response parameters.
     """
 
+    # 记录光合途径和各项生化、气孔参数。
     def __init__(self, c4=False, vcmax25=60.0, ball_berry_slope=8.0, ball_berry0=0.01, rd_param=0.015, kv=0.6396,
                  stress=1.0, temp_corr=0.0, tparam=(0.2, 0.3, 288.0, 313.0, 328.0), annual_temperature=25.0,
                  beta=0.507, qls=1.0, sustained_npq=0.0):
@@ -87,6 +88,7 @@ class LeafParams:
         d.update(kw)
         return LeafParams(self.c4, **d)
 
+    # 按固定字段顺序显示叶参数，便于核查取值。
     def __repr__(self):
         return "LeafParams(c4=%s, %s)" % (self.c4, ", ".join(f"{k}={getattr(self, k)}" for k in _F))
 
@@ -140,6 +142,7 @@ def _quadratic_root(a, b, c, larger):
 class _Collatz:
     """Everything the Collatz resistance needs, built once per argument set (single source of the formulas)."""
 
+    # 将总同化函数与呼吸项组合成依赖胞间 CO₂ 的净同化函数。
     def __init__(self, leaf, T, par, vapor_pressure, pressure, rel_depth, co2, s=None, oxygen=None):
         s = default_settings("fe") if s is None else s
         k = lambda name: s["param.collatz." + name]
@@ -154,6 +157,7 @@ class _Collatz:
         tl = 1.0 + tc * jnp.exp(tp[0] * (tp[2] - T))
         cache = {}
 
+        # 缓存重复使用的 Q10 温度响应项。
         def q10(name):                                     # exp(ln(Q10) * qt), one evaluation per distinct Q10 value
             x = k(name)
             if x not in cache:
@@ -315,6 +319,7 @@ def _collatz_st(leaf, temperature, par, vapor_pressure, pressure, co2, density, 
     tc = leaf.temperature_correction
     qt = k["temperature_response_rate"] * (temperature - k["reference_temperature"]) * tc
 
+    # 用指定系数的对数和温度指数计算 Q10 响应。
     def q10(name):
         return jnp.exp(log(k[name]) * qt)
 

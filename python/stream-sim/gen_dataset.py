@@ -23,7 +23,9 @@ from hsml import params as P
 from hsml.engine import FacetEngine
 
 
+# 汇总采样设置、引擎和输入文件身份，作为断点续采的一致性依据。
 def sampling_plan(case: Path, engine: FacetEngine, args, us: np.ndarray) -> dict:
+    # 分块读取文件计算内容摘要，避免将大型引擎文件整体载入内存。
     def digest(path: Path) -> str:
         result = sha256()
         with path.open("rb") as stream:
@@ -45,6 +47,7 @@ def sampling_plan(case: Path, engine: FacetEngine, args, us: np.ndarray) -> dict
     }
 
 
+# 独占锁定采样计划，防止多个进程同时向同一数据集追加记录。
 def lock_plan(stream) -> None:
     try:
         if os.name == "nt":
@@ -58,6 +61,7 @@ def lock_plan(stream) -> None:
         raise ValueError("无法锁定采样计划，可能已有实例正在写入该数据集") from error
 
 
+# 核对已记录计划，扫描已有样本并返回完成索引与观测字段顺序。
 def resume_samples(out: Path, stream, plan: dict, us: np.ndarray) -> tuple[set[int], list[str] | None]:
     stream.seek(0)
     recorded = stream.read()
@@ -92,6 +96,7 @@ def resume_samples(out: Path, stream, plan: dict, us: np.ndarray) -> tuple[set[i
     return done, names
 
 
+# 解析采样参数，在锁定计划后启动新数据集或继续已有采样。
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--case", required=True, help="冻结输入目录（含 project.json、meteo.txt）")
@@ -132,11 +137,13 @@ def main() -> int:
         ap.error(str(error))
 
 
+# 分配待运行的样本并汇总成功与失败次数，有失败则返回非零退出码。
 def run_samples(out: Path, engine: FacetEngine, us: np.ndarray, done: set[int],
                 names: list[str] | None, workers: int) -> int:
     lock = threading.Lock()
     stats = {"ok": 0, "failed": 0}
 
+    # 跳过已完成索引，将单个样本转换为引擎参数并同步追加运行记录。
     def work(i: int) -> None:
         nonlocal names
         if i in done:
@@ -150,6 +157,8 @@ def run_samples(out: Path, engine: FacetEngine, us: np.ndarray, done: set[int],
                 print(f"[{i}] 失败：{str(exc)[:300]}", flush=True)
             return
         row = {"id": i, "theta": theta, "u": us[i].tolist(), **r}
+        if "bsm_smc" in theta:
+            row["soilMoistureUnit"] = P.BY_NAME["bsm_smc"].unit
         with lock:
             if names is None:
                 names = row["names"]

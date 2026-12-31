@@ -18,6 +18,7 @@ from streamjax.solve.voxel_forward import _accepted_scene, _plan_longwave
 NORMALS = ((0., 0., 1.), (0., 0., -1.), (-1., 0., 0.), (1., 0., 0.), (0., 1., 0.))
 
 
+# 构造单格建筑，保留各朝向独立温度。
 def _box(temperature):
     faces = VoxelFaceStates(jnp.array([0]), jnp.zeros((1, 5), jnp.int32),
                             jnp.ones((1, 5), bool), temperature[None, :], temperature[None, :])
@@ -25,6 +26,7 @@ def _box(temperature):
                       280., 280., face_states=faces)
 
 
+# 检查相机只响应实际相交面的温度。
 def test_camera_reads_only_the_intersected_face_temperature_and_derivative():
     with jax.experimental.enable_x64():
         normals = jnp.array(NORMALS)
@@ -32,6 +34,7 @@ def test_camera_reads_only_the_intersected_face_temperature_and_derivative():
         optics = VoxelOptics(jnp.zeros((1, 1)), jnp.zeros((1, 1)))
         light = VoxelIllumination(jnp.array([1., 1., 1.]), 0., 0., 255.)
 
+        # 对各面法线方向渲染热波段亮温。
         def thermal(temperature):
             return voxel_rt(_box(temperature), optics, light, jnp.array([10500.]), rays,
                             collision_orders=0, max_steps=4).brightness_temperature[:, 0]
@@ -42,6 +45,7 @@ def test_camera_reads_only_the_intersected_face_temperature_and_derivative():
             np.testing.assert_allclose(transform(thermal)(temperature), np.eye(5), atol=1e-9)
 
 
+# 验证各建筑面的直射按自身法线投影。
 def test_direct_flux_resolves_each_building_face_normal():
     optics = VoxelEBOptics(VoxelOptics(jnp.zeros((1, 1)), jnp.zeros((1, 1))), 0.05)
     light = VoxelEBLight(jnp.array([1., 1., 1.]), jnp.array([120.]), 0., 300.)
@@ -50,6 +54,7 @@ def test_direct_flux_resolves_each_building_face_normal():
     np.testing.assert_allclose(result.radiation.direct_shortwave[-5:], [120., 0., 0., 120., 120.], atol=1e-5)
 
 
+# 防止无效父索引通过负下标写入末体元。
 def test_invalid_face_parent_cannot_overwrite_the_last_physical_voxel():
     scene = _box(jnp.full(5, 320.))
     scene = scene._replace(face_states=scene.face_states._replace(cells=jnp.array([-1])))
@@ -59,6 +64,7 @@ def test_invalid_face_parent_cannot_overwrite_the_last_physical_voxel():
     np.testing.assert_array_equal(accepted.temperature_shaded, 290.)
 
 
+# 核查内墙未散射天空量按真实表面交点计算。
 @pytest.mark.parametrize("orders", [0, 1])
 def test_uncollided_sky_at_internal_wall_uses_native_surface_hits(orders):
     # Original GPU sky-only pass, projected on the -Z wall at (2, 0, 2).
@@ -82,6 +88,7 @@ def test_uncollided_sky_at_internal_wall_uses_native_surface_hits(orders):
     np.testing.assert_allclose(result.radiation.diffuse_shortwave[-4], expected, rtol=0., atol=.001)
 
 
+# 验证源面长波按受光与背阴面积混合。
 @pytest.mark.parametrize("cached", [False, True])
 def test_longwave_gather_uses_fractional_source_face_sunlit_area(cached):
     # A +X gather from the first box sees only the second box's -X wall.
@@ -103,6 +110,7 @@ def test_longwave_gather_uses_fractional_source_face_sunlit_area(cached):
         cache = _longwave_cache(prepared, 4, settings, receivers) if cached else None
         assert (cache is not None) == cached
 
+        # 提取指定接收面的长波吸收量。
         def received(lit_fraction):
             sampled = prepared._replace(sunlit=prepared.sunlit.at[source].set(lit_fraction))
             return _longwave(sampled, temp, 4, settings, cache=cache, receivers=receivers)[receiver]
@@ -114,6 +122,7 @@ def test_longwave_gather_uses_fractional_source_face_sunlit_area(cached):
         np.testing.assert_allclose(derivative, emitted_hot - emitted_cold, rtol=1e-10)
 
 
+# 检查复用长波缓存时消光、气象和温度仍可微。
 def test_longwave_cache_preserves_extinction_and_temperature_gradients_and_weather():
     material = np.zeros((1, 3, 1), np.int32)
     directions = jnp.array([[0., 1., 0.], [0., -1., 0.]])
@@ -123,6 +132,7 @@ def test_longwave_cache_preserves_extinction_and_temperature_gradients_and_weath
     settings = load("ve", overrides={"param.voxel_rt.direction_batch": 2})
     tiny = load("ve", overrides={"param.voxel_eb_radiation.longwave_cache_bytes": 1})
 
+    # 叠加两个天空和温度条件不同的节点输出。
     def flux(lad, temperature, cached):
         scene = VoxelScene(material, jnp.zeros(3), 1., lad, False, 295., 295.)
         p = _prepare_radiation(scene, optics, light, jnp.array([550.]), directions, None, 64, settings)
@@ -131,6 +141,7 @@ def test_longwave_cache_preserves_extinction_and_temperature_gradients_and_weath
         assert (cache is not None) == cached
         t = jnp.full((1, 3, 1, 2), 295.).at[0, 1, 0, :].set(temperature)
 
+        # 在缓存与重追踪模式下收集同一组长波结果。
         def node(weather, temperatures):
             return _longwave(weather, temperatures, 64, settings, cache=cache,
                              receivers=receivers if cached else None).ravel()[receivers].sum()
@@ -143,6 +154,7 @@ def test_longwave_cache_preserves_extinction_and_temperature_gradients_and_weath
     assert all(abs(float(value)) > 0 for value in gradients)
 
 
+# 容量溢出应按几何命中而非当前权重判断。
 def test_compact_proxy_marks_overflow_by_geometry_not_current_weight():
     from types import SimpleNamespace
     from streamjax.radiation.voxel_eb import _pack_proxy_events
@@ -159,6 +171,7 @@ def test_compact_proxy_marks_overflow_by_geometry_not_current_weight():
     np.testing.assert_allclose(surface, [.3])
 
 
+# 验证紧凑缓存可保留零厚度导数并处理容量不足。
 def test_compact_proxy_keeps_zero_depth_derivative_and_supports_overflow():
     ids = np.zeros((1, 4, 1), np.int32)
     d = jnp.array([[0., 1., 0.], [0., -1., 0.]])
@@ -168,6 +181,7 @@ def test_compact_proxy_keeps_zero_depth_derivative_and_supports_overflow():
     compact = load('ve')
     dense = load('ve', overrides={'param.voxel_eb_radiation.longwave_compact': False})
 
+    # 提取单格长波通量以比较不同缓存表示。
     def flux(lad, mode):
         scene = VoxelScene(ids, jnp.zeros(3), 1., lad, False, 300., 300., leaf_midplanes=np.ones_like(ids, bool))
         p = _prepare_radiation(scene, optics, light, jnp.array([550.]), d, None, 4, compact)
@@ -186,6 +200,7 @@ def test_compact_proxy_keeps_zero_depth_derivative_and_supports_overflow():
             np.testing.assert_allclose(evaluate(lad, mode), ref, rtol=2e-5, atol=2e-5, equal_nan=False)
 
 
+# 检查自动射线分批及缓存预算约束。
 def test_auto_ray_batches_and_cache_limits(monkeypatch):
     import importlib
     rt = importlib.import_module('streamjax.radiation.voxel_rt')
@@ -193,6 +208,7 @@ def test_auto_ray_batches_and_cache_limits(monkeypatch):
     monkeypatch.delenv('STREAMJAX_MAP_BATCH', raising=False)
     s = load('ve')
     p = s.section('param.voxel_rt')
+    # 对固定任务规模计算接收点和方向批宽。
     def plan():
         return rt._ray_batches(p, 20480, 64, 3, 4, 64)
     for room, limit in [(None, 256 << 20), (1 << 30, 128 << 20), (80 << 30, 8 << 30)]:
@@ -211,6 +227,7 @@ def test_auto_ray_batches_and_cache_limits(monkeypatch):
     assert plan() == (0, 0)
 
 
+# 相机索引不完整时必须回退而不是使用部分缓存。
 def test_camera_cache_uses_complete_index_set_or_falls_back():
     ids = np.array([0, -1, 0, 0, 0, 0], np.int32).reshape(1, 6, 1)
     scene = VoxelScene(ids, jnp.zeros(3), 1., .6, False, 295., 295.)
@@ -233,6 +250,7 @@ def test_camera_cache_uses_complete_index_set_or_falls_back():
     assert cache is None and not covered
 
 
+# 比较稀疏和稠密网格分批执行的辐射结果。
 @pytest.mark.parametrize("solver", ["rt", "eb", "scalar"])
 def test_sparse_numpy_grid_matches_dense_with_multiple_batches(monkeypatch, solver):
     monkeypatch.delenv("STREAMJAX_MAP_BATCH", raising=False)
@@ -242,6 +260,7 @@ def test_sparse_numpy_grid_matches_dense_with_multiple_batches(monkeypatch, solv
     light = VoxelIllumination(jnp.array([0., 1., 0.]), 500., 50.)
     directions = jnp.array([[0., 1., 0.], [0., -1., 0.]])
 
+    # 在指定网格表示上计算两阶散射场。
     def field(compact):
         s = load("ve", overrides={"param.voxel_rt.compact_receivers": compact, "param.voxel_rt.map_batch": 2,
                                   "param.voxel_rt.direction_batch": 2 if compact else 0})

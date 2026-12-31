@@ -9,7 +9,7 @@
 //     - 其他频段（0.5–100 GHz）按三锚点分段线性插值/边界钳位，支持显式 q 覆盖，不中止运行（健壮优先）。
 //   另提供水面/海面（SurfaceKind::Water）Stogryn 盐水 Debye 介电 + 风浪几何光学粗糙面 + 白冠的发射率（microwaveSeaSurface），
 //   大气传输见 microwave_atmosphere.h。
-// 约定：频率 GHz，含水量 m³ m⁻³（>1 且 ≤80 按百分数 ÷100），温度 K，入射角度（0–70°），
+// 约定：频率 GHz，土壤体积含水量 m³/m³（模型适用域 0–0.8），温度 K，入射角度（0–70°），
 //   粗糙度 RMS 与相关长度 mm，VWC kg m⁻²；单像元输入越界时不抛异常，返回 ok=false 与 NaN。
 // ==========================================================================
 
@@ -219,6 +219,7 @@ inline MicrowaveSurface microwaveDielectricSurface(const std::complex<double>& p
 }
 
 // 作用：土壤表面（Mironov 2009 + Fresnel + Q/H/N 粗糙度；一维与三维同源）。
+// soilMoisture 仅为 m³/m³，模型适用范围 [0, 0.8]，超出时返回无效结果。
 inline MicrowaveSurface microwaveSoilSurface(double frequencyGHz, double soilMoisture, double incidenceDeg,
                                              double clayFraction = kDefaultMicrowaveClay,
                                              double roughnessRmsMm = kDefaultMicrowaveRmsMm,
@@ -228,7 +229,6 @@ inline MicrowaveSurface microwaveSoilSurface(double frequencyGHz, double soilMoi
 {
     MicrowaveSurface out;
     if (!std::isfinite(soilMoisture) || !std::isfinite(clayFraction)) return out;
-    if (soilMoisture > 1.0 && soilMoisture <= 80.0) soilMoisture *= 0.01;
     if (soilMoisture < 0.0 || soilMoisture > 0.8 || clayFraction < 0.0 || clayFraction > 1.0) return out;
     if (!std::isfinite(frequencyGHz) || frequencyGHz < kMicrowaveFreqMinGHz || frequencyGHz > kMicrowaveFreqMaxGHz)
         return out;

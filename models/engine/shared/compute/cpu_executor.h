@@ -1,3 +1,5 @@
+// 对索引区间分块执行 CPU 工作，支持协作取消与跨线程异常转交。
+
 #pragma once
 
 #include <algorithm>

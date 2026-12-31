@@ -57,12 +57,14 @@ struct Api {
 #else
     void* loader = nullptr;
 #endif
+    // 检查 Vulkan 符号地址并写入对应的接口指针。
     template <class Function>
     static void load(Function& pointer, PFN_vkVoidFunction entry, const char* name)
     {
         if (!entry) throw std::runtime_error(std::string("Vulkan loader lacks ") + name);
         pointer = reinterpret_cast<Function>(entry);
     }
+    // 按平台打开 Vulkan 加载器，获取全局入口。
     void open()
     {
 #ifdef _WIN32
@@ -75,18 +77,21 @@ struct Api {
         if (!vkGetInstanceProcAddr) throw std::runtime_error("Vulkan loader is unavailable");
         load(vkCreateInstance, vkGetInstanceProcAddr(nullptr, "vkCreateInstance"), "vkCreateInstance");
     }
+    // 解析实例级设备枚举与选择接口。
     void bindInstance(VkInstance instance)
     {
 #define LOAD_INSTANCE(name) load(name, vkGetInstanceProcAddr(instance, #name), #name);
         STREAM_GPU_INSTANCE(LOAD_INSTANCE)
 #undef LOAD_INSTANCE
     }
+    // 解析逻辑设备级资源和命令接口。
     void bindDevice(VkDevice device)
     {
 #define LOAD_DEVICE(name) load(name, vkGetDeviceProcAddr(device, #name), #name);
         STREAM_GPU_DEVICE(LOAD_DEVICE)
 #undef LOAD_DEVICE
     }
+    // 释放当前平台的 Vulkan 动态库句柄。
     ~Api()
     {
 #ifdef _WIN32
@@ -109,8 +114,11 @@ public:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         void* address = nullptr;
         std::size_t bytes = 0;
+        // 返回可供主机访问的缓冲映射地址。
         void* data() override { return address; }
+        // 返回存储缓冲的字节容量。
         std::size_t size() const override { return bytes; }
+        // 按依赖顺序解除映射并释放缓冲和设备内存。
         ~Storage() override
         {
             if (!owner || owner->abandoned) return;
@@ -146,12 +154,15 @@ public:
     std::vector<Kernel> kernels;
     bool abandoned = false;
 
+    // 将计算阶段与失败原因组合为后端错误。
     std::runtime_error failure(const std::string& what) const { return std::runtime_error(std::string(options.label) + " Vulkan: " + what); }
+    // 拦截失败的 Vulkan 调用并报告对应操作。
     void check(VkResult result, const char* action) const
     {
         if (result != VK_SUCCESS) throw failure(std::string(action) + " failed (VkResult " + std::to_string(result) + ")");
     }
 
+    // 按计算选项建立 Vulkan 实例、计算设备和命令资源。
     void initialize()
     {
         api.open();
@@ -211,6 +222,7 @@ public:
         check(api.vkCreateFence(device, &fenceInfo, nullptr, &fence), "create fence");
     }
 
+    // 释放计算管线、描述符、命令资源和设备。
     ~Implementation()
     {
         if (abandoned || !device) return;  // 编译超时：驱动线程可能还在用设备，对象留给进程退出时回收
@@ -229,6 +241,7 @@ public:
         if (instance && api.vkDestroyInstance) api.vkDestroyInstance(instance, nullptr);
     }
 
+    // 根据读回和设备驻留要求选择内存并创建缓冲。
     std::shared_ptr<Buffer> buffer(std::size_t bytes, bool readback, bool preferDevice = false)
     {
         if (bytes > rangeLimit) throw failure("buffer exceeds maxStorageBufferRange");
@@ -270,6 +283,7 @@ public:
         return storage;
     }
 
+    // 由 SPIR-V、绑定数量和推送常量大小建立计算管线。
     int kernel(const std::uint32_t* spirv, std::size_t bytes, std::uint32_t bindings, std::uint32_t pushBytes, const char* kernelName)
     {
         if (abandoned) throw failure("device abandoned after a compile timeout");
@@ -343,6 +357,7 @@ public:
         return static_cast<int>(kernels.size()) - 1;
     }
 
+    // 把目标缓冲关联到所选内核的描述符槽位。
     void bind(int index, std::uint32_t binding, const std::shared_ptr<Buffer>& target)
     {
         Kernel& k = kernels.at(static_cast<std::size_t>(index));
@@ -355,6 +370,7 @@ public:
         k.bound[binding] = target;
     }
 
+    // 为选定内核提交工作组和推送常量，完成同步后返回。
     void dispatch(int index, std::uint32_t groups, const void* push, std::size_t pushBytes)
     {
         Kernel& k = kernels.at(static_cast<std::size_t>(index));
@@ -381,22 +397,31 @@ public:
     }
 };
 
+// 复制计算选项并初始化内部设备实现。
 VulkanCompute::VulkanCompute(const ComputeOptions& options) : m_impl(std::make_unique<Implementation>())
 {
     m_impl->options = options;
     m_impl->initialize();
 }
 VulkanCompute::~VulkanCompute() = default;
+// 读取当前计算设备名称，供运行摘要使用。
 const std::string& VulkanCompute::deviceName() const { return m_impl->name; }
+// 查询单个存储缓冲可绑定的最大字节数。
 std::size_t VulkanCompute::maxStorageRange() const { return m_impl->rangeLimit; }
+// 返回单次调度允许的工作组上限。
 std::size_t VulkanCompute::maxGroups() const { return m_impl->groupLimit; }
+// 按字节数与读回需求申请后端缓冲。
 std::shared_ptr<VulkanCompute::Buffer> VulkanCompute::buffer(std::size_t bytes, bool readback) { return m_impl->buffer(bytes, readback); }
+// 申请仅供设备侧计算使用的缓冲。
 std::shared_ptr<VulkanCompute::Buffer> VulkanCompute::deviceBuffer(std::size_t bytes) { return m_impl->buffer(bytes, false, true); }
+// 注册着色器及资源布局，返回后续调度使用的内核编号。
 int VulkanCompute::kernel(const std::uint32_t* spirv, std::size_t bytes, std::uint32_t bindings, std::uint32_t pushBytes, const char* name)
 {
     return m_impl->kernel(spirv, bytes, bindings, pushBytes, name);
 }
+// 将共享缓冲对象绑定至指定内核的资源槽。
 void VulkanCompute::bind(int kernel, std::uint32_t binding, const std::shared_ptr<Buffer>& target) { m_impl->bind(kernel, binding, target); }
+// 将组数和推送数据交给计算后端执行。
 void VulkanCompute::dispatch(int kernel, std::uint32_t groups, const void* push, std::size_t pushBytes)
 {
     m_impl->dispatch(kernel, groups, push, pushBytes);
@@ -408,17 +433,25 @@ void VulkanCompute::dispatch(int kernel, std::uint32_t groups, const void* push,
 
 namespace stream_engine::gpu {
 class VulkanCompute::Implementation {};
+// 未编译 Vulkan 时在创建计算器前报告错误。
 VulkanCompute::VulkanCompute(const ComputeOptions&) { throw std::runtime_error("STREAM was built without Vulkan"); }
 VulkanCompute::~VulkanCompute() = default;
+// 未编译 Vulkan 时不存在设备名称，调用即报错。
 const std::string& VulkanCompute::deviceName() const { throw std::logic_error("Vulkan is unavailable"); }
+// 无设备时以零表示不可用的存储范围。
 std::size_t VulkanCompute::maxStorageRange() const { return 0; }
+// 无设备时以零表示无可调度工作组。
 std::size_t VulkanCompute::maxGroups() const { return 0; }
+// 无 Vulkan 构建拒绝申请计算缓冲。
 std::shared_ptr<VulkanCompute::Buffer> VulkanCompute::buffer(std::size_t, bool) { throw std::logic_error("Vulkan is unavailable"); }
+// 无 Vulkan 构建拒绝注册 SPIR-V 内核。
 int VulkanCompute::kernel(const std::uint32_t*, std::size_t, std::uint32_t, std::uint32_t, const char*)
 {
     throw std::logic_error("Vulkan is unavailable");
 }
+// 无 Vulkan 构建拒绝更新资源绑定。
 void VulkanCompute::bind(int, std::uint32_t, const std::shared_ptr<Buffer>&) { throw std::logic_error("Vulkan is unavailable"); }
+// 无 Vulkan 构建拒绝提交计算工作组。
 void VulkanCompute::dispatch(int, std::uint32_t, const void*, std::size_t) { throw std::logic_error("Vulkan is unavailable"); }
 }  // namespace stream_engine::gpu
 

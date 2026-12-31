@@ -40,6 +40,7 @@ layout(push_constant) uniform Push { uint offset; uint count; } pc;
 #define PXM_FLAG_TILT 8
 #define PXM_FLAG_SKIP 16
 
+// 根据变量、时间帧和像元映射从强迫缓冲取空间加权样本。
 float sampleVariable(int variable, int frame, uint s)
 {
     uint cells = uint(shared_[21]);
@@ -53,6 +54,7 @@ float sampleVariable(int variable, int frame, uint s)
     return pxm_sample4(values, weights, shared_[20] != 0.0);
 }
 
+// 从时次共享区恢复 NOAA 太阳近似使用的赤纬、均时差和时间项。
 PxmNoaaTime noaaTime(int at)
 {
     PxmNoaaTime t;
@@ -74,6 +76,7 @@ void diffuseDiagnostics(float global, float sza, int doy, float configured, bool
     limited = diffuse > pxm_requestedDiffuse(global, sza, configured, doy) + 1e-12;
 }
 
+// 逐像元计算气象强迫、站心几何和直散分配，写入能量节点与短波作业。
 void main()
 {
     if (gl_GlobalInvocationID.x >= pc.count) return;

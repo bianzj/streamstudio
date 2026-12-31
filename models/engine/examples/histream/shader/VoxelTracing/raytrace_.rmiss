@@ -4,7 +4,7 @@
 // 数据流：被 raytrace_.rgen 的 traceRayEXT（missIndex = 0）调用；raygen 随后把 -80 写入 outImage，
 //   与命中标记 -70（raytrace_.rchit）区分。
 // 与其他文件的关系：配套 raytrace_.rgen / raytrace_.rchit / raytraceShadow_.rmiss。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460
@@ -41,6 +41,7 @@
 
 layout(location = 0) rayPayloadInEXT hitValue hitID;
 
+// 用位置 0 的数值载荷回传未命中哨兵，与最近命中的标记区分。
 void main()
 {
     // -80 为“主光线未命中”的固定标记。

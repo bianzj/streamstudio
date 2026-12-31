@@ -38,7 +38,7 @@ struct LeafOptics {
     float reflTir = 0.025f, transTir = 0.0f;
 };
 
-// 结构体 SoilOptics：BSM 土壤参数（brightness 亮度；latitude / longitude 为 BSM 光谱形状参数，非地理坐标，待核对）。
+// BSM 土壤光谱：brightness 为亮度，latitude / longitude 是决定三条基谱权重的角度（度），不是地理坐标。
 struct SoilOptics {
     float brightness = 0.25f, latitude = 25.0f, longitude = 45.0f;
 };

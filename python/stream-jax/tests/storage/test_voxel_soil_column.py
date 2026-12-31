@@ -66,20 +66,22 @@ int main(int argc, char** argv)
 CASES = np.stack([
     np.r_[310., 287., 1.15, 1.8e6, 1200., .5, .25, np.linspace(299., 285., 8),
           [.18, .23, .26, .3, .18, .34, .36, .4]],
-    np.r_[291., 301., 1.92, 2.4e6, 3600., .45, 18., np.linspace(303., 294., 8),
-          [20., 58., 12., 21., 56., 17., 12., 52.]],
+    np.r_[291., 301., 1.92, 2.4e6, 3600., .45, .18, np.linspace(303., 294., 8),
+          [.20, .58, .12, .21, .56, .17, .12, .52]],
     np.r_[297., 294., .0, 2.0e6, .25, .45, .25, np.linspace(297.04, 294., 8), np.full(8, .21)],
     np.r_[294., 294., 1.2, 2.0e6, 900., .45, .25, np.full(8, 294.), np.full(8, .30)],
     np.r_[301., 284., .45, 2e5, 1100., .5, .42, np.linspace(298., 284., 8), np.full(8, .10)],
 ])
 
 
+# 在八节点土柱对照中使用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 准备原生体元土柱计算接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     raw_shader, raw_global = FUNCTIONS.read_bytes(), GLOBAL.read_bytes()
@@ -110,6 +112,7 @@ def native(tmp_path_factory):
     )
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", str(source), "-o", str(executable)], check=True)
 
+    # 执行原生对照并保留二维样本布局。
     def compare(bits, points):
         data = "".join(" ".join(format(v, ".17g") for v in row) + "\n" for row in points)
         result = subprocess.run([str(executable), str(bits)], input=data, text=True, capture_output=True, check=True)
@@ -118,6 +121,7 @@ def native(tmp_path_factory):
     return compare
 
 
+# 合并表面通量、牛顿斜率和整列温度。
 def _model(parameters):
     surface, bottom, k, capacity, dt, saturated, reference = parameters[:7]
     result = column(parameters[7:15], bottom, k, capacity, dt, variant="ve",
@@ -125,6 +129,7 @@ def _model(parameters):
     return jnp.concatenate((jnp.stack((result.flux(surface), result.flux_slope())), result.profile(surface)))
 
 
+# 核对原生剖面、储热与表温响应。
 def test_column_profile_storage_and_newton_slope_match_native(native):
     actual = np.asarray(jax.jit(jax.vmap(_model))(CASES))
     reference64 = native(64, CASES)
@@ -147,7 +152,8 @@ def test_column_profile_storage_and_newton_slope_match_native(native):
     print(f"native f32 maximum profile difference {np.max(np.abs(aligned[:,2:]-reference32[:,2:])):.3e}")
 
 
-@pytest.mark.parametrize("point", CASES[[0, 1, 4]], ids=["layer-moisture", "percent-and-saturation", "low-capacity-floor"])
+# 按原生中心差分验证土柱自动微分。
+@pytest.mark.parametrize("point", CASES[[0, 1, 4]], ids=["layer-moisture", "fraction-and-saturation", "low-capacity-floor"])
 def test_column_gradients_against_native_centered_differences(native, point):
     step = 2e-5 * np.maximum(np.abs(point), .005)
     offsets = np.diag(step)

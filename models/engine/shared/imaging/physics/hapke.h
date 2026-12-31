@@ -52,6 +52,7 @@ inline double hapkeHemisphericalEmissivityFromBase(double K, double base)
     return std::clamp(value, 0.0, 1.0);
 }
 
+// 对方向发射率作半球积分，得到可与输入目标比较的发射率。
 inline double hapkeHemisphericalEmissivity(double K, double albedo)
 {
     const double w = std::clamp(albedo, 0.0, 0.999999);
@@ -86,6 +87,7 @@ inline double hapkeDirectionalEmissivity(double viewZenithDeg, double K, double 
 // View-zenith lookup: the albedo is solved once, then the table is filled with e(z) for that albedo.
 class SoilEmissivityTable {
 public:
+    // 由半球发射率反求反照率，再按 0.1° 间隔填充方向表。
     void build(double K, double hemisphericalEmissivity)
     {
         const double target = std::clamp(hemisphericalEmissivity, 1e-6, 1.0);
@@ -93,6 +95,7 @@ public:
         k_ = std::max(K, 1e-8);
         for (int step = 0; step <= kSteps; ++step) values_[step] = hapkeEmissivity(90.0 * step / kSteps, k_, albedo_);
     }
+    // 对观测天顶角线性插值，非有限角度采用天顶值。
     double at(double viewZenithDeg) const
     {
         if (!std::isfinite(viewZenithDeg)) return values_[0];
@@ -101,9 +104,11 @@ public:
         const double fraction = position - index;
         return values_[index] * (1.0 - fraction) + values_[index + 1] * fraction;
     }
+    // 返回建表时反求的单次散射反照率。
     double albedo() const { return albedo_; }
     // 2026-12-11：GPU 成像上传整张表（pixel_imaging.comp hapkeAt 按同一规则插值）。
     static constexpr int steps() { return kSteps; }
+    // 只读访问含两个端点的 901 个角度样本。
     const std::array<double, 901>& values() const { return values_; }
 
 private:

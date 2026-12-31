@@ -24,6 +24,7 @@ class ForwardOperator:
     jacobian: Callable | None = None
     gradient: Literal["none", "autodiff", "provided"] = "none"
 
+    # 检查梯度来源声明与显式雅可比回调是否一致。
     def __post_init__(self):
         if self.gradient not in ("none", "autodiff", "provided"):
             raise ValueError(f"Unknown gradient declaration {self.gradient!r}")

@@ -710,9 +710,9 @@ PrimMesh VoxelDesigner::createTriCube_wall(Shape shape, float stepSize)
     return voxelTriModel;
 }
 
-// 模块：建筑屋顶网格——只含最顶一层（k = height/stepSize - 1）的顶面，与 createTriCube_wall 配合。
+// 模块：建筑屋顶网格——只含最顶一层（k = nHeight − 1）的顶面，与 createTriCube_wall 配合。
 // 输入：shape（米）、stepSize（米）；输出：PrimMesh，顶面位于 z = k+1，voxelIds 的 z 为 k。
-// 说明：顶点单位为体元；meshcenter 为米单位的水平中心（与顶点单位不一致，待核对）。
+// 说明：顶点以格为单位；meshcenter 直接取 (shape.length/2, shape.width/2, 0)，仍以米计，未除以 stepSize。
 PrimMesh VoxelDesigner::createTriCube_roof(Shape shape, float stepSize)
 {
     PrimMesh voxelTriModel;
@@ -1068,7 +1068,7 @@ PrimMesh VoxelDesigner::createTriEllipsoid(Shape shape, float stepSize)
 
 // 模块：判断整数点是否严格落在由前 4 个顶点围成的凸四边形内（ploys 少于 4 个点返回 false）。
 // 方法：对四条边依次求叉积，四个符号全正或全负则在内部；点在边上（符号为 0）视为在外。
-// 说明：叉积结果被赋给 int，浮点顶点坐标会被截断（待核对是否有意）。
+// 说明：顶点保留浮点坐标，截断发生在叉积结果赋给 int 时；绝对值小于 1 的叉积也会按零处理。
 bool VoxelDesigner::isInPloy(nvmath::vec2i testPoint, std::vector<nvmath::vec2f> ploys)
 {
     if (ploys.size() < 4) return false;
@@ -1129,7 +1129,7 @@ std::vector<glm::ivec3> VoxelDesigner::createBackground(float sceneLength, float
 
 // 模块：背景平面三角网格（原有 doxygen 说明见下）。
 // 说明：bgZ = -1，网格位于 z = bgZ+1 = 0 的平面；体元 id 记在 (i, j, -1)，即背景体元层在
-//       z=-1；每个格子 6 个顶点；meshcenter、faceIds、isValids 均未设置（调用方如需使用，待核对）。
+//       z=−1；createTriBackgroundGrid 每格写 6 个顶点，不填 meshcenter、faceIds、isValids；场景建链接时直接指定 faceId=5。
 /// Create a triangle background
 /// \param sceneLength
 /// \param sceneWidth
@@ -1468,7 +1468,7 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif(std::string heightPath, float s
      */
 
     // 步骤 2：minReHeightScanline 保存每个像元与四邻的最小层数；本函数内只写入、未被读取，
-    // 函数末尾释放（待核对其用途）。
+    // 后续面判定直接使用局部 minReHeight，函数末尾释放该数组。
     FLOAT* minReHeightScanline = new FLOAT[static_cast<std::size_t>(nImgSizeX) * static_cast<std::size_t>(nImgSizeY)];
 
     float minReHeight, rightReHeight, leftReHeight, upReHeight, downReHeight;
@@ -1504,7 +1504,7 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif(std::string heightPath, float s
              */
             // 步骤 4：登记体元：本像元为局部最低时只留顶层体元 (i, j, cur-1)（高度为 0 的像元直接跳过）；
             // 否则保留 minReHeight..cur-1 的竖向体元，并按各侧邻居高度设置 isValids（前/后/左/右/上）。
-            // 说明：isValids 的侧面判据用 “体元层号 > 邻居层数”，层号等于邻居层数的体元不算（待核对）。
+            // 四个侧面有效位都要求层号严格大于邻列层数；相等时不置位。下方的侧面几何按列间高度差另行生成。
             if (curReHeight == minReHeight)
             {
                 if (curReHeight == 0) continue;
@@ -1561,7 +1561,7 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif(std::string heightPath, float s
             voxelTriModel.nIndices += 6;
 
             // 步骤 6：四个侧面（left / right / up / down），仅当该侧邻居层数低于本像元时生成，
-            // 面片范围从邻居高度到本像元高度；up 侧的索引顺序为 0,2,1,0,3,2（法向朝外，待核对）。
+            // 面片跨越两列的高度差；up 邻居位于 j−1，索引 0,2,1 和 0,3,2 在原始 XYZ 坐标中均产生朝 −Y 的外法线。
             // left pixel
             if (leftReHeight < curReHeight)
             {
@@ -1662,7 +1662,7 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif(std::string heightPath, float s
 
 // 模块：屋顶——由高度栅格生成每个像元最顶层体元及其顶面三角形（建筑的屋顶部分）。
 // 输入：heightPath 高度图路径（米）；targetSize 目标网格尺寸，其 x 和 z 被当作重采样后的
-//       图像宽、高（体元数；y 未使用，待核对）；stepSize 体元边长（米）。
+//       图像宽、高（转为整数格数，未读取 y）；stepSize 为把高度换算成层数的体元边长（米）。
 // 输出：PrimMesh——只含顶面网格，voxelIds 为 (i, j, cur-1) 顶层体元，faceIds / isValids 同序。
 // 说明：与 createTriEntitiesFromTif 的区别是先用 cv::resize 重采样到 targetSize，
 //       且只登记最顶层体元；墙体由 createTriEntitiesFromTif_wall 配套生成。
@@ -1755,7 +1755,7 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif_roof(std::string heightPath, gl
      *      y
      */
 
-    // 步骤 3：minReHeightScanline 只写不读（待核对）；下面逐内部像元处理。
+    // 步骤 3：逐内部像元生成屋顶。最小层数写入 minReHeightScanline，后续直接使用局部值，不回读数组。
     FLOAT* minReHeightScanline = new FLOAT[static_cast<std::size_t>(nImgSizeX) * static_cast<std::size_t>(nImgSizeY)];
 
     float minReHeight, rightReHeight, leftReHeight, upReHeight, downReHeight;
@@ -1950,7 +1950,7 @@ PrimMesh VoxelDesigner::createTriEntitiesFromTif_wall(std::string heightPath, gl
      *      y
      */
 
-    // 步骤 2：minReHeightScanline 只写不读（待核对）；下面逐内部像元处理。
+    // 步骤 2：逐内部像元生成墙面。最小层数写入 minReHeightScanline，后续直接使用局部值，不回读数组。
     FLOAT* minReHeightScanline = new FLOAT[static_cast<std::size_t>(nImgSizeX) * static_cast<std::size_t>(nImgSizeY)];
 
     float minReHeight, rightReHeight, leftReHeight, upReHeight, downReHeight;

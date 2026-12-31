@@ -74,6 +74,7 @@ def _stacks(ctx, *, label: str):
     return t_stack, u_stack, q_stack, kept_names
 
 
+# 合并同一归一化配置下的多传感器温度，记录被拒绝和成功融合的像元。
 def multisensor(ctx):
     from streamfusion.fusion import NormalizedField, fuse_l3n
     from streamnormal.profile import NormalizationProfile
@@ -105,6 +106,7 @@ def multisensor(ctx):
                        "fusedPixels": int(np.isfinite(result.temperature_k).sum())})
 
 
+# 按时间堆叠温度、质量和不确定度，执行合成并报告有效像元数。
 def temporal(ctx):
     from streamfusion.composite.temporal import temporal_composite
 

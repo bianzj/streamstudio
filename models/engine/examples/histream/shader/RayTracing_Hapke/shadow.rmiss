@@ -6,8 +6,7 @@
 //   只有光线什么也没打中才会进入本着色器，把 isHit 改回 false，
 //   于是 isHit 的最终值即“是否被遮挡”。
 // 与其他文件的关系：ShadowHitPayload 定义在 ../settings.h；与 rmiss.rmiss（主光线 miss）配套。
-// 归档说明：cases/ 下是各方法的历史变体副本，CMake 当前编译的是 shader/RayTracing、voxeleb、voxelrt 等目录；
-//   include 用 "../xxx" 相对 shader/<子目录> 书写，故变体需复制到该层级目录后才能编译（shadersCompile.py 用 versionName 选目录，待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 /*
@@ -51,6 +50,7 @@
 // payload 与 offline.rgen 中 shadow_payload（location = 1）对应。
 layout(location = 1) rayPayloadInEXT ShadowHitPayload payload;
 
+// 阴影射线穿出场景时清除遮挡标志，命中时则保留发射前的初值。
 void main()
 {
   // 未命中任何几何 → 光线未被遮挡。

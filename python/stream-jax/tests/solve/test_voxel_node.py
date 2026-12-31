@@ -34,6 +34,7 @@ NATIVE_SOURCES = {
 }
 
 
+# 校验固定辐射参照所依赖的着色器版本。
 @pytest.fixture(scope="module", autouse=True)
 def native_sources():
     for relative, expected in NATIVE_SOURCES.items():
@@ -41,12 +42,14 @@ def native_sources():
         assert sha256(native.read_bytes()).hexdigest() == expected, f"Recheck the VoxelEB transcription: {native}"
 
 
+# 局部启用双精度核对求解梯度。
 @pytest.fixture(autouse=True)
 def float64():
     with enable_x64():
         yield
 
 
+# 按输入坐标分别施加正负扰动计算雅可比。
 def central_jacobian(function, point, steps):
     identity = np.eye(len(point))
     return np.stack([(function(point + step * axis) - function(point - step * axis)) / (2. * step)
@@ -69,6 +72,7 @@ def test_voxel_net_radiation_uses_shader_emission():
         np.testing.assert_allclose(net(180., 288., temperature, reflectance, transmittance,
                                        is_leaf=leaf, variant="ve"), bounded, atol=1e-9, rtol=1e-10)
 
+        # 用体元净辐射公式区分叶片和其他材料。
         def radiation(values):
             return net(*values, is_leaf=leaf, variant="ve")
 
@@ -77,6 +81,7 @@ def test_voxel_net_radiation_uses_shader_emission():
         np.testing.assert_allclose(jax.jacfwd(radiation)(values), difference, atol=1e-8, rtol=1e-8)
 
 
+# 保存温度、气象、阻抗和辐射等节点测试条件。
 class Case(NamedTuple):
     temperature: np.ndarray
     air_temperature: float
@@ -110,6 +115,7 @@ CASES = (
 WATER_CAPACITY = 4.18e6
 
 
+# 按材料和迭代次数重现原生阻尼。
 def engine_damping(iteration, leaf):
     # budget.comp:285-288
     if iteration < 8:
@@ -119,12 +125,14 @@ def engine_damping(iteration, leaf):
     return .2 if leaf else .25
 
 
+# 非有限候选先退回原温度，再执行物理限幅。
 def engine_temperature(temperature, residual, response, damping):
     # budget.comp:404-405,447-450,513-517 and global.glsl:178-180
     candidate = temperature + np.clip(damping * residual / np.maximum(response, 1.), -5., 5.)
     return np.clip(np.where(np.isfinite(candidate), candidate, temperature), 175., 380.)
 
 
+# 独立计算水面潜热和更新斜率。
 def native_water_evap(temperature, density, pressure, vapor, aero, surface, coefficient):
     # evapo.comp:159-196, functions.glsl:190-202, global.glsl:160-161,
     # budget.comp:271-273,313-330
@@ -186,6 +194,7 @@ def native_pass(case, material, iteration):
     return np.stack((updated, rn, h, le, g, residual, response))
 
 
+# 把算例拆成表面、强迫、辐射与储热输入。
 def node_inputs(case, material):
     density = 100. * (case.pressure - .378 * case.vapor_pressure) / (287.05 * case.air_temperature)
     forcing = VoxelForcing(case.air_temperature, case.vapor_pressure, case.pressure, density, 412.,
@@ -201,8 +210,10 @@ def node_inputs(case, material):
     return surface, forcing, radiation, storage
 
 
+# 核对给定辐射下的一次能量更新。
 @pytest.mark.parametrize("material", ["soil", "building", "water"])
 def test_fixed_radiation_pass_matches_shader_balance(material):
+    # 把迭代温度与通量打包为同序结果。
     def energy(case, iteration):
         inputs = node_inputs(case, material)
         initial = initial_iteration(case.temperature, inputs[1])
@@ -222,6 +233,7 @@ def test_fixed_radiation_pass_matches_shader_balance(material):
 @pytest.mark.parametrize("material", ["soil", "building", "water"])
 def test_fixed_radiation_engine_iteration_matches_shader_stop(material):
     """command.cpp:732-768,837-840,847-874 and budget.comp:452-456,482-505."""
+    # 按材料在引擎模式下求节点平衡。
     def engine(case):
         return node_balance(case.temperature, *node_inputs(case, material), material=material, mode="engine")
 
@@ -245,6 +257,7 @@ def reference_root(case, material):
     """Bisection of the selected GLSL residual at fixed absorbed radiation."""
     lower, upper = np.full(2, 220.), np.full(2, 365.)
 
+    # 取给定温度处的原生能量残差。
     def residual(t):
         return native_pass(case._replace(temperature=t), material, 0)[5]
 
@@ -257,6 +270,7 @@ def reference_root(case, material):
     return .5 * (lower + upper)
 
 
+# 对照独立温度根并检查隐式梯度。
 @pytest.mark.parametrize("material", ["soil", "building", "water"])
 def test_fixed_radiation_implicit_temperature_and_gradient(material):
     variables = {
@@ -271,6 +285,7 @@ def test_fixed_radiation_implicit_temperature_and_gradient(material):
         variables.update(depth=1e-5, evaporation=1e-5, sunlit_fraction=1e-5)
     parameters = jnp.asarray([getattr(DAY, name) for name in variables])
 
+    # 对指定材料调用精确节点求解。
     def solve(p):
         case = DAY._replace(**dict(zip(variables, p)))
         return node_balance(case.temperature, *node_inputs(case, material), material=material, mode="exact")
@@ -281,6 +296,7 @@ def test_fixed_radiation_implicit_temperature_and_gradient(material):
     np.testing.assert_allclose(solution.temperature, expected, atol=1e-9, rtol=0)
     np.testing.assert_allclose(solution.flux.residual, 0., atol=1e-8, rtol=0)
 
+    # 只提取节点温度用于扰动和求导。
     def temperature(p):
         return solve(p).temperature
 
@@ -309,6 +325,7 @@ def test_voxel_direct_soil_heat_ratio():
 
 def test_voxel_mixed_water_storage_rates():
     """evapo.comp:230-239 and budget.comp:418-420."""
+    # 将水层储热通量与斜率一起输出。
     def storage(p):
         return jnp.stack(water_layer(p[0], p[1], p[2], volumetric_heat_capacity=p[3], mixing_depth=p[4],
                                      variant="ve"))
@@ -327,6 +344,7 @@ def test_voxel_mixed_water_storage_rates():
 
 def test_voxel_water_evaporation_and_condensation():
     """evapo.comp:191-197 and budget.comp:313-330."""
+    # 由气动阻抗建立换热输入后计算水面蒸发。
     def latent(p, explicit_resistance=True):
         t, density, pressure, vapor, aero, surface, coefficient = p
         return jnp.stack(water_evap(t, density, pressure, vapor, density * 1004. / aero, surface, coefficient,
@@ -343,6 +361,7 @@ def test_voxel_water_evaporation_and_condensation():
     np.testing.assert_allclose(jax.jacfwd(latent)(parameters), difference, atol=1e-7, rtol=1e-7)
 
 
+# 验证体元阻尼、温度增量及方向导数。
 @pytest.mark.parametrize("leaf", [False, True])
 def test_voxel_temperature_damping_and_newton_step(leaf):
     temperature = jnp.array([300., 293., 289., 378., 177., 310., 330.])
@@ -355,6 +374,7 @@ def test_voxel_temperature_damping_and_newton_step(leaf):
         actual = newton_step(temperature, residual, response, iteration=iteration, is_leaf=leaf, variant="ve")
         np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)
 
+    # 固定迭代编号，对比叶片和其他材料更新。
     def update(arguments):
         return newton_step(*arguments, iteration=8, is_leaf=leaf, variant="ve")
 
@@ -366,6 +386,7 @@ def test_voxel_temperature_damping_and_newton_step(leaf):
                                atol=1e-9, rtol=1e-8)
 
 
+# 核对含无穷值时的回退、限幅次序与导数。
 @pytest.mark.parametrize("damping", [0., .5])
 def test_voxel_newton_handles_infinities_in_native_update_order(damping):
     temperature = np.array([300., 300., 300., 300., 300., 300., 300., 300., 379.])
@@ -388,6 +409,7 @@ def test_voxel_collatz_stomatal_damping():
     np.testing.assert_array_equal(voxel_stomatal_relaxation(fresh, previous, 0), fresh)
     np.testing.assert_allclose(voxel_stomatal_relaxation(fresh, previous, 3), expected, atol=1e-12, rtol=1e-12)
 
+    # 在指定迭代位置评价气孔阻抗松弛。
     def damp(p):
         return voxel_stomatal_relaxation(p[0], p[1], 3)
 

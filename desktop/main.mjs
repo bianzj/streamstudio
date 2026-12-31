@@ -72,7 +72,7 @@ function migrateLegacyUserData() {
   const staging = `${userData}.migrating`
   try {
     rmSync(staging, { recursive: true, force: true })
-    cpSync(legacyUserData, staging, { recursive: true, filter: (source) => !MIGRATION_SKIPPED.has(basename(source)) })
+    cpSync(legacyUserData, staging, { recursive: true, /* 按文件或目录名排除无需迁移的运行时数据。 */ filter: (source) => !MIGRATION_SKIPPED.has(basename(source)) })
     cpSync(staging, userData, { recursive: true, force: false })
   } catch (error) {
     console.error(`Stream Studio: 旧用户数据迁移失败：${error.message}`)
@@ -350,8 +350,10 @@ async function waitForServer(url, timeoutMs = 15000) {
   throw lastError || new Error('Stream Studio 本地服务启动超时')
 }
 
+// 冒烟检查等待页面初始化标志，超时或脚本失败时终止轮询。
 async function waitForRenderer(webContents, timeoutMs = 15000) {
   let timer, done = false
+  // 每轮读取根元素的就绪标志，尚未就绪时延迟150毫秒再试。
   const ready = async () => {
     while (!done) {
       if (await webContents.executeJavaScript("document.documentElement.dataset.streamStudioReady === 'true'")) return
@@ -377,6 +379,7 @@ async function createWindow() {
   await waitForServer(url)
   const settings = createDesktopSettings(app.getPath('userData'))
   appOrigin = new URL(url).origin
+  // 将目标源与本次回环服务源比较；无法解析的地址一律拒绝。
   const sameOrigin = (target) => {
     try { return new URL(target).origin === appOrigin } catch { return false }
   }

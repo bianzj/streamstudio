@@ -35,6 +35,7 @@ LEAF_FIELDS = ("T", "Tsun", "Tsh", "LE", "H", "Rn", "G")
 GROUND_FIELDS = ("T", "LE", "H", "Rn", "G")
 
 
+# 按时间节点、叶片再地面的顺序命名观测，须与结果解析的展开顺序一致。
 def observation_names(n_nodes: int) -> list[str]:
     names = []
     for k in range(n_nodes):
@@ -48,6 +49,7 @@ def observation_sigma_hint(name: str) -> float:
     return 0.1 if name.endswith((".T", ".Tsun", ".Tsh")) else 1.0
 
 
+# 区分引擎执行或输出异常与上层采样、训练错误。
 class EngineError(RuntimeError):
     pass
 
@@ -55,6 +57,7 @@ class EngineError(RuntimeError):
 class FacetEngine:
     """对一个冻结输入目录（project.json + meteo.txt + 位置文件）反复运行引擎。"""
 
+    # 绑定基础工程和引擎目录，提前检查可执行文件是否存在。
     def __init__(self, base_input: Path, engine_dir: Path | None = None, work_dir: Path | None = None,
                  coupling_iterations: int = 60, timeout_s: int = 900, lean_outputs: bool = False):
         self.base_input = Path(base_input)
@@ -127,6 +130,7 @@ class FacetEngine:
         return result
 
     # -- 解析 ---------------------------------------------------------------------------------
+    # 从面元结果恢复面积和叶片分界并缓存，后续时间节点复用同一份几何。
     def _geometry(self, out: Path) -> tuple[np.ndarray, int]:
         if self._areas is None:
             r = load_facet(out / "faceteb.json", mmap=True)
@@ -136,6 +140,7 @@ class FacetEngine:
             self._areas = (area, int(r["leafFacetCount"]))
         return self._areas
 
+    # 读取已完成节点的 FacetEB 二进制记录，只用法向侧按面积分别汇总叶片和地面。
     def parse(self, out: Path) -> dict:
         index = json.loads((out / "faceteb_run.json").read_text(encoding="utf-8"))
         area, leaf = self._geometry(out)

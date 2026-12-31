@@ -21,6 +21,7 @@ _FUNDAMENTAL_ANGLES = (
 _OBLIQUITY = (2.45, 5.79, 27.87, 7.12, -39.05, -249.67, -51.38, 1999.25, -1.55, -4680.93, 84381.448)
 
 
+# 累加太阳位置周期项并还原系数表的尺度。
 def _periodic_series(jme, groups, xp):
     total = 0.0
     for group in reversed(groups):
@@ -142,6 +143,7 @@ def _histream_delta_t(date):
             return value
 
 
+# 依据公历闰年规则确定当年日数。
 def _gregorian_year_days(year):
     leap = (year % 4 == 0) & ((year % 100 != 0) | (year % 400 == 0))
     return 365 + leap

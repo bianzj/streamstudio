@@ -30,6 +30,7 @@ def estimate_edges(temperature, vegetation, bins=20, minimum_per_bin=10):
     return (float(dry_fit[1]), float(dry_fit[0])), (float(wet_fit[1]), float(wet_fit[0])), {"usedBins": len(centres), "vegetationRange": [float(low), float(high)]}
 
 
+# 读取温度与植被指数，结合干湿边计算 TVDI 并登记有效像元。
 def tvdi(ctx):
     from streamapps.tvdi import DRY_EDGE_COEFFICIENTS, WET_EDGE_COEFFICIENTS, tvdi as compute_tvdi
     from streamcore.quality import QualityFlag, usable

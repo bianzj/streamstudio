@@ -119,12 +119,15 @@ class MicrowaveAtmosphereBand {
 public:
     MicrowaveAtmosphereBand() = default;
 
+    // 按波段和大气剖面预计算各层吸收及角度查找表。
     MicrowaveAtmosphereBand(const MicrowaveAtmosphereConfig& cfg, double frequencyGHz)
     {
         build(cfg, frequencyGHz);
     }
 
+    // 判断该波段的大气传输参数是否构建成功。
     bool valid() const { return m_valid; }
+    // 返回竖直路径上的整层光学厚度。
     double zenithOpticalDepth() const { return m_tauSensor; }
 
     // 作用：天顶角 θ（度）处的 Γ、T_up、T_dn（查找表线性插值；θ 限幅 [0, 87°]）。
@@ -173,6 +176,7 @@ private:
     static constexpr double kLutStepDeg = 0.5;
     static constexpr double kLutMaxDeg = 87.0;
 
+    // 累加各层光学厚度并预计算不同天顶角的亮温和透过率。
     void build(const MicrowaveAtmosphereConfig& cfg, double f)
     {
         m_valid = false;

@@ -21,7 +21,9 @@ import hashlib,json,pathlib,re,shutil,html
 SOURCE=pathlib.Path('D:/cases/StreamStudio/case005')
 REPO=pathlib.Path('C:/work/streamstudio')
 DEST=REPO/'docs/cases/005-photovoltaic'
+# 读取文件的 SHA-256 摘要，用于比对发布副本与原件。
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+# 以缩进的 UTF-8 JSON 写入发布记录，保留中文和末尾换行。
 def dump(p,v):p.write_text(json.dumps(v,ensure_ascii=False,indent=2)+'\n',encoding='utf8')
 # 作用：一次性生成并登记案例 005 的宣传材料发布目录。
 # 副作用：新建 DEST，改写 docs/cases 下的 catalog.json、README.md、manifest.json 与仓库根 README.md。
@@ -45,7 +47,7 @@ def main():
     cp('案例005_光伏草场热环境.pdf','report.pdf')
     cp('参考文献与下载.md','references-and-downloads.md')
     # 步骤 2：改写网页——PDF 改名为 report.pdf；去掉指向工程文件的链接（仓库只发布宣传材料）；
-    # 用固定文字替换“技术说明”折叠区（其中 49 时次、37 时次等数字为手写，待核对）。
+    # “技术说明”使用固定文案；每场景 49 个基础时次、37 个细化时次分别对应 pv_case005 和 refine_spatial005 的设置，不从结果重算。
     page=(SOURCE/'index.html').read_text(encoding='utf8').replace('案例005_光伏草场热环境.pdf','report.pdf')
     page=page.replace('href="project.json">工程文件 project.json','href="#software">软件源码与下载')
     page=page.replace('href="scenarios/grass/project.json">无光伏草场工程','href="#compare">查看有、无光伏对照')

@@ -19,6 +19,7 @@
 #include <iostream>
 #include <stdexcept>
 
+// 从场景网格提取毫米波需要的类别、水分和热属性，按配置执行独立雷达模拟。
 void Raytracing::outputMmwave(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio, int progressBase)
 {
     if (!modelio || !fileio || !fileio->m_pRaytracingXml) return;
@@ -40,7 +41,7 @@ void Raytracing::outputMmwave(std::shared_ptr<RaytracingIO>& modelio, std::share
             p.kind = m < modelio->microwaveKindByMesh.size() ? modelio->microwaveKindByMesh[m]
                                                               : static_cast<int>(histream::mw3d::SurfaceKind::Other);
             const float smc = m < modelio->microwaveSoilMoistureByMesh.size() ? modelio->microwaveSoilMoistureByMesh[m] : -1.0f;
-            // 与 RayTracing 主动微波同一缺省：非 BSM 土壤 0.25 m³ m⁻³（百分数写法由表面算子换算）。
+            // 与 RayTracing 主动微波同一缺省：非 BSM 土壤 0.25 m³ m⁻³。
             p.soilMoisture = std::isfinite(smc) && smc >= 0.0f ? static_cast<double>(smc) : 0.25;
             p.temperatureK = 293.15;
             if (m < links.size() && links[m].thermalId >= 0 && static_cast<std::size_t>(links[m].thermalId) < thermals.size()) {
@@ -51,6 +52,7 @@ void Raytracing::outputMmwave(std::shared_ptr<RaytracingIO>& modelio, std::share
         int threads = 0;
         if (const char* value = stream_engine::environment("STREAM_ENGINE_CPU_THREADS"); value && *value)
             threads = std::max(0, std::atoi(value));
+        // 将独立雷达模拟的完成比例映射到宿主程序使用的进度区间。
         const auto progress = [&](double fraction) {
             const int percent = static_cast<int>(fraction * 100.0);
             if (progressBase >= 0)

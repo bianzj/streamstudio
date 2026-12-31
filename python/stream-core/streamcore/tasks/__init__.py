@@ -29,6 +29,7 @@ from streamcore.unified_params import (
 from streamcore.unified_params import ATMOSPHERE_CO2_PPM as _CO2_PPM  # 生长任务 co2 缺省 415 / 400 → 380（classes.json atmosphere.co2）
 
 
+# 描述单个参数的类型、缺省值和取值约束。
 @dataclass(frozen=True)
 class Param:
     type: str  # number | integer | string | boolean | number-list | path | string-list
@@ -40,6 +41,7 @@ class Param:
     maximum: float | None = None
 
 
+# 描述一个输入槽是否必填、是否接受字段列表。
 @dataclass(frozen=True)
 class Input:
     description: str
@@ -47,6 +49,7 @@ class Input:
     list: bool = False  # True：字段列表（多角度、多时相）
 
 
+# 将任务入口与依赖、参数和输入契约放在同一份注册信息中。
 @dataclass(frozen=True)
 class TaskSpec:
     name: str
@@ -62,6 +65,7 @@ class TaskSpec:
     engine_fallback: str = ""  # 非空表示有 C++ 引擎对应实现（服务端可回退）
     notes: str = ""
 
+    # 合并请求值与缺省值，显式 null 不覆盖已有的非空缺省值。
     def parameter_values(self, supplied: dict) -> dict:
         values = {key: param.default for key, param in self.parameters.items()}
         for key, value in supplied.items():
@@ -71,10 +75,12 @@ class TaskSpec:
             values[key] = value
         return values
 
+    # 按“模块:符号”延迟加载执行函数，枚举任务时无需导入算法包。
     def function(self):
         module, name = self.entry.split(":")
         return getattr(importlib.import_module(module), name)
 
+    # 将任务定义展开为供调用方展示和校验的字段说明。
     def describe(self) -> dict:
         return {
             "name": self.name, "title": self.title, "description": self.description,
@@ -90,6 +96,7 @@ class TaskSpec:
         }
 
 
+# 逐项检查必填、类型与取值限制；通过时返回 None。
 def _check_type(name: str, param: Param, value) -> str | None:
     if value is None:
         return None if not param.required else f"参数 {name} 必须给出"
@@ -170,6 +177,7 @@ def validate_request(request) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
+# 附加栅格波段与常量两种字段写法。
 def _field_doc(text):
     return text + "；{file, band} 栅格或 {value} 常数"
 
@@ -228,6 +236,7 @@ SPLIT_WINDOW = TaskSpec(
 # 组分温度（2026-12-06 单一参考原则）：两组分只有 SLSTR2.2，三组分只有 SLSTR3.2；任务不带版本或方法开关。
 # 多版本的对比与分析在 LS4T 里做，有更好的算法时替换这里的参考实现。
 # ---------------------------------------------------------------------------
+# 补充双视角输入约定：既可按近天底、斜视传一对字段，也可共享单个字段。
 def _view_doc(text):
     return text + "；两个元素的数组 [近天底, 斜视]，或两个视角共用的一个 {file, band} / {value}"
 
@@ -478,6 +487,7 @@ _WEATHER_DOC = ("逐日气象 CSV（date 或 year + doy、tmin、tmax、radiatio
                 "缺辐射、湿度、风速时估算并标注降级，缺降水时雨养改按无水分限制运行）")
 
 
+# 说明任一栅格输入都会使任务切换为逐像元模式。
 def _raster_doc(text):
     return text + "；{file, band} 栅格或 {value} 常数。给了任一栅格输入时任务按栅格（逐像元）模式运行"
 
@@ -788,6 +798,7 @@ TASKS: dict[str, TaskSpec] = {spec.name: spec for spec in (SPLIT_WINDOW, LSCT2, 
                                                             STREAM_COUPLING, CROP_TWIN)}
 
 
+# 以任务名为唯一键登记定义，同名条目会被替换。
 def register(spec: TaskSpec) -> None:
     TASKS[spec.name] = spec
 
@@ -798,6 +809,7 @@ def module_states() -> dict:
     from .. import optional
     names = sorted({name for spec in TASKS.values() for name in (*spec.modules, *spec.accelerators, *spec.optional_modules)})
 
+    # 同一库有多种用途时，优先标记为必需，其次为可选，最后为加速。
     def role(name):
         if any(name in spec.modules for spec in TASKS.values()):
             return "required"

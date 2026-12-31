@@ -1,3 +1,5 @@
+// 能量平衡统一分级：区分单元未收敛比例、协议状态及允许继续运行的降级决策。
+
 #pragma once
 
 #include <cstddef>
@@ -15,16 +17,19 @@ inline constexpr int kEnergyConvergenceAbortExit = protocol::kConvergenceAbortEx
 
 enum class EnergyConvergence { Passed, Warning, Aborted };
 
+// 上限不得低于常规告警比例，且不能超过总数的 100%。
 constexpr bool validMaxUnconvergedFraction(double maximum)
 {
     return maximum >= kNormalUnconvergedFraction && maximum <= 1.0;
 }
 
+// 按失败数除以总数；空集合约定为零，避免除零。
 constexpr double unconvergedFraction(std::size_t failed, std::size_t total)
 {
     return total == 0 ? 0.0 : static_cast<double>(failed) / static_cast<double>(total);
 }
 
+// 严格超过上限才中止；恰达常规阈值即进入告警等级。
 constexpr EnergyConvergence classifyEnergyConvergence(std::size_t failed, std::size_t total, double maximum)
 {
     const double fraction = unconvergedFraction(failed, total);
@@ -43,6 +48,7 @@ struct EnergyConvergenceDecision {
     bool exceededMaximum;
 };
 
+// 将超限的中止状态降为告警，并单独保留超过用户上限的标记。
 constexpr EnergyConvergenceDecision classifyEnergyConvergenceRobust(std::size_t failed, std::size_t total, double maximum)
 {
     const auto classified = classifyEnergyConvergence(failed, total, maximum);
@@ -50,6 +56,7 @@ constexpr EnergyConvergenceDecision classifyEnergyConvergenceRobust(std::size_t 
     return {classified, false};
 }
 
+// 将分级枚举转换为运行清单使用的小写状态字符串。
 constexpr const char* energyConvergenceStatus(EnergyConvergence value)
 {
     if (value == EnergyConvergence::Aborted) return "aborted";

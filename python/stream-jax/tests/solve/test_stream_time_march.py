@@ -18,6 +18,7 @@ from streamjax.solve.time_march import scheduled_time_march, spinup_schedule, sp
 jax.config.update("jax_enable_x64", True)
 
 
+# 构建原生像元时间推进参照。
 @pytest.fixture(scope="module")
 def native_march(tmp_path_factory):
     engine = Path(__file__).resolve().parents[4] / "models/engine"
@@ -35,6 +36,7 @@ def native_march(tmp_path_factory):
                     str(Path(__file__).with_name("stream_time_reference.cpp")),
                     *(str(engine / name) for name in sources), "-o", str(binary)], check=True)
 
+    # 逐行解析原生时间节点与土壤历史。
     def march(header, nodes):
         inputs = "\n".join(" ".join(map(str, row)) for row in (header, *nodes)) + "\n"
         output = subprocess.check_output([binary], input=inputs, text=True)
@@ -57,6 +59,7 @@ _FOREST_NODES = np.array([
 ])
 
 
+# 核对预定时刻的能量恢复及双状态土壤记录。
 @pytest.mark.parametrize(("method", "budget", "invalid_node"), [
     ("surface", 50, None), ("depth", 50, None), ("surface", 2, None), ("surface", 50, 1),
 ], ids=["failed-spinup", "column", "bracket-budget", "invalid-sky"])
@@ -114,6 +117,7 @@ def test_scheduled_time_march_matches_native_energy_recovery(native_march, metho
             np.testing.assert_allclose(soil.profile[i], profile[1:], rtol=0, atol=2e-9)
 
 
+# 初温搜索不得越出已加载气象范围。
 @pytest.mark.parametrize(("minute", "requested", "hours", "dt", "first", "last"), [
     (30, 7, (5, 6, 7, 7.5), (3600, 3600, 3600, 1800), 5, 9),
     (30, 0, (7.5,), (3600,), 7, 9),
@@ -130,9 +134,11 @@ def test_spinup_schedule_limits_initial_temperature_search_to_loaded_hours(minut
     assert schedule.initial_air_hours == tuple(range(first, last + 1))
 
 
+# 覆盖预热提前量、资料缺口和跨年边界。
 def test_spinup_schedule_handles_lead_hours_coverage_gaps_and_year_edge():
     calls = []
 
+    # 模拟仅有指定小时连续可用的气象窗口。
     def covers(first, last):
         calls.append((first, last))
         return first >= 6 and last <= 9
@@ -151,6 +157,7 @@ def test_spinup_schedule_handles_lead_hours_coverage_gaps_and_year_edge():
     assert schedule.initial_air_hours == (7, 8)
 
 
+# 检查限温后的空气初温用于两类历史与土柱。
 def test_spinup_state_initializes_both_histories_and_columns_from_air_with_cap():
     settings = load("st", overrides={"method.soil_heat": "depth"})
     initial = spinup_state(jnp.asarray([290., jnp.nan, 345., jnp.nan]),
@@ -169,6 +176,7 @@ def test_spinup_state_initializes_both_histories_and_columns_from_air_with_cap()
     np.testing.assert_array_equal(initial.scene_sensible, 0.)
 
 
+# 核实精确模式的导数能穿过土壤历史更新。
 @pytest.mark.parametrize("method", ["surface", "depth"])
 def test_exact_time_march_differentiates_through_soil_history(method, record_property):
     settings = load("st", overrides={"method.soil_heat": method})
@@ -182,6 +190,7 @@ def test_exact_time_march_differentiates_through_soil_history(method, record_pro
     shortwave = StreamShortwave(absorption, jnp.tile(jnp.array([560., 160.]), (count, 1)),
                                 jnp.full(count, .34), jnp.full(count, .92))
 
+    # 同时返回目标量及收敛、隐式梯度和限幅诊断。
     @jax.jit
     def evaluate(point):
         material = surface._replace(conductivity=point[3])

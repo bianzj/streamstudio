@@ -29,12 +29,14 @@ def _is_stub(module) -> bool:
 class MissingModule(types.ModuleType):
     """缺失库的占位：导入时不报错，访问任何属性时给出明确的 ImportError。"""
 
+    # 暂存缺失模块名、用途和底层错误，待调用时报告。
     def __init__(self, name: str, feature: str, error: str = ""):
         super().__init__(name)
         self.__dict__["_missing_name"] = name
         self.__dict__["_missing_feature"] = feature
         self.__dict__["_missing_error"] = error
 
+    # 特殊属性查询按 Python 约定报 AttributeError，其他缺失属性说明依赖错误。
     def __getattr__(self, attribute):
         if attribute.startswith("__") and attribute.endswith("__"):
             raise AttributeError(attribute)
@@ -42,6 +44,7 @@ class MissingModule(types.ModuleType):
             f"{self._missing_name} 不可用（{self._missing_feature or '可选依赖'}）；"
             f"当前 Python 环境没有安装或无法加载此库。{self._missing_error}".strip())
 
+    # 使可用性分支将缺失模块判为假。
     def __bool__(self):
         return False
 
@@ -49,21 +52,26 @@ class MissingModule(types.ModuleType):
 class MissingAttribute:
     """缺失库里某个名字的占位：调用或取属性时报错。"""
 
+    # 保留全限定符号名和依赖用途，供延迟报错。
     def __init__(self, module: str, name: str, feature: str):
         self._label = f"{module}.{name}"
         self._feature = feature
 
+    # 以实际请求的符号名报告可选库不可用。
     def _fail(self):
         raise ImportError(f"{self._label} 不可用（{self._feature or '可选依赖'}）；当前 Python 环境没有安装或无法加载此库。")
 
+    # 在首次调用占位符时抛出依赖错误。
     def __call__(self, *args, **kwargs):
         self._fail()
 
+    # 允许反射探测特殊属性，普通访问转为显式依赖错误。
     def __getattr__(self, attribute):
         if attribute.startswith("__") and attribute.endswith("__"):
             raise AttributeError(attribute)
         self._fail()
 
+    # 缺失符号不应通过布尔可用性判断。
     def __bool__(self):
         return False
 
@@ -88,6 +96,7 @@ def disabled(name: str) -> bool:
     return name.split(".")[0] in names
 
 
+# 先应用禁用名单，首次加载 Numba 前准备缓存目录。
 def _import(name: str):
     if disabled(name):
         raise ImportError(f"已由环境变量 {DISABLED_ENV} 停用")
@@ -96,6 +105,7 @@ def _import(name: str):
     return importlib.import_module(name)
 
 
+# 实际创建临时文件来探测目录写权限。
 def _writable(directory: str) -> bool:
     try:
         os.makedirs(directory, exist_ok=True)
@@ -126,6 +136,7 @@ def ensure_numba_cache_dir() -> str | None:
     return None
 
 
+# 导入失败或导入结果只是占位模块时均视为不可用。
 def available(name: str) -> bool:
     try:
         module = _import(name)

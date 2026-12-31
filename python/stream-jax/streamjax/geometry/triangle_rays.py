@@ -9,6 +9,7 @@ import numpy as np
 from jax import lax
 
 
+# 三角形的重心、法线和面积按面元对应。
 class TriangleGeometry(NamedTuple):
     centroid: jnp.ndarray
     normal: jnp.ndarray
@@ -31,6 +32,7 @@ class TriangleBVH(NamedTuple):
     primitives: jnp.ndarray
 
 
+# 校验每个三角形恰含三个三维顶点。
 def _check_triangles(vertices):
     if vertices.ndim != 3 or vertices.shape[1:] != (3, 3):
         raise ValueError("triangle vertices must have shape [facet, vertex, xyz] with three vertices")
@@ -65,6 +67,7 @@ def build_triangle_bvh(vertices, *, leaf_size=8) -> TriangleBVH:
     center = lo + 0.5 * (hi - lo)
     minimum, maximum, escape, leaves = [], [], [], []
 
+    # 递归加入子树并记录可跳过整棵子树的后继位置。
     def add(indices):
         node = len(escape)
         minimum.append(lo[indices].min(axis=0))
@@ -91,6 +94,7 @@ def build_triangle_bvh(vertices, *, leaf_size=8) -> TriangleBVH:
                        jnp.asarray(np.asarray(leaves, dtype=np.int32).reshape(-1, leaf_size)))
 
 
+# 批量返回交点距离、重心坐标、朝向和有效掩码。
 def _intersections(first, edge1, edge2, origin, direction, epsilon):
     cross = jnp.cross(direction, edge2)
     determinant = jnp.sum(edge1 * cross, axis=-1)
@@ -106,6 +110,7 @@ def _intersections(first, edge1, edge2, origin, direction, epsilon):
     return distance, barycentric, determinant > 0.0, valid
 
 
+# 仅在候选更优时同步替换距离和面元编号。
 def _nearest(first, edge1, edge2, indices, origin, direction, minimum, maximum, ignore, epsilon, best, nearest):
     distances, _, _, hit = _intersections(first, edge1, edge2, origin, direction, epsilon)
     hit &= (indices >= 0) & (indices != ignore) & (distances >= minimum) & (distances <= maximum)
@@ -116,6 +121,7 @@ def _nearest(first, edge1, edge2, indices, origin, direction, minimum, maximum, 
     return jnp.where(update, distance, best), jnp.where(update, facet, nearest)
 
 
+# 为固定分块的三角形数组构造最近命中查询。
 def _dense_lookup(first, edge1, edge2, block_size, epsilon):
     count = first.shape[0]
     blocks = (count + block_size - 1) // block_size
@@ -125,7 +131,9 @@ def _dense_lookup(first, edge1, edge2, block_size, epsilon):
     index = jnp.arange(blocks * block_size, dtype=jnp.int32).reshape(blocks, block_size)
     index = jnp.where(index < count, index, -1)
 
+    # 逐块扫描并返回最近面元编号，未命中保留 −1。
     def lookup(origin, direction, t_min, t_max, ignore):
+        # 将本块的命中候选与当前最优距离比较。
         def visit(block, state):
             return _nearest(a[block], b[block], c[block], index[block], origin, direction,
                             t_min, t_max, ignore, epsilon, *state)
@@ -134,6 +142,7 @@ def _dense_lookup(first, edge1, edge2, block_size, epsilon):
     return lookup
 
 
+# 检查包围盒区间是否与有效射线段重叠。
 def _box_hit(origin, direction, lo, hi, minimum, maximum, epsilon):
     parallel = direction == 0.0
     inv_direction = 1.0 / jnp.where(parallel, 1.0, direction)
@@ -145,16 +154,20 @@ def _box_hit(origin, direction, lo, hi, minimum, maximum, epsilon):
     return contained & (jnp.maximum(near, minimum) <= jnp.minimum(far, maximum))
 
 
+# 为固定 BVH 构造按节点跳转的查询函数。
 def _bvh_lookup(first, edge1, edge2, bvh, epsilon):
     count = bvh.escape.size
 
+    # 沿 BVH 遍历到末尾并提取最近面元编号。
     def lookup(origin, direction, t_min, t_max, ignore):
+        # 根据包围盒和叶节点结果选择下一访问位置。
         def visit(state):
             node, best, nearest = state
             indices = bvh.primitives[node]
             hit_box = _box_hit(origin, direction, bvh.bounds_min[node], bvh.bounds_max[node], t_min, best, epsilon)
             is_leaf = indices[0] >= 0
 
+            # 将当前最近距离作为叶内相交搜索上界。
             def hit_leaf():
                 safe = jnp.maximum(indices, 0)
                 return _nearest(first[safe], edge1[safe], edge2[safe], indices, origin, direction, t_min,
@@ -205,6 +218,7 @@ def trace_triangles(vertices, origins, directions, *, ignore_facet=-1, t_min=1e-
     lookup = (_dense_lookup(*vertices_for_hit, min(block_size, vertices.shape[0]), epsilon)
               if bvh is None else _bvh_lookup(*vertices_for_hit, bvh, epsilon))
 
+    # 将单条射线参数转交给选定的查找器。
     def find(args):
         return lookup(*args)
 

@@ -1,3 +1,5 @@
+// VoxelRT 主机场景准备：共用几何、材质和稀疏网格，解析逐列叶片与土壤光谱以及体元温度覆盖。
+
 #include "host_scene.h"
 
 #include "../shared/histream/compo.h"
@@ -74,10 +76,12 @@ void assignLeafRows(const FileIO& input, VoxelrtIO& scene, surface_raster::Scene
     if (nonProspect)
         rasters.warn(std::to_string(nonProspect) + " 个湍流植被体元的网格光谱不是 Prospect 模型，逐列叶片参数对它们不起作用");
 
+    // 按栅格参数的固定次序读取 PROSPECT 基准值，用于补齐未覆盖的分量。
     const auto ownParameters = [&](int spectral) {
         const auto& fp = project.spectralxmls[std::size_t(spectral)].fp;
         return std::array<float, kLeafParameterCount>{fp.Cab, fp.Car, fp.Anth, fp.Cw, fp.Cdm, fp.N};
     };
+    // 保留浮点数的原始位型作为变体键，避免整数数值转换丢失小数。
     const auto bits = [](float value) { std::uint32_t out; std::memcpy(&out, &value, sizeof(out)); return out; };
     constexpr std::size_t kMaxLeafVariants = 20000;
     double factor = 1.0;
@@ -171,6 +175,7 @@ void assignLeafRows(const FileIO& input, VoxelrtIO& scene, surface_raster::Scene
 
 } // namespace
 
+// 从已解析项目构建主机场景，合并栅格参数并检查体元与网格的关联。
 void prepareHostScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelrtIO>& scene, Geometry& geometry)
 {
     if (!input || !input->m_pVoxelrtXml || !scene)
@@ -241,7 +246,7 @@ void prepareHostScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelrtIO>
             scene->voxelTemperatures = rasters->componentTemperatures(time, links, scene->m_instanceio->instanceLinks,
                                                                       scene->m_meshio->meshLinks, scene->m_meshio->canopies);
         rasters->writeProducts(project.projectDir, time, rasters->soil() ? &scene->voxelSoilMoisture : nullptr,
-                               scene->m_meshio->bsm.SMC > 1.0f ? scene->m_meshio->bsm.SMC * 0.01f : scene->m_meshio->bsm.SMC,
+                               scene->m_meshio->bsm.SMC,
                                links, scene->m_instanceio->instanceLinks, scene->m_meshio->meshLinks,
                                "VoxelRT");
     }

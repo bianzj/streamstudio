@@ -1500,7 +1500,7 @@ orthcorrect(...)           求正射输出的像素到场景坐标双线性系�
 2. `voxellimits.h`：`requireStorageRange`（单个存储缓冲不超过 `maxStorageBufferRange`）、`requireIndex32`（32 位下标不溢出）、`requireDispatch`（一维派发组数不超过 `maxComputeWorkGroupCount[0]`）、`requireAllocation`（单次分配不超过 `maxMemoryAllocationSize`）。过去超限是静默的，现统一抛带体元数与上限的错误。
 3. `proxymesh.h`：`full` 为 44 字节顶点，`position` 为 12 字节位置顶点加索引，`positionNoIndex` 为无索引三角形列表；后两种经固定 48 MiB 的 host-visible staging 分块上传，不再需要与缓冲等大的 staging。
 4. `shortwave_split.h`：`parseMode("fixed"或"erbs")`；`split` 在 fixed 模式用配置的直射比例，erbs 模式优先用气象文件第 8、9 列实测值，否则用 Erbs 1982 晴空指数公式；太阳高度低于 1 度或 `Rin<=0` 时全部视为散射（头注释）。
-5. `soil_tir_emissivity.h`：湿度权重 `1-exp(-mu)`，`mu=max(SMC-0.05,0)/0.25`，发射率增量上限 0.03、发射率上限 0.995；同时兼容 SMC 的百分数与体积分数写法。`models/stream/physics/soil_emissivity.h` 保留等价拷贝，修改时需同步（头注释）。
+5. `soil_tir_emissivity.h`：湿度权重 `1-exp(-mu)`，`mu=max(SMC-0.05,0)/0.25`，缺省湿端发射率为干端加 0.03、上限 0.995；SMC 只用体积分数 m³/m³。像元对应实现见 `models/engine/shared/imaging/physics/soil_emissivity.h`。
 6. `atmosphere_lut.h`：LUT 有效范围 350 到 14000 nm，传感器高度 LUT 内为 km，传入 m 时内部除以 1000；LUT 无法打开或为空时返回“无校正”（T=1、程辐射 0）。LUT 文本 v2 表头 `atmosphere_model`，列为 `model aerosol waterVapor visibility altitude zenith wavelength transmittance pathRadiance`，v1 无该表头且省略前三列（头注释）。
 7. `radiation_spectrum.h`：非法样本（非有限、为负、比例超出 [0,1]、文件缺失或样本不足）一律抛异常，不做静默修正。
 8. `terrain_environment.h`：`validate` 检查有限值、标高为正、`0<=soilDry<=soilValley<=1`；高度基准是场景最低点（DEM 最小值），不是海拔；仅 eVoxelEB 支持（`terrain_environment.h:39-49`）。
@@ -2474,7 +2474,7 @@ GPU 与 CPU 公式须保持一致：`energy_math.glsl` 首行注明与 `energyph
 
 ### 6.8 着色器目录
 
-编译规则：`HISTREAM_FACET_SHADER_FILES` 十个通用文件，faceteb 追加 `energy.comp`，facetrt 追加 `spectral.comp`；用 `HISTREAM_GLSLC --target-env=vulkan1.2` 生成同名 `.spv` 到构建目录 `shader/<kind>/`，再复制到可执行文件旁（models/engine/CMakeLists.txt:216-257，:490-508）。开发脚本 `shadersCompile.py` 使用 `glslangValidator ... --target-env vulkan1.3`，需手改 `versionName`，面向 voxeleb/voxelrt/RayTracing，不属于 Facet 正式构建（models/engine/shared/shader/shadersCompile.py:19-44）。
+编译规则：[三维 CMake](../models/engine/cmake/histream/CMakeLists.txt) 的 `HISTREAM_FACET_SHADER_FILES` 列出 11 个通用入口，faceteb 追加 `energy.comp`，facetrt 追加 `spectral.comp`；用 `HISTREAM_GLSLC --target-env=vulkan1.2` 生成同名 `.spv` 到构建目录 `shader/<kind>/`，再复制到可执行文件旁。两套入口包含 [共享目录](../models/engine/shared/shader/histream/) 中的 `facet_*.glsl`；光栅和光线查询共享建边逻辑。下表行数为抽取前的历史规模，查找实现应按名称，不按旧行号。跨尺度对照见[三尺度功能表](model-parity.md)。
 
 | 着色器 | 行数(约) | 阶段/调度粒度 | 主要缓冲 | 对应 FV 管线 |
 |---|---|---|---|---|
@@ -3461,4 +3461,3 @@ obj-library 目录条目 `id、label、category、objectType、file、dimensions
 2. 新发现的缺陷或不一致先登记到对应章节，核实并修复后再移除，不要直接改写历史描述。
 3. 数值性改动（几何取整、角度、热属性、求解器）不得写“已验证”，除非用 `tests/` 下的编号工程完成新旧引擎的数值对比。
 4. 重新生成 PDF：`python tools/build-core-manuals-pdf.py modules`（源文件 docs/code-modules.md）。
-

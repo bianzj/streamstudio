@@ -47,6 +47,7 @@ class HiStreamSolarSpectra(NamedTuple):
     diffuse: np.ndarray
 
 
+# 空字段采用缺省值，显式数值转为浮点数。
 def _number(record, name, default):
     value = record.get(name)
     return default if value is None or value == "" else float(value)
@@ -69,6 +70,7 @@ def _facet_node_index(record, name, default):
     return int(copysign(floor(abs(number) + 0.5), number))
 
 
+# 按候选顺序查找随包资源，找不到时返回空值。
 def _bundled_path(project_path, assets_root, file_name):
     project_path = Path(project_path).resolve()
     if assets_root is not None:
@@ -83,6 +85,7 @@ def _bundled_path(project_path, assets_root, file_name):
     return next((path for path in candidates if path.is_file()), None)
 
 
+# 将读取的气象记录整理为浮点矩阵。
 def _weather_rows(path):
     with Path(path).open(encoding="utf-8-sig") as handle:
         lines = [(i, line.partition("#")[0].strip()) for i, line in enumerate(handle, 1)]
@@ -119,6 +122,7 @@ def _weather_rows(path):
     return np.asarray(rows, dtype=float)
 
 
+# 计算用于时间推进的各气象节点步长。
 def _step_widths(meteo, start, end, step_seconds, *, facet_project, declared_end):
     if facet_project and step_seconds is None and "timeStepSeconds" in meteo:
         # The JSON writer checks the declared end. The solver separately checks

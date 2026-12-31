@@ -6,12 +6,14 @@ import math
 from urllib.parse import quote
 
 
+# 分别转义命名空间与对象类型，避免分隔符与原始标识混淆。
 def object_prefix(namespace, kind):
     if not isinstance(namespace, str) or not namespace.strip() or not isinstance(kind, str) or not kind.strip():
         raise ValueError("对象命名空间和类型不可为空")
     return f"{quote(namespace.strip(), safe='')}:{quote(kind.strip(), safe='')}:"
 
 
+# 将调查标识规范为去空白的字符串，空标识按缺失处理。
 def _key(source_id):
     return None if source_id is None else (str(source_id).strip() or None)
 
@@ -77,6 +79,7 @@ def match_objects(points, *, namespace, kind, warnings, previous_objects=None, i
         warnings.append(f"跳过 {len(order) - len(unique)} 条重复调查编号、重复坐标或坐标无效的记录")
 
     # 稀疏空间索引，避免整景距离矩阵。先生成全部候选再分配，排序不影响冲突时的归属。
+    # 以匹配半径为格宽对局部坐标向下取整，得到空间分桶键。
     def cell(x, y):
         return math.floor(x / radius_m), math.floor(y / radius_m)
 

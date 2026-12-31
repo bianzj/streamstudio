@@ -59,17 +59,20 @@ SunGeocentric solarGeocentric(double unixSeconds);
 // <= 0.04 emissivity range between them).
 struct MoistureSoilEmissivity {
     SoilEmissivityTable dry, wet;
+    // 分别以干湿两端的半球发射率构建方向表。
     void build(double K, double dryEmissivity, double wetEmissivity)
     {
         dry.build(K, std::clamp(dryEmissivity, 1e-6, 1.0));
         wet.build(K, std::clamp(wetEmissivity, 1e-6, 1.0));
     }
+    // 依据含水量权重混合两张表在观测方向的发射率。
     double at(double viewZenithDeg, double moisture) const
     {
         const double weight = soilWetWeight(moisture);
         if (!(weight > 0.0)) return dry.at(viewZenithDeg);
         return dry.at(viewZenithDeg) * (1.0 - weight) + wet.at(viewZenithDeg) * weight;
     }
+    // 在混合干湿端方向值时保留含水量对发射率的导数。
     template <class T>
     T atT(double viewZenithDeg, const T& moisture) const
     {
@@ -181,10 +184,10 @@ struct TerrainFields {
 // Geometry part of the thermal scene of one pixel and view; false when the facet faces away from the sensor.
 bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, double saa, double vza, double vaa,
                     ThermalScene& scene);
-// Material part (hotspot, leaf / soil emissivity, Hapke table, LST convention) from the class and the run config.
+// Pass the pixel dry-end override explicitly (NaN for class/global fallback) in every observation operator.
 void setThermalMaterial(ThermalScene& scene, const ImageConfig& config, const ClassParameters& entry,
                         const std::map<int, MoistureSoilEmissivity>& tables, int code,
-                        double pixelDryEmissivity = std::numeric_limits<double>::quiet_NaN());
+                        double pixelDryEmissivity);
 
 // 2026-12-06（T3）：垄行 / 树冠像元在地形上的光学方向反射率（scene 需设置 structure 与 structureNodes）。
 // 单一坡 / 面元：坡面闭合（structuredSlopeReflectance，以水平面总辐照为参照）；平地：平面闭合。

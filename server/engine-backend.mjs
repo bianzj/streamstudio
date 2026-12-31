@@ -9,9 +9,11 @@
 
 const PREFIX = 'STREAM_ENGINE_BACKEND\t'
 
+// 为一次运行保存未完成的行和最近一条有效后端记录。
 export function createBackendTracker() {
   let carry = ''
   let record = null
+  // 只接受协议前缀之后可解析的 JSON 对象。
   const parseLine = (line) => {
     const index = line.indexOf(PREFIX)
     if (index < 0) return
@@ -21,6 +23,7 @@ export function createBackendTracker() {
     } catch { /* 半行或格式不对：忽略，不影响运行 */ }
   }
   return {
+    // 拼接分块日志并限制尾行内存占用。
     push(text) {
       if (!text) return
       const lines = (carry + String(text)).split(/\r?\n/)
@@ -28,7 +31,9 @@ export function createBackendTracker() {
       if (carry.length > 65536) carry = '' // 异常长的无换行输出不是协议行
       for (const line of lines) parseLine(line)
     },
+    // 进程结束时解析没有换行的尾行。
     flush() { if (carry) { parseLine(carry); carry = '' } },
+    // 返回最近一次有效记录，尚无时为 null。
     result() { return record }
   }
 }

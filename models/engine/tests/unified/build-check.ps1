@@ -11,10 +11,12 @@ param(
     [switch]$SkipBuild
 )
 $ErrorActionPreference = 'Stop'
+# Resolve inputs relative to this script, not the caller working directory.
 $engine = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $vectors = Join-Path $PSScriptRoot 'unified_exchange_vectors.txt'
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 $exe = Join-Path $Output 'unified_exchange_check.exe'
+# SkipBuild reuses the executable in Output; otherwise set up MSVC only if cl is missing.
 if (-not $SkipBuild) {
     $setup = ''
     if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
@@ -30,5 +32,6 @@ if (-not $SkipBuild) {
     cmd /c $command
     if ($LASTEXITCODE -ne 0) { throw "compilation failed (cl exit code $LASTEXITCODE)" }
 }
+# Run the same vector and tolerance arguments for both build modes and forward the process exit code.
 & $exe $vectors $Tolerance
 exit $LASTEXITCODE

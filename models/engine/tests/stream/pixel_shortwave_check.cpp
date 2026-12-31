@@ -24,6 +24,7 @@
 
 using namespace stream;
 
+// 短波分量与长波算子分别计错，避免把不同容差标准混为一谈。
 namespace {
 int failures = 0;
 long long compared = 0;
@@ -31,6 +32,7 @@ int operatorOver = 0;
 double operatorWorst = 0.0;
 stream_check::Reference reference("pixel_shortwave_check");
 
+// 记录基准指纹并逐位比较双精度输出，允许两侧同时为 NaN。
 void check(const std::string& what, double expected, double actual, int sample)
 {
     ++compared;
@@ -40,6 +42,7 @@ void check(const std::string& what, double expected, double actual, int sample)
     ++failures;
 }
 
+// 分开检查叶片和土壤的直散辐射、光合有效辐射以及受光比例。
 template <class A, class B>
 void compareComponents(const std::string& tag, const A& e, const B& a, int sample)
 {
@@ -60,11 +63,14 @@ void compareComponents(const std::string& tag, const A& e, const B& a, int sampl
 }
 }  // namespace
 
+// 用固定随机序列比较光谱积分、自动微分分量与合成气象驱动。
 int main(int argc, char** argv)
 {
     const int samples = reference.samples(argc > 1 ? std::atoi(argv[1]) : 2000);
     std::mt19937_64 random(20261214);
+    // 从给定区间抽样，沿用固定种子的生成器使两侧获得相同输入。
     const auto pick = [&](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(random); };
+    // 由同一随机序列按指定概率选择测试分支。
     const auto chance = [&](double p) { return pick(0.0, 1.0) < p; };
     int cones = 0;
     for (int sample = 0; sample < samples; ++sample) {
@@ -106,10 +112,12 @@ int main(int argc, char** argv)
             const pxad::PxsSpectra adSoil{bins.direct.data(), bins.diffuse.data(), bins.photon.data(), rho.data(), tau.data(), nullptr, soilAd.data()};
             const auto a1 = pxad::pxs_homComponents(floatSoil, sunAd, laiAd, global, fraction, sza, sunlit);
             const auto a2 = pxad::pxs_homComponents(adSoil, sunAd, laiAd, global, fraction, sza, sunlit);
+            // 用不同字段名核对标量值和各个导数槽。
             const auto compareAd = [&](const std::string& tag, const Ad& x, const Ad& y) {
                 check(tag, x.v, y.v, sample);
                 for (int k = 0; k < kAdSize; ++k) check(tag + ".d", x.d[k], y.d[k], sample);
             };
+            // 把结构体的各个带导数分量交给同一套逐项检查。
             const auto all = [&](const std::string& tag, const auto& x, const auto& y) {
                 compareAd(tag + ".soilDirect", x.soilDirect, y.soilDirect);
                 compareAd(tag + ".leafDirect", x.leafDirect, y.leafDirect);

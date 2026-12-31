@@ -1,3 +1,5 @@
+// CPU 双层包围盒树：先裁剪世界空间中的实例，再在局部网格内做三角形求交。
+
 #include "cpu_ray_bvh.h"
 
 #include <algorithm>
@@ -11,6 +13,7 @@ namespace {
 
 constexpr double infinity = std::numeric_limits<double>::infinity();
 
+// 在创建包围盒或追踪射线之前排除包含 NaN 或无穷大的坐标。
 bool finite(const Vector3& vector)
 {
     return std::all_of(vector.begin(), vector.end(), [](double value) { return std::isfinite(value); });
@@ -57,6 +60,7 @@ std::optional<TriangleIntersection> intersectTriangle(const Triangle& triangle, 
 
 } // namespace
 
+// 仿射变换位置时同时应用线性部分与平移。
 Vector3 AffineTransform::point(const Vector3& value) const
 {
     auto result = vector(value);
@@ -64,6 +68,7 @@ Vector3 AffineTransform::point(const Vector3& value) const
     return result;
 }
 
+// 射线方向只乘线性部分，不加平移，也不归一化改变射线参数。
 Vector3 AffineTransform::vector(const Vector3& value) const
 {
     Vector3 result{};
@@ -74,8 +79,10 @@ Vector3 AffineTransform::vector(const Vector3& value) const
     return result;
 }
 
+// 用反向无穷区间表示空包围盒，使首次包含的点同时确定两端。
 TriangleBvh::Bounds::Bounds() : lower{infinity, infinity, infinity}, upper{-infinity, -infinity, -infinity} {}
 
+// 逐轴扩展上下界，纳入一个顶点或质心。
 void TriangleBvh::Bounds::include(const Vector3& point)
 {
     for (int axis = 0; axis < 3; ++axis) {
@@ -84,14 +91,17 @@ void TriangleBvh::Bounds::include(const Vector3& point)
     }
 }
 
+// 通过纳入另一包围盒的两个对角点得到并集的外包盒。
 void TriangleBvh::Bounds::include(const Bounds& other)
 {
     include(other.lower);
     include(other.upper);
 }
 
+// 用首轴反向区间识别尚未纳入任何点的包围盒。
 bool TriangleBvh::Bounds::empty() const { return lower[0] > upper[0]; }
 
+// 逐轴求射线与盒子的参数区间交集，只返回给定距离上限内的入口。
 std::optional<double> TriangleBvh::Bounds::entry(const Ray& ray, double limit) const
 {
     double enter = ray.minimum, exit = limit;
@@ -112,6 +122,7 @@ std::optional<double> TriangleBvh::Bounds::entry(const Ray& ray, double limit) c
     return enter;
 }
 
+// 跳过空包围盒，仅为含几何的项目建立遍历索引。
 void TriangleBvh::Tree::build(const std::vector<Bounds>& bounds)
 {
     for (std::size_t index = 0; index < bounds.size(); ++index)
@@ -119,8 +130,10 @@ void TriangleBvh::Tree::build(const std::vector<Bounds>& bounds)
     if (!items.empty()) buildRange(0, items.size(), bounds);
 }
 
+// 沿质心跨度最大的轴按中位数递归划分，每个叶节点最多容纳四项。
 std::size_t TriangleBvh::Tree::buildRange(std::size_t begin, std::size_t end, const std::vector<Bounds>& bounds)
 {
+    // 分别对两端坐标减半再相加，避免先相加时的中间值溢出。
     const auto center = [&](std::size_t index, int axis) {
         return 0.5 * bounds[index].lower[axis] + 0.5 * bounds[index].upper[axis];
     };
@@ -147,12 +160,14 @@ std::size_t TriangleBvh::Tree::buildRange(std::size_t begin, std::size_t end, co
     return index;
 }
 
+// 先测试根盒，树为空或射线未进入时不调用访问器。
 template<class Visit>
 bool TriangleBvh::Tree::walk(const Ray& ray, const double& limit, const Visit& visit) const
 {
     return !nodes.empty() && nodes.front().bounds.entry(ray, limit) && walkNode(0, ray, limit, visit);
 }
 
+// 优先访问较近的子树，利用访问器缩短的距离上限跳过远处节点。
 template<class Visit>
 bool TriangleBvh::Tree::walkNode(std::size_t index, const Ray& ray, const double& limit, const Visit& visit) const
 {
@@ -172,6 +187,7 @@ bool TriangleBvh::Tree::walkNode(std::size_t index, const Ray& ray, const double
     return walkNode(right, ray, limit, visit) || (*leftEntry <= limit && walkNode(left, ray, limit, visit));
 }
 
+// 为每个网格构建局部树，再用变换后的八个包围盒角点构建世界空间实例树。
 TriangleBvh::TriangleBvh(std::vector<std::vector<Triangle>> meshes, std::vector<Instance> instances)
     : m_meshes(std::move(meshes)), m_instances(std::move(instances)), m_meshTrees(m_meshes.size())
 {
@@ -208,6 +224,7 @@ TriangleBvh::TriangleBvh(std::vector<std::vector<Triangle>> meshes, std::vector<
     m_instanceTree.build(bounds);
 }
 
+// 先查实例再查局部三角形；最近命中等距时按实例和三角形编号消歧。
 std::optional<TriangleHit> TriangleBvh::trace(const Ray& ray, bool stopAtFirstHit) const
 {
     if (!finite(ray.origin) || !finite(ray.direction) || ray.direction == Vector3{} ||
@@ -232,7 +249,9 @@ std::optional<TriangleHit> TriangleBvh::trace(const Ray& ray, bool stopAtFirstHi
     return closest;
 }
 
+// 返回区间内最近的三角形及命中重心坐标，不命中则为空。
 std::optional<TriangleHit> TriangleBvh::closestHit(const Ray& ray) const { return trace(ray, false); }
+// 用于阴影测试，遇到任一遮挡即停止，不要求求出最近交点。
 bool TriangleBvh::occluded(const Ray& ray) const { return trace(ray, true).has_value(); }
 
 } // namespace histream::raytracing

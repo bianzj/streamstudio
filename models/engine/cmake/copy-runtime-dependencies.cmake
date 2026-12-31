@@ -1,4 +1,4 @@
-# Copy dependency runtime files without redeploying debug/linker build artifacts.
+# 将运行依赖复制到绝对路径，排除符号与链接中间文件；指定锁路径时串行化复制。
 if(NOT DEFINED SOURCE_DIR OR NOT IS_DIRECTORY "${SOURCE_DIR}")
     message(FATAL_ERROR "Runtime dependency source directory is missing: ${SOURCE_DIR}")
 endif()

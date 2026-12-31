@@ -35,6 +35,7 @@ class VoxelStorage(NamedTuple):
     radiative_scale: jnp.ndarray
 
 
+# 土柱边界、热物性和不同口径的含水量记录。
 class _ColumnMaterial(NamedTuple):
     bottom: jnp.ndarray
     conductivity: jnp.ndarray
@@ -43,6 +44,7 @@ class _ColumnMaterial(NamedTuple):
     saturated_moisture: jnp.ndarray
     reference_moisture: jnp.ndarray
 
+    # 将记录、步长和材料物性交给体元土柱求解器。
     def response(self, records, dt, settings):
         return soil.column(records, self.bottom, self.conductivity, self.capacity, dt, variant="ve",
                            settings=settings, moisture=self.moisture, saturated_moisture=self.saturated_moisture,
@@ -66,10 +68,12 @@ class PreparedVoxelHistory:
     update: str
     settings: Settings
 
+    # 将可变数组与静态选项拆开供 JAX 树变换使用。
     def tree_flatten(self):
         return (self.state, self.sunlit_fraction, self.dt, self.reference_temperature, self.reference_flux,
                 self.flux_slope, self.newton_slope, self.modes, self.column_material), (self.update, self.settings)
 
+    # 按字段顺序重组数组与静态参数。
     @classmethod
     def tree_unflatten(cls, auxiliary, children):
         return cls(*children, *auxiliary)
@@ -113,6 +117,7 @@ def initialize_history(temperature, sunlit_fraction=-1, *, full_history=False, b
     return VoxelHistory(temperature, fraction, records, memory)
 
 
+# 将转移后的日照、阴影历史沿倒数第二轴组合。
 def _transfer_records(transfer, values):
     if values is None:
         return None
@@ -151,10 +156,9 @@ def prepare_history(state, sunlit_fraction, dt, *, material, soil_method=0, spec
         # λ = k(θs, θ)、cs·ρ = C(θs, θ)，参考含水量取局部 θ（C 已含孔隙水，不再叠加 4.186e6·(θ − θref)）
         use = jnp.asarray(johansen, dtype=bool)
         theta_s = 0.45 if saturated_moisture is None else jnp.asarray(saturated_moisture)
-        theta_s = jnp.clip(jnp.where(theta_s > 1.0, theta_s * 0.01, theta_s), 0.05, 1.0)
+        theta_s = jnp.clip(theta_s, 0.05, 1.0)
         local = reference_moisture if moisture is None else moisture
         local = jnp.asarray(0.0 if local is None else local)
-        local = jnp.where(local > 1.0, local * 0.01, local)
         k, c = soil.thermal_props(theta_s, local, variant=variant, settings=s)
         cs = jnp.maximum(specific_heat, 1.0)
         conductivity = jnp.where(use, k, conductivity)

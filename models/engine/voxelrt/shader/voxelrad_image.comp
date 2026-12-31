@@ -156,7 +156,7 @@ float filteredSurfaceEnvironmentRadiance(NanoVDBLink nanoVDBLink,
 
 // 作用：沿传感器视线逐步追踪体元场景，累积各波段到达传感器的辐亮度 Radiance[]。
 // 输入：ray（传感器射线，体元网格坐标）、nanoVDBLink（体元索引）；输出：Radiance[]、sampleCoverage。
-// 返回：true 表示该射线已结束并可使用 Radiance（false 仅用于调试分支，待核对）。
+// 返回：当前活动路径以 true 结束射线，波段结果保存在 Radiance 中。
 // 步骤概览：
 //   1. 初始化透过率 alpha_toSensor=1 与辐亮度；
 //   2. 每步 ClosestHitPeriodic 求最近命中，命中天空/出场景则加入天空贡献并结束；
@@ -212,7 +212,7 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 		///////////////////////////////////////////////////
         // 情形 1：命中天空/离开场景。天空盒关闭时不造天空辐射，只记录未覆盖比例；
         //         开启时光学波段加 过程天空反射率×参考辐照度，热红外波段加天空 Planck 辐亮度。
-        //         光学波段判据：≤2.5（μm）或 50~2500（可能为 nm，待核对）；热波段把 >50 的值按 nm 换成 μm。
+        // 光学波段判据：≤ 2.5 µm 或 50 < 波长 ≤ 2500 nm；热波段同样将大于 50 的值按 nm 换为 µm。
         if(prd.hitT == INFINITY)
         {
             if(setting.skyboxEnabled == 0) {
@@ -471,7 +471,7 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
         if(alignBufferId >= 0)
 		{
             // 步骤 4：对齐体元是不透光地物 → 计算该表面到达传感器的辐亮度并结束射线。
-            //         先按法线把体元缓冲下标解析到正确的面（ResolveVoxelSurfaceState，待核对细节）。
+            // 按命中法线通过 ResolveVoxelSurfaceState 选择实体体元相应面的状态。
             alignBufferId = ResolveVoxelSurfaceState(alignBufferId, sstate.normal);
             
 			instanceId = voxelLinks[alignBufferId].instanceId;
@@ -659,7 +659,7 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 // 作用：对像素 imageCoords 内的子像素位置（jitter ∈ [0,1)²）生成视线并追踪。
 // 输入：像素坐标、图像尺寸、子像素偏移；输出：Radiance[]、sampleCoverage；返回 Voxel_raytracing 的结果。
 // 说明：像素中心 + 抖动 → NDC → 经 projInverse/viewInverse 得世界空间射线（透视相机）；
-//       同时按像素张角配置射线锥（ConfigureCone，供锥追踪/体元平滑使用，待核对）。
+//       同时按像素张角调用 ConfigureCone 设置射线锥。
 bool SamplePixel(vec2 imageCoords,vec2 sizeImage,vec2 subpixel_jitter)
 {
 	// 计算样本的波动，范围 [-1 .. 1]

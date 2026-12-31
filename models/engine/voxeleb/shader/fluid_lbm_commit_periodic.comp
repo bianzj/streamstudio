@@ -23,6 +23,7 @@ layout(local_size_x = GROUP_SIZEX) in;
 const float DRIVE_GAIN = 0.01;          // 每单位格子速度误差对应的格子加速度
 const float DRIVE_LIMIT = 8.0e-4;
 
+// 每格提交速度和标量；仅 0 号格归并并清空参考层统计，再更新水平驱动力。
 void main()
 {
     uint index = VOXEL_LINEAR_ID;

@@ -36,9 +36,7 @@ constexpr double kG = kLeafProjection;  // 2026-12-08: single definition in phys
 // 取法，与 stream-engine shortwave_split.h 相同；原 Erbs 用 1361），日地距离订正用 Spencer (1971) 级数（与 stream-engine 相同；
 // 原为 1 + 0.033·cos(2π·doy/365)，两者相差最多约 0.1 %），太阳高度角低于 1° 时 Erbs 全部按漫射（与 stream-engine 相同，
 // 避免 cos θs → 0 时晴空指数发散）。
-constexpr double kSolarConstant = 1367.0;      // W m-2, Erbs clearness index and Meinel clear-sky DNI
-constexpr double kMeanSolarConstant = 1367.0;  // W m-2, Meinel clear-sky DNI
-constexpr double kLowSunCosine = 0.0175;       // cos(SZA) below which (elevation < 1 degree) Erbs gives all diffuse
+// 太阳常数和低太阳角阈值统一由 pixel_meteo.h 提供，诊断和求解走同一式。
 constexpr double kPhotons = 1.0 / kPhotonDivisor;
 
 // 日地距离订正 (r0/r)² = Spencer (1971)，doy 取 1..366；dayOfYear <= 0（无日期）取 doy = 3（近日点附近）。
@@ -162,7 +160,7 @@ ShortwaveAbsorption absorbShortwave(const SolarBins& sun, const OpticalSpectra& 
     result.directNormalLimit = solarDirectNormalLimit(szaDeg, dayOfYear);
     const double cosine = std::cos(szaDeg * kPi / 180.0);
     result.clearnessIndex = cosine > 0.0
-        ? globalShortwave / (kSolarConstant * orbitalFactor(dayOfYear) * cosine)
+        ? pxd::pxm_clearness(globalShortwave, orbitalFactor(dayOfYear), cosine)
         : std::numeric_limits<double>::quiet_NaN();
     // 无短波或无太阳分组时，吸收量保持 0，只返回已算的诊断量。
     if (globalShortwave <= 0.0 || sun.size() == 0) return result;
@@ -204,6 +202,7 @@ ShortwaveAbsorption absorbShortwave(const SolarBins& sun, const OpticalSpectra& 
 // 源码），这里按 T 选 double（pxd）或 Ad（pxad）实例化。原模板体已删除；tests/stream/pixel_shortwave_check 按删除前记录的
 // 指纹核对 double 与 Ad（值与导数）逐位不变。
 namespace {
+// 从单源核提取分量吸收量和光合辐射，保留传入标量类型。
 template <class R, class C>
 ShortwaveComponentsT<R> fromKernel(const C& c)
 {
@@ -228,6 +227,7 @@ ShortwaveComponentsT<R> fromKernel(const C& c)
 }
 }  // namespace
 
+// 按标量类型分派均质冠层短波计算，使同化路径能保留光谱和状态的导数。
 template <class T, class SoilSpectrum>
 ShortwaveComponentsT<T> shortwaveComponents(const SolarBins& sun, const std::vector<float>& leafReflectance,
                                             const std::vector<float>& leafTransmittance, const SoilSpectrum& soilSpectrum,

@@ -78,6 +78,7 @@ double secondsFromUtc(const UtcTime& time)
            time.hour * 3600.0 + time.minute * 60.0 + time.second;
 }
 
+// 检查公历日期、闰年和日内时分秒是否合法。
 bool validCivilTime(const UtcTime& time)
 {
     if (time.year < 1 || time.year > 9999 || time.month < 1 || time.month > 12 || time.day < 1 || time.hour < 0 || time.hour > 24 ||
@@ -87,6 +88,7 @@ bool validCivilTime(const UtcTime& time)
     return time.day <= monthDays[time.month - 1] + (time.month == 2 && isLeapYear(time.year) ? 1 : 0);
 }
 
+// 将气象强迫记录的时间字段解析为统一时间表示。
 bool parseForcingTimestamp(std::string_view text, double defaultOffsetHours, bool allowDateOnly, double& seconds)
 {
     const auto isDigit = [](char value) { return value >= '0' && value <= '9'; };

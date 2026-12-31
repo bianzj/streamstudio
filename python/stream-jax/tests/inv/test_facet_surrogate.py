@@ -9,6 +9,7 @@ import pytest
 from streamjax.inv.facet_surrogate import load_facet_surrogate
 
 
+# 按原始参数顺序核对代理预测及其雅可比。
 def verify_reference(directory):
     with jax.experimental.enable_x64(), np.load(directory/'torch_reference.npz') as ref:
         model=load_facet_surrogate(directory/'ensemble.npz')
@@ -35,10 +36,12 @@ def verify_reference(directory):
         return np.max(np.abs(mean-ref['mean'])),np.max(np.abs(spread-ref['spread'])),np.max(np.abs(tangent-ref['jacobian']))
 
 
+# 使用随测试分发的 hsml 集成参照。
 def test_hsml_ensemble():
     verify_reference(Path(__file__).with_name('hsml_fixture'))
 
 
+# 覆盖成员重合和模型边界定义异常。
 def test_malformed_and_coincident_ensemble(tmp_path):
     folder=Path(__file__).with_name('hsml_fixture')
     with np.load(folder/'ensemble.npz') as saved:

@@ -29,13 +29,14 @@
 // 模块：依赖与本地存储键。
 // STORAGE_KEY 保存表单草稿，PROJECT_KEY 保存当前工程；LEGACY_STORAGE_KEYS 为旧版本使用的键，
 // 读取草稿时若新键为空则回退到旧键（见 loadDraft）。
+import { t as translate } from '../i18n.js'
 import { streamApi } from './api.js'
 import { appStorage } from '../storage.js'
 import { createForcingPanel } from './forcing-panel.js'
 import { MANY_BANDS, rasterGridOffset } from './raster-grid.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from '../energy-convergence.js'
 // 2026-12-15：大气水汽 / 能见度输入范围取共用 ATMOSPHERE_RANGES（与三维工作台、服务端同值）。
-import { ATMOSPHERE_RANGES, DEFAULT_HOTSPOT, FORMULA_DEFAULTS, LSCT_DEFAULTS, SCENE_FALLBACKS, methodDefault, PHOTOSYNTHESIS_CHOICES } from '../param-defaults.js'
+import { ATMOSPHERE_RANGES, DEFAULT_HOTSPOT, FORMULA_DEFAULTS, LSCT_DEFAULTS, SCENE_FALLBACKS, methodDefault, PHOTOSYNTHESIS_CHOICES, soilVolumeFraction } from '../param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#14）：能量平衡方法下拉与 temperature.energy 旧键别名转换（与服务端 config.mjs 同源）。
 import { isHiddenMethod, methodFromOption, methodOptionsHtml, streamEnergyMethods, streamUrbanMethods } from '../method-options.js'
 import { applyStreamShared, readStreamShared } from '../shared-sync.js'
@@ -49,6 +50,7 @@ const PROJECT_KEY = 'streamStudioImageProject'
 // 热红外条目为 [波段名, 中心波长 μm, 半高宽 μm]（3–20 μm，最多 64 波段）。
 const MAX_OPTICAL_BANDS = 512
 const MAX_THERMAL_BANDS = 64
+// 按起止波长和固定步长生成编号波段，中心波长保留两位小数。
 function uniformBands(start, end, step, fwhm, prefix = 'H') {
   const list = []
   for (let wl = start, idx = 1; wl <= end + 1e-6 && list.length < MAX_OPTICAL_BANDS; wl += step, idx += 1) {
@@ -56,6 +58,7 @@ function uniformBands(start, end, step, fwhm, prefix = 'H') {
   }
   return list
 }
+// 按给定数量等距分配中心波长，单波段时避免除以零。
 function spacedBands(start, end, count, fwhm, prefix = 'H') {
   const step = count > 1 ? (end - start) / (count - 1) : 0
   return Array.from({ length: Math.min(count, MAX_OPTICAL_BANDS) }, (_, i) => [
@@ -87,6 +90,7 @@ const parseSource = (text) => {
   if (!value) return {}
   return /^[-+]?\d+(\.\d+)?$/.test(value) ? { value: Number(value) } : { file: value }
 }
+// 优先显示栅格路径，否则显示常量文本，保留零值。
 const sourceText = (source) => source?.file ? source.file : source?.value !== undefined && source?.value !== '' ? String(source.value) : ''
 // 模块：IGBP 地类编码 → 中文名，用于分地类统计与地表类型提示；18 与 255 均按“填充值”处理。
 const IGBP = {
@@ -182,7 +186,7 @@ const STRETCHES = { p2: '2% 线性', p1: '1% 线性', minmax: '最小–最大',
 const SURFACE_FIELDS = [
   { path: 'surface.type', label: '地表类型', unit: 'IGBP', required: true, constant: false, mode: 'file' },
   { path: 'surface.lai', label: '叶面积指数', unit: 'm²/m²', required: true, mode: 'file' },
-  { path: 'surface.soilMoisture', label: '土壤水分', unit: 'm³/m³', placeholder: '留空取 0.25', mode: 'value' },
+  { path: 'surface.soilMoisture', label: '土壤水分', unit: 'm³/m³', placeholder: `留空取 ${SCENE_FALLBACKS.soilMoistureFraction}`, mode: 'value' },
   { path: 'surface.dem', label: '高程', unit: 'm', placeholder: '留空取 0', mode: 'value' }
 ]
 const LOCATION_FIELDS = [
@@ -230,27 +234,36 @@ const ALL_FIELDS = [...SURFACE_FIELDS, ...LOCATION_FIELDS, ...GEOMETRY_FIELDS, .
 // 模块：通用小工具（HTML 转义、点分路径读写、文件名/波段名解析）。
 // wavelengthOf 从波段描述中提取形如“@ 665 nm”的中心波长，失败返回 NaN。
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+// 将预设中的波段三元组转为可编辑的名称、中心波长和半高宽字段。
 const presetBands = (preset) => preset.bands.map(([name, center, fwhm]) => ({ name, center, fwhm }))
+// 沿表单点号路径读取值，缺失中间节点时返回undefined。
 const getPath = (object, path) => path.split('.').reduce((value, key) => value?.[key], object)
+// 补建路径上缺失的对象并原地写入末级表单字段。
 function setPath(object, path, value) {
   const keys = path.split('.')
   const last = keys.pop()
   keys.reduce((current, key) => (current[key] ??= {}), object)[last] = value
 }
+// 兼容两种目录分隔符，只取最后的文件名。
 const fileName = (path) => String(path || '').split(/[\\/]/).pop()
+// 取首个空白前的波段短名，用于紧凑显示。
 const shortBand = (name) => String(name || '').split(/\s+/)[0]
+// 解析波段名中以nm标注的中心波长，缺失时返回NaN。
 const wavelengthOf = (name) => Number(String(name).match(/@\s*([0-9.]+)\s*nm/i)?.[1])
 const JOINT_UNITS = ['m²/m²', 'K', 'K', 'K', 'K', 'm³/m³', 'μmol m⁻² s⁻¹']
+// 将已知波段或参数名转换为面向用户的显示文字。
 const bandLabel = (name) => {
   const text = String(name || '')
   const known = BAND_LABELS.find(([pattern]) => pattern.test(text))
   if (known) return known[1]
   return text.replace(/\s*\(K\)/, '').replace(/ reflectance/, ' 反射率').replace(/ brightness temperature/, ' 亮温').replace(/ surface temperature/, ' 方向温度')
 }
+// 将联合同化结果索引转为带对应单位的标签。
 const jointBandLabel = (name, index) => {
   const label = index === 0 ? '叶面积指数 LAI' : index === 5 ? '土壤水分' : index === 6 ? 'Vcmax₂₅' : bandLabel(name)
   return `${label}（${JOINT_UNITS[index]}）`
 }
+// 把单个时间分量左侧补零至两位。
 const pad = (value) => String(value).padStart(2, '0')
 
 // 作用：把任意保存值规范成 {mode, file, value, band} 的字段对象。
@@ -295,6 +308,7 @@ function migrateLegacy(scene) {
 // 像元引擎的计算设备（2026-12-12，完整 GPU 版本）。
 const COMPUTE_BACKENDS = { auto: '自动（大场景 GPU）', gpu: 'GPU', cpu: 'CPU' }
 
+// 按当天UTC日期建立新的影像工程表单，独立初始化各参数组。
 function defaults() {
   const today = new Date().toISOString().slice(0, 10)
   return {
@@ -363,6 +377,7 @@ function normalizeScene(saved) {
   return form
 }
 
+// 区分亮温和地表温度观测，并按类型补充误差标准差等缺省参数。
 function normalizeLsctObservation(value = {}) {
   value ??= {}
   const kind = value.kind === 'brightness' ? 'brightness' : 'lst'
@@ -377,6 +392,7 @@ function normalizeLsctObservation(value = {}) {
   }
 }
 
+// 按观测索引生成组分温度反演所需的栅格与波段字段。
 function lsctFields(index) {
   return [
     { path: 'inversion.observations.' + index + '.value', label: '温度观测', unit: 'K', constant: false },
@@ -385,6 +401,7 @@ function lsctFields(index) {
   ].map(spec => ({ ...spec, required: true, band: true }))
 }
 
+// 新建未开启同化的配置，各工程使用独立的观测视角列表。
 function defaultAssimilation() {
   return { mode: 'simulate', joint: false, observation: 'brightness', data: '', optical: '', views: [] }
 }
@@ -426,7 +443,10 @@ function exportField(field) {
 
 // 作用：把表单深拷贝并转成提交给服务端的场景配置；输入字段改为来源对象，
 // 组分温度文件移到 temperature.components.file，并删除仅界面使用的 componentsPackage。
-function exportScene(form) {
+// 本地草稿允许暂存编辑中的值；保存工程和提交计算时先校验原值，避免 Number 强制转换掩盖错误。
+function exportScene(form, strict = false) {
+  const moisture = form.surface.soilMoisture
+  if (strict && moisture.mode === 'value') soilVolumeFraction(moisture.value, undefined)
   const scene = structuredClone(form)
   for (const field of ALL_FIELDS) setPath(scene, field.path, exportField(getPath(form, field.path)))
   if (scene.inversion.emissivitySource === 'tirt') {
@@ -511,6 +531,7 @@ function packProblems(pack, overpass, moistureSource, nodesValue) {
   if (!pack.complete) problems.push(`必需变量缺失或不连续：${[...pack.missingVariables, ...pack.incompleteVariables].join('、')}`)
   const plan = ebPlan(overpass, nodesValue, pack)
   if (plan && pack.period && !plan.yearEdge) {
+    // 将整点小时序号格式化为精确到分钟的日期与时刻。
     const label = (hour) => isoHour(hour * HOUR_MS).slice(0, 16).replace('T', ' ')
     if (plan.requested > 0 && plan.usable === 0 && plan.packStart <= plan.lastHour)
       problems.push(`数据包在过境时刻之前没有可用的整点时次（数据包 ${pack.period.start.slice(0, 16).replace('T', ' ')} – ${pack.period.end.slice(0, 16).replace('T', ' ')} UTC），无法起转；请补充过境前的逐小时数据，或把起转节点数设为 0`)
@@ -527,6 +548,7 @@ function packWarnings(pack, overpass, nodesValue) {
   if (!plan || !plan.startsLate || plan.usable === 0) return []
   return [`数据包不覆盖要求的 ${plan.requested} 个起转时次，实际从 ${isoHour(plan.start * HOUR_MS).slice(0, 16).replace('T', ' ')} UTC 起算，只有 ${plan.usable} 个（土壤热历史偏短，建议补充更早的逐小时数据）`]
 }
+// 区分整年数据包与起止时刻明确的分段包，生成覆盖期说明。
 function packPeriodLabel(pack) {
   if (pack.fullYear) return `${pack.year} 整年`
   if (!pack.period) return String(pack.year)
@@ -563,7 +585,9 @@ function utmZone(crs) {
   const named = text.match(/WGS\s*84\s*\/\s*UTM zone (\d+)\s*([NS])/i)
   return named ? { zone: Number(named[1]), south: named[2].toUpperCase() === 'S' } : null
 }
+// 按当前支持的EPSG:4326标识判断是否采用经纬度坐标。
 const isGeographic = (crs) => /EPSG:4326/.test(String(crs || ''))
+// 只显示坐标系描述中首个竖线之前的部分。
 const crsLabel = (crs) => String(crs || '').split('|')[0].trim()
 
 // 作用：EPSG:3857（Web Mercator）栅格上“投影米 → 地面米”的缩放系数 cos(纬度)，纬度取影像中心；其他坐标系返回 1。
@@ -624,9 +648,10 @@ function loadDraft() {
 // 输入：toast（消息提示回调）、onClose（返回三维场景工作台的回调）；输出：{ open, openProject, close, command, isOpen }。
 // 说明：工作台的状态（表单、工程、运行任务、栅格缓存、显示参数）都封装在本闭包内，
 // 界面以 innerHTML 重绘 + 事件委托的方式更新，不依赖框架。
-export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange = () => {}, onSceneKind = () => {}, onOperationChange = () => {}, onProjectLoaded = () => {} }) {
+export function createStreamWorkspace({ toast, sceneRunHint = () => '请在三维场景中选择相应操作。', onClose = () => {}, onModeChange = () => {}, onSceneKind = () => {}, onOperationChange = () => {}, onSceneSimulate = () => {}, onProjectLoaded = () => {} }) {
   const api = streamApi
   const root = document.getElementById('streamWorkspace')
+  // 将选择器限定在影像工作台内，避免匹配三维面板。
   const $ = (selector) => root.querySelector(selector)
   // 状态：form=当前表单（初值为本地草稿）；project=当前工程 {path,name,description}；dirty=有未保存修改；
   // editRevision=每次编辑加 1，保存时据此判断保存期间表单是否又被改动；
@@ -652,7 +677,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   let starting = false
   let run = null
   let packs = []
-  const forcing = createForcingPanel({ api, getForm: () => form, getProject: () => project, getPack: () => packs.find((item) => item.path === form.temperature.era5.pack), markDirty: () => markDirty(), root })
+  const forcing = createForcingPanel({ api, /* 提供当前表单而非挂载时的引用。 */ getForm: () => form, /* 读取当前影像工程上下文。 */ getProject: () => project, /* 按表单路径匹配已登记的ERA5包。 */ getPack: () => packs.find((item) => item.path === form.temperature.era5.pack), /* 将驱动编辑通知外层工作台。 */ markDirty: () => markDirty(), root })
   let currentJob = null
   let currentJobOutput = null
   let pendingEvents = []
@@ -737,7 +762,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
             <div class="sw-card-actions">
               <button class="button primary" type="button" id="swSwitchFacetEb" hidden>切换为面元能量平衡（FacetEB）</button>
               <button class="button ghost" type="button" data-action="operation-simulate">返回模拟</button>
-              <button class="button ghost" type="button" data-action="scene-kind-2d">在二维影像中进行</button>
+              <button class="button ghost" type="button" data-action="scene-kind-2d">切换到二维影像</button>
             </div>
           </section>
           <section class="sw-card sw-only-2d" aria-labelledby="swCheckTitle">
@@ -795,7 +820,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         ${spec.band ? `<input class="input" data-role="band" type="number" min="0" step="1" value="${escapeHtml(value.band)}" placeholder="波段" title="${spec.path.startsWith('inversion.') ? '波段序号（从 1 开始）' : '温度波段序号；留空时单波段取第 1 波段，24 波段按 UTC 小时自动选择'}">` : ''}
         <button class="icon-button" type="button" data-role="browse" title="选择文件"><svg><use href="#i-folder"/></svg></button>
       </div>
-      ${constant ? `<div class="sw-field-value"><input class="input" data-role="value" type="number" step="any" value="${escapeHtml(value.value)}" placeholder="${escapeHtml(spec.placeholder || '')}"><span>${escapeHtml(spec.unit || '')}</span></div>` : ''}
+      ${constant ? `<div class="sw-field-value"><input class="input" data-role="value" type="number" step="any"${spec.path === 'surface.soilMoisture' ? ' min="0" max="1"' : ''} value="${escapeHtml(value.value)}" placeholder="${escapeHtml(spec.placeholder || '')}"><span>${escapeHtml(spec.unit || '')}</span></div>` : ''}
       <p class="sw-field-info" data-role="info"></p>
     </div>`
   }
@@ -845,6 +870,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // (RT: four component temperatures, EB: soil moisture + Vcmax, + LAI with reflectances) are engine defaults.
   // 作用：生成第 index 个附加观测视角的编辑卡片（亮温文件、天顶角 °、方位角 °；后两者可填常数或栅格）。
   function viewCard(item, index) {
+    // 为单条观测视角记录生成带字段标记的文本输入框。
     const text = (name, value, placeholder) => `<input class="input" data-view-field="${name}" value="${escapeHtml(value)}" placeholder="${escapeHtml(placeholder)}" spellcheck="false">`
     return `<div class="sw-obs" data-view="${index}">
       <div class="sw-obs-head"><span class="sw-obs-title">附加视角 ${index + 1}</span><button class="icon-button" type="button" data-remove-view title="删除视角">×</button></div>
@@ -860,8 +886,11 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // 窗格里没有运行方式切换，也不放说明文字（2026-12-01）。协同同化由菜单项选择（只用 PixelEB）。
   function assimilationSettings() {
     const as = form.assimilation
+    // 按当前观测种类标记分段按钮的选中态。
     const kindButton = (value, label) => `<button type="button" data-assim-observation="${value}"${as.observation === value ? ' class="active"' : ''}>${label}</button>`
+    // 根据温度模式显示选中项，供正向与同化设置共用。
     const modelButton = (value, label) => `<button type="button" data-temperature-mode="${value}"${form.temperature.mode === value ? ' class="active"' : ''}>${label}</button>`
+    // 组合路径输入框与文件选择按钮，并附加目标字段标记。
     const path = (key, placeholder) => `<div class="sw-path"><input class="input" data-assim="${key}" value="${escapeHtml(as[key] || '')}" placeholder="${escapeHtml(placeholder)}" spellcheck="false"><button class="icon-button" type="button" data-assim-browse="${key}" title="选择文件"><svg><use href="#i-folder"/></svg></button></div>`
     return group('assimilation-settings', '同化设置', `
       <div class="sw-subhead">背景模型</div>
@@ -879,22 +908,34 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       </div>`)
   }
 
+  // 只重建同化视角列表，保留其余设置面板。
   function rerenderViews() {
     const list = $('#swViewList')
     if (list) list.innerHTML = form.assimilation.views.map(viewCard).join('')
   }
 
+  // 判断当前反演是否以分裂窗温度为目标。
   const splitWindowActive = () => form.inversion.target === 'split-window'
+  // 判断当前目标是否为叶绿素含量反演。
   const cabActive = () => form.inversion.target === 'cab'
+  // 判断当前目标是否为组分温度反演。
   const lsctActive = () => form.inversion.target === 'lsct'
+  // 叶面积指数和叶绿素反演共用光学输入流程。
   const opticalRetrievalActive = () => form.inversion.target === 'lai' || cabActive()
+  // 仅将登记在反演目录自身的目标识别为反演任务。
   const retrievalActive = () => Object.hasOwn(RETRIEVALS, form.inversion.target)
+  // 取已选反演目标的界面名称，调用前应确认目标有效。
   const retrievalTitle = () => RETRIEVALS[form.inversion.target].name
+  // 组合几何和地表输入；反演LAI本身时不再要求提供LAI。
   const opticalRetrievalFields = () => [...GEOMETRY_FIELDS, ...SURFACE_FIELDS.filter(item =>
     cabActive() || item.path !== 'surface.lai'), LAI_MASK]
+  // 反演优先，只有未选反演目标时才进入同化流程。
   const assimilating = () => !retrievalActive() && form.assimilation.mode === 'assimilate'
+  // 将联合开关映射为界面中的独立同化模式标识。
   const assimilationMode = () => form.assimilation.joint ? 'assimilate-joint' : form.assimilation.mode
+  // 按发射率来源切换TiRT参数与直接输入字段。
   const splitEmissivityFields = () => form.inversion.emissivitySource === 'tirt' ? SPLIT_TIRT : SPLIT_EMISSIVITY
+  // 分裂窗使用短波亮温作为参考网格，其他流程取地表类型栅格。
   const referenceRasterPath = () => (splitWindowActive() ? form.inversion.btShort : form.surface.type).file.trim()
 
   // 反演 / 同化的设置（2026-12-01）：直接放在左栏，不另开窗口。左栏 = [该分析特有的设置] + 正向模拟的输入；
@@ -902,6 +943,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // Retrieval / assimilation settings live in the left column itself (no extra window), above the shared forward inputs.
   const analysisActive = () => retrievalActive() || assimilating()
 
+  // 任务空闲时切换分析流程，为联合同化启用能量平衡与光学输出。
   function selectAnalysis(mode) {
     if (starting || running) return
     form.inversion.target = Object.hasOwn(RETRIEVALS, mode) ? mode : 'none'
@@ -931,10 +973,11 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     const retrieval = retrievalActive()
     const era5Button = $('[data-action="era5"]')
     if (era5Button) era5Button.hidden = retrieval
+    // 影像运行按钮不能提交三维任务；具体入口由持有三维模型状态的主工作台决定。
+    button.title = centerKind === '3d' ? sceneRunHint() : 'F5'
     if (retrieval) {
       label.textContent = '运行反演'
       button.disabled = centerKind === '3d' || running || starting || !(status?.executableExists && status?.dataReady)
-      button.title = centerKind === '3d' ? '三维场景的这项操作尚未接入引擎' : 'F5'
       return
     }
     const as = form.assimilation
@@ -962,7 +1005,6 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     if (temperatureTitle) temperatureTitle.lastChild.textContent = on ? '背景场' : '温度来源'
     label.textContent = on ? (as.joint ? '运行协同同化' : '运行同化') : '运行模拟'
     button.disabled = centerKind === '3d' || running || starting || !(status?.executableExists && status?.dataReady)
-    button.title = centerKind === '3d' ? '三维场景的这项操作尚未接入引擎' : 'F5'
   }
 
   // 作用：处理运行方式面板内的 input 事件（观测路径、视角字段）；返回值表示事件是否已被本面板消费。
@@ -1025,6 +1067,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     return false
   }
 
+  // 同步热红外开关和表单状态，并通知依赖该控件的监听器。
   function enableThermal() {
     form.thermal.enabled = true
     const toggle = root.querySelector('[data-path="thermal.enabled"]')
@@ -1058,8 +1101,10 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // EB 模式（气象强迫元数据、数据包、土壤水分来源、DEM 订正、起转节点数）。
   // 2026-12-09 方法选项：“能量平衡方法”折叠区是否展开（默认收起）。
   let energyMethodsOpen = false
+  // 生成温度来源选择及当前模式所需的气象、热参数等控件。
   function temperatureGroup({ open = true } = {}) {
     const t = form.temperature
+    // 为互斥选项生成带当前状态和事件标识的分段按钮。
     const segment = (attribute, value, label, current) => `<button type="button" data-${attribute}="${value}"${current === value ? ' class="active"' : ''}>${label}</button>`
     return group('temperature', '温度与能量平衡', `
       <div id="swRt"${t.mode === 'rt' ? '' : ' hidden'}>
@@ -1098,6 +1143,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   //   隐藏项（中性大气、SCOPE 阻抗网络、固定深层温度下边界、瞬时 G、Swinbank / 不估算长波）只在工程里已有时出现，避免丢值。
   //   光合模型只列 STREAM 实现的 collatz 与 cb6f；MD12 没有实现（引擎回退 Collatz 并警告），只在旧工程写了时显示。
   const methodSelect = (key, energy, label, labels, choices) => `<label class="sw-row"><span>${label}</span><select class="select" data-path="temperature.energy.${key}">${methodOptionsHtml(key, energy?.[key] === undefined || energy?.[key] === '' ? methodDefault(key) : energy[key], labels, choices)}</select></label>`
+  // 展示能量平衡方法选项，保留旧工程已使用的隐藏取值。
   function energyMethodRows(t) {
     const energy = t.energy || {}
     const hidden = [['stabilityCorrection', '大气稳定度'], ['canopyResistanceNetwork', '冠层阻抗网络'], ['soilBottomBoundary', '土柱下边界']]
@@ -1147,6 +1193,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     </div>`
   }
 
+  // 按当前任务重建输入参数区，并重新同步同化及驱动面板。
   function renderParams() {
     const { date, time } = overpassParts()
     // 与正向模拟共用的输入分组。直接模拟 / 同化时完整出现；反演时按需要出现，每项只出现一份。
@@ -1167,6 +1214,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         <p class="sw-hint">一次模拟对应一个过境时刻。太阳位置按 NREL SPA 逐像元计算。</p>
         ${reduced ? '<p class="sw-hint">位置按地表类型栅格的地理参考换算。</p>' : ''}
         <p class="sw-hint sw-shared-note">经纬度与时区在切换到三维场景时同步过去（只同步改动过的项）；过境时刻只属于二维影像。</p>`)
+    // 生成观测角输入及跨视图常量同步提示。
     const geometryGroup = () => group('geometry', '观测几何', GEOMETRY_FIELDS.map(fieldRow).join('') + '<p class="sw-hint">方位角从正北顺时针；相对方位角 = 观测方位角 − 太阳方位角。</p><p class="sw-hint sw-shared-note">常数形式的观测天顶角/方位角在切换到三维场景时同步过去；栅格形式不同步。</p>')
     // skipLai：叶面积指数反演里 LAI 是待反演量，不在输入里出现。
     const surfaceGroup = (skipLai = false) => group('surface', '地表输入', SURFACE_FIELDS.filter(item => !(skipLai && item.path === 'surface.lai')).map(fieldRow).join('') +
@@ -1180,6 +1228,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         <button class="button ghost sw-add" type="button" data-add-band="optical"><svg><use href="#i-plus"/></svg>添加波段</button>
         <label class="sw-check"><input type="checkbox" data-path="optical.nonVegetationSpectra"${form.optical.nonVegetationSpectra !== false ? ' checked' : ''}> 启用水体 / 冰雪 / 不透水面全谱光学</label>
         <label class="sw-check"><input type="checkbox" data-path="optical.terrainSlope"${form.optical.terrainSlope !== false ? ' checked' : ''}> 均质冠层同步应用 DEM 坡面光学</label>`
+    // 生成可选大气传输设置，启用时默认展开。
     const atmosphereGroup = () => group('atmosphere', '大气传输（可选 TOA）', `
         <label class="sw-row"><span>大气模式</span><select class="select" data-path="atmosphere.model">
           <option value="midlatitude-summer"${form.atmosphere.model === 'midlatitude-summer' ? ' selected' : ''}>中纬度夏季</option>
@@ -1646,14 +1695,17 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     return fields
   }
 
+  // 去掉输入路径的外围引号，按需将相对路径定位到当前工程目录。
   function projectInputPath(path) {
     const value = path.trim().replace(/^"|"$/g, '')
     if (!project?.path || /^(?:[A-Za-z]:[\\/]|[\\/])/.test(value)) return value
     return project.path.replace(/[^\\/]+$/, '') + value
   }
 
+  // 收集当前模式实际启用的栅格、波段及对应表单定位信息。
   function activeRasters() {
     const rasters = []
+    // 跳过空路径，将有效栅格和定位控件一起加入检查列表。
     function add(path, label, selector, bands) {
       if (path?.trim()) rasters.push({ path: path.trim(), label, selector, bands })
     }
@@ -1682,12 +1734,17 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // the live check, its jump links and the final validation immediately before a run.
   function validate() {
     const problems = []
+    // 将校验消息与目标控件选择器配对，供预检跳转。
     const flag = (selector, message) => problems.push({ selector, message })
     for (const spec of fieldsInUse()) {
       const field = getPath(form, spec.path)
       if (spec.required && (spec.constant === false || field.mode === 'file' ? !field.file.trim() : field.value === ''))
         flag('[data-field="' + spec.path + '"]', '缺少' + spec.label)
       if (field.mode === 'value' && field.value !== '') {
+        if (spec.path === 'surface.soilMoisture') {
+          try { soilVolumeFraction(field.value, undefined) }
+          catch (error) { flag('[data-field="surface.soilMoisture"]', error.message) }
+        }
         const limits = { 'view.vza': [0, 90], 'view.vaa': [-360, 360], 'surface.latitude': [-90, 90], 'surface.longitude': [-180, 360] }[spec.path]
         if (limits && (field.value < limits[0] || (spec.path === 'view.vza' ? field.value >= limits[1] : field.value > limits[1])))
           flag('[data-field="' + spec.path + '"]', spec.label + '须在 ' + limits.join('–') + '°' + (spec.path === 'view.vza' ? '（不含 90°）' : ' 之间'))
@@ -1717,6 +1774,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     }
     if (lsctActive()) {
       if (!Number.isFinite(Date.parse(form.overpass))) flag('[data-overpass="date"]', '请填写过境日期和时刻（UTC）')
+      // 空串不通过检查，其他值转为数字后检查闭区间。
       const range = (value, low, high) => value !== '' && Number(value) >= low && Number(value) <= high
       for (const [i, item] of form.inversion.observations.entries()) {
         const prefix = '[data-path="inversion.observations.' + i
@@ -1794,6 +1852,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     return problems
   }
 
+  // 将当前校验问题渲染到预检区域，内容未变时不重建DOM。
   function renderPreflight() {
     if (!rendered) return
     const issues = validate()
@@ -1817,6 +1876,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     if (preflightHtml !== html) { list.innerHTML = html; preflightHtml = html }
   }
 
+  // 展开目标字段所在的折叠区，滚动定位并聚焦可操作控件。
   function focusCheck(selector) {
     let target = $(selector)
     // 2026-12-15：错误定位到折叠波段表中未渲染的行时，先展开该波段表再定位（否则点击无响应）。
@@ -1839,7 +1899,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // 说明：非“输入经纬度”时去掉经纬度字段；输出根目录有工程时取工程文件所在目录下的 output；
   // 删除仅界面使用的预设名与旧的 inversion；非同化模式不带 assimilation。
   function runPayload() {
-    const scene = exportScene(form)
+    const scene = exportScene(form, true)
     if (scene.locationSource !== 'input') { delete scene.surface.latitude; delete scene.surface.longitude }
     delete scene.outputRoot
     const { projectPath, outputRoot } = historyContext()
@@ -1867,11 +1927,13 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     return { ...scene, projectPath }
   }
 
+  // 组合当前工程与输出根目录，供历史记录隔离请求。
   function historyContext() {
     const projectPath = project?.path || ''
     return { projectPath, outputRoot: projectPath ? projectInputPath('output') : '' }
   }
 
+  // 读取指定运行的结果，切换工程或启动计算后拒绝过期响应。
   async function openHistoryRun(outputDir) {
     if (!project?.path || starting || running) throw new Error('请在已保存且空闲的像元工程中打开历史运行')
     // An idle job may still be reading its final result. Its reply must not replace this selection.
@@ -1891,8 +1953,9 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     else appStorage.removeItem(PROJECT_KEY)
   }
 
+  // 无未保存修改时直接允许继续，否则请求用户确认放弃。
   function confirmDiscard() {
-    return !dirty || window.confirm('当前影像模拟配置有未保存的修改，继续将放弃这些修改。')
+    return !dirty || window.confirm(translate('当前影像模拟配置有未保存的修改，继续将放弃这些修改。'))
   }
 
   // 作用：切换工程前使所有进行中的异步结果失效：递增各代号与探测令牌、取消探测计时、丢弃当前任务与缓存事件。
@@ -1940,10 +2003,11 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     const generation = projectGeneration
     const revision = editRevision
     const savedProject = project
+    // 核对保存开始时的工程代次和对象，避免覆盖新打开的工程。
     const isCurrent = () => generation === projectGeneration && project === savedProject
     try {
       let result
-      const data = { name: project?.name || '', description: project?.description || '', scene: exportScene(form) }
+      const data = { name: project?.name || '', description: project?.description || '', scene: exportScene(form, true) }
       if (project?.path && !saveAs) result = await api.saveProject({ ...data, path: project.path })
       else {
         const picked = await api.pick('folder')
@@ -1953,7 +2017,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
           if (!isCurrent()) return
           // 结构化错误码优先；旧服务端仍可能只给中文文案，保留文本匹配作为过渡。
           const exists = error.code === 'EEXIST' || /已存在$/.test(String(error.message || ''))
-          if (!exists || !window.confirm(`${picked.path} 中已有影像模拟工程，是否覆盖？`)) throw error
+          if (!exists || !window.confirm(translate(`${picked.path} 中已有影像模拟工程，是否覆盖？`))) throw error
           result = await api.saveProject({ ...data, directory: picked.path, overwrite: true })
         }
       }
@@ -2015,7 +2079,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // 步骤 5：回放任务 id 确定前缓存的事件。每个异步步骤后都检查 isCurrent，避免切换工程后串扰。
   async function startRun() {
     // 中间是三维视口时，外壳里的表单描述的是二维影像，不能悄悄去跑二维（运行按钮已禁用，这里拦住 F5）。
-    if (centerKind === '3d') { toast('三维场景的这项操作尚未接入引擎', '现在需要的话，可以在二维影像中进行', 'error'); return }
+    if (centerKind === '3d') { toast(sceneRunHint(), '', 'error'); return }
     // Reserve this project's submission before any asynchronous preparation.
     if (running || starting) return
     if (!rendered) show()
@@ -2023,6 +2087,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     const generation = projectGeneration
     const jobToken = ++jobGeneration
     view.token += 1
+    // 同时校验工程与任务代次，防止旧异步结果覆盖新任务。
     const isCurrent = () => generation === projectGeneration && jobToken === jobGeneration
     if (!retrievalActive() && !project?.path) {
       await saveProject(false)
@@ -2092,15 +2157,18 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     $('#swStop').disabled = !value
   }
 
+  // 更新准备阶段标志，并用统一的运行状态流程刷新控件。
   function setStarting(value) {
     starting = value
     setRunning(running)
   }
 
+  // 对外报告模型模式与忙碌状态，准备阶段也视为忙碌。
   function workspaceStatus() {
     return { mode: retrievalActive() ? 'rt' : form.temperature.mode, running: running || starting }
   }
 
+  // 仅在工作台已挂载且模式状态发生变化时通知外层窗口。
   function notifyShell() {
     if (!rendered) return
     const state = workspaceStatus()
@@ -2133,7 +2201,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       const ready = status.executableExists && status.dataReady
       const engine = $('#swEngine')
       engine.dataset.state = ready ? 'ready' : 'missing'
-      engine.querySelector('span').textContent = ready ? 'SE 就绪' : '未找到引擎'
+      engine.querySelector('span').textContent = ready ? '引擎就绪' : '未找到引擎'
       engine.title = ready ? status.executable : `未找到 ${status.executable} 或 stream-defined 参数目录，请先运行 npm run build:engine`
       const output = $('[data-path="outputRoot"]')
       if (output) output.placeholder = status.defaultOutputRoot
@@ -2146,6 +2214,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
         const outputDir = currentJobOutput
         currentJob = null
         currentJobOutput = null
+        // 仅在工程、任务仍匹配且没有新任务接管时继续处理。
         const stillCurrent = () => generation === projectGeneration && jobToken === jobGeneration && currentJob === null
         if (!outputDir) setRunState('idle', '运行已结束', 0)
         else {
@@ -2243,6 +2312,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       ...(summary.assimilation ? (() => {
         const as = summary.assimilation
         const kinds = { brightness: '亮温', lst: '地表温度', components: '组分温度' }
+        // 把有效温度显示到千分之一开尔文，缺测时显示破折号。
         const k = (value) => Number.isFinite(value) ? `${value.toFixed(3)} K` : '—'
         return [['运行方式', as.joint ? `协同同化 · 光学反射率与${kinds[as.observation] || '热红外观测'}` :
           `同化${kinds[as.observation] || ''} · ${as.background === 'eb' ? 'EB 背景' : 'RT 背景'}`],
@@ -2355,6 +2425,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // 作用：栅格缓存（键为“路径#波段#文件身份”，值为 Promise）。按总字节数做 LRU，超过 128 MB 淘汰最旧条目。
   const rasterEntryBytes = (raster) => (raster?.data?.byteLength || 0) + (Array.isArray(raster?.histogram) ? raster.histogram.length * 8 : 0)
 
+  // 按缓存的字节预算释放可淘汰的栅格条目。
   function evictRasters() {
     if (rasterCacheBytes <= RASTER_CACHE_BYTES) return
     for (const [key, entry] of [...rasterCache]) {
@@ -2365,6 +2436,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     }
   }
 
+  // 缓存读取中的Promise，成功后核算占用，失败时移除条目。
   function rememberRaster(key, promise) {
     const entry = { promise, bytes: 0 }
     rasterCache.set(key, entry)
@@ -2431,7 +2503,9 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // 说明：栅格内部以 K 存温度；仅热红外类产品在“°C”模式下换算显示（toDisplay：K→显示值，fromDisplay：显示值→K），
   // unitLabel 给出当前单位文字。
   const toDisplay = (value) => view.celsius && productInfo().kind === 'thermal' ? value - 273.15 : value
+  // 只把采用摄氏度显示的热产品输入值换回开尔文。
   const fromDisplay = (value) => view.celsius && productInfo().kind === 'thermal' ? value + 273.15 : value
+  // 热产品根据显示设置切换温标，其他产品沿用原单位。
   const unitLabel = () => {
     const info = productInfo()
     if (info.kind === 'joint') return JOINT_UNITS[Number(view.display.split(':')[1])] || ''
@@ -2630,6 +2704,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     })
     const { minimum, maximum } = layer.stats
     const [low, high] = stretchRange(layer)
+    // 将数值线性映射到图表宽度，常量范围使用非零分母。
     const position = (value) => (value - minimum) / ((maximum - minimum) || 1) * width
     context.strokeStyle = '#d94b5b'; context.lineWidth = 1.5
     for (const value of [low, high]) { const x = Math.max(1, Math.min(width - 1, position(value))); context.beginPath(); context.moveTo(x, 2); context.lineTo(x, height - 12); context.stroke() }
@@ -2796,6 +2871,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   // ---------- log ----------
   function timestamp() { return new Date().toLocaleTimeString('zh-CN', { hour12: false }) }
 
+  // 向已挂载的日志区追加消息并滚动到最新记录。
   function addLog(text, level = '') {
     if (!rendered) return
     const log = $('#swLog')
@@ -2821,6 +2897,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     log.scrollTop = log.scrollHeight
   }
 
+  // 同时清空日志内容、诊断集合和界面计数。
   function clearLog() {
     $('#swLog').replaceChildren()
     diagnostics.clear()
@@ -2842,7 +2919,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       if (jump) { focusCheck(jump.dataset.checkTarget); return }
       const action = event.target.closest('[data-action]')?.dataset.action
       if (!action) return
-      if (action === 'operation-simulate') selectAnalysis('simulate')
+      if (action === 'operation-simulate') onSceneSimulate()
       else if (action === 'scene-kind-2d') onSceneKind('2d')
       else if (action === 'simulate') selectAnalysis('simulate')
       else if (action === 'back') close()
@@ -2939,6 +3016,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
       if (drag) { view.x = drag.viewX + event.clientX - drag.x; view.y = drag.viewY + event.clientY - drag.y; draw() }
       readout(event)
     })
+    // 释放地图拖动状态并移除拖动样式。
     const endDrag = () => { drag = null; map.classList.remove('dragging') }
     map.addEventListener('pointerup', endDrag)
     map.addEventListener('pointercancel', endDrag)
@@ -2979,6 +3057,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     requestAnimationFrame(() => (view.image ? draw() : null))
   }
 
+  // 通过统一的显示流程打开影像工作台。
   function open() {
     show()
   }
@@ -3046,7 +3125,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
 
   // 作用：移除数据包索引（不删除原始气象数据）；若它正被当前表单选用则同时清空选择。
   async function removeEra5(path) {
-    if (!window.confirm(`移除气象数据包索引？\n${path}\n只删除索引文件，不删除原始气象数据。`)) return
+    if (!window.confirm(translate(`移除气象数据包索引？\n${path}\n只删除索引文件，不删除原始气象数据。`))) return
     try {
       await api.removeEra5(path)
       if (form.temperature.era5.pack === path) { form.temperature.era5.pack = ''; markDirty() }
@@ -3093,6 +3172,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     else if (event.type === 'job-closed') {
       const generation = projectGeneration
       const jobToken = jobGeneration
+      // 工程或任务代次改变、已有任务接管时丢弃旧响应。
       const isCurrent = () => generation === projectGeneration && jobToken === jobGeneration && currentJob === null
       setRunning(false)
       currentJob = null
@@ -3150,7 +3230,7 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
   }
 
   // 作用：当前操作的命令名（与菜单一致）：'simulate'、'lst-inversion'、'lai-inversion'、'cab-inversion'、'lsct-inversion'、
-  // 'assimilate'、'assimilate-joint'。切换到三维场景时据此带走“正在做哪个操作”。
+  // 'assimilate'、'assimilate-joint'。只描述影像工程自己的操作，三维场景的操作由主界面保存。
   function operation() {
     if (retrievalActive()) return RETRIEVALS[form.inversion.target].command
     if (assimilating()) return form.assimilation.joint ? 'assimilate-joint' : 'assimilate'
@@ -3178,7 +3258,9 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     return $('#swStage3d')
   }
 
+  // 提取可同步至场景的常量位置、时区和观测角。
   function readShared() { return readStreamShared(form) }
+  // 应用共享字段补丁，更新受影响的表单并安排输入复查。
   function applyShared(patch) {
     const applied = applyStreamShared(form, patch)
     if (!applied.length) return applied
@@ -3188,5 +3270,5 @@ export function createStreamWorkspace({ toast, onClose = () => {}, onModeChange 
     return applied
   }
 
-  return { open, openProject, confirmDiscard, close, command, operation, setCenter, centerKind: () => centerKind, readShared, applyShared, status: workspaceStatus, historyContext, openHistoryRun, isOpen: () => rendered && !root.hidden }
+  return { open, openProject, confirmDiscard, close, command, operation, setCenter, /* 返回当前中央视图种类。 */ centerKind: () => centerKind, readShared, applyShared, status: workspaceStatus, historyContext, openHistoryRun, /* 仅当工作台已挂载且未隐藏时视为打开。 */ isOpen: () => rendered && !root.hidden }
 }

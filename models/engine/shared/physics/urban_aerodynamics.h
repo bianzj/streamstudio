@@ -29,9 +29,11 @@ struct Canyon {
     // 2026-12-30：urbanAerodynamics.auto = true 且未给建筑高度、街宽：由场景建筑几何推算；没有建筑时不启用街谷。
     bool automatic{false};
 
+    // 只有建筑高度与街宽均为正时才启用街谷交换。
     explicit operator bool() const { return buildingHeight > 0 && streetWidth > 0; }
 };
 
+// 校验高度和街宽；无效的面积指数按未提供处理，留给几何估算。
 inline Canyon canyonGeometry(double height, double width, double planAreaIndex = -1.0, double frontalAreaIndex = -1.0) {
     if (!std::isfinite(height) || !std::isfinite(width) || height <= 0 || width <= 0)
         throw std::runtime_error("Urban aerodynamics needs positive buildingHeight and streetWidth in metres");
@@ -118,7 +120,8 @@ struct Exchange {
 // 有效风速 U_eff（m s-1，已并入 Deardorff w*）、ρcp、1/L、空气运动黏度 ν（m2 s-1）。
 inline Exchange macdonaldExchange(Canyon canyon, const AreaIndices& indices,
                                   double referenceHeight, double wind, double rhoCp,
-                                  double inverseObukhov = 0.0, double viscosity = -1.0) {
+                                  double inverseObukhov = 0.0, double viscosity = -1.0,
+                                  double roadKbOverride = 0.0) {
     namespace ue = stream::unified;
     const double h = canyon.buildingHeight;
     if (!(referenceHeight > h))
@@ -142,7 +145,9 @@ inline Exchange macdonaldExchange(Canyon canyon, const AreaIndices& indices,
     const double nu = viscosity > 0.0 ? viscosity : ue::airKinematicViscosity(-1.0, -1.0);
     const double roadHeight = 0.5 * h;
     const double roadUstar = ue::frictionVelocity(out.canyonWind, roadHeight, kRoadRoughness, 0.0);
-    const double roadKb = ue::kbKanda2007(kRoadRoughness, roadUstar, nu);
+    // 2026-12-08 参数统一：同 PixelEB，路面使用已解析的 constant 覆盖或 Kanda（不依赖显热），不改变街谷顶阻抗。
+    const double roadKb = ue::heatRoughnessKb(ue::kKbKanda2007, kRoadRoughness, roadUstar,
+                                              0.0, rhoCp / ue::kCpAir, nu, roadKbOverride);
     out.road = rhoCp / ue::bulkResistance(roadHeight, kRoadRoughness, roadKb, out.canyonWind, 0.0);
     return out;
 }

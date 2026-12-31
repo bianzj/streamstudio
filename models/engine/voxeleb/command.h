@@ -74,6 +74,8 @@ public:
     void destroy(std::shared_ptr<VoxelebIO> &VoxellstIO);
 
 private:
+    // 迭代和终评不推进温度历史；runEB 在收敛分类后单独提交。
+    void solveCoupledEnergy(std::shared_ptr<VoxelebIO>& modelio);
     // Submitted command buffers, freed once waitFence() observes completion.
     std::vector<VkCommandBuffer> m_inFlight;
 };

@@ -3,7 +3,7 @@
 // ==========================================================================
 // 文件：surface_raster.h
 // 功能：2026-12-15：体元引擎（VoxelRT / VoxelEB，GPU 与原生 CPU）的“三维栅格参数”共用读取：用一张俯视栅格给每个
-//   地面列 (x,z) 赋值。只有三个量：土壤含水量、LAI、冠层高度（及可选冠层底高）。重采样、nodata 回落、时间插值、
+//   地面列 (x,z) 赋值，支持土壤水分、冠层结构、叶片光学和组分温度。重采样、nodata 回落、时间插值、
 //   LAI → 逐体元 LAD 都只在这里实现一次，所有后端调用同一组函数。
 // 工程键（configuration.scene，取值结构与像元引擎 PixelEB 的 surface.* 相同：{file, band} 或 {value}，
 //   另可写 source = "constant" | "raster" 显式选择；times 与 resample 为本模块新增的可选项）：
@@ -79,10 +79,15 @@ struct Settings {
     Field cab, car, anth, cw, cdm, leafN;
     // 2026-12-16：逐列组分温度 K（componentTemperatures.{soilSunlit, soilShaded, leafSunlit, leafShaded}，只 VoxelRT）。
     Field soilSunlit, soilShaded, leafSunlit, leafShaded;
+    // 判断配置中是否指定了土壤含水量。
     bool soil() const { return soilMoisture.present; }
+    // 判断是否给出了 LAI 或直接给出了 LAD。
     bool vegetation() const { return lai.present || lad.present; }
+    // 判断六个叶片参数中是否至少配置了一个。
     bool leaf() const { return cab.present || car.present || anth.present || cw.present || cdm.present || leafN.present; }
+    // 判断四个日照或阴影组分温度中是否有配置项。
     bool temperature() const { return soilSunlit.present || soilShaded.present || leafSunlit.present || leafShaded.present; }
+    // 汇总配置存在性，不代表对应栅格已成功载入。
     bool any() const { return soil() || vegetation() || leaf() || temperature(); }
 };
 
@@ -95,8 +100,11 @@ struct ColumnGrid {
     double spacing{1.0};
     double sceneX{0.0}, sceneY{0.0};  // 场景水平尺寸（m）
     std::string demFile;              // 有 DEM 地形时为 DEM 文件（场景的地理参考来源），否则空
+    // 计算水平列总数，任一维非正时按空网格处理。
     std::size_t size() const { return std::size_t(nx > 0 ? nx : 0) * std::size_t(nz > 0 ? nz : 0); }
+    // 按 X 连续、Z 换行的顺序将水平坐标展平。
     std::size_t column(int x, int z) const { return std::size_t(x) + std::size_t(z) * std::size_t(nx); }
+    // 在生成无符号索引前排除负坐标及越界格点。
     bool inside(int x, int z) const { return x >= 0 && z >= 0 && x < nx && z < nz; }
 };
 ColumnGrid columnGrid(const Background& background, int nx, int nz, float spacing);
@@ -105,7 +113,9 @@ ColumnGrid columnGrid(const Background& background, int nx, int nz, float spacin
 struct ColumnRaster {
     std::vector<std::vector<float>> layers;
     std::vector<double> times;  // 与 layers 同长；空表示不随时间
+    // 按是否有数据层判定栅格存在，不检查每列的有效性。
     bool valid() const { return !layers.empty(); }
+    // 只有多个数据层时才需要按时间取值。
     bool timeVarying() const { return layers.size() > 1; }
 };
 
@@ -145,11 +155,17 @@ public:
     static std::shared_ptr<SceneRasters> create(const std::string& json, const Background& background, int nx, int nz,
                                                 float spacing, const std::string& engine);
 
+    // 只读访问解析后的字段配置。
     const Settings& settings() const { return m_settings; }
+    // 读取各栅格共用的列网格，避免重复构造坐标。
     const ColumnGrid& grid() const { return m_grid; }
+    // 判断已加载的土壤水分栅格是否可用。
     bool soil() const { return m_soil.valid(); }
+    // 判断土壤水分覆盖值是否随时间更新。
     bool soilTimeVarying() const { return m_soil.timeVarying(); }
+    // 返回载入时记录的土壤水分上限值。
     float soilMaximum() const { return m_soilMaximum; }
+    // 检查是否已载入有效的 LAI 或 LAD 数据。
     bool vegetation() const { return m_lai.valid() || m_lad.valid(); }
     // 2026-12-16：逐列叶片参数（至少一个键读入成功）。
     bool leaf() const;
@@ -172,8 +188,8 @@ public:
                          const std::vector<MeshLink>& meshes, const std::vector<Canopy>& canopies);
 
     // 土壤：逐体元（背景土壤体元：meshId 0 且类型 SOIL）的栅格含水量，其余与无效列为 -1（调用方保留原值）。
-    //   soils 非空时把值夹到该土壤材质的饱和含水量 SatWater（>1 视为百分数，夹到 [0.05, 1]，与着色器 localSaturatedMoisture
-    //   同一换算），VoxelEB 的 GPU 与原生 CPU 都传 soilsets。
+    //   soils 非空时以材质 SatWater 为上限（与着色器 localSaturatedMoisture 一样限至 [0, 1] m³/m³），
+    //   VoxelEB 的 GPU 与原生 CPU 都传 soilsets。
     std::vector<float> soilMoisture(double time, const std::vector<VoxelLink>& links, const std::vector<InstanceLink>& instances,
                                     const std::vector<MeshLink>& meshes, const std::vector<SoilSet>* soils = nullptr) const;
 
@@ -184,6 +200,7 @@ public:
                        const std::vector<MeshLink>& meshes, const std::string& backend) const;
 
     void warn(const std::string& text);
+    // 只读访问载入与应用逐列参数期间累计的告警。
     const std::vector<std::string>& warnings() const { return m_warnings; }
 
 private:

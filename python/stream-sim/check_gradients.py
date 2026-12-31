@@ -22,6 +22,7 @@ from hsml.engine import FacetEngine
 from hsml.inversion import finite_difference_jacobian, surrogate_jacobian
 
 
+# 从测试集选点，逐项对比代理自动微分与引擎中心差分雅可比，保存误差报告。
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", required=True)
@@ -38,6 +39,7 @@ def main() -> int:
     d = len(P.NAMES)
     counter = {"n": 0}
 
+    # 将单位空间参数还原为物理值，以递增编号运行引擎并提取观测向量。
     def run(u):
         counter["n"] += 1
         return np.array(engine.run(P.from_unit(u), f"g{counter['n']:05d}")["y"])

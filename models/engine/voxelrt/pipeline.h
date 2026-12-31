@@ -33,6 +33,7 @@
 // 实际有实现的只有 createPipeline、createShaderBindingTable（空）和 destroy。
 class Pipeline {
 public:
+    // 管理器不持有设备对象，计算管线及布局保存在传入的 VoxelrtIO 中。
     Pipeline(){};
 
     bool createRTPipeline(std::shared_ptr<VoxelrtIO> &modelio);

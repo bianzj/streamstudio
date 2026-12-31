@@ -46,18 +46,21 @@ def net(sw_abs, lw_in, temperature, rho_tir=None, tau_tir=None, *, emissivity=No
     return _net_st(sw_abs, lw_in, temperature, emissivity, lai, s)
 
 
+# 在吸收短波和有效入射长波中扣除面元热发射。
 def _net_fe(sw_abs, lw_in, temperature, rho_tir, tau_tir, s):
     e = _bounded_emissivity(rho_tir, tau_tir, s)
     t = jnp.clip(temperature, s["limit.emission_temperature_min"], s["limit.emission_temperature_max"])
     return sw_abs + e * lw_in - e * s["const.stefan_boltzmann"] * t ** 4
 
 
+# 按发射面数从体元吸收量中扣除热发射。
 def _net_ve(sw_abs, lw_abs, temperature, emissivity, is_leaf, s):
     e = jnp.clip(emissivity, s["limit.emissivity_min"], s["limit.emissivity_max"])
     faces = jnp.where(is_leaf, 2.0, 1.0)
     return sw_abs + lw_abs - faces * e * _blackbody_exitance_ve(temperature, s)
 
 
+# 以体元所用辐射系数计算黑体出射度。
 def _blackbody_exitance_ve(temperature, s):
     # 2026-12-08 参数统一：VoxelEB 着色器 Stefen_Boltzmann 的 5.6704e-8 统一为 5.670374419e-8（CODATA 2018，与 SIGMASB 同值），
     # 这里相应去掉原先复刻 5.6704 的缩放 (5.6704 / 5.670374419)，直接用 const.stefan_boltzmann。
@@ -71,6 +74,7 @@ def canopy_ground_fluxes(absorbed, emitted_one_side, lai):
     return active_lai * jnp.where(active, absorbed, 0.0), 2.0 * active_lai * jnp.where(active, emitted_one_side, 0.0)
 
 
+# 按像元口径从入射总量扣除出射总量。
 def _net_st(sw_abs, lw_abs, temperature, emissivity, lai, s):
     if lai is not None:
         temperature = jnp.where(jnp.asarray(lai) > 0.0, temperature, 0.0)
@@ -93,6 +97,7 @@ def object_net(net_side0, net_side1, wall=False, outer_side=0, factor=1.0, *, va
     return _object_net_fe(net_side0, net_side1, wall, outer_side, factor)
 
 
+# 将净辐射按物体适用的面积因子换算。
 def _object_net_fe(net_side0, net_side1, wall, outer_side, factor):
     rn = jnp.where(wall, jnp.where(outer_side == 1, net_side1, net_side0), net_side0 + net_side1)
     return rn * factor
@@ -104,6 +109,7 @@ def emission_faces(is_object, wall_slab=False, *, variant="fe", settings=None):
     return _emission_faces_fe(is_object, wall_slab, s)
 
 
+# 根据是否计入背面选择单面或双面发射项。
 def _emission_faces_fe(is_object, wall_slab, s):
     single = s["param.radiation.newton_single_face_factor"]
     double = s["param.radiation.newton_two_face_factor"]
@@ -117,5 +123,6 @@ def slope(temperature, rho_tir, tau_tir, faces, *, variant="fe", settings=None):
     return _slope_fe(temperature, rho_tir, tau_tir, faces, s)
 
 
+# 组合面数、发射率和温度三次项供辐射响应计算。
 def _slope_fe(temperature, rho_tir, tau_tir, faces, s):
     return faces * _bounded_emissivity(rho_tir, tau_tir, s) * s["const.stefan_boltzmann"] * temperature ** 3

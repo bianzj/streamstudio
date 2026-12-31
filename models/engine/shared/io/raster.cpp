@@ -80,6 +80,7 @@ void requireAlignedGrid(GDALDataset& dataset, const Grid& grid, const std::strin
 // UTF-8 字符串与 std::filesystem::path 互转（Windows 下路径含中文时保证正确）。
 std::filesystem::path pathFromUtf8(const std::string& text) { return std::filesystem::path(std::u8string(text.begin(), text.end())); }
 
+// 将系统路径转换为 GDAL 和工程 JSON 使用的 UTF-8 字符串。
 std::string utf8FromPath(const std::filesystem::path& path)
 {
     const auto text = path.u8string();

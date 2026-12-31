@@ -76,6 +76,7 @@ int main()
 """
 
 
+# 编译像元地形访问次序的原生参照。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     # Pin native bytes with canonical line endings for Windows and WSL.
@@ -93,6 +94,7 @@ def native(tmp_path_factory):
         *cflags, "-I", str(NATIVE), str(driver), "-Wl,--gc-sections", "-o", str(binary),
     ], check=True)
 
+    # 将原生输出恢复为每次访问五项的矩阵。
     def forward(mode, values):
         result = subprocess.run([str(binary)], input=" ".join(map(str, (mode, *values))), text=True,
                                 capture_output=True, check=True)
@@ -101,16 +103,19 @@ def native(tmp_path_factory):
     return forward
 
 
+# 按地形模式与观测角构造局地方向几何。
 def geometry(mode, values):
     sz, sa, vz, va, slope, aspect, coverage, end = values
     return terrain_view(sz, sa, vz, va, mode=mode, slope=slope, aspect=aspect,
                         coverage=coverage, end_fraction=end)
 
 
+# 只保留前四项连续量用于微分。
 def continuous(views):
     return jnp.stack(views[:4], axis=-1)
 
 
+# 按访问顺序与原生 CPU 几何量逐项比较。
 @pytest.mark.parametrize("mode", MODES)
 def test_geometry_matches_native_cpu_visits(mode, native, record_property):
     cases = [
@@ -159,6 +164,7 @@ def test_geometry_matches_native_cpu_visits(mode, native, record_property):
     record_property("native_max_rel_at_abs_ref_gt_1e-12", float(max(relative)))
 
 
+# 通过中心差分评估地形几何雅可比。
 @pytest.mark.parametrize(("mode", "values", "expected_visible"), [
     pytest.param("flat", INTERIOR, True, id="flat"),
     pytest.param("single", FRONT_FACING, True, id="single-visible"),
@@ -195,6 +201,7 @@ def test_geometry_jacobians_match_centered_differences(mode, values, expected_vi
     record_property("max_rel_fd_error_at_abs_fd_gt_1e-6", max_rel)
 
 
+# 比较掠射边界两侧的可见性及投影变化。
 @pytest.mark.parametrize(("mode", "aspect", "slot"), [("single", 0., 0), ("facet", 0., 0),
                                                         ("hill", 0., 0), ("ridge", 90., 1)])
 def test_grazing_branch_changes_visibility_on_opposite_sides(mode, aspect, slot, record_property):
@@ -207,6 +214,7 @@ def test_grazing_branch_changes_visibility_on_opposite_sides(mode, aspect, slot,
     assert float(lower.projection[slot]) > 0.0
     assert float(upper.projection[slot]) == 0.0
 
+    # 对指定视角返回目标面的投影。
     def projection(zenith):
         return geometry(mode, (*base[:2], zenith, *base[3:])).projection[slot]
 
@@ -218,6 +226,7 @@ def test_grazing_branch_changes_visibility_on_opposite_sides(mode, aspect, slot,
     record_property("visible_side_projection_gradient_per_deg", float(jax.grad(projection)(59.99)))
 
 
+# 核查平地天顶角限幅与方位角回绕。
 def test_flat_clamp_and_signed_azimuth_wrap():
     below = terrain_view(40., 370., 89.89, 5.)
     above = terrain_view(40., 370., 89.91, 5.)
@@ -225,6 +234,7 @@ def test_flat_clamp_and_signed_azimuth_wrap():
     np.testing.assert_allclose(above.view_zenith_deg, [89.9])
     np.testing.assert_allclose(above.relative_azimuth_deg, [-5.])
 
+    # 固定跨周方位角，提取局地观测天顶角。
     def local_view(zenith):
         return terrain_view(40., 370., zenith, 5.).view_zenith_deg[0]
 
@@ -232,6 +242,7 @@ def test_flat_clamp_and_signed_azimuth_wrap():
     assert jax.grad(local_view)(89.91) == 0.
 
 
+# 验证零面积访问和批量掩码处理。
 def test_zero_area_visits_and_masked_batch():
     inputs = np.array([INTERIOR, (*INTERIOR[:6], 1., 0.), (*INTERIOR[:6], 0., 0.)])
     ridge = jax.jit(jax.vmap(lambda values: geometry("ridge", values)))(inputs)
@@ -242,11 +253,14 @@ def test_zero_area_visits_and_masked_batch():
     np.testing.assert_array_equal(ridge.projection[2, :-1], 0.)
     assert ridge.projection[2, -1] > 0.
 
+# 检查覆盖率及端面比例在限幅区间的零梯度。
 @pytest.mark.parametrize("mode", ("hill", "ridge"))
 def test_composite_fraction_clamps_away_from_kinks(mode):
+    # 随覆盖度变化提取背景投影。
     def background_projection(coverage):
         return geometry(mode, (*INTERIOR[:6], coverage, INTERIOR[-1])).projection[-1]
 
+    # 随端面占比变化提取指定坡脊投影。
     def end_projection(end_fraction):
         return geometry(mode, (*INTERIOR[:-1], end_fraction)).projection[3]
 

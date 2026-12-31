@@ -28,6 +28,7 @@ namespace proxymesh {
 
 constexpr VkDeviceSize kChunkBytes = 48ull << 20;  // multiple of 12 (vertex) and 4 (index)
 
+// 将代理网格编码转换成诊断输出所用的模式名。
 inline const char* modeName(int mode)
 {
     return mode == voxelflags::kProxyPositionNoIndex ? "positionNoIndex" : mode == voxelflags::kProxyPosition ? "position" : "full";

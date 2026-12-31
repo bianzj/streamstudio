@@ -2,7 +2,7 @@
 # 文件：import-realistic-models.py
 # 功能：下载 CC0 / 开放许可的 glTF 资产（Poly Haven、Khronos glTF-Sample-Assets），转换为带顶点颜色、
 #       面数受控的中等细节 OBJ，写入 assets/obj-library（树木、车辆等“realistic”模型）
-# 依赖：numpy、trimesh（simplify_quadric_decimation 需要相应的可选依赖，待核对）；需要联网
+# 依赖：numpy、trimesh（网格简化后端取决于安装版本；调用失败且仍超预算时，simplify_mesh 等间隔抽面）；需要联网
 # 主要模块/步骤：
 #   1. POLYHAVEN / KHRONOS：资产清单（资产 id、输出相对路径、目标三角形数）
 #   2. download：带完整性校验的下载（Content-Length、sha256、.download.json 元数据，原子替换）

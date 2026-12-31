@@ -48,6 +48,7 @@ struct ForcingReport {
 // Implemented by the gridded pack (era5::Pack) and the station source. All times are whole hours since 1970-01-01 UTC.
 class ForcingSource {
 public:
+    // 通过统一源接口销毁实例时一并释放派生类持有的数据。
     virtual ~ForcingSource() = default;
     virtual const ForcingMetadata& metadata() const = 0;  // the metadata the data were read with
     virtual bool standardised() const = 0;                // false: the ERA5 layout, read without any conversion
@@ -78,6 +79,7 @@ public:
     // 2026-12-12（GPU 气象前置）：格点（站点）个数与权重的规则。cellCount() = 0 表示不支持按格点取值（GPU 改在 CPU 上准备强迫）；
     // 逐格点取值用 at / hourlyFlux 加单位权重（index 全为该格点、weight = {1, 0, 0, 0}）。
     virtual size_t cellCount() const { return 0; }
+    // 默认把权重下标解释为格点，站点源须显式覆盖此约定。
     virtual bool stationWeights() const { return false; }
 };
 

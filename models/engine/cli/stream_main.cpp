@@ -1,14 +1,14 @@
 // ==========================================================================
-// 文件：main.cpp
-// 功能：stream-engine.exe 命令行入口：解析子命令并分发到各引擎功能
+// 文件：stream_main.cpp
+// 功能：处理像元模式与气象强迫子命令；外层入口负责把参数统一成 UTF-8。
 // 主要模块/步骤：
-//   1. usePackagedProj / utf8FromWide：Windows 下 PROJ 数据库路径与宽字符参数转 UTF-8
+//   1. usePackagedProj / readFileList：Windows 下定位 PROJ 数据库，按行读取数据文件清单
 //   2. forcingCheck：校验气象强迫元数据（可选再打开数据核对变量、时间、站点）
-//   3. dispatch：run / forcing-preset / forcing-check / forcing-register / era5-register
-//   4. wmain/main：初始化 GDAL，捕获异常并以退出码返回
+//   3. dispatch：校验像元 RT/EB 模式，兼容旧 run 命令及气象预设、检查、登记操作
+//   4. runPixel：初始化 GDAL，捕获分派过程的标准异常并返回退出码
 // 数据流：命令行 → args（UTF-8）→ image.cpp 的 runImage（run）或 forcing/ 下的登记与校验函数
 // 退出码：0 成功；1 运行时异常；2 存在未收敛像元（协议 nonConverged）；3 校验失败或登记失败；
-//         64 用法错误（2026-12-15：协议 kExitUsage，原用法错误为 2）
+//         6 收敛策略中止；64 用法错误；仅旧 run 命令会把未收敛警告 2 映射到 0 并写 stderr。
 // 约定：全程路径与字符串为 UTF-8；进度输出由 image.cpp 写 stdout，日志行以 [STREAM] 开头
 // ==========================================================================
 
@@ -93,7 +93,7 @@ std::vector<std::string> readFileList(const std::string& listPath)
 }
 
 // 模块：stream forcing-check 子命令。
-// 输入：args[1] 为预设名/元数据文件/内联 JSON；可选 --data 后接数据包索引或站点 CSV；--json 输出 JSON。
+// 输入：--data 前首个非选项指定预设、元数据文件或内联 JSON；其后接受站点 CSV 列表或单个网格包索引。
 // 输出：返回 0 表示校验通过，3 表示有错误；错误、警告、信息分别输出。
 // stream forcing-check <preset|metadata.json|JSON> [--json]: parses and validates a forcing metadata document.
 int forcingCheck(const std::vector<std::string>& args)
@@ -244,17 +244,20 @@ int dispatch(const std::vector<std::string>& args)
 
 }  // namespace
 
+// 按编译开关追加像元 Vulkan 能力声明；这里不枚举设备，也不决定某次求解实际使用的后端。
 void stream_engine::writePixelCapabilities(std::ostream& output)
 {
-    // Vulkan 加速按波段分流：3–20 µm 的波段在 GPU 上合成，其余波段与能量平衡、反演、同化都在 CPU 上计算；
-    // 设备不可用、没有这类波段或场景不支持时自动回退 CPU（--backend gpu 会在 warnings 里写明原因，不会失败）。
+    // 报告编译进来的能力而非本次调度结果。保留原热红外区间，光学与能量核分别注明。
 #if STREAM_PIXEL_VULKAN
-    output << R"json(,"pixelVulkan":true,"pixelVulkanRequirements":{"bandsMicrometres":[3,20],"otherBands":"cpu","scene":"one plane per pixel","terrainModes":["none","single","facet"],"vulkan":"1.1","device":["discrete GPU","integrated GPU"],"energyBalance":"cpu","inversion":false,"assimilation":false,"fallback":"cpu"})json";
+    output << R"json(,"pixelVulkan":true,"pixelVulkanRequirements":{"bandsMicrometres":[3,20],"opticalNanometres":[400,2500],"otherBands":"cpu",)json"
+              R"json("scene":"per-pixel imaging with CPU fallback","terrainModes":["none","single","facet","cones"],"vulkan":"1.1",)json"
+              R"json("device":["discrete GPU","integrated GPU"],"energyBalance":"gpu+cpu","inversion":false,"assimilation":false,"fallback":"cpu"})json";
 #else
     output << R"json(,"pixelVulkan":false)json";
 #endif
 }
 
+// 配置实时进度输出及 UTF-8 路径，注册 GDAL 后分派子命令；分派异常写入 stderr 并返回 1。
 int stream_engine::runPixel(const std::vector<std::string>& args)
 {
     // 步骤 1：stdout/stderr 设为无缓冲，使进度行（STREAM\tprogress ...）能被服务端实时读取。

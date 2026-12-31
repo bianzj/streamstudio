@@ -34,6 +34,7 @@ def psi_m(zeta, *, variant="fe", settings=None):
     return _psi_m_fe(zeta)
 
 
+# 用共享 MOST 公式求动量积分修正。
 def _psi_m_fe(zeta, s=None):
     return ue.psim(zeta, xp=jnp)
 
@@ -44,6 +45,7 @@ def psi_h(zeta, *, variant="fe", settings=None):
     return _psi_h_fe(zeta)
 
 
+# 用共享 MOST 公式求热量积分修正。
 def _psi_h_fe(zeta, s=None):
     return ue.psih(zeta, xp=jnp)
 
@@ -54,6 +56,7 @@ def phi_h(zeta, *, variant="fe", settings=None):
     return _phi_h_fe(zeta)
 
 
+# 返回局部热量梯度函数，区别于积分修正 ψh。
 def _phi_h_fe(zeta, s=None):
     return ue.phih(zeta, xp=jnp)
 

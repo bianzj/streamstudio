@@ -44,7 +44,7 @@
 #extension GL_KHR_memory_scope_semantics:require
 #extension GL_EXT_shader_atomic_float: require 
 
-// 编译开关：VOXEL_RT_BIND_ININDEX 与 VOXELRT 供 bindinglayout.h 等选择体元辐射的绑定布局（具体含义待核对）。
+// VOXELRT 选择 shared/shader/histream/bindingLayout.h 中的体元辐射绑定布局。
 #define VOXEL_RT_BIND_ININDEX
 #define VOXELRT 1
 
@@ -312,7 +312,7 @@ float roundBarrier(float value)
 // 输入：kwave（波段下标）、Esun（垂直光束的太阳辐照度）、Esky（天空辐照度，对应 π·L）、azimuthOffset。
 //       （2026-11-25 删除了原 kiter 迭代阶数参数：多次散射代码早被注释掉，该参数从未使用；
 //       下面注释掉的 `if(kiter > 0)` 即其遗迹。）
-// 返回：恒为 false（返回值未被使用，待核对）。
+// 追踪结果通过辐射场传递，不通过布尔返回值传递辐亮度。
 // 步骤：
 //   1. 初始化局部量与接收体类型（实体面接收体只接收其外法线半球的辐射）；
 //   2. 逐漫射方向发射射线，逐次命中累积；
@@ -699,7 +699,7 @@ bool voxel_raytracing_diffuse(vec3 voxelPos0, uint bufferId0, NanoVDBLink nanoVD
 //       节省重复的光线求交（结构消光与波长无关，仅材料散射/发射逐波段计算）。
 // 输入：receiver 体元 bufferId0、起点 voxelPos0、firstBand/bandCount、各波段 Esun/Esky、方位偏移；
 // 输出：packetRadiance[]（各波段在全部漫射方向上按求积权重加权后的入射辐射，
-//       细节见函数内，待核对）。
+//       以批内相对波段编号索引）。
 // 步骤：
 //   1. 初始化接收体类型、求积分母（实体面余弦和 / 植被叶投影和）；
 //   2. 逐方向追踪，用补偿求和（compensatedAdd）累加各波段贡献；
@@ -1152,7 +1152,7 @@ void main()
   uint spectralId = voxelSpectralId(bufferId0, meshId);  // 2026-12-15：逐列土壤光谱变体（未启用时同 meshLinks）
   uint n_wave = setting.n_wave;
   uint spectralIdBase = spectralId * n_wave;
-  // kwave：本次派发处理的起始波段下标（由主机逐批设置 n_jump，待核对）。
+  // kwave 为本批起始波段；主机在每批派发前写入 setting.n_jump。
   int kwave = setting.n_jump;
   if(kwave < 0 || kwave >= setting.n_wave || kwave >= MAXBAND) return;
 

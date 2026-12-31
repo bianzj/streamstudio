@@ -17,6 +17,7 @@ REFERENCE = Path(__file__).with_name("voxel_lod_reference")
 EXPECTED = json.loads((REFERENCE / "native.json").read_text())
 
 
+# 生成指定层级选项的测试工程文件。
 def project_file(tmp_path, material, level_mode):
     doc = json.loads((REFERENCE / "project.json").read_text(encoding="utf-8-sig"))
     config = doc["modes"]["voxelrt"]["configuration"]
@@ -36,6 +37,7 @@ def project_file(tmp_path, material, level_mode):
     return path
 
 
+# 比较宽视场 LOD 的辐射及覆盖率与原生 GPU 结果。
 @pytest.mark.parametrize("level_mode", ["finest", "cone"])
 @pytest.mark.parametrize("material", ["black", "broad"])
 def test_native_gpu_wide_field_lod(tmp_path, level_mode, material):
@@ -55,6 +57,7 @@ def test_native_gpu_wide_field_lod(tmp_path, level_mode, material):
     )
 
 
+# 用原生表格扰动核对锥形相机的正反向导数。
 def test_cone_camera_jvp_and_vjp_against_native_perturbed_table(tmp_path):
     path = project_file(tmp_path, "black", "cone")
     with jax.experimental.enable_x64():
@@ -65,6 +68,7 @@ def test_cone_camera_jvp_and_vjp_against_native_perturbed_table(tmp_path):
         # make the same zero field an exact substitute during this tangent test.
         field = VoxelRadiationField(jnp.ones(shape), jnp.zeros(shape + (2,)), None, None)
 
+        # 仅取第二波段的相机辐亮度作为求导目标。
         def radiation(scale):
             lod = scene.hex_lod
             levels = tuple(jnp.asarray(k).at[..., 0].multiply(scale) for k in lod.levels)
@@ -79,6 +83,7 @@ def test_cone_camera_jvp_and_vjp_against_native_perturbed_table(tmp_path):
         np.testing.assert_allclose(reverse, jnp.sum(tangent * weights), rtol=2.0e-7, atol=1.0e-8)
 
 
+# 核对相机最初三个子像素偏移。
 def test_native_first_camera_samples():
     _, offsets = voxel_camera_samples((2, 2), 16)
     np.testing.assert_array_equal(offsets[..., :3, :], EXPECTED["uv_first_three"])

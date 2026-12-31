@@ -24,6 +24,7 @@ from streamjax.solve.relaxation import _relaxation_ve, voxel_stomatal_relaxation
 from streamjax.storage.voxel_history import PreparedVoxelHistory, VoxelStorage
 
 
+# 汇集表面发射率、阻抗、叶生理及水热参数。
 class VoxelSurface(NamedTuple):
     emissivity: jnp.ndarray
     surface_resistance: jnp.ndarray = 0.0
@@ -72,6 +73,7 @@ class VoxelRadiation(NamedTuple):
     direct_par: jnp.ndarray = 0.0
 
 
+# 绑定当前体元温度、阻抗、气体和光合状态。
 class VoxelIteration(NamedTuple):
     temperature: jnp.ndarray             # [ ..., sunlit/shaded ]
     resistance: jnp.ndarray              # whole leaf or one solid surface
@@ -79,6 +81,7 @@ class VoxelIteration(NamedTuple):
     photosynthesis: VoxelPhotosynthesis
 
 
+# 分开保存净辐射、显潜热、储热及能量残差和响应。
 class VoxelFlux(NamedTuple):
     net_radiation: jnp.ndarray           # both sides for a leaf
     sensible: jnp.ndarray                # one side, including a leaf
@@ -88,6 +91,7 @@ class VoxelFlux(NamedTuple):
     response: jnp.ndarray
 
 
+# 将体元热状态、通量与迭代收敛信息一同返回。
 class VoxelSolution(NamedTuple):
     temperature: jnp.ndarray
     flux: VoxelFlux
@@ -98,10 +102,12 @@ class VoxelSolution(NamedTuple):
     converged: jnp.ndarray
 
 
+# 在末尾保留向阳和背阴状态的广播轴。
 def _state_axis(value):
     return jnp.asarray(value)[..., None]
 
 
+# 无效温度用指定回退值替换。
 def _valid_temperature(temperature, air_temperature, s):
     temperature = jnp.asarray(temperature, dtype=jnp.result_type(float))
     if temperature.ndim == 0 or temperature.shape[-1] != 2:
@@ -126,6 +132,7 @@ def initial_iteration(temperature, forcing, *, previous_resistance=None, setting
     return VoxelIteration(t, resistance, SurfaceState(vapor, co2), photosynthesis)
 
 
+# 整理叶生理结果，限制总光合速率非负并标注无效状态。
 def _leaf_state(state, surface, f, r, method, iteration, mode, s):
     leaf = surface.leaf
     temperature = state.temperature
@@ -163,6 +170,7 @@ def _leaf_state(state, surface, f, r, method, iteration, mode, s):
                                jnp.where(valid, resistance, jnp.nan).astype(temperature.dtype), valid)
 
 
+# 非叶表面不计光合作用，仍保留阻抗和干燥判定。
 def _nonleaf_state(temperature, surface, forcing, material, s):
     resistance, dry = surface.surface_resistance, False
     if material in ("soil", "building"):
@@ -178,6 +186,7 @@ def _nonleaf_state(temperature, surface, forcing, material, s):
     return VoxelPhotosynthesis(zero, zero, ci, rs, jnp.ones_like(rs, dtype=bool)), dry
 
 
+# 评估能量各项并返回同时更新的表面气体状态。
 def _fluxes(temperature, surface, f, radiation, storage, photosynthesis, dry, material, s):
     is_leaf = material == "vegetation"
     reference = f.temperature
@@ -221,6 +230,7 @@ def _fluxes(temperature, surface, f, radiation, storage, photosynthesis, dry, ma
         active = jnp.broadcast_to(material != "building", latent.shape)   # 干土截断已删除（规范 §1.14）
         latent, le_slope = jnp.where(active, latent, 0.0), jnp.where(active, le_slope, 0.0)
 
+    # 末轴依次放直散总量与纯散射量。
     def paired_radiation(diffuse, direct):
         return jnp.stack(jnp.broadcast_arrays(diffuse + direct, diffuse), axis=-1)
 
@@ -250,6 +260,7 @@ def _fluxes(temperature, surface, f, radiation, storage, photosynthesis, dry, ma
     return VoxelFlux(rn, sensible, latent, ground.flux, residual, response), gas
 
 
+# 按受光比例混合向阳和背阴两状态。
 def _mix(states, sunlit_fraction):
     return sunlit_fraction * states[..., 0] + (1.0 - sunlit_fraction) * states[..., 1]
 
@@ -288,6 +299,7 @@ def energy_pass(state, surface, forcing, radiation, storage=None, *, material, l
     return VoxelIteration(t, photosynthesis.resistance, gas, photosynthesis), flux
 
 
+# 两状态残差均有限且不超容差才判定闭合。
 def _converged(residual, settings):
     return jnp.all(jnp.isfinite(residual) & (jnp.abs(residual) <= settings["tol.energy_residual"]), axis=-1)
 
@@ -303,6 +315,7 @@ def node_balance(initial_temperature, surface, forcing, radiation, storage: Prep
     s = resolve("ve", settings, ("ve",), "node_balance")
     state = initial_iteration(initial_temperature, forcing, settings=s)
 
+    # 把当前迭代量送入固定材料与边界条件下的能量计算。
     def calculate(value, i, advance=True, physiology=True):
         return energy_pass(value, surface, forcing, radiation, storage, material=material, leaf_method=leaf_method,
                            mode=mode, iteration=i, advance=advance, update_physiology=physiology, settings=s)
@@ -323,10 +336,13 @@ def node_balance(initial_temperature, surface, forcing, radiation, storage: Prep
                          settled & _converged(flux.residual, s))
 
 
+# 执行引擎式迭代并返回实际使用的步数。
 def _solve_engine(calculate, state, count, s):
+    # 停止后保持当前迭代量不变。
     def step(i, carry):
         state, used, active = carry
 
+        # 推进一次能量平衡并更新继续标志。
         def update():
             updated, flux = calculate(state, i, physiology=i < s["control.physiology_update_iterations"])
             keep_going = (i + 1 < s["control.min_iterations"]) | ~jnp.all(_converged(flux.residual, s))
@@ -338,7 +354,9 @@ def _solve_engine(calculate, state, count, s):
     return state, used
 
 
+# 对未收敛的精确解停止梯度传播。
 def _solve_exact(calculate, start, count, is_leaf, s):
+    # 拼接温度、阻抗坐标和两种叶面气体量。
     def pack(value):
         if not is_leaf:
             return value.temperature
@@ -346,23 +364,28 @@ def _solve_exact(calculate, start, count, is_leaf, s):
         rs = jnp.log(jnp.maximum(value.resistance, tiny))
         return jnp.concatenate((value.temperature, rs, value.gas.vapor_pressure, value.gas.co2_ppm), axis=-1)
 
+    # 还原温度和气体字段并将对数阻抗取指数。
     def unpack(vector):
         if not is_leaf:
             return start._replace(temperature=vector)
         t, log_rs, vapor, co2 = jnp.split(vector, 4, axis=-1)
         return VoxelIteration(t, jnp.exp(log_rs), SurfaceState(vapor, co2), start.photosynthesis)
 
+    # 计算候选向量与一次能量更新之间的偏差。
     def root(vector):
         result, _ = calculate(unpack(vector), 0)
         return vector - pack(result)
 
+    # 在给定次数内迭代不动点方程。
     def solve(function, vector):
+        # 仅在偏差有限时更新对应分量。
         def step(_, current):
             defect = function(current)
             return jnp.where(jnp.isfinite(defect), current - defect, current)
 
         return lax.fori_loop(0, count, step, vector)
 
+    # 逐批求解线性系统并移除右端的单列维度。
     def tangent_solve(function, value):
         # Each voxel has its own local fixed point under prescribed radiation.
         # One basis direction per state coordinate recovers every voxel's block.

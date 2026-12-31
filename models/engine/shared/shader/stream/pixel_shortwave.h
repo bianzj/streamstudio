@@ -44,6 +44,7 @@ struct PxsComponents {
     PX_R incident;
 };
 
+// 构造各直射与漫射分量均为零的吸收记录。
 PX_FN PxsComponents pxs_zero()
 {
     PxsComponents c;
@@ -79,6 +80,7 @@ struct PxsLayout {
     PX_D leafTotal;
 };
 
+// 把结构节点映射为受光比例、面积权重和能量组分布局。
 PX_FN PxsLayout pxs_layout(PX_IN(PxStructure) structure, PX_IN(PxNodes) nodes, PX_D lai, PX_D sunZenith, PX_D sunAzimuth, bool sunlit)
 {
     PxsLayout nodeLayout;
@@ -620,6 +622,7 @@ PX_FN PxsCone pxs_conePatches(PXS_SHAPE_PARAM, PX_IN(PxStructure) structure, PX_
     return c;
 }
 
+// 按日照与阴影土叶的面积权重合计直射和漫射吸收。
 PX_FN PX_D pxs_absorption(PX_IN(PxsComponents) r, PX_IN_ARR(PX_D) w[4])
 {
     return w[0] * (r.soilDirect + r.soilDiffuseSun) + w[1] * r.soilDiffuseShade + w[2] * (r.leafDirect + r.leafDiffuseSun) +

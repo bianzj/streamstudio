@@ -5,7 +5,7 @@
 //   逐波段取引擎表面状态，水面面元按观测方向换算（fvoWaterImageValue）→ 写输出。天空像元与大气校正由主机
 //   （shared/physics/facet_image.cpp）完成。
 //   facetrt/shader/image.comp 与 faceteb/shader/image.comp 只包含本文件；C++ 端布局见 facetrt_vulkan.cpp
-//   renderFacetImage（FacetImagePush 与绑定 0–8）。CPU 回退走同一单源核 facet_view_optics.h，
+//   renderFacetImage（FacetImagePush 与绑定 0–10）。CPU 回退走同一单源核 facet_view_optics.h，
 //   遍历用 CPU BVH（raytracing/cpu_ray_bvh），语义相同：最近命中只计中心瓦片（instanceCustomIndex 0），
 //   阴影线从命中点沿“朝太阳一侧”的法线偏移 shadowEps 出发。
 // ==========================================================================
@@ -37,6 +37,7 @@ layout(push_constant) uniform FacetImagePush {
     uint sunUp;               // 太阳在地平线之上
 } pc;
 
+// 从参数缓冲按主机打包顺序恢复相机投影和朝向。
 FvoCamera loadCamera()
 {
     FvoCamera c;
@@ -66,6 +67,7 @@ FvoCamera loadCamera()
     return c;
 }
 
+// 从每顶点六个浮点数的交错布局中取出前三个位置分量。
 vec3 vertexPosition(uint index)
 {
     return vec3(vertices[index * 6u], vertices[index * 6u + 1u], vertices[index * 6u + 2u]);
@@ -73,7 +75,9 @@ vec3 vertexPosition(uint index)
 
 // Hapke 反照率表取值（与 facet_image.cpp sampleHapke 相同的下标与权重）。
 struct HapkeSamples { float bihemispherical; float directionalView; float directionalZenith; float thermal; };
+// 按基准反照率和方向余弦查询 Hapke 方向表。
 float hapkeDirectional(int b, int m) { return hapkeTable[b * FVO_HAPKE_MUS + m]; }
+// 从共享预积分表提取方向、半球或热红外计算所需的值。
 HapkeSamples sampleHapke(float base, float muView, float muZenith, float emissivity)
 {
     const int bases = FVO_HAPKE_BASES;
@@ -131,6 +135,7 @@ bool occluded(vec3 origin, vec3 direction, float tMin, float tMax)
     return rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
 }
 
+// 一个调用处理一条相机射线；判断可见侧和日照状态后逐波段写入像素。
 void main()
 {
     uvec2 pixelId = gl_GlobalInvocationID.xy;

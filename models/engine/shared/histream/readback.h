@@ -13,6 +13,7 @@
 class ReadbackBuffer
 {
 public:
+    // 优先申请主机缓存可见的传输目标；不可用时回退到可见且一致的内存。
     ReadbackBuffer(nvvk::ResourceAllocator& allocator, VkDeviceSize size, const char* where)
         : m_allocator(allocator), m_where(where)
     {
@@ -35,6 +36,7 @@ public:
         }
         m_buffer = checkedBuffer(allocator.createBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, visible | coherent), where);
     }
+    // 先解除可能存在的主机映射，再将缓冲交还分配器。
     ~ReadbackBuffer()
     {
         if (m_mapped) m_allocator.unmap(m_buffer);
@@ -43,6 +45,7 @@ public:
     ReadbackBuffer(const ReadbackBuffer&) = delete;
     ReadbackBuffer& operator=(const ReadbackBuffer&) = delete;
 
+    // 借出传输目标的只读引用，所有权仍属于本对象。
     const nvvk::Buffer& buffer() const { return m_buffer; }
 
     // 在拷贝命令完成（栅栏已等待）之后调用。

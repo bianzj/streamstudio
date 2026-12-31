@@ -23,6 +23,7 @@ from .geotiff import FieldValue, Grid, InputError, RasterReader, statistics, wri
 SUMMARY_FILE = "summary.json"
 
 
+# 立即刷新进度行；上游已关闭输出流时不中断计算。
 def emit(line: str) -> None:
     try:
         print(line, flush=True)
@@ -30,6 +31,7 @@ def emit(line: str) -> None:
         pass
 
 
+# 递归转换容器中的日期和数值，使结果可写入 JSON。
 def _json_safe(value):
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}
@@ -73,6 +75,7 @@ def _installed_version(name: str):
         return None
 
 
+# 汇总 Python 和计算库版本，供任务摘要记录运行环境。
 def library_versions() -> dict:
     versions = {"python": platform.python_version()}
     for name in ("numpy", "scipy", "sklearn", "h5py", "netCDF4", "jax", "numba"):
@@ -85,7 +88,9 @@ def library_versions() -> dict:
     return versions
 
 
+# 统一管理一次请求的输入网格、产物、质量统计和执行诊断。
 class TaskContext:
+    # 相对路径优先以请求指定的基目录为准，未指定时使用请求所在目录或当前目录。
     def __init__(self, request: dict, spec, request_path: Path | None):
         self.request = request
         self.spec = spec
@@ -109,27 +114,33 @@ class TaskContext:
         self.started_at = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
     # ---------- 进度与日志 ----------
+    # 按进度协议输出阶段和一位小数的百分比，越界值限制到 0–100。
     def progress(self, percent: float, stage: str) -> None:
         emit(f"STREAM\tprogress\t{max(0.0, min(100.0, float(percent))):.1f}\t{stage}")
 
+    # 将任意消息转成文本交给任务输出通道。
     def log(self, text: str) -> None:
         emit(str(text))
 
+    # 按完整文本去重，同一告警只记录并输出一次。
     def warn(self, text: str) -> None:
         if text not in self.warnings:
             self.warnings.append(text)
             emit("警告：" + text)
 
+    # 按原因码登记降级，避免逐像元产生重复消息。
     def degrade(self, code: str, message: str) -> None:
         if not any(item["code"] == code for item in self.degraded):
             self.degraded.append({"code": code, "message": message})
             emit("警告：" + message)
 
     # ---------- 输入 ----------
+    # 直接返回当前读取器建立的参考网格，尚未读到栅格时可为空。
     @property
     def grid(self) -> Grid | None:
         return self.reader.grid
 
+    # 仅将未提供、空字典或空列表视为缺失，不丢弃数值零。
     def has(self, name: str) -> bool:
         value = self.inputs.get(name)
         return value is not None and value != {} and value != []
@@ -142,6 +153,7 @@ class TaskContext:
             return None if default is None else FieldValue(scalar=float(default), source="default")
         return self.reader.read(name, self.inputs[name])
 
+    # 逐项解析字段列表，错误标签保留输入名和元素序号。
     def field_list(self, name: str, *, required: bool = False) -> list:
         value = self.inputs.get(name)
         if value is None or value == []:
@@ -152,6 +164,7 @@ class TaskContext:
             value = [value]
         return [self.reader.read(f"{name}[{i}]", item) for i, item in enumerate(value)]
 
+    # 将字段或缺省标量展开到参考网格；无网格时拒绝猜测尺寸。
     def array(self, value: FieldValue | None, default: float = math.nan) -> np.ndarray:
         if self.grid is None:
             raise InputError("至少需要一个栅格输入来确定网格")
@@ -206,6 +219,7 @@ class TaskContext:
         self.products.append(entry)
         return path
 
+    # 逐位统计质量标志，另用显式掩膜或默认拒绝位计算可用像元数。
     def record_quality(self, flags: np.ndarray, *, valid: np.ndarray | None = None) -> None:
         from .quality import QualityFlag, usable
         flags = np.asarray(flags, dtype=np.uint16)
@@ -217,6 +231,7 @@ class TaskContext:
             "usable": int(np.count_nonzero(usable(flags) if valid is None else valid)),
         }
 
+    # 汇入读取阶段的告警，再生成可序列化的任务摘要。
     def summary(self, status: str) -> dict:
         # E1-3：把共用栅格读取器的告警（如地理变换不一致、未知字段）合并到任务告警，避免静默丢失。
         for text in self.reader.warnings:
@@ -244,6 +259,7 @@ class TaskContext:
             "elapsedSeconds": round(time.time() - self.started, 3),
         })
 
+    # 先写临时文件再替换正式摘要，避免消费者读到半份 JSON。
     def write_summary(self, status: str) -> Path:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         path = self.output_dir / SUMMARY_FILE
@@ -253,9 +269,11 @@ class TaskContext:
         return path
 
 
+# 为用户可见的摘要保留异常类型和消息。
 def failure_text(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+# 截取格式化堆栈的末尾片段，保留最靠近异常的信息。
 def traceback_tail(exc: BaseException, lines: int = 6) -> str:
     return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)[-lines:])

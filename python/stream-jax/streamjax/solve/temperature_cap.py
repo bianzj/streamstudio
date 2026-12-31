@@ -8,6 +8,7 @@ import jax.numpy as jnp
 from streamjax.core.settings import check_variant
 
 
+# 同时记录融化后的能量残差、融化耗能和限温标志。
 class Melt(NamedTuple):
     residual: jnp.ndarray
     melt_flux: jnp.ndarray

@@ -11,12 +11,14 @@
 #include "urban_energy.h"
 #include "../shared/imaging/physics/pixel_kernels.h"
 #include "../shared/imaging/physics/structured_canopy.h"
+#include "../shared/physics/energyphysics.h"
 
 #include <algorithm>
 #include <stdexcept>
 
 namespace stream {
 
+// 将引擎地表参数投影到单源核结构，保留方法开关与土壤边界条件。
 template <class P = pxd::PxeSurface>
 inline P pixelEnergySurface(const EnergySurface& s, int longwaveMode)
 {
@@ -76,9 +78,11 @@ inline P pixelEnergySurface(const EnergySurface& s, int longwaveMode)
     return p;
 }
 
+// 按气温、水汽压、气压、风速、短波和长波的顺序构造强迫记录。
 template <class P = pxd::PxeForcing>
 inline P pixelEnergyForcing(const Forcing& f) { return P{f.ta, f.ea, f.p, f.wind, f.shortwave, f.longwave}; }
 
+// 只传递能量迭代所需的组分吸收量、光合辐射和受光份额。
 inline pxd::PxeShortwave pixelEnergyShortwave(const ShortwaveAbsorption& s)
 {
     pxd::PxeShortwave p{};
@@ -106,6 +110,7 @@ inline P pixelEnergyIntervals(const std::vector<double>& values)
     return p;
 }
 
+// 校验历史与剖面容量，再把动态数组复制到单源核的定长土壤状态。
 template <class P = pxd::PxeSoil>
 inline P pixelEnergySoil(const SoilThermalState& s)
 {
@@ -118,6 +123,7 @@ inline P pixelEnergySoil(const SoilThermalState& s)
     return p;
 }
 
+// 转换四组分温度、大气稳定度及土壤热状态，保留跨时次反馈。
 template <class P = pxd::PxeState>
 inline P pixelEnergyState(const EnergyState& s)
 {
@@ -142,6 +148,7 @@ inline void pixelEnergyStateBack(const pxd::PxeState& p, const std::vector<doubl
     s.leafShaded = p.leafShaded;
     s.inverseObukhov = p.inverseObukhov;
     s.sceneSensible = p.sceneSensible;
+    // 仅复制有效的历史和剖面区间，不把核内定长数组的尾部带回主机。
     const auto back = [&](const pxd::PxeSoil& soil, SoilThermalState& out) {
         out.history.assign(soil.history, soil.history + soil.historyCount);
         out.profile.assign(soil.profile, soil.profile + soil.profileCount);
@@ -160,6 +167,7 @@ inline void coneLongwaveOperator(const ConeRadiation& radiation, double leafEmis
                                   leafEmissivity, soilEmissivity, out);
 }
 
+// 分别激励天空和四个组分，构造结构冠层长波吸收的五列响应矩阵。
 inline void structuredLongwaveOperator(const StructuredRadiation& radiation, double leafEmissivity, double soilEmissivity, double out[4][5])
 {
     for (int column = 0; column < 5; ++column) {
@@ -171,12 +179,36 @@ inline void structuredLongwaveOperator(const StructuredRadiation& radiation, dou
     }
 }
 
+// 阴影移动时，变化面积带走自身热历史。两侧按同一时钟推进，时间间隔无需混合。
+inline void transferUrbanHistory(UrbanEnergyState& state, const std::array<double, 3>& sunlit)
+{
+    for (int pair = 0; pair < 3; ++pair) {
+        const double previous = state.previousSunlit[pair];
+        state.previousSunlit[pair] = sunlit[pair];
+        if (previous < 0.0) continue;
+        const auto move = facetphysics::sunlitStateTransfer(previous, sunlit[pair]);
+        if (move.target < 0) continue;
+        const int k = 2 * pair;
+        facetphysics::applySunlitStateTransfer(move, state.temperatures[k], state.temperatures[k + 1]);
+        const auto mix = [&](auto& sun, auto& shade) {
+            if (sun.size() != shade.size()) throw std::logic_error("urban thermal histories are out of sync");
+            for (size_t i = 0; i < sun.size(); ++i) facetphysics::applySunlitStateTransfer(move, sun[i], shade[i]);
+        };
+        if (pair < 2) mix(state.envelope[k], state.envelope[k + 1]);
+        else {
+            mix(state.streetSun.history, state.streetShade.history);
+            mix(state.streetSun.profile, state.streetShade.profile);
+            state.streetSun.depthCached = state.streetShade.depthCached = false;
+        }
+    }
+}
+
 // ---- 城市能量平衡（2026-12-12）：一个时次的 CPU 准备与热状态提交（迭代在单源核 pxe_solveUrbanNode）。
 // 与 solveUrbanEnergyNode 的差别只在舍入：长波按 8×7 线性算子（urbanLongwave 对 [L↓, σT⁴] 线性，按单位输入逐列求出）、
 // 围护结构 / 街道热通量按 G = A + B·T（隐式差分与卷积对表面温度线性，取 T = 0、1 两点）。
 // linearize = false：不求线性形式（CPU 正向经 cpuLongwave / cpuGround 钩子逐次直接求，见 urban_energy.cpp）。
 inline pxd::PxeUrbanNode packUrbanNode(const UrbanEnergySetup& setup, const EnergySurface& surface, const Forcing& forcing,
-                                       const UrbanShortwave& sw, double sza, double saa, bool lit, double dt, const UrbanEnergyState& state,
+                                       const UrbanShortwave& sw, double sza, double saa, bool lit, double dt, UrbanEnergyState& state,
                                        bool linearize = true)
 {
     pxd::PxeUrbanNode u{};
@@ -185,6 +217,11 @@ inline pxd::PxeUrbanNode packUrbanNode(const UrbanEnergySetup& setup, const Ener
     for (int k = 0; k < 8; ++k) u.absorbed[k] = sw.direct[k] + sw.diffuse[k];
     u.parSun = sw.parDirect + sw.parSun;
     u.parShade = sw.parShade;
+    const UrbanGeometry g = urbanGeometry(setup, sza, saa, lit);
+    const double roofSun = g.lit ? 1.0 : 0.0, wallSun = g.wallSunlitFraction, buildingSun = g.buildingSun;
+    const double ps = sw.soilSunlitFraction * buildingSun;
+    // 必须先转移，再为 GPU 线性化通量、为 CPU 提取迭代初值。相同面积重复准备不会再次转移。
+    transferUrbanHistory(state, {roofSun, wallSun, ps});
     for (int column = 0; column < (linearize ? 7 : 0); ++column) {
         std::array<double, 8> unit{};
         if (column > 0) unit[column + 1] = 1.0;
@@ -195,6 +232,7 @@ inline pxd::PxeUrbanNode packUrbanNode(const UrbanEnergySetup& setup, const Ener
     const double capacity[4] = {setup.roofCapacity, setup.roofCapacity, setup.wallCapacity, setup.wallCapacity};
     const double thickness[4] = {setup.roofThickness, setup.roofThickness, setup.wallThickness, setup.wallThickness};
     for (int k = 0; k < 4; ++k) {
+        // 在同一围护结构剖面上试算不同表温的通量，不推进热历史。
         const auto flux = [&](double t) {
             return envelopeFlux(t, state.envelope[k], dt, conductivity[k], capacity[k], thickness[k], setup.indoorTemperature,
                                 setup.envelopeLayers, nullptr, setup.indoorHeatTransferCoefficient);
@@ -208,6 +246,7 @@ inline pxd::PxeUrbanNode packUrbanNode(const UrbanEnergySetup& setup, const Ener
     const ThermalMaterial street = surface.ground.material();
     for (int k = 4; k < 6; ++k) {
         const SoilThermalState& history = k == 4 ? state.streetSun : state.streetShade;
+        // 固定进入时的街道热状态，按选定的表温或土柱方法取通量样本。
         const auto flux = [&](double t) {
             return surface.soilHeatMethod == SoilHeatMethod::Surface ? surfaceHeatFlux(t, history, dt, street.inertia())
                                                                      : depthHeatFlux(t, history, dt, street);
@@ -222,12 +261,9 @@ inline pxd::PxeUrbanNode packUrbanNode(const UrbanEnergySetup& setup, const Ener
                          : surface.soilHeatMethod == SoilHeatMethod::Depth ? street.conductivity / 0.01 + street.volumetricCapacity * 0.005 / std::max(dt, 1.0)
                                                                            : 0.0;
     }
-    const UrbanGeometry g = urbanGeometry(setup, sza, saa, lit);
     const double lai = std::max(setup.canopy.lai, 0.0);
     const bool leaves = setup.canopy.present();
     const double wallArea = setup.building.density * 2.0 * setup.building.height * (setup.building.length + setup.building.width);
-    const double roofSun = g.lit ? 1.0 : 0.0, wallSun = g.wallSunlitFraction, buildingSun = g.buildingSun;
-    const double ps = sw.soilSunlitFraction * buildingSun;
     const double leafSunShare = lai > 0.0 ? sw.laiSunlit / lai : 0.0, leafShadeShare = lai > 0.0 ? (lai - sw.laiSunlit) / lai : 0.0;
     const double weights[8] = {g.roof * roofSun, g.roof * (1.0 - roofSun), wallArea * wallSun, wallArea * (1.0 - wallSun),
                                g.ground * ps, g.ground * (1.0 - ps), leaves ? g.ground * leafSunShare * buildingSun : 0.0,
@@ -257,6 +293,7 @@ inline pxd::PxeUrbanNode packUrbanNode(const UrbanEnergySetup& setup, const Ener
     return u;
 }
 
+// 提取城市八组分温度、稳定度与场景显热，供节点迭代使用。
 inline pxd::PxeUrbanState pixelUrbanState(const UrbanEnergyState& s)
 {
     pxd::PxeUrbanState p{};
@@ -287,9 +324,11 @@ inline void commitUrbanState(const UrbanEnergySetup& setup, const EnergySurface&
     advanceThermalState(p.t[5], state.streetShade, dt, street, surface.soilHeatMethod == SoilHeatMethod::Depth);
 }
 
+// 将城市核的能量收支与迭代结果映射回引擎诊断结构。
 inline UrbanEnergyResult pixelUrbanResult(const pxd::PxeUrbanResult& r, const pxd::PxeUrbanNode& u)
 {
     UrbanEnergyResult e;
+    e.meltFlux = r.meltFlux;
     e.netRadiation = r.netRadiation;
     e.sensible = r.sensible;
     e.latent = r.latent;
@@ -311,6 +350,7 @@ inline UrbanEnergyResult pixelUrbanResult(const pxd::PxeUrbanResult& r, const px
 // ---- 统计锥（2026-12-12）：锥形表（与太阳无关的面元群面积、坡度、坡向、天空视角、交换因子；布局见 pixel_shortwave.h PXS_SHAPE_*）。
 inline std::vector<double> packConeShapeTable(const ConeShape& shape) { return coneShapeTable(shape); }
 
+// 传递分组数及直射、漫射总量；各组光谱由独立数组提供。
 inline pxd::PxsSun pixelSolarBins(const SolarBins& bins)
 {
     return pxd::PxsSun{static_cast<int>(bins.size()), bins.directTotal, bins.diffuseTotal};
@@ -319,6 +359,7 @@ inline pxd::PxsSun pixelSolarBins(const SolarBins& bins)
 // 结构化节点 → GPU 节点表记录（34 个数：count、states、split、openFraction、capacity 3、escape 3、arrive 4×6；
 // 布局与 pixel_energy_prep.comp loadNodes 一致；短波只用到这些字段）。
 constexpr int kPrepNodeFloats = 34;
+// 按短波前置核的固定偏移写入冠层节点数量、几何与交换参数。
 inline void packCanopyNodes(const CanopyNodes& n, float* o)
 {
     o[0] = static_cast<float>(n.count);
@@ -333,6 +374,7 @@ inline void packCanopyNodes(const CanopyNodes& n, float* o)
         for (int a = 0; a < 6; ++a) o[10 + s * 6 + a] = static_cast<float>(n.arrive[s][a]);
 }
 
+// 将单源核的通量与收敛信息转换为场景输出使用的能量诊断。
 inline EnergyDiagnostics pixelEnergyDiagnostics(const pxd::PxeDiagnostics& d)
 {
     EnergyDiagnostics e;

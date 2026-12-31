@@ -170,10 +170,12 @@ def P(text: str, style: str = "body") -> Paragraph:
     return Paragraph(text, STY[style])
 
 
+# 用统一的项目符号样式构造报告列表项。
 def B(text: str) -> Paragraph:
     return Paragraph(text, STY["bullet"], bulletText="•")
 
 
+# 将代码逐行排版为单元格，统一设置背景和内边距。
 def CODE(lines: list[str]) -> Table:
     table = Table([[Paragraph("<br/>".join(lines), STY["code"])]], colWidths=[FRAME_W])
     table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), PALE), ("BOX", (0, 0), (-1, -1), 0.5, LINE),
@@ -191,6 +193,7 @@ class Counter:
 FN: dict = {}
 
 
+# 按图号前缀查找已登记的编号。
 def fnum(prefix: str) -> int:
     return FN[prefix]
 
@@ -236,12 +239,14 @@ def TBL(caption: str, rows: list[list], col_widths: list[float], align_right: se
 
 # 作用：文档模板（A4，页眉标题，页脚页码；第 1 页不画页眉）。
 class ReportDoc(BaseDocTemplate):
+    # 设置 A4 版心并为页面模板注册页眉页脚回调。
     def __init__(self, filename: str):
         super().__init__(filename, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=18 * mm, bottomMargin=17 * mm,
                          title=TITLE, author="Stream Studio", subject="STREAM 多传感器观测模拟案例报告")
         frame = Frame(self.leftMargin, self.bottomMargin, self.width, self.height, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
         self.addPageTemplates(PageTemplate("content", [frame], onPage=self.draw_page))
 
+    # 在独立绘图状态中绘制固定页饰和当前页码。
     def draw_page(self, canvas, doc):
         canvas.saveState()
         canvas.setStrokeColor(LINE)
@@ -382,6 +387,7 @@ def section_scene(data: dict, d: dict) -> list:
 
 # 作用：第 2 章 传感器与波段表（来自 sensors.json，含“数据依据”列，并列出处编号）。
 def section_sensors(data: dict, refs: dict) -> list:
+    # 从传感器配置生成波段、中心波长、带宽与文献编号表。
     def sensor_rows(kind: str) -> list[list]:
         rows = [["传感器", "波段", "中心波长", "带宽 FWHM", "官方范围", "数据依据", "出处"]]
         for s in data["sensors"]["sensors"]:

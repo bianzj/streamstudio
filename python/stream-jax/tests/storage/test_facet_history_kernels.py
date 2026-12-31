@@ -92,12 +92,14 @@ SUNLIT_CASES = np.array([
 ])
 
 
+# 在热历史对照期间启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 准备面元热历史原生内核调用器。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     workspace = tmp_path_factory.mktemp("facet-history-native")
@@ -109,6 +111,7 @@ def native(tmp_path_factory):
         str(source), "-o", str(binary),
     ], check=True)
 
+    # 将原生样本输出按行还原为矩阵。
     def calculate(mode, points):
         inputs = "".join(" ".join(format(item, ".17g") for item in point) + "\n" for point in points)
         result = subprocess.run([str(binary), mode], input=inputs, text=True,
@@ -118,10 +121,12 @@ def native(tmp_path_factory):
     return calculate
 
 
+# 打包集中热容体的温度与热量平衡项。
 def _lumped(params):
     return jnp.stack(lumped_body(*params))
 
 
+# 组合土柱通量、剖面、偏移量与温度斜率。
 def _soil(params):
     bottom, conductivity, capacity, dt, surface = params[:5]
     response = column(params[5:], bottom, conductivity, capacity, dt)
@@ -129,12 +134,14 @@ def _soil(params):
     return jnp.concatenate((summary, response.profile(surface), response.offset, response.slope))
 
 
+# 同时返回状态转移系数和转移后的两侧值。
 def _sunlit(params):
     previous, current, sunlit, shaded = params
     transfer = sunlit_transfer(previous, current)
     return jnp.stack((*transfer, *apply(transfer, sunlit, shaded)))
 
 
+# 由原生正负扰动结果求中心差分。
 def _native_difference(native, mode, point, steps):
     offsets = np.diag(steps)
     upper = native(mode, point + offsets)
@@ -142,6 +149,7 @@ def _native_difference(native, mode, point, steps):
     return ((upper - lower) / (2 * steps[:, None])).T
 
 
+# 比较自动微分与原生差分并报告最大误差。
 def _check_derivatives(fn, point, expected, absolute_tolerance):
     forward = jax.jit(jax.jacfwd(fn))(point)
     reverse = jax.jit(jax.jacrev(fn))(point)
@@ -150,6 +158,7 @@ def _check_derivatives(fn, point, expected, absolute_tolerance):
     print(f"{fn.__name__}: max absolute AD vs native FD {np.max(np.abs(forward - expected)):.3e}")
 
 
+# 核查集中热容体的原生量值和能量闭合。
 def test_lumped_body_matches_native_and_closes_energy(native):
     expected = native("lumped", LUMPED_CASES)
     actual = np.asarray(jax.jit(jax.vmap(_lumped))(LUMPED_CASES))
@@ -159,6 +168,7 @@ def test_lumped_body_matches_native_and_closes_energy(native):
     print(f"lumped max value difference {np.max(np.abs(actual - expected)):.3e}")
 
 
+# 用原生差分验证体内换热偏导。
 @pytest.mark.parametrize("point", LUMPED_CASES, ids=["partial-start", "fully-on", "partial-stop", "fully-off"])
 def test_lumped_body_gradients_match_native_finite_difference(native, point):
     steps = 1e-5 * np.maximum(np.abs(point), 1.)
@@ -166,6 +176,7 @@ def test_lumped_body_gradients_match_native_finite_difference(native, point):
     _check_derivatives(_lumped, point, expected, absolute_tolerance=2e-6)
 
 
+# 核对土柱温度的仿射响应。
 def test_soil_column_matches_native_affine_response(native):
     expected = native("soil", SOIL_CASES)
     actual = np.asarray(jax.jit(jax.vmap(_soil))(SOIL_CASES))
@@ -175,6 +186,7 @@ def test_soil_column_matches_native_affine_response(native):
     print(f"soil column max value difference {np.max(np.abs(actual - expected)):.3e}")
 
 
+# 检查土柱剖面及响应系数的导数。
 @pytest.mark.parametrize("point", SOIL_CASES, ids=["warming", "cooling", "isothermal"])
 def test_soil_column_gradients_match_native_finite_difference(native, point):
     steps = 2e-5 * np.maximum(np.abs(point), 1.)
@@ -182,6 +194,7 @@ def test_soil_column_gradients_match_native_finite_difference(native, point):
     _check_derivatives(_soil, point, expected, absolute_tolerance=3e-7)
 
 
+# 核对受光面积转移与加权状态守恒。
 def test_sunlit_transfer_matches_native_and_conserves_state(native):
     expected = native("sunlit", SUNLIT_CASES)
     actual = np.asarray(jax.jit(jax.vmap(_sunlit))(SUNLIT_CASES))
@@ -193,6 +206,7 @@ def test_sunlit_transfer_matches_native_and_conserves_state(native):
     print(f"sunlit max value difference {np.max(np.abs(actual - expected)):.3e}")
 
 
+# 验证面积转移系数及状态值的梯度。
 @pytest.mark.parametrize("point", SUNLIT_CASES[:2], ids=["to-sunlit", "to-shaded"])
 def test_sunlit_transfer_gradients_match_native_finite_difference(native, point):
     steps = 1e-6 * np.maximum(np.abs(point), 1.)
@@ -200,6 +214,7 @@ def test_sunlit_transfer_gradients_match_native_finite_difference(native, point)
     _check_derivatives(_sunlit, point, expected, absolute_tolerance=5e-8)
 
 
+# 份额相等或非有限时不转移历史。
 def test_sunlit_transfer_noop_at_equal_or_nonfinite_fractions():
     for fraction in (.25, np.nan, np.inf):
         np.testing.assert_array_equal(_sunlit(jnp.array([.25, fraction, 310., 290.])),

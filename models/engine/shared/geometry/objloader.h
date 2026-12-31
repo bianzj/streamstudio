@@ -76,7 +76,7 @@ public:
 	ObjMesh m_objmesh;
 
 	// minElevation：loadModel 统计的最低 y；createBackground / createGridBackground 置 0；
-	//   DEM 路径不更新它（待核对）。centerElevation：DEM 高程参考偏移，现行 DEM 实现中恒为 0。
+	//   creatBackgroundFromDEM 保留 minElevation 的原值，将高程图减去有效最低值并置 centerElevation 为 0。
 	float minElevation{ 0 };
 	float centerElevation{ 0 };
 

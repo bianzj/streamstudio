@@ -7,8 +7,8 @@
 //   4. 接收面短波（水平短波拆直散、坡面入射余弦与天空视角）
 //   5. 网格 / 站点强迫的缺测感知加权平均（4 个格点或站点）
 //   C++ 端：pxd（pixel_kernels.h）供 pixeleb/shortwave.cpp、pixeleb/forcing/*.cpp 调用（与原式逐位相同，
-//   tests/stream/pixel_shortwave_check 的指纹守住）；shared/physics/shortwave_split.h 以 PXM_ECCENTRICITY_ONLY 局部实例化
-//   （只用日地距离）。GLSL 端由能量平衡的气象前置核包含（float）。
+//   tests/stream/pixel_shortwave_check 的指纹守住）；shared/physics/shortwave_split.h 以 PXM_PARTITION_ONLY 局部实例化
+//   日地距离和水平直散分配。GLSL 端由能量平衡的气象前置核包含（float）。
 // 约定：角度入口为度、内部为弧度；时间为 Unix 秒；温度 K、气压 hPa、辐射 W m-2。
 // ==========================================================================
 #ifndef PIXEL_METEO_H
@@ -32,10 +32,29 @@ PX_FN PX_D pxm_eccentricity(int dayOfYear)
         PX_D(0.000719) * PX_DCOS(PX_D(2.0) * gamma) + PX_D(0.000077) * PX_DSIN(PX_D(2.0) * gamma);
 }
 
-#ifndef PXM_ECCENTRICITY_ONLY
+// Shared EB partition, independent of the scale-specific forcing reader. A
+// measured pair is a boundary condition, not an additional empirical method.
+// The caller retains the source/QA flag and applies its own DNI and slope rules.
+PX_FN PX_D pxm_erbsFraction(PX_D clearness)
+{
+    if (clearness <= PX_D(0.22)) return PX_D(1.0) - PX_D(0.09) * (clearness < PX_D(0.0) ? PX_D(0.0) : clearness);
+    if (clearness <= PX_D(0.80))
+        return PX_D(0.9511) - PX_D(0.1604) * clearness + PX_D(4.388) * clearness * clearness -
+               PX_D(16.638) * clearness * clearness * clearness + PX_D(12.336) * PX_DPOW(clearness, PX_D(4.0));
+    return PX_D(0.165);
+}
 
-#define PXM_SOLAR_CONSTANT 1367.0     // W m-2：Erbs 晴空指数与 Meinel DNI（shortwave.cpp kSolarConstant / kMeanSolarConstant）
-#define PXM_LOW_SUN_COSINE 0.0175     // 太阳高度角 < 1° 时 Erbs 全部漫射
+#define PXM_SOLAR_CONSTANT 1367.0     // W m-2：Erbs 晴空指数与 Meinel DNI
+#define PXM_LOW_SUN_COSINE 0.0175     // Erbs 计算的低太阳高度边界，不覆盖有效实测分量。
+
+// Erbs and diagnostic clearness index, including when measured shares are used.
+// The caller checks the denominator. Projection onto an inclined surface is later.
+PX_FN PX_D pxm_clearness(PX_D horizontal, PX_D orbitalFactor, PX_D cosine)
+{
+    return horizontal / (PX_D(PXM_SOLAR_CONSTANT) * orbitalFactor * cosine);
+}
+
+#ifndef PXM_PARTITION_ONLY
 
 // 日地距离订正：doy <= 0（无日期）取 3（近日点附近）（shortwave.cpp orbitalFactor）。
 PX_FN PX_D pxm_orbitalFactor(int dayOfYear) { return pxm_eccentricity(dayOfYear > 0 ? (dayOfYear < 366 ? dayOfYear : 366) : 3); }
@@ -52,17 +71,11 @@ PX_FN PX_D pxm_directNormalLimit(PX_D szaDeg, int dayOfYear)
 PX_FN PX_D pxm_requestedDiffuse(PX_D globalShortwave, PX_D szaDeg, PX_D configured, int dayOfYear)
 {
     if (configured >= PX_D(0.0) && configured <= PX_D(1.0)) return configured;
-    if (!(szaDeg < PX_D(90.0))) return PX_D(1.0);
+    if (!(globalShortwave > PX_D(0.0)) || !(szaDeg < PX_D(90.0))) return PX_D(1.0);
     PX_D cosine = PX_DMAX(PX_DCOS(szaDeg * PX_D(PXM_PI) / PX_D(180.0)), PX_D(1e-6));
-    if (cosine < PX_D(PXM_LOW_SUN_COSINE)) return PX_D(1.0);
-    PX_D clearness = PX_DCLAMP(globalShortwave / (PX_D(PXM_SOLAR_CONSTANT) * pxm_orbitalFactor(dayOfYear) * cosine), PX_D(0.0), PX_D(1.2));
-    PX_D fraction;
-    if (clearness <= PX_D(0.22)) fraction = PX_D(1.0) - PX_D(0.09) * clearness;
-    else if (clearness <= PX_D(0.80))
-        fraction = PX_D(0.9511) - PX_D(0.1604) * clearness + PX_D(4.388) * clearness * clearness -
-                   PX_D(16.638) * clearness * clearness * clearness + PX_D(12.336) * PX_DPOW(clearness, PX_D(4.0));
-    else fraction = PX_D(0.165);
-    return PX_DCLAMP(fraction, PX_D(0.0), PX_D(1.0));
+    if (!(cosine > PX_D(PXM_LOW_SUN_COSINE))) return PX_D(1.0);
+    PX_D clearness = PX_DCLAMP(pxm_clearness(globalShortwave, pxm_orbitalFactor(dayOfYear), cosine), PX_D(0.0), PX_D(1.2));
+    return PX_DCLAMP(pxm_erbsFraction(clearness), PX_D(0.0), PX_D(1.0));
 }
 
 // 允许的漫射份额（晴空 DNI 上限：直射水平分量不超过上限·cos θs，超出转为漫射）；limit 为法向上限
@@ -96,6 +109,7 @@ struct PxmNoaaSun {
     PX_D cosZenith;
 };
 
+// 从地点与时刻的 NOAA 参数估算太阳位置，供短波时间插值使用。
 PX_FN PxmNoaaSun pxm_noaaSun(PX_IN(PxmNoaaTime) t, PX_D latitudeDeg, PX_D longitudeDeg)
 {
     PX_D solarMinutes = t.minutes + t.equation + PX_D(4.0) * longitudeDeg;
@@ -152,6 +166,7 @@ struct PxmAir {
     PX_D wind;
 };
 
+// 按高程差修正气温和气压，限制水汽压至饱和值并合成水平风速。
 PX_FN PxmAir pxm_air(PX_D t2m, PX_D d2m, PX_D sp, PX_D u10, PX_D v10, PX_D lapseRate, PX_D shift)
 {
     PxmAir air;
@@ -237,6 +252,6 @@ PX_FN float pxm_sample4(PX_IN_ARR(float) values[4], PX_IN_ARR(float) weights[4],
     return PXM_FNAN;
 }
 
-#endif  // PXM_ECCENTRICITY_ONLY
+#endif  // PXM_PARTITION_ONLY
 
 #endif

@@ -6,6 +6,7 @@ import os
 from operator import index
 from pathlib import Path
 import re
+import warnings
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
 
@@ -35,18 +36,21 @@ from streamjax.radiation.voxel_rt import VoxelIllumination, VoxelOptics, VoxelSc
 from streamjax.rt import facet_rt, raytracing, voxel_rt
 
 
+# 将渲染模式和波长轴与图像一起返回。
 class RTProjectImage(NamedTuple):
     mode: str
     wavelength_nm: jnp.ndarray
     image: object
 
 
+# 用帧号及视角标识对应的渲染结果。
 class RTProjectFrame(NamedTuple):
     index: int
     view: HiStreamView
     result: RTProjectImage
 
 
+# 把单值或序列统一为浮点列表，空输入得到空列表。
 def _numbers(value):
     if isinstance(value, str):
         return [float(part) for part in re.split(r"[,;\s]+", value.strip()) if part]
@@ -55,6 +59,7 @@ def _numbers(value):
     return [] if value is None else [float(value)]
 
 
+# 缺省或空字符串沿用默认值，其余转为浮点数。
 def _value(record, key, default):
     value = record.get(key)
     return default if value is None or value == "" else float(value)
@@ -87,6 +92,7 @@ def _nm(value):
     return round(value * 1000 if value <= 50.0 else value, 6)
 
 
+# 生成相机射线和可供后续采样的回调。
 def _camera(sensor, scene, control, samples_per_axis, *, jitter=False):
     resolution = (max(1, int(_value(sensor, "y", 512))), max(1, int(_value(sensor, "x", 512))))
     width, depth = _value(scene, "x", 60.0), _value(scene, "y", 60.0)
@@ -123,6 +129,7 @@ def _camera(sensor, scene, control, samples_per_axis, *, jitter=False):
         return rays, None
     sample_ground = orthographic_camera_sampler(center, nadir_target, resolution, depth, width, up=up)
 
+    # 平移采样起点并将反向出射方向广播至各条射线。
     def sampler(pixel, uv):
         sample = sample_ground(pixel, uv)
         return sample._replace(origins=sample.origins + offset,
@@ -131,6 +138,7 @@ def _camera(sensor, scene, control, samples_per_axis, *, jitter=False):
     return rays, sampler
 
 
+# 按波长顺序同步排列导入的反射与透射光谱。
 def _imported_spectrum(path):
     rows = [_numbers(line.split("#", 1)[0]) for line in path.read_text(encoding="utf-8-sig").splitlines()]
     rows = [row for row in rows if row]
@@ -146,6 +154,7 @@ def _imported_spectrum(path):
     return tuple(map(jnp.asarray, (wavelengths, reflectance[order], transmittance[order])))
 
 
+# 将材料定义转成类型标记和光谱属性。
 def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
     model = (record.get("model") or "custom").lower()
     kind = {"file": "imported", "prospect": "prospect", "liberty": "liberty", "bsm": "bsm"}.get(model, "custom")
@@ -166,7 +175,7 @@ def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
                 not 0.0 < air_space <= 0.5 or not 1.0 <= thickness <= 10.0):
             raise ValueError("invalid stream-engine LIBERTY needle parameters")
     elif kind == "bsm":
-        names = (("BSMBrightness", 0.25), ("BSMlat", 25), ("BSMlon", 45), ("SMC", 25))  # 2026-12-08 参数统一：BSMBrightness 回退 0.5 → 0.25
+        names = (("BSMBrightness", 0.25), ("BSMlat", 25), ("BSMlon", 45), ("SMC", 0.25))
         parameters = [_value(params, name, default) for name, default in names]
     elif kind == "imported":
         name = record.get("fileName")
@@ -178,6 +187,7 @@ def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
             source = [550.0]
         order = np.argsort(source)
 
+        # 检查材料字段与所需光谱排列的对应关系。
         def aligned(values):
             values = np.asarray(values)
             if len(values) == len(source):
@@ -201,6 +211,7 @@ def _material(record, custom_wavelengths, base, assets_root, specular_enabled):
     )
 
 
+# 按材料名称顺序逐字段堆叠四组光学参数。
 def _spectra(names, config, wavelengths, custom, base, assets_root, tables, settings, overrides=()):
     by_name = {item["name"]: item for item in (*config.get("spectra", ()), *overrides)}
     options = config.get("control") or {}
@@ -219,6 +230,7 @@ def _spectra(names, config, wavelengths, custom, base, assets_root, tables, sett
     return tuple(jnp.stack([records[name][field] for name in names]) for field in range(4))
 
 
+# 把混合后的体元光学量写回对应槽位。
 def _voxel_spectra(geometry, config, wavelengths, custom, base, assets_root, tables, settings):
     spectra = _spectra(geometry.spectrum_names, config, wavelengths, custom, base, assets_root, tables, settings)
     mixes = geometry.hex_mixes
@@ -234,6 +246,7 @@ def _voxel_spectra(geometry, config, wavelengths, custom, base, assets_root, tab
             specular.at[slots].set(0.), roughness.at[slots].set(.25))
 
 
+# 按材质顺序读取物体温度，缺项使用对应状态的默认值。
 def _temperatures(geometry, config, settings):
     defaults = settings.section("param.facet_rt")
     names = geometry.thermal_names
@@ -261,6 +274,7 @@ def _aggregate_facets(image, wavelengths, settings):
     brightness = jnp.where(thermal, inverse_planck(radiance, wavelengths, variant="hs", settings=settings), 0.0)
     first_hit = jnp.argmax(image.mask, axis=-1, keepdims=True)
 
+    # 沿路径末轴提取首个命中位置的值。
     def first(values):
         return jnp.take_along_axis(values, first_hit, axis=-1)[..., 0]
 
@@ -273,7 +287,47 @@ _ENGINE_MODES = {"facetrt": "eFacetRT", "faceteb": "eFacetEB", "voxelrt": "eVoxe
                  "voxeleb": "eVoxelEB", "raytracing": "eRaytracing"}
 
 
+# 所有三维格式先走同一单位边界；兼容转换只针对没有单位标记的旧材料和光谱。
 def _project_config(project, mode=None):
+    selected, config = _project_section(project, mode)
+    legacy = "soilMoistureUnit" not in config
+    if not legacy and config["soilMoistureUnit"] != "m3/m3":
+        raise ValueError("configuration.soilMoistureUnit must be m3/m3")
+    converted = dict(config, soilMoistureUnit="m3/m3")
+    for section, keys in (("spectra", ("SMC",)), ("materials", ("SMC", "Satwater"))):
+        if not config.get(section):
+            continue
+        records = list(config[section])
+        for index_, record in enumerate(records):
+            params = dict(record.get("params") or {})
+            for key in keys:
+                if params.get(key) is None:
+                    continue
+                label = f"configuration.{section}[{index_}].params.{key}"
+                raw = params[key]
+                if isinstance(raw, bool):
+                    raise ValueError(f"{label} must be a volumetric fraction in [0, 1] m3/m3")
+                value = float(raw)
+                if legacy and 1.0 < value <= 100.0:
+                    warnings.warn(f"Legacy {label}: converted {value}% to {value / 100.0} m3/m3", UserWarning, stacklevel=2)
+                    value /= 100.0
+                if not 0.0 <= value <= 1.0:
+                    raise ValueError(f"{label} must be a volumetric fraction in [0, 1] m3/m3")
+                params[key] = value
+            if params:
+                records[index_] = dict(record, params=params)
+        converted[section] = records
+    # 气象配置从不接受百分数，旧工程也不得按阈值换算。
+    meteo = config.get("meteo") or {}
+    for key in ("SatWater", "sm"):
+        value = meteo.get(key)
+        if value is not None and (isinstance(value, bool) or not 0.0 <= float(value) <= 1.0):
+            raise ValueError(f"configuration.meteo.{key} must be in [0, 1] m3/m3")
+    return selected, converted
+
+
+# 识别引擎或工作台工程格式并拒绝其他 JSON。
+def _project_section(project, mode=None):
     if not isinstance(project, dict):
         raise ValueError("expected a stream-engine project JSON object")
     # 场景工程与引擎输入同名（stream-engine-project），按结构区分：引擎输入有 modes、没有 configuration。
@@ -318,6 +372,7 @@ def _project_config(project, mode=None):
     raise ValueError("expected a stream-engine or StreamStudio project JSON file")
 
 
+# 按渲染模式准备体元或三角形几何。
 def _geometry(project_path, config, mode, assets_root, ground_resolution, max_voxel_cells, settings):
     if mode not in ("eFacetRT", "eVoxelRT", "eRaytracing", "eFacetEB", "eVoxelEB"):
         raise ValueError("project mode has no stream-engine geometry adapter")
@@ -366,6 +421,7 @@ def prepare_project_geometry(path, *, mode=None, assets_root=None, ground_resolu
                      max_voxel_cells, settings)
 
 
+# 解析工程路径和模式，并返回对应配置及几何。
 def _select_rt_project(path, mode, geometry, assets_root, ground_resolution, max_voxel_cells, settings):
     path = Path(path)
     mode, config = _project_config(json.loads(path.read_text(encoding="utf-8-sig")), mode)
@@ -379,11 +435,13 @@ def _select_rt_project(path, mode, geometry, assets_root, ground_resolution, max
     return path, mode, config, geometry
 
 
+# 从工程的传感器和控制选项展开观测视角。
 def _views(config):
     return project_views(config.get("sensor") or {}, config.get("scene") or {},
                          config.get("control") or {}, config.get("light") or {})
 
 
+# 为单个视角覆写传感器配置，避免再次展开航线。
 def _view_config(config, view):
     sensor = dict(config.get("sensor") or {}, vza=view.zenith_deg, vaa=view.azimuth_deg,
                   principalPlane=False, hemisphere=False, cruiseEnabled=False)
@@ -392,6 +450,7 @@ def _view_config(config, view):
     return dict(config, sensor=sensor, control=dict(config.get("control") or {}, uavTraverse=False))
 
 
+# 将可用的体元表面网格交给渲染选项并按需缓存。
 def _voxel_surface_input(options, shape, base, assets_root, cache):
     mesh = options.get("surface_mesh")
     nano = options.pop("nanovdb_grid", None)
@@ -462,6 +521,7 @@ def render_histream_rt_views(path, geometry: PreparedTriangles | PreparedVoxels 
         yield RTProjectFrame(number, view, result)
 
 
+# 分派相应辐射传输路径，返回波长、模式与图像。
 def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables=None, assets_root=None,
                       samples_per_axis=None, spectral_dni=None, spectral_dhi=None, sensor_atmosphere=None,
                       settings=None, view_index=None, cache=None, **render_options):
@@ -623,6 +683,7 @@ def _render_rt_config(project_path, mode, config, geometry, *, rays=None, tables
     return RTProjectImage(mode, wavelengths, image)
 
 
+# 运行面元渲染并仅提取传感器图像。
 def _render_facets(geometry, wavelengths, rho, tau, material_id, sunlit, shaded, light, rays, atmosphere, options, s, cache):
     vertices = geometry.vertices
     if cache is not None and "facet_spectrum" in cache:

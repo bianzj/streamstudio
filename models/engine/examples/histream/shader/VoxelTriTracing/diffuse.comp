@@ -7,7 +7,7 @@
 //   1. 扩展、宏与包含；全局 prd / shadow_payload；引入 traceray_comp.glsl（rayQuery 求交封装）
 //   2. 相函数表 GammaR/GammaT（方向间散射）与 GammaSR/GammaST（太阳→各方向）
 //   3. Scattering_phase_function_solar_diffuse / Scattering_phase_function_diffuse：填表
-//   4. Voxel_raytracing_diffuse：对每个漫射方向沿射线逐步穿越，按命中的植被（湍流介质）
+//   4. Voxel_raytracing_diffuse：对每个漫射方向沿射线逐步穿越，按命中的植被（参与介质）
 //      或土壤（面元地面）累加直射与多次散射贡献，命中天空则结束该方向
 //   5. main：判断是否需要多次散射（maxIteration > 1）→ 填相函数表 → 迭代 maxIteration-1 次
 //      {漫射求解 → 屏障 → 把 induced 拷到 cumulated}
@@ -20,7 +20,7 @@
 // 重要约定：波长 μm（> 50 视为 nm 除以 1000）；> 2.5 μm 只计热发射，≤ 2.5 μm 只计太阳散射；
 //   alpha_* 为透过率（0–1）：alpha_voxel 为当前体元内、alpha_toVoxel 为到当前体元的累计、
 //   alpha_toSolar 为体元到太阳；冠层透过率 = exp(-density*G*pathLength)。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460
@@ -97,8 +97,8 @@ void Scattering_phase_function_solar_diffuse()
 
 // calculate the scattering phase function from N angles to N angles.
 // 作用：计算 N×N 漫射方向两两之间的散射相函数。
-// 注意：循环里两行都写 GammaR（第二行写 gamma.y），GammaT 从未被赋值，因此后面读到的
-//   GammaT 恒为未初始化/0；按命名应为 GammaT[...] = gamma.y（疑似笔误，待核对）。
+// 注意：循环两次写同一个 GammaR 元素，gamma.y 覆盖 gamma.x。与上方分别写 GammaSR、GammaST 的做法不同，
+//   GammaT 没有被赋值，后续散射求和却会读取它，不能假定其为零。
 void Scattering_phase_function_diffuse()
 {
     for(int iangle = 0; iangle < DIFFUSE_ANGLE_NUM; iangle++)
@@ -119,7 +119,7 @@ void Scattering_phase_function_diffuse()
 //   诱导辐亮度 voxelRads[loc].induced（每一轮迭代先清零再累加）。
 // 输入：voxelPos0 体元中心；bufferId0 本体元的缓冲索引；nanoVDBLink NanoVDB 句柄。
 // 命中分类：
-//   - 射出场景（天空）：本方向结束（天空贡献的代码已被注释，天空项在 solar 阶段处理，待核对）；
+//   - 射出场景时结束本方向；向上逸出的天空项由 solar.comp 的 Voxel_raytracing_diffuse_single 初始化；
 //   - 植被体元：按 exp(-density*G*pathLength) 衰减，累加太阳直射/热发射 + 其他方向
 //     cumulated 的多次散射；
 //   - 土壤（地面面元）：累加太阳反射 refl/π 与漫射反射，然后结束本方向。
@@ -137,8 +137,8 @@ bool Voxel_raytracing_diffuse(vec3 voxelPos0,uint bufferId0,NanoVDBLink nanoVDBL
     Canopy canopy;
     vec2 gammart;
     // float cosThetaSun = abs(normalize(lightSet.direction).y); // XZY
-    // 太阳天顶角的余弦（这里 CosThetaTangent 取 |v.z|；注释掉的旧写法取 |y|，
-    //   两者坐标轴不同，需确认 lightSet.direction 的坐标约定，待核对）。
+    // 这里直接对光向量调用 CosThetaTangent，按共享 bsdf.glsl 取 |v.z|，未做切线空间变换。
+    // 同目录 solar.comp 以 y 为上方；旧示例没有在此说明光向量是否经过轴转换。
     float cosThetaSun = CosThetaTangent(normalize(lightSet.direction));
     float pl_toSolar, pl_toVoxel;
 
@@ -228,7 +228,7 @@ bool Voxel_raytracing_diffuse(vec3 voxelPos0,uint bufferId0,NanoVDBLink nanoVDBL
                 thermalId = instanceLinks[instanceId].thermalId;
                 canopy = canopies[canopyId];
 
-                // 植被（湍流介质）分支：
+                // 植被（参与介质）分支：
                 //   alpha_voxel = exp(-density*G*pathLength) 是穿过该体元的透过率；累计 alpha_toVoxel；
                 //   累计透过率 < 0.001 时提前结束（贡献可忽略）。
                 if(typeId == TYPE_VEGETATION)
@@ -241,7 +241,7 @@ bool Voxel_raytracing_diffuse(vec3 voxelPos0,uint bufferId0,NanoVDBLink nanoVDBL
 
                     // 热点效应：用到太阳和观察方向的光学路径长度 pl_toSolar / pl_toVoxel（= -ln α / G），
                     //   由 Hotspot_Kuusk 给出太阳-观察方向重合时的增强因子；透过率 < 1e-4 时路径长度取 10000 封顶。
-                    //   （G 项的分母 1.0 为占位，待核对）
+                    //   两处除以 1.0 不改变光程；传给 Hotspot_Kuusk 的密度也固定为 1.0，并非 canopy.density。
                     // get the phase function for solar direction to induced direction.
                     gammart.x = GammaSR[iangle];
                     gammart.y = GammaST[iangle];
@@ -264,8 +264,8 @@ bool Voxel_raytracing_diffuse(vec3 voxelPos0,uint bufferId0,NanoVDBLink nanoVDBL
                         /////////////////////////////
                         float radianceDirect = 0.0;
                         // 步骤 4a：太阳直射项 + 其他体元自身发射项（sun → j → i）。
-                        //   gamma 为合成的单次散射系数，由反射/透射相函数与 refl、trans 加权后限幅到 [0,1]（待核对）。
-                        //   热波段（> 2.5 μm）：向阳/阴影温度按 hotspot 与 (alpha_toVoxel - hotspot) 混合，
+                        //   gamma 将 |gammart.x| 乘以 refl + trans，另加 |gammart.y| × trans，再限幅到 [0,1]。
+                        //   热波段（> 2.5 μm）：向阳/阴影的 Planck 辐亮度按 hotspot 与 (alpha_toVoxel - hotspot) 混合，
                         //   乘发射率 (1 - refl - trans) 与体元截获概率 (1 - alpha_voxel)；
                         //   短波波段：lightSet.direct * alpha_toSolar * |cosθ_sun| * (1-alpha_voxel) * gamma * alpha_toVoxel。
                         float gamma = abs(gammart.x) * (refl + trans) + abs(gammart.y) * trans;
@@ -313,10 +313,10 @@ bool Voxel_raytracing_diffuse(vec3 voxelPos0,uint bufferId0,NanoVDBLink nanoVDBL
                         for(int jangle = 0; jangle < DIFFUSE_ANGLE_NUM; jangle++)
                         {
                             // 步骤 4b：多次散射项（sky→j→i 与 jj→j→i 的首次累计），对所有方向 j 求和。
-                            //   注意：radiancej 读的是 voxelRads[loc]（下标由 iangle 决定、在 jangle 循环内不变），
-                            //   且 loc 属于本体元 bufferId0 而非被穿越的体元；按“入射方向 j 的辐亮度”的物理含义
-                            //   应与 jangle 与被穿越体元相关（疑似问题，待核对）。
-                            //   密度与 1/(2π·N) 为方向积分的归一化因子（待核对）。
+                            //   radiancej 始终读取本体元 bufferId0、当前波段和 iangle 对应的 cumulated。
+                            //   jangle 只改变方向、相函数和积分权重，不改变所读的辐亮度；
+                            //   这与 outImageTri.comp 按命中体元和遍历方向读取的方式不同。
+                            //   每项乘 canopy.density/(2π·N)；另算的 weight 只参与阈值判断，不作除数。
                             float radiancej = voxelRads[loc].cumulated;
                             directionj0 = DIFFUSE_DIRECTIONS[jangle];
                             directionj = normalize(directionj0);
@@ -470,8 +470,8 @@ void main()
     // get center postion of a voxel
     float scale = settingxml.scale;
     vec3 semiRange = settingxml.scale * settingxml.voxelSize/2.0;
-    // 体元中心位置。注意这里是 voxelId + scale/2，而 solar.comp 中是 voxelId*scale - semiRange，
-    //   两处约定不一致（semiRange 在本函数内计算但未使用，疑似问题，待核对）。
+    // 与同目录 solar.comp 的 TraversalDirection 和 main 一致，三轴坐标均直接加上半个 scale。
+    // 此处未使用 semiRange；乘以 scale 后再减场景半宽的是另一示例 VoxelTracing/solar.comp。
     vec3 voxelPos0 = vec3(voxelId0.x + scale/2.0, voxelId0.y + scale/2.0, voxelId0.z + scale/2.0);
 
     // maxIteration is scattering times.
@@ -491,8 +491,8 @@ void main()
             // calculate the diffuse term.
             Voxel_raytracing_diffuse(voxelPos0, bufferId0, nanoVDBLink);
 
-            // 注意：groupMemoryBarrier/barrier 只同步同一工作组内的工作项，不能保证跨工作组的
-            //   voxelRads 写入对其他工作组可见，而漫射求解需要读到其他体元的 cumulated（待核对）。
+            // groupMemoryBarrier/barrier 只同步组内访问，不提供跨工作组的迭代屏障。
+            // 当前植被和土壤分支的 cumulated 均按本体元 bufferId0 读取，并未按命中体元读取。
             // groupMemoryBarrier waits on the completion of all memory accesses 
             // performed by an invocation of a compute shader
             // relative to the same access performed by other invocations 

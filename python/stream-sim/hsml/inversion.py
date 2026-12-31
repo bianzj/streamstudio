@@ -29,6 +29,7 @@ from . import params as P
 from .surrogate import Surrogate
 
 
+# 绑定代理、观测子集、自由参数、先验和误差模型，统一反演所需的数据布局。
 @dataclass
 class Problem:
     model: Surrogate                      # 代理（会转成 float64 使用）
@@ -42,6 +43,7 @@ class Problem:
     sigma_model: np.ndarray | None = None  # 代理误差标准差（与 obs_index 对应，对角），None 表示不计入
     cov_model: np.ndarray | None = None    # 代理误差协方差（m×m，与 obs_index 对应）；给出时优先于 sigma_model
 
+    # 转为双精度并定位自由参数；分别构造含代理误差和仅含观测误差的白化矩阵。
     def __post_init__(self):
         self.model = self.model.to(torch.float64)
         self.free_idx = np.array([P.NAMES.index(n) for n in self.free])
@@ -55,6 +57,7 @@ class Problem:
         self.W = np.linalg.inv(np.linalg.cholesky(C))
         self.W_obs = np.diag(1.0 / self.sigma_obs)
 
+    # 将自由分量嵌入固定参数向量，在保留梯度的同时构造完整输入。
     def full_u(self, u_free) -> torch.Tensor:
         base = torch.as_tensor(self.u_fixed, dtype=torch.float64)
         idx = torch.as_tensor(self.free_idx)
@@ -75,6 +78,7 @@ def _residual_fn(prob: Problem, offset: np.ndarray | None, obs_only: bool = Fals
     sel = torch.as_tensor(prob.obs_index)
     off = None if offset is None else torch.as_tensor(offset, dtype=torch.float64)
 
+    # 在可选偏差校正后，将白化的观测残差与标准化先验偏差拼接。
     def residual(u_free: torch.Tensor) -> torch.Tensor:
         y = prob.predict_full(u_free)
         if off is not None:
@@ -89,10 +93,12 @@ def map_estimate(prob: Problem, u0: np.ndarray, offset: np.ndarray | None = None
     res = _residual_fn(prob, offset, obs_only)
     lo, hi = (np.zeros_like(u0), np.ones_like(u0)) if bounds is None else bounds
 
+    # 为数值优化器返回 NumPy 残差，单独求值时不建立自动微分图。
     def f(x):
         with torch.no_grad():
             return res(torch.as_tensor(x, dtype=torch.float64)).numpy()
 
+    # 利用自动微分计算残差对自由参数的雅可比，再转回 NumPy。
     def jac(x):
         return torch.autograd.functional.jacobian(res, torch.as_tensor(x, dtype=torch.float64)).numpy()
 
@@ -136,6 +142,7 @@ def laplace(prob: Problem, u_hat: np.ndarray, offset: np.ndarray | None = None, 
     }
 
 
+# 按迭代保存参数和目标变化，便于比较代理提议与引擎校正。
 @dataclass
 class RefineHistory:
     u: list[np.ndarray] = field(default_factory=list)
@@ -159,6 +166,7 @@ def refine_with_engine(prob: Problem, run_engine: Callable[[np.ndarray], np.ndar
     sel = prob.obs_index
     prior, psd = prob.prior_u, prob.prior_sd_u
 
+    # 在选定观测上用引擎预测评分，分别返回含先验的总代价和观测代价。
     def engine_cost(u, ye):
         chi2 = 0.5 * float((((ye[sel] - y_obs) / prob.sigma_obs) ** 2).sum())
         return chi2 + 0.5 * float((((u - prior) / psd) ** 2).sum()), chi2
@@ -223,6 +231,7 @@ def finite_difference_jacobian(run_engine: Callable[[np.ndarray], np.ndarray], u
     return np.stack(cols, axis=1)
 
 
+# 对代理均值函数做双精度自动微分，仅保留指定自由参数对应的列。
 def surrogate_jacobian(model: Surrogate, u: np.ndarray, free_idx: list[int]) -> np.ndarray:
     m64 = model.to(torch.float64)
     x = torch.as_tensor(u, dtype=torch.float64)
@@ -230,6 +239,7 @@ def surrogate_jacobian(model: Surrogate, u: np.ndarray, free_idx: list[int]) -> 
     return J[:, free_idx]
 
 
+# 保留引擎高斯牛顿估计、后验协方差、最终观测与运行开销。
 @dataclass
 class EngineGNResult:
     u: np.ndarray
@@ -255,6 +265,7 @@ def gauss_newton_engine(evaluate: Callable[[np.ndarray, bool], tuple[np.ndarray,
     t0 = _time.perf_counter()
     W = np.diag(1.0 / sigma_obs)
 
+    # 分别计算白化观测项和加上先验后的总目标，均使用半平方和。
     def cost_of(u, y):
         r = W @ (y[obs_index] - y_obs)
         p = (u - prior_u) / prior_sd_u

@@ -9,8 +9,8 @@
 //   1. 定义采样轴：大气模式 × 气溶胶 × 水汽 × 能见度 × 传感器高度 × 观测天顶角（3×2×3×3×3×3 = 486 次）
 //   2. inputText：生成 MODTRAN 的 tp5 输入卡（热发射路径模式，同时给出路径透过率与程辐射）
 //   3. parseTp7：读取 tp7 光谱表，波数 → 波长，单位换算，并重采样到统一波长网格
-//   4. 逐组合运行 MODTRAN，汇总为 CSV；结束后恢复 mod5root.in
-// 数据流：MODTRAN 输入卡(tp5) → MODTRAN → 输出(tp7) → 重采样 → CSV
+//   4. 逐组合运行 MODTRAN，汇总为 CSV；若目标扩展名为 .bin，再转换为二进制表
+// 数据流：MODTRAN 输入卡(tp5) → MODTRAN → 输出(tp7) → 重采样 → CSV → 可选的 SMLUT001 二进制表
 // 约定：波长 nm；透过率无量纲 0–1；程辐射 W m-2 sr-1 um-1；水汽 cm、能见度 km、高度 km、角度 °。
 // 注意：运行期间会覆盖 MODTRAN 目录下的 mod5root.in（结束后恢复原内容或删除），不要并行运行。
 // ==========================================================================
@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url'
 import { convertAtmosphereLutCsvToBin } from './convert-atmosphere-lut.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// 读取命令行指定的目录或输出文件；缺少有效选项值时使用默认路径。
 const argument = (name, fallback) => {
   const index = process.argv.indexOf(`--${name}`)
   return index >= 0 && process.argv[index + 1] ? process.argv[index + 1] : fallback
@@ -36,7 +37,7 @@ const rootFile = join(modtranRoot, 'mod5root.in')
 const outputFile = resolve(argument('output', join(repoRoot, 'assets', 'atmosphere', 'simple_modtran_lut.bin')))
 const workDirectory = join(modtranRoot, 'LUT_STREAM_STUDIO')
 // 采样轴。code 为 MODTRAN 卡片中的模式编号：大气 1 热带 / 2 中纬夏季 / 3 中纬冬季，
-// 气溶胶 2 乡村 / 5 城市（编号含义取自代码命名，待核对 MODTRAN 手册）。
+// 本脚本将乡村映射到输入卡编号 2、城市映射到 5；外部编号定义以所用 MODTRAN 版本手册为准。
 const atmosphereAxis = [
   { id: 'tropical', code: 1 },
   { id: 'midlatitude-summer', code: 2 },
@@ -95,7 +96,7 @@ function parseTp7(path) {
     if (!inTable) continue
     const values = line.trim().split(/\s+/).map(Number)
     if (values.length < 4 || !values.slice(0, 4).every(Number.isFinite)) continue
-    // 步骤 1：读取表格行：列 0 为波数（cm-1），列 1 为总透过率，列 2、3 之和作为程辐射（热发射+散射，待核对列含义）。
+    // 步骤 1：列 0 为波数（cm⁻¹），列 1 为总透过率；程辐射取列 2、3 之和并设零下限。列 3 的名称需查实际 tp7 表头。
     const wavenumber = values[0]
     if (wavenumber < 100 || wavenumber > 100000) continue
     const wavelengthNm = 1e7 / wavenumber

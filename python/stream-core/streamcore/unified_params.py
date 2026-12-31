@@ -26,5 +26,5 @@ ATMOSPHERE_CO2_PPM = 380.0
 PRODUCT_TEMPERATURE_RANGE_K = (200.0, 380.0)
 # 组分温度输入合理性检查 K
 COMPONENT_INPUT_RANGE_K = (150.0, 400.0)
-# 土壤体积含水量输入截断 m3 m-3；大于 1 一律按百分数（÷100）
+# 土壤体积含水量有效输入为 [0, 1] m³/m³；以下是像元计算限幅，不用于识别单位。
 SOIL_MOISTURE_RANGE = (0.05, 0.55)

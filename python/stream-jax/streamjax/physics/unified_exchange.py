@@ -217,10 +217,12 @@ C = load_constants()
 # ---------------------------------------------------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------------------------------------------------
+# 仅在 JAX 可用时检查数组类型，以支持纯 NumPy 环境。
 def _is_jax(value: Any) -> bool:
     return HAVE_JAX and isinstance(value, jax.Array)
 
 
+# 根据显式后端或输入中是否含 JAX 数组选择数组库。
 def _pick(args: tuple, xp: Any) -> Any:
     if xp is not None:
         return xp
@@ -230,6 +232,7 @@ def _pick(args: tuple, xp: Any) -> Any:
 def _quiet(func: Callable) -> Callable:
     """Silence numpy warnings from the unselected branch of ``where`` (results never use it)."""
 
+    # 在局部 NumPy 错误上下文中执行，避免未选分支的浮点告警外溢。
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         with np.errstate(all="ignore"):
@@ -238,6 +241,7 @@ def _quiet(func: Callable) -> Callable:
     return wrapper
 
 
+# 合并各项的有限性判断，供回退分支选择。
 def _fin(xp, *values):
     out = xp.isfinite(values[0])
     for v in values[1:]:
@@ -245,6 +249,7 @@ def _fin(xp, *values):
     return out
 
 
+# NumPy 路径指定双精度，JAX 路径沿用数组后端的精度。
 def _arr(xp, value):
     return xp.asarray(value, dtype=xp.float64) if xp is np else xp.asarray(value)
 
@@ -260,6 +265,7 @@ def zeta(z_minus_d, inverse_obukhov, *, xp=None):
     return xp.where(xp.isfinite(z), xp.clip(z, C.zeta_min, C.zeta_max), 0.0)
 
 
+# 裁剪稳定度参数，非有限值按中性层结处理。
 def _zclip(xp, zeta0):
     z = _arr(xp, zeta0)
     return xp.where(xp.isfinite(z), xp.clip(z, C.zeta_min, C.zeta_max), 0.0)
@@ -374,6 +380,7 @@ def effective_wind(wind, wstar, *, xp=None):
 # ---------------------------------------------------------------------------------------------------------------------
 # §1.4 viscosity and kB⁻¹
 # ---------------------------------------------------------------------------------------------------------------------
+# 按参考气压和配置的回退温度计算空气运动黏度。
 def _nu_fallback() -> float:
     return C.nu0 * math.pow(C.nu_fallback_temperature / C.nu_temperature0, C.nu_exponent)
 
@@ -390,6 +397,7 @@ def air_kinematic_viscosity(air_temperature, pressure_pa, *, xp=None):
     return xp.where(valid, out, _nu_fallback())
 
 
+# 限制 kB 范围，非有限值换成配置回退值。
 def _clamp_kb(xp, kb):
     return xp.where(xp.isfinite(kb), xp.clip(kb, C.kb_min, C.kb_max), C.kb_fallback)
 
@@ -481,6 +489,7 @@ def constant_heat_roughness_kb(value, *, xp=None):
 # ---------------------------------------------------------------------------------------------------------------------
 # §1.5 log profile and bulk resistance
 # ---------------------------------------------------------------------------------------------------------------------
+# 统一限制有效高度、动量粗糙度和风速，粗糙度不超过有效高度的一半。
 def _bulk_geometry(xp, z_minus_d, z0m, wind):
     zd, z0r, w = _arr(xp, z_minus_d), _arr(xp, z0m), _arr(xp, wind)
     height = xp.where(xp.isfinite(zd), xp.maximum(zd, C.bulk_height_min), C.bulk_height_min)
@@ -541,6 +550,7 @@ def frontal_area_index(density, width, length, height, *, xp=None):
     return xp.where(valid, n * h * (xp.maximum(w, 0.0) + xp.maximum(l, 0.0)) / 2.0, -1.0)
 
 
+# 整理城市高度和建筑平面面积比例。
 def _urban_h_lp(xp, height, plan_area_index):
     h0, lp0 = _arr(xp, height), _arr(xp, plan_area_index)
     h = xp.where(xp.isfinite(h0), xp.maximum(h0, C.urban_height_min), C.urban_height_min)
@@ -646,6 +656,7 @@ def doe2_convection(delta_t, cos_tilt, wind, roughness_multiplier=None, exposure
         rf = C.roughness_medium_rough
     hn = tarp_natural_convection(delta_t, cos_tilt, xp=xp)
 
+    # 以自然对流为基准，按粗糙度因子叠加强迫对流增量。
     def one(side):
         forced = doe2_forced_term(wind, side, xp=xp)
         return hn + rf * (xp.sqrt(hn * hn + forced * forced) - hn)
@@ -761,6 +772,7 @@ def scope_leaf_resistance_ground(above, lai, leaf_width, leaf_wind, *, xp=None):
                       C.resistance_min)
 
 
+# 比较规范编码，判断是否选用 SCOPE 冠层阻抗网络。
 def _scope_network(network) -> bool:
     code, _ = _method("canopyResistanceNetwork", network)
     return code == OPTIONS["canopyResistanceNetwork"]["codes"][CANOPY_SCOPE]
@@ -800,6 +812,7 @@ def prata_emissivity(vapour_pressure, air_temperature, *, xp=None):
     return xp.where(valid, 1.0 - (1.0 + xi) * xp.exp(-xp.sqrt(C.prata_a + C.prata_b * xi)), 0.7)
 
 
+# 将 Prata 天空发射率乘以气温对应的黑体出射度。
 @_quiet
 def prata_longwave(vapour_pressure, air_temperature, *, xp=None):
     xp = _pick((vapour_pressure, air_temperature), xp)
@@ -1015,10 +1028,12 @@ def ball_berry_solve(assimilation: Callable, ca, gb, ea, ei, g0, slope, ci_min_f
     ca_v = xp.broadcast_to(xp.where(xp.isfinite(ca0), xp.maximum(ca0, C.cs_min), C.cs_min), shape)
     ci_min = ci_min_fraction * ca_v
 
+    # 在候选胞间浓度下取同化速率，非有限值回退为零。
     def a_of(ci):
         a = _arr(xp, assimilation(ci))
         return xp.where(xp.isfinite(a), a, 0.0)
 
+    # 按当前同化量和叶面边界条件构造胞间 CO₂ 目标。
     def target_of(a):
         return ball_berry_ci_target(a, ca_v, gb, ea, ei, g0, slope, ci_min, xp=xp)
 
@@ -1029,6 +1044,7 @@ def ball_berry_solve(assimilation: Callable, ca, gb, ea, ei, g0, slope, ci_min_f
     done = xp.zeros(shape, dtype=bool)
     iterations = xp.zeros(shape, dtype=xp.int32 if xp is not np else np.int64)
 
+    # 执行二分更新，保留区间、浓度、完成标记和迭代计数。
     def bisect(_, carry):
         lower, upper, ci, done, iterations = carry
         active = ~done
@@ -1075,12 +1091,14 @@ def ball_berry_solve(assimilation: Callable, ca, gb, ea, ei, g0, slope, ci_min_f
             "iterations": xp.where(closed, 0, iterations), "converged": closed | done, "closed": closed}
 
 
+# 借助空气摩尔质量和设有下限的密度，把摩尔导度转为速度。
 @_quiet
 def molar_to_velocity(molar, density, *, xp=None):
     xp = _pick((molar, density), xp)
     return _arr(xp, molar) * C.molar_mass_air / xp.maximum(_arr(xp, density), 1.0e-6)
 
 
+# 按相同密度下限把速度型导度换回摩尔导度。
 @_quiet
 def velocity_to_molar(velocity, density, *, xp=None):
     xp = _pick((velocity, density), xp)

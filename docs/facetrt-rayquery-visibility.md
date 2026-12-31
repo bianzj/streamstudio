@@ -21,7 +21,7 @@
 - **BLAS**：`m_vertices` 的非索引三角形列表，每面元一个图元（`gl_PrimitiveID` = 面元号）；几何不设 opaque，并带 `NO_DUPLICATE_ANY_HIT`，所以 `rayQueryProceed` 对每个候选三角形各返回一次，着色器从不 Confirm，得到沿线**全部**交点。地面面元与其他面元一样在 BLAS 中。
 - **TLAS**：实例 0 为中心瓦片，实例 1..N 为周期副本（平移 `tile × periodicSize`，顺序与光栅路径的 `periodicTileOffset` 相同），`instanceCustomIndex` 为瓦片序号，非 0 即副本（副本只遮挡/发射，不作接收面）；关闭背面剔除。加速结构约 7 MiB，构建 20–70 ms。
 - **射线**：由每个方向原有的 `viewProjection` 求逆得到：深度 0 起点、深度 1 终点，像素中心采样；命中深度 = t/射线长，与光栅深度同一标度。太阳方向的 4×4 亚像素抖动通过矩阵平移项原样沿用。
-- **`visibility_rayquery.comp`**：每线程一个像素，枚举交点 → 排序 → 去重 → 之后与 `visibility_resolve.comp` 逐行相同（分母、天空、地面、相邻片元边、同一个哈希表与 `addEdge`）。写入的缓冲与光栅路径完全相同，所以回读、CSR、下边界、求解、能量、光谱都不改。`direct_rayquery.comp` 同理对应 `direct_resolve.comp`。公共部分在 `visibility_rayquery.glsl`，`shader\facetrt` 与 `shader\faceteb` 两份保持一致。
+- **`visibility_rayquery.comp`**：每线程一个像素，枚举交点、排序、去重后统计分母、天空和地面贡献。光线查询与光栅两条路径共用 [建边函数](../models/engine/shared/shader/histream/facet_visibility_edges.glsl)，写入相同缓冲，后续回读、CSR 和求解复用。射线枚举见 [facet_rayquery.glsl](../models/engine/shared/shader/histream/facet_rayquery.glsl)。FacetRT、FacetEB 保留各自的编译入口，公共逻辑不再维护两份。
 - 不再分配 A-buffer（占位 1 个元素）。
 
 ## 与光栅路径的差异（诚实说明）

@@ -49,6 +49,7 @@
 #include "physics/radar.h"
 #include "physics/pixel_kernels.h"
 #include "../optics/leaf_optics.h"
+#include "../physics/physical_flow.h"
 #include "physics/radiosity.h"
 #include "../../pixeleb/shortwave.h"
 #include "physics/soil_emissivity.h"
@@ -87,8 +88,10 @@ void progress(double percent, const std::string& stage)
     std::cout << "STREAM\tprogress\t" << std::fixed << std::setprecision(1) << percent << '\t' << stage << '\n';
 }
 
+// 为成像日志添加 STREAM 前缀并单独输出一行。
 void log(const std::string& text) { std::cout << "[STREAM] " << text << '\n'; }
 
+// 按指定小数位数生成定点格式的诊断值。
 std::string format(double value, int digits)
 {
     std::ostringstream stream;
@@ -96,6 +99,7 @@ std::string format(double value, int digits)
     return stream.str();
 }
 
+// 仅让 OpenMP 线程零报告进度；串行构建始终允许。
 bool isMainThread()
 {
 #ifdef _OPENMP
@@ -201,6 +205,7 @@ std::vector<std::vector<std::pair<int, double>>> opticalWeights(const std::vecto
     return result;
 }
 
+// 按预计算的光谱采样位置和权重累加波段平均值。
 double bandAverage(const std::vector<float>& spectrum, const std::vector<std::pair<int, double>>& weights)
 {
     double sum = 0;
@@ -334,14 +339,10 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     const auto leafNRaster = optionalRaster(config.leafN, "叶片结构参数 N");
     auto vcmaxRaster = optionalRaster(config.vcmax, "Vcmax25");
     auto heightRaster = optionalRaster(config.canopyHeight, "植被高度");
-    // 2026-12-20：逐像元土壤干端发射率（surface.soilEmissivity；越界或 NaN 的像元按地类值，见 pixelSoilEmissivityAt）。
+    // 一次读取，求温、成像、反演、同化共用同一字段和无效值规则。
     const auto soilEmissivityRaster = optionalRaster(config.soilEmissivityField, "土壤发射率");
-    const auto pixelSoilEmissivityAt = [&](size_t pixel) -> double {
-        if (pixel >= soilEmissivityRaster.size()) return std::nan("");
-        const double v = soilEmissivityRaster[pixel];
-        return std::isfinite(v) && v > 0.8 && v <= 1.0 ? v : std::nan("");
-    };
-    if (!soilEmissivityRaster.empty()) log("土壤（干端）发射率按逐像元输入 surface.soilEmissivity，能量平衡与热红外成像共用（无效像元用地类值）");
+    const auto* soilDryField = soilEmissivityRaster.empty() ? nullptr : &soilEmissivityRaster;
+    if (soilDryField) log("土壤干端发射率使用 surface.soilEmissivity，能量平衡与热红外观测共用（无效像元用全局覆盖后的地类值）");
     // 2026-12-26：逐像元干土短波反照率（surface.soilAlbedo，如 HR-GACD 底图）；分档光谱表在步骤 5 建（ground_albedo.h）。
     const auto soilAlbedoRaster = optionalRaster(config.soilAlbedoField, "土壤反照率");
     GroundAlbedoTables groundAlbedo;
@@ -422,28 +423,48 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     PixelEbForcing ebForcing;
     if (eb) ebForcing = loadPixelEbForcing(ebScene);
 
-    // 步骤 4：土壤水分栅格。EB 且来源为强迫时取过境时刻 swvl1（无值像元用地类缺省值）；否则读用户栅格/常数。
-    //         2026-12-08 参数统一：两种来源用同一规则——大于 1 视为百分数，截断到 kSoilMoistureMin–Max（0.05–0.55，config.h）
-    //         （此前强迫路径截断 0–1、用户路径 0.05–0.55，同一变量两个范围）。
+    // 步骤 4：只接收 m³/m³。先处理越界值，再应用模型域限幅；用户栅格 NoData 仍由各产品按原规则处理。
     // ---------------- soil moisture ----------------
     std::vector<float> soilMoisture;
-    if (eb && config.soilMoistureFromEra5) {
+    const bool fromForcing = eb && config.soilMoistureFromEra5;
+    if (fromForcing) {
         soilMoisture = readPixelEbSoilMoisture(ebScene, ebForcing);
     } else {
         soilMoisture = fieldRaster(config.soilMoisture, grid, "土壤水分 SM", classes.defaultSoilMoisture, false);
     }
+    CPLJSONObject moistureInfo;
     {
-        long long clipped = 0;
-        for (auto& value : soilMoisture) {
-            if (!std::isfinite(value)) continue;
-            if (value > 1.0f) value /= 100.0f;
-            const float limited = std::clamp(value, static_cast<float>(kSoilMoistureMin), static_cast<float>(kSoilMoistureMax));
-            if (limited != value) ++clipped;
-            value = limited;
-        }
+        long long clipped = 0, outOfRange = ebForcing.moistureOutOfRange;
+        for (int row = startRow; row < endRow; ++row)
+            for (int column = startColumn; column < endColumn; ++column) {
+                auto& value = soilMoisture[static_cast<size_t>(row) * grid.width + column];
+                if (!std::isfinite(value)) continue;
+                if (!validSoilMoistureFraction(value)) {
+                    value = classes.defaultSoilMoisture;
+                    ++outOfRange;
+                }
+                const float limited = std::clamp(value, static_cast<float>(kSoilMoistureMin), static_cast<float>(kSoilMoistureMax));
+                if (limited != value) ++clipped;
+                value = limited;
+            }
+        if (outOfRange)
+            addRunWarning(std::to_string(outOfRange) + " 个像元的 " + (fromForcing ? "swvl1" : "surface.soilMoisture") +
+                          " 超出 [0,1] m³/m³，已回退到地类缺省值 " + format(classes.defaultSoilMoisture, 4) +
+                          "；请检查输入单位或栅格缩放，模型不按量级推断百分数");
         if (clipped)
-            log("提示：" + std::to_string(clipped) + " 个像元的土壤含水量超出 " + format(kSoilMoistureMin, 2) + "–" +
-                format(kSoilMoistureMax, 2) + " m³ m⁻³，已截断");
+            log("提示：" + std::to_string(clipped) + " 个像元的土壤含水量超出模型适用域 " + format(kSoilMoistureMin, 2) + "–" +
+                format(kSoilMoistureMax, 2) + " m³/m³，已截断");
+        // 记录进入求解前的取值来源和处理，先于暖湿地订正与可选同化更新。
+        moistureInfo.Add("unit", "m3/m3");
+        moistureInfo.Add("source", fromForcing ? (ebForcing.soilMoistureMissing ? "classDefault" : "swvl1") :
+                         config.soilMoisture.fromFile() ? "raster" : config.soilMoisture.present() ? "constant" : "classDefault");
+        if (!fromForcing && !config.soilMoisture.fromFile() && config.soilMoisture.present())
+            moistureInfo.Add("constant", config.soilMoisture.value);
+        moistureInfo.Add("classDefault", static_cast<double>(classes.defaultSoilMoisture));
+        moistureInfo.Add("outOfRangeFallbackPixels", static_cast<GInt64>(outOfRange));
+        moistureInfo.Add("modelMin", kSoilMoistureMin);
+        moistureInfo.Add("modelMax", kSoilMoistureMax);
+        moistureInfo.Add("modelClippedPixels", static_cast<GInt64>(clipped));
     }
 
     // 步骤 5：光谱准备。统计用到的地类 → 参考太阳光谱与光学波段权重 → PROSPECT 叶片光谱（按地类并行）
@@ -1472,6 +1493,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
         info.Add("width", grid.width);
         info.Add("height", grid.height);
         summary.Add("grid", info);
+        summary.Add("soilMoistureInput", moistureInfo);
         result.Add("target", target);
         result.Add("method", "canopy-reflectance");
         counts.Add("retrievedPixels", static_cast<GInt64>(good));
@@ -1547,7 +1569,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                  (config.assimilation.enabled() || config.outputEcoFluxes) ? 0
                                      : options.backend == stream_engine::Backend::Gpu ? 2
                                      : options.backend == stream_engine::Backend::Auto ? 1 : 0,
-                                 soilEmissivityRaster.empty() ? nullptr : &soilEmissivityRaster,
+                                 soilDryField,
                                  groundAlbedo.level.empty() ? nullptr : &groundAlbedo}, components);
         if (ebProducts.convergenceStatus == stream_engine::EnergyConvergence::Aborted) {
             writePixelEbAbortedReport(config, ebProducts);
@@ -1755,7 +1777,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                      skyAirTemperature.empty() ? nullptr : &skyAirTemperature,  // 2026-12-09 决定 #5
                                      structuredClasses.empty() ? nullptr : &canopyStructures,
                                      rowTables.empty() ? nullptr : &rowTables,
-                                     coneClasses.empty() ? nullptr : &coneTerrains};
+                                     coneClasses.empty() ? nullptr : &coneTerrains, soilDryField};
         // 2026-12-01 健壮优先：反演整段失败（观测读不到、波段数不符等）不中止整次运行，按“未反演”继续输出背景/正向结果，
         // 并在 warnings 与 inversion.skipped 里标注。
         // Robust-first: a failing retrieval stage is skipped (background / forward products are still written) and flagged.
@@ -1805,7 +1827,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                         structuredClasses.empty() ? nullptr : &canopyStructures,
                                         rowTables.empty() ? nullptr : &rowTables,
                                         coneClasses.empty() ? nullptr : &coneTerrains,
-                                        groundAlbedo.level.empty() ? nullptr : &groundAlbedo};
+                                        groundAlbedo.level.empty() ? nullptr : &groundAlbedo, soilDryField};
         // 2026-12-01 健壮优先：同化整段失败（观测文件缺失/波段数不符/协方差栅格有误等）不中止整次运行，
         // 退回背景场正向模拟并输出，在 warnings 与 assimilation.skipped 里标注；runMode 记为 simulation。
         // Robust-first: a failing assimilation stage falls back to the background simulation, flagged as skipped.
@@ -2073,18 +2095,14 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     const int tileRows = rowCount > 0 ? 1 + (rowCount - 1) / rowsPerTile : 0;
     const int tileColumns = columnCount > 0 ? 1 + (columnCount - 1) / columnsPerTile : 0;
     const long long tileCount = static_cast<long long>(tileRows) * tileColumns;
-    const auto processTile = [&](long long tile, bool useGpu) -> TileCounts {
+    // GPU 路径在这里生成逐像元几何、光谱索引和温度记录；不走 GPU 的波段直接按像元完成传输与观测。
+    const auto populateTile = [&](int rowStart, int rowEnd, int columnStart, int columnEnd, bool useGpu,
+                                  std::vector<PixelGpuRecord>& gpuRecords, std::vector<PixelGpuUrbanRecord>& gpuUrban) -> TileCounts {
         long long invalidInput = 0, invalidType = 0, waterPixels = 0, nightPixels = 0, opticalPixels = 0, thermalPixels = 0,
                   thermalFailed = 0, microwavePixels = 0, microwaveFailed = 0, microwaveAngleExceed = 0,
                   radarPixels = 0, radarFailed = 0, radarAngleExceed = 0,
                   solarFailed = 0, structuredPixels = 0, urbanPixels = 0, urbanInvalid = 0, conePixels = 0;
-        const int rowStart = startRow + static_cast<int>(tile / tileColumns) * rowsPerTile;
-        const int columnStart = startColumn + static_cast<int>(tile % tileColumns) * columnsPerTile;
-        const int rowEnd = rowStart + std::min(rowsPerTile, endRow - rowStart);
-        const int columnEnd = columnStart + std::min(columnsPerTile, endColumn - columnStart);
         const std::size_t tileWidth = columnEnd - columnStart;
-        std::vector<PixelGpuRecord> gpuRecords(useGpu ? tileWidth * (rowEnd - rowStart) : 0);
-        std::vector<PixelGpuUrbanRecord> gpuUrban(useGpu && !urbanClasses.empty() ? gpuRecords.size() : 0);
         #pragma omp parallel for schedule(dynamic, 4) reduction(+:invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed, microwavePixels, microwaveFailed, microwaveAngleExceed, radarPixels, radarFailed, radarAngleExceed, solarFailed, structuredPixels, urbanPixels, urbanInvalid, conePixels)
         for (int row = rowStart; row < rowEnd; ++row) {
             if (errorsImaging.failed()) continue;
@@ -2309,34 +2327,37 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                                                   (*terrainFields.slope)[pixel], (*terrainFields.aspect)[pixel], diffuse, sza < 90.0)
                                     : pxd::px_opticalPrepare(leafArea, entry->canopy.hotspot, sza, saa, view, viewAzimuth, diffuse, sza < 90.0);
                             }
-                            for (size_t band = 0; band < config.opticalBands.size(); ++band) {
-                                const double ground = albedoBands ? (*albedoBands)[band]
-                                    : hasClassSpectrum ? classGroundBandReflectance[code][band]
-                                    : (entry->groundKind == GroundKind::Flat ? static_cast<double>(entry->groundReflectance)
-                                                                             : soilBandReflectance[moistureStep(moisture)][band]);
-                                if (isWater) {
-                                    optical[band][pixel] = static_cast<float>(ground);
-                                    continue;
-                                }
-                                // 叶片透射率上限取 1 − 反射率，保证叶片吸收率非负。
-                                const double lr = (*leafRPtr)[band], lt = std::min((*leafTPtr)[band], 1.0 - lr);
-                                optical[band][pixel] = static_cast<float>(urban
-                                    ? urbanReflectance(building, urbanCanopy,
-                                                       // 2026-12-15：屋顶 / 墙面未手填时取内置物理光谱的波段值。
-                                                       UrbanSpec::at(urban->roofReflectance, band, config.opticalBands.size(), urbanRoofBands, 0.2),
-                                                       UrbanSpec::at(urban->wallReflectance, band, config.opticalBands.size(), urbanWallBands, 0.25),
-                                                       UrbanSpec::at(urban->streetReflectance, band, config.opticalBands.size(), ground),
-                                                       lr, lt, view, viewAzimuth, sza, saa, diffuse, sza < 90.0, urbanExchange)
-                                    : terrainOptical
-                                    ? (!opticalVisible ? std::numeric_limits<double>::quiet_NaN()
-                                       : cone ? coneSceneReflectance(opticalScene, leafArea, lr, lt, ground, diffuse, sza < 90.0)
-                                              : structuredTerrainReflectance(opticalScene, leafArea, lr, lt, ground, diffuse, sza < 90.0))
-                                    : structure
-                                    ? structuredReflectance(*structure, structureNodes, leafArea, entry->canopy.hotspot, lr, lt,
-                                                            ground, view, viewAzimuth, sza, saa, diffuse, sza < 90.0)
-                                    : (!homPre.facing ? std::numeric_limits<double>::quiet_NaN()
-                                                      : pxd::px_opticalBand(homPre, lr, lt, ground)));
-                            }
+                            physical_flow::forBands(config.opticalBands.size(), [&](size_t band) {
+                                double ground, lr = 0.0, lt = 0.0, reflectance;
+                                const auto prepareBand = [&] {
+                                    ground = albedoBands ? (*albedoBands)[band]
+                                        : hasClassSpectrum ? classGroundBandReflectance[code][band]
+                                        : (entry->groundKind == GroundKind::Flat ? static_cast<double>(entry->groundReflectance)
+                                                                                 : soilBandReflectance[moistureStep(moisture)][band]);
+                                    if (!isWater) {
+                                        lr = (*leafRPtr)[band];
+                                        lt = std::min((*leafTPtr)[band], 1.0 - lr);
+                                    }
+                                };
+                                const auto transport = [&] {
+                                    reflectance = isWater ? ground : urban
+                                        ? urbanReflectance(building, urbanCanopy,
+                                                           UrbanSpec::at(urban->roofReflectance, band, config.opticalBands.size(), urbanRoofBands, 0.2),
+                                                           UrbanSpec::at(urban->wallReflectance, band, config.opticalBands.size(), urbanWallBands, 0.25),
+                                                           UrbanSpec::at(urban->streetReflectance, band, config.opticalBands.size(), ground),
+                                                           lr, lt, view, viewAzimuth, sza, saa, diffuse, sza < 90.0, urbanExchange)
+                                        : terrainOptical
+                                        ? (!opticalVisible ? std::numeric_limits<double>::quiet_NaN()
+                                           : cone ? coneSceneReflectance(opticalScene, leafArea, lr, lt, ground, diffuse, sza < 90.0)
+                                                  : structuredTerrainReflectance(opticalScene, leafArea, lr, lt, ground, diffuse, sza < 90.0))
+                                        : structure
+                                        ? structuredReflectance(*structure, structureNodes, leafArea, entry->canopy.hotspot, lr, lt,
+                                                                ground, view, viewAzimuth, sza, saa, diffuse, sza < 90.0)
+                                        : (!homPre.facing ? std::numeric_limits<double>::quiet_NaN()
+                                                          : pxd::px_opticalBand(homPre, lr, lt, ground));
+                                };
+                                physical_flow::runTransfer(prepareBand, transport, [&] { optical[band][pixel] = static_cast<float>(reflectance); });
+                            });
                             // 2026-12-15：坡面背向传感器（!facing）或地形不可见的像元光学为 NaN，不计入有效光学像元。
                             if (config.opticalBands.empty() || std::isfinite(optical[0][pixel])) ++opticalPixels;
                         } catch (const std::exception&) { for (auto& band : optical) band[pixel] = kNaN; ++invalidInput; }
@@ -2362,7 +2383,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                             const double wind = waterWindAt(config.microwaveWaterWindGiven, config.microwaveWaterWindMs);
                             const auto atmSample = [&](size_t b) { return mwAtmosphere[b].at(viewZenith); };
                             bool okAll = true;
-                            for (size_t b = 0; b < config.microwaveBands.size(); ++b) {
+                            physical_flow::forBands(config.microwaveBands.size(), [&](size_t b) {
                                 const auto r = microwaveWaterForward(ts, viewZenith, config.microwaveBands[b].frequencyGHz,
                                                                      wind, config.microwaveWaterSalinityPsu);
                                 if (r.ok) {
@@ -2380,7 +2401,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                     mwEmissivity[2 * b][pixel] = mwEmissivity[2 * b + 1][pixel] = kNaN;
                                     okAll = false;
                                 }
-                            }
+                            });
                             if (okAll) ++microwavePixels; else ++microwaveFailed;
                         }
                     } else {
@@ -2394,7 +2415,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         const double pixelCorr = !mwCorrRaster.empty() && std::isfinite(mwCorrRaster[pixel])
                             ? static_cast<double>(mwCorrRaster[pixel]) : std::numeric_limits<double>::quiet_NaN();
                         bool okAll = true;
-                        for (size_t b = 0; b < config.microwaveBands.size(); ++b) {
+                        physical_flow::forBands(config.microwaveBands.size(), [&](size_t b) {
                             const auto& mb = config.microwaveBands[b];
                             const double clay = mb.clayOverride ? mb.clayFraction : (std::isfinite(pixelClay) ? pixelClay : mb.clayFraction);
                             const double rms = mb.rmsOverride ? mb.roughnessRmsMm : (std::isfinite(pixelRms) ? pixelRms : mb.roughnessRmsMm);
@@ -2418,7 +2439,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                 mwEmissivity[2 * b][pixel] = mwEmissivity[2 * b + 1][pixel] = kNaN;
                                 okAll = false;
                             }
-                        }
+                        });
                         if (okAll) ++microwavePixels; else ++microwaveFailed;
                     }
                 }
@@ -2459,7 +2480,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                             if (std::isfinite(t) && t >= 250.0 && t <= 350.0) waterTempK = t;
                         }
                         bool okAll = true;
-                        for (size_t b = 0; b < config.radarBands.size(); ++b) {
+                        physical_flow::forBands(config.radarBands.size(), [&](size_t b) {
                             const auto& rb = config.radarBands[b];
                             const double rms = rb.rmsOverride ? rb.roughnessRmsMm
                                 : (std::isfinite(pixelRms) ? pixelRms : rb.roughnessRmsMm);
@@ -2502,7 +2523,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                                 sarBackscatterDb[3 * b + 2][pixel] = kNaN;
                                 okAll = false;
                             }
-                        }
+                        });
                         if (okAll) ++radarPixels; else ++radarFailed;
                     }
                 }
@@ -2516,28 +2537,34 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         record->skyT = static_cast<float>(skyTemperatureAt(pixel, viewZenith));
                         continue;
                     }
+                    // CPU：四组分和城市共用观测提交。求值失败不读取未完成的波段，仍按原约定清空该像元。
+                    std::vector<double> bandBrightness, bandSurface;
+                    const auto publishThermal = [&](bool ok) {
+                        physical_flow::forBands(config.thermalBands.size(), [&](size_t band) {
+                            brightness[band][pixel] = ok ? static_cast<float>(bandBrightness[band]) : kNaN;
+                            surfaceTemperature[band][pixel] = ok ? static_cast<float>(bandSurface[band]) : kNaN;
+                        });
+                    };
                     if (urban) {
                         // 城市（T4）：8 组分有效发射率（physics/urban）+ 反射天空，CPU 合成；太阳在地平线以下时光照并入阴影。
-                        const double leafE = std::clamp(1.0 - entry->leaf.reflTir - entry->leaf.transTir, 0.01, 1.0);
-                        const double streetE = urban->streetEmissivity > 0.0 ? urban->streetEmissivity
-                                                                             : std::clamp(static_cast<double>(entry->ground.emissivity), 0.01, 1.0);
-                        auto weights = urbanThermalWeights(building, urbanCanopy, leafE, streetE, urban->wallEmissivity,
-                                                           urban->roofEmissivity, viewZenith, viewAzimuth, std::min(sza, 89.0), saa,
-                                                           urbanExchange);
-                        if (!(sza < 90.0))
-                            for (int k = 0; k < 8; k += 2) { weights[k + 1] += weights[k]; weights[k] = 0.0; }
-                        const double skyT = skyTemperatureAt(pixel, viewZenith);  // 2026-12-09 决定 #5（isotropic 时与原来逐位相同）
-                        std::vector<double> bandBrightness, bandSurface;
-                        if (urbanThermalPixel(weights, urbanTemperatures, thermalWavelengths, skyT, bandBrightness, bandSurface)) {
-                            for (size_t band = 0; band < config.thermalBands.size(); ++band) {
-                                brightness[band][pixel] = static_cast<float>(bandBrightness[band]);
-                                surfaceTemperature[band][pixel] = static_cast<float>(bandSurface[band]);
-                            }
-                            ++thermalPixels;
-                        } else {
-                            for (size_t band = 0; band < config.thermalBands.size(); ++band) brightness[band][pixel] = surfaceTemperature[band][pixel] = kNaN;
-                            ++thermalFailed;
-                        }
+                        std::array<double, 8> weights{};
+                        const bool ok = physical_flow::runTransfer(
+                            [&] {
+                                const double leafE = std::clamp(1.0 - entry->leaf.reflTir - entry->leaf.transTir, 0.01, 1.0);
+                                const double streetE = urban->streetEmissivity > 0.0 ? urban->streetEmissivity
+                                    : std::clamp(static_cast<double>(entry->ground.emissivity), 0.01, 1.0);
+                                weights = urbanThermalWeights(building, urbanCanopy, leafE, streetE, urban->wallEmissivity,
+                                                              urban->roofEmissivity, viewZenith, viewAzimuth, std::min(sza, 89.0), saa, urbanExchange);
+                                if (!(sza < 90.0))
+                                    for (int k = 0; k < 8; k += 2) { weights[k + 1] += weights[k]; weights[k] = 0.0; }
+                            },
+                            [&] {
+                                const double skyT = skyTemperatureAt(pixel, viewZenith);
+                                return urbanThermalPixel(weights, urbanTemperatures, thermalWavelengths, skyT, bandBrightness, bandSurface);
+                            },
+                            [&] { publishThermal(true); });
+                        if (ok) ++thermalPixels;
+                        else { publishThermal(false); ++thermalFailed; }
                         continue;
                     }
                     // Shared observation operator (app/thermal_view.cpp): the assimilation evaluates exactly this code on
@@ -2555,36 +2582,34 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                         record->moisture = static_cast<float>(pixelMoisture);
                         record->skyT = static_cast<float>(skyTemperatureAt(pixel, viewZenith));
                         // 2026-12-20：逐像元土壤干端发射率（NaN = 地类值；pixel_imaging.comp 用 reserved 字段）。
-                        record->reserved = static_cast<float>(pixelSoilEmissivityAt(pixel));
+                        record->reserved = static_cast<float>(pixelSoilDryAt(soilDryField, pixel));
                         for (int k = 0; k < 4; ++k) record->t[k] = static_cast<float>(temperatures[k]);
                         continue;
                     }
                     ThermalScene scene;
                     if (!thermalSceneAt(terrainFields, pixel, sza, saa, viewZenith, viewAzimuth, scene)) { ++thermalFailed; continue; }
-                    setThermalMaterial(scene, config, *entry, soilEmissivityTables, code, pixelSoilEmissivityAt(pixel));
-                    if (structure) {
-                        scene.structure = structure;
-                        scene.structureNodes = &structureNodes;
-                    }
-                    if (cone) {
-                        scene.structure = coneStructure;
-                        scene.structureNodes = nullptr;
-                        scene.cones = cone;
-                        scene.rowTable = coneTable;
-                    }
-                    scene.skyTemperature = skyTemperatureAt(pixel, viewZenith);  // 2026-12-09 决定 #5（isotropic 时与原来逐位相同）
-                    std::vector<double> bandBrightness, bandSurface;
-                    if (thermalPixel<double>(scene, temperatures, static_cast<double>(leafArea), pixelMoisture, thermalWavelengths,
-                                             bandBrightness, bandSurface)) {
-                        for (size_t band = 0; band < config.thermalBands.size(); ++band) {
-                            brightness[band][pixel] = static_cast<float>(bandBrightness[band]);
-                            surfaceTemperature[band][pixel] = static_cast<float>(bandSurface[band]);
-                        }
-                        ++thermalPixels;
-                    } else {
-                        for (size_t band = 0; band < config.thermalBands.size(); ++band) brightness[band][pixel] = surfaceTemperature[band][pixel] = kNaN;
-                        ++thermalFailed;
-                    }
+                    const bool ok = physical_flow::runTransfer(
+                        [&] {
+                            setThermalMaterial(scene, config, *entry, soilEmissivityTables, code, pixelSoilDryAt(soilDryField, pixel));
+                            if (structure) {
+                                scene.structure = structure;
+                                scene.structureNodes = &structureNodes;
+                            }
+                            if (cone) {
+                                scene.structure = coneStructure;
+                                scene.structureNodes = nullptr;
+                                scene.cones = cone;
+                                scene.rowTable = coneTable;
+                            }
+                            scene.skyTemperature = skyTemperatureAt(pixel, viewZenith);
+                        },
+                        [&] {
+                            return thermalPixel<double>(scene, temperatures, static_cast<double>(leafArea), pixelMoisture, thermalWavelengths,
+                                                        bandBrightness, bandSurface);
+                        },
+                        [&] { publishThermal(true); });
+                    if (ok) ++thermalPixels;
+                    else { publishThermal(false); ++thermalFailed; }
                 }
                 } catch (...) {
                     // 2026-12-01 健壮优先：单个像元成像抛异常只让该像元的光学/热红外值为空，其余像元照常成像。
@@ -2610,20 +2635,13 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             } catch (...) { errorsImaging.capture(); }
         }
         errorsImaging.rethrow("逐像元成像");
-        TileCounts counts{invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed,
-                          microwavePixels, microwaveFailed, microwaveAngleExceed,
-                          radarPixels, radarFailed, radarAngleExceed,
-                          solarFailed, structuredPixels, urbanPixels, urbanInvalid, conePixels, 0};
-        if (!useGpu) return counts;
-        // GPU：一次 dispatch 算完本分块的全部记录，再按状态写回影像并计数。失败抛 GpuTileFailure（调用方用 CPU 重做本分块）。
-        PixelGpuOutput result;
-        try {
-            const auto renderStart = std::chrono::steady_clock::now();
-            gpuImaging->render(gpuRecords, gpuUrban, result);
-            gpuRenderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - renderStart).count();
-        } catch (const std::exception& error) {
-            throw GpuTileFailure(error.what());
-        }
+        return {invalidInput, invalidType, waterPixels, nightPixels, opticalPixels, thermalPixels, thermalFailed,
+                microwavePixels, microwaveFailed, microwaveAngleExceed,
+                radarPixels, radarFailed, radarAngleExceed,
+                solarFailed, structuredPixels, urbanPixels, urbanInvalid, conePixels, 0};
+    };
+    const auto observeGpuTile = [&](int rowStart, int columnStart, size_t tileWidth, const std::vector<PixelGpuRecord>& gpuRecords,
+                                    const PixelGpuOutput& result, TileCounts& counts) {
         const size_t records = gpuRecords.size();
         for (size_t i = 0; i < records; ++i) {
             const std::uint32_t flags = gpuRecords[i].flags & 3u;  // bit3（结构化冠层）只是 GPU 内部的分支标志
@@ -2631,16 +2649,16 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
             ++counts.gpuPixels;
             const size_t pixel = static_cast<size_t>(rowStart + i / tileWidth) * grid.width + columnStart + i % tileWidth;
             if (flags & 1u) {
-                for (size_t band = 0; band < optical.size(); ++band) optical[band][pixel] = result.optical[band * records + i];
+                physical_flow::forBands(optical.size(), [&](size_t band) { optical[band][pixel] = result.optical[band * records + i]; });
                 // 2026-12-15：记录时已计入 opticalPixels；坡面背向传感器（!facing）的像元 GPU 结果为 NaN，事后扣除（与 CPU 口径一致）。
                 if (!optical.empty() && !std::isfinite(optical[0][pixel]) && counts.opticalPixels > 0) --counts.opticalPixels;
             }
             if (flags & 2u) {
                 if (result.status[i] & 2u) {
-                    for (size_t band = 0; band < brightness.size(); ++band) {
+                    physical_flow::forBands(brightness.size(), [&](size_t band) {
                         brightness[band][pixel] = result.brightness[band * records + i];
                         surfaceTemperature[band][pixel] = result.surface[band * records + i];
-                    }
+                    });
                     ++counts.thermalPixels;
                 } else {
                     for (size_t band = 0; band < brightness.size(); ++band) brightness[band][pixel] = surfaceTemperature[band][pixel] = kNaN;
@@ -2648,6 +2666,32 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
                 }
             }
         }
+    };
+    const auto processTile = [&](long long tile, bool useGpu) -> TileCounts {
+        const int rowStart = startRow + static_cast<int>(tile / tileColumns) * rowsPerTile;
+        const int columnStart = startColumn + static_cast<int>(tile % tileColumns) * columnsPerTile;
+        const int rowEnd = rowStart + std::min(rowsPerTile, endRow - rowStart);
+        const int columnEnd = columnStart + std::min(columnsPerTile, endColumn - columnStart);
+        const std::size_t tileWidth = columnEnd - columnStart;
+        std::vector<PixelGpuRecord> gpuRecords(useGpu ? tileWidth * (rowEnd - rowStart) : 0);
+        std::vector<PixelGpuUrbanRecord> gpuUrban(useGpu && !urbanClasses.empty() ? gpuRecords.size() : 0);
+        if (!useGpu) return populateTile(rowStart, rowEnd, columnStart, columnEnd, false, gpuRecords, gpuUrban);
+
+        // GPU 传输失败时不发布记录或归并计数，调用方改用 CPU 重做本分块。
+        TileCounts counts;
+        PixelGpuOutput result;
+        physical_flow::runTransfer(
+            [&] { counts = populateTile(rowStart, rowEnd, columnStart, columnEnd, true, gpuRecords, gpuUrban); },
+            [&] {
+                try {
+                    const auto renderStart = std::chrono::steady_clock::now();
+                    gpuImaging->render(gpuRecords, gpuUrban, result);
+                    gpuRenderSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - renderStart).count();
+                } catch (const std::exception& error) {
+                    throw GpuTileFailure(error.what());
+                }
+            },
+            [&] { observeGpuTile(rowStart, columnStart, tileWidth, gpuRecords, result, counts); });
         return counts;
     };
     const auto imagingStart = std::chrono::steady_clock::now();
@@ -2762,6 +2806,7 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
     counts.Add("solarFailedPixels", static_cast<GInt64>(solarFailed));
     counts.Add("thermalFailedPixels", static_cast<GInt64>(thermalFailed));
     summary.Add("counts", counts);
+    summary.Add("soilMoistureInput", moistureInfo);
     summary.Add("vegetationParameters", vegetationSummary);
     CPLJSONObject temperatureInfo;
     temperatureInfo.Add("mode", eb ? "eb" : "rt");

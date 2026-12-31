@@ -26,6 +26,7 @@ from streamjax.storage.history import roll_soil_history
 from streamjax.storage.soil import SoilThermalProps, StreamHistory, column, inertia, ratio, thermal_props
 
 
+# 汇集冠层结构、土壤水分、发射率和叶片参数。
 class StreamSurface(NamedTuple):
     lai: float
     height: float
@@ -77,6 +78,7 @@ class StreamForcing(NamedTuple):
     dt: float
 
 
+# 按状态记录短波吸收、叶片 PAR 与受光面积。
 class StreamShortwave(NamedTuple):
     absorbed: jnp.ndarray
     par_leaf: jnp.ndarray
@@ -106,6 +108,7 @@ class StreamState(NamedTuple):
     soil_shade: StreamHistory
 
 
+# 汇总像元能量通量、稳定度和阵风偏差及迭代诊断。
 class StreamDiagnostics(NamedTuple):
     net_radiation: jnp.ndarray
     sensible: jnp.ndarray
@@ -125,11 +128,13 @@ class StreamDiagnostics(NamedTuple):
     melt_limited: jnp.ndarray
 
 
+# 将可延续的状态与当步诊断分开保存。
 class StreamNode(NamedTuple):
     state: StreamState
     diagnostics: StreamDiagnostics
 
 
+# 记录能量各项、融化前后残差和阻抗等求解中间量。
 class StreamTerms(NamedTuple):
     net_radiation: jnp.ndarray
     sensible: jnp.ndarray
@@ -146,6 +151,7 @@ class StreamTerms(NamedTuple):
     ground_slope: jnp.ndarray
 
 
+# 前两项填入向阳与背阴土壤量，叶片位置补零。
 def _pack_soil(sun, shade):
     return jnp.stack((sun, shade, jnp.zeros_like(sun), jnp.zeros_like(shade)))
 
@@ -155,6 +161,7 @@ def _most(s):
     return _stability(s["method.stabilityCorrection"], where="STREAM ") == "true"
 
 
+# 生成局地评价函数，并给出权重、活动标记和土柱共享状态。
 def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=False):
     lai = jnp.maximum(surface.lai, 0.0)
     leaves = lai > 0.0
@@ -190,6 +197,7 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=
     weights = jnp.stack((soil_sun, 1.0 - soil_sun, sunny_leaf, shaded_leaf))
     active = jnp.stack((True, True, leaves, leaves))
 
+    # 评价各分量能量收支、融化修正及气动目标。
     def evaluate(temperature, inverse_l, scene_sensible):
         aero = canopy(surface.reference_height, forcing.wind, surface.height, lai, surface.leaf_width, inverse_l,
                       variant="st", gust_speed=gust(scene_sensible, density, forcing.temperature, settings=s),
@@ -240,16 +248,19 @@ def _problem(state, surface, forcing, shortwave, s, frozen_profile=False, exact=
     return evaluate, weights, active, density, shared_column
 
 
+# 按四分量面积权重合成像元量。
 def _weight(values, weights):
     return weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2] + weights[3] * values[3]
 
 
+# 将四个分量温度、逆长度和阵风通量组成六维坐标。
 class _Coordinates(NamedTuple):
     temperature: jnp.ndarray
     inverse_l: jnp.ndarray
     gust_flux: jnp.ndarray
 
 
+# 保存迭代位置、松弛历史、括区、快照及最优评分。
 class _Iteration(NamedTuple):
     x: _Coordinates
     count: jnp.ndarray
@@ -265,6 +276,7 @@ class _Iteration(NamedTuple):
     best_score: jnp.ndarray
 
 
+# 将分量通量加权到像元尺度并附加收敛信息。
 def _diagnostics(x, terms, weights, count, bracket, s):
     balance = jnp.max(jnp.abs(terms.residual))
     stability = jnp.abs(x.inverse_l - terms.target)
@@ -278,10 +290,12 @@ def _diagnostics(x, terms, weights, count, bracket, s):
                              jnp.asarray(False), stable, jnp.any(terms.melt > 0.0))
 
 
+# 组合绝对容差与随稳定度目标缩放的相对容差。
 def _stability_tol(target, s):
     return s["tol.stability_abs"] + s["tol.stability_rel"] * jnp.abs(target)
 
 
+# 取能量、阵风和稳定度三项中最差的评分，无效解记为无穷。
 def _estimate_score(x, terms, active, s):
     finite = jnp.isfinite(x.temperature)
     for flux in (terms.net_radiation, terms.sensible, terms.latent, terms.ground, terms.residual, terms.melt):
@@ -295,6 +309,7 @@ def _estimate_score(x, terms, active, s):
     return jnp.where(valid, jnp.maximum(energy, jnp.maximum(gust_score, stability)), jnp.inf)
 
 
+# 仅更新活动分量，再应用地表温度上限。
 def _updated_temperature(x, terms, surface, forcing, active, density, s):
     eps = jnp.stack((surface.soil_emissivity, surface.soil_emissivity, surface.leaf_emissivity, surface.leaf_emissivity))
     leaf_faces = 2.0 * jnp.maximum(surface.lai, 0.0)
@@ -312,6 +327,7 @@ def _updated_temperature(x, terms, surface, forcing, active, density, s):
     return limit_temperature(jnp.where(active, temperature, x.temperature), surface.temperature_cap)
 
 
+# 按引擎迭代流程选出最终坐标并返回诊断与有效性。
 def _engine_root(evaluate, initial, surface, forcing, weights, active, density, bracket_fallback, s):
     max_iterations = max(1, s["control.max_iterations"])
     bracket_budget = max_iterations * s["control.bracket_budget_factor"]
@@ -319,9 +335,11 @@ def _engine_root(evaluate, initial, surface, forcing, weights, active, density, 
     bracket_enabled = bracket_fallback & s["control.bracket_fallback"]
     inverse_limit = s["limit.inverse_obukhov_max"]
 
+    # 检查停止标志，进入括区搜索时允许追加迭代预算。
     def unfinished(it):
         return (it.count < jnp.where(it.bracket, max_iterations + bracket_budget, max_iterations)) & ~it.done
 
+    # 更新坐标和括区，同时维护快照与当前最佳结果。
     def step(it):
         x = it.x
         terms = evaluate(*x)
@@ -363,6 +381,7 @@ def _engine_root(evaluate, initial, surface, forcing, weights, active, density, 
                       jnp.asarray(0), initial, jnp.asarray(jnp.inf))
     stop = lax.while_loop(unfinished, step, warm)
 
+    # 重新评价候选，非有限评分不得标记收敛。
     def diagnose(x):
         terms = evaluate(*x)
         score = _estimate_score(x, terms, active, s)
@@ -371,6 +390,7 @@ def _engine_root(evaluate, initial, surface, forcing, weights, active, density, 
 
     final = diagnose(stop.x)
     if bracket_fallback is not False:
+        # 必要时回退至保存的快照而非使用当前解。
         def select_snapshot(found):
             snapshot = diagnose(stop.snapshot)
             restore = snapshot[1].converged | (snapshot[2] < found[2])
@@ -391,20 +411,25 @@ def _engine_root(evaluate, initial, surface, forcing, weights, active, density, 
     return x, d, valid
 
 
+# 用同一条件逐字段选择整套求解坐标。
 def _choose_coordinates(select_left, left, right):
     return _Coordinates(*(jnp.where(select_left, a, b) for a, b in zip(left, right)))
 
 
+# 将六维向量拆回四温度、逆长度和阵风通量。
 def _from_vector(u):
     return _Coordinates(u[:4], u[4], u[5])
 
 
+# 提供完整耦合方程和独立温度平衡方程。
 def _equilibrium(evaluate, initial_t, cap, active):
+    # 活动分量使用受限能量式，其余分量锚定在初温。
     def balance(temperature, terms):
         # With a positive cap, R >= 0 is allowed at the melting point.
         capped = jnp.where(cap > 0.0, jnp.minimum(terms.raw_residual, cap - temperature), terms.raw_residual)
         return jnp.where(active, capped, initial_t - temperature)
 
+    # 拼接温度平衡、稳定度和阵风通量约束。
     def joint(u):
         x = _from_vector(u)
         terms = evaluate(*x)
@@ -413,6 +438,7 @@ def _equilibrium(evaluate, initial_t, cap, active):
     return joint, balance
 
 
+# 返回精确根并分别标记数值收敛与隐式导数有效性。
 def _exact_root(state, surface, forcing, shortwave, evaluate, initial, weights, active, density, frozen, s):
     warm, _, _ = _engine_root(evaluate, initial, surface, forcing, weights, active, density, False, s)
     scale = jnp.asarray((s["tol.energy_residual"],) * 4 + (s["tol.stability_abs"], s["tol.gust_residual"]))
@@ -440,6 +466,7 @@ def _exact_root(state, surface, forcing, shortwave, evaluate, initial, weights, 
     if frozen:
         evaluate_frozen, _, _, _, _ = _problem(state, surface, forcing, shortwave, s, frozen_profile=True, exact=True)
 
+        # 固定稳定度及阵风坐标后只求温度平衡。
         def temperature_equations(t):
             return balance(t, evaluate_frozen(t, point.inverse_l, point.gust_flux))
 

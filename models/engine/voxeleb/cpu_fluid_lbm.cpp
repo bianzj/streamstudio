@@ -1,3 +1,5 @@
+// VoxelEB CPU D3Q19 流场：以双缓冲推进粒子分布、风速和温湿烟标量，供地表交换与栅格输出采样。
+
 #include "cpu_fluid_lbm.h"
 
 #include "../shared/compute/cpu_executor.h"
@@ -18,17 +20,20 @@ constexpr std::array<FluidIndex, 19> directions{{
 constexpr std::array<int, 19> opposite{0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17};
 constexpr float boundarySpeedEpsilon = 1.0e-5f;
 
+// 允许整数格子方向与浮点速度混合求三维内积。
 template <typename A, typename B>
 float dot(const std::array<A, 3>& a, const std::array<B, 3>& b)
 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+// 统一缩放三个分量，保持方向间的比例。
 FluidVector scaled(const FluidVector& vector, float scale)
 {
     return {vector[0] * scale, vector[1] * scale, vector[2] * scale};
 }
 
+// 按向量模长限幅；非有限模长按零向量处理。
 FluidVector limited(FluidVector vector, float limit)
 {
     const float squared = dot(vector, vector);
@@ -39,34 +44,40 @@ FluidVector limited(FluidVector vector, float limit)
     return speed > limit ? scaled(vector, static_cast<float>(limit / speed)) : vector;
 }
 
+// 依次区分静止、轴向和对角方向的 D3Q19 权重。
 float weight(int direction)
 {
     return direction == 0 ? 1.0f / 3.0f : direction < 7 ? 1.0f / 18.0f : 1.0f / 36.0f;
 }
 
+// 由密度与格子速度的二阶展开求指定方向的平衡分布。
 float equilibrium(int direction, float density, const FluidVector& velocity)
 {
     const float cosVelocity = dot(directions[direction], velocity);
     return weight(direction) * density * (1.0f + 3.0f * cosVelocity + 4.5f * cosVelocity * cosVelocity - 1.5f * dot(velocity, velocity));
 }
 
+// 三轴均须落在从零开始的半开区间内。
 bool inside(const FluidIndex& dimensions, const FluidIndex& index)
 {
     return index[0] >= 0 && index[0] < dimensions[0] && index[1] >= 0 && index[1] < dimensions[1] &&
         index[2] >= 0 && index[2] < dimensions[2];
 }
 
+// 将格点展平为 x 最快、z 次之、y 分层的连续索引。
 std::size_t linear(const FluidIndex& dimensions, const FluidIndex& index)
 {
     return index[0] + static_cast<std::size_t>(dimensions[0]) * (index[2] + static_cast<std::size_t>(dimensions[2]) * index[1]);
 }
 
+// 将线性下标拆回 x、y、z 坐标，与 linear 的布局互逆。
 FluidIndex discrete(const FluidIndex& dimensions, std::size_t index)
 {
     const std::size_t layer = static_cast<std::size_t>(dimensions[0]) * dimensions[2];
     return {static_cast<int>(index % dimensions[0]), static_cast<int>(index / layer), static_cast<int>((index % layer) / dimensions[0])};
 }
 
+// 按边界格或越界格求水平外法线，角点合成后限为单位长度。
 FluidVector normal(const FluidIndex& dimensions, const FluidIndex& index, bool outside)
 {
     FluidVector result{};
@@ -77,6 +88,7 @@ FluidVector normal(const FluidIndex& dimensions, const FluidIndex& index, bool o
     return limited(result, 1.0f);
 }
 
+// 校验逐层背景场、格距、时间步和速度限制，拒绝无效物理参数。
 void validateParameters(const FluidIndex& dimensions, const FluidParametersCpu& p,
                         const std::vector<FluidScalars>& backgroundByHeight)
 {
@@ -98,6 +110,7 @@ void validateParameters(const FluidIndex& dimensions, const FluidParametersCpu& 
     }
 }
 
+// 对邻格做三线性插值；可排除固体后重新归一，无有效权重时返回零向量。
 template <typename Read>
 FluidVector interpolate(const FluidIndex& dimensions, const std::vector<FluidCellBoundary>& boundaries,
                         const FluidVector& position, bool excludeSolids, Read&& read)
@@ -129,6 +142,7 @@ FluidVector interpolate(const FluidIndex& dimensions, const std::vector<FluidCel
     return total > 1.0e-6f ? scaled(result, 1.0f / total) : FluidVector{};
 }
 
+// 用受光和背阴面均温耦合地表；缺失引用或温度越界时取备用值。
 float surfaceTemperature(const FluidCellBoundary& boundary, const std::vector<std::array<float, 2>>& surfaces, float fallback)
 {
     if (boundary.surfaceIndex < 0 || static_cast<std::size_t>(boundary.surfaceIndex) >= surfaces.size()) return fallback;
@@ -139,6 +153,7 @@ float surfaceTemperature(const FluidCellBoundary& boundary, const std::vector<st
 
 } // namespace
 
+// 检查格网与边界尺寸，由分层背景和初始风场建立平衡分布。
 CpuFluidLattice::CpuFluidLattice(FluidIndex dimensions, std::vector<FluidCellBoundary> boundaries,
     const FluidParametersCpu& parameters, const std::vector<FluidScalars>& backgroundByHeight, int threads)
     : m_dimensions(dimensions), m_boundaries(std::move(boundaries))
@@ -169,11 +184,13 @@ CpuFluidLattice::CpuFluidLattice(FluidIndex dimensions, std::vector<FluidCellBou
     });
 }
 
+// 从当前场插值物理速度，不把固体格计入权重。
 FluidVector CpuFluidLattice::sampleVelocity(const FluidVector& position) const
 {
     return interpolate(m_dimensions, m_boundaries, position, true, [&](std::size_t i) { return m_current[i].velocity; });
 }
 
+// 联合插值温度、烟浓度和水汽压，是否排除固体由调用方指定。
 FluidScalars CpuFluidLattice::sampleScalars(const FluidVector& position, bool omitSolids) const
 {
     const auto value = interpolate(m_dimensions, m_boundaries, position, omitSolids, [&](std::size_t i) {
@@ -183,6 +200,7 @@ FluidScalars CpuFluidLattice::sampleScalars(const FluidVector& position, bool om
     return {value[0], value[1], value[2]};
 }
 
+// 从当前格网读取邻域，更新分布和标量；全部格点完成后交换缓冲。
 void CpuFluidLattice::step(const FluidParametersCpu& p, const std::vector<FluidScalars>& backgroundByHeight,
     const std::vector<std::array<float, 2>>& surfaceTemperatures, int threads)
 {

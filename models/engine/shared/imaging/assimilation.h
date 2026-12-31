@@ -110,6 +110,8 @@ struct AssimilationInputs {
     const std::array<const ConeTerrain*, 256>* coneTerrains = nullptr;
     // 2026-12-26：逐像元干土反照率（surface.soilAlbedo）的分档光谱表，与正向成像、能量平衡共用；null = 没给。
     const GroundAlbedoTables* groundAlbedo = nullptr;
+    // 基准视角与附加观测视角复用同一干端覆盖；含水量仍由各次分析给出。
+    const std::vector<float>* soilDryField = nullptr;
 };
 
 // 模块：同化输出。未被分析的像元：components 保持背景值，其余分析量为 NaN。

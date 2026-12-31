@@ -1,3 +1,5 @@
+// VoxelEB CPU 节点断点：仅保存跨节点状态，用输入指纹和记录校验和拒绝不兼容或损坏的数据。
+
 #pragma once
 
 // VoxelEB native CPU only. A checkpoint is the committed state at the END of
@@ -34,11 +36,13 @@ class CpuEbCheckpoint {
     // FNV-1a for accidental corruption and compatibility checks, not authentication.
     struct Hash {
         uint64_t value = 14695981039346656037ULL;
+        // 将可平凡复制对象的原始字节依次纳入 FNV-1a 校验。
         template<class T> void add(const T& item) {
             static_assert(std::is_trivially_copyable_v<T>);
             const auto* p = reinterpret_cast<const unsigned char*>(&item);
             for (size_t i = 0; i < sizeof(T); ++i) value = (value ^ p[i]) * 1099511628211ULL;
         }
+        // 按参数顺序累积各字段；改变顺序也会改变指纹。
         template<class... T> void fields(const T&... items) { (add(items), ...); }
     };
 
@@ -54,6 +58,7 @@ class CpuEbCheckpoint {
     //   且层间下渗缺省改为 Campbell；旧 v5 冷启动并提示。
     VoxelWaterField* field;
     static constexpr uint64_t waterVersion = 6;
+    // 未启用土壤水时沿用基础版本，否则使用含水柱状态的版本。
     uint64_t stateVersion() const { return water.enabled ? waterVersion : version; }
     std::filesystem::path output;
     Hash signature;
@@ -75,7 +80,9 @@ class CpuEbCheckpoint {
                  cfg.stabilityCorrection, cfg.stabilityPrescribedL, cfg.heatRoughnessKb, cfg.soilBottomBoundary,
                  cfg.maxUnconvergedFraction, cfg.longwaveFallback,
                  soil.method, soil.rss, soil.rssMethod, soil.thermalMethod, soil.cs, soil.rhos, soil.lambdas,
-                 soil.Tsoil, soil.smc, soil.SatWater, soil.inertiaHistory);
+                  soil.Tsoil, soil.smc, soil.SatWater, soil.inertiaHistory);
+        if (soil.method == 2 && project.meteoxml.initialSoilProfileC)
+            h.add(*project.meteoxml.initialSoilProfileC);
         for (const auto& b : input.m_unitShortwaveShapes) h.fields(b.direct, b.diffuse);
         for (const auto& b : mesh.fixedSpectrals) h.fields(b.reflectance, b.transmittance);
         for (const auto& m : mesh.meshLinks) h.fields(m.type, m.spectralId, m.canopyId, m.bioId);
@@ -109,6 +116,7 @@ class CpuEbCheckpoint {
                      b.kNPQs, b.qLs, b.stressfactor, b.Tcor);
     }
 
+    // 把该节点的供水、气象与实测辐射拆分信息计入输入指纹。
     void forcing(Hash& hash, int node) const {
         if (water.enabled) hash.add(water.amounts(node));
         const auto& m = scene.meteos.at(node);
@@ -116,12 +124,15 @@ class CpuEbCheckpoint {
                     input.m_meteoMeasuredSplit.at(node));
     }
 
+    // 将断点校验失败转换为携带原因的异常，交给加载方处理。
     static void check(bool valid, const char* message) {
         if (!valid) throw std::runtime_error(message);
     }
 
+    // 断点中的表面温度须位于 175–380 K 闭区间。
     static bool temperature(float kelvin) { return kelvin >= 175.f && kelvin <= 380.f; }
 
+    // 检查表面温度与受光比例范围，以及土层剖面和热历史的有限性。
     static void validate(const SoilState& s) {
         check(temperature(s.sunlitK) && temperature(s.shadedK) && s.previousSunlit >= -1.f && s.previousSunlit <= 1.f,
               "invalid soil surface state");
@@ -132,6 +143,7 @@ class CpuEbCheckpoint {
         }
     }
 
+    // 按流类型读或写定长记录，并将实际数据纳入校验。
     template<class IO, class T> static void transfer(IO& stream, Hash& hash, T& data) {
         static_assert(std::is_trivially_copyable_v<T>);
         if constexpr (std::is_same_v<IO, std::ifstream>)
@@ -141,6 +153,7 @@ class CpuEbCheckpoint {
         hash.add(data);
     }
 
+    // 区分平坦土壤与冠层场景，只传输后续节点需要的持久热状态。
     template<class IO, class Cells> void records(IO& file, Hash& hash, Cells& states) const {
         constexpr bool reading = std::is_same_v<IO, std::ifstream>;
         if constexpr (std::is_same_v<typename Cells::value_type, SoilNodeResult>) {
@@ -180,6 +193,7 @@ class CpuEbCheckpoint {
         }
     }
 
+    // 核对版本、场景与历史驱动，恢复节点状态和后续运行位置。
     template<class Cells> void load(const std::filesystem::path& path, Cells& states, int& status) {
         std::ifstream file(path, std::ios::binary);
         check(file.is_open(), "input unavailable");
@@ -250,6 +264,7 @@ class CpuEbCheckpoint {
     }
 
 public:
+    // 根据输入输出配置尝试续算；加载失败时报告原因并回到冷启动。
     template<class Cells> CpuEbCheckpoint(const FileIO& source, const VoxelebIO& model, Cells& states, int& status, CpuWaterInput& profile,
                                           VoxelWaterField* columns = nullptr)
         : input(source), scene(model), canopy(std::is_same_v<typename Cells::value_type, CanopyState>), water(profile),
@@ -270,8 +285,10 @@ public:
         }
     }
 
+    // 返回首个仍需计算的气象节点，而非已提交的节点。
     int firstNode() const { return next; }
 
+    // 将允许续算的节点状态写入断点；写入失败后停写但不中止求解。
     template<class Cells> void commit(int node, const Cells& states, int status) {
         if (output.empty()) return;
         if (status != 0 && status != stream_engine::kEnergyConvergenceWarningExit) {

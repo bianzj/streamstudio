@@ -70,7 +70,9 @@ constexpr int kPsfRadius = 2;
 constexpr std::size_t kMaxCubeCells = 40000000;   // 约 320 MB（complex<float>）
 constexpr long long kMaxRaysPerFrame = 4000000;
 
+// 将分贝形式的功率比还原到线性尺度。
 double dbToLinear(double db) { return std::pow(10.0, db / 10.0); }
+// 对线性功率设正下限，再用十进制对数换算分贝。
 double linearToDb(double v) { return 10.0 * std::log10(std::max(v, 1.0e-30)); }
 
 // ---------------------------------------------------------------- 补全后的参数
@@ -108,6 +110,7 @@ struct Pose {
     double speed{0.0};
 };
 
+// 沿路径按帧率采样传感器位置、视轴和平台速度。
 std::vector<Pose> buildPoses(const Config& cfg, const Resolved& r, const rayscene::ActiveGeometry& scene, std::vector<std::string>& warnings)
 {
     const bool station = cfg.platform == Platform::Station;
@@ -201,6 +204,7 @@ struct Contribution {
 // 三角网格散射场景（RayTracing、FacetRT/FacetEB）：叶片三角形逐片穿透（每片沿射线叶面积 1/|cos|，下限 cos 0.15）。
 class MeshScatterScene final : public ScatterScene {
 public:
+    // 将三角网格几何与对应散射属性绑定到雷达场景。
     explicit MeshScatterScene(SceneInput& input)
     {
         if (input.props.size() != input.geometry.meshes.size()) input.props.resize(input.geometry.meshes.size());
@@ -209,12 +213,18 @@ public:
         m_props = std::move(input.props);
         m_geo = std::make_unique<rayscene::Scene>(std::move(input.geometry), "mmWave");
     }
+    // 读取北向范围，供平台路径定位。
     double sizeNorth() const override { return m_geo->sizeNorth(); }
+    // 读取东向范围，供平台路径定位。
     double sizeEast() const override { return m_geo->sizeEast(); }
+    // 判断场景是否能提供地面高度参考。
     bool hasGround() const override { return m_geo->hasGround(); }
+    // 返回计算离地高度所用的场景中心参考高程。
     double centreGround() const override { return m_geo->centreGround(); }
+    // 按平台位置查询地面高程，没有地面时使用备用高度。
     double groundHeight(double north, double east, double fallback) const override { return m_geo->groundHeight(north, east, fallback); }
 
+    // 沿射线累计植被贡献并返回不透明表面的命中信息。
     SurfaceHit walk(const Vector3& origin, const Vector3& dir, double maxRange, int maxLeafHits,
                     const VegetationVisitor& onVegetation) const override
     {
@@ -252,8 +262,10 @@ private:
 
 class Tracer {
 public:
+    // 将解析后的雷达参数和散射场景绑定到逐射线计算器。
     Tracer(const Config& cfg, const Resolved& r, const ScatterScene& scene) : m_cfg(cfg), m_r(r), m_scene(scene) {}
 
+    // 按方位和俯仰偏角计算天线单程功率增益。
     double gain(double alpha, double eps) const  // 单程功率方向图
     {
         const double a = alpha / m_r.bwAz, e = eps / m_r.bwEl;
@@ -394,6 +406,7 @@ struct Detection {
     bool multipath;
 };
 
+// 根据配置及大气条件确定波形、分辨率和路径衰减参数。
 Resolved resolve(const Config& cfg, const stream::MicrowaveAtmosphereConfig& atmosphere, std::vector<std::string>& warnings)
 {
     Resolved r;
@@ -472,6 +485,7 @@ struct FrameResult {
     double maxSnrDb{-300.0};
 };
 
+// 并行追踪当前帧射线，把散射贡献归入雷达单元并提取检测结果。
 FrameResult processFrame(const Config& cfg, const Resolved& r, const ScatterScene& scene, const Pose& pose, int workers)
 {
     FrameResult result;
@@ -689,12 +703,14 @@ FrameResult processFrame(const Config& cfg, const Resolved& r, const ScatterScen
 
 }  // namespace
 
+// 将网格输入包装为散射场景，转交共用雷达模拟入口。
 Result simulate(const Config& config, SceneInput input, const std::string& outputDirectory, int threads, const Progress& progress)
 {
     const MeshScatterScene scene(input);
     return simulate(config, scene, outputDirectory, threads, progress);
 }
 
+// 基于统一散射接口生成平台位姿，逐帧成像并写出雷达产品。
 Result simulate(const Config& config, const ScatterScene& scene, const std::string& outputDirectory, int threads, const Progress& progress)
 {
     Result result;

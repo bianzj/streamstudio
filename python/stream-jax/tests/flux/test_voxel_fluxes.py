@@ -24,7 +24,7 @@ from streamjax.solve.voxel_node import VoxelForcing, VoxelRadiation, VoxelSurfac
 
 ENGINE = Path(__file__).resolve().parents[4] / "models" / "engine"
 SHADERS = {
-    "shared/shader/histream/functions.glsl": "24a807f4e518e3338a398ce0dbb4a38a23cdb6fe2c29024c33f280a93717cc1b",
+    "shared/shader/histream/functions.glsl": "93272f484694b18fe3a7890a579ee6e1ff4e5e5945e5287f5cc69bf802f1229f",
     "shared/shader/histream/global.glsl": "5435c740ed7c979124b598d66a442618134f0808f10f82a428e3c54bb08e0722",
     "voxeleb/shader/aeresist.comp": "367ea2fe00cb70fa03eb1eec2e689e85e529c41c925b413bdaec305dde187159",
     "voxeleb/shader/budget.comp": "b99b4814004c82ae69ac3f2e1297a2dcd33c1937b64e5b65c033914d09f52476",
@@ -33,6 +33,7 @@ SHADERS = {
 }
 
 
+# 防止参照着色器变化后仍沿用旧公式。
 @pytest.fixture(scope="module", autouse=True)
 def pinned_shaders():
     for relative, digest in SHADERS.items():
@@ -40,26 +41,30 @@ def pinned_shaders():
         assert sha256(source.read_bytes()).hexdigest() == digest, f"Recheck the GLSL transcription: {source}"
 
 
+# 局部启用双精度检验导数。
 @pytest.fixture(autouse=True)
 def float64():
     with enable_x64():
         yield
 
 
+# 逐坐标构造中心差分雅可比。
 def centered_jacobian(function, point, steps):
     directions = np.eye(len(point)) * np.asarray(steps)
     return np.stack([(function(point + delta) - function(point - delta)) / (2. * step)
                      for delta, step in zip(directions, steps)], axis=-1)
 
 
+# 按着色器求饱和水汽压及更新斜率。
 def shader_vapor(temperature):
-    # functions.glsl:190-202
+    # functions.glsl: es_fun / s_fun；测试温度在引擎的限幅范围内。
     celsius = temperature - 273.15
     vapor = 6.107 * np.power(10., 7.5 * celsius / (237.3 + celsius))
     slope = vapor * np.log(10.) * 7.5 * 237.3 / np.square(237.3 + celsius)  # 2026-12-08 参数统一：精确 ln10（原 2.3026）
     return vapor, slope
 
 
+# 按着色器返回带符号潜热和斜率。
 def shader_latent(temperature, density, pressure, local_vapor, aero, surface):
     # evapo.comp:119-123,161-163,170-191 and budget.comp:240-246,271-273,313-316
     vapor, vapor_slope = shader_vapor(temperature)
@@ -72,16 +77,19 @@ def shader_latent(temperature, density, pressure, local_vapor, aero, surface):
     return np.stack((flux, slope))
 
 
+# 以给定热导评价体元显热及其响应。
 def voxel_sensible(arguments):
     temperature, reference, density, raw_face_resistance = arguments
     conductance = leaf_conductance(density, raw_face_resistance, variant="ve")
     return jnp.stack(sensible(temperature, reference, conductance, variant="ve"))
 
 
+# 并列计算体元潜热和引擎更新斜率。
 def voxel_latent(arguments):
     return jnp.stack((latent(*arguments, variant="ve"), latent_slope_engine(*arguments, variant="ve")))
 
 
+# 比较叶面热导对应的显热与牛顿斜率。
 def test_sensible_leaf_conductance_matches_shader():
     # evapo.comp:170-190 and budget.comp:249,289,308-311.
     # The leaf aerodynamic resistance already applies to one face in aeresist.comp:351-353.
@@ -94,6 +102,7 @@ def test_sensible_leaf_conductance_matches_shader():
     print(f"H V2 max error [H, Newton slope]: {np.max(np.abs(actual - expected), axis=0)}")
 
 
+# 核对不同气动阻抗下的显热雅可比。
 @pytest.mark.parametrize("aero", [54., .4], ids=["open", "floor-active"])
 def test_sensible_jacobian(aero):
     point = jnp.asarray([306., 298., 1.18, aero])
@@ -105,6 +114,7 @@ def test_sensible_jacobian(aero):
     print(f"H V3 max error (ra={aero:g}): {np.max(np.abs(automatic - difference)):.3e}")
 
 
+# 检查蒸发与凝结通量的符号及斜率。
 def test_signed_latent_flux_and_newton_slope_match_shader():
     saturation_at_301 = shader_vapor(301.)[0]
     cases = np.asarray([
@@ -124,6 +134,7 @@ def test_signed_latent_flux_and_newton_slope_match_shader():
     print(f"LE evaporation and condensation [W/m2]: {actual[:2, 0]}")
 
 
+# 分别核对物理潜热和更新斜率的梯度。
 @pytest.mark.parametrize("vapor", [18., 44.], ids=["evaporation", "condensation"])
 def test_physical_latent_and_newton_slope_jacobians(vapor):
     point = jnp.asarray([299., 1.12, 876., vapor, 47., 84.])
@@ -141,6 +152,7 @@ def test_physical_latent_and_newton_slope_jacobians(vapor):
           f"physical dLE/dT and Newton slope [W/m2/K]: {physical:.9f}, {newton:.9f}")
 
 
+# 按材料与含水条件核对双状态通量和残差。
 @pytest.mark.parametrize("material,moisture,coefficient", [
     ("vegetation", .15, 1.), ("soil", .03, 1.), ("soil", .029, 1.), ("building", .15, 1.), ("water", .15, .62),
 ], ids=["vegetation", "soil-at-threshold", "dry-soil", "building", "water"])
@@ -185,6 +197,7 @@ def test_state_fluxes_and_material_factors(material, moisture, coefficient):
     print(f"{material} ({moisture:g}) V2 max error [H, LE, residual, response]: {np.max(np.abs(actual - expected), axis=1)}")
 
 
+# 确认体元饱和压直接使用未裁剪温度。
 def test_voxel_saturation_uses_unclamped_shader_temperature():
     temperatures = np.asarray([170., 200., 273.15, 306., 370., 385.])
     expected = shader_vapor(temperatures)
@@ -193,10 +206,12 @@ def test_voxel_saturation_uses_unclamped_shader_temperature():
     print(f"VoxelEB Tetens V2 max error [vapor, Newton slope]: {np.max(np.abs(np.asarray(actual) - expected), axis=1)}")
 
 
+# 比较不同变体的水汽压及斜率梯度。
 @pytest.mark.parametrize("variant", ["hs", "fe", "ve"])
 def test_histream_vapor_pressure_and_engine_slope_gradients(variant):
     settings = default_settings("fe") if variant == "hs" else None
 
+    # 用同一温度输入同时求饱和压和引擎斜率。
     def values(temperature):
         return jnp.stack((saturation(temperature, variant=variant, settings=settings),
                           saturation_slope_engine(temperature, variant=variant, settings=settings)))

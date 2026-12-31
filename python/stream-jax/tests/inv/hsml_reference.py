@@ -16,6 +16,7 @@ from hsml import params
 from hsml.surrogate import Net, Surrogate
 
 
+# 保存 Torch 输入、集成均值、离散度和雅可比供跨框架比较。
 def capture(saved, destination, create=False):
     if create:
         torch.manual_seed(4161)

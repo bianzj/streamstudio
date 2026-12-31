@@ -13,6 +13,7 @@ from streamjax.io.histream_voxel_obj import exterior_obj_cells, place_obj_voxels
 from streamjax.radiation.voxel_rt import VoxelFaceStates, VoxelOptics, VoxelScene, VoxelSurfaceOptics
 
 
+# 按材料保存投影系数、叶倾角参数、类别和表面描述。
 class _MaterialFields(NamedTuple):
     g: np.ndarray
     lidf_a: np.ndarray
@@ -20,6 +21,7 @@ class _MaterialFields(NamedTuple):
     kind: np.ndarray
     surface: VoxelSurfaceOptics
 
+    # 把叶角分布与反射、透射和表面属性组合为体元光学输入。
     def optics(self, rho, tau, settings=None):
         leaves = voxel_leaf_metadata(self.lidf_a, self.lidf_b, self.g, structure_type=self.kind, settings=settings)
         return VoxelOptics(rho, tau, leaves.constant_g, leaves.lidf, leaves.lidf_valid, surface=self.surface)
@@ -50,6 +52,7 @@ class PreparedVoxels(NamedTuple):
     hex_mixes: HexMaterialMix | None = None
 
 
+# 以首顶点为扇心累加叉积，取模长一半为面积。
 def _polygon_area(polygon):
     if len(polygon) < 3:
         return 0.0
@@ -100,6 +103,7 @@ def _surface_cells(triangles, grid_origin, shape, spacing, solid):
     return cells, area, normals
 
 
+# 生成地面占据格、顶面与展平的法线数组。
 def _ground_cells(mesh, shape):
     spacing = mesh.spacing
     left, front = np.arange(shape[0]) * spacing, np.arange(shape[2]) * spacing
@@ -119,6 +123,7 @@ def _ground_cells(mesh, shape):
     return cells, top, normal.reshape(-1, 3)
 
 
+# 收集已放置 OBJ 的体元、面积、法线和外表面信息。
 def _placed_obj_cells(part, grid_origin, shape, spacing, threshold, solid):
     triangles = part.local_triangles
     lower = np.floor(triangles.min(axis=(0, 1)) / spacing).astype(int)
@@ -140,6 +145,7 @@ def _placed_obj_cells(part, grid_origin, shape, spacing, threshold, solid):
     return cells, areas, normals, exterior
 
 
+# 合并各基本体新增的单元及方向数据。
 def _primitive_cells(primitives, grid_origin, shape, spacing):
     additions, directions = [], []
     for center, half_size, rotation, ellipsoid in primitives:
@@ -170,6 +176,7 @@ def _primitive_cells(primitives, grid_origin, shape, spacing):
     return np.concatenate(additions), np.concatenate(directions)
 
 
+# 缺少指定温度时保留调用方给定的回退值。
 def _temperature(record, key, fallback):
     value = record.get(key)
     return fallback if value is None else float(value)

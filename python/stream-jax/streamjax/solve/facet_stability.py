@@ -17,6 +17,7 @@ def convective_velocity(sensible_heat, rho, temperature):
     return _gust(sensible_heat, rho, temperature, variant="fe")
 
 
+# 保存各气柱高度、叶面积指数、叶宽和面积。
 class FacetColumns(NamedTuple):
     height: jnp.ndarray
     lai: jnp.ndarray
@@ -40,6 +41,7 @@ class FacetStabilityStep(NamedTuple):
     convective_velocity: jnp.ndarray = 0.0
 
 
+# 按气柱归约后将气柱索引移到末轴。
 def _by_column(reduce, values, facet_column, num_columns):
     # Segment reductions group the leading axis. Keep the shared topology static
     # while allowing any number of batch dimensions before the facet axis.

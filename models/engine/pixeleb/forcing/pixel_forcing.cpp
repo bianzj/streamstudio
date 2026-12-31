@@ -51,6 +51,7 @@ NoaaTime approximateSunTime(double unixSeconds)
 }
 
 namespace {
+// 用时刻和地理坐标调用共享 NOAA 近似核，得到当地太阳位置。
 pxd::PxmNoaaSun noaaSun(double latitudeDeg, double longitudeDeg, double unixSeconds)
 {
     const NoaaTime time = approximateSunTime(unixSeconds);
@@ -102,6 +103,7 @@ double PixelForcing::temperature(const std::string& variable, double unixSeconds
     return instant(variable, unixSeconds) - pack_.lapseRate() * shift_;
 }
 
+// 对状态量直接做整点间插值，不套用气温递减率或时段通量分配。
 double PixelForcing::state(const std::string& variable, double unixSeconds) const { return instant(variable, unixSeconds); }
 
 // 模块：长波。逐小时平均长波放在小时中心，对时间做线性插值（不做高程订正）。
@@ -129,7 +131,7 @@ double PixelForcing::shortwave(double unixSeconds) const
 // 步骤 1：mu ≤ 0 返回 0；步骤 2：取包住该时刻的两个小时中心及其通量 fluxA、fluxB 与 cos(z)；
 // 步骤 3：小时中心 cos(z) > 0.05 且通量有效才用晴空指数插值（避免日出日落附近 F/cos(z) 发散）；
 // 只有一侧有效就用该侧；两侧都无效则对通量本身线性插值；
-// 步骤 4：结果限幅在 [0, 1400·mu]（1400 W m-2 的取值依据待核对，应是物理上界/抑制异常值）。
+// 步骤 4：共享核 pxm_shortwave 将结果限制在 [0, 1400·mu] W m-2；1400 是实现采用的限幅系数，未注明推导依据。
 double PixelForcing::shortwave(double unixSeconds, double mu) const
 {
     if (mu <= 0.0) return 0.0;

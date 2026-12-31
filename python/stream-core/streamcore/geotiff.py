@@ -32,6 +32,7 @@ def gdal_module():
     return gdal
 
 
+# 记录栅格尺寸、空间变换和来源，允许没有投影的数组输入。
 @dataclass
 class Grid:
     rows: int
@@ -40,27 +41,32 @@ class Grid:
     projection: str = ""
     source: str = ""
 
+    # 返回 NumPy 顺序的行数、列数。
     @property
     def shape(self):
         return (self.rows, self.columns)
 
+    # 为摘要展开网格参数，只报告是否存在投影而不嵌入投影全文。
     def describe(self) -> dict:
         return {"rows": self.rows, "columns": self.columns, "transform": list(self.transform) if self.transform else None,
                 "hasProjection": bool(self.projection), "source": self.source}
 
 
+# 保留原始栅格或常数，推迟到网格确定后再展开。
 @dataclass
 class FieldValue:
     array: np.ndarray | None = None  # 二维数组（栅格）或 None
     scalar: float | None = None       # 常数
     source: str = ""
 
+    # 数组直接复用；常数按目标网格填充为双精度数组。
     def resolve(self, grid: Grid) -> np.ndarray:
         if self.array is not None:
             return self.array
         return np.full(grid.shape, float(self.scalar), dtype=np.float64)
 
 
+# 在同一任务内解析字段，并记录参考网格和兼容性诊断。
 @dataclass
 class RasterReader:
     base_dir: Path
@@ -68,6 +74,7 @@ class RasterReader:
     degraded: list = field(default_factory=list)
     grid: Grid | None = None
 
+    # 按任务基目录解析相对输入路径。
     def _path(self, value) -> Path:
         path = Path(str(value))
         if not path.is_absolute():
@@ -120,6 +127,7 @@ class RasterReader:
             self.warnings.append(f"输入 {name}（{path.name}）的地理变换与参考网格不同，按像元行列对齐处理")
         return FieldValue(array=array, source=f"{path}#{band}")
 
+    # 读取指定波段并返回数组和网格；波段从 1 起算，无效值统一为 NaN。
     def _read_file(self, name, path: Path, band: int, nodata_override):
         if path.suffix.lower() == ".npy":
             array = np.asarray(np.load(path, allow_pickle=False), dtype=np.float64)
@@ -201,6 +209,7 @@ def write_geotiff(path: str | Path, bands: list[np.ndarray], names: list[str], g
     return destination
 
 
+# 仅对有限像元计算描述统计，避免缺测值污染均值和标准差。
 def statistics(array: np.ndarray) -> dict:
     values = np.asarray(array, dtype=np.float64)
     finite = values[np.isfinite(values)]

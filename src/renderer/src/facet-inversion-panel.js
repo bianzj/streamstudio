@@ -9,7 +9,7 @@ import { post, request } from './http.js'
 import { FACET_INVERSION_PRIOR } from './param-defaults.js'
 
 const PARAMETERS = [
-  ['vcmax', '叶片 Vcmax', true], ['ballBerrySlope', 'Ball-Berry 斜率', false],
+  ['vcmax', '叶片 Vcmax', true], ['ballBerrySlope', '气孔斜率 m', false],
   ['surfaceResistance', '土壤表面阻抗', true], ['thermalConductivity', '土壤导热率', false],
   ['soilMoisture', '土壤含水量 SMC', false]
 ]
@@ -20,7 +20,9 @@ const TEMPLATE_CSV = [
   '23,ground,temperature,312.0,0.5',
   '23,scene,latentHeat,240.0,15'
 ].join('\n') + '\n'
+// 转义反演结果中的文本和属性值，避免路径等内容改变页面结构。
 const escapeHtml = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+// 有限数值按指定位数展示，缺失或非数值显示破折号。
 const fmt = (value, digits = 3) => (Number.isFinite(value) ? Number(value).toFixed(digits) : '—')
 
 // 作用：把面板渲染进 host；getInputPath() 返回当前三维工程路径；t 为界面翻译函数。
@@ -59,7 +61,9 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
       <div id="fiResult"></div>
       <details id="fiLogBox"><summary>${escapeHtml(t('运行日志'))}</summary><pre class="fi-log" id="fiLog"></pre></details>
     </div>`
+  // 将反演控件的查询范围限定在面板容器内。
   const $ = (selector) => host.querySelector(selector)
+  // 收集已勾选的反演参数标识，用于请求校验与提交。
   const parameters = () => [...host.querySelectorAll('input[name=fiParam]:checked')].map((input) => input.value)
   $('#fiObsFile').addEventListener('change', async (event) => {
     const file = event.target.files?.[0]
@@ -76,6 +80,7 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
     if (!path) return
     try { await openAnalysisProject(path) } catch (error) { toast(t('无法打开分析工程'), error.message, 'error') }
   })
+  // 校验工程和参数；正式反演另需观测CSV，自检则由服务端合成观测。
   const start = async (kind) => {
     const inputPath = getInputPath()
     if (!inputPath) { toast(t('请先打开三维工程'), '', 'error'); return }
@@ -97,7 +102,9 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
   $('#fiStop').addEventListener('click', async () => { try { await post('/api/inversion3d/stop') } catch {} })
 
   let timer = null
+  // 每次刷新结束后仅为仍在进行的任务安排两秒后的下一轮。
   function poll() { clearTimeout(timer); refresh().finally(() => { if (host.dataset.active === '1') timer = setTimeout(poll, 2000) }) }
+  // 用任务状态同步按钮、运行日志和结果，重进面板时恢复在途任务轮询。
   async function refresh() {
     let status
     try { status = await request('/api/inversion3d/status') } catch { return }
@@ -120,6 +127,7 @@ export function renderFacetInversionPanel(host, { getInputPath, t = (s) => s, to
   refresh()
 }
 
+// 生成反演或自检结果摘要，包括警告、输出路径和可选分析工程入口。
 function resultHtml(result, outputDir, t, canOpenAnalysis = false) {
   const warnings = (result.warnings || []).map((w) => `<li>${escapeHtml(w)}</li>`).join('')
   const notes = (result.notes || []).map((n) => `<p class="sw-note">${escapeHtml(n)}</p>`).join('')

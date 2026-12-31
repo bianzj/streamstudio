@@ -31,7 +31,7 @@ import { createInterface } from 'node:readline'
 import { convergencePercent } from '../../src/renderer/src/energy-convergence.js'
 import { ENGINE_EXIT, normalizeSolverMode } from '../../src/renderer/src/engine-protocol.generated.js'
 import { nativeEngineCandidates, resolveNativeEngine } from '../native-engine.mjs'
-import { SEPROJECT_FILE, isEngineProject, stringifyEngineProject } from '../engine-project.mjs'
+import { SEPROJECT_FILE, engineProjectSection, isEngineProject, isPixelSolver, stringifyEngineProject } from '../engine-project.mjs'
 import { createProjectStore, mapStreamScenePaths } from './config.mjs'
 import { pixelHistoryConfig, projectHistoryScope, runDirectories, stableValue } from '../run-history.mjs'
 import { IMAGE_RUN_KINDS, imageRunPruneEnabled, pruneRunsInBackground, publishRunManifest } from '../run-retention.mjs'
@@ -40,6 +40,7 @@ import { createRasterTools } from './rasters.mjs'
 // 2026-12-06：Python 任务（LS4T 并入）经同一个串行队列运行，见 server/python-bridge.mjs、docs/python-tasks.md。
 import { createPythonBridge, ENGINE_FALLBACK_TASKS } from '../python-bridge.mjs'
 import { killProcessTree } from '../process-tree.mjs'  // 2026-12-15：进程树结束共用实现
+// 只允许已声明映射的任务回退到原生引擎。
 const ENGINE_FALLBACK_TASK = (task) => Object.hasOwn(ENGINE_FALLBACK_TASKS, task)
 
 // 常量：PROGRESS 匹配引擎 stdout 的进度行 "STREAM<TAB>progress<TAB>百分比<TAB>阶段"；
@@ -105,15 +106,18 @@ function windowsShortName(file) {
 // 模块：STREAM 服务工厂。独立于 HiStream 的运行机制，自带 HTTP 接口（/api/stream/*）、
 // 串行任务队列与 SSE 事件通道。
 // 输入：resourceRoot/modelRoot（定位原生引擎）、json/body（请求读写辅助）、readTiff、
-// 路径换算、runTask（后台线程执行器，待核对）、documentsRoot（缺省 ~/Documents/Stream Studio）。
+// 路径换算、runTask（由 server.mjs 注入的可选任务执行器）、documentsRoot（缺省 ~/Documents/Stream Studio）。
 // 内部状态：clients（SSE 连接）、queue（排队任务）、active（当前任务，同一时刻最多一个）。
 // 2026-12-15：projectAssetPath（server.mjs 的资源路径解析）注入给 createProjectStore，供 atmosphere.lutFile 解析。
 export function createStreamService({ resourceRoot, modelRoot, json, body, readTiff, readTiffBands = null, normalizeHostPath, windowsPath, runTask = null, documentsRoot = null, projectAssetPath = null }) {
   // 引擎可执行文件候选位置，按顺序取第一个存在者：安装包 engine/、开发构建 Release、Debug。
   const candidates = nativeEngineCandidates(resourceRoot, modelRoot)
   const documents = documentsRoot || join(homedir(), 'Documents', 'Stream Studio')
+  // 定位用户文档中的 ERA5 包注册目录。
   const era5Directory = () => join(documents, 'era5-packs')
+  // 定位通用气象强迫元数据目录。
   const forcingMetadataDirectory = () => join(documents, 'forcing-metadata')
+  // 按通用元数据、旧版 ERA5 包顺序提供搜索目录。
   const projects = createProjectStore({ normalizeHostPath, windowsPath, forcingDirectories: () => [forcingMetadataDirectory(), era5Directory()], projectAssetPath })
   const forcingRules = createForcingRules({ normalizeHostPath, windowsPath })
   const rasters = createRasterTools({ readTiff, readTiffBands, normalizeHostPath, windowsPath })
@@ -123,10 +127,14 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   let nextId = 1
   // 仓库根 = models 的上一级（开发机）；安装后那里是 app.asar，桥接层改用 <resources>/python。
   const python = createPythonBridge({ repoRoot: modelRoot ? dirname(modelRoot) : null, resourceRoot })
+  // 返回 Python 任务的默认产品根目录。
   const pythonOutputRoot = () => join(documents, 'python')
 
+  // 按已配置优先级取得本次引擎路径。
   const engine = () => resolveNativeEngine(candidates)
+  // 根据引擎所在位置定位影像静态资源。
   const dataDir = () => join(dirname(engine()), 'stream-defined')
+  // 按界面路径格式返回影像默认输出根目录。
   const defaultOutputRoot = () => windowsPath(join(documents, 'stream'))
 
   // 作用：向所有 SSE 客户端广播一条事件（data: JSON）。
@@ -173,6 +181,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // .tif behind, so only completed runs list products.
   const runProducts = (directory, status) => ['completed', 'non_converged'].includes(status) ? products(directory) : []
 
+  // 枚举已生成产品，目录不存在时返回空列表。
   const products = (directory) => existsSync(directory)
     ? readdirSync(directory).filter((name) => PRODUCT_FILE.test(name) && ![SEPROJECT_FILE, 'run-manifest.json', 'run-config.json', 'scene.json', 'scene_summary.json'].includes(name)).map((name) => windowsPath(join(directory, name)))
     : []
@@ -243,7 +252,9 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     // serial queue forever. Reset the watchdog whenever stdout produces output
     // so long healthy PixelEB / forcing jobs are not killed mid-progress (B2-7).
     let watchdog = null
+    // 撤销任务无进展计时并清空句柄。
     const stopWatchdog = () => { if (watchdog) { clearTimeout(watchdog); watchdog = null } }
+    // 仅给启用超时且仍活动的任务设置看门狗。
     const armWatchdog = () => {
       if (!(JOB_TIMEOUT_MS > 0) || job.finished || job.stopped) return
       stopWatchdog()
@@ -382,6 +393,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const job = {
       kind: 'image', label: name, successCodes: [ENGINE_EXIT.ok], dedupeKey, convergenceNodes: [],
       onFinishedCallbacks,
+      // 确保任务完成回调最多通知一次。
       notifyFinished(status, collected) {
         if (job.notifiedFinished) return
         job.notifiedFinished = true
@@ -389,6 +401,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
           try { callback(job.outputDir || null, status, collected) } catch {}
         }
       },
+      // 按运行名和 UTC 时间生成独立运行目录并提交工程。
       start() {
         // 输出目录名 = <运行名>_<时间戳>；时间戳为 UTC ISO 串，冒号和点换成连字符。
         const runId = new Date().toISOString().replace(/[:.]/g, '-')
@@ -413,10 +426,12 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         // 只有显式设置 STREAM_STUDIO_IMAGE_RUNS_PRUNE=1 时才按保留策略（默认 30 次 / 50 GB）清理影像运行，本次运行受保护。
         if (imageRunPruneEnabled()) {
           void pruneRunsInBackground({ runsDirectory: root, protect: [runId, basename(job.outputDir)], kinds: IMAGE_RUN_KINDS,
+            // 通过任务日志事件推送当前状态和消息。
             notify: (text) => emit({ type: 'job-log', job: summary(job), text }) })
         }
         launch(job, [configPath, '--backend', backend])
       },
+      // 任务结束后从输出目录读取摘要并整理结果。
       collect(status) {
         let result = null
         if (job.outputDir) {
@@ -450,11 +465,10 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       const project = JSON.parse(readFileSync(join(outputDir, SEPROJECT_FILE), 'utf8').replace(/^\uFEFF/, ''))
       // 2026-12-15：manifest.mode 可能是 rt / eb，也可能已是 pixelrt / ePixelRT 等协议名（此前拼成 pixelpixelrt 取不到）；
       //   先按统一协议归一，再在 modes 的各个键（归一后比较）里查找。
-      const rawMode = String(manifest.mode || 'rt')
+      const rawMode = String(manifest.mode || 'rt').trim()
       const wanted = normalizeSolverMode(rawMode) || normalizeSolverMode(`pixel${rawMode}`)
-      if (isEngineProject(project) && wanted) {
-        const key = Object.keys(project.modes || {}).find((name) => normalizeSolverMode(name) === wanted)
-        config = key ? project.modes[key] ?? null : null
+      if (isEngineProject(project) && isPixelSolver(wanted)) {
+        config = engineProjectSection(project, wanted) ?? null
       }
     } catch {}
     for (const file of ['run-config.json', 'scene-config.json']) {
@@ -550,6 +564,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const index = join(era5Directory(), `pack-${stamp}.json`)
     let args, metadataCopy = null, listPath = ''
+    // 尽力移除临时输入清单，避免清理失败覆盖运行状态。
     const cleanupList = () => {
       if (!listPath) return
       try { if (existsSync(listPath)) unlinkSync(listPath) } catch {}
@@ -581,7 +596,9 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const job = {
       kind: 'era5', label: label || '气象数据包', successCodes: [0],
       cleanup: cleanupList,
+      // 用已组装的参数启动队列中的强迫任务。
       start() { launch(job, args) },
+      // 非正常结束时处理未完成的索引，避免误用。
       collect(status) {
         if (status !== 'completed') {
           try { if (existsSync(index)) unlinkSync(index) } catch {}
@@ -639,6 +656,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     return { presets: names, builtin: FORCING_PRESETS }
   }
 
+  // 根据名称读取指定气象预设。
   async function getPreset(name) {
     const text = String(name ?? '').trim()
     if (!isPresetName(text)) throw new Error(`未知的气象强迫预设 "${text}"；可用：${FORCING_PRESETS.join('、')}`)
@@ -653,7 +671,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   }
 
   // 步骤：1) 解析元数据（预设/文件/对象）；2) 收集数据包与站点文件；3) 内联对象写入临时目录；
-  // 4) 调 forcing-check --json（超时 60 s），退出码 0 或 3 视为得到报告（3 的含义待核对）；
+  // 4) 调 forcing-check --json（超时 60 s），0 表示通过，3 表示报告含校验错误，两者均可读报告；
   // 5) finally 删除临时目录。输出 { ok, errors, warnings, notes, resolved, form }。
   // metadata (preset name | object | file path) + optional data (pack index | station CSV files) -> engine forcing-check JSON.
   async function checkForcing(data) {
@@ -734,6 +752,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // 作用：文件/目录选择对话框。同一时间只允许一个对话框：重复点击复用进行中的 Promise，
   // 而不是再起一个 PowerShell；90 s 未操作则超时取消（execFile 的 timeout 会结束进程）。
   let pendingPick = null
+  // 相同类型的选择请求共用正在进行的对话框。
   function pick(kind) {
     if (pendingPick?.kind === kind) return pendingPick.promise
     if (pendingPick) throw new Error('另一个文件或目录选择框已打开，请完成后重试')
@@ -742,6 +761,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     return promise
   }
 
+  // 按资源类型打开 Windows 原生路径选择框。
   function runPick(kind) {
     if (process.platform !== 'win32') throw new Error('浏览选择仅在 Windows 上可用，请直接粘贴绝对路径')
     const filters = {
@@ -790,6 +810,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     writeFileSync(path, JSON.stringify({ kind: 'stream-python-result', schemaVersion: 1, ...summary, ...patch }, null, 2) + '\n', 'utf8')
   }
 
+  // 把任务状态增量合并到 Python 运行清单。
   function writePythonManifest(outputDir, patch) {
     const path = join(outputDir, 'run-manifest.json')
     let manifest = null
@@ -798,6 +819,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     writeFileSync(path, JSON.stringify({ ...manifest, ...patch }, null, 2) + '\n', 'utf8')
   }
 
+  // 为有原生等价实现的任务提交引擎替代运行。
   function submitEngineFallback(request, outputDir, planned) {
     // jax.stream_project：交给引擎的是同一个 Studio 工程（按工程自己的输出目录与相对路径运行）。
     let data
@@ -808,6 +830,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
       data = { scene: { ...rest, projectPath: windowsPath(planned.projectFile) } }
     } else data = { scene: { ...planned.scene, outputRoot: windowsPath(outputDir) } }
     return submitRun(data, {
+      // 将替代运行状态和产品映射回原 Python 任务。
       onFinished: (engineDir, status, collected) => {
         const succeeded = ['completed', 'non_converged'].includes(status)
         const finalStatus = succeeded ? 'completed' : (status === 'stopped' ? 'stopped' : 'failed')
@@ -832,6 +855,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     })
   }
 
+  // 复制请求并选择解释器执行或可用的引擎回退。
   async function submitPython(data) {
     const request = structuredClone(data && data.request && typeof data.request === 'object' ? data.request : data)
     if (request && typeof request === 'object' && !request.outputDir) {
@@ -855,6 +879,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     const job = {
       kind: 'python', label, successCodes: [0],
       command: { ...planned.command, args: ['-X', 'utf8', '-B', '-m', 'streamcore.run', join(outputDir, 'request.json')] },
+      // 创建 Python 输出目录并启动已入队的任务。
       start() {
         job.outputDir = outputDir
         mkdirSync(outputDir, { recursive: true })
@@ -865,6 +890,7 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         writeManifest(job, {})
         launch(job, [])
       },
+      // 读取 Python 摘要并结合退出状态整理完成信息。
       collect(status, code) {
         let summary = null
         try { summary = JSON.parse(readFileSync(join(outputDir, 'summary.json'), 'utf8')) } catch {}
@@ -889,16 +915,23 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
   // handle 返回 false 表示不是本服务的接口，由 server.mjs 继续处理。
   // ---------- routes ----------
   const routes = {
+    // 返回当前影像任务状态。
     'GET /api/stream/status': () => status(),
+    // 接收影像模拟请求并交由队列执行。
     'POST /api/stream/run': (data) => submitRun(data),
+    // 请求停止指定任务。
     'POST /api/stream/stop': (data) => stop(data.id),
+    // 检查输入数据并返回可用的元信息。
     'POST /api/stream/inspect': (data) => ({ rasters: rasters.inspectRasters(data.paths) }),
     // raster 与 class-stats 的整幅 readTiff 解码由 runTask 放到后台计算线程（server.mjs 提供）；未提供时在本线程同步执行。
     'POST /api/stream/raster': (data) => runTask
       ? runTask('stream-raster', { path: data.path, band: Number(data.band) || 0 }, { key: String(data.path || '') })
       : rasters.rasterBand(data.path, Number(data.band) || 0),
+    // 按输出根目录列出历史运行。
     'POST /api/stream/runs': (data) => ({ runs: listRuns(data.outputRoot) }),
+    // 读取选中运行的配置、摘要和产品。
     'POST /api/stream/run-info': (data) => readRun(data.outputDir),
+    // 按地表类别计算产品统计量。
     'POST /api/stream/class-stats': (data) => {
       const run = readRun(data.outputDir)
       const outputDir = resolve(normalizeHostPath(run.outputDir))
@@ -908,21 +941,33 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
         ? runTask('stream-class-stats', { outputDir, typeFile: run.typeFile, typeBand: run.typeBand, bands }, { key: String(run.typeFile || '') })
         : rasters.classStatistics(outputDir, run.typeFile, run.typeBand, bands)
     },
+    // 从磁盘加载影像工程。
     'POST /api/stream/project/open': (data) => {
       const project = projects.readProjectFile(data.path)
       if (!project) throw new Error('不是 STREAM 遥感影像模拟工程')
       return project
     },
+    // 保存当前影像工程配置。
     'POST /api/stream/project/save': (data) => projects.saveProjectFile(data),
+    // 列出已登记的 ERA5 数据包。
     'POST /api/stream/era5/list': (data) => ({ packs: listPacks(data.include), directory: windowsPath(era5Directory()) }),
+    // 登记 ERA5 包供能量平衡选择。
     'POST /api/stream/era5/register': (data) => registerPack(data),
+    // 移除指定 ERA5 注册记录。
     'POST /api/stream/era5/remove': (data) => removePack(data.path),
+    // 列出支持的气象强迫预设。
     'GET /api/stream/forcing/presets': () => listPresets(),
+    // 读取所选强迫预设的配置。
     'POST /api/stream/forcing/preset': (data) => getPreset(data.name),
+    // 检查气象强迫的字段和资源。
     'POST /api/stream/forcing/check': (data) => checkForcing(data),
+    // 登记可复用的气象强迫。
     'POST /api/stream/forcing/register': (data) => registerPack(data),
+    // 将强迫元数据保存至指定位置。
     'POST /api/stream/forcing/metadata/save': (data) => saveProjectMetadata(data),
+    // 读取已保存的强迫元数据。
     'POST /api/stream/forcing/metadata/read': (data) => readProjectMetadata(data),
+    // 为影像工作台打开资源选择器。
     'POST /api/stream/pick': async (data) => {
       const kind = ['folder', 'project', 'era5', 'station', 'metadata', 'coefficients'].includes(data.kind) ? data.kind : 'file'
       const paths = await pick(kind)
@@ -930,7 +975,9 @@ export function createStreamService({ resourceRoot, modelRoot, json, body, readT
     },
     // Python 任务（docs/python-tasks.md）。GET 的 ?refresh=1 重新探测解释器。
     'POST /api/stream/python/run': (data) => submitPython(data),
+    // 查询可调用的 Python 任务。
     'GET /api/stream/python/tasks': (_data, url) => python.tasks({ refresh: url?.searchParams.get('refresh') === '1' }),
+    // 查询 Python 运行环境的可用状态。
     'GET /api/stream/python/status': (_data, url) => python.status({ refresh: url?.searchParams.get('refresh') === '1' })
   }
 

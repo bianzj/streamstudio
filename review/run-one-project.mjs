@@ -79,9 +79,11 @@ async function watchSse(path, sink) {
       }
     } catch {}
   })()
+  // 中止事件监听并等待当前读取结束。
   return { close: () => { controller.abort(); return run } }
 }
 
+// 尝试读取运行清单，缺失或损坏时交给调用方处理。
 function readManifest(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
 }

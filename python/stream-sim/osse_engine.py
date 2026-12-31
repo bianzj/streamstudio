@@ -19,6 +19,7 @@ from hsml.engine import ENGINE_SENSITIVITY, FacetEngine, observation_sigma_hint
 from hsml.inversion import gauss_newton_engine
 
 
+# 使用原生引擎观测和灵敏度进行观测系统模拟实验，分批保存反演诊断。
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", required=True)
@@ -58,6 +59,7 @@ def main() -> int:
         for i in range(args.truths):
             counter = {"n": 0}
 
+            # 按求解器请求选择仅前向或附加灵敏度，返回预测、雅可比和引擎运行次数。
             def evaluate(u_free, need_jacobian, i=i):
                 u = te["u"][i].copy()
                 u[free_idx] = u_free

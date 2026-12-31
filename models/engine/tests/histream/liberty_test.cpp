@@ -1,9 +1,11 @@
+// Check single-needle optical spectra against tabulated reference values and the shared wavelength grid.
 #include "leaf_optics.h"
 
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
 
+// Compare default LIBERTY reflectance and transmittance at seven wavelengths before testing resampling.
 int main()
 {
     const auto baseline = liberty::spectrum({});

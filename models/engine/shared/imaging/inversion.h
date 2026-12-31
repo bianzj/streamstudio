@@ -90,6 +90,8 @@ struct InversionInputs {
     const std::array<CanopyStructure, 256>* canopyStructures = nullptr;
     const std::map<int, RowHemisphere>* rowTables = nullptr;
     const std::array<const ConeTerrain*, 256>* coneTerrains = nullptr;
+    // 每个观测方向复用正演的干端覆盖；soilEmissivity 仍是按地类建的方向表。
+    const std::vector<float>* soilDryField = nullptr;
 };
 
 // 模块：反演结果。components 供成像使用（LSCT 无反演处保持背景）；summary 并入 scene_summary.json。

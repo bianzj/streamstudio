@@ -16,10 +16,11 @@
 //   src/renderer/src/project-schema.js 的 sensorBandValues() 必须保持一致，
 //   服务端 server.mjs 按同一波段列表解析 Facet 结果。
 // 重要约定：角度单位为度；VAA 归一化到 [0,360)；波长数值单位与 project.json 一致（nm）；
-//   缺失/非法字段一律回退缺省值而不抛异常（仅顶层结构错误才抛异常）。
+//   一般字段缺失时回退缺省值；土壤含水量单位和显式越界值在导入边界严格校验。
 // ==========================================================================
 
 #include "projectjson.h"
+#include "soil_moisture_input.h"
 #include "method_options.h"  // 2026-12-09 方法选项（决定 #3）
 #include "seproject.h"
 #include "../imaging/physics/microwave_presets.h"
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -41,7 +43,7 @@
 
 namespace {
 // 本引擎能读取的 project.json schemaVersion 上限；超出则 load 报错。
-// （升级工程格式时需与前端 project-schema 同步，待核对）
+// 对应前端 project-schema.js 的 PROJECT_SCHEMA_VERSION；统一工程的 UNIFIED_SCHEMA_VERSION 单独维护。
 constexpr int kLatestProjectSchemaVersion = 6;
 
 // 空对象/空数组哨兵：段缺失或类型不符时返回其引用，使访问器永远不返回悬空引用。
@@ -80,8 +82,135 @@ std::filesystem::path executableDirectory() {
 float clean(float value, float fallback) {
     return std::isfinite(value) ? value : fallback;
 }
+
+// 主、被动微波的覆盖值同一有效域，-1 表示沿用材质；不将无效覆盖值当成缺省。
+double microwaveSoilOverride(const ProjectJson::Json& source, const std::string& path) {
+    for (const char* key : {"soilMoisture", "soil_moisture"}) {
+        const auto it = source.find(key);
+        if (it == source.end() || it->is_null()) continue;
+        const std::string field = path + '.' + key;
+        const double value = it->is_number() ? it->get<double>() :
+            stream_engine::soil_input::parse(it->is_string() ? it->get<std::string>() : "", field);
+        if (value == -1.0 || (value >= 0.0 && value <= 0.8)) return value;
+        throw std::runtime_error(field + " must be in [0,0.8] m3/m3 or -1 for no override");
+    }
+    return -1.0;
 }
 
+// 在各三维求解器分流前一次性迁移旧值。内存中的 root 和 configuration 必须看到同一组值。
+void importSoilMoisture(ProjectJson::Json& configuration) {
+    namespace sm = stream_engine::soil_input;
+    const auto unit = configuration.find("soilMoistureUnit");
+    const bool legacy = sm::legacy(unit == configuration.end() ? nullptr :
+        (unit->is_string() ? unit->get_ref<const std::string&>().c_str() : ""));
+    const auto convert = [](ProjectJson::Json& object, const char* key, const std::string& path, bool allowLegacy) {
+        const auto it = object.find(key);
+        if (it == object.end() || it->is_null()) return;
+        const std::string field = path + '.' + key;
+        const double value = it->is_number() ? it->get<double>()
+            : sm::parse(it->is_string() ? it->get<std::string>() : "", field);
+        *it = sm::fraction(value, allowLegacy, field);
+    };
+    for (const char* section : {"spectra", "materials"}) {
+        auto list = configuration.find(section);
+        if (list == configuration.end() || !list->is_array()) continue;
+        for (std::size_t i = 0; i < list->size(); ++i) {
+            auto& item = (*list)[i];
+            auto params = item.find("params");
+            if (params == item.end() || !params->is_object()) continue;
+            const std::string path = std::string(section) + '[' + std::to_string(i) + "].params";
+            convert(*params, "SMC", path, legacy);
+            if (std::string(section) == "materials") convert(*params, "Satwater", path, legacy);
+        }
+    }
+    auto meteo = configuration.find("meteo");
+    if (meteo != configuration.end()) convert(*meteo, "SatWater", "meteo", false);
+    configuration["soilMoistureUnit"] = "m3/m3";
+}
+
+// 2026-12-08 参数统一：只在内存中为冲突的绑定追加记录。原始表和行号不动，
+// 后续网格仍按原始参数取值，不能读到先前网格的覆盖值（包括显式的 0）。
+class SoilBindingTable {
+    using Json = ProjectJson::Json;
+    Json& rows;
+    std::map<std::string, std::size_t> indices;
+    std::map<std::pair<std::string, double>, std::string> variants;
+public:
+    explicit SoilBindingTable(Json& list) : rows(list) {
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            indices.emplace(ProjectJson::string(rows[i], "name"), i);
+    }
+    const Json& find(const std::string& name) const {
+        const auto it = indices.find(name);
+        return it == indices.end() || name.empty() ? emptyObject : rows.at(it->second);
+    }
+    std::string atMoisture(const std::string& name, double theta) {
+        auto& alias = variants[{name, theta}];
+        if (alias.empty()) {
+            Json copy = find(name);
+            alias = "__soil_binding_" + std::to_string(rows.size());
+            while (indices.count(alias)) alias += '_';
+            copy["name"] = alias;
+            copy["params"]["SMC"] = theta;
+            rows.push_back(std::move(copy));
+        }
+        return alias;
+    }
+};
+
+void bindSoilMoisture(ProjectJson::Json& configuration) {
+    using Json = ProjectJson::Json;
+    auto materials = configuration.find("materials");
+    if (materials == configuration.end() || !materials->is_array()) return;
+    auto spectra = configuration.find("spectra");
+    Json empty = Json::array();
+    SoilBindingTable soils(*materials), optics(spectra != configuration.end() && spectra->is_array() ? *spectra : empty);
+    const auto isSoil = [](const std::string& type) { return type == "Soil" || type == "soil"; };
+    const auto bind = [&](Json& binding, const Json& parent, bool background) {
+        if (!binding.is_object() || ProjectJson::string(binding, "energyModel") == "wood") return;
+        const auto name = ProjectJson::string(binding, "materialName", ProjectJson::string(parent, "materialName", "soilset"));
+        const auto& material = soils.find(name);
+        if (material.empty() || !isSoil(ProjectJson::string(material, "type", "Soil")) ||
+            ProjectJson::string(material, "energyModel") == "wood" || ProjectJson::string(material, "energyModel") == "photovoltaic") return;
+        const auto& params = objectMember(material, "params");
+        // 当前水柱场只有一套水力参数；缺失时继承背景土壤。由 CpuWaterInput 验证后才生效，
+        // disabled 或无效配置仍回到各个材质的静态值，绝不反写到共享材料表。
+        if (background && params.contains("Satwater") && params["Satwater"].is_number()) {
+            auto& scene = configuration.at("scene");
+            auto water = scene.find("soilWater");
+            if (water != scene.end() && water->is_object() && !water->contains("saturation") &&
+                ProjectJson::boolean(*water, "enabled", true)) (*water)["saturation"] = params["Satwater"];
+        }
+        const auto spectral = ProjectJson::string(binding, "spectralName", ProjectJson::string(parent, "spectralName", "soil"));
+        const auto& spectrum = optics.find(spectral);
+        if (ProjectJson::string(spectrum, "model") != "BSM") return;
+        const auto& source = objectMember(spectrum, "params");
+        const double optical = source.contains("SMC") && source["SMC"].is_number() ? source["SMC"].get<double>() : 0.25;
+        if (params.contains("SMC") && params["SMC"].is_number()) {
+            const double theta = params["SMC"].get<double>();
+            if (theta != optical) binding["spectralName"] = optics.atMoisture(spectral, theta);
+        } else if (optical != 0.25) {
+            binding["materialName"] = soils.atMoisture(name, optical);
+        }
+    };
+    // 与 fileio_json 的 bindingNames 及 Facet 的 joinedNames 一致：有网格时逐键继承对象默认值。
+    auto& scene = configuration["scene"];
+    if (scene.is_null()) scene = Json::object();
+    if (scene.is_object()) {
+        auto& background = scene["background"];
+        if (background.is_null()) background = Json::object();
+        if (isSoil(ProjectJson::string(background, "materialType", "Soil"))) bind(background, emptyObject, true);
+    }
+    if (arrayMember(objectMember(configuration, "objects"), "items").empty()) return;
+    for (auto& object : configuration["objects"]["items"]) {
+        if (!isSoil(ProjectJson::string(object, "type")) || object.contains("medium")) continue;
+        if (arrayMember(object, "meshes").empty()) bind(object, emptyObject, false);
+        else for (auto& mesh : object["meshes"]) bind(mesh, object, false);
+    }
+}
+}
+
+// 从工程文件装载配置，多模式工程按请求选取对应段。
 ProjectJson ProjectJson::load(const std::string& path, std::string_view mode) {
     if (path.empty()) throw std::invalid_argument("Project path is required");
     ProjectJson result;
@@ -126,17 +255,23 @@ ProjectJson ProjectJson::load(const std::string& path, std::string_view mode) {
         else if (string(*configuration, "outDir").empty())
             (*configuration)["outDir"] = "output/" + std::string(mode);
     }
-    result.m_configuration = objectMember(result.m_root, "configuration");
-    if (result.m_configuration.empty()) throw std::runtime_error("project.json has no configuration object");
+    if (objectMember(result.m_root, "configuration").empty()) throw std::runtime_error("project.json has no configuration object");
+    importSoilMoisture(result.m_root["configuration"]);
+    bindSoilMoisture(result.m_root["configuration"]);
+    result.m_configuration = result.m_root["configuration"];
     return result;
 }
 
 // 配置段访问器：均返回 configuration 下对应成员；缺失时返回空对象/空数组。
 // 注意 objects() 取的是 configuration.objects.items，meteorology() 对应键名 "meteo"。
 const ProjectJson::Json& ProjectJson::scene() const { return objectMember(m_configuration, "scene"); }
+// 借出光照配置，缺失时使用空对象。
 const ProjectJson::Json& ProjectJson::light() const { return objectMember(m_configuration, "light"); }
+// 借出传感器与观测几何配置，缺失时使用空对象。
 const ProjectJson::Json& ProjectJson::sensor() const { return objectMember(m_configuration, "sensor"); }
+// 借出控制参数段，供后端和物理方法解析共用。
 const ProjectJson::Json& ProjectJson::control() const { return objectMember(m_configuration, "control"); }
+// 显式尺寸优先；仅在启用自动模式且尺寸不全时请求按建筑几何估计。
 urban::Canyon ProjectJson::urbanCanyon() const {
     const auto& settings = control();
     const auto it = settings.find("urbanAerodynamics");
@@ -154,14 +289,23 @@ urban::Canyon ProjectJson::urbanCanyon() const {
     canyon.roughnessMethod = method_options::controlOption<stream::unified::UrbanRoughnessMethod>(settings);
     return canyon;
 }
+// 返回 objects.items 数组而非包含该数组的外层对象。
 const ProjectJson::Json& ProjectJson::objects() const { return arrayMember(objectMember(m_configuration, "objects"), "items"); }
+// 获取供材质绑定引用的光谱条目序列。
 const ProjectJson::Json& ProjectJson::spectra() const { return arrayMember(m_configuration, "spectra"); }
+// 获取冠层参数条目，保留原有索引顺序。
 const ProjectJson::Json& ProjectJson::canopies() const { return arrayMember(m_configuration, "canopies"); }
+// 获取热学参数条目，缺失时返回空数组。
 const ProjectJson::Json& ProjectJson::thermals() const { return arrayMember(m_configuration, "thermals"); }
+// 获取材质绑定列表，不在访问器内解析物理参数。
 const ProjectJson::Json& ProjectJson::materials() const { return arrayMember(m_configuration, "materials"); }
+// 将气象输入接口映射到配置中的 meteo 段。
 const ProjectJson::Json& ProjectJson::meteorology() const { return objectMember(m_configuration, "meteo"); }
+// 获取大气传输和环境配置。
 const ProjectJson::Json& ProjectJson::atmosphere() const { return objectMember(m_configuration, "atmosphere"); }
+// 获取流体配置，未配置时采用空对象。
 const ProjectJson::Json& ProjectJson::fluid() const { return objectMember(m_configuration, "fluid"); }
+// 优先读取配置段的被动微波选项，再回退到根级同名段。
 const ProjectJson::Json& ProjectJson::microwave() const {
     const auto& cfg = objectMember(m_configuration, "microwave");
     if (!cfg.empty()) return cfg;
@@ -205,6 +349,7 @@ stream::MicrowaveAtmosphereConfig ProjectJson::microwaveAtmosphereConfig(std::ve
     return cfg;
 }
 
+// 将被动微波设置转成可执行的传感器与波段参数。
 histream::mw3d::Config ProjectJson::microwaveConfig() const {
     histream::mw3d::Config cfg;
     const auto& mw = microwave();
@@ -246,12 +391,7 @@ histream::mw3d::Config ProjectJson::microwaveConfig() const {
     const double baseMaxVwc = std::clamp(numOf(mw, "maxVwc", "max_vwc", stream::kDefaultMicrowaveMaxVwc), 0.0, 1000.0);
     const double baseQ = numOf(mw, "q", nullptr, -1.0);
 
-    bool smGiven = false;
-    double smVal = numOf(mw, "soilMoisture", "soil_moisture", -1.0, &smGiven);
-    if (smGiven) {
-        if (smVal > 1.0 && smVal <= 80.0) smVal *= 0.01;
-        if (smVal >= 0.0 && smVal <= 0.8) cfg.soilMoistureOverride = smVal;
-    }
+    cfg.soilMoistureOverride = microwaveSoilOverride(mw, "microwave");
     cfg.skyBrightnessK = std::clamp(numOf(mw, "skyBrightnessK", "sky_brightness_k", 0.0), 0.0, 350.0);
     cfg.buildingPermittivity = pairOf(mw, "buildingPermittivity", cfg.buildingPermittivity);
     cfg.woodPermittivity = pairOf(mw, "woodPermittivity", cfg.woodPermittivity);
@@ -329,12 +469,14 @@ histream::mw3d::Config ProjectJson::microwaveConfig() const {
     return cfg;
 }
 
+// 定位主动雷达配置，兼容根级工程字段。
 const ProjectJson::Json& ProjectJson::radar() const {
     const auto& cfg = objectMember(m_configuration, "radar");
     if (!cfg.empty()) return cfg;
     return objectMember(m_root, "radar");
 }
 
+// 把雷达配置交由统一的波段与极化参数解析入口处理。
 histream::mw3d::RadarConfig ProjectJson::radarConfig() const {
     const auto& rd = radar();
     if (rd.empty() || !boolean(rd, "enabled", false)) return {};
@@ -381,9 +523,7 @@ histream::mw3d::RadarConfig ProjectJson::radarConfigFrom(const Json& rd) const {
     const double defMaxVwc = std::clamp(numOf(rd, "maxVwc", "max_vwc", stream::kDefaultRadarMaxVwc), 0.0, 1000.0);
     const double defWind = std::clamp(numOf(rd, "waterWindMs", "water_wind_ms", stream::kDefaultRadarWaterWindMs), 0.5, 60.0);
 
-    bool smGiven = false;
-    const double smOv = numOf(rd, "soilMoisture", "soil_moisture", -1.0, &smGiven);
-    if (smGiven && smOv >= 0.0) cfg.soilMoistureOverride = smOv > 1.0 && smOv <= 80.0 ? smOv * 0.01 : std::clamp(smOv, 0.0, 0.8);
+    cfg.soilMoistureOverride = microwaveSoilOverride(rd, "radar");
 
     cfg.buildingPermittivity = pairOf(rd, "buildingPermittivity", cfg.buildingPermittivity);
     cfg.woodPermittivity = pairOf(rd, "woodPermittivity", cfg.woodPermittivity);
@@ -458,6 +598,7 @@ histream::mw3d::RadarConfig ProjectJson::radarConfigFrom(const Json& rd) const {
     return cfg;
 }
 
+// 定位激光雷达配置，兼容根级工程字段。
 const ProjectJson::Json& ProjectJson::lidar() const {
     const auto& cfg = objectMember(m_configuration, "lidar");
     if (!cfg.empty()) return cfg;
@@ -486,6 +627,7 @@ double boundedNumber(const ProjectJson::Json& obj, const char* section, const ch
     return value;
 }
 
+// 统一文本大小写，便于匹配平台或模式别名。
 std::string lowerText(std::string text) {
     for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
@@ -619,6 +761,7 @@ histream::lidar::Config ProjectJson::lidarConfig() const {
     return cfg;
 }
 
+// 定位毫米波点云传感器配置，兼容根级工程字段。
 const ProjectJson::Json& ProjectJson::mmwave() const {
     const auto& cfg = objectMember(m_configuration, "mmwave");
     if (!cfg.empty()) return cfg;

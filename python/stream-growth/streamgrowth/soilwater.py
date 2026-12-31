@@ -30,11 +30,13 @@ class CanopyWater:
     FIELDS = ("canopy_water_mm", "throughfall_mm", "wet_evaporation_mm", "observation_delta_mm",
               "drainage_mm", "runoff_mm", "water_balance_error_mm")
 
+    # 初始化单位叶面积截留容量、单点冠层蓄水和日水量账本。
     def __init__(self, capacity_per_lai):
         self.capacity_per_lai = capacity_per_lai
         self.store = np.zeros(1)
         self.rows = []
 
+    # 保存校正前的日初总水量，将根区观测增量与自然通量分开记账。
     def begin(self, water, observed, *, obs_weight: float = 1.0, obs_depth_cm: float | None = None):
         # 根区观测代表日初剖面均值。支持置信权重与探头深度折减；外部改变量单列，不当作降雨或灌溉。
         self.previous = (water.w_root + water.w_low) * 10 + self.store
@@ -67,6 +69,7 @@ class CanopyWater:
         self.voxel_delta = (corrected - water.w_root) * 10
         water.w_root[:] = corrected
 
+    # 将降水与冠层存水分配给截留、穿透和蒸发，返回穿透水及剩余蒸发需求。
     def partition(self, rain, lai, potential):
         # 日初绿叶面积约束蓄水；叶面积减少时超额水随穿透雨返回地面。
         incoming = self.store + rain
@@ -77,6 +80,7 @@ class CanopyWater:
         self.store[:] = retained - self.evap
         return self.through, potential - self.evap
 
+    # 补记截留部分的降雨，按日差分排水和径流，记录收支闭合误差。
     def finish(self, water, rain, irr, tra, evs):
         # Bucket 内部 drainage 是 cm，runoff 已是 mm。累计降雨仍按冠层上方记录。
         water.totals["rain"] += rain - self.through
@@ -88,7 +92,9 @@ class CanopyWater:
             self.store, self.through, self.evap, self.delta, drain, runoff, error))})
 
 
+# 同时追踪根区和下层土壤蓄水，并累计供水和损失通量。
 class Bucket:
+    # 按根深与持水参数设置各层初始水量，清零累计收支。
     def __init__(self, n, *, smw, smfc, sm0, rd, rdm, initial_fraction, regime, sope=10.0, infiltration_loss=0.0):
         self.n = n
         self.smw, self.smfc, self.sm0 = smw, smfc, sm0
@@ -113,6 +119,7 @@ class Bucket:
             return self.sm0.copy()
         return np.full(self.n, np.nan)
 
+    # 以萎蔫点至田间持水量的间距归一化根区含水量，不在此处截断。
     def relative_available(self):
         return (self.w_root / self.rd - self.smw) / np.maximum(self.smfc - self.smw, 1e-6)
 

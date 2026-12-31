@@ -1,5 +1,6 @@
 // Included by voxeleb.cpp. Reuse saved thermal states without advancing energy balance.
 namespace {
+// 确认文件字节数与样本类型和数量一致后读取原始状态，短读即报错。
 template<class T>
 std::vector<T> observerRead(const std::filesystem::path& path, size_t count) {
     if (std::filesystem::file_size(path) != count * sizeof(T))
@@ -11,6 +12,7 @@ std::vector<T> observerRead(const std::filesystem::path& path, size_t count) {
     return data;
 }
 
+// 通过暂存缓冲同步上传状态，在计算着色器访问前建立传输写入屏障。
 void observerUpload(const std::shared_ptr<VoxelebIO>& io, const nvvk::Buffer& destination,
                     const void* data, VkDeviceSize bytes) {
     nvvk::Buffer staging = io->m_pAlloc->createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -35,6 +37,7 @@ void observerUpload(const std::shared_ptr<VoxelebIO>& io, const nvvk::Buffer& de
 }
 }
 
+// 核对透视观测清单和体元对应关系，复用已存热状态成像而不推进能量平衡。
 bool Voxeleb::runObserver(std::shared_ptr<VoxelebIO>& io, std::shared_ptr<FileIO>& fileio,
                          const std::string& manifestPath) {
     using Json = ProjectJson::Json;

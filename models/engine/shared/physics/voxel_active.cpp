@@ -36,6 +36,7 @@ struct CanopyTable {
     int structureType{0};
 };
 
+// 按叶倾角分布预计算各冠层在离散入射方向上的投影参数。
 std::vector<CanopyTable> buildCanopyTables(const std::vector<Canopy>* canopies)
 {
     std::vector<CanopyTable> tables;
@@ -68,6 +69,7 @@ std::vector<CanopyTable> buildCanopyTables(const std::vector<Canopy>* canopies)
 // 体元坐标与地面：世界（米，场景中心为水平原点）↔ 体元索引。
 class VoxelFrame : public rayscene::ActiveGeometry {
 public:
+    // 校验体元网格和关联表，建立传感器共用的坐标与地面高度参考。
     VoxelFrame(const mw3d::VoxelSceneView& view, double sizeNorth, double sizeEast)
         : m_view(view), m_sizeNorth(std::max(0.01, sizeNorth)), m_sizeEast(std::max(0.01, sizeEast))
     {
@@ -85,17 +87,24 @@ public:
         m_canopies = buildCanopyTables(view.canopies);
     }
 
+    // 读取体元域北向实际跨度。
     double sizeNorth() const override { return m_sizeNorth; }
+    // 读取体元域东向实际跨度。
     double sizeEast() const override { return m_sizeEast; }
+    // 判断是否已识别出可测高的地面。
     bool hasGround() const override { return m_hasGround; }
+    // 返回预计算的场景中心地面高程。
     double centreGround() const override { return m_centreGround; }
+    // 查询体元地面高度，无有效高程时采用备用值。
     double groundHeight(double north, double east, double fallback) const override
     {
         const double y = groundHeightImpl(north, east, fallback);
         return std::isfinite(y) ? y : fallback;
     }
 
+    // 借出网格、体元及材质索引的只读场景视图。
     const mw3d::VoxelSceneView& view() const { return m_view; }
+    // 返回世界距离与索引空间之间换算所需的体元边长。
     double length() const { return m_length; }
     // minTimeVoxels：起点最小步长（体元索引单位）。2026-12-15：毫米波二次射线从表面出发，需体元尺度的
     // 最小步长避免立即命中自身（与 voxel_microwave.cpp 二次射线 minTime = 1e-3 体元同一做法）。
@@ -104,7 +113,9 @@ public:
         return {{origin[0] / m_length + m_halfX, origin[1] / m_length, origin[2] / m_length + m_halfZ},
                 {dir[0], dir[1], dir[2]}, minTimeVoxels, maxRangeM / m_length};
     }
+    // 校验网格编号并判断其是否对应地面。
     bool isGroundMesh(int meshId) const { return meshId >= 0 && meshId == m_groundMesh; }
+    // 按冠层编号查预计算表，索引无效时不返回表项。
     const CanopyTable* canopy(const MeshLink& mesh) const
     {
         return mesh.canopyId >= 0 && static_cast<std::size_t>(mesh.canopyId) < m_canopies.size()
@@ -116,6 +127,7 @@ public:
         const CanopyTable* c = canopy(mesh);
         return mesh.type == static_cast<int>(Type::VEGETATION) && c && c->structureType == 1;
     }
+    // 根据方向余弦绝对值查找受限的离散角度分箱。
     static std::size_t muBin(double mu) { return static_cast<std::size_t>(std::clamp(static_cast<int>(std::abs(mu) * kMuBins), 0, kMuBins - 1)); }
 
 private:
@@ -124,6 +136,7 @@ private:
         double y{std::numeric_limits<double>::quiet_NaN()};
         double top{0.0};
     };
+    // 在遍历占据区间时筛选地面命中，忽略上方非地面对象。
     static bool visitGround(void* context, const voxelrt::OccupiedVoxelHit& hit, double)
     {
         auto& probe = *static_cast<GroundProbe*>(context);
@@ -134,6 +147,7 @@ private:
         probe.y = (probe.top - hit.time) * probe.frame->m_length;
         return false;
     }
+    // 将工程位置转换为索引空间的垂直射线，提取地面高程。
     double groundHeightImpl(double north, double east, double fallback) const
     {
         if (m_groundMesh < 0) return fallback;
@@ -166,14 +180,21 @@ mw3d::SurfaceKind surfaceKind(const VoxelFrame& frame, int meshId, const MeshLin
 // ---------------------------------------------------------------- 激光雷达
 class VoxelLidarScene final : public lidar::SceneModel {
 public:
+    // 绑定共用体元坐标系与激光波长的材质光学表。
     VoxelLidarScene(const VoxelFrame& frame, const std::vector<std::array<double, 2>>& optics)
         : m_frame(frame), m_optics(optics) {}
+    // 将北向场景尺度传递给激光扫描规划器。
     double sizeNorth() const override { return m_frame.sizeNorth(); }
+    // 将东向场景尺度传递给激光扫描规划器。
     double sizeEast() const override { return m_frame.sizeEast(); }
+    // 向激光扫描器报告是否存在地面参考。
     bool hasGround() const override { return m_frame.hasGround(); }
+    // 为激光平台高度提供场景中心高程。
     double centreGround() const override { return m_frame.centreGround(); }
+    // 通过共用体元坐标系查询激光航线上指定位置的高程。
     double groundHeight(double north, double east, double fallback) const override { return m_frame.groundHeight(north, east, fallback); }
 
+    // 把光斑子射线转换到网格空间，按占据区间累计激光回波。
     void traceSubRay(const Vector3& origin, const Vector3& dir, double weight, double maxRange, bool leafTransmission,
                      int, std::vector<lidar::SubRayReturn>& out) const override
     {
@@ -197,12 +218,14 @@ private:
     };
     // 2026-12-15：双程透过率终止阈值（= 原单程 1e-4 的平方，与 MeshSceneModel 单程 energy<1e-4 同一判据）。
     static constexpr double kMinTwoWay = 1.0e-8;
+    // 按网格光谱编号读取激光反射与透射参数。
     std::array<double, 2> optics(const MeshLink& mesh) const
     {
         if (mesh.spectralId >= 0 && static_cast<std::size_t>(mesh.spectralId) < m_optics.size())
             return m_optics[static_cast<std::size_t>(mesh.spectralId)];
         return {0.2, 0.0};
     }
+    // 处理单个激光穿越区间，根据材质和剩余能量决定是否继续传播。
     static bool visit(void* context, const voxelrt::OccupiedVoxelHit& hit, double exitTime)
     {
         auto& w = *static_cast<Walk*>(context);
@@ -262,6 +285,7 @@ private:
 // ---------------------------------------------------------------- 毫米波雷达
 class VoxelScatterScene final : public mmwave::ScatterScene {
 public:
+    // 绑定毫米波散射场景并统计土壤含水量来源与范围。
     explicit VoxelScatterScene(const VoxelFrame& frame) : m_frame(frame)
     {
         // 2026-12-15：土壤体元的含水量来源与范围（与表面散射同一取值 vs::voxelSoilMoisture），写入摘要 sceneDiagnostics。
@@ -289,13 +313,20 @@ public:
         m_summary = js.str();
         std::cout << "MMWAVE\tsoilMoisture\t" << m_summary << std::endl;
     }
+    // 返回场景装配时生成的微波诊断 JSON。
     std::string summaryJson() const override { return m_summary; }
+    // 向毫米波路径规划器提供北向跨度。
     double sizeNorth() const override { return m_frame.sizeNorth(); }
+    // 向毫米波路径规划器提供东向跨度。
     double sizeEast() const override { return m_frame.sizeEast(); }
+    // 判断毫米波平台是否可使用地面高程。
     bool hasGround() const override { return m_frame.hasGround(); }
+    // 读取毫米波平台共用的中心参考高程。
     double centreGround() const override { return m_frame.centreGround(); }
+    // 按毫米波平台位置查询高程，由共用坐标系处理缺测。
     double groundHeight(double north, double east, double fallback) const override { return m_frame.groundHeight(north, east, fallback); }
 
+    // 沿毫米波射线遍历体元，回调植被散射并保留不透明面命中。
     mmwave::SurfaceHit walk(const Vector3& origin, const Vector3& dir, double maxRange, int,
                             const mmwave::VegetationVisitor& onVegetation) const override
     {
@@ -314,6 +345,7 @@ private:
         const mmwave::VegetationVisitor* onVegetation;
         mmwave::SurfaceHit result;
     };
+    // 按命中材质决定累计体散射还是在刚性表面结束遍历。
     static bool visit(void* context, const voxelrt::OccupiedVoxelHit& hit, double exitTime)
     {
         auto& w = *static_cast<Walk*>(context);
@@ -358,6 +390,7 @@ private:
 
 }  // namespace
 
+// 只为已启用的传感器装配体元场景，复用激光及毫米波模拟入口。
 void runVoxelActiveSensors(const VoxelActiveRequest& request)
 {
     if (!request.lidar.enabled && !request.mmwave.enabled) return;

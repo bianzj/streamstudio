@@ -60,11 +60,15 @@ public:
     // Instantaneous temperature-like (K) or other state variable linearly interpolated in time.
     double temperature(const std::string& variable, double unixSeconds) const;
     double state(const std::string& variable, double unixSeconds) const;
+    // 仅当坡度超过弧度容差时才启用倾斜接收面计算。
     bool tilted() const { return slope_ > 1e-6; }
     // GPU 气象前置的像元静态量：插值权重、高程差、接收面坡度 / 坡向（弧度）。
     const ForcingWeights& weights() const { return weights_; }
+    // 返回像元与强迫源的高程差（m），供气温和气压订正使用。
     double elevationShift() const { return shift_; }
+    // 返回接收面的坡度（弧度），不再重复做角度转换。
     double slopeRadians() const { return slope_; }
+    // 返回接收面的坡向（弧度），与入射方向在同一角度制下计算。
     double aspectRadians() const { return aspect_; }
     SurfaceShortwave surfaceShortwave(double unixSeconds, double szaDeg, int dayOfYear, bool enforceLimit) const;
     // FIX(2026-11-21 C10): same, with the solar position of the caller (NREL SPA zenith / azimuth, degrees) instead of

@@ -44,6 +44,7 @@ class Transfer(NamedTuple):
     converged: jnp.ndarray
 
 
+# 校验图索引并转换为无符号 32 位向量。
 def _uint_vector(value):
     raw = np.asarray(value)
     if raw.ndim != 1 or np.any(raw < 0) or np.any(raw > INACTIVE_SIDE) or np.any(raw != np.trunc(raw)):
@@ -152,12 +153,14 @@ def longwave_transfer(graph, rho, tau, temperature_sunlit, temperature_shaded, s
                      mode, s, None, iterations)
 
 
+# 按地面侧权重汇总辐射度。
 def _ground_mean(graph, b, sky):
     if graph.ground_side.size == 0:
         return sky
     return jnp.sum(graph.ground_weight.astype(b.dtype) * b[graph.ground_side])
 
 
+# 归一化有效入射量，无权重时回退到天空值。
 def _incoming(graph, b, sky, ground):
     inactive = graph.ground_count == INACTIVE_SIDE
     diffuse = jax.ops.segment_sum(graph.edge_count.astype(b.dtype) * b[graph.neighbor], graph.receiver,
@@ -181,6 +184,7 @@ def incident_radiation(graph, radiosity, direct, sky):
     return incident.reshape(shape)
 
 
+# 叠加直射并限制入射量非负。
 def _incident(graph, b, direct, sky, ground, *, engine):
     if engine and jax.config.x64_enabled:
         incident = _incoming(graph, b.astype(jnp.float64), sky.astype(jnp.float64), ground.astype(jnp.float64))
@@ -190,6 +194,7 @@ def _incident(graph, b, direct, sky, ground, *, engine):
     return jnp.maximum(0.0, incident + direct)
 
 
+# 恢复批次与面元侧维度，诊断项不含侧轴。
 def _transfer(graph, rho, tau, source, direct, sky, initial, iterations, relaxation, mode, s, reference, batch):
     if mode not in ("engine", "exact"):
         raise ValueError(f"unknown transfer mode {mode!r}")
@@ -207,6 +212,7 @@ def _transfer(graph, rho, tau, source, direct, sky, initial, iterations, relaxat
     fields = tuple(jnp.broadcast_to(jnp.asarray(x, dtype), shape).reshape((-1, sides))
                    for x in (rho, tau, source, direct, seed))
     sky_fields = tuple(jnp.broadcast_to(jnp.asarray(x, dtype), shape[:-1]).reshape(-1) for x in (sky, sw_ref))
+    # 把单组光学参数和边界值交给图求解器。
     def single(r, t, src, beam, start, sk, ref):
         return _single(graph, r, t, src, beam, start, sk, ref, iterations, relaxation, mode,
                        reference is not None, max(1, batch), s)
@@ -219,15 +225,19 @@ def _transfer(graph, rho, tau, source, direct, sky, initial, iterations, relaxat
                     *(x.reshape(shape[:-1]) for x in out[2:]))
 
 
+# 求单组辐射度、入射和地面项，并报告残差与收敛情况。
 def _single(graph, rho, tau, source, beam, initial, sky, reference, iterations, relaxation, mode, adaptive, batch, s):
     opposite = jnp.arange(rho.size, dtype=jnp.int32) ^ 1
 
+    # 本侧反射与对侧透射共同形成出射量。
     def optics(h):
         return rho * h + tau * h[opposite]
 
+    # 用当前辐射度更新地面均值及图上传入量。
     def reflected(b, sk):
         return _incoming(graph, b, sk, _ground_mean(graph, b, sk))
 
+    # 将自身源项与两侧散射组成不动点目标。
     def target(b):
         h = reflected(b, sky) + beam
         return source + rho * h + tau * h[opposite]
@@ -235,17 +245,21 @@ def _single(graph, rho, tau, source, beam, initial, sky, reference, iterations, 
     if mode == "exact":
         zero = jnp.zeros_like(sky)
         right = source + optics(reflected(jnp.zeros_like(initial), sky) + beam)
+        # 去掉外部天空驱动，构造恒等减散射的线性算子。
         def linear(b):
             return b - optics(reflected(b, zero))
 
         exact_tol = s["tol.radiosity_exact"]
+        # 返回根及随根传递的迭代次数和变化量。
         def solve(_, start):
             value, (count, delta) = _solve_linear(linear, right, start, iterations, exact_tol)
             # custom_root requires floating-point auxiliary tangents. Carry
             # the integer count as bits to preserve its exact int32 value.
             return value, (lax.bitcast_convert_type(count, jnp.float32), delta)
 
+        # 通过自定义线性求解同时支持正向与转置求导。
         def tangent_solve(operator, rhs):
+            # 从零初值求解切向系统，只取解向量。
             def solve_tangent(matvec, value):
                 return _solve_linear(matvec, value, jnp.zeros_like(value), iterations, exact_tol)[0]
 
@@ -277,17 +291,21 @@ def _single(graph, rho, tau, source, beam, initial, sky, reference, iterations, 
     return Transfer(b, incident, ground, performed, delta, residual, converged)
 
 
+# 容差不能小于当前数据幅值对应的舍入尺度。
 def _numerical_tolerance(rhs, requested):
     return jnp.maximum(requested, jnp.finfo(rhs.dtype).eps * jnp.max(jnp.abs(rhs)))
 
 
+# 返回线性系统近似解、迭代次数和最大绝对残差。
 def _solve_linear(matvec, rhs, initial, iterations, exact_tol, relaxation=1.0):
     tolerance = _numerical_tolerance(rhs, exact_tol)
 
+    # 仅在残差超限且尚有预算时继续。
     def active(state):
         i, _, residual = state
         return (i < iterations) & (jnp.max(jnp.abs(residual)) > tolerance)
 
+    # 更新近似解后用原始算子重新计算残差。
     def step(state):
         i, x, residual = state
         new = x + relaxation * residual
@@ -297,7 +315,9 @@ def _solve_linear(matvec, rhs, initial, iterations, exact_tol, relaxation=1.0):
     return value, (i, jnp.max(jnp.abs(residual)))
 
 
+# 执行 Jacobi 迭代并保留步数及末次变化量。
 def _jacobi(target, initial, iterations, relax, adaptive, batch, threshold):
+    # 冻结已停止的解，按检查间隔更新自适应停止标志。
     def step(i, state):
         b, count, delta, stopped = state
         updated = b * (1.0 - relax) + target(b) * relax

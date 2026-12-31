@@ -40,13 +40,19 @@
 #define PX_OUT_ARR(T) out T
 #define PX_INOUT_ARR(T) inout T
 // 与 std::min / max / clamp 相同的取舍规则（相等取第一个；clamp 让 NaN 原样通过）；GLSL 内建 min/max 遇 NaN 未定义。
+// 选择较小值，比较不成立时保留左值以匹配 CPU 分支。
 float px_min(float a, float b) { return b < a ? b : a; }
+// 选择较大值，参数相等时仍保留左值。
 float px_max(float a, float b) { return a < b ? b : a; }
+// 按顺序检查上下界，比较均不成立时保留原值，包括 NaN。
 float px_clamp(float x, float lo, float hi) { return x < lo ? lo : (hi < x ? hi : x); }
 // expm1 / log1p：小参数用级数，避免 exp(x)-1、log(1+x) 的相消。
 float px_expm1(float x) { return abs(x) < 1e-3 ? x * (1.0 + x * (0.5 + x * (1.0 / 6.0))) : exp(x) - 1.0; }
+// 小参数使用三次展开计算 log(1+x)，避免加一时丢失有效位。
 float px_log1p(float x) { return abs(x) < 1e-3 ? x * (1.0 - x * (0.5 - x * (1.0 / 3.0))) : log(1.0 + x); }
+// 对商向零截断再求余，与 C++ 的 fmod 对齐。
 float px_fmod(float x, float y) { return x - y * trunc(x / y); }
+// 同时排除 NaN 与正负无穷，供像元质量检查使用。
 bool px_isfinite(float x) { return !isnan(x) && !isinf(x); }
 #define PX_EXP(x) exp(x)
 #define PX_EXPM1(x) px_expm1(x)
@@ -96,6 +102,7 @@ bool px_isfinite(float x) { return !isnan(x) && !isinf(x); }
 // 光学（px_opticalPrepareSlope、pixel_structured.h px_structuredOpticalSetup）与 EB 接收面短波（pixel_meteo.h
 // pxm_surfaceShortwave）共用这一处定义（pixel_shortwave.h 锥面直射按面积归一、不发散，不用）。
 #define PX_SLOPE_SUN_COS_MIN 0.0871557427476582
+// 为坡面太阳方向余弦设置下限，避免掠入射时除数趋零。
 PX_FN PX_D px_slopeSunCosine(PX_D cosZenith) { return PX_DMAX(cosZenith, PX_D(PX_SLOPE_SUN_COS_MIN)); }
 
 #ifndef __cplusplus
@@ -107,6 +114,7 @@ const float PX_GAUSS64_WEIGHT[64] = float[64](0.00178328072, 0.00414703326, 0.00
 // ---------------------------------------------------------------- 角度工具
 // 天顶角限幅到 89.999°（避免 tan/cos 在地平线发散）及其余弦。
 PX_FN PX_D px_zenith(PX_D angle) { return PX_DMIN(PX_DABS(angle), PX_D(89.999)); }
+// 限制天顶角后由度转弧度，计算投影余弦。
 PX_FN PX_D px_cosine(PX_D angle) { return PX_DCOS(px_zenith(angle) * PX_D(PX_PI) / PX_D(180.0)); }
 
 // ---------------------------------------------------------------- 四组分比例（canopy.cpp）
@@ -301,12 +309,15 @@ struct PxHom {
     PX_R radiance[PX_HOM_STATES];
 };
 
+// 均匀冠层节点零代表土壤，其他节点为叶层。
 PX_FN bool px_homSoil(int node) { return node == 0; }
+// 将两层叶片映射到向下辐射状态，土壤没有对应状态。
 PX_FN int px_homDown(int node) { return node == 1 ? 3 : (node == 2 ? 4 : -1); }
 
 // 漫射截获 X(τ) = 1 − 2 E3(τ)。
 PX_FN PX_R px_intercept(PX_IN(PX_R) opticalDepth) { return PX_R(1.0) - 2.0 * PX_E3T(opticalDepth); }
 
+// 把非负 LAI 均分为两层，预计算土壤和叶层之间的辐射交换。
 PX_FN PxHom px_homBuild(PX_IN(PX_R) lai)
 {
     PxHom h;
@@ -714,6 +725,7 @@ struct PxOpticalPre {
     bool facing;  // false = 坡面背向传感器（光学结果为 NaN）
 };
 
+// 预计算与波长无关的直散比例及观测几何，供多个光学波段复用。
 PX_FN PxOpticalPre px_opticalPrepare(PX_IN(PX_R) lai, PX_D hotspot, PX_D sunZenith, PX_D sunAzimuth, PX_D viewZenith,
                                      PX_D viewAzimuth, PX_D diffuseFraction, bool sunlit)
 {
@@ -828,6 +840,7 @@ struct PxLocalView {
     PX_D facetAspect;  // 平地 0
 };
 
+// 由坡度与坡向把太阳和观测方向转换到局地坐标，并判断可见性。
 PX_FN bool px_localView(PX_D slopeDeg, PX_D aspectDeg, PX_D sza, PX_D saa, PX_D vza, PX_D vaa, PX_OUT(PxLocalView) local)
 {
     local.sza = sza;
@@ -919,12 +932,11 @@ PX_FN PxOpticalPre px_opticalPrepareSlope(PX_IN(PX_R) lai, PX_D hotspot, PX_D su
     return pre;
 }
 // ---------------------------------------------------------------- 土壤发射率（soil_emissivity.h）
-// 含水量 → 湿度权重 1 − exp(−max(SMC − 0.05, 0)/0.25)；含水量 > 1 按百分数；非有限含水量取 0（干端）。
+// 体积含水量 → 湿度权重 1 − exp(−max(SMC − 0.05, 0)/0.25)；非有限或超出 [0,1] m³/m³ 时取干端。
 PX_FN PX_R px_soilWetWeight(PX_IN(PX_R) moisture)
 {
-    if (!PX_ISFINITE(moisture)) return PX_R(0.0);
-    PX_R m = PX_VAL(moisture) > PX_D(1.0) ? moisture * 0.01 : moisture;
-    PX_R above = PX_MAX(PX_CLAMP(m, 0.0, 1.0) - 0.05, 0.0);
+    if (!PX_ISFINITE(moisture) || PX_VAL(moisture) < PX_D(0.0) || PX_VAL(moisture) > PX_D(1.0)) return PX_R(0.0);
+    PX_R above = PX_MAX(PX_CLAMP(moisture, 0.0, 1.0) - 0.05, 0.0);
     return PX_R(1.0) - PX_EXP(-above / 0.25);
 }
 
@@ -938,6 +950,7 @@ PX_FN PX_D px_soilSaturatedEmissivity(PX_D dryEmissivity, PX_D wetEmissivity)
     return wet < dry ? dry : wet;
 }
 
+// 按土壤水分在干端与湿端发射率之间插值，保护无效输入。
 PX_FN PX_R px_soilEmissivityAtMoisture(PX_D dryEmissivity, PX_D wetEmissivity, PX_IN(PX_R) moisture)
 {
     PX_D dry = PX_DCLAMP(PX_ISFINITE(dryEmissivity) ? dryEmissivity : PX_D(0.955), PX_D(0.0), PX_D(1.0));
@@ -949,11 +962,13 @@ PX_FN PX_R px_soilEmissivityAtMoisture(PX_D dryEmissivity, PX_D wetEmissivity, P
 #define PX_PLANCK_C1 1.19104297239718841e8
 #define PX_PLANCK_C2 14387.768775039338
 
+// 由开尔文温度与微米波长计算单色黑体辐亮度。
 PX_FN PX_R px_planck(PX_IN(PX_R) temperatureK, PX_D wavelengthUm)
 {
     return PX_D(PX_PLANCK_C1) / PX_DPOW5(wavelengthUm) / PX_EXPM1(PX_D(PX_PLANCK_C2) / (wavelengthUm * temperatureK));
 }
 
+// 由正辐亮度反演开尔文亮温，非正输入返回 NaN。
 PX_FN PX_R px_inversePlanck(PX_IN(PX_R) radiance, PX_D wavelengthUm)
 {
     if (!(radiance > 0.0)) return PX_R(PX_NAN);
@@ -970,11 +985,13 @@ struct PxThermalPrep {
     PX_R reflectivity;  // 方向—半球反射率（Kirchhoff）
 };
 
+// 按日照土、阴影土、日照叶、阴影叶的顺序读取组分值。
 PX_FN PX_R px_four(PX_IN(PxFour) f, int k)
 {
     return k == 0 ? f.soilSun : (k == 1 ? f.soilShade : (k == 2 ? f.leafSun : f.leafShade));
 }
 
+// 校验有效组分的温度和权重，预计算有效发射率及天空反射比例。
 PX_FN PxThermalPrep px_thermalPrepare(PX_IN(PxFour) w, PX_IN(PxFour) wf, PX_IN(PxFour) temperatures)
 {
     PxThermalPrep prep;

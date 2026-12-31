@@ -30,6 +30,7 @@
 // 生命周期内需保持存活，否则 TLAS 句柄失效。
 class AccelStruct {
 public:
+    // 创建加速结构管理对象；实际构建须等场景缓冲就绪。
     AccelStruct(){};
 
     // 把一个 MeshBuffer（设备端顶点/索引缓冲）转成一个 BLAS 的三角形几何输入。

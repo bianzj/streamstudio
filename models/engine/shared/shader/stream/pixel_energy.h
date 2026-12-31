@@ -1,9 +1,9 @@
 // ==========================================================================
 // 文件：pixel_energy.h
-// 功能：像元引擎四组分能量平衡（PixelEB 的单节点求解）——GLSL（双精度）/ C++17 单源核（2026-12-11，像元引擎完整 GPU 版本）。
+// 功能：像元引擎四组分能量平衡（PixelEB 的单节点求解）——GLSL（单精度）/ C++17 单源核（2026-12-11，像元引擎完整 GPU 版本）。
 //   C++ 端由 physics/pixel_kernels.h 在 pxd（PXE_T）里包含，与原实现 pixeleb/energy.cpp + heat_conduction.cpp +
 //   shared/physics/unified_exchange.h（用到的部分）逐位相同（tests/stream/pixel_energy_check.cpp 守住）；GLSL 端由
-//   pixel_energy.comp 包含（PXE_T，须 shaderFloat64，超越函数来自 fp64_math.glsl）。须先包含 pixel_canopy.h（hom3 长波）。
+//   pixel_energy.comp 等包含（PXE_T 为 float，按单精度调整有限差分步长和迭代容差）。须先包含 pixel_canopy.h（hom3 长波）。
 // 主要模块（与原 C++ 逐函数对应，函数名加 pxe_ 前缀）：
 //   1. 共用交换关系（unified_exchange.h）：ψ、粗糙子层、冠顶 Kh、阵风、ν、kB⁻¹（Yang / Kanda / Brutsaert）、u*、廓线风速、
 //      整体阻抗、叶片边界层与冠层阻抗网络（ground / scope）、Tetens、Ball–Berry 自洽求解、凝露阻抗、Sellers 土壤阻抗
@@ -18,6 +18,11 @@
 #ifndef PIXEL_ENERGY_H
 #define PIXEL_ENERGY_H
 
+// 保留像元求解器及其隐式导数的舍入顺序：先减 LE，再减 H。
+#define STREAM_BUDGET_LATENT_FIRST 1
+#include "../physical_budget.h"
+#undef STREAM_BUDGET_LATENT_FIRST
+
 #ifndef __cplusplus
 // GLSL：单精度（2026-12-12 用户决定：EB 的 GPU 版本用单精度即可；全 PXE_T 在本机 GPU 上比 128 线程 CPU 慢约 25 倍）。
 // float 下需要换的常数：主元下限（1e-300 下溢为 0）与有限差分步长（1e-6·scale 在 T ≈ 300 K 时小于 float 的 ulp）。
@@ -26,6 +31,7 @@
 #define PXE_FD_STEP 1e-3
 #define PXE_BIG 3.0e38     // 原式的 1e300（float 的上限内）
 #define PXE_BB_TOL 1e-4     // Ball–Berry 的 Ci 二分（ppm）：1e-6 在 float 下到不了（Ci ≈ 300 ppm 的 ulp ≈ 3e-5），每次都会跑满 40 步
+// 对二、三、四次整数幂使用直接乘法，其余指数交给内置幂函数。
 float px_pow(float x, float y)
 {
     if (y == 2.0) return x * x;
@@ -236,6 +242,7 @@ PX_FN PXE_T pxe_zeta(PXE_T zMinusD, PXE_T inverseObukhov)
     return PX_DCLAMP(z, -5.0, 1.0);
 }
 
+// 按受限的稳定度参数计算动量积分修正，无效输入返回中性值。
 PX_FN PXE_T pxe_psim(PXE_T zeta0)
 {
     PXE_T z = zeta0;
@@ -247,6 +254,7 @@ PX_FN PXE_T pxe_psim(PXE_T zeta0)
            PXE_PI / 2.0;
 }
 
+// 求热量积分稳定度修正，区分稳定和不稳定层结。
 PX_FN PXE_T pxe_psih(PXE_T zeta0)
 {
     PXE_T z = zeta0;
@@ -257,6 +265,7 @@ PX_FN PXE_T pxe_psih(PXE_T zeta0)
     return 2.0 * PX_DLOG((1.0 + x * x) / 2.0);
 }
 
+// 结合冠层高度与粗糙子层顶高计算扩散修正因子。
 PX_FN PXE_T pxe_phstar(PXE_T height, PXE_T sublayerTop, PXE_T displacement, PXE_T inverseObukhov)
 {
     PXE_T z = height;
@@ -268,6 +277,7 @@ PX_FN PXE_T pxe_phstar(PXE_T height, PXE_T sublayerTop, PXE_T displacement, PXE_
     return -5.0 * zt;
 }
 
+// 由摩擦速度与粗糙子层几何求冠顶以上的附加阻抗。
 PX_FN PXE_T pxe_roughnessSublayerResistance(PXE_T ustar, PXE_T zr, PXE_T hc, PXE_T d, PXE_T inverseObukhov)
 {
     if (!(PX_DISFINITE(ustar) && PX_DISFINITE(zr) && PX_DISFINITE(hc) && PX_DISFINITE(d))) return 0.0;
@@ -276,6 +286,7 @@ PX_FN PXE_T pxe_roughnessSublayerResistance(PXE_T ustar, PXE_T zr, PXE_T hc, PXE
            ((zr - hc) / PX_DMAX(zr - d, 1.0e-6) - pxe_phstar(zr, zr, d, inverseObukhov) + pxe_phstar(hc, zr, d, inverseObukhov));
 }
 
+// 按冠顶高度和稳定度计算热量涡扩散系数。
 PX_FN PXE_T pxe_canopyTopKh(PXE_T ustar, PXE_T zr, PXE_T hc, PXE_T d, PXE_T inverseObukhov)
 {
     if (!(PX_DISFINITE(ustar) && PX_DISFINITE(zr) && PX_DISFINITE(hc) && PX_DISFINITE(d))) return 1.0e-6;
@@ -287,6 +298,7 @@ PX_FN PXE_T pxe_canopyTopKh(PXE_T ustar, PXE_T zr, PXE_T hc, PXE_T d, PXE_T inve
     return PX_DMAX(kh, 1.0e-6);
 }
 
+// 根据向上显热通量、空气密度和温度估算浮力驱动的对流速度。
 PX_FN PXE_T pxe_convectiveVelocity(PXE_T sensible, PXE_T density, PXE_T airTemperature)
 {
     if (!(PX_DISFINITE(sensible) && PX_DISFINITE(density) && PX_DISFINITE(airTemperature))) return 0.0;
@@ -294,6 +306,7 @@ PX_FN PXE_T pxe_convectiveVelocity(PXE_T sensible, PXE_T density, PXE_T airTempe
     return PX_DCBRT(PXE_GRAVITY * 1000.0 * sensible / (density * PXE_CP * airTemperature));
 }
 
+// 将背景风速与对流速度按平方和合成，避免静风奇异性。
 PX_FN PXE_T pxe_effectiveWind(PXE_T wind, PXE_T wstar)
 {
     PXE_T u = PX_DISFINITE(wind) ? PX_DMAX(wind, 0.05) : 0.05;
@@ -301,6 +314,7 @@ PX_FN PXE_T pxe_effectiveWind(PXE_T wind, PXE_T wstar)
     return PX_DSQRT(u * u + w * w);
 }
 
+// 由绝对温度和帕斯卡气压估算空气运动黏度，注意输入不是 hPa。
 PX_FN PXE_T pxe_airKinematicViscosity(PXE_T airTemperature, PXE_T pressurePa)
 {
     if (!(PX_DISFINITE(airTemperature) && PX_DISFINITE(pressurePa)) || !(airTemperature > 0.0) || !(pressurePa > 0.0))
@@ -308,12 +322,14 @@ PX_FN PXE_T pxe_airKinematicViscosity(PXE_T airTemperature, PXE_T pressurePa)
     return 1.327e-5 * (101325.0 / pressurePa) * PX_DPOW(airTemperature / 273.15, 1.81);
 }
 
+// 将 kB⁻¹ 限制在 [0, 25]，非有限值改用统一缺省常数。
 PX_FN PXE_T pxe_clampKb(PXE_T kb)
 {
     if (!PX_DISFINITE(kb)) return PXE_KB_FALLBACK;
     return PX_DCLAMP(kb, 0.0, 25.0);
 }
 
+// 按 Yang 方案用摩擦速度和显热构造热粗糙度比。
 PX_FN PXE_T pxe_kbYang(PXE_T z0m, PXE_T ustar, PXE_T sensible, PXE_T density, PXE_T viscosity)
 {
     if (!(PX_DISFINITE(z0m) && PX_DISFINITE(ustar) && PX_DISFINITE(sensible) && PX_DISFINITE(density) && PX_DISFINITE(viscosity)) ||
@@ -325,6 +341,7 @@ PX_FN PXE_T pxe_kbYang(PXE_T z0m, PXE_T ustar, PXE_T sensible, PXE_T density, PX
     return pxe_clampKb(PX_DLOG(z0m / z0h));
 }
 
+// 按 Kanda 方案从粗糙度雷诺数估算 kB⁻¹。
 PX_FN PXE_T pxe_kbKanda(PXE_T z0m, PXE_T ustar, PXE_T viscosity)
 {
     if (!(PX_DISFINITE(z0m) && PX_DISFINITE(ustar) && PX_DISFINITE(viscosity)) || !(z0m > 0.0) || !(viscosity > 0.0))
@@ -334,6 +351,7 @@ PX_FN PXE_T pxe_kbKanda(PXE_T z0m, PXE_T ustar, PXE_T viscosity)
     return pxe_clampKb(1.29 * PX_DPOW(reynolds, 0.25) - 2.0);
 }
 
+// 按 Brutsaert 光滑面关系估计热粗糙度比。
 PX_FN PXE_T pxe_kbBrutsaert(PXE_T z0m, PXE_T ustar, PXE_T viscosity)
 {
     if (!(PX_DISFINITE(z0m) && PX_DISFINITE(ustar) && PX_DISFINITE(viscosity)) || !(z0m > 0.0) || !(viscosity > 0.0))
@@ -346,6 +364,7 @@ PX_FN PXE_T pxe_kbBrutsaert(PXE_T z0m, PXE_T ustar, PXE_T viscosity)
     return PX_DMIN(kb, 25.0);
 }
 
+// 优先使用有限正覆盖值，否则按方法编码选择热粗糙度方案。
 PX_FN PXE_T pxe_heatRoughnessKb(int scheme, PXE_T z0m, PXE_T ustar, PXE_T sensible, PXE_T density, PXE_T viscosity, PXE_T overrideKb)
 {
     if (PX_DISFINITE(overrideKb) && overrideKb > 0.0) return overrideKb;
@@ -354,6 +373,7 @@ PX_FN PXE_T pxe_heatRoughnessKb(int scheme, PXE_T z0m, PXE_T ustar, PXE_T sensib
     return pxe_kbYang(z0m, ustar, sensible, density, viscosity);
 }
 
+// 用稳定度修正的对数风廓线求摩擦速度。
 PX_FN PXE_T pxe_frictionVelocity(PXE_T wind, PXE_T zMinusD, PXE_T z0m, PXE_T inverseObukhov)
 {
     PXE_T height = PX_DISFINITE(zMinusD) ? PX_DMAX(zMinusD, 1.01) : 1.01;
@@ -363,6 +383,7 @@ PX_FN PXE_T pxe_frictionVelocity(PXE_T wind, PXE_T zMinusD, PXE_T z0m, PXE_T inv
     return PX_DMAX(PXE_KARMAN * u / PX_DMAX(momentum, 0.1), 0.001);
 }
 
+// 将参考风速换算到扣除零平面位移后的目标高度。
 PX_FN PXE_T pxe_windAtHeight(PXE_T referenceWind, PXE_T referenceMinusD, PXE_T zMinusD, PXE_T z0m, PXE_T inverseObukhov)
 {
     if (!(PX_DISFINITE(referenceMinusD) && PX_DISFINITE(zMinusD))) return 0.01;
@@ -374,6 +395,7 @@ PX_FN PXE_T pxe_windAtHeight(PXE_T referenceWind, PXE_T referenceMinusD, PXE_T z
     return PX_DMAX(uref * top / PX_DMAX(bottom, 0.1), 0.01);
 }
 
+// 根据热力与动量粗糙度、摩擦速度和稳定度求整体空气动力阻抗。
 PX_FN PXE_T pxe_bulkResistance(PXE_T zMinusD, PXE_T z0m, PXE_T kb, PXE_T wind, PXE_T inverseObukhov)
 {
     PXE_T height = PX_DISFINITE(zMinusD) ? PX_DMAX(zMinusD, 1.01) : 1.01;
@@ -386,6 +408,7 @@ PX_FN PXE_T pxe_bulkResistance(PXE_T zMinusD, PXE_T z0m, PXE_T kb, PXE_T wind, P
     return PX_DMAX(PX_DMAX(momentum, 0.1) * PX_DMAX(heat, 0.1) / (PXE_KARMAN * PXE_KARMAN * u), 1.0e-3);
 }
 
+// 从叶宽和局地风速估算单叶边界层阻抗。
 PX_FN PXE_T pxe_leafBoundaryResistance(PXE_T leafWidth, PXE_T leafWind)
 {
     PXE_T u = PX_DISFINITE(leafWind) ? PX_DMAX(leafWind, 0.01) : 0.01;
@@ -393,17 +416,20 @@ PX_FN PXE_T pxe_leafBoundaryResistance(PXE_T leafWidth, PXE_T leafWind)
     return 70.0 * PX_DSQRT(PX_DMAX(w / u, 1.0e-8));
 }
 
+// 按叶面积指数把单叶边界层阻抗折算到单位地表面积。
 PX_FN PXE_T pxe_canopyLeafBoundaryResistance(PXE_T leafWidth, PXE_T leafWind, PXE_T lai)
 {
     PXE_T area = PX_DISFINITE(lai) ? PX_DMAX(lai, 1.0e-6) : 1.0e-6;
     return pxe_leafBoundaryResistance(leafWidth, leafWind) / area;
 }
 
+// 串联冠层上方、土壤廓线及边界阻抗，并给总阻抗设正下限。
 PX_FN PXE_T pxe_soilPathResistance(PXE_T above, PXE_T soilProfile, PXE_T soilBoundary)
 {
     return PX_DMAX(above + soilProfile + soilBoundary, 1.0e-3);
 }
 
+// 按网络编码选择普通串联或 SCOPE 土壤路径阻抗。
 PX_FN PXE_T pxe_canopySoilResistance(int network, PXE_T above, PXE_T lai, PXE_T soilProfile, PXE_T soilBoundary)
 {
     if (network == 1) {
@@ -413,6 +439,7 @@ PX_FN PXE_T pxe_canopySoilResistance(int network, PXE_T above, PXE_T lai, PXE_T 
     return pxe_soilPathResistance(above, soilProfile, soilBoundary);
 }
 
+// 按网络编码计算折算到单位地表面积的冠层叶片阻抗。
 PX_FN PXE_T pxe_canopyLeafResistanceGround(int network, PXE_T above, PXE_T lai, PXE_T leafWidth, PXE_T leafWind)
 {
     if (network == 1) {
@@ -431,14 +458,17 @@ PX_FN PXE_T pxe_saturationK(PXE_T kelvin)
 // 输入摄氏度（energy.cpp saturationVapourPressure：先加 273.15 再交给共用库，按原式保留这次往返的舍入）。
 PX_FN PXE_T pxe_saturationC(PXE_T celsius) { return pxe_saturationK(celsius + PXE_KELVIN); }
 
+// 由摄氏温度和饱和水汽压求饱和曲线斜率。
 PX_FN PXE_T pxe_saturationSlope(PXE_T celsius)
 {
     PXE_T es = pxe_saturationC(celsius);
     return es * PX_DLOG(10.0) * 7.5 * 237.3 / PX_DPOW(237.3 + celsius, 2.0);
 }
 
+// 按开尔文温度计算水的汽化潜热，单位 J/kg。
 PX_FN PXE_T pxe_latentHeat(PXE_T kelvin) { return (2.501 - 0.002361 * (kelvin - 273.15)) * 1.0e6; }
 
+// 将气压与水汽压从 hPa 换为 Pa 后计算湿空气密度。
 PX_FN PXE_T pxe_airDensity(PX_IN(PxeForcing) forcing)
 {
     PXE_T pressure = PX_DMAX(forcing.p, 1e-6) * 100.0;
@@ -447,6 +477,7 @@ PX_FN PXE_T pxe_airDensity(PX_IN(PxeForcing) forcing)
     return pressure / (PXE_RD * virtualTemperature);
 }
 
+// 凝露时只保留空气动力阻抗，蒸发时再计入表面阻抗。
 PX_FN PXE_T pxe_vapourResistance(PXE_T ra, PXE_T rs, PXE_T ea, PXE_T esSurface)
 {
     if (ea >= esSurface) return PX_DMAX(ra, 1.0e-3);
@@ -470,12 +501,14 @@ struct PxeFarquhar {
     PXE_T cyclicYield;         // cb6f：环式电子流的 ATP 产率 nc（nl = 0.75 nc）
 };
 
+// 取受限判别式的减号根；二次项消失时改解线性方程。
 PX_FN PXE_T pxe_smallerRoot(PXE_T a, PXE_T b, PXE_T c)
 {
     if (a == 0.0) return -c / b;
     return (-b - PX_DSQRT(PX_DMAX(b * b - 4.0 * a * c, 0.0))) / (2.0 * a);
 }
 
+// 把胞间 CO₂ 浓度换成分压并按光合途径计算同化速率。
 PX_FN PXE_T pxe_assimilation(PX_IN(PxeFarquhar) f, PXE_T ciPpm)
 {
     PXE_T ci = ciPpm * f.ppm2bar;
@@ -484,22 +517,27 @@ PX_FN PXE_T pxe_assimilation(PX_IN(PxeFarquhar) f, PXE_T ciPpm)
     PXE_T ve = f.c4 ? f.je * f.effcon : f.je * (ci - f.gamma) / (ci + 2.0 * f.gamma) * f.effcon;
     // cb6f：je = PSI 电子流 JP700。Aj = JP700 / eta (Ci - G*) / (4 Ci + 8 G*)，eta = 1 - nl/nc + (3 + 7 G*/Ci) / ((4 + 8 G*/Ci) nc)，nl/nc = 0.75。
     if (f.cb6f) ve = f.je * (ci - f.gamma) / (ci + 2.0 * f.gamma + (3.0 * ci + 7.0 * f.gamma) / f.cyclicYield);
-    PXE_T v = pxe_smallerRoot(0.8, -(vc + ve), vc * ve);
+    // 2026-12-08 参数统一：Collatz 在补偿点以下同面元、体元取较大根（令 x = -v 后取较小根）。
+    PXE_T v = !f.cb6f && vc < 0.0 ? -pxe_smallerRoot(0.8, vc + ve, vc * ve)
+                                   : pxe_smallerRoot(0.8, -(vc + ve), vc * ve);
     PXE_T ag = pxe_smallerRoot(0.98, -(v + vs), v * vs);
     return ag - f.rd;
 }
 
+// 对非有限的同化结果以零回退，避免污染气孔迭代。
 PX_FN PXE_T pxe_assimilationFinite(PX_IN(PxeFarquhar) f, PXE_T ci)
 {
     PXE_T a = pxe_assimilation(f, ci);
     return PX_DISFINITE(a) ? a : 0.0;
 }
 
+// 按净同化和边界层导度估算叶面 CO₂，浓度设正下限。
 PX_FN PXE_T pxe_leafSurfaceCO2(PXE_T ca, PXE_T assimilation, PXE_T gb)
 {
     return PX_DMAX(ca - 1.37 * assimilation / PX_DMAX(gb, 1.0e-6), 1.0e-3);
 }
 
+// 用 Ball–Berry 关系计算气孔导度，无正同化时保留基础导度。
 PX_FN PXE_T pxe_ballBerryConductance(PXE_T assimilation, PXE_T cs, PXE_T gb, PXE_T ea, PXE_T ei, PXE_T g0, PXE_T slope)
 {
     PXE_T base = PX_DMAX(g0, 0.0);
@@ -516,6 +554,7 @@ PX_FN PXE_T pxe_ballBerryConductance(PXE_T assimilation, PXE_T cs, PXE_T gb, PXE
     return PX_DMAX(gs, base);
 }
 
+// 由叶面状态和气孔导度推算下一次胞间 CO₂ 目标。
 PX_FN PXE_T pxe_ballBerryCiTarget(PXE_T assimilation, PXE_T ca, PXE_T gb, PXE_T ea, PXE_T ei, PXE_T g0, PXE_T slope, PXE_T ciMin)
 {
     PXE_T a = assimilation;
@@ -582,6 +621,7 @@ PX_FN PXE_T pxe_ballBerrySolveFull(PX_IN(PxeFarquhar) f, PXE_T caIn, PXE_T gb, P
     return PX_DMAX(gs, 0.0);
 }
 
+// 调用完整气孔求解，仅保留返回值并忽略附加净同化输出。
 PX_FN PXE_T pxe_ballBerrySolve(PX_IN(PxeFarquhar) f, PXE_T caIn, PXE_T gb, PXE_T ea, PXE_T ei, PXE_T g0, PXE_T slope, PXE_T ciMinFraction)
 {
     PXE_T unusedNet = 0.0;
@@ -617,14 +657,16 @@ PX_FN PXE_T pxe_leafBiochemistry(PX_IN(PxeSurface) s, PXE_T leafTemperature, PXE
     PXE_T kc = kc25 * PX_DEXP(PX_DLOG(2.1) * qt);
     PXE_T ko = ko25 * PX_DEXP(PX_DLOG(1.2) * qt);
     PXE_T kpep = kpep25 * PX_DEXP(PX_DLOG(1.8) * qt);
-    PXE_T stress = s.stress;
+    // 2026-12-08 参数统一：土壤水分 β 独立于材质 stress；后者为零时也不能丢失 β。
+    PXE_T waterFactor = 1.0;
     if (s.moistureStress) {
         PXE_T saturation = PX_DMAX(s.saturatedMoisture, 1e-6);
         PXE_T wilting = s.stressWilting;
         PXE_T critical = s.stressCritical;
         PXE_T wetness = PX_DCLAMP(soilMoisture / saturation, 0.0, 1.0);
-        stress = stress * PX_DCLAMP((wetness - wilting) / PX_DMAX(critical - wilting, 1e-6), 0.0, 1.0);
+        waterFactor = PX_DCLAMP((wetness - wilting) / PX_DMAX(critical - wilting, 1e-6), 0.0, 1.0);
     }
+    PXE_T stress = s.stress * waterFactor;
     PxeFarquhar f;
     PXE_T minCi;
     if (!c4) {
@@ -664,9 +706,12 @@ PX_FN PXE_T pxe_leafBiochemistry(PX_IN(PxeSurface) s, PXE_T leafTemperature, PXE
     // 2026-12-20（方法选项 #15 leafStressTarget）：vcmaxG0 时同一 β 也乘 g0（只有土壤水分胁迫部分；地类 stress 照旧只乘 Vcmax），
     // 土壤干到 β = 0 时不再留 g0 × LAI 的残余蒸腾。FLUXNET 205 站 2000–2014：草地 LE RMSE 58.9 → 51.8 W/m²。vcmax 时与原式逐位相同。
     PXE_T g0 = PX_DMAX(s.stomatalG0, 0.0);
-    if (s.moistureStress && s.stressG0 && s.stress > 0.0) g0 = g0 * PX_DCLAMP(stress / s.stress, 0.0, 1.0);
-    PXE_T gs = pxe_ballBerrySolveFull(f, ca, gb, PX_DMAX(forcing.ea, 0.0), pxe_saturationK(leafTemperature),
-                                      g0, s.ballBerrySlope, minCi, netA);
+    if (s.stressG0) g0 = g0 * waterFactor;
+    // 同面元、体元：无光、无 CO₂、零斜率或完全胁迫时仅保留暗呼吸及残余导度，避免 Ci 下限反抬 gs。
+    PXE_T gs = g0;
+    if (par <= 0.0 || ca <= 0.0 || s.ballBerrySlope == 0.0 || stress <= 0.0) netA = -f.rd;
+    else gs = pxe_ballBerrySolveFull(f, ca, gb, PX_DMAX(forcing.ea, 0.0), pxe_saturationK(leafTemperature),
+                                     g0, s.ballBerrySlope, minCi, netA);
     netOut = PX_DISFINITE(netA) ? netA : 0.0;
     grossOut = PX_DISFINITE(netA + f.rd) ? PX_DMAX(netA + f.rd, 0.0) : 0.0;
     gs = PX_DISFINITE(gs) ? gs : 0.0;
@@ -683,6 +728,7 @@ PX_FN PXE_T pxe_stomatalResistance(PX_IN(PxeSurface) s, PXE_T leafTemperature, P
     return pxe_leafBiochemistry(s, leafTemperature, par, vcmax25, forcing, density, soilMoisture, leafAero, unusedGross, unusedNet);
 }
 
+// 在固定阻力与含水量驱动的土壤表面阻力之间选择。
 PX_FN PXE_T pxe_soilSurfaceResistance(PX_IN(PxeSurface) s, PXE_T moisture)
 {
     if (!s.moistureResistance) return PX_DMAX(s.fixedResistance, 0.0);
@@ -700,6 +746,7 @@ PX_FN PXE_T pxe_inertia(PX_IN(PxeSurface) s)
     return PX_DSQRT(s.conductivity * s.volumetricCapacity);
 }
 
+// 按历史温度和时间间隔加权计算地表储热通量。
 PX_FN PXE_T pxe_surfaceHeatFlux(PXE_T temperature, PX_IN(PxeSoil) soil, PX_IN(PxeIntervals) intervals, PXE_T dtSeconds, PXE_T inertia)
 {
     PXE_T dt = PX_DMAX(dtSeconds, 1.0);
@@ -781,6 +828,7 @@ struct PxeDepthLinear {
 };
 
 #ifndef PXE_RESIDUAL_ONLY
+// 将土柱响应预先化为斜率与截距，供本时次反复求值。
 PX_FN PxeDepthLinear pxe_depthLinear(PX_IN(PxeSoil) soil, PXE_T dtSeconds, PX_IN(PxeSurface) s)
 {
     PxeDepthLinear result;
@@ -847,6 +895,7 @@ PX_FN void pxe_commitSoil(PX_INOUT(PxeState) state, PX_IN(PxeIntervals) interval
     state.shade.profileCount = PXE_COLUMN;
 }
 
+// 推进热历史所用的时间间隔，截取有效窗口内的记录。
 PX_FN void pxe_advanceIntervals(PX_IN(PxeIntervals) intervals, PXE_T dtSeconds, PX_OUT(PxeIntervals) result)
 {
     PXE_T dt = PX_DMAX(dtSeconds, 1.0);
@@ -880,12 +929,14 @@ struct PxeResistances {
     bool limited;
 };
 
+// 在 LAI 从 0 到 0.5 之间平滑过渡裸土与冠层贡献。
 PX_FN PXE_T pxe_canopyWeight(PXE_T lai)
 {
     PXE_T x = PX_DCLAMP(lai / 0.5, 0.0, 1.0);
     return x * x * (3.0 - 2.0 * x);
 }
 
+// 按裸土粗糙度和当前强迫求无冠层空气动力阻抗。
 PX_FN PXE_T pxe_bareSoilResistance(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forcing, PXE_T height, PXE_T wind, PXE_T ustar,
                                     PXE_T inverseObukhov, PXE_T density, PXE_T sceneSensible)
 {
@@ -894,6 +945,7 @@ PX_FN PXE_T pxe_bareSoilResistance(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forcin
     return pxe_bulkResistance(height, s.groundRoughness, kb, wind, inverseObukhov);
 }
 
+// 对正参数分段计算对数比值，降低极端参数下的舍入误差。
 PX_FN PXE_T pxe_logRatio(PXE_T argument0)
 {
     PXE_T argument = PX_DMAX(argument0, 1e-8);
@@ -902,6 +954,7 @@ PX_FN PXE_T pxe_logRatio(PXE_T argument0)
     return PX_DLOG((e - 1.0) / (e + 1.0));
 }
 
+// 组装地面路径阻抗，林下雪面采用温差平滑过渡而非重复叠加。
 PX_FN PXE_T pxe_groundPath(PX_IN(PxeSurface) s, PXE_T soilProfile, PXE_T ustar, PXE_T airMinusGround)
 {
     if (s.canopyUnstable > 0.0) {
@@ -913,6 +966,7 @@ PX_FN PXE_T pxe_groundPath(PX_IN(PxeSurface) s, PXE_T soilProfile, PXE_T ustar, 
     return soilProfile + boundary;
 }
 
+// 将风速、植被和地面路径组合成各组分的空气动力阻抗。
 PX_FN PxeResistances pxe_resistances(PX_IN(PxeSurface) s, PX_IN(PxeForcing) forcing, PXE_T inverseObukhov, PXE_T density,
                                     PXE_T sceneSensible, PXE_T airMinusGround)
 {
@@ -1034,6 +1088,23 @@ struct PxeComponent {
     PXE_T residual;
     PXE_T melt;
 };
+
+// 反馈误差反号时减半松弛因子，同号时逐步恢复。
+PX_FN PXE_T pxe_stabilityRelaxation(PXE_T relax, PXE_T previousError, PXE_T error)
+{
+    return previousError * error < 0.0 ? PX_DMAX(0.02, relax * 0.5) : PX_DMIN(0.5, relax * 1.1);
+}
+
+// 只将达到冰点上限时的正余热划给融化。降温时仍按负残差迭代。
+PX_FN PXE_T pxe_meltSurplus(PXE_T temperature, PXE_T cap, PX_INOUT(PXE_T) residual)
+{
+    if (temperature >= cap && residual > 0.0 && PX_DISFINITE(residual)) {
+        PXE_T melt = residual;
+        residual = 0.0;
+        return melt;
+    }
+    return 0.0;
+}
 
 struct PxeSolution {
     PxeComponent component[4];
@@ -1174,7 +1245,6 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
             flux.latent = density / pxe_vapourResistance(resistanceAero, resistanceSurface, node.forcing.ea, es) * lambda * (qi - qa);
             flux.sensible = density * PXE_CP / (leaf ? heatLeaf : heatSoil) * (temperature - heatAir);
             flux.net = absorbed - emissivity * PXE_SIGMA * PX_DPOW(temperature, 4.0) * factor;
-            flux.residual = flux.net - flux.latent - flux.sensible;
             if (!leaf) {
                 // 土壤热通量：direct = f·Rn；surface = 7 h 历史卷积；depth = 土柱线性化（冷启动为 0）。
                 if (s.soilHeatMethod == 0) flux.ground = flux.net * s.soilHeatFraction;
@@ -1183,8 +1253,8 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
                 else {
                     flux.ground = node.depth.cached ? node.depth.intercept + node.depth.slope * temperature : 0.0;
                 }
-                flux.residual -= flux.ground;
             }
+            flux.residual = streamBudgetResidual(flux.net, flux.sensible, flux.latent, flux.ground, PXE_T(0.0), PXE_T(0.0));
         }
         solution.component[k] = flux;
     }
@@ -1192,11 +1262,8 @@ PX_FN void pxe_fluxes(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PXE_T inverseObu
     solution.melting = false;
     if (s.temperatureCap > 0.0) {
         for (int k = 0; k < 2; ++k) {
-            if (t[k] >= s.temperatureCap && solution.component[k].residual > 0.0) {
-                solution.component[k].melt = solution.component[k].residual;
-                solution.component[k].residual = 0.0;
-                solution.melting = true;
-            }
+            solution.component[k].melt = pxe_meltSurplus(t[k], s.temperatureCap, solution.component[k].residual);
+            if (solution.component[k].melt > 0.0) solution.melting = true;
         }
     }
     PXE_T laiShade = lai - laiSunlit;
@@ -1254,6 +1321,7 @@ struct PxeSolver {
     bool leaves;
 };
 
+// 保存四组分温度、1/L 和显热；最后两项的顺序与 LM 未知量相反，须用 pxe_restore 读取。
 PX_FN PxeEstimate pxe_save(PX_IN(PxeSolver) w)
 {
     PxeEstimate e;
@@ -1266,6 +1334,7 @@ PX_FN PxeEstimate pxe_save(PX_IN(PxeSolver) w)
     return e;
 }
 
+// 从候选快照恢复四组分温度、逆 Obukhov 长度和场景显热。
 PX_FN void pxe_restore(PX_INOUT(PxeSolver) w, PX_IN(PxeEstimate) e)
 {
     w.t[2] = e.v[0];
@@ -1287,12 +1356,14 @@ PX_FN void pxe_unpack(PX_INOUT(PxeSolver) w, PX_IN_ARR(PXE_T) x[6])
     w.inverse = x[k];
 }
 
+// 根据目标稳定度、浮力和摩擦速度设置逆 Obukhov 长度的容差。
 PX_FN PXE_T pxe_stabilityTolerance(PX_IN(PxeSolver) w, PXE_T estimateTarget, PXE_T ustarValue, PXE_T factor)
 {
     PXE_T u = PX_DMAX(ustarValue, 1e-8);
     return factor * PX_DMAX(1e-4 + 0.02 * PX_DABS(estimateTarget), PX_DABS(w.buoyancy) * 1.0 / (u * u * u));
 }
 
+// 先检查常规误差，再结合弱风浮力尺度、显热方向和近中性条件判断闭合。
 PX_FN bool pxe_stabilityClosedAt(PX_IN(PxeSolver) w, PXE_T estimateTarget, PXE_T ustarValue, PXE_T factor)
 {
     PXE_T error = PX_DABS(w.inverse - estimateTarget);
@@ -1304,12 +1375,14 @@ PX_FN bool pxe_stabilityClosedAt(PX_IN(PxeSolver) w, PXE_T estimateTarget, PXE_T
     return signedSensible <= 0.25 * 1.0 * factor || PX_DABS(w.inverse * height) <= 0.1;
 }
 
+// 校验净辐射、显潜热、储热、融化项和残差均为有限值。
 PX_FN bool pxe_finiteComponent(PX_IN(PxeComponent) f)
 {
     return PX_DISFINITE(f.net) && PX_DISFINITE(f.sensible) && PX_DISFINITE(f.latent) && PX_DISFINITE(f.ground) && PX_DISFINITE(f.residual) &&
            PX_DISFINITE(f.melt);
 }
 
+// 用归一化能量、阵风和稳定度残差的最大项评分，非法候选返回无穷。
 PX_FN PXE_T pxe_score(PX_IN(PxeSolver) w, PXE_T estimateTarget)
 {
     if (!PX_DISFINITE(estimateTarget) || !PX_DISFINITE(w.inverse) || !PX_DISFINITE(w.sceneSensible) ||
@@ -1356,6 +1429,7 @@ PX_FN void pxe_prepareNode(PX_IN(PxeSurface) s, PX_IN(PxeState) state, PX_INOUT(
 #define PXE_LM_RESTORE 17    // * 恢复 LM 前的估计后评估
 #define PXE_DONE 18
 
+// 联合求解组分温度与稳定度，必要时使用括号法和有界 LM 后备，并输出节点诊断。
 PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) node, PX_INOUT(PxeState) state)
 {
     PxeDiagnostics diagnostics;
@@ -1690,7 +1764,7 @@ PX_FN PxeDiagnostics pxe_solveEnergyNode(PX_IN(PxeSurface) s, PX_IN(PxeNode) nod
                         else w.inverse = next;
                     }
                 } else {
-                    relax = previousError * error < 0.0 ? PX_DMAX(0.02, relax * 0.5) : PX_DMIN(0.5, relax * 1.1);
+                    relax = pxe_stabilityRelaxation(relax, previousError, error);
                     previousError = error;
                     w.inverse = PX_DCLAMP(w.inverse + relax * error, -5.0, 5.0);
                     if (!w.neutral && iteration + 1 == maxIterations PXE_BRACKET_ALLOWED(node)) {
@@ -1852,6 +1926,7 @@ struct PxeUrbanState {
 
 struct PxeUrbanResult {
     PXE_T netRadiation;
+    PXE_T meltFlux;
     PXE_T sensible;
     PXE_T latent;
     PXE_T ground;
@@ -1877,6 +1952,7 @@ PX_FN PXE_T pxe_tarpNatural(PXE_T deltaT, PXE_T cosTilt)
     return 1.31 * a;
 }
 
+// 按风速和迎背风条件求 DOE-2 强迫对流项。
 PX_FN PXE_T pxe_doe2Forced(PXE_T wind, int exposure)
 {
     PXE_T v = PX_DISFINITE(wind) ? PX_DMAX(wind, 0.05) : 0.05;
@@ -1958,6 +2034,7 @@ struct PxeUrbanFlux {
     PxeUrbanAero aero;
 };
 
+// 由候选温度和天空长波评估城市各组分通量与能量残差。
 PX_FN void pxe_urbanEvaluate(PX_IN(PxeSurface) s, PX_IN(PxeUrbanNode) u, PX_IN_ARR(PXE_T) t[8], PXE_T inverseObukhov, PXE_T sceneSensible,
                              PX_INOUT(PxeUrbanFlux) f)
 {
@@ -2015,7 +2092,7 @@ PX_FN void pxe_urbanEvaluate(PX_IN(PxeSurface) s, PX_IN(PxeUrbanNode) u, PX_IN_A
 #endif
             else f.ground[k] = u.groundA[k] + u.groundB[k] * t[k];
         }
-        f.residual[k] = f.net[k] - f.latent[k] - f.sensible[k] - f.ground[k];
+        f.residual[k] = streamBudgetResidual(f.net[k], f.sensible[k], f.latent[k], f.ground[k], PXE_T(0.0), PXE_T(0.0));
         f.sceneH += u.weights[k] * f.sensible[k];
     }
 }
@@ -2046,6 +2123,7 @@ PX_FN PxeUrbanResult pxe_solveUrbanNode(PX_IN(PxeSurface) s, PX_IN(PxeUrbanNode)
     for (int k = 0; k < 8; ++k) best[k] = t[k];
     PXE_T bestInverse = inverse;
     PXE_T bestSensible = sceneSensible;
+    PXE_T relax = 0.5, previousError = 0.0;
     PXE_T bestScore = PX_DINF;
     PXE_T buoyancy = -PXE_KARMAN * PXE_GRAVITY / (u.density * PXE_CP * u.forcing.ta);
     PXE_T eToQ = PXE_MH2O / PXE_MAIR / PX_DMAX(u.forcing.p, 1e-6);
@@ -2055,7 +2133,14 @@ PX_FN PxeUrbanResult pxe_solveUrbanNode(PX_IN(PxeSurface) s, PX_IN(PxeUrbanNode)
     bool finished = false;
     // 只有一个评估调用点：迭代的每一轮与最后的诊断评估共用（GPU 驱动按调用点内联）。
     for (;;) {
+        // 城市的地面是街道 4/5，屋顶、墙和叶片不封顶。末次诊断也执行同一热汇分配。
+        if (s.temperatureCap > 0.0)
+            for (int k = 4; k < 6; ++k) t[k] = PX_DMIN(t[k], s.temperatureCap);
         pxe_urbanEvaluate(s, u, t, inverse, sceneSensible, f);
+        result.meltFlux = 0.0;
+        if (s.temperatureCap > 0.0)
+            for (int k = 4; k < 6; ++k)
+                result.meltFlux += u.weights[k] * pxe_meltSurplus(t[k], s.temperatureCap, f.residual[k]);
         if (finished) break;
         PXE_T worst = 0.0;
         for (int k = 0; k < 8; ++k) worst = PX_DISFINITE(f.residual[k]) ? PX_DMAX(worst, PX_DABS(f.residual[k])) : PXE_BIG;  // 原式非有限时置 1e300（不是 ∞）
@@ -2092,8 +2177,14 @@ PX_FN PxeUrbanResult pxe_solveUrbanNode(PX_IN(PxeSurface) s, PX_IN(PxeUrbanNode)
             }
             for (int k = 0; k < 8; ++k)
                 if (!PX_DISFINITE(t[k])) t[k] = u.forcing.ta + (k < 4 ? 2.0 : 1.0);
-            sceneSensible = f.sceneH;
-            inverse = PX_DCLAMP(inverse + 0.5 * (target - inverse), -5.0, 5.0);
+            // 冷街道与暖屋面可使显热反复变号；沿用普通像元的稳定度松弛和阵风阻尼，不放宽收敛条件。
+            PXE_T error = target - inverse;
+            if (s.temperatureCap > 0.0) {
+                relax = pxe_stabilityRelaxation(relax, previousError, error);
+                previousError = error;
+                sceneSensible += 0.25 * (f.sceneH - sceneSensible);
+            } else sceneSensible = f.sceneH;
+            inverse = PX_DCLAMP(inverse + relax * error, -5.0, 5.0);
             if (!PX_DISFINITE(inverse)) inverse = 0.0;
             ++iteration;
             stop = iteration >= u.maxIterations;

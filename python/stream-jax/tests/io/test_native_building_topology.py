@@ -16,6 +16,7 @@ from streamjax.io.histream_rt import prepare_project_geometry
 REFERENCES = json.loads((Path(__file__).with_name("voxeleb_reference") / "building_topology_native.json").read_text(encoding="utf8"))
 
 
+# 核对原生矩形面拓扑及各面向阳、阴影温度。
 @pytest.mark.parametrize(("index", "dem"), ((0,None), (1,None), (1,"dem"), (1,"dem_relief")),
                          ids=("one-binding", "distinct-roof", "dem", "intersecting-terrain"))
 def test_native_building_face_topology(tmp_path, index, dem):
@@ -59,6 +60,7 @@ def test_native_building_face_topology(tmp_path, index, dem):
         np.testing.assert_array_equal(actual, np.broadcast_to(expected_t, actual.shape))
 
 
+# 缺少体元链接时仅保留有效地面绑定。
 @pytest.mark.parametrize(("extent", "dimensions", "ground_count"),
                          (((3.,3.,2.), (2.,1.,2.), 9), ((.5,.7,1.), (2.,2.,2.), 1)))
 def test_building_without_voxel_links(tmp_path, extent, dimensions, ground_count):

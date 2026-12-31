@@ -17,7 +17,7 @@
 #         REFERENCES 与下载链接 LINKS；从 pv_media005.py 引入 readtif。
 # 约定：PDF 页面坐标 y 自页面顶部向下计（绘制时用 1440 - y 换算）；温度单位 °C，
 #       空间图为 0.25 m 网格（72 x 72，覆盖 18 m x 18 m）；亮温波长 10.5 μm。
-# 注意：文案中的 −2.32 K、46.2 °C、5.65 K 等数值为手写常量（待核对是否与 tables/ 当前结果一致）；
+# 文案固定写入细网格温差 −2.32 K、基础网格板温 46.2 °C 和方向亮温极差 5.65 K；更新结果后须另核对细化审计和两张数据表。
 #       模块文档字符串已改为“三张”，与 CARD_COUNT=3 一致（早期草稿是四张，第 4 张图已被归档，见 main()）。
 # ==========================================================================
 
@@ -86,17 +86,22 @@ def plots():
 def cards():
     pdfmetrics.registerFont(TTFont('YaHei','C:/Windows/Fonts/msyh.ttc'));pdfmetrics.registerFont(TTFont('YaHeiBold','C:/Windows/Fonts/msyhbd.ttc'))
     c=canvas.Canvas(str(OUT/'report.pdf'),pagesize=(1080,1440));c.setTitle('STREAMSTUDIO | 光伏草场热环境 · 案例005');c.setAuthor('StreamStudio')
+    # 按距页面顶部的坐标绘制单行文本，换算为画布基线。
     def text(s,x,y,size=28,color=INK,bold=False):c.setFillColor(HexColor(color));c.setFont('YaHeiBold' if bold else 'YaHei',size);c.drawString(x,1440-y-size,s)
+    # 限制段落宽度并按中文规则换行，返回实际排版高度。
     def para(s,x,y,w,size=25,color=MUTED):
         p=Paragraph(s,ParagraphStyle('p',fontName='YaHei',fontSize=size,leading=size*1.6,textColor=HexColor(color),wordWrap='CJK'));_,h=p.wrap(w,1300);p.drawOn(c,x,1440-y-h);return h
+    # 将左上角定位的色块转换到画布坐标，不绘制边框。
     def box(x,y,w,h,col):c.setFillColor(HexColor(col));c.rect(x,1440-y-h,w,h,fill=1,stroke=0)
+    # 按容器两边中较小的缩放比等比例居中插图。
     def image(p,x,y,w,h):
         im=ImageReader(str(p));iw,ih=im.getSize();sc=min(w/iw,h/ih);c.drawImage(im,x+(w-iw*sc)/2,1440-y-h+(h-ih*sc)/2,width=iw*sc,height=ih*sc,mask='auto')
-    # 绘制软件界面截图：按 1240 x 695 的视口比例缩放并裁切（偏移量 300、840 为经验值，待核对）。
+    # 在原截图中从左上角量取左边界 300、下边界 840，裁出 1240×695 的固定视口；截图布局改变时需重标。
     def scene(y,h):
         x=65;w=950;box(x,y,w,h,'#f1f5f9');im=ImageReader(str(ROOT/'figures/06_StreamStudio场景.png'));iw,ih=im.getSize();sc=min(w/1240,h/695);vx=x+(w-1240*sc)/2
         viewport_y=1440-y-h+(h-695*sc)/2
         c.saveState();p=c.beginPath();p.rect(vx,viewport_y,1240*sc,695*sc);c.clipPath(p,stroke=0);c.drawImage(im,vx-300*sc,viewport_y-(ih-840)*sc,width=iw*sc,height=ih*sc);c.restoreState()
+    # 在页顶绘制品牌、案例标签和分隔线。
     def top(n,tag):text('StreamStudio',65,48,25,INK,True);text('案例005 · '+tag,680,52,18,MUTED);box(65,96,950,1,'#dce5ea')
     # 页脚：分隔线与免责声明；仅最后一页写代码与网盘链接并加超链接，然后结束当前页。
     def foot(n):

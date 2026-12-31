@@ -26,11 +26,13 @@ int runImage(const std::string& inputPath, const stream_engine::RunOptions& opti
 namespace image {
 
 constexpr int kMoistureSteps = 1000;
+// 将含水率限制在单位区间，四舍五入成千分级查表索引。
 inline int moistureStep(float moisture)
 {
     return static_cast<int>(std::lround(std::clamp(moisture, 0.0f, 1.0f) * kMoistureSteps));
 }
 
+// 检查经纬度的有限性和取值范围，避免无效位置参与太阳几何计算。
 inline bool validPixelLocation(float latitude, float longitude)
 {
     return std::isfinite(latitude) && std::isfinite(longitude) &&

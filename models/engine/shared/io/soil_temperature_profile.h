@@ -1,3 +1,5 @@
+// 面元与体元共用土壤初温剖面的序列化和检查，区分未配置与格式错误。
+
 #pragma once
 
 #include "projectjson.h"

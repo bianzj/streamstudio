@@ -38,12 +38,14 @@ float terrainBackgroundTemperatureC(float heightM)
         ? fluidParameters.heightProfile.y * (heightM - fluidParameters.heightProfile.z) : 0.0);
 }
 
+// 根据限幅后的摄氏气温计算地形背景饱和水汽压（hPa）。
 float terrainSaturationHpa(float temperatureC)
 {
     float t = clamp(temperatureC, 175.0 - 273.15, 380.0 - 273.15);
     return 6.107 * pow(10.0, 7.5 * t / (237.3 + t));
 }
 
+// 开启高度廓线时按高度差指数调整水汽压并限制到饱和值，否则沿用气象值。
 float terrainBackgroundVaporHpa(float heightM, float temperatureC)
 {
     if (fluidParameters.heightProfile.x < 0.5) return ubom.meteo.ea;
@@ -53,20 +55,20 @@ float terrainBackgroundVaporHpa(float heightM, float temperatureC)
         0.0, terrainSaturationHpa(temperatureC));
 }
 
-// 土壤体积含水量：体元无局部值（<0）时用材质 SMC（>1 视为百分数，乘 0.01）。
+// 土壤体积含水量：体元无局部值（<0）时用材质 SMC，均为 m³/m³。
 float localSoilMoisture(uint sparseIndex, uint bioId)
 {
     float local = voxelAirs[sparseIndex].soilMoisture;
     float material = soilSets[bioId].SMC;
-    if (local < 0.0) return material > 1.0 ? material * 0.01 : material;
+    if (local < 0.0) return material;
     return local;
 }
 
-// 饱和含水量 θs（体积分数；>1 视为百分数）。
+// 饱和含水量 θs（体积分数）。
 float localSaturatedMoisture(uint bioId)
 {
     float saturated = soilSets[bioId].SatWater;
-    return clamp(saturated > 1.0 ? saturated * 0.01 : saturated, 0.05, 1.0);
+    return clamp(saturated, 0.0, 1.0); // 与 CPU 一致：Sellers 自行保护分母，Johansen 自行限制孔隙度。
 }
 
 // 2026-12-08 公式统一（规范 §1.14）：缺省（rssMethod = 1）为 Sellers 1992 rss = exp(8.206 − 4.255·θ/θs)
@@ -94,14 +96,16 @@ void localSoilThermal(uint sparseIndex, uint bioId, uint typeId,
     rhos = soilSets[bioId].rhos;
     lambdas = soilSets[bioId].lambdas;
     referenceMoisture = soilSets[bioId].SMC;
-    if (typeId != TYPE_SOIL || soilSets[bioId].thermalMethod == 0) return;
+    if (typeId != TYPE_SOIL) return;
     float moisture = localSoilMoisture(sparseIndex, bioId);
+    // 2026-12-08 参数统一：constant 与 CPU 一样固定 c·ρ；不再叠加 θ 与初始材质之差的孔隙水热容。
+    referenceMoisture = moisture;
+    if (soilSets[bioId].thermalMethod == 0) return;
     vec2 thermal = ue_johansenSoilThermal(localSaturatedMoisture(bioId), moisture);
     if (!(ue_finite(thermal.x) && ue_finite(thermal.y) && thermal.x > 0.0 && thermal.y > 0.0)) return;
     cs = max(cs, 1.0);
     rhos = thermal.y / cs;
     lambdas = thermal.x;
-    referenceMoisture = moisture;
 }
 
 // 流体网格线性索引（越界返回 -1）；与 fluid_common.glsl 的 fluidCellFromLinear 互逆。
@@ -119,8 +123,9 @@ int fluidLinearIndex(ivec3 cell)
 //   步骤 3：都失败则回退到背景/气象值。
 // Air temperature adjacent to a sparse radiative voxel. Solid cells use
 // their surrounding air. The return value is Celsius for EB shaders.
-float localAirTemperatureC(uint sparseIndex)
+float localAirTemperatureC(uint sparseIndex, out bool sampledAir)
 {
+    sampledAir = false;
     float background = terrainBackgroundTemperatureC(voxelAirs[sparseIndex].heightM);
     if (fluidParameters.grid.w == 0) return background;
     ivec3 sparseCell = voxelLinks[sparseIndex].voxelId;
@@ -135,8 +140,8 @@ float localAirTemperatureC(uint sparseIndex)
     if (center < 0) return background;
     if (fluidMeta[center].kind != 1) {
         float temperature = fluidScalarA[center].x;
-        return (isnan(temperature) || isinf(temperature))
-            ? background : temperature - 273.15;
+        sampledAir = !isnan(temperature) && !isinf(temperature);
+        return sampledAir ? temperature - 273.15 : background;
     }
     const ivec3 offsets[6] = ivec3[6](
         ivec3(1,0,0), ivec3(-1,0,0), ivec3(0,1,0),
@@ -153,7 +158,14 @@ float localAirTemperatureC(uint sparseIndex)
             }
         }
     }
-    return count > 0.0 ? sum / count - 273.15 : background;
+    sampledAir = count > 0.0;
+    return sampledAir ? sum / count - 273.15 : background;
+}
+
+float localAirTemperatureC(uint sparseIndex)
+{
+    bool sampledAir;
+    return localAirTemperatureC(sparseIndex, sampledAir);
 }
 
 // 局部水汽压（hPa）：未启用 heightProfile 时用气象 ea；否则在中心格及其六邻居中取有效水汽，
@@ -186,6 +198,16 @@ float localVaporPressureHpa(uint sparseIndex)
 bool enhancedFlow()
 {
     return fluidParameters.grid.w != 0 && fluidParameters.flowModel.x > 0.5;
+}
+
+// 周期增强风只写背景气温，不是独立求得的贴面温度。屋面不在街谷内。
+float sensibleReferenceC(int role, float airC, bool sampledAir)
+{
+    if (sampledAir && !enhancedFlow()) return airC;
+    vec4 canyon = fluidParameters.urbanExchange;
+    if ((role == 1 || role == 2 || role == 4) && canyon.x > 0.5 && ue_finite(canyon.w) && canyon.w > 0.0)
+        return canyon.w - 273.15;
+    return airC;
 }
 
 // 增强流体风：体元贴面空气格的时间平均风速与参考高度风速之比（fluidScalarA.y）。固体格先取六邻居平均，没有时在 2 格内
@@ -344,6 +366,7 @@ float shipPlateSurfaceFlux(uint bioId, float Ts, float e0, float h0)
     return gs * (h0 * Ts - e0);
 }
 
+// 由船板导热率、分层厚度和 h0 求表面热通量对温度的斜率。
 float shipPlateSurfaceSlope(uint bioId, float h0)
 {
     float gs = 2.0 * max(soilSets[bioId].plateLambda, 1.0e-6) * float(TLASTNUM)
@@ -356,7 +379,7 @@ float shipPlateSurfaceSlope(uint bioId, float h0)
 // （主机由场景平均显热算出，fluidParameters.unifiedExchange.x，已在 aeresist.comp 中并入参考风）。
 // 固体外表面（建筑、一般物体、船体水线以上）的显热换热改为 DOE-2（EnergyPlus 默认），随表面温度变化，
 // 因此由 aeresist.comp 把面心局地风 V 以负数编码进 voxelRaas.raa（raa = −V），evapo/budget 按每个
-// 受阳/阴状态的 ΔT 求 h：h = h_n + R_f(√(h_n² + (aV^b)²) − h_n)（迎/背风平均，风向未知），h_n 为 TARP 自然对流；
+// 受阳/阴状态的 ΔT 求 h：h = h_n + R_f(√(h_n² + (aV^b)²) − h_n)（水平屋面朝上侧迎风，其余平均），h_n 为 TARP 自然对流；
 // R_f：船体（thermalClass 2）金属 1.11，其余 MediumRough 1.52；再乘材质 convectiveScale。
 bool doe2Encoded(float raa)
 {
@@ -382,14 +405,10 @@ float voxelDoe2Coefficient(uint sparseIndex, uint bioId, float wind, float delta
     float rf = soilSets[bioId].thermalClass == 2 ? UE_ROUGHNESS_SMOOTH : UE_ROUGHNESS_MEDIUM_ROUGH;
     float scale = max(soilSets[bioId].convectiveScale, 0.1);
     float v = max(wind, UE_MIN_WIND);
-    float h = ue_doe2Convection(deltaT, cosTilt, v, rf, UE_EXPOSURE_AVERAGE);
-    float hn = ue_tarpNaturalConvection(deltaT, cosTilt);
-    float fw = ue_doe2ForcedTerm(v, UE_EXPOSURE_WINDWARD), fl = ue_doe2ForcedTerm(v, UE_EXPOSURE_LEEWARD);
-    float rw = sqrt(hn * hn + fw * fw), rl = sqrt(hn * hn + fl * fl);
-    float pw = 1.0 + rf * ((rw > 0.0 ? hn / rw : 0.0) - 1.0);
-    float pl = 1.0 + rf * ((rl > 0.0 ? hn / rl : 0.0) - 1.0);
-    // dh/dΔT·ΔT = dh/dh_n · h_n/3（h_n ∝ |ΔT|^⅓），与 FacetEB doe2Exchange 相同。
-    slope = scale * (h + 0.5 * (pw + pl) * hn / 3.0);
+    // 2026-12-08 参数统一：同 FacetEB；仅已标为城市屋面的水平朝上侧按迎风。
+    int exposure = ue_urbanExposure(voxelRaas[sparseIndex].urbanSurface == 3, cosTilt);
+    float h = ue_doe2Convection(deltaT, cosTilt, v, rf, exposure, slope);
+    slope *= scale;
     if (!(ue_finite(h) && h > 0.0)) { slope = 1.0; return 1.0; }
     return scale * h;
 }
@@ -410,7 +429,8 @@ float surfaceSensibleSlope(uint sparseIndex, uint bioId, float raa, float surfac
     if (!doe2Encoded(raa)) return RHOA * CP / max(raa, 1.0);
     float slope;
     float h = voxelDoe2Coefficient(sparseIndex, bioId, -raa, surfaceTemperatureK - 273.15 - referenceC, slope);
-    return max(slope, h);
+    // 强迫对流占优时，准确的 d(h·ΔT)/dT 可以小于 h。
+    return ue_finite(slope) && slope > 0.0 ? slope : h;
 }
 
 // 2026-12-08 公式统一（规范 §1.1、§1.23）：ψ 函数统一为共用库 ue_psim/ue_psih/ue_phih（ζ 夹到 [−5, 1]）；
@@ -424,6 +444,7 @@ bool stabilityCorrectionEnabled()
     return fluidParameters.localExchange.y > 0.5;
 }
 #else
+// 未编入稳定度修正的变体固定返回关闭状态。
 bool stabilityCorrectionEnabled()
 {
     return false;

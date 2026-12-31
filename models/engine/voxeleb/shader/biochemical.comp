@@ -38,7 +38,7 @@
 #extension GL_KHR_memory_scope_semantics:require
 #extension GL_EXT_shader_atomic_float: require
 
-// 编译开关：选择 VoxelEB 的绑定布局（体元列表按输入索引绑定，待核对）。
+// VOXELLST 选择 VoxelEB 描述符布局，绑定号见 descriptor.h。
 #define VOXEL_LST_BIND_ININDEX
 #define VOXELLST 1
 

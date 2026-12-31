@@ -4,7 +4,7 @@
 // 主要模块：
 //   1. Pipeline::createPipeline：要求 descriptorReady 且 shaderDirectory 非空
 //   2. Pipeline::destroy：pipelineReady = false
-// 说明：这里并不编译或加载着色器，只检查路径已设置；着色器在 runFacetRTCore 运行时使用（待核对）。
+// 说明：不访问文件系统；runFacetRTCore 走 GPU 路径时才把该目录交给设备模型初始化。
 // ==========================================================================
 
 #include "pipeline.h"

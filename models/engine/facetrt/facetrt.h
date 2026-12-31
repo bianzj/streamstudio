@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：facetrt.h
-// 功能：声明 FacetRT/FacetEB（面元辐射/能量平衡）模式的顶层模型类 Facetrt。
+// 功能：声明面元辐射传输模式的顶层模型类 Facetrt；能量平衡由 Faceteb 单独调度。
 // 主要模块：
 //   1. 前置声明 facetrt_model 命名空间下的 Buffer、Descriptor、Pipeline、Command
 //   2. Facetrt 类：setup → upload → create → run → destroy 五个生命周期接口
@@ -22,16 +22,21 @@ class Descriptor;
 class Pipeline;
 }
 
-// 类：FacetRT 模式门面。持有 Vulkan 资源四件套（缓冲、描述符、管线、命令）的共享指针，
-// 接口均以 FacetrtIO 为输入/输出，返回 true 表示成功。
+// 类：FacetRT 模式门面。持有阶段对象而非 Vulkan 资源，状态通过 FacetrtIO 共享。
 class Facetrt {
 public:
+    // 创建阶段对象，不触发求解器初始化。
     Facetrt();
 
+    // 要求输入路径及着色器目录非空。
     bool setup(std::shared_ptr<FacetrtIO>& modelio);
+    // 承接 setup 状态，不执行设备传输。
     bool upload(std::shared_ptr<FacetrtIO>& modelio);
+    // 依次推进四个阶段，失败时保留已完成标志。
     bool create(std::shared_ptr<FacetrtIO>& modelio);
+    // 命令就绪后执行辐射传输，仅返回成功与否。
     bool run(std::shared_ptr<FacetrtIO>& modelio);
+    // 逆序复位 create 的标志，不清除输入路径。
     bool destroy(std::shared_ptr<FacetrtIO>& modelio);
 
 private:

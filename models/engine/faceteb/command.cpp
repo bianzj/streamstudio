@@ -7,8 +7,8 @@
 //   3. Command::destroy：commandReady = false
 // 数据流：inputPath / shaderDirectory / outputPath（FacetebIO）→ runFacetEBCore → exitCode；
 //   Engine::run 之后直接读取 exitCode 作为进程退出码。
-// 约定：退出码 0 = 全部收敛；2 = 已完成但存在未收敛节点（结果保留）；
-//   3 = CPU/GPU 能量审计不一致；1 = 失败（见 facetrtcore.cpp 的 runFacetEBCore 返回值）。
+// 约定：退出码 0 = 全部收敛；1 = 失败或中断；3 = CPU/GPU 能量审计不一致；
+//   收敛策略另有警告（2）和中止（6）两种结果，取值见共享引擎协议。
 // ==========================================================================
 
 #include "command.h"
@@ -29,8 +29,7 @@ bool Command::create(std::shared_ptr<FacetebIO>& modelio)
 
 // 作用：运行 FacetEB 全流程（读取工程、辐射与能量平衡迭代、写结果）。
 // 输入：modelio 的 inputPath（工程文件）、shaderDirectory（着色器目录）、outputPath（可为空）。
-// 输出：返回 exitCode == 0；注意退出码 2（未收敛）和 3 会使返回值为 false，
-//   但 exitCode 已原样保存，Engine::run 据此向上层报告。
+// 输出：命令未就绪时直接返回 false，不写退出码；否则原样保存核心退出码，仅 0 返回 true。
 bool Command::runEB(std::shared_ptr<FacetebIO>& modelio)
 {
     if (!modelio || !modelio->commandReady) {

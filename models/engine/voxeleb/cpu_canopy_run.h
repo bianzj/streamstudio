@@ -1,3 +1,5 @@
+// VoxelEB CPU 冠层执行入口：协调水分、辐射、能量求解、断点和观测输出的时间节点顺序。
+
 #pragma once
 // Host-only execution: no device initialization, staging buffers or Vulkan calls.
 // finalTemps（可空）：2026-12-15 返回最后节点逐体元受光/阴影温度与受光比例（供体元主动传感器，与 GPU downloadVoxelState 同义）。
@@ -48,7 +50,7 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
     CpuEbCheckpoint checkpoint(*input, *scene, states, status, water, field.get());
     std::vector<SoilMaterial> materials;
     std::vector<float> voxelMoisture;  // 2026-12-15：逐体元表层含水量（被动/主动微波）
-    for (int node = checkpoint.firstNode(); node < scene->endTimeNode; ++node) {
+    physical_flow::forEnergyNodes(checkpoint.firstNode(), scene->endTimeNode, [&](int node) {
         const auto& meteo = weather[node];
         scene->k_node = node;
         scene->nodeStateSuspect = false;
@@ -88,10 +90,16 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
         std::vector<CanopyState> preStates;
         if (sensitivityNode) preStates = states;
         const auto nodeBegin = std::chrono::steady_clock::now();
-        radiation.shortwave(states);
-        const bool closed = solveCanopyEnergy(*scene, meteo, soil, states, threads, [&]{ radiation.longwave(states); },
-                                              perVoxel ? &materials : nullptr);
+        const bool closed = solveCanopyEnergy(*scene, meteo, soil, states, threads,
+            [&] { radiation.shortwave(states); }, [&] { radiation.longwave(states); }, perVoxel ? &materials : nullptr);
         const double nodeSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - nodeBegin).count();
+        // 先用终评通量回扣水柱；观测继续使用求解时的光谱和含水量快照。
+        if (field) field->finish(node, *input, *scene, meteo.dTime, [&](std::size_t i) {
+            const auto& s = states[i];
+            return VoxelWaterSample{s.sunlitK, s.shadedK, s.solar, s.sunlit.latent, s.shaded.latent,
+                                    s.grossSun, s.grossShade, s.retainedPreviousState,
+                                    s.wetSun, s.wetShade};
+        }, optical);
         radiation.each([&](size_t i) {
             const auto& s = states[i];
             out.directions[i] = {s.solar, s.skyDiffuse};
@@ -122,7 +130,9 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
                   << '/' << active << "\tmaxResidual=" << residual << std::endl;
         scene->energyActiveVoxelCount = static_cast<uint32_t>(active);
         scene->energyFailedVoxelCount = static_cast<uint32_t>(failed);
-        scene->energyExceededMaximum = failed > active * project.settingxml.maxUnconvergedFraction;
+        out.decision = stream_engine::classifyEnergyConvergenceRobust(
+            failed, active, project.settingxml.maxUnconvergedFraction);
+        scene->energyExceededMaximum = out.decision.exceededMaximum;
         try {
             writer.outputVoxel(scene, input, &out);
             writeNativeScattering(std::filesystem::path(scene->projectDir) / "diagnostics", node,
@@ -138,14 +148,8 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
             std::cerr << "VoxelEB CPU node " << node << " product error: " << e.what() << std::endl;
             status = 1;
         }
-        if (!status && (scene->nodeStateSuspect || scene->energyExceededMaximum || scene->energyRetainedPreviousStateCount))
+        if (!status && out.nodeConvergence(*scene) == stream_engine::EnergyConvergence::Warning)
             status = stream_engine::kEnergyConvergenceWarningExit;
-        if (field) field->finish(node, *input, *scene, meteo.dTime, [&](std::size_t i) {
-            const auto& s = states[i];
-            return VoxelWaterSample{s.sunlitK, s.shadedK, s.solar, s.sunlit.latent, s.shaded.latent,
-                                    s.grossSun, s.grossShade, s.retainedPreviousState,
-                                    s.wetSun, s.wetShade};  // 2026-12-15：湿叶部分（deardorff）
-        }, optical);
         checkpoint.commit(node, states, status);
         // 2026-12-16：control.voxelSensitivity（voxel_sensitivity.h；与 GPU Voxeleb::runSensitivity 同一做法）。工作副本 =
         //   收敛态（states）+ 上一节点温度历史（preStates 的 soilState）；原 states 与已写产品不变。失败只 warning。
@@ -243,9 +247,10 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
                                 m.conductivity = fresh.conductivity;
                             }
                             useMaterials = &perturbedMaterials;
-                            if (table) radiation.shortwave(work);
                         }
-                        solveCanopyEnergy(*scene, perturbed, soil, work, threads, [&]{ radiation.longwave(work); }, useMaterials, iterations);
+                        // 除逐列土壤光谱扰动外，热启动沿用基态短波。
+                        solveCanopyEnergy(*scene, perturbed, soil, work, threads,
+                            [&] { if (table) radiation.shortwave(work); }, [&] { radiation.longwave(work); }, useMaterials, iterations);
                         observeCanopy(input, scene, geometry, node, threads, radiation.rays, radiation.cells, work, radiation.environment,
                                       perVoxel ? &voxelMoisture : nullptr, &images[side]);
                         scene->meteo = meteo;
@@ -298,7 +303,8 @@ int runCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene,
         std::cout << "PROGRESS\t" << (100 * (node + 1 - checkpoint.firstNode()) / (scene->endTimeNode - checkpoint.firstNode()))
                   << "\tVoxelEB CPU canopy node " << node << std::endl;
         ranNode = true;
-    }
+        return true;
+    });
     // 2026-12-15：与 cpu_canopy_image.h 被动/主动微波同一构建（sunlitK、shadedK、solar）。
     if (finalTemps && ranNode) {
         finalTemps->resize(states.size());

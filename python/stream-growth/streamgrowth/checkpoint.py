@@ -14,11 +14,13 @@ class CheckpointError(ValueError):
     """断点不可用；调用方可用完整驱动重新计算。"""
 
 
+# 对键排序后的紧凑 JSON 计算稳定摘要；非有限浮点数不得进入断点标识。
 def digest(value):
     encoded = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+# 把模型、日末日期、输入摘要和状态一并写入临时文件，再替换正式断点。
 def save(path: Path, *, model: str, day: dt.date, inputs_hash: str, state: dict):
     payload = {"kind": "stream-growth-checkpoint", "schemaVersion": 1, "model": model,
                "date": day.isoformat(), "inputsHash": inputs_hash, "state": state}
@@ -34,6 +36,7 @@ def save(path: Path, *, model: str, day: dt.date, inputs_hash: str, state: dict)
         Path(fp.name).unlink(missing_ok=True)
 
 
+# 校验断点格式与模型身份，返回日末日期、输入摘要和积分状态。
 def load(path: Path, *, model: str):
     data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict) or data.get("kind") != "stream-growth-checkpoint" or data.get("schemaVersion") != 1:

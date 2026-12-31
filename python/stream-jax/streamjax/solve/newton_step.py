@@ -24,6 +24,7 @@ def residual(rn, h, le, g, pv=0.0, source=0.0, *, is_object=False, is_leaf=False
     return _residual_fe(rn, h, le, g, pv, source, is_object, is_leaf)
 
 
+# 从净辐射扣除热通量与适用的光伏输出，再加入显式热源。
 def _residual_fe(rn, h, le, g, pv, source, is_object, is_leaf):
     has_source = jnp.logical_and(is_object, jnp.logical_not(is_leaf))
     return rn - h - le - g - jnp.where(is_object, pv, 0.0) + jnp.where(has_source, source, 0.0)
@@ -38,6 +39,7 @@ def response(radiative_slope, sensible_slope, latent_slope, storage_slope, pv_sl
     return _response_fe(radiative_slope, sensible_slope, latent_slope, storage_slope, pv_slope, is_object)
 
 
+# 汇总各能量项的响应，物体另计光伏功率斜率。
 def _response_fe(radiative_slope, sensible_slope, latent_slope, storage_slope, pv_slope, is_object):
     return radiative_slope + sensible_slope + latent_slope + storage_slope + jnp.where(is_object, pv_slope, 0.0)
 
@@ -66,6 +68,7 @@ def newton_step(temperature, residual, response, relaxation=None, *, is_leaf=Fal
     return _newton_step_fe(temperature, residual, response, relaxation, is_leaf, leaf_step, s)
 
 
+# 先叠加体元温度步长，再按物理范围裁剪。
 def _newton_step_ve(temperature, residual, response, damping, s):
     # VoxelEB caps the increment before checking whether the candidate is
     # finite. An infinite residual can therefore take a bounded step.
@@ -81,6 +84,7 @@ def _newton_step_ve(temperature, residual, response, damping, s):
     return jnp.clip(temperature + step, s["limit.temperature_min"], s["limit.temperature_max"])
 
 
+# 区分叶温专用步长与其他面元的松弛增量。
 def _newton_step_fe(temperature, residual, response, relaxation, is_leaf, leaf_step, s):
     step_max = s["limit.newton_step_max"]
     step = jnp.clip(residual / jnp.maximum(s["limit.newton_denominator_min"], response), -step_max, step_max)
@@ -88,6 +92,7 @@ def _newton_step_fe(temperature, residual, response, relaxation, is_leaf, leaf_s
     return temperature + jnp.where(is_leaf, leaf_step, relaxation * (candidate - temperature))
 
 
+# 仅在更新有效且增量有限时接受像元候选温度。
 def _newton_step_st(temperature, residual, response, damping, cap, s):
     valid = jnp.isfinite(residual) & jnp.isfinite(response) & (response > s["limit.newton_denominator_min"])
     safe_response = jnp.where(valid, response, 1.0)

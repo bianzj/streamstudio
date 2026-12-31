@@ -1,3 +1,5 @@
+// VoxelEB 原生 CPU 入口：校验输入，分派平坦土壤或冠层求解，协调局地流场、成像与节点诊断。
+
 #include "../shared/io/engine_environment.h"
 #include "cpu_voxeleb.h"
 
@@ -7,6 +9,7 @@
 #include "../shared/physics/voxel_microwave.h"
 #include "../shared/histream/compo.h"
 #include "../shared/physics/energy_convergence.h"
+#include "../shared/physics/physical_flow.h"
 #include "../shared/compute/cpu_executor.h"
 #include "../shared/io/fileio.h"
 #include "../shared/geometry/geometry.h"
@@ -57,31 +60,31 @@ constexpr float solarCutoff = 0.01f;
 constexpr float broadbandStefan = static_cast<float>(physconst::kStefanBoltzmann * 1.0e8);
 constexpr std::size_t shortwaveBands = 2001;
 
+// 拒绝不满足 CPU 路径约束的输入，并在异常中标明后端。
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::invalid_argument(std::string("VoxelEB native CPU: ") + message);
 }
 
+// 波长大于 50 时按纳米输入转换为微米，否则按微米使用。
 float wavelengthUm(float wavelength)
 {
     return wavelength > 50.0f ? wavelength / 1000.0f : wavelength;
 }
 
+// 仅接受闭区间 [0, 1] 内的比例值，NaN 不通过。
 bool unitInterval(float value)
 {
     return value >= 0.0f && value <= 1.0f;
 }
 
-float soilMoisture(float value)
-{
-    return value > 1.0f ? value * 0.01f : value;
-}
-
+// 网格表的第 0 行约定为背景材质，缺失时抛出越界异常。
 const MeshLink& backgroundMaterial(const VoxelebIO& scene)
 {
     return scene.m_meshio->meshLinks.at(0);
 }
 
+// 检查气象半开区间、物理取值与年内日序，并保证输出分钟严格递增。
 void validateWeather(const VoxelebIO& scene)
 {
     require(scene.startTimeNode >= 0 && scene.startTimeNode < scene.endTimeNode &&
@@ -105,6 +108,7 @@ void validateWeather(const VoxelebIO& scene)
     }
 }
 
+// 按传感器波段顺序生成带波长单位的影像标签。
 std::vector<std::string> bandNames(const VoxelebIO& scene)
 {
     std::vector<std::string> names;
@@ -129,6 +133,7 @@ struct SoilView {
     std::vector<std::vector<int>> tiles;
 };
 
+// 对指定视角逐像元采样，保存有效土壤体元命中，供不同波段复用。
 SoilView imageSoilVoxels(std::shared_ptr<VoxelebIO>& scene, Geometry& geometry, const Angle& angle,
                          int samples, bool uniform, int threads)
 {
@@ -147,6 +152,7 @@ SoilView imageSoilVoxels(std::shared_ptr<VoxelebIO>& scene, Geometry& geometry, 
     geometry.orthcorrect(scene, angle.vza, angle.vaa, cx, cy);
     const auto origin = glm::vec3(sensor.viewInverse * glm::vec4(0, 0, 0, 1)) +
         glm::vec3((scene->voxelSize_XZY.x + 1) / 2, 0, (scene->voxelSize_XZY.z + 1) / 2);
+    // 将像面位置反投影为射线，无有效体元命中时返回 −1。
     const auto covered = [&](double x, double y) {
         const glm::vec4 target = sensor.projInverse * glm::vec4(2.0 * x / width - 1.0, 2.0 * y / height - 1.0, 1, 1);
         const auto direction = glm::normalize(glm::vec3(sensor.viewInverse * glm::vec4(glm::normalize(glm::vec3(target)), 0)));
@@ -201,11 +207,13 @@ void renderSoilBand(const SoilView& view, float* output, float wave, float refle
 {
     const bool thermal = wavelengthUm(wave) > 2.5f;
     const float reflected = thermal && meteo.Rli > 0.0f ? reflectance * atmospherePlanckRadiance(wave, environmentTemperature) : 0.0f;
+    // 按波段求土壤信号：短波取反射分量，热波段叠加自发射和反射项。
     const auto signal = [&](const SoilState& state) {
         if (!thermal) return meteo.Rin > 1.0e-3f ? reflectance : 0.0f;
         const float kelvin = sunlit ? state.sunlitK : state.shadedK;
         return (1.0f - reflectance) * atmospherePlanckRadiance(wave, kelvin) + reflected + solarTerm;
     };
+    // 对合成信号施加大气订正，再按请求转换为亮温。
     const auto finish = [&](float value) {
         value = atmosphereApplyCorrection(value, correction, wave, false);
         return thermal && temperature ? atmosphereInversePlanckTemperature(wave, value) : value;
@@ -284,6 +292,7 @@ void renderSoilBand(const SoilView& view, float* output, float wave, float refle
     });
 }
 
+// 将表温与热收支各分量打包为节点诊断 JSON。
 nlohmann::json describeFluxes(const SoilFluxes& flux, float temperatureK)
 {
     return {{"temperatureK", temperatureK}, {"netRadiation", flux.netRadiation}, {"sensible", flux.sensible},
@@ -297,6 +306,7 @@ struct SoilResidualSummary {
     std::size_t retained{};
 };
 
+// 写出指定节点的 CPU 散射诊断，无法保存时报错。
 void writeNativeScattering(const std::filesystem::path& directory, int node, int orders, std::size_t cells, bool canopy = true)
 {
     // Do not leave a previous Vulkan attempt's ray counters attributed to OpenMP.
@@ -311,6 +321,7 @@ void writeNativeScattering(const std::filesystem::path& directory, int node, int
     if (!file) throw std::runtime_error("Cannot save native scattering diagnostics");
 }
 
+// 保存当前节点的气象与能量结果，并在日志中报告收敛状态和文件位置。
 void writeNodeDiagnostic(const std::filesystem::path& directory, int node, const Meteo& weather,
                          int soilMethod, bool sunlit, const SoilNodeResult& result,
                          std::size_t surface, std::size_t surfaceCount, int fluidSubsteps,
@@ -351,6 +362,7 @@ void writeNodeDiagnostic(const std::filesystem::path& directory, int node, const
 
 class FlatSoilAirflow {
 public:
+    // 将平坦土壤表面映射到流场格网，预检各气象节点的子步要求。
     FlatSoilAirflow(const VoxelebIO& scene, const FluidXml& config, int threads)
         : m_config(config), m_direction(glm::radians(config.windDirection)),
           m_soilCell(scene.m_voxelio->voxellinks.size(), noCell)
@@ -359,6 +371,7 @@ public:
             "requires finite fluid output height and wind direction");
         const float spacing = (std::max)(0.1f, config.voxelSize);
         m_parameters.spacing = {spacing, spacing, spacing};
+        // 由物理范围和流体格距向上取整，拒绝无法表示的格点数量。
         const auto cells = [&](float extent) {
             const double count = std::ceil(extent / spacing);
             require(std::isfinite(count) && count > 0.0 && count <= std::numeric_limits<int>::max(),
@@ -379,6 +392,7 @@ public:
         require(links.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
             "D3Q19 soil voxel count exceeds the surface index range");
         const float radiativeSpacing = (std::max)(0.01f, scene.stepsize_surface);
+        // 将一个辐射格的覆盖区间转换为流体格起止下标。
         const auto gridRange = [&](int source, int extent) {
             const float lower = source * radiativeSpacing;
             const float upper = (source + 1.0f) * radiativeSpacing;
@@ -420,6 +434,7 @@ public:
         for (int node = scene.startTimeNode; node < scene.endTimeNode; ++node) substeps(scene.meteos[node]);
     }
 
+    // 用当前气象和上一节点表温推进流体格网，返回实际子步数。
     int advance(const Meteo& weather, const std::vector<SoilNodeResult>& prior, int threads)
     {
         m_surfaces.resize(prior.size());
@@ -434,6 +449,7 @@ public:
         return steps;
     }
 
+    // 在地表对应位置采样局地气象，并返回供土壤求解使用的气动阻力。
     float soilForcing(std::size_t surface, SoilWeather& weather) const
     {
         const auto index = m_soilCell[surface];
@@ -450,6 +466,7 @@ public:
         return (std::max)(1.0f, logHeight * logHeight / (0.4f * 0.4f * (std::max)(speed, 0.05f)));
     }
 
+    // 从当前格点状态提取速度和开尔文气温，交给共用栅格写出器。
     void write(const VoxelebIO& scene, const Meteo& weather) const
     {
         writeFluidRasters(scene.projectDir, m_dimensions, m_parameters.spacing, scene.sceneOrigin_XYZ.x,
@@ -461,9 +478,12 @@ public:
     }
 
 private:
+    // 将气象气温转为 K，保留水汽压并以零烟浓度初始化。
     static FluidScalars background(const Meteo& weather) { return {weather.Ta + 273.15f, 0.0f, weather.ea}; }
+    // 按配置风向把标量风速分解到水平 x、z 轴，垂直分量为零。
     FluidVector wind(float speed) const { return {speed * std::sin(m_direction), 0.0f, speed * std::cos(m_direction)}; }
 
+    // 分别估算标量输运与流动需要的子步数，采用两者较大值。
     int substeps(const Meteo& weather) const
     {
         const double scalarSteps = std::ceil((std::max)(0.1f, weather.dTime) / (std::max)(0.001f, m_config.timeStep));
@@ -489,6 +509,7 @@ private:
 
 } // namespace
 
+// 校验并整理 CPU 场景的几何、气象与材质输入，定位起始节点栅格。
 void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene, Geometry& geometry)
 {
     const auto& project = *input->m_pVoxelebXml;
@@ -562,7 +583,7 @@ void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<Voxeleb
     const auto& soil = scene->m_meshio->soilsets.at(link.bioId);
     static_assert(kCpuSoilHistoryNodes == TLASTNUM && kCpuSoilMemoryModes == SOIL_MEMORY_MODES);
     require(soil.method >= 0 && soil.method <= 2 && soil.brdfModel == 0 && std::isfinite(soil.rss) && soil.rss >= 0.0f &&
-        unitInterval(soilMoisture(soil.smc)) && std::isfinite(soil.cs) && soil.cs > 0.0f &&
+        unitInterval(soil.smc) && unitInterval(soil.SatWater) && std::isfinite(soil.cs) && soil.cs > 0.0f &&
         std::isfinite(soil.rhos) && soil.rhos > 0.0f && std::isfinite(soil.lambdas) && soil.lambdas >= 0.0f &&
         std::isfinite(soil.Tsoil) && soil.Tsoil > -100.0f && soil.Tsoil < 100.0f,
         "requires valid opaque soil properties and thermal storage method 0, 1 or 2");
@@ -579,6 +600,8 @@ void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<Voxeleb
     }
     scene->projectDir = project.projectDir;
     scene->isTemperature = sensor.isTemperature;
+    // CPU 直接 readMeteo，不经过 GPU 的 uploadMeteo；两条 CPU 路径都从场景读初值。
+    scene->initialSoilProfileC = project.meteoxml.initialSoilProfileC;
     input->readMeteo(scene->m_defined, scene->n_node, scene->meteos, scene->atomconds);
     scene->startTimeNode = project.meteoxml.startTimeNode;
     scene->endTimeNode = project.meteoxml.endTimeNode;
@@ -594,6 +617,7 @@ namespace {
 #include "cpu_canopy_run.h"
 } // namespace
 
+// 根据场景转入冠层或平坦土壤路径，逐节点求解并返回运行状态码。
 int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene, Geometry& geometry, int threads,
                     std::vector<histream::mw3d::VoxelTempState>* finalTemps, std::vector<float>* finalSoilMoisture)
 {
@@ -608,8 +632,12 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
     // 2026-12-15：土壤光谱行（逐列土壤光谱时为代表柱的 BSM 变体行；无流场时各柱同一强迫、同一状态，代表柱即全部柱）。
     std::size_t soilRow = static_cast<std::size_t>(link.spectralId);
     std::size_t spectralBase = soilRow * (shortwaveBands + 1);
-    const float saturated = std::clamp(soilMoisture(soil.SatWater), 0.05f, 1.0f);
-    auto material = soilAtMoisture(*input, *scene, soilMoisture(soil.smc), saturated);
+    // 2026-12-08 参数统一：已校验 [0,1]，由 Sellers/Johansen 各自处理分母和孔隙度下界。
+    const float saturated = soil.SatWater;
+    auto material = soilAtMoisture(*input, *scene, soil.smc, saturated);
+    const auto& profile = scene->initialSoilProfileC;
+    if (profile) std::cerr << "VoxelEB CPU: meteo.soilTemperatureProfile "
+        << (soil.method == 2 ? "selected for depth initialization" : "ignored (not depth)") << '\n';
     // 2026-12-15：工程键 configuration.scene.soilWater 优先，环境变量 STREAM_ENGINE_VOXEL_WATER 兼容；流场不再拒绝。
     auto water = CpuWaterInput::read(false, project.scenexml.soilWaterJson);
     // 2026-12-15：三维栅格参数的土壤含水量（不开 soilWater 时逐体元材质与逐列光谱；开 soilWater 时只作水柱表层初值）。
@@ -618,9 +646,13 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
     std::vector<float> rasterInitial;
     if (const auto rasters = scene->surfaceRasters) {
         const double start = surface_raster::nodeTime(*scene, scene->startTimeNode);
-        if (rasters->soil())
+        if (rasters->soil()) {
+            // 水柱初值与诊断用水柱饱和度，不能先按背景材质截断；负值仍表示无覆盖。
             rasterInitial = rasters->soilMoisture(start, scene->m_voxelio->voxellinks, scene->m_instanceio->instanceLinks,
-                                                  scene->m_meshio->meshLinks, &scene->m_meshio->soilsets);
+                                                  scene->m_meshio->meshLinks, water.enabled ? nullptr : &scene->m_meshio->soilsets);
+            if (water.enabled)
+                for (auto& theta : rasterInitial) theta = (std::min)(theta, float(water.config.saturation));
+        }
         if (!rasterSoil.active())  // 只有植被栅格，或以 soilWater 为准：开局写一次诊断
             rasters->writeProducts(scene->projectDir, start, rasters->soil() ? &rasterInitial : nullptr, material.moistureFraction,
                                    scene->m_voxelio->voxellinks, scene->m_instanceio->instanceLinks, scene->m_meshio->meshLinks,
@@ -648,6 +680,7 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
                                 project.settingxml.voxelSensitivityIterations, 0.0, records, warnings);
     }
     float directAbsorption{}, diffuseAbsorption{};
+    // 在光谱变化后重新按直射和漫射谱形累加短波吸收系数。
     const auto refreshAbsorption = [&]() {
         directAbsorption = diffuseAbsorption = 0.0f;
         for (std::size_t band = 0; band < shortwaveBands; ++band) {
@@ -673,6 +706,7 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
     require(pixels <= std::numeric_limits<std::uint32_t>::max(), "image exceeds pixel sampler index range");
     std::vector<SoilView> views;
     std::size_t remaining = 128u * 1024u * 1024u;
+    // 用当前采样配置构建给定视角的土壤命中表。
     const auto traceView = [&](const Angle& angle) {
         return imageSoilVoxels(scene, geometry, angle, project.settingxml.n_sample, uniformViews, threads);
     };
@@ -693,12 +727,14 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
         [](const VoxelLink& voxel) { return voxel.isValid; }));
     // Flat soil without airflow shares one solution across its active surface voxels.
     const auto solveCount = perVoxel ? links.size() : std::size_t{1};
+    // 逐体元模式检查链接有效位，均质模式只需存在有效地表。
     const auto active = [&](std::size_t surface) { return perVoxel ? links[surface].isValid != 0 : activeCount > 0; };
     require(activeCount > 0, "soil grid contains no active surfaces");
     // Each update reads only its own prior state; airflow has already copied
     // the temperatures. Keep just one copy of the column and history per cell.
     SoilNodeResult initial{};
-    initial.state = initialSoilState(project.meteoxml.meta.Tsold, soil.Tsoil);
+    initial.state = initialSoilState(project.meteoxml.meta.Tsold, soil.Tsoil,
+                                     soil.method == 2 && profile ? &*profile : nullptr);
     std::vector<SoilNodeResult> results(solveCount, initial);
     std::vector<float> radiances(solveCount), values(solveCount);
     const auto diagnosticDir = std::filesystem::path(scene->projectDir) / "diagnostics";
@@ -736,11 +772,22 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
     std::size_t representative = 0;  // 无流场时代表全部土壤体元的那个体元（第一个有效体元）
     while (representative < links.size() && !links[representative].isValid) ++representative;
     CpuEbCheckpoint checkpoint(*input, *scene, results, exitCode, water, field.get());
-    for (int node = checkpoint.firstNode(); node < scene->endTimeNode; ++node) {
+    physical_flow::forEnergyNodes(checkpoint.firstNode(), scene->endTimeNode, [&](int node) {
+        const auto& meteo = scene->meteos.at(node);
+        scene->k_node = node;
+        scene->meteo = meteo;
+        auto& angle = scene->angles.front();
+        Geometry::updateSolarAngle(scene, angle);
+        const auto& measured = input->m_meteoMeasuredSplit.at(node);
+        const auto split = shortwave_split::split(project.lightxml.diffuseFractionMode, project.lightxml.direct,
+            meteo.Rin, angle.sza, static_cast<int>(std::floor(meteo.t)), measured[0], measured[1]);
+        scene->nodeDirectFraction = split.directFraction;
+        // 与 Vulkan 一致，先用上一节点表温推进空气，再准备本节点水热和光谱参数。
+        const int fluidSteps = airflow ? airflow->advance(meteo, results, threads) : 0;
         bool optical = false;
         if (field) {
             // 2026-12-15：土壤光谱按 soilSpectrum（per-column：代表柱的变体行；field-mean：改写背景行，原行为）。
-            optical = field->updateOptics(*input, *scene, field->begin(node, scene->meteos.at(node).dTime), &variants);
+            optical = field->updateOptics(*input, *scene, field->begin(node, meteo.dTime), &variants);
             const int row = field->voxelSpectralRow(representative);
             soilRow = row >= 0 ? static_cast<std::size_t>(row) : static_cast<std::size_t>(link.spectralId);
             spectralBase = soilRow * (shortwaveBands + 1);
@@ -751,11 +798,13 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
             optical = true;  // 2026-12-15：三维栅格参数（逐体元材质与光谱行，见 cpu_raster_soil.h）
         }
         const bool perVoxelMaterial = field || rasterSoil.active();
+        // 按当前计算粒度取本体元或代表体元的材质，无局地参数时共用默认材质。
         const auto& nodeMaterial = [&](std::size_t surface) -> const SoilMaterial& {
             return perVoxelMaterial ? materials.at(perVoxel ? surface : representative) : material;
         };
         // 2026-12-15：逐体元光谱行（rasterPerVoxel 时）：宽带吸收按行缓存（每节点重算，行内容可能刚被解析）。
         const auto& spectralRows = scene->voxelSpectralRows;
+        // 优先使用已解析的逐体元光谱行，否则回退到原网格行。
         const auto voxelRow = [&](std::size_t surface) {
             return surface < spectralRows.size() && spectralRows[surface] >= 0 ? static_cast<std::size_t>(spectralRows[surface])
                                                                                : static_cast<std::size_t>(link.spectralId);
@@ -775,20 +824,12 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
                 rowAbsorption[row] = {direct, diffuse};
             }
         }
-        const auto& meteo = scene->meteos[node];
-        scene->meteo = meteo;
-        auto& angle = scene->angles.front();
-        Geometry::updateSolarAngle(scene, angle);
-        const auto& measured = input->m_meteoMeasuredSplit.at(node);
-        const auto split = shortwave_split::split(project.lightxml.diffuseFractionMode, project.lightxml.direct,
-            meteo.Rin, angle.sza, static_cast<int>(std::floor(meteo.t)), measured[0], measured[1]);
         const bool sunlit = std::cos(static_cast<double>(angle.sza) * 0.017453292519943295) > solarCutoff;
         const float beam = meteo.Rin * split.directFraction * directAbsorption;
         const float sky = meteo.Rin * (1.0f - split.directFraction) * diffuseAbsorption;
         const SoilWeather weather{meteo.Ta, meteo.ea, meteo.p, meteo.u, meteo.z,
             sunlit ? beam : 0.0f, sky + (sunlit ? 0.0f : beam), meteo.Rli, meteo.dTime, sunlit,
             project.settingxml.stabilityCorrection, project.settingxml.heatRoughnessKb};
-        const int fluidSteps = airflow ? airflow->advance(meteo, results, threads) : 0;
         if (!perVoxel) {
             results.front() = solveSoilNode(weather, nodeMaterial(0), results.front().state);
         } else {
@@ -810,8 +851,17 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
                 }
             });
         }
+        // 回扣水柱后再观测；微波仍读取求解时保存的 voxelMoisture。
+        if (field) {
+            field->finish(node, *input, *scene, meteo.dTime, [&](std::size_t idx) {
+                const auto& r = perVoxel ? results[idx] : results.front();
+                return VoxelWaterSample{r.state.sunlitK, r.state.shadedK, sunlit ? 1.0f : 0.0f,
+                                        r.sunlit.latent, r.shaded.latent, 0.0f, 0.0f, r.retainedPreviousState};
+            }, optical);
+        }
         SoilResidualSummary residuals;
         std::size_t firstFailed = 0, largestResidual = solveCount;
+        // 非有限残差视为无穷大，避免最大残差统计漏掉无效解。
         const auto absoluteResidual = [](float residual) {
             return std::isfinite(residual) ? std::abs(residual) : std::numeric_limits<float>::infinity();
         };
@@ -954,21 +1004,14 @@ int runCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& 
         writeNativeScattering(diagnosticDir, node, 0, activeCount, false);
         writeNodeDiagnostic(diagnosticDir, node, meteo, soil.method, sunlit, results[sample],
             sample, activeCount, fluidSteps, residuals, maximum, convergence);
-        if (field) {
-            // 2026-12-15：逐柱回扣（与原全场 PlotWaterFlux 同一换算：只取实际状态 sunlit/shaded 的潜热）。
-            field->finish(node, *input, *scene, meteo.dTime, [&](std::size_t idx) {
-                const auto& r = perVoxel ? results[idx] : results.front();  // 2026-12-15：perVoxel（流场或逐列栅格）
-                return VoxelWaterSample{r.state.sunlitK, r.state.shadedK, sunlit ? 1.0f : 0.0f,
-                                        r.sunlit.latent, r.shaded.latent, 0.0f, 0.0f, r.retainedPreviousState};
-            }, optical);
-        }
         checkpoint.commit(node, results, exitCode);
         lastSunlit = sunlit;
         ranNode = true;
         const auto processed = static_cast<long long>(node) - checkpoint.firstNode() + 1;
         const auto total = scene->endTimeNode - checkpoint.firstNode();
         std::cout << "PROGRESS\t" << (processed * 100 / total) << "\tVoxelEB CPU soil node " << processed << '/' << total << std::endl;
-    }
+        return true;
+    });
     // 2026-12-15：最后节点的逐体元温度交给体元主动传感器（与本函数被动微波/主动微波同一构建）。
     if (finalTemps && ranNode) {
         const std::size_t nVox = links.size();

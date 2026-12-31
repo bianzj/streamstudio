@@ -167,7 +167,7 @@ struct SensorMatrix
 
 
 // 光源集合：太阳方向 direction、直射 direct/散射 diffuse 辐照度（W m-2，按波段/条件取值）；
-// Rin/Rli 为入射短波/长波（待核对具体含义）；skyTemperature、solarTemperature 为天空/太阳等效温度（K）。
+// createLight 将非负短波辐照度写入 Rin，Rli 置零；VoxelEB 另用 Meteo 的辐射输入。天空和太阳等效温度用 K。
 struct LightSet
 {
 	vec3  direction;
@@ -229,7 +229,7 @@ struct VoxelLink
 	float normalZ;
 };
 
-// 体元六面体（Hex）参数：ax/ay/az、rho、a/b/c、model 以及 8 个子单元 children（含义待核对，见 src/base/structs_cg.h）。
+// HEX 参数按 model 复用：模型 10 以 rho 缩放轴向系数，模型 5 直接用绝对消光；层级根 a 为最大深度，children 可存层级信息或邻面系数。
 struct VoxelHex
 {
     float ax;
@@ -274,8 +274,8 @@ struct VoxelRad
     float induced;
 };
 
-// 净辐射分量：直射/散射、短波(Vrad)/长波(Trad)四项（W m-2，待核对符号约定）。
-// net radiance
+// 直射和散射的短波（Vrad）、长波（Trad）吸收通量，以吸收为正（W m-2）。
+// budget.comp 对阴影组分只计散射项，向阳组分另加直射项；各自减去出射长波后才得到净辐射。
 struct VoxelNetRad
 {
     float directVrad;
@@ -505,8 +505,8 @@ struct WaterSet
 };
 
 
-// 气象强迫（单时刻）：参考高度 z、时间 t、风速 u、气压 p、入射短/长波 Rin/Rli、
-// 气温 Ta、土壤湿度 sm、水汽压 ea、CO2 Ca、O2 Oa、时间步长 dtime（单位待核对，见 docs/forcing-metadata.md）。
+// 单时刻强迫：z（m）、t（年积日加日内小数）、u（m/s）、p 和 ea（hPa）、水平面总短波 Rin 与向下长波 Rli（W m-2）。
+// 气温 Ta（°C）、土壤体积含水率 sm（m³/m³）、CO₂ 浓度 Ca（ppm）、O₂ 浓度 Oa（mmol/mol）、时间步长 dtime（s）。
 struct Meteo
 {
 	float z;

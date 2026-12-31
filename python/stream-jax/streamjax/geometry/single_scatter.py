@@ -18,6 +18,7 @@ class SingleScatter(NamedTuple):
     sof: jnp.ndarray
 
 
+# 生成球面叶倾角积分所需的正余弦和归一化权重。
 @lru_cache(maxsize=None)
 def _sphere_quadrature(count):
     nodes, weights = np.polynomial.legendre.leggauss(count)
@@ -31,6 +32,7 @@ def single_scatter(sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, *, var
     return _single_scatter_st(sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, s)
 
 
+# 按叶朝向积分太阳与观测方向间的一次散射系数。
 def _single_scatter_st(sun_zenith_deg, view_zenith_deg, azimuth_deg, s):
     sun, view, azimuth = jnp.broadcast_arrays(
         jnp.deg2rad(sun_zenith_deg), jnp.deg2rad(view_zenith_deg), jnp.deg2rad(azimuth_deg)
@@ -64,6 +66,7 @@ def _single_scatter_st(sun_zenith_deg, view_zenith_deg, azimuth_deg, s):
                          scale * jnp.sum(weights * forward, axis=-1))
 
 
+# 区分内部交角和边界情形以计算截获几何项。
 def _intercept(cosine, sine, boundary_beta, boundary_d, floor):
     active = jnp.abs(sine) > floor
     cos_beta = -cosine / jnp.where(active, sine, 1.0)

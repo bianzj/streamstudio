@@ -7,7 +7,7 @@
 //      sceneMethodSettings / sceneMaterialMethods（三维工程：FacetEB / VoxelEB 的 control、light、scene.background、材质 params），
 //      streamEnergyMethods（STREAM 影像工程：temperature.energy 与 surface.urban[]）。
 // 约定：纯函数，不引入 fs 或 DOM（浏览器与 server/stream/config.mjs 共用）。取值与默认只在 param-defaults.js 的
-//   METHOD_OPTIONS 定义；未知取值回退推荐值并给出警告（健壮优先，决定文档用户规则 4），不报错。
+//   METHOD_OPTIONS 定义；无效的新方法值告警后优先回退有效别名，否则取推荐值。
 // ==========================================================================
 
 import { FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault, SOIL_WATER_METHOD_KEYS, SOIL_WATER_NUMBERS } from './param-defaults.js'
@@ -39,6 +39,7 @@ export const METHOD_LABELS = Object.freeze({
   soilSpectrum: { 'per-column': '逐列含水量（推荐）', 'field-mean': '全场平均（旧工程设置）' }
 })
 
+// 同时转义选项文字和属性值，避免标签或引号改变下拉结构。
 const escapeOption = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char])
 
 // 作用：某方法键的取值是否为隐藏项（不在界面下拉里出现）。
@@ -60,7 +61,9 @@ export function methodFromOption(key, text) {
   return METHOD_OPTIONS[key].values.includes(text) ? text : methodDefault(key)
 }
 
+// 配置节必须是非空对象，数组另行按行处理。
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+// 数值 0 和布尔 false 都可能是有效旧设置，不按缺失处理。
 const blank = (value) => value === undefined || value === null || (typeof value === 'string' && value.trim() === '')
 
 // 作用：取一个方法键的值。given 为新键的值，alias 为旧键换算出的值（可为 undefined）。
@@ -89,11 +92,17 @@ function stabilityValue(given, warn, where) {
 // 旧整数编码 → 新取值。
 const SOIL_HEAT_ALIASES = { 0: 'direct', 1: 'surface', 2: 'depth' }
 const PHOTOSYNTHESIS_ALIASES = { 0: 'collatz', 1: 'md12' }
+// 三维材质和像元能量配置使用同一组土壤别名；缺键是否写入默认值仍由各自的容器决定。
+const SOIL_RESISTANCE_ALIASES = Object.freeze({ sellers: 'sellers', constant: 'constant' })
+const SOIL_THERMAL_ALIASES = Object.freeze({ johansen: 'johansen', moisture: 'johansen', constant: 'constant' })
+
+// 先排除空值再取整查表，避免空字符串被当作旧方法 0。
 const integerAlias = (table, value) => {
   if (blank(value)) return undefined
   const number = Math.round(Number(value))
   return Number.isFinite(number) ? table[number] : undefined
 }
+// 旧文本键忽略大小写和首尾空白。
 const textAlias = (value, table) => {
   if (blank(value)) return undefined
   return table[String(value).trim().toLowerCase()]
@@ -173,11 +182,11 @@ export function sceneMaterialMethods(item = {}, warn = () => {}) {
   const where = `材质 ${item.name || ''} 的 params.`
   if (soil || !blank(params.soilResistanceMethod) || !blank(params.rssMethod)) {
     params.soilResistanceMethod = chooseMethod('soilResistanceMethod', params.soilResistanceMethod,
-      textAlias(params.rssMethod, { sellers: 'sellers', constant: 'constant' }), warn, where)
+      textAlias(params.rssMethod, SOIL_RESISTANCE_ALIASES), warn, where)
   }
   if (soil || !blank(params.soilThermalMethod) || !blank(params.thermalMethod)) {
     params.soilThermalMethod = chooseMethod('soilThermalMethod', params.soilThermalMethod,
-      textAlias(params.thermalMethod, { johansen: 'johansen', moisture: 'johansen', constant: 'constant' }), warn, where)
+      textAlias(params.thermalMethod, SOIL_THERMAL_ALIASES), warn, where)
   }
   delete params.rssMethod
   delete params.thermalMethod
@@ -210,6 +219,7 @@ export function soilWaterSettings(source, warn = () => {}) {
     else { warn(`${where}${key} 须为三个有效数值，已改用缺省值`); delete next[key] }
   }
   if (next.inputs !== undefined) {
+    // 单次降雨、灌溉量限制到 0–100000 mm；非有限值按零计。
     const amount = (value) => { const number = Number(value); return Number.isFinite(number) && number > 0 ? Math.min(1e5, number) : 0 }
     const rows = (Array.isArray(next.inputs) ? next.inputs : []).filter(isObject)
     next.inputs = rows.filter((row) => !blank(row.node) && Number.isInteger(Number(row.node)) && Number(row.node) >= 0)
@@ -220,9 +230,10 @@ export function soilWaterSettings(source, warn = () => {}) {
 }
 
 // 作用：列出会让引擎放弃水量平衡、退回固定含水量的参数问题（空数组 = 可用）。界面、保存校验与运行前提示共用。
-export function soilWaterProblems(settings) {
+export function soilWaterProblems(settings, saturation = SOIL_WATER_NUMBERS.saturation[0]) {
   if (!isObject(settings) || settings.enabled === false) return []
-  const value = (key) => settings[key] ?? SOIL_WATER_NUMBERS[key][0]
+  // 用与引擎一致的缺省值检查阈值顺序，不把缺省写回工程。
+  const value = (key) => settings[key] ?? (key === 'saturation' ? saturation : SOIL_WATER_NUMBERS[key][0])
   const problems = []
   if (!(value('wiltingPoint') < value('fieldCapacity') && value('fieldCapacity') < value('saturation'))) problems.push('土壤水参数须满足：萎蔫点 < 田间持水量 < 饱和含水量')
   if (!(value('stressWiltingWetness') < value('stressCriticalWetness'))) problems.push('水分胁迫阈值须满足：完全胁迫 < 开始胁迫')
@@ -235,23 +246,24 @@ export function soilWaterProblems(settings) {
 //   （只写 soilResistance.value 而无方法 → constant；常数值键仍为 soilResistance.value）；diffuseFraction = −1 → diffuseSplit = erbs，
 //   0–1 且无 diffuseSplit → fixed；只写正数 heatRoughnessKb → heatRoughnessMethod = constant（上限 25，超出夹到 25 并警告）；
 //   indoorConvection → indoorHeatTransferCoefficient（STREAM 城市参数在 surface.urban[]，见 streamUrbanMethods）。
-//   新键只在工程写了时保留（未写的由引擎缺省 = 推荐值决定）；取值无效时删除并警告（引擎用推荐值）。
+//   未提供新键或有效别名时由引擎补缺省；新键无效时告警并写回有效别名或推荐值。
 export function streamEnergyMethods(source, warn = () => {}) {
   if (!isObject(source)) return source
   const energy = { ...source }
   const where = 'temperature.energy.'
+  // 新旧键都缺时保留像元工程的稀疏表示，避免显式写入引擎缺省值。
   const keep = (key, alias) => {
     const given = energy[key]
     if (blank(given) && alias === undefined) { delete energy[key]; return }
     energy[key] = chooseMethod(key, given, alias, warn, where)
   }
   // 决定 #9
-  keep('soilThermalMethod', textAlias(energy.soilThermal, { moisture: 'johansen', johansen: 'johansen', constant: 'constant' }))
+  keep('soilThermalMethod', textAlias(energy.soilThermal, SOIL_THERMAL_ALIASES))
   delete energy.soilThermal
   // 决定 #8
   const resistance = isObject(energy.soilResistance) ? { ...energy.soilResistance } : undefined
   const resistanceValue = resistance && !blank(resistance.value) && Number.isFinite(Number(resistance.value)) ? Number(resistance.value) : undefined
-  const resistanceAlias = textAlias(resistance?.method, { sellers: 'sellers', constant: 'constant' })
+  const resistanceAlias = textAlias(resistance?.method, SOIL_RESISTANCE_ALIASES)
     ?? (resistanceValue !== undefined && blank(resistance?.method) && blank(energy.soilResistanceMethod) ? 'constant' : undefined)
   keep('soilResistanceMethod', resistanceAlias)
   if (resistance) {

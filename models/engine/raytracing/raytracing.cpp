@@ -12,9 +12,9 @@
 //   7. destroy                      按相反顺序释放 Vulkan 资源
 // 数据流：FileIO（RaytracingXml）→ upload 填充 RaytracingIO 的网格/实例/光学参数 →
 //         create 建 GPU 资源 → run 逐角度 Command::run 追踪 → m_virtualio 存储缓冲读回 CPU →
-//         大气校正（base/atmosphere_lut.h）→ FileIO::writeTIFData 写 TIFF。
+//         大气校正（shared/physics/atmosphere_lut.h）→ FileIO::writeTIFData 写 TIFF。
 // 关系：raytracing.h 声明；pipeline.cpp 创建管线；其余子模块（buffer/descriptor/command）
-//       在同目录；几何/传感器更新在 base/geometry.cpp。
+//       在同目录；几何/传感器更新在 shared/geometry/geometry.cpp。原生 CPU 路径复用场景装载和图像写出。
 // 约定：波长 > 50 视为 nm，否则视为 μm；≤ 2.5 μm 为短波（输出反射因子 [-]），
 //       更长波长输出亮温 [K] 或光谱辐亮度 [W m-2 sr-1 um-1]；角度单位为度。
 //       标准输出里的 PROGRESS / OBSERVATION 行供前端（src/renderer/src/main.js）解析进度。
@@ -171,6 +171,7 @@ void buildPhysicalTextureFactors(const std::shared_ptr<FileIO>& fileio, Raytraci
             throw std::runtime_error("Physical texture factors exceed 2^32 instance triangles");
         io.instanceTextureOffsets[instance] = static_cast<uint32_t>(samples.size());
         for (size_t index = 0; index + 2 < mesh.indices.size(); index += 3) {
+            // 从当前三角形的局部索引取顶点，再用实例变换得到世界坐标。
             const auto world = [&](size_t k) {
                 return glm::vec3(toWorld * glm::vec4(mesh.vertices[mesh.indices[index + k]].pos, 1.0f));
             };
@@ -483,7 +484,7 @@ bool Raytracing::uploadSetting(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
 }
 
 // 模块：updateSetting——把 RaytracingIO 中的设置写入推送常量结构 RayRTSetting。
-// 说明：sceneSize 的 x/y 下限取 0.01 m，避免周期域尺寸为 0（待核对）；
+// 说明：sceneSize 的 x/y 下限均为 0.01 m，与 offline.rgen 的 BeginPeriodicWalk 一致，避免零尺寸周期域；
 //       sceneTop 由 sceneTopHeight 求得；周期边界启用（遍历次数 > 0）时打印参数日志。
 bool Raytracing::updateSetting(std::shared_ptr<RaytracingIO> &raytracingio){
 
@@ -569,9 +570,11 @@ void Raytracing::trace(std::shared_ptr<RaytracingIO> &io)
     }
     // 二分求 s：Σ clamp(floor(s·σ + 0.5), 最小, 最大) ≥ 目标（最小的 s）。
     const double target = static_cast<double>(total) * static_cast<double>(pixels);
+    // 将按离散程度分配的采样数四舍五入，并限制在逐像元预算范围内。
     const auto countOf = [&](double scale, float value) {
         return std::clamp(std::floor(scale * value + 0.5), static_cast<double>(minCount), static_cast<double>(maxCount));
     };
+    // 统计给定缩放系数下实际分配的整数样本数，包含上下限裁剪的影响。
     const auto countTotal = [&](double scale) {
         double sum = 0.0;
         for (const float value : sigma) sum += countOf(scale, value);
@@ -768,6 +771,7 @@ VkBufferUsageFlags usage{VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TR
     writeOrthImage(modelio, fileio, pCpuData, kangle, kpos);
 }
 
+// 正射重采样后再做大气校正并写出多波段 TIFF，未覆盖区域保持零值。
 void Raytracing::writeOrthImage(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio,
                                 const float* pCpuData, int kangle, int kpos)
 {
@@ -846,6 +850,7 @@ void Raytracing::output(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<
     writePerspectiveImage(modelio, fileio, pCpuData, kangle, kpos);
 }
 
+// 透视输出使用当前航点的航向和高度，按像元区分天空与地表后写出 TIFF。
 void Raytracing::writePerspectiveImage(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio,
                                        float* pCpuData, int kangle, int kpos)
 {
@@ -937,6 +942,7 @@ void Raytracing::outputMicrowave(std::shared_ptr<RaytracingIO>& modelio, std::sh
         const int width = modelio->imageSize.x, height = modelio->imageSize.y;
         Eigen::VectorXd cx, cy;
         if (!perspective) m_pGeometry->orthcorrect(modelio, angle.vza, angle.vaa, cx, cy);
+        // 透视影像直接使用相机网格，正射影像先重采样，再按传感器后缀写出。
         const auto write = [&](const std::vector<float>& raw, int bands, const char* suffix, const std::vector<std::string>& names) {
             std::vector<float> resampled;
             const float* data = raw.data();

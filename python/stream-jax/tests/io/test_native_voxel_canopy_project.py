@@ -16,6 +16,7 @@ CASE = Path(__file__).with_name("voxeleb_reference")
 REFERENCE = json.loads((CASE / "canopy_native.json").read_text(encoding="utf-8"))
 
 
+# 写入混合冠层场景并返回临时工程路径。
 @pytest.fixture
 def mixed_path(tmp_path):
     config = json.loads((CASE / "seproject.json").read_text(encoding="utf-8"))
@@ -35,11 +36,13 @@ def mixed_path(tmp_path):
     return path
 
 
+# 预处理含叶片与土壤的体元工程。
 @pytest.fixture
 def mixed_project(mixed_path):
     return prepare_voxel_eb_project(mixed_path)
 
 
+# 核对混合场景的原生体元过程量与成像亮温。
 def test_native_mixed_voxel_project(mixed_project):
     scene = mixed_project.geometry.scene
     np.testing.assert_array_equal(np.argwhere(scene.leaf_midplanes), [[0, 1, 0]])
@@ -79,8 +82,10 @@ def test_native_mixed_voxel_project(mixed_project):
     np.testing.assert_allclose(result.image.brightness_temperature[..., 1], ref["image"][1], atol=.001, rtol=0)
 
 
+# 用原生有限差分验证叶片参数对过程量及亮温的影响。
 def test_mixed_voxel_leaf_capacity_native_finite_difference(mixed_project):
     first, second = mixed_project.groups
+    # 拼接逐步输出和第二波段的平均亮温。
     def observables(capacity):
         leaf = first.surface.leaf.replace(vcmax25=capacity)
         group = first._replace(surface=first.surface._replace(leaf=leaf))
@@ -100,6 +105,7 @@ def test_mixed_voxel_leaf_capacity_native_finite_difference(mixed_project):
     np.testing.assert_allclose(jac, np.r_[native[:, :4].ravel(), native[-1, 4]], atol=.00075, rtol=.012)
 
 
+# 为变换后的实例准备工程与原生参照。
 def _placed_project(mixed_path, label, traversals=None):
     ref = json.loads((CASE / "placed_obj_native.json").read_text(encoding="utf-8"))[label]
     config = json.loads(mixed_path.read_text(encoding="utf-8"))
@@ -118,6 +124,7 @@ def _placed_project(mixed_path, label, traversals=None):
     return prepare_voxel_eb_project(mixed_path), ref
 
 
+# 检查平移旋转后的体元实例与参照场景。
 @pytest.mark.parametrize("label", ["obj", "wall"])
 def test_native_transformed_voxel_instances(mixed_path, label):
     project, ref = _placed_project(mixed_path, label)
@@ -134,6 +141,7 @@ def test_native_transformed_voxel_instances(mixed_path, label):
                                    ref["native_sorted_solar"], rtol=0, atol=6.e-6)
 
 
+# 验证周期边界斜射可见性对叶面积密度的导数。
 @pytest.mark.parametrize("traversals", [0, 1, 2])
 def test_native_periodic_oblique_solar_and_lad_gradient(mixed_path, traversals):
     ref = json.loads((CASE / "periodic_solar_native.json").read_text())[str(traversals)]
@@ -143,6 +151,7 @@ def test_native_periodic_oblique_solar_and_lad_gradient(mixed_path, traversals):
     options = {key: project.forward_options[key] for key in ("solar_periodic_traversals", "solar_max_steps")
                if key in project.forward_options}
 
+    # 提取活动体元的太阳可见比例。
     def visibility(scale):
         trial = scene._replace(lad=scale*scene.lad)
         radiation = _prepare_radiation(trial, project.optics, project.nodes[0].light, project.wavelength_nm,
@@ -179,6 +188,7 @@ def _native_transfer(project, node, reference, temperature_change=0., perturbati
     return jnp.column_stack((irradiance.ravel()[cells], lw.ravel()[cells]))
 
 
+# 核对散射通量及耦合输入扰动响应。
 @pytest.mark.parametrize("profile", ["rot", "period0", "period1", "period2"])
 def test_native_diffuse_fluxes_and_coupled_input_derivatives(mixed_path, profile):
     # The Windows Release engine produced per-voxel SW/LW and both accepted
@@ -202,6 +212,7 @@ def test_native_diffuse_fluxes_and_coupled_input_derivatives(mixed_path, profile
         # Two additional native runs varied ground reflectance by ±.005 and
         # downwelling LW by ±2 W/m², allowing all scene temperatures to respond.
         change = .5 * (upper - lower)
+        # 按指定扰动方向评价原生传输通量。
         def flux(x):
             return _native_transfer(project, node, ref, change[:, 2:], x)
         derivative = jax.jit(lambda x: jax.jvp(flux, (x,), (jnp.ones_like(x),))[1])(jnp.asarray(0.))

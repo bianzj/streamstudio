@@ -23,6 +23,7 @@ namespace pixelk_detail {
 
 // 64 点 Gauss-Legendre（与 canopy.cpp gauss64 同一算法、同一运行时计算，保证逐位相同）。
 struct Gauss64 { double nodes[64]; double weights[64]; };
+// 复用 64 点高斯积分节点和权重，避免重复构造。
 inline const Gauss64& gauss64()
 {
     static const Gauss64 table = [] {
@@ -54,6 +55,7 @@ inline const Gauss64& gauss64()
 
 // 单位区间 32 点 Gauss-Legendre（升序；与 structured_canopy.cpp UnitGauss<32> 同一算法、同一表达式，逐位相同）。
 struct Gauss32 { double nodes[32]; double weights[32]; };
+// 复用 32 点高斯积分节点和权重。
 inline const Gauss32& gauss32()
 {
     static const Gauss32 table = [] {
@@ -86,6 +88,7 @@ inline const Gauss32& gauss32()
 // 单位区间 N 点 Gauss-Legendre（升序；权重 1/((1−x²)P'²)，与 urban.cpp / terrain_cones.cpp unitGauss 同一算法与表达式）。
 template <int N>
 struct UnitGaussHalf { double nodes[N]; double weights[N]; };
+// 按模板阶数缓存单位区间半表所需的高斯节点和权重。
 template <int N>
 inline const UnitGaussHalf<N>& unitGaussHalf()
 {
@@ -251,6 +254,7 @@ PxNodes pixelConeNodes(const PxStructure& s, int slot, double lai);
 #include "terrain_cones.h"
 #include "urban.h"
 namespace stream {
+// 将行距、方位和树冠尺度复制到像元核的结构参数。
 inline pxd::PxStructure pixelStructure(const CanopyStructure& s)
 {
     pxd::PxStructure p;
@@ -266,6 +270,7 @@ inline pxd::PxStructure pixelStructure(const CanopyStructure& s)
     return p;
 }
 
+// 将建筑尺寸、密度和方位映射到城市核布局。
 inline pxd::PxBuilding pixelBuilding(const UrbanBuilding& b)
 {
     return pxd::PxBuilding{b.length, b.width, b.height, b.density, b.azimuth};
@@ -353,6 +358,7 @@ inline const RowHemisphere*& pixelConeRowTable()
     return table;
 }
 
+// 将冠层参数及节点装入统计锥核使用的结构体。
 inline pxd::PxConeCanopy pixelConeCanopy(const ConeCanopy& c)
 {
     pxd::PxConeCanopy p{};
@@ -367,6 +373,7 @@ inline pxd::PxConeCanopy pixelConeCanopy(const ConeCanopy& c)
     return p;
 }
 
+// 将城市天空与墙面交换系数映射为单源核布局。
 inline pxd::PxExchange pixelExchange(const UrbanExchange& e)
 {
     pxd::PxExchange p{};
@@ -391,6 +398,7 @@ using std::abs;
 inline ::stream::Ad px_e3_ad(const ::stream::Ad& x);
 #define PX_E3T(x) px_e3_ad(x)
 #include "../../shader/stream/pixel_canopy.h"
+// 为三阶指数积分补充自动微分传播规则。
 inline ::stream::Ad px_e3_ad(const ::stream::Ad& x)
 {
     const double v = x.v;
@@ -445,6 +453,7 @@ auto pixelHom(const HomCanopyT<T>& nodes)
 
 // pixel_cones.h 的节点钩子：rowSlot 0 取本线程登记的垄行半球表（与原 canopyAt 相同），否则精确计算。
 namespace stream::pxd {
+// 为统计锥场景准备冠层节点，供局部坡面计算复用。
 inline PxNodes pixelConeNodes(const PxStructure& s, int slot, double lai)
 {
     if (slot == 0 && ::stream::pixelConeRowTable()) {

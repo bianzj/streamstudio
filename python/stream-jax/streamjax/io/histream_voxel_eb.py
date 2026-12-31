@@ -58,6 +58,7 @@ class PreparedVoxelEBProject(NamedTuple):
     forward_options: dict
 
 
+# 记录各组的冠层结构、换热尺度、土壤和近地环境参数。
 class _GroupProfile(NamedTuple):
     height: object
     lai: object
@@ -71,8 +72,11 @@ class _GroupProfile(NamedTuple):
     cos_tilt: object = 1.0
 
 
+# 材料与气象节点均须为体积分数。旧工程只在 _project_config 读入时迁移。
 def _soil_fraction(value):
-    return np.clip(value / 100.0 if value > 1.0 else value, 0.0, 1.0)
+    if not 0.0 <= value <= 1.0:
+        raise ValueError("soil moisture must be a volumetric fraction in [0, 1] m3/m3")
+    return value
 
 
 def _cos_tilt(scene, bindings, rows, ids):
@@ -90,6 +94,7 @@ def _cos_tilt(scene, bindings, rows, ids):
     return np.where((face >= 1) & (face <= 4), 0.0, 1.0)
 
 
+# 根据材料绑定判断体元的物理类别。
 def _material_kind(binding_kind, model, name, record, canopy):
     binding = binding_kind.casefold()
     defined = str(record.get("type") or binding).casefold()
@@ -112,6 +117,7 @@ def _material_kind(binding_kind, model, name, record, canopy):
     return binding, False
 
 
+# 将光合途径和气孔模型参数转换为叶片记录。
 def _leaf(params):
     pathway = int(_value(params, "Type", 3))
     if pathway not in (3, 4):
@@ -128,6 +134,7 @@ def _leaf(params):
                       qls=_value(params, "qLs", 1.0), sustained_npq=_value(params, "kNPQs", 0.0))
 
 
+# 从工程定义整理地形剖面选项。
 def _terrain_parameters(config, s):
     record = (config.get("scene") or {}).get("terrainEnvironment") or {}
     p = histream_terrain_parameters(settings=s)
@@ -180,6 +187,7 @@ def _column_profiles(scene, canopies, canopy_names):
     width = np.asarray([_value(canopies.get(name, {}), "leafwidth", 0.1) for name in canopy_names])
     widths = np.where(leaf, width[np.maximum(ids, 0)], 0.0)
 
+    # 将竖向累积量错开一层以排除当前体元，顶层补零。
     def above(values, operation):
         accumulated = operation(values[:, ::-1, :], axis=1)[:, ::-1, :]
         return np.pad(accumulated[:, 1:, :], ((0, 0), (0, 1), (0, 0)))
@@ -301,7 +309,8 @@ def _group_specs(geometry, config, initial_air, initial_soil, terrain, emissivit
             # 材质 params.method（0/1/2）只作别名
             method = 1 if wood else ue.option_code(
                 "soilHeatMethod", soil_heat_method(controls, params, default=s["method.soilHeatMethod"]))
-            reference_moisture = _soil_fraction(_value(params, "SMC", _value(params, "moisture", 0.0 if wood else 25.0)))
+            # 旧 moisture 别名仅属于木质材料，与原生 fileio_json.cpp 的分支一致。
+            reference_moisture = _soil_fraction(_value(params, "SMC", _value(params, "moisture", 0.0) if wood else 0.25))
             saturation = _value(params, "Satwater", 0.0 if wood else 0.45)
             if not 0.0 <= saturation <= 1.0:
                 raise ValueError(f"stream-engine material {name!r} Satwater must be a volumetric fraction")
@@ -439,6 +448,7 @@ def _fluid_domain(scene, energy_type, wood_slots, config, cap):
     return prepare_voxel_fluid_domain(kind, spacing=cell_size, origin=origin, lad=lad, surface_index=link)
 
 
+# 为每个气象步确定流体子步数和对应时间步长。
 def _fluid_options(scene, energy_type, wood_slots, config, rows, limit, override, s):
     fluid = config.get("fluid") or {}
     if not fluid.get("enabled"):
@@ -466,6 +476,7 @@ def _fluid_options(scene, energy_type, wood_slots, config, rows, limit, override
     return domain, physics, steps, tuple(row.dt / count if count else dt for row, count in zip(rows, steps, strict=True))
 
 
+# 按共同尺度归一化直射与散射光谱。
 def _solar_shapes(spectra, s):
     wavelengths = jnp.asarray(spectra.wavelength_nm)
     coefficients = incident_shortwave_coefficients(spectra.direct, spectra.diffuse, 0.5,
@@ -491,6 +502,7 @@ def _sky_flux(row, light, s):
                               settings=s))
 
 
+# 将逐时气象和辐射输入封装为有序节点。
 def _nodes(rows, profiles, groups, spectral_direct, spectral_diffuse, terrain, fluid_domain, fluid_steps,
            config, radiative_spacing, s):
     light = config.get("light") or {}
@@ -531,6 +543,7 @@ def _nodes(rows, profiles, groups, spectral_direct, spectral_diffuse, terrain, f
     return tuple(result)
 
 
+# 组合波段、光学、光源、射线及传感器大气状态。
 def _observation(config, project_path, assets_root, geometry, shapes, density_shapes, row, waves, custom,
                  tables, rays, samples_per_axis, sensor_atmosphere, s):
     sensor, site, control = (config.get(key) or {} for key in ("sensor", "scene", "control"))

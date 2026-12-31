@@ -14,6 +14,7 @@ from streamjax.io.stream_project import _fill_longwave
 from streamjax.physics import unified_exchange as ue
 
 
+# 核对推荐方法与默认常数。
 def test_defaults_are_the_recommended_values():
     s = default_settings("st")
     expected = {"stabilityCorrection": True, "heatRoughnessMethod": "formula", "urbanRoughnessMethod": "macdonald",
@@ -29,6 +30,7 @@ def test_defaults_are_the_recommended_values():
     assert s["param.unified.kb_constant_default"] == pytest.approx(np.log(10.0), abs=1e-15)
 
 
+# 检验像元能量选项新键及历史别名解析。
 def test_stream_energy_new_keys_and_old_aliases():
     s = default_settings("st")
     with warnings.catch_warnings():
@@ -56,6 +58,7 @@ def test_stream_energy_new_keys_and_old_aliases():
     assert mo.method("soilResistanceMethod", "constant") == "constant"
 
 
+# 常量热粗糙度超限时应警告并裁剪。
 def test_heat_roughness_constant_value_and_limit():
     assert mo.heat_roughness(None, None) == ("formula", 0.0)
     assert mo.heat_roughness(None, 3.0) == ("constant", 3.0)                     # 只写正数 kB → constant
@@ -66,6 +69,7 @@ def test_heat_roughness_constant_value_and_limit():
         assert mo.heat_roughness("constant", 40.0)[1] == 25.0
 
 
+# 检查三维工程方法键与旧名称的映射。
 def test_histream_project_keys_and_aliases():
     s = default_settings("fe")
     old = {"control": {"soilTemperatureMethod": 2, "vegetationTemperatureMethod": 1},
@@ -86,6 +90,7 @@ def test_histream_project_keys_and_aliases():
     assert defaults["method.soilEmissivityModel"] == "hapke" and defaults["param.aero.heat_roughness_kb"] == 0.0
 
 
+# 验证旧 TOML 键仍能选择规范方法。
 def test_old_toml_keys_are_aliases():
     s = load("fe", overrides={"method": {"stability_correction": False, "vegetation_temperature_method": 1}})
     assert s["method.stabilityCorrection"] is False and s["method.photosynthesisModel"] == "md12"
@@ -93,6 +98,7 @@ def test_old_toml_keys_are_aliases():
     assert st["method.soilThermalMethod"] == "johansen" and st["method.soilHeatMethod"] == "depth"
 
 
+# 比较缺测长波补算公式，并保留实测值。
 def test_longwave_fallback_formulas():
     s = default_settings("st")
     t, e = 293.15, 12.0
@@ -107,6 +113,7 @@ def test_longwave_fallback_formulas():
     assert float(sky_longwave(350.0, t, vapor_pressure=e, method="brutsaert", variant="st", settings=s)) == 350.0
 
 
+# 检查像元驱动长波补齐及完整数据的原样返回。
 def test_stream_forcing_longwave_fill():
     s = default_settings("st")
     weather = (np.full((1, 2, 3), 293.15), np.full((1, 2, 3), 12.0), np.full((1, 2, 3), 1000.0),
@@ -124,6 +131,7 @@ def test_stream_forcing_longwave_fill():
     assert _fill_longwave(complete, mo.with_methods(s, {"method.longwaveFallback": "none"})) is complete
 
 
+# 核查天空角分布归一化和各向同性结果。
 def test_reflected_sky_angular_is_normalized_and_isotropic_unchanged():
     s = default_settings("st")
     assert sky_longwave_for_view(340.0, 30.0, settings=s) == 340.0                # isotropic：原样
@@ -139,6 +147,7 @@ def test_reflected_sky_angular_is_normalized_and_isotropic_unchanged():
     assert float(sky_longwave_for_view(-1.0, 30.0, model="angular", settings=s)) == -1.0
 
 
+# 验证体元相机天空像素遵守所选角分布。
 def test_voxel_camera_sky_pixels_follow_sky_angular_model():
     from streamjax.radiation.voxel_rt import VoxelIllumination, VoxelOptics, VoxelScene, voxel_rt
 
@@ -149,6 +158,7 @@ def test_voxel_camera_sky_pixels_follow_sky_angular_model():
         angle = np.radians(80.0)
         rays = (jnp.array([[.5, 3., .5], [.5, 3., .5]]), jnp.array([[0., 1., 0.], [np.sin(angle), np.cos(angle), 0.]]))
 
+        # 以指定天空模式渲染含天空的热波段。
         def render(model):
             return voxel_rt(scene, optics, light, jnp.array([10500.]), rays, collision_orders=0, max_steps=4,
                             include_sky=True, sky_angular_model=model).radiance[:, 0]

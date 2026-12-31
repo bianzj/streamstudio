@@ -1,3 +1,5 @@
+// VoxelRT 主机准备接口：为 CPU 和 Vulkan 后端提供一致的材质、体元格网与观测几何。
+
 #pragma once
 
 #include <memory>

@@ -11,7 +11,7 @@
 // 数据流：服务端 /api/examples/open 在 examplesRoot 下生成工程 → 提交运行 → 轮询 run-manifest.json
 //   或 /api/stream/status → 结果写入 results → summary.json
 // 与其他文件的关系：依赖 server.mjs 及 server/ 提供的 /api/examples、/api/run、/api/stream/*
-//   接口（接口细节待核对）；run-one-project.mjs 是单工程版本
+//   接口；三维和影像任务分别订阅 /api/events 与 /api/stream/events，单工程入口见 run-one-project.mjs。
 // 约定：每个示例的超时由环境变量 RUN_TIMEOUT_MS 控制，缺省 25 分钟；时间戳取 UTC ISO 串
 // ==========================================================================
 
@@ -41,6 +41,7 @@ function log(id, message) {
   console.log(id ? `(${id}) ${line}` : line)
   if (id) appendLog(id, line)
 }
+// 按示例 ID 追加日志，不因日志写入失败中断验证。
 function appendLog(id, line) {
   try { writeFileSync(join(outRoot, `${id}.log`), line + '\n', { flag: 'a' }) } catch {}
 }
@@ -91,9 +92,11 @@ async function openSse(path, id) {
       }
     } catch { /* abort 时正常退出 */ }
   })()
+  // 中止事件订阅并返回其结束信号。
   return { close: () => { controller.abort(); return done } }
 }
 
+// 从磁盘解析运行清单，允许完成事件早于文件可读。
 function readManifest(path) {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return null }
 }
@@ -122,6 +125,7 @@ async function runExample(entry) {
   const id = entry.id
   const startedAt = Date.now()
   const record = { id, label: entry.label, mode: entry.recommendedMode, steps: [] }
+  // 同时记下步骤结果和便于排错的文本日志。
   const step = (name, ok, detail) => {
     record.steps.push({ name, ok, detail })
     log(id, `${ok ? 'OK  ' : 'FAIL'} ${name}${detail ? ' — ' + detail : ''}`)

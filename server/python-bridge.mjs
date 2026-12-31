@@ -42,7 +42,9 @@ const FALLBACK_TASK_LIST = [
   { name: 'jax.stream_project', title: 'STREAM 正向算子反演 / 同化（StreamJAX）', engineFallback: ENGINE_FALLBACK_TASKS['jax.stream_project'], pythonAvailable: false }
 ]
 
+// 探测普通文件，缺失或无访问权限均返回假。
 const isFile = (path) => { try { return statSync(path).isFile() } catch { return false } }
+// 探测目录，不让失效候选打断解释器查找。
 const isDirectory = (path) => { try { return statSync(path).isDirectory() } catch { return false } }
 
 // 作用：按约定顺序列出解释器候选（只列路径，不检查能否运行）。
@@ -50,6 +52,7 @@ export function pythonCandidates({ repoRoot, resourceRoot, env = process.env } =
   const list = []
   // STREAM_STUDIO_PYTHON_DISABLED=1：不用任何 Python（强制走引擎回退，测试与排障用）
   if (env.STREAM_STUDIO_PYTHON_DISABLED === '1') return list
+  // 登记非空解释器路径及其来源。
   const add = (source, executable) => {
     if (!executable) return
     const path = resolve(String(executable).trim().replace(/^"|"$/g, ''))
@@ -84,6 +87,7 @@ export function pathPythons(env = process.env, platform = process.platform) {
 // 这时这里返回空表，按解释器自己的 site-packages 导入。
 export function packagePaths({ repoRoot, executable } = {}) {
   const directories = []
+  // 在有效根目录内按名称扫描解释器候选。
   const scan = (root) => {
     if (!isDirectory(root)) return
     for (const name of readdirSync(root).sort()) if (/^stream-/.test(name) && isDirectory(join(root, name))) directories.push(join(root, name))
@@ -245,9 +249,11 @@ function spawnAsync(command, args, { env, timeout = PROBE_TIMEOUT_MS, maxBuffer 
       resolveResult({ status: null, stdout: '', stderr: '', error })
       return
     }
+    // 仅当输出被截断时附加截断诊断。
     const truncation = () => (stdoutTruncated || stderrTruncated)
       ? { stdoutTruncated, stderrTruncated, truncationWarning: `子进程${stdoutTruncated ? '标准输出' : '错误输出'}超过 ${Math.round(maxBuffer / 1024 / 1024)} MB，已截断` }
       : {}
+    // 清除超时并确保子进程结果只提交一次。
     const finish = (payload) => {
       if (settled) return
       settled = true
@@ -363,6 +369,7 @@ export function createPythonBridge({ repoRoot, resourceRoot, env = process.env, 
     try { return await task } finally { if (pendingInterpreter === task) pendingInterpreter = null }
   }
 
+  // 选择可用解释器后执行任务并解析 JSON 输出。
   async function runJson(args, timeout) {
     const python = await interpreter()
     if (!python.executable) return { ok: false, error: '找不到可用的 Python 运行时', tried: python.tried }
@@ -477,5 +484,6 @@ export function createPythonBridge({ repoRoot, resourceRoot, env = process.env, 
     return planEngineFallback(request, fallbackReason)
   }
 
+  // 清空解释器、任务列表与环境状态的探测缓存。
   return { interpreter, jaxInterpreter, status, tasks, plan, planEngineFallback, invalidate: () => { resolved = null; jaxResolved = null; statusCache = null; tasksCache = null } }
 }

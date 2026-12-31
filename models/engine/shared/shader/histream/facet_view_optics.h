@@ -196,8 +196,11 @@ FVO_FN float fvoInfraredHapkeShape(float base, float mu)
 // 反照率表的连续坐标：base 轴（directional、bihemispherical：base/0.999）、ε 轴（thermal）、μ 轴。
 // 下标 = fvoTableIndex(坐标, 轴长)，权重 = 坐标 − 下标（与 HapkeAlbedoTable::sample* 相同）。
 FVO_FN float fvoHapkeBaseCoord(float base) { return clamp(base / 0.999, 0.0, 1.0) * float(FVO_HAPKE_BASES - 1); }
+// 将发射率换算为热红外查表坐标。
 FVO_FN float fvoHapkeEmissivityCoord(float emissivity) { return clamp(emissivity, 0.0, 1.0) * float(FVO_HAPKE_BASES - 1); }
+// 把方向余弦投影到 Hapke 角度采样轴。
 FVO_FN float fvoHapkeMuCoord(float mu) { return clamp(mu, 0.0, 1.0) * float(FVO_HAPKE_MUS - 1); }
+// 将基准参数与角度索引合并为一维表地址。
 FVO_FN int fvoTableIndex(float coordinate, int count) { int index = int(coordinate); return index < count - 2 ? index : count - 2; }
 
 // 作用：光学 Hapke 影像要查表的两个出射余弦（天底视线与观测方向，均折到面元法线半球，下限 1e-4）。

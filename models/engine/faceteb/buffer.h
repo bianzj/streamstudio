@@ -5,8 +5,7 @@
 //   1. faceteb_model::Buffer：createBuffer / destroy
 // 数据流：Faceteb::create() 依次调用 createBuffer → createDescriptor → createPipeline → create，
 //   各阶段只在 FacetebIO 上置对应的 *Ready 标志，不分配真实 GPU 资源。
-// 与其他文件的关系：实现见 buffer.cpp；状态载体为 facetebio.h 的 FacetebIO；真正的计算
-//   在 facetrt/facetrtcore.cpp 的 runFacetEBCore 中自行创建 Vulkan 资源。
+// 与其他文件的关系：实现见 buffer.cpp；实际设备初始化由 runFacetEBCore 的 GPU 分支负责。
 // ==========================================================================
 
 #pragma once
@@ -20,7 +19,9 @@ namespace faceteb_model {
 // 类：Buffer —— 阶段式生命周期中的“缓冲区”阶段（仅维护 FacetebIO::bufferReady 标志）。
 class Buffer {
 public:
+    // 上传阶段就绪后才允许进入描述符阶段。
     bool createBuffer(std::shared_ptr<FacetebIO>& modelio);
+    // 只清除 bufferReady，保留上传状态。
     void destroy(std::shared_ptr<FacetebIO>& modelio);
 };
 

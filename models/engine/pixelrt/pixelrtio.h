@@ -1,3 +1,5 @@
+// 声明外部组分温度读取接口；四张栅格共用目标网格，温度单位为 K。
+
 #pragma once
 
 #include <array>

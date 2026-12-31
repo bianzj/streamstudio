@@ -37,6 +37,7 @@ struct Grid {
     double transform[6]{0, 1, 0, 0, 0, 1};
     bool hasTransform = false;
     std::string projection;
+    // 按宽高计算单波段像元总数，不计波段数。
     size_t size() const { return static_cast<size_t>(width) * height; }
 };
 
@@ -45,7 +46,9 @@ struct Field {
     std::string file;
     double value = std::numeric_limits<double>::quiet_NaN();
     int band = 0;
+    // 判断输入是否由文件提供，区别于全场常量。
     bool fromFile() const { return !file.empty(); }
+    // 检查文件或常量输入是否已指定。
     bool present() const { return fromFile() || std::isfinite(value); }
 };
 

@@ -19,6 +19,7 @@ def depth_decline(vcmax25, kv, rel_depth, *, variant="fe", settings=None):
     return _depth_decline(vcmax25, kv, rel_depth)
 
 
+# 将相对深度限制在负一到零之间，再对 Vcmax25 施加指数衰减。
 def _depth_decline(vcmax25, kv, rel_depth):
     return vcmax25 * jnp.exp(kv * jnp.clip(rel_depth, -1.0, 0.0))
 

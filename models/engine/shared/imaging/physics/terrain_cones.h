@@ -37,14 +37,20 @@ struct ConeCanopy {
 class ConeTerrain {
 public:
     explicit ConeTerrain(std::vector<ConeShape> shapes);
+    // 查询锥群参数是否通过构造阶段校验。
     bool valid() const { return valid_; }
+    // 读取几何无效时记录的降级原因。
     const std::string& problem() const { return problem_; }
+    // 按输入顺序借出用于构建地形的锥形列表。
     const std::vector<ConeShape>& shapes() const { return shapes_; }
+    // 返回各锥底在水平面上的合计占地比例。
     double occupied() const { return occupied_; }
+    // 检查所有锥密度是否为零，以便转用平面闭合。
     bool flat() const { return flat_; }  // every density is 0: plane closure
 
     // 与锥形有关、与方向无关的缓存量。
     struct Hemisphere { std::vector<std::array<double, 3>> up, down; };  // per shape, n_part = 3
+    // 访问各类锥体上下半球的积分缓存。
     const Hemisphere& hemisphere() const { return hemisphere_; }
     struct Share {
         std::vector<std::array<double, 3>> normals;  // 10 facets per shape
@@ -54,6 +60,7 @@ public:
         std::vector<double> groundWeight;            // [direction]
         std::vector<std::vector<double>> facetWeight;  // [shape][direction]
     };
+    // 借出共享几何权重和法线，避免按观测方向重新建表。
     const Share& share() const { return share_; }
     // 单源核的锥群表（pixel_kernels.h packConeTerrain，C++ 布局）：构造时打包一次，各线程只读。
     const std::vector<double>& kernelTable() const { return kernel_; }

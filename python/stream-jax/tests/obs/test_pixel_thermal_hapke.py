@@ -31,12 +31,14 @@ DEFAULT_WET = (*MATERIAL[:2], -1., *MATERIAL[3:5], 0.)
 LOW_EMISSIVITY = (2.4, 1e-5, -1., *MATERIAL[3:])
 
 
+# 在热观测对照期间启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with enable_x64():
         yield
 
 
+# 构造地形与 Hapke 联合计算的原生参照。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     work = tmp_path_factory.mktemp("native-pixel-thermal")
@@ -49,6 +51,7 @@ def native(tmp_path_factory):
         "-Wl,--gc-sections", "-o", str(binary),
     ], check=True)
 
+    # 按有效性决定是否恢复多波长热产品矩阵。
     def reference(mode, normalize, geometry, optics, state):
         fields = (mode, int(normalize), *geometry, *optics, *state, len(WAVELENGTHS_NM), *WAVELENGTHS_NM)
         result = subprocess.run([str(binary)], input=" ".join(map(str, fields)), text=True, capture_output=True, check=True)
@@ -59,12 +62,14 @@ def native(tmp_path_factory):
     return reference
 
 
+# 把角度与覆盖率映射为当地视角。
 def _views(mode, geometry):
     sz, sa, vz, va, slope, aspect, coverage, end = geometry
     return terrain_view(sz, sa, vz, va, mode=mode, slope=slope, aspect=aspect,
                         coverage=coverage, end_fraction=end)
 
 
+# 结合四分量温度、地形和叶土光学评价热观测。
 @partial(jax.jit, static_argnums=(0, 1))
 def _observe(mode, normalize, geometry, optics, state):
     roughness, dry, wet, leaf, hotspot, sky = optics
@@ -75,6 +80,7 @@ def _observe(mode, normalize, geometry, optics, state):
                    hapke_table=table, soil_moisture=state[5])
 
 
+# 比较复合地形热产品和原生地表温度。
 @pytest.mark.parametrize(("mode", "normalize", "geometry", "optics", "state", "valid"), [
     pytest.param("flat", True, TERRAIN, MATERIAL, STATE, True, id="flat"),
     pytest.param("single", True, FRONT, MATERIAL, STATE, True, id="single"),
@@ -104,15 +110,18 @@ def test_joint_pixel_thermal_products_match_native(native, mode, normalize, geom
     record_property("max_abs_native_lst_error_k", np.max(np.abs(products[1] - comparison[1, :, 0])))
 
 
+# 用原生扰动核对几何、光学及天空输入灵敏度。
 @pytest.mark.parametrize(("mode", "normalize", "point"), [
     ("facet", False, FRONT), ("hill", True, TERRAIN), ("ridge", False, TERRAIN),
 ])
 def test_joint_pixel_thermal_jacobians_match_native(native, mode, normalize, point, record_property):
     geometry, optics, state = tuple(np.asarray(values) for values in (point, MATERIAL, STATE))
 
+    # 将前两类热观测产品堆叠为求导向量。
     def products(g, o, s):
         return jnp.stack(_observe(mode, normalize, g, o, s)[:2])
 
+    # 沿各参数方向计算差分并拼为雅可比。
     def finite_difference(parameter_index, steps):
         inputs = [geometry, optics, state]
         base = inputs[parameter_index]
@@ -143,6 +152,7 @@ def test_joint_pixel_thermal_jacobians_match_native(native, mode, normalize, poi
     record_property("max_abs_native_fd_optics_sky_jacobian_error", np.max(np.abs(jac_optics - optics_fd)))
 
 
+# 验证复合地形采用局地角度而非单一水平角度。
 @pytest.mark.parametrize("mode", ["hill", "ridge"])
 def test_composite_hapke_varies_at_the_local_angles(mode, native, record_property):
     views = _views(mode, TERRAIN)

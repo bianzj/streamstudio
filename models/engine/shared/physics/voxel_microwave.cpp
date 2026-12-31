@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：voxel_microwave.cpp
-// 功能：体元三维被动微波正演成像实现（VoxelRT / VoxelEB 的 GPU 与 CPU 路径共用）。
+// 功能：体元三维被动微波亮温与主动雷达后向散射成像实现（VoxelRT / VoxelEB 的 GPU 与 CPU 路径共用）。
 // 详见 voxel_microwave.h。
 // ==========================================================================
 
@@ -26,6 +26,7 @@ constexpr std::array<glm::vec3, 6> kFaceNormals{{
     {0, 0, 0}, {0, 0, 1}, {0, 0, -1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}
 }};
 
+// 从射线命中索引解析用于表面散射的体元单元。
 std::size_t resolveSurfaceCell(const std::vector<VoxelLink>& voxels, const voxelrt::OccupiedVoxelHit& hit)
 {
     const auto base = static_cast<std::size_t>(hit.index);
@@ -37,6 +38,7 @@ std::size_t resolveSurfaceCell(const std::vector<VoxelLink>& voxels, const voxel
     return resolved < voxels.size() ? resolved : base;
 }
 
+// 沿体元和实例链接查找网格编号，失效引用返回负值。
 int meshIdForVoxel(const VoxelSceneView& scene, std::size_t cell)
 {
     if (!scene.voxels || !scene.instances || cell >= scene.voxels->size()) return -1;
@@ -47,6 +49,7 @@ int meshIdForVoxel(const VoxelSceneView& scene, std::size_t cell)
     return mid;
 }
 
+// 优先应用显式网格类别覆盖，再根据材质信息判别表面类型。
 SurfaceKind classifyVoxel(const VoxelSceneView& scene, int meshId)
 {
     if (scene.meshKindOverrides && meshId >= 0 &&
@@ -68,6 +71,7 @@ SurfaceKind classifyVoxel(const VoxelSceneView& scene, int meshId)
     return SurfaceKind::Other;
 }
 
+// 从植被类介质中识别烟雾，避免按真实叶片应用散射。
 bool isParticipatingSmokeOrFog(const VoxelSceneView& scene, const MeshLink& mesh)
 {
     if (mesh.type != static_cast<int>(Type::VEGETATION)) return false;
@@ -76,6 +80,7 @@ bool isParticipatingSmokeOrFog(const VoxelSceneView& scene, const MeshLink& mesh
     return (*scene.canopies)[static_cast<std::size_t>(mesh.canopyId)].structureType >= 2;
 }
 
+// 优先使用几何体元的有效叶面积密度，缺失时查询材质参数。
 double voxelLad(const VoxelSceneView& scene, std::size_t cell, const MeshLink& mesh)
 {
     const float geom = (*scene.voxels)[cell].leafDensity;
@@ -88,6 +93,7 @@ double voxelLad(const VoxelSceneView& scene, std::size_t cell, const MeshLink& m
     return 0.0;
 }
 
+// 获取表面计算所需的开尔文温度，优先读取体元温度状态。
 double voxelTemperatureK(const VoxelSceneView& scene, std::size_t cell, const MeshLink& mesh)
 {
     if (scene.voxelTemps && cell < scene.voxelTemps->size()) {
@@ -114,31 +120,25 @@ double voxelTemperatureK(const VoxelSceneView& scene, std::size_t cell, const Me
     return 295.0;
 }
 
+// 优先查询逐体元水分，再按场景的土壤参数回退。
 double voxelSoilMoisture(const VoxelSceneView& scene, std::size_t cell, const MeshLink& mesh)
 {
     if (scene.voxelSoilMoisture && cell < scene.voxelSoilMoisture->size()) {
-        double v = (*scene.voxelSoilMoisture)[cell];
-        if (std::isfinite(v) && v >= 0.0) {
-            if (v > 1.0 && v <= 80.0) v *= 0.01;
-            if (v >= 0.0 && v <= 0.8) return v;
-        }
+        const float v = (*scene.voxelSoilMoisture)[cell];
+        // 0.8f 转为 double 略大于 0.8；保留这个有效端点并满足介电模型上限。
+        if (v >= 0.0f && v <= 0.8f) return std::min(double(v), 0.8);
     }
     if (scene.soilsets && mesh.bioId >= 0 &&
         static_cast<std::size_t>(mesh.bioId) < scene.soilsets->size()) {
-        double v = (*scene.soilsets)[static_cast<std::size_t>(mesh.bioId)].smc;
-        if (std::isfinite(v) && v >= 0.0) {
-            if (v > 1.0 && v <= 80.0) v *= 0.01;
-            if (v >= 0.0 && v <= 0.8) return v;
-        }
+        const float v = (*scene.soilsets)[static_cast<std::size_t>(mesh.bioId)].smc;
+        if (v >= 0.0f && v <= 0.8f) return std::min(double(v), 0.8);
     }
-    double bsm = scene.bsmSmc;
-    if (std::isfinite(bsm) && bsm >= 0.0) {
-        if (bsm > 1.0 && bsm <= 80.0) bsm *= 0.01;
-        if (bsm >= 0.0 && bsm <= 0.8) return bsm;
-    }
+    const float bsm = scene.bsmSmc;
+    if (bsm >= 0.0f && bsm <= 0.8f) return std::min(double(bsm), 0.8);
     return 0.25;
 }
 
+// 把命中面方向和场景几何整理为用于局地入射角的法向。
 glm::vec3 resolveNormal(const VoxelLink& voxel, const voxelrt::OccupiedVoxelHit& hit, const glm::vec3& rayDir)
 {
     glm::vec3 n(0.0f, 1.0f, 0.0f);
@@ -171,6 +171,7 @@ struct VoxelRayState {
     bool touchedAny{false};
 };
 
+// 处理一次或二次观测射线的体元区间，累计介质影响并判断表面命中。
 bool visitPrimaryOrSecondary(void* ctx, const voxelrt::OccupiedVoxelHit& hit, double exitTime)
 {
     auto* st = static_cast<VoxelRayState*>(ctx);
@@ -218,6 +219,7 @@ bool visitPrimaryOrSecondary(void* ctx, const voxelrt::OccupiedVoxelHit& hit, do
 }  // namespace voxelscene
 using namespace voxelscene;
 
+// 预先生成各网格的微波表面分类表，供逐射线查用。
 std::vector<SurfaceKind> classifyVoxelMeshes(const MeshIO& meshio,
                                              const std::vector<PropertyXml>& propxmls)
 {
@@ -256,6 +258,7 @@ std::vector<SurfaceKind> classifyVoxelMeshes(const MeshIO& meshio,
     return kinds;
 }
 
+// 沿观测射线合成介质、表面及天空的被动微波亮温。
 bool traceVoxelMicrowaveRay(const VoxelSceneView& scene,
                             const Config& cfg,
                             const glm::vec3& originIndex,
@@ -384,6 +387,7 @@ bool traceVoxelMicrowaveRay(const VoxelSceneView& scene,
     return true;
 }
 
+// 按相机视角生成被动微波多波段图像并写出产品。
 bool renderAndWriteVoxelMicrowave(const VoxelSceneView& scene,
                                   const Config& cfg,
                                   const VoxelViewRequest& req,
@@ -489,6 +493,7 @@ struct VoxelRadarState {
     int opaqueMeshId{-1};
 };
 
+// 在雷达射线的占据区间累计植被衰减与散射贡献。
 bool visitRadarRay(void* ctx, const voxelrt::OccupiedVoxelHit& hit, double exitTime)
 {
     auto& s = *static_cast<VoxelRadarState*>(ctx);
@@ -536,6 +541,7 @@ bool visitRadarRay(void* ctx, const voxelrt::OccupiedVoxelHit& hit, double exitT
 
 }  // namespace
 
+// 按表面类型和极化计算单条观测射线的雷达后向散射。
 bool traceVoxelRadarRay(const VoxelSceneView& scene,
                         const RadarConfig& cfg,
                         const glm::vec3& originIndex,
@@ -661,6 +667,7 @@ bool traceVoxelRadarRay(const VoxelSceneView& scene,
     return true;
 }
 
+// 将各像素雷达射线结果汇集为多极化图像并写出。
 bool renderAndWriteVoxelRadar(const VoxelSceneView& scene,
                               const RadarConfig& cfg,
                               const VoxelViewRequest& req,

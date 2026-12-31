@@ -7,7 +7,7 @@
 // 数据流：两者都以 VoxelebIO（voxelebio.h）为唯一输入/输出，缓冲句柄存放在它的子对象中。
 // 关系：实现见 buffer.cpp；由 voxeleb.cpp 调用。
 // 注意：raytracing/buffer.h 中也有同名类 Buffer，两者位于不同目录、绑定不同的 IO 类型
-//       （是否同时编译进同一可执行文件会不会冲突，待核对）。
+//       本类接收 VoxelebIO，不应与其他模式的缓冲管理接口混用。
 // ==========================================================================
 
 //
@@ -26,6 +26,7 @@
 class Buffer {
 
 public:
+    // 构造时不占用显存；设备缓冲由 createBuffer 显式创建。
     Buffer(){}
     bool createBuffer(std::shared_ptr<VoxelebIO> &voxellstio);
     void destroy(std::shared_ptr<VoxelebIO> &voxellstio);

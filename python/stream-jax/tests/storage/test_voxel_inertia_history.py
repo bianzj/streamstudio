@@ -114,6 +114,7 @@ int compare(const std::string& mode) {
 """
 
 
+# 将体元热历史着色器片段嵌入 CPU 参照驱动。
 def _native_driver():
     sources = {}
     for path, digest in NATIVE_SOURCES.items():
@@ -156,6 +157,7 @@ def _native_driver():
             "    return std::string(argv[1]) == \"32\" ? f32::compare(argv[2]) : f64::compare(argv[2]);\n}\n")
 
 
+# 编译历史推进参照并返回比较接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     path = tmp_path_factory.mktemp("voxel-native-inertia-history")
@@ -164,6 +166,7 @@ def native(tmp_path_factory):
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-ffp-contract=off",
                     str(source), "-o", str(binary)], check=True)
 
+    # 解析按样本排列的原生输出。
     def compare(bits, mode, points, full):
         # The driver layout places the static history selector after material parameters.
         rows = (np.r_[row[:4], int(full), row[4:]] for row in np.atleast_2d(points))
@@ -175,6 +178,7 @@ def native(tmp_path_factory):
     return compare
 
 
+# 将双精度设置限制在当前测试内。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
@@ -187,11 +191,13 @@ RECORDS = np.stack((304. + 2. * np.cos(np.arange(8)), 291. + 3. * np.sin(np.aran
 MEMORY = np.stack((np.linspace(-8., 4., 12), np.linspace(3., -.8, 12)), axis=-1)
 
 
+# 拼接热物性、日照比例、双状态记录及记忆项。
 def _point(dt, old_fraction, new_fraction):
     return np.r_[dt, 845., 1460., 1.25, old_fraction, new_fraction, 296., 311.5, 287.,
                  RECORDS.ravel(), MEMORY.ravel()]
 
 
+# 把扁平输入恢复为体元历史和当前温度。
 def _state(params, full):
     temperature = params[7:9]
     records = params[9:25].reshape(8, 2).T
@@ -199,12 +205,14 @@ def _state(params, full):
     return VoxelHistory(records[..., 0], params[4], records, memory), temperature
 
 
+# 按土壤方法一准备当前步储热。
 def _prepare(state, params):
     dt, heat, density, conductivity, _, fraction = params[:6]
     return prepare_history(state, fraction, dt, material="soil", soil_method=1,
                            specific_heat=heat, density=density, conductivity=conductivity)
 
 
+# 收集热通量、更新斜率和各模态权重与衰减率。
 def _inertia_model(params, full, transfer):
     dt, heat, density, conductivity = params[:4]
     state, surface = _state(params, full)
@@ -218,6 +226,7 @@ def _inertia_model(params, full, transfer):
     return jnp.r_[flux, slope, jnp.stack((modes.weight, modes.decay), axis=-1).ravel()]
 
 
+# 核对完整及截断历史的通量、斜率和模态。
 @pytest.mark.parametrize("full", [False, True], ids=["truncated", "full"])
 def test_inertia_flux_budget_slope_and_modes_against_shader(native, full):
     points = np.stack([_point(.25, -.1, .4), _point(1., .58, .58), _point(5., .2, .8),
@@ -238,12 +247,14 @@ def test_inertia_flux_budget_slope_and_modes_against_shader(native, full):
           f"f64={np.max(abs(actual[:, :3]-reference64[:, :3])):.3e} W m-2 or W m-2 K-1")
 
 
+# 通过批量对称扰动构造中心差分。
 def _centered(function, point):
     steps = 1e-5 * np.maximum(np.abs(point), .01)
     offsets = np.diag(steps)
     return ((function(point + offsets) - function(point - offsets)) / (2 * steps[:, None])).T
 
 
+# 用着色器参照扰动检查热惯量灵敏度。
 @pytest.mark.parametrize("full", [False, True], ids=["truncated", "full"])
 @pytest.mark.parametrize("dt", [.25, 900.], ids=["below-budget-dt-floor", "above-budget-dt-floor"])
 def test_inertia_gradients_against_shader_centered_difference(native, dt, full):
@@ -260,6 +271,7 @@ def test_inertia_gradients_against_shader_centered_difference(native, dt, full):
               f"max scaled |AD - native FD| {np.max(abs(actual-centered_native)/np.maximum(1., abs(centered_native))):.3e}")
 
 
+# 按是否启用记忆打包提交后的记录。
 def _history_model(params, full, material="soil"):
     state, surface = _state(params, full)
     if material == "soil":
@@ -271,6 +283,7 @@ def _history_model(params, full, material="soil"):
     return after if committed.memory is None else jnp.r_[after, committed.memory.T.ravel()]
 
 
+# 核对历史提交、受光转移及异常值回退。
 @pytest.mark.parametrize("full", [False, True], ids=["truncated", "full"])
 def test_inertia_history_commit_transfer_and_fallback_against_shader(native, full):
     points = np.stack([_point(.25, -.1, .32), _point(1., .58, .58), _point(5., .2, .8),
@@ -290,6 +303,7 @@ def test_inertia_history_commit_transfer_and_fallback_against_shader(native, ful
     print(f"history full={full}, max float32 difference {np.max(abs(actual[finite]-expected32[finite])):.3e} K or fraction")
 
 
+# 验证提交历史对输入的雅可比。
 @pytest.mark.parametrize("full", [False, True], ids=["truncated", "full"])
 def test_history_commit_gradients_against_shader_centered_difference(native, full):
     point = _point(900., .81, .29)
@@ -301,6 +315,7 @@ def test_history_commit_gradients_against_shader_centered_difference(native, ful
         print(f"history {ad.__name__} full={full}, max |AD - native FD| {np.max(abs(actual-expected)):.3e}")
 
 
+# 水面按等权温度提交并同步移动两个状态的记录。
 def test_water_history_commits_equal_weight_temperature_and_shifts_both_states(native):
     points = np.stack([_point(.25, -.1, .32), _point(900., .73, .19)])
     model = lambda x: _history_model(x, False, material="water")
@@ -315,13 +330,16 @@ def test_water_history_commits_equal_weight_temperature_and_shifts_both_states(n
         np.testing.assert_allclose(ad(model)(points[0]), expected_gradient, rtol=0., atol=3e-8)
 
 
+# 检查脉冲移出显式窗口后仍由完整记忆保留。
 def test_pulse_crosses_explicit_window_into_full_memory(native):
     baseline = np.array([294., 288.])
     temperature = np.tile(baseline, (18, 1))
     temperature[0, :] += [15., 4.]
     settings = _point(900., .42, .42)[:7]
 
+    # 沿试验温度序列逐步计算通量。
     def model(trial_series, full):
+        # 将当前温度提交到历史并保留该步通量。
         def step(state, trial):
             prepared = _prepare(state, settings)
             response = prepared.storage(trial)
@@ -330,6 +348,7 @@ def test_pulse_crosses_explicit_window_into_full_memory(native):
         state = initialize_history(baseline, .42, full_history=full)
         return jax.lax.scan(step, state, trial_series)[1]
 
+    # 按推进顺序收集原生通量时间序列。
     def native_series(trial_series, full):
         records = np.tile(baseline, 8)
         memory = np.zeros(24)

@@ -30,6 +30,7 @@ class HiStreamTerrainParameters(NamedTuple):
     co2_scale_height: float
 
 
+# 按地形位置记录局地温压、水汽、土壤湿度和额外 CO₂。
 class HiStreamTerrainProfile(NamedTuple):
     temperature: jnp.ndarray
     pressure: jnp.ndarray
@@ -83,6 +84,7 @@ def _terrain_profile_st(temperature, pressure_pa, elevation_shift, lapse_rate, s
     return TerrainProfile(*jnp.broadcast_arrays(corrected, pressure))
 
 
+# 将地形订正后的大气和土壤条件组装为局地剖面。
 def _terrain_profile_hs(temperature, pressure_pa, height, vapor, p, saturation, ground_height, shader, s):
     temperature, pressure_pa, height = map(jnp.asarray, (temperature, pressure_pa, height))
     shift = height - p.reference_height

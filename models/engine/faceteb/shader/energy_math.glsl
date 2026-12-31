@@ -1,23 +1,22 @@
 // ==========================================================================
 // 文件：faceteb/energy_math.glsl（FacetEB 面元能量平衡的 GPU 数学/物理函数库）
 // 功能：被 energy.comp 以 #include 引入（依赖其中的 P、pc、SIGMA）；提供 FP64 初等函数、
-//   饱和水汽压与潜热、叶片气孔模型（Collatz / Farquhar）、叶温求解和地面自由对流修正。
-//   与 CPU 参考实现 facetrt/energyphysics.h 逐项对应（文件首行原注释：Keep aligned）。
+//   饱和水汽压与潜热、叶片气孔模型（Collatz / Farquhar）、叶温求解和非叶物体表面对流。
+//   修改时同步核对 CPU 参考实现 shared/physics/energyphysics.h 及其引用的共享公式。
 // 主要模块：
 //   1. 常量与 FP64 初等函数 dexp/dlog/dpow（GLSL 超越函数只有 float，故自行实现）
 //   2. 二次方程稳定求根 quadratic / smallerRoot
 //   3. 饱和水汽压 saturation 与潜热通量 latent（及对温度的斜率）
 //   4. collatz：Ball–Berry + Collatz C3/C4 光合 → 气孔阻力（vegetationTemperatureMethod = 0）
 //   5. farquhar：Farquhar/von Caemmerer 光合 + Ball–Berry → 气孔阻力（method != 0）
-//   6. physiology：由叶面水汽条件分派到 collatz/farquhar；thermal：给定气孔阻力的叶温求解
-//   7. groundExchange：地面侧在比空气暖时附加自由对流导度
+//   6. physiology：按 pc.method 分派到 collatz/farquhar；thermal：给定气孔阻力的叶温求解
+//   7. doe2Exchange：计算非叶物体单面或双面显热导度及其通量斜率
 // 数据流：energy.comp 在叶片分支对气孔阻力二分、对叶温调用 thermal、physiology 返回目标气孔阻力。
 // 约定：温度 K；气压 pc.pressure hPa；水汽压 pc.vapor hPa；阻力 s m-1（上限 625000，下限 1）；
 //   通量 W m-2；CO2 为 ppm；P 为每面元 32 个 float 的参数表（P[p+k] 的含义见 energy.comp 文件头）。
 // 注意：分支条件和数值容差刻意与 CPU 一致（含 NaN 传播与无效输入拒绝），改动需同步 CPU 版本。
 // ==========================================================================
 
-// Keep aligned with facetrt/energyphysics.h.
 // 2026-12-08 公式统一（规范 §0）：共用公式库（GLSL 版），FP64 Ball–Berry 辅助式需要 UE_FP64。
 #define UE_FP64
 #include "../unified_exchange.glsl"
@@ -42,7 +41,7 @@ double dexp(double x) {
 }
 // 作用：双精度 ln(x)。frexp 分解 x = m·2^k，m 调整到 [0.7071, 1.4142)；
 //   ln m = 2·atanh((m−1)/(m+1)) 用奇次幂级数（到 z^31），再加 k·ln2。
-//   x=0 返回 −Inf，x<0 返回 NaN。
+//   x=0 返回 −Inf，有限负值返回 NaN；非有限输入原样返回。
 double dlog(double x) {
     if (isnan(x) || isinf(x)) return x;
     if (x <= 0.0lf) return double(uintBitsToFloat(x == 0.0lf ? 0xff800000u : 0x7fc00000u));
@@ -54,6 +53,7 @@ double dlog(double x) {
 }
 // x^y = exp(y·ln x)，仅适用于 x > 0。
 double dpow(double x, double y) { return dexp(y * dlog(x)); }
+// 叶温求解中以双精度直接计算 T⁴，避免通用幂函数的对数变换。
 double fourth(double x) { return x*x*x*x; }
 // 作用：稳定求解 a x² + b x + c = 0 的一个实根（避免相减抵消），larger=true 取较大根。
 //   判别式为明显负值（超出相对容差 1e-12）时返回 NaN，由调用方判定无效。
@@ -71,14 +71,11 @@ float saturation(float t) { float c=clamp(t-273.15,T_SURFACE_MIN-273.15,T_SURFAC
 // 作用：饱和水汽压对温度的导数 des/dT（hPa K-1），即 es·ln10·7.5·237.3/(237.3+c)²。
 // 2026-12-08 参数统一：ln10 由近似 2.3026 改为精确值 2.302585093。
 float saturationSlope(float t) { float c=clamp(t-273.15,T_SURFACE_MIN-273.15,T_SURFACE_MAX-273.15); return saturation(t)*2.302585093*7.5*237.3/pow(237.3+c,2.0); }
-// 作用：单个面的潜热通量 LE（W m-2）= ρ·L·q 亏缺 / r。
-//   输入：表面温度 t（K）、边界层/空气动力阻力 rb、气孔/表面阻力 rs（s m-1）。
-//   L = (2.501 − 0.002361·T°C)·1e6 J kg-1；比湿亏缺 = ε·(es(T) − e_air)/p，ε = VAPOR_RATIO = 18/28.96（energy.comp）。
-// 2026-12-08 公式统一（规范 §1.15）：允许凝露——亏缺带符号（原 max(0, es − e)）；e_air ≥ es(T) 时绕过 rs，r = rb，
-//   否则 r = rb + rs；r 下限 1（与 CPU latentHeatFlux 相同）。
+// 凝露或饱和时只计边界层阻力 rb，蒸发时另加非负表面阻力 rs（s m-1）；下限由调用方处理。
 float latentResistance(float t,float rb,float rs) {
     return pc.vapor>=saturation(t)?rb:rb+max(0.0,rs);
 }
+// 单面潜热通量 LE（W m-2）= ρ·L·比湿亏缺 / 总阻力；保留凝露负号，气压和阻力分别下限 100 hPa、1 s m-1。
 float latent(float t,float rb,float rs) {
     float L=(2.501-0.002361*(t-273.15))*1.e6;
     float deficit=VAPOR_RATIO*(saturation(t)-pc.vapor)/max(100.0,pc.pressure);
@@ -194,10 +191,11 @@ double md12Gross(Md12 s,double ci) {
     double aj=smallerRoot(-(ls+lc-s.rd+s.gbs*s.gam*s.oxygen*7.0lf/3.0lf),ls*(lc-s.rd)-s.gbs*s.gam*s.oxygen*(lc+s.rd*7.0lf/3.0lf));
     return min(ac,aj)+s.rd;
 }
+// 将胞间 CO₂ 从 ppm 转为分压并扣除暗呼吸；二分试算中的非有限净同化按 0 处理。
 double md12Net(Md12 s,double ciPpm) { double a=md12Gross(s,ciPpm*s.ppm)-s.rd; return (isnan(a)||isinf(a))?0.0lf:a; }
 // 作用：Farquhar（C3）/von Caemmerer（C4）光合 + Ball–Berry 的气孔阻力（s m-1）。
 //   输入：叶温 t（K）、吸收 PAR、叶片整条交换阻抗 rb（s m-1）、冠层相对深度。
-//   输出：气孔阻力（限幅 [1, 625000]）；任何同化/导度非有限则返回 NaN（由主程序报错）。
+//   输出：气孔阻力（限幅 [1, 625000]）；最终总同化或导度非有限、导度为负时返回 NaN。
 //   P[23..26] 在叶片上依次为年均温（熵项）、beta、qLs、sustainedNPQ。
 // 2026-12-08 公式统一（规范 §1.13）：Ci 不再用闭式 Cs(1 − 1.6/(m·RH·胁迫))（Cs = Ca），改为与 Collatz 同一个
 //   Ball–Berry 自洽二分（斜率 m·胁迫，Ci 下限保持 MD12 的 Γ* / 9.9 ppm），与 CPU facetbio::farquhar 相同。
@@ -259,8 +257,9 @@ float physiology(uint f,double t,double rs,float par,float rb,float depth) {
 double thermal(float initial,double rs,float rb,float net,double eps,float conductance,float storage,float previous,float air) {
     double lower=double(T_SURFACE_MIN),upper=double(T_SURFACE_MAX),t=clamp(double(initial),lower,upper);
     for(int i=0;i<32;++i) {
-        double residual=double(net)-eps*double(SIGMA)*(fourth(t)-fourth(double(initial)))-double(conductance)*(t-double(air))-
-            double(latent(float(t),rb,float(rs)))-double(storage)*(t-double(previous));
+        double residual=streamBudgetResidual(double(net)-eps*double(SIGMA)*(fourth(t)-fourth(double(initial))),
+            double(conductance)*(t-double(air)),double(latent(float(t),rb,float(rs))),
+            double(storage)*(t-double(previous)),0.0lf,0.0lf);
         double response=4.0lf*eps*double(SIGMA)*t*t*t+double(conductance)+double(storage)+double(latentSlope(float(t),rb,float(rs)));
         double correction=residual/max(1.0lf,response);
         if(abs(correction)<=LEAF_THERMAL_TOLERANCE_K)
@@ -276,19 +275,14 @@ double thermal(float initial,double rs,float rb,float net,double eps,float condu
 //   低风/对流增强改为主机传入的 Deardorff w* 有效风速（已并入柱阻抗 I[5]）。
 // 2026-12-08 公式统一（规范 §1.7）：非叶物体的 DOE-2 外表面对流（与 CPU facetphysics::doe2Exchange 相同）。
 //   deltaT = T − 参考气温，cosTilt 为换热面（faces = 2 时为第 0 面）的倾角余弦，wind = 面心局地风 V，rf = R_f；
-//   风向未知（fe 气象无风向）取迎/背风平均。返回 h，slope 输出 d(h·ΔT)/dT = h + dh/dh_n·h_n/3。
-float doe2Exchange(float deltaT,float cosTilt,float wind,float rf,int faces,out float slope) {
-    // A2-5：与 ue_doe2Convection 用同一规则清洗 R_f，避免非法 R_f 时 h 与斜率不一致。
-    float rfc = (ue_finite(rf) && rf > 0.0) ? rf : UE_ROUGHNESS_MEDIUM_ROUGH;
+//   2026-12-08 参数统一：逐侧选择暴露，导度与斜率使用同一 DOE-2 计算。
+float doe2Exchange(float deltaT,float cosTilt,float wind,float rf,int faces,bool urbanRoof,out float slope) {
     float h=0.0; slope=0.0;
     for(int face=0;face<faces;++face) {
         float c=face==0?cosTilt:-cosTilt;
-        float hc=ue_doe2Convection(deltaT,c,wind,rfc,UE_EXPOSURE_AVERAGE);
-        float hn=ue_tarpNaturalConvection(deltaT,c);
-        float fw=ue_doe2ForcedTerm(wind,UE_EXPOSURE_WINDWARD), fl=ue_doe2ForcedTerm(wind,UE_EXPOSURE_LEEWARD);
-        float rw=sqrt(hn*hn+fw*fw), rl=sqrt(hn*hn+fl*fl);
-        float pw=1.0+rfc*((rw>0.0?hn/rw:0.0)-1.0), pl=1.0+rfc*((rl>0.0?hn/rl:0.0)-1.0);
-        h+=hc; slope+=hc+0.5*(pw+pl)*hn/3.0;
+        float sideSlope;
+        h+=ue_doe2Convection(deltaT,c,wind,rf,ue_urbanExposure(urbanRoof,c),sideSlope);
+        slope+=sideSlope;
     }
     return h;
 }

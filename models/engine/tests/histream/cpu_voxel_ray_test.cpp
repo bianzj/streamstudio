@@ -1,3 +1,4 @@
+// Test NanoVDB voxel traversal and canopy optics using small synthetic grids.
 #include "../../shared/physics/cpu_voxel_ray.h"
 #include "../../shared/physics/voxel_optics_cpp.h"
 #include "../../shared/geometry/voxellimits.h"
@@ -6,8 +7,10 @@
 #include <iostream>
 #include <stdexcept>
 
+// Local assertion support keeps the check independent of the rendering application.
 namespace {
 
+// Throw on the first violated invariant so the test reports the original diagnostic.
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
@@ -15,6 +18,7 @@ void require(bool condition, const char* message)
 
 } // namespace
 
+// Exercise occupied-cell traversal, clipping, path integrals and coincident sun/view directions.
 int main()
 {
     try {
@@ -25,6 +29,7 @@ int main()
         const auto split = voxellimits::linearGrid(row + 1, 64, 65535, 2);
         require(full.x == 65535 && full.z == 1 && split.x == 32768 && split.z == 2,
                 "linear dispatch lost or duplicated a row");
+        // Run an invalid-input case and report whether the expected rejection occurred.
         const auto rejects = [](auto fn) {
             try { fn(); } catch (const std::runtime_error&) { return true; }
             return false;
@@ -80,7 +85,9 @@ int main()
         leaves.setValue(nanovdb::Coord(2, 0, 0), 2);
         const auto canopyHandle = canopy.getHandle<>();
         const auto& leafGrid = *canopyHandle.grid<int32_t>();
+        // Accumulate segment counts and distances; stop models early termination at an opaque cell.
         struct Integral { int count = 0, stop = 3; double length = 0, depth = 0; };
+        // Integrate a cell-dependent optical depth and request a stop at the selected crossing.
         const auto integrate = [](void* data, const histream::voxelrt::OccupiedVoxelHit& segment, double end) {
             auto& sum = *static_cast<Integral*>(data);
             require(end > segment.time, "zero-length canopy crossing");
@@ -96,6 +103,7 @@ int main()
         require(crossing.count == 3 && crossing.length == 1.75 && crossing.depth == 3.75, "canopy path integral");
         require(reverse.count == 3 && reverse.depth == crossing.depth, "reverse optical depth");
         require(opaque.count == 2 && opaque.depth == 2.25, "opaque stop ignored");
+        // Minimal leaf model for comparing spherical and prescribed inclination distributions.
         struct Leaf { float G = 0.5f; int lidfValid = 0; float lidf[13]{}; } leaf;
         const glm::vec3 up(0, 1, 0);
         const auto phase = histream::optics::CanopyPhase(leaf, up, -up);

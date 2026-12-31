@@ -3,18 +3,18 @@
 // 功能：FacetRT/FacetEB（面元能量平衡）的物理公式与数值小求解器，纯头文件、无 Vulkan 依赖。
 // 主要模块：
 //   1. 能量平衡收敛判据（残差阈值 2 W m-2、失败面元比例 < 0.1 %、等效温度残差 ≤ 0.5 K）
-//   2. 土壤 12 层有限体积（深 3 m）的后向欧拉响应 T_i = offset_i + slope_i * T_surface
+//   2. 土壤 17 层有限体积（深 3 m）的后向欧拉响应 T_i = offset_i + slope_i * T_surface
 //   3. 阳照/阴影两态之间的面积守恒状态转移（sunlitStateTransfer）
 //   4. 建筑墙/屋面多层（最多 6 层 × 10 单元）有限体积及室内 Robin 边界的同类响应
 //   5. Monin-Obukhov 相似函数 psiM/psiH/phiH 与冠层空气动力学阻抗 aerodynamics()
-//   6. 地面自由对流导度（Kondo & Ishida 1997 / TSEB）与 1/L 估计（inverseObukhov）
+//   6. DOE-2 表面对流换热与 1/L 估计（inverseObukhov）
 //   7. 叶片温度牛顿-二分求根（temperatureRoot）与叶温-气孔阻抗耦合求解（coupledLeaf、stomatalRoot）
 // 数据流：facetrtcore.cpp 在每个节点先调用 soilResponse/wallResponse 把内部消元成对表面温度的
-//   线性响应，耦合迭代中只更新表面温度；再用 aerodynamics 得到叶/土阻抗、groundExchange 得到
-//   地面显热交换，最后用 facetEnergyViolation/facetEnergyConverged 判断是否收敛。
+//   线性响应，耦合迭代中只更新表面温度；再用 aerodynamics 得到叶/土阻抗，用 doe2Exchange 计算
+//   表面对流换热，最后用 facetEnergyViolation 与分位数判据判断是否收敛。
 // 约定：温度 K；热通量 W m-2；阻抗 s m-1；导度 m s-1；长度 m；容积热容 J m-3 K-1；
 //   土壤/墙体通量 flux 以向下（进入介质）为正；逆 Obukhov 长度 1/L 单位 m-1，ζ = z/L 限于 [-5, 1]。
-// 与其他文件：facetrtcore.cpp 是本文件函数的主要调用方（GPU 侧 energy.comp 用同一公式，（待核对））。
+// 与其他文件：facetrtcore.cpp 调用下述 CPU 实现；GPU 求解入口在 faceteb 的 energy.comp，二者并非同一份源码。
 // ==========================================================================
 
 #pragma once
@@ -43,6 +43,7 @@ inline constexpr double facetEnergyResidualThreshold = 2.0;
 // facet side. The 0.1 % count alone let a converged node keep a few facets
 // tens of W/m2 (> 1 K) out of balance.
 inline constexpr double facetEnergyMaxEquivalentK = 0.5;
+// 残差非有限或绝对值达到阈值时，将对应面元侧计为未收敛。
 inline bool facetEnergyViolation(double residual) {
     return !std::isfinite(residual) || std::abs(residual) >= facetEnergyResidualThreshold;
 }
@@ -90,8 +91,11 @@ using SoilProfile = std::array<double, soilLayers>;
 struct SoilResponse {
     SoilProfile offset{}, slope{}; // T_i(new) = offset_i + slope_i * T_surface(new)
     double conductance{};
+    // 由首层温度响应求入土热通量相对于表面温度的斜率。
     double fluxSlope() const { return conductance * (1 - slope[0]); }
+    // 代入当前表面温度求向下为正的土壤热通量。
     double flux(double surface) const { return conductance * ((1 - slope[0]) * surface - offset[0]); }
+    // 从线性响应重建全部土层的新时刻温度。
     SoilProfile profile(double surface) const {
         SoilProfile result{};
         for (size_t i = 0; i < soilLayers; ++i) result[i] = offset[i] + slope[i] * surface;
@@ -107,6 +111,7 @@ struct SoilResponse {
 // donor state keeps its values, so sum(p * C * T) is unchanged. `target` < 0
 // means nothing moves (p unchanged); then no value may be touched.
 struct SunlitStateTransfer { int target{-1}; double keep{1}, take{0}; };
+// 按日照面积变化求两种状态之间的转移权重，供历史量守恒混合。
 inline SunlitStateTransfer sunlitStateTransfer(double pOld, double pNew) {
     SunlitStateTransfer t;
     if (!(pOld != pNew) || !std::isfinite(pOld) || !std::isfinite(pNew)) return t;
@@ -194,7 +199,7 @@ inline constexpr size_t maxWallCells = wallCellsPerLayer * maxWallLayers;
 using WallProfile = std::array<double, maxWallCells>;
 // 墙体单层参数：thickness（m）、conductivity（W m-1 K-1）、volumetricCapacity（J m-3 K-1）；
 // 缺省值对应单层均质板。2026-12-08 参数统一：缺省改为城市 T5（urban_spec.h）同一套墙体
-// 0.5 m / 1.5 / 1.0e6（原 0.2 m / 1.4 / 2.024e6），室内 297.15 K（原 295.15 K）。
+// 0.5 m / 1.5 / 1.0e6，室温由 kIndoorTemperature 统一给定。
 // 2026-12-08 公式统一（规范 §1.18）：h_in 8 → 7.69 W m-2 K-1（ISO 6946 Rsi = 0.13 m2 K W-1，共用库 kIndoorConvection）。
 struct WallLayer {
     double thickness{.5}, conductivity{1.5}, volumetricCapacity{1.0e6};
@@ -222,18 +227,24 @@ struct WallSlab {
         if (!valid || !(total <= 5))
             throw std::runtime_error("Invalid FacetEB wall parameters (layers/thickness, lambdas, rhos, cs, indoor)");
     }
+    // 按材料层数和每层固定分段数计算墙体离散单元总数。
     size_t cells() const { return layerCount * wallCellsPerLayer; }
+    // 由单元全局索引定位所属材料层。
     const WallLayer& layerOf(size_t i) const { return layers[i / wallCellsPerLayer]; }
+    // 累加各材料层厚度得到墙体总厚度。
     double thickness() const {
         double sum = 0;
         for (size_t l = 0; l < layerCount; ++l) sum += layers[l].thickness;
         return sum;
     }
+    // 以层内相邻边界之差乘材料层厚度，求当前单元实际宽度。
     double width(size_t i) const {
         const size_t j = i % wallCellsPerLayer;
         return layerOf(i).thickness * (wallEdgeFractions[j + 1] - wallEdgeFractions[j]);
     }
+    // 读取当前单元所属材料的导热率。
     double conductivity(size_t i) const { return layerOf(i).conductivity; }
+    // 读取当前单元所属材料的体积热容。
     double capacity(size_t i) const { return layerOf(i).volumetricCapacity; }
     // Conductance between cells i - 1 and i (0 < i < cells()).
     double innerConductance(size_t i) const {
@@ -242,6 +253,7 @@ struct WallSlab {
     }
     // Conductance between the outer surface and the first cell centre.
     double surfaceConductance() const { return conductivity(0) / (.5 * width(0)); }
+    // 串联最内半单元热阻和室内表面换热热阻，求等效导度。
     double indoorConductance() const {
         const size_t last = cells() - 1;
         return 1.0 / (.5 * width(last) / conductivity(last) + 1.0 / indoorCoefficient);
@@ -280,8 +292,11 @@ struct WallResponse {
     WallProfile offset{}, slope{}; // T_i(new) = offset_i + slope_i * T_surface(new)
     double conductance{};
     size_t cells{};
+    // 由外层响应求进入墙体的热通量对外表温度的导数。
     double fluxSlope() const { return conductance * (1 - slope[0]); }
+    // 以外表面温度计算进入墙体的传导热通量。
     double flux(double surface) const { return conductance * ((1 - slope[0]) * surface - offset[0]); }
+    // 重建墙体有效单元的新温度，不遍历未使用的预留空间。
     WallProfile profile(double surface) const {
         WallProfile result{};
         for (size_t i = 0; i < cells; ++i) result[i] = offset[i] + slope[i] * surface;
@@ -331,7 +346,9 @@ inline WallResponse wallResponse(const WallProfile& previous, const WallSlab& sl
 // 2026-12-08 公式统一（规范 §1.1）：ψm/ψh/φh 改为共用库 stream::unified::psim/psih/phih（Paulson/Dyer，ζ 夹到 [−5, 1]），
 // 这里只保留旧名的薄包装。
 inline double psiM(double zeta) { return stream::unified::psim(zeta); }
+// 调用统一热量稳定度积分修正函数。
 inline double psiH(double zeta) { return stream::unified::psih(zeta); }
+// 调用统一热量稳定度梯度函数。
 inline double phiH(double zeta) { return stream::unified::phih(zeta); }
 // 空气动力学结果：叶片/土壤的显热-水汽交换阻抗（s m-1）、摩擦速度 u*（m s-1）、
 // 有效高度 effectiveHeight（= 参考高度 - 位移高度 d，m，用于把 1/L 换算成 ζ）、
@@ -429,15 +446,18 @@ inline double inverseObukhov(double sensibleHeat, double rho, double temperature
 // deltaT = T_surf − T_air；wind 为面心高度的局地风（≥ 0.05）；roughness 为 R_f；exposure 风向未知时取平均。
 // 返回总导热 h（W m-2 K-1）与显热对温度的斜率 d(h·ΔT)/dT = h + ΔT·dh/dΔT（TARP h_n ∝ |ΔT|^⅓）。
 struct ConvectionExchange { double coefficient, slope; };
+// 按 DOE-2 组合自然与强迫对流，返回求解温度所需的换热信息。
 inline ConvectionExchange doe2Exchange(double deltaT, double cosTilt, double wind, double roughness, int faces,
-                                       int exposure = stream::unified::kExposureAverage) {
+                                       int exposure = stream::unified::kExposureAverage, bool urbanRoof = false) {
     namespace ue = stream::unified;
     // A2-5：与 ue::doe2Convection 用同一规则清洗 R_f，避免非法 R_f 时 h 与斜率 dh/dT 不一致。
     const double rf = std::isfinite(roughness) && roughness > 0.0 ? roughness : ue::kRoughnessMediumRough;
     ConvectionExchange out{0.0, 0.0};
     for (int face = 0; face < std::max(1, std::min(faces, 2)); ++face) {
         const double c = face == 0 ? cosTilt : -cosTilt;
-        const double h = ue::doe2Convection(deltaT, c, wind, rf, exposure);
+        // 2026-12-08 参数统一：只将城市水平屋面的朝上侧视为迎风；与 ue_urbanExposure 同一浮点容差。
+        const int sideExposure = urbanRoof && c >= 1.0f - 1.0e-6f ? ue::kExposureWindward : exposure;
+        const double h = ue::doe2Convection(deltaT, c, wind, rf, sideExposure);
         // dh/dΔT·ΔT = dh/dh_n · h_n/3（h_n ∝ |ΔT|^⅓；平均暴露按两种强迫项分别求导后平均）。
         const double hn = ue::tarpNaturalConvection(deltaT, c);
         double dhdhn = 0.0;
@@ -446,8 +466,8 @@ inline ConvectionExchange doe2Exchange(double deltaT, double cosTilt, double win
             const double root = std::sqrt(hn * hn + f * f);
             return 1.0 + rf * ((root > 0 ? hn / root : 0.0) - 1.0);
         };
-        if (exposure == ue::kExposureAverage) dhdhn = 0.5 * (partial(ue::kExposureWindward) + partial(ue::kExposureLeeward));
-        else dhdhn = partial(exposure);
+        if (sideExposure == ue::kExposureAverage) dhdhn = 0.5 * (partial(ue::kExposureWindward) + partial(ue::kExposureLeeward));
+        else dhdhn = partial(sideExposure);
         out.coefficient += h;
         out.slope += h + dhdhn * hn / 3.0;
     }
@@ -461,11 +481,13 @@ struct SolverDiagnostics {
     std::atomic<std::uint64_t> temperatureRootUnconverged{0};  // 其中未收敛退出的次数（括号收窄到容差仍不满足修正条件，或 32 次用完）
     std::atomic<std::uint64_t> coupledLeafCalls{0};            // coupledLeaf 调用次数
     std::atomic<std::uint64_t> coupledLeafUnconverged{0};      // 其中 24 次 ln r_s 二分用完仍未满足容差的次数
+    // 在新统计区间开始前清零温度及叶片耦合求解计数。
     void reset() {
         temperatureRootCalls = 0; temperatureRootUnconverged = 0;
         coupledLeafCalls = 0; coupledLeafUnconverged = 0;
     }
 };
+// 提供共享求根诊断计数器，便于汇总各次调用的失败统计。
 inline SolverDiagnostics& solverDiagnostics() {
     static SolverDiagnostics diagnostics;
     return diagnostics;
@@ -536,7 +558,7 @@ LeafState coupledLeaf(Thermal&& thermal, Physiology&& physiology) {
 }
 
 // 模块：固定叶温下求气孔阻抗 r_s。输入：光合模型 model（给出目标阻抗）、叶内饱和水汽压 saturation、
-// 环境水汽压 ambient（与 saturation 同单位，（待核对））、叶边界层阻抗（s m-1）。
+// 环境水汽压 ambient（须与 saturation 和光合模型输入使用同一压力单位）、叶边界层阻抗（s m-1）。
 // 做 24 次 ln r_s 二分，不早停，结果与迭代历史无关。
 // Solve r_s = r_bio(T, e_leaf(r_s)) in log resistance, without iteration-history
 // dependence. The caller supplies the selected photosynthesis model.

@@ -28,13 +28,16 @@ namespace stream {
 // Run-wide list of suspicious-but-survived events. Every entry is logged and ends up in scene_summary.json
 // ("warnings", "degraded"); nothing here changes the exit code.
 inline std::mutex& runWarningMutex() { static std::mutex mutex; return mutex; }
+// 访问进程内共享的告警列表；并发读写须配合上方互斥量。
 inline std::vector<std::string>& runWarningList() { static std::vector<std::string> list; return list; }
+// 持锁追加并打印告警，避免并行任务交错写入。
 inline void addRunWarning(const std::string& text)
 {
     std::lock_guard<std::mutex> lock(runWarningMutex());
     runWarningList().push_back(text);
     std::cout << "[STREAM] 警告：" << text << std::endl;
 }
+// 在锁保护下复制告警快照，不向外暴露可变列表。
 inline std::vector<std::string> runWarnings()
 {
     std::lock_guard<std::mutex> lock(runWarningMutex());
@@ -53,8 +56,10 @@ inline std::vector<std::string> runWarnings()
 // 2026-12-01: a pixel that throws only invalidates itself (tolerate); stage-level failures keep capture/rethrow.
 class ParallelError {
 public:
+    // 读取并行失败标志，供其他任务尽早停止。
     bool failed() const noexcept { return failed_.load(std::memory_order_relaxed); }
 
+    // 在临界区保留首个异常，避免异常跨越 OpenMP 并行区。
     void capture() noexcept
     {
         #pragma omp critical(stream_parallel_error)
@@ -74,6 +79,7 @@ public:
         tolerated_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // 读取已容忍错误数以生成降级运行统计。
     long long toleratedCount() const noexcept { return tolerated_.load(std::memory_order_relaxed); }
 
     // 并行区后汇总：有被容忍的像元错误时登记一条 warning（含个数与首个错误信息）；不抛异常。
@@ -84,6 +90,7 @@ public:
         addRunWarning(stage + "：" + std::to_string(count) + " 个像元计算出错，已记为无效值并继续（首个错误：" + describe(toleratedFirst_) + "）");
     }
 
+    // 在并行区外将首个异常与阶段信息合并后抛出。
     void rethrow(const std::string& stage) const
     {
         if (!first_) return;
@@ -91,6 +98,7 @@ public:
     }
 
 private:
+    // 提取捕获异常的说明，无法识别时使用通用消息。
     static std::string describe(const std::exception_ptr& error)
     {
         std::string what = "未知异常";

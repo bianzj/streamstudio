@@ -12,7 +12,7 @@
 # 与其他文件的关系：ROOT、dump、sha 来自 pv_case005.py；readtif 来自 pv_media005.py；
 #       天底 TIFF 由 export_case005.mjs 生成；index.html 与 PDF 由案例的其他脚本生成。
 # 约定：温度单位 °C；GIF 色标 14–48 °C（NaN 按 14 °C）；每个场景每个节点 1 h，共 49 节点（前 24 个预热）。
-# 注意：98、74、366 等数量为脚本写死的检查值（366 = 3 个时刻 x 61 个方向 x 2 个场景，待核对）。
+# 清单按两场景写入 98（2×49）个基础节点；有细化审计时写入 74（2×37）。方向表另校验 2 场景×3 时刻×61 方向共 366 行。
 # ==========================================================================
 
 """Register case, verify provenance and provide an animation from native TIFFs."""

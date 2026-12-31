@@ -17,6 +17,7 @@ from streamjax.forcing.voxel_fluid import (
 SHAPE = (6, 3, 5)
 
 
+# 准备 D3Q19 原生格点参照。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     engine = Path(__file__).resolve().parents[4] / "models/engine"
@@ -25,6 +26,7 @@ def native(tmp_path_factory):
                     str(Path(__file__).with_name("voxel_fluid_reference.cpp")),
                     str(engine / "voxeleb/cpu_fluid_lbm.cpp"), "-o", str(binary)], check=True)
 
+    # 恢复批次、空间三轴及每格 26 项输出。
     def calculate(steps, mixed, arguments):
         lines = [" ".join(map(str, (steps, int(mixed), *p))) for p in arguments]
         output = subprocess.check_output([binary], input="\n".join(lines) + "\n", text=True)
@@ -33,6 +35,7 @@ def native(tmp_path_factory):
     return calculate
 
 
+# 拼接分布函数、速度和标量场。
 def _run(p, steps, mixed):
     solid, contact, leaf, smoke, fog = (3, 0, 2), (3, 1, 2), (2, 1, 2), (4, 1, 1), (4, 1, 3)
     types = jnp.zeros(SHAPE, dtype=int).at[solid].set(1)
@@ -55,6 +58,7 @@ def _run(p, steps, mixed):
     return jnp.concatenate((state.population, state.velocity, values), axis=-1)
 
 
+# 检查单步及多步推进后各格点物理量。
 @pytest.mark.parametrize(("mixed", "arguments"), [
     (False, (0., 0., 295., .7, .04, .2, .023)),
     (True, (1.12, -.51, 323., .75, .032, .31, .020)),
@@ -67,12 +71,14 @@ def test_native_lattice_matches_populations_velocity_and_scalars(native, mixed, 
         np.testing.assert_allclose(actual[..., 23:], expected[..., 23:], atol=2e-4, rtol=2e-6)
 
 
+# 用原生小扰动验证局地速度与标量的导数。
 def test_lattice_velocity_and_scalar_gradients_match_small_native_perturbations(native):
     point = jnp.array([1.12, -.51, 323., .75, .032, .31, .020])
     # Larger wind and drag perturbations resolve sub-millikelvin native changes in float32.
     steps = np.array([.002, .02, .08, .004, .001, .02, 5e-4])
     offsets = np.diag(steps)
 
+    # 从两个格点提取速度和标量共十四项。
     def output(cells):
         return cells[..., [2, 3], 1, 2, 19:26].reshape(cells.shape[:-4] + (14,))
 

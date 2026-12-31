@@ -16,6 +16,7 @@ if (!['run', 'osse'].includes(command) || !configPath) {
 }
 const controller = new AbortController()
 process.on('SIGINT', () => controller.abort())
+// 将带有时间标记的反演进度输出到控制台。
 const log = (text) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${text}`)
 try {
   const config = readRetrievalConfig(resolve(configPath))

@@ -38,6 +38,7 @@ def roll_soil_history(history, memory, new_temperature, dt, modes: MemoryModes |
     return _roll_soil_history_fe(history, memory, new_temperature, dt, modes, s)
 
 
+# 将最新表温插入队首并返回更新的长时记忆。
 def _roll_soil_history_fe(history, memory, new_temperature, dt, modes, s):
     n = s["param.soil.history_nodes"]
     leaving = history[n - 2] - history[n - 1]
@@ -69,6 +70,7 @@ def stream_history(capacity, temperatures=(), intervals=(), *, profile=()):
                          jnp.broadcast_to(profile, shape + (profile.shape[-1],)), jnp.zeros(shape, dtype=bool))
 
 
+# 同步滚动像元温度与时间间隔，并限制有效记录数。
 def _roll_soil_history_st(history, temperature, dt, column_material, s):
     t = history.temperatures
     capacity = t.shape[-1]

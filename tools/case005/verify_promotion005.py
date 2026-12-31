@@ -21,6 +21,7 @@
 import argparse,hashlib,json,pathlib,re,subprocess
 from pypdf import PdfReader
 REPO=pathlib.Path('C:/work/streamstudio');DEST=REPO/'docs/cases/005-photovoltaic'
+# 按文件原始字节计算 SHA-256，用于核对发布清单与本地副本。
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 # 作用：依次执行上面 1–7 项检查；通过时打印 JSON 摘要（status=PASS）。
 def main(check_only=False):

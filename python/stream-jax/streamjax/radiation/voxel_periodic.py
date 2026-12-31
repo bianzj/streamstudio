@@ -26,6 +26,7 @@ def periodic_solar_segments(grid, origin, direction, cell, track, cells, solid, 
                             (distance >= track.entry[:, None]) & (distance <= track.exit[:, None]), axis=1)
         hit = grid.active[cells] & (~leaf_midplanes[cells] | has_plane)
 
+    # 遇代理面时重置跨界计数，并标记后续自由程是否仍允许。
     def permit(previous, event):
         crossings, ended = previous
         cross, proxy = event

@@ -17,7 +17,7 @@
 //   （SOLAR_VISIBILITY_STATS 诊断）、shade_state_voxel.glsl 等；
 //   结果被 voxelrad_direct_VNIR.comp、voxelrad_scattering_VNIR.comp、voxelrad_image.comp 等读取
 // 重要约定：坐标 y 向上；体元编号以 setting.voxelSize 的水平半范围 semiRange 平移到中心；
-//   体元边长以 1 为单位（voxelMinimum + 0.5 为体元中心），setting.scale 为体元尺度（单位待核对）
+//   体元边长以 1 为单位（voxelMinimum + 0.5 为体元中心），setting.scale 把格长换算为米。
 // ==========================================================================
 
 #version 460

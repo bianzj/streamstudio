@@ -12,7 +12,7 @@
 //   6. 时差 EOT 与日出/日中/日落（RTS）
 //   7. SPACalc::spa_calculate：总入口，按 spa->function 决定输出项
 // 数据流：调用者填充 spa_data 的输入字段 → spa_calculate → zenith / azimuth（及可选输出）。
-// 关系：接口在 spa.h；被 app/image.cpp、app/thermal_view.cpp 用于太阳天顶/方位角。
+// 关系：接口在 spa.h；由像元成像与热观测共用，站心部分复用 pixel_solar.h。
 // 约定：角度除非注明均为度；方位角 azimuth 为从北顺时针（0–360），azimuth180 为从南向西（-180..180）；
 //       经度东正；timezone 为东正小时；pressure 单位 mbar，temperature 为 °C；错误码见 spa.h。
 // ==========================================================================
@@ -459,11 +459,13 @@ double rad2deg(double radians)
     return (180.0/PI)*radians;
 }
 
+// 将以度输入的天文角转换为三角函数使用的弧度。
 double deg2rad(double degrees)
 {
     return (PI/180.0)*degrees;
 }
 
+// 以一周为周期把角度归约到 [0°, 360°)。
 double limit_degrees(double degrees)
 {
     double limited;
@@ -475,6 +477,7 @@ double limit_degrees(double degrees)
     return limited;
 }
 
+// 保留带符号的最短角差，半周边界取正 180°。
 double limit_degrees180pm(double degrees)
 {
     double limited;
@@ -487,6 +490,7 @@ double limit_degrees180pm(double degrees)
     return limited;
 }
 
+// 按半周归约角度，用于区分轴方向而非有向矢量。
 double limit_degrees180(double degrees)
 {
     double limited;
@@ -498,6 +502,7 @@ double limit_degrees180(double degrees)
     return limited;
 }
 
+// 取日的小数部分，跨日时保持结果在 [0, 1) 内。
 double limit_zero2one(double value)
 {
     double limited;
@@ -508,6 +513,7 @@ double limit_zero2one(double value)
     return limited;
 }
 
+// 校正时差跨日造成的约一天偏移，±20 分钟内保持原值。
 double limit_minutes(double minutes)
 {
     double limited=minutes;
@@ -518,11 +524,13 @@ double limit_minutes(double minutes)
     return limited;
 }
 
+// 叠加时区偏移后将日小数换算为当地小时。
 double dayfrac_to_local_hr(double dayfrac, double timezone)
 {
     return 24.0*limit_zero2one(dayfrac + timezone/24.0);
 }
 
+// 按霍纳法计算周期项所需的三次多项式。
 double third_order_polynomial(double a, double b, double c, double d, double x)
 {
     return ((a*x + b)*x + c)*x + d;
@@ -591,16 +599,19 @@ double julian_century(double jd)
     return (jd-2451545.0)/36525.0;
 }
 
+// 将以秒表示的 ΔT 换算为日并修正儒略日。
 double julian_ephemeris_day(double jd, double delta_t)
 {
     return jd+delta_t/86400.0;
 }
 
+// 把儒略历书日转换成相对 J2000 的历书世纪数。
 double julian_ephemeris_century(double jde)
 {
     return (jde - 2451545.0)/36525.0;
 }
 
+// 将历书世纪数换算为历书千年数，供地球周期项展开。
 double julian_ephemeris_millennium(double jce)
 {
     return (jce/10.0);
@@ -619,6 +630,7 @@ double earth_periodic_term_summation(const double terms[][TERM_COUNT], int count
     return sum;
 }
 
+// 按历书千年幂次累加周期项求和结果并恢复数值尺度。
 double earth_values(double term_sum[], int count, double jme)
 {
     int i;
@@ -645,6 +657,7 @@ double earth_heliocentric_longitude(double jme)
 
 }
 
+// 利用纬度周期项计算地球日心纬度。
 double earth_heliocentric_latitude(double jme)
 {
     double sum[B_COUNT];
@@ -657,6 +670,7 @@ double earth_heliocentric_latitude(double jme)
 
 }
 
+// 以天文单位计算日地距离，供视差和光行差修正。
 double earth_radius_vector(double jme)
 {
     double sum[R_COUNT];
@@ -679,6 +693,7 @@ double geocentric_longitude(double l)
     return theta;
 }
 
+// 取地球日心纬度的相反数得到太阳地心纬度。
 double geocentric_latitude(double b)
 {
     return -b;
@@ -691,21 +706,25 @@ double mean_elongation_moon_sun(double jce)
     return third_order_polynomial(1.0/189474.0, -0.0019142, 445267.11148, 297.85036, jce);
 }
 
+// 计算章动展开需要的太阳平近点角。
 double mean_anomaly_sun(double jce)
 {
     return third_order_polynomial(-1.0/300000.0, -0.0001603, 35999.05034, 357.52772, jce);
 }
 
+// 计算章动展开需要的月球平近点角。
 double mean_anomaly_moon(double jce)
 {
     return third_order_polynomial(1.0/56250.0, 0.0086972, 477198.867398, 134.96298, jce);
 }
 
+// 计算月球相对于升交点的纬度幅角。
 double argument_latitude_moon(double jce)
 {
     return third_order_polynomial(1.0/327270.0, -0.0036825, 483202.017538, 93.27191, jce);
 }
 
+// 计算月球轨道升交点的平黄经。
 double ascending_longitude_moon(double jce)
 {
     return third_order_polynomial(1.0/450000.0, 0.0020708, -1934.136261, 125.04452, jce);
@@ -750,6 +769,7 @@ double ecliptic_mean_obliquity(double jme)
                        u*(  -39.05 + u*( 7.12 + u*(  27.87 + u*(  5.79 + u*2.45)))))))));
 }
 
+// 将平均黄赤交角换算为度并加上交角章动。
 double ecliptic_true_obliquity(double delta_epsilon, double epsilon0)
 {
     return delta_epsilon + epsilon0/3600.0;
@@ -761,6 +781,7 @@ double aberration_correction(double r)
     return -20.4898 / (3600.0*r);
 }
 
+// 把黄经章动和光行差计入太阳视黄经。
 double apparent_sun_longitude(double theta, double delta_psi, double delta_tau)
 {
     return theta + delta_psi + delta_tau;
@@ -773,6 +794,7 @@ double greenwich_mean_sidereal_time (double jd, double jc)
                                        jc*jc*(0.000387933 - jc/38710000.0));
 }
 
+// 用章动与真黄赤交角修正格林尼治平恒星时。
 double greenwich_sidereal_time (double nu0, double delta_psi, double epsilon)
 {
     return nu0 + delta_psi*cos(deg2rad(epsilon));
@@ -788,6 +810,7 @@ double geocentric_sun_right_ascension(double lamda, double epsilon, double beta)
                                        tan(deg2rad(beta))*sin(epsilon_rad), cos(lamda_rad))));
 }
 
+// 由地心黄纬、视黄经和黄赤交角求太阳赤纬。
 double geocentric_sun_declination(double beta, double epsilon, double lamda)
 {
     double beta_rad    = deg2rad(beta);
@@ -819,6 +842,7 @@ double sun_mean_longitude(double jme)
                     jme*(1/49931.0   + jme*(-1/15300.0     + jme*(-1/2000000.0))))));
 }
 
+// 由平黄经和赤经等量求均时差，结果以分钟表示。
 double eot(double m, double alpha, double del_psi, double epsilon)
 {
     return limit_minutes(4.0*(m - 0.0057183 - alpha + del_psi*cos(deg2rad(epsilon))));
@@ -831,6 +855,7 @@ double approx_sun_transit_time(double alpha_zero, double longitude, double nu)
     return (alpha_zero - longitude - nu) / 360.0;
 }
 
+// 按纬度、赤纬和目标高度求日出日落时角。
 double sun_hour_angle_at_rise_set(double latitude, double delta_zero, double h0_prime)
 {
     double h0             = -99999;
@@ -844,6 +869,7 @@ double sun_hour_angle_at_rise_set(double latitude, double delta_zero, double h0_
     return h0;
 }
 
+// 由近似中天时刻和时角估算日出、日落所占的日小数。
 void approx_sun_rise_and_set(double *m_rts, double h0)
 {
     double h0_dfrac = h0/360.0;
@@ -874,6 +900,7 @@ double rts_sun_altitude(double latitude, double delta_prime, double h_prime)
     return rad2deg(asin(sin(latitude_rad)*sin(delta_prime_rad) + cos(latitude_rad)*cos(delta_prime_rad)*cos(deg2rad(h_prime))));
 }
 
+// 用太阳高度偏差修正指定日出或日落的近似时刻。
 double sun_rise_and_set(double *m_rts,   double *h_rts,   double *delta_prime, double latitude, double *h_prime, double h0_prime, int sun)
 {
     return m_rts[sun] + (h_rts[sun] - h0_prime) /
@@ -1036,6 +1063,7 @@ int SPACalc::spa_calculate(spa_data *spa)
     return spa->error;
 }
 
+// 只计算同一时刻各观测位置共用的太阳地心量，站心修正交给逐像元核。
 int SPACalc::spa_geocentric(spa_data *spa)
 {
     spa->error = validate_inputs(spa);

@@ -25,6 +25,7 @@ const cases = readdirSync(caseDir).filter((f) => f.endsWith('.json')).map((f) =>
   .filter((name) => !wanted.length || wanted.includes(name))
 if (!cases.length) { console.error(`没有算例（${caseDir}）`); process.exit(2) }
 
+// 给整批恢复实验的进度附加时间戳。
 const log = (text) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${text}`)
 const results = []
 let failed = false, crashed = false
@@ -34,6 +35,7 @@ for (const name of cases) {
   log(`==== ${name}`)
   const started = Date.now()
   try {
+    // 缩进单个试验内部的运行日志。
     const osse = await runSceneRetrievalOsse(config, { log: (t) => log(`  ${t}`) })
     const seconds = (Date.now() - started) / 1000
     results.push({ name, passed: osse.recoveryPassed === true, seconds, runs: osse.runs, method: osse.method, recovery: osse.recovery })
@@ -52,6 +54,7 @@ for (const r of results) {
   console.log(`  ${r.name}: ${r.passed ? '通过' : '未通过'}（${r.runs} 次引擎运行，${r.seconds.toFixed(0)} s，方法 ${methods}）`)
   for (const [stage, rec] of Object.entries(r.recovery || {})) for (const [type, v] of Object.entries(rec.byType)) {
     const rel = v.criterion.kind === 'relative'
+    // 按验收类型显示相对百分比或绝对误差。
     const fmt = (e) => (rel ? `${(100 * e).toFixed(1)}%` : `${e.toFixed(3)}${v.criterion.unit ? ` ${v.criterion.unit}` : ''}`)
     console.log(`    ${stage}.${type}（${v.count}）误差中位 ${fmt(v.medianError)}、最大 ${fmt(v.maxError)}；判据 ${fmt(v.criterion.median)}/${fmt(v.criterion.max)}；恢复率中位 ${Number(v.medianRecovery).toFixed(2)} — ${v.passed === null ? '不可辨识（只报告）' : v.passed ? '通过' : '未通过'}`)
   }

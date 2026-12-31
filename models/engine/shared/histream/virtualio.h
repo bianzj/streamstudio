@@ -22,6 +22,7 @@
 // 类：VirtualIO。纯数据持有，缓冲的创建/销毁由各模式的 buffer.cpp 负责。
 class VirtualIO {
 public:
+    // 创建存储缓冲持有者，设备资源由后端随后提供。
     VirtualIO(){};
 
     // 通用输出/存储缓冲（用途由所属模式决定，RayTracing 回读时直接使用它）。

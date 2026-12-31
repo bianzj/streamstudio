@@ -21,17 +21,20 @@
 
 using namespace stream;
 
+// 本文件独立维护逐节点对照统计和能量核参考指纹。
 namespace {
 
 int failures = 0;
 long long compared = 0;
 stream_check::Reference reference("pixel_energy_check");
 
+// 除成对的 NaN 外要求双精度位型完全一致，包括零的符号。
 bool sameBits(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0 || (std::isnan(a) && std::isnan(b)); }
 
 // observeOnly：只记指纹不逐位对照（单源核尚不覆盖的路径，如 row3 / crown2 长波）。
 bool observeOnly = false;
 
+// 记录基准值指纹；非只记录模式再逐位比较，并限制输出的错误详情数量。
 void check(const char* what, double expected, double actual, int sample, int node)
 {
     ++compared;
@@ -45,6 +48,7 @@ void check(const char* what, double expected, double actual, int sample, int nod
 // 统计锥的线性长波钩子：矩阵 × [L↓, σT⁴...]（与 ConeLongwaveLinear::absorbed 的应用部分同式）。
 struct MatrixLongwave final : SurfaceLongwave {
     double matrix[4][5]{};
+    // 把非负天空长波与四个组分的黑体出射通量乘以预设矩阵。
     std::array<double, 4> absorbed(double, double, double sky, double tss, double tsh, double tls, double tlh) const override
     {
         const double x[5] = {std::max(sky, 0.0), kStefanBoltzmann * std::pow(tss, 4.0), kStefanBoltzmann * std::pow(tsh, 4.0),
@@ -54,6 +58,7 @@ struct MatrixLongwave final : SurfaceLongwave {
             for (int k = 0; k < 5; ++k) out[c] += matrix[c][k] * x[k];
         return out;
     }
+    // 向调用方完整复制同一份四行五列长波算子。
     void linearOperator(double, double, double out[4][5]) const override
     {
         for (int c = 0; c < 4; ++c)
@@ -64,6 +69,7 @@ struct MatrixLongwave final : SurfaceLongwave {
 // 独立核对物理边界和守恒，不仅仅比较同一份求解核的两个入口。
 void checkGroundExchange(const char* classFile)
 {
+    // 记录物理边界失配并继续检查其余交换项。
     auto require = [](bool ok, const char* what) {
         if (!ok) { std::printf("ground exchange mismatch: %s\n", what); ++failures; }
     };
@@ -134,14 +140,135 @@ void checkGroundExchange(const char* classFile)
             grass.groundSpectrumFile == c[10].groundSpectrumFile, "soil after seasonal snow restores grass defaults");
 }
 
+// 分别验证两种土柱离散自身的能量守恒；不要求中心与节点网格给出相同的瞬态通量。
+void checkSoilColumns(const std::array<double, PXE_LAYER_COUNT>& layers)
+{
+    auto require = [](bool ok, const char* what) {
+        if (!ok) { std::printf("soil column mismatch: %s\n", what); ++failures; }
+    };
+    const double conductivity = 1.37, capacity = 1.8e6;
+    const std::array<double, 4> dt{{3600, 600, 7200, 60}};
+    // 面元/体元：单元中心，表面至首中心的半层距离。
+    facetphysics::SoilProfile facet{};
+    for (size_t i = 0; i < facet.size(); ++i) facet[i] = 288.0 - 0.5 * i;
+    pxd::PxeSurface pixelSurface = pixelEnergySurface(EnergySurface{}, 0);
+    pixelSurface.conductivity = conductivity;
+    pixelSurface.volumetricCapacity = capacity;
+    std::array<double, PXE_COLUMN> pixel{};
+    for (int i = 0; i < PXE_COLUMN; ++i) pixel[i] = 288.0 - 0.5 * i;
+    for (const double step : dt) {
+        for (const bool fixed : {false, true}) {
+            const double bottom = fixed ? 276.25 : 0.0;
+            const double surface = 297.0;
+            const auto response = facetphysics::soilResponse(facet, bottom, conductivity, capacity, step, fixed);
+            const auto next = response.profile(surface);
+            const double top = response.flux(surface);
+            double storage = 0.0;
+            for (size_t i = 0; i < facet.size(); ++i)
+                storage += capacity * (facetphysics::soilEdges[i + 1] - facetphysics::soilEdges[i])
+                    * (next[i] - facet[i]) / step;
+            const double leaked = fixed ? conductivity / (0.5 * (facetphysics::soilEdges[17] - facetphysics::soilEdges[16]))
+                * (next[16] - bottom) : 0.0;
+            const double facetError = top - storage - leaked;
+            if (!(std::abs(facetError) < 1e-7 * (1 + std::abs(top))))
+                std::printf("facet step %.0f fixed %d top %.9g storage %.9g leak %.9g error %.3g\n", step, int(fixed), top, storage, leaked, facetError);
+            require(std::abs(facetError) < 1e-7 * (1 + std::abs(top)), "cell-centre energy balance");
+            facet = next;
+
+            pixelSurface.fixedBottom = fixed;
+            pixelSurface.bottomTemperature = fixed ? bottom : 250.0;
+            std::array<double, PXE_COLUMN> nextPixel{};
+            pxd::pxe_columnProfile(pixel.data(), surface, pixelSurface, step, nextPixel.data());
+            const double pixelSurfaceStorage = capacity * 0.5 * layers[0] * (surface - pixel[0]) / step;
+            const double pixelTop = conductivity / layers[0] * (surface - nextPixel[1]) + pixelSurfaceStorage;
+            double pixelStorage = pixelSurfaceStorage;
+            const int integrated = fixed ? PXE_LAYER_COUNT - 1 : PXE_LAYER_COUNT;
+            for (int i = 0; i < integrated; ++i) {
+                const double width = 0.5 * (layers[i] + (i + 1 < PXE_LAYER_COUNT ? layers[i + 1] : 0.0));
+                pixelStorage += capacity * width * (nextPixel[i + 1] - pixel[i + 1]) / step;
+            }
+            double pixelLeak = 0.0;
+            if (fixed) {
+                pixelLeak = conductivity / layers[PXE_LAYER_COUNT - 1] * (nextPixel[PXE_LAYER_COUNT - 1] - nextPixel[PXE_LAYER_COUNT]);
+                require(nextPixel[PXE_LAYER_COUNT] == bottom, "pixel fixed bottom value");
+            }
+            const double pixelError = pixelTop - pixelStorage - pixelLeak;
+            if (!(std::abs(pixelError) < 1e-7 * (1 + std::abs(pixelTop))))
+                std::printf("pixel step %.0f fixed %d top %.9g storage %.9g leak %.9g error %.3g\n", step, int(fixed), pixelTop, pixelStorage, pixelLeak, pixelError);
+            require(std::abs(pixelError) < 1e-7 * (1 + std::abs(pixelTop)), "pixel node energy balance");
+            // 线性化返回的 G 必须等于同一表面温度下剖面推进的真实储热。
+            if (!fixed) {
+                pxd::PxeSoil soil{};
+                soil.profileCount = PXE_COLUMN;
+                for (int i = 0; i < PXE_COLUMN; ++i) soil.profile[i] = pixel[i];
+                const auto linear = pxd::pxe_depthLinear(soil, step, pixelSurface);
+                const double linearError = linear.intercept + linear.slope * surface - pixelTop;
+                if (!(std::abs(linearError) < 1e-6)) std::printf("linear flux error %.3g\n", linearError);
+                require(linear.cached && std::abs(linearError) < 1e-6,
+                        "flux matches column storage");
+            }
+            pixel = nextPixel;
+        }
+    }
+    // 均匀温度且表面同温时，两种离散和两种底边界的储热均不增长。
+    facet.fill(292.0);
+    pixel.fill(292.0);
+    for (const bool fixed : {false, true}) {
+        const auto response = facetphysics::soilResponse(facet, 292.0, conductivity, capacity, 3600, fixed);
+        const auto next = response.profile(292.0);
+        if (!(std::abs(response.flux(292.0)) < 1e-8 && std::all_of(next.begin(), next.end(),
+            [](double t) { return std::abs(t - 292.0) < 1e-7; }))) std::printf("facet uniform flux %.3g maxT %.3g\n", response.flux(292.0), next[0] - 292.0);
+        require(std::abs(response.flux(292.0)) < 1e-8 && std::all_of(next.begin(), next.end(),
+            [](double t) { return std::abs(t - 292.0) < 1e-7; }), "facet uniform equilibrium");
+        pixelSurface.fixedBottom = fixed;
+        pixelSurface.bottomTemperature = 292.0;
+        std::array<double, PXE_COLUMN> nextPixel{};
+        pxd::pxe_columnProfile(pixel.data(), 292.0, pixelSurface, 3600, nextPixel.data());
+        if (!(std::abs(pixelSurface.conductivity / layers[0] * (292.0 - nextPixel[1])) < 1e-8 &&
+            std::all_of(nextPixel.begin(), nextPixel.end(), [](double t) { return std::abs(t - 292.0) < 1e-7; })))
+            std::printf("pixel uniform flux %.3g maxT %.3g\n", pixelSurface.conductivity / layers[0] * (292.0 - nextPixel[1]), nextPixel[1] - 292.0);
+        require(std::abs(pixelSurface.conductivity / layers[0] * (292.0 - nextPixel[1])) < 1e-8 &&
+            std::all_of(nextPixel.begin(), nextPixel.end(), [](double t) { return std::abs(t - 292.0) < 1e-7; }),
+            "pixel uniform equilibrium");
+    }
+}
+
 }  // namespace
 
+// 运行地面交换检查及随机能量节点对照，并按所选模式处理参考指纹。
 int main(int argc, char** argv)
 {
     checkGroundExchange(argc > 2 ? argv[2] : nullptr);
+    std::array<double, PXE_LAYER_COUNT> layers{};
+    for (int i = 0; i < PXE_LAYER_COUNT; ++i) layers[i] = pxd::pxeLayer(i);
+    checkSoilColumns(layers);
+    // 高 PAR 下斜率为零仍只保留呼吸与残余导度，不能由 Ci 下限反抬导度。
+    for (const double g0 : {0.0, 0.01}) {
+        auto leaf = pixelEnergySurface(EnergySurface{}, 0);
+        leaf.pathway = 3;
+        leaf.ballBerrySlope = 0.0;
+        leaf.stomatalG0 = g0;
+        leaf.stress = 1.0;
+        leaf.moistureStress = false;
+        leaf.temperatureCorrection = false;
+        leaf.respiration = 0.015;
+        leaf.co2 = 400;
+        leaf.o2 = 209;
+        pxd::PxeForcing air{};
+        air.p = 1000.0;
+        air.ea = 15.0;
+        double gross, net;
+        const double rs = pxd::pxe_leafBiochemistry(leaf, 298.15, 1000, 60, air, 1.2, 0.25, 40, gross, net);
+        if (!(gross == 0 && net < 0 && (g0 == 0 ? rs == 625000 : rs > 4100 && rs < 4200))) {
+            std::printf("zero slope g0 %.3g gross %.6g net %.6g rs %.6g\n", g0, gross, net, rs);
+            ++failures;
+        }
+    }
     const int samples = reference.samples(argc > 1 ? std::atoi(argv[1]) : 3000);
     std::mt19937_64 random(20261212);
+    // 从给定区间抽样，沿用固定种子的生成器使两侧获得相同输入。
     const auto pick = [&](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(random); };
+    // 由同一随机序列按指定概率选择测试分支。
     const auto chance = [&](double p) { return pick(0.0, 1.0) < p; };
     int nodesTotal = 0;
     for (int sample = 0; sample < samples; ++sample) {
@@ -341,6 +468,7 @@ int main(int argc, char** argv)
                     johansenSoilThermal<Ad>(surface.ground.saturatedMoisture, x.soilMoisture, conductivity, capacity);
                     x.soilInertia = ad::sqrt(conductivity * capacity);
                 } else x.soilInertia = Ad(base.soilInertia);
+                // 给标量叠加两项控制变量扰动，构造带导数的测试输入。
                 const auto vary = [&](double value, double a, double b) { return Ad(value) + a * (x.lai - base.lai) + b * (x.soilMoisture - moisture); };
                 x.soilDirect = vary(base.soilDirect, -20.0, 3.0);
                 x.soilDiffuseSun = vary(base.soilDiffuseSun, -5.0, 1.0);
@@ -433,6 +561,7 @@ int main(int argc, char** argv)
         UrbanEnergyState cpu;
         initializeUrbanState(cpu, setup, start, surface.soilHeatMethod);
         UrbanEnergyState gpuSide = cpu;
+        std::array<double, 3> priorShare{};
         const int nodes = 2 + static_cast<int>(random() % 5);
         for (int node = 0; node < nodes; ++node) {
             Forcing forcing;
@@ -452,6 +581,29 @@ int main(int argc, char** argv)
             sw.laiSunlit = pick(0.0, setup.canopy.lai);
             const double dt = 3600.0;
             const pxd::PxeUrbanNode packed = packUrbanNode(setup, surface, forcing, sw, sza, saa, lit, dt, gpuSide);
+            // 还未推进传热：按新受光面积混合后，每个储热节点的面积加权温度必须保持不变。
+            for (int pair = 0; pair < 3; ++pair) {
+                const int k = 2 * pair;
+                const double area = packed.weights[k] + packed.weights[k + 1];
+                if (!(area > 0)) continue;
+                const double share = packed.weights[k] / area;
+                auto conserved = [&](const auto& oldSun, const auto& oldShade, const auto& sun, const auto& shade) {
+                    for (size_t i = 0; i < sun.size(); ++i) {
+                        const double before = priorShare[pair] * oldSun[i] + (1 - priorShare[pair]) * oldShade[i];
+                        const double after = share * sun[i] + (1 - share) * shade[i];
+                        if (!(std::abs(before - after) < 1e-9)) {
+                            if (failures++ < 5) std::printf("urban history pair %d: %.10g -> %.10g K\n", pair, before, after);
+                            break;
+                        }
+                    }
+                };
+                if (pair < 2) conserved(cpu.envelope[k], cpu.envelope[k + 1], gpuSide.envelope[k], gpuSide.envelope[k + 1]);
+                else {
+                    conserved(cpu.streetSun.profile, cpu.streetShade.profile, gpuSide.streetSun.profile, gpuSide.streetShade.profile);
+                    conserved(cpu.streetSun.history, cpu.streetShade.history, gpuSide.streetSun.history, gpuSide.streetShade.history);
+                }
+                priorShare[pair] = share;
+            }
             pxd::PxeUrbanState state = pixelUrbanState(gpuSide);
             const UrbanEnergyResult expected = solveUrbanEnergyNode(setup, surface, forcing, sw, sza, saa, lit, dt, cpu);
             const UrbanEnergyResult actual = pixelUrbanResult(pxd::pxe_solveUrbanNode(pixelEnergySurface(surface, 0), packed, state), packed);

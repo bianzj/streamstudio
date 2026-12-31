@@ -53,6 +53,7 @@ namespace {
 // （说明：随附 Mesa lavapipe 的线程上限，用于设备报告中提示 CPU 并行度上限。）
 constexpr int kLavapipeMaxThreads = 32;
 
+// 将当前计算后端映射为日志和设备报告中的文本标识。
 const char* backendName(ComputeBackend backend)
 {
 	return backend == ComputeBackend::Cpu ? "cpu" : backend == ComputeBackend::Auto ? "auto" : "gpu";
@@ -345,7 +346,7 @@ int AppSetting::initVulkan()
 	// scalarLayout.scalarBlockLayout = VK_TRUE;
 	// m_contextInfo.addDeviceExtension(VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, true, &scalarLayout);
 
-	// 启用 float32 缓冲原子加，着色器里的辐射量累加依赖它（可选扩展，缺失时需另有回退路径，待核对）。
+	// 着色器累加辐射量依赖 float32 缓冲原子加；initVulkan 会剔除不支持该特性的设备。
 	VkPhysicalDeviceShaderAtomicFloatFeaturesEXT enabledAtomicsFeatures{};
 	enabledAtomicsFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT;
 	enabledAtomicsFeatures.pNext = nullptr;

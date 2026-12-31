@@ -46,6 +46,7 @@ export function generateTarpCover(objText, { cell, lift = 0.05, drape = 6, margi
   // the cover over a sample is at least the sample's height (no poke-through).
   // 步骤 3 开始：高度场初值为目标最低高度 lo[1]，即“未覆盖”。
   const height = new Float64Array(nx * nz).fill(lo[1])
+  // 将目标点映射到水平网格，更新篷布依托的高度信息。
   const stamp = (x, y, z) => {
     const fi = (x - x0) / CELL, fj = (z - z0) / CELL
     for (const i of [Math.floor(fi), Math.ceil(fi)]) for (const j of [Math.floor(fj), Math.ceil(fj)]) {

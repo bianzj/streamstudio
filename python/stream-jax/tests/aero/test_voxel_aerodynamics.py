@@ -30,18 +30,21 @@ NATIVE_SOURCES = {
 VOXEL_SETTINGS = default_settings("ve")
 
 
+# 校验体元气动参照公式所锁定的源码版本。
 @pytest.fixture(scope="module", autouse=True)
 def native_sources():
     for name, digest in NATIVE_SOURCES.items():
         assert sha256((ENGINE / name).read_bytes()).hexdigest() == digest, f"Recheck reference against {name}"
 
 
+# 将双精度设置限制在用例内。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 以对称差分验证前后向雅可比。
 def _check_jacobian(function, reference, point, *, atol=1e-9):
     point = np.asarray(point, dtype=float)
     steps = 2e-5 * np.maximum(np.abs(point), 1.0)
@@ -66,11 +69,13 @@ def _native_most(point):
     return np.array([m + math.pi / 2.0, h, 1.0 / math.sqrt(1.0 - 16.0 * zeta)])
 
 
+# 将高度、逆长度和位移高度传入体元稳定度公式。
 def _most(point):
     height, inverse, displacement = point
     return jnp.stack(most(height, inverse, 100.0, displacement, variant="ve"))
 
 
+# 以着色器公式为准核对单精度稳定度值。
 @pytest.mark.parametrize("inverse", [-1.4, -1.0, -0.2, -0.014, 0.0, 0.07, 0.2, 0.37])
 def test_voxel_most_matches_shader_values(inverse):
     point = (7.0, inverse, 2.0)
@@ -78,11 +83,13 @@ def test_voxel_most_matches_shader_values(inverse):
                                _native_most(point), rtol=1e-5, atol=1e-7)
 
 
+# 检查体元稳定度自动微分与差分的偏差。
 @pytest.mark.parametrize("inverse", [-1.4, -0.25, -0.014, 0.07, 0.37])
 def test_voxel_most_ad_matches_centered_difference(inverse):
     _check_jacobian(_most, _native_most, (7.0, inverse, 2.0))
 
 
+# 零逆长度处应选取稳定侧的切线。
 def test_voxel_most_neutral_selects_stable_side_tangent():
     point = (7.0, 0.0, 2.0)
     expected = np.array([[0.0, -25.0, 0.0], [0.0, -25.0, 0.0], [0.0, 25.0, 0.0]])
@@ -95,12 +102,14 @@ def _native_legacy_inverse(length):
     return 1.0 / length if length != 0.0 and abs(length) < 500.0 else 0.0
 
 
+# 验证旧长度输入到逆长度的转换。
 @pytest.mark.parametrize("length", [-600.0, -500.0, -499.0, -35.0, 0.0, 30.0, 499.0, 500.0, 550.0])
 def test_voxel_legacy_length_selects_inverse(length):
     # 2026-12-08 公式统一：旧工程的 ψ 与 MOST 相同（共用库），只有 1/L 的来源不同
     np.testing.assert_allclose(float(_legacy_inverse(jnp.asarray(length), VOXEL_SETTINGS)),
                                _native_legacy_inverse(length), rtol=1e-12, atol=0)
 
+# 检查场景估计与工程给定长度的选择开关。
 @pytest.mark.parametrize("most_pipeline,enabled,expected", [
     (True, True, 0.3), (True, False, -0.05), (False, True, -0.05),
 ])
@@ -135,6 +144,7 @@ def _native_object(point, branch, has_canopy):
     return np.array([heat, resistance])
 
 
+# 组合物体强迫换热和阻抗，允许指定冠层风。
 def _object(point, branch, has_canopy):
     local, crown, scale, density, bulk = point
     aero = VoxelAero(0.0, 0.0, bulk, 0.0, 0.0, crown, has_canopy, False, False)
@@ -155,12 +165,14 @@ OBJECTS = [
 ]
 
 
+# 按分支及冠层风选项核对物体交换量。
 @pytest.mark.parametrize("branch,has_canopy,point", OBJECTS)
 def test_voxel_forced_object_matches_shader_values(branch, has_canopy, point):
     result = jax.jit(lambda p: _object(p, branch, has_canopy))(jnp.asarray(point, dtype=jnp.float32))
     np.testing.assert_allclose(result, _native_object(point, branch, has_canopy), rtol=1e-5)
 
 
+# 以原生扰动验证物体换热分支导数。
 @pytest.mark.parametrize("branch,has_canopy,point", [o for o in OBJECTS if o[2][0] > 0.05])
 def test_voxel_forced_object_ad_matches_centered_difference(branch, has_canopy, point):
     _check_jacobian(lambda p: _object(p, branch, has_canopy),

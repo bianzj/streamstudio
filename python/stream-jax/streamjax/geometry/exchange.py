@@ -34,6 +34,7 @@ def exponential_integral3(x):
     return jnp.where(positive, value, 0.5)
 
 
+# 给三阶指数积分附加解析方向导数。
 @exponential_integral3.defjvp
 def _exponential_integral3_jvp(primals, tangents):
     (x,), (dx,) = primals, tangents
@@ -45,6 +46,7 @@ def _exponential_integral3_jvp(primals, tangents):
     return exponential_integral3(x), derivative * dx
 
 
+# 分开返回冠层截获量和损失项。
 def _interception_terms(x):
     # X = 1 - 2 E3, arranged to retain precision in optically thin layers.
     safe_x = jnp.where(x > 0, x, 1.0)
@@ -62,11 +64,13 @@ def exchange(lai, *, variant="st", settings=None):
     return _exchange_st(lai, s)
 
 
+# 组合均匀冠层各节点的交换因子与逃逸、到达系数。
 def _exchange_st(lai, s):
     projection = s["param.class_defaults.leaf_projection"]
     tau = projection * jnp.maximum(lai, 0.0) / 2
     zero, one = jnp.zeros_like(tau), jnp.ones_like(tau)
 
+    # 沿末轴排列节点值，保留前面的批维。
     def stack(*values):
         return jnp.stack(values, axis=-1)
 
@@ -118,6 +122,7 @@ def split_beam(nodes, zenith_deg, *, variant="st", settings=None):
     return _split_beam_st(nodes.capacity[..., 1], zenith_deg, s)
 
 
+# 按光学厚度分配穿透地面和两层冠层截获的直射份额。
 def _split_beam_st(leaf_capacity, zenith_deg, s):
     cosine = jnp.cos(_beam_zenith_rad(zenith_deg, s))
     cosine = jnp.maximum(cosine, s["param.geometry.cosine_min"])

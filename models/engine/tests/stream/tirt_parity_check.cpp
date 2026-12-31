@@ -44,8 +44,10 @@
 
 using namespace stream;
 
+// 参考读取、结构配置和误差计数不暴露给生产求解器。
 namespace {
 
+// 每个检查组独立保存最大偏差、位置和失败次数，并标记仅供参考的项目。
 struct Tally {
     double worst = 0.0;
     long long checks = 0, failures = 0;
@@ -59,6 +61,7 @@ std::map<std::string, Tally> tallies;
 double tolerance = 1e-9;
 constexpr const char* kIntentionalDeviation = "2026-12-08 公式统一后有意偏离 TiRT";
 
+// 用指定或全局绝对阈值统计偏差；两个 NaN 相等，其他非有限组合记极大差异。
 void check(const std::string& name, double actual, double expected, const std::string& where, double limit = -1.0)
 {
     Tally& tally = tallies[name];
@@ -113,6 +116,7 @@ SolarBins tirtSolarBins()
     return bins;
 }
 
+// 按参考文件中的结构类型和几何参数构造冠层描述。
 CanopyStructure makeStructure(int kind, const double s[3], double base, double azimuth)
 {
     CanopyStructure structure;
@@ -134,6 +138,7 @@ CanopyStructure makeStructure(int kind, const double s[3], double base, double a
 
 }  // namespace
 
+// 逐行分派参考向量，按组汇总最差偏差并区分有意差异与失败。
 int main(int argc, char** argv)
 {
     if (argc < 2) {

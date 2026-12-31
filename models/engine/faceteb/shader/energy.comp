@@ -1,36 +1,33 @@
 // ==========================================================================
 // 文件：faceteb/energy.comp（FacetEB 面元能量平衡的 GPU 求解器）
 // 功能：对每个面元（一个线程一个面元），在“日照 / 阴影”两个状态下计算各通量并更新表面温度；
-//   叶片面元同时二分求解气孔阻力与叶温（光合–气孔–能量平衡耦合）。
+//   叶片在对数域二分求气孔阻力，每次试探用带边界的牛顿法求叶温。
 // 主要模块/步骤（由 pc.phase 选择，主机 facetrt_vulkan.cpp 依次调度）：
-//   1. phase 2：由当前温度更新长波光学参数 optics（发射 = ε·σ·(w·T_亮⁴ + (1−w)·T_阴⁴)）
+//   1. phase 2/3：由当前温度更新长波光学参数 optics（发射 = ε·σ·(w·T_亮⁴ + (1−w)·T_阴⁴)）；
+//      phase 3 先将每面元两个交换参数从 coupling 展开到每态每侧的 I[4..5]
 //      （随后主机做长波辐射度 Jacobi 迭代，得到入射辐照度 H）
 //   2. phase 0：用入射 H 计算净辐射、显热、潜热、储热/导热、光伏等通量及其对温度的斜率，
 //      并统计残差（最大值、能量不闭合面元数）
-//   3. phase 1：用 phase 0 写出的通量做牛顿更新温度（单步限幅 ±5 K，松弛 pc.relax）
+//   3. phase 1/4：根据 phase 0 的通量更新温度；phase 4 还将更新前的显热写回 coupling
 // 数据流：主机上传 P（面元参数）、I（每状态每侧输入）→ 本着色器写 T（温度）、F（通量）、stats、
 //   optics → radiosity.comp/incident.comp 求长波入射 H → 回到本着色器 phase 0。
 // 约定：面元 f 的两侧 side = 2f、2f+1；状态 state 0 = 日照部分、1 = 阴影部分；
 //   T[state*surfaces + side]；物体（f < pc.objects，含叶片、墙、水、船体）只有一个温度，两侧共用，
-//   非物体为地面面元，两侧分别有温度；I/F 每（状态,侧）12 个 float。
+//   地面逐侧计算，但被标记为土壤背面的侧不计通量，更新后复制上侧温度；I/F 每（状态,侧）12 个 float。
 //   P[32]：[0] 植被、[1] 光伏、[2] 热容、[3] 对流尺度、[4..6] 光伏 η25/γ/双面系数、[7] 表面阻力、
-//   [8] 土壤干燥标志、[9] 土壤温度方法、[10..26] 叶片生化参数、[27] 地面土壤侧标记（1+局部侧号）、
-//   [28] 模式（物体：0 薄壳/1 水体混合层/2 墙板；地面：1 中性/2 MOST）、[29] 水体蒸发系数或墙外侧、
+//   [8] 本核未使用、[9] 土壤温度方法、[10..26] 叶片生化参数、[27] 地面土壤侧标记（1+局部侧号）、
+//   [28] 物体模式（0 薄壳/1 水体混合层/2 墙板）、[29] 水体蒸发系数或墙外侧、
 //   [30][31] 水下船体总导度与参考温度；非叶物体 [23] 热源 (W m-2)、[24] 净辐射系数。
-//   城市街谷显热（control.urbanAerodynamics）：墙 P[30] = −1、P[31] = 1（导度 pc.canyonSurface，参考 pc.canyonAir）；
-//   屋顶 P[30] = −1 − 导度、P[31] = 0（参考 pc.air）；道路（地面）P[29] = 1（导度 pc.canyonSurface，阻抗 ρ·cp/导度，
-//   参考 pc.canyonAir）；街谷内的叶片与树下地面 P[31] = −1（显热参考 pc.canyonAir）。
-//   pc.canyonAir、pc.canyonSurface 由主机每次耦合迭代更新，不开启时不读取。
+//   城市墙与屋面 P[30] < 0，均使用 DOE-2 换热；P[31] > 0.5 的墙面以 pc.canyonAir 为参考，屋面以 pc.air 为参考。
+//   道路 P[29] > 0.5，阻力为 ρ·cp/pc.canyonSurface；道路以及 P[31] < −0.5 的叶片、树下地面参考街谷气温。
 //   I[12]：[0] 上步温度、[1] 吸收短波、[2] 吸收 PAR 光量子、[3] 入射短波、[4] 叶阻力 rb、[5] 土壤阻力、
 //   [6] 冠层相对深度、[7][8] 土壤/墙导热斜率与偏移、[9][10] 反射/透射率、[11] 日照比例 w。
 //   F[12]：[0] 净辐射、[1] 显热、[2] 显热斜率、[3] 潜热、[4] 潜热斜率、[5] 储热/导热、[6] 其斜率、
 //   [7] 光伏功率、[8] 其斜率、[9] 叶片温度步长、[10] 气孔失配、[11] 叶：rs；非叶：热源。
 //   stats：[0] 最大 |残差|、[1] 最大 |残差|/响应、[2] 最大气孔失配、[3] 最大叶残差、
-//   [4] 最大温度步长、[5] 错误标志（bit0 非有限值，bit1 生理目标无效）、[6] 能量不闭合面元数。
-// 注意：能量闭合判据为 |残差| < 2 W m-2；叶片 F[9] 直接给出温度步长而不是由残差/响应求得。
-// 2026-12-08 公式统一（规范 §1.7、§1.19、§1.3、§1.14）：非叶物体 I[4] = 面心局地风 V（水面为 ρcp/ra_water）、
-//   I[5] = 换热面倾角余弦 cosΣ、P[10] = DOE-2 粗糙度系数 R_f、P[3] = 材质对流乘数；城市屋面 P[30] = −1、P[31] = 0；
-//   地面 P[8]（干土标志）与 P[28]（自由对流模式）不再使用；pc.reserved（风速）不再使用；pc.canyonSurface 为路面系数。
+//   [4] 最大温度步长、[5] 错误标志（bit0 非有限值，bit1 生理目标无效）、[6] |残差| ≥ 2 W m-2 的面元数、
+//   [7] 等效温差 > 0.5 K 的面元数、[8] 紧凑耦合接口标识 EBC1。两种违规数均按面元去重。
+// 非叶物体复用 I[4] 存面心局地风速（水面为 ρcp/ra_water），I[5] 存换热面倾角余弦，P[10] 为 DOE-2 粗糙度系数。
 // ==========================================================================
 
 #version 460
@@ -53,32 +50,37 @@ layout(std430,binding=6) buffer Statistics { uint stats[]; };
 layout(std430,binding=7) buffer Coupling { float coupling[]; };
 // 推送常量：facets 面元数；objects 物体（叶/墙/水等）面元数，其余为地面；method 气孔模型
 // （0 Collatz，其它 Farquhar）；phase 阶段；air 气温 K；rho 空气密度；pressure 气压 hPa；
-// vapor 水汽压 hPa；dt 时间步 s；co2 ppm；relax 温度松弛因子；reserved 实际存放风速 m/s；
-// canyonAir 街谷空气温度 K、canyonSurface 街谷墙/路面换热系数 W m-2 K-1（城市街谷显热）。
+// vapor 水汽压 hPa；dt 时间步 s；co2 ppm；relax 温度松弛因子；reserved 本核不读取；
+// canyonAir 街谷空气温度 K、canyonSurface 道路换热系数 W m-2 K-1。
 layout(push_constant) uniform EnergyPush {
     uint facets,objects,method,phase;
     float air,rho,pressure,vapor,dt,co2,relax,reserved,canyonAir,canyonSurface;
 } pc;
 // Stefan–Boltzmann 常数（W m-2 K-4）；energy_math.glsl 依赖 SIGMA、P、pc。
 #include "../facet_thermal_shared.h"
+#define STREAM_BUDGET_FP64 1
+#include "../physical_budget.h"
 const float SIGMA=kStefanBoltzmann;
-// 2026-11-28 stream-engine / STREAM 统一（与 src/base/physical_constants.h 一致）：cp = 1004（原 1005），
-// ε = M_H2O/M_air = 18/28.96（原 0.622），单元温度限幅 [175, 380] K（原 [220, 360]）。
+// 空气定压比热（J kg-1 K-1）、水汽与空气摩尔质量比（18/28.96）、单元温度范围（K）。
 const float CP_AIR=1004.0;
 const float VAPOR_RATIO=0.6215469613259669;
 const float T_SURFACE_MIN=175.0;
 const float T_SURFACE_MAX=380.0;
 #include "energy_math.glsl"
+float surfaceResidual(uint j, bool object, bool leaf) {
+    return streamBudgetResidual(F[j], F[j+1u], F[j+3u], F[j+5u],
+        object&&!leaf ? F[j+11u] : 0.0, object ? F[j+7u] : 0.0);
+}
 // 作用：向 stats[k] 原子累计最大值（非负 float 的位序即数值序）；
 //   v 非有限则置错误标志 stats[5] bit0（主机会报错）。
 void maximum(uint k,float v) { if(isnan(v)||isinf(v)) atomicOr(stats[5],1u); else atomicMax(stats[k],floatBitsToUint(max(0.0,v))); }
-// 入口：一线程处理一个面元的全部（状态, 侧）。副作用：写 optics/T/F/stats。
+// 入口：每线程负责一个面元的全部状态和侧；由 phase 选择更新光学量、通量、温度或耦合缓冲。
 void main() {
     uint f=(gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x);
     if(f>=pc.facets) return;
     if(f==0u) stats[8]=0x45424331u; // EBC1: compact coupling ABI
     // 步骤 1：定位面元：s0 = 第 0 侧编号，p = P 偏移，object = 物体面元，
-    //   leaf = 植被叶片（P[0]>0.5）；faces 为能量平衡中参与长波发射的面数（用于响应系数）。
+    //   leaf = 植被叶片（P[0]>0.5）；faces 为发射面数乘以 4，对应 T⁴ 求导的系数。
     uint s0=2u*f,p=f*32u,surfaces=2u*pc.facets;
     bool object=f<pc.objects,leaf=object&&P[p]>0.5;
     // Faces whose emission enters the balance: both of a thin facet, the outdoor face of a wall slab.
@@ -99,7 +101,7 @@ void main() {
         }
         return;
     }
-    // 步骤 2：对日照(0)与阴影(1)两个状态循环；index 为该状态下第 0 侧在 T/I/F 中的位置。
+    // 步骤 2：遍历日照(0)和阴影(1)；index 为首侧的 T 下标，I/F 的偏移为 12*index。
     bool energyViolation=false;
     // 等效温度残差超过 0.5 K（与 energyphysics.h 的 facetEnergyMaxEquivalentK 相同）：按面元计数，
     // 收敛判据要求这类面元少于 0.1 %（分位数），最大值只进诊断（2026-12-05）。
@@ -116,9 +118,9 @@ void main() {
             }
             for(uint side=0u;side<(object?1u:2u);++side) {
                 uint k=index+side,j=k*12u; float temp=T[k],e=clamp(1.0-I[j+9u]-I[j+10u],0.0,1.0);
-                float residual=F[j]-F[j+1u]-F[j+3u]-F[j+5u]-(object?F[j+7u]:0.0)+(object&&!leaf?F[j+11u]:0.0);
+                float residual=surfaceResidual(j,object,leaf);
                 float response=facetRadiativeResponse(faces,e,temp)+F[j+2u]+F[j+4u]+F[j+6u]+(object?F[j+8u]:0.0);
-                // 阻尼牛顿：先限幅步长再限幅温度；松弛因子 pc.relax 只作用于非叶面元。
+                // 非叶先限幅步长和温度再松弛；叶片直接使用 phase 0 已松弛的 F[9]。
                 float candidate=clamp(temp+clamp(residual/max(1.0,response),-5.0,5.0),T_SURFACE_MIN,T_SURFACE_MAX);
                 float next=temp+(leaf?F[j+9u]:pc.relax*(candidate-temp));
                 maximum(4u,abs(next-temp)); T[k]=next; if(object) T[k+1u]=next;
@@ -170,7 +172,8 @@ void main() {
             else if(water) { conductance=P[p+3u]*I[b+4u]; sensibleSlope=conductance; }
             else {
                 float slopeDoe2;
-                conductance=P[p+3u]*doe2Exchange(temp-reference,I[b+5u],I[b+4u],P[p+10u],wall?1:2,slopeDoe2);
+                // 2026-12-08 参数统一：沿用主机已有的城市屋面标记，勿把所有朝上物体判为屋顶。
+                conductance=P[p+3u]*doe2Exchange(temp-reference,I[b+5u],I[b+4u],P[p+10u],wall?1:2,urban&&!urbanWall,slopeDoe2);
                 sensibleSlope=P[p+3u]*slopeDoe2;
             }
             // 显热 h = 导度 × (温度 − 参考温度)；储热 = 热容/dt × (T − 上步 T)，墙板用导热斜率与偏移。
@@ -224,7 +227,7 @@ void main() {
                 F[j+5u]=storage;F[j+6u]=ss;F[j+7u]=power;F[j+8u]=ps;F[j+9u]=step;F[j+10u]=mismatch;F[j+11u]=leaf?stomatal:source; // leaf: slot 11 reports r_s for the CPU audit (the leaf heat source is 0)
             }
         } else {
-            // 步骤 5：地面面元（非物体）：每侧各算净辐射、显热（含自由对流修正）、潜热与储热。
+            // 步骤 5：地面逐侧计算通量；显热与潜热共用道路或土壤空气动力阻力。
             for(uint side=0u;side<2u;++side) {
                 // Back side of a ground facet: no fluxes (zeroed above).
                 if(P[p+27u]>0.5&&side==uint(P[p+27u]+0.5)-1u) continue;
@@ -248,7 +251,7 @@ void main() {
         // 步骤 6：重新计算残差与响应，更新统计量（用同一公式与 phase 1 一致）。
         for(uint side=0u;side<(object?1u:2u);++side) {
             uint k=index+side,j=k*12u;float temp=T[k],e=clamp(1.0-I[j+9u]-I[j+10u],0.0,1.0);
-            float residual=F[j]-F[j+1u]-F[j+3u]-F[j+5u]-(object?F[j+7u]:0.0)+(object&&!leaf?F[j+11u]:0.0);
+            float residual=surfaceResidual(j,object,leaf);
             float response=facetRadiativeResponse(faces,e,temp)+F[j+2u]+F[j+4u]+F[j+6u]+(object?F[j+8u]:0.0);
             // 统计：最大残差、最大“残差/响应”（等效温度偏差 K）、能量不闭合判据 |残差| ≥ 2 W m-2。
             maximum(0u,abs(residual));maximum(1u,abs(residual)/max(1.0,response));

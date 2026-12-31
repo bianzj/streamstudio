@@ -10,6 +10,7 @@
 using namespace stream;
 using Clock = std::chrono::steady_clock;
 
+// 改变太阳角与叶面积指数，分段计时并按像元时次输出平均微秒数；辐射构建已包含几何计算。
 int main()
 {
     const int n = 2000;

@@ -18,10 +18,13 @@
 #include <sstream>
 #include <string>
 
+// 对照程序共享记录格式，但每次运行独立保存统计。
 namespace stream_check {
 
+// 按字段名称累积样本序列指纹，支持关闭、记录和复核三种模式。
 class Reference {
 public:
+    // 从环境变量确定模式和路径，只有复核模式会在启动时读取参考文件。
     explicit Reference(const char* program)
     {
         const char* mode = std::getenv("STREAM_CHECK_REFERENCE");
@@ -32,7 +35,9 @@ public:
         if (mode_ == Mode::Verify) load();
     }
 
+    // 记录和复核都需要采集输出，关闭时可跳过。
     bool active() const { return mode_ != Mode::Off; }
+    // 仅复核模式需要以已经保存的记录为基准。
     bool verifying() const { return mode_ == Mode::Verify; }
     // 记录时用命令行的样本数；核对时用文件里的样本数（两次运行的输入序列必须相同）。
     int samples(int requested)
@@ -42,6 +47,7 @@ public:
         return requested;
     }
 
+    // 先统一 NaN 位型，再按低字节到高字节的固定顺序更新字段指纹与计数。
     void observe(const char* name, double value)
     {
         if (mode_ == Mode::Off) return;
@@ -90,11 +96,13 @@ public:
 
 private:
     enum class Mode { Off, Record, Verify };
+    // 单个字段的样本总数与顺序相关的滚动指纹。
     struct Entry {
         std::uint64_t hash = 1469598103934665603ull;
         std::uint64_t count = 0;
     };
 
+    // 读取参考样本数及各字段的计数和指纹，供结束时比对。
     void load()
     {
         std::ifstream in(path_);

@@ -103,7 +103,7 @@ void main()
     //---------------------------------------------------
     float alpha_toSolar = voxelDirs[bufferId0].solar; 
     // 步骤 3（旧实现）：遍历 TIR 波段；带宽由相邻波长差得到，
-    // rad = Rli · atomConds.direct · 0.001 · 带宽（0.001 的单位换算待核对），再乘吸收率。
+    // 以下为清零并返回之后的旧计算路径，不参与当前长波收支。
     for(int kband = NUM_VNIR; kband < NUM_BAND; kband++)
     {
         // solar direct radiance: lightSet.Rin*atomCondss[kband].direct*0.001

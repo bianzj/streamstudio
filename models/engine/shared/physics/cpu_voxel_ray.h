@@ -1,3 +1,5 @@
+// CPU 体元求交接口；射线使用索引坐标，命中与离开时刻均为射线参数而非物理距离。
+
 #pragma once
 
 #include "../../thirdparty/histream/src/NanoVDB.h"

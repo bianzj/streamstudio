@@ -38,6 +38,7 @@ struct ThermalMaterial {
     double volumetricCapacity = 1.298e6;  // J m-3 K-1
     bool fixedBottom = false;
     double bottomTemperature = std::numeric_limits<double>::quiet_NaN();  // K
+    // 由导热率与体积热容的乘积开方得到介质热惯量。
     double inertia() const { return std::sqrt(conductivity * volumetricCapacity); }
 };
 

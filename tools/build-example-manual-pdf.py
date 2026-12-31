@@ -113,7 +113,7 @@ def parse_obj(path: Path):
 
 
 # 作用：对点做“绕 Y 轴旋转（度）→ 缩放 → 平移”，坐标系为 Y 向上（与示例位置文件的
-# 缩放/旋转字段对应，待核对）。
+# 第 4、5 列缩放和旋转对应；正角度在 XZ 平面内从 +X 转向 +Z）。
 def transform_point(point, scale=1.0, rotation=0.0, translation=(0.0, 0.0, 0.0)):
     x, y, z = point
     angle = math.radians(rotation)
@@ -176,6 +176,7 @@ def render_obj_preview(
     center = ((min_x + max_x) / 2, min_y, (min_z + max_z) / 2)
     yaw, elevation = math.radians(38), math.radians(24)
 
+    # 将相对场景中心的空间点变换到相机平面，保留深度用于排序。
     def project(point):
         x, y, z = point[0] - center[0], point[1] - center[1], point[2] - center[2]
         u = x * math.cos(yaw) - z * math.sin(yaw)
@@ -196,6 +197,7 @@ def render_obj_preview(
     ) * 0.92
     center_u, center_v = (min_u + max_u) / 2, (min_v + max_v) / 2
 
+    # 将相机平面坐标缩放到图像中心，翻转纵轴并保留深度。
     def screen(point):
         u, v, depth = project(point)
         return (
@@ -266,9 +268,11 @@ def render_carbon_chart(destination: Path):
     left, top, right, bottom = 115, 76, width - 54, height - 100
     minimum, maximum = -2.0, 24.0
 
+    # 把 0–24 时线性映射到图表左右边界。
     def x(value):
         return left + value / 24 * (right - left)
 
+    # 按当前数值范围映射纵坐标，较大数值显示在上方。
     def y(value):
         return bottom - (value - minimum) / (maximum - minimum) * (bottom - top)
 
@@ -308,6 +312,7 @@ def render_carbon_chart(destination: Path):
 
 # 模块：章节色带 flowable（序号方块 + 标题 + 副标题），高度固定 23 mm，宽度随可用宽度。
 class SectionBand(Flowable):
+    # 保存章节编号、标题和副标题，并固定标题带高度。
     def __init__(self, number: str, title: str, subtitle: str):
         super().__init__()
         self.number = number
@@ -315,10 +320,12 @@ class SectionBand(Flowable):
         self.subtitle = subtitle
         self.height = 23 * mm
 
+    # 占满可用宽度，向排版器报告标题带的固定高度。
     def wrap(self, avail_width, avail_height):
         self.width = avail_width
         return self.width, self.height
 
+    # 绘制标题带底色、章节编号和两级文本。
     def draw(self):
         self.canv.setFillColor(PALE_BLUE)
         self.canv.roundRect(0, 0, self.width, self.height, 4 * mm, stroke=0, fill=1)
@@ -409,10 +416,12 @@ def P(text, style="BodyCN"):
     return Paragraph(text, styles[style])
 
 
+# 在普通段落前加入蓝色项目符号和不可断空格。
 def bullet(text):
     return P(f"<font color='#2674D9'>●</font>&nbsp;&nbsp;{text}")
 
 
+# 按列宽和表头选项组织单元格，并为各行应用统一样式。
 def data_table(rows, widths, header=True):
     prepared = []
     for row_index, row in enumerate(rows):
@@ -494,7 +503,7 @@ def compose_panel(destination: Path, material, items, columns=2):
 def main(source_docx: Path = SOURCE_DOCX):
     TMP.mkdir(parents=True, exist_ok=True)
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    # 模块：生成 9 张面板图。编号与标签的对应关系取决于 Word 文档中的图片顺序（待核对）。
+    # 生成 9 张面板图。标签按 DOCX 包内 word/media/imageN.* 的编号绑定，不按正文顺序；换源文档时需核对图片。
     material = extract_material_images(source_docx)
     overview_panel = TMP / "overview_panel.png"
     forest_scene_panel = TMP / "forest_scene_panel.png"

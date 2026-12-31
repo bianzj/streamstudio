@@ -62,11 +62,13 @@ class ComponentRetrieval(NamedTuple):
     valid: jnp.ndarray
     out_of_range: jnp.ndarray
 
+    # 从拟合结果取回分析温度。
     @property
     def temperature(self):
         return self.fit.analysis
 
 
+# 保留拟合状态、支持不足与越界标记，以及最终温度。
 class AssimilationResult(NamedTuple):
     fit: MapResult
     low_support: jnp.ndarray
@@ -108,6 +110,7 @@ def thermal_samples(wavelength_nm, lai, leaf_emissivity, soil_emissivity=None, *
     if hotspot is None:
         hotspot = s["param.class_defaults.hotspot"]
 
+    # 返回方向权重及其归一化所需总量。
     def weights(local_lai, sun, view, azimuth, leaf, soil, reference, hot):
         nodes = _exchange_st(local_lai, s)
         directional = _thermal_weights_st(nodes, local_lai, sun, view, azimuth, leaf, soil, hot, s)
@@ -130,6 +133,7 @@ def thermal_samples(wavelength_nm, lai, leaf_emissivity, soil_emissivity=None, *
         reflectivity = jnp.clip(1.0 - jnp.sum(directional, axis=-1), reflect_min, reflect_max)
         valid = angle_ok
     else:
+        # 在末尾增加一维，供多分量观测广播。
         def axis(values):
             return jnp.asarray(values)[..., None]
 
@@ -163,6 +167,7 @@ def thermal_samples(wavelength_nm, lai, leaf_emissivity, soil_emissivity=None, *
                                               jnp.asarray(is_lst, dtype=bool), valid & valid_wavelength))
 
 
+# 按采样波长广播观测参数，四个温度分量独占末轴。
 def _broadcast_samples(samples):
     weights = jnp.asarray(samples.weights)
     if weights.shape[-1:] != (4,):
@@ -241,9 +246,11 @@ def retrieve_lst(samples: ThermalSamples, observations, *, sigma=None, mask=True
     mean = jnp.sum(jnp.where(used, y, 0.0)) / jnp.maximum(count, 1)
     start = jnp.where(count > 0, mean, (lo + hi) / 2.0)
 
+    # 把同一温度赋给四个分量并预测热辐射。
     def forward(temp):
         return _thermal_prediction(jnp.broadcast_to(temp, (4,)), rows, s).astype(dtype)
 
+    # 从热观测构造残差、信息量、得分和有效标志。
     def equation(temp):
         model, slope = jax.jvp(forward, (temp,), (jnp.ones_like(temp),))
         model_safe = jnp.where(used & jnp.isfinite(model), model, s["const.kelvin"])
@@ -259,9 +266,11 @@ def retrieve_lst(samples: ThermalSamples, observations, *, sigma=None, mask=True
         good = (count > 0) & (information > 0.0) & jnp.isfinite(information) & jnp.isfinite(score)
         return residual, information, score, good
 
+    # 仅当求解仍有效且未闭合时继续迭代。
     def step(_, state):
         temperature, count, closed, valid = state
 
+        # 更新温度与次数，并以增量和有效性判定收敛。
         def advance():
             _, information, score, good = equation(temperature)
             delta = score / jnp.where(good, information, 1.0)
@@ -290,6 +299,7 @@ def component_operator(samples: ThermalSamples, *, variant="st", settings=None) 
     b = _broadcast_samples(samples)
     rows = jax.tree.map(lambda value: value.reshape(-1), b._replace(weights=None))._replace(weights=b.weights.reshape(-1, 4))
     quantities = tuple(Quantity(f"thermal[{k}]", "K") for k in range(rows.wavelength_nm.size))
+    # 把四分量温度映射为所选热观测。
     def predict(temperature):
         return _thermal_prediction(temperature, rows, s)
 
@@ -373,6 +383,7 @@ def energy_operator(schedule, surface, forcing, light, tables, leaf_optics, obse
     if history == "frozen":
         count = len(schedule.times)
 
+        # 只对匹配时间轴的一维输入截取末节点，并保留时间维。
         def last_node(values):
             array = jnp.asarray(values)
             return array[-1:] if array.shape == (count,) else values
@@ -395,6 +406,7 @@ def energy_operator(schedule, surface, forcing, light, tables, leaf_optics, obse
     quantities = tuple(Quantity(f"{channel}[{i}]", "1" if channel == "reflectance" else "K")
                        for channel in channels for i in range(counts[channel]))
 
+    # 带历史初态调用像元正向模型，评价候选参数。
     def predict_state(control):
         moisture, vcmax, lai = control
         candidate = surface._replace(soil_moisture=moisture, lai=lai, leaf=surface.leaf._replace(vcmax25=vcmax))
@@ -402,6 +414,7 @@ def energy_operator(schedule, surface, forcing, light, tables, leaf_optics, obse
                               initial_state=history_state, mode="exact", frozen=linearization == "native_frozen",
                               settings=s, **forward_options)
 
+    # 屏蔽不可用的正向输出，以 NaN 表示无效预测。
     def forward(control):
         prediction = predict_state(control)
         values = {"components": prediction.temperature}
@@ -461,6 +474,7 @@ def assimilation_prior(operator: ForwardOperator, background, *, optical_availab
     return AssimilationPrior(covariance, jnp.asarray(lower), jnp.asarray(upper), active)
 
 
+# 把输入的观测类型归并为热反演所用的类别。
 def _observation_kind(quantity):
     prefix = quantity.name.split("[", 1)[0]
     if prefix in ("lst", "component", "components", "reflectance"):

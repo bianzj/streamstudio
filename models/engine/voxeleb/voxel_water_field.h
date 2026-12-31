@@ -1,3 +1,5 @@
+// VoxelEB 逐列水量接口：在能量迭代前后各交换一次水热反馈，并向 CPU 断点提供持久状态。
+
 #pragma once
 
 // 2026-12-15：逐体元土壤水柱（VoxelEB）。每个地面土壤体元柱 (x,z) 一根三层水柱，逐节点更新；
@@ -43,7 +45,9 @@ public:
     VoxelWaterField(const CpuWaterInput& input, const FileIO& file, const VoxelebIO& scene, std::string backend,
                     const std::vector<float>* prescribedSurface = nullptr);
 
+    // 返回实际参与水量计算的水平列数，而非体元总数。
     std::size_t columnCount() const { return m_columns.size(); }
+    // 只读访问构造水柱时保存的配置和供水脉冲。
     const CpuWaterInput& input() const { return m_input; }
 
     // 节点开始（EB 迭代之外调用一次）：冠层截留 → 逐柱入渗/排水（routing 时按高程从高到低，上游地表径流作为本节点
@@ -55,6 +59,7 @@ public:
     //   返回光谱表内容是否有改动（GPU 需重传光谱缓冲；CPU 需刷新派生量）。
     bool updateOptics(const FileIO& file, VoxelebIO& scene, double meanSurface,
                       water_optics::SoilSpectrumVariants* variants);
+    // 反映本次是否实际使用逐列变体，而非仅检查配置请求。
     bool perColumnSpectra() const { return m_spectrumPerColumn; }
 
     // CPU：逐体元材质。土壤体元取本柱表层含水量的 rss / 导热 / 热容（soilAtMoisture，常数方法保持常数）、蒸发上限与
@@ -67,7 +72,7 @@ public:
     float voxelWaterLimit(std::size_t voxel) const;  // 土壤：蒸发上限；叶片：蒸腾上限（kg m-2 s-1，每单面）；其余 -1
     float voxelRootStress(std::size_t voxel) const;  // 叶片：本柱根系胁迫；其余 -1
     int voxelSpectralRow(std::size_t voxel) const;   // 2026-12-15：土壤体元的光谱变体行；-1 用网格光谱
-    // 2026-12-15：自由水面比例。土壤体元：fill-spill 时本柱有积水为 1、否则 0（着色器令 rss = 0）；叶片：wetCanopy =
+    // 自由水面比例。土壤体元：fill-spill 时求解时刻积水达到 0.01 mm 为 1、否则 0；叶片：wetCanopy =
     //   deardorff 时为 fwet = (S/Smax)^(2/3)；未启用为 -1（逐位不变）。
     float voxelWetFraction(std::size_t voxel) const;
     float voxelWetLimit(std::size_t voxel) const;    // 2026-12-15：叶片湿叶部分供水上限（kg m-2 s-1，每单面）；其余 -1
@@ -82,15 +87,23 @@ public:
 
     // 断点：逐柱持久状态（每柱三个 double）与 2026-12-15 新增的冠层截留量、待入流地表水（mm）。
     std::vector<WaterColumnState>& states() { return m_state; }
+    // 供断点保存读取各柱的三层体积含水量。
     const std::vector<WaterColumnState>& states() const { return m_state; }
+    // 恢复断点时写入逐柱冠层截留水深（mm）。
     std::vector<double>& canopyStorage() { return m_canopy; }
+    // 恢复下一节点尚待接收的逐柱地表来水（mm）。
     std::vector<double>& pendingRunOn() { return m_pending; }
+    // 只读取得冠层截留库，保存时与土层水量分开记录。
     const std::vector<double>& canopyStorage() const { return m_canopy; }
+    // 保存跨节点待入流量，不与当前积水合并。
     const std::vector<double>& pendingRunOn() const { return m_pending; }
     // 2026-12-15：断点 v5 新增：地表积水深（mm）与 Green–Ampt 事件累计入渗（mm）。
     std::vector<double>& pond() { return m_pond; }
+    // 恢复 Green–Ampt 当前降雨事件的逐柱累计入渗量。
     std::vector<double>& cumulativeInfiltration() { return m_cumulative; }
+    // 只读取得节点末积水深度，包含仍在漫流的水量。
     const std::vector<double>& pond() const { return m_pond; }
+    // 只读取得累计入渗量，供续算保留湿润锋历史。
     const std::vector<double>& cumulativeInfiltration() const { return m_cumulative; }
 
 private:
@@ -114,16 +127,22 @@ private:
     // 2026-12-15：地表漫流（overlandFlow = kinematic）：节点内显式子步 Manning 漫流与 Green–Ampt 入渗交替，写 m_step、m_pond、
     //   地表水收支与漫流诊断。子步超过上限时不改任何状态、返回 false（调用方降级为 instant 并标注）。
     bool overlandKinematic(const std::array<double, 2>& pulse, double stepSeconds);
+    // 启用 routing 时才按列间连通关系转移水量。
     bool routing() const { return m_input.options.lateralFlow == LateralFlowMethod::routing; }
+    // 检查是否用容量桶表示冠层截留库。
     bool bucket() const { return m_input.options.interception == InterceptionMethod::bucket; }
+    // 仅 fill-spill 方案维护洼地蓄水与溢流。
     bool ponding() const { return m_input.options.ponding == PondingMethod::fillSpill; }
+    // 运动波漫流要求同时启用侧向汇流和积水模拟。
     bool kinematic() const {  // 2026-12-15
         return m_input.options.overlandFlow == OverlandFlowMethod::kinematic && routing() && ponding();
     }
+    // Deardorff 湿叶蒸发依赖冠层截留库，单独选择不足以启用。
     bool deardorff() const { return m_input.options.wetCanopy == WetCanopyMethod::deardorff && bucket(); }
     // 2026-12-15：求解时刻有自由水面（积水 ≥ 0.01 mm）的列按自由水面蒸发（rss = 0）；更薄的积水（舍入残量、
     //   露水超渗的薄膜）只计入蒸发上限，不改表面阻抗。0.01 mm 约为半小时潜在蒸发的 1/20。
     static constexpr double kFreeWaterMm = 0.01;
+    // 用求解时刻而非节点末积水判断是否按自由水面蒸发。
     bool freeWater(std::size_t k) const { return ponding() && m_pondAtSolve[k] >= kFreeWaterMm; }
 
     CpuWaterInput m_input;
@@ -132,7 +151,7 @@ private:
     std::vector<int> m_column;          // 逐体元：所属柱，-1 不参与
     std::vector<unsigned char> m_kind;  // 逐体元：1 土壤，2 叶片
     std::vector<double> m_weight;       // 逐体元：土壤 1（一个柱足迹），叶片 LAD·scale
-    std::vector<int> m_meshSpectral;    // 2026-12-15：逐体元网格光谱行（土壤体元），判断是否背景 BSM 光谱
+    std::vector<int> m_meshSpectral;    // 各土壤体元的网格原谱行，非土壤为 -1
     std::vector<WaterColumnState> m_state;
     std::vector<WaterColumnStep> m_step;
     std::vector<float> m_evaporationLimit, m_transpirationLimit;
@@ -149,8 +168,7 @@ private:
     std::vector<double> m_canopy;       // 截留量（mm，持久状态）
     std::vector<double> m_canopyBefore, m_canopyAfterRain, m_interceptedRain, m_interceptedIrrigation;
     // 2026-12-15：逐列土壤光谱。
-    std::vector<int> m_columnRow;
-    int m_spectrumBase{-1};
+    std::vector<int> m_voxelRow; // 同一柱可有多个土壤网格，各自按绑定 BSM 取变体。
     bool m_spectrumPerColumn{}, m_spectrumWarned{};
     std::string m_spectrumNote{"field-mean"};
     std::vector<double> m_upstream;     // 2026-12-15：本节点 begin 时上游柱流入的地表径流（mm）

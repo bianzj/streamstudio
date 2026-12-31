@@ -34,6 +34,7 @@ from hsml.inversion import Problem, laplace, map_estimate, refine_with_engine
 VARIANTS = ("none", "diag_test", "diag_cv", "full_cv")
 
 
+# 优先复用校验通过的交叉验证残差；需重算时检查训练输入和筛选条件。
 def cv_covariance(model_dir: Path, meta: dict, train_files: list[str],
                   include_unconverged: bool) -> tuple[np.ndarray, np.ndarray]:
     names = meta["names"]
@@ -56,6 +57,7 @@ def cv_covariance(model_dir: Path, meta: dict, train_files: list[str],
     return res, S.model_error_covariance(res)
 
 
+# 按自由参数汇总标准化误差、覆盖率与有效试验数。
 def summarize(records: list[dict], free: list[str]) -> dict:
     out = {}
     for j, name in enumerate(free):
@@ -82,6 +84,7 @@ def summarize(records: list[dict], free: list[str]) -> dict:
     return out
 
 
+# 将本次估计与真值的偏差按后验尺度标准化，同时记录收缩程度。
 def record(prob: Problem, u_hat, lap, u_true, free_idx, free) -> dict:
     true_u = u_true[free_idx]
     return {
@@ -93,6 +96,7 @@ def record(prob: Problem, u_hat, lap, u_true, free_idx, free) -> dict:
     }
 
 
+# 遍历真值和噪声样本，比较反演误差与 Laplace 后验的覆盖表现。
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
@@ -175,6 +179,7 @@ def main() -> int:
             u_s = map_estimate(prob, prior_u)["u"]
             count = {"n": 0}
 
+            # 将当前试验的自由分量写回测试样本副本，独立编号调用原生引擎。
             def run_engine(u_free, i=i):
                 count["n"] += 1
                 u = te["u"][i].copy()

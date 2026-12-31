@@ -101,7 +101,7 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelebIO> &modelio)
             {VoxelEBStage::updateTp,    baseDirectory + "/shader/voxeleb/updateTp.comp.spv"},
             {VoxelEBStage::updateL,     baseDirectory + "/shader/voxeleb/updateL.comp.spv"},
             {VoxelEBStage::aero,        baseDirectory + "/shader/voxeleb/aeresist" + most + ".comp.spv"},
-             // 植被温度方法 0 用 biochemical.comp，其余取值用 biochemical_m12.comp（方法编号含义待核对）。
+             // 光合模型枚举（unified_exchange.h）：0 走 Collatz 管线，其他值均选择 biochemical_m12 着色器。
              {VoxelEBStage::bio,         baseDirectory + (modelio->vegetationTemperatureMethod == 0
                  ? "/shader/voxeleb/biochemical.comp.spv"
                  : "/shader/voxeleb/biochemical_m12.comp.spv")},

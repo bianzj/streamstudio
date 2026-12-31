@@ -41,6 +41,7 @@ struct CanopyStructure {
     double rowWidth = 0.5, rowBlank = 0.5, rowHeight = 1.0, rowAzimuth = 0.0;
     double crownDensity = 0.02, crownVertical = 3.0, crownHorizontal = 3.0, crownBase = 3.0;
 
+    // 非均匀冠层进入垄行或离散树冠求解路径。
     bool structured() const { return kind != CanopyKind::Homogeneous; }
     // 参数是否可用于计算（否则调用方回退到均质冠层）。Usable parameters; otherwise the caller falls back to homogeneous.
     bool valid() const;
@@ -69,10 +70,12 @@ void rowSoilGaps(double lai, double width, double blank, double height, double& 
 class RowHemisphere {
 public:
     void build(const CanopyStructure& structure);
+    // 检查垄行覆盖区间隙表是否已建立。
     bool ready() const { return !covered_.empty(); }
     void at(double lai, double& covered, double& opened) const;
     // 2026-12-11：GPU 成像上传整张表（pixel_imaging.comp 按同一 Catmull-Rom 规则插值）。
     const std::vector<double>& coveredTable() const { return covered_; }
+    // 提供裸露区半球间隙表的只读视图，用于上传设备。
     const std::vector<double>& openedTable() const { return opened_; }
 
 private:

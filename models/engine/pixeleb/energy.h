@@ -27,6 +27,7 @@ struct StructuredRadiation;  // shared/imaging/physics/structured_canopy.h
 // pixeleb/cone_energy.h）。返回每单位组分面积的 [光照土壤, 阴影土壤, 光照叶片, 阴影叶片] 长波吸收。
 // 用虚接口，energy.cpp 不依赖具体实现（同化的 Ad 路径不使用）。
 struct SurfaceLongwave {
+    // 允许通过长波接口指针销毁具体的辐射算子。
     virtual ~SurfaceLongwave() = default;
     virtual std::array<double, 4> absorbed(double leafEmissivity, double soilEmissivity, double sky, double tss, double tsh,
                                            double tls, double tlh) const = 0;
@@ -52,8 +53,8 @@ struct Photosynthesis {
     float temperature[5] = {0.2f, 0.3f, 288.0f, 313.0f, 328.0f};  // 2026-12-08 参数统一：281/308 → 288/313
 };
 
-// 结构：空气动力学阻抗参数。cd、cd1、cr、psicor、cssoil 为 Raupach 位移高度/粗糙度公式的系数
-//       （待核对：各符号与 SCOPE 的对应关系）；soilBoundary 为土壤边界层阻抗（s m-1）；
+// 空气动力学阻抗：cd 控制冠层项 n，cd1 参与位移高度计算，cr、cssoil 和 psicor 参与粗糙度计算。
+//       boundaryKb 非正时采用土壤边界层阻抗 soilBoundary（s m-1），公式见 pixel_energy.h；
 //       minWindSpeed、maxResistance 为风速下限与各分段阻抗上限。
 struct Aerodynamics {
     double cd = 0.2, cd1 = 20.6, cr = 0.35, psicor = 0.2, cssoil = 0.01, soilBoundary = 10.0;
@@ -107,6 +108,7 @@ struct Ground {
     // 2026-12-09 方法选项（决定 #7）：深层土柱下边界（见 ThermalMaterial）；由 pixeleb.cpp 按 soilBottomBoundary 设置。
     bool fixedBottom = false;
     double bottomTemperature = std::numeric_limits<double>::quiet_NaN();
+    // 提取土壤热物性及底边界设置，供温度剖面和地表热通量求解共用。
     ThermalMaterial material() const { return ThermalMaterial{conductivity, volumetricCapacity, fixedBottom, bottomTemperature}; }
 };
 

@@ -60,16 +60,19 @@ class StreamObservation(NamedTuple):
     optical_weights: jnp.ndarray | None = None
 
 
+# 将像元末状态、历时节点及热与光学观测组合返回。
 class StreamPrediction(NamedTuple):
     state: StreamState
     nodes: StreamNode
     thermal: ThermalObservation | None
     brf: jnp.ndarray | None
 
+    # 暴露时间推进末状态的温度分量。
     @property
     def temperature(self):
         return self.state.temperature
 
+    # 热观测未启用时不返回亮温。
     @property
     def brightness_temperature(self):
         return None if self.thermal is None else self.thermal.brightness_temperature
@@ -185,6 +188,7 @@ def stream_forward(schedule: SpinupSchedule, surface: StreamSurface, forcing: St
     return StreamPrediction(state, nodes, thermal_result, brf)
 
 
+# 仅太阳在地平线上方时保留光学反射因子。
 def _optical_brf(observation, lai, spectra, irradiance, overpass_diffuse, s):
     weights = observation.optical_weights
     if weights is None:

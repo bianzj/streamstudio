@@ -23,6 +23,7 @@
 #include <chrono>
 
 
+// 构造命令管理器；同步对象延迟到取得设备后的 create 阶段建立。
 Command::Command()
 {
 
@@ -30,7 +31,7 @@ Command::Command()
 
 
 // 作用：创建 fence 与 2 个信号量。信号量只为旧的信号量同步方案保留（提交代码已注释），当前仅用 fence。
-// 返回值恒为 false，调用方忽略（返回约定待核对）。
+// 正常完成也返回 false；Raytracing::create 忽略该值，创建错误由 vkCheck 检查。
 bool Command::create(std::shared_ptr<RaytracingIO> &raytracingio){
     // for the firest init
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -178,7 +179,7 @@ void Command::submit(std::shared_ptr<RaytracingIO> &raytracingio,
 }
 
 // 作用：记录一次光线追踪。追踪尺寸 = 图像宽 × 本块行数（dispatchRowCount > 0 时）或整幅图像高；
-// 行偏移通过推送常量 setting.imageOffsetY 传给着色器（着色器侧用法待核对）。
+// offline.rgen 将推送常量 setting.imageOffsetY 加到 gl_LaunchIDEXT.y，得到全图行号，再检查图像边界。
 // SBT 区域来自 m_sbtWrapper（useSBTWrapper）或手工构造的 raygen/miss/hit/callable 区域。
 void Command::recordCommandBuffer(const VkCommandBuffer& cmdBuf, std::shared_ptr<RaytracingIO> &raytracingio)
 {

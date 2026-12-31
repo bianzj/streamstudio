@@ -61,10 +61,12 @@ PLAUSIBLE = {"tmin": (-60, 60), "tmax": (-60, 60), "tmean": (-60, 60), "radiatio
              "rain": (0, 1000)}
 
 
+# 区分气象格式或观测问题与下游生长计算异常。
 class WeatherError(ValueError):
     pass
 
 
+# 以日期对齐逐日气温、辐射等驱动，并保存来源和补缺提示。
 @dataclass
 class DailyWeather:
     dates: list
@@ -77,11 +79,13 @@ class DailyWeather:
     notes: list = field(default_factory=list)  # [(code, message)]
     source: str = ""
 
+    # 用每日最低与最高温度的算术平均近似日均温。
     @property
     def tmean(self):
         return (self.tmin + self.tmax) / 2.0
 
 
+# 按年、月对齐林分驱动，保留可选的月均温观测。
 @dataclass
 class MonthlyWeather:
     year: np.ndarray
@@ -97,6 +101,7 @@ class MonthlyWeather:
     tmean: np.ndarray | None = None  # 月均温；缺省 (tmin + tmax) / 2
 
 
+# 去掉时间部分后尝试支持的日期格式，失败时报告原始值。
 def _parse_date(text: str) -> dt.date:
     text = text.strip().split("T")[0].split(" ")[0]
     for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y%m%d", "%Y.%m.%d", "%d/%m/%Y"):
@@ -107,6 +112,7 @@ def _parse_date(text: str) -> dt.date:
     raise WeatherError(f"无法识别的日期：{text!r}")
 
 
+# 将缺失、非法或约定的无效数值统一转为 NaN。
 def _number(text, key: str | None = None):
     try:
         value = float(str(text).strip())
@@ -121,6 +127,7 @@ def _number(text, key: str | None = None):
     return value
 
 
+# 读取可带 BOM 的气象表，返回表头、字段映射与数据行。
 def _read_table(path: Path):
     text = path.read_text(encoding="utf-8-sig")
     if "-END HEADER-" in text:  # NASA POWER 的 CSV：说明块之后才是表
@@ -190,6 +197,7 @@ def read_daily(path, latitude: float, *, since=None, until=None, min_days=10) ->
     if len(dates) > len(records):
         notes.append(("weather-missing-days", f"气象文件缺 {len(dates) - len(records)} 天（{first}–{last}），已插值补齐"))
 
+    # 提取日序列并屏蔽异常观测；整列不存在时返回 None。
     def column(key):
         if key not in columns:
             return None
@@ -268,6 +276,7 @@ def read_daily(path, latitude: float, *, since=None, until=None, min_days=10) ->
     return DailyWeather(dates, tmin, tmax, radiation, vap, wind, rain, notes, source=str(path))
 
 
+# 从月表构建按年月对齐的气象序列并保留来源路径。
 def read_monthly(path) -> MonthlyWeather:
     path = Path(path)
     header, columns, rows = _read_table(path)
@@ -292,6 +301,7 @@ def read_monthly(path) -> MonthlyWeather:
     if len(keys) > len(data):
         notes.append(("weather-missing-months", f"逐月气象缺 {len(keys) - len(data)} 个月，已插值补齐"))
 
+    # 按已排序的年月键抽取指定列，缺失月份填 NaN。
     def column(name):
         if name not in columns:
             return None
@@ -324,6 +334,7 @@ def read_monthly(path) -> MonthlyWeather:
     return MonthlyWeather(years, months, tmin, tmax, rain, radiation, frost, co2, notes, source=str(path), tmean=tmean)
 
 
+# 假设最低气温服从正态分布，以低于零度的概率乘当月天数估计霜日。
 def estimate_frost_days(tmin, years, months, sd=4.0):
     days = np.array([calendar.monthrange(int(y), int(m))[1] for y, m in zip(years, months)], dtype=float)
     z = -np.asarray(tmin, dtype=float) / sd
@@ -361,6 +372,7 @@ def to_monthly(daily: DailyWeather) -> MonthlyWeather:
                           np.array(out["radiation"]), np.array(out["frost"]), None, notes, source=daily.source)
 
 
+# 从字段映射判断输入是否采用年月分列的月表格式。
 def is_monthly_table(path) -> bool:
     _, columns, _ = _read_table(Path(path))
     return "date" not in columns and "doy" not in columns and "year" in columns and "month" in columns

@@ -27,9 +27,11 @@ namespace stream {
 
 struct UrbanBuilding {
     double length = 10.0, width = 10.0, height = 20.0, density = 0.0015, azimuth = 0.0;
+    // 根据单体底面积与建筑面密度计算屋顶覆盖比例。
     double footprint() const { return length * width * density; }
     // 参数可用：有限、非负，屋顶覆盖 < 1。高度或密度为 0 时退化为平面（街道 + 植被）。
     bool valid() const;
+    // 建筑密度或任一尺寸非正时不生成三维建筑贡献。
     bool empty() const { return !(density > 0.0) || !(height > 0.0) || !(length > 0.0) || !(width > 0.0); }
 };
 

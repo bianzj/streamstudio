@@ -130,7 +130,7 @@ void main()
 
     float absorbed = 0.0;
     float absorbedPar = 0.0;
-    // 步骤 4：逐 VNIR 波段累加吸收辐射：Rin · direct · 0.001（单位换算，待核对）· projection · 吸收率；
+    // 步骤 4：逐 VNIR 波段累加吸收辐射：Rin · direct · 0.001 · projection · 吸收率；
     // 400–700 nm 的部分再换算为光量子通量累加到 absorbedPar。
     for(int kband = 0; kband < NUM_VNIR; ++kband)
     {

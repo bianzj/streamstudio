@@ -21,6 +21,7 @@ REFLECTION = np.array([[.14, .13, .17, .26], [.08, .13, .19, .44]])
 POINT = np.array([1.31, .42, .95, 304.2, 292.4, 327., .89, 1.06])
 
 
+# 从土壤和叶层体元提取太阳可见性、短波与 PAR。
 def column_model(p, lighting, orders=0):
     lad,g,emis,ts,th,sky_lw,beam_gain,albedo_gain = p
     ids = jnp.arange(2).reshape((1,2,1))
@@ -38,6 +39,7 @@ def column_model(p, lighting, orders=0):
                                          r.diffuse_shortwave,r.direct_par,r.diffuse_par)])
 
 
+# 构造双方向柱模型的独立直散通量参照。
 def reference(p, lighting):
     # voxelrad_solar.comp: trace from the solid upper face or from the leaf
     # centre, multiplying leaf Beer transmittance for each crossed segment.
@@ -61,6 +63,7 @@ def reference(p, lighting):
     return np.stack([solar,solar,direct.sum(axis=1),diffuse.sum(axis=1),direct@photons,diffuse@photons])
 
 
+# 核对两离散方向下的体元柱通量及梯度。
 @pytest.mark.parametrize("lighting", ["shortwave","thermal"])
 def test_two_ordinate_column_fluxes_and_gradients(lighting):
     with jax.experimental.enable_x64():
@@ -76,11 +79,13 @@ def test_two_ordinate_column_fluxes_and_gradients(lighting):
         np.testing.assert_allclose(jac,fd,atol=1e-7,rtol=1e-7)
 
 
+# 测试直射路径是否在首个密叶或遮挡体处终止。
 def test_solar_ray_stops_at_first_dense_leaf_or_blocker():
     # Starting at the ground face, optical depth 10 is reached on leaving
     # the first leaf. Only a blocker at that same crossing can take priority.
     with jax.experimental.enable_x64():
         ids = jnp.zeros((1,4,1),dtype=jnp.int32)
+        # 提取柱底接收格的太阳可见比例。
         def visibility(lad, top):
             y = jnp.arange(4).reshape(ids.shape)
             scene = VoxelScene(ids, jnp.zeros(3), jnp.ones(3), lad, (y==0)|(y==top), 301., 297.)
@@ -96,12 +101,14 @@ def test_solar_ray_stops_at_first_dense_leaf_or_blocker():
         np.testing.assert_allclose(jax.grad(run)(20.,3),-.5*np.exp(-10.),atol=1e-14)
 
 
+# 核实首阶响应满足线性叠加且不依赖光谱分包方式。
 @pytest.mark.parametrize('orders', [1, 2])
 def test_scalar_first_sweep_preserves_superposition_and_spectral_packets(orders):
     ids = np.arange(2, dtype=np.int32).reshape(1, 2, 1)
     d = jnp.array([[0., 1., 0.], [0., -1., 0.]])
     optics = VoxelEBOptics(VoxelOptics(REFLECTION, TRANSMISSION), .04)
 
+    # 返回指定光源和包宽下的散射短波及 PAR。
     def run(lad, direct, diffuse, width):
         scene = VoxelScene(ids, jnp.zeros(3), 1., lad, ids == 0, 300., 295., canopy_lai=2.)
         light = VoxelEBLight(d[0], direct * jnp.asarray(BEAM), diffuse * jnp.asarray(SKY), 312.)
@@ -109,6 +116,7 @@ def test_scalar_first_sweep_preserves_superposition_and_spectral_packets(orders)
                                scattering_closure='scalar', spectral_packet_size=width).radiation
         return jnp.stack([r.diffuse_shortwave, r.diffuse_par])
 
+    # 比较联合光源计算与两次独立计算的和。
     def compare(lad):
         return run(lad, 1., 1., 3), run(lad, 1., 0., 4) + run(lad, 0., 1., 4)
 
@@ -117,6 +125,7 @@ def test_scalar_first_sweep_preserves_superposition_and_spectral_packets(orders)
         np.testing.assert_allclose(a, b, rtol=2e-5, atol=2e-5, equal_nan=False)
 
 
+# 构造重复传输所用的网格、光学和方向样本。
 def _transport_fixture():
     ids = np.array([0, 1, -1, 1], dtype=np.int32).reshape(1, 4, 1)
     scene = VoxelScene(ids, np.zeros(3), 1., 1., ids == 0, 302., 292., leaf_midplanes=ids == 1)
@@ -125,9 +134,11 @@ def _transport_fixture():
     return scene, optics, d
 
 
+# 逐层改变输入，检查缓存失效与内存上限处理。
 def test_transport_plan_invalidates_each_layer_and_honours_budget():
     scene, optics, d = _transport_fixture()
     s = load('ve')
+    # 按固定消光条件和额外选项生成计划。
     def build(**kwargs):
         return prepare_voxel_transport(scene, optics, WAVE, diffuse_directions=d, max_steps=4,
                                        fixed_extinction=True, **kwargs)
@@ -138,6 +149,7 @@ def test_transport_plan_invalidates_each_layer_and_honours_budget():
     assert build(solar_periodic_traversals=1).paths is None
     geometry = prepare_voxel_transport(scene, optics, WAVE, diffuse_directions=d, max_steps=4)
     assert build(budget_bytes=geometry.nbytes + 16).status == 'geometry'
+    # 检查给定场景及角度是否能复用计划。
     def match(scn=scene, opt=optics, angles=d, steps=4):
         return match_transport(plan, scn, opt, WAVE, angles, None, steps, s)
     assert match(scene._replace(temperature_sunlit=310.)) is plan
@@ -153,10 +165,12 @@ def test_transport_plan_invalidates_each_layer_and_honours_budget():
     assert match() is None
 
 
+# 验证缓存不冻结源项或消光参数的导数。
 @pytest.mark.parametrize('closure', ['scalar', 'directional'])
 def test_transport_plan_recomputes_sources_and_extinction_gradients(closure):
     scene, optics, d = _transport_fixture()
     plan = prepare_voxel_transport(scene, optics, WAVE, diffuse_directions=d, fixed_extinction=True)
+    # 同时收集漫射长波、漫射短波和直射短波。
     def compute(x, table, vary_lad):
         grid = scene._replace(lad=x if vary_lad else scene.lad, temperature_sunlit=295. + x)
         light = VoxelEBLight(jnp.array([.2*x, 1., 0.]), BEAM*x, SKY, 310.+x)
@@ -166,6 +180,7 @@ def test_transport_plan_recomputes_sources_and_extinction_gradients(closure):
                                scattering_closure=closure, transport=table)
         return jnp.stack((r.diffuse_longwave, r.diffuse_shortwave, r.direct_shortwave))
     for vary in (False, True):
+        # 用单位方向的 JVP 比较有无传输表时的结果。
         def evaluate(x, table):
             return jax.jvp(lambda v: compute(v, table, vary), (x,), (jnp.ones_like(x),))
         f = jax.jit(evaluate)
@@ -175,11 +190,13 @@ def test_transport_plan_recomputes_sources_and_extinction_gradients(closure):
             np.testing.assert_allclose(actual, expected, rtol=3e-5, atol=2e-4, equal_nan=False)
 
 
+# 检查动态拓扑和反向求导时的计划复用与回退。
 def test_rt_transport_plan_reverse_gradient_and_dynamic_topology():
     scene, optics, d = _transport_fixture()
     opt = optics.shortwave
     plan = prepare_voxel_transport(scene, opt, WAVE, diffuse_directions=d, fixed_extinction=True)
     light = VoxelIllumination(d[0], BEAM, SKY)
+    # 在给定网格及计划下提取两阶散射结果。
     def flux(lad, table, ids=None):
         grid = scene._replace(lad=lad, material_id=scene.material_id if ids is None else ids)
         return voxel_radiation(grid, opt, light, WAVE, diffuse_directions=d,
@@ -218,6 +235,7 @@ def scattered_reference(p, orders):
     return np.stack([absorption.sum(axis=1),absorption@photons])
 
 
+# 按阶次核对定向散射与双流着色器参照。
 @pytest.mark.parametrize("orders", [1,3])
 def test_directional_scattering_orders_against_two_stream_shader(orders):
     with jax.experimental.enable_x64():
@@ -230,6 +248,7 @@ def test_directional_scattering_orders_against_two_stream_shader(orders):
         np.testing.assert_allclose(jac,fd,atol=1e-7,rtol=1e-7)
 
 
+# 从原生方向表解析三元向量。
 def native_ordinates():
     path = Path(__file__).resolve().parents[4] / "models/engine/shared/shader/histream/global.glsl"
     block = path.read_text(encoding="utf-8").split("const vec3 DIFFUSE_DIRECTIONS[64] = {")[1].split("};")[0]
@@ -251,6 +270,7 @@ def cross_voxels(origin, direction, ids):
         yield tuple(centre),stop-start
 
 
+# 比较三维网格中的斜射透过与漫射交换。
 def test_oblique_solar_and_diffuse_exchange_on_3d_grid():
     ids = np.full((3,3,3),-1)
     ids[:,0,:] = 0
@@ -262,7 +282,9 @@ def test_oblique_solar_and_diffuse_exchange_on_3d_grid():
     sun = np.array([.32,.94,-.13])
     sun /= np.linalg.norm(sun)
 
+    # 用太阳方向和加权上半球方向求透过率参照。
     def native(leaf, projection):
+        # 由沿途光学厚度计算指数透过率。
         def gap(d):
             depth = 0.
             for cell,length in cross_voxels(position,d,ids):
@@ -275,6 +297,7 @@ def test_oblique_solar_and_diffuse_exchange_on_3d_grid():
         weights = up[:,1]/sum(up[:,1])
         return np.array([gap(sun),sum(w*gap(d/np.linalg.norm(d)) for w,d in zip(weights,up))])
 
+    # 用接收体元的日照份额和归一化散射量检验传输。
     def model(params):
         leaf,g = params
         scene = VoxelScene(jnp.asarray(ids),0.,1.,leaf*density,ids==0,301.,297.)

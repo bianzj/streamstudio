@@ -1,3 +1,5 @@
+// VoxelEB CPU 入口与土壤像元采样规则：准备和运行分离，观测命中只记录有效体元。
+
 #pragma once
 
 #include "../raytracing/cpu_ray_sampling.h"
@@ -14,6 +16,7 @@ namespace histream::mw3d { struct VoxelTempState; }
 
 namespace histream::voxeleb {
 
+// 在进入逐节点求解前完成输入约束检查与场景准备。
 void prepareCpuSoilScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& scene, Geometry& geometry);
 // finalTemps（可空）：返回最后一个节点的逐体元受光/阴影温度与受光比例（与 GPU downloadVoxelState 同一含义），
 // 供体元主动传感器（毫米波水体介电）使用。2026-12-15：原 CPU 后端给主动传感器传空温度，与 GPU 后端口径不一致。
@@ -32,10 +35,12 @@ template<class Trace>
 void sampleSoilPixel(std::uint32_t pixel, int samples, bool uniform, Trace trace, std::vector<int>& hits)
 {
     hits.clear();
+    // 追踪一个像内样点，仅追加非负命中索引。
     const auto add = [&](float u, float v) {
         const int index = trace(u, v);
         if (index >= 0) hits.push_back(index);
     };
+    // 有效命中数须严格超过样本数的千分之一。
     const auto covered = [&](std::size_t count) { return hits.size() > 1.0e-3 * count; };
     add(0.5f, 0.5f);
     // Without local forcing all valid hits give exactly the same radiance.

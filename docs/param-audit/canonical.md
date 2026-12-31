@@ -1,6 +1,6 @@
 # StreamStudio 统一参数表（2026-12-08，用户规则：同一个变量在各模块、各语言里必须用同一个参数值）
 
-仓库：C:\work\streamstudio（无 git 命令）。所有改动只把"同一变量的不同取值"统一到下表；不改模型公式。
+适用范围：新建工程、缺字段补全与引擎直接读取。以下是缺省值，不覆盖用户显式参数或具体材料属性。旧工程迁移另行处理。
 代码里的数值尽量引用单一定义（C++：models/engine/shared/physics/physical_constants.h 或 shared/imaging/physics/constants.h；
 Python：stream-jax settings/defaults.toml 或包内一个常量；JS：一个常量）；改动处加 `2026-12-08 参数统一` 注释。
 
@@ -26,7 +26,7 @@ Python：stream-jax settings/defaults.toml 或包内一个常量；JS：一个�
 | 光合回退值（缺字段时）Vcmax25 / Ball-Berry m / 暗呼吸比 / 温度参数 / 温度修正 Tcor | 60 / 8 / 0.015 / [0.2, 0.3, 288, 313, 328] / 开（true、1） |
 | 大气 CO₂ / O₂ | 380 ppm / 209 ‰（classes.json atmosphere.co2 / o2；生长模块也用 380，能读 classes.json 就读） |
 | 气象参考高度 | 15 m |
-| 城市墙体缺省（厚度 / 导热率 / 体积热容 / 室内温度） | 0.5 m / 1.5 / 1.0e6 / 297.15 K（urban_spec.h，TiRT 来源）；FacetEB 墙体回退值改成同一套 |
+| 建筑墙体缺省（厚度 / 导热率 / 体积热容 / 供暖室温） | 0.5 m / 1.5 / 1.0e6 / 295.15 K（22 ℃）；面元、体元与像元共用 kIndoorTemperature，不替代动态室温或船舱、车辆边界 |
 | kB⁻¹（热量粗糙度） | 地类 ground.heatRoughnessKb；PixelEB 城市分支也读它 |
 | 土壤边界层阻抗 rbs | aerodynamics.soilBoundaryResistance（10 s m⁻¹）；城市分支也读它 |
 
@@ -37,8 +37,17 @@ Python：stream-jax settings/defaults.toml 或包内一个常量；JS：一个�
 | 地表温度产品有效域（LST/LSCT/同化/分裂窗 QA，Python 产品同） | 200–380 K |
 | 组分温度输入合理性检查（界面、服务端、引擎、Python） | 150–400 K |
 | 天空等效温度：有效范围 / 缺省 | 100–400 K / 250 K |
-| 土壤体积含水量输入截断（STREAM 用户栅格、生长模块写给 STREAM 的栅格、StreamJAX、同化控制量上下界） | 0.05–0.55 m³ m⁻³ |
-| 土壤含水量写法 | 大于 1 一律按百分数（÷100），各处同一规则 |
+| 土壤体积含水量 θ（SMC / soilMoisture） | 三尺度统一为 0–1 m³/m³，典型值 0.25；饱和体积含水量 θs 典型值 0.45。新工程不接受百分数；仅无单位标记的旧三维材料 SMC/Satwater、光谱 SMC 允许导入时迁移。 |
+| 像元准备与 BSM 短波响应的适用域 | 0.05–0.55 m³/m³；这是方法限幅，不是数值单位或所有方法的输入界限。 |
+
+## 新工程的土壤、叶片与城市交换
+
+- **静态土壤水分**：按背景、对象或网格的实际绑定取值。显式 Soil 材质 `SMC`（含 0）优先，缺失时取绑定 BSM 的 `SMC`，再缺失取 0.25。干、湿预设分别为 0.10、0.35。冲突时仅在运行时为该绑定派生记录，不改写共享谱。多尺度 RT 桥按背景绑定读取。光谱限幅不抬高水分计算中的 `Satwater`。
+- **体元水柱**：有效的 `scene.soilWater.saturation` 优先，省略时跟随背景 Soil 的 `Satwater`，再缺失取 0.45。全场水柱共用一套水力参数；阈值或初值校验不通过时告警并回退。逐列模式按网格原 BSM 和水分档生成光谱，水分相同不代表不同土壤共用一条光谱。热物性选 `constant` 时保持给定导热率和体积热容。背景栅格只作用于背景土壤，面元土壤物体仍走原有物体能量分支。
+- **水柱栅格**：启用水柱时，表层初值直接按水柱饱和度限幅，不先按背景材质截断。冻结运行的过程图也按该次显式值或背景继承值定标。关闭水柱时按材质限幅。
+- **叶片**：像元 `vcmaxG0` 的水分因子 β 与材质胁迫分开计算，`vcmax` 备选仍不缩放 g₀。体元启用水柱时，根系 β 作用于 Collatz 的 Vcmax 或 MD12 的气孔斜率，并对 g₀ 单独乘一次；未启用时 β=1。像元 Collatz 在 Vc<0 时与面元、体元采用同一选根规则；无光、无 CO₂、显式零斜率或完全胁迫时仅余暗呼吸和残余导度。
+- **热状态与边界**：面元与体元 `depth` 首节点按 17 层中心共享显式土温剖面；建筑 `wall` 非空构造层优先，空数组和缺省使用均质墙。阴影变化时按面积守恒转移热历史。水面体积热容须为有限正值，否则警告并回退 4,186,000 J m⁻³ K⁻¹。详见[主引擎一致性审查表](thermal-consistency.md)。
+- **城市交换**：街谷路面 `heatRoughnessMethod=formula` 采用 Kanda，`constant` 使用已解析的 `heatRoughnessKb`，不改街谷顶阻抗。DOE-2 的城市水平屋面朝上侧按迎风，风向未知的其它表面取迎背风平均；求解斜率使用相同暴露条件。面元、体元着色器共用导度和斜率函数。
 
 ## 反演 / 同化缺省（用户定：以界面为准）
 | 变量 | 统一值 |
@@ -49,14 +58,25 @@ Python：stream-jax settings/defaults.toml 或包内一个常量；JS：一个�
 | LST 当亮温用的代表波长 | 10.5 µm（LS4T 侧的 10.8 也改） |
 | LS4T 混合像元发射率多次散射因子 | 0.05（lst / lsct / split_window 任务的 0.75 改为 0.05） |
 
+## 新工程控制项
+
+| 字段 | 推荐缺省 | 适用范围与备选 |
+|---|---|---|
+| `voxelCollisionOrders` | 3 | VoxelRT 真实碰撞次数，2–5 |
+| `shortwaveScatteringOrders` | 2 | VoxelEB 短波散射阶数，1–3 |
+| `soilInertiaHistory` | `full` | 表面热历史法保留远期项；`truncated` 只保留最近 8 个节点 |
+| `radiationSolver` | `accelerated` | 支持加速时使用；原生 CPU 执行 `traditional` 并标注原因，不改工程文件。不能表示的场景条件仍按后端能力判断 |
+
+前端 `SCENE_FALLBACKS` 与引擎 `shared/io/scene_defaults.h` 对应。显式快、标准、高精度档位仍可独立选择。
+
 ## 光照缺省（3D）
 | 变量 | 统一值 |
 |---|---|
-| 直射 / 漫射比例缺省 | 0.8 / 0.2（结构体 0.9 / 0.1 改掉） |
+| 面元 RT、体元 RT 的直射 / 漫射比例 | 水平面份额 d / (1−d)，缺省 0.8 / 0.2。VoxelRT 在每个太阳方向按 μ = cos θ 将归一化直射换为 d/μ，天空为 1−d；μ < 0.01 时改用全漫射归一化，绝对中波太阳项在地平线及以下为零。EB 的逐时直散分解由 `diffuseSplit` 另行选择 |
 | 未给 shortwaveIrradiance 时的地表短波 | Haurwitz：1098·cosθ·exp(−0.057/cosθ)（FacetRT 的 700·cosθ+50 改掉） |
 | 水面 Cox–Munk 斜率方差 | ≤0 时由风速 0.003 + 0.00512·U 推导（water_brdf 固定 0.01324 改掉） |
 
 ## 不在本次范围（如实报告，不改）
-- 公式不同而非参数不同：FacetEB 对流换热 5.8+4.1√U 与 VoxelEB 8.3+4.1U；城市位移高度 Macdonald 与 h/3；FacetEB 裸地 kB⁻¹=0（没有地类概念）。
+- 城市不同模型的稳定度、局地风速和参考高度处理不等同；上述交换系数统一不要求不同几何、不同风场下的显热相同。
 - 外部参考模型的内部常数（3-PG 的 λ=2.46e6、ρ=1.2；WOFOST；SPA 表；为 TiRT 逐位对照保留的离散化）。
 - 含义不同的界限：LAI 输入有效性 20 与先验上限 10；Vcmax 输入截断 0–300 与同化控制量 5–250；DFS 阈值。

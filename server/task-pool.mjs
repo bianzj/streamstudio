@@ -10,7 +10,7 @@
 //   5. serveTasks / serveTaskOnce：线程端入口，按任务名分派并回传结果
 // 消息协议：主线程 → 线程 { id, task, args }、{ type: 'clear' }；
 //   线程 → 主线程 { type: 'ready' }、{ id, ok, result | error }（一次性线程不带 id）
-// 与其他文件的关系：线程脚本与任务表在别处定义并通过 createWorker/serveTasks 接入（待核对具体文件）
+// 与其他文件的关系：server.mjs 在线程端将 parentPort 与 HEAVY_TASKS 任务表传给 serveTasks。
 // 约定：result.bytes（Uint8Array）以可转移的 ArrayBuffer 回传，转移后发送方不可再用；
 //   线程数缺省 2，空闲 5 分钟后线程退出；连续启动失败 STARTUP_RETRIES（2）次后整体改为同步执行
 // ==========================================================================
@@ -64,6 +64,7 @@ function taskError(message) {
   return new Error(String(message || '后台计算失败'))
 }
 
+// 将线程异常包装为带原始原因的任务失败信息。
 function crashError(error) {
   const detail = error?.message || String(error || '')
   return new Error(`后台计算线程异常退出${detail ? `（${detail}）` : ''}，本次操作未完成，请重试`)
@@ -133,6 +134,7 @@ export function createTaskPool({ createWorker, runInline, size = 2, idleMs = 5 *
       if (message.ok) pending.resolve(message.result)
       else pending.reject(taskError(message.error))
     })
+    // 区分启动失败和执行中崩溃，避免同一槽位重复退役。
     const fail = (error) => {
       if (slot.dead && slot.retired) return
       const startup = !slot.ready
@@ -160,6 +162,7 @@ export function createTaskPool({ createWorker, runInline, size = 2, idleMs = 5 *
     return best
   }
 
+  // 在当前线程异步调用后备执行器。
   function runLocally(task, args) {
     return Promise.resolve().then(() => runInline(task, args))
   }
@@ -179,6 +182,7 @@ export function createTaskPool({ createWorker, runInline, size = 2, idleMs = 5 *
     slot.pending.set(id, {
       resolve: resolveTask,
       reject: rejectTask,
+      // 只有启动阶段的失败才允许切换到后备执行。
       fail: (error, startup) => startup
         ? fallback(error, task, args, options, resolveTask, rejectTask)
         : rejectTask(crashError(error))
@@ -208,11 +212,15 @@ export function createTaskPool({ createWorker, runInline, size = 2, idleMs = 5 *
     run(task, args = {}, options = {}) {
       return new Promise((resolveTask, rejectTask) => dispatch(task, args, options, resolveTask, rejectTask))
     },
+    // 向所有仍存活的工作槽广播控制消息。
     broadcast(message) {
       for (const slot of slots) if (slot && !slot.dead) { try { slot.worker.postMessage(message) } catch {} }
     },
+    // 报告当前是否使用本地执行分支。
     get inline() { return inline },
+    // 返回线程槽位总数而非忙碌任务数。
     get size() { return slots.length },
+    // 逐个退役已分配的线程槽位。
     terminate() {
       for (const slot of slots) if (slot) retire(slot)
     }
@@ -225,6 +233,7 @@ export function createTaskPool({ createWorker, runInline, size = 2, idleMs = 5 *
 // 一次性线程：等线程退出后才返回结果。onWorker 收到线程对象（便于“停止”时终止它）。
 export function runTaskOnce({ createWorker, runInline, task, args = {}, onWorker = () => {}, log = (message) => console.error(message) }) {
   return new Promise((resolveTask, rejectTask) => {
+    // 单次线程启动失败时按可用性改走本地执行。
     const startupFailed = (error) => {
       if (!runInline) return rejectTask(crashError(error))
       log(`STREAM STUDIO: 后台计算线程无法启动（${error?.message || error}），改为在服务线程内同步执行`)

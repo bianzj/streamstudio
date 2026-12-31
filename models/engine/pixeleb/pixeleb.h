@@ -1,3 +1,5 @@
+// 像元能量平衡接口：声明场景、光谱与强迫输入，以及过境温度之外的诊断和同化产品。
+
 #pragma once
 
 #include "../shared/imaging/assimilation.h"
@@ -111,6 +113,7 @@ struct PixelEbNodeConvergence {
     size_t failedUnits;
     size_t totalUnits;
     stream_engine::EnergyConvergence status;
+    bool exceededMaximum = false;  // 只有未收敛比例严格超过上限时为真；无有效输出也会警告，但不等于超限。
 };
 
 struct PixelEbProducts {

@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 
+# 核对已部署模型的集成预测和气象灵敏度。
 @pytest.mark.parametrize(("suffix", "script", "class_name"), [
     ("", "apply_heihe_dilres_5m", "DilResNet"),
     ("_local", "apply_heihe_dilres_local_5m", "DilResLocalNet"),
@@ -56,6 +57,7 @@ def test_deployed_streamnet_ensemble(suffix, script, class_name, monkeypatch, re
     i = int(np.argmax(np.abs(grad)))
     step = .01 * float(scale.meteo_std[0, i])
     d = np.eye(7, dtype=np.float32)[i] * step
+    # 平均 Torch 成员预测后恢复目标变量尺度。
     def torch_residual(m):
         predictions = []
         with torch.no_grad():

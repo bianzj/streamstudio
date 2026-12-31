@@ -8,8 +8,8 @@
 //   2. 全局载荷 prd / shadow_payload，并引入 traceray_comp.glsl（rayQuery 求交封装）
 //   3. 空的 main()
 // 与其他文件的关系：同目录 solar.comp / outImage.comp 是同一套 include 的有实际内容的计算着色器；
-//   漫射计算的实际实现见 ../VoxelTriTracing/diffuse.comp（待核对）。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+//   混合追踪示例中的漫射迭代见 ../VoxelTriTracing/diffuse.comp。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460

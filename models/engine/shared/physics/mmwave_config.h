@@ -76,6 +76,7 @@ struct Config {
     std::vector<std::string> warnings;
 };
 
+// 将站点、无人机和车载平台映射为工程配置名称。
 inline const char* platformName(Platform p)
 {
     switch (p) {
@@ -85,6 +86,7 @@ inline const char* platformName(Platform p)
     }
 }
 
+// 输出大写极化通道标识，默认采用 VV。
 inline const char* polarizationName(Polarization p)
 {
     switch (p) {

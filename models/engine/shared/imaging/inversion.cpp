@@ -57,8 +57,10 @@ void progress(double percent, const std::string& stage)
     std::cout << "STREAM\tprogress\t" << std::fixed << std::setprecision(1) << percent << '\t' << stage << '\n';
 }
 
+// 为反演日志添加 STREAM 前缀并单独输出一行。
 void log(const std::string& text) { std::cout << "[STREAM] " << text << '\n'; }
 
+// 按指定小数位数生成定点格式的诊断值。
 std::string format(double value, int digits = 2)
 {
     std::ostringstream out;
@@ -66,6 +68,7 @@ std::string format(double value, int digits = 2)
     return out.str();
 }
 
+// 仅让 OpenMP 线程零报告进度；串行构建始终允许。
 bool isMainThread()
 {
 #ifdef _OPENMP
@@ -120,6 +123,7 @@ struct Sample {
     // of the shared forward operator (thermal_view.cpp). LST observations are emitted-only (0).
     float sky = 0, reflected = 0;
     bool lst = false;
+    // 只接受有限观测值，过滤 NaN 和无穷值。
     bool valid() const { return std::isfinite(value); }
 };
 
@@ -257,6 +261,7 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
                 if (found != in.rowTables->end()) coneTable = &found->second;
             }
             int valid = 0;
+            const double pixelDry = pixelSoilDryAt(in.soilDryField, pixel);
             for (size_t j = 0; j < observations; ++j) {
                 Sample& sample = samples[local * observations + j];
                 const auto& item = inv.observations[j];
@@ -271,7 +276,7 @@ InversionResult runInversion(const InversionInputs& in, const std::array<std::ve
                 ThermalScene scene;
                 const TerrainFields flat;
                 if (!thermalSceneAt(in.terrain ? *in.terrain : flat, pixel, sun.zenith, sun.azimuth, zenith, azimuth, scene)) continue;
-                setThermalMaterial(scene, config, *entry, in.soilEmissivity, code);
+                setThermalMaterial(scene, config, *entry, in.soilEmissivity, code, pixelDry);
                 if (cone) {
                     scene.cones = cone;
                     scene.structure = coneStructure;
@@ -762,6 +767,7 @@ struct SplitWindowTable {
     std::vector<std::array<double, 8>> coefficients;
 };
 
+// 读取分裂窗系数表及分箱边界，文件无法打开时抛出异常。
 SplitWindowTable loadSplitWindowTable(const fs::path& path)
 {
     SplitWindowTable table;
@@ -825,8 +831,10 @@ SplitWindowTable loadSplitWindowTable(const fs::path& path)
     return table;
 }
 
+// 限制反演使用的发射率在 (0, 1] 内。
 bool validEmissivity(double value) { return value > 0.0 && value <= 1.0; }
 
+// 按水汽所在区间选取分裂窗系数，由双通道亮温估算地表温度。
 double splitWindowTemperature(const SplitWindowTable& table, double a, double b, double shortEmissivity,
                               double longEmissivity, double vza, double water)
 {
@@ -851,6 +859,7 @@ double splitWindowTemperature(const SplitWindowTable& table, double a, double b,
 
 }  // namespace
 
+// 读取整景分裂窗输入，逐像元估算温度并记录质量信息。
 int runSplitWindow(const ImageConfig& config, const std::string& overpass)
 {
     const auto& request = *config.splitWindow;

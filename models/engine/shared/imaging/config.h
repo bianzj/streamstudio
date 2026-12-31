@@ -10,8 +10,8 @@
 //      反射天空长波、反演/同化子配置、线程数、EB 预热时长
 // 数据流：运行配置 JSON → config.cpp 的 readImageConfig → ImageConfig →
 //   主流程（成像、反演 inversion、同化 assimilation.cpp）读取。
-// 约定：Field 为栅格场（scene/raster.h）；角度单位为度；温度 K；波长 μm（光谱波段中心/半宽
-//   的单位见 config.cpp 的解析，待核对）；通量 W m-2；overpass 为自 1970-01-01 UTC 起的秒数。
+// 约定：Field 为栅格场（shared/io/raster.h）；角度用度，温度用 K，通量用 W m-2；overpass 为自 1970-01-01 UTC 起的秒数。
+//   中心波长和半高全宽（FWHM）在光学波段用 nm，在热红外波段用 μm；光学实测响应曲线的波长用 nm。
 // 说明：部分字段带 FIX(日期) 标记，说明其来源于某次问题修复，保持默认值以兼容旧工程。
 // ==========================================================================
 
@@ -61,8 +61,9 @@ constexpr double kThermalWavelengthMinUm = 3.0, kThermalWavelengthMaxUm = 20.0;
 //   地表温度产品有效域 200–380 K（LST / LSCT / 同化 / 分裂窗 QA）；组分温度输入合理性检查 150–400 K（也是反演搜索域）。
 constexpr double kProductValidLowK = 200.0, kProductValidHighK = 380.0;
 constexpr double kComponentInputLowK = 150.0, kComponentInputHighK = 400.0;
-// 土壤体积含水量进入 STREAM 的截断范围（m³ m⁻³，2026-12-08 参数统一）：用户栅格、强迫 swvl1、生长模块输出、StreamJAX、
-// 同化控制量上下界共用；大于 1 的值一律按百分数（÷100）。
+// 入口仅接受体积分数 [0,1] m³/m³（典型 0.25）；强迫源的显式单位已在解码阶段转换。
+// 以下是像元模型的物理限幅及同化控制量范围，不能用它把越界输入当作饱和土壤。
+constexpr bool validSoilMoistureFraction(double value) { return value >= 0.0 && value <= 1.0; }
 constexpr double kSoilMoistureMin = 0.05, kSoilMoistureMax = 0.55;
 
 // One thermal observation used by the inversion: a brightness-temperature (or LST-product) band, its wavelength,
@@ -94,6 +95,7 @@ struct InversionConfig {
     int window = kDefaultInversionWindow;  // LSCT: odd s x s window of same-class pixels sharing the components (2026-12-08: 1 → 3)
     int maxIterations = 20;
     double tolerance = 1e-3;       // K
+    // 只有显式选定温度反演目标才启用反演流程。
     bool enabled() const { return target != InversionTarget::None; }
 };
 struct SplitWindowTiRT {
@@ -142,6 +144,7 @@ struct AssimilationConfig {
     unsigned adoptRejectBits = 20;
     std::string observationLevel;  // canopy (brightness), surface (LST/components); no TOA operator
     std::vector<std::string> sourceIds, priorSourceIds;
+    // 按是否指定同化观测量决定是否进入分析流程。
     bool enabled() const { return observation != AssimilationObservation::None; }
 };
 
@@ -355,10 +358,6 @@ struct ImageConfig {
     std::string opticalInversionReflectance;
     Field opticalInversionMask;
     bool retrieveCab = false;
-    // 2026-12-16：多参数生理生化 + LAI 光学联合反演（inversion.target = "biochem"）。
-    bool retrieveBiochem = false;
-    std::vector<std::string> biochemParameters;   // 空时取默认 {lai, cab, cw, cdm}
-    double biochemSigmaReflectance = 0.015;
     // 2026-12-16：EB 额外写出生态碳水通量栅格 eb_eco_fluxes.tif（ET, Ec, Es, GPP, NPP）；缺省 false 保持旧基线逐位不变。
     bool outputEcoFluxes = false;
     AssimilationConfig assimilation;

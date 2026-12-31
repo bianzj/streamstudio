@@ -38,24 +38,28 @@ const ASSET_FILE = /^[A-Za-z0-9_]+-[0-9a-f]{12}\.(usda|json)$/
 // 模块：LayerWriter —— 带缓冲的文本写出器；累计超过 2^23 个字符就落盘一次，
 //   避免大场景在内存里拼接整份 .usda。close() 会先 flush。
 class LayerWriter {
+  // 打开输出文件并初始化分段文本缓冲区。
   constructor(path) {
     this.fd = openSync(path, 'w')
     this.parts = []
     this.length = 0
   }
 
+  // 累积 USD 文本片段并记录当前缓冲长度。
   write(text) {
     this.parts.push(text)
     this.length += text.length
     if (this.length > 1 << 23) this.flush()
   }
 
+  // 把待写片段合并输出后重置缓冲区。
   flush() {
     if (this.parts.length) writeSync(this.fd, this.parts.join(''))
     this.parts = []
     this.length = 0
   }
 
+  // 先写完剩余文本再关闭文件描述符。
   close() {
     this.flush()
     closeSync(this.fd)
@@ -84,6 +88,7 @@ function number(value) {
   return Number.isFinite(rounded) && !Object.is(rounded, -0) ? String(rounded) : '0'
 }
 
+// 按 USD 元组语法格式化一组数值。
 function tuple(values) {
   return `(${Array.from(values, number).join(', ')})`
 }
@@ -133,6 +138,7 @@ function parseObj(content) {
   let everyVertexColored = true
   const groups = new Map()
   let activeGroup = ''
+  // 按组名复用网格索引和面记录。
   const groupFor = (name) => {
     if (!groups.has(name)) groups.set(name, { counts: [], indices: [] })
     return groups.get(name)
@@ -326,7 +332,9 @@ function sunTransform(zenithDegrees, azimuthDegrees) {
   const azimuth = Number(azimuthDegrees) * Math.PI / 180
   const toSun = [Math.sin(zenith) * Math.cos(azimuth), Math.cos(zenith), Math.sin(zenith) * Math.sin(azimuth)]
   const reference = Math.abs(toSun[1]) > 0.999 ? [1, 0, 0] : [0, 1, 0]
+  // 用边向量的叉积构造面法向。
   const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+  // 按向量长度归一化，零向量保持为零。
   const normalize = (v) => { const length = Math.hypot(...v) || 1; return v.map((value) => value / length) }
   // A DistantLight shines along its local -Z, so local +Z points at the sun.
   const xAxis = normalize(cross(reference, toSun))
@@ -384,6 +392,7 @@ export function exportProjectUsd(project, options) {
     // Looks: one UsdPreviewSurface per HiStream spectral record actually used.
     const looks = []
     const lookName = uniqueNames()
+    // 按光谱或对象标识查找并复用导出材质。
     const materialFor = (spectralName, item) => {
       const key = spectralName || `type:${item?.type || 'default'}`
       if (!materialPaths.has(key)) {
@@ -517,7 +526,7 @@ export function exportProjectUsd(project, options) {
     // 步骤 7：Objects —— 每个放置点一个 instanceable 的 Xform 引用原型。无位置文件时放在场景中心。
     //   贴地对象（目前为车辆）的高度 = offsetY + groundedPlacementHeight（取足迹下最高地形点）；
     //   其余用位置文件的高度；再统一加上放置点处的地形高度 ground。
-    //   旋转以 -rotation（度）写入 rotateY，即取与 USD 绕 Y 轴正向相反的符号（符号约定待核对）；
+    //   工程正角由北（+X）转向东（+Z），故与 runtime-scene.mjs 一样，将角度取负后用于绕 Y 轴的旋转；
     //   原始 (north, east, height)、旋转、缩放另存为 stream:placement* 属性，未改动的实例可精确回读。
     for (const { item, index, name, path, footprint } of prototypes) {
       let placements = [{ north: offsetX + sizeNorth / 2, east: offsetZ + sizeEast / 2, height: offsetY, scale: 1, rotation: 0 }]

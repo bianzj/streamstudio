@@ -14,6 +14,7 @@ import jax.numpy as jnp
 from streamjax.core.settings import check_variant
 
 
+# 标识需更新的光照状态以及保留与转入的份额。
 class SunlitTransfer(NamedTuple):
     target: jnp.ndarray   # -1 nothing moves, 0 the sunlit state receives, 1 the shaded state receives
     keep: jnp.ndarray

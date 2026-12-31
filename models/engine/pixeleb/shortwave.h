@@ -28,6 +28,7 @@ struct SolarBins {
     std::vector<double> direct, diffuse;     // integrated shapes per bin
     std::vector<double> photon;              // umol J-1 for PAR bins (400-700 nm), 0 elsewhere
     double directTotal = 0.0, diffuseTotal = 0.0;
+    // 返回分组后的波段数，不是原始 1 nm 光谱的采样点数。
     size_t size() const { return range.size(); }
 };
 

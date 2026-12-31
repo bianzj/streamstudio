@@ -23,6 +23,7 @@ SOURCES = {
 }
 
 
+# 在提取公式片段前核验五份原生源码的摘要。
 @pytest.fixture(scope="module")
 def verified_sources():
     for relative, digest in SOURCES.items():
@@ -30,8 +31,10 @@ def verified_sources():
         assert sha256(source.read_bytes()).hexdigest() == digest, f"Recheck reference slices: {source}"
 
 
+# 将主机和着色器片段组合为可执行参照。
 @pytest.fixture(scope="module")
 def native(verified_sources, tmp_path_factory):
+    # 按一基闭区间行号截取源代码。
     def read(relative, first, last):
         lines = (ENGINE / relative).read_text(encoding="utf-8").splitlines()
         return "\n".join(lines[first - 1:last])
@@ -104,6 +107,7 @@ int main()
         "-I", str(ENGINE / "shared/physics"), str(probe), "-o", str(binary),
     ], check=True)
 
+    # 把输入样本送入原生程序并按行提取结果。
     def calculate(points):
         stdin = "".join(" ".join(format(value, ".17g") for value in row) + "\n" for row in points)
         result = subprocess.run([str(binary)], input=stdin, text=True, capture_output=True, check=True)
@@ -112,6 +116,7 @@ int main()
     return calculate
 
 
+# 局部启用双精度比较衰减导数。
 @pytest.fixture(autouse=True)
 def float64():
     with jax.experimental.enable_x64():
@@ -132,10 +137,12 @@ FACET_CASES = np.array([
 ], dtype=np.float32)
 
 
+# 以面元参数调用冠层深度衰减式。
 def _facet(params):
     return depth_decline(*params, variant="fe")
 
 
+# 核对面元 Vcmax25 与主机及着色器片段的一致性。
 def test_facet_values_match_host_and_shader_slices(native):
     relative, cpu_collatz, cpu_farquhar, gpu_collatz, gpu_farquhar = native(FACET_CASES).T
     params = np.column_stack((FACET_CASES[:, :2], relative))
@@ -165,6 +172,7 @@ VOXEL_CASES = np.array([
 ], dtype=np.float32)
 
 
+# 按体元着色器计算相对深度和衰减后的光合能力。
 def _voxel_shader_reference(points, *, m12):
     vcmax, kv, index, scale, hcmax = points.T
     # biochemical.comp:248–261 and biochemical_m12.comp:94–98,150–166.
@@ -180,12 +188,14 @@ def _voxel_shader_reference(points, *, m12):
     return np.stack((xl, vcmax * np.exp(kv * xl)), axis=-1)
 
 
+# 成对返回体元相对深度和 Vcmax25。
 def _voxel(params):
     vcmax, kv, center, canopy = params
     depth = voxel_relative_depth(center, canopy)
     return jnp.stack((depth, depth_decline(vcmax, kv, depth, variant="ve")))
 
 
+# 检查体元衰减量及不应发生衰减的边界条件。
 def test_voxel_values_match_shader_slices(verified_sources):
     vcmax, kv, index, scale, canopy = VOXEL_CASES.astype(np.float64).T
     points = np.column_stack((vcmax, kv, (index + .5) * scale, canopy))
@@ -201,6 +211,7 @@ def test_voxel_values_match_shader_slices(verified_sources):
     np.testing.assert_array_equal(actual[[2, 3, 5, 6, 7, 8], 1], VOXEL_CASES[[2, 3, 5, 6, 7, 8], 0])
 
 
+# 用中心差分分别检查正向和反向自动微分。
 @pytest.mark.parametrize("function,cases", [
     (_facet, [[65, .89, -.25], [82, 1.65, -.61], [60, .75, .45], [45, 1.3, -1.5]]),
     (_voxel, [[60, .6396, .25, 2], [75, .87, 1., 2.7], [85, 1.2, 5.25, 3],

@@ -31,9 +31,13 @@ public:
 
     // 以下为 ForcingSource 接口的实现；loaded/first/lastHour 描述 load() 已加载的窗口。
     const ForcingMetadata& metadata() const override { return meta_; }
+    // 站点数据经统一重采样后提供，不按 ERA5 的累积字段再换算。
     bool standardised() const override { return true; }
+    // 用站点元数据名作为报告中的产品标识。
     const std::string& product() const override { return meta_.name; }
+    // 取得本站点源记录的年份，不代表连续覆盖全年。
     int year() const override { return year_; }
+    // 站点源不承诺全年无缺测，调用方应按请求时段检查覆盖。
     bool fullYear() const override { return false; }
     int64_t leadHours() const override;
     bool available(const std::string& variable) const override;
@@ -43,14 +47,23 @@ public:
     ForcingWeights weights(double latitude, double longitude) const override;
     float at(const std::string& variable, int64_t hour, const ForcingWeights& weights) const override;
     float hourlyFlux(const std::string& variable, int64_t hour, const ForcingWeights& weights) const override;
+    // 判断指定标准量是否已写入站点数据缓存。
     bool loaded(const std::string& variable) const override { return data_.count(variable) > 0; }
+    // 返回加载时段的首个整点小时。
     int64_t firstHour() const override { return firstHour_; }
+    // 返回加载时段的最后一个整点小时。
     int64_t lastHour() const override { return lastHour_; }
+    // 借用站点读取与标准化过程中累积的说明。
     const std::vector<std::string>& notes() const override { return notes_; }
+    // 取得该站点源的告警、换算和剔除统计。
     const ForcingReport& report() const override { return report_; }
+    // 将站点气温递减率从 K/km 换算为高程订正所需的 K/m。
     double lapseRate() const override { return meta_.lapseRateKPerKm / 1000.0; }
+    // 统计按站号归并后的站点，而不是 CSV 文件数。
     size_t stationCount() const { return stations_.size(); }
+    // 在统一帧布局中，一个站点对应一个空间单元。
     size_t cellCount() const override { return stations_.size(); }
+    // 标明插值权重引用的是站号下标而非规则网格下标。
     bool stationWeights() const override { return true; }
 
     // 注：返回 CSV 表头的列名列表（不加载数据）。

@@ -37,20 +37,26 @@ export function controlRasterRefs(control) {
   for (const group of Array.isArray(control?.voxelSensitivity?.groups) ? control.voxelSensitivity.groups : []) {
     if (!group || typeof group !== 'object') continue
     const mask = group.mask
+    // 字符串掩膜直接替换分组路径。
     if (typeof mask === 'string' && mask.trim()) refs.push({ value: mask, set: (v) => { group.mask = v } })
     else if (mask && typeof mask === 'object' && typeof mask.file === 'string' && mask.file.trim())
+      // 对象掩膜只改文件字段，保留其他选项。
       refs.push({ value: mask.file, set: (v) => { mask.file = v } })
   }
   return refs
 }
 
+// 收集场景中的栅格引用及对应的路径写回方式。
 export function sceneRasterRefs(scene) {
   const refs = []
   if (!scene || typeof scene !== 'object') return refs
+  // 同时兼容字符串与含 file 的字段结构。
   const add = (owner, key) => {
     const item = owner?.[key]
+    // 字符串引用直接回填到原属性。
     if (typeof item === 'string' && item.trim()) refs.push({ value: item, set: (v) => { owner[key] = v } })
     else if (item && typeof item === 'object' && typeof item.file === 'string' && item.file.trim())
+      // 对象引用只替换其文件路径。
       refs.push({ value: item.file, set: (v) => { item.file = v } })
   }
   // 2026-12-16：逐列叶片 PROSPECT 参数（cab、car、anth、cw、cdm、leafN，与像元引擎 surface.* 同名）同样是三维栅格参数。
@@ -100,6 +106,7 @@ function runtimeNumber(value) {
 // 缺省资源路径解析：绝对路径原样；相对路径优先工程目录；`assets/…` 视为安装包/仓库资源库，
 // 库文件存在时优先用库（与典型地物光谱库同一规则）。server 会通过 options.resolveAssetPath 覆盖。
 const ASSET_LIBRARY_ROOT = dirname(dirname(fileURLToPath(import.meta.url))) // source 自带 assets/ 前缀
+// 按共享资源与工程相对路径规则定位原资产。
 function defaultAssetPath(value, baseDir) {
   const source = String(value || '').trim()
   if (!source) return resolve(baseDir, source)
@@ -249,6 +256,7 @@ function parseObjGeometry(content) {
 function clipPolygonToPlane(source, axis, plane, keepGreater) {
   const result = []
   if (!source.length) return result
+  // 判断顶点是否在裁剪平面保留侧，预留浮点容差。
   const inside = (point) => keepGreater ? point[axis] >= plane - 1e-8 : point[axis] <= plane + 1e-8
   let previous = source[source.length - 1]
   let previousInside = inside(previous)
@@ -398,6 +406,7 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
     // 步骤 1：路径绝对化。输出目录、DEM、气象（除内置 defined/meteo.txt）、大气 LUT、光谱及其纹理、
     // 对象 OBJ 与位置文件都改成绝对路径，因为运行时工程位于临时目录。
     mkdirSync(runtimeDirectory)
+    // 展开非空资产路径，保留未设置状态。
     const absoluteAsset = (value) => String(value || '').trim()
       ? resolveAssetPath(value, baseDir) : ''
     const configuration = project.configuration
@@ -525,9 +534,13 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
     const textureSummary = applySurfaceTextures({
       items: retainedItems,
       spectra: configuration.spectra,
+      // 按原始字节读取纹理等二进制资源。
       readAsset: (path) => readFileSync(path),
+      // 已是绝对路径的对象不再拼接基础目录。
       objectPath: (item) => isAbsolute(item.fileName) ? item.fileName : resolve(runtimeDirectory, item.fileName),
+      // 以 UTF-8 读取 OBJ 供裁剪和分组改写。
       readObject: (path) => readFileSync(path, 'utf8'),
+      // 为处理后的对象分配运行目录内的独立文件。
       writeObject: (index, content) => {
         const path = resolve(runtimeDirectory, `object-${index}-textured.obj`)
         writeFileSync(path, content, 'utf8')
@@ -537,7 +550,9 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
     })
     // 步骤 4：把多孔（开孔率）光谱展开为有效光谱，必要时写出 spectrum-N.txt 临时文件。
     configuration.spectra = configuration.spectra.map((spectrum, index) => effectivePorousSpectrum(spectrum, {
+      // 按 UTF-8 读取材质关联的光谱文本。
       readSpectrumFile: (path) => readFileSync(path, 'utf8'),
+      // 把展开后的光谱内容写到运行时副本。
       writeSpectrumFile: (content) => {
         const path = resolve(runtimeDirectory, `spectrum-${index}.txt`)
         writeFileSync(path, content, 'utf8')
@@ -565,12 +580,14 @@ export function prepareRuntimeSceneProject(inputPath, sourceProject, options = {
     if (options.freezeAssets !== false) {
       const assetsDirectory = resolve(runtimeDirectory, 'assets')
       const sharedRoots = (options.sharedAssetRoots || []).map((root) => resolve(root))
+      // 通过相对路径判断候选是否仍在指定根目录内。
       const inside = (root, path) => {
         const rel = relative(root, path)
         return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
       }
       const copied = new Map()
       let nextAsset = 0
+      // 复制需要冻结的资源，并用回调把新路径写回工程。
       const freeze = (value, assign) => {
         const path = String(value || '').trim()
         if (!path || !isAbsolute(path)) return

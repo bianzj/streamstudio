@@ -983,7 +983,7 @@ float ObjLoader::getHeightAt(float worldX, float worldZ)
 // 步骤：1) 校验场景尺寸；2) 用 GDAL 读取 DEM；3) 无效值（nodata 或非有限）替换为有效最小值；
 //   4) 按 sceneSize 与间距重采样（每边最多约 2048 格）；5) 减去 DEM 最低点作为场景零高程；
 //   6) 生成顶点与三角形索引。
-// 说明：minElevation 在本函数中没有被更新（沿用旧值，默认 0），与 getHeightAt 的越界返回值有关（待核对）。
+// 说明：不改 minElevation；getHeightAt 越界时返回 minElevation − centerElevation，复用加载器时可能沿用旧的最低高程。
 //   失败（尺寸非法、打不开或读不出 DEM、无有效高程）时抛 std::runtime_error。
 void ObjLoader::creatBackgroundFromDEM(const std::string& filename,
                                         nvmath::vec3f sceneSize,

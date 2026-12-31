@@ -12,7 +12,7 @@
 //      - Vulkan 设备、队列、同步对象、描述符集与计算管线
 // 数据流：voxelrt.cpp 的 uploadSetting 等函数填充本对象 → buffer/descriptor/pipeline 创建
 //   GPU 对象 → command.cpp 使用它们派发计算着色器。
-// 约定：voxelSize_XZY 的分量顺序为（x、竖直、y），其 .y 为竖直层数（见 voxelrt.cpp updateSetting，待核对）；
+// 约定：voxelSize_XZY 的 x、z 对应场景水平两轴，y 为竖直层数；
 //   m_pipelineLayout_* / m_pipelines_rt/et/eb / m_pipeline_aero/bio 以及 SBT 相关成员沿用
 //   其他模式，VoxelRT 只使用 m_pipelines 与 m_pipelineLayout。
 // ==========================================================================
@@ -65,6 +65,7 @@ typedef nvvk::ResourceAllocatorDedicated Allocator;
 // 模块：VoxelRT 运行时状态（纯数据 + 构造时创建各子 IO 对象），无业务逻辑。
 class VoxelrtIO {
 public:
+// 构造主机端场景子对象与加速结构包装对象，设备缓冲随后创建。
 VoxelrtIO(){
     m_meshio = std::make_shared<MeshIO>();
     m_instanceio = std::make_shared<InstanceIO>();
@@ -89,7 +90,7 @@ VoxelrtIO(){
     glm::vec3 sceneOrigin_XYZ;
     glm::vec3 voxelOrigin_XZY;
     // 体元边长（m）：stepsize_surface 为水平/体元边长，stepsize_height 为竖直步长，
-    // stepsize_atmosphere 为大气层步长（用途待核对）；体元化要求前两者相等（见 scene.cpp）。
+    // stepsize_atmosphere 是单独的大气步长字段，不参与上述水平与竖直坐标换算。
     float stepsize_surface;
     float stepsize_height;
     float stepsize_atmosphere;
@@ -147,7 +148,7 @@ VoxelrtIO(){
     bool heterogeneousVoxel{false};
     bool acceleratedRadiationSolver{false};
     int collisionOrders{2};
-// Voxel transport options resolved from the project and environment (src/base/voxelflags.h).
+// 由 shared/geometry/voxelflags.h 合并项目和环境变量中的体元传输选项。
 int voxelFlags{0};
     int periodicNeighborCount{0};
     bool skyboxEnabled{false};
@@ -209,7 +210,7 @@ int voxelFlags{0};
     VkDescriptorSet m_descSet{ VK_NULL_HANDLE };
     VkDescriptorSetLayout m_descSetLayout{ VK_NULL_HANDLE };
 
-    // 以下 *_rt/_et/_eb/_aero/_bio 管线句柄沿用其他模式，VoxelRT 并不使用（待核对）。
+    // 以下为旧版分阶段管线句柄；当前 VoxelRT 管线通过 m_pipelines 管理。
     VkPipelineLayout m_pipelineLayout_rt{ VK_NULL_HANDLE };
     VkPipelineLayout m_pipelineLayout_et{ VK_NULL_HANDLE };
     VkPipelineLayout m_pipelineLayout_eb{ VK_NULL_HANDLE };

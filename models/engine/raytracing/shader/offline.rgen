@@ -70,10 +70,10 @@ bool MaterialTransmitsAnyBand(uint matIndex0)
 layout(location = 0) rayPayloadEXT PtPayload prd;
 layout(location = 1) rayPayloadEXT ShadowHitPayload shadow_payload;
 
-// 每个波段的逐路径累计量（线程私有数组，容量 800 > n_wave 上限；超出会越界，待核对上限检查）：
+// 每个波段的逐路径累计量为线程私有数组；setting.n_wave 不能超过 RT_MAX_WAVE，循环内不另做容量检查。
 //   Radiance 当前样本辐亮度，RadianceSum 所有样本之和，Throughput 路径吞吐量（BSDF·cos/pdf 的累乘）。
-// 数组容量由特化常量 9（RT_MAX_WAVE）给定：主机端（pipeline.cpp）取 {8,16,32,64,128,800} 中不小于 n_wave 的最小值，
-// 默认 800 = 工程允许的波段数上限；缺省（不设特化常量）与旧版相同。循环仍用 setting.n_wave。
+// pipeline.cpp 以特化常量 9 选择 {16,32,64,128,800} 中不小于 n_wave 的最小档，可用 STREAM_ENGINE_RT_MAX_WAVE 覆盖。
+// 未特化时容量为 800；shared/io/projectjson.cpp 将合并后的波段列表截断到最多 800 项，允许恰好填满。
 layout(constant_id = 9) const int RT_MAX_WAVE = 800;
 float Radiance[RT_MAX_WAVE];
 float RadianceSum[RT_MAX_WAVE];
@@ -808,7 +808,7 @@ void AdaptivePass(ivec2 imageCoords, ivec2 imageRes)
 // 步骤：1) 初始化随机种子；2) 逐样本调用 SamplePixel，首个样本在像素中心，其余随机抖动，未覆盖场景的样本不计入平均；
 //   3) 全部样本都落空的边缘像素补做 4×4 分层采样；4) 后处理：≤2.5 µm 转为表观反射率 HDRF = π·L/E_ref，
 //   热红外且 isTemperature==1 时用逆普朗克转为亮温（K）；5) 按波段分平面原子写入 outImage。
-// 单位：辐亮度为 W m-2 sr-1 µm-1（待核对）；HDRF 无量纲。
+// 与 raytracing.cpp 的波段标签一致：光谱辐亮度为 W m⁻² sr⁻¹ µm⁻¹，HDRF 无量纲，亮温为 K。
 void main()
 {
 	// （2026-12-05 删除未使用的 clockRealtimeEXT 计时：它让管线依赖 shader clock 特性，没有该特性的设备上无法创建。）

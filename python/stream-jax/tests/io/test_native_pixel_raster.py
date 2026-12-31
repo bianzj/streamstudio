@@ -11,6 +11,7 @@ from streamjax.io.stream_project import run_stream_project
 REFERENCE = Path(__file__).with_name("pixel_rt_reference")
 ENGINE = Path(__file__).resolve().parents[4] / "models/engine"
 
+# 准备像元工程、输入栅格和地理变换。
 @pytest.fixture
 def pixel_project(tmp_path):
     rasterio = pytest.importorskip("rasterio")
@@ -30,6 +31,7 @@ def pixel_project(tmp_path):
     return rasterio, transform, project, data
 
 
+# 核对原生配置裁剪窗口和各波段产品。
 @pytest.mark.parametrize(("crop", "formal"), [(False, False), (True, True)])
 def test_native_config_window_and_products(tmp_path, crop, formal, pixel_project):
     rasterio, transform, project, data = pixel_project
@@ -56,6 +58,7 @@ def test_native_config_window_and_products(tmp_path, crop, formal, pixel_project
                                        atol=1e-7 if name == "optical_reflectance" else 4e-5, rtol=0)
 
 
+# 确认栅格同化结果写入对应图像。
 @pytest.mark.parametrize(("kind","values"), [("components", [310.,302.,299.,297.]), ("brightness",[306.]), ("lst",[307.])])
 def test_raster_assimilation_updates_imagery(tmp_path, pixel_project, kind, values):
     rasterio, transform, project, data = pixel_project
@@ -76,8 +79,10 @@ def test_raster_assimilation_updates_imagery(tmp_path, pixel_project, kind, valu
             assert actual.shape[0] == 12
             actual = actual[:native.shape[0]]  # Frozen native snapshot predates the three adoption diagnostics.
         np.testing.assert_allclose(actual, native, rtol=2e-6, atol=6e-5, err_msg=name)
+# 检查联合分析对叶面积指数及成像产品的更新。
 def test_joint_assimilation_changes_lai_and_image(tmp_path, pixel_project):
     rasterio, transform, project, data = pixel_project
+    # 生成联合观测所需的临时栅格。
     def raster(name, values):
         filename = name+".tif"
         with rasterio.open(tmp_path/filename, "w", driver="GTiff", width=3, height=2, count=len(values),
@@ -101,6 +106,7 @@ def test_joint_assimilation_changes_lai_and_image(tmp_path, pixel_project):
         np.testing.assert_allclose(actual, np.asarray(bands,float), atol=8e-5,rtol=3e-6,err_msg=name)
 
 
+# 无能量背景的 PixelRT 工程不得进入联合同化。
 def test_joint_assimilation_rejects_pixelrt_config(pixel_project):
     _, _, project, data = pixel_project
     config = json.loads(project.read_text())
@@ -110,6 +116,7 @@ def test_joint_assimilation_rejects_pixelrt_config(pixel_project):
         run_stream_project(project, data_dir=data)
 
 
+# 观测被拒时所有产品均应保留背景值。
 def test_rejected_observations_keep_full_background(tmp_path, pixel_project):
     rasterio, transform, project, data = pixel_project
     fields = {"primary":np.full((2,3),305.,np.float32), "reject":np.array([[0,1,2],[0,0,0]],np.float32)}
@@ -128,6 +135,7 @@ def test_rejected_observations_keep_full_background(tmp_path, pixel_project):
             np.testing.assert_allclose(actual, np.asarray(bands,float), rtol=0,atol=0,err_msg=name)
 
 
+# 核对拒绝分析时的热图像回退，并与接受结果区分。
 def test_rejected_analysis_uses_background_for_thermal_image(tmp_path, pixel_project):
     rasterio, transform, project, data = pixel_project
     with rasterio.open(tmp_path/"observations.tif", "w", driver="GTiff", width=3, height=2, count=4,
@@ -162,6 +170,7 @@ def test_rejected_analysis_uses_background_for_thermal_image(tmp_path, pixel_pro
         assert np.all(ds.read()[:, 0, 1] > 385.)
 
 
+# 对照原生不同反演目标的窗口产品。
 @pytest.mark.parametrize("target", ("lsct","lst"))
 def test_native_window_inversion_products(tmp_path, pixel_project, target):
     rasterio, transform, project, data = pixel_project

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+# 去除首尾空白，拒绝缺失、非文本或空白的必填字段。
 def _required_text(record, key):
     value = record.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -15,6 +16,7 @@ def _required_text(record, key):
     return value.strip()
 
 
+# 校验单条事件并规范日期与类型，拒绝未支持的操作。
 def _parse(record, zone):
     if not isinstance(record, dict):
         raise ValueError('事件必须是 JSON 对象')
@@ -51,6 +53,7 @@ def _parse(record, zone):
     return event
 
 
+# 保存地块事件及选定的时间窗口，供农事与对象状态重放。
 @dataclass
 class EventPlan:
     field_id: str
@@ -59,6 +62,7 @@ class EventPlan:
     selected: list = field(default_factory=list)
     ignored: list = field(default_factory=list)
 
+    # 按地块读取并整理事件顺序；无输入路径时返回空计划。
     @classmethod
     def read(cls, path, field_id, offset):
         plan = cls(field_id)
@@ -130,6 +134,7 @@ class EventPlan:
             factors[day] = factors.get(day, 1.0) * keep
         return factors
 
+    # 重放截至指定日的移除与恢复操作，返回当前失活对象集合。
     def inactive(self, day, previous):
         # 原始调查 ID 与稳定 ID 都可以作为事件目标。重放的是整张事件表而非上次预测。
         aliases = {item['sourceId']: item['id'] for item in previous if item.get('sourceId')}

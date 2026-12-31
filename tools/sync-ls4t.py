@@ -29,7 +29,7 @@
 #     与来源当前内容不一致（来源文件不在本机时跳过并说明）。
 # 用法：
 #   python -X utf8 tools/sync-ls4t.py [--source ls4t|all] [--source-root <目录>] [--check]
-#   --check 只比较源文件哈希与现有清单，不写文件。
+#   --check 核对源文件哈希与现有清单，同时逐字节比较重新生成的目标与磁盘副本，不写文件。
 # 退出码：0 一致；1 源文件或目标有差异，或同步失败。可重复性告警只打印（行首“告警”），不改变退出码。
 # 依赖：只用标准库（Python 3.10+）。
 # ==========================================================================
@@ -55,6 +55,7 @@ GIT_CANDIDATES = [
 ]
 
 
+# 按原始字节计算 SHA-256，区分同步前后的文件内容。
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -72,6 +73,7 @@ def target_module_of(target_rel: str) -> str:
     return module_of(target_rel.split("/", 1)[1])
 
 
+# 尝试读取源仓库提交和改动数，Git 不可用时保留未知状态。
 def git_state(root: Path) -> dict:
     for git in GIT_CANDIDATES:
         try:
@@ -85,6 +87,7 @@ def git_state(root: Path) -> dict:
     return {"commit": None, "dirtyEntries": None}
 
 
+# 依次尝试候选 Git 程序，成功返回标准输出，均失败时返回 None。
 def _git(root: Path, *args: str, timeout: int = 120) -> bytes | None:
     for git in GIT_CANDIDATES:
         try:
@@ -206,6 +209,7 @@ def provenance_report(name: str, spec: dict, root: Path, sources: list[str], pre
     return warnings + header_warnings, notes + header_notes, extra
 
 
+# 分别打印可复现性告警和补充说明，不改变同步判定。
 def print_provenance(name: str, warnings: list[str], notes: list[str]) -> None:
     if warnings:
         print(f"[{name}] 告警（可重复性，不影响退出码）：")
@@ -215,11 +219,14 @@ def print_provenance(name: str, warnings: list[str], notes: list[str]) -> None:
         print(f"[{name}] 说明：{text}")
 
 
+# 指示映射、源码改写或清单校验无法继续的同步异常。
 class SyncError(RuntimeError):
     pass
 
 
+# 集中管理一组源文件到目标 Python 包的映射、导入改写和差异记录。
 class Syncer:
+    # 绑定当前来源、映射规则和根路径，初始化本轮映射与告警集合。
     def __init__(self, name: str, spec: dict, root: Path):
         self.name, self.spec, self.root = name, spec, root
         self.pkg = spec["package"]
@@ -227,6 +234,7 @@ class Syncer:
         self.warnings: list[str] = []
 
     # ---------- 映射 ----------
+    # 目录规则按前缀匹配，文件规则按完整的源相对路径匹配。
     def excluded(self, rel: str) -> bool:
         for item in self.spec.get("exclude", []):
             if item.endswith("/") and rel.startswith(item):
@@ -268,6 +276,7 @@ class Syncer:
                 raise SyncError(f"{rel} 没有被映射表覆盖，也没有列入 exclude")
         return mapping
 
+    # 建立源模块到目标模块的索引，并识别包级再导出符号。
     def build_module_maps(self, mapping: dict[str, str]):
         self.src_modules: dict[str, str] = {}  # 源模块名 → 目标模块名
         self.src_is_pkg: set[str] = set()
@@ -296,6 +305,7 @@ class Syncer:
             self.reexports[pkg] = table
 
     # ---------- 导入解析 ----------
+    # 根据当前模块、包入口标记和相对层级解析导入的绝对模块名。
     def resolve_from(self, current: str, current_is_pkg: bool, level: int, module: str | None) -> str:
         if level == 0:
             return module or ""
@@ -305,9 +315,11 @@ class Syncer:
             parts = parts[: len(parts) - (level - 1)]
         return ".".join(parts + ([module] if module else []))
 
+    # 用完整包名或点分前缀判断模块归属，避免误认同名前缀包。
     def is_internal(self, mod: str) -> bool:
         return mod == self.pkg or mod.startswith(self.pkg + ".")
 
+    # 将源模块解析为已映射的目标名称，无法映射时拒绝生成失效导入。
     def target_for(self, src_mod: str) -> str:
         if src_mod in self.src_modules:
             return self.src_modules[src_mod]
@@ -325,6 +337,7 @@ class Syncer:
         top_level_nodes = set(id(n) for n in tree.body)
         fstring_parts = set(id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values)
 
+        # 按 AST 的 UTF-8 字节列号提取原始代码片段，兼容多行和非 ASCII 字符。
         def segment(node) -> str:
             l0, c0, l1, c1 = node.lineno - 1, node.col_offset, node.end_lineno - 1, node.end_col_offset
             if l0 == l1:
@@ -332,6 +345,7 @@ class Syncer:
             parts = [line_bytes[l0][c0:]] + line_bytes[l0 + 1:l1] + [line_bytes[l1][:c1]]
             return b"".join(parts).decode("utf-8")
 
+        # 保留替换区间、新文本及改写类型，统一应用以免前面的编辑改变后续位置。
         def add(node, new: str, kind: str):
             replacements.append((node.lineno - 1, node.col_offset, node.end_lineno - 1, node.end_col_offset, new, kind))
 
@@ -513,6 +527,7 @@ class Syncer:
                         "before": fix["find"], "after": fix["replace"]})
         return text, log
 
+    # 按来源文件筛选逐行修改规则，匹配原文后替换并记录改动。
     def apply_line_edits(self, rel: str, text: str) -> tuple[str, list]:
         log = []
         edits = [e for e in self.spec.get("lineEdits", []) if e["file"] == rel]
@@ -531,6 +546,7 @@ class Syncer:
         return "".join(lines), log
 
 
+# 同时保留原始字节、解码文本和 BOM 标识，兼顾哈希核对与源码改写。
 def read_source(path: Path) -> tuple[bytes, str, bool]:
     raw = path.read_bytes()
     bom = raw.startswith(b"\xef\xbb\xbf")
@@ -538,6 +554,7 @@ def read_source(path: Path) -> tuple[bytes, str, bool]:
     return raw, text, bom
 
 
+# 先在内存生成目标和改写清单；检查模式只比较，写入模式同步文件并更新清单。
 def sync_source(name: str, spec: dict, root: Path, check: bool) -> int:
     syncer = Syncer(name, spec, root)
     for rel in list(spec.get("excludedVariants", {})) + list(spec.get("retainedVariantCode", {})):
@@ -674,6 +691,7 @@ def sync_source(name: str, spec: dict, root: Path, check: bool) -> int:
     return 0
 
 
+# 按命令行选择来源、根路径及检查模式，汇总各同步任务的退出状态。
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="同步 LS4T 的 Python 代码到 python/ 下的各包")
     parser.add_argument("--source", choices=["ls4t", "all"], default="all")

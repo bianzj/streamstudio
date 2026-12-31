@@ -18,8 +18,8 @@ export function createMenubar({ root, route }) {
   const menus = [...root.querySelectorAll('.menu')]
   let active = null
 
-  // 取某个菜单中可用（未禁用）的菜单项，用于键盘导航。
-  const items = (menu) => [...menu.querySelectorAll('.menu-item:not(:disabled)')]
+  // 取某个菜单中可用（未禁用、未隐藏）的菜单项，用于键盘导航；反演菜单按场景类型隐藏部分菜单项。
+  const items = (menu) => [...menu.querySelectorAll('.menu-item:not(:disabled):not([hidden])')]
 
   // 作用：展开 menu（若已有其他菜单展开则先关闭）；focusFirst 为真时聚焦第一个可用项。
   function open(menu, focusFirst = false) {

@@ -7,7 +7,7 @@
 //   2. resolveSpectrals：叶片和土壤光谱解析
 //   3. bsm：土壤 BSM 光谱
 //   4. resolveSpectrals：任意光谱来源 → 目标波长上的反射率/透射率
-// 与其他文件关系：由引擎初始化流程（待核对具体调用点）调用；数据来自 fileio.h 解析的 *Xml，
+// 调用关系：RayTracing 和 VoxelRT 调用 createCompOptical，VoxelEB 的 CPU/GPU 路径调用 createCompProperty；输入为 FileIO 解析的 *Xml，
 //       结果写入 raytracingio.h / voxelebio.h / voxelrtio.h 中的 m_meshio。
 // ==========================================================================
 
@@ -28,6 +28,7 @@
 class Compo {
 
 public:
+    // 创建组分处理对象，材质参数由后续工程读取流程提供。
     Compo(){};
 
     // 材质光谱 + 热属性（RayTracing / VoxelRT 重载，成功返回 true）。

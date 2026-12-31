@@ -20,10 +20,12 @@ _PER_SIDE = ("sunlit", "radiosity", "lightEnhancement", "temperature", "temperat
              "netRadiation", "sensibleHeat", "latentHeat", "storageHeat", "photovoltaicPower")
 
 
+# 仅检查字典是否声明类型、文件和偏移，实际形状由加载步骤解析。
 def _is_descriptor(value):
     return isinstance(value, dict) and "dtype" in value and "file" in value and "offset" in value
 
 
+# 按小端类型、字节偏移和形状读取数组，支持只读映射或一次载入。
 def _read_descriptor(directory, desc, mmap):
     path = os.path.join(directory, desc["file"])
     dtype = np.dtype("<" + {"float32": "f4", "int32": "i4", "float64": "f8"}[desc["dtype"]])

@@ -1,3 +1,5 @@
+// VoxelEB CPU 流场接口：定义 D3Q19 格点边界、背景标量与双缓冲步进和采样契约。
+
 #pragma once
 
 #include <array>
@@ -56,6 +58,7 @@ public:
     void step(const FluidParametersCpu& parameters, const std::vector<FluidScalars>& backgroundByHeight,
               const std::vector<std::array<float, 2>>& surfaceTemperatures, int threads);
 
+    // 只读访问当前已完成的格网，下一次步进会交换其内容。
     const std::vector<FluidCellState>& cells() const { return m_current; }
     FluidVector sampleVelocity(const FluidVector& position) const;
     FluidScalars sampleScalars(const FluidVector& position, bool omitSolids) const;

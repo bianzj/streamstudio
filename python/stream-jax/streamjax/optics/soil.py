@@ -7,7 +7,7 @@ Entry functions:
 * :func:`tir`   ``optics.soil.tir``: thermal-infrared reflectance of a BSM soil at a water content
   (``soiloptics::tirReflectance``, ``H:src/base/soil_tir_emissivity.h:54-90``). Former name
   ``diffinv.optics.soil_tir_reflectance``.
-* :func:`normalise_smc`: the engine's SMC convention (values above 1 are percent, result clamped to [0, 1]).
+* :func:`normalise_smc`: clip volumetric water content to [0, 1] m³/m³.
 
 ``SMC`` is a fraction (0..1); lat / lon in degrees. Settings: ``const.pi_engine``, ``param.bsm.*`` (dry threshold, SMC peak),
 ``param.soil_tir.*`` and ``param.soil.tir_reflectance_default``.
@@ -23,16 +23,15 @@ BSM_NAMES = ("B", "lat", "lon", "SMC")
 
 
 def normalise_smc(smc, *, variant="fe", settings=None):
-    """Engine convention: values above 1 are percent. Result is clamped to [0, 1]."""
+    """Clip a volumetric fraction to [0, 1]; project migration is handled by the reader."""
     check_variant(variant, VARIANTS, "normalise_smc")
-    smc = jnp.where(smc > 1.0, smc / 100.0, smc)
     return jnp.clip(smc, 0.0, 1.0)
 
 
 def bsm(params, tab, *, variant="fe", settings=None):
     """BSM soil reflectance. ``params = [B, lat, lon, SMC]`` -> reflectance (nλ,).
 
-    ``SMC`` is a volumetric fraction (values above 1 are percent). All engines use the SCOPE soilwat water-film
+    ``SMC`` is a volumetric fraction in m³/m³. All engines use the SCOPE soilwat water-film
     mixture (k = 1..6 Poisson films, two-way film transmittance) with SMC clipped to [0.05, 0.55] (规范 §1.12).
     """
     s = resolve(variant, settings, VARIANTS, "bsm")
@@ -72,8 +71,7 @@ def _bsm_st(params, tab, s):
     """Sum STREAM's truncated film mixture over the shared solar grid."""
     dry = _dry_spectrum(params, tab, s["const.pi_engine"])
     dry_threshold = s["param.bsm.dry_threshold"]
-    smc = jnp.where(params[3] > 1.0, params[3] / 100.0, params[3])
-    moisture = jnp.clip(smc, dry_threshold, s["param.bsm.wet_threshold"])
+    moisture = jnp.clip(params[3], dry_threshold, s["param.bsm.wet_threshold"])
     mu = (moisture - dry_threshold) / s["param.bsm.smc_peak"]
     back = 1.0 - (1.0 - dry) * (dry * tab.ratio_tav + 1.0 - dry)
 
@@ -100,7 +98,7 @@ def tir(smc, refl_tir=None, tau_tir=None, refl_tir_wet=None, *, variant="fe", se
     stream-engine returns reflectance. The engine derives emissivity as
     ``1 - reflectance - transmittance``, so this is the link from
     the BSM water content to every temperature / thermal-radiance observation. ``smc`` follows the same
-    convention as the engine (>1 means percent). ``refl_tir=None`` is ``param.soil.tir_reflectance_default`` (0.05);
+    convention as the engine (m³/m³). ``refl_tir=None`` is ``param.soil.tir_reflectance_default`` (0.05);
     ``refl_tir_wet < 0`` means "dry emissivity + gain, capped". Differentiable in ``smc`` away from branch boundaries and flat below
     the dry threshold, like the visible part. STREAM takes ``dry_emissivity``
     and ``wet_emissivity`` and returns emissivity. STREAM SMC is a volumetric fraction.

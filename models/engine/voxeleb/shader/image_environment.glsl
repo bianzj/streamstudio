@@ -45,7 +45,7 @@
 #include "../voxel_eb_spectrum.h"
 
 // 系数在 voxelRads 中的位置：位于前面 N×64 方向场与 N×64 天空缝隙透过率（每条目两个，
-// 合 N×32）之后，即偏移 N×(DIFFUSE_ANGLE_NUM×3/2)（假定 DIFFUSE_ANGLE_NUM=64，待核对），
+// 合 N×32）之后，即偏移 N×(DIFFUSE_ANGLE_NUM×3/2)（global.glsl 定义 64 个方向），
 // 再按 (体元×n_wave + 波段)/2 索引。
 // 注意（2026-11-26）：下标按 64 位计算（见 voxel_radindex.glsl）：N×96 超过 2^32 条目时不再回绕。
 uint64_t imageEnvironmentEntry(uint voxel, uint band)
@@ -54,6 +54,7 @@ uint64_t imageEnvironmentEntry(uint voxel, uint band)
     return uint64_t(setting.voxelCount) * uint64_t(DIFFUSE_ANGLE_NUM * 3 / 2) + (k >> 1);
 }
 
+// 展平后的偶数波段槽读取 cumulated，奇数槽读取同条目的 induced。
 float loadImageEnvironment(uint voxel, uint band)
 {
     uint64_t entry = imageEnvironmentEntry(voxel, band);
@@ -61,6 +62,7 @@ float loadImageEnvironment(uint voxel, uint band)
         ? VOXEL_RAD(entry).cumulated : VOXEL_RAD(entry).induced;
 }
 
+// 按体元与波段合成下标，只更新该槽所在的半条记录。
 void storeImageEnvironment(uint voxel, uint band, float value)
 {
     uint64_t entry = imageEnvironmentEntry(voxel, band);

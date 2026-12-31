@@ -27,6 +27,7 @@ class VoxelPaths(NamedTuple):
         return self.entry + 0.5 * self.lengths
 
 
+# 返回归一化方向以及有限且非零的有效标记。
 def _unit_direction(direction):
     finite = jnp.all(jnp.isfinite(direction), axis=-1)
     direction = jnp.where(finite[..., None], direction, 0.0)
@@ -38,6 +39,7 @@ def _unit_direction(direction):
     return scaled / norm[..., None], finite & nonzero
 
 
+# 求射线的盒内区间、入射面和轴平行约束。
 def _box_interval(origin, direction, moving, box_size, bounded, near, far):
     safe_direction = jnp.where(moving, direction, 1.0)
     low_face = -origin / safe_direction
@@ -156,6 +158,7 @@ def voxel_paths(origins, directions, grid_shape, grid_origin, spacing, *, max_st
         entry_point = clipped
     cell = jnp.where(velocity < 0.0, jnp.ceil(entry_point) - 1.0, jnp.floor(entry_point)).astype(index_dtype)
 
+    # 只对不允许周期重复的轴执行边界检查。
     def inside(coord):
         return jnp.all(periodic | ((coord >= 0) & (coord < bounds)), axis=-1)
 
@@ -174,6 +177,7 @@ def voxel_paths(origins, directions, grid_shape, grid_origin, spacing, *, max_st
     spacing_min = jnp.min(safe_spacing)
     ny, nz = grid_shape[1:]
 
+    # 推进到下一体元，同时输出当前段长度、入口和出口信息。
     def step(carry, _):
         cell, position, active = carry
         crossing = jnp.where(moving, ((cell + offsets).astype(dtype) - entry_point) / safe_velocity, jnp.inf)

@@ -49,7 +49,7 @@ def host_path(value):
 
 # 作用：读取对象的 OBJ，返回其在场景坐标系中的三角形顶点数组（N×3×3，float32），用于与原生几何逐面对照。
 # 说明：只支持一个未缩放、未旋转的放置（位置文件 1 行 5 列），平移为 (x - 场景宽/2, z, y - 场景长/2)；
-#       面积近似为 0 的退化三角形被剔除（与原生几何一致，待核对）。
+#       与 facetrtcore.cpp 一样，丢弃两条边叉积的模平方不超过 1e-16 的退化三角形。
 def object_triangles(item, scene):
     vertices, faces = [], []
     with host_path(item['fileName']).open() as stream:
@@ -114,7 +114,7 @@ def main():
         if hashlib.sha256(binary.read_bytes()).hexdigest() != node['sourceStepSha256']:
             raise ValueError('Original step was changed: ' + token)
         # 步骤 2：布局为 [面元][侧 0/1][17 个量]；用到的列：0 温度(K)、4 Rn、5 H、6 LE、7 储热、
-        # 8 受光比例、9 受光温度(K)、10 阴影温度(K)，其余列含义待核对。
+        # 1–3 总/短波/长波辐射度，8 受光比例，9–10 受光/阴影温度(K)；11 起每波段两项，三波段时共 17 列。
         data = np.fromfile(binary, dtype='<f4').reshape(len(vertices), 2, -1)
         if data.shape[2] != 17 or not np.isfinite(data).all():
             raise ValueError('Invalid step field layout or values')

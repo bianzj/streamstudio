@@ -19,12 +19,14 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const spec = JSON.parse(readFileSync(join(root, 'tools', 'python-runtime.json'), 'utf8'))
 const args = process.argv.slice(2)
+// 取首次出现的命令行选项的后一项；未给出时让环境变量或规格文件接管。
 const option = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined }
 const prefix = resolve(option('--prefix') || process.env.STREAM_PYTHON_BUILD_ENV || join(process.env.LOCALAPPDATA || root, 'stream-studio-build', 'python312'))
 const channel = option('--channel') || process.env.STREAM_CONDA_CHANNEL || spec.channel
 const conda = [option('--conda'), process.env.STREAM_CONDA, 'C:\\work\\miniconda\\Scripts\\conda.exe', 'conda'].filter(Boolean)
   .find((candidate) => !/[\\/]/.test(candidate) || existsSync(candidate))
 
+// 同步执行选定的 conda 并转发安装日志，由调用方根据执行结果决定是否继续。
 function runConda(condaArgs) {
   console.log(`> ${conda} ${condaArgs.join(' ')}`)
   return spawnSync(conda, condaArgs, { stdio: 'inherit', windowsHide: true, shell: !/[\\/]/.test(conda) })

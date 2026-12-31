@@ -1,3 +1,4 @@
+# 校验光学系数表行数，跳过表头并把逗号换为空格；内容不变时保留目标文件时间戳。
 file(STRINGS "${SOURCE}" rows)
 list(LENGTH rows rowCount)
 if (NOT rowCount EQUAL 2002)

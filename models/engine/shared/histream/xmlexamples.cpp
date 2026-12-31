@@ -10,7 +10,7 @@
 //   4. 文件末尾（HEAD 行号约 417–2143）为旧版 createVoxelebxml 的整段注释备份（不参与编译）
 // 数据流：FileIO::readXml（路径为空）→ XmlExamples::xxx() → *Xml 结构。
 // 约定：旧式示例中的尺寸为 m，温度为 K，波段 waves 为 nm（10500 = 10.5 µm 热红外），
-//   太阳/观测角为 {天顶, 方位}（单位待核对，推测为度）。
+//   太阳角和观测角均按 {天顶角, 方位角} 排列，单位为度。
 // ==========================================================================
 
 //
@@ -48,6 +48,7 @@ std::shared_ptr<RaytracingXml> XmlExamples::raytracing()
     return m_pRaytracingXml;
 }
 
+// 按需构造体元辐射传输示例并确保工程目录存在。
 std::shared_ptr<VoxelRTXml> XmlExamples::voxelrt()
 {
     if (!m_pVoxelrtXml) createMinimalVoxelrtxml();
@@ -55,6 +56,7 @@ std::shared_ptr<VoxelRTXml> XmlExamples::voxelrt()
     return m_pVoxelrtXml;
 }
 
+// 按需构造体元能量平衡示例并确保工程目录存在。
 std::shared_ptr<VoxelEBXml> XmlExamples::voxeleb()
 {
     if (!m_pVoxelebXml) createMinimalVoxelebxml();
@@ -62,7 +64,7 @@ std::shared_ptr<VoxelEBXml> XmlExamples::voxeleb()
     return m_pVoxelebXml;
 }
 
-// 说明：水体 EB 示例；该入口在 src 中未发现调用（待核对，可能供回归/测试工具使用）。
+// 说明：首次调用时创建最小水体 EB 示例，每次返回配置前确保工程目录存在。
 std::shared_ptr<VoxelEBXml> XmlExamples::watereb()
 {
     if (!m_pWaterEBXml) createMinimalWaterEBxml();
@@ -75,7 +77,7 @@ std::shared_ptr<VoxelEBXml> XmlExamples::watereb()
 //   下方步骤：1 工程/设置；2 光源；3 传感器；4 背景；5 实体；6 光谱；7 热参数与属性；
 //   8 冠层/空气动力学；9 气象与大气文件。
 //   注意：只有 primEntity2（树）被放入 primEntities；spectralxmls 只含 soil/leaf，
-//   wall/roof、building 相关的光谱/属性虽定义但未加入（待核对是否有意）。
+//   propxmls 只含 soilset 和 leafbio；建筑实体、wall/roof 光谱及 buildup 属性均未加入示例。
 void XmlExamples::createVoxelebxml(){
     // DEFERRED[低] 可维护性: createVoxelebxml/createRaytracingxml/createVoxelrtxml 在 src 中无任何调用，且硬编码开发机绝对路径（C:\cases、F:\work）；若被误调用将直接因文件不存在失败，其中还含下面标出的参数错误；建议：删除或改为基于 rootDirectory() 的可运行示例。
     // 步骤 1：创建配置对象，设定工程目录、定义目录与采样/递归深度（n_sample = 32，maxDepth = 32）。
@@ -247,7 +249,7 @@ void XmlExamples::createVoxelebxml(){
 }
 
 
-// 作用：旧式 RayTracing 示例（aoyun 区域（待核对含义），OBJ 建筑 + 单树）。
+// 作用：旧式 RayTracing 示例，加载建筑 OBJ 和树木实例；aoyun 是示例目录名和 OBJ 实体名。
 // 说明：路径为开发机硬编码（F:\work\...），当前实现未被调用。
 //   步骤：1 工程/设置；2 传感器（1024×1024，两个视角，650/850/10500 nm）；3 光源；
 //   4 场景范围 5715×5081×10 m；5 OBJ 实体；6 光谱（逐波段反射/透射）；7 热参数。
@@ -457,7 +459,7 @@ void XmlExamples::createVoxelrtxml(){
 
 //    PropertyXml propertyXml1,propertyXml2,propertyXml3;
 //    propertyXml1 = {"soilset",Type::SOIL};
-//    propertyXml1.soilset = SoilSet{1,500,1180,1800,1.55,0.25,25,0.45};
+//    propertyXml1.soilset = SoilSet{1,500,1180,1800,1.55,25,0.25,0.45};
 //
 //    propertyXml2 = {"leafbio",Type::VEGETATION};
 //    propertyXml2.leafbio = LeafBio{25,8,0.01,4,0.6396,0.025,{0.2,0.3,288,313,328},25,0.4,0,1,1,0};
@@ -610,7 +612,7 @@ void XmlExamples::createVoxelrtxml(){
 //
 //         PropertyXml propertyXml1,propertyXml2,propertyXml3;
 //         propertyXml1 = {"soilset",Type::SOIL};
-//         propertyXml1.soilset = SoilSet{0,2000,1180,1800,1.55,0.25,25,0.45};
+//         propertyXml1.soilset = SoilSet{0,2000,1180,1800,1.55,25,0.25,0.45};
 //
 //         propertyXml2 = {"leafbio",Type::VEGETATION};
 //         propertyXml2.leafbio = LeafBio{80,9,0.01,3,0.6396,0.015,
@@ -775,7 +777,7 @@ void XmlExamples::createVoxelrtxml(){
 //
 //         PropertyXml propertyXml1,propertyXml2,propertyXml3;
 //         propertyXml1 = {"soilset",Type::SOIL};
-//         propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,0.25,25,0.45};
+//         propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,25,0.25,0.45};
 //
 //         propertyXml2 = {"leafbio",Type::VEGETATION};
 //         propertyXml2.leafbio = LeafBio{80,9,0.01,3,0.6396,0.015,
@@ -960,7 +962,7 @@ void XmlExamples::createVoxelrtxml(){
 //
 //         PropertyXml propertyXml1,propertyXml2,propertyXml3;
 //         propertyXml1 = {"soilset",Type::SOIL};
-//         // propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,0.25,25,0.45};
+//         // propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,25,0.25,0.45};
 //         propertyXml1.soilset = SoilSet{0,2000,1180,1800,1.55,25, 0.25,0.45};
 //
 //         propertyXml2 = {"leafbio",Type::VEGETATION};
@@ -1224,7 +1226,7 @@ void XmlExamples::createVoxelrtxml(){
 //
 //         PropertyXml propertyXml1,propertyXml2,propertyXml3;
 //         propertyXml1 = {"soilset",Type::SOIL};
-//         propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,0.25,25,0.45};
+//         propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,25,0.25,0.45};
 //
 //         propertyXml2 = {"leafbio",Type::VEGETATION};
 //         propertyXml2.leafbio = LeafBio{80,9,0.01,3,0.6396,0.015,
@@ -1367,7 +1369,7 @@ void XmlExamples::createVoxelrtxml(){
 //
 //         PropertyXml propertyXml1,propertyXml2,propertyXml3;
 //         propertyXml1 = {"soilset",Type::SOIL};
-//         propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,0.25,25,0.45};
+//         propertyXml1.soilset = SoilSet{1,2000,1180,1800,1.55,25,0.25,0.45};
 //
 //         propertyXml2 = {"leafbio",Type::VEGETATION};
 //         propertyXml2.leafbio = LeafBio{80,9,0.01,3,0.6396,0.015,
@@ -1977,8 +1979,8 @@ void XmlExamples::createVoxelrtxml(){
 //
 //     if (caseName == "diff_SMC")
 //     {
-//          int SMC = 35;//15,25,35
-//         m_pVoxelebXml->projectDir = R"(D:\data\field_data\Sim_homo_diff_SMC\LAI_2_Height_2_C3_80_summer_SMC_)" + std::to_string(SMC) + "//";
+//         int caseId = 35; // 旧目录和分组编号 15/25/35，并非传给模型的体积分数。
+//         m_pVoxelebXml->projectDir = R"(D:\data\field_data\Sim_homo_diff_SMC\LAI_2_Height_2_C3_80_summer_SMC_)" + std::to_string(caseId) + "//";
 //         m_pVoxelebXml->definedDir = R"(D:\code\filed_newest)";
 //
 //         m_pVoxelebXml->meteoxml.startTimeNode = 0;
@@ -2038,19 +2040,19 @@ void XmlExamples::createVoxelrtxml(){
 //         spectralXml1.type = spectralType::OTHER;
 //         spectralXml1.reflectances = {0.04};
 //         spectralXml1.transmittance ={0};
-//         if (SMC == 15)
+//         if (caseId == 15)
 //         {
 //             spectralXml1.path = R"(D:\data\field_data\Sim_homo_LAI_0.0_timeSeries\Spectral\\soilnew_high.txt)";// m_pVoxelebXml->definedDir + "\\defined\\soilnew_high.txt";
 //             spectralXml1.tau_tir = 0;
 //             spectralXml1.refl_tir = 0.04;
 //         }
-//         if (SMC==25)
+//         if (caseId == 25)
 //         {
 //             spectralXml1.path = R"(D:\data\field_data\Sim_homo_LAI_0.0_timeSeries\Spectral\\soilnew_medium.txt)";// m_pVoxelebXml->definedDir + "\\defined\\soilnew_high.txt";
 //             spectralXml1.tau_tir = 0;
 //             spectralXml1.refl_tir = 0.03;
 //         }
-//         if (SMC == 35)
+//         if (caseId == 35)
 //         {
 //             spectralXml1.path = R"(D:\data\field_data\Sim_homo_LAI_0.0_timeSeries\Spectral\\soilnew_low.txt)";// m_pVoxelebXml->definedDir + "\\defined\\soilnew_high.txt";
 //             spectralXml1.tau_tir = 0;
@@ -2075,15 +2077,15 @@ void XmlExamples::createVoxelrtxml(){
 //         PropertyXml propertyXml1,propertyXml2;
 //         propertyXml1 = {"soilset",Type::SOIL};
 //         propertyXml1.soilset = SoilSet{0,2000,1180,1800,1.55,25,0.25,0.45};
-//         if (SMC == 15)
+//         if (caseId == 15)
 //         {
 //             propertyXml1.soilset.rss = 3283;
 //         }
-//         if (SMC == 25)
+//         if (caseId == 25)
 //         {
 //             propertyXml1.soilset.rss = 919;
 //         }
-//         if (SMC == 35)
+//         if (caseId == 35)
 //         {
 //             propertyXml1.soilset.rss = 104;
 //         }
@@ -2206,4 +2208,3 @@ void XmlExamples::createVoxelrtxml(){
 //
 //
 // }
-

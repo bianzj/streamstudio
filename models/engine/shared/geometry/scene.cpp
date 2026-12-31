@@ -3,7 +3,7 @@
 // 功能：stream-engine 的场景构建——把工程中的背景、基元（树冠/建筑/水体等）和 OBJ 对象
 //       转换为 RayTracing 的网格/实例，或 VoxelRT/VoxelEB 的体元（NanoVDB 索引 + VoxelLink）。
 // 主要模块：
-//   1. 匿名命名空间：DEM 高程场读取与插值（demHeightField/demHeightAboveMinimum）、
+//   1. 匿名命名空间：DEM 高程场读取与插值（loadDemHeightField/demHeightAboveMinimum）、
 //      DEM 体元地表网格（createVoxelDemBackground）、火焰/雾体元筛选（keepParticipatingMediumVoxel）
 //   2. OBJ 体元化：三角形-体元裁剪求面积、SolidClosureIndex（建筑法向朝外）、voxelizeObjSurface
 //   3. 绑定名称到 id 的辅助模板（requiredId/mappedId/requiredMappedId/idOrZero）
@@ -93,6 +93,7 @@ struct DemHeightField {
 //       之后同一路径的每次调用都重新抛出同一个错误，而不是命中半成品缓存后静默返回“平地”。
 //       读取与缓存替换受互斥锁保护（场景构建可能并行调用）。
 namespace {
+// 通过 GDAL 读取指定 DEM，并保留源路径供后续诊断。
 DemHeightField loadDemHeightField(const std::string& requested)
 {
     DemHeightField loaded;
@@ -133,6 +134,7 @@ DemHeightField loadDemHeightField(const std::string& requested)
 }
 }  // namespace
 
+// 按路径缓存高程场或上次加载失败信息，用锁串行化缓存更新。
 const DemHeightField& demHeightField(const Background& background)
 {
     static std::mutex cacheMutex;
@@ -318,12 +320,14 @@ struct ObjVoxelCoord {
     int y;
     int z;
 
+    // 仅当三个整数格点坐标逐项相等时视为同一键。
     bool operator==(const ObjVoxelCoord& other) const {
         return x == other.x && y == other.y && z == other.z;
     }
 };
 
 struct ObjVoxelCoordHash {
+    // 组合三个坐标的哈希值，配合格点相等判断用于查重。
     size_t operator()(const ObjVoxelCoord& value) const noexcept {
         size_t seed = std::hash<int>{}(value.x);
         seed ^= std::hash<int>{}(value.y) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
@@ -336,6 +340,7 @@ struct ObjVoxelCoordHash {
 struct VoxelPolygon {
     std::array<glm::vec3, 192> points;
     size_t count = 0;
+    // 在裁剪多边形末尾写入顶点；调用者需保证容量足够。
     void push(const glm::vec3& point) { points[count++] = point; }
 };
 
@@ -479,6 +484,7 @@ public:
         }
     }
 
+    // 判断闭合检测索引中是否存在可查询的三角形。
     bool empty() const { return tris_.empty(); }
 
     // 作用：判断点 p（体元单位）是否在任一壳内——自 p 向 +y 发射竖直射线，
@@ -534,6 +540,7 @@ public:
 
 private:
     struct Tri { glm::vec3 a, b, c; uint32_t shell; };
+    // 沿父指针查找连通分量的根并压缩路径。
     uint32_t find(uint32_t value)
     {
         while (parent_[value] != value) {
@@ -542,13 +549,16 @@ private:
         }
         return value;
     }
+    // 将两个三角形所属分量的根合并。
     void unite(uint32_t left, uint32_t right)
     {
         left = find(left);
         right = find(right);
         if (left != right) parent_[right] = left;
     }
+    // 将世界 X 坐标换算为有效范围内的水平桶号。
     int cellX(float x) const { return std::clamp(static_cast<int>((x - origin_.x) / bucket_), 0, nx_ - 1); }
+    // 将世界 Z 坐标换算为有效范围内的另一维桶号。
     int cellZ(float z) const { return std::clamp(static_cast<int>((z - origin_.y) / bucket_), 0, nz_ - 1); }
     std::vector<Tri> tris_;
     std::vector<uint32_t> parent_;
@@ -835,7 +845,7 @@ int idOrZeroWarn(const MapType& values, const std::string& name, const char* kin
 // binding applies to both; the optional second binding overrides the roof.
 // 作用：规整基元建筑实体——把墙/屋顶双绑定补齐为两项，并在需要时从位置文件读取实例。
 // 位置文件每行 3–5 个数：x y z [scale [rotation]]，缺省 scale=1、rotation=0
-// （rotation 单位待核对）；非法行、scale≤0 或无实例都抛异常。
+// （rotation 以度为单位，传给 voxel_placement::Transform）；非法行、scale≤0 或文件内无实例都抛异常。
 // 副作用：重写 entity 的 meshNames/spectralNames/canopyNames/propNames 及
 // primDistributions/scales/rotations（后两者与实例数对齐，缺省补 1 与 0）。
 void preparePrimitiveBuilding(PrimEntity& entity)
@@ -882,6 +892,7 @@ void preparePrimitiveBuilding(PrimEntity& entity)
     }
 }
 
+// 准备树冠基元的分布信息，支持从位置文件读取实例。
 void preparePrimitiveCrown(PrimEntity& entity)
 {
     if (entity.isdisFromFile) {
@@ -899,6 +910,7 @@ void preparePrimitiveCrown(PrimEntity& entity)
     entity.rotations.resize(entity.primDistributions.size(), 0.0f);
 }
 
+// 根据实例的变换需求清理不再使用的原型网格。
 template<typename IO>
 void removeUnusedPrimitiveMeshes(const PrimEntity& entity, const std::shared_ptr<IO>& modelio)
 {
@@ -908,6 +920,7 @@ void removeUnusedPrimitiveMeshes(const PrimEntity& entity, const std::shared_ptr
     modelio->m_meshio->meshLinks.resize(modelio->n_modelmesh);
 }
 
+// 将局部原型的占据体元按实例变换映射到场景网格。
 template<typename IO, typename Accessor>
 std::vector<voxel_placement::Cell> placePrimitive(const IO& modelio, Accessor& accessor,
     const PrimMesh& prototype, const PrimMesh* roof, const voxel_placement::Transform& transform, glm::ivec3 origin)
@@ -928,6 +941,7 @@ std::vector<voxel_placement::Cell> placePrimitive(const IO& modelio, Accessor& a
     return cells;
 }
 
+// 向场景的基元网格表追加世界坐标下的实例几何。
 template<typename IO>
 int appendWorldPrimitive(IO& modelio, PrimMesh mesh, const MeshLink& material)
 {
@@ -949,6 +963,7 @@ int appendWorldPrimitive(IO& modelio, PrimMesh mesh, const MeshLink& material)
     return modelio.n_instance++;
 }
 
+// 按实例姿态放置树冠并登记变换后的体元。
 template<typename IO, typename Accessor>
 void addTransformedCrown(IO& modelio, Accessor& accessor, const PrimMesh& prototype, const MeshLink& material,
                          const voxel_placement::Transform& transform, const glm::ivec3& origin)
@@ -970,6 +985,7 @@ void addTransformedCrown(IO& modelio, Accessor& accessor, const PrimMesh& protot
     }
 }
 
+// 将建筑原型放入世界网格，保留建筑表面分类。
 template<typename IO, typename Accessor>
 void addTransformedBuilding(IO& modelio, Accessor& accessor, const PrimMesh& prototype, const PrimMesh& top,
                             const MeshLink& wallMaterial, const MeshLink& roofMaterial,
@@ -1331,7 +1347,7 @@ void finalizeHexMixtures(HexMixAccumulator& accumulator,
         for (const HexCategoryAccum& category : world->categories) rho += category.rho;
 
         // 3b：消光系数 CI 初值（Beer–Lambert：-ln(间隙)/投影面积，间隙下限 0.5/像素数 以避免 log(0)）。
-        //     model=10 为该描述符的类型编号（含义待核对）；rho 为各类别 rho 之和。
+        //     model=10 表示单尺度混合 HEX；各类别的 rho 求和后取非负值，乘以方向加权的轴系数得到消光系数。
         //     未使用 LOD 表时 CI 随后由 hexneighbors::axisQ 重新计算覆盖。
         VoxelHex mixed{};
         mixed.model = 10;
@@ -1397,7 +1413,7 @@ void finalizeHexMixtures(HexMixAccumulator& accumulator,
             if (found == hierarchy.end()) {
                 throw std::runtime_error("HEX LOD table missing parent voxel");
             }
-            // LOD 根节点（model=5）：a=最细层索引、b=层数（含义待核对）；
+            // LOD 根节点（model=5）：b 为总层数，a=b−1 为最细层索引，供 ResolveHierarchyTransmission 限定最大深度；
             // 各层子细胞为 model=6 的节点，ax/ay/az/rho 取自 LOD 表；
             // 六个面的 beta 存于 children[6]、children[7]（由 overlapLogRatio 用最细层网格计算）。
             auto& root = voxelio->voxelHexs[hexId];
@@ -1656,7 +1672,7 @@ bool createObjFilledVoxels(Scene* scene, PrimEntity& entity,
     }
 
     // 步骤 1：属性网格（propertyMesh）划分。meshNames 多于 1 个时每个名字是独立网格，各自绑定
-    // 光谱/热/冠层；否则整份 OBJ 作为一个网格（旧版单绑定建筑预留两个槽，放置阶段只用第 1 个，待核对）。
+    // 光谱/热/冠层；否则使用整份 OBJ。单绑定建筑有两个属性槽，但放置时 voxelMeshCount=1，只遍历第 0 槽。
     const bool separateMeshes = entity.meshNames.size() > 1U;
     const bool legacyBuildingFaces = !separateMeshes
         && entity.type == Type::BUILDING;
@@ -2785,7 +2801,7 @@ bool Scene::createPrimObjScene(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
 // 输出：modelio 的 primMeshes/meshLinks/instances/instanceLinks/voxellinks 与计数器
 //       n_modelmesh / n_instance / n_voxel；返回 true。
 // 坐标：形状先由 XYZ 转为 XZY（第二轴为高度，见 XYZ2XZY）；体元索引为整数格点，
-//       步长 stepsize_surface（水平）；放置点单位为米（待核对：与 DEM 同一坐标系）。
+//       放置点以场景米计，按 stepsize_surface 换算格点；DEM 采样按 sceneSize 映射到整图，不按地理坐标配准。
 bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<int32_t> &nanoBuilder,std::shared_ptr<VoxelebIO> &modelio, const Background& background){
 
     auto acc = nanoBuilder.getAccessor();
@@ -2851,7 +2867,7 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
     meshlink1.type = (int) type;
     meshio->meshLinks.emplace_back(meshlink1);
 
-    // 火/雾等“参与介质”由冠层 structureType 为 2 或 3 标识（待核对：各编号含义见 Canopy 定义）。
+    // 参与介质的 structureType 编码与 fileio.cpp 一致：2 为火焰/烟，3 为雾。
     const Canopy* mediumCanopy = meshlink1.canopyId >= 0 &&
         static_cast<size_t>(meshlink1.canopyId) < meshio->canopies.size()
         ? &meshio->canopies[meshlink1.canopyId] : nullptr;
@@ -2885,8 +2901,8 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
         ///-----------------------------------------------------------------------------
         ///
         ///------------------------------------------------------------------------------
-        // semiRange：场景水平半宽（体元数，四舍五入），实例矩阵的平移由此移到以场景中心为原点
-        // （待核对：与 NanoVDB 索引原点的对应关系）。
+        // semiRange 为四舍五入的场景水平半宽（格数）。无旋转缩放时，实例平移用 shift0 − semiRange 居中；
+        // NanoVDB 仍以场景边界为水平起点，格键为 shift0 + localVoxel，不减半宽。
         glm::ivec3 semiRange = glm::vec3{floor(modelio->voxelSize_XZY.x / 2.0+0.5), 0,
                                          floor(modelio->voxelSize_XZY.z / 2.0+0.5)};;
 
@@ -3491,7 +3507,7 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     /// iN cg space: (voxelsize.x - voxelsize.x/2, voxelsize.y, voxelsize.z - voxelsize.z/2)
     ///-------------------------------------
     // 步骤 3：背景实例：水平方向平移半个场景（四舍五入）使场景中心落在原点，
-    // 高度方向减去 loader.minElevation（待核对：DEM 路径下该值是否被赋值）。
+    // 竖向减去新建 loader 的默认值 0；createVoxelDemBackground 已按 DEM 最低高程归零，不改 loader.minElevation。
     Instance bgInstance{};
     bgInstance.meshId = static_cast<uint32_t>(n_modelmesh);
     glm::mat4 bgunit = glm::mat4(1.0f);
@@ -3691,18 +3707,14 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
                                    voxelEntity.thermalNames, 0, "thermal");
     meshlink1.canopyId = type == Type::WATER ? 0 :
         mappedId(meshio->canopyNames, voxelEntity.canopyNames, 0, "canopy");
-//    if (type == Type::VEGETATION) {
-//        // meshlink1.leafbioId = meshio->leafbioNames.find(propName)->second;
-//        meshlink1.bioId = meshio->leafbioNames.find(propName1)->second;
-//    } else if (type == Type::SOIL || type == Type::BUILDING) {
-//        //  meshlink1.soilsetId = meshio->soilsetNames.find(propName)->second;
-//        meshlink1.bioId = meshio->soilsetNames.find(propName1)->second;
-//    }
+    // 2026-12-08 参数统一：VoxelRT 基元与 OBJ 同样读取绑定土壤，不能默认取 0 号材质的含水量。
+    if (type == Type::SOIL)
+        meshlink1.bioId = mappedId(meshio->soilsetNames, voxelEntity.propNames, 0, "soil property");
     //  meshlink1.aeroId = meshio->aeroNames.find(aeroName)->second;
     meshlink1.type = (int) type;
     meshio->meshLinks.emplace_back(meshlink1);
 
-    // 火/雾等“参与介质”由冠层 structureType 为 2 或 3 标识（待核对：各编号含义见 Canopy 定义）。
+    // 参与介质的 structureType 编码与 fileio.cpp 一致：2 为火焰/烟，3 为雾。
     const Canopy* mediumCanopy = meshlink1.canopyId >= 0 &&
         static_cast<size_t>(meshlink1.canopyId) < meshio->canopies.size()
         ? &meshio->canopies[meshlink1.canopyId] : nullptr;
@@ -3736,8 +3748,8 @@ bool Scene::createPrimObj_Crown(PrimEntity & voxelEntity,nanovdb::GridBuilder<in
         ///-----------------------------------------------------------------------------
         ///
         ///------------------------------------------------------------------------------
-        // semiRange：场景水平半宽（体元数，四舍五入），实例矩阵的平移由此移到以场景中心为原点
-        // （待核对：与 NanoVDB 索引原点的对应关系）。
+        // semiRange 为四舍五入的场景水平半宽（格数）。无旋转缩放时，实例平移用 shift0 − semiRange 居中；
+        // NanoVDB 仍以场景边界为水平起点，格键为 shift0 + localVoxel，不减半宽。
         glm::ivec3 semiRange = glm::vec3{floor(modelio->voxelSize_XZY.x / 2.0+0.5), 0,
                                          floor(modelio->voxelSize_XZY.z / 2.0+0.5)};;
 
@@ -3902,13 +3914,8 @@ bool Scene::createPrimObj_Crowns(PrimEntity & voxelEntity,nanovdb::GridBuilder<i
         // 形状文件路径不读取热属性绑定，固定使用 0 号热属性条目。
         meshlink1.thermalId = 0;
         meshlink1.canopyId = mappedId(meshio->canopyNames, voxelEntity.canopyNames, 0, "canopy");
-//        if (type == Type::VEGETATION) {
-//            // meshlink1.leafbioId = meshio->leafbioNames.find(propName)->second;
-//            meshlink1.bioId = meshio->leafbioNames.find(propName1)->second;
-//        } else if (type == Type::SOIL || type == Type::BUILDING) {
-//            //  meshlink1.soilsetId = meshio->soilsetNames.find(propName)->second;
-//            meshlink1.bioId = meshio->soilsetNames.find(propName1)->second;
-//        }
+        if (type == Type::SOIL)
+            meshlink1.bioId = idOrZeroWarn(meshio->soilsetNames, propName1, "soil property");
         //  meshlink1.aeroId = meshio->aeroNames.find(aeroName)->second;
         meshlink1.type = (int) type;
         meshio->meshLinks.emplace_back(meshlink1);
@@ -4317,7 +4324,7 @@ bool Scene::createPrimObj_Background(Background & background,nanovdb::GridBuilde
     /// iN cg space: (voxelsize.x - voxelsize.x/2, voxelsize.y, voxelsize.z - voxelsize.z/2)
     ///-------------------------------------
     // 步骤 3：背景实例：水平方向平移半个场景（四舍五入）使场景中心落在原点，
-    // 高度方向减去 loader.minElevation（待核对：DEM 路径下该值是否被赋值）。
+    // 竖向减去新建 loader 的默认值 0；createVoxelDemBackground 已按 DEM 最低高程归零，不改 loader.minElevation。
     Instance bgInstance{};
     bgInstance.meshId = static_cast<uint32_t>(n_modelmesh);
     glm::mat4 bgunit = glm::mat4(1.0f);

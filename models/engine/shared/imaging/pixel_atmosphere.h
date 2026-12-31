@@ -38,9 +38,11 @@ struct PixelAtmosphereSample {
 
 class PixelAtmosphereLut {
 public:
+    // 仅在已绑定查找表且表本身有效时允许采样。
     bool valid() const { return m_table && m_table->valid; }
     // 实际打开的文件（.csv 回退到 .bin 时为 .bin），供 scene_summary 记录。
     std::string openedPath() const { return m_table ? m_table->openedPath : std::string(); }
+    // 检查当前大气模型与气溶胶组合是否被查找表覆盖。
     bool hasModel(const std::string& model, const std::string& aerosol) const
     {
         return valid() && atmosphere_lut_detail::hasModel(*m_table, model, aerosol);
@@ -55,6 +57,7 @@ public:
         return valid();
     }
 
+    // 复用三维引擎的 LUT 插值并映射到像元大气样本，表无效时返回默认值。
     PixelAtmosphereSample sample(const std::string& model, const std::string& aerosol, double waterVapor, double visibility,
                                  double altitudeKm, double zenithDeg, double wavelengthNm) const
     {

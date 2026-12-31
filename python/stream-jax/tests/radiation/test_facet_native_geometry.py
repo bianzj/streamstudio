@@ -10,6 +10,7 @@ from streamjax.radiation.facet_graph import facet_areas_from_vertices, load_face
 from streamjax.radiation.facet_rt import build_visibility_graph
 
 
+# 与原生 GPU 的面元可见性图比较天空、地面和边计数。
 def test_native_gpu_geometry():
     fixture = Path(__file__).with_name("facetrt_reference")
     native = json.loads((fixture / "geometry512.json").read_text())

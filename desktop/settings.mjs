@@ -8,7 +8,7 @@
 //      返回 (operation, key, value) 形式的同步处理函数，支持 get / set / remove
 //   3. 写入采用“先写 .tmp 再 rename”的原子替换，避免半写入文件
 // 数据流：主进程 IPC（渲染进程经 sendSync 调用）→ 本函数 → renderer-settings.json
-// 与其他文件关系：由 desktop 主进程入口创建并挂到 IPC 处理器（待核对具体调用点）。
+// desktop/main.mjs 传入 app.getPath('userData')，通过 stream-studio:settings 同步 IPC 调用。
 // 约定：值只能是字符串或 null；null 作为“墓碑”，表示该键已被显式删除，
 //       防止旧 origin 的 localStorage 值再次被迁移；单个值上限 5 MB（UTF-8 字节）。
 // ==========================================================================

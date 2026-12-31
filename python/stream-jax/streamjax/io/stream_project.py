@@ -91,6 +91,7 @@ class StreamRasterProduct(NamedTuple):
     units: tuple[str, ...]
 
 
+# 将栅格产品和元数据关联到来源工程。
 @dataclass(frozen=True)
 class StreamRasterProducts:
     project: PreparedStreamProject
@@ -107,6 +108,7 @@ def _unified_scene(project):
     location, time, observation = (shared.get(key) or {} for key in ("location", "time", "observation"))
     surface, view = (dict(engine.get(key) or {}) for key in ("surface", "view"))
 
+    # 把显式常量封装为值字段，其余输入保留栅格描述。
     def raster_or_constant(field, value):
         field = field or {}
         if field.get("file") and field.get("mode") != "value":
@@ -399,6 +401,7 @@ def _fixed_diffuse_fraction(energy, s):
     return default
 
 
+# 用像元引擎键值及其来源构造设置对象。
 def _settings(settings, overrides):
     values = settings.flat()
     origins = {key: settings.origin(key) for key in values}
@@ -407,6 +410,7 @@ def _settings(settings, overrides):
     return Settings("st", values, origins)
 
 
+# 按地类组装地表、叶光学、发射率和热点等参数。
 def _class_material(item, soils, atmosphere, aero, energy, eb, s):
     kind = item.get("surface", "vegetation")
     ground = {**soils, **(item.get("ground") or {})}
@@ -496,10 +500,13 @@ def _class_material(item, soils, atmosphere, aero, energy, eb, s):
                                s["limit.emissivity_min"], s["limit.emissivity_max"]))
     if energy.get("leafEmissivity") is not None:
         emissivity = float(np.clip(float(energy["leafEmissivity"]), s["limit.emissivity_min"], s["limit.emissivity_max"]))
+    saturated = float(ground.get("saturatedMoisture", c["saturated_moisture"]))
+    if not 0.0 <= saturated <= 1.0:
+        raise ValueError("ground.saturatedMoisture must be in [0, 1] m3/m3")
     surface = stream_surface(settings=s)._replace(
         height=float(canopy.get("height", c["canopy_height"])), leaf_width=float(canopy.get("leafWidth", c["leaf_width"])),
         leaf_emissivity=emissivity, soil_emissivity=dry,
-        saturated_moisture=float(ground.get("saturatedMoisture", c["saturated_moisture"])), leaf=leaf,
+        saturated_moisture=saturated, leaf=leaf,
         temperature_cap=s["limit.ice_temperature_cap"] if ground_surface in ("snow", "ice", "glacier") and energy.get("iceMelt", True) else 0.0,
         reference_height=float(energy.get("referenceHeight", atmosphere.get("referenceHeight", c["reference_height"]))),
         co2=float(atmosphere.get("co2", s["param.leaf.co2_ppm"])),
@@ -546,6 +553,7 @@ def _take_chunks(selected, solve, leaves, chunk_size, gather=None):
         yield ids, jax.tree.map(lambda value: np.asarray(value[:len(ids)]), result)
 
 
+# 仅展平空间行列维，保留时间或波段等尾轴。
 def _flat(values, grid):
     return np.asarray(values).reshape((grid.shape[0] * grid.shape[1],) + np.shape(values)[2:])
 
@@ -575,6 +583,7 @@ def _components(project, required):
     return np.where((values >= 150.0) & (values <= 400.0), values, np.nan)
 
 
+# 组合观测几何、坡度坡向、覆盖度和地形模式。
 def _layout(project, read, solar_angles):
     scene, grid = project.scene, project.grid
     surface, view = scene["surface"], scene.get("view") or {}
@@ -623,13 +632,17 @@ def _layout(project, read, solar_angles):
     return geometry, (slope, aspect, coverage), terrain_mode, float(terrain.get("endFraction", 0.0)), location
 
 
-def _user_moisture(values, s=None):
-    """土壤体积含水量输入规则（用户栅格与强迫 swvl1 路径共用，与引擎 config.h kSoilMoistureMin/Max 一致）：
-    大于 1 按百分数 ÷100，再截到 st.limit.soil_moisture_min/max（0.05–0.55）；非有限值保持 NaN。"""
+def _user_moisture(values, s=None, *, default=None):
+    """用户栅格与 swvl1 均为 m³/m³。越界值显式回退，物理响应范围另行限幅，NoData 保持 NaN。"""
     s = s if s is not None else resolve("st", None, ("st",), "_user_moisture")
     values = np.asarray(values, dtype=float)
-    fraction = np.where(values > 1.0, values / 100.0, values)
-    return np.where(np.isfinite(values), np.clip(fraction, s["limit.soil_moisture_min"], s["limit.soil_moisture_max"]), np.nan)
+    invalid = np.isfinite(values) & ((values < 0.0) | (values > 1.0))
+    if np.any(invalid):
+        fallback = s["param.class_defaults.default_soil_moisture"] if default is None else default
+        warnings.warn(f"{np.count_nonzero(invalid)} soil moisture values outside [0, 1] m3/m3; using {fallback} m3/m3",
+                      UserWarning, stacklevel=2)
+        values = np.where(invalid, fallback, values)
+    return np.where(np.isfinite(values), np.clip(values, s["limit.soil_moisture_min"], s["limit.soil_moisture_max"]), np.nan)
 
 
 def _weather(prepared, grid, overpass):
@@ -645,6 +658,7 @@ def _weather(prepared, grid, overpass):
             or abs(float(times[-1]) - overpass.timestamp()) > 0.5):
         raise ValueError("prepared STREAM schedule must increase to the project overpass with positive steps")
 
+    # 将时间序列广播到每个网格位置，时间轴置于末尾。
     def time_series(values):
         values = np.asarray(values)
         if values.shape in (grid.shape, (grid.height, grid.width)):
@@ -686,6 +700,7 @@ def _fill_longwave(weather, s):
     return weather[:4] + (np.where(missing, estimate, down),) + weather[5:]
 
 
+# 整理反演目标、仪器、观测角度、有效性及云掩码。
 def _inversion_config(scene, geometry, read, s=None):
     config = scene.get("inversion") or {}
     target = config.get("target", "none")
@@ -774,6 +789,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     if energy.get("surfaceTemperatureNormalisation", "retrieval") not in ("retrieval", "directional"):
         raise ValueError("surfaceTemperatureNormalisation must be retrieval or directional")
 
+    # 以工程目录和当前网格为基准读取输入字段。
     def read(field, label, *, default=None):
         return read_field(field, grid, project.path.parent, label, default=default)
 
@@ -782,6 +798,18 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         raise ValueError("expected STREAM classes.json version 1")
     soils, atmosphere, aero = (classes.get(key) or {} for key in ("soil", "atmosphere", "aerodynamics"))
     moisture_default = float(soils.get("defaultMoisture", s["param.class_defaults.default_soil_moisture"]))
+    if not 0.0 <= moisture_default <= 1.0:
+        raise ValueError("soil.defaultMoisture must be in [0, 1] m3/m3")
+
+    def surface_moisture():
+        """Validate a constant before broadcasting; raster outliers are handled per pixel."""
+        field = fields.get("soilMoisture") or {}
+        if field.get("mode") == "value" or not field.get("file"):
+            value = field.get("value")
+            if value is not None and not 0.0 <= float(value) <= 1.0:
+                raise ValueError("surface.soilMoisture must be in [0, 1] m3/m3")
+        return _user_moisture(read(field, "soil moisture", default=moisture_default), s, default=moisture_default)
+
     raw_class = code = read(fields["type"], "IGBP class")
     code_ok = np.isfinite(code) & (code > -0.5) & (code < 255.5)
     code = np.where(code_ok, np.floor(np.where(code_ok, code, 0.0) + 0.5), -1).astype(np.int16)
@@ -799,6 +827,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     count = grid.shape[0] * grid.shape[1]
     products = {}
 
+    # 按产品输出所需的布局分配结果数组。
     def allocate(name, bands, unit):
         bands = tuple(bands)
         units = tuple(unit for _ in bands) if isinstance(unit, str) else tuple(unit)
@@ -881,10 +910,9 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         if original_moisture == "era5":
             if prepared_forcing.soil_moisture is None:
                 raise ValueError("prepared STREAM forcing must supply overpass soil moisture for the project’s ERA5 source")
-            # 2026-12-08 参数统一：强迫 swvl1 路径与用户栅格同一规则（>1 按百分数，截断 0.05–0.55），与引擎一致（原未截断）
-            raw_moisture = _user_moisture(_pixel_values(prepared_forcing.soil_moisture, grid), s)
+            raw_moisture = _user_moisture(_pixel_values(prepared_forcing.soil_moisture, grid), s, default=moisture_default)
         elif original_moisture == "user":
-            raw_moisture = _user_moisture(read(fields.get("soilMoisture"), "soil moisture", default=moisture_default), s)
+            raw_moisture = surface_moisture()
         else:
             raise ValueError("STREAM soil moisture source must be era5 or user")
         initial = np.broadcast_to(np.where(valid_weather[..., -1], skin, np.nan)[..., None], grid.shape + (4,))
@@ -903,7 +931,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         flux_output = allocate("eb_fluxes", FLUX_NAMES + (("ice melt heat flux",) if has_ice else ()),
                                FLUX_UNITS + (("W m-2",) if has_ice else ()))
     else:
-        raw_moisture = _user_moisture(read(fields.get("soilMoisture"), "soil moisture", default=moisture_default), s)
+        raw_moisture = surface_moisture()
         initial = _components(project, bool(thermal_names or inversion == "lsct" or analysis_fields is not None))
         if analysis_output:
             # Native RT analysis rasters start as complete copies of the supplied background.
@@ -1010,6 +1038,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
         gather = None
         if instrument is not None:
             wavelength, is_lst, sigma = instrument
+            # 合并掩码、取值范围和观测算子的有效性检查。
             def prepare_rows(area, moisture, sun_z, sun_a, slope, aspect, density, down, values, obs_z, obs_a, mask):
                 area = jnp.where(water | ~jnp.isfinite(area), 0., area)
                 m = jnp.where(jnp.isfinite(moisture), jnp.clip(moisture, 0., 1.), moisture_default)
@@ -1034,6 +1063,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
             window = inversion_options.get("window", s["param.inversion.window"]) if inversion == "lsct" else 1
             gather = window_samples(selected, raw_class, window, chunks)
 
+        # 区分能量平衡与分量温度路径，并屏蔽无效视角的热产品。
         def solve(leaf_area, moisture, sza, saa, vza, vaa, slope, aspect, density, down, fd, initial_t, *extra):
             down, down_air = down[0], down[1]   # 2026-12-09 方法选项（决定 #5）：(L↓, 过境气温)
             # 2026-12-15：有逐像元叶片参数时取该像元的 [N, Cab, Cw, Cdm, Cs, Car, Anth]，否则地类常数（原路径）
@@ -1131,6 +1161,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                             reject_qa_bits=assimilation.get("rejectQaBits", 895), joint=joint, settings=cls)
                 prior_lai, prior_m = leaf_area, m
 
+                # 将分量温度交给热观测算子合成预测。
                 def thermal_prediction(temperature, area, humidity):
                     if assimilation_kind == "components":
                         return temperature
@@ -1152,6 +1183,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                                            wet_soil_emissivity=wet, initial_air_temperature=extra[9], hourly_temperatures=extra[10],
                                            bin_width=bin_width, settings=cls, liberty_tables=liberty_tables,
                                            optical_tables=optical_tables)
+                    # 仅接受全部隐式求导有效且求解收敛的预测。
                     def predict(control):
                         solved = base.predict_state(control)
                         yhat = thermal_prediction(solved.temperature, control[2], control[0])
@@ -1163,6 +1195,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                     prior = energy_background(candidate, settings=cls)
                     analysis = assimilate(op, obs_y, prior, vcmax_active=(prior_lai > 0) &
                                           ((candidate.leaf.pathway == 3) | (candidate.leaf.pathway == 4)), **opts)
+                    # 构造与给定树结构匹配的空状态，浮点字段用 NaN 填充。
                     def _empty_state(_):
                         spec = jax.eval_shape(op.predict_state, prior)
                         return jax.tree_util.tree_map(
@@ -1171,6 +1204,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
                         )
                     state = jax.lax.cond(analysis.fit.valid, op.predict_state, _empty_state, analysis.fit.analysis)
                 else:
+                    # 从候选状态生成用于反演的观测向量。
                     def predict(control):
                         area = control[4] if optical_analysis else prior_lai
                         yhat = thermal_prediction(control[:4], area, prior_m)
@@ -1254,6 +1288,7 @@ def render_stream_project(project, *, prepared_forcing=None, solar_angles=None, 
     return StreamRasterProducts(project, shaped, metadata)
 
 
+# 仅在大气配置为字典且显式启用时开启订正。
 def _pixel_atmosphere_enabled(scene):
     config = scene.get("atmosphere")
     return isinstance(config, dict) and bool(config.get("enabled", False))
@@ -1329,6 +1364,7 @@ def write_stream_geotiffs(result: StreamRasterProducts, output_dir=None, *, crop
         for target in targets.values():
             if target.exists():
                 raise FileExistsError(target)
+    # 用当前分块的网格读取辐射传输背景分量。
     def rt_background(block_grid):
         return _components(replace(result.project, grid=block_grid), True)
 

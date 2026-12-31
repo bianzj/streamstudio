@@ -100,7 +100,7 @@ std::vector<std::vector<float>> Utils::readNumericRows(const std::string& path,
 
 // 作用：读取对象实例位置文件，每行格式 "x y z [scale] [rotation]"。
 // 说明：缺省 scale=1、rotation=0（PositionRecord 默认值）；少于 3 列，或给出 scale 但 scale<=0（含 NaN）
-//       的行被丢弃并计入警告；没有任何有效实例时抛异常。rotation 单位（待核对，按调用方约定）。
+//       的行被丢弃并计入警告；没有任何有效实例时抛异常。rotation 按度原样读取，scene.cpp 取负并转为弧度后绕世界 Y 轴旋转。
 std::vector<Utils::PositionRecord> Utils::readPositionFile(const std::string& path)
 {
     size_t skipped = 0;

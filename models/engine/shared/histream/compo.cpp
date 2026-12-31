@@ -372,7 +372,7 @@ std::vector<Spectral> Compo::resolveSpectrals(const SpectralXml& material,
 
 // 模块：VoxelEB 模式的属性准备（热属性、光谱、冠层、叶/土/水参数）。
 // 输入：VoxelebXml；输出：modelio->m_meshio 的 thermals、spectrals（传感器波长）、
-//       fixedSpectrals（固定波长 400..2400 nm 每 1 nm + 10500 nm，用于能量平衡的短波/长波，待核对用途）、
+//       fixedSpectrals（能量平衡用的材质光谱：短波 400–2400 nm，每 1 nm 一点，末项为热红外 10500 nm）、
 //       canopies、leafbios、soilsets、watersets 及对应 Names 字典。
 // 说明：VoxelEB 描述符布局固定，各类属性为空时追加占位项，避免空缓冲。
 // 返回：成功返回 true（与 createCompOptical 一致；此前成功路径返回 false，三个调用点均不检查返回值）。
@@ -481,7 +481,7 @@ bool Compo::createCompProperty(std::shared_ptr<FileIO> &fileio, std::shared_ptr<
 // 输入：bsmCoeff（GSV 基函数 gsv1/2/3_、水吸收 kw_、水折射率 nw_）；
 //       BSMParam：BSMBrightness、BSMlat/BSMlon（光谱形状的球坐标，度）、SMC（土壤含水量）。
 // 输出：spectrals 先清空，再逐波长追加 {rwet, 0}（土壤不透射；与 fluspect 一致，开头清空输出向量）。
-// 方法：干土光谱 = GSV 基函数的加权和；湿土用水膜（film 厚度）的 Lekner–Dorf 型模型（待核对）。
+// 方法：加权合成三条 GSV 基光谱得到干土反射率，再调用 leafoptics::soilwatReflectance 计算水膜影响下的湿土反射率。
 void Compo::bsm(const OptCoeff& bsmCoeff,BSMParam bsm,std::vector<Spectral>& spectrals){
 
     spectrals.clear();
@@ -497,7 +497,7 @@ void Compo::bsm(const OptCoeff& bsmCoeff,BSMParam bsm,std::vector<Spectral>& spe
     float lon = bsm.BSMlon;
     // 2026-12-08 公式统一（规范 §1.12）：湿土反射率改为调用与 st（shared/imaging/physics/optics.cpp）共用的
     // SCOPE soilwat 单波长内核 leafoptics::soilwatReflectance（shared/optics/bsm_soil.h）：k = 1..6 层水膜 Poisson 混合、
-    // 双程水膜透过率，SMC 先经 normalizeSoilMoisture（>1 按百分数，夹到 [0.05, 0.55]）。
+    // 双程水膜透过率，SMC 先经 normalizeSoilMoisture 限幅到 [0.05, 0.55] m³/m³。
     // 旧闭式 rdry·e^−μ + Rw(1−e^−μ) + Radd(e^{twμ}−1)e^−μ（单程 tw、Radd 不含 tw、不截断）删除，
     // 它在 SWIR 偏高 7–28 %（formula-inventory A8）。
     float rd = 3.1415926/180.0;

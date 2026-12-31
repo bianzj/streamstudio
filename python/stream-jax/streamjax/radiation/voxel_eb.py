@@ -53,6 +53,7 @@ class VoxelEBShortwave(NamedTuple):
     emissivity: jnp.ndarray
 
 
+# 汇集体元网格、材料、太阳可见性、角度积分和热辐射边界。
 class _PreparedRadiation(NamedTuple):
     grid: object
     materials: object
@@ -90,6 +91,7 @@ class _AngularKernels(NamedTuple):
     projection: jnp.ndarray
 
 
+# 预处理短波与长波共用的网格、光学和光照条件。
 def _prepare_radiation(scene, optics, light, wavelength_nm, directions, direction_weights, max_steps, s,
                        *, solar_periodic_traversals=0, solar_max_steps=None, transport=None, geometry_only=False):
     p = s.section("param.voxel_rt")
@@ -161,6 +163,7 @@ def _prepare_radiation(scene, optics, light, wavelength_nm, directions, directio
         faces_sun |= jnp.arange(grid.active.size) >= grid.first_face.size
     sunlit = jnp.where(faces_sun, solar, 0.0)
 
+    # 先按材料广播参数，再按材料编号映射到网格。
     def per_material(value):
         return jnp.broadcast_to(jnp.asarray(value, dtype=mat.rho.dtype), (mat.rho.shape[0],))[grid.material_id]
 
@@ -185,11 +188,13 @@ def _prepare_radiation(scene, optics, light, wavelength_nm, directions, directio
                               None if plan is None else plan.longwave, None if plan is None else plan.receivers)
 
 
+# 按夹角余弦计算球形叶分布反射核并限制非负。
 def _spherical_leaf_reflection(cosine):
     c = jnp.clip(cosine, -1.0, 1.0)
     return jnp.maximum(_sqrt_nonnegative(1.0 - c**2) + (jnp.pi - _angle_from_cosine(c)) * c, 0.0)
 
 
+# 预计算离散方向间及太阳方向的散射核。
 def _angular_kernels(prepared, p, s):
     mat, sun = prepared.materials, prepared.light.sun
     direction, weights, projections = prepared.angular
@@ -197,6 +202,7 @@ def _angular_kernels(prepared, p, s):
     quadrature = weights / jnp.where(total > 0.0, total, 1.0)
     cosine = direction @ direction.T
 
+    # 用求积权重归一化相函数，零积分不作除法。
     def normalize_diffuse(phase):
         integral = quadrature @ phase
         return phase * quadrature[None, :] / jnp.where(integral > 0.0, integral, 1.0)
@@ -225,6 +231,7 @@ def _angular_kernels(prepared, p, s):
                            solar_transmission, projection)
 
 
+# 在定向表面模型与朗伯近似之间切换。
 def _surface_scattering(mat, material, normal, directions, weights, incoming, beam, sun, p):
     rho = mat.rho[material]
     cosine_in = jnp.maximum(directions @ normal, 0.0)
@@ -240,6 +247,7 @@ def _surface_scattering(mat, material, normal, directions, weights, incoming, be
     surface = jax.tree.map(lambda value: value[material], mat.surface)
     directional = (surface.water_model == 2) | ((surface.water_model == 0) & (surface.angular_strength > 0.0))
 
+    # 遍历方向及可见性，按需重算以节省求导内存。
     def evaluate(_):
         count = directions.shape[0]
         normals = jnp.broadcast_to(normal, (count, 3))
@@ -247,9 +255,11 @@ def _surface_scattering(mat, material, normal, directions, weights, incoming, be
         surface_rows = jax.tree.map(lambda value: jnp.broadcast_to(value, (count,)), surface)
         surface_beam = jax.tree.map(lambda value: value[None], surface)
 
+        # 仅正面方向计算反射源，背面返回零。
         def reflect(sample):
             direction, front = sample
 
+            # 合并加权散射入射与直射光束的反射贡献。
             def facet_source(_):
                 diffuse_weight = _surface_brdf(surface_rows, bands, normals, directions, -direction, p)
                 direct_weight = _surface_brdf(surface_beam, rho[None, :], normal[None, :], sun, -direction, p)[0]
@@ -262,19 +272,24 @@ def _surface_scattering(mat, material, normal, directions, weights, incoming, be
     return lax.cond(directional, evaluate, lambda _: lambert, None)
 
 
+# 按接收单元分批计算下一阶定向源。
 def _directional_source(prepared, previous, kernels, first_order, p):
     grid, mat, light = prepared.grid, prepared.materials, prepared.light
     directions, _, _ = prepared.angular
     weights = kernels.quadrature
     zero = jnp.zeros(previous.shape[1:], dtype=previous.dtype)
 
+    # 非活动单元不产生散射。
     def scatter(sample):
         cell, incoming = sample
         material = grid.material_id[cell]
         beam = jnp.where(first_order, prepared.sunlit[cell] * light.direct, 0.0)
 
+        # 区分实体表面与可透射的体积单元。
         def active(_):
+            # 体积单元按介质或叶群选择散射模型。
             def volume(_):
+                # 将叶群散射与太阳光束的方向贡献相加。
                 def foliage(_):
                     rho, tau = mat.rho[material], mat.tau[material]
                     projection = kernels.projection[:, material, None]
@@ -284,6 +299,7 @@ def _directional_source(prepared, previous, kernels, first_order, p):
                     direct = rho * kernels.solar_reflection[:, material, None] + tau * kernels.solar_transmission[:, material, None]
                     return diffuse + beam * direct
 
+                # 按介质单次散射反照率缩放漫射和太阳相函数项。
                 def medium(_):
                     g = mat.g[material]
                     phase = _medium_phase(kernels.cosine, g, p)
@@ -297,6 +313,7 @@ def _directional_source(prepared, previous, kernels, first_order, p):
 
                 return lax.cond(grid.medium[cell], medium, foliage, None)
 
+            # 用单元法线及表面材料计算定向散射。
             def solid(_):
                 return _surface_scattering(mat, material, grid.normal[cell], directions, weights, incoming, beam, light.sun, p)
 
@@ -330,6 +347,7 @@ def _hit_surface_source(prepared, cell, normal, direction, incident, first_order
     return jnp.sum(diffuse * irradiance, axis=0) + direct * beam
 
 
+# 由网格和周期重复限制确定路径容量。
 def _transport_steps(prepared, max_steps):
     if prepared.periodic_traversals and max_steps is None:
         return sum(prepared.grid.shape) * (1 + prepared.periodic_traversals)
@@ -361,15 +379,19 @@ def _directional_transport(prepared, max_steps, sources=None, *, surface_inciden
     zero = jnp.zeros(() if sky else sources.shape[-1:], dtype=grid.lad.dtype)
     empty = jnp.broadcast_to(zero, (directions.shape[0], *zero.shape))
 
+    # 只为活动接收体元积分，其他返回空贡献。
     def receive(sample):
         receiver, origin = sample
 
+        # 同时返回逐向辐亮度与求积加权值。
         def integrate(_):
             weights = _receiver_weights(grid, receiver, prepared.angular)
 
+            # 跳过积分权重为零的方向。
             def trace(ray):
                 angle, direction, projection, weight = ray
 
+                # 按体积与表面权重收集路径上的定向源。
                 def incoming(_):
                     track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection,
                                                                    max_steps, angle)
@@ -418,12 +440,14 @@ def _directional_transport(prepared, max_steps, sources=None, *, surface_inciden
     return _map_receivers(receive, grid, grid.receivers, prepared.batch_settings, steps, bands, retained_bytes=retained)
 
 
+# 迭代散射阶数，返回累计平均入射。
 def _directional_incident(prepared, sky_fields, orders, max_steps, kernels, gain, p):
     directional_gap, average_gap = sky_fields
     sky = prepared.light.sky
     previous = directional_gap[..., None] * sky
     mean = average_gap[:, None] * sky
 
+    # 推进一阶散射并按末阶系数加入累计量。
     def scatter(i, carry):
         incident, cumulative = carry
         source = _directional_source(prepared, incident, kernels, i == 0, p)
@@ -435,6 +459,7 @@ def _directional_incident(prepared, sky_fields, orders, max_steps, kernels, gain
     return lax.fori_loop(0, orders, jax.checkpoint(scatter), (previous, mean))[1]
 
 
+# 将一个光谱包内的直散辐射和光子量归并至状态网格。
 def _shortwave_packet(prepared, effective, sky_gap, orders, max_steps, p, control, s, kernels=None):
     grid, mat, light = prepared.grid, prepared.materials, prepared.light
     material = grid.material_id
@@ -457,6 +482,7 @@ def _shortwave_packet(prepared, effective, sky_gap, orders, max_steps, p, contro
         first = _sweep(grid, mat, no_sky, prepared.sunlit, sky, prepared.angular, max_steps, p, s, primary=True)
         incident = sky + (first * gain if orders == 1 else first)
 
+        # 保留本阶结果，仅在末阶累计时应用增益。
         def update(i, carry):
             previous, cumulative = carry
             current = _sweep(grid, mat, light, prepared.sunlit, previous, prepared.angular, max_steps, p, s,
@@ -486,6 +512,7 @@ def _shortwave_packet(prepared, effective, sky_gap, orders, max_steps, p, contro
 
     state_shape = _voxel_state_shape(grid)
 
+    # 沿谱轴求和并还原为状态形状。
     def integrate(value):
         return jnp.sum(value, axis=-1).reshape(state_shape)
 
@@ -494,6 +521,7 @@ def _shortwave_packet(prepared, effective, sky_gap, orders, max_steps, p, contro
                           integrate(diffuse * photon), integrate(direct * photon))
 
 
+# 判断定向传输是否启用并限制分包宽度。
 def _directional_plan(prepared, closure, width, orders, control):
     mode = control["shortwave_scattering_closure"] if closure is None else closure
     if mode not in ("auto", "scalar", "directional"):
@@ -517,6 +545,7 @@ def _directional_plan(prepared, closure, width, orders, control):
     return True, min(width, maximum_width)
 
 
+# 仅未截断的上行路径可以接收天空贡献。
 def _sky_escape(direction, track, escape):
     return jnp.where((direction[1] > 0.0) & ~track.truncated, escape, 0.0)
 
@@ -528,6 +557,7 @@ def _uncollided_proxy_sky(prepared, receiver, origin, direction, track, cells, s
     return _sky_escape(direction, track, escape)
 
 
+# 整合各谱包辐射与太阳可见性、日照份额。
 def _shortwave(prepared, optics, scattering_orders, max_steps, s, packet_size=None, *, scattering_closure=None):
     grid, mat, light, wave = prepared.grid, prepared.materials, prepared.light, prepared.wavelength_nm
     p = s.section("param.voxel_rt")
@@ -544,6 +574,7 @@ def _shortwave(prepared, optics, scattering_orders, max_steps, s, packet_size=No
     state_shape = _voxel_state_shape(grid)
     empty = VoxelRadiation(*(jnp.zeros(state_shape, dtype=mat.rho.dtype) for _ in VoxelRadiation._fields))
 
+    # 逐包推进短波传输，按需重算中间量。
     def transport(_):
         if directional:
             kernels = _angular_kernels(prepared, p, s)
@@ -551,6 +582,7 @@ def _shortwave(prepared, optics, scattering_orders, max_steps, s, packet_size=No
         else:
             kernels = None
 
+            # 依据传播方向和截断标记筛选天空逃逸量。
             def escape_to_sky(receiver, origin, direction, track, cells, solid, depth):
                 if prepared.leaf_midplanes is not None or grid.first_face is not None:
                     return _uncollided_proxy_sky(prepared, receiver, origin, direction, track, cells, solid, depth)
@@ -559,6 +591,7 @@ def _shortwave(prepared, optics, scattering_orders, max_steps, s, packet_size=No
 
             sky_gap = _angular_query(prepared, max_steps, escape_to_sky)
 
+        # 按树结构逐字段累加谱包结果。
         def add_packet(period, total):
             indices = period * width + jnp.arange(width)
             active = indices < wave.size
@@ -582,6 +615,7 @@ def _shortwave(prepared, optics, scattering_orders, max_steps, s, packet_size=No
                             prepared.emissivity.reshape(state_shape))
 
 
+# 取接收体的方向、投影与归一化权重。
 def _receiver_angles(prepared, receiver, rotation_settings):
     grid = prepared.grid
     angular = prepared.angular
@@ -594,6 +628,7 @@ def _receiver_angles(prepared, receiver, rotation_settings):
     return angular[0], angular[2], _receiver_weights(grid, receiver, angular)
 
 
+# 结合路径长度和元素字节数计算角度分批方案。
 def _angular_batches(prepared, max_steps, receivers, retained_bytes=0):
     grid = prepared.grid
     selected = grid.receiver_indices if receivers is None else receivers
@@ -605,20 +640,25 @@ def _angular_batches(prepared, max_steps, receivers, retained_bytes=0):
                         complex_geometry=complex_geometry)
 
 
+# 分批遍历指定单元及其接收位置。
 def _angular_query(prepared, max_steps, source, rotation_settings=None, receivers=None):
     grid = prepared.grid
     zero = jnp.zeros((), dtype=grid.lad.dtype)
     batch, width = _angular_batches(prepared, max_steps, receivers)
 
+    # 跳过不活动的接收单元。
     def receive(sample):
         receiver, origin = sample
 
+        # 按给定分批宽度累加角度贡献。
         def integrate(_):
             samples = (jnp.arange(prepared.angular[0].shape[0]), *_receiver_angles(prepared, receiver, rotation_settings))
 
+            # 只有权重为正时才追踪射线路径。
             def contribution(direction_sample):
                 angle, direction, projection, weight = direction_sample
 
+                # 将路径源项乘以当前方向的积分权重。
                 def transport(_):
                     track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection,
                                                                    max_steps, angle)
@@ -661,6 +701,7 @@ def _pack_proxy_events(w, capacity):
     return w.volume_id[indices], volume, w.surface_id[first], w.surface[first], rank[-1] > capacity
 
 
+# 保存路径单元、体积和表面权重及天空逃逸量。
 def _longwave_ray(prepared, receiver, origin, direction, track, cells, solid, depth, capacity=0):
     grid = prepared.grid
     if cells.size and (prepared.leaf_midplanes is not None or grid.first_face is not None):
@@ -674,6 +715,7 @@ def _longwave_ray(prepared, receiver, origin, direction, track, cells, solid, de
     return _LongwaveRay(cells, volume, surface, _sky_escape(direction, track, escape))
 
 
+# 用缓存权重聚合本次温度对应的体积、表面和天空辐射。
 def _apply_longwave_ray(prepared, ray, volume_exitance, solid_exitance):
     grid = prepared.grid
     boundary = ray.sky * prepared.sky_longwave
@@ -686,6 +728,7 @@ def _apply_longwave_ray(prepared, ray, volume_exitance, solid_exitance):
             + jnp.vecdot(ray.surface, solid_exitance[ray.surface_cells]) + ray.tail * last_source + boundary)
 
 
+# 按可用内存的八分之一分配缓存预算，另设上限与缺省值。
 def _longwave_budget(s):
     budget = int(s.get('param.voxel_eb_radiation.longwave_cache_bytes', -1))
     if budget >= 0:
@@ -723,10 +766,12 @@ def _longwave_cache(prepared, max_steps, s, receivers=None, *, budget_limit=None
     cells = jnp.arange(count) if receivers is None else jnp.clip(receivers, 0, grid.material_id.size - 1)
     batch, width = _angular_batches(prepared, max_steps, cells, angles * per_ray)
 
+    # 同时缓存各方向路径及权重，非活动单元权重为零。
     def receive(receiver):
         origin = grid.receivers[receiver]
         directions, projections, weights = _receiver_angles(prepared, receiver, s)
 
+        # 把当前路径压缩为长波传输所需记录。
         def trace(sample):
             angle, direction, projection = sample
             track, cells, _, solid, depth = _transport_path(prepared, receiver, origin, direction, projection,
@@ -743,6 +788,7 @@ def _longwave_cache(prepared, max_steps, s, receivers=None, *, budget_limit=None
     return rays, weights
 
 
+# 按发射率和面数换算吸收长波并恢复状态形状。
 def _longwave(prepared, temperature, max_steps, s, *, cache=None, receivers=None):
     grid = prepared.grid
     if cache is None and receivers is None and prepared.exchange_table is not None:
@@ -763,10 +809,12 @@ def _longwave(prepared, temperature, max_steps, s, *, cache=None, receivers=None
     volume_exitance = jnp.where(grid.medium, medium_exitance, black)
     solid_exitance = (1.0 - prepared.thermal_transmittance) * black
 
+    # 用当前灰体出射度评价一条长波路径。
     def grey_source(receiver, origin, direction, track, cells, solid, depth):
         ray = _longwave_ray(prepared, receiver, origin, direction, track, cells, solid, depth)
         return _apply_longwave_ray(prepared, ray, volume_exitance, solid_exitance)
 
+    # 没有可复用计划时重新执行角度积分。
     def retrace():
         return _angular_query(prepared, max_steps, grey_source, rotation_settings=s, receivers=receivers)
 
@@ -781,6 +829,7 @@ def _longwave(prepared, temperature, max_steps, s, *, cache=None, receivers=None
             incoming = _apply_longwave_ray(prepared, rays, volume, solid)
             return jnp.sum(jnp.where(weights > 0., weights * incoming, 0.), axis=-1)
 
+        # 将当前出射度交给预先生成的长波算子。
         def cached():
             return apply(volume_exitance, solid_exitance)
 
@@ -826,6 +875,7 @@ def voxel_eb_longwave(scene: VoxelScene, optics: VoxelEBOptics, light: VoxelEBLi
     return _longwave(prepared, temperature, max_steps, s)
 
 
+# 将双状态体元温度和表面温度拼到同一索引空间。
 def _scene_temperature(scene, shape):
     fields = (scene.temperature_sunlit, scene.temperature_shaded)
     base = jnp.stack(tuple(jnp.broadcast_to(jnp.asarray(t), shape) for t in fields), axis=-1)

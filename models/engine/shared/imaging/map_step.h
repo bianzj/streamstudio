@@ -1,3 +1,5 @@
+// 最大后验分析的有界步长求解；在固定容量的矩阵内仅处理当前有效控制变量。
+
 #pragma once
 
 #include <algorithm>

@@ -16,6 +16,7 @@ from streamjax.core.settings import resolve
 from streamjax.geometry.voxel_rays import VoxelPaths
 
 
+# 按接收行和方向保存体元索引、路段信息及可选光学厚度。
 class DiffusePaths(NamedTuple):
     row: jnp.ndarray
     linear: jnp.ndarray
@@ -25,8 +26,10 @@ class DiffusePaths(NamedTuple):
     truncated: jnp.ndarray
     depth: jnp.ndarray | None
 
+    # 从缓存重建单条路径，并按保存情况附上光学厚度。
     def ray(self, receiver, angle, shape):
         row = self.row[receiver]
+        # 在同一行号和角度位置取各路径字段。
         def select(x):
             return x[row, angle]
 
@@ -38,6 +41,7 @@ class DiffusePaths(NamedTuple):
         return track, None if self.depth is None else select(self.depth)
 
 
+# 关联漫射路径、长波缓存与几何及光学有效性标识。
 @partial(jax.tree_util.register_dataclass, data_fields=('paths', 'longwave', 'receivers'),
          meta_fields=('geometry_key', 'optical_key', 'status'))
 @dataclass(frozen=True, eq=False)
@@ -49,6 +53,7 @@ class VoxelTransport:
     optical_key: bytes | None
     status: str
 
+    # 按树叶数组的字节数汇总计划存储量。
     @property
     def nbytes(self):
         return sum(a.nbytes for a in jax.tree.leaves(self))
@@ -68,6 +73,7 @@ def _digest(*values):
     return digest.digest()
 
 
+# 分别生成几何键与光学键以支持分层失效。
 def _keys(scene, optics, wavelength_nm, directions, weights, max_steps, s, fixed):
     from .voxel_eb import VoxelEBOptics
     eb = isinstance(optics, VoxelEBOptics)
@@ -115,6 +121,7 @@ def prepare_voxel_transport(scene, optics, wavelength_nm, *, diffuse_directions=
                            VoxelIllumination)
     from .voxel_eb import VoxelEBLight, VoxelEBOptics, _longwave_budget, _longwave_cache, _prepare_radiation
 
+    # 构造不持有缓存且附带禁用原因的计划。
     def disabled(reason):
         return VoxelTransport(None, None, None, None, None, reason)
 
@@ -156,10 +163,13 @@ def prepare_voxel_transport(scene, optics, wavelength_nm, *, diffuse_directions=
     store_depth = fixed_extinction and required + n * angles * steps * size <= budget
     rows, width = _ray_batches(p, n, steps, 1, size, angles)
 
+    # 按行批次生成接收点路径记录。
     def build(ids, origins, dirs, projs):
+        # 对单个接收点按方向分批追踪。
         def receiver(inputs):
             i, origin = inputs
 
+            # 记录路段索引、长度、入口出口与截断状态，按需缓存厚度。
             def trace(sample):
                 direction, projection = sample
                 track, _, _, _, depth = _path(grid, origin, direction, projection, i, max_steps)
@@ -173,6 +183,7 @@ def prepare_voxel_transport(scene, optics, wavelength_nm, *, diffuse_directions=
     remaining = budget - sum(a.nbytes for a in jax.tree.leaves(paths)) - receivers.nbytes
     table = None
     if eb and store_depth and remaining > 0:
+        # 在剩余预算内建立长波交换缓存。
         def exchange(data, ids):
             rad = prepared._replace(grid=grid._replace(diffuse_paths=data))
             return _longwave_cache(rad, max_steps, s, ids, budget_limit=remaining)

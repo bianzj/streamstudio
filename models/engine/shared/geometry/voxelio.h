@@ -4,12 +4,12 @@
 // 主要模块：
 //   1. CPU 侧体元数据：NanoVDB 网格句柄、体元链接、体元聚集指数/体密度、光谱与热学参数
 //   2. GPU 侧缓冲区指针（nvvk::Buffer）：辐射、净辐射、温度、生物物理、土壤、阻抗、
-//      通量、土壤热历史等（各缓冲区的具体结构体见 structs.h，待核对）
+//      通量、土壤热历史等（主机布局见 shared/histream/structs_cg.h，着色器布局见 shared/shader/histream/parameters.h）
 //   3. 能量平衡状态 EBState（m_state）与其缓冲区
 // 关系：被 voxelrtio.h、voxelebio.h 通过 std::shared_ptr<VoxelIO> 持有；缓冲区在各模式的
 //       buffer.cpp 中创建/销毁，在 descriptor.cpp 中绑定描述符；本类本身只存放数据，不含逻辑。
 // 注意：部分缓冲区只在 VoxelEB 中创建（如 m_pRaaBuffer、m_pRssBuffer、m_pFluxBuffer、
-//       m_pTLASTBuffer），VoxelRT 路径下为空指针（待核对）。
+//       m_pTLASTBuffer）；VoxelRT 的 Buffer::createBuffer 不分配这四项，其 shared_ptr 保持默认空值。
 // ==========================================================================
 
 //
@@ -29,6 +29,7 @@
 // 类：VoxelIO——体元模式的数据容器（成员均为公开字段，无方法）。
 class VoxelIO {
 public:
+    // 创建体元数据容器，实际网格与设备缓冲稍后装配。
     VoxelIO(){};
 
 

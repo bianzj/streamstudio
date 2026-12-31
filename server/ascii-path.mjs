@@ -66,6 +66,7 @@ function comparable(path) {
   return process.platform === 'win32' ? text.toLowerCase() : text
 }
 
+// 转义路径中的正则元字符，按字面值替换。
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // 路径前缀的正则源码：各段之间允许任意长度的正反斜杠（兼容 JSON 里转义成 \\ 的写法与混用斜杠）。
@@ -114,6 +115,7 @@ export function createPathMapper(aliasMap) {
   }
 }
 
+// 把日志中的临时别名还原成真实路径。
 export function mapBack(text, aliasMap) {
   return createPathMapper(aliasMap)(text)
 }
@@ -128,6 +130,7 @@ export function createTextMapper(aliasMap) {
   if (!normalizePairs(aliasMap).length) return IDENTITY_MAPPER
   let pending = ''
   return {
+    // 拼接未完成的尾行后再执行路径还原。
     push(text) {
       const data = pending + String(text ?? '')
       const cut = Math.max(data.lastIndexOf('\n'), data.lastIndexOf('\r'))
@@ -139,6 +142,7 @@ export function createTextMapper(aliasMap) {
       pending = data.slice(cut + 1)
       return map(data.slice(0, cut + 1))
     },
+    // 处理没有换行符的最后一段文本。
     flush() {
       const rest = pending
       pending = ''
@@ -164,6 +168,7 @@ export function activeAliasLinks() {
 // 别名根目录候选（按优先级、去重）。target 为空时不含“目标所在盘根”的那一项。
 export function aliasRootCandidates(target = '', env = process.env) {
   const roots = []
+  // 将非空候选根目录转成绝对路径。
   const add = (path) => { if (path) roots.push(resolve(path)) }
   add(readEnv(env, 'STREAM_STUDIO_ALIAS_ROOT'))
   add(tmpdir())
@@ -186,6 +191,7 @@ function pointsTo(link, target) {
   try { return comparable(realpathSync(link)) === comparable(realpathSync(target)) } catch { return false }
 }
 
+// 保留文件系统错误码及错误消息。
 const reasonOf = (error) => `${error?.code ? `${error.code}：` : ''}${String(error?.message || error).split('\n')[0]}`
 
 // 只删除链接本身：先 lstat 确认是符号链接/junction，再 unlink（失败再试 rmdir，非递归）。
@@ -200,6 +206,7 @@ export function removeAliasLink(link) {
   return true
 }
 
+// 按路径键登记并增加链接引用计数。
 function acquire(key, link, target) {
   const entry = registry.get(key) || { count: 0 }
   entry.count += 1
@@ -321,11 +328,13 @@ export function sweepAsciiAliases(options = {}) {
 // ---------------------------------------------------------------------------
 
 const ROLE_LABELS = { engine: '引擎目录', run: '运行目录', cwd: '工作目录', shared: '共享资源目录', resource: '资源目录', seproject: '运行工程' }
+// 仅匹配带 Windows 盘符的绝对路径。
 const isDriveAbsolute = (value) => /^[A-Za-z]:[\\/]/.test(value)
 
 // 尚未收尾的运行（进程退出时同步收尾）。
 const pendingRuns = new Set()
 let exitHookInstalled = false
+// 只注册一次退出清理，避免重复释放。
 function installExitHook() {
   if (exitHookInstalled) return
   exitHookInstalled = true
@@ -335,6 +344,7 @@ function installExitHook() {
 // 对 JSON 里的每个字符串值调用 rewrite，返回值不同则就地替换；返回被替换的个数。
 function rewriteStrings(node, rewrite) {
   let changed = 0
+  // 遍历嵌套字段，将字符串路径交给映射逻辑。
   const visit = (container, key) => {
     const item = container[key]
     if (typeof item === 'string') {
@@ -371,6 +381,7 @@ export function prepareAsciiRun(options) {
   const createAlias = options.createAlias || createAsciiAlias
   const inactive = {
     active: false, engine, args, cwd, record: null, runtimeInput: undefined, runtimeInputOriginal: undefined, aliasMap: [],
+    // 无需别名时原样透传文本，生命周期钩子为空操作。
     mapper: () => IDENTITY_MAPPER, mapText: (text) => text, attach() {}, abandon() {}, dispose() {}
   }
   // 2026-12-15：模式判定走统一协议 isSceneSolver（facetrt / eFacetRT / facet-rt 等都识别）。
@@ -380,6 +391,7 @@ export function prepareAsciiRun(options) {
   const failures = [] // { role, target, reason }
   const unmapped = [] // 无法别名、仍含非 ASCII 字符的资源路径
   const byTarget = new Map() // comparable(real) → handle | null（失败也缓存，避免重复尝试）
+  // 相同目标复用已建立的目录别名。
   const aliasFor = (role, target) => {
     const key = comparable(target)
     if (byTarget.has(key)) return byTarget.get(key)
@@ -500,6 +512,7 @@ export function prepareAsciiRun(options) {
   // 收尾：恢复运行工程原文、释放别名。close 之后不会再有引擎读取别名，后处理只用真实路径。
   let attached = false
   let finished = false
+  // 幂等结束本次映射，注销待清理记录并释放资源。
   const finish = (handlers = {}) => {
     if (finished) return
     finished = true
@@ -519,15 +532,19 @@ export function prepareAsciiRun(options) {
 
   return {
     active, engine: launchEngine, args: launchArgs, cwd: launchCwd, record, runtimeInput, runtimeInputOriginal, aliasMap,
+    // 为独立输出流创建带尾行缓存的还原器。
     mapper: () => createTextMapper(aliasMap),
     mapText: createPathMapper(aliasMap),
+    // 将资源释放绑定到子进程关闭事件。
     attach(child, handlers = {}) {
       attached = true
       child.once('close', () => finish(handlers))
       // 'error' 也可能是 kill 失败（进程仍在运行），只有根本没有启动成功（无 pid）才收尾。
       child.once('error', () => { if (child.pid === undefined) finish(handlers) })
     },
+    // 启动失败且未绑定子进程时回收资源。
     abandon() { if (!attached) finish() },
+    // 主动结束本次映射并清理资源。
     dispose() { finish() }
   }
 }

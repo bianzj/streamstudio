@@ -4,7 +4,7 @@
 // 数据流：被 raytrace_.rchit 发出的次级射线（missIndex = 1，payload location 1）调用。
 //   命中时不进入本着色器（isShadowed 保持调用方的初值），因此语义为“未命中即未被遮挡”。
 // 与其他文件的关系：配套 raytrace_.rchit；与 raytrace_.rmiss（主光线 miss）并列于 SBT 的 miss 组。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460
@@ -41,6 +41,7 @@
 
 layout(location = 1) rayPayloadInEXT bool isShadowed;
 
+// 通过位置 1 的布尔载荷通知命中阶段：探测射线没有遇到遮挡。
 void main()
 {
     // 次级射线没打到任何几何 → 未被遮挡。

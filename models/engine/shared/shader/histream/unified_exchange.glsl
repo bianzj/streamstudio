@@ -157,7 +157,7 @@ const float UE_SOIL_SOLID_CAPACITY = 2.0e6;
 const float UE_WATER_CAPACITY = 4.186e6;
 // §1.18 墙体室内 Robin 边界
 const float UE_INDOOR_CONVECTION = 7.69;
-const float UE_INDOOR_TEMPERATURE = 297.15;
+const float UE_INDOOR_TEMPERATURE = 295.15; // 建筑供暖 22 °C，与 kIndoorTemperature 一致
 // §1.19 Charnock
 const float UE_CHARNOCK_ALPHA = 0.011;
 const float UE_CHARNOCK_SMOOTH = 0.11;
@@ -204,6 +204,7 @@ const float UE_CHARNOCK_START_Z0 = 1.0e-4;
 // 工具
 // --------------------------------------------------------------------------
 bool ue_finite(float x) { return !(isnan(x) || isinf(x)); }
+// 用符号与绝对值计算实立方根，避免负数直接取分数次幂。
 float ue_cbrt(float x) { return x == 0.0 ? 0.0 : sign(x) * pow(abs(x), 1.0 / 3.0); }
 
 // --------------------------------------------------------------------------
@@ -303,6 +304,7 @@ float ue_airKinematicViscosity(float airTemperature, float pressurePa) {
         return UE_NU0 * pow(UE_NU_FALLBACK_TEMPERATURE / UE_NU_TEMPERATURE0, UE_NU_EXPONENT);
     return UE_NU0 * (UE_NU_PRESSURE0 / pressurePa) * pow(airTemperature / UE_NU_TEMPERATURE0, UE_NU_EXPONENT);
 }
+// 将 kB⁻¹ 夹到统一范围，非有限值采用缺省粗糙度比。
 float ue_clampKb(float kb) { return ue_finite(kb) ? clamp(kb, UE_KB_MIN, UE_KB_MAX) : UE_KB_FALLBACK; }
 // Yang 2008（裸土/冰雪）。C++ kbYang2008。
 float ue_kbYang2008(float z0m, float ustar, float sensible, float density, float viscosity) {
@@ -337,6 +339,7 @@ float ue_heatRoughnessKb(int scheme, float z0m, float ustar, float sensible, flo
     if (scheme == UE_KB_BRUTSAERT_SMOOTH) return ue_kbBrutsaertSmooth(z0m, ustar, viscosity);
     return ue_kbYang2008(z0m, ustar, sensible, density, viscosity);
 }
+// 由动量粗糙度与 kB⁻¹ 转换为热力粗糙度。
 float ue_heatRoughness(float z0m, float kb) { return max(z0m * exp(-kb), UE_Z0H_MIN); }
 // 2026-12-09 方法选项（决定 #2）：constant kB⁻¹；返回 vec2(kB⁻¹, 回退标志 0/1)：≤ 0 或非有限 → 2.3026，> 25 → 25。
 // C++ constantHeatRoughnessKb。
@@ -444,17 +447,28 @@ float ue_doe2ForcedTerm(float wind, int exposure) {
     if (exposure == UE_EXPOSURE_LEEWARD) return UE_DOE2_LEEWARD_A * pow(v, UE_DOE2_LEEWARD_B);
     return UE_DOE2_WINDWARD_A * pow(v, UE_DOE2_WINDWARD_B);
 }
-// DOE-2 h_c（exposure：迎风/背风/平均）。C++ doe2Convection。
-float ue_doe2Convection(float deltaT, float cosTilt, float wind, float roughnessMultiplier, int exposure) {
+// 2026-12-08 参数统一：水平屋面朝上侧按迎风，其余风向未知取平均（同 facetphysics::doe2Exchange）。
+int ue_urbanExposure(bool urbanRoof, float cosTilt) {
+    return urbanRoof && cosTilt >= 1.0 - 1.0e-6 ? UE_EXPOSURE_WINDWARD : UE_EXPOSURE_AVERAGE;
+}
+// DOE-2 h_c 与 d(h_c·ΔT)/dT 一起按同一暴露计算，FacetEB、VoxelEB 共用。
+float ue_doe2Convection(float deltaT, float cosTilt, float wind, float roughnessMultiplier, int exposure, out float slope) {
     float rf = (ue_finite(roughnessMultiplier) && roughnessMultiplier > 0.0) ? roughnessMultiplier : UE_ROUGHNESS_MEDIUM_ROUGH;
     float hn = ue_tarpNaturalConvection(deltaT, cosTilt);
     float fw = ue_doe2ForcedTerm(wind, UE_EXPOSURE_WINDWARD);
     float fl = ue_doe2ForcedTerm(wind, UE_EXPOSURE_LEEWARD);
-    float hw = hn + rf * (sqrt(hn * hn + fw * fw) - hn);
-    float hl = hn + rf * (sqrt(hn * hn + fl * fl) - hn);
-    if (exposure == UE_EXPOSURE_WINDWARD) return hw;
-    if (exposure == UE_EXPOSURE_LEEWARD) return hl;
-    return 0.5 * (hw + hl);
+    float rw = sqrt(hn * hn + fw * fw), rl = sqrt(hn * hn + fl * fl);
+    float hw = hn + rf * (rw - hn), hl = hn + rf * (rl - hn);
+    float pw = 1.0 + rf * ((rw > 0.0 ? hn / rw : 0.0) - 1.0);
+    float pl = 1.0 + rf * ((rl > 0.0 ? hn / rl : 0.0) - 1.0);
+    float h = exposure == UE_EXPOSURE_WINDWARD ? hw : exposure == UE_EXPOSURE_LEEWARD ? hl : 0.5 * (hw + hl);
+    float dhdhn = exposure == UE_EXPOSURE_WINDWARD ? pw : exposure == UE_EXPOSURE_LEEWARD ? pl : 0.5 * (pw + pl);
+    slope = h + dhdhn * hn / 3.0;
+    return h;
+}
+float ue_doe2Convection(float deltaT, float cosTilt, float wind, float roughnessMultiplier, int exposure) {
+    float slope;
+    return ue_doe2Convection(deltaT, cosTilt, wind, roughnessMultiplier, exposure, slope);
 }
 
 // --------------------------------------------------------------------------
@@ -482,16 +496,20 @@ float ue_leafBoundaryResistance(float leafWidth, float leafWind) {
     float w = ue_finite(leafWidth) ? leafWidth : 0.0;
     return UE_LEAF_BOUNDARY_COEFFICIENT * sqrt(max(w / u, UE_LEAF_RATIO_MIN));
 }
+// 按叶面积折算叶片边界层阻抗。
 float ue_canopyLeafBoundaryResistance(float leafWidth, float leafWind, float lai) {
     float area = ue_finite(lai) ? max(lai, UE_LAI_MIN) : UE_LAI_MIN;
     return ue_leafBoundaryResistance(leafWidth, leafWind) / area;
 }
+// 串联冠层上方、土壤廓线和边界层的阻抗。
 float ue_soilPathResistance(float above, float soilProfile, float soilBoundary) {
     return max(above + soilProfile + soilBoundary, UE_RESISTANCE_MIN);
 }
+// 按地表面积合并叶片路径与冠层上方的阻抗。
 float ue_leafPathResistanceGround(float above, float lai, float leafWidth, float leafWind) {
     return max(above + ue_canopyLeafBoundaryResistance(leafWidth, leafWind, lai), UE_RESISTANCE_MIN);
 }
+// 将冠层上方与叶片边界项统一到单位叶面积。
 float ue_leafPathResistancePerLeaf(float above, float lai, float leafWidth, float leafWind) {
     float area = ue_finite(lai) ? max(lai, 0.0) : 0.0;
     return max(area * above + ue_leafBoundaryResistance(leafWidth, leafWind), UE_RESISTANCE_MIN);
@@ -518,10 +536,12 @@ float ue_canopySoilResistance(int network, float above, float lai, float soilPro
     if (network == UE_CANOPY_SCOPE) return ue_scopeSoilResistance(above, lai, soilProfile, soilBoundary);
     return ue_soilPathResistance(above, soilProfile, soilBoundary);
 }
+// 按方法编码选择地表网络或 SCOPE 网络，返回单位叶面积阻抗。
 float ue_canopyLeafResistancePerLeaf(int network, float above, float lai, float leafWidth, float leafWind) {
     if (network == UE_CANOPY_SCOPE) return ue_scopeLeafResistance(above, lai, leafWidth, leafWind);
     return ue_leafPathResistancePerLeaf(above, lai, leafWidth, leafWind);
 }
+// 选择同一冠层网络，返回单位地表面积的叶片阻抗。
 float ue_canopyLeafResistanceGround(int network, float above, float lai, float leafWidth, float leafWind) {
     if (network == UE_CANOPY_SCOPE) return ue_scopeLeafResistanceGround(above, lai, leafWidth, leafWind);
     return ue_leafPathResistanceGround(above, lai, leafWidth, leafWind);
@@ -535,10 +555,12 @@ float ue_prataEmissivity(float vapourPressure, float airTemperature) {
     float xi = UE_PRATA_XI * max(vapourPressure, 0.0) / airTemperature;
     return 1.0 - (1.0 + xi) * exp(-sqrt(UE_PRATA_A + UE_PRATA_B * xi));
 }
+// 按 Prata 晴空发射率与空气温度求下行长波。
 float ue_prataLongwave(float vapourPressure, float airTemperature) {
     float t = ue_finite(airTemperature) ? airTemperature : 0.0;
     return ue_prataEmissivity(vapourPressure, airTemperature) * UE_SIGMA * (t * t * t * t);
 }
+// 仅用空气温度估算 Swinbank 晴空长波。
 float ue_swinbankLongwave(float airTemperature) {
     float t = ue_finite(airTemperature) ? max(airTemperature, 0.0) : 0.0;
     float t2 = t * t;
@@ -554,6 +576,7 @@ float ue_skyEmissivityBrutsaert1975(float vapourPressure, float airTemperature) 
     if (!(ue_finite(vapourPressure) && ue_finite(airTemperature)) || !(airTemperature > 0.0)) return 0.7;
     return UE_BRUTSAERT_SKY_A * pow(max(vapourPressure, UE_BRUTSAERT_VAPOUR_MIN) / airTemperature, 1.0 / 7.0);
 }
+// 按 Brutsaert 水汽压关系求晴空下行长波。
 float ue_brutsaertLongwave(float vapourPressure, float airTemperature) {
     float t = ue_finite(airTemperature) ? airTemperature : 0.0;
     return ue_skyEmissivityBrutsaert1975(vapourPressure, airTemperature) * UE_SIGMA * (t * t * t * t);
@@ -572,6 +595,7 @@ float ue_skyTemperature(float longwave) {
     if (!ue_finite(longwave) || !(longwave > 0.0)) return 0.0;
     return pow(longwave / UE_SIGMA, 0.25);
 }
+// 从等效天空温度按黑体关系还原下行长波。
 float ue_skyLongwave(float skyTemperature) {
     float t = ue_finite(skyTemperature) ? max(skyTemperature, 0.0) : 0.0;
     return UE_SIGMA * (t * t * t * t);
@@ -592,6 +616,7 @@ float ue_skyAngularRadiance(float longwave, float cosTheta, int model, float air
     float mean = 0.5 * (1.0 - muMin * muMin);
     return isotropic * (1.0 + UE_UNSWORTH_B / emissivity * (-log(mu) - mean));
 }
+// 为未传入全部参数的调用方提供方向性天空辐亮度入口。
 float ue_skyAngularRadiance(float longwave, float cosTheta, int model) {
     return ue_skyAngularRadiance(longwave, cosTheta, model, -1.0);
 }
@@ -603,13 +628,16 @@ float ue_saturationVapourPressure(float kelvin) {
     float c = kelvin - UE_KELVIN;
     return UE_TETENS_A * pow(10.0, UE_TETENS_B * c / (UE_TETENS_C + c));
 }
+// 按边界层和气孔导度加权空气与叶内水汽压。
 float ue_leafSurfaceVapourPressure(float gb, float gs, float ea, float ei) {
     float b = max(gb, UE_CONDUCTANCE_MIN), s = max(gs, 0.0);
     return (b * max(ea, 0.0) + s * ei) / (b + s);
 }
+// 由环境 CO₂、同化量与边界层导度估算叶面 CO₂。
 float ue_leafSurfaceCO2(float ca, float assimilation, float gb) {
     return max(ca - UE_BOUNDARY_CO2_RATIO * assimilation / max(gb, UE_CONDUCTANCE_MIN), UE_CS_MIN);
 }
+// 按净同化量、湿度和叶面 CO₂ 估计气孔导度。
 float ue_ballBerryConductance(float assimilation, float cs, float rhs, float g0, float slope) {
     float base = max(g0, 0.0);
     if (!(assimilation > 0.0)) return base;
@@ -656,7 +684,9 @@ bool ue_bbBisectUpdate(float ci, float target, inout float lower, inout float up
     if (ci > target) upper = ci; else lower = ci;
     return false;
 }
+// 利用空气密度将摩尔导度换算为速度导度。
 float ue_molarToVelocity(float molar, float density) { return molar * UE_MOLAR_MASS_AIR / max(density, 1.0e-6); }
+// 将速度导度换算为摩尔导度，限制过低的空气密度。
 float ue_velocityToMolar(float velocity, float density) { return velocity * max(density, 1.0e-6) / UE_MOLAR_MASS_AIR; }
 // 凝露：ea ≥ es_surf 时绕过 rs。C++ vapourResistance。
 float ue_vapourResistance(float ra, float rs, float ea, float esSurface) {
@@ -670,9 +700,11 @@ double ue_leafSurfaceVapourPressure_d(double gb, double gs, double ea, double ei
     double b = max(gb, double(UE_CONDUCTANCE_MIN)), s = max(gs, 0.0lf);
     return (b * max(ea, 0.0lf) + s * ei) / (b + s);
 }
+// 在双精度气孔迭代中估算叶面 CO₂ 浓度。
 double ue_leafSurfaceCO2_d(double ca, double assimilation, double gb) {
     return max(ca - 1.37lf * assimilation / max(gb, double(UE_CONDUCTANCE_MIN)), double(UE_CS_MIN));
 }
+// 用双精度求解叶面湿度与气孔导度的一致关系。
 double ue_bbStomatalConductance_d(double assimilation, double cs, double gb, double ea, double ei, double g0, double slope) {
     double base = max(g0, 0.0lf);
     if (!(assimilation > 0.0lf) || isnan(assimilation) || isinf(assimilation)) return base;
@@ -687,6 +719,7 @@ double ue_bbStomatalConductance_d(double assimilation, double cs, double gb, dou
     double gs = b > 0.0lf ? -2.0lf * c / (b + root) : (-b + root) / 2.0lf;
     return max(gs, base);
 }
+// 从当前净同化量和气孔导度求双精度胞间 CO₂ 目标值。
 double ue_bbCiTarget_d(double assimilation, double ca, double gb, double ea, double ei, double g0, double slope, double ciMin) {
     double cs = ue_leafSurfaceCO2_d(ca, assimilation, gb);
     if (!(assimilation > 0.0lf)) {
@@ -696,6 +729,7 @@ double ue_bbCiTarget_d(double assimilation, double ca, double gb, double ea, dou
     double gs = ue_bbStomatalConductance_d(assimilation, cs, gb, ea, ei, g0, slope);
     return max(ciMin, cs - 1.6lf * assimilation / max(gs, double(UE_CONDUCTANCE_MIN)));
 }
+// 根据当前胞间浓度与目标值的相对位置收紧双精度二分区间。
 bool ue_bbBisectUpdate_d(double ci, double target, inout double lower, inout double upper) {
     if (abs(ci - target) <= double(UE_BB_TOLERANCE) || upper - lower <= double(UE_BB_TOLERANCE)) return true;
     if (ci > target) upper = ci; else lower = ci;
@@ -722,9 +756,11 @@ vec2 ue_johansenSoilThermal(float saturatedMoisture, float moisture) {
     float kersten = saturation > UE_KERSTEN_THRESHOLD ? clamp(UE_KERSTEN_SLOPE * log2(saturation) * 0.30102999566398120 + 1.0, 0.0, 1.0) : 0.0;
     return vec2(dry + kersten * (saturated - dry), (1.0 - porosity) * UE_SOIL_SOLID_CAPACITY + theta * UE_WATER_CAPACITY);
 }
+// 用内表面与室内温差计算边界换热通量。
 float ue_indoorSurfaceFlux(float innerSurfaceTemperature, float indoorTemperature) {
     return UE_INDOOR_CONVECTION * (innerSurfaceTemperature - indoorTemperature);
 }
+// 合并风浪与黏性项，求水面的动量粗糙度。
 float ue_charnockRoughness(float ustar, float viscosity) {
     float u = ue_finite(ustar) ? max(ustar, UE_USTAR_MIN) : UE_USTAR_MIN;
     float nu = (ue_finite(viscosity) && viscosity > 0.0) ? viscosity : ue_airKinematicViscosity(-1.0, -1.0);

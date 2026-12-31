@@ -32,7 +32,9 @@ export const MAX_METADATA_FILE_BYTES = 256 * 1024      // metadata file on disk
 export const MAX_FORCING_FILES = 64
 const PARENT_SEGMENT = /(^|[\\/])\.\.([\\/]|$)/
 
+// 只接受非空且不是数组的对象。
 export const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+// 判断名称是否属于内置气象预设。
 export const isPresetName = (value) => typeof value === 'string' && FORCING_PRESETS.includes(value.trim())
 // A string metadata value is a path (not a preset name) when it has a separator or ends in .json.
 export const looksLikeMetadataPath = (value) => typeof value === 'string' && value.trim() !== '' && !isPresetName(value) && /[\\/]|\.json$/i.test(value.trim())
@@ -51,6 +53,7 @@ function realOrResolved(path) {
 // 模块：强迫规则工厂。normalizeHostPath 把主机路径规整为本机形式，windowsPath 用于错误信息
 // 与回写给引擎的路径。返回值汇总了本文件所有对外函数。clean 去掉首尾空白和引号。
 export function createForcingRules({ normalizeHostPath, windowsPath }) {
+  // 清理输入文本并转换成宿主机路径。
   const clean = (value) => normalizeHostPath(String(value ?? '').trim().replace(/^"|"$/g, ''))
 
   // Absolute, normalised, no ".." segments in what the user typed, no NUL.
@@ -62,6 +65,7 @@ export function createForcingRules({ normalizeHostPath, windowsPath }) {
     return resolve(text)
   }
 
+  // 将强迫数据路径绝对化并确认文件存在。
   function existingFile(value, label) {
     const path = absolutePath(value, label)
     if (!existsSync(path) || !statSync(path).isFile()) throw new Error(`${label}不存在：${windowsPath(path)}`)

@@ -27,7 +27,7 @@ bool Command::create(std::shared_ptr<FacetrtIO>& modelio)
 
 // 作用：运行 FacetRT 全流程（读取工程、辐射传输、写结果）。
 // 输入：modelio 的 inputPath、shaderDirectory、outputPath（可为空）；
-// 输出：runFacetRTCore 返回 0 时为 true，否则 false（核心内部把异常转为返回值 1）。
+// 输出：命令未就绪时直接返回 false；否则仅核心退出码为 0 时返回 true，不保存退出码。
 bool Command::runRT(std::shared_ptr<FacetrtIO>& modelio)
 {
     if (!modelio || !modelio->commandReady) {

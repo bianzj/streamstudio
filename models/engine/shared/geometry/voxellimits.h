@@ -16,6 +16,7 @@
 
 namespace voxellimits {
 
+// 为规模诊断中的整数插入分组分隔符。
 inline std::string grouped(uint64_t value)
 {
     std::string text = std::to_string(value);
@@ -53,6 +54,7 @@ inline void requireIndex32(const char* model, const char* tableName, uint64_t vo
 // X 方向连续、Z 方向分行。Y 固定为 1：VoxelRT 的 roundBarrier 依赖 WorkGroupID.y 恒为零。
 // 仅最后一行末尾有少量空线程，所有入口先用 voxelCount / fluidCellCount 检查下标。
 struct LinearGrid { uint32_t x, z; };
+// 将线性任务分配到设备允许的 X/Z 工作组范围内。
 inline LinearGrid linearGrid(uint64_t count, uint32_t width, uint32_t maxX, uint32_t maxZ)
 {
     if (!width || !maxX || !maxZ || count > UINT32_MAX)
@@ -66,6 +68,7 @@ inline LinearGrid linearGrid(uint64_t count, uint32_t width, uint32_t maxX, uint
     return {static_cast<uint32_t>(x), static_cast<uint32_t>(z)};
 }
 
+// 查询物理设备限制后计算当前任务的调度网格。
 inline LinearGrid dispatchGrid(VkPhysicalDevice device, uint64_t count, uint32_t width)
 {
     VkPhysicalDeviceProperties properties{};
@@ -80,6 +83,7 @@ inline LinearGrid dispatchGrid(VkPhysicalDevice device, uint64_t count, uint32_t
     }
     return linearGrid(count, width, maxX, properties.limits.maxComputeWorkGroupCount[2]);
 }
+// 设备可用时预检调度规模，超限时补充调用处的诊断上下文。
 inline void requireDispatch(VkPhysicalDevice device, const char* model, uint64_t count, uint32_t width)
 {
     if (!device) return;

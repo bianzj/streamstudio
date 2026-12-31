@@ -46,6 +46,7 @@ from streamjax.storage.soil import thermal_props
 from streamjax.storage.wall import make_slab
 
 
+# 将场景、气象节点、材质、传感器和迭代选项封装为可运行工程。
 class PreparedFacetEBProject(NamedTuple):
     scene: FacetForwardScene
     nodes: tuple[FacetForwardNode, ...]
@@ -61,6 +62,7 @@ class PreparedFacetEBProject(NamedTuple):
     method_settings: dict | None = None
 
 
+# 记录材料名、物理分支、叶宽及是否有显式定义。
 class _Material(NamedTuple):
     name: str
     params: dict
@@ -69,6 +71,7 @@ class _Material(NamedTuple):
     defined: bool
 
 
+# 维护面元到气柱的映射及面积、换热侧和相对高度。
 class _ColumnLayout(NamedTuple):
     columns: object
     facet_column: jax.Array
@@ -81,6 +84,7 @@ class _ColumnLayout(NamedTuple):
     height_above_ground: jax.Array | None = None
 
 
+# 由网格部件绑定的材质确定计算分支和叶宽。
 def _material_kind(part, records, canopies):
     record = records.get(part.material) or {}
     params = record.get("params") or {}
@@ -107,6 +111,7 @@ def _material_kind(part, records, canopies):
     return _Material(part.material, params, branch, width, bool(record))
 
 
+# 按 sRGB 分段传递函数还原线性强度。
 def _linear_srgb(data):
     data = np.clip(data, 0.0, 1.0)
     return np.where(data <= 0.04045, data / 12.92, ((data + 0.055) / 1.055) ** 2.4)
@@ -157,6 +162,7 @@ def _texture_deviation(path):
     return jnp.asarray(deviation / span, dtype=jnp.float32)
 
 
+# 计算纹理对材料光学量的调制因子。
 def _texture_factors(config, geometry, names, slots, rho, tau, project_path, assets_root, s):
     definitions = {item["name"]: item for item in config.get("spectra", ())}
     factor = jnp.ones((len(geometry.vertices),), dtype=jnp.float32)
@@ -178,6 +184,7 @@ def _texture_factors(config, geometry, names, slots, rho, tau, project_path, ass
     return factor
 
 
+# 打包材料光谱，并按槽位提取长波反射率与透射率。
 def _optical_material(project_path, config, geometry, wavelengths, custom, assets_root, tables, texture_factor, s):
     names = tuple(dict.fromkeys(geometry.spectrum_names))
     index = {name: k for k, name in enumerate(names)}
@@ -200,6 +207,7 @@ def _optical_material(project_path, config, geometry, wavelengths, custom, asset
     return material, np.asarray(rho[:, -1])[slots], np.asarray(tau[:, -1])[slots], np.asarray(tau[:, :count])
 
 
+# 根据场景几何建立气柱、换热侧和相对深度索引。
 def _column_layout(scene, is_leaf, leaf_width, s):
     geometry = triangle_geometry(scene.vertices)
     vertices = np.asarray(scene.vertices)
@@ -230,6 +238,7 @@ def _column_layout(scene, is_leaf, leaf_width, s):
                          rel_depth, lower, (int(nx), int(nz)), size, above_ground)
 
 
+# 为街谷耦合标注各面元的城市表面角色。
 def _urban_roles(scene, layout, is_leaf, is_building):
     ground = np.asarray(scene.is_ground)
     normal = np.asarray(scene.normal)
@@ -258,6 +267,7 @@ def _urban_roles(scene, layout, is_leaf, is_building):
     return jnp.asarray(roles)
 
 
+# 将工程中的光合路径和生理参数转换为叶模型输入。
 def _leaf_params(params):
     defaults = LeafParams()
     tparam = _numbers(params.get("Tparam")) or defaults.tparam
@@ -328,6 +338,7 @@ def _sky_view(graph):
     return np.where(denominator > 0, sky / np.maximum(denominator, 1), 1.0)
 
 
+# 按部件组装能量批次、储热批次和大气数据。
 def _part_batches(mesh, types, scene, layout, tir_rho, tir_tau, energy_tau, wave_slots, weather, control, s):
     first = weather[0]
     air_t = np.clip(first.air_temperature, 220.0, 340.0)
@@ -352,17 +363,16 @@ def _part_batches(mesh, types, scene, layout, tir_rho, tir_tau, energy_tau, wave
             method = ue.option_code("soilHeatMethod", soil_heat_method(control, params, default=s["method.soilHeatMethod"]))
             if not material.defined:
                 method = 1
-            moisture = _value(params, "SMC", 25.0)
-            moisture = np.clip(moisture * 0.01 if moisture > 1.0 else moisture, 0.0, 1.0)
+            moisture = _value(params, "SMC", 0.25)
             # 2026-12-08 参数统一：缺字段回退 rss 2000 / 120 → 200、rhos 1800 → 1100（cs×rhos = 1.298e6），镜像 facetrtcore.cpp
             resistance = max(0.0, _value(params, "rss", 200.0))
             conductivity = max(1.0e-3, _value(params, "lambdas", 1.55))
             capacity = max(1.0, _value(params, "cs", 1180.0)) * max(1.0, _value(params, "rhos", 1100.0))
-            # 2026-12-08 公式统一（规范 §1.14、§1.16）：同 facetrtcore.cpp soilSet：θs = Satwater（缺省 0.45，> 1 按百分数，
+            # 同 facetrtcore.cpp soilSet：θs = Satwater（缺省 0.45 m³/m³，
             # 夹 [0.05, 1]）；rssMethod 缺省 "sellers"（"constant" 用材质 rss），删除 θ < 0.03 时 LE = 0 的干土截断；
             # thermalMethod 缺省 "johansen"（λ、c·ρ 取 Johansen；"constant" 用材质 lambdas、cs·rhos）
             saturated = _value(params, "Satwater", s["param.soil.saturated_moisture_default"])
-            saturated = float(np.clip(saturated * 0.01 if saturated > 1.0 else saturated, 0.05, 1.0))
+            saturated = float(np.clip(saturated, 0.05, 1.0))
             # 2026-12-09 方法选项（决定 #8、#9）：材质 params.soilResistanceMethod / soilThermalMethod（旧 rssMethod /
             # thermalMethod 只作别名），无效取值回退推荐值并警告
             rss_method = _method("soilResistanceMethod", params.get("soilResistanceMethod"), params.get("rssMethod"),
@@ -433,6 +443,7 @@ def _part_batches(mesh, types, scene, layout, tir_rho, tir_tau, energy_tau, wave
     return tuple(batches), tuple(storage), atm
 
 
+# 用相同初始算例填充日照与阴影分支并附上索引。
 def _batch(seed, indices, scene, layout, outdoor_side=None):
     packed, = pack_facets((seed,), (seed,))
     ids = jnp.asarray(indices)
@@ -454,12 +465,15 @@ def _batch(seed, indices, scene, layout, outdoor_side=None):
     return packed._replace(indices=ids, sunlit=case, shaded=case)
 
 
+# 将当前节点的气象条件同步到批次两种光照状态。
 def _node_batches(batches, co2):
+    # 只替换叶片算例的 CO₂ 浓度，其他表面原样返回。
     def weather(case):
         return case._replace(co2=jnp.full_like(case.co2, co2)) if isinstance(case, LeafFacet) else case
     return tuple(batch._replace(sunlit=weather(batch.sunlit), shaded=weather(batch.shaded)) for batch in batches)
 
 
+# 组合传感器高度、大气查找表和大气状态。
 def _camera_atmosphere(config, sensor, project_path, assets_root):
     atmosphere = config.get("atmosphere") or {}
     if not atmosphere.get("enabled"):
@@ -623,6 +637,7 @@ def run_facet_eb_project(project, *, initial_state: FacetState | None = None, st
         sensor = prepared.sensor
         waves = sensor.wavelengths_nm
 
+        # 将相机图像写入当前步骤结果，保留其他输出。
         def camera(step):
             image = step.image
             if prepared.sensor_atmosphere is not None:
@@ -633,4 +648,3 @@ def run_facet_eb_project(project, *, initial_state: FacetState | None = None, st
 
         result = result._replace(steps=tuple(map(camera, result.steps)))
     return result
-

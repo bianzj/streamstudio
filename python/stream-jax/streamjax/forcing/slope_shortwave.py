@@ -36,6 +36,7 @@ def slope_shortwave(horizontal, solar_zenith, solar_azimuth, day_of_year=0, *, c
                                ridge_end_fraction, s)
 
 
+# 区分水平与倾斜接收面，整理直散分量及其限制标记。
 def _slope_shortwave_st(horizontal, zenith, azimuth, day, configured, enforce_limit, slope, aspect, cone_slope,
                         cone_density, ridge_slope, ridge_strike, ridge_density, ridge_end_fraction, s):
     z, az = jnp.deg2rad(zenith), jnp.deg2rad(azimuth)
@@ -79,10 +80,12 @@ def _slope_shortwave_st(horizontal, zenith, azimuth, day, configured, enforce_li
     ))
 
 
+# 将太阳方向投影到坡面法线，背光面取零。
 def _beam_cosine(slope, relative_azimuth, mu, sin_z):
     return jnp.maximum(0.0, jnp.cos(slope) * mu + jnp.sin(slope) * sin_z * jnp.cos(relative_azimuth))
 
 
+# 用坡度半角关系计算各向同性天空可见比例。
 def _sky_view(slope):
     return 0.5 * (1.0 + jnp.cos(slope))
 

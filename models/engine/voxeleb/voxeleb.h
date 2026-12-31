@@ -9,7 +9,7 @@
 // 数据流：FileIO（工程文件）→ upload* → VoxelebIO（CPU 数据与 Vulkan 句柄）
 //   → create（缓冲/描述符/管线）→ run（逐时间节点、逐角度求解）→ output*
 // 与其他文件的关系：实现在 voxeleb.cpp；全部状态存放于 voxelebio.h 的 VoxelebIO；
-//   GPU 资源由 voxeleb/ 目录下的 buffer、descriptor、command、pipeline 管理（待核对）
+//   GPU 资源由本目录的 buffer、descriptor、command、pipeline 组件管理。
 // ==========================================================================
 
 //
@@ -35,6 +35,7 @@
 #include "descriptor.h"
 #include "command.h"
 #include "../shared/histream/utils.h"
+#include "../shared/physics/energy_convergence.h"
 #include "../shared/physics/voxel_microwave.h"
 
 namespace histream::voxeleb { class VoxelWaterField; struct CpuWaterInput; }  // 2026-12-15：逐体元土壤水柱（voxel_water_field.h）
@@ -49,11 +50,18 @@ struct VoxelHostOutput {
     std::vector<VoxelPnet> photons;
     std::vector<VoxelRss> resistance;
     std::vector<TLAST> profile;
+    // 原生 CPU 用同一份求解判定生成节点诊断和退出码。主机校验只能追加警告，不能抹掉普通告警。
+    stream_engine::EnergyConvergenceDecision decision{stream_engine::EnergyConvergence::Passed, false};
+    stream_engine::EnergyConvergence nodeConvergence(const VoxelebIO& io) const {
+        return io.nodeStateSuspect || io.energyRetainedPreviousStateCount
+            ? stream_engine::EnergyConvergence::Warning : decision.status;
+    }
 };
 
-// 类：VoxelEB 的驱动入口。自身只持有各组件对象，运行状态都保存在 VoxelebIO 中。
+// 类：VoxelEB 驱动入口。组织各组件和逐节点工作状态，场景与设备资源集中在 VoxelebIO。
 class Voxeleb {
 public:
+    // 组装几何、场景、观测和 GPU 调度组件；此时尚未创建场景设备缓冲。
     Voxeleb(){
         m_pGeometry = std::make_shared<Geometry>();
         m_pScene = std::make_shared<Scene>();
@@ -67,7 +75,7 @@ public:
     };
 
 
-    // 生命周期：setup（初始化 Vulkan 设备等，待核对）→ upload（读入工程数据）→
+    // 生命周期：setup（配置 Vulkan 上下文和分配器）→ upload（读入工程数据）→
     //   create（建 GPU 资源）→ run / runObserver（求解）→ destroy（释放）。
     bool setup(AppSetting &appsetting, std::shared_ptr<VoxelebIO> &voxellstio);
     bool upload(std::shared_ptr<FileIO> &fileio, std::shared_ptr<VoxelebIO> &voxellstio);

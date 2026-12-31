@@ -12,7 +12,7 @@
 //   [0..3] 魔数 'SSR1'；[4..7] uint32 头部 JSON 字节数 L；[8..8+L) 头部 JSON { value, buffers }；
 //   数据区起点 = ceil((8+L)/8)*8；每个数组按 8 字节对齐，offset 相对数据区起点。
 //   value 里被抽走的数组换成 { $ssBuffer: 序号 }，buffers[i] = { type: f32|f64, offset, length }。
-// 与其他文件的关系：由 server.mjs 的结果接口使用（待核对具体调用点）；浏览器端解码在
+// 与其他文件的关系：server.mjs 的 result-read 任务使用结果缓存；浏览器端解码在
 //   src/renderer/src/web-api.js；不带 Accept 头的旧客户端仍拿到原 JSON
 // 约定：非数值（null/undefined）在二进制块里记为 NaN；缓存键由调用方给出，
 //   ByteLru 只负责容量淘汰与依赖失效
@@ -40,6 +40,7 @@ export function resultCacheLimitBytes(env = process.env) {
   return Number.isFinite(megabytes) && megabytes > 0 ? Math.floor(megabytes * 1024 * 1024) : 0
 }
 
+// 根据线程数和环境配置划分结果缓存预算。
 export function resultCacheBudgets(workerCount, env = process.env) {
   const total = resultCacheLimitBytes(env)
   const share = Math.floor(total / (workerCount + 1))
@@ -64,6 +65,7 @@ export function fileStamp(path) {
 // 每个条目为 { value, bytes, dependencies }，dependencies 记录依赖文件的 小写路径 → 身份键；
 // bytes 为当前总计费，hits/misses 为命中统计。
 export class ByteLru {
+  // 以非负字节限额初始化缓存和计数器。
   constructor(limitBytes) {
     this.limit = Math.max(0, Number(limitBytes) || 0)
     this.bytes = 0
@@ -72,6 +74,7 @@ export class ByteLru {
     this.misses = 0
   }
 
+  // 记录命中情况并刷新命中项的最近使用顺序。
   get(key) {
     const entry = this.entries.get(key)
     if (!entry) { this.misses += 1; return undefined }
@@ -118,6 +121,7 @@ export class ByteLru {
     }
   }
 
+  // 删除命中项并从总占用中扣除其字节数。
   delete(key) {
     const entry = this.entries.get(key)
     if (!entry) return false
@@ -126,6 +130,7 @@ export class ByteLru {
     return true
   }
 
+  // 清空缓存条目并重置已用字节。
   clear() {
     this.entries.clear()
     this.bytes = 0
@@ -175,6 +180,7 @@ function packArray(value) {
 export function encodeBinaryResult(result) {
   const buffers = []
   let dataBytes = 0
+  // 把数值数组编码到数据区并记录类型和偏移。
   const take = (value) => {
     const { type, array } = packArray(value)
     const offset = dataBytes
@@ -183,6 +189,7 @@ export function encodeBinaryResult(result) {
     dataBytes += Math.ceil(array.byteLength / 8) * 8
     return { $ssBuffer: buffers.length - 1 }
   }
+  // 递归替换指定字段中的数值数组，其他结构保持不变。
   const walk = (value, key) => {
     if (BINARY_KEYS.has(key) && numericArray(value)) return take(value)
     if (BINARY_KEYS.has(key) && Array.isArray(value) && value.length && value.every((item) => numericArray(item))) return value.map((item) => take(item))
@@ -224,6 +231,7 @@ export function decodeBinaryResult(buffer) {
   const copy = bytes.slice(dataStart).buffer
   const arrays = header.buffers.map(({ type, offset, length }) => type === 'f64'
     ? new Float64Array(copy, offset, length) : new Float32Array(copy, offset, length))
+  // 递归将二进制描述符还原为数值数组。
   const revive = (value) => {
     if (Array.isArray(value)) return value.map(revive)
     if (value && typeof value === 'object') {

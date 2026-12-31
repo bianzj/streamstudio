@@ -117,6 +117,7 @@ function excluded(path) {
   return false
 }
 
+// 递归复制资产目录并创建所需目标层级。
 async function copyTree(source, target) {
   await mkdir(target, { recursive: true })
   for (const entry of await readdir(source, { withFileTypes: true })) {
@@ -173,6 +174,7 @@ async function stageExamples() {
   // 2026-12-15：.stream-runtime-*（服务端运行时暂存）也不带。
   const skip = (name) => name.toLowerCase() === 'output' || name === '__pycache__' || name.toLowerCase().endsWith('.log') ||
     name.startsWith('.stream-runtime-')
+  // 按示例筛选规则准备安装包中的工程副本。
   const copyExample = async (source, target) => {
     await mkdir(target, { recursive: true })
     for (const entry of await readdir(source, { withFileTypes: true })) {
@@ -192,11 +194,13 @@ async function stageExamples() {
   // 只复制工程目录会漏掉它们，安装后示例必败。这里把工程 JSON 里所有落在工程目录之外、tests/ 之内的相对引用一并复制
   // （文件按原相对布局复制；引用的是目录时整目录复制）。
   const copied = new Set()
+  // 解析工程引用并补齐共享输入。
   const copySharedReferences = async (projectFile) => {
     const projectDir = dirname(projectFile)
     let project
     try { project = JSON.parse((await readFile(projectFile, 'utf8')).replace(/^\uFEFF/, '')) } catch { return }
     const references = []
+    // 递归查找工程对象中的相对文件引用。
     const walk = (value) => {
       if (typeof value === 'string') { if (/^\.\.[\\/]/.test(value)) references.push(value) }
       else if (Array.isArray(value)) value.forEach(walk)
@@ -287,6 +291,7 @@ function vulkanLoaderCandidates() {
 async function stageEngineRuntime() {
   if (!existsSync(engineSource)) throw new Error(`引擎目录不存在：${engineSource}（先运行 npm run build:engine）`)
   const required = new Map() // 小写名 → 引用它的文件
+  // 扫描资源子树，收集需要随包复制的文件。
   const walk = async (directory) => {
     const entries = await readdir(directory, { withFileTypes: true })
     const present = new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name.toLowerCase()))
@@ -349,6 +354,7 @@ const PYTHON_SYSTEM_DLLS = new Set([...SYSTEM_DLLS, 'msvcrt.dll', 'comdlg32.dll'
   'ncryptsslp.dll', 'credui.dll', 'odbc32.dll', 'activeds.dll', 'mscms.dll', 'propsys.dll', 'oledlg.dll', 'netutils.dll', 'msimg32.dll',
   'usp10.dll', 'wtsapi32.dll', 'hid.dll', 'winusb.dll', 'pdh.dll', 'wevtapi.dll', 'esent.dll', 'dwrite.dll', 'd2d1.dll', 'opengl32.dll', 'glu32.dll'])
 
+// 按优先级选择可供打包的 Python 运行时。
 function pythonRuntimeSource() {
   const candidates = [
     process.env.STREAM_PYTHON_RUNTIME && { path: process.env.STREAM_PYTHON_RUNTIME, mode: 'clean-env' },
@@ -362,6 +368,7 @@ function pythonRuntimeSource() {
   return null
 }
 
+// 根据运行时清单整理可分发的解释器与依赖。
 async function stagePythonRuntime() {
   const spec = JSON.parse(await readFile(join(projectRoot, 'tools', 'python-runtime.json'), 'utf8'))
   const source = pythonRuntimeSource()
@@ -375,6 +382,7 @@ async function stagePythonRuntime() {
   if (source.mode !== 'clean-env') console.warn(`警告：降级——从开发机环境 ${source.root} 挑选 Python 运行时文件（不是干净环境，版本与体积见 runtime-manifest.json）`)
   let files = 0, bytes = 0
   const staged = new Map() // 小写文件名 → 目标路径（用于导入闭包判重）
+  // 确保父目录就绪后复制单个文件。
   const copyOne = async (from, to) => {
     await mkdir(dirname(to), { recursive: true })
     await copyFile(from, to)
@@ -382,6 +390,7 @@ async function stagePythonRuntime() {
     bytes += (await stat(from)).size
     if (/\.(dll|pyd|exe)$/i.test(from)) staged.set(basename(from).toLowerCase(), to)
   }
+  // 递归复制运行时目录，允许排除不需要的条目。
   const copyDirectory = async (from, to, skip = () => false) => {
     for (const entry of await readdir(from, { withFileTypes: true }).catch(() => [])) {
       const path = join(from, entry.name)

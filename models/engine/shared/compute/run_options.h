@@ -1,3 +1,5 @@
+// 共享命令行选项解析；未显式指定后端时由上层选择计算路径。
+
 #pragma once
 
 #include "native_threads.h"
@@ -14,6 +16,7 @@ struct RunOptions {
     int threads = 0;
 };
 
+// 严格匹配四种后端名称；vk-cpu 与原生 cpu 是不同执行路径。
 inline Backend parseBackend(std::string_view value)
 {
     if (value == "cpu") return Backend::Cpu;
@@ -23,6 +26,7 @@ inline Backend parseBackend(std::string_view value)
     throw std::invalid_argument("--backend requires cpu, gpu, auto or vk-cpu");
 }
 
+// 合并旧版后端开关与新选项，拒绝重复指定、缺值和未知参数。
 template<class Iterator>
 RunOptions parseRunOptions(Iterator first, Iterator last, std::string_view legacyFlag, Backend legacyBackend)
 {

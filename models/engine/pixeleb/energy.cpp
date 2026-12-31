@@ -17,6 +17,7 @@
 #include "energy_kernels.h"
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/structured_canopy.h"
+#include "../shared/physics/physical_flow.h"
 #include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §0）：st 侧交换关系全部调用共用库
 
 #include <algorithm>
@@ -90,6 +91,7 @@ void applyInputs(S& s, const EnergyInputsT<T>& in)
     s.temperatureCap = 0.0;
 }
 
+// 覆写节点中参与通量计算的短波项，使同化输入的导数进入能量残差。
 template <class N, class T>
 void applyShortwave(N& node, const EnergyInputsT<T>& in)
 {
@@ -191,6 +193,7 @@ double leafStomatalResistance(const EnergySurface& surface, double leafTemperatu
     return pxd::pxe_stomatalResistance(s, leafTemperature, par, s.vcmax, f, pxd::pxe_airDensity(f), soilMoisture, leafAeroResistance);
 }
 
+// 用强迫中的气温、气压和水汽压计算湿空气密度，供城市交换等路径复用。
 double moistAirDensity(const Forcing& forcing) { return pxd::pxe_airDensity(pixelEnergyForcing(forcing)); }
 
 template std::array<double, 4> energyResiduals<double>(const EnergySurface&, const EnergyInputsT<double>&,
@@ -203,7 +206,7 @@ template void johansenSoilThermal<Ad>(double, const Ad&, Ad&, Ad&);
 
 // 模块：单个时间节点的四组分能量平衡求解。
 // 输入：地表参数 surface、强迫 forcing、短波吸收、太阳天顶角、是否有直射、时间步 dtSeconds、
-//       状态 state（组分温度、1/L、阵风显热、土壤热状态）；bracketFallback 仅过境节点为 true。
+//       状态 state（组分温度、1/L、阵风显热、土壤热状态）；bracketFallback 控制是否启用括号法回退。
 // 输出：EnergyDiagnostics（场景加权的 Rn、H、LE、G，残差、阻抗相关量、收敛标志）；
 //       副作用：更新 state 的温度、1/L、sceneSensible，并推进土壤热状态。求解步骤见 pixel_energy.h pxe_solveEnergyNode。
 EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& forcing,
@@ -215,25 +218,33 @@ EnergyDiagnostics solveEnergyNode(const EnergySurface& surface, const Forcing& f
     // tests/stream/pixel_energy_check 按改动前记录的指纹核对诊断量与状态逐位不变。
     pxd::PxeSurface s = pixelEnergySurface(surface, longwaveModeOf(surface));
     pxd::PxeNode node{};
-    node.forcing = pixelEnergyForcing(forcing);
-    node.shortwave = pixelEnergyShortwave(shortwave);
-    node.szaDeg = szaDeg;
-    node.sunlit = sunlit;
-    node.dtSeconds = dtSeconds;
-    node.intervals = pixelEnergyIntervals(state.soilSunState.intervals);
-    node.soilArea = surface.soilArea;
-    node.bracketFallback = bracketFallback;
-    if (s.longwaveMode == 1) surface.longwave->linearOperator(surface.leafEmissivity, surface.ground.emissivity, node.operatorMatrix);
-    if (s.longwaveMode == 2) {
-        node.structuredLongwave = &structuredLongwaveHook;
-        node.structuredContext = surface.structured;
-    }
     pxd::PxeState p = pixelEnergyState(state);
-    pxd::pxe_prepareNode(s, p, node);
-    const pxd::PxeDiagnostics result = pxd::pxe_solveEnergyNode(s, node, p);
-    pxd::PxeIntervals next{};
-    pxd::pxe_advanceIntervals(node.intervals, dtSeconds, next);
-    pixelEnergyStateBack(p, std::vector<double>(next.values, next.values + next.count), state);
+    pxd::PxeDiagnostics result{};
+    physical_flow::runEnergyStep(
+        [&] {
+            // 辐射几何及分组吸收由上游求出，本节点固定受光份额、PAR 和长波算子。
+            node.forcing = pixelEnergyForcing(forcing);
+            node.shortwave = pixelEnergyShortwave(shortwave);
+            node.szaDeg = szaDeg;
+            node.sunlit = sunlit;
+            node.dtSeconds = dtSeconds;
+            node.intervals = pixelEnergyIntervals(state.soilSunState.intervals);
+            node.soilArea = surface.soilArea;
+            node.bracketFallback = bracketFallback;
+            if (s.longwaveMode == 1) surface.longwave->linearOperator(surface.leafEmissivity, surface.ground.emissivity, node.operatorMatrix);
+            if (s.longwaveMode == 2) {
+                node.structuredLongwave = &structuredLongwaveHook;
+                node.structuredContext = surface.structured;
+            }
+            pxd::pxe_prepareNode(s, p, node);
+        },
+        [&] { result = pxd::pxe_solveEnergyNode(s, node, p); },
+        [&] {
+            // 核内只更新局部状态；未收敛时也按核选定的最优解或保持值提交一次。
+            pxd::PxeIntervals next{};
+            pxd::pxe_advanceIntervals(node.intervals, dtSeconds, next);
+            pixelEnergyStateBack(p, std::vector<double>(next.values, next.values + next.count), state);
+        });
     return pixelEnergyDiagnostics(result);
 }
 

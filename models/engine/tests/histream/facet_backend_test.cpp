@@ -1,3 +1,4 @@
+// Test Facet backend dispatch without device initialization, plus the shared radiative-response formula.
 #include "../../shared/physics/facet_backend.h"
 #include "../../shared/shader/histream/facet_thermal_shared.h"
 
@@ -5,19 +6,25 @@
 #include <stdexcept>
 #include <string>
 
+// Throw on the first violated invariant so the test reports the original diagnostic.
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
 }
 
+// Compare the exact callback order and distinguish device failures from physical audit failures.
 int main()
 {
     using namespace histream::facet;
     try {
         std::string calls;
+        // Record a successful CPU dispatch with a distinct return code.
         const auto cpu = [&] { calls += "cpu"; return 1; };
+        // Record GPU success to detect unnecessary CPU fallback.
         const auto gpu = [&] { calls += "gpu"; return 2; };
+        // Simulate device initialization failure after recording the GPU attempt.
         const auto failGpu = [&]() -> int { calls += "gpu"; throw std::runtime_error("missing device"); };
+        // Check the original diagnostic and mark the transition between the two attempts.
         const auto fallback = [&](const std::exception& error) {
             require(std::string(error.what()) == "missing device", "fallback diagnostic changed");
             calls += ":";
@@ -30,6 +37,7 @@ int main()
         calls.clear();
         require(runBackend(Backend::Gpu, cpu, failGpu, fallback) == 1 && calls == "gpu:cpu", "explicit GPU did not retry on CPU");
         calls.clear();
+        // Make the fallback fail as well; its error must reach the caller without a retry.
         const auto failCpu = [&]() -> int { calls += "cpu"; throw std::runtime_error("CPU failed"); };
         try {
             runBackend(Backend::Gpu, failCpu, failGpu, fallback);

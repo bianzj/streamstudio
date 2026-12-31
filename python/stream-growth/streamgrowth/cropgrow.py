@@ -43,6 +43,7 @@ def afgen(table, x):
     return np.interp(x, table[0::2], table[1::2])
 
 
+# 读取内置作物参数，并用外部库中同名作物条目覆盖。
 def load_crop_library(extra: str | dict | None = None) -> dict:
     library = json.loads(DATA.read_text(encoding="utf-8"))
     if extra:
@@ -79,6 +80,7 @@ def resolve_crop(library: dict, name: str | None, overrides: dict | None, notes:
     return key, params
 
 
+# 将阶段码与发育进度映射为稳定标识和中文名称。
 def stage_name(params: dict, stage: int, dvs: float) -> tuple[str, str]:
     if stage == NOT_SOWN:
         return "not-sown", "未播种"
@@ -108,12 +110,14 @@ class DailyForcing:
     wind: np.ndarray  # m s-1, 2 m
     rain: np.ndarray | None  # mm d-1
 
+    # 把气象记录转换为逐日数值数组，保留降水缺失的区别。
     @classmethod
     def from_weather(cls, w):
         return cls(w.dates, np.asarray(w.tmin, float), np.asarray(w.tmax, float), np.asarray(w.radiation, float),
                    np.asarray(w.vap, float), np.asarray(w.wind, float), None if w.rain is None else np.asarray(w.rain, float))
 
 
+# 描述同批像元的作物参数、起始条件、农事安排与水分设置。
 @dataclass
 class CropSetup:
     params: dict
@@ -191,6 +195,7 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
     daylp = day_length(doy, setup.latitude, -4.0)
     rain_all = forcing.rain if forcing.rain is not None else np.zeros(ndays)
 
+    # 广播到每个像元后复制，避免原位更新改动输入或只读视图。
     def arr(v):
         return np.broadcast_to(np.asarray(v, dtype=float), (n,)).copy()
 
@@ -240,6 +245,7 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
     tagp_max = np.zeros(1) if point else None
     canopy = CanopyWater(setup.canopy_capacity) if point and water.on and setup.canopy_capacity is not None else None
 
+    # 收集当前积分状态和水量账本，供单点断点保存或恢复。
     def point_arrays():
         # 部分积分变量每天重新绑定数组，保存时必须重新取引用。
         return dict(stage=stage, tsume=tsume, dvs=dvs, vern=vern, vernalised=vernalised,
@@ -261,6 +267,7 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
     fields = tuple(fields) if fields else RECORD_FIELDS
     rec_index, records = [], {k: [] for k in fields}
 
+    # 仅为本步出苗的像元分配初始生物量，登记首次出苗日。
     def emerge(mask):
         if not mask.any():
             return
@@ -277,6 +284,7 @@ def simulate(forcing: DailyForcing, setup: CropSetup, record_days=None, record_a
         height[mask] = float(p["HMAX"]) * afgen(p["HTB"], 0.0)
         events["emergence"][mask & (events["emergence"] < 0)] = t
 
+    # 保存指定日的输出切片，分开处理生长期和无效状态。
     def snapshot(t, tranrf, tra, evs, irr, gtotal):
         rec_index.append(t)
         growing_like = (stage == GROWING) | (stage == MATURE)

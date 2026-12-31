@@ -27,6 +27,7 @@ const vite = spawn(process.execPath, [join(PROJECT_ROOT, 'node_modules', 'vite',
 
 // 统一收尾：stopping 标志防止重复清理，也让后续 exit 回调知道这是主动停止而非异常退出。
 let stopping = false
+// 首次停止时同时终止 API 和 Vite，避免双方退出事件相互重复触发。
 function stop() {
   if (stopping) return
   stopping = true

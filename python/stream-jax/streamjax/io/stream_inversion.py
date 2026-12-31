@@ -23,6 +23,7 @@ def window_samples(selected, class_codes, window, chunks):
             destination[positions] = values
     dr, dc = np.mgrid[:window, :window].reshape(2, -1) - window // 2
 
+    # 汇集检索窗口的观测行、数值和可用掩码。
     def gather(ids):
         row = ids[:, None] // width + dr
         col = ids[:, None] % width + dc
@@ -71,6 +72,7 @@ def lsct_products(output, background, rows, mask, cloudy, settings):
     valid_t = jnp.isfinite(output.temperature)
     emitted = jnp.where(valid_t, weights * planck(jnp.where(valid_t, output.temperature, 300.), wave, settings=settings), 0.)
 
+    # 仅对有效且总量为正的窗口归一化分量贡献。
     def fractions(values):
         total = jnp.sum(values)
         return jnp.where(output.valid & (total > 0), values / jnp.where(total > 0, total, 1.), jnp.nan)

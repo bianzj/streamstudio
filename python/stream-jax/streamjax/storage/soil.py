@@ -43,10 +43,12 @@ from streamjax.core.settings import resolve
 from streamjax.physics import unified_exchange as ue
 
 
+# 将土壤导热率和体积热容作为一组物性传递。
 class SoilThermalProps(NamedTuple):
     conductivity: jnp.ndarray
     volumetric_capacity: jnp.ndarray
 
+    # 用导热率与体积热容乘积的平方根求热惯量。
     def thermal_inertia(self):
         return jnp.sqrt(self.conductivity * self.volumetric_capacity)
 
@@ -58,6 +60,7 @@ def thermal_props(saturated_moisture, moisture, *, variant="st", settings=None) 
     return _thermal_props_st(saturated_moisture, moisture)
 
 
+# 调用共享 Johansen 公式从含水量估算土壤热物性。
 def _thermal_props_st(saturated_moisture, moisture, s=None):
     return SoilThermalProps(*ue.johansen_soil_thermal(saturated_moisture, moisture, xp=jnp))
 
@@ -107,11 +110,13 @@ def ratio_radiative_scale(*, variant="ve", settings=None):
     return 1.0 - s["param.soil.ratio"]
 
 
+# 面元比例法返回通量，更新斜率取零。
 def _ratio_fe(rn, s):
     flux = s["param.soil.ratio"] * jnp.asarray(rn)
     return flux, jnp.zeros_like(flux)
 
 
+# 返回像元比例法的土壤热通量及响应斜率。
 def _ratio_st(rn, temperature, emissivity, s):
     fraction = s["param.soil.ratio"]
     flux = fraction * jnp.asarray(rn)
@@ -127,6 +132,7 @@ class SoilResponse(NamedTuple):
     slope: jnp.ndarray
     conductance: jnp.ndarray
 
+    # 结合表层热导与首层温度响应求通量斜率。
     def flux_slope(self):
         return self.conductance * (1.0 - self.slope[0])
 
@@ -134,6 +140,7 @@ class SoilResponse(NamedTuple):
         """Heat flux G into the soil (W m-2), positive downward."""
         return self.conductance * ((1.0 - self.slope[0]) * surface - self.offset[0])
 
+    # 把给定表温代入各层的线性响应。
     def profile(self, surface):
         return self.offset + self.slope * surface
 
@@ -167,6 +174,7 @@ def _fixed_bottom(s) -> bool:
     return ue.parse_option("soilBottomBoundary", s["method.soilBottomBoundary"])[0] == ue.SOIL_BOTTOM_FIXED_TEMPERATURE
 
 
+# 构造面元土柱各层的温度截距、斜率和表面热导。
 def _column_fe(previous, bottom_temperature, conductivity, volumetric_capacity, dt, s, fixed=False) -> SoilResponse:
     e = column_edges()
     n = len(e) - 1
@@ -207,24 +215,27 @@ class VoxelSoilResponse(NamedTuple):
     surface_storage: jnp.ndarray
     conductance: jnp.ndarray
 
+    # 将表层储热和向下一层的导热响应相加。
     def flux_slope(self):
         return self.surface_storage + self.conductance * (1.0 - self.slope[..., 1])
 
+    # 按表温变化及次层偏移计算体元土柱通量。
     def flux(self, surface):
         change = surface - self.previous_surface
         return self.flux_slope() * change - self.conductance * self.offset[..., 1]
 
+    # 相对上一表温重建各层的绝对温度。
     def profile(self, surface):
         change = jnp.asarray(surface) - self.previous_surface
         return self.previous_surface[..., None] + self.offset + self.slope * change[..., None]
 
 
+# 限制体元含水比例不超过饱和含水量。
 def _moisture_fraction_ve(moisture, saturated_moisture):
-    moisture = jnp.asarray(moisture)
-    fraction = jnp.where(moisture > 1.0, moisture * 0.01, moisture)
-    return jnp.clip(fraction, 0.0, jnp.clip(saturated_moisture, 0.0, 1.0))
+    return jnp.clip(moisture, 0.0, jnp.clip(saturated_moisture, 0.0, 1.0))
 
 
+# 组装体元土柱对表温增量的各层响应及表层储热。
 def _column_ve(previous, bottom_temperature, conductivity, volumetric_capacity, dt,
                moisture, moisture_profile, saturated_moisture, reference_moisture, s, fixed=False):
     depths = column_edges()
@@ -284,20 +295,25 @@ class StreamSoilResponse(NamedTuple):
     flux_intercept: jnp.ndarray
     temperature_slope: jnp.ndarray
 
+    # 返回供像元牛顿更新使用的温度斜率。
     def flux_slope(self):
         return self.temperature_slope
 
+    # 以表温乘斜率并加截距得到像元地热通量。
     def flux(self, surface):
         return self.flux_intercept + self.temperature_slope * surface
 
+    # 在末轴展开表温，恢复各层温度。
     def profile(self, surface):
         return self.offset + self.slope * jnp.asarray(surface)[..., None]
 
 
+# 从共享土柱方案获取像元分层。
 def _column_layers_st(s=None):
     return column_layers()
 
 
+# 整理像元各土层的厚度序列。
 @lru_cache
 def _layer_thickness_st(depth, width, growth, tolerance):
     if depth <= 0.0 or width <= 0.0 or growth < 1.0:
@@ -326,6 +342,7 @@ def initialize_column(surface, upper, lower, *, variant="st", settings=None):
     return jnp.where(depths <= upper_depth, top, jnp.where(depths <= lower_depth, middle, lower))
 
 
+# 同时构造像元温度剖面和通量的仿射响应。
 def _column_st(previous, conductivity, volumetric_capacity, dt, s, bottom_temperature=None, fixed=None):
     layers = _column_layers_st(s)
     n = len(layers)
@@ -389,6 +406,7 @@ def _column_st(previous, conductivity, volumetric_capacity, dt, s, bottom_temper
     return StreamSoilResponse(offset, slope, flux_intercept, flux_slope)
 
 
+# 记录长时热记忆各模态的权重与衰减率。
 class MemoryModes(NamedTuple):
     weight: jnp.ndarray
     decay: jnp.ndarray
@@ -407,6 +425,7 @@ def storage_coefficient(specific_heat, density, conductivity, dt, *, variant="fe
     return _storage_coefficient_fe(specific_heat, density, conductivity, dt, s)
 
 
+# 用热物性与时间步长计算面元半无限体储热系数。
 def _storage_coefficient_fe(specific_heat, density, conductivity, dt, s):
     pi32, dt_min = s["const.pi_float32"], s["limit.dt_min"]
     return 2.0 * jnp.sqrt(jnp.maximum(0.0, specific_heat * density * conductivity)) / jnp.sqrt(pi32 * jnp.maximum(dt_min, dt))
@@ -422,6 +441,7 @@ def memory_modes(dt, explicit_nodes=None, *, variant="fe", settings=None) -> Mem
     return _memory_modes_fe(dt, explicit_nodes, s)
 
 
+# 构建显式历史之外的尾部记忆权重与衰减项。
 def _memory_modes_fe(dt, explicit_nodes, s) -> MemoryModes:
     if explicit_nodes is None:
         explicit_nodes = s["param.soil.history_nodes"]
@@ -456,6 +476,7 @@ def _memory_modes_ve(dt, explicit_nodes, s) -> MemoryModes:
     return MemoryModes(weight, decay)
 
 
+# 用相邻时步平方根差构造离散记忆核。
 def _step_weights(n_history):
     return np.array([np.sqrt(k + 1.0) - np.sqrt(float(k)) for k in range(1, n_history)])
 
@@ -483,6 +504,7 @@ def inertia(temperature, history, memory=None, specific_heat=None, density=None,
     return _inertia_fe(temperature, history, memory, specific_heat, density, conductivity, dt, modes, s)
 
 
+# 返回面元热惯量通量、斜率与等效温度变化。
 def _inertia_fe(temperature, history, memory, specific_heat, density, conductivity, dt, modes, s):
     slope = _storage_coefficient_fe(specific_heat, density, conductivity, dt, s)
     change = temperature - history[0] + jnp.sum((history[:-1] - history[1:]) * _step_weights(s["param.soil.history_nodes"]))
@@ -492,6 +514,7 @@ def _inertia_fe(temperature, history, memory, specific_heat, density, conductivi
     return slope * change, slope, change
 
 
+# 按步长平方根缩放体元热惯量响应并返回斜率。
 def _inertia_ve(temperature, history, memory, specific_heat, density, conductivity, dt, modes, thermal_inertia, s):
     history = jnp.asarray(history)
     if thermal_inertia is None:
@@ -506,6 +529,7 @@ def _inertia_ve(temperature, history, memory, specific_heat, density, conductivi
     return coefficient * change / jnp.sqrt(dt), slope, change
 
 
+# 沿时间轴加权累计温度历史并按热惯量换算通量。
 def _inertia_st(temperature, history, dt, thermal_inertia, s):
     dt = jnp.maximum(dt, s["limit.soil_timestep_min"])
     t = history.temperatures
@@ -539,6 +563,7 @@ def inertia_series(temperatures, specific_heat, density, conductivity, dt, full_
     temperatures = jnp.asarray(temperatures)
     modes = _memory_modes_fe(dt, None, s)
 
+    # 推进温度队列并按完整历史开关保留或清零记忆项。
     def step(carry, T):
         history, memory = carry
         g, _, _ = _inertia_fe(T, history, memory if full_history else None, specific_heat, density, conductivity, dt, modes, s)

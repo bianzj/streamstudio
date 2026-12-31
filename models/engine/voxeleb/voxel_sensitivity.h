@@ -1,3 +1,5 @@
+// VoxelEB 体元敏感度：在选定区域构造土壤水、Vcmax、气温或风速扰动，记录实际步长与输出信息。
+
 #pragma once
 
 // ==========================================================================
@@ -30,6 +32,7 @@ namespace histream::voxeleb::sensitivity {
 
 using Group = SettingXml::VoxelSensitivityGroup;
 
+// 参数编号映射到项目配置名，最后一个分支为风速缩放。
 inline const char* parameterName(int parameter)
 {
     switch (parameter) {
@@ -39,7 +42,9 @@ inline const char* parameterName(int parameter)
     default: return "windScale";
     }
 }
+// 只有气温使用加性扰动，其余参数按比例扰动。
 inline bool relative(int parameter) { return parameter != 2; }
+// 至少配置一组扰动时才需要建立敏感度工作副本。
 inline bool configured(const SettingXml& settings) { return !settings.voxelSensitivityGroups.empty(); }
 
 // 背景土壤体元（meshId 0 且类型 SOIL，与三维栅格参数土壤同一判据）与植被体元（类型 VEGETATION）。
@@ -50,6 +55,7 @@ inline bool soilVoxel(const VoxelebIO& scene, std::size_t i)
     const auto meshId = scene.m_instanceio->instanceLinks[std::size_t(v.instanceId)].meshId;
     return meshId == 0 && !scene.m_meshio->meshLinks.empty() && scene.m_meshio->meshLinks[0].type == int(Type::SOIL);
 }
+// 仅选取有效且能关联到植被网格的体元，避免扰动其他材质。
 inline bool leafVoxel(const VoxelebIO& scene, std::size_t i)
 {
     const auto& v = scene.m_voxelio->voxellinks[i];
@@ -105,22 +111,22 @@ inline std::vector<unsigned char> voxelSelection(const Group& group, const Voxel
     return selected;
 }
 
-// 土壤含水量的材质值（体积分数；> 1 视为百分数），与 beginSurfaceRasters 的回落值同一换算。
+// 土壤含水量的材质值（体积分数），与 beginSurfaceRasters 的回落值一致。
 inline float materialMoisture(const VoxelebIO& scene)
 {
     const auto& mesh = *scene.m_meshio;
     if (mesh.meshLinks.empty() || mesh.meshLinks[0].bioId < 0 || std::size_t(mesh.meshLinks[0].bioId) >= mesh.soilsets.size())
         return 0.25f;
-    const float smc = mesh.soilsets[std::size_t(mesh.meshLinks[0].bioId)].smc;
-    return smc > 1.0f ? smc * 0.01f : smc;
+    return mesh.soilsets[std::size_t(mesh.meshLinks[0].bioId)].smc;
 }
+// 2026-12-08 参数统一：与逐列土壤和静态材质使用同一饱和体积分数。
 inline float saturation(const VoxelebIO& scene)
 {
     const auto& mesh = *scene.m_meshio;
     if (mesh.meshLinks.empty() || mesh.meshLinks[0].bioId < 0 || std::size_t(mesh.meshLinks[0].bioId) >= mesh.soilsets.size())
         return 0.45f;
     const float value = mesh.soilsets[std::size_t(mesh.meshLinks[0].bioId)].SatWater;
-    return std::clamp(value > 1.0f ? value * 0.01f : value, 0.05f, 1.0f);
+    return std::clamp(value, 0.0f, 1.0f);
 }
 
 // 2026-12-17：soilMoisture 组两侧的逐体元含水量与实际 ln 步长。
@@ -136,6 +142,7 @@ struct MoistureSteps {
     std::size_t perturbed{}, unchanged{};
     double lnMean{}, lnMin{}, lnMax{}, quantum{};
 };
+// 针对选中体元统计实际湿度扰动范围和不变数量，区分请求步长与有效步长。
 template<class Table>
 inline MoistureSteps moistureSteps(const std::vector<unsigned char>& selected, const std::vector<float>& theta, double h,
                                    const Table* table)
@@ -221,6 +228,7 @@ struct Record {
     bool moisture{false};
     double effectiveStep{}, lnMin{}, lnMax{}, quantum{};
     std::size_t unchanged{};
+    // 从湿度扰动统计中记录有效半步长、量化间距和实际受扰体元数。
     void setMoisture(const MoistureSteps& s)
     {
         moisture = true;
@@ -233,6 +241,7 @@ struct Record {
     }
 };
 
+// 为诊断字段添加 JSON 引号并转义特殊字符及控制码。
 inline std::string jsonText(const std::string& text)
 {
     std::ostringstream out;

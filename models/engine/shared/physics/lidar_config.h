@@ -91,6 +91,7 @@ struct Config {
     std::vector<std::string> warnings;  // 解析阶段的回退说明（写入 summary）
 };
 
+// 将平台映射到工程名称，默认采用机载平台。
 inline const char* platformName(Platform p)
 {
     switch (p) {
@@ -100,6 +101,7 @@ inline const char* platformName(Platform p)
     }
 }
 
+// 输出扫描方式名称，未命中线扫或锥扫时采用摆扫。
 inline const char* scanPatternName(ScanPattern p)
 {
     switch (p) {

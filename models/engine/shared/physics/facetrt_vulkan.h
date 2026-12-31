@@ -36,6 +36,7 @@ namespace facetvk
 // 异常：边哈希表容量已达 GPU storage buffer 上限仍放不下所有可见面对（不可恢复）。
 struct EdgeHashOverflow : std::runtime_error
 {
+    // 标记可见边哈希表容量不足，以便区分扩容重试与其他故障。
     EdgeHashOverflow() : std::runtime_error("Visibility edge hash overflow at the GPU storage-buffer limit")
     {
     }
@@ -46,6 +47,7 @@ struct EdgeHashOverflow : std::runtime_error
 // much cheaper than failing a multi-node run.
 struct RasterLayerOverflow : std::runtime_error
 {
+    // 标记片元深度层溢出，供调用方增加光栅层数重试。
     RasterLayerOverflow()
         : std::runtime_error(
               "Visibility A-buffer overflow: the per-pixel fragment list was full and the "
@@ -59,6 +61,7 @@ struct RasterLayerOverflow : std::runtime_error
 // hits on one line). Recoverable: the raster backend takes over.
 struct RayQueryOverflow : std::runtime_error
 {
+    // 标记射线查询溢出，以便选择替代的可见性求解路径。
     RayQueryOverflow()
         : std::runtime_error("Ray-query visibility: more than 256 hits on one line; "
                              "falling back to the raster backend")
@@ -382,6 +385,7 @@ class FacetrtVulkan
     {
         return m_energyPipeline != VK_NULL_HANDLE;
     }
+    // 根据入射辐射管线句柄判断设备是否可直接计算入射量。
     bool supportsGpuIncident() const noexcept
     {
         return m_incidentPipeline != VK_NULL_HANDLE;
@@ -421,16 +425,20 @@ class FacetrtVulkan
     {
         return m_primaryRayQuery ? "ray-query" : "raster";
     }
+    // 借出最近一次可见性图的诊断快照。
     [[nodiscard]] const GraphDiagnostics& lastVisibilityGraph() const { return m_lastVisibilityGraph; }
 
+    // 通过逻辑设备句柄判断后端是否已初始化。
     [[nodiscard]] bool initialized() const noexcept
     {
         return m_device != VK_NULL_HANDLE;
     }
+    // 返回几何三角面元数量，不重复计算两侧。
     [[nodiscard]] uint32_t facetCount() const noexcept
     {
         return m_facetCount;
     }
+    // 每个面元含正反两侧，辐射表面数量为面元数的两倍。
     [[nodiscard]] uint32_t surfaceCount() const noexcept
     {
         return m_facetCount * 2U;

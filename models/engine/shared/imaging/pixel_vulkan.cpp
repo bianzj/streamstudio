@@ -55,6 +55,7 @@ constexpr std::uint32_t spirvCones[] =
 ;
 constexpr int kKernels = 4;
 
+// 将 Vulkan 错误码和像元计算阶段一起报告。
 void check(VkResult result, const char* action)
 {
     if (result != VK_SUCCESS)
@@ -76,6 +77,7 @@ void check(VkResult result, const char* action)
 
 class VulkanApi {
 public:
+    // 按当前平台的动态库接口卸载 Vulkan 加载器。
     ~VulkanApi()
     {
 #ifdef _WIN32
@@ -84,6 +86,7 @@ public:
         if (loader) dlclose(loader);
 #endif
     }
+    // 加载系统 Vulkan 动态库并解析全局入口。
     void openLoader()
     {
 #ifdef _WIN32
@@ -96,12 +99,14 @@ public:
         if (!vkGetInstanceProcAddr) throw std::runtime_error("STREAM Vulkan loader is unavailable");
         load(vkCreateInstance, vkGetInstanceProcAddr(nullptr, "vkCreateInstance"), "vkCreateInstance");
     }
+    // 从实例解析物理设备和逻辑设备创建入口。
     void bindInstance(VkInstance instance)
     {
 #define LOAD_INSTANCE(name) load(name, vkGetInstanceProcAddr(instance, #name), #name);
         STREAM_VK_INSTANCE(LOAD_INSTANCE)
 #undef LOAD_INSTANCE
     }
+    // 从逻辑设备解析命令、缓冲和同步入口。
     void bindDevice(VkDevice device)
     {
 #define LOAD_DEVICE(name) load(name, vkGetDeviceProcAddr(device, #name), #name);
@@ -114,6 +119,7 @@ public:
     STREAM_VK_DEVICE(DECLARE)
 #undef DECLARE
 private:
+    // 验证动态符号可用后绑定到具名函数指针。
     template <class Function>
     static void load(Function& pointer, PFN_vkVoidFunction entry, const char* name)
     {
@@ -132,6 +138,7 @@ private:
 
 // 映射存储缓冲（host-visible + coherent）。
 struct MappedStorage {
+    // 保存设备与接口依赖，缓冲内存由后续申请步骤创建。
     explicit MappedStorage(const VulkanApi& api) : api(api) {}
     const VulkanApi& api;
     VkDevice device = VK_NULL_HANDLE;
@@ -139,6 +146,7 @@ struct MappedStorage {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     void* address = nullptr;
     VkDeviceSize size = 0;
+    // 先解除主机映射，再销毁缓冲并释放关联设备内存。
     ~MappedStorage()
     {
         if (address) api.vkUnmapMemory(device, memory);
@@ -179,6 +187,7 @@ struct MappedStorage {
 
 class PixelVulkan::Implementation : private VulkanApi {
 public:
+    // 正常释放设备资源；编译超时时避免销毁驱动线程仍使用的对象。
     ~Implementation()
     {
         if (abandoned) return;  // 有管线编译超时：驱动线程可能还在用设备，Vulkan 对象留给进程退出时回收
@@ -195,6 +204,7 @@ public:
         if (instance && vkDestroyInstance) vkDestroyInstance(instance, nullptr);
     }
 
+    // 加载 Vulkan、建立实例并准备像元计算设备。
     void initialize()
     {
         openLoader();
@@ -291,8 +301,11 @@ public:
         if (!problem.empty() && k == 0) throw std::runtime_error(problem);
     }
 
+    // 检查内核索引和异步管线的就绪标志。
     bool kernelAvailable(int k) const { return k >= 0 && k < kKernels && kernelState[k].load() == 1; }
+    // 读取已校验索引对应的管线失败原因。
     const std::string& kernelFailure(int k) const { return kernelProblem[k]; }
+    // 创建描述符池、命令与同步资源，供后续批次复用。
     void createRest()
     {
         const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kBindings};
@@ -310,6 +323,7 @@ public:
         check(vkCreateFence(device, &fenceInfo, nullptr, &fence), "create fence");
     }
 
+    // 根据场景路径按需创建管线并上传查找表。
     void setTables(const PixelGpuTables& tables)
     {
         // 场景用到的像元路径才建对应管线（tables.kernelMask：bit1 垄行 / 树冠、bit2 城市）。
@@ -336,6 +350,7 @@ public:
         tablesReady = true;
     }
 
+    // 检查城市记录与像元数量是否对应，分批执行成像并归集输出。
     void render(const std::vector<PixelGpuRecord>& records, const std::vector<PixelGpuUrbanRecord>& urban, PixelGpuOutput& output)
     {
         if (!urban.empty() && urban.size() != records.size())
@@ -385,6 +400,7 @@ private:
     struct Dispatch { std::uint32_t count, opticalBands, thermalBands, reserved; };
     static_assert(sizeof(Dispatch) == 16);
 
+    // 从可枚举的物理设备中选择满足成像要求的计算队列。
     void selectDevice()
     {
         std::uint32_t count = 0;
@@ -418,6 +434,7 @@ private:
         if (!gpu) throw std::runtime_error("STREAM pixel Vulkan requires a discrete or integrated Vulkan 1.1 GPU");
     }
 
+    // 在存储范围限制内上传查找表并更新对应绑定。
     void upload(int binding, const void* data, std::size_t bytes)
     {
         if (bytes > rangeLimit) throw std::runtime_error("STREAM pixel Vulkan: a lookup table exceeds maxStorageBufferRange");
@@ -428,6 +445,7 @@ private:
         buffers[binding] = std::move(storage);
     }
 
+    // 已有容量不足时扩充批次输入和输出缓冲。
     void ensureBatch(std::size_t count)
     {
         if (buffers[0] && batchCapacity >= count) return;
@@ -446,6 +464,7 @@ private:
         batchCapacity = count;
     }
 
+    // 将已分配的存储范围写入指定描述符绑定点。
     void bind(int binding, const MappedStorage& storage)
     {
         const VkDescriptorBufferInfo range{storage.buffer, 0, storage.size};
@@ -454,6 +473,7 @@ private:
         vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
     }
 
+    // 录制并提交本批次的计算命令，等待结果可供读取。
     void dispatch(const Dispatch& params)
     {
         check(vkResetCommandBuffer(command, 0), "reset command buffer");
@@ -503,12 +523,18 @@ private:
     std::array<std::unique_ptr<MappedStorage>, kBindings> buffers;
 };
 
+// 创建并初始化持有 Vulkan 资源的内部实现。
 PixelVulkan::PixelVulkan() : m_impl(std::make_unique<Implementation>()) { m_impl->initialize(); }
 PixelVulkan::~PixelVulkan() = default;
+// 读取所选像元计算设备的名称。
 const std::string& PixelVulkan::deviceName() const { return m_impl->name; }
+// 把场景查找表交给后端进行管线选择和上传。
 void PixelVulkan::setTables(const PixelGpuTables& tables) { m_impl->setTables(tables); }
+// 向调用者报告指定成像路径当前是否可用。
 bool PixelVulkan::kernelAvailable(int kernel) const { return m_impl->kernelAvailable(kernel); }
+// 返回该内核无法运行时保存的驱动或编译诊断。
 const std::string& PixelVulkan::kernelFailure(int kernel) const { return m_impl->kernelFailure(kernel); }
+// 将像元记录与可选城市记录送入后端，结果写入调用方容器。
 void PixelVulkan::render(const std::vector<PixelGpuRecord>& records, const std::vector<PixelGpuUrbanRecord>& urban, PixelGpuOutput& output)
 {
     m_impl->render(records, urban, output);
@@ -519,12 +545,18 @@ void PixelVulkan::render(const std::vector<PixelGpuRecord>& records, const std::
 #else
 namespace stream {
 class PixelVulkan::Implementation {};
+// 未编译加速支持时立即报告不可用，不创建空设备。
 PixelVulkan::PixelVulkan() { throw std::runtime_error("STREAM was built without the Vulkan accelerator"); }
 PixelVulkan::~PixelVulkan() = default;
+// 无 Vulkan 构建没有可供查询的设备名，调用即报错。
 const std::string& PixelVulkan::deviceName() const { throw std::logic_error("STREAM Vulkan is unavailable"); }
+// 无 Vulkan 构建拒绝上传场景查找表。
 void PixelVulkan::setTables(const PixelGpuTables&) { throw std::logic_error("STREAM Vulkan is unavailable"); }
+// 无 Vulkan 构建始终报告内核不可用。
 bool PixelVulkan::kernelAvailable(int) const { return false; }
+// 未创建管线时没有编译诊断可读，调用即报错。
 const std::string& PixelVulkan::kernelFailure(int) const { throw std::logic_error("STREAM Vulkan is unavailable"); }
+// 未编译 Vulkan 支持时禁止执行设备成像。
 void PixelVulkan::render(const std::vector<PixelGpuRecord>&, const std::vector<PixelGpuUrbanRecord>&, PixelGpuOutput&)
 {
     throw std::logic_error("STREAM Vulkan is unavailable");

@@ -3,12 +3,12 @@
 // 功能：由土壤体积含水量（SMC）修正材质的热红外（TIR）反射率，湿土发射率更高（header-only）
 // 主要模块：
 //   1. 常量（干阈值 0.05、湿度尺度 0.25、干→湿发射率增量 0.03、发射率上限 0.995）
-//   2. waterContentFraction：兼容体积分数与旧工程百分数两种 SMC 写法
+//   2. waterContentFraction：对 SMC 体积分数作有限性检查和限幅
 //   3. wetWeight：BSM 几何的湿度权重 1 - exp(-mu)
 //   4. tirReflectance：干/湿反射率按权重线性插值，保证随含水量单调不增
 // 数据流：compo.cpp / facetrtcore.cpp 读材质 refl_tir、tau_tir、湿反射率和 SMC
 //         → tirReflectance → 写回 TIR 反射率；两个引擎再按 发射率 = 1 - 反射率 - 透射率 推导
-// 注意：models/stream/physics/soil_emissivity.h 保留一份等价拷贝，修改时需同步；
+// 注意：shared/imaging/physics/soil_emissivity.h 保留一份对应实现，修改时需同步；
 //       反射率、透射率均为无量纲 0..1，SMC 单位 m3/m3
 // ==========================================================================
 
@@ -35,7 +35,7 @@
 // dry-to-wet range; 0.55 (the upper end of the BSM range) reaches about 87 %.
 //
 // The stream image engine keeps an identical copy in
-// models/stream/physics/soil_emissivity.h; keep the two in step.
+// shared/imaging/physics/soil_emissivity.h; keep the two in step.
 
 #include <algorithm>
 #include <cmath>
@@ -48,12 +48,11 @@ constexpr float kWaterContentScale = 0.25f;  // m3/m3, BSM SMCp
 constexpr float kEmissivityGain = 0.03f;     // dry -> wet emissivity increase
 constexpr float kMaxEmissivity = 0.995f;     // an opaque surface cannot emit more
 
-// Accept both volumetric fractions (0.25) and legacy percentages (25).
-// 作用：把 SMC 规整为 0..1 的体积分数；大于 1 的值按旧工程的百分数处理（乘 0.01）。
+// 作用：输入 SMC 为体积分数（m³/m³）；旧项目单位只在导入时转换。
 // 非有限值按 0（干土）处理，最后限幅到 [0, 1]。
 inline float waterContentFraction(float smc)
 {
-    const float value = std::isfinite(smc) ? (smc > 1.0f ? smc * 0.01f : smc) : 0.0f;
+    const float value = std::isfinite(smc) ? smc : 0.0f;
     return std::clamp(value, 0.0f, 1.0f);
 }
 

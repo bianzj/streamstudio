@@ -35,6 +35,7 @@ class MapResult(NamedTuple):
     at_bound: jnp.ndarray
 
 
+# 保存控制向量、当前代价、迭代次数和各类停止原因。
 class _Iterate(NamedTuple):
     control: jnp.ndarray
     cost: jnp.ndarray
@@ -59,14 +60,17 @@ def _box_step(hessian, gradient, control, lower, upper, unrestricted):
     low, high = lower - control, upper - control
     feasible = jnp.all((unrestricted >= low) & (unrestricted <= high))
 
+    # 比较约束步与备用步的收益，防止未解完的约束子问题拖累下降。
     def constrained():
         n = control.size
         fixed = low == high
         dual_tolerance = 32 * jnp.finfo(control.dtype).eps * jnp.maximum(1., jnp.max(jnp.abs(gradient)))
 
+        # 已完成的活动集保持不动，否则再细化一步。
         def refine(_, state):
             step, held, done = state
 
+            # 先检查是否越界，未越界才检查约束乘子。
             def advance():
                 free = ~held
                 reduced = jnp.where(free[:, None] & free[None, :], hessian, 0.) + jnp.diag(held.astype(control.dtype))
@@ -81,11 +85,13 @@ def _box_step(hessian, gradient, control, lower, upper, unrestricted):
                 fractions = jnp.where(crosses, distance / jnp.where(crosses, direction, 1.), jnp.inf)
                 blocker = jnp.argmin(fractions)
 
+                # 把阻挡方向的变量固定到边界并加入活动集。
                 def bind():
                     point = jnp.clip(step + jnp.minimum(fractions[blocker], 1.) * direction, low, high)
                     value = jnp.where(crosses[blocker], bound[blocker], point[blocker])
                     return point.at[blocker].set(value), held.at[blocker].set(True), done
 
+                # 根据乘子判定是否收敛或释放一项约束。
                 def check_multipliers():
                     point = jnp.clip(next_step, low, high)
                     dual = gradient - hessian @ point
@@ -111,6 +117,7 @@ def _box_step(hessian, gradient, control, lower, upper, unrestricted):
     return lax.cond(feasible, lambda: unrestricted, constrained)
 
 
+# 整理观测、误差精度和有效掩码，隔离缺测样本。
 def _observation_error(y, mask, sigma, covariance, correlated, settings):
     has_sigma = sigma is not None
     if not has_sigma and covariance is None:
@@ -193,17 +200,21 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
     fractions = jnp.asarray(s["control.map_backtracking"], dtype=dtype)
     active_matrix = active[:, None] & active[None, :]
 
+    # 将标准化控制量还原为物理参数，非活动参数保留背景值。
     def parameters(control):
         return jnp.where(active, center + sd * control, xb)
 
+    # 屏蔽不用的观测行，防止无效预测混入残差。
     def predict(control):
         prediction = jnp.asarray(operator.forward(parameters(control)), dtype=dtype)
         if prediction.shape != (m,):
             raise ValueError("forward prediction must return the declared observation vector")
         return jnp.where(mask, prediction, 0.0)
 
+    # 同时返回预测、雅可比和模型有效性。
     def model(control):
         if operator.gradient == "autodiff":
+            # 将同一预测作为求导输出和附带值，避免重复前向。
             def with_value(values):
                 prediction = predict(values)
                 return prediction, prediction
@@ -216,12 +227,14 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
         valid = jnp.all(jnp.isfinite(prediction)) & jnp.all(jnp.isfinite(jacobian))
         return prediction, jacobian, valid
 
+    # 分块应用观测精度，保留尾部按对角项计算的结果。
     def apply_precision(values):
         size = 0 if block_precision is None else block_precision.shape[0]
         weights = independent_precision[size:]
         tail = (weights if values.ndim == 1 else weights[:, None]) * values[size:]
         return tail if block_precision is None else jnp.concatenate((block_precision @ values[:size], tail))
 
+    # 将观测残差与背景偏离的加权二次型相加。
     def objective(control, prediction):
         residual = y - prediction
         return residual @ apply_precision(residual) + control @ background_precision @ control
@@ -234,6 +247,7 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
     no = jnp.asarray(False)
     initial = _Iterate(zero, background_cost, jnp.int32(0), no, no, no, ~background_valid | ~data_valid, no)
 
+    # 在当前点形成局部曲率、后验和正定性诊断。
     def local_system(control):
         prediction, jacobian, model_valid = model(control)
         hessian = background_precision + jacobian.T @ apply_precision(jacobian)
@@ -241,7 +255,9 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
         posterior, positive = _precision(hessian, active, s)
         return prediction, jacobian, model_valid, hessian, posterior, positive
 
+    # 仅在准备就绪且未停止时推进 MAP 状态。
     def step(_, state):
+        # 记录选中的控制量、代价和本次迭代的接受状态。
         def advance():
             control = state.control
             prediction, jacobian, model_valid, hessian, posterior, positive = local_system(control)
@@ -254,10 +270,13 @@ def bounded_map(operator: ForwardOperator, observations, background, background_
             small = jnp.max(jnp.maximum(jnp.abs(change), jnp.abs(projected)) * sd / step_scale) < tolerance
             linear_valid = system_ok & jnp.all(jnp.isfinite(change))
 
+            # 依次尝试候选步长比例并携带已接受的结果。
             def search():
+                # 一旦接受候选就跳过剩余评估。
                 def trial(i, carry):
                     current, cost, accepted, evaluated = carry
 
+                    # 保留降低代价的候选并记录是否得到过有限评价。
                     def assess():
                         candidate = jnp.clip(control + fractions[i] * change, low, high)
                         candidate_cost = objective(candidate, predict(candidate))

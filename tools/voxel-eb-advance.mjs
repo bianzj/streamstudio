@@ -13,6 +13,7 @@ import { prepareRuntimeSceneProject } from './runtime-scene.mjs'
 const root = fileURLToPath(new URL('../', import.meta.url))
 const usage = 'node tools/voxel-eb-advance.mjs <体元 project.json> <新输出目录> [--end 结束节点(不含)] [--from 上期状态文件] [--water 水量配置] [--rt]'
 
+// 解析阶段参数，保留原气象前缀并交给原生引擎判断能否续算。
 async function advance() {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
     end: { type: 'string' }, from: { type: 'string' }, help: { type: 'boolean' },

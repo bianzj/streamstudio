@@ -11,7 +11,7 @@
 //   bufferId = waveNum*(y*宽+x)。hitID.id 由 raytrace_.rchit（命中：-70）/ raytrace_.rmiss（未命中：-80）
 //   设置，因此输出图像是命中分类图而非辐亮度（raytrace2_.rchit 可改为输出命中距离）。
 // 与其他文件的关系：同目录 raytrace_.rchit / raytrace2_.rchit / raytrace_.rmiss / raytraceShadow_.rmiss。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460

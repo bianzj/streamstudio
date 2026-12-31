@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：VoxelTriTracing/outImageTri.comp
 // 功能：VoxelTriTracing（体元 + 三角面混合追踪）方案的“成像”计算着色器：每个工作项对应传感器图像的一个
-//   像素，沿相机射线穿越体元场景，把沿途植被（湍流介质）与地面（土壤面元）的辐射贡献累加成该像素各波段的
+//   像素，沿相机射线穿越体元场景，把沿途植被（参与介质）与地面（土壤面元）的辐射贡献累加成该像素各波段的
 //   辐亮度，多次采样平均后写入 outImage。
 // 主要模块/步骤：
 //   1. 扩展、宏与包含；全局 prd / shadow_payload；引入 traceray_comp.glsl（rayQuery 求交封装）
@@ -18,7 +18,7 @@
 // 重要约定：波长 μm（> 50 视为 nm 除以 1000）；> 2.5 μm 只计热发射，≤ 2.5 μm 只计太阳散射；
 //   天空辐射已在 solar 阶段并入体元，故本着色器射线射出场景时不再加贡献；
 //   alpha_toSensor 为传感器到当前体元入口的透过率（处理完当前体元后才乘以 alpha_voxel）。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460
@@ -141,7 +141,7 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 			thermalId = instanceLinks[instanceId].thermalId;
 			canopy = canopies[canopyId];
 
-			// 植被（湍流介质）分支：alpha_voxel = exp(-density*G*pathLength) 是穿过该体元的透过率；
+			// 植被（参与介质）分支：alpha_voxel = exp(-density*G*pathLength) 是穿过该体元的透过率；
 			//   传感器方向累计透过率 < 0.001 时提前结束（贡献可忽略）。
 			if(typeId == TYPE_VEGETATION)
 			{
@@ -153,8 +153,8 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 
 				if(alpha_toSensor < 0.001) break;
 
-				// 热点效应：pl_toSolar / pl_toSensor 为太阳与传感器方向的光学路径长度（= -ln α / G），
-				//   透过率 < 1e-4 时取 10000 封顶；Hotspot_Kuusk 给出太阳-观察方向重合时的增强因子（待核对）。
+				// 从两条路径的透过率按 -ln α / G 换算光程；低于 1e-4 时直接赋值 10000，并非统一限幅。
+				// 此处调用旧版六参数 Hotspot_Kuusk；当前共享版本还要求两个方向的叶投影参数。
 				// this is used for the hotspot effect
 				if(alpha_toSolar < 0.0001) pl_toSolar = 10000.0;
 				else pl_toSolar = -log(alpha_toSolar) / canopy.G / 1.0;
@@ -167,10 +167,10 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 					float refl = spectralMaterials[spectralId * sensorMatrix.waveNum + kband].reflectance;
                     float trans = spectralMaterials[spectralId * sensorMatrix.waveNum + kband].transmittance;
 
-					// 步骤 4a：直射项。gamma 为太阳→传感器方向的单次散射系数（反射/透射相函数按 refl、trans 加权后
-					//   限幅 [0,1]，待核对）。热波段（> 2.5 μm）：向阳/阴影温度按 hotspot 与
+					// 步骤 4a：对太阳→传感器方向求 gamma，将 |gammart.x| × (refl + trans) 与 |gammart.y| × trans 相加，
+					//   再限幅到 [0,1]。热波段（> 2.5 μm）：向阳/阴影的 Planck 辐亮度按 hotspot 与
 					//   (alpha_toSensor - hotspot) 混合，乘发射率 (1 - refl - trans) 与截获概率 (1 - alpha_voxel)；
-					//   短波波段：lightSet.direct*|cosθ_sun|*(1-alpha_voxel)*gamma*hotspot（此处用 hotspot 取代 alpha_toSolar，待核对）。
+					//   短波直射项乘 hotspot，不另乘 alpha_toSolar；太阳透过率已通过 pl_toSolar 参与热点计算。
 					//// solar and emitter direct case, primary scattering term of solar and self emitter term.
 					//// (sun -> i -> o) + emitter(i -> o)
 					float radianceDirect = 0.0;
@@ -250,8 +250,8 @@ bool Voxel_raytracing(Ray ray, NanoVDBLink nanoVDBLink)
 			// 土壤（地面面元）分支：累加后 break，不再继续前进。
 			//   太阳直射反射 = lightSet.direct*|cosθ_sun|*alpha_toSolar*refl/π*alpha_toSensor；
 			//   热波段取向阳/阴影温度的混合发射 * (1 - refl - trans)；漫射项为 cumulated 的半球平均反射。
-			//   注意：土壤的热点计算用了 canopy.G，而 canopy 取自土壤实例的 canopyId（待核对其含义）；
-			//   这里没有像漫射植被那样做 inSameSide 判断（待核对）。
+			//   土壤光程也使用当前实例 canopyId 对应的 canopy.G；本分支没有单独定义土壤投影参数。
+			//   这里的土壤直射项未做同侧判断；同目录 diffuse.comp 的土壤分支则调用 IsSameSide。
 			if(typeId == TYPE_SOIL)
 			{
 				// 体元到太阳的透过率，由 solar 阶段写入。

@@ -40,6 +40,7 @@
 // 模块：VoxelRT 模式入口类。所有运行时数据保存在 VoxelrtIO，本类只持有各子模块的实例。
 class Voxelrt {
 public:
+    // 组装观测几何、虚拟屏幕及 Vulkan 资源管理组件，设备资源延后到 setup 和 create 建立。
     Voxelrt(){
         m_pGeometry = std::make_shared<Geometry>();
 

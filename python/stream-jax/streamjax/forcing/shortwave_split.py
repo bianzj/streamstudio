@@ -16,6 +16,7 @@ class ShortwaveSplit(NamedTuple):
     direct_normal_limit: jnp.ndarray
 
 
+# 标识直散拆分所用的数据来源。
 class ShortwaveSource(IntEnum):
     FIXED = 0
     MEASURED = 1
@@ -28,6 +29,7 @@ class HiStreamShortwaveSplit(NamedTuple):
     clearness_index: jnp.ndarray
     source: jnp.ndarray
 
+    # 以直射份额的补数表示散射份额。
     @property
     def diffuse(self):
         return 1.0 - self.direct_fraction
@@ -73,6 +75,7 @@ def _orbital_factor(day_of_year, default_day, s):
     return a + b * jnp.cos(gamma) + c * jnp.sin(gamma) + d * jnp.cos(2 * gamma) + e * jnp.sin(2 * gamma)
 
 
+# 按晴朗指数所在区间选择 Erbs 散射比例公式。
 def _erbs_diffuse(kt, s):
     middle = jnp.polyval(jnp.asarray(s["param.shortwave_split.erbs_middle_coefficients"]), kt)
     low = 1.0 - s["param.shortwave_split.erbs_low_slope"] * jnp.maximum(kt, 0.0)
@@ -81,6 +84,7 @@ def _erbs_diffuse(kt, s):
                                s["param.shortwave_split.erbs_high_diffuse"]))
 
 
+# 根据实测可用性和太阳位置选择直射份额。
 def _shortwave_split_hs(shortwave, zenith, day, mode, fixed, direct, diffuse, s):
     shortwave, zenith, day = jnp.broadcast_arrays(*map(jnp.asarray, (shortwave, zenith, day)))
     if "".join(mode.split()).lower() != "erbs":
@@ -110,6 +114,7 @@ def _shortwave_split_hs(shortwave, zenith, day, mode, fixed, direct, diffuse, s)
     )
 
 
+# 组合像元请求值、散射量和法向辐照上限。
 def _shortwave_split_st(global_shortwave, zenith, day, configured, enforce_limit, s):
     zenith = jnp.asarray(zenith)
     orbit = _orbital_factor(day, s["param.shortwave_split.orbital_default_day"], s)

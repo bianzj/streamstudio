@@ -24,6 +24,7 @@ if (!sourceArg || !targetArg) throw new Error('Usage: node tools/export-example.
 const source = resolve(sourceArg), target = resolve(targetArg)
 if (existsSync(target)) throw new Error(`Target already exists: ${target}`)
 
+// 只排除工程根下的 output 子树，不过滤其他资源目录中同名的文件或文件夹。
 cpSync(source, target, { recursive: true, filter: (path) => relative(source, path).split(/[\\/]/)[0] !== 'output' })
 mkdirSync(join(target, 'output'), { recursive: true })
 

@@ -22,7 +22,7 @@
 //   node run_all.mjs [--engine <stream-engine.exe>] [--data <stream-defined 目录>] [--out <输出目录>]
 //                    [--python <python.exe>] [--only <id,id,...>] [--reuse-parent]
 //                    [--write-reference] [--no-analysis]
-//   --engine           引擎路径，缺省 <仓库>/models/bin_x64/Release/stream-engine.exe（再退回环境变量 STREAM_EXE）
+//   --engine           引擎路径，未指定时先查环境变量 STREAM_EXE，再查 <仓库>/models/bin_x64/Release/stream-engine.exe
 //   --data             引擎数据目录，缺省 <引擎目录>/stream-defined
 //   --out              输出根目录，缺省 <案例目录>/output（该目录不入库）。不使用用户 AppData
 //   --python           Python 解释器，缺省 C:\work\miniconda\python.exe，其次 PATH 里的 python
@@ -66,7 +66,7 @@ function writeJson(file, value) {
 }
 
 // 作用：定位引擎与数据目录，找不到时给出明确错误。
-// 步骤 1：命令行 --engine；步骤 2：环境变量 STREAM_EXE；步骤 3：仓库默认位置（案例目录上溯三级）。
+// 步骤 1：命令行 --engine；步骤 2：环境变量 STREAM_EXE；步骤 3：仓库默认位置（案例目录上溯两级）。
 function locateEngine(options) {
   const repoRoot = resolve(caseDir, '..', '..')
   const candidates = [options.engine, process.env.STREAM_EXE, join(repoRoot, 'models', 'bin_x64', 'Release', 'stream-engine.exe')].filter(Boolean)
@@ -94,12 +94,13 @@ function buildRunConfig(projectFile, { outputDir, dataDir, componentsFile }) {
   const surface = {}
   for (const key of ['type', 'lai', 'dem']) if (scene.surface?.[key]?.file) surface[key] = { file: abs(base, scene.surface[key].file) }
   const view = { vza: { value: Number(scene.view.vza.value) }, vaa: { value: Number(scene.view.vaa.value) } }
-  // 步骤 2
+  // 步骤 2：仅为启用的观测通道提取波段名、中心波长和半高全宽。
   const bandList = (block) => (block?.enabled ? block.bands.map((band) => ({ name: band.name, center: band.center, fwhm: band.fwhm })) : [])
   const optical = { enabled: Boolean(scene.optical?.enabled), bands: bandList(scene.optical) }
   const thermal = { enabled: Boolean(scene.thermal?.enabled), bands: bandList(scene.thermal) }
   // 步骤 3
   const input = scene.temperature
+  // 在 EB 与 RT 路径共用土壤发射率、地表温度归一化及可选的天空角分布设置。
   const emission = (energy = {}) => ({
     soilEmissivityModel: energy.soilEmissivityModel === 'constant' ? 'constant' : 'hapke',
     surfaceTemperatureNormalisation: energy.surfaceTemperatureNormalisation === 'directional' ? 'directional' : 'retrieval',
@@ -184,11 +185,13 @@ function pickPython(options) {
   throw new Error('找不到带 numpy 与 GDAL(osgeo) 的 Python；请用 --python 指定（GDAL 可用 conda install gdal 或 pip 安装 GDAL 轮子）')
 }
 
+// 解析最近已存在祖先的真实路径，再接回尚未创建的目录名，避免被联接路径误导。
 function canonicalDirectory(dir) {
   if (existsSync(dir) || dirname(dir) === dir) return realpathSync.native(dir)
   return join(canonicalDirectory(dirname(dir)), basename(dir))
 }
 
+// 先暂存完整的统计与参考目录，再逐项替换；中途失败时按逆序恢复此前的版本。
 function publishReference(outRoot) {
   const temp = join(realpathSync.native(caseDir), '.reference-update')
   // An existing directory may belong to a concurrent refresh or hold an interrupted backup.
@@ -230,6 +233,7 @@ async function main() {
     : join(caseDir, 'output')
   const outRoot = canonicalDirectory(resolve(options.out || defaultOut))
   const caseRoot = realpathSync.native(caseDir)
+  // 判断输出目录是否等于或位于指定目录内，防止直接覆盖受保护的参考与统计结果。
   const within = (parent) => {
     const path = relative(parent, outRoot)
     return path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path)

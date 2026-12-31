@@ -14,6 +14,7 @@ def _local_indices(points, cells, lower, shape, sorted_keys, order):
     return np.where(inside & (sorted_keys[found] == keys), order[found], -1)
 
 
+# 返回旋转后入选的世界体元坐标及其局部索引。
 def _rotated_cells(cells, instance, grid_shift, world_shape, solid):
     lower = cells.min(axis=0)
     shape = cells.max(axis=0) + 1 - lower
@@ -28,6 +29,7 @@ def _rotated_cells(cells, instance, grid_shift, world_shape, solid):
     if np.any(first >= stop):
         return np.empty((0, 3), dtype=int), np.empty(0, dtype=int)
 
+    # 用预排序的键将局部坐标映射回 OBJ 单元。
     def lookup(points):
         local = np.floor((points @ instance.rotation) / instance.scale).astype(int)
         return _local_indices(local, cells, lower, shape, sorted_keys, order)

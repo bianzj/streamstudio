@@ -49,8 +49,10 @@ constexpr int kProxyShift = 12;
 // docs/voxel-proxy-geometry.md); lifts the 16.26 M-face limit of one 44 B-vertex buffer (about 40 M faces with it).
 constexpr int kDefaultProxyGeometry = kProxyPositionNoIndex;
 
+// 取出运行标志中占两位的代理网格编码。
 inline int proxyMode(int flags) { return (flags >> kProxyShift) & 3; }
 
+// 将文本名称及兼容别名映射到代理几何模式。
 inline int parseProxy(const std::string& text, int fallback)
 {
     if (text == "full" || text == "legacy" || text == "0") return kProxyFull;
@@ -59,6 +61,7 @@ inline int parseProxy(const std::string& text, int fallback)
     return fallback;
 }
 
+// 读取引擎环境变量并统一成小写，便于选项匹配。
 inline std::string lowerEnvironment(const char* name)
 {
     const char* value = stream_engine::environment(name);
@@ -118,6 +121,7 @@ inline int testRadianceVoxels(int realCount)
     return requested > realCount ? static_cast<int>(std::min<long long>(requested, 2147483647LL)) : realCount;
 }
 
+// 根据环境变量决定是否记录各个体元计算阶段的耗时。
 inline bool passTimingEnabled()
 {
     const char* value = stream_engine::environment("STREAM_ENGINE_VOXEL_PASS_TIMING");

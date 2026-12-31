@@ -38,7 +38,7 @@ for (const scenario of ['grass','pv_grass']) {
     fs.copyFileSync(path.join(source,'.facet_steps/components.bin'),path.join(out,'.facet_steps/components.bin'));
     const project=JSON.parse(fs.readFileSync(path.join(root,'scenarios',scenario,'project.json')));
     // 传感器设置：96 x 96 像元，只出温度图（image/temperature），关闭过程量输出；
-    // angular 组开启主平面、关闭半球；vza/vaa 置 0，多视角由 principalPlane 展开（待核对）。
+    // angular 只开主平面采样：sensorViewAngles 在两正交平面各扫 −75° 至 75°（步长 5°），天底去重后共 61 个方向。
     Object.assign(project.configuration.sensor,{x:96,y:96,image:true,temperature:true,process:false,radiationProcess:false,energyProcess:false,principalPlane:group==='angular',hemisphere:false,vza:0,vaa:0});
     project.configuration.light.azimuth=180; // fixed N-S/E-W planes, comparable at all times
     const input=path.join(out,'sensor-project.json');fs.writeFileSync(input,JSON.stringify(project,null,2));

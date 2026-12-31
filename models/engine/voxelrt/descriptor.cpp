@@ -2,13 +2,13 @@
 // 文件：descriptor.cpp
 // 功能：VoxelRT 模式描述符集的创建与销毁
 // 主要模块/步骤：
-//   1. 声明 18 个 binding（顺序见 descriptor.h 的 VoxelrtbindingInd）：存储缓冲 + TLAS +
+//   1. 声明 20 个 binding（含逐体元光谱行与温度覆盖）：存储缓冲 + TLAS +
 //      2 个 UNIFORM 缓冲（sensor、light）
 //   2. 创建布局、描述符池（容量 1 个集）并分配描述符集
 //   3. 把 buffer.cpp 创建的缓冲及加速结构 TLAS 写入描述符集
 //   4. destroy：销毁池与布局并清空句柄
 // 数据流：VoxelrtIO 中的缓冲/TLAS → vkUpdateDescriptorSets → VoxelRT 计算着色器
-// 与其他文件的关系：声明见 descriptor.h；缓冲创建见 buffer.cpp；管线布局使用本布局（待核对）
+// 与其他文件的关系：声明见 descriptor.h，缓冲创建见 buffer.cpp；pipeline.cpp 以此建立管线布局。
 // 注意：thermal 绑定仅在 meshio->thermals 非空时写入（与 buffer.cpp 的条件一致）
 // ==========================================================================
 

@@ -18,16 +18,21 @@ namespace stream {
 namespace {
 
 #ifdef _OPENMP
+// 按 OpenMP 最大线程数预留各线程独立的误差统计区。
 int omp_threads() { return omp_get_max_threads(); }
+// 取当前线程编号，避免并行累加写入同一组统计量。
 int omp_thread() { return omp_get_thread_num(); }
 #else
+// 串行构建只需一份误差统计区。
 int omp_threads() { return 1; }
+// 串行比较统一写入第零组统计量。
 int omp_thread() { return 0; }
 #endif
 
 constexpr double kTemperatureLine = 0.05;  // K
 constexpr double kFluxLine = 1.0;          // W m-2
 
+// 按四舍五入后的秩选取分位数，不对相邻样本插值；空样本返回零。
 double quantile(std::vector<double> values, double q)
 {
     if (values.empty()) return 0.0;
@@ -36,6 +41,7 @@ double quantile(std::vector<double> values, double q)
     return values[k];
 }
 
+// 按指定有效数字格式化校验日志中的差值或百分比。
 std::string number(double value, int digits)
 {
     char text[64];
@@ -43,6 +49,7 @@ std::string number(double value, int digits)
     return text;
 }
 
+// 在全部槽位中按等距整数索引抽样，不超过给定上限。
 std::vector<std::size_t> sampleOf(std::size_t count, std::size_t limit)
 {
     std::vector<std::size_t> out;
@@ -76,6 +83,7 @@ void record(ShadowStatistics& s, bool gpuConverged, bool cpuConverged, const dou
 
 }  // namespace
 
+// 将环境开关归入关闭、单节点对照、追加全时段对照三种模式。
 int energyShadowMode()
 {
     const char* text = stream_engine::environment("STREAM_PIXELEB_VALIDATE");
@@ -84,6 +92,7 @@ int energyShadowMode()
     return mode >= 2 ? 2 : (mode == 1 ? 1 : 0);
 }
 
+// 合并各线程的收敛计数和原始误差样本，便于统一计算分位数。
 void ShadowStatistics::merge(const ShadowStatistics& other)
 {
     samples += other.samples;
@@ -95,6 +104,7 @@ void ShadowStatistics::merge(const ShadowStatistics& other)
     flux.insert(flux.end(), other.flux.begin(), other.flux.end());
 }
 
+// 将有效样本数、收敛一致率和误差分布整理为运行报告文本。
 std::string ShadowStatistics::describe() const
 {
     if (samples == 0) return "没有可比较的像元";
@@ -113,6 +123,7 @@ std::string ShadowStatistics::describe() const
     return text;
 }
 
+// 要求收敛标志一致率至少 99.5%，双侧收敛样本中温度和通量各自超线比例不超过 1%。
 bool ShadowStatistics::accepted() const
 {
     if (samples == 0) return true;
@@ -121,8 +132,10 @@ bool ShadowStatistics::accepted() const
     return agree && lines;
 }
 
+// 保存每批次的抽样上限，实际槽数由各路径在求解前确定。
 EnergyShadow::EnergyShadow(std::size_t sampleLimit) : limit_(sampleLimit) {}
 
+// 在 GPU 改写状态前保存四组分抽样槽的输入快照。
 void EnergyShadow::captureFour(PixelEnergyGpu& gpu, std::size_t slots)
 {
     fourSlots_ = sampleOf(slots, limit_);
@@ -138,6 +151,7 @@ void EnergyShadow::captureFour(PixelEnergyGpu& gpu, std::size_t slots)
     }
 }
 
+// 用相同的时次、历史间隔和快照在 CPU 重算，比较四组分温度与通量。
 ShadowStatistics EnergyShadow::compareFour(PixelEnergyGpu& gpu, double dt, const pxd::PxeIntervals& intervals, ShadowStatistics* reference)
 {
     const long long n = static_cast<long long>(fourSlots_.size());
@@ -189,6 +203,7 @@ ShadowStatistics EnergyShadow::compareFour(PixelEnergyGpu& gpu, double dt, const
     return total;
 }
 
+// 在城市求解之前保存紧排记录中选中样本的地表、节点和状态。
 void EnergyShadow::captureUrban(PixelEnergyGpu& gpu, std::size_t records)
 {
     urbanSlots_ = sampleOf(records, limit_);
@@ -204,6 +219,7 @@ void EnergyShadow::captureUrban(PixelEnergyGpu& gpu, std::size_t records)
     }
 }
 
+// 以保存的城市输入在 CPU 重算八组分结果，并归并各线程的差值统计。
 ShadowStatistics EnergyShadow::compareUrban(PixelEnergyGpu& gpu)
 {
     const long long n = static_cast<long long>(urbanSlots_.size());
@@ -223,7 +239,8 @@ ShadowStatistics EnergyShadow::compareUrban(PixelEnergyGpu& gpu)
         unpackUrbanState(gpu.urbanStates() + r * kUrbanStateFloats, gpuState);
         double gpuT[8], cpuT[8];
         for (int k = 0; k < 8; ++k) { gpuT[k] = gpuState.t[k]; cpuT[k] = state.t[k]; }
-        const double flux = std::max(std::abs(gpuResult.sensible - cpu.sensible), std::abs(gpuResult.latent - cpu.latent));
+        const double flux = std::max({std::abs(gpuResult.sensible - cpu.sensible), std::abs(gpuResult.latent - cpu.latent),
+                                      std::abs(gpuResult.meltFlux - cpu.meltFlux)});
         record(parts[static_cast<std::size_t>(omp_thread())], gpuResult.converged, cpu.converged, gpuT, cpuT, u.leaves ? 8 : 6, flux);
     }
     ShadowStatistics total;
@@ -231,6 +248,7 @@ ShadowStatistics EnergyShadow::compareUrban(PixelEnergyGpu& gpu)
     return total;
 }
 
+// 对照过境时刻的四组分温度；另计只有一侧至少含一个有效组分的像元数。
 ShadowStatistics compareComponentTemperatures(const std::array<std::vector<float>, 4>& gpu, const std::array<std::vector<float>, 4>& cpu,
                                               long long& maskMismatch)
 {

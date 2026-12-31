@@ -1,3 +1,5 @@
+// LIBERTY 针叶模型的参数、字段映射与光谱接口；尺寸和质量单位见参数成员。
+
 #pragma once
 
 #include <array>
@@ -33,6 +35,7 @@ inline constexpr ParameterField fields[] = {
     {"nitrogen", &Parameters::nitrogen}
 };
 
+// 按字段表从调用方提供的读取器取得参数，保留未覆盖字段的默认值。
 template <typename Read>
 Parameters readParameters(Read read)
 {

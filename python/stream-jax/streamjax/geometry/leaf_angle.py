@@ -66,11 +66,13 @@ def leaf_angle(
     return _leaf_angle_st(sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, hotspot, s)
 
 
+# 取天顶角绝对值并限幅，再从度转为弧度。
 def _beam_zenith_rad(zenith_deg, settings):
     ceiling = settings["param.geometry.beam_max_zenith_deg"]
     return jnp.deg2rad(jnp.minimum(jnp.abs(zenith_deg), ceiling))
 
 
+# 由叶片投影求太阳和观测方向的消光及相关项。
 def _leaf_angle_st(sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, hotspot, s):
     sun, view, relative, hotspot = jnp.broadcast_arrays(sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, hotspot)
     sun = _beam_zenith_rad(sun, s)
@@ -90,6 +92,7 @@ def _leaf_angle_st(sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, hotspo
     return LeafAngle(projection, ks, ko, correlation)
 
 
+# 求体元沿给定方向的叶投影；无效时选用回退值。
 def _voxel_projection_mu(mu, lidf, constant_g, lidf_valid, s):
     m = jnp.minimum(jnp.abs(jnp.asarray(mu)), 1.0)
     fallback = jnp.asarray(s["param.geometry.leaf_projection"] if constant_g is None else constant_g)
@@ -184,20 +187,26 @@ def voxel_leaf_metadata(lidf_a=None, lidf_b=None, constant_g=None, *, structure_
     return VoxelLeafMetadata(g, lidf, valid, diffuse)
 
 
+# 用隐式角度解生成叶倾角累积分布。
 def _voxel_cumulative(a, b, theta, s):
     angles = jnp.broadcast_arrays(a, b, theta)[2]
 
+    # 合并一阶和二阶正弦谐波。
     def harmonics(x):
         return a * jnp.sin(x) + 0.5 * b * jnp.sin(2.0 * x)
 
+    # 以角度偏差减去谐波构造求根残差。
     def residual(x):
         return x - angles - harmonics(x)
 
+    # 按收敛标记迭代，最终只返回角度根。
     def solve(function, guess):
+        # 所有角度收敛或耗尽迭代预算即停止。
         def active(state):
             iteration, _, finished = state
             return (iteration < s["control.lidf_max_iterations"]) & ~jnp.all(finished)
 
+        # 只更新尚未收敛的角度并累计完成掩码。
         def update(state):
             iteration, x, finished = state
             dx = -0.5 * function(x)
@@ -208,6 +217,7 @@ def _voxel_cumulative(a, b, theta, s):
         state = jnp.int32(0), guess, jnp.zeros(guess.shape, dtype=bool)
         return lax.while_loop(active, update, state)[1]
 
+    # 按对角项解切向方程，非活动分量置零。
     def tangent_solve(jacobian, rhs):
         diagonal = jacobian(jnp.ones_like(rhs))
         active = diagonal != 0.0

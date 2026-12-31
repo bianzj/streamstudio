@@ -25,26 +25,29 @@
 //       scene-loader.js（把配置转为 Three.js 场景）、i18n.js（界面本地化 t()）、
 //       stream/workspace.js（STREAM 工作台）、menubar.js（菜单栏）、material-specular.js。
 // 约定：模式名为 eRaytracing / eVoxelRT / eVoxelEB / eFacetRT / eFacetEB；
-//       场景尺寸、距离以米计（待核对）；角度以度计（天顶角 VZA、方位角 VAA）。
+//       场景尺寸、传感器位置以米计；角度以度计（天顶角 VZA、方位角 VAA）。
 // ==========================================================================
 
 import { webApi } from './web-api.js'
 import { appStorage } from './storage.js'
-import { getLocale, startLocalization, t } from './i18n.js'
+import { getLocale, localizeElement, startLocalization, t } from './i18n.js'
 import { createDemHeightSampler, invalidateImageTextures, loadXmlScene, sceneTerrainHeight, setProjectImageUrl, updateSceneDynamics } from './scene-loader.js'
 import { createVehicleBodyMaterial, VEHICLE_PAINT_COLORS, VEHICLE_SEAT_TYPES, VEHICLE_SPECTRA, splitVehicleObj, vehicleEngineDefaults, vehicleInteriorDefaults, vehicleMeshBinding, vehiclePaintSpectrumName } from './project-schema.js'
-import { DEFAULT_MAX_UNCONVERGED_FRACTION, convergencePercent } from './energy-convergence.js'
+import { DEFAULT_MAX_UNCONVERGED_FRACTION, NORMAL_UNCONVERGED_FRACTION, convergencePercent } from './energy-convergence.js'
 // 2026-12-15：大气水汽 / 能见度范围取共用 ATMOSPHERE_RANGES（clampAtmosphereValue）。
-import { ATMOSPHERE_RANGES, clampAtmosphereValue, SCENE_FALLBACKS, SKY_TEMPERATURE, FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault, tirReflectanceFallback } from './param-defaults.js'
+import { ATMOSPHERE_RANGES, clampAtmosphereValue, SCENE_FALLBACKS, SKY_TEMPERATURE, FORMULA_DEFAULTS, METHOD_OPTIONS, methodDefault, tirReflectanceFallback, wallIndoorFallback, buildingWallParams, soilVolumeFraction } from './param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#14）：方法下拉（推荐在前、隐藏项只在旧工程出现）与旧键别名转换。
 import { isHiddenMethod, methodFromOption, methodOptionsHtml, sceneMaterialMethods, sceneMethodSettings } from './method-options.js'
 import { autoRadiationMaxSteps, urbanCanyonMode, BUILTIN_METEO_PATH, createDefaultProject, createMaterialPresets, DEFAULT_CPU_THREADS, groundedPlacementHeight, LIBERTY_FIELDS, MAX_SENSOR_BANDS, normalizeComputeBackend, normalizeCpuThreads, normalizeRunTimeoutMinutes, normalizeTerrainEnvironment, normalizeProject, parseProjectJson, QUALITY_PRESET_LABELS, QUALITY_PRESETS, qualityPresetFields, qualityPresetMatches, qualityPresetValues, sensorBandValues, sensorCruisePositions, sensorViewAngles, simplifySolarSpectra, stringifyProject } from './project-schema.js'
 import { createStreamWorkspace } from './stream/workspace.js'
-import { normalizeProjectMode, perspectiveSensorHeightError, validateProject } from './project-schema.js'
+import { normalizeProjectMode, perspectiveSensorHeightError, validateProject, normalizeSoilMoisture } from './project-schema.js'
 import { createModelSelection, familyOf, MODEL_FAMILIES, solverName, temperatureSource } from './model-families.js'
 import { applySceneShared, describeShared, readSceneShared, reconcile } from './shared-sync.js'
 import { createRunHistory } from './run-history.js'
+import { post } from './http.js'
 import { createMenubar } from './menubar.js'
+import { bindDialogFocus } from './dialog-focus.js'
+import { collapseNotices } from './notice-collapse.js'
 import * as THREE from 'three'
 import { specularParametersFromValues, specularParameterFields, normalizeSpecular, meshSpecular, meshSpecularFields, meshSpecularFromRow, meshSpecularRunError } from './material-specular.js'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
@@ -58,16 +61,17 @@ import './styles.css'
 // 模块：DOM 简写与全局句柄。$ 取单个元素，$$ 取元素数组；api 为与服务端通信的 webApi；
 // sceneProxyState 缓存 HiStream 代理对话框的信息与最近一次结果（见 openSceneProxyDialog）。
 const $ = (selector) => document.querySelector(selector)
+// 获取所有匹配的DOM节点并转为数组，便于筛选和遍历。
 const $$ = (selector) => [...document.querySelectorAll(selector)]
 const api = webApi
 setProjectImageUrl(api.projectImageUrl)
 const sceneProxyState = { info: null, result: null }
 
 // 模块：纹理预设清单。每项为 [资源相对路径或内置键, 界面显示名]，供各纹理下拉框使用。
-//   PHYSICAL_TEXTURE_PRESETS：物理纹理（*_variance.jpg，用于调制材质参数的空间变化，待核对）
+//   PHYSICAL_TEXTURE_PRESETS：物理纹理，用于调制短波反射率的空间方差，不修改热红外发射率。
 //   CLASS_TEXTURE_PRESETS：分类纹理（按类别索引给不同参数）
 //   OPENNESS_TEXTURE_PRESETS：开度纹理（遮阳网等的疏密/破损）
-//   PREVIEW_TEXTURE_PRESETS：三维预览外观纹理（只影响预览，键名由 scene-loader 解释，待核对）
+//   PREVIEW_TEXTURE_PRESETS：仅用于 Three.js 场景预览的外观纹理，不参与物理求解。
 const PHYSICAL_TEXTURE_PRESETS = [
   ['assets/texture-library/concrete_variance.jpg', '混凝土 · Concrete034'],
   ['assets/texture-library/brick_variance.jpg', '砖墙 · Bricks075A'],
@@ -226,6 +230,7 @@ function ensureMaterialPresets(config) {
   return config
 }
 
+// 通过工程工厂创建全新配置，避免共享可变的缺省对象。
 const defaultConfig = () => createDefaultProject().configuration
 
 // 作用：转义 & < > ' " ，用于把文本安全拼入 innerHTML 模板。
@@ -244,6 +249,7 @@ function parsePair(value, fallback) {
   return parts.length >= 2 && parts.every(Number.isFinite) ? parts : fallback
 }
 
+// 解析逗号分隔的三分量数值，分量不足或非法时使用备用向量。
 function parseTriple(value, fallback) {
   const parts = String(value).split(',').map(Number)
   return parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite) ? parts.slice(0, 3) : fallback
@@ -297,7 +303,7 @@ function parseMaterialNode(node) {
       ...(xmlValue(node, 'method', '') !== '' ? { method: Number(xmlValue(node, 'method', '')) } : {}), rss: Number(xmlValue(node, 'rss', SCENE_FALLBACKS.soilResistance)),
       cs: Number(xmlValue(node, 'cs', SCENE_FALLBACKS.soilSpecificHeat)), rhos: Number(xmlValue(node, 'rhos', SCENE_FALLBACKS.soilDensity)),
       lambdas: Number(xmlValue(node, 'lambdas', SCENE_FALLBACKS.soilConductivity)), Tsoil: Number(xmlValue(node, 'Tsoil', 25)),
-      SMC: Number(xmlValue(node, 'SMC', SCENE_FALLBACKS.soilMoisturePercent)), Satwater: Number(xmlValue(node, 'Satwater', SCENE_FALLBACKS.saturatedMoisture))
+      SMC: Number(xmlValue(node, 'SMC', SCENE_FALLBACKS.soilMoistureFraction)), Satwater: Number(xmlValue(node, 'Satwater', SCENE_FALLBACKS.saturatedMoisture))
     }
     // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤阻抗 / 热物性方法（XML 写了才带入；缺省 sellers / johansen）。
     // 2026-12-09 方法选项（决定 #8、#9）：新标签 soilResistanceMethod / soilThermalMethod，旧标签 rssMethod / thermalMethod 为别名；
@@ -308,7 +314,7 @@ function parseMaterialNode(node) {
     if (thermalTag) params.soilThermalMethod = thermalTag === 'constant' ? 'constant' : 'johansen'
     if (xmlValue(node, 'wallMode', '') === 'wall') Object.assign(params, {
       wallMode: 'wall', thickness: Number(xmlValue(node, 'thickness', SCENE_FALLBACKS.wallThickness)),
-      indoorTemperature: Number(xmlValue(node, 'indoorTemperature', SCENE_FALLBACKS.wallIndoorTemperature)),
+      indoorTemperature: Number(xmlValue(node, 'indoorTemperature', wallIndoorFallback(type))),
       // 2026-12-08 公式统一（规范 §1.18）：缺键回退 8 → 7.69。
       indoorHeatTransferCoefficient: Number(xmlValue(node, 'indoorHeatTransferCoefficient', SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient))
     })
@@ -320,6 +326,7 @@ function parseMaterialNode(node) {
     if (vehiclePart) {
       params.vehiclePart = vehiclePart
       if (vehiclePart === 'body' && xmlValue(node, 'vcEnabled', '').trim() !== '') {
+        // 从当前XML节点读取指定标签，并把内容或回退值转换为数字。
         const v = (tag, fallback) => Number(xmlValue(node, tag, fallback))
         params.cabin = { enabled: v('vcEnabled', 0) > 0.5, occupants: v('vcOccupants', 0), metabolicW: v('vcMetabolicW', 100), speed: v('vcSpeed', 0),
           ventilationACH: v('vcVentilationAch', 0.5), windowCracked: v('vcWindowCracked', 0) > 0.5, crackedACH: v('vcCrackedAch', 10),
@@ -395,7 +402,7 @@ function parseXml(content, mode = state.mode) {
   const sceneX = Number(xmlValue(doc, 'Scene sceneSizeX', base.scene.x))
   const sceneY = Number(xmlValue(doc, 'Scene sceneSizeY', base.scene.y))
   const projectionText = xmlValue(doc, 'Geometry Sensor sensor projection', 'parallel').toLowerCase()
-  // 传感器位置缺省：场景中心上方 3000 m（透视/巡航模式使用，待核对单位）。
+  // 透视与巡航的传感器位置以米计，缺省位于场景中心上方 3000 m。
   const sensorPosition = parseTriple(
     xmlValue(doc, 'Geometry Sensor sensor sensorPosition', ''),
     [sceneX / 2, sceneY / 2, 3000]
@@ -470,9 +477,9 @@ function parseXml(content, mode = state.mode) {
     },
     params: node.getAttribute('type') === 'Liberty'
       ? Object.fromEntries(LIBERTY_FIELDS.map(({ key, value }) => [key, Number(xmlValue(node, key, value))]))
-      : { Cab: Number(xmlValue(node, 'Cab', 40)), Cw: Number(xmlValue(node, 'Cw', 0.01)), Cdm: Number(xmlValue(node, 'Cdm', 0.01)), Cs: Number(xmlValue(node, 'Cs', 0)), N: Number(xmlValue(node, 'N', 1.5)), SMC: Number(xmlValue(node, 'SMC', SCENE_FALLBACKS.soilMoisturePercent)), BSMBrightness: Number(xmlValue(node, 'BSMBrightness', SCENE_FALLBACKS.soilBrightness)), BSMlat: Number(xmlValue(node, 'BSMlat', SCENE_FALLBACKS.soilLatitude)), BSMlon: Number(xmlValue(node, 'BSMlon', SCENE_FALLBACKS.soilLongitude)) }
+      : { Cab: Number(xmlValue(node, 'Cab', 40)), Cw: Number(xmlValue(node, 'Cw', 0.01)), Cdm: Number(xmlValue(node, 'Cdm', 0.01)), Cs: Number(xmlValue(node, 'Cs', 0)), N: Number(xmlValue(node, 'N', 1.5)), SMC: Number(xmlValue(node, 'SMC', SCENE_FALLBACKS.soilMoistureFraction)), BSMBrightness: Number(xmlValue(node, 'BSMBrightness', SCENE_FALLBACKS.soilBrightness)), BSMlat: Number(xmlValue(node, 'BSMlat', SCENE_FALLBACKS.soilLatitude)), BSMlon: Number(xmlValue(node, 'BSMlon', SCENE_FALLBACKS.soilLongitude)) }
   }))
-  // 热预设：给定向阳/背阴温度（缺省 305 / 295，单位推测为 K，待核对）。
+  // 热预设：给定向阳和背阴温度，缺省分别为 305 K 和 295 K。
   const thermals = [...doc.querySelectorAll('Attribute Thermal thermal')].map((node) => ({ name: node.getAttribute('name') || 'temperature', sunlitTemperature: Number(xmlValue(node, 'sunlitTemperature', 305)), shadedTemperature: Number(xmlValue(node, 'shadedTemperature', 295)) }))
   // 材质：叶片 / 土壤(含墙体、船、车辆) / 水体；名为 unused_leaf 的占位叶片不读入。
   const materials = [...doc.querySelectorAll('Attribute Biochemistry leafBio, Attribute Biochemistry soilSet, Attribute Biochemistry waterSet')]
@@ -494,7 +501,9 @@ function parseXml(content, mode = state.mode) {
     fixedTemperature: Number(xmlValue(node, 'fixedTemperature', 0))
   }))
   // 步骤 5：组装配置对象。以下各段缺失字段均回退到 base，数值段对越界值限幅。
-  return {
+  return normalizeSoilMoisture({
+    ...(doc.documentElement.hasAttribute('soilMoistureUnit')
+      ? { soilMoistureUnit: doc.documentElement.getAttribute('soilMoistureUnit') } : {}),
     outDir: xmlValue(doc, 'Control outDir', ''),
     scene: {
       x: sceneX,
@@ -648,7 +657,7 @@ function parseXml(content, mode = state.mode) {
       visibility: clampAtmosphereValue('visibility', xmlValue(doc, 'Atmosphere visibility', ATMOSPHERE_RANGES.visibility.default)),
       lutFile: xmlValue(doc, 'Atmosphere lutFile', 'assets/atmosphere/simple_modtran_lut.bin')
     }
-  }
+  })
 }
 
 // 作用：标记工程文本已被修改，并递增 editRevision（保存流程据此判断保存期间是否有新编辑）。
@@ -665,10 +674,12 @@ const PROJECT_DRAFT_KEY = 'streamStudio3dDraft'
 const PROJECT_DRAFT_LIMIT = 4 * 1024 * 1024
 let projectDraftTimer = null
 let projectDraftWarned = false
+// 连续编辑时重置计时器，静止1.5秒后再写草稿。
 function scheduleProjectDraft() {
   if (projectDraftTimer) clearTimeout(projectDraftTimer)
   projectDraftTimer = setTimeout(writeProjectDraft, 1500)
 }
+// 取消待执行的草稿任务，把工程文本和恢复所需信息交给本地存储。
 function writeProjectDraft() {
   if (projectDraftTimer) { clearTimeout(projectDraftTimer); projectDraftTimer = null }
   if (!state.xmlDirty || !state.inputPath) return
@@ -682,23 +693,26 @@ function writeProjectDraft() {
   }
   appStorage.setItem(PROJECT_DRAFT_KEY, JSON.stringify({ path: state.inputPath, mode: state.mode, savedAt: new Date().toISOString(), text }))
 }
+// 同时撤销延迟写入与已存草稿，防止清理后又被旧定时器写回。
 function clearProjectDraft() {
   if (projectDraftTimer) { clearTimeout(projectDraftTimer); projectDraftTimer = null }
   appStorage.removeItem(PROJECT_DRAFT_KEY)
 }
+// 读取并检查本地恢复数据，无法解析时不阻塞启动。
 function readProjectDraft() {
   try {
     const draft = JSON.parse(appStorage.getItem(PROJECT_DRAFT_KEY) || 'null')
     return draft && typeof draft.text === 'string' && typeof draft.path === 'string' ? draft : null
   } catch { return null }
 }
+// 统一分隔符并忽略大小写比较工程路径，不访问文件系统。
 const sameProjectPath = (a, b) => String(a || '').replaceAll('\\', '/').toLowerCase() === String(b || '').replaceAll('\\', '/').toLowerCase()
 // 启动时：上次的工程有草稿则询问是否恢复；恢复后保持“未保存”，由用户决定是否保存。
 function offerProjectDraft(draft) {
   if (!draft || !sameProjectPath(draft.path, state.inputPath)) return
   if (draft.text === state.xmlText) { clearProjectDraft(); return }
   const when = new Date(draft.savedAt).toLocaleString()
-  if (!window.confirm(`工程 ${fileName(draft.path)} 有上次未保存的修改（${when}），是否恢复？\n选择“取消”将丢弃这些修改。`)) { clearProjectDraft(); return }
+  if (!window.confirm(t(`工程 ${fileName(draft.path)} 有上次未保存的修改（${when}），是否恢复？\n选择“取消”将丢弃这些修改。`))) { clearProjectDraft(); return }
   try {
     const project = parseProjectJson(draft.text)
     loadXml({ path: draft.path, content: draft.text, project, projectPath: state.projectPath }, false, { startup: true })
@@ -783,6 +797,7 @@ function projectSnapshotForSave(text, manualEdit, mode) {
 // Re-serialising the whole project (including DEM samples) on every keystroke
 // is expensive; live inputs debounce it and saveXml() flushes it first.
 let projectTextSyncTimer = null
+// 立即标记未保存，将连续编辑产生的序列化请求合并到250毫秒后。
 function scheduleProjectTextSync() {
   markXmlDirty()
   $('#unsavedMark').hidden = false
@@ -790,6 +805,7 @@ function scheduleProjectTextSync() {
   projectTextSyncTimer = setTimeout(syncProjectText, 250)
 }
 
+// 在需要最新工程文本之前立即执行尚未完成的同步。
 function flushProjectTextSync() {
   if (projectTextSyncTimer) syncProjectText()
 }
@@ -805,6 +821,7 @@ function previewOnNextFrame(key, render) {
   pendingFramePreviews.set(key, render)
 }
 
+// 兼容两类路径分隔符，未打开工程时显示占位文字。
 function fileName(path) {
   if (!path) return '未打开工程'
   return path.replaceAll('\\', '/').split('/').pop()
@@ -816,6 +833,7 @@ function isPrimObject(item = {}) {
   return item.sourceKind === 'prim' || Boolean(item.generation)
 }
 
+// 识别火、雾及显式标记了介质的场景对象。
 function isMediumObject(item = {}) {
   return item.type === 'Fire' || item.type === 'Fog' || Boolean(item.medium)
 }
@@ -832,6 +850,7 @@ function toast(title, message, kind = '') {
 // 控制台日志最多保留 2000 行，超出时从最旧的开始删除（见 addLog）。
 const MAX_LOG_ROWS = 2000
 
+// 按行追加消息并把日志视口滚动到最新位置。
 function addLog(text, kind = '') {
   const lines = String(text).replace(/\r/g, '').split('\n').filter(Boolean)
   for (const line of lines) {
@@ -900,7 +919,7 @@ function setSimulationProgress(percent, stage = state.progressStage) {
 }
 
 // 作用：切换“运行中/待命”状态：运行中禁用运行按钮、模式切换、绘制/编辑工具与计算设备选项，
-//   并关闭正在进行的几何绘制和对象编辑；待命时恢复引擎状态栏（Facet 模式显示 Facet 待命）。
+//   并关闭正在进行的几何绘制和对象编辑；待命时恢复引擎状态栏。
 function setRunning(running) {
   state.running = running
   $('#runBtn').disabled = running
@@ -923,10 +942,9 @@ function setRunning(running) {
     renderRunProgress()
   }
   else {
-    const facet = state.mode === 'eFacetRT' || state.mode === 'eFacetEB'
     const exists = state.executableExists
     const path = state.executable
-    setEngineState(exists ? (facet ? 'SE Facet 待命' : 'SE 待命') : '未找到引擎', path, exists ? 'ready' : '')
+    setEngineState(exists ? '引擎就绪' : '未找到引擎', path, exists ? 'ready' : '')
   }
 }
 
@@ -1049,6 +1067,7 @@ function toggleSceneObjectSubmenu(kind) {
   }
 }
 
+// 物体编辑或几何绘制任一开启时高亮工具入口。
 function updateSceneObjectToolsButton() {
   $('#sceneObjectToolsBtn')?.classList.toggle('active', Boolean(objectEdit.enabled || geometryDraw.mode))
 }
@@ -1171,6 +1190,7 @@ function geometryPointFromPointer(event) {
   const offsetX = Number(config.scene.offsetX) || 0
   const offsetZ = Number(config.scene.offsetZ) || 0
   const snap = Math.max(.01, Number(config.scene.voxel) || 1)
+  // 先吸附到最近网格，再把结果限制在场景边界内。
   const snapWithin = (value, maximum) => THREE.MathUtils.clamp(Math.round(value / snap) * snap, 0, maximum)
   const localNorth = snapWithin(hit.point.x / scale + sceneX / 2, sceneX)
   const localEast = snapWithin(hit.point.z / scale + sceneZ / 2, sceneZ)
@@ -1293,6 +1313,7 @@ function updateObjectSelectionBox() {
   objectEdit.selectionBox.setFromObject(objectEdit.selected)
 }
 
+// 解除变换控件与对象的绑定，恢复未选中状态和编辑提示。
 function clearObjectSelection(showHint = true) {
   transformControls.detach()
   if (objectEdit.selectionBox) {
@@ -1345,6 +1366,7 @@ function projectObjectFromIntersection(intersection) {
   return null
 }
 
+// 由指针在画布中的位置投射射线，返回命中的可编辑对象。
 function objectAtPointer(event) {
   const bounds = renderer.domElement.getBoundingClientRect()
   if (!bounds.width || !bounds.height) return null
@@ -1402,6 +1424,7 @@ function editedPlacement(object) {
   const scaleFactor = Math.max(.01, object.scale.x / Math.max(1e-9, initialScale.x))
   const original = object.userData.projectPlacement || { scale: 1 }
   const verticalAnchor = (Number(object.userData.projectVerticalAnchor) || 0) * scaleFactor
+  // 将变换参数限制到六位小数，减少交互运算引入的浮点尾差。
   const round = (value) => Number(Number(value).toFixed(6))
   let rotation = -THREE.MathUtils.radToDeg(object.rotation.y)
   rotation = ((rotation % 360) + 360) % 360
@@ -1487,6 +1510,7 @@ function onObjectEditPointerDown(event) {
   objectEdit.pointerStart = { x: event.clientX, y: event.clientY }
 }
 
+// 过滤非编辑操作后，按抬起时命中的对象更新选择。
 function onObjectEditPointerUp(event) {
   if (!objectEdit.enabled || geometryDraw.mode || !objectEdit.pointerStart || transformControls.dragging || transformControls.axis) return
   const distance = Math.hypot(event.clientX - objectEdit.pointerStart.x, event.clientY - objectEdit.pointerStart.y)
@@ -1494,6 +1518,7 @@ function onObjectEditPointerUp(event) {
   if (distance <= 5) selectObjectForEditing(objectAtPointer(event))
 }
 
+// 仅对编辑模式下命中的工程对象打开物化属性对话框。
 function onObjectEditDoubleClick(event) {
   if (!objectEdit.enabled || geometryDraw.mode) return
   const object = objectAtPointer(event)
@@ -1581,22 +1606,24 @@ function formatSceneDimension(value) {
 }
 
 // 作用：用 canvas 绘制带圆角边框的文字标签并返回 THREE.Sprite（始终面向相机、不做深度测试）。
-// 输入：text（经 t() 本地化）、width 为 320 px 宽标签对应的世界宽度（预览单位）；
-//   文字更长时画布变宽，Sprite 同比例变宽。
-function createDimensionLabel(text, width) {
+// 输入：text（经 t() 本地化）。
+// 说明：标签按屏幕像素定高（DIMENSION_LABEL_PIXELS），不随场景大小和相机远近变化，
+//   小场景里不会盖住对象；每次绘制前按当前视口高度换算（视口尺寸会变）。
+const DIMENSION_LABEL_PIXELS = 22
+function createDimensionLabel(text) {
   const label = t(text)
   const font = '700 34px "Segoe UI", "Microsoft YaHei", sans-serif'
   const canvas = document.createElement('canvas')
   const measure = canvas.getContext('2d')
   measure.font = font
-  canvas.width = Math.max(320, Math.ceil(measure.measureText(label).width) + 48)
-  canvas.height = 82
+  canvas.width = Math.ceil(measure.measureText(label).width) + 40
+  canvas.height = 62
   const context = canvas.getContext('2d')
   context.fillStyle = 'rgba(248, 251, 255, 0.94)'
   context.strokeStyle = 'rgba(36, 111, 211, 0.9)'
   context.lineWidth = 4
   context.beginPath()
-  context.roundRect(4, 4, canvas.width - 8, canvas.height - 8, 18)
+  context.roundRect(3, 3, canvas.width - 6, canvas.height - 6, 14)
   context.fill()
   context.stroke()
   context.fillStyle = '#173f70'
@@ -1610,12 +1637,18 @@ function createDimensionLabel(text, width) {
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
     map: texture,
     transparent: true,
+    sizeAttenuation: false,
     depthTest: false,
     depthWrite: false
   }))
-  // `width` is the world width of a 320 px label; longer text widens the sprite.
-  const scale = width / 320
-  sprite.scale.set(canvas.width * scale, canvas.height * scale, 1)
+  // sizeAttenuation = false 时，scale 为相机前方单位距离处的尺寸：像素高 = scale · 视口高 / (2·tan(fov/2))。
+  const resizeLabel = () => {
+    const height = DIMENSION_LABEL_PIXELS * 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / Math.max(1, viewport.clientHeight)
+    sprite.scale.set(height * canvas.width / canvas.height, height, 1)
+  }
+  resizeLabel()
+  sprite.frustumCulled = false
+  sprite.onBeforeRender = () => { resizeLabel(); sprite.updateMatrixWorld() }
   sprite.renderOrder = 31
   return sprite
 }
@@ -1690,30 +1723,21 @@ function updateSceneBoundsGuide(config) {
   edgeMaterial.dispose()
 
   const extent = Math.max(width, depth)
-  const labelWidth = THREE.MathUtils.clamp(extent * 0.16, 2.8, 8)
-  const padding = THREE.MathUtils.clamp(extent * 0.035, 0.35, 1.4)
-  const xLabel = createDimensionLabel(`X · ${formatSceneDimension(offsetX)}–${formatSceneDimension(offsetX + sceneX)} m`, labelWidth)
-  xLabel.position.set(0, Math.max(0.18, displayHeight * 0.025), depth / 2 - padding * 0.55)
+  const padding = Math.min(extent * 0.035, 1.4)
+  const xLabel = createDimensionLabel(`X · ${formatSceneDimension(offsetX)}–${formatSceneDimension(offsetX + sceneX)} m`)
+  xLabel.position.set(0, 0, depth / 2 + padding)
   group.add(xLabel)
-  const zLabel = createDimensionLabel(`Z · ${formatSceneDimension(offsetZ)}–${formatSceneDimension(offsetZ + sceneY)} m`, labelWidth)
-  zLabel.position.set(width / 2 - padding * 0.55, Math.max(0.18, displayHeight * 0.025), 0)
+  const zLabel = createDimensionLabel(`Z · ${formatSceneDimension(offsetZ)}–${formatSceneDimension(offsetZ + sceneY)} m`)
+  zLabel.position.set(width / 2 + padding, 0, 0)
   group.add(zLabel)
-  const heightLabel = createDimensionLabel(`Y · ${formatSceneDimension(offsetY)}–${formatSceneDimension(offsetY + sceneHeight)} m`, labelWidth)
-  heightLabel.position.set(width / 2 - padding * 0.55, displayHeight / 2, depth / 2 - padding * 0.55)
+  const heightLabel = createDimensionLabel(`Y · ${formatSceneDimension(offsetY)}–${formatSceneDimension(offsetY + sceneHeight)} m`)
+  heightLabel.position.set(width / 2, displayHeight * 0.6, depth / 2)
   group.add(heightLabel)
 
   // Geographic azimuths use north as 0 degrees. Three.js +X is scene north.
-  const northLength = Math.min(
-    THREE.MathUtils.clamp(extent * 0.16, 2.8, 7.2),
-    Math.max(1.2, depth * 0.3)
-  )
-  // Keep the compass inside the front-left quadrant; depth testing is disabled
-  // so dense city geometry cannot hide the reference direction.
-  const northOrigin = new THREE.Vector3(
-    -width * 0.28,
-    Math.max(0.12, displayHeight + 0.08),
-    depth * 0.2 - northLength
-  )
+  const northLength = extent * 0.16
+  // 指北针贴地放在计算域东侧边线之外：放在域顶时，较高的场景会把它顶到工具栏后面。
+  const northOrigin = new THREE.Vector3(-width / 2, 0, depth / 2 + extent * 0.12)
   const northArrow = new THREE.ArrowHelper(
     new THREE.Vector3(1, 0, 0), northOrigin, northLength,
     0x15805f, northLength * 0.22, northLength * 0.12
@@ -1727,9 +1751,10 @@ function updateSceneBoundsGuide(config) {
     }
   })
   group.add(northArrow)
-  const northLabel = createDimensionLabel('正北 N · 0°', THREE.MathUtils.clamp(labelWidth * 0.72, 2.8, 5.4))
+  const northLabel = createDimensionLabel('正北 N · 0°')
   northLabel.name = 'scene-north-label'
-  northLabel.position.copy(northOrigin).add(new THREE.Vector3(northLength * 1.08, Math.max(0.18, displayHeight * 0.025), 0))
+  northLabel.position.copy(northOrigin)
+  northLabel.center.set(1.12, 0.5)
   northLabel.renderOrder = 41
   group.add(northLabel)
 
@@ -1912,9 +1937,10 @@ function createParallelObservationVisualization(config) {
     Math.cos(zenith),
     Math.sin(zenith) * Math.sin(azimuth)
   ).normalize()
-  const orbitalRadius = THREE.MathUtils.clamp(extent * 0.63, 13, 31)
+  // 下限随场景缩小：几米的小场景不再把卫星放到十几个单位之外。
+  const orbitalRadius = THREE.MathUtils.clamp(extent * 0.46, Math.min(13, extent * 0.46 + sceneHeight * 0.6), 31)
   const satellitePosition = target.clone().addScaledVector(observationOut, orbitalRadius)
-  const satelliteSize = THREE.MathUtils.clamp(extent * 0.026, 0.55, 1.15)
+  const satelliteSize = THREE.MathUtils.clamp(extent * 0.026, Math.min(0.55, extent * 0.045), 1.15)
 
   const group = new THREE.Group()
   group.name = 'sensor-parallel-visualization'
@@ -1977,7 +2003,7 @@ function createParallelObservationVisualization(config) {
 
   const groundY = 0.075
   const azimuthDirection = new THREE.Vector3(Math.cos(azimuth), 0, Math.sin(azimuth)).normalize()
-  const azimuthLength = THREE.MathUtils.clamp(extent * 0.2, 3.6, 8.5)
+  const azimuthLength = THREE.MathUtils.clamp(extent * 0.2, Math.min(3.6, extent * 0.3), 8.5)
   const azimuthArrow = new THREE.ArrowHelper(
     azimuthDirection, new THREE.Vector3(0, groundY, 0), azimuthLength,
     0x78a799, satelliteSize * 0.3, satelliteSize * 0.17
@@ -1996,8 +2022,7 @@ function createParallelObservationVisualization(config) {
 
   const batchSuffix = angles.length > 1 ? ` · 代表方向 1/${angles.length}` : ''
   const label = createDimensionLabel(
-    `卫星观测 Z${formatSceneDimension(zenithDegrees)}° A${formatSceneDimension(azimuthValue)}°${batchSuffix}`,
-    THREE.MathUtils.clamp(extent * 0.17, 4.2, 7.6)
+    `卫星观测 Z${formatSceneDimension(zenithDegrees)}° A${formatSceneDimension(azimuthValue)}°${batchSuffix}`
   )
   label.name = 'parallel-observation-label'
   label.position.copy(satellitePosition)
@@ -2113,8 +2138,7 @@ function updateObservationFootprint(data, origin, headingDegrees) {
   if (!footprint.label) {
     const width = (corners[0].distanceTo(corners[1]) + corners[3].distanceTo(corners[2])) * 0.5 / data.displayScale
     const length = (corners[0].distanceTo(corners[3]) + corners[1].distanceTo(corners[2])) * 0.5 / data.displayScale
-    const labelWidth = THREE.MathUtils.clamp(Math.max(data.sceneX, data.sceneY) * data.displayScale * 0.18, 3.2, 8)
-    footprint.label = createDimensionLabel(`视场约 ${formatSceneDimension(width)} × ${formatSceneDimension(length)} m`, labelWidth)
+    footprint.label = createDimensionLabel(`视场约 ${formatSceneDimension(width)} × ${formatSceneDimension(length)} m`)
     footprint.label.name = 'sensor-observation-footprint-label'
     footprint.label.renderOrder = 39
     footprint.group.add(footprint.label)
@@ -2182,7 +2206,8 @@ function updateCruiseVisualization(config) {
     group.add(markers)
   }
 
-  const aircraftSize = THREE.MathUtils.clamp(Math.max(sceneX, sceneY) * displayScale * 0.024, 0.52, 1.25)
+  const previewExtent = Math.max(sceneX, sceneY) * displayScale
+  const aircraftSize = THREE.MathUtils.clamp(previewExtent * 0.024, Math.min(0.52, previewExtent * 0.045), 1.25)
   const aircraft = createCruiseAircraft(aircraftSize, Number(positions[0].heading) || 0)
   aircraft.position.copy(worldPoints[0])
   group.add(aircraft)
@@ -2245,6 +2270,7 @@ function updateCruiseAnimation(now) {
     const start = data.positions[index] || data.positions[0]
     const end = data.positions[index + 1] || start
     currentHeading = Number(start.heading) || 0
+    // 沿周期域内较短的方向插值，避免跨边界时穿过整个场景。
     const wrappedLerp = (a, b, extent) => {
       let delta = b - a
       if (delta > extent * 0.5) delta -= extent
@@ -2346,7 +2372,7 @@ function generateWorld(config = defaultConfig()) {
 // 作用：按光照配置更新预览太阳：平行光方向/强度，以及示意用的太阳球、光晕、入射箭头与标签。
 // 输入：config.light 的 zenith（限制在 [0, 90]°）、azimuth（北为 0 向东增大，取模到 [0, 360)）、
 //   direct（直射比例）；平行光强度 = 1.2 + 2.5·direct（仅预览亮度，不参与辐射计算）。
-// 说明：太阳示意位置在以场景为中心、半径 clamp(0.54·extent, 11, 28) 的球面上；
+// 说明：太阳示意位置在以场景为中心、半径约 0.54·extent（最大 28，小场景按高度放宽）的球面上；
 //   调用前需已更新 world.userData.extent / boundsHeight（由 generateWorld 与边界引导设置）。
 function updateSun(config) {
   const zenithDegrees = THREE.MathUtils.clamp(Number(config.light.zenith) || 0, 0, 90)
@@ -2365,15 +2391,15 @@ function updateSun(config) {
     scene.remove(sunVisualization)
     disposeObject(sunVisualization)
   }
-  const extent = Math.max(12, Number(world.userData.extent) || 45)
+  const extent = Number(world.userData.extent) || 45
   const sceneHeight = Math.max(0, Number(world.userData.boundsHeight) || 0)
-  const radius = THREE.MathUtils.clamp(extent * 0.54, 11, 28)
+  const radius = THREE.MathUtils.clamp(extent * 0.54, Math.min(11, extent * 0.6 + sceneHeight * 0.7), 28)
   const center = new THREE.Vector3(0, sceneHeight * 0.35, 0)
   const sunPosition = center.clone().addScaledVector(lightDirection, radius)
   const group = new THREE.Group()
   group.name = 'sun-direction-visualization'
 
-  const sunSize = THREE.MathUtils.clamp(extent * 0.024, 0.45, 1.05)
+  const sunSize = THREE.MathUtils.clamp(extent * 0.024, Math.min(0.45, extent * 0.04), 1.05)
   const sphere = new THREE.Mesh(
     new THREE.SphereGeometry(sunSize, 24, 14),
     new THREE.MeshBasicMaterial({ color: 0xf1d57c, transparent: true, opacity: 0.84, depthTest: false, depthWrite: false })
@@ -2413,7 +2439,7 @@ function updateSun(config) {
   })
   group.add(arrow)
 
-  const label = createDimensionLabel(`太阳 Z${formatSceneDimension(zenithDegrees)}° A${formatSceneDimension(azimuthDegrees)}°`, THREE.MathUtils.clamp(extent * 0.11, 3.2, 5.4))
+  const label = createDimensionLabel(`太阳 Z${formatSceneDimension(zenithDegrees)}° A${formatSceneDimension(azimuthDegrees)}°`)
   label.position.copy(sunPosition)
   label.position.y += sunSize * 1.75
   label.renderOrder = 45
@@ -2453,6 +2479,7 @@ function buildVoxelPreview() {
   // 步骤 1：收集参与体元化的网格；排除地面、传感器、辅助线框（网格/边界/巡航）和精灵材质。
   const meshes = []
   const helperRoots = new Set([grid, sceneBoundsGuide, cruiseVisualization].filter(Boolean))
+  // 沿父节点链识别辅助元素，避免把其子网格当作仿真对象。
   const isHelper = (object) => {
     for (let node = object; node && node !== world; node = node.parent) if (helperRoots.has(node)) return true
     return false
@@ -2574,13 +2601,42 @@ function applyViewStyle(style) {
   })
 }
 
+// 作用：高亮左栏当前面板对应的行；窗口较矮时把该行滚到可见处。
+function markActivePanel(panel) {
+  for (const item of $$('.tree-item')) {
+    const active = item.dataset.panel === panel
+    item.classList.toggle('active', active)
+    if (active) item.scrollIntoView({ block: 'nearest' })
+  }
+}
+
+// 作用：判断太阳和平行观测卫星的标签是否都在画面内（上方留出工具栏和标签自身的高度）。
+function directionMarkersInView() {
+  camera.updateMatrixWorld()
+  const top = 1 - 2 * 84 / Math.max(300, viewport.clientHeight)
+  return [sunVisualization, cruiseVisualization?.name === 'sensor-parallel-visualization' ? cruiseVisualization : null]
+    .filter(Boolean)
+    .every((group) => group.children.filter((child) => child.isSprite).every((marker) => {
+      const { x, y } = marker.getWorldPosition(new THREE.Vector3()).project(camera)
+      return Math.abs(x) < .86 && y < top && y > -.95
+    }))
+}
+
 // 作用：按场景范围 extent 与高度 boundsHeight，把相机放到斜上方，轨道控制器目标取场景中心偏下处。
+// 太阳或卫星标记落在画面外时逐步退远，最多退到 1.9 倍，避免场景本身变得过小。
 function fitCamera() {
   const extent = world.userData.extent || 20
   const height = world.userData.boundsHeight || 2
-  camera.position.set(extent * 1.04, Math.max(extent * .86, height * 1.35), extent * 1.14)
-  controls.target.set(0, Math.min(height * .36, extent * .25), 0)
-  controls.update()
+  // 高度接近水平尺寸的场景要退远一些，否则域顶伸到工具栏后面。
+  const distance = Math.max(1, .64 + height / extent)
+  controls.minDistance = Math.min(4, extent * .3)
+  controls.target.set(0, height * .4, 0)
+  for (let step = 0; step <= 9; step += 1) {
+    const reach = extent * distance * (1 + step / 10)
+    camera.position.set(reach * 1.04, controls.target.y + reach * .8, reach * 1.14)
+    controls.update()
+    if (directionMarkersInView()) break
+  }
 }
 
 // 作用：统计 world 中所有网格的三角形数（含实例化网格的实例数），显示为 K TRI（千三角形）。
@@ -2612,6 +2668,27 @@ let lastRenderTime = 0, lastViewportInput = 0
 for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown']) {
   renderer.domElement.addEventListener(type, () => { lastViewportInput = performance.now() }, { passive: true })
 }
+// 作用：让右下角坐标轴与相机同向转动。
+const axisViews = [['x', 1, 0, 0], ['y', 0, 1, 0], ['z', 0, 0, 1]].map(([name, ...direction]) => {
+  const group = $(`.axis-widget [data-axis="${name}"]`)
+  return { direction: new THREE.Vector3(...direction), line: group.querySelector('line'), label: group.querySelector('text') }
+})
+const axisRotation = new THREE.Quaternion()
+const axisProjected = new THREE.Vector3()
+const axisCamera = new THREE.Quaternion(0, 0, 0, 0)
+function updateAxisWidget() {
+  if (axisCamera.equals(camera.quaternion)) return
+  axisCamera.copy(camera.quaternion)
+  axisRotation.copy(axisCamera).invert()
+  for (const { direction, line, label } of axisViews) {
+    axisProjected.copy(direction).applyQuaternion(axisRotation)
+    line.setAttribute('x2', (axisProjected.x * 22).toFixed(1))
+    line.setAttribute('y2', (-axisProjected.y * 22).toFixed(1))
+    label.setAttribute('x', (axisProjected.x * 29).toFixed(1))
+    label.setAttribute('y', (-axisProjected.y * 29).toFixed(1))
+  }
+}
+
 // 作用：requestAnimationFrame 渲染循环。
 // 步骤 1：引擎运行且用户近期无视口输入时，按 RUNNING_FRAME_INTERVAL_MS 降帧。
 // 步骤 2：动画步长 deltaSeconds 限幅到 [0, 0.1] s，避免切回页面后动画跳变。
@@ -2623,7 +2700,7 @@ function animate(now) {
   lastRenderTime = now
   const deltaSeconds = Math.min(.1, Math.max(0, (now - lastAnimationTime) / 1000))
   lastAnimationTime = now
-  controls.update(); updateSceneDynamics(world, deltaSeconds, state.config); updateCruiseAnimation(now); updateObjectSelectionBox(); renderer.render(scene, camera); renderResultViewer(); frameCount++
+  controls.update(); updateAxisWidget(); updateSceneDynamics(world, deltaSeconds, state.config); updateCruiseAnimation(now); updateObjectSelectionBox(); renderer.render(scene, camera); renderResultViewer(); frameCount++
   if (now - lastFps > 750) {
     $('#fps').textContent = `${Math.round(frameCount * 1000 / (now - lastFps))} FPS`
     frameCount = 0; lastFps = now
@@ -2634,16 +2711,25 @@ requestAnimationFrame(animate)
 // 属性面板
 // 属性面板：各面板 id 对应的标题；以下是生成面板 HTML 的小工具函数（返回 HTML 字符串，t() 为界面翻译）。
 const panelTitles = { scene: '场景', light: '太阳与天空', sensor: '传感器', objects: '场景对象', materials: '材质属性', atmosphere: '大气影响', meteorology: '气象驱动', fluid: '流体力学', water: '水循环', carbon: '碳循环', simulation: '仿真模拟', 'shared-geo': '地理与时间', 'shared-dem': 'DEM 地形' }
+// 将数值编辑框和单位组合成一行，透传范围与步长属性。
 function inputUnit(id, value, unit, attrs = '') { return `<div class="input-with-unit"><input class="input" id="${id}" value="${escapeHtml(value)}" ${attrs}><span>${unit}</span></div>` }
-function field(label, content) { return `<div class="field"><label>${t(label)}</label>${content}</div>` }
-function switchRow(label, id, on, disabled = false) { return `<div class="switch-row"><span>${t(label)}</span><button type="button" class="switch ${on ? 'on' : ''}" id="${id}" role="switch" aria-checked="${on}" ${disabled ? 'disabled' : ''}></button></div>` }
+// 为属性控件添加翻译后的字段标签。
+function field(label, content) {
+  const id = content.match(/<(?:input|select|textarea)\b[^>]*?\sid="([^"]+)"/)?.[1]
+  return `<div class="field"><label${id ? ` for="${id}"` : ''}>${t(label)}</label>${content}</div>`
+}
+// 根据当前值和可编辑状态生成开关行。
+function switchRow(label, id, on, disabled = false) { return `<div class="switch-row"><span>${t(label)}</span><button type="button" class="switch ${on ? 'on' : ''}" id="${id}" role="switch" aria-label="${escapeHtml(t(label))}" aria-checked="${on}" ${disabled ? 'disabled' : ''}></button></div>` }
+// 只在尚未打开工程时提供工程文件选择指引。
 function builtinNotice() { return state.inputPath ? '' : '<div class="property-group"><div class="notice">请点击“打开工程”，选择工程 JSON。</div></div>' }
 
 // “水循环”“碳循环”面板（carbon-water-panel.js）。
 const cyclePanels = createCarbonWaterPanels({
-  $, api, field, inputUnit, switchRow, getState: () => state,
-  commit: () => { syncProjectText(); refreshFromState(false) }, rerender: () => renderInspector(),
-  openMaterial: (index) => showPresetDialog('physical', index), switchToVoxel: () => selectMode('eVoxelEB', true)
+  $, api, field, inputUnit, switchRow, /* 让碳水面板按需访问最新工作台状态。 */ getState: () => state,
+  // 将碳水面板的修改写回工程文本并刷新场景。
+  commit: () => { syncProjectText(); refreshFromState(false) }, /* 请求重建当前检查器。 */ rerender: () => renderInspector(),
+  // 按材质索引进入物化参数编辑。
+  openMaterial: (index) => showPresetDialog('physical', index), /* 为土壤水平衡切换到体元能量平衡模式。 */ switchToVoxel: () => selectMode('eVoxelEB', true)
 })
 
 // 作用：生成材质库中一张卡片的 HTML；values 为 [名称, 值] 列表，kind/index 写入 data 属性供点击编辑，
@@ -2665,14 +2751,14 @@ function physicalValues(item) {
   if (item.energyModel === 'photovoltaic') return [['模型','光伏热电耦合'],['参考效率',p.eta25],['温度系数',p.gamma],['背面系数',p.bifaciality],['面热容',p.heatCapacityPerArea],['对流倍率',p.convectiveScale]]
   if (item.energyModel === 'wood') return [['模型', '木质固体'], ['比热容', p.cs], ['密度', p.rhos], ['导热率', p.lambdas], ['对流倍率', p.convectiveScale], ['初温', `${p.Tsoil} ℃`], ['蒸腾', '关闭']]
   if (item.energyModel === 'membrane') return [['模型', '双面薄膜'], ['面热容', p.heatCapacityPerArea], ['对流倍率', p.convectiveScale], ['蒸腾', '关闭']]
-  if (item.type === 'Vegetation') return [['Vcmax', p.Vcmax], ['BallBerry', p.BallBerry], ['kV', p.kV], ['Rd', p.Rdparam], ['Tyear', p.Tyear], ['胁迫', p.stressfactor]]
+  if (item.type === 'Vegetation') return [['Vcmax', p.Vcmax], ['最小气孔导度 g0', p.BallBerry], ['kV', p.kV], ['Rd', p.Rdparam], ['Tyear', p.Tyear], ['胁迫', p.stressfactor]]
   if (item.type === 'Water') return [['辐射模型', Number(p.brdfModel) === 1 ? 'Cox–Munk' : 'Lambert'], ['折射率', p.refractiveIndex], ['坡度方差', Number(p.slopeVariance) > 0 ? p.slopeVariance : '随风速'], ['漫反射比例', p.diffuseFraction], ['rss', p.rss], ['热容', p.heatCapacity], ['混合深度', p.mixingDepth], ['蒸发系数', p.evaporationCoefficient], ['初始水温', p.initialTemperatureMode === 'dailyMeanAir' ? '首日平均气温' : p.initialTemperatureMode === 'fixed' ? `${p.initialTemperature ?? 20} ℃` : '首节点气温']]
   // 2026-12-08 公式统一：土壤显示阻抗 / 热物性方法（sellers、johansen 时 rss、λ、cs·rhos 不生效）；非土壤物体显示 DOE-2 R_f。
   const soilMethodRows = item.type === 'Soil'
     ? [['阻抗方法', p.soilResistanceMethod === 'constant' ? '常数 rss' : 'Sellers（随含水量）'], ['热物性方法', p.soilThermalMethod === 'constant' ? '常数 λ、cs·rhos' : 'Johansen（随含水量）']]
     : (Number(p.roughnessMultiplier) > 0 ? [['DOE-2 R_f', p.roughnessMultiplier]] : [])
-  return [['rss', p.rss], ['热容', p.cs], ['密度', p.rhos], ['导热率', p.lambdas], ['SMC', p.SMC], ['饱和量', p.Satwater], ...soilMethodRows,
-    ...(p.wallMode === 'wall' ? [['墙体模式', `${Array.isArray(p.layers) && p.layers.length ? `${p.layers.length} 层构造 ${p.layers.reduce((sum, layer) => sum + Number(layer.thickness || 0), 0).toFixed(3)} m` : `墙体 ${p.thickness ?? 0.2} m`}，室内 ${p.indoorTemperature ?? 22} ℃`]] : []),
+  return [['rss', p.rss], ['热容', p.cs], ['密度', p.rhos], ['导热率', p.lambdas], ['SMC (m³/m³)', p.SMC], ['饱和量 (m³/m³)', p.Satwater], ...soilMethodRows,
+    ...(p.wallMode === 'wall' ? [['墙体模式', `${Array.isArray(p.layers) && p.layers.length ? `${p.layers.length} 层构造 ${p.layers.reduce((sum, layer) => sum + Number(layer.thickness || 0), 0).toFixed(3)} m` : `墙体 ${p.thickness ?? SCENE_FALLBACKS.wallThickness} m`}，室内 ${p.indoorTemperature ?? wallIndoorFallback(item.type)} ℃`]] : []),
     ...(item.type === 'Ship' && Number(p.speed) > 0 ? [['航速', `${p.speed} m/s`]] : []),
     ...(item.type === 'Ship' && shipValueGiven(p.waterlineHeight) ? [['水线', `${p.waterlineHeight} m，水侧 h=${p.waterHeatTransferCoefficient ?? 500}，水温 ${shipValueGiven(p.waterTemperature) ? `${p.waterTemperature} ℃` : '场景水体'}`]] : []),
     ...(item.type === 'Ship' && !shipValueGiven(p.waterlineHeight) && p.waterlineSource === 'water' ? [['水线', `场景水面${Number(p.waterlineOffset) ? ` ${p.waterlineOffset > 0 ? '+' : ''}${p.waterlineOffset} m` : ''}（吃水），水侧 h=${p.waterHeatTransferCoefficient ?? 500}`]] : []),
@@ -2783,15 +2869,15 @@ function renderComputeDevices() {
     options.push({ value: `gpu:${gpu[indexKey]}`, label: `GPU ${gpu[indexKey]} · ${gpu.name}` })
   }
   if (!options.some((item) => item.value === `gpu:${gpuIndex}`)) {
-    options.push({ value: `gpu:${gpuIndex}`, label: `GPU ${gpuIndex}${report ? `（${t('未检测到')}）` : ''}` })
+    options.push({ value: `gpu:${gpuIndex}`, label: `GPU ${gpuIndex}${report ? '（未检测到）' : ''}` })
   }
   for (const gpu of (report?.gpus || []).filter((item) => item[indexKey] < 0)) {
-    options.push({ value: '', label: `${gpu.name}（${facet ? t('不满足面元 GPU 要求') : t('不支持硬件光线追踪')}）`, disabled: true })
+    options.push({ value: '', label: `${gpu.name}（${facet ? '不满足面元 GPU 要求' : '不支持硬件光线追踪'}）`, disabled: true })
   }
   if (NATIVE_CPU_HINTS[state.mode]) options.push({ value: 'native-cpu', label: `CPU · ${t('原生求解器')}` })
-  options.push({ value: 'cpu', label: facet ? `CPU · ${t('原生多线程栅格')}` : `CPU · Mesa lavapipe${report && !report.cpu?.lavapipe ? `（${t('驱动未就绪')}）` : ''}` })
+  options.push({ value: 'cpu', label: facet ? `CPU · ${t('原生多线程栅格')}` : `CPU · Mesa lavapipe${report && !report.cpu?.lavapipe ? '（驱动未就绪）' : ''}` })
   const fallback = facet ? '不可用时回退 CPU' : state.mode === 'eRaytracing' ? '不可用时回退至 Mesa lavapipe' : '不可用时先试原生 CPU，再试 Mesa'
-  options.push({ value: 'auto', label: `${t('自动')} · GPU ${gpuIndex}，${t(fallback)}` })
+  options.push({ value: 'auto', label: `自动 · GPU ${gpuIndex}，${fallback}` })
   select.innerHTML = options.map((item) => `<option value="${item.value}"${item.disabled ? ' disabled' : ''}>${escapeHtml(item.label)}</option>`).join('')
   select.value = backend === 'gpu' ? `gpu:${gpuIndex}` : backend
   $('#cpuThreadsRow').hidden = backend === 'gpu'
@@ -2807,11 +2893,11 @@ function renderComputeDevices() {
   if (state.devicesLoading) hint = t('正在检测计算设备…')
   else if (state.devicesError) hint = `${t('设备检测失败')}：${state.devicesError}`
   else if (backend !== 'gpu') {
-    hint = `${t('多核并行')}：${used} ${t('线程')}（${t('范围')} 1–${processors || 1024}${processors ? `，${t('本机')} ${processors} ${t('逻辑处理器')}` : ''}）`
-    if (used < threads) hint += `。${t('当前 lavapipe 驱动最多使用')} ${lavapipeLimit} ${t('线程')}`
+    hint = `多核并行：${used} 线程（范围 1–${processors || 1024}${processors ? `，本机 ${processors} 逻辑处理器` : ''}）`
+    if (used < threads) hint += `。当前 lavapipe 驱动最多使用 ${lavapipeLimit} 线程`
   }
   $('#computeDeviceHint').textContent = backend === 'native-cpu'
-    ? [hint, t(NATIVE_CPU_HINTS[state.mode])].filter(Boolean).join(' ')
+    ? [t(hint), t(NATIVE_CPU_HINTS[state.mode])].filter(Boolean).join(' ')
     : hint
 }
 
@@ -2860,6 +2946,7 @@ function renderInspector() {
   $('.app-grid').classList.toggle('cycle-open', cyclePanels.isCyclePanel(state.panel))
   const background = c.scene.background || {}
   const dem = c.scene.demInfo
+  // 按给定精度本地化显示高程信息，非有限数值显示破折号。
   const demNumber = (value, digits = 3) => Number.isFinite(Number(value)) ? Number(value).toLocaleString(getLocale(), { maximumFractionDigits: digits }) : '—'
   const demPixelSize = dem ? `${demNumber(dem.pixelSizeX)} × ${demNumber(dem.pixelSizeY)} ${dem.unit || ''}`.trim() : '—'
   const sceneOffsetX = Number(c.scene.offsetX) || 0
@@ -2883,6 +2970,7 @@ function renderInspector() {
     // 分支 shared-dem：DEM 地形开关/导入与“地形水热经验场（VoxelEB）”参数，
     // 参数存于 c.scene.terrainEnvironment；经验公式见面板内说明文字。
     const environment = c.scene.terrainEnvironment || (c.scene.terrainEnvironment = normalizeTerrainEnvironment())
+    // 按环境字段描述生成带单位和输入约束的编辑行。
     const environmentFields = (rows) => rows.map(([key, label, unit, attributes]) =>
       field(label, inputUnit(`terrainEnv_${key}`, environment[key], unit, `type="number" ${attributes || 'step="any"'}`))).join('')
     const environmentPanel = `<div class="property-group"><h3>地形水热经验场 · VoxelEB</h3>
@@ -2902,7 +2990,7 @@ function renderInspector() {
       <div class="notice">高度以 DEM 最低点为零；将气象站海拔减去 DEM 最低海拔后填入参考高度。正递减率表示随高度降温，负值表示逆温。水汽压按指数变化并限制在局地饱和值内，相对湿度由局地温度计算。土壤水采用指定的统一沟谷基准面，未自动提取河网；默认参数未经当地标定，不包含水量收支。</div>
       <div class="notice">T = Tref − Γ(h − href)；e = eref exp[−(h − href)/Hv]；θ = θdry + (θvalley − θdry) exp[−max(0, hground − hdrain)/L]。气温与水汽会进入局地蒸散和叶片生理；土壤水会影响蒸发阻力和土壤热传导。</div>
     </div>`
-    html = `<div class="property-group"><h3>DEM 地形</h3>${switchRow('启用 DEM 地形', 'terrainSwitch', c.scene.terrain)}${c.scene.demFile ? `<div class="path-input"><span title="${escapeHtml(c.scene.demFile)}">${escapeHtml(c.scene.demFile)}</span></div>` : ''}${demMetadata}<label class="button ghost" for="demFile" style="width:100%;justify-content:center;margin-top:9px"><svg><use href="#i-import"/></svg>导入 DEM 文件<input id="demFile" type="file" accept=".tif,.tiff,.asc,image/tiff,text/plain" hidden></label></div><div class="property-group"><div class="notice">DEM 用于三维地形网格。</div></div>${environmentPanel}${sharedNotice}${builtinNotice()}`
+    html = `<div class="property-group"><h3>DEM 地形</h3>${switchRow('启用 DEM 地形', 'terrainSwitch', c.scene.terrain)}${c.scene.demFile ? `<div class="path-input"><span title="${escapeHtml(c.scene.demFile)}">${escapeHtml(c.scene.demFile)}</span></div>` : ''}${demMetadata}<label class="button ghost" for="demFile" style="width:100%;justify-content:center;margin-top:9px"><svg><use href="#i-import"/></svg>导入 DEM 文件<input id="demFile" type="file" accept=".tif,.tiff,.asc,image/tiff,text/plain" hidden></label></div>${environmentPanel}${sharedNotice}${builtinNotice()}`
   } else if (state.panel === 'scene') {
     // 分支 scene：空间范围、计算域偏移与背景属性。注意界面坐标：X 向北、Z 向东、Y 向上，
     // 而 c.scene.x/y/height 分别对应 X 尺寸、Z 尺寸（东西）、Y 最大高度。
@@ -2912,7 +3000,7 @@ function renderInspector() {
     // 分支 light：太阳位置与辐照条件。EB 模式显示气象短波直散拆分；
     // RT 模式显示地表水平短波总辐照（仅影响热红外波段的太阳反射绝对量）。
     html = `<div class="property-group"><h3>太阳位置</h3>${field('太阳天顶角', inputUnit('sunZenith', c.light.zenith, '°', 'type="number" min="0" max="90"'))}${field('太阳方位角', inputUnit('sunAzimuth', c.light.azimuth, '°', 'type="number" min="0" max="360"'))}</div>
-      <div class="property-group"><h3>辐照条件</h3>${field('直射比例', `<div class="range-wrap"><input class="range" id="directLight" type="range" min="0" max="1" step="0.01" value="${c.light.direct}"><span class="range-value" id="directValue">${c.light.direct.toFixed(2)}</span></div>`)}${field('漫射比例', `<div class="range-wrap"><input class="range" id="diffuseLight" type="range" min="0" max="1" step="0.01" value="${c.light.diffuse}"><span class="range-value" id="diffuseValue">${c.light.diffuse.toFixed(2)}</span></div>`)}${field('天空温度', inputUnit('skyTemperature', c.light.skyTemperature, 'K', `type="number" min="${SKY_TEMPERATURE.min}" max="${SKY_TEMPERATURE.max}" title="有效范围 ${SKY_TEMPERATURE.min}–${SKY_TEMPERATURE.max} K，缺省 ${SKY_TEMPERATURE.default} K；仅无气象的 RT 模式使用，EB 由气象 L↓ 推出"`))}<div class="notice">漫射比例自动 = 1 − 直射比例。天空温度仅用于无气象的 RT 模式（L↓ = σT⁴）；EB 模式的天空温度由气象向下长波 L↓ 推出 T = (L↓/σ)^¼，L↓ 缺测时按下面“晴空长波回退”所选的晴空式估算（缺省 Prata 1996；无湿度时 Swinbank；不含云，阴天偏低）。</div>${['eVoxelEB', 'eFacetEB'].includes(state.mode) ? `${field('气象短波直散拆分', `<select class="select" id="diffuseSplit">${methodOptionsHtml('diffuseSplit', c.light.diffuseSplit ?? methodDefault('diffuseSplit'), { fixed: '固定为上面的直射比例' })}</select>`)}<div class="notice">逐节点：气象文件第 8、9 列给出水平直射与散射短波（W/m²）时按其比例拆分 Rin；否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 求散射份额（晴天正午 kt≈0.75 时散射约 0.18）；夜间与太阳高度 < 1° 全部按漫射。固定：全时段用直射比例。运行日志每个节点打印所用直射份额（SHORTWAVE_SPLIT）。</div>${field('晴空长波回退', `<select class="select" id="longwaveFallback">${methodOptionsHtml('longwaveFallback', c.control.longwaveFallback ?? methodDefault('longwaveFallback'))}</select>`)}${field('天空亮温角度分布', `<select class="select" id="skyAngularModel">${methodOptionsHtml('skyAngularModel', c.control.skyAngularModel ?? methodDefault('skyAngularModel'))}</select>`)}<div class="notice">晴空长波回退：气象缺 L↓ 时由气温、湿度估算，Prata 1996 或 Brutsaert 1975（ε = 1.24(e/T)^⅐）。天空亮温角度分布：随天顶角变化时天顶偏冷、近地平线偏暖，半球积分仍等于 L↓，只影响方向成像中反射的天空辐射，能量平衡不变。</div>` : ''}${['eRaytracing', 'eVoxelRT', 'eFacetRT'].includes(state.mode) ? `${field('地表水平短波总辐照', inputUnit('shortwaveIrradiance', c.light.shortwaveIrradiance ?? 0, 'W/m²', 'type="number" min="0" max="2000" step="10"'))}<div class="notice">只用于 2.5–6 µm 热红外波段的太阳反射绝对量（按上面的直射/漫射比例拆分）；0 = 默认（晴空 Haurwitz 公式 1098·cosθs·exp(−0.057/cosθs)）。可见光–短波红外输出是归一化反射率，不受影响。</div>` : ''}</div>${builtinNotice()}`
+      <div class="property-group"><h3>辐照条件</h3>${field('直射比例', `<div class="range-wrap"><input class="range" id="directLight" type="range" min="0" max="1" step="0.01" value="${c.light.direct}"><span class="range-value" id="directValue">${c.light.direct.toFixed(2)}</span></div>`)}${field('漫射比例', `<div class="range-wrap"><input class="range" id="diffuseLight" type="range" min="0" max="1" step="0.01" value="${c.light.diffuse}"><span class="range-value" id="diffuseValue">${c.light.diffuse.toFixed(2)}</span></div>`)}${field('天空温度', inputUnit('skyTemperature', c.light.skyTemperature, 'K', `type="number" min="${SKY_TEMPERATURE.min}" max="${SKY_TEMPERATURE.max}" title="有效范围 ${SKY_TEMPERATURE.min}–${SKY_TEMPERATURE.max} K，缺省 ${SKY_TEMPERATURE.default} K；仅无气象的 RT 模式使用，EB 由气象 L↓ 推出"`))}<div class="notice">${['eVoxelRT', 'eFacetRT', 'eVoxelEB', 'eFacetEB'].includes(state.mode) ? '直射比例指水平面直射短波占水平面总短波的份额。' : ''}漫射比例自动 = 1 − 直射比例。天空温度仅用于无气象的 RT 模式（L↓ = σT⁴）；EB 模式的天空温度由气象向下长波 L↓ 推出 T = (L↓/σ)^¼，L↓ 缺测时按下面“晴空长波回退”所选的晴空式估算（缺省 Prata 1996；无湿度时 Swinbank；不含云，阴天偏低）。</div>${['eVoxelEB', 'eFacetEB'].includes(state.mode) ? `${field('气象短波直散拆分', `<select class="select" id="diffuseSplit">${methodOptionsHtml('diffuseSplit', c.light.diffuseSplit ?? methodDefault('diffuseSplit'), { fixed: '固定为上面的直射比例' })}</select>`)}<div class="notice">逐节点：气象文件第 8、9 列给出水平直射与散射短波（W/m²）时按其比例拆分 Rin；否则由 Rin 与大气顶辐照（太阳天顶角、日地距离）求晴空指数 kt，按 Erbs (1982) 求散射份额（晴天正午 kt≈0.75 时散射约 0.18）；夜间与太阳高度 < 1° 全部按漫射。固定：全时段用直射比例。运行日志会列出每个节点所用的直射份额。</div>${field('晴空长波回退', `<select class="select" id="longwaveFallback">${methodOptionsHtml('longwaveFallback', c.control.longwaveFallback ?? methodDefault('longwaveFallback'))}</select>`)}${field('天空亮温角度分布', `<select class="select" id="skyAngularModel">${methodOptionsHtml('skyAngularModel', c.control.skyAngularModel ?? methodDefault('skyAngularModel'))}</select>`)}<div class="notice">晴空长波回退：气象缺 L↓ 时由气温、湿度估算，Prata 1996 或 Brutsaert 1975（ε = 1.24(e/T)^⅐）。天空亮温角度分布：随天顶角变化时天顶偏冷、近地平线偏暖，半球积分仍等于 L↓，只影响方向成像中反射的天空辐射，能量平衡不变。</div>` : ''}${['eRaytracing', 'eVoxelRT', 'eFacetRT'].includes(state.mode) ? `${field('地表水平短波总辐照', inputUnit('shortwaveIrradiance', c.light.shortwaveIrradiance ?? 0, 'W/m²', 'type="number" min="0" max="2000" step="10"'))}<div class="notice">只用于 2.5–6 µm 热红外波段的太阳反射绝对量（按上面的直射/漫射比例拆分）；0 = 默认（晴空 Haurwitz 公式 1098·cosθs·exp(−0.057/cosθs)）。可见光–短波红外输出是归一化反射率，不受影响。</div>` : ''}</div>${builtinNotice()}`
   } else if (state.panel === 'sensor') {
     // 分支 sensor：观测方向、采样方式、成像参数；中心投影时额外显示位置/视场角/航点巡航。
     // 步骤 1：预览巡航位置（最多 8 个；更多时只列前 5 个和最后 2 个，中间用省略号）。
@@ -2942,8 +3030,8 @@ function renderInspector() {
       : ''
     const sensorHeightLabel = c.sensor.cruiseEnabled ? (cruiseRoute === 'line' ? '起始位置 Y（高度）' : '巡航高度 Y') : '观测位置 Y（高度）'
     const projectionFields = perspective
-      ? `${field(cruiseRoute === 'rectangle' && c.sensor.cruiseEnabled ? '矩形中心 X（北向）' : '起始位置 X（北向）', inputUnit('sensorPositionX', c.sensor.positionX, 'm', 'type="number"'))}${field(cruiseRoute === 'rectangle' && c.sensor.cruiseEnabled ? '矩形中心 Z（东向）' : '起始位置 Z（东向）', inputUnit('sensorPositionY', c.sensor.positionY, 'm', 'type="number"'))}${field(sensorHeightLabel, inputUnit('sensorHeight', c.sensor.height, 'm', 'type="number" min="0.01"'))}${field('垂直视场角', inputUnit('sensorFov', c.sensor.fov, '°', 'type="number" min="0.1" max="120" step="0.1"'))}${switchRow('启用航点巡航', 'sensorCruiseSwitch', c.sensor.cruiseEnabled)}${cruiseFields}<div class="notice">视场方向见上方“观测方向”。</div>`
-      : '<div class="notice">平行投影的观测方向与采样方式见上方“观测方向”。</div>'
+      ? `${field(cruiseRoute === 'rectangle' && c.sensor.cruiseEnabled ? '矩形中心 X（北向）' : '起始位置 X（北向）', inputUnit('sensorPositionX', c.sensor.positionX, 'm', 'type="number"'))}${field(cruiseRoute === 'rectangle' && c.sensor.cruiseEnabled ? '矩形中心 Z（东向）' : '起始位置 Z（东向）', inputUnit('sensorPositionY', c.sensor.positionY, 'm', 'type="number"'))}${field(sensorHeightLabel, inputUnit('sensorHeight', c.sensor.height, 'm', 'type="number" min="0.01"'))}${field('垂直视场角', inputUnit('sensorFov', c.sensor.fov, '°', 'type="number" min="0.1" max="120" step="0.1"'))}${switchRow('启用航点巡航', 'sensorCruiseSwitch', c.sensor.cruiseEnabled)}${cruiseFields}`
+      : ''
     // 步骤 3：统计输出波段数与平行投影的观测方向数，用于下面的说明文字。
     const bandCount = sensorBandValues(c.sensor).length
     const angleCount = perspective ? 1 : sensorViewAngles(c.sensor, c.light.azimuth).length
@@ -2955,7 +3043,7 @@ function renderInspector() {
           ? '相机方向随飞机航向旋转。天顶角 0° 表示垂直向下；相对飞机方位角 0° 向前、90° 向右、180° 向后、270° 向左。倾斜观测保持天空向上、地平线水平；正下视保持上北、右东。'
           : '中心投影使用观测位置、巡航高度、视场角和视场方向；天顶角 0° 表示垂直向下。倾斜观测保持天空向上、地平线水平；正下视保持上北、右东。')
       : `平行投影共 ${angleCount} 个观测方向。主平面批量范围为 −75°～75°、间隔 5°，同时包含太阳主平面和垂直太阳主平面；半球采用 128 个等面积方向并限制在 VZA 0°～75°。输出统一为上北、右东。`
-    html = `<div class="property-group"><h3>观测方向</h3>${field('观测天顶角', inputUnit('viewZenith', c.sensor.vza, '°', 'type="number" min="0" max="89.999" step="any"'))}${field('观测方位角', inputUnit('viewAzimuth', c.sensor.vaa, '°', 'type="number" min="0" max="360" step="any"'))}<div class="notice">方位角从正北顺时针。平行投影按该方向成像；中心投影下它是视场指向（巡航时表示相对飞机方位角）。</div></div><div class="property-group"><h3>采样方式</h3>${switchRow('太阳主平面与垂直主平面', 'principalPlaneSwitch', c.sensor.principalPlane)}${switchRow('128 方向半球观测', 'hemisphereSwitch', c.sensor.hemisphere)}</div><div class="property-group"><h3>成像参数</h3>${field('图像分辨率', `<div class="input-row"><input class="input" id="sensorX" type="number" value="${escapeHtml(c.sensor.x)}"><input class="input" id="sensorY" type="number" value="${escapeHtml(c.sensor.y)}"></div>`)}${field('自定义波段 [nm]', `<input class="input" id="sensorBands" value="${escapeHtml(c.sensor.bands)}">`)}${switchRow('连续波段模拟', 'continuousBandsSwitch', c.sensor.continuousBands)}${continuousFields}<div class="notice">最终输出 ${bandCount} 个波段：连续与自定义波段合并、去重并按波长升序排列；最多 ${MAX_SENSOR_BANDS} 个波段。</div>${field('投影方式', `<select class="input" id="sensorProjection"><option value="parallel" ${perspective ? '' : 'selected'}>平行投影</option><option value="perspective" ${perspective ? 'selected' : ''}>中心投影</option></select>`)}${projectionFields}</div><div class="property-group"><div class="notice">${projectionNotice}</div></div>${builtinNotice()}`
+    html = `<div class="property-group"><h3>观测方向</h3>${field('观测天顶角', inputUnit('viewZenith', c.sensor.vza, '°', 'type="number" min="0" max="89.999" step="any"'))}${field('观测方位角', inputUnit('viewAzimuth', c.sensor.vaa, '°', 'type="number" min="0" max="360" step="any"'))}<div class="notice">方位角从正北顺时针。平行投影按该方向成像；中心投影下它是视场指向（巡航时表示相对飞机方位角）。</div></div><div class="property-group"><h3>采样方式</h3>${switchRow('太阳主平面与垂直主平面', 'principalPlaneSwitch', c.sensor.principalPlane)}${switchRow('128 方向半球观测', 'hemisphereSwitch', c.sensor.hemisphere)}</div><div class="property-group"><h3>成像参数</h3>${field('图像分辨率', `<div class="input-row"><input class="input" id="sensorX" type="number" aria-label="图像宽度（像素）" value="${escapeHtml(c.sensor.x)}"><input class="input" id="sensorY" type="number" aria-label="图像高度（像素）" value="${escapeHtml(c.sensor.y)}"></div>`)}${field('自定义波段 [nm]', `<input class="input" id="sensorBands" value="${escapeHtml(c.sensor.bands)}">`)}${switchRow('连续波段模拟', 'continuousBandsSwitch', c.sensor.continuousBands)}${continuousFields}<div class="notice">最终输出 ${bandCount} 个波段：连续与自定义波段合并、去重并按波长升序排列；最多 ${MAX_SENSOR_BANDS} 个波段。</div>${field('投影方式', `<select class="input" id="sensorProjection"><option value="parallel" ${perspective ? '' : 'selected'}>平行投影</option><option value="perspective" ${perspective ? 'selected' : ''}>中心投影</option></select>`)}${projectionFields}</div><div class="property-group"><div class="notice">${projectionNotice}</div></div>${builtinNotice()}`
   } else if (state.panel === 'objects') {
     // 分支 objects：场景对象列表，分 OBJ 导入实体 / PRIM 原型几何 / 参与介质（火焰、雾）三组。
     // objectCard 生成单个对象卡片；介质对象仅在 VoxelRT/VoxelEB 模式可新增。
@@ -2997,7 +3085,7 @@ function renderInspector() {
   } else if (state.panel === 'meteorology') {
     html = `<div class="property-group"><h3>时间设置</h3>${field('开始节点', `<input class="input" id="meteoStart" type="number" min="0" step="1" value="${escapeHtml(c.meteo.start)}">`)}${field('结束节点', `<input class="input" id="meteoEnd" type="number" min="${Number(c.meteo.start) + 1}" step="1" value="${escapeHtml(c.meteo.end)}">`)}${field('时间步长 dTime', inputUnit('meteoDTime', c.meteo.dTime, 's', 'type="number" min="1" step="1"'))}<div class="notice">气象文件中的年积日按“场景输入 → 地理与时间”的年份与时区解释；节点索引以文件首行为 0。</div></div>
       <div class="property-group"><h3>站点参数</h3>${field('观测高度 z', inputUnit('meteoHeight', c.meteo.z, 'm', 'type="number" min="0" step="0.1"'))}<div class="notice">纬度和经度在“场景输入 → 地理与时间”中设置。</div></div>
-      <div class="property-group"><h3>初始状态</h3>${field('初始土壤温度 Tsold', inputUnit('meteoSoilTemperature', c.meteo.Tsold, 'K', 'type="number" min="150" max="400" step="0.1"'))}${field('饱和含水量 SatWater', inputUnit('meteoSatWater', c.meteo.SatWater, '0–1', 'type="number" min="0" max="1" step="0.01"'))}<div class="notice">FacetEB 与 VoxelEB 都以此值（K）作为土壤初温；工程 JSON 中未写 Tsold 时，FacetEB 取首个气象节点气温、VoxelEB 取 300 K。饱和含水量以“材质属性 → 物化属性”的土壤参数为准。</div></div>
+      <div class="property-group"><h3>初始状态</h3>${field('初始土壤温度 Tsold', inputUnit('meteoSoilTemperature', c.meteo.Tsold, 'K', 'type="number" min="150" max="400" step="0.1"'))}${field('饱和含水量 SatWater', inputUnit('meteoSatWater', c.meteo.SatWater, 'm³/m³', 'type="number" min="0" max="1" step="0.01"'))}<div class="notice">FacetEB 与 VoxelEB 都以此值（K）作为土壤初温；工程 JSON 中未写 Tsold 时，FacetEB 取首个气象节点气温、VoxelEB 取 300 K。饱和含水量以“材质属性 → 物化属性”的土壤参数为准。</div></div>
       <div class="property-group"><h3>驱动文件</h3><div class="path-input"><span title="${escapeHtml(c.meteo.path)}">${escapeHtml(c.meteo.path === BUILTIN_METEO_PATH ? t('内置气象数据') : c.meteo.path)}</span></div><label class="button ghost" for="meteoFile" style="width:100%;justify-content:center;margin-top:9px"><svg><use href="#i-import"/></svg>导入本地 meteo 文件<input id="meteoFile" type="file" accept=".txt,.meteo,.dat,.csv,text/plain" hidden></label><div class="notice">文件将复制到当前工程的 meteorology 目录，并写入 project.json。</div></div>${builtinNotice()}`
   } else if (state.panel === 'fluid') {
     // 分支 fluid：D3Q19 LBM 流体力学参数，当前仅 VoxelEB 模式可用，缺省值写入 c.fluid。
@@ -3017,7 +3105,7 @@ function renderInspector() {
         enhanced ? Math.max(1.5 * referenceHeight, referenceHeight + 2 * spacing) : 0
       )
       // 流体网格尺寸估算：高度方向至少覆盖场景高度与输出高度 + 半个体元；
-      // 显存估算按每单元 236 字节计（经验值，待核对来源）。
+      // 预览以每单元 236 字节估算 MiB，不是设备实际分配量。
       const gridX = Math.max(1, Math.ceil(Number(c.scene.x) / spacing))
       const gridY = Math.max(1, Math.ceil(fluidHeight / spacing))
       const gridZ = Math.max(1, Math.ceil(Number(c.scene.y) / spacing))
@@ -3058,7 +3146,7 @@ function renderInspector() {
       : state.mode === 'eVoxelRT'
         ? `${field('体元射线步数预算', `<input class="input" id="rayDepth" type="number" min="1" max="16" value="${escapeHtml(c.control.depth)}">`, '×128')}<div class="notice">每条体元射线最多穿越 数值×128 个体元面（128–2048），不是散射次数；散射阶数见下方“真实碰撞次数”。大场景或小体元时适当增大。</div>`
         : state.mode === 'eVoxelEB'
-          ? `${field('体元射线步数上限', `<input class="input" id="radiationMaxSteps" type="number" min="16" max="4096" step="16" value="${escapeHtml(c.control.radiationMaxSteps ?? 64)}">`)}${field('短波散射阶数', `<select class="select" id="shortwaveScatteringOrders">${[[1, '1 阶（快速档）'], [2, '2 阶（标准档）'], [3, '3 阶（高精度档）']].map(([value, label]) => `<option value="${value}" ${Number(c.control.shortwaveScatteringOrders ?? 1) === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`)}<div class="notice">步数上限约束短波、长波和成像射线的最大体元穿越数；运行后“运行质量”中若出现步数截断，应增大该值。显式散射阶数之外的高阶散射用光谱不变理论补偿，增加阶数可提高浓密冠层近红外吸收精度。</div>`
+          ? `${field('体元射线步数上限', `<input class="input" id="radiationMaxSteps" type="number" min="16" max="4096" step="16" value="${escapeHtml(c.control.radiationMaxSteps ?? 64)}">`)}${field('短波散射阶数', `<select class="select" id="shortwaveScatteringOrders">${[[1, '1 阶（快速档）'], [2, '2 阶（标准档）'], [3, '3 阶（高精度档）']].map(([value, label]) => `<option value="${value}" ${Number(c.control.shortwaveScatteringOrders ?? SCENE_FALLBACKS.shortwaveScatteringOrders) === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`)}<div class="notice">步数上限约束短波、长波和成像射线的最大体元穿越数；运行后“运行质量”中若出现步数截断，应增大该值。显式散射阶数之外的高阶散射用光谱不变理论补偿，增加阶数可提高浓密冠层近红外吸收精度。</div>`
           : ''
     // 周期穿透边界次数限幅到 0–20（0 = 关闭）；非数值按 0 处理。
     const configuredPeriodicCount = Math.max(0, Math.min(20, Math.round(
@@ -3075,20 +3163,22 @@ function renderInspector() {
     const heterogeneousVoxelControl = (state.mode === 'eVoxelRT' || state.mode === 'eVoxelEB')
       ? `${switchRow('使用异质性体元', 'heterogeneousVoxelSwitch', Boolean(c.control.heterogeneousVoxel))}<div class="notice">开启后从 OBJ 面元计算每个体元的三轴聚集指数和体密度，并在 VoxelRT/VoxelEB 消光、散射及热辐射中使用；关闭时保持均匀体元算法。默认关闭。</div>`
       : ''
+    const radiationSolver = c.control.radiationSolver ?? SCENE_FALLBACKS.radiationSolver
+    const soilInertiaHistory = c.control.soilInertiaHistory ?? SCENE_FALLBACKS.soilInertiaHistory
     const radiationSolverControl = state.mode === 'eFacetRT' || state.mode === 'eVoxelRT'
-      ? `${field('辐射求解方法', `<select class="select" id="radiationSolver"><option value="traditional" ${c.control.radiationSolver !== 'accelerated' ? 'selected' : ''}>传统稳健方法</option><option value="accelerated" ${c.control.radiationSolver === 'accelerated' ? 'selected' : ''}>${state.mode === 'eVoxelRT' ? '光谱批处理加速' : '光谱复用加速'}</option></select>`)}<div class="notice">${state.mode === 'eVoxelRT' ? '传统方法逐波段提交并等待 GPU；加速方法每次同时求解最多 4 个相邻波段，共享同一轮几何射线遍历，保留全部射线、光谱参数和物理公式，不进行波段插值。' : '传统方法每个波段从零开始固定迭代；加速方法复用相邻同类型波段的辐射度，并按残差提前收敛。两者使用相同几何、采样和输出定义。'}</div>`
+      ? `${field('辐射求解方法', `<select class="select" id="radiationSolver"><option value="accelerated" ${radiationSolver === 'accelerated' ? 'selected' : ''}>${state.mode === 'eVoxelRT' ? '光谱批处理加速' : '光谱复用加速'}</option><option value="traditional" ${radiationSolver === 'traditional' ? 'selected' : ''}>传统稳健方法</option></select>`)}<div class="notice">${state.mode === 'eVoxelRT' ? '传统方法逐波段提交并等待 GPU；加速方法每次同时求解最多 4 个相邻波段，共享同一轮几何射线遍历，保留全部射线、光谱参数和物理公式，不进行波段插值。' : '传统方法每个波段从零开始固定迭代；加速方法复用相邻同类型波段的辐射度，并按残差提前收敛。两者使用相同几何、采样和输出定义。'}</div>`
       : ''
     const collisionOrdersControl = state.mode === 'eVoxelRT'
-      ? `${field('真实碰撞次数', `<select class="select" id="voxelCollisionOrders">${[[2, '2 次（快速档）'], [3, '3 次（标准档）'], [4, '4 次'], [5, '5 次（高精度档）']].map(([value, label]) => `<option value="${value}" ${Number(c.control.voxelCollisionOrders ?? 2) === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`)}<div class="notice">体元之间的散射逐次显式追踪，其余高阶散射用光谱不变（回碰）理论补偿。与完全收敛的多次散射相比：2 次约 5% 以内，3 次约 2%，4 次约 1%，5 次基本收敛；误差主要出现在近红外等叶片反照率高的密冠层，可见光几乎不受影响。每增加一次多一轮漫射遍历。</div>`
+      ? `${field('真实碰撞次数', `<select class="select" id="voxelCollisionOrders">${[[2, '2 次（快速档）'], [3, '3 次（标准档）'], [4, '4 次'], [5, '5 次（高精度档）']].map(([value, label]) => `<option value="${value}" ${Number(c.control.voxelCollisionOrders ?? SCENE_FALLBACKS.voxelCollisionOrders) === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`)}<div class="notice">体元之间的散射逐次显式追踪，其余高阶散射用光谱不变（回碰）理论补偿。与完全收敛的多次散射相比：2 次约 5% 以内，3 次约 2%，4 次约 1%，5 次基本收敛；误差主要出现在近红外等叶片反照率高的密冠层，可见光几乎不受影响。每增加一次多一轮漫射遍历。</div>`
       : ''
     const backendNotice = `<div class="notice">${isFacetMode()
       ? 'GPU / CPU / 自动及 CPU 线程数在左侧“计算设备”中选择。面元 CPU 版为原生多线程软件栅格可见性、CSR 邻接图和 Jacobi 辐射度迭代；FacetEB 在该辐射解上继续多线程计算温度与能量通量，通常比 GPU 慢。'
       : '左侧“计算设备”可选择 GPU、原生 CPU、Mesa lavapipe 或自动。Mesa lavapipe 通过软件 Vulkan 在 CPU 上运行与 GPU 相同的着色器。'}</div>`
     const couplingGeometry = state.mode === 'eFacetEB' ? '面元' : state.mode === 'eVoxelEB' ? '体元' : ''
     const spectralAcceleration = field('光谱加速宽度', inputUnit('spectralAccelerationWidth', c.control.spectralAccelerationWidth ?? 100, 'nm', 'type="number" min="1" max="1000" step="1"'))
-    // RT–EB 耦合说明：VoxelEB 与 FacetEB 的迭代上限和收敛判据不同，具体数值以下面文字为准（待核对与引擎一致）。
+    // 按求解器展示 RT–EB 耦合说明；实际迭代与收敛判定由各引擎执行。
     const couplingNotice = state.mode === 'eVoxelEB'
-      ? '默认100 nm。直射逐波段积分，漫射与多次散射按窗口内辐照度加权的平均光学属性求解。温度迭代由引擎自动控制（最多 50 次，逐步减小步长），收敛判据为全部体元能量残差 < 2 W/m²。大气稳定度选 Monin–Obukhov（默认）时，按场景显热与地面柱 u* 在迭代中更新 Obukhov 长度（-5 ≤ z/L ≤ 1）并重算气动阻抗，同时要求 z/L 收敛；不论是否开稳定度修正，都按场景平均显热更新 Deardorff 阵风速度 w*（静风暖面的交换由它提供，2026-12-08 公式统一）。'
+      ? '默认100 nm。直射逐波段积分，漫射与多次散射按窗口内辐照度加权的平均光学属性求解。温度迭代由引擎自动控制（最多 50 次，逐步减小步长），收敛判据为全部体元能量残差 < 2 W/m²。大气稳定度选 Monin–Obukhov（默认）时，按场景显热与地面柱 u* 在迭代中更新 Obukhov 长度（-5 ≤ z/L ≤ 1）并重算气动阻抗，同时要求 z/L 收敛；不论是否开稳定度修正，都按场景平均显热更新 Deardorff 阵风速度 w*（静风暖面的交换由它提供）。'
       : '默认100 nm。短波净辐射按窗口分别积分直射和漫射，并使用窗口加权光学属性求解后累加；最终影像对传感器选定波段逐个独立求解，不进行输出波段插值。收敛判据：能量残差 ≥ 2 W/m² 的面元 < 0.1%，且任一面元的温度等效残差 ≤ 0.5 K；未收敛节点会在运行质量中标出。'
     // FacetEB 与 VoxelEB 共用 control.stabilityCorrection。2026-12-08 公式统一（规范 §1.23）：缺省开（字段缺失也按开）。
     // 2026-12-09 方法选项（决定 #1）：中性大气 / 给定 L 为隐藏项：只有旧工程用了它们时才显示这一栏（便于改回推荐）。
@@ -3120,13 +3210,16 @@ function renderInspector() {
     // 2026-12-09 方法选项（决定 #10、#11）：土壤热通量 soilHeatMethod（surface 推荐 | depth；direct 为隐藏项）、
     //   光合模型 photosynthesisModel（collatz 推荐 | md12）；表面热历史的历史长度只在 surface 时显示。
     const soilHeat = c.control.soilHeatMethod ?? methodDefault('soilHeatMethod')
-    const temperatureMethods = energyBalanceOutput ? `<div class="property-group"><h3>温度模拟方法</h3>${field('土壤热通量', `<select class="select" id="soilHeatMethod">${methodOptionsHtml('soilHeatMethod', soilHeat)}</select>`)}${soilHeat === 'surface' ? field('表面热历史', `<select class="select" id="soilInertiaHistory"><option value="full" ${c.control.soilInertiaHistory === 'full' ? 'selected' : ''}>完整历史（8 节点 + 指数模态，新建默认）</option><option value="truncated" ${c.control.soilInertiaHistory !== 'full' ? 'selected' : ''}>仅最近 8 个节点（旧工程）</option></select>`) : ''}<div class="notice">初始温度只作为求解初值；能量平衡各时刻均由所选方法动态更新。土壤热通量方法作用于全部土壤与固体物化属性。表面热历史：半无限导热 + 表面温度历史；多层土柱：0–3 m 共 ${FORMULA_DEFAULTS.soilColumnLayers} 层（顶层 1 cm，逐层 ×1.3 加厚），下边界零通量，FacetEB 与 VoxelEB 相同；VoxelEB“多层土壤温度”结果显示这 ${FORMULA_DEFAULTS.soilColumnLayers} 层。</div><div class="notice" style="margin-top:9px">光合模型在“碳循环”面板中设置。</div></div>` : ''
+    const temperatureMethods = energyBalanceOutput ? `<div class="property-group"><h3>温度模拟方法</h3>${field('土壤热通量', `<select class="select" id="soilHeatMethod">${methodOptionsHtml('soilHeatMethod', soilHeat)}</select>`)}${soilHeat === 'surface' ? field('表面热历史', `<select class="select" id="soilInertiaHistory"><option value="full" ${soilInertiaHistory === 'full' ? 'selected' : ''}>完整历史（8 节点 + 指数模态，默认）</option><option value="truncated" ${soilInertiaHistory === 'truncated' ? 'selected' : ''}>仅最近 8 个节点</option></select>`) : ''}<div class="notice">初始温度只作为求解初值；能量平衡各时刻均由所选方法动态更新。土壤热通量方法作用于全部土壤与固体物化属性。表面热历史：半无限导热 + 表面温度历史；多层土柱：0–3 m 共 ${FORMULA_DEFAULTS.soilColumnLayers} 层（顶层 1 cm，逐层 ×1.3 加厚），下边界零通量，FacetEB 与 VoxelEB 相同；VoxelEB“多层土壤温度”结果显示这 ${FORMULA_DEFAULTS.soilColumnLayers} 层。</div><div class="notice" style="margin-top:9px">光合模型在“碳循环”面板中设置。</div></div>` : ''
     const convergenceControl = energyBalanceOutput ? `${field('未收敛可疑阈值', inputUnit('maxUnconvergedPercent', c.control.maxUnconvergedFraction * 100, '%', 'type="number" min="1" max="100" step="any"'))}<div class="notice">每个时次按有效单元统计。低于 1% 按通过记录；超过 1% 带提示继续；超过该阈值的时次标注为结果可疑，仍然保留结果并继续运行。</div>` : ''
     // 拼装 simulation 面板：运行质量/时限 → 模拟产出 → 计算控制 → 温度方法 → RT–EB 耦合。
     html = `<div class="property-group"><h3>运行质量与时限</h3>${qualityPresetControl(c)}${runTimeoutControl(c)}${convergenceControl}</div><div class="property-group"><h3>模拟产出</h3>${switchRow(imageOutputLabel, 'imageSwitch', c.sensor.image)}${processOutputSwitches}${processOutputNotice}${switchRow('输出温度', 'temperatureSwitch', c.sensor.temperature)}${switchRow('输出反照率', 'albedoSwitch', c.sensor.albedo)}</div><div class="property-group"><h3>计算控制</h3>${depthControl}${samplingControl}${periodicBoundaryControl}${heterogeneousVoxelControl}${radiationSolverControl}${collisionOrdersControl}${backendNotice}</div>${temperatureMethods}${coupling}${builtinNotice()}`
   }
   $('#inspectorContent').innerHTML = html
   bindInspector()
+  // 先翻译再判断长度：中英文行数不同。
+  localizeElement($('#inspectorContent'))
+  collapseNotices($('#inspectorContent'))
 }
 
 // 作用：以当前工程配置重新载入实际场景对象，失败时写错误日志。
@@ -3136,9 +3229,12 @@ function restoreActualScene() {
 
 // 运行质量档位：按当前模式显示该档会写入的参数；档位与当前模式参数不一致时显示为“自定义”。
 const QUALITY_FIELD_LABELS = {
-  samples: () => state.mode === 'eRaytracing' ? '路径数' : '采样数', raytracingDepth: () => '散射次数',
-  voxelCollisionOrders: () => '碰撞次数', shortwaveScatteringOrders: () => '短波阶数',
-  radiationMaxSteps: () => '步数上限', couplingIterations: () => '耦合迭代'
+  // 按求解器区分光线路径数和一般采样数。
+  samples: () => state.mode === 'eRaytracing' ? '路径数' : '采样数', /* 光追深度按散射次数显示。 */ raytracingDepth: () => '散射次数',
+  // 体元碰撞阶数对应的界面标签。
+  voxelCollisionOrders: () => '碰撞次数', /* 区分短波散射与体元碰撞阶数。 */ shortwaveScatteringOrders: () => '短波阶数',
+  // 辐射传输步数的上限标签。
+  radiationMaxSteps: () => '步数上限', /* 面元耦合迭代的标签。 */ couplingIterations: () => '耦合迭代'
 }
 
 // 作用：读取工程记录的质量档位；不是已知档位时视为 'custom'。
@@ -3154,9 +3250,9 @@ function qualityPresetControl(c) {
   const stored = storedQualityPreset(c)
   const shown = stored !== 'custom' && !qualityPresetMatches(stored, state.mode, c.control, c.scene) ? 'custom' : stored
   const options = QUALITY_PRESETS.map((preset) => `<option value="${preset}" ${preset === shown ? 'selected' : ''} ${preset === 'custom' ? 'disabled' : ''}>${t(QUALITY_PRESET_LABELS[preset])}</option>`).join('')
-  const summary = ['fast', 'standard', 'high'].map((preset) => `${t(QUALITY_PRESET_LABELS[preset])}：${Object.entries(qualityPresetValues(preset, state.mode, c.scene)).map(([key, value]) => `${t(QUALITY_FIELD_LABELS[key]())} ${value}`).join('、')}`).join('；')
+  const summary = ['fast', 'standard', 'high'].map((preset) => `${QUALITY_PRESET_LABELS[preset]}：${Object.entries(qualityPresetValues(preset, state.mode, c.scene)).map(([key, value]) => `${QUALITY_FIELD_LABELS[key]()} ${value}`).join('、')}`).join('；')
   const mismatch = shown !== stored
-    ? `<div class="notice warning">工程记录的档位为“${t(QUALITY_PRESET_LABELS[stored])}”，但当前模式的参数与该档不一致（档位按模式分别写入），重新选择档位即可套用。</div>` : ''
+    ? `<div class="notice warning">工程记录的档位为“${QUALITY_PRESET_LABELS[stored]}”，但当前模式的参数与该档不一致（档位按模式分别写入），重新选择档位即可套用。</div>` : ''
   return `${field('运行质量', `<select class="select" id="qualityPreset">${options}</select>`)}<div class="notice">${summary}。选择档位只改写当前模式实际读取的参数；手动修改其中任一参数后显示为“自定义”。${state.mode === 'eVoxelEB' ? '标准档步数上限 = 场景对角线体元数 × 1.5，高精度档 = max(512, × 3)，取 16 的倍数；修改场景尺寸或体元大小时随之更新。' : ''}</div>${mismatch}`
 }
 
@@ -3165,7 +3261,7 @@ function qualityPresetControl(c) {
 function runTimeoutControl(c) {
   const minutes = normalizeRunTimeoutMinutes(c.control?.runTimeoutMinutes)
   const serverDefault = state.serverRunTimeoutSeconds ? formatDuration(state.serverRunTimeoutSeconds) : '15 分钟'
-  return `${field('单次运行上限', inputUnit('runTimeoutMinutes', minutes || '', '分钟', `type="number" min="0" max="1440" step="1" placeholder="默认 ${escapeHtml(serverDefault)}"`))}<div class="notice">只计引擎执行时间，超过后终止运行并记为超时。留空或 0 使用服务端默认（当前 ${escapeHtml(serverDefault)}，可用环境变量 STREAM_STUDIO_RUN_TIMEOUT_MS 设置）；工程内可设 1–1440 分钟。</div>`
+  return `${field('单次运行上限', inputUnit('runTimeoutMinutes', minutes || '', '分钟', `type="number" min="0" max="1440" step="1" placeholder="默认 ${escapeHtml(serverDefault)}"`))}<div class="notice">只计引擎执行时间，超过后终止运行并记为超时。留空或 0 使用服务端默认（当前 ${escapeHtml(serverDefault)}）；工程内可设 1–1440 分钟。</div>`
 }
 
 // 作用：用户选择质量档位（fast/standard/high）时，把该档在当前模式下的参数写入 c.control，
@@ -3315,7 +3411,7 @@ function bindInspector() {
   bindValue('rayDepth', (v) => c.control.depth = Math.max(1, Math.min(16, Math.round(v))), (value) => Math.max(1, Math.min(16, Math.round(Number(value) || 4))))
   bindValue('raytracingDepth', (v) => { c.control.raytracingDepth = v; markQualityCustom('raytracingDepth') }, (value) => Math.max(1, Math.min(64, Math.round(Number(value) || 16))))
   bindValue('radiationMaxSteps', (v) => { c.control.radiationMaxSteps = v; markQualityCustom('radiationMaxSteps') }, (value) => Math.max(16, Math.min(4096, Math.round(Number(value) || 64))))
-  bindValue('shortwaveScatteringOrders', (v) => { c.control.shortwaveScatteringOrders = v; markQualityCustom('shortwaveScatteringOrders') }, (value) => Math.max(1, Math.min(3, Math.round(Number(value)) || 1)))
+  bindValue('shortwaveScatteringOrders', (v) => { c.control.shortwaveScatteringOrders = v; markQualityCustom('shortwaveScatteringOrders') }, (value) => Math.max(1, Math.min(3, Math.round(Number(value)) || SCENE_FALLBACKS.shortwaveScatteringOrders)))
   bindValue('sampleCount', (v) => { c.control.samples = Math.min(1024, Math.max(1, Math.round(v))); markQualityCustom('samples') }, (value) => Math.min(1024, Math.max(1, Math.round(Number(value) || 32))))
   bindValue('periodicTraversalCount', (count) => {
     c.control.periodicTraversalCount = count
@@ -3328,8 +3424,8 @@ function bindInspector() {
     updateSceneSkybox(c)
   })
   bindSwitch('heterogeneousVoxelSwitch', () => Boolean(c.control.heterogeneousVoxel), (v) => c.control.heterogeneousVoxel = v)
-  bindValue('voxelCollisionOrders', (v) => { c.control.voxelCollisionOrders = v; markQualityCustom('voxelCollisionOrders') }, (value) => Math.max(2, Math.min(5, Math.round(Number(value)) || 2)))
-  bindValue('radiationSolver', (v) => c.control.radiationSolver = v, (value) => value === 'accelerated' ? 'accelerated' : 'traditional')
+  bindValue('voxelCollisionOrders', (v) => { c.control.voxelCollisionOrders = v; markQualityCustom('voxelCollisionOrders') }, (value) => Math.max(2, Math.min(5, Math.round(Number(value)) || SCENE_FALLBACKS.voxelCollisionOrders)))
+  bindValue('radiationSolver', (v) => c.control.radiationSolver = v, (value) => value === 'traditional' ? 'traditional' : SCENE_FALLBACKS.radiationSolver)
   bindValue('couplingIterations', (v) => { c.control.couplingIterations = v; markQualityCustom('couplingIterations') }, (value) => Math.max(1, Math.min(100, Math.round(Number(value) || 20))))
   // 质量档位与单次运行上限。
   $('#qualityPreset')?.addEventListener('change', (event) => applyQualityPreset(event.target.value))
@@ -3405,7 +3501,7 @@ function bindInspector() {
   }
   // 2026-12-09 方法选项（决定 #10、#11）：土壤热通量方法只写 control.soilHeatMethod（不再逐材质写 params.method）。
   bindMethod('soilHeatMethod', undefined, true)
-  bindValue('soilInertiaHistory', (v) => { c.control.soilInertiaHistory = v }, (value) => value === 'full' ? 'full' : 'truncated')
+  bindValue('soilInertiaHistory', (v) => { c.control.soilInertiaHistory = v }, (value) => value === 'truncated' ? 'truncated' : SCENE_FALLBACKS.soilInertiaHistory)
   bindMethod('photosynthesisModel')
   if (cyclePanels.isCyclePanel(state.panel)) cyclePanels.bind(state.panel, c)
   // 流体力学参数：数值各自限幅（如最大速度 0.1–200 m/s、时间步 0.1–60 s）；
@@ -3467,6 +3563,7 @@ function bindInspector() {
   bindValue('atmosphereVisibility', (value) => atmosphere.visibility = clampAtmosphereValue('visibility', value), (value) => clampAtmosphereValue('visibility', value))
   // 背景属性：光谱/温度/物化绑定、镜面反射开关与 Hapke 角度效应强度（0–1，关闭时写 0）。
   const background = c.scene.background || (c.scene.background = {})
+  // 将背景字段的变更同步至工程，并刷新受影响的场景内容。
   const bindBackground = (id, key) => $(`#${id}`)?.addEventListener('change', (event) => {
     background[key] = event.target.value
     syncProjectText()
@@ -3527,12 +3624,14 @@ function bindInspector() {
   // 传感器：图像分辨率、波段、投影方式、位置/视场角与航点巡航参数。
   bindValue('sensorX', (v) => c.sensor.x = v, (value) => Math.max(1, Math.round(Number(value) || 1))); bindValue('sensorY', (v) => c.sensor.y = v, (value) => Math.max(1, Math.round(Number(value) || 1)))
   $('#sensorBands')?.addEventListener('change', (event) => { c.sensor.bands = event.target.value; syncSensorSamplingXml(); renderInspector() })
+  // 将传感器数值输入写入采样配置并重绘检查器。
   const bindSensorNumber = (id, key, minimum = -Infinity) => $(`#${id}`)?.addEventListener('change', (event) => {
     const value = finiteInputNumber(event.target)
     if (value === null) { event.target.value = String(c.sensor[key] ?? ''); return }
     c.sensor[key] = Math.max(minimum, value); syncSensorSamplingXml(); renderInspector()
   })
   bindSensorNumber('bandStart', 'bandStart', 0.000001); bindSensorNumber('bandEnd', 'bandEnd', 0.000001); bindSensorNumber('bandStep', 'bandStep', 0.000001)
+  // 切换传感器布尔选项，同步采样配置和依赖控件。
   const bindSensorSwitch = (id, key) => $(`#${id}`)?.addEventListener('click', () => {
     c.sensor[key] = !c.sensor[key]; syncSensorSamplingXml(); renderInspector()
   })
@@ -3551,6 +3650,7 @@ function bindInspector() {
     refreshFromState(false)
     renderInspector()
   })
+  // 修改传感器位置后同步场景预览和检查器。
   const bindSensorPosition = (id, key) => $(`#${id}`)?.addEventListener('change', (event) => {
     const value = finiteInputNumber(event.target)
     if (value === null) { event.target.value = String(c.sensor[key] ?? ''); return }
@@ -3585,10 +3685,12 @@ function bindInspector() {
     syncSensorSamplingXml()
     renderInspector()
   })
+  // 接收观测参数变化并同步传感器采样配置。
   const bindView = (id, key) => $(`#${id}`)?.addEventListener('change', (event) => { const value = finiteInputNumber(event.target); if (value === null) { event.target.value = String(c.sensor[key] ?? ''); return } c.sensor[key] = value; syncSensorSamplingXml(); renderInspector() })
   bindView('viewZenith', 'vza'); bindView('viewAzimuth', 'vaa')
   // 模拟产出开关：能量平衡模式下“过程输出”= 辐射过程或能量过程任一开启；其他模式仅看辐射过程。
   const energyOutputMode = state.mode === 'eFacetEB' || state.mode === 'eVoxelEB'
+  // 将当前过程的配置变更同步到工程文本。
   const syncActiveProcess = () => syncProjectText()
   bindSwitch('imageSwitch', () => c.sensor.image, (v) => c.sensor.image = v)
   bindSwitch('radiationProcessSwitch', () => c.sensor.radiationProcess, (v) => { c.sensor.radiationProcess = v; syncActiveProcess() })
@@ -3612,7 +3714,10 @@ function bindInspector() {
   bindValue('meteoTimezone', (v) => c.meteo.timezone = v, (value) => { const hours = Number(value); return Number.isFinite(hours) ? Math.max(-12, Math.min(14, hours)) : 8 })
   bindValue('meteoHeight', (v) => c.meteo.z = v, (value) => Math.max(0, Number(value) || 0))
   bindValue('meteoSoilTemperature', (v) => c.meteo.Tsold = v, (value) => Math.max(150, Math.min(400, Number(value) || 300)))
-  bindValue('meteoSatWater', (v) => c.meteo.SatWater = v, (value) => Math.max(0, Math.min(1, Number(value) || 0)))
+  bindValue('meteoSatWater', (v) => c.meteo.SatWater = v, (value) => {
+    try { return soilVolumeFraction(value, undefined, '饱和含水量') }
+    catch (error) { toast('饱和含水量无效', error.message, 'error'); return undefined }
+  })
   // 文件导入、对象列表（选中/属性/分布/删除/篷布罩）与材质库（新增/编辑/筛选）的事件绑定。
   $('#demFile')?.addEventListener('change', (event) => importDem(event.target.files?.[0]))
   $('#meteoFile')?.addEventListener('change', (event) => importMeteo(event.target.files?.[0]))
@@ -3621,6 +3726,7 @@ function bindInspector() {
   $('#objectMediumAction:not([disabled])')?.addEventListener('click', () => showMediumDialog('fire'))
   $('#objectFogAction:not([disabled])')?.addEventListener('click', () => showMediumDialog('fog'))
   $$('.object-card[data-index]').forEach((card) => {
+    // 按卡片记录的对象序号打开属性编辑器。
     const showAttributes = () => showObjectAttributeDialog(Number(card.dataset.index))
     card.addEventListener('click', (event) => { if (!event.target.closest('button')) showAttributes() })
     card.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showAttributes() } })
@@ -3658,13 +3764,14 @@ function renderNavBadges() {
   $('#demBadge').textContent = t(c.scene.demFile ? (c.scene.terrain ? '已启用' : '已载入') : '关闭')
 }
 
-// 作用：配置变化后刷新界面：徽标 →（rebuild 为真时）重新生成预览场景并复位相机 → 天空盒与太阳。
+// 作用：配置变化后刷新界面：徽标 →（rebuild 为真时）重新生成预览场景 → 天空盒与太阳 → 复位相机。
 function refreshFromState(rebuild = true) {
   const c = state.config
   renderNavBadges()
-  if (rebuild) { generateWorld(c); fitCamera() }
+  if (rebuild) generateWorld(c)
   updateSceneSkybox(c)
   updateSun(c)
+  if (rebuild) fitCamera()
 }
 
 // 判断 DEM 信息里是否已带地形高程栅格（terrainValues 长度须等于宽×高，宽高各至少 2）。
@@ -3693,6 +3800,7 @@ let sceneLoadGeneration = 0
 // 步骤：清除对象选中 → 必要时补取 DEM 高程并重生成地形 → loadXmlScene 载入对象 → 刷新辅助显示。
 async function loadActualScene(config) {
   const generation = ++sceneLoadGeneration
+  // 用场景加载代次判定异步返回的资源能否继续使用。
   const isCurrent = () => generation === sceneLoadGeneration
   clearObjectSelection(false)
   try {
@@ -3712,7 +3820,7 @@ async function loadActualScene(config) {
 // 作用：切换工程/新建工程前确认未保存修改。返回 false 表示用户取消。
 function confirmDiscardChanges(action = '继续') {
   if (!state.xmlDirty) return true
-  return window.confirm(`当前工程有未保存的修改，${action}将放弃这些修改。是否继续？`)
+  return window.confirm(t(`当前工程有未保存的修改，${action}将放弃这些修改。是否继续？`))
 }
 
 // 关窗、刷新、离开页面前：三维工程有未保存修改时请浏览器/桌面壳先确认（2026-12-05）。
@@ -3726,6 +3834,7 @@ window.addEventListener('beforeunload', (event) => {
   event.returnValue = ''
 })
 
+// 切换工程前检查当前任务状态，不允许时给出提示。
 function canOpenProject() {
   if (state.running || state.runPending || state.resetPending || streamWorkspace?.status().running) {
     toast('无法打开工程', '模拟运行中，不能更换工程', 'error')
@@ -3734,6 +3843,7 @@ function canOpenProject() {
   return true
 }
 
+// 接收服务端打开的工程，恢复配置和视图；非启动路径先检查切换条件。
 function loadXml(result, confirm = true, { startup = false } = {}) {
   if (!startup && !canOpenProject()) return
   // Opening/reloading a project replaces the whole editor state.  Ask before
@@ -3741,7 +3851,7 @@ function loadXml(result, confirm = true, { startup = false } = {}) {
   // used by the window title).
   if (result?.streamProject) {
     Promise.resolve(streamWorkspace.openProject(result.streamProject, { confirm }))
-      .then(opened => { if (opened) { viewKind = '2d'; sceneOperation = streamWorkspace.operation(); applyLayout() } })
+      .then(opened => { if (opened) { viewKind = '2d'; applyLayout() } })
       .catch((error) => toast('无法打开影像模拟工程', error?.message || String(error), 'error'))
     return
   }
@@ -3813,13 +3923,14 @@ async function reportUsdOpen(result) {
   }
 }
 
+// 收起示例列表，不改变当前打开的工程。
 function hideExampleDialog() { $('#exampleDialog').hidden = true }
 
 // 作用：在示例对话框里显示所选示例的推荐模式、关注点与备注。
 function renderExampleSummary() {
   const example = state.examples?.find((item) => item.id === $('#exampleSelect').value)
   const mode = example?.recommendedMode
-  $('#exampleSummary').textContent = example ? `${t('推荐模式')}：${mode} · ${example.focus.map((item) => t(item)).join('、')}${example.note ? ` · ${t(example.note)}` : ''}` : ''
+  $('#exampleSummary').textContent = example ? `推荐模式：${mode} · ${example.focus.join('、')}${example.note ? ` · ${example.note}` : ''}` : ''
 }
 
 // 作用：向后端获取示例列表，按“技术演示/内置精选 · 类别”分组填入下拉框并打开对话框；运行中禁止。
@@ -3894,7 +4005,9 @@ async function importMeteo(file) {
 function readFileBase64(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
+    // 将文件读取错误转交给DEM导入流程。
     reader.onerror = () => reject(reader.error || new Error('无法读取 DEM 文件'))
+    // 从数据URL中提取逗号后的Base64载荷。
     reader.onload = () => resolve(String(reader.result || '').split(',', 2)[1] || '')
     reader.readAsDataURL(file)
   })
@@ -3950,7 +4063,7 @@ async function saveXml(fromProject = false) {
   // C1-1：fromProject 的调用方（导入、各对话框）已按界面配置修改，只能以 state.config 保存，
   //   JSON 抽屉里未应用的手工文本会被覆盖——先确认，不再无提示丢弃；取消则本次操作不保存（调用方回滚）。
   if (fromProject && state.xmlManualEdit) {
-    if (!window.confirm('JSON 抽屉中有未应用的手工编辑。本次操作需要按当前界面配置保存工程，这些手工编辑将被丢弃。是否继续？\n选择“取消”则本次操作不保存。')) {
+    if (!window.confirm(t('JSON 抽屉中有未应用的手工编辑。本次操作需要按当前界面配置保存工程，这些手工编辑将被丢弃。是否继续？\n选择“取消”则本次操作不保存。'))) {
       state.lastSaveError = new Error('已取消保存：JSON 抽屉中有未应用的手工编辑，请先应用或放弃后再试')
       return false
     }
@@ -3962,6 +4075,7 @@ async function saveXml(fromProject = false) {
   const savedInputPath = state.inputPath
   const savedText = state.xmlText
   const savedMode = state.mode
+  // 用保存前的工程代次与原路径判断响应是否仍属于当前工程。
   const isCurrent = () => state.projectGeneration === generation && state.inputPath === savedInputPath
   if (!savedText) { await chooseXml(); return isCurrent() ? false : null }
   state.lastSaveError = null
@@ -4023,12 +4137,13 @@ async function saveXml(fromProject = false) {
 // 不保存就不开始（原先直接用旧的磁盘内容，结果与屏幕上的配置对不上）。
 async function saveBeforeFacetInversion() {
   if (!state.xmlDirty) return true
-  if (!window.confirm('三维反演使用磁盘上的工程文件。当前有未保存的修改，是否先保存再开始？')) return false
+  if (!window.confirm(t('三维反演使用磁盘上的工程文件。当前有未保存的修改，是否先保存再开始？'))) return false
   const saved = await saveXml(true)
   if (saved !== true) { toast('未开始三维反演', '工程保存失败或已被新的操作取代', 'error'); return false }
   return true
 }
 
+// 没有工程对象时按当前配置补建，已有工程则直接复用。
 function ensureProjectState() {
   if (state.project) return state.project
   const parts = state.inputPath.replaceAll('\\', '/').split('/')
@@ -4081,6 +4196,7 @@ function normalizeDistributionDensity(value, fallback = 200) {
   return Math.max(MIN_DISTRIBUTION_DENSITY, Number(safe.toFixed(DISTRIBUTION_DENSITY_DECIMALS)))
 }
 
+// 先规范化分布密度，再按表单规定的小数位输出。
 function distributionDensityInputValue(value) {
   return normalizeDistributionDensity(value).toFixed(DISTRIBUTION_DENSITY_DECIMALS)
 }
@@ -4144,8 +4260,10 @@ function distributionFromForm(form, options = {}) {
   const maxX = finiteNumber(values.distributionMaxX, defaults.maxX)
   const minY = finiteNumber(values.distributionMinY, defaults.minY)
   const maxY = finiteNumber(values.distributionMaxY, defaults.maxY)
+  // 自定义坐标、单实例时“数量”输入框是禁用的，不在 FormData 里：按坐标行数（单实例为 1）计。
+  const points = String(values.distributionPoints || '').trim()
   const population = populationFromValues(
-    values.distributionCount,
+    mode === 'manual' ? points.split(/\r?\n/).filter((line) => line.trim()).length : mode === 'single' ? 1 : values.distributionCount,
     values.distributionDensity,
     distributionArea({ minX, maxX, minY, maxY }),
     basis
@@ -4166,7 +4284,7 @@ function distributionFromForm(form, options = {}) {
     offsetX: finiteNumber(values.distributionOffsetX, defaults.offsetX),
     offsetY: finiteNumber(values.distributionOffsetY, defaults.offsetY),
     offsetZ: finiteNumber(values.distributionOffsetZ, defaults.offsetZ),
-    points: String(values.distributionPoints || '').trim()
+    points
   }
 }
 
@@ -4377,6 +4495,7 @@ function optionList(items, newLabel, selected = '__new__') {
 // 材质/预设对话框（#materialForm）的字段读写小工具：按 name 取输入框，值非空时才写入。
 function formField(name) { return document.querySelector("#materialForm [name=\"" + name + "\"]") }
 
+// 仅在目标控件和输入值都存在时更新表单，保留数值零。
 function setFormField(name, value) {
   const input = formField(name)
   if (input && value !== undefined && value !== null) input.value = value
@@ -4421,6 +4540,9 @@ function materialMatchesObjectType(material, objectType) {
 
 // 作用：生成对话框中带标签的数值输入框 HTML（供物化属性等表单拼装使用）。
 function physicalInput(label, name, value, step = 'any') {
+  if (['paramSMC', 'soilSMC', 'soilSatwater'].includes(name)) {
+    return `<label class="dialog-field"><span>${escapeHtml(label)} (m³/m³)</span><input class="input" name="${name}" type="number" min="0" max="1" step="any" value="${escapeHtml(value)}"></label>`
+  }
   return `<label class="dialog-field"><span>${escapeHtml(label)}</span><input class="input" name="${name}" type="number" step="${step}" value="${escapeHtml(value)}"></label>`
 }
 
@@ -4429,7 +4551,7 @@ function physicalInput(label, name, value, step = 'any') {
 // 金属/车辆/船体 1.11）；convectiveScale 是乘在 DOE-2 h_c 上的附加倍率（缺省 1）。
 function exchangeFields(defaults = {}) {
   const byCategory = FORMULA_DEFAULTS.roughnessByCategory
-  return `${physicalInput('DOE-2 粗糙度系数 R_f（0 = 按类别）', 'roughnessMultiplier', defaults.roughnessMultiplier ?? FORMULA_DEFAULTS.roughnessMultiplier, 0.01)}${physicalInput('对流换热倍率（乘在 DOE-2 h 上）', 'exchangeConvectiveScale', defaults.convectiveScale ?? 1, 0.1)}<div class="notice" style="grid-column:1 / -1">外表面对流换热按 DOE-2：h = h_n + R_f·(√(h_n² + (a·V^b)²) − h_n)，h_n 为 TARP 自然对流（随表面−气温差与倾角），V 为面心高度局地风（船/车为相对风，城市墙为街谷风、屋面为屋顶风）。R_f 取 0 时按类别：一般/混凝土 ${byCategory.general}、玻璃/光伏 ${byCategory.glass.toFixed(2)}、金属/车辆/船体 ${byCategory.metal}；粗糙砖 1.67、光滑涂层 1.13 可手工填写。对流换热倍率是在 DOE-2 结果上再乘的系数（缺省 1）。原经验式 5.8 + 4.1√U、8.3 + 4.1U 已删除（2026-12-08 公式统一）。地面、路面不用此式（对数律 + kB⁻¹）。</div>`
+  return `${physicalInput('DOE-2 粗糙度系数 R_f（0 = 按类别）', 'roughnessMultiplier', defaults.roughnessMultiplier ?? FORMULA_DEFAULTS.roughnessMultiplier, 0.01)}${physicalInput('对流换热倍率（乘在 DOE-2 h 上）', 'exchangeConvectiveScale', defaults.convectiveScale ?? 1, 0.1)}<div class="notice" style="grid-column:1 / -1">外表面对流换热按 DOE-2：h = h_n + R_f·(√(h_n² + (a·V^b)²) − h_n)，h_n 为 TARP 自然对流（随表面−气温差与倾角），V 为面心高度局地风（船/车为相对风，城市墙为街谷风、屋面为屋顶风）。R_f 取 0 时按类别：一般/混凝土 ${byCategory.general}、玻璃/光伏 ${byCategory.glass.toFixed(2)}、金属/车辆/船体 ${byCategory.metal}；粗糙砖 1.67、光滑涂层 1.13 可手工填写。对流换热倍率是在 DOE-2 结果上再乘的系数（缺省 1）。地面、路面不用此式（对数律 + kB⁻¹）。</div>`
 }
 
 // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤材质的表面阻抗方法与热物性方法选项。
@@ -4439,7 +4561,7 @@ function exchangeFields(defaults = {}) {
 function soilMethodFields(defaults = {}) {
   const resistance = defaults.soilResistanceMethod ?? methodDefault('soilResistanceMethod')
   const thermal = defaults.soilThermalMethod ?? methodDefault('soilThermalMethod')
-  return `<label class="dialog-field"><span>土壤表面阻抗方法</span><select class="select" name="soilResistanceMethod">${methodOptionsHtml('soilResistanceMethod', resistance)}</select></label><label class="dialog-field"><span>土壤热物性方法</span><select class="select" name="soilThermalMethod">${methodOptionsHtml('soilThermalMethod', thermal)}</select></label><div class="notice" style="grid-column:1 / -1">表面阻力 rss 仅在阻抗方法为“常数”时使用；导热率 λ、比热容 cs、密度 rhos 仅在热物性方法为“常数”时使用。推荐按 Sellers 1992 rss = exp(8.206 − 4.255·SMC/饱和含水量) 与 Johansen 热物性随含水量计算，饱和含水量 θs 须填写（STREAM / FacetEB / VoxelEB 同一公式）。凝露时潜热绕过 rss，不再有“含水量 < 0.03 时蒸发为 0”的截断。</div>`
+  return `<label class="dialog-field"><span>土壤表面阻抗方法</span><select class="select" name="soilResistanceMethod">${methodOptionsHtml('soilResistanceMethod', resistance)}</select></label><label class="dialog-field"><span>土壤热物性方法</span><select class="select" name="soilThermalMethod">${methodOptionsHtml('soilThermalMethod', thermal)}</select></label><div class="notice" style="grid-column:1 / -1">表面阻力 rss 仅在阻抗方法为“常数”时使用；导热率 λ、比热容 cs、密度 rhos 仅在热物性方法为“常数”时使用。推荐按 Sellers 1992 rss = exp(8.206 − 4.255·SMC/饱和含水量) 与 Johansen 热物性随含水量计算，饱和含水量 θs 须填写（STREAM / FacetEB / VoxelEB 同一公式）。凝露时潜热不经过 rss。</div>`
 }
 
 // VoxelEB 普通建筑与 FacetEB 共用墙体参数；船体另用 shipFields 中的开关。
@@ -4449,12 +4571,13 @@ function wallModeFields(defaults = {}, type) {
   const voxelBuilding = state.mode === 'eVoxelEB' && type === 'Building'
   const title = voxelBuilding ? '墙体模式（VoxelEB 建筑体元）' : '墙体模式（FacetEB 对象面元）'
   const shell = voxelBuilding ? '普通固体（不与室内换热）' : '薄壳（两面室外，旧算法）'
-  return `<label class="dialog-field"><span>${title}</span><select class="select" name="wallMode"><option value="shell" ${wall ? '' : 'selected'}>${shell}</option><option value="wall" ${wall ? 'selected' : ''}>墙体/屋顶（厚度导热 + 恒温室内）</option></select></label>${physicalInput('墙体厚度（m，无构造层时使用）', 'wallThickness', defaults.thickness ?? 0.2, 0.01)}${physicalInput('室内温度（℃）', 'indoorTemperature', defaults.indoorTemperature ?? 22, 0.1)}<input type="hidden" name="indoorHeatTransferCoefficient" value="${escapeHtml(defaults.indoorHeatTransferCoefficient ?? SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient)}"><label class="dialog-field" style="grid-column:1 / -1"><span>构造层（由外到内，每行：厚度 m, λ W·m⁻¹·K⁻¹, ρ kg·m⁻³, cp J·kg⁻¹·K⁻¹；最多 6 层；留空 = 用上面的厚度与 λ/ρ/cs 单层均质）</span><textarea class="input" name="wallLayers" rows="3">${escapeHtml(wallLayersText(defaults.layers))}</textarea></label>`
+  return `<label class="dialog-field"><span>${title}</span><select class="select" name="wallMode"><option value="shell" ${wall ? '' : 'selected'}>${shell}</option><option value="wall" ${wall ? 'selected' : ''}>墙体/屋顶（厚度导热 + 恒温室内）</option></select></label>${physicalInput('墙体厚度（m，无构造层时使用）', 'wallThickness', defaults.thickness ?? SCENE_FALLBACKS.wallThickness, 0.01)}${physicalInput('室内温度（℃）', 'indoorTemperature', defaults.indoorTemperature ?? wallIndoorFallback(type), 0.1)}<input type="hidden" name="indoorHeatTransferCoefficient" value="${escapeHtml(defaults.indoorHeatTransferCoefficient ?? SCENE_FALLBACKS.wallIndoorHeatTransferCoefficient)}"><label class="dialog-field" style="grid-column:1 / -1"><span>构造层（由外到内，每行：厚度 m, λ W·m⁻¹·K⁻¹, ρ kg·m⁻³, cp J·kg⁻¹·K⁻¹；最多 6 层；留空 = 用上面的厚度与 λ/ρ/cs 单层均质）</span><textarea class="input" name="wallLayers" rows="3">${escapeHtml(wallLayersText(defaults.layers))}</textarea></label>`
 }
 
 // FacetEB ship hull options (Ship materials): relative wind and waterline contact.
 function shipFields(defaults = {}) {
   const fromWater = defaults.waterlineSource === 'water' && !shipValueGiven(defaults.waterlineHeight)
+  // 把开关状态渲染成带字段名的二选一下拉框。
   const yesNo = (name, label, on) => `<label class="dialog-field"><span>${label}</span><select class="select" name="${name}"><option value="0" ${on ? '' : 'selected'}>关闭</option><option value="1" ${on ? 'selected' : ''}>开启</option></select></label>`
   return `<div class="notice">VoxelEB 船体体元读取航速、航向/风来向、固定水线高度与水侧换热系数（水温取场景水体体元平均，不反馈水温）、内热源面功率，以及“船体按钢板墙体计算”开关打开时的墙体厚度/构造层（折算为一块等效均质板）与室内温度/换热系数；水面吃水、水温、遮蔽、反馈与内热源总功率仅 FacetEB 生效。</div>${physicalInput('航速（m/s；0 = 停泊）。无航向/风向时相对风 √(u²+v²)，有则 |u风−v船|', 'shipSpeed', defaults.speed ?? 0, 0.1)}${physicalInput('航向（°，船首朝向，罗经方位：北 0°顺时针；与风向同时给出，留空 = 按垂直取模）', 'shipHeading', defaults.heading ?? '', 1)}${physicalInput('风来向（°，风吹来的方向，罗经方位：北 0°顺时针；留空同上）', 'shipWindDirection', defaults.windDirection ?? '', 1)}${physicalInput('水线高度（m，世界高度；留空 = 不计水线，或用下面的水面吃水）', 'shipWaterlineHeight', defaults.waterlineHeight ?? '', 0.01)}<label class="dialog-field"><span>水线来源（水线高度留空时）</span><select class="select" name="shipWaterlineSource"><option value="height" ${fromWater ? '' : 'selected'}>固定高度（上面的水线高度）</option><option value="water" ${fromWater ? 'selected' : ''}>场景水面（真实吃水，按面元浸湿比例）</option></select></label>${physicalInput('水面吃水偏移（m，正值抬高水线）', 'shipWaterlineOffset', defaults.waterlineOffset ?? 0, 0.01)}${physicalInput('水侧换热系数（W·m⁻²·K⁻¹）', 'shipWaterHeatTransferCoefficient', defaults.waterHeatTransferCoefficient ?? 500, 1)}${physicalInput('水温（℃，留空 = 场景水体平均温度，无水体时首节点气温）', 'shipWaterTemperature', defaults.waterTemperature ?? '', 0.1)}${yesNo('shipWaterShielding', '水线下面元遮蔽（不接收短波/长波）', defaults.waterShielding)}${yesNo('shipWaterFeedback', '船体热量反馈场景水温（需场景水体，不能同时给固定水温）', defaults.waterFeedback)}${yesNo('shipVoxelWall', 'VoxelEB：船体按钢板墙体计算（需墙体模式 = 墙体；关闭 = 半无限固体，旧工程缺省）', defaults.voxelWall)}${physicalInput('内热源面功率（W·m⁻²，面元面积均摊；缺省 0）', 'shipInternalHeatFlux', defaults.internalHeatFlux ?? 0, 1)}${physicalInput('内热源总功率（W，按该网格组面元面积均摊；烟囱/机舱请单独建物化；缺省 0）', 'shipInternalHeatPower', defaults.internalHeatPower ?? 0, 100)}`
 }
@@ -4465,6 +4588,7 @@ function vehicleFields(defaults = {}) {
   if (state.mode !== 'eFacetEB') return ''
   const c = defaults.cabin || {}
   const part = defaults.vehiclePart || ''
+  // 根据当前参数值生成复选框的选中属性。
   const checked = (value) => (value ? 'checked' : '')
   return `<label class="dialog-field"><span>车辆部件（FacetEB）</span><select class="select" name="vehiclePart"><option value="" ${part ? '' : 'selected'}>不参与座舱（旧算法）</option><option value="body" ${part === 'body' ? 'selected' : ''}>车身（钢板，携带座舱参数）</option><option value="glass" ${part === 'glass' ? 'selected' : ''}>车窗玻璃（透射太阳进座舱）</option><option value="underbody" ${part === 'underbody' ? 'selected' : ''}>底盘/轮胎/灯具（薄壳，发动机热源）</option><option value="hood" ${part === 'hood' ? 'selected' : ''}>引擎盖（内侧 = 发动机舱空气，需发动机模型）</option></select></label>`
     + `<label class="dialog-field"><span>启用座舱（仅车身部件）</span><input name="cabinEnabled" type="checkbox" value="1" ${checked(c.enabled)}></label>`
@@ -4498,7 +4622,9 @@ function renderVehicleParams() {
   const visible = !!state.pendingObject && state.mode === 'eFacetEB' && $('#materialObjectType').value === 'Vehicle'
   section.hidden = !visible
   if (!visible || $('#vehicleParamFields').dataset.built === '1') return
+  // 根据候选值和当前值构造带标签的下拉框。
   const select = (name, label, options, selected) => `<label class="dialog-field"><span>${label}</span><select class="select" name="${name}">${options.map(([value, text]) => `<option value="${value}" ${value === selected ? 'selected' : ''}>${text}</option>`).join('')}</select></label>`
+  // 将布尔参数渲染为值为1的复选框。
   const check = (name, label, on) => `<label class="dialog-field"><span>${label}</span><input name="${name}" type="checkbox" value="1" ${on ? 'checked' : ''}></label>`
   $('#vehicleParamFields').innerHTML = check('vpAutoBind', '自动绑定材料族（按网格组名；关闭 = 沿用下表默认）', true)
     + select('vpCarType', '车型 / 座舱容积', Object.entries(VEHICLE_CAR_TYPES).map(([id, entry]) => [id, entry.label]), 'sedan')
@@ -4517,6 +4643,7 @@ function renderVehicleParams() {
 }
 // 作用：读取自动绑定所需的车漆颜色（缺省 white）与是否隔热膜；values 为空时直接读表单。
 function vehicleBindingOptions(values = null) {
+  // 优先读取提交时的表单快照，否则从当前参数控件取值。
   const read = (name) => (values ? values[name] : document.querySelector(`#vehicleParamFields [name="${name}"]`)?.value)
   return { paint: read('vpPaint') || 'white', film: read('vpFilm') === 'insulated' }
 }
@@ -4524,6 +4651,7 @@ function vehicleBindingOptions(values = null) {
 // 表单项为空或非数值时取括号内的缺省（发动机 15000 W、空调 3500 W/24 ℃ 等）。
 // Body material of a new vehicle object: the vehicle_material preset with the cabin parameters of the form.
 function vehicleBodyMaterial(values, name) {
+  // 空白和非有限输入使用缺省值，避免空串被转换成零。
   const n = (key, fallback) => (String(values[key] ?? '').trim() !== '' && Number.isFinite(Number(values[key])) ? Number(values[key]) : fallback)
   const given = String(values.vpHeading ?? '').trim() !== '' && String(values.vpWindDirection ?? '').trim() !== ''
   return createVehicleBodyMaterial(name, { occupants: Math.max(0, Math.min(8, Math.round(n('vpOccupants', 0)))),
@@ -4544,8 +4672,10 @@ function ensureVehiclePresets() {
 // parameters (capacity, hA, radiating area, block/bay capacities) travel in a hidden JSON and keep their values.
 function vehiclePartsFields(c = {}) {
   const it = c.interior, en = c.engine
+  // 将开关状态转为复选框的选中属性。
   const checked = (value) => (value ? 'checked' : '')
   const hidden = escapeHtml(JSON.stringify({ interior: it || null, engine: en || null }))
+  // 车厢节点未指定份额时回退到对应节点的预设值。
   const share = (id) => it?.[id]?.share ?? vehicleInteriorDefaults()[id].share
   return `<input type="hidden" name="cabinPartsJson" value="${hidden}">`
     + `<label class="dialog-field"><span>内饰分节点（仪表台/座椅/方向盘/内衬，关闭 = 单一集总内饰）</span><input name="cabinInteriorNodes" type="checkbox" value="1" ${checked(it?.enabled)}></label>`
@@ -4567,7 +4697,7 @@ function wallLayersText(layers) {
 }
 
 // 作用：解析墙体构造层文本：以换行或分号分行，每行 “厚度, λ, ρ, cp”（空白或逗号分隔，含全角逗号），
-// 由外到内；本函数不校验数值有效性，层数上限与合法性由调用方/引擎处理（待核对）。
+// 按输入次序保留各层，仅取前四个分量；此处不限制层数，也不拒绝缺项或 NaN。
 function parseWallLayers(text) {
   return String(text || '').split(/[\n;]+/).map((row) => row.trim()).filter(Boolean).map((row) => {
     const [thickness, lambda, rho, cp] = row.split(/[\s,，]+/).filter(Boolean).map(Number)
@@ -4578,6 +4708,7 @@ function parseWallLayers(text) {
 // FacetEB water start temperature (absent = first-node air temperature, the old behaviour).
 function waterInitialFields(defaults = {}) {
   const mode = defaults.initialTemperatureMode || 'firstAir'
+  // 生成模式选项并标明当前使用的模式。
   const option = (value, label) => `<option value="${value}" ${mode === value ? 'selected' : ''}>${label}</option>`
   return `<label class="dialog-field"><span>初始水温（FacetEB）</span><select class="select" name="waterInitialMode">${option('firstAir', '首节点气温（旧行为）')}${option('dailyMeanAir', '起始 24 h 平均气温')}${option('fixed', '指定温度')}</select></label>${physicalInput('指定初始水温（℃）', 'waterInitialTemperature', defaults.initialTemperature ?? 20, 0.1)}`
 }
@@ -4696,6 +4827,7 @@ function imagePalette(fileName) {
         .map(([key, count]) => ({ color: `#${key.toString(16).padStart(6, '0')}`, share: count / total }))
       resolve(colors)
     }
+    // 将图像加载失败转为可由预览流程捕获的异常。
     image.onerror = () => reject(new Error('图像加载失败'))
     image.src = api.projectImageUrl(fileName)
   })
@@ -4710,7 +4842,7 @@ const classTextureRequests = new WeakMap()
 // 作用：为所选分类图像生成“颜色 → 光谱”绑定行（每种主要颜色一个下拉框）。
 // 步骤 1：收集已有绑定（先取界面里的，没有则取 data-classes 里保存的）。
 // 步骤 2：读取调色板期间以隐藏域保留绑定，使表单仍可提交（仅当属于同一图像）。
-// 步骤 3：调色板返回后重绘；候选光谱排除自身和已启用分类纹理的光谱，推测为避免循环引用（待核对）。
+// 步骤 3：调色板返回后重绘；候选光谱排除自身和已启用分类纹理的光谱，不提供嵌套分类。
 async function renderClassTextureRows(root, currentSpectrumName) {
   const container = root?.querySelector('.class-texture-rows')
   const select = root?.querySelector('[name="classTextureFileName"]')
@@ -4731,6 +4863,7 @@ async function renderClassTextureRows(root, currentSpectrumName) {
     ? saved.map((entry) => `<input type="hidden" name="classColor" value="${escapeHtml(entry.color)}"><input type="hidden" name="classSpectral" value="${escapeHtml(entry.spectralName)}">`).join('')
     : ''
   container.innerHTML = `<div class="notice">正在读取图像颜色…</div>${pending}`
+  // 同时核对容器请求标记和选中文件，防止旧纹理覆盖新预览。
   const isCurrent = () => classTextureRequests.get(container) === request && select.value === requestedFile
   try {
     const palette = await imagePalette(requestedFile)
@@ -4779,6 +4912,7 @@ function bindTextureImport(root, inputSelector, selectName, enabledName, afterIm
 function bindSurfaceTextureFields(rootSelector, currentSpectrumName) {
   const root = $(rootSelector)
   if (!root) return
+  // 按当前光谱名称重建分类纹理设置行。
   const refresh = () => renderClassTextureRows(root, currentSpectrumName)
   root.querySelector('[name="classTextureFileName"]')?.addEventListener('change', refresh)
   bindTextureImport(root, '.class-texture-file', 'classTextureFileName', 'classTextureEnabled', refresh)
@@ -4864,6 +4998,7 @@ function bindSpectrumFileInput(prefix, rootSelector) {
   })
 }
 
+// 按LIBERTY参数表生成光谱模型输入和热红外独立设置说明。
 function libertyParameterFields(params = {}) {
   const fields = LIBERTY_FIELDS.map(({ key, label, value, min, max, exclusiveMin }) => field(label,
     `<input class="input" name="param${key}" type="number" step="any" min="${exclusiveMin ? Number.MIN_VALUE : min}"${max === undefined ? '' : ` max="${max}"`} value="${escapeHtml(params[key] ?? value)}" required>`)).join('')
@@ -4873,7 +5008,7 @@ function libertyParameterFields(params = {}) {
 // 作用：按光谱模型 #spectralModel 生成相应的参数输入区（#modelParameterFields）。
 // 模型：Prospect（叶片光学模型：Cab、Cw、Cdm、Cs、N）、BSM（土壤光谱模型：SMC、亮度、纬度/经度参数、
 // 湿端 TIR 反射率，留空自动）、file（导入 TXT 波谱）、其余为按传感器波段手填的自定义模型。
-// 说明：各参数的缺省值写在输入框 value 中（如 Cab 40、N 1.5、SMC 25）；物理含义与单位待核对。
+// 缺省参数随所选光谱模型写入对应输入框，模型切换时重建该组字段。
 function renderModelParameters(fileName = '') {
   const model = $('#spectralModel').value
   if (model === 'Prospect') {
@@ -4881,7 +5016,7 @@ function renderModelParameters(fileName = '') {
   } else if (model === 'Liberty') {
     $('#modelParameterFields').innerHTML = libertyParameterFields()
   } else if (model === 'BSM') {
-    $('#modelParameterFields').innerHTML = `${field('SMC', '<input class="input" name="paramSMC" type="number" step="0.1" value="25">')}${field('亮度', `<input class="input" name="paramBSMBrightness" type="number" step="0.05" value="${SCENE_FALLBACKS.soilBrightness}">`)}${field('纬度参数', '<input class="input" name="paramBSMlat" type="number" step="0.1" value="25">')}${field('经度参数', '<input class="input" name="paramBSMlon" type="number" step="0.1" value="45">')}${field('湿端 TIR 反射率', '<input class="input" name="refTirWet" type="number" step="0.005" min="0" max="1" placeholder="留空自动">')}`
+    $('#modelParameterFields').innerHTML = `${field('SMC (m³/m³)', `<input class="input" name="paramSMC" type="number" step="any" min="0" max="1" value="${SCENE_FALLBACKS.soilMoistureFraction}">`)}${field('亮度', `<input class="input" name="paramBSMBrightness" type="number" step="0.05" value="${SCENE_FALLBACKS.soilBrightness}">`)}${field('纬度参数', '<input class="input" name="paramBSMlat" type="number" step="0.1" value="25">')}${field('经度参数', '<input class="input" name="paramBSMlon" type="number" step="0.1" value="45">')}${field('湿端 TIR 反射率', '<input class="input" name="refTirWet" type="number" step="0.005" min="0" max="1" placeholder="留空自动">')}`
   } else if (model === 'file') {
     $('#modelParameterFields').innerHTML = spectrumFileImportFields('material', fileName)
     bindSpectrumFileInput('material', '#materialForm')
@@ -4996,7 +5131,7 @@ function renderPhysicalParameters() {
   } else if (type === 'Vegetation') {
     $('#physicalParameterFields').innerHTML = [
       physicalInput('Vcmax', 'bioVcmax', defaults.Vcmax, 0.1), physicalInput('气孔斜率 m', 'bioM', defaults.m, 0.1),
-      physicalInput('Ball-Berry 截距', 'bioBallBerry', defaults.BallBerry, 0.001), physicalInput('光合类型', 'bioType', defaults.Type, 1),
+      physicalInput('最小气孔导度 g0', 'bioBallBerry', defaults.BallBerry, 0.001), physicalInput('光合类型', 'bioType', defaults.Type, 1),
       physicalInput('kV', 'bioKV', defaults.kV, 0.0001), physicalInput('暗呼吸系数', 'bioRdparam', defaults.Rdparam, 0.001),
       `<label class="dialog-field"><span>温度响应参数</span><input class="input" name="bioTparam" value="${escapeHtml(defaults.Tparam)}"></label>`,
       physicalInput('年均温', 'bioTyear', defaults.Tyear, 0.1), physicalInput('beta', 'bioBeta', defaults.beta, 0.001),
@@ -5185,7 +5320,7 @@ function chaosTriangleCount(values) {
 
 // 作用：估算 surface/water 模式的三角形数（用于预览与上限提示）。
 // 公式随形状与 detail 变化：立方体 12·detail²（水面 2·detail²），
-// 椭球 16·detail·(4·detail−1)（水面 max(16, 16·detail)）；系数的网格划分依据（待核对）。
+// 椭球 16·detail·(4·detail−1)；非矩形水面取 max(16, 16·detail)。
 function surfaceTriangleCount(values) {
   if (values.mode === 'water') return values.shape === 'cube'
     ? 2 * values.detail * values.detail
@@ -5255,7 +5390,7 @@ function showGeometryDialog() {
 // 作用：给火焰/雾的参与介质对话框填缺省值。雾：包络取整个场景（X/Y 取场景尺寸，
 // 高度取 max(5, 场景高度)），消光 0.08、单次散射反照率 0.95、不对称因子 0.85、温度 288 K；
 // 火焰：25×25×10 的椭球，消光 1.2、反照率 0.72、不对称因子 0.55、温度 1100 K。
-// 介质中心位于场景水平中心，底部高度 0；消光系数单位按 m⁻¹ 理解（待核对）。
+// 介质中心位于场景水平中心，底部高度为 0；消光系数以 m⁻¹ 输入。
 function setMediumDefaults(kind) {
   const form = $('#geometryForm')
   const fog = kind === 'fog'
@@ -5308,6 +5443,7 @@ function showMediumDialog(kind = 'fire') {
   setTimeout(() => form.elements.geometryName.focus(), 0)
 }
 
+// 隐藏几何对话框，不触发几何生成。
 function hideGeometryDialog() {
   $('#geometryDialog').hidden = true
 }
@@ -5380,11 +5516,13 @@ function waterSurfaceObj(values) {
   return `${lines.join('\n')}\n`
 }
 
+// 归一化三维向量，零长度输入仍返回零向量。
 function normalizeVector([x, y, z]) {
   const length = Math.hypot(x, y, z) || 1
   return [x / length, y / length, z / length]
 }
 
+// 计算三维向量叉积，供几何方向和法线构造使用。
 function crossVector(a, b) {
   return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
@@ -5601,7 +5739,7 @@ async function generateGeometryObject(event) {
     hideGeometryDialog()
     state.panel = 'objects'
     state.selectedObjectIndex = state.config.objects.items.length - 1
-    $$('.tree-item').forEach((button) => button.classList.toggle('active', button.dataset.panel === 'objects'))
+    markActivePanel('objects')
     refreshFromState(false)
     await loadActualScene(state.config)
     renderInspector()
@@ -5657,11 +5795,13 @@ const optionalFormNumber = (value) => {
   const text = String(value ?? '').trim()
   return text === '' ? NaN : Number(text)
 }
+// 复用可选数值解析，对缺失或无效的必填项填入备用值。
 const requiredFormNumber = (value, fallback) => {
   const parsed = optionalFormNumber(value)
   return Number.isFinite(parsed) ? parsed : fallback
 }
 
+// 按物化类型转换表单字段，组装材质名称、类型及参数对象。
 function physicalFromForm(values, type) {
   let params
   const numOpt = optionalFormNumber
@@ -5708,7 +5848,7 @@ function physicalFromForm(values, type) {
   } else {
     params = {
       rss: numOpt(values.soilRss), cs: numOpt(values.soilCs), rhos: numOpt(values.soilRhos),
-      lambdas: numOpt(values.soilLambdas), Tsoil: numOpt(values.soilTsoil), SMC: numOpt(values.soilSMC), Satwater: numOpt(values.soilSatwater)
+      lambdas: numOpt(values.soilLambdas), Tsoil: numOpt(values.soilTsoil), SMC: soilVolumeFraction(values.soilSMC, undefined), Satwater: soilVolumeFraction(values.soilSatwater, undefined, '饱和含水量')
     }
     // 2026-12-08 公式统一：土壤写阻抗 / 热物性方法（sellers|constant、johansen|constant）；其余固体写 DOE-2 R_f 与附加对流倍率。
     // 2026-12-09 方法选项（决定 #8–#10）：键名 soilResistanceMethod / soilThermalMethod；不再写逐材质 method（统一为 control.soilHeatMethod）。
@@ -5728,6 +5868,7 @@ function physicalFromForm(values, type) {
     // 航向与风来向须同时给出才写入；开关量与内热源只在开启/非零时写入，其余沿用引擎缺省。
     if (type === 'Ship') {
       if (values.shipSpeed !== undefined) params.speed = Math.max(0, Number(values.shipSpeed) || 0)
+      // 判断可选参数是否有非空白输入，保留显式零值。
       const given = (key) => String(values[key] ?? '').trim() !== ''
       if (given('shipWaterlineHeight')) {
         params.waterlineHeight = Number(values.shipWaterlineHeight)
@@ -5755,7 +5896,9 @@ function physicalFromForm(values, type) {
     if (type === 'Vehicle' && values.vehiclePart !== undefined) {
       // Cabin / driving parameters of a Vehicle material (FacetEB only; absent fields keep the engine defaults).
       const on = (key) => values[key] === '1' || values[key] === 'on' || values[key] === true
+      // 检查用户是否填写该字段，空白文本不算有效输入。
       const given = (key) => String(values[key] ?? '').trim() !== ''
+      // 有输入且能转为有限数字时才采用表单值。
       const num = (key, fallback) => (given(key) && Number.isFinite(Number(values[key])) ? Number(values[key]) : fallback)
       if (values.vehiclePart) params.vehiclePart = values.vehiclePart
       if (values.vehiclePart === 'body') {
@@ -5807,6 +5950,7 @@ function presetSelect(label, id, name, options) {
   return `<label class="dialog-field"><span>${escapeHtml(label)}</span><select class="select" id="${id}" name="${name}">${options}</select></label>`
 }
 
+// 转义已有值后生成预设编辑框，并附加字段约束。
 function presetText(label, name, value, attrs = '') {
   return `<label class="dialog-field"><span>${escapeHtml(label)}</span><input class="input" name="${name}" value="${escapeHtml(value)}" ${attrs}></label>`
 }
@@ -5929,6 +6073,7 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
     // 作用：按结构类型与 LIDFa/LIDFb 判断叶倾角模式（canopyLeafAngleMode）；当引擎会由 LIDF
     // 推导投影系数 G 时，G 输入框设为只读并显示说明，输入变化时联动刷新。
     const updateCanopyGField = () => {
+      // 按参数名称查找当前预设表单的对应控件。
       const field = (name) => $(`#presetParameterFields [name="${name}"]`)
       const mode = canopyLeafAngleMode({ structureType: field('structureType')?.value, LIDFa: field('LIDFa')?.value, LIDFb: field('LIDFb')?.value })
       const gInput = field('G')
@@ -5947,7 +6092,7 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
   // （光伏/薄膜/木质按 energyModel 匹配，其余按 type 且无 energyModel 的预设），再叠加已有 item.params。
   const typeOptions = [['Building', '建筑表面'], ['Photovoltaic', '光伏板热电耦合'], ['Membrane', '篷布/织物薄膜（FacetEB）'], ['Vegetation', '植被生理生化'], ['Wood', '木质固体热平衡'], ['Soil', '土壤表面物化'], ['Water', '水体物性'], ['Ship', '船舶表面物化'], ['Vehicle', '载具物化（车身/玻璃/底盘，FacetEB 座舱）']].map(([value, label]) => `<option value="${value}" ${value === state.presetPhysicalType ? 'selected' : ''}>${label}</option>`).join('')
   const baseDefaults = createMaterialPresets().materials.find((entry) => state.presetPhysicalType === 'Photovoltaic' ? entry.energyModel === 'photovoltaic' : state.presetPhysicalType === 'Membrane' ? entry.energyModel === 'membrane' : state.presetPhysicalType === 'Wood' ? entry.energyModel === 'wood' : entry.type === state.presetPhysicalType && !entry.energyModel)?.params || {}
-  const defaults = { ...baseDefaults, ...(item?.params || {}) }
+  const defaults = { ...baseDefaults, ...buildingWallParams(item) }
   // An existing material keeps its own (possibly absent) fields whose engine
   // fallbacks differ from the new-material defaults, so editing it cannot
   // silently switch an old wall to the layered construction or an old water
@@ -5969,7 +6114,7 @@ function renderPresetParameterFields(spectralModel = 'custom', item = null) {
   } else if (state.presetPhysicalType === 'Vegetation') {
     parameters = [
       physicalInput('Vcmax', 'bioVcmax', defaults.Vcmax, 0.1), physicalInput('气孔斜率 m', 'bioM', defaults.m, 0.1),
-      physicalInput('Ball-Berry 截距', 'bioBallBerry', defaults.BallBerry, 0.001), physicalInput('光合类型', 'bioType', defaults.Type, 1),
+      physicalInput('最小气孔导度 g0', 'bioBallBerry', defaults.BallBerry, 0.001), physicalInput('光合类型', 'bioType', defaults.Type, 1),
       physicalInput('kV', 'bioKV', defaults.kV, 0.0001), physicalInput('暗呼吸系数', 'bioRdparam', defaults.Rdparam, 0.001),
       presetText('温度响应参数', 'bioTparam', defaults.Tparam), physicalInput('年均温', 'bioTyear', defaults.Tyear, 0.1),
       physicalInput('beta', 'bioBeta', defaults.beta, 0.001), physicalInput('NPQ 系数', 'bioKNPQs', defaults.kNPQs, 0.01),
@@ -6036,7 +6181,8 @@ function spectrumParamsFromValues(values, previous) {
   const params = finiteParams(previous)
   for (const key of SPECTRUM_MODEL_PARAMS) {
     const raw = String(values[`param${key}`] ?? '').trim()
-    if (raw !== '' && Number.isFinite(Number(raw))) params[key] = Number(raw)
+    if (key === 'SMC' && raw !== '') params[key] = soilVolumeFraction(raw, undefined)
+    else if (raw !== '' && Number.isFinite(Number(raw))) params[key] = Number(raw)
   }
   return params
 }
@@ -6210,13 +6356,14 @@ async function saveImportedObject(event) {
     // 只有某行选了“新建”时新预设才写入工程，此时才提示缺省回落（避免对未使用的字段误报）。
     const usesNewSpectrum = $$('.mesh-spectrum').some((select) => select.value === '__new__')
     const usesNewThermal = $$('.mesh-thermal').some((select) => select.value === '__new__')
+    // 解析数值字段，不能采用输入时使用回退值并按需记录警告。
     const formNumberOrDefault = (key, label, fallback, used) => {
       const parsed = optionalFormNumber(values[key])
       if (Number.isFinite(parsed)) return parsed
       if (used) addLog(`${label}为空或无效，已按缺省值 ${fallback} 写入`, 'warning')
       return fallback
     }
-    const spectrum = { name: values.spectralName, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance, refTir: formNumberOrDefault('refTir', '热红外反射率', existingSpectrum?.refTir ?? tirReflectanceFallback(values.spectralModel), usesNewSpectrum), refTirWet: optionalTirReflectance(values.refTirWet), tauTir: formNumberOrDefault('tauTir', '热红外透射率', existingSpectrum?.tauTir ?? SCENE_FALLBACKS.tirTransmittance, usesNewSpectrum), openness: Number(values.openness) || 0, previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, existingSpectrum?.specular), params: values.spectralModel === 'Liberty' ? spectrumParamsFromValues(values) : { Cab: values.paramCab, Cw: values.paramCw, Cdm: values.paramCdm, Cs: values.paramCs, N: values.paramN, SMC: values.paramSMC, BSMBrightness: values.paramBSMBrightness, BSMlat: values.paramBSMlat, BSMlon: values.paramBSMlon } }
+    const spectrum = { name: values.spectralName, model: values.spectralModel, fileName: values.fileName || '', reflectance: values.reflectance, transmittance: values.transmittance, refTir: formNumberOrDefault('refTir', '热红外反射率', existingSpectrum?.refTir ?? tirReflectanceFallback(values.spectralModel), usesNewSpectrum), refTirWet: optionalTirReflectance(values.refTirWet), tauTir: formNumberOrDefault('tauTir', '热红外透射率', existingSpectrum?.tauTir ?? SCENE_FALLBACKS.tirTransmittance, usesNewSpectrum), openness: Number(values.openness) || 0, previewTexture: previewTextureFromValues(values), physicalTexture: physicalTextureFromValues(values), specular: specularParametersFromValues(values, existingSpectrum?.specular), params: values.spectralModel === 'Liberty' ? spectrumParamsFromValues(values) : { Cab: values.paramCab, Cw: values.paramCw, Cdm: values.paramCdm, Cs: values.paramCs, N: values.paramN, SMC: soilVolumeFraction(values.paramSMC, undefined), BSMBrightness: values.paramBSMBrightness, BSMlat: values.paramBSMlat, BSMlon: values.paramBSMlon } }
     const thermal = { name: values.thermalName, sunlitTemperature: formNumberOrDefault('sunlitTemperature', '光照面温度', existingThermal?.sunlitTemperature ?? 305, usesNewThermal), shadedTemperature: formNumberOrDefault('shadedTemperature', '阴影面温度', existingThermal?.shadedTemperature ?? 295, usesNewThermal) }
     const spectralSelections = $$('.mesh-spectrum'), thermalSelections = $$('.mesh-thermal')
     const physicalSelections = $$('.mesh-physical'), canopySelections = $$('.mesh-canopy')
@@ -6281,7 +6428,7 @@ async function saveImportedObject(event) {
     disposeObject(pending.object); state.pendingObject = null
     hideMaterialDialog(false); refreshFromState(false); await loadActualScene(state.config)
     state.panel = 'objects'; state.selectedObjectIndex = itemIndex
-    $$('.tree-item').forEach((button) => button.classList.toggle('active', button.dataset.panel === 'objects'))
+    markActivePanel('objects')
     renderInspector(); await showObjectDialog(itemIndex)
     addLog(`OBJ 属性已加入工程：${imported.path}`, 'success'); toast('OBJ 属性配置完成', `${item.name} · 请继续设置实例分布`)
   } catch (error) {
@@ -6488,14 +6635,33 @@ function updateDistributionFormState(form) {
     distribution.density = finiteNumber(form.elements.distributionDensity.value, distribution.density)
     distribution.densityUnit = 'hectare'
     const count = distributionTargetCount(distribution)
-    const areaHectares = distributionArea(distribution) / SQUARE_METERS_PER_HECTARE
-    detail = `${mode === 'grid' ? '规则网格' : '纯随机'} · ${areaHectares.toFixed(2)} 公顷 × ${distribution.density} 个/公顷 · 将生成 ${count} 个实例`
+    const area = distributionArea(distribution)
+    // 小场景（不足 0.1 公顷）用平方米显示，否则会成为“0.00 公顷”。
+    const areaLabel = area < SQUARE_METERS_PER_HECTARE / 10 ? `${Number(area.toFixed(1))} m²` : `${(area / SQUARE_METERS_PER_HECTARE).toFixed(2)} 公顷`
+    detail = `${mode === 'grid' ? '规则网格' : '纯随机'} · ${areaLabel} × ${distribution.density} 个/公顷 · 将生成 ${count} 个实例`
   }
-  $('#objectDistributionStatus').textContent = `${detail}；保存后覆盖该 OBJ 自己的位置文件。`
+  $('#objectDistributionStatus').textContent = distributionUnchanged(form)
+    ? `${detail}；分布未改动，保存时保留现有位置文件。` : `${detail}；保存后覆盖该 OBJ 自己的位置文件。`
 }
 
-// 作用：打开第 index 个对象的“实例分布与移动”对话框。若对象没有 distribution 但有位置文件，
-// 则读取该文本作为手动坐标；回填分布表单与移动表单。
+// 打开对话框时的分布表单快照；位置文件不可读时为空，保存时重新生成。
+let distributionBaseline = ''
+// 判断分布表单自打开以来是否改动过：未改动时保存不能重排实例（位置文件可能带逐株缩放与旋转）。
+const distributionUnchanged = (form) => Boolean(distributionBaseline) && JSON.stringify(distributionFromForm(form)) === distributionBaseline
+
+// 判断配置里的分布是否与位置文件一致：随机与规则网格比较数量，自定义坐标逐点比较位置（容差 1e-6 m）。
+function distributionMatchesFile(distribution, points, defined) {
+  if (!defined) return false
+  if (['random', 'grid'].includes(distribution.mode)) return distributionTargetCount(distribution) === points.length
+  if (distribution.mode !== 'manual') return true
+  if (!String(distribution.points || '').trim()) return false
+  const expected = generateDistribution(distribution)
+  return expected.length === points.length && expected.every((point, index) =>
+    ['x', 'y', 'z', 'scale', 'rotation'].every((key) => Math.abs(point[key] - points[index][key]) <= 1e-6))
+}
+
+// 作用：打开第 index 个对象的“实例分布与移动”对话框。位置文件是实际使用的实例表：对象没有 distribution，
+// 或 distribution 的数量、自定义坐标与位置文件不一致时，以位置文件为准按自定义坐标显示；回填分布表单与移动表单。
 async function showObjectDialog(index) {
   const item = state.config?.objects?.items?.[index]
   if (!item) return
@@ -6506,16 +6672,28 @@ async function showObjectDialog(index) {
   form.elements.objectType.value = objectClassification(item)
   form.elements.objectPath.value = item.fileName || ''
   let distribution = item.distribution
-  if (!distribution && item.positionFile) {
+  let positionsRead = false
+  if (item.positionFile) {
     try {
       const result = await api.readText(item.positionFile)
-      distribution = { ...defaultDistribution(item), mode: 'manual', points: result.content.trim() }
+      const points = parseDistributionPointsText(result.content)
+      positionsRead = true
+      if (!distributionMatchesFile({ ...defaultDistribution(item), ...distribution }, points, Boolean(distribution))) {
+        distribution = { ...defaultDistribution(item), ...distribution, mode: 'manual', basis: 'count', count: points.length,
+          points: distributionPointsText(points), offsetX: 0, offsetY: 0, offsetZ: 0 }
+      }
     } catch (error) { toast('位置文件读取失败', error.message, 'error') }
   }
+  if (state.editingObjectIndex !== index) return
   state.selectedObjectIndex = index
   setDistributionForm(form, distribution || defaultDistribution(item))
   setMovementForm(form, item.movement, item.type)
+  distributionBaseline = ''
   updateDistributionFormState(form)
+  if (positionsRead) {
+    distributionBaseline = JSON.stringify(distributionFromForm(form))
+    updateDistributionFormState(form)
+  }
   updateMovementFormState(form)
   renderInspector()
   $('#objectDialog').hidden = false
@@ -6549,8 +6727,8 @@ function hideObjectDialog() {
 }
 
 // 作用：保存“实例分布与移动”对话框：改名、重新生成实例并写位置文件、更新分布与移动参数。
-// 步骤：1) 校验名称非空且不与其他对象重名；2) 由表单生成分布（要求密度有效）并展开实例，
-// 写入 positions 文件；3) 更新对象条目与计数，保存工程；
+// 步骤：1) 校验名称非空且不与其他对象重名；2) 分布改动过才由表单生成分布（要求密度有效）并展开实例，
+// 写入 positions 文件，未改动则保留原文件；3) 更新对象条目与计数，保存工程；
 // 4) 出错时用进入时的浅拷贝快照恢复对象，并重算对象名列表（保证 names 与 item.name 一致）。
 async function saveSceneObject(event) {
   event.preventDefault()
@@ -6565,12 +6743,20 @@ async function saveSceneObject(event) {
     const nextName = String(form.elements.objectName.value).trim()
     if (!nextName) throw new Error('对象名称不能为空')
     if (state.config.objects.items.some((entry, itemIndex) => itemIndex !== index && entry.name === nextName)) throw new Error(`对象名称已存在：${nextName}`)
-    const distribution = distributionFromForm(form, { requireValidDensity: true })
-    const instances = generateDistribution(distribution)
-    const saved = await api.saveDistribution({ path: item.positionFile, name: nextName, instances })
+    const keepPositions = Boolean(item.positionFile) && distributionUnchanged(form)
+    let instances
+    if (keepPositions) {
+      instances = parseDistributionPointsText((await api.readText(item.positionFile)).content)
+      // 自定义坐标来自位置文件本身：写回配置，使数量与位置文件一致。
+      if (form.elements.distributionMode.value === 'manual') item.distribution = { ...distributionFromForm(form), basis: 'count', count: instances.length }
+    } else {
+      const distribution = distributionFromForm(form, { requireValidDensity: true })
+      instances = generateDistribution(distribution)
+      const saved = await api.saveDistribution({ path: item.positionFile, name: nextName, instances })
+      item.positionFile = saved.path
+      item.distribution = distribution
+    }
     item.name = nextName
-    item.positionFile = saved.path
-    item.distribution = distribution
     const movement = movementFromForm(form)
     if (movement) item.movement = movement
     else delete item.movement
@@ -6585,7 +6771,7 @@ async function saveSceneObject(event) {
     hideObjectDialog()
     await loadActualScene(state.config)
     refreshFromState(false); renderInspector()
-    addLog(`对象分布已更新：${item.name} · ${instances.length} 个实例`, 'success')
+    addLog(`${keepPositions ? '对象已更新，实例位置未改动' : '对象分布已更新'}：${item.name} · ${instances.length} 个实例`, 'success')
     toast('对象已更新', `${item.name} · ${instances.length} 个实例`)
   } catch (error) {
     for (const key of Object.keys(item)) if (!(key in itemSnapshot)) delete item[key]
@@ -6663,7 +6849,7 @@ async function deleteSceneObject(index) {
   const item = state.config?.objects?.items?.[index]
   if (!item) return
   // 删除后立即保存工程且没有撤销，先确认（2026-12-05）。
-  if (!window.confirm(`从场景删除对象“${item.name}”？\n删除后会立即保存工程，且不能撤销；对象的 OBJ 与位置文件仍留在工程目录。`)) return
+  if (!window.confirm(t(`从场景删除对象“${item.name}”？\n删除后会立即保存工程，且不能撤销；对象的 OBJ 与位置文件仍留在工程目录。`))) return
   const previousSelectedIndex = state.selectedObjectIndex
   state.config.objects.items.splice(index, 1)
   if (state.selectedObjectIndex === index) state.selectedObjectIndex = -1
@@ -6693,7 +6879,7 @@ async function deleteSceneObject(index) {
 // 检查镜面设置能否运行；有未保存的修改先保存；运行预检（可能需用户确认）；最后启动引擎。
 async function runSimulation() {
   // F5 与运行按钮共用本入口；三维场景里选了反演/同化时不能悄悄去跑正向模拟（按钮禁用拦不住快捷键）。
-  if (operationBlocked()) { toast(t('三维场景的这项操作尚未接入引擎'), t('现在需要的话，可以在二维影像中进行，或点左栏“返回模拟”'), 'error'); return }
+  if (operationBlocked()) { toast(sceneRunHint(), '', 'error'); return }
   if (!state.inputPath) { toast("无法运行", "请先打开场景工程 JSON", "error"); return }
   if (state.running || state.runPending || state.resetPending || streamWorkspace.status().running) return
   state.runPending = true
@@ -6712,11 +6898,13 @@ async function runSimulation() {
   } finally { state.runPending = false; renderModelSelection() }
 }
 
+// 汇总本次运行的设备、求解器和温度来源供提交前确认。
 function runSetupSummary() {
   const device = $('#computeDevice').selectedOptions[0]?.textContent || '—'
   return [t('求解器') + ' ' + solverName(state.mode), t('设备') + ' ' + device, t(temperatureSource(state.mode))].join(' · ')
 }
 
+// 校验当前求解配置，失败时阻止启动并引导用户定位问题。
 async function checkRunInputs() {
   const specular = meshSpecularRunError(state.mode, state.config)
   const { errors, warnings } = validateProject({ ...state.project, mode: state.mode, configuration: state.config })
@@ -6812,7 +7000,9 @@ function chooseDialog({ title, message, actions }) {
     const backdrop = document.createElement('div')
     backdrop.className = 'drawer-backdrop'
     backdrop.innerHTML = `<section class="project-dialog choice-dialog" role="dialog" aria-modal="true" style="grid-template-rows:auto auto auto"><header style="min-height:56px"><h2>${escapeHtml(t(title))}</h2></header><div class="notice" style="margin:16px 18px;white-space:pre-wrap;font-size:12px;line-height:1.6">${escapeHtml(t(message))}</div><footer style="justify-content:flex-end;gap:8px;min-height:58px">${actions.map((action) => `<button class="button ${action.primary ? 'primary' : 'ghost'}" type="button" data-choice="${escapeHtml(action.id)}">${escapeHtml(t(action.label))}</button>`).join('')}</footer></section>`
+    // 移除键盘监听和对话框遮罩，再把选择返回给等待方。
     const finish = (value) => { document.removeEventListener('keydown', onKey, true); backdrop.remove(); resolve(value) }
+    // 将Escape作为取消操作，避免继续触发外层快捷键。
     const onKey = (event) => { if (event.key === 'Escape') { event.preventDefault(); finish('cancel') } }
     backdrop.addEventListener('click', (event) => {
       const button = event.target.closest('[data-choice]')
@@ -6922,6 +7112,7 @@ function normalizedEngineLog(text) {
   }).join('\n')
 }
 
+// 为每次运行新建独立的面元、体元、耗时及散射统计集合。
 function emptyRunQuality() {
   return { facet: [], timing: [], voxel: [], scattering: [] }
 }
@@ -7000,7 +7191,8 @@ function runQualitySummary(quality) {
     const failed = quality.facet.filter((item) => !item.converged)
     const worst = quality.facet.reduce((a, b) => (b.residualK > a.residualK ? b : a))
     const maxIterations = Math.max(...quality.facet.map((item) => item.iterations))
-    lines.push({ kind: failed.length ? 'warning' : 'success', text: `运行质量 · ${quality.facet.length} 个节点，${failed.length ? `${failed.length} 个未收敛（节点 ${failed.map((item) => item.node + 1).join('、')}）` : '全部收敛'} · 最多迭代 ${maxIterations} · 最大温度等效残差 ${worst.residualK.toFixed(2)} K（节点 ${worst.node + 1}）` })
+    // 引擎按比例判定节点：未收敛面元少于 NORMAL_UNCONVERGED_FRACTION 即为收敛，不代表每个面元都收敛。
+    lines.push({ kind: failed.length ? 'warning' : 'success', text: `运行质量 · ${quality.facet.length} 个节点，${failed.length ? `${failed.length} 个未收敛（节点 ${failed.map((item) => item.node + 1).join('、')}）` : `均达到收敛标准（未收敛面元少于 ${convergencePercent(NORMAL_UNCONVERGED_FRACTION)}）`} · 最多迭代 ${maxIterations} · 最大温度等效残差 ${worst.residualK.toFixed(2)} K（节点 ${worst.node + 1}）` })
     if (failed.length) lines.push({ kind: 'warning', text: '建议：提高“最大耦合迭代”，或在振荡时调小“温度松弛系数”。' })
   }
   if (quality.timing.length) {
@@ -7164,6 +7356,9 @@ function handleSimulationEvent(event) {
     if (partial) addLog(`${event.completedNodeCount ? `${event.completedNodeCount} 个节点的` : '已写出的'}结果已保留，可在结果中查看`, 'warning')
     const qualityLines = runQualitySummary(state.runQuality)
     for (const line of qualityLines) addLog(line.text, line.kind)
+    // 与“运行历史”的收敛质量同一口径：未收敛比例最高的节点。
+    const worstNode = event.convergenceDetail
+    if (worstNode?.failedUnits > 0) addLog(`收敛明细 · 未收敛比例最高的是节点 ${worstNode.nodeIndex + 1}：${worstNode.failedUnits.toLocaleString()} / ${worstNode.totalUnits.toLocaleString()} 个单元（${convergencePercent(worstNode.unconvergedFraction)}）`)
     if (success && qualityLines.some((line) => line.kind === 'warning')) toast('模拟完成（有质量提示）', qualityLines.find((line) => line.kind === 'warning').text, 'warning')
     if (success || partial || ((auditMismatch || nonConverged || convergenceAborted) && hasResults)) {
       const view = event.hasGeometry && !event.hasImages ? '3d' : 'image'
@@ -7197,6 +7392,7 @@ function decodeResultPixels(result) {
   return Uint8Array.from(source, (character) => character.charCodeAt(0))
 }
 
+// 把单通道结果绘制到独立画布，供后续显示使用。
 function grayscaleResultPixels(bytes, width, height) {
   const canvas = document.createElement('canvas')
   canvas.width = width; canvas.height = height
@@ -7244,6 +7440,7 @@ function resultRasterFromEnvi(result) {
   return { width, height, bytes, textureCanvas }
 }
 
+// 仅当该类结果支持三维分析时提供切换控件。
 function resultViewActions(allow3D = true) {
   if (!allow3D) return ''
   return '<div class="result-view-actions"><button class="button ghost result-2d-btn" id="result2dBtn" type="button">二维图像</button><button class="button ghost result-3d-btn" id="result3dBtn" type="button">三维分析</button></div>'
@@ -7279,6 +7476,7 @@ function resultBandWavelength(result, index) {
   return configured.length === result.bands && Number.isFinite(configured[index]) ? configured[index] : null
 }
 
+// 优先使用文件中的波段名，缺失时显示从1开始的序号。
 function resultBandLabel(result, index) {
   return result.bandNames?.[index] || `波段 ${index + 1}`
 }
@@ -7300,6 +7498,7 @@ function defaultColorBands(result) {
   const optical = resultOpticalBands(result)
   if (optical.length < 3) return null
   if (!optical.every((item) => Number.isFinite(item.wavelength))) return [optical[2].index, optical[1].index, optical[0].index]
+  // 在光学候选列表中查找中心波长最接近目标的波段。
   const closest = (target) => optical.reduce((best, item) => Math.abs(item.wavelength - target) < Math.abs(best.wavelength - target) ? item : best)
   return [closest(668).index, closest(560).index, closest(475).index]
 }
@@ -7310,6 +7509,7 @@ function normalizedResultDisplay(result, file) {
   const defaults = defaultColorBands(result)
   const opticalIndices = new Set(resultOpticalBands(result).map((item) => item.index))
   const previous = state.resultDisplay[file.path] || {}
+  // 只使用当前结果范围内的整数波段索引，否则回退。
   const validBand = (value, fallback) => Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) < result.bands ? Number(value) : fallback
   const channels = [0, 1, 2].map((channel) => {
     const selected = validBand(previous.channels?.[channel], defaults?.[channel] ?? 0)
@@ -7321,6 +7521,7 @@ function normalizedResultDisplay(result, file) {
   return settings
 }
 
+// 按候选索引生成转义后的波段选项并标记选中值。
 function resultBandOptions(result, selected, indices = Array.from({ length: result.bands }, (_, index) => index)) {
   return indices.map((index) => `<option value="${index}" ${index === selected ? 'selected' : ''}>${escapeHtml(resultBandLabel(result, index))}</option>`).join('')
 }
@@ -7405,7 +7606,7 @@ function fluidSliceDisplaySize(width, height) {
 // （已持有的波段直接复用）；3) 读取完成后若已有更新请求或选中文件已变则放弃；
 // 4) 转栅格，彩色模式合成；5) 按波段与拉伸信息生成色标、高温异常图例与元信息；
 // 6) 写入预览 HTML 并把栅格画到画布；7) 绑定模式/波段切换（切换后重绘）与三维按钮。
-// 坐标约定：影像上北右东；透视投影且 |vza| > 0.001 时改为天空朝上（vza 为观测天顶角，待核对）。
+// 坐标约定：影像上北右东；透视投影且观测天顶角 |vza| > 0.001° 时改为天空朝上。
 async function drawEnviPreview(result, file, format = 'ENVI') {
   // 步骤 1：请求号用于丢弃过期的异步结果（用户连续切换文件/波段时只有最后一次生效）。
   const previewRequest = ++state.resultPreviewRequest
@@ -7593,7 +7794,9 @@ async function drawImagePreview(result, file) {
   $('#resultPreview').innerHTML = `<div class="result-preview-card"><div class="result-image-stage"><img class="result-image" id="resultImage" alt="${escapeHtml(file.name)}"></div><div class="result-meta"><span>${escapeHtml(file.name)}</span><span>${escapeHtml(result.mimeType)}</span></div></div>`
   const image = $('#resultImage')
   await new Promise((resolve, reject) => {
+    // 图像解码成功后允许结果预览继续绘制。
     image.onload = () => resolve()
+    // 将无法解码的图像报告给结果查看流程。
     image.onerror = () => reject(new Error('图像结果无法解码'))
     image.src = imageUrl
   })
@@ -7768,6 +7971,7 @@ function facetIndices(result, side) {
 // 作用：统计所选面方向上的有限值最小/最大值（色标范围）；无有限值时返回 0、0。
 function facetStatsForSide(values, facetCount, side) {
   let minimum = Infinity, maximum = -Infinity
+  // 仅用有限样本更新当前最小值和最大值。
   const update = (value) => {
     if (!Number.isFinite(value)) return
     minimum = Math.min(minimum, value); maximum = Math.max(maximum, value)
@@ -7833,6 +8037,7 @@ function showFacet3D(result, file, metric = 'radiosity', side = 'both') {
   // 颜色映射：值线性归一化后用 HSL 色相 (1 − t)·0.67（蓝=小 → 红=大）；
   //   非有限值显示深灰（饱和度 0、亮度 0.16）；范围为 0 时取中间色。
   const range = stats.maximum - stats.minimum
+  // 将结果值归一化并设置显示颜色，对无效数据采用单独的显示强度。
   const colorForValue = (value, color) => {
     const normalized = Number.isFinite(value) ? (range ? (value - stats.minimum) / range : .5) : 0
     color.setHSL((1 - normalized) * .67, Number.isFinite(value) ? .82 : 0, Number.isFinite(value) ? .5 : .16)
@@ -7971,7 +8176,7 @@ function showVoxel3D(result, file, metric = result.metrics?.[0]?.id) {
   const geometry = new THREE.BoxGeometry(boxSize, boxSize, boxSize)
   // 步骤 4：由 config.light 的太阳天顶角（限制 0–90°）和方位角算出太阳方向，
   //   每个顶点按法向与太阳方向的夹角余弦给明暗 0.32 + 0.68·max(0, cosθ)，
-  //   使立方体各面有可分辨的立体感（方位角取向的约定待核对）。
+  //   使立方体各面有可分辨的立体感；该明暗差异只用于预览。
   // BoxGeometry 为六个面保留独立法向；顶点颜色只表达面朝向，实例颜色仍表达计算指标。
   const zenith = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(state.config?.light?.zenith) || 0, 0, 90))
   const azimuth = THREE.MathUtils.degToRad(((Number(state.config?.light?.azimuth) || 0) % 360 + 360) % 360)
@@ -8290,6 +8495,7 @@ function analysisOption(value, label, selected) {
   return `<option value="${escapeHtml(value)}" ${String(value) === String(selected) ? 'selected' : ''}>${escapeHtml(label)}</option>`
 }
 
+// 用统一的标签和选项结构生成统计分析下拉框。
 function analysisSelect(label, id, values, selected, labeler = (value) => value) {
   return `<label><span>${escapeHtml(label)}</span><select class="input analysis-control" id="${id}">${values.map((value) => analysisOption(value, labeler(value), selected)).join('')}</select></label>`
 }
@@ -8297,8 +8503,11 @@ function analysisSelect(label, id, values, selected, labeler = (value) => value)
 // 以下四个函数：统计行的“波段键/角度键”及其显示文本。
 //   波段键 = 序号|名称；角度键 = VZA|VAA（单位：度）；标签中图层号 = 序号 + 1。
 function statisticBandKey(row) { return `${row.bandIndex}|${row.bandName}` }
+// 以观测天顶角与方位角的组合标识一条观测方向。
 function statisticAngleKey(row) { return `${row.vza}|${row.vaa}` }
+// 从复合键还原图层名，并把内部索引转换为从1开始的图层号。
 function statisticBandLabel(key) { const [index, ...name] = String(key).split('|'); return `${name.join('|')}（图层 ${Number(index) + 1}）` }
+// 将复合观测键格式化为带度数的VZA和VAA。
 function statisticAngleLabel(key) { const [vza, vaa] = String(key).split('|'); return `VZA ${formatColorbarValue(vza)}° / VAA ${formatColorbarValue(vaa)}°` }
 
 // 作用：根据波段名称关键词推断物理量类别（反射率/亮温/辐亮度/温度/其他）。
@@ -8318,6 +8527,7 @@ const statisticQuantityLabels = {
   radiance: '光谱辐亮度', temperature: '温度 [K]', value: '结果值'
 }
 
+// 按统计量物理含义选取纵轴标签，未知量使用通用名称。
 function statisticValueLabel(row) {
   return statisticQuantityLabels[statisticQuantity(row)] || '结果值'
 }
@@ -8351,7 +8561,7 @@ function niceTicks(minimum, maximum, target) {
   for (let index = Math.ceil(minimum / step - 1e-9); index * step <= maximum + step * 1e-9; index += 1) ticks.push(index * step)
   if (ticks.length < 3 && target < 40) return niceTicks(minimum, maximum, target * 2)
   const large = Math.max(Math.abs(minimum), Math.abs(maximum)) >= 1e5
-  return { ticks, format: (value) => large ? value.toExponential(2) : value.toFixed(decimals) }
+  return { ticks, /* 大量级采用科学记数法，其余保留固定小数位。 */ format: (value) => large ? value.toExponential(2) : value.toFixed(decimals) }
 }
 
 // 作用：把若干条折线序列画成 SVG 折线图（分析面板使用）。
@@ -8371,13 +8581,15 @@ function lineAnalysisSvg(series, xLabel, yLabel, xFormatter = formatColorbarValu
   if (singleX !== null) { xMin -= .5; xMax += .5 }
   if (yMin === yMax) { const pad = Math.max(.001, Math.abs(yMin) * .05); yMin -= pad; yMax += pad }
   else { const pad = (yMax - yMin) * .08; yMin -= pad; yMax += pad }
+  // 将横轴数据映射到扣除左右留白后的绘图区。
   const x = (value) => left + (value - xMin) / (xMax - xMin) * (width - left - right)
+  // 将数值映射到纵轴坐标，使较大数值靠近图顶。
   const y = (value) => top + (yMax - value) / (yMax - yMin) * (height - top - bottom)
   // 步骤 3：序列配色循环使用四种颜色；下面计算 x/y 刻度并拼出网格线与刻度文字。
   const colors = ['#246fd3', '#ef8c28', '#20a36a', '#9b5de5']
   // Ordinal axes (time) keep their own labels at evenly spaced positions.
   const xAxis = xFormatter !== formatColorbarValue ? null
-    : singleX !== null ? { ticks: [singleX], format: (value) => String(Number(value.toPrecision(6))) } : niceTicks(xMin, xMax, 6)
+    : singleX !== null ? { ticks: [singleX], /* 以六位有效数字输出图表读数。 */ format: (value) => String(Number(value.toPrecision(6))) } : niceTicks(xMin, xMax, 6)
   const xTicks = xAxis ? xAxis.ticks : Array.from({ length: 6 }, (_, index) => xMin + index / 5 * (xMax - xMin))
   const yAxis = niceTicks(yMin, yMax, 5)
   const grid = xTicks.map((value, index) => {
@@ -8407,7 +8619,7 @@ function angularDistance(a, b) { return Math.abs(((Number(a) - Number(b) + 540) 
 //   返回带符号的观测天顶角（度）：VAA 等于平面方位（垂直面则 +90°）时为 +VZA，
 //   相反一侧（+180°）为 −VZA，天底（VZA≈0）为 0；不在该平面上返回 null。
 // 说明：平面方位优先取运行时保存的 planeAzimuth；其次仅在非时间序列行取该行 saa。
-//   VZA 只接受 5° 的整数倍（原因待核对，推测与主平面角度步长有关）；正负侧与前向/后向的对应（待核对）。
+//   非天底观测只保留 5° 网格上的 VZA；方位与目标侧的角距须小于 0.001°。
 function signedPlaneZenith(row, perpendicular = false) {
   if (!Number.isFinite(row.vza) || !Number.isFinite(row.vaa)) return null
   // Time-series sun azimuths vary per node; the view planes stay at the
@@ -8431,6 +8643,7 @@ function signedPlaneZenith(row, perpendicular = false) {
 //   4 判断是否为规则的极坐标网格；5 两种插值（规则网格 / 散点）；6 逐扇形单元着色；
 //   7 参考圈、方位轴与色标。
 function polarAnalysisSvg(rows, valueLabel) {
+  // 将任意方位角规约到[0,360)度，便于周期排序。
   const normalizeAzimuth = (angle) => ((Number(angle) % 360) + 360) % 360
   const points = rows
     .filter((row) => Number.isFinite(row.vza) && row.vza >= 0 && Number.isFinite(row.vaa) && Number.isFinite(row.mean))
@@ -8569,6 +8782,7 @@ function polarAnalysisSvg(rows, valueLabel) {
     const radians = (azimuth - 90) * Math.PI / 180
     return [cx + Math.cos(radians) * distance, cy + Math.sin(radians) * distance]
   }
+  // 用内外弧和两条径向边界构造闭合扇区路径。
   const sectorPath = (innerRadius, outerRadius, startAzimuth, endAzimuth) => {
     const [outerStartX, outerStartY] = pointOnCircle(outerRadius, startAzimuth)
     const [outerEndX, outerEndY] = pointOnCircle(outerRadius, endAzimuth)
@@ -8620,6 +8834,7 @@ function scatterAnalysisSvg(sourcePoints) {
   if (!points.length) return '<div class="analysis-empty">没有可绘制的有效像元。</div>'
   const width = 680, height = 520, left = 78, right = 28, top = 28, bottom = 62
   const sortedValues = points.flatMap((point) => [point.x, point.y]).sort((a, b) => a - b)
+  // 在已排序样本中按分位位置对相邻两个值作线性插值。
   const percentile = (fraction) => {
     const position = (sortedValues.length - 1) * fraction
     const lower = Math.floor(position), upper = Math.ceil(position)
@@ -8631,7 +8846,9 @@ function scatterAnalysisSvg(sourcePoints) {
   let maximum = percentile(.98)
   if (minimum === maximum) { const pad = Math.max(.001, Math.abs(minimum) * .05); minimum -= pad; maximum += pad }
   else { const pad = (maximum - minimum) * .05; minimum -= pad; maximum += pad }
+  // 依共同取值范围把第一组样本映射到散点图横坐标。
   const x = (value) => left + (value - minimum) / (maximum - minimum) * (width - left - right)
+  // 依同一取值范围把第二组样本映射到向上增大的纵坐标。
   const y = (value) => top + (maximum - value) / (maximum - minimum) * (height - top - bottom)
   const grid = Array.from({ length: 6 }, (_, index) => {
     const ratio = index / 5
@@ -8649,16 +8866,19 @@ function changeResultFiles() {
   return state.resultFiles.filter((file) => file.kind === 'tiff')
 }
 
+// 有观测说明时追加到结果文件名后，用于区分相近观测。
 function changeFileLabel(file) {
   return file?.observationLabel ? `${file.name} · ${file.observationLabel}` : file?.name || ''
 }
 
+// 按给定差值界限生成以零为中心的对称色标。
 function changeDifferenceColorbar(limit) {
   return `<div class="result-colorbar change-colorbar" role="img" aria-label="B 减 A 差值色标"><div class="result-colorbar-title">B − A · P2–P98</div><div class="result-colorbar-scale"><div class="result-colorbar-gradient"></div><div class="result-colorbar-labels"><span>${escapeHtml(formatColorbarValue(-limit))}</span><span>0</span><span>${escapeHtml(formatColorbarValue(limit))}</span></div></div></div>`
 }
 
 // 作用：绑定变化分析的 A/B 文件、波段、交换按钮；改变 A 或 B 时波段重置为 0，随后重新渲染。
 function bindChangeAnalysisControls() {
+  // 合并变化分析的选项修改并重绘相关控件。
   const update = (key, value) => {
     state.analysisSelection.change = {
       ...(state.analysisSelection.change || {}),
@@ -8695,6 +8915,7 @@ async function renderChangeAnalysis() {
   renderResultFiles()
   // 步骤 2：生成 A/B/波段下拉框和交换按钮，先显示“正在计算…”占位（少于两个 TIFF 时提示不足）。
   const fileValues = files.map((file) => file.path)
+  // 按路径查找结果记录并转成变化分析的显示名称。
   const fileLabel = (path) => changeFileLabel(files.find((file) => file.path === path))
   const controls = `${analysisSelect('图像 A（基准）', 'changeFirst', fileValues, first?.path || '', fileLabel)}${analysisSelect('图像 B（对比）', 'changeSecond', fileValues, second?.path || '', fileLabel)}${analysisSelect('波段', 'changeBand', [band], band, (value) => `图层 ${Number(value) + 1}`)}<button class="button ghost change-swap" id="changeSwap" type="button">交换 A / B</button>`
   const preview = $('#resultPreview')
@@ -8707,7 +8928,7 @@ async function renderChangeAnalysis() {
     return
   }
 
-  // 步骤 3：请求服务端比较（最后一个参数 4000 疑为散点抽样上限，待核对），
+  // 步骤 3：请求服务端比较（maxScatterPoints = 4000 限制返回的散点数），
   //   结果含有效像元数、平均差、MAE、RMSE、相关系数 R、差值范围与散点样本。
   $('#resultStatus').textContent = `正在比较 ${first.name} 与 ${second.name}...`
   try {
@@ -8868,6 +9089,7 @@ function drawStatisticsAnalysis(result) {
 async function openResultFile(file, band = 0) {
   if (!file) return
   const openRequest = ++state.resultOpenRequest
+  // 已切换打开请求或关闭对话框时丢弃旧结果。
   const stale = () => openRequest !== state.resultOpenRequest || $('#resultDialog').hidden
   try {
     const displayName = resultFileDisplayName(file)
@@ -8926,6 +9148,7 @@ function isStatisticsResult(file) {
   return file.kind === 'text' && /(?:^|[\\/])result_statistics(?:_[a-z0-9-]+)?\.csv$/i.test(file.path)
 }
 
+// 按当前结果页签筛选可显示的文件集合。
 function resultFilesForView() {
   if (state.resultView === 'video') return findSequences(state.resultFiles).flatMap((sequence) => sequence.files)
   if (state.resultView === 'image') return state.resultFiles.filter((file) => ['tiff', 'envi', 'image'].includes(file.kind))
@@ -8940,6 +9163,16 @@ function resultFileDisplayName(file) {
     return `体元流体力学 · ${file.processTime || '静态'}`
   }
   return file?.name || ''
+}
+
+// 作用：结果列表图标格内的短标签（最多 5 个字母），完整名称在右侧标题里。
+function resultFileTag(file) {
+  if (file.resultType === 'wind') return 'WIND'
+  if (file.kind === 'process') {
+    const types = { par: 'PAR', fluid: 'LBM', photovoltaic: 'PV' }
+    return types[file.processType] || (/eb$/i.test(file.processModel || '') ? 'EB' : 'RT')
+  }
+  return { envi: 'ENVI', tiff: 'TIFF', facet: 'FACET', text: 'CSV' }[file.kind] || 'FILE'
 }
 
 // 作用：按当前视图（图像/分析）和分析类型刷新结果对话框的标题与标签页高亮。
@@ -8979,6 +9212,7 @@ async function setResultView(view, openFirst = true) {
 // 作用：“动态视频”视图：左侧列出能连成视频的影像序列，右侧播放选中的一条（缺省第一条）。
 let resultVideo = null
 let videoSequenceKey = ''
+// 从结果清单构造可播放序列，优先恢复上次选择。
 function renderVideoSequences() {
   const sequences = findSequences(state.resultFiles)
   if (!sequences.length) {
@@ -8988,6 +9222,7 @@ function renderVideoSequences() {
     emptyResultPreview('尚无可播放的影像序列', requirement)
     return
   }
+  // 记住当前序列，更新选择状态并为其挂载播放器。
   const open = (sequence) => {
     videoSequenceKey = sequence.key
     $$('#resultFiles .result-file').forEach((button) => button.classList.toggle('active', sequences[Number(button.dataset.index)] === sequence))
@@ -9049,7 +9284,7 @@ function renderResultFiles() {
     const changeSelection = state.analysisSelection.change || {}
     const changeRole = state.resultView === 'analysis' && state.analysisType === 'change'
       ? (file.path === changeSelection.firstPath ? 'A' : file.path === changeSelection.secondPath ? 'B' : '') : ''
-    const extension = changeRole || (file.resultType === 'wind' ? 'WIND' : file.kind === 'envi' ? 'ENVI' : file.kind === 'tiff' ? 'TIFF' : file.kind === 'facet' ? 'FACET' : file.kind === 'text' ? 'CSV' : file.name.split('.').pop())
+    const extension = changeRole || resultFileTag(file)
     const time = new Date(file.modifiedAt).toLocaleString('zh-CN', { hour12: false })
     const status = { audit_mismatch: '能量审计不一致', non_converged: '存在未收敛单元', convergence_aborted: '超过未收敛阈值' }[file.runStatus] || ''
     const observation = file.observationLabel?.replaceAll('_to_', ' → ').replaceAll('_', ' ')
@@ -9106,7 +9341,7 @@ async function deleteAllResults() {
   const kind = state.resultView === 'analysis' && state.analysisType === '3d' ? '3d' : 'image'
   // 一次删除整个输出目录的结果文件且不能撤销，先确认（2026-12-05）。
   const what = kind === '3d' ? '全部三维输出（面元/体元结果与过程文件）' : '全部 TIFF 图像结果与统计表'
-  if (!window.confirm(`删除输出目录中的${what}？\n${state.outputDir || ''}\n此操作不能撤销。`)) return
+  if (!window.confirm(t(`删除输出目录中的${what}？\n${state.outputDir || ''}\n此操作不能撤销。`))) return
   try {
     const result = await api.deleteResults(state.outputDir, kind)
     disposeResultViewer()
@@ -9151,6 +9386,19 @@ async function showResults(view = 'image', analysisType = null, historyDirectory
     emptyResultPreview('无法打开模拟结果', error.message)
     $('#resultStatus').textContent = error.message
   }
+}
+
+// 二维影像的结果直接显示在影像窗格里：打开当前影像工程最近一次完成的运行。
+async function showPixelResults() {
+  const context = { ...streamWorkspace.historyContext(), workspace: 'pixel' }
+  if (!context.projectPath) { toast('无法查看结果', '请先保存或打开影像工程', 'error'); return }
+  try {
+    const { runs } = await post('/api/project/runs', context)
+    const latest = runs.find((run) => ['completed', 'non_converged'].includes(run.status))
+    if (!latest) { toast('尚无图像结果', '请先运行模拟'); return }
+    await streamWorkspace.openHistoryRun(latest.outputDir)
+    toast('已打开最近一次运行的结果', fileName(latest.outputDir))
+  } catch (error) { toast('无法打开模拟结果', error.message, 'error') }
 }
 
 // 作用：关闭结果对话框；resultOpenRequest 加 1 使仍在读取的异步结果作废，并释放三维视图。
@@ -9202,9 +9450,10 @@ function selectMode(mode, announce = false) {
     renderInspector()
   }
   // 三维场景的反演面板只在 FacetEB 下可用：换模型时重排右栏（标题、说明与面板）。
-  if (viewKind === '3d' && sceneOperation !== 'simulate' && previousMode !== mode) applyLayout()
+  if (operationBlocked() && previousMode !== mode) applyLayout()
 }
 
+// 根据工作台、模型族与任务忙碌状态刷新求解选项和操作按钮。
 function renderModelSelection() {
   const pixel = streamWorkspace?.status()
   if (pixel) modelSelection.remember('pixel-' + pixel.mode)
@@ -9232,11 +9481,19 @@ function renderModelSelection() {
   menu.setAttribute('aria-checked', String(enabled))
   menu.querySelector('kbd').textContent = enabled ? '✓' : ''
   $('#modelTemperatureSource').textContent = t(temperatureSource(mode))
-  $('#openAssimilationBtn').disabled = busy
-  $('#openJointAssimilationBtn').disabled = busy
+  // 菜单只列当前场景能做的操作：三维只有参数反演，像元反演 / 同化与像元结果只属于二维影像。
+  const image = viewKind === '2d'
+  for (const item of $$('#menubar [data-menu-scene]')) item.hidden = item.dataset.menuScene !== viewKind
+  $('#openSceneInversionBtn').disabled = busy
+  for (const selector of ['#openAssimilationBtn', '#openJointAssimilationBtn']) {
+    $(selector).disabled = busy || !image
+    $(selector).title = image ? '' : t('三维场景尚不支持同化，请切换到二维影像。')
+  }
+  for (const selector of ['#open3dResultsTopBtn', '#openVideoResultsTopBtn', '#openTimeAnalysisBtn', '#openAngleAnalysisBtn', '#openBandAnalysisBtn', '#openChangeAnalysisBtn']) $(selector).disabled = image
   syncOperationUi()
 }
 
+// 忙碌时只允许返回隐藏的在运行工作台，确保停止按钮仍可到达。
 function canChooseFamily(family) {
   const sceneBusy = Boolean(state.running || state.runPending || state.resetPending)
   const pixelBusy = Boolean(streamWorkspace?.status().running)
@@ -9247,9 +9504,10 @@ function canChooseFamily(family) {
   return sceneBusy && viewKind === '2d' && family === familyOf(state.mode)
 }
 
+// 像元进入二维影像，其余模型恢复族内求解器，保留当前操作。
 function chooseModelFamily(family) {
   if (!canChooseFamily(family)) return
-  // 选模型 / 场景只决定场景（三维：面元、体元、光线追踪；二维：像元），不改变当前操作。
+  // 选模型 / 场景只决定场景（三维：面元、体元、光线追踪；二维：像元）；退出反演 / 同化由卡片与菜单的点击处理负责。
   if (family === 'pixel') { setSceneKind('2d'); return }
   setSceneKind('3d')
   selectMode(modelSelection.modeFor(family), true)
@@ -9257,23 +9515,20 @@ function chooseModelFamily(family) {
 }
 
 // ---------------------------------------------------------------------------
-// 场景类型 × 操作（2026-12-01）
-// 操作（模拟 / 反演 / 同化）与场景类型（三维场景 / 二维影像）是两个互相独立的维度：三维还是二维只是场景的描述，
-// 不是“模拟只有三维、反演只有二维”。中间窗格顶部的切换决定当前是三维场景还是二维影像；菜单里的操作对当前场景生效，
-// 切换场景类型时操作保持不变，共用信息（纬度、经度、时区、观测天顶角/方位角）随之带过去。
-// 目前引擎只提供了二维影像的反演与同化；三维场景里选反演/同化时保留位置并给出提示，等引擎接入后在此处出现设置项。
+// 场景类型 × 操作
+// 中间窗格顶部的切换决定当前是三维场景还是二维影像；菜单里的操作对当前场景生效，共用信息（纬度、经度、时区、
+// 观测天顶角/方位角）随切换带过去。两侧各自记住自己的操作：三维只有模拟与参数反演（FacetEB 面板），
+// 二维的反演 / 同化保存在影像工程里（streamWorkspace.operation()）。三维操作不写入影像工程，启动时总是模拟。
 // ---------------------------------------------------------------------------
-const OPERATION_NAMES = {
-  simulate: '模拟',
-  'lst-inversion': '地表温度反演', 'lai-inversion': '叶面积指数反演', 'cab-inversion': '叶绿素反演', 'lsct-inversion': '地表组分温度反演',
-  assimilate: '同化', 'assimilate-joint': '协同同化'
-}
-let sceneOperation = 'simulate'   // 'simulate' 或工作台命令名（见 OPERATION_NAMES）
+let sceneOperation = 'simulate'   // 三维场景的操作：'simulate' | 'inversion'
 let viewKind = '3d'               // 中间窗格显示的场景类型：'3d' | '2d'
 const sharedSnapshots = {}        // 两侧各自“上次同步后”的共用信息快照，见 shared-sync.js
 
+// 对外提供正在显示的场景类型，与模拟或反演操作相互独立。
 const sceneKind = () => viewKind
+// 将二维或三维内部标识转换为界面名称。
 const sceneKindName = (kind) => (kind === '2d' ? '二维影像' : '三维场景')
+// 从对应工作台读取可跨视图同步的位置、时区和观测角。
 const readSharedOf = (kind) => (kind === '3d' ? readSceneShared(state.config) : streamWorkspace.readShared())
 // 作用：打开/新建工程后把该侧快照重置为刚载入的值。打开工程不是用户改动，否则下次切换视图时
 // 会把整个工程的经纬度、时区、观测角当成“改过”推给另一侧（2026-12-05）。
@@ -9281,6 +9536,7 @@ function resetSharedSnapshot(kind) {
   try { sharedSnapshots[kind] = readSharedOf(kind) } catch { /* 读不到就留旧值，只影响下一次判断 */ }
 }
 
+// 把共享补丁交给目标工作台，三维配置实际变化后同步文本并刷新预览。
 function applySharedTo(kind, patch) {
   if (kind === '2d') return streamWorkspace.applyShared(patch)
   if (!state.config) return []
@@ -9305,16 +9561,16 @@ function carryShared(from, to) {
 }
 
 // ---------------------------------------------------------------------------
-// 布局：场景类型 viewKind（'3d' | '2d'）与操作 sceneOperation 是两个互相独立的值，由 applyLayout 统一落到界面上。
+// 布局：由场景类型 viewKind（'3d' | '2d'）与三维操作 sceneOperation 决定，由 applyLayout 统一落到界面上。
 //   · 直接模拟 + 三维场景：原来的三维布局（左栏 = 计算模型与场景输入，中间三维视口，右栏 = 检查器）。
-//   · 其余所有组合（二维影像的任何操作；三维场景的反演/同化）：同一个“操作外壳”（遥感影像工作台）：
+//   · 其余组合（二维影像的任何操作；三维场景的参数反演）：同一个“操作外壳”（遥感影像工作台）：
 //     左栏 = 该操作的设置，右栏 = 运行与检查，**切换三维/二维只换中间窗格**——二维影像地图 ↔ 三维视口。
 //   三维视口是把原来的三维窗格（.viewport-panel）整个搬进外壳中间，不是重画，渲染与交互保持原样。
-//   三维场景的反演/同化目前没有引擎能力：外壳右栏给出说明卡片，运行被禁用。
 // ---------------------------------------------------------------------------
 const viewportPanel = document.querySelector('.viewport-panel')
 let viewportHome = viewportPanel.nextElementSibling   // 三维窗格原来的位置（它后面的兄弟节点）
 
+// 在主布局与分析工作台之间移动三维视口并重算尺寸。
 function mountViewport(host) {
   const grid = document.querySelector('.app-grid')
   if (host) {
@@ -9326,29 +9582,27 @@ function mountViewport(host) {
 }
 
 let layoutBusy = false
+// 按场景与操作组合组织中央视图，防止工作台回调重复进入布局流程。
 function applyLayout() {
   if (layoutBusy || !streamWorkspace) return
   layoutBusy = true
   try {
     if (viewKind === '2d' || sceneOperation !== 'simulate') {
       if (!streamWorkspace.isOpen()) streamWorkspace.open()
-      if (streamWorkspace.operation() !== sceneOperation) streamWorkspace.command(sceneOperation)
       if (viewKind === '3d') {
         // 2026-12-03：三维场景的反演已接入 FacetEB（引擎残差 + 引擎内切线 LM，见 facet-inversion-panel.js）。
-        const facetInversion = sceneOperation.includes('inversion')
-        const facetReady = facetInversion && state.mode === 'eFacetEB'
+        const facetReady = state.mode === 'eFacetEB'
         const host = streamWorkspace.setCenter('3d', {
-          title: facetInversion ? `${t('三维参数反演')} · ${solverName(state.mode)}` : `${t(OPERATION_NAMES[sceneOperation])} · ${t('三维场景')} · ${solverName(state.mode)}`,
+          title: `三维参数反演 · ${solverName(state.mode)}`,
           text: facetReady
-            ? t('用逐节点的叶片/地面类别均值观测（温度、潜热、显热、净辐射、表面热通量）估计全场景的叶片与土壤参数缩放系数。每次迭代运行一次 FacetEB 并由引擎给出切线导数；结果含后验不确定度。')
-            : facetInversion
-              ? t('三维场景的参数反演当前支持 FacetEB（面元能量平衡），点击下方按钮即可切换为 FacetEB 并开始反演。')
-              : t('三维场景的这项操作尚未接入引擎；需要时可点击下方“在二维影像中进行”在遥感影像工作台中运行。'),
-          subtitle: state.inputPath ? `${state.project?.name || ''}　${state.inputPath}` : t('三维场景（尚未打开工程）')
+            ? '用逐节点的叶片/地面类别均值观测（温度、潜热、显热、净辐射、表面热通量）估计全场景的叶片与土壤参数缩放系数。每次迭代运行一次 FacetEB 并由引擎给出切线导数；结果含后验不确定度。'
+            : '三维场景的参数反演当前支持 FacetEB（面元能量平衡），点击下方按钮即可切换为 FacetEB 并开始反演。',
+          subtitle: state.inputPath ? `${state.project?.name || ''}　${state.inputPath}` : '三维场景（尚未打开工程）'
         })
         const switchBtn = document.getElementById('swSwitchFacetEb')
         if (switchBtn) {
-          switchBtn.hidden = !(facetInversion && !facetReady)
+          switchBtn.hidden = facetReady
+          // 切换到支持三维参数反演的FacetEB并重新挂载面板。
           switchBtn.onclick = () => {
             selectMode('eFacetEB', true)
             applyLayout()
@@ -9358,7 +9612,9 @@ function applyLayout() {
         if (panel) {
           panel.hidden = !facetReady
           if (facetReady) renderFacetInversionPanel(panel, {
-            getInputPath: () => state.inputPath, t, toast, beforeStart: saveBeforeFacetInversion,
+            // 在提交反演请求时获取最新工程路径。
+            getInputPath: () => state.inputPath, toast, beforeStart: saveBeforeFacetInversion,
+            // 经切换和未保存修改检查后打开反演分析工程，返回模拟视图。
             openAnalysisProject: async (path) => {
               if (!canOpenProject() || !confirmDiscardChanges('打开分析工程')) return
               const opened = await api.openProject(path)
@@ -9383,6 +9639,7 @@ function applyLayout() {
   renderModelSelection()
 }
 
+// 切换二维或三维前先携带变更过的共享字段，忽略非法或重复切换。
 function setSceneKind(kind) {
   if ((kind !== '2d' && kind !== '3d') || kind === viewKind) return
   carryShared(viewKind, kind)
@@ -9390,23 +9647,33 @@ function setSceneKind(kind) {
   applyLayout()
 }
 
-function setSceneOperation(command) {
-  sceneOperation = command in OPERATION_NAMES ? command : 'simulate'
+// 切换三维场景的操作（模拟 / 参数反演）。
+function setSceneOperation(operation) {
+  sceneOperation = operation === 'inversion' ? 'inversion' : 'simulate'
   applyLayout()
 }
 
-// 三维场景里当前操作是反演/同化而引擎尚未接入：三维窗格自己的运行按钮与 F5 都不能再去跑正向模拟。
+// 三维反演由独立面板提交；反演期间禁止主按钮或 F5 误启正向模拟。
 const operationBlocked = () => viewKind === '3d' && sceneOperation !== 'simulate'
 
+// 两个工作台的运行按钮与快捷键共用同一提示。
+function sceneRunHint() {
+  return state.mode === 'eFacetEB'
+    ? t('请在三维参数反演面板中启动反演。')
+    : t('请先切换为面元能量平衡（FacetEB），再在三维参数反演面板中启动反演。')
+}
+
+// 根据当前操作更新主运行按钮文字，非正向三维操作禁止误启正向模拟。
 function syncOperationUi() {
   const run = $('#runBtn')
   const label = run?.querySelector('span')
   if (!label) return
   const blocked = operationBlocked()
-  label.textContent = t(blocked ? (sceneOperation.includes('inversion') ? '运行反演' : '运行同化') : '运行模拟')
-  if (blocked) { run.disabled = true; run.title = t('三维场景的这项操作尚未接入引擎') } else run.removeAttribute('title')
+  label.textContent = t(blocked ? '运行反演' : '运行模拟')
+  if (blocked) { run.disabled = true; run.title = sceneRunHint() } else run.removeAttribute('title')
 }
 
+// 在任务空闲时切换辐射传输与能量平衡，保留当前模型族。
 function setEnergyMode(enabled) {
   if (state.running || state.runPending || state.resetPending || streamWorkspace.status().running) return
   if (viewKind === '2d') {
@@ -9417,6 +9684,7 @@ function setEnergyMode(enabled) {
   if (model.energy) selectMode(enabled ? model.energy : model.radiation, true)
 }
 
+// 预选当前求解模式，显示新建工程对话框并安排输入焦点。
 function showProjectDialog() {
   $('#newProjectMode').value = state.mode
   $('#projectDirectory').value = appStorage.getItem('streamStudioProjectDirectory') || ''
@@ -9424,6 +9692,7 @@ function showProjectDialog() {
   setTimeout(() => ($('#projectDirectory').value ? $('#newProjectName') : $('#projectDirectory')).focus(), 0)
 }
 
+// 收起新建工程对话框，不提交表单。
 function hideProjectDialog() { $('#projectDialog').hidden = true }
 
 // 作用：打开“另存为”对话框。运行中或未打开工程时拒绝；默认保存到当前工程目录的上一级，
@@ -9446,19 +9715,23 @@ function showSaveAsDialog() {
   setTimeout(() => { $('#saveAsName').focus(); $('#saveAsName').select() }, 0)
 }
 
+// 收起另存为对话框，保留当前工程路径。
 function hideSaveAsDialog() { $('#saveAsDialog').hidden = true }
 
+// 打开参考资料列表并将键盘焦点移入弹窗。
 function showReferenceDialog() {
   $('#referenceDialog').hidden = false
   $('#closeReferenceBtn').focus()
 }
 
+// 一并关闭参考资料列表与图片详情。
 function hideReferenceDialog() {
   $('#referenceImageDialog').hidden = true
   $('#referenceImage').removeAttribute('src')
   $('#referenceDialog').hidden = true
 }
 
+// 隐藏场景代理面板，不发起新的计算。
 function hideSceneProxyDialog() {
   $('#sceneProxyDialog').hidden = true
 }
@@ -9581,6 +9854,7 @@ function showReferenceImage(button) {
   $('#closeReferenceImageBtn').focus()
 }
 
+// 关闭大图并清除图像来源，保留参考资料列表。
 function hideReferenceImage() {
   $('#referenceImageDialog').hidden = true
   $('#referenceImage').removeAttribute('src')
@@ -9601,6 +9875,7 @@ async function saveProjectAs(event) {
   const generation = state.projectGeneration
   const revision = state.editRevision
   const sourcePath = state.inputPath
+  // 仅当源工程路径与代次均未改变时接受异步返回结果。
   const isCurrent = () => state.projectGeneration === generation && state.inputPath === sourcePath
   try {
     submit.disabled = true
@@ -9659,9 +9934,12 @@ async function createProject(event) {
 //   设备下拉框的取值：'gpu:<序号>' 表示 GPU，其余值直接作为后端名；
 //   两类模式共享通用选项，在 Facet 模式选设备时保留 Voxel/RayTracing 的原生 CPU 选择。
 $$('[data-model-family]').forEach((button) => button.addEventListener('click', () => {
-  // 选模型 / 场景（面元、体元、像元、光线追踪；左栏卡片与“模拟”菜单）只决定场景，不改变当前操作：
-  // 在三维里选了反演，再换面元或体元模型，仍然是反演。回到模拟用提示块里的“返回模拟”或二维里的“直接模拟”。
+  // “模拟”菜单与左栏卡片都表示要做模拟：换模型后退出该场景里正在进行的反演 / 同化。
+  // 从三维切到二维时保留影像工程自己的操作，不因切换视图改动它。
+  const wasImage = viewKind === '2d'
   chooseModelFamily(button.dataset.modelFamily)
+  if (viewKind === '3d') setSceneOperation('simulate')
+  else if (wasImage && streamWorkspace.operation() !== 'simulate') streamWorkspace.command('simulate')
 }))
 $$('.viewport-toolbar [data-scene-kind]').forEach((button) => button.addEventListener('click', () => setSceneKind(button.dataset.sceneKind)))
 $('#modelTemperatureControl').addEventListener('change', (event) => setEnergyMode(event.target.checked))
@@ -9686,7 +9964,7 @@ $('#cpuThreads').addEventListener('change', (event) => {
   renderComputeDevices()
 })
 $('#refreshDevicesBtn').addEventListener('click', () => loadComputeDevices(true))
-$$('.tree-item').forEach((button) => button.addEventListener('click', () => { state.panel = button.dataset.panel; $$('.tree-item').forEach((item) => item.classList.toggle('active', item === button)); renderInspector() }))
+$$('.tree-item').forEach((button) => button.addEventListener('click', () => { state.panel = button.dataset.panel; markActivePanel(state.panel); renderInspector() }))
 $$('#viewStyle button').forEach((button) => button.addEventListener('click', () => { $$('#viewStyle button').forEach((item) => item.classList.toggle('active', item === button)); applyViewStyle(button.dataset.style) }))
 $('#gridBtn').addEventListener('click', () => { if (!grid) return; grid.visible = !grid.visible; $('#gridBtn').classList.toggle('active', grid.visible) })
 // 体元预览开关：已显示则关闭；否则调用 buildVoxelPreview，场景无可体元化对象时提示。
@@ -9824,6 +10102,7 @@ $('#openSceneProxyBtn').addEventListener('click', openSceneProxyDialog)
 //   route 里显式判空，创建完成前的点击视为“未接管”。
 createMenubar({
   root: $('#menubar'),
+  // 按当前视图分发场景命令，向菜单调用方报告是否已处理。
   route: (item) => {
     if (!item.dataset.sceneCommand || viewKind !== '2d') return false
     streamWorkspace.command(item.dataset.sceneCommand)
@@ -9837,6 +10116,7 @@ const modelLayoutStatus = $('#modelLayoutStatus')
 const openModelLayoutBtn = $('#openModelLayoutBtn')
 let modelLayoutLoad = null
 
+// 按需加载模型并列设计稿，失败时清除请求缓存以便重试。
 async function loadModelLayout() {
   modelLayoutStatus.textContent = t('正在加载模型并列预览…')
   modelLayoutStatus.hidden = false
@@ -9883,27 +10163,27 @@ window.addEventListener('keydown', (event) => {
 // Each workbench keeps its own project. Opening the other workbench only
 // changes the view; an explicit temperature selection changes its solver.
 streamWorkspace = createStreamWorkspace({
-  toast, onModeChange: renderModelSelection, onSceneKind: setSceneKind,
-  // 外壳里的按钮（返回直接模拟、运行方式切换等）改变操作时，主界面同步并重排布局。
-  onOperationChange: (command) => { sceneOperation = command; applyLayout() },
+  toast, sceneRunHint, onModeChange: renderModelSelection, onSceneKind: setSceneKind,
+  // 影像工作台改变自己的操作（反演、同化、返回直接模拟）后重排布局。
+  onOperationChange: () => applyLayout(),
+  // 三维反演卡片里的“返回模拟”只影响三维场景，不改动影像工程。
+  onSceneSimulate: () => setSceneOperation('simulate'),
+  // 更新二维共享字段快照，避免把载入工程误判为一次用户编辑。
   onProjectLoaded: () => resetSharedSnapshot('2d')
 })
 sharedSnapshots['2d'] = streamWorkspace.readShared()
-// 工作台的草稿里可能保存着上次的操作：主界面采用它，两边一致（场景类型默认三维）。
-try { sceneOperation = streamWorkspace.operation(); if (sceneOperation !== 'simulate') applyLayout() } catch { sceneOperation = 'simulate' }
-// 菜单里的反演 / 同化对“当前场景”生效：二维影像里直接配置；三维场景里记下操作并给出提示（引擎尚未接入）。
+// 像元反演 / 同化菜单项只在二维影像里可用（见 renderModelSelection），直接交给影像工作台。
 for (const item of document.querySelectorAll('[data-stream-command]')) {
-  item.addEventListener('click', () => {
-    const command = item.dataset.streamCommand
-    if (command === 'show') chooseModelFamily('pixel')
-    else setSceneOperation(command)
-  })
+  item.addEventListener('click', () => { if (viewKind === '2d') streamWorkspace.command(item.dataset.streamCommand) })
 }
+$('#openSceneInversionBtn').addEventListener('click', () => setSceneOperation('inversion'))
 
 const runHistory = createRunHistory({
+  // 按当前工作台提供历史记录所需的工程路径和输出根目录。
   context: () => viewKind === '2d'
     ? { ...streamWorkspace.historyContext(), workspace: 'pixel' }
     : { workspace: 'scene', projectPath: state.inputPath, outputRoot: '' },
+  // 像元记录交给影像工作台，三维记录按运行输出目录打开结果。
   openRun: async (run) => {
     if (run.workspace === 'pixel') return streamWorkspace.openHistoryRun(run.outputDir)
     return showResults('image', null, run.outputDir)
@@ -9972,6 +10252,7 @@ async function showHelp(topic) {
   $('#helpDialog').hidden = false
   $('#closeHelpBtn').focus()
 }
+// 收起帮助对话框，不改变当前操作与模型。
 const hideHelp = () => { $('#helpDialog').hidden = true }
 for (const item of document.querySelectorAll('[data-help]')) item.addEventListener('click', () => showHelp(item.dataset.help))
 $('#closeHelpBtn').addEventListener('click', hideHelp)
@@ -10078,9 +10359,13 @@ $('#presetForm').addEventListener('submit', savePreset)
 
 // 分组 5：结果与分析入口按钮（图像/三维/时间/角度/波段/变化）、结果对话框标签页与操作、
 //   日志清空、XML(project.json) 抽屉、全局快捷键、运行计时刷新。
-$('#engineBtn').addEventListener('click', chooseEngine)
+$('#engineBtn').addEventListener('click', showEngineDialog)
+$('#closeEngineBtn').addEventListener('click', hideEngineDialog)
+$('#engineDialog').addEventListener('click', (event) => { if (event.target === $('#engineDialog')) hideEngineDialog() })
+$('#engineForm').addEventListener('submit', (event) => { event.preventDefault(); void applyEngine($('#engineCustomPath').value.trim()) })
+$('#engineRestoreBtn').addEventListener('click', () => applyEngine(''))
 $('#openOutputBtn').addEventListener('click', () => showResults('image'))
-$('#openImageResultsTopBtn').addEventListener('click', () => showResults('image'))
+$('#openImageResultsTopBtn').addEventListener('click', () => (viewKind === '2d' ? showPixelResults() : showResults('image')))
 $('#open3dResultsTopBtn').addEventListener('click', () => showResults('3d'))
 $('#openVideoResultsTopBtn').addEventListener('click', () => showResults('video'))
 $('#openTimeAnalysisBtn').addEventListener('click', () => showResults('analysis', 'time'))
@@ -10114,10 +10399,10 @@ $('#xmlEditor').addEventListener('input', () => { state.xmlText = $('#xmlEditor'
 // 应用手动编辑：解析 project.json → 替换 state.project/config → 保存成功后刷新场景与检查器；
 //   解析失败提示“JSON 格式错误”。
 // C1-1：检查器另有未写入文本的修改时，“应用”会以 JSON 文本为准丢弃它们——先确认（取消则不应用）。
-$('#applyXmlBtn').addEventListener('click', async () => { try { if (state.xmlManualEdit && state.inspectorEditsPending && !window.confirm('检查器里有尚未写入 JSON 文本的修改，应用 JSON 文本将丢弃这些修改。是否继续？')) return; const project = parseProjectJson(state.xmlText); const mode = project.mode; state.project = project; state.config = ensureMaterialPresets(project.configuration); state.xmlManualEdit = false; state.inspectorEditsPending = false; selectMode(mode); if (await saveXml()) { refreshFromState(); restoreActualScene(); renderInspector(); $('#xmlDrawer').hidden = true } } catch (error) { toast('JSON 格式错误', error.message, 'error') } })
+$('#applyXmlBtn').addEventListener('click', async () => { try { if (state.xmlManualEdit && state.inspectorEditsPending && !window.confirm(t('检查器里有尚未写入 JSON 文本的修改，应用 JSON 文本将丢弃这些修改。是否继续？'))) return; const project = parseProjectJson(state.xmlText); const mode = project.mode; state.project = project; state.config = ensureMaterialPresets(project.configuration); state.xmlManualEdit = false; state.inspectorEditsPending = false; selectMode(mode); if (await saveXml()) { refreshFromState(); restoreActualScene(); renderInspector(); $('#xmlDrawer').hidden = true } } catch (error) { toast('JSON 格式错误', error.message, 'error') } })
 // 全局快捷键：Ctrl/Cmd+S 保存，Ctrl/Cmd+Shift+S 另存为，F5 运行，F7 打开 STREAM 工作区；
 //   Esc 按固定优先级只关闭最上层的一个对话框/抽屉
-//   （scene-proxy → 参考图 → 参考 → 结果 → 对象属性 → 场景对象 → 材质 → 几何 → 预设 → 新建工程 → XML 抽屉）。
+//   （scene-proxy → 参考图 → 参考 → 结果 → 对象属性 → 场景对象 → 材质 → 几何 → 预设 → 新建工程 → 另存为 → 计算引擎 → XML 抽屉）。
 window.addEventListener('keydown', (event) => {
   const save = (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's'
   const modal = document.querySelector('dialog[open]')
@@ -10138,34 +10423,57 @@ window.addEventListener('keydown', (event) => {
     event.preventDefault()
     chooseModelFamily(viewKind === '2d' ? familyOf(state.mode) : 'pixel')
   }
-  if (event.key === 'Escape') { if (!$('#sceneProxyDialog').hidden) hideSceneProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#xmlDrawer').hidden) closeXmlDrawer() }
+  if (event.key === 'Escape') { if (!$('#sceneProxyDialog').hidden) hideSceneProxyDialog(); else if (!$('#referenceImageDialog').hidden) hideReferenceImage(); else if (!$('#referenceDialog').hidden) hideReferenceDialog(); else if (!$('#resultDialog').hidden) hideResults(); else if (!$('#objectAttributeDialog').hidden) hideObjectAttributeDialog(); else if (!$('#objectDialog').hidden) hideObjectDialog(); else if (!$('#materialDialog').hidden) hideMaterialDialog(true); else if (!$('#geometryDialog').hidden) hideGeometryDialog(); else if (!$('#presetDialog').hidden) hidePresetDialog(); else if (!$('#projectDialog').hidden) hideProjectDialog(); else if (!$('#saveAsDialog').hidden) hideSaveAsDialog(); else if (!$('#engineDialog').hidden) hideEngineDialog(); else if (!$('#xmlDrawer').hidden) closeXmlDrawer() }
 })
 // 运行中每 250 ms 刷新一次进度/耗时显示。
 setInterval(() => { if (state.running) renderRunProgress() }, 250)
 
-// 引擎路径设置的提示与被拒绝时的提示文案：自定义引擎必须先加入服务端环境变量
-//   STREAM_STUDIO_ENGINE_ALLOWLIST 并重启，否则运行被拒绝。
-const ENGINE_PROMPT = '引擎可执行文件路径（留空恢复内置引擎）。自定义路径须先由管理员加入服务端环境变量 STREAM_STUDIO_ENGINE_ALLOWLIST（多个路径用系统路径分隔符分隔，Windows 为分号 ;），并重启 Stream Studio，否则运行会被拒绝。'
-const ENGINE_REJECTED_HINT = '自定义引擎不在允许列表中：请将该路径加入环境变量 STREAM_STUDIO_ENGINE_ALLOWLIST后重启 Stream Studio，或在“引擎”中留空以恢复内置引擎。'
+// 自定义引擎被拒绝时的提示文案：必须先加入服务端环境变量 STREAM_STUDIO_ENGINE_ALLOWLIST 并重启。
+const ENGINE_REJECTED_HINT = '自定义引擎不在允许列表中：请将该路径加入环境变量 STREAM_STUDIO_ENGINE_ALLOWLIST，然后重启 Stream Studio，或在“引擎”中留空以恢复内置引擎。'
 
-// 作用：选择自定义引擎可执行文件。Facet 模式只显示当前引擎；选择对话框取消（null）则不变；
-//   空路径或等于默认路径表示恢复内置引擎。设置后重新加载计算设备列表。
-async function chooseEngine() {
-  if (state.mode === 'eFacetRT' || state.mode === 'eFacetEB') { toast('SE Facet 引擎', state.executable); return }
-  let path
-  try { path = await api.chooseExecutable(t(ENGINE_PROMPT)) }
-  catch (error) { toast('无法设置引擎', error.message, 'error'); return }
-  if (path === null) return
-  if (!path || path === state.defaultExecutable) {
-    state.executable = state.defaultExecutable; state.executableExists = state.defaultExecutableExists
-    setRunning(false); addLog(`已恢复内置 SE 引擎：${state.executable}`, 'success')
+// 作用：打开“计算引擎”对话框。用页内对话框而不是 window.prompt：桌面版（Electron）不支持后者。
+const ENGINE_NOTE = '面元、体元和光线追踪共用同一个引擎程序。自定义引擎须先由管理员加入允许列表。'
+function showEngineDialog() {
+  if (state.running) { toast('无法设置引擎', '模拟运行中，请停止后再试', 'error'); return }
+  $('#engineCurrentPath').textContent = state.executable || '—'
+  $('#engineCustomPath').value = state.executable && state.executable !== state.defaultExecutable ? state.executable : api.savedExecutable()
+  $('#engineCustomPath').placeholder = state.defaultExecutable || ''
+  setEngineDialogStatus(ENGINE_NOTE)
+  $('#engineDialog').hidden = false
+  setTimeout(() => $('#engineCustomPath').focus(), 0)
+}
+
+function hideEngineDialog() { $('#engineDialog').hidden = true }
+
+function setEngineDialogStatus(message, warning = false) {
+  $('#engineDialogStatus').textContent = message
+  $('#engineDialogStatus').classList.toggle('warning', warning)
+}
+
+// 作用：使用 path 指定的引擎；空路径或等于内置路径表示恢复内置引擎。
+// 说明：自定义路径先交服务端检查（枚举计算设备会校验允许列表并实际启动该程序），通过后才切换。
+async function applyEngine(path) {
+  const custom = Boolean(path) && path !== state.defaultExecutable
+  const buttons = [$('#engineApplyBtn'), $('#engineRestoreBtn')]
+  buttons.forEach((button) => { button.disabled = true })
+  try {
+    if (custom) {
+      setEngineDialogStatus('正在检查引擎…')
+      await api.devices(path, true)
+    }
+    if (state.running) throw new Error('模拟运行中，请停止后再试')
+    api.saveExecutable(custom ? path : '')
+    state.executable = custom ? path : state.defaultExecutable
+    state.executableExists = custom || state.defaultExecutableExists
+    setRunning(false)
+    addLog(custom ? `计算引擎：${path}` : `已恢复内置 SE 引擎：${state.executable}`, 'success')
     loadComputeDevices()
-    return
+    hideEngineDialog()
+  } catch (error) {
+    setEngineDialogStatus(isEngineAllowlistError(error) ? ENGINE_REJECTED_HINT : error.message, true)
+  } finally {
+    buttons.forEach((button) => { button.disabled = false })
   }
-  state.executable = path; state.executableExists = true; setRunning(false)
-  loadComputeDevices()
-  addLog(`SE 引擎：${path}`, 'success')
-  addLog('自定义引擎须已加入服务端 STREAM_STUDIO_ENGINE_ALLOWLIST，否则运行时会被拒绝', 'warning')
 }
 
 // 作用：判断错误是否来自引擎白名单（ENGINE_ALLOWLIST）拒绝，用于给出针对性提示。
@@ -10204,8 +10512,10 @@ async function init() {
   offerProjectDraft(draft)
 }
 
+bindDialogFocus()
+
 // 启动界面本地化；语言切换后回调重绘依赖 t() 的动态内容（检查器、导航徽标、场景范围/航线/太阳提示）。
-startLocalization({ onChange: () => {
+startLocalization({ /* 本地化设置变化后刷新模型控件、检查器和场景相关标签。 */ onChange: () => {
   renderModelSelection()
   renderInspector()
   if (!state.config) return

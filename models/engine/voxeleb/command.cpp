@@ -7,7 +7,7 @@
 //      船体水温上传、目标 1/L 估计、散射/太阳可见度统计的清零与读回、诊断 JSON 输出
 //   B. Command::create / destroy：fence 与信号量的创建和销毁
 //   C. Command::runEB：单节点能量平衡全流程（跳过短波 → gap → 直射 → 多次散射 → 直射 TIR →
-//      气动阻抗 → ≤50 次 [diffuseTIR, bio, evapo, budget] 迭代 → 收尾 → updateTp）
+//      气动阻抗 → [diffuseTIR, bio, evapo, budget] 常规迭代及可选 MOST 括号法回退 → 收尾 → updateTp）
 //   D. Command::runRT：传感器成像（out 阶段，二维派发）
 //   E. Command::runFluid：LBM 流体步进（fluidLbm + fluidCommit，32 步一批）
 //   F. Command::submit / recordCommandBuffer / waitFence：单阶段录制、提交与同步
@@ -31,6 +31,7 @@
 #include "../shared/histream/vkcheck.h"
 #include "../shared/geometry/voxelflags.h"
 #include "../shared/geometry/voxellimits.h"
+#include "../shared/physics/physical_flow.h"
 #include "../shared/physics/unified_exchange.h"   // 2026-12-08 公式统一：Deardorff w*、ν(T, p)
 #include "../shared/physics/urban_aerodynamics.h"
 #include <cstdlib>
@@ -61,8 +62,10 @@ struct PassTiming {
     int pendingStage{-1};
     std::chrono::steady_clock::time_point start{};
 };
+// 各派发阶段共用同一个进程内计时表。
 PassTiming& passTiming() { static PassTiming timing; return timing; }
 
+// 按阶段输出累计耗时及单次最短耗时，便于定位调度开销。
 void printPassTiming()
 {
     static const char* names[] = {"gap", "directVNIR", "directTIR", "scatteringVNIR", "diffuseTIR", "bio",
@@ -117,7 +120,7 @@ void clearShortwaveFields(const std::shared_ptr<VoxelebIO>& modelio)
     if (modelio->setting.imageEnvironment != 0 && modelio->m_voxelio->m_pRadsBuffer
         && modelio->m_voxelio->m_pRadsBuffer->buffer) {
         // 步骤 3：光学成像用的多次散射环境项存放在辐射场缓冲 1.5×DIFFUSENUM×体元数 的偏移之后，
-        // 每个 VoxelRad 容纳 2 个 float，所以字节数按 (floats+1)/2 向上取整（布局见 buffer.cpp，待核对）。
+        // 每条记录容纳两个 float，记录数向上取整后再乘 sizeof(VoxelRad) 得到清零字节数。
         const VkDeviceSize layoutVoxels = static_cast<VkDeviceSize>(voxelflags::testRadianceVoxels(modelio->n_voxel));
         const VkDeviceSize environmentOffset = layoutVoxels * DIFFUSENUM * 3 / 2 * sizeof(VoxelRad);
         const VkDeviceSize environmentFloats =
@@ -163,6 +166,7 @@ uint32_t readEnergyState(const std::shared_ptr<VoxelebIO>& modelio, const nvvk::
     return count;
 }
 
+// 同步更新交换参数缓冲，并使写入结果对后续计算可见。
 void uploadExchangeParameters(const std::shared_ptr<VoxelebIO>& modelio)
 {
     if (!modelio->m_pFluidParameters)
@@ -179,6 +183,7 @@ void uploadExchangeParameters(const std::shared_ptr<VoxelebIO>& modelio)
     commandPool.submitAndWait(command);
 }
 
+// 将稳定度开关和 1/L 一并上传；关闭时清零逆长度。
 void uploadStability(const std::shared_ptr<VoxelebIO>& modelio, bool enabled, double inverseL)
 {
     modelio->fluidParameters.localExchange.y = enabled ? 1.0f : 0.0f;
@@ -215,7 +220,7 @@ double nodeAirDensity(const Meteo& meteo)
 // rho and cp as in shader/global.glsl).
 double desiredInverseObukhov(double sensibleHeat, double ustar, double airTemperatureK, double height, double rho)
 {
-    // 2026-11-28: gravity 9.81 -> standard gravity 9.80665 (src/base/physical_constants.h, shader/global.glsl GEARTH);
+    // 标准重力加速度为 9.80665 m/s²，与着色器 GEARTH 的约定一致。
     // rho: node moist-air density instead of the constant 1.2047.
     constexpr double cp = 1004.0, kappa = 0.4, gravity = 9.80665;
     const double u = std::max(ustar, 0.001);
@@ -409,6 +414,7 @@ void writeScatteringStats(const std::shared_ptr<VoxelebIO>& modelio,
         std::cerr << "voxeleb: warning: cannot write scattering diagnostics: " << file.string() << '\n';
         return;
     }
+    // 有限值按十位有效数字输出，非有限值写成 JSON null。
     const auto jsonNumber = [](double value) {
         if (!std::isfinite(value)) return std::string("null");
         std::ostringstream text;
@@ -523,31 +529,36 @@ bool Command::create(std::shared_ptr<VoxelebIO> &modelio){
 // 模块 C：runEB —— 单个时间节点的 VoxelEB 能量平衡完整流程（GPU 阶段的主调度）。
 // 输入：modelio（setting 推送常量、气象 meteo、太阳角 angles、各开关与缓冲）；
 // 输出：体元温度/通量缓冲（GPU 内）、energyIterations / energyFinalUnconvergedStateCount /
-//       写回收敛诊断，并按失败体元比例决定是否提交温度历史。
+//       写回收敛诊断；超出失败比例阈值时报告警告，仍提交温度历史。
 // 步骤：1 准备；2 判定是否跳过短波；3 短波（太阳可见度 → 直射 → 多次散射 → 诊断文件）；
-//       4 直射热红外；5 初始化迭代状态；6 气动阻抗/稳定度；7 能量平衡主迭代（最多 50 次）；
-//       8 用最终温度刷新并 finalize；9 updateTp 提交温度历史。每个阶段 submit 后 waitFence。
+//       4 直射热红外；5 初始化迭代状态；6 气动阻抗/稳定度；7 常规迭代最多 50 次，MOST 未闭合可继续回退；
+//       8 用最终温度刷新并 finalize；9 updateTp 提交温度历史。批处理时在 budget 后统一等待。
 stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &modelio, double maximum) {
     using namespace stream_engine;
-
     modelio->m_currentSemaphore = 1;
+    auto convergence = EnergyConvergence::Passed;
+    physical_flow::runEnergyStep(
+        [&] { runShortwave(modelio, true); },
+        [&] { solveCoupledEnergy(modelio); },
+        [&] {
+            // 超限仍提交可用状态；敏感性快照必须保留上一节点的历史。
+            const auto decision = classifyEnergyConvergenceRobust(modelio->energyFailedVoxelCount,
+                modelio->energyActiveVoxelCount, maximum);
+            convergence = decision.status;
+            modelio->energyExceededMaximum = decision.exceededMaximum;
+            if (modelio->beforeHistoryCommit) modelio->beforeHistoryCommit();
+            commitHistory(modelio);
+            modelio->energyStateCommitted = true;
+        });
+    if (voxelflags::passTimingEnabled()) printPassTiming();
+    return convergence;
+}
 
-    // 步骤 1：X/Z 展开线性工作组，每线程处理一个体元。
+void Command::solveCoupledEnergy(std::shared_ptr<VoxelebIO>& modelio) {
+    using namespace stream_engine;
     const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
     const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
-    auto & descSet = modelio->m_descSet;
     auto & setting = modelio->setting;
-
-
-    //--------------------------------------------------
-
-    int stageInt = 0;
-
-    std::vector<VkSemaphore> beginSemaph;
-    beginSemaph.emplace_back(modelio->m_semaphores[0]);
-
-    // 步骤 2–3：短波（太阳可见度、直射、多次散射）。2026-12-16 原样移到 runShortwave（敏感度热启动复用），逐位不变。
-    runShortwave(modelio, true);
 
     // 步骤 4：直射热红外 pass（当前着色器已禁用：清零 directTrad 后即返回，
     // 天空向下长波由后面的 diffuseTIR 一并计入，见 voxelrad_direct_TIR.comp 文件头）。
@@ -606,11 +617,13 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
                                                   static_cast<float>(modelio->soilBottomBoundary), 0.0f};
     }
     urban::Exchange urbanExchange;
+    // 仅在街谷模式下由气象风和对流速度更新城市交换参数。
     const auto updateUrbanExchange = [&]() {
         if (!urbanCanyon) return;
         const double wind = stream::unified::effectiveWind(double(modelio->meteo.u), modelio->sceneConvectiveVelocity);
+        // 2026-12-08 参数统一：街谷路面与增强风着色器使用相同的 kB⁻¹ 覆盖。
         urbanExchange = urban::macdonaldExchange(modelio->urbanCanyon, modelio->urbanIndices, modelio->meteo.z, wind, rhoCpAir,
-                                                 stability ? inverseL : 0.0, airViscosity);
+                                                 stability ? inverseL : 0.0, airViscosity, modelio->heatRoughnessKb);
         modelio->fluidParameters.urbanExchange.x = 1.0f;
         modelio->fluidParameters.urbanExchange.y = static_cast<float>(urbanExchange.road);
         modelio->fluidParameters.urbanExchange.z = 0.0f;
@@ -670,7 +683,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
         if (!(modelio->shipWaterK > 1.0)) modelio->shipWaterK = airTemperatureK;
         uploadShipWaterTemperature(modelio, modelio->shipWaterK);
     }
-    // 稳定度收敛容差：|Δ(z/L)| ≤ 0.02 + 0.02·|z/L|（经验阈值，来源待核对）。
+    // 稳定度判据采用绝对项加相对项：|Δ(z/L)| 的容差为 0.02 + 0.02·|z/L|。
     // |delta(z/L)| below which 1/L counts as converged.
     const auto stabilityTolerance = [](double zeta) { return 0.02 + 0.02 * std::abs(zeta); };
     // 2026-12-08 收敛控制（不改物理公式）：1/L 的显热容差 ΔH（W m-2，与 STREAM 的阵风显热容差 kGustTolerance 相同），
@@ -688,7 +701,8 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     bool bracketMode = false;
     double bracketLow = std::numeric_limits<double>::quiet_NaN(), bracketHigh = bracketLow;
     int bracketExpansions = 0, bracketInner = 0;
-    int iterationLimit = kNormalIterations;
+    // 预留 MOST 的最大回退预算，是否实际进入仍在普通迭代末轮决定。
+    const int iterationLimit = kNormalIterations * (stability ? 1 + kBracketBudget : 1);
     modelio->stabilityBracketIterations = 0;
     // 步骤 7：能量平衡主迭代，最多 50 次（开 MOST 且未闭合时再加括号法回退，见上）。每次：diffuseTIR（长波入射）→ bio（前 25 次）→ evapo
     // （H/LE/G 通量）→ 清零 EBState → budget（牛顿更新温度，并原子统计未收敛状态数）→ 可选的
@@ -698,12 +712,14 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     // 各阶段之间仍有完整的 SSBO 屏障。大场景限制命令长度；逐阶段计时时保留单独提交。
     const bool batchEnergy = modelio->n_voxel <= 262144 && !voxelflags::passTimingEnabled() &&
         !stream_engine::environment("STREAM_ENGINE_VOXEL_SEPARATE_PASSES");
+    // 录制一轮辐射、生理、蒸散和热收支；收尾轮只核验最终温度。
     const auto energyPasses = [&](int iteration, bool finalize) {
         VkCommandBuffer batch = VK_NULL_HANDLE;
         if (batchEnergy) {
             batch = modelio->m_genCmdBuf.createCommandBuffer();
             m_inFlight.push_back(batch);
         }
+        // 单阶段模式逐次等待；批处理模式在 budget 读回统计时等待整批。
         const auto pass = [&](VoxelEBStage stage) {
             const bool budget = stage == VoxelEBStage::budget;
             submit(modelio, stage, voxelSize1D, std::nullopt, std::nullopt,
@@ -720,7 +736,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
         setting.energyFinalize = finalize ? 1 : 0;
         pass(VoxelEBStage::budget);
     };
-    for(int kiter = 0;kiter < iterationLimit; kiter++) {
+    const auto iterate = [&](int kiter) {
         energyPasses(kiter, false);
         modelio->energyIterations = kiter + 1;
         EBState state{};
@@ -811,7 +827,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
                 modelio->inverseObukhov = inverseL;
             }
         }
-        if (kiter >= 2 && outside == 0U && stabilityConverged && canyonConverged && exchangeConverged) break;
+        if (kiter >= 2 && outside == 0U && stabilityConverged && canyonConverged && exchangeConverged) return true;
         if (bracketMode) {
             // 括号法回退：冻结 1/L 直到温度、w*、街谷闭合（或冻结迭代达到上限），再按误差符号移动 1/L。
             ++modelio->stabilityBracketIterations;
@@ -829,7 +845,7 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
                         static_cast<double>(1 << std::min(bracketExpansions++, 6));
                     next = std::clamp(inverseL + (error > 0.0 ? step : -step), -5.0 / height, 1.0 / height);
                 }
-                if (next == inverseL) break;   // 已在 ζ 限幅处仍指向外侧：区间内无根
+                if (next == inverseL) return true;   // 已在 ζ 限幅处仍指向外侧：区间内无根
                 inverseL = next;
                 modelio->inverseObukhov = inverseL;
                 bracketInner = 0;
@@ -839,28 +855,24 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
                 if (urbanCanyon) updateUrbanExchange();
                 evaluateAerodynamics();
             }
-            continue;
+            return false;
         }
         if (!stabilityConverged || !exchangeConverged) {
             if (urbanCanyon) updateUrbanExchange();
             if (!stability) uploadExchangeParameters(modelio);
             evaluateAerodynamics();
         }
-        if (updateMost && kiter + 1 == kNormalIterations) {
+        if (kiter + 1 == kNormalIterations) {
+            if (!updateMost) return true; // 无可用地面列时不消耗 MOST 预算。
             // 普通迭代预算用完仍未闭合：进入括号法回退（见上）。
             // 注（2026-12-14 实测复核 A9-1）：此处不能用 !stabilityConverged 门控——傍晚 H 过零时
             // 50 次处 1/L 可能瞬时落入近中性满足 stabilityConverged，但仍有数千体元未闭合（crop 节点 32）；
             // 括号法冻结 1/L 后温度场才能收敛，不可提前退出（crop-hapke 节点 36 在第 124 次闭合）。
             bracketMode = true;
-            iterationLimit = kNormalIterations * (1 + kBracketBudget);
             bracketInner = 0;
         }
-
-
-
-        //--------------------------------------------------
-
-    }
+        return false;
+    };
     // 步骤 8：收尾。budget 最后一次更新了温度，因此用最终温度刷新长波/生理/通量，
     // 再以 energyFinalize=1 派发 budget（只写 G 并检查残差，不再更新温度），
     // 最后一次读回的 EBState.count 记为最终未收敛状态数。
@@ -868,7 +880,8 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     // exchange fluxes at that final temperature before advancing history.
     // The final budget dispatch checks residuals without another Newton
     // update. An invalid candidate restores its previous temperature.
-    energyPasses(modelio->energyIterations, true);
+    // 迭代停止也可能是限幅或预算用尽；只按终评的实际残差分级。
+    physical_flow::couple(iterationLimit, iterate, [&] { energyPasses(modelio->energyIterations, true); });
     EBState finalState{};
     modelio->energyFinalUnconvergedStateCount = readEnergyState(modelio, stateReadback, &finalState);
     modelio->energyActiveVoxelCount = 0;
@@ -881,21 +894,6 @@ stream_engine::EnergyConvergence Command::runEB(std::shared_ptr<VoxelebIO> &mode
     modelio->energyFinalized = true;
     setting.energyFinalize = 0;
     modelio->m_pAlloc->destroy(stateReadback);
-
-    // 2026-12-01 健壮优先：未收敛比例超过 maximum 不再中止，降为 Warning（结果可疑，已标注）。
-    const auto decision = classifyEnergyConvergenceRobust(modelio->energyFailedVoxelCount,
-        modelio->energyActiveVoxelCount, maximum);
-    const auto convergence = decision.status;
-    modelio->energyExceededMaximum = decision.exceededMaximum;
-    // 步骤 9：提交本节点的温度历史（超过阈值的节点同样提交，后面的节点沿用它的状态）。
-    // 2026-12-16：control.voxelSensitivity 在过境节点提交前快照（未配置时为空，什么都不做）。
-    if (modelio->beforeHistoryCommit) modelio->beforeHistoryCommit();
-    submit(modelio, VoxelEBStage::updateTp, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-    modelio->energyStateCommitted = true;
-
-    if (voxelflags::passTimingEnabled()) printPassTiming();
-    return convergence;
 }
 
 
@@ -1040,6 +1038,7 @@ void Command::runEnergyFixed(std::shared_ptr<VoxelebIO> &modelio, int iterations
     waitFence(modelio);
     submit(modelio, VoxelEBStage::aero, voxelSize1D, std::nullopt, std::nullopt, stateReadback.buffer);
     waitFence(modelio);
+    // 固定交换条件下推进扰动解，最后一轮仅刷新通量并读取残差。
     const auto passes = [&](int iteration, bool finalize) {
         if (!finalize) setting.energyIteration = iteration;
         submit(modelio, VoxelEBStage::diffuseTIR, voxelSize1D, std::nullopt, std::nullopt);
@@ -1055,8 +1054,9 @@ void Command::runEnergyFixed(std::shared_ptr<VoxelebIO> &modelio, int iterations
         submit(modelio, VoxelEBStage::budget, voxelSize1D, std::nullopt, std::nullopt, stateReadback.buffer);
         waitFence(modelio);
     };
-    for (int kiter = 0; kiter < iterations; ++kiter) passes(kiter, false);
-    passes(iterations, true);
+    physical_flow::couple(iterations,
+        [&](int i) { passes(i, false); return false; },
+        [&] { passes(iterations, true); });
     setting.energyFinalize = 0;
     modelio->m_pAlloc->destroy(stateReadback);
 }

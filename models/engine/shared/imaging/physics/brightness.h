@@ -49,6 +49,7 @@ T planckT(const T& temperatureK, double wavelengthUm)
     return kPlanckC1 / std::pow(wavelengthUm, 5.0) / ad::expm1(kPlanckC2 / (wavelengthUm * temperatureK));
 }
 
+// 对标量或自动微分辐亮度反演亮温；非正输入返回 NaN。
 template <class T>
 T inversePlanckT(const T& radiance, double wavelengthUm)
 {

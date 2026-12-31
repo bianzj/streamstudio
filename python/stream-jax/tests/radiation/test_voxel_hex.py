@@ -13,6 +13,7 @@ from streamjax.io.histream_hex import prepare_hex_foliage
 from streamjax.radiation.voxel_rt import VoxelIllumination, VoxelOptics, VoxelScene, voxel_rt
 
 
+# 核对模型 10 间隙率、光学厚度及其参数导数。
 def test_native_model10_gap_statistics_optical_depth_and_derivatives(tmp_path):
     header_dir = Path(__file__).resolve().parents[4] / "models/engine/shared/geometry"
     source = tmp_path / "hex.cpp"
@@ -60,6 +61,7 @@ int main() {
         light = VoxelIllumination(jnp.array([0., 1., 0.]), 1., 0.)
         optics = VoxelOptics(jnp.zeros((1, 1)), jnp.zeros((1, 1)))
 
+        # 由相机覆盖率的补数求透过率。
         def transmission(q):
             axis_q = hex_medium.axis_q.at[0, :, 0, 1].set(q[:2])
             beta = hex_medium.face_beta.at[0, 0, 0, 3].set(q[2])
@@ -77,6 +79,7 @@ int main() {
             np.testing.assert_allclose(transform(transmission)(initial), derivative, rtol=1e-10)
 
 
+# 用原生 HEX 结果检查 OBJ 投影及单元描述量。
 def test_obj_projection_and_cell_descriptors_match_native_hexvoxel(tmp_path):
     header_dir = Path(__file__).resolve().parents[4] / "models/engine/shared/geometry"
     source = tmp_path / "obj.cpp"

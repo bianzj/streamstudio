@@ -48,6 +48,7 @@ constexpr double kPhotonDivisor = 119.626565638697;
 // (e.g. MODIS LAI 249-254 x 0.1 = 24.9-25.4 when the file does not declare nodata) through as real canopies.
 // nodata, negative and larger values are invalid; LAI = 0 (bare ground) stays valid.
 constexpr double kMaxLai = 20.0;
+// 只接受从零到模型上限之间的有限叶面积指数。
 inline bool validLai(double lai) { return std::isfinite(lai) && lai >= 0.0 && lai <= kMaxLai; }
 
 // 模块：光学光谱网格。

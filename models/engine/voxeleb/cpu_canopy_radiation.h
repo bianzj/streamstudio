@@ -1,3 +1,5 @@
+// VoxelEB CPU 冠层辐射：缓存稀疏体元的角度路径，供逐节点短波多次散射和长波交换复用。
+
 #pragma once
 // Included by cpu_voxeleb.cpp inside its implementation namespace. The immutable
 // visibility paths are shared by all spectral groups, orders and time nodes.
@@ -50,19 +52,23 @@ struct CanopyRadiation {
     std::array<Field, N> reflection{};
     std::vector<int> sensorBand;
 
+    // 并行分块，仅对有效体元索引调用回调。
     template<class F> void each(F fn) const {
         cpu::parallelRanges(cells.size(), 16, threads, [&](size_t begin, size_t end) {
             for (size_t i = begin; i < end; ++i) if (scene.m_voxelio->voxellinks[i].isValid) fn(i);
         });
     }
+    // 将方向余弦限于定义域，计算球形叶倾角分布的非负角核。
     static float spherical(float cosine) {
         const float c = std::clamp(cosine, -1.f, 1.f);
         return (std::max)(0.f, std::sqrt((std::max)(1.f - c*c, 0.f)) + (3.14159265358979323f - std::acos(c))*c);
     }
+    // 取固定光谱行末的热红外记录，按 1−反射率−透射率计算吸收率。
     float thermalAbsorptance(int spectral) const {
         const auto& tir = scene.m_meshio->fixedSpectrals.at(size_t(spectral) * (shortwaveBands + 1) + shortwaveBands);
         return 1.f - tir.reflectance - tir.transmittance;
     }
+    // 未指定逐列变体时使用网格材质的默认光谱行。
     float thermalAbsorptance(const MeshLink& material) const { return thermalAbsorptance(material.spectralId); }
 
     // Only absorptance survives across nodes; the spectral groups and image
@@ -82,6 +88,7 @@ struct CanopyRadiation {
         }
     }
 
+    // 解析体元光学属性与传感器波段，在内存预算内预存短波和长波路径。
     CanopyRadiation(const VoxelebIO& scene, int threads) : scene(scene), threads(threads),
         cells(scene.m_voxelio->voxellinks.size()), rays(scene, *scene.m_voxelio->nanoHandle.grid<int32_t>(), true),
         sw(cells.size()), lw(cells.size()), sideHits(cells.size()), emission(cells.size()), incident(cells.size()), induced(cells.size()) {
@@ -121,6 +128,7 @@ struct CanopyRadiation {
             else std::cerr << "VoxelEB CPU: invalid path cache size; using 512 MiB\n";
         }
         std::atomic<size_t> freeBytes{budget};
+        // 原子扣减共享缓存预算；余额不足时不保留该行。
         const auto keep = [&](std::unique_ptr<Row>& slot, std::unique_ptr<Row> row) {
             const size_t bytes = sizeof(Row) + row->terms.capacity() * sizeof(Term);
             auto available = freeBytes.load(std::memory_order_relaxed);
@@ -151,6 +159,7 @@ struct CanopyRadiation {
         std::cout << "VOXEL_PATH_CACHE\tbytes=" << budget - freeBytes.load() << "\tlimit=" << budget << std::endl;
     }
 
+    // 优先返回对应波段的缓存行；未命中则在调用方的临时行重建。
     const Row& paths(size_t i, bool thermal, Row& scratch) const {
         const auto& cached = thermal ? lw[i] : sw[i];
         if (cached) return *cached;
@@ -158,6 +167,7 @@ struct CanopyRadiation {
         return scratch;
     }
 
+    // 逐方向记录遮挡贡献与天空透过率，再归一化体元角度权重。
     void build(size_t i, Row& row, bool thermal) const {
         const auto& v = scene.m_voxelio->voxellinks[i];
         const auto& cell = cells[i];
@@ -267,6 +277,7 @@ struct CanopyRadiation {
         return result;
     }
 
+    // 分组推进短波散射，累加直射、漫射及光合有效辐射分量。
     void shortwave(std::vector<CanopyState>& state) {
         const auto sun = glm::normalize(scene.light.direction);
         const bool beam = sun.y > solarCutoff;
@@ -379,6 +390,7 @@ struct CanopyRadiation {
             first = end;
         }
     }
+    // 先混合受光面与背阴面的热发射，再沿长波路径求各体元吸收量。
     void longwave(std::vector<CanopyState>& state) {
         each([&](size_t i) {
             const auto& s = state[i];

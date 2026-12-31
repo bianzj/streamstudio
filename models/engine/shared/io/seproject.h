@@ -1,3 +1,5 @@
+// 多模式工程的共享入口：识别工程、解析执行模式、读取对应配置和运行目录。
+
 #pragma once
 
 #include <cpl_json.h>

@@ -47,7 +47,9 @@ struct AtmosphereCorrection
 namespace atmosphere_range {
 inline constexpr double kWaterVaporRange[2] = {0.0, 20.0};   // 水汽柱 g cm-2
 inline constexpr double kVisibilityRange[2] = {0.5, 200.0};  // 能见度 km
+// 将水汽量限制在查找表支持的坐标范围内。
 inline double clampWaterVapor(double value) { return std::clamp(value, kWaterVaporRange[0], kWaterVaporRange[1]); }
+// 对能见度限幅，避免超出 LUT 轴范围外推。
 inline double clampVisibility(double value) { return std::clamp(value, kVisibilityRange[0], kVisibilityRange[1]); }
 } // namespace atmosphere_range
 
@@ -79,12 +81,14 @@ struct Table
     std::map<std::tuple<std::string, std::string, int, int, int, int>, Spectrum> spectra;
 };
 
+// 将离散坐标轴排序去重，便于二分查找相邻节点。
 inline void uniqueSort(std::vector<float>& values)
 {
     std::sort(values.begin(), values.end());
     values.erase(std::unique(values.begin(), values.end()), values.end());
 }
 
+// 按波长同步重排光谱各列，保持同一采样点的数据对应。
 inline void sortSpectrum(Spectrum& spectrum)
 {
     const std::size_t count = std::min(spectrum.wavelength.size(),
@@ -106,6 +110,7 @@ inline void sortSpectrum(Spectrum& spectrum)
     spectrum.pathRadiance.swap(pathRadiance);
 }
 
+// 将浮点坐标量化为千分单位的整数查找键。
 inline int key(float value) { return static_cast<int>(std::lround(value * 1000.0f)); }
 
 // 读取 SMLUT001（小端 float32 规则网格，tools/convert-atmosphere-lut.mjs 生成）。
@@ -277,6 +282,7 @@ inline const Table& cached(const std::string& path)
     return found->second;
 }
 
+// 查找包围目标值的轴节点；超出两端时返回同一边界两次。
 inline std::pair<float, float> bracket(const std::vector<float>& axis, float value)
 {
     if (value <= axis.front()) return {axis.front(), axis.front()};
@@ -285,6 +291,7 @@ inline std::pair<float, float> bracket(const std::vector<float>& axis, float val
     return {*(upper - 1), *upper};
 }
 
+// 在相邻波长之间插值，空谱返回默认样本。
 inline AtmosphereCorrection spectralSample(const Spectrum& spectrum, float wavelength)
 {
     if (spectrum.wavelength.empty()) return {};
@@ -301,6 +308,7 @@ inline AtmosphereCorrection spectralSample(const Spectrum& spectrum, float wavel
     };
 }
 
+// 计算上端或下端的线性权重，退化区间仅赋权给下端。
 inline float axisWeight(float value, float low, float high, bool upper)
 {
     if (high <= low) return upper ? 0.0f : 1.0f;
@@ -308,12 +316,14 @@ inline float axisWeight(float value, float low, float high, bool upper)
     return upper ? fraction : 1.0f - fraction;
 }
 
+// 检查模型和气溶胶名称是否收录在表中，空名称按缺省值处理。
 inline bool hasModel(const Table& table, const std::string& model, const std::string& aerosol)
 {
     return table.models.count(model.empty() ? kDefaultModel : model) &&
            table.aerosols.count(aerosol.empty() ? kDefaultAerosol : aerosol);
 }
 
+// 以纳米为单位判定波长是否在可用光谱范围内。
 inline bool wavelengthCovered(float wavelengthNm)
 {
     return wavelengthNm >= kMinWavelengthNm && wavelengthNm <= kMaxWavelengthNm;

@@ -34,11 +34,13 @@ const MAX_READ_CHUNK_BYTES = 256 * 1024 * 1024
 // 单个数值 / 键名 / 标量文本允许跨块保留的最大字节数；超过说明文件已损坏（正常数值不会超过 30 字节）。
 const TOKEN_CARRY_BYTES = 4096
 
+// 解析读取块的字节预算并处理无效设置。
 export function facetReadChunkBytes(override) {
   const value = Math.floor(Number(override ?? process.env.STREAM_STUDIO_FACET_READ_CHUNK_BYTES))
   return value >= 1 ? Math.min(value, MAX_READ_CHUNK_BYTES) : DEFAULT_READ_CHUNK_BYTES
 }
 
+// 按量级把字节数格式化成诊断文本。
 const bytesLabel = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB`
   : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`)
 
@@ -62,6 +64,7 @@ export function assertResultFileSize(path) {
 // 结果等于 Number() 的正确舍入值（Clinger 快速路径）。不满足条件（有效数字过多、指数过大、含其他字符）
 // 返回 NaN 哨兵，由调用方回退到 Number(文本)。
 const POWERS_OF_TEN = Array.from({ length: 23 }, (_, power) => Number('1e' + power))
+// 直接扫描缓冲区内的十进制字段，避免常见数字转字符串。
 function fastDecimal(buffer, start, end) {
   let index = start
   let negative = false
@@ -129,6 +132,7 @@ export function parseFacetNumberBytes(buffer, start, end) {
   return undefined
 }
 
+// 报告出错字段、从一开始的序号和原始数值片段。
 const invalidNumberError = (key, index, buffer, start, end) =>
   new Error(`${key} 包含无效数值（第 ${index + 1} 个：“${buffer.toString('latin1', start, Math.min(end, start + 32))}”），结果文件可能已损坏`)
 
@@ -150,7 +154,9 @@ function keyLookup(keys) {
   return { byFirstByte, span: longest + 2 }
 }
 
+// 以固定大小的缓冲区扫描面元 JSON，避免整文件驻留。
 class JsonChunkScanner {
+  // 打开只读文件并初始化分块扫描状态。
   constructor(path, chunkBytes) {
     this.path = path
     this.fd = openSync(path, 'r')
@@ -165,6 +171,7 @@ class JsonChunkScanner {
     this.eof = false
   }
 
+  // 释放文件描述符，重复关闭不再操作。
   close() {
     if (this.fd === undefined) return
     try { closeSync(this.fd) } catch { /* 已读完，关闭失败不影响结果 */ }
@@ -287,6 +294,7 @@ class JsonChunkScanner {
     }
   }
 
+  // 构造包含字段名及截断位置的错误。
   incomplete(key, index) {
     return new Error(`${key} 数据不完整：文件在第 ${index + 1} 个数值附近结束，结果文件可能在写出过程中被截断：${basename(this.path)}`)
   }
@@ -407,10 +415,12 @@ function readJsonFacetResult(jsonPath, geometryOnly = false, options = {}) {
   // bandRadiosity / bandStates 的个数取决于 wavelengths；引擎总是先写 wavelengths。若它们先出现（或没有 wavelengths），
   // 按 1 个波段读；个数对不上时明确指出是 wavelengths 的问题，而不是只报一个莫名其妙的“数据不完整”。
   let bandsAssumed = false
+  // 波长尚未读取时标记波段数为暂定值。
   const bandCount = () => {
     if (rawWavelengths === null) bandsAssumed = true
     return Math.max(1, (rawWavelengths || []).length)
   }
+  // 按每波段元素数和已知波长数读取数值数组。
   const readBandArray = (key, valuesPerBand) => {
     const assumed = rawWavelengths === null
     try {
@@ -421,13 +431,20 @@ function readJsonFacetResult(jsonPath, geometryOnly = false, options = {}) {
     }
   }
   const handlers = {
+    // 每个三角形读取三个顶点共九个坐标分量。
     vertexPositions: (key) => { arrays.vertexPositions = readFixedArray(scanner, key, facetCount * 9) },
+    // 读取可变长度的波长列表。
     wavelengths: (key) => { rawWavelengths = readDynamicArray(scanner, key) },
+    // 记录求解迭代次数标量。
     iterations: (key) => { scalars[key] = scanner.peekScalar() },
+    // 记录最大变化量标量。
     maxDelta: (key) => { scalars[key] = scanner.peekScalar() },
+    // 每波段读取各面的辐射度。
     bandRadiosity: (key) => readBandArray(key, surfaceCount),
+    // 每波段按面元读取四项状态量。
     bandStates: (key) => readBandArray(key, facetCount * 4)
   }
+  // 为每个表面读取一个固定长度字段值。
   for (const key of FACET_METRIC_KEYS) handlers[key] = (name) => { arrays[name] = readFixedArray(scanner, name, surfaceCount) }
   const keys = geometryOnly
     ? ['vertexPositions', 'wavelengths']
@@ -496,10 +513,14 @@ function sampleJsonFacetResult(jsonPath, maximumFacets = THREE_DIMENSIONAL_FACET
   const sampled = {}
   const scalars = {}
   const handlers = {
+    // 只抽取选中三角形的九个坐标分量。
     vertexPositions: (key) => { sampled[key] = sampleArray(scanner, key, 9, sourceFacets, facetCount) },
+    // 保留原始运行的迭代次数。
     iterations: (key) => { scalars[key] = scanner.peekScalar() },
+    // 保留原始运行的最大变化量。
     maxDelta: (key) => { scalars[key] = scanner.peekScalar() }
   }
+  // 按面元索引同时抽取正反面字段。
   for (const [key] of metricDefinitions) handlers[key] = (name) => { sampled[name] = sampleArray(scanner, name, 2, sourceFacets, facetCount) }
   const keys = ['vertexPositions', ...(geometryOnly ? [] : metricDefinitions.map(([key]) => key)), 'iterations', 'maxDelta']
 
@@ -563,6 +584,7 @@ const SAMPLE_DENSE_BYTES = 64 * 1024
 const HEAD_BYTES = 65536
 const isLittleEndianHost = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1
 
+// 限量读取文件头用于识别结果格式。
 function readHead(path, bytes = HEAD_BYTES) {
   const fd = openSync(path, 'r')
   try {
@@ -572,6 +594,7 @@ function readHead(path, bytes = HEAD_BYTES) {
   } finally { closeSync(fd) }
 }
 
+// 区分旁路数组描述符和普通内联值。
 const isDescriptor = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value) && typeof value.dtype === 'string'
 const BINARY_HEAD_PATTERN = /"format"\s*:\s*"binary"/
 const INLINE_GEOMETRY_PATTERN = /"vertexPositions"\s*:\s*\[/
@@ -592,6 +615,7 @@ export function facetResultFormat(path) {
 
 // 二进制结果的元数据（小 JSON），按 (size, mtime) 缓存最近几个。
 const binaryMetaCache = new Map()
+// 利用文件属性校验并复用二进制元数据缓存。
 function readBinaryMeta(path) {
   const info = statSync(path)
   const cached = binaryMetaCache.get(path)
@@ -619,6 +643,7 @@ export function facetSidecarFiles(jsonPath) {
     if (!existsSync(jsonPath) || facetResultFormat(jsonPath) !== 'binary') return []
     const meta = readBinaryMeta(jsonPath)
     const names = new Set()
+    // 登记通过名称校验的旁路文件，跳过无效项。
     const add = (value) => { try { names.add(sidecarName(value)) } catch {} }
     if (meta.binaryFile) add(meta.binaryFile)
     for (const value of Object.values(meta)) if (isDescriptor(value) && value.file) add(value.file)
@@ -672,7 +697,9 @@ export function facetResultCount(jsonPath) {
 
 // 旁路文件读取器：按需打开、同一次读取内复用文件句柄。
 class SidecarReader {
+  // 为结果目录创建可复用的文件句柄表。
   constructor(directory) { this.directory = directory; this.files = new Map() }
+  // 验证旁路文件名并复用已打开的句柄。
   open(file) {
     const name = sidecarName(file)
     let entry = this.files.get(name)
@@ -684,6 +711,7 @@ class SidecarReader {
     }
     return entry
   }
+  // 关闭并清空本次读取持有的全部句柄。
   close() { for (const { fd } of this.files.values()) { try { closeSync(fd) } catch {} } this.files.clear() }
 }
 
@@ -702,6 +730,7 @@ function resolveDescriptor(reader, descriptor, key) {
   return { entry, offset, length }
 }
 
+// 从指定偏移循环读取，防止短读造成记录缺失。
 function readFully(fd, buffer, bytes, position) {
   let done = 0
   while (done < bytes) {
@@ -743,14 +772,18 @@ function readSmallArray(reader, meta, key) {
   return null
 }
 
+// 校验面元数并整理二进制结果头部字段。
 const binaryHeader = (meta) => {
   const facetCount = Number(meta.facetCount)
   if (!Number.isInteger(facetCount) || facetCount < 1) throw new Error('面元结果缺少有效的 facetCount')
+  // 只保留字符串元数据，不把缺失值转成文本。
   const text = (value) => (typeof value === 'string' ? value : '')
   return { facetCount, quantity: text(meta.quantity), units: text(meta.units), backend: text(meta.backend) }
 }
+// 缺失或非有限标量保留为未定义。
 const finiteOrUndefined = (value) => (Number.isFinite(Number(value)) && value !== null && value !== '' ? Number(value) : undefined)
 
+// 按描述符装载面元结果，支持仅读几何数据。
 function readBinaryFacetResult(jsonPath, geometryOnly) {
   const meta = readBinaryMeta(jsonPath)
   const { facetCount, quantity, units, backend } = binaryHeader(meta)
@@ -831,6 +864,7 @@ function sampleFloatDescriptor(reader, descriptor, key, perFacet, sourceFacets, 
   return values
 }
 
+// 按面元上限从旁路文件中抽取显示所需数据。
 function sampleBinaryFacetResult(jsonPath, maximumFacets, geometryOnly) {
   const meta = readBinaryMeta(jsonPath)
   const { facetCount: sourceFacetCount, quantity, units, backend } = binaryHeader(meta)
@@ -842,6 +876,7 @@ function sampleBinaryFacetResult(jsonPath, maximumFacets, geometryOnly) {
   }
   const reader = new SidecarReader(dirname(jsonPath))
   try {
+    // 按单面元元素数读取选中的字段片段。
     const sampleField = (key, perFacet) => {
       const field = meta[key]
       if (field === undefined || field === null) throw new Error('面元结果缺少 ' + key + ' 数组')
@@ -945,6 +980,7 @@ function readExactly(fd, buffer, bytes, position, name) {
 //   更稀疏（如只抽样 1000 个面元）时每次只读所需的那几条记录。缺省按密集处理。
 // length：文件字节数（与 Buffer.length 同义，便于沿用原来的长度校验）。用完必须 close()。
 export class RecordFileReader {
+  // 配置记录读取窗口及记录步长，按需填充缓冲区。
   constructor(path, { windowBytes = RECORD_WINDOW_BYTES, strideBytes = 0 } = {}) {
     this.path = path
     this.name = basename(path)
@@ -957,6 +993,7 @@ export class RecordFileReader {
     this.end = 0
   }
 
+  // 返回源文件字节数而非记录条数。
   get length() { return this.size }
 
   // 保证文件区间 [offset, offset+length) 在当前窗口内；不在则从 offset 起读入新窗口。
@@ -982,6 +1019,7 @@ export class RecordFileReader {
   // 调用方得知相邻访问的间隔后更新读取策略（见构造参数 strideBytes）。
   setStride(strideBytes) { this.dense = !(strideBytes > RECORD_DENSE_GAP_BYTES) }
 
+  // 幂等释放记录读取器的只读句柄。
   close() {
     if (this.fd === undefined) return
     try { closeSync(this.fd) } catch { /* 只读文件，关闭失败不影响结果 */ }
@@ -1021,6 +1059,7 @@ export function loadVisibleSurfaceRecords(path, surfaceIndexImage, recordFloats,
   // 由排序键还原 (面序号, 像元号)，结果放在 decodedSide / decodedPixel（避免为每个键分配数组）。
   let decodedSide = 0
   let decodedPixel = 0
+  // 从压缩键中拆出表面编号与像素索引。
   const decode = (key) => {
     let side = Math.floor(key / pixelCount)
     let pixel = key - side * pixelCount

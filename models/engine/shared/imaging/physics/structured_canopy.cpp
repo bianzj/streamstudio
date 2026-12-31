@@ -21,6 +21,7 @@
 namespace stream {
 namespace {
 
+// 将内核四组分按原顺序转换到成像接口。
 std::array<double, 4> four(const pxd::PxFour& f) { return {f.soilSun, f.soilShade, f.leafSun, f.leafShade}; }
 
 // 单源核节点 → CanopyNodes（soil / down 按单源核的约定：最后一个节点为冠层，其下行状态为 count）。
@@ -45,6 +46,7 @@ CanopyNodes fromKernel(const pxd::PxNodes& p)
     return n;
 }
 
+// 按节点复制直射和散射分配信息，生成能量核布局。
 pxd::PxsLayout toKernel(const StructuredLayout& l)
 {
     pxd::PxsLayout p{};
@@ -66,6 +68,7 @@ constexpr int kTableCount = 401;  // LAI 0–20
 
 }  // namespace
 
+// 按垄行或离散树冠类型分别检查几何参数。
 bool CanopyStructure::valid() const
 {
     if (kind == CanopyKind::Row)
@@ -77,18 +80,22 @@ bool CanopyStructure::valid() const
     return true;
 }
 
+// 从结构参数计算未被冠层覆盖的水平面积比例。
 double CanopyStructure::openFraction() const { return pxd::px_openFraction(pixelStructure(*this)); }
 
+// 根据行宽、空行和相对观测角计算垄行透隙率。
 double rowGap(double lai, double width, double blank, double height, double zenithDeg, double relativeDeg)
 {
     return pxd::px_rowGap(lai, width, blank, height, zenithDeg, relativeDeg);
 }
 
+// 按树冠密度、尺度与天顶角计算离散树冠透隙率。
 double crownGap(double lai, double density, double vertical, double horizontal, double zenithDeg)
 {
     return pxd::px_crownGap(lai, density, vertical, horizontal, zenithDeg);
 }
 
+// 用结构冠层核求日照与阴影土壤、叶片的可见比例。
 FourFractions structuredFractions(const CanopyStructure& structure, double lai, double hotspot, double viewZenith,
                                   double viewAzimuth, double sunZenith, double sunAzimuth)
 {
@@ -96,6 +103,7 @@ FourFractions structuredFractions(const CanopyStructure& structure, double lai, 
     return FourFractions{f.soilSun, f.soilShade, f.leafSun, f.leafShade};
 }
 
+// 按垄行覆盖区和裸露区分别计算土壤半球间隙。
 void rowSoilGaps(double lai, double width, double blank, double height, double& covered, double& opened)
 {
     CanopyStructure s;
@@ -107,6 +115,7 @@ void rowSoilGaps(double lai, double width, double blank, double height, double& 
     pxd::px_soilGaps(p, lai, pxd::px_openFraction(p), covered, opened);
 }
 
+// 在离散 LAI 网格上预计算两类垄行土壤的间隙表。
 void RowHemisphere::build(const CanopyStructure& structure)
 {
     covered_.assign(kTableCount, 1.0);
@@ -119,6 +128,7 @@ void RowHemisphere::build(const CanopyStructure& structure)
     for (int index = 1; index < kTableCount; ++index) pxd::px_soilGaps(p, index * kTableStep, openFraction, covered_[index], opened_[index]);
 }
 
+// 将 LAI 限制到表内，再插值覆盖区与裸露区的间隙。
 void RowHemisphere::at(double lai, double& covered, double& opened) const
 {
     const double position = std::clamp(lai / kTableStep, 0.0, static_cast<double>(kTableCount - 1));
@@ -148,6 +158,7 @@ CanopyNodes structuredNodes(const CanopyStructure& structure, double lai, const 
     return fromKernel(pxd::px_structuredNodes(p, lai, covered, opened));
 }
 
+// 将结构冠层热散射结果按四组分返回。
 std::array<double, 4> structuredThermalScatter(const CanopyStructure& structure, const CanopyNodes& nodes, double lai,
                                                double leafEmissivity, double soilEmissivity, double viewZenith,
                                                double viewAzimuth, double sunZenith, double sunAzimuth)
@@ -156,6 +167,7 @@ std::array<double, 4> structuredThermalScatter(const CanopyStructure& structure,
                                                  viewZenith, viewAzimuth, sunZenith, sunAzimuth));
 }
 
+// 在给定节点间计算短波多次散射对方向反射的贡献。
 double structuredShortwaveMultiple(const CanopyStructure& structure, const CanopyNodes& nodes, double lai,
                                    double leafReflectance, double leafTransmittance, double soilReflectance,
                                    double viewZenith, double viewAzimuth, double sunZenith, double sunAzimuth,
@@ -165,6 +177,7 @@ double structuredShortwaveMultiple(const CanopyStructure& structure, const Canop
                                                soilReflectance, viewZenith, viewAzimuth, sunZenith, sunAzimuth, direct, diffuse);
 }
 
+// 组合结构冠层可见比例与散射得到热红外权重。
 std::array<double, 4> structuredThermalWeights(const CanopyStructure& structure, const CanopyNodes& nodes, double lai,
                                                double hotspot, double leafEmissivity, double soilEmissivity,
                                                double soilDirect, double viewZenith, double viewAzimuth,
@@ -174,6 +187,7 @@ std::array<double, 4> structuredThermalWeights(const CanopyStructure& structure,
                                                  soilDirect, viewZenith, viewAzimuth, sunZenith, sunAzimuth));
 }
 
+// 由冠层几何和叶土光学特性求方向反射率。
 double structuredReflectance(const CanopyStructure& structure, const CanopyNodes& nodes, double lai, double hotspot,
                              double leafReflectance, double leafTransmittance, double soilReflectance,
                              double viewZenith, double viewAzimuth, double sunZenith, double sunAzimuth,
@@ -185,6 +199,7 @@ double structuredReflectance(const CanopyStructure& structure, const CanopyNodes
 
 // ---- T2：能量平衡的辐射收支 ---------------------------------------------------------------------------
 
+// 把辐射节点映射为能量平衡所需的组分布局。
 StructuredLayout structuredLayout(const CanopyStructure& structure, const CanopyNodes& nodes, double lai,
                                   double sunZenith, double sunAzimuth, bool sunlit)
 {
@@ -204,11 +219,13 @@ StructuredLayout structuredLayout(const CanopyStructure& structure, const Canopy
     return layout;
 }
 
+// 计算天空入射在各节点上的到达量。
 void structuredSkyArrivals(const CanopyNodes& nodes, double arrivals[2 * kStructuredNodes])
 {
     pxd::px_nodesSkyArrivals(pixelNodes(nodes), arrivals);
 }
 
+// 按节点布局及其权重归并为四组分平均值。
 void structuredComponentMeans(const CanopyNodes& nodes, const StructuredLayout& layout, const double perNode[kStructuredNodes],
                               bool soil, double& sunlitMean, double& shadedMean)
 {
@@ -218,6 +235,7 @@ void structuredComponentMeans(const CanopyNodes& nodes, const StructuredLayout& 
     shadedMean = pxd::pxs_structuredMean(n, l, perNode, soil, false);
 }
 
+// 求结构冠层各组分之间以及与天空之间的长波交换。
 std::array<double, 4> structuredLongwave(const CanopyNodes& nodes, const StructuredLayout& layout, double leafEmissivity,
                                          double soilEmissivity, double sky, double soilSunlitTemperature,
                                          double soilShadedTemperature, double leafSunlitTemperature,
@@ -231,6 +249,7 @@ std::array<double, 4> structuredLongwave(const CanopyNodes& nodes, const Structu
 
 // ---- T3：坡面上的垄行与树冠 ---------------------------------------------------------------------------
 
+// 将天顶角和方位角变换到坡面局部坐标。
 SlopeDirection slopeDirection(double zenith, double azimuth, double slope, double aspect)
 {
     const pxd::PxSlopeDirection d = pxd::px_slopeDirection(zenith, azimuth, slope, aspect);
@@ -241,6 +260,7 @@ SlopeDirection slopeDirection(double zenith, double azimuth, double slope, doubl
     return result;
 }
 
+// 将垄行方位旋转到局地坡面，保留其他结构参数。
 CanopyStructure slopeLocalStructure(const CanopyStructure& structure, double slope, double aspect)
 {
     CanopyStructure local = structure;
@@ -248,6 +268,7 @@ CanopyStructure slopeLocalStructure(const CanopyStructure& structure, double slo
     return local;
 }
 
+// 清零输出后按入射方向将辐射分配到结构节点。
 void structuredSplit(const CanopyStructure& structure, const CanopyNodes& nodes, double lai, double zenith, double azimuth,
                      double out[kStructuredNodes])
 {
@@ -257,6 +278,7 @@ void structuredSplit(const CanopyStructure& structure, const CanopyNodes& nodes,
     pxd::px_splitDirection(p, pixelNodes(nodes), lai, pxd::px_clampZenith(zenith), azimuth - pxd::px_rowAzimuthOf(p), out);
 }
 
+// 将可选源项与节点散射共同计入吸收量。
 void structuredAbsorbed(const CanopyNodes& nodes, double soilAlbedo, double leafRho, double leafTau,
                         const double arrivals[2 * kStructuredNodes], const double* sources,
                         double first[kStructuredNodes], double total[kStructuredNodes])
@@ -267,6 +289,7 @@ void structuredAbsorbed(const CanopyNodes& nodes, double soilAlbedo, double leaf
     pxd::px_nodesAbsorbed(pixelNodes(nodes), soilAlbedo, leafRho, leafTau, arrivals, source, sources != nullptr, first, total);
 }
 
+// 在坡面局地几何下计算结构冠层的热权重。
 std::array<double, 4> structuredSlopeThermalWeights(const CanopyStructure& structure, const CanopyNodes& nodes, double lai,
                                                     double hotspot, double leafEmissivity, double soilEmissivity,
                                                     double soilDirect, double viewZenith, double viewAzimuth,
@@ -278,6 +301,7 @@ std::array<double, 4> structuredSlopeThermalWeights(const CanopyStructure& struc
                                                       aspect));
 }
 
+// 在坡面局地几何下计算结构冠层的方向反射率。
 double structuredSlopeReflectance(const CanopyStructure& structure, const CanopyNodes& nodes, double lai, double hotspot,
                                   double leafReflectance, double leafTransmittance, double soilReflectance,
                                   double viewZenith, double viewAzimuth, double sunZenith, double sunAzimuth,

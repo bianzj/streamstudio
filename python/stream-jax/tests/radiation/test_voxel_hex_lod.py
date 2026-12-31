@@ -14,11 +14,13 @@ from streamjax.geometry.voxel_hex_lod import cone_segment_diameter, hierarchy_tr
 MODELS = Path(__file__).resolve().parents[4] / "models"
 
 
+# 按函数边界抽取原生着色器实现。
 def native_function(source, name):
     start = source.index("float " + name + "(")
     return source[start : source.index("\n}", start) + 2]
 
 
+# 借助 GLM 编译用于层次遍历对照的可执行程序。
 def compile_shader(tmp_path):
     glsl = (MODELS / "engine/shared/shader/histream/functions.glsl").read_text()
     methods = "\n".join(
@@ -93,6 +95,7 @@ int main() {
     return binary
 
 
+# 核对子节点遍历、锥形插值和共享面修正。
 def test_child_traversal_cone_interpolation_and_shared_faces(tmp_path):
     binary = compile_shader(tmp_path)
     levels = tuple(np.random.default_rng(123 + n).uniform(0.03, 1.7, (n, n, n, 3)) for n in (1, 2, 4))
@@ -124,10 +127,12 @@ def test_child_traversal_cone_interpolation_and_shared_faces(tmp_path):
             np.testing.assert_allclose(actual, native, atol=2e-7)
 
 
+# 检查跨子格及层级混合过程的导数。
 def test_differentiation_through_child_crossings_and_cone_blend():
     with jax.experimental.enable_x64():
         levels = (jnp.ones((1, 1, 1, 4)) * 0.3, jnp.arange(32.0).reshape(2, 2, 2, 4) / 29)
 
+        # 扰动路径和细层参数后求层次透过率。
         def evaluate(x):
             start = jnp.array([-0.3, 0.17, 0.23])
             end = jnp.array([1.14, x[0], 0.62])

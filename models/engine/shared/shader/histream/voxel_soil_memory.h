@@ -3,6 +3,7 @@
 #define VOXEL_SOIL_MEMORY_H
 #ifdef __cplusplus
 #define VSM_REAL double
+// 主机端使用双精度和 CPU 历史长度，返回第 j 个指数项的权重与单步衰减。
 inline void soilMemoryMode(int j, double dtime, double& weight, double& decay)
 {
     using std::exp;
@@ -12,6 +13,7 @@ inline void soilMemoryMode(int j, double dtime, double& weight, double& decay)
     const double dt = (std::max)(dtime, 1.0);
 #else
 #define VSM_REAL float
+// 设备端按自身显式历史窗口求同一指数项，时间步长至少取一秒。
 void soilMemoryMode(int j, float dtime, out float weight, out float decay)
 {
     const int recent = TLASTNUM, modes = SOIL_MEMORY_MODES;

@@ -34,6 +34,7 @@ STAGE_NAMES = {DORMANT: ("dormant", "休眠"), LEAFING: ("budburst-bloom", "萌�
                POSTHARVEST: ("post-harvest", "采收后"), LEAFFALL: ("leaf-fall", "落叶"), FAILED: ("failed", "计算失败")}
 
 
+# 在内置果园库上合并外部品种，允许替换同名条目。
 def load_library(extra: str | dict | None = None) -> dict:
     library = json.loads(DATA.read_text(encoding="utf-8"))
     if extra:
@@ -42,6 +43,7 @@ def load_library(extra: str | dict | None = None) -> dict:
     return library
 
 
+# 选择果园品种并应用有效覆盖，忽略的覆盖项会写入提示。
 def resolve(library: dict, name: str | None, overrides: dict | None, notes: list):
     items = library["orchards"]
     key = (name or "").strip().lower().replace(" ", "-").replace("_", "-")
@@ -69,6 +71,7 @@ def resolve(library: dict, name: str | None, overrides: dict | None, notes: list
     return key, params
 
 
+# 集中保存果树参数、站点环境和一批像元的供水方案。
 @dataclass
 class OrchardSetup:
     params: dict
@@ -108,6 +111,7 @@ def simulate(forcing: DailyForcing, setup: OrchardSetup, record_days=None, recor
     rain_all = forcing.rain if forcing.rain is not None else np.zeros(ndays)
     south = setup.latitude < 0
 
+    # 将标量或给定数组广播成独立的逐像元输入向量。
     def arr(v, default=None):
         if v is None:
             v = default
@@ -147,11 +151,13 @@ def simulate(forcing: DailyForcing, setup: OrchardSetup, record_days=None, recor
     fields = tuple(fields) if fields else RECORD_FIELDS
     rec_index, records = [], {k: [] for k in fields}
 
+    # 重置本季各像元的物候事件、生产和水量记录。
     def new_season(year):
         return {"year": year, "budburst": np.full(n, -1), "bloom": np.full(n, -1), "maturity": np.full(n, -1), "harvest": np.full(n, -1),
                 "leaffall": np.full(n, -1), "dormancy": np.full(n, -1), "fruit_dm": np.full(n, np.nan), "lai_max": np.zeros(n),
                 "production": np.zeros(n), "tra": np.zeros(n), "irrigation": np.zeros(n), "rain": np.zeros(n)}
 
+    # 按输出日记录冠层和果实状态，失败像元以缺测表示。
     def snapshot(t, tranrf, tra, evs, irr, prod):
         rec_index.append(t)
         leafy = lai > 0
@@ -297,6 +303,7 @@ def simulate(forcing: DailyForcing, setup: OrchardSetup, record_days=None, recor
             "totals": water.totals, "failed": failed, "fco2": fco2, "laimax_ground": laimax, "wai": wai}
 
 
+# 返回阶段的稳定标识和中文名；无法识别时返回未知。
 def stage_name(code: int) -> tuple[str, str]:
     return STAGE_NAMES.get(int(code), ("unknown", "未知"))
 
@@ -322,6 +329,7 @@ def season_dates(seasons, dates, i=0):
 # ---------------------------------------------------------------------------
 # 入口：点模式与栅格模式共用的组装（任务层调用）
 # ---------------------------------------------------------------------------
+# 保存单次果园模拟的品种、环境、管理参数及外部库选项。
 @dataclass
 class OrchardConfig:
     orchard: str
@@ -352,6 +360,7 @@ _REC_TO_COL = {"dvs": "dvs", "lai": "lai", "lai_dead": "lai_senescent", "wai": "
                "fruit_fresh": "fruit_fresh_kg_ha", "cab": "cab", "vcmax25": "vcmax25", "cdm": "cdm", "cw": "cw", "n_struct": "prospect_n"}
 
 
+# 结合逐日气象、土壤与品种库，整理模拟驱动和初始化参数。
 def prepare(daily, cfg: OrchardConfig, notes: list):
     from .soilwater import WATER_REGIMES
     from .soils import SOIL_TEXTURES
@@ -391,6 +400,7 @@ def prepare(daily, cfg: OrchardConfig, notes: list):
     return key, params, DailyForcing.from_weather(daily), kwargs, soil
 
 
+# 受水分约束的模拟异常时记录降级并重试潜在模式，已是潜在模式则抛出异常。
 def simulate_robust(forcing, kwargs, n, notes, **record):
     try:
         return simulate(forcing, OrchardSetup(n=n, **kwargs), **record), kwargs["water_regime"]
@@ -401,6 +411,7 @@ def simulate_robust(forcing, kwargs, n, notes, **record):
         return simulate(forcing, OrchardSetup(n=n, **{**kwargs, "water_regime": "potential"}), **record), "potential"
 
 
+# 运行单点果园，分别返回逐日记录、季节表、诊断和运行信息。
 def run_point(daily, cfg: OrchardConfig):
     notes = list(daily.notes)
     key, params, forcing, kwargs, soil = prepare(daily, cfg, notes)

@@ -34,6 +34,7 @@
 class Pipeline {
 
 public:
+    // 创建管线管理对象；设备与描述符就绪后才分配实际管线资源。
     Pipeline(){};
 
     bool createPipeline(std::shared_ptr<RaytracingIO> &raytracingio);

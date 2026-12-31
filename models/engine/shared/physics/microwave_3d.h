@@ -40,7 +40,7 @@ enum class SurfaceKind : uint8_t {
 struct Config {
     bool enabled{false};
     std::vector<stream::MicrowaveBand> bands;
-    // 场景级土壤水分覆盖（< 0 表示沿用场景土壤材质 SoilSet.smc / VoxelAir.soilMoisture / 面元 soilMoisture）
+    // 场景级土壤水分覆盖（[0,0.8] m³/m³；-1 表示沿用场景土壤材质 SoilSet.smc / VoxelAir.soilMoisture / 面元 soilMoisture）
     double soilMoistureOverride{-1.0};
     double skyBrightnessK{0.0};  // 缺省 0 K，保证均质平地三维退化后与 Pixel/stream_core 逐位一致；可设 2.73~5.0 K 计入天空背景
     // 非土壤固体默认复介电常数（Ulaby & Long 2014 典型值；与主动微波 RadarConfig 同源于 microwave.h 常量）
@@ -75,6 +75,13 @@ inline std::vector<std::string> bandNames(const std::vector<stream::MicrowaveBan
     return names;
 }
 
+// 材质用 float，微波核用 double；保留单精度上限 0.8f，不将它误判成超出 0.8。
+inline double microwaveMoisture(double material, double overrideValue)
+{
+    if (overrideValue >= 0.0) return overrideValue;
+    return material == double(0.8f) ? 0.8 : material;
+}
+
 // 作用：在给定的三维局地表面（土壤/水体/建筑/木质/金属/其他）与局地入射角下，求局地 (eh, ev, rh, rv)。
 // 全部物理调用均汇总到 stream::microwave* 单源核。
 inline stream::MicrowaveSurface evaluateOpaqueSurface(SurfaceKind kind,
@@ -86,7 +93,7 @@ inline stream::MicrowaveSurface evaluateOpaqueSurface(SurfaceKind kind,
 {
     switch (kind) {
     case SurfaceKind::Soil: {
-        const double sm = cfg.soilMoistureOverride >= 0.0 ? cfg.soilMoistureOverride : soilMoisture;
+        const double sm = microwaveMoisture(soilMoisture, cfg.soilMoistureOverride);
         return stream::microwaveSoilSurface(band.frequencyGHz, sm, localIncidenceDeg,
                                             band.clayFraction, band.roughnessRmsMm,
                                             band.correlationLengthMm, band.qOverride, true);
@@ -164,7 +171,7 @@ inline stream::RadarSigma evaluateOpaqueRadarSurface(SurfaceKind kind,
 {
     switch (kind) {
     case SurfaceKind::Soil: {
-        const double sm = cfg.soilMoistureOverride >= 0.0 ? cfg.soilMoistureOverride : soilMoisture;
+        const double sm = microwaveMoisture(soilMoisture, cfg.soilMoistureOverride);
         return stream::radarSoilSurface(band.frequencyGHz, sm, localIncidenceDeg, band.roughnessRmsMm, true);
     }
     case SurfaceKind::Water:
@@ -204,9 +211,7 @@ inline std::array<double, 2> evaluateOpaqueRadarReflectivity(SurfaceKind kind,
     double roughAtten = 1.0;
     switch (kind) {
     case SurfaceKind::Soil: {
-        double sm = cfg.soilMoistureOverride >= 0.0 ? cfg.soilMoistureOverride : soilMoisture;
-        if (sm > 1.0 && sm <= 80.0) sm *= 0.01;
-        sm = std::clamp(sm, 0.0, 0.8);
+        const double sm = std::clamp(microwaveMoisture(soilMoisture, cfg.soilMoistureOverride), 0.0, 0.8);
         eps = stream::mironovDielectric(band.frequencyGHz, sm, stream::kDefaultMicrowaveClay);
         const double ks = stream::radarWavenumber(band.frequencyGHz) * (band.roughnessRmsMm * 1.0e-3);
         const double mu = std::cos(deg * (stream::kPi / 180.0));
@@ -283,6 +288,7 @@ inline bool looksLikeMetalName(const std::string& name)
            lower.find("iron") != std::string::npos;
 }
 
+// 将材质名转换成小写，用木材、树干、枝条等关键词推断木质表面。
 inline bool looksLikeWoodName(const std::string& name)
 {
     std::string lower = name;

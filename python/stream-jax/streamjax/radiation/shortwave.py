@@ -38,6 +38,7 @@ def absorption(incident, incident_direct, rho, tau, wavelength_nm, par_window, *
     return _absorption_fe(incident, incident_direct, rho, tau, wavelength_nm, par_window, s)
 
 
+# 沿谱窗轴汇总各类面元短波吸收。
 def _absorption_fe(incident, incident_direct, rho, tau, wavelength_nm, par_window, s):
     incident, incident_direct, rho, tau, wavelength_nm, par_window = jnp.broadcast_arrays(
         *(jnp.atleast_1d(jnp.asarray(x)) for x in (incident, incident_direct, rho, tau, wavelength_nm, par_window))
@@ -61,6 +62,7 @@ def state_value(total, direct, sunlit_fraction, *, variant="fe", settings=None) 
     return _state_value_fe(total, direct, sunlit_fraction, s)
 
 
+# 只有向阳状态叠加直射，阴影状态保留散射。
 def _state_value_fe(total, direct, sunlit_fraction, s):
     direct = jnp.asarray(direct)
     diffuse = jnp.asarray(total) - direct

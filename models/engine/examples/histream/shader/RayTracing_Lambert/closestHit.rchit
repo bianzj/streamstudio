@@ -9,8 +9,7 @@
 //   （location = 0）一致。
 // 约定：hitT 为沿射线的距离（世界单位）；lastPosition 为本段射线起点，
 //   用于后续计算出射方向 woWorld = position - lastPosition。
-// 归档说明：cases/ 下是各方法的历史变体副本，CMake 当前编译的是 shader/RayTracing、voxeleb、voxelrt 等目录；
-//   include 用 "../xxx" 相对 shader/<子目录> 书写，故变体需复制到该层级目录后才能编译（shadersCompile.py 用 versionName 选目录，待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 /*

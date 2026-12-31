@@ -5,8 +5,7 @@
 //       shared/imaging/physics/optics.cpp（stream::bsm），原样移到这里（header-only，随 engine_leaf_optics 一起可用；
 //       interfaceTransmittance 在 leaf_optics.cpp），st 的 bsm() 与 hs 的 compo.cpp 都调用它。
 // 来源：SCOPE soilwat / TiRT base/soilopt.py _soilwat（Poisson 混合 k = 0..6 层水膜，tw = exp(−2 kw film k) 为双程水膜透过率）。
-// 约定：float 计算，表达式与原 optics.cpp 逐项相同（结果逐位不变）；SMC 为体积含水量，> 1 按百分数处理，再夹到 [0.05, 0.55]；
-//       非有限 SMC 按最干 0.05（返回干土反射率，健壮优先）。
+// 约定：SMC 只接受体积分数 m³/m³。旧工程由输入层迁移；有效输入再限制到 BSM 的光谱范围。
 // ==========================================================================
 #pragma once
 
@@ -17,11 +16,10 @@
 
 namespace leafoptics {
 
-// 2026-12-08 公式统一（规范 §1.12）：BSM 含水量规范化——大于 1 视为百分数（÷100），再夹到 [0.05, 0.55]；非有限 → 0.05。
+// [0.05, 0.55] 是光谱响应区间，不是单位转换。无效值走干谱保护，不能按百分数解释。
 inline float normalizeSoilMoisture(float smc)
 {
-    if (!std::isfinite(smc)) return 0.05f;
-    if (smc > 1.0f) smc *= 0.01f;
+    if (!(smc >= 0.0f && smc <= 1.0f)) return 0.05f;
     return std::clamp(smc, 0.05f, 0.55f);
 }
 

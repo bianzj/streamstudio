@@ -1,3 +1,5 @@
+// VoxelEB CPU 冠层成像：沿观测射线合成散射、地面反射和热辐射，按传感器波段输出。
+
 #pragma once
 
 // Included inside cpu_voxeleb.cpp's anonymous namespace after CanopyState.
@@ -45,6 +47,7 @@ struct Observation {
     std::size_t thermalCount = 0;
     std::vector<Thermal> planck;
 
+    // 校验波段和环境场尺寸，预计算短波照明及热波段的普朗克辐亮度。
     template<class Cells>
     Observation(const VoxelebIO& scene, const Cells& cells, const std::vector<CanopyState>& states,
                 const std::vector<float>& environment, int threads)
@@ -87,6 +90,7 @@ struct Observation {
                 const auto& state = states[id];
                 const float incident = a > 1.e-3f ? state.longwave / a : (std::max)(scene.meteo.Rli, 0.0f);
                 const float envK = std::pow(incident * (cell.leaf ? 0.5f : 1.0f) / broadbandStefan, 0.25f) * 100.0f;
+                // 叶温须在 175–380 K，非叶片温度只要求有限且为正。
                 const auto valid = [&](float t) {
                     return std::isfinite(t) && (cell.leaf ? t >= 175.0f && t <= 380.0f : t > 0.0f);
                 };
@@ -110,6 +114,7 @@ struct Observation {
         return coefficient * bands[k].reference * (leaf ? optics::leafSpectralInvariant(w, p) : 1.0f);
     }
 
+    // 追踪一条相机射线，沿途累积各波段辐亮度并返回该次采样的权重。
     template<class Rays, class Cells>
     float trace(const Rays& rays, const Cells& cells, glm::vec3 origin, glm::vec3 direction,
                 std::vector<float>& radiance) const
@@ -191,6 +196,7 @@ struct Observation {
         const float cosine = (std::max)(glm::dot(normal, sun), 0.0f);
         const float joint = path.joint(sun, view, cosine > 0.0f ? state.solar : 0.0f, gap, true);
         const float lit = std::clamp(joint / (std::max)(gap, 1.e-6f), 0.0f, 1.0f);
+        // 按背景反射增强、土壤 BRDF 或常量反射率计算当前入射方向的权重。
         const auto weight = [&](float rho, glm::vec3 incoming) {
             if (strength > 0.0f) return optics::backgroundReflectanceWeight(rho, incoming, view, normal, strength);
             if (soil.brdfModel == 1) return optics::hapkeReflectanceWeight(rho, incoming, view, normal,
@@ -283,6 +289,7 @@ void observeCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& s
                     ? static_cast<std::size_t>(static_cast<int>(sy)) * width + static_cast<int>(sx) : pixels;
                 std::fill(sum.begin(), sum.end(), 0.0f);
                 float covered = 0.0f;
+                // 由像元内偏移生成观测射线，累加该样本的权重与各波段信号。
                 const auto sample = [&](float du, float dv) {
                     const float u = (static_cast<float>(x) + du) / width * 2.0f - 1.0f;
                     const float v = (static_cast<float>(y) + dv) / height * 2.0f - 1.0f;
@@ -322,6 +329,7 @@ void observeCanopy(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelebIO>& s
             const auto& band = observation.bands[k];
             const auto correction = sampleAtmosphereLut(atmosphere, band.wave <= 50.0f ? band.wave * 1000.0f : band.wave,
                                                         altitude, angle.vza);
+            // 仅在请求亮温且热波段辐亮度为正时做普朗克反演。
             const auto finish = [&](float value) {
                 return band.thermal >= 0 && scene->isTemperature && value > 0.0f
                     ? atmosphereInversePlanckTemperature(band.wave, value) : value;

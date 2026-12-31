@@ -38,7 +38,7 @@ for (const name of ['building', 'forest']) {
   fs.mkdirSync(path.join(folder, 'output'))
   const project = createDefaultProject({ mode: 'eFacetEB', name: name === 'building' ? '建筑组分统计示例' : '森林组分统计示例' })
   // 场景参数：24×24 m、高 15 m、体元 1 m；64 样本、深度 3、不启用周期邻域；
-  // 只输出过程文件（process），不出影像；波段 560/10500 分别对应可见光与热红外（待核对）。
+  // 启用辐射与能量过程输出，关闭影像输出；560 nm 为可见绿光，10500 nm 为热红外（10.5 µm）。
   const c = project.configuration
   c.outDir = path.join(folder, 'output')
   Object.assign(c.scene, { x: 24, y: 24, height: 15, voxel: 1 })
@@ -46,10 +46,10 @@ for (const name of ['building', 'forest']) {
   Object.assign(c.sensor, { image: false, process: true, radiationProcess: true, energyProcess: true, bands: '560,10500' })
   const meteo = path.join(folder, 'inputs/meteo.txt')
   fs.copyFileSync(path.join(root, 'statistic/inputs/scene-example-meteo.txt'), meteo)
-  // 气象只取 start..end 这一段，单个时刻演示（对应图中 DOY 213 12:15，待核对）。
+  // 气象区间 [24, 25) 只取零基下标 24 的节点，即示例气象文件中第 213 天的 12:15。
   Object.assign(c.meteo, { path: meteo, start: 24, end: 25 })
   c.fluid.enabled = false
-  // 物体定义：positions 每行一个实例（前三列像是 x y z，后两列为缩放与旋转，待核对）；建筑 1 栋，森林 9 株树。
+  // positions 每行一个实例，依次为北向坐标、东向坐标、高度、缩放倍数、旋转角（度）；建筑 1 栋，森林 9 株树。
   const definitions = name === 'building'
     ? [{ file: 'building/house_a.obj', type: 'Building', positions: '12 12 0 1 0\n' }]
     : [

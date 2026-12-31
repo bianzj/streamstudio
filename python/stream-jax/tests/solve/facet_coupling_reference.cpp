@@ -1,3 +1,4 @@
+// 面元耦合参照：独立求解双面元热交换和双气柱稳定度，供梯度差分使用。
 #include "energyphysics.h"
 #include <array>
 #include <cmath>
@@ -11,6 +12,7 @@
 using namespace facetphysics;
 using Pair = std::array<double, 2>;
 constexpr double sigma = physconst::kStefanBoltzmann;
+// 只计蒸发，水汽压差为负时潜热取零。
 double latent(double t, double rs) {
   const double c = t - 273.15;
   const double es = 6.107 * std::pow(10., 7.5 * c / (237.3 + c));
@@ -18,6 +20,7 @@ double latent(double t, double rs) {
          std::max(0., es - 12.) /
          (1000. * (1.15 * physconst::kAirHeatCapacity / 14. + rs));
 }
+// 逐节点转移日照历史，交替更新长波和温度，最后输出混合通量及土柱剖面。
 void march(double beam, double rs, double k, int nodes) {
   SoilProfile profiles[2][2];
   Pair t[2] = {{294., 294.}, {294., 294.}};
@@ -41,6 +44,7 @@ void march(double beam, double rs, double k, int nodes) {
         soils[f][s] = soilResponse(profiles[f][s], 294., k, 1.6e6, dt);
     }
     Pair incoming{};
+    // 阴影状态用固定散射量，向阳状态随面元和时刻调整辐射输入。
     auto sw = [&](int f, int s) {
       return s ? 38. + 10 * f : beam * (1. - .22 * f) * (1. - .12 * n);
     };
@@ -54,6 +58,7 @@ void march(double beam, double rs, double k, int nodes) {
       double delta = 0;
       for (int f = 0; f < 2; ++f)
         for (int s = 0; s < 2; ++s) {
+          // 固定本轮入射长波，以能量残差的符号缩小表温二分区间。
           auto residual = [&](double temp) {
             return sw(f, s) + incoming[f] - sigma * std::pow(temp, 4) -
                    14. * (temp - 293.) - latent(temp, rs) -
@@ -98,6 +103,7 @@ void march(double beam, double rs, double k, int nodes) {
       for (double x : profile)
         std::cout << x << ' ';
 }
+// 扰动气柱显热，比较只诊断和按半步松弛更新逆长度两种情况。
 void stability(double perturb, bool advance) {
   for (int col = 0; col < 2; ++col) {
     double h = col ? 0. : 1.8, lai = col ? 0. : 2.3,
@@ -118,6 +124,7 @@ void stability(double perturb, bool advance) {
       std::cout << v << ' ';
   }
 }
+// 按命令行模式分派历时或稳定度参照，每组样本占一行。
 int main(int argc, char **argv) {
   if (argc != 2)
     return 1;

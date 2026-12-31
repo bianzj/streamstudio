@@ -9,8 +9,8 @@
 //   4. GPU 缓冲：波长、大气、传感器、光源、气象、气溶胶、流体速度/标量/LBM 缓冲
 //   5. Vulkan 句柄：设备、队列、围栏、描述符、各管线与布局、SBT 等
 // 数据流：voxeleb.cpp 读入工程填充本类 → buffer/descriptor/pipeline/command 创建并使用 GPU 资源
-// 与其他文件的关系：由 voxeleb.h/voxeleb.cpp 使用；子 IO 结构（meshio、voxelio 等）在 base/*.h
-// 约定：长度 m、温度 K、辐照度 W m-2；voxelSize_XZY 的分量顺序为 X、Z、Y（待核对）；
+// 与其他文件的关系：由 voxeleb.h/voxeleb.cpp 使用，MeshIO 和 VoxelIO 定义在 shared/geometry 中。
+// 约定：长度 m、地表温度 K、辐照度 W m-2；voxelSize_XZY 的 x、z 为水平维，y 为竖直维；
 //   浮点缺省 NaN 表示“未配置”（如 initialSoilTemperature）
 // ==========================================================================
 
@@ -60,6 +60,7 @@ typedef nvvk::ResourceAllocatorDedicated Allocator;
 // 类：VoxelEB 的数据容器（含 CPU 数据、GPU 缓冲句柄与 Vulkan 对象），各成员由 Voxeleb 各接口填充。
 class VoxelebIO {
 public:
+// 建立网格、实例、观测和体元数据容器，分配加速结构包装对象而非设备数据。
 VoxelebIO(){
     m_meshio = std::make_shared<MeshIO>();
     m_instanceio = std::make_shared<InstanceIO>();
@@ -122,9 +123,9 @@ VoxelebIO(){
     std::vector<AtomCond> atomconds;
     std::vector<AeroCond>  aeroconds;
 
-    // 模块 4：运行设置与诊断量；n_pipeline 为管线个数（待核对）。
+    // 模块 4：运行设置与诊断量；command.cpp 以 n_pipeline + 1 作为信号量数量。
     // setting infor
-    // Voxel transport options resolved from the project and environment (src/base/voxelflags.h).
+    // 由 shared/geometry/voxelflags.h 合并项目和环境变量中的体元传输选项。
     int voxelFlags = 0;
     int n_pipeline = 15;
     int n_wave;

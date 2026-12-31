@@ -1,3 +1,4 @@
+// 统一命令行入口：解析工程执行模式和协议别名，按编译开关分派到像元、三维或 USD 工具。
 #include "engine_commands.h"
 #include "../shared/io/seproject.h"
 #include "../shared/physics/engine_protocol_generated.h"
@@ -28,6 +29,7 @@ void writeSolverIds(std::ostream& output, std::string_view domain)
     }
 }
 
+// 合并已编译模块的能力字段，向标准输出写出一行完整 JSON。
 void printCapabilities()
 {
     std::cout << R"json({"runOptions":["--backend","--threads"],"threadsOverride":true,"modes":[)json";
@@ -50,6 +52,7 @@ void printCapabilities()
     std::cout << R"json(,"usdImport":)json" << (STREAM_ENGINE_USD ? "true" : "false") << "}\n";
 }
 
+// 从协议列出全部模式的调用格式；本次构建的实际支持范围由 --capabilities 提供。
 void printUsage(std::ostream& output)
 {
     // 2026-12-15：模式列表由协议 kSolverIds 推导。
@@ -89,6 +92,7 @@ std::string localCodePage(const std::string& utf8, bool strict)
 }
 #endif
 
+// 原地补入工程声明的模式并规范化命令名；仅 Windows 三维路径再转换为本地代码页。
 int dispatch(std::vector<std::string>& args)
 {
     if (args.size() < 2 || args[1] == "--help") {
@@ -145,8 +149,10 @@ int dispatch(std::vector<std::string>& args)
 } // namespace
 
 #ifdef _WIN32
+// 将 Windows 宽字符参数转为 UTF-8；未处理的标准异常写入 stderr 并返回 1。
 int wmain(int argc, wchar_t** argv)
 #else
+// 直接转交窄字符参数；未处理的标准异常写入 stderr 并返回 1。
 int main(int argc, char** argv)
 #endif
 {

@@ -41,12 +41,14 @@ constexpr double kNotANumber = std::numeric_limits<double>::quiet_NaN();
 // distributeFlux 对时段内部取样的步长（小时）：5 min，与文档 4.5 中“按 5 min 采样平均”一致。
 constexpr double kSampleHours = 5.0 / 60.0;
 
+// 把时段起点、中点或终点标记统一换算为记录结束时刻。
 double fluxRecordEnd(const ForcingChannel& channel, double step, double time)
 {
     if (channel.kind == "previous" || channel.stamp == "interval_start") return time + step;
     return channel.stamp == "interval_mid" ? time + 0.5 * step : time;
 }
 
+// 按 24 小时取余，检查时段起点是否落在每日 UTC 累积重置时刻。
 bool isFluxReset(double start, int resetHourUtc)
 {
     return std::abs(std::remainder(start - resetHourUtc, 24.0)) < 1e-6;
@@ -194,6 +196,7 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
 {
     constexpr double kNotANumber = std::numeric_limits<double>::quiet_NaN();
     constexpr float kMissing = std::numeric_limits<float>::quiet_NaN();
+    // 按小时和空间单元查找通道值，为各标准量提供一致的取值入口。
     const auto value = [&](const std::string& key, size_t hour, size_t cell) -> double {
         if (const auto found = hourly.find(key); found != hourly.end()) return found->second[hour * cells + cell];
         if (const auto found = constant.find(key); found != constant.end()) return found->second[cell];
@@ -201,8 +204,10 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
     };
     // 海拔 = 位势 z ÷ g（m）；气压为 seaLevel/none 时由它推出地面气压。
     const auto altitude = [&](size_t hour, size_t cell) { return value("z", hour, cell) / kForcingStandardGravity; };
+    // 在原始气温上施加元数据规定的温度偏移（K）。
     const auto temperature = [&](size_t hour, size_t cell) { return value("ta", hour, cell) + meta_.temperatureShiftK; };
     bool pressureWarned = false;
+    // 优先取地面气压；非地面气压按类型结合海拔等信息折算。
     const auto pressure = [&](size_t hour, size_t cell) -> double {
         if (meta_.pressureType == "surface") return value("p", hour, cell);
         const double height = altitude(hour, cell);
@@ -219,6 +224,7 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
         if (!pressureWarned) { pressureWarned = true; report.warn("没有气压且没有站点/格点海拔，地面气压取 1013.25 hPa"); }
         return 101325.0;
     };
+    // 露点可直接使用，其他湿度类型需先换算为水汽压再求露点。
     const auto dewpoint = [&](size_t hour, size_t cell) -> double {
         const double humidity = value("hum", hour, cell);
         if (meta_.humidityType == "dewpoint") return humidity;
@@ -229,6 +235,7 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
         else ea = forcingVapourPressureFromMixingRatio(humidity, pressure(hour, cell));
         return forcingDewPointFromVapourPressure(ea);
     };
+    // 按小时优先的顺序生成整个标准量数组，未计算的单元保留缺测值。
     const auto store = [&](const std::string& name, const auto& compute) {
         auto& out = data[name];
         out.assign(hours * cells, kMissing);
@@ -238,6 +245,7 @@ void standardiseQuantities(const ForcingMetadata& meta_, const std::map<std::str
                 if (std::isfinite(v)) out[h * cells + cell] = static_cast<float>(v);
             }
     };
+    // 统一风分量或风速风向输入，按请求返回东向或北向风。
     const auto wind = [&](size_t hour, size_t cell, bool northward) -> double {
         double u, v;
         if (meta_.windType == "components") { u = value("u", hour, cell); v = value("v", hour, cell); }
@@ -307,14 +315,17 @@ std::vector<std::string> forcingChannelKeys(const ForcingMetadata& meta, const s
                                             const std::function<bool(const std::string&)>& present)
 {
     std::set<std::string> keys;
+    // 按风场表示方式加入所需的分量或风速风向源通道。
     const auto wind = [&] {
         if (meta.windType == "components") { keys.insert("u"); keys.insert("v"); }
         else { keys.insert("speed"); if (meta.windType == "speedDirection") keys.insert("dir"); }
     };
+    // 为地面气压的直接读取或海拔订正收集必要输入。
     const auto pressure = [&] {
         if (meta.pressureType == "surface") keys.insert("p");
         else { keys.insert("z"); if (meta.pressureType == "seaLevel") { keys.insert("p"); keys.insert("ta"); } }
     };
+    // 按湿度定义补齐推导露点所需的温压通道，避免读取无关变量。
     const auto dewpoint = [&] {
         keys.insert("hum");
         if (meta.humidityType != "dewpoint") { keys.insert("ta"); if (meta.humidityType != "vapourPressure") pressure(); }

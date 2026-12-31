@@ -59,6 +59,7 @@ def canyon_geometry(building_height, street_width, plan_area_index=None, frontal
     return Canyon(building_height, street_width, plan_area_index, frontal_area_index)
 
 
+# 解析街谷共用变体；未指定设置时沿用面元默认值。
 def _settings(variant, settings, name):
     return resolve(variant, default_settings("fe") if settings is None else settings, ("hs",), name)
 
@@ -87,6 +88,7 @@ def morphology(canyon: Canyon, method="macdonald"):
     return ue.urban_displacement_roughness(method, h, lp, lf, xp=X)
 
 
+# 组装屋面、路面和墙面交换量；无效几何对应的结果标为 NaN。
 def _urban_canyon_hs(canyon, reference_height, wind, rho_cp, gust_speed, inverse_l, wall_delta_t, roof_delta_t, s,
                      viscosity=None):
     h, width = canyon.building_height, canyon.street_width

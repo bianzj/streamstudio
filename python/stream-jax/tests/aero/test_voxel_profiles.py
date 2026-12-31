@@ -17,10 +17,12 @@ from streamjax.aero.voxel import VoxelAeroOptions, voxel_aerodynamics, voxel_bul
 ENGINE = Path(__file__).resolve().parents[4] / "models/engine"
 
 
+# 提取着色器剖面公式并改用双精度作参照。
 def native_source():
     raw = (ENGINE / "voxeleb/shader/aeresist.comp").read_bytes()
     assert sha256(raw).hexdigest() == "c34ca45127f06addd56880b24863014f2c0d750088b9d9431c90c6fe98717787"
     shader = raw.decode("utf-8").splitlines()
+    # 按闭区间行号复制所需公式。
     def source(first, last):
         return "\n".join(shader[first-1:last]) + "\n"
 
@@ -72,6 +74,7 @@ def native_source():
     return re.sub(r"\bfloat\b", "double", code)
 
 
+# 编译剖面参照并提供批量调用接口。
 @pytest.fixture(scope="module")
 def reference(tmp_path_factory):
     folder = tmp_path_factory.mktemp("native-aero-profile")
@@ -89,6 +92,7 @@ def reference(tmp_path_factory):
         probe.restype = None
         libs.append(probe)
 
+    # 汇总不同剖面的计算结果供逐项比较。
     def run(x, most, city):
         results = []
         for material in [0,1,2]:
@@ -99,6 +103,7 @@ def reference(tmp_path_factory):
     return run
 
 
+# 仅堆叠剖面返回的前六项。
 def profile(x, most, city):
     z, wind, height, lai, width, inverse, build, lower, lower_lai, lower_width = x
     options = VoxelAeroOptions(urban=city, building_height=build, legacy_length=jnp.where(inverse != 0, 1./inverse, 0.),
@@ -107,6 +112,7 @@ def profile(x, most, city):
     return jnp.stack(value[:6])
 
 
+# 在多组高度和稳定度下核对各剖面。
 @pytest.mark.parametrize("most", [False, True], ids=["legacy","MOST"])
 @pytest.mark.parametrize("city,height,lower", [(False, 0., 0.), (True, 0., 0.), (False, 4.2, 5.), (False, 4.2, .8)])
 def test_voxel_profiles_against_shader(reference, most, city, height, lower):

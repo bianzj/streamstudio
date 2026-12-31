@@ -38,18 +38,21 @@ WATER_HUMID = (284., 1.1, 930., 23., 14., 2., .75)
 WATER_CONDUCTANCE_FLOOR = (299., 1.04, 950., 14., 4e-7, 10., .57)
 
 
+# 校验面元通量参照着色器的内容摘要。
 @pytest.fixture(scope="module", autouse=True)
 def pinned_shader_reference():
     for file, digest in SOURCES.items():
         assert sha256((SHADER / file).read_bytes()).hexdigest() == digest, f"Recheck reference against {file}"
 
 
+# 局部启用双精度以减小差分误差。
 @pytest.fixture(autouse=True)
 def float64():
     with enable_x64():
         yield
 
 
+# 按着色器计算潜热及非负更新斜率。
 def shader_latent(arguments):
     # energy.comp:62-65 and energy_math.glsl:67-83, in shader operand order.
     t, density, pressure, vapor, aero, surface = arguments
@@ -69,6 +72,7 @@ def shader_latent(arguments):
     return np.array([flux, max(f(0.), slope)])
 
 
+# 计算光伏输出功率和温度响应参照。
 def shader_photovoltaic(arguments, enabled=True):
     # energy.comp:152-157, physical inputs already prepared by the host.
     eta, gamma, bifaciality, front, back, t, absorbed_front, absorbed_back = arguments
@@ -81,6 +85,7 @@ def shader_photovoltaic(arguments, enabled=True):
     return np.array([power, slope])
 
 
+# 按水面蒸发系数缩放潜热及斜率。
 def shader_water(arguments):
     # energy.comp:62,159-162, where the uploaded evaporation coefficient is already configured.
     t, density, pressure, vapor, conductance, surface, coefficient = arguments
@@ -89,18 +94,22 @@ def shader_water(arguments):
     return coefficient * shader_latent(np.array([t, density, pressure, vapor, aero, surface]))
 
 
+# 并列输出面元潜热与引擎牛顿斜率。
 def facet_latent(arguments):
     return jnp.stack((latent(*arguments, variant="fe"), latent_slope_engine(*arguments, variant="fe")))
 
 
+# 按光伏开关提取功率及响应。
 def facet_photovoltaic(arguments, enabled=True):
     return jnp.stack(photovoltaic(*arguments, is_pv=enabled, variant="fe"))
 
 
+# 把水面蒸发结果组织为比较向量。
 def facet_water(arguments):
     return jnp.stack(water_evap(*arguments, variant="fe"))
 
 
+# 核对各测试点的着色器参照并返回实际值。
 def check_shader(name, reference, function, cases):
     for dtype, relative_tolerance in ((np.float32, 1e-5), (np.float64, 1e-12)):
         points = np.asarray(cases, dtype=dtype)
@@ -113,6 +122,7 @@ def check_shader(name, reference, function, cases):
     return actual
 
 
+# 检查各输入偏导并返回雅可比供分支断言。
 def check_derivatives(name, reference, function, values, steps):
     point = np.asarray(values, dtype=np.float64)
     offsets = np.diag(steps)
@@ -129,12 +139,14 @@ def check_derivatives(name, reference, function, values, steps):
     return jacobian
 
 
+# 核对潜热截断时通量和斜率的不同处理。
 def test_facet_latent_and_newton_slope_match_shader():
     cases = (LE_INTERIOR, LE_HUMID, LE_PRESSURE_FLOOR, LE_RESISTANCE_FLOOR, LE_COLD, LE_HOT)
     result = check_shader("latent", shader_latent, facet_latent, cases)
     assert result[0, 0] > 0. and result[1, 0] == 0. and result[1, 1] > 0.
 
 
+# 在连续区分辨物理潜热导数与引擎更新斜率。
 @pytest.mark.parametrize("values", [LE_INTERIOR, LE_HUMID, LE_PRESSURE_FLOOR, LE_RESISTANCE_FLOOR, LE_COLD, LE_HOT],
                          ids=["evaporation", "humid", "pressure-floor", "resistance-floor", "temperature-floor", "temperature-cap"])
 def test_facet_latent_gradients_within_branches(values):
@@ -159,6 +171,7 @@ def test_facet_latent_gradients_within_branches(values):
     print(f"latent temperature derivative/engine slope [W m-2 K-1]: {exact_temperature}, {engine_slope}")
 
 
+# 核对光伏功率与斜率，关闭时两者均为零。
 def test_facet_photovoltaic_power_and_slope_match_shader():
     result = check_shader("PV", shader_photovoltaic, facet_photovoltaic,
                           (PV_INTERIOR, PV_UPPER, PV_LOWER, PV_DARK, PV_AT_UPPER))
@@ -169,6 +182,7 @@ def test_facet_photovoltaic_power_and_slope_match_shader():
     np.testing.assert_array_equal(disabled, 0.)
 
 
+# 检验各光伏分支及上限处的灵敏度。
 @pytest.mark.parametrize("values,enabled", [(PV_INTERIOR, True), (PV_UPPER, True), (PV_LOWER, True), (PV_INTERIOR, False)],
                          ids=["bifacial", "upper-clamp", "lower-clamp", "disabled"])
 def test_facet_photovoltaic_gradients_within_branches(values, enabled):
@@ -182,6 +196,7 @@ def test_facet_photovoltaic_gradients_within_branches(values, enabled):
         np.testing.assert_array_equal(derivative, 0.)
 
 
+# 验证开阔水面通量随蒸发系数缩放。
 def test_facet_open_water_exchange_matches_shader():
     cases = (WATER_INTERIOR, WATER_HUMID, WATER_CONDUCTANCE_FLOOR,
              (*WATER_INTERIOR[:-1], 0.), (*WATER_INTERIOR[:-1], 1.))
@@ -191,6 +206,7 @@ def test_facet_open_water_exchange_matches_shader():
     np.testing.assert_allclose(result[0], WATER_INTERIOR[-1] * result[4], rtol=1e-12, atol=0.)
 
 
+# 检查水面分支内的导数及引擎近似斜率。
 @pytest.mark.parametrize("values,conductance_step", [(WATER_INTERIOR, 1e-3), (WATER_HUMID, 1e-3),
                                                      (WATER_CONDUCTANCE_FLOOR, 1e-8)],
                          ids=["evaporation", "humid", "conductance-floor"])

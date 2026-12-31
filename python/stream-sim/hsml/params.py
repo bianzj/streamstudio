@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
 
 
+# 描述一个参数的物理边界、缺省值、作用和线性或对数坐标变换。
 @dataclass(frozen=True)
 class Param:
     name: str
@@ -29,12 +31,16 @@ class Param:
     log: bool = False
     note: str = ""
 
+    # 把物理值映射到单位坐标，对数参数先取对数；不在此处截断越界值。
     def to_unit(self, value):
         value = np.asarray(value, dtype=float)
+        if self.name == "bsm_smc" and not np.all(np.isfinite(value) & (value >= 0.0) & (value <= 1.0)):
+            raise ValueError("bsm_smc 须为 [0, 1] 内的体积分数 m³/m³")
         if self.log:
             return (np.log(value) - math.log(self.lo)) / (math.log(self.hi) - math.log(self.lo))
         return (value - self.lo) / (self.hi - self.lo)
 
+    # 将单位坐标还原到物理范围，对数参数在插值后取指数。
     def from_unit(self, u):
         u = np.asarray(u, dtype=float)
         if self.log:
@@ -56,9 +62,8 @@ _FORCING: tuple[Param, ...] = (
     Param("u_scale", 0.5, 2.0, 1.0, "forcing", "-", log=True, note="气象文件风速列倍率"),
     Param("rin_scale", 0.6, 1.05, 1.0, "forcing", "-", note="气象文件下行短波列倍率"),
 )
-# BSM 含水量取 5–40 %：引擎在 5 % 以下取干土光谱（compo.cpp，2026-11-27），该区间导数为 0。
-# 以百分数写入（> 1），避开引擎“≤ 1 按小数”的约定区间。
-_BSM_SMC = Param("bsm_smc", 5.0, 40.0, 25.0, "state", "%", note="spectra[soil].params.SMC（BSM 反射率与 TIR 发射率）")
+# 只改物理单位，不改变训练空间：θ=0.05–0.40，低于 0.05 的干土光谱对水分导数为 0。
+_BSM_SMC = Param("bsm_smc", 0.05, 0.40, 0.25, "state", "m3/m3", note="spectra[soil].params.SMC（BSM 反射率与 TIR 发射率）")
 SPACES: dict[str, tuple[Param, ...]] = {
     "v1": _COMMON + _FORCING,
     "v2": _COMMON + (_BSM_SMC,) + _FORCING,
@@ -69,6 +74,7 @@ NAMES = tuple(p.name for p in PARAMS)
 BY_NAME = {p.name: p for p in PARAMS}
 
 
+# 切换全局参数空间并同步刷新参数顺序、名称和索引表。
 def set_space(name: str) -> None:
     global SPACE, PARAMS, NAMES, BY_NAME
     if name not in SPACES:
@@ -87,19 +93,40 @@ def set_space_for(names) -> None:
     raise KeyError(f"没有与参数名 {list(names)} 匹配的参数空间")
 
 
+# 按当前参数空间生成从参数名到物理缺省值的字典。
 def defaults() -> dict[str, float]:
     return {p.name: p.default for p in PARAMS}
 
 
+def moisture_metadata(metadata: dict) -> dict:
+    """只迁移显式标注 % 的代理物理边界，不修改源工件和网络使用的归一化坐标。"""
+    if "bsm_smc" not in metadata["param_names"]:
+        return metadata
+    params = [dict(p) for p in metadata.get("params", [])]
+    entries = [p for p in params if p["name"] == "bsm_smc"]
+    if len(entries) != 1 or entries[0].get("unit") not in ("%", "m3/m3"):
+        raise ValueError("代理 bsm_smc 缺失单位或单位未知，无法验证训练空间")
+    entry = entries[0]
+    if entry["unit"] == "%":
+        warnings.warn("旧代理 bsm_smc 物理边界由 % 转为 m³/m³，归一化坐标不变", UserWarning, stacklevel=2)
+        entry.update(unit="m3/m3", lo=entry["lo"] / 100.0, hi=entry["hi"] / 100.0)
+    if entry.get("log") or (entry["lo"], entry["hi"]) != (_BSM_SMC.lo, _BSM_SMC.hi):
+        raise ValueError("代理 bsm_smc 训练空间与当前参数边界不一致")
+    return dict(metadata, params=params)
+
+
+# 依照固定名称顺序，将物理参数字典打包成单位空间向量。
 def to_unit(theta: dict[str, float]) -> np.ndarray:
     return np.array([BY_NAME[n].to_unit(theta[n]) for n in NAMES], dtype=float)
 
 
+# 按当前名称顺序反变换单位空间向量，返回标量物理参数字典。
 def from_unit(u) -> dict[str, float]:
     u = np.asarray(u, dtype=float)
     return {n: float(BY_NAME[n].from_unit(u[i])) for i, n in enumerate(NAMES)}
 
 
+# 按材料名查找工程配置，找不到时明确抛出键错误。
 def _material(project: dict, name: str) -> dict:
     for item in project["configuration"]["materials"]:
         if item["name"] == name:
@@ -109,6 +136,27 @@ def _material(project: dict, name: str) -> dict:
 
 def apply_to_project(project: dict, theta: dict[str, float]) -> None:
     """把状态参数写进工程 JSON（就地修改）。强迫参数由 apply_to_meteo 处理。"""
+    cfg = project["configuration"]
+    if "bsm_smc" in theta and (isinstance(theta["bsm_smc"], bool) or not 0.0 <= float(theta["bsm_smc"]) <= 1.0):
+        raise ValueError("bsm_smc 须为 [0, 1] 内的体积分数 m³/m³")
+    legacy = "soilMoistureUnit" not in cfg
+    if not legacy and cfg["soilMoistureUnit"] != "m3/m3":
+        raise ValueError("configuration.soilMoistureUnit 必须为 m3/m3")
+    for item in (*cfg.get("spectra", ()), *cfg["materials"]):
+        params = item.get("params") or {}
+        for key in ("SMC", "Satwater"):
+            if params.get(key) is None:
+                continue
+            if isinstance(params[key], bool):
+                raise ValueError(f"{item['name']}.{key} 必须是数值，不接受布尔值")
+            value = float(params[key])
+            if legacy and 1.0 < value <= 100.0:
+                warnings.warn(f"旧工程 {item['name']}.{key} 由 {value}% 转为 {value / 100.0} m³/m³", UserWarning, stacklevel=2)
+                value /= 100.0
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"{item['name']}.{key} 须为 [0, 1] 内的体积分数 m³/m³")
+            params[key] = value
+    cfg["soilMoistureUnit"] = "m3/m3"
     leaf = _material(project, "leaf_c4")["params"]
     leaf["Vcmax"] = float(theta["vcmax"])
     leaf["m"] = float(theta["ball_berry_m"])

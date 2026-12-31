@@ -47,6 +47,7 @@
 // 类：Engine。调用顺序为 input → create → run → destroy（init 由 input 内部调用）。
 class Engine {
 public:
+    // 创建调度器实例；后端资源在初始化和建场阶段建立。
     Engine(){};
 
     // 解析模式字符串 V（eRaytracing/eVoxelEB/eVoxelRT/eFacetRT/eFacetEB）与工程 JSON 路径 path，
@@ -63,11 +64,14 @@ public:
     void destroy();
     // 仅在已选择真实 GPU 的体元设备阶段允许重试。项目解析失败不在此范围内。
     bool voxelCanRetry() const { return !m_preparingHost && !m_voxelRequest.empty() && !appSetting.softwareDevice; }
+    // 读取当前体元后端请求，供上层诊断重试路径。
     const std::string& voxelRequest() const { return m_voxelRequest; }
     // A8-3：RayTracing 在 auto/gpu 请求下、设备初始化或资源创建阶段失败时，允许入口改用软件 Vulkan（vk-cpu）重试一次。
     //       工程解析/场景读入（m_preparingHost）失败、或已在软件设备上失败时不重试。
     bool raytracingCanRetry() const { return !m_preparingHost && !m_raytracingRequest.empty() && !appSetting.softwareDevice; }
+    // 读取当前光追后端请求，供上层诊断重试路径。
     const std::string& raytracingRequest() const { return m_raytracingRequest; }
+    // 同时更新重试标志和原因，供调用方判断后续执行路径。
     void setRetry(const std::string& requested, const std::string& reason) {
         appSetting.retryRequested = requested;
         appSetting.retryReason = reason;

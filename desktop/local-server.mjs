@@ -22,6 +22,7 @@ export async function startDesktopServer(server) {
       server.off('listening', onListening)
       reject(error)
     }
+    // 监听成功后撤销启动期错误处理器，再允许调用方读取实际端口。
     const onListening = () => {
       server.off('error', onError)
       resolve()

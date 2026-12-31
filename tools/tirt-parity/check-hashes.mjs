@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const args = process.argv.slice(2)
 const flag = args.indexOf('--tirt')
+// 优先使用环境变量指定的 TiRT 参照源码目录。
 export const tirtRoot = () => resolve(process.env.STREAM_TIRT_ROOT || 'C:\\work\\tirt')
 const tirt = flag >= 0 ? resolve(args[flag + 1]) : tirtRoot()
 const data = join(root, 'models', 'engine', 'tests', 'stream', 'data')

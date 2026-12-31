@@ -10,8 +10,8 @@
 //      与之配套的（能量守恒的）反射率
 // 数据流：调用方给出反照率/反射率、入射与出射方向、表面法线和 backgroundStrength；
 //         本文件返回无量纲权重（乘到朗伯 BRDF 上）或发射率/反射率（0~1）。
-// 与其他文件关系：Emissivity_Hapke 在 functions.glsl 中定义，PI 在 global.glsl 中定义；
-//         使用本文件前需先包含它们（待核对包含顺序）。
+// 依赖：hapkeKernel 使用 PI，着色器需先包含 global.glsl。
+//       热红外方向发射率由本文件的 HapkeDirectionalFromBase 计算，不依赖 functions.glsl 的 Emissivity_Hapke。
 // 约定：所有方向向量指向“离开表面”的方向（入射方向亦为指向光源的方向）；
 //       角度单位 rad；mu0 / mu 为入射/出射方向与法线夹角的余弦；
 //       backgroundStrength=0 时退化为朗伯/基础发射率，=1 时完全采用 Hapke 形式。

@@ -11,6 +11,7 @@ from streamjax.storage.history import stream_history
 from streamjax.storage.soil import initialize_column
 
 
+# 保存预热到过境的节点时刻、步长与气象覆盖要求。
 class SpinupSchedule(NamedTuple):
     times: tuple[float, ...]
     intervals: tuple[float, ...]
@@ -44,6 +45,7 @@ def spinup_schedule(overpass, first_available_hour, last_available_hour, *, requ
     last_node_hour = ceil((overpass - replace_seconds) / 3600.0) - 1
     start = min(last_node_hour - requested + 1, overpass_hour) if requested else overpass_hour
 
+    # 检查前置气象时段和末时刻是否都在可用范围内。
     def available(first):
         if covers_hours is not None:
             return covers_hours(first - lead_hours, last_hour)
@@ -129,6 +131,7 @@ def time_march(initial: StreamState, surface, forcing: StreamForcing, shortwave:
         raise ValueError("STREAM forcing requires a nonempty leading node axis for one pixel")
     count = node_temperatures.shape[0]
 
+    # 向下一时刻传递状态，同时保留本步完整结果。
     def step(state, inputs):
         node, node_forcing, node_shortwave = inputs
         fallback = bracket_overpass & (node == count - 1)

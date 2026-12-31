@@ -27,6 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const NON_ASCII = '😀中文'
 const argv = process.argv.slice(2)
+// 读取带值的命令行选项，未指定时交给各路径的默认配置处理。
 const option = (name) => { const index = argv.indexOf(name); return index >= 0 ? argv[index + 1] : undefined }
 
 if (option('--child')) {
@@ -81,7 +82,9 @@ async function childMain(spec) {
       const manifest = JSON.parse(readFileSync(join(launch.outputDir, 'run-manifest.json'), 'utf8'))
       const tiffs = readdirSync(launch.outputDir).filter((name) => /\.tiff?$/i.test(name))
         .map((name) => ({ name, bytes: statSync(join(launch.outputDir, name)).size, sha256: createHash('sha256').update(readFileSync(join(launch.outputDir, name))).digest('hex').slice(0, 16) }))
+      // 将同类事件按接收顺序拼回原始输出，避免分块切断诊断行。
       const text = (type) => events.filter((event) => event.type === type).map((event) => event.text).join('')
+      // 兼容 Windows 与 Unix 换行符，去除空行和行首尾空白。
       const lines = (value) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
       const frozen = JSON.parse(readFileSync(join(launch.outputDir, 'input', 'seproject.json'), 'utf8'))
       const frozenOutDir = frozen.modes?.[frozen.mode]?.configuration?.outDir
@@ -128,6 +131,7 @@ const work = option('--work') ? resolve(option('--work')) : mkdtempSync(join(tmp
 if (existsSync(work) && readdirSync(work).length) { console.error(`工作目录必须不存在或为空：${work}`); process.exit(64) }
 mkdirSync(work, { recursive: true })
 const links = [] // 本脚本创建的 junction（清理时先摘除，再删目录，绝不让递归删除跟进链接）
+// 建立目录联接并登记链接路径，清理时只移除联接而不删除源资源。
 const junction = (target, link) => { mkdirSync(dirname(link), { recursive: true }); symlinkSync(target, link, 'junction'); links.push(link) }
 const assetsDirectory = join(REPO, 'assets')
 
@@ -149,6 +153,7 @@ layouts.engine = { resourceRoot: asciiRes, projectDir: join(work, 'ascii-project
 layouts.install = { resourceRoot: unicodeRes, projectDir: join(work, `工程${NON_ASCII}`, 'project-install') }
 for (const name of only) if (!layouts[name]) { console.error(`未知布局：${name}`); process.exit(64) }
 
+// 判断路径的每个字符是否都能由七位 ASCII 表示。
 const isAscii = (value) => /^[\x00-\x7f]*$/.test(String(value))
 const rows = []
 for (const name of only) {

@@ -4,7 +4,7 @@
 #       参考文件取 tests/stream/data/tirt_parity_t*.txt 的全部批次（T1、T2 ...）。
 # 用法：powershell -ExecutionPolicy Bypass -File tools/tirt-parity/build-check.ps1 [-Output <目录>] [-Tolerance 1e-9] [-SkipBuild]
 # 输出：<目录>/tirt_parity_check.exe；退出码 = 超出容差的检查项个数（0 = 通过）。
-# 编码：本文件带 UTF-8 BOM，Windows PowerShell 5.1 才能正确读取中文注释；字符串一律用 ASCII。
+# 参数：-SkipBuild 复用输出目录中已有的检查程序，仍按文件名顺序校验各批次。
 # 说明：正式构建里对应的目标是 stream_tirt_parity_check（cmake/stream/CMakeLists.txt）。
 #       本脚本只写 -Output 目录，不动 models/bin_x64。
 # ==========================================================================
@@ -20,7 +20,7 @@ $references = Get-ChildItem -Path (Join-Path $engine 'tests\stream\data') -Filte
 New-Item -ItemType Directory -Path $Output -Force | Out-Null
 $exe = Join-Path $Output 'tirt_parity_check.exe'
 if (-not $SkipBuild) {
-    # cl.exe already on PATH (VS developer shell): use it directly; otherwise locate vcvars64.bat.
+    # 开发者终端中直接使用 cl.exe；否则在同一个 cmd 进程中先调用 vcvars64.bat 设置编译环境。
     $setup = ''
     if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
         $vcvars = Get-ChildItem -Path (Join-Path ${env:ProgramFiles} 'Microsoft Visual Studio') -Filter vcvars64.bat -File -Recurse -ErrorAction SilentlyContinue |
@@ -40,5 +40,6 @@ if (-not $SkipBuild) {
     cmd /c $command
     if ($LASTEXITCODE -ne 0) { throw "compilation failed (cl exit code $LASTEXITCODE)" }
 }
+# 参考文件作为独立参数逐项传入，最后一个参数为容差，退出码透传给调用方。
 & $exe @references $Tolerance
 exit $LASTEXITCODE

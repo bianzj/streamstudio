@@ -19,7 +19,9 @@
 import { spawn } from 'node:child_process'
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { FACET_INVERSION_PRIOR } from '../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：先验倍数范围与界面面板同源
+import { canReadForwardResult, engineProjectSection } from './engine-project.mjs'
+import { FACET_INVERSION_PRIOR, SCENE_FALLBACKS, soilVolumeFraction } from '../src/renderer/src/param-defaults.js'
+import { normalizeSoilMoisture } from '../src/renderer/src/project-schema.js'
 
 // 正在运行的反演引擎子进程（服务关闭或重置时结束它们）。
 const activeEngines = new Set()
@@ -52,7 +54,7 @@ function writeJsonAtomic(path, value) {
 // 可反演参数：引擎敏感度名（null 表示无引擎内切线，自动用有限差分补列，形成混合雅可比）、材料类型、材料参数键。
 export const INVERSION_PARAMETERS = {
   vcmax: { engine: 'leaf.vcmax', label: '叶片 Vcmax', unit: 'µmol m⁻² s⁻¹', materialType: 'Vegetation', key: 'Vcmax' },
-  ballBerrySlope: { engine: 'leaf.ballBerrySlope', label: 'Ball-Berry 斜率', unit: '-', materialType: 'Vegetation', key: 'm' },
+  ballBerrySlope: { engine: 'leaf.ballBerrySlope', label: '气孔斜率 m', unit: '-', materialType: 'Vegetation', key: 'm' },
   surfaceResistance: { engine: 'ground.surfaceResistance', label: '土壤表面阻抗', unit: 's m⁻¹', materialType: 'Soil', key: 'rss' },
   thermalConductivity: { engine: 'ground.thermalConductivity', label: '土壤导热率', unit: 'W m⁻¹ K⁻¹', materialType: 'Soil', key: 'lambdas' },
   // 2026-12-16：土壤含水量联动缩放（Soil 材质 SMC + BSM 光谱 SMC，同时驱动 Sellers 阻抗、Johansen 热物性与 BSM 光学/热红外发射率）。
@@ -66,6 +68,7 @@ const FIELD_ALIASES = { t: 'temperature', tsun: 'sunlitTemperature', tsh: 'shade
 // 2026-12-16：新增 scene（全场景面积加权均值，兼容通量塔/大视场辐射计观测；别名 all/total/tower）。
 const CLASS_ALIASES = { leaf: 'leaf', leaves: 'leaf', object: 'leaf', objects: 'leaf', canopy: 'leaf',
   ground: 'ground', soil: 'ground', scene: 'scene', all: 'scene', total: 'scene', tower: 'scene' }
+// 按字段名识别需要温度处理的观测。
 const isTemperature = (field) => /temperature/i.test(field)
 const LN_BOUND = Math.log(10)
 
@@ -114,6 +117,7 @@ export function sellersSoilResistance(moisture, saturatedMoisture) {
   const sr = Math.max(0, Math.min(1, theta / sat))
   return Math.exp(8.206 - 4.255 * sr)
 }
+// 以饱和及当前含水量估计 Johansen 土壤热参数。
 export function johansenSoilThermal(saturatedMoisture, moisture) {
   const n = Math.max(0.2, Math.min(0.7, Number.isFinite(saturatedMoisture) ? saturatedMoisture : 0.45))
   const theta = Number.isFinite(moisture) ? Math.max(0, Math.min(n, moisture)) : 0
@@ -127,16 +131,15 @@ export function johansenSoilThermal(saturatedMoisture, moisture) {
     volumetricCapacity: (1 - n) * 2e6 + theta * 4.186e6
   }
 }
+// 材料和反演参数表均用 m³/m³；旧工程在进入求解前只迁移一次。
 function soilMoistureFraction(params) {
-  const raw = Number(params?.SMC)
-  const m = Number.isFinite(raw) ? raw : 25
-  return Math.max(0, Math.min(1, m > 1 ? m * 0.01 : m))
+  return soilVolumeFraction(params?.SMC, SCENE_FALLBACKS.soilMoistureFraction, 'SMC')
 }
+// 反演基准保留原有的饱和含水量保护下限。
 function soilSaturatedFraction(params) {
-  const raw = Number(params?.Satwater)
-  const s = Number.isFinite(raw) ? raw : 0.45
-  return Math.max(0.05, Math.min(1, s > 1 ? s * 0.01 : s))
+  return Math.max(0.05, soilVolumeFraction(params?.Satwater, SCENE_FALLBACKS.saturatedMoisture, 'Satwater'))
 }
+// 兼容新旧字段，判断材料是否指定常数方法。
 function soilMethodIsConstant(params, canonicalKey, legacyKey) {
   const raw = String(params?.[canonicalKey] ?? params?.[legacyKey] ?? '').trim().toLowerCase()
   return raw === 'constant'
@@ -145,8 +148,9 @@ function soilMethodIsConstant(params, canonicalKey, legacyKey) {
 // 作用：返回乘过缩放系数的 seproject 副本；同时报告每个参数实际改到了哪些材料/光谱（原值 → 新值，及为使缩放生效写入的方法覆盖）。
 export function scaleProject(seproject, parameters, x) {
   const project = structuredClone(seproject)
-  const configuration = project.modes?.faceteb?.configuration
+  const configuration = engineProjectSection(project, 'faceteb')?.configuration
   if (!configuration) throw new Error('冻结工程里没有 faceteb 配置')
+  normalizeSoilMoisture(configuration)
   const touched = {}
   // 先处理 soilMoisture，确保若同时反演 soilMoisture 与 surfaceResistance/thermalConductivity，后者在缩放后的含水量上计算 Sellers/Johansen 基准。
   const order = parameters.map((name, i) => ({ name, i })).sort((a, b) => (a.name === 'soilMoisture' ? -1 : b.name === 'soilMoisture' ? 1 : a.i - b.i))
@@ -155,15 +159,10 @@ export function scaleProject(seproject, parameters, x) {
     const scale = Math.exp(x[i])
     touched[name] = []
     if (name === 'soilMoisture') {
+      // 只缩放体积分数；反演的可行域不等于一般输入的单位范围。
       const scaleSmc = (rawValue) => {
-        const raw = Number(rawValue)
-        const isPercent = !Number.isFinite(raw) || raw > 1
-        const originalFrac = soilMoistureFraction({ SMC: rawValue })
-        const scaledFrac = Math.max(0.01, Math.min(0.7, originalFrac * scale))
-        return {
-          original: isPercent ? originalFrac * 100 : originalFrac,
-          value: isPercent ? scaledFrac * 100 : scaledFrac
-        }
+        const original = soilMoistureFraction({ SMC: rawValue })
+        return { original, value: Math.max(0.01, Math.min(0.7, original * scale)) }
       }
       for (const material of configuration.materials || []) {
         if (material.type !== 'Soil' || !material.params) continue
@@ -320,6 +319,7 @@ export function solve(matrix, rhs) {
   }
   return a.map((row, i) => row[n] / row[i])
 }
+// 逐列求解单位基向量对应的线性系统得到逆矩阵。
 export function inverse(matrix) {
   const n = matrix.length
   return Array.from({ length: n }, (_, j) => solve(matrix, Array.from({ length: n }, (_, i) => (i === j ? 1 : 0))))
@@ -345,6 +345,7 @@ function runEngine({ engine, input, signal, timeoutMs, prepareRun }) {
     activeEngines.add(child)
     try { launch?.attach(child) } catch {}
     const mapText = launch?.mapText || ((text) => text)
+    // 只结算一次并撤销定时器和进程登记。
     const finish = (result) => {
       if (settled) return
       settled = true
@@ -353,6 +354,7 @@ function runEngine({ engine, input, signal, timeoutMs, prepareRun }) {
       signal?.removeEventListener('abort', kill)
       resolveRun({ ...result, stderr: mapText(result.stderr || ''), stdout: mapText(result.stdout || '') })
     }
+    // 按平台停止引擎，Windows 同时终止其子进程。
     const kill = () => {
       try {
         if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }).on('error', () => child.kill())
@@ -383,7 +385,7 @@ export async function runFacetForward({ engine, inputDir, seproject, originalTex
   removeQuietly(dir)
   mkdirSync(join(dir, 'out'), { recursive: true })
   const { project, touched } = scaleProject(seproject, parameters, x)
-  const cfg = project.modes.faceteb.configuration
+  const cfg = engineProjectSection(project, 'faceteb').configuration
   cfg.outDir = join(dir, 'out')
   cfg.meteo.path = join(inputDir, 'meteo.txt')
   cfg.control.facetOutputFormat = 'binary'
@@ -404,7 +406,7 @@ export async function runFacetForward({ engine, inputDir, seproject, originalTex
     try { writeFileSync(file, originalText, 'utf8') } catch { /* 下一次运行会整体改写该文件 */ }
   }
   const seconds = (Date.now() - started) / 1000
-  if (result.code !== 0 && result.code !== 2) {
+  if (!canReadForwardResult(result.code)) {
     const reason = result.timedOut ? '超时' : `引擎退出码 ${result.code}：${String(result.stderr || result.stdout).trim().split(/\r?\n/).slice(-3).join(' ')}`
     return { ok: false, reason, aborted: signal?.aborted, seconds, dir }
   }
@@ -439,8 +441,9 @@ export async function runFacetInversion(options) {
   const maxRuns = Math.max(2, Math.min(60, Math.round(Number(options.maxRuns) || 10)))
   const originalText = readFileSync(join(inputDir, 'seproject.json'), 'utf8')
   const seproject = JSON.parse(originalText)
-  const configuration = seproject.modes?.faceteb?.configuration
+  const configuration = engineProjectSection(seproject, 'faceteb')?.configuration
   if (!configuration) throw new Error('冻结工程不是 FacetEB 模式')
+  normalizeSoilMoisture(configuration, (message) => warnings.push(message))
   const couplingIterations = Math.max(Number(configuration.control?.couplingIterations) || 0, Math.round(Number(options.couplingIterations) || 30))
   const n = parameters.length
   let useSensitivity = options.finiteDifference !== true
@@ -491,6 +494,7 @@ export async function runFacetInversion(options) {
     }
     return { y, J, missingCols, hasEngineCols: missingCols.length < n, used }
   }
+  // 分开累计按观测误差加权的残差项和先验项。
   const costOf = (x, y, used) => {
     let co = 0, cb = 0
     used.forEach((obs, i) => { co += ((y[i] - obs.value) / obs.sigma) ** 2 })
@@ -518,10 +522,12 @@ export async function runFacetInversion(options) {
   const hasNativeSensitivity = parameters.some((name) => Boolean(INVERSION_PARAMETERS[name]?.engine))
   const hasFdOnlyParam = parameters.some((name) => !INVERSION_PARAMETERS[name]?.engine)
   let usedFullFdRefresh = false
+  // 有缺列时用有限差分补齐引擎切线生成的雅可比。
   const resolveJacobian = async (assembledRun, xCur, yCur, usedObs, tag) => {
     if (!assembledRun.missingCols.length) return assembledRun.J
     return finiteJacobian(xCur, yCur, usedObs, tag, assembledRun.missingCols, assembledRun.J)
   }
+  // 按切线与差分的实际使用情况标记求导方式。
   const jacobianLabel = () => {
     if (!useSensitivity || !hasNativeSensitivity) return 'finite-difference'
     if (hasFdOnlyParam || usedFullFdRefresh) return 'hybrid'
@@ -548,7 +554,9 @@ export async function runFacetInversion(options) {
   let J = await resolveJacobian(assembled, x, assembled.y, used, 'iter-00')
   let y = assembled.y
   let cost = background.cost
+  // 提取没有达到收敛条件的节点编号。
   const nonConverged = (run) => run.nodes.filter((node) => !node.converged).map((node) => node.node)
+  // 将未收敛节点连同试探标记写入警告。
   const flagNodes = (run, tag) => { const bad = nonConverged(run); if (bad.length) warnings.push(`${tag}：节点 ${bad.join('、')} 未收敛，结果照常使用`) }
   flagNodes(current.run, '背景运行')
   removeQuietly(current.dir)
@@ -556,6 +564,7 @@ export async function runFacetInversion(options) {
   // 每接受一步就把当前估计原子写入 inversion.json（partial: true）：反演中途失败、被停止或服务退出时，
   // 最后一次被接受的估计仍在盘上（2026-12-05）。写失败只记一次警告。
   let partialWarned = false
+  // 原子保存最近接受的估计，支持中途停止后查看。
   const savePartial = (stage) => {
     try {
       writeJsonAtomic(join(outputDir, 'inversion.json'), {
@@ -579,6 +588,7 @@ export async function runFacetInversion(options) {
   let consecutiveRejects = 0
   let fdRefreshedAtCurrent = false
   const W = used.map((obs) => 1 / obs.sigma ** 2)
+  // 由雅可比和误差权重构造正规矩阵。
   const normal = (Jm) => {
     const H = Array.from({ length: n }, () => new Array(n).fill(0))
     for (let i = 0; i < used.length; i++) for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) H[a][b] += Jm[i][a] * W[i] * Jm[i][b]
@@ -679,6 +689,7 @@ export async function runFacetInversion(options) {
       materials }
   })
   const fit = used.map((obs, i) => ({ ...obs, background: background.y[i], analysis: y[i], residual: y[i] - obs.value }))
+  // 累计所用观测的标准化残差平方。
   const chi2 = (values) => used.reduce((s, obs, i) => s + ((values[i] - obs.value) / obs.sigma) ** 2, 0) / used.length
 
   // 用估计值按原传感器设置做一次完整正向（影像与过程文件），作为分析场产品。失败只记警告。
@@ -713,7 +724,9 @@ export async function runFacetInversion(options) {
 // 作用：OSSE 观测——由一次运行的类别均值按给定 σ 加高斯噪声（种子可复现）。
 export function syntheticObservations(run, specs, seed = 1) {
   let state = (seed >>> 0) || 1
+  // 更新固定种子的线性同余状态，返回开区间均匀样本。
   const uniform = () => { state = (state * 1664525 + 1013904223) >>> 0; return (state + 0.5) / 4294967296 }
+  // 用两个独立抽样步骤作 Box–Muller 正态变换。
   const gauss = () => Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform())
   const out = []
   for (const node of run.nodes) {
@@ -746,7 +759,8 @@ export async function runFacetOsse(options) {
   })
   const originalText = readFileSync(join(inputDir, 'seproject.json'), 'utf8')
   const seproject = JSON.parse(originalText)
-  const coupling = Math.max(Number(seproject.modes?.faceteb?.configuration?.control?.couplingIterations) || 0, Math.round(Number(options.couplingIterations) || 30))
+  const control = engineProjectSection(seproject, 'faceteb')?.configuration?.control
+  const coupling = Math.max(Number(control?.couplingIterations) || 0, Math.round(Number(options.couplingIterations) || 30))
   log(`OSSE：真值缩放 ${parameters.map((name, i) => `${INVERSION_PARAMETERS[name].label} ×${truthScales[i]}`).join('、')}`)
   const truth = await runFacetForward({ engine, inputDir, seproject, originalText, dir: join(outputDir, 'truth'), parameters,
     x: truthScales.map(Math.log), couplingIterations: coupling, signal: options.signal, timeoutMs: options.timeoutMs,

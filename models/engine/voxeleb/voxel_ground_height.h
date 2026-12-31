@@ -5,6 +5,7 @@
 //   stepsize_height，DEM 地形在体元化后同样由体元 y 表示（GPU 与原生 CPU 同一口径）。
 namespace histream::voxeleb {
 
+// 取格点上边界而非中心作为地面高度，基准面以下夹为零。
 inline float voxelGroundHeightM(int voxelY, float stepsizeHeight)
 {
     const float height = (static_cast<float>(voxelY) + 1.0f) * stepsizeHeight;

@@ -47,6 +47,7 @@ from streamjax.solve.facet_time_march import (
 from streamjax.solve.node_balance import Air, GroundEnv
 
 
+# 绑定场景三角形、可见性图、地面侧别和遮挡加速结构。
 class FacetForwardScene(NamedTuple):
     vertices: jax.Array
     graph: FacetGraph
@@ -76,6 +77,7 @@ class FacetWeatherAir(NamedTuple):
     wind: object = None
 
 
+# 保存单一气象时刻的面元批次、步长和太阳天空驱动。
 class FacetForwardNode(NamedTuple):
     batches: tuple[FacetBatch, ...]
     dt: object
@@ -94,6 +96,7 @@ class FacetForwardNode(NamedTuple):
     canyon: FacetUrbanBoundary | None = None
 
 
+# 按观测波长、射线起点和方向定义传感器。
 class FacetSensor(NamedTuple):
     wavelengths_nm: object
     origins: object
@@ -113,11 +116,13 @@ class FacetForwardStep(NamedTuple):
     image: FacetRTImage | None
 
 
+# 保留末状态及各时刻的正向输出。
 class FacetForwardResult(NamedTuple):
     state: FacetState
     steps: tuple[FacetForwardStep, ...]
 
 
+# 记录太阳方向、直散谱、法向转换和损失份额。
 class _Solar(NamedTuple):
     direction: jax.Array
     shortwave: jax.Array
@@ -176,6 +181,7 @@ def prepare_facet_canyon(scene, canyon, roles, reference_height, wind, air_densi
                               reference_height, wind, air_density, air_temperature, air_pressure=air_pressure)
 
 
+# 将谱形按给定份额归一化，积分非正时使用平坦谱。
 def _spectrum(values, fraction, count):
     flat = jnp.full((count,), fraction / ((count - 1) / 1000.0))
     if values is None:
@@ -189,6 +195,7 @@ def _spectrum(values, fraction, count):
     return jnp.where(positive, values * (fraction / jnp.where(positive, integral, 1.0)), flat)
 
 
+# 组装太阳驱动、谱窗及照明，记录未保留份额。
 def _solar(node, width, s):
     start, end = s["param.spectral.first_nm"], s["param.spectral.last_nm"]
     count = end - start + 1
@@ -211,6 +218,7 @@ def _solar(node, width, s):
     return _Solar(direction, shortwave, direct, diffuse, bins.direct_total, to_normal, 1.0 - kept), bins, illumination
 
 
+# 为二维光谱数组补上用于广播的中间轴。
 def _spectra(values, facets):
     if values is None:
         return None
@@ -220,15 +228,18 @@ def _spectra(values, facets):
     return values[:, None, :] if values.ndim == 2 else values
 
 
+# 为逐侧数组补充波段轴，标量保持可广播。
 def _side_properties(values):
     return values if isinstance(values, (float, int)) else jnp.asarray(values)[..., None]
 
 
+# 沿用参考密度、气压和气温，水汽压限制为非负。
 def _fixed_air(weather, s):
     ref = air_state(weather.temperature, weather.pressure, weather.vapor_pressure, variant="fe", settings=s)
     return Air(ref.density, ref.pressure, jnp.fmax(0.0, weather.vapor_pressure), ref.temperature)
 
 
+# 将新边界值广播到原字段形状。
 def _fit(value, previous):
     return jnp.broadcast_to(value, jnp.shape(previous))
 
@@ -240,6 +251,7 @@ def _attach_boundary(scene, batch, air, wind):
     ids = batch.indices
     back = scene.ground_upward_side[ids] ^ 1
 
+    # 把参考空气与风速同步写入物体算例。
     def update(case):
         if isinstance(case, GroundEnv):
             previous = jnp.asarray(case.back_side)
@@ -257,6 +269,7 @@ def _attach_boundary(scene, batch, air, wind):
     return batch._replace(sunlit=update(batch.sunlit), shaded=update(batch.shaded))
 
 
+# 生成时间推进节点，并保留短波、太阳和街谷数据。
 def _prepare_node(scene, node, material, width, samples_per_axis, shortwave_mode, shortwave_iterations, s):
     solar, bins, illumination = _solar(node, width, s)
     facets = len(scene.vertices)
@@ -316,6 +329,7 @@ def _prepare_node(scene, node, material, width, samples_per_axis, shortwave_mode
     return FacetNode(batches, fraction, sky, node.dt, boundary, node.storage), raw, shortwave, solar, canyon
 
 
+# 将水平直射转换为法向光束并组合相机光源。
 def _image_light(wavelength, solar, sky_temperature, s):
     offset = wavelength - s["param.spectral.first_nm"]
     sample = jnp.clip(jnp.floor(offset + 0.5).astype(jnp.int32), 0, solar.direct.size - 1)
@@ -336,6 +350,7 @@ def _image_light(wavelength, solar, sky_temperature, s):
     )
 
 
+# 把成像光学量整理为波段优先布局。
 def _image_optics(explicit, energy, broadband, wavelengths, s, material_index=None):
     if explicit is not None:
         return explicit
@@ -354,6 +369,7 @@ def _image_optics(explicit, energy, broadband, wavelengths, s, material_index=No
     return values[:, None] if values.ndim == 1 else jnp.moveaxis(values, -1, 0)
 
 
+# 同时返回传感器光谱和成像结果。
 def _sensor_output(scene, node, forcing, raw, solar, temperatures, material, sensor, iterations, mode, s):
     wavelength = jnp.atleast_1d(jnp.asarray(sensor.wavelengths_nm))
     wavelength = wavelength.astype(jnp.result_type(wavelength, 1.0))

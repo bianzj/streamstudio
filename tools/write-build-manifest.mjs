@@ -11,7 +11,7 @@
 //   3. 读取 git 提交与工作区是否有改动（dirty）；Git 不可用时只告警
 //   4. 记录 stream-engine 和运行时附带的文件（lavapipe 等）的哈希
 //   5. 写 build-manifest.json（kind = stream-studio-build，schemaVersion 1），并向 stdout 打印摘要 JSON
-// 关系：被打包/发布流程调用（待核对）；环境变量 GIT_EXECUTABLE 可指定 git 路径。
+// 关系：build-engine.ps1 在引擎构建后传入对应配置的运行时目录；环境变量 GIT_EXECUTABLE 可指定 git 路径。
 //   检查清单里的 tools 文件（runtime-scene、surface-textures、png、tarp-cover、usd-export、usd-import）
 //   是服务端运行时会用到的脚本，改动它们会改变 sourceTreeSha256。
 // ==========================================================================
@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const engineSource = path.join(root, 'models/engine')
 const runtime = path.resolve(root, process.argv[2] || 'models/bin_x64/Release')
+// 对文件原始字节计算 SHA-256 用于构建溯源。
 const sha256 = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
 // 作用：递归列出 directory 下满足 predicate 的文件，按路径排序返回（保证清单顺序稳定、哈希可复现）。
 function inventory(directory, predicate) {
@@ -80,6 +81,7 @@ const builtShaderModules = new Set([
 ].map(file => file.toLowerCase()))
 const deployedShaderBinaries = inventory(path.join(runtime, 'shader'), p => p.endsWith('.spv'))
   .map(file => ({ path: path.relative(runtime, file).replaceAll('\\', '/'), sha256: sha256(file) }))
+// 去掉运行时路径前缀后核对是否为已编译着色器。
 const isBuiltShader = entry => builtShaderModules.has(entry.path.replace(/^shader\//, '').toLowerCase())
 const shaderBinaries = deployedShaderBinaries.filter(isBuiltShader)
 const staleShaderBinaries = deployedShaderBinaries.filter(entry => !isBuiltShader(entry))

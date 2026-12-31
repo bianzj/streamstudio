@@ -33,6 +33,7 @@
 // 三类模型使用同名重载，只在 modelio 类型上不同。
 class Geometry {
 public:
+    // 初始化几何管理对象；相机和光源由后续配置流程生成。
     Geometry(){};
 
 

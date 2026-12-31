@@ -12,7 +12,7 @@
 //   periodicNeighborCount → 本文件写回 m_pipelineLayout 与 m_pipelines[stage]；
 //   管线由 command.cpp 在 submit() 中绑定并 dispatch。
 // 着色器：{definedDir}/shader/voxelrt/ 下的 voxelrad_solar / voxelrad_diffuse_single /
-//   voxelrad_image 三个 .comp.spv（源码为同目录 .comp，由构建流程编译，待核对）。
+//   voxelrad_image 三个 .comp.spv；着色器源文件位于本目录的 shader 子目录。
 // 约定：三条管线共用同一个管线布局；周期边界通过特化常量（constant_id 0/1）在管线创建时固化。
 // ==========================================================================
 
@@ -29,7 +29,7 @@
 
 
 // 模块：着色器绑定表（SBT）占位。VoxelRT 只使用计算管线，不需要 SBT，故为空实现；
-// 仅为与其他模式的 Pipeline 接口保持一致（待核对）。
+// 计算派发通过管线和描述符访问资源，无需填充光线追踪 SBT。
 void Pipeline::createShaderBindingTable(std::shared_ptr<VoxelrtIO> &modelio)
 {
 
@@ -57,8 +57,8 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelrtIO> &modelio)
     //         再建立新布局：1 个描述符集 + 1 段计算阶段推送常量。
     vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
 
-    // 推送常量范围按 sizeof(VoxelLstSetting)（128 字节）声明，而 command.cpp 实际推送的是
-    // VoxelRTSetting（约 96 字节，待核对）；范围不小于实际推送长度，因此可用，但类型不一致。
+    // 布局以 sizeof(VoxelLstSetting) 预留推送范围；command.cpp 从偏移零写入 sizeof(VoxelRTSetting)。
+    // shared/histream/structs_cg.h 在编译期检查 VoxelRTSetting 不超过 128 字节。
     VkPushConstantRange pushConstant{VK_SHADER_STAGE_COMPUTE_BIT,
                                      0, sizeof(VoxelLstSetting)};
     VkPipelineLayoutCreateInfo pipelineLayoutCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -72,8 +72,8 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelrtIO> &modelio)
         return false;
     }
 
-    // 步骤 2：按阶段登记 SPIR-V 路径：gap = 太阳直射/可见性预处理，diffuse = 单次散射
-    //         漫射传输，out = 输出到图像（阶段含义依据 shader 文件名推断，待核对）。
+    // 步骤 2：按阶段登记 SPIR-V 路径：gap 计算太阳可见度，diffuse 每次处理一阶
+    //         漫射传输，out 将各波段结果合成为观测影像。
     std::string baseDirectory = modelio->definedDir;
     std::map<VoxelRTStage, std::string> VoxelrtPaths{
             {VoxelRTStage::gap,         baseDirectory + "/shader/voxelrt/voxelrad_solar.comp.spv"},
@@ -135,7 +135,7 @@ bool Pipeline::createPipeline(std::shared_ptr<VoxelrtIO> &modelio)
 
 //
 // 以下直到 destroy 之前，是被整段注释掉的旧管线创建函数（RT/ET/EB/Aero/Bio），
-// 沿用自 VoxelEB 等模式，VoxelRT 不使用；保留仅供参考，不要在此处恢复（待核对）。
+// 下列旧实现不参与当前 VoxelRT 计算流程。
 //bool Pipeline::createRTPipeline(std::shared_ptr<VoxelrtIO> &modelio)
 //{
 //

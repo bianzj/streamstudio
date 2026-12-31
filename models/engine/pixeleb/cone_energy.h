@@ -54,7 +54,9 @@ std::array<double, 4> coneLongwave(const ConeRadiation& radiation, double leafEm
 //  线性钩子用它建矩阵，对照程序用它比 TiRT。）
 class ConeLongwaveLinear final : public SurfaceLongwave {
 public:
+    // 借用当前时次的面元辐射数据；调用期间数据须保持有效且不变。
     explicit ConeLongwaveLinear(const ConeRadiation& radiation) : radiation_(&radiation) {}
+    // 禁止复制持有外部指针和惰性矩阵缓存的长波算子。
     ConeLongwaveLinear(const ConeLongwaveLinear&) = delete;
     std::array<double, 4> absorbed(double leafEmissivity, double soilEmissivity, double sky, double tss, double tsh, double tls,
                                    double tlh) const override;

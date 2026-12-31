@@ -1,3 +1,5 @@
+// 约定像元强迫源的持有方式、时次范围和回退统计，声明加载与产品输出入口。
+
 #pragma once
 
 #include "forcing/forcing_source.h"
@@ -32,6 +34,7 @@ struct PixelEbForcing {
     // 土壤水分来源为气象强迫、但数据里没有 swvl1：2026-12-05 起不再中止，改用地类缺省含水量并标注。
     bool soilMoistureMissing = false;
     long long moistureFallback = 0;
+    long long moistureOutOfRange = 0;  // 已解码的 swvl1 越界像元数，包含在 moistureFallback 内
     // 过境时判别，整个起转共用；场景没有暖湿地时不分配。
     std::vector<std::uint8_t> warmWetland;
     // 2026-12-09 方法选项（决定 #7）：soilBottomBoundary = fixedTemperature 且没给 deepSoilTemperature 时，数据包有 ERA5 stl4

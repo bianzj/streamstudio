@@ -77,7 +77,7 @@ public:
         fluidDensity,
         fluidMeta,
         fluidParameters,
-        // VoxelHex 体元数据缓冲（具体含义待核对）与土壤记忆（soilMemory，土壤方法 1 的历史项）
+        // 六面体记录（包括局地密度 rho）与土壤记忆（soilMemory，土壤方法 1 的历史项）。
         hex,
         soilMemory,
         vcmaxScale,  // 2026-12-16：逐体元 Vcmax 倍数（B_VCMAXSCALE 42，control.voxelSensitivity）

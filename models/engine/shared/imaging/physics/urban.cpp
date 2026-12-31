@@ -16,6 +16,7 @@
 namespace stream {
 namespace {
 
+// 从单源核结果恢复天空视因子和城市节点交换矩阵。
 UrbanExchange fromKernel(const pxd::PxExchange& p)
 {
     UrbanExchange e;
@@ -30,25 +31,31 @@ UrbanExchange fromKernel(const pxd::PxExchange& p)
 
 }  // namespace
 
+// 按城市核约定检查尺寸、密度与屋顶覆盖率。
 bool UrbanBuilding::valid() const { return pxd::px_buildingValid(pixelBuilding(*this)); }
 
+// 判断街道层是否存在可参与辐射交换的冠层。
 bool UrbanCanopy::present() const { return pxd::px_urbanCanopyPresent(pixelUrbanCanopy(*this)); }
 
+// 根据建筑几何与辐射源高度计算街道和墙面的交换系数。
 UrbanExchange urbanWallExchange(const UrbanBuilding& b, double sourceHeight)
 {
     return fromKernel(pxd::px_urbanWallExchange(pixelBuilding(b), sourceHeight));
 }
 
+// 计算直射光照下冠层向上逃逸的短波比例。
 double canopyBeamAlbedo(const UrbanCanopy& c, double rho, double tau, double soil, double sza, double saa)
 {
     return pxd::px_canopyBeamAlbedo(pixelUrbanCanopy(c), rho, tau, soil, sza, saa);
 }
 
+// 计算天空漫射照明下的冠层反照率。
 double canopySkyAlbedo(const UrbanCanopy& c, double rho, double tau, double soil)
 {
     return pxd::px_canopySkyAlbedo(pixelUrbanCanopy(c), rho, tau, soil);
 }
 
+// 复用可选的墙面交换缓存，计算城市八组分热辐射权重。
 std::array<double, 8> urbanThermalWeights(const UrbanBuilding& b, const UrbanCanopy& c, double el, double es, double ew,
                                           double er, double vza, double vaa, double sza, double saa,
                                           const UrbanExchange* cached)
@@ -60,6 +67,7 @@ std::array<double, 8> urbanThermalWeights(const UrbanBuilding& b, const UrbanCan
     return result;
 }
 
+// 结合街道、墙面、屋顶和冠层贡献计算城市方向反射率。
 double urbanReflectance(const UrbanBuilding& b, const UrbanCanopy& c, double rhoRoof, double rhoWall, double rhoStreet,
                         double rhoLeaf, double tauLeaf, double vza, double vaa, double sza, double saa, double diffuse,
                         bool sunlit, const UrbanExchange* cached)

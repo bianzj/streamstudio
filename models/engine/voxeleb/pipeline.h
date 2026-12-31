@@ -31,6 +31,7 @@
 // 模块：VoxelEB 管线工厂。无自身状态，所有输入输出都经由 VoxelebIO 传递。
 class Pipeline {
 public:
+    // 工厂本身不持有 GPU 资源，创建出的计算管线归 VoxelebIO 管理。
     Pipeline(){};
 
     // 以下 5 个 create*Pipeline 为旧版分管线接口：pipeline.cpp 中的定义已整体注释掉，

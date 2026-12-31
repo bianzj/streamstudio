@@ -1,3 +1,5 @@
+// VoxelEB 三层水柱：以体积含水量保存层状态，按毫米水深核算入渗、蒸散、层间输运与根区胁迫。
+
 #pragma once
 
 // Flat-plot, three-bucket water balance for the CPU VoxelEB driver (C++17).
@@ -49,6 +51,7 @@ struct WaterColumnConfig {
     double saturatedKsMmDay() const noexcept {
         return saturatedConductivityMmDay >= 0.0 ? saturatedConductivityMmDay : infiltrationMmDay;
     }
+    // Green–Ampt 与 Campbell 共用同一饱和导水率，单位为 mm/d。
     double greenAmptConductivityMmDay() const noexcept { return saturatedKsMmDay(); }
 };
 
@@ -59,15 +62,18 @@ static_assert(std::is_trivial_v<WaterColumnConfig> && std::is_standard_layout_v<
 static_assert(std::is_trivial_v<WaterColumnState> && std::is_standard_layout_v<WaterColumnState> &&
               sizeof(WaterColumnState) == 3 * sizeof(double));
 
+// 返回三层壤土初始配置，默认采用 Green–Ampt 入渗和 Campbell 下渗。
 inline constexpr WaterColumnConfig defaultWaterColumnConfig() noexcept {
     // streamgrowth/soils.py medium; wofost.py K0/SOPE/KSUB = 10 cm/d.
     // 1 m maize RDMCR (crop_parameters.json), 3 m column, 10 cm surface.
     // PixelEB shared/imaging/config.h: stressCriticalWetness, stressWiltingWetness.
-    return {{0.10, 0.90, 2.00}, 0.10, 0.32, 0.43, 1.00, 100.0, 100.0, 0.60, true, 0.20,
+    // 2026-12-08 参数统一：缺少水柱 saturation 和背景 Satwater 时与三维土壤同为 0.45。
+    return {{0.10, 0.90, 2.00}, 0.10, 0.32, 0.45, 1.00, 100.0, 100.0, 0.60, true, 0.20,
             InfiltrationMethod::greenAmpt, -1.0, 110.0,  // 2026-12-15：Green–Ampt 缺省
             PercolationMethod::campbell, 5.39};          // 2026-12-15：Campbell 层间下渗缺省（壤土 b）
 }
 
+// 检查层厚、水分阈值顺序、导水率及入渗和下渗方法参数。
 inline bool validWaterColumnConfig(const WaterColumnConfig& c) noexcept {
     for (double h : c.thicknessM)
         if (!(h > 0.0 && h <= (std::numeric_limits<double>::max)() / 10000.0)) return false;
@@ -87,12 +93,14 @@ inline bool validWaterColumnConfig(const WaterColumnConfig& c) noexcept {
            std::isfinite(c.campbellB) && c.campbellB >= 1.0 && c.campbellB <= 30.0;
 }
 
+// 同时要求配置有效、各层含水量在零与饱和含水量之间。
 inline bool validWaterColumnState(const WaterColumnConfig& c, const WaterColumnState& s) noexcept {
     if (!validWaterColumnConfig(c)) return false;
     for (double theta : s.theta) if (!(theta >= 0.0 && theta <= c.saturation)) return false;
     return true;
 }
 
+// 三层共用限幅后的初始含水量；非有限输入回退到田间持水量。
 inline WaterColumnState initialWaterColumn(const WaterColumnConfig& config, double theta) noexcept {
     const auto c = validWaterColumnConfig(config) ? config : defaultWaterColumnConfig();
     const double x = std::isfinite(theta) ? std::clamp(theta, 0.0, c.saturation) : c.fieldCapacity;
@@ -120,12 +128,14 @@ struct WaterColumnResult : WaterColumnStep {
 };
 
 namespace water_column_detail {
+// 按层厚把体积含水量换算为毫米水深，再累加全柱储水量。
 inline double storage(const WaterColumnConfig& c, const WaterColumnState& s) noexcept {
     double total = 0.0;
     for (int i = 0; i < 3; ++i) total += s.theta[i] * (1000.0 * c.thicknessM[i]);
     return total;
 }
 
+// 无效或过大的通量置零并标记降级；仅显式许可时保留负值。
 inline double flux(double x, bool& degraded, bool signedFlux = false) noexcept {
     // Leave headroom for adding rain, irrigation and both condensation terms.
     if ((!signedFlux && x < 0.0) || !(std::abs(x) <= (std::numeric_limits<double>::max)() / 16.0)) {
@@ -135,6 +145,7 @@ inline double flux(double x, bool& degraded, bool signedFlux = false) noexcept {
     return x;
 }
 
+// 诊断表层可蒸发水和根区可用水；平均含水量按深度、胁迫按根密度加权。
 inline void diagnose(const WaterColumnConfig& c, WaterColumnStep& step) noexcept {
     const auto& theta = step.state.theta;
     step.storageMm = storage(c, step.state);
@@ -168,7 +179,7 @@ inline void diagnose(const WaterColumnConfig& c, WaterColumnStep& step) noexcept
 } // namespace water_column_detail
 
 // 2026-12-15：Green–Ampt 入渗能力（Green & Ampt 1911；降雨情形 Mein & Larson 1973）。f = Ks·(1 + ψΔθ/F)，
-//   F 为本次事件累计入渗（mm）。节点内显式子步（每 150 s 一步）：每子步可用水 = 积水 + 该子步来水（来水在节点内均匀
+//   F 为本次事件累计入渗（mm）。节点按 150 s 估算子步数（上限 1000），每子步可用水 = 积水 + 均分来水，
 //   到达），积水条件下子步末累计入渗 F1 由 Green–Ampt 精确积分式 F1 − F − ψΔθ·ln((F1+ψΔθ)/(F+ψΔθ)) = Ks·Δt
 //   （单调凸函数，Newton 从右侧收敛）给出，实际入渗 = min(可用水, F1 − F)（供水不足时全部入渗，即 Mein–Larson
 //   的未积水阶段）。返回本节点的入渗能力（< initialMm + inflowMm；全部可入渗时为 +∞）；调用方再与供水、储水能力取小。
@@ -178,6 +189,7 @@ inline double greenAmptPotentialMm(double s, double f, double kt) noexcept
 {
     double potential = kt;  // ψΔθ = 0：f = Ks
     if (s > 0.0 && kt > 0.0) {
+        // 积分方程对候选累计入渗量 x 的残差，用于括界和牛顿更新。
         const auto g = [&](double x) { return x - f - s * std::log((x + s) / (f + s)) - kt; };
         double x = f + kt + std::sqrt(2.0 * s * kt);
         for (int grow = 0; grow < 60 && g(x) < 0.0; ++grow) x = f + 2.0 * (x - f);
@@ -193,6 +205,7 @@ inline double greenAmptPotentialMm(double s, double f, double kt) noexcept
     return potential;
 }
 
+// 子步累计实际入渗量；有效时间步内若来水全部入渗，返回正无穷表示不受此项限制。
 inline double greenAmptInfiltrationMm(double conductivityMmDay, double suctionDeltaMm, double cumulativeMm,
                                       double initialMm, double inflowMm, double stepSeconds) noexcept
 {

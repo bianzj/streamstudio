@@ -6,6 +6,7 @@ import shutil
 import subprocess
 
 
+# 仅构建指定模式的着色器目标；先查 PATH，再查已有 CMake 缓存，透传构建退出码。
 def main():
     root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)

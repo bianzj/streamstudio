@@ -6,7 +6,7 @@
 // 数据流：场景加载后填充 lads → voxeleb/voxelrt 的 buffer.cpp 上传为 STORAGE 缓冲
 //         → descriptor.cpp 以 VK_WHOLE_SIZE 绑定给着色器。
 // 关系：被 voxelebio.h、voxelrtio.h 以 m_surfio 持有；类型依赖 structs.h。
-// 注意：LAD 的单位与逐元素排布由生产者决定，本文件不做约定（待核对）。
+// 注意：VoxelEB/RT 只向 lads 放入一个 0 占位；实际 LAD（m²/m³）由 surface_raster.cpp 写入 VoxelLink::leafDensity。
 // ==========================================================================
 
 //
@@ -22,6 +22,7 @@
 class SurfIO {
 
 public:
+    // 创建 LAD 数据容器，设备缓冲稍后绑定。
     SurfIO(){};
 //    std::vector<SurfL> surfLs;
 

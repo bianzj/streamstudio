@@ -84,7 +84,7 @@ bool parseCanopyStructure(const CPLJSONObject& object, const std::string& typeHi
                           std::string& problem);
 
 // 结构体：地类参数表。classes 按地类码索引；soilOptics 为 BSM 参数；defaultSoilMoisture 为缺省土壤含水量；
-// aerodynamics 为空气动力学系数；referenceHeight（m）、co2、o2 为大气常数（缺省来自 classes.json，单位待核对）。
+// aerodynamics 为空气动力学系数；大气参数包括参考高度 referenceHeight（m）、co2（ppm，即 μmol/mol）与 o2（mmol/mol）。
 struct ClassTable {
     std::array<ClassParameters, 256> classes;
     SoilOptics soilOptics;
@@ -105,6 +105,7 @@ ClassTable loadClassTable(const std::filesystem::path& file);
 struct ClassTableOverlay {
     std::filesystem::path file;
     std::string entries;  // JSON array text; empty = none
+    // 只有覆盖文件和内联地类数组均为空时才跳过合并。
     bool empty() const { return file.empty() && entries.empty(); }
 };
 

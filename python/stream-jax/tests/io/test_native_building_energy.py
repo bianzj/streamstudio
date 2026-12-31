@@ -16,6 +16,7 @@ REFERENCE = json.loads((Path(__file__).with_name("voxeleb_reference") /
                         "generated_building_energy_native.json").read_text(encoding="utf8"))
 
 
+# 加载建筑能量工程，不生成传感器图像。
 @pytest.fixture(scope="module")
 def prepared(tmp_path_factory):
     folder = tmp_path_factory.mktemp("building-energy")
@@ -26,6 +27,7 @@ def prepared(tmp_path_factory):
     return prepare_voxel_eb_project(path, image=False)
 
 
+# 把原生建筑面编号映射到扩展温度状态索引。
 def _state_indices(project):
     scene = project.geometry.scene
     native = np.asarray(REFERENCE["coordinate_face"])
@@ -36,6 +38,7 @@ def _state_indices(project):
     return scene.material_id.size + 5 * slot + native[:, 3] - 1
 
 
+# 按两个气象节点核对自动生成建筑的过程量。
 def test_two_node_generated_building_process_parity(prepared, record_property):
     result = run_voxel_eb_project(prepared)
     state = _state_indices(prepared)
@@ -70,17 +73,20 @@ def test_two_node_generated_building_process_parity(prepared, record_property):
     record_property("max_flux_W_m2", max_flux)
 
 
+# 核实墙体导热率扰动会跨两时刻传播。
 def test_wall_conductivity_gradient_through_two_weather_nodes(prepared, record_property):
     state = _state_indices(prepared)
     all_states = np.concatenate(prepared.group_cells)
     selected = np.array([np.flatnonzero(all_states == item)[0] for item in state])
 
+    # 按状态索引收集各步建筑表面温度。
     def temperatures(value):
         groups = tuple(group._replace(conductivity=value) if group.material == "building" else group
                        for group in prepared.groups)
         run = run_voxel_eb_project(prepared._replace(groups=groups))
         return jnp.stack(tuple(jnp.concatenate(step.temperature)[selected] for step in run.march.steps))
 
+    # 用单位方向的 JVP 提取导热率灵敏度。
     def jacobian(value):
         return jax.jvp(temperatures, (value,), (jnp.ones_like(value),))[1]
 
@@ -90,6 +96,7 @@ def test_wall_conductivity_gradient_through_two_weather_nodes(prepared, record_p
     record_property("max_conductivity_gradient_K_per_W_m_K", float(np.max(np.abs(actual - expected))))
 
 
+# 拒绝活动建筑面引用不存在的材料槽。
 def test_prepared_geometry_rejects_invalid_active_face_material(prepared):
     geometry = prepared.geometry
     scene = geometry.scene

@@ -28,10 +28,12 @@ def stomatal_bisect(thermal, physio, args, tol=None, n_iter=None, *, variant="fe
     return _stomatal_bisect_fe(thermal, physio, args, tol, n_iter, s)
 
 
+# 在对数阻抗空间二分，返回配套叶温、阻抗与完成标志。
 def _stomatal_bisect_fe(thermal, physio, args, tol, n_iter, s):
     a_sg = jax.tree_util.tree_map(sg, args)
     lo0, hi0 = jnp.log(s["param.leaf.rs_min"]), jnp.log(s["param.leaf.rs_max"])
 
+    # 依据中点和目标值的关系缩小阻抗区间。
     def body(_, st):
         lower, upper, done, x_res = st
         mid = 0.5 * (lower + upper)
@@ -48,6 +50,7 @@ def _stomatal_bisect_fe(thermal, physio, args, tol, n_iter, s):
     lower, upper, done, x_res = lax.fori_loop(0, n_iter, body, (lo0, hi0, jnp.zeros((), bool), lo0))
     x_it = sg(jnp.where(done, x_res, 0.5 * (lower + upper)))
 
+    # 比较候选对数阻抗与热平衡后的生理目标。
     def G(x):
         r = jnp.exp(x)
         return x - jnp.log(physio(thermal(r, args), r, args))

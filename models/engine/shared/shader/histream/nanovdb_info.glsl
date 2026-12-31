@@ -31,7 +31,7 @@ struct NanoVDBLink
 
 // 作用：初始化 NanoVDBLink。网格头位于缓冲起始地址（pnanovdb_address_null()），
 //       由此取 tree 与 root，并初始化读访问器。
-// 说明：这里未显式给 buf 赋值，依赖 PnanoVDB 在 GLSL 下以全局缓冲 pnanovdb_buf_data 访问（待核对）。
+// GLSL 读函数直接访问 B_NANO 绑定的全局数组 pnanovdb_buf_data[byte_offset >> 2u]，不从 buf 成员取数据。
 // Initialization the nanovdb structure for fetching data from buf
 NanoVDBLink nanovdbInit() {
 

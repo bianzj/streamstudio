@@ -10,7 +10,7 @@
 //      按“原分组__光谱名”重新分组，输出新 OBJ 并改写对象的 meshes 绑定
 // 数据流：runtime-scene.mjs 提供 items / spectra / 读写回调 → 本文件 → 新 OBJ 文件 + 派生光谱
 // 与其他文件：依赖 png.mjs 解码 PNG；被 runtime-scene.mjs 调用。
-// 约定：纹理 v 方向直接用 OBJ 的 z/y 坐标，不做翻转（待核对）；开孔率限制在 [0, 0.95]。
+// 约定：法线 Y 分量绝对值主导时 v 取 z，其余取 y；textureSampler 按平铺后的小数部分计算行号，不翻转。开孔率限制在 [0, 0.95]。
 // ==========================================================================
 
 // Surface class and openness textures, applied while staging a run so every
@@ -115,11 +115,13 @@ function faceGeometry(vertices, ids) {
 export function applySurfaceTextures({ items, spectra, readAsset, objectPath, readObject, writeObject }) {
   const byName = new Map(spectra.map((spectrum) => [spectrum.name, spectrum]))
   const images = new Map()
+  // 以文件名为键缓存已解码的纹理图像。
   const image = (fileName) => {
     if (!images.has(fileName)) images.set(fileName, decodePng(readAsset(fileName), fileName))
     return images.get(fileName)
   }
   const classMaps = new Map()
+  // 按光谱名复用分类纹理映射。
   const classMap = (spectrum) => {
     if (classMaps.has(spectrum.name)) return classMaps.get(spectrum.name)
     const texture = spectrum.classTexture
@@ -161,6 +163,7 @@ export function applySurfaceTextures({ items, spectra, readAsset, objectPath, re
     return name
   }
   const opennessSamplers = new Map()
+  // 结合面中心与法向读取对应位置的开孔率。
   const resolveOpenness = (spectrum, center, normal) => {
     const texture = spectrum.opennessTexture
     if (!texture?.enabled) return spectrum.name

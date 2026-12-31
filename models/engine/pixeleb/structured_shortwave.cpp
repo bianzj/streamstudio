@@ -17,6 +17,7 @@
 
 namespace stream {
 
+// 将垄行或离散树冠的节点和光谱传给共享短波核，求光照与阴影组分的吸收量。
 ShortwaveComponentsT<double> structuredShortwaveComponents(const SolarBins& sun, const std::vector<float>& leafReflectance,
                                                            const std::vector<float>& leafTransmittance,
                                                            const std::vector<float>& soilReflectance,
@@ -51,6 +52,7 @@ ShortwaveComponentsT<double> structuredShortwaveComponents(const SolarBins& sun,
     return out;
 }
 
+// 复用均质路径的短波分配诊断，再以结构冠层计算的吸收量填充结果。
 ShortwaveAbsorption absorbShortwaveStructured(const SolarBins& sun, const OpticalSpectra& spectra,
                                               const CanopyStructure& structure, const CanopyNodes& nodes, double lai,
                                               double globalShortwave, double szaDeg, double saaDeg, int dayOfYear,

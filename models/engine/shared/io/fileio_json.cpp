@@ -19,6 +19,8 @@
 // ==========================================================================
 
 #include "projectjson.h"
+#include "scene_defaults.h"
+#include "water_thermal_input.h"
 #include "fileio.h"
 #include "soil_temperature_profile.h"
 #include "../physics/energyphysics.h"
@@ -170,7 +172,7 @@ float normalizedHeading(float value) {
 // 输入：sensor 的 positionX/Y、height、cruiseRoute（line/rectangle/random）、
 //       cruiseStep、cruiseCount（限幅 1–10000）等；scene 的 x、y 为场景水平尺寸。
 // 输出：CruiseRoute；所有水平坐标按场景尺寸周期环绕，高度不低于 0.01 m。
-// 说明：航向约定为 atan2(Δy, Δx)，0° 沿 +x（相对正北的关系待核对）。
+// 航线以 x、y 为水平坐标，z 为高度；航向 atan2(Δy, Δx) 从 +x（北，0°）转向 +y（东，90°）。
 CruiseRoute cruiseRoute(const Json& sensor, const Json& scene) {
     // 步骤 1：读取场景尺寸与起点，缺省 60 m 场景、起点在中心、高度 3000 m、
     //       航向 90°、步长 25 m、20 个点；各量设下限避免除零。
@@ -267,8 +269,8 @@ CruiseRoute cruiseRoute(const Json& sensor, const Json& scene) {
 }
 
 // 作用：读取大气配置并规范化。非法的模型/气溶胶类型回退为 midlatitude-summer / rural；
-//       水汽限幅 [0.5, 5]（单位待核对），能见度限幅 [10, 50]（km，待核对）；
-//       lutFile 相对工程目录解析为绝对路径，缺省为 assets/atmosphere/simple_modtran_lut.csv。
+//       按 atmosphere_range 将柱状水汽限于 [0, 20] g cm⁻²，能见度限于 [0.5, 200] km；
+//       lutFile 相对工程目录解析，缺省为 assets/atmosphere/simple_modtran_lut.bin。
 AtmosphereXml readAtmosphere(const ProjectJson& project) {
     const Json& source = project.atmosphere();
     AtmosphereXml value{};
@@ -398,7 +400,7 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
         settings.rtSampler = sampler == "sobol" ? 1 : sampler == "legacy" ? 0 : kRaytracingDefaultSampler;
     }
     settings.acceleratedRadiationSolver =
-        ProjectJson::string(control, "radiationSolver", "traditional") == "accelerated";
+        ProjectJson::string(control, "radiationSolver", stream::scene_defaults::radiationSolver) == "accelerated";
     settings.spectralAccelerationWidth = std::clamp(
         ProjectJson::integer(control, "spectralAccelerationWidth", 100), 1, 1000);
     // 2026-12-09 方法选项（决定 #11）：control.photosynthesisModel（collatz | md12），旧 vegetationTemperatureMethod 0/1 作别名。
@@ -426,11 +428,12 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
     settings.soilBottomBoundary = ue::optionCode(method_options::controlOption<ue::SoilBottomBoundary>(control));
     settings.urbanCanyon = project.urbanCanyon();
     // 短波散射阶数只允许 1~3，超出范围直接报错（不静默截断）。
-    settings.shortwaveScatteringOrders = ProjectJson::integer(control, "shortwaveScatteringOrders", 1);
+    settings.shortwaveScatteringOrders = ProjectJson::integer(
+        control, "shortwaveScatteringOrders", stream::scene_defaults::shortwaveScatteringOrders);
     if (settings.shortwaveScatteringOrders < 1 || settings.shortwaveScatteringOrders > 3)
         throw std::runtime_error("control.shortwaveScatteringOrders must be 1, 2 or 3");
     settings.voxelCollisionOrders = std::clamp(
-        ProjectJson::integer(control, "voxelCollisionOrders", 2), 2, 5);
+        ProjectJson::integer(control, "voxelCollisionOrders", stream::scene_defaults::voxelCollisionOrders), 2, 5);
     settings.radiationMaxSteps = std::clamp(
         ProjectJson::integer(control, "radiationMaxSteps", 64), 1, 4096);
     // Voxel transport options (VoxelRT/VoxelEB; src/base/voxelflags.h). The STREAM_ENGINE_VOXEL_DIRROT,
@@ -519,7 +522,7 @@ void configureCommon(FileIO& io, const ProjectJson& project, Mode mode) {
     // 步骤 3：光源。缺省太阳天顶角 30°、方位角 135°；直射占比 direct 限幅 [0,1]，
     //       散射 = 1 - direct；天空等效温度缺省 250 K，限幅到统一有效范围 100–400 K（2026-12-08 参数统一，
     //       与 FacetRT/FacetEB 一致；原不限幅）；太阳等效温度固定 6000 K；
-    //       水平面全球短波 shortwaveIrradiance 限幅 [0, 2000]（单位待核对，应为 W m-2）。
+    //       水平面总短波辐照度 shortwaveIrradiance 默认 0，限于 [0, 2000] W m⁻²。
     LightXml lightData{};
     lightData.name = "Solar";
     lightData.solarAngle = {ProjectJson::number(light, "zenith", 30.0f),
@@ -722,7 +725,7 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
         }
     }
     // 步骤 2：场景尺寸 x/y/高度（米，缺省 60×60×15）；体元步长（水平与垂直相同）缺省 1 m；
-    //       voxelFillThreshold 缺省 0.05（体元被判为填充的占比阈值，含义待核对）。
+    //       voxelFillThreshold 默认 0.05，限于 [0, 1]；混合表面体元按 min(1, ρ × 水平步长) 筛选，不是体积比。
     scene.background.sceneSize = {
         std::max(0.01f, ProjectJson::number(source, "x", 60.0f)),
         std::max(0.01f, ProjectJson::number(source, "y", 60.0f)),
@@ -775,7 +778,7 @@ SceneXml readScene(const ProjectJson& project, Mode mode, std::vector<SpectralXm
         const auto properties = bindingNames(item, "materialName", defaultProperty);
         const auto types = bindingTypes(project, item, objectType(rawType), defaultProperty);
         const auto shape = dimensions(item);
-        // 介质数据的坐标顺序标记为 "XYZ" 时视为标准轴顺序（否则按旧顺序，待核对）。
+        // 介质标记 XYZ 时，Shape 的高、宽、长取 shape[2]、[1]、[0]；其他情况取 [1]、[2]、[0]。
         const bool standardMediumAxes = medium && item.contains("medium")
             && item["medium"].is_object()
             && ProjectJson::string(item["medium"], "coordinateOrder", "") == "XYZ";
@@ -930,7 +933,7 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
         // （含义以 PROSPECT / BSM 模型为准，缺省值见下；2026-12-08 参数统一：BSMBrightness 回退 0.5 → 0.25）。
         const Json params = item.contains("params") ? item["params"] : Json::object();
         value.fp = {ProjectJson::number(params, "Cab", 40), ProjectJson::number(params, "Cw", .01f), ProjectJson::number(params, "Cdm", .01f), ProjectJson::number(params, "Cs", 0), ProjectJson::number(params, "N", 1.5f)};
-        value.bsm = {ProjectJson::number(params, "SMC", 25), ProjectJson::number(params, "BSMBrightness", .25f), ProjectJson::number(params, "BSMlat", 25), ProjectJson::number(params, "BSMlon", 45)};
+        value.bsm = {ProjectJson::number(params, "SMC", .25f), ProjectJson::number(params, "BSMBrightness", .25f), ProjectJson::number(params, "BSMlat", 25), ProjectJson::number(params, "BSMlon", 45)};
         if (value.type == spectralType::LIBERTY) {
             value.needle = liberty::readParameters([&](const char* name, float fallback) {
                 return ProjectJson::number(params, name, fallback);
@@ -938,7 +941,7 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
         }
         if (value.type == spectralType::OTHER) value.path = project.resolve(ProjectJson::string(item, "fileName")).string();
         // 物理纹理：启用并给出文件时才生效；strength 限幅 [0,1]，相对标准差限幅 [0,0.5]，
-        //       重复尺寸至少 0.01（单位待核对，应为米）。
+        //       repeatSize 为纹理重复一次的世界长度，默认 2 m，最小 0.01 m。
         if (item.contains("physicalTexture") && item["physicalTexture"].is_object()) {
             const Json& texture = item["physicalTexture"];
             const std::string textureFile = ProjectJson::string(texture, "fileName");
@@ -951,7 +954,7 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
         spectra.push_back(std::move(value));
     }
 
-    // 步骤 5：热力配置：光照/阴影表面温度，缺省 305 K / 295 K（温度类材质用，待核对）。
+    // 步骤 5：读取日照和阴影表面温度，分别默认 305 K、295 K，供辐射传输计算热发射。
     std::vector<ThermalXml> thermals;
     for (const Json& item : project.thermals()) thermals.push_back({
         ProjectJson::string(item, "name", "temperature"),
@@ -1016,7 +1019,7 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
                     value.name == "tree_branch_wood" ? 1.5f : 1.2f));
         } else if (value.type == Type::VEGETATION) {
             // 植被温度响应参数 Tparam 需要 5 个值；不足时用内置缺省值补齐并给出警告。
-            // 含义与 Vcmax、BallBerry 等叶片参数同属光合模型参数（各项含义待核对）。
+            // 依次为低、高温抑制斜率（K⁻¹）、对应的两个中心温度和暗呼吸高温抑制中心温度（K）。
             auto t = ProjectJson::numbers(params.contains("Tparam") ? params["Tparam"] : Json("0.2,0.3,288,313,328"));
             if (t.size() < 5) {
                 std::cerr << "Warning: Tparam has " << t.size()
@@ -1029,10 +1032,12 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             // 2026-12-08 参数统一：缺字段回退 Vcmax 80 → 60、m 9 → 8、Tcor 0 → 1（与 FacetEB、classes.json 一致）。
             value.leafbio = {ProjectJson::number(params,"Vcmax",60),ProjectJson::number(params,"m",8),ProjectJson::number(params,"BallBerry",.01f),ProjectJson::number(params,"Type",3),ProjectJson::number(params,"kV",.6396f),ProjectJson::number(params,"Rdparam",.015f),{t[0],t[1],t[2],t[3],t[4]},ProjectJson::number(params,"Tyear",25),ProjectJson::number(params,"beta",.507f),ProjectJson::number(params,"kNPQs",0),ProjectJson::number(params,"qLs",1),ProjectJson::number(params,"stressfactor",1),ProjectJson::integer(params,"Tcor",1)};
         } else if (value.type == Type::WATER) {
-            // 水体：热容缺省 4.186e6（J m-3 K-1，待核对）、混合深度 2 m（2026-12-08 参数统一，原 0.5 m；新建工程值）；
+            // 水体：体积热容默认 4.186e6 J m⁻³ K⁻¹，混合深度默认 2 m；两者相乘得到混合层面热容。
             //       brdfModel 仅 1 有效否则置 0；折射率下限 1，缺省 1.333；
             //       slopeVariance 非负；diffuseFraction 限幅 [0,1]，缺省 0.02。
-            value.waterset = {ProjectJson::number(params,"rss",0),ProjectJson::number(params,"heatCapacity",4186000),ProjectJson::number(params,"mixingDepth",2.0f),ProjectJson::number(params,"evaporationCoefficient",1)};
+            const auto layer = stream::water_input::mixedLayer(params, value.name);
+            value.waterset = {ProjectJson::number(params,"rss",0), layer.heatCapacity, layer.mixingDepth,
+                              ProjectJson::number(params,"evaporationCoefficient",1)};
             value.waterset.brdfModel = ProjectJson::integer(params, "brdfModel", 1) == 1 ? 1 : 0;
             value.waterset.refractiveIndex = std::max(1.0f, ProjectJson::number(params, "refractiveIndex", 1.333f));
             value.waterset.slopeVariance = std::max(0.0f, ProjectJson::number(params, "slopeVariance", 0.0f));
@@ -1041,18 +1046,18 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
             // Buildings and mobile solids share the soil thermal parameter
             // layout, but retain their impermeable-solid physical type.
             if (value.type != Type::BUILDING) value.type = Type::SOIL;
-            // DEFERRED[低] 物理: 土壤/建筑的 Tsoil 默认 25（摄氏）且原样传入，而上面的木材分支对 >150 的值自动做 K→°C 转换；用户按开尔文填写 Tsoil=300 时土壤初温变为 300 °C；SMC 默认 25（百分比）与 Satwater 0.45（体积分数）单位也不一致；建议：与木材分支统一温度单位处理，并统一含水量为体积分数。
+            // Tsoil 缺省 25 °C；SMC 与 Satwater 在 ProjectJson::load 已按体积分数校验，不再猜单位。
             // 2026-12-08 参数统一：土壤缺字段回退 rss 2000 → 200、cs×rhos 1180×1800 → 1180×1100（=1.298e6 J m-3 K-1），
             //   lambdas 1.55、Satwater 0.45 不变（classes.json soil.* 值）。
             // 2026-12-09 方法选项（决定 #10）：soilHeatMethod = control.soilHeatMethod（surface | depth | direct），
             //   旧 control.soilTemperatureMethod 与材质 params.method（1/2/0）作别名；都没有时 surface（= 原缺省 1）。
-            value.soilset = {ue::optionCode(method_options::materialSoilHeat(project.control(), params)),ProjectJson::number(params,"rss",200),ProjectJson::number(params,"cs",1180),ProjectJson::number(params,"rhos",1100),ProjectJson::number(params,"lambdas",1.55f),ProjectJson::number(params,"Tsoil",25),ProjectJson::number(params,"SMC",25),ProjectJson::number(params,"Satwater",.45f)};
+            value.soilset = {ue::optionCode(method_options::materialSoilHeat(project.control(), params)),ProjectJson::number(params,"rss",200),ProjectJson::number(params,"cs",1180),ProjectJson::number(params,"rhos",1100),ProjectJson::number(params,"lambdas",1.55f),ProjectJson::number(params,"Tsoil",25),ProjectJson::number(params,"SMC",.25f),ProjectJson::number(params,"Satwater",.45f)};
             // Method 1 (semi-infinite conduction): "full" adds the history older
-            // than TLASTNUM nodes as exponential modes; absent/"truncated" keeps
-            // the legacy 8-node Duhamel sum (bitwise).  Wood (thermalClass 1,
+            // than TLASTNUM nodes as exponential modes; explicit "truncated" keeps
+            // the 8-node Duhamel sum. Wood (thermalClass 1,
             // finite branches) always keeps the 8-node sum.
             value.soilset.inertiaHistory =
-                ProjectJson::string(project.control(), "soilInertiaHistory", "truncated") == "full" ? 1 : 0;
+                ProjectJson::string(project.control(), "soilInertiaHistory", stream::scene_defaults::soilInertiaHistory) == "full" ? 1 : 0;
             // 2026-12-08 公式统一（规范 §1.14、§1.16）：土壤表面阻抗缺省 Sellers、热物性缺省 Johansen（与 FacetEB、STREAM
             // 同一共用库函数）；材质写 rssMethod / thermalMethod = "constant" 时用常数 rss、cs·rhos、lambdas。
             // 2026-12-09 方法选项（决定 #8、#9）：材质 params.soilResistanceMethod / params.soilThermalMethod
@@ -1155,7 +1160,7 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
         // 步骤 9a：气象时间窗 [start, end)（end 至少比 start 大 1）、气象文件路径、
         //       参考高度 z（缺省 15 m）、初始土壤温度 Tsold、饱和含水量 SatWater、
         //       时间步 dTime（秒，必须为正，缺省 1800）、大气 CO2 浓度 Ca（限幅 100–2000，
-        //       单位待核对，应为 ppm）。
+        //       单位 ppm，默认 380）。
         const Json& meteo = project.meteorology();
         m_pVoxelebXml->meteoxml.startTimeNode = std::max(0, ProjectJson::integer(meteo,"start",0));
         m_pVoxelebXml->meteoxml.endTimeNode = std::max(m_pVoxelebXml->meteoxml.startTimeNode+1, ProjectJson::integer(meteo,"end",1));
@@ -1172,7 +1177,7 @@ bool FileIO::readJson(const ProjectJson& project, Mode mode) {
                                [](double kelvin) { return static_cast<float>(kelvin - 273.15); });
             } else {
                 std::cerr << "stream-engine: warning: invalid meteo.soilTemperatureProfile (increasing depths >= 0 m, "
-                             "temperatures 175-380 K); VoxelEB GPU depth columns retain the surface-to-Tsoil initialization\n";
+                             "temperatures 175-380 K); VoxelEB depth columns retain the surface-to-Tsoil initialization\n";
             }
         }
         m_pVoxelebXml->meteoxml.meta.SatWater = ProjectJson::number(meteo,"SatWater",.45f);

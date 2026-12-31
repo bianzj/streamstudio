@@ -49,6 +49,7 @@ def _level_transmission(cells, start, end, parent_min, side):
     # A stationary segment has zero depth; keep the inactive length differentiable.
     distance = jnp.sqrt(jnp.where(jnp.any(moving), jnp.dot(delta, delta), 1.0)) * jnp.maximum(side, 0.0)
 
+    # 跨越下一子网格边界并累计路径光学厚度。
     def advance(visit, state):
         cell, next_boundary, t, optical_depth, live = state
         next_t = jnp.minimum(exit_at, next_boundary.min())
@@ -90,6 +91,7 @@ def hierarchy_transmission(levels, start, end, parent_min, scene_scale, *, cone_
     if cone_diameter is None or len(levels) == 1:
         return _level_transmission(levels[-1], *args)
 
+    # 将当前层单元和路径参数绑定为延迟求值的透射率分支。
     def integration(cells):
         return lambda: _level_transmission(cells, *args)
 

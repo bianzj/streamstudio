@@ -23,7 +23,7 @@ const libraryRoot = join(projectRoot, 'assets', 'obj-library')
 const outputPath = join(libraryRoot, 'large_scene', 'forest_demo_100m.obj')
 
 // 树种表：[相对库的模型文件, 缩放下限, 缩放上限]。森林树 forest_tree 的缩放范围明显更大
-// （3.0~4.4），推测其原始模型较小（待核对）。
+// （3.0–4.4）：当前源 OBJ 的 Y 跨度约 2.284，其他三种树为 8–12；缩放后其高度约为 6.85–10.05。
 const treeSpecs = [
   ['vegetation/tree_oak.obj', 0.85, 1.2],
   ['vegetation/tree_pine.obj', 0.75, 1.15],
@@ -33,6 +33,7 @@ const treeSpecs = [
 
 // 线性同余随机数（a=1664525, c=1013904223, 模 2^32），返回 [0,1)；固定种子保证可复现。
 let randomState = 0x5eed1234
+// 用固定初态推进 32 位线性同余序列，返回 [0, 1) 内可复现的布局样本。
 const random = () => {
   randomState = (1664525 * randomState + 1013904223) >>> 0
   return randomState / 0x100000000

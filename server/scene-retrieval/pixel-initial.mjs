@@ -17,6 +17,7 @@ import { isVegetationKind } from './voxel-scene.mjs'
 const IGBP_OF_KIND = { tree: 4, crop: 12, grass: 10, soil: 16 }
 const PIXELRT_TIMEOUT_MS = 600000
 
+// 用像元光学反演生成 LAI 初值，作为体元解算起点或降级产品。
 export async function pixelInitialLai({ csm, observations, baseProject, engine, outputDir, backend, signal, log = () => {}, light = null }) {
   const obs = observations.find((o) => o.bands.filter((nm) => !isThermalBandNm(nm)).length >= 2)
   if (!obs) return { ok: false, reason: '没有至少两个光学波段的观测' }
@@ -58,6 +59,7 @@ export async function pixelInitialLai({ csm, observations, baseProject, engine, 
   writeFloatTiff(join(dir, 'type.tif'), { width: W, height: H, bands: [type], geoTransform: gt })
   writeFloatTiff(join(dir, 'reflectance.tif'), { width: W, height: H, bands: reflectance, geoTransform: gt, noData: -9999 })
   const c = baseProject.configuration
+  // 区分缺失坐标和合法的经纬度零值。
   const coordinate = (value) => (value === undefined || value === null || value === '' ? NaN : Number(value))
   const givenLat = coordinate(c.meteo?.latitude), givenLon = coordinate(c.meteo?.longitude)
   const lat = Number.isFinite(givenLat) ? givenLat : 40

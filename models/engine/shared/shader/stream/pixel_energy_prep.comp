@@ -43,6 +43,7 @@ layout(push_constant) uniform Push { uint offset; uint count; int bins; float di
 #define PXP_JOB_FLOATS 8
 #define PXP_ENERGY_NODE_FLOATS 41
 
+// 根据常驻记录重建结构冠层的辐射节点及交换信息。
 PxNodes loadNodes(int index)
 {
     PxNodes nodes;
@@ -74,6 +75,7 @@ PxNodes loadNodes(int index)
     return nodes;
 }
 
+// 按像元冠层和地形类型计算短波吸收，并为需要的路径准备长波算子。
 void main()
 {
     if (gl_GlobalInvocationID.x >= pc.count) return;

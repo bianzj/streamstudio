@@ -67,6 +67,7 @@ class FacetSurrogate:
             if correction.shape != (len(self.observations),):
                 raise ValueError("residual_correction must be a physical offset for each observation")
             correction = jax.lax.stop_gradient(correction)
+        # 在集成均值上叠加校正量，不把离散度当作预测值。
         def predict(value):
             u = self.to_unit(value) if coordinates=="physical" else value
             return self.mean_and_spread(u)[0] + correction
@@ -84,6 +85,7 @@ def load_facet_surrogate(path):
         dt = data["depth"].item()
         if not isinstance(dt,int) or dt<0:
             raise ValueError("invalid MLP depth")
+        # 读取浮点参数并检查其表示。
         def floating(name):
             value = data[name]
             if value.dtype.kind not in "if" or not np.isfinite(value).all():
@@ -94,6 +96,18 @@ def load_facet_surrogate(path):
         if (lower.shape!=(len(pn),) or upper.shape!=lower.shape or logarithmic.shape!=lower.shape
                 or logarithmic.dtype.kind!="b" or np.any(upper<=lower) or np.any(logarithmic & (lower<=0))):
             raise ValueError("invalid surrogate parameter bounds")
+        if "bsm_smc" in pn:
+            i = pn.index("bsm_smc")
+            if units[i] == "%":
+                import warnings
+                warnings.warn("Legacy bsm_smc limits converted from % to m3/m3; model coordinates unchanged",
+                              UserWarning, stacklevel=2)
+                lower, upper = lower.astype(float), upper.astype(float)
+                lower[i] /= 100.0
+                upper[i] /= 100.0
+                units = (*units[:i], "m3/m3", *units[i+1:])
+            if units[i] != "m3/m3" or not 0.0 <= lower[i] < upper[i] <= 1.0:
+                raise ValueError("invalid bsm_smc units or bounds; expected [0, 1] m3/m3")
         skip = floating("skip")
         if skip.ndim!=3 or skip.shape[1:]!=(len(on),len(pn)) or not len(skip):
             raise ValueError("invalid linear skip dimensions")
@@ -111,6 +125,7 @@ def load_facet_surrogate(path):
             layers.append((jnp.asarray(w),jnp.asarray(b)))
         if width!=len(on):
             raise ValueError("output layer disagrees with observation count")
+    # 将输出名称与单位绑定为可查询的物理量。
     def quantity(name):
         field=name.rsplit(".",1)[-1]
         unit = "K" if field in ("T","Tsun","Tsh") else "W m-2" if field in ("Rn","LE","H","G") else ""

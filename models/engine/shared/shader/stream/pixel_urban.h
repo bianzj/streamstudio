@@ -31,11 +31,14 @@ struct PxBuilding {
     PX_D azimuth;
 };
 
+// 以单栋建筑底面积乘单位面积栋数，得到屋顶投影覆盖率。
 PX_FN PX_D px_footprint(PX_IN(PxBuilding) b) { return b.lengthSide * b.width * b.density; }
+// 密度、长宽或高度不足时按无建筑处理。
 PX_FN bool px_buildingEmpty(PX_IN(PxBuilding) b)
 {
     return !(b.density > PX_D(0.0)) || !(b.height > PX_D(0.0)) || !(b.lengthSide > PX_D(0.0)) || !(b.width > PX_D(0.0));
 }
+// 检查几何量是否有限且非负，并限制建筑覆盖率。
 PX_FN bool px_buildingValid(PX_IN(PxBuilding) b)
 {
     return PX_ISFINITE(b.lengthSide) && PX_ISFINITE(b.width) && PX_ISFINITE(b.height) && PX_ISFINITE(b.density) &&
@@ -60,6 +63,7 @@ struct PxUrbanCanopy {
     PxNodes nodes;
 };
 
+// 检查街道层是否具备参与辐射交换的植被。
 PX_FN bool px_urbanCanopyPresent(PX_IN(PxUrbanCanopy) c)
 {
     if (!(c.lai > PX_D(0.0))) return false;
@@ -67,10 +71,13 @@ PX_FN bool px_urbanCanopyPresent(PX_IN(PxUrbanCanopy) c)
     if (c.hasStructure && c.structure.kind != 0) return c.nodes.count >= 2;
     return true;
 }
+// 判断城市冠层是否使用显式垄行或树冠结构。
 PX_FN bool px_urbanStructured(PX_IN(PxUrbanCanopy) c) { return c.hasStructure && c.structure.kind != 0 && c.nodes.count >= 2; }
 
+// 将方向差折叠到几何对称区间，避免重复处理等价方位。
 PX_FN PX_D px_fold(PX_D angle) { return PX_DABS(px_pythonMod(angle + PX_D(180.0), PX_D(360.0)) - PX_D(180.0)); }
 
+// 根据观测与太阳方向的投影尺度计算遮挡重叠。
 PX_FN PX_D px_urbanOverlap(PX_D tantv, PX_D tants, PX_D up)
 {
     PX_D num = PX_DSQRT(PX_DMAX(tantv * tantv + tants * tants - PX_D(2.0) * tantv * tants * up, PX_D(0.0)));
@@ -126,6 +133,7 @@ PX_FN PxFour px_urbanCanopyParts(PX_IN(PxUrbanCanopy) c, PX_D vza, PX_D vaa, PX_
     return px_structuredFractions(shape, c.lai, c.hotspot, vza, vaa, sza, saa);
 }
 
+// 按裸地、均匀或结构冠层求街道层的热散射贡献。
 PX_FN PxFour px_urbanCanopyScatter(PX_IN(PxUrbanCanopy) c, PX_D el, PX_D es, PX_D vza, PX_D vaa, PX_D sza, PX_D saa)
 {
     if (!px_urbanCanopyPresent(c)) {
@@ -161,6 +169,7 @@ struct PxNodeSystem {
     PX_D arrive[5][6];
 };
 
+// 将冠层节点组织为城市辐射交换所需的线性系统。
 PX_FN PxNodeSystem px_urbanNodeSystem(PX_IN(PxUrbanCanopy) c, PX_IN(PxHom) hom)
 {
     PxNodeSystem system;
@@ -248,6 +257,7 @@ PX_FN PX_D px_canopyBeamAlbedo(PX_IN(PxUrbanCanopy) c, PX_D rho, PX_D tau, PX_D 
     return px_escapedAlbedo(system, soil, rho, tau, power);
 }
 
+// 求天空漫射条件下街道层向外逃逸的反照率。
 PX_FN PX_D px_canopySkyAlbedo(PX_IN(PxUrbanCanopy) c, PX_D rho, PX_D tau, PX_D soil)
 {
     if (!px_urbanCanopyPresent(c)) return soil;
@@ -271,6 +281,7 @@ PX_FN PX_D px_obstruction(PX_IN(PxBuilding) b, PX_D zenith, PX_D azimuth, PX_D o
     return b.density * PX_DMAX(b.height - origin, PX_D(0.0)) * PX_DTAN(zenith * PX_DEG) * crossLength;
 }
 
+// 用投影重叠修正太阳与视线遮挡，避免重复计入共同区域。
 PX_FN PX_D px_jointObstruction(PX_D view, PX_D solar, PX_D relative, PX_D viewDepth, PX_D solarDepth)
 {
     PX_D tv = PX_DTAN(view * PX_DEG);
@@ -779,6 +790,7 @@ PX_FN PX_D px_urbanReflectance(PX_IN(PxBuilding) b, PX_IN(PxUrbanCanopy) c, PX_D
 // weights 为 8 组分权重（权重顺序），temperatures 为产品顺序的 8 个温度；产品 k 取权重 urbanWeightIndex[k] = {4,5,0,1,2,3,6,7}。
 PX_FN int px_urbanWeightIndex(int k) { return k < 2 ? k + 4 : (k < 6 ? k - 2 : k); }
 
+// 逐项检查八组分权重及有效温度，合计非负权重得到发射率。
 PX_FN bool px_urbanPrepare(PX_IN_ARR(PX_D) weights[8], PX_IN_ARR(PX_D) temperatures[8], PX_OUT(PX_D) emissivity)
 {
     emissivity = PX_D(0.0);
@@ -791,6 +803,7 @@ PX_FN bool px_urbanPrepare(PX_IN_ARR(PX_D) weights[8], PX_IN_ARR(PX_D) temperatu
     return emissivity > PX_D(0.0);
 }
 
+// 合成八组分辐亮度，分别反演含反射天空的亮温和发射率归一化表温。
 PX_FN bool px_urbanBand(PX_IN_ARR(PX_D) weights[8], PX_IN_ARR(PX_D) temperatures[8], PX_D emissivity, PX_D wavelength,
                         PX_D skyTemperature, PX_OUT(PX_D) brightness, PX_OUT(PX_D) surface)
 {

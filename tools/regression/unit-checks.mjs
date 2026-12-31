@@ -27,24 +27,52 @@ import { imageRunPruneEnabled, pruneRuns, SCENE_RUN_KINDS } from '../../server/r
 import { createProjectStore } from '../../server/stream/config.mjs'
 import { readTiffHeader } from '../../server/stream/rasters.mjs'
 import { unreachableNonAsciiPackFile } from '../../server/stream/index.mjs'
-import { isPixelSolver, isSceneSolver, legacySolverMode, normalizeSolverMode, SOLVER_IDS, solverLabel, stringifyEngineProject } from '../../server/engine-project.mjs'
+import { canReadForwardResult, ENGINE_SOLVERS, engineProjectSection, isEngineProject, isPixelSolver, isSceneSolver, legacySolverMode, normalizeSolverMode, SOLVER_IDS, solverLabel, stringifyEngineProject } from '../../server/engine-project.mjs'
 import { familyOf, MODEL_FAMILIES, solverName, temperatureSource } from '../../src/renderer/src/model-families.js'
-import { createDefaultProject, normalizeProject, normalizeProjectMode, perspectiveSensorHeightError, PROJECT_MODES, splitVehicleObj, validateProject } from '../../src/renderer/src/project-schema.js'
-import { normalizeUnified, streamProjectToUnified, unifiedToStreamScene } from '../../src/renderer/src/project-unified.js'
+import { createDefaultProject, normalizeProject, normalizeProjectMode, perspectiveSensorHeightError, PROJECT_MODES, projectToXml, splitVehicleObj, validateProject } from '../../src/renderer/src/project-schema.js'
+import { createUnifiedProject, normalizeUnified, streamProjectToUnified, unifiedToSceneProject, unifiedToStreamScene } from '../../src/renderer/src/project-unified.js'
 import { generate as checkProtocolFiles } from '../generate-engine-protocol.mjs'
 // 2026-12-15：协议归一、大气范围、三尺度判据的针对性检查。
 import { THREE_DIMENSIONAL_MODES } from '../../server/ascii-path.mjs'
-import { ATMOSPHERE_RANGES, clampAtmosphereValue, methodDefault, PHOTOSYNTHESIS_CHOICES } from '../../src/renderer/src/param-defaults.js'
-import { methodOptionsHtml, sceneMethodSettings, streamEnergyMethods } from '../../src/renderer/src/method-options.js'
-import { isThermalBand, isValidPixel } from '../run-multiscale-rt.mjs'
+import { ATMOSPHERE_RANGES, backgroundSoilState, brightnessTemperature, clampAtmosphereValue, methodDefault, PHOTOSYNTHESIS_CHOICES, planckRadiance } from '../../src/renderer/src/param-defaults.js'
+import { methodOptionsHtml, sceneMethodSettings, soilWaterProblems, streamEnergyMethods } from '../../src/renderer/src/method-options.js'
+import { bandToNm, extractPixelParameters, isThermalBand, isValidPixel } from '../run-multiscale-rt.mjs'
+import { isThermalBandNm } from '../../server/scene-retrieval/observation.mjs'
 
+// 执行服务和模型契约检查并汇总失败原因。
 export async function runUnitChecks() {
   const failures = []
+  let total = 0
+  // 捕获单项异常，保留名称并继续其他检查。
   const run = async (name, fn) => {
+    ++total
     try { await fn() } catch (error) { failures.push(`${name}: ${error.message}`) }
   }
 
+  await run('scene defaults: new, missing and explicit control values', () => {
+    const standard = { voxelCollisionOrders: 3, shortwaveScatteringOrders: 2, soilInertiaHistory: 'full', radiationSolver: 'accelerated' }
+    const custom = { voxelCollisionOrders: 5, shortwaveScatteringOrders: 1, soilInertiaHistory: 'truncated', radiationSolver: 'traditional' }
+    const scene = createDefaultProject(), unified = createUnifiedProject()
+    const check = (project, expected) => {
+      for (const [key, value] of Object.entries(expected)) assert.equal(project.configuration.control[key], value, key)
+    }
+    check(scene, standard)
+    check(unifiedToSceneProject(unified), standard)
+    const walls = scene.configuration.materials.filter(m => m.type === 'Building' && m.params.wallMode === 'wall')
+    assert.ok(walls.length > 0 && walls.every(m => m.params.indoorTemperature === 22))
+    for (const control of [scene.configuration.control, unified.engines.scene.control]) {
+      for (const key of Object.keys(standard)) delete control[key]
+    }
+    check(normalizeProject(scene), standard)
+    check(unifiedToSceneProject(unified), standard)
+    Object.assign(scene.configuration.control, custom)
+    Object.assign(unified.engines.scene.control, custom)
+    check(normalizeProject(scene), custom)
+    check(unifiedToSceneProject(unified), custom)
+  })
+
   await run('B2-2 wetness pair', () => {
+    // 测试中原样传递本机及显示路径。
     const store = createProjectStore({ normalizeHostPath: (x) => x, windowsPath: (x) => x })
     const good = store.sceneWarnings({ surface: {}, temperature: { mode: 'eb', energy: { stressWiltingWetness: 0.7, stressCriticalWetness: 0.9 } } })
     assert.equal(good.filter((w) => /stress(Wilting|Critical)Wetness/.test(w)).length, 0)
@@ -61,10 +89,12 @@ export async function runUnitChecks() {
     assert.equal(sceneMethodSettings({ control: { photosynthesisModel: 'md12' } }).control.photosynthesisModel, 'md12')
     assert.equal(streamEnergyMethods({ photosynthesisModel: 'cb6f', cb6fVqmaxRatio: 5 }).photosynthesisModel, 'cb6f')
     assert.equal(streamEnergyMethods({}).photosynthesisModel, undefined)
+    // 提取选项值，核查对外提供的方法清单。
     const values = (html) => [...html.matchAll(/value="([^"]+)"/g)].map((m) => m[1])
     assert.deepEqual(values(methodOptionsHtml('photosynthesisModel', 'collatz', {}, PHOTOSYNTHESIS_CHOICES.stream)), ['collatz', 'cb6f'])
     assert.deepEqual(values(methodOptionsHtml('photosynthesisModel', 'collatz', {}, PHOTOSYNTHESIS_CHOICES.scene)), ['collatz', 'md12'])
     assert.deepEqual(values(methodOptionsHtml('photosynthesisModel', 'md12', {}, PHOTOSYNTHESIS_CHOICES.stream)), ['collatz', 'cb6f', 'md12'])
+    // 测试中原样传递本机及显示路径。
     const store = createProjectStore({ normalizeHostPath: (x) => x, windowsPath: (x) => x })
     const known = store.sceneWarnings({ surface: {}, temperature: { mode: 'eb', energy: { photosynthesisModel: 'cb6f', cb6fVqmaxRatio: 3.5 } } })
     assert.equal(known.filter((w) => /cb6f|photosynthesisModel/i.test(w)).length, 0)
@@ -94,6 +124,7 @@ export async function runUnitChecks() {
       writeFileSync(pack, JSON.stringify({ files: [{ path: 'era5_2023_01.nc' }, { path: 'era5_2023_02.nc' }, { path: 'era5_2023_03.nc' }] }))
       let calls = 0
       const bad = unreachableNonAsciiPackFile(pack, {
+        // 用固定短路径记录别名查询次数。
         shortName: () => { calls += 1; return 'C:\\SHORT~1' }
       })
       assert.equal(bad, '')
@@ -140,6 +171,7 @@ export async function runUnitChecks() {
       let probeCalls = 0
       const bridge = createPythonBridge({
         env: { STREAM_PYTHON: fakePy },
+        // 模拟耗时探测并统计实际启动次数。
         run: async () => {
           probeCalls += 1
           await new Promise((r) => setTimeout(r, 20))
@@ -158,6 +190,7 @@ export async function runUnitChecks() {
   // C1-9：中心投影传感器高度 ≤ 0 必须被发现（validateProject 记 warning、不阻断打开；界面运行前阻断）。
   await run('C1-9 perspective sensor height', () => {
     const base = createDefaultProject()
+    // 只替换传感器配置，复用其余工程字段。
     const withSensor = (sensor) => ({ ...base, configuration: { ...base.configuration, sensor: { ...base.configuration.sensor, ...sensor } } })
     for (const height of [0, -5, '']) {
       const result = validateProject(withSensor({ projection: 'perspective', height }))
@@ -175,6 +208,7 @@ export async function runUnitChecks() {
   await run('B2-1 image runs not pruned by scene retention', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ss-runs-'))
     try {
+      // 按类型和开始时间建立最小运行清单。
       const makeRun = (name, kind, startedAt) => {
         mkdirSync(join(dir, name))
         writeFileSync(join(dir, name, 'run-manifest.json'), JSON.stringify({ kind, runId: name, status: 'completed', startedAt }))
@@ -218,6 +252,28 @@ export async function runUnitChecks() {
     const se = JSON.parse(stringifyEngineProject('ePixelRT', { ePixelRT: { a: 1 }, eFacetRT: { b: 2 } }))
     assert.equal(se.mode, 'pixelrt')
     assert.deepEqual(Object.keys(se.modes).sort(), ['facetrt', 'pixelrt'])
+    // 引擎按文档顺序选择第一个对象；标准名不能覆盖在前的别名，数组和 null 不算对象。
+    for (const { id, legacy, aliases } of ENGINE_SOLVERS) {
+      const first = { source: legacy }
+      const modes = { [aliases.at(-1)]: [], [legacy]: first, [id]: { source: id } }
+      const warnings = []
+      const saved = JSON.parse(stringifyEngineProject(legacy, modes, (message) => warnings.push(message)))
+      assert.equal(warnings.length, 1)
+      assert.ok(warnings[0].endsWith(`modes.${legacy}`))
+      const invalidFirst = { modes: { [id]: null, [legacy]: first } }
+      assert.equal(engineProjectSection(invalidFirst, id, (message) => warnings.push(message)), first)
+      assert.equal(warnings.length, 2)
+      assert.deepEqual(saved.modes, { [id]: first })
+      for (const alias of aliases) {
+        assert.equal(engineProjectSection({ modes }, alias, null), first)
+        assert.deepEqual(engineProjectSection(saved, ` ${alias.toUpperCase()} `), first)
+        assert.equal(engineProjectSection({ modes: { [id]: null } }, alias), undefined)
+      }
+    }
+    assert.equal(isEngineProject({ ...se, modes: [] }), false)
+    assert.equal(engineProjectSection(se, 'unknown'), undefined)
+    assert.deepEqual([0, 1, 2, 6, null].map(canReadForwardResult), [true, false, true, false, false])
+    assert.deepEqual(scaleProject({ modes: { 'facet-eb': { configuration: {} } } }, [], []).project.modes['facet-eb'].configuration, { soilMoistureUnit: 'm3/m3' })
   })
 
   // 多光谱/高光谱第一要务配置校验：400–2500 nm、512 波段、外部 SRF、PROSPECT-D Car/Anth 与大气 TOA
@@ -226,6 +282,7 @@ export async function runUnitChecks() {
     try {
       const typeFile = join(dir, 'type.tif')
       writeFileSync(typeFile, '')
+      // 测试中原样传递本机及显示路径。
       const store = createProjectStore({ normalizeHostPath: (x) => x, windowsPath: (x) => x })
       const hyperBands = Array.from({ length: 211 }, (_, i) => ({
         name: `H${i + 1}`, center: 400 + i * 10, fwhm: 10
@@ -251,6 +308,21 @@ export async function runUnitChecks() {
       assert.equal(cfg.surface.car.value, 10)
       assert.equal(cfg.surface.anth.value, 3)
       assert.equal(cfg.atmosphere.enabled, true)
+
+      const pixelSM = (soilMoisture) => store.buildEngineConfig({
+        overpass: '2020-07-01T03:00:00Z',
+        surface: { type: { file: typeFile }, lai: { value: 2 }, soilMoisture },
+        view: { vza: { value: 0 }, vaa: { value: 0 } },
+        optical: { enabled: true, bands: hyperBands.slice(1, 3) }, temperature: { mode: 'rt' }
+      }, { outputDir: dir, dataDir: dir }).surface.soilMoisture.value
+      for (const value of [0, 0.25, 1]) {
+        assert.equal(pixelSM(value), value)
+        assert.equal(pixelSM({ value }), value)
+      }
+      for (const value of [-0.01, 1.01, 25]) {
+        assert.throws(() => pixelSM(value), /soilMoisture/)
+        assert.throws(() => pixelSM({ value }), /soilMoisture/)
+      }
 
       const tooMany = Array.from({ length: 513 }, (_, i) => ({ name: `B${i + 1}`, center: 400 + i * 4, fwhm: 4 }))
       assert.throws(() => store.buildEngineConfig({
@@ -283,7 +355,9 @@ export async function runUnitChecks() {
     try {
       const typeFile = join(dir, 'type.tif')
       writeFileSync(typeFile, '')
+      // 测试中原样传递本机及显示路径。
       const store = createProjectStore({ normalizeHostPath: (x) => x, windowsPath: (x) => x })
+      // 组合待检波段与地表覆盖项，其他观测条件保持不变。
       const scene = (band, surface = {}) => ({ overpass: '2020-07-01T03:00:00Z', surface: { type: { file: typeFile }, lai: { value: 2 }, ...surface },
         view: { vza: { value: 0 }, vaa: { value: 0 } }, optical: { enabled: true, bands: [band] }, thermal: { enabled: false, bands: [] }, temperature: { mode: 'rt' } })
       const cfg = store.buildEngineConfig(scene({ name: 'B', center: 600, fwhm: 10 }, { cca: { value: 8 }, cant: { value: 2 } }), { outputDir: dir, dataDir: dir })
@@ -349,6 +423,18 @@ export async function runUnitChecks() {
     assert.equal(isThermalBand(2600), true)
     assert.equal(isThermalBand(10.5), true)
     assert.equal(isThermalBand(0.865), false)
+    for (const [um, nm, thermal] of [[0.865, 865, false], [2.5, 2500, false], [2.501, 2501, true], [10.5, 10500, true], [50, 50000, true]]) {
+      assert.equal(bandToNm(um), nm)
+      assert.equal(isThermalBand(um), thermal)
+      assert.equal(isThermalBandNm(nm), thermal)
+    }
+    for (const um of [3.8, 10.5, 12]) {
+      for (const kelvin of [180, 273.15, 340]) {
+        const radiance = planckRadiance(kelvin, um)
+        assert.ok(Math.abs(brightnessTemperature(radiance, um) - kelvin) < 1e-10)
+      }
+    }
+    assert.ok(Number.isNaN(brightnessTemperature(0, 10.5)))
     assert.equal(isValidPixel(0, 'optical', true), false)
     assert.equal(isValidPixel(0, 'optical'), true)
     assert.equal(isValidPixel(Number.NaN, 'optical'), false)
@@ -368,8 +454,8 @@ export async function runUnitChecks() {
         faceteb: {
           configuration: {
             materials: [
-              { name: 'soil_default', type: 'Soil', params: { SMC: 25, Satwater: 0.45, cs: 1200 } },
-              { name: 'soil_const', type: 'Soil', params: { SMC: 25, Satwater: 0.45, soilResistanceMethod: 'constant', rss: 600, soilThermalMethod: 'constant', lambdas: 1.2, cs: 1000, rhos: 1500 } },
+              { name: 'soil_default', type: 'Soil', params: { SMC: 0.25, Satwater: 0.45, cs: 1200 } },
+              { name: 'soil_const', type: 'Soil', params: { SMC: 0.25, Satwater: 0.45, soilResistanceMethod: 'constant', rss: 600, soilThermalMethod: 'constant', lambdas: 1.2, cs: 1000, rhos: 1500 } },
               { name: 'leaf_crop', type: 'Vegetation', params: { Vcmax: 60, m: 4 } }
             ]
           }
@@ -440,8 +526,80 @@ export async function runUnitChecks() {
     )
   })
 
+  await run('soil state: bound material wins, presets agree, unrelated spectra stay independent', () => {
+    const p = createDefaultProject(), c = p.configuration, bg = c.scene.background
+    const material = c.materials.find(m => m.name === bg.materialName)
+    const spectrum = c.spectra.find(s => s.name === bg.spectralName)
+    for (const id of ['soil_dry', 'soil_wet']) {
+      const m = c.materials.find(m => m.name === id), s = c.spectra.find(s => s.name === `${id}_spectral`)
+      assert.equal(s.params.SMC, m.params.SMC, id)
+      assert.ok(m.params.SMC <= m.params.Satwater)
+    }
+    const other = structuredClone(spectrum)
+    other.name = 'independent-soil'
+    other.params.SMC = 0.14
+    c.spectra.push(other)
+    spectrum.params.SMC = 0.08
+    for (const value of [0, 0.35]) {
+      material.params.SMC = value
+      const normalized = normalizeProject(p)
+      assert.equal(extractPixelParameters(normalized).soilMoisture, value)
+      assert.equal(extractPixelParameters(normalizeProject(normalized)).soilMoisture, value)
+      assert.equal(normalized.configuration.spectra.find(s => s.name === bg.spectralName).params.SMC, 0.08)
+      assert.equal(normalized.configuration.spectra.find(s => s.name === other.name).params.SMC, 0.14)
+    }
+    delete material.params.SMC
+    assert.equal(extractPixelParameters(normalizeProject(p)).soilMoisture, 0.08)
+    delete spectrum.params.SMC
+    assert.equal(extractPixelParameters(normalizeProject(p)).soilMoisture, 0.25)
+  })
+
+  await run('soil water: saturation inherits the bound soil unless explicitly overridden', () => {
+    const p = createDefaultProject(), c = p.configuration, bg = c.scene.background
+    const material = c.materials.find(m => m.name === bg.materialName)
+    material.params.Satwater = 0.52
+    c.scene.soilWater = { enabled: true, initialTheta: [0.49, 0.32, 0.3] }
+    const warnings = () => validateProject(p).warnings.filter(w => w.includes('初始含水量不能大于饱和含水量'))
+    assert.equal(warnings().length, 0)
+    c.scene.soilWater.saturation = 0.41
+    assert.equal(warnings().length, 1)
+    assert.equal(soilWaterProblems({ initialTheta: [0.44, 0.32, 0.3] }).length, 0)
+    for (const energyModel of ['wood', 'photovoltaic']) {
+      material.energyModel = energyModel
+      material.params.SMC = 0
+      assert.equal(backgroundSoilState(c).saturation, 0.45)
+      assert.equal(extractPixelParameters(p).soilMoisture, 0.25)
+    }
+  })
+
+  await run('soil volume fraction: project migration and RT bridge', () => {
+    const p = createDefaultProject(), c = p.configuration
+    const soil = c.spectra.find((s) => s.name === c.scene.background.spectralName)
+    // 此处专测光谱回退的单位校验，材料显式值优先的情况另测。
+    delete c.materials.find(m => m.name === c.scene.background.materialName).params.SMC
+    assert.equal(c.soilMoistureUnit, 'm3/m3')
+    assert.equal(soil.params.SMC, 0.25)
+    for (const value of [0, 0.0025, 0.25, 1]) {
+      soil.params.SMC = value
+      assert.equal(extractPixelParameters(normalizeProject(p)).soilMoisture, value)
+    }
+    soil.params.SMC = 25
+    assert.throws(() => normalizeProject(p), /SMC/)
+    for (const unit of [null, '', '%']) {
+      c.soilMoistureUnit = unit
+      assert.throws(() => normalizeProject(p), /soilMoistureUnit/)
+    }
+    delete c.soilMoistureUnit
+    assert.throws(() => extractPixelParameters(p), /SMC/)
+    const converted = normalizeProject(p)
+    assert.deepEqual(extractPixelParameters(normalizeProject(converted)).soilMoistureSource, {
+      projectValue: 0.25, bridgeValue: 0.25, unit: 'm³/m³', defaulted: false, migrated: true
+    })
+  })
+
   // 2026-12-16：三维反演 soilMoisture 联动缩放 Soil 材质与 BSM 光谱 SMC，以及 scene/tower 全场景观测解析。
   await run('2026-12-16 facet-inversion soilMoisture & scene class', () => {
+    // 仅用于验证旧工程导入：历史百分数不能流入新工程、求解记录或二次缩放。
     const seproject = {
       modes: {
         faceteb: {
@@ -460,16 +618,21 @@ export async function runUnitChecks() {
     }
     const { project, touched } = scaleProject(seproject, ['soilMoisture'], [Math.log(0.6)])
     const cfg = project.modes.faceteb.configuration
-    assert.ok(Math.abs(cfg.materials[0].params.SMC - 15) < 1e-9)
+    assert.equal(cfg.soilMoistureUnit, 'm3/m3')
+    assert.ok(Math.abs(cfg.materials[0].params.SMC - 0.15) < 1e-9)
     assert.ok(Math.abs(cfg.materials[1].params.SMC - 0.15) < 1e-9)
-    assert.ok(Math.abs(cfg.spectra[0].params.SMC - 15) < 1e-9)
+    assert.ok(Math.abs(cfg.spectra[0].params.SMC - 0.15) < 1e-9)
+    const marked = structuredClone(seproject)
+    marked.modes.faceteb.configuration.soilMoistureUnit = 'm3/m3'
+    assert.throws(() => scaleProject(marked, ['soilMoisture'], [0]), /SMC|体积含水量/)
+    assert.equal(scaleProject(project, ['soilMoisture'], [0]).project.modes.faceteb.configuration.spectra[0].params.SMC, cfg.spectra[0].params.SMC)
     // Sellers/Johansen 未被强行切为 constant，以便 SMC 联动驱动阻抗与热物性
     assert.equal(cfg.materials[0].params.soilResistanceMethod, undefined)
     assert.equal(touched.soilMoisture.length, 3)
-    assert.ok(touched.soilMoisture.some((t) => t.spectrum === 'soil_bsm' && Math.abs(t.value - 15) < 1e-9))
-    // 极大倍率夹到上限 0.70 / 70%
+    assert.ok(touched.soilMoisture.every((t) => t.original === 0.25 && Math.abs(t.value - 0.15) < 1e-9))
+    // 极大倍率夹到反演上限 0.70 m³/m³
     const clamped = scaleProject(seproject, ['soilMoisture'], [Math.log(10)]).project.modes.faceteb.configuration
-    assert.ok(Math.abs(clamped.materials[0].params.SMC - 70) < 1e-9)
+    assert.ok(Math.abs(clamped.materials[0].params.SMC - 0.7) < 1e-9)
     assert.ok(Math.abs(clamped.materials[1].params.SMC - 0.7) < 1e-9)
     // scene / tower / all 观测解析
     const obs = parseObservations('node,class,field,value,sigma\n23,scene,temperature,303.2,0.5\n23,tower,LE,210,15\n23,all,H,90,15')
@@ -480,10 +643,35 @@ export async function runUnitChecks() {
     assert.equal(obs.observations[2].field, 'sensibleHeat')
   })
 
+  await run('wall layer precedence and homogeneous defaults', () => {
+    for (const mode of ['eFacetEB', 'eVoxelEB']) {
+      const project = createDefaultProject({ mode })
+      const wall = project.configuration.materials.find(m => m.name === 'building_surface')
+      const problems = () => {
+        const { errors, warnings } = validateProject(project)
+        return [...errors, ...warnings].filter(t => t.includes('墙体') && t.includes(wall.name))
+      }
+      Object.assign(wall.params, { thickness: 0, cs: 0, rhos: 0, lambdas: 0 })
+      assert.deepEqual(problems(), [])
+      wall.params.layers[0].lambda = 0
+      assert.equal(problems().length, 1)
+      wall.params = { wallMode: 'wall', layers: [] }
+      assert.deepEqual(problems(), [])
+      const xml = projectToXml(project).match(/<soilSet name="building_surface">[^]*?<\/soilSet>/)[0]
+      assert.match(xml, /<cs>1000<\/cs><rhos>1000<\/rhos><lambdas>1\.5<\/lambdas>/)
+      assert.match(xml, /<thickness>0\.5<\/thickness><indoorTemperature>22<\/indoorTemperature>/)
+      assert.doesNotMatch(xml, /<wallLayers>/)
+      wall.params.cs = 0
+      assert.equal(problems().length, 1)
+    }
+  })
+
   // 2026-12-26：内置外墙由外到内为外层、保温、结构层、内抹灰；分层土壤初温无效时只警告。
   await run('2026-12-26 wall layer order & soil temperature profile', () => {
     const project = createDefaultProject({ mode: 'eFacetEB' })
+    // 按材料名称查找墙体配置。
     const wall = (name) => project.configuration.materials.find((m) => m.name === name).params
+    // 由表面热阻和材料分层热阻计算传热系数。
     const u = (p) => 1 / (0.04 + 0.13 + p.layers.reduce((sum, l) => sum + l.thickness / l.lambda, 0))
     for (const [name, expected] of [['building_surface', 0.43], ['building_wall_etics', 0.43], ['building_wall_brick', 0.38]]) {
       const p = wall(name)
@@ -493,6 +681,7 @@ export async function runUnitChecks() {
       assert.ok(Math.abs(u(p) - expected) < 0.005, `${name} U = ${u(p)}`)
       assert.equal(p.indoorTemperature, 22)
     }
+    // 将土温剖面经工程规范化后检查是否产生校验警告。
     const warned = (profile) => {
       const copy = structuredClone(project)
       if (profile !== undefined) copy.configuration.meteo.soilTemperatureProfile = profile
@@ -507,5 +696,5 @@ export async function runUnitChecks() {
     assert.equal(warned('256'), true)
   })
 
-  return { total: 18, failures }
+  return { total, failures }
 }

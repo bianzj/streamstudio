@@ -62,6 +62,7 @@ class VoxelForwardObservation(NamedTuple):
     sensor_atmosphere: SensorAtmosphere | None = None
 
 
+# 汇总能量演化、体元场景、短波及图像。
 class VoxelForwardResult(NamedTuple):
     march: VoxelTimeMarch
     scene: VoxelScene
@@ -69,6 +70,7 @@ class VoxelForwardResult(NamedTuple):
     image: VoxelRTImage | None
 
 
+# 在体元正向输出之外保留流体末状态。
 class VoxelFluidForwardResult(NamedTuple):
     march: VoxelTimeMarch
     scene: VoxelScene
@@ -77,6 +79,7 @@ class VoxelFluidForwardResult(NamedTuple):
     fluid_state: VoxelFluidState
 
 
+# 按分组整理展平网格中的单元索引。
 def _flat_cells(group_cells, history, cell_count):
     result = []
     for values, previous in zip(group_cells, history, strict=True):
@@ -87,6 +90,7 @@ def _flat_cells(group_cells, history, cell_count):
     return tuple(result)
 
 
+# 把展平的状态温度恢复为模板网格形状。
 def _temperature_grid(template, cells, temperatures):
     flat = template.reshape((-1, 2))
     for index, temperature in zip(cells, temperatures, strict=True):
@@ -116,6 +120,7 @@ def _accepted_scene(scene, temperature):
                                                      temperature_shaded=updated[..., 1]))
 
 
+# 由风速平方求模，静风处避免平方根的奇异导数。
 def _wind_speed(wind):
     wind = jnp.asarray(wind)
     speed_squared = jnp.sum(wind * wind, axis=-1)
@@ -123,6 +128,7 @@ def _wind_speed(wind):
     return jnp.where(positive, jnp.sqrt(jnp.where(positive, speed_squared, 1.0)), 0.0)
 
 
+# 采样局地空气并按需同步更新气动剖面。
 def _sample_air(scene, shape, cells, forcing, profiles, grid, terrain, weather, sample_vapor, local_exchange, s):
     if grid is None and terrain is None and local_exchange is None:
         return forcing, profiles
@@ -317,6 +323,7 @@ def voxel_forward(initial_state: VoxelTimeState, groups, group_cells, scene: Vox
         node = VoxelNode(case.dt, forcing, radiations, aerodynamics,
                          case.scene_temperature, case.scene_density, case.time)
 
+        # 按各组单元编号把吸收长波填回辐射输入。
         def update_longwave(temperatures, incoming, _):
             trial = _temperature_grid(template, cells, temperatures)
             absorbed = _longwave(prepared, trial, max_steps, s, cache=lw_cache, receivers=receivers).ravel()

@@ -26,6 +26,7 @@ SLSTR_VIEW_ZENITH_NODES_DEG = [0, 3, 14.9, 38.6, 44.5, 51.2, 58, 65, 70, 75, 80]
 SLSTR_WATER_VAPOUR_EDGES_CM = [0, 1.25, 2.25, 3.25, 4.25, 5.25, 100]
 
 
+# 校验开尔文温度区间有两个有限且严格递增的端点。
 def _validate_valid_range(valid_range) -> tuple[float, float]:
     try:
         items = list(valid_range)
@@ -42,6 +43,7 @@ def _validate_valid_range(valid_range) -> tuple[float, float]:
     return (low, high)
 
 
+# 识别系数文件格式，兼容旧版 SLSTR 表并记录实际使用的格式。
 def load_split_window_coefficients(ctx, value, valid_range):
     from streaminv.calibration import legacy_split_window_model, load_split_window_model
     from streaminv.lst import SplitWindowModel
@@ -104,6 +106,7 @@ def split_window_emissivity(ctx, soil, leaf, lai, vza, geometry, shape):
     return np.full(shape, float(p["defaultEmissivityShort"])), np.full(shape, float(p["defaultEmissivityLong"]))
 
 
+# 按块执行广义分裂窗反演，输出温度、质量标志和成功像元数。
 def split_window(ctx):
     from streamcore.quality import QualityFlag
 
@@ -150,6 +153,7 @@ def split_window(ctx):
     lst = np.full(ctx.grid.shape, np.nan)
     flags = np.zeros(ctx.grid.shape, dtype=np.uint16)
 
+    # 处理当前行块的云掩膜，掩膜缺失处标无效并清空温度。
     def compute(r0, r1):
         cloud = None
         if mask is not None:
@@ -162,6 +166,7 @@ def split_window(ctx):
             flags[r0:r1][~np.isfinite(mask[r0:r1])] |= np.uint16(QualityFlag.INPUT_INVALID)
             lst[r0:r1][~np.isfinite(mask[r0:r1])] = np.nan
 
+    # 把失败行块标为反演失败，不清除已有质量位。
     def fail(r0, r1, exc):
         flags[r0:r1] |= np.uint16(QualityFlag.RETRIEVAL_FAILED)
 

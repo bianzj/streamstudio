@@ -51,7 +51,7 @@ def spatial():
     for s in ['grass','pv_grass']:
         # 步骤 1：每个场景须完成 37 个节点（第 0–36 节点，保留到第二天 12 时）且全部收敛，
         # 草场面积须为 324 m2；count = 2 x 72 x 72 为单个场景的草叶三角面元数（每个场景前 count 个面元为草叶，
-        # 其余为光伏板，待核对）。
+        # 只核查这些面元的面积之和；其余面元不参与草叶统计，且只有 pv_grass 场景含光伏板）。
         folder=ROOT/'refinement-025m'/s
         run=json.loads((folder/'output/faceteb_run.json').read_text(encoding='utf8'))
         assert len(run['completed'])==37 and all(n['converged'] for n in run['completed'])
@@ -59,7 +59,7 @@ def spatial():
         v=np.asarray(meta['vertexPositions']).reshape(-1,3,3);area=np.linalg.norm(np.cross(v[:,1]-v[:,0],v[:,2]-v[:,0]),axis=1)/2
         assert abs(area[:count].sum()-324)<1e-5
         # 步骤 2：取第 36 节点（第二天 12:00；前 24 个节点为预热）的能量状态二进制，
-        # 按 float32、每行 17 列读取，第 0 列为温度（K）转 °C；b[::2] 的取法（待核对）。
+        # 每面元两侧各一行 float32，本例三波段共 11+2×3=17 列；b[::2,0] 只取第 0 侧的平均温度（K），再转 °C。
         n=next(n for n in run['completed'] if n['node']==36)
         b=np.fromfile(folder/f'output/.facet_steps/energy_T={n["token"]}.bin','<f4').reshape(-1,17)
         values=b[::2,0][:count].astype(float)-273.15
@@ -136,21 +136,27 @@ def website(summary,sp):
 def report(summary,sp):
     pdfmetrics.registerFont(TTFont('YaHei','C:/Windows/Fonts/msyh.ttc'));pdfmetrics.registerFont(TTFont('YaHeiBold','C:/Windows/Fonts/msyhbd.ttc'))
     c=canvas.Canvas(str(ROOT/'案例005_光伏草场热环境.pdf'),pagesize=(960,720));c.setTitle('005 光伏草场热环境 | StreamStudio');c.setAuthor('StreamStudio')
+    # 在 PDF 画布上填充无边框矩形，坐标使用左下角原点。
     def rect(x,y,w,h,color):c.setFillColor(HexColor(color));c.rect(x,y,w,h,fill=1,stroke=0)
+    # 选择常规或粗体中文字体，在指定基线绘制单行标签。
     def label(t,x,y,size=11,color=MUTED,bold=False):
         c.setFont('YaHeiBold' if bold else 'YaHei',size);c.setFillColor(HexColor(color));c.drawString(x,y,t)
+    # 以给定位置为段落顶部向下排版，返回换行后的占用高度。
     def para(t,x,y,w,size=11,color=MUTED):
         p=Paragraph(t,ParagraphStyle('p',fontName='YaHei',fontSize=size,leading=size*1.85,textColor=HexColor(color),wordWrap='CJK'));_,h=p.wrap(w,600);p.drawOn(c,x,y-h);return h
+    # 从案例图目录加载图片，按比例缩放并居中放入给定区域。
     def picture(name,x,y,w,h):
         im=ImageReader(str(F/name));iw,ih=im.getSize();scale=min(w/iw,h/ih);c.drawImage(im,x+(w-iw*scale)/2,y+(h-ih*scale)/2,width=iw*scale,height=ih*scale,mask='auto')
+    # 绘制统一页眉、章节标题、案例说明和两位页码。
     def header(num,title,sub):
         rect(0,0,960,720,'#ffffff');label('StreamStudio',48,680,13,INK,True);label('光伏草场热环境 / 005',735,681,10);rect(48,661,864,1,'#dce5ea');label(sub,48,630,11,GREEN);label(title,48,588,29,INK,True)
         label('理想化数值案例 · 原生状态与传感器观测分别解释',48,28,9);label(f'{num:02d}',885,28,10,BLUE)
+    # 提交当前 PDF 页面，后续绘制从新页面开始。
     def end():c.showPage()
     n=summary['noon']
     header(1,'光伏之下，草场如何受热？','光伏 × 草场')
     para('板面在升温，板下的草叶却可能更凉。<br/>从一天的温度变化，看到一片草场中的热量分配。',48,550,650,13)
-    # 第 1 页：软件截图按场景视口裁切（偏移与缩放比 290/755 为经验值，待核对）。
+    # 第 1 页：从原截图左上角的 (244,88) 裁出 1366×755 像素视口，等比缩放到 290 点高。
     # Clip the actual app screenshot to its scene viewport for the cover.
     box=(48,190,864,290);rect(*box,'#f1f5f9');c.saveState()
     im=ImageReader(str(F/'06_StreamStudio场景.png'));iw,ih=im.getSize();scale=290/755
@@ -160,7 +166,7 @@ def report(summary,sp):
     for i,(v,t) in enumerate([(f'{n["panel_C"]:.1f}°C','12时板平均温度'),(f'{n["grass_difference_K"]:+.2f} K','12时草叶均温变化'),(f'{summary["noon_directional_range_K"]:.2f} K','12时场景方向亮温极差')]):
         x=48+i*294;label(v,x,125,30,GREEN if i==1 else BLUE);label(t,x,96,11)
     label('18 × 18 m 配对场景   /   南向30°板阵列   /   96 m²组件',48,59,10);end()
-    # 第 2 页：场景与参数（光伏板参数、气象峰值为手写文字，待核对与工程一致）。
+    # 第 2 页：风速和短波峰值取自 pv_case005 的气象设定，板参数按 pv_panel 默认预设写死；替换工程模板后须与实际材质核对。
     header(2,'同一片草地，加入四行光伏板','场景与对照')
     picture('06_StreamStudio场景.png',48,205,600,340)
     for i,(a,b) in enumerate([('草场范围','18 × 18 m'),('草叶高度 / LAI','0.25 m / 1'),('板阵列','4行，南向30°'),('板总面积','96 m²'),('风速 / 短波峰值','2.5 m/s / 850 W/m²')]):

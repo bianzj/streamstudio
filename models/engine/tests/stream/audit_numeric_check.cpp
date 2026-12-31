@@ -1,3 +1,4 @@
+// 像元数值边界审计：对输入时间、空间掩膜、受限优化及各波段物理量分别计错。
 #include "pixeleb/forcing/forcing_resample.h"
 #include "pixeleb/shortwave.h"
 #include "shared/imaging/map_step.h"
@@ -14,10 +15,12 @@
 #include <iostream>
 #include <vector>
 
+// 各组检查共享失败计数，不依赖实际工程输出。
 namespace {
 
 int failures = 0;
 
+// 累加失败但不中断后续检查，便于一次定位多项异常。
 void require(bool condition, const char* message)
 {
     if (!condition) {
@@ -26,6 +29,7 @@ void require(bool condition, const char* message)
     }
 }
 
+// 检查分段辐射记录能否完整覆盖目标小时，缺一段时不得视为有效。
 void checkRadiationCoverage()
 {
     using namespace stream;
@@ -53,6 +57,7 @@ void checkRadiationCoverage()
             "Instantaneous samples exactly at the radiation hour midpoints must cover both hours");
 }
 
+// 验证显式时区优先级、无时分秒的日期及非法时间输入。
 void checkForcingTimestamps()
 {
     using namespace stream;
@@ -70,6 +75,7 @@ void checkForcingTimestamps()
             "Invalid dates, offsets and trailing characters must be rejected");
 }
 
+// 耦合变量触界后仍需优化自由分量，同时允许已触界变量回到区间内。
 void checkBoundedMap()
 {
     using namespace stream::map_detail;
@@ -85,6 +91,7 @@ void checkBoundedMap()
             "A control already at its upper bound must be able to move inward");
 }
 
+// 用内存栅格组合显式掩膜和缺测哨兵，检查读取后的有效像元。
 void checkRasterMask()
 {
     GDALAllRegister();
@@ -110,10 +117,12 @@ void checkRasterMask()
             "Both explicit mask and numeric NoData must be applied before scale and offset");
 }
 
+// 以均匀光谱核对不同分箱宽度在光合有效辐射边界处的积分。
 void checkParBoundary()
 {
     using namespace stream;
     std::vector<float> direct(kSpectralCount, 1.0f), diffuse(kSpectralCount, 2.0f);
+    // 保持直射、漫射谱不变，只改变分箱宽度。
     const auto integrate = [&](int width) {
         auto bins = makeSolarBins(direct, diffuse, width);
         double photons = 0;
@@ -157,9 +166,11 @@ void checkHapkeAnchoring()
             "Hapke K=1 with a 0.955 hemispherical emissivity must give a 0.9662 nadir emissivity");
 }
 
+// 用固定参考行检查被动微波正向响应。
 void checkMicrowaveForward()
 {
     using namespace stream;
+    // 同一行保存输入条件及对应的微波参考量。
     struct Ref {
         double sm, ts, tc, lai, inc, freq, tbH, tbV, eH, eV;
     };
@@ -177,7 +188,7 @@ void checkMicrowaveForward()
                 "Passive microwave forward must match stream_core/microwave.py reference vectors");
     }
     const auto pct = microwaveForward(20.0, 307.5, 302.5, 2.0, 40.0, 1.41);
-    require(pct.ok && std::abs(pct.tbH - refs[0].tbH) < 1e-10, "Percentage soil moisture (>1) must normalize by /100");
+    require(!pct.ok, "Microwave kernel must reject percentage inputs; use volumetric fraction 0.20");
     const auto oob = microwaveForward(0.20, 300.0, 300.0, 1.0, 75.0, 1.41);
     require(!oob.ok, "Microwave incidence > 70 deg must return ok=false");
     const auto ku = microwaveForward(0.25, 300.0, 298.0, 1.5, 50.0, 18.7);
@@ -209,6 +220,7 @@ void checkMicrowaveForward()
 void checkRadarForward()
 {
     using namespace stream;
+    // 土壤水分、叶面积、入射角和频率对应三种极化的参考值。
     struct Ref { double sm, lai, inc, freq, vv, vh, hh; };
     const Ref refs[] = {
         {0.20, 2.0, 35.0, 5.405, 2.145966213166442e-01, 2.434077448796794e-02, 1.965442587938718e-01},
@@ -216,6 +228,7 @@ void checkRadarForward()
         {0.10, 4.0, 30.0, 9.65,  2.150871282266927e-01, 2.928047908265576e-02, 2.137842077360288e-01},
         {0.30, 1.0, 45.0, 0.435, 3.863990012082635e-02, 6.347065319904509e-03, 3.237680090934967e-02},
     };
+    // 按结果量级缩放容差，避免小量的相对误差放大。
     const auto close = [](double a, double b) { return std::abs(a - b) <= 1e-10 * std::max(1.0, std::abs(b)); };
     for (const auto& c : refs) {
         const auto r = radarLandForward(c.sm, c.lai, c.inc, c.freq);
@@ -265,6 +278,7 @@ void checkRadarForward()
 void checkSeaAndAtmosphere()
 {
     using namespace stream;
+    // 按调用方指定的相对阈值比较海面和大气参考量。
     const auto close = [](double a, double b, double rel) { return std::abs(a - b) <= rel * std::max(1.0, std::abs(b)); };
     // 盐度 0 精确退化为纯水；35 psu 与 streamjax.obs.radar.water_dielectric 逐项一致。
     const auto fresh = waterDielectric(1.41, 293.15, 0.0), sea = waterDielectric(1.41, 293.15, 35.0);
@@ -322,6 +336,7 @@ void checkSeaAndAtmosphere()
 
 }  // namespace
 
+// 依次运行独立审计项，并汇总失败状态。
 int main()
 {
     checkRadiationCoverage();

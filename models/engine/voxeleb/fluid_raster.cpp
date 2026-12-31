@@ -1,3 +1,5 @@
+// VoxelEB 流场切片：从指定高度所在的水平层生成风场和摄氏气温 GeoTIFF，固体位置保留 NaN。
+
 #include "fluid_raster.h"
 
 #include <gdal_priv.h>
@@ -14,6 +16,7 @@
 
 namespace histream::voxeleb {
 
+// 将请求高度限制到有效格层，翻转 z 方向行序并按需提取风速、三个分量和气温。
 void writeFluidRasters(const std::filesystem::path& directory, std::array<int, 3> dimensions,
                        std::array<float, 3> spacing, double originX, double upperY,
                        float height, ObservationMinute time, bool outputWind, bool outputAirTemperature,
@@ -53,6 +56,7 @@ void writeFluidRasters(const std::filesystem::path& directory, std::array<int, 3
     GDALAllRegister();
     auto* driver = GetGDALDriverManager()->GetDriverByName("GTiff");
     if (!driver) throw std::runtime_error("GDAL GTiff driver is unavailable");
+    // 按产品创建浮点影像，写入局地坐标变换、时间以及请求高度与实际层中心高度。
     const auto write = [&](const char* name, int bandCount, const auto& writeBands) {
         const auto path = directory / (std::string("fluid_") + name + "_H=" + requestedHeight.str() + "m_T=" + timestamp.str() + ".tif");
         std::unique_ptr<GDALDataset, decltype(&GDALClose)> dataset(driver->Create(path.string().c_str(), nx, nz, bandCount, GDT_Float32, nullptr), GDALClose);

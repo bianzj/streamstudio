@@ -1,9 +1,6 @@
 // ==========================================================================
-// 文件：cases/RayTracing_Hapke/closestHit.rchit
-// 功能：RayTracing_Hapke 用例目录下的 closest-hit 着色器：把命中信息写入光线负载 PtPayload，不做着色。
-// 与 RayTracing/closestHit.rchit 的唯一差别：lastPosition 保存的是世界系射线原点
-//   （gl_WorldRayOriginEXT），而标准版保存物体系原点（gl_ObjectRayOriginEXT）。
-//   shade_state.glsl 会把 lastPosition 当作物体系再乘 objectToWorld（待核对：本用例是否为旧版本）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
+// Hapke 最近命中阶段只回传几何信息。lastPosition 是世界系射线原点，既非物体系坐标也非命中点。
 // 主要步骤：1. 复制 hitT、图元/实例 id、重心坐标；2. 保存变换矩阵与射线原点。
 // ==========================================================================
 

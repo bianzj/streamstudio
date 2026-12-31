@@ -1,3 +1,4 @@
+// PixelEB 原生时间推进参照：输出节点解及向阳、背阴土壤的热历史。
 #include "pixeleb/energy.h"
 
 #include <iomanip>
@@ -6,6 +7,7 @@
 
 using namespace stream;
 
+// 每行先写长度，再依次写温度记录、时间间隔或温度剖面。
 void writeHistory(const SoilThermalState& soil)
 {
     for (const auto* series : {&soil.history, &soil.intervals, &soil.profile}) {
@@ -15,6 +17,7 @@ void writeHistory(const SoilThermalState& soil)
     }
 }
 
+// 从同一初温初始化四个分量，再按输入顺序推进气象节点。
 int main()
 {
     EnergySurface s;

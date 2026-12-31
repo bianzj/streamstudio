@@ -29,6 +29,7 @@
 //   voxelrt 的销毁代码会先判空，其他模式直接解引用，调用前需确认已创建。
 class InstanceIO {
 public:
+    // 创建空的实例容器；链接表和设备缓冲由场景装配流程填充。
     InstanceIO(){};
 
 

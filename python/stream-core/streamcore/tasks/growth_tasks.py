@@ -22,6 +22,7 @@ import numpy as np
 from ..geotiff import InputError
 
 
+# 解析可选 ISO 日期，格式错误时指出实际参数名。
 def _date(text, name):
     if text in (None, ""):
         return None
@@ -31,6 +32,7 @@ def _date(text, name):
         raise InputError(f"参数 {name} 须为日期 YYYY-MM-DD，得到 {text!r}") from None
 
 
+# 将文件参数解析到任务基目录，按调用要求检查缺失值与文件存在性。
 def _path(ctx, name, required=False):
     value = ctx.parameters.get(name)
     if not value:
@@ -46,6 +48,7 @@ def _path(ctx, name, required=False):
     return path
 
 
+# 将日期转成 ISO 文本，有限浮点数保留六位小数，非有限值转为空值。
 def _clean(value):
     if isinstance(value, float):
         return round(value, 6) if math.isfinite(value) else None
@@ -54,6 +57,7 @@ def _clean(value):
     return value
 
 
+# 写出带列名的表格，并登记产品列序与行数。
 def _write_csv(ctx, name, rows, columns, description):
     ctx.output_dir.mkdir(parents=True, exist_ok=True)
     path = ctx.output_dir / name
@@ -66,6 +70,7 @@ def _write_csv(ctx, name, rows, columns, description):
     return path
 
 
+# 写出结构化结果，并将文件名和用途登记到任务产品中。
 def _write_json(ctx, name, payload, description):
     path = ctx.output_dir / name
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=1, default=_clean) + "\n", encoding="utf-8")
@@ -73,6 +78,7 @@ def _write_json(ctx, name, payload, description):
     return path
 
 
+# 把模型返回的逐项提示作为带原因码的降级记录。
 def _note_all(ctx, notes):
     for code, message in notes:
         ctx.degrade(code, message)
@@ -119,6 +125,7 @@ _CROP_RASTER_PRODUCTS = (
 )
 
 
+# 将日期、参数覆盖和可选扩展库整合成作物模拟配置。
 def _crop_config(ctx):
     from streamgrowth.crop import CropConfig
 
@@ -157,6 +164,7 @@ def _crop_config(ctx):
         rue_scale=float(p["rueScale"]), co2=float(p["co2"]), overrides=overrides, library_extra=str(library) if library else None)
 
 
+# 读取逐日气象，根据空间输入选择单点或栅格模拟。
 def crop(ctx):
     from streamgrowth.weather import WeatherError, read_daily
 
@@ -175,6 +183,7 @@ def crop(ctx):
     return _crop_point(ctx, daily, cfg, weather_path)
 
 
+# 运行单点作物并处理日末断点，区分主动截断与未达成熟。
 def _crop_point(ctx, daily, cfg, weather_path):
     from streamgrowth import checkpoint
     from streamgrowth.crop import STATE_COLUMNS, run_point
@@ -237,6 +246,7 @@ STATE_FIELDS_CROP = {
 }
 
 
+# 压缩有效像元批量模拟，再把作物状态和物候事件映射回原网格。
 def _crop_raster(ctx, daily, cfg, weather_path):
     import numpy as np
     from streamgrowth.crop import run_cells
@@ -255,6 +265,7 @@ def _crop_raster(ctx, daily, cfg, weather_path):
     if n == 0:
         raise InputError("掩膜之后没有有效像元")
 
+    # 仅提取有效格点；未提供的可选字段保持为空。
     def cells(name):
         a = arrays[name]
         return None if a is None else a[valid]
@@ -283,6 +294,7 @@ def _crop_raster(ctx, daily, cfg, weather_path):
             rec = {k: v[:keep] for k, v in rec.items()}
     ctx.progress(75, "写出栅格")
 
+    # 按有效掩膜还原空间位置，其他格点保留填充值。
     def to_grid(values, fill=np.nan):
         g = np.full(shape, fill, dtype=np.float64)
         g[valid] = values
@@ -294,6 +306,7 @@ def _crop_raster(ctx, daily, cfg, weather_path):
     ev = res["events"]
     start0 = cfg.start_date
 
+    # 把事件索引换算为相对起算日的天数；未发生的事件置 NaN。
     def event_grid(idx):
         days = np.where(idx >= 0, np.array([(daily.dates[i] - start0).days if i >= 0 else np.nan for i in idx], dtype=float), np.nan)
         return to_grid(days)
@@ -372,6 +385,7 @@ STATE_FIELDS_FOREST = {
 }
 
 
+# 识别逐日或逐月气象，准备林分模拟的月驱动并保留可用的日数据。
 def _forest_weather(ctx):
     from streamgrowth.weather import WeatherError, is_monthly_table, read_daily, read_monthly, to_monthly
 
@@ -417,6 +431,7 @@ def forest_phenology(daily_weather, dates, latitude, params):
     return [((frac[index[d]], names[index[d]]) if d in index else (np.nan, None)) for d in dates]
 
 
+# 载入树种库并区分扩展库与单次模拟的参数覆盖。
 def _forest_library(ctx, notes):
     from streamgrowth import threepg
 
@@ -434,12 +449,14 @@ def _forest_library(ctx, notes):
     return threepg.load_species_library(library_extra), overrides
 
 
+# 根据树种功能型选择叶片性状；缺少分类时使用后备类型。
 def _leaf_traits(library, key, ftype_param):
     ftype = library["species"][key].get("functionalType") or ftype_param or "evergreen-needleleaf"
     traits = library.get("functionalTypeTraits", {}).get(ftype, {"CABMAX": 45.0, "VCMAX25": 45.0, "CW_RATIO": 1.5, "PROSPECT_N": 1.8})
     return ftype, traits
 
 
+# 从土壤质地表取得萎蔫点和田间持水量，未知质地回退至中等土。
 def _soil_constants(ctx):
     from streamgrowth.soils import SOIL_TEXTURES
 
@@ -453,16 +470,19 @@ def _soil_constants(ctx):
     return smw, smfc
 
 
+# 将林龄、密度、叶面积和各器官生物量组织为林分初值。
 def _stand_args(p):
     return dict(age=float(p["standAge"]), stems=float(p["stemsPerHa"]), stem_biomass=p.get("stemBiomass"), dbh=p.get("dbhCm"),
                 foliage_biomass=p.get("foliageBiomass"), lai=p.get("lai"), root_biomass=p.get("rootBiomass"))
 
 
+# 整理纬度、肥力、水分约束和 CO₂ 等模拟环境参数。
 def _sim_kwargs(p):
     return dict(latitude=float(p["latitude"]), fertility=float(p["fertility"]), asw_max=float(p["aswMaxMm"]), asw_min=float(p["aswMinMm"]),
                 asw_initial=p.get("aswInitialMm"), soil_class=p["soilClass"], co2=float(p["co2"]), water_limited=bool(p["waterLimited"]))
 
 
+# 准备森林气象驱动，并按是否给出空间字段选择模拟入口。
 def forest(ctx):
     ctx.progress(5, "读取气象")
     monthly, step, weather_path = _forest_weather(ctx)
@@ -471,6 +491,7 @@ def forest(ctx):
     return _forest_point(ctx, monthly, step, weather_path)
 
 
+# 对单个林分运行 3-PG，标记非有限状态或株数归零导致的失败。
 def _forest_point(ctx, monthly, step, weather_path):
     import datetime as _dt
 
@@ -544,6 +565,7 @@ def _forest_point(ctx, monthly, step, weather_path):
         ctx.warn("林分在模拟中途出现非有限值或株数为 0，之后的状态无效")
 
 
+# 整理、去重并排序森林模型需导出的日期。
 def _forest_output_dates(ctx, ends, latitude):
     import datetime as _dt
 
@@ -570,6 +592,7 @@ def _forest_output_dates(ctx, ends, latitude):
     return sorted(set(dates))
 
 
+# 按有效像元组织林分计算，单独标记失败像元而不丢弃其他结果。
 def _forest_raster(ctx, monthly, step, weather_path):
     import numpy as np
     from streamgrowth import threepg
@@ -588,6 +611,7 @@ def _forest_raster(ctx, monthly, step, weather_path):
     if n == 0:
         raise InputError("掩膜之后没有有效像元")
 
+    # 将可选栅格压成有效像元向量，以指定缺省值替换非有限输入。
     def cells(name, default=np.nan):
         a = arrays[name]
         if a is None:
@@ -657,6 +681,7 @@ def _forest_raster(ctx, monthly, step, weather_path):
             ages = np.where(np.isfinite(cells("standAge")[sel]), cells("standAge")[sel], stand_args["age"])
             stems = np.where(np.isfinite(cells("stemsPerHa")[sel]), cells("stemsPerHa")[sel], stand_args["stems"])
 
+            # 在当前分组中取初值，缺失分量回退到标量配置。
             def pick(name, scalar):
                 v = cells(name)[sel]
                 return np.where(np.isfinite(v), v, np.nan if scalar is None else float(scalar))
@@ -688,6 +713,7 @@ def _forest_raster(ctx, monthly, step, weather_path):
     _note_all(ctx, notes)
     ctx.progress(80, "写出栅格")
 
+    # 按有效掩膜恢复林分输出在原图中的空间位置。
     def to_grid(values, fill=np.nan):
         g = np.full(shape, fill, dtype=np.float64)
         g[valid] = values
@@ -738,6 +764,7 @@ STATE_FIELDS_ORCHARD = {
 }
 
 
+# 将果园品种库、模拟日期与显式参数覆盖组装为运行配置。
 def _orchard_config(ctx):
     from streamgrowth.orchard import OrchardConfig
 
@@ -783,6 +810,7 @@ def _orchard_config(ctx):
         co2=float(p["co2"]), overrides=overrides, library_extra=str(library) if library else None)
 
 
+# 准备逐日气象，按输入形态分派果园点模式或栅格模式。
 def orchard(ctx):
     from streamgrowth.weather import WeatherError, read_daily
 
@@ -803,6 +831,7 @@ SEASON_COLUMNS = ("year", "budburst", "bloom", "maturity", "harvest", "leaffall"
                   "production_kg_ha", "transpiration_mm", "irrigation_mm", "rain_mm")
 
 
+# 输出单点果园逐日和季节结果，模拟期内未采收时发出提示。
 def _orchard_point(ctx, daily, cfg, weather_path):
     from streamgrowth.orchard import DAILY_COLUMNS, run_point
 
@@ -835,6 +864,7 @@ def _orchard_point(ctx, daily, cfg, weather_path):
         ctx.warn("模拟期内没有一次采收（气象不足一个生长季或物候参数不合适）")
 
 
+# 沿有效格点运行多季果园模型，输出空间结果与首个像元的季节摘要。
 def _orchard_raster(ctx, daily, cfg, weather_path):
     import numpy as np
     from streamgrowth.orchard import prepare, season_dates, simulate_robust
@@ -855,6 +885,7 @@ def _orchard_raster(ctx, daily, cfg, weather_path):
     notes = []
     key, params, forcing, kwargs, soil = prepare(daily, cfg, notes)
 
+    # 补齐缺测的果园参数并将数值限制在允许区间。
     def cells(name, default, lo, hi):
         a = arrays[name]
         v = np.full(n, float(default)) if a is None else np.where(np.isfinite(a[valid]), a[valid], float(default))
@@ -891,6 +922,7 @@ def _orchard_raster(ctx, daily, cfg, weather_path):
     names = [daily.dates[t].isoformat() for t in res["record_index"]]
     ctx.progress(75, "写出栅格")
 
+    # 把果园结果回填到有效格点，掩膜外保留填充值。
     def to_grid(values, fill=np.nan):
         g = np.full(shape, fill, dtype=np.float64)
         g[valid] = values
@@ -903,6 +935,7 @@ def _orchard_raster(ctx, daily, cfg, weather_path):
     ctx.write("fruit_yield.tif", [to_grid(s["fruit_dm"] / fruit_dm) for s in res["seasons"]], [str(y) for y in years],
               "逐年鲜果产量 kg/ha（当年没有采收为 NaN）")
 
+    # 将已发生的物候事件转成年积日栅格，未发生处置 NaN。
     def doy_grid(idx):
         return to_grid(np.array([daily.dates[i].timetuple().tm_yday if i >= 0 else np.nan for i in idx], dtype=float))
 
@@ -954,6 +987,7 @@ def _scene_common(ctx, codes_raster_name, valid, arrays, out_dates, daily, latit
         notes.append(("soil-invalid", f"土壤水分常数不满足 凋萎点 < 田间持水量 < 饱和（{texture}），改用 medium 质地"))
         texture = dict(SOIL_TEXTURES["medium"])
 
+    # 按整景有效掩膜提取浮点字段，不替缺失输入擅自设值。
     def cells(name):
         a = arrays.get(name)
         return None if a is None else a[valid].astype(float)
@@ -968,6 +1002,7 @@ def _scene_common(ctx, codes_raster_name, valid, arrays, out_dates, daily, latit
     return out, branch, counts, notes, rules
 
 
+# 检查输出日期是否落在气象覆盖期内，再去重排序。
 def _scene_dates(ctx, daily, name="outputDates", required=True):
     dates = []
     for item in ctx.parameters.get(name) or []:
@@ -983,6 +1018,7 @@ def _scene_dates(ctx, daily, name="outputDates", required=True):
     return sorted(set(dates))
 
 
+# 按地类编码汇总像元数、分支规则和植被覆盖比例。
 def _rule_table(rules, counts_by_code):
     rows = []
     for code in sorted(counts_by_code):
@@ -992,6 +1028,7 @@ def _rule_table(rules, counts_by_code):
     return rows
 
 
+# 按地类调度生长分支，并将各输出日的状态恢复为空间产品。
 def scene_task(ctx):
     import numpy as np
     from streamgrowth.weather import WeatherError, read_daily
@@ -1019,6 +1056,7 @@ def scene_task(ctx):
     _note_all(ctx, list(daily.notes) + notes)
     ctx.progress(80, "写出栅格")
 
+    # 将各生长分支合并后的向量放回整景有效像元。
     def to_grid(values, fill=np.nan):
         g = np.full(shape, fill, dtype=np.float64)
         g[valid] = values
@@ -1065,6 +1103,7 @@ def _project_paths_absolute(node, base):
             _project_paths_absolute(item, base)
 
 
+# 把栅格中心转换为 WGS84 纬度、经度；无法定位时返回 None。
 def _raster_latitude(path):
     try:
         from osgeo import gdal, osr
@@ -1171,6 +1210,7 @@ def stream_task(ctx):
     ctx.progress(80, "写出 LAI、土壤水分与影像工程")
     driver = gdal.GetDriverByName("GTiff")
 
+    # 以 NaN 填充无效区域，写出单精度单层栅格并登记产品。
     def write_single(name, values, description):
         g = np.full(shape, np.nan, dtype=np.float32)
         g[valid] = values
@@ -1210,12 +1250,14 @@ def stream_task(ctx):
         tag = d.strftime("%Y%m%d")
         lai_path = write_single(f"lai_{tag}.tif", np.nan_to_num(out["lai"][i], nan=0.0), f"植被生长模块 LAI {d}")
         sm = out["soil_moisture"][i]
+        invalid_sm = np.isfinite(sm) & ((sm < 0) | (sm > 1))
+        if np.any(invalid_sm):
+            ctx.degrade("soil-moisture-invalid", f"{d} 有 {np.count_nonzero(invalid_sm)} 个根区含水量超出 [0,1] m³/m³，按缺测处理")
+        sm = np.where(np.isfinite(sm) & ~invalid_sm, sm, np.nan)
         sm = np.where(np.isfinite(sm), sm, float(np.nanmean(sm)) if np.isfinite(sm).any() else 0.25)
-        # 2026-12-08 参数统一：写给 STREAM 的土壤水分截断 0.01–0.6 → 0.05–0.55（streamcore.unified_params.SOIL_MOISTURE_RANGE）；
-        # 大于 1 的值按百分数（÷100），与 STREAM 用户栅格同一规则
+        # 仅按 STREAM 的水分响应范围限幅，不在物理计算中推断单位。
         from streamcore.unified_params import SOIL_MOISTURE_RANGE
-        sm = np.where(np.isfinite(sm) & (sm > 1.0), sm / 100.0, sm)
-        sm_path = write_single(f"soil_moisture_{tag}.tif", np.clip(sm, *SOIL_MOISTURE_RANGE), f"植被生长模块根区土壤水分 {d}")
+        sm_path = write_single(f"soil_moisture_{tag}.tif", np.clip(sm, *SOIL_MOISTURE_RANGE), f"植被生长模块根区土壤水分 m³/m³ {d}")
         # 植被参数栅格：不模拟的像元（branch 0）与无叶像元为 NaN，引擎对 NaN 按地类参数。
         simulated = branch > 0
         vegetation_paths = {}
@@ -1304,6 +1346,7 @@ _GRASS_REC = {"lai": "lai", "lai_dead": "lai_senescent", "wai": "woody_area_inde
 STATE_FIELDS_GRASS = {"woodyAreaIndex": "枝干面积指数（灌丛）", "agbKgHa": "地上生物量（绿叶 + 立枯物 + 木质）kg/ha"}
 
 
+# 运行草地分支并报告起转期和无效状态对输出的影响。
 def grass_task(ctx):
     import numpy as np
     from streamgrowth import grass

@@ -1,3 +1,4 @@
+# 对照原生方向旋转、太阳采样及交叉叶面长波传输。
 import ctypes
 import os
 import subprocess
@@ -14,6 +15,7 @@ from streamjax.radiation.voxel_eb import VoxelEBLight, VoxelEBOptics, voxel_eb_s
 from streamjax.radiation.voxel_rt import VoxelOptics, VoxelScene
 
 
+# 准备原生体元方向旋转函数。
 @pytest.fixture(scope="module")
 def native_rotation(tmp_path_factory):
     twin = (Path(__file__).resolve().parents[4]/"tools/test-diffuse-directions.cpp").read_text(encoding="utf-8")
@@ -34,6 +36,7 @@ def native_rotation(tmp_path_factory):
     rotate = ctypes.CDLL(str(binary)).rotate
     rotate.argtypes = [ctypes.c_int]*4+[np.ctypeslib.ndpointer(dtype=np.float64)]
     rotate.restype = None
+    # 按指定体元及扰动参数获取旋转结果。
     def run(cell,salt,shift):
         output = np.empty((3,3))
         rotate(*(np.array(cell,dtype=int)>>shift),salt,output)
@@ -41,6 +44,7 @@ def native_rotation(tmp_path_factory):
     return run
 
 
+# 检查整数混合、四元数和工程旋转选项。
 def test_native_hash_quaternion_and_project_options(native_rotation,monkeypatch):
     monkeypatch.delenv("HISTREAM_VOXEL_DIRROT",raising=False)
     monkeypatch.delenv("HISTREAM_VOXEL_DIRROT_BLOCK",raising=False)
@@ -57,6 +61,7 @@ def test_native_hash_quaternion_and_project_options(native_rotation,monkeypatch)
             np.testing.assert_allclose(actual,native_rotation(cell,salt,shift),atol=1e-13)
 
 
+# 比较旋转后的热射线吸收及其参数梯度。
 def test_rotated_thermal_ray_and_gradients(native_rotation):
     # A single turbid cell is viewed along an antipodal pair. Native rotated
     # ray lengths from the centre to either cube face are identical.
@@ -66,6 +71,7 @@ def test_rotated_thermal_ray_and_gradients(native_rotation):
     offset = np.array([5,17,2])
     ray = native_rotation(offset,face,shift)@direction
     distance = .5/max(abs(ray))
+    # 用成对方向计算旋转后的体元吸收长波。
     def model(inputs):
         lad,ts,th,sky = inputs
         ids = jnp.zeros((1,1,1),dtype=int)
@@ -75,6 +81,7 @@ def test_rotated_thermal_ray_and_gradients(native_rotation):
         light = VoxelEBLight(jnp.array([0.,1.,0.]),0.,0.,sky)
         return voxel_eb_longwave(scene,optics,light,jnp.array([590.]),
                                  diffuse_directions=jnp.stack([direction,-direction])).squeeze()
+    # 按冠层间隙率混合天空与叶片热发射。
     def reference(p):
         lad,ts,th,sky = p
         solar = np.exp(-.25*lad)
@@ -89,12 +96,14 @@ def test_rotated_thermal_ray_and_gradients(native_rotation):
         np.testing.assert_allclose(jax.jit(jax.grad(model))(inputs),fd,atol=1e-6)
 
 
+# 无指定朝向的建筑应选取日照条件更好的射线。
 def test_unoriented_building_uses_best_sun_facing_ray():
     # From the top face the next cell is opaque. The side face opens into air.
     ids = jnp.array([0,0,-1,-1]).reshape((2,2,1))
     building = jnp.zeros_like(ids,dtype=bool).at[0,0,0].set(True)
     optics = VoxelEBOptics(VoxelOptics(jnp.array([[.2]]),jnp.array([[0.]])),.07)
     light = VoxelEBLight(jnp.array([.6,.8,0.]),80.,20.,330.)
+    # 提取建筑所在体元的太阳可见性。
     def model(building,normal):
         scene = VoxelScene(ids,0.,1.,0.,ids>=0,300.,297.,normal=normal,face_id=0,building=building)
         out = voxel_eb_shortwave(scene,optics,light,jnp.array([590.]),scattering_orders=0,
@@ -105,6 +114,7 @@ def test_unoriented_building_uses_best_sun_facing_ray():
     assert run(building,jnp.array([0.,1.,0.]))==0.
     assert run(building,jnp.array([1.,0.,0.]))==1.
 
+# 检查交叉面命中和逃向天空的长波贡献。
 @pytest.mark.parametrize("ray,sees_leaf_plane", [([0.,1.,0.],True), ([.9,.2,.1],False)])
 def test_native_crossed_plane_longwave_hit_and_escape(ray, sees_leaf_plane):
     # The receiver lies directly underneath one OBJ foliage cell. An oblique
@@ -114,12 +124,14 @@ def test_native_crossed_plane_longwave_hit_and_escape(ray, sees_leaf_plane):
     light = VoxelEBLight(jnp.array([0.,1.,0.]), 0., 0., 350.)
     direction = np.asarray(ray) / np.linalg.norm(ray)
     length = min(1. / direction[1], .5 / max(abs(direction[0]),abs(direction[2]),1.e-12))
+    # 用两相反方向追踪交叉叶面。
     def forward(x):
         lad, temperature = x
         scene = VoxelScene(ids,0.,1.,jnp.where(ids==1,lad,0.), ids==0, temperature,temperature,
                            face_id=jnp.where(ids==0,5,0),leaf_midplanes=(ids==1))
         return voxel_eb_longwave(scene,optics,light,jnp.array([590.]),
                                  diffuse_directions=jnp.asarray([direction,-direction]))[0,0,0]
+    # 按透过率混合天空项和局部发射。
     def expected(x):
         transmission = np.exp(-.5*x[0]*length)
         emission = 5.670374419e-8*x[1]**4 if sees_leaf_plane else 0.

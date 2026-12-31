@@ -13,6 +13,7 @@ class HiStreamView(NamedTuple):
     heading_deg: float | None = None
 
 
+# 数值字段缺失或为空时采用默认值。
 def _number(record, name, default):
     value = record.get(name)
     return default if value is None or value == "" else float(value)
@@ -31,6 +32,7 @@ def _cruise_positions(sensor, scene):
     count = min(10_000, max(1, int(_number(sensor, "cruiseCount", 20))))
     route = sensor.get("cruiseRoute", "line")
 
+    # 在水平范围内周期折返位置，限制最低高度并归一化航向。
     def pose(px, py, pz, direction):
         return (px % width, max(0.01, py), pz % depth), direction % 360.0
 

@@ -26,17 +26,20 @@ export function peImports(buffer) {
       raw: buffer.readUInt32LE(offset + 20)
     })
   }
+  // 依据节表把导入目录的相对虚拟地址换算为文件内偏移。
   const fileOffset = (rva) => {
     for (const section of sections) {
       if (rva >= section.address && rva < section.address + section.size) return rva - section.address + section.raw
     }
     throw new Error(`导入表地址 0x${rva.toString(16)} 不在任何节内`)
   }
+  // 从给定偏移读到首个零字节或文件末尾，得到导入库名。
   const cString = (offset) => {
     let end = offset
     while (end < buffer.length && buffer[end] !== 0) end++
     return buffer.toString('latin1', offset, end)
   }
+  // 由目录编号、表项大小与名称字段偏移区分常规导入表和延迟导入表。
   const readTable = (directoryIndex, entrySize, nameField) => {
     const rva = buffer.readUInt32LE(directories + 8 * directoryIndex)
     if (!rva) return []

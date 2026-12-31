@@ -59,7 +59,7 @@ namespace {
 //            土壤含水量上下界与 STREAM 输入截断相同（0.02–0.60 → 0.05–0.55，image.cpp）。
 constexpr double kTemperatureSd = kDefaultTemperaturePriorSd;      // K, background error of each component
 constexpr double kTemperatureCorrelation = kDefaultTemperatureCorrelation;
-constexpr double kMoistureSd = 0.10, kMoistureLow = 0.05, kMoistureHigh = 0.55;  // m3 m-3
+constexpr double kMoistureSd = 0.10;  // soil volume fraction, m³/m³
 constexpr double kVcmaxRelativeSd = 0.3, kVcmaxMinSd = 10.0, kVcmaxLow = 5.0, kVcmaxHigh = 250.0;
 constexpr double kLaiRelativeSd = 0.3, kLaiMinSd = 0.5, kLaiHigh = 10.0;
 constexpr double kTemperatureLow = kComponentInputLowK, kTemperatureHigh = kComponentInputHighK;  // search domain, K
@@ -84,13 +84,16 @@ void progress(double percent, const std::string& stage)
 {
     std::cout << "STREAM\tprogress\t" << std::fixed << std::setprecision(1) << percent << '\t' << stage << '\n';
 }
+// 为同化日志添加 STREAM 前缀并单独输出一行。
 void log(const std::string& text) { std::cout << "[STREAM] " << text << '\n'; }
+// 按指定小数位数生成定点格式的诊断值。
 std::string format(double value, int digits = 2)
 {
     std::ostringstream stream;
     stream << std::fixed << std::setprecision(digits) << value;
     return stream.str();
 }
+// 仅让 OpenMP 线程零报告进度；串行构建始终允许。
 bool isMainThread()
 {
 #ifdef _OPENMP
@@ -290,7 +293,8 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
             // ---- scenes and observations ----
             ThermalScene scene;
             const bool sceneOk = thermalSceneAt(in.terrain, pixel, sun.zenith, sun.azimuth, vz, va, scene);
-            setThermalMaterial(scene, config, *entry, in.soilEmissivity, code);
+            const double pixelDry = pixelSoilDryAt(in.soilDryField, pixel);
+            setThermalMaterial(scene, config, *entry, in.soilEmissivity, code, pixelDry);
             // 2026-12-16：垄行/树冠与统计锥复合地形接入同化热红外与光学观测算子（与正向成像闭合）。
             const ConeTerrain* cone = in.coneTerrains && code >= 0 && code < 256 ? (*in.coneTerrains)[code] : nullptr;
             const CanopyStructure* structure = in.canopyStructures && code >= 0 && code < 256 &&
@@ -323,7 +327,7 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                 const float z = viewVza[v][pixel], a = viewVaa[v][pixel];
                 if (!(z >= 0 && z < 90) || !(a >= -360 && a <= 360)) continue;
                 viewOk[v] = thermalSceneAt(in.terrain, pixel, sun.zenith, sun.azimuth, z, a, viewScenes[v]) ? 1 : 0;
-                setThermalMaterial(viewScenes[v], config, *entry, in.soilEmissivity, code);
+                setThermalMaterial(viewScenes[v], config, *entry, in.soilEmissivity, code, pixelDry);
                 attachGeometry(viewScenes[v]);
                 viewScenes[v].skyTemperature = in.skyLongwave ? skyTemperatureForView(skyLw, z, config.skyAngularModel, skyAir) : NAN;
             }
@@ -394,7 +398,7 @@ AssimilationResult runAssimilation(const AssimilationInputs& in, const std::arra
                 for (int k = 0; k < 4; ++k)
                     if (temperatureValid(background[k][pixel])) add(k, background[k][pixel], kTemperatureSd, kTemperatureLow, kTemperatureHigh);
             } else {
-                add(kMoisture, moistureB, kMoistureSd, kMoistureLow, kMoistureHigh);
+                add(kMoisture, moistureB, kMoistureSd, kSoilMoistureMin, kSoilMoistureMax);
                 if (leafArea > 0 && (entry->photosynthesis.pathway == 3 || entry->photosynthesis.pathway == 4))
                     add(kVcmax, vcmaxB, std::max(kVcmaxMinSd, kVcmaxRelativeSd * vcmaxB), kVcmaxLow, kVcmaxHigh);
             }

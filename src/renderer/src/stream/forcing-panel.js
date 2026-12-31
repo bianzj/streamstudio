@@ -53,7 +53,9 @@ const RADIATION = ['shortwaveDown', 'longwaveDown']
 // canonical（键排序后的 JSON，用于比较两份元数据是否等价）、预设/路径判别、按 kind 选功率或能量单位表、
 // number（限制小数位的字符串化）。
 const escapeText = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char])
+// 沿点号分隔的元数据路径取值，中间节点缺失时返回undefined。
 const getAt = (object, path) => path.split('.').reduce((node, key) => (node === null || node === undefined ? undefined : node[key]), object)
+// 按下一段是否为索引补建数组或对象；写入undefined表示删除末级键。
 function setAt(object, path, value) {
   const keys = path.split('.')
   let node = object
@@ -64,11 +66,16 @@ function setAt(object, path, value) {
   if (value === undefined) delete node[keys.at(-1)]
   else node[keys.at(-1)] = value
 }
+// 递归排序对象键后序列化，保留数组顺序用于比较草稿与原文。
 const canonical = (value) => JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
   ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)
+// 仅接受登记在预设列表中的字符串标识。
 const isPreset = (value) => typeof value === 'string' && PRESET_IDS.includes(value)
+// 将非空且不是预设标识的文本视为候选路径，不检查文件是否存在。
 const isPathValue = (value) => typeof value === 'string' && value.trim() !== '' && !isPreset(value)
+// 累计量使用能量单位，其余类型使用功率单位。
 const unitsFor = (kind) => (kind === 'accumulated' || kind === 'cumulative' ? ENERGY_UNITS : POWER_UNITS)
+// 有限数值限制小数位后去掉尾零，其他输入保留文本形式。
 const number = (value, digits = 4) => (Number.isFinite(Number(value)) ? String(Number(Number(value).toFixed(digits))) : String(value))
 
 // One-line summary of the engine's forcing-check `resolved` block (what will actually be used).
@@ -82,6 +89,7 @@ export function summaryLines(resolved) {
   const meta = resolved.metadata || {}
   lines.push(`元数据：${meta.name || '—'}（${FORM_NAMES[meta.form] || meta.form || '—'}，${Number(meta.stepHours) > 0 ? `步长 ${number(meta.stepHours)} h` : '步长自动检测'}）`)
   const variables = resolved.variables || {}
+  // 把已配置通道的来源、单位和补充说明写入摘要。
   const describe = (label, item, extra = '') => item && lines.push(`${label}：${item.source || '—'}（${[item.unit, extra].filter(Boolean).join('，')}）`)
   describe('气温', variables.airTemperature, variables.airTemperature?.height_m ? `${number(variables.airTemperature.height_m)} m` : '')
   describe('湿度', variables.humidity, HUMIDITY[variables.humidity?.type]?.[0] || variables.humidity?.type)
@@ -109,13 +117,17 @@ export function summaryLines(resolved) {
 //       path（工程元数据文件路径）、dirty、token（异步加载的取消令牌）、result（检查结果）。
 // 场景里只保存 temperature.forcing.metadata 的最小等价值（见 currentValue）。
 export function createForcingPanel({ api, getForm, getProject, getPack, markDirty, root }) {
+  // 将选择器限定在当前驱动面板，避免匹配主工作台同名控件。
   const $ = (selector) => root.querySelector(selector)
   const state = {
     initialized: false, committedKey: '', type: 'era5', base: 'era5', working: null, path: '', dirty: false, open: false,
     loading: false, token: 0, result: null, stale: false, busy: '', status: null, presets: new Map()
   }
+  // 每次从当前表单取得温度配置，避免切换工程后持有旧引用。
   const form = () => getForm().temperature
+  // 未载入工程时返回空路径，便于检查异步响应是否过期。
   const projectPath = () => getProject()?.path || ''
+  // 快照请求代次、表单引用和工程路径，返回检查响应是否仍有效的函数。
   const currentRequest = () => {
     const token = state.token, requestForm = getForm(), path = projectPath()
     return () => token === state.token && requestForm === getForm() && path === projectPath()
@@ -236,6 +248,7 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
     if (kind === 'list') { const parts = raw.split(',').map((item) => item.trim()).filter(Boolean); return parts.length > 1 ? parts : parts[0] }
     return raw === '' ? undefined : raw
   }
+  // 将控件值按其元数据路径写入工作副本。
   function setField(target) {
     setAt(state.working, target.dataset.fm, fieldValue(target))
   }
@@ -256,6 +269,7 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
       else if (!v.pressure.unit) v.pressure.unit = 'Pa'
     } else if (path === 'variables.wind.type') {
       const old = v.wind || {}
+      // 沿用原通道配置；新建风向用角度，其他风分量用速度单位。
       const channel = (name) => old[name] || (name === 'direction' ? { source: '', unit: 'deg' } : { source: '', unit: 'm s-1' })
       const next = { type: old.type }
       if (old.height_m !== undefined) next.height_m = old.height_m
@@ -470,6 +484,7 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
   // 当前值不在候选中时追加一项以免丢失（兼容手写的元数据）。
   const field = (path, value, { type = 'text', placeholder = '', title = '', width = '' } = {}) =>
     `<input class="input" data-fm="${path}" data-fm-type="${type}" ${type === 'number' ? 'type="number" step="any"' : 'type="text"'} value="${escapeText(Array.isArray(value) ? value.join(', ') : value ?? '')}"${placeholder ? ` placeholder="${escapeText(placeholder)}"` : ''}${title ? ` title="${escapeText(title)}"` : ''}${width ? ` style="width:${width}"` : ''}>`
+  // 生成下拉框并保留列表之外的当前值，防止编辑时丢失自定义配置。
   const choice = (path, entries, current, { blank = '' } = {}) => {
     const list = Array.isArray(entries) ? entries.map((item) => [item, item]) : Object.entries(entries)
     const known = list.some(([key]) => key === current)
@@ -482,6 +497,7 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
   function variableRows(w) {
     const v = w.variables || {}
     const rows = []
+    // 根据变量描述生成来源、单位和可选类型等通道编辑列。
     const channel = (label, path, { unitList, kinds, type, height, mute = false } = {}) => {
       const item = getAt(w, path) || {}
       const kindList = kinds === 'flux' ? FLUX_KINDS : kinds === 'state' ? STATE_KINDS : null
@@ -629,9 +645,11 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
     // 对外接口：html/afterRender 供外层嵌入；onInput/onChange/onClick/onToggle 为事件入口（返回是否已处理）；
     // currentDocument 返回当前元数据副本；problems 返回阻止运行的问题；label 返回来源简称。
     html: () => '<div id="swForcing" class="sw-forcing"></div>',
+    // 外层表单重建后先同步当前设置，再重绘元数据面板。
     afterRender() { syncFromForm(); render() },
     onInput, onChange, onClick, onToggle,
     isStation, render,
+    // 返回可独立修改的元数据副本；没有草稿时返回null。
     currentDocument: () => (state.working ? structuredClone(state.working) : null),
     // Problems that block a run (the pack row of gridded sources is validated by the workspace).
     problems() {
@@ -640,6 +658,7 @@ export function createForcingPanel({ api, getForm, getProject, getPack, markDirt
       if (state.working && !String(state.working.name || '').trim()) list.push('气象强迫元数据缺少名称')
       return list
     },
+    // 为站点或自定义驱动生成摘要名称，ERA5不额外显示类型标签。
     label: () => (isStation() ? '站点 CSV' : state.type === 'era5' ? '' : (SOURCE_TYPES.find(([id]) => id === state.type)?.[1] || ''))
   }
 }

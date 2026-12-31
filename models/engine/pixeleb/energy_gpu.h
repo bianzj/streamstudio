@@ -1,8 +1,7 @@
 // ==========================================================================
 // 文件：energy_gpu.h
-// 功能：像元 EB 的 GPU 执行器（2026-12-11 起，像元引擎完整 GPU 版本；2026-12-12 改单精度）：每个时次一次（分批）dispatch，
-//   求一个场景所有 GPU 像元的四组分能量平衡（shared/shader/stream/pixel_energy.comp → 单源核 pixel_energy.h，
-//   与 CPU 回退同一份源码，GPU 以 float 实例化）。
+// 功能：像元 EB 的 Vulkan 单精度执行器。四组分求解按块、按批提交，默认第二遍只处理推迟的像元；
+//   城市八组分用独立缓冲和管线。CPU 与 GPU 复用 shared/shader/stream/pixel_energy.h 中的求解核。
 // 用法：allocate(count) → 写 surface(i)、state(i)（初始状态）→ 每个时次写 node(i) 后 step(dt, intervals) → 读 diagnostic(i)、
 //   state(i)。缓冲是 host-visible 映射内存，状态在各时次之间留在原处（不来回拷贝）。
 // 约定：dt 与 Surface 方法的间隔表对一个时次的所有像元相同；故障注入 STREAM_ENGINE_PIXEL_EB_GPU_FAIL=<k>（第 k 次 step 抛出）；
@@ -44,7 +43,7 @@ pxd::PxeDiagnostics unpackEnergyDiagnostics(const float* in);
 
 constexpr int kUrbanNodeFloats = 122;
 constexpr int kUrbanStateFloats = 10;
-constexpr int kUrbanResultFloats = 12;
+constexpr int kUrbanResultFloats = 13;
 void packUrbanNode(const pxd::PxeUrbanNode& u, float* out);
 void unpackUrbanNode(const float* in, pxd::PxeUrbanNode& u);
 void packUrbanState(const pxd::PxeUrbanState& s, float* out);
@@ -61,7 +60,7 @@ public:
     void allocate(std::size_t count);
     std::size_t count() const;
     std::size_t chunks() const;
-    float* surface(std::size_t slot);           // [50]
+    float* surface(std::size_t slot);           // [kEnergySurfaceFloats]
     float* node(std::size_t slot);              // [41]
     float* state(std::size_t slot);             // [94]（显存，CPU 只写；求解后的四组分温度见 diagnostic(slot) 第 18–21 项）
     const float* diagnostic(std::size_t slot) const;  // [24]

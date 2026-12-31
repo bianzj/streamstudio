@@ -28,7 +28,7 @@
 9. **叶片边界层**：保留 rb=70·√(w/u)（双面合计、按单面叶面积），u 为叶处局地风；不得再乘 2。
 10. **冠层阻抗网络（A1）**：按地面面积的串联网络（st 现行）：土壤 r_soil=above+rws+rbs；冠层叶片（地面面积制）r_leaf=above+70/LAI·√(w/u)。fe/ve 删除 SCOPE 的 (LAI+1) 放大；需要“按单片叶面积”的阻抗时（fe 面元叶、ve 每面）用 LAI·above+70√(w/u)（每面再按现有面数约定换算，不重复计）。
 11. **长波（A6/A7）**：晴空 L↓ 回退：有水汽压 e(hPa) 时 Prata 1996：ε=1−(1+ξ)exp(−√(1.2+3ξ))，ξ=46.5·e/T；只有气温时 Swinbank：L↓=5.31e-13·T⁶。反射天空/天空温度一律 T_sky=(L↓/σ)^¼，L↓ 与能量平衡用的是同一个值；RT 模式（没有气象）用户给的 skyTemperature 即 L↓=σT_sky⁴。fe 的固定 250 K 回退删除；ve 没有 Rli 时也按此回退而不是报错（健壮优先）；体素天空像元的程序化角度项（+8(1−cosθ)+22·云量）删除，改为各向同性 T_sky。
-12. **湿土反射率（A8）**：SCOPE soilwat（st `shared/imaging/physics/optics.cpp` 现行实现）为唯一实现；fe/ve 的 `shared/histream/compo.cpp` 改为调用同一函数（必要时把它移到共享位置）。SMC 截断 0.05–0.55、>1 按百分数。
+12. **湿土反射率（A8）**：SCOPE soilwat 由 `shared/optics/bsm_soil.h` 统一实现。SMC 只接受体积分数（典型 0.25 m³/m³），短波计算限至 0.05–0.55；内核不推断百分数。
 13. **Ball–Berry（A9/A10）**：叶面水汽压 e_s=(gb·ea+gs·ei)/(gb+gs)，ei=es(Tl)；RH_s=e_s/es(Tl)；叶面 CO₂：Cs=Ca−1.37·A/gb（mol 制）；gs=g0+m·A·RH_s/Cs，自洽求解（对 Ci 或 gs 二分/牛顿，最多 24 次，收敛容差与 fe 现行相同）。ve 的 Ca 用局地 CO₂ 场。st、fe、ve 三处同一函数。
 14. **土壤表面阻抗（A11）**：Sellers 1992：rss=exp(8.206−4.255·θ/θs)；θs 为地类/材料饱和含水量；删除 θ<0.03 时 LE=0 的截断（Sellers 自然给出大阻抗）。常数 rss 仍是可选方法（配置 `constant`），缺省 Sellers。
 15. **凝露（A12）**：允许负潜热；叶面凝露（e_a>es(Tl)）时绕过气孔阻抗，只用边界层/空气动力阻抗；土壤凝露时绕过 rss。

@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from facet_result import _is_descriptor, _read_descriptor  # noqa: E402  (shared descriptor reader)
 
 
+# 普通 JSON 原样返回；二进制文档仅展开指定键，其余描述符保留为字典。
 def read_document(path, only=None, mmap=False):
     path = str(path)
     with open(path, "r", encoding="utf-8-sig") as stream:

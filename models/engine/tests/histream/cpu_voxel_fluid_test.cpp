@@ -1,3 +1,4 @@
+// VoxelEB CPU lattice regression with controlled ambient profiles and cell boundaries.
 #include "../../voxeleb/cpu_fluid_lbm.h"
 
 #include <cmath>
@@ -6,8 +7,10 @@
 #include <stdexcept>
 #include <vector>
 
+// Keep assertion handling independent of the production fluid solver.
 namespace {
 
+// Throw on the first violated invariant so the test reports the original diagnostic.
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
@@ -15,12 +18,14 @@ void require(bool condition, const char* message)
 
 } // namespace
 
+// Check equilibrium, heating, serial versus parallel evolution and invalid dimensions.
 int main()
 {
     using namespace histream::voxeleb;
     try {
         constexpr FluidIndex dimensions{7, 4, 5};
         const int count = dimensions[0] * dimensions[1] * dimensions[2];
+        // Flatten in x-fastest order, then z, with y indexing the vertical layers.
         const auto linear = [&](int x, int y, int z) { return x + dimensions[0] * (z + dimensions[2] * y); };
         const std::vector<FluidScalars> ambient(dimensions[1], {295.0f, 0.0f, 15.0f});
         FluidParametersCpu parameters;

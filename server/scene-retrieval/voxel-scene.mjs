@@ -19,6 +19,7 @@ export const CLASS_KIND_DEFAULTS = Object.freeze({
   grass: { crownRatio: 1.0, laiPrior: 1.5, laiPriorSigmaLn: 0.6, laiObjectTauLn: 0.3 },
   soil: { crownRatio: 0, laiPrior: 0, laiPriorSigmaLn: 0, laiObjectTauLn: 0 }
 })
+// 树木、作物和草地按植被处理。
 export const isVegetationKind = (kind) => kind === 'tree' || kind === 'crop' || kind === 'grass'
 // LAI 上下限（状态取对数，超出时截断并记 at-bound）。
 export const LAI_BOUNDS = Object.freeze({ min: 0.05, max: 10 })
@@ -152,6 +153,7 @@ export function buildVoxelProject({ baseProject, csm, grid, geometry, mode = 'eV
   //   100 m 林分 0.5 m 体元单次 85 s；按包围盒放置只生成有冠层的体元。相邻包围盒可以重叠（同一列的叶面积只由逐列栅格决定）。
   const canopies = c.canopies || []
   const spectra = c.spectra || []
+  // 优先使用存在的指定名称，否则按条件选择候选。
   const pick = (name, list, test) => (name && list.some((x) => x.name === name) ? name : (list.find(test)?.name || ''))
   const canopyName = pick(vegetation.canopyName, canopies, (x) => x.structureType === 'canopy' && Number(x.lai) > 0)
   const spectralName = pick(vegetation.spectralName, spectra, (x) => x.model === 'Prospect')
@@ -204,6 +206,7 @@ export function canopyBoxes(csm, grid, geometry) {
     g.base = Math.min(g.base, geometry.base[k]); g.top = Math.max(g.top, geometry.height[k])
   }
   const v = grid.voxel
+  // 将空间坐标舍入到体元尺度的整数倍。
   const snap = (value) => Math.round(value / v) * v
   return [...groups.values()].map((g) => {
     const y = Math.max(0, Math.floor(g.base / v + 1e-6) * v)
@@ -212,6 +215,7 @@ export function canopyBoxes(csm, grid, geometry) {
   })
 }
 
+// 统一斜杠后取路径的目录部分。
 function dirnameOf(path) {
   const text = String(path).replaceAll('\\', '/')
   return text.slice(0, Math.max(0, text.lastIndexOf('/')))

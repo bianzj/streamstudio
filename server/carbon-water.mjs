@@ -11,7 +11,8 @@
 // ==========================================================================
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { SEPROJECT_FILE } from './engine-project.mjs'
+import { engineProjectSection, SEPROJECT_FILE } from './engine-project.mjs'
+import { backgroundSoilState } from '../src/renderer/src/param-defaults.js'
 
 const WATER_FILE = /^water_node=(\d+)\.json$/i
 const PHYSIOLOGY_FILE = /^physiology_node=(\d+)(?:_.*)?\.json$/i
@@ -23,10 +24,14 @@ const WATER_FIELDS = ['stepSeconds', 'rainMm', 'irrigationMm', 'condensationMm',
   'leafAreaIndex', 'grossPhotosynthesis']
 const LEAF_FIELDS = ['gppSunlit', 'gppShaded', 'netAssimilationSunlit', 'netAssimilationShaded']
 
+// 仅保留有限数值，缺失量不补零。
 const finite = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null)
+// 验证三个分量的数组并逐项规范化。
 const triple = (value) => (Array.isArray(value) && value.length === 3 ? value.map(finite) : null)
+// 按 UTF-8 读取并解析诊断 JSON。
 const readJson = (path) => JSON.parse(readFileSync(path, 'utf8'))
 
+// 只枚举水量与叶片生理节点文件，不可读时返回空列表。
 function diagnosticFiles(directory) {
   try {
     return readdirSync(join(directory, 'diagnostics')).filter((name) => WATER_FILE.test(name) || PHYSIOLOGY_FILE.test(name))
@@ -36,6 +41,7 @@ function diagnosticFiles(directory) {
 // 作用：确定读哪个运行目录。exclude 为正在运行的输出目录（文件还没写完，不读）。
 function diagnosticDirectory(directory, exclude) {
   const skipped = exclude ? resolve(exclude).toLowerCase() : ''
+  // 跳过当前输出目录和没有诊断的候选项。
   const usable = (path) => resolve(path).toLowerCase() !== skipped && diagnosticFiles(path).length > 0
   if (usable(directory)) return directory
   const runs = join(directory, 'runs')
@@ -54,14 +60,19 @@ function diagnosticDirectory(directory, exclude) {
 function frozenSoilWater(directory) {
   try {
     const project = readJson(join(directory, 'input', SEPROJECT_FILE))
-    for (const section of Object.values(project.modes || {})) {
-      const settings = section?.configuration?.scene?.soilWater
-      if (settings && typeof settings === 'object') return settings
-    }
+    const configuration = engineProjectSection(project, 'voxeleb')?.configuration
+    const settings = configuration?.scene?.soilWater
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null
+    if (settings.enabled === false || Object.hasOwn(settings, 'saturation')) return settings
+    // 引擎仅在水柱未指定饱和度时继承背景；过程图使用同一次运行冻结的材质。
+    try {
+      return { ...settings, saturation: backgroundSoilState(configuration).saturation }
+    } catch { return settings } // 旧记录背景参数损坏时仍保留其余阈值。
   } catch {}
   return null
 }
 
+// 提取运行标识、状态和开始时间，清单不可用时返回空。
 function runInfo(directory) {
   try {
     const manifest = readJson(join(directory, 'run-manifest.json'))
@@ -69,11 +80,13 @@ function runInfo(directory) {
   } catch { return null }
 }
 
+// 按节点合并水量与碳通量，统计损坏的诊断文件。
 export function summarizeCarbonWater(requested, { exclude = '' } = {}) {
   const directory = diagnosticDirectory(requested, exclude)
   if (!directory) return { directory: requested, run: null, soilWater: null, nodes: [], hasWater: false, hasLeaf: false, skipped: 0 }
   const nodes = new Map()
   let skipped = 0
+  // 同一节点复用记录，使水量和叶片数据能分次填入。
   const nodeRecord = (index) => {
     if (!nodes.has(index)) nodes.set(index, { node: index, doy: null, water: null, leaf: null })
     return nodes.get(index)

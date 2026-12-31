@@ -27,6 +27,7 @@
 
 #include "../shared/histream/buffercheck.h"
 #include "voxelrt.h"
+#include "solar_light.h"
 #include "../shared/physics/atmosphere_lut.h"
 #include "../shared/physics/voxel_microwave.h"
 #include <algorithm>
@@ -104,7 +105,7 @@ std::vector<std::string> voxelrtBandNames(const std::vector<float>& waves,
 // 模块：初始化。把 AppSetting 中的 Vulkan 上下文/队列交给 VoxelrtIO，
 // 建立命令池、资源分配器和调试命名工具，并查询光追属性、初始化 SBT 与加速结构构建器。
 // 说明：VoxelRT 的核心是计算着色器；SBT/加速结构这两项初始化沿用其他模式的框架，
-// 是否被 VoxelRT 实际用到（待核对）。
+// 其中 TLAS 绑定到计算着色器，计算派发本身无需光追管线的 SBT。
 bool Voxelrt::setup(AppSetting &appsetting, std::shared_ptr<VoxelrtIO> &modelio){
 
 
@@ -171,7 +172,7 @@ bool Voxelrt::updateSetting(std::shared_ptr<VoxelrtIO> &modelio){
     modelio->setting.scale = modelio->stepsize_surface;
     modelio->setting.isTemperature = modelio->isTemperature ? 1 : 0;
     modelio->setting.isDisplay = modelio->isDisplay;
-    // Voxel transport options from STREAM_ENGINE_VOXEL_DIRROT / STREAM_ENGINE_VOXEL_SKIP (src/base/voxelflags.h).
+    // 传输选项由 shared/geometry/voxelflags.h 统一解析项目配置与环境变量。
     modelio->setting.voxelFlags = modelio->voxelFlags;
     modelio->setting.maxDepth = modelio->maxDepth;
     // Dense vegetation can require hundreds of ordered triangle crossings.
@@ -214,7 +215,7 @@ bool Voxelrt::create(std::shared_ptr<VoxelrtIO> &modelio) {
 // 模块：主循环。对每个观测几何运行体元辐射传输并输出结果。
 // 分支：UAV 航点模式（isUAVTrave）按航点循环，太阳取第一个角度；
 //       常规模式按 angles（vza/vaa/sza/saa）循环。
-// 副作用：向 stdout 打印 PROGRESS / OBSERVATION 行，供上层服务解析进度（待核对）。
+// 副作用：向 stdout 逐次报告 PROGRESS / OBSERVATION 行。
 bool Voxelrt::run(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO> &fileio) {
 
 
@@ -231,6 +232,7 @@ bool Voxelrt::run(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO> &
     const auto* backend = stream_engine::environment("STREAM_ENGINE_COMPUTE_BACKEND");
     const bool voxelSoftwareRun = backend && std::string(backend) == "cpu";
     int observationOrdinal = 0;
+    // 太阳角与上次成功传输完全相同时复用环境场；否则按配置走单波段或四波段分批求解。
     const auto runTransport = [&](const Angle& sun) {
         ++observationOrdinal;
         if (const char* fail = stream_engine::environment("STREAM_ENGINE_VOXEL_GPU_FAIL");
@@ -250,6 +252,7 @@ bool Voxelrt::run(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO> &
     // 2026-12-05 健壮优先：单个观测的影像或可选的三维辐射场导出失败只警告并继续其余观测
     // （原先影像写盘失败被忽略、退出码 0；辐射场导出失败则一张影像都没有），结束时以 false（退出码 1）报告。
     int outputFailures = 0;
+    // 单项输出异常只增加失败计数并告警，允许其余观测继续执行。
     const auto guarded = [&](const char* what, const auto& step) {
         try { step(); }
         catch (const std::exception& error) {
@@ -331,6 +334,7 @@ void Voxelrt::outputRadiationProcess(std::shared_ptr<VoxelrtIO>& modelio) {
     std::vector<VoxelDir> directions(voxelCount);
     // DEFERRED[低] 内存: 整个 rads 缓冲（n_voxel×2n_wave×8 B）连同等大的 host-visible staging 一起回读，而这里只用到每体元前 n_wave 个环境项；大场景可占用主机内存；建议：用带步长的 vkCmdCopyBuffer 区域只回读所需的段。
     std::vector<VoxelRad> radiosities(voxelCount * radiationStride);
+    // 把设备缓冲复制到可映射暂存区，读入主机目标后销毁暂存区。
     const auto download = [&](const nvvk::Buffer& source, void* destination, VkDeviceSize size) {
         nvvk::Buffer staging = checkedBuffer(modelio->m_pAlloc->createBuffer(
             size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -361,6 +365,7 @@ void Voxelrt::outputRadiationProcess(std::shared_ptr<VoxelrtIO>& modelio) {
     }
     // 体元中心坐标 = (体元整数号 + 0.5) * 体元边长；边长下限 1e-4 m 防止退化。
     const float scale = std::max(0.0001f, modelio->stepsize_surface);
+    const auto firstLight = histream::voxelrt::transportLight(modelio->light);
     for (size_t voxel = 0; voxel < voxelCount; ++voxel) {
         const VoxelLink& link = modelio->m_voxelio->voxellinks[voxel];
         const float position[3] = {
@@ -395,7 +400,7 @@ void Voxelrt::outputRadiationProcess(std::shared_ptr<VoxelrtIO>& modelio) {
             // Optical values are normalized incoming illumination. Longwave
             // values use Planck radiance and must never include that fraction.
             float sunlitRadiance = environmentRadiance +
-                (isThermalBand ? 0.0f : std::max(0.0f, modelio->light.direct));
+                (isThermalBand ? 0.0f : firstLight.direct);
 
             // Longwave radiance is emitted by the local surface.  Compute the
             // illuminated and shaded states separately, then mix them using
@@ -469,7 +474,7 @@ void Voxelrt::outputRadiationProcess(std::shared_ptr<VoxelrtIO>& modelio) {
     if (bandCount != 0) metadata << ',';
     metadata << "{\"id\":\"sunlit_fraction\",\"label\":\"光照比例 [-]\",\"offset\":"
              << 3 + bandCount << "}]\n}\n";
-    // 向 stdout 报告元数据文件路径，供上层服务发现并加载（待核对）。
+    // 向 stdout 报告三维辐射过程的元数据路径。
     std::cout << "PROCESS\t" << metadataPath.string() << std::endl;
 }
 
@@ -477,7 +482,7 @@ void Voxelrt::outputRadiationProcess(std::shared_ptr<VoxelrtIO>& modelio) {
 
 // 模块：释放资源。先等待设备空闲，再依次销毁缓冲、SBT、加速结构构建器、描述符、管线、
 // 命令对象、命令池与分配器。
-// 注意：函数总是返回 false（含成功路径），调用方是否依赖该返回值（待核对）。
+// 注意：函数末尾固定返回 false，不能将该返回值解释为销毁失败。
 bool Voxelrt::destroy(std::shared_ptr<VoxelrtIO> & modelio){
 
     const VkResult waitIdleResult = vkDeviceWaitIdle(modelio->m_device);
@@ -535,7 +540,7 @@ void Voxelrt::output(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<FileIO
     modelio->m_pAlloc->destroy(pixelBuffer);
 
     // 步骤 2：取得该视角的几何校正映射。cx、cy 为 4 个系数，源像元坐标 =
-    //         i*c0 + j*c1 + i*j*c2 + c3（i、j 为输出像元列、行；双线性型映射，待核对）。
+    //         i*c0 + j*c1 + i*j*c2 + c3（i、j 为输出像元列、行，含双线性项）。
     Angle angle = modelio->angles[kangle];
     Eigen::VectorXd cx;
     Eigen::VectorXd cy;
@@ -651,7 +656,7 @@ void Voxelrt::outputPos(std::shared_ptr<VoxelrtIO> &modelio, std::shared_ptr<Fil
         ? modelio->uavposes[kpos].z : fileio->m_pVoxelrtXml->sensorxml.position.z;
     const size_t imageElements = static_cast<size_t>(width) * height;
     // 步骤 2：求每个像元对应的视线天顶角；负值表示该像元不是天空像元（由 atmosphereSkyPixelZenith
-    //         的返回值判定，具体条件待核对）。
+    //         的布尔返回值判定，未命中天空时保留初值 −1）。
     std::vector<float> skyZenith(imageElements, -1.0f);
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x) {

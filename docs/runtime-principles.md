@@ -1273,7 +1273,7 @@ RayTracing 实例平移 = (x − sceneX/2,  z,  y − sceneY/2)          // scen
 
 `Compo::createCompOptical` 对每个 `spectra` 条目调用 `resolveSpectrals`，把光谱统一重采样到传感器波段，数组按“材质主序、波段次序”扁平存放（每材质占 `waves.size()` 个元素）（models/engine/shared/histream/compo.cpp:190-217、222-252）：
 
-- 光谱来源 `model`：`Prospect`（叶片 PROSPECT/Fluspect，参数 Cab/Cw/Cdm/Cs/N，缺省 40/0.01/0.01/0/1.5，N<1 或负参数抛错）、`BSM`（土壤，参数 SMC/Brightness/lat/lon 缺省 25/0.5/25/45）、`file`（导入文本：第 1 行波长、第 2 行反射率、可选第 3 行透射率，波长须唯一）、其余按 `custom`（直接给反射率/透射率）（models/engine/shared/io/fileio_json.cpp:653-673；models/engine/shared/histream/compo.cpp:119-150、295-322）。系数表来自 `defined/optipar.txt`，列固定 2001 点（400–2400 nm 每 1 nm，`N1=2001`），读失败不报错（models/engine/shared/io/fileio.cpp:1959-1997，models/engine/shared/histream/structs.h:67）。
+- 光谱来源 `model`：`Prospect`（叶片 PROSPECT/Fluspect，参数 Cab/Cw/Cdm/Cs/N，缺省 40/0.01/0.01/0/1.5，N<1 或负参数抛错）、`BSM`（土壤，SMC 缺省 0.25 m³/m³，Brightness/lat/lon 缺省 0.25/25°/45°）、`file`（导入文本：第 1 行波长、第 2 行反射率、可选第 3 行透射率，波长须唯一）、其余按 `custom`（直接给反射率/透射率）（models/engine/shared/io/fileio_json.cpp:653-673；models/engine/shared/histream/compo.cpp:119-150、295-322）。系数表来自 `defined/optipar.txt`，列固定 2001 点（400–2400 nm 每 1 nm，`N1=2001`），读失败不报错（models/engine/shared/io/fileio.cpp:1959-1997，models/engine/shared/histream/structs.h:67）。
 - 缺省值：反射率 0.20、透射率 0、热红外反射 `refTir` 0.025（BSM 土壤 0.045，即干端发射率 0.955；2026-12-08 参数统一，原一律 0.05）、热红外透射 `tauTir` 0；BSM `BSMBrightness` 0.25（原 0.5）、`BSMlat`/`BSMlon` 25/45（models/engine/shared/io/fileio_json.cpp:654-657）。输出时反射率夹到 [0,1]，透射率夹到 [0,1−反射率]；目标波长超出源光谱范围取端点值，不外推（models/engine/shared/histream/compo.cpp:155-181、479-483）。
 - **>2.5 μm 的波段不做光谱插值**，取平坦的热红外反射/透射（BSM 土壤的热红外反射随含水量变化）（models/engine/shared/histream/compo.cpp:463-477）。
 - 镜面：`control.specularEnabled`（缺省 true）与材质 `specular.enabled` 同时为真才启用；`fraction` 缺省 0.5（0–1）、`roughness` 缺省 0.25（0.05–1）（models/engine/shared/io/fileio_json.cpp:660-668）。RayTracing 中网格/背景的局部镜面开关通过复制私有光谱（名称 `__mesh_specular_<n>_<i>`、`__background_specular`）实现，不改共享材质；找不到原光谱抛 “Surface spectrum not found”（models/engine/shared/io/fileio_json.cpp:440-462）。
@@ -3093,4 +3093,3 @@ STREAM 任务的 status 取值为 queued / running / completed / non_converged /
 | tests/ | 编号工程（001–007）；2026-12-06 起测试只用这些工程，原 `tools/test-*`、`tools/regression/` 已删除 | 6 |
 | tools/check-*.mjs、check-*.py | 发布案例与输出检查 | 6 |
 | statistic/ | 统计报告与场景示例脚本 | 6 |
-

@@ -10,7 +10,7 @@
 #   4. 数值：有限值、不为明显负数（容差 1e-5）、吸收量不超过入射量（相对/绝对容差）
 #   5. 太阳天顶角 ≥ 90°（夜间）时入射 PAR 峰值必须接近 0
 # 输出：全部通过打印 PASS 与节点数；任何断言失败直接抛 AssertionError。
-# 与其他文件：读取引擎 facetrt 写出的 PAR 过程文件（格式定义见引擎侧，待核对）。
+# 与其他文件：facetrtcore.cpp 在 FacetEB 辐射过程输出分支按面侧写出 facetpar_T 的二进制数据和字段元数据。
 # ==========================================================================
 
 """Check the exported PAR data contract and physical bounds for a run."""

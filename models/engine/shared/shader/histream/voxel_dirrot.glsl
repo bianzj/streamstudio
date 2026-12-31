@@ -57,6 +57,7 @@ mat3 voxelDirRotation(ivec3 voxelId, uint salt)
 // 当前线程的漫射旋转（rot 模式下由调用方通过 SelectDiffuseRotation 设置）。
 mat3 gDiffuseRotation = mat3(1.0);
 
+// 读取运行标志，判断是否启用漫射方向扰动。
 bool VoxelDirRotEnabled()
 {
     return VoxelFlag(VOXEL_FLAG_DIRROT);
@@ -68,6 +69,7 @@ bool VoxelDirRotEnabled()
 #define VOXEL_DIFFUSE_SETS 5
 #endif
 
+// 启用时按体元块索引和盐值更新当前漫射旋转矩阵。
 void SelectDiffuseRotation(ivec3 voxelId, uint salt)
 {
     if (VoxelDirRotEnabled()) gDiffuseRotation = voxelDirRotation(voxelId >> ((setting.voxelFlags >> 8) & 7), salt);

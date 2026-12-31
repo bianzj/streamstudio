@@ -62,12 +62,14 @@ CANOPY_EDGES = [
     [1e5, 0.01, 0.0, -0.1, 0.06, 5.0],    # friction velocity floor (synthetic)
     [2.0, 500.0, 0.0, 0.0, 0.06, 0.0],    # bulk resistance floor
 ]
+# 在用例作用域启用 JAX 双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 构建面元阻抗原生参照并返回调用接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     directory = tmp_path_factory.mktemp("facet-resistance-native")
@@ -79,6 +81,7 @@ def native(tmp_path_factory):
         str(source), "-o", str(binary),
     ], check=True)
 
+    # 每个测试点读取四个阻抗参照量。
     def call(mode, points):
         result = subprocess.run(
             [str(binary), mode],
@@ -90,16 +93,19 @@ def native(tmp_path_factory):
     return call
 
 
+# 把面元冠层交换结果堆叠为可求导向量。
 def _canopy(point):
     return jnp.stack(canopy(*point, variant="fe"))
 
 
+# 沿各输入轴作对称扰动并转为输出优先的雅可比。
 def _centered(fun, point, scales):
     steps = 1e-5 * np.maximum(np.abs(point), scales)
     offsets = np.diag(steps)
     return ((jax.vmap(fun)(point + offsets) - jax.vmap(fun)(point - offsets)) / (2 * steps[:, None])).T
 
 
+# 同时核对正向与反向自动微分。
 def _check_gradient(fun, point, scales, *, atol):
     fun = jax.jit(fun)
     expected = _centered(fun, point, scales)
@@ -107,6 +113,7 @@ def _check_gradient(fun, point, scales, *, atol):
         np.testing.assert_allclose(transform(fun)(point), expected, rtol=1e-5, atol=atol)
 
 
+# 对照原生冠层及整体阻抗值。
 def test_facet_canopy_and_bulk_match_native_values(native):
     points = np.array([*CANOPY_INTERIORS.values(), *CANOPY_EDGES])
     expected = native("canopy", points)
@@ -116,18 +123,21 @@ def test_facet_canopy_and_bulk_match_native_values(native):
     np.testing.assert_allclose(actual[:, 2:], expected[:, 2:], rtol=1e-12, atol=0)
 
 
+# 在分支内部用中心差分核对阻抗导数。
 @pytest.mark.parametrize("case", CANOPY_INTERIORS)
 def test_facet_canopy_and_bulk_interior_jacobians(case):
     point = np.asarray(CANOPY_INTERIORS[case])
     _check_gradient(_canopy, point, (1.0, 0.1, 0.1, 0.02, 0.01, 0.01), atol=1e-7)
 
 
+# 比较稀疏冠层切换点两侧的阻抗连续性。
 def test_facet_sparse_transition_is_continuous():
     # 2026-12-08 公式统一（规范 §1.4）：0 < LAI < 0.5 的土壤阻抗、u*、有效高度按 smoothstep(LAI/0.5) 连续过渡（原 LAI ≤ 0.01 硬切换）
     point = np.array([10.0, 2.0, 2.0, 0.01, 0.06, -0.12])
     step = np.array([0.0, 0.0, 0.0, 1e-7, 0.0, 0.0])
     np.testing.assert_allclose(_canopy(point + step)[1:], _canopy(point - step)[1:], rtol=1e-5)
 
+# 检查中性层结的有限切向值和两侧邻域导数。
 def test_facet_neutral_inverse_length_tangent_is_finite_and_one_sided_nearby():
     # 2026-12-08 公式统一：ψ、φ*、Kh 来自共用库，各自在 ζ = 0 取不同侧的分支，恰在中性处的 AD 切线是各项单侧导数的
     # 组合（不再整体等于稳定侧）；只要求有限，并在中性两侧附近与单侧差分一致。
@@ -142,6 +152,7 @@ def test_facet_neutral_inverse_length_tangent_is_finite_and_one_sided_nearby():
             np.testing.assert_allclose(transform(_canopy)(near)[:, -1], centered, rtol=1e-5, atol=1e-6)
 
 
+# 裸地气柱不应对未启用的叶面积指数产生灵敏度。
 def test_facet_bare_column_jacobian_ignores_inactive_canopy_lai():
     # A sub-threshold height selects bare soil for any foliage input. A large
     # value in the unused LAI slot must not overflow a float32 canopy tangent.

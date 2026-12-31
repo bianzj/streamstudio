@@ -1,17 +1,16 @@
 // ==========================================================================
-// 文件：main.cpp
+// 文件：scene_main.cpp
 // 功能：三维模式的命令行入口：解析命令行、分派模式，并按固定顺序驱动 Engine 的生命周期。
 // 主要模块/步骤：
 //   1. 退出码约定与 printUsage（匿名命名空间）
-//   2. main 步骤 1：Windows 下关闭崩溃/中止对话框（本程序是无交互的后台 worker）
-//   3. main 步骤 2：模式分派——扩展模式（ExtensionRegistry）、--list-devices、内置模式
-//   4. main 步骤 3：校验模式名与工程路径（--builtin-example 仅 Voxel/Raytracing 模式）
-//   5. main 步骤 4：Engine.input → create → run → destroy，各阶段异常映射为不同退出码
+//   2. runScene 在 Windows 下关闭后台进程的崩溃和中止对话框
+//   3. 优先处理扩展模式和 --list-devices，再解析内置模式与运行选项
+//   4. 校验工程路径；内置示例仅供非原生 CPU 的体元和光线追踪路径使用
+//   5. 每次尝试创建独立 Engine，依次 input → create → run；仅创建成功后调用 destroy
 // 命令行：stream-engine <eVoxelEB|eFacetEB|eFacetRT|eVoxelRT|eRaytracing> <project.json> [output.json]
 // 数据流：server.mjs 以子进程启动本程序 → 读取 project.json → 引擎计算 → 写 output.json（输出路径可选）。
-// 退出码：0 成功；1 运行失败；2 FacetEB 有未收敛节点（结果保留）；3 资源创建失败；4 初始化失败；
-//         5 设备查询失败；64 用法错误（与 server.mjs 的 ENGINE_EXIT 一致）。
-// 与其他文件：engine.h（Engine）、base/extension.h（扩展模式注册）、base/appsetting.cpp（--list-devices）。
+// 退出码：0 成功；1 运行失败；2 未收敛但保留结果；3 资源创建失败或面元能量审计不一致；
+//         4 初始化失败；5 设备查询失败；6 能量收敛策略中止；64 用法错误。
 // ==========================================================================
 
 
@@ -59,6 +58,7 @@ namespace {
 //   64 usage error (EX_USAGE).  The server reads the same values from the generated JS module.
 constexpr int kExitUsage = stream_engine::protocol::kExitUsage;
 
+// 将协议模式名转成三维 Engine 使用的旧式名称；不认识的名称留给后续校验。
 std::string canonicalMode(std::string mode)
 {
     const auto legacy = stream_engine::protocol::legacySolverMode(mode);
@@ -66,6 +66,7 @@ std::string canonicalMode(std::string mode)
     return mode;
 }
 
+// 设置进程级后端环境变量；非面元的原生 CPU 由 Engine 直接选择，不走 Vulkan 环境配置。
 void applyBackend(stream_engine::Backend backend, bool facetMode)
 {
     using stream_engine::Backend;
@@ -114,6 +115,7 @@ const char* stream_engine::sceneModes()
     return modes.c_str();
 }
 
+// 向能力 JSON 追加体元与光线追踪原生 CPU 路径支持的场景、投影和输出约束。
 void stream_engine::writeSceneCapabilities(std::ostream& output)
 {
     output << R"json(,"nativeCpuSolvers":["voxelrt","voxeleb","raytracing"],)json"
@@ -121,8 +123,7 @@ void stream_engine::writeSceneCapabilities(std::ostream& output)
             R"json("voxelrtCpu":{"multipleViews":true,"multipleSamples":true,"projection":"parallel","material":"flat soil (Lambertian or Hapke) and turbid vegetation","canopyTransport":["LIDF","Kuusk","multiple scattering"],"atmosphereLut":true,"experimentalObjectOption":"configuration.control.voxelCpuExperimentalOpaqueObjects","spectrum":"optical, reflected solar MWIR and thermal","output":"GeoTIFF","radiationSolver":"traditional"},)json"
             R"json("voxelebCpu":{"multipleViews":true,"multipleSamples":true,"projection":"parallel","material":"flat soil (Lambertian or Hapke) and turbid vegetation","photosynthesisModel":["collatz","md12"],"canopyProcessOutput":true,"soilTemperatureMethods":[0,1,2],"soilInertiaHistory":["truncated","full"],"atmosphereLut":true,"atmosphericExchange":"neutral or MOST","fluid":{"model":"D3Q19 BGK","domain":"flat bare soil","resolvedAirTemperature":true,"localWindResistance":"optional with fluid.enabled","output":["wind GeoTIFF","air-temperature GeoTIFF"]},"spectrum":"optical from 400 nm, reflected solar MWIR and thermal","output":"GeoTIFF and soil balance diagnostics","radiationSolver":"traditional"})json";
 }
-// 函数：main。输入：argv[1]=模式，argv[2]=工程 JSON 路径，argv[3]=可选输出路径。
-// 返回：见文件头的退出码约定。
+// 分派场景命令；内置求解器接收模式、工程、可选输出路径与运行选项，失败时按后端策略决定是否从头重试。
 int stream_engine::runScene(int argc, char **argv) {
 
 #ifdef _WIN32
@@ -153,7 +154,7 @@ int stream_engine::runScene(int argc, char **argv) {
 
     // 步骤 2：确定运行模式并先处理扩展模式、空参数与设备查询。
     std::string mode = argc > 1 ? argv[1] : "";
-    // Out-of-tree extension modes (none in the core build; see src/base/extension.h).
+    // 由 CMake 生成的注册入口填充外部扩展；未配置扩展时此表为空。
     histream::ExtensionRegistry extensions;
     histream::registerExtensions(extensions);
     if (mode.empty()) {

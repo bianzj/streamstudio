@@ -13,6 +13,7 @@ import pytest
 from streamjax.geometry.leaf_angle import leaf_angle, voxel_diffuse_projection, voxel_leaf_metadata, voxel_projection
 
 
+# 编译原生叶倾角投影参照。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     shared = Path(__file__).resolve().parents[4] / "models/engine/shared"
@@ -44,6 +45,7 @@ def native(tmp_path_factory):
     vector = np.ctypeslib.ndpointer(dtype=np.float32, ndim=1, flags="C_CONTIGUOUS")
     compare.argtypes = [ctypes.c_int,vector,vector]
     compare.restype = None
+    # 读取原生叶倾角结果并统一浮点精度。
     def run(p, structure):
         out = np.empty(49, dtype=np.float32)
         compare(structure,np.ascontiguousarray(p,dtype=np.float32),out)
@@ -51,6 +53,7 @@ def native(tmp_path_factory):
     return run
 
 
+# 组合叶倾角分布、投影系数和方向采样。
 def geometry(p, structure):
     a,b,g,sun,view = p
     leaf = voxel_leaf_metadata(a,b,g,structure_type=structure)
@@ -59,6 +62,7 @@ def geometry(p, structure):
     return jnp.r_[leaf.constant_g,leaf.lidf_valid,leaf.lidf,leaf.diffuse_g,jnp.stack(polar)]
 
 
+# 核查投影频率、方向表及其参数灵敏度。
 def test_projection_frequencies_tables_and_derivatives(native):
     with jax.experimental.enable_x64():
         run = jax.jit(geometry)

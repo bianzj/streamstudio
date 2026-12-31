@@ -42,10 +42,13 @@ class ProjectJson;
 class FileIO {
 
 public:
+    // 创建项目读写对象，工程文件由显式读取入口打开。
     FileIO(){};
 
     // 读取工程 XML 并填充对应模式的 *Xml 成员；path 为空时使用内置示例工程。成功返回 true。
     bool readXml(std::string path, Mode mode);
+    // 三维原生 XML 共用的单位入口；仅当旧百分数已改写为体积分数时返回 true。
+    static bool importSoilMoistureXml(TiXmlElement& root);
     // 将已加载的工程配置写入相应模式的 *Xml 成员。
     bool readJson(const ProjectJson& project, Mode mode);
 
@@ -106,7 +109,7 @@ public:
     float SAA;
     std::string m_inputDirectory;
 
-    // 输出缓存：影像与统计量（由引擎在计算过程中填写，用途待核对）。
+    // 保留的影像与均值容器；当前引擎 C++ 路径未读写这些成员，与着色器同名缓冲无关。
     std::vector<float> outImage1;
     std::vector<std::vector<float>> outImage;
     std::vector<std::vector<float>> outImage_orth;

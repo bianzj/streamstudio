@@ -44,6 +44,7 @@ for (const folder of ['positions', 'meteorology']) mkdirSync(join(exampleRoot, f
 // 光谱/热/材质/冠层名称）。
 const SCENE = 100
 const LAYOUT = 'assets/obj-library/large_scene/realistic_forest_100m'
+// 为 OBJ 分组绑定光谱、热状态、材料和冠层标识，供不同树种共用。
 const mesh = (name, spectralName, thermalName, materialName, canopyName) => ({ name, spectralName, thermalName, materialName, canopyName })
 // Shared library models (not copied): the server resolves assets/ paths against Stream Studio's resources.
 // The jacaranda uses its compact copy (tools/compact-obj.mjs) so it fits the 15 MiB packaging limit.

@@ -1,3 +1,5 @@
+// 像元能量平衡调度：逐时次推进四组分或城市热状态，汇总过境温度、通量、收敛诊断和同化接口。
+
 #include "pixeleb.h"
 
 #include "pixelebio.h"
@@ -17,6 +19,7 @@
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/soil_emissivity.h"
 #include "../shared/imaging/physics/spa.h"
+#include "../shared/physics/physical_flow.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +34,7 @@
 #endif
 
 namespace stream {
+// 以 DEM 减去强迫位势换算的海拔（m）；未启用订正或高程无效时不偏移。
 static double elevationShift(const PixelEbScene& scene, const PixelEbForcing& forcing, size_t pixel, double dem)
 {
     if (!forcing.elevationCorrection || !std::isfinite(dem)) return 0.0;
@@ -39,6 +43,7 @@ static double elevationShift(const PixelEbScene& scene, const PixelEbForcing& fo
     return std::isfinite(orography) ? dem - orography : 0.0;
 }
 
+// 对指定时刻的 2 m 气温做时空插值，并应用与能量求解相同的高程订正。
 double pixelEbAirTemperature(const PixelEbScene& scene, const PixelEbForcing& forcing, size_t pixel, double dem, double time)
 {
     const PixelForcing weather(*forcing.source, scene.latitude[pixel], scene.longitude[pixel], elevationShift(scene, forcing, pixel, dem));
@@ -56,6 +61,7 @@ using image::progress;
 
 constexpr int kBaseFluxBands = 18;
 
+// 检查六项气象输入是否均为有限值，不在此处做物理范围裁剪。
 bool validForcing(const Forcing& f)
 {
     return std::isfinite(f.ta) && std::isfinite(f.ea) && std::isfinite(f.p) && std::isfinite(f.wind) &&
@@ -75,6 +81,7 @@ struct EbRun {
     bool lit = false;
 };
 
+// 首节点按一小时推进，此后使用相邻节点的实际间隔（秒）。
 double nodeDuration(const std::vector<double>& nodes, size_t node)
 {
     return node == 0 ? 3600.0 : nodes[node] - nodes[node - 1];
@@ -84,6 +91,7 @@ double nodeDuration(const std::vector<double>& nodes, size_t node)
 // shared across the scene. Only the chosen soil method's history or profile is stored per pixel.
 class PixelMarchState {
 public:
+    // 按土壤方法规划跨节点缓存；单节点无需保存预热状态。
     PixelMarchState(size_t pixels, SoilHeatMethod method, const std::vector<double>& nodes)
         : method_(method)
     {
@@ -105,9 +113,12 @@ public:
         active_.resize(pixels);
     }
 
+    // 判断像元是否有可供下一节点恢复的热状态。
     bool active(size_t pixel) const { return active_[pixel] != 0; }
+    // 清除活动标志，使后续推进不再读取该像元的旧状态。
     void retire(size_t pixel) { active_[pixel] = 0; }
 
+    // 写入组分温度和反馈量，按方法保留两份表温历史或一份共享土柱。
     void store(size_t pixel, const EnergyState& state)
     {
         auto* values = values_.data() + pixel * stride();
@@ -128,6 +139,7 @@ public:
         active_[pixel] = 1;
     }
 
+    // 依照上一节点的间隔表或共享土柱恢复当前像元的初始状态。
     EnergyState load(size_t pixel, size_t previousNode) const
     {
         const auto* values = values_.data() + pixel * stride();
@@ -142,6 +154,7 @@ public:
             state.soilSunState.profile.assign(values + 6, values + 6 + soilSize_);
             state.soilShadeState.profile = state.soilSunState.profile;
         } else if (method_ == SoilHeatMethod::Surface) {
+            // 按历史间隔数加一恢复表温样本，忽略槽中未使用的空间。
             const auto loadHistory = [&](const double* slot, SoilThermalState& soil) {
                 soil.intervals = intervals_[previousNode];
                 soil.history.assign(slot, slot + soil.intervals.size() + 1);
@@ -153,6 +166,7 @@ public:
     }
 
 private:
+    // 计算单像元所占的 double 数，与状态读写采用相同的土壤布局。
     size_t stride() const { return method_ == SoilHeatMethod::Depth ? 6 + soilSize_ : 4 + 2 * soilSize_; }
 
     SoilHeatMethod method_;
@@ -172,6 +186,7 @@ struct ShortwaveJob {
 
 class PixelEbSolve {
 public:
+    // 借用场景输入，初始值统计的最后一小时不超过强迫窗口或起始日的末端。
     explicit PixelEbSolve(const PixelEbInputs& inputs)
         : inputs_(inputs),
           initialLastHour_(std::min<int64_t>(inputs.forcing.marchStartHour + 23, inputs.forcing.source->lastHour()))
@@ -229,6 +244,7 @@ private:
     mutable std::atomic<long long> stl4Invalid_{0};
 };
 
+// 仅固定温度土柱需要深层温度；优先显式设置，其次取有效的起转时刻 stl4。
 double PixelEbSolve::deepSoilTemperature(const PixelForcing& forcing) const
 {
     const auto& config = inputs_.scene.config;
@@ -243,7 +259,7 @@ double PixelEbSolve::deepSoilTemperature(const PixelForcing& forcing) const
     return std::numeric_limits<double>::quiet_NaN();
 }
 
-// 作用：构造某像元的 PixelForcing（强迫的空间双线性、时间线性插值）。有 z 且给出 DEM 时，
+// 作用：构造某像元的 PixelForcing（空间权重由网格或站点源提供，时间插值按变量类型处理）。有 z 且给出 DEM 时，
 // 高程差 shift = DEM − 强迫网格海拔（orography = z / g），用于气温与气压的高程订正；
 // 同时传入坡面（单一坡 / DEM 面元）的坡度、坡向与直射/散射分配比例。统计锥复合地形不经这里倾斜（见 solveNode 的 cone 分支）。
 PixelForcing PixelEbSolve::pixelForcing(size_t pixel) const
@@ -254,6 +270,7 @@ PixelForcing PixelEbSolve::pixelForcing(size_t pixel) const
     const double latitude = scene.latitude[pixel];
     const double longitude = scene.longitude[pixel];
     const double shift = elevationShift(scene, inputs_.forcing, pixel, inputs_.dem[pixel]);
+    // 坡度和坡向共用此读取规则，未提供对应栅格时按零处理。
     const auto angle = [pixel](const std::vector<float>* field) {
         return field && !field->empty() ? (*field)[pixel] : 0.0;
     };
@@ -261,21 +278,21 @@ PixelForcing PixelEbSolve::pixelForcing(size_t pixel) const
                         scene.config.diffuseFraction);
 }
 
-// 作用：由地类参数、LAI、土壤含水量与 Vcmax 组装能量平衡输入 EnergySurface。
-// 土壤地类：宽带发射率按含水量在干端与饱和端之间插值，导热率/体积热容与土壤阻抗取自配置
-// （可选由含水量按 Johansen 公式给出）；冰雪地类设组分温度上限为融化点，多余能量记为融化热汇。
+// 逐像元叶片光谱键存在且非负时优先使用；缺失、越界或负值均回退到地类编码。
 int PixelEbSolve::pixelLeafKey(size_t pixel, int code) const
 {
     const auto* keys = inputs_.leafKeys;
     return keys && pixel < keys->size() && (*keys)[pixel] >= 0 ? (*keys)[pixel] : code;
 }
 
+// 有限的逐像元 Vcmax 优先，否则沿用地类设定。
 double PixelEbSolve::pixelVcmax(size_t pixel, double classValue) const
 {
     const auto* values = inputs_.vcmax;
     return values && pixel < values->size() && std::isfinite((*values)[pixel]) ? (*values)[pixel] : classValue;
 }
 
+// 读取逐像元冠层高度；缺失时返回 NaN，由地表构造阶段决定回退值。
 double PixelEbSolve::pixelHeight(size_t pixel) const
 {
     const auto* values = inputs_.canopyHeight;
@@ -283,14 +300,14 @@ double PixelEbSolve::pixelHeight(size_t pixel) const
                                                                               : std::numeric_limits<double>::quiet_NaN();
 }
 
+// 仅接受 (0.8, 1] 范围内的土壤发射率，其他值按未提供处理。
 double PixelEbSolve::pixelSoilEmissivity(size_t pixel) const
 {
-    const auto* values = inputs_.soilEmissivity;
-    if (!values || pixel >= values->size()) return std::numeric_limits<double>::quiet_NaN();
-    const double value = (*values)[pixel];
-    return std::isfinite(value) && value > 0.8 && value <= 1.0 ? value : std::numeric_limits<double>::quiet_NaN();
+    return pixelSoilDryAt(inputs_.soilEmissivity, pixel);
 }
 
+// 将地类、叶面积、土壤含水量和逐像元覆盖值组装成节点求解的地表参数。
+// 土壤发射率随含水量变化；地类若已指定热参数或阻抗，则对应的运行配置不再覆盖。
 EnergySurface PixelEbSolve::buildSurface(size_t pixel, const ClassParameters& entry, double leafArea, double moisture, double vcmax,
                                          double deepTemperature) const
 {
@@ -412,6 +429,7 @@ const std::vector<float>& PixelEbSolve::groundBins(const ClassParameters& entry,
         : inputs_.spectra.soil[moistureStep(static_cast<float>(moisture))];
 }
 
+// 按叶片键查找分组反射率与透射率，为短波吸收提供成对光谱。
 void PixelEbSolve::leafBins(int code, const std::vector<float>*& rho, const std::vector<float>*& tau) const
 {
     const auto& leafReflectance = inputs_.spectra.leafReflectance;
@@ -492,6 +510,7 @@ bool PixelEbSolve::solveNode(size_t pixel, size_t node, const EnergySurface& sur
                        });
 }
 
+// 准备四组分节点的强迫和辐射输入，按选定路径即时求短波或生成 GPU 作业。
 template <class Solve>
 bool PixelEbSolve::prepareNode(size_t pixel, size_t node, const EnergySurface& surface, const OpticalSpectra& spectra,
                                const PixelForcing& forcing, EbRun& run, const CanopyStructure* structure,
@@ -685,6 +704,7 @@ bool PixelEbSolve::solveUrbanNode(size_t pixel, size_t node, const EnergySurface
                             });
 }
 
+// 为城市场景准备当前节点的气象、受光条件和八组分能量输入。
 template <class Solve>
 bool PixelEbSolve::prepareUrbanNode(size_t pixel, size_t node, const UrbanEnergySetup& setup, const std::vector<float>& rho,
                                     const std::vector<float>& tau, const PixelForcing& forcing, double& diffuse, Solve&& solve) const
@@ -708,10 +728,10 @@ bool PixelEbSolve::prepareUrbanNode(size_t pixel, size_t node, const UrbanEnergy
     fraction = std::clamp(fraction, 0.0, 1.0);
     std::vector<double> beam(solar.size(), 0.0), sky(solar.size(), 0.0);
     if (meteo.shortwave > 0.0 && solar.directTotal > 0.0 && solar.diffuseTotal > 0.0)
-        for (size_t bin = 0; bin < solar.size(); ++bin) {
+        physical_flow::forBands(solar.size(), [&](size_t bin) {
             beam[bin] = meteo.shortwave * (1.0 - fraction) * solar.direct[bin] / solar.directTotal;
             sky[bin] = meteo.shortwave * fraction * solar.diffuse[bin] / solar.diffuseTotal;
-        }
+        });
     const UrbanShortwave shortwave = urbanShortwave(setup, beam, sky, solar.photon, rho, tau, sun.zenith, sun.azimuth, lit);
     diffuse = fraction;
     solve(meteo, shortwave, sun.zenith, sun.azimuth, lit, nodeDuration(nodes, node));
@@ -753,6 +773,7 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
     const ConeShape* cone = inputs_.coneShapes && code >= 0 && code < 256 ? (*inputs_.coneShapes)[code] : nullptr;
     const CanopyStructure* coneStructure = cone && inputs_.structures && code >= 0 && code < 256
         ? &(*inputs_.structures)[code] : nullptr;
+    // 为当前叶面积选取地类冠层结构并生成节点；无可用结构时保留空指针。
     const auto resolveStructure = [&](double area, const CanopyStructure*& outStructure, CanopyNodes& outNodes) {
         outStructure = nullptr;
         if (inputs_.structures && area > 0.0 && code >= 0 && code < 256 && (*inputs_.structures)[code].structured()) {
@@ -773,15 +794,16 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
     EnergyState state = initialState(forcing, surface.temperatureCap);
     EbRun run;
     const size_t nodeCount = inputs_.forcing.nodes.size();
-    for (size_t node = 0; node < nodeCount; ++node) {
+    const bool reachedOverpass = physical_flow::forEnergyNodes(0, static_cast<int>(nodeCount), [&](size_t node) {
         if (solveNode(pixel, node, surface, spectra, forcing, state, run, node + 1 == nodeCount,
                       structure, structure ? &structureNodes : nullptr, cone, coneStructure, cone ? rowTable : nullptr))
-            continue;
+            return true;
         if (node + 1 == nodeCount) return false;
         // A11-1（2026-12-14）：与正向推进相同，起转时次输入无效时跳过（保持状态），不放弃该像元。
         holdEnergyNode(surface, nodeDuration(inputs_.forcing.nodes, node), state);
-    }
-    if (!run.result.valid) return false;
+        return true;
+    });
+    if (!reachedOverpass || !run.result.valid) return false;
     const bool leaves = leafArea > 0.0;
     const double nan = std::numeric_limits<double>::quiet_NaN();
     outcome.temperatures = {state.soilSunlit, state.soilShaded, leaves ? state.leafSunlit : nan, leaves ? state.leafShaded : nan};
@@ -797,6 +819,7 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
     // 过境节点导数 dT/d[moisture, Vcmax, LAI] 由同一单节点从 run.before 出发的中心差分求得（热历史冻结口径与均质隐式导数一致）。
     if (structure || cone) {
         const int size = leaves ? 4 : 2;
+        // 限制含水量和叶面积的扰动范围后，试算过境节点的四组分温度。
         const auto evalOverpass = [&](double m, double v, double l, std::array<double, 4>& temps) -> bool {
             const double cm = std::clamp(m, 0.0, 1.0);
             const double cl = std::clamp(l, 0.0, kMaxLai);
@@ -818,6 +841,7 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
                 if (!std::isfinite(temps[k])) return false;
             return true;
         };
+        // 用上下扰动点的温度差构建雅可比的一列，任一试算失败即返回 false。
         const auto diffColumn = [&](int c, double baseVal, double loVal, double hiVal, auto&& evalAt) -> bool {
             if (!(hiVal > loVal)) return true;
             std::array<double, 4> tHi{}, tLo{};
@@ -835,7 +859,7 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
             }
             return true;
         };
-        // 列 0：土壤含水量（步长对齐 BSM 查表步长 1/kMoistureSteps = 0.01，避免跨半步时土壤反照率斜率跳变）
+        // 列 0：土壤体积含水量（步长对齐 BSM 查表步长 1/kMoistureSteps m³/m³，避免跨半步时反照率斜率跳变）
         {
             const double hm = 1.0 / kMoistureSteps;
             const double lo = std::max(0.0, moisture - hm), hi = std::min(1.0, moisture + hm);
@@ -946,6 +970,7 @@ bool PixelEbSolve::solveAtControls(size_t pixel, const EbControls& controls, EbO
     return true;
 }
 
+// 逐节点推进全场，汇总收敛状态并把过境结果写回组分栅格和诊断产品。
 PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& components, PixelEnergyGpu* gpu)
 {
     const auto& [config, classes, grid, type, latitude, longitude, startRow, endRow, startColumn, endColumn] = inputs_.scene;
@@ -1312,7 +1337,8 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
     };
     // 城市像元过境时刻的产品与计数（CPU 与 GPU 共用）。
     const auto finishUrban = [&](size_t pixel, float leafArea, const UrbanEnergyResult& urbanResult, double diffuseUsed,
-                                 const UrbanEnergyState& urbanState, long long& failed, long long& solved, long long& converged) {
+                                 const UrbanEnergyState& urbanState, long long& failed, long long& solved, long long& converged,
+                                 int row, double streetCap, long long& capped, long long& melted) {
         if (std::isfinite(diffuseUsed)) outputs.diffuseFraction[pixel] = static_cast<float>(diffuseUsed);
         if (!urbanResult.valid) { ++failed; return; }
         const auto& t = urbanState.temperatures;
@@ -1329,6 +1355,16 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
             urbanResult.stabilityResidual < 1e-3 ? 1.0 : 0.0, urbanResult.residual, urbanResult.stabilityResidual, 0.0,
             urbanResult.gustResidual, urbanResult.airDensity, urbanResult.roughness, urbanResult.displacement, 0.0, 0.0,
             std::numeric_limits<double>::quiet_NaN()};
+        if (iceInScene && streetCap > 0.0) {
+            ++capped;
+            fluxes[kBaseFluxBands] = urbanResult.meltFlux;
+            if (urbanResult.meltFlux > 0.0) {
+                ++melted;
+                // GPU 回读按记录而非按行并行，同一行可能由多个线程处理。
+                #pragma omp atomic
+                rowIceMelt[row] += urbanResult.meltFlux;
+            }
+        }
         for (int k = 0; k < kFluxBands; ++k) outputs.fluxes[k][pixel] = static_cast<float>(fluxes[k]);
         ++solved;
         if (urbanResult.converged) ++converged;
@@ -1336,6 +1372,7 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
     progress(10, "能量平衡求解");
     using stream_engine::EnergyConvergence;
     double loopSeconds = 0.0, gpuSeconds = 0.0;  // 计时：逐像元循环（GPU 时为准备与打包）、GPU 求解（含提交与产品写出）
+    // 与 forEnergyNodes 相同的半开区间；MSVC OpenMP 不允许对 lambda 捕获的跨时次计数器做 reduction。
     for (size_t node = 0; node < nodes.size(); ++node) {
         const auto loopStarted = std::chrono::steady_clock::now();
         const bool finalNode = node + 1 == nodes.size();
@@ -1379,6 +1416,7 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                     const UrbanSpec* urbanSpec = !water && inputs_.urbanSpecs && urbanCode >= 0 && urbanCode < 256
                         ? (*inputs_.urbanSpecs)[urbanCode] : nullptr;
                     const int gpuSlot = gpuSlotOf.empty() ? -1 : gpuSlotOf[marchPixel];
+                    // 按城市、GPU 槽或 CPU 状态缓存所在位置查询像元是否仍在推进。
                     const auto active = [&] {
                         if (urbanSpec) return static_cast<bool>(urbanStates[marchPixel]);
                         return gpuSlot >= 0 ? gpuSlots[static_cast<size_t>(gpuSlot)].active : march.active(marchPixel);
@@ -1469,7 +1507,7 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                         if (node == 0 || !urbanState) {
                             urbanState = std::make_unique<UrbanEnergyState>();
                             initializeUrbanState(*urbanState, setup, initialState(forcing, 0.0).soilSunlit, config.soilHeatMethod,
-                                                 surface.ground.bottomTemperature);
+                                                 surface.ground.bottomTemperature, surface.temperatureCap);
                         }
                         if (urbanGpu) {
                             double diffuseUsed = std::numeric_limits<double>::quiet_NaN();
@@ -1513,7 +1551,8 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                         if (!urbanResult.converged) ++failedUnits;
                         if (finalNode) ++ebUrban;
                         if (!finalNode) continue;
-                        finishUrban(pixel, leafArea, urbanResult, diffuseUsed, *urbanState, ebFailed, ebPixels, ebConverged);
+                        finishUrban(pixel, leafArea, urbanResult, diffuseUsed, *urbanState, ebFailed, ebPixels, ebConverged,
+                                    row, surface.temperatureCap, iceCappedPixels, iceMeltPixels);
                         continue;
                     }
                     EbRun run;
@@ -1702,22 +1741,29 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                 shared[21] = static_cast<float>(cells);
                 shared[22] = finalNode ? 1.0f : 0.0f;
                 shared[23] = inputs_.spectra.solar.size() > 0 ? 1.0f : 0.0f;
-                gpu->runMeteo();
             }
-            if (gpuShortwave) gpu->prepare();
-            if (shadow) shadow->captureFour(*gpu, gpuSlots.size());
-            gpu->step(dt, gpuIntervals);
-            if (shadow) {
-                ShadowStatistics reference;
-                const ShadowStatistics s = shadow->compareFour(*gpu, dt, gpuIntervals, &reference);
-                log("影子校验（单节点，时次 " + std::to_string(node + 1) + "）：" + s.describe() + (s.accepted() ? "" : "（本时次超出验收线）") +
-                    "；参照（CPU double 对气温 1 个 float ulp 扰动的自身差异）：" + reference.describe());
-                shadowTotal.merge(s);
-                shadowReference.merge(reference);
-            }
-            pxd::PxeIntervals next{};
-            pxd::pxe_advanceIntervals(gpuIntervals, dt, next);
-            gpuIntervals = next;
+            physical_flow::runEnergyStep(
+                [&] {
+                    // 关闭前置核时，逐像元循环已由 CPU 准备好对应输入。
+                    if (gpuMeteo) gpu->runMeteo();
+                    if (gpuShortwave) gpu->prepare();
+                    if (shadow) shadow->captureFour(*gpu, gpuSlots.size());
+                },
+                [&] { gpu->step(dt, gpuIntervals); },
+                [&] {
+                    if (shadow) {
+                        ShadowStatistics reference;
+                        const ShadowStatistics s = shadow->compareFour(*gpu, dt, gpuIntervals, &reference);
+                        log("影子校验（单节点，时次 " + std::to_string(node + 1) + "）：" + s.describe() + (s.accepted() ? "" : "（本时次超出验收线）") +
+                            "；参照（CPU double 对气温 1 个 float ulp 扰动的自身差异）：" + reference.describe());
+                        shadowTotal.merge(s);
+                        shadowReference.merge(reference);
+                    }
+                    // 各槽热历史由求解核更新；两遍都结束后再推进主机共用间隔表。
+                    pxd::PxeIntervals next{};
+                    pxd::pxe_advanceIntervals(gpuIntervals, dt, next);
+                    gpuIntervals = next;
+                });
             if (gpuMeteo) {
                 // GPU 气象前置的结果。起转时次：是否求解取求解核的诊断标志（256 = 未求解，在主机缓存内存里，CPU 读得快）；
                 // “仍在行进”留在 GPU 上（起转时次 CPU 不需要）。过境时次才把输出从显存整体拷回：仍在行进、漫射诊断，
@@ -1785,7 +1831,7 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                 log("影子校验（单节点，城市，时次 " + std::to_string(node + 1) + "）：" + s.describe() + (s.accepted() ? "" : "（本时次超出验收线）"));
                 shadowTotal.merge(s);
             }
-            #pragma omp parallel for schedule(dynamic, 16) reduction(+:totalUnits, failedUnits, ebUrban, ebFailed, ebPixels, ebConverged)
+            #pragma omp parallel for schedule(dynamic, 16) reduction(+:totalUnits, failedUnits, ebUrban, ebFailed, ebPixels, ebConverged, iceCappedPixels, iceMeltPixels)
             for (long long r = 0; r < static_cast<long long>(records); ++r) {
                 const UrbanRecord& item = urbanRecords[static_cast<size_t>(r)];
                 pxd::PxeUrbanState solved{};
@@ -1801,27 +1847,25 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
                 if (!result.converged) ++failedUnits;
                 if (!finalNode) continue;
                 ++ebUrban;
-                finishUrban(item.pixel, item.leafArea, result, item.diffuse, state, ebFailed, ebPixels, ebConverged);
+                finishUrban(item.pixel, item.leafArea, result, item.diffuse, state, ebFailed, ebPixels, ebConverged,
+                            item.row, item.surface.temperatureCap, iceCappedPixels, iceMeltPixels);
             }
             urbanGpuPixels = std::max(urbanGpuPixels, static_cast<long long>(records));
         }
         gpuSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - gpuStarted).count();
-        auto status = stream_engine::classifyEnergyConvergence(failedUnits, totalUnits, config.maxUnconvergedFraction);
-        // 2026-12-01 健壮优先：未收敛比例超过阈值不再中止整次运行（原为 Aborted → 提前返回、无任何产品）。
-        // 降为 Warning：照常输出（未收敛像元沿用最优迭代结果，eb_fluxes 第 6 波段标出），在日志、scene_summary.json 的
-        // warnings 与 convergenceStatus=warning 里标注“结果可疑”，退出码为收敛警告码。
-        // Robust-first: an excess of unconverged units marks the node as suspect instead of aborting the run.
-        if (status == EnergyConvergence::Aborted) {
+        // 与 FacetEB、VoxelEB 共用节点判定；超过上限仍提交最优解，过境无结果另行警告。
+        const auto decision = stream_engine::classifyEnergyConvergenceRobust(failedUnits, totalUnits, config.maxUnconvergedFraction);
+        auto status = decision.status;
+        if (decision.exceededMaximum) {
             addRunWarning("能量平衡第 " + std::to_string(node + 1) + " 个时次未收敛像元 " + std::to_string(failedUnits) + "/" + std::to_string(totalUnits) +
                           " 超过阈值 " + format(config.maxUnconvergedFraction * 100.0, 1) + "%，该时次结果可疑，已标注并继续运行");
-            status = EnergyConvergence::Warning;
         }
         if (finalNode && ebPixels == 0 && ebWaterPixels == 0) {
             addRunWarning("能量平衡在过境时刻没有产生有效温度像元（无有效气象强迫 " + std::to_string(ebNoForcing) +
                           " 个，求解失败 " + std::to_string(ebFailed) + " 个）");
             status = EnergyConvergence::Warning;
         }
-        outputs.convergenceNodes.push_back({nodes[node], failedUnits, totalUnits, status});
+        outputs.convergenceNodes.push_back({nodes[node], failedUnits, totalUnits, status, decision.exceededMaximum});
         logPixelEbConvergence(node, outputs.convergenceNodes.back(), config.maxUnconvergedFraction);
         if (status == EnergyConvergence::Warning) outputs.convergenceStatus = status;
     }
@@ -1878,10 +1922,11 @@ PixelEbProducts PixelEbSolve::solveScene(std::array<std::vector<float>, 4>& comp
 
 }  // namespace
 
+// 选择能量后端；GPU 中途失败时丢弃部分结果并全场重算，影子对照不替换原解。
 PixelEbProducts runPixelEb(const PixelEbInputs& inputs, std::array<std::vector<float>, 4>& components)
 {
-    // 2026-12-12 像元 EB 的 GPU 版本（单精度）。auto：场景够大（CPU 预估 > 1.5 s：每像元时次约 51 µs 单线程，按线程数折算）
-    // 才用 GPU（设备初始化与首次驱动编译摊不开）；gpu：总是尝试。设备不可用 / 中途失败：整次改用 CPU 重算并标注（健壮优先）。
+    // 土壤历史可装入 GPU 状态时，gpu 模式直接尝试；auto 还要求预计 CPU 用时 ≥ 1.5 s，
+    // 以摊销设备初始化与首次驱动编译。估算按单线程每像元时次约 51 µs，再按线程数折算。
     std::string fallback;
     std::unique_ptr<PixelEnergyGpu> gpu;
     const bool explicitGpu = inputs.energyBackend == 2;
@@ -1947,6 +1992,7 @@ PixelEbProducts runPixelEb(const PixelEbInputs& inputs, std::array<std::vector<f
         if (!s.accepted() || maskMismatch > 0) addRunWarning("能量平衡 GPU 影子校验（累积）超出验收线：" + text);
     }
     if (inputs.scene.config.assimilation.enabled() && products.convergenceStatus != stream_engine::EnergyConvergence::Aborted) {
+        // 按值持有求解器，保证返回产品后的同化回调仍能重算指定像元。
         products.solver = [solver](size_t pixel, const EbControls& controls, EbOutcome& outcome) {
             return solver->solveAtControls(pixel, controls, outcome);
         };

@@ -34,6 +34,7 @@ def lumped_body(capacity, conductance, air_conductance, power, start, stop, prev
                            previous_seconds)
 
 
+# 同时给出集中热容体的导热、空气散热、储热和能量差额。
 def _lumped_body_fe(capacity, conductance, air_conductance, power, start, stop, previous_k, skin_k, air_k, dt, previous_seconds):
     overlap = jnp.maximum(0.0, jnp.minimum(previous_seconds + dt, stop) - jnp.maximum(previous_seconds, start))
     p = power * overlap / dt

@@ -28,7 +28,8 @@
 //   - 世界坐标系 y 轴向上（upWorld = (0,1,0)）；切线空间法线为 +z，CosThetaTangent = |v.z|；
 //   - CoefficientOfBSDF/SampleBSDF 返回 ±1/π：符号随机，+ 表示反射分支、- 表示透射分支，
 //     各占 50%（见 ../bsdf.glsl）；
-//   - 辐亮度的物理单位由 Planck 与光照输入决定（待核对）。
+//   - 辐亮度沿用本示例的 Planck 与光照输入约定，不作额外单位换算。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460
@@ -283,8 +284,8 @@ bool DirectLighting(vec3 position, vec3 woWorld, ShadeState sstate, int kDepth)
       }
     }
 
-    // 第二次采样（scatter）：只有第一次采样 pdf 非零时才进行。注意下面循环用 waveSets[kBand]
-    // 而非 sensorWaveInds[kBand].value 取波长（与上面 emitter 循环不一致，疑似遗漏，待核对）。
+    // 第二次采样（scatter）：只有第一次采样 pdf 非零时才进行。这里直接取 waveSets[kBand]，
+    // 不经 emitter 循环使用的 sensorWaveInds 重映射；非恒等映射时两处可能读到不同波长。
     if(emitterPr != 0.0)
     {
       SampleBSDF(prd.seed, scatterWi, scatterBsdf0, scatterPr);
@@ -529,8 +530,8 @@ void main()
   }
 
   // 步骤 2：多次采样累加。只有某次采样存在 Radiance > EPSION 的波段才计为有效采样，
-  //   平均时除以有效采样数 validNum（没射中场景的采样不稀释结果；
-  //   若 validNum == 0 会除以 0，得到 NaN/Inf，待核对）。
+  //   各波段仅累加超过阈值的值，但计算平均时共用有效样本数 validNum。
+  //   若所有样本均无效，下面仍会除以零，无法保证结果有限；Lambert 示例在此情形显式置零。
   int validNum = 0;
   for(int kSample = 0; kSample < settingxml.maxSample; kSample++)
   {

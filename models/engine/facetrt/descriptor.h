@@ -18,7 +18,9 @@ namespace facetrt_model {
 // 类：Descriptor —— 阶段式生命周期中的“描述符”阶段（仅维护 FacetrtIO::descriptorReady）。
 class Descriptor {
 public:
+    // 缓冲区阶段就绪后才允许进入管线阶段。
     bool createDescriptor(std::shared_ptr<FacetrtIO>& modelio);
+    // 只清除 descriptorReady，不改变上游状态。
     void destroy(std::shared_ptr<FacetrtIO>& modelio);
 };
 

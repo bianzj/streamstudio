@@ -51,11 +51,13 @@ inline std::uint64_t splitmix(std::uint64_t x)
     x = (x ^ (x >> 27U)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31U);
 }
+// 更新调用方随机状态，用高 53 位构造均匀样本。
 inline double uniform01(std::uint64_t& state)  // (0, 1)
 {
     state = splitmix(state);
     return (static_cast<double>(state >> 11U) + 0.5) * (1.0 / 9007199254740992.0);
 }
+// 通过两次均匀抽样做 Box–Muller 变换，返回标准正态样本。
 inline double gaussian(std::uint64_t& state)  // N(0, 1)
 {
     const double u1 = uniform01(state), u2 = uniform01(state);
@@ -74,8 +76,11 @@ public:
     // 地面高程（世界 y）：无地面或未命中时返回 fallback。
     virtual double groundHeight(double north, double east, double fallback) const = 0;
 
+    // 减去场景半宽与半长，将北、东、高映射为世界 X、Z、Y。
     Vector3 world(double north, double east, double up) const { return {north - 0.5 * sizeNorth(), up, east - 0.5 * sizeEast()}; }
+    // 将世界 X 坐标平移回工程北向坐标。
     double north(const Vector3& w) const { return w[0] + 0.5 * sizeNorth(); }
+    // 将世界 Z 坐标平移回工程东向坐标。
     double east(const Vector3& w) const { return w[2] + 0.5 * sizeEast(); }
 };
 
@@ -84,18 +89,27 @@ public:
     // 抛出异常：没有网格实例、实例引用了不存在的网格。errorPrefix 用于异常信息（如 "LiDAR"）。
     Scene(Input input, const char* errorPrefix);
 
+    // 查询全场景 BVH 内离射线原点最近的有效三角形交点。
     std::optional<TriangleHit> closestHit(const Ray& ray) const { return m_bvh->closestHit(ray); }
+    // 仅判断射线区间是否存在遮挡，无须返回最近交点。
     bool occluded(const Ray& ray) const { return m_bvh->occluded(ray); }
+    // 根据命中实例找到其引用的网格，用于材质查询。
     std::size_t meshOf(const TriangleHit& hit) const { return m_instances[hit.instance].mesh; }
     Vector3 normal(const TriangleHit& hit) const;  // 世界坐标几何法向（未翻转）
+    // 以地面专用 BVH 是否存在判断能否进行地面测高。
     bool hasGround() const override { return static_cast<bool>(m_groundBvh); }
     // 地面高程（世界 y）：自场景顶向下追踪地面网格；无地面或未命中时返回 fallback。
     double groundHeight(double north, double east, double fallback) const override;
 
+    // 返回场景在世界 X 轴上的跨度。
     double sizeNorth() const override { return m_sizeNorth; }
+    // 返回场景在世界 Z 轴上的跨度。
     double sizeEast() const override { return m_sizeEast; }
+    // 提供几何上界，供确定向下测高射线的起点。
     double top() const { return m_top; }
+    // 返回场景包围盒的竖向下界。
     double bottom() const { return m_bottom; }
+    // 返回场景水平中心的地面世界 Y 坐标。
     double centreGround() const override { return m_centreGround; }  // 场景中心地面高程
 
 private:

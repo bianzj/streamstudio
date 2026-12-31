@@ -20,7 +20,7 @@ import { noDataMatcher, readFloatTiff, writeFloatTiff } from '../float-tiff.mjs'
 import { aggregationOperator, colorUnits, engineBandMapping, isThermalBandNm, unitInfluence } from './observation.mjs'
 import { defaultResolveAsset, removeQuietly, runVoxelForward } from './engine.mjs'
 import { cholesky, choleskySolve } from './retrieval.mjs'
-import { SOIL_MOISTURE_BOUNDS } from './retrieval.mjs'
+import { SOIL_MOISTURE_BOUNDS, soilRetrievalInputs } from './retrieval.mjs'
 import { buildSupports, surrogateRetrieval } from './surrogate.mjs'
 
 const STEPS = { soil: 0.15, airTemperature: 1, wind: 0.2, vcmax: 0.2 }
@@ -35,6 +35,7 @@ export function readMeteo(path) {
   if (bad >= 0) throw new Error(`气象文件第 ${bad + 2} 行不是 7 列数字（t Ta ea p u Rin Rli）：${path}`)
   return { header: lines[0].trim(), rows }
 }
+// 将气温偏移和风速倍率施加到气象记录并写出试探文件。
 export function writeMeteo(path, meteo, { airTemperature = 0, windScale = 1 }) {
   const out = [String(meteo.rows.length), ...meteo.rows.map((r) => {
     const row = [...r]
@@ -102,9 +103,11 @@ export async function runEbRetrieval(options) {
     else warnings.push(`植被材质${vegMaterial ? ` ${vegMaterial}` : ''}没有可缩放的 Vcmax，能量平衡阶段不反演 Vcmax`)
   }
   const n = units.length
-  const soilSat = Math.min(SOIL_MOISTURE_BOUNDS.max, Number(options.soilSaturation) > 0.05 ? Number(options.soilSaturation) : SOIL_MOISTURE_BOUNDS.max)
+  const { soilMax: soilSat, supplied: soilInput } = soilRetrievalInputs(options)
+  // 按状态类型返回可行区间，土壤水分使用对数坐标。
   const bounds = (u) => ({ soil: [Math.log(SOIL_MOISTURE_BOUNDS.min), Math.log(soilSat)], airTemperature: [-8, 8], wind: [Math.log(0.25), Math.log(4)],
     vcmax: [Math.log(0.1), Math.log(10)] })[units[u].type]
+  // 将每个试探变量投影回各自的可行区间。
   const clamp = (x) => Float64Array.from(x, (v, u) => Math.max(bounds(u)[0], Math.min(bounds(u)[1], v)))
   log(`阶段 B-EB（VoxelEB 能量平衡）：节点 ${start}–${node}（过境 ${node}），状态 ${n}（土壤 ${soilUnitOfBase.size}${eb.forcing !== false ? '，ΔTa，风速' : ''}${units.some((x) => x.type === 'vcmax') ? '，Vcmax' : ''}）`)
 
@@ -137,11 +140,12 @@ export async function runEbRetrieval(options) {
     if (options.signal?.aborted) return { ok: false, aborted: true, reason: '已停止' }
     if (runs + scenes.length > maxRuns) return { ok: false, budget: true, reason: `达到正向运行上限 ${maxRuns}` }
     const N = grid.nx * grid.nz
-    const soilMoisture = new Float32Array(N).fill(Number(options.soilPriorMoisture) || 0.25)
+    const soilMoisture = new Float32Array(N).fill(soilInput)
     for (let k = 0; k < N; k += 1) {
       const u = soilUnitOfBase.get(soilOfColumn[k])
       if (u !== undefined) soilMoisture[k] = Math.exp(x[u])
     }
+    // 按状态类型查值，未参与反演的参数使用给定缺省值。
     const value = (type, fallback) => { const u = units.findIndex((x) => x.type === type); return u >= 0 ? x[u] : fallback }
     const airTemperature = value('airTemperature', 0), windScale = Math.exp(value('wind', 0)), vcmaxScale = Math.exp(value('vcmax', 0))
     const sim = new Float64Array(selectedRows?.length ?? m).fill(NaN)
@@ -157,6 +161,7 @@ export async function runEbRetrieval(options) {
         threads: options.threads,
         maxDeviceRetries: Number.isFinite(maxRuns) ? 0 : undefined,
         resolveAsset: options.resolveAsset, profile: options.profile,
+        // 为本次试探替换气象输入并更新能量参数。
         mutateProject: (project, dir) => {
           const file = join(dir, 'meteo.txt').replaceAll('\\', '/')
           writeMeteo(file, meteo, { airTemperature, windScale })
@@ -237,12 +242,14 @@ export async function runEbRetrieval(options) {
 
   const priorMean = Float64Array.from(units, (x) => x.prior)
   const priorVar = Float64Array.from(units, (x) => x.priorSd ** 2)
+  // 分别累计观测失配与先验约束的代价。
   const costOf = (x, y) => {
     let co = 0, cb = 0
     for (let i = 0; i < m; i += 1) co += w[i] * (y[i] - yObs[i]) ** 2
     for (let u = 0; u < n; u += 1) cb += (x[u] - priorMean[u]) ** 2 / priorVar[u]
     return { total: co + cb, observation: co, background: cb }
   }
+  // 把切线影像按足迹权重和亮温导数映射到观测行。
   const tangentRow = (o, ref, image, tangent) => {
     const row = o.op.rows[ref.k], offset = o.bandIndex[ref.tb] * image.width * image.height
     const imageNoData = noDataMatcher(image.noData, image.data), tangentNoData = noDataMatcher(tangent.noData, tangent.data)
@@ -263,12 +270,14 @@ export async function runEbRetrieval(options) {
   const sources = new Set()
   let jacobianFailed = new Set()
   const everFailed = new Set()
+  // 为每类变量选择差分步长，单独处理土壤水分。
   const fdStep = (u, v) => {
     if (units[u].type !== 'soil') return STEPS[units[u].type]
     // 土壤含水量在引擎里按 0.01 m³ m⁻³ 取 BSM 光谱行：步长至少跨 2 个量化级，否则发射率那部分导数忽有忽无。
     const theta = Math.exp(v)
     return Math.max(STEPS.soil, Math.log((theta + 0.02) / theta))
   }
+  // 构造观测雅可比并记录未能求导的变量。
   const jacobian = async (x, run, tag) => {
     jacobianFailed = new Set()
     const J = Array.from({ length: m }, () => new Float64Array(n))
@@ -278,6 +287,7 @@ export async function runEbRetrieval(options) {
         if (options.signal?.aborted) return { stop: 'stopped' }
         const owner = new Map()
         if (soil) for (const u of members) for (const k of influences[s][units[u].baseUnit]) owner.set(k, u)
+        // 从同色的扰动变量中找到对该观测负责的状态。
         const unitOf = (i) => soil ? owner.get(rowRef[i].k) : members[0]
         const indices = soil ? rowsByScene[s].filter((i) => unitOf(i) !== undefined) : rowsByScene[s]
         if (!indices.length) continue
@@ -331,25 +341,32 @@ export async function runEbRetrieval(options) {
   let current = base
   if (method !== 'fd' && !options.signal?.aborted) {
     try {
+      // 将细网格索引映回 CSM 的列。
       const columnOfFine = (f) => { const i = fineCsm[f]; return i }
+      // 把细像元关联到阶段 A 的土壤和叶面积单元。
       const cellOf = (f) => {
         const i = columnOfFine(f), bu = stageA.soilOfCsm[i], lu = stageA.laiOfCsm[i]
         const su = soilUnitOfBase.get(bu)
         return { lu: lu >= 0 ? lu : -1, su: su === undefined ? -1 : su, cu: -1, h: Number(csm.chm[i]) || 0 }
       }
       const scenes = observations.map((o) => ({ nOut: o.thermal.length, supports: buildSupports(o.op, fine, cellOf, dilate) }))
+      // 读取已反演的 LAI，没有植被时取零。
       const stageLai = (lu) => (lu >= 0 ? stageA.estimates[lu]?.value ?? 0 : 0)
       const globals = units.map((unit, u) => (unit.type !== 'soil' ? u : -1)).filter((u) => u >= 0)
-      const soilDefault = Number(options.soilPriorMoisture) || 0.25
+      const soilDefault = soilInput
       const sur = await surrogateRetrieval({
         n, x0: x, initial: base, m, yObs, w, rowRef: rowRef.map((ref) => ({ s: ref.s, out: ref.tb, k: ref.k })), scenes,
         // 几何与 LAI 在本阶段固定（取阶段 A）：L 只提供覆盖度特征，没有状态下标。
         access: { L: (lu) => [stageLai(lu), -1], T: (su, v) => (su >= 0 ? [Math.exp(v[su]), su] : [soilDefault, -1]), C: () => [0, -1], globals },
         bounds, designSd: Float64Array.from(units, (unit) => Math.min(unit.type === 'airTemperature' ? 2 : 0.6, unit.priorSd)),
+        // 计算独立高斯先验对状态的梯度。
         cost: costOf, priorGrad: (v) => Float64Array.from(v, (t, u) => (t - priorMean[u]) / priorVar[u]),
+        // 把先验精度累加到正规矩阵对角线。
         priorHessianAdd: (H) => { for (let u = 0; u < n; u += 1) H[u][u] += 1 / priorVar[u] },
         checkStep: Float64Array.from(units, (unit) => (unit.type === 'soil' ? STEPS.soil : unit.type === 'airTemperature' ? 0.5 : 0.1)),
+        // 为代理校验的能量正向附加阶段标签；按每次评估所需的观测景数核算剩余运行预算。
         engine: (v, tag) => forward(v, `eb-${tag}`), canRun: (k) => runs + k * observations.length <= maxRuns,
+        // 接受试探时同步替换状态、模拟观测和代价。
         onAccept: (v, run, c) => { x = v; y = run.y; cost = c; current = run },
         observationSigma: [...sigma].sort((p, q) => p - q)[Math.floor(sigma.length / 2)],
         config: { trustRegion: 0.3, ...(options.surrogate || {}), required: surrogateOnly }, log, warnings, signal: options.signal, label: '能量平衡代理'
@@ -395,6 +412,7 @@ export async function runEbRetrieval(options) {
   if (surrogateStop === 'stopped') stop = 'stopped'
   let lambda = 1e-2, rejects = 0
   const maxIterations = Math.max(1, Math.round(Number(eb.maxIterations) || 5))
+  // 按雅可比和观测权重构造能量阶段正规矩阵。
   const normal = (Jm) => {
     const H = Array.from({ length: n }, () => new Float64Array(n))
     for (let i = 0; i < m; i += 1) for (let a = 0; a < n; a += 1) { const ja = Jm[i][a]; if (!ja) continue; for (let b = 0; b < n; b += 1) H[a][b] += ja * w[i] * Jm[i][b] }
@@ -454,6 +472,7 @@ export async function runEbRetrieval(options) {
     return { key: unit.key, type: unit.type, label: unit.label, baseUnit: unit.baseUnit, value: linear ? x[u] : Math.exp(x[u]), lnValue: linear ? null : x[u],
       sd: linear ? sd : null, lnSd: linear ? null : sd, prior: linear ? unit.prior : Math.exp(unit.prior), dfs, qa }
   })
+  // 计算观测残差的加权平方和。
   const chi2 = (values) => { let s = 0; for (let i = 0; i < m; i += 1) s += w[i] * (values[i] - yObs[i]) ** 2; return s / m }
   log(`阶段 B-EB 结束（${stop}）：${runs} 次引擎运行，χ²/m ${chi2(background.y).toFixed(2)} → ${chi2(y).toFixed(2)}；${estimates.filter((e) => e.type !== 'soil').map((e) => `${e.label} ${e.value.toFixed(3)}`).join('，')}`)
   const source = surrogateJ ? 'neural-surrogate (autodiff, engine-checked)'

@@ -88,6 +88,7 @@ class BoundedSolveError(RuntimeError):
 # ---------------------------------------------------------------------------
 # 辐射换算（与案例脚本同一组函数：LS4T base.radiometry 的 planck / inv_planck）
 # ---------------------------------------------------------------------------
+# 将温度规范为数组，以波长在前的参数顺序调用共享辐射函数。
 def _planck(wavelength_um, temperature):
     return planck(wavelength_um, np.asarray(temperature))
 
@@ -122,6 +123,7 @@ def mixed_soil_temperature(wavelength_um, sunlit, shaded, fraction):
 # ---------------------------------------------------------------------------
 # 单视角的辐射模型（solve_lsct3.build_view 的计算部分）
 # ---------------------------------------------------------------------------
+# 将单视场组分权重、观测值和可用像元标记绑定到同一网格。
 @dataclass
 class View:
     weights: np.ndarray        # (行, 列, 3)：阳照土壤、阴影土壤、植被的有效辐射权重
@@ -258,11 +260,13 @@ def constrained(wavelength_um, target, h, candidate, differences, *, mix, transf
     eps = BOUND_MARGIN_K
     scale = max(np.diag(h).max() * planck_slope(wavelength_um, 300.) ** 2, 1e-12)
 
+    # 同时返回缩放后的辐亮度二次损失和对温度的解析梯度。
     def objective(t):
         x = _planck(wavelength_um, t) - target
         hx = h @ x
         return float(.5 * x @ hx / scale), planck_slope(wavelength_um, t) * hx / scale
 
+    # 先恢复完整组分温度，再计算混合温差约束及其导数。
     def condition(t):
         return mixture(wavelength_um, mapping @ t + offset, mix)
 
@@ -273,9 +277,11 @@ def constrained(wavelength_um, target, h, candidate, differences, *, mix, transf
         lambda t: condition(t)[0], MIXED_GAP_K[0] + eps, MIXED_GAP_K[1] - eps, jac=lambda t: condition(t)[1] @ mapping,
     ))
 
+    # 检查数值是否严格落在扣除两端安全裕量后的开区间内。
     def inside(value, interval, margin):
         return interval[0] + margin < value < interval[1] - margin
 
+    # 依次核对温度界限、线性温差与非线性混合温差，拒绝边界外解。
     def feasible(t):
         if t is None or not np.all((t > NUMERICAL_TEMPERATURE_RANGE_K[0]) & (t < NUMERICAL_TEMPERATURE_RANGE_K[1])):
             return False
@@ -323,6 +329,7 @@ def bounded_window(w, y, fraction, wavelength_um=DEFAULT_WAVELENGTH_UM):
 # ---------------------------------------------------------------------------
 # 单窗口的完整流程与输出筛选（compare_window_methods.compare_scene + compare_slstr3.packet）
 # ---------------------------------------------------------------------------
+# 保存单个窗口的求解状态与组分估计，供整景输出和质量统计使用。
 @dataclass
 class WindowSolution:
     status: str
@@ -338,6 +345,7 @@ class WindowSolution:
     radiance_rmse: float = np.nan       # 窗口辐射残差 RMS
     message: str = ""
 
+    # 固定返回顺序为混合土壤、植被、阳照土壤、阴影土壤。
     @property
     def components(self):
         return self.mixed_soil, self.vegetation, self.sunlit_soil, self.shaded_soil
@@ -384,6 +392,7 @@ def retrieve_window(w, y, counts, fraction, *, wavelength_um=DEFAULT_WAVELENGTH_
 class SceneArrays:
     """整景反演的公共部分：中心像元的入选、输出数组、单个中心的参考求解、结果登记与计数。两种执行方式共用。"""
 
+    # 检查双视场尺寸并建立可解中心掩膜，排除窗口越界的边缘。
     def __init__(self, nadir: View, oblique: View, native, input_min_k):
         shape = nadir.good.shape
         if oblique.good.shape != shape:
@@ -402,6 +411,7 @@ class SceneArrays:
             self.edge[radius:-radius, radius:-radius] = False
         self.centers = np.argwhere(self.eligible & ~self.edge)
 
+    # 按整景尺寸预分配温度、状态和诊断层，缺测数值以 NaN 初始化。
     def outputs(self) -> dict:
         rows, cols = self.shape
         status = np.zeros(self.shape, np.uint8)
@@ -425,6 +435,7 @@ class SceneArrays:
         except Exception as exc:  # noqa: BLE001  单个窗口失败只记状态
             return WindowSolution("solver_failure", message=f"{type(exc).__name__}: {exc}")
 
+    # 把单个窗口的解写回中心格点，同时累计失败原因。
     @staticmethod
     def record(out, row, col, solution: WindowSolution, messages: dict) -> None:
         out["status"][row, col] = STATUSES.index(solution.status)
@@ -442,6 +453,7 @@ class SceneArrays:
             key = f"{solution.status}: {solution.message[:160]}"
             messages[key] = messages.get(key, 0) + 1
 
+    # 根据状态、重拟合和触界记录整理整景统计与算法配置。
     def finish(self, out, messages, wavelength_um, input_min_k, output_range_k, min_samples_view) -> dict:
         status, refit, touching = out["status"], out["refit"], out["touching"]
         accepted = status == OK

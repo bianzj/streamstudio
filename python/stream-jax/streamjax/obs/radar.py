@@ -60,10 +60,12 @@ class RadarObservation(NamedTuple):
     valid: jnp.ndarray
 
 
+# 先限制线性功率下界，再取以 10 为底的分贝值。
 def linear_to_db(linear):
     return 10.0 * jnp.log10(jnp.maximum(linear, RADAR_MIN_LINEAR))
 
 
+# 将 GHz 转为 Hz 后按光速计算真空波数。
 def radar_wavenumber(frequency_ghz):
     return 2.0 * jnp.pi * (jnp.asarray(frequency_ghz, dtype=jnp.float64) * 1.0e9) / SPEED_OF_LIGHT_MS
 
@@ -97,9 +99,8 @@ def water_dielectric(frequency_ghz, water_temp_k=293.15, salinity_psu=DEFAULT_WA
 
 
 def soil_backscatter(frequency_ghz, soil_moisture, incidence_deg, roughness_rms_mm=DEFAULT_RADAR_RMS_MM):
-    """Oh (2004) bare-soil backscatter; returns linear (vv, vh, hh)."""
+    """Oh (2004) bare-soil backscatter for m³/m³ moisture; returns linear (vv, vh, hh)."""
     sm = jnp.asarray(soil_moisture, dtype=jnp.float64)
-    sm = jnp.where((sm > 1.0) & (sm <= 80.0), sm * 0.01, sm)
     deg = jnp.clip(jnp.asarray(incidence_deg, dtype=jnp.float64), 0.0, RADAR_MAX_INCIDENCE_DEG)
     rad = jnp.deg2rad(deg)
     cos_t = jnp.maximum(jnp.cos(rad), 1.0e-4)
@@ -171,6 +172,7 @@ def water_cloud(surface, lai, incidence_deg, *, wcm_a_co=DEFAULT_WCM_A_CO, wcm_a
     return (wcm_a_co * veg + tau2 * vv_s, wcm_a_cross * veg + tau2 * vh_s, wcm_a_co * veg + tau2 * hh_s, tau2, vwc)
 
 
+# 组装各极化的后向散射量，并对无效样本统一填 NaN。
 def _observation(vv, vh, hh, tau2, vwc, valid):
     nan = jnp.nan
     return RadarObservation(
@@ -201,7 +203,6 @@ def radar_forward(
 ) -> RadarObservation:
     """Land (soil + vegetation) backscatter: Oh (2004) under a Water Cloud canopy (``radarLandForward``)."""
     sm = jnp.asarray(soil_moisture, dtype=jnp.float64)
-    sm = jnp.where((sm > 1.0) & (sm <= 80.0), sm * 0.01, sm)
     lai_arr = jnp.asarray(lai, dtype=jnp.float64)
     inc = jnp.asarray(incidence_deg, dtype=jnp.float64)
     freq = jnp.asarray(frequency_ghz, dtype=jnp.float64)

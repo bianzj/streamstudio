@@ -13,6 +13,7 @@ CASE = Path(__file__).with_name("voxeleb_reference")
 REFERENCE = json.loads((CASE/"native.json").read_text(encoding="utf-8"))
 
 
+# 核对原生两时刻土壤温度及双波段观测。
 def test_native_two_node_project_and_sensor():
     result = run_voxel_eb_project(CASE/"seproject.json")
     assert len(result.march.steps) == 2
@@ -35,8 +36,10 @@ def test_native_two_node_project_and_sensor():
     np.testing.assert_allclose(result.image.brightness_temperature[...,1],ref["brightness"],atol=2.e-4,rtol=0)
 
 
+# 检查土壤导热率变化通过时间推进传至热图像。
 def test_soil_conductivity_gradient_through_two_nodes_and_thermal_image():
     prepared = prepare_voxel_eb_project(CASE/"seproject.json")
+    # 将各步温度与单像素亮温拼成求导向量。
     def observables(conductivity):
         group, = prepared.groups
         result = run_voxel_eb_project(prepared._replace(groups=(group._replace(conductivity=conductivity),)))
@@ -44,6 +47,7 @@ def test_soil_conductivity_gradient_through_two_nodes_and_thermal_image():
         return jnp.r_[temperatures,result.image.brightness_temperature[0,0,1]]
     k = jnp.asarray(1.55)
     jac = jax.jit(lambda x: jax.jvp(observables,(x,),(jnp.ones_like(x),))[1])(k)
+    # 按求导向量顺序提取原生扰动记录。
     def fields(name):
         rows = REFERENCE["perturbed"][name]
         return np.r_[rows[0][:2],rows[1][:2],rows[1][2]]

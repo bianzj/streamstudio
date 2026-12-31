@@ -14,14 +14,16 @@
 //   （writePositionFile、heightAt）→ 新工程与 stats。
 // 约定：placement 的 north/east 为场景坐标，y 为 USD 高度；写位置文件时 高度 = y - 该点地形高度；
 //   单个对象最多保留 100000 个实例（MAX_INSTANCES），超出的丢弃并给警告。
-// 关系：manifest 由 USD 读取端生成（本文件之外，待核对）；字段名与 usd-export.mjs 写出的
+// 关系：server.mjs 的 runUsdReader 调用引擎 usd read 生成 usd-import.json，解析后的清单字段与 usd-export.mjs 写出的
 //   stream:* 自定义属性对应（objectName、objectType、spectralName、materialName 等）。
 // ==========================================================================
 
 // Turns a stream-engine USD manifest (OBJ files + placements) into the object list of a Stream Studio project.
 import { normalizeProject } from '../src/renderer/src/project-schema.js'
 
+// 规范名称中的大小写与分隔符，便于匹配已有模板。
 const simplify = (value) => String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+// 将导入的数值舍入到统一精度。
 const round = (value) => {
   const rounded = Math.round(Number(value) * 1e6) / 1e6
   return Number.isFinite(rounded) && !Object.is(rounded, -0) ? rounded : 0
@@ -69,16 +71,20 @@ export function buildProjectFromUsd(baseProject, manifest, options) {
     }
   }
   const templates = [...(embedded?.configuration.objects?.items || []), ...(configuration.objects?.items || [])]
+  // 按名称匹配可复用的对象模板。
   const findTemplate = (name) => templates.find((item) => item.name === name)
     || templates.find((item) => simplify(item.name) && simplify(item.name) === simplify(name))
   const spectra = configuration.spectra || []
+  // 查找工程内已有的同名光谱记录。
   const spectrumNamed = (name) => spectra.find((record) => record.name === name)
     || spectra.find((record) => simplify(record.name) && simplify(record.name) === simplify(name))
   const meshTemplates = templates.flatMap((item) => item.meshes || [])
+  // 从指定记录集合中选择可引用的名称。
   const recordName = (key, preferred) => {
     const records = configuration[key] || []
     return (records.find((record) => record.name === preferred) || records[0])?.name
   }
+  // 根据光谱模型判断是否按植被处理。
   const isVegetationSpectrum = (name) => String(spectrumNamed(name)?.model || '').toLowerCase() === 'prospect'
   const defaultSpectrum = (spectrumNamed('concrete') || spectra[0])?.name
 
@@ -93,6 +99,7 @@ export function buildProjectFromUsd(baseProject, manifest, options) {
       || template?.meshes?.[0]?.spectralName || defaultSpectrum
     const sibling = meshTemplates.find((entry) => entry.spectralName === spectralName)
     const vegetation = isVegetationSpectrum(spectralName)
+    // 仅引用实际存在的属性记录，否则使用备用项。
     const pick = (key, recordKey, fallback) =>
       (attributes[key] && (configuration[recordKey] || []).some((record) => record.name === attributes[key]) ? attributes[key] : null)
       ?? own?.[key] ?? sibling?.[key] ?? recordName(recordKey, fallback)
@@ -117,6 +124,7 @@ export function buildProjectFromUsd(baseProject, manifest, options) {
   }
 
   const usedNames = new Set()
+  // 为重名导入对象生成不冲突的名称。
   const uniqueName = (name) => {
     let candidate = String(name || 'usd_object')
     for (let suffix = 2; usedNames.has(candidate); suffix += 1) candidate = `${name}_${suffix}`

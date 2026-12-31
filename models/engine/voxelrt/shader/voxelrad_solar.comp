@@ -10,7 +10,7 @@
 //         → 本着色器 → voxelDirs[].solar（0~1），后续漫射/成像着色器读取。
 // 与其他文件：与 VoxelEB 的直射逻辑一致（solar_steps.glsl 的步数上限、SOLAR_TRANSMITTANCE_CUTOFF）；
 //         voxelrad_image.comp、voxelrad_diffuse_single.comp 使用本文件写出的 solar。
-// 约定：坐标为体元网格坐标（射线起点以体元边长为单位，每个体元占 1 个单位；单位换算待核对）；y 轴向上；
+// 约定：在体元网格坐标中追踪，格长为 1，y 轴向上；
 //       lightSet.direction 指向太阳（y<0.01 视为夜间/地平线以下，solar=0）。
 // ==========================================================================
 
@@ -91,7 +91,7 @@ float SolarVisibilityFromOrigin(vec3 origin, vec3 lightDirection,
         if(prd.hitT == INFINITY)
             return alphaToSolar * TurbidEscapeTransmittance(ray.origin, ray.direction);
 
-        // 步骤 2：由命中点求所在体元 voxelId 及沿光线对齐的体元 alignVoxelId（对齐方式待核对）。
+        // 步骤 2：getVoxelIdSemi 按命中位置和归一化太阳方向求 voxelId 与 alignVoxelId。
         ShadeState sstate = GetShadeState(prd);
         ivec3 alignVoxelId;
         ivec3 voxelId = getVoxelIdSemi(

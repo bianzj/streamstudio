@@ -13,6 +13,7 @@ REFERENCE = Path(__file__).with_name("pixel_rt_reference")
 ENGINE = Path(__file__).resolve().parents[4] / "models/engine"
 
 
+# 将地形输入写为单波段浮点 GeoTIFF。
 def write_field(path, rasterio, values, *, geographic=True):
     transform = (rasterio.transform.from_origin(115.8, 40.04, .01, .01) if geographic
                  else rasterio.transform.from_origin(20000, 20000, 100, 150))
@@ -22,6 +23,7 @@ def write_field(path, rasterio, values, *, geographic=True):
         ds.write(values.astype(np.float32), 1)
 
 
+# 核对地理网格及裁剪窗口中的 DEM 面元热产品。
 def test_native_dem_facet_thermal_products(tmp_path):
     rasterio = pytest.importorskip("rasterio")
     row, column = np.mgrid[:5, :6]

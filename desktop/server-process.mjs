@@ -27,6 +27,7 @@ if (!parentPort) throw new Error('desktop/server-process.mjs 只能由 Electron 
 const post = (message) => { try { parentPort.postMessage(message) } catch {} }
 const pendingChoices = new Map()
 let nextChoice = 0
+// 服务模块加载前使用空实现，让启动中途退出也能共用关闭流程。
 let stopEngines = () => {}
 let server = null
 

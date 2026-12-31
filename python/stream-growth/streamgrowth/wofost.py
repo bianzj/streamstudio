@@ -25,6 +25,7 @@ PARAMETER_MIRRORS = (
     "https://cdn.jsdelivr.net/gh/ajwdewit/WOFOST_crop_parameters@{branch}/{file}",
 )
 
+# 按环境配置选择本地数据根目录，必要时使用临时目录。
 def data_root() -> Path:
     root = os.environ.get("STREAM_STUDIO_DATA_ROOT")
     if root:
@@ -33,10 +34,12 @@ def data_root() -> Path:
     return Path(local) / "StreamStudio" if local else Path(tempfile.gettempdir()) / "StreamStudio"
 
 
+# 按参数分支隔离 WOFOST 作物库缓存。
 def parameter_cache_dir() -> Path:
     return data_root() / "wofost-crop-parameters" / PARAMETER_BRANCH
 
 
+# 同时检查品种索引和相应的作物参数文件是否齐备。
 def _has_parameters(directory: Path) -> bool:
     if not (directory / "crops.yaml").is_file():
         return False
@@ -56,6 +59,7 @@ def download_parameters(target: Path, log=print, timeout=30) -> str:
     errors = []
     for template in PARAMETER_MIRRORS:
         try:
+            # 按选定分支读取参数文本，HTTP 失败直接抛出异常。
             def get(name):
                 response = requests.get(template.format(branch=PARAMETER_BRANCH, file=name), timeout=timeout)
                 response.raise_for_status()
@@ -90,6 +94,7 @@ def locate_parameters(explicit: str | None, log=print) -> tuple[Path, str]:
     return cache, f"下载自 {template.split('/')[2]}，缓存到 {cache}"
 
 
+# 从本地 YAML 库提取各作物可选品种名称。
 def crop_varieties(directory: Path) -> dict:
     import yaml
     result = {}
@@ -103,11 +108,14 @@ def crop_varieties(directory: Path) -> dict:
 class ArrayWeather:
     """把 DailyWeather 包成 PCSE 的 WeatherDataProvider（E0/ES0/ET0 用 PCSE 的 reference_ET 计算）。"""
 
+    # 调用时才导入 PCSE，并以适配后的气象提供者实例作为构造结果。
     def __new__(cls, daily, latitude, longitude, elevation, angstrom=(0.25, 0.50)):
         from pcse.base import WeatherDataContainer, WeatherDataProvider
         from pcse.util import reference_ET
 
+        # 将 StreamStudio 逐日驱动包装为 PCSE 读取接口。
         class _Provider(WeatherDataProvider):
+            # 填入站点信息并逐日构造天气记录，供 PCSE 按日期查询。
             def __init__(self):
                 WeatherDataProvider.__init__(self)
                 self.latitude, self.longitude, self.elevation = latitude, longitude, elevation

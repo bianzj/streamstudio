@@ -32,6 +32,7 @@ _RECORD_TO_COLUMN = {
 }
 
 
+# 集中描述品种、农事日期、环境条件和可覆盖的模型参数。
 @dataclass
 class CropConfig:
     crop: str
@@ -58,6 +59,7 @@ class CropConfig:
     root_observations: dict = field(default_factory=dict)
 
 
+# 汇集模型标识、逐日状态与汇总信息，必要时附带可续算的日末断点。
 @dataclass
 class CropResult:
     model: str
@@ -70,6 +72,7 @@ class CropResult:
     checkpoint: dict | None = None
 
 
+# 只接受能转换为有限浮点数的值，否则返回 None。
 def _finite(value):
     try:
         value = float(value)
@@ -145,6 +148,7 @@ def simulate_robust(forcing, kwargs: dict, n: int, start_index, notes: list, **r
         return cropgrow.simulate(forcing, cropgrow.CropSetup(n=n, start_index=start_index, **fallback), **record), "potential"
 
 
+# 将事件索引还原为日期，负索引代表事件尚未发生。
 def _dates(daily, index):
     return daily.dates[index] if index >= 0 else None
 
@@ -152,6 +156,7 @@ def _dates(daily, index):
 _POINT_MODEL = "growth.crop.point.v1"
 
 
+# 为续算生成输入指纹，允许同一历史状态使用不同的未来驱动。
 def _inputs_hash(forcing, cfg, key, kwargs, first, last):
     # 只冻结已发生的气象与灌溉；未来驱动可替换，也可从同一断点分叉。
     inputs = dict(kwargs, crop=key, longitude=cfg.longitude, startDate=cfg.start_date.isoformat())
@@ -267,6 +272,7 @@ def run_cells(daily, cfg: CropConfig, n: int, *, start_offset=None, smw=None, sm
     base = daily.dates.index(cfg.start_date)
     last = len(daily.dates) - 1
 
+    # 将可选输入扩展到全部有效像元，并为异常值提供后备值。
     def fill(values, default):
         if values is None:
             return np.full(n, float(default))

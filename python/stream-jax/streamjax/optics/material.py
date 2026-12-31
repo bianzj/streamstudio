@@ -48,7 +48,7 @@ def resolve_spectral_material(material: HiStreamMaterial, wavelength_nm, *, kind
     transmittance arrays, with increasing wavelengths. ``prospect`` takes
     [N, Cab, Cw, Cdm, Cs] and ``bsm`` takes [B, lat, lon, SMC], both with an
     optics table. ``liberty`` takes the nine needle parameters and its own table.
-    BSM accepts fractional or legacy percent moisture. Above the configured
+    BSM accepts volumetric soil moisture in m³/m³. Above the configured
     TIR boundary, materials use their flat TIR properties. BSM additionally
     adjusts TIR reflectance for moisture.
     Treat the material kind and structure as static when tracing.

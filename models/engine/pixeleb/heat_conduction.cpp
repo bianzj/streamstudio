@@ -3,7 +3,7 @@
 // 功能：土壤（地表）导热通量 G 的两种算法：7 h 表面温度历史卷积、3 m 土柱隐式有限体积
 // 主要模块：
 //   1. 土柱网格 columnLayers / sharedColumnLayers：1 cm 起按 1.3 倍递增至 3 m（2026-12-08 公式统一，规范 §17：共用库网格）
-//   2. columnStart / columnProfile：向后欧拉有限体积求解（上边界给定地表温度，下边界零通量）
+//   2. columnStart / columnProfile：向后欧拉有限体积求解（上边界给定地表温度，下边界默认零通量，可指定温度）
 //   3. initializeColumn：按分层锚点温度初始化土柱
 //   4. surfaceHeatFluxT / surfaceHeatFlux：半无限介质对分段线性温度历史的地表热通量
 //   5. depthHeatFlux：土柱方法的地表热通量，对地表温度精确线性化并缓存（斜率+截距）
@@ -31,7 +31,7 @@ constexpr double kHistorySeconds = 7.0 * 3600.0;
 
 // 模块：生成土柱各层厚度（m）。
 // 2026-12-08 公式统一（规范 §1.17）：网格调用共用库 ue::soilColumnLayers()——顶层 1 cm，逐层 ×1.3，总深 3 m
-// （原 2 m），最后剩余厚度小于最后一层时并入最后一层；下边界零通量（columnProfile）。FacetEB / VoxelEB 方法 2 用同一网格。
+// （原 2 m），最后剩余厚度小于最后一层时并入最后一层；底边界由 columnProfile 处理。FacetEB / VoxelEB 方法 2 用同一网格。
 std::vector<double> columnLayers()
 {
     return stream::unified::soilColumnLayers();
@@ -56,7 +56,7 @@ std::vector<double> columnStart(const std::vector<double>& profile, double tempe
 
 // 模块：一个时间步 dt 的土柱温度剖面。节点 0 为地表（给定温度 surface），节点 1..N 为各层底部。
 // 步骤 1：层间导热系数 conductance = λ / 层厚；每个未知节点的储热项取上下半层厚度之和的一半 × C / dt。
-// 步骤 2：组装三对角方程（向后欧拉，隐式；最底层零通量），
+// 步骤 2：组装三对角方程（向后欧拉，隐式；最底层默认零通量），
 //         上边界通过 rhs[0] 与对角项同时引入（见下面注释）。
 // 步骤 3：Thomas 算法前消去 + 回代；返回 [surface, 各层节点温度]。
 // Backward-Euler finite volumes: Dirichlet surface, zero-flux bottom.
@@ -119,6 +119,7 @@ void initializeColumn(std::vector<double>& profile, double surface, double level
     const std::vector<double>& layers = sharedColumnLayers();
     constexpr double kLevel1Depth = 0.035;   // ERA5 soil temperature level 1: 0-7 cm
     constexpr double kLevel2Depth = 0.175;   // ERA5 soil temperature level 2: 7-28 cm
+    // 按深度在相邻温度锚点间插值，给各土柱节点赋初温。
     const auto at = [&](double depth) {
         if (!(depth > kLevel1Depth)) return surface + (level1 - surface) * (depth / kLevel1Depth);
         if (!(depth > kLevel2Depth)) return level1 + (level2 - level1) * ((depth - kLevel1Depth) / (kLevel2Depth - kLevel1Depth));
@@ -160,6 +161,7 @@ T surfaceHeatFluxT(const T& temperature, const SoilThermalState& state, double d
     return 2.0 * inertia / std::sqrt(3.14159265358979323846) * weighted;
 }
 
+// 调用双精度历史卷积核，以当前表温和已有热历史计算地表热通量。
 double surfaceHeatFlux(double temperature, const SoilThermalState& state, double dtSeconds, double inertia)
 {
     return surfaceHeatFluxT<double>(temperature, state, dtSeconds, inertia);

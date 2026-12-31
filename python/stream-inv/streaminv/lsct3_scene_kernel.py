@@ -66,6 +66,7 @@ INFO_BAD_FRACTION, INFO_NONFINITE, INFO_CHUNK_FAILED = 30, 31, 40
 # ---------------------------------------------------------------------------
 # 辐射换算：与 streamcore.radiometry.planck / inv_planck 相同的运算顺序
 # ---------------------------------------------------------------------------
+# 用预计算的波长五次方和辐射常数求单个温度对应的谱辐亮度。
 @njit(cache=True)
 def _b(t, P):
     return P[I_C1] / (P[I_WL5] * (math.exp(P[I_C2] / t / P[I_WL]) - 1.0)) * 10000.0
@@ -79,11 +80,13 @@ def _bd(t, P):
     return b, b * (P[I_C2] / P[I_WL]) / (t * t) * e / (e - 1.0)
 
 
+# 用预打包的波长和辐射常数将辐亮度还原为亮温。
 @njit(cache=True)
 def _binv(r, P):
     return P[I_C2] / (P[I_WL] * math.log(P[I_C1] * 10000.0 / (r * P[I_WL5]) + 1.0))
 
 
+# 按阳照比例混合两路辐亮度后反算温度，不能直接平均温度。
 @njit(cache=True)
 def _mixed(sunlit, shaded, fraction, P):
     return _binv(fraction * _b(sunlit, P) + (1.0 - fraction) * _b(shaded, P), P)
@@ -166,6 +169,7 @@ def _solve2(a, n, v, y):
 #   阶段一：u = T_ss，v = T_g（阴影土壤 = 植被）；约束 0/1 阳照−阴影下/上界，2/3 混合土壤−植被下/上界
 #   阶段二：u = T_sh，v = T_v，s = 已定的 T_ss；约束 0/1 阳照−阴影，2/3 阴影土壤−植被，4/5 混合土壤−植被
 # ---------------------------------------------------------------------------
+# 按阶段与约束编号返回扣除安全裕量后的温差余量，负值表示违反该约束。
 @njit(cache=True)
 def _con(stage, m, u, v, s, f, P):
     e = P[I_MARGIN]
@@ -192,6 +196,7 @@ def _con(stage, m, u, v, s, f, P):
     return (P[I_MIX_HI] - e) - gap
 
 
+# 按反演阶段和约束编号求温差梯度，混合项通过辐射斜率反传。
 @njit(cache=True)
 def _con_grad(stage, m, u, v, s, f, P):
     if stage == 1:
@@ -288,6 +293,7 @@ def _blocker(stage, k, ncon, u, v, s, f, P):
     return count, which
 
 
+# 以两个辐亮度偏差和对称二次型系数计算目标值。
 @njit(cache=True)
 def _objective(u, v, a0, a1, h00, h01, h11, P):
     x = _b(u, P) - a0
@@ -295,6 +301,7 @@ def _objective(u, v, a0, a1, h00, h01, h11, P):
     return 0.5 * (h00 * x * x + 2.0 * h01 * x * y + h11 * y * y)
 
 
+# 用普朗克导数将二次目标的辐亮度梯度转换到两个温度变量上。
 @njit(cache=True)
 def _gradient(u, v, a0, a1, h00, h01, h11, P):
     bu, du = _bd(u, P)
@@ -769,6 +776,7 @@ def _kernel():
     return _KERNEL["function"] or _solve_centers
 
 
+# 用固定种子构造小幅双视场数据和参数，供整景核自检复现。
 def _self_test_run(wavelength_um):
     rng = np.random.default_rng(32)
     shape = (9, 11)
@@ -835,6 +843,7 @@ def self_test(wavelength_um=s3.DEFAULT_WAVELENGTH_UM) -> dict:
     return _SELF_TEST[key]
 
 
+# 组织整景输入、分块求解与结果汇总，并记录分块错误。
 def _retrieve(nadir, oblique, *, native=None, distance=None, wavelength_um=s3.DEFAULT_WAVELENGTH_UM,
               input_min_k=s3.INPUT_LST_MIN_K, output_range_k=s3.OUTPUT_RANGE_K, min_samples_view=s3.MIN_SAMPLES_VIEW,
               progress=None) -> dict:

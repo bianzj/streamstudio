@@ -22,6 +22,7 @@
 // 类：VirtualScreen。无状态，仅提供回读函数。
 class VirtualScreen {
 public:
+    // 创建回读辅助对象，不在构造时提交传输命令。
     VirtualScreen(){};
 
     // 作用：把 bufferIn 的前 size 字节拷贝到 bufferOut（用于主机读取结果）。

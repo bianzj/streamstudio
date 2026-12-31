@@ -1,3 +1,4 @@
+// VoxelEB CPU checks for leaf physiology, pixel sampling, soil inertia and low-wind cases.
 #include "../../voxeleb/cpu_soil_energy.h"
 #include "../../voxeleb/cpu_leaf_bio.h"
 #include "../../voxeleb/cpu_voxeleb.h"
@@ -9,13 +10,16 @@
 #include <stdexcept>
 #include <vector>
 
+// Group the local material and sampling checks without exporting test symbols.
 namespace {
 
+// Throw on the first violated invariant so the test reports the original diagnostic.
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
 }
 
+// Check C3/C4 sun-shade ordering and require invalid air resistance to remain distinguishable from zero uptake.
 void checkLeafBio()
 {
     using namespace histream::voxeleb;
@@ -43,12 +47,14 @@ void checkLeafBio()
     }
 }
 
+// Verify a centered first sample, deterministic per-pixel jitter and distinct streams across pixels.
 void checkSampling()
 {
     checkLeafBio();
     using histream::voxeleb::detail::sampleSoilPixel;
     std::vector<int> hits, repeat;
     int calls = 0;
+    // Encode the two subpixel coordinates in one integer after checking both stay in the unit square.
     const auto trace = [&](float u, float v) {
         ++calls;
         require(u >= 0 && u < 1 && v >= 0 && v < 1, "jitter outside source pixel");

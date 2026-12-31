@@ -1,6 +1,6 @@
 // ==========================================================================
 // 文件：usd_import.cpp
-// 功能：独立命令行工具 stream-engine usd read：用 OpenUSD 读取任意 USD 场景（usd/usda/usdc/usdz），
+// 功能：stream-engine 的可选子命令 usd read：用 OpenUSD 读取场景中的 Mesh、Cube、Sphere，
 //       把几何导出为 stream-engine 可用的 OBJ 文件，并生成 JSON 导入清单 usd-import.json。
 // 用法：stream-engine usd read <scene.usd|usda|usdc|usdz> <输出目录>；成功时向标准输出打印
 //       一行 "STREAM_ENGINE_USD<TAB><清单路径>"，返回 0；参数错误返回 2，异常返回 1。
@@ -17,7 +17,7 @@
 // 约定：输出坐标为 stream-engine 轴（Y 向上、单位 m）；Z-up 的舞台按 (x, y, z) → (x, z, -y) 转换；
 //       OBJ 中顶点 y 已减去该几何的最低点 minimumY（物体落在 y=0），放置里再补回；
 //       旋转角单位为度；只取最早时间码（kTime），不处理动画；
-//       带 stream:* 前缀的属性（含 Blender 的 userProperties:stream:*）原样写入清单。
+//       将受支持的 stream:* 属性去掉前缀后写入清单，同名字段优先于旧 histream:* 属性。
 //       角色为 ground 的地面网格不导出，只记入清单的 skipped。
 // ==========================================================================
 
@@ -101,7 +101,7 @@ std::string jsonNumber(double value)
 // stream:* attributes in any namespace (Blender re-exports them as userProperties:stream:*).
 using Attributes = std::map<std::string, std::string>;
 
-// 作用：收集 prim 上名称含 "histream:" 的属性，键为去掉前缀后的名称，值为已序列化的 JSON 片段。
+// 作用：收集 prim 的 stream: 属性，以 histream: 兼容字段补缺；值为已序列化的 JSON 片段。
 // 支持的类型：string/token/bool/int/float/double/GfVec3d（写成三元数组）；其余类型丢弃
 // （见下方 DEFERRED 说明）。
 Attributes streamAttributes(const UsdPrim& prim)
@@ -110,6 +110,7 @@ Attributes streamAttributes(const UsdPrim& prim)
     Attributes aliases;
     for (const UsdAttribute& attribute : prim.GetAttributes()) {
         const std::string name = attribute.GetName().GetString();
+        // 只接受属性开头或命名空间分隔符后的前缀，避免把 histream: 误认为 stream:。
         const auto findPrefix = [&](const char* prefix) {
             const size_t position = name.find(prefix);
             return position == 0 || (position != std::string::npos && name[position - 1] == ':')
@@ -338,12 +339,13 @@ void appendGprim(const UsdPrim& prim, const GfMatrix4d& toRoot, std::vector<Grou
     }
 }
 
-// 作用：对几何做 64 位 FNV-1a 哈希，用于识别相同几何并复用。
-// 输入：组名、材质名、面拓扑和顶点坐标（量化到 1e-5 m）；不含 stream:* 属性
+// 作用：按组逐项异或、乘常数得到 64 位几何复用键，不另做逐元素相等检查。
+// 输入：组名、材质名、面拓扑和顶点坐标（量化到 1e-5 m）；不含顶点颜色和 stream:* 属性
 //       （这一局限见 read 中的 DEFERRED 说明）。
 uint64_t geometryHash(const std::vector<Group>& groups)
 {
     uint64_t hash = 1469598103934665603ULL;
+    // 每次混入一个数值；整数与量化坐标按整个 64 位值处理，不按字节拆分。
     const auto mix = [&](uint64_t value) { hash = (hash ^ value) * 1099511628211ULL; };
     for (const Group& group : groups) {
         for (const char c : group.name + "|" + group.material) mix(static_cast<unsigned char>(c));
@@ -680,6 +682,7 @@ int read(const std::string& input, const std::filesystem::path& outputDirectory)
 
 }
 
+// 校验 read 的输入和输出参数，再从运行目录注册 USD 插件；用法错误返回 2，读取或写出异常返回 1。
 int stream_engine::runUsd(const std::vector<std::string>& args, const std::filesystem::path& runtimeDirectory)
 {
     if (args.size() != 3 || args[0] != "read") {

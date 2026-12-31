@@ -9,6 +9,7 @@ from . import checkpoint
 MODEL = 'twin.objects.v1'
 
 
+# 优先使用地块标识，否则由作物、起始日期及经纬度派生稳定命名空间。
 def namespace(cfg, field_id):
     if field_id:
         return field_id.strip()
@@ -17,6 +18,7 @@ def namespace(cfg, field_id):
     return 'plot-' + checkpoint.digest(identity)[:20]
 
 
+# 查找早于本次实况的对象索引；读取失败发出提示而不恢复预测对象。
 def load_registry(root, field_id, start, issue, warn):
     if not root:
         return [], None
@@ -41,6 +43,7 @@ def load_registry(root, field_id, start, issue, warn):
     return [], None
 
 
+# 将对象状态与地块、日期和工程身份关联后写入独立断点。
 def write_registry(path, field_id, day, project, objects):
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {'fieldId': field_id, 'project': project, 'objects': objects}

@@ -12,7 +12,7 @@
 //      (a, b) 计算 13 类频率
 // 数据流：宿主端用 sailLeafAngleFrequencies 填写每个冠层的 13 个频率 → 着色器端
 //         用 lidfProjection / lidfGamma 求消光与散射；tools/test-lidf-gamma.cpp 用同一代码做数值校验。
-// 与其他文件关系：被 VoxelRT/VoxelEB 着色器包含；Canopy.diffuseG 等由本文件函数计算（待核对）。
+// VoxelRT/VoxelEB 由 functions.glsl 引入本文件；主机端 compo.cpp 调用 lidfProjection 在 μ=(2k+1)/64 处预填 Canopy.diffuseG[k]。
 // 约定：角度 deg 仅用于宿主端 SAIL 累积函数，其余为 rad / 余弦；方向向量为单位向量，+y 向上；
 //       lidf[i] 为第 i 类单面叶面积占比（总和 1）。
 // ==========================================================================

@@ -20,6 +20,7 @@ namespace {
 constexpr double kDeg = kPi / 180.0;
 }  // namespace
 
+// 按高度、半径和密度在线程内缓存与太阳位置无关的面积、坡向、天空及互视系数。
 const std::vector<double>& coneShapeTable(const ConeShape& shape)
 {
     struct Entry {
@@ -49,6 +50,7 @@ const std::vector<double>& coneShapeTable(const ConeShape& shape)
     return cache.back()->table;
 }
 
+// 为当前太阳方向构建面元群；锥面按坡度余弦折算叶面积和树冠密度，平地沿用原值。
 void buildConeRadiation(ConeRadiation& out, const ConeShape& shape, const CanopyStructure& structure, double lai,
                         const RowHemisphere* rowTable, double sza, double saa)
 {
@@ -70,6 +72,7 @@ void buildConeRadiation(ConeRadiation& out, const ConeShape& shape, const Canopy
     for (int k = 0; k < 4; ++k) out.weights[k] = out.cone.weights[k];
 }
 
+// 把分组光谱交给锥面交换核，返回土壤、叶片的吸收短波及光合有效辐射。
 ShortwaveAbsorption coneShortwave(const ConeRadiation& r, const SolarBins& sun, const std::vector<float>& rho,
                                   const std::vector<float>& tau, const std::vector<float>& soil, double global,
                                   double fraction, double sza)
@@ -97,6 +100,7 @@ ShortwaveAbsorption coneShortwave(const ConeRadiation& r, const SolarBins& sun, 
     return out;
 }
 
+// 由天空长波和四组分温度求各组分的长波吸收；允许对照计算显式指定辐射常数。
 std::array<double, 4> coneLongwave(const ConeRadiation& r, double el, double es, double skyLw, double tss, double tsh, double tls,
                                    double tlh, double sigma)
 {
@@ -109,6 +113,7 @@ std::array<double, 4> coneLongwave(const ConeRadiation& r, double el, double es,
     return out;
 }
 
+// 依次只激活天空或一个组分的单位辐射源，用响应填满五列；仅发射率变化时重建。
 void ConeLongwaveLinear::build(double el, double es) const
 {
     if (!built_ || el != leaf_ || es != soil_) {
@@ -126,6 +131,7 @@ void ConeLongwaveLinear::build(double el, double es) const
     }
 }
 
+// 将当前发射率对应的四行吸收系数复制给单节点求解器。
 void ConeLongwaveLinear::linearOperator(double el, double es, double out[4][5]) const
 {
     build(el, es);
@@ -133,6 +139,7 @@ void ConeLongwaveLinear::linearOperator(double el, double es, double out[4][5]) 
         for (int k = 0; k < 5; ++k) out[c][k] = matrix_[c][k];
 }
 
+// 将非负天空长波与四个 σT⁴ 组成列向量，复用响应矩阵求吸收量。
 std::array<double, 4> ConeLongwaveLinear::absorbed(double el, double es, double sky, double tss, double tsh, double tls,
                                                    double tlh) const
 {

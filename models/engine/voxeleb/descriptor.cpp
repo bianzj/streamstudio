@@ -27,7 +27,7 @@
 // 作用：创建 VoxelEB 的描述符布局、池与描述符集，并把所有缓冲写入描述符集。
 // 输入：modelio，其中各缓冲（材质、体元、气象、流体等）与 TLAS 必须已创建；
 // 输出：写入 modelio->m_descSetLayout / m_descPool / m_descSet；恒返回 true。
-// 副作用：向 modelio->m_bindings 追加绑定（重复调用前是否需清空，待核对）。
+// 副作用：向 modelio->m_bindings 逐项追加本管线的绑定。
 bool Descriptor::createDescriptor(std::shared_ptr<VoxelebIO> &modelio){
 
     // 步骤 0：取出设备、绑定表及各子 IO 的引用（仅为书写简洁，不改变所有权）。
@@ -107,8 +107,9 @@ bool Descriptor::createDescriptor(std::shared_ptr<VoxelebIO> &modelio){
     // 注意：dbiXxx 局部变量必须存活到 vkUpdateDescriptorSets 调用，makeWrite 只保存其指针。
     std::vector<VkWriteDescriptorSet> updates;
 
-    // 条件创建的缓冲（表为空时 createBuffer 不创建）缺失时直接抛出明确错误，避免下面解引用空指针。
+    // 先校验必要缓冲，再为各阶段写入描述符。
     {
+        // 缺少条件创建的缓冲时报告对应源表，避免解引用空指针。
         const auto requireBuffer = [](const std::shared_ptr<nvvk::Buffer>& buffer, const char* name) {
             if (!buffer)
                 throw std::runtime_error(std::string("VoxelEB descriptor: the ") + name + " buffer was not created (its source table is empty)");
@@ -133,7 +134,7 @@ bool Descriptor::createDescriptor(std::shared_ptr<VoxelebIO> &modelio){
     updates.emplace_back(bindings.makeWrite(m_descSet, VoxelebbindingInd::fixedSpectral, &dbiFixedSpectral));
 
     // 热学材质缓冲仅在场景存在热学材质时才写入；否则该绑定不写描述符
-    // （着色器在无热学材质时是否会访问它，待核对）。
+    // 因而空热学表的着色器路径不能依赖该绑定。
     VkDescriptorBufferInfo dbiThermal{};
     if (meshio->thermals.size() > 0)
     {
@@ -183,7 +184,7 @@ bool Descriptor::createDescriptor(std::shared_ptr<VoxelebIO> &modelio){
     VkDescriptorBufferInfo dbiAtomcond{modelio->m_pBufferAtomcond->buffer, 0, VK_WHOLE_SIZE};
     updates.emplace_back(bindings.makeWrite(m_descSet, VoxelebbindingInd::atomcond, &dbiAtomcond));
 
-    // 3.5 体元中间量：方向、净辐射、Pnet（体元吸收/净辐射相关缓冲，含义待核对）、输出图像存储
+    // 3.5 体元中间量：方向、净辐射、Pnet（直射与漫射光合有效辐射）、输出图像存储。
     VkDescriptorBufferInfo dbiDir{voxelio->m_pDirBuffer->buffer, 0, VK_WHOLE_SIZE};
     updates.emplace_back(bindings.makeWrite(m_descSet, VoxelebbindingInd::dir, &dbiDir));
     VkDescriptorBufferInfo dbiNetRad{voxelio->m_pNetRadBuffer->buffer, 0, VK_WHOLE_SIZE};

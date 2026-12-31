@@ -19,6 +19,7 @@
 
 namespace stream {
 
+// 将地表参数按着色器的字段偏移写入单精度记录，包括阻抗路径与粗糙度选项。
 void packEnergySurface(const pxd::PxeSurface& s, float* o)
 {
     o[0] = static_cast<float>(s.lai);
@@ -74,6 +75,7 @@ void packEnergySurface(const pxd::PxeSurface& s, float* o)
     o[54] = static_cast<float>(s.canopyStable);
 }
 
+// 写入当前强迫、短波和长波输入；时间步长及历史间隔由整批像元共享。
 void packEnergyNode(const pxd::PxeNode& node, float* o)
 {
     o[0] = static_cast<float>(node.forcing.ta);
@@ -101,6 +103,7 @@ void packEnergyNode(const pxd::PxeNode& node, float* o)
     o[40] = 0.0f;  // 长波方式（调用方按地表给出）
 }
 
+// 从 GPU 记录恢复地表参数，以量化后的同一份输入做 CPU 影子校验。
 void unpackEnergySurface(const float* in, pxd::PxeSurface& s)
 {
     s.lai = in[0];
@@ -157,6 +160,7 @@ void unpackEnergySurface(const float* in, pxd::PxeSurface& s)
     s.longwaveMode = 0;
 }
 
+// 恢复时次输入并单独返回长波方式；调用方另填时间步长与历史间隔。
 void unpackEnergyNode(const float* in, pxd::PxeNode& node, int& longwaveMode)
 {
     node.forcing = pxd::PxeForcing{in[0], in[1], in[2], in[3], in[4], in[5]};
@@ -179,6 +183,7 @@ void unpackEnergyNode(const float* in, pxd::PxeNode& node, int& longwaveMode)
 }
 
 namespace {
+// 写入定长土壤热历史与剖面；超过设备历史容量就报错，不截断时间序列。
 void packSoil(const pxd::PxeSoil& soil, float* o)
 {
     if (soil.historyCount > kGpuHistory) throw std::runtime_error("soil heat history longer than the GPU state");
@@ -187,6 +192,7 @@ void packSoil(const pxd::PxeSoil& soil, float* o)
     for (int k = 0; k < PXE_COLUMN; ++k) o[kGpuHistory + 1 + k] = static_cast<float>(k < soil.profileCount ? soil.profile[k] : 0.0);
     o[kGpuHistory + 1 + PXE_COLUMN] = static_cast<float>(soil.profileCount);
 }
+// 从固定偏移读回土壤历史、有效长度和土柱温度。
 void unpackSoil(const float* in, pxd::PxeSoil& soil)
 {
     for (int k = 0; k < kGpuHistory; ++k) soil.history[k] = in[k];
@@ -197,6 +203,7 @@ void unpackSoil(const float* in, pxd::PxeSoil& soil)
 static_assert(6 + 2 * (kGpuHistory + 1 + PXE_COLUMN + 1) == kEnergyStateFloats, "state layout");
 }  // namespace
 
+// 按设备布局写入组分温度、稳定度和土壤热状态，供下一时次继续推进。
 void packEnergyState(const pxd::PxeState& s, float* o)
 {
     o[0] = static_cast<float>(s.soilSunlit);
@@ -209,6 +216,7 @@ void packEnergyState(const pxd::PxeState& s, float* o)
     packSoil(s.shade, o + 6 + 44);
 }
 
+// 将槽内单精度状态还原为 CPU 求解核可用的四组分状态。
 void unpackEnergyState(const float* in, pxd::PxeState& s)
 {
     s.soilSunlit = in[0];
@@ -221,6 +229,7 @@ void unpackEnergyState(const float* in, pxd::PxeState& s)
     unpackSoil(in + 6 + 44, s.shade);
 }
 
+// 从设备结果中提取能量通量、迭代信息与收敛诊断。
 pxd::PxeDiagnostics unpackEnergyDiagnostics(const float* in)
 {
     pxd::PxeDiagnostics d{};
@@ -281,6 +290,7 @@ void packUrbanNode(const pxd::PxeUrbanNode& u, float* o)
     if (at != kUrbanNodeFloats) throw std::logic_error("urban node layout");
 }
 
+// 按城市节点的打包顺序恢复气象、辐射与热传导输入，供 CPU 对照。
 void unpackUrbanNode(const float* in, pxd::PxeUrbanNode& u)
 {
     int at = 0;
@@ -313,6 +323,7 @@ void unpackUrbanNode(const float* in, pxd::PxeUrbanNode& u)
     if (at != kUrbanNodeFloats) throw std::logic_error("urban node layout");
 }
 
+// 连续写入八组分温度、Obukhov 长度倒数和场景显热。
 void packUrbanState(const pxd::PxeUrbanState& s, float* o)
 {
     for (int k = 0; k < 8; ++k) o[k] = static_cast<float>(s.t[k]);
@@ -320,6 +331,7 @@ void packUrbanState(const pxd::PxeUrbanState& s, float* o)
     o[9] = static_cast<float>(s.sceneSensible);
 }
 
+// 从城市状态槽恢复八组分温度和下一次迭代的两个反馈量。
 void unpackUrbanState(const float* in, pxd::PxeUrbanState& s)
 {
     for (int k = 0; k < 8; ++k) s.t[k] = in[k];
@@ -327,6 +339,7 @@ void unpackUrbanState(const float* in, pxd::PxeUrbanState& s)
     s.sceneSensible = in[9];
 }
 
+// 读取城市能量收支和迭代诊断；新的组分温度另存于状态缓冲。
 pxd::PxeUrbanResult unpackUrbanResult(const float* in)
 {
     pxd::PxeUrbanResult r{};
@@ -344,6 +357,7 @@ pxd::PxeUrbanResult unpackUrbanResult(const float* in)
     const auto flags = static_cast<std::uint32_t>(in[11]);
     r.converged = flags & 1u;
     r.valid = flags & 2u;
+    r.meltFlux = in[12];
     return r;
 }
 
@@ -366,6 +380,7 @@ constexpr int kPrepJobFloats = 8;
 
 class PixelEnergyGpu::Implementation {
 public:
+    // 创建四组分、城市、短波和气象计算管线，设置各时次共用的缓冲及调度限制。
     Implementation() : device({false, "STREAM pixel EB"})
     {
         kernel = device.kernel(spirv, sizeof(spirv), 6, 16, "pixel_energy");
@@ -394,6 +409,7 @@ public:
         Buffer surface, node, state, diagnostic, index, job, slots, nodes, meteoStatic, meteoOut, meteoMarch;
     };
 
+    // 按设备存储缓冲上限切分像元槽，每块独立持有状态、作业和诊断记录。
     void allocate(std::size_t n)
     {
         // 块大小：每种缓冲都不超过一个存储缓冲的上限（最大的是状态 94 个 float / 槽）。
@@ -423,10 +439,14 @@ public:
         pixels = n;
     }
 
+    // 用全局槽号定位可写块；调用方负责保证槽号在分配范围内。
     Chunk& chunkOf(std::size_t slot) { return chunkList[slot / chunkSize]; }
+    // 查询全局槽号所属的只读块，用于访问求解输出。
     const Chunk& chunkOf(std::size_t slot) const { return chunkList[slot / chunkSize]; }
+    // 以 float 为步长单位，将块内槽号换成映射缓冲中的记录首地址。
     float* at(const Buffer& buffer, std::size_t local, int stride) const { return static_cast<float*>(buffer->data()) + local * stride; }
 
+    // 切换四组分求解核的块级缓冲；时间步和历史间隔的公共绑定保持不变。
     void bindChunk(const Chunk& c)
     {
         device.bind(kernel, 0, c.surface);
@@ -436,6 +456,7 @@ public:
         device.bind(kernel, 5, c.index);
     }
 
+    // 推进一个时次；默认首遍标记慢像元，再按块内索引仅重算这些像元。
     void step(double dt, const pxd::PxeIntervals& intervals)
     {
         ++calls;
@@ -473,6 +494,7 @@ public:
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), lastDeferred);
     }
 
+    // 按批次上限拆分当前块，把偏移、数量、迭代模式和推迟阈值传给计算核。
     void run(std::size_t total, std::uint32_t mode)
     {
         for (std::size_t offset = 0; offset < total;) {
@@ -483,10 +505,12 @@ public:
         }
     }
 
+    // 上传共享光谱和地形表，按像元块切分静态记录与成对的冠层节点。
     void setPrepTables(const std::vector<float>& sun, int bins, double directTotal, double diffuseTotal, const std::vector<float>& leaf,
                        const std::vector<float>& soil, const std::vector<float>& slots, const std::vector<float>& nodeTable,
                        const std::vector<float>& shapes)
     {
+        // 空表也分配一个浮点数的占位空间，保证描述符始终能绑定缓冲。
         const auto upload = [&](const float* values, std::size_t count) {
             auto buffer = device.buffer(std::max<std::size_t>(count, 1) * sizeof(float));
             if (count) std::memcpy(buffer->data(), values, count * sizeof(float));
@@ -514,6 +538,7 @@ public:
         prepReady = true;
     }
 
+    // 逐块调度短波前置核，把当前作业的结果直接写入能量节点缓冲。
     void prepare()
     {
         if (!prepReady) throw std::logic_error("STREAM pixel EB Vulkan: prepare() before setPrepTables()");
@@ -536,6 +561,7 @@ public:
             std::fprintf(stderr, "pixel EB GPU prep: %.3f s (%zu pixels)\n",
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), pixels);
     }
+    // 校验逐像元静态表与行进掩膜的长度，并在每块初始化气象输入和输出。
     void setMeteoStatic(const std::vector<float>& table, const std::vector<float>& marching)
     {
         if (table.size() < pixels * kMeteoStaticFloats || marching.size() < pixels) throw std::logic_error("meteo static table size");
@@ -557,6 +583,7 @@ public:
         meteoReady = true;
     }
 
+    // 返回可写气象帧地址；容量不足时重新分配并更新管线绑定。
     float* meteoFrames(std::size_t floats)
     {
         if (!meteoFrameBuffer || meteoFrameFloats < floats) {
@@ -567,6 +594,7 @@ public:
         return static_cast<float*>(meteoFrameBuffer->data());
     }
 
+    // 用静态表和当前气象帧生成强迫、短波作业及后续时次的行进掩膜。
     void runMeteo()
     {
         if (!meteoReady || !meteoFrameBuffer) throw std::logic_error("STREAM pixel EB Vulkan: runMeteo() before setMeteoStatic() / meteoFrames()");
@@ -590,6 +618,7 @@ public:
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(), pixels);
     }
 
+    // 为城市路径单独分配并绑定地表、节点、状态和结果缓冲。
     void allocateUrban(std::size_t n)
     {
         const std::size_t size = std::max<std::size_t>(n, 1);
@@ -604,6 +633,7 @@ public:
         urbanPixels = n;
     }
 
+    // 一次提交紧排的城市记录；超过分配容量或单次提交上限则抛出异常。
     void stepUrban(std::size_t count)
     {
         ++calls;
@@ -638,16 +668,27 @@ public:
     unsigned long calls = 0;
 };
 
+// 初始化 Vulkan 执行器；设备或管线创建失败由上层决定是否回退。
 PixelEnergyGpu::PixelEnergyGpu() : m_impl(std::make_unique<Implementation>()) {}
+// 通过实现对象释放计算设备、管线和映射缓冲。
 PixelEnergyGpu::~PixelEnergyGpu() = default;
+// 返回实际执行能量平衡计算的设备名称。
 const std::string& PixelEnergyGpu::deviceName() const { return m_impl->device.deviceName(); }
+// 为四组分像元重新规划块和缓冲；此前取得的槽地址不再有效。
 void PixelEnergyGpu::allocate(std::size_t count) { m_impl->allocate(count); }
+// 返回请求的像元槽总数，不计空场景的占位缓冲。
 std::size_t PixelEnergyGpu::count() const { return m_impl->pixels; }
+// 返回实际分配的存储块数，供大场景诊断。
 std::size_t PixelEnergyGpu::chunks() const { return m_impl->chunkList.size(); }
+// 在像元分块就绪后初始化气象插值表及参与推进的像元掩膜。
 void PixelEnergyGpu::setMeteoStatic(const std::vector<float>& table, const std::vector<float>& marching) { m_impl->setMeteoStatic(table, marching); }
+// 为当前时次的格点帧预留指定数量的 float，供主机写入。
 float* PixelEnergyGpu::meteoFrames(std::size_t floats) { return m_impl->meteoFrames(floats); }
+// 暴露整批共享的气象参数区，按时次更新而非逐像元重复上传。
 float* PixelEnergyGpu::meteoShared() { return static_cast<float*>(m_impl->meteoSharedBuffer->data()); }
+// 由已上传的格点帧批量生成求解核与短波前置核的输入。
 void PixelEnergyGpu::runMeteo() { m_impl->runMeteo(); }
+// 按全局槽序拼接各块气象输出，避免主机从显存逐项随机读取。
 void PixelEnergyGpu::copyMeteoOutputs(std::vector<float>& out) const
 {
     out.resize(m_impl->pixels * kMeteoOutputFloats);
@@ -656,87 +697,132 @@ void PixelEnergyGpu::copyMeteoOutputs(std::vector<float>& out) const
         std::memcpy(out.data() + c.begin * kMeteoOutputFloats, c.meteoOut->data(), c.count * sizeof(float) * kMeteoOutputFloats);
     }
 }
+// 定位单像元的气象诊断，包括求解标志和仍在行进的标志。
 const float* PixelEnergyGpu::meteoOutput(std::size_t slot) const
 {
     const auto& c = m_impl->chunkOf(slot);
     return m_impl->at(c.meteoOut, slot - c.begin, kMeteoOutputFloats);
 }
+// 返回指定槽的地表参数写入位置，记录长度为 kEnergySurfaceFloats。
 float* PixelEnergyGpu::surface(std::size_t slot)
 {
     const auto& c = m_impl->chunkOf(slot);
     return m_impl->at(c.surface, slot - c.begin, kEnergySurfaceFloats);
 }
+// 返回当前时次的强迫、辐射和求解选项记录地址。
 float* PixelEnergyGpu::node(std::size_t slot)
 {
     const auto& c = m_impl->chunkOf(slot);
     return m_impl->at(c.node, slot - c.begin, kEnergyNodeFloats);
 }
+// 定位跨时次保留的温度和热历史；初值由主机写入。
 float* PixelEnergyGpu::state(std::size_t slot)
 {
     const auto& c = m_impl->chunkOf(slot);
     return m_impl->at(c.state, slot - c.begin, kEnergyStateFloats);
 }
+// 返回指定槽的只读诊断记录，可直接读取求解后的组分温度。
 const float* PixelEnergyGpu::diagnostic(std::size_t slot) const
 {
     const auto& c = m_impl->chunkOf(slot);
     return m_impl->at(c.diagnostic, slot - c.begin, kEnergyDiagFloats);
 }
+// 以全场共享的秒数和历史间隔推进四组分状态。
 void PixelEnergyGpu::step(double dt, const pxd::PxeIntervals& intervals) { m_impl->step(dt, intervals); }
+// 返回最近一次推进中被转入第二遍求解的像元数。
 std::size_t PixelEnergyGpu::deferredPixels() const { return m_impl->lastDeferred; }
+// 预留城市八组分路径使用的独立记录区。
 void PixelEnergyGpu::allocateUrban(std::size_t count) { m_impl->allocateUrban(count); }
+// 登记短波前置核跨时次复用的分组光谱、静态像元和地形表。
 void PixelEnergyGpu::setPrepTables(const std::vector<float>& sun, int bins, double directTotal, double diffuseTotal,
                                    const std::vector<float>& leaf, const std::vector<float>& soil, const std::vector<float>& slots,
                                    const std::vector<float>& nodeTable, const std::vector<float>& shapes)
 {
     m_impl->setPrepTables(sun, bins, directTotal, diffuseTotal, leaf, soil, slots, nodeTable, shapes);
 }
+// 返回当前槽的短波作业地址，供逐时次填写入射条件。
 float* PixelEnergyGpu::prepJob(std::size_t slot)
 {
     const auto& c = m_impl->chunkOf(slot);
     return m_impl->at(c.job, slot - c.begin, kPrepJobFloats);
 }
+// 在能量迭代之前执行短波作业，结果留在对应节点记录中。
 void PixelEnergyGpu::prepare() { m_impl->prepare(); }
+// 返回城市路径的已分配记录容量，而非当前参与推进的数量。
 std::size_t PixelEnergyGpu::urbanCount() const { return m_impl->urbanPixels; }
+// 返回城市地表参数区首地址，使用与四组分相同的地表记录步长。
 float* PixelEnergyGpu::urbanSurfaces() { return static_cast<float*>(m_impl->urbanSurfaceBuffer->data()); }
+// 返回当前时次紧排的城市强迫与辐射记录区。
 float* PixelEnergyGpu::urbanNodes() { return static_cast<float*>(m_impl->urbanNodeBuffer->data()); }
+// 返回城市状态区；求解前写入初始状态，求解后读取更新值。
 float* PixelEnergyGpu::urbanStates() { return static_cast<float*>(m_impl->urbanStateBuffer->data()); }
+// 返回城市通量与收敛诊断的只读记录区。
 const float* PixelEnergyGpu::urbanResults() const { return static_cast<const float*>(m_impl->urbanResultBuffer->data()); }
+// 只推进城市缓冲前 count 条有效记录，热历史由主机另行提交。
 void PixelEnergyGpu::stepUrban(std::size_t count) { m_impl->stepUrban(count); }
 
 #else
 
 class PixelEnergyGpu::Implementation {};
+// 未编译 Vulkan 时构造即报错，让场景控制层切换到 CPU。
 PixelEnergyGpu::PixelEnergyGpu() { throw std::runtime_error("STREAM was built without Vulkan"); }
+// 无设备构建没有需要额外释放的 GPU 资源。
 PixelEnergyGpu::~PixelEnergyGpu() = default;
+// 未创建设备时无法报告名称，显式拒绝查询。
 const std::string& PixelEnergyGpu::deviceName() const { throw std::logic_error("Vulkan is unavailable"); }
+// 无设备时拒绝分配像元槽，避免假装初始化成功。
 void PixelEnergyGpu::allocate(std::size_t) { throw std::logic_error("Vulkan is unavailable"); }
+// 无设备构建不持有四组分像元槽。
 std::size_t PixelEnergyGpu::count() const { return 0; }
+// 无设备构建不分配任何存储块。
 std::size_t PixelEnergyGpu::chunks() const { return 0; }
+// 无气象计算核，不能上传静态插值表。
 void PixelEnergyGpu::setMeteoStatic(const std::vector<float>&, const std::vector<float>&) { throw std::logic_error("Vulkan is unavailable"); }
+// 无映射区可用于写入格点气象帧。
 float* PixelEnergyGpu::meteoFrames(std::size_t) { return nullptr; }
+// 无共享气象参数区，返回空指针。
 float* PixelEnergyGpu::meteoShared() { return nullptr; }
+// 无气象计算核，拒绝推进气象作业。
 void PixelEnergyGpu::runMeteo() { throw std::logic_error("Vulkan is unavailable"); }
+// 没有设备结果时清空调用方输出，避免复用上一步数据。
 void PixelEnergyGpu::copyMeteoOutputs(std::vector<float>& out) const { out.clear(); }
+// 无逐像元气象诊断记录可读。
 const float* PixelEnergyGpu::meteoOutput(std::size_t) const { return nullptr; }
+// 无地表参数缓冲可写，返回空指针。
 float* PixelEnergyGpu::surface(std::size_t) { return nullptr; }
+// 无能量节点记录可写，返回空指针。
 float* PixelEnergyGpu::node(std::size_t) { return nullptr; }
+// 无跨时次状态缓冲，返回空指针。
 float* PixelEnergyGpu::state(std::size_t) { return nullptr; }
+// 未分配诊断记录，不能取得求解结果。
 const float* PixelEnergyGpu::diagnostic(std::size_t) const { return nullptr; }
+// 无四组分计算核，拒绝执行时间步。
 void PixelEnergyGpu::step(double, const pxd::PxeIntervals&) { throw std::logic_error("Vulkan is unavailable"); }
+// 未执行首遍求解，不存在推迟到第二遍的像元。
 std::size_t PixelEnergyGpu::deferredPixels() const { return 0; }
+// 无设备时拒绝分配城市记录区。
 void PixelEnergyGpu::allocateUrban(std::size_t) { throw std::logic_error("Vulkan is unavailable"); }
+// 无短波前置核，不能登记光谱和几何查找表。
 void PixelEnergyGpu::setPrepTables(const std::vector<float>&, int, double, double, const std::vector<float>&, const std::vector<float>&,
                                    const std::vector<float>&, const std::vector<float>&, const std::vector<float>&)
 {
     throw std::logic_error("Vulkan is unavailable");
 }
+// 无短波作业缓冲可写，返回空指针。
 float* PixelEnergyGpu::prepJob(std::size_t) { return nullptr; }
+// 未编译前置核，不允许把作业视为已完成。
 void PixelEnergyGpu::prepare() { throw std::logic_error("Vulkan is unavailable"); }
+// 无设备构建不持有城市记录。
 std::size_t PixelEnergyGpu::urbanCount() const { return 0; }
+// 无城市地表参数映射区，返回空指针。
 float* PixelEnergyGpu::urbanSurfaces() { return nullptr; }
+// 无城市节点映射区，返回空指针。
 float* PixelEnergyGpu::urbanNodes() { return nullptr; }
+// 无城市温度状态映射区，返回空指针。
 float* PixelEnergyGpu::urbanStates() { return nullptr; }
+// 无城市能量收支记录可读，返回空指针。
 const float* PixelEnergyGpu::urbanResults() const { return nullptr; }
+// 无城市计算核，不允许静默跳过请求的时间步。
 void PixelEnergyGpu::stepUrban(std::size_t) { throw std::logic_error("Vulkan is unavailable"); }
 
 #endif

@@ -13,8 +13,9 @@
 import { noDataMatcher, readFloatTiff } from '../float-tiff.mjs'
 import { metresPerPixel } from './csm.mjs'
 
-export const bandToNm = (value) => { const v = Number(value); return v > 0 && v <= 50 ? v * 1000 : v }
-export const isThermalBandNm = (nm) => bandToNm(nm) > 2500
+// 保留反演模块的旧导出名，判据和三尺度对照工具共用同一实现。
+import { bandToNm, isThermalBand as isThermalBandNm } from '../../src/renderer/src/param-defaults.js'
+export { bandToNm, isThermalBandNm }
 
 // 输入为已换算为 nm 的自定义波段（continuousBands 关闭）；返回各请求波段在引擎 TIFF 中的零基索引。
 // ProjectJson::sensorBands() 将正数四舍五入到 6 位小数、去重、升序，至多保留 800 项。
@@ -65,6 +66,7 @@ export function loadObservation(spec, csm, warnings = []) {
 const NADIR_TOLERANCE_DEG = 1
 const WINDOW_TOLERANCE_M = 1e-6
 
+// 检查比较方式与视角、窗口范围是否相容。
 function checkComparison(obs) {
   const label = `观测 ${obs.name || 'obs'}`
   const comparison = obs.comparison ?? 'pixel'
@@ -82,6 +84,7 @@ function checkComparison(obs) {
 
 // 作用：规整观测（σ 缺省：光学 max(sigmaFloor, relativeSigma × 反射率)，sigmaFloor 缺省 0.005、relativeSigma 缺省 2%；热红外 0.5 K）。
 export const OPTICAL_SIGMA_FLOOR = 0.005
+// 整理波段、像元几何、误差和比较选项供算子使用。
 export function normalizeObservation(obs, warnings = []) {
   const bands = obs.bands.map(bandToNm)
   if (bands.some((nm) => !Number.isFinite(nm) || nm <= 0)) throw new Error(`观测 ${obs.name || 'obs'}：bands 须为正的有限波长`)
@@ -109,6 +112,7 @@ export function normalizeObservation(obs, warnings = []) {
   return normalized
 }
 
+// 优先取波段指定的正标准差，否则按观测值估算。
 export function sigmaOf(obs, band, value) {
   if (obs.sigma[band] > 0) return obs.sigma[band]
   return isThermalBandNm(obs.bands[band]) ? 0.5 : Math.max(obs.sigmaFloor ?? OPTICAL_SIGMA_FLOOR, obs.relativeSigma * Math.abs(value))

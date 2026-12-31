@@ -22,6 +22,7 @@
 #include <stdexcept>
 
 
+// 为启用的激光雷达准备几何和激光波长处的材料响应，模拟失败只报告警告。
 void Raytracing::outputLidar(std::shared_ptr<RaytracingIO>& modelio, std::shared_ptr<FileIO>& fileio, int progressBase)
 {
     if (!modelio || !fileio || !fileio->m_pRaytracingXml) return;
@@ -70,6 +71,7 @@ void Raytracing::outputLidar(std::shared_ptr<RaytracingIO>& modelio, std::shared
         if (const char* value = stream_engine::environment("STREAM_ENGINE_CPU_THREADS"); value && *value)
             threads = std::max(0, std::atoi(value));
         int lastPercent = -1;
+        // 仅当进度跨过下一个 10% 区间时更新提示，避免逐束输出日志。
         const auto progress = [&](double fraction) {
             const int percent = static_cast<int>(fraction * 100.0);
             if (percent / 10 == lastPercent / 10) return;

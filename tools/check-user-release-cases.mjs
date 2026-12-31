@@ -34,9 +34,15 @@ fs.mkdirSync(record,{recursive:true});
 // 引擎取自已打包的 release/win-unpacked，与用户实际拿到的版本一致；sha 用于在报告里留证。
 const engineDir=path.join(root,'release/win-unpacked/resources/engine');
 const engine=path.join(engineDir,'stream-engine.exe');
+// 对引擎、工程及输入输出文件的原始字节计算 SHA-256，供验收记录追溯。
 const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+// 读取 UTF-8 工程或强迫清单，兼容 Windows 工具写入的文件头 BOM。
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));
-const store=createProjectStore({normalizeHostPath:p=>p,windowsPath:p=>p.replaceAll('\\','/')});
+const store=createProjectStore({
+  // 验收使用当前机器上的真实目录，不对宿主路径做额外映射。
+  normalizeHostPath:p=>p,
+  // 提交给引擎的路径统一使用正斜杠。
+  windowsPath:p=>p.replaceAll('\\','/')});
 // 待验收的 4 个示例（卫星 × 强迫数据来源）；report 记录范围声明、引擎哈希与各案例结果。
 const names=['MODIS-ERA5','Landsat-ERA5','MODIS-LSCT','Landsat-LSCT'];
 const report={startedAt:new Date().toISOString(),scope:'Four shipped 4x4 image configurations, actual ERA5/component inputs; no full-image, GUI, clean-install or scientific accuracy acceptance.',engineSha256:sha(engine),caseRoot,results:[]};
@@ -48,10 +54,9 @@ for(const name of names){
   result.projectSha256=sha(projectFile);
   const original=read(projectFile),p=store.readProjectFile(projectFile),r=p.scene.region;
   if(!r?.enabled||(r.endRow-r.startRow)!==4||(r.endColumn-r.startColumn)!==4)throw Error('The shipped project must explicitly select a 4x4 region.');
-  // 步骤 2 的实现是下面的 scan 函数：键名为 file/path/pack/fileName 的字符串视为文件引用，
-  // 绝对路径或跳出案例目录均判为错误；pack 指向的 JSON 清单会被递归展开。
-  // Validate all file references, including files nested in an ERA5 manifest.
+  // 步骤 2：检查 file/path/pack/fileName 引用；遇到 JSON 格式的数据包清单时递归展开。
   const references=[];
+  // 按当前清单所在目录解析引用，检查边界与文件类型并记录每项的相对路径和摘要。
   const scan=(v,base)=>{if(Array.isArray(v)){v.forEach(x=>scan(x,base));return;}if(!v||typeof v!=='object')return;
    for(const [k,x]of Object.entries(v)){if(['file','path','pack','fileName'].includes(k)&&typeof x==='string'&&x){const f=path.resolve(base,x);if(path.isAbsolute(x)||path.relative(folder,f).startsWith('..'))throw Error('Input reference leaves the case: '+x);if(!fs.statSync(f).isFile())throw Error('Missing input: '+x);references.push({path:path.relative(folder,f).replaceAll('\\','/'),sha256:sha(f)});if(k==='pack'&&f.endsWith('.json'))scan(read(f),path.dirname(f));}else scan(x,base);}
   };scan(original,folder);result.inputs=references;

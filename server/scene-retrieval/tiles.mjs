@@ -15,6 +15,7 @@ const MOSAIC_PRODUCTS = ['lai.tif', 'cab.tif', 'soil_moisture.tif', 'component_t
 // 作用：切出 CSM 的一个矩形（行 r0..r0+h−1、列 c0..c0+w−1），地理变换随之平移；对象由 instance 栅格重新统计。
 export function cropCsm(csm, r0, c0, h, w) {
   const { width, resolution } = csm.grid
+  // 按子块边界从原栅格复制连续行片段。
   const take = (src, Type = Float32Array) => {
     const out = new Type(w * h)
     for (let r = 0; r < h; r += 1) out.set(src.subarray((r0 + r) * width + c0, (r0 + r) * width + c0 + w), r * w)
@@ -54,6 +55,7 @@ export function tilingOf(csm, observations, tile = {}, light = {}) {
   const maxObject = Math.max(0, ...csm.objects.map((o) => Math.sqrt(o.area)))
   let maxHeight = 0
   for (const h of csm.chm) if (Number.isFinite(h)) maxHeight = Math.max(maxHeight, h)
+  // 按最大高度和限幅视角估计水平位移。
   const angleShift = (angle) => maxHeight * Math.tan(Math.min(89, Math.abs(Number(angle) || 0)) * Math.PI / 180)
   const maxSunShift = Math.max(angleShift(light?.zenith), ...observations.map((o) => angleShift(o.sun?.zenith)))
   const maxViewShift = Math.max(0, ...observations.map((o) => angleShift(o.view?.vza)))
@@ -96,6 +98,7 @@ export async function runTiled({ csm, observations, outputDir, tiling, runTile, 
   const { files, droppedObjects } = mosaic({ csm, outputDir, results })
   // 块 ok 但缺少其他 ok 块有的产品（如热红外失败的块没有 component_temperature.tif）：拼图里该块核心区为 nodata，逐块记录。
   const produced = new Set()
+  // 筛选该块实际生成且可参与拼接的产品。
   const productsOf = (r) => new Set(MOSAIC_PRODUCTS.filter((name) => {
     const path = join(r.dir, 'pixel', name)
     return r.summary?.files?.includes(path) && existsSync(path)

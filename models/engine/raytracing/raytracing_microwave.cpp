@@ -28,8 +28,10 @@ constexpr double kVisibilityRange = 10000.0;  // 与光学 CPU 路径阴影射�
 constexpr double kDefaultSoilMoisture = 0.25; // 非 BSM 土壤：与体元/面元微波同一缺省
 constexpr int kTransparent = -1;
 
+// 将 GLM 射线坐标转换为 BVH 的三分量表示，不调整轴向。
 Vector3 v3(const glm::vec3& v) { return {v.x, v.y, v.z}; }
 
+// 把 GLM 矩阵前三行按行存储，适配微波射线使用的实例变换。
 AffineTransform affine(const glm::mat4& matrix)
 {
     AffineTransform result;
@@ -38,8 +40,10 @@ AffineTransform affine(const glm::mat4& matrix)
     return result;
 }
 
+// 从索引流定位实际顶点，取局部空间三角形的位置分量。
 glm::vec3 meshPosition(const ObjMesh& mesh, std::size_t index) { return mesh.vertices.at(mesh.indices.at(index)).pos; }
 
+// 优先采用指定线程数，否则查询硬件并发能力。
 int threadCount(int threads)
 {
     if (threads > 0) return threads;
@@ -66,6 +70,7 @@ struct MicrowaveRenderer::Impl {
         double distance{0.0};
     };
 
+    // 从实例命中恢复表面法线、微波类别和材料属性，供主动与被动路径共用。
     Surface surfaceAt(const TriangleHit& hit) const
     {
         const auto& instance = scene->m_instanceio->instances[hit.instance];
@@ -154,6 +159,7 @@ struct MicrowaveRenderer::Impl {
     }
 };
 
+// 保存场景引用和两类微波配置，构建各观测角复用的网格求交结构。
 MicrowaveRenderer::MicrowaveRenderer(const RaytracingIO& scene, const histream::mw3d::Config& passive,
                                      const histream::mw3d::RadarConfig& radar)
     : m_impl(std::make_unique<Impl>())
@@ -184,8 +190,10 @@ MicrowaveRenderer::MicrowaveRenderer(const RaytracingIO& scene, const histream::
     if (radar.enabled) m_impl->radarAtm = stream::buildMicrowaveAtmosphere(radar.atmosphere, freqs);
 }
 
+// 释放渲染器私有的求交结构；借用的场景仍由调用方管理。
 MicrowaveRenderer::~MicrowaveRenderer() = default;
 
+// 在相机网格追踪植被、地表和天空的辐射贡献，输出被动微波观测。
 std::vector<float> MicrowaveRenderer::renderPassive(const SensorMatrix& sensor, const LightSet& light, int threads) const
 {
     const auto& d = *m_impl;
@@ -200,6 +208,7 @@ std::vector<float> MicrowaveRenderer::renderPassive(const SensorMatrix& sensor, 
     const glm::vec3 sun = glm::normalize(light.direction);
     const bool sunUp = sun.y > 0.0f;
     const auto& atm = d.passiveAtm;
+    // 按波段与射线向上分量求经过大气的天空亮温。
     const auto sky = [&](std::size_t b, float upY) { return histream::mw3d::skyBrightnessAlong(atm, b, cfg.skyBrightnessK, upY); };
 
     struct Path { std::vector<double> gamma, tbUp, cumVwc; };
@@ -316,6 +325,7 @@ std::vector<float> MicrowaveRenderer::renderPassive(const SensorMatrix& sensor, 
     return output;
 }
 
+// 在相机网格求取植被和硬表面的主动散射回波，返回雷达波段影像。
 std::vector<float> MicrowaveRenderer::renderRadar(const SensorMatrix& sensor, int threads) const
 {
     const auto& d = *m_impl;
@@ -347,6 +357,7 @@ std::vector<float> MicrowaveRenderer::renderRadar(const SensorMatrix& sensor, in
             p.tau2[b] *= seg;
         }
     };
+    // 新路径从透过率为一、植被回波与累积含水量为零开始。
     const auto reset = [&](Path& p) { p.tau2.assign(nb, 1.0); p.vegCo.assign(nb, 0.0); p.vegCross.assign(nb, 0.0); p.cumVwc.assign(nb, 0.0); };
 
     cpu::parallelRanges(pixels, 32, threadCount(threads), [&](std::size_t begin, std::size_t end) {

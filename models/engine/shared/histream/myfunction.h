@@ -25,7 +25,9 @@
 class myFunction
 {
 public:
+    // 保留工具类的实例化接口，不创建随机数状态。
     myFunction() {};
+    // 工具方法不持有实例资源，无须显式回收。
     ~myFunction() {};
 
 //    static bool sensorNameExist(std::vector<SensorStruct> sensorDatasets, std::string name);

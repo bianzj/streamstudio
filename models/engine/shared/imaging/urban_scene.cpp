@@ -16,6 +16,7 @@
 namespace stream {
 namespace {
 
+// 从城市配置读取数值并处理缺省输入。
 bool readNumber(const CPLJSONObject& object, const char* key, double& value, std::string& problem)
 {
     const auto item = object[key];
@@ -30,6 +31,7 @@ bool readNumber(const CPLJSONObject& object, const char* key, double& value, std
     return true;
 }
 
+// 读取按组分或波段排列的城市参数序列。
 bool readList(const CPLJSONObject& object, const char* key, std::vector<double>& values, std::string& problem)
 {
     const auto item = object[key];
@@ -50,6 +52,7 @@ bool readList(const CPLJSONObject& object, const char* key, std::vector<double>&
 
 }  // namespace
 
+// 将工程中的城市字段整理成建筑几何和辐射参数。
 bool parseUrbanSpec(const CPLJSONObject& object, UrbanSpec& spec, std::string& problem)
 {
     UrbanSpec parsed;
@@ -97,6 +100,7 @@ bool parseUrbanSpec(const CPLJSONObject& object, UrbanSpec& spec, std::string& p
     return true;
 }
 
+// 按城市八组分索引返回输出使用的名称。
 const char* urbanComponentName(int band)
 {
     static const char* names[kUrbanComponents] = {"roof sunlit (K)", "roof shaded (K)", "wall sunlit (K)", "wall shaded (K)",
@@ -104,6 +108,7 @@ const char* urbanComponentName(int band)
     return band >= 0 && band < kUrbanComponents ? names[band] : "";
 }
 
+// 把四组分温度展开成城市观测核要求的八组分顺序。
 std::array<double, kUrbanComponents> urbanFromFour(const std::array<double, 4>& four)
 {
     const double leafSun = std::isfinite(four[2]) ? four[2] : four[0];
@@ -111,12 +116,14 @@ std::array<double, kUrbanComponents> urbanFromFour(const std::array<double, 4>& 
     return {leafSun, leafShade, leafSun, leafShade, four[0], four[1], four[2], four[3]};
 }
 
+// 将城市温度映射回公共的叶片和土壤四组分顺序。
 std::array<double, 4> fourFromUrban(const std::array<double, kUrbanComponents>& u, bool hasLeaves)
 {
     if (hasLeaves) return {u[4], u[5], u[6], u[7]};
     return {u[4], u[5], 0.5 * (u[0] + u[2]), 0.5 * (u[1] + u[3])};
 }
 
+// 按八组分方向权重合成城市像元的热辐亮度和温度。
 bool urbanThermalPixel(const std::array<double, 8>& weights, const std::array<double, kUrbanComponents>& temperatures,
                        const std::vector<double>& wavelengths, double skyTemperature, std::vector<double>& brightness,
                        std::vector<double>& surface)

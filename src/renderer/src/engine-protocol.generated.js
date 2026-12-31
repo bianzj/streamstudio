@@ -40,26 +40,32 @@ for (const solver of ENGINE_SOLVERS) {
   for (const alias of solver.aliases) SOLVER_BY_ALIAS.set(alias, solver)
 }
 
+// 忽略大小写与首尾空白查协议别名；未登记的模式返回 null。
 export function solverDescriptor(mode) {
   return SOLVER_BY_ALIAS.get(String(mode ?? '').trim().toLowerCase()) || null
 }
 
+// 取得引擎工程使用的标准段名，未知模式返回空串。
 export function normalizeSolverMode(mode) {
   return solverDescriptor(mode)?.id || ''
 }
 
+// 兼容旧工程需要的 e 前缀名称，不等同于像元工作台的 ui 名。
 export function legacySolverMode(mode) {
   return solverDescriptor(mode)?.legacy || ''
 }
 
+// 展示协议标签；未知值保留原文，便于排错。
 export function solverLabel(mode) {
   return solverDescriptor(mode)?.label || String(mode ?? '')
 }
 
+// 仅已登记的影像求解器可进入像元管线。
 export function isPixelSolver(mode) {
   return solverDescriptor(mode)?.domain === 'pixel'
 }
 
+// 三维域含独立的 RayTracing，未知模式不归入任何域。
 export function isSceneSolver(mode) {
   return solverDescriptor(mode)?.domain === 'scene'
 }

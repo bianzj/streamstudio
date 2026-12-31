@@ -19,6 +19,7 @@ def _input_quality(ctx, shape):
     return quality_flags(np.nan_to_num(raw, nan=0.0)) if np.isfinite(raw).any() else np.zeros(shape, dtype=np.uint16)
 
 
+# 读取温度和质量层，不可用像元以 NaN 退出后续计算。
 def _temperature(ctx):
     from streamcore.quality import QualityFlag, usable
     values = ctx.array(ctx.field("temperature", required=True))
@@ -28,6 +29,7 @@ def _temperature(ctx):
     return np.where(usable(flags), values, np.nan), flags
 
 
+# 标记输入有效而结果缺失的像元，并登记成功和失败计数。
 def _finish(ctx, values, result, flags, stage):
     from streamcore.quality import QualityFlag
     failed = np.isfinite(values) & ~np.isfinite(result)
@@ -40,6 +42,7 @@ def _finish(ctx, values, result, flags, stage):
     ctx.result.update({"normalizedPixels": int(np.isfinite(result).sum()), "failedPixels": int(failed.sum())})
 
 
+# 优先沿末轴堆叠栅格；否则将定长参数向量广播到各像元。
 def _list_or_param(ctx, input_name, param_name, count):
     if ctx.has(input_name):
         items = ctx.field_list(input_name)
@@ -54,6 +57,7 @@ def _list_or_param(ctx, input_name, param_name, count):
     return None
 
 
+# 将观测温度归一到指定参考观测角与相对方位角。
 def angle(ctx):
     from streamnormal.angle import normalize_directional
 
@@ -84,6 +88,7 @@ def angle(ctx):
     _finish(ctx, values, result, flags, "角度")
 
 
+# 尝试由网格推导经度；无投影信息时明确提示坐标假设。
 def _longitude(ctx):
     grid = ctx.grid
     if not grid.transform:
@@ -121,6 +126,7 @@ def _longitude(ctx):
     return longitude
 
 
+# 根据经度与观测时刻将温度归一至参考地方太阳时。
 def time(ctx):
     from streamnormal.time import normalize_local_solar_time
 
@@ -159,6 +165,7 @@ def time(ctx):
 # ---------------------------------------------------------------------------
 # 降尺度（P4，2026-12-06）：粗分辨率温度 + 细分辨率辅助变量 → 细分辨率温度，保持粗像元温度均值闭合
 # ---------------------------------------------------------------------------
+# 由仿射变换求栅格原点及对角点坐标；未定义空间变换时返回 None。
 def _extent(grid):
     t = grid.transform
     if not t:

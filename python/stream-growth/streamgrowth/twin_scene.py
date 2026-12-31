@@ -23,6 +23,7 @@ import numpy as np
 from .twin_objects import match_objects, object_prefix
 
 
+# 保存单株调查标识、局部平面位置、高度与几何变换信息。
 @dataclass(frozen=True)
 class _Plant:
     key: str | None  # 读取时为显式调查编号，匹配后为稳定 ID
@@ -34,6 +35,7 @@ class _Plant:
     base: float = 0.0
 
 
+# 把调查字段解析为有限数值，无法解析时返回 None。
 def _number(value):
     try:
         result = float(value)
@@ -42,6 +44,7 @@ def _number(value):
     return result if math.isfinite(result) else None
 
 
+# 从位置表生成单株记录，将朝向归一到一周内。
 def _positions(path, warnings):
     plants = []
     with path.open(encoding="utf-8-sig") as f:
@@ -61,6 +64,7 @@ def _positions(path, warnings):
     return plants
 
 
+# 按高度和邻近距离筛选点云局部峰值，避免重复布株。
 def _peaks(cells):
     # 5 cm 稀疏 CHM；相距不足 18 cm 的较低峰合并。不按坐标范围分配稠密栅格。
     radius = 0.18
@@ -76,6 +80,7 @@ def _peaks(cells):
     return peaks
 
 
+# 从调查表或点云提取植株位置，同时记录筛选与缺测情况。
 def _survey(path, warnings):
     plants, cells = [], {}
     plot = None
@@ -121,6 +126,7 @@ def _survey(path, warnings):
     return plants, plot, "canopy-points" if cloud else "survey"
 
 
+# 读取模板顶点，估计用于单株几何缩放的轮廓比例。
 def _profiles(path):
     # 001-stage-01 是有厚度的叶壳：前 24 个顶点与后 24 个一一对应。取中面，
     # 不把上下表面、封边重复计入单面 LAI。沿叶脉从根部到叶尖读取每个横截面。
@@ -178,6 +184,7 @@ def _mesh(profiles, height, diameter, area, leaf_width):
     return centers + width * offsets, faces, width
 
 
+# 写出 OBJ 顶点与三角面，将数组下标转换为从 1 开始的面索引。
 def _write_obj(path, xyz, faces):
     with path.open("w", encoding="ascii", newline="\n") as f:
         f.write("o MaizeLeaf\n")
@@ -185,9 +192,29 @@ def _write_obj(path, xyz, faces):
         np.savetxt(f, faces + 1, fmt="f %d %d %d")
 
 
+# 按当日状态原位更新玉米冠层和叶片参数；缺失性状保留模板值并告警。
 def _properties(cfg, row, height, lai, warnings):
     # 模板其他地物带有外部纹理路径；仅保留本场景引用的自包含光谱。
     cfg["spectra"] = [s for s in cfg["spectra"] if s["name"] in ("maize_leaf", "soil")]
+    # 模板只在导入时迁移；输出前连未被当日状态覆盖的土壤参数也必须采用同一单位。
+    legacy = "soilMoistureUnit" not in cfg
+    if not legacy and cfg["soilMoistureUnit"] != "m3/m3":
+        raise ValueError("模板 soilMoistureUnit 必须是 m3/m3")
+    for item in (*cfg["spectra"], *cfg["materials"]):
+        params = item["params"]
+        for key in ("SMC", "Satwater"):
+            if params.get(key) is None:
+                continue
+            if isinstance(params[key], bool):
+                raise ValueError(f"模板 {item['name']}.{key} 必须是数值，不接受布尔值")
+            value = float(params[key])
+            if legacy and 1.0 < value <= 100.0:
+                warnings.append(f"旧模板 {item['name']}.{key} 由 {value}% 转为 {value / 100.0} m³/m³")
+                value /= 100.0
+            if not 0.0 <= value <= 1.0:
+                raise ValueError(f"模板 {item['name']}.{key} 须在 [0, 1] m³/m³ 内")
+            params[key] = value
+    cfg["soilMoistureUnit"] = "m3/m3"
     spectra = {s["name"]: s["params"] for s in cfg["spectra"]}
     materials = {m["name"]: m["params"] for m in cfg["materials"]}
     canopy = next(c for c in cfg["canopies"] if c["name"] == "maize_crop_canopy")
@@ -202,8 +229,8 @@ def _properties(cfg, row, height, lai, warnings):
             params[target] = value
     moisture = _number(row.get("soil_moisture"))
     if moisture is not None and 0 <= moisture <= 1:
-        spectra["soil"]["SMC"] = materials["soilset"]["SMC"] = 100 * moisture
-        warnings.append("BSM 和土壤材料的 SMC 使用根区体积含水量 × 100 近似，不是实测表层水分")
+        spectra["soil"]["SMC"] = materials["soilset"]["SMC"] = moisture
+        warnings.append("BSM 和土壤材料的 SMC 使用根区体积含水量（m³/m³）近似，不是实测表层水分")
     else:
         warnings.append("无有效根区体积含水量，保留模板土壤水分")
     return float(canopy["leafwidth"])

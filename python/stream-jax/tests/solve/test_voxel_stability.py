@@ -9,13 +9,16 @@ import pytest
 from streamjax.solve.voxel_stability import stability_step
 
 
+# 保存地面摩擦速度和有效高度。
 class Ground(NamedTuple):
     friction_velocity: object
     effective_height: object
 
 
+# 构造场景逆长度、目标量及收敛标记参照。
 def reference(x, sensible, fractions, mask, mode, enabled, advance):
     # aeresist.comp::reportGroundColumn and budget.comp's fixedSensible.
+    # 引擎模式模拟定点量化，精确模式保留原值。
     def report(values, units):
         if mode == "exact":
             return values
@@ -44,6 +47,7 @@ def reference(x, sensible, fractions, mask, mode, enabled, advance):
     return np.array([result, target, h, u, z, delta, converged, True])
 
 
+# 把混合植被场景交给稳定度更新算子。
 def model(x, sensible, fractions, mask, mode, enabled, advance):
     cur, scale, density, air, u, z, beam, lad = x
     aero = Ground(jnp.array([u, .35184, .315, .52]), jnp.array([z, 8.6252, jnp.nan, 5.4]))
@@ -59,6 +63,7 @@ MASK = np.array([True, True, True, False])
 POINT = np.array([-.013, 1.35, 1.17, 297., .41823, 7.2842, 3.6, .81])
 
 
+# 覆盖显热符号、推进开关与有效地面掩码。
 @pytest.mark.parametrize("mode", ["engine", "exact"])
 def test_scene_stability_solver(mode):
     with jax.experimental.enable_x64():

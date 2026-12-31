@@ -2,7 +2,7 @@
 // 文件：result-video.js
 // 功能：结果窗口的“动态视频”页。把一次运行里成序列的模拟影像（逐时刻 / 逐航点 / 逐角度的 TIFF）连成可播放、可导出的视频。
 // 约定：
-//   - 画面只来自模拟影像。整段共用一个拉伸范围，亮度和颜色的变化就是模拟值的变化；
+//   - 序列可使用模拟影像、土壤含水量、空气温度或水平风速。固定拉伸范围时可跨帧比较颜色；逐帧拉伸时需参照各帧色标；
 //   - “平滑过渡”只在相邻两帧之间混合显示，不产生新的模拟数据，时间标签始终取最近的一帧模拟影像；
 //   - 预览与导出用同一个 drawScene，所见即所得（1920×1080）；
 //   - 个别帧读取失败时跳过并提示，不影响其余帧。
@@ -29,6 +29,7 @@ const END_HOLD = 0.8        // 循环播放时最后一帧停留的秒数
 const PRODUCTS = [[/^soil_water/i, '土壤含水量'], [/^fluid_air_temperature/i, '空气温度'], [/^fluid_wind/i, '水平风速'], [/^(?:T|SZA)=/i, '模拟影像']]
 const KIND_LABELS = { time: '时间序列', cruise: '巡航航点', angle: '观测角度' }
 const luts = {}
+// 按色带名延迟构建并缓存颜色查找表。
 const lut = (name) => (luts[name] ||= buildLut(COLORMAPS[name].stops))
 
 // ---------- 序列识别 ----------
@@ -36,6 +37,7 @@ function timeValue(text) {
   const match = String(text || '').match(/DOY\s*(\d+)\D+(\d{1,2})\D(\d{1,2})/i)
   return match ? Number(match[1]) + Number(match[2]) / 24 + Number(match[3]) / 1440 : Number(text)
 }
+// 将可识别的年积日和时刻转为帧标签，无法匹配时保留原文。
 function timeText(text) {
   const match = String(text || '').match(/DOY\s*(\d+)\D+(\d{1,2})\D(\d{1,2})/i)
   return match ? `DOY ${match[1]}  ${match[2].padStart(2, '0')}:${match[3]}` : String(text || '')
@@ -44,6 +46,7 @@ function timeText(text) {
 // 作用：把结果文件列表归成序列 [{ key, kind, product, files, labels }]。只有至少 2 帧的才算。
 export function findSequences(files) {
   const groups = new Map()
+  // 按序列类型与分组键收集帧文件，避免不同维度混排。
   const add = (kind, key, file) => {
     const id = `${kind}|${key}`
     if (!groups.has(id)) groups.set(id, { key: id, kind, files: [] })
@@ -58,12 +61,17 @@ export function findSequences(files) {
     else if (file.viewZenith) add('angle', base.replace(/_VZA=-?[\d.]+(?=_)/i, '').replace(/_VAA=-?[\d.]+?(?=_|\.tiff?$)/i, ''), file)
   }
   const order = {
+    // 按模拟时刻从早到晚排序，不依赖文件名顺序。
     time: (a, b) => timeValue(a.simulationTime) - timeValue(b.simulationTime),
+    // 从文件名提取航点编号后按数值排序。
     cruise: (a, b) => Number(a.name.match(/_P=(\d+)/i)[1]) - Number(b.name.match(/_P=(\d+)/i)[1])
   }
   const label = {
+    // 用模拟时间而非文件创建时间标记帧。
     time: (file) => timeText(file.simulationTime),
+    // 将文件中的零基航点编号转换为从1开始的显示编号。
     cruise: (file) => `${t('航点')} ${Number(file.name.match(/_P=(\d+)/i)[1]) + 1}`,
+    // 用观测天顶角与方位角共同标识当前视线。
     angle: (file) => `VZA ${Number(file.viewZenith)}°  VAA ${Number(file.viewAzimuth)}°`
   }
   // 主平面 / 垂直主平面：方位相差 180° 的观测属于同一平面，每个平面单独成一条，从一侧连续扫到另一侧；
@@ -73,6 +81,7 @@ export function findSequences(files) {
     if (group.kind !== 'angle') { list.push(group); continue }
     const oblique = group.files.filter((file) => Number(file.viewZenith) !== 0)
     const nadir = group.files.filter((file) => Number(file.viewZenith) === 0)
+    // 将反向方位归并到同一观测平面，角度精度为0.01度。
     const plane = (file) => Math.round((((Number(file.viewAzimuth) % 180) + 180) % 180) * 100) / 100 % 180
     const planes = [...new Set(oblique.map(plane))].sort((a, b) => a - b)
     if (planes.length > 2) {
@@ -81,6 +90,7 @@ export function findSequences(files) {
       continue
     }
     for (const azimuth of planes) {
+      // 依据方位角所在半圆为天顶角赋符号，便于沿观测平面排序。
       const signed = (file) => (((Number(file.viewAzimuth) % 360) + 360) % 360 < 180 ? 1 : -1) * Number(file.viewZenith)
       const files = [...oblique.filter((file) => plane(file) === azimuth), ...nadir.slice(0, 1)].sort((a, b) => signed(a) - signed(b))
       list.push({ key: `${group.key}|${azimuth}`, kind: 'angle', files })
@@ -98,6 +108,7 @@ export function findSequences(files) {
   }
   // 同一次运行里模拟影像排在前面；不同运行保持原来的新旧顺序。
   const runs = [...new Set(result.map((item) => item.files[0].runId || ''))]
+  // 按运行顺序排列各序列，同一运行优先展示模拟影像。
   const rank = (item) => runs.indexOf(item.files[0].runId || '') * 10 + (item.product === '模拟影像' ? 0 : 1)
   return result.sort((a, b) => rank(a) - rank(b))
 }
@@ -115,16 +126,19 @@ function describeBands(names) {
     return { index, wavelength, thermal, reflectance, unit: unit === '-' ? '' : unit.replace(/\bum\b/g, 'µm').replace(/-([12])(?!\d)/g, (_, power) => (power === '1' ? '⁻¹' : '⁻²')), base, suffix }
   })
 }
+// 翻译波段基本名称并保留附加标记。
 const bandTitle = (band) => t(band.base) + band.suffix
 
 // 可选画面。每个画面由 1–2 个窗格组成：color = 三通道合成，scalar = 单波段加色带。
 function availableViews(bands) {
+  // 在指定光谱区间选出波长最接近目标的波段。
   const near = (low, high, target) => bands.filter((band) => band.wavelength >= low && band.wavelength <= high)
     .sort((a, b) => Math.abs(a.wavelength - target) - Math.abs(b.wavelength - target))[0]
   const blue = near(430, 520, 475), green = near(521, 600, 560), red = near(601, 700, 668), nir = near(760, 1000, 842)
   const thermal = bands.find((band) => band.thermal)
   const truth = red && green && blue && { type: 'color', title: '真彩色', bands: [red, green, blue], joint: true }
   const falseColor = nir && red && green && { type: 'color', title: '近红外假彩色', bands: [nir, red, green], joint: false }
+  // 把单个波段封装为标量显示窗格。
   const scalar = (band) => ({ type: 'scalar', band })
   const views = []
   const color = truth || falseColor
@@ -160,6 +174,7 @@ function cropFrames(frames) {
   }
 }
 
+// 跨帧按步长采样有效像元并排序估计分位数，无可用值则返回null。
 function percentiles(arrays, fractions, accept) {
   const count = arrays.reduce((sum, array) => sum + array.length, 0)
   const stride = Math.max(1, Math.floor(count / 400000))
@@ -170,6 +185,7 @@ function percentiles(arrays, fractions, accept) {
   return fractions.map((fraction) => sorted[Math.round((sorted.length - 1) * fraction)])
 }
 
+// 根据色标跨度选择零至三位小数，避免相邻刻度无法区分。
 function valueText(value, span) {
   const digits = span >= 20 ? 0 : span >= 2 ? 1 : span >= 0.2 ? 2 : 3
   return value.toFixed(digits)
@@ -193,8 +209,10 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
 
   host.innerHTML = `<div class="video-player"><div class="video-loading" role="status">正在读取影像…</div></div>`
   const root = host.firstElementChild
+  // 只在当前播放器根节点下查询控件。
   const find = (selector) => root.querySelector(selector)
 
+  // 先读取帧信息生成可用显示方案，再加载选中方案所需像元。
   async function load() {
     const info = await api.resultFrame(sequence.files[0].path, [], 0)
     const bands = describeBands(info.bandNames)
@@ -213,6 +231,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     const maximumSide = Math.max(128, Math.min(1280, Math.floor(Math.sqrt(pixels))))
     const loaded = new Array(sequence.files.length)
     let next = 0, done = 0, failed = 0, lastError = ''
+    // 从共享索引领取帧读取任务，视图失效时停止并更新加载进度。
     const worker = async () => {
       while (next < sequence.files.length && !disposed && token === loadView.token) {
         const index = next++
@@ -266,13 +285,17 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
       if (values.filter(Number.isFinite).length > 1) curve = { band: scalar.band, values }
     }
   }
+  // 从所选帧估计单波段色标范围，常量场向两侧各扩展0.5。
   function scalarRange(pane, list) {
     const range = percentiles(list.map((frame) => frame.values.get(pane.band.index)), [0.01, 0.99], (v) => !pane.band.thermal || v > 0) || [0, 1]
     return range[1] > range[0] ? range : [range[0] - 0.5, range[0] + 0.5]
   }
+  // 优先采用手选色带，否则区分热红外、反射率和其他标量。
   const paneMap = (pane) => settings.colormap || (pane.band.thermal ? 'inferno' : pane.band.reflectance ? 'gray' : 'viridis')
+  // 仅在逐帧拉伸的标量窗格重算范围，其余沿用序列范围。
   const paneRange = (pane, paneIndex, frame) => (settings.range === 'frame' && pane.type === 'scalar' ? (frame.ranges ||= {})[pane.band.index] ||= scalarRange(pane, [frame]) : ranges[paneIndex])
 
+  // 按帧和窗格缓存着色结果，避免重复绘制时再次转换像元。
   function surface(frameIndex, paneIndex) {
     const key = `${frameIndex}|${paneIndex}`
     if (surfaces.has(key)) return surfaces.get(key)
@@ -322,6 +345,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     context.textBaseline = 'alphabetic'
     context.fillText(value, x, y)
   }
+  // 在画布上绘制固定位置的品牌标识。
   function brand(context) {
     const height = 40, y = 44, right = WIDTH - MARGIN
     context.font = `800 21px ${FONT}`
@@ -334,6 +358,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     text(context, 'STREAM', x + 13, y + 28, { size: 21, weight: 800, color: '#fff' })
     text(context, 'STUDIO', x + a + 15, y + 28, { size: 21, weight: 800, color: '#fff' })
   }
+  // 按连续播放位置绘制帧与时间轴，邻帧混合只影响显示。
   function drawScene(context, at) {
     const last = frames.length - 1
     const clamped = Math.max(0, Math.min(last, at))
@@ -348,6 +373,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     // 画面区：并排或上下排，取影像更大的一种。
     const top = 122, bottom = HEIGHT - (curve ? 196 : 96), gap = 48, caption = 44, bar = panes.some((pane) => pane.type === 'scalar') ? 66 : 0
     const { width: iw, height: ih } = frames[0]
+    // 在可用画布内按行列布局计算保持宽高比的缩放系数。
     const fit = (columns, rows) => Math.min((WIDTH - 2 * MARGIN - gap * (columns - 1)) / columns / iw, ((bottom - top - 20 * (rows - 1)) / rows - caption - bar) / ih)
     const count = panes.length
     const inRow = count === 1 || fit(count, 1) >= fit(1, count)
@@ -381,6 +407,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
           context.fillRect(x + w * i / 256, y + h + 14, w / 256 + 1, 14)
         }
         context.strokeStyle = TRACK; context.lineWidth = 1.5; context.strokeRect(x, y + h + 14, w, 14)
+        // 将色标相对位置换算为带单位的实际数值。
         const tick = (fraction) => `${valueText(low + (high - low) * fraction, high - low)}${fraction === 1 && pane.band.unit ? ` ${pane.band.unit}` : ''}`
         context.font = `500 22px ${FONT}`
         const middle = context.measureText(tick(1)).width + context.measureText(tick(0.5)).width / 2 + 16 < w / 2
@@ -395,6 +422,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
   function timeline(context, at, nearest) {
     const x0 = MARGIN, x1 = WIDTH - MARGIN
     const begin = frames[0].time, span = frames.at(-1).time - begin || 1
+    // 按相邻模拟时刻插值，将连续帧索引映射到时间轴坐标。
     const xAt = (index) => {
       const i = Math.floor(index), f = index - i
       const time = frames[i].time + (i + 1 < frames.length ? (frames[i + 1].time - frames[i].time) * f : 0)
@@ -404,7 +432,9 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     if (curve) {
       const finite = curve.values.filter(Number.isFinite)
       const low = Math.min(...finite), high = Math.max(...finite)
+      // 将曲线值映射到绘图区，常量序列放在垂直中线。
       const yAt = (value) => baseY - 14 - 74 * (high > low ? (value - low) / (high - low) : 0.5)
+      // 沿时间轴连接曲线有效点，在缺失处断开路径。
       const path = () => { let pen = false; context.beginPath(); curve.values.forEach((value, i) => { if (!Number.isFinite(value)) { pen = false; return } context[pen ? 'lineTo' : 'moveTo'](xAt(i), yAt(value)); pen = true }) }
       context.lineJoin = 'round'
       context.lineWidth = 3
@@ -425,6 +455,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     text(context, frames[0].label, x0, baseY + 32, { size: 20, color: DIM })
     text(context, frames.at(-1).label, x1, baseY + 32, { size: 20, color: DIM, align: 'right' })
   }
+  // 重绘预览画布，同步最近一帧的滑块与文字标签。
   function draw() {
     const canvas = find('canvas')
     if (!canvas || !frames.length) return
@@ -448,6 +479,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     if (recording) recording.progress(Math.min(1, position / end))
     raf = requestAnimationFrame(tick)
   }
+  // 至少两帧时开始动画循环，防止重复调度播放回调。
   function play() {
     if (playing || frames.length < 2) return
     if (position >= frames.length - 1) position = 0
@@ -456,17 +488,20 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     raf = requestAnimationFrame(tick)
     syncPlay()
   }
+  // 停止动画请求，限制当前位置到已有帧范围并更新按钮。
   function pause() {
     playing = false
     cancelAnimationFrame(raf)
     position = Math.min(position, Math.max(0, frames.length - 1))
     syncPlay()
   }
+  // 根据播放状态切换图标和按钮标签。
   function syncPlay() {
     const button = find('.video-play')
     if (!button) return
     button.innerHTML = playing ? '<svg><use href="#i-pause"/></svg><span>暂停</span>' : '<svg><use href="#i-play"/></svg><span>播放</span>'
   }
+  // 暂停后按整数帧偏移定位，超出范围时停在首尾帧。
   function step(offset) {
     pause()
     position = Math.max(0, Math.min(frames.length - 1, Math.round(position) + offset))
@@ -489,10 +524,12 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     const chunks = []
     let keep = false
     const button = find('.video-export')
+    // 协调页面隐藏和恢复时的录制状态与动画时钟。
     const visibility = () => {
       if (recorder.state === 'inactive') return
       if (document.hidden) { cancelAnimationFrame(raf); recorder.pause() } else { recorder.resume(); lastTick = performance.now(); raf = requestAnimationFrame(tick) }
     }
+    // 解除录制事件监听并恢复播放器控件及样式。
     const close = () => {
       document.removeEventListener('visibilitychange', visibility)
       stream.getTracks().forEach((track) => track.stop())
@@ -500,8 +537,11 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
       pause()
       if (!disposed) { button.querySelector('span').textContent = '导出视频'; root.classList.remove('is-recording') }
     }
+    // 只收集非空的编码数据块，待停止后统一导出。
     recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data) }
+    // 提示录制错误并请求停止，设备已停止时直接清理。
     recorder.onerror = (event) => { toast('视频导出失败', event.error?.message || '', 'error'); if (recorder.state !== 'inactive') recorder.stop(); else close() }
+    // 释放录制资源，仅在确认保留且有数据时创建下载链接。
     recorder.onstop = () => {
       close()
       if (!keep || !chunks.length) return
@@ -514,8 +554,11 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
       toast('视频已导出', link.download)
     }
     recording = {
+      // 标记录制结果可保存并停止播放和录制。
       finish: () => { keep = true; playing = false; if (recorder.state !== 'inactive') recorder.stop() },
+      // 结束录制但不设置保存标志，避免下载未完成的视频。
       cancel: () => { if (recorder.state !== 'inactive') recorder.stop() },
+      // 将导出比例换算为整数百分数并更新停止按钮。
       progress: (fraction) => { button.querySelector('span').textContent = `${t('停止导出')} ${Math.round(fraction * 100)}%` }
     }
     root.classList.add('is-recording')
@@ -526,6 +569,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
 
   // ---------- 控件 ----------
   function build() {
+    // 转义选项值与名称，按当前设置标记选中项。
     const option = (value, label, selected) => `<option value="${escapeHtml(value)}" ${selected ? 'selected' : ''}>${escapeHtml(label)}</option>`
     root.innerHTML = `<div class="video-stage"><canvas width="${WIDTH}" height="${HEIGHT}" role="img" aria-label="模拟影像动态视频"></canvas></div>
       <div class="video-transport"><button class="button primary video-play" type="button"></button><input class="range video-slider" type="range" min="0" step="0.01" aria-label="播放位置"><button class="button ghost video-full" type="button">全屏</button><button class="button ghost video-export" type="button"><svg><use href="#i-import"/></svg><span>导出视频</span></button></div>
@@ -555,6 +599,7 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
       draw()
     }))
   }
+  // 使进度范围和播放控件与已加载的帧、过渡选项一致。
   function syncControls() {
     find('.video-slider').max = String(frames.length - 1)
     const scalar = views[settings.view].panes.some((pane) => pane.type === 'scalar')
@@ -562,15 +607,18 @@ export function createResultVideo({ host, sequence, api, toast, escapeHtml }) {
     find('.video-note').textContent = `${frames.length} ${t('帧模拟影像')}${skipped ? ` · ${skipped} ${t('帧读取失败，已跳过')}` : ''} · ${t('平滑过渡只混合相邻两帧的画面，不增加模拟数据。')}`
     syncPlay()
   }
+  // 仅在播放器仍挂载时显示转义后的加载错误。
   function fail(error) {
     if (disposed) return
     root.innerHTML = `<div class="video-loading">${escapeHtml(error.message)}</div>`
   }
+  // 页面语言变化后重绘已有画面，不重新加载影像。
   const relabel = () => { if (frames.length && find('.video-stage')) { syncControls(); draw() } }
   window.addEventListener('streamstudio:languagechange', relabel)
   load().catch(fail)
 
   return {
+    // 停止播放并移除监听器，释放帧和着色缓存。
     dispose() {
       disposed = true
       playing = false

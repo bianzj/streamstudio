@@ -113,6 +113,7 @@ layout(std430, binding = 13) readonly buffer UrbanRecords { PxUrbanRecord urbanR
 layout(std430, binding = 14) readonly buffer UrbanClasses { float urbanClasses[]; };  // [地类][4 + 3·光学波段]：墙/屋顶/街道发射率、保留、屋顶/墙/街道反射率（NaN = 地面值）
 layout(std430, binding = 15) readonly buffer UrbanExchanges { float urbanExchanges[]; };  // [槽][35]：矩阵 25、天空 5、墙面积 4、ok
 
+// 从城市缓存恢复天空与墙面交换矩阵，以槽号标记缓存是否可用。
 PxExchange loadExchange(int slot, out bool have)
 {
     PxExchange e;
@@ -141,6 +142,7 @@ float rowTableAt(int slot, int which, float lai)
     return px_clamp(px_catmullRom(p0, p1, p2, p3, t), 0.0, 1.0);
 }
 
+// 将设备上的地类结构记录还原为单源核的垄行或树冠参数。
 PxStructure loadStructure(int code)
 {
     PxGpuStructure g = structures[code];
@@ -256,11 +258,13 @@ bool pixelSoilDry(PxRecord r, PxClass c)
     return c.soil != 0 && px_isfinite(r.reserved) && r.reserved > 0.8 && r.reserved <= 1.0;
 }
 
+// 有合法像元干土发射率时覆盖地类值，否则沿用地类常数。
 float soilFixedOf(PxRecord r, PxClass c)
 {
     return pixelSoilDry(r, c) ? r.reserved : c.soilFixed;
 }
 
+// 组合含水量修正和可选 Hapke 方向表，像元缩放后的发射率不超过一。
 float soilEmissivityOf(PxRecord r, PxClass c, float view)
 {
     float fixedValue = soilFixedOf(r, c);
@@ -272,6 +276,7 @@ float soilEmissivityOf(PxRecord r, PxClass c, float view)
 
 
 
+// 根据记录标志选择成像管线，各管线只处理本路径负责的像元并写回状态。
 void main()
 {
     uint i = gl_GlobalInvocationID.x;

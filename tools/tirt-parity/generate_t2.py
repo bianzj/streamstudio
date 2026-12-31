@@ -47,6 +47,7 @@ def spectra():
     return rho, tau, soil
 
 
+# 计算平地垄行和树冠的能量平衡辐射收支，连同来源信息写入对照文件。
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tirt", default=None, help="TiRT checkout (default: STREAM_TIRT_ROOT, else C:/work/tirt)")
@@ -68,6 +69,7 @@ def main():
     for name, values in (("leafrho", rho), ("leaftau", tau), ("soilrho", soil)):
         lines.append(f"spectrum {name} " + " ".join(repr(values[start]) for start in range(0, BANDS, GROUP)))
 
+    # 将数值转成可回读的浮点文本，用空格分隔各列。
     def fmt(values):
         return " ".join(repr(float(v)) for v in values)
 

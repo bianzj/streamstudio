@@ -1,3 +1,4 @@
+// 像元反演参照：通过原生成像链路生成供 JAX 检查的单像元产品。
 #include "inversion.h"
 #include "assimilation.h"
 

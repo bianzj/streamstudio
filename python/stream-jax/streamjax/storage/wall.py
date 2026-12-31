@@ -26,6 +26,7 @@ class EdgeFractions(tuple):
 jax.tree_util.register_pytree_node(EdgeFractions, lambda x: ((), tuple(x)), lambda aux, _: EdgeFractions(aux))
 
 
+# 从面元默认设置取得墙层内的分格边界比例。
 def _default_fractions():
     return EdgeFractions(default_settings("fe")["param.soil.wall_edge_fractions"])
 
@@ -44,33 +45,41 @@ class WallSlab(NamedTuple):
     indoor_coefficient: jnp.ndarray
     edge_fractions: EdgeFractions | None = None
 
+    # 优先选择墙体自定义分格，未指定时使用默认值。
     @property
     def fractions(self) -> tuple:
         return self.edge_fractions if self.edge_fractions is not None else _default_fractions()
 
+    # 相邻分格边界组成一个计算单元。
     @property
     def cells_per_layer(self) -> int:
         return len(self.fractions) - 1
 
+    # 按厚度数组首维确定材料层数。
     @property
     def layers(self) -> int:
         return int(self.thickness.shape[0])
 
+    # 将材料层数乘每层网格数得到总单元数。
     @property
     def cells(self) -> int:
         return self.layers * self.cells_per_layer
 
+    # 由全局单元号定位所属材料层。
     def _layer(self, i):
         return i // self.cells_per_layer
 
+    # 按相邻边界的比例差分配当前层厚度。
     def width(self, i):
         fr = self.fractions
         j = i % self.cells_per_layer
         return self.thickness[self._layer(i)] * (fr[j + 1] - fr[j])
 
+    # 查取单元所在材料层的导热率。
     def cell_conductivity(self, i):
         return self.conductivity[self._layer(i)]
 
+    # 查取单元所在材料层的热容。
     def cell_capacity(self, i):
         return self.capacity[self._layer(i)]
 
@@ -80,9 +89,11 @@ class WallSlab(NamedTuple):
             return self.cell_conductivity(i) / (0.5 * (self.width(i) + self.width(i - 1)))
         return 1.0 / (0.5 * self.width(i - 1) / self.cell_conductivity(i - 1) + 0.5 * self.width(i) / self.cell_conductivity(i))
 
+    # 以首格半宽计算外表面的单位面积热导。
     def surface_conductance(self):
         return self.cell_conductivity(0) / (0.5 * self.width(0))
 
+    # 将末格半宽热阻与室内对流热阻串联。
     def indoor_conductance(self):
         last = self.cells - 1
         return 1.0 / (0.5 * self.width(last) / self.cell_conductivity(last) + 1.0 / self.indoor_coefficient)
@@ -91,6 +102,7 @@ class WallSlab(NamedTuple):
         """Heat flux from the innermost cell to the indoor air (W m-2, towards the room positive)."""
         return self.indoor_conductance() * (profile[self.cells - 1] - self.indoor_k)
 
+    # 用室内侧热通量反推内壁表面绝对温度。
     def inner_surface_k(self, profile):
         return self.indoor_k + self.indoor_flux(profile) / self.indoor_coefficient
 
@@ -138,6 +150,7 @@ class WallResponse(NamedTuple):
     slope: jnp.ndarray
     conductance: jnp.ndarray
 
+    # 由首格温度响应修正墙表面热导。
     def flux_slope(self):
         return self.conductance * (1.0 - self.slope[0])
 
@@ -145,6 +158,7 @@ class WallResponse(NamedTuple):
         """Heat flux into the wall (W m-2), positive inward."""
         return self.conductance * ((1.0 - self.slope[0]) * surface - self.offset[0])
 
+    # 将外表温度代入各墙格的仿射响应。
     def profile(self, surface):
         return self.offset + self.slope * surface
 
@@ -160,6 +174,7 @@ def wall(previous, slab: WallSlab, dt, inner_source=0.0, *, variant="fe", settin
     return _wall_fe(previous, slab, dt, inner_source)
 
 
+# 组装逐格温度响应和外表面热导。
 def _wall_fe(previous, slab, dt, inner_source):
     n = slab.cells
     upper, diagonal, rhs, boundary = [None] * n, [None] * n, [None] * n, [None] * n

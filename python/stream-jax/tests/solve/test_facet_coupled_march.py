@@ -25,15 +25,18 @@ from streamjax.solve.newton_step import newton_step
 from streamjax.solve.node_balance import Air, GroundEnv, SideRadiation
 
 
+# 为耦合推进测试启用双精度。
 @pytest.fixture(autouse=True)
 def x64():
     with jax.experimental.enable_x64():
         yield
 
 
+# 检查默认阻尼接受 JAX 跟踪的迭代编号。
 def test_facet_newton_default_damping_accepts_traced_iteration():
     settings = load("fe", overrides={"control.damping_other": [[2, .7], [4, .5], [8, .3]]})
 
+    # 按叶片开关和迭代次数执行一次温度更新。
     @jax.jit
     def update(residual, iteration, leaf):
         return newton_step(300., residual, 1., iteration=iteration, is_leaf=leaf,
@@ -46,6 +49,7 @@ def test_facet_newton_default_damping_accepts_traced_iteration():
     np.testing.assert_allclose(newton_step(300., 2., 1., .25, settings=settings), 300.5)
 
 
+# 准备面元稳定度和历时推进的原生内核。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     source = Path(__file__).with_name("facet_coupling_reference.cpp")
@@ -56,6 +60,7 @@ def native(tmp_path_factory):
         check=True,
     )
 
+    # 将测试参数送入参照程序并解析数值向量。
     def call(mode, *args):
         out = subprocess.run(
             [exe, mode], input=" ".join(str(x) for x in args), text=True, capture_output=True, check=True
@@ -65,8 +70,10 @@ def native(tmp_path_factory):
     return call
 
 
+# 比较气柱稳定度更新及其前后向梯度。
 @pytest.mark.parametrize("advance", [False, True])
 def test_column_stability(native, advance):
+    # 组装显热、目标逆长度、变化量和气动输出。
     def evaluate(x):
         raw = jnp.array(
             [
@@ -106,6 +113,7 @@ def test_column_stability(native, advance):
             axis=-1,
         )
 
+    # 把原生两气柱输出排为每柱八项。
     def ref(x):
         return native("stability", x, 0, 0, int(advance)).reshape(2, 8)
 
@@ -116,6 +124,7 @@ def test_column_stability(native, advance):
         np.testing.assert_allclose(jac(evaluate)(0.0), fd, rtol=0.003, atol=8e-5)
 
 
+# 构造固定交换图与历时节点。
 def scene(beam=370.0, resistance=210.0, conductivity=1.35):
     graph = make_facet_graph(
         [4] * 4, [3, 0, 0, 3], [0, INACTIVE_SIDE, INACTIVE_SIDE, 0], [0, 1, 1, 1, 2], [3, 0], [1, 1]
@@ -125,6 +134,7 @@ def scene(beam=370.0, resistance=210.0, conductivity=1.35):
         lit, shade = [], []
         for f in range(2):
 
+            # 按短波与阻抗准备地面能量算例。
             def record(sw):
                 rad = SideRadiation(sw, 0.0, 0.0, 0.0)
                 return GroundEnv(
@@ -151,10 +161,12 @@ def scene(beam=370.0, resistance=210.0, conductivity=1.35):
     return graph, nodes
 
 
+# 每个面元只取实际参与换热的一侧。
 def active(x):
     return x[jnp.arange(2), jnp.array([0, 1])]
 
 
+# 收集过程量、末步土柱及收敛标记。
 def run(beam, count, mode="exact"):
     graph, nodes = scene(beam)
     result = facet_time_march(graph, nodes[:count], mode=mode)
@@ -162,6 +174,7 @@ def run(beam, count, mode="exact"):
     f = nodes[count - 1].sunlit_fraction
     lit, shade = step.sunlit, step.shaded
 
+    # 在活动侧按受光比例混合两状态量。
     def mix(x, y):
         return f * active(x) + (1.0 - f) * active(y)
 
@@ -184,7 +197,9 @@ def run(beam, count, mode="exact"):
     ), step.converged
 
 
+# 核对瞬态温度剖面、耦合通量及其导数。
 def test_transient_profile_coupled_fluxes_and_derivatives(native):
+    # 按两步历程运行原生热平衡。
     def ref(x):
         return native("march", x, 210.0, 1.35, 2)
 
@@ -201,6 +216,7 @@ def test_transient_profile_coupled_fluxes_and_derivatives(native):
     np.testing.assert_allclose(reverse, np.dot(fd, weights), rtol=1e-5, atol=1e-7)
 
 
+# 用对数参数扰动检查场景级灵敏度。
 def test_scene_log_sensitivities(native):
     graph, nodes = scene()
     node = nodes[0]
@@ -212,6 +228,7 @@ def test_scene_log_sensitivities(native):
     )()
     assert np.all(result.valid)
 
+    # 提取两个面元各七项的原生过程量。
     def ref(rs, k):
         return native("march", 370.0, rs, k, 1)[:14].reshape(2, 7)
 
@@ -226,6 +243,7 @@ def test_scene_log_sensitivities(native):
         )
 
 
+# 确认水体不产生地面参数灵敏度。
 def test_water_objects_excluded_from_ground_sensitivity():
     # Native G2a iterates from scene.leafFacetCount for ground parameters.
     from streamjax.solve.node_balance import ObjectEnv, ShellEnv
@@ -233,6 +251,7 @@ def test_water_objects_excluded_from_ground_sensitivity():
     graph = make_facet_graph([1, 1], [1, 1], [0, 0], [0, 0, 0], [], [])
     air = Air(1.15, 1000.0, 12.0, 293.0)
 
+    # 构造启用水体属性的薄壳算例。
     def record(sw):
         return ShellEnv(
             ObjectEnv(294.0, 294.0, SideRadiation(sw, 0.0, 0.0, 0.0), air, wind=2.0),
@@ -249,6 +268,7 @@ def test_water_objects_excluded_from_ground_sensitivity():
     np.testing.assert_array_equal(result.dlog, 0.0)
 
 
+# 通过差分核实街道路面与墙体反馈的精确模式梯度。
 def test_exact_road_wall_feedback_gradient():
     from streamjax.aero.urban_canyon import canyon_geometry
     from streamjax.solve.facet_canyon import FacetUrbanBoundary, UrbanRole
@@ -267,7 +287,9 @@ def test_exact_road_wall_feedback_gradient():
         293.0,
     )
 
+    # 提取受光侧温度、显热和能量收敛标记。
     def measure(wind):
+        # 配对构造地面与墙体边界记录。
         def records(sw):
             rad = SideRadiation(sw, 0.0, 0.05, 0.0)
             return [

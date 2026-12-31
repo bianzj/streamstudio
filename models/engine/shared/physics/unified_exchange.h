@@ -2,7 +2,7 @@
 // 文件：shared/physics/unified_exchange.h
 // 功能：StreamStudio 统一公式库（C++，header-only，namespace stream::unified）。
 //       2026-12-08 公式统一（规范 §0、§1；docs/param-audit/formula-spec.md）：同一物理关系在
-//       STREAM/PixelEB（st）、FacetEB（fe）、VoxelEB（ve）里只保留这一种实现。
+//       原生求解器中以此库为公共入口；像元单源核另有 pxe_ 版本，着色器另有 ue_ 版本。
 // 对应实现：GLSL  shared/shader/histream/unified_exchange.glsl（前缀 ue_，逐式对应）
 //           Python python/stream-jax/streamjax/physics/unified_exchange.py（常数读 defaults.toml
 //                  [common.param.unified]）
@@ -211,7 +211,7 @@ constexpr double kColumnDepth = 3.0;
 
 // §1.18 墙体室内 Robin 边界：h_in = 1/Rsi = 1/0.13 = 7.69 W m-2 K-1（ISO 6946，含室内辐射的综合值）
 constexpr double kIndoorConvection = 7.69;
-constexpr double kIndoorTemperature = 297.15;      // K
+constexpr double kIndoorTemperature = 295.15;      // K，建筑供暖缺省 22 °C
 
 // §1.19 水面 Charnock (1955) z0 = α u*²/g + 0.11 ν/u*（α = 0.011，Smith 1988 光滑项 0.11）
 constexpr double kCharnockAlpha = 0.011;
@@ -373,6 +373,7 @@ template <class E> struct ParsedOption {
 };
 
 namespace detail {
+// 删除选项文本两端空白，返回指向原字符串的视图。
 inline std::string_view trimOption(std::string_view s)
 {
     const auto space = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
@@ -380,6 +381,7 @@ inline std::string_view trimOption(std::string_view s)
     while (!s.empty() && space(s.back())) s.remove_suffix(1);
     return s;
 }
+// 逐字符忽略大小写比较选项值，长度不同直接判为不匹配。
 inline bool equalsNoCase(std::string_view a, const char* b)
 {
     const std::string_view bv(b);
@@ -439,6 +441,7 @@ struct OptionParse {
     bool knownKey = false;
 };
 namespace detail {
+// 仅当键与当前枚举匹配时解析值并写入统一结果。
 template <class E>
 bool parseOptionKey(std::string_view key, std::string_view text, OptionParse& out)
 {
@@ -448,6 +451,7 @@ bool parseOptionKey(std::string_view key, std::string_view text, OptionParse& ou
     return true;
 }
 }  // namespace detail
+// 根据配置键选择对应枚举的解析器，统一处理各类方法选项。
 inline OptionParse parseOptionByKey(std::string_view key, std::string_view text)
 {
     OptionParse out;
@@ -484,9 +488,13 @@ template <class T, class... Ts> struct Promote<T, Ts...> {
 // 提升后的标量：任一参数为 Dual<N> 则为 Dual<N>，否则 double。
 template <class... Ts> using Scalar = typename detail::Promote<Ts...>::type;
 
+// 普通双精度值无需拆解，直接用于分支判断。
 inline double val(double x) { return x; }
+// 取对偶数的原值作比较，不将导数带入控制流。
 template <int N> double val(const Dual<N>& x) { return x.v; }
+// 只检查标量原值是否有限，不检验导数各分量。
 template <class T> bool finite(const T& x) { return std::isfinite(val(static_cast<Scalar<T>>(x))); }
+// 逐项检查参数包，任一标量非有限即返回假。
 template <class... Ts> bool allFinite(const Ts&... xs) { return (finite(xs) && ...); }
 
 // ==========================================================================
@@ -641,6 +649,7 @@ Scalar<Ta, P> airKinematicViscosity(const Ta& airTemperature, const P& pressureP
 }
 
 namespace detail {
+// 将 kB⁻¹ 限制到物理范围，非有限值改用统一备用常数。
 template <class T>
 T clampKb(const T& kb)
 {
@@ -1034,6 +1043,7 @@ Scalar<A, L, Rw, Rb> canopySoilResistance(CanopyResistanceNetwork network, const
     if (network == CanopyResistanceNetwork::scope) return scopeSoilResistance(T(above), T(lai), T(soilProfile), T(soilBoundary));
     return soilPathResistance(T(above), T(soilProfile), T(soilBoundary));
 }
+// 按选定的阻抗网络计算单位叶面积的冠层叶片阻抗。
 template <class A, class L, class W, class U>
 Scalar<A, L, W, U> canopyLeafResistancePerLeaf(CanopyResistanceNetwork network, const A& above, const L& lai, const W& leafWidth,
                                                const U& leafWind)
@@ -1042,6 +1052,7 @@ Scalar<A, L, W, U> canopyLeafResistancePerLeaf(CanopyResistanceNetwork network, 
     if (network == CanopyResistanceNetwork::scope) return scopeLeafResistance(T(above), T(lai), T(leafWidth), T(leafWind));
     return leafPathResistancePerLeaf(T(above), T(lai), T(leafWidth), T(leafWind));
 }
+// 按网络选择计算折算至单位地表面积的叶片阻抗。
 template <class A, class L, class W, class U>
 Scalar<A, L, W, U> canopyLeafResistanceGround(CanopyResistanceNetwork network, const A& above, const L& lai, const W& leafWidth,
                                               const U& leafWind)
@@ -1348,6 +1359,7 @@ Scalar<G, R> molarToVelocity(const G& molar, const R& density)
     using T = Scalar<G, R>;
     return T(molar) * kMolarMassAir / ad::max(T(density), 1.0e-6);
 }
+// 根据空气密度把速度导度转换为摩尔导度，密度设正下限。
 template <class G, class R>
 Scalar<G, R> velocityToMolar(const G& velocity, const R& density)
 {

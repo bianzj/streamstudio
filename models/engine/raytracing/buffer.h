@@ -24,6 +24,7 @@
 // 类：Buffer —— RayTracing 的缓冲区阶段（无成员状态，所有资源保存在 RaytracingIO 中）。
 class Buffer {
 public:
+    // 构造缓冲管理器；实际设备资源由 createBuffer 创建并存入场景对象。
     Buffer(){}
     bool createBuffer(std::shared_ptr<RaytracingIO> &raytracingio);
     void destroy(std::shared_ptr<RaytracingIO> &raytracingio);

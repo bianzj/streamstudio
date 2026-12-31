@@ -9,7 +9,7 @@
 //   4. 数值辅助：compensatedAdd（Kahan 补偿求和）、finiteNonnegative
 //   5. 物理常数：空气密度/比热、Von Karman 常数、重力、Stefan-Boltzmann 常数等
 //   6. PAR 光量子通量换算 absorbedParPhotonFlux、短波分组边界 shortwaveGroupEnd
-//   7. 温度/辐亮度阈值（RAD_THRESHOLD、TMIN_THRESHOLD、TMAX_THRESHOLD）
+//   7. 能量残差阈值与温度范围（RAD_THRESHOLD、TMIN_THRESHOLD、TMAX_THRESHOLD）
 //   8. DIFFUSE_DIRECTIONS[64]：等立体角漫射求积方向（32 对精确反向对）
 // 与其他文件关系：SOIL_MEMORY_MODES、TLASTNUM 需与 structs.h 保持一致（原注释已说明）；
 //         权重常量被辐射传输/冠层散射阶段使用（Canopy.diffuseG 依赖方向表的排列）。
@@ -21,7 +21,7 @@
 #define GLOBALS_GLSL 1
 
 // 模块：全局缺省常量。POROSITY（土壤孔隙度因子）、SSA（单次散射反照率缺省值）、
-//       GST、DENSITY 的具体含义与使用处待核对。
+//       GST 为 budget.comp 简单比例法中的 G/Rn；DENSITY 为体元成像核中 hotspotDensity 的初值。
 // global constants
 #define POROSITY 1 //土壤的孔隙度因子
 #define SSA 0.25 // single scattering albedo
@@ -29,7 +29,7 @@
 #define DENSITY 1
 
 // 数学常量与随机数类型。INFINITY 用 1e32 代替 IEEE 无穷（GLSL 中避免真正的 inf）；
-// SHORTDISTANCE 为“短距离”阈值（单位同场景长度，待核对用途）。
+// SHORTDISTANCE 供 VoxelTracing 示例的 solar.comp 按 scale 缩放；当前 VoxelRT/VoxelEB 着色器未引用此宏。
 // 说明（2026-11-25）：π 有两套并存的定义——下面的宏 PI / TWO_PI（以及后面的 PID2 等）与第 55 行起的
 //   const float M_PI / M_TWO_PI / M_PI_2 / M_1_OVER_PI / InvPI。数值同为 float 可表示的 π（常量表达式在
 //   编译期折叠为 float，两套结果相同），但各着色器已混用多年；为避免合并时意外改变浮点常量的
@@ -78,7 +78,7 @@ const float InvPI = 0.318309886183790671538;
 // for extinction (CanopyG); there is no fixed leaf G constant any more.
 #define HSPOT 0.2
 
-// 计算着色器线程组尺寸：2D 分组 8×8，1D 分组 64，3D 分组 8³（待核对各自使用处）。
+// voxelrad_image.comp 用 8×8 工作组，budget.comp 用 64×1×1；现有着色器未引用 GROUP_SIZEXYZ。
 #define GROUP_SIZEXY 8
 #define GROUP_SIZEX 64
 // 与 voxellimits::linearGrid 对应；Y 保持为 1。仅供每工作组 GROUP_SIZEX × 1 × 1 的体元/流体核使用。
@@ -87,9 +87,9 @@ const float InvPI = 0.318309886183790671538;
 
 // PID2：π/2。2026-12-08 参数统一：原值 1.557963（≈89.26°，首版遗留，曾用于 VoxelEB ψm 中性/不稳定分支）
 //   改为精确 π/2；aeresist.comp 现直接用 M_PI_2，本宏仅为兼容保留。
-// TLASTNUM：土壤温度“上一时刻”节点数；BANDNUM 的含义待核对。
+// TLASTNUM 是热历史槽数，与土柱温度记录的步长 TLAST_STRIDE 不同。
 // （2026-11-25 删除了未被任何编译中着色器引用的 MAXSTEP 宏；步数上限取 setting.maxStep。）
-// BANDNUM=2162 与下方 NBAND=2002 两者用途不同（待核对）。
+// 现有着色器未引用 BANDNUM；材料光谱索引实际用 NBAND 作步长，含 2001 个可见/近红外波段和 1 个热红外波段。
 #define PID2 1.5707963267948966
 #define TLASTNUM 8
 // 2026-12-08 公式统一（规范 §1.17）：土壤方法 2 土柱 17 层（1 cm×1.3 到 3 m，零通量）；每体元温度槽数 TLAST_STRIDE。
@@ -132,7 +132,7 @@ float finiteNonnegative(float value)
 
 // 模块：物理常数与经验系数。单位见各行行尾原注释；RHOA 单位 kg m-3，CP 为 J kg-1 K-1，
 //       SIGMASB 为 W m-2 K-4，C2K 把 °C 换算成 K，R 为摩尔气体常数 J mol-1 K-1。
-//       KV、CD1、CR、PSICOR、CSSOIL、STRESS 为经验/拟合参数（含义待核对）。
+//       KV 控制 Vcmax 随冠层深度衰减，STRESS 为胁迫因子；CD1 参与位移高度计算，CSSOIL、CR 和 PSICOR 用于粗糙度计算。
 // 2026-11-28 stream-engine / STREAM 统一（与 src/base/physical_constants.h、models/stream/physics/constants.h 一致）：
 //   GEARTH 9.81 → 9.80665（标准重力），AHC 119.7117122 → CODATA 2018 的 N_A·h·c，SIGMASB 5.67e-8 → 5.670374419e-8，
 //   TMIN_THRESHOLD / TMAX_THRESHOLD 220 / 373 K → 175 / 380 K。
@@ -181,9 +181,9 @@ int shortwaveGroupEnd(int firstBand, int width, int bandCount)
 #define PSICOR    0.2           // rOUGHNESS LAYER CORRECTION
 #define CSSOIL 0.01 // DARY COEFFICIENT FOR SOIL
 
-// 温度/辐亮度合理性阈值：低于 TMIN 或高于 TMAX 的温度、低于 RAD_THRESHOLD 的辐亮度
-// 被判为异常（具体使用处待核对）。2026-11-28 起与 FacetEB、STREAM 统一为 [175, 380] K。
-#define RAD_THRESHOLD 2    // radiance threshold
+// budget.comp 对向阳和背阴组分分别判定：能量残差非有限或其绝对值超过 RAD_THRESHOLD 时计为未收敛。
+// 更新后的温度限制在 [TMIN_THRESHOLD,TMAX_THRESHOLD] K，与 FacetEB、STREAM 的温度范围一致。
+#define RAD_THRESHOLD 2    // 能量残差阈值（W m-2）
 #define TMIN_THRESHOLD 175  // -98 C
 #define TMAX_THRESHOLD 380  // +107 C; sunlit dark roofs exceed 80 C
 #define NEWTON_STEP_MAX 5.0 // K, largest temperature change of one Newton update (FacetEB, STREAM: 5 K)

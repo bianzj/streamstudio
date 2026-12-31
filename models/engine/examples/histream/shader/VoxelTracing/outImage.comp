@@ -11,7 +11,7 @@
 //   maxSample）、topLevelAS；输出 outImage[waveNum*(y*宽+x) + kband]，像素-波段交错。
 // 与其他文件的关系：共用 ../bindinglayout.h、../global.glsl、../functions.glsl、../nanovdb_info.glsl、
 //   ../random.glsl；与同目录 raytrace_.rgen（光追管线版的相机射线）功能相近。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460
@@ -54,7 +54,7 @@ ShadowHitPayload shadow_payload;
 
 // 工作组为 GROUP_SIZEXY × GROUP_SIZEXY，一个工作项处理一个像素（gl_GlobalInvocationID.xy）。
 layout(local_size_x = GROUP_SIZEXY, local_size_y = GROUP_SIZEXY) in;
-// MAXSTEP、DIFFUSE_ANGLE_NUM 在本文件未使用（旧版遗留，待核对）；
+// MAXSTEP、DIFFUSE_ANGLE_NUM 在本文件中只定义，未被后续代码引用；
 // MAXBAND 为 Radiance 数组的最大波段数。
 #define MAXSTEP   100
 #define DIFFUSE_ANGLE_NUM 32
@@ -64,7 +64,7 @@ float RadianceSum[MAXBAND];
 
 // 作用：对一个像素生成相机射线并求最近交点，把结果放进全局 Radiance[]。
 // 输入：imageCoords 像素坐标；sizeImage 图像尺寸；smpl 采样序号（当前未使用，抖动已关闭）。
-// 输出：Radiance[kband] = 命中距离 prd.hitT（沿射线，世界/体元单位待核对）；未命中为 -1。
+// 输出：归一化射线上的命中距离 prd.hitT，沿用场景坐标单位，未按体元尺寸换算；未命中为 -1。
 // 步骤：1 清零；2 取像素中心得到 NDC 坐标 d∈[-1,1]；3 由 viewInverse/projInverse 求射线
 //   起点与方向；4 ClosestHit；5 各波段写同一个结果（深度与波段无关）。
 // 说明：景深量（focalPoint、randomAperturePos、finalRayDir）已算出但未使用，
@@ -99,7 +99,7 @@ void samplePixel(vec2 imageCoords,vec2 sizeImage,int smpl)
 	vec4  cam_up            = sensorMatrix.viewInverse * vec4(0, 1, 0, 0);
 	vec3  randomAperturePos = (cos(cam_r1) * cam_right.xyz + sin(cam_r1) * cam_up.xyz) * sqrt(cam_r2);
 	vec3  finalRayDir       = normalize(focalPoint - randomAperturePos);
-    // 初始化 NanoVDB 体元网格访问句柄（nanoVDBLink 之后在本函数内未使用，待核对）。
+    // 初始化 NanoVDB 访问句柄；后续 ClosestHit 只接收 ray，本函数不再读取 nanoVDBLink。
     NanoVDBLink nanoVDBLink = nanovdbInit();
 
 	// 光线位置和方向
@@ -128,8 +128,8 @@ void samplePixel(vec2 imageCoords,vec2 sizeImage,int smpl)
 
 
 // 作用：计算着色器入口。每个工作项处理一个像素：初始化随机种子 → samplePixel → 写 outImage。
-// 注意：写出的值被固定为 9（abc = 9；原本应为 Radiance[kband]，已被注释），
-//   属于调试状态；若在正式流程使用会得到常数图像（疑似问题，待核对）。
+// 注意：samplePixel 虽然计算命中距离，但下方写入的是 abc = 9，而非 Radiance[kband]。
+//   所有实际写入的像素和波段都得到同一常量，不能从该示例的 outImage 读取深度。
 void main()
 {
     // image imageSize

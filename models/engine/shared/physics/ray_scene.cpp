@@ -13,20 +13,27 @@
 
 namespace histream::rayscene {
 
+// 将位移逐分量加到射线原点或三维向量。
 Vector3 add(const Vector3& a, const Vector3& b) { return {a[0] + b[0], a[1] + b[1], a[2] + b[2]}; }
+// 计算三维点之间的有向位移。
 Vector3 sub(const Vector3& a, const Vector3& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+// 按同一比例缩放方向向量的三个分量。
 Vector3 mul(const Vector3& a, double s) { return {a[0] * s, a[1] * s, a[2] * s}; }
+// 求方向投影或长度平方所用的内积。
 double dot(const Vector3& a, const Vector3& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+// 用右手叉积求两条边张成的法向。
 Vector3 cross(const Vector3& a, const Vector3& b)
 {
     return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
+// 将方向单位化；长度为零或非有限时使用竖直向下方向。
 Vector3 normalized(const Vector3& a)
 {
     const double len = std::sqrt(dot(a, a));
     return len > 0.0 && std::isfinite(len) ? mul(a, 1.0 / len) : Vector3{0.0, -1.0, 0.0};
 }
 
+// 校验网格和实例引用，建立场景及地面的求交结构。
 Scene::Scene(Input input, const char* errorPrefix)
 {
     const std::string prefix = errorPrefix ? errorPrefix : "ray scene";
@@ -84,6 +91,7 @@ Scene::Scene(Input input, const char* errorPrefix)
     m_centreGround = groundHeight(0.5 * m_sizeNorth, 0.5 * m_sizeEast, 0.0);
 }
 
+// 将命中三角形的局部法向按实例变换转换为世界方向。
 Vector3 Scene::normal(const TriangleHit& hit) const
 {
     const Instance& inst = m_instances[hit.instance];
@@ -94,6 +102,7 @@ Vector3 Scene::normal(const TriangleHit& hit) const
     return normalized(w);
 }
 
+// 从场景上方沿竖直方向查询地面，地面缺失或未命中时返回备用值。
 double Scene::groundHeight(double north, double east, double fallback) const
 {
     if (!m_groundBvh) return fallback;

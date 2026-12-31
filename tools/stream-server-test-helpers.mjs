@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { after } from 'node:test'
 import { createStreamService } from '../server/stream/index.mjs'
 
+// 测试环境不做平台路径变换。
 const identity = (path) => path
 const initialNodeOptions = process.env.NODE_OPTIONS
 let usingFakeEngine = false
@@ -25,15 +26,21 @@ after(() => {
 export async function makeService({ resourceRoot, modelRoot, documentsRoot }) {
   let next = {}, reply = null
   const service = createStreamService({ resourceRoot, modelRoot, normalizeHostPath: identity, windowsPath: identity, documentsRoot,
+    // 把状态码和响应体记在内存中供调用方断言；以最近一次调用传入的数据模拟请求体；此夹具不提供栅格读取，误调用时立即报错。
     json: (_response, status, payload) => { reply = { status, payload }; return true }, body: async () => next, readTiff: () => { throw new Error('unused') } })
+  // 通过模拟请求直接调用路由，返回捕获的响应。
   const call = async (method, path, data = {}) => {
     next = data; reply = null
+    // 模拟请求对象的事件订阅接口，不建立连接。
     await service.handle({ method, on() {} }, {}, new URL(`http://localhost${path}`))
     return reply
   }
   const events = []
+  // 为事件流提供无网络副作用的请求对象。
   await service.handle({ method: 'GET', on() {} }, {
+    // 忽略模拟响应头和事件注册。
     writeHead() {}, on() {},
+    // 按事件流空行分隔符拆解写入的消息。
     write(line) { for (const part of String(line).split('\n\n')) if (part.startsWith('data: ')) events.push(JSON.parse(part.slice(6))) }
   }, new URL('http://localhost/api/stream/events'))
   return { service, call, events }

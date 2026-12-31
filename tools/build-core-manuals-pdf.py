@@ -189,6 +189,7 @@ def inline_markup(value: str) -> str:
     # different code spans cannot be paired into one <i>...</i>.
     codes: list[str] = []
 
+    # 以带序号的临时标记保护行内代码，避免后续标记转换改写代码内容。
     def stash(match: re.Match) -> str:
         codes.append(match.group(1))
         return f"\x00{len(codes) - 1}\x00"
@@ -238,6 +239,7 @@ def split_table_row(line: str) -> list[str]:
 # 第 1 页（封面）不画页眉页脚；之后页脚页码为 doc.page - 1，即封面不计页。
 # afterFlowable 为带 toc_level 的标题生成书签、PDF 大纲与目录条目。
 class ManualDocTemplate(BaseDocTemplate):
+    # 配置 A4 版心并安装各页使用的绘制回调。
     def __init__(self, filename: str, manual_title: str):
         super().__init__(
             filename,
@@ -263,6 +265,7 @@ class ManualDocTemplate(BaseDocTemplate):
         )
         self.addPageTemplates(PageTemplate("content", [frame], onPage=self.draw_page))
 
+    # 封面不画页饰，正文页码扣除封面占用的一页。
     def draw_page(self, canvas, doc):
         if doc.page == 1:
             return
@@ -276,6 +279,7 @@ class ManualDocTemplate(BaseDocTemplate):
         canvas.drawRightString(PAGE_W - 18 * mm, 9 * mm, f"Stream Studio {VERSION}  ·  {doc.page - 1}")
         canvas.restoreState()
 
+    # 在标题排版完成后登记书签、大纲和目录页码。
     def afterFlowable(self, flowable):
         if isinstance(flowable, Paragraph):
             level = getattr(flowable, "toc_level", None)
@@ -502,7 +506,7 @@ def markdown_table(lines: list[str], styles) -> Table:
 # 作用：把一份 Markdown 文件逐行解析为 flowable 列表（见文件头“约定”）。
 # 输入：Markdown 路径；输出：Paragraph/Table/Spacer 等组成的 story。
 # 说明：用 paragraph_lines/table_lines/code_lines 三个缓冲累积连续行，遇到块边界时 flush；
-# 仅支持 - 开头的无序列表和 1. 形式的有序列表，不支持嵌套列表（待核对）。
+# 列表只识别短横线“-”或数字加英文句点后接空白；各项独立成段，不保留嵌套层级。
 def markdown_story(source: Path, styles):
     lines = source.read_text(encoding="utf-8").splitlines()
     story = []
@@ -513,12 +517,14 @@ def markdown_story(source: Path, styles):
     in_math = False
     chapter_seen = False
 
+    # 合并连续正文行，生成段落后清空缓冲。
     def flush_paragraph():
         if paragraph_lines:
             text = " ".join(item.strip() for item in paragraph_lines)
             story.append(Paragraph(inline_markup(text), styles["body"]))
             paragraph_lines.clear()
 
+    # 把积累的 Markdown 表格行一次排版并加入段后间隔。
     def flush_table():
         if table_lines:
             story.append(markdown_table(table_lines.copy(), styles))
@@ -610,7 +616,7 @@ def markdown_story(source: Path, styles):
 
 
 # 作用：生成封面 flowable（色块、标题、副标题、版本/工程格式/日期表、页脚英文标语），
-# 末尾 PageBreak。工程格式“三维 v6 / 遥感影像 v2”为硬编码，需与 project-schema 保持一致（待核对）。
+# 末尾 PageBreak。封面固定写三维 v6 / 遥感影像 v2，分别对应 project-schema.js 与 server/stream/config.mjs。
 def cover(title: str, subtitle: str, styles):
     return [
         Spacer(1, 38 * mm),
@@ -716,6 +722,7 @@ def build_manual(source: Path, output: Path, title: str, subtitle: str):
     doc.multiBuild(story)
 
 
+# 为运行说明启用加权列宽，完成文档生成后恢复默认设置。
 def build_runtime_manual(kind: str = "runtime"):
     global WEIGHTED_TABLES
     WEIGHTED_TABLES = True

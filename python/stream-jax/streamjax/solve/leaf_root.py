@@ -31,11 +31,13 @@ def leaf_root(evaluate, args, initial, tol=None, n_iter=None, lower0=None, upper
     return _leaf_root_fe(evaluate, args, initial, tol, n_iter, lower0, upper0, s)
 
 
+# 在收敛时附加隐式梯度，不改变迭代得到的叶温。
 def _leaf_root_fe(evaluate, args, initial, tol, n_iter, lower0, upper0, s):
     den_min = s["limit.newton_denominator_min"]
     a_sg = jax.tree_util.tree_map(sg, args)
     t_init = jnp.clip(initial, lower0, upper0)
 
+    # 更新温度括区并冻结已停止的分量。
     def body(_, st):
         lower, upper, t, done, result, ok = st
         res, resp = evaluate(t, a_sg)

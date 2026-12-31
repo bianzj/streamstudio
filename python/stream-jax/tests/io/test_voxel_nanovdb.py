@@ -8,6 +8,7 @@ import numpy as np
 from streamjax.io.histream_nanovdb import load_histream_nanovdb, load_histream_nanovdb_surfaces
 
 
+# 检查稀疏 NanoVDB 体元链接与子格三角面的对应关系。
 def test_native_sparse_voxel_links_and_subcell_triangle_join(tmp_path):
     include = Path(__file__).resolve().parents[4]/"models/engine/thirdparty/histream/src"
     cpp = tmp_path/"native.cpp"

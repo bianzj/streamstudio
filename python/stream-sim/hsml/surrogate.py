@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -33,6 +34,9 @@ def load_jsonl(path: str | Path, include_unconverged: bool = False) -> dict:
     if not rows:
         raise ValueError(f"{path}: 没有样本")
     parameter_names = list(rows[0]["theta"])
+    P.set_space_for(parameter_names)
+    smc_index = parameter_names.index("bsm_smc") if "bsm_smc" in parameter_names else None
+    legacy_count = 0
     names = rows[0]["names"]
     seen = set()
     for row in rows:
@@ -43,13 +47,24 @@ def load_jsonl(path: str | Path, include_unconverged: bool = False) -> dict:
             raise ValueError(f"{path}: 样本 {index} 输出 names 或数量不一致")
         if list(row["theta"]) != parameter_names or len(row["u"]) != len(parameter_names):
             raise ValueError(f"{path}: 样本 {index} 参数顺序或数量不一致")
+        if smc_index is not None:
+            unit = row.get("soilMoistureUnit")
+            if unit not in ("m3/m3", "%"):
+                raise ValueError(f"{path}: 样本 {index} 缺少明确的 soilMoistureUnit，不能推断 bsm_smc 单位")
+            value = float(row["theta"]["bsm_smc"]) / (100.0 if unit == "%" else 1.0)
+            legacy_count += int(unit == "%")
+            # 只使用归一化 u 训练；物理量校验避免旧样本被错误标注单位。
+            u = float(row["u"][smc_index])
+            if not 0.0 <= u <= 1.0 or not np.isclose(value, P.BY_NAME["bsm_smc"].from_unit(u)):
+                raise ValueError(f"{path}: 样本 {index} 的 bsm_smc 与归一化坐标不一致")
         seen.add(index)
+    if legacy_count:
+        warnings.warn(f"{path}: 已将 {legacy_count} 条旧样本的 bsm_smc 从 % 转为 m3/m3 校验", stacklevel=2)
     if not include_unconverged:
         rows = [r for r in rows if r.get("converged", True)]   # 未收敛点不进训练/测试
     if not rows:
         raise ValueError(f"{path}: 没有可用的收敛样本")
     rows.sort(key=lambda r: r["id"])
-    P.set_space_for(parameter_names)
     return {
         "u": np.array([r["u"] for r in rows], dtype=np.float64),
         "y": np.array([r["y"] for r in rows], dtype=np.float64),
@@ -59,6 +74,7 @@ def load_jsonl(path: str | Path, include_unconverged: bool = False) -> dict:
     }
 
 
+# 将完整缓存内容写入同目录临时文件后再替换目标。
 def _publish_cache_file(path: Path, data: bytes) -> None:
     stream = NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
     temp = Path(stream.name)
@@ -70,6 +86,7 @@ def _publish_cache_file(path: Path, data: bytes) -> None:
         temp.unlink(missing_ok=True)
 
 
+# 保存交叉验证残差，同时记录观测字段顺序、权重和残差文件摘要。
 def save_cv_residuals(directory: Path, names: list[str], residuals: np.ndarray) -> None:
     stream = BytesIO()
     np.save(stream, residuals, allow_pickle=False)
@@ -83,6 +100,7 @@ def save_cv_residuals(directory: Path, names: list[str], residuals: np.ndarray) 
     _publish_cache_file(directory / "cv_residuals.json", json.dumps(metadata).encode("utf-8"))
 
 
+# 仅复用字段、权重摘要、数据摘要、形状和有限性均匹配的残差缓存。
 def load_cv_residuals(directory: Path, names: list[str]) -> np.ndarray | None:
     try:
         metadata = json.loads((directory / "cv_residuals.json").read_text(encoding="utf-8"))
@@ -99,7 +117,9 @@ def load_cv_residuals(directory: Path, names: list[str]) -> np.ndarray | None:
     return result
 
 
+# 用线性直连支路和非线性多层感知机共同预测标准化观测。
 class Net(nn.Module):
+    # 按给定深度和宽度构造非线性支路，另建无偏置的输入到输出直连层。
     def __init__(self, d_in: int, d_out: int, width: int = 96, depth: int = 3):
         super().__init__()
         layers: list[nn.Module] = []
@@ -111,6 +131,7 @@ class Net(nn.Module):
         self.mlp = nn.Sequential(*layers)
         self.skip = nn.Linear(d_in, d_out, bias=False)
 
+    # 把单位区间映射到以零为中心的坐标，再将两条支路的输出相加。
     def forward(self, u):                       # u ∈ [0,1]^d
         z = 2.0 * u - 1.0
         return self.skip(z) + self.mlp(z)
@@ -125,6 +146,7 @@ class Surrogate:
     names: list[str]
     param_names: list[str]
 
+    # 按首轴堆叠各成员的标准化预测，保留样本与观测维。
     def standardized(self, u: torch.Tensor) -> torch.Tensor:
         return torch.stack([n(u) for n in self.nets], dim=0)           # (K, ..., m)
 
@@ -132,6 +154,7 @@ class Surrogate:
         """集成均值，物理单位，对 u 可微。"""
         return self.standardized(u).mean(0) * self.y_std + self.y_mean
 
+    # 关闭梯度跟踪，返回原始观测尺度上的集成均值和标准差。
     def predict(self, u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         with torch.no_grad():
             s = self.standardized(torch.as_tensor(np.atleast_2d(u), dtype=self.y_mean.dtype))
@@ -139,12 +162,14 @@ class Surrogate:
             std = s.std(0, unbiased=False) * self.y_std
         return mean.numpy(), std.numpy()
 
+    # 同步转换所有成员和输出标准化统计量的数据类型，返回当前实例。
     def to(self, dtype):
         self.nets = [n.to(dtype) for n in self.nets]
         self.y_mean, self.y_std = self.y_mean.to(dtype), self.y_std.to(dtype)
         return self
 
     # -- 保存/读取 ----------------------------------------------------------------------------
+    # 分别保存代理集成权重和元数据，使加载端能够恢复模型及字段顺序。
     def save(self, directory: str | Path, metrics: dict | None = None, extra: dict | None = None) -> None:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
@@ -158,6 +183,7 @@ class Surrogate:
                 "members": len(self.nets), "metrics": metrics or {}, **(extra or {})}
         (directory / "surrogate.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
 
+    # 按保存的权重和元数据重建代理集成及输入输出字段顺序。
     @staticmethod
     def load(directory: str | Path) -> "Surrogate":
         directory = Path(directory)
@@ -169,7 +195,7 @@ class Surrogate:
             net.load_state_dict(state)
             net.eval()
             nets.append(net)
-        meta = json.loads((directory / "surrogate.json").read_text(encoding="utf-8"))
+        meta = P.moisture_metadata(json.loads((directory / "surrogate.json").read_text(encoding="utf-8")))
         P.set_space_for(meta["param_names"])
         return Surrogate(nets, blob["y_mean"], blob["y_std"], meta["names"], meta["param_names"])
 
@@ -278,13 +304,16 @@ def export_onnx(model: Surrogate, path: str | Path, check_u: np.ndarray | None =
     """导出 ONNX：输入 u (N, d) float32；输出 mean、std（集成均值与成员标准差，物理单位）。
     返回与 PyTorch 的最大绝对差（用 onnxruntime 复核）。"""
 
+    # 把集成与反标准化组合为可导出的单个网络模块。
     class Wrapper(nn.Module):
+        # 注册所有成员网络，并把训练均值和标准差设为非训练缓冲区。
         def __init__(self, m: Surrogate):
             super().__init__()
             self.nets = nn.ModuleList(m.nets)
             self.register_buffer("y_mean", m.y_mean)
             self.register_buffer("y_std", m.y_std)
 
+        # 同时返回物理尺度的均值和标准差，开方前加微小正数以稳定零方差。
         def forward(self, u):
             s = torch.stack([n(u) for n in self.nets], dim=0)
             mean = s.mean(0)

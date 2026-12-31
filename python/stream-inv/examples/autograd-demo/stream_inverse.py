@@ -111,6 +111,7 @@ def planck(temperature_k, wavelength_um):
     return C1 / anp.power(wavelength_um, 5.0) / anp.expm1(C2 / (wavelength_um * temperature_k))
 
 
+# 用可自动微分的逆普朗克公式将单波长辐亮度转换为亮温。
 def inverse_planck(radiance, wavelength_um):
     return C2 / (wavelength_um * anp.log1p(C1 / (radiance * anp.power(wavelength_um, 5.0))))
 
@@ -175,7 +176,7 @@ def leaf_correlation(hotspot, sun_zenith, view_zenith, relative_azimuth):
 
 # 作用：由观测方向间隙 view_gap、太阳方向间隙 sun_gap 与联合间隙 sunlit_soil（土壤被光照且可见的份额）
 # 估计观测方向上“被光照叶片”的可见份额：把冠层分成上层与下层，上层按间隙重叠计算。
-# index = 0.82 - 0.08·LAI（下限 0.02）为经验的上层权重；与 C++ 的对应关系待核对。
+# 上层权重 max(0.82 - 0.08·LAI, 0.02) 与原生 pixel_canopy.h 的均质冠层公式一致。
 def two_layer_sunlit_leaf(lai, view_gap, sun_gap, sunlit_soil):
     pv = clip(view_gap, 1e-12, 1.0)
     ps = clip(sun_gap, 1e-12, 1.0)
@@ -221,7 +222,7 @@ def fractions(lai, hotspot, sun_zenith, view_zenith, relative_azimuth):
 # 权重 = 直接发射（组分比例 x 发射率）+ 多次散射贡献。
 # 步骤：1 用直射束到达份额得各节点被光照的比例 sunlit；2 source 为各节点由四种温度发射的权重；
 #       3 emitted 为 5 个状态的发射项；4 散射矩阵 scatter（土壤反照率 1-ε；叶片前向 (1-ε)/3、
-#       后向 2(1-ε)/3，系数与 C++ 的一致性待核对）；
+#       后向 2(1-ε)/3，二者之和为未吸收份额 1-ε）；
 #       5 解 (I - scatter·arrive^T)·total = emitted 得全阶辐射度，减去 emitted 为散射部分；
 #       6 乘观测方向的节点辐亮度系数得多次散射项。
 def thermal_weights(nodes, leaf_emissivity, soil_emissivity, fractions_view,
@@ -310,12 +311,13 @@ def flatten(simulation):
 
 
 # 作用：构造最小二乘残差函数。观测项 = (模拟 - 观测)/σ（bt 与 gap 各用自己的 σ）；
-# 先验项 = prior_weight·(x - 先验)/先验标准差，prior_weight=0.15 为弱先验（取值依据待核对）。
+# 先验项 = prior_weight·(x - 先验)/先验标准差；0.15 是本示例选取的弱先验权重，不是通用标定值。
 def make_residual(config, observations, sigma_bt, sigma_gap, prior, prior_sd, prior_weight=0.15):
     bt_count = len(config["views"]) * len(config["bands"])
     gap_count = len(config["views"])
     sigma = np.concatenate([np.full(bt_count, sigma_bt), np.full(gap_count, sigma_gap)])
 
+    # 将按观测误差缩放的模拟残差与加权先验偏差拼成求解向量。
     def residual(parameters):
         simulation = simulate(parameters, config)
         scaled = (flatten(simulation) - observations) / sigma
@@ -370,6 +372,7 @@ def run_demo(noise, seed):
     initial = np.array([1.5, 302.0, 298.0, 301.0, 299.0])
 
     # gradient check at the truth
+    # 取首个视角和首个波段的亮温标量，作为自动微分核对目标。
     def bt_scalar(parameters):
         return simulate(parameters, config)["bt"][0, 0]
     analytic = grad(bt_scalar)(truth)

@@ -39,7 +39,7 @@
 #extension GL_KHR_memory_scope_semantics:require
 #extension GL_EXT_shader_atomic_float: require 
 
-// 编译开关：选择 VoxelEB 的绑定布局（体元列表按输入索引绑定，待核对）。
+// VOXELLST 选择 VoxelEB 描述符布局，绑定号见 descriptor.h。
 #define VOXEL_LST_BIND_ININDEX
 #define VOXELLST 1
 
@@ -87,10 +87,12 @@ void reportGroundColumn(uint bufferId, float ustar, float effectiveHeight)
               gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed);
 }
 #else
+// 无场景稳定度反馈时，仅对非零且绝对值小于 500 的旧 L 取倒数。
 float sceneInverseObukhov(float legacyL)
 {
     return (legacyL != 0.0 && abs(legacyL) < 500.0) ? 1.0 / legacyL : 0.0;
 }
+// 该变体不收集地面列统计，保留同一调用接口。
 void reportGroundColumn(uint bufferId, float ustar, float effectiveHeight) {}
 #endif
 
@@ -305,8 +307,9 @@ void main()
         const float z0Road = 0.05;
         float ustarRoad = ue_frictionVelocity(uLocal, zLocal, z0Road, 0.0);
         reportGroundColumn(bufferId0, ustarRoad, zLocal);
-        voxelRaas[bufferId0].raa = max(ue_bulkResistance(zLocal, z0Road,
-            ue_kbKanda2007(z0Road, ustarRoad, viscosity), uLocal, 0.0), 1.0);
+        // 2026-12-08 参数统一：增强风只改变局地风及高度，仍按工程选择 constant 或 Kanda。
+        float kbRoad = ue_heatRoughnessKb(UE_KB_KANDA2007, z0Road, ustarRoad, sceneSensible, RHOA, viscosity, kbOverride);
+        voxelRaas[bufferId0].raa = max(ue_bulkResistance(zLocal, z0Road, kbRoad, uLocal, 0.0), 1.0);
         return;
     }
 

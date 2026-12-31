@@ -63,6 +63,7 @@ Sun solarPosition(double unixSeconds, double latitude, double longitude, double 
     return result;
 }
 
+// 将 Unix 时刻转换为同一时间所有像元可复用的地心太阳参数。
 SunGeocentric solarGeocentric(double unixSeconds)
 {
     const UtcTime time = utcFromSeconds(std::round(unixSeconds));
@@ -106,6 +107,7 @@ std::array<T, 4> thermalWeightsT(const HomCanopyT<T>& nodes, const T& lai, doubl
     return {w.soilSun, w.soilShade, w.leafSun, w.leafShade};
 }
 
+// 用双精度运行均匀冠层热红外权重核。
 std::array<double, 4> thermalWeights(const HomCanopy& nodes, double lai, double hotspot, double sunZenithDeg,
                                      double viewZenithDeg, double relativeAzimuthDeg, double leafEmissivity,
                                      double soilEmissivity)
@@ -151,7 +153,7 @@ bool thermalSceneAt(const TerrainFields& terrain, size_t pixel, double sza, doub
 
 // 模块：构造 ThermalScene 的材料部分：热点参数、叶片发射率 = 1 − reflTir − transTir（限幅 0.01–1）、
 // 土壤干端发射率（限幅 0.01–1）、饱和端值、是否土壤地面、Hapke 表（仅土壤且配置启用时）、
-// LST 归一化约定。叶片发射率取地类值而非 EB 宽带的 leafEmissivity（见 README）。
+// LST 归一化约定。地类表已应用全局叶/土发射率覆盖；仅土壤地面可再用有效的逐像元干端值。
 void setThermalMaterial(ThermalScene& scene, const ImageConfig& config, const ClassParameters& entry,
                         const std::map<int, MoistureSoilEmissivity>& tables, int code, double pixelDryEmissivity)
 {
@@ -202,6 +204,7 @@ struct LocalView {
     double sza = 0.0, view = 0.0, relative = 0.0;  // local sun zenith, view zenith, relative azimuth (degrees)
     double facetSlope = 0.0, facetAspect = 0.0;    // degrees; 0, 0 on flat pixels
 };
+// 根据坡度与坡向构造局地观测和光照方向。
 LocalView localViewOf(const ThermalScene& scene)
 {
     const double horizontal = std::fmod(scene.vaa - scene.saa, 360.0);
@@ -243,6 +246,7 @@ std::array<double, 4> structuredSceneWeights(const ThermalScene& scene, double l
 // 2026-12-16：同化（Ad）用的双变量（LAI、土壤光学/发射率）链式差分辅助。
 // double 实例化完全不走此分支，保持正向成像零额外开销且逐位不变。
 inline bool hasDerivative(double) { return false; }
+// 检查当前输入是否带有非零控制量导数。
 template <int N>
 bool hasDerivative(const Dual<N>& x)
 {
@@ -251,6 +255,7 @@ bool hasDerivative(const Dual<N>& x)
     return false;
 }
 
+// 对两个输入方向求四组分权重的局部灵敏度并传播到控制量。
 template <class Eval>
 std::array<Ad, 4> differentiateWeights2D(const Ad& lai, const Ad& soil, double minLai, double minSoil, double maxSoil, Eval&& eval)
 {
@@ -289,6 +294,7 @@ std::array<Ad, 4> differentiateWeights2D(const Ad& lai, const Ad& soil, double m
     return out;
 }
 
+// 把两个输入方向上的标量灵敏度合成控制量梯度。
 template <class Eval>
 Ad differentiateScalar2D(const Ad& lai, const Ad& soil, double minLai, double minSoil, double maxSoil, Eval&& eval)
 {
@@ -436,6 +442,7 @@ double skyTemperatureFromLongwave(double longwave)
     return std::isfinite(longwave) && longwave > 0.0 ? stream::unified::skyTemperature(longwave) : std::nan("");
 }
 
+// 根据天空长波和观测方向求用于反射项的等效天空温度。
 double skyTemperatureForView(double longwave, double viewZenithDeg, stream::unified::SkyAngularModel model, double airTemperatureK)
 {
     namespace ue = stream::unified;
@@ -501,6 +508,7 @@ double structuredTerrainReflectance(const ThermalScene& scene, double lai, doubl
 }
 // 2026-12-06（T3b）：统计锥复合地形。冠层按 scene.structure（为空 = 均质），standard 闭合；锥面上的 LAI 与树冠密度乘 cos β（terrain_cones 内部处理）。
 namespace {
+// 将当前地表参数转换为统计锥上的冠层描述。
 ConeCanopy coneCanopyOf(const ThermalScene& scene, double lai)
 {
     ConeCanopy canopy;
@@ -512,6 +520,7 @@ ConeCanopy coneCanopyOf(const ThermalScene& scene, double lai)
 }
 }  // namespace
 
+// 在统计锥几何与冠层条件下计算方向反射率。
 double coneSceneReflectance(const ThermalScene& scene, double lai, double leafReflectance, double leafTransmittance,
                             double soilReflectance, double diffuseFraction, bool sunlit)
 {
@@ -522,6 +531,7 @@ double coneSceneReflectance(const ThermalScene& scene, double lai, double leafRe
                            lit ? diffuseFraction : 1.0, lit);
 }
 
+// 将统计锥的受光和遮挡条件转换为热观测权重。
 std::array<double, 4> coneSceneWeights(const ThermalScene& scene, double lai, double soilEmissivity)
 {
     std::array<double, 4> w{0.0, 0.0, 0.0, 0.0};
@@ -553,6 +563,7 @@ std::array<double, 4> coneSceneWeights(const ThermalScene& scene, double lai, do
     return w;
 }
 
+// 为结构冠层坡面反射率保留输入控制量的导数。
 template <class T>
 T structuredTerrainReflectanceT(const ThermalScene& scene, const T& lai, double leafReflectance, double leafTransmittance,
                                 const T& soilReflectance, double diffuseFraction, bool sunlit)
@@ -581,6 +592,7 @@ T structuredTerrainReflectanceT(const ThermalScene& scene, const T& lai, double 
     }
 }
 
+// 为锥群地形反射率传播输入控制量的导数。
 template <class T>
 T coneSceneReflectanceT(const ThermalScene& scene, const T& lai, double leafReflectance, double leafTransmittance,
                         const T& soilReflectance, double diffuseFraction, bool sunlit)

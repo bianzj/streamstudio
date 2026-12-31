@@ -26,6 +26,7 @@ import { renameSyncRetry } from './fs-retry.mjs'
 
 export const SCENE_RUN_KIND = 'stream-3d-run'
 const LEGACY_SCENE_RUN_KIND = 'histream-run'
+// 同时识别当前和旧版三维运行标识。
 export const isSceneRunKind = (kind) => kind === SCENE_RUN_KIND || kind === LEGACY_SCENE_RUN_KIND
 export const RUN_KINDS = [SCENE_RUN_KIND, LEGACY_SCENE_RUN_KIND, 'stream-image-run', 'stream-scene-run']
 // B2-1（2026-12-14）：三维运行的自动清理只处理三维运行类型。影像运行目录就是用户的最终产品（没有副本），
@@ -44,6 +45,7 @@ const TERMINAL = new Set(['completed', 'non_converged', 'convergence_aborted', '
 // 作用：从环境变量解析清理上限；非法取值回退默认并写入 warnings。
 export function retentionLimits(env = process.env) {
   const warnings = []
+  // 读取保留策略的环境变量并处理回退和整数约束。
   const read = (name, fallback, integer) => {
     const raw = env[name]
     if (raw === undefined || String(raw).trim() === '') return fallback
@@ -59,6 +61,7 @@ export function retentionLimits(env = process.env) {
   return { keepCount, maxBytes: Math.floor(maxGb * 1024 ** 3), warnings }
 }
 
+// 异步解析运行目录的清单，无法识别时跳过。
 async function readManifest(directory) {
   try {
     const manifest = JSON.parse((await readFile(join(directory, 'run-manifest.json'), 'utf8')).replace(/^\uFEFF/, ''))
@@ -66,10 +69,12 @@ async function readManifest(directory) {
   } catch { return null }
 }
 
+// 同步读取运行清单，兼容不可用文件。
 function readRunManifestSync(path) {
   try { return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) } catch { return null }
 }
 
+// 发布运行状态时按选项保留已有置顶信息。
 export function publishRunManifest(directory, manifest, { preservePin = true } = {}) {
   const realDirectory = realpathSync(directory)
   const path = join(realDirectory, 'run-manifest.json')
@@ -144,6 +149,7 @@ async function directoryBytes(directory) {
 //       remove 只供测试注入（默认 fs.rm）。
 // 输出：{ removed:[{dir,bytes}], freedBytes, kept, skipped:[{dir,reason}] }。
 const removingRuns = new Set()
+// 按数量和空间预算从旧到新清理可删除的运行。
 export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, protect = [], log = () => {}, now = Date.now(), remove = rm,
   kinds = RUN_KINDS }) {
   const report = { removed: [], freedBytes: 0, kept: 0, skipped: [] }
@@ -154,6 +160,7 @@ export async function pruneRuns({ runsDirectory, keepCount = 0, maxBytes = 0, pr
     const runs = await listRuns(root, now, kinds)
     report.kept = runs.length
     const protectedKeys = new Set(protect.map(String))
+    // 检查当前运行、置顶等保护条件并返回保留理由。
     const reasonToKeep = (run) => protectedKeys.has(run.name) || protectedKeys.has(run.runId) ? '当前运行'
       : run.pinned ? '已固定' : run.active ? '运行中或准备中' : ''
     const doomed = new Set()
@@ -214,6 +221,7 @@ export function pruneRunsInBackground({ runsDirectory, protect = [], notify = ()
   if (pruning.has(key)) return Promise.resolve(null)
   pruning.add(key)
   return pruneRuns({ runsDirectory, keepCount: limits.keepCount, maxBytes: limits.maxBytes, protect, kinds,
+    // 把清理信息包装为非致命提示。
     log: (text) => notify(`提示：${text}`) })
     .then((report) => {
       if (report.removed.length) {

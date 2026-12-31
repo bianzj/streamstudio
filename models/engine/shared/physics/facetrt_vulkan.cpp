@@ -1,7 +1,7 @@
 // ==========================================================================
 // 文件：facetrt_vulkan.cpp
 // 功能：FacetRT / FacetEB 共用的 Vulkan 光栅辐射度后端 FacetrtVulkan 的实现（声明见 facetrt_vulkan.h）。
-//   用光栅化 A-buffer 估计面元各侧之间的可见性（视角因子的光栅估计），再在 GPU 上做
+//   用光栅化 A-buffer 或 ray query 估计面元各侧之间的可见性，再在 GPU 上做
 //   双面反射/透射的 Jacobi 辐射度迭代；还提供直射日照比例、光谱波段求解与 GPU 能量平衡。
 // 主要模块：
 //   1. 匿名命名空间工具：哈希空槽键、周期瓦片偏移表、向量运算、校验层回调
@@ -64,6 +64,7 @@ constexpr uint32_t kVisibilityRaySamples = kVisibilityRayOrigins * kVisibilityRa
 struct ShaderModuleGuard {
     VkDevice device;
     VkShaderModule module;
+    // 销毁仍由守卫持有的着色器模块，覆盖提前退出路径。
     ~ShaderModuleGuard() { if (module != VK_NULL_HANDLE) vkDestroyShaderModule(device, module, nullptr); }
 };
 
@@ -84,6 +85,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
     return VK_FALSE;
 }
 
+// 枚举 Vulkan 实例层并检查所请求的层是否可用。
 bool hasLayer(const char* name)
 {
     uint32_t count = 0;
@@ -95,11 +97,13 @@ bool hasLayer(const char* name)
     });
 }
 
+// 计算三维向量的投影内积。
 float dot3(const std::array<float, 3>& a, const std::array<float, 3>& b)
 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+// 用右手叉积构造投影坐标基。
 std::array<float, 3> cross3(const std::array<float, 3>& a, const std::array<float, 3>& b)
 {
     return {a[1] * b[2] - a[2] * b[1],
@@ -150,6 +154,7 @@ void dispatchLinear64(VkCommandBuffer commandBuffer, uint64_t items)
 
 } // namespace
 
+// 为缺少采样的表面侧补充可见性数据，并记录重采样及容量诊断。
 uint32_t completeMissingVisibility(const std::vector<Vertex>& vertices, const Config& config,
                                    std::vector<uint32_t>& denominators, std::vector<uint32_t>& skyCounts,
                                    std::vector<uint32_t>& groundCounts, std::vector<uint32_t>& rowOffsets,
@@ -562,6 +567,7 @@ float groundBoundaryRadiosity(const GroundBoundary& ground, const std::vector<fl
     return static_cast<float>(value);
 }
 
+// 对象离开作用域时统一调用设备资源释放流程。
 FacetrtVulkan::~FacetrtVulkan()
 {
     destroy();
@@ -934,6 +940,7 @@ void FacetrtVulkan::copyBuffer(VkBuffer source, VkBuffer destination, VkDeviceSi
     endCommands(commandBuffer);
 }
 
+// 解除暂存区映射并释放可复用的传输缓冲。
 void FacetrtVulkan::releaseTransferScratch() const
 {
     if (m_transferMapped) vkUnmapMemory(m_device, m_transferScratch.memory);
@@ -995,6 +1002,7 @@ void FacetrtVulkan::uploadBuffer(Buffer& destination,
     destroyBuffer(staging);
 }
 
+// 优先分配主机缓存可见内存，降低批量读回成本。
 FacetrtVulkan::Buffer FacetrtVulkan::createReadbackBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
                                                           bool &coherent) const
 {
@@ -2130,9 +2138,11 @@ FacetrtVulkan::RawGraph FacetrtVulkan::buildRawGraph(
         VkDevice device{VK_NULL_HANDLE};
         VkCommandPool pool{VK_NULL_HANDLE};
         VkCommandBuffer buffer{VK_NULL_HANDLE};
+        // 录制中途失败时释放仍未转交的可见性命令缓冲。
         ~CommandGuard() {
             if (buffer != VK_NULL_HANDLE) vkFreeCommandBuffers(device, pool, 1, &buffer);
         }
+        // 向提交阶段转移所有权，清空句柄避免析构时重复释放。
         VkCommandBuffer release() { VkCommandBuffer out = buffer; buffer = VK_NULL_HANDLE; return out; }
     };
 
@@ -2924,9 +2934,11 @@ std::vector<float> FacetrtVulkan::computeSunlitFractionBackend(const Direction& 
         VkDevice device{VK_NULL_HANDLE};
         VkCommandPool pool{VK_NULL_HANDLE};
         VkCommandBuffer buffer{VK_NULL_HANDLE};
+        // 日照比例计算未完成录制时，回收尚未提交的命令缓冲。
         ~CommandGuard() {
             if (buffer != VK_NULL_HANDLE) vkFreeCommandBuffers(device, pool, 1, &buffer);
         }
+        // 提交前交出缓冲句柄，守卫不再持有该资源。
         VkCommandBuffer release() { VkCommandBuffer out = buffer; buffer = VK_NULL_HANDLE; return out; }
     };
     CommandGuard cmdGuard{m_device, m_commandPool, beginCommands()};
@@ -3080,7 +3092,7 @@ void FacetrtVulkan::validateOptics(const std::vector<SurfaceOptics>& optics) con
 
 // 作用：录制一次完整的辐射度求解：两份 ping-pong 辐射度与残差清零（初值为 0），
 // 从 ping=0 做 iterations 次 Jacobi 迭代，再计算入射辐照度。
-// 返回最终结果所在的 ping 缓冲下标（0 表示 radiosityA，1 表示 radiosityB，待核对）。
+// 返回传给 recordIncident 的最终读缓冲索引：从 A 开始逐次翻转，偶数轮为 0（A），奇数轮为 1（B）。
 uint32_t FacetrtVulkan::recordSolve(VkCommandBuffer commandBuffer, float skyRadiosity, uint32_t iterations,
                                     float relaxation)
 {
@@ -3317,6 +3329,7 @@ void FacetrtVulkan::destroyEnergyResources()
     m_energyExchangePending = false;
 }
 
+// 检查耦合能力并准备映射区，已有映射时直接复用。
 bool FacetrtVulkan::prepareEnergyCoupling()
 {
     if (!m_energyCouplingSupported) return false;
@@ -3383,6 +3396,7 @@ void FacetrtVulkan::updateEnergyInputs(const std::vector<float> &inputs)
     m_energyExchangePending = false;
 }
 
+// 核对双面交换项数量和 GPU 能力后更新换热输入。
 void FacetrtVulkan::updateEnergyExchange(const std::vector<float> &exchange)
 {
     if (!supportsGpuEnergy() || exchange.size() != size_t(m_facetCount) * 2)
@@ -3510,6 +3524,7 @@ float FacetrtVulkan::updateEnergyTemperature()
     return readEnergyStatistics().maxima[4];
 }
 
+// 仅在交换输入已处理且 GPU 路径可用时更新能量耦合状态。
 float FacetrtVulkan::updateEnergyCoupling(std::vector<float> &sunlitSensible, std::vector<float> &shadedSensible,
                                           std::array<std::vector<float>, 2> *temperatures)
 {
@@ -3916,7 +3931,7 @@ SolveResult FacetrtVulkan::solveSpectralBand(uint32_t band, bool thermal, float 
     uint32_t ping = 0U;
     // 步骤 4：迭代。加速模式：phase 5 初始化间接调度参数，随后 8 批（每批 8 次扫描 + phase 6
     // 更新收敛状态），把迭代数与最大变化量从 m_spectralDispatch 拷到 convergence 缓冲
-    // （具体收敛逻辑见 spectral.comp，待核对）；否则固定 64 次扫描并拷贝 residual。
+    // （每批末次变化量 ≤ 1e−4 时，spectral.comp 将后续间接调度的 x 组数置 0）；非加速时固定扫描 64 次。
     if (accelerated) {
         push.phase = 5U;
         recordSpectral(cmd, push);
@@ -4157,12 +4172,14 @@ struct FacetImagePush {
 };
 } // namespace
 
+// 同时检查逻辑设备、射线查询能力和成像着色器是否可用。
 bool FacetrtVulkan::supportsImaging() const
 {
     return initialized() && m_rayQuerySupported &&
            std::ifstream(m_shaderDirectory + "/image.comp.spv", std::ios::binary).good();
 }
 
+// 建立成像专用的描述符布局、管线布局和计算管线。
 void FacetrtVulkan::createImagePipeline()
 {
     std::array<VkDescriptorSetLayoutBinding, 11> bindings{};
@@ -4197,6 +4214,7 @@ void FacetrtVulkan::createImagePipeline()
             "vkCreateComputePipelines(image)");
 }
 
+// 释放成像管线及关联布局，未创建设备时直接返回。
 void FacetrtVulkan::destroyImagePipeline()
 {
     if (m_device == VK_NULL_HANDLE) return;
@@ -4208,6 +4226,7 @@ void FacetrtVulkan::destroyImagePipeline()
     m_imageSetLayout = VK_NULL_HANDLE;
 }
 
+// 提交面元视角成像并读回波段产品，失败交由调用方决定是否回退。
 std::vector<float> FacetrtVulkan::renderFacetImage(const FacetImageGpuInput& input)
 {
     ++m_imageCalls;

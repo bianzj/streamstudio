@@ -12,8 +12,10 @@
 
 namespace histream::raytracing {
 
+// 保持轴序，将 GLM 顶点转换为主机射线场景坐标。
 inline Vector3 hostVector(const glm::vec3& v) { return {v.x, v.y, v.z}; }
 
+// 按行提取 GLM 矩阵的前三行，保留实例仿射变换的平移列。
 inline AffineTransform hostAffine(const glm::mat4& matrix)
 {
     AffineTransform result;
@@ -22,6 +24,7 @@ inline AffineTransform hostAffine(const glm::mat4& matrix)
     return result;
 }
 
+// 导出局部三角形与实例变换，约定第零个网格是地面或 DEM。
 inline rayscene::Input hostRayScene(const RaytracingIO& io)
 {
     rayscene::Input scene;

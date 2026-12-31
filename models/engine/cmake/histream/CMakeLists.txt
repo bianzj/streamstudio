@@ -1,6 +1,5 @@
-# CMakeList.txt: TIRT_3D 的 CMake 项目，在此处包括源代码并定义
-# 项目特定的逻辑。
-#
+# 构建带三维入口的 stream-engine；按配置接入面元、像元、OpenUSD 和外部扩展。
+# 着色器按部署布局编译，运行时资源由依赖目标单独复制到程序目录。
 cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 
 #--------------------------------------------------------------------------------------------------
@@ -225,6 +224,7 @@ add_dependencies(${PROJNAME} histream_raytracing_shaders)
 if (ENGINE_ENABLE_FACET)
     target_link_libraries(${PROJNAME} Vulkan::Vulkan)
 
+    # 两模式用独立入口引用共享 GLSL；另各自编译能量平衡或光谱求解入口。
     set(HISTREAM_FACET_SHADER_FILES
             visibility.vert
             visibility.frag

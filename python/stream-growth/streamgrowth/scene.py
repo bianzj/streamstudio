@@ -46,6 +46,7 @@ DEFAULT_IGBP = {
 WATER_CODES = {17}
 
 
+# 用地类编码关联生长分支、类型、作物季及植被覆盖比例。
 @dataclass
 class Rule:
     code: int
@@ -56,6 +57,7 @@ class Rule:
     fraction: float = 1.0  # 像元内植被（绿地、农田）所占比例：LAI、枯叶 LAI、覆盖度按它缩放
 
 
+# 解析地类规则文本；作物分支至少需要一个作物季。
 def parse_rule(code: int, text: str) -> Rule:
     text = text.strip()
     if text.lower() in ("none", "无", "不模拟", ""):
@@ -128,6 +130,7 @@ def crop_season_starts(seasons, daily_dates, out_dates):
     return sorted(starts)
 
 
+# 补齐缺失土壤参数；萎蔫点、田间持水量、饱和量不递增时整组回退并计数。
 def _soil(arrays, idx, default):
     smw = np.where(np.isfinite(arrays["smw"][idx]), arrays["smw"][idx], default["SMW"])
     smfc = np.where(np.isfinite(arrays["smfc"][idx]), arrays["smfc"][idx], default["SMFCF"])
@@ -177,6 +180,7 @@ def run_scene(daily, codes, out_dates, *, latitude, elevation=50.0, co2=ATMOSPHE
     total = max(1, sum(int(np.isin(int_codes, cs).sum()) for (b, _, _), cs in groups.items() if b != "none"))
     done = 0
 
+    # 按字段映射将当前分支的全部输出日写回对应像元。
     def put(idx, values, fields_map):
         for dst, src in fields_map.items():
             out[dst][:, idx] = values[src]
@@ -274,6 +278,7 @@ def run_scene(daily, codes, out_dates, *, latitude, elevation=50.0, co2=ATMOSPHE
                 notes.extend(sub)
                 fi = forest_init or {}
 
+                # 按当前林分索引提取输入，缺失或非有限的位置采用后备值。
                 def pick(name, default):
                     v = np.asarray(fi.get(name), dtype=float)[idx] if fi.get(name) is not None else np.full(m, np.nan)
                     return np.where(np.isfinite(v), v, default)

@@ -53,6 +53,7 @@ layout(local_size_x = GROUP_SIZEX) in;
 #include "../voxel_leaf_bio.h"
 #undef VLB_MD12_HELPERS
 
+// 逐体元清零碳通量；非叶表面只更新阻力，普通植被调用共享生理公式。
 void main()
 {
 
@@ -133,7 +134,7 @@ void main()
     else if(typeId == TYPE_VEGETATION)
     {
         canopy = canopies[canopyId];
-        // 参与介质冠层（按介质方式处理）不在此算叶片生化，直接退出（待核对）。
+        // 参与介质不执行叶片生理公式，保留前面写入的零碳通量。
         if(isParticipatingMedium(canopy)) return;
 #define VLB_MD12_BODY
 #include "../voxel_leaf_bio.h"

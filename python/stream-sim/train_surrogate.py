@@ -17,6 +17,7 @@ import numpy as np
 from hsml import surrogate as S
 
 
+# 合并训练样本并拟合集成，用独立测试集评估，可选计算交叉验证残差与学习曲线。
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", required=True, nargs="+")

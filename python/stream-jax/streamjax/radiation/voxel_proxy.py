@@ -20,6 +20,7 @@ class ProxyWeights(NamedTuple):
     volume_support: object
 
 
+# 将代理面查询映射到线性索引并返回有效标记。
 def _lookup(grid, point):
     index = jnp.floor(point).astype(jnp.int32)
     valid = jnp.all((index >= 0) & (index < jnp.asarray(grid.shape)), axis=-1)
@@ -101,6 +102,7 @@ def proxy_weights(prepared, receiver, origin, direction, track, cells, depth, *,
         shift = jnp.vstack((shift, jnp.zeros(3, dtype=shift.dtype)))
         event_tau = jnp.r_[event_tau, tau_end[-1]]
 
+    # 只在接受命中时更新最近的交点时刻。
     def accept(last, time):
         hit = jnp.isfinite(time) & (time - last >= near)
         return jnp.where(hit, time, last), hit

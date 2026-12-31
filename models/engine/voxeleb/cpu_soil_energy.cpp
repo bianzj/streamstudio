@@ -1,8 +1,12 @@
+// VoxelEB CPU 土壤能量求解：联立气动交换和地表热收支，将候选温度与已提交的热历史分开。
+
 #include "cpu_soil_energy.h"
 
 #include "../shared/physics/energyphysics.h"
 #include "../shared/physics/physical_constants.h"
+#include "../shared/physics/physical_flow.h"
 #include "../shared/physics/unified_exchange.h"
+#include "../shared/shader/physical_budget.h"
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +57,7 @@ struct InertiaKernel {
     std::array<double, kCpuSoilMemoryModes> weight{}, decay{};
 };
 
+// 按时间步复用热惯量卷积核，避免同一节点逐格重复计算系数。
 const InertiaKernel& inertiaKernel(double step)
 {
     // All local-airflow cells use the same step. Avoid 12 exponentials per cell.
@@ -84,6 +89,7 @@ void transferHistory(SoilState& state, float solar)
     state.previousSunlit = solar;
 }
 
+// 将近期地温和衰减模态的贡献合并为当前储热响应的偏移量。
 double historyOffset(const SoilSurfaceHistory& history, const InertiaKernel& kernel, bool full)
 {
     const auto& t = history.recentC;
@@ -94,6 +100,7 @@ double historyOffset(const SoilSurfaceHistory& history, const InertiaKernel& ker
     return offset;
 }
 
+// 在候选历史中推进衰减尾项，并把当前表温从 K 换为 °C 写入队首。
 bool advanceHistory(SoilSurfaceHistory& history, float surfaceK, const InertiaKernel& kernel, bool full)
 {
     auto& t = history.recentC;
@@ -111,6 +118,7 @@ bool advanceHistory(SoilSurfaceHistory& history, float surfaceK, const InertiaKe
 
 // 裸土整体阻抗（s m-1）：sensible 为地表显热（W m-2，Yang kB⁻¹ 与 w*），inverseL 为 1/L（中性 0）。
 struct BareExchange { float resistance; double frictionVelocity, height; };
+// 依据显热与 1/L 估计裸土交换阻力，同时返回摩擦速度和参考高度。
 BareExchange bareSoilResistance(const SoilWeather& weather, double sensible, double inverseL)
 {
     constexpr double z0 = 0.01;
@@ -131,6 +139,7 @@ struct Evaluation {
     float slope;
 };
 
+// 由当前表温核算净辐射、显热、潜热、储热和残差，并给出迭代斜率。
 Evaluation evaluate(float temperature, float shortwave, float resistance, float storageSlope,
                     float conductiveFlux, const SoilWeather& weather, const SoilMaterial& material)
 {
@@ -163,9 +172,11 @@ Evaluation evaluate(float temperature, float shortwave, float resistance, float 
     const float radiativeScale = proportional ? 1.0f - soilRadiationFraction : 1.0f;
     const float slope = radiativeScale * 4.0f * material.longwaveEmissivity * sigma * temperature * temperature * temperature +
         airHeatCapacity / resistance + latentSlope + storageSlope;
-    return {{net, sensible, latent, storage, net - (sensible + latent + storage)}, (std::max)(slope, 1.0f)};
+    const float residual = streamBudgetResidual(net, sensible, latent, storage, 0.f, 0.f);
+    return {{net, sensible, latent, storage, residual}, (std::max)(slope, 1.0f)};
 }
 
+// 仅当残差有限且绝对值不超过热闭合容差时判为收敛。
 bool closed(const SoilFluxes& flux)
 {
     return std::isfinite(flux.residual) && std::abs(flux.residual) <= closureTolerance;
@@ -173,11 +184,17 @@ bool closed(const SoilFluxes& flux)
 
 } // namespace
 
-SoilState initialSoilState(float surfaceK, float deepC)
+// 显式层中心温度只初始化土柱；表温和热惯量历史仍从 Tsold 起步。
+SoilState initialSoilState(float surfaceK, float deepC,
+                           const std::array<float, kCpuSoilColumnLayers>* initialProfileC)
 {
     SoilState state{surfaceK, surfaceK, {}};
     const float surfaceC = surfaceK - kelvinOffset;
     for (auto& history : state.history) history.recentC.fill(surfaceC);
+    if (initialProfileC) {
+        state.profileC = *initialProfileC;
+        return state;
+    }
     const auto& edges = facetphysics::soilEdges;
     for (std::size_t k = 0; k < state.profileC.size(); ++k) {
         const float fraction = static_cast<float>(0.5 * (edges[k] + edges[k + 1]) / ue::kColumnDepth);
@@ -186,6 +203,7 @@ SoilState initialSoilState(float surfaceK, float deepC)
     return state;
 }
 
+// 每个节点预先构造储热响应，供两种照明状态在温度迭代中复用。
 SoilStorageResponse prepareSoilStorage(SoilState& candidate, const SoilMaterial& material,
                                        float solar, float stepSeconds, facetphysics::SoilResponse& column)
 {
@@ -214,6 +232,7 @@ SoilStorageResponse prepareSoilStorage(SoilState& candidate, const SoilMaterial&
     return response;
 }
 
+// 按所选方法推进热历史或共享土柱剖面，返回候选状态能否使用。
 bool commitSoilStorage(SoilState& candidate, const SoilMaterial& material, float solar,
                        float stepSeconds, const facetphysics::SoilResponse& column)
 {
@@ -231,6 +250,7 @@ bool commitSoilStorage(SoilState& candidate, const SoilMaterial& material, float
     return true;
 }
 
+// 从已提交状态求解受光和背阴表温，返回两侧通量、迭代次数与闭合状态。
 SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& material, const SoilState& previous,
                              float localResistance)
 {
@@ -239,6 +259,7 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
         throw std::invalid_argument("CPU soil energy requires a positive pressure and time step and soil method 0, 1 or 2");
     }
 
+    // 优先沿用有效表温，否则由气温加偏移初始化并限制到允许范围。
     const auto startingTemperature = [&](float value, float offset) {
         if (std::isfinite(value) && value >= minTemperatureK && value <= maxTemperatureK) return value;
         const float ambient = weather.airTemperatureC + kelvinOffset + offset;
@@ -251,6 +272,7 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
     // 显热（场景 = 本土壤，按实际照明状态取）与 1/L 的不动点，0.5 欠松弛（与 GPU command.cpp、FacetEB 相同）。
     double sceneSensible = 0.0, inverseL = 0.0;
     const bool local = localResistance > 0.0f;
+    // 正的局地阻力优先，否则由当前场景显热和稳定度重新求值。
     const auto resistanceNow = [&]() {
         return local ? localResistance : bareSoilResistance(weather, sceneSensible, inverseL).resistance;
     };
@@ -262,11 +284,17 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
     const auto response = prepareSoilStorage(state, material, solar, weather.stepSeconds, column);
     const double storageSlope = response.slope;
     const auto& offset = response.offsetC;
+    // 宽带积分已在场景层完成；节点内只给实际受光面计入直射。
+    float sunlitShortwave = 0.f, shadedShortwave = 0.f;
+    const auto shortwave = [&] {
+        shadedShortwave = weather.absorbedDiffuseShortwave;
+        sunlitShortwave = shadedShortwave + (weather.sunlit ? weather.absorbedDirectShortwave : 0.f);
+    };
     const auto evaluateState = [&](float temperature, bool sunlit) {
-        const float shortwave = weather.absorbedDiffuseShortwave + (sunlit && weather.sunlit ? weather.absorbedDirectShortwave : 0.0f);
         const float surfaceC = temperature - kelvinOffset;
         const double storage = material.method == 2 ? column.flux(surfaceC) : storageSlope * (surfaceC + offset[sunlit ? 0 : 1]);
-        return evaluate(temperature, shortwave, resistance, static_cast<float>(storageSlope), static_cast<float>(storage), weather, material);
+        return evaluate(temperature, sunlit ? sunlitShortwave : shadedShortwave, resistance,
+                        static_cast<float>(storageSlope), static_cast<float>(storage), weather, material);
     };
 
     int iterations = 0;
@@ -275,10 +303,11 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
     // 或近中性 |ζ| ≤ 0.1）；1/L 自适应欠松弛（误差变号时系数减半、下限 0.02，同号 ×1.1、上限 0.5）。
     constexpr double sensibleTolerance = 1.0;
     double stabilityRelax = 0.5, previousStabilityError = 0.0;
-    for (int iteration = 0; iteration < 50; ++iteration) {
+    const auto iterate = [&](int iteration) {
         const auto sunlit = evaluateState(state.sunlitK, true);
         const auto shaded = evaluateState(state.shadedK, false);
         const float damping = iteration < 8 ? 0.9f : iteration < 20 ? 0.5f : 0.25f;
+        // 对牛顿温差先阻尼再限幅，非有限候选值不覆盖旧温度。
         const auto updated = [&](float temperature, const Evaluation& evaluation) {
             const float step = std::clamp(damping * evaluation.flux.residual / evaluation.slope, -newtonStepMaxK, newtonStepMaxK);
             const float next = temperature + step;
@@ -319,13 +348,19 @@ SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& mat
                 resistance = resistanceNow();
             }
         }
-        if (iteration >= 2 && closed(sunlit.flux) && closed(shaded.flux) && exchangeConverged) break;
-    }
-
-    const auto sunlit = evaluateState(state.sunlitK, true).flux;
-    const auto shaded = evaluateState(state.shadedK, false).flux;
-    const bool valid = std::isfinite(sunlit.residual) && std::isfinite(shaded.residual) &&
-        commitSoilStorage(state, material, solar, weather.stepSeconds, column);
+        return iteration >= 2 && closed(sunlit.flux) && closed(shaded.flux) && exchangeConverged;
+    };
+    SoilFluxes sunlit{}, shaded{};
+    const auto finalize = [&] {
+        sunlit = evaluateState(state.sunlitK, true).flux;
+        shaded = evaluateState(state.shadedK, false).flux;
+    };
+    const bool valid = physical_flow::runEnergyStep(shortwave,
+        [&] { physical_flow::couple(50, iterate, finalize); },
+        [&] {
+            return std::isfinite(sunlit.residual) && std::isfinite(shaded.residual) &&
+                commitSoilStorage(state, material, solar, weather.stepSeconds, column);
+        });
     if (!valid) {
         return {prior, evaluateState(prior.sunlitK, true).flux, evaluateState(prior.shadedK, false).flux,
             iterations, false, true};

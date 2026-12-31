@@ -50,6 +50,7 @@ FourFractionsT<T> canopyFractionsT(const T& lai, double hotspot, double sunZenit
     return result;
 }
 
+// 以双精度调用冠层可见比例核，保持与自动微分入口相同的组分顺序。
 FourFractions canopyFractions(double lai, double hotspot, double sunZenith, double viewZenith, double relativeAzimuth)
 {
     return canopyFractionsT<double>(lai, hotspot, sunZenith, viewZenith, relativeAzimuth);
@@ -82,6 +83,7 @@ T canopyReflectanceT(const T& lai, double hotspot, double sunZenith, double sunA
                                           soilReflectance, diffuseFraction, sunlit);
 }
 
+// 用双精度求平地均匀冠层的方向反射率。
 double canopyReflectance(double lai, double hotspot, double sunZenith, double sunAzimuth, double viewZenith,
                          double viewAzimuth, double leafReflectance, double leafTransmittance,
                          double soilReflectance, double diffuseFraction, bool sunlit)
@@ -110,6 +112,7 @@ T canopySlopeReflectanceT(const T& lai, double hotspot, double sunZenith, double
     }
 }
 
+// 将坡度与坡向交给共用双精度冠层反射核。
 double canopySlopeReflectance(double lai, double hotspot, double sunZenith, double sunAzimuth, double viewZenith,
                               double viewAzimuth, double slopeDeg, double aspectDeg, double leafReflectance,
                               double leafTransmittance, double soilReflectance, double diffuseFraction, bool sunlit)

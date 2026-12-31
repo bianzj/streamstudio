@@ -25,6 +25,7 @@
 #include "../io/engine_environment.h"
 #include "../io/projectjson.h"
 #include "geometry.h"
+#include "../../voxelrt/solar_light.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -161,8 +162,8 @@ void solveNadirMapping(float imageWidth, float imageHeight,
 // 输入：sza/saa 太阳天顶角/方位角（度）；direct/diffuse 直射/散射辐射；
 //       solarT/skyT 太阳/天空等效温度；shortwave 水平面全球短波（RayTracing/VoxelRT 的 Rin）。
 // 输出：LightSet，direction 为指向太阳、长度 SENSOR_HEIGHT 的向量。
-// 说明：sza 恰为 0° 或 45°、saa 贴近 45° 倍数（<0.05°）时做 ANGLE_COR 偏移，
-//       避开与体元面对齐的退化方向（原因待核对）。
+// 说明：sza 恰为 0° 或 45° 时加 ANGLE_COR（0.1°）。令 d = saa − int((saa + ANGLE_COR) / 45) × 45；
+//       仅在 0 < |d| < 0.05° 时，saa 沿 d 的符号偏移 2 × ANGLE_COR；d 为零时不动。
 LightSet Geometry::createLight(float sza, float saa, float direct, float diffuse,float solarT,float skyT, float shortwave)
 {
     LightSet light;
@@ -353,7 +354,7 @@ SensorMatrix Geometry::createConfiguredSensor(glm::vec3 size_XZY, glm::vec3 orig
     // footprint and roll. Existing project cameras retain their normal behaviour.
     // 分支 1：环境变量 STREAM_ENGINE_SENSOR_CAMERA 指向 JSON 时，直接使用其中给出的
     //       viewInverse / projInverse（各 16 个列主序数），忽略工程里的传感器角度。
-    //       focalDist 用 ∓1 作为标记：orthographic 为真时取 -1，否则 +1（含义待核对）；
+    //       focalDist 在此标记投影而非物理焦距：−1 为平行投影，+1 为透视投影（见 offline.rgen）；
     //       direction 取 viewInverse 第 3 列。
     if (const char* cameraPath = stream_engine::environment("STREAM_ENGINE_SENSOR_CAMERA")) {
         // DEFERRED[低] 安全: getenv 返回 ANSI 代码页字符串，窄字符 ifstream 无法打开含代码页外字符的中文路径；错误信息也未带上路径；JSON 中缺 "viewInverse" 等字段时 at() 抛出的 nlohmann 异常信息难以定位；建议：用 _wgetenv + std::filesystem::path 打开，报错时附带路径与字段名。
@@ -380,8 +381,8 @@ SensorMatrix Geometry::createConfiguredSensor(glm::vec3 size_XZY, glm::vec3 orig
         return sensor;
     }
     // 分支 2：透视投影，相机位置为配置的传感器位置。
-    //       STREAM_ENGINE_HEX_CONE=lod 时把 aperture 置为 -4 作为 HEX LOD 锥体追踪的标记
-    //       （含义待核对，仅支持 lod）。
+    //       透视和平行分支均只接受 STREAM_ENGINE_HEX_CONE=lod，设置 aperture=−4；
+    //       着色器 ConeProjectionEnabled 还要求 HEX 表非空且首项为 LOD 根节点（model=5）。
     if (m_sensorProjection == Projection::PERSPECTIVE) {
         SensorMatrix sensor = createPerspectiveSensor(m_sensorPosition_XZY, vza, vaa);
         if (const char* cone = stream_engine::environment("STREAM_ENGINE_HEX_CONE")) {
@@ -507,6 +508,7 @@ void Geometry::updateAngle(std::shared_ptr<RaytracingIO>& scene, int view)
     updateLight(scene, light);
 }
 
+// 从场景的指定角度生成相机与光源对，不覆盖当前视角。
 std::pair<SensorMatrix, LightSet> Geometry::rayView(const RaytracingIO& scene, int view)
 {
     const auto& angle = scene.angles.at(view);
@@ -515,6 +517,7 @@ std::pair<SensorMatrix, LightSet> Geometry::rayView(const RaytracingIO& scene, i
             createLight(angle.sza, angle.saa, light.direct, light.diffuse, light.solarTemperature, light.skyTemperature, light.Rin)};
 }
 
+// 将指定视角的相机与光源一起写回主机场景。
 void Geometry::updateHostAngle(RaytracingIO& scene, int view)
 {
     const auto [sensor, light] = rayView(scene, view);
@@ -522,6 +525,7 @@ void Geometry::updateHostAngle(RaytracingIO& scene, int view)
     scene.light = light;
 }
 
+// 按航点索引和可用角度解析主机端观测视角。
 std::pair<SensorMatrix, LightSet> Geometry::hostView(const RaytracingIO& scene, int view, int kpos)
 {
     if (kpos >= 0 && kpos < static_cast<int>(scene.uavposes.size()) && !scene.angles.empty()) {
@@ -792,7 +796,7 @@ void Geometry::updateLight(std::shared_ptr<VoxelebIO> &modelio, LightSet &light)
 // 作用：由气象时间 meteo.t（年内日序，含日小数）、年份、时区、经纬度、气压和气温，
 //       用 SPA 太阳位置算法求太阳天顶角和方位角（度），写入 angle。
 // 说明：时间化整到秒（最多 86399 秒，防止进位到下一年）；气压下限 100；
-//       大气折射 0.5667°；失败时抛异常。方位角约定见 SPA 输出（待核对是否自北顺时针）。
+//       大气折射 0.5667°；失败时抛异常。直接使用 SPA 的 azimuth，自北顺时针计量（0–360°）。
 void Geometry::updateSolarAngle(std::shared_ptr<VoxelebIO> &modelio, Angle &angle) {
     SPACalc spa;
     spa_data data{};
@@ -1054,15 +1058,14 @@ void Geometry::updateSensor( std::shared_ptr<VoxelrtIO> &modelio, SensorMatrix &
 
 // 作用：把光源写入 VoxelRT 的 GPU 光源缓冲（同样不加屏障）。
 void Geometry::updateLight(std::shared_ptr<VoxelrtIO> &modelio, LightSet &light){
-
-
+    const auto transport = histream::voxelrt::transportLight(light);
     auto &m_pBufferLight = modelio->m_pBufferLight;
     auto &m_device = modelio->m_device;
     auto &m_queueIndex = modelio->m_queueIndex;
 
     nvvk::CommandPool cmdBufGet(m_device, m_queueIndex);
     vk::CommandBuffer cmdBuf = cmdBufGet.createCommandBuffer();
-    vkCmdUpdateBuffer(cmdBuf, (*m_pBufferLight).buffer, 0, sizeof(LightSet), &light);
+    vkCmdUpdateBuffer(cmdBuf, (*m_pBufferLight).buffer, 0, sizeof(LightSet), &transport);
     cmdBufGet.submitAndWait(cmdBuf);
 }
 

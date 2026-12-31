@@ -106,6 +106,7 @@ def voxel_surface_hits(mesh, track, grid_shape, grid_origin, spacing, origin, di
     blocks = (capacity + width - 1) // width
     i = jnp.arange(flat.size)
 
+    # 比较当前候选与最近表面，连同距离一起更新面号和朝向。
     def visit(block, accepted):
         slot = block * width + jnp.arange(width)
         ids = mesh.row_facets[jnp.maximum(rows, 0)[:, None], jnp.minimum(slot, capacity - 1)]

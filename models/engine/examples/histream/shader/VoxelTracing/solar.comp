@@ -6,8 +6,7 @@
 // 现状（重要）：文件的大部分是被注释掉的旧实现（逐步穿越体元、冠层透过率 exp(-density*G*pathLength)、
 //   voxel_raytracing_diffuse_single 的漫射角循环等）。仍有效的代码只做：
 //   “沿太阳方向求最近交点；射线射出场景则 solar = 1，写回 voxelDirs[].solar”。
-//   此外 traversalDirection 的 for 循环后只有一个 `}`，函数体括号看上去未闭合，
-//   该文件很可能无法按原样编译（疑似问题，待核对）。
+//   去掉注释后本文件的左花括号比右花括号多一个；本归档片段不可作为完整的生产着色器。
 // 主要模块/步骤：
 //   1. 扩展、宏与包含（含 traceray_comp.glsl 的 rayQuery 求交封装）；工作组 GROUP_SIZEX × 1
 //   2. traversalDirection：沿给定方向穿越体元，估计体元到该方向（太阳）的透过率
@@ -16,11 +15,11 @@
 // 数据流：输入 voxelLinks/instanceLinks（体元索引、实例、地物类型）、settingxml（scale、voxelSize、
 //   maxStep、maxBand）、lightSet.direction（太阳方向）、topLevelAS；
 //   输出 voxelDirs[bufferId0].solar（太阳透过率，0–1）与清零后的 voxelRads。
-// 与其他文件的关系：与 ../VoxelTriTracing 目录的同名着色器对应（那里有完整的漫射/出图实现，待核对）。
+// 对照示例：../VoxelTriTracing/ 另有 solar.comp、diffuse.comp 和 outImageTri.comp，分别处理初始项、漫射迭代和成像。
 // 约定：位置按格距 scale 缩放，体元中心 = voxelId*scale - semiRange（x、z），y = voxelId.y*scale；
 //   semiRange = scale*voxelSize/2 为场景半宽；voxelRads 下标 = bufferId*DIFFUSE_ANGLE_NUM*maxBand
 //   + kband*DIFFUSE_ANGLE_NUM + iangle。
-// 归档说明：cases/ 为历史变体副本，include 的 "../xxx" 相对 shader/<子目录>（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 #version 460
@@ -65,7 +64,7 @@ ShadowHitPayload shadow_payload;
 layout(local_size_x = GROUP_SIZEX) in;
 // MAXSTEP 在本文件未使用（实际步数上限取 settingxml.maxStep）；DIFFUSE_ANGLE_NUM 为
 // 半球漫射离散方向数；MAXBAND 为最大波段数；NUM_VNIR/NUM_BAND/NUM_TIR 为高光谱波段数
-// （可见-近红外 2001 + 热红外 162 = 2163，与 NUM_BAND = 2162 不一致，待核对），本文件未使用。
+// （2001 + 162 = 2163，比 NUM_BAND 的 2162 多一；本文件未用这三个宏，也没有说明差值来源）。
 #define MAXSTEP   100
 #define DIFFUSE_ANGLE_NUM 32
 #define MAXBAND    25
@@ -103,7 +102,7 @@ bool traversalDirection(vec3 direction)
     // 避免自相交的最小距离（以体元尺寸缩放）；目前使用它的 ClosestHit(ray, shortDistance) 已被注释。
     float shortDistance = SHORTDISTANCE*scale;
     // 步骤 1：确定射线起点。普通体元取体元中心位置（x、z 以 scale 为单位并减去 semiRange 居中）；
-    //   土壤体元起点放在其底面中心（x、z 各加一格偏移，待核对）。
+    //   土壤分支相对普通起点沿 x、z 各平移一个 scale，y 不变；仅凭此式无法判定是否位于底面中心。
     // the center position of a voxel 
     vec3 voxelPos0 =  vec3((voxelId0.x)*scale-semiRange.x, (voxelId0.y)*scale,(voxelId0.z)*scale-semiRange.z ); 
     // if type is soil, the position is located at bottom facet center.

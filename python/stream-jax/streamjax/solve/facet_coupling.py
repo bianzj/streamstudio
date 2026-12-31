@@ -65,10 +65,12 @@ def pack_facets(sunlit, shaded) -> tuple[FacetBatch, ...]:
     return tuple(result)
 
 
+# 将单值或两侧输入统一为长度二的侧轴。
 def _as_sides(x):
     return jnp.broadcast_to(x, (2,))
 
 
+# 按耦合求解器要求整理算例的物体字段。
 def _normalize(case):
     if isinstance(case, GroundEnv):
         return jax.tree.map(_as_sides, case)._replace(back_side=case.back_side)
@@ -78,29 +80,36 @@ def _normalize(case):
     return case._replace(body=body)
 
 
+# 兼容地表直接持有和物体嵌套持有的辐射记录。
 def _radiation(case):
     return case.radiation if isinstance(case, GroundEnv) else case.body.radiation
 
 
+# 按两侧布局取出算例温度。
 def _temperature(case):
     value = case.temperature if isinstance(case, GroundEnv) else case.body.temperature
     return _as_sides(value)
 
 
+# 按全局索引将各批次结果逐字段还原。
 def _scatter(indices, group_values):
+    # 先合并各组，再按原面元编号写回。
     def field(*parts):
         flat = jnp.concatenate(parts)
         return jnp.zeros_like(flat).at[indices].set(flat)
     return jax.tree.map(field, *group_values)
 
 
+# 按批次顺序拼接面元编号。
 def _facet_indices(batches, facets):
     if not batches or sum(batch.indices.size for batch in batches) != facets:
         raise ValueError("batches must cover the graph's facets")
     return jnp.concatenate([batch.indices for batch in batches])
 
 
+# 从向阳算例取热红外属性并按场景顺序还原。
 def _tir_optics(indices, batches):
+    # 分别提取两侧的热反射率和透射率。
     def optics(case):
         rad = _radiation(case)
         return _as_sides(rad.rho_tir), _as_sides(rad.tau_tir)
@@ -113,6 +122,7 @@ def facet_tir_optics(batches, facets):
     return _tir_optics(_facet_indices(batches, facets), batches)
 
 
+# 准备面元编号、展平的热光学量及初始温度。
 def _prepare(batches, facets, initial_temperature):
     indices = _facet_indices(batches, facets)
     rho, tau = _tir_optics(indices, batches)
@@ -129,6 +139,7 @@ def _prepare(batches, facets, initial_temperature):
     return indices, rho.reshape(-1), tau.reshape(-1), start.astype(dtype)
 
 
+# 把当前耦合边界写回局地算例。
 def _boundary(case, temperature, incident):
     if isinstance(case, GroundEnv):
         return case._replace(temperature=temperature, radiation=case.radiation._replace(lw_in=incident))
@@ -136,12 +147,14 @@ def _boundary(case, temperature, incident):
     return case._replace(body=body)
 
 
+# 按物理类别计算节点结果并恢复全局顺序。
 def _evaluate_state(batches, indices, temperature, incident, which, mode, method, relax, s):
     groups = []
     for batch in batches:
         cases = batch.sunlit if which == 0 else batch.shaded
         kernel = _KERNELS[type(cases)]
 
+        # 以当前求解模式及松弛参数调用单节点内核。
         def one(case, t, longwave):
             case = _boundary(case, t, longwave)
             if isinstance(case, LeafFacet):
@@ -152,6 +165,7 @@ def _evaluate_state(batches, indices, temperature, incident, which, mode, method
     return _scatter(indices, groups)
 
 
+# 同时检查失败比例、无效值及等效温差。
 def _energy_converged(sunlit, shaded, s):
     r = jnp.stack((sunlit.residual, shaded.residual))
     d = jnp.stack((sunlit.response, shaded.response))
@@ -179,6 +193,7 @@ def side_fractions(sunlit_fraction, facets):
     return jnp.broadcast_to(fraction, (facets, 2))
 
 
+# 确定允许的辐射与温度耦合迭代次数。
 def _coupling_budget(mode, iterations, s):
     if mode not in ("engine", "exact"):
         raise ValueError(f"unknown FacetEB coupling mode {mode!r}")
@@ -189,6 +204,7 @@ def _coupling_budget(mode, iterations, s):
     return count
 
 
+# 更新长波后分别求向阳和阴影能量平衡。
 def _evaluate_facets(graph, batches, indices, rho, tau, fraction, sky, t, warm, mode, leaf_method, relaxation, s):
     lw = longwave_transfer(graph, rho, tau, t[0].reshape(-1), t[1].reshape(-1), fraction, sky,
                            initial=warm, mode=mode, settings=s)
@@ -216,6 +232,7 @@ def couple(graph, batches, sunlit_fraction, sky, *, leaf_method=None, mode="engi
     indices, rho, tau, start = _prepare(batches, facets, initial_temperature)
     fraction = side_fractions(sunlit_fraction, facets).reshape(-1)
 
+    # 用当前温度与长波初值评价整组面元。
     def evaluate(t, warm):
         return _evaluate_facets(graph, batches, indices, rho, tau, fraction, sky, t, warm,
                                 mode, leaf_method, relaxation, s)
@@ -226,11 +243,14 @@ def couple(graph, batches, sunlit_fraction, sky, *, leaf_method=None, mode="engi
     return _couple_exact(evaluate, start, initial_radiosity, count, damping, s)
 
 
+# 按引擎迭代规则组装温度、辐射和双状态诊断。
 def _couple_engine(evaluate, start, initial_radiosity, count, stop_when_converged, s):
     radiation, lit, shade = evaluate(start, initial_radiosity)
     state = start, radiation, lit, shade, jnp.zeros((), start.dtype)
 
+    # 按迭代控制条件决定是否继续耦合。
     def step(_, state):
+        # 记录候选温度和相对上一轮的最大变化。
         def update(current):
             t, lw, first, second, _ = current
             proposed = jnp.stack((first.temperature, second.temperature)).astype(t.dtype)
@@ -248,14 +268,18 @@ def _couple_engine(evaluate, start, initial_radiosity, count, stop_when_converge
                          shade._replace(temperature=temperature[1]), step, good)
 
 
+# 将前向根查找与隐式切向系统关联起来。
 def _implicit_coupling_root(residual, initial, count, damping, s):
     tolerance = s["tol.coupling_exact"]
 
+    # 在给定初值上迭代并返回最终根。
     def solve(function, start):
+        # 剩余预算充足且最大偏差超限时继续。
         def active(state):
             i, _, delta = state
             return (i < count) & (jnp.max(jnp.abs(delta)) > tolerance)
 
+        # 推进不动点并重新计算偏差。
         def update(state):
             i, t, delta = state
             new = t - damping * delta
@@ -263,7 +287,9 @@ def _implicit_coupling_root(residual, initial, count, damping, s):
 
         return lax.while_loop(active, update, (jnp.int32(0), start, function(start)))[1]
 
+    # 向正向与伴随求导提供相应的线性求解。
     def tangent_solve(matvec, rhs):
+        # 从零初值按切向容差和迭代上限求解。
         def linear_solve(operator, value):
             return _solve_linear(operator, value, jnp.zeros_like(value),
                                  s["control.coupling_tangent_max_iterations"], s["tol.coupling_tangent"], damping)[0]
@@ -272,7 +298,9 @@ def _implicit_coupling_root(residual, initial, count, damping, s):
     return lax.custom_root(residual, initial, solve, tangent_solve)
 
 
+# 根据精确耦合根组装场景解与一致性诊断。
 def _couple_exact(evaluate, initial, warm, count, damping, s):
+    # 比较候选温度和两类光照算例给出的温度。
     def residual(t):
         _, first, second = evaluate(t, warm)
         return t - jnp.stack((first.temperature, second.temperature)).astype(t.dtype)
@@ -286,7 +314,9 @@ def _couple_exact(evaluate, initial, warm, count, damping, s):
     solution = jax.tree.map(lambda x: jnp.where(good, x, lax.stop_gradient(x)), (t, radiation, lit, shade))
     return CoupledFacets(*solution, discrepancy, good)
 
+# 按适用的表面类型替换空气动力阻抗。
 def _replace_resistances(case, leaf_ra, soil_ra, leaf_mask, ground_mask, enabled, objects=None):
+    # 只替换掩码覆盖的条目，同时兼容尾部维度。
     def insert(field, values, mask):
         field = jnp.asarray(field)
         if field.ndim == 0:
@@ -385,6 +415,7 @@ def couple_with_stability(graph, batches, sunlit_fraction, sky, columns: FacetCo
     enabled = jnp.asarray(s["method.stabilityCorrection"] if enabled is None else enabled, dtype=bool)
     fixed_gust = gust_speed
 
+    # 同时评价长波、两套节点平衡和气柱稳定度。
     def evaluate(t, inverse_l, warm, *, advance, gust=0.0):
         if fixed_gust is not None:
             gust = fixed_gust
@@ -414,10 +445,13 @@ def couple_with_stability(graph, batches, sunlit_fraction, sky, columns: FacetCo
                             solve_gust=fixed_gust is None)
 
 
+# 按引擎流程返回面元与稳定度的耦合结果。
 def _stability_engine(evaluate, start, l0, warm, count, stop_when_converged, s):
     state = (start, l0, *evaluate(start, l0, warm, advance=True), jnp.zeros((), start.dtype))
 
+    # 按外层控制条件决定是否更新稳定度。
     def iteration(_, state):
+        # 同步更新温度和逆奥布霍夫长度，记录最大温差。
         def update(current):
             t, inverse_l, lw, sunlit, shaded, next_stability, _ = current
             next_t = jnp.stack((sunlit.temperature, shaded.temperature)).astype(t.dtype)
@@ -438,6 +472,7 @@ def _stability_engine(evaluate, start, l0, warm, count, stop_when_converged, s):
     return coupled, stability
 
 
+# 恢复联合根中的面元状态并单独报告稳定度。
 def _stability_exact(evaluate, start, l0, warm, count, temperature_damping, reference_height, enabled, s,
                      solve_gust=True):
     # 2026-12-08 公式统一（规范 §1.3）：场景 w* 作为第三组未知量（w* − w*(H 场景平均) = 0）与 T、1/L 联立；
@@ -450,10 +485,12 @@ def _stability_exact(evaluate, start, l0, warm, count, temperature_damping, refe
                                jnp.full_like(l0, s["control.stability_relaxation"]),
                                jnp.full((ng,), s["control.stability_relaxation"], dtype=start.dtype)))
 
+    # 将拼接向量还原为温度、逆长度和阵风坐标。
     def unpack(x):
         gust = x[nt + nl] if solve_gust else 0.0
         return x[:nt].reshape(start.shape), x[nt:nt + nl] / length, gust
 
+    # 把温度、稳定度和阵风偏差拼接为联合方程。
     def defect(t, inverse_l, gust, lit, shade, stability):
         proposed = jnp.stack((lit.temperature, shade.temperature)).astype(t.dtype)
         d_temperature = (t - proposed).reshape(-1)
@@ -464,6 +501,7 @@ def _stability_exact(evaluate, start, l0, warm, count, temperature_damping, refe
         d_gust = jnp.reshape(gust - stability.convective_velocity, (1,)).astype(t.dtype)
         return jnp.concatenate((d_temperature, d_stability, d_gust))
 
+    # 根据当前双状态解计算联合系统的残差。
     def residual(x):
         t, inverse_l, gust = unpack(x)
         _, lit, shade, stability = evaluate(t, inverse_l, warm, advance=False, gust=gust)

@@ -1,5 +1,7 @@
+// 三维和影像工作台共用的运行历史对话框：按工程隔离异步响应，只配对观测定义一致的产品。
 import { post } from './http.js'
 import { solverLabel } from './engine-protocol.generated.js'
+import { convergencePercent } from './energy-convergence.js'
 
 const LEGACY_PIXEL_SHORTHAND = { rt: 'PixelRT', eb: 'PixelEB' }
 const STATUS_LABELS = {
@@ -14,15 +16,19 @@ const CONFIG_LABELS = {
   overpass: '过境 UTC', view: '观测角', region: '计算范围',
   opticalBands: '光学波段', thermalBands: '热红外波段', soilResistance: '土壤表面阻力'
 }
+// 兼容历史像元简写rt和eb，其余模式交给协议标签表。
 const solverName = (mode) => LEGACY_PIXEL_SHORTHAND[String(mode).toLowerCase()] || solverLabel(mode)
+// 翻译已知任务状态，未知非空状态原样显示。
 const statusLabel = (status) => STATUS_LABELS[status] || status || '未知'
 
+// 只有工作区、非空工程路径和输出根目录都相同才允许复用历史。
 export function sameRunHistoryProject(first, second) {
   return Boolean(first?.projectPath && second?.projectPath
     && first.workspace === second.workspace && first.projectPath === second.projectPath
     && first.outputRoot === second.outputRoot)
 }
 
+// 不同运行目录、同一模式下按产品键、单位、观测键和有序波段匹配不同文件。
 export function comparableRunProducts(first, second) {
   if (!first?.outputDir || !second?.outputDir || first.outputDir === second.outputDir || first.mode !== second.mode) return []
   return (first.products || []).flatMap((product) => {
@@ -34,31 +40,48 @@ export function comparableRunProducts(first, second) {
   })
 }
 
+// 按页面语言显示有效时间，无日期或解析失败时显示破折号。
 function timeLabel(date) {
   const value = new Date(date)
   return date && Number.isFinite(value.valueOf()) ? value.toLocaleString(document.documentElement.lang || 'zh-CN') : '—'
 }
 
+// 兼容新旧执行记录，优先显示实际设备或后端信息。
 function executionLabel(run) {
   const execution = run.execution
   return (typeof execution === 'string' ? execution : execution?.device || execution?.backend)
     || run.computeBackend || run.backend || run.device || '—'
 }
 
+const CONVERGENCE_LABELS = { passed: '已收敛', warning: '有未收敛单元', aborted: '超过阈值中止' }
+// 三维节点的时间是年积日小数（214.3889），换算成“DOY 214 09:20”；其他格式原样显示。
+function nodeTimeLabel(time) {
+  const day = Number(time)
+  if (time == null || time === '' || !Number.isFinite(day) || day < 1 || day >= 367) return time ? String(time) : ''
+  const minutes = Math.round(day * 1440)
+  const pad = (value) => String(value).padStart(2, '0')
+  return `DOY ${Math.floor(minutes / 1440)} ${pad(Math.floor(minutes / 60) % 24)}:${pad(minutes % 60)}`
+}
+
+// 收敛结论后面附未收敛比例最高的时刻及其单元数；节点按比例判定，所以“已收敛”仍可能有少量未收敛单元。
 function convergenceLabel(run) {
   const value = run.convergence
   const detail = run.convergenceDetail
   if (detail?.totalUnits > 0 && Number.isFinite(detail.failedUnits)) {
-    return [`${detail.failedUnits.toLocaleString()} / ${detail.totalUnits.toLocaleString()}`,
-      detail.time || (Number.isInteger(detail.nodeIndex) ? `#${detail.nodeIndex + 1}` : '')].filter(Boolean).join(' · ')
+    const status = CONVERGENCE_LABELS[value] || ''
+    if (!detail.failedUnits) return status || '已收敛'
+    const when = nodeTimeLabel(detail.time) || (Number.isInteger(detail.nodeIndex) ? `#${detail.nodeIndex + 1}` : '')
+    return [status, `未收敛单元最多 ${detail.failedUnits.toLocaleString()} / ${detail.totalUnits.toLocaleString()}（${convergencePercent(detail.failedUnits / detail.totalUnits)}）`,
+      when && `出现在 ${when}`].filter(Boolean).join(' · ')
   }
-  if (typeof value === 'string') return { passed: '已收敛', warning: '有未收敛单元', aborted: '超过阈值中止' }[value] || value
+  if (typeof value === 'string') return CONVERGENCE_LABELS[value] || value
   if (value?.totalUnits > 0 && Number.isFinite(value.failedUnits)) {
     return `${value.failedUnits.toLocaleString()} / ${value.totalUnits.toLocaleString()}`
   }
   return '—'
 }
 
+// 将一组名称和值作为定义列表条目插入，路径等可用等宽字体。
 function addDetail(list, name, value, monospace = false) {
   const label = document.createElement('dt')
   label.textContent = name
@@ -68,6 +91,7 @@ function addDetail(list, name, value, monospace = false) {
   list.append(label, text)
 }
 
+// 创建可重复打开的历史对话框，管理运行选择、产品配对和差值请求。
 export function createRunHistory({ context, openRun }) {
   const dialog = document.createElement('dialog')
   dialog.className = 'project-dialog run-history-dialog'
@@ -110,6 +134,7 @@ export function createRunHistory({ context, openRun }) {
     </div>
     <footer><button class="button ghost" type="button" data-history-refresh>刷新</button></footer>`
   document.body.append(dialog)
+  // 按数据属性定位当前对话框中的控件。
   const find = (key) => dialog.querySelector(`[data-history-${key}]`)
   const selects = [find('a'), find('b')]
   const openButtons = [find('open-a'), find('open-b')]
@@ -129,9 +154,12 @@ export function createRunHistory({ context, openRun }) {
   let runs = []
   let pairs = []
 
+  // 通过选项索引取得运行记录，未选择时返回null而不是首条。
   const selected = (index) => selects[index].value === '' ? null : runs[Number(selects[index].value)]
+  // 检查对话框、请求代次和工程上下文，避免迟到的响应覆盖新内容。
   const current = (id) => dialog.open && id === requestId && sameRunHistoryProject(activeContext, context())
 
+  // 使在途对比失效并清除旧图表，按波段可用性更新计算按钮。
   function clearComparison() {
     comparisonId += 1
     computation.disabled = !bandSelect.options.length
@@ -140,11 +168,13 @@ export function createRunHistory({ context, openRun }) {
     differenceMap.hidden = true
   }
 
+  // 按当前产品对重建波段列表，清空上一波段的差值。
   function selectBands() {
     bandSelect.replaceChildren(...(pairs[Number(productSelect.value)]?.first.bands ?? []).map((band, index) => new Option(band, index)))
     clearComparison()
   }
 
+  // 加载候选运行的产品，按请求代次丢弃过期的配对结果。
   async function refreshProducts(a, b) {
     const id = ++productRequestId
     const historyId = requestId
@@ -173,6 +203,7 @@ export function createRunHistory({ context, openRun }) {
     }
   }
 
+  // 刷新两侧选择器、运行详情和可配对的输出产品。
   function render() {
     for (let index = 0; index < selects.length; index += 1) {
       const run = selected(index)
@@ -213,6 +244,7 @@ export function createRunHistory({ context, openRun }) {
     void refreshProducts(a, b)
   }
 
+  // 快照当前工程，异步读取该工程的运行历史并刷新界面。
   async function refresh() {
     const snapshot = context()
     const id = ++requestId
@@ -279,6 +311,7 @@ export function createRunHistory({ context, openRun }) {
       if (!current(historyId) || id !== comparisonId) return
       comparisonMessage.textContent = ''
       const unit = pair.first.bandUnits?.[band] || pair.first.unit
+      // 统计量按页面语言保留至多六位有效数字并附单位。
       const value = (number) => `${number.toLocaleString(document.documentElement.lang || 'zh-CN', { maximumSignificantDigits: 6 })} ${unit}`
       addDetail(statistics, '共同有效像元', result.validPixels.toLocaleString())
       addDetail(statistics, '平均差值 B − A', value(result.meanDifference))
@@ -303,6 +336,7 @@ export function createRunHistory({ context, openRun }) {
   })
 
   return {
+    // 复用现有弹窗，每次打开都重新请求历史记录。
     open() {
       if (!dialog.open) dialog.showModal()
       void refresh()

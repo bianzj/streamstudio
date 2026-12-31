@@ -103,6 +103,7 @@ export function makeCsm({ width, height, resolution, geoTransform = null, crs = 
     grid: { width, height, resolution, geoTransform, epsg, crs },
     chm: Float32Array.from(chm, (v) => (Number.isFinite(v) && v > 0 ? v : 0)),
     classes: classArray, instance: instanceArray, dtm: dtm && dtm.length === n ? dtm : null, dtmRelief,
+    // 把栅格类别码映射成类别定义，未知码返回空。
     classMap: map, classOf: (code) => map.get(Number(code)) || null,
     objects: list, objectIndex: new Map(list.map((o, i) => [o.id, i])),
     background: { patch: Number(background?.patch) > 0 ? Number(background.patch) : 5 }
@@ -115,6 +116,7 @@ export function loadCsm(manifestPath, warnings = []) {
   const manifest = JSON.parse(text)
   if (Number(manifest.version) !== 1) warnings.push(`csm.json version ${manifest.version} 未知，按 1 读取`)
   const base = dirname(manifestPath)
+  // 按清单目录展开相对路径，保留绝对路径。
   const file = (value) => (value ? (isAbsolute(value) ? value : resolve(base, value)) : '')
   const rasters = manifest.rasters || {}
   if (!rasters.chm) throw new Error('csm.json 缺少 rasters.chm')
@@ -132,6 +134,7 @@ export function loadCsm(manifestPath, warnings = []) {
   if (!chmImage.crs && crs) warnings.push(`chm.tif 未声明 CRS，按 csm.json 的 EPSG:${epsg} 解读`)
   if (geoTransform && manifest.grid?.resolution != null && Math.abs(Number(manifest.grid.resolution) - resolution) > 1e-6 * resolution)
     warnings.push(`csm.json 的 grid.resolution ${manifest.grid.resolution} 与 chm.tif 的 ${resolution} 不同，按 chm.tif`)
+  // 只在声明了对应输入时读取可选栅格。
   const readOptional = (key) => {
     const path = file(rasters[key])
     if (!path) return null
@@ -177,6 +180,7 @@ export function padCsmToSquare(csm) {
   const { width, height } = csm.grid
   if (width === height) return csm
   const size = Math.max(width, height)
+  // 把已有栅格扩展到目标正方形，用指定值填充外圈。
   const grow = (src, fill, Type = Float32Array) => {
     const out = new Type(size * size).fill(fill)
     for (let r = 0; r < height; r += 1) out.set(src.subarray(r * width, (r + 1) * width), r * size)
@@ -198,6 +202,7 @@ export function writeCsm(csm, dir, { epsg = csm.grid.epsg } = {}) {
   const { width, height, resolution } = csm.grid
   const geoTransform = csm.grid.geoTransform || [0, resolution, 0, 0, 0, -resolution]
   const linearUnit = epsg === csm.grid.epsg && csm.grid.crs?.metersPerUnit === 1 ? 9001 : null
+  // 按场景宽高写出单层浮点栅格。
   const write = (name, band) => writeFloatTiff(join(dir, name), { width, height, bands: [band], geoTransform, epsg, linearUnit, noData: -9999 })
   write('chm.tif', csm.chm)
   write('class.tif', csm.classes)
@@ -239,6 +244,7 @@ export function syntheticCropCsm({ plotsX = 3, plotsY = 3, plotSize = 20, gap = 
 export function syntheticTreeCsm({ size = 60, count = 25, resolution = 0.5, seed = 7, heightRange = [8, 14], radiusRange = [2, 3.5],
   crownRatio = 0.6, spectralName = 'broadleaf_tree_leaf', canopyName = 'tree_leaf_canopy', laiPrior = 3 } = {}) {
   let state = (seed >>> 0) || 1
+  // 用可复现的线性同余序列生成合成场景随机样本。
   const uniform = () => { state = (state * 1664525 + 1013904223) >>> 0; return (state + 0.5) / 4294967296 }
   const n = Math.round(size / resolution)
   const chm = new Float32Array(n * n), classes = new Float32Array(n * n), instance = new Float32Array(n * n)

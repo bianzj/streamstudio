@@ -19,11 +19,13 @@ class ViewAngles(NamedTuple):
     azimuth_deg: jnp.ndarray
 
 
+# 将视线归一化并用 NaN 标明退化方向。
 def _unit(direction):
     length = jnp.linalg.norm(direction, axis=-1, keepdims=True)
     return direction / jnp.where(length > 0.0, length, jnp.nan)
 
 
+# 由相机朝向构造前向、右向和竖直基向量。
 def _basis(position, target, up):
     forward = _unit(target - position)
     if up is None:
@@ -39,6 +41,7 @@ def _basis(position, target, up):
     return forward, right, vertical
 
 
+# 生成分离的行列坐标供投影时广播。
 def _raster(image_shape, dtype):
     rows, columns = image_shape
     if rows < 1 or columns < 1:
@@ -48,6 +51,7 @@ def _raster(image_shape, dtype):
     return x[None, :, None], y[:, None, None]
 
 
+# 将相机位置与目标点统一为同一数值精度。
 def _vectors(position, target):
     position, target = map(jnp.asarray, (position, target))
     if position.shape != (3,) or target.shape != (3,):
@@ -56,6 +60,7 @@ def _vectors(position, target):
     return position.astype(dtype), target.astype(dtype)
 
 
+# 按每轴采样数扩展渲染网格尺寸。
 def _sample_shape(image_shape, samples_per_axis):
     count = index(samples_per_axis)
     if count < 1:
@@ -63,12 +68,14 @@ def _sample_shape(image_shape, samples_per_axis):
     return (image_shape[0] * count, image_shape[1] * count), count
 
 
+# 把起点与方向按相同子像素顺序组成射线束。
 def _bundle(origins, directions, image_shape, samples_per_axis):
     if samples_per_axis == 1:
         return RayBundle(origins, directions)
     rows, columns = image_shape
     n = samples_per_axis
 
+    # 将高分辨率网格重排为行、列、子样本和空间分量四轴。
     def group(values):
         return values.reshape(rows, n, columns, n, 3).transpose(0, 2, 1, 3, 4).reshape(rows, columns, n*n, 3)
 

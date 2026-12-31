@@ -24,6 +24,7 @@ def observation_precision(covariance, *, variant="st", settings=None):
     return _observation_precision_st(covariance, s["tol.observation_covariance_symmetry"])
 
 
+# 对有效协方差求精度矩阵，同时输出有效标志并将无效项置为 NaN。
 def _observation_precision_st(covariance, tolerance):
     transpose = jnp.swapaxes(covariance, -1, -2)
     tol = jnp.maximum(jnp.asarray(tolerance, dtype=covariance.dtype), 64.0 * jnp.finfo(covariance.dtype).eps)

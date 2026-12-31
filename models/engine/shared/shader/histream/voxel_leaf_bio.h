@@ -1,3 +1,4 @@
+// 体元叶片生理的单精度共享核：C++ 调用模板函数，GLSL 将求解体嵌入主函数。
 // Shared FP32 VoxelEB physiology. C++ includes this once via cpu_leaf_bio.h.
 // GLSL deliberately includes two sections: helpers at file scope and the
 // solve block *inside main*. Moving the latter into a struct-returning helper
@@ -19,6 +20,7 @@ struct LeafBioInput
     float diffuseAbsorbed, directAbsorbed; // Vrad + Trad, W m-2, both faces per one-sided area
     float emissivity, previousRcw;      // 1 - reflectance - transmittance, previous voxelRsss
     float airDensity = 0.0f;            // kg m-3, node RHOA; 0 computes from uncoupled local air
+    float rootStress = 1.0f;            // root-zone water factor; 1 when uncoupled
 };
 
 #else
@@ -38,7 +40,7 @@ struct LeafBioInput
 // 叶片生化参数：type 3=C3、4=C4；vcmax25 25°C 最大羧化速率；slope Ball–Berry 斜率 m；
 // rdPerVcmax25 暗呼吸/Vcmax25；intercept Ball–Berry 截距 g0；stress 水分胁迫因子 [0,1]；
 // slti/shti/thl/thh 低/高温抑制参数；trdm 呼吸温度参数；tcor 温度修正开关；
-// oxygen 氧含量（‰，待核对）；pressure 气压（hPa）。
+// oxygen 为空气中氧的摩尔分数（mmol/mol）；pressure 为气压（hPa）。
 struct LeafParameters
 {
     float type, vcmax25, slope, rdPerVcmax25, intercept, stress;
@@ -63,6 +65,7 @@ struct LeafState
 
 #ifdef __cplusplus
 using LeafState = LeafBioResult;
+// 返回带缺失标记的生理结果，避免把求解失败误当成零同化量。
 VLB_FN LeafBioResult invalidLeafBio()
 {
     LeafBioResult leaf;
@@ -108,6 +111,7 @@ VLB_FN float collatzGross(CollatzTerms t, float ciPpm)
     return biochemicalFinite(Ag) ? Ag : 0.0f;
 }
 
+// 结合吸收光量和叶温，联立 Collatz 光合与 Ball–Berry 气孔交换求叶片状态。
 VLB_FN LeafState ballBerryLeaf(LeafParameters P, float Tc, float Q, float ca, float ea, float gb)
 {
     LeafState leaf;
@@ -199,8 +203,10 @@ VLB_FN LeafState ballBerryLeaf(LeafParameters P, float Tc, float Q, float ca, fl
 
 // 叶片整条交换导度 gb（mol m-2 s-1）：VoxelEB 的 raa 为每个叶面（2 × 单叶面积阻抗），整叶为 raa/2。
 #ifdef __cplusplus
+// 主机端显式传入当前气象节点的空气密度。
 inline float leafBoundaryMolar(float raa, float rhoa)
 #else
+// 着色器使用节点常量 RHOA 将速度导度换算为摩尔导度。
 float leafBoundaryMolar(float raa)
 #endif
 {
@@ -216,10 +222,12 @@ float leafBoundaryMolar(float raa)
 // Leaf-surface relaxation of a new resistance toward the previous energy
 // iteration damps the humidity/stomata oscillation; each node starts afresh.
 #ifdef __cplusplus
+// 主机端由调用者指定本节点的能量迭代序号。
 VLB_FN float dampedResistance(float rcw, float previousRcw, int energyIteration)
 {
     if(energyIteration > 0
 #else
+// 着色器从推送常量读取迭代序号，首轮不使用旧阻力。
 float dampedResistance(float rcw, float previousRcw)
 {
     if(setting.energyIteration > 0
@@ -241,6 +249,7 @@ struct M12State
     float Vcmax, Kc, Ko, O, J, Rd, gstar, Vpmax, Kp, gbs, gam, x, alpha, Vpr;
 };
 
+// 按胞间 CO₂ 浓度评估 MD12 净同化速率，并回传总同化与电子传递项。
 VLB_FN float m12Net(M12State s, float Ci, VLB_OUT_FLOAT Ag, VLB_OUT_FLOAT Ja)
 {
     float A;
@@ -297,6 +306,7 @@ VLB_FN float m12Net(M12State s, float Ci, VLB_OUT_FLOAT Ag, VLB_OUT_FLOAT Ja)
 #ifdef __cplusplus
 #define VLB_MATERIAL bio
 #define VLB_SLOPE bio.m
+#define VLB_ROOT_STRESS env.rootStress
 #define VLB_OXYGEN env.oxygenMmolMol
 #define VLB_PRESSURE env.pressureHpa
 #define VLB_DIRECT_PAR env.directPar
@@ -306,6 +316,7 @@ VLB_FN float m12Net(M12State s, float Ci, VLB_OUT_FLOAT Ag, VLB_OUT_FLOAT Ja)
 #else
 #define VLB_MATERIAL leafBios[bioId]
 #define VLB_SLOPE leafBios[bioId].leafM
+#define VLB_ROOT_STRESS voxelAirs[bufferId0].rootStress
 #define VLB_OXYGEN ubom.meteo.Oa
 #define VLB_PRESSURE ubom.meteo.p
 #define VLB_DIRECT_PAR voxelPnets[bufferId0].directPnet
@@ -316,6 +327,7 @@ VLB_FN float m12Net(M12State s, float Ci, VLB_OUT_FLOAT Ag, VLB_OUT_FLOAT Ja)
 
 #if defined(__cplusplus) || defined(VLB_COLLATZ_BODY)
 #ifdef __cplusplus
+// 从冠层相对深度和日照状态推算 Collatz 叶片光合与气孔阻力。
 template<class Bio>
 inline LeafBioResult collatzLeaf(const Bio& bio, LeafBioInput env)
 {
@@ -342,13 +354,10 @@ inline LeafBioResult collatzLeaf(const Bio& bio, LeafBioInput env)
 #endif
     P.slope = VLB_SLOPE;
     P.rdPerVcmax25 = VLB_MATERIAL.Rdparam;
-    P.intercept = max(VLB_MATERIAL.BallBerry, 0.0f);
-    P.stress = VLB_MATERIAL.stressfactor;
-#ifndef __cplusplus
-    // 2026-12-15：逐体元土壤水柱的根系水分胁迫（voxelAirs.rootStress，<0 未启用 → 材质值逐位不变）；
-    // 与 CPU physiology 中 bio.stressfactor *= rootStress 同一含义。
-    if (voxelAirs[bufferId0].rootStress >= 0.0) P.stress *= voxelAirs[bufferId0].rootStress;
-#endif
+    // 2026-12-08 参数统一：同像元 vcmaxG0，根系 β 同时缩放 Vcmax 和 g0；材质胁迫不缩放 g0。
+    float waterFactor = VLB_ROOT_STRESS < 0.0f ? 1.0f : VLB_ROOT_STRESS;
+    P.intercept = max(VLB_MATERIAL.BallBerry, 0.0f) * waterFactor;
+    P.stress = VLB_MATERIAL.stressfactor * waterFactor;
     P.slti = VLB_MATERIAL.Tparam[0];
     P.shti = VLB_MATERIAL.Tparam[1];
     P.thl = VLB_MATERIAL.Tparam[2];
@@ -562,6 +571,7 @@ inline LeafBioResult collatzLeaf(const Bio& bio, LeafBioInput env)
 
 #if defined(__cplusplus) || defined(VLB_MD12_BODY)
 #ifdef __cplusplus
+// 按 MD12 模型求解生理状态，与 Collatz 分支共用叶片输入和返回结构。
 template<class Bio>
 inline LeafBioResult m12Leaf(const Bio& bio, LeafBioInput env)
 {
@@ -584,10 +594,10 @@ inline LeafBioResult m12Leaf(const Bio& bio, LeafBioInput env)
     leafM = VLB_SLOPE;
     Tyear = VLB_MATERIAL.Tyear;
     kv = VLB_MATERIAL.kV;
-    stress = VLB_MATERIAL.stressfactor;
+    // MD12 的胁迫作用于斜率而非 Vcmax；仅根系 β 另乘 g0，未启用时保留材质值。
+    float waterFactor = VLB_ROOT_STRESS < 0.0f ? 1.0f : VLB_ROOT_STRESS;
+    stress = VLB_MATERIAL.stressfactor * waterFactor;
 #ifndef __cplusplus
-    // 2026-12-15：逐体元根系水分胁迫（同 collatzLeaf；<0 未启用）。
-    if (voxelAirs[bufferId0].rootStress >= 0.0) stress *= voxelAirs[bufferId0].rootStress;
     // 2026-12-16：逐体元 Vcmax 倍数（同 collatzLeaf；占位 1 不乘，逐位不变）。
     if (uint(bufferId0) < uint(voxelVcmaxScales.length())) {
         float vcmaxScale = voxelVcmaxScales[bufferId0];
@@ -666,7 +676,7 @@ inline LeafBioResult m12Leaf(const Bio& bio, LeafBioInput env)
         O = ubom.meteo.Oa;
         // O2 浓度（meteo.Oa，单位应为 mmol/mol）折算成分压（bar）。
         O = O * p * 1e-8f;
-        // 吸收辐射 Q（来自 voxelPnets，是否为 PAR 待核对）：阴叶只接受散射部分，阳叶额外加上直射部分。
+        // 吸收 PAR 光子通量 Q（µmol m-2 s-1）：阴叶只接受散射部分，阳叶额外加上直射部分。
         Q = voxelPnets[bufferId0].diffusePnet;
         if(kt == 0) Q += voxelPnets[bufferId0].directPnet;
 #endif
@@ -703,7 +713,7 @@ inline LeafBioResult m12Leaf(const Bio& bio, LeafBioInput env)
 
     // 步骤 10：设定参考温度（25°C）下的光合参数：呼吸 Rdopt 为 Vcmo 的比例；
     // C3 的 Jmo = 2.68·Vcmo；C4 的 Jmo = 40/6·Vcmo，另有 PEP 羧化 Vpmo 与 bundle sheath 导度 gbs。
-    // SCOOP 为 Rubisco 对 CO2/O2 的特异性因子（待核对单位）。
+    // SCOOP 是 Rubisco 对 CO₂/O₂ 的无量纲基准特异性比；温度校正后的 SCO 用于 gstar = 0.5·O/SCO。
     SCOOP = 2862;
     Rdopt = Rdparam * Vcmo;
     if(Type < 3.5f)
@@ -865,7 +875,7 @@ inline LeafBioResult m12Leaf(const Bio& bio, LeafBioInput env)
     float lowerPpm = Type < 3.5f ? m12.gstar / ppmToBar : 9.9f;
     float ciMinPpm = clamp(lowerPpm / caPpm, 0.0f, 0.99f) * caPpm;
     float slopeBB = leafM * stress;
-    float g0 = max(VLB_MATERIAL.BallBerry, 0.0f);
+    float g0 = max(VLB_MATERIAL.BallBerry, 0.0f) * waterFactor;
     float eiLeaf = es_fun(Tc - 273.15f);
     float gbLeaf = ue_velocityToMolar(2.0f / max(VLB_RAA, 1.0f), rhoa);
     bool photosynthesizing = !(Q == 0.0f || J == 0.0f || leafM == 0.0f || stress == 0.0f || csLeaf == 0.0f);
@@ -963,8 +973,8 @@ inline LeafBioResult m12Leaf(const Bio& bio, LeafBioInput env)
         {
             atomicStore( voxelRsss[bufferId0].shaded,rss, gl_ScopeDevice,gl_StorageSemanticsBuffer,gl_SemanticsRelaxed);
         }
-        // 步骤 20：写回 rss（voxelRsss.sunlit/shaded，已在上面按 kt 写出）与胞间 CO2（ppm，按 state 下标），
-        // 供能量平衡迭代读取，并在下一轮能量迭代中作为叶表面 CO2/阻抗的初值（待核对读取方）。
+        // 步骤 20：上方已按 kt 写入向阳或背阴阻抗，供 evapo.comp 和 budget.comp 读取。
+        // 此处按 state 保存胞间 CO₂ 浓度 Ci（ppm），不是叶面浓度 Cs。
         atomicStore( voxelAirs[bufferId0].ci[state],ciPpm, gl_ScopeDevice,gl_StorageSemanticsBuffer,gl_SemanticsRelaxed);
 
     }
@@ -973,6 +983,7 @@ inline LeafBioResult m12Leaf(const Bio& bio, LeafBioInput env)
 
 #undef VLB_MATERIAL
 #undef VLB_SLOPE
+#undef VLB_ROOT_STRESS
 #undef VLB_OXYGEN
 #undef VLB_PRESSURE
 #undef VLB_DIRECT_PAR

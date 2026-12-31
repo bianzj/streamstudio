@@ -107,6 +107,7 @@ def _valid_resistance(value, s):
     return jnp.where(valid, value, s["param.aero.raa_fallback"])
 
 
+# 按配置的城市形态方案计算位移高度和粗糙度。
 def _urban_geometry(building, options, s):
     lp = URBAN_PLAN_AREA_DEFAULT if options.plan_area_index is None else jnp.asarray(options.plan_area_index)
     lf = -1.0 if options.frontal_area_index is None else jnp.asarray(options.frontal_area_index)
@@ -304,6 +305,7 @@ def voxel_doe2_exchange(delta_t, cos_tilt, wind, roughness, scale, *, variant="v
     h = doe2(delta_t, cos_tilt, v, rf)
     hn = ue.tarp_natural_convection(delta_t, cos_tilt, xp=X)
 
+    # 求混合换热对自然对流项的局部响应，避免在零模长处相除。
     def part(side):
         forced = ue.doe2_forced_term(v, side, xp=X)
         root = jnp.sqrt(hn * hn + forced * forced)

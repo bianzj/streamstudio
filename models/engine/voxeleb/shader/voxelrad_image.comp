@@ -3,7 +3,7 @@
 // 功能：VoxelEB 的传感器成像着色器。每个线程对应一个像素，沿传感器视线穿过体元场景，
 //       用前面各 pass 得到的体元温度、日照比例、漫射/散射场，计算每个传感器波段的像元值：
 //       光学波段（<= 2500 nm）输出半球-方向反射因子 HDRF（π·L / 水平面总辐照），
-//       热红外波段输出由 Planck 计算的辐亮度（单位待核对）。
+//       热红外波段按普朗克公式计算辐亮度；亮温转换由主机输出路径处理。
 // 主要模块/步骤：
 //   1. 光谱辐照度工具函数：isOpticalBand / atmosphereBand / direct|diffuse|reference
 //      SpectralIrradiance / thermalSolar*（2.5–6 µm 太阳项）/ collidedEnvironment /
@@ -105,7 +105,7 @@ int atmosphereBand(float wavelength)
 
 // 模块：光谱辐照度工具函数。solarBeamActive 判断太阳是否高于截止角；
 // directSpectralIrradiance / diffuseSpectralIrradiance 给出传感器波长处的水平面直射/
-// 漫射辐照（Rin × 波段占比 × 0.001，0.001 的单位含义待核对）。
+// 漫射辐照按 Rin × 波段占比 × 0.001 计算，低于太阳截止角时直射份额并入漫射。
 // The solar pass only computes visibility for y > 0.01 (and the direct/
 // scattering passes skip the beam below it). Below that cutoff the measured
 // horizontal beam share Rin*direct is moved into the isotropic diffuse share,
@@ -115,6 +115,7 @@ bool solarBeamActive()
     return normalize(lightSet.direction).y > 0.01;
 }
 
+// 直射开启时由水平短波总量及该波段直射谱形求水平直射辐照，否则为零。
 float directSpectralIrradiance(float wavelength)
 {
     if(!solarBeamActive()) return 0.0;
@@ -122,6 +123,7 @@ float directSpectralIrradiance(float wavelength)
     return max(ubom.meteo.Rin, 0.0) * max(atomConds[band].direct, 0.0) * 0.001;
 }
 
+// 漫射包括该波段的天空份额，以及直射关闭时转入的原直射份额。
 float diffuseSpectralIrradiance(float wavelength)
 {
     int band = atmosphereBand(wavelength);
@@ -161,6 +163,7 @@ float thermalSolarDirect(float wavelength)
     return voxelEbThermalSolar(wavelength, ubom.meteo.Rin, lightSet.direct, solarBeamActive()).x;
 }
 
+// 从共享中红外太阳分量中取漫射项，与直射项共用同一太阳高度判据。
 float thermalSolarDiffuse(float wavelength)
 {
     return voxelEbThermalSolar(wavelength, ubom.meteo.Rin, lightSet.direct, solarBeamActive()).y;

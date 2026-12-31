@@ -1,3 +1,5 @@
+// VoxelEB CPU 冠层能量平衡：逐体元更新气动阻抗、叶片生理和土壤热状态，按场景归并稳定度反馈。
+
 #pragma once
 
 #pragma push_macro("min")
@@ -11,6 +13,8 @@
 #include "cpu_soil_energy.h"
 #include "../shared/compute/cpu_executor.h"
 #include "../shared/physics/energyphysics.h"
+#include "../shared/physics/physical_flow.h"
+#include "../shared/shader/physical_budget.h"
 
 #include <algorithm>
 #include <cmath>
@@ -53,11 +57,13 @@ struct Cell {
     float priorSun{}, priorShade{};
 };
 
+// 通过体元实例间接查找网格；越界由容器报告。
 inline const MeshLink& meshFor(const VoxelebIO& scene, const VoxelLink& v)
 {
     return scene.m_meshio->meshLinks.at(scene.m_instanceio->instanceLinks.at(v.instanceId).meshId);
 }
 
+// 叶面积密度优先取六面体记录，其次取启用的平面 LAD，再解析体元值和冠层默认值。
 inline float density(const VoxelebIO& scene, const VoxelLink& v, const Canopy& canopy)
 {
     if (v.hexId >= 0) return std::max(scene.m_voxelio->voxelHexs.at(v.hexId).rho, 0.0f);
@@ -103,6 +109,7 @@ struct Totals {
     bool failed{};
 };
 
+// 分块遍历叶片和地面单元，结束后按块序归并定点统计量与失败标志。
 template<class Body>
 inline Totals sweep(const std::vector<Cell>& cells, int threads, Body&& body)
 {
@@ -151,10 +158,12 @@ inline float resistance(const Cell& c, const Meteo& w, const Exchange& ex, bool 
         ra = std::max(float(ue::bulkResistance(bareZ, 0.01f, kb, wind, invL)), 1.0f);
     }
     if (h > 0.01f) {
+        // 由植被高度和面积指数估计零平面位移高度。
         const auto displacement = [](float height, float area) {
             const float sq = std::sqrt(20.6f * area / 2.0f);
             return height * (1.0f - (1.0f - std::exp(-sq)) / sq);
         };
+        // 按有效深度及面积指数求空气动力粗糙度长度。
         const auto roughness = [k](float depth, float area) {
             const float g = std::max(3.3f, std::pow(0.01f + 0.35f * area / 2.0f, -0.5f));
             return depth * std::exp(-k * g + 0.2f);
@@ -167,6 +176,7 @@ inline float resistance(const Cell& c, const Meteo& w, const Exchange& ex, bool 
         const float rar = float(ue::roughnessSublayerResistance(u, zr, h, d, invL));
         const float kh = float(ue::canopyTopKh(u, zr, h, d, invL));
         const float n = 0.2f * lai / (2 * k * k), scale = h * std::sinh(n) / (n * kh);
+        // 计算冠层内高度 y 的剖面函数，供不同高度间作差。
         const auto profile = [&](float y) {
             const float a = std::exp(n * y / h);
             return std::log((a - 1.0f) / (a + 1.0f));
@@ -202,6 +212,7 @@ inline float resistance(const Cell& c, const Meteo& w, const Exchange& ex, bool 
     return std::isfinite(ra) && ra >= 1.0f ? ra : 50.0f; // shader guard
 }
 
+// 分别更新受光和背阴叶片的同化速率、胞间 CO₂ 与气孔阻力。
 inline void physiology(const VoxelebIO& scene, const Meteo& w, const Cell& cell, const VoxelLink& v,
                        CanopyState& s, int iteration, float rho, float rootStress)
 {
@@ -222,8 +233,8 @@ inline void physiology(const VoxelebIO& scene, const Meteo& w, const Cell& cell,
     env.diffuseAbsorbed = s.diffuse + s.longwave;
     env.directAbsorbed = s.direct;
     env.emissivity = cell.emissivity;
+    env.rootStress = rootStress; // 2026-12-08 参数统一：与 GLSL 在共享叶片核内应用一次根系 β。
     auto bio = scene.m_meshio->leafbios.at(cell.bioId);
-    bio.stressfactor *= rootStress; // 只改本次求解副本，下一节点重新从原始材质取值
     if (s.vcmaxScale > 0.0f && s.vcmaxScale != 1.0f) bio.Vcmax *= s.vcmaxScale;  // 2026-12-16：敏感度（同 GPU）
     env.sunlit = false;
     env.leafTemperatureK = s.shadedK;
@@ -291,7 +302,8 @@ inline SoilFluxes budget(float& temperature, float absorbed, float emissivity, f
                                   : float(ground->storage.slope * (tc + ground->storage.offsetC[side]));
         }
     }
-    const float residual = net - faces * (latent + storage + sensible);
+    // H、LE 按单面保存；收支按整叶或单面地表计，储热只属于地表。
+    const float residual = streamBudgetResidual(net, faces * sensible, faces * latent, storage, 0.f, 0.f);
     if (!finalize) {
         const float common = rho * lambda * eToQ * std::max(leaf_bio::s_fun(ei, tc), 0.0f);
         // 2026-12-15：无湿叶时保持原表达式（common / rv），逐位不变。
@@ -309,6 +321,7 @@ inline SoilFluxes budget(float& temperature, float absorbed, float emissivity, f
 // command.cpp::runEB: first 50 relaxed updates, then (only for MOST) freeze
 // 1/L while the inner exchange closes and expand/bisect its signed error.
 enum class Next { stop, keepResistance, recompute };
+// 根据显热反馈更新交换状态，决定复用阻抗、重新计算或停止。
 inline Next advance(Exchange& ex, double heat, double rho, double airK, int iteration,
                     bool stable, bool outside)
 {
@@ -360,9 +373,9 @@ inline Next advance(Exchange& ex, double heat, double rho, double airK, int iter
 
 // 2026-12-15：perVoxel（可空，按 voxellinks 下标）为逐体元材质：土壤体元取本柱含水量的 rss / 热性质与蒸发上限，
 //   叶片体元取本柱根系胁迫与蒸腾上限（voxel_water_field.h）。为空时全部体元用 soil（未启用水量平衡，逐位不变）。
-template<class Longwave>
+template<class Shortwave, class Longwave>
 bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMaterial& soil,
-                       std::vector<CanopyState>& states, int threads, Longwave&& updateLongwave,
+                       std::vector<CanopyState>& states, int threads, Shortwave&& updateShortwave, Longwave&& updateLongwave,
                        const std::vector<SoilMaterial>* perVoxel = nullptr, int fixedIterations = 0)
 {
     using namespace canopy_balance;
@@ -372,6 +385,7 @@ bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMateria
         !(weather.p > 0 && weather.dTime > 0) || !std::isfinite(weather.p + weather.dTime) ||
         soil.method < 0 || soil.method > 2 || (perVoxel && perVoxel->size() != links.size()))
         throw std::invalid_argument("VoxelEB CPU canopy: invalid grid, pressure, time step or soil method");
+    // 优先取逐体元土壤材质，未提供时共用场景材质。
     const auto materialOf = [&](std::size_t i) -> const SoilMaterial& { return perVoxel ? (*perVoxel)[i] : soil; };
     const double airK = double(weather.Ta) + 273.15;
     const double airDensity = 100.0 * weather.p * (1.0 - 0.378 * std::max(double(weather.ea), 0.0) / weather.p) /
@@ -411,30 +425,38 @@ bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMateria
             c.groundIndex = groundCount++;
             c.emissivity = materialOf(i).longwaveEmissivity;
             s.rssSun = s.rssShade = materialOf(i).vaporResistance;
-            if (!s.soilState) s.soilState = std::make_shared<SoilState>(initialSoilState(s.sunlitK, materialOf(i).deepTemperatureC));
+            if (!s.soilState) {
+                const auto& soil = materialOf(i);
+                const auto& profile = scene.initialSoilProfileC;
+                s.soilState = std::make_shared<SoilState>(initialSoilState(s.sunlitK, soil.deepTemperatureC,
+                    soil.method == 2 && profile ? &*profile : nullptr));
+            }
         }
         c.priorSun = s.sunlitK;
         c.priorShade = s.shadedK;
         s.retainedPreviousState = false;
     }
     std::vector<Ground> grounds(groundCount);
-    cpu::parallelRanges(links.size(), 64, threads, [&](std::size_t begin, std::size_t end) {
-        auto access = grid->getAccessor();
-        for (auto i = begin; i < end; ++i) {
-            auto& c = cells[i];
-            if (c.groundIndex < 0) continue;
-            groundCanopy(scene, links[i], c, access);
-            auto& g = grounds[c.groundIndex];
-            g.candidate = *states[i].soilState;
-            g.storage = prepareSoilStorage(g.candidate, materialOf(i), states[i].solar, weather.dTime, g.column);
-        }
-    });
+    const auto prepareGrounds = [&] {
+        cpu::parallelRanges(links.size(), 64, threads, [&](std::size_t begin, std::size_t end) {
+            auto access = grid->getAccessor();
+            for (auto i = begin; i < end; ++i) {
+                auto& c = cells[i];
+                if (c.groundIndex < 0) continue;
+                groundCanopy(scene, links[i], c, access);
+                auto& g = grounds[c.groundIndex];
+                g.candidate = *states[i].soilState;
+                g.storage = prepareSoilStorage(g.candidate, materialOf(i), states[i].solar, weather.dTime, g.column);
+            }
+        });
+    };
 
     Exchange ex;
     const bool most = scene.stabilityCorrection && groundCount > 0;
     scene.stabilityAeroUpdates = 0;
     scene.stabilityChange = 0;
     scene.energyFinalized = scene.energyStateCommitted = false;
+    // 并行刷新体元阻抗，并从地面列统计量恢复场景摩擦速度和高度。
     const auto aerodynamics = [&]() {
         ++scene.stabilityAeroUpdates;
         const auto sums = sweep(cells, threads, [&](std::size_t i, const Cell& c, Totals& local) {
@@ -445,6 +467,7 @@ bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMateria
             ex.height = 0.01 * double(sums.height) / double(sums.columns);
         }
     };
+    // 先按同一轮温度更新全场长波，再并行做能量收支并标记无效解。
     const auto energy = [&](int iteration, bool finalize) {
         updateLongwave(); // global barrier: every ray sees the same temperature iterate
         return sweep(cells, threads, [&](std::size_t i, const Cell& c, Totals& local) {
@@ -469,8 +492,38 @@ bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMateria
                 float heat = (1 - f) * s.shaded.sensible + f * s.sunlit.sensible;
                 if (c.leaf) heat *= 2.0f * c.lad * scene.setting.scale;
                 if (std::isfinite(heat)) local.sensible += std::lround(10.0f * std::clamp(heat, -20000.0f, 20000.0f));
-                return;
             }
+        });
+    };
+    int iterations = 0;
+    bool failed = false;
+    const auto solve = [&] {
+        prepareGrounds(); // 储热历史分配需要当前短波的受光比例。
+        aerodynamics();
+        const bool fixed = fixedIterations > 0;
+        if (fixed) {
+            // 敏感性热启动：固定场景交换参数，不提前退出，只更新工作副本。
+            ex.inverseL = scene.inverseObukhov;
+            ex.gust = scene.sceneConvectiveVelocity;
+            ex.sensible = scene.sceneSensibleHeat;
+            aerodynamics();
+        }
+        physical_flow::couple(fixed ? fixedIterations : (most ? 450 : 50), [&](int i) {
+            const auto sums = energy(i, false);
+            iterations = i + 1;
+            if (fixed) return false;
+            scene.stabilitySensibleHeat = 0.1 * double(sums.sensible) / footprint;
+            const auto next = advance(ex, scene.stabilitySensibleHeat, airDensity, airK, i, most, sums.failed);
+            scene.stabilityChange = ex.targetChange;
+            if (next == Next::recompute) aerodynamics();
+            return next == Next::stop;
+        }, [&] { failed = energy(iterations, true).failed; });
+    };
+    const auto commit = [&] {
+        const auto committed = sweep(cells, threads, [&](std::size_t i, const Cell& c, Totals& local) {
+            auto& s = states[i];
+            Ground* ground = c.leaf ? nullptr : &grounds[c.groundIndex];
+            const bool finite = std::isfinite(s.sunlit.residual) && std::isfinite(s.shaded.residual);
             // updateTp: advance even a finite out-of-tolerance solution, but
             // never advance the history of a rejected non-finite candidate.
             const bool validSolar = s.solar >= 0 && s.solar <= 1;
@@ -479,7 +532,7 @@ bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMateria
                 auto& next = ground->candidate;
                 next.sunlitK = s.sunlitK;
                 next.shadedK = s.shadedK;
-                valid = commitSoilStorage(next, material, s.solar, weather.dTime, ground->column);
+                valid = commitSoilStorage(next, materialOf(i), s.solar, weather.dTime, ground->column);
                 if (valid) s.soilState = std::make_shared<SoilState>(next);
             }
             if (!valid) {
@@ -490,31 +543,10 @@ bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMateria
                 local.failed = true;
             }
         });
+        failed |= committed.failed;
     };
-    aerodynamics();
-    int iterations = 0;
-    if (fixedIterations > 0) {
-        // 2026-12-16：control.voxelSensitivity 的热启动（GPU Command::runEnergyFixed 同一做法）：w*、场景显热、1/L 冻结在
-        //   收敛节点的值（scene 中），气动阻抗按当前气象重算一次，固定 fixedIterations 次迭代 + 一次收尾，不按收敛判据
-        //   退出；不改 scene 的节点诊断量（调用方用 states 的工作副本，温度历史提交只发生在副本上）。
-        ex.inverseL = scene.inverseObukhov;
-        ex.gust = scene.sceneConvectiveVelocity;
-        ex.sensible = scene.sceneSensibleHeat;
-        aerodynamics();
-        for (; iterations < fixedIterations; ++iterations) energy(iterations, false);
-        return !energy(iterations, true).failed;
-    }
-    while (iterations < (most ? 450 : 50)) {
-        const auto sums = energy(iterations, false);
-        scene.stabilitySensibleHeat = 0.1 * double(sums.sensible) / footprint;
-        const auto next = advance(ex, scene.stabilitySensibleHeat, airDensity, airK,
-                                  iterations, most, sums.failed);
-        scene.stabilityChange = ex.targetChange;
-        ++iterations;
-        if (next == Next::stop) break;
-        if (next == Next::recompute) aerodynamics();
-    }
-    const auto final = energy(iterations, true);
+    physical_flow::runEnergyStep(updateShortwave, solve, commit);
+    if (fixedIterations > 0) return !failed;
     scene.energyIterations = iterations;
     scene.energyFinalized = scene.energyStateCommitted = true;
     scene.stabilityBracketIterations = std::max(iterations - 50, 0);
@@ -524,7 +556,7 @@ bool solveCanopyEnergy(VoxelebIO& scene, const Meteo& weather, const SoilMateria
     scene.frictionVelocity = ex.friction;
     scene.sceneSensibleHeat = ex.sensible;
     scene.sceneConvectiveVelocity = ex.gust;
-    return !final.failed;
+    return !failed;
 }
 
 } // namespace histream::voxeleb

@@ -1,3 +1,5 @@
+// 多求解器工程读取：验证格式与版本，按协议名称选取模式并定位运行资源。
+
 #include "seproject.h"
 #include "../physics/engine_protocol_generated.h"
 
@@ -15,6 +17,7 @@
 
 namespace stream_engine {
 
+// 按文件名识别 seproject.json，忽略 ASCII 字母大小写，不在此处校验内容。
 bool isSeProject(const std::filesystem::path& inputPath)
 {
     auto name = inputPath.filename().u8string();
@@ -26,6 +29,7 @@ bool isSeProject(const std::filesystem::path& inputPath)
 
 namespace {
 
+// 去除可选 UTF-8 BOM，解析 JSON 并校验格式、版本与模式表。
 CPLJSONObject readSeProject(const std::filesystem::path& inputPath)
 {
     std::ifstream input(inputPath, std::ios::binary);
@@ -48,6 +52,7 @@ CPLJSONObject readSeProject(const std::filesystem::path& inputPath)
 
 } // namespace
 
+// 按协议规范化顶层模式名称，缺失或未知时拒绝执行。
 std::string readSeProjectExecutionMode(const std::filesystem::path& inputPath)
 {
     const auto mode = readSeProject(inputPath).GetObj("mode");
@@ -58,6 +63,7 @@ std::string readSeProjectExecutionMode(const std::filesystem::path& inputPath)
     return std::string(canonical);
 }
 
+// 按规范名称匹配模式段，多个别名冲突时告警并选用首个对象。
 CPLJSONObject readSeProjectMode(const std::filesystem::path& inputPath, std::string_view mode)
 {
     if (mode.empty())
@@ -94,6 +100,7 @@ CPLJSONObject readSeProjectMode(const std::filesystem::path& inputPath, std::str
     return selected;
 }
 
+// 定位引擎运行目录，供寻找随可执行文件部署的资源。
 std::filesystem::path runtimeDirectory(const std::string& launcher)
 {
 #ifdef _WIN32

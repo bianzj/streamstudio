@@ -186,7 +186,7 @@ L↓ 由背景状态一次确定，反演/同化改变组分温度后不再重�
 - 凝露：ea ≥ es(T) 时潜热为负且绕过气孔 / 土壤表面阻抗，只用空气动力阻抗（牛顿步同此）。
 - 土壤：Sellers rss、Johansen 热物性调用库（水的体积热容 4.18e6 → 4.186e6）；`depth` 土柱 3 m（见上表）。
 - 长波：强迫缺长波时的晴空估算缺省 Prata 1996（无湿度时 Swinbank）；2026-12-09 起 Brutsaert 1975 按字面恢复为备选（`longwaveFallback`，见上表）。RT 反射天空的 Swinbank 估计与 T_sky = (L↓/σ)^¼ 经库函数，公式不变。
-- 湿土反射率：SCOPE soilwat 逐波长内核移到 `shared/optics/bsm_soil.h`（`leafoptics::soilwatReflectance`），FacetEB / VoxelEB 共用；结果逐位不变；含水量 > 1 时按百分数处理。
+- 湿土反射率：SCOPE soilwat 逐波长内核位于 `shared/optics/bsm_soil.h`（`leafoptics::soilwatReflectance`），FacetEB / VoxelEB 共用；只接收体积分数（典型 0.25 m³/m³），短波响应限至 0.05–0.55。
 - 太阳位置：只保留一份 NREL SPA（`shared/imaging/physics/spa.cpp`，删除 `thirdparty/histream/src/spa.*`）；ΔT 用 Espenak–Meeus 多项式（`spaDeltaT`，一处定义；原固定 69 s）；做大气折射（原不做），p、T 取气象（EB 各时次与过境成像），RT 无气象时 1013.25 hPa、15 °C；海拔取 DEM。天顶角变化约 −0.005°（高太阳）到 −0.26°（天顶角 87°）。
 - 城市：见“城市 / 能量平衡”（Macdonald、DOE-2、路面对数律 + Kanda、Robin 室内边界）。
 - 求解控制（不改物理）：公式统一后低风时次（u* ~ 0.03–0.05 m s⁻¹、H ≈ 0）的普通迭代常在稳定 / 中性两支间振荡。1/L 的收敛容差加一项 |κg/(ρcpTa)|·ΔH/u*³（ΔH 为阵风显热容差，与联合后备 LM 的稳定度残差同一尺度；u* 大时可忽略）；1/L 括号法回退对所有时次启用（原只对过境节点），预算 4 × → 8 × `maxIterations`。006 示例区（91×91）02:00 起转节点未收敛比例：改前 18 %，公式统一初版 42 %，现 1.2 %；过境节点平均迭代 10.3 → 12.9。2026-12-09 起 H 空间判据再加**符号保护**（与 FacetEB / VoxelEB 一致）：用 H 判据判收敛时还要求 sign(1/L)·H ≤ ΔH/4 或 |ζ| ≤ 0.1，防止 u* 很小时停在与 H 符号矛盾的稳定支；迭代判据与最终验收（2 倍容差）都用它。006 示例 8043 个像元中 4–7 个像元因此变化（|ΔTss| ≤ 0.05 K）。城市求解只有 ζ 判据，不受影响。

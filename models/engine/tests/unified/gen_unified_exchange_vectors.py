@@ -5,7 +5,7 @@
 
     python models/engine/tests/unified/gen_unified_exchange_vectors.py
 
-行格式：``name | in1 in2 ... | out1 out2 ...``（%.17g；nan/inf 原样）。不需要 JAX。
+行格式：``name | in1 in2 ... | out1 out2 ...``（有限数使用 float 的 repr；nan/inf 原样）。不需要 JAX。
 """
 from __future__ import annotations
 
@@ -25,10 +25,12 @@ NAN = float("nan")
 INF = float("inf")
 
 
+# 将标量结果按双精度转换为 Python 浮点数，避免把 NumPy 类型名写进向量。
 def f(x) -> float:
     return float(np.asarray(x, dtype=np.float64))
 
 
+# 固定光合参数，向 Ball–Berry 迭代提供仅依赖胞间 CO₂ 浓度的净同化函数。
 def assim(vmax, gamma, k, rd):
     return lambda ci: vmax * (ci - gamma) / (ci + k) - rd
 
@@ -36,6 +38,7 @@ def assim(vmax, gamma, k, rd):
 CASES: list[tuple[str, callable, list[tuple]]] = []
 
 
+# 只登记算子及输入；所有参照值在通过跨语言常数核查后统一计算。
 def case(name, func, inputs):
     CASES.append((name, func, inputs))
 
@@ -147,6 +150,7 @@ case("ball_berry_ci_target", lambda *a: [u.ball_berry_ci_target(*a)],
       (40, 400, 0.5, 15, 42.4, 0.01, 9, 120)])
 
 
+# 按 C++ 校验器要求的顺序展开气孔求解结果，包括迭代次数与闭合标志。
 def bb(ca, gb, ea, ei, g0, m, frac, vmax, gamma, k, rd):
     r = u.ball_berry_solve(assim(vmax, gamma, k, rd), ca, gb, ea, ei, g0, m, frac)
     return [r[key] for key in ("ci", "cs", "gs", "a", "es", "rhs", "iterations", "converged", "closed")]
@@ -201,6 +205,7 @@ case("sky_angular_radiance", lambda l, c, m, t: [u.sky_angular_radiance(l, c, in
       (-5, 0.5, 0, 293), (NAN, 0.5, 1, 293), (340, 0.5, 7, 293), (340, 0.5, 1, NAN)])
 
 
+# 保留可往返的浮点表示，并显式区分正负无穷和缺失值。
 def fmt(x: float) -> str:
     x = float(x)
     if math.isnan(x):
@@ -216,6 +221,7 @@ SKIP_CONSTANTS = {"masson_factor", "kb_yang2008", "kb_kanda2007", "kb_brutsaert_
 GLSL_ALIASES = {"bb_max_iterations": "ball_berry_max_iterations", "bb_tolerance": "ball_berry_tolerance"}
 
 
+# 将 C++ 常数名转成 Python 配置键，连续大写缩写不逐字拆开。
 def _snake(camel: str) -> str:
     import re
 
@@ -311,6 +317,7 @@ def option_lines() -> list[str]:
     return lines
 
 
+# 先检查常数、方法编码与天空长波积分；失败时不覆盖原有基准向量。
 def main() -> int:
     problems = check_constants() + check_option_codes() + check_sky_normalization()
     for p in problems:

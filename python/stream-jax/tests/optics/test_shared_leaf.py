@@ -21,6 +21,7 @@ NEEDLE = np.array([40., .045, 1.6, .0006, 2., 200., 100., 40., 1.])
 BROADLEAF = np.array([1.5, 40., .01, .01, .02])
 
 
+# 准备共用叶光学内核的原生参照。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     binary = tmp_path_factory.mktemp("native-leaf") / "leaf_reference"
@@ -30,6 +31,7 @@ def native(tmp_path_factory):
         str(NATIVE / "leaf_optics.cpp"), "-o", str(binary),
     ], check=True)
 
+    # 将交错波段值拆成反射与透射两行。
     def forward(model, params):
         result = subprocess.run(
             [str(binary), model, str(TABLE)], input=" ".join(map(str, params)),
@@ -40,6 +42,7 @@ def native(tmp_path_factory):
     return forward
 
 
+# 用多套阔叶参数对照原生 PROSPECT。
 @pytest.mark.parametrize("variant", ["fe", "st"])
 def test_prospect_matches_shared_native_kernel(native, variant):
     tables = make_tables(variant=variant)
@@ -48,6 +51,7 @@ def test_prospect_matches_shared_native_kernel(native, variant):
         np.testing.assert_allclose(actual, native("prospect", p), atol=2e-5, rtol=0)
 
 
+# 验证旧入口兼容性与方向导数一致性。
 @pytest.mark.parametrize("variant", ["fe", "st"])
 def test_prospect_gradient_and_legacy_entry(variant):
     from diffinv.optics import fluspect
@@ -65,6 +69,7 @@ def test_prospect_gradient_and_legacy_entry(variant):
     np.testing.assert_allclose(reverse @ direction, tangent[:, ::17].sum(), atol=1e-8, rtol=1e-8)
 
 
+# 按全光谱比较多组 LIBERTY 针叶参数。
 def test_liberty_matches_native_full_spectrum(native):
     from streamjax.optics.liberty import liberty, make_liberty_tables
 
@@ -81,6 +86,7 @@ def test_liberty_matches_native_full_spectrum(native):
         assert np.all(actual.sum(axis=0) <= 1.0 + 1e-12)
 
 
+# 用有限差分核对九个参数的导数。
 @pytest.mark.parametrize("thickness", [1.6, 2.05, 7.95])
 def test_liberty_all_nine_gradients_match_finite_differences(thickness):
     from streamjax.optics.liberty import liberty, make_liberty_tables
@@ -101,6 +107,7 @@ def test_liberty_all_nine_gradients_match_finite_differences(thickness):
     np.testing.assert_allclose(rev, jacobian[:, ::17].sum(axis=(0, 1)), rtol=1e-9, atol=1e-8)
 
 
+# 检查批量推理以及重采样到 1 nm 后的梯度有效性。
 def test_liberty_batch_and_one_nm_grid(native):
     from streamjax.optics.liberty import liberty, liberty_batch, liberty_resampled, make_liberty_tables
 

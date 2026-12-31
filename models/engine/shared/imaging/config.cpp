@@ -55,6 +55,7 @@ bool given(const CPLJSONObject& parent, const std::string& key)
     return value.IsValid() && value.GetType() != CPLJSONObject::Type::Null;
 }
 
+// 按数值读取带缺省值的字段，再检查是否可合法转换为整数。
 int integerOr(const CPLJSONObject& parent, const std::string& key, int fallback, const std::string& path)
 {
     const double value = numberOr(parent, key, fallback, path);
@@ -85,7 +86,7 @@ std::vector<SpectralBand> readBands(const CPLJSONObject& section, double low, do
         if (!std::isfinite(band.center) || band.center < low || band.center > high)
             throw std::runtime_error(label + "波段 " + band.name + " 的中心波长须在 " + std::to_string(low) + "–" + std::to_string(high) + " " + unit);
         if (!std::isfinite(band.fwhm) || band.fwhm < 0) throw std::runtime_error(label + "波段 " + band.name + " 的带宽无效");
-        // 热红外带宽上限 2·(center − 0.1)（单位同波长），保证带宽下沿仍为正波长（待核对）。
+        // 热红外半高全宽须满足 center − fwhm/2 ≥ 0.1 μm，允许下沿恰好等于 0.1 μm。
         // 热红外按波段中心单色计算，半高宽只记录；仍限制在物理可解释范围内。
         if (thermal && band.fwhm > 2 * (band.center - 0.1))
             throw std::runtime_error(label + "波段 " + band.name + " 的带宽不能超过 " + std::to_string(2 * (band.center - 0.1)) + " " + unit);
@@ -279,6 +280,14 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     config.type = inputField(surface, "type");
     config.lai = inputField(surface, "lai");
     config.soilMoisture = inputField(surface, "soilMoisture");
+    // 输入常量先在 double 域校验，再展开为 float 栅格。不能把裸数当作缺键而套用地类默认值。
+    const auto moistureField = surface.GetObj("soilMoisture");
+    if (given(surface, "soilMoisture")) {
+        const bool scalar = moistureField.GetType() != CPLJSONObject::Type::Object;
+        if (scalar) config.soilMoisture.value = numberOr(surface, "soilMoisture", NAN, "surface.soilMoisture");
+        if ((scalar || given(moistureField, "value")) && !validSoilMoistureFraction(config.soilMoisture.value))
+            throw std::runtime_error("surface.soilMoisture 须为 [0,1] 的体积含水量（m³/m³），例如 0.25，不接受百分数");
+    }
     // 2026-12-08：逐像元植被参数（可选，常数或栅格）；2026-12-14 补齐 PROSPECT-D car/anth（别名 cca/cant）。
     config.cab = inputField(surface, "cab");
     config.car = inputField(surface, "car");
@@ -552,7 +561,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     config.vaa = inputField(view, "vaa");
     if (!config.type.fromFile()) throw std::runtime_error("缺少地表类型（IGBP）栅格");
 
-    // 步骤 4：可选的行列子区域（起止行列，缺省为 0；是否包含端点由使用方决定，待核对）。
+    // 步骤 4：可选子区域采用零基半开区间 [startRow,endRow) × [startColumn,endColumn)；未启用时处理整景。
     const auto region = root.GetObj("region");
     if (region.IsValid() && region.GetType() == CPLJSONObject::Type::Object) {
         config.region = true;
@@ -884,7 +893,8 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         }
     }
 
-    // 步骤 6：反演设置。target = none / lst / lsct；启用时读取 1–32 个热红外观测
+    // 步骤 6：热红外反演 lst / lsct，或 PixelRT 单参数光学反演 lai / cab。
+    //         热红外启用时读取 1–32 个观测
     //         （波长 3–20 μm，σ 0–10 K）、掩膜、先验 sd（0.1–100 K）与相关系数（0–0.95）、
     //         发射率误差（0–0.1）、窗口（1–9 的奇数）、最大迭代（1–100）。
     const auto inversion = root.GetObj("inversion");
@@ -892,9 +902,11 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         const auto target = inversion.GetString("target", "none");
         if (target == "lst") config.inversion.target = InversionTarget::Lst;
         else if (target == "lsct") config.inversion.target = InversionTarget::Lsct;
-        else if (target == "lai" || target == "cab" || target == "biochem") {
+        // 光学求解器只在 LAI 和 Cab 间分派；不得把联合反演当作 LAI 反演运行。
+        else if (target == "biochem") {
+            throw std::runtime_error("inversion.target = biochem：当前引擎不支持联合生化反演。单参数光学反演请明确选择 lai 或 cab。");
+        } else if (target == "lai" || target == "cab") {
             config.retrieveCab = target == "cab";
-            config.retrieveBiochem = target == "biochem";
             config.opticalInversionReflectance = inputFile(inversion.GetString("reflectance"));
             config.opticalInversionMask = inputField(inversion, "laiMask");
             if (config.opticalInversionReflectance.empty()) throw std::runtime_error("光学反演缺少地表反射率栅格");
@@ -906,25 +918,9 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
                     throw std::runtime_error("叶绿素反演至少需要一个 500–750 nm 光学波段");
                 config.libertyForNeedleleaf = false;
             }
-            if (config.retrieveBiochem) {
-                config.libertyForNeedleleaf = false;
-                config.biochemSigmaReflectance = std::clamp(inversion.GetDouble("sigmaReflectance", 0.015), 1e-4, 0.5);
-                const auto paramList = inversion.GetArray("parameters");
-                if (paramList.IsValid() && paramList.Size() > 0) {
-                    for (int i = 0; i < paramList.Size(); ++i) {
-                        const std::string p = paramList[i].ToString();
-                        if (p == "lai" || p == "cab" || p == "car" || p == "anth" || p == "cw" || p == "cdm" || p == "n")
-                            config.biochemParameters.push_back(p);
-                        else
-                            throw std::runtime_error("biochem 反演不支持参数：" + p + "（可选 lai、cab、car、anth、cw、cdm、n）");
-                    }
-                }
-                if (config.biochemParameters.empty())
-                    config.biochemParameters = {"lai", "cab", "cw", "cdm"};
-            }
             if (modeName == "pixeleb" || root.GetObj("temperature").GetString("mode", "rt") != "rt")
                 throw std::runtime_error("光学反演使用 pixelrt 运行入口");
-        } else if (target != "none") throw std::runtime_error("inversion.target 须为 lst、lsct、lai、cab、biochem 或 none");
+        } else if (target != "none") throw std::runtime_error("inversion.target 须为 lst、lsct、lai、cab 或 none");
     }
     if (config.inversion.enabled()) {
         auto& inv = config.inversion;
@@ -1133,10 +1129,12 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
         if (!stationForm && config.era5Pack.empty())
             throw std::runtime_error(config.forcingMetadata.empty() ? "EB 模式需要气象数据包" : "网格形态的气象强迫需要数据包（temperature.forcing.pack 或 temperature.era5.pack）");
         // 土壤水分来源：era5（强迫包提供）或 user（用户给定的 surface.soilMoisture）；
-        // elevationCorrection 缺省开启（按 DEM 做高程订正，具体订正见使用方，待核对）。
+        // 默认开启；仅在 DEM 和强迫位势 z 均可用时，以 DEM − z/g 的高程差订正气温、气压。
         const auto source = temperature.GetObj("soilMoisture").GetString("source", "era5");
         if (source != "era5" && source != "user") throw std::runtime_error("土壤水分来源须为 era5 或 user");
         config.soilMoistureFromEra5 = source == "era5";
+        if (!config.soilMoistureFromEra5 && !config.soilMoisture.present())
+            throw std::runtime_error("temperature.soilMoisture.source = user 时须提供 surface.soilMoisture（体积分数常量或栅格）");
         config.elevationCorrection = temperature.GetBool("elevationCorrection", true);
         // 步骤 8b：EB 预热（spin-up）时次数 spinupHours：缺省 7，范围 0–240；
         //         非整数向上取整（减 1e-9 以免浮点误差多进一位）。
@@ -1439,7 +1437,7 @@ ImageConfig readImageConfig(const std::string& path, std::optional<TemperatureMo
     constantRange(config.vaa, -360.0, 360.0, true, "观测方位角 VAA ");
     constantRange(config.latitude, -90.0, 90.0, true, "纬度 ");
     constantRange(config.longitude, -180.0, 360.0, true, "经度 ");
-    // 线程数；缺省 0（由使用方决定，通常为自动，待核对）。
+    // OpenMP 优先使用正值命令行线程预算，否则取配置值；两者都非正时沿用运行时设置。
     config.threads = root.GetInteger("threads", 0);
     if (seproject) std::filesystem::create_directories(config.outputDir);
     return config;

@@ -22,12 +22,14 @@ def sunlit_fraction(lai, sun_zenith_deg, sunlit=True, *, variant="st", settings=
     return _sunlit_fraction_st(lai, sun_zenith_deg, sunlit, s)
 
 
+# 分别返回向阳土壤比例与各层向阳叶面积指数之和。
 def _sunlit_fraction_st(lai, zenith, sunlit, s):
     leaf_capacity = 2 * s["param.class_defaults.leaf_projection"] * jnp.maximum(lai, 0.0)
     _, illuminated = _sunlit_node_areas_st(leaf_capacity, zenith, sunlit, s)
     return SunlitAreas(illuminated[..., 0], jnp.sum(illuminated[..., 1:], axis=-1))
 
 
+# 返回节点总面积与日照面积，无直射时清零日照项。
 def _sunlit_node_areas_st(leaf_capacity, zenith, sunlit, s, *, longwave=False):
     projection = s["param.class_defaults.leaf_projection"]
     lit = jnp.asarray(sunlit, dtype=bool) & (jnp.asarray(zenith) < s["param.geometry.horizon_deg"])

@@ -22,8 +22,7 @@
 //   erbs  : measured horizontal direct/diffuse columns of the meteorology file
 //           when present, otherwise the Erbs et al. (1982) diffuse fraction of
 //           the clearness index kt = Rin / (Isc * E0 * cos(theta_s)).
-//           With the sun below 1 degree elevation, or Rin <= 0, all shortwave
-//           is diffuse.
+//           Without a measured pair, low sun or Rin <= 0 implies all diffuse.
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -35,11 +34,6 @@ namespace shortwave_split {
 // 模式编码：0 = fixed（固定比例，旧工程缺省），1 = erbs。
 constexpr int kModeFixed = 0;
 constexpr int kModeErbs = 1;
-
-// Solar constant used with the Erbs correlation (W m-2).
-constexpr double kSolarConstant = 1367.0;
-// cos(theta_s) below which (sun elevation < 1 degree) the split is all diffuse.
-constexpr double kLowSunCosine = 0.0175;
 
 // 作用：解析 diffuseFractionMode 文本；去掉空白并转小写后等于 "erbs" 才返回 kModeErbs，
 // 其余（含空串、拼写错误）一律退回 kModeFixed，以兼容旧工程。
@@ -56,42 +50,46 @@ inline int parseMode(std::string text)
 // Spencer (1971) eccentricity correction (r0/r)^2 for day of year 1..366.
 // 实现：gamma = 2π(doy-1)/365 的傅里叶级数；doy 限幅到 1..366。2026-12-12 起实现在单源核
 // shared/shader/stream/pixel_meteo.h（pxm_eccentricity，GPU 气象前置核同一份源码）；本头文件也在 C++17 的引擎里包含，
-// 故这里只给出该函数用到的宏局部实例化。
+// 三端共用轨道修正和 Erbs 分配；这里只实例化水平面计算，不引入像元坡面/插值策略。
 namespace detail {
 #pragma push_macro("PX_FN")
 #pragma push_macro("PX_D")
 #pragma push_macro("PX_DSIN")
 #pragma push_macro("PX_DCOS")
+#pragma push_macro("PX_DPOW")
 #pragma push_macro("PIXEL_METEO_H")
 #undef PX_FN
 #undef PX_D
 #undef PX_DSIN
 #undef PX_DCOS
+#undef PX_DPOW
 #undef PIXEL_METEO_H
 #define PX_FN inline
 #define PX_D double
 #define PX_DSIN(x) std::sin(x)
 #define PX_DCOS(x) std::cos(x)
-#define PXM_ECCENTRICITY_ONLY 1
+#define PX_DPOW(x, y) std::pow(x, y)
+#define PXM_PARTITION_ONLY 1
 #include "../shader/stream/pixel_meteo.h"
-#undef PXM_ECCENTRICITY_ONLY
+#undef PXM_PARTITION_ONLY
 #undef PIXEL_METEO_H
 #pragma pop_macro("PX_FN")
 #pragma pop_macro("PX_D")
 #pragma pop_macro("PX_DSIN")
 #pragma pop_macro("PX_DCOS")
+#pragma pop_macro("PX_DPOW")
 #pragma pop_macro("PIXEL_METEO_H")
 }  // namespace detail
+// 保留原有 C++ 常量名，数值仅在三端共用的气象核定义。
+constexpr double kSolarConstant = PXM_SOLAR_CONSTANT;
+constexpr double kLowSunCosine = PXM_LOW_SUN_COSINE;
+// 直接调用像元气象核的年积日日地距离订正，避免重复维护轨道公式。
 inline double eccentricityFactor(int dayOfYear) { return detail::pxm_eccentricity(dayOfYear); }
 
 // Erbs et al. (1982) hourly diffuse fraction kd(kt).
 inline double erbsDiffuseFraction(double kt)
 {
-    if (kt <= 0.22) return 1.0 - 0.09 * std::max(kt, 0.0);
-    if (kt <= 0.80)
-        return 0.9511 - 0.1604 * kt + 4.388 * kt * kt - 16.638 * kt * kt * kt +
-            12.336 * kt * kt * kt * kt;
-    return 0.165;
+    return detail::pxm_erbsFraction(kt);
 }
 
 // 结果：directFraction 为直射占总短波的比例（0..1）；clearnessIndex 为晴空指数 kt；
@@ -129,7 +127,7 @@ inline Split split(int mode, float fixedDirectFraction, float rin, float solarZe
             ? static_cast<float>(std::clamp(double(measuredDirect) / sum, 0.0, 1.0)) : 0.0f;
         if (cosine > kLowSunCosine)
             result.clearnessIndex = static_cast<float>(
-                std::max(0.0, double(rin)) / (kSolarConstant * eccentricityFactor(dayOfYear) * cosine));
+                detail::pxm_clearness(std::max(0.0, double(rin)), eccentricityFactor(dayOfYear), cosine));
         return result;
     }
     // 步骤 3：无实测列时用 Erbs 关系；无短波或太阳低于约 1 度时全部视为散射（直射比例 0）。
@@ -141,7 +139,7 @@ inline Split split(int mode, float fixedDirectFraction, float rin, float solarZe
     }
     // kt = Rin / (Isc * E0 * cos(theta_s))，即地面总短波与大气顶水平辐照之比；
     // 直射比例 = 1 - kd(kt)。
-    const double kt = double(rin) / (kSolarConstant * eccentricityFactor(dayOfYear) * cosine);
+    const double kt = detail::pxm_clearness(double(rin), eccentricityFactor(dayOfYear), cosine);
     result.clearnessIndex = static_cast<float>(kt);
     result.directFraction = static_cast<float>(std::clamp(1.0 - erbsDiffuseFraction(kt), 0.0, 1.0));
     return result;

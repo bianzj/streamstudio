@@ -102,12 +102,14 @@ int main(int argc, char** argv)
 """
 
 
+# 按起止标记截取原生热过程代码。
 def _excerpt(source, first, last):
     start = source.index(first)
     end = source.index(last, start) + len(last)
     return source[start:end]
 
 
+# 组装墙体与土壤储热内核及驱动程序。
 def _native_driver():
     # Use the currently checked-out FacetEB formulas without linking the Vulkan engine.
     # One surface and one state provide the inputs used by the extracted statements.
@@ -142,12 +144,14 @@ def _native_driver():
     return "#include <array>\n#include <cmath>\n#include <algorithm>\n" + "\n".join(constants_and_kernels) + driver
 
 
+# 为墙体和土壤对照启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 准备原生墙体与热惯量调用接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     path = tmp_path_factory.mktemp("facet-wall-inertia")
@@ -156,6 +160,7 @@ def native(tmp_path_factory):
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-I", str(PHYSICS),
                     str(source), "-o", str(binary)], check=True)
 
+    # 按行解析原生参照程序输出。
     def calculate(mode, points):
         inputs = "".join(" ".join(format(x, ".17g") for x in p) + "\n" for p in points)
         run = subprocess.run([str(binary), mode], input=inputs, text=True, capture_output=True, check=True)
@@ -174,6 +179,7 @@ WALL_CASES = [
 ]
 
 
+# 将墙层参数与初始温度剖面拼接为测试输入。
 def _wall_inputs(values):
     layers = (len(values) - 5) // 3
     indoor, _, _, skin, _ = values[:5]
@@ -183,6 +189,7 @@ def _wall_inputs(values):
     return layers, np.r_[values, profile]
 
 
+# 组合瞬态、稳态剖面和逐层温度响应。
 def _wall_model(params, layers):
     indoor, h_in, dt, skin, source = params[:5]
     thickness, conductivity, capacity = params[5:5 + 3 * layers].reshape(layers, 3).T
@@ -196,6 +203,7 @@ def _wall_model(params, layers):
     return jnp.concatenate((summary, profile, slab.steady_profile(skin), response.offset, response.slope))
 
 
+# 核对墙体及屋面的热响应和能量闭合。
 @pytest.mark.parametrize("values", WALL_CASES)
 def test_wall_native_response_and_energy_closure(native, values):
     layers, point = _wall_inputs(values)
@@ -209,6 +217,7 @@ def test_wall_native_response_and_energy_closure(native, values):
           f"energy residual {closure:.3e} W m-2")
 
 
+# 逐输入比较墙体自动微分与中心差分。
 @pytest.mark.parametrize("values", WALL_CASES)
 def test_wall_input_gradients_against_centered_differences(native, values):
     layers, point = _wall_inputs(values)
@@ -221,6 +230,7 @@ def test_wall_input_gradients_against_centered_differences(native, values):
     actual_pairs = jax.vmap(model)(samples)
     expected_pairs = native("wall", [np.r_[layers, row] for row in samples])
 
+    # 将上下扰动输出按各自步长换算为雅可比。
     def central(pairs):
         above, below = np.split(np.asarray(pairs), 2)
         return ((above - below) / (2. * steps[:, None])).T
@@ -244,6 +254,7 @@ SOIL_CASES = [
 ]
 
 
+# 比较历史窗口内外脉冲的衰减和截断。
 @pytest.mark.parametrize("temperature,material", SOIL_CASES)
 def test_soil_history_matches_native_before_and_after_tail(native, temperature, material):
     actual = []
@@ -264,10 +275,12 @@ def test_soil_history_matches_native_before_and_after_tail(native, temperature, 
         assert full[-1] < 0.
 
 
+# 检验温度序列跨历史窗口传播的导数。
 @pytest.mark.parametrize("full", [False, True], ids=["explicit-only", "explicit-and-memory"])
 def test_soil_series_gradients_across_history_window(full):
     point = np.r_[(845., 1460., .875, 900.), PULSE]
 
+    # 按完整历史开关计算热惯量通量序列。
     def model(params):
         return inertia_series(params[4:], *params[:4], full_history=full)
 
@@ -286,6 +299,7 @@ def test_soil_series_gradients_across_history_window(full):
     print(f"soil series full={full}, max |AD - centered FD| {np.max(np.abs(derivative - centered)):.3e}")
 
 
+# 检查带记忆的热通量、温度斜率及变化量。
 def test_soil_inertia_with_memory_matches_native_flux_slope_and_change(native):
     material = (845., 1460., .875, 900.)
     dt = material[-1]
@@ -293,6 +307,7 @@ def test_soil_inertia_with_memory_matches_native_flux_slope_and_change(native):
     # return to baseline has just entered memory. All eight explicit nodes are 290 K.
     point = np.r_[290., material, np.full(8, 290.), 15. * (memory_modes(dt).decay - 1.)]
 
+    # 拆分近期记录和长时记忆后求热惯量响应。
     def model(params):
         return jnp.stack(inertia(params[0], params[5:13], params[13:], *params[1:5]))
 
@@ -308,10 +323,12 @@ def test_soil_inertia_with_memory_matches_native_flux_slope_and_change(native):
     assert derivative[0, 0] == actual[1]
 
 
+# 核对过短时间步的下限处理。
 def test_soil_inertia_timestep_floor(native):
     history = jnp.full(8, 290.)
     material = (845., 1460., .875)
 
+    # 固定材料和温度历史，仅改变推进步长。
     def model(dt):
         return jnp.stack(inertia(297., history, None, *material, dt))
 

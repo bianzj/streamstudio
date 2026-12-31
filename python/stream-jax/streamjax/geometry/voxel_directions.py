@@ -2,6 +2,7 @@
 import jax.numpy as jnp
 
 
+# 用三维 PCG 混合整数分量，为体元方向旋转提供确定性种子。
 def _pcg3d(values):
     x, y, z = values * jnp.uint32(1664525) + jnp.uint32(1013904223)
     x += y*z

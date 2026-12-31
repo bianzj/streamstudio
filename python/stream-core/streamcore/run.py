@@ -22,11 +22,13 @@ from pathlib import Path
 EXIT_OK, EXIT_INVALID, EXIT_FAILED = 0, 2, 3
 
 
+# 以可读 JSON 输出命令结果并立即刷新标准输出。
 def _print_json(payload) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     sys.stdout.flush()
 
 
+# 兼容带 BOM 的请求文件，将缺失文件或非法 JSON 转成错误记录。
 def _load(path: Path):
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -36,6 +38,7 @@ def _load(path: Path):
         return {"__error__": f"请求不是合法 JSON：{exc}"}
 
 
+# 汇报运行库版本、栅格自检和影响可选依赖的环境变量。
 def status(scratch: str | None = None) -> dict:
     from . import optional
     from .context import library_versions
@@ -77,6 +80,7 @@ def status(scratch: str | None = None) -> dict:
                                                                  optional.DISABLED_ENV)}}
 
 
+# 执行请求并写出摘要，以退出码向调用进程传递结果。
 def run_request(path: Path) -> int:
     from .context import TaskContext, emit, failure_text, traceback_tail
     from .geotiff import InputError
@@ -132,6 +136,7 @@ def run_request(path: Path) -> int:
     return code
 
 
+# 将命令行分派到任务枚举、环境诊断、请求校验或执行路径。
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m streamcore.run", description="StreamStudio Python 任务入口")
     parser.add_argument("request", nargs="?", help="请求 JSON 文件")

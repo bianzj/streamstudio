@@ -31,9 +31,11 @@ const OBJECT_TAU_K = 2
 //   所有来源统一用 Number() 解析，并按 TEMPERATURE_BOUNDS 校验；越界或非数值取下一来源（最终取缺省）并 warning。
 export function thermalPriorOf(baseProject, vegetation = {}, override = {}, warnings = []) {
   const c = baseProject.configuration
+  // 按名称查找工程中的热属性定义。
   const find = (name) => (c.thermals || []).find((t) => t.name === name)
   const leaf = find(vegetation.thermalName) || find('vegetation_temperature') || {}
   const soil = find(c.scene?.background?.thermalName) || find('soil_temperature') || {}
+  // 校验组分初温，未给定时使用备用温度。
   const pick = (value, fallback, label) => {
     if (value === undefined || value === null || value === '') return fallback
     const v = Number(value)
@@ -137,6 +139,7 @@ export async function runThermalRetrieval(options) {
   // 列 → 单元。
   const laiOfColumn = Int32Array.from(geometry.csmIndex, (i) => stageA.laiOfCsm[i])
   const soilOfColumn = Int32Array.from(geometry.csmIndex, (i) => stageA.soilOfCsm[i])
+  // 将单元温度展开为体元正向所需的逐列组分场。
   const columnsOf = (T) => {
     const N = grid.nx * grid.nz
     const comp = Object.fromEntries(COMPONENTS.map((c) => [c, new Float32Array(N).fill(prior0[c])]))
@@ -221,6 +224,7 @@ export async function runThermalRetrieval(options) {
   let T = Float64Array.from(mean)
   const base = await forward(T, 'b-00')
   if (!base.ok) throw new Error(`热红外背景运行失败：${base.reason}`)
+  // 分别累计热红外观测与先验的代价。
   const costOf = (Tx, y) => {
     let co = 0
     for (let i = 0; i < m; i += 1) co += w[i] * (y[i] - yObs[i]) ** 2
@@ -230,8 +234,10 @@ export async function runThermalRetrieval(options) {
     for (let u = 0; u < n; u += 1) cb += d[u] * bd[u]
     return { total: co + cb, observation: co, background: cb }
   }
+  // 计算热辐亮度观测加权残差平方和。
   const chi2 = (values) => { let s = 0; for (let i = 0; i < m; i += 1) s += w[i] * (values[i] - yObs[i]) ** 2; return s / m }
   const priorSdOf = Math.sqrt(LSCT_DEFAULTS.priorSdK ** 2 + OBJECT_TAU_K ** 2)
+  // 按状态整理估计温度、后验不确定度及质量标记。
   const estimatesFrom = (Tx, P, qaFor) => units.map((unit, u) => {
     const sd = P ? Math.sqrt(Math.max(0, P[u][u])) : NaN
     const col = P ? priorInverseApply(prior, Float64Array.from({ length: n }, (_, i) => (i === u ? 1 : 0))) : null
@@ -246,6 +252,7 @@ export async function runThermalRetrieval(options) {
     return { key: unit.key, type: unit.type, label: unit.label, objectId: unit.objectId, class: unit.class, baseUnit: unit.baseUnit,
       value: Tx[u], sd, prior: mean[u], priorSd: priorSdOf, dfs, qa }
   })
+  // 结合雅可比、观测权重和先验精度估计后验。
   const posteriorOf = (J) => {
     const H = normalMatrix(J, w, n)
     addPriorInverse(prior, H)
@@ -259,13 +266,17 @@ export async function runThermalRetrieval(options) {
     const kExt = 0.5
     // LAI 单元的值：阶段 A 的估计（只有热红外时为先验）。
     const laiOf = (lu) => (lu >= 0 ? Number(stageA.estimates?.[lu]?.value) || 0 : 0)
+    // 将细网格关联到光学阶段确定的单元。
     const cellOf = (f) => { const i = fineCsm[f]; const lu = stageA.laiOfCsm[i]; return { lu, su: stageA.soilOfCsm[i], cu: -1, h: Number(csm.chm[i]) || 0 } }
     const scenes = observations.map((o) => ({ nOut: o.thermal.length, supports: buildSupports(o.op, fine, cellOf, dilate) }))
     // 阶段特征：每个热红外波段、每个组分类别（叶 / 土）的可见权重加权 Planck 辐亮度；温度状态的导数解析给出。
     const allBands = [...new Set(observations.flatMap((o) => o.bands))]
+    // 按冠层合并或阳阴分离方式选择叶温状态。
     const leafUnitOf = (lu) => (lu >= 0 ? (canopyOnly ? [unitIndex.get(`leafCanopy:${lu}`)] : [unitIndex.get(`leafSunlit:${lu}`), unitIndex.get(`leafShaded:${lu}`)]) : [])
+    // 仅在允许土壤反演且存在土壤单元时选择土温状态。
     const soilUnitOf = (su) => (!canopyOnly && su >= 0 ? [unitIndex.get(`soilSunlit:${su}`), unitIndex.get(`soilShaded:${su}`)] : [])
     const extraNames = allBands.flatMap((nm) => [`Bleaf@${nm}`, `Bsoil@${nm}`])
+    // 建立热辐射附加特征并按需累加稀疏梯度。
     const extra = (support, Tx, withGrad) => {
       const f = new Array(extraNames.length).fill(0)
       const g = withGrad ? extraNames.map(() => new Map()) : null
@@ -273,6 +284,7 @@ export async function runThermalRetrieval(options) {
         const L = laiOf(cell.lu), e = Math.exp(-kExt * L)
         allBands.forEach((nm, b) => {
           const um = nm / 1000
+          // 按权重把固定或反演温度的辐亮度计入特征。
           const term = (unitsHere, weight, fixed, slot) => {
             if (!(weight > 0)) return
             if (!unitsHere.length) { f[slot] += weight * planckRadiance(fixed, um); return }
@@ -292,9 +304,13 @@ export async function runThermalRetrieval(options) {
       n, x0: T, initial: base, m, yObs, w, rowRef: rowRef.map((ref) => ({ s: ref.s, out: ref.tb, k: ref.k })), scenes,
       // 几何与 LAI 固定（取阶段 A 或先验）：L、T、C 只提供结构特征，没有状态下标；温度状态只经 extra 特征进入。
       access: { L: (lu) => [laiOf(lu), -1], T: () => [0.25, -1], C: () => [0, -1], globals: [], extra, extraCount: extraNames.length, extraNames },
+      // 提供温度状态的开尔文上下限。
       bounds: () => [TEMPERATURE_BOUNDS.min, TEMPERATURE_BOUNDS.max], designSd: new Float64Array(n).fill(Math.min(4, priorSdOf)),
+      // 将温度对先验的偏离映成梯度。
       cost: costOf, priorGrad: (Tx) => priorInverseApply(prior, Float64Array.from(Tx, (v, u) => v - mean[u])),
+      // 向正规矩阵累加温度先验精度。
       priorHessianAdd: (H) => addPriorInverse(prior, H), checkStep: new Float64Array(n).fill(1.5),
+      // 为真实引擎校验附加温度阶段标签；按景数检查剩余热红外正向预算。
       engine: (Tx, tag) => forward(Tx, `t-${tag}`), canRun: (k) => runs + k * observations.length <= maxRuns,
       observationSigma: [...sigma].sort((p, q) => p - q)[Math.floor(sigma.length / 2)],
       config: { trustRegion: 3, maxTrustRegion: 8, minTrustRegion: 0.05, probeStep: 1, ...(options.surrogate || {}), required: true },
@@ -329,6 +345,7 @@ export async function runThermalRetrieval(options) {
   // 只有热红外时的地表温度与发射率：两次全场一致温度的运行（T1、T2，各组分同一温度）给出逐观测行的
   //   L = ε·B(T) + R（ε = 有效发射率，R = 反射的天空长波），再由观测得 LST = B⁻¹((L_obs − R)/ε)。
   async function surfaceTemperatureEmissivity() {
+    // 保留光学结构并把各列组分改为同一温度。
     const uniform = (Tk) => {
       const N = grid.nx * grid.nz
       return { ...stageA.current.columns, componentTemperatures: Object.fromEntries(COMPONENTS.map((c) => [c, new Float32Array(N).fill(Tk)])) }
@@ -378,11 +395,13 @@ export async function runThermalRetrieval(options) {
   }
   // 线性模型：L(T) = L0 + Σ_u JB_iu (B(T_u) − B(T0_u))。
   const T0 = Float64Array.from(T)
+  // 按相对基准的普朗克辐亮度变化线性预测观测。
   const predict = (Tx) => Float64Array.from(base.y, (L0, i) => {
     let v = L0
     for (const [u, d] of JB[i]) v += d * (planckRadiance(Tx[u], rowRef[i].um) - planckRadiance(T0[u], rowRef[i].um))
     return v
   })
+  // 用普朗克导数将辐亮度空间雅可比转到温度空间。
   const jacobianT = (Tx) => JB.map((row, i) => {
     const out = new Map()
     for (const [u, d] of row) {
@@ -391,6 +410,7 @@ export async function runThermalRetrieval(options) {
     }
     return out
   })
+  // 逐项裁剪到允许的温度区间。
   const clamp = (Tx) => Float64Array.from(Tx, (v) => Math.max(TEMPERATURE_BOUNDS.min, Math.min(TEMPERATURE_BOUNDS.max, v)))
   let y = base.y, cost = costOf(T, y)
   const background = { cost, y: Float64Array.from(y) }
@@ -514,6 +534,7 @@ export function writeThermalProducts(thermal, stageA, { csm, outputDir }) {
       bands[2 * c + 1][i] = thermal.estimates[u].sd
     })
   }
+  // 只保留有效窗口内的温度产品，去掉场景补边。
   const crop = (array) => {
     if (valid.width === width && valid.height === height) return array
     const out = new Float32Array(valid.width * valid.height)

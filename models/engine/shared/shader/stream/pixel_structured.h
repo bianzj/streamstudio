@@ -54,6 +54,7 @@ struct PxStructure {
     PX_D crownBase;
 };
 
+// 垄行按空行宽度比例、树冠按泊松空隙概率求水平开敞份额。
 PX_FN PX_D px_openFraction(PX_IN(PxStructure) s)
 {
     if (s.kind == 1) return s.rowBlank / (s.rowWidth + s.rowBlank);
@@ -61,7 +62,9 @@ PX_FN PX_D px_openFraction(PX_IN(PxStructure) s)
     return PX_D(0.0);
 }
 
+// 仅垄行使用显式行向，其他结构返回零方位。
 PX_FN PX_D px_rowAzimuthOf(PX_IN(PxStructure) s) { return s.kind == 1 ? s.rowAzimuth : PX_D(0.0); }
+// 取天顶角绝对值并限制到 89.999°，避免掠射奇异点。
 PX_FN PX_D px_clampZenith(PX_D angle) { return PX_DMIN(PX_DABS(angle), PX_D(89.999)); }
 
 // Python 的浮点取模（结果与除数同号）。
@@ -312,6 +315,7 @@ PX_FN void px_crownSoilFractions(PX_D lai, PX_D density, PX_D hotspot, PX_D vert
     soilShaded = soil - soilSunlit;
 }
 
+// 由 LAI、冠形尺度及密度求离散树冠的方向透隙率。
 PX_FN PX_D px_crownGap(PX_D lai, PX_D density, PX_D vertical, PX_D horizontal, PX_D zenithDeg)
 {
     if (lai <= PX_D(0.0) || density <= PX_D(0.0)) return PX_D(1.0);
@@ -401,6 +405,7 @@ PX_FN void px_directionPhases(PX_IN(PxStructure) s, PX_D lai, PX_D zenith, PX_D 
     else { clear = PX_D(1.0); depth = PX_D(0.0); }
 }
 
+// 返回指定半球积分方位分箱的中心角。
 PX_FN PX_D px_hemisphereAzimuth(int index) { return (PX_D(index) + PX_D(0.5)) * (PX_D(90.0) / PX_D(PX_HEMI_AZIMUTHS)); }
 
 // 覆盖土壤与开阔土壤的余弦加权半球间隙（32 × 24 方向）。
@@ -460,7 +465,9 @@ struct PxNodes {
     PX_D radiance[PX_S_STATES];
 };
 
+// 依据节点布局区分土壤与冠层节点。
 PX_FN bool px_nodeSoil(PX_IN(PxNodes) n, int node) { return node != n.count - 1; }
+// 将叶节点映射到向下传播状态，土壤不另设下行状态。
 PX_FN int px_nodeDown(PX_IN(PxNodes) n, int node) { return node == n.count - 1 ? n.count : -1; }
 
 // 由节点容量、交换因子填好逃逸概率、到达矩阵与辐亮度系数（node_radiosity.Nodes.__init__）。
@@ -740,6 +747,7 @@ struct PxStructGeom {
     PX_D ko;
 };
 
+// 组合光源、视线与结构节点，为热散射和反射率求解准备共用几何。
 PX_FN PxStructGeom px_structuredGeometry(PX_IN(PxStructure) structure, PX_IN(PxNodes) nodes, PX_D lai, PX_D hotspot, PX_D viewZenith,
                                          PX_D viewAzimuth, PX_D sunZenith, PX_D sunAzimuth, bool optical)
 {
@@ -947,6 +955,7 @@ PX_FN PxFour px_structuredThermalScatter(PX_IN(PxStructure) structure, PX_IN(PxN
     return px_structuredThermalScatterGeom(g, nodes, leafEmissivity, soilEmissivity);
 }
 
+// 基于预计算结构几何求短波多次散射的方向贡献。
 PX_FN PX_D px_structuredShortwaveMultiple(PX_IN(PxStructure) structure, PX_IN(PxNodes) nodes, PX_D lai, PX_D leafReflectance,
                                           PX_D leafTransmittance, PX_D soilReflectance, PX_D viewZenith, PX_D viewAzimuth,
                                           PX_D sunZenith, PX_D sunAzimuth, PX_D direct, PX_D diffuse)
@@ -965,6 +974,7 @@ PX_FN PX_D px_structuredShortwaveMultiple(PX_IN(PxStructure) structure, PX_IN(Px
     return px_structuredShortwaveMultipleGeom(g, nodes, leafReflectance, leafTransmittance, soilReflectance, direct, diffuse);
 }
 
+// 由结构几何、叶土发射率和散射项生成四组分热权重。
 PX_FN PxFour px_structuredThermalWeights(PX_IN(PxStructure) structure, PX_IN(PxNodes) nodes, PX_D lai, PX_D hotspot,
                                          PX_D leafEmissivity, PX_D soilEmissivity, PX_D soilDirect, PX_D viewZenith,
                                          PX_D viewAzimuth, PX_D sunZenith, PX_D sunAzimuth)
@@ -973,6 +983,7 @@ PX_FN PxFour px_structuredThermalWeights(PX_IN(PxStructure) structure, PX_IN(PxN
     return px_structuredThermalWeightsGeom(g, nodes, leafEmissivity, soilEmissivity, soilDirect);
 }
 
+// 组合结构冠层一次与多次散射得到方向反射率。
 PX_FN PX_D px_structuredReflectance(PX_IN(PxStructure) structure, PX_IN(PxNodes) nodes, PX_D lai, PX_D hotspot,
                                     PX_D leafReflectance, PX_D leafTransmittance, PX_D soilReflectance, PX_D viewZenith,
                                     PX_D viewAzimuth, PX_D sunZenith, PX_D sunAzimuth, PX_D diffuseFraction, bool sunlit)
@@ -1000,6 +1011,7 @@ struct PxStructSetup {
     int passes;
 };
 
+// 预计算坡面局地观测、受光条件与热红外求解几何。
 PX_FN PxStructSetup px_structuredThermalSetup(PX_IN(PxStructure) structure, PX_D facetSlope, PX_D facetAspect, PX_D thermalView,
                                               PX_D vza, PX_D vaa, PX_D sza, PX_D saa)
 {
@@ -1031,6 +1043,7 @@ PX_FN PxStructSetup px_structuredThermalSetup(PX_IN(PxStructure) structure, PX_D
     return s;
 }
 
+// 根据坡面的朝向与光照条件完成四组分热权重调整。
 PX_FN PxFour px_structuredThermalFinish(PxFour w, bool facing, PX_D sza)
 {
     w.soilSun = PX_DMAX(PX_D(0.0), w.soilSun);

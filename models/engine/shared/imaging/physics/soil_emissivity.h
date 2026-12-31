@@ -6,9 +6,9 @@
 //   2. soilWetWeight / soilWetWeightT：含水量 → 湿度权重 1 - exp(-mu)，mu = max(SMC-0.05,0)/0.25
 //   3. soilSaturatedEmissivity：饱和（湿端）发射率，缺省 = 干端 + 增益并限幅
 //   4. soilEmissivityAtMoisture / soilEmissivityAtMoistureT：干端到湿端按权重插值（T 版可求导）
-// 数据流：地类表的干端发射率（或 energy.soilEmissivity 覆盖值）+ 像元含水量 → 本文件 → EB 与成像/反演共用。
+// 数据流：有效的逐像元干端值优先，否则使用全局覆盖后的地类值；EB、成像、反演和同化共用。
 // 关系：与 optics.cpp 的 BSM 土壤水分几何同参数；三维引擎对应实现为 models/histream 的 soil_tir_emissivity.h。
-// 约定：含水量为 m3 m-3（先限幅到 [0,1]）；非有限含水量按干土处理；干端缺省值 0.955。
+// 约定：含水量为 [0,1] m³/m³；内核收到非有限或越界值按干土处理；干端缺省值 0.955。
 // ==========================================================================
 
 #pragma once
@@ -36,8 +36,22 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
+#include <vector>
 
 namespace stream {
+
+// surface.soilEmissivity 的栅格和常量均以 float 读入。用 float 判断开区间下界，
+// 避免 0.8f 提升为 double 后被误判为有效。NaN 表示没有覆盖，不是零发射率。
+inline double pixelSoilDryAt(const std::vector<float>* field, std::size_t pixel)
+{
+    if (field && pixel < field->size()) {
+        const float value = (*field)[pixel];
+        if (std::isfinite(value) && value > 0.8f && value <= 1.0f) return value;
+    }
+    return std::numeric_limits<double>::quiet_NaN();
+}
 
 // 常数：与 BSM 的含水量几何共用（干阈值、尺度 SMCp），保证反射率与发射率对含水量的响应一致。
 constexpr double kSoilDryWaterContent = 0.05;    // m3/m3, BSM keeps the dry spectrum below this
@@ -45,15 +59,13 @@ constexpr double kSoilWaterContentScale = 0.25;  // m3/m3, BSM SMCp
 constexpr double kSoilEmissivityGain = 0.03;     // dry -> wet emissivity increase
 constexpr double kSoilMaxEmissivity = 0.995;     // an opaque surface cannot emit more
 
-// 作用：含水量 → [0,1) 的湿度权重（double 版）；输入先限幅到 [0,1]，低于干阈值时权重为 0。
+// 作用：含水量 → [0,1) 的湿度权重（double 版）；输入越界或低于干阈值时权重为 0。
 // 0 at the dry threshold, approaching 1 for saturated soil. Non-finite water
 // content (a pixel without a soil-moisture value) keeps the dry value.
 inline double soilWetWeight(double moisture)
 {
-    if (!std::isfinite(moisture)) return 0.0;
-    // 2026-12-08 参数统一：含水量大于 1 按百分数（÷100），与用户土壤水栅格、FacetEB soil_tir_emissivity.h 同一规则（原来钳到 1）。
-    if (moisture > 1.0) moisture *= 0.01;
-    const double above = std::max(std::clamp(moisture, 0.0, 1.0) - kSoilDryWaterContent, 0.0);
+    if (!(moisture >= 0.0 && moisture <= 1.0)) return 0.0;
+    const double above = std::max(moisture - kSoilDryWaterContent, 0.0);
     return 1.0 - std::exp(-above / kSoilWaterContentScale);
 }
 
@@ -89,12 +101,12 @@ inline double soilEmissivityAtMoisture(double dryEmissivity, double wetEmissivit
 template <class T>
 T soilWetWeightT(const T& moisture)
 {
-    if (!ad::isfinite(moisture)) return T(0.0);
-    const T m = ad::value(moisture) > 1.0 ? moisture * 0.01 : moisture;  // 2026-12-08：大于 1 按百分数，与 double 版相同
-    const T above = ad::max(ad::clamp(m, 0.0, 1.0) - kSoilDryWaterContent, 0.0);
+    if (!ad::isfinite(moisture) || ad::value(moisture) < 0.0 || ad::value(moisture) > 1.0) return T(0.0);
+    const T above = ad::max(ad::clamp(moisture, 0.0, 1.0) - kSoilDryWaterContent, 0.0);
     return T(1.0) - ad::exp(-above / kSoilWaterContentScale);
 }
 
+// 用含水量的可微权重混合干湿端发射率，供同化传播导数。
 template <class T>
 T soilEmissivityAtMoistureT(double dryEmissivity, double wetEmissivity, const T& moisture)
 {

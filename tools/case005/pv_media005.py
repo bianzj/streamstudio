@@ -45,6 +45,7 @@ F=ROOT/'figures'; T=ROOT/'tables'; colors=['#15806c','#dc7d28','#315c99']
 def csvout(p,rows):
     with p.open('w',encoding='utf-8-sig',newline='') as f:
         w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
+# 以紧边界保存 PNG，随后关闭图形以释放批处理占用的内存。
 def save(fig,name):
     fig.savefig(F/(name+'.png'),dpi=170,bbox_inches='tight');plt.close(fig)
 # 作用：读单波段亮温 TIFF（K）并转成 °C；断言尺寸 96 x 96、有效像元占比 > 85%、
@@ -71,7 +72,7 @@ def main():
         records=[]
         for n in idx['completed']:
             # 每个节点的能量状态为 float32、17 列，行数为 2 x facetCount（每面元两行，第 0 列为温度 K；
-            # 后文用 [::2] 取每面元的第一行，两行含义待核对）。
+            # 两行对应面元两侧，[::2] 只取第 0 侧；受光与阴影温度则分别在每侧的第 9、10 列，均为零基索引）。
             b=np.fromfile(base/f'.facet_steps/energy_T={n["token"]}.bin','<f4').reshape(-1,17)
             assert b.shape==(2*g['facetCount'],17) and np.isfinite(b).all()
             records.append(b)

@@ -22,6 +22,7 @@ WAVELENGTHS = np.array([400., 550.5, 680., 850., 1445.8, 2400., 2500., 10500.])
 OVERRIDE = {"chlorophyll": 345., "water": 145.}
 
 
+# 提供原生叶光谱计算接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     binary = tmp_path_factory.mktemp("leaf-spectrum") / "native_leaf"
@@ -31,6 +32,7 @@ def native(tmp_path_factory):
         str(NATIVE / "leaf_optics.cpp"), "-o", str(binary),
     ], check=True)
 
+    # 把成对的反射和透射输出转为两行光谱。
     def spectrum(model, parameters):
         result = subprocess.run([str(binary), model, str(NATIVE / "optipar_new.csv")],
                                 input=" ".join(map(str, parameters)), text=True,
@@ -40,18 +42,21 @@ def native(tmp_path_factory):
     return spectrum
 
 
+# 在材料光学检查期间启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 从工程光学结果提取首个材料的反透射谱。
 def _project_rho_tau(record, base, wavelengths=WAVELENGTHS):
     bands = jnp.asarray(wavelengths)
     result = _spectra((record["name"],), {"spectra": [record]}, bands, bands, base, None, None, default_settings("fe"))
     return np.asarray(result[:2])[:, 0]
 
 
+# 与原生 1 nm 内核核对 LIBERTY 工程光谱。
 @pytest.mark.parametrize("override", [{}, OVERRIDE])
 def test_histream_liberty_project_spectra_match_native_1nm_kernel(native, tmp_path, override):
     record = {"name": "needle", "model": "Liberty", "params": override, "refTir": .035, "tauTir": .01}
@@ -66,10 +71,12 @@ def test_histream_liberty_project_spectra_match_native_1nm_kernel(native, tmp_pa
     print(f"3D LIBERTY maximum native spectral difference {np.max(np.abs(actual-expected)):.3e}")
 
 
+# 验证经材料组装及波段转换后仍能求导。
 def test_histream_liberty_assembly_differentiates_through_bands():
     tables = make_liberty_tables()
     parameters = np.asarray(liberty_default_parameters())
 
+    # 将反射率与透射率堆叠为求导输出。
     @jax.jit
     def forward(params):
         material = HiStreamMaterial(parameters=params, tir_reflectance=.035)
@@ -88,6 +95,7 @@ def test_histream_liberty_assembly_differentiates_through_bands():
         np.testing.assert_array_equal(observed[:, -1, :], 0.)
 
 
+# 区分 PROSPECT 计算和外部光谱的工程分派。
 def test_histream_prospect_and_imported_spectra_keep_their_project_routing(native, tmp_path):
     prospect = {"name": "broadleaf", "model": "Prospect", "params": {"Cab": 35., "Cw": .025}, "refTir": .11}
     native_spectrum = native("prospect", [1.5, 35., .025, .01, 0.])
@@ -101,12 +109,14 @@ def test_histream_prospect_and_imported_spectra_keep_their_project_routing(nativ
     np.testing.assert_allclose(actual, [[.10, .16, .22, .5, .08], [.05, .10, .15, .25, .03]], atol=1e-12)
 
 
+# 构建原生材料光学参照。
 @pytest.fixture(scope="module")
 def native_material(tmp_path_factory):
     shared = NATIVE.parent
     source = (shared / "histream/compo.cpp").read_text(encoding="utf-8")
     assert sha256(source.encode()).hexdigest() == "f49c3c2f8eb81d9fb6a69c58fa3cbfdcea2ba39189a39a4ea59a6dad202c9451"
 
+    # 按函数起点及结束花括号提取原始实现。
     def function(signature):
         start = source.index(signature)
         return source[start:source.index("\n}", start) + 2]
@@ -191,6 +201,7 @@ int main(int argc, char** argv) {
                     "-I", str(shared / "physics"), str(program), str(NATIVE / "liberty.cpp"),
                     str(NATIVE / "leaf_optics.cpp"), "-o", str(binary)], check=True)
 
+    # 把输出重排为样本、波长和四项物理量。
     def run(params):
         fields = [len(WAVELENGTHS), *WAVELENGTHS, *np.asarray(params).ravel()]
         result = subprocess.check_output([binary, NATIVE / "optipar_new.csv"], input=" ".join(map(str, fields)), text=True)
@@ -199,11 +210,13 @@ int main(int argc, char** argv) {
     return run
 
 
+# 验证 BSM 短波、热波段及其梯度。
 def test_bsm_material_native_shortwave_and_thermal_with_gradient(native_material):
     settings = default_settings("fe")
     tables = make_tables(settings=settings)
-    points = jnp.array([[.28, 24.3, 42.8, m] for m in (.02, .3, 30., .84)])
+    points = jnp.array([[.28, 24.3, 42.8, m] for m in (.02, .3, .25, .84)])
 
+    # 把各光学分量沿末轴堆叠。
     def spectral(params):
         material = HiStreamMaterial(parameters=params, tir_reflectance=.12, tir_transmittance=.03,
                                     wet_tir_reflectance=.075, specular_enabled=True,

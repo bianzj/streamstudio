@@ -1,3 +1,5 @@
+// 原生 CPU 体元辐射传输：共享方向采样、代理几何求交和逐段透射计算。
+
 #pragma once
 #include "cpu_voxel_ray.h"
 #include "voxel_optics_cpp.h"
@@ -12,17 +14,20 @@ using voxelrt::OccupiedVoxelHit;
 using voxelrt::IndexRay;
 using voxelrt::traceOccupiedVoxel;
 using voxelrt::visitVoxelSegments;
+// 在进入传输循环前拦截不满足约束的参数。
 inline void require(bool condition, const char* message) {
     if (!condition) throw std::invalid_argument(message);
 }
 constexpr int angleCount = 64;
 constexpr float twoPi = 6.28318530717958647692f;
 
+// 将已有索引坐标和方向转换为遍历器的射线，不改变长度尺度。
 inline IndexRay indexRay(glm::vec3 origin, glm::vec3 direction, double minTime = 0.0)
 {
     return {{origin.x, origin.y, origin.z}, {direction.x, direction.y, direction.z}, minTime};
 }
 
+// 读取与着色器同序的 64 个漫射方向，保证方向索引可互换。
 inline std::array<glm::vec3, angleCount> diffuseDirections()
 {
 #include "../shader/histream/voxel_directions.h"
@@ -69,6 +74,7 @@ struct ProxyTraversal {
     std::vector<std::size_t> instanceIds;
     std::optional<raytracing::TriangleBvh> bvh;
 
+    // 按需从场景网格及实例建立代理求交结构；关闭对象支持时跳过。
     ProxyTraversal(const SceneIO& scene, const nanovdb::Int32Grid& grid, bool objects)
         : scene(scene), grid(grid), half((scene.voxelSize_XZY.x + 1) / 2, 0, (scene.voxelSize_XZY.z + 1) / 2)
     {
@@ -194,6 +200,7 @@ struct ProxyTraversal {
         throw std::runtime_error("VoxelRT native CPU proxy traversal exceeded the ray step budget");
     }
 
+    // 按给定起始距离和排除项遍历代理几何，获得当前射线的命中结果。
     std::optional<OccupiedVoxelHit> trace(glm::vec3 origin, glm::vec3 direction, float minimum, int ignored = -1) const
     {
         return walk(origin, direction, minimum, ignored, nullptr, [](int, glm::vec3, glm::vec3) { return true; });

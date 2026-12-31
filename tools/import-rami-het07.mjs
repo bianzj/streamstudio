@@ -24,7 +24,7 @@ const positionRoot = join(destinationRoot, 'positions')
 await mkdir(prototypeRoot, { recursive: true })
 await mkdir(positionRoot, { recursive: true })
 
-// 步骤 1：树原型表。id 与场地文件第 1 列对应；PISY 编号顺序 1,10,2..9 是按字符串排序的目录顺序（待核对）。
+// 步骤 1：按场地文件首列 id 索引树原型。PISY 的 1、10、2…9 是固定映射，不依赖目录遍历顺序。
 const prototypes = [
   { id: 0, code: 'BEPE', source: 'tree-species/Betula-Pendula/BEPE/Betula_pendula_BEPE_-_Simplified_twig.obj' },
   ...[1, 10, 2, 3, 4, 5, 6, 7, 8, 9].map((number, index) => ({
@@ -48,7 +48,7 @@ for (const prototype of prototypes) {
   await writeFile(join(destinationRoot, prototype.file), `${convertObjToYUp(input)}\n`, 'utf8')
 }
 
-// 步骤 3：解析场地文件。每行至少 10 个数：id、x、y、z、三轴缩放，以及第 8、9 列（含义待核对）和旋转角。
+// 步骤 3：每行至少 10 个数；读取 id、x、y、z、三轴缩放及第 10 列旋转角。第 8、9 列只校验数值，含义以原始场地规范为准。
 // 缩放取三轴平均；非数值行（表头/空行）与未知 id 被跳过。
 const placements = Array.from({ length: prototypes.length }, () => [])
 const fieldText = await readFile(join(sourceRoot, 'tree-species', 'HET07_JPS_SUM_field.txt'), 'utf8')

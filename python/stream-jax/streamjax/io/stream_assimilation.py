@@ -53,11 +53,14 @@ def read_assimilation(project, config, thermal_count, optical_count, geometry):
     sigma = float(config.get(key, default))
     if not np.isfinite(sigma) or sigma <= 0:
         raise ValueError(f"{key} must be positive")
+    # 相对工程目录定位观测文件，并对齐参考网格读取波段。
     def bands(path, label, **opts):
         return read_bands(input_path(path, project.path.parent), project.grid, label, **opts)
 
+    # 把观测、误差与质量标记整理为同形数组。
     def rows(path, error, quality, n, default):
         data = bands(path, "assimilation observations", bands=range(1, n + 1))
+        # 将共享误差或质量标志广播到观测形状。
         def shared(field, fallback):
             if not field:
                 return np.full_like(data, fallback)

@@ -16,6 +16,7 @@ from streamjax.storage.wall import make_slab
 from test_facet_wall_inertia import native, double_precision  # shared compiled C++ probe
 
 
+# 检查显式窗口以外的历史仍进入尾部记忆。
 @pytest.mark.parametrize("full", [False, True])
 def test_semifinite_history_commits_tail(native, full):
     # Two independent temperature histories on a fixed illumination partition.
@@ -24,10 +25,12 @@ def test_semifinite_history_commits_tail(native, full):
     temperatures[8] += [-2.0, 4.0]
     material = (1000.0, 1600.0, 1.4, 900.0)
 
+    # 按时间扫描输入温度并保留各步通量。
     def evaluate(pulse):
         series = jnp.asarray(temperatures).at[1, 0].add(pulse)
         state = initialize_history(series[0], 0.35, soil_method=1, use_memory=full)
 
+        # 提交当前温度历史并返回该步储热通量。
         def advance(state, args):
             t, index = args
             prepared = prepare_history(state, 0.35, 900.0, first_node=index == 0)
@@ -36,6 +39,7 @@ def test_semifinite_history_commits_tail(native, full):
 
         return jax.lax.scan(advance, state, (series, jnp.arange(len(series))))[1]
 
+    # 按同一时间顺序堆叠原生储热响应。
     def reference(perturb):
         series = temperatures.copy()
         series[1, 0] += perturb
@@ -51,6 +55,7 @@ def test_semifinite_history_commits_tail(native, full):
     np.testing.assert_allclose(reverse, finite[9:].sum(), rtol=1e-5, atol=2e-5)
 
 
+# 比较多层墙体提交后的剖面与参数导数。
 @pytest.mark.parametrize("mode", ["remap", "mixed", "legacy"])
 def test_multilayer_wall_commit(native, mode):
     props = [0.08, 1.1, 1.2e6, 0.12, 0.09, 0.3e6]
@@ -58,6 +63,7 @@ def test_multilayer_wall_commit(native, mode):
     slab = make_slab(*layers.T, 296.0, 8.0)
     n = slab.cells
 
+    # 返回历史中已提交的墙体温度分布。
     def calculate(load):
         history = initialize_history(jnp.array([303.0, 290.0]), 0.25, wall_slab=slab)
         for i, (part, dt, temps) in enumerate(
@@ -68,9 +74,11 @@ def test_multilayer_wall_commit(native, mode):
             history = commit_history(p, jnp.array(temps), wall=response)
         return history.wall_profile
 
+    # 运行指定步长及热源下的原生墙体响应。
     def response(dt, t, src, prior):
         return native("wall", [np.r_[2, 296.0, 8.0, dt, t, src, props, prior]])[0]
 
+    # 提取向阳、背阴状态各自的墙体剖面。
     def reference(load):
         previous = np.stack(
             [response(1200.0, t, load, np.full(n, 296.0))[6 + n : 6 + 2 * n] for t in [303.0, 290.0]]

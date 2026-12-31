@@ -5,6 +5,7 @@
 //       （包含 modes.facetrt、modes.voxelrt、modes.pixelrt），依次调用同一个
 //       stream-engine.exe 执行三尺度模拟，并按光学算术平均 / 热红外 Planck 辐亮度平均
 //       输出三尺度对比表（multiscale-summary.json / multiscale-summary.csv）。
+//       仅本对照工具将规范化 light.direct 视为水平直射份额，再按三端实际约定写入；不改变普通工程入口。
 // 健壮优先：任一尺度失败或降级不会中止其余尺度，始终写出已完成尺度的产物与汇总。
 //
 // 用法：
@@ -27,19 +28,17 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync,
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { normalizeSolverMode, SEPROJECT_FILE, solverLabel, stringifyEngineProject } from '../server/engine-project.mjs'
+import { legacySolverMode, normalizeSolverMode, SEPROJECT_FILE, solverLabel, stringifyEngineProject } from '../server/engine-project.mjs'
 import { normalizeProject, sensorBandValues } from '../src/renderer/src/project-schema.js'
 import { isUnifiedProject, unifiedToSceneProject } from '../src/renderer/src/project-unified.js'
-import { SCENE_FALLBACKS, SKY_TEMPERATURE, tirReflectanceFallback } from '../src/renderer/src/param-defaults.js'
+import { bandToNm, brightnessTemperature as inversePlanck, isThermalBand, OPTICAL_MAX_NM, planckRadiance as planck, SCENE_FALLBACKS, SKY_TEMPERATURE, backgroundSoilState, tirReflectanceFallback } from '../src/renderer/src/param-defaults.js'
+export { bandToNm, isThermalBand }
 import { prepareRuntimeSceneProject } from './runtime-scene.mjs'
 import { readFloatTiff } from './regression/tiff.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DEFAULT_ENGINE = join(ROOT, 'models', 'bin_x64', 'Release', 'stream-engine.exe')
 
-// CODATA 2018 常数（与 models/engine/shared/imaging/physics/brightness.h 一致）
-const PLANCK_C1 = 1.19104297239718841e8
-const PLANCK_C2 = 14387.768775039338
 const STEFAN_BOLTZMANN = 5.670374419e-8
 
 // 2026-12-15：像元引擎 skyLongwave 常数允许范围（models/engine/shared/imaging/config.cpp “skyLongwave 常数须在 0–700 W m⁻²”）。
@@ -56,18 +55,6 @@ function finiteOrNull(value) {
   if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) return null
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
-}
-
-// 2026-12-15：波长统一换算为 nm——与引擎同一规则（≤ 50 视为 μm 乘 1000，见 facet_image.cpp / cpu_voxelrt.cpp）。
-export function bandToNm(value) {
-  const v = Number(value)
-  return v > 0 && v <= 50 ? v * 1000 : v
-}
-
-// 2026-12-15：三尺度统一的热红外判据：先 μm→nm 归一，再 > 2500 nm 为热红外（与 facetrtcore.cpp / facet_image.cpp 相同；
-//   此前用 nm >= 3000，2500–3000 nm 的波段与引擎判定不一致）。
-export function isThermalBand(value) {
-  return bandToNm(value) > 2500
 }
 
 // 2026-12-15：三尺度统一的“有效像元”判据。
@@ -94,14 +81,30 @@ function firstAngle(value) {
   return { value: list.length ? list[0] : null, multiple: list.length > 1 }
 }
 
-function planck(tempK, waveUm) {
-  if (!(tempK > 0) || !(waveUm > 0)) return NaN
-  return PLANCK_C1 / (waveUm ** 5) / Math.expm1(PLANCK_C2 / (waveUm * tempK))
-}
-
-function inversePlanck(radiance, waveUm) {
-  if (!(radiance > 0) || !(waveUm > 0)) return NaN
-  return PLANCK_C2 / (waveUm * Math.log1p(PLANCK_C1 / (radiance * (waveUm ** 5))))
+// 水平直射份额 d = w μ / (w μ + 1 − w)。VoxelRT 的 direct 是法向相对权重 w，
+// CPU 与 GPU 在 μ < 0.01 都禁用光束，此时不能写 w=1（参考辐照度也会变为零）。
+const VOXEL_MIN_SOLAR_COSINE = 0.01
+export function rtShortwaveInputs(horizontalDirect, sza) {
+  const horizontalDiffuse = 1 - horizontalDirect
+  // Geometry::createLight 在 float 域避开体元退化方向。仅换算法向权重，
+  // 不把偏移后的角写回工程，否则会误改面元几何。
+  const inputSza = Math.fround(sza)
+  const corrected = inputSza === 0 || inputSza === 45
+  const voxelSza = corrected ? Math.fround(inputSza + 0.1) : inputSza
+  const mu = Math.cos(voxelSza * Math.PI / 180)
+  const beamEnabled = mu >= VOXEL_MIN_SOLAR_COSINE
+  const normalWeight = beamEnabled ? horizontalDirect / (horizontalDirect + mu * horizontalDiffuse) : 0
+  const projectedBeam = beamEnabled ? normalWeight * mu : 0
+  return {
+    horizontalDirect, horizontalDiffuse, sza, mu,
+    facetrt: { direct: horizontalDirect, diffuse: horizontalDiffuse },
+    voxelrt: {
+      effectiveSza: voxelSza, zenithCorrected: corrected,
+      direct: normalWeight, diffuse: 1 - normalWeight, beamEnabled, minSolarCosine: VOXEL_MIN_SOLAR_COSINE,
+      projectedHorizontalDirect: projectedBeam / (projectedBeam + (1 - normalWeight))
+    },
+    pixelrt: { diffuseSplit: 'fixed', diffuseFraction: horizontalDiffuse }
+  }
 }
 
 // 零依赖写出单波段未压缩 Float32 基线 GeoTIFF（供 GDAL / PixelRT 读取）
@@ -119,6 +122,7 @@ function writeFloat32Tiff(filePath, width, height, values) {
 
   let pos = ifdOffset
   buf.writeUInt16LE(numEntries, pos); pos += 2
+  // 把一条小端目录项写入 TIFF 头。
   const entry = (tag, type, count, value) => {
     buf.writeUInt16LE(tag, pos)
     buf.writeUInt16LE(type, pos + 2)
@@ -152,6 +156,7 @@ function writeFloat32Tiff(filePath, width, height, values) {
   writeFileSync(filePath, buf)
 }
 
+// 优先从共享资源库解析资产，否则以工程目录为基准。
 function resolveAssetPath(value, baseDir) {
   const host = String(value || '').trim()
   if (!host) return ''
@@ -177,7 +182,7 @@ function resolveAssetPath(value, baseDir) {
 import { estimateOverpassUtc } from '../server/solar-overpass.mjs'
 
 // 从三维工程自动提取 PixelRT 所需聚合参数（地类 IGBP、等效 LAI、四组分温度、叶片/土壤光谱与发射率）
-function extractPixelParameters(project, options) {
+export function extractPixelParameters(project, options = {}, originalSpectra = project.configuration.spectra) {
   const c = project.configuration
   const items = c.objects?.items || []
   const canopiesByName = new Map((c.canopies || []).map((x) => [x.name, x]))
@@ -233,7 +238,7 @@ function extractPixelParameters(project, options) {
   const leafShaded = Number(vegThermal?.shadedTemperature) || 300
 
   // 4) 叶片与土壤发射率 + PROSPECT 参数
-  const bgSpec = spectraByName.get(c.scene?.background?.spectralName) || spectraByName.get('soil')
+  const bgSpec = spectraByName.get(c.scene?.background?.spectralName)
   const vegSpecName = firstVeg?.meshes?.[0]?.spectralName || firstVeg?.spectralName
   const vegSpec = spectraByName.get(vegSpecName) || (c.spectra || []).find((s) => s.model === 'Prospect' || s.model === 'Liberty')
 
@@ -250,11 +255,32 @@ function extractPixelParameters(project, options) {
   const leafEmissivity = emissivityOf(vegSpec, +(1 - SCENE_FALLBACKS.tirReflectance).toFixed(4))
   const prospect = vegSpec?.model === 'Prospect' ? (vegSpec.params || {}) : null
   const needleLeafModel = vegSpec?.model === 'Liberty' ? 'Liberty' : 'Prospect'
+  // 普通三维 JSON 仅初始化 fp 的前五项（fileio_json.cpp）；Car、Anth 在 structs.h 中均为 0。
+  // PixelRT 的逐像元覆盖接受 0；省略反而会使用地类色素，不能把原生未读取的非零值只交给像元。
+  const leafInputs = prospect ? {
+    cab: { value: finiteOrNull(prospect.Cab) ?? 40 },
+    cw: { value: finiteOrNull(prospect.Cw) ?? 0.01 },
+    cdm: { value: finiteOrNull(prospect.Cdm) ?? 0.01 },
+    leafN: { value: finiteOrNull(prospect.N) ?? 1.5 },
+    car: { value: 0 },
+    anth: { value: 0 }
+  } : null
+  if (prospect) {
+    const ignored = ['Car', 'Cca', 'Anth', 'Cant'].filter((key) => (finiteOrNull(prospect[key]) ?? 0) !== 0)
+    if (ignored.length) warnings.push(`普通三维 PROSPECT 不读取 ${ignored.join('、')}，PixelRT 按普通三维谱实际值写入 Car=Anth=0`)
+    if ((finiteOrNull(prospect.Cs) ?? 0) !== 0) warnings.push(`三维 PROSPECT 的 Cs=${prospect.Cs} 无对应逐像元输入，PixelRT 使用地类 Cs`)
+  }
+  if (needleLeafModel === 'Liberty') {
+    warnings.push(`PixelRT 仅在针叶地类 1/3 启用 Liberty（本次 IGBP ${igbp}），未同步三维针叶结构参数`)
+  }
+  const columnKeys = ['cab', 'car', 'cca', 'anth', 'cant', 'cw', 'cdm', 'leafN'].filter((key) => c.scene?.[key] != null)
+  if (columnKeys.length) warnings.push(`VoxelRT 逐列叶片参数 ${columnKeys.join('、')} 无法同步至 FacetRT 和单像元，不能视为同一叶片谱`)
 
   // 2026-12-15：BSM 土壤的亮度 / 含水量透传给像元引擎 surface.soilBrightness（0.05–1.0）与 surface.soilMoisture
-  //   （引擎把 > 1 视为百分数，这里按 m³ m⁻³ 写出）；无法映射的光谱或城市参数写 warning，不再静默回落到 classes.json 缺省。
+  //   （只接受 m³/m³）；无法映射的光谱或城市参数写 warning，不再静默回落到 classes.json 缺省。
   let soilBrightness = null
   let soilMoisture = null
+  let soilMoistureSource = null
   if (bgSpec?.model === 'BSM') {
     const params = bgSpec.params || {}
     const brightness = finiteOrNull(params.BSMBrightness) ?? SCENE_FALLBACKS.soilBrightness
@@ -262,8 +288,14 @@ function extractPixelParameters(project, options) {
     if (soilBrightness !== brightness) {
       warnings.push(`BSM 土壤亮度 ${brightness} 超出像元引擎范围 ${SOIL_BRIGHTNESS_MIN}–${SOIL_BRIGHTNESS_MAX}，已夹到 ${soilBrightness}`)
     }
-    const smcPercent = finiteOrNull(params.SMC) ?? SCENE_FALLBACKS.soilMoisturePercent
-    soilMoisture = +(Math.max(0, smcPercent) / 100).toFixed(4)
+    // normalizeProject 在工程导入时完成旧值迁移。这里不再猜单位，也不提前套用 BSM 的光谱限幅。
+    const { smc, sourceMaterial } = backgroundSoilState(c)
+    soilMoisture = smc
+    const original = Array.isArray(originalSpectra) ? originalSpectra.findLast((s) => s?.name === bgSpec.name) : null
+    const defaulted = !sourceMaterial && finiteOrNull(original?.params?.SMC) === null
+    const path = sourceMaterial ? `materials[${c.materials.indexOf(sourceMaterial)}].params.SMC` : `spectra[${c.spectra.indexOf(bgSpec)}].params.SMC`
+    const migrated = c.soilMoistureMigration?.fields?.includes(path) === true
+    soilMoistureSource = { projectValue: defaulted ? null : soilMoisture, bridgeValue: soilMoisture, unit: 'm³/m³', defaulted, migrated }
   } else if (bgSpec) {
     warnings.push(`背景土壤光谱“${bgSpec.name}”为 ${bgSpec.model || 'custom'} 模型，无法映射到 PixelRT 的 BSM 土壤参数；像元级土壤光谱使用 classes.json 地类缺省`)
   } else {
@@ -276,13 +308,9 @@ function extractPixelParameters(project, options) {
     warnings.push(`三维场景含建筑/载具/船舶（${bldItems.length} 个），其几何与材质参数无法映射到 PixelRT；像元级按 IGBP ${igbp} 地类缺省参数计算`)
   }
 
-  // 5) 土壤方向发射率模型与漫射比例、天空下行长波
+  // 5) 土壤方向发射率模型、天空下行长波
   const soilEmissivityModel = c.scene?.background?.soilEmissivityModel
     || (c.scene?.background?.heterogeneityEnabled ? 'hapke' : 'constant')
-  const direct = Number(c.light?.direct ?? 0.8)
-  const diffuse = Number(c.light?.diffuse ?? 0.2)
-  const totalLight = direct + diffuse
-  const diffuseFraction = totalLight > 0 ? Math.max(0, Math.min(1, diffuse / totalLight)) : 0.2
   // 2026-12-15：天空温度缺失用共用缺省 SKY_TEMPERATURE.default；σT⁴ 夹到像元引擎允许的 0–700 W m⁻²，超出时 warning。
   const skyTemp = finiteOrNull(c.light?.skyTemperature) ?? SKY_TEMPERATURE.default
   const skyLongwaveRaw = STEFAN_BOLTZMANN * (skyTemp ** 4)
@@ -299,10 +327,15 @@ function extractPixelParameters(project, options) {
     leafEmissivity,
     soilBrightness,
     soilMoisture,
-    prospect,
+    soilMoistureSource,
+    leafInputs,
+    leafSpectrum: {
+      name: vegSpec?.name ?? null, model: vegSpec?.model ?? null,
+      source: spectraByName.has(vegSpecName) ? 'firstVegetation' : vegSpec ? 'firstLeafSpectrum' : 'class'
+    },
+    soilSpectrum: { name: bgSpec?.name ?? null, model: bgSpec?.model ?? null },
     needleLeafModel,
     soilEmissivityModel: soilEmissivityModel === 'hapke' ? 'hapke' : 'constant',
-    diffuseFraction: +diffuseFraction.toFixed(4),
     skyLongwave,
     skyTemp,
     warnings
@@ -386,6 +419,7 @@ function findSceneOutputTiff(outDir, suffix, view = null, warnings = []) {
   const files = readdirSync(outDir).filter((f) => f.toLowerCase().endsWith(`${suffix}.tif`)).sort()
   if (!files.length) return ''
   if (view && Number.isFinite(view.vza)) {
+    // 取跨越零度时两个方位角之间的最小夹角。
     const azimuthDiff = (a, b) => { const d = Math.abs((((a - b) % 360) + 360) % 360); return Math.min(d, 360 - d) }
     const matched = files.find((f) => {
       const angles = tiffViewAngles(f)
@@ -400,6 +434,7 @@ function findSceneOutputTiff(outDir, suffix, view = null, warnings = []) {
   return join(outDir, files[0])
 }
 
+// 分别汇总像元光学和热红外产品，亮温经辐亮度平均后反算。
 function aggregatePixelOutputs(outDir, opticalBands, thermalBands) {
   const values = {}
   const optPath = join(outDir, 'optical_reflectance.tif')
@@ -437,6 +472,7 @@ function aggregatePixelOutputs(outDir, opticalBands, thermalBands) {
   return values
 }
 
+// 解析三尺度命令行选项并规范化求解器名称。
 function parseCli(argv) {
   const args = argv.slice(2)
   const opts = {
@@ -455,6 +491,7 @@ function parseCli(argv) {
   }
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]
+    // 取当前开关后的参数，缺失时返回空串。
     const next = () => (i + 1 < args.length ? args[++i] : '')
     if (a === '--help' || a === '-h') { opts.help = true; continue }
     if (a === '--keep-3d-sun') { opts.keep3dSun = true; continue }
@@ -483,13 +520,15 @@ function parseCli(argv) {
   return opts
 }
 
+// 把同一场景转换为三种 RT 工程并按选定尺度运行、汇总。
 export function runMultiscaleRt(options) {
   const inputPath = resolve(options.project)
   if (!existsSync(inputPath)) throw new Error(`找不到场景工程：${inputPath}`)
   if (!existsSync(options.engine)) throw new Error(`找不到引擎：${options.engine}`)
 
   const rawJson = JSON.parse(readFileSync(inputPath, 'utf8').replace(/^\uFEFF/, ''))
-  const baseScene = normalizeProject(isUnifiedProject(rawJson) ? unifiedToSceneProject(rawJson) : rawJson)
+  const unified = isUnifiedProject(rawJson)
+  const baseScene = normalizeProject(unified ? unifiedToSceneProject(rawJson) : rawJson)
 
   const safeName = String(baseScene.name || basename(dirname(inputPath)) || 'scene').replace(/[^\w.-]+/g, '_')
   const outDir = resolve(options.out || join(ROOT, '.test', 'multiscale-rt', safeName))
@@ -505,8 +544,6 @@ export function runMultiscaleRt(options) {
   c.sensor.image = true
   c.sensor.temperature = true
   c.atmosphere = { ...(c.atmosphere || {}), enabled: false }
-  if (Number.isFinite(options.vza)) c.sensor.vza = options.vza
-  if (Number.isFinite(options.vaa)) c.sensor.vaa = options.vaa
 
   const bandsNm = sensorBandValues(c.sensor)
   const warnings = []
@@ -517,7 +554,7 @@ export function runMultiscaleRt(options) {
     //   光学 fwhm 由 20 改为 0（像元引擎 fwhm < 1 按中心波长单色，见 imaging/image.cpp），与 3D 单色中心波长同一响应；
     //   热红外引擎本就按中心单色计算，fwhm 同样写 0。
     const nm = bandToNm(rawBand)
-    if (!isThermalBand(nm) && nm >= 400 && nm <= 2500) opticalBands.push({ name: bandKey(nm), center: nm, fwhm: 0 })
+    if (nm >= 400 && nm <= OPTICAL_MAX_NM) opticalBands.push({ name: bandKey(nm), center: nm, fwhm: 0 })
     else if (isThermalBand(nm) && nm >= 3000 && nm <= 20000) thermalBands.push({ name: bandKey(nm), center: nm / 1000, fwhm: 0 })
     else warnings.push(`波段 ${rawBand === nm ? `${nm} nm` : `${rawBand} μm（${nm} nm）`} 超出 PixelRT 范围（光学 400–2500 nm / 热红外 3–20 μm），像元级跳过该波段`)
   }
@@ -527,15 +564,27 @@ export function runMultiscaleRt(options) {
   const lat = latInput ?? 40.0
   const lon = lonInput ?? 116.0
   if (latInput === null || lonInput === null) warnings.push(`工程缺少经纬度，PixelRT 使用缺省 ${lat}°N / ${lon}°E`)
-  const overpass = options.overpass || estimateOverpassUtc(lat, lon, Number(c.light?.zenith ?? 30), Number(c.light?.azimuth ?? 135), finiteOrNull(c.meteo?.year) ?? 2019)
-  // 2026-12-15：观测角可能是多角度字符串，PixelRT 与结果比较取第一个角度并 warning（此前 Number("0,30") 得 NaN）。
-  const vzaPick = firstAngle(c.sensor.vza)
-  const vaaPick = firstAngle(c.sensor.vaa)
-  const viewVza = vzaPick.value ?? 0
-  const viewVaa = vaaPick.value ?? 0
+  // 统一工程转换会把角度转成标量；先从原始多角列表选取本次对照方向，三端都显式写同一对角。
+  const sky = unified ? rawJson.shared?.sky : c.light
+  const szaPick = firstAngle(sky?.zenith ?? c.light.zenith)
+  const saaPick = firstAngle(sky?.azimuth ?? c.light.azimuth)
+  const projectSun = { sza: szaPick.value ?? 30, saa: saaPick.value ?? 135 }
+  if (projectSun.sza < 0 || projectSun.sza > 180) projectSun.sza = 30
+  if (szaPick.value !== projectSun.sza || saaPick.value !== projectSun.saa) warnings.push(`工程太阳角无效，缺失或越界项使用回退值：SZA=${projectSun.sza}° SAA=${projectSun.saa}°`)
+  if (szaPick.multiple || saaPick.multiple) warnings.push(`工程有多组太阳角，只取首组 SZA=${projectSun.sza}° SAA=${projectSun.saa}° 作为过境估算和未同步时的三维太阳角`)
+  const overpass = options.overpass || estimateOverpassUtc(lat, lon, projectSun.sza, projectSun.saa, finiteOrNull(c.meteo?.year) ?? 2019)
+  const observation = unified ? rawJson.shared?.observation : c.sensor
+  const vzaPick = firstAngle(Number.isFinite(options.vza) ? options.vza : observation?.vza ?? c.sensor.vza)
+  const vaaPick = firstAngle(Number.isFinite(options.vaa) ? options.vaa : observation?.vaa ?? c.sensor.vaa)
+  const viewVza = Math.max(0, Math.min(89.999, vzaPick.value ?? 0))
+  const viewVaa = (((vaaPick.value ?? 0) % 360) + 360) % 360
   if (vzaPick.multiple || vaaPick.multiple) {
-    warnings.push(`传感器为多观测角（VZA=${c.sensor.vza}，VAA=${c.sensor.vaa}），三尺度对比只取第一个角度 VZA=${viewVza}° VAA=${viewVaa}°`)
+    warnings.push(`传感器为多观测角，三尺度对比只取第一个角度 VZA=${viewVza}° VAA=${viewVaa}°`)
   }
+  c.sensor.vza = viewVza
+  c.sensor.vaa = viewVaa
+  c.light.zenith = projectSun.sza
+  c.light.azimuth = projectSun.saa
 
   // Step 1: 准备三维运行时配置（路径解析 + 裁剪），将生成的中间文件放入 outDir
   const prepared = prepareRuntimeSceneProject(inputPath, structuredClone(baseScene), {
@@ -552,13 +601,14 @@ export function runMultiscaleRt(options) {
   prepared.cleanup()
 
   // Step 2: 3D → PixelRT 桥接参数 + 1×1 type.tif
-  const pixelMeta = extractPixelParameters(baseScene, options)
+  const originalSpectra = unified ? (rawJson.engines?.scene ?? rawJson.engines?.histream)?.spectra : rawJson.configuration?.spectra
+  const pixelMeta = extractPixelParameters(baseScene, options, originalSpectra ?? [])
   warnings.push(...pixelMeta.warnings)
   const pixelInputDir = join(outDir, 'pixel-inputs')
   const typeTifPath = join(pixelInputDir, 'type.tif')
   writeFloat32Tiff(typeTifPath, 1, 1, [pixelMeta.igbp])
 
-  const pixelConfig = {
+  const pixelConfig = (shortwave) => ({
     kind: 'stream-image-config',
     schemaVersion: 2,
     outputDir: 'output/pixelrt',
@@ -573,14 +623,7 @@ export function runMultiscaleRt(options) {
       // 2026-12-15：BSM 土壤亮度 / 含水量透传（字段名见 models/engine/shared/imaging/config.cpp surface.soilBrightness / soilMoisture）。
       ...(pixelMeta.soilBrightness !== null ? { soilBrightness: pixelMeta.soilBrightness } : {}),
       ...(pixelMeta.soilMoisture !== null ? { soilMoisture: { value: pixelMeta.soilMoisture } } : {}),
-      ...(pixelMeta.prospect ? {
-        cab: { value: Number(pixelMeta.prospect.Cab ?? 40) },
-        cw: { value: Number(pixelMeta.prospect.Cw ?? 0.01) },
-        cdm: { value: Number(pixelMeta.prospect.Cdm ?? 0.01) },
-        leafN: { value: Number(pixelMeta.prospect.N ?? 1.5) },
-        ...(Number(pixelMeta.prospect.Car ?? pixelMeta.prospect.Cca) > 0 ? { car: { value: Number(pixelMeta.prospect.Car ?? pixelMeta.prospect.Cca) } } : {}),
-        ...(Number(pixelMeta.prospect.Anth ?? pixelMeta.prospect.Cant) > 0 ? { anth: { value: Number(pixelMeta.prospect.Anth ?? pixelMeta.prospect.Cant) } } : {})
-      } : {})
+      ...pixelMeta.leafInputs
     },
     view: {
       // 2026-12-15：多角度字符串取第一个角度（viewVza / viewVaa），不再得 NaN。
@@ -599,39 +642,37 @@ export function runMultiscaleRt(options) {
         leafShaded: { value: pixelMeta.components.leafShaded }
       },
       energy: {
-        diffuseFraction: pixelMeta.diffuseFraction,
+        ...shortwave.pixelrt,
         soilEmissivity: pixelMeta.soilEmissivity,
         leafEmissivity: pixelMeta.leafEmissivity,
         soilEmissivityModel: pixelMeta.soilEmissivityModel
       }
     },
     threads: options.threads || 0
-  }
+  })
 
-  const buildFacetBlock = (sun) => {
+  // 同一运行时场景按求解器分配独立副本和输出目录；两种三维配置总是使用相同的太阳角。
+  const buildSceneBlock = (id, sun, shortwave) => {
     const p = structuredClone(preparedScene)
-    p.mode = 'eFacetRT'
-    p.configuration.outDir = 'output/facetrt'
-    if (sun) { p.configuration.light.zenith = sun.sza; p.configuration.light.azimuth = sun.saa }
-    return normalizeProject(p)
-  }
-  const buildVoxelBlock = (sun) => {
-    const p = structuredClone(preparedScene)
-    p.mode = 'eVoxelRT'
-    p.configuration.outDir = 'output/voxelrt'
-    if (sun) { p.configuration.light.zenith = sun.sza; p.configuration.light.azimuth = sun.saa }
+    p.mode = legacySolverMode(id)
+    p.configuration.outDir = `output/${id}`
+    const { direct, diffuse } = shortwave[id]
+    Object.assign(p.configuration.light, { zenith: sun.sza, azimuth: sun.saa, diffuseSplit: 'fixed', direct, diffuse })
     return normalizeProject(p)
   }
 
   // 先写统一 seproject.json（包含三尺度区块）
   const seprojectPath = join(outDir, SEPROJECT_FILE)
-  const writeUnifiedSeproject = (activeMode, sun = null) => {
+  // 每次写入都按本次三维太阳角换算，不能沿用 SPA 同步前的法向权重。水平请求与过境角无关。
+  const writeUnifiedSeproject = (activeMode, sun, sunSource) => {
+    const shortwave = rtShortwaveInputs(c.light.direct, sun.sza)
     const modes = {
-      facetrt: buildFacetBlock(sun),
-      voxelrt: buildVoxelBlock(sun),
-      pixelrt: pixelConfig
+      facetrt: buildSceneBlock('facetrt', sun, shortwave),
+      voxelrt: buildSceneBlock('voxelrt', sun, shortwave),
+      pixelrt: pixelConfig(shortwave)
     }
     writeFileSync(seprojectPath, stringifyEngineProject(activeMode, modes), 'utf8')
+    return { sun, sunSource, shortwave }
   }
 
   const allowed = new Set(['facetrt', 'voxelrt', 'pixelrt'])
@@ -645,10 +686,9 @@ export function runMultiscaleRt(options) {
 
   // 2026-12-15：记录统一工程当前的活动 mode；同步 SPA 太阳角回写时保持它不变（此前硬编码 'facetrt'）。
   const activeMode = executionOrder[0]
-  writeUnifiedSeproject(activeMode, null)
+  let sceneInputs = writeUnifiedSeproject(activeMode, projectSun, 'project')
 
   const scaleResults = {}
-  let alignedSun = null
 
   for (const scale of executionOrder) {
     const scaleOut = join(outDir, 'output', scale)
@@ -672,20 +712,21 @@ export function runMultiscaleRt(options) {
     if (ok) {
       try {
         if (scale === 'pixelrt') {
-          values = aggregatePixelOutputs(scaleOut, opticalBands, thermalBands)
           const solarPath = join(scaleOut, 'solar_geometry.tif')
-          if (existsSync(solarPath)) {
-            const solar = readFloatTiff(solarPath)
-            const sza = solar.data[0]
-            const saa = solar.data[1]
-            if (Number.isFinite(sza) && Number.isFinite(saa)) {
-              detail.spaSun = { sza: +sza.toFixed(4), saa: +saa.toFixed(4) }
-              if (!options.keep3dSun) {
-                alignedSun = detail.spaSun
-                writeUnifiedSeproject(activeMode, alignedSun)
+          // 角度产品与光学/热红外产品独立，任一缺损不应阻止其余产品的汇总或同步。
+          try {
+            if (existsSync(solarPath)) {
+              const solar = readFloatTiff(solarPath)
+              const [sza, saa] = solar.data
+              if (solar.width === 1 && solar.height === 1 && solar.bands >= 2 && sza >= 0 && sza <= 180 && saa >= 0 && saa <= 360) {
+                detail.spaSun = { sza, saa }
+                if (!options.keep3dSun) sceneInputs = writeUnifiedSeproject(activeMode, detail.spaSun, 'pixelrt.spa')
               }
             }
+          } catch (err) {
+            warnings.push(`PixelRT 太阳角读取或同步异常：${err.message}`)
           }
+          values = aggregatePixelOutputs(scaleOut, opticalBands, thermalBands)
         } else {
           const suffix = scale === 'facetrt' ? '_f' : '_v'
           // 2026-12-15：按观测角匹配 TIFF（多角度时取第一个角度对应的文件）。
@@ -726,6 +767,19 @@ export function runMultiscaleRt(options) {
   }
 
   // Step 3: 组织统一三尺度对比汇总
+  const { sun, sunSource, shortwave } = sceneInputs
+  const pixelSun = scaleResults.pixelrt?.detail.spaSun ?? null
+  if (scaleResults.pixelrt && !pixelSun) warnings.push('未取得有效的 PixelRT 太阳角，三维使用工程角度，无法确认太阳几何对齐')
+  if (pixelSun && sunSource === 'project') {
+    warnings.push(`${options.keep3dSun ? '--keep-3d-sun 保留工程角度' : '太阳角同步失败'}，三维 SZA=${sun.sza}° SAA=${sun.saa}°，PixelRT SZA=${pixelSun.sza}° SAA=${pixelSun.saa}°，不能假定太阳几何一致`)
+  }
+  if (requestedScales.includes('voxelrt') && shortwave.voxelrt.zenithCorrected) {
+    warnings.push(`VoxelRT 为避开退化方向将 SZA 增加 0.1°，按实际天顶角换算水平份额；三端几何并非完全相同`)
+  }
+  if (requestedScales.includes('voxelrt') && !shortwave.voxelrt.beamEnabled && shortwave.horizontalDirect > 0) {
+    warnings.push(`VoxelRT cos(SZA)=${shortwave.mu} < ${VOXEL_MIN_SOLAR_COSINE}，禁用光束并改为全散，无法对齐水平直射请求 ${shortwave.horizontalDirect}；FacetRT 和 PixelRT 保留原请求`)
+  }
+  if (sun.sza >= 90 || pixelSun?.sza >= 90) warnings.push('太阳位于地平线或以下，不能将固定直散请求解释为有效日照或比较日间光学反射率')
   // 2026-12-15：波段键与热红外判据统一走 bandKey / isThermalBand（此前 nm >= 3000）。
   const bandKeys = bandsNm.map((nm) => bandKey(nm))
   const comparison = bandKeys.map((band) => {
@@ -751,12 +805,22 @@ export function runMultiscaleRt(options) {
     alignment: {
       projection: 'parallel',
       level: 'TOC (atmosphere disabled)',
-      sun: alignedSun || { sza: Number(c.light?.zenith ?? 30), saa: Number(c.light?.azimuth ?? 135) },
+      sun,
+      sunSource,
+      projectSun,
+      pixelSun,
       view: { vza: viewVza, vaa: viewVaa },
       overpass,
+      overpassSource: options.overpass ? 'cli' : 'estimatedFromProjectSun',
       latitude: lat,
       longitude: lon,
-      diffuseFraction: pixelMeta.diffuseFraction,
+      diffuseFraction: shortwave.horizontalDiffuse,
+      shortwave: {
+        source: '仅本对照工具将规范化的 light.direct 解释为水平直射份额 d，水平漫射为 1−d；不复用普通 VoxelRT 工程的法向含义。',
+        conversion: 'FacetRT direct=d；VoxelRT direct=d/(d+μ·(1−d))，μ=cos(effectiveSza)，低于光束阈值时 direct=0；PixelRT diffuseFraction=1−d。',
+        scope: '固定光学输入份额；不统一绝对辐照度、入射光谱、方向天空、地形投影或中波红外太阳项。',
+        ...shortwave
+      },
       skyTemperatureK: pixelMeta.skyTemp,
       skyLongwaveWm2: pixelMeta.skyLongwave,
       soilEmissivityModel: pixelMeta.soilEmissivityModel,
@@ -764,9 +828,19 @@ export function runMultiscaleRt(options) {
       leafEmissivity: pixelMeta.leafEmissivity,
       pixelBridge: {
         igbp: pixelMeta.igbp,
+        igbpSource: Number.isFinite(Number(options.igbp)) ? 'cli' : '按对象类型及名称推断，单一地类不表达混合地表',
         lai: pixelMeta.lai,
+        laiSource: Number.isFinite(Number(options.lai)) ? 'cli' : '按植被对象正 LAI 均值，无有效值取 2，无植被取 0；城市封顶 1.5，非叶面积加权',
         components: pixelMeta.components,
+        componentSource: '背景和首株植被首网格优先，缺失回退；非空间或辐亮度加权温度。',
         needleLeafModel: pixelMeta.needleLeafModel,
+        leafSpectrum: pixelMeta.leafSpectrum,
+        prospectInputs: pixelMeta.leafInputs,
+        leafLimit: '普通三维 PROSPECT 的 Car/Anth 默认零；PixelRT 仅在植被 PROSPECT 路径应用覆盖并量化，Cs 仍由地类提供。',
+        soilSpectrum: pixelMeta.soilSpectrum,
+        soilLimit: 'BSM 仅传亮度及体积含水量（m³/m³）；不传形状角，地类供谱可能覆盖 BSM。',
+        soilMoistureSource: pixelMeta.soilMoistureSource,
+        thermalLimit: '按 1−refTir−tauTir 估算标量发射率，天空长波用 σT⁴；不等同于完整方向光谱或干湿响应。',
         // 2026-12-15：记录 BSM 土壤透传值（null 表示未映射，用 classes.json 缺省）。
         soilBrightness: pixelMeta.soilBrightness,
         soilMoisture: pixelMeta.soilMoisture
@@ -795,6 +869,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   if (opts.help || !opts.project) {
     console.log([
       '用法：node tools/run-multiscale-rt.mjs <project.json> [选项]',
+      '  对照约定：light.direct 作为水平直射份额，VoxelRT 按三维实际太阳角换算法向权重。',
       '  --out <dir>           输出目录（缺省 .test/multiscale-rt/<工程名>）',
       '  --scales <list>       逗号分隔尺度（缺省 facetrt,voxelrt,pixelrt；支持 eFacetRT/ePixelRT 别名）',
       '  --backend <mode>      auto|gpu|cpu（缺省 auto）',
@@ -817,6 +892,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   console.log('band         | quantity    | FacetRT    | VoxelRT    | PixelRT    | F-V       | V-P       | F-P')
   console.log('-------------|-------------|------------|------------|------------|-----------|-----------|----------')
   for (const r of summary.comparison) {
+    // 为控制台结果表格对齐列宽并标记缺失值。
     const fmt = (v) => (v === null || v === undefined ? '—' : String(v)).padStart(10)
     console.log(`${r.band.padEnd(12)} | ${r.quantity.padEnd(11)} | ${fmt(r.facetrt)} | ${fmt(r.voxelrt)} | ${fmt(r.pixelrt)} | ${fmt(r.diff_facet_voxel)} | ${fmt(r.diff_voxel_pixel)} | ${fmt(r.diff_facet_pixel)}`)
   }

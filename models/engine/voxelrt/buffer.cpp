@@ -9,8 +9,8 @@
 // 数据流：VoxelrtIO 中 meshio/instanceio/voxelio/surfio/virtualio 的 CPU 数据 → nvvk::Buffer
 //   → descriptor.cpp 写入描述符集 → 计算着色器
 // 与其他文件的关系：声明见 buffer.h；binding 序号见 descriptor.h；输出缓冲大小检查见
-//   base/outputsize.h；VoxelRTSetting 与 VoxelRad 等结构见 base/structs*.h
-// 约定：占位缓冲只为保证描述符与析构的解引用有效，内容为零值；温度单位 K（待核对）
+//   shared/histream/outputsize.h；VoxelRTSetting 与 VoxelRad 等结构见 shared/histream/structs_cg.h。
+// 占位缓冲保证缺省输入仍能绑定；热参数表为空时采用 305/295 K 的受光和背阴温度。
 // ==========================================================================
 
 //
@@ -20,6 +20,7 @@
 #include "../shared/histream/buffercheck.h"
 #include "../shared/io/engine_environment.h"
 #include "buffer.h"
+#include "solar_light.h"
 #include "../shared/histream/outputsize.h"
 #include "../shared/geometry/voxellimits.h"
 #include "../shared/geometry/proxymesh.h"
@@ -130,7 +131,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), "voxelrt/buffer.cpp:127"));
     cmdGen.submitAndWait(cmdBufWaterSet);
 
-    // 步骤 4：逐体元温度缓冲，初值向阳 305、背阴 295（单位 K，待核对）；
+    // 步骤 4：创建逐体元温度缓冲，向阳面初值 305 K，背阴面 295 K；
     //   带 TRANSFER_SRC，便于回读。
     // tempe
     VkCommandBuffer cmdBufTempe = cmdGen.createCommandBuffer();
@@ -147,7 +148,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     // 步骤 5：逐网格上传顶点/索引缓冲；带 SHADER_DEVICE_ADDRESS 与加速结构构建输入标志，
     //   既供构建 BLAS，也供着色器经设备地址访问。
     // obj models buffer
-    // Proxy-geometry vertex format (control.voxelProxyGeometry / STREAM_ENGINE_VOXEL_PROXY, src/base/proxymesh.h).
+    // 代理几何顶点格式由 control.voxelProxyGeometry 或 STREAM_ENGINE_VOXEL_PROXY 选择，见 shared/geometry/proxymesh.h。
     const int proxyMode = voxelflags::proxyMode(voxellstio->voxelFlags);
     if (stream_engine::environment("STREAM_ENGINE_VOXEL_PROXY_STATS"))
         std::cout << "PROXY_GEOMETRY\tmodel=VoxelRT\tmode=" << proxymesh::modeName(proxyMode) << std::endl;
@@ -276,7 +277,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     ///  geometry properties
     ///--------------------------------------------------------------------
     // 步骤 10：传感器矩阵与光源作为 UNIFORM 缓冲（设备本地 + HOST_COHERENT，
-    //   便于后续更新，待核对），随后上传波长表（为空时占位）。
+    //   允许作为传输目标），随后上传波长表（为空时占位）。
     VkCommandBuffer cmdBufSensor = cmdGen.createCommandBuffer();
     voxellstio->m_pBufferSensor = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufSensor, sizeof(SensorMatrix), &voxellstio->sensor,
                                                                                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxelrt/buffer.cpp:279"));
@@ -284,7 +285,8 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
 
 
     VkCommandBuffer cmdBufLight = cmdGen.createCommandBuffer();
-    voxellstio->m_pBufferLight = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLight, sizeof(LightSet), &voxellstio->light,
+    const auto initialLight = histream::voxelrt::transportLight(voxellstio->light);
+    voxellstio->m_pBufferLight = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufLight, sizeof(LightSet), &initialLight,
                                                                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "voxelrt/buffer.cpp:285"));
     cmdGen.submitAndWait(cmdBufLight);
 
@@ -348,7 +350,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio){
     ///--------------------------------------------------------------------
     /// storage
     // 步骤 14：输出影像缓冲，元素数由 checkedOutputImageElements 按影像尺寸与波段数给出
-    //   （含上限检查，细节见 base/outputsize.h），全零初始化；随后上传 LAD 数组（surfio->lads）。
+    //   （含上限检查，细节见 shared/histream/outputsize.h），全零初始化；随后上传 LAD 数组。
     VkCommandBuffer cmdBufStorage = cmdGen.createCommandBuffer();
     const size_t outputSize = checkedOutputImageElements(voxellstio->m_physicalDevice, voxellstio->imageSize.x, voxellstio->imageSize.y, voxellstio->n_wave);
     std::vector<float> outputImage(outputSize, 0.0);
@@ -473,5 +475,4 @@ void Buffer::destroy(std::shared_ptr<VoxelrtIO> &voxellstio){
 
     //m_rtBuilder.destroy();
 }
-
 

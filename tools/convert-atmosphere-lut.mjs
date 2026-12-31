@@ -18,12 +18,14 @@ import { dirname, resolve } from 'node:path'
 
 const MAGIC = Buffer.from('SMLUT001', 'ascii')
 
+// 在索引和存储前显式舍入到单精度，使轴值采用一致的精度。
 function float32(value) {
   const arr = new Float32Array(1)
   arr[0] = value
   return arr[0]
 }
 
+// 把 CSV 中的分类轴、数值轴和光谱记录整理为按波长连续存储的二进制表。
 export function convertAtmosphereLutCsvToBin(csvPath, binPath) {
   const text = readFileSync(csvPath, 'utf8')
   const modelList = []
@@ -111,6 +113,7 @@ export function convertAtmosphereLutCsvToBin(csvPath, binPath) {
   counts.writeUInt32LE(0, 28) // flags = 0 (dense float32)
   chunks.push(counts)
 
+  // 按 UTF-8 字节数写入小端长度前缀，再追加名称本身。
   const pushStrings = (list) => {
     for (const s of list) {
       const b = Buffer.from(s, 'utf8')
@@ -122,6 +125,7 @@ export function convertAtmosphereLutCsvToBin(csvPath, binPath) {
   pushStrings(modelList)
   pushStrings(aerosolList)
 
+  // 仅追加当前 Float32 视图覆盖的字节区间，避免带入底层缓冲的其他内容。
   const pushFloats = (arr) => {
     const f32 = arr instanceof Float32Array ? arr : new Float32Array(arr)
     chunks.push(Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength))

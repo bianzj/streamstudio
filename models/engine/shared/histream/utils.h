@@ -36,6 +36,7 @@
 // 通用工具函数集合（无状态）。
 namespace Utils {
 
+	// 对正数向上取整到不小于输入的二次幂。
 	template<typename T>
 	// 作用：返回不小于 number 的最小 2 的幂（经 double 计算后截断为 int）。
 	int getNextPow2Number(T number) {
@@ -94,7 +95,7 @@ namespace Utils {
 
 
     // 对象实例位置记录：位置 (x, y, z)、缩放 scale（缺省 1）、旋转 rotation（缺省 0）。
-    // 坐标单位与旋转单位由调用方约定（待核对）。
+    // 坐标与场景尺寸使用相同的长度单位，rotation 以度表示。读取时不转换单位或坐标系。
     struct PositionRecord
     {
         float x{0.0f};
@@ -135,6 +136,7 @@ namespace Utils {
     // 毫秒计时器：print() 以 LOGI 输出 elapsed() 的值（单位按 %5.3f ms 打印）。
     struct MilliTimer : public nvh::Stopwatch
     {
+        // 以毫秒为单位输出本次计时的累计耗时。
         void print() { LOGI(" --> (%5.3f ms)\n", elapsed()); }
     };
 

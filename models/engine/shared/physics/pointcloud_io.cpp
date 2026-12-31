@@ -19,6 +19,7 @@ namespace {
 constexpr double kScale = 0.001;
 }
 
+// 打开二进制点云文件，设置坐标偏移和可选的投影参考。
 LasWriter::LasWriter(const std::filesystem::path& path, const std::array<double, 3>& origin, int epsg,
                      const std::string& systemId, const std::string& errorPrefix)
     : m_path(path), m_systemId(systemId), m_errorPrefix(errorPrefix)
@@ -47,6 +48,7 @@ LasWriter::LasWriter(const std::filesystem::path& path, const std::array<double,
     if (!m_vlr.empty()) m_file.write(m_vlr.data(), static_cast<std::streamsize>(m_vlr.size()));
 }
 
+// 按 LAS 点记录格式量化坐标并累计分类、回波和范围统计。
 void LasWriter::write(const std::vector<LasPoint>& points)
 {
     std::vector<char> buffer;
@@ -80,6 +82,7 @@ void LasWriter::write(const std::vector<LasPoint>& points)
     if (!m_file) throw std::runtime_error(m_errorPrefix + ": failed writing " + pathString(m_path));
 }
 
+// 回到文件起点更新最终头信息，关闭后检查写入是否成功。
 void LasWriter::close()
 {
     m_file.seekp(0);
@@ -88,6 +91,7 @@ void LasWriter::close()
     if (m_file.fail()) throw std::runtime_error(m_errorPrefix + ": failed to finalise " + pathString(m_path));
 }
 
+// 将点数、比例、偏移和包围盒编码为 LAS 文件头。
 void LasWriter::writeHeader()
 {
     std::vector<char> h;
@@ -134,6 +138,7 @@ void LasWriter::writeHeader()
     m_file.write(h.data(), static_cast<std::streamsize>(h.size()));
 }
 
+// 校验影像尺寸与样本数量，将浮点产品写成 TIFF。
 void writeFloatTiff(const std::filesystem::path& path, int width, int height, const std::vector<float>& data)
 {
     if (width <= 0 || height <= 0 || data.size() < static_cast<std::size_t>(width) * static_cast<std::size_t>(height))
@@ -180,6 +185,7 @@ void writeFloatTiff(const std::filesystem::path& path, int width, int height, co
     if (file.fail()) throw std::runtime_error("TIFF: failed writing " + pathString(path));
 }
 
+// 为 JSON 字符串添加引号并转义控制字符与特殊字符。
 std::string jsonString(const std::string& text)
 {
     std::string out = "\"";
@@ -198,6 +204,7 @@ std::string jsonString(const std::string& text)
     return out + "\"";
 }
 
+// 导出 UTF-8 路径文本，供产品清单和错误诊断使用。
 std::string pathString(const std::filesystem::path& p)
 {
     const auto u8 = p.u8string();

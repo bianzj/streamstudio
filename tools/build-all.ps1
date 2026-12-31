@@ -1,11 +1,11 @@
 # ==========================================================================
 # 文件：build-all.ps1
-# 功能：一键完整构建：先构建前端 GUI，再构建 统一的 stream-engine。
+# 功能：先构建前端 GUI，再构建统一的 stream-engine；不执行测试或打包。
 # 主要步骤：
 #   1. 切换到仓库根目录（本脚本所在目录的上一级）
 #   2. 运行 npm run build:gui 构建 Vite 前端
 #   3. 调用同目录的 build-engine.ps1（传入 Debug/Release），并以其退出码作为本脚本退出码
-# 参数：-Configuration Debug|Release（默认 Release）。
+# 参数：-Configuration Debug|Release（默认 Release），仅传给原生引擎构建。
 # 与其他文件：依赖 package.json 的 build:gui 脚本与 tools/build-engine.ps1。
 # ==========================================================================
 
@@ -26,5 +26,6 @@ try {
     & (Join-Path $PSScriptRoot 'build-engine.ps1') -Configuration $Configuration
     exit $LASTEXITCODE
 } finally {
+    # 即使前端或引擎提前退出，也恢复调用方原来的工作目录。
     Pop-Location
 }

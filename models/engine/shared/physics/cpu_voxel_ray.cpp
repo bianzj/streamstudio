@@ -1,3 +1,5 @@
+// CPU 体元射线遍历：在 NanoVDB 索引空间裁剪射线，按需查询首次命中或逐段访问。
+
 #include "cpu_voxel_ray.h"
 
 #include <algorithm>
@@ -9,18 +11,21 @@ namespace {
 
 constexpr double infinity = std::numeric_limits<double>::infinity();
 
+// 恰在边界上且沿负方向前进时，将起点归入即将进入的单元。
 double enteredCell(double point, double direction)
 {
     if (direction < 0 && std::floor(point) == point) point = std::nextafter(point, -infinity);
     return std::floor(point);
 }
 
+// 向下对齐到块起始坐标，负坐标同样按数学意义向下取整。
 std::int64_t blockStart(int coordinate, std::int64_t dimension)
 {
     const std::int64_t remainder = coordinate % dimension;
     return coordinate - remainder - (remainder < 0 ? dimension : 0);
 }
 
+// 先按网格包围盒裁剪参数区间，再按前后次序遍历占据单元并跳过空块。
 template<bool firstHit>
 std::optional<OccupiedVoxelHit> walk(const nanovdb::Int32Grid& grid, const IndexRay& ray,
                                      int ignoredIndex, void* context, SegmentVisitor visit)
@@ -116,12 +121,14 @@ std::optional<OccupiedVoxelHit> walk(const nanovdb::Int32Grid& grid, const Index
 
 } // namespace
 
+// 查找第一个未被忽略的占据体元，未命中时返回空值。
 std::optional<OccupiedVoxelHit> traceOccupiedVoxel(const nanovdb::Int32Grid& grid, const IndexRay& ray,
                                                   int ignoredIndex)
 {
     return walk<true>(grid, ray, ignoredIndex, nullptr, nullptr);
 }
 
+// 仅在提供回调时执行逐段遍历，回调可在不透明表面提前停止。
 void visitVoxelSegments(const nanovdb::Int32Grid& grid, const IndexRay& ray,
                         void* context, SegmentVisitor visit)
 {

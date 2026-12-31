@@ -25,11 +25,13 @@ PROFILE = histream_terrain_parameters()._replace(
 )
 
 
+# 核查局地流场采样所依据的着色器版本。
 @pytest.fixture(scope="module", autouse=True)
 def native_source():
     assert sha256(SHADER.read_bytes()).hexdigest() == SHADER_HASH, f"Recheck the reference against {SHADER}"
 
 
+# 在采样导数测试期间启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
@@ -57,12 +59,14 @@ def _native_local(position, background, grid, profile, height):
     else:
         cell = tuple(np.floor(position / np.maximum(SPACING, 0.001)).astype(int))
 
+        # 逐轴检查索引是否落在流场网格内。
         def valid(index):
             return all(0 <= i < size for i, size in zip(index, grid.kind.shape))
 
         cells = [tuple(i + j for i, j in zip(cell, shift)) for shift in ((0, 0, 0), *FACES)]
         cells = [index for index in cells if valid(index) and grid.kind[index] != 1]
 
+        # 有有效邻点时取均值，否则用默认标量。
         def scalar_at(indices, read, default):
             values = [read(index) for index in indices]
             values = [value for value in values if np.isfinite(value)]
@@ -92,6 +96,7 @@ def _native_local(position, background, grid, profile, height):
     return np.array([air_t, vapor, wind])
 
 
+# 按统一原点和间距构造测试用空气网格。
 def _grid(*, solid=False, invalid_center=False, saturated=False, all_solid=False):
     shape = (3, 3, 3)
     temperature = np.arange(27, dtype=float).reshape(shape) + 282.15
@@ -113,6 +118,7 @@ def _grid(*, solid=False, invalid_center=False, saturated=False, all_solid=False
     return VoxelAirGrid(temperature, vapor, velocity, SPACING, ORIGIN, kind)
 
 
+# 对照原生公式验证局地空气采样值。
 @pytest.mark.parametrize("sparse,grid,profile", [
     ((1, 1, 1), _grid(), PROFILE),
     ((1, 1, 1), _grid(), PROFILE._replace(air_enabled=False)),
@@ -135,6 +141,7 @@ def test_local_air_matches_native_sampling(sparse, grid, profile):
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-7)
 
 
+# 网格采样失败时沿用气象水汽压。
 def test_grid_vapor_override_keeps_weather_when_sampling_fails():
     grid = _grid(all_solid=True)
     actual = sample_local_air(ORIGIN + _native_position((1, 1, 1)), 280.0, 70.0, 1.0,
@@ -142,6 +149,7 @@ def test_grid_vapor_override_keeps_weather_when_sampling_fails():
     assert actual.vapor_pressure == 70.0
 
 
+# 检查显式水汽开关与外部网格、剖面的组合。
 def test_explicit_vapor_switch_preserves_external_grid_and_profile_options():
     grid = _grid()
     position = ORIGIN + _native_position((1, 1, 1))
@@ -153,6 +161,7 @@ def test_explicit_vapor_switch_preserves_external_grid_and_profile_options():
     np.testing.assert_allclose(prescribed.vapor_pressure, expected, rtol=1e-12)
 
 
+# 用中心差分检查局地气象输入的雅可比。
 @pytest.mark.parametrize("sample", ["center", "solid", "fallback", "saturated", "disabled"])
 def test_local_air_gradients_match_centered_differences(sample):
     grid = _grid(solid=sample == "solid", saturated=sample == "saturated")
@@ -162,6 +171,7 @@ def test_local_air_gradients_match_centered_differences(sample):
     # validity/saturation branch switches have kinks at their boundaries.
     point = np.array([*BACKGROUND, HEIGHT, 0.2, 0.3, 0.15, 0.1, -0.2])
 
+    # 在给定地形与网格上提取局地空气向量。
     def evaluate(p):
         temperature, vapor, wind, height, dt, de, *dv = p
         fields = grid._replace(temperature=grid.temperature + dt, vapor_pressure=grid.vapor_pressure + de,
@@ -178,14 +188,17 @@ def test_local_air_gradients_match_centered_differences(sample):
         np.testing.assert_allclose(transform(evaluate)(point), expected, rtol=1e-5, atol=1e-9)
 
 
+# 只在未跨格点边界的区间检查位置导数。
 @pytest.mark.parametrize("sparse", [(1, 1, 1), (8, 1, 1)], ids=["fixed-cell", "terrain-fallback"])
 def test_position_gradient_between_cell_boundaries(sparse):
     grid = _grid()
     relative = _native_position(sparse)
 
+    # 固定背景后对采样位置求导。
     def evaluate(position):
         return jnp.stack(sample_local_air(position, *BACKGROUND, grid=grid, terrain=PROFILE))
 
+    # 按同一三维位置和高度计算原生参照。
     def reference(position):
         return _native_local(position, BACKGROUND, grid, PROFILE, position[1])
 
@@ -196,10 +209,12 @@ def test_position_gradient_between_cell_boundaries(sparse):
         np.testing.assert_allclose(transform(evaluate)(relative + ORIGIN), expected, rtol=1e-5, atol=1e-9)
 
 
+# 无效速度场回退时对速度输入的梯度应为零。
 def test_nonfinite_grid_velocity_falls_back_with_finite_reverse_gradient():
     grid = _grid(invalid_center=True)
     position = ORIGIN + _native_position((1, 1, 1))
 
+    # 只替换速度网格并提取风速。
     def wind(velocity):
         return sample_local_air(position, *BACKGROUND, grid=grid._replace(velocity=velocity)).wind
 

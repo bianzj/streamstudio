@@ -42,6 +42,7 @@ class AtmosphereLUT(NamedTuple):
 _CORNERS = tuple(product((0, 1), repeat=4))
 
 
+# 按绝对值四舍五入再恢复符号，得到大气查找表网格键。
 def _grid_key(value):
     # Native keys round the float32 axis value in thousandths, away from zero at a tie.
     scaled = float(np.float32(value) * np.float32(1000))
@@ -58,6 +59,7 @@ def _load_binary_atmosphere_lut(raw: bytes, model: str, aerosol: str) -> Atmosph
         return None
     offset = 40
 
+    # 从二进制表中顺序解出字符串字段。
     def read_strings(count: int) -> list[str]:
         nonlocal offset
         items = []
@@ -68,6 +70,7 @@ def _load_binary_atmosphere_lut(raw: bytes, model: str, aerosol: str) -> Atmosph
             offset += length
         return items
 
+    # 按表中布局读取浮点数据块。
     def read_floats(count: int) -> np.ndarray:
         nonlocal offset
         arr = np.frombuffer(raw, dtype="<f4", count=count, offset=offset).copy()

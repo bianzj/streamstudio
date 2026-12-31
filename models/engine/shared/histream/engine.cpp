@@ -13,7 +13,7 @@
 // 约定：run() 返回 0 成功、1 失败；FacetEB 返回 exitCode（2 = 已完成但有节点未收敛，结果保留，
 //       服务端据此把状态置为 non_converged）。
 // 环境变量：STREAM_ENGINE_COMPUTE_BACKEND（覆盖计算后端）；input 会设置 STREAM_ENGINE_CPU_THREADS 与
-//       LP_NUM_THREADS（Mesa llvmpipe 的线程数，待核对）。
+//       LP_NUM_THREADS（指定工程或显式线程数时，两者都取 boundThreadCount 返回的线程预算，并非实测线程数）。
 // ==========================================================================
 
 //
@@ -231,6 +231,17 @@ void Engine::input(std::string path, std::string V, std::string outputPath, int 
     if (project) m_pFileio->readJson(*project, m_mode);
     else m_pFileio->readXml({}, m_mode);
     if (m_nativeCpu) {
+        // Native CPU implements traditional transport only. Resolve this
+        // execution preference on the in-memory copy, before capability checks.
+        auto& settings = m_mode == Mode::eRaytracing ? m_pFileio->m_pRaytracingXml->settingxml :
+            m_mode == Mode::eVoxelRT ? m_pFileio->m_pVoxelrtXml->settingxml : m_pFileio->m_pVoxelebXml->settingxml;
+        if (settings.acceleratedRadiationSolver) {
+            settings.acceleratedRadiationSolver = false;
+            const char* reason = "native CPU: radiationSolver accelerated -> traditional";
+            if (!appSetting.retryReason.empty()) appSetting.retryReason += "; ";
+            appSetting.retryReason += reason;
+            std::cerr << "stream-engine: warning: " << reason << '\n';
+        }
         if (m_mode == Mode::eRaytracing) {
             m_pRaytracing = std::make_shared<Raytracing>();
             m_pRaytracingio = std::make_shared<RaytracingIO>();
@@ -367,7 +378,8 @@ int Engine::run() {
             if (m_pFileio->m_pVoxelebXml->fluidxml.enabled) stages["fluid"] = "cpu";
         }
         const ProjectJson::Json execution{{"schemaVersion", 1}, {"solver", solver}, {"backend", "cpu"},
-            {"threads", m_nativeCpuThreads}, {"stages", stages}};
+            {"threads", m_nativeCpuThreads}, {"stages", stages}, {"radiationSolver", "traditional"},
+            {"fallback", appSetting.retryReason}};
         if (m_mode == Mode::eVoxelRT || m_mode == Mode::eVoxelEB) {
             const ProjectJson::Json report{{"requested", appSetting.retryRequested.empty() ? "cpu" : appSetting.retryRequested},
                 {"kind", "cpu"}, {"implementation", "native-cpu"}, {"device", "C++ OpenMP"},

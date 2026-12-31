@@ -8,6 +8,7 @@
 using lidf::lidfGamma;
 using lidf::lidfProjection;
 using std::abs;
+// 为 C++ 路径补齐 GLSL 的平方根倒数运算。
 inline float inversesqrt(float x) { return 1.0f / std::sqrt(x); }
 #else
 #define VL_CANOPY_FN
@@ -119,8 +120,8 @@ float Hotspot_Kuusk(vec3 directioni,vec3 directionj, float pl_from, float pl_to,
 
 
 
-// 作用：经验关系 0.88·(1-exp(-0.7·LAI^0.75))，由叶面积指数 lai 得到一个 0~0.88 的修正系数
-//       （名称提示为“再校正”，具体含义与来源待核对）。
+// 由非负叶面积指数估算冠层再碰撞概率，供体元短波多次散射计算使用。
+// 经验式 0.88·(1−exp(−0.7·LAI^0.75)) 的原始标定出处未注明。
 float calReCor(float lai)
 {
     float reCor = 0.88 * (1 - exp(-0.7 * pow(lai, 0.75)));

@@ -35,6 +35,11 @@ export const FACET_INVERSION_PRIOR = Object.freeze({ default: 2, min: 1.05, max:
 // 三维工程新建 / 缺字段回退值（canonical「地类 / 材料参数」「光照缺省」，与 classes.json、fileio_json.cpp 相同；
 // 2026-12-08 与 unify-3d 代理核对：fileio_json.cpp / facetrtcore.cpp 的缺键回退用同一组值）。
 export const SCENE_FALLBACKS = Object.freeze({
+  // 三维控制项：新建工程、缺字段和标准画质取同一组值（引擎 shared/io/scene_defaults.h）。
+  voxelCollisionOrders: 3,
+  shortwaveScatteringOrders: 2,
+  soilInertiaHistory: 'full',
+  radiationSolver: 'accelerated',
   directFraction: 0.8,
   // 2026-12-09 方法选项（决定 #12）：0.2 只是 diffuseSplit = fixed（备选）时的固定散射比例；缺省直散拆分为 erbs
   //   （逐节点：有实测直散列时用实测，否则 Erbs 1982），见 METHOD_OPTIONS.diffuseSplit。
@@ -48,7 +53,9 @@ export const SCENE_FALLBACKS = Object.freeze({
   soilBrightness: 0.25,        // BSM brightness
   soilLatitude: 25,            // BSM latitude
   soilLongitude: 45,           // BSM longitude
-  soilMoisturePercent: 25,     // BSM / soilSet SMC（%）
+  soilMoistureFraction: 0.25,  // BSM / soilSet SMC，体积含水量 m³/m³
+  drySoilMoisture: 0.10,
+  wetSoilMoisture: 0.35,
   soilResistance: 200,         // 土壤表面阻抗 rss s m⁻¹
   soilConductivity: 1.55,      // W m⁻¹ K⁻¹
   soilSpecificHeat: 1180,      // cs J kg⁻¹ K⁻¹
@@ -61,15 +68,56 @@ export const SCENE_FALLBACKS = Object.freeze({
   darkRespiration: 0.015,      // Rdparam
   tcor: 1,
   waterMixingDepth: 2,         // m
-  wallThickness: 0.5,          // FacetEB 墙体回退 m
+  wallThickness: 0.5,          // 面元、体元均质墙回退 m
   wallConductivity: 1.5,       // W m⁻¹ K⁻¹
   wallDensity: 1000,           // rhos（ρ·cp = 1.0e6 J m⁻³ K⁻¹）
   wallSpecificHeat: 1000,      // cs
-  wallIndoorTemperature: 24,   // ℃（297.15 K）
+  wallIndoorTemperature: 22,   // ℃（295.15 K，建筑供暖）
   // 2026-12-08 公式统一（规范 §1.18）：墙体/船体钢板室内侧换热系数 8 → 7.69 W m⁻² K⁻¹（ISO 6946 Rsi = 0.13 m² K/W，
   // 与引擎 unified_exchange.h kIndoorConvection、facetrtcore.cpp 缺键回退相同）。
   wallIndoorHeatTransferCoefficient: 7.69
 })
+
+// 船体和车辆等材料的舱内边界不跟随建筑供暖设定。显式材料参数优先。
+export const wallIndoorFallback = (type) => type === 'Building' || type === 'building' ? SCENE_FALLBACKS.wallIndoorTemperature : 24
+
+// 已有建筑的缺键值来自引擎，不从新建分层预设补齐。未指定层时保持均质墙。
+export function buildingWallParams(item) {
+  const p = item?.params || {}
+  if (!['Building', 'building'].includes(item?.type) || item.energyModel || p.wallMode !== 'wall') return p
+  const f = SCENE_FALLBACKS
+  return { ...p, thickness: p.thickness ?? f.wallThickness, lambdas: p.lambdas ?? f.wallConductivity,
+    rhos: p.rhos ?? f.wallDensity, cs: p.cs ?? f.wallSpecificHeat, indoorTemperature: p.indoorTemperature ?? f.wallIndoorTemperature,
+    indoorHeatTransferCoefficient: p.indoorHeatTransferCoefficient ?? f.wallIndoorHeatTransferCoefficient }
+}
+
+// 新输入、序列化和物理计算只接受体积分数。旧工程迁移只在项目导入边界执行。
+export function soilVolumeFraction(value, fallback, label = '土壤体积含水量') {
+  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) return fallback
+  const fraction = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN
+  if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) {
+    throw new RangeError(`${label}只接受 0..1 m³/m³ 的体积分数（例如 0.25），请勿填写百分数`)
+  }
+  return fraction
+}
+
+// 按背景的实际绑定取静态状态，不把材质值写入可能由多个对象共用的光谱。
+export function backgroundSoilState(c) {
+  const bg = c.scene?.background
+  const material = bg?.materialName && c.materials?.findLast(m => m.name === bg.materialName)
+  const spectrum = bg?.spectralName && c.spectra?.findLast(s => s.name === bg.spectralName)
+  const isSoil = type => type === 'Soil' || type === 'soil'
+  const soil = material && isSoil(material.type ?? 'Soil') && isSoil(bg.materialType ?? 'Soil') &&
+    !['wood', 'photovoltaic'].includes(material.energyModel) && !['wood', 'photovoltaic'].includes(bg.energyModel)
+    ? material : undefined
+  const materialSMC = soilVolumeFraction(soil?.params?.SMC, undefined, 'Soil SMC')
+  const spectrumSMC = spectrum?.model === 'BSM' ? soilVolumeFraction(spectrum.params?.SMC, undefined, 'BSM SMC') : undefined
+  return {
+    smc: materialSMC ?? spectrumSMC ?? SCENE_FALLBACKS.soilMoistureFraction,
+    saturation: soilVolumeFraction(soil?.params?.Satwater, SCENE_FALLBACKS.saturatedMoisture, 'Satwater'),
+    sourceMaterial: materialSMC === undefined ? undefined : soil
+  }
+}
 
 // 2026-12-08 公式统一（docs/param-audit/formula-spec.md）：同一物理关系在 STREAM / FacetEB / VoxelEB 只有一种做法，
 // 界面的新建缺省、缺字段回退与说明文字取这里的值（与引擎 shared/physics/unified_exchange.h 及各引擎读入缺省一致）。
@@ -135,7 +183,7 @@ export const SOIL_WATER_NUMBERS = Object.freeze({
   rootDepthM: Object.freeze([1.0, 0.001, 100]),
   wiltingPoint: Object.freeze([0.10, 0, 1]),
   fieldCapacity: Object.freeze([0.32, 0, 1]),
-  saturation: Object.freeze([0.43, 0.01, 1]),
+  saturation: Object.freeze([SCENE_FALLBACKS.saturatedMoisture, 0.01, 1]),
   infiltrationMmDay: Object.freeze([100, 0, 1e6]),
   drainageMmDay: Object.freeze([100, 0, 1e6]),
   saturatedConductivityMmDay: Object.freeze([null, 0, 1e6]),
@@ -177,14 +225,27 @@ export function clampAtmosphereValue(key, value) {
   return Math.max(range.min, Math.min(range.max, finite))
 }
 
-// 2026-12-16：Planck 常数（CODATA 2018，与引擎 models/engine/shared/imaging/physics/brightness.h 相同；W m⁻² sr⁻¹ µm⁻¹，λ 用 µm）。
-//   server.mjs 与 tools/run-multiscale-rt.mjs 里各有一份同值字面量，新代码从这里取。
+// 仅在兼容两种单位的波段入口调用一次：正值 ≤ 50 视作 µm，其余按 nm 传递。
+export function bandToNm(value) {
+  const v = Number(value)
+  return v > 0 && v <= 50 ? v * 1000 : v
+}
+
+// 光学上界含 2500 nm；与三维引擎相同，超过边界才按热辐射处理。
+export const OPTICAL_MAX_NM = 2500
+export function isThermalBand(value) {
+  return bandToNm(value) > OPTICAL_MAX_NM
+}
+
+// 成像、反演与三尺度汇总共用的 Planck 常数（CODATA 2018；W m⁻² sr⁻¹ µm⁻¹，λ 用 µm）。
 export const PLANCK_C1 = 1.19104297239718841e8
 export const PLANCK_C2 = 14387.768775039338
+// 由温度（K）和波长（µm）计算单色黑体辐亮度；非正输入返回 NaN。
 export function planckRadiance(temperatureK, wavelengthUm) {
   if (!(temperatureK > 0) || !(wavelengthUm > 0)) return NaN
   return PLANCK_C1 / (wavelengthUm ** 5 * Math.expm1(PLANCK_C2 / (wavelengthUm * temperatureK)))
 }
+// 反解同一波长的亮温（K）；用 log1p 减小小比值下的精度损失。
 export function brightnessTemperature(radiance, wavelengthUm) {
   if (!(radiance > 0) || !(wavelengthUm > 0)) return NaN
   return PLANCK_C2 / (wavelengthUm * Math.log1p(PLANCK_C1 / (radiance * wavelengthUm ** 5)))

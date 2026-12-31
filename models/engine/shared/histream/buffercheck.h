@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+// 检查分配结果，空设备句柄在绑定或拷贝前即抛出异常。
 inline nvvk::Buffer checkedBuffer(nvvk::Buffer buffer, const char* where)
 {
     if (buffer.buffer == VK_NULL_HANDLE)

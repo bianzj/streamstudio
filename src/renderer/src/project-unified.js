@@ -34,7 +34,7 @@
 //
 // 本模块是纯函数，既被浏览器（gui）引用，也被 server.mjs / server/stream 引用，不要引入 fs 或 DOM。
 
-import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, normalizeProjectMode, normalizeMeteoPath, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
+import { createDefaultProject, isProjectFormat, normalizeComputeBackend, normalizeProject, normalizeProjectMode, normalizeMeteoPath, normalizeSoilMoisture, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION } from './project-schema.js'
 import { METHOD_OPTIONS, SCENE_FALLBACKS, SKY_TEMPERATURE, methodDefault } from './param-defaults.js'
 
 // 统一工程格式常量：UNIFIED_FORMAT 为 format 字段取值，IMAGE_FOLDER 为 STREAM 影像子目录名。
@@ -48,17 +48,23 @@ const COMPONENT_KEYS = ['soilSunlit', 'soilShaded', 'leafSunlit', 'leafShaded']
 // 通用小工具：object/array 把非对象/非数组值替换为空对象/空数组；clone 做 JSON 深拷贝；
 //   numeric/text 把 null、空串视为缺失并取 fallback；cleanNumber 保留 6 位小数；trimPath 去首尾空白与引号。
 const object = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {})
+// 非数组输入按空列表处理，已有数组沿用原引用。
 const array = (value) => (Array.isArray(value) ? value : [])
+// 深拷贝可序列化的工程数据，单独保留未定义值。
 const clone = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
+// 将非空输入转换为有限数值；无有效数值时回退。
 const numeric = (value, fallback) => {
   if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) return fallback
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : fallback
 }
+// 空串及空值采用默认文本，保留零值的字符串表示。
 const text = (value, fallback = '') => (value === null || value === undefined || value === '' ? fallback : String(value))
+// 工程数值统一舍入至六位小数后以数值类型保存。
 const cleanNumber = (value, fallback) => Number(numeric(value, fallback).toFixed(6))
 // 经纬度保留 9 位小数（约 0.1 mm）；原先与其他量一样截到 6 位（约 0.1 m），每次保存都会改动用户输入（2026-12-05）。
 const cleanCoordinate = (value, fallback) => Number(numeric(value, fallback).toFixed(9))
+// 移除路径两端空白及外层双引号，不改写目录分隔符。
 const trimPath = (value) => String(value ?? '').trim().replace(/^"|"$/g, '')
 // 2026-12-09 方法选项（决定 #12）：天空 / 光照节的直散拆分：新键 diffuseSplit，旧键 diffuseFractionMode（fixed | erbs）为别名，
 //   都缺时取 fallback（缺省 erbs）。
@@ -78,12 +84,14 @@ const TOP_LEVEL_KNOWN = new Set(['format', 'schemaVersion', 'name', 'description
 const SCENE_ENGINE_KNOWN = new Set(['enabled', 'mode', 'scene', 'sensor', 'control', 'meteo', 'fluid', 'objects',
   'spectra', 'canopies', 'thermals', 'materials'])
 const CONFIGURATION_KNOWN = new Set([...SCENE_ENGINE_KNOWN, 'outDir', 'light', 'atmosphere'])
+// 克隆未被当前转换规则接管的字段，避免往返编辑丢失扩展信息。
 const extraKeys = (value, known) => Object.fromEntries(Object.entries(object(value)).filter(([key]) => !known.has(key)).map(([key, item]) => [key, clone(item)]))
 
 // 判断对象是否为统一工程（format === UNIFIED_FORMAT）。
 export const isUnifiedProject = (value) =>
   Boolean(value) && typeof value === 'object' && !Array.isArray(value) && value.format === UNIFIED_FORMAT
 
+// 拒绝高于本工作台支持版本的统一工程，防止按旧结构改写。
 export function validateUnifiedVersion(value) {
   if (isUnifiedProject(value) && Number(value.schemaVersion) > UNIFIED_SCHEMA_VERSION)
     throw new Error(`工程版本 ${value.schemaVersion} 高于当前支持的 ${UNIFIED_SCHEMA_VERSION}，请使用更新版本的 Stream Studio 打开`)
@@ -255,7 +263,8 @@ export function normalizeUnified(value = {}) {
 // 作用：把输入的 三维场景 引擎段合并到缺省上；非法 mode 回退缺省，spectra/canopies/thermals/materials
 //   整个数组替换（输入不是数组时取缺省），其余各节浅合并。
 function mergeSceneEngine(base, source) {
-  const input = clone(object(source))
+  // 保留非有限数的原值交给含水量校验；JSON 往返会先把它们抹成 null。
+  const input = typeof structuredClone === 'function' ? structuredClone(object(source)) : clone(object(source))
   const next = { ...base, ...input }
   next.enabled = input.enabled === undefined ? base.enabled : Boolean(input.enabled)
   // 2026-12-15：协议标准名 / 别名先归一为 e* 形式再判断（normalizeProjectMode，只此一份实现），不再静默回落。
@@ -273,7 +282,8 @@ function mergeSceneEngine(base, source) {
   for (const key of ['spectra', 'canopies', 'thermals', 'materials']) {
     next[key] = Array.isArray(input[key]) ? input[key] : base[key]
   }
-  return next
+  // 在此处处理未标记的旧统一工程，避免仅编辑像元端就把三维百分数原样保存回去。
+  return normalizeSoilMoisture(next)
 }
 
 // 作用：把输入的 STREAM 引擎段合并到缺省上；enabled 缺省为 false；temperature 下三个子对象各自合并。
@@ -492,7 +502,9 @@ const hasValue = (field) => {
   const source = object(field)
   return source.value !== undefined && source.value !== null && String(source.value).trim() !== ''
 }
+// 去掉路径空白和引号后判断是否有栅格文件绑定。
 const hasFile = (field) => Boolean(trimPath(object(field).file))
+// 提取字段中的常量数值，无有效常量时用调用方提供的缺省值。
 const fieldValue = (field, fallback) => (hasValue(field) ? numeric(object(field).value, fallback) : fallback)
 
 // 统一工程里的 STREAM 段：scene 去掉已经提升到共享层的字段。
@@ -633,6 +645,7 @@ export function streamProjectToUnified(legacyScene, previous = {}) {
   return project
 }
 
+// 以现有统一工程为基底合入影像编辑结果，保留另一工作台的数据。
 export const applyStreamToUnified = (unified, legacyScene) => streamProjectToUnified(legacyScene, unified)
 
 // 步骤：1) 规范化统一工程；2) 共享层的 DEM、经纬度、观测角、过境时刻、时区写回 scene；
@@ -643,6 +656,7 @@ export function unifiedToStreamScene(unified) {
   const shared = project.shared
   const engine = project.engines.stream
   const sharedDem = shared.location.dem.file ? { file: shared.location.dem.file, ...(shared.location.dem.band ? { band: shared.location.dem.band } : {}) } : {}
+  // 规范化栅格路径与波段，缺省波段0不显式写出。
   const rasterField = (field) => {
     const next = { ...field, file: trimPath(field.file) }
     const band = numeric(field.band, 0)

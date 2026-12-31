@@ -28,6 +28,7 @@ export function openFileReader(path) {
     return {
       size,
       mtimeMs: info.mtimeMs,
+      // 校验偏移与长度后按需读取文件片段。
       read(offset, length) {
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > size)
           throw new Error('TIFF 字段或图像数据越界')
@@ -40,6 +41,7 @@ export function openFileReader(path) {
         }
         return buffer
       },
+      // 只在首次关闭时释放文件描述符。
       close() { if (!closed) { closed = true; closeSync(fd) } }
     }
   } catch (error) {
@@ -102,8 +104,11 @@ export function readTiffDirectory(reader, { tags: wanted = null, maxFieldBytes =
   const order = head.toString('ascii', 0, 2)
   if (order !== 'II' && order !== 'MM') throw new Error('不是有效的 TIFF 文件')
   const littleEndian = order === 'II'
+  // 按 TIFF 字节序解析无符号短整数。
   const u16 = (buffer, offset) => littleEndian ? buffer.readUInt16LE(offset) : buffer.readUInt16BE(offset)
+  // 按 TIFF 字节序解析无符号长整数。
   const u32 = (buffer, offset) => littleEndian ? buffer.readUInt32LE(offset) : buffer.readUInt32BE(offset)
+  // 读取 BigTIFF 的无符号 64 位值并检查数值表示范围。
   const u64 = (buffer, offset) => {
     const value = littleEndian ? buffer.readBigUInt64LE(offset) : buffer.readBigUInt64BE(offset)
     if (value > MAX_SAFE) throw new Error('BigTIFF 偏移或计数超过 2^53，无法读取')

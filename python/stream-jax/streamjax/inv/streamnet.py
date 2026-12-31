@@ -42,10 +42,12 @@ def _conv(x, weights, name, dilation=1):
                                     dimension_numbers=("NCHW", "OIHW", "NCHW")) + weights[name + ".bias"][:, None, None]
 
 
+# 按训练权重的存储方向做仿射投影。
 def _linear(x, weights, name):
     return x @ weights[name + ".weight"].T + weights[name + ".bias"]
 
 
+# 将归一化特征恢复原形状，再按通道应用缩放和平移。
 def _norm(x, weights, name, groups):
     grouped = x.reshape(x.shape[0], groups, -1)
     center = grouped - grouped.mean(axis=-1, keepdims=True)
@@ -66,6 +68,7 @@ def _attention(x, weights, name):
     if min(x.shape[-2:]) <= radius:
         raise ValueError("local attention needs scene dimensions larger than its reflection radius")
 
+    # 把滑动窗口展开为独立的邻域样本轴。
     def patches(tensor):
         padded = jnp.pad(tensor, ((0, 0), (0, 0), (radius, radius), (radius, radius)), mode="reflect")
         result = lax.conv_general_dilated_patches(padded, (window, window), (1, 1), "VALID",
@@ -78,6 +81,7 @@ def _attention(x, weights, name):
     return x + weights[name + ".layer_scale"] * _conv(aggregate, weights, name + ".project")
 
 
+# 计算单个成员的残差图并加上偏置。
 def _member(weights, spatial, weather):
     gelu = lambda a: jax.nn.gelu(a, approximate=False)
     x = _conv(spatial, weights, "stem")
@@ -109,6 +113,7 @@ class StreamNet:
         features, weather = (jnp.asarray(value, dtype=jnp.float32) for value in (features, weather))
         if features.ndim != 4 or features.shape[1] != 15 or weather.shape != (features.shape[0], 7):
             raise ValueError("expected spatial [N,15,H,W] and weather [N,7]")
+        # 非有限输入先用均值补齐，标准化后对应零。
         def standardize(x, group):
             mu, sd = self.scaler[group+"_mean"], self.scaler[group+"_std"]
             return (jnp.where(jnp.isfinite(x), x, mu) - mu) / sd

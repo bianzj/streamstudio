@@ -17,6 +17,7 @@ void ForcingReport::warn(const std::string& text)
     if (std::find(warnings.begin(), warnings.end(), text) == warnings.end()) warnings.push_back(text);
 }
 
+// 独立于警告列表去重普通消息，保留首次出现的顺序。
 void ForcingReport::info(const std::string& text)
 {
     if (std::find(infos.begin(), infos.end(), text) == infos.end()) infos.push_back(text);

@@ -41,7 +41,9 @@ inline void message(const char* level, const std::string& text)
     if (!printed.insert(std::string(level) + text).second) return;
     std::cerr << "stream-engine: " << level << ": " << text << '\n';
 }
+// 以警告级别报告无效选项或兼容回退。
 inline void warn(const std::string& text) { message("warning", text); }
+// 记录正常的选项转换说明，与异常回退区分。
 inline void note(const std::string& text) { message("note", text); }
 
 // object[key] 存在且非 null。
@@ -108,6 +110,7 @@ struct HeatRoughness {
     ue::HeatRoughnessMethod method = ue::HeatRoughnessMethod::formula;
     double kb = 0.0;
 };
+// 读取热粗糙度方案及常量 kB⁻¹ 等相关控制项。
 inline HeatRoughness heatRoughness(const Json& control)
 {
     HeatRoughness out;
@@ -176,6 +179,7 @@ inline ue::SoilResistanceMethod soilResistance(const Json& params)
     return resolve<ue::SoilResistanceMethod>({{&params, "soilResistanceMethod", "params.soilResistanceMethod", false},
                                               {&params, "rssMethod", "params.rssMethod", true}}).value;
 }
+// 解析土壤热参数方案，兼容旧材质字段 thermalMethod。
 inline ue::SoilThermalMethod soilThermal(const Json& params)
 {
     return resolve<ue::SoilThermalMethod>({{&params, "soilThermalMethod", "params.soilThermalMethod", false},
@@ -207,6 +211,7 @@ inline ue::DiffuseSplit diffuseSplit(const Json& light)
 // 2026-12-10（用户决定）：Hapke 土壤发射率 CPU 与 GPU 做成一个——GPU 改用 CPU 的半球锚定后，
 // 缺省强度 1.0 与 STREAM 成像完全一致（原 0.5 是为弥补两侧公式不等价）。
 inline constexpr float kDefaultAngularEffectStrength = 1.0f;
+// 从背景配置解析发射率模型，兼容旧异质性开关。
 inline ue::SoilEmissivityModel soilEmissivity(const Json& background)
 {
     const auto model = resolve<ue::SoilEmissivityModel>({{&background, "soilEmissivityModel", "scene.background.soilEmissivityModel", false}});
@@ -222,6 +227,7 @@ inline ue::SoilEmissivityModel soilEmissivity(const Json& background)
     }
     return model.value;
 }
+// 读取背景角度效应强度，供方向性发射率计算使用。
 inline float angularEffectStrength(const Json& background)
 {
     if (soilEmissivity(background) != ue::SoilEmissivityModel::hapke) return 0.0f;

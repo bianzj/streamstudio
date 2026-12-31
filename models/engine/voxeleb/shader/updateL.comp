@@ -1,8 +1,8 @@
 // ==========================================================================
 // 文件：updateL.comp
-// 状态：已弃用——不在当前计算流程中。src/voxeleb/pipeline.cpp 仍会创建 VoxelEBStage::updateL 的管线
-//       （加载本 SPV），但 src 中没有任何 submit(VoxelEBStage::updateL, ...) 调用（2026-11-25 核实），
-//       该着色器从未被分派执行；VoxelEB 的稳定度修正改走 budget.comp 的 ebState 累加 + 主机端 MOST 迭代
+// 状态：当前能量平衡不派发此阶段。voxeleb/pipeline.cpp 仍创建 VoxelEBStage::updateL 管线，
+//       但 command.cpp 仅在阶段计时名称表保留 updateL，未提交此阶段；
+//       VoxelEB 的稳定度修正改走 budget.comp 的 ebState 累加 + 主机端 MOST 迭代
 //       （见 command.cpp、aeresist.comp 的 *_most 变体），中性变体直接使用 XML 给定的 L。
 // 功能：按水平柱（x,z）计算 Monin–Obukhov 长度 L 的旧版实现：用柱内各体元的平均显热通量 H 和摩擦速度
 //       ustar 估算 L = -ρ·cp·ustar³·T / (κ·g·H)。注意：写回 aeroConds[].L 的语句已被注释掉，

@@ -1,3 +1,5 @@
+// 将以日表示的观测时刻换成 TIFF 命名所用的年积日和日内分钟。
+
 #pragma once
 
 #include <algorithm>

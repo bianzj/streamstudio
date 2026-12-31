@@ -25,6 +25,7 @@
 class Buffer {
 
 public:
+    // 构造时不分配显存；设备缓冲由 createBuffer 显式创建。
     Buffer(){}
     // 创建全部缓冲；注意 buffer.cpp 中成功路径当前返回 false（见该处说明）。
     bool createBuffer(std::shared_ptr<VoxelrtIO> &voxellstio);

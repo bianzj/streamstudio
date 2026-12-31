@@ -37,6 +37,7 @@ def blank(value: Any) -> bool:
     return isinstance(value, float) and math.isnan(value)
 
 
+# 将方法配置警告定位到上层调用点。
 def _warn(message: str) -> None:
     warnings.warn(message, UserWarning, stacklevel=3)
 
@@ -113,6 +114,7 @@ def heat_roughness(method_value: Any = None, kb: Any = None, *, class_constant: 
     return name, clipped
 
 
+# 仅接受有限正数，其他值交由调用方回退。
 def _positive(value: Any) -> float | None:
     try:
         number = float(value)

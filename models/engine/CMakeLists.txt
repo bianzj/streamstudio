@@ -1,3 +1,5 @@
+# 原生引擎的构建入口：先声明共享库和运行依赖，再组合像元与三维求解器。
+# 启用三维时由 histream 子目录创建可执行文件，否则只链接像元库。
 cmake_minimum_required(VERSION 3.20)
 project(StreamStudioNativeEngine LANGUAGES C CXX)
 
@@ -5,6 +7,7 @@ set(ENGINE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(BASE_DIRECTORY "${ENGINE_SOURCE_DIR}/.." CACHE PATH "Directory containing nvpro_core")
 set(OUTPUT_PATH "${ENGINE_SOURCE_DIR}/../bin_x64" CACHE PATH "Native engine runtime output root")
 
+# 新选项未设置时才沿用旧缓存值；两者都未提供时使用 default。
 function(engine_option name previous help default)
     if (NOT DEFINED ${name} AND DEFINED ${previous})
         set(${name} "${${previous}}" CACHE BOOL "${help}")
@@ -40,6 +43,7 @@ if (MSVC)
     target_compile_options(engine_project PRIVATE /utf-8)
 endif ()
 
+# 按构建配置选择 vcpkg 运行库；有 PROJ 数据时一并部署供像元入口定位。
 add_custom_target(engine_runtime_dependencies)
 if (WIN32 AND DEFINED VCPKG_INSTALLED_DIR)
     set(engine_triplet x64-windows)

@@ -13,7 +13,7 @@
 // 数据流：FileIO::readXml（路径为空）→ XmlExamples::xxx() → *Xml 结构 → 引擎各模式读取。
 // 与其他文件的关系：structs.h / structs_cg.h 定义 *Xml 与 SoilSet/LeafBio/WaterSet 等结构；
 //   fileio.h 持有 XmlExamples 成员；defined/meteo.txt、Esky_.dat、Esun_.dat 来自 histream 根目录。
-// 约定：最小示例统一为场景 8 m × 8 m × 4 m、体元 1 m、太阳角 {30, 135}（{天顶, 方位}，单位待核对，推测为度）、
+// 约定：最小示例的场景尺寸为 8 m × 8 m × 4 m，水平和垂直步长均为 1 m，太阳天顶角 30°、方位角 135°，
 //   直射/散射比例 0.8/0.2、天空温度 250 K、太阳温度 6000 K；波段 10500 nm（热红外）；
 //   ThermalXml 的两个温度依次为受光/阴影温度（K）。
 // ==========================================================================
@@ -72,7 +72,7 @@ public:
         example.settingxml.maxDepth = 4;
         example.settingxml.theGPU = 0;
 
-        // 步骤 2：光源（太阳角 {天顶, 方位}（单位待核对，推测为度），直射 0.8 / 散射 0.2）与传感器（16×16，平行投影，
+        // 步骤 2：光源（太阳天顶角 30°、方位角 135°，直射 0.8 / 散射 0.2）与传感器（16×16，平行投影，
         //   单视角天顶 0°，10500 nm，输出温度）。
         example.lightxml.name = "Solar";
         example.lightxml.solarAngle = {30.0f, 135.0f};

@@ -28,6 +28,7 @@ ENGINE = pathlib.Path('C:/work/streamstudio/models/bin_x64/Release/stream-engine
 def dump(p, v):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(v, ensure_ascii=False, indent=2), encoding='utf8')
+# 按文件原始字节计算 SHA-256，供案例输入与输出溯源。
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 # 作用：把三角形列表写成单对象 OBJ（每个三角形独立 3 个顶点，无共享顶点）。
 # 输入：triangles 为 [[(x,y,z) x3], ...]，设计坐标（东, 北, 上），单位 m。
@@ -66,7 +67,7 @@ def prepare():
     # 步骤 3：理想化 49 时次（两天加 1 个端点，1 h 间隔）气象；DOY 从 179 起。
     # 短波：日出 6 时、日落 18 时的正弦（峰值 850 W m-2，夜间 0）；气温：23 ± 7 ℃，14 时最高；
     # 水汽压 ea 取相对湿度 65% 与 Magnus 型饱和水汽压（hPa）；其余为常数（气压 1000、风速 2.5、
-    # 长波 350）。各列顺序与单位以 meteorology 读入规则为准（待核对）。
+    # 长波 350）。FileIO::readMeteo 依次读小数年积日、气温（°C）、水汽压及气压（hPa）、风速（m/s）、下行短波及长波（W/m²）。
     rows=[]
     for i in range(49):
         h=i%24; sw=max(0,850*math.sin(math.pi*(h-6)/12)); t=23+7*math.cos(2*math.pi*(h-14)/24)
@@ -91,7 +92,7 @@ def prepare():
             s.update(reflectance='0.08,0.08,0.08',transmittance='0,0,0',refTir=.1,tauTir=0)
             s['specular']['enabled']=False
     c['materials']=[m for m in c['materials'] if m['name'] in ['pv_panel','soilset','leaf']]
-    # 草叶材料：优先沿用模板里的 Vegetation 材料，没有则用缺省光合/气孔参数新建（待核对参数含义）。
+    # 先复用筛选后保留的 Vegetation 材质；缺失时用最大羧化速率 Vcmax、气孔模型斜率 m 和截距 BallBerry、单位面积热容新建。
     leaf=next((m for m in c['materials'] if m['type']=='Vegetation'),None)
     if leaf is None:
         leaf={'name':'grass','type':'Vegetation','params':{'Vcmax':60,'m':8,'BallBerry':.01,'heatCapacityPerArea':1000}};c['materials'].append(leaf)

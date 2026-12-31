@@ -1,3 +1,4 @@
+// 共享叶光学的原生参照，供阔叶和针叶模型逐波长对照。
 #include "leaf_optics.h"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <string>
 #include <vector>
 
+// 按模型读取参数，每行输出同一采样波长的反射率和透射率。
 int main(int argc, char** argv)
 {
     if (argc != 3)

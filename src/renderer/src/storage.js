@@ -4,7 +4,7 @@
 // 主要模块：
 //   1. desktop 句柄：来自 desktop/preload.cjs 暴露的 window.streamStudioSettings
 //   2. appStorage.getItem/setItem/removeItem：桌面版走主进程设置，网页版走 localStorage
-// 数据流：调用方（如 web-api.js 的 chooseExecutable）→ appStorage → 主进程设置文件 / localStorage
+// 数据流：调用方（如 web-api.js 的 saveExecutable）→ appStorage → 主进程设置文件 / localStorage
 // 注意：桌面版首次读到未记录的键时，会把 localStorage 中的旧值迁移到桌面设置；
 //       setItem 失败只告警并返回 false，不抛异常
 // ==========================================================================
@@ -20,6 +20,7 @@ const LEGACY_SETTINGS = {
 
 // 模块：appStorage（键值存取）。getItem 返回字符串或 null；setItem 返回是否写入成功。
 export const appStorage = {
+  // 先读当前键；未知时尝试迁移旧键，桌面已知的删除标记优先于浏览器副本。
   getItem(key) {
     const legacy = LEGACY_SETTINGS[key]
     if (!desktop) {
@@ -45,6 +46,7 @@ export const appStorage = {
     if (previous !== null) desktop.setItem(key, previous)
     return previous
   },
+  // 桌面通过设置桥写入；浏览器写入成功后清理对应旧键，异常返回false。
   setItem(key, value) {
     try {
       if (desktop) desktop.setItem(key, value)
@@ -58,6 +60,7 @@ export const appStorage = {
       return false
     }
   },
+  // 桌面交由主进程处理；浏览器同时移除新旧键以免下次迁回。
   removeItem(key) {
     if (desktop) desktop.removeItem(key)
     else {

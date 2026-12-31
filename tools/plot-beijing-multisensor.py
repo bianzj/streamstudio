@@ -89,6 +89,7 @@ def setup_fonts() -> None:
 # 作用：按数据源读取栅格并缓存。reference 用精简参考结果，run 用 run_all.mjs 的完整输出。
 # 输出：optical(sid)/thermal(sid) → {波段名: (中心波长, 数组)}；components()/fluxes()/lst(sid) 等。
 class Data:
+    # 选择参考数据或实际运行目录，读取传感器配置和空间网格尺寸。
     def __init__(self, source: str, run_dir: Path, table_dir: Path):
         self.source = source
         self.run_dir = run_dir
@@ -118,19 +119,23 @@ class Data:
             self.cache[key] = out
         return self.cache[key]
 
+    # 按数据来源定位传感器反射率文件，返回逐波段光学数据。
     def optical(self, sid: str) -> dict:
         path = CASE / "reference" / f"{sid}_optical.tif" if self.source == "reference" else self.run_dir / sid / "optical_reflectance.tif"
         return self._bands(path, False)
 
+    # 读取指定传感器的热红外亮温，不与发射率校正后的地表温度混用。
     def thermal(self, sid: str) -> dict:
         path = CASE / "reference" / f"{sid}_tir_bt.tif" if self.source == "reference" else self.run_dir / sid / "tir_brightness_temperature.tif"
         return self._bands(path, True)
 
+    # 按文件内波段名称索引母工程的各组分温度。
     def components(self) -> dict:
         path = CASE / "reference" / "components.tif" if self.source == "reference" else self.run_dir / "parent" / "components.tif"
         names, _, arr, _, _ = raster_tools.read_bands(str(path))
         return {n: arr[i] for i, n in enumerate(names)}
 
+    # 仅从实际运行结果读取 Rn、H、LE、G 四层能量通量，缺失时返回 None。
     def fluxes(self):
         path = self.run_dir / "parent" / "eb_fluxes.tif"
         if self.source != "run" or not path.exists():
@@ -138,18 +143,22 @@ class Data:
         _, _, arr, _, _ = raster_tools.read_bands(str(path))
         return {"Rn": arr[0], "H": arr[1], "LE": arr[2], "G": arr[3]}
 
+    # 仅从实际运行结果加载传感器地表温度，无文件时返回 None。
     def lst(self, sid: str):
         path = self.run_dir / sid / "tir_surface_temperature.tif"
         if self.source != "run" or not path.exists():
             return None
         return self._bands(path, True)
 
+    # 读取案例输入栅格的第一个波段。
     def input_raster(self, name: str) -> np.ndarray:
         return raster_tools.read_bands(str(CASE / "inputs" / name))[2][0]
 
+    # 由像元尺寸和行列数计算以千米表示、从零起算的绘图范围。
     def extent_km(self):
         return [0, self.width * abs(self.geo[1]) / 1000.0, 0, self.height * abs(self.geo[5]) / 1000.0]
 
+    # 按传感器与热波段查找半高全宽，未配置时返回 None。
     def thermal_fwhm(self, sid: str, band: str):
         for s in self.sensors:
             if s["id"] == sid:
@@ -418,6 +427,7 @@ ANALYSIS_CLASSES = (1, 4, 10, 11, 12, 13)  # 像元数 ≥100 的非水体地类
 ANGLE_RUNS = {"hot32": "angles_tirs_b10_vza32_back", "b55": "angles_tirs_b10_vza55_back", "f55": "angles_tirs_b10_vza55_fwd"}
 
 
+# 读取或构建按地类划分的统计结果，供图表和报告共用。
 def class_analysis(data: Data) -> dict:
     path = data.table_dir / "class_analysis.json"
     if data.source != "run":
@@ -592,6 +602,7 @@ def fig_aggregation(data: Data, out_dir: Path) -> Path:
     rows = read_csv(data.results_dir / "aggregation.csv")
     pick = [("landsat89", "B10"), ("landsat89", "B4"), ("landsat89", "B5"), ("landsat89", "NDVI(B4,B5)")]
     labels = ["Landsat B10", "Landsat B4", "Landsat B5", "Landsat NDVI"]
+    # 按传感器与波段匹配指定比例列，无对应行则返回 NaN。
     def frac(sid, band, col):
         for r in rows:
             if r["sensor"] == sid and r["band"] == band:
@@ -649,6 +660,7 @@ def generate_figures(source: str = "reference", run_dir: Path = DEFAULT_RUN, out
     return figures
 
 
+# 解析数据来源、运行目录与输出位置，启动全套案例图生成。
 def main() -> None:
     parser = argparse.ArgumentParser(description="生成北京多传感器案例配图")
     parser.add_argument("--source", choices=("reference", "run"), default="reference")

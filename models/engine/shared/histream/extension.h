@@ -42,12 +42,15 @@ struct ExtensionMode {
 // 扩展注册表：add 追加模式（不检查重名），find 返回第一个同名模式，modes 返回全部。
 class ExtensionRegistry {
 public:
+    // 将模式描述移入注册表，保留注册顺序。
     void add(ExtensionMode mode) { modes_.push_back(std::move(mode)); }
+    // 按名称返回第一个匹配模式；未注册时返回空指针。
     const ExtensionMode* find(const std::string& name) const {
         for (const auto& mode : modes_)
             if (mode.name == name) return &mode;
         return nullptr;
     }
+    // 按注册顺序提供模式表的只读视图。
     const std::vector<ExtensionMode>& modes() const { return modes_; }
 
 private:

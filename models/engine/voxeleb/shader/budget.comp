@@ -45,23 +45,26 @@
 #include "../parameters.h"
 #include "../global.glsl"
 #include "../functions.glsl"
+#include "../physical_budget.h"
 #include "../nanovdb_info.glsl"
 #include "fluid_coupling.glsl"
 #define WALL_SLOPE_ONLY
 #include "building_wall.glsl"
 
 // 光谱材质表中的下标约定：每种材质占 NUM_BAND(2002) 个条目，NUM_VNIR(2001) 为热红外之前
-// 最后一个条目的偏移，这里借它读取热红外波段的 reflectance/transmittance 以求发射率（待核对）。
+// 最后一个条目的偏移，热红外发射率由该行的反射率与透射率推得。
 #define NUM_VNIR 2001 
 #define NUM_BAND 2002
 
 layout(local_size_x = GROUP_SIZEX) in;
 
+// 检查能量迭代中间量，拒绝 NaN 和正负无穷。
 bool finiteValue(float value)
 {
     return !isnan(value) && !isinf(value);
 }
 
+// 表温必须落在共享开尔文温度阈值的闭区间内。
 bool validSurfaceTemperature(float value)
 {
     return value >= TMIN_THRESHOLD && value <= TMAX_THRESHOLD;
@@ -131,16 +134,15 @@ void main()
     bool validShaded = validSurfaceTemperature(TshadedOld);
     // Ta 为体元局部气温（°C）。船体吃水线以下的建筑体元改用水温作为交换温度，
     // 且不叠加自由对流（exchangeType 置 TYPE_NULL），与 evapo.comp 保持一致。
-    float Ta = localAirTemperatureC(bufferId);
+    bool sampledAir;
+    float Ta = localAirTemperatureC(bufferId, sampledAir);
     // City surfaces (aeresist.comp urbanSurface): 1 road, 2 wall, 3 roof, 4 street-tree leaves and
     // ground under street trees, whose sensible-heat reference is the canyon air (as in evapo.comp).
     const int urbanSurface = voxelRaas[bufferId].urbanSurface;
     // Ship hull below its waterline: water-side exchange against the scene
     // water temperature, no free-convection add-on (see evapo.comp).
     const bool shipWet = typeId == TYPE_BUILDING && shipSubmerged(bufferId, bioId);
-    const float TaH = shipWet ? shipWaterTemperatureC(Ta)
-        : ((urbanSurface == 2 || urbanSurface == 4) && fluidParameters.urbanExchange.x > 0.5
-            ? fluidParameters.urbanExchange.w - 273.15 : Ta);
+    const float TaH = shipWet ? shipWaterTemperatureC(Ta) : sensibleReferenceC(urbanSurface, Ta, sampledAir);
     // 步骤 4：上一轮温度若为 NaN/Inf 或超出 [TMIN, TMAX] 阈值（如首轮未初始化），
     // 回退到气温 +2 K（阳）/ +1 K（阴）作为起点，防止异常值传入迭代。
     float referenceK = finiteValue(Ta) ? Ta + 273.15 : 273.15;
@@ -408,12 +410,10 @@ void main()
     { 
         // Sensible and latent exchange also occur on both leaf faces.  Soil
         // storage is not part of the leaf energy balance.
-        diffSunlitRad = netSunlitRad - 2.0 *
-            (voxelHeatFlux[bufferId].LEsunlit +
-             voxelHeatFlux[bufferId].Hsunlit);
-        diffShadedRad = netShadedRad - 2.0 *
-            (voxelHeatFlux[bufferId].LEshaded +
-             voxelHeatFlux[bufferId].Hshaded);
+        diffSunlitRad = streamBudgetResidual(netSunlitRad, 2.0 * voxelHeatFlux[bufferId].Hsunlit,
+            2.0 * voxelHeatFlux[bufferId].LEsunlit, 0.0, 0.0, 0.0);
+        diffShadedRad = streamBudgetResidual(netShadedRad, 2.0 * voxelHeatFlux[bufferId].Hshaded,
+            2.0 * voxelHeatFlux[bufferId].LEshaded, 0.0, 0.0, 0.0);
         float denominatorSunlit = 8.0 * emis * SIGMASB *
             pow(TsunlitOld, 3.0) + 2.0 * sensibleDerivative +
             2.0 * latentDerivativeSunlit;
@@ -434,7 +434,7 @@ void main()
                             voxelHeatFlux[bufferId].LEsunlit, sunlitFraction);
         float Qwater = mix(Gshaded, Gsunlit, sunlitFraction);
         // Open-water balance: Rn = H + LE + Qw.
-        float waterResidual = netWaterRad - Hwater - LEwater - Qwater;
+        float waterResidual = streamBudgetResidual(netWaterRad, Hwater, LEwater, Qwater, 0.0, 0.0);
         float storageRate = max(
             waterSets[bioId].heatCapacity * max(waterSets[bioId].mixingDepth, 0.01)
             / max(ubom.meteo.dtime, 1.0), 1.0);
@@ -451,13 +451,10 @@ void main()
         diffShadedRad = waterResidual;
     }else if(typeId == TYPE_SOIL || typeId == TYPE_BUILDING)
     {
-        diffSunlitRad = netSunlitRad - (voxelHeatFlux[bufferId].LEsunlit + Gsunlit + voxelHeatFlux[bufferId].Hsunlit);
-        diffShadedRad = netShadedRad - (voxelHeatFlux[bufferId].LEshaded + Gshaded + voxelHeatFlux[bufferId].Hshaded);
-        if(shipInternalSource != 0.0)
-        {
-            diffSunlitRad += shipInternalSource;
-            diffShadedRad += shipInternalSource;
-        }
+        diffSunlitRad = streamBudgetResidual(netSunlitRad, voxelHeatFlux[bufferId].Hsunlit,
+            voxelHeatFlux[bufferId].LEsunlit, Gsunlit, shipInternalSource, 0.0);
+        diffShadedRad = streamBudgetResidual(netShadedRad, voxelHeatFlux[bufferId].Hshaded,
+            voxelHeatFlux[bufferId].LEshaded, Gshaded, shipInternalSource, 0.0);
         float denominatorSunlit = radiativeScale * 4.0 * emis * SIGMASB *
             pow(TsunlitOld, 3.0) + sensibleDerivativeSunlit +
             latentDerivativeSunlit + storageDerivative;
@@ -561,7 +558,7 @@ void main()
         float g = urbanSurface == 1 ? (enhancedFlow() ? (RHOA * CP) / raa : fluidParameters.urbanExchange.y)
             : voxelDoe2Coefficient(bufferId, bioId,
                                    fluidParameters.grid.w != 0 ? max(-raaEncoded, UE_MIN_WIND) : fluidParameters.urbanWinds.x,
-                                   surfaceTemperature - fluidParameters.urbanExchange.w, slope);
+                                   surfaceTemperature - (TaH + 273.15), slope);
         g *= voxelRaas[bufferId].urbanArea;
         float weighted = g * offset;
         if (!(isnan(weighted) || isinf(weighted) || isnan(g) || isinf(g))) {

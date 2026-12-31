@@ -31,6 +31,7 @@ gdal.UseExceptions()
 H, C, KB = 6.62607015e-34, 2.99792458e8, 1.380649e-23
 
 
+# 兼容带 UTF-8 BOM 的工程和清单文件。
 def read_json(path):
     with open(path, 'r', encoding='utf-8-sig') as handle:
         return json.load(handle)
@@ -47,6 +48,7 @@ def fmt(value):
     return f'{float(value):.5f}'
 
 
+# 按指定列序输出记录，自动创建目标目录。
 def write_csv(path, header, rows):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, 'w', encoding='utf-8-sig', newline='') as handle:
@@ -116,11 +118,13 @@ def load_run(run):
     return out
 
 
+# 从工程场景读取传感器观测天顶角与方位角。
 def scene_view(project_path):
     scene = read_json(project_path)['scene']
     return float(scene['view']['vza']['value']), float(scene['view']['vaa']['value'])
 
 
+# 读取太阳几何栅格，按波段汇总太阳角度。
 def sun_geometry(parent_dir):
     path = os.path.join(parent_dir, 'solar_geometry.tif')
     if not os.path.exists(path):
@@ -207,6 +211,7 @@ def aggregate_grid(array, geo, projection, resolution, method):
     return result
 
 
+# 以有限像元为分母，统计达到或超过阈值的比例；没有样本时返回 None。
 def hot_fraction(values, threshold):
     valid = values[np.isfinite(values)]
     return float((valid >= threshold).sum() / valid.size) if valid.size else None
@@ -344,6 +349,7 @@ def printable(rows, sensors):
     return lines
 
 
+# 汇集运行清单和传感器定义，生成比较统计及参考结果。
 def analyze(args):
     manifest = read_json(args.manifest)
     sensors = read_json(args.sensors)['sensors']
@@ -384,6 +390,7 @@ def analyze(args):
     print('\n'.join(lines))
 
 
+# 按子命令解析案例路径和选项，将分析请求交给案例处理流程。
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest='command', required=True)

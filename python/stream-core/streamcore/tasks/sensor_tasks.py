@@ -36,6 +36,7 @@ SENSOR_MODULES = {
 DUAL_THERMAL = ("MODIS", "VIIRS", "AHI", "ASTER")
 
 
+# 按读取器签名选择支持的附加参数，同时收集读取告警。
 def _call(function, path, view, cloud_mask=None, static_file=None):
     kwargs = {}
     parameters = inspect.signature(function).parameters
@@ -69,6 +70,7 @@ GEOMETRY_NAMES = {
 }
 
 
+# 读取可选辅助几何量，并广播到观测数组的形状。
 def _optional_geometry(ctx, item, shape) -> dict:
     fields = {}
     aux = ctx.result.get("auxiliary")
@@ -119,11 +121,13 @@ def _split_window_lst(ctx, p, item, sensor, shape) -> None:
                        "retrievedPixels": int(np.isfinite(result.temperature_k).sum())})
 
 
+# 保留绝对路径，其他输入相对任务基目录解析。
 def _resolve(ctx, value) -> Path:
     path = Path(str(value))
     return path if path.is_absolute() else (ctx.base_dir / path).resolve()
 
 
+# 按传感器选择读取模块，将观测、几何和质量信息登记为任务输出。
 def read(ctx):
     p = ctx.parameters
     sensor = str(p["sensor"]).upper()

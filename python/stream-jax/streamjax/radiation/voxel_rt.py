@@ -111,6 +111,7 @@ def _map_receivers(fn, grid, values, settings, steps, bands, *, retained_bytes=0
     if grid.receiver_indices is None:
         return result
 
+    # 按有序且唯一的单元索引把稀疏结果写回完整网格。
     def restore(field):
         full = jnp.zeros((grid.material_id.size, *field.shape[1:]), dtype=field.dtype)
         return full.at[cells].set(field, indices_are_sorted=True, unique_indices=True)
@@ -224,6 +225,7 @@ class VoxelRTImage(NamedTuple):
     truncated: jnp.ndarray
 
 
+# 记录网格尺度、单元材料与活动性、几何和介质属性。
 class _Grid(NamedTuple):
     shape: tuple[int, int, int]
     origin: jnp.ndarray
@@ -252,6 +254,7 @@ class _Grid(NamedTuple):
     diffuse_paths: DiffusePaths | None = None
 
 
+# 汇总材料光谱、叶角分布、介质散射及表面模型。
 class _Materials(NamedTuple):
     rho: jnp.ndarray
     tau: jnp.ndarray
@@ -264,6 +267,7 @@ class _Materials(NamedTuple):
     surface: VoxelSurfaceOptics | None
 
 
+# 存储太阳方向、光束、天空、参考辐照和热波段标志。
 class _Light(NamedTuple):
     sun: jnp.ndarray
     direct: jnp.ndarray
@@ -272,6 +276,7 @@ class _Light(NamedTuple):
     thermal: jnp.ndarray
 
 
+# 同时保留路径辐亮度、逃逸量、命中和截断标志。
 class _RayTransport(NamedTuple):
     radiance: jnp.ndarray
     escape: jnp.ndarray
@@ -279,6 +284,7 @@ class _RayTransport(NamedTuple):
     truncated: jnp.ndarray
 
 
+# 返回归一化方向及其有效性。
 def _unit(direction):
     value = jnp.asarray(direction)
     finite = jnp.all(jnp.isfinite(value), axis=-1)
@@ -289,17 +295,20 @@ def _unit(direction):
     return value / norm[..., None], valid
 
 
+# 非正输入返回零，避免无效平方根参与求导。
 def _sqrt_nonnegative(value):
     positive = value > 0.0
     return jnp.where(positive, jnp.sqrt(jnp.where(positive, value, 1.0)), 0.0)
 
 
+# 余弦端点直接取零或 π，内部使用反余弦。
 def _angle_from_cosine(value):
     interior = (value > -1.0) & (value < 1.0)
     angle = jnp.arccos(jnp.where(interior, value, 0.0))
     return jnp.where(interior, angle, jnp.where(value < 0.0, jnp.pi, 0.0))
 
 
+# 按不对称因子计算归一化介质相函数。
 def _medium_phase(cosine, asymmetry, p):
     g = jnp.clip(asymmetry, -p["phase_asymmetry_max"], p["phase_asymmetry_max"])
     cosine = jnp.clip(cosine, -1.0, 1.0)
@@ -307,6 +316,7 @@ def _medium_phase(cosine, asymmetry, p):
     return (1.0 - g**2) / (4.0 * jnp.pi * denominator**1.5)
 
 
+# 整理网格与材料，并把太阳直射投影为水平参考辐照。
 def _prepare(scene, optics, illumination, wavelength_nm, s, *, thermal_emission=True):
     wave = jnp.atleast_1d(jnp.asarray(wavelength_nm))
     ids = jnp.asarray(scene.material_id, dtype=jnp.int32)
@@ -326,9 +336,11 @@ def _prepare(scene, optics, illumination, wavelength_nm, s, *, thermal_emission=
     active = (((ids >= 0) & (ids < count)).ravel() & grid_valid)
     ids = jnp.clip(ids.ravel(), 0, count - 1)
 
+    # 应用缺省值后将字段广播到网格并展平。
     def cells(value, fallback=0.0):
         return jnp.broadcast_to(jnp.asarray(fallback if value is None else value, dtype=dtype), shape).ravel()
 
+    # 按材料数量展开共用或逐材质参数。
     def materials(value, fallback):
         return jnp.broadcast_to(jnp.asarray(fallback if value is None else value, dtype=dtype), (count,))
 
@@ -378,6 +390,7 @@ def _prepare(scene, optics, illumination, wavelength_nm, s, *, thermal_emission=
         sky_longwave = planck(sky_t, wave, variant="hs", settings=s)
     sky = diffuse / jnp.pi + jnp.where(thermal, jnp.asarray(sky_longwave, dtype=dtype), 0.0)
 
+    # 仅在热波段按温度和波长计算普朗克辐射。
     def emission(temperature, mask):
         if not thermal_emission:
             return jnp.zeros((mask.size, 1), dtype=dtype)
@@ -431,6 +444,7 @@ def _prepare(scene, optics, illumination, wavelength_nm, s, *, thermal_emission=
         first = first.at[jnp.where((parent >= 0) & (parent < ids.size), parent, ids.size)].set(
             ids.size + 5 * jnp.arange(parent.size, dtype=jnp.int32), mode="drop")
 
+        # 在单元字段末尾追加额外状态。
         def extend(field, tail=None):
             if field is None:
                 return None
@@ -486,6 +500,7 @@ def resolve_surface_index(grid, cells, normal):
     return jnp.where((cells >= 0) & (first >= 0) & grid.active[state], state, cells)
 
 
+# 实体命中按法线解析到表面状态，其他保留体元索引。
 def _surface_face_states(grid, track, cells, solid, origin, direction):
     if grid.first_face is None:
         return cells
@@ -501,11 +516,13 @@ def _surface_face_states(grid, track, cells, solid, origin, direction):
     return jnp.where(solid, resolve_surface_index(grid, cells, normal), cells)
 
 
+# 由叶倾角参数求指定方向的叶片投影并限制下界。
 def _projection(materials, direction, s):
     return jnp.maximum(voxel_projection(direction, materials.lidf, materials.projection,
                                        lidf_valid=materials.lidf_valid, settings=s), 0.0)
 
 
+# 将上半球方向与其反方向逐对交错排列。
 def _diffuse_directions(count, p, dtype):
     if count < 2 or count % 2:
         raise ValueError("VoxelRT diffuse direction count must be positive and even")
@@ -517,6 +534,7 @@ def _diffuse_directions(count, p, dtype):
     return jnp.stack((up, -up), axis=1).reshape((count, 3))
 
 
+# 根据密度是否为正选择模型 10 或常规消光。
 def _leaf_extinction(grid, cells, direction, projection):
     standard = grid.lad[cells] * projection[grid.material_id[cells]]
     if grid.hex_medium is None:
@@ -530,6 +548,7 @@ def _leaf_extinction(grid, cells, direction, projection):
     return jnp.where(density > 0.0, model10, standard)
 
 
+# 计算相邻 HEX 路段重叠订正，首段补零。
 def _hex_overlap(grid, track, cells, direction):
     if grid.hex_medium is None or grid.hex_medium.face_beta is None or grid.hex_lod is not None:
         return 0.0
@@ -549,6 +568,7 @@ def _hex_overlap(grid, track, cells, direction):
     return jnp.concatenate((jnp.zeros_like(track.lengths[:1]), correction))
 
 
+# 积分 HEX 路径并保留逐段光学厚度。
 def _hex_optical_depth(grid, track, cells, solid, origin, direction, cone):
     hierarchy = grid.hex_lod
     entry, exit_at = track.entry, track.exit
@@ -568,9 +588,11 @@ def _hex_optical_depth(grid, track, cells, solid, origin, direction, cone):
         ghost, _ = _exterior_hit(grid.exterior_leaf_cells, ray_start, slope, .001*grid.spacing[1])
     ghost_back = jnp.floor(ray_start + slope * jnp.where(jnp.isfinite(ghost), ghost, 0.) - .05*direction)
 
+    # 只有有效且存在根节点的路段进入层次积分。
     def integrate(previous, segment):
         root, cell, enter, leave, valid, terminates = segment
 
+        # 按事件次序更新上次命中信息与累计厚度。
         def active(_):
             parent = jnp.floor(ray_start + slope * (.5 * (enter + leave)))
             crossings = (parent + .5 - ray_start) / safe_slope
@@ -582,12 +604,14 @@ def _hex_optical_depth(grid, track, cells, solid, origin, direction, cone):
             events = jnp.sort(jnp.r_[crossings, jnp.where(terminates, leave, jnp.inf), exterior])
             levels = tuple(table[root] for table in hierarchy.levels)
 
+            # 跳过无效事件，保留当前积分状态。
             def hit(state, t):
                 flight, depth = state
                 last, old_parent, old_end, old_span, follows = flight
                 # ClosestHitPeriodic uses tMin=0.001 in voxel coordinates.
                 live = jnp.isfinite(t) & (t - last > .001 * grid.spacing[1])
 
+                # 加上裁剪后区间的厚度，记录末端供后续去重。
                 def append(_):
                     start = ray_start + slope * last
                     end = ray_start + slope * t
@@ -632,6 +656,7 @@ def _path_capacity(grid, max_steps, periodic=False):
     return index(max_steps) if periodic else min(index(max_steps), bound)
 
 
+# 生成路径信息，按需附带通向天空的尾段厚度。
 def _path(grid, origin, direction, projection, skip, max_steps, periodic_axes=(False, False, False), t_max=None,
           cone=None, with_sky_tail=False, angle_index=None):
     if max_steps is not None:
@@ -678,13 +703,16 @@ def _path(grid, origin, direction, projection, skip, max_steps, periodic_axes=(F
     return (*result, tail_depth) if with_sky_tail else result
 
 
+# 批量计算接收单元沿太阳方向的可见比例。
 def _solar_visibility(grid, mat, light, max_steps, s, *, cutoff=None, side_origins=None, use_side=None,
                       periodic_traversals=0, leaf_midplanes=None):
     projection = _projection(mat, light.sun, s)
 
+    # 无效太阳采样点贡献为零。
     def solar(receiver):
         cell, origin = receiver
 
+        # 实体遮挡时全暗，否则用路径和尾段光学厚度计算透过率。
         def visible(origin):
             if periodic_traversals:
                 # Each native closest-hit query starts a new crossing budget at
@@ -710,6 +738,7 @@ def _solar_visibility(grid, mat, light, max_steps, s, *, cutoff=None, side_origi
             return jnp.where(jnp.any(solid), 0.0, jnp.exp(-jnp.sum(depth) - tail_depth))
 
         valid = grid.active[cell] & (light.sun[1] >= s["param.voxel_rt.solar_cosine_min"])
+        # 允许侧向起点时，取侧面与顶部可见率的较大值。
         def sample(_):
             top = visible(origin)
             if side_origins is None:
@@ -745,6 +774,7 @@ def _leaf_phase(mat, sun, toward_scene, s):
     cs, co = jnp.cos(inclination) * sy, jnp.cos(inclination) * oy
     ss, so = jnp.sin(inclination) * ssun, jnp.sin(inclination) * sobs
 
+    # 根据是否发生翻转选出交角及对应振幅。
     def flipping_angle(mean, amplitude, fallback_beta, fallback_amplitude):
         cosine = -mean / jnp.where(amplitude > limit, amplitude, 1.0)
         flips = (amplitude > limit) & (jnp.abs(cosine) < 1.0)
@@ -808,6 +838,7 @@ def _sun_seen(grid, light, mat, cells, projection, solar, view_depth, direction,
     return jnp.where(use, conditional, solar)
 
 
+# 将再碰撞概率换算为后续各阶的几何级数增益。
 def _recollision(grid, cells, albedo, p):
     lai = grid.canopy_lai[cells]
     positive = lai > 0.0
@@ -818,11 +849,13 @@ def _recollision(grid, cells, albedo, p):
     return q / (1.0 - q)
 
 
+# 将方向翻至指定半球并返回非负投影余弦。
 def _hemisphere(direction, normals):
     dot = jnp.sum(direction * normals, axis=-1, keepdims=True)
     return jnp.where(dot >= 0.0, direction, -direction), jnp.abs(dot)
 
 
+# 取两个偏振分量反射功率的平均值。
 def _water_fresnel(cosine, refractive_index, p):
     cosine = jnp.clip(cosine, 0.0, 1.0)
     index_water = jnp.maximum(refractive_index, p["water_refractive_index_min"])
@@ -846,6 +879,7 @@ def _surface_brdf(surface, rho, normals, incoming, outgoing, p):
     albedo = jnp.clip(4.0 * base / (1.0 + base)**2, p["hapke_albedo_min"], p["hapke_albedo_max"])
     gamma = jnp.sqrt(1.0 - albedo)
 
+    # 按方向余弦求表面多次散射修正。
     def h(cosine):
         return (1.0 + 2.0 * cosine) / (1.0 + 2.0 * cosine * gamma)
 
@@ -870,12 +904,14 @@ def _surface_brdf(surface, rho, normals, incoming, outgoing, p):
     return jnp.where(model == 0, hapke, jnp.where(model == 2, water, rho))
 
 
+# 按表面编号选择 Hapke、水面或给定热反射率。
 def _surface_thermal(surface, rho, tau, normals, outgoing, p):
     cosine = jnp.maximum(_hemisphere(outgoing, normals)[1], p["surface_cosine_min"])
     base = jnp.clip(1.0 - rho - tau, 0.0, 1.0)
     albedo = jnp.clip(1.0 - base**2, p["hapke_albedo_min"], p["hapke_albedo_max"])
     gamma = jnp.sqrt(1.0 - albedo)
 
+    # 构造热表面模型的角度响应因子。
     def h(mu):
         term = 2.0 * mu / p["hapke_thermal_roughness"]
         return gamma * (1.0 + term) / (1.0 + term * gamma)
@@ -902,6 +938,7 @@ def _segment_weights(depth, solid):
     return volume_weight, surface_weight, escape, hit, summed_depth
 
 
+# 沿网格积分并报告辐亮度、逃逸量、命中和截断状态。
 def _trace(grid, mat, light, solar, environment, origin, direction, projection, skip, max_steps, p, s, *,
            primary, background, use_hotspot=False, tail=False, periodic_axes=(False, False, False), t_max=None,
            surface_mesh=None, surface_normals=None, hex_cone=None, attenuate_sky=False, camera_direction=None,
@@ -994,6 +1031,7 @@ def _trace(grid, mat, light, solar, environment, origin, direction, projection, 
     return _RayTransport(radiance, escape, hit, truncated)
 
 
+# 组合求积方向、权重及方向投影。
 def _angular_set(mat, directions, direction_weights, p, s):
     if directions is None:
         directions = _diffuse_directions(p["diffuse_directions"], p, mat.rho.dtype)
@@ -1009,6 +1047,7 @@ def _angular_set(mat, directions, direction_weights, p, s):
     return directions, weights, projections
 
 
+# 按接收单元归一化角度权重，避免零权重相除。
 def _receiver_weights(grid, cell, angular):
     directions, weights, projections = angular
     cosine = jnp.maximum(directions @ grid.normal[cell], 0.0)
@@ -1018,6 +1057,7 @@ def _receiver_weights(grid, cell, angular):
     return angular_weight / jnp.where(total > 0.0, total, 1.0)
 
 
+# 按接收位置分批完成一轮入射积分。
 def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, primary, tail=False,
            native_sets=False, order=1):
     zero = jnp.zeros_like(light.direct)
@@ -1026,9 +1066,11 @@ def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, prima
     batch, width = _ray_batches(p, count, steps, light.direct.size, mat.rho.dtype.itemsize, angular[0].shape[0],
                                 complex_geometry=grid.hex_lod is not None or grid.hex_medium is not None)
 
+    # 不活动单元直接返回零贡献。
     def receiver(cell_and_origin):
         cell, origin = cell_and_origin
 
+        # 按角度批宽累计各采样方向的贡献。
         def integrate(sample_set):
             directions, weights, projections = angular
             if native_sets:
@@ -1042,9 +1084,11 @@ def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, prima
                     projections = jax.vmap(lambda direction: _projection(mat, direction, s))(directions)
             angular_weight = _receiver_weights(grid, cell, (directions, weights, projections))
 
+            # 跳过没有积分权重的方向。
             def contribution(sample):
                 angle, direction, projection, weight = sample
 
+                # 将单条路径的辐亮度乘以方向权重。
                 def transport(_):
                     background = jnp.where(direction[1] > 0.0, light.sky, zero) if primary else zero
                     result = _trace(grid, mat, light, solar, previous, origin, direction, projection, cell,
@@ -1057,6 +1101,7 @@ def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, prima
             samples = (jnp.arange(directions.shape[0]), directions, projections, angular_weight)
             return _angular_sum(contribution, samples, zero, width)
 
+        # 从首组方向开始汇集接收体元的入射量。
         def gather(_):
             if native_sets:
                 return lax.fori_loop(0, 5, lambda i, total: total + integrate(i), zero) / 5.0
@@ -1066,6 +1111,7 @@ def _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, *, prima
     return _map_receivers(receiver, grid, grid.receivers, p, steps, light.direct.size, batch=batch)
 
 
+# 给出太阳可见性及多阶散射累计场。
 def _radiation_fields(grid, mat, light, angular, collision_orders, max_steps, p, s, *, native_sets=False):
     # The hierarchy path uses the five per-receiver sets from the native GPU
     # project. Other prepared media retain their configured direction budget.
@@ -1081,6 +1127,7 @@ def _radiation_fields(grid, mat, light, angular, collision_orders, max_steps, p,
     if orders == 1:
         return solar, first
 
+    # 传递本阶场，并将其加到此前的累积场。
     def scatter(i, carry):
         previous, cumulative = carry
         current = _sweep(grid, mat, light, solar, previous, angular, max_steps, p, s, primary=False,
@@ -1161,6 +1208,7 @@ def _surface_camera_field(scene, grid, solar, incident):
     x, _, z = jnp.indices(shape)
     for dx in range(-2, 3):
         for dz in range(-2, 3):
+            # 沿水平两轴循环平移，取得周期邻域的场值。
             def neighbor(field):
                 return jnp.roll(field, (-dx,-dz), axis=(0,2))
             valid = ((x+dx >= 0) & (x+dx < shape[0]) & (z+dz >= 0) & (z+dz < shape[2])
@@ -1284,6 +1332,7 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
             sky_thermal = planck(sky_t, wave, variant="hs", settings=s)
         sky_thermal = jnp.where(light.thermal, jnp.broadcast_to(jnp.asarray(sky_thermal, dtype=zero.dtype), wave.shape), 0.)
 
+    # 仅有天空长波时才对热天空项施加方向订正。
     def directional_sky(direction, values):
         if not angular_sky:
             return values
@@ -1291,9 +1340,11 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
         factor = ue.sky_angular_radiance(safe, direction[1], ue.SKY_ANGULAR, sky_ta, xp=jnp) / (safe / ue.C.pi)
         return values + jnp.where(sky_lw > 0., factor - 1., 0.) * sky_thermal
 
+    # 只渲染有效相机射线，其他填入缺测值。
     def camera(sample):
         origin, direction, ray_valid, background = sample
 
+        # 沿相机视线执行主射线追踪。
         def render(_):
             projection = _projection(materials, direction, s)
             sky = background if explicit_background else jnp.where(direction[1] > 0.0,
@@ -1354,14 +1405,17 @@ def voxel_rt(scene: VoxelScene, optics: VoxelOptics, illumination: VoxelIllumina
     return _sensor_path(image, wave, directions, sensor_atmosphere, s)
 
 
+# 传感器订正后将各产品恢复到原图像形状。
 def _sensor_path(image, wave, directions, atmosphere, s):
     shape = image.mask.shape
     count = image.mask.size
     flat = jax.tree.map(lambda value: value.reshape((count, *value.shape[len(shape):])), image)
 
+    # 将可选参数广播到像素形状后展平，缺省项不变。
     def flatten(value):
         return None if value is None else jnp.broadcast_to(jnp.asarray(value), shape).reshape((count,))
 
+    # 按波长、方向和查找表将像素辐射换算至传感器端。
     def correct(inputs):
         pixel, direction, altitude, water, visibility, enabled = inputs
         lookup = atmosphere._replace(altitude_m=altitude, water_vapor_cm=water, visibility_km=visibility, enabled=enabled)

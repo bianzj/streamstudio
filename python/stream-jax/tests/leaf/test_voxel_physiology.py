@@ -24,9 +24,11 @@ DAY = np.array([303., 145., 660., 748., 260., 297., 17., 978., 1.17, 54.,
                 .965, -.36, 416., 183., 209., 61., .91])
 
 
+# 检查零氧气条件下 C3 净同化对温度的梯度有限。
 @pytest.mark.parametrize("variant", ["fe", "ve"])
 @pytest.mark.parametrize(("par", "humidity"), [(0., .1), (660., .7)], ids=["dark-zero-ci", "lit-positive-ci"])
 def test_farquhar_c3_zero_oxygen_has_finite_temperature_gradient(variant, par, humidity):
+    # 仅取零氧环境下 Farquhar 的净同化结果。
     def net(temperature):
         return farquhar(LeafParams(), temperature, par, humidity, 1000., -.5, 400., 1.2,
                         oxygen=0., variant=variant)[1]
@@ -38,7 +40,9 @@ def test_farquhar_c3_zero_oxygen_has_finite_temperature_gradient(variant, par, h
     np.testing.assert_allclose(jax.grad(net)(temperature), difference, rtol=2e-3, atol=2e-5, equal_nan=False)
 
 
+# 比较循环和展开实现对明暗叶类的数值与梯度。
 def test_voxel_ci_loop_matches_unrolled_for_lit_and_dark_classes():
+    # 提取胞间 CO₂、净同化及气孔阻抗。
     def solve(temperature, unroll):
         settings = load("ve", overrides={"control.ci_loop_unroll": unroll})
         result = voxel_collatz(LeafParams(), temperature, jnp.array([0., 145., 660.]), 17., 978., -.36,
@@ -50,6 +54,7 @@ def test_voxel_ci_loop_matches_unrolled_for_lit_and_dark_classes():
         np.testing.assert_allclose(evaluate(303., 4), evaluate(303., 0), rtol=2e-5, atol=1e-6, equal_nan=False)
 
 
+# 将体元生理着色器片段转换为双精度参照。
 def _native_kernel():
     shader = (ENGINE / "voxeleb/shader/biochemical.comp").read_text(encoding="utf-8")
     common = (ENGINE / "shared/shader/histream/functions.glsl").read_text(encoding="utf-8")
@@ -108,6 +113,7 @@ def _native_kernel():
     return re.sub(r"\bfloat\b", "double", kernel)
 
 
+# 编译叶片生理参照并提供调用接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     folder = tmp_path_factory.mktemp("native-voxel-leaf")
@@ -122,6 +128,7 @@ def native(tmp_path_factory):
         probe.argtypes = [ctypes.c_int, ctypes.c_int, vector, vector]
         probe.restype = None
 
+    # 执行一次原生叶生理计算并解析返回值。
     def run(sun, c4, x):
         result = np.full(5, np.nan)
         probe = library.farprobe if sun == "farquhar" else library.probe
@@ -130,6 +137,7 @@ def native(tmp_path_factory):
     return run
 
 
+# 把光照及光合路径对应的生理输出堆叠为向量。
 def physiology(sun, c4, x):
     leaf = LeafParams(c4=c4, temp_corr=1., vcmax25=x[15], stress=x[16])
     if sun == "farquhar":
@@ -144,6 +152,7 @@ def physiology(sun, c4, x):
     return jnp.stack(y)
 
 
+# 将不同输入的叶生理量与编译后的 GLSL 公式比较。
 @pytest.mark.parametrize("sun", [False, True, "farquhar"], ids=["collatz", "classes", "farquhar"])
 @pytest.mark.parametrize("c4", [False, True], ids=["C3", "C4"])
 def test_voxel_leaf_matches_compiled_glsl(native, sun, c4):
@@ -166,6 +175,7 @@ def balance_reference(native, x, c4, method, exact):
     """Native physiology linked to the evapo/budget equations at prescribed radiation."""
     seed = np.array([[x[0], x[0]-4.], [300., 300.], [x[6], x[6]], [x[12], x[12]]])
 
+    # 返回更新状态、光合速率及能量收支向量。
     def evaluate(state, iteration, rates=None):
         t, previous, vapor, co2 = state
         if rates is None:
@@ -198,6 +208,7 @@ def balance_reference(native, x, c4, method, exact):
         return np.stack([next_t,resistance,next_vapor,next_co2]), rates, np.stack([rn,sensible,latent,residual,slope])
 
     if exact:
+        # 拼接能量与气孔、叶面气体的不动点偏差。
         def defect(v):
             state = v.reshape(4, 2)
             updated, _, flux = evaluate(state, 0)
@@ -214,9 +225,11 @@ def balance_reference(native, x, c4, method, exact):
     return i+1, np.vstack([state[0], rates[:4], flux])
 
 
+# 同时验证植被能量平衡和隐式梯度。
 @pytest.mark.parametrize("method", [0, 1])
 @pytest.mark.parametrize("c4", [False, True])
 def test_vegetation_balance_and_implicit_gradient(native, method, c4):
+    # 构造双状态植被初温并按指定模式求节点平衡。
     def solve(x, mode):
         leaf = LeafParams(c4=c4, vcmax25=x[15], stress=x[16], temp_corr=1.)
         surface = VoxelSurface(x[10], leaf=leaf, rel_depth=x[11])

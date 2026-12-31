@@ -22,6 +22,7 @@ def area_capacity(volumetric_heat_capacity=None, mixing_depth=None, *, variant="
     return _area_capacity_fe(volumetric_heat_capacity, mixing_depth, s)
 
 
+# 用面元最小混合深度限制水层单位面积热容。
 def _area_capacity_fe(volumetric_heat_capacity, mixing_depth, s):
     if volumetric_heat_capacity is None:
         volumetric_heat_capacity = s["param.water.volumetric_heat_capacity"]
@@ -30,6 +31,7 @@ def _area_capacity_fe(volumetric_heat_capacity, mixing_depth, s):
     return volumetric_heat_capacity * jnp.maximum(s["limit.water_mixing_depth_min"], mixing_depth)
 
 
+# 按体元配置的混合深度下限计算单位面积热容。
 def _area_capacity_ve(volumetric_heat_capacity, mixing_depth, s):
     if volumetric_heat_capacity is None:
         volumetric_heat_capacity = s["param.water.volumetric_heat_capacity"]
@@ -56,6 +58,7 @@ def water_layer(temperature, previous_temperature, dt, *, volumetric_heat_capaci
                            heat_capacity_per_area, s)
 
 
+# 从前后温差求水层储热通量，并返回温度斜率。
 def _water_layer_fe(temperature, previous_temperature, dt, volumetric_heat_capacity, mixing_depth,
                      heat_capacity_per_area, s):
     if heat_capacity_per_area is None:

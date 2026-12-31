@@ -1,3 +1,4 @@
+// CPU scheduler regression: coverage, cooperative cancellation and bounded OpenMP parallelism.
 #include "../../shared/compute/cpu_executor.h"
 #include "native_threads.h"
 
@@ -12,13 +13,16 @@
 #include <string>
 #include <vector>
 
+// Use local callbacks and counters rather than scheduling a physical simulation.
 namespace {
 
+// Throw on the first violated invariant so the test reports the original diagnostic.
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
 }
 
+// Require exactly one visit per item, even with a short final chunk, huge ranges or no work.
 void testRanges()
 {
     std::array<std::atomic<int>, 19> visits{};
@@ -43,6 +47,7 @@ void testRanges()
     }), "empty traversal did not complete");
 }
 
+// Verify that cancellation skips remaining chunks and worker exceptions reach the caller.
 void testCancellationAndExceptions()
 {
     std::atomic<bool> cancelled{false};
@@ -81,6 +86,7 @@ void testCancellationAndExceptions()
     }
 }
 
+// Exercise the thread limit independently of range partitioning.
 void testThreadBudget()
 {
     require(stream_engine::parseThreadCount("32") == 32, "valid thread count rejected");
@@ -94,6 +100,7 @@ void testThreadBudget()
 
 } // namespace
 
+// Run the scheduler checks and report failures to the invoking test process.
 int main()
 {
     try {

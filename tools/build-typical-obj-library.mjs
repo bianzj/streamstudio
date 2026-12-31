@@ -31,7 +31,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const library = path.join(root, 'assets', 'obj-library')
 const importRoot = path.join(root, '.tmp-asset-import')
 
-// 调色板：RGB，范围 0-1（线性/sRGB 未标明，待核对），写入 OBJ 顶点颜色。
+// RGB 分量在 0–1 之间，格式化后直接追加到 OBJ 顶点坐标；未指定颜色空间，也不做线性与 sRGB 互转。
 const COLORS = {
   black: [0.025, 0.03, 0.035],
   blue: [0.08, 0.28, 0.55],
@@ -48,10 +48,12 @@ const COLORS = {
   hullRed: [0.36, 0.055, 0.035],
 }
 
+// 递归补齐输出目录，允许多种模型共用已有父目录。
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true })
 }
 
+// OBJ 数值统一保留六位小数，避免不同部件使用不同的文本精度。
 function fmt(value) {
   return Number(value).toFixed(6)
 }
@@ -73,16 +75,19 @@ function normal(a, b, c) {
 // box、cylinderX（轴沿 X）、cylinderY（轴沿 Y）生成基本体；write 输出 OBJ。
 // group 名用于 OBJ 的 g 分组，供应用内按组绑定材质。
 class ObjBuilder {
+  // 为单个模型记录标签与来源，几何先累积为三角形再统一写出。
   constructor(label, source = 'Stream Studio procedural geometry') {
     this.label = label
     this.source = source
     this.triangles = []
   }
 
+  // 保留三个顶点的传入顺序，并把颜色与分组附在三角形上。
   triangle(a, b, c, color, group = 'part') {
     this.triangles.push({ points: [a, b, c], color, group })
   }
 
+  // 沿 a–c 对角线拆成两个同绕序三角形，共用颜色和部件名。
   quad(a, b, c, d, color, group = 'part') {
     this.triangle(a, b, c, color, group)
     this.triangle(a, c, d, color, group)
@@ -104,6 +109,7 @@ class ObjBuilder {
     this.quad(p[3], p[7], p[6], p[2], color, group)
   }
 
+  // 沿 X 轴构造圆柱，将圆周离散为指定边数，以中心和长度定位两端。
   cylinderX(center, radius, length, sides, color, group = 'cylinder') {
     const [cx, cy, cz] = center
     const x0 = cx - length / 2
@@ -125,6 +131,7 @@ class ObjBuilder {
     }
   }
 
+  // 沿 Y 轴布置上下端面，以给定半径和边数离散水平截面。
   cylinderY(center, radius, height, sides, color, group = 'cylinder') {
     const [cx, cy, cz] = center
     const y0 = cy - height / 2
@@ -304,6 +311,7 @@ function addShipHull(model, { length, beam, deckY, keelY, color, group = 'hull',
       model.quad(rings[station][ring], rings[station + 1][ring], rings[station + 1][next], rings[station][next], color, group)
     }
   }
+  // 以端部中心为公共顶点封闭船体截面，首尾通过反转绕序区分朝向。
   const cap = (ring, reverse) => {
     const center = [0, (deckY + keelY) / 2, ring[0][2]]
     for (let i = 0; i < ring.length; i += 1) {

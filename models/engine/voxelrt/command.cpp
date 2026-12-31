@@ -10,7 +10,7 @@
 // 数据流：VoxelrtIO 中的 setting（VoxelRTSetting，作为推送常量）、m_pipelines、m_descSet
 //   → vkCmdDispatch → 计算着色器读写 buffer.cpp 创建的缓冲
 // 与其他文件的关系：声明见 command.h；阶段枚举 VoxelRTStage（gap/diffuse/out）与
-//   GROUP_SIZEX(64)/GROUP_SIZEXY(8) 在 base/structs.h；描述符见 descriptor.cpp
+//   GROUP_SIZEX(64)/GROUP_SIZEXY(8) 在 shared/histream/structs.h；描述符见 descriptor.cpp。
 // 约定：1D 派发按体元（每组 GROUP_SIZEX 个），2D 派发按影像像素（每组 GROUP_SIZEXY²）；
 //   每次提交后立即 waitFence，阶段之间串行
 // ==========================================================================
@@ -23,6 +23,7 @@
 #include "../shared/histream/vkcheck.h"
 #include "../shared/geometry/voxelflags.h"
 #include "../shared/geometry/voxellimits.h"
+#include "../shared/physics/physical_flow.h"
 
 #include <algorithm>
 #include <array>
@@ -37,13 +38,16 @@ struct RtPassTiming {
     int stage{-1};
     std::chrono::steady_clock::time_point start{};
 };
+// 太阳可见度、漫射和成像阶段共用进程内累计计时表。
 RtPassTiming& rtPassTiming() { static RtPassTiming timing; return timing; }
+// 开启计时时保存当前阶段和录制开始时间。
 void beginRtPass(int stage)
 {
     if (!voxelflags::passTimingEnabled()) return;
     rtPassTiming().stage = stage;
     rtPassTiming().start = std::chrono::steady_clock::now();
 }
+// 围栏完成后累计本次耗时，每次成像结束时打印各阶段累计值。
 void endRtPass()
 {
     RtPassTiming& timing = rtPassTiming();
@@ -93,59 +97,9 @@ bool Command::create(std::shared_ptr<VoxelrtIO> &modelio){
 // 模块：VoxelRT 主流程（逐波段、逐碰撞阶数分次提交）。
 // 输入：reuseTransport 为 true 表示太阳方向未变，gap 与 diffuse 结果（与视角无关）仍有效，
 //   只重跑 out 阶段；输出：写入 m_pBufferStorage 等缓冲，返回 true。
-// 阶段：gap（体元间隙/透过率相关，待核对）→ diffuse（多次碰撞的漫射辐射）→ out（成像）。
+// 阶段：gap（太阳可见度）→ diffuse（逐阶漫射传输）→ out（成像）；复用时只派发 out。
 bool Command::runRT(std::shared_ptr<VoxelrtIO> &modelio, bool reuseTransport){
-
-    modelio->m_currentSemaphore = 1;
-
-    glm::ivec3 voxelSize2D = glm::ivec3((modelio->setting.imageSize.x + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY,
-                                        (modelio->setting.imageSize.y + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY, 1);
-    const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
-    const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
-    auto & descSet = modelio->m_descSet;
-    auto & setting = modelio->setting;
-
-    // 步骤 1：复用上次的传输结果，只做成像。
-    if (reuseTransport) {
-        submit(modelio, VoxelRTStage::out, voxelSize2D, std::nullopt, std::nullopt);
-        waitFence(modelio);
-        return true;
-    }
-
-
-    //--------------------------------------------------
-    // nvmath::vec3i size = nvmath::vec3i((m_setting.size.x + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY,
-    //                                    (m_setting.size.y + (GROUP_SIZEXY - 1)) / GROUP_SIZEXY, 1);
-
-
-    // 步骤 2：gap 阶段，按体元 1D 派发。
-    submit(modelio, VoxelRTStage::gap, voxelSize1D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-
-    // 步骤 3：diffuse 阶段，循环 波段(n_jump) × 碰撞阶数(collisionOrder)，每次单独提交并等待。
-    // A wavelength is independent at this stage. Dispatch it separately so
-    // dense hyperspectral jobs do not become one long GPU command and trip
-    // the Windows TDR watchdog.
-    // Each collision order reads the previous order of every voxel, so the
-    // orders of one band are separate, sequential dispatches.
-    for (int band = 0; band < modelio->n_wave; ++band) {
-        setting.n_jump = band;
-        for (int order = 1; order <= setting.collisionOrders; ++order) {
-            setting.collisionOrder = order;
-            submit(modelio, VoxelRTStage::diffuse, voxelSize1D, std::nullopt, std::nullopt);
-            waitFence(modelio);
-        }
-    }
-    // 步骤 4：恢复推送常量缺省值（n_jump = 0、collisionOrder = 1），再做 out 阶段（2D 派发）。
-    setting.n_jump = 0;
-    setting.collisionOrder = 1;
-
-    submit(modelio, VoxelRTStage::out, voxelSize2D, std::nullopt, std::nullopt);
-    waitFence(modelio);
-
-
-
-    return true;
+    return runRTAccelerated(modelio, 1, reuseTransport);
 }
 
 // 模块：VoxelRT 加速版主流程。与 runRT 的区别：diffuse 阶段每次提交处理一批波段
@@ -154,7 +108,7 @@ bool Command::runRTAccelerated(std::shared_ptr<VoxelrtIO>& modelio,
                                int spectralBatchSize, bool reuseTransport)
 {
     modelio->m_currentSemaphore = 1;
-    // 批大小限幅到 1..4（上限与着色器一次处理的波段数有关，待核对）。
+    // 每批处理 1–4 个波段；末批以实际剩余波段数为准。
     spectralBatchSize = std::clamp(spectralBatchSize, 1, 4);
 
     const glm::ivec3 voxelSize2D(
@@ -164,58 +118,30 @@ bool Command::runRTAccelerated(std::shared_ptr<VoxelrtIO>& modelio,
     const auto grid = voxellimits::dispatchGrid(modelio->m_physicalDevice, modelio->n_voxel, GROUP_SIZEX);
     const glm::ivec3 voxelSize1D(grid.x, 1, grid.z);
 
-    // 步骤 1：复用上次的传输结果，只做成像。
-    if (reuseTransport) {
-        submit(modelio, VoxelRTStage::out, voxelSize2D,
-               std::nullopt, std::nullopt);
+    const auto dispatch = [&](VoxelRTStage stage, glm::ivec3 size) {
+        submit(modelio, stage, size, std::nullopt, std::nullopt);
         waitFence(modelio);
-        return true;
-    }
-
-    // 步骤 2：gap 阶段，按体元 1D 派发。
-    submit(modelio, VoxelRTStage::gap, voxelSize1D,
-           std::nullopt, std::nullopt);
-    waitFence(modelio);
-
-    // 步骤 3：按批遍历波段；n_jump = 本批第一个波段，最后一批可能不足 spectralBatchSize。
-    //   同一批内每个碰撞阶数各提交一次，需读上一阶全部体元，因此阶数之间串行。
-    for (int firstBand = 0; firstBand < modelio->n_wave;
-         firstBand += spectralBatchSize) {
-      for (int order = 1; order <= modelio->setting.collisionOrders; ++order) {
-        modelio->setting.collisionOrder = order;
-        VkCommandBuffer commandBuffer =
-            modelio->m_genCmdBuf.createCommandBuffer();
-        m_inFlight.push_back(commandBuffer);
-
-        modelio->setting.n_jump = firstBand;
-        modelio->setting.spectralBatchSize = std::min(
-            spectralBatchSize, modelio->n_wave - firstBand);
-        beginRtPass(1);
-        recordCommandBuffer(
-            commandBuffer, modelio->m_descSet,
-            modelio->m_pipelineLayout,
-            modelio->m_pipelines[VoxelRTStage::diffuse],
-            modelio->setting);
-        vkCmdDispatch(commandBuffer, voxelSize1D.x,
-                      voxelSize1D.y, voxelSize1D.z);
-
-        vkCheck(vkEndCommandBuffer(commandBuffer), "VoxelRT accelerated vkEndCommandBuffer");
-        VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        submitInfo.commandBufferCount = 1;
-        submitInfo.pCommandBuffers = &commandBuffer;
-        vkCheck(vkQueueSubmit(modelio->m_queue, 1, &submitInfo, modelio->m_fence), "VoxelRT vkQueueSubmit");
-        waitFence(modelio);
-      }
-    }
-    // 步骤 4：恢复推送常量缺省值，再做 out 阶段。
-    modelio->setting.n_jump = 0;
-    modelio->setting.collisionOrder = 1;
-    modelio->setting.spectralBatchSize = 1;
-
-    submit(modelio, VoxelRTStage::out, voxelSize2D,
-           std::nullopt, std::nullopt);
-    waitFence(modelio);
-    return true;
+    };
+    const auto prepare = [&] {
+        if (!reuseTransport) dispatch(VoxelRTStage::gap, voxelSize1D);
+    };
+    const auto transport = [&] {
+        if (reuseTransport) return;
+        auto& setting = modelio->setting;
+        // 小批量限制单次 GPU 工作量；每一阶须等上一阶所有体元写完。
+        for (int first = 0; first < modelio->n_wave; first += spectralBatchSize) {
+            setting.n_jump = first;
+            setting.spectralBatchSize = std::min(spectralBatchSize, modelio->n_wave - first);
+            for (int order = 1; order <= setting.collisionOrders; ++order) {
+                setting.collisionOrder = order;
+                dispatch(VoxelRTStage::diffuse, voxelSize1D);
+            }
+        }
+        setting.n_jump = 0;
+        setting.collisionOrder = 1;
+        setting.spectralBatchSize = 1;
+    };
+    return physical_flow::runTransfer(prepare, transport, [&] { dispatch(VoxelRTStage::out, voxelSize2D); });
 }
 
 

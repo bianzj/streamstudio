@@ -31,7 +31,7 @@
 //   可用 -DSCATTER_TRACE_STAGE 编译为仅含 stage 0/1/3/4 的版本（省寄存器与共享内存）
 // 重要约定：方向场存的是 π·L（半球均匀时等于辐照度）；DeltaOmega = 4π/N；
 //   方向 2k+1 与 2k 互为反向（incoming ^ 1u 即反向）；光线追踪方向与光子传播方向相反；
-//   groupIllumination 中的 0.001 为光谱量单位换算（待核对）
+//   groupIllumination 与成像阶段使用相同的光谱缩放因子 0.001。
 // ==========================================================================
 
 #version 460
@@ -80,7 +80,7 @@ float sphericalLeafReflection(float cosine) {
 
 // 作用：每个线程（工作组内 local id = 入射方向序号）填充散射核的一列并按所有出射方向求和归一化，
 // 使每个入射方向散射出去的总权重为 1（乘 ρ+τ 后即离散意义下的精确能量守恒）。
-// 注意：要求工作组线程数不超过 DIFFUSE_ANGLE_NUM 且覆盖全部入射方向（待核对 GROUP_SIZEX）；
+// global.glsl 中 GROUP_SIZEX 与 DIFFUSE_ANGLE_NUM 均为 64，每个局部线程对应一个入射方向；
 // 最后的 barrier() 要求工作组内所有线程均执行本函数（见 main 开头）。
 void initializeLeafKernel() {
     uint incoming = gl_LocalInvocationID.x;
@@ -528,8 +528,8 @@ float traceIncoming(uint voxel0, uint angle, vec3 origin, NanoVDBLink nano,
 
 // 模块：为光学图像保存“已碰撞”环境辐照（按组照度归一化，使 voxelrad_image.comp 能把它
 // 重标定到本组内的每个传感器波段）。第 1 阶覆盖前一节点值，之后各阶累加。
-// 输入：collided 本阶入射（吸收率之前）、optics 反射/透射；非介质植被再乘光谱不变量
-//       leafSpectralInvariant 使其与光谱无关（待核对）。
+// 输入：collided 为本阶吸收前的入射量；非介质植被以反射率、透射率及再碰撞概率求
+//       leafSpectralInvariant，乘入归一化分母而非直接乘到入射量上。
 // Collided incident shortwave of this order (radiation of accumulateAbsorption
 // before the absorptance, i.e. the skyDiffuse convention; the last order
 // carries the spectral-invariant tail) for the optical image, normalized so
@@ -644,6 +644,7 @@ float skyTransmittanceAt(uint voxel, uint angle) {
     return (k & uint64_t(1)) == uint64_t(0) ? VOXEL_RAD(entry).cumulated : VOXEL_RAD(entry).induced;
 }
 
+// 按展平下标的奇偶性将天空透过率写入辐射场之后的双槽记录。
 void storeSkyTransmittance(uint voxel, uint angle, float value) {
     uint64_t k = VOXEL_RAD_FIELD(voxel, angle);
     uint64_t entry = uint64_t(setting.voxelCount)*uint64_t(DIFFUSE_ANGLE_NUM) + (k >> 1);

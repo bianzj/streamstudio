@@ -73,6 +73,7 @@ inline constexpr std::array<SolverAlias, 21> kSolverAliases = {{
   {"ray-tracing", "raytracing"},
 }};
 
+// Compare ASCII protocol tokens without locale-dependent case folding.
 inline bool asciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (std::size_t i = 0; i < a.size(); ++i) {
@@ -83,7 +84,12 @@ inline bool asciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexce
   return true;
 }
 
+// Accept surrounding ASCII whitespace in CLI arguments and project keys, just as the JS reader does.
 inline const SolverDescriptor* findSolver(std::string_view raw) noexcept {
+  constexpr std::string_view spaces = " \t\n\r\f\v";
+  const auto start = raw.find_first_not_of(spaces);
+  if (start == std::string_view::npos) return nullptr;
+  raw = raw.substr(start, raw.find_last_not_of(spaces) - start + 1);
   for (const auto& pair : kSolverAliases) {
     if (asciiEqualsIgnoreCase(raw, pair.alias)) {
       for (const auto& solver : kSolvers) {
@@ -94,21 +100,25 @@ inline const SolverDescriptor* findSolver(std::string_view raw) noexcept {
   return nullptr;
 }
 
+// Return the engine section key, or an empty view for an unknown mode.
 inline std::string_view canonicalSolverMode(std::string_view raw) noexcept {
   const auto* solver = findSolver(raw);
   return solver ? solver->id : std::string_view{};
 }
 
+// Return the historical e-prefixed name used by older project files.
 inline std::string_view legacySolverMode(std::string_view raw) noexcept {
   const auto* solver = findSolver(raw);
   return solver ? solver->legacy : std::string_view{};
 }
 
+// Only registered pixel modes may use the image input pipeline.
 inline bool isPixelSolver(std::string_view raw) noexcept {
   const auto* solver = findSolver(raw);
   return solver != nullptr && solver->domain == "pixel";
 }
 
+// Scene modes include standalone ray tracing, but exclude unknown tokens.
 inline bool isSceneSolver(std::string_view raw) noexcept {
   const auto* solver = findSolver(raw);
   return solver != nullptr && solver->domain == "scene";

@@ -122,7 +122,8 @@ void main()
 	float dtime_[TLASTNUM], raa,rss;
     float dtime = ubom.meteo.dtime;
     float ea = localVaporPressureHpa(bufferId);
-    float Ta = localAirTemperatureC(bufferId);
+    bool sampledAir;
+    float Ta = localAirTemperatureC(bufferId, sampledAir);
     // Ship hull below its waterline: water-side exchange (aeresist.comp
     // supplies the resistance), referenced to the scene water temperature.
     // 船体吃水线以下的建筑体元按水侧交换处理：参考温度改用场景水温，不加自由对流，潜热为 0。
@@ -178,11 +179,10 @@ void main()
         raa = voxelRaas[bufferId].raa;
         lambda = (2.501 - 0.002361*(Tc-273.15))*1E6;
         // City surfaces (aeresist.comp urbanSurface): 1 road, 2 wall, 3 roof, 4 street-tree leaves and
-        // ground under street trees (sensible-heat reference is the canyon air for 2 and 4).
+        // ground under street trees. Roles 1/2/4 share the canyon fallback.
         int urbanSurface = voxelRaas[bufferId].urbanSurface;
         vec4 urbanExchange = fluidParameters.urbanExchange;
-        float referenceC = shipWet ? shipWaterC
-            : ((urbanSurface == 2 || urbanSurface == 4) && urbanExchange.x > 0.5 ? urbanExchange.w - 273.15 : Ta);
+        float referenceC = shipWet ? shipWaterC : sensibleReferenceC(urbanSurface, Ta, sampledAir);
         // A road exchanges with the canyon through its coefficient rho cp / ra_road (log law + Kanda):
         // one resistance for sensible and latent heat.
         // 增强流体风：路面阻抗已由 aeresist.comp 按局地风给出。

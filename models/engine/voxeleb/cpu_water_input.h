@@ -1,3 +1,5 @@
+// VoxelEB 水量平衡输入：将项目或环境配置解析为水柱参数、方法开关与按节点索引的供水脉冲。
+
 #pragma once
 
 #include "../shared/io/engine_environment.h"
@@ -62,12 +64,19 @@ struct WaterMethodOptions {
     OverlandFlowMethod overlandFlow = OverlandFlowMethod::kinematic;
     double manningN = 0.1;
 
+    // 侧向汇流选项的配置名：关闭或按流向汇流。
     const char* lateralFlowName() const { return lateralFlow == LateralFlowMethod::none ? "none" : "routing"; }
+    // 冠层截留选项的配置名：关闭或容量桶。
     const char* interceptionName() const { return interception == InterceptionMethod::none ? "none" : "bucket"; }
+    // 土壤光谱的空间粒度：全场均值或逐列。
     const char* soilSpectrumName() const { return soilSpectrum == SoilSpectrumMethod::fieldMean ? "field-mean" : "per-column"; }
+    // 积水处理方式：关闭或先蓄满后溢流。
     const char* pondingName() const { return ponding == PondingMethod::none ? "none" : "fill-spill"; }
+    // 域边界的排水约束：封闭或开放。
     const char* boundaryName() const { return boundary == BoundaryMethod::closed ? "closed" : "open"; }
+    // 湿冠层蒸发方案：关闭或 Deardorff 参数化。
     const char* wetCanopyName() const { return wetCanopy == WetCanopyMethod::none ? "none" : "deardorff"; }
+    // 地表漫流方案：瞬时转移或运动波。
     const char* overlandFlowName() const { return overlandFlow == OverlandFlowMethod::instant ? "instant" : "kinematic"; }
 };
 
@@ -89,6 +98,7 @@ struct CpuWaterInput {
 
     // 2026-12-15：方法选项解析。取值名不认识或数值无效时写 warning 并保留缺省（健壮优先，不因此关掉整个水量平衡）。
     static void parseOptions(const nlohmann::json& j, WaterMethodOptions& o, WaterColumnConfig* c = nullptr) {
+        // 只接受两个约定的字符串选项，非法值告警且不覆盖原设置。
         const auto choice = [&](const char* key, const char* first, const char* second, auto& target, auto a, auto b) {
             if (!j.contains(key)) return;
             try {
@@ -100,6 +110,7 @@ struct CpuWaterInput {
                 std::cerr << "VOXEL_WATER\twarning\tsoilWater." << key << ": " << e.what() << "; using the default" << std::endl;
             }
         };
+        // 只在数值落入给定闭区间时覆盖参数，越界或类型错误则告警。
         const auto number = [&](const char* key, double& target, double low, double high) {
             if (!j.contains(key)) return;
             try {
@@ -150,6 +161,7 @@ struct CpuWaterInput {
         }
     }
 
+    // 返回节点的降雨和灌溉脉冲，未登记的节点两项均为零。
     std::array<double, 2> amounts(int node) const {
         const auto it = pulses.find(node);
         return it == pulses.end() ? std::array<double, 2>{} : it->second;

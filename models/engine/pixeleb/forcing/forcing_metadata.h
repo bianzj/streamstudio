@@ -7,7 +7,7 @@
 //   3. ForcingMetadata：整份元数据（时间、网格、站点、变量、高度订正、空间插值）
 //   4. 预设：era5、era5-land、gldas-noah-*、station-csv（forcingPresetNames / forcingPresetJson）
 //   5. 解析与校验：parseForcingMetadata、resolveForcingMetadata、checkForcingAgainstNames
-//   6. 换算函数：单位表、水汽压/露点、气压/海拔、晴空长波回退（Prata / Swinbank）
+//   6. 换算函数：单位表、水汽压/露点、气压/海拔、晴空长波回退（Prata / Brutsaert / Swinbank）
 // 数据流：预设名/JSON 文件/内联 JSON → ForcingMetadata → era5.cpp 与 station_source.cpp 按其读取并
 //   标准化为 t2m d2m sp u10 v10 ssrd strd（可选 skt swvl1 z）→ pixel_forcing → EB
 // 约定：标准量采用 ERA5 命名与 SI 单位；水汽压 hPa，气压 Pa，气温 K；
@@ -38,6 +38,7 @@ struct ForcingIssues {
     std::vector<std::string> warnings;
     void error(const std::string& text);
     void warning(const std::string& text);
+    // 只有错误会阻止解析通过，警告不使元数据失效。
     bool ok() const { return errors.empty(); }
     std::string errorText() const;  // all errors, one per line
 };
@@ -64,6 +65,7 @@ struct ForcingChannel {
     bool hasRange = false;
     double rangeMin = 0.0, rangeMax = 0.0;
     double thickness_m = 0.0;         // soilMoisture in kg m-2
+    // 判断数值缩放与单位换算是否均为恒等变换。
     bool identity() const { return scale == 1.0 && offset == 0.0 && unitFactor == 1.0 && unitOffset == 0.0; }
 };
 
@@ -125,6 +127,7 @@ struct ForcingMetadata {
     std::vector<std::string> notes;               // informational (height corrections) and warnings of the parse
     std::vector<std::string> warnings;
 
+    // 根据数据组织形式选择站点路径，与产品名称无关。
     bool station() const { return form == "station"; }
     // True for the identity ERA5 / ERA5-Land layout (names t2m ... with SI units): the data go through unchanged.
     bool era5Layout() const;

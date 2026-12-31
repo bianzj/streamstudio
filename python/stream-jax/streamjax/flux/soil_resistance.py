@@ -39,28 +39,23 @@ class HiStreamSoilSurface(NamedTuple):
     dry: jnp.ndarray
 
 
-def _fraction(value):
-    value = jnp.asarray(value)
-    return jnp.where(value > 1.0, value / 100.0, value)
-
-
 def histream_soil_surface(moisture, reference_moisture, fixed_resistance=None, *, scale=None,
                           saturated_moisture=None, method=None, settings=None):
-    """Resolve local soil moisture (negative → the material reference; > 1 → percent) and the surface resistance.
+    """Resolve local soil moisture in m³/m³ (negative → material reference) and surface resistance.
 
     ``scale`` is accepted for the old call signature and ignored (the ve θref/θ scaling was removed).
     """
     s = default_settings("fe") if settings is None else settings
     method = _method("soilResistanceMethod", method, default=s["method.soilResistanceMethod"])
-    reference = _fraction(reference_moisture)
+    reference = jnp.asarray(reference_moisture)
     local = jnp.asarray(moisture)
-    effective = jnp.where(local >= 0.0, _fraction(local), reference)
+    effective = jnp.where(local >= 0.0, local, reference)
     if method == "constant":
         fixed = s["param.soil.fixed_resistance"] if fixed_resistance is None else fixed_resistance
         resistance = jnp.zeros_like(effective) + jnp.maximum(fixed, 0.0)
     elif method == "sellers":
         theta_s = s["param.soil.saturated_moisture_default"] if saturated_moisture is None else saturated_moisture
-        resistance = ue.sellers_soil_resistance(effective, _fraction(theta_s), xp=jnp)
+        resistance = ue.sellers_soil_resistance(effective, theta_s, xp=jnp)
     else:
         raise ValueError(f"soil_resistance: unknown method {method!r}; use 'constant' or 'sellers'")
     return HiStreamSoilSurface(resistance, effective, jnp.zeros_like(effective, dtype=bool))

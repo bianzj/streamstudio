@@ -19,7 +19,9 @@ namespace facetrt_model {
 // 类：Buffer —— 阶段式生命周期中的“缓冲区”阶段（仅维护 FacetrtIO::bufferReady）。
 class Buffer {
 public:
+    // 上传阶段就绪后才允许进入描述符阶段。
     bool createBuffer(std::shared_ptr<FacetrtIO>& modelio);
+    // 只清除 bufferReady，保留上传状态。
     void destroy(std::shared_ptr<FacetrtIO>& modelio);
 };
 

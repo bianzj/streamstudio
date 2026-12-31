@@ -5,7 +5,7 @@
 //   1. Buffer::createBuffer：要求 uploadReady，成功后 bufferReady = true
 //   2. Buffer::destroy：bufferReady = false
 // 说明：这里只是对 setup→upload→create 阶段顺序的状态机封装，不创建真实 GPU 缓冲；
-//   实际的 Vulkan 资源由 facetrt/facetrtcore.cpp 在 runFacetEBCore 内部创建。
+//   只有运行时选择 GPU 路径，才由 shared/physics 下的求解核心初始化设备资源。
 // ==========================================================================
 
 #include "buffer.h"

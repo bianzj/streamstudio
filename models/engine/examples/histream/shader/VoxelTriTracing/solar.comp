@@ -1,5 +1,6 @@
 // ==========================================================================
-// 文件：cases/VoxelTriTracing/solar.comp（VoxelRT：体元三角形追踪变体的“太阳/初始项”计算着色器）
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
+// VoxelTriTracing/solar.comp：为后续漫射迭代准备直接透过率与初始辐射项。
 // 功能：对每个体元（一个线程一个体元）计算：(a) 体元中心沿太阳方向的透过率 voxelDirs.solar；
 //   (b) 沿 DIFFUSE_ANGLE_NUM 个漫射方向发射射线，得到零阶（单次）诱导辐射 voxelRads.induced，
 //   即天空辐射 + 其它体元/土壤的热发射；并把 cumulated 初始化为 induced。
@@ -12,9 +13,9 @@
 //   → 本着色器 → voxelDirs[].solar、voxelRads[].induced/cumulated（下标见约定）
 //   → 后续 diffuse.comp（多次散射迭代）、outImageTri.comp（成像）读取。
 // 约定：y 轴向上（ray.direction.y > 0 视为上半球/天空）；voxelRads 下标 =
-//   (体元 * waveNum + 波段) * DIFFUSE_ANGLE_NUM + 漫射方向；lightSet.direction 为指向太阳的方向（待核对）；
-//   波长 > 50 视为 nm 并换算为 um；波长 > 2.5 um 视为热红外波段（只算热发射，光学波段本阶段为 0）。
-// 注意：本着色器 TIR 项只考虑发射，不含反射太阳光；太阳散射在 diffuse.comp 中处理（待核对）。
+//   (体元 * waveNum + 波段) * DIFFUSE_ANGLE_NUM + 漫射方向；TraversalDirection 沿 lightSet.direction 朝太阳追踪。
+//   波长 > 50 按 nm 转为 µm；启用温度且波长 > 2.5 µm 时累计热发射，短波在本阶段只计逸出方向的天空散射。
+// 热波段不含反射太阳光；maxIteration > 1 时，diffuse.comp 才向非热分支加入太阳直射的散射贡献。
 // ==========================================================================
 
 #version 460
@@ -318,8 +319,8 @@ bool Voxel_raytracing_diffuse_single(vec3 voxelPos0, uint bufferId0, NanoVDBLink
                                 // hot spot
                                 float thermalRadiance = Planck(wavelength, sunlitTemperature) * hotspot
                                                         + Planck(wavelength, shadedTemperature) * (alpha_toVoxel - hotspot);
-                                // 植被热发射 = 日照/阴影 Planck 辐射混合 × 发射率 (1−ρ−τ) × 该体元吸收比例 (1−alpha_voxel)。
-                                //   日照部分权重 = 热点因子 hotspot，阴影部分 = alpha_toVoxel − hotspot（待核对）。
+                                // 植被热发射 = 日照/阴影 Planck 辐亮度混合 × 发射率 (1−ρ−τ) × 体元截获比例 (1−alpha_voxel)。
+                                // 日照和阴影权重分别为 hotspot 与 alpha_toVoxel − hotspot，二者之和为路径透过率 alpha_toVoxel。
                                 radiance += thermalRadiance * (1 - refl - trans) * (1 - alpha_voxel);
                                 // // get sunlit and shaded fraction and mixed them for an average result.
                                 // float sunlitTemperature = thermalMaterials[thermalId].sunlitTemperature;
@@ -351,7 +352,7 @@ bool Voxel_raytracing_diffuse_single(vec3 voxelPos0, uint bufferId0, NanoVDBLink
                     alpha_toVoxel = alpha_toVoxel * alpha_voxel;
                 }
                 // 土壤：不透明（alpha_voxel=1 仅作占位），按热发射累加后终止本方向射线。
-                //   注意：此分支用 canopy.G 估算光程，canopy 取自土壤实例的 canopyId（可能无意义，待核对）。
+                // 光程换算使用土壤实例 canopyId 对应的 canopy.G；此处未校验该参数是否适用于土壤。
                 if(typeId == TYPE_SOIL)
                 {
                     alpha_voxel = 1.0;

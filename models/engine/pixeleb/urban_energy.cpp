@@ -11,6 +11,7 @@
 #include "energy_kernels.h"
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/radiosity.h"
+#include "../shared/physics/physical_flow.h"
 #include "../shared/physics/unified_exchange.h"  // 2026-12-08 公式统一（规范 §0）
 
 #include <algorithm>
@@ -32,6 +33,7 @@ constexpr double kMaxStep = 5.0;         // eb.MAX_TEMPERATURE_STEP
 // 2026-12-08 公式统一（规范 §1.7）：路面动量粗糙度 z0 = 0.05 m（TEB，Masson 2000 的 z0_road）。
 constexpr double kRoadRoughness = 0.05;
 
+// 按观测方位与建筑朝向的夹角计算建筑的有效遮挡深度。
 double obstructionDepth(const UrbanBuilding& b, double zenith, double azimuth, double origin = 0.0)
 {
     const double relative = (azimuth - b.azimuth) * kDeg;
@@ -76,6 +78,7 @@ struct CanopyOp {
     std::unique_ptr<HomCanopy> homNodes;
     const CanopyNodes* nodes = nullptr;
 
+    // 根据冠层类型求各组分的首次和全阶吸收，分别保留直达项和多次散射的贡献。
     void absorbed(double soilAlbedo, double rho, double tau, const double arrivals[6], const double* sources, double first[3],
                   double total[3]) const
     {
@@ -88,6 +91,7 @@ struct CanopyOp {
             structuredAbsorbed(*nodes, soilAlbedo, rho, tau, arrivals, sources, first, total);
         }
     }
+    // 将天空漫射按节点逃逸和容量权重分配到冠层各状态。
     void skyArrivals(double out[6]) const
     {
         for (int k = 0; k < 6; ++k) out[k] = 0.0;
@@ -96,6 +100,7 @@ struct CanopyOp {
         if (!(sum > 0.0)) return;
         for (int i = 0; i < n; ++i) out[2 * i + 1] = escape[i] * capacity[i] / sum;
     }
+    // 将直射光束的到达份额写入对应节点的受光状态，其他项清零。
     void beamArrivals(double out[6]) const
     {
         for (int k = 0; k < 6; ++k) out[k] = 0.0;
@@ -114,6 +119,7 @@ struct CanopyOp {
     void means(const double perNode[3], bool soilMask, double& sunlit, double& shaded) const
     {
         const double* area = soilMask ? soilArea : leafArea;
+        // 在同类节点内按受光或阴影份额加权，避免混合土壤与植被。
         const auto mean = [&](bool sunPart) {
             double weights[3]{}, sum = 0.0;
             for (int i = 0; i < n; ++i)
@@ -133,6 +139,7 @@ struct CanopyOp {
     }
 };
 
+// 从街道植被参数构造均质或结构冠层交换算子；无植被时返回空算子。
 CanopyOp makeCanopy(const UrbanCanopy& c, double sza, double saa, bool lit, double buildingSun)
 {
     CanopyOp op;
@@ -189,6 +196,7 @@ CanopyOp makeCanopy(const UrbanCanopy& c, double sza, double saa, bool lit, doub
 // urban_energy._facade_means：照亮 / 未照亮墙面按面积加权平均。
 void facadeMeans(const UrbanGeometry& g, const double values[4], double& sunlit, double& shaded)
 {
+    // 按朝向筛选受光或阴影墙面，再依据对应墙面面积取平均。
     const auto mean = [&](bool sun) {
         double weights[4], sum = 0.0;
         for (int k = 0; k < 4; ++k) { weights[k] = g.walls[k] * (g.sun[k] == sun ? 1.0 : 0.0); sum += weights[k]; }
@@ -255,6 +263,7 @@ std::vector<double> implicitProfile(const std::vector<double>& old, double surfa
 
 }  // namespace
 
+// 根据建筑占地和太阳方向计算屋顶、墙面与街道的几何和受光份额。
 UrbanGeometry urbanGeometry(const UrbanEnergySetup& s, double sza, double saa, bool litSurface)
 {
     UrbanGeometry g;
@@ -279,6 +288,7 @@ UrbanGeometry urbanGeometry(const UrbanEnergySetup& s, double sza, double saa, b
     return g;
 }
 
+// 按光谱组求建筑与街道植被之间的短波交换，分配到八个能量组分。
 UrbanShortwave urbanShortwave(const UrbanEnergySetup& s, const std::vector<double>& beamBins, const std::vector<double>& diffuseBins,
                               const std::vector<double>& photon, const std::vector<float>& leafRho,
                               const std::vector<float>& leafTau, double sza, double saa, bool litSurface)
@@ -384,6 +394,7 @@ UrbanShortwave urbanShortwave(const UrbanEnergySetup& s, const std::vector<doubl
     return out;
 }
 
+// 联合天空下行辐射与各组分热发射，求城市八组分的长波吸收。
 std::array<double, 8> urbanLongwave(const UrbanEnergySetup& s, double skyIrradiance, const std::array<double, 8>& t,
                                     double sza, double saa, bool litSurface, double sigma)
 {
@@ -450,6 +461,7 @@ std::array<double, 8> urbanLongwave(const UrbanEnergySetup& s, double skyIrradia
     return result;
 }
 
+// 分别计算屋顶、墙面与街道的空气动力阻抗，并约束阻抗上限。
 UrbanResistances urbanResistances(const UrbanEnergySetup& s, double referenceHeight, double canopyHeight, double leafWidth,
                                   double minWind, double maxResistance, double windSpeed, double airTemperature, double density,
                                   double inverseObukhov, double sceneSensible, double pressureHPa)
@@ -516,6 +528,7 @@ double surfaceResistance(double deltaT, double cosTilt, double wind, double dens
     return std::clamp(std::min(ra, cap), 1.0, std::max(cap, 1.0));
 }
 
+// 隐式推进围护结构温度，返回外表面向内的导热通量；仅在请求时写回新剖面。
 double envelopeFlux(double surfaceTemperature, const std::vector<double>& profile, double dt, double conductivity,
                     double capacity, double thickness, double indoor, int layers, std::vector<double>* next,
                     double indoorHeatTransferCoefficient)
@@ -530,10 +543,12 @@ double envelopeFlux(double surfaceTemperature, const std::vector<double>& profil
     return conductivity * (nodes[0] - nodes[1]) / dz;
 }
 
+// 初始化八组分温度和反馈量；屋顶从地表初温、墙面从室温、街道按土壤方法起转。
 void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup, double initial, SoilHeatMethod method,
-                          double bottomTemperature)
+                          double bottomTemperature, double streetCap)
 {
     state.temperatures.fill(initial);
+    state.previousSunlit.fill(-1.0);
     state.inverseObukhov = 0.0;
     state.sceneSensible = 0.0;
     // TiRT pipeline：屋顶剖面初值全部取地表初温，墙面剖面全部取室内温度。2026-12-08 公式统一（规范 §1.18）：
@@ -541,8 +556,10 @@ void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup
     for (int k = 0; k < 4; ++k)
         state.envelope[k].assign(setup.envelopeLayers + 1, k < 2 ? initial : setup.indoorTemperature);
     state.streetSun = SoilThermalState{};
-    state.streetSun.history = {initial};
-    if (method == SoilHeatMethod::Depth) initializeColumn(state.streetSun.profile, initial, initial, initial, bottomTemperature);
+    const double street = streetCap > 0.0 ? std::min(initial, streetCap) : initial;
+    state.temperatures[4] = state.temperatures[5] = street;
+    state.streetSun.history = {street};
+    if (method == SoilHeatMethod::Depth) initializeColumn(state.streetSun.profile, street, street, street, bottomTemperature);
     state.streetShade = state.streetSun;
 }
 
@@ -557,6 +574,7 @@ struct UrbanHooks {
     bool lit;
 };
 
+// 将单源迭代核传入的八个候选温度转换为城市长波吸收量。
 void urbanLongwaveHook(const void* context, const double* t, double* out)
 {
     const auto& h = *static_cast<const UrbanHooks*>(context);
@@ -566,6 +584,7 @@ void urbanLongwaveHook(const void* context, const double* t, double* out)
     for (int k = 0; k < 8; ++k) out[k] = lw[k];
 }
 
+// 按组分选择屋顶或墙体导热、街道表温卷积或土柱求解，不提交下一时次状态。
 double urbanGroundHook(const void* context, int k, double temperature)
 {
     const auto& h = *static_cast<const UrbanHooks*>(context);
@@ -590,15 +609,21 @@ UrbanEnergyResult solveUrbanEnergyNode(const UrbanEnergySetup& s, const EnergySu
                                        const UrbanShortwave& sw, double sza, double saa, bool litSurface, double dt,
                                        UrbanEnergyState& state)
 {
-    pxd::PxeUrbanNode u = packUrbanNode(s, surface, forcing, sw, sza, saa, litSurface, dt, state, false);
+    pxd::PxeUrbanNode u{};
     const UrbanHooks hooks{&s, &surface, &forcing, &state, sza, saa, dt, litSurface};
-    u.cpuLongwave = &urbanLongwaveHook;
-    u.cpuGround = &urbanGroundHook;
-    u.cpuContext = &hooks;
     const pxd::PxeSurface leaf = pixelEnergySurface(surface, 0);
-    pxd::PxeUrbanState p = pixelUrbanState(state);
-    const pxd::PxeUrbanResult r = pxd::pxe_solveUrbanNode(leaf, u, p);
-    commitUrbanState(s, surface, dt, p, state);
+    pxd::PxeUrbanState p{};
+    pxd::PxeUrbanResult r{};
+    physical_flow::runEnergyStep(
+        [&] {
+            u = packUrbanNode(s, surface, forcing, sw, sza, saa, litSurface, dt, state, false);
+            p = pixelUrbanState(state);
+            u.cpuLongwave = &urbanLongwaveHook;
+            u.cpuGround = &urbanGroundHook;
+            u.cpuContext = &hooks;
+        },
+        [&] { r = pxd::pxe_solveUrbanNode(leaf, u, p); },
+        [&] { commitUrbanState(s, surface, dt, p, state); });
     return pixelUrbanResult(r, u);
 }
 

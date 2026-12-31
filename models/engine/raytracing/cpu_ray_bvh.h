@@ -1,3 +1,5 @@
+// CPU 射线求交接口：约定射线参数范围、局部网格与实例变换，并区分最近命中和遮挡查询。
+
 #pragma once
 
 #include <array>
@@ -18,6 +20,7 @@ struct Ray {
     // Voxel proxies use Vulkan's float relative coordinates, notably at shared
     // edges. Other users retain the original double-precision intersection.
     bool voxelCoordinates = false;
+    // 仅体素代理将相对坐标舍入到 float，以对齐 Vulkan 在共享边界处的判定。
     double relative(double coordinate, int axis) const {
         const double delta = coordinate - origin[axis];
         return voxelCoordinates ? static_cast<double>(static_cast<float>(delta)) : delta;

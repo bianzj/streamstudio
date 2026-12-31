@@ -4,7 +4,7 @@
 // 主要模块：
 //   1. Buffer::createBuffer：要求 uploadReady，成功后 bufferReady = true
 //   2. Buffer::destroy：bufferReady = false
-// 说明：仅为阶段状态机，不创建真实 GPU 缓冲；实际 Vulkan 资源由 facetrtcore.cpp 内部创建。
+// 说明：仅为阶段状态机，不创建真实 GPU 缓冲；设备资源由 runFacetRTCore 的 GPU 分支初始化。
 // ==========================================================================
 
 #include "buffer.h"

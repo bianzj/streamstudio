@@ -67,7 +67,7 @@
 // Sum-of-exponentials modes of the soil method-1 history beyond TLASTNUM nodes
 // (SoilSet.inertiaHistory = 1); keep equal to shader/global.glsl.
 #define SOIL_MEMORY_MODES 12
-// 传感器默认几何：SENSOR_HEIGHT 为相机距场景原点的距离（场景单位），SENSOR_FOV 为窄视场角（正射相机用，单位待核对），
+// 传感器默认几何：SENSOR_HEIGHT 为相机距场景原点的距离（场景单位），SENSOR_FOV 为窄视场角（度，构造透视矩阵前转为弧度），
 // ANGLE_COR 为避开 0°/45° 等特殊角度的偏移量（度），见 geometry.cpp。
 #define SENSOR_HEIGHT 3000
 #define SENSOR_FOV    0.5
@@ -92,7 +92,7 @@ using BufferT = nanovdb::HostBuffer;
 
 
 // 枚举：VoxelEB 计算阶段（大致按流水线顺序）：直射可见光近红外/热红外、可见光近红外散射、热红外漫射、
-// 生化、空气动力、蒸散、能量收支、更新叶温/温度历史、流体（LBM）、输出等；gap 的含义待核对。
+// 生化、空气动力、蒸散、能量收支、更新叶温/温度历史、流体（LBM）、输出等；gap 阶段计算太阳方向的可见比例，写入 voxelDirs[].solar。
 // 各阶段的具体含义见 voxeleb 目录下对应着色器。
 enum class VoxelEBStage
 {
@@ -206,7 +206,7 @@ enum AeroType
 ///--------------------------------------------------------------------------
 
 // 结构：PROSPECT/Fluspect 与 BSM 土壤模型的光学系数表（按波长逐点，各向量长度应 >= N1，
-// 由 defined.h 读入、compo.cpp 使用）；wl_ 为波长，其余为折射率、各成分吸收系数等（待核对各列物理含义）。
+// 由 FileIO::readDefined 读入、Compo 使用）；wl_ 为波长，nr_/nw_ 为叶片/水的折射率，kw_ 为水吸收系数，gsv1_ 至 gsv3_ 为干土光谱基。
 struct OptCoeff
 {
 //    float * nr_, *kdm_, *kab_, *kw_, *ks_, *phiI_, *phiII_;
@@ -232,7 +232,7 @@ struct OptCoeff
 
 // 说明：成员一律带零值初始化——以 `T x;` 或 new 构造时不再读到栈上的垃圾值；已经写成 `T x{}` 的路径行为不变。
 // 缺省的物理取值（如 PROSPECT 常用参数）不在这里发明，解析层负责给出或报错。
-// 结构：Fluspect/PROSPECT 叶片参数：Cab 叶绿素、Cw 等效水厚度、Cdm 干物质、Cs 棕色素（待核对）、N 叶结构参数。
+// 结构：Fluspect/PROSPECT 叶片参数：Cab 叶绿素、Cw 等效水厚度、Cdm 干物质、Cs 棕色素、N 叶结构参数。
 struct FluspectParam
 {
     float Cab{0.0f};
@@ -246,11 +246,11 @@ struct FluspectParam
     float Anth{0.0f};
 };
 
-// 结构：BSM 土壤光谱模型参数：SMC 土壤含水量（缺省 25，按百分数写法；soil_tir_emissivity.h 同时兼容百分数与体积分数）、
-// BSMBrightness 亮度、BSMlat/BSMlon 光谱角参数（待核对）。2026-12-08 参数统一：BSMBrightness 缺省 0.5 → 0.25（classes.json）。
+// 结构：BSM 土壤光谱模型参数：SMC 土壤体积含水量（缺省 0.25 m³/m³）、
+// BSMBrightness 为亮度，BSMlat/BSMlon 为决定三条 GSV 基光谱权重的球坐标角（度），不是地理经纬度。亮度缺省值为 0.25。
 struct BSMParam
 {
-    float SMC{25.0f};
+    float SMC{0.25f};
     float BSMBrightness{0.25f};
     float BSMlat{25.0f};
     float BSMlon{45.0f};
@@ -654,7 +654,7 @@ struct Aabb
     glm::vec3 maximum;
 };
 
-// 体元模型（立方体/椭球）：包围盒与体元中心点（当前文件内的使用情况待核对）。
+// 体元模型：VoxelDesigner 的 createCube 和 createEllipsoid 分别为立方体和椭球填充包围盒及体元中心的整数坐标。
 struct VoxelModel  // <-- Cube, Ellipsoid
 {
     int modelId;

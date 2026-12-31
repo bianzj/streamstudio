@@ -10,7 +10,7 @@
 //      （多光谱迷彩的类别光谱）、THEMES（每个主题 5 种棚布与 5 种篷布）、MODELS（车辆 OBJ 来源）
 //   4. objBounds：由 OBJ 顶点算三轴尺寸，用作对象 dimensions
 //   5. addVehicleLineup：复制模型、写棚 OBJ、登记光谱/热记录、按 11 个位置生成对象条目
-// 数据流：调用方（示例生成脚本，待核对）传入 theme、11 个 spots、configuration、示例/项目根目录
+// 数据流：generate-forest-example.mjs 等调用方传入 theme、11 个 spots、configuration、示例/项目根目录
 //   → 写 models/*.obj 与 positions/*_position.txt → 返回对象 items 数组由调用方放入工程。
 // 约定：OBJ 为 Y 向上；棚的 X 方向为宽度，Z 为车长方向；位置文件一行 = 北、东、高度 0、缩放 1、旋转；
 //   spots 顺序 = [裸车, 5 个棚车位, 5 个篷布车位]，棚与其下的车共用同一位置；
@@ -36,19 +36,23 @@ import { join } from 'node:path'
 export function shadeCanopyObj({ width = 3.6, length = 6.4, eave = 2.4, ridge = 2.85, cell = 0.1, post = 0.06 } = {}) {
   const lines = ['# Stream Studio shade canopy (tools/vehicle-lineup.mjs)', 'o canopy_fabric', 'g canopy_fabric']
   const nx = Math.round(width / cell), nz = Math.round(length / cell)
+  // 按距屋脊的横向距离在脊高和檐高间插值。
   const height = (x) => ridge - (ridge - eave) * Math.abs(x) / (width / 2)
   for (let j = 0; j <= nz; j += 1) for (let i = 0; i <= nx; i += 1) {
     const x = -width / 2 + i * width / nx, z = -length / 2 + j * length / nz
     lines.push(`v ${x.toFixed(4)} ${height(x).toFixed(4)} ${z.toFixed(4)}`)
   }
+  // 将网格行列转为从一开始的 OBJ 顶点编号。
   const id = (i, j) => j * (nx + 1) + i + 1
   for (let j = 0; j < nz; j += 1) for (let i = 0; i < nx; i += 1) {
     lines.push(`f ${id(i, j)} ${id(i, j + 1)} ${id(i + 1, j + 1)}`, `f ${id(i, j)} ${id(i + 1, j + 1)} ${id(i + 1, j)}`)
   }
   let base = (nx + 1) * (nz + 1)
   lines.push('o canopy_frame', 'g canopy_frame')
+  // 生成支撑柱的底面和顶面顶点。
   const box = (cx, cz, size, y1) => {
     for (const y of [0, y1]) for (const [dx, dz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) lines.push(`v ${(cx + dx * size / 2).toFixed(4)} ${y.toFixed(4)} ${(cz + dz * size / 2).toFixed(4)}`)
+    // 按当前基准索引写出四边形面。
     const q = (a, b, c, d) => lines.push(`f ${base + a} ${base + b} ${base + c}`, `f ${base + a} ${base + c} ${base + d}`)
     q(1, 2, 3, 4); q(5, 8, 7, 6); q(1, 5, 6, 2); q(2, 6, 7, 3); q(3, 7, 8, 4); q(4, 8, 5, 1)
     base += 8
@@ -63,15 +67,17 @@ export function shadeCanopyObj({ width = 3.6, length = 6.4, eave = 2.4, ridge = 
 // CANOPY_FOOTPRINT：缺省棚的占地尺寸（m），供调用方排布车位时避让（与 shadeCanopyObj 缺省参数一致）。
 export const CANOPY_FOOTPRINT = { length: 6.4, width: 3.6 }
 
-// 光谱/纹理构造器：texture = 物理纹理（方差纹理，strength 为强度，repeatSize 为平铺尺寸，单位 m，待核对）；
+// 光谱/纹理构造器：texture 为反射率方差纹理，strength 为强度，repeatSize 为纹理重复尺寸（m）；
 //   fileSpectrum = 引用光谱库文本文件的光谱，refTir 为热红外反射率，preview 为仅用于显示的预览纹理，
 //   physical 为参与辐射计算的纹理；customSpectrum = 给定单一反射率的自定义光谱。
 const texture = (file, strength, repeatSize, extra = {}) => ({ enabled: true, fileName: `assets/texture-library/${file}`, strength, repeatSize, ...extra })
 const noTexture = { enabled: false, fileName: '', strength: 0.2, repeatSize: 2 }
+// 组合文件光谱、红外反射率和预览属性。
 const fileSpectrum = (name, label, file, refTir, preview, physical = noTexture, extra = {}) => ({
   name, label, model: 'file', fileName: `assets/spectral-library/${file}.txt`, reflectance: '0.20', transmittance: '0.0', refTir, tauTir: 0,
   previewTexture: preview ? { enabled: true, ...preview } : { enabled: false, preset: 'canvas', repeatSize: 0.6 }, physicalTexture: physical, params: {}, ...extra
 })
+// 构造指定反射率与显示颜色的自定义光谱。
 const customSpectrum = (name, label, reflectance, refTir, preview) => ({
   name, label, model: 'custom', reflectance: String(reflectance), transmittance: '0.0', refTir, tauTir: 0, params: {},
   previewTexture: preview ? { enabled: true, ...preview } : { enabled: false, preset: 'metal', repeatSize: 1.5 }, physicalTexture: noTexture
@@ -106,7 +112,7 @@ const WOODLAND_CLASSES = [
 
 // THEMES：按主题（desert / forest）给出 classSpectra、5 个遮阳棚（car 车型、paint 车漆光谱、棚布光谱）
 //   和 5 个篷布车光谱。第 2 个篷布车使用分类纹理的多光谱迷彩（classTexture.classes 的 color → spectralName）。
-//   openness / opennessTexture 为遮阳网的开孔率（0–1，待核对含义）。
+//   openness 表示固定开孔面积比例；opennessTexture 按图像灰度量化局部开孔率，软件上限为 0.95。
 // Five canopy fabrics and five tarps per theme, each a distinct spectrum + texture.
 const THEMES = {
   desert: {
@@ -176,6 +182,7 @@ export function addVehicleLineup({ theme, spots, configuration, exampleRoot, pro
   const set = THEMES[theme]
   if (!set) throw new Error(`Unknown vehicle theme: ${theme}`)
   if (spots.length !== 11) throw new Error(`Vehicle lineup needs 11 spots, got ${spots.length}`)
+  // 将选定车辆资产定位到示例工程的模型目录。
   const model = (key) => {
     const target = `models/${MODELS[key].source.split('/').pop()}`
     copyFileSync(join(projectRoot, MODELS[key].source), join(exampleRoot, target))
@@ -185,7 +192,7 @@ export function addVehicleLineup({ theme, spots, configuration, exampleRoot, pro
   writeFileSync(join(exampleRoot, files.canopy), shadeCanopyObj(), 'utf8')
 
   // 步骤：登记光谱与热记录——按名称去重；新增 canopy_temperature（日照/阴影初始温度 315/303，
-  //   单位按工程热记录约定，应为 K，待核对）。
+  //   单位为 K，与热预设编辑器的 sunlitTemperature / shadedTemperature 一致）。
   const existing = new Set(configuration.spectra.map((item) => item.name))
   for (const spectrum of [...SHARED_SPECTRA, ...set.classSpectra, ...set.canopies.map((entry) => entry.spectrum), ...set.tarps]) {
     if (!existing.has(spectrum.name)) { configuration.spectra.push(spectrum); existing.add(spectrum.name) }
@@ -200,6 +207,7 @@ export function addVehicleLineup({ theme, spots, configuration, exampleRoot, pro
   // mesh：构造一个网格组设置（光谱、热记录、材料；冠层固定为刚体 rigid_body）。
   // carMeshes：车辆各网格组的绑定——车漆组 + 车窗 + 轮胎(Black) + 灰饰件(Grey) + 前后灯。
   const mesh = (name, spectralName, thermalName = 'vehicle_temperature', materialName = body) => ({ name, spectralName, thermalName, materialName, canopyName: 'rigid_body' })
+  // 按车身分组绑定所选漆面及其他材质。
   const carMeshes = (car, paint) => [
     mesh(MODELS[car].paintGroup, paint), mesh('Windows', 'car_glass'), mesh('Black', 'tyre_rubber'),
     mesh('Grey', 'car_trim_grey'), mesh('Headlights', 'car_glass'), mesh('TailLights', 'car_glass')

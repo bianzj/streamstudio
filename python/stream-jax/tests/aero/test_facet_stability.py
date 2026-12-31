@@ -56,12 +56,14 @@ INVERSE_POINTS = np.array([
 ])
 
 
+# 在稳定度对照期间启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 准备原生 MOST 和逆长度参照接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     directory = tmp_path_factory.mktemp("facet-stability-native")
@@ -73,6 +75,7 @@ def native(tmp_path_factory):
         str(source), "-o", str(binary),
     ], check=True)
 
+    # 将原生输出按测试点分行。
     def call(mode, points):
         result = subprocess.run(
             [str(binary), mode],
@@ -84,21 +87,25 @@ def native(tmp_path_factory):
     return call
 
 
+# 同步提取动量、热量积分和局部梯度修正。
 def _most(zeta):
     return jnp.stack((psi_m(zeta, variant="fe"), psi_h(zeta, variant="fe"), phi_h(zeta, variant="fe")))
 
 
+# 按测试点组装摩擦速度与高度后求逆长度。
 def _inverse_obukhov(point):
     heat, density, temperature, ustar, height = point
     return inverse_obukhov(heat, density, temperature, Aero(0.0, 0.0, ustar, height), variant="fe")
 
 
+# 核对三项 MOST 修正的原生数值。
 def test_most_matches_native_values(native):
     actual = jax.jit(jax.vmap(_most))(MOST_ZETA)
     expected = native("most", MOST_ZETA[:, None])
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=2e-15)
 
 
+# 用原生中心差分检验光滑区的梯度。
 @pytest.mark.parametrize("zeta", [-4.5, -2.0, -0.3, -0.015, 0.025, 0.4, 0.9])
 def test_most_interior_gradient_matches_native_centered_difference(native, zeta):
     step = 1e-6
@@ -108,6 +115,7 @@ def test_most_interior_gradient_matches_native_centered_difference(native, zeta)
     np.testing.assert_allclose(jax.jacrev(_most)(zeta), expected, rtol=1e-5)
 
 
+# 中性点恰取稳定侧斜率。
 def test_most_neutral_uses_stable_side_derivative(native):
     step = 1e-6
     far_left, left, at, right, far_right = native(
@@ -122,12 +130,14 @@ def test_most_neutral_uses_stable_side_derivative(native):
     np.testing.assert_array_equal(jax.jacrev(_most)(0.0), [-5.0, -5.0, 5.0])
 
 
+# 限幅平台上的三个修正量导数均应为零。
 @pytest.mark.parametrize("zeta", [-6.0, 1.2])
 def test_most_clamped_plateau_has_zero_gradient(zeta):
     np.testing.assert_array_equal(jax.jacfwd(_most)(zeta), np.zeros(3))
     np.testing.assert_array_equal(jax.jacrev(_most)(zeta), np.zeros(3))
 
 
+# 限幅端点的导数取两侧斜率中点。
 @pytest.mark.parametrize("zeta", [-5.0, 1.0])
 def test_most_clamp_endpoint_uses_midpoint_of_one_sided_slopes(native, zeta):
     step = 1e-6
@@ -139,12 +149,14 @@ def test_most_clamp_endpoint_uses_midpoint_of_one_sided_slopes(native, zeta):
     np.testing.assert_allclose(jax.jacrev(_most)(zeta), midpoint, rtol=1e-5)
 
 
+# 对照原生逆奥布霍夫长度。
 def test_inverse_obukhov_matches_native_values(native):
     actual = jax.jit(jax.vmap(_inverse_obukhov))(INVERSE_POINTS)
     expected = native("inverse_obukhov", INVERSE_POINTS)[:, 0]
     np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=2e-15)
 
 
+# 检查逆长度对输入的导数与原生扰动结果。
 @pytest.mark.parametrize("point", INVERSE_POINTS, ids=[
     "stable-clamp", "stable-interior", "neutral", "unstable-interior", "unstable-clamp",
 ])
@@ -161,6 +173,7 @@ def test_inverse_obukhov_gradient_matches_native_centered_difference(native, poi
     np.testing.assert_allclose(reverse, expected, rtol=1e-5, atol=5e-12)
 
 
+# 稳定度参数饱和时逆长度仍应依赖高度。
 @pytest.mark.parametrize(("point", "bound"), [(INVERSE_POINTS[0], 1.0), (INVERSE_POINTS[-1], -5.0)])
 def test_inverse_obukhov_saturated_zeta_retains_height_dependence(point, bound):
     height = point[-1]
@@ -170,6 +183,7 @@ def test_inverse_obukhov_saturated_zeta_retains_height_dependence(point, bound):
     np.testing.assert_allclose(jax.grad(_inverse_obukhov)(point), expected, rtol=1e-12, atol=0)
 
 
+# 检验限幅点高度导数的双侧平均规则。
 @pytest.mark.parametrize(("heat", "height", "bound"), [(-251.0, 0.5, 1.0), (251.0, 2.5, -5.0)])
 def test_inverse_obukhov_at_clamp_uses_midpoint_height_derivative(native, heat, height, bound):
     # Dyadic scales of kappa*g and cp make the raw inverse exactly +/-2

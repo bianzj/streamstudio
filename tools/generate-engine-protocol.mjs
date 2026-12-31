@@ -19,8 +19,16 @@ export const PROTOCOL_PATH = join(PROJECT_ROOT, 'protocol', 'engine.json')
 export const HEADER_PATH = join(PROJECT_ROOT, 'models', 'engine', 'shared', 'physics', 'engine_protocol_generated.h')
 export const MODULE_PATH = join(PROJECT_ROOT, 'src', 'renderer', 'src', 'engine-protocol.generated.js')
 
+// 输出数值字面量时统一将负零写成 0，避免两种语言的文本表示漂移。
 const number = (value) => (Object.is(value, -0) ? '0' : String(value))
+// 先转为字符串再用 JSON 转义引号和反斜线，供 C++ 头文件插入字面量。
 const cppStr = (value) => JSON.stringify(String(value))
+
+// 校验器和两端生成器必须看到完全相同的别名集合，包括隐含的展示名和工作台名称。
+function solverAliases(solver) {
+  const values = [solver.id, solver.legacy, solver.label, solver.ui, ...(solver.aliases ?? [])]
+  return [...new Set(values.map((value) => String(value).trim().toLowerCase()))]
+}
 
 // 读取并做最小校验：缺字段或类型不对直接失败，避免生成半截常量。
 export function readProtocol() {
@@ -58,10 +66,9 @@ export function readProtocol() {
     }
     if (seenIds.has(solver.id)) throw new Error(`protocol.solvers 重复 id: ${solver.id}`)
     seenIds.add(solver.id)
-    const aliases = Array.isArray(solver.aliases) ? solver.aliases : [solver.id]
-    for (const alias of aliases) {
-      const lowered = String(alias).trim().toLowerCase()
-      if (!lowered) continue
+    if (solver.aliases != null && !Array.isArray(solver.aliases)) throw new Error(`protocol.solvers.${solver.id}.aliases 须为数组`)
+    for (const lowered of solverAliases(solver)) {
+      if (!lowered) throw new Error(`protocol.solvers.${solver.id} 含空别名`)
       if (seenAliases.has(lowered)) throw new Error(`protocol.solvers 重复别名: ${lowered}`)
       seenAliases.add(lowered)
     }
@@ -80,8 +87,7 @@ export function renderHeader(protocol) {
   const idRows = solvers.map((s) => cppStr(s.id)).join(', ')
   const aliasPairs = []
   for (const s of solvers) {
-    const all = new Set([s.id, s.legacy, s.label, s.ui, ...(s.aliases || [])].map((v) => String(v).trim().toLowerCase()))
-    for (const alias of all) aliasPairs.push(`  {${cppStr(alias)}, ${cppStr(s.id)}},`)
+    for (const alias of solverAliases(s)) aliasPairs.push(`  {${cppStr(alias)}, ${cppStr(s.id)}},`)
   }
   const lines = [
     '// AUTO-GENERATED FILE. DO NOT EDIT.',
@@ -133,6 +139,7 @@ export function renderHeader(protocol) {
     ...aliasPairs,
     '}};',
     '',
+    '// Compare ASCII protocol tokens without locale-dependent case folding.',
     'inline bool asciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {',
     '  if (a.size() != b.size()) return false;',
     '  for (std::size_t i = 0; i < a.size(); ++i) {',
@@ -143,7 +150,12 @@ export function renderHeader(protocol) {
     '  return true;',
     '}',
     '',
+    '// Accept surrounding ASCII whitespace in CLI arguments and project keys, just as the JS reader does.',
     'inline const SolverDescriptor* findSolver(std::string_view raw) noexcept {',
+    '  constexpr std::string_view spaces = " \\t\\n\\r\\f\\v";',
+    '  const auto start = raw.find_first_not_of(spaces);',
+    '  if (start == std::string_view::npos) return nullptr;',
+    '  raw = raw.substr(start, raw.find_last_not_of(spaces) - start + 1);',
     '  for (const auto& pair : kSolverAliases) {',
     '    if (asciiEqualsIgnoreCase(raw, pair.alias)) {',
     '      for (const auto& solver : kSolvers) {',
@@ -154,21 +166,25 @@ export function renderHeader(protocol) {
     '  return nullptr;',
     '}',
     '',
+    '// Return the engine section key, or an empty view for an unknown mode.',
     'inline std::string_view canonicalSolverMode(std::string_view raw) noexcept {',
     '  const auto* solver = findSolver(raw);',
     '  return solver ? solver->id : std::string_view{};',
     '}',
     '',
+    '// Return the historical e-prefixed name used by older project files.',
     'inline std::string_view legacySolverMode(std::string_view raw) noexcept {',
     '  const auto* solver = findSolver(raw);',
     '  return solver ? solver->legacy : std::string_view{};',
     '}',
     '',
+    '// Only registered pixel modes may use the image input pipeline.',
     'inline bool isPixelSolver(std::string_view raw) noexcept {',
     '  const auto* solver = findSolver(raw);',
     '  return solver != nullptr && solver->domain == "pixel";',
     '}',
     '',
+    '// Scene modes include standalone ray tracing, but exclude unknown tokens.',
     'inline bool isSceneSolver(std::string_view raw) noexcept {',
     '  const auto* solver = findSolver(raw);',
     '  return solver != nullptr && solver->domain == "scene";',
@@ -194,7 +210,7 @@ export function renderModule(protocol) {
     `  abortExitCode: ${number(energy.abortExitCode)}`
   ].join(',\n')
   const solverLines = solvers.map((s) => {
-    const aliases = [...new Set([s.id, s.legacy, s.label, s.ui, ...(s.aliases || [])].map((v) => String(v).trim().toLowerCase()))]
+    const aliases = solverAliases(s)
     return `  Object.freeze({ id: ${JSON.stringify(s.id)}, family: ${JSON.stringify(s.family)}, physics: ${JSON.stringify(s.physics)}, domain: ${JSON.stringify(s.domain)}, label: ${JSON.stringify(s.label)}, legacy: ${JSON.stringify(s.legacy)}, ui: ${JSON.stringify(s.ui)}, aliases: Object.freeze(${JSON.stringify(aliases)}) })`
   }).join(',\n')
   const idList = solvers.map((s) => JSON.stringify(s.id)).join(', ')
@@ -225,26 +241,32 @@ export function renderModule(protocol) {
     '  for (const alias of solver.aliases) SOLVER_BY_ALIAS.set(alias, solver)',
     '}',
     '',
+    '// 忽略大小写与首尾空白查协议别名；未登记的模式返回 null。',
     'export function solverDescriptor(mode) {',
     "  return SOLVER_BY_ALIAS.get(String(mode ?? '').trim().toLowerCase()) || null",
     '}',
     '',
+    '// 取得引擎工程使用的标准段名，未知模式返回空串。',
     'export function normalizeSolverMode(mode) {',
     "  return solverDescriptor(mode)?.id || ''",
     '}',
     '',
+    '// 兼容旧工程需要的 e 前缀名称，不等同于像元工作台的 ui 名。',
     'export function legacySolverMode(mode) {',
     "  return solverDescriptor(mode)?.legacy || ''",
     '}',
     '',
+    '// 展示协议标签；未知值保留原文，便于排错。',
     'export function solverLabel(mode) {',
     "  return solverDescriptor(mode)?.label || String(mode ?? '')",
     '}',
     '',
+    '// 仅已登记的影像求解器可进入像元管线。',
     'export function isPixelSolver(mode) {',
     "  return solverDescriptor(mode)?.domain === 'pixel'",
     '}',
     '',
+    '// 三维域含独立的 RayTracing，未知模式不归入任何域。',
     'export function isSceneSolver(mode) {',
     "  return solverDescriptor(mode)?.domain === 'scene'",
     '}',
@@ -252,6 +274,7 @@ export function renderModule(protocol) {
   ].join('\n')
 }
 
+// 从同一协议快照生成两份预期内容，使写入和只读校验共用生成规则。
 export function expectedFiles(protocol = readProtocol()) {
   return [
     { path: HEADER_PATH, content: renderHeader(protocol) },

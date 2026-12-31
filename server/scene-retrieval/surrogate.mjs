@@ -54,15 +54,19 @@ const BASE_FEATURES = ['laiMean', 'cover', 'visibleSoilMoisture', 'soilMoistureM
 const RING0 = 7   // 第一个邻域环特征的下标
 const NB = BASE_FEATURES.length
 
+// 从固定种子创建可复现的均匀及正态抽样器。
 function makeRng(seed) {
   let s = (Number(seed) >>> 0) || 1
+  // 推进线性同余状态，避免抽到零端点。
   const uniform = () => { s = (s * 1664525 + 1013904223) >>> 0; return (s + 0.5) / 4294967296 }
+  // 将一对均匀样本变换为正态样本。
   const gauss = () => Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform())
   return { uniform, gauss }
 }
 
 // ---------- MLP ----------
 class Member {
+  // 配置共享参数布局及各层前后向缓冲区。
   constructor(nIn, nOut, h, rng) {
     Object.assign(this, { nIn, nOut, h })
     this.oW1 = 0; this.ob1 = h * nIn; this.oW2 = this.ob1 + h; this.ob2 = this.oW2 + h * h
@@ -76,6 +80,7 @@ class Member {
     this.a1 = new Float64Array(h); this.d1 = new Float64Array(h); this.a2 = new Float64Array(h); this.d2 = new Float64Array(h)
     this.y = new Float64Array(nOut); this.dz2 = new Float64Array(h); this.dz1 = new Float64Array(h)
   }
+  // 从指定样本偏移开始计算网络输出并缓存激活信息。
   forward(x, xo) {
     const { p, h, nIn, nOut, a1, d1, a2, d2, y } = this
     for (let j = 0; j < h; j += 1) {
@@ -101,6 +106,7 @@ class Member {
     }
     return y
   }
+  // 由输出梯度反传并累积网络梯度。
   backward(x, xo, dy) {
     const { p, g, h, nIn, nOut, a1, d1, a2, d2, dz2, dz1 } = this
     dz2.fill(0)
@@ -150,6 +156,7 @@ class Member {
       }
     }
   }
+  // 按步数修正一阶、二阶矩偏差并施加权重衰减。
   adam(lr, weightDecay) {
     this.t += 1
     const b1 = 0.9, b2 = 0.999, c1 = 1 - b1 ** this.t, c2 = 1 - b2 ** this.t
@@ -164,7 +171,9 @@ class Member {
   }
 }
 
+// 用多个神经网络估计同景多波段响应及成员间差异。
 export class SurrogateEnsemble {
+  // 合并训练配置并初始化集成成员。
   constructor(nIn, nOut, config = {}) {
     this.cfg = { ...SURROGATE_DEFAULTS, ...config }
     this.nIn = nIn; this.nOut = nOut
@@ -189,6 +198,7 @@ export class SurrogateEnsemble {
     }
     this.norm = { xm, xs, ym, ys }
   }
+  // 建立样本归一化尺度后按指定步数训练成员。
   fit(samples, steps) {
     if (!this.norm) this.setNormalization(samples)
     const { nIn, nOut } = this, { xm, xs, ym, ys } = this.norm
@@ -297,6 +307,7 @@ export function featurize(support, access, x, k, withGrad) {
   const nF = NB + G + (access.extraCount || 0)
   const f = new Float64Array(nF)
   const g = withGrad ? Array.from({ length: nF }, () => new Map()) : null
+  // 稀疏累加有有效状态索引且非零的特征导数。
   const add = (feature, index, value) => { if (index >= 0 && value !== 0) g[feature].set(index, (g[feature].get(index) || 0) + value) }
   for (const cell of support.cells) {
     const [L, li] = access.L(cell.lu, x)
@@ -348,6 +359,7 @@ function cholesky(A) {
   }
   return L
 }
+// 用三角因子依次做前代与回代。
 function solve(L, b) {
   const n = L.length, y = new Float64Array(n), x = new Float64Array(n)
   for (let i = 0; i < n; i += 1) { let s = b[i]; for (let k = 0; k < i; k += 1) s -= L[i][k] * y[k]; y[i] = s / L[i][i] }
@@ -389,6 +401,7 @@ export async function surrogateRetrieval(a) {
   if (!groupList.length) return { ok: false, fallback: true, reason: '没有可建代理的观测像元', best: null, info }
   const models = scenes.map((sc, s) => new SurrogateEnsemble(nF, sc.nOut, { ...cfg, seed: cfg.seed + 17 * s }))
   const data = scenes.map(() => ({ X: [], Y: [], M: [], run: [] }))
+  // 按观测分组保存本次引擎评估的特征和目标。
   const addSamples = (x, y, runId) => {
     for (const g of groupList) {
       const { f } = featurize(scenes[g.s].supports.get(g.k), access, x, cfg.k, false)
@@ -399,6 +412,7 @@ export async function surrogateRetrieval(a) {
       info.samples += 1
     }
   }
+  // 打包指定景的训练数据，允许留出一次运行做验证。
   const packed = (s, excludeRun = null) => {
     const d = data[s], nOut = scenes[s].nOut
     const keep = d.run.map((r, i) => (r === excludeRun ? -1 : i)).filter((i) => i >= 0)
@@ -409,6 +423,7 @@ export async function surrogateRetrieval(a) {
     })
     return { X, Y, M }
   }
+  // 把各景代理预测映回观测向量，并按需计算梯度。
   const predictAll = (x, withGrad) => {
     const yS = new Float64Array(m).fill(NaN)
     const J = withGrad ? Array.from({ length: m }, () => new Map()) : null
@@ -440,7 +455,9 @@ export async function surrogateRetrieval(a) {
     info.engineRuns += 1
     return cost
   }
+  // 从已评估状态中选择总代价最小者。
   const bestEval = () => evaluations.reduce((b, e) => (!b || e.cost.total < b.cost.total ? e : b), null)
+  // 保存代理降级原因及耗时，将控制权交还调用方。
   const fail = (reason, extra = {}) => {
     info.fallbackReason = reason
     info.seconds = (Date.now() - started) / 1000
@@ -492,6 +509,7 @@ export async function surrogateRetrieval(a) {
       holdout.rmse.push(Math.sqrt(se / idx.length)); holdout.r2.push(sv > 0 ? 1 - se / sv : (se === 0 ? 1 : 0))
     }
   })
+  // 排序求中位数，无样本时返回 NaN。
   const median = (v) => { if (!v.length) return NaN; const s = [...v].sort((p, q) => p - q); return s[Math.floor(s.length / 2)] }
   info.holdout = { medianR2: median(holdout.r2), medianRmse: median(holdout.rmse), observationSigma: a.observationSigma ?? null }
   for (let s = 0; s < scenes.length; s += 1) models[s].fit(packed(s), cfg.refitSteps)
@@ -510,6 +528,7 @@ export async function surrogateRetrieval(a) {
   let stop = 'max-iterations', iterations = 0
   const history = []
   const innerIterations = n > 400 ? Math.min(cfg.innerIterations, 6) : cfg.innerIterations
+  // 计算两个向量的最大分量绝对差。
   const maxAbs = (p, q) => { let s = 0; for (let u = 0; u < p.length; u += 1) s = Math.max(s, Math.abs(p[u] - q[u])); return s }
   // 割线校正：在 x_k 附近已跑过的引擎运行上拟合 C，使 y_s(x) + bias + C(x − x_k) 的梯度贴合引擎（逐行岭回归，只用代理雅可比的非零列）。
   const secantOf = (anchor, ySk, Jsk, exclude = null) => {
@@ -546,6 +565,7 @@ export async function surrogateRetrieval(a) {
     }
     return { C, count: near.length }
   }
+  // 在稀疏雅可比中累加局地修正。
   const addCorrection = (J, C) => {
     if (!C) return J
     J.forEach((row, i) => { for (const [u, c] of C[i]) row.set(u, (row.get(u) || 0) + c) })
@@ -553,6 +573,7 @@ export async function surrogateRetrieval(a) {
   }
   // 本地增训：在当前解周围跑几次随机符号扰动（加权进训练集，也供割线校正使用）。
   let localRounds = 0
+  // 围绕当前估计补充真实引擎样本进行局地细化。
   const localRefine = async () => {
     const runsWanted = Math.max(1, Math.round(cfg.localRuns))
     let added = 0
@@ -576,6 +597,7 @@ export async function surrogateRetrieval(a) {
     info.localRuns = (info.localRuns || 0) + added
     return added
   }
+  // 由代理雅可比构造加权正规矩阵。
   const normal = (J) => {
     const H = Array.from({ length: n }, () => new Float64Array(n))
     J.forEach((row, i) => { const entries = [...row.entries()]; for (const [p, vp] of entries) for (const [q, vq] of entries) H[p][q] += vp * w[i] * vq })
@@ -588,6 +610,7 @@ export async function surrogateRetrieval(a) {
     if (C) for (let i = 0; i < m; i += 1) for (const [u, c] of C[i]) y[i] += c * (x[u] - xk[u])
     return a.cost(x, y).total
   }
+  // 在给定信赖域内求解带偏差及导数校正的代理子问题。
   const innerSolve = (xk, bias, C, radius) => {
     const lo = Float64Array.from(xk, (v, u) => Math.max(a.bounds(u)[0], v - radius)), hi = Float64Array.from(xk, (v, u) => Math.min(a.bounds(u)[1], v + radius))
     let x = Float64Array.from(xk), lambda = 1e-3

@@ -1,3 +1,4 @@
+// CPU ray tracing: compare the acceleration structure with direct triangle intersections.
 #include "../../raytracing/cpu_ray_bvh.h"
 
 #include <cmath>
@@ -6,32 +7,39 @@
 #include <random>
 #include <stdexcept>
 
+// These vector operations provide an independent reference for BVH queries.
 namespace {
 
 using namespace histream::raytracing;
 
+// Throw on the first violated invariant so the test reports the original diagnostic.
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
 }
 
+// Compare intersection coordinates with a strict absolute tolerance of 1e-10.
 bool near(double a, double b) { return std::abs(a - b) < 1.0e-10; }
 
+// Form an edge or a displacement from the first triangle vertex.
 Vector3 subtract(const Vector3& a, const Vector3& b)
 {
     return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
 }
 
+// Form the oriented perpendicular used in the barycentric intersection test.
 Vector3 cross(const Vector3& a, const Vector3& b)
 {
     return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
 
+// Project one vector onto another without normalizing either operand.
 double dot(const Vector3& a, const Vector3& b)
 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+// Reject near-parallel rays, points outside the triangle and distances outside the ray interval.
 std::optional<double> bruteIntersection(const Triangle& triangle, const Ray& ray)
 {
     const auto edge1 = subtract(triangle.vertices[1], triangle.vertices[0]);
@@ -50,6 +58,7 @@ std::optional<double> bruteIntersection(const Triangle& triangle, const Ray& ray
 
 } // namespace
 
+// Check instance transforms, then compare repeatable random rays against exhaustive search.
 int main()
 {
     try {

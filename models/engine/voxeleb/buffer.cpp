@@ -10,7 +10,7 @@
 // 数据流：VoxelebIO（及 meshio、instanceio、voxelio、surfio、virtualio）→ 本文件 →
 //         各 IO 对象上的 nvvk::Buffer 句柄 + 推送常量中的设备地址 → voxeleb 的各计算着色器。
 // 关系：声明见 buffer.h；由 voxeleb.cpp 调用（createBuffer 在初始化，destroy 在收尾）；
-//       数据结构定义在 base/structs_cg.h（须与 GLSL 对齐）；输出尺寸检查见 base/outputsize.h。
+//       布局定义见 shared/histream/structs_cg.h（须与 GLSL 对齐），输出尺寸检查见 shared/histream/outputsize.h。
 // 约定：温度缓冲内单位为 K（气温 Ta 为 °C，加 273.15 换算）；TLAST 土壤温度剖面单位为 °C；
 //       空气采样高度 [m]、风速 [m s-1]、水汽压 [hPa]、CO2 [ppm]；
 //       流体网格索引轴为 (x, y=垂直, z)，线性索引 x + nx·(z + nz·y)。
@@ -76,6 +76,7 @@ float effectiveFluidSpacing(const std::shared_ptr<VoxelebIO>& io)
                 deviceLocal = std::max(deviceLocal, memory.memoryHeaps[heap].size);
         if (deviceLocal > 0) budget = std::min(budget, 0.4 * static_cast<double>(deviceLocal) / kAllBytesPerCell);
     }
+    // 用候选间距估算三个方向向上取整后的总格点数，竖向需覆盖参考高度。
     const auto cells = [&](float spacing) -> double {
         const double step = spacing;
         const double vertical = fluidVerticalExtentM(*io, step);
@@ -320,6 +321,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     // 且 fixedTemperature > 0 的体元，温度固定为该值。
     // Soil starts from the configured initial soil temperature Tsold.
     const bool hasInitialSoilTemperature = std::isfinite(voxellstio->initialSoilTemperature);
+    // 沿实例索引检查网格材质，失效引用不算土壤体元。
     const auto isSoilVoxel = [&](size_t index) {
         const VoxelLink& link = voxelio->voxellinks[index];
         if (link.instanceId >= instanceio->instanceLinks.size()) return false;
@@ -402,7 +404,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     const float direction = glm::radians(voxellstio->fluid.windDirection);
     const float initialWind = !voxellstio->meteos.empty()
         ? std::max(0.0f, voxellstio->meteos[initialNode].u) : 0.0f;
-    // 格子速度上限（格子单位，入口处更严）：用于保持 LBM 的低马赫数稳定（取值依据待核对）。
+    // 格子速度上限为 0.18，入口采用更严格的 0.08；据此给整个气象序列选择固定换算比例。
     // latticeVelocityScale 为物理速度（m s-1）到格子速度的固定换算比，取遍历所有气象节点的最大风速
     // 和 fluid.maxVelocity 所需的最大值，且不小于 1。
     constexpr float latticeVelocityLimit = 0.18f;
@@ -421,7 +423,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         initialWind * std::sin(direction), 0.0f,
         initialWind * std::cos(direction), 0.0f};
     // 步骤 3.2：流体场初值。fluidVelocity：xyz 为风速 [m s-1]；
-    //         fluidScalar：x=温度 [K]，z=水汽（气象 ea，缺省 15；单位 hPa，待核对），y、w 初值为 0；
+    //         fluidScalar：x=温度 [K]，z=水汽压（气象 ea，缺省 15 hPa），y、w 初值为 0；
     //         启用地形空气廓线时，按单元中心高度给温度和水汽赋垂直分布。
     std::vector<glm::vec4> fluidVelocity(static_cast<size_t>(fluidCellCount), wind);
     std::vector<glm::vec4> fluidScalar(
@@ -518,7 +520,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         const auto rangeZ = mappedRange(id.z, radiativeHorizontalSpacing,
                                         horizontalSpacing, voxellstio->fluidGridSize.z);
         if (rangeX.first > rangeX.second || rangeZ.first > rangeZ.second) continue;
-        // 垂直序号为负的体元（地表以下的表面体元，待核对）只给最底层空气单元记录 surfaceIndex，
+        // 垂直序号为负的体元只为底层格点补填尚未设置的 surfaceIndex，
         // 不参与固体/植被分类。
         if (id.y < 0) {
             for (int z = rangeZ.first; z <= rangeZ.second; ++z)
@@ -626,10 +628,11 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         }
     }
 
-    // 步骤 3.5：上传流体缓冲。速度、标量、LBM 分布函数各建 A/B 两份（推测为乒乓交换，待核对）；
+    // 步骤 3.5：速度、标量和分布各建 A/B 两份。普通步将 B 复制回 A，周期步的分布交替读写；
     //         另有单元元数据与密度缓冲。
     const VkBufferUsageFlags fluidUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
         | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    // 为一组流体初值分配设备缓冲并同步完成上传。
     auto createFluidVector = [&](const auto& values) {
         VkCommandBuffer command = cmdGen.createCommandBuffer();
         auto buffer = std::make_shared<nvvk::Buffer>(
@@ -646,7 +649,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     voxellstio->m_pFluidLbmB = createFluidVector(fluidLbm);
     voxellstio->m_pFluidDensity = createFluidVector(fluidDensity);
 
-    // 步骤 3.6：填写并上传流体参数 uniform（FluidParameters，布局见 base/structs_cg.h）：
+    // 步骤 3.6：填写并上传流体参数 uniform（FluidParameters，见 shared/histream/structs_cg.h）：
     //         网格尺寸/开关、间距与时间步、环境风与温度、物理系数、源项、耦合间距、地形廓线。
     voxellstio->fluidParameters.grid = glm::ivec4(
         voxellstio->fluidGridSize, voxellstio->fluid.enabled ? 1 : 0);
@@ -702,7 +705,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     ///  Scene properties
     ///--------------------------------------------------------------------
     // obj models buffer
-    // Proxy-geometry vertex format (control.voxelProxyGeometry / STREAM_ENGINE_VOXEL_PROXY, src/base/proxymesh.h).
+    // 代理几何顶点格式由 control.voxelProxyGeometry 或 STREAM_ENGINE_VOXEL_PROXY 选择，见 shared/geometry/proxymesh.h。
     const int proxyMode = voxelflags::proxyMode(voxellstio->voxelFlags);
     if (stream_engine::environment("STREAM_ENGINE_VOXEL_PROXY_STATS"))
         std::cout << "PROXY_GEOMETRY\tmodel=VoxelEB\tmode=" << proxymesh::modeName(proxyMode) << std::endl;
@@ -856,9 +859,10 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
         + layoutVoxels * DIFFUSENUM * sizeof(float)
         + (imageEnvironment ? (environmentFloats + 1) / 2 * sizeof(VoxelRad) : 0);
     auto& radianceAllocator = voxellstio->m_radianceAllocator;
-    // 辐射场缓冲很大，用单独的专用分配器分配并由 VoxelebIO 持有（具体原因待核对）。
+    // 辐射场使用独立分配器，分配器由 VoxelebIO 持有并随场景释放。
     radianceAllocator = std::make_unique<nvvk::ResourceAllocatorDedicated>(
         m_device, voxellstio->m_physicalDevice);
+    // 将辐亮度布局、失败原因与缩减场景的建议合成分配异常。
     const auto radianceFailure = [&](const std::string& reason) {
         return std::runtime_error("VoxelEB: cannot allocate the radiance buffer for " + voxellimits::grouped(static_cast<uint64_t>(layoutVoxels))
             + " voxels (" + voxellimits::grouped(radianceBytes) + " bytes, "
@@ -1046,6 +1050,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     // Keep the fixed soil/ship layout. Only walls with >16 cells use the appended
     // pool. The last inline slot of a wall stores its tail index as two exact halves.
     constexpr int inlineCells = TLAST_STRIDE - 1;
+    // 仅对启用分层墙体的体元返回热参数，其余返回空指针。
     const auto voxelWall = [&](int i) -> const SoilSet* {
         const int instance = voxelio->voxellinks[i].instanceId;
         if (instance < 0 || size_t(instance) >= instanceio->instanceLinks.size()) return nullptr;
@@ -1218,7 +1223,7 @@ bool Buffer::createBuffer(std::shared_ptr<VoxelebIO> &voxellstio){
     ///--------------------------------------------------------------------
     /// storage
     VkCommandBuffer cmdBufStorage = cmdGen.createCommandBuffer();
-    // 先检查输出影像的元素数不超过设备单个存储缓冲上限（见 base/outputsize.h），超限抛异常。
+    // 检查输出影像的元素数是否超过单个存储缓冲上限（见 shared/histream/outputsize.h），超限抛异常。
     const size_t outputSize = checkedOutputImageElements(voxellstio->m_physicalDevice, voxellstio->imageSize.x, voxellstio->imageSize.y, voxellstio->n_wave);
     std::vector<float> outputImage(outputSize, 0.0);
     virtualio->m_pBufferStorage = std::make_shared<nvvk::Buffer>(checkedBuffer(m_pAlloc->createBuffer(cmdBufStorage, outputImage,

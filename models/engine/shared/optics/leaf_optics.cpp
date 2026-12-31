@@ -1,3 +1,5 @@
+// 叶片光谱计算：PROSPECT-D 全谱与稀疏波段求值，以及 LIBERTY 针叶光谱适配。
+
 #include "leaf_optics.h"
 
 #include <algorithm>
@@ -9,6 +11,7 @@
 namespace leafoptics {
 namespace {
 
+// 计算叶内吸收模型使用的一阶指数积分 E₁。
 float expint(float x)
 {
     // Exponential integral E1(x) = int_1^inf exp(-x t)/t dt (MATLAB expint),
@@ -52,6 +55,7 @@ float expint(float x)
 
 } // namespace
 
+// 按折射率和入射角范围计算界面平均透射率，供叶片与土壤模型共用。
 float interfaceTransmittance(float alfa, float nr)
 {
     const float pi = 3.1415926f;
@@ -78,6 +82,7 @@ float interfaceTransmittance(float alfa, float nr)
     return (ts + tp) / (2 * sa * sa);
 }
 
+// 由叶片吸收组分和结构参数计算逐波长反射率与透射率。
 Spectrum prospect(const ProspectCoefficients& coeff, const ProspectParameters& leaf)
 {
     const float N = leaf.n;
@@ -159,6 +164,7 @@ Spectrum prospect(const ProspectCoefficients& coeff, const ProspectParameters& l
     return result;
 }
 
+// 将 LIBERTY 的针叶结果转换到共用叶片光谱表示。
 Spectrum needleSpectrum(const liberty::Parameters& leaf)
 {
     static_assert(firstWavelength == liberty::firstWavelength);
@@ -176,6 +182,7 @@ Spectrum needleSpectrum(const liberty::Parameters& leaf)
     return result;
 }
 
+// 仅为有波段权重的波长预计算界面系数，保存波段权重索引。
 void ProspectBandEvaluator::build(const ProspectCoefficients& coeff,
                                   const std::vector<std::vector<std::pair<int, double>>>& bandWeights)
 {
@@ -220,6 +227,7 @@ void ProspectBandEvaluator::build(const ProspectCoefficients& coeff,
     }
 }
 
+// 按当前叶片参数计算有效波长，并把加权反射与透射写入各波段数组。
 void ProspectBandEvaluator::evaluate(const ProspectParameters& leaf, double* bandReflectance, double* bandTransmittance) const
 {
     for (int b = 0; b < bandCount; ++b) {

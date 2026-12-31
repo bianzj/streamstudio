@@ -21,6 +21,7 @@ from hsml.engine import FacetEngine, observation_sigma_hint
 from hsml.inversion import Problem, laplace, map_estimate, refine_with_engine
 
 
+# 以独立测试样本合成带噪观测，执行代理反演和引擎校正并保存对比。
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", required=True)
@@ -95,6 +96,7 @@ def main() -> int:
                          timeout_s=3600)
     count = {"n": 0}
 
+    # 保留真值中的固定参数，只替换自由分量后调用引擎并累计次数。
     def run_engine(u_free):
         count["n"] += 1
         u = u_true.copy()

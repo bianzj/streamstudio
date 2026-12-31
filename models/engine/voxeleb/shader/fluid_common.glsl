@@ -49,6 +49,7 @@ vec2 fluidHorizontalBoundaryNormal(ivec3 cell)
     return magnitude > 0.0 ? normal / magnitude : vec2(0.0);
 }
 
+// 由已越出网格的 x、z 坐标求水平外法线；角点合成后归一。
 vec2 fluidOutsideHorizontalNormal(ivec3 cell)
 {
     vec2 normal = vec2(0.0);
@@ -67,12 +68,14 @@ float fluidAmbientNormalSpeed(vec2 outwardNormal)
     return dot(fluidParameters.ambientWind.xz, outwardNormal);
 }
 
+// 仅将环境风明显指向域内的水平边界格标记为入口。
 bool fluidIsInlet(ivec3 cell)
 {
     vec2 normal = fluidHorizontalBoundaryNormal(cell);
     return length(normal) > 0.0 && fluidAmbientNormalSpeed(normal) < -1e-5;
 }
 
+// 仅将环境风明显指向域外的水平边界格标记为出口。
 bool fluidIsOutlet(ivec3 cell)
 {
     vec2 normal = fluidHorizontalBoundaryNormal(cell);

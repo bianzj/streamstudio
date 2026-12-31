@@ -87,6 +87,7 @@
 namespace histream::voxeleb {
 namespace {
 
+// 将水平坐标 x、z 分装到 64 位键的高低两半，供水柱查找使用。
 std::int64_t columnKey(int x, int z) { return (std::int64_t(x) << 32) ^ std::int64_t(std::uint32_t(z)); }
 
 // 柱的统计量（每柱面积相同，算术平均即面积加权平均；stdev 为总体标准差）。
@@ -101,8 +102,6 @@ nlohmann::json stats(const std::vector<double>& values)
     return {{"mean", mean}, {"min", low}, {"max", high}, {"stdev", std::sqrt(square / double(values.size()))}};
 }
 
-float materialMoisture(float value) { return value > 1.0f ? value * 0.01f : value; }
-
 constexpr int kOffsets[8][2]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
 // 2026-12-15：地表漫流（kinematic）的子步上限与诊断时段。004 山地 2 m 体元台阶坡度 1、积水 1–3 cm 时 Courant 条件要求
 //   1–4 s 的子步（每 30 min 节点 500–2000 步），上限取 20000（最小平均子步 0.09 s）；超过时降级为 instant。
@@ -111,6 +110,7 @@ constexpr double kOverlandBinSeconds = 150.0;  // 与 Green–Ampt 的最大子�
 
 } // namespace
 
+// 按水平位置建立土壤水柱，关联上方叶片，初始化含水量和可选汇流状态。
 VoxelWaterField::VoxelWaterField(const CpuWaterInput& input, const FileIO& file, const VoxelebIO& scene, std::string backend,
                                  const std::vector<float>* prescribedSurface)
     : m_input(input), m_backend(std::move(backend))
@@ -125,6 +125,7 @@ VoxelWaterField::VoxelWaterField(const CpuWaterInput& input, const FileIO& file,
     m_kind.assign(links.size(), 0);
     m_weight.assign(links.size(), 0.0);
     m_meshSpectral.assign(links.size(), -1);
+    // 校验实例与网格索引，无法关联的体元返回空指针。
     const auto meshOf = [&](const VoxelLink& v) -> const MeshLink* {
         if (v.instanceId < 0 || std::size_t(v.instanceId) >= instances.size()) return nullptr;
         const auto id = instances[v.instanceId].meshId;
@@ -141,7 +142,11 @@ VoxelWaterField::VoxelWaterField(const CpuWaterInput& input, const FileIO& file,
         if (added) m_columns.push_back({v.voxelId.x, v.voxelId.z, 0, 0.0, mesh->bioId, i, top});
         auto& column = m_columns[it->second];
         ++column.soilFaces;
-        column.elevation = (std::max)(column.elevation, top);
+        if (top > column.elevation) {
+            column.elevation = top;
+            column.firstVoxel = i; // 最高土壤面提供表层初值与柱级诊断的代表材质。
+            column.bioId = mesh->bioId;
+        }
         m_column[i] = it->second;
         m_kind[i] = 1;
         m_weight[i] = 1.0;
@@ -188,7 +193,7 @@ VoxelWaterField::VoxelWaterField(const CpuWaterInput& input, const FileIO& file,
         auto state = m_input.state;
         if (m_input.initialFromMaterial) {
             const int bio = m_columns[c].bioId;
-            const float smc = bio >= 0 && std::size_t(bio) < soils.size() ? materialMoisture(soils[bio].smc) : float(config.fieldCapacity);
+            const float smc = bio >= 0 && std::size_t(bio) < soils.size() ? soils[bio].smc : float(config.fieldCapacity);
             state = initialWaterColumn(config, double(smc));
         }
         const auto first = m_columns[c].firstVoxel;
@@ -209,7 +214,6 @@ VoxelWaterField::VoxelWaterField(const CpuWaterInput& input, const FileIO& file,
     // 2026-12-15：侧向汇流与截留的持久状态（断点 v4）及逐节点量。
     m_canopy.assign(n, 0.0);
     m_pending.assign(n, 0.0);
-    m_columnRow.assign(n, -1);
     m_canopyBefore = m_canopyAfterRain = m_interceptedRain = m_interceptedIrrigation = m_canopy;
     m_pendingBefore = m_upstream = m_beginRouted = m_beginBoundary = m_pending;
     // 2026-12-15：积水、Green–Ampt 累计入渗（断点 v5）与湿叶。
@@ -270,6 +274,7 @@ void VoxelWaterField::buildRouting(const VoxelebIO& scene)
     const auto& config = m_input.config;
     const double drainable = (std::max)(config.saturation - config.fieldCapacity, 1e-6);  // 可排水孔隙度 θs − θfc
     const double conductivity = m_input.lateralConductivityMmDay();
+    // 按给定平面偏移查找相邻水柱，缺列时返回 −1。
     const auto neighbour = [&](std::size_t k, int o) -> int {
         const auto hit = index.find(columnKey(m_columns[k].x + kOffsets[o][0], m_columns[k].z + kOffsets[o][1]));
         return hit == index.end() ? -1 : hit->second;
@@ -463,6 +468,7 @@ void VoxelWaterField::fillSpill()
         std::sort(lake.cells.begin(), lake.cells.end());
     }
     if (lakes.empty()) return;
+    // 沿父链接查找合并洼地的代表，并在查找过程中压缩路径。
     const auto find = [&](int a) {
         while (lakes[a].parent != a) a = lakes[a].parent = lakes[lakes[a].parent].parent;
         return a;
@@ -475,10 +481,12 @@ void VoxelWaterField::fillSpill()
     };
     std::deque<int> work;
     std::vector<char> queued(lakes.size(), 0);
+    // 只把当前洼地代表加入队列一次，避免重复处理合并前的编号。
     const auto schedule = [&](int id) { id = find(id); if (!queued[id]) { queued[id] = 1; work.push_back(id); } };
     // 溢流：从柱 j 顺下游（拓扑序）分配，先填微地形蓄水，进入湖柱则交给该湖，边缘出口流出。
     std::vector<double> incoming(n, 0.0);
     using Item = std::pair<std::size_t, std::size_t>;  // (拓扑序位置, 柱)
+    // 按汇流顺序分发给定水量，沿下坡路径推进到下游汇点。
     const auto descend = [&](std::size_t start, double amount) {
         std::priority_queue<Item, std::vector<Item>, std::greater<Item>> heap;
         incoming[start] += amount;
@@ -531,10 +539,12 @@ void VoxelWaterField::fillSpill()
         if (!(lake.volume > 0.0)) continue;
         ++pass;
         std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> front;
+        // 已归入洼地时取共用水位，否则用列高程加可动积水深度（m）。
         const auto surface = [&](std::size_t j) {
             return lakeOf[j] >= 0 ? lakes[find(lakeOf[j])].level
                                   : m_columns[j].elevation + (std::max)(0.0, m_pond[j] - sd) / 1000.0;
         };
+        // 将尚未访问的邻列按水面高程加入扩张前沿。
         const auto pushNeighbours = [&](std::size_t c) {
             for (const int j : m_neighbour[c])
                 if (j >= 0 && stamp[j] != pass && !(lakeOf[j] >= 0 && find(lakeOf[j]) == id)) {
@@ -670,6 +680,7 @@ bool VoxelWaterField::overlandKinematic(const std::array<double, 2>& pulse, doub
     }
     // 一柱的下坡方向：水面高程更低的邻柱（j ≥ 0），以及 open 边界出口柱的场景外方向（j = −1，外侧地面与本柱同高、无积水）。
     struct Direction { int to; double slope, weight, limit; };
+    // 枚举本列的有效漫流方向，返回方向数并记录最陡坡度。
     const auto directions = [&](std::size_t k, std::array<Direction, 8>& list, double& steepest) {
         int count = 0;
         steepest = 0.0;
@@ -828,6 +839,7 @@ bool VoxelWaterField::overlandKinematic(const std::array<double, 2>& pulse, doub
     return true;
 }
 
+// 每个节点先处理供水与入渗，再计算蒸散上限；返回全场平均表层含水量。
 double VoxelWaterField::begin(int node, double stepSeconds)
 {
     const auto pulse = m_input.amounts(node);
@@ -958,24 +970,22 @@ double VoxelWaterField::begin(int node, double stepSeconds)
 bool VoxelWaterField::updateOptics(const FileIO& file, VoxelebIO& scene, double meanSurface,
                                    water_optics::SoilSpectrumVariants* variants)
 {
-    const std::size_t n = m_columns.size();
     const bool wanted = m_input.options.soilSpectrum == SoilSpectrumMethod::perColumn;
-    std::fill(m_columnRow.begin(), m_columnRow.end(), -1);
     if (wanted && variants && variants->active()) {
         bool changed = false, any = false;
-        for (std::size_t k = 0; k < n; ++k) {
+        // 2026-12-08 参数统一：柱给出水分，网格给出原始光谱，非 BSM 和非土壤均不改行。
+        m_voxelRow.assign(m_column.size(), -1);
+        for (std::size_t i = 0; i < m_column.size(); ++i) {
+            if (m_kind[i] != 1) continue;
+            const int k = m_column[i];
             // 2026-12-15：积水深 > pondSpectrumMm 时按饱和含水量取光谱变体（积水浅，不另做水体光谱）。
             const bool flooded = ponding() && m_pondAtSolve[k] > m_input.options.pondSpectrumMm;
             const double moisture = flooded ? m_input.config.saturation : m_step[k].surfaceMoisture;
-            m_columnRow[k] = variants->row(file, scene, variants->variant(moisture), changed);
-            any = any || m_columnRow[k] >= 0;
+            m_voxelRow[i] = variants->row(file, scene, variants->variant(moisture), changed, m_meshSpectral[i]);
+            any = any || m_voxelRow[i] >= 0;
         }
         if (any) {
-            m_spectrumBase = variants->baseRow();
-            auto& rows = scene.voxelSpectralRows;
-            rows.assign(m_column.size(), -1);
-            for (std::size_t i = 0; i < m_column.size(); ++i)
-                if (m_kind[i] == 1 && m_meshSpectral[i] == m_spectrumBase) rows[i] = m_columnRow[m_column[i]];
+            scene.voxelSpectralRows = m_voxelRow;
             m_spectrumPerColumn = true;
             std::ostringstream note;
             note << "per-column BSM soil spectra (surface moisture quantized to " << variants->step() << " m3/m3, "
@@ -983,7 +993,6 @@ bool VoxelWaterField::updateOptics(const FileIO& file, VoxelebIO& scene, double 
             m_spectrumNote = note.str();
             return changed;
         }
-        std::fill(m_columnRow.begin(), m_columnRow.end(), -1);
     }
     scene.voxelSpectralRows.clear();
     m_spectrumPerColumn = false;
@@ -999,24 +1008,23 @@ bool VoxelWaterField::updateOptics(const FileIO& file, VoxelebIO& scene, double 
     return water_optics::updateSoil(file, scene, float(meanSurface));
 }
 
+// 将柱级反馈展开为体元材质：土壤更新热参数，叶片接收根系胁迫和供水上限。
 void VoxelWaterField::materials(const FileIO& file, const VoxelebIO& scene, const SoilMaterial& base,
                                 std::vector<SoilMaterial>& out) const
 {
     out.assign(m_column.size(), base);
-    std::vector<SoilMaterial> soil(m_columns.size());
     const float saturation = float(m_input.config.saturation);
-    for (std::size_t k = 0; k < m_columns.size(); ++k) {
-        // 2026-12-15：有积水的列 rss = 0（自由水面蒸发）。
-        soil[k] = soilAtMoisture(file, scene, float(m_step[k].surfaceMoisture), saturation, m_columnRow[k],
-                                 freeWater(k));
-        soil[k].rootStress = float(m_step[k].stress);
-        soil[k].evaporationLimit = m_evaporationLimit[k];
-    }
     for (std::size_t i = 0; i < m_column.size(); ++i) {
         const int k = m_column[i];
         if (k < 0) continue;
-        if (m_kind[i] == 1) out[i] = soil[k];
-        else {
+        if (m_kind[i] == 1) {
+            const auto instance = scene.m_voxelio->voxellinks[i].instanceId;
+            const auto meshId = scene.m_instanceio->instanceLinks.at(instance).meshId;
+            out[i] = soilAtMoisture(file, scene, float(m_step[k].surfaceMoisture), saturation,
+                                    voxelSpectralRow(i), freeWater(k), meshId);
+            out[i].rootStress = float(m_step[k].stress);
+            out[i].evaporationLimit = m_evaporationLimit[k];
+        } else {
             out[i].rootStress = float(m_step[k].stress);
             out[i].transpirationLimit = m_transpirationLimit[k];
             if (deardorff()) {  // 2026-12-15：湿叶比例与湿叶部分供水上限
@@ -1027,6 +1035,7 @@ void VoxelWaterField::materials(const FileIO& file, const VoxelebIO& scene, cons
     }
 }
 
+// 地面返回自由水面标记，叶片返回湿叶比例；不适用时返回 −1。
 float VoxelWaterField::voxelWetFraction(std::size_t voxel) const
 {
     if (voxel >= m_column.size() || m_column[voxel] < 0) return -1.0f;
@@ -1035,37 +1044,41 @@ float VoxelWaterField::voxelWetFraction(std::size_t voxel) const
     return deardorff() ? float(m_fwet[k]) : -1.0f;
 }
 
+// 仅对启用 Deardorff 的叶片返回湿叶蒸发上限，其余返回 −1。
 float VoxelWaterField::voxelWetLimit(std::size_t voxel) const
 {
     if (voxel >= m_column.size() || m_column[voxel] < 0 || m_kind[voxel] != 2 || !deardorff()) return -1.0f;
     return float(m_wetLimit[std::size_t(m_column[voxel])]);
 }
 
+// 土壤体元在节点开始前取持久状态，开始后取求解时刻的表层水分。
 float VoxelWaterField::voxelSurface(std::size_t voxel) const
 {
     return voxel < m_column.size() && m_column[voxel] >= 0 && m_kind[voxel] == 1
         ? float(m_begun ? m_step[m_column[voxel]].surfaceMoisture : m_state[m_column[voxel]].theta[0]) : -1.0f;
 }
 
+// 有水柱映射时，按地面或叶片分别返回蒸发或蒸腾上限。
 float VoxelWaterField::voxelWaterLimit(std::size_t voxel) const
 {
     if (voxel >= m_column.size() || m_column[voxel] < 0) return -1.0f;
     return m_kind[voxel] == 1 ? m_evaporationLimit[m_column[voxel]] : m_transpirationLimit[m_column[voxel]];
 }
 
+// 仅返回叶片所在柱的根系胁迫系数，非叶片或未映射时返回 −1。
 float VoxelWaterField::voxelRootStress(std::size_t voxel) const
 {
     return voxel < m_column.size() && m_column[voxel] >= 0 && m_kind[voxel] == 2
         ? float(m_step[m_column[voxel]].stress) : -1.0f;
 }
 
+// 只为使用 BSM 的土壤体元返回逐列变体行；−1 表示沿用网格光谱。
 int VoxelWaterField::voxelSpectralRow(std::size_t voxel) const
 {
-    if (!m_spectrumPerColumn || voxel >= m_column.size() || m_column[voxel] < 0 || m_kind[voxel] != 1 ||
-        m_meshSpectral[voxel] != m_spectrumBase) return -1;
-    return m_columnRow[m_column[voxel]];
+    return m_spectrumPerColumn && voxel < m_voxelRow.size() ? m_voxelRow[voxel] : -1;
 }
 
+// 按体元链接顺序导出求解时刻的表层水分，非土壤位置填 −1。
 std::vector<float> VoxelWaterField::voxelSurfaceMoisture() const
 {
     std::vector<float> out(m_column.size(), -1.0f);
@@ -1073,6 +1086,7 @@ std::vector<float> VoxelWaterField::voxelSurfaceMoisture() const
     return out;
 }
 
+// 归集体元通量并结算逐柱水量，处理侧向再分配并写出水量诊断。
 void VoxelWaterField::finish(int node, const FileIO& file, const VoxelebIO& scene, double stepSeconds,
                              const std::function<VoxelWaterSample(std::size_t)>& sample, bool bsmUpdated)
 {
@@ -1198,8 +1212,11 @@ void VoxelWaterField::finish(int node, const FileIO& file, const VoxelebIO& scen
         sum.gross += f.gross; sum.soilT += f.temperature; sum.soilArea += f.groundArea;
         sum.canopyT += f.canopyTemperature; sum.leafArea += f.leafArea;
         // 土壤热/阻抗诊断：与 CPU 逐体元材质同一函数（GPU 着色器用同一 Sellers / Johansen 与同一饱和含水量）。
-        const auto material = soilAtMoisture(file, scene, float(step.surfaceMoisture), saturation, m_columnRow[k],
-                                             freeWater(k));
+        const auto surfaceVoxel = m_columns[k].firstVoxel;
+        const auto instance = scene.m_voxelio->voxellinks[surfaceVoxel].instanceId;
+        const auto meshId = scene.m_instanceio->instanceLinks.at(instance).meshId;
+        const auto material = soilAtMoisture(file, scene, float(step.surfaceMoisture), saturation,
+                                             voxelSpectralRow(surfaceVoxel), freeWater(k), meshId);
         sum.resistance += material.vaporResistance; sum.conductivity += material.conductivity;
         sum.capacity += double(material.density) * material.heatCapacity; sum.emissivity += material.longwaveEmissivity;
         surfaceSolve[k] = step.surfaceMoisture;
@@ -1215,7 +1232,9 @@ void VoxelWaterField::finish(int node, const FileIO& file, const VoxelebIO& scen
         pondEnd[k] = m_pond[k];
     }
     const double scale = 1.0 / double(n);
+    // 将全场累计标量按列数折算为平均值。
     const auto mean = [&](double x) { return x * scale; };
+    // 分别将三层累计量换算为各层的全场均值。
     const auto meanArray = [&](const std::array<double, 3>& a) {
         return std::array<double, 3>{a[0] * scale, a[1] * scale, a[2] * scale};
     };

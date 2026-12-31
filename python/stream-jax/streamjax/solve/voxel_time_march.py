@@ -38,10 +38,12 @@ class VoxelGroup(NamedTuple):
     johansen: jnp.ndarray = False
 
 
+# 为 JAX 变换分离数组字段与固定材料、方法选项。
 def _flatten_group(group):
     return (group.surface, *group[5:]), (group.material, group.soil_method, group.leaf_method, group.full_history)
 
 
+# 以固定方法选项和数组子节点重建体元分组。
 def _unflatten_group(auxiliary, children):
     material, soil_method, leaf_method, full_history = auxiliary
     surface, *properties = children
@@ -96,35 +98,42 @@ class VoxelStep(NamedTuple):
     unconverged_states: jnp.ndarray
     converged: jnp.ndarray
 
+    # 按组提取解中的温度字段。
     @property
     def temperature(self):
         return tuple(solution.temperature for solution in self.solutions)
 
+    # 按组保留完整能量通量。
     @property
     def flux(self):
         return tuple(solution.flux for solution in self.solutions)
 
+    # 按组抽取通量记录中的能量偏差。
     @property
     def residual(self):
         return tuple(flux.residual for flux in self.flux)
 
 
+# 记录体元末状态和各时间步结果。
 class VoxelTimeMarch(NamedTuple):
     state: VoxelTimeState
     steps: tuple[VoxelStep, ...]
 
 
+# 传递场景摩擦速度及有效高度。
 class _SceneAero(NamedTuple):
     friction_velocity: jnp.ndarray
     effective_height: jnp.ndarray
 
 
+# 将分组强迫与地面气动量、掩码关联。
 class _Boundary(NamedTuple):
     forcing: tuple[VoxelForcing, ...]
     ground_aero: _SceneAero
     ground_mask: jnp.ndarray
 
 
+# 跟踪分组状态、稳定度、气动边界和停止标志。
 class _Iteration(NamedTuple):
     states: tuple[VoxelIteration, ...]
     inverse_l: jnp.ndarray
@@ -154,6 +163,7 @@ def initial_voxel_state(temperature, groups, *, variant="ve", settings=None) -> 
     return VoxelTimeState(tuple(histories), tuple(resistances))
 
 
+# 按新日照份额和步长从历史构造当步储热响应。
 def _prepare_storage(history, group, forcing, dt, s):
     surface = group.surface
     moisture = jnp.where(forcing.soil_moisture < 0, surface.soil_reference_moisture, forcing.soil_moisture)
@@ -166,6 +176,7 @@ def _prepare_storage(history, group, forcing, dt, s):
     )
 
 
+# 组合各组气象强迫并拼接地面气动样本。
 def _aero_boundary(groups, node, histories, inverse_l, most, s, gust=0.0):
     profiles = (None,) * len(groups) if node.aerodynamics is None else node.aerodynamics
     forcing, friction, height, masks = [], [], [], []
@@ -212,6 +223,7 @@ def _aero_boundary(groups, node, histories, inverse_l, most, s, gust=0.0):
     return _Boundary(tuple(forcing), _SceneAero(jnp.concatenate(friction), jnp.concatenate(height)), jnp.concatenate(masks))
 
 
+# 气动边界不可用时以零逆长度重新构造。
 def _boundary(groups, node, histories, inverse_l, enabled, s, gust=0.0):
     candidate = _aero_boundary(groups, node, histories, inverse_l, enabled, s, gust)
     if not enabled:
@@ -223,6 +235,7 @@ def _boundary(groups, node, histories, inverse_l, enabled, s, gust=0.0):
                     lambda: _aero_boundary(groups, node, histories, jnp.zeros_like(inverse_l), False, s, gust))
 
 
+# 对各组执行能量计算，再按结果类型分别归集。
 def _energy_passes(states, groups, forcing, radiation, storage, iteration, mode, advance, update_physiology, s):
     results = tuple(energy_pass(state, group.surface, case, radiosity, thermal, material=group.material,
                                 leaf_method=group.leaf_method, iteration=iteration, mode=mode, advance=advance,
@@ -231,10 +244,12 @@ def _energy_passes(states, groups, forcing, radiation, storage, iteration, mode,
     return tuple(result[0] for result in results), tuple(result[1] for result in results)
 
 
+# 逐状态判断能量残差有限且在容差内。
 def _closed_states(flux, s):
     return jnp.isfinite(flux.residual) & (jnp.abs(flux.residual) <= s["tol.energy_residual"])
 
 
+# 跨组累计未满足能量闭合的状态数。
 def _unconverged(fluxes, s):
     return sum(jnp.sum(~_closed_states(flux, s)) for flux in fluxes)
 
@@ -292,18 +307,21 @@ def advance_voxel_node(state, groups, node, *, voxel_scale=None, domain_columns=
         vegetation = jnp.concatenate(tuple(jnp.full(old.temperature.shape[:-1], group.material == "vegetation")
                                             for group, old in zip(groups, histories, strict=True)))
 
+        # 以场景显热、密度和气温计算对流速度目标。
         def gust_target(fluxes):
             sensible = jnp.concatenate(tuple(flux.sensible for flux in fluxes), axis=0)
             heat = _scene_heat(sensible, light, lad, vegetation, voxel_scale, domain_columns, mode, s)
             return ue.convective_velocity(heat, node.scene_density, node.scene_temperature, xp=jnp)
 
     if enabled:
+        # 用分组显热及地面样本评估场景稳定度。
         def diagnose_stability(estimate, flow, fluxes, advance):
             sensible = jnp.concatenate(tuple(flux.sensible for flux in fluxes), axis=0)
             return stability_step(estimate, sensible, light, lad, vegetation, voxel_scale, domain_columns,
                                   flow.ground_aero, flow.ground_mask, node.scene_density, node.scene_temperature,
                                   mode=mode, enabled=True, advance=advance, settings=s)
 
+    # 按本轮边界和辐射条件评价分组能量平衡。
     def evaluate(current, iteration, advance):
         temperatures = tuple(iterate.temperature for iterate in current.states)
         radiation = (node.radiation if radiation_update is None else
@@ -313,7 +331,9 @@ def advance_voxel_node(state, groups, node, *, voxel_scale=None, domain_columns=
         return _energy_passes(current.states, groups, current.boundary.forcing, radiation, storage, iteration,
                               mode, advance, update_physiology, s)
 
+    # 已完成的迭代状态不再推进。
     def iterate(index, current):
+        # 更新热状态、逆长度、气动边界和阵风，并记录完成标志。
         def active_pass():
             updated, fluxes = evaluate(current, index, True)
             inverse, flow, stable, gust = current.inverse_l, current.boundary, jnp.asarray(True), current.gust

@@ -37,6 +37,7 @@
 // 类：Scene——无状态的场景构建器（无成员变量），所有结果写入传入的 IO 对象。
 class Scene {
 public:
+    // 创建场景对象；实例与体元在具体建场路径中装配。
     Scene(){};
 
     // RayTracing：创建背景（平面/网格化/DEM）和 OBJ 模型实例，写入 raytracingio。

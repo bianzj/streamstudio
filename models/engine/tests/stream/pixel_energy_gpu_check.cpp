@@ -24,11 +24,14 @@
 
 using namespace stream;
 
+// 用同一批随机地表和时序强迫推进 CPU 与 GPU，分别统计收敛差异和通量偏差。
 int main(int argc, char** argv)
 {
     const std::size_t count = argc > 1 ? std::strtoul(argv[1], nullptr, 10) : 100000;
     std::mt19937_64 random(20261213);
+    // 从给定区间抽样，沿用固定种子的生成器使两侧获得相同输入。
     const auto pick = [&](double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(random); };
+    // 由同一随机序列按指定概率选择测试分支。
     const auto chance = [&](double p) { return pick(0.0, 1.0) < p; };
     std::vector<pxd::PxeSurface> surfaces(count);
     std::vector<pxd::PxeState> cpuStates(count), gpuStates(count);
@@ -169,6 +172,7 @@ int main(int argc, char** argv)
         for (std::size_t i = 0; i < count; ++i) gpuStates[i] = cpuStates[i];
         const double agreement = 1.0 - double(flagMismatch + validMismatch) / double(count);
         std::sort(differences.begin(), differences.end());
+        // 从排序后的温差样本取分位数；没有样本时返回零。
         const auto quantile = [&](double q) { return differences.empty() ? 0.0 : differences[std::min(differences.size() - 1, static_cast<std::size_t>(q * differences.size()))]; };
         std::printf("  |dT| p50 %.2g K, p99 %.2g K, p99.9 %.2g K; > 1 K: %lld pixels; second pass (long tail) %zu pixels\n", quantile(0.5),
                     quantile(0.99), quantile(0.999), large, gpu->deferredPixels());

@@ -20,6 +20,7 @@ FIXTURE = Path(__file__).with_name("facetrt_reference")
 RESOURCES = Path(__file__).resolve().parents[4] / "models" / "engine" / "resources" / "shared"
 
 
+# 加载原生三角形和光学数据，构造固定图参照场景。
 @pytest.fixture
 def native_case():
     with enable_x64():
@@ -36,6 +37,7 @@ def native_case():
         assert native["leafFacetCount"] == 1
         plate = np.arange(len(vertices)) < native["leafFacetCount"]
 
+        # 根据面元属于板面还是地面选取属性。
         def per_facet(on_plate, on_ground):
             return np.where(plate, on_plate, on_ground)
 
@@ -52,6 +54,7 @@ def native_case():
         total = 700 * cosine + 50
         optical_index = int(native["wavelengths"][0]) - 400
 
+        # 按光谱积分和直散份额分配目标波段辐照。
         def optical_irradiance(filename, fraction):
             # The 1 nm tabulations have separate direct and diffuse normalizations.
             irradiance = np.loadtxt(RESOURCES / filename, max_rows=2001)
@@ -67,6 +70,7 @@ def native_case():
             sky_temperature=250.0,
         )
 
+        # 固定图和日照比例后求给定材料及光照的光谱响应。
         def solve(properties, **kwargs):
             return solve_spectrum(graph, vertices, native["wavelengths"], properties, light,
                                   sunlit=native["sunlit"], **kwargs)
@@ -74,6 +78,7 @@ def native_case():
         yield native, material, solve
 
 
+# 逐波段和侧别核对辐射度及光照状态。
 @pytest.mark.parametrize("mode", ["engine", "exact"])
 def test_spectral_radiosity_and_states_match_native_per_side(native_case, mode):
     native, material, solve = native_case
@@ -92,9 +97,11 @@ def test_spectral_radiosity_and_states_match_native_per_side(native_case, mode):
         np.testing.assert_allclose(converted, expected, rtol=5e-6, atol=5e-5)
 
 
+# 用中心差分验证固定图上的地面辐亮度导数。
 def test_fixed_graph_ground_radiance_jacobians_match_centered_differences(native_case):
     native, material, solve = native_case
 
+    # 对地面指定侧求逐波段平均辐亮度。
     def observations(parameters):
         updated = material._replace(
             reflectance=jnp.asarray(material.reflectance).at[0].set(parameters[0]),
@@ -108,6 +115,7 @@ def test_fixed_graph_ground_radiance_jacobians_match_centered_differences(native
     reverse = jax.jit(jax.jacrev(observations))(parameters)
     batched_observations = jax.jit(jax.vmap(observations))
 
+    # 用成对扰动构造输出优先的导数矩阵。
     def centered_difference(step):
         perturbations = jnp.diag(step)
         plus = batched_observations(parameters + perturbations)
@@ -133,11 +141,13 @@ def test_fixed_graph_ground_radiance_jacobians_match_centered_differences(native
         np.testing.assert_array_less(np.abs(tangent - fine), fd_allowance)
 
 
+# 检查精确模式接收热启动值并保留收敛诊断。
 @enable_x64(False)
 def test_shortwave_exact_transfer_preserves_seed_and_convergence_diagnostics():
     graph = make_facet_graph([2, 2], [2, 2], [0, 0], [0, 0, 0], [], [])
     seed = jnp.array([5.0, 7.0])
 
+    # 对同一短波系统切换初值以比较迭代行为。
     def solve(rho, iterations, initial):
         return shortwave_transfer(graph, rho, jnp.array([0.1, 0.05]), jnp.array([100.0, 0.0]), 30.0,
                                   mode="exact", initial=initial, iterations=iterations)

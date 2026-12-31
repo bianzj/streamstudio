@@ -41,7 +41,7 @@
 
 // 模块：传感器/相机参数，CPU 与 GPU 共用的内核结构。
 // viewInverse / projInverse 为视图、投影矩阵的逆（用于由像素生成射线）；
-// focalDist、aperture 为焦距与光圈（景深相关，待核对）；n_wave 为波段数；direction 的含义待核对。
+// direction 为 eye−center 或逆视图矩阵第 3 列的 xyz；focalDist 通常为视距，负值标记平行投影；aperture=−4 配合 HEX model=5 启用锥体投影。
 struct alignas(16) SensorMatrix
 {
     glm::mat4 viewInverse;
@@ -80,7 +80,7 @@ struct  Spectral{
     float specularRoughness{0.25f};
 };
 
-// 模块：材质热状态：向阳面与背阴面温度（单位 K，待核对）。
+// 模块：材质热状态，依次为向阳面与背阴面的绝对温度（K），供热辐射计算使用。
 struct Thermal{
     float sunlitTemperature;
     float shadedTemperature;
@@ -209,7 +209,7 @@ static_assert(sizeof(SolarVisibilityStats) == 64);
 constexpr uint64_t kSolarVisibilityStatsOffset = 4 * sizeof(ScatteringOrderStats);
 
 // 模块：VoxelRT（体元辐射）模式的推送常量，字段含义与 VoxelLstSetting 的同名项相同；
-// collisionOrders/collisionOrder 分别为总的与当前的碰撞（散射）阶数（待核对）。
+// collisionOrders 为散射总阶数，collisionOrder 为当前阶次，从 1 开始，逐阶提交后恢复为 1。
 // DEFERRED[低] 可维护性: VoxelRTSetting 同样作为推送常量与 GLSL 共享布局，却没有像 VoxelLstSetting 那样的 offsetof/sizeof static_assert，字段增删时 C++/GLSL 布局会悄然错位；建议：补充同样的布局断言。
 struct alignas(32)  VoxelRTSetting
 {
@@ -251,7 +251,7 @@ struct AtomCond
 };
 
 // 模块：空气动力学阻抗所需的状态/参数（植被 type=0，建筑 type=1）。
-// L（应为 Monin-Obukhov 长度，待核对）与 ustar（摩擦速度）为迭代更新量，其余为高度、LAI、叶宽、覆盖度。
+// L 为给定的 Monin–Obukhov 长度（m）；启用场景稳定度反馈时另取迭代的 1/L，不回写该字段。ustar 为摩擦速度（m/s）。
 // aerodynamic condition for resistance
 // DEFERRED[中] 未初始化: AeroCond/Canopy/LeafBio/SoilSet/WaterSet/BuildUp/Meteo 以及 Spectral、Thermal 的大部分物理字段无默认值；JSON 缺省某一项时（如 Canopy::LIDFa、LeafBio::Tparam、SoilSet::lambdas）上传到 GPU 的是栈上垃圾值，可能产生 NaN 或除零（如 leafwidth/hc 为 0 时空气动力学阻抗）；建议：给出物理合理的默认值（参照 SCOPE 默认参数），解析层对必填项显式报错。
 struct AeroCond
@@ -377,8 +377,8 @@ struct alignas(16) VoxelLink
     glm::vec3 normal{0.0f, 0.0f, 0.0f};
 };
 
-// 模块：异质性体元参数（160 字节）：ax/ay/az、rho 与模型 model 相关的 a/b/c，children 为子体元数据；
-// 各字段具体物理含义（model=10 的轴向消光与六面邻居 beta 等）见 GLSL 实现（待核对）。
+// 模块：异质性体元参数（160 字节）。model=10 时，消光系数为密度 rho 乘以 ax/ay/az 的方向加权和，六面邻居的 beta 存在 children[0..1] 的前三列。
+// LOD 根节点（model=5）以 a/b 记录最细层索引和层数，children 按层存子节点索引及细分信息，六面 beta 改存 children[6..7] 的前三列。
 struct VoxelHex
 {
     float ax{1.0f};
@@ -398,7 +398,7 @@ static_assert(sizeof(VoxelHex) == 160, "VoxelHex must match GLSL std430 stride")
 
 
 // 模块：体元辐射/温度/通量等逐体元状态记录（VoxelDir 至 VoxelHeatflux）。
-// VoxelDir：solar 为太阳相关照射量（具体含义待核对），skyDiffuse 为未碰撞天空散射相对开阔水平面的比例。
+// VoxelDir：solar 为太阳方向的可见比例，skyDiffuse 为未碰撞天空散射辐射与开阔水平面天空散射辐射之比，均无量纲。
 struct VoxelDir
 {
     float solar;
@@ -630,8 +630,8 @@ struct SoilSet
     float rhos;         // specific mass of the soil
     float lambdas;       //  heat conductivity of the soil
     float Tsoil;        // aeverage temperature 25
-    float smc;			// volumetric soil moisture content 0.25
-    float SatWater;
+    float smc{0.25f};   // volumetric soil moisture (m³/m³), including the default soil slot
+    float SatWater{0.45f}; // saturated volumetric soil moisture (m³/m³)
     int brdfModel{0};             // 0: Lambert, 1: Hapke
     float hapkeB0{1.0f};          // opposition-effect amplitude
     float hapkeH{0.1f};           // opposition-effect angular width
@@ -690,7 +690,7 @@ struct WaterSet
     float diffuseFraction{0.02f};  // residual subsurface/Lambert component
 };
 
-// 模块：建筑/人工表面的热参数（cs、rhos、lambdas 取值范围见字段行注释），Tin 为室内温度（待核对）。
+// 模块：旧版建筑热参数。字段旁的数值仅供参考，不是校验范围；旧示例将 Tin 设为 25，当前求解器未读取该字段，单位未注明。
 struct BuildUp
 {
     int method;
@@ -703,7 +703,7 @@ struct BuildUp
 
 // 模块：单个时间节点的气象强迫，来自气象文件（列顺序 t Ta ea p u Rin Rli，见 fileio.cpp）。
 // Ta 为气温（°C），ea 水汽压（hPa），u 风速（m s-1），Rin/Rli 入射短波/长波（W m-2）；
-// p 单位待核对；dTime 为时间步长（默认 600，单位应为 s，待核对）。
+// p 为气压（hPa）；dTime 为时间步长（s），结构体默认值为 600，读入气象文件时由气象元数据覆盖。
 struct Meteo
 {
     float z;

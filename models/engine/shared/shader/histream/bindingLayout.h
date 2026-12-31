@@ -7,7 +7,7 @@
 //   1. RAYTRACING 段：RayTracing 模式（光谱/热材料、TLAS、传感器、光源、波长集、输出图像、
 //      物理纹理偏移与因子）；push constant 为 RayRTSetting
 //   2. VOXELLST 段：体元能量平衡（体元温度、冠层、风场/流体、土壤、水体、通量等）；
-//      push constant 为 VoxellstSetting（宏名与模式对应关系待核对）
+//      VoxelEB 的 budget.comp 等通过 VOXELLST 选择此布局，推送常量类型为 VoxellstSetting
 //   3. VOXELRT 段：VoxelRT 体元辐射（体元方向/辐射缓冲、冠层、NanoVDB、LAD、水体等）；
 //      push constant 为 VoxelrtSetting
 // 数据流：宿主端（C++/Vulkan）按相同的绑定号创建描述符集并写入缓冲；着色器通过本文件中
@@ -29,7 +29,7 @@
 
 
 // 模块：RayTracing 管线绑定（B_SPECTRAL..B_TEXFACTOR，共 11 个）。
-// 说明：行尾的 `// --` 为原作者标记，含义不明（待核对）。
+// 绑定号由 B_* 宏及 layout(binding=...) 决定；行尾的 `// --` 不参与绑定。
 #ifdef RAYTRACING
 #define B_SPECTRAL 0
 #define B_THERMAL 1
@@ -177,7 +177,7 @@ layout(binding = B_FLUID_LBM_B) buffer FLUIDLBMB{float fluidLbmB[];};
 layout(binding = B_FLUID_DENSITY) buffer FLUIDRHO{float fluidDensity[];};
 layout(binding = B_FLUID_META) buffer FLUIDMETA{FluidCellMeta fluidMeta[];};
 layout(binding = B_FLUID_PARAMETERS) uniform FLUIDPARAMS{FluidParameters fluidParameters;};
-// VoxelHex 体元数据缓冲（具体含义待核对）。
+// 异质体元的方向消光与层级数据；以 voxelLinks[bufferId].hexId 索引，负值表示该体元无 HEX 参数。
 layout(binding = B_HEX) buffer _bufferHex { VoxelHex voxelHexs[]; };
 layout(binding = B_SOILMEMORY) buffer _bufferSoilMemory { vec2 soilMemories[]; };
 layout(binding = B_VCMAXSCALE) buffer _bufferVcmaxScale { float voxelVcmaxScales[]; };  // 2026-12-16

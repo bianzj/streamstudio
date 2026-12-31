@@ -17,6 +17,7 @@
 
 #pragma once
 #include "physics/urban.h"
+#include "../physics/unified_exchange.h"
 
 #include <string>
 #include <vector>
@@ -33,14 +34,14 @@ struct UrbanSpec {
     std::vector<double> roofReflectance, wallReflectance, streetReflectance;  // empty: builtin spectrum (roof/wall) / class ground value (street)
     double roofEmissivity = 0.95, wallEmissivity = 0.92, streetEmissivity = -1.0;          // < 0: class ground value
     // 能量平衡（T5）的建筑热学参数（TiRT heat_conduction / evapo 的缺省值：urban_lambda 1.5、urban_cs 1e6、
-    // urban_wall_thickness 0.5、3 层、室内 24 °C；TiRT 的屋顶与墙面共用一套参数，这里可以分开给）。
+    // urban_wall_thickness 0.5、3 层；屋顶与墙面可分开给，供暖边界采用 STREAM 统一缺省）。
     double roofConductivity = 1.5, wallConductivity = 1.5;
     double roofCapacity = 1.0e6, wallCapacity = 1.0e6;
     double roofThickness = 0.5, wallThickness = 0.5;
-    double indoorTemperature = 297.15;
+    double indoorTemperature = unified::kIndoorTemperature;
     // 2026-12-08 公式统一（规范 §1.18）：室内 Robin 边界综合换热系数 h_in（W m-2 K-1，ISO 6946 Rsi = 0.13 → 7.69）。
     // 2026-12-09 方法选项（决定 #14）：JSON 键统一为 indoorHeatTransferCoefficient（与 FacetEB 同名）；旧键 indoorConvection 为别名。
-    double indoorHeatTransferCoefficient = 7.69;
+    double indoorHeatTransferCoefficient = unified::kIndoorConvection;
 
     // 第 band 个光学波段（共 bands 个）的反射率：数组长度与波段数相同时按波段取，否则取第一个值；空数组返回 fallback。
     static double at(const std::vector<double>& values, size_t band, size_t bands, double fallback)

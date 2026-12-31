@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[4]
 RUNTIME = ROOT / "models/bin_x64/Release"
 
+# 写入 PixelRT 参照用栅格并释放数据集。
 def write_grid(path, rows, *, scale=1):
     ds = gdal.GetDriverByName("GTiff").Create(str(path), 3, 2, 1, gdal.GDT_Int16)
     crs = osr.SpatialReference()
@@ -62,6 +63,7 @@ if __name__ == "__main__":
                 out[name] = np.where(np.isfinite(data), data, None).tolist()
             (HERE/(kind+"_analysis.json")).write_text(json.dumps(out, indent=2)+"\n")
         # Joint RT case: an extra brightness angle plus red/NIR controls LAI.
+        # 按地类栅格的投影和地理变换写入各观测波段。
         def observation_file(name, values):
             filename = work/(name+".tif")
             dataset = gdal.GetDriverByName("GTiff").Create(str(filename), 3, 2, len(values), gdal.GDT_Float32)

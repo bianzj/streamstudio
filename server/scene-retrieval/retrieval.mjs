@@ -17,6 +17,7 @@
 // ==========================================================================
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { SCENE_FALLBACKS, soilVolumeFraction } from '../../src/renderer/src/param-defaults.js'
 import { writeFloatTiff } from '../float-tiff.mjs'
 import { applyAggregation, aggregationOperator, colorUnits, engineBandMapping, isThermalBandNm, sigmaOf, unitInfluence } from './observation.mjs'
 import { removeQuietly, runVoxelForward } from './engine.mjs'
@@ -24,6 +25,15 @@ import { buildSupports, surrogateRetrieval } from './surrogate.mjs'
 import { CLASS_KIND_DEFAULTS, LAI_BOUNDS, columnGeometry, columnGridOf, isVegetationKind } from './voxel-scene.mjs'
 
 export const SOIL_MOISTURE_BOUNDS = Object.freeze({ min: 0.03, max: 0.6 })
+
+// 先验证输入单位，再限制到反演可行域；零含水量不能当作缺测补入默认值。
+export function soilRetrievalInputs(options) {
+  const sat = soilVolumeFraction(options.soilSaturation, SOIL_MOISTURE_BOUNDS.max, 'soilSaturation')
+  const soilMax = sat > 0.05 ? Math.min(SOIL_MOISTURE_BOUNDS.max, sat) : SOIL_MOISTURE_BOUNDS.max
+  const supplied = soilVolumeFraction(options.soilPriorMoisture, SCENE_FALLBACKS.soilMoistureFraction, 'soilPriorMoisture')
+  return { soilMax, soilPriorMoisture: Math.min(0.9 * soilMax, supplied), supplied }
+}
+
 // 叶绿素 a+b（µg cm⁻²），与像元引擎 surface.cab 同一量。
 export const CAB_BOUNDS = Object.freeze({ min: 5, max: 100 })
 const FD_STEP = 0.1        // ln 空间的有限差分步长（LAI、θ 均 ×e^0.1 ≈ +10.5%）
@@ -31,6 +41,7 @@ const CROSSTALK_LIMIT = 0.1
 // VoxelRT 按列 BSM 土壤光谱的含水量量化步长（host_scene.cpp 固定 0.01 m³ m⁻³；VoxelEB 为 soilWater.soilSpectrumStep，缺省同值）。
 export const SOIL_SPECTRUM_STEP = 0.01
 
+// 先写同目录临时文件再替换结果，避免读到半份 JSON。
 function writeJsonAtomic(path, value) {
   const tmp = `${path}.tmp`
   writeFileSync(tmp, JSON.stringify(value, null, 1), 'utf8')
@@ -50,7 +61,7 @@ export function sunLight(light = {}, sun = null) {
 // 作用：建立单元。LAI 单元：每个植被对象一个；不属于对象的植被像元按 patch m 方块分组（同类别）。
 //   cab 单元（可选）：与 LAI 单元一一对应（同一组像元的叶绿素含量，引擎键 scene.cab）。
 //   土壤单元：全场按 soilPatch m 方块分组（所有像元）。support = 'pixel' 时对象被忽略，LAI 也按方块分组。
-export function buildUnits(csm, { support = 'object', patch = null, soilPatch = null, soil = true, soilPrior = 0.25, cab = false } = {}) {
+export function buildUnits(csm, { support = 'object', patch = null, soilPatch = null, soil = true, soilPrior = SCENE_FALLBACKS.soilMoistureFraction, cab = false } = {}) {
   const { width, height, resolution } = csm.grid
   const n = width * height
   const lai = new Int32Array(n).fill(-1)
@@ -58,6 +69,7 @@ export function buildUnits(csm, { support = 'object', patch = null, soilPatch = 
   const units = []
   const laiPatch = Math.max(resolution, Number(patch) || csm.background.patch)
   const keyToUnit = new Map()
+  // 相同归属键复用反演单元，首次遇到时才创建。
   const unitFor = (key, make) => {
     let u = keyToUnit.get(key)
     if (u === undefined) { u = units.length; units.push(make()); keyToUnit.set(key, u) }
@@ -178,6 +190,7 @@ export function cholesky(A) {
   }
   return L
 }
+// 对 Cholesky 因子依次做前代和回代。
 export function choleskySolve(L, b) {
   const n = L.length
   const y = new Float64Array(n)
@@ -228,8 +241,7 @@ export async function runOpticalRetrieval(options) {
   if (!observations.length) throw new Error('没有可用的光学观测')
 
   // 土壤含水量上限取土壤材质饱和含水量（引擎把栅格值夹到 SatWater，超过后导数为 0）。
-  const soilMax = Math.min(SOIL_MOISTURE_BOUNDS.max, Number(options.soilSaturation) > 0.05 ? Number(options.soilSaturation) : SOIL_MOISTURE_BOUNDS.max)
-  const soilPriorMoisture = Math.min(0.9 * soilMax, Number(options.soilPriorMoisture) > 0 ? Number(options.soilPriorMoisture) : 0.25)
+  const { soilMax, soilPriorMoisture } = soilRetrievalInputs(options)
   const withCab = options.cab === true
   const { units, laiOfCsm, cabOfCsm, soilOfCsm, laiCount } = buildUnits(csm, { support: options.support || 'object', patch: options.patch,
     soilPatch: options.soilPatch ?? Math.max(...observations.map((o) => o.obs.pixelSize), 10), soil: options.soil !== false, soilPrior: soilPriorMoisture,
@@ -238,6 +250,7 @@ export async function runOpticalRetrieval(options) {
   if (!n) throw new Error('场景里没有可反演的单元')
   if (n > 2500) throw new Error(`单元数 ${n} 超过单块上限 2500：请分块（tile）或增大 patch / soilPatch`)
   const prior = buildPrior(csm, units, soilPriorMoisture, options.cabPriors)
+  // 统计当前类型参与反演的单元数。
   const countOf = (type) => units.filter((unit) => unit.type === type).length
   log(`阶段 A（光学，VoxelRT）：单元 ${n}（LAI ${laiCount}${withCab ? `，Cab ${countOf('cab')}` : ''}，土壤 ${countOf('soil')}），列网格 ${grid.nx}×${grid.nz}（体元 ${voxel} m），观测 ${observations.length} 景`)
 
@@ -274,9 +287,11 @@ export async function runOpticalRetrieval(options) {
   // 膨胀距离：阴影长度取各景实际用到的太阳天顶角的最大值（正演按景用 obs.sun），斜视位移取 |VZA| 的最大值。
   const defaultSza = Number(light.zenith ?? options.baseProject?.configuration?.light?.zenith ?? 30)
   const sza = Math.max(...observations.map((o) => Math.abs(Number(o.obs.sun?.zenith ?? defaultSza)) || 0))
+  // 限制掠射角后求正切，避免阴影范围发散。
   const shadowTan = (deg) => Math.tan(Math.min(80, Math.abs(Number(deg) || 0)) * Math.PI / 180)
   let dilate = geometry.maxTop * shadowTan(sza) +
     Math.max(...observations.map((o) => geometry.maxTop * shadowTan(o.obs.view.vza))) + 2 * voxel
+  // 按各观测足迹重新构造影响关系并分配扰动颜色。
   const recolor = () => {
     const influences = observations.map((o) => {
       const all = unitInfluence(o.op, fine, laiOfFine, n, dilate)
@@ -303,18 +318,25 @@ export async function runOpticalRetrieval(options) {
   let runCount = 0
   const maxRuns = options.maxRuns === undefined ? 80 : Number(options.maxRuns)
   if (!Number.isSafeInteger(maxRuns) || maxRuns < 1) throw new Error('maxRuns 必须为正整数')
+  // 按每轮所需景数检查正向运行预算。
   const canRun = (evaluations = 1) => runCount + evaluations * observations.length <= maxRuns
+  // 按变量类别和颜色数量估算一次雅可比开销。
   const jacobianRuns = () => Object.values(coloring.colorsByType).reduce((a, b) => a + b, 0)
+  // 根据 LAI、叶绿素或土壤状态选择物理边界。
   const boundsOf = (u) => (units[u].type === 'lai' ? [LAI_BOUNDS.min, LAI_BOUNDS.max] : units[u].type === 'cab' ? [CAB_BOUNDS.min, CAB_BOUNDS.max]
     : [SOIL_MOISTURE_BOUNDS.min, soilMax])
+  // 在对数状态空间逐项限制取值。
   const clampX = (x) => Float64Array.from(x, (v, u) => {
     const [lo, hi] = boundsOf(u)
     return Math.max(Math.log(lo), Math.min(Math.log(hi), v))
   })
+  // 取得当前状态上限的自然对数。
   const upperLn = (u) => Math.log(boundsOf(u)[1])
   // 引擎实际用到的值（ln）：土壤含水量按光谱量化级取整（models/engine/voxelrt/host_scene.cpp 的变体步长 0.01）。
   const snapSoil = (theta) => Math.max(SOIL_SPECTRUM_STEP, Math.round(theta / SOIL_SPECTRUM_STEP) * SOIL_SPECTRUM_STEP)
+  // 将土壤状态对齐到引擎可分辨的含水量档位。
   const realizedLn = (u, v) => (units[u].type === 'soil' ? Math.log(snapSoil(Math.exp(v))) : v)
+  // 把单元状态展开成逐列 LAI、土壤等栅格。
   const columnsOf = (x) => {
     const N = grid.nx * grid.nz
     const lai = new Float32Array(N), soilMoisture = countOf('soil') ? new Float32Array(N) : null
@@ -328,6 +350,7 @@ export async function runOpticalRetrieval(options) {
     }
     return { lai, height: geometry.height, base: geometry.base, soilMoisture, cab }
   }
+  // 在运行预算内调用体元引擎并映射到观测空间。
   const forward = async (x, tag) => {
     if (!canRun()) return { ok: false, reason: '光学正演预算不足以计算全部观测景', budget: true }
     const columns = columnsOf(x)
@@ -355,6 +378,7 @@ export async function runOpticalRetrieval(options) {
     if (bad) return { ok: false, reason: `${bad} 个模拟观测无效（场景未覆盖）` }
     return { ok: true, y: sim, images, columns }
   }
+  // 组合光学观测加权残差和层次先验代价。
   const costOf = (x, y) => {
     let co = 0
     for (let i = 0; i < m; i += 1) co += w[i] * (y[i] - yObs[i]) ** 2
@@ -406,7 +430,9 @@ export async function runOpticalRetrieval(options) {
   }
   // 串扰核对：随机符号全体扰动（±FD_STEP/2），比较 J·δ 与实测 Δy。
   let seed = 12345
+  // 用确定性随机序列生成验证扰动。
   const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296 }
+  // 用额外正向扰动检查同色单元间的雅可比串扰。
   const crosstalk = async (x, y, J, tag) => {
     const delta = Float64Array.from(x, () => (rand() < 0.5 ? -1 : 1) * FD_STEP / 2)
     const xp = clampX(Float64Array.from(x, (v, u) => v + delta[u]))
@@ -448,6 +474,7 @@ export async function runOpticalRetrieval(options) {
   const background = { y: Float64Array.from(y), cost, x: Float64Array.from(x) }
   log(`背景：J = ${cost.total.toFixed(1)}（观测项 ${cost.observation.toFixed(1)}，m = ${m}），χ²/m = ${(cost.observation / m).toFixed(2)}`)
   const history = [{ runs: runCount, cost: cost.total, accepted: true }]
+  // 保存已接受的中间估计，供失败恢复或查看进度。
   const savePartial = (stage) => {
     try {
       writeJsonAtomic(join(outputDir, 'retrieval.json'), { kind: 'stream-scene-retrieval', schemaVersion: 1, partial: true, stage, runs: runCount,
@@ -471,24 +498,35 @@ export async function runOpticalRetrieval(options) {
   const crosstalkLimit = Number(options.crosstalkLimit) > 0 ? Number(options.crosstalkLimit) : CROSSTALK_LIMIT
   if (method !== 'fd' && !options.signal?.aborted) {
     try {
+      // 把细像元定位到各类光学状态单元。
       const cellOf = (f) => { const i = fineCsm[f]; return { lu: laiOfCsm[i], su: soilOfCsm[i], cu: cabOfCsm[i], h: Number(csm.chm[i]) || 0 } }
       const scenes = observations.map((o) => ({ nOut: o.optical.length, supports: buildSupports(o.op, fine, cellOf, dilate) }))
+      // 根据所属先验分组计算状态标准差。
       const priorSd = (u) => { const g = prior.groups.find((group) => group.members.includes(u)); return Math.sqrt(g.tau ** 2 + g.sigma ** 2) }
       const lnCabDefault = Math.log(40)
       const sur = await surrogateRetrieval({
         n, x0: x, initial: current, m, yObs, w, rowRef: rowRef.map((ref) => ({ s: ref.s, out: ref.ob, k: ref.k })), scenes,
         access: {
+          // 返回线性 LAI 及状态索引，非植被取零。
           L: (lu, v) => (lu >= 0 ? [Math.exp(v[lu]), lu] : [0, -1]),
+          // 返回含水量及状态索引，无单元时用土壤先验。
           T: (su, v) => (su >= 0 ? [Math.exp(v[su]), su] : [soilPriorMoisture, -1]),
+          // 返回叶绿素对数值及索引，缺失时使用默认值。
           C: (cu, v) => (cu >= 0 ? [v[cu], cu] : [lnCabDefault, -1]),
           globals: []
         },
+        // 把物理边界转到代理使用的对数坐标。
         bounds: (u) => boundsOf(u).map(Math.log), designSd: Float64Array.from({ length: n }, (_, u) => Math.min(0.7, priorSd(u))),
+        // 对偏离先验均值的向量施加精度算子。
         cost: costOf, priorGrad: (v) => priorInverseApply(prior, Float64Array.from(v, (t, u) => t - prior.mean[u])),
+        // 把层次先验精度累加到正规矩阵。
         priorHessianAdd: (H) => addPriorInverse(prior, H), realized: realizedLn,
+        // 将代理试探状态映射到引擎实际使用的档位。
         realizeState: (v) => Float64Array.from(v, (t, u) => realizedLn(u, t)),
         checkStep: Float64Array.from(units, (unit) => (unit.type === 'soil' ? 0.15 : FD_STEP / 2)),
+        // 代理验证仍调用真实光学正向；复用主循环的正向次数预算。
         engine: (v, tag) => forward(v, tag), canRun: (k) => canRun(k),
+        // 记录经引擎确认的状态并保存阶段性结果。
         onAccept: (v, run, c) => { x = v; current = run; y = run.y; cost = c; savePartial('surrogate'); progress({ phase: 'iterating', runs: runCount, cost: c.total }) },
         observationSigma: [...sigma].sort((p, q) => p - q)[Math.floor(sigma.length / 2)],
         config: { ...(options.surrogate || {}), required: surrogateOnly }, log, warnings, signal: options.signal, label: '光学代理'
@@ -657,6 +695,7 @@ export async function runOpticalRetrieval(options) {
       prior: Math.exp(prior.mean[u]), priorLnSd: priorSd[u], background: Math.exp(background.x[u]), dfs: dfs[u],
       uncertaintyReduction: Number.isFinite(sd[u]) ? 1 - sd[u] / priorSd[u] : null, qa }
   })
+  // 累计各观测行的加权残差平方。
   const chi2 = (values) => { let s = 0; for (let i = 0; i < m; i += 1) s += w[i] * (values[i] - yObs[i]) ** 2; return s / m }
   return {
     status: stop === 'converged' ? 'converged' : stop === 'stopped' ? 'stopped' : 'completed', stop, runs: runCount, iterations,
@@ -679,8 +718,7 @@ export function priorOpticalState(options) {
   const grid = columnGridOf(csm, voxel)
   const geometry = columnGeometry(csm, grid, warnings)
   if (grid.nx !== grid.nz) throw new Error('计算域须为正方形（先用 padCsmToSquare）')
-  const soilMax = Math.min(SOIL_MOISTURE_BOUNDS.max, Number(options.soilSaturation) > 0.05 ? Number(options.soilSaturation) : SOIL_MOISTURE_BOUNDS.max)
-  const soilPriorMoisture = Math.min(0.9 * soilMax, Number(options.soilPriorMoisture) > 0 ? Number(options.soilPriorMoisture) : 0.25)
+  const { soilPriorMoisture } = soilRetrievalInputs(options)
   const pixelSize = Math.max(10, ...(options.observations || []).map((o) => o.pixelSize))
   const { units, laiOfCsm, cabOfCsm, soilOfCsm, laiCount } = buildUnits(csm, { support: options.support || 'object', patch: options.patch,
     soilPatch: options.soilPatch ?? pixelSize, soil: true, soilPrior: soilPriorMoisture })
@@ -735,12 +773,14 @@ export function writeOpticalProducts(result, { csm, outputDir, baseProject, base
     const su = result.soilOfCsm[i]
     if (su >= 0) { const e = result.estimates[su]; soil[i] = e.value; soilSd[i] = e.value * e.lnSd }
   }
+  // 按有效范围裁去场景补边，整幅有效时复用原数组。
   const crop = (array) => {
     if (valid.width === width && valid.height === height) return array
     const out = new Float32Array(valid.width * valid.height)
     for (let r = 0; r < valid.height; r += 1) out.set(array.subarray(r * width, r * width + valid.width), r * valid.width)
     return out
   }
+  // 在像元产品目录写出带说明的多波段栅格。
   const raster = (name, bands, description) => {
     const path = join(outputDir, 'pixel', name)
     writeFloatTiff(path, { width: valid.width, height: valid.height, bands: bands.map(crop), geoTransform: gt || [0, resolution, 0, 0, 0, -resolution],
@@ -818,9 +858,11 @@ export function writeOpticalProducts(result, { csm, outputDir, baseProject, base
   return files
 }
 
+// 对二维点去重后构造外围凸包。
 function convexHull(points) {
   const pts = [...new Map(points.map((p) => [`${p[0]},${p[1]}`, p])).values()].sort((a, b) => a[0] - b[0] || a[1] - b[1])
   if (pts.length < 3) return pts
+  // 用有向面积判断三点的转向。
   const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
   const lower = [], upper = []
   for (const p of pts) { while (lower.length >= 2 && cross(lower.at(-2), lower.at(-1), p) <= 0) lower.pop(); lower.push(p) }

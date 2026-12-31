@@ -1,3 +1,5 @@
+// LIBERTY 针叶光学模型：由细胞吸收、界面反射和多层堆叠生成反射与透射光谱。
+
 #include "liberty.h"
 #include "liberty_coefficients.h"
 
@@ -19,6 +21,7 @@ struct Interface {
     double innerReflectance;
 };
 
+// 对入射角积分求细胞界面的平均反射率。
 Interface meanInterfaceReflectance(double refractiveIndex)
 {
     const double criticalAngle = std::asin(1.0 / refractiveIndex);
@@ -43,6 +46,7 @@ const auto interfaces = [] {
     return values;
 }();
 
+// 由吸收与球内传播路径计算单个球形细胞的透射率。
 double sphereTransmission(double opticalDepth)
 {
     if (opticalDepth < 1e-3) {
@@ -53,6 +57,7 @@ double sphereTransmission(double opticalDepth)
         / (opticalDepth * opticalDepth);
 }
 
+// 合并细胞层间的反射与透射，处理等效层数中的小数部分。
 OpticalSample stack(OpticalSample upper, OpticalSample lower)
 {
     const double gap = 1.0 - upper.reflectance * lower.reflectance;
@@ -60,6 +65,7 @@ OpticalSample stack(OpticalSample upper, OpticalSample lower)
             upper.transmittance * lower.transmittance / gap};
 }
 
+// 组合当前波长的生化吸收与细胞光学项，求单个针叶样本。
 OpticalSample needleSample(double opticalDepth, const Interface& boundary, const Parameters& parameters)
 {
     const double meanTransmission = sphereTransmission(opticalDepth);
@@ -111,6 +117,7 @@ OpticalSample needleSample(double opticalDepth, const Interface& boundary, const
 
 } // namespace
 
+// 在 LIBERTY 的离散波长网格上逐点求反射率和透射率。
 std::array<OpticalSample, sampleCount> spectrum(const Parameters& parameters)
 {
     for (const auto& field : fields) {

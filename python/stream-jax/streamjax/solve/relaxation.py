@@ -33,6 +33,7 @@ def _schedule_value(schedule, iteration):
     return damping
 
 
+# 按叶片与非叶片的独立日程选择体元阻尼。
 def _relaxation_ve(value, iteration, is_leaf, s):
     if value is not None:
         return jnp.clip(value, 0.0, 1.0)
@@ -48,6 +49,7 @@ def voxel_stomatal_relaxation(resistance, previous, iteration, *, settings=None)
     return jnp.where(active, jnp.sqrt(product), resistance)
 
 
+# 把面元温度松弛系数限制在配置区间。
 def _relaxation_fe(value, iteration, is_leaf, s):
     if value is None:
         value = jnp.where(is_leaf, _schedule_value(s["control.damping_leaf"], iteration),
@@ -55,12 +57,14 @@ def _relaxation_fe(value, iteration, is_leaf, s):
     return jnp.clip(value, s["limit.temperature_relaxation_min"], s["limit.temperature_relaxation_max"])
 
 
+# 记录像元逆长度、松弛系数和用于后续更新的误差。
 class StreamRelaxation(NamedTuple):
     inverse_l: jnp.ndarray
     coefficient: jnp.ndarray
     error: jnp.ndarray
 
 
+# 用本次误差调整逆长度并限制稳定度范围。
 def _relaxation_st(inverse_l, target, previous_error, coefficient, s):
     upper = s["control.stability_relaxation"]
     lower = s["control.stability_relaxation_min"]
@@ -81,6 +85,7 @@ def relaxed_leaf_step(delta_temperature, relaxation, *, variant="fe", settings=N
     return _relaxed_leaf_step_fe(delta_temperature, relaxation, s)
 
 
+# 先限制叶温变化幅度再施加松弛系数。
 def _relaxed_leaf_step_fe(delta_temperature, relaxation, s):
     limit = s["limit.newton_step_max"]
     return relaxation * jnp.clip(delta_temperature, -limit, limit)

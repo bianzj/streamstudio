@@ -20,9 +20,11 @@
 
 namespace histream::active {
 namespace {
+// 把 (0, 50] 内的输入按微米换成纳米，其余值原样传递。
 float nanometres(float wavelength) { return wavelength > 0.0f && wavelength <= 50.0f ? wavelength * 1000.0f : wavelength; }
 }  // namespace
 
+// 将激光波长与场景光谱对应，生成各材质在该波长的光学参数。
 std::vector<std::array<double, 2>> laserSpectra(const std::vector<SpectralXml>& materials,
                                                 const std::vector<float>& sensorWaves,
                                                 const OptCoeff& coefficients,
@@ -60,6 +62,7 @@ std::vector<std::array<double, 2>> laserSpectra(const std::vector<SpectralXml>& 
     return result;
 }
 
+// 从体元 RT 或 EB 的运行数据组装主动传感器请求并交给共用模拟器。
 void runVoxelActiveSensorsForEngine(FileIO& io, VoxelrtIO* rt, VoxelebIO* eb,
                                     const std::vector<mw3d::VoxelTempState>* voxelTemps,
                                     const std::vector<float>* voxelSoilMoisture, int threads)

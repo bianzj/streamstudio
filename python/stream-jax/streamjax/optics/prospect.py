@@ -66,6 +66,7 @@ def calctav(alfa_deg: float, nr, *, variant="fe", settings=None):
     return _calctav(alfa_deg, nr, s["const.pi_engine"])
 
 
+# 按引擎的角度转换常数向平均透射公式提供正弦项。
 def _calctav(alfa_deg, nr, pi_engine):
     return _calctav_formula(alfa_deg, nr, jnp.sin(alfa_deg * (pi_engine / 180.0)), jnp, jnp.log)
 

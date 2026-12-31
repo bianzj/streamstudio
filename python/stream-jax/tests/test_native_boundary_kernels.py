@@ -50,7 +50,7 @@ int main(int argc, char** argv)
 """
 
 TIR_CASES = np.array([
-    [0.025, .055, .01, -1.], [0.35, .055, .014, -1.], [35., .055, .014, -1.],
+    [0.025, .055, .01, -1.], [0.35, .055, .014, -1.], [.25, .055, .014, -1.],
     [.63, .067, .09, .018], [.4, .01, .0, -1.], [.4, .36, .02, .5],
     [.82, .75, .37, .1], [140., .055, .014, -1.],
     [np.inf, .075, .03, .01], [np.nan, .075, .03, .01],
@@ -70,14 +70,17 @@ SUNLIT_CASES = np.array([
 ])
 
 
+# 在边界内核对照期间使用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 构建热红外、湿空气和日照转移参照。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
+    # 按模式提取原生片段并核验内容摘要。
     def pinned_fragment(name, pattern, expected):
         match = re.search(pattern, (ENGINE / name).read_text(encoding="utf-8"), re.M)
         assert match and sha256(match[0].encode("utf-8")).hexdigest() == expected, f"Review the extracted native code: {name}"
@@ -102,6 +105,7 @@ def native(tmp_path_factory):
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-I", str(ENGINE / "shared/physics"),
                     str(source), "-o", str(binary)], check=True)
 
+    # 运行所选边界内核并按行读取结果。
     def calculate(mode, points):
         inputs = "".join(" ".join(format(v, ".17g") for v in row) + "\n" for row in points)
         result = subprocess.run([str(binary), mode], input=inputs, text=True, capture_output=True, check=True)
@@ -110,20 +114,24 @@ def native(tmp_path_factory):
     return calculate
 
 
+# 以面元设置求三维热红外属性。
 def _tir(point):
     return tir(*point, variant="hs", settings=default_settings("fe"))
 
 
+# 按统一顺序提取体元空气状态。
 def _air(point):
     return jnp.stack(air_state(*point, variant="ve"))
 
 
+# 计算并应用受光比例变化对应的状态转移。
 def _sunlit(point):
     old, new, bright, shaded = point
     transfer = sunlit_transfer(old, new, variant="ve")
     return jnp.stack(apply(transfer, bright, shaded, variant="ve"))
 
 
+# 检查前后向雅可比与数值扰动的偏差。
 def _check_gradient(fn, point, absolute_tolerance):
     steps = 1e-5 * np.maximum(np.abs(point), 0.01)
     offsets = np.diag(steps)
@@ -136,6 +144,7 @@ def _check_gradient(fn, point, absolute_tolerance):
         print(f"{fn.__name__} {calculate.__name__} max abs AD-FD {np.max(np.abs(observed - jacobian)):.3e}")
 
 
+# 对照原生头文件验证热红外结果。
 def test_hi_stream_tir_matches_live_native_header(native):
     expected = native("tir", TIR_CASES)[:, 0]
     actual = np.asarray(jax.jit(jax.vmap(_tir))(TIR_CASES))
@@ -143,11 +152,13 @@ def test_hi_stream_tir_matches_live_native_header(native):
     print(f"TIR maximum native difference {np.max(np.abs(actual - expected)):.3e}")
 
 
+# 避开不可导转折检查热红外导数。
 @pytest.mark.parametrize("point", TIR_CASES[:7])
 def test_hi_stream_tir_jacobians_away_from_kinks(point):
     _check_gradient(_tir, point, 2e-8)
 
 
+# 比较体元湿空气状态与主机参照。
 def test_voxel_air_state_matches_host_native(native):
     inputs = AIR_CELSIUS + np.array([273.15, 0., 0.])
     actual = np.asarray(jax.jit(jax.vmap(_air))(inputs))
@@ -156,11 +167,13 @@ def test_voxel_air_state_matches_host_native(native):
     print(f"air state maximum native density difference {np.max(np.abs(actual[:, 2] - expected[:, 2])):.3e}")
 
 
+# 核对湿润与限幅分支的空气状态偏导。
 @pytest.mark.parametrize("celsius", AIR_CELSIUS[[0, 1, 5, 6]])
 def test_voxel_air_state_jacobians_in_wet_and_clamped_branches(celsius):
     _check_gradient(_air, celsius + np.array([273.15, 0., 0.]), 1e-10)
 
 
+# 核对受光状态转移及历史守恒。
 def test_voxel_sunlit_transfer_matches_shader_slice_and_conserves_history(native):
     actual = np.asarray(jax.jit(jax.vmap(_sunlit))(SUNLIT_CASES))
     expected = native("sunlit", SUNLIT_CASES)
@@ -174,6 +187,7 @@ def test_voxel_sunlit_transfer_matches_shader_slice_and_conserves_history(native
     print(f"sunlit history maximum shader difference {np.max(np.abs(actual - expected)):.3e}")
 
 
+# 验证双向面积转移及重置分支的导数。
 @pytest.mark.parametrize("point", SUNLIT_CASES[[0, 1, 5, 8]])
 def test_voxel_sunlit_transfer_jacobians_in_both_directions_and_reset(point):
     _check_gradient(_sunlit, point, 5e-8)

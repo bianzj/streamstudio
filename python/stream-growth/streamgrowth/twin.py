@@ -49,6 +49,7 @@ def root_measurements(path, first, last, notes):
     return result
 
 
+# 尝试恢复历史实况，读取失败时返回空状态并保留诊断。
 def load_history(path, start, cutoff, notes, field_id=None):
     if not path:
         return None, []
@@ -69,6 +70,7 @@ def load_history(path, start, cutoff, notes, field_id=None):
         return None, []
 
 
+# 将单点物理状态与输入摘要封装为可恢复的实况断点。
 def save_history(path, point, rows, *, field_id=None):
     # 日表只供查看和生成过去的场景；续算只恢复 physical 中未舍入的积分状态。
     archive = {'model': point['model'], 'physical': point['state'],
@@ -118,6 +120,7 @@ def extend_weather(history, forecast_path, latitude, days, notes):
     return DailyWeather(history.dates + dates, **values), set(missing)
 
 
+# 只推进到最后一个可用实况日，再从该状态独立生成预测。
 def advance(cfg, weather, as_of, *, observations=None, previous=None, forecast=None, horizon=0, events=None, field_id=None):
     notes = []
     actual = read_daily(weather, cfg.latitude, until=as_of, min_days=1)
@@ -166,6 +169,7 @@ def advance(cfg, weather, as_of, *, observations=None, previous=None, forecast=N
     return current, rows, pred, notes
 
 
+# 仅汇总有水量账本的日期，并报告最大绝对闭合误差。
 def water_summary(rows):
     budget = [row for row in rows if row.get('water_balance_error_mm') is not None]
     if not budget:

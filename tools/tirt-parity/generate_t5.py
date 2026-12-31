@@ -29,6 +29,7 @@ BANDS = 2001
 GROUP = 10
 
 
+# 按波长组模拟红边和水吸收，将反射率与透射率量化并限制两者之和。
 def spectra():
     rho, tau = [], []
     for start in range(0, BANDS, GROUP):
@@ -44,6 +45,7 @@ def spectra():
     return rho, tau
 
 
+# 按测试配置计算多波段辐射结果，写出带来源信息的参考文件。
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tirt", default=None, help="TiRT checkout (default: STREAM_TIRT_ROOT, else C:/work/tirt)")
@@ -65,6 +67,7 @@ def main():
     lines.append("spectrum leafrho " + " ".join(repr(rho[start]) for start in range(0, BANDS, GROUP)))
     lines.append("spectrum leaftau " + " ".join(repr(tau[start]) for start in range(0, BANDS, GROUP)))
 
+    # 将数值转成可回读的浮点文本，用空格分隔各列。
     def fmt(values):
         return " ".join(repr(float(v)) for v in values)
 

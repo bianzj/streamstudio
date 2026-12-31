@@ -6,7 +6,7 @@
 //   只有什么也没打中才进入本着色器把 isHit 改回 false，故最终值即“是否被遮挡”。
 // 与其他文件的关系：ShadowHitPayload 定义在 ../settings.h；与 rmiss.rmiss 配套；
 //   内容与 RayTracing_Hapke 版相同。
-// 归档说明：cases/ 为历史变体副本，CMake 当前编译 shader/RayTracing 等目录（待核对）。
+// 归档说明：这里保留 HiStream 旧着色器接口，不是生产引擎的编译入口；原始头文件布局见示例目录说明。
 // ==========================================================================
 
 /*
@@ -50,6 +50,7 @@
 // payload 与 offline.rgen 中 shadow_payload（location = 1）对应。
 layout(location = 1) rayPayloadInEXT ShadowHitPayload payload;
 
+// 阴影射线穿出场景时清除遮挡标志，命中时则保留发射前的初值。
 void main()
 {
   // 未命中任何几何 → 光线未被遮挡。

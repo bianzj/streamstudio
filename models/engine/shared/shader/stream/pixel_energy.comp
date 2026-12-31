@@ -27,6 +27,7 @@ layout(std430, binding = 5) readonly buffer Indices { uint indices[]; };  // 第
 // mode 0：第一遍（i = offset + 线程号，长尾像元推迟）；1：第二遍（i = indices[offset + 线程号]，求解到底）；2：单遍（不推迟）。
 layout(push_constant) uniform Push { uint offset; uint count; uint mode; uint deferAfter; } pc;
 
+// 按地表记录步幅解包当前像元的物性和方法参数。
 PxeSurface loadSurface(uint i)
 {
     uint b = i * uint(PXE_SURFACE_FLOATS);
@@ -86,6 +87,7 @@ PxeSurface loadSurface(uint i)
     return s;
 }
 
+// 从状态缓冲恢复历史温度与土柱状态。
 void loadSoil(uint b, out PxeSoil soil)
 {
     for (int k = 0; k < PXE_HISTORY; ++k) soil.history[k] = states[b + uint(k)];
@@ -94,6 +96,7 @@ void loadSoil(uint b, out PxeSoil soil)
     soil.profileCount = int(states[b + uint(PXE_HISTORY) + 1u + uint(PXE_COLUMN)]);
 }
 
+// 将求解后的热历史和土柱状态写回原有布局。
 void storeSoil(uint b, PxeSoil soil)
 {
     for (int k = 0; k < PXE_HISTORY; ++k) states[b + uint(k)] = soil.history[k];
@@ -102,6 +105,7 @@ void storeSoil(uint b, PxeSoil soil)
     states[b + uint(PXE_HISTORY) + 1u + uint(PXE_COLUMN)] = float(soil.profileCount);
 }
 
+// 按直接或间接索引定位像元，调用单节点求解器并回写状态与诊断。
 void main()
 {
     if (gl_GlobalInvocationID.x >= pc.count) return;

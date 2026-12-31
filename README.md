@@ -4,6 +4,8 @@ Stream Studio 是 STREAM 模型的桌面与 Web 平台。像元成像和高分�
 
 ## 源码与模型入口
 
+按功能查找实现、共享规则和专属能力，见 [Facet、Voxel、Pixel 对照表](docs/model-parity.md)。同步自 LS4T 的 Python 模块和函数见[契约索引](docs/ls4t-python-contracts.md)。
+
 | 部分 | 源码入口 | 用途 |
 | --- | --- | --- |
 | 原生物理引擎 | [models/engine/](models/engine/README.md) | C++、OpenMP 和 Vulkan。统一执行像元、面元、体元和射线追踪七个模式，供 GUI 和命令行使用。 |

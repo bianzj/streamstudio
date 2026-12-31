@@ -40,6 +40,7 @@ class VoxelFluidDomain(NamedTuple):
     fixed_temperature: object = 0.0
 
 
+# 记录流场背景风、温度、水汽和地形条件。
 class VoxelFluidWeather(NamedTuple):
     wind: object  # Cartesian velocity [x, y, z], m s-1
     temperature: object
@@ -47,6 +48,7 @@ class VoxelFluidWeather(NamedTuple):
     terrain: HiStreamTerrainParameters | None = None
 
 
+# 收集推进步长、浮力、阻力、扩散与限速等参数。
 class VoxelFluidPhysics(NamedTuple):
     time_step: object = None
     buoyancy: object = None
@@ -81,36 +83,43 @@ _W = (1.0 / 3.0,) + (1.0 / 18.0,) * 6 + (1.0 / 36.0,) * 12
 _CORNERS = tuple((x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1))
 
 
+# 计算向量模长，零向量避开平方根在原点的奇异导数。
 def _norm(vector):
     squared = jnp.sum(vector * vector, axis=-1)
     positive = squared > 0.0
     return jnp.where(positive, jnp.sqrt(jnp.where(positive, squared, 1.0)), squared)
 
 
+# 只缩放超限向量，保持原有方向。
 def _limit_speed(vector, limit):
     speed = _norm(vector)
     active = speed > limit
     return vector * jnp.where(active, limit / jnp.where(active, speed, 1.0), 1.0)[..., None]
 
 
+# 用末轴的三维坐标批量采样网格。
 def _gather(grid, coords):
     return grid[coords[..., 0], coords[..., 1], coords[..., 2]]
 
 
+# 逐轴检查坐标是否在网格半开区间内。
 def _valid_coords(coords, shape):
     return jnp.all((coords >= 0) & (coords < shape), axis=-1)
 
 
+# 将网格间距扩展为三轴并应用最小间距。
 def _spacing(value, s):
     return jnp.maximum(jnp.broadcast_to(jnp.asarray(value), (3,)), s["limit.fluid_spacing_min"])
 
 
+# 用局地温度计算水汽压的饱和上限。
 def _saturation(temperature, s):
     limit = s["param.terrain.saturation_celsius_limit"]
     celsius = jnp.clip(temperature - s["const.kelvin"], -limit, limit)
     return _tetens(celsius, s)
 
 
+# 仅在地形空气订正启用时按高差修正背景气温。
 def _background_temperature(temperature, height, terrain):
     if terrain is None:
         return jnp.broadcast_arrays(temperature, height)[0]
@@ -118,6 +127,7 @@ def _background_temperature(temperature, height, terrain):
     return temperature - jnp.where(terrain.air_enabled, terrain.lapse_rate_per_m * shift, 0.0)
 
 
+# 地形订正后的水汽压限制在零与局地饱和值之间。
 def _background_vapor(vapor, height, temperature, terrain, s):
     if terrain is None:
         return jnp.broadcast_arrays(vapor, height)[0]
@@ -128,6 +138,7 @@ def _background_vapor(vapor, height, temperature, terrain, s):
     return jnp.where(terrain.air_enabled, jnp.clip(value, 0.0, _saturation(temperature, s)), vapor)
 
 
+# 将标量场广播至网格，速度场另保留三分量轴。
 def _fields(grid):
     temperature, vapor, velocity, kind = map(jnp.asarray, (grid.temperature, grid.vapor_pressure, grid.velocity, grid.kind))
     if not velocity.ndim or velocity.shape[-1] != 3:
@@ -176,6 +187,7 @@ def sample_local_air(position, background_temperature, background_vapor, backgro
     adjacent = jnp.clip(adjacent, 0, dims - 1)
     clear = valid & (_gather(kind, adjacent) != 1)
 
+    # 邻居有效时取均值，否则保留回退值。
     def neighbour_value(field, fallback, nonnegative=False):
         values = _gather(field, adjacent)
         valid_values = clear & jnp.isfinite(values)
@@ -212,6 +224,7 @@ def fluid_air_grid(domain: VoxelFluidDomain, state: VoxelFluidState) -> VoxelAir
     return VoxelAirGrid(state.temperature, state.vapor_pressure, state.velocity, domain.spacing, domain.origin, domain.kind)
 
 
+# 逐字段用默认配置补齐未指定的流体参数。
 def _physics(values, s):
     values = VoxelFluidPhysics() if values is None else values
     return VoxelFluidPhysics(*(s["param.fluid." + key] if value is None else value
@@ -253,6 +266,7 @@ def fluid_substep_plan(interval, grid_shape, wind_speed, velocity_scale, *, scal
     return VoxelFluidSchedule(substeps, interval / substeps)
 
 
+# 整理单元类别及其配套物理场以供格点推进。
 def _domain_arrays(domain):
     kind = jnp.asarray(domain.kind)
     if kind.ndim != 3 or not kind.size:
@@ -314,12 +328,14 @@ def voxel_fluid_domain_from_scene(scene, *, kind=None, medium_kind=4, surface_in
     )
 
 
+# 按离散方向权重和局地速度构造 D3Q19 平衡分布。
 def _equilibrium(density, velocity, directions, weights):
     cu = jnp.einsum("...d,qd->...q", velocity, directions)
     uu = jnp.sum(velocity * velocity, axis=-1, keepdims=True)
     return weights * density[..., None] * (1.0 + 3.0 * cu + 4.5 * cu**2 - 1.5 * uu)
 
 
+# 将环境温度和水汽压扩展到流体域。
 def _ambient_weather(weather, kind, spacing, s):
     wind = jnp.asarray(weather.wind)
     if wind.shape != (3,):
@@ -349,6 +365,7 @@ def initialize_voxel_fluid(domain: VoxelFluidDomain, weather: VoxelFluidWeather,
                            jnp.zeros_like(density), scale)
 
 
+# 归一化水平法线，退化向量不做除零运算。
 def _horizontal_normal(coords, dims, outside, dtype):
     low = coords < 0 if outside else coords == 0
     high = coords >= dims if outside else coords == dims - 1
@@ -365,6 +382,7 @@ def _pull(population, kind, coords, wind, inlet_velocity, c, weights, boundary_t
     inlet_population = _equilibrium(jnp.ones((), population.dtype), inlet_velocity, c, weights)
     wind_horizontal = wind[jnp.asarray((0, 2))]
 
+    # 按上游格点是否存在选择域内或外部边界值。
     def direction(values):
         index, opposite, offset = values
         source = coords - offset
@@ -395,6 +413,7 @@ def _sample_scalar(scalar, departure, kind, masked, s):
     fraction = departure - lower
     corners = jnp.asarray(_CORNERS, dtype=jnp.int32)
 
+    # 累计插值贡献和相应权重。
     def gather(i, accum):
         values, total = accum
         offset = corners[i]
@@ -411,10 +430,12 @@ def _sample_scalar(scalar, departure, kind, masked, s):
     return jnp.where(valid[..., None], value / jnp.where(valid, weight, 1.0)[..., None], 0.0)
 
 
+# 将平流结果向邻域均值扩散，无有效邻居则保持原值。
 def _diffuse(scalar, advected, coords, kind, fraction):
     dims = jnp.asarray(kind.shape)
     offsets = jnp.asarray(_C[1:7])
 
+    # 累计有效邻域的场值和计数。
     def gather(i, accum):
         values, count = accum
         point = coords + offsets[i]
@@ -564,6 +585,7 @@ def advance_voxel_fluid(domain: VoxelFluidDomain, state: VoxelFluidState, weathe
     surface_t = surface_t.astype(dtype)
     lad, fixed = lad.astype(dtype), fixed.astype(dtype)
 
+    # 固定环境场与网格几何，推进一次流场状态。
     def update(_, current):
         return _fluid_step(current, kind, lad, fixed, coords, spacing, ambient, background_t, background_vapor,
                            weather.terrain, surface_t, present, p, dt, s)

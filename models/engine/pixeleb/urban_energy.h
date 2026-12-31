@@ -23,6 +23,7 @@
 #include "shortwave.h"
 #include "../shared/imaging/physics/constants.h"
 #include "../shared/imaging/physics/urban.h"
+#include "../shared/physics/unified_exchange.h"
 
 #include <array>
 #include <vector>
@@ -37,10 +38,10 @@ struct UrbanEnergySetup {
     double roofEmissivity = 0.95, wallEmissivity = 0.92, streetEmissivity = 0.955, leafEmissivity = 0.975;
     double roofConductivity = 1.5, roofCapacity = 1.0e6, roofThickness = 0.5;
     double wallConductivity = 1.5, wallCapacity = 1.0e6, wallThickness = 0.5;
-    double indoorTemperature = 297.15;
+    double indoorTemperature = unified::kIndoorTemperature;
     // 2026-12-08 公式统一（规范 §1.18）：墙体 / 屋顶室内 Robin 边界的综合换热系数 h_in（ISO 6946 Rsi = 0.13 → 7.69）。
     // 2026-12-09 方法选项（决定 #14）：名称统一为 indoorHeatTransferCoefficient（与 FacetEB 同名；旧 JSON 键 indoorConvection 为别名）。
-    double indoorHeatTransferCoefficient = 7.69;  // W m-2 K-1
+    double indoorHeatTransferCoefficient = unified::kIndoorConvection;  // W m-2 K-1
     // 2026-12-09 方法选项（决定 #3）：城市 d、z0 的方法 macdonald（推荐，Macdonald 1998）| ruleOfThumb（Grimmond & Oke 1999）。
     stream::unified::UrbanRoughnessMethod urbanRoughnessMethod = stream::unified::UrbanRoughnessMethod::macdonald;
     // 2026-12-08 公式统一（规范 §4、§1.7）：路面 kB⁻¹ 按 Kanda 2007 公式；> 0 为显式覆盖（classTable ground.heatRoughnessKb
@@ -104,12 +105,15 @@ struct UrbanEnergyState {
     double inverseObukhov = 0.0, sceneSensible = 0.0;
     std::array<std::vector<double>, 4> envelope;  // roof sunlit, roof shaded, wall sunlit, wall shaded profiles
     SoilThermalState streetSun, streetShade;
+    std::array<double, 3> previousSunlit{{-1, -1, -1}}; // roof, wall, street; negative before first node
 };
 // 2026-12-09 方法选项（决定 #7）：bottomTemperature 有限时街道土柱（depth）初始剖面线性过渡到 3 m 处的该温度。
 void initializeUrbanState(UrbanEnergyState& state, const UrbanEnergySetup& setup, double initialTemperature,
-                          SoilHeatMethod method, double bottomTemperature = std::numeric_limits<double>::quiet_NaN());
+                          SoilHeatMethod method, double bottomTemperature = std::numeric_limits<double>::quiet_NaN(),
+                          double streetCap = 0.0);
 
 struct UrbanEnergyResult {
+    double meltFlux = 0.0;
     double netRadiation = 0, sensible = 0, latent = 0, ground = 0, residual = 0;
     double ustar = 0, obukhovLength = 0, displacement = 0, roughness = 0, airDensity = 0, gustResidual = 0;
     double stabilityResidual = 0;

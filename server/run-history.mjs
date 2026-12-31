@@ -1,15 +1,18 @@
+// 确定工程历史记录的归属、配置指纹及可浏览产品。
 import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { readTiffHeader } from './stream/rasters.mjs'
 import { isSceneRunKind } from './run-retention.mjs'
 
+// 递归排序对象键并保留数组顺序，使序列化稳定。
 export function stableValue(value) {
   if (Array.isArray(value)) return value.map(stableValue)
   if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, stableValue(value[key])]))
   return value
 }
 
+// 对规范化配置生成 SHA-256 指纹。
 function fingerprint(value) {
   return createHash('sha256').update(JSON.stringify(stableValue(value))).digest('hex')
 }
@@ -32,6 +35,7 @@ export function sceneHistoryConfig(mode, configuration) {
       meteorology: [meteo.latitude, meteo.longitude, meteo.year, meteo.timezone, meteo.dTime] } }
 }
 
+// 构建不含输出目录的影像历史比较配置。
 export function pixelHistoryConfig(config) {
   const { outputDir, ...effective } = config
   if (config.inversion?.target === 'split-window') {
@@ -40,6 +44,7 @@ export function pixelHistoryConfig(config) {
       observationFrame: null }
   }
   const { overpass, view, region, threads, temperature, optical, thermal, surface } = config
+  // 判断输入是否为空或具有有限常量值。
   const constant = field => field == null || Number.isFinite(field.value)
   const observationFrame = view && [view.vza, view.vaa].every(f => Number.isFinite(f?.value)) &&
     [surface.latitude, surface.longitude].every(constant)
@@ -50,10 +55,12 @@ export function pixelHistoryConfig(config) {
     soilResistance: temperature.energy?.soilResistance }, observationFrame }
 }
 
+// 按宿主相对路径判断是否指向同一位置。
 function samePath(a, b) {
   return relative(a, b) === ''
 }
 
+// 确定工程对应的工作台、输入与允许查询的输出范围。
 export function projectHistoryScope({ workspace, projectPath, outputRoot }, { normalizeHostPath, readScene, readPixel }) {
   if (!['scene', 'pixel'].includes(workspace)) throw new Error('未知的工程工作台')
   const input = normalizeHostPath(projectPath)
@@ -74,16 +81,19 @@ export function projectHistoryScope({ workspace, projectPath, outputRoot }, { no
   return { workspace, project, base, root: resolve(root) }
 }
 
+// 场景在 runs 子目录查找，影像直接使用输出根目录。
 function runParent(scope) {
   return scope.workspace === 'scene' ? join(scope.root, 'runs') : scope.root
 }
 
+// 逐个枚举运行子目录，供归属校验。
 export function* runDirectories(parent) {
   for (const entry of readdirSync(parent, { withFileTypes: true })) {
     if (entry.isDirectory()) yield join(parent, entry.name)
   }
 }
 
+// 核对运行清单与工程归属，避免混入其他项目结果。
 export function ownedRun(scope, outputDir, { normalizeHostPath, readManifest }) {
   const parent = runParent(scope)
   if (!samePath(dirname(outputDir), parent) || !lstatSync(parent, {throwIfNoEntry:false})?.isDirectory() ||
@@ -99,11 +109,8 @@ export function ownedRun(scope, outputDir, { normalizeHostPath, readManifest }) 
   return m
 }
 
-function historyRow(scope, m, outputDir, windowsPath) {
-  const nodes = [m.convergenceNodes, m.completed?.nodes, m.failedNodes, [m.convergenceStoppedNode]]
-    .filter(Array.isArray).flat().filter(Boolean)
-  const statuses = new Set(nodes.map(n => n.convergenceStatus))
-  const convergence = m.convergenceStatus || ['aborted', 'warning', 'passed'].find(status => statuses.has(status)) || ''
+// 取未收敛比例最高的节点；没有逐单元统计时返回 null。
+export function worstConvergenceNode(nodes) {
   let worst = null
   for (const node of nodes) {
     if (!Number.isInteger(node.totalUnits) || node.totalUnits <= 0 || !Number.isInteger(node.failedUnits) ||
@@ -112,6 +119,16 @@ function historyRow(scope, m, outputDir, windowsPath) {
     if (!worst || fraction > worst.unconvergedFraction) worst = { failedUnits:node.failedUnits, totalUnits:node.totalUnits,
       unconvergedFraction:fraction, time:node.time ?? node.julianTime ?? null, nodeIndex:node.nodeIndex ?? node.node ?? null }
   }
+  return worst
+}
+
+// 将运行时间、状态和收敛信息整理成历史条目。
+function historyRow(scope, m, outputDir, windowsPath) {
+  const nodes = [m.convergenceNodes, m.completed?.nodes, m.failedNodes, [m.convergenceStoppedNode]]
+    .filter(Array.isArray).flat().filter(Boolean)
+  const statuses = new Set(nodes.map(n => n.convergenceStatus))
+  const convergence = m.convergenceStatus || ['aborted', 'warning', 'passed'].find(status => statuses.has(status)) || ''
+  const worst = worstConvergenceNode(nodes)
   return { workspace: scope.workspace, runId: m.runId, outputDir: windowsPath(outputDir), mode: m.mode || '', status: m.status || '',
     startedAt: typeof m.startedAt === 'string' ? m.startedAt : '', finishedAt: typeof m.finishedAt === 'string' ? m.finishedAt : '',
     projectPath: windowsPath(scope.project),
@@ -120,6 +137,7 @@ function historyRow(scope, m, outputDir, windowsPath) {
     configHash: m.configHash || '', projectHash: m.sourceInput?.sha256 || '', pinned: m.pinned === true }
 }
 
+// 仅列出指定工程范围内可确认归属的运行。
 export function listProjectRuns(scope, deps) {
   const parent = runParent(scope)
   if (!lstatSync(parent, {throwIfNoEntry:false})?.isDirectory()) return []
@@ -137,6 +155,7 @@ const pixelProducts = {
   'tir_surface_temperature.tif': ['热红外地表温度', 'K', /surface temperature \(K\)/i]
 }
 
+// 结合文件名与产品元数据构造结果描述。
 function productDescriptor(scope, m, file, deps) {
   const name = basename(file)
   const h = readTiffHeader(file, true)
@@ -158,6 +177,7 @@ function productDescriptor(scope, m, file, deps) {
     if (!/^(?:SZA=|T=|TIME=|H=)/i.test(name) || !frame.camera?.projection ||
       !['x','y','height','offsetX','offsetY','offsetZ'].every(key => Number.isFinite(frame.frame?.[key]))) return null
     const t = deps.tiffObservation(name)
+    // 排除空文本及非有限数字标记。
     const finiteToken = v => v != null && String(v).trim() !== '' && Number.isFinite(Number(v))
     if (![t.viewZenith, t.viewAzimuth].every(finiteToken)) return null
     const eb = /EB$/i.test(m.mode)
@@ -175,6 +195,7 @@ function productDescriptor(scope, m, file, deps) {
     observationKey: fingerprint({ mode:m.mode, width:h.width, height:h.height, bands, observation }) }
 }
 
+// 验证所选运行属于当前工程后再枚举其产品。
 export function projectRunProducts(scope, value, deps) {
   const dir = deps.normalizeHostPath(value)
   if (!isAbsolute(dir)) throw new Error('请指定运行输出目录')

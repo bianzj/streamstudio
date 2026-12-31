@@ -20,11 +20,13 @@ NATIVE = Path(__file__).resolve().parents[4] / "models/engine/shared/imaging"
 BACKGROUND = (314., 296., 305., 299.)
 
 
+# 检查一个变量触界后自由方向仍可优化和求导。
 def test_bounded_map_optimizes_free_direction_after_hitting_a_bound():
     controls = (Quantity("a", "1"), Quantity("b", "1"))
     operator = ForwardOperator(controls, (Quantity("sum", "1"),),
                                lambda x: jnp.asarray([x.sum()]), gradient="autodiff")
     with enable_x64():
+        # 将第一个控制量的上界固定为一后求 MAP。
         def solve(total):
             return bounded_map(operator, jnp.atleast_1d(total), jnp.zeros(2), jnp.eye(2), -jnp.inf,
                                jnp.asarray([1., jnp.inf]), sigma=1.)
@@ -38,6 +40,7 @@ def test_bounded_map_optimizes_free_direction_after_hitting_a_bound():
     np.testing.assert_allclose(derivative, [0., .5], rtol=0, atol=1e-10)
 
 
+# 验证掩码下分块误差与完整协方差结果一致。
 def test_primary_covariance_block_matches_full_covariance_with_masks():
     operator = ForwardOperator((Quantity("a", "1"), Quantity("b", "1")),
                                tuple(Quantity(f"y[{i}]", "1") for i in range(4)),
@@ -47,6 +50,7 @@ def test_primary_covariance_block_matches_full_covariance_with_masks():
         sigma = jnp.asarray([1., 1., 2., 3.])
         full = jnp.diag(sigma**2).at[:2, :2].set(primary)
 
+        # 用同一组观测分别传入两种误差表示。
         def solve(covariance, mask):
             return bounded_map(operator, jnp.asarray([1., 2., 3., 4.]), jnp.zeros(2), jnp.eye(2), -10., 10.,
                                sigma=sigma, observation_covariance=covariance, observation_mask=mask)
@@ -58,6 +62,7 @@ def test_primary_covariance_block_matches_full_covariance_with_masks():
             np.testing.assert_allclose(small.covariance, reference.covariance, atol=1e-12, rtol=0)
 
 
+# 检验联合同化的双观测和 Vcmax 活动条件。
 def test_joint_assimilation_requires_both_measurements_and_active_vcmax():
     operator = ForwardOperator(ENERGY_CONTROLS, (Quantity("brightness[0]", "K"), Quantity("reflectance[0]", "1")),
                                lambda x: jnp.asarray([300. + x[0] + .1*x[1], .02*x[2]]), gradient="autodiff")
@@ -89,6 +94,7 @@ def test_maximum_window_matches_repeated_independent_views():
         np.testing.assert_allclose(fit.standard_deviation, equivalent.standard_deviation, atol=1e-9,rtol=0)
 
 
+# 准备原生像元反演程序。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     work = tmp_path_factory.mktemp("pixel-inverse")
@@ -101,12 +107,14 @@ def native(tmp_path_factory):
                     *(str(NATIVE / (name + ".cpp")) for name in sources), "-Wl,--gc-sections", *flags("--libs"),
                     "-o", str(binary)], check=True)
 
+    # 按输出标签拆分太阳、波段和反演产品。
     def run(mode, lai, obs):
         lines = subprocess.check_output([str(binary), str(work), mode, str(lai), *map(str, obs)], text=True).splitlines()
         return tuple(np.fromstring(line.split(" ", 1)[1], sep=" ") for line in lines if line.startswith(("SUN ", "BANDS ")))
     return run
 
 
+# 绑定背景、误差与先验相关性，保留观测为变量。
 def solver(mode, lai, sun):
     background = jnp.array(BACKGROUND)
     if mode == "assim":
@@ -123,6 +131,7 @@ def solver(mode, lai, sun):
     return lambda y: retrieve_components(samples, y, background, sigma=sigmas, prior_correlation=.35)
 
 
+# 比较反演产品并用原生差分核对观测敏感度。
 @pytest.mark.parametrize("mode", ["lst", "lsct", "assim"])
 def test_inverse_products_and_observation_sensitivity(native, mode, record_property):
     obs = np.array([307., 304., 298., 302.])

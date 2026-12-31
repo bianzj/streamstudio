@@ -119,6 +119,7 @@ vec3 World2Tangent(vec3 normal,vec3 tangent,vec3 binormal,vec3 v)
 {
     return vec3(dot(tangent,v),dot(binormal,v),dot(normal,v));
 }
+// 用切线、副切线和法线组成的基将局部向量转换到世界坐标。
 vec3 Tangent2World(vec3 normal,vec3 tangent,vec3 binormal,vec3 v)
 {
     // The basis vectors are expressed in world coordinates.  Reconstruct the
@@ -171,10 +172,10 @@ float hitAabb(const AllAabb aabb, const Ray r)
 }
 
 //--------------------------------------------------------------------------------------------
-//  SATE VAPOR USING A TEMPERATURE  T 300K
+//  Saturation vapour pressure from temperature in degrees Celsius
 //--------------------------------------------------------------------------------------------
 // 作用：Tetens 公式求饱和水汽压 es = 6.107·10^(7.5T/(237.3+T))，单位 hPa。
-// 说明：T 为摄氏温度（上方原注释的“300K”只是示例标题，待核对）。
+// 说明：T 以 °C 输入；若温度来自以 K 为单位的状态，调用前需减去 273.15。
 // 2026-12-08 参数统一：温度先限幅到统一的 175–380 K（−98.15–106.85 °C），与 FacetEB energy_math.glsl、
 //   facetrtcore.cpp、fluid_coupling.glsl 的饱和水汽压限幅一致（原不限幅）。
 float es_fun(float T)
@@ -225,6 +226,7 @@ vec2 BallBerry(float Cs, float RH,float A,float BallBerrySlope, float minCi,floa
 //       +1: choose the larger root
 //----------------------------------------------------------
 
+// 二次项为零时按线性方程求解；未指定符号时取减号根并对判别式限幅。
 float sel_root(float a,float b,float c,float design)
 {
     float x;
@@ -251,6 +253,7 @@ float biochemicalMissing()
     return uintBitsToFloat(0x7fc00000u);
 }
 
+// 排除光合求解中的 NaN 与无穷值，避免缺失值进入后续通量计算。
 bool biochemicalFinite(float value)
 {
     return !isnan(value) && !isinf(value);
@@ -313,7 +316,7 @@ float biochemicalIntercellularCO2(float surfaceCO2, float lowerBound,
 }
 
 // 作用：由净同化 A 与 CO2 差求叶片气孔阻抗。A ≤ 0 时返回上限 625000（气孔关闭/呼吸极限）。
-// 说明：公式含 ρ_air/M_air 换算与 1e3·1e6/pressure·1e5 的单位因子（单位待核对）。
+// 本函数未见调用方；公式保留 ρ_air/M_air 与压力换算因子，不能据此确定 CO₂ 和 pressure 的传入单位。
 float biochemicalResistance(float surfaceCO2, float intercellularCO2,
                              float netAssimilation, float airDensity,
                              float molarAirMass, float pressure)
@@ -362,7 +365,7 @@ float computeA(float Ci, int Type, float g_m,float Vs_C3,float MM_consts,float R
 //--------------------------------------------------------------------------------------------
 // 模块：Planck 与反 Planck。波长 > 50 视为 nm 并换算为 µm。
 //       Planck：W m-2 sr-1 µm-1（c1=1.191e8）；PlanckT：c1 小 1e4 倍，对应 W cm-2 sr-1 µm-1
-//       （由常数推断，待核对）；InvPlanck：由辐亮度（与 Planck 同单位）反求亮温 K。
+//       （1 m² = 10⁴ cm²）；InvPlanck 接收与 Planck 同单位的辐亮度，返回亮温 K。
 //       Planck 全程 float 计算（原来把 float 结果先存进 double 再转回 float，数值完全相同，却让每个包含
 //       本文件的着色器都依赖 shaderFloat64 特性；2026-12-05 去掉）。
 // planck and invplanck functions to convert temperature to radiance
@@ -380,6 +383,7 @@ float computeA(float Ci, int Type, float g_m,float Vs_C3,float MM_consts,float R
     return radiance;
 }
 
+ // 按开尔文温度计算光谱辐亮度；此入口的第一辐射常数为 Planck 所用值的万分之一。
  float PlanckT(float wavelength, float temperature)
 {
     float c1 = 11910.4297239718841;
@@ -391,6 +395,7 @@ float computeA(float Ci, int Type, float g_m,float Vs_C3,float MM_consts,float R
     return radiance;
 }
 
+// 按 Planck 的辐亮度尺度反演单色亮温，波长大于 50 时先将纳米转为微米。
 float InvPlanck(float wavelength,float radiance)
 {
     // 与 Planck/PlanckT 相同的 CODATA 2018 常数。
@@ -429,6 +434,7 @@ float Stefen_Boltzmann(float T,float emis)
     return T/100*T/100*T/100*T/100*emis*5.670374419;
 }
 
+// 由辐射通量和发射率按斯特藩–玻尔兹曼关系反求温度。
 float Inv_Stefen_Boltzmann(float rad, float emis)
 {
     return pow(rad / emis /5.670374419 , 0.25) * 100;
@@ -546,6 +552,7 @@ ivec3 getVoxelIdSimple(vec3 position,vec3 semiRange, float scale)
 // To check the relationship between posistion and semiRange+VoxelId
 ///---------------------------------------
 
+// 根据交点相对体元的位置确定所命中的表面编号。
 int getFaceIdSimple(vec3 position,vec3 semiRange,ivec3 voxelId)
 {
     vec3 voxelPos = vec3(voxelId.x - semiRange.x, voxelId.y,voxelId.z - semiRange.z);
@@ -602,6 +609,7 @@ int SurfFlatten(ivec3 voxelId, ivec3 voxelRes)
 uint canopyProjectionCacheId = 0xffffffffu;
 float canopyProjectionCacheMu = -1.0;
 float canopyProjectionCacheValue = 0.5;
+// 根据冠层编号和传播方向求叶面积投影系数 G。
 float CanopyG(uint canopyId, vec3 direction)
 {
     float length2 = dot(direction, direction);
@@ -669,9 +677,9 @@ float ResolveTurbidDensity(int bufferId, uint canopyId, ivec3 voxelId, ivec3 vox
     return leafDensity > 0.0 ? leafDensity : max(canopies[canopyId].density, 0.0);
 }
 
-// 作用：沿 direction 的聚集指数 CI（无 HEX 介质时为 1）。HEX 介质以方向分量 |dx|,|dy|,|dz| 为权重，
-//       对 (ax, ay, az) 加权；model==10 用 L1 归一化权重并乘 2，其余模型用 L2 方向归一化后加权平均
-//       （两种公式的物理含义待核对，参见 docs 中 HEX 介质的说明）。
+// 沿 direction 的聚集指数 CI：无 HEX 参数或方向向量过短时返回 1。
+// 两条分支均按 |dx|、|dy|、|dz| 占绝对分量之和的比例加权 (ax,ay,az)。
+// model 10 取加权值的两倍，其他模型取非负加权值；实际路径消光另见 ResolveTurbidInteraction。
 float ResolveClumpingIndex(int bufferId, vec3 direction)
 {
     int mediumId = voxelLinks[bufferId].hexId;
@@ -776,11 +784,13 @@ bool turbidHasPrevious = false;
 vec3 turbidPreviousMin = vec3(0.0);
 float turbidPreviousExtinction = 0.0;
 
+// 仅清除前一体元的重叠标记，保留浑浊介质的积分状态。
 void ResetHexOverlap()
 {
     overlapHasPrevious = false;
 }
 
+// 启动新射线时同时清空重叠和浑浊介质的历史标记。
 void ResetHexRay()
 {
     overlapHasPrevious = false;
@@ -794,6 +804,7 @@ bool ConeProjectionEnabled()
            sensorMatrix.aperture == -4.0;
 }
 
+// 锥体细节层级选择与锥投影共用启用条件。
 bool ConeLODEnabled()
 {
     return ConeProjectionEnabled();
@@ -889,7 +900,7 @@ float HierarchyTransmission(int rootId, int level, vec3 start, vec3 end,
 
 // 模块：ResolveHierarchyTransmission —— 选择 mipmap 层级并计算线段透过率。
 // 说明：锥体 LOD 开启时按线段中点处的锥直径选择细节层 depth = -log2(直径)，限制在 [0, maxDepth]，
-//       并在相邻两层之间按小数部分线性混合（连续 LOD）；否则固定用最细层 maxDepth（voxelHexs[root].a，待核对）。
+//       并按小数部分混合相邻两层的透过率；关闭锥体 LOD 时固定用最细层 maxDepth=int(voxelHexs[rootId].a)。
 float ResolveHierarchyTransmission(int rootId, vec3 start, vec3 end,
                                    vec3 parentMin, float sceneScale)
 {
@@ -950,6 +961,7 @@ ivec3 turbidGridLo = ivec3(0);
 ivec3 turbidGridHi = ivec3(-1);
 bool turbidGridBoxValid = false;
 
+// 绑定 NanoVDB 网格并缓存根节点的索引包围盒及其有效性。
 void ConfigureTurbidGrid(NanoVDBLink link)
 {
     turbidGridLink = link;
@@ -1676,13 +1688,10 @@ bool checkSameDirection(vec3 directioni, vec3 directionj)
 
 
 
-// 作用：把土壤含水量统一成体积分数：>1 视为百分数（×0.01），并限制到 [0, 饱和含水量]。
-// Material SMC accepts a volumetric fraction or a percentage.  The pore-space
-// limit belongs to this material, rather than the global meteorological state.
+// 含水量和饱和含水量均为体积分数（m³/m³），以材质而非全局气象的饱和值为上限。
 float soilMoistureFraction(float moisture, float saturatedWater)
 {
-    float fraction = moisture > 1.0 ? moisture * 0.01 : moisture;
-    return clamp(fraction, 0.0, clamp(saturatedWater, 0.0, 1.0));
+    return clamp(moisture, 0.0, clamp(saturatedWater, 0.0, 1.0));
 }
 
 // 模块：sunlitStateTransfer —— 受光比例 p 变化时在 sunlit(x)/shaded(y) 两个状态间转移历史温度。

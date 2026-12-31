@@ -52,12 +52,18 @@ const float PX_GAUSS4_WEIGHT[4] = float[4](0.173927423, 0.326072577, 0.326072577
 #define PX_CONE_RECV PX_CONE_RECV_FOR(PX_CONE_MAX_SHAPES)
 #define PX_CONE_STRIDE PX_CONE_STRIDE_FOR(PX_CONE_MAX_SHAPES)
 
+// 从打包表首项还原锥形类别数量。
 PX_FN int px_coneCount(PX_CONE_PARAM) { return int(PX_CONE_AT(0) + PX_D(0.5)); }
+// 读取零密度平地标记，决定是否绕过锥群计算。
 PX_FN bool px_coneFlat(PX_CONE_PARAM) { return PX_CONE_AT(1) > PX_D(0.5); }
+// 从每类三个参数的记录中取锥高。
 PX_FN PX_D px_coneH(PX_CONE_PARAM, int k) { return PX_CONE_AT(PX_CONE_SHAPES + 3 * k); }
+// 从同一形状记录取锥底半径。
 PX_FN PX_D px_coneR(PX_CONE_PARAM, int k) { return PX_CONE_AT(PX_CONE_SHAPES + 3 * k + 1); }
+// 从同一形状记录取该类锥体的面密度。
 PX_FN PX_D px_coneDensity(PX_CONE_PARAM, int k) { return PX_CONE_AT(PX_CONE_SHAPES + 3 * k + 2); }
 
+// 从六个标量分量计算方向内积，供坡面投影使用。
 PX_FN PX_D px_dot3(PX_D ax, PX_D ay, PX_D az, PX_D bx, PX_D by, PX_D bz) { return ax * bx + ay * by + az * bz; }
 
 // terrain_exchange._mount_projection（标量版）。
@@ -91,6 +97,7 @@ struct PxConeCanopy {
     PxHom hom;
 };
 
+// 检查 LAI 和离散树冠密度，判断锥面是否存在有效植被。
 PX_FN bool px_coneCanopyPresent(PX_IN(PxConeCanopy) c)
 {
     return c.lai > PX_D(0.0) && !(c.structure.kind == 2 && !(c.structure.crownDensity > PX_D(0.0)));
@@ -116,6 +123,7 @@ PX_FN PxConeCanopy px_coneCanopyAt(PX_IN(PxConeCanopy) c, PX_D scale)
     return a;
 }
 
+// 只为垄行结构替换局地方位，其他类型保持不变。
 PX_FN PxStructure px_rowed(PX_IN(PxStructure) s, PX_D rowAzimuth)
 {
     PxStructure t = s;
@@ -123,6 +131,7 @@ PX_FN PxStructure px_rowed(PX_IN(PxStructure) s, PX_D rowAzimuth)
     return t;
 }
 
+// 按裸地、均匀冠层或结构冠层求锥面四组分可见比例。
 PX_FN PxFour px_coneFractions(PX_IN(PxConeCanopy) c, PX_D v, PX_D a, PX_D s, PX_D sa, PX_D rowAzimuth)
 {
     if (!px_coneCanopyPresent(c)) {
@@ -136,6 +145,7 @@ PX_FN PxFour px_coneFractions(PX_IN(PxConeCanopy) c, PX_D v, PX_D a, PX_D s, PX_
     return px_structuredFractions(px_rowed(c.structure, rowAzimuth), c.lai, c.hotspot, v, a, s, sa);
 }
 
+// 计算冠层热散射贡献，裸地返回全零散射项。
 PX_FN PxFour px_coneScatter(PX_IN(PxConeCanopy) c, PX_D el, PX_D es, PX_D v, PX_D a, PX_D s, PX_D sa, PX_D rowAzimuth)
 {
     if (!px_coneCanopyPresent(c)) {
@@ -161,6 +171,7 @@ PX_FN PX_D px_coneBeamMultiple(PX_IN(PxConeCanopy) c, PX_D rho, PX_D tau, PX_D s
     return px_structuredShortwaveMultiple(px_rowed(c.structure, rowAzimuth), c.nodes, c.lai, rho, tau, soil, v, va, s, sa, PX_D(1.0), PX_D(0.0));
 }
 
+// 计算天空漫射的多次散射贡献，无冠层时直接采用土壤项。
 PX_FN PX_D px_coneSkyMultiple(PX_IN(PxConeCanopy) c, PX_D rho, PX_D tau, PX_D soil, PX_D v, PX_D va, PX_D rowAzimuth)
 {
     if (!px_coneCanopyPresent(c)) return soil;
@@ -172,6 +183,7 @@ PX_FN PX_D px_coneSkyMultiple(PX_IN(PxConeCanopy) c, PX_D rho, PX_D tau, PX_D so
                                           PX_D(0.0), PX_D(1.0));
 }
 
+// 把锥面冠层转换成城市核可读的结构，复用逃逸反照率计算。
 PX_FN PxUrbanCanopy px_coneAsUrban(PX_IN(PxConeCanopy) c, PX_D rowAzimuth)
 {
     PxUrbanCanopy u;
@@ -190,6 +202,7 @@ PX_FN PX_D px_coneBeamAlbedo(PX_IN(PxConeCanopy) c, PX_D rho, PX_D tau, PX_D soi
     return px_canopyBeamAlbedo(px_coneAsUrban(c, rowAzimuth), rho, tau, soil, s, sa);
 }
 
+// 计算天空漫射下的冠层反照率，低 LAI 或零密度时采用裸地值。
 PX_FN PX_D px_coneSkyAlbedo(PX_IN(PxConeCanopy) c, PX_D rho, PX_D tau, PX_D soil, PX_D rowAzimuth)
 {
     if (!(c.lai > PX_D(1.0e-8)) || (c.structure.kind == 2 && !(c.structure.crownDensity > PX_D(0.0)))) return soil;
@@ -222,6 +235,7 @@ PX_FN PX_D px_coneLitShare(PX_CONE_PARAM, int d, int facets, PX_D sx, PX_D sy, P
     return value;
 }
 
+// 结合太阳和观测方向计算锥群遮挡与散射几何项。
 PX_FN PxConeTerms px_coneScatterTerms(PX_CONE_PARAM, PX_D vza, PX_D vaa, PX_D sza, PX_D saa)
 {
     PxConeTerms t;
@@ -432,6 +446,7 @@ struct PxConeEval {
     PxFour sc[2];
 };
 
+// 针对一组局地角度预计算冠层比例及方向散射所需的分量。
 PX_FN PxConeEval px_coneEvaluate(PX_IN(PxConeCanopy) c, PX_D v, PX_D a, PX_D s, PX_D sa, PX_D ra, int passes, PX_IN_ARR(PX_D) Em[2],
                                  PX_IN_ARR(PX_D) Es[2])
 {
@@ -802,6 +817,7 @@ struct PxConeHemi {
     PX_D Gf;
 };
 
+// 按锥面与平地冠层组合计算半球平均贡献。
 PX_FN PxConeHemi px_coneHemispherical(PX_IN(PxConePair) pair, PX_IN(PxConeCanopy) canopy, PX_D sza, PX_D saa)
 {
     bool row = canopy.structure.kind == 1;
@@ -888,6 +904,7 @@ struct PxConeOptics {
     int litFacets;
 };
 
+// 预存直散份额和地形几何项，供多波段共用。
 PX_FN PxConeOptics px_conePrepareOptics(PX_IN(PxConePair) pair, PX_IN(PxConeTerms) terms, PX_D sza, PX_D saa, PX_D diffuse, bool sunlit)
 {
     PxConeOptics o;
@@ -913,6 +930,7 @@ PX_FN PxConeOptics px_conePrepareOptics(PX_IN(PxConePair) pair, PX_IN(PxConeTerm
     return o;
 }
 
+// 把预计算几何与当前波段的叶片反射、透射及土壤反射合成为方向反射率。
 PX_FN PX_D px_coneOpticalBand(PX_IN(PxConeOptics) o, PX_IN(PxConePair) pair, PX_IN(PxConeDirect) geometry, PX_IN(PxConeTerms) terms,
                               PX_D rowAz, PX_D rho, PX_D tau, PX_D soil)
 {

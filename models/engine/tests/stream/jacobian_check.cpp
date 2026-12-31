@@ -14,8 +14,8 @@
 // 与其他文件的关系：直接引用 physics/energy.h、shortwave.h、constants.h，并与 app/image.cpp
 //   同化路径保持一致（注释中的 image.cpp 行号为作者撰写时的版本，可能已偏移）
 // 注意：1/L（inverseObukhov）与对流阵风在导数中冻结，与引擎一致；因此隐式 dT/dLAI 与全非线性
-//   差分之间的剩余差异是已知的（原作者称 review item A5；文档对应处待核对）；
-//   温度单位 K，通量 W m-2，LAI 无量纲，Vcmax25 单位 umol m-2 s-1（待核对）
+//   差分之间存在已知偏差，见仓库 docs/model-remaining-issues-20261005.md 的 A5 评估。
+//   温度 K，通量 W m⁻²，LAI 无量纲，Vcmax25 为 25 °C 时的羧化能力（µmol m⁻² s⁻¹，见 pixeleb/energy.h）。
 // ==========================================================================
 
 // Gradient regression test of the assimilation EB Jacobian (review fix M3/A4, 2026-11-24).
@@ -149,7 +149,7 @@ static March march(const Scenario& s, double lai, int nodes)
         meteo.longwave = s.longwave - 25.0 * (1.0 - frac);
         const double sza = s.szaDeg + 40.0 * (1.0 - frac);
         const bool lit = sza < 90.0;
-        // 步骤 2：计算该节点的短波吸收（直/散比例固定 0.2；其余布尔参数含义见 shortwave.h，待核对）。
+        // 步骤 2：年积日 196，请求散射份额 0.2，启用法向直射限值；lit 控制受光，非受光时按全散射处理。
         const ShortwaveAbsorption sw = absorbShortwave(g_bins, spectra, lai, meteo.shortwave, sza, 196, 0.2, true, lit);
         if (last) {
             run.before = state;
@@ -324,7 +324,7 @@ static void report(const Scenario& s, int nodes)
                     (p.temperature[2] - m.temperature[2]) / (2 * h), (p.temperature[3] - m.temperature[3]) / (2 * h),
                     p.diag.converged ? 1 : 0, m.diag.converged ? 1 : 0);
     }
-    // 步骤 5：Vcmax25 对照（Vcmax25 ±5，单位 umol m-2 s-1（待核对）），仅打印。
+    // 步骤 5：Vcmax25 分别扰动 ±5 µmol m⁻² s⁻¹，重算 march 的中心差分与隐式导数仅作打印对照。
     {   // Vcmax column: implicit Ad gradient (1/L and gust frozen) vs full nonlinear FD
         const auto tV = implicitSolve(g.a, g.drdVcmax);
         std::printf("implicit dT/dVcmax25 [K per umol] Ad: %9.5f %9.5f %9.5f %9.5f\n", tV[0], tV[1], tV[2], tV[3]);
@@ -348,6 +348,7 @@ static void moistureReport(Scenario s, int nodes)
     const March base = march(s, s.lai, nodes);
     const EngineGradient g = engineAd(s, s.lai, base);
     const double d = 1e-4;
+    // 固定基准轨迹与短波输入，仅扰动含水量以计算能量残差的中心差分。
     auto residualMoisture = [&](double moisture) {
         EnergySurface surface = makeSurface(s, s.lai);
         surface.soilMoisture = moisture;
@@ -368,6 +369,7 @@ static void moistureReport(Scenario s, int nodes)
     g_moisturePhysics = false;
 }
 
+// 分别检查单节点和七节点下的作物、森林、草地梯度，并在水分胁迫过渡区验证含水量导数。
 int main(int argc, char** argv)
 {
     const std::string dataDir = argc > 1 ? argv[1] : "stream-defined";

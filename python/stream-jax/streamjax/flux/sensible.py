@@ -40,5 +40,6 @@ def sensible(temperature, reference, conductance, *, variant="fe", settings=None
     return _sensible_fe(temperature, reference, conductance)
 
 
+# 用温差和热导算显热，同时返回牛顿更新所需的斜率。
 def _sensible_fe(temperature, reference, conductance):
     return conductance * (temperature - reference), conductance

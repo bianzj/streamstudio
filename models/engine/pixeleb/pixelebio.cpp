@@ -1,3 +1,5 @@
+// 像元能量平衡的输入输出：加载网格或站点强迫，准备土壤水分并输出收敛报告与栅格产品。
+
 #include "pixelebio.h"
 
 #include "pixeleb.h"
@@ -35,6 +37,7 @@ std::unique_ptr<ForcingSource> openForcingSource(const ImageConfig& config)
     }
     if (!config.forcingMetadata.empty() && forcingMetadata.station()) {
         std::vector<std::filesystem::path> csv;
+        // 相对路径以给定基准目录解析，绝对路径不再拼接。
         const auto absolute = [&](const std::filesystem::path& file, const std::filesystem::path& base) { return file.is_absolute() ? file : base / file; };
         for (const auto& file : config.forcingFiles) csv.push_back(absolute(file, config.forcingBaseDir));
         if (csv.empty())
@@ -52,6 +55,7 @@ std::unique_ptr<ForcingSource> openForcingSource(const ImageConfig& config)
 using image::format;
 using image::log;
 
+// 根据场景覆盖范围与起转时段加载强迫源，准备推进节点和可用变量信息。
 PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
 {
     const auto& [config, classes, grid, type, latitude, longitude, startRow, endRow, startColumn, endColumn] = scene;
@@ -248,7 +252,9 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
                 }
             }
         }
+        // 报告分母为空时把占比记为零，避免生成非有限数值。
         const auto share = [](long long count, long long total) { return total > 0 ? double(count) / double(total) : 0.0; };
+        // 将诊断比例换算成保留一位小数的百分数字符串。
         const auto percent = [&](long long count, long long total) { return format(100.0 * share(count, total), 1) + "%"; };
         std::vector<std::string> suspicious;
         if (share(badTa, samples) > 0.05)
@@ -273,6 +279,7 @@ PixelEbForcing loadPixelEbForcing(const PixelEbScene& scene)
     return forcing;
 }
 
+// 过境时刻的 swvl1 已按源元数据转换到 m³/m³；缺测和越界回退地类默认值，越界另计。
 std::vector<float> readPixelEbSoilMoisture(const PixelEbScene& scene, PixelEbForcing& forcing)
 {
     const auto& classes = scene.classes;
@@ -283,7 +290,8 @@ std::vector<float> readPixelEbSoilMoisture(const PixelEbScene& scene, PixelEbFor
     const double overpass = scene.config.overpass;
     const int startRow = scene.startRow, endRow = scene.endRow;
     const int startColumn = scene.startColumn, endColumn = scene.endColumn;
-    long long moistureFallback = 0;
+    long long moistureFallback = 0, outOfRange = 0;
+    forcing.moistureOutOfRange = 0;
     std::vector<float> soilMoisture(grid.size(), kNaN);
     if (forcing.soilMoistureMissing) {
         // 数据包没有 swvl1（见 loadPixelEbForcing）：全部有效像元取地类缺省含水量。
@@ -300,7 +308,7 @@ std::vector<float> readPixelEbSoilMoisture(const PixelEbScene& scene, PixelEbFor
         return soilMoisture;
     }
     ParallelError errorsMoisture;
-    #pragma omp parallel for schedule(dynamic, 16) reduction(+:moistureFallback)
+    #pragma omp parallel for schedule(dynamic, 16) reduction(+:moistureFallback,outOfRange)
     for (int row = startRow; row < endRow; ++row) {
         if (errorsMoisture.failed()) continue;
         try {
@@ -309,19 +317,25 @@ std::vector<float> readPixelEbSoilMoisture(const PixelEbScene& scene, PixelEbFor
                 if (!image::validPixelLocation(latitude[pixel], longitude[pixel])) continue;
                 const PixelForcing pixelForcing(pack, latitude[pixel], longitude[pixel], 0.0);
                 const double value = pixelForcing.state("swvl1", overpass);
-                if (std::isfinite(value)) soilMoisture[pixel] = static_cast<float>(std::clamp(value, 0.0, 1.0));
-                else { soilMoisture[pixel] = classes.defaultSoilMoisture; ++moistureFallback; }
+                if (validSoilMoistureFraction(value)) soilMoisture[pixel] = static_cast<float>(value);
+                else {
+                    if (std::isfinite(value)) ++outOfRange;
+                    soilMoisture[pixel] = classes.defaultSoilMoisture;
+                    ++moistureFallback;
+                }
             }
         } catch (...) { errorsMoisture.capture(); }
     }
     errorsMoisture.rethrow("土壤水分读取");
-    log("土壤水分取气象强迫 swvl1（过境时刻）" + (moistureFallback ? "，" + std::to_string(moistureFallback) + " 个像元无强迫陆面值，使用默认值" : std::string()));
+    log("土壤水分取气象强迫 swvl1（过境时刻，m³/m³）" + (moistureFallback ? "，" + std::to_string(moistureFallback) + " 个像元缺测或越界，使用地类默认值" : std::string()));
+    forcing.moistureOutOfRange = outOfRange;
     forcing.moistureFallback = moistureFallback;
     return soilMoisture;
 }
 
 namespace {
 
+// 把节点时刻、失败数、总数、未收敛比例和判定阈值编码为统一 JSON 记录。
 CPLJSONObject pixelEbConvergenceJson(size_t nodeIndex, const PixelEbNodeConvergence& node, double maxUnconvergedFraction)
 {
     CPLJSONObject report;
@@ -332,9 +346,11 @@ CPLJSONObject pixelEbConvergenceJson(size_t nodeIndex, const PixelEbNodeConverge
     report.Add("unconvergedFraction", stream_engine::unconvergedFraction(node.failedUnits, node.totalUnits));
     report.Add("convergenceStatus", stream_engine::energyConvergenceStatus(node.status));
     report.Add("maxUnconvergedFraction", maxUnconvergedFraction);
+    report.Add("exceedsMaxUnconvergedFraction", node.exceededMaximum);
     return report;
 }
 
+// 将节点明细和全场收敛状态一并写入摘要，供正常输出和中止报告共用。
 void addPixelEbConvergence(const ImageConfig& config, const PixelEbProducts& products, CPLJSONObject& summary)
 {
     CPLJSONArray nodes;
@@ -347,6 +363,7 @@ void addPixelEbConvergence(const ImageConfig& config, const PixelEbProducts& pro
 
 }  // namespace
 
+// 先输出可机读的收敛事件，再为存在求解单元的异常节点写人类可读提示。
 void logPixelEbConvergence(size_t nodeIndex, const PixelEbNodeConvergence& node, double maxUnconvergedFraction)
 {
     const auto report = pixelEbConvergenceJson(nodeIndex, node, maxUnconvergedFraction);
@@ -358,6 +375,7 @@ void logPixelEbConvergence(size_t nodeIndex, const PixelEbNodeConvergence& node,
     }
 }
 
+// 在中止路径单独保存带版本的收敛报告，不依赖完整栅格产品。
 void writePixelEbAbortedReport(const ImageConfig& config, const PixelEbProducts& products)
 {
     CPLJSONObject report;
@@ -370,6 +388,7 @@ void writePixelEbAbortedReport(const ImageConfig& config, const PixelEbProducts&
         throw std::runtime_error("无法写出 energy_convergence.json");
 }
 
+// 按输出配置写入过境能量产品以及强迫、后端和收敛诊断。
 void writePixelEbProducts(const ImageConfig& config, const Grid& grid,
                           const PixelEbForcing& forcing, const PixelEbProducts& ebProducts,
                           const std::array<std::vector<float>, 4>& background,
@@ -458,6 +477,7 @@ void writePixelEbProducts(const ImageConfig& config, const Grid& grid,
         CPLJSONDocument forcingSummary;   // 不与外层的 summary（scene_summary.json 根对象）同名，避免遮蔽
         if (forcingSummary.LoadMemory(forcingMetadataSummaryJson(pack.metadata()))) forcingInfo = forcingSummary.GetRoot();
         const ForcingReport& report = pack.report();
+        // 按原有顺序将强迫报告中的文本条目转为 JSON 数组。
         const auto list = [](const std::vector<std::string>& values) {
             CPLJSONArray array;
             for (const auto& value : values) array.Add(value);

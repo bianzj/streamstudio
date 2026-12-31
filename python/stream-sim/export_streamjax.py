@@ -5,12 +5,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from hsml.params import moisture_metadata
 
 
 def export(directory, destination):
     """Write named parameters, normalization and stacked CPU ensemble weights."""
     directory = Path(directory)
-    metadata = json.loads((directory / "surrogate.json").read_text(encoding="utf-8"))
+    metadata = moisture_metadata(json.loads((directory / "surrogate.json").read_text(encoding="utf-8")))
     checkpoint = torch.load(directory / "surrogate.pt", map_location="cpu", weights_only=True)
     inputs, outputs, width, depth = checkpoint["shape"]
     states = checkpoint["states"]

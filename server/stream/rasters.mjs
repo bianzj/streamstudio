@@ -12,7 +12,7 @@
 // 数据流：路由层传入路径 → 本文件读头/调 readTiff → 返回 JSON（values 为 Float32 的 base64）
 // 与其他文件的关系：readTiff 由 server.mjs 提供（本文件的头部解析与它部分重复，见下方
 //   DEFERRED 说明）；产品文件名与 STREAM 引擎输出一致（optical_reflectance.tif 等）
-// 约定：坐标/像元大小沿用栅格自身单位（度或米，投影单位待核对）；面积单位 km2；
+// 约定：沿用原栅格单位；米制用仿射行列式、无旋转经纬网按行估算面积（km²），不对未知单位强行换算；
 //   NaN 表示无效值，统计忽略非有限值
 // ==========================================================================
 
@@ -40,6 +40,7 @@ export function readTiffHeader(path, includeRegistration = false) {
     // GeoKey 目录：前 4 个值是头，之后每 4 个值为一项 [键, 位置, 个数, 值]；
     // 这里只取位置为 0（值直接存在项内）的键。
     const geoKeys = tags.get(34735) || []
+    // 按 GeoKey 目录的四元组查找指定地理键。
     const geoKey = (key) => { for (let i = 4; i + 3 < geoKeys.length; i += 4) if (geoKeys[i] === key && geoKeys[i + 1] === 0) return geoKeys[i + 3]; return null }
     const projected = geoKey(3072), geographic = geoKey(2048)
     const bits = (tags.get(258) || [8])[0], format = (tags.get(339) || [1])[0]
@@ -95,6 +96,7 @@ export function representativeBands(count, samples = 8) {
   return [...new Set(Array.from({ length: samples }, (_, index) => Math.round(index * (count - 1) / (samples - 1))))]
 }
 
+// 将读取和路径依赖绑定到影像浏览及统计工具。
 export function createRasterTools({ readTiff, readTiffBands = null, normalizeHostPath, windowsPath }) {
   // 作用：逐个检查路径对应的文件（最多 32 个），不抛异常，把问题写进每项的 error。
   // 输出：{ path, exists, bytes, format, … }；.tif/.tiff 额外带 readTiffHeader 的头信息。
@@ -141,6 +143,7 @@ export function createRasterTools({ readTiff, readTiffBands = null, normalizeHos
       if (Number.isFinite(sample)) { finite.push(sample); sum += sample; squares += sample * sample }
     }
     const sorted = Float64Array.from(finite).sort()
+    // 按分位位置取排序样本，索引限制在有效范围内。
     const quantile = (fraction) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.round((sorted.length - 1) * fraction)))] : null
     // FIX(2026-11-24 S11): count / minimum / maximum / mean / std come from every source pixel, not from the display sample
     // (a skipped extreme would otherwise be missing); the quantiles and the histogram stay on the sample (stats.sampled).

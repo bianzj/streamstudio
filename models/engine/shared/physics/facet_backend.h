@@ -1,3 +1,5 @@
+// 面元后端选择与可重试计算段：区分设备故障回退和必须上报的核对失败。
+
 #pragma once
 
 #include <exception>
@@ -20,6 +22,7 @@ inline Backend requestedBackend(std::string_view name)
     return Backend::Gpu;
 }
 
+// 返回后端的规范小写名称，供运行日志区分自动与显式请求。
 inline const char* backendName(Backend backend)
 {
     if (backend == Backend::Cpu) return "cpu";

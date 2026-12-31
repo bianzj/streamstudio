@@ -7,22 +7,26 @@ from jax import lax
 from streamjax.geometry.camera import RayBundle, _basis, _unit, _vectors
 
 
+# 将整数运算固定为无符号 32 位。
 def _u32(value):
     return jnp.asarray(value, dtype=jnp.uint32)
 
 
+# 反转整数位序以转换采样位的高低次序。
 def _bit_reverse(value):
     for shift, mask in ((1, 0x55555555), (2, 0x33333333), (4, 0x0F0F0F0F), (8, 0x00FF00FF)):
         value = ((value >> _u32(shift)) & _u32(mask)) | ((value & _u32(mask)) << _u32(shift))
     return (value >> _u32(16)) | (value << _u32(16))
 
 
+# 混合整数种子，降低相邻采样坐标的相关性。
 def _hash(value):
     value = (value ^ (value >> _u32(16))) * _u32(0x7FEB352D)
     value = (value ^ (value >> _u32(15))) * _u32(0x846CA68B)
     return value ^ (value >> _u32(16))
 
 
+# 在反转位序下扰动采样点并恢复原位序。
 def _nested(value, seed):
     value = _bit_reverse(value) + seed
     for multiplier in (0x6C50B47C, 0xB82F1E52, 0xC7AFE638, 0x8D22F6E6):
@@ -30,6 +34,7 @@ def _nested(value, seed):
     return _bit_reverse(value)
 
 
+# 递推 Sobol 第二维所需的方向数。
 def _second_direction_numbers():
     value = 1 << 31
     numbers = []
@@ -52,7 +57,9 @@ def sobol_seed(pixel, frame=0, *, scout=False):
     return _tea(first, second)
 
 
+# 按固定轮数混合两个整数，取首分量作采样种子。
 def _tea(first, second):
+    # 推进一轮整数混合并传递累积量。
     def round_step(_, state):
         first, second, total = state
         total += _u32(0x9E3779B9)
@@ -76,6 +83,7 @@ def voxel_camera_samples(image_shape, sample_count, frame=0):
     if sample_count == 1:
         return pixels[..., None], centre
 
+    # 更新随机状态并给出一个采样小数。
     def draw(state, _):
         state = state * _u32(747796405) + _u32(2891336453)
         shift = (state >> _u32(28)) + _u32(4)
@@ -115,6 +123,7 @@ def concentric_cosine(uniforms):
     return jnp.stack((dx, dy, jnp.sqrt(jnp.maximum(0.0, 1.0 - dx * dx - dy * dy))), axis=-1)
 
 
+# 计算抖动后坐标，保留末轴供空间向量广播。
 def _pixel_coordinates(pixel, jitter, image_shape, dtype):
     rows, columns = image_shape
     offset = jnp.asarray(jitter, dtype=dtype)
@@ -130,6 +139,7 @@ def orthographic_camera_sampler(position, target, image_shape, width, height=Non
     rows, columns = image_shape
     height = width * rows / columns if height is None else height
 
+    # 正交投影改变射线起点，保持共同朝向。
     def sample(pixel, jitter):
         x, y = _pixel_coordinates(jnp.asarray(pixel), jitter, image_shape, position.dtype)
         origin = position + width * x * right + height * y * vertical
@@ -145,6 +155,7 @@ def perspective_camera_sampler(position, target, image_shape, vertical_fov_deg, 
     rows, columns = image_shape
     scale = 2.0 * jnp.tan(0.5 * jnp.deg2rad(vertical_fov_deg))
 
+    # 透视投影共享相机位置，按采样点改变朝向。
     def sample(pixel, jitter):
         x, y = _pixel_coordinates(jnp.asarray(pixel), jitter, image_shape, position.dtype)
         direction = _unit(forward + scale * ((columns / rows) * x * right + y * vertical))
@@ -175,9 +186,11 @@ def adaptive_counts(score, nominal, minimum, maximum, *, iterations, scale_max):
     dtype = jnp.result_type(score, float)
     target = jnp.asarray(nominal * score.size, dtype=dtype)
 
+    # 缩放评分并取整，限制在像素样本上下限内。
     def count(scale):
         return jnp.clip(jnp.floor(scale * score + 0.5), minimum, maximum)
 
+    # 依据预算是否满足缩小比例因子的二分区间。
     def step(_, bounds):
         low, high = bounds
         middle = 0.5 * (low + high)

@@ -46,6 +46,7 @@ struct CellInfo {
     std::array<float, 3> ci{1.0f, 1.0f, 1.0f};
 };
 
+// 对带符号块坐标加偏移后按每轴 21 位打包为查找键。
 inline uint64_t blockKey(glm::ivec3 b)
 {
     return (uint64_t(uint32_t(b.x + (1 << 20))) << 42) | (uint64_t(uint32_t(b.y + (1 << 20))) << 21) | uint64_t(uint32_t(b.z + (1 << 20)));
@@ -57,6 +58,7 @@ struct Result {
     int coveredTurbid{0};
 };
 
+// 按环境开关统计粗化潜力；only 模式输出统计后即退出。
 template <class Model>
 void report(const std::shared_ptr<Model>& modelio, const char* modelName)
 {

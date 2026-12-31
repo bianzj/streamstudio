@@ -1,9 +1,11 @@
+// 像元热观测参照：比较地形和材料共同作用下的亮温、地表温度及偏导。
 #include "thermal_view.h"
 
 #include <iomanip>
 #include <iostream>
 #include <string>
 
+// 为四个分量温度、叶面积指数和土壤湿度分别播种，核验原值与求导路径的有效性一致。
 int main()
 {
     using namespace stream;
@@ -80,6 +82,7 @@ int main()
                                       brightnessAd, surfaceAd);
     if (valid != adValid) return 4;
     if (!valid) return 0;
+    // 波段内先写普通值和自动微分原值，再按播种顺序写六项偏导。
     const auto print = [bands](const auto& values, const auto& differentiated) {
         for (size_t band = 0; band < bands; ++band) {
             std::cout << values[band] << ' ' << differentiated[band].v;

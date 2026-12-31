@@ -28,6 +28,7 @@ IGBP = (1, 3, 4, 5)
 ANGLES = (35.0, 135.0)
 
 
+# 检查 LIBERTY 光谱在 1 nm 网格与能量谱窗上的转换。
 def test_liberty_material_uses_stream_1nm_grid_and_energy_bins():
     tables = make_liberty_tables()
     params = jnp.asarray((40, .045, 1.6, .0006, 2, 200, 100, 40, 1), dtype=jnp.float32).astype(jnp.float64)
@@ -40,6 +41,7 @@ def test_liberty_material_uses_stream_1nm_grid_and_energy_bins():
         np.testing.assert_allclose(got, bin_spectrum(want, width=50), atol=1e-12, rtol=0)
 
 
+# 准备工程目录和按地类组织的样本数据。
 @pytest.fixture(scope="module")
 def project_assets(tmp_path_factory):
     folder = tmp_path_factory.mktemp("stream-needle-leaf")
@@ -51,6 +53,7 @@ def project_assets(tmp_path_factory):
     return folder, data
 
 
+# 构造包含针叶模型选项的像元场景。
 def _scene(mode, leaf_model=...):
     surface = {"type": {"file": "igbp.tif"}, "lai": {"value": 3}, "soilMoisture": {"value": .25},
                "latitude": {"value": 40}, "longitude": {"value": 116}}
@@ -63,11 +66,13 @@ def _scene(mode, leaf_model=...):
             ]}, "temperature": {"mode": mode, "soilMoisture": {"source": "user"}}}
 
 
+# 为不同模式提供可复用的工程构造函数。
 @pytest.fixture
 def prepared_project(project_assets, monkeypatch):
     folder, data = project_assets
     grid = StreamGrid(1, len(IGBP), None, None, 0, 1, 0, len(IGBP))
 
+    # 用配置常数填满测试网格，隔离外部栅格读取。
     def read_test_field(field, grid, base, label, *, default=None):
         if label == "IGBP class":
             return np.asarray([IGBP], dtype=float)
@@ -75,6 +80,7 @@ def prepared_project(project_assets, monkeypatch):
 
     monkeypatch.setattr(stream_project, "read_field", read_test_field)
 
+    # 绑定场景、过境时刻及参考网格。
     def prepare(mode, leaf_model=...):
         scene = _scene(mode, leaf_model)
         return PreparedStreamProject(folder / "project.json", scene, datetime.fromisoformat(scene["overpass"]), grid,
@@ -83,6 +89,7 @@ def prepared_project(project_assets, monkeypatch):
     return prepare
 
 
+# 比较模型切换前后的产品并返回差值。
 def _compare_products(prospect, liberty, product, min_difference):
     baseline, needle = (item.products[product].values[0] for item in (prospect, liberty))
     assert np.isfinite(baseline).all() and np.isfinite(needle).all()
@@ -92,6 +99,7 @@ def _compare_products(prospect, liberty, product, min_difference):
     return difference
 
 
+# 确认 PixelRT 只改变 IGBP 1、3 类的针叶光学量。
 def test_pixelrt_switch_changes_only_igbp_1_and_3(prepared_project):
     default = render_stream_project(prepared_project("rt"), solar_angles=ANGLES)
     prospect = render_stream_project(prepared_project("rt", "Prospect"), solar_angles=ANGLES)
@@ -101,12 +109,14 @@ def test_pixelrt_switch_changes_only_igbp_1_and_3(prepared_project):
                                   prospect.products["optical_reflectance"].values)
 
 
+# 不识别的针叶模型应报告配置错误。
 @pytest.mark.parametrize("invalid", ("liberty", None, False))
 def test_rejects_invalid_needle_leaf_model(prepared_project, invalid):
     with pytest.raises(ValueError, match="needleLeafModel"):
         render_stream_project(prepared_project("rt", invalid), solar_angles=ANGLES)
 
 
+# 检查 PixelEB 中受模型切换影响的地类和温度。
 def test_pixeleb_switch_changes_only_needleleaf_reflectance_and_temperature(prepared_project):
     prospect = prepared_project("eb", "Prospect")
     liberty = prepared_project("eb", "Liberty")
@@ -122,6 +132,7 @@ def test_pixeleb_switch_changes_only_needleleaf_reflectance_and_temperature(prep
     _compare_products(baseline, needle, "components", .05)
 
 
+# 通过真实 GeoTIFF 输入验证针叶选项传递。
 def test_pixelrt_opens_needleleaf_option_with_reference_geotiff(project_assets):
     rasterio = pytest.importorskip("rasterio")
     folder, data = project_assets

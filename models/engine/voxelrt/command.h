@@ -3,11 +3,11 @@
 // 功能：VoxelRT 模式的计算命令提交与同步接口声明
 // 主要模块：
 //   1. Command::create：创建围栏与信号量
-//   2. runRT / runRTAccelerated：按 gap → diffuse → out 三个阶段依次派发计算着色器
+//   2. runRT / runRTAccelerated：完整传输为 gap → diffuse → out，复用已有传输时只派发 out。
 //   3. submit / recordCommandBuffer：录制并提交单个阶段的计算命令
 //   4. waitFence / destroy：等待完成并释放命令缓冲、围栏与信号量
 // 数据流：VoxelrtIO 中的管线、描述符集与 VoxelRTSetting（推送常量）→ GPU 派发
-// 与其他文件的关系：实现在 command.cpp；描述符见 descriptor.h；VoxelRTStage 在 base/structs.h
+// 与其他文件的关系：实现在 command.cpp，描述符见 descriptor.h，VoxelRTStage 在 shared/histream/structs.h。
 // ==========================================================================
 
 //

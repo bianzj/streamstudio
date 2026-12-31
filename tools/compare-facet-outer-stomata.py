@@ -31,12 +31,13 @@ parser.add_argument('root', type=Path)
 parser.add_argument('variants', nargs='+')
 args = parser.parse_args()
 
+# 读取可带 BOM 的 JSON，以便对比不同运行配置和诊断结果。
 def read(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
 
 report = {}
 baseline_data = baseline_par = baseline_vertices = None
-# 中心 9 株（编号 52-54、64-66、76-78，推测为 12×12 株阵列的中央 3×3，待核对）
+# 按 generate-crop-example 的 12 列行优先顺序，选取零基行、列 4–6 的 9 株（52–54、64–66、76–78）
 # 的全部叶面元编号；每株 958 个叶面元。
 ids = np.concatenate([np.arange(i * 958, (i + 1) * 958)
                       for i in [52, 53, 54, 64, 65, 66, 76, 77, 78]])
@@ -83,8 +84,8 @@ for variant in args.variants:
                          diag['maximumStomatalLogMismatch'] <= .001) and
                         diag['maximumLeafEnergyResidual_W_m2'] <= 1)
         assert node['converged'] == expected, f"Incorrect convergence flag: {variant}/{node['node']}"
-        # 数据布局：[面元, 正反面, 7 个字段]；字段含义仅知第 3 列为温度 K、0 LE、1 H、2 G、4 Rn（见下），
-        # 其余列待核对。
+        # [面元, 正反面, 7 个字段]：每侧依次为潜热、显热、表面热通量、温度、净辐射、
+        # 受光温度和阴影温度。三项温度以 K 计，列序见 facetrtcore.cpp 的能量过程记录。
         data = np.fromfile(folder / f"process/faceteb_T={node['token']}.bin", dtype='<f4').reshape(-1, 2, 7)
         assert np.isfinite(data).all(), f"Nonfinite field: {variant}/{node['node']}"
         result['nodes'].append(dict(node=node['node'], token=node['token'], converged=expected,

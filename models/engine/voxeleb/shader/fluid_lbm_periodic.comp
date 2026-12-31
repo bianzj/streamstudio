@@ -57,12 +57,14 @@ const float D3Q19_W[19] = float[19](
     1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0,
     1.0 / 36.0, 1.0 / 36.0, 1.0 / 36.0);
 
+// 按当前迭代标记选择 A 或 B，读取该格的一个 D3Q19 方向。
 float readPopulation(uint cellIndex, int direction)
 {
     uint i = cellIndex * 19u + uint(direction);
     return setting.energyIteration == 0 ? fluidLbmA[i] : fluidLbmB[i];
 }
 
+// 将新分布写入与本步读取侧相反的缓冲，避免覆盖邻格尚需的数据。
 void writePopulation(uint cellIndex, int direction, float value)
 {
     uint i = cellIndex * 19u + uint(direction);
@@ -70,6 +72,7 @@ void writePopulation(uint cellIndex, int direction, float value)
     else fluidLbmA[i] = value;
 }
 
+// 将速度模长限制在配置上限内；上限本身限制在 0.01–0.18 格子单位。
 vec3 limitedLatticeVelocity(vec3 velocity)
 {
     float limit = clamp(fluidParameters.sources.y, 0.01, 0.18);
@@ -77,6 +80,7 @@ vec3 limitedLatticeVelocity(vec3 velocity)
     return speed > limit ? velocity * (limit / speed) : velocity;
 }
 
+// 用格子速度在离散方向上的投影构造二阶平衡分布。
 float equilibrium(int direction, float density, vec3 velocity)
 {
     float cu = dot(vec3(D3Q19_C[direction]), velocity);
@@ -97,12 +101,14 @@ vec3 initialLatticeVelocity(int y)
     return limitedLatticeVelocity(LATTICE_REFERENCE * top * vec3(direction.x, 0.0, direction.y));
 }
 
+// 对 x、z 邻格做周期回绕，y 留给底面和顶盖处理。
 ivec3 wrapCell(ivec3 c)
 {
     ivec3 n = fluidParameters.grid.xyz;
     return ivec3((c.x + n.x) % n.x, c.y, (c.z + n.z) % n.z);
 }
 
+// 域底以下一律视作墙面，其他位置按周期映射后的固体标记判定。
 bool wallAt(ivec3 cell)
 {
     if (cell.y < 0) return true;
@@ -110,6 +116,7 @@ bool wallAt(ivec3 cell)
     return i >= 0 && fluidMeta[i].kind == 1;
 }
 
+// 将反射后的格子方向向量映射回 D3Q19 编号，未匹配时返回静止方向。
 int directionIndex(ivec3 c)
 {
     for (int i = 0; i < 19; ++i) if (D3Q19_C[i] == c) return i;
@@ -135,6 +142,7 @@ float reflectPopulation(uint index, ivec3 cell, int direction)
     return readPopulation(index, D3Q19_OPPOSITE[direction]);
 }
 
+// 逆着离散速度从邻格拉取分布，分别处理水平周期边界、墙面和顶盖反射。
 float pullPopulation(uint index, ivec3 cell, int direction)
 {
     ivec3 c = D3Q19_C[direction];
@@ -150,6 +158,7 @@ float pullPopulation(uint index, ivec3 cell, int direction)
     return readPopulation(uint(from), direction);
 }
 
+// 每线程推进一个格点，更新分布、速度和标量并为参考层风速反馈累计统计。
 void main()
 {
     uint index = VOXEL_LINEAR_ID;

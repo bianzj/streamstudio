@@ -1,15 +1,19 @@
+// FacetRT regression for filling unsampled visibility rows while retaining inactive sides.
 #include "facetrt_vulkan.h"
 
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
 
+// Build a small deterministic mesh and check its visibility buffers locally.
 namespace {
+// Throw on the first violated invariant so the test reports the original diagnostic.
 void require(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
 }
 
+// Append three vertices with upward normals in the layout consumed by the visibility routine.
 void triangle(std::vector<facetvk::Vertex>& vertices, const std::array<float, 3>& a,
               const std::array<float, 3>& b, const std::array<float, 3>& c)
 {
@@ -22,6 +26,7 @@ void triangle(std::vector<facetvk::Vertex>& vertices, const std::array<float, 3>
 }
 }
 
+// Seed partially populated sky, ground and CSR rows and check the repaired visibility data.
 int main(int argc, char** argv)
 {
     try {

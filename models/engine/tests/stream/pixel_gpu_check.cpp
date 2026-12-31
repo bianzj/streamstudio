@@ -17,10 +17,12 @@
 
 using namespace stream;
 
+// 局部参考表和固定的光学、热红外波段数只用于本次设备对照。
 namespace {
 
 constexpr int kOpticalBands = 4, kThermalBands = 3;
 
+// 按地类槽和干湿状态选表，在 0–90° 间线性插值；非有限角取首项。
 double hapkeAt(const std::vector<float>& table, int slot, int wet, double view)
 {
     const std::size_t base = std::size_t(slot * 2 + wet) * 901;
@@ -33,11 +35,13 @@ double hapkeAt(const std::vector<float>& table, int slot, int wet, double view)
 
 }  // namespace
 
+// 构造可重复的随机像元并对照 GPU 输出和 CPU 参考结果。
 int main(int argc, char** argv)
 {
     const int count = argc > 1 ? std::atoi(argv[1]) : 200000;
     std::mt19937_64 rng(1211);
     std::uniform_real_distribution<double> unit(0.0, 1.0);
+    // 从给定区间抽样，沿用固定种子的生成器使两侧获得相同输入。
     const auto pick = [&](double lo, double hi) { return lo + (hi - lo) * unit(rng); };
 
     // 查找表：4 个地类（土壤 + Hapke、土壤无 Hapke、平坦地面、LST 不归一）、2 个叶片槽、3 个土壤槽、1 个 Hapke 槽。
@@ -112,6 +116,7 @@ int main(int argc, char** argv)
 
     int failures = 0, reported = 0;
     double maxBt = 0, maxSt = 0, maxRho = 0;
+    // 按字段和像元下标记录期望值与设备结果之间的差异。
     const auto fail = [&](const char* what, int i, double expected, double actual) {
         ++failures;
         if (reported++ < 20) {

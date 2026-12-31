@@ -132,6 +132,7 @@ const PresetEntry kPresets[] = {{"era5", kPresetEra5}, {"era5-land", kPresetEra5
                                 {"gldas-noah-0.25", kPresetGldas025}, {"gldas-noah-1.0", kPresetGldas10},
                                 {"station-csv", kPresetStation}};
 
+// 把可用预设名拼成一段文本，供未知预设的错误提示使用。
 std::string presetList()
 {
     std::string text;
@@ -206,6 +207,7 @@ std::string normaliseUnit(const std::string& text)
     return out;
 }
 
+// 按分隔符逐个匹配单位别名，避免对单位名称做子串匹配。
 bool aliasMatches(const char* aliases, const std::string& normalised)
 {
     std::stringstream stream(aliases);
@@ -218,12 +220,14 @@ bool aliasMatches(const char* aliases, const std::string& normalised)
 // ---------------------------------------------------------------- JSON helpers
 using Json = CPLJSONObject;
 
+// 统一识别 JSON 中的整数和浮点数，不隐式解析字符串。
 bool isNumber(const Json& o)
 {
     const auto t = o.GetType();
     return t == Json::Type::Integer || t == Json::Type::Long || t == Json::Type::Double;
 }
 
+// 把单个字符串或数组形式的源名称整理为候选列表。
 std::vector<std::string> stringList(const Json& o)
 {
     std::vector<std::string> out;
@@ -244,6 +248,7 @@ void mergeJson(Json& base, const Json& over)
     }
 }
 
+// 从内存解析元数据 JSON，失败时通过 reason 返回原因。
 bool loadJson(const std::string& text, Json& root, std::string& reason)
 {
     CPLJSONDocument document;
@@ -283,9 +288,12 @@ bool resolvePreset(std::string text, Json& out, ForcingIssues& issues, int depth
 struct Parser {
     ForcingMetadata& m;
     ForcingIssues& issues;
+    // 将当前强迫名和字段路径拼成可定位的诊断前缀。
     std::string where(const std::string& path) const { return "气象强迫元数据 \"" + m.name + "\"：" + path; }
+    // 将带字段上下文的错误追加到本次解析的问题清单。
     void error(const std::string& path, const std::string& text) { issues.error(where(path) + " " + text); }
 
+    // 对照允许的字段清单检查未知键，将拼写问题作为警告记录。
     void unknownKeys(const Json& o, const std::string& path, const std::vector<std::string>& known)
     {
         for (const auto& child : o.GetChildren())
@@ -293,6 +301,7 @@ struct Parser {
                 issues.warning("气象强迫元数据 \"" + m.name + "\"：" + (path.empty() ? "" : path + ".") + child.GetName() + " 不是已知字段，已忽略");
     }
 
+    // 读取可选数值字段；缺失时返回 false，类型错误另记诊断。
     bool readNumber(const Json& o, const std::string& key, const std::string& path, double& value)
     {
         const Json child = o.GetObj(key);
@@ -302,6 +311,7 @@ struct Parser {
         return true;
     }
 
+    // 校验枚举值并在不匹配时报告当前字段的可选值。
     bool oneOf(const std::string& value, const std::vector<std::string>& options, const std::string& path)
     {
         if (std::find(options.begin(), options.end(), value) != options.end()) return true;
@@ -383,6 +393,7 @@ struct Parser {
         }
     }
 
+    // 为缺失的通道补上 variables 路径及对应物理量说明。
     void missingVariable(const std::string& key, const std::string& meaning) { error("variables." + key, "缺少（" + meaning + "）"); }
 
     // 作用：解析整份元数据（根对象已合并预设继承）。
@@ -588,6 +599,7 @@ struct Parser {
         m.windHeight_m = height;
         if (!m.windHeightDeclared)
             issues.warning("气象强迫元数据 \"" + m.name + "\"：variables.wind 未声明 height_m，按默认 10 m 处理且不订正（请核对数据来源）");
+        // 读取当前风场表示方式要求的子通道，缺项时报告完整字段路径。
         const auto part = [&](const char* key, ForcingChannel& c, const std::string& quantity, const std::string& unit) {
             const Json p = o.GetObj(key);
             if (!p.IsValid()) { error(std::string("variables.wind.") + key, "缺少（风类型 " + m.windType + " 需要）"); return; }
@@ -676,6 +688,7 @@ struct Parser {
     }
 };
 
+// 按声明顺序拼出通道的候选源名，用于缺变量诊断。
 std::string sourceList(const ForcingChannel& c)
 {
     std::string text;
@@ -687,7 +700,9 @@ std::string sourceList(const ForcingChannel& c)
 
 // ---------------------------------------------------------------- issues
 void ForcingIssues::error(const std::string& text) { if (std::find(errors.begin(), errors.end(), text) == errors.end()) errors.push_back(text); }
+// 相同的告警文本只保留第一次出现的记录。
 void ForcingIssues::warning(const std::string& text) { if (std::find(warnings.begin(), warnings.end(), text) == warnings.end()) warnings.push_back(text); }
+// 按收集顺序合并错误消息，不混入可恢复的警告。
 std::string ForcingIssues::errorText() const
 {
     std::string text;
@@ -756,6 +771,7 @@ double forcingDewPointFromVapourPressure(double hPa)
 // 水汽压（hPa）换算：比湿 q（kg kg-1）：ea = q·p/(ε + (1 − ε) q)；混合比 r：ea = r·p/(ε + r)；
 // p 为地面气压（Pa，函数内转 hPa）。ε = kVaporMassRatio = 18/28.96（2026-11-28 起与 EB 及 stream-engine 统一，原为 0.622）。
 double forcingVapourPressureFromSpecific(double q, double pressurePa) { return q * (pressurePa / 100.0) / (kVaporMassRatio + (1.0 - kVaporMassRatio) * q); }
+// 由水汽混合比和总压（Pa）计算水汽分压（hPa）。
 double forcingVapourPressureFromMixingRatio(double r, double pressurePa) { return r * (pressurePa / 100.0) / (kVaporMassRatio + r); }
 // 作用：标准大气下由海拔（m）估算气压（Pa）：p = 101325·(1 − 2.25577e-5 h)^5.25588；
 // 用于没有气压数据（pressure.type = none）时的估算。
@@ -789,6 +805,7 @@ double forcingClearSkyLongwave(const std::string& method, double airTemperatureK
     return result.value;
 }
 
+// 工程覆盖优先于元数据和推荐值；禁用估算时要求声明向下长波通道。
 void applyLongwaveFallback(ForcingMetadata& m, const std::string& overrideName, ForcingIssues& issues)
 {
     namespace ue = stream::unified;
@@ -816,12 +833,14 @@ bool forcingStandardQuantity(const std::string& name)
 bool ForcingMetadata::era5Layout() const
 {
     if (form != "gridded" || windFactor != 1.0 || temperatureShiftK != 0.0) return false;
+    // 检查瞬时量是否可直接沿用 ERA5 的原名、原值和缺测处理。
     const auto is = [](const ForcingChannel& c, const char* name) {
         return c.declared && !c.source.empty() && c.source.front() == name && c.identity() && c.missing.empty() && !c.hasRange;
     };
     if (!is(airTemperature, "t2m") || !is(humidity, "d2m") || humidityType != "dewpoint" || !is(pressure, "sp") || pressureType != "surface") return false;
     if (windType != "components" || !is(windU, "u10") || !is(windV, "v10")) return false;
     if (stepHours != 1.0 && stepHours != 0.0) return false;
+    // 按通量字段的采样与换算约定单独检查能否走 ERA5 原始读取路径。
     const auto flux = [](const ForcingChannel& c, const char* name) {
         return c.declared && !c.source.empty() && c.source.front() == name && c.scale == 1.0 && c.offset == 0.0 && c.unit == "J m-2" &&
                c.unitFactor == 1.0 && c.stamp == "interval_end" && c.missing.empty() && !c.hasRange && c.stepHours == 0.0 &&
@@ -898,10 +917,13 @@ ForcingMetadata forcingMetadataForProduct(const std::string& product)
 // 错误信息列出已尝试的别名和数据里前 20 个名字，便于修改元数据。
 void checkForcingAgainstNames(const ForcingMetadata& m, const std::vector<std::string>& dataNames, ForcingIssues& issues)
 {
+    // 在实际数据集的变量名或列名中做精确匹配。
     const auto has = [&](const std::string& name) { return std::find(dataNames.begin(), dataNames.end(), name) != dataNames.end(); };
+    // 只要命中一个候选源名，当前通道就有可选的数据来源。
     const auto first = [&](const ForcingChannel& c) { for (const auto& name : c.source) if (has(name)) return true; return false; };
     std::string listed;
     for (size_t i = 0; i < dataNames.size() && i < 20; ++i) listed += (i ? "、" : "") + dataNames[i];
+    // 对已声明但所有别名都缺失的通道，按是否必需区分错误与警告。
     const auto need = [&](const ForcingChannel& c, const std::string& path, bool required) {
         if (!c.declared || c.source.empty() || first(c)) return;
         const std::string text = "气象强迫数据缺少变量 \"" + c.source.front() + "\"（" + path + ".source，已尝试别名：" + sourceList(c) + "）；数据里有：" + listed + "。请在元数据中改 source 或加别名";
@@ -937,6 +959,7 @@ std::string forcingMetadataSummaryJson(const ForcingMetadata& m)
     meta.Add("stepHours", m.stepHours);
     root.Add("metadata", meta);
     Json variables;
+    // 仅把已声明通道的来源、单位和类型等信息写入摘要。
     const auto add = [&](const char* key, const ForcingChannel& c, const std::string& type = "") {
         if (!c.declared) return;
         Json o;

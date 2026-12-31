@@ -10,6 +10,7 @@ from streamjax.core.settings import resolve
 from streamjax.physics import unified_exchange as ue
 
 
+# 保存当前与目标稳定度、场景显热及可用性和收敛指标。
 class VoxelStabilityStep(NamedTuple):
     inverse_l: jnp.ndarray
     target_inverse_l: jnp.ndarray
@@ -23,16 +24,19 @@ class VoxelStabilityStep(NamedTuple):
     convective_velocity: jnp.ndarray = 0.0
 
 
+# 保留场景代表摩擦速度与有效高度。
 class _SceneAero(NamedTuple):
     friction_velocity: jnp.ndarray
     effective_height: jnp.ndarray
 
 
+# 按量化单位将绝对值四舍五入后还原符号。
 def _quantize(value, quantum):
     units = value / quantum
     return (jnp.sign(units) * jnp.floor(jnp.abs(units) + 0.5)) * quantum
 
 
+# 汇总限幅后的显热并按域内气柱数平均。
 def _scene_heat(sensible, sunlit_fraction, lad, is_leaf, scale, domain_columns, mode, s):
     sensible = jnp.asarray(sensible)
     weight = jnp.clip(sunlit_fraction, 0.0, 1.0)
@@ -46,6 +50,7 @@ def _scene_heat(sensible, sunlit_fraction, lad, is_leaf, scale, domain_columns, 
     return jnp.sum(clipped, axis=-1) / jnp.maximum(1, domain_columns)
 
 
+# 归约地面摩擦速度与高度，并标记是否有有效样本。
 def _ground_reduction(aero, ground_mask, mode, s):
     u, z, eligible = jnp.broadcast_arrays(aero.friction_velocity, aero.effective_height,
                                            jnp.asarray(ground_mask, dtype=bool))
@@ -80,6 +85,7 @@ def stability_step(inverse_l, sensible, sunlit_fraction, lad, is_leaf, voxel_sca
                               aero, ground_mask, rho, air_temperature, mode, enabled, advance, s)
 
 
+# 用场景热通量和气动条件更新逆长度并报告变化量。
 def _stability_step_ve(inverse_l, sensible, sunlit_fraction, lad, is_leaf, scale, domain_columns, aero,
                        ground_mask, rho, temperature, mode, enabled, advance, s):
     scene, reported = _ground_reduction(aero, ground_mask, mode, s)

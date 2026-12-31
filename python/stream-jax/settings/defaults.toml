@@ -303,7 +303,7 @@ ratio = 0.35                             # 土壤直接法 G = f·Rn；H:shader/
 
 [common.param.bsm]                       # 2026-12-08 公式统一（规范 §1.12）：SCOPE soilwat 为三引擎唯一实现（原 hs 旧闭式），原 hs.param.bsm / st.param.bsm 合并于此
 dry_threshold = 0.05                     # SMC 截断下限；S:physics/optics.cpp:197-201
-wet_threshold = 0.55                     # SMC 截断上限；> 1 按百分数
+wet_threshold = 0.55                     # BSM 对体积分数 SMC 的响应上限（m³/m³），不做单位推断
 smc_peak = 0.25                          # SMCp；S:physics/optics.cpp:179
 water_film = 0.015                       # 水膜厚度；S:physics/optics.cpp:180
 max_films = 6                            # k = 1..6 水膜 Poisson 混合；S:physics/optics.cpp:206-213
@@ -1038,7 +1038,7 @@ temperature_params = [0.2, 0.3, 288.0, 313.0, 328.0]   # slti, shti, thl, thh, t
 temperature_correction = true
 
 [st.limit]
-# 2026-12-08 参数统一：土壤体积含水量输入截断（用户栅格、强迫 swvl1 路径、同化控制量上下界共用；大于 1 按百分数 ÷100）；
+# 土壤体积含水量 [0, 1] m³/m³；用户栅格、强迫 swvl1 路径和同化控制量共用以下计算限幅，不接受百分数。
 # S:app/config.h kSoilMoistureMin/Max
 soil_moisture_min = 0.05
 soil_moisture_max = 0.55

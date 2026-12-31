@@ -111,10 +111,20 @@ alpha_lambda = 1 - rho_lambda - tau_lambda
 
 热平衡条件下依据 Kirchhoff 定律，可取方向—波长发射率等于同方向—波长吸收率。对于不透明表面 `tau_lambda = 0`，因此 `epsilon_lambda = 1 - rho_lambda`。
 
+#### 土壤体积含水量：理论与参数约定（Facet / Voxel / Pixel）
+
+**统一采用体积分数 m³/m³，典型壤土填 `0.25`，不填 `25`。** `θ = V水 / V土体`，分母为含孔隙的土体总体积。`SMC`、`soilMoisture` 表示 θ，`Satwater` / `SatWater` 表示饱和体积含水量 θs，不能与相对饱和度 `Sr = θ / θs` 或等效水深 `W = 1000 θ Δz`（Δz 用 m，W 用 mm）混用。θ=0.25、θs=0.45、层厚 0.10 m 时，Sr≈0.556，储水 25 mm。Sellers 阻抗和 Johansen 热参数用相对饱和度，BSM 用 θ；方法的适用域不同，并不改变输入单位。
+
+|设置|数值与来源（含水量均为 m³/m³）|
+|---|---|
+|三维预设|[参数缺省](../src/renderer/src/param-defaults.js)和[材料表](../src/renderer/src/project-schema.js)：典型壤土光谱与热材料 SMC 均为 0.25，材料 θs 为 0.45；干/湿光谱 0.08/0.38，干/湿热材料 0.10/0.35。这些是工程预设，不是普适文献常数。|
+|像元来源|RT 常数或图层；EB 缺省取过境 `swvl1`，`user` 取用户输入。地类缺省通常为 0.25。越界图层值告警并回退，NoData 依产品处理；[像元准备](../models/engine/shared/imaging/image.cpp#L426)另限 [0.05,0.55]，`soilMoistureInput` 记录来源、越界与限幅数。|
+|输入与迁移|新工程常数须为 [0,1] 有限数，0 和 1 均有效。三维配置标记 `soilMoistureUnit="m3/m3"`。仅无标记旧工程的光谱 SMC、材料 SMC/Satwater 在[导入边界](../models/engine/shared/io/soil_moisture_input.h)将 (1,100] 一次除以 100；外部强迫按明确单位解码。内核不根据数值猜单位。|
+
 土壤热红外的 `rho_lambda` 随体积含水量变化：孔隙被水填充后表面光学上更平滑，反射率下降、发射率升高。BSM 光谱材质因此用干端和湿端两个 TIR 反射率插值，权重与 BSM 反射率共用同一含水量几何：
 
 ```text
-SMC   = clamp(SMC, 0, 1)                       # 体积分数；>1 按百分比换算
+SMC   = θ                                      # 已校验的体积分数；下式的 0.25 是响应尺度
 mu    = max(SMC - 0.05, 0) / 0.25              # 与 BSM 相同的干端阈值与尺度
 w     = 1 - exp(-mu)                           # 0 为干端，趋近 1 为饱和
 rho_TIR = rho_dry + (rho_wet - rho_dry) * w
@@ -673,7 +683,7 @@ VoxelEB 的对数风廓线以参考高度风速为输入；流场开启时，解
 10. **水面**：$z_{0m}$ 取 Charnock $0.011u_*^2/g+0.11\nu/u_*$（从 1e-4 起 8 次不动点迭代），$z_{0h}$ 取 4 的 Brutsaert 光滑面，接 5 的整体阻抗，$z-d=\max(z_{ref},2)$。STREAM 水体仍直接取 ERA5 `skt`（备选，未改）。
 11. **长波**（`longwaveFallback`，缺 L↓ 时）：缺省 `prata`，Prata (1996) $\varepsilon=1-(1+\xi)\exp(-\sqrt{1.2+3\xi})$、$\xi=46.5e/T$（e 为 hPa）；备选 `brutsaert`，Brutsaert (1975, WRR 11:742) $\varepsilon=1.24(e/T)^{1/7}$（e 为 hPa，下限 0.01 hPa，2026-12-09 恢复）；隐藏 `swinbank`，Swinbank (1963) $L\downarrow=5.31\times10^{-13}T^6$；没有湿度时 prata/brutsaert 都改用 Swinbank 并警告；`none`：STREAM 缺 L↓ 报错，FacetEB/VoxelEB 按 prata 并警告。天空温度一律 $T_{sky}=(L\downarrow/\sigma)^{1/4}$，与能量平衡同一个 L↓；无气象的 RT 模式用工程 `skyTemperature`（$L\downarrow=\sigma T_{sky}^4$）。FacetEB 固定 250 K 回退、VoxelEB 缺 Rli 报错已删除。
     **天空角分布**（`skyAngularModel`，只用于方向成像的天空项，EB 用的 L↓ 不变）：缺省 `isotropic`，$L_{sky}=L\downarrow/\pi$；备选 `angular`（2026-12-09），Unsworth & Monteith (1975, QJRMS 101:13) $\varepsilon(\theta)=a+b\ln\sec\theta$（a = 0.70、b = 0.090），secθ 截断到 S = 10（θ ≤ 84.26°，地平线以下同此）。归一化使半球积分等于 L↓：$L(\theta)=\frac{L\downarrow}{\pi}\big[1+\frac b{\varepsilon_h}\big(\ln\min(\sec\theta,S)-\frac{1-S^{-2}}2\big)\big]$，其中 $\int_0^1 2\mu\ln\min(1/\mu,S)\,d\mu=(1-S^{-2})/2$，所以 $\int L\cos\theta\,d\Omega=L\downarrow$ 精确成立；$\varepsilon_h=L\downarrow/(\sigma T_a^4)$（无气温时取 a + b/2 = 0.745），夹到 [0.1, 1]。例：L↓ = 340 W m⁻²、T = 293 K 时天顶 102.3、各向同性 108.2、地平线 129.9 W m⁻² sr⁻¹。原天空像元程序化角度项 +8(1−cosθ)+22·云量不恢复。
-12. **湿土反射率**：SCOPE soilwat（k = 0…6 层水膜 Poisson 混合）唯一实现 `shared/optics/bsm_soil.h`，STREAM 与 FacetEB/VoxelEB（`compo.cpp`）共用；SMC > 1 按百分数，夹到 0.05–0.55。原 histream 单程水膜闭式已删除。
+12. **湿土反射率**：SCOPE soilwat（k = 0…6 层水膜 Poisson 混合）唯一实现 `shared/optics/bsm_soil.h`，STREAM 与 FacetEB/VoxelEB（`compo.cpp`）共用；SMC 为体积分数，短波计算限到 0.05–0.55 m³/m³。原 histream 单程水膜闭式已删除。
 13. **Ball–Berry**（Ball et al. 1987；Collatz et al. 1991）：叶面水汽压 $e_s=(g_be_a+g_se_i)/(g_b+g_s)$，$e_i=e_{sat}(T_l)$，$RH_s=e_s/e_i$；叶面 CO₂ $C_s=C_a-1.37A/g_b$（mol 制）；$g_s=g_0+mA\,RH_s/C_s$ 自洽，对 Ci 二分（最多 40 次、容差 1e-6 ppm，三引擎同一数值控制）；VoxelEB 的 $C_a$ 取局地 CO₂ 场。原 RH = 环境 e_a/e_sat(T_l)、C_s = C_a 的闭式已删除（白天 g_s 增大，叶温降 0.1–3 K）。
 14. **土壤表面阻抗**（Sellers et al. 1992）：$r_{ss}=\exp(8.206-4.255\,\theta/\theta_s)$，θs 为地类/材料饱和含水量（`Satwater`）；常数 rss 为备选（`soilResistanceMethod: "constant"`；旧键 `rssMethod` / `soilResistance.method`），缺省 Sellers。原 θ < 0.03 时 LE = 0 的截断、VoxelEB 的 rss·θref/θ 缩放已删除。
 15. **凝露**：允许负潜热；叶面 $e_a>e_{sat}(T_l)$ 时绕过气孔阻抗，只用边界层/空气动力阻抗；土壤凝露时绕过 rss（库函数 `vapourResistance`）。

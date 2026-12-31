@@ -5,9 +5,9 @@
 //   1. 构造：创建四个子模块对象（facetrt_model::Buffer/Descriptor/Pipeline/Command）
 //   2. setup：检查输入路径与着色器目录非空，置 setupReady
 //   3. upload：要求 setup 已完成，置 uploadReady（本文件内不做实际数据上传）
-//   4. create：依次创建缓冲、描述符、管线与命令（任一步失败即返回 false）
+//   4. create：依次校验缓冲、描述符、管线与命令阶段（任一步失败即返回 false）
 //   5. run：委托 Command::runRT 执行 FacetRT 计算
-//   6. destroy：按创建的逆序释放命令、管线、描述符、缓冲
+//   6. destroy：逆序清除命令、管线、描述符、缓冲四个标志
 // 数据流：engine.cpp 持有 Facetrt 与 FacetrtIO，按 setup → upload → create → run → destroy 调用。
 // 注意：各阶段用 FacetrtIO 的 setupReady/uploadReady 标志串联先后顺序，前一阶段未完成则返回 false。
 // ==========================================================================
@@ -19,7 +19,7 @@
 #include "descriptor.h"
 #include "pipeline.h"
 
-// 构造：只创建子模块对象，不分配 Vulkan 资源（资源在 create 阶段创建）。
+// 构造：只创建阶段对象；GPU 资源由运行时的求解核心按需初始化。
 Facetrt::Facetrt()
 {
     m_pBuffer = std::make_shared<facetrt_model::Buffer>();
@@ -38,7 +38,7 @@ bool Facetrt::setup(std::shared_ptr<FacetrtIO>& modelio)
     return true;
 }
 
-// upload：仅检查 setup 已完成并置 uploadReady；实际 GPU 数据在 create 的 Buffer 阶段处理（待核对）。
+// upload：仅检查 setup 已完成并置 uploadReady；此处和后续 create 均不传输设备数据。
 bool Facetrt::upload(std::shared_ptr<FacetrtIO>& modelio)
 {
     if (!modelio || !modelio->setupReady) {
@@ -48,8 +48,7 @@ bool Facetrt::upload(std::shared_ptr<FacetrtIO>& modelio)
     return true;
 }
 
-// create：要求 upload 已完成；按缓冲 → 描述符 → 管线 → 命令的依赖顺序创建，
-// && 短路保证前一步失败时不再执行后续步骤。
+// create：上传阶段就绪后按依赖顺序置位；失败即停止，已置位的标志不会自动回滚。
 bool Facetrt::create(std::shared_ptr<FacetrtIO>& modelio)
 {
     if (!modelio || !modelio->uploadReady) {
@@ -67,8 +66,7 @@ bool Facetrt::run(std::shared_ptr<FacetrtIO>& modelio)
     return m_pCommand->runRT(modelio);
 }
 
-// destroy：modelio 为空时视为无事可做；否则按创建的逆序释放（命令依赖管线/描述符/缓冲），
-// 始终返回 true。
+// destroy：逆序撤销 create 设置的四个标志，保留 setupReady 和 uploadReady；空指针也返回成功。
 bool Facetrt::destroy(std::shared_ptr<FacetrtIO>& modelio)
 {
     if (!modelio) {

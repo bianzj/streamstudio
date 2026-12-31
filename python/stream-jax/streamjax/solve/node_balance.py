@@ -68,6 +68,7 @@ class LeafEnv(NamedTuple):
     t0: jnp.ndarray                   # T[side0], the current iterate of the outer radiation loop
 
 
+# 保存叶温、阻抗、初温潜热以及两层收敛标记。
 class LeafSolution(NamedTuple):
     temperature: jnp.ndarray
     resistance: jnp.ndarray
@@ -76,6 +77,7 @@ class LeafSolution(NamedTuple):
     converged_coupling: jnp.ndarray   # coupledLeaf converged within its iterations
 
 
+# 用空气端水汽压和阻抗分配估算叶面水汽压。
 def _vapor_at_leaf_surface(env, t, r, s):
     sat = _saturation(t, s)
     return env.vapor_pressure + jnp.maximum(0.0, sat - env.vapor_pressure) * env.leaf_aero_resistance / (env.leaf_aero_resistance + r), sat
@@ -87,6 +89,7 @@ def physiology(leaf: LeafParams, env: LeafEnv, t, r, method, ci_mode="engine", *
     return _physiology_fe(leaf, env, t, r, method, ci_mode, s)
 
 
+# 结合温度、光合有效辐射与湿度求叶片生理响应。
 def _physiology_fe(leaf, env, t, r, method, ci_mode, s):
     # 2026-12-08 公式统一（规范 §1.13）：叶面湿度/CO2 由统一 Ball–Berry 自洽求解，gb = 1/ra_leaf（摩尔），
     # 不再在外部按 ea + (es − ea)·ra/(ra + rs) 估叶面水汽压；r 只为兼容保留
@@ -108,6 +111,7 @@ def thermal_residual(trial, resistance, env: LeafEnv, *, variant="fe", settings=
     return _thermal_residual_fe(trial, resistance, env, s)
 
 
+# 同时给出叶能量偏差与温度响应。
 def _thermal_residual_fe(trial, resistance, env, s):
     sigma = s["const.stefan_boltzmann"]
     ra = env.leaf_aero_resistance
@@ -141,13 +145,16 @@ def leaf(leaf: LeafParams, env: LeafEnv, method: int | None = None, imposed_resi
     args = (leaf, env)
     evaluate = lambda t_, aa: _thermal_residual_fe(t_, aa[0], aa[1], s)
 
+    # 在给定阻抗和环境下求指定区间内的叶温根。
     def root(r, e, t0):
         return _leaf_root_fe(evaluate, (r, e), t0, t_tol, t_it, t_lo, t_hi, s)
 
+    # 从环境初温出发，仅取叶温求解结果。
     def thermal(r, a):
         lf, e = a
         return root(r, e, e.t0)[0]
 
+    # 以当前叶温和阻抗更新生理模型。
     def physio(t, r, a):
         lf, e = a
         return _physiology_fe(lf, e, t, r, method, ci_mode, s)
@@ -196,6 +203,7 @@ class GroundEnv(NamedTuple):
     back_side: jnp.ndarray = -1
 
 
+# 记录光伏开关、参考效率、温度系数与双面率。
 class PhotovoltaicSpec(NamedTuple):
     enabled: jnp.ndarray = False
     eta25: jnp.ndarray = 0.0
@@ -280,19 +288,23 @@ class NodeResult(NamedTuple):
     converged: jnp.ndarray
 
 
+# 将标量属性展开到物体两侧。
 def _as_sides(value):
     return jnp.broadcast_to(value, (2,))
 
 
+# 按当前侧的短波、入射长波及热光学量求净辐射。
 def _side_net(t, radiation, settings):
     return net(radiation.sw_abs, radiation.lw_in, t, radiation.rho_tir, radiation.tau_tir, settings=settings)
 
 
+# 结合发射面数计算热辐射响应。
 def _radiative_response(t, radiation, settings, *, is_object, is_wall=False):
     faces = emission_faces(is_object, is_wall, settings=settings)
     return slope(t, radiation.rho_tir, radiation.tau_tir, faces, settings=settings)
 
 
+# 由通量和辐射斜率形成能量残差与更新分母。
 def _energy_terms(flux, radiation_slope, *, is_object, is_leaf=False):
     r = residual(flux.rn, flux.h, flux.le, flux.g, flux.pv, flux.heat_source_or_stomatal_resistance,
                  is_object=is_object, is_leaf=is_leaf)
@@ -300,7 +312,9 @@ def _energy_terms(flux, radiation_slope, *, is_object, is_leaf=False):
     return r, d
 
 
+# 组装非叶片节点的通量、温度、残差和响应。
 def _nonleaf_fe(evaluate, env, initial, relax, mode, settings, *, is_object):
+    # 在候选温度处同时评价通量与能量平衡项。
     def terms(t, data):
         f, radiative_slope = evaluate(t, data, settings)
         return f, *_energy_terms(f, radiative_slope, is_object=is_object)
@@ -321,6 +335,7 @@ def _nonleaf_fe(evaluate, env, initial, relax, mode, settings, *, is_object):
     return NodeResult(flux, t, r, d, jnp.zeros((), dtype=bool))
 
 
+# 只接受引擎迭代和精确求解两种模式。
 def _check_mode(mode):
     if mode not in ("engine", "exact"):
         raise ValueError(f"unknown node balance mode {mode!r}")
@@ -334,12 +349,15 @@ def ground(env: GroundEnv, *, relax=None, iteration=0, mode="engine", variant="f
     return _ground_fe(env, damping, mode, s)
 
 
+# 展开地表两侧数据但保留原背面标记。
 def _ground_sides(env):
     return jax.tree.map(_as_sides, env)._replace(back_side=env.back_side)
 
 
+# 合并逐侧结果并写回最终地温。
 def _ground_fe(env, relax, mode, s):
     side_data = _ground_sides(env)._replace(back_side=jnp.arange(2))
+    # 对无效地面侧清零通量和残差。
     def side(data):
         out = _nonleaf_fe(_ground_flux_fe, data, data.temperature, relax, mode, s, is_object=False)
         active = data.back_side != env.back_side
@@ -354,6 +372,7 @@ def _ground_fe(env, relax, mode, s):
     return result._replace(temperature=temperature)
 
 
+# 同时给出地表通量及其辐射响应。
 def _ground_flux_fe(t, env, s):
     rn = _side_net(t, env.radiation, s)
     rho_cp = env.air.density * s["const.cp_air"]
@@ -385,6 +404,7 @@ def shell(env: ShellEnv, *, relax=None, iteration=0, mode="engine", variant="fe"
     return jax.tree.map(_as_sides, out)
 
 
+# 按薄壳的储热斜率调用共用物体通量公式。
 def _shell_flux_fe(t, env, s):
     storage_slope = jnp.maximum(0.0, env.capacity) / env.dt
     return _object_flux_fe(t, env.body, s, wall=False, outdoor_side=0, storage_slope=storage_slope,
@@ -401,17 +421,20 @@ def wall(env: WallEnv, *, relax=None, iteration=0, mode="engine", variant="fe", 
     return jax.tree.map(_as_sides, out)
 
 
+# 传入室外侧和墙体储热线性响应。
 def _wall_flux_fe(t, env, s):
     return _object_flux_fe(t, env.body, s, wall=True, outdoor_side=env.outdoor_side, storage_slope=env.storage_slope,
                            storage_offset=env.storage_offset, water=False, surface_resistance=0.0,
                            evaporation_coefficient=0.0, source=0.0)
 
 
+# 根据两侧入射、吸收和电池温度估算发电量。
 def _pv_fe(t, body, radiation, s):
     return photovoltaic(body.pv.eta25, body.pv.gamma, body.pv.bifaciality, *radiation.sw_inc, t, *radiation.sw_abs,
                         is_pv=body.pv.enabled, settings=s)
 
 
+# 组合物体各能量分量和辐射响应。
 def _object_flux_fe(t, body, s, *, wall, outdoor_side, storage_slope, storage_offset, water, surface_resistance,
                     evaporation_coefficient, source):
     radiation = jax.tree.map(_as_sides, body.radiation)
@@ -454,6 +477,7 @@ def leaf_flux(facet: LeafFacet, *, method=None, relax=None, iteration=0, mode="e
     return _leaf_flux_fe(facet, method, damping, mode, s)
 
 
+# 把叶片能量平衡结果扩展到双侧接口。
 def _leaf_flux_fe(facet, method, relaxation, mode, s):
     body = facet.body
     radiation = jax.tree.map(_as_sides, body.radiation)
@@ -520,6 +544,7 @@ def grouped(cases, *, relax=None, iteration=0, mode="engine", leaf_method=None, 
         empty = jnp.zeros((0, 2))
         return NodeResult(NodeFlux(*(empty,) * len(NodeFlux._fields)), empty, empty, empty, empty.astype(bool))
     positions = jnp.asarray(grouped_indices)
+    # 按原始位置复原合并后的批次结果。
     def scatter(*parts):
         combined = jnp.concatenate(parts)
         return jnp.empty_like(combined).at[positions].set(combined)

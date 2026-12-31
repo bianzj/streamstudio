@@ -42,6 +42,7 @@ _MID_MONTH = [sum(calendar.mdays[1:m]) + 15 for m in range(1, 13)]  # 月中日�
 LN2 = math.log(2.0)
 
 
+# 载入内置树种参数，允许补充或覆盖指定树种。
 def load_species_library(extra: str | dict | None = None) -> dict:
     library = json.loads(DATA.read_text(encoding="utf-8"))
     if extra:
@@ -78,6 +79,7 @@ def resolve_species(library: dict, name: str | None, functional_type: str | None
     return key, params, species[key].get("source", "")
 
 
+# 记录林龄、株数与叶、根、干三个生物量库。
 @dataclass
 class Stand:
     age: float  # 年
@@ -87,6 +89,7 @@ class Stand:
     stem: float  # 含枝、皮
 
 
+# 描述站点、土壤、CO₂ 和是否启用水分限制等环境条件。
 @dataclass
 class Site:
     latitude: float
@@ -99,12 +102,14 @@ class Site:
     water_limited: bool = True
 
 
+# 将林分时序与模拟产生的提示一并返回。
 @dataclass
 class ForestResult:
     rows: list
     notes: list = field(default_factory=list)
 
 
+# 调用共享饱和水汽压公式，以 hPa 表示结果。
 def _svp(t):
     # 2026-12-08 公式统一（规范 §1.21）：与引擎同式的 Tetens（atmosphere.saturation_vapour_pressure_hpa）
     from .atmosphere import saturation_vapour_pressure_hpa
@@ -112,6 +117,7 @@ def _svp(t):
     return float(saturation_vapour_pressure_hpa(t))
 
 
+# 由纬度与太阳位置估算白昼占比，再换算为秒。
 def day_length_seconds(latitude: float, month: int) -> float:
     s_lat, c_lat = math.sin(math.radians(latitude)), math.cos(math.radians(latitude))
     # 2026-12-08 公式统一（规范 §1.21）：赤纬用 NOAA 级数（与 st 引擎同式；原 3-PG 的 sinδ = 0.4·sin(0.0172(doy − 80))）
@@ -153,10 +159,12 @@ def _self_thinning(stems, stem_mass, p):
     return np.maximum(0.0, stems - 1000.0 * n)
 
 
+# 任一展叶或落叶月份非零即启用落叶树物候逻辑。
 def is_deciduous(p) -> bool:
     return int(p.get("leafgrow", 0)) != 0 or int(p.get("leaffall", 0)) != 0
 
 
+# 按展叶和落叶月判断是否有叶，兼容跨年的有叶期。
 def is_leafy(month, p):
     grow, fall = int(p.get("leafgrow", 0)), int(p.get("leaffall", 0))
     if grow == 0 and fall == 0:
@@ -230,6 +238,7 @@ FLUX_FIELDS = ("gpp", "npp", "evapotranspiration_mm", "transpiration_mm", "rain_
 ALL_FIELDS = STATE_FIELDS + STRUCTURE_FIELDS + FLUX_FIELDS
 
 
+# 缺省时采用后备值，广播后复制成一维逐像元数组。
 def _arr(value, n, default=None):
     if value is None:
         value = default
@@ -282,6 +291,7 @@ def simulate(monthly, p: dict, *, n: int, latitude: float, age, stems, foliage, 
     nan = np.full(n, np.nan)
     rec_index, records = [], {k: [] for k in fields}
 
+    # 按当前生物量更新林分结构并存档，同时返回本步叶面积指数。
     def record(index, extra, param_age):
         s = structure(stem, foliage, stems, p, param_age, notes, warned)
         if deciduous:
@@ -431,6 +441,7 @@ def simulate(monthly, p: dict, *, n: int, latitude: float, age, stems, foliage, 
     return {"records": {k: np.array(v) for k, v in records.items()}, "record_index": rec_index, "notes": notes, "failed": failed}
 
 
+# 在有存活株且发生死亡的像元中同步扣减株数和器官生物量。
 def _remove_trees(foliage, root, stem, stems, dead, p):
     mask = (dead > 0) & (stems > 0)
     if not mask.any():
@@ -485,6 +496,7 @@ def initial_stand(p: dict, n: int, *, age, stems, stem_biomass=None, dbh=None, f
     """由林龄、株数和可选的干重 / 胸径、叶重 / LAI、根重推出起始林分（数组）。返回 (age, stems, foliage, root, stem, notes)。"""
     notes = []
 
+    # 将初始化参数展开到所有林分，以 NaN 标记未给定值。
     def a(v):
         return _arr(v, n, np.nan)
 
@@ -532,10 +544,12 @@ STAGE_CODES = {"leafless": 0, "leaf-out": 1, "leaf-on": 2, "leaf-fall": 3, "fail
 STAGE_NAMES = {"leafless": "无叶期", "leaf-out": "展叶", "leaf-on": "有叶期", "leaf-fall": "落叶", "evergreen": "常绿", "failed": "计算失败"}
 
 
+# 按实际历法为每个气象月份生成月末日期。
 def month_end_dates(monthly):
     return [dt.date(int(y), int(mo), calendar.monthrange(int(y), int(mo))[1]) for y, mo in zip(monthly.year, monthly.month)]
 
 
+# 区分常绿、展叶、落叶、有叶和无叶月份。
 def stage_of_month(month: int, p: dict) -> str:
     if not is_deciduous(p):
         return "evergreen"
@@ -546,6 +560,7 @@ def stage_of_month(month: int, p: dict) -> str:
     return "leaf-on" if is_leafy(month, p) else "leafless"
 
 
+# 将物候阶段转换为栅格编码，未知阶段沿用缺省码 2。
 def stage_code(name: str) -> int:
     return STAGE_CODES.get(name, 2)
 
@@ -574,6 +589,7 @@ def daily_plan(month_dates, out_dates):
     return plan
 
 
+# 收集日期插值涉及的月索引，去重后按时间顺序排列。
 def needed_months(plan):
     out = set()
     for item in plan:
@@ -647,6 +663,7 @@ def daily_states(res, monthly, p: dict, traits: dict, plan, *, smw, smfc, asw_ma
         k0, k1, w, km = item
         j0, j1, jm = pos[k0], pos[k1], pos[km]
 
+        # 按目标日期的权重在两条月记录间线性插值。
         def lin(name):
             return (1.0 - w) * rec[name][j0] + w * rec[name][j1]
 

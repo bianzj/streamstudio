@@ -45,6 +45,7 @@ LS4T_WAVELENGTH_UM = 10.5  # LS4T 两组分代码里写成模块常数的反演�
 class DualViewInputs:
     """把请求里的双视角输入读到输出网格（斜视网格）上；条带给法时做近天底 → 斜视的地理配准。"""
 
+    # 约定输入顺序为近天底、斜视，输出网格由斜视温度定义。
     def __init__(self, ctx):
         self.ctx = ctx
         p = ctx.parameters
@@ -105,6 +106,7 @@ class DualViewInputs:
             if not has_row:
                 ctx.result["registration"]["note"] = "没有给原生近天底行列号：按每个格点都是独立的近天底观测处理，不做去重"
 
+    # 条带模式将近天底样本映射到斜视网格，其余字段按任务网格读取。
     def _read(self, name, index, item):
         ctx = self.ctx
         label = f"{name}[{index}]"
@@ -135,6 +137,7 @@ class DualViewInputs:
             self._cache[key] = self._read(name, index if isinstance(value, list) else 1, item)
         return self._cache[key]
 
+    # 按近天底、斜视顺序返回同一物理量的两个视图。
     def pair(self, name, **kwargs):
         return self.view(name, 0, **kwargs), self.view(name, 1, **kwargs)
 
@@ -152,12 +155,14 @@ class DualViewInputs:
                 flagged.append(np.isfinite(mask) & (mask != 0))
         return clear, flagged
 
+    # 把独立近天底读取器的告警汇入任务上下文。
     def finish(self):
         if self.swath:
             for text in self.nadir_reader.warnings:
                 self.ctx.warn(text)
 
 
+# 分别解析土壤和叶片发射率，未提供时使用相应缺省值。
 def _emissivities(ctx, views):
     p = ctx.parameters
     missing = [name for name in ("emissivitySoil", "emissivityLeaf") if not ctx.has(name)]
@@ -169,6 +174,7 @@ def _emissivities(ctx, views):
     return soil, leaf
 
 
+# 优先返回原生近天底行列号，缺失时以当前格点索引代表独立观测。
 def _nadir_index(views, shape):
     if views.native is not None:
         return views.native
@@ -274,6 +280,7 @@ def lsct2_scene_kernel(wavelength_um: float, modules) -> tuple:
     return _LSCT2_KERNELS[key]
 
 
+# 对照标量实现与可行域真值检查整景核，超出容差即拒绝使用。
 def _lsct2_kernel_self_test(solve, modules, wavelength_um: float) -> float:
     from streamcore.radiometry import planck
     _, v20, _, v22 = modules
@@ -305,6 +312,7 @@ def _lsct2_kernel_self_test(solve, modules, wavelength_um: float) -> float:
     return worst
 
 
+# 分配输出与诊断数组，只把窗口完整且有效的中心列入求解队列。
 def _lsct2_outputs(valid, radius):
     rows, cols = valid.shape
     interior = np.zeros((rows, cols), bool)
@@ -485,6 +493,7 @@ def _report_execution(ctx, execution: dict, unit: str, reference: str) -> None:
                     f"这些像元已改由{reference}计算，其余照常：" + "；".join(list(execution["chunkErrors"])[:3]))
 
 
+# 从双视角温度反演土壤和植被温度，分别统计失败与未收敛像元。
 def lsct2(ctx):
     from streamcore.quality import QualityFlag
     from streamcore.radiometry import planck
@@ -576,6 +585,7 @@ def lsct2(ctx):
 # ---------------------------------------------------------------------------
 # inv.lsct3：SLSTR3.2（streaminv.lsct3_staged；整景编译核 streaminv.lsct3_scene_kernel）
 # ---------------------------------------------------------------------------
+# 将双视角观测交给分阶段三组分反演，汇总温度、质量与窗口诊断。
 def lsct3(ctx):
     from streamcore.quality import QualityFlag
     from streaminv import lsct3_staged as s3

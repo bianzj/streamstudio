@@ -9,6 +9,7 @@ import jax.numpy as jnp
 from jax import lax
 
 
+# 保存六维根坐标、迭代次数和收敛标志。
 class ExactRoot(NamedTuple):
     coordinates: jnp.ndarray
     iterations: jnp.ndarray
@@ -47,20 +48,25 @@ def solve_exact(function, initial, scales, *, max_iterations, backtracking_steps
     evaluate = lambda point: function(point) / scales
     differentiate = jax.jacfwd(evaluate)
 
+    # 用最大绝对分量衡量方程偏差。
     def norm(values):
         return jnp.max(jnp.abs(values))
 
+    # 迭代需仍有进展、残差超限且未耗尽步数。
     def continue_solving(carry):
         _, values, iteration, changed = carry
         return (iteration < max_iterations) & changed & (norm(values) > tolerance)
 
+    # 返回搜索后的候选、偏差和接受状态。
     def step(carry):
         point, values, iteration, _ = carry
         matrix = differentiate(point)
         direction = jnp.linalg.solve(matrix, -values)
         initial_norm = norm(values)
 
+        # 已有候选通过时不再尝试更短步长。
         def try_step(index, search):
+            # 仅当试探点改善偏差时替换当前点。
             def attempt(_):
                 proposal = point + (0.5 ** index) * direction
                 trial = evaluate(proposal)
@@ -79,11 +85,13 @@ def solve_exact(function, initial, scales, *, max_iterations, backtracking_steps
     return ExactRoot(lax.stop_gradient(point), lax.stop_gradient(count), lax.stop_gradient(closed))
 
 
+# 同时给出解坐标与隐式求导有效性。
 class ImplicitSolution(NamedTuple):
     coordinates: jnp.ndarray
     valid: jnp.ndarray
 
 
+# 对切向系统做行列缩放并判定是否适于求解。
 def _linear_system(matrix, frozen, tolerance):
     ones = jnp.ones_like(matrix[:, 0])
     if frozen:
@@ -114,12 +122,15 @@ def implicit_coordinates(function, root, valid=True, *, frozen, tolerance) -> Im
     """
     root = lax.stop_gradient(root)
 
+    # 只对全部有限的雅可比继续检查条件。
     def attach(_):
         jacobian = lax.stop_gradient(jax.jacfwd(function)(root))
 
+        # 不满足线性求解条件时跳过隐式修正。
         def condition(_):
             balanced, row_scale, column_scale, admissible = _linear_system(jacobian, frozen, tolerance)
 
+            # 利用停止梯度抵消前向修正，只保留隐式导数。
             def tangent(_):
                 correction = jnp.linalg.solve(balanced, function(root) / row_scale) / column_scale
                 usable = jnp.all(jnp.isfinite(correction))
@@ -130,6 +141,7 @@ def implicit_coordinates(function, root, valid=True, *, frozen, tolerance) -> Im
 
         return lax.cond(jnp.all(jnp.isfinite(jacobian)), condition, skipped, operand=None)
 
+    # 保留已有根值并明确标记导数不可用。
     def skipped(_):
         return ImplicitSolution(root, jnp.asarray(False))
 

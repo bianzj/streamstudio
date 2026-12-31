@@ -23,14 +23,17 @@ class StreamGrid:
     column_start: int
     column_stop: int
 
+    # 通过半开区间差值返回窗口高、宽。
     @property
     def shape(self):
         return self.row_stop - self.row_start, self.column_stop - self.column_start
 
+    # 按行在前、列在后的顺序构造数组切片。
     @property
     def slices(self):
         return slice(self.row_start, self.row_stop), slice(self.column_start, self.column_stop)
 
+    # 将数组行列顺序换成栅格窗口的列、行和宽、高。
     @property
     def window(self):
         from rasterio.windows import Window

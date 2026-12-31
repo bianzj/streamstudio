@@ -3,7 +3,7 @@
 // 功能：FacetRT 后端各阶段共享的输入/状态结构 FacetrtIO。
 // 主要模块：
 //   1. 输入路径：inputPath / shaderDirectory / outputPath
-//   2. 求解配置 setting（facetvk::Config）
+//   2. setting：默认初始化的 Vulkan 配置；runRT 只向核心传递三个路径，不传此字段
 //   3. 阶段完成标志：setup → upload → buffer → descriptor → pipeline → command
 // 数据流：Engine 创建 FacetrtIO 并填入路径；Facetrt 与 Buffer/Descriptor/Pipeline/Command 各阶段
 //   依次检查前一阶段标志、置本阶段标志；Command 阶段把路径交给 runFacetRTCore。

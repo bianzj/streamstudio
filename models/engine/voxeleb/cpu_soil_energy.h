@@ -1,3 +1,5 @@
+// VoxelEB CPU 土壤热接口：约定气象、土壤材质、两侧通量和跨节点历史的单位与布局。
+
 #pragma once
 
 #include <array>
@@ -96,7 +98,8 @@ struct SoilNodeResult {
     bool retainedPreviousState;
 };
 
-SoilState initialSoilState(float surfaceK, float deepC);
+SoilState initialSoilState(float surfaceK, float deepC,
+                           const std::array<float, kCpuSoilColumnLayers>* initialProfileC);
 // A positive local resistance replaces the reference-height wind profile.
 SoilNodeResult solveSoilNode(const SoilWeather& weather, const SoilMaterial& material, const SoilState& previous,
                              float localResistance = 0.0f);

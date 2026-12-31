@@ -32,12 +32,15 @@ constexpr int kHemisphere = 9;     // _build_hemisphere(9)
 constexpr int kShareTheta = 12, kSharePhi = 24;
 using Vec = std::array<double, 3>;
 
+// 将弧度制天顶角和方位角转成单位方向向量。
 Vec unit(double zenith, double azimuth)
 {
     return {std::sin(zenith) * std::cos(azimuth), std::sin(zenith) * std::sin(azimuth), std::cos(zenith)};
 }
+// 由方向内积求投影余弦。
 double dot(const Vec& a, const Vec& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 
+// 生成映射到单位区间的高斯积分节点与权重。
 void unitGauss(int n, std::vector<double>& nodes, std::vector<double>& weights)
 {
     nodes.assign(n, 0.0);
@@ -74,6 +77,7 @@ double mountProjection(double dh, double radius, double density, double tangent,
 
 struct HemisphereNodes {
     double tangent[kHemisphere], weight[kHemisphere], theta[kHemisphere];
+    // 构造半球积分所用的角度网格和权重。
     HemisphereNodes()
     {
         const double dangle = kPi / 2.0 / kHemisphere;
@@ -85,6 +89,7 @@ struct HemisphereNodes {
         }
     }
 };
+// 复用静态半球节点，避免逐像元重新离散。
 const HemisphereNodes& hemisphereNodes() { static const HemisphereNodes nodes; return nodes; }
 
 // _tilted_view_weights：坡度 beta 的面元在天顶角 theta 方向上的视角因子权重（上 / 下半球，各自归一）。
@@ -116,6 +121,7 @@ void tiltedViewWeights(double beta, const double theta[kHemisphere], double up[k
 
 // ---- ConeTerrain ----------------------------------------------------------------------------------------
 
+// 检查锥群尺寸和占地率，再缓存可见性与交换几何。
 ConeTerrain::ConeTerrain(std::vector<ConeShape> shapes) : shapes_(std::move(shapes))
 {
     if (shapes_.empty()) { problem_ = "没有锥"; return; }
@@ -216,6 +222,7 @@ ConeTerrain::ConeTerrain(std::vector<ConeShape> shapes) : shapes_(std::move(shap
     packKernel();
 }
 
+// 将锥群装入 CPU 单源核表，超出支持范围时记录原因。
 void ConeTerrain::packKernel()
 {
     if (!packConeTerrain(*this, kernel_, true, kCpuConeShapes)) {
@@ -225,6 +232,7 @@ void ConeTerrain::packKernel()
     }
 }
 
+// 组合观测和光照方向得到地形散射项；平地不增加锥体贡献。
 ConeScatterTerms coneScatterTerms(const ConeTerrain& terrain, double vza, double vaa, double sza, double saa)
 {
     ConeScatterTerms result;
@@ -269,6 +277,7 @@ struct ConeShapePart {
     double area[13]{}, slope[13]{}, aspect[13]{}, factors[13][13]{}, sky[13]{};
 };
 
+// 按锥形参数在线程内复用几何分量，避免并行写入冲突。
 const ConeShapePart& coneShapePart(const ConeShape& shape)
 {
     thread_local std::vector<std::unique_ptr<ConeShapePart>> cache;
@@ -321,6 +330,7 @@ const ConeShapePart& coneShapePart(const ConeShape& shape)
     return *cache.back();
 }
 
+// 由太阳位置和锥群参数计算能量平衡的受光几何。
 ConeEnergyGeometry coneEnergyGeometry(const ConeShape& shape, double sza, double saa)
 {
     ConeEnergyGeometry g;

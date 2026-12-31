@@ -165,7 +165,7 @@ inline bool atmosphereSkyPixelZenith(int pixelX, int pixelY,
 // 输入：settings、波长（nm）、传感器高度（m）、天空天顶角（度）、是否输出亮温、天空温度（K，缺省 250）。
 // 输出：短波（<=2500 nm）返回表观反射率（限幅 [0.002, 0.85]）；
 //       热红外返回天空辐亮度或亮温。
-// 说明：短波/热红外两段均为经验形式（待核对物理依据），仅用于使天空像元有连续的角度渐变。
+// 短波用查表或经验透过率估算反射率；热红外优先取正的 LUT 程辐射，否则用可选方向修正的天空黑体辐射。
 inline float atmosphereSkyOutputValue(const AtmosphereXml& settings,
                                       float wavelengthNanometers,
                                       float sensorAltitudeMeters,

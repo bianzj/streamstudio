@@ -1,3 +1,5 @@
+// VoxelRT 原生 CPU 辐射传输：准备表面和波段，追踪稀疏体元的直射与逐阶漫射，再对平行视角采样成像。
+
 #include "../shared/io/engine_environment.h"
 #include "../voxeleb/cpu_water_input.h" // JSON 头需在 structs.h 定义 N1/N2 宏之前
 #include "cpu_voxelrt.h"
@@ -5,12 +7,14 @@
 #include "../raytracing/cpu_ray_bvh.h"
 #include "../raytracing/cpu_ray_sampling.h"
 #include "../shared/physics/atmosphere_lut.h"
+#include "../shared/physics/physical_flow.h"
 #include "../shared/physics/voxel_microwave.h"
 #include "../shared/physics/voxel_optics_cpp.h"
 #include "../shared/physics/cpu_voxel_transport.h"
 #include "../shared/compute/cpu_executor.h"
 #include "../shared/io/fileio.h"
 #include "../shared/geometry/geometry.h"
+#include "solar_light.h"
 #include "../shared/geometry/voxelflags.h"
 #include "../shared/physics/cpu_voxel_ray.h"
 #include "../voxeleb/cpu_water_optics.h"
@@ -37,7 +41,6 @@ constexpr float goldenAngle = 2.39996323f;
 constexpr float twoPi = 6.28318530718f;
 constexpr int angleCount = voxel::angleCount;
 constexpr int angleSetCount = 5;
-constexpr float minSolarCosine = 0.01f;
 
 struct SurfaceBand {
     float reflectance;
@@ -63,16 +66,19 @@ struct WaveBand {
     float beam;
 };
 
+// 将不满足 CPU 传输约束的条件转为带后端标识的参数异常。
 void require(bool condition, const char* diagnostic)
 {
     if (!condition) throw std::invalid_argument(std::string("VoxelRT native CPU: ") + diagnostic);
 }
 
+// 波长大于 50 时按纳米输入转换为微米，否则按微米使用。
 float wavelengthUm(float wavelength)
 {
     return wavelength > 50.0f ? wavelength / 1000.0f : wavelength;
 }
 
+// 按关联的网格材质区分土壤与其他表面，不依赖体元高度。
 bool isSoil(const Surface& surface)
 {
     return surface.material->type == static_cast<int>(Type::SOIL);
@@ -84,6 +90,7 @@ const std::array<glm::vec3, 6> faceNormals{{
     {0, 0, 0}, {0, 0, 1}, {0, 0, -1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}
 }};
 
+// 由命中轴和法向符号选择连续五面状态中的墙面或屋顶，单状态体元直接用原索引。
 std::size_t surfaceIndex(const std::vector<VoxelLink>& voxels, const OccupiedVoxelHit& hit)
 {
     const auto base = static_cast<std::size_t>(hit.index);
@@ -93,11 +100,13 @@ std::size_t surfaceIndex(const std::vector<VoxelLink>& voxels, const OccupiedVox
     return base + offset; // The five contiguous states are validated before tracing.
 }
 
+// 将多面实体的面状态索引还原为网格基址；土壤保留原索引。
 int gridIndex(std::size_t cell, const VoxelLink& voxel, const Surface& surface)
 {
     return static_cast<int>(cell) - (voxel.faceId > 0 && !isSoil(surface) ? voxel.faceId - 1 : 0);
 }
 
+// 有命中轴时构造带符号的轴向法线，否则使用表面已有法线。
 glm::vec3 hitNormal(const Surface& surface, const OccupiedVoxelHit& hit)
 {
     if (hit.axis < 0) return surface.normal;
@@ -145,6 +154,7 @@ float surfaceRadiance(const Surface& surface, const WaveBand& wave, std::size_t 
 using voxel::diffuseDirections;
 using voxel::diffuseRotation;
 
+// 按传感器波段顺序构建带单位的影像标签。
 std::vector<std::string> bandNames(const VoxelrtIO& scene)
 {
     std::vector<std::string> names;
@@ -161,6 +171,7 @@ std::vector<std::string> bandNames(const VoxelrtIO& scene)
 
 } // namespace
 
+// 校验平行视角、平坦土壤和传统求解器等 CPU 限制，拒绝不支持的输出和几何配置。
 void validateCpuInput(const FileIO& input, bool experimentalOpaqueObjects)
 {
     const auto& project = *input.m_pVoxelrtXml;
@@ -177,6 +188,7 @@ void validateCpuInput(const FileIO& input, bool experimentalOpaqueObjects)
     require(!background.isDEM && background.type == Type::SOIL,
         "requires a flat soil background");
     for (const auto& entity : project.scenexml.primEntities) {
+        // 默认接受植被，实验开关另允许建筑和由 OBJ 体元化的土壤。
         const auto supported = [&](Type type) {
             return type == Type::VEGETATION || (experimentalOpaqueObjects && (type == Type::BUILDING || (entity.voxelizeFromObj && type == Type::SOIL)));
         };
@@ -206,12 +218,15 @@ struct DiffuseHit {
     static constexpr std::size_t maxStates = 1u << 29;
     std::uint32_t packed = 0;
 
+    // 将状态索引与带符号面编号打包；低三位非零以区别射线逃逸。
     void store(std::size_t state, const OccupiedVoxelHit& hit)
     {
         const unsigned face = 1u + 2u * hit.axis + (hit.normalSign < 0);
         packed = (static_cast<std::uint32_t>(state) << 3u) | face;
     }
+    // 右移三位去掉面编码，恢复命中的表面状态索引。
     std::size_t state() const { return packed >> 3u; }
+    // 对已命中记录解码低三位，恢复带符号的单位轴向法线。
     glm::vec3 normal() const
     {
         const unsigned face = (packed & 7u) - 1u;
@@ -237,7 +252,8 @@ struct CpuTransport {
     float integrate(glm::vec3 origin, glm::vec3 direction, glm::vec3 view, int ignored, int order,
                     const std::vector<float>& field, float weight, std::vector<float>& sum) const;
 
-    void solve(const VoxelrtIO& scene, const LightSet& source, int progress, int span);
+    void prepareSolar(const LightSet& source, int progress);
+    void solveDiffuse(const VoxelrtIO& scene, int progress, int span);
     void observe(FileIO& input, std::shared_ptr<VoxelrtIO>& scene, Geometry& geometry, const Angle& angle) const;
 };
 
@@ -265,6 +281,7 @@ void validateCpuMaterials(const VoxelrtIO& scene)
     }
 }
 
+// 准备材质和体元状态，协调 CPU 传输与各视角的观测输出。
 void runCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelrtIO>& scene, Geometry& geometry, int threads)
 {
     const auto& voxels = scene->m_voxelio->voxellinks;
@@ -319,6 +336,7 @@ void runCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelrtIO>& sce
     const auto& spectralRows = scene->voxelSpectralRows;
     const auto& voxelTemperatures = scene->voxelTemperatures;
     using VariantKey = std::tuple<std::size_t, int, float, float>;  // 网格、光谱行、向阳温度、背阴温度
+    // 为光谱或温度覆盖构造变体键；没有覆盖时直接使用网格默认材质。
     const auto variantKey = [&](std::size_t cell, std::size_t meshId, VariantKey& key) {
         const int row = cell < spectralRows.size() ? spectralRows[cell] : -1;
         const float sunlitOverride = 2 * cell + 1 < voxelTemperatures.size() ? voxelTemperatures[2 * cell] : -1.0f;
@@ -345,6 +363,7 @@ void runCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelrtIO>& sce
             next += bandCount;
         }
     }
+    // 按变体偏移或默认网格行返回该表面的连续波段数据。
     const auto materialOf = [&](std::size_t cell, std::size_t meshId) -> const SurfaceBand* {
         VariantKey key;
         if (variantKey(cell, meshId, key)) return variantMaterials.data() + variantOffset.at(key);
@@ -407,36 +426,45 @@ void runCpuScene(std::shared_ptr<FileIO>& input, std::shared_ptr<VoxelrtIO>& sce
     CpuTransport transport{*grid, rays, voxels, surfaces, bands, threads, {}, {}, {}, 0.0f, vegetation};
     const auto& source = scene->light;
     std::size_t completed = 0;
-    for (const auto& [angles, views] : groups) {
-        const auto sun = geometry.createLight(angles.first, angles.second, source.direct, source.diffuse,
-            source.solarTemperature, source.skyTemperature, source.Rin);
+    for (const auto& group : groups) {
+        const auto& angles = group.first;
+        const auto& views = group.second;
+        const auto sun = transportLight(geometry.createLight(angles.first, angles.second, source.direct, source.diffuse,
+            source.solarTemperature, source.skyTemperature, source.Rin));
         const int start = static_cast<int>(15 + 84 * completed / scene->angles.size());
         const int span = static_cast<int>(55 * views.size() / scene->angles.size());
         // 热红外在辐亮度域叠加太阳反射。中波红外谱形、直散比例和晴空标度与 GPU 共源。
-        for (auto& band : bands) {
-            const auto solar = optics::voxelRtThermalSolar(band.wavelength, sun.direct, sun.diffuse, sun.direction, sun.Rin);
-            band.sky = band.thermal ? atmospherePlanckRadiance(band.wavelength, sun.skyTemperature) + solar.y : sun.diffuse;
-            band.beam = band.thermal ? solar.x : sun.direct;
-        }
-        transport.solve(*scene, sun, start, span);
+        const auto prepare = [&] {
+            physical_flow::forBands(bands.size(), [&](std::size_t index) {
+                auto& band = bands[index];
+                const auto solar = optics::voxelRtThermalSolar(band.wavelength, sun.direct, sun.diffuse, sun.direction, sun.Rin);
+                band.sky = band.thermal ? atmospherePlanckRadiance(band.wavelength, sun.skyTemperature) + solar.y : sun.diffuse;
+                band.beam = band.thermal ? solar.x : sun.direct;
+            });
+            transport.prepareSolar(sun, start);
+        };
         // CameraManip and FileIO are stateful. Only the independent voxel and
         // pixel ranges run concurrently; one image at a time bounds memory.
-        const auto groupEnd = completed + views.size();
-        for (const auto view : views) {
-            const auto& angle = scene->angles[view];
-            std::cout << "OBSERVATION\tvza_" << angle.vza << " vaa_" << angle.vaa
-                      << " sza_" << angle.sza << " saa_" << angle.saa << std::endl;
-            transport.observe(*input, scene, geometry, angle);
-            ++completed;
-            std::cout << "PROGRESS\t" << (15 + (84 * completed + 55 * (groupEnd - completed)) / scene->angles.size())
-                      << "\tVoxelRT CPU view " << completed << '/' << scene->angles.size() << std::endl;
-        }
+        const auto observe = [&] {
+            const auto groupEnd = completed + views.size();
+            for (const auto view : views) {
+                const auto& angle = scene->angles[view];
+                std::cout << "OBSERVATION\tvza_" << angle.vza << " vaa_" << angle.vaa
+                          << " sza_" << angle.sza << " saa_" << angle.saa << std::endl;
+                transport.observe(*input, scene, geometry, angle);
+                ++completed;
+                std::cout << "PROGRESS\t" << (15 + (84 * completed + 55 * (groupEnd - completed)) / scene->angles.size())
+                          << "\tVoxelRT CPU view " << completed << '/' << scene->angles.size() << std::endl;
+            }
+        };
+        physical_flow::runTransfer(prepare, [&] { transport.solveDiffuse(*scene, start, span); }, observe);
     }
     std::cout << "PROGRESS\t100\tVoxelRT CPU complete" << std::endl;
 }
 
 namespace {
 
+// 在给定线段上计算植被透过率，使用当前场景的体元格长。
 float CpuTransport::transmission(glm::vec3 start, glm::vec3 end) const
 {
     return voxel::transmission(grid, surfaces, rays.scene.stepsize_surface, start, end);
@@ -450,6 +478,7 @@ float CpuTransport::integrate(glm::vec3 origin, glm::vec3 direction, glm::vec3 v
     const bool image = order == 0;
     const size_t count = bands.size();
     float gap = 1.0f, density = 1, gs = 0.5f, gv = 0.5f, size = 0.2f;
+    // 合成太阳与视线的联合透过率；实体命中时不超过两条路径各自的透过率。
     const auto hotspot = [&](float solar, bool solid) {
         if (gap < 0.0001f || solar < 0.0001f) return 0.0f;
         const float ls = -std::log(solar) / gs / density, lv = -std::log(gap) / gv / density;
@@ -519,10 +548,9 @@ float CpuTransport::integrate(glm::vec3 origin, glm::vec3 direction, glm::vec3 v
     return 1.0f;
 }
 
-void CpuTransport::solve(const VoxelrtIO& scene, const LightSet& source, int progress, int span)
+// 与 GPU gap 同阶段：同一太阳方向的所有波段和视角共用可见度。
+void CpuTransport::prepareSolar(const LightSet& source, int progress)
 {
-    const auto bandCount = bands.size();
-    const auto fieldSize = surfaces.size() * bandCount;
     sun.assign(surfaces.size(), 0.0f);
     light = glm::normalize(source.direction);
     reference = (light.y >= minSolarCosine ? source.direct * light.y : 0.0f) + source.diffuse;
@@ -532,6 +560,7 @@ void CpuTransport::solve(const VoxelrtIO& scene, const LightSet& source, int pro
             const auto& voxel = voxels[cell];
             if (!voxel.isValid || light.y < minSolarCosine) continue;
             const auto& surface = surfaces[cell];
+            // 向太阳追踪遮挡；实体遮挡时返回零，否则保留沿途冠层透过率。
             const auto visible = [&](glm::vec3 origin) {
                 if (!vegetation) return rays.trace(origin, light, 0.01f) ? 0.0f : 1.0f;
                 float gap = 1.0f;
@@ -562,7 +591,13 @@ void CpuTransport::solve(const VoxelrtIO& scene, const LightSet& source, int pro
             }
         }
     });
+}
 
+// 按碰撞阶次更新并保留供成像读取的环境场，所有波段共用射线路径。
+void CpuTransport::solveDiffuse(const VoxelrtIO& scene, int progress, int span)
+{
+    const auto bandCount = bands.size();
+    const auto fieldSize = surfaces.size() * bandCount;
     const auto directions = diffuseDirections();
     const bool rotate = (scene.voxelFlags & voxelflags::kDirRot) != 0;
     environment.assign(fieldSize, 0.0f);
@@ -685,6 +720,7 @@ void CpuTransport::solve(const VoxelrtIO& scene, const LightSet& source, int pro
     environment.swap(previous);
 }
 
+// 在既有辐射场上按视角采样，归集波段信号并生成观测产品。
 void CpuTransport::observe(FileIO& input, std::shared_ptr<VoxelrtIO>& scene, Geometry& geometry, const Angle& angle) const
 {
     // Geometry::updateAngle uploads Vulkan buffers; the configured parallel
@@ -707,6 +743,7 @@ void CpuTransport::observe(FileIO& input, std::shared_ptr<VoxelrtIO>& scene, Geo
             const auto u = pixel % width, v = pixel / width;
             std::fill(samples.begin(), samples.end(), 0.0f);
             float covered = 0;
+            // 将像元内偏移转换为相机射线，按命中材质累加各波段信号。
             const auto traceSample = [&](float du, float dv) {
                 const float x = (static_cast<float>(u) + du) / width * 2.0f - 1.0f;
                 const float y = (static_cast<float>(v) + dv) / height * 2.0f - 1.0f;

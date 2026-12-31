@@ -18,7 +18,9 @@ namespace facetrt_model {
 // 类：Pipeline —— 阶段式生命周期中的“管线”阶段（仅维护 FacetrtIO::pipelineReady）。
 class Pipeline {
 public:
+    // 复查描述符状态和目录字符串，不加载着色器。
     bool createPipeline(std::shared_ptr<FacetrtIO>& modelio);
+    // 仅复位 pipelineReady，保留目录设置。
     void destroy(std::shared_ptr<FacetrtIO>& modelio);
 };
 

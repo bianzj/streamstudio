@@ -49,19 +49,25 @@ public:
     // 2026-12-09 方法选项（决定 #4）：longwaveFallback 非空（运行配置 temperature.energy.longwaveFallback 写了）时覆盖元数据的
     // variables.longwaveDown.fallback（applyLongwaveFallback）；空串 = 元数据旧键或缺省 prata。
     void open(const std::filesystem::path& index, const ForcingMetadata* metadata = nullptr, const std::string& longwaveFallback = "");
+    // 借用当前数据包解析后的强迫元数据。
     const ForcingMetadata& metadata() const override { return meta_; }
     // False for the identity ERA5 / ERA5-Land layout, which is read exactly as before the metadata layer existed.
     bool standardised() const override { return generic_; }
+    // 将元数据中的气温递减率由 K/km 换算为 K/m。
     double lapseRate() const override { return meta_.lapseRateKPerKm / 1000.0; }
+    // 返回加载窗口的行列乘积，用作逐帧格点步长。
     size_t cellCount() const override { return static_cast<size_t>(rows_) * static_cast<size_t>(columns_); }
+    // 取得索引记录的年份，不从当前加载窗口推算。
     int year() const override { return year_; }
     // Every required variable has all hours of year().
     bool fullYear() const override { return fullYear_; }
     // True when every timed variable in `variables` has each hour of [firstHour, lastHour]; otherwise `gap`
     // names the first variable and hour that are missing.
     bool covers(const std::vector<std::string>& variables, int64_t firstHour, int64_t lastHour, std::string& gap) const override;
+    // 标记 ERA5-Land 产品，供累积通量等差异化处理使用。
     bool landProduct() const { return land_; }
     int64_t leadHours() const override;
+    // 返回数据包的产品标识，不复制索引字符串。
     const std::string& product() const override { return product_; }
     bool available(const std::string& variable) const override;
     // Loads [firstHour, lastHour] (hours since 1970-01-01 UTC); hours outside the pack reuse the nearest one.
@@ -72,10 +78,15 @@ public:
     float at(const std::string& variable, int64_t hour, const Weights& weights) const override;
     // Mean downward flux (W m-2) over the hour ending at `hour`, de-accumulating ERA5-Land.
     float hourlyFlux(const std::string& variable, int64_t hour, const Weights& weights) const override;
+    // 检查变量是否已读入内存，区别于仅在索引中可用。
     bool loaded(const std::string& variable) const override { return data_.count(variable) > 0; }
+    // 返回已加载时间窗口的起始整点小时。
     int64_t firstHour() const override { return firstHour_; }
+    // 返回已加载时间窗口的末尾整点小时。
     int64_t lastHour() const override { return lastHour_; }
+    // 读取当前强迫源累积的说明信息，保留原顺序。
     const std::vector<std::string>& notes() const override { return notes_; }
+    // 取得标准化过程的告警、换算和剔除计数。
     const ForcingReport& report() const override { return report_; }
 
 private:

@@ -81,12 +81,14 @@ TERRAIN = np.array([
 ])
 
 
+# 在强迫数据测试内启用双精度。
 @pytest.fixture(autouse=True)
 def double_precision():
     with jax.experimental.enable_x64():
         yield
 
 
+# 构建原生短波及地形剖面参照。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     shader = ENGINE / "voxeleb/shader/fluid_coupling.glsl"
@@ -98,6 +100,7 @@ def native(tmp_path_factory):
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-I", str(ENGINE / "shared/physics"),
                     str(source), "-o", str(binary)], check=True)
 
+    # 逐行解析原生强迫输出，保留样本轴。
     def calculate(kind, points):
         data = "".join(" ".join(format(v, ".17g") for v in row) + "\n" for row in points)
         result = subprocess.run([str(binary), kind], input=data, text=True, capture_output=True, check=True)
@@ -106,6 +109,7 @@ def native(tmp_path_factory):
     return calculate
 
 
+# 按指定模式打包短波拆分结果。
 def _shortwave(row, erbs):
     total, zenith, day, fixed, direct, diffuse = row
     result = shortwave_split(total, zenith, day, mode=" ErBs " if erbs else "fixed",
@@ -114,6 +118,7 @@ def _shortwave(row, erbs):
     return jnp.stack(result)
 
 
+# 将地形剖面各项整理为同序向量。
 def _terrain(row, enabled, soil, shader):
     temperature, pressure, height, vapor, saturation, ground, lapse, reference, scale, co2 = row
     params = histream_terrain_parameters()._replace(air_enabled=enabled, soil_enabled=soil,
@@ -123,6 +128,7 @@ def _terrain(row, enabled, soil, shader):
                                      soil_saturation=saturation, ground_height=ground, shader=shader, variant="hs"))
 
 
+# 核对不同短波拆分模式的原生结果。
 @pytest.mark.parametrize("mode", [False, True], ids=["fixed", "erbs"])
 def test_shortwave_reference_native_modes(native, mode):
     cases = SPLIT[SPLIT[:, 0] == mode]
@@ -132,6 +138,7 @@ def test_shortwave_reference_native_modes(native, mode):
     print(f"shortwave mode {mode} max native output difference {np.max(np.abs(result-expected)):.3e}")
 
 
+# 对照当前原生头文件的地形修正。
 def test_terrain_fields_match_current_native_header(native):
     actual = np.stack([
         jax.jit(lambda values: _terrain(values, bool(air), bool(soil), bool(shader)))(row)
@@ -142,6 +149,7 @@ def test_terrain_fields_match_current_native_header(native):
     print(f"terrain max native output differences {np.max(np.abs(actual-expected), axis=0)}")
 
 
+# 在光滑分支内比较前后向导数与差分。
 def _smooth_gradient(fn, point):
     step = 1e-5 * np.maximum(np.abs(point), .01)
     offsets = np.diag(step)
@@ -153,11 +161,13 @@ def _smooth_gradient(fn, point):
         print(f"{ad.__name__} max absolute AD-FD {np.max(np.abs(calculated-centered)):.3e}")
 
 
+# 固定模式下直散比例的导数仅依赖配置值。
 def test_fixed_mode_gradient_uses_only_configured_fraction():
     point = np.array([500., 44., 131., .4, 250., 250.])
     _smooth_gradient(lambda row: _shortwave(row, False)[:2], point)
 
 
+# 逐段验证短波拆分公式的局部导数。
 @pytest.mark.parametrize("index", [2, 5, 6, 8])
 def test_shortwave_gradients_inside_each_smooth_branch(index):
     row = SPLIT[index, 1:]
@@ -167,6 +177,7 @@ def test_shortwave_gradients_inside_each_smooth_branch(index):
     _smooth_gradient(lambda x: _shortwave(jnp.asarray(row).at[indices].set(x), True)[:2], row[indices])
 
 
+# 按空气和土壤选项检查激活分支的导数。
 @pytest.mark.parametrize("index", [0, 1, 3, 4])
 def test_prescribed_terrain_gradients_by_active_branch(index):
     air, soil, shader, *row = TERRAIN[index]
@@ -174,11 +185,13 @@ def test_prescribed_terrain_gradients_by_active_branch(index):
     _smooth_gradient(lambda values: _terrain(values, bool(air), bool(soil), bool(shader)), point)
 
 
+# 核查水汽标高下限附近的梯度处理。
 def test_shader_vapor_scale_height_floor_gradient():
     # Use the vapor output directly. Kelvin subtraction at sub-millimeter
     # heights cannot resolve all temperature entries with this FD step.
     point = jnp.asarray(TERRAIN[2, 3:])
     coordinates = jnp.array([2, 3, 7, 8])
+    # 只提取受扰动坐标影响的水汽压分量。
     def vapor(values):
         return _terrain(point.at[coordinates].set(values), True, True, True)[2:3]
     _smooth_gradient(vapor, np.asarray(point[coordinates]))

@@ -21,6 +21,7 @@ from streamjax.solve.time_march import SpinupSchedule
 ASSETS = Path(__file__).resolve().parents[4] / "models/engine/resources"
 REFERENCE = Path(__file__).with_name("pixel_eb_reference_par_boundary.json")
 
+# 从参照工程构造观测算子、地表参数和设置。
 def setup(ref):
     utc = datetime(2019, 8, 15, 2, 30, tzinfo=timezone.utc)
     ts = utc.timestamp()
@@ -45,6 +46,7 @@ def setup(ref):
                                initial_air_temperature=ta, bin_width=50, soil_optics=optics, settings=settings)
     return operator, surface, settings
 
+# 核对单次过境的背景预测与能量分析。
 def test_native_eb_analysis(record_property):
     ref = json.loads(REFERENCE.read_text())
     with enable_x64():
@@ -61,6 +63,7 @@ def test_native_eb_analysis(record_property):
         np.testing.assert_allclose(fit.cost, ref["analysis_qa"][8], atol=.008, rtol=0)
         record_property("max_abs_analysis_temperature_K",
                         float(np.max(abs(np.asarray(result.temperature)-ref["analysis_components"]))))
+# 从工程入口核查分析后的栅格通量。
 @pytest.mark.parametrize("surface_case", ("crop", "snow_water", "joint"))
 def test_native_eb_project_analysis(tmp_path, surface_case, monkeypatch):
     rasterio = pytest.importorskip("rasterio")
@@ -101,6 +104,7 @@ def test_native_eb_project_analysis(tmp_path, surface_case, monkeypatch):
         config["assimilation"].update(joint=True, optical="reflectance.tif", adoptRejectBits=0)
         # Keep the actual project, observation screening, MAP solve and GeoTIFF writer in this test.
         # The crop cases above exercise the full trajectory against the native energy balance.
+        # 用控制量构造已收敛的模拟状态，单独检查联合分析的外围流程。
         def state(control):
             moisture, vcmax, lai = control
             yes, no = jnp.asarray([True]), jnp.asarray([False])
@@ -129,6 +133,7 @@ def test_native_eb_project_analysis(tmp_path, surface_case, monkeypatch):
                                      water_temperature=ref["snow_water"]["components"][1] if snow else None)
     with enable_x64():
         paths = run_stream_project(project, prepared_forcing=prepared, batch_size=1)
+    # 读取指定栅格的所有波段并展平。
     def values(key):
         with rasterio.open(paths[key]) as ds:
             return ds.read().reshape(-1)

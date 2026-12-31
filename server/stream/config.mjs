@@ -26,7 +26,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isUnifiedProject } from '../../src/renderer/src/project-unified.js'
 import { DEFAULT_MAX_UNCONVERGED_FRACTION, isMaxUnconvergedFraction } from '../../src/renderer/src/energy-convergence.js'
-import { LSCT_DEFAULTS, METHOD_OPTIONS, clampAtmosphereValue } from '../../src/renderer/src/param-defaults.js'  // 2026-12-08 参数统一：反演缺省与界面同源；2026-12-15 大气范围同源
+import { LSCT_DEFAULTS, METHOD_OPTIONS, clampAtmosphereValue, soilVolumeFraction } from '../../src/renderer/src/param-defaults.js'
 // 2026-12-09 方法选项（决定 #1–#14）：temperature.energy / surface.urban[] 旧键与旧取值的别名转换（与界面同源）。
 import { streamEnergyMethods, streamUrbanMethods } from '../../src/renderer/src/method-options.js'
 import { createForcingRules, looksLikeMetadataPath } from './forcing.mjs'
@@ -95,7 +95,7 @@ export const ENERGY_KEYS = ['scheme', 'soilHeatMethod', 'temperatureMethod', 'di
   'soilResistance', 'stomatalG0', 'minWindSpeed', 'maxAerodynamicResistance', 'referenceHeight', 'heatRoughnessKb',
   'soilEmissivity', 'soilEmissivityWet', 'soilEmissivityModel', 'soilEmissivityK', 'surfaceTemperatureNormalisation',
   'leafEmissivity', 'soilConductivity', 'soilVolumetricCapacity', 'soilThermal', 'soilHeatFraction', 'spectralBinNm',
-  'maxIterations', 'maxUnconvergedFraction',
+  'maxIterations', 'maxUnconvergedFraction', 'outputEcoFluxes',
   'leafWaterStress', 'stressWiltingWetness', 'stressCriticalWetness',
   // 2026-12-09 方法选项（决定 #1–#13）：统一的方法键（soilThermal、soilResistance.method、diffuseFraction = −1 为旧别名，
   //   读入时由 streamEnergyMethods 转换；写给引擎只用新键）。deepSoilTemperature（K）为 soilBottomBoundary = fixedTemperature 的给定值。
@@ -123,15 +123,19 @@ export function soilResistanceOverride(energy) {
     ...(value !== undefined ? { soilResistance: { value } } : {})
   }
 }
+// 区分数值输入和空白等非数值字段。
 const isNumeric = (value) => typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')
+// 在任务排队前验证能量参数类型、方法和约束。
 export function validateEnergy(energy) {
   if (!energy || typeof energy !== 'object') return
+  // 只校验已提供的能量字段，错误附带具体参数名。
   const check = (key, ok, message) => {
     const value = energy[key]
     if (value === undefined || value === null || String(value).trim() === '') return
     // true / [] / {} would turn into 1 / 0 / NaN through Number(); only real numbers (or numeric text) count.
     if (!isNumeric(value) || !Number.isFinite(Number(value)) || !ok(Number(value))) throw new Error(`${key}：${message}`)
   }
+  // 限制枚举字段为支持的方法选项。
   const choice = (key, allowed) => {
     if (energy[key] !== undefined && energy[key] !== null && energy[key] !== '' && !allowed.includes(energy[key]))
       throw new Error(`${key} 须为 ${allowed.join('、')} 之一`)
@@ -151,10 +155,16 @@ export function validateEnergy(energy) {
     'leafStressTarget']) {
     choice(key, METHOD_OPTIONS[key].values)
   }
-  if (energy.stabilityCorrection !== undefined && energy.stabilityCorrection !== null && energy.stabilityCorrection !== '' && typeof energy.stabilityCorrection !== 'boolean')
-    throw new Error('stabilityCorrection 须为 true 或 false')
+  for (const key of ['stabilityCorrection', 'outputEcoFluxes']) {
+    if (energy[key] !== undefined && energy[key] !== null && energy[key] !== '' && typeof energy[key] !== 'boolean')
+      throw new Error(`${key} 须为 true 或 false`)
+  }
   check('deepSoilTemperature', (v) => v > 200 && v < 350, '须在 200–350 K 之间（固定深层温度下边界）')
   check('soilEmissivityK', (v) => v > 0, '须大于 0')
+  check('soilEmissivity', (v) => v > 0 && v <= 1, '须在 (0, 1] 之间')
+  // 原生以 0.955 校验未给全局干端时的湿端下限；不据此覆盖地类表或逐像元干端。
+  check('soilEmissivityWet', (v) => v < 0 || (v >= (hasNumber(energy.soilEmissivity) ? Number(energy.soilEmissivity) : 0.955) && v <= 1),
+    '须不小于 soilEmissivity（缺省 0.955）且不大于 1，负数表示使用内置增量')
   check('soilHeatFraction', (v) => v >= 0 && v <= 1, '须在 0 与 1 之间')
   check('leafEmissivity', (v) => v > 0 && v <= 1, '须在 (0, 1] 之间')
   check('stomatalG0', (v) => v > 0, '须大于 0')
@@ -164,10 +174,10 @@ export function validateEnergy(energy) {
   check('soilVolumetricCapacity', (v) => v > 0, '须大于 0')
   choice('soilThermal', ['moisture', 'constant'])  // 默认在前（2026-12-06）
   choice('leafWaterStress', ['moisture', 'constant'])
-  check('stressWiltingWetness', (v) => v >= 0 && v < (hasNumber(energy.stressCriticalWetness) ? Number(energy.stressCriticalWetness) : 0.6),
-    '须在 0 与 stressCriticalWetness（缺省 0.6）之间')
-  check('stressCriticalWetness', (v) => v <= 1 && v > (hasNumber(energy.stressWiltingWetness) ? Number(energy.stressWiltingWetness) : 0.2),
-    '须大于 stressWiltingWetness（缺省 0.2）且不大于 1')
+  check('stressWiltingWetness', (v) => v >= 0 && v + 1e-6 < (hasNumber(energy.stressCriticalWetness) ? Number(energy.stressCriticalWetness) : 0.6),
+    '须不小于 0 且比 stressCriticalWetness（缺省 0.6）低超过 1e-6')
+  check('stressCriticalWetness', (v) => v <= 1 && v > (hasNumber(energy.stressWiltingWetness) ? Number(energy.stressWiltingWetness) : 0.2) + 1e-6,
+    '须比 stressWiltingWetness（缺省 0.2）高超过 1e-6 且不大于 1')
 }
 // Fields of temperature.energy that are not known to the engine mapping; they are ignored (never an error, so old
 // projects keep running) and reported back to the user as warnings.
@@ -299,6 +309,7 @@ export function mapStreamScenePaths(scene, convert) {
 // 2026-12-15：projectAssetPath 由 server.mjs 注入（资源路径解析规则只此一份）。
 export function createProjectStore({ normalizeHostPath, windowsPath, forcingDirectories = () => [], projectAssetPath = null }) {
   const forcingRules = createForcingRules({ normalizeHostPath, windowsPath })
+  // 按 UTF-8 解析工程 JSON 并处理文件头标记。
   const readDocument = (path) => {
     try { return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) } catch { return null }
   }
@@ -424,6 +435,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     if (list.length > maxCount) throw new Error(`${label}波段不能超过 ${maxCount} 个`)
     return list.map((item, index) => {
       const name = String(item?.name || `B${index + 1}`).replace(/[,{}\r\n]/g, ' ').trim().slice(0, 40) || `B${index + 1}`
+      // 识别仅含空白的字符串。
       const blank = (value) => typeof value === 'string' && value.trim() === ''
       const center = blank(item?.center) ? NaN : Number(item?.center)
       const fwhm = blank(item?.fwhm) ? NaN : Number(item?.fwhm ?? 0)
@@ -440,6 +452,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
 
   // 作用：校验光学波段的光谱响应曲线 srf，返回原样结构（数值转为 Number）。
   function validSrf(srf, name) {
+    // 把当前光学波段名附到光谱响应曲线错误中。
     const problem = (text) => new Error(`光学波段 ${name} 的光谱响应曲线 srf ${text}`)
     let pairs
     if (Array.isArray(srf)) {
@@ -451,6 +464,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       if (srf.wavelengths.length !== srf.weights.length) throw problem('的 wavelengths 与 weights 长度须相同')
       pairs = srf.wavelengths.map((wavelength, index) => [wavelength, srf.weights[index]])
     } else throw problem('须为 [[波长nm, 权重], ...] 或 {wavelengths, weights}')
+    // 区分有效数值与会被隐式转换成零的空值。
     const numeric = (value) => (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value))
     if (pairs.length < 2) throw problem('至少需要 2 个点')
     if (!pairs.every(([wavelength, weight]) => numeric(wavelength) && numeric(weight))) throw problem('含非数值或非有限值')
@@ -478,6 +492,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     const list = Array.isArray(source.observations) ? source.observations : []
     if (!list.length) throw new Error('反演至少需要一个热红外观测')
     if (list.length > 32) throw new Error('反演观测不能超过 32 个')
+    // 为缺省值提供回退，并校验给定数值的范围。
     const range = (value, fallback, low, high, label) => {
       const number = hasNumber(value) ? Number(value) : fallback
       if (!(number >= low && number <= high)) throw new Error(`${label}须在 ${low}–${high} 之间`)
@@ -524,6 +539,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     return ['brightness', 'lst', 'components'].includes(source.observation) ? source.observation : 'brightness'
   }
 
+  // 确定同化观测所处的辐射层级。
   function assimilationObservationLevel(source, observation) {
     const expectedLevel = observation === 'brightness' ? 'canopy' : 'surface'
     if (source.observationLevel !== undefined && source.observationLevel !== expectedLevel)
@@ -608,6 +624,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     if (config.waterVapour.value < 0) throw new Error('柱水汽须为非负值，单位 cm')
     if (config.vza.value !== undefined && !(config.vza.value >= 0 && config.vza.value < 90))
       throw new Error('观测天顶角须在 [0, 90)°')
+    // 解析发射率常量或栅格并执行物理约束。
     const emissivity = (source, label) => {
       const field = inputField(source, label, { required: true })
       if (field.value !== undefined && !(field.value > 0 && field.value <= 1))
@@ -640,15 +657,20 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     const warnings = []
     if (!input || typeof input !== 'object') return { scene: input, warnings }
     const scene = structuredClone(input)
+    // 收集可降级的配置问题，保留后续检查。
     const warn = (text) => warnings.push(text)
+    // 同时识别缺字段、空值和空白文本。
     const blank = (value) => value === undefined || value === null || String(value).trim() === ''
+    // 尝试解析输入引用，失败时按不可用处理。
     const usable = (value) => {
       const text = String(value ?? '').trim()
       try { return Boolean(text) && isAbsolute(text) && existsSync(resolve(text)) && statSync(resolve(text)).isFile() } catch { return false }
     }
+    // 检查输入是否给出了文件或常量。
     const present = (field) => Boolean(field) && (!blank(field.file) || !blank(field.value))
 
     // 1) temperature.energy：引擎会拒绝的取值 → 忽略该项，使用缺省值
+    if (scene.temperature?.energy === null) delete scene.temperature.energy
     // 2026-12-09 方法选项：先把旧键 / 旧取值按别名转换为统一方法键（无效取值回退推荐值并登记 warning；kB⁻¹ 超过 25 夹到 25）。
     if (scene.temperature?.energy && typeof scene.temperature.energy === 'object' && !Array.isArray(scene.temperature.energy))
       scene.temperature.energy = streamEnergyMethods(scene.temperature.energy, warn)
@@ -656,10 +678,17 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     if (energy && typeof energy === 'object' && !Array.isArray(energy)) {
       const stressPairKeys = ['stressWiltingWetness', 'stressCriticalWetness']
       for (const key of ENERGY_KEYS) {
-        if (!(key in energy) || stressPairKeys.includes(key)) continue
+        if (!(key in energy) || stressPairKeys.includes(key) || key === 'soilEmissivityWet') continue
         try { validateEnergy({ [key]: energy[key] }) } catch (error) {
           warn(`temperature.energy.${error.message}，已忽略并使用缺省值`)
           delete energy[key]
+        }
+      }
+      // 在干端校验后再按实际干端检查湿端；湿端无效时保留有效的干端覆盖。
+      if ('soilEmissivityWet' in energy) {
+        try { validateEnergy({ soilEmissivity: energy.soilEmissivity, soilEmissivityWet: energy.soilEmissivityWet }) } catch (error) {
+          warn(`temperature.energy.${error.message}，已忽略并使用缺省值`)
+          delete energy.soilEmissivityWet
         }
       }
       // stressWiltingWetness 与 stressCriticalWetness 互为上下界约束，必须成对校验；
@@ -773,6 +802,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       if (!blank(surface.canopyClosure)) warn(`surface.canopyClosure（${JSON.stringify(surface.canopyClosure)}）已取消：冠层闭合只有 standard，该键已忽略`)
       delete surface.canopyClosure
       const closureKeys = []
+      // 识别并处理已淘汰的闭合选项，记录受影响配置。
       const dropClosure = (item, label) => {
         if (!item || typeof item !== 'object' || Array.isArray(item) || !('closure' in item)) return
         closureKeys.push(label)
@@ -802,6 +832,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       }
       if (RETIRED_TERRAIN_MODES.includes(legacyMode)) {
         const label = legacyMode === 'hill' ? '山包' : '山脊'
+        // 将有限数字转换为统一的常量字段结构。
         const fieldOf = (value) => (typeof value === 'number' && Number.isFinite(value) ? { value }
           : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value)) ? { value: Number(value) } : value)
         const problems = []
@@ -860,6 +891,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     return { scene, warnings }
   }
 
+  // 校验并转换影像工作台输入，注入本次输出和资源目录。
   function buildEngineConfig(input, { outputDir, dataDir }) {
     const scene = sanitizeScene(migrateScene(input)).scene
     if (!scene) throw new Error('缺少影像模拟配置')
@@ -879,8 +911,10 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       }
     }
     // 步骤 2：确定启用哪些模拟。光学、热红外、反演、同化至少启用一个；反演与同化互斥
-    // （同化时 inversionTarget 一律为 none）。波段范围：光学 400–2400 nm，热红外 3–20 μm。
+    // （同化时 inversionTarget 一律为 none）。波段范围：光学 400–2500 nm，热红外 3–20 μm。
     const target = scene.inversion?.target
+    // 与原生解析保持一致，不能将未实现的联合反演悄悄降级成正演。
+    if (target === 'biochem') throw new Error('inversion.target = biochem：当前引擎不支持联合生化反演。单参数光学反演请明确选择 lai 或 cab。')
     const laiRetrieval = target === 'lai'
     const opticalRetrieval = laiRetrieval || target === 'cab'
     const opticalEnabled = opticalRetrieval || Boolean(scene.optical?.enabled)
@@ -982,8 +1016,8 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
     if (opticalEnabled && !opticalBands.length) throw new Error('请至少添加一个光学波段')
     if (thermalEnabled && !thermalBands.length) throw new Error('请至少添加一个热红外波段')
 
-    // 步骤 3：地表输入。类型栅格与 LAI 必填；EB 且土壤水分来源不是 'user' 时不要求土壤水分栅格
-    // （由气象强迫提供，待核对）；DEM 可选；纬度/经度仅在 locationSource 为 'input' 时必填，
+    // 步骤 3：类型栅格必填；反演 LAI 时跳过 LAI，否则必填。EB 仅在来源为 'user' 时读取并要求土壤水分，
+    // RT 的土壤水分可选。DEM 可选；纬度/经度仅在 locationSource 为 'input' 时必填，
     // 否则引擎由地表类型栅格的地理参考换算（见 README）。
     const surfaceInput = scene.surface || {}
     const temperatureInput = scene.temperature || {}
@@ -1000,12 +1034,32 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       // EB + source=user means the raster is the actual driver; do not let the
       // engine silently fall back to 0.25 when it is missing.
       const requiredForField = key === 'soilMoisture' && mode === 'eb' && temperatureInput.soilMoisture?.source === 'user' ? true : required
-      const field = inputField(surfaceInput[key], label, { required: requiredForField })
+      const raw = surfaceInput[key]
+      const source = key === 'soilMoisture' && isNumeric(raw) ? { value: raw } : raw
+      if (key === 'soilMoisture' && source != null && typeof source !== 'object' && String(source).trim()) {
+        throw new Error('surface.soilMoisture 须为 0..1 m³/m³ 的常数或栅格字段')
+      }
+      const field = inputField(source, label, { required: requiredForField })
+      if (key === 'soilMoisture' && field?.value !== undefined) soilVolumeFraction(source.value, undefined, 'surface.soilMoisture')
       if (field) surface[key] = field
     }
     // 2026-12-08：逐像元植被参数（可选，常数或栅格；NaN 像元由引擎按地类参数）。
     for (const [key, label] of VEGETATION_FIELDS) {
       const field = inputField(surfaceInput[key], label)
+      if (field) surface[key] = field
+    }
+    // 逐像元干土属性均为无量纲比例，不与全局发射率或 BSM 亮度合并。栅格由引擎逐像元判定。
+    for (const [key, label, valid, range] of [
+      ['soilEmissivity', '土壤干端发射率', (v) => v > 0.8 && v <= 1, '(0.8, 1]'],
+      ['soilAlbedo', '干土短波反照率', (v) => v >= 0.02 && v <= 0.8, '[0.02, 0.8]']
+    ]) {
+      const raw = surfaceInput[key]
+      if (raw === undefined || raw === null || (typeof raw === 'string' && !raw.trim())) continue
+      const source = isNumeric(raw) ? { value: raw } : raw
+      if (typeof source !== 'object' || Array.isArray(source)) throw new Error(`surface.${key} 须为常数或栅格字段`)
+      const field = inputField(source, `surface.${key}（${label}）`)
+      if (field?.value !== undefined && (!isNumeric(source.value) || !valid(field.value)))
+        throw new Error(`surface.${key}（${label}）常数须在 ${range} 之间`)
       if (field) surface[key] = field
     }
     if (scene.locationSource === 'input') {
@@ -1040,6 +1094,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
           const number = typeof value === 'string' && value.trim() !== '' ? Number(value) : value
           return typeof number === 'number' && Number.isFinite(number) ? number : null
         }
+        // 从地形配置中提取单个锥体的形状字段。
         const coneShape = (item) => {
           const shape = {}
           if (!item || typeof item !== 'object' || Array.isArray(item)) return shape
@@ -1047,6 +1102,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
             if (item[key] !== undefined) shape[key] = coneNumber(item[key]?.value ?? item[key])
           return shape
         }
+        // 在形状参数之外整理锥群条目的附加数据。
         const coneEntry = (item) => {
           const entry = coneShape(item)
           if (Array.isArray(item?.shapes)) entry.shapes = item.shapes.map(coneShape)
@@ -1142,14 +1198,14 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       soilEmissivityModel: energy.soilEmissivityModel === 'constant' ? 'constant' : 'hapke',
       ...(hasNumber(energy.soilEmissivityK) ? { soilEmissivityK: Number(energy.soilEmissivityK) } : {}),
       surfaceTemperatureNormalisation: energy.surfaceTemperatureNormalisation === 'directional' ? 'directional' : 'retrieval',
-      ...Object.fromEntries(['soilEmissivity', 'soilEmissivityWet'].filter((key) => hasNumber(energy[key])).map((key) => [key, Number(energy[key])])),
+      ...Object.fromEntries(['leafEmissivity', 'soilEmissivity', 'soilEmissivityWet'].filter((key) => hasNumber(energy[key])).map((key) => [key, Number(energy[key])])),
       ...(METHOD_OPTIONS.skyAngularModel.values.includes(energy.skyAngularModel) ? { skyAngularModel: energy.skyAngularModel } : {})
     })
-    // 2026-12-09 方法选项（决定 #1–#4、#6、#7、#11、#12）：EB 的方法键只在工程写了时转给引擎（未写的由引擎缺省 = 推荐值决定），
+    // EB 的方法键只在工程写了时转给引擎（未写的由引擎缺省 = 推荐值决定），
     //   一律用统一新键名；旧键已在 sanitizeScene 中由 streamEnergyMethods 转换。
     const energyMethods = (energy = {}) => ({
       ...(typeof energy.stabilityCorrection === 'boolean' ? { stabilityCorrection: energy.stabilityCorrection } : {}),
-      ...Object.fromEntries(['urbanRoughnessMethod', 'longwaveFallback', 'canopyResistanceNetwork', 'soilBottomBoundary', 'photosynthesisModel', 'diffuseSplit']
+      ...Object.fromEntries(['urbanRoughnessMethod', 'longwaveFallback', 'canopyResistanceNetwork', 'soilBottomBoundary', 'photosynthesisModel', 'diffuseSplit', 'leafStressTarget']
         .filter((key) => METHOD_OPTIONS[key].values.includes(energy[key])).map((key) => [key, energy[key]])),
       ...(energy.photosynthesisModel === 'cb6f' && hasNumber(energy.cb6fVqmaxRatio) ? { cb6fVqmaxRatio: Number(energy.cb6fVqmaxRatio) } : {}),
       ...(energy.soilBottomBoundary === 'fixedTemperature' && hasNumber(energy.deepSoilTemperature) ? { deepSoilTemperature: Number(energy.deepSoilTemperature) } : {}),
@@ -1161,7 +1217,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
 
     // 步骤 5：温度来源。mode='eb'：由逐小时气象强迫做能量平衡，需要气象强迫块、起转节点数
     // （缺省由引擎取 7）与 energy 参数；否则 'rt'：直接给定四组分温度（或 components.tif）。
-    // 两种模式都带 emission（土壤发射率设置），因为引擎在两种模式下都从 temperature.energy 读取。
+    // 两种模式都带 emission（叶片与土壤发射率设置），因为引擎在两种模式下都从 temperature.energy 读取。
     let temperature
     if (mode === 'eb') {
       validateEnergy(temperatureInput.energy)
@@ -1178,7 +1234,8 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
         energy: {
           scheme: 'tirt',
           // Preserve supported overrides; omitted fields keep the native engine's existing defaults.
-          ...Object.fromEntries(['stomatalG0', 'minWindSpeed', 'leafEmissivity',
+          ...(typeof temperatureInput.energy?.outputEcoFluxes === 'boolean' ? { outputEcoFluxes: temperatureInput.energy.outputEcoFluxes } : {}),
+          ...Object.fromEntries(['stomatalG0', 'minWindSpeed',
             'soilConductivity', 'soilVolumetricCapacity', 'soilHeatFraction']
             .filter((key) => hasNumber(temperatureInput.energy?.[key]))
             .map((key) => [key, Number(temperatureInput.energy[key])])),
@@ -1240,6 +1297,8 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       // RT 模式没有短波辐射输入，只接受固定直散比（-1/Erbs 仅 EB 可用）。
       // 之前完全没把 energy.diffuseFraction 传给引擎，工作台的 C5 修复不可达。
       const rtEnergy = emission(temperatureInput.energy)
+      // 原生 RT 只用固定比例；保留显式 Erbs 请求（含旧 -1），由引擎记录降级警告。
+      if (METHOD_OPTIONS.diffuseSplit.values.includes(temperatureInput.energy?.diffuseSplit)) rtEnergy.diffuseSplit = temperatureInput.energy.diffuseSplit
       if (hasNumber(temperatureInput.energy?.diffuseFraction)) {
         const diffuseFraction = Number(temperatureInput.energy.diffuseFraction)
         if (!(diffuseFraction >= 0 && diffuseFraction <= 1)) throw new Error('RT 模式的 diffuseFraction 须为 0–1（-1/Erbs 仅 EB 模式可用）')
@@ -1259,7 +1318,7 @@ export function createProjectStore({ normalizeHostPath, windowsPath, forcingDire
       }
     }
 
-    // 步骤 6：汇总配置。threads 限制在 0–256 的整数（0 的含义由引擎决定，待核对）；
+    // 步骤 6：汇总配置。threads 限制在 0–256 的整数（0 不主动设置 OpenMP 线程数，正的 CLI 参数优先）；
     // overpass 无秒时补 ':00'，保证引擎收到统一格式。
     const opticalSection = {
       enabled: opticalEnabled,

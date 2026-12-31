@@ -29,16 +29,19 @@ const BANDS = 3
 const VALUES_PER_FACET = 9 + 9 * 2 + 2 * BANDS + 4 * BANDS
 const METRIC_KEYS = ['sunlit', 'radiosity', 'lightEnhancement', 'temperature', 'netRadiation', 'sensibleHeat', 'latentHeat', 'storageHeat', 'photovoltaicPower']
 
+// 读取带值选项；选项未出现时才使用传入的默认值。
 const argument = (name, fallback) => {
   const index = process.argv.indexOf('--' + name)
   return index >= 0 ? process.argv[index + 1] : fallback
 }
+// 判断无参数开关是否出现在命令行中，不消费后续参数。
 const flag = (name) => process.argv.includes('--' + name)
 
 // ==========================================================================
 // 子进程：读取并测量
 // ==========================================================================
 
+// 在独立进程执行一次读取或抽样，通过并行采样线程记录同步操作期间的 RSS 峰值。
 async function runChild() {
   const [implementation, operation, path] = process.argv.slice(3)
   const reader = await import(pathToFileURL(implementation).href)
@@ -83,6 +86,7 @@ async function runChild() {
   // 结果数组的字节数与校验和（逐个数值求和，改前改后必须相同）。
   let arrayBytes = 0
   let checksum = 0
+  // 按类型数组的实际字节数或普通数组的双精度估算累计大小，并累加数值作结果校验。
   const add = (values) => {
     if (!values) return
     arrayBytes += ArrayBuffer.isView(values) ? values.byteLength : values.length * 8
@@ -107,6 +111,7 @@ async function runChild() {
 // 数据集生成（流式写盘，生成本身不占大内存）
 // ==========================================================================
 
+// 返回带私有 32 位状态的确定性随机数发生器，保证测试数据可复现。
 function lcg(seed) {
   let state = seed >>> 0
   return () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state / 4294967296 }
@@ -121,12 +126,14 @@ function numberPool() {
   })
 }
 
+// 按目标体积估算面元数量，按字段流式生成 JSON，避免在内存中拼接整个文件。
 function writeJsonDataset(path, megabytes) {
   const pool = numberPool()
   const averageBytes = pool.reduce((sum, text) => sum + text.length + 1, 0) / pool.length
   const facetCount = Math.max(1000, Math.round(megabytes * MB / (VALUES_PER_FACET * averageBytes)))
   const fd = openSync(path, 'w')
   const mask = pool.length - 1
+  // 分批从数字池选取文本写入数组，使用不同偏移区分字段的数据序列。
   const writeArray = (key, count, salt) => {
     writeSync(fd, `"${key}":[`)
     const batch = 1 << 16
@@ -153,6 +160,7 @@ function writeJsonDataset(path, megabytes) {
   return facetCount
 }
 
+// 同时生成二进制数组载荷与描述其偏移、形状的 JSON 清单。
 function writeBinaryDataset(path, megabytes) {
   const facetCount = Math.max(1000, Math.round(megabytes * MB / (VALUES_PER_FACET * 4)))
   const binaryPath = path.replace(/\.json$/i, '.bin')
@@ -163,6 +171,7 @@ function writeBinaryDataset(path, megabytes) {
     iterations: 7, maxDelta: 0.0125, wavelengths: [450, 550, 650]
   }
   let offset = 0
+  // 将数组起点补齐到 16 字节边界，并记录本字段在二进制文件中的布局。
   const writeArray = (key, count, shape) => {
     const padding = (16 - (offset % 16)) % 16
     if (padding) { writeSync(fd, Buffer.alloc(padding)); offset += padding }
@@ -189,10 +198,12 @@ function writeBinaryDataset(path, megabytes) {
   return facetCount
 }
 
+// 检查现有数据集体积，满足目标时复用，否则按指定格式重新生成。
 function ensureDataset(directory, kind, megabytes) {
   const subdirectory = join(directory, kind)
   mkdirSync(subdirectory, { recursive: true })
   const path = join(subdirectory, 'facetrt.json')
+  // 二进制模式把清单和伴随数据文件的字节数一并计入总大小。
   const sizeOf = () => statSync(path).size + (kind === 'binary' ? statSync(path.replace(/\.json$/i, '.bin')).size : 0)
   const stamp = join(subdirectory, 'dataset.json')
   if (existsSync(path) && existsSync(stamp) && JSON.parse(readFileSync(stamp, 'utf8')).megabytes === megabytes) {
@@ -209,6 +220,7 @@ function ensureDataset(directory, kind, megabytes) {
 // 父进程：调度子进程并汇总
 // ==========================================================================
 
+// 用启用显式 GC 的新 Node 进程执行单个测量组合，隔离前一轮内存状态。
 function measure(implementation, operation, path) {
   const run = spawnSync(process.execPath, ['--expose-gc', fileURLToPath(import.meta.url), '--child', implementation, operation, path],
     { encoding: 'utf8', maxBuffer: 16 * MB })
@@ -216,6 +228,7 @@ function measure(implementation, operation, path) {
   try { return JSON.parse(line) } catch { return { error: `子进程失败（退出码 ${run.status}）：${(run.stderr || run.stdout || '').slice(0, 300)}` } }
 }
 
+// 按数据格式、读取方式与实现版本组织测量，汇总峰值和一致性结果。
 async function runParent() {
   const here = fileURLToPath(import.meta.url)
   const directory = argument('dir', join(tmpdir(), 'facet-reader-memory'))
@@ -245,6 +258,7 @@ async function runParent() {
     }
   }
 
+  // 将可用的测量值格式化为固定小数，缺失或非有限值显示为横线。
   const number = (value, digits = 0) => (Number.isFinite(value) ? value.toFixed(digits) : '-')
   console.log('\n结果（MB；额外峰值 = 采样到的峰值 RSS − 读取前基线 RSS；所需数组 = 返回结果里的数组字节数）')
   console.log('格式 / 操作      | 文件大小 | 实现        | 额外峰值 | maxRSS-基线 | 所需数组 | 峰值/文件 | (峰值−数组)/文件 | 用时 s | 备注')

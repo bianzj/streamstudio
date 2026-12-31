@@ -7,7 +7,7 @@
 //   2. 输出：output（透视）、outputOrth（正射）、outputAlbedo（平均反射率文本）
 //   3. 设置：uploadSetting（XML → RaytracingIO）、updateSetting（→ 推送常量）
 // 数据流：运行状态全部保存在 RaytracingIO（raytracingio.h）；本类只持有子模块对象。
-// 关系：实现见 raytracing.cpp；由 base/engine.cpp 创建并按模式调用。
+// 关系：实现见 raytracing.cpp；模式调度见 shared/histream/engine.cpp，原生 CPU 支持范围见 cpu_raytracing.cpp。
 // ==========================================================================
 
 //
@@ -38,6 +38,7 @@ namespace histream::raytracing { class MicrowaveRenderer; }
 // create（GPU 资源）→ run（逐观测角追踪并输出）→ destroy。
 class Raytracing {
 public:
+    // 创建几何、场景和渲染阶段的管理对象；此时尚未为场景分配设备缓冲。
     Raytracing(){
         m_pGeometry = std::make_shared<Geometry>();
         m_pScene = std::make_shared<Scene>();

@@ -15,6 +15,7 @@ from streamjax.solve.facet_time_march import initial_facet_state, prepare_facet_
 from streamjax.solve.implicit_jacobian import coupled_implicit_jacobian
 
 
+# 核对原生两步面元过程及地面对大气交换。
 def test_facet_project_two_native_nodes_and_g2a():
     folder = Path(__file__).with_name("faceteb_reference")
     assets = Path(__file__).resolve().parents[4] / "models/engine/resources/shared"
@@ -31,6 +32,7 @@ def test_facet_project_two_native_nodes_and_g2a():
             assert energy.converged
             values = np.asarray(ref["up"])
             fraction = step.thermal_sunlit[:,0]
+            # 按受光比例混合第一侧的双状态量。
             def mix(sun,shade):
                 return fraction*sun[:,0]+(1-fraction)*shade[:,0]
             np.testing.assert_allclose(energy.temperature[:,:,0],np.broadcast_to(values[9:11,None],(2,8)),atol=8e-5,rtol=0)
@@ -71,6 +73,7 @@ def test_facet_project_two_native_nodes_and_g2a():
 
 
 
+# 检查工程传输结果与原生 GPU 面元顺序一致。
 @pytest.mark.parametrize("case",["plate","canyon"])
 def test_project_transfer_matches_native_gpu_and_facet_order(tmp_path,case):
     folder = Path(__file__).with_name("faceteb_reference")
@@ -117,12 +120,14 @@ def test_project_transfer_matches_native_gpu_and_facet_order(tmp_path,case):
             np.testing.assert_allclose(spectrum.state_radiance[1],data[:,:,13:15],rtol=2e-5,atol=4e-5)
 
 
+# 核实材料扰动可通过工程入口传至光学和热图像。
 def test_thermal_and_optical_images_differentiate_through_project():
     folder = Path(__file__).with_name("faceteb_reference")
     assets = Path(__file__).resolve().parents[4] / "models/engine/resources/shared"
     with jax.experimental.enable_x64():
         project = prepare_facet_eb_project(folder/"project.json",assets_root=assets,ground_resolution=1,
                                            raster_size=16,sun_raster_size=16,image=True)
+        # 取两个波段的反射因子和亮温均值。
         def observations(scale):
             material=project.material
             image=material.image._replace(reflectance=material.image.reflectance*scale[0])

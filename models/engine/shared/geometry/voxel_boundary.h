@@ -21,6 +21,7 @@ using Point = std::array<float, 3>;
 using Quad = std::array<Point, 4>;
 // 格点哈希：boost 风格 hash_combine（0x9e3779b9 混合）逐分量组合，供 unordered_set 使用。
 struct Hash {
+    // 逐轴合并整数坐标的哈希值，用于占据格点的邻域查找。
     size_t operator()(const Cell& cell) const noexcept {
         size_t hash = 0;
         for (int value : cell)

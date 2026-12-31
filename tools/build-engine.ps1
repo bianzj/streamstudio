@@ -43,7 +43,7 @@ if (-not $CmakeCommand) {
     $CmakeExecutable = $CmakeCommand.Source
 }
 
-# 步骤 3：编译并部署统一原生引擎。
+# 步骤 3：同时启用三维、面元及像元模式；DisableStreamVulkan 仅关闭像元 GPU 核。
 $RuntimeDirectory = Join-Path $ProjectRoot 'models\bin_x64'
 $BaseDirectory = Join-Path $ProjectRoot 'models'
 if (-not (Test-Path -LiteralPath (Join-Path $BaseDirectory 'nvpro_core\cmake\setup.cmake'))) {
@@ -56,7 +56,7 @@ $ConfigureArguments = @('-S', $SourceDirectory, '-B', $BuildDirectory,
     '-DENGINE_BUILD_3D=ON',
     '-DENGINE_BUILD_STREAM=ON', '-DENGINE_ENABLE_FACET=ON', "-DENGINE_REQUIRE_USD:BOOL=$RequireUsd",
     "-DSTREAM_ENABLE_VULKAN:BOOL=$StreamVulkan")
-# Clear any extension list cached by a separate experimental build.
+# 显式覆盖缓存中的外部扩展列表，避免将实验构建的注册项带入产品引擎。
 $ConfigureArguments += '-DSTREAM_ENGINE_EXTENSION_DIRS='
 if ($VcpkgRoot) {
     $ToolchainFile = Join-Path $VcpkgRoot 'scripts\buildsystems\vcpkg.cmake'

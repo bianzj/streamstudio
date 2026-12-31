@@ -15,7 +15,7 @@
 //   与 instanceio.h（实例级数据）配对；结构体定义在 structs.h / structs_cg.h。
 // 注意：不同模式只使用其中一部分缓冲，例如 m_pFixedSpectralBuffer、m_pLeafBioBuffer 在
 //   voxeleb/buffer.cpp 中创建；其余模式下对应指针保持为空，销毁前须判空。
-//   aeroNames 在当前代码中只出现在已注释掉的语句里（疑似遗留成员，待核对）。
+//   aeroNames 仍声明为名称到索引的映射，但 scene.cpp 中的查表语句均已注释，当前引擎不读写该表。
 // ==========================================================================
 
 //
@@ -34,7 +34,9 @@
 // 类：MeshIO —— 网格/材质级数据容器（CPU 数组、名称表与 GPU 缓冲句柄）。
 class MeshIO {
 public:
+    // 创建空的网格容器，光谱与热学数据随后填入。
     MeshIO(){};
+    // 保留接受模式号的调用接口；当前不按模式分配资源。
     MeshIO(int mode){};
 
     std::shared_ptr<nvvk::Buffer>  m_pBufferCanopy;

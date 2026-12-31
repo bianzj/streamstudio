@@ -34,6 +34,7 @@ RESOURCE_HASHES = {
 NATIVE_RTOL = 1e-5  # The extracted C++ code computes float32 outputs.
 
 
+# 检查 PAR 边界两侧的采样点不会在分组时丢失。
 def test_stream_par_grouping_keeps_the_crossing_samples():
     with enable_x64():
         direct = jnp.arange(1., 2002.)
@@ -46,18 +47,21 @@ def test_stream_par_grouping_keeps_the_crossing_samples():
         np.testing.assert_allclose(bin_spectrum(direct, width=76) * (grouped.last - grouped.first), grouped.direct)
 
 
+# 校验固定源码摘要后返回原始文本。
 def _pinned_text(path, expected):
     source = path.read_text(encoding="utf-8")
     assert hashlib.sha256(source.encode("utf-8")).hexdigest() == expected, path
     return source
 
 
+# 同时准备短波与长波原生参照接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     source = (PHYSICS / "facetrtcore.cpp").read_text(encoding="utf-8").splitlines()
     vulkan = (PHYSICS / "facetrt_vulkan.cpp").read_text(encoding="utf-8").splitlines()
     _pinned_text(PHYSICS / "physical_constants.h", PHYSICS_HASHES["physical_constants.h"])
 
+    # 截取指定行号范围并去除公共缩进。
     def lines(first, last):
         return dedent("\n".join(source[first - 1:last]))
 
@@ -121,12 +125,14 @@ void replayWindows(const char* xml, const ShortwaveSpectrum& shortwaveSpectrum,
         str(Path(__file__).with_name("facet_window_reference.cpp")), "-o", str(binary),
     ], check=True)
 
+    # 按参照程序输入顺序整理可见性图字段。
     def graph_fields(graph):
         fields = []
         for vector in (*graph[:4], graph.neighbor, graph.edge_count, graph.ground_side, graph.ground_weight):
             fields.extend([len(vector), *np.asarray(vector)])
         return fields
 
+    # 解析宽波段总量、各窗口及材料光学结果。
     def forward(width, sw, cosine, direct, diffuse, *, materials=(), facets=(), objects=0, strength=0, graph=None):
         fields = [width, sw, cosine]
         for spectrum in (direct, diffuse):
@@ -150,6 +156,7 @@ void replayWindows(const char* xml, const ShortwaveSpectrum& shortwaveSpectrum,
         optical = [row[8:] for row in rows if row[4]]
         return totals, np.stack([row[:8] for row in rows]), np.asarray(optical)
 
+    # 将原生长波输出恢复为每行三项。
     def longwave(graph, sky, rho, tau, sunlit, shaded, fraction, iterations=64):
         fields = [*graph_fields(graph), sky, iterations]
         for vector in (rho, tau, sunlit, shaded, fraction):
@@ -161,6 +168,7 @@ void replayWindows(const char* xml, const ShortwaveSpectrum& shortwaveSpectrum,
     return forward, longwave
 
 
+# 构造不同谱形的直射和散射测试输入。
 @pytest.fixture(scope="module")
 def reference_spectra():
     profiles = []
@@ -172,6 +180,7 @@ def reference_spectra():
     return tuple(profiles)
 
 
+# 核对窗口分组和法向直射，并检查水平能量还原。
 @pytest.mark.parametrize("width,sw,cosine", [(137, 680, .71), (137, 980, .082), (137, 120, 5e-5), (1300, 680, .71)])
 @enable_x64()
 def test_spectral_bins_and_beam_match_native(native, reference_spectra, width, sw, cosine):
@@ -193,6 +202,7 @@ def test_spectral_bins_and_beam_match_native(native, reference_spectra, width, s
                                rtol=1e-12)
 
 
+# 零权重尾窗不参与辐照分配。
 @enable_x64()
 def test_spectral_bins_leave_zero_weight_tail_inactive(native, reference_spectra):
     direct, diffuse = (np.where(np.arange(2001) <= 1200, v, 0.0) for v in reference_spectra)
@@ -206,6 +216,7 @@ def test_spectral_bins_leave_zero_weight_tail_inactive(native, reference_spectra
     np.testing.assert_array_equal(forcing.diffuse_horizontal[inactive], 0)
 
 
+# 核对谱窗能量、尾部处理及宽波段回退。
 @enable_x64()
 def test_native_window_optics_energy_tail_and_broadband_fallback(native, reference_spectra):
     direct, diffuse = reference_spectra
@@ -243,6 +254,7 @@ def test_native_window_optics_energy_tail_and_broadband_fallback(native, referen
     np.testing.assert_allclose(computed, expected, rtol=NATIVE_RTOL, atol=1e-12)
 
 
+# 检查材料尾部延拓及无权重时的中点取值。
 @enable_x64()
 def test_window_average_repeats_material_tail_and_uses_midpoint_without_weight():
     # Width 137 gives an inclusive first window from 400 through 537 nm.
@@ -256,6 +268,7 @@ def test_window_average_repeats_material_tail_and_uses_midpoint_without_weight()
     np.testing.assert_array_equal(result[1:], np.full(result.shape[0] - 1, .4))
 
 
+# 比较自动微分并保留中心差分供额外断言。
 def _check_gradient(forward, baseline, step=1e-4):
     forward = jax.jit(forward)
     shifted = jnp.eye(baseline.size, dtype=baseline.dtype) * step
@@ -271,11 +284,13 @@ def _check_gradient(forward, baseline, step=1e-4):
     return central
 
 
+# 验证 PAR 边界和光束限幅下的梯度传播。
 @pytest.mark.parametrize("cosine", [.71, .082])
 @enable_x64()
 def test_spectral_bin_gradients_through_par_boundary_and_beam_limit(reference_spectra, cosine):
     direct, diffuse = map(jnp.asarray, reference_spectra)
 
+    # 联合输出分组辐射、光子量与直散照明。
     def forward(p):
         # The 700 nm sample contributes one half to each neighboring window.
         d = (direct * (1 + p[0])).at[300].add(p[1])
@@ -290,6 +305,7 @@ def test_spectral_bin_gradients_through_par_boundary_and_beam_limit(reference_sp
     np.testing.assert_array_equal(np.delete(boundary, [2, 3]), 0)
 
 
+# 核对按材料索引的光学量及材料和照明梯度。
 @enable_x64()
 def test_indexed_window_optics_match_native_and_have_material_and_lighting_gradients(native, reference_spectra):
     direct, diffuse = map(jnp.asarray, reference_spectra)
@@ -307,6 +323,7 @@ def test_indexed_window_optics_match_native_and_have_material_and_lighting_gradi
     _, _, expected = native[0](137, float(baseline[-1]), .71, direct.tolist(), diffuse.tolist(),
                             materials=materials, facets=facets, objects=1, strength=.72)
 
+    # 重排光学轴以匹配原生参照形状。
     def optics(p):
         d = direct.at[300].add(p[2])
         bins = spectral_bins(d, diffuse, width=137, variant="fe")
@@ -329,6 +346,7 @@ def test_indexed_window_optics_match_native_and_have_material_and_lighting_gradi
     _check_gradient(lambda p: optics(p).ravel(), baseline)
 
 
+# 加载固定可见性图并按两侧整理受光比例。
 @pytest.fixture
 def fixed_graph():
     details_path = GRAPH_FIXTURE / "native.json"
@@ -344,6 +362,7 @@ def fixed_graph():
     return graph, np.asarray(details["sunlit"]).reshape(-1, 2)
 
 
+# 在原生 CSR 图上核对短波及精确模式导数。
 @enable_x64()
 def test_facet_eb_shortwave_on_native_csr_matches_native_cpu_and_exact_gradients(native, fixed_graph,
                                                                                  reference_spectra):
@@ -377,6 +396,7 @@ def test_facet_eb_shortwave_on_native_csr_matches_native_cpu_and_exact_gradients
     native_shaded_par = ((absorbed - absorbed_direct) * photons).sum(axis=0)
     native_sunlit_par = native_shaded_par + (absorbed_direct * photons).sum(axis=0) / fraction_flat
 
+    # 按指定模式求固定图上的面元短波。
     def solve(p, mode):
         bins = spectral_bins(direct, diffuse, width=137, variant="fe")
         forcing = facet_window_irradiance(bins, p[2], .71)
@@ -404,6 +424,7 @@ def test_facet_eb_shortwave_on_native_csr_matches_native_cpu_and_exact_gradients
                              (result.shaded.par, native_shaded_par)):
             np.testing.assert_allclose(actual.ravel(), want, rtol=NATIVE_RTOL, atol=1e-12)
 
+    # 选择向阳吸收、阴影 PAR 和辐射度作为检查量。
     def observations(p):
         result = solve(p, "exact")
         return jnp.stack((result.sunlit.sw_abs[:, 0].mean(), result.shaded.par[:, 0].mean(),
@@ -412,6 +433,7 @@ def test_facet_eb_shortwave_on_native_csr_matches_native_cpu_and_exact_gradients
     _check_gradient(observations, baseline)
 
 
+# 对照原生 CSR 图的长波传输结果。
 @pytest.mark.parametrize("limit_optics", [False, True])
 @enable_x64()
 def test_facet_eb_longwave_on_native_csr_matches_native_cpu(native, fixed_graph, limit_optics):
@@ -436,6 +458,7 @@ def test_facet_eb_longwave_on_native_csr_matches_native_cpu(native, fixed_graph,
         np.testing.assert_allclose(actual.incident, expected[:, 1], rtol=NATIVE_RTOL, atol=1e-11)
 
     if not limit_optics:
+        # 以两侧辐射度和其余面元平均入射检查长波灵敏度。
         def observations(p):
             result = longwave_transfer(
                 graph, rho.at[:2].set(p[0]), tau.at[:2].set(p[1]), jnp.asarray(lit).at[0].set(p[2]),

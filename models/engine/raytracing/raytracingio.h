@@ -70,6 +70,7 @@ class RaytracingIO {
 
 
 public:
+    // 初始化各阶段共享的主机数据容器，不在构造阶段绑定设备资源。
     RaytracingIO(){
         m_meshio = std::make_shared<MeshIO>();
         m_instanceio = std::make_shared<InstanceIO>();
@@ -117,12 +118,12 @@ public:
     int n_modelmesh = 0;
     int n_instance = 0;
     // 2026-12-15 配置级三维微波：按 meshId 记录微波表面类别（mw3d::SurfaceKind 取值，-1 = 对微波透明）
-    // 与土壤含水量（m³ m⁻³ 或百分数，BSM 光谱的 SMC；非 BSM 为 -1 = 用缺省），由 Scene::createObjScene 填写。
+    // 与土壤体积含水量（m³ m⁻³，BSM 光谱的 SMC；非 BSM 为 -1 = 用缺省），由 Scene::createObjScene 填写。
     std::vector<int> microwaveKindByMesh;
     std::vector<float> microwaveSoilMoistureByMesh;
     glm::vec3 sceneSize{1.0f, 1.0f, 1.0f};
     glm::vec3 sceneOrigin{0.0f, 0.0f, 0.0f};
-    // voxelSize / voxelOrigin：场景水平范围与原点，由 base/scene.cpp 建场景时写入，
+    // voxelSize / voxelOrigin：场景水平范围与原点，由 shared/geometry/scene.cpp 建场景时写入，
     // Geometry::orthcorrect 用它确定正射校正的地面范围（单位 m）。
     glm::vec3 voxelSize;
     glm::vec3 voxelOrigin;

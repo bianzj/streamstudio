@@ -84,6 +84,7 @@ def _kind(value: Any) -> str:
     return type(value).__name__
 
 
+# 以二进制方式加载 TOML 配置树。
 def _read(path: Path) -> dict[str, Any]:
     with open(path, "rb") as handle:
         return tomllib.load(handle)
@@ -97,9 +98,11 @@ def _copy_value(value: Any) -> Any:
 class _View:
     """Attribute access into a dotted namespace: ``s.param.aero.cd``."""
 
+    # 绑定所属引擎的设置和当前键前缀。
     def __init__(self, settings: "Settings", prefix: str):
         self._settings, self._prefix = settings, prefix
 
+    # 拼接前缀访问嵌套配置，缺项时报告完整键名。
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
@@ -111,6 +114,7 @@ class _View:
             return _View(self._settings, key)
         raise AttributeError(f"{self._settings.engine}: no setting {key!r}")
 
+    # 标明当前分组所属引擎和键前缀。
     def __repr__(self) -> str:
         return f"<settings {self._settings.engine}:{self._prefix}>"
 
@@ -118,20 +122,24 @@ class _View:
 class Settings:
     """Resolved, read-only settings of one engine."""
 
+    # 保存引擎的键值与来源映射，供后续查询。
     def __init__(self, engine: str, values: dict[str, Any], origin: dict[str, str]):
         self.engine = engine
         self._values = {key: _copy_value(value) for key, value in values.items()}
         self._origin = dict(origin)
 
+    # 返回配置值的防御性副本，避免修改缓存。
     def __getitem__(self, key: str) -> Any:
         try:
             return _copy_value(self._values[key])
         except KeyError:
             raise KeyError(f"{self.engine}: no setting {key!r}") from None
 
+    # 检查完整键是否存在，不复制其值。
     def __contains__(self, key: str) -> bool:
         return key in self._values
 
+    # 按属性访问顶层配置分组，不存在时抛出属性错误。
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(name)
@@ -167,6 +175,7 @@ class Settings:
                 return value
         return bounds[-1][1]
 
+    # 只展示引擎和键数，避免输出整张配置表。
     def __repr__(self) -> str:
         return f"<Settings {self.engine}: {len(self._values)} keys>"
 
@@ -353,6 +362,7 @@ def check(defaults: str | Path = DEFAULTS) -> list[str]:
     return problems
 
 
+# 字符串原样展示，其他设置值采用可辨类型的表示。
 def _format(value: Any) -> str:
     if value is MISSING:
         return "—"

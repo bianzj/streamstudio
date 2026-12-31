@@ -1,3 +1,4 @@
+# 构建 PixelRT/PixelEB 静态库，可选嵌入 Vulkan 成像和能量核；系数与地类表另部署至 stream-defined。
 cmake_minimum_required(VERSION 3.20)
 project(stream LANGUAGES C CXX)
 
@@ -71,7 +72,7 @@ if (STREAM_ENABLE_VULKAN)
     endforeach ()
     add_custom_target(stream_pixel_shader DEPENDS ${STREAM_PIXEL_SPIRV})
     # 像元 EB 的 GPU 核（2026-12-12：单精度，单源核 pixel_energy.h 以 GLSL float 实例化）。
-    # 四组分（pixel_energy）与城市（pixel_urban_energy）两个核。
+    # 四组分与城市能量核，以及输入准备和气象处理核，分别生成可内嵌的 SPIR-V 数组。
     set(STREAM_ENERGY_SPIRV "")
     foreach (shader pixel_energy pixel_urban_energy pixel_energy_prep pixel_energy_meteo)
         set(output "${STREAM_VULKAN_GENERATED}/${shader}_spv.inc")
@@ -82,6 +83,7 @@ if (STREAM_ENABLE_VULKAN)
             DEPENDS "${ENGINE_SOURCE_DIR}/shared/shader/stream/${shader}.comp"
                     "${ENGINE_SOURCE_DIR}/shared/shader/stream/pixel_canopy.h"
                     "${ENGINE_SOURCE_DIR}/shared/shader/stream/pixel_energy.h"
+                    "${ENGINE_SOURCE_DIR}/shared/shader/physical_budget.h"
                     "${ENGINE_SOURCE_DIR}/shared/shader/stream/pixel_structured.h"
                     "${ENGINE_SOURCE_DIR}/shared/shader/stream/pixel_shortwave.h"
                     "${ENGINE_SOURCE_DIR}/shared/shader/stream/pixel_solar.h"

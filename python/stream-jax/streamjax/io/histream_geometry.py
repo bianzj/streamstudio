@@ -23,6 +23,7 @@ class PreparedTriangles(NamedTuple):
     spectrum_overrides: tuple[dict, ...] = ()
 
 
+# 以中心、半尺寸和旋转描述体元化的基本体。
 class Primitive(NamedTuple):
     center: np.ndarray
     half_size: np.ndarray
@@ -30,12 +31,14 @@ class Primitive(NamedTuple):
     ellipsoid: bool
 
 
+# 记录 OBJ 实例的平移、旋转和缩放。
 class VoxelOBJInstance(NamedTuple):
     origin: np.ndarray
     rotation: np.ndarray
     scale: float
 
 
+# 绑定部件三角网格、材料、光学与能量属性。
 class MeshPart(NamedTuple):
     triangles: np.ndarray
     normals: np.ndarray
@@ -57,6 +60,7 @@ class MeshPart(NamedTuple):
     building_boxes: tuple[tuple[np.ndarray, np.ndarray], ...] | None = None
 
 
+# 汇总世界网格部件、场景边界、地形和周期偏移。
 @dataclass
 class ProjectMesh:
     parts: tuple[MeshPart, ...]
@@ -95,6 +99,7 @@ def scene_box(scene):
     return origin, extent, spacing
 
 
+# 将轴选择转换为几何数组索引。
 def _axis_index(token, size):
     index = int(token)
     index = index - 1 if index > 0 else size + index if index < 0 else -1
@@ -103,6 +108,7 @@ def _axis_index(token, size):
     return index
 
 
+# 用边向量叉积求单位法线，退化三角形保留零向量。
 def _normal(triangles):
     cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     magnitude = np.linalg.norm(cross, axis=-1)
@@ -159,6 +165,7 @@ def read_obj(path):
     return triangles, shading, np.asarray(groups)
 
 
+# 生成箱体的面片、逐顶点法线和空材质标记。
 def _cube(dimensions):
     length, width, height = dimensions
     x, z = length * 0.5, width * 0.5
@@ -171,6 +178,7 @@ def _cube(dimensions):
     return triangles, np.broadcast_to(_normal(triangles)[:, None, :], triangles.shape), np.repeat("", len(triangles))
 
 
+# 将椭球离散为三角网格，并复制各面法线至顶点。
 def _ellipsoid(dimensions, segments=24, rings=12):
     length, width, height = dimensions
     latitude = np.arange(1, rings) * (np.pi / rings)
@@ -228,6 +236,7 @@ def terrain_height(terrain, north, east, extent):
             + di * ((1 - dj) * terrain[i1, j0] + dj * terrain[i1, j1]))
 
 
+# 解析实例放置参数，缺省时置于场景水平中心。
 def _placements(item, extent, base, assets_root, *, voxel_obj=False, building=False):
     name = item.get("positionFile")
     if building and not name:
@@ -268,6 +277,7 @@ def _placements(item, extent, base, assets_root, *, voxel_obj=False, building=Fa
     return [(extent[0] * 0.5, extent[2] * 0.5, 0.0, 1.0, 0.0)]
 
 
+# 将体元建筑定义拆成可加入场景的网格部件。
 def _voxel_building(item, base, assets_root, terrain, extent, spacing):
     bindings = item.get("meshes") or (item,)
     if len(bindings) > 2:
@@ -323,6 +333,7 @@ def clip_polygon(vertices, minimum, maximum):
     return polygon
 
 
+# 按同一有效掩码筛选三角形及其法线。
 def _clip_mesh(vertices, normals, minimum, maximum):
     below = vertices < minimum
     above = vertices > maximum
@@ -341,6 +352,7 @@ def _clip_mesh(vertices, normals, minimum, maximum):
     return vertices[valid], normals[valid]
 
 
+# 生成地面三角形并将面法线扩展到各顶点。
 def _ground(origin, extent, spacing, terrain, max_resolution):
     columns, rows = np.clip(np.ceil(extent[[0, 2]] / spacing).astype(int), 1, max_resolution)
     # appendProjectGround numbers cells by z row then x column. Preserve
@@ -354,6 +366,7 @@ def _ground(origin, extent, spacing, terrain, max_resolution):
     return triangles, np.broadcast_to(_normal(triangles)[:, None, :], triangles.shape)
 
 
+# 区分显式关闭镜面反射和未提供配置。
 def _specular(binding):
     if "specularEnabled" in binding:
         return bool(binding["specularEnabled"])
@@ -361,6 +374,7 @@ def _specular(binding):
     return bool(specular.get("enabled")) if specular is not None else None
 
 
+# 按水平场景尺寸把周期瓦片编号转换为世界偏移。
 def _offsets(control, extent):
     count = control.get("periodicTraversalCount")
     if count is None:

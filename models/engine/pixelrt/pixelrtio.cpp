@@ -1,3 +1,5 @@
+// 像元辐射传输的外部温度入口：不运行能量平衡，直接将四组分温度对齐到成像网格。
+
 #include "pixelrtio.h"
 
 #include "../shared/io/utc.h"
@@ -38,6 +40,7 @@ std::vector<float> componentRaster(const Field& field, const Grid& grid, const s
 
 }  // namespace
 
+// 优先读取组合文件的前四个波段，否则逐项取栅格或常数；顺序为 Tss、Tsh、Tcs、Tch。
 std::array<std::vector<float>, 4> readPixelRtTemperatures(const ImageConfig& config, const Grid& grid)
 {
     std::array<std::vector<float>, 4> components;

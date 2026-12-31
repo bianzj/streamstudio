@@ -12,6 +12,7 @@ from streamjax.optics.prospect import prospect
 from streamjax.optics.tables import PROSPECT_COEFFICIENTS, load_optipar, make_tables
 
 
+# 读取已保存的叶片荧光对照数据，禁用对象反序列化。
 @pytest.fixture(scope="module")
 def reference():
     # Selected indices of octave_fluor_ref.npz from the phase A baseline.
@@ -21,10 +22,12 @@ def reference():
         yield dict(data)
 
 
+# 按模型参数顺序重排参照样本。
 def _parameters(row):
     return jnp.asarray(row[[0, 1, 3, 4, 5, 2, 6]])
 
 
+# 检查附加色素对光谱反射率和透射率的影响。
 def test_extra_pigments_match_upstream_reflectance_and_transmittance(reference):
     with jax.experimental.enable_x64():
         tables = make_tables()
@@ -34,6 +37,7 @@ def test_extra_pigments_match_upstream_reflectance_and_transmittance(reference):
                 np.testing.assert_allclose(values[reference["spectral"]], reference[key][i], rtol=0, atol=2e-8)
 
 
+# 对照存档的发射和激发荧光数据。
 @pytest.mark.parametrize(("grid", "name", "suffix"), [(LIGHT_GRID, "light", "L"), (FULL_GRID, "full", "F")])
 def test_fluorescence_matches_upstream_emission_and_excitation(reference, grid, name, suffix):
     with jax.experimental.enable_x64():
@@ -54,12 +58,14 @@ def test_fluorescence_matches_upstream_emission_and_excitation(reference, grid, 
                     np.testing.assert_allclose(output, expected, rtol=0, atol=tolerance * np.abs(expected).max())
 
 
+# 以中心差分核对色素与荧光的参数灵敏度。
 def test_pigment_and_fluorescence_gradient_against_centered_difference():
     with jax.experimental.enable_x64():
         tables = make_tables()
         state = jnp.array([1.5, 40., .01, .012, .1, 8., 1., .01])
         steps = np.array([1e-4, 1e-3, 1e-6, 1e-6, 1e-4, 1e-3, 1e-3, 1e-5])
 
+        # 提取代表波段和双向荧光积分量。
         @jax.jit
         def outputs(p):
             rho, tau = prospect(p[:7], tables, variant="hs")
@@ -72,6 +78,7 @@ def test_pigment_and_fluorescence_gradient_against_centered_difference():
         for transform in (jax.jacfwd, jax.jacrev):
             np.testing.assert_allclose(transform(outputs)(state), finite, rtol=1e-5, atol=6e-9)
 
+        # 对无色素条件下的荧光总量求导。
         def unpigmented(chl):
             parameters = jnp.zeros(7).at[0].set(1.5).at[1].set(chl)
             return fluorescence(parameters, tables, variant="hs")[1].sum()

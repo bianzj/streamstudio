@@ -1,3 +1,4 @@
+// 太阳位置对照程序：同一时刻同时检验像元与三维场景的太阳方向。
 #include "pixeleb/forcing/pixel_forcing.h"
 #include "shared/imaging/thermal_view.h"
 #include "shared/imaging/physics/spa.h"
@@ -6,8 +7,10 @@
 #include <iomanip>
 #include <iostream>
 
+// 测试驱动链接的原生月度 ΔT 实现，用于 SPA 时间尺度换算。
 double histreamDeltaT(int year, int month);
 
+// 以 Unix 秒为共同时间基准，并按输入时区恢复 SPA 所需的地方日历。
 int main()
 {
     std::cout << std::setprecision(17);

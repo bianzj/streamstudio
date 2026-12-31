@@ -22,6 +22,7 @@ _UMOL_CO2_TO_KG_DM_HA = 12e-6 * (1.0 / 0.45) * 0.65 * 10.0
 _DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
 
 
+# 将可解析的有限数值转为浮点数，其余输入按缺失处理。
 def _finite(value):
     try:
         num = float(value)
@@ -30,6 +31,7 @@ def _finite(value):
     return num if math.isfinite(num) else None
 
 
+# 在给定日期区间反查年积日，有多个候选时取最后一个。
 def _date_from_doy(doy_value, start: dt.date, end: dt.date) -> dt.date | None:
     doy = _finite(doy_value)
     if doy is None or doy < 1 or doy > 366:
@@ -46,6 +48,7 @@ def _date_from_doy(doy_value, start: dt.date, end: dt.date) -> dt.date | None:
     return candidates[-1] if candidates else None
 
 
+# 从路径末端向上查找合法的日期标记。
 def _date_from_path(path: Path, start: dt.date, end: dt.date) -> dt.date | None:
     for part in reversed(path.parts):
         match = _DATE_RE.search(part)
@@ -59,6 +62,7 @@ def _date_from_path(path: Path, start: dt.date, end: dt.date) -> dt.date | None:
     return None
 
 
+# 按序筛选 Voxel 水量节点，根据时长和日期信息汇总日反馈。
 def _summarize_nodes(node_records: list[tuple[int, dict]], *, source: str, date_hint: dt.date | None,
                      start: dt.date, end: dt.date, notes: list) -> tuple[dt.date | None, dict | None]:
     if not node_records:
@@ -193,6 +197,7 @@ def _summarize_nodes(node_records: list[tuple[int, dict]], *, source: str, date_
     return inferred_day, summary
 
 
+# 读取单个反馈来源，将可用的水热诊断按日期归档。
 def _load_one_source(path: Path, start: dt.date, end: dt.date, notes: list) -> dict[dt.date, dict]:
     result: dict[dt.date, dict] = {}
     if not path.exists():

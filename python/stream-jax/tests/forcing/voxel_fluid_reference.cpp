@@ -1,3 +1,4 @@
+// 用 CPU 格子玻尔兹曼内核为体元局地空气和标量输运生成参照值。
 #include "voxeleb/cpu_fluid_lbm.h"
 
 #include <iomanip>
@@ -5,9 +6,11 @@
 
 using namespace histream::voxeleb;
 
+// 在固定网格上逐组读取推进步数与流体参数，输出格点状态。
 int main()
 {
     constexpr FluidIndex size{6, 3, 5};
+    // 原生存储由快到慢依次为 x、z、y。
     const auto index = [&](int x, int y, int z) { return x + size[0] * (z + size[2] * y); };
     FluidParametersCpu parameters;
     parameters.spacing = {1.0f, 0.8f, 1.2f};

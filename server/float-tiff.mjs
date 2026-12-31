@@ -35,6 +35,7 @@ export function noDataMatcher(noData, values = null) {
 
 // 未给投影单位 GeoKey 时，仅对明确知道单位的 EPSG 回退；不把未知 EPSG 默认为米。
 export function geoTiffCrsFromEpsg(epsg) {
+  // 判断 EPSG 编号是否落入闭区间。
   const inRange = (lo, hi) => epsg >= lo && epsg <= hi
   const metres = METRIC_PROJECTED_EPSG.has(epsg) || inRange(32601, 32660) || inRange(32701, 32760) // WGS 84 UTM
     || inRange(26901, 26923) || inRange(25828, 25838) || inRange(4491, 4554) // NAD83 UTM、ETRS89 UTM、CGCS2000 高斯-克吕格
@@ -42,9 +43,11 @@ export function geoTiffCrsFromEpsg(epsg) {
     linearUnit: metres ? 9001 : null, metersPerUnit: metres ? 1 : null }
 }
 
+// 从 GeoKey 目录提取坐标参考与栅格定位信息。
 function readGeoKeys(tags, path) {
   const dir = tags.get(34735)
   if (!dir) return { crs: null, rasterType: 1 }
+  // 报告带文件路径的 GeoKey 目录错误。
   const invalid = () => { throw new Error(`GeoKeyDirectory 无效：${path}`) }
   if (dir.length < 4 || dir[0] !== 1 || dir[1] !== 1 || ![0, 1].includes(dir[2]) || dir.length < 4 + 4 * dir[3]) invalid()
   const keys = new Map()
@@ -53,6 +56,7 @@ function readGeoKeys(tags, path) {
     if (keys.has(key)) invalid()
     keys.set(key, { location, count, offset })
   }
+  // 从指定标签读取单个键值，缺键时返回空。
   const scalar = (key, source = 34735) => {
     if (!keys.has(key)) return null
     const { location, count, offset } = keys.get(key)
@@ -63,6 +67,7 @@ function readGeoKeys(tags, path) {
   const model = scalar(1024), rasterType = scalar(1025) ?? 1
   if (rasterType !== 1 && rasterType !== 2) throw new Error(`不支持 GeoTIFF RasterType ${rasterType}：${path}`)
   const projected = scalar(3072), geographic = scalar(2048)
+  // 排除未指定和用户自定义的 EPSG 保留值。
   const validEpsg = (code) => code > 0 && code < 32767 ? code : null
   // 投影 CRS 的 2048 是底层地理 CRS，不能把它误作水平 EPSG。
   const type = model === 1 || (model === null && projected !== null) ? 'projected'
@@ -82,8 +87,10 @@ function readGeoKeys(tags, path) {
   return { crs: hasCrs ? { type, epsg, linearUnit, metersPerUnit } : null, rasterType }
 }
 
+// 按矩阵或比例与控制点恢复栅格仿射变换。
 function readGeoTransform(tags, rasterType, path) {
   const matrix = tags.get(34264), scale = tags.get(33550), tie = tags.get(33922)
+  // 拒绝不能确定有效仿射关系的数据。
   const invalid = () => { throw new Error(`GeoTIFF 仿射无效或不受支持（需要仿射而非仅控制点）：${path}`) }
   let gt
   if (tie && (!tie.length || tie.length % 6 !== 0 || !tie.every(Number.isFinite))) invalid()
@@ -110,12 +117,17 @@ function readGeoTransform(tags, rasterType, path) {
   return gt
 }
 
+// 按字节序、分块和交错方式解码多波段 TIFF。
 export function readFloatTiff(path) {
   const buffer = readFileSync(path)
   const little = buffer.toString('ascii', 0, 2) === 'II'
+  // 按文件字节序读无符号 16 位值。
   const u16 = (o) => (little ? buffer.readUInt16LE(o) : buffer.readUInt16BE(o))
+  // 按文件字节序读无符号 32 位值。
   const u32 = (o) => (little ? buffer.readUInt32LE(o) : buffer.readUInt32BE(o))
+  // 读取 BigTIFF 的 64 位字段并转为 JS 数值。
   const u64 = (o) => Number(little ? buffer.readBigUInt64LE(o) : buffer.readBigUInt64BE(o))
+  // 按文件字节序读双精度标签。
   const f64 = (o) => (little ? buffer.readDoubleLE(o) : buffer.readDoubleBE(o))
   const big = u16(2) === 43
   const ifd = big ? u64(8) : u32(4)
@@ -170,6 +182,7 @@ export function readFloatTiff(path) {
     + `（整数只支持 8/16/32 位，浮点只支持 32/64 位）：${path}`)
   const [sampleBytes, read, ArrayType] = reader
   if (predictor !== 1) throw new Error(`不支持预测器 ${predictor}：${path}`)
+  // 按压缩标记选择原始数据或解压缩分支。
   const decode = (chunk) => (compression === 1 ? chunk : compression === 8 || compression === 32946 ? inflateSync(chunk) : (() => { throw new Error(`不支持压缩 ${compression}：${path}`) })())
   let noData = null
   const noDataTag = tags.get(42113)
@@ -221,14 +234,20 @@ export function tiffBand(image, band) {
   return image.data.subarray(band * n, (band + 1) * n)
 }
 
+// 写入浮点栅格及可选的地理参考和无数据标记。
 export function writeFloatTiff(path, { width, height, bands, geoTransform = null, epsg = null, linearUnit = null, noData = null, description = '' }) {
   const n = bands.length
   if (!(width > 0 && height > 0 && n > 0)) throw new Error(`TIFF 尺寸无效：${width}×${height}×${n}`)
   const entries = []
+  // 保存待写的目录项及其字节载荷。
   const push = (tag, type, count, buffer) => entries.push({ tag, type, count, buffer })
+  // 按小端序编码 SHORT 数组标签。
   const shorts = (tag, values) => { const b = Buffer.alloc(2 * values.length); values.forEach((x, i) => b.writeUInt16LE(x, 2 * i)); push(tag, 3, values.length, b) }
+  // 按小端序编码 LONG 数组标签。
   const longs = (tag, values) => { const b = Buffer.alloc(4 * values.length); values.forEach((x, i) => b.writeUInt32LE(x >>> 0, 4 * i)); push(tag, 4, values.length, b) }
+  // 按小端序编码双精度数组标签。
   const doubles = (tag, values) => { const b = Buffer.alloc(8 * values.length); values.forEach((x, i) => b.writeDoubleLE(x, 8 * i)); push(tag, 12, values.length, b) }
+  // 为文本补零终止符并按字节数登记长度。
   const ascii = (tag, text) => { const b = Buffer.from(`${text}\0`, 'utf8'); push(tag, 2, b.length, b) }
   const plane = width * height * 4
   // 先占位 StripOffsets，排版后回填。

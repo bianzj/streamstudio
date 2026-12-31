@@ -43,14 +43,17 @@ class ShortwaveComponents(NamedTuple):
     absorbed: jnp.ndarray
     incident: jnp.ndarray
 
+    # 向阳叶片接收直射和本状态散射 PAR。
     @property
     def par_sun(self):
         return self.par_leaf_direct + self.par_leaf_diffuse_sun
 
+    # 背阴叶片只计散射 PAR。
     @property
     def par_shade(self):
         return self.par_leaf_diffuse_shade
 
+    # 由未吸收能量占入射量的比例求反照率。
     @property
     def albedo(self):
         return _divide_if_above(self.incident - self.absorbed, self.incident, 0.0)
@@ -66,6 +69,7 @@ def shortwave_transfer(nodes, soil_albedo, leaf_reflectance, leaf_transmittance,
     return _shortwave_transfer_st(nodes, soil_albedo, leaf_reflectance, leaf_transmittance, arrivals, sources)
 
 
+# 结合土壤和叶片光学量求各节点的短波吸收。
 def _shortwave_transfer_st(nodes, soil_albedo, rho, tau, arrivals, sources):
     soil_albedo, rho, tau = map(jnp.asarray, (soil_albedo, rho, tau))
     back = (2 * rho + tau) / 3
@@ -73,10 +77,12 @@ def _shortwave_transfer_st(nodes, soil_albedo, rho, tau, arrivals, sources):
     return _absorbed(nodes, soil_albedo, rho, tau, back, forward, arrivals, sources)
 
 
+# 按五种出射状态排列土壤和叶层散射系数。
 def _scattering_matrix(soil_albedo, back, forward):
     soil, back, forward = jnp.broadcast_arrays(soil_albedo, back, forward)
     zero = jnp.zeros_like(soil)
 
+    # 沿末轴构造矩阵行，保留批次维。
     def row(*values):
         return jnp.stack(values, axis=-1)
 
@@ -89,6 +95,7 @@ def _scattering_matrix(soil_albedo, back, forward):
     )
 
 
+# 按节点汇总各通道到达量。
 def _incident_by_node(arrivals):
     channel = arrivals.reshape(arrivals.shape[:-2] + (3, 2, arrivals.shape[-1]))
     return jnp.sum(channel, axis=-2)
@@ -101,6 +108,7 @@ def _solve_states(nodes, scatter, rhs):
     return jnp.linalg.solve(system, rhs)
 
 
+# 抽取对应通道的首次吸收与散射后吸收。
 def _absorbed(nodes, soil_albedo, rho, tau, back, forward, arrivals, sources):
     arrivals = jnp.asarray(arrivals)[..., None]
     if sources is not None:
@@ -109,6 +117,7 @@ def _absorbed(nodes, soil_albedo, rho, tau, back, forward, arrivals, sources):
     return NodeAbsorption(first[..., 0], scattered[..., 0])
 
 
+# 对给定源项求解并分开保留两类吸收量。
 def _absorb_rhs(nodes, soil_albedo, rho, tau, back, forward, arrivals, sources=None):
     scatter = _scattering_matrix(soil_albedo, back, forward)
     outgoing = scatter @ arrivals
@@ -136,6 +145,7 @@ def longwave_transfer(nodes, leaf_emissivity, soil_emissivity, sky_down, tempera
                                  sunlit, s)
 
 
+# 土壤两状态共用长波通量，叶片按日照状态区分。
 def _longwave_transfer_st(nodes, leaf_eps, soil_eps, sky, t, zenith, lit, s):
     area, sunlit = _sunlit_node_areas_st(nodes.capacity[..., 1], zenith, lit, s, longwave=True)
     safe_area = jnp.where(area > 0, area, 1.0)
@@ -167,17 +177,20 @@ def _longwave_transfer_st(nodes, leaf_eps, soil_eps, sky, t, zenith, lit, s):
     return LongwaveAbsorption(soil_flux, soil_flux, leaf_sun, leaf_shade)
 
 
+# 按面积加权求和后用指定面积尺度归一化。
 def _component_flux(flux, state_area, total_area, minimum):
     area = jnp.where(jnp.sum(state_area, axis=-1, keepdims=True) > minimum, state_area, total_area)
     normalizer = jnp.sum(area, axis=-1)
     return _divide_if_above(jnp.sum(flux * area, axis=-1), normalizer, 0.0)
 
 
+# 仅在分母超过阈值时相除，否则返回零。
 def _divide_if_above(power, denominator, minimum):
     valid = denominator > minimum
     return jnp.where(valid, power / jnp.where(valid, denominator, 1.0), 0.0)
 
 
+# 将各节点逃逸量归一化为天空分配权重。
 def _sky_by_node(nodes):
     escaped = nodes.escape * nodes.capacity
     return _divide_if_above(escaped, jnp.sum(escaped, axis=-1, keepdims=True), 0.0)
@@ -204,6 +217,7 @@ def shortwave_components(bins, spectra, lai, sw_down, diffuse_fraction, sun_zeni
     return _shortwave_components_st(bins, spectra, lai, sw_down, diffuse_fraction, sun_zenith_deg, sunlit, s)
 
 
+# 把节点吸收转换为土壤和叶片的直散通量分量。
 def _shortwave_components_st(bins, spectra, lai, sw, diffuse_fraction, zenith, sunlit, s):
     sw, zenith, direct_total, diffuse_total = map(jnp.asarray, (sw, zenith, bins.direct_total, bins.diffuse_total))
     if bins.direct.shape[-1] == 0:
@@ -255,6 +269,7 @@ def _shortwave_components_st(bins, spectra, lai, sw, diffuse_fraction, zenith, s
                                         leaf_area[..., None, :], threshold)
     photon = jnp.maximum(bins.photon, 0.0)
 
+    # 沿末尾光谱轴求和得到宽波段量。
     def integrate(values):
         return jnp.sum(values, axis=-1)
 

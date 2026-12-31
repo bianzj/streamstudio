@@ -38,10 +38,15 @@ public:
     void write(const std::vector<LasPoint>& points);
     void close();
 
+    // 返回当前已写入的点记录总数。
     long long count() const { return static_cast<long long>(m_count); }
+    // 读取按回波序号累计的五档点数。
     const std::array<std::uint64_t, 5>& byReturn() const { return m_byReturn; }
+    // 读取按 LAS 分类码累计的 256 档点数。
     const std::array<std::uint64_t, 256>& byClass() const { return m_byClass; }
+    // 返回各坐标轴最小值，空点云以原点代替。
     std::array<double, 3> minimum() const { return m_count ? m_min : std::array<double, 3>{0, 0, 0}; }
+    // 返回各坐标轴最大值，空点云以原点代替。
     std::array<double, 3> maximum() const { return m_count ? m_max : std::array<double, 3>{0, 0, 0}; }
 
 private:
@@ -77,6 +82,7 @@ inline std::uint8_t asprsClass(int kind, bool ground, double heightAboveGround)
     return 1;
 }
 
+// 将单个字段的内存字节顺序追加到二进制记录缓冲。
 template <class T>
 void appendBytes(std::vector<char>& out, const T& value)
 {

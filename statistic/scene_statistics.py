@@ -85,7 +85,7 @@ class FieldData:
 
 
 # 数据类：一份三维结构数据（体元或面元）。positions 为 N×3 的中心坐标（单位随结果文件，
-# 通常为 m（待核对）），fields 为各标量字段；components 为每个元素的组分编码（可缺），
+# 本工具不换算坐标单位），fields 为各标量字段；components 为每个元素的组分编码（可缺），
 # source_indices 为抽样后对应的原始下标（可缺），element_count 为原始元素总数。
 @dataclass
 class StructureData:
@@ -249,7 +249,7 @@ def write_statistics(folder: Path, source: Path, kind: str,
     return csv_path, txt_path
 
 
-# 常量：热力图色带的节点，每行为 (归一化位置 0–1, R, G, B)，由 colorize 分通道线性插值（与 turbo 色带相近，待核对）。
+# 热力图色带由八个自定义节点组成，每行为 (归一化位置 0–1, R, G, B)，由 colorize 分通道线性插值。
 COLOR_STOPS = np.asarray(
     [
         (0.00, 48, 18, 59),
@@ -385,7 +385,7 @@ def sample_indices(count: int, maximum: int) -> np.ndarray:
 # 步骤 1：去掉含非有限值的点并等间隔抽样；步骤 2：以包围盒中心为原点、按最大跨度归一化；
 # 步骤 3：绕 Y 轴转 38° 再抬升 24° 做正交投影，Y 轴朝上；
 # 步骤 4：按画布尺寸缩放（留 6% 余量）；步骤 5：按 camera_depth 升序依次画点（后画覆盖先画，
-# 远近方向约定待核对），颜色由 data_range + colorize 决定，点半径随点数在 1–5 px 之间自适应。
+# 深度值较大的点在重叠处显示在前），颜色由 data_range 和 colorize 决定，点半径随点数在 1–5 px 之间自适应。
 # 没有有效点时抛 ValueError。
 def render_structure(positions: np.ndarray, values: np.ndarray, destination: Path,
                      title: str, maximum_points: int = 50000) -> None:
@@ -637,12 +637,9 @@ def analyze_image(path: Path, destination: Path, bands: str | None) -> list[Path
     band_nodata: list[float | None] = []
     for index, description in enumerate(descriptions):
         effective_nodata = nodata
-        # 步骤 2：兼容未写 NoData 的热红外产品。若波段描述像热红外（含 temperature/thermal/亮温/温度，
-        # 或形如“@ 数千 nm”的波长，具体含义待核对），且至少 1% 的有限值不大于 0，就把 0 当作 NoData，
-        # 避免无数据像元（温度为 0 K）拉低统计与色带范围。
-        thermal = bool(re.search(r"temperature|thermal|亮温|温度|@\s*[3-9][0-9]{3,}\s*nm",
-                                 description, re.IGNORECASE))
-        if effective_nodata is None and thermal:
+        # 步骤 2：兼容未写 NoData 的热红外产品；非正值占有限样本至少 1% 时才把零视为缺测。
+        # 有显式波长单位时按 2500 nm 分界，兼容 @ 10500 nm 和 @ 10.5 µm；仍识别温度关键词。
+        if effective_nodata is None and is_thermal_description(description):
             finite = np.asarray(data[index])[np.isfinite(data[index])]
             if finite.size and np.count_nonzero(finite <= 0.0) / finite.size >= 0.01:
                 effective_nodata = 0.0
@@ -664,6 +661,17 @@ def analyze_image(path: Path, destination: Path, bands: str | None) -> list[Path
     return files
 
 
+# 统计端按标签中明确写出的单位换算，不用波长的首位数字推断光热类别。
+def is_thermal_description(description: str) -> bool:
+    if re.search(r"temperature|thermal|亮温|温度", description, re.IGNORECASE):
+        return True
+    band = re.search(r"@\s*(\d+(?:\.\d+)?)\s*(nm|[µμu]m)(?![a-z])", description, re.IGNORECASE)
+    if not band:
+        return False
+    wavelength_nm = float(band[1]) * (1 if band[2].lower() == 'nm' else 1000)
+    return math.isfinite(wavelength_nm) and wavelength_nm > 2500
+
+
 # 作用：以内存映射方式打开过程结果的二进制文件，形状为 (记录数, recordFloats)，小端 float32。
 # 校验：recordFloats 必须为正，二进制文件必须存在且不短于 记录数 × recordFloats × 4 字节，否则抛异常。
 def load_float_records(metadata_path: Path, metadata: dict,
@@ -681,6 +689,7 @@ def load_float_records(metadata_path: Path, metadata: dict,
     return np.memmap(data_path, dtype="<f4", mode="r", shape=(record_count, record_floats))
 
 
+# 校验记录内的列偏移，拒绝布尔值、非整数浮点数以及越界下标。
 def record_offset(records: np.ndarray, value: object, name: str) -> int:
     try:
         offset = int(value)

@@ -52,6 +52,7 @@ int main()
 """
 
 
+# 准备像元 Hapke 原生参照接口。
 @pytest.fixture(scope="module")
 def native(tmp_path_factory):
     work = tmp_path_factory.mktemp("native-pixel-hapke")
@@ -61,6 +62,7 @@ def native(tmp_path_factory):
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", *cflags, "-I", str(NATIVE),
                     str(source), "-o", str(binary)], check=True)
 
+    # 分开返回干湿锚点和各角度的查找量。
     def reference(parameters, samples):
         fields = [*parameters, len(samples), *np.asarray(samples).ravel()]
         inputs = " ".join(map(str, fields)) + "\n"
@@ -71,6 +73,7 @@ def native(tmp_path_factory):
     return reference
 
 
+# 核对干湿锚点及角度插值结果。
 def test_anchors_and_angular_lookup_match_native(native, record_property):
     # Supplied wet, built-in gain, capped gain, wet below dry, minimum K,
     # and albedo endpoints. Values include class-like and saturation cases.
@@ -83,6 +86,7 @@ def test_anchors_and_angular_lookup_match_native(native, record_property):
     samples = np.asarray([(angle, .24) for angle in grid]
                          + [(angle, moisture) for angle in extra_angles for moisture in moistures])
     with enable_x64():
+        # 同时提取锚点反照率和定向查找结果。
         def table_values(material):
             roughness, dry, wet = material
             table = build_hapke_table(dry, roughness=roughness, wet_emissivity=wet)
@@ -114,12 +118,15 @@ def test_anchors_and_angular_lookup_match_native(native, record_property):
     record_property("max_abs_lookup_vs_direct_off_grid", np.max(off_grid))
 
 
+# 核查锚点、角度和水分响应的梯度。
 @pytest.mark.parametrize("point", [(1.3, .862, .929, 74.137, .29), (.57, .903, .986, 53.047, .03)])
 def test_anchor_lookup_and_moisture_gradients_match_native(native, point, record_property):
+    # 按自动微分目标的顺序提取原生值。
     def numpy_reference(p):
         anchors, values = native(p[:3], [p[3:]])
         return np.r_[anchors[:, 0], values[0, 2]]
 
+    # 将干湿反照率与指定角度的湿度响应组合求导。
     def forward(p):
         roughness, dry, wet, angle, moisture = p
         table = build_hapke_table(dry, roughness=roughness, wet_emissivity=wet)

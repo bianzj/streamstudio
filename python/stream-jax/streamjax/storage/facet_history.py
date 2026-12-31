@@ -12,6 +12,7 @@ from streamjax.storage import sunlit_transfer as light
 from streamjax.storage import wall as wall_physics
 
 
+# 保存双状态温度、受光比例以及土柱、墙体和热记忆历史。
 class FacetHistory(NamedTuple):
     temperature: jnp.ndarray
     sunlit_fraction: jnp.ndarray
@@ -30,9 +31,11 @@ class FacetStorage(NamedTuple):
     layer_offset: jnp.ndarray | None
     layer_slope: jnp.ndarray | None
 
+    # 以温度的仿射关系计算储热通量。
     def flux(self, temperature):
         return self.slope * temperature + self.offset
 
+    # 将表温代入各层响应，重建温度剖面。
     def profile(self, temperature):
         if self.layer_offset is None or self.layer_slope is None:
             raise TypeError("an affine column response is required to commit a profile")
@@ -75,6 +78,7 @@ def initialize_history(temperature, sunlit_fraction, *, soil_method=0, wall_slab
     return FacetHistory(temperature, part, history, memory, profile, bottom, slab_profile)
 
 
+# 解析面元历史所使用的储热模式。
 def _mode(mode, s):
     mode = s["method.thermal_history"] if mode is None else mode
     if mode not in ("remap", "legacy", "mixed"):
@@ -82,6 +86,7 @@ def _mode(mode, s):
     return mode
 
 
+# 根据掩码决定是否转移向阳和阴影历史。
 def _move(values, old_fraction, transfer, mode, first, *, layers=False):
     if values is None or mode == "legacy":
         return values
@@ -107,6 +112,7 @@ def remap_temperature(temperature, old_fraction, new_fraction, *, mode=None, fir
     return _move(jnp.asarray(temperature), jnp.clip(old, 0.0, 1.0), transfer, _mode(mode, s), first_node)
 
 
+# 将热记忆模式的权重与衰减系数还原到目标形状。
 def _memory_modes(dt, shape, s):
     # Native steps share one timestep within a scene. Mapping a broadcast
     # timestep also supports a batch of scenes without mixing their time axes.
@@ -147,10 +153,12 @@ def prepare_history(state, sunlit_fraction, dt, *, mode=None, first_node=False, 
     return FacetHistory(temperature, jnp.clip(new, 0.0, 1.0), history, memory, soil, state.soil_bottom, wall)
 
 
+# 把共享物性沿末轴复制到两种状态。
 def _paired(values, shape):
     return jnp.broadcast_to(jnp.broadcast_to(values, shape[:-1])[..., None], shape)
 
 
+# 将土柱通量及逐层温度响应恢复为面元布局。
 def _column_storage(response, shape):
     profile_shape = shape + (response.offset.shape[-1],)
     slope = response.conductance * (1.0 - response.slope[..., 0])

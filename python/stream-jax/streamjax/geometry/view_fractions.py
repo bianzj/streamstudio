@@ -26,6 +26,7 @@ def view_fractions(lai, sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, *
     return _view_fractions_st(lai, sun_zenith_deg, view_zenith_deg, relative_azimuth_deg, hotspot, s)
 
 
+# 组合土壤和叶片的向阳、背阴可见份额，无植被时退回裸土。
 def _view_fractions_st(lai, sun, view, azimuth, hotspot, s):
     projection, ks, ko, correlation = _leaf_angle_st(sun, view, azimuth, hotspot, s)
     max_extinction = projection / s["param.geometry.cosine_min"]
@@ -47,6 +48,7 @@ def _view_fractions_st(lai, sun, view, azimuth, hotspot, s):
     )
 
 
+# 两层向阳叶片的可见量不能超过观测路径总截获量。
 def _two_layer_sunlit(lai, sun_depth, view_depth, log_joint, s):
     gap_floor = s["param.geometry.view_gap_floor"]
     max_depth = -jnp.log(gap_floor)

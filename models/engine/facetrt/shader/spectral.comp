@@ -18,7 +18,7 @@
 //   Materials 每（波段, 材料）一个 vec4 = (反射率, 透射率, 日照侧热辐射, 阴影侧热辐射)；
 //   侧编号 s = 2*facet + (0 正面 | 1 背面)；n = 2*facets；thermal 波段的 beam 为 2.5–6 um 太阳项。
 //   Output 布局：[band*n+s] 物理辐射度（乘 scale）；[bands*n + 2*(band*n+s) + {0,1}] 亮/阴状态；
-//   [3*bands*n+s] 漫射模式下的直射分量。
+//   [3*bands*n+s] 漫射模式下的直射分量（用第 0 波段的总输出相减，不按 band 偏移）。
 // 注意：带 precise 的变量刻意禁止乘加合并，并按 CPU 的运算次序展开，以与 CPU 结果一致。
 // ==========================================================================
 
@@ -50,13 +50,12 @@ layout(push_constant) uniform Push {
 } pc;
 
 // 作用：Hapke 多次散射 H 函数的近似 H(mu) = (1+2mu)/(1+2mu·γ)，γ = sqrt(1−w)。
-// w 为单次散射反照率；γ 的下限 1e-6 防止 w=1 时除零。
+// w 为单次散射反照率；根号内下限为 1e-6，因此 γ 不小于 1e-3。
 float hapkeH(float mu,float w) {
     float gamma=sqrt(max(1.0-w,1e-6));
     return (1.0+2.0*mu)/(1.0+2.0*mu*gamma);
 }
-// 作用：背景（地面）面元的 Hapke 反射率修正（非能量守恒的旧版本）。main 中仅当 strength<=0 时调用，
-//   此时按 strength 混合后结果退化为限幅后的基准反照率（待核对：疑为兼容保留）。
+// 作用：背景面元的反射率混合式。主入口在未启用 Hapke 时调用，混合权重为 0，取限幅后的基准值。
 // 步骤：由朗伯基准反照率 base 反推单次散射反照率 w = 4·base/(1+base)²；
 //   用 mu0、mu、opposition 算方向性反射并按 strength 与朗伯基准线性混合。
 // 说明：归一化因子 reference 为 mu0=mu=1、无冲击项时的参考值；限幅 [0,1] 防止数值越界。
@@ -74,7 +73,7 @@ float backgroundReflectance(float value,uint f) {
     return result;
 }
 // 作用：热发射的方向形状（相对半球发射率的角度依赖），由发射率 base 反推 w = 1 − base²。
-// mu 为视线余弦；公式形式来自 Hapke 型发射近似（待核对其文献来源）。
+// mu 为视线余弦；返回未归一化的角度因子，归一化分母由调用方按模式选择。
 float directionalEmission(float base,float mu) {
     float root=sqrt(1.0-clamp(1.0-base*base,1e-5,0.999));
     // 2026-12-08 公式统一（规范 §1.22）：Hapke 热红外 K 1.5 → 1.0（与 CPU kHapkeThermalK 相同）。
@@ -102,6 +101,7 @@ float finish(float value) {
 // hemispherical mean of the emission shape [emissivity] (101). Present only
 // when pc.strength > 0. Bilinear sampling as on the CPU.
 const uint HAPKE_BASES=101u,HAPKE_MUS=65u;
+// 跳过每面元 12 个浮点数的记录区，按扁平偏移读取其后拼接的 Hapke 表。
 float hapkeTable(uint index) { return F[pc.facets*12u+index]; }
 // 作用：对方向反照率表双线性插值；base 在 [0,0.999] 映射到 101 档，mu0 在 [0,1] 映射到 65 档。
 float sampleDirectional(float base,float mu0) {
@@ -157,8 +157,7 @@ vec4 backgroundHapke(float value,uint f) {
     precise float imageDiffuse=base+(base*sampleDirectional(base,mu)/bihemispherical-base)*s;
     return vec4(base,beam,imageBeam,imageDiffuse);
 }
-// Image emissivity toward the zenith view, normalized to the hemispherical
-// mean of the shape (infraredHapkeImageEmissivity on the CPU).
+// 用半球平均形状归一化天顶方向的发射率，再按 strength 与材料基准混合，供热红外成像。
 float imageEmissivity(float value,uint f) {
     float base=clamp(value,0.0,1.0);
     float hapke=clamp(base*directionalEmission(base,clamp(F[f+10],1e-4,1.0))/max(sampleThermal(base),1e-6),0.0,1.0);
@@ -178,7 +177,7 @@ vec2 materialOptics(uint f,bool thermal) {
 void main() {
     uint s=(gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x + gl_GlobalInvocationID.x),n=2u*pc.facets;
     // 步骤 1：加速模式的间接调度控制（单线程）。
-    //   dispatchData[0] 为工作组数（0 表示已收敛，后续批次空转）；[3] 累计迭代数；
+    //   dispatchData[0..2] 为三维工作组数（x 置 0 停止后续批次）；[3] 累计迭代数；
     //   [4] 最近一批的残差位模式。phase 5 初始化；phase 6 在每批 8 次迭代后累加并判收敛。
     if(pc.phase==5u || pc.phase==6u) {
         if(s!=0u)return;

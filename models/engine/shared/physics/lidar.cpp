@@ -87,6 +87,7 @@ struct Resolved {
 // 三角网格场景模型：几何（BVH、法向、地面高程）由共用的 rayscene::Scene 提供，逐网格加激光光学属性。
 class MeshSceneModel final : public SceneModel {
 public:
+    // 将三角网格、地面几何和激光光学表装配为脉冲追踪场景。
     explicit MeshSceneModel(SceneInput& input)
     {
         if (input.optics.size() != input.meshes.size()) input.optics.resize(input.meshes.size());
@@ -100,10 +101,15 @@ public:
         m_geo = std::make_unique<rayscene::Scene>(std::move(geometry), "LiDAR");
         m_optics = std::move(input.optics);
     }
+    // 从共享网格场景取得航线规划所需的北向范围。
     double sizeNorth() const override { return m_geo->sizeNorth(); }
+    // 读取场景东向跨度，供扫描带投影使用。
     double sizeEast() const override { return m_geo->sizeEast(); }
+    // 查询是否存在可用于测高的地面加速结构。
     bool hasGround() const override { return m_geo->hasGround(); }
+    // 用场景中心地面高程作为扫描平台的高度基准。
     double centreGround() const override { return m_geo->centreGround(); }
+    // 查询指定平面位置的地面高程，未命中时采用传入的备用值。
     double groundHeight(double north, double east, double fallback) const override { return m_geo->groundHeight(north, east, fallback); }
 
     // 逐次命中：贡献 weight·T²·ρ·|cosθ|；植被叶片按透射率继续（leafTransmission），透明介质穿过。
@@ -139,11 +145,16 @@ struct SceneData {
     double sizeNorth{100.0}, sizeEast{100.0};
     double centreGround{0.0};
 
+    // 绑定几何接口并缓存扫描规划所需的场景范围。
     explicit SceneData(const SceneModel& m)
         : model(&m), sizeNorth(std::max(0.01, m.sizeNorth())), sizeEast(std::max(0.01, m.sizeEast())), centreGround(m.centreGround()) {}
+    // 委托场景将北、东、高坐标转换为世界坐标。
     Vector3 world(double north, double east, double up) const { return model->world(north, east, up); }
+    // 把世界坐标转换回工程北向位置。
     double north(const Vector3& w) const { return model->north(w); }
+    // 把世界坐标转换回工程东向位置。
     double east(const Vector3& w) const { return model->east(w); }
+    // 通过场景接口按位置查地面高程，避免扫描代码依赖具体几何实现。
     double groundHeight(double north, double east, double fallback) const { return model->groundHeight(north, east, fallback); }
 };
 
@@ -186,6 +197,7 @@ struct Scan {
     double altitude{500000}, offNadir{0}, headingN{1}, headingE{0};
     const SceneData* scene{nullptr};
 
+    // 按全局脉冲编号定位对应的扫描段。
     const Segment& segmentOf(long long index) const
     {
         auto it = std::upper_bound(segments.begin(), segments.end(), index,
@@ -193,6 +205,7 @@ struct Scan {
         return *(it - 1);
     }
 
+    // 将脉冲编号展开为发射位置、方向、时刻和扫描角。
     PulseGeometry pulse(long long index) const
     {
         const Segment& s = segmentOf(index);
@@ -278,6 +291,7 @@ void projectExtent(const SceneData& scene, double hn, double he, double& amin, d
     }
 }
 
+// 按平台配置将航线或站点划分成可逐脉冲访问的扫描段。
 Scan buildScan(const Config& cfg, const SceneData& scene, std::vector<std::string>& warnings)
 {
     Scan scan;
@@ -474,9 +488,11 @@ struct ChunkOutput {
 
 class PulseTracer {
 public:
+    // 绑定当前扫描任务的配置、场景和预计算参数。
     PulseTracer(const Config& cfg, const Resolved& r, const SceneData& scene, const Scan& scan)
         : m_cfg(cfg), m_r(r), m_scene(scene), m_scan(scan) {}
 
+    // 处理单个脉冲，将检测到的回波和波形记录写入当前任务块。
     void process(long long index, ChunkOutput& out)
     {
         const PulseGeometry pg = m_scan.pulse(index);
@@ -593,6 +609,7 @@ public:
     }
 
 private:
+    // 委托场景模型追踪一条光斑子射线并累计沿途贡献。
     void traceSubRay(const Vector3& origin, const Vector3& dir, double weight)
     {
         m_returns.clear();
@@ -657,6 +674,7 @@ private:
     std::vector<PeakRec> m_peaks;
 };
 
+// 结合平台类型确定发散角、脉宽、采样数和量程等缺省参数。
 Resolved resolve(const Config& cfg, std::vector<std::string>& warnings)
 {
     Resolved r;
@@ -699,12 +717,14 @@ Resolved resolve(const Config& cfg, std::vector<std::string>& warnings)
 
 }  // namespace
 
+// 将网格输入适配为场景模型后调用共用模拟入口。
 Result simulate(const Config& config, SceneInput input, const std::string& outputDirectory, int threads, const Progress& progress)
 {
     const MeshSceneModel model(input);
     return simulate(config, model, outputDirectory, threads, progress);
 }
 
+// 基于抽象场景完成扫描规划、脉冲计算和产品输出，供面元与体元复用。
 Result simulate(const Config& config, const SceneModel& model, const std::string& outputDirectory, int threads, const Progress& progress)
 {
     Result result;

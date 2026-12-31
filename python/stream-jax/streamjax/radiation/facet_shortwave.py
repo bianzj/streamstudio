@@ -48,6 +48,7 @@ def thermal_sunlit_fraction(ray_fraction, is_object, ground_upward_side):
     return jnp.stack((fraction, fraction), axis=-1)
 
 
+# 把谱窗轴前移，合并面元和侧别以匹配图索引。
 def _flat_windows(values, sides):
     # Transfer stores windows before the flattened graph-side axis.
     return jnp.moveaxis(values, -1, -3).reshape(values.shape[:-3] + (values.shape[-1], sides))
@@ -97,6 +98,7 @@ def facet_shortwave(graph: FacetGraph, optics: WindowOptics, irradiance: FacetWi
     )
 
 
+# 只为叶片节点补充对应索引的光合有效辐射。
 def _fill_node(case, indices, flux):
     if isinstance(case, GroundEnv):
         radiation = case.radiation._replace(sw_abs=flux.sw_abs[indices], sw_inc=flux.sw_inc[indices])

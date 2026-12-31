@@ -6,7 +6,7 @@
 //   2. Descriptor::createDescriptor / destroy：创建/销毁布局、描述符池与描述符集
 // 数据流：buffer.cpp 创建的缓冲 → descriptor.cpp 写入描述符集 → 计算着色器读写
 // 与其他文件的关系：实现在 descriptor.cpp；管线布局与推送常量见 command.cpp
-// 注意：枚举项顺序即 binding 号（从 0 起），增删项需同步修改着色器（待核对着色器路径）
+// 注意：枚举项从 0 连续编号；变更时同步 shared/shader/histream/bindingLayout.h 的 VOXELRT 分支。
 // ==========================================================================
 
 //
@@ -22,7 +22,7 @@ class Descriptor {
 public:
 
     // 模块：binding 序号。顺序与 descriptor.cpp 中 addBinding 的顺序一一对应，
-    // 着色器中的声明也须一致（待核对）。
+    // 末两项分别对应逐体元光谱行和受光、背阴温度覆盖。
     enum VoxelrtbindingInd
     {
         spectral,  // for the specific band

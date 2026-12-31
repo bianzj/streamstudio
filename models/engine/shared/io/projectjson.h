@@ -32,7 +32,9 @@ public:
     // 加载 project.json，或从 seproject.json 中选取指定模式。
     static ProjectJson load(const std::string& path, std::string_view mode = {});
 
+    // 只读访问已载入的工程根对象。
     const Json& root() const { return m_root; }
+    // 只读访问当前求解模式选中的配置段。
     const Json& configuration() const { return m_configuration; }
     // 配置段访问器：返回 configuration 下的同名段，缺失时为空对象/空数组。
     const Json& scene() const;
@@ -68,6 +70,7 @@ public:
     // 路径：inputPath 为工程文件的绝对路径；resolve 解析工程内的相对路径（含 assets 回退）；
     // runtimeDefinedDirectory 为程序自带的 defined/ 目录。
     std::filesystem::path inputPath() const { return m_inputPath; }
+    // 返回解析工程相对资源路径所用的基目录。
     std::filesystem::path projectDirectory() const { return m_inputPath.parent_path(); }
     std::filesystem::path resolve(const std::string& value) const;
     std::filesystem::path outputDirectory() const;

@@ -1,3 +1,5 @@
+// VoxelEB 水热耦合：将含水量转换为土壤材质，并按面积归集地面与叶片的能量和水通量。
+
 #pragma once
 
 #include "cpu_canopy_balance.h"
@@ -12,10 +14,11 @@ namespace histream::voxeleb {
 // 2026-12-15：逐体元水柱（voxel_water_field.h）对每根柱调用一次，CPU 与 GPU 诊断同一口径。
 //   spectralRow >= 0 时热红外发射率取该光谱行（逐列 BSM 土壤光谱变体，与 GPU budget.comp 的 voxelSpectralId 一致）。
 inline SoilMaterial soilAtMoisture(const FileIO& input, const VoxelebIO& scene, float moisture, float saturation,
-                                   long long spectralRow = -1, bool ponded = false)
+                                   long long spectralRow = -1, bool ponded = false, std::size_t meshId = 0)
 {
     const auto& mesh = *scene.m_meshio;
-    const auto& link = mesh.meshLinks.at(0);
+    // 2026-12-08 参数统一：动态柱的热学和阻抗方法取本网格，不以背景替代；非 BSM 退回本网格原谱。
+    const auto& link = mesh.meshLinks.at(meshId);
     const auto& soil = mesh.soilsets.at(link.bioId);
     const auto tir = std::size_t(spectralRow >= 0 ? spectralRow : link.spectralId) * (N1 + 1) + N1;
     float resistance = soil.rss, conductivity = soil.lambdas, density = soil.rhos;
@@ -46,6 +49,7 @@ struct PlotWaterFlux {
     double wetLeaf{};  // 2026-12-15：transpiration 中湿叶蒸发的部分（wetCanopy = deardorff 时由能量平衡分开给出）
     bool rejected{};
 
+    // 将潜热换算为节点水深，区分凝露、蒸发和叶片双面蒸腾，另计湿叶部分。
     void add(bool leaf, double weight, float kelvin, float le, double dt, float gpp = 0.f, float wetLe = 0.f) {
         if (!(weight > 0.0)) return;
         if (!std::isfinite(le) || !std::isfinite(kelvin)) { rejected = true; return; }

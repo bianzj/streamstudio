@@ -86,7 +86,7 @@ configuration.scene.background = {
   angularEffectStrength: 0.5
 }
 // 太阳天顶角 30°、方位角 135°；直射/散射比 0.8/0.2；天空等效温度 250 K。
-// （该固定光照与逐时气象的关系待核对。）
+// 这是工程的固定光照设置；VoxelEB 按节点更新太阳位置和辐射强迫，不把这组数值重复用于整个时序。
 configuration.light = {
   zenith: 30,
   azimuth: 135,
@@ -113,7 +113,7 @@ configuration.sensor = {
   albedo: false
 }
 // 求解控制：16 样本、深度 4；能量平衡与辐射耦合迭代最多 12 次，
-// 温度容差 0.05（单位 K，待核对）、松弛系数 0.5。
+// 写入温度容差 0.05 K 和松弛系数 0.5；不能据该配置推断 VoxelEB 实际采用此容差判停。
 configuration.control = {
   ...configuration.control,
   depth: 4,
@@ -125,7 +125,7 @@ configuration.control = {
   vegetationTemperatureMethod: 0
 }
 // 气象驱动：使用第 1~48 个节点；北京附近（纬度 40°、经度 116°，仅示例取值）；
-// dTime = 1800 s；Tsold = 298.15 K 为土壤初始温度，SatWater = 0.45 为土壤饱和度/含水量（待核对）。
+// dTime = 1800 s；Tsold = 298.15 K 为土壤初始温度，SatWater = 0.45 为饱和体积含水量（m³/m³）。
 configuration.meteo = {
   ...configuration.meteo,
   path: 'meteorology/meteo_crop_48.txt',
@@ -140,7 +140,7 @@ configuration.meteo = {
 }
 
 // 玉米冠层结构参数：LAI 3.5、株高 hc = 2 m、LIDFa/LIDFb 为叶倾角分布参数、
-// hspot 为热点参数、leafwidth 为叶宽（m）。其余字段含义待核对。
+// density 为叶面积密度，G 为叶倾角分布无效时的投影系数，hspot 为热点参数，leafwidth 为叶宽（m）。
 configuration.canopies.push({
   name: 'maize_crop_canopy',
   label: '玉米冠层',
@@ -156,7 +156,7 @@ configuration.canopies.push({
 })
 
 // 步骤 4：玉米对象。使用 C4 叶片材质 leaf_c4；distribution 与步骤 1 的位置文件参数一致
-// （网格 12×12，株距 1.2 m），scaleMin/Max 记录缩放范围，seed 为随机种子（网格模式下是否使用待核对）。
+// （网格 12×12，株距 1.2 m）。scaleMin/Max 记录缩放范围；步骤 1 用行列号确定缩放与旋转，不读取 seed。
 const maizeObject = {
   name: 'Maize field - mature C4 crop',
   type: 'Vegetation',

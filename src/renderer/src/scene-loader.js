@@ -23,6 +23,7 @@ import { groundedPlacementHeight, isGroundedObject } from './project-schema.js'
 // 工程图像地址的构造函数；main.js 换成 webApi.projectImageUrl（带当前工程路径，2026-12-05）。
 // 本模块不直接引用 web-api.js，保持可在 Node 测试中导入。
 let projectImageUrl = (fileName) => `/api/project/image?path=${encodeURIComponent(fileName)}`
+// 注入工程图像地址构造器，仅在传入函数时替换现有实现。
 export function setProjectImageUrl(builder) { if (typeof builder === 'function') projectImageUrl = builder }
 
 // 预览中每个实例化物体最多绘制的实例数（超出时由 samplePlacements 均匀抽样）
@@ -726,6 +727,7 @@ export function createDemHeightSampler(dem) {
   const values = Array.isArray(dem?.terrainValues) ? dem.terrainValues : []
   if (values.length !== width * height) return null
   const fallback = Number.isFinite(Number(dem.minimum)) ? Number(dem.minimum) : 0
+  // 按行主序读取预览格点；缺测或非有限值使用地形最低高程或零。
   const sample = (column, row) => {
     const raw = values[row * width + column]
     const value = raw == null ? Number.NaN : Number(raw)

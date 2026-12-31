@@ -13,7 +13,7 @@
 // 数据流：OBJ 文件 → loadObj → HexScene → compute → HexResult（非空体元列表）。
 // 与其他文件：接口见 hexvoxel.h；被主工程 OBJ 体素化链路与 src/tools/hexvoxel 命令行复用。
 // 约定：全部几何在体元坐标（世界坐标 / voxelSize，体元边长 = 1）下进行；
-//   rho = 体元内叶片面积 / voxelSize（m2/m3，voxelSize 的单位待核对）；
+//   MIXED 体元的 rho（m²/m³）为单位格内裁剪面积除以物理边长 voxelSize（m，下限 1e−6）；FULL 另取 1；
 //   “封闭”对象的内部体元可记为 FULL；开放面（如地面）只通过投影与距离判定产生遮挡；
 //   环境变量 HEXDBG_BASE / HEXDBG_ROW / HEXDBG_CELL 仅用于调试输出。
 // ==========================================================================
@@ -54,14 +54,21 @@ struct V3 {
     float x{0}, y{0}, z{0};
 };
 
+// 按分量相加以平移三维点。
 inline V3 operator+(const V3& a, const V3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+// 从终点减去起点得到有向位移。
 inline V3 operator-(const V3& a, const V3& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+// 按同一比例缩放三个坐标分量。
 inline V3 operator*(const V3& a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+// 计算投影及长度平方所用的内积。
 inline float dot(const V3& a, const V3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+// 按右手定则计算垂直于两向量的叉积。
 inline V3 cross(const V3& a, const V3& b) {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
+// 根据向量自内积计算欧氏长度。
 inline float length(const V3& a) { return std::sqrt(dot(a, a)); }
+// 按模长归一化，近零向量不参与除法。
 inline V3 normalize(const V3& a) {
     const float l = length(a);
     return l > 1.0e-20f ? V3{a.x / l, a.y / l, a.z / l} : V3{0, 0, 1};
@@ -471,6 +478,7 @@ struct Ctx {
     long long triTests{0};
 };
 
+// 按 Z 最快、X 最慢的顺序将三维体元坐标展平。
 inline std::size_t cellIndex(const Ctx& c, int x, int y, int z)
 {
     return (static_cast<std::size_t>(x) * c.gy + y) * c.gz + z;
@@ -485,6 +493,7 @@ bool triTouchesCell(const TriGeom& t, int x, int y, int z)
 }
 
 
+// 提取指定轴的坐标：0 对应 X，1 对应 Y，其余取 Z。
 float component(const V3& p, int axis)
 {
     return axis == 0 ? p.x : (axis == 1 ? p.y : p.z);

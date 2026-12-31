@@ -1,3 +1,5 @@
+// 体元基元的实例变换：绕竖直轴旋转、等比缩放，并在必要时重新栅格化几何。
+
 #pragma once
 
 #include "hexvoxel.h"
@@ -21,6 +23,7 @@ struct Transform {
     double cosine;
     double sine;
 
+    // 校验尺度和角度；对直角倍数用精确的正余弦避免格点漂移。
     Transform(double factor, double degrees)
         : scale(factor), angle(std::remainder(degrees, 360.0))
     {
@@ -38,9 +41,12 @@ struct Transform {
         }
     }
 
+    // 判断缩放与已归约的旋转是否都保持原样。
     bool identity() const { return scale == 1.0 && angle == 0.0; }
+    // 缩放或非直角旋转会改变格点覆盖，须重新投影。
     bool needsReprojection() const { return scale != 1.0 || (cosine != 0.0 && sine != 0.0); }
 
+    // 在 X/Z 平面旋转后等比缩放三轴，平移由外层处理。
     Point apply(Point point) const
     {
         return {scale * (cosine * point[0] - sine * point[2]), scale * point[1],

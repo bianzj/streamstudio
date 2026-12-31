@@ -1,12 +1,15 @@
+// Geometry regression: object transforms and voxel placement must use the same coordinate frame.
 #include "shared/geometry/voxel_placement.h"
 
 #include <cmath>
 #include <iostream>
 
+// Keep assertions and the failure tally local to this standalone check.
 namespace {
 
 int failures = 0;
 
+// Accumulate independent failures so one run reports all placement mismatches.
 void require(bool condition, const char* message)
 {
     if (!condition) {
@@ -15,6 +18,7 @@ void require(bool condition, const char* message)
     }
 }
 
+// Scale and rotate a square on a grid with a nonzero origin, then check the reprojected geometry.
 void checkReprojection()
 {
     using namespace voxel_placement;
@@ -55,6 +59,7 @@ void checkReprojection()
     }
 }
 
+// Check primitive placement separately from the triangle reprojection path.
 void checkPrimitivePlacement()
 {
     using namespace voxel_placement;
@@ -87,6 +92,7 @@ void checkPrimitivePlacement()
 
 }  // namespace
 
+// Run both placement paths and translate the accumulated failures into an exit status.
 int main()
 {
     checkReprojection();

@@ -5,12 +5,11 @@
 //   1. Faceteb::Faceteb：创建四个阶段对象
 //   2. Faceteb::setup：校验输入路径与着色器目录非空
 //   3. Faceteb::upload：要求 setup 已完成
-//   4. Faceteb::create：依次创建缓冲区、描述符、管线、命令（任一失败即短路返回 false）
+//   4. Faceteb::create：依次校验缓冲区、描述符、管线、命令阶段（任一失败即短路返回 false）
 //   5. Faceteb::run：转发到 Command::runEB（真正执行 runFacetEBCore）
 //   6. Faceteb::destroy：按创建的逆序撤销各阶段标志
 // 数据流：状态与退出码均保存在 FacetebIO（facetebio.h），不在本类内部保存。
-// 说明：除 run 外各阶段只维护布尔标志，不分配实际 GPU 资源；Vulkan 资源由
-//   facetrtcore.cpp 在 runFacetEBCore 内自行创建与释放（待核对）。
+// 说明：除 run 外各阶段只维护布尔标志；是否初始化 Vulkan 由共享求解核心在运行时决定。
 // ==========================================================================
 
 #include "faceteb.h"
@@ -29,8 +28,7 @@ Faceteb::Faceteb()
     m_pCommand = std::make_shared<faceteb_model::Command>();
 }
 
-// 作用：setup 阶段；inputPath 或 shaderDirectory 为空时失败（outputPath 可为空，
-//   由核心按输入路径推导默认输出位置）。
+// 作用：只检查输入路径和着色器目录字符串非空；输出路径可留给核心按工程设置解析。
 bool Faceteb::setup(std::shared_ptr<FacetebIO>& modelio)
 {
     if (!modelio || modelio->inputPath.empty() || modelio->shaderDirectory.empty()) {
@@ -50,8 +48,7 @@ bool Faceteb::upload(std::shared_ptr<FacetebIO>& modelio)
     return true;
 }
 
-// 作用：create 阶段；前置条件 uploadReady，依次创建 buffer → descriptor → pipeline → command，
-//   &&  短路保证前一阶段失败时不再执行后续阶段。
+// 作用：上传阶段就绪后按依赖顺序置位；失败即停止，已置位的标志不会自动回滚。
 bool Faceteb::create(std::shared_ptr<FacetebIO>& modelio)
 {
     if (!modelio || !modelio->uploadReady) {
@@ -70,7 +67,7 @@ bool Faceteb::run(std::shared_ptr<FacetebIO>& modelio)
     return m_pCommand->runEB(modelio);
 }
 
-// 作用：撤销所有阶段标志，顺序与创建相反（command → pipeline → descriptor → buffer）；
+// 作用：逆序撤销 create 设置的四个标志；保留 setupReady、uploadReady 和 exitCode。
 //   始终返回 true，modelio 为空时视为无需清理。
 bool Faceteb::destroy(std::shared_ptr<FacetebIO>& modelio)
 {

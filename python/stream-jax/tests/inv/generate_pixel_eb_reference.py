@@ -11,16 +11,19 @@ from osgeo import gdal
 ROOT = Path(__file__).resolve().parents[4]
 CASE = ROOT / "tests/005-modis-beijing-eb"
 
+# 将非有限波段值转换成可写入 JSON 的空值。
 def bands(path):
     values = np.asarray(gdal.Open(str(path)).ReadAsArray()).reshape(-1)
     return np.where(np.isfinite(values), values, None).tolist()
 
+# 写出单像元参照工程输入并释放栅格句柄。
 def write(path, values):
     ds = gdal.GetDriverByName("GTiff").Create(str(path), 1, 1, len(values), gdal.GDT_Float32)
     for i, value in enumerate(values, 1):
         ds.GetRasterBand(i).WriteArray(np.array([[value]], np.float32))
     ds = None
 
+# 运行原生像元能量分析并收集参照产品。
 def generate(work, engine):
     write(work/"type.tif", [12])
     write(work/"observations.tif", [312., 300., 301., 297.])

@@ -1,9 +1,11 @@
+# 检查三引擎设置的加载、缓存、阻尼和物理量契约。
 import pytest
 
 from streamjax.core.settings import ENGINES, SettingsError, check, default_settings, load
 from streamjax.core.variables import variables
 
 
+# 核查分层配置优先级及错误类型的拒绝行为。
 def test_settings_layer_precedence_and_type_errors(tmp_path):
     user = tmp_path / "user.toml"
     user.write_text("[common.const]\ncp_air = 1010\n[hs.const]\ncp_air = 1015\n[fe.const]\ncp_air = 1020\n",
@@ -22,6 +24,7 @@ def test_settings_layer_precedence_and_type_errors(tmp_path):
     assert check() == []
 
 
+# 修改取回的列表不能破坏缓存设置。
 def test_cached_settings_cannot_be_mutated_through_list_values():
     key = "control.damping_other"
     settings = default_settings("ve")
@@ -42,6 +45,7 @@ def test_cached_settings_cannot_be_mutated_through_list_values():
     assert custom.schedule(key, 8) == .3
 
 
+# 非法阻尼序列应在加载时被拒绝。
 @pytest.mark.parametrize("schedule", [[], [[8, "invalid"], [float("inf"), .3]],
                                        [[8, .7], [4, .3], [float("inf"), .2]],
                                        [[8, .7], [float("-inf"), .3]]])
@@ -51,6 +55,7 @@ def test_invalid_damping_schedule_is_rejected_at_load(schedule):
         load("ve", overrides={key: schedule})
 
 
+# 检查有限尾值覆盖和默认阻尼序列的合法性。
 def test_damping_schedule_allows_finite_override_tail_and_checks_defaults(tmp_path):
     key = "control.damping_leaf"
     custom = load("fe", overrides={key: [[2, .7], [5, .3]]})
@@ -64,6 +69,7 @@ def test_damping_schedule_allows_finite_override_tail_and_checks_defaults(tmp_pa
         load("fe", defaults=defaults)
 
 
+# 确认各引擎别名指向带单位的规范量且映射不可改写。
 def test_engine_aliases_reference_canonical_quantities_with_units():
     canonical = variables()
     for engine in ENGINES:
